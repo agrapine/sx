@@ -114,18 +114,164 @@ sema_lower :: scope {
         return null;
     }
 
+    private lastDotSegment :: (s: string) -> string {
+        last : i64 = 0;
+        i : i64 = 0;
+        while i < s.len {
+            if s[i] == '.' { last = i + 1; }
+            i += 1;
+        }
+        return s[last..s.len];
+    }
+
     private findImplBlock :: (ctx: *sema_ctx.SemaCtx, protoTy: u32, concreteTy: u32) -> ?symbols.ImplEntry {
         pi := ctx.protocolInfoFor(protoTy) ?? return null;
         cName := ctx.irMod.types.formatTypeName(concreteTy);
         i : i64 = 0;
         while i < ctx.syms.impls.len {
             imp := ctx.syms.impls.items[i];
-            if slice.equal(imp.protocolName, pi.name) and slice.equal(imp.targetType, cName) {
-                return imp;
+            if slice.equal(lastDotSegment(imp.protocolName), pi.name) {
+                if slice.equal(imp.targetType, cName) {
+                    return imp;
+                }
+                if slice.equal(lastDotSegment(imp.targetType), cName) {
+                    if d := sema_types.resolveDeclName(ctx, imp.scopeId, imp.targetType, true) {
+                        emptyArgs : [0]u32 = .[];
+                        emptySub := sema_ctx.TypeSubst{};
+                        if tid := sema_types.resolveDeclAsType(ctx, d, emptyArgs[0..0], *emptySub) {
+                            if sema_types.sameType(*ctx.irMod.types, tid, concreteTy) {
+                                return imp;
+                            }
+                        }
+                    }
+                }
             }
             i += 1;
         }
         return null;
+    }
+
+    private ImplMethodHit :: struct {
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        fnNodeId: ast.NodeId = 0;
+    }
+
+    private findImplMethodForType :: (ctx: *sema_ctx.SemaCtx, concreteTy: u32, name: string) -> ?ImplMethodHit {
+        cName := ctx.irMod.types.formatTypeName(concreteTy);
+        i : i64 = 0;
+        while i < ctx.syms.impls.len {
+            imp := ctx.syms.impls.items[i];
+            if slice.equal(imp.targetType, cName) or slice.equal(lastDotSegment(imp.targetType), cName) {
+                impTree := ctx.treeOf(imp.modId);
+                match impTree.nodes.items[imp.nodeId as i64].data {
+                    case .impl_block: |ibIdx| {
+                        ib := impTree.implBlocks.items[ibIdx as i64];
+                        ii : u32 = 0;
+                        while ii < ib.methods.len {
+                            mNode := impTree.nodeIds.items[(ib.methods.start + ii) as i64];
+                            match impTree.nodes.items[mNode as i64].data {
+                                case .fn_decl: |fIdx| {
+                                    if slice.equal(impTree.fnDecls.items[fIdx as i64].name, name) {
+                                        return ImplMethodHit{ modId = imp.modId, scopeId = imp.scopeId, fnNodeId = mNode };
+                                    }
+                                }
+                                else: {}
+                            }
+                            ii += 1;
+                        }
+                    }
+                    else: {}
+                }
+            }
+            i += 1;
+        }
+        return null;
+    }
+
+    private protoMethodKey :: (protoTy: u32, mIdx: u32) -> string {
+        buf := List(u8).withCapacity(24);
+        ir_types.appendU32(*buf, protoTy);
+        buf.append(':');
+        ir_types.appendU32(*buf, mIdx);
+        return buf.items;
+    }
+
+    private fillVtableSlot :: (ctx: *sema_ctx.SemaCtx, inst: sema_ctx.VtableInstance, mIdx: u32) -> bool {
+        g : *sxir.GlobalRec = *ctx.irMod.globals.items[inst.gid as i64];
+        if iv := g.initVal {
+            if (mIdx as i64) < iv.vtableSlots.len and iv.vtableSlots.items[mIdx as i64] != null {
+                return true;
+            }
+        }
+        pi := ctx.protocolInfoFor(inst.protoTy) ?? return false;
+        pm := pi.methods.items[mIdx as i64];
+        impTree := ctx.treeOf(inst.impModId);
+        ibIdx : u32 = 0;
+        match impTree.nodes.items[inst.impNodeId as i64].data {
+            case .impl_block: |idx| { ibIdx = idx; }
+            else: return false;
+        }
+        ib := impTree.implBlocks.items[ibIdx as i64];
+
+        foundMod := inst.impModId;
+        foundScope := inst.impScopeId;
+        foundNode : ?ast.NodeId = null;
+        sub := sema_ctx.TypeSubst{ selfType = inst.concreteTy };
+        ii : u32 = 0;
+        while ii < ib.methods.len {
+            mNode := impTree.nodeIds.items[(ib.methods.start + ii) as i64];
+            match impTree.nodes.items[mNode as i64].data {
+                case .fn_decl: |fIdx| {
+                    if slice.equal(impTree.fnDecls.items[fIdx as i64].name, pm.name) {
+                        foundNode = mNode;
+                        break;
+                    }
+                }
+                else: {}
+            }
+            ii += 1;
+        }
+        if foundNode == null {
+            if mNode := findStructMethod(ctx, inst.concreteTy, pm.name, false, false) {
+                if si := ctx.structInfoFor(inst.concreteTy) {
+                    foundMod = si.modId;
+                    foundScope = si.scopeId;
+                    sub = si.subst.clone();
+                    sub.selfType = inst.concreteTy;
+                    foundNode = mNode;
+                }
+            }
+        }
+        if fnNode := foundNode {
+            ovName := concat(pi.name, concat("__", concat(ctx.irMod.types.formatTypeName(inst.concreteTy), concat("__", pm.name))));
+            fid := ensureFunction(ctx, foundMod, foundScope, fnNode, *sub, ovName) ?? return false;
+            g2 : *sxir.GlobalRec = *ctx.irMod.globals.items[inst.gid as i64];
+            if iv := g2.initVal {
+                iv.vtableSlots.items[mIdx as i64] = fid;
+                g2.initVal = iv;
+            }
+            return true;
+        }
+        ctx.setErr(concat("interface method '", concat(pm.name, concat("' not implemented for ", ctx.irMod.types.formatTypeName(inst.concreteTy)))));
+        return false;
+    }
+
+    private demandProtocolMethod :: (ctx: *sema_ctx.SemaCtx, protoTy: u32, mIdx: u32) -> bool {
+        key := protoMethodKey(protoTy, mIdx);
+        if ctx.demandedProtoMethods.get(key) != null {
+            return true;
+        }
+        ctx.demandedProtoMethods.put(key, 1);
+        i : i64 = 0;
+        while i < ctx.vtableInstances.len {
+            inst := ctx.vtableInstances.items[i];
+            if inst.protoTy == protoTy {
+                if !fillVtableSlot(ctx, inst, mIdx) { return false; }
+            }
+            i += 1;
+        }
+        return true;
     }
 
     private ensureVtableGlobal :: (ctx: *sema_ctx.SemaCtx, protoTy: u32, concreteTy: u32) -> ?u32 {
@@ -139,43 +285,11 @@ sema_lower :: scope {
         }
         pi := ctx.protocolInfoFor(protoTy) ?? return null;
         imp := findImplBlock(ctx, protoTy, concreteTy) ?? return null;
-        impTree := ctx.treeOf(imp.modId);
-        ibIdx : u32 = 0;
-        match impTree.nodes.items[imp.nodeId as i64].data {
-            case .impl_block: |idx| { ibIdx = idx; }
-            else: return null;
-        }
-        ib := impTree.implBlocks.items[ibIdx as i64];
 
         vtConst := sxir.ConstVal{ tag = .vtable };
-        sub := sema_ctx.TypeSubst{ selfType = concreteTy };
-        hasCtx := ctx.irMod.hasImplicitCtx;
-        pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
-
         mi : i64 = 0;
         while mi < pi.methods.len {
-            pm := pi.methods.items[mi];
-            foundNode : ?ast.NodeId = null;
-            ii : u32 = 0;
-            while ii < ib.methods.len {
-                mNode := impTree.nodeIds.items[(ib.methods.start + ii) as i64];
-                match impTree.nodes.items[mNode as i64].data {
-                    case .fn_decl: |fIdx| {
-                        if slice.equal(impTree.fnDecls.items[fIdx as i64].name, pm.name) {
-                            foundNode = mNode;
-                            break;
-                        }
-                    }
-                    else: {}
-                }
-                ii += 1;
-            }
-            if fnNode := foundNode {
-                fid := ensureFunction(ctx, imp.modId, imp.scopeId, fnNode, *sub, concat(pi.name, concat("__", concat(ctx.irMod.types.formatTypeName(concreteTy), concat("__", pm.name))))) ?? return null;
-                vtConst.vtableSlots.append(fid);
-            } else {
-                vtConst.vtableSlots.append(null);
-            }
+            vtConst.vtableSlots.append(null);
             mi += 1;
         }
 
@@ -187,6 +301,24 @@ sema_lower :: scope {
             initVal = vtConst,
         });
         ctx.vtableGlobals.put(keyBuf.items, gid);
+        inst := sema_ctx.VtableInstance{
+            protoTy = protoTy,
+            concreteTy = concreteTy,
+            gid = gid,
+            impModId = imp.modId,
+            impScopeId = imp.scopeId,
+            impNodeId = imp.nodeId,
+        };
+        ctx.vtableInstances.append(inst);
+
+        mi = 0;
+        while mi < pi.methods.len {
+            mKey := protoMethodKey(protoTy, mi as u32);
+            if ctx.demandedProtoMethods.get(mKey) != null {
+                if !fillVtableSlot(ctx, inst, mi as u32) { return null; }
+            }
+            mi += 1;
+        }
         return gid;
     }
 
@@ -429,10 +561,13 @@ sema_lower :: scope {
                 pi := ctx.protocolInfoFor(targetTy)?!;
                 pVt := tt.pointerTo(pi.vtableTy);
                 vtAddr := ctx.builder.globalAddr(pVt, vtGid);
-                fs : [2]u32 = .[ ctxPtr, vtAddr ];
-                res := ctx.builder.structInit(targetTy, fs[0..2]);
+                vtVoid := ctx.builder.conv(.bitcast, vtAddr, pVt, pVoid);
+                typeRef := ctx.builder.constType(concreteTy);
+                fs : [3]u32 = .[ ctxPtr, typeRef, vtVoid ];
+                res := ctx.builder.structInit(targetTy, fs[0..3]);
                 return sema_ctx.ExprVal{ ref = res, ty = targetTy };
             }
+            if ctx.hasErr() { return null; }
         }
 
         // Closure coercion: *LambdaEnv / LambdaEnv / fn_ref -> Closure(...)
@@ -923,6 +1058,38 @@ sema_lower :: scope {
             case .undef_literal: return sxir.ConstVal{ tag = .zeroinit };
             case .default_value: return tryBuildConstDefault(ctx, ty);
             case .null_literal: return sxir.ConstVal{ tag = .null_val };
+            else: {}
+        }
+        tRec := ctx.irMod.types.types.items[ty as i64];
+        if tRec.kind == .struct_ty and tRec.isProtocol {
+            innerN := nid;
+            match nd {
+                case .unary_op: |uIdx| {
+                    uo := tree.unaryOps.items[uIdx as i64];
+                    if uo.op == .address_of { innerN = uo.operand; }
+                }
+                else: {}
+            }
+            if path := sema_types.extractDotPath(tree, innerN) {
+                if d := sema_types.resolveDeclName(ctx, scopeId, path, false) {
+                    if fd := sema_types.followDeclAlias(ctx, d) {
+                        if fd.kind == .var_d {
+                            gid := ensureGlobal(ctx, fd.modId, fd.scopeId, fd.nodeId) ?? return null;
+                            gTy := ctx.globals.items[gid as i64].ty;
+                            if vtGid := ensureVtableGlobal(ctx, ty, gTy) {
+                                agg := sxir.ConstVal{ tag = .aggregate };
+                                agg.elems.append(sxir.ConstVal{ tag = .global_ref, idVal = gid });
+                                agg.elems.append(sxir.ConstVal{ tag = .int, intVal = gTy as i64 });
+                                agg.elems.append(sxir.ConstVal{ tag = .global_ref, idVal = vtGid });
+                                return agg;
+                            }
+                        }
+                    }
+                }
+            }
+            return null;
+        }
+        match nd {
             case .struct_literal: |slIdx| {
                 sl := tree.structLiterals.items[slIdx as i64];
                 tr := ctx.irMod.types.types.items[ty as i64];
@@ -1669,39 +1836,43 @@ sema_lower :: scope {
         ctxSlot := ctx.builder.alloca(ctxTy);
         z := ctx.builder.constNull(ctxTy);
         ctx.builder.store(ctxSlot, z, ctxTy);
+        ctx.fnState.ctxPtrRef = ctxSlot;
 
         ctxTr := ctx.irMod.types.types.items[ctxTy as i64];
         ci : i64 = 0;
         while ci < ctx.syms.contextExtends.len and ci < ctxTr.fields.len {
             ce := ctx.syms.contextExtends.items[ci];
             fty := ctxTr.fields.items[ci].ty;
-            fname := ce.fieldName;
-            isAllocator := slice.equal(fname, "allocator");
-            isUserMod := ce.modId == 0;
-            if isAllocator or isUserMod {
-                tree := ctx.treeOf(ce.modId);
-                match tree.nodes.items[ce.nodeId as i64].data {
-                    case .context_extend_decl: |ceIdx| {
-                        decl := tree.contextExtends.items[ceIdx as i64];
-                        if defNode := decl.default_expr {
-                            savedMod := ctx.fnState.modId;
-                            savedScope := ctx.fnState.scopeId;
-                            ctx.fnState.modId = ce.modId;
-                            ctx.fnState.scopeId = ce.scopeId;
-                            valOpt := lowerExpr(ctx, defNode, fty);
-                            ctx.fnState.modId = savedMod;
-                            ctx.fnState.scopeId = savedScope;
-                            val := valOpt ?? return null;
-                            coerced := coerceVal(ctx, val, fty, ce.modId, defNode) ?? return null;
-                            if !coerced.diverged {
-                                pField := ctx.irMod.types.pointerTo(fty);
-                                fPtr := ctx.builder.structGep(pField, ctxSlot, ci as u32, ctxTy);
-                                ctx.builder.store(fPtr, coerced.ref, fty);
-                            }
+            tree := ctx.treeOf(ce.modId);
+            match tree.nodes.items[ce.nodeId as i64].data {
+                case .context_extend_decl: |ceIdx| {
+                    decl := tree.contextExtends.items[ceIdx as i64];
+                    if defNode := decl.default_expr {
+                        savedMod := ctx.fnState.modId;
+                        savedScope := ctx.fnState.scopeId;
+                        savedSubst := ctx.fnState.subst;
+                        ctx.fnState.modId = ce.modId;
+                        ctx.fnState.scopeId = ce.scopeId;
+                        ctx.fnState.subst = sema_ctx.TypeSubst{};
+                        valOpt := lowerExpr(ctx, defNode, fty);
+                        ctx.fnState.modId = savedMod;
+                        ctx.fnState.scopeId = savedScope;
+                        ctx.fnState.subst = savedSubst;
+                        val := valOpt ?? return null;
+                        coerced := coerceVal(ctx, val, fty, ce.modId, defNode) ?? return null;
+                        if !coerced.diverged {
+                            pField := ctx.irMod.types.pointerTo(fty);
+                            fPtr := ctx.builder.structGep(pField, ctxSlot, ci as u32, ctxTy);
+                            ctx.builder.store(fPtr, coerced.ref, fty);
                         }
+                    } else if hasNonZeroDefault(ctx, fty) {
+                        dv := emitDefaultValue(ctx, fty) ?? return null;
+                        pField := ctx.irMod.types.pointerTo(fty);
+                        fPtr := ctx.builder.structGep(pField, ctxSlot, ci as u32, ctxTy);
+                        ctx.builder.store(fPtr, dv, fty);
                     }
-                    else: {}
                 }
+                else: {}
             }
             ci += 1;
         }
@@ -6150,7 +6321,144 @@ sema_lower :: scope {
             ctx.setErrAt(modId, nid, msg);
             return null;
         }
+        if slice.equal(name, "@atomicLoad") and argsRange.len == 3 {
+            valTy := sema_types.resolveConcreteType(ctx, modId, scopeId, tree.nodeIds.items[argsRange.start as i64], *ctx.fnState.subst) ?? {
+                if !ctx.hasErr() { ctx.setErrAt(modId, nid, "unresolved type argument in @atomicLoad"); }
+                return null;
+            };
+            pTy := ctx.irMod.types.pointerTo(valTy);
+            pv := lowerExpr(ctx, tree.nodeIds.items[(argsRange.start + 1) as i64], pTy) ?? return null;
+            if pv.diverged or ctx.builder.isDead() { return pv; }
+            pc := coerceVal(ctx, pv, pTy, modId, nid) ?? return null;
+            ord := parseAtomicOrdering(tree, tree.nodeIds.items[(argsRange.start + 2) as i64]) ?? {
+                ctx.setErrAt(modId, nid, "invalid atomic ordering in @atomicLoad");
+                return null;
+            };
+            r := ctx.builder.emitInst(sxir.InstRec{ op = .atomic_load, ty = valTy, a = pc.ref, aux = ord as u32 });
+            return sema_ctx.ExprVal{ ref = r, ty = valTy };
+        }
+        if slice.equal(name, "@atomicStore") and argsRange.len == 4 {
+            valTy := sema_types.resolveConcreteType(ctx, modId, scopeId, tree.nodeIds.items[argsRange.start as i64], *ctx.fnState.subst) ?? {
+                if !ctx.hasErr() { ctx.setErrAt(modId, nid, "unresolved type argument in @atomicStore"); }
+                return null;
+            };
+            pTy := ctx.irMod.types.pointerTo(valTy);
+            pv := lowerExpr(ctx, tree.nodeIds.items[(argsRange.start + 1) as i64], pTy) ?? return null;
+            if pv.diverged or ctx.builder.isDead() { return pv; }
+            pc := coerceVal(ctx, pv, pTy, modId, nid) ?? return null;
+            vv := lowerExpr(ctx, tree.nodeIds.items[(argsRange.start + 2) as i64], valTy) ?? return null;
+            if vv.diverged or ctx.builder.isDead() { return vv; }
+            vc := coerceVal(ctx, vv, valTy, modId, nid) ?? return null;
+            ord := parseAtomicOrdering(tree, tree.nodeIds.items[(argsRange.start + 3) as i64]) ?? {
+                ctx.setErrAt(modId, nid, "invalid atomic ordering in @atomicStore");
+                return null;
+            };
+            ctx.builder.emitVoid(sxir.InstRec{ op = .atomic_store, ty = ir_types.TYPE_VOID, a = pc.ref, b = vc.ref, optTy = valTy, aux = ord as u32 });
+            return sema_ctx.ExprVal{ ref = 0, ty = ir_types.TYPE_VOID };
+        }
+        if (slice.equal(name, "@atomicCmpxchg") or slice.equal(name, "@atomicCmpxchgWeak")) and argsRange.len == 6 {
+            valTy := sema_types.resolveConcreteType(ctx, modId, scopeId, tree.nodeIds.items[argsRange.start as i64], *ctx.fnState.subst) ?? {
+                if !ctx.hasErr() { ctx.setErrAt(modId, nid, "unresolved type argument in @atomicCmpxchg"); }
+                return null;
+            };
+            pTy := ctx.irMod.types.pointerTo(valTy);
+            pv := lowerExpr(ctx, tree.nodeIds.items[(argsRange.start + 1) as i64], pTy) ?? return null;
+            if pv.diverged or ctx.builder.isDead() { return pv; }
+            pc := coerceVal(ctx, pv, pTy, modId, nid) ?? return null;
+            ev := lowerExpr(ctx, tree.nodeIds.items[(argsRange.start + 2) as i64], valTy) ?? return null;
+            if ev.diverged or ctx.builder.isDead() { return ev; }
+            ec := coerceVal(ctx, ev, valTy, modId, nid) ?? return null;
+            dv := lowerExpr(ctx, tree.nodeIds.items[(argsRange.start + 3) as i64], valTy) ?? return null;
+            if dv.diverged or ctx.builder.isDead() { return dv; }
+            dc := coerceVal(ctx, dv, valTy, modId, nid) ?? return null;
+            sOrd := parseAtomicOrdering(tree, tree.nodeIds.items[(argsRange.start + 4) as i64]) ?? {
+                ctx.setErrAt(modId, nid, "invalid success ordering in @atomicCmpxchg");
+                return null;
+            };
+            fOrd := parseAtomicOrdering(tree, tree.nodeIds.items[(argsRange.start + 5) as i64]) ?? {
+                ctx.setErrAt(modId, nid, "invalid failure ordering in @atomicCmpxchg");
+                return null;
+            };
+            optTy := ctx.irMod.types.optionalOf(valTy);
+            r := ctx.builder.emitInst(sxir.InstRec{
+                op = .atomic_cmpxchg,
+                ty = optTy,
+                a = pc.ref,
+                b = ec.ref,
+                c = dc.ref,
+                optTy = valTy,
+                d = sOrd as u32,
+                aux = fOrd as u32,
+                flag = slice.equal(name, "@atomicCmpxchgWeak"),
+            });
+            return sema_ctx.ExprVal{ ref = r, ty = optTy };
+        }
+        if rmwKindOpt := parseAtomicRmwBuiltin(name) {
+            if argsRange.len == 4 {
+                valTy := sema_types.resolveConcreteType(ctx, modId, scopeId, tree.nodeIds.items[argsRange.start as i64], *ctx.fnState.subst) ?? {
+                    if !ctx.hasErr() { ctx.setErrAt(modId, nid, concat("unresolved type argument in ", name)); }
+                    return null;
+                };
+                pTy := ctx.irMod.types.pointerTo(valTy);
+                pv := lowerExpr(ctx, tree.nodeIds.items[(argsRange.start + 1) as i64], pTy) ?? return null;
+                if pv.diverged or ctx.builder.isDead() { return pv; }
+                pc := coerceVal(ctx, pv, pTy, modId, nid) ?? return null;
+                vv := lowerExpr(ctx, tree.nodeIds.items[(argsRange.start + 2) as i64], valTy) ?? return null;
+                if vv.diverged or ctx.builder.isDead() { return vv; }
+                vc := coerceVal(ctx, vv, valTy, modId, nid) ?? return null;
+                ord := parseAtomicOrdering(tree, tree.nodeIds.items[(argsRange.start + 3) as i64]) ?? {
+                    ctx.setErrAt(modId, nid, concat("invalid atomic ordering in ", name));
+                    return null;
+                };
+                r := ctx.builder.emitInst(sxir.InstRec{
+                    op = .atomic_rmw,
+                    ty = valTy,
+                    a = pc.ref,
+                    b = vc.ref,
+                    optTy = valTy,
+                    d = ord as u32,
+                    rmwKind = rmwKindOpt,
+                });
+                return sema_ctx.ExprVal{ ref = r, ty = valTy };
+            }
+        }
+        if slice.equal(name, "@atomicFence") and argsRange.len == 1 {
+            ord := parseAtomicOrdering(tree, tree.nodeIds.items[argsRange.start as i64]) ?? {
+                ctx.setErrAt(modId, nid, "invalid atomic ordering in @atomicFence");
+                return null;
+            };
+            ctx.builder.emitVoid(sxir.InstRec{ op = .atomic_fence, ty = ir_types.TYPE_VOID, aux = ord as u32 });
+            return sema_ctx.ExprVal{ ref = 0, ty = ir_types.TYPE_VOID };
+        }
         ctx.setErrAt(modId, nid, concat("unsupported builtin call: ", name));
+        return null;
+    }
+
+    private parseAtomicOrdering :: (tree: *ast.Ast, nid: ast.NodeId) -> ?sxir.AtomicOrdering {
+        nmOpt : ?string = null;
+        match tree.nodes.items[nid as i64].data {
+            case .enum_literal: |v| { nmOpt = v; }
+            case .field_access: |faIdx| { nmOpt = tree.fieldAccesses.items[faIdx as i64].field; }
+            else: {}
+        }
+        nm := nmOpt ?? return null;
+        if slice.equal(nm, "relaxed") or slice.equal(nm, "monotonic") { return .relaxed; }
+        if slice.equal(nm, "acquire") { return .acquire; }
+        if slice.equal(nm, "release") { return .release; }
+        if slice.equal(nm, "acqRel") or slice.equal(nm, "acq_rel") { return .acq_rel; }
+        if slice.equal(nm, "seqCst") or slice.equal(nm, "seq_cst") { return .seq_cst; }
+        return null;
+    }
+
+    private parseAtomicRmwBuiltin :: (name: string) -> ?sxir.AtomicRmwKind {
+        if slice.equal(name, "@atomicFetchAdd") { return .add; }
+        if slice.equal(name, "@atomicFetchSub") { return .sub; }
+        if slice.equal(name, "@atomicFetchAnd") { return .bit_and; }
+        if slice.equal(name, "@atomicFetchOr") { return .bit_or; }
+        if slice.equal(name, "@atomicFetchXor") { return .bit_xor; }
+        if slice.equal(name, "@atomicFetchMin") { return .min; }
+        if slice.equal(name, "@atomicFetchMax") { return .max; }
+        if slice.equal(name, "@atomicSwap") { return .xchg; }
         return null;
     }
 
@@ -6361,6 +6669,7 @@ sema_lower :: scope {
         // 3a. Protocol (interface) virtual method call (`alloc.allocBytes(...)`, `alloc.deallocBytes(...)`)!
         if ctx.irMod.types.kindOf(baseTy) == .struct_ty and ctx.irMod.types.types.items[baseTy as i64].isProtocol {
             if mIdx := findProtocolMethodIdx(ctx, baseTy, fa.field) {
+                if !demandProtocolMethod(ctx, baseTy, mIdx) { return null; }
                 pi := ctx.protocolInfoFor(baseTy)?!;
                 pm := pi.methods.items[mIdx as i64];
                 handleVal := recvVal.ref;
@@ -6370,7 +6679,8 @@ sema_lower :: scope {
                 pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
                 pVt := ctx.irMod.types.pointerTo(pi.vtableTy);
                 ctxPtr := ctx.builder.structGet(pVoid, handleVal, 0, baseTy);
-                vtPtr := ctx.builder.structGet(pVt, handleVal, 1, baseTy);
+                vtVoid := ctx.builder.structGet(pVoid, handleVal, 2, baseTy);
+                vtPtr := ctx.builder.conv(.bitcast, vtVoid, pVoid, pVt);
                 pFn := ctx.irMod.types.pointerTo(pm.fnPtrTy);
                 fnSlot := ctx.builder.structGep(pFn, vtPtr, mIdx, pi.vtableTy);
                 fnPtr := ctx.builder.load(pm.fnPtrTy, fnSlot);
@@ -6400,11 +6710,14 @@ sema_lower :: scope {
             }
         }
 
-        // 3b. Struct instance method!
         if ctx.irMod.types.kindOf(baseTy) == .struct_ty {
             if mNode := findStructMethod(ctx, baseTy, fa.field, false, false) {
                 si := ctx.structInfoFor(baseTy)?!;
                 return invokeAstFn(ctx, si.modId, si.scopeId, mNode, *si.subst, argsRange, recvVal, modId, nid);
+            }
+            if hit := findImplMethodForType(ctx, baseTy, fa.field) {
+                impSub := sema_ctx.TypeSubst{ selfType = baseTy };
+                return invokeAstFn(ctx, hit.modId, hit.scopeId, hit.fnNodeId, *impSub, argsRange, recvVal, modId, nid);
             }
             // Check callable struct field (`obj.callback(args)`)
             if fIdx := sema_types.findStructField(*ctx.irMod.types, baseTy, fa.field) {
