@@ -530,21 +530,8 @@ fn nameAuthoredOnlyPrivately(self: *Lowering, name: []const u8) bool {
     return any;
 }
 
-/// True when `name` is bound in the current lexical scope to a CALLABLE
-/// value — a fn-pointer or closure local. Such a binding shadows any
-/// same-named top-level fn in call position: the call must
-/// dispatch indirectly through the LOCAL, so every program-fn path — the
-/// non-transitive-visibility gate, the early pack/comptime/generic
-/// dispatch, and direct name dispatch — is skipped for it. Without this,
-/// an importer's unrelated module-scope `h` hijacks (or the visibility
-/// gate rejects) an imported module's own `h := ...; h(...)` sites.
-/// A pack-element alias is excluded (the substitution path owns it), as
-/// is a non-callable binding: it falls through to the program-fn paths and
-/// the trailing any-binding indirect-call fallback.
-/// Nearest-scope resolution: a nested local fn decl at a
-/// NEARER level owns the name — `lookupNearest` walks the chain once,
-/// consulting BOTH per-level namespaces, so an outer callable var never
-/// beats an inner nested fn (and vice versa).
+/// A local template or runtime callable shadows a module function in call
+/// position. A nearer nested function keeps its own direct dispatch.
 pub fn callableLocalShadow(self: *Lowering, name: []const u8) bool {
     const scope = self.scope orelse return false;
     const near = scope.lookupNearest(name) orelse return false;
@@ -555,7 +542,8 @@ pub fn callableLocalShadow(self: *Lowering, name: []const u8) bool {
         .binding => |b| b,
     };
     if (binding.alias_node != null and binding.alias_scope == null) return false;
-    return self.callableSigOf(self.bindingType(&binding)) != null;
+    const ty = self.bindingType(&binding);
+    return lower_template.of(self, ty) != null or self.callableSigOf(ty) != null;
 }
 
 /// Call the function a unique lambda's env `env_addr` belongs to. The value IS
