@@ -1,21 +1,5 @@
 #!/bin/bash
-# Lockstep parity gate for the self-hosted SX-Boot compiler core
-# (`compiler/imports.sx`, `compiler/ir/`, `compiler/sema/`, `compiler/driver/main.sx`).
-#
-# Usage:
-#   bash tests/selfhost_core_parity.sh
-#
-# Verifies:
-#   1. `compiler/boot_lint.sx` passes with 0 violations on all new compiler files.
-#   2. `sx-boot` builds cleanly from `compiler/driver/main.sx`.
-#   3. Every locked example in `tests/selfhost_core_locked.txt` (82/82) produces:
-#      - byte-for-byte deterministic SXIR v1 passing `sxir.decode`
-#      - a statically linked zero-libc Linux ELF64 executable matching `$SX_BIN build`
-#        exit code and stdout byte-for-byte
-#   4. Multi-file import graphs (relative, namespaced, diamond dedup, cycle, generics,
-#      `List(T)`, `mem.alloc`, `slice.equal`, optionals, errors) match `$SX_BIN build`.
-#   5. Invalid programs (undefined identifier, type mismatch, wrong arity) exit non-zero.
-
+# Usage: bash tests/selfhost_core_parity.sh
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -52,7 +36,6 @@ sx_build() {
     fi
 }
 
-# 1. Boot-dialect lint gate on all new compiler files.
 sx_build compiler/boot_lint.sx "$WORK/boot_lint"
 "$WORK/boot_lint" \
     compiler/imports.sx \
@@ -61,11 +44,9 @@ sx_build compiler/boot_lint.sx "$WORK/boot_lint"
     compiler/driver/*.sx
 echo "selfhost_core_parity: boot_lint OK"
 
-# 2. Build the self-hosted `sx-boot` compiler driver.
 sx_build compiler/driver/main.sx "$WORK/sx-boot"
 echo "selfhost_core_parity: built sx-boot"
 
-# 3. Compile and run all locked examples (oracle, deterministic SXIR v1 x2, static ELF64).
 ORACLE_DIR="$WORK/oracle"
 IR_DIR="$WORK/ir"
 ELF_DIR="$WORK/elf"
@@ -174,7 +155,6 @@ if failed:
     sys.exit(1)
 PY
 
-# 4. Verify x86_64 static ELF64 emission format without launching an x86 VM on macOS.
 "$WORK/sx-boot" build-native --arch x86_64 examples/basic/0010-basic-basic.sx -o "$WORK/probe.x86_64"
 x86_info="$(file "$WORK/probe.x86_64")"
 if [[ "$x86_info" != *"x86-64"* ]] || [[ "$x86_info" != *"statically linked"* ]]; then
@@ -183,7 +163,6 @@ if [[ "$x86_info" != *"x86-64"* ]] || [[ "$x86_info" != *"statically linked"* ]]
 fi
 echo "selfhost_core_parity: x86_64 static ELF64 emission OK"
 
-# 5. Multi-file import graph parity test.
 MULTI="$WORK/multi"
 mkdir -p "$MULTI/pkg" "$MULTI/elf" "$MULTI/oracle"
 
@@ -326,7 +305,6 @@ if got_rc != orun.returncode or got_out != orun.stdout:
 print(f"selfhost_core_parity [{arch}]: multi-file/import/generics parity OK")
 PY
 
-# 6. Negative diagnostic checks (must exit non-zero with clear error messages).
 NEG="$WORK/neg"
 mkdir -p "$NEG"
 
@@ -380,7 +358,6 @@ check_reject "wrong_arity_few"  "$NEG/wrong_arity_few.sx"  "missing required arg
 check_reject "wrong_arity_many" "$NEG/wrong_arity_many.sx" "too many arguments"
 echo "selfhost_core_parity: negative checks (4/4) OK"
 
-# 7. Additional parity and rejection checks (context defaults, slice/match/lambda/type lowering, invalid programs).
 check_reject "reserved_name"       "examples/types/0125-types-type-named-var-rejected.sx"            "reserved type name"
 check_reject "unknown_gen_field"   "examples/types/0171-types-undeclared-type-in-generic-struct-field.sx" "unknown field type"
 check_reject "enum_variant_assign" "examples/types/0185-types-payload-enum-member-assign-rejected.sx" "cannot assign directly to enum variant payload"
