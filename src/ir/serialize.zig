@@ -555,7 +555,9 @@ const Encoder = struct {
         }
     }
 
-    fn writeConst(self: *Encoder, tt: *const TypeTable, ty: TypeId, cv: WireConst) !void {
+    const ConstWriteError = Allocator.Error || error{InvalidConstant};
+
+    fn writeConst(self: *Encoder, tt: *const TypeTable, ty: TypeId, cv: WireConst) ConstWriteError!void {
         switch (cv) {
             .int => |v| {
                 try self.writeU8(@intFromEnum(ConstTag.int));
@@ -584,8 +586,15 @@ const Encoder = struct {
             .aggregate => |elems| {
                 try self.writeU8(@intFromEnum(ConstTag.aggregate));
                 try self.writeU32(@intCast(elems.len));
+                const head_tag: ?i64 = if (elems.len >= 1 and elems[0] == .int) elems[0].int else null;
                 for (elems, 0..) |e, idx| {
-                    const fty = aggregateElemType(tt, ty, elems, idx);
+                    const fty = aggregateElemType(tt, ty, head_tag, idx) orelse {
+                        std.debug.print(
+                            "error: cannot serialize aggregate constant element {d} of type '{s}'\n",
+                            .{ idx, tt.typeName(ty) },
+                        );
+                        return error.InvalidConstant;
+                    };
                     try self.writeConst(tt, fty, e);
                 }
             },
@@ -614,49 +623,51 @@ const Encoder = struct {
     }
 };
 
-fn aggregateElemType(tt: *const TypeTable, ty: TypeId, elems: []const WireConst, idx: usize) TypeId {
+fn aggregateElemType(tt: *const TypeTable, ty: TypeId, head_tag: ?i64, idx: usize) ?TypeId {
     const cty = tt.canonicalType(ty);
     return switch (tt.get(cty)) {
-        .@"struct" => |s| if (idx < s.fields.len) s.fields[idx].ty else .i64,
-        .array => |a| a.element,
-        .vector => |v| v.element,
-        .slice => |s| if (idx == 0) .usize else s.len_type,
-        .optional => |o| if (tt.optionalShape(o.child) == .slice)
-            (if (idx == 0) .usize else tt.lenTypeOf(o.child))
-        else
-            (if (idx == 0) o.child else .bool),
+        .any => if (idx == 0) .usize else if (idx == 1) .type_value else null,
+        .closure => if (idx < 2) .usize else null,
+        .@"struct" => |s| if (idx < s.fields.len) s.fields[idx].ty else null,
+        .array => |a| if (idx < @as(usize, @intCast(a.storageLen()))) a.element else null,
+        .vector => |v| if (idx < v.length) v.element else null,
+        .slice => |s| if (idx == 0) .usize else if (idx == 1) s.len_type else null,
+        .optional => |o| switch (tt.optionalShape(o.child)) {
+            .slice, .pointer_word => aggregateElemType(tt, o.child, head_tag, idx),
+            .flag => if (idx == 0) o.child else if (idx == 1) .bool else null,
+            .high_bit => null,
+        },
         .@"enum" => |e| blk: {
+            if (e.layout) |lt| break :blk aggregateElemType(tt, lt, head_tag, idx);
             if (idx == 0) break :blk e.tag_type;
-            if (elems.len >= 1) switch (elems[0]) {
-                .int => |tag_val| {
+            if (idx == 1) {
+                if (head_tag) |tag_val| {
                     for (0..e.variants.len) |vi| {
                         if (tt.memberValue(cty, @intCast(vi)) == tag_val) {
                             break :blk e.variants[vi].payload;
                         }
                     }
-                },
-                else => {},
-            };
-            break :blk .i64;
+                }
+            }
+            break :blk null;
         },
         .@"error" => blk: {
             if (idx == 0) break :blk .u32;
-            if (elems.len >= 1) switch (elems[0]) {
-                .int => |m| {
+            if (idx == 1) {
+                if (head_tag) |m| {
                     if (m >= 0 and @as(usize, @intCast(m)) < tt.tags.payloads.items.len) {
                         break :blk tt.memberPayload(@intCast(m));
                     }
-                },
-                else => {},
-            };
-            break :blk .i64;
+                }
+            }
+            break :blk null;
         },
         .failable => |f| blk: {
             const n = tt.failableValueSlotCount(f);
-            break :blk if (idx < n) tt.failableValueSlotType(f, idx) else f.err;
+            break :blk if (idx < n) tt.failableValueSlotType(f, idx) else if (idx == n) f.err else null;
         },
         .@"union" => .u8,
-        else => .i64,
+        else => null,
     };
 }
 
@@ -1139,46 +1150,6 @@ fn encodeInst(enc: *Encoder, tt: *const TypeTable, ins: inst.Inst) !void {
     }
 }
 
-fn aggregateValueElemType(tt: *const TypeTable, ty: TypeId, elems: []const comptime_value.Value, idx: usize) TypeId {
-    const cty = tt.canonicalType(ty);
-    return switch (tt.get(cty)) {
-        .@"struct" => |s| if (idx < s.fields.len) s.fields[idx].ty else .i64,
-        .array => |a| a.element,
-        .vector => |v| v.element,
-        .slice => |s| if (idx == 0) .usize else s.len_type,
-        .optional => |o| if (tt.optionalShape(o.child) == .slice)
-            (if (idx == 0) .usize else tt.lenTypeOf(o.child))
-        else
-            (if (idx == 0) o.child else .bool),
-        .@"enum" => |e| blk: {
-            if (idx == 0) break :blk e.tag_type;
-            if (elems.len >= 1) if (elems[0].asInt()) |tag_val| {
-                for (0..e.variants.len) |vi| {
-                    if (tt.memberValue(cty, @intCast(vi)) == tag_val) {
-                        break :blk e.variants[vi].payload;
-                    }
-                }
-            };
-            break :blk .i64;
-        },
-        .@"error" => blk: {
-            if (idx == 0) break :blk .u32;
-            if (elems.len >= 1) if (elems[0].asInt()) |m| {
-                if (m >= 0 and @as(usize, @intCast(m)) < tt.tags.payloads.items.len) {
-                    break :blk tt.memberPayload(@intCast(m));
-                }
-            };
-            break :blk .i64;
-        },
-        .failable => |f| blk: {
-            const n = tt.failableValueSlotCount(f);
-            break :blk if (idx < n) tt.failableValueSlotType(f, idx) else f.err;
-        },
-        .@"union" => .u8,
-        else => .i64,
-    };
-}
-
 const ConstLowerer = struct {
     alloc: Allocator,
     mod: *Module,
@@ -1279,8 +1250,15 @@ const ConstLowerer = struct {
                     }
                 }
                 const out = try self.alloc.alloc(WireConst, elems.len);
+                const head_tag: ?i64 = if (elems.len >= 1) elems[0].asInt() else null;
                 for (elems, 0..) |e, i| {
-                    const fty = aggregateValueElemType(tt, ty, elems, i);
+                    const fty = aggregateElemType(tt, ty, head_tag, i) orelse {
+                        std.debug.print(
+                            "error: comptime init of '{s}' produced aggregate element {d} with no field type in '{s}'\n",
+                            .{ global_name, i, tt.typeName(ty) },
+                        );
+                        return error.ComptimeInitFailed;
+                    };
                     out[i] = try self.fromValue(e, fty, global_name);
                 }
                 break :blk .{ .aggregate = out };
@@ -1487,4 +1465,40 @@ test "wire enums pin explicit values for builtins and metadata" {
     try std.testing.expectEqual(@as(u8, 1), @intFromEnum(wireLinkage(.external)));
     try std.testing.expectEqual(@as(u8, 4), @intFromEnum(wireAtomicOrdering(.seqCst)));
     try std.testing.expectEqual(@as(u8, 7), @intFromEnum(wireAtomicRmwKind(.xchg)));
+}
+
+test "aggregateElemType resolves payload types and rejects unknown elements" {
+    var tt = TypeTable.init(std.testing.allocator);
+    defer tt.deinit();
+
+    const s_fields = [_]TypeInfo.StructInfo.Field{
+        .{ .name = tt.internString("a"), .ty = .f32 },
+        .{ .name = tt.internString("b"), .ty = .bool },
+    };
+    const s_ty = tt.intern(.{ .@"struct" = .{ .name = tt.internString("S"), .fields = &s_fields } });
+    try std.testing.expectEqual(@as(?TypeId, .f32), aggregateElemType(&tt, s_ty, null, 0));
+    try std.testing.expectEqual(@as(?TypeId, .bool), aggregateElemType(&tt, s_ty, null, 1));
+    try std.testing.expectEqual(@as(?TypeId, null), aggregateElemType(&tt, s_ty, null, 2));
+
+    const variants = [_]TypeInfo.EnumInfo.Variant{
+        .{ .name = tt.internString("circle"), .payload = .f32 },
+        .{ .name = tt.internString("none"), .payload = .void },
+    };
+    const e_ty = tt.intern(.{ .@"enum" = .{ .name = tt.internString("Shape"), .tag_type = .i32, .variants = &variants } });
+    try std.testing.expectEqual(@as(?TypeId, .i32), aggregateElemType(&tt, e_ty, 0, 0));
+    try std.testing.expectEqual(@as(?TypeId, .f32), aggregateElemType(&tt, e_ty, 0, 1));
+    try std.testing.expectEqual(@as(?TypeId, null), aggregateElemType(&tt, e_ty, 99, 1));
+    try std.testing.expectEqual(@as(?TypeId, null), aggregateElemType(&tt, e_ty, 0, 2));
+
+    const u_fields = [_]TypeInfo.StructInfo.Field{
+        .{ .name = tt.internString("x"), .ty = .f32 },
+    };
+    const u_ty = tt.intern(.{ .@"union" = .{ .name = tt.internString("U"), .fields = &u_fields } });
+    try std.testing.expectEqual(@as(?TypeId, .u8), aggregateElemType(&tt, u_ty, null, 0));
+    try std.testing.expectEqual(@as(?TypeId, null), aggregateElemType(&tt, .i64, null, 0));
+
+    var enc = Encoder{ .alloc = std.testing.allocator };
+    defer enc.buf.deinit(std.testing.allocator);
+    const bad = [_]WireConst{ .{ .int = 99 }, .{ .float = 1.5 } };
+    try std.testing.expectError(error.InvalidConstant, enc.writeConst(&tt, e_ty, .{ .aggregate = &bad }));
 }
