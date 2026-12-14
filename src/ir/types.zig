@@ -1074,6 +1074,18 @@ pub const TypeTable = struct {
         return out;
     }
 
+    /// Byte offset of the error slot inside a failable value.
+    pub fn failableErrorOffset(self: *const TypeTable, f: TypeInfo.FailableInfo) usize {
+        var off: usize = 0;
+        const n = self.failableValueSlotCount(f);
+        for (0..n) |i| {
+            const fty = self.failableValueSlotType(f, i);
+            off = std.mem.alignForward(usize, off, self.typeAlignBytes(fty));
+            off += self.typeSizeBytes(fty);
+        }
+        return std.mem.alignForward(usize, off, self.typeAlignBytes(f.err));
+    }
+
     /// Intern an anonymous shape by its ordered members, retaining nested
     /// construction handles. `sameType` compares their canonical shapes.
     /// Slices inside `info` must outlive the table.
@@ -2391,19 +2403,8 @@ pub const TypeTable = struct {
                 break :blk std.math.ceilPowerOfTwo(usize, raw) catch raw;
             },
             .failable => |f| blk: {
-                var offset: usize = 0;
-                var max_a: usize = 1;
-                const n = self.failableValueSlotCount(f);
-                var i: usize = 0;
-                while (i < n + 1) : (i += 1) {
-                    const fty = if (i < n) self.failableValueSlotType(f, i) else f.err;
-                    const fs = self.typeSizeBytes(fty);
-                    const fa = self.typeAlignBytes(fty);
-                    if (fa > max_a) max_a = fa;
-                    offset = (offset + fa - 1) & ~(fa - 1);
-                    offset += fs;
-                }
-                break :blk if (offset == 0) 0 else (offset + max_a - 1) & ~(max_a - 1);
+                const end = self.failableErrorOffset(f) + self.typeSizeBytes(f.err);
+                break :blk if (end == 0) 0 else std.mem.alignForward(usize, end, self.typeAlignBytes(ty));
             },
             .any => 2 * ptr_size, // {type_tag, data_ptr}
             .protocol => 3 * ptr_size, // {ctx, typeId, vtable}
