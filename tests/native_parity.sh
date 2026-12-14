@@ -118,9 +118,50 @@ if failed:
 PY
 }
 
+check_reject() {
+    local arch="$1" triple="$2" label="$3" src="$4" needle="$5"
+    local sxir="$work/reject_${arch}_${label}.sxir"
+    local out_bin="$work/reject_${arch}_${label}.elf"
+    "$sx" ir-bin --target "$triple" "$src" -o "$sxir"
+    local out=""
+    local rc=0
+    set +e
+    out="$("$work/sx-native" --arch "$arch" "$sxir" -o "$out_bin" 2>&1)"
+    rc=$?
+    set -e
+    if [ "$rc" -eq 0 ] || [[ "$out" != *"$needle"* ]]; then
+        echo "FAIL [$arch] reject/$label: rc=$rc out=$out (expected non-zero containing '$needle')" >&2
+        exit 1
+    fi
+}
+
+run_reject_checks() {
+    local arch="$1" triple="$2"
+    cat > "$work/probe_extern.sx" << 'EOF'
+@import "modules/std.sx";
+main :: () {
+    print("{}\n", c.access("/nonexistent-sx-probe", 0));
+}
+EOF
+    cat > "$work/probe_builtin.sx" << 'EOF'
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+main :: () {
+    x : f64 = 1.0;
+    print("{}\n", math.sin(x));
+}
+EOF
+    check_reject "$arch" "$triple" "extern" "$work/probe_extern.sx" "unsupported extern function: access"
+    check_reject "$arch" "$triple" "builtin" "$work/probe_builtin.sx" "unsupported builtin: math_sin"
+    check_reject "$arch" "$triple" "opcode" "examples/generics/0201-generics-generic-struct.sx" "unsupported opcode: vec_splat"
+    echo "native_parity [$arch]: unsupported extern/builtin/opcode rejection OK"
+}
+
 if [ "$arch_mode" = "arm64" ] || [ "$arch_mode" = "both" ]; then
     run_arch arm64 aarch64-linux "$arm64_vm"
+    run_reject_checks arm64 aarch64-linux
 fi
 if [ "$arch_mode" = "x86_64" ] || [ "$arch_mode" = "both" ]; then
     run_arch x86_64 x86_64-linux "$x86_vm"
+    run_reject_checks x86_64 x86_64-linux
 fi
