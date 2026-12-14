@@ -49,6 +49,140 @@ pub const TypeKind = enum(u8) {
     unresolved = 26,
 };
 
+pub const OptShape = enum(u8) {
+    flag = 0,
+    pointer_word = 1,
+    high_bit = 2,
+    slice = 3,
+};
+
+pub const CallConv = enum(u8) {
+    default = 0,
+    c = 1,
+    win64 = 2,
+};
+
+pub const Linkage = enum(u8) {
+    internal = 0,
+    external = 1,
+    private = 2,
+};
+
+pub const LayoutQuery = enum(u8) {
+    size = 0,
+    alignment = 1,
+};
+
+pub const ConformanceRow = enum(u8) {
+    vtable = 0,
+    bit = 1,
+};
+
+pub const AtomicOrdering = enum(u8) {
+    relaxed = 0,
+    acquire = 1,
+    release = 2,
+    acq_rel = 3,
+    seq_cst = 4,
+};
+
+pub const AtomicRmwKind = enum(u8) {
+    add = 0,
+    sub = 1,
+    bit_and = 2,
+    bit_or = 3,
+    bit_xor = 4,
+    min = 5,
+    max = 6,
+    xchg = 7,
+};
+
+pub const AsmOperandRole = enum(u8) {
+    out_value = 0,
+    out_place = 1,
+    input = 2,
+};
+
+pub const TypeCategory = enum(u8) {
+    int = 0,
+    signed = 1,
+    unsigned = 2,
+    @"struct" = 3,
+    @"enum" = 4,
+    @"union" = 5,
+    slice = 6,
+    array = 7,
+    pointer = 8,
+    vector = 9,
+    optional = 10,
+    @"error" = 11,
+    closure = 12,
+};
+
+pub const Builtin = enum(u16) {
+    math_sqrt = 0,
+    math_abs = 1,
+    math_floor = 2,
+    math_ceil = 3,
+    math_trunc = 4,
+    math_round = 5,
+    math_copysign = 6,
+    math_fma = 7,
+    math_sin = 8,
+    math_cos = 9,
+    math_tan = 10,
+    math_asin = 11,
+    math_acos = 12,
+    math_atan = 13,
+    math_atan2 = 14,
+    math_exp = 15,
+    math_exp2 = 16,
+    math_log = 17,
+    math_log2 = 18,
+    math_log10 = 19,
+    math_pow = 20,
+    math_add_overflow = 21,
+    math_sub_overflow = 22,
+    math_mul_overflow = 23,
+    math_saturating_add = 24,
+    math_saturating_sub = 25,
+    bit_leading_zeros = 26,
+    bit_trailing_zeros = 27,
+    bit_count_ones = 28,
+    bit_byte_swap = 29,
+    bit_reverse = 30,
+    bit_rotate_left = 31,
+    bit_rotate_right = 32,
+    simd_mask = 33,
+    simd_select = 34,
+    simd_min = 35,
+    simd_max = 36,
+    simd_reduce_add = 37,
+    simd_reduce_min = 38,
+    simd_reduce_max = 39,
+    trap = 40,
+    mem_copy = 41,
+    mem_move = 42,
+    mem_set = 43,
+    mem_cmp = 44,
+    size_of = 45,
+    align_of = 46,
+    type_name = 47,
+    is_unsigned = 48,
+    read_integer = 49,
+    rt_size_of = 50,
+    rt_align_of = 51,
+    rt_is_flags = 52,
+    rt_member_count = 53,
+    rt_variant_tag_type = 54,
+    rt_slice_len_info = 55,
+    rt_optional_probe = 56,
+    rt_type_eq = 57,
+    rt_member_type = 58,
+    rt_field_offset = 59,
+    type_info = 60,
+};
+
 pub const OpCode = enum(u8) {
     const_int = 0,
     const_float = 1,
@@ -179,6 +313,160 @@ pub const ConstTag = enum(u8) {
     global_ref = 10,
 };
 
+fn wireOptShape(s: types.OptionalShape) OptShape {
+    return switch (s) {
+        .flag => .flag,
+        .pointer_word => .pointer_word,
+        .high_bit => .high_bit,
+        .slice => .slice,
+    };
+}
+
+fn wireCallConv(cc: TypeInfo.CallConv) CallConv {
+    return switch (cc) {
+        .default => .default,
+        .c => .c,
+        .win64 => .win64,
+    };
+}
+
+fn wireLinkage(l: inst.Function.Linkage) Linkage {
+    return switch (l) {
+        .internal => .internal,
+        .external => .external,
+        .private => .private,
+    };
+}
+
+fn wireLayoutQuery(q: inst.SetLayoutOf.Query) LayoutQuery {
+    return switch (q) {
+        .size => .size,
+        .alignment => .alignment,
+    };
+}
+
+fn wireConformanceRow(r: inst.ConformanceLookup.Row) ConformanceRow {
+    return switch (r) {
+        .vtable => .vtable,
+        .bit => .bit,
+    };
+}
+
+fn wireAtomicOrdering(o: inst.AtomicOrdering) AtomicOrdering {
+    return switch (o) {
+        .relaxed => .relaxed,
+        .acquire => .acquire,
+        .release => .release,
+        .acqRel => .acq_rel,
+        .seqCst => .seq_cst,
+    };
+}
+
+fn wireAtomicRmwKind(k: inst.RmwKind) AtomicRmwKind {
+    return switch (k) {
+        .add => .add,
+        .sub => .sub,
+        .@"and" => .bit_and,
+        .@"or" => .bit_or,
+        .xor => .bit_xor,
+        .min => .min,
+        .max => .max,
+        .xchg => .xchg,
+    };
+}
+
+fn wireAsmOperandRole(r: inst.InlineAsm.AsmOperand.Role) AsmOperandRole {
+    return switch (r) {
+        .out_value => .out_value,
+        .out_place => .out_place,
+        .input => .input,
+    };
+}
+
+fn wireTypeCategory(c: types.TypeCategory) TypeCategory {
+    return switch (c) {
+        .int => .int,
+        .signed => .signed,
+        .unsigned => .unsigned,
+        .@"struct" => .@"struct",
+        .@"enum" => .@"enum",
+        .@"union" => .@"union",
+        .slice => .slice,
+        .array => .array,
+        .pointer => .pointer,
+        .vector => .vector,
+        .optional => .optional,
+        .@"error" => .@"error",
+        .closure => .closure,
+    };
+}
+
+fn wireBuiltin(b: inst.BuiltinId) Builtin {
+    return switch (b) {
+        .math_sqrt => .math_sqrt,
+        .math_abs => .math_abs,
+        .math_floor => .math_floor,
+        .math_ceil => .math_ceil,
+        .math_trunc => .math_trunc,
+        .math_round => .math_round,
+        .math_copysign => .math_copysign,
+        .math_fma => .math_fma,
+        .math_sin => .math_sin,
+        .math_cos => .math_cos,
+        .math_tan => .math_tan,
+        .math_asin => .math_asin,
+        .math_acos => .math_acos,
+        .math_atan => .math_atan,
+        .math_atan2 => .math_atan2,
+        .math_exp => .math_exp,
+        .math_exp2 => .math_exp2,
+        .math_log => .math_log,
+        .math_log2 => .math_log2,
+        .math_log10 => .math_log10,
+        .math_pow => .math_pow,
+        .math_add_overflow => .math_add_overflow,
+        .math_sub_overflow => .math_sub_overflow,
+        .math_mul_overflow => .math_mul_overflow,
+        .math_saturating_add => .math_saturating_add,
+        .math_saturating_sub => .math_saturating_sub,
+        .bit_leading_zeros => .bit_leading_zeros,
+        .bit_trailing_zeros => .bit_trailing_zeros,
+        .bit_count_ones => .bit_count_ones,
+        .bit_byte_swap => .bit_byte_swap,
+        .bit_reverse => .bit_reverse,
+        .bit_rotate_left => .bit_rotate_left,
+        .bit_rotate_right => .bit_rotate_right,
+        .simd_mask => .simd_mask,
+        .simd_select => .simd_select,
+        .simd_min => .simd_min,
+        .simd_max => .simd_max,
+        .simd_reduce_add => .simd_reduce_add,
+        .simd_reduce_min => .simd_reduce_min,
+        .simd_reduce_max => .simd_reduce_max,
+        .trap => .trap,
+        .mem_copy => .mem_copy,
+        .mem_move => .mem_move,
+        .mem_set => .mem_set,
+        .mem_cmp => .mem_cmp,
+        .@"@sizeOf" => .size_of,
+        .@"@alignOf" => .align_of,
+        .type_name => .type_name,
+        .is_unsigned => .is_unsigned,
+        .read_integer => .read_integer,
+        .@"rt_@sizeOf" => .rt_size_of,
+        .@"rt_@alignOf" => .rt_align_of,
+        .rt_is_flags => .rt_is_flags,
+        .rt_member_count => .rt_member_count,
+        .rt_variant_tag_type => .rt_variant_tag_type,
+        .rt_slice_len_info => .rt_slice_len_info,
+        .rt_optional_probe => .rt_optional_probe,
+        .rt_type_eq => .rt_type_eq,
+        .rt_member_type => .rt_member_type,
+        .rt_field_offset => .rt_field_offset,
+        .@"@typeInfo" => .type_info,
+    };
+}
+
 const Encoder = struct {
     alloc: Allocator,
     buf: std.ArrayList(u8) = .empty,
@@ -217,6 +505,24 @@ const Encoder = struct {
     fn writeRefs(self: *Encoder, refs: []const Ref) !void {
         try self.writeU32(@intCast(refs.len));
         for (refs) |r| try self.writeU32(r.index());
+    }
+
+    fn writeOptRef(self: *Encoder, r: Ref) !void {
+        if (r != .none) {
+            try self.writeU8(1);
+            try self.writeU32(r.index());
+        } else {
+            try self.writeU8(0);
+        }
+    }
+
+    fn writeOptType(self: *Encoder, ty: ?TypeId) !void {
+        if (ty) |t| {
+            try self.writeU8(1);
+            try self.writeU32(t.index());
+        } else {
+            try self.writeU8(0);
+        }
     }
 
     fn writeConst(self: *Encoder, tt: *const TypeTable, ty: TypeId, cv: ConstantValue) !void {
@@ -299,7 +605,7 @@ fn safeTypeAlign(tt: *const TypeTable, id: TypeId) u32 {
     };
 }
 
-fn encodeType(enc: *Encoder, tt: *const TypeTable, id: TypeId) !void {
+fn encodeType(enc: *Encoder, tt: *const TypeTable, id: TypeId, display_name: StringId) !void {
     const info = tt.get(id);
     const kind: TypeKind = switch (info) {
         .signed => .signed,
@@ -333,13 +639,18 @@ fn encodeType(enc: *Encoder, tt: *const TypeTable, id: TypeId) !void {
     try enc.writeU8(@intFromEnum(kind));
     try enc.writeU32(safeTypeSize(tt, id));
     try enc.writeU32(safeTypeAlign(tt, id));
+    try enc.writeU32(display_name.index());
+    try enc.writeU32(tt.canonicalType(id).index());
 
     switch (info) {
         .signed => |w| try enc.writeU8(w),
         .unsigned => |w| try enc.writeU8(w),
         .@"struct" => |s| {
             try enc.writeU32(s.name.index());
-            try enc.writeU8(@intFromBool(s.is_protocol));
+            var sflags: u8 = 0;
+            if (s.is_protocol) sflags |= 1 << 0;
+            if (tt.isAnonStruct(id)) sflags |= 1 << 1;
+            try enc.writeU8(sflags);
             try enc.writeU32(@intCast(s.fields.len));
             for (s.fields, 0..) |f, fi| {
                 const off = tt.memberOffsetBytes(id, @intCast(fi)).?;
@@ -352,7 +663,10 @@ fn encodeType(enc: *Encoder, tt: *const TypeTable, id: TypeId) !void {
             try enc.writeU32(e.name.index());
             try enc.writeU32(e.tag_type.index());
             const has_payload = e.hasPayload();
-            try enc.writeU8(@intFromBool(has_payload));
+            var eflags: u8 = 0;
+            if (has_payload) eflags |= 1 << 0;
+            if (e.is_flags) eflags |= 1 << 1;
+            try enc.writeU8(eflags);
             const payload_off: u32 = if (has_payload) @intCast(tt.payloadOffset(e)) else 0;
             try enc.writeU32(payload_off);
             try enc.writeU32(@intCast(e.variants.len));
@@ -375,6 +689,7 @@ fn encodeType(enc: *Encoder, tt: *const TypeTable, id: TypeId) !void {
             try enc.writeU32(a.element.index());
             try enc.writeU32(a.length);
             try enc.writeU32(a.storageLen());
+            try enc.writeU8(@intFromBool(a.sentinel != null));
         },
         .slice => |s| {
             try enc.writeU32(s.element.index());
@@ -391,8 +706,9 @@ fn encodeType(enc: *Encoder, tt: *const TypeTable, id: TypeId) !void {
             const shape = tt.optionalShape(o.child);
             const child_sz = safeTypeSize(tt, o.child);
             try enc.writeU32(o.child.index());
-            try enc.writeU8(@intFromEnum(shape));
+            try enc.writeU8(@intFromEnum(wireOptShape(shape)));
             try enc.writeU32(if (shape == .flag) child_sz else 0);
+            try enc.writeI64(tt.optionalProbe(id) orelse 0);
         },
         .failable => |f| {
             try enc.writeU32(f.value.index());
@@ -401,7 +717,7 @@ fn encodeType(enc: *Encoder, tt: *const TypeTable, id: TypeId) !void {
         },
         .function => |fn_info| {
             try enc.writeU32(fn_info.ret.index());
-            try enc.writeU8(@intFromEnum(fn_info.call_conv));
+            try enc.writeU8(@intFromEnum(wireCallConv(fn_info.call_conv)));
             try enc.writeU8(@intFromBool(fn_info.is_c_variadic));
             try enc.writeU32(@intCast(fn_info.params.len));
             for (fn_info.params) |p| try enc.writeU32(p.index());
@@ -553,7 +869,7 @@ fn encodeInst(enc: *Encoder, ins: inst.Inst) !void {
         .const_type => |t| try enc.writeU32(t.index()),
         .open_set_layout => |x| {
             try enc.writeU32(x.measured.index());
-            try enc.writeU8(@intFromEnum(x.query));
+            try enc.writeU8(@intFromEnum(wireLayoutQuery(x.query)));
         },
         .open_set_tag_of => |x| {
             try enc.writeU32(x.set.index());
@@ -568,7 +884,7 @@ fn encodeInst(enc: *Encoder, ins: inst.Inst) !void {
             try enc.writeU32(x.contract.index());
             try enc.writeU32(x.tag.index());
             try enc.writeU32(x.table.index());
-            try enc.writeU8(@intFromEnum(x.row));
+            try enc.writeU8(@intFromEnum(wireConformanceRow(x.row)));
         },
         .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor, .shl, .shr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .bool_and, .bool_or, .index_get, .index_gep, .optional_coalesce, .vec_extract => |b| {
             try enc.writeU32(b.lhs.index());
@@ -594,7 +910,7 @@ fn encodeInst(enc: *Encoder, ins: inst.Inst) !void {
         .store, .volatile_store => |s| {
             try enc.writeU32(s.ptr.index());
             try enc.writeU32(s.val.index());
-            try enc.writeU32(s.val_ty.index());
+            try enc.writeOptType(if (s.val_ty == .void) null else s.val_ty);
         },
         .va_copy => |v| {
             try enc.writeU32(v.dst.index());
@@ -602,45 +918,40 @@ fn encodeInst(enc: *Encoder, ins: inst.Inst) !void {
         },
         .atomic_load => |a| {
             try enc.writeU32(a.ptr.index());
-            try enc.writeU8(@intFromEnum(a.ordering));
+            try enc.writeU8(@intFromEnum(wireAtomicOrdering(a.ordering)));
         },
         .atomic_store => |a| {
             try enc.writeU32(a.ptr.index());
             try enc.writeU32(a.val.index());
-            try enc.writeU32(a.val_ty.index());
-            try enc.writeU8(@intFromEnum(a.ordering));
+            try enc.writeOptType(if (a.val_ty == .void) null else a.val_ty);
+            try enc.writeU8(@intFromEnum(wireAtomicOrdering(a.ordering)));
         },
         .atomic_rmw => |a| {
             try enc.writeU32(a.ptr.index());
             try enc.writeU32(a.operand.index());
-            try enc.writeU32(a.val_ty.index());
-            try enc.writeU8(@intFromEnum(a.ordering));
-            try enc.writeU8(@intFromEnum(a.kind));
+            try enc.writeOptType(if (a.val_ty == .void) null else a.val_ty);
+            try enc.writeU8(@intFromEnum(wireAtomicOrdering(a.ordering)));
+            try enc.writeU8(@intFromEnum(wireAtomicRmwKind(a.kind)));
         },
         .atomic_cmpxchg => |a| {
             try enc.writeU32(a.ptr.index());
             try enc.writeU32(a.cmp.index());
             try enc.writeU32(a.new.index());
-            try enc.writeU32(a.val_ty.index());
-            try enc.writeU8(@intFromEnum(a.success_ordering));
-            try enc.writeU8(@intFromEnum(a.failure_ordering));
+            try enc.writeOptType(if (a.val_ty == .void) null else a.val_ty);
+            try enc.writeU8(@intFromEnum(wireAtomicOrdering(a.success_ordering)));
+            try enc.writeU8(@intFromEnum(wireAtomicOrdering(a.failure_ordering)));
             try enc.writeU8(@intFromBool(a.weak));
         },
-        .atomic_fence => |a| try enc.writeU8(@intFromEnum(a.ordering)),
+        .atomic_fence => |a| try enc.writeU8(@intFromEnum(wireAtomicOrdering(a.ordering))),
         .struct_init => |agg| try enc.writeRefs(agg.fields),
         .struct_get, .struct_gep, .enum_payload, .union_get, .union_gep => |fa| {
             try enc.writeU32(fa.base.index());
             try enc.writeU32(fa.field_index);
-            if (fa.base_type) |bt| {
-                try enc.writeU8(1);
-                try enc.writeU32(bt.index());
-            } else {
-                try enc.writeU8(0);
-            }
+            try enc.writeOptType(fa.base_type);
         },
         .enum_init => |ei| {
             try enc.writeI64(ei.tag);
-            try enc.writeU32(ei.payload.index());
+            try enc.writeOptRef(ei.payload);
         },
         .subslice => |ss| {
             try enc.writeU32(ss.base.index());
@@ -662,7 +973,7 @@ fn encodeInst(enc: *Encoder, ins: inst.Inst) !void {
             try enc.writeRefs(ci.args);
         },
         .call_builtin => |cb| {
-            try enc.writeU16(@intFromEnum(cb.builtin));
+            try enc.writeU16(@intFromEnum(wireBuiltin(cb.builtin)));
             try enc.writeRefs(cb.args);
         },
         .call_llvm_intrinsic => |cl| {
@@ -689,10 +1000,10 @@ fn encodeInst(enc: *Encoder, ins: inst.Inst) !void {
             try enc.writeU8(@intFromBool(ia.has_side_effects));
             try enc.writeU32(@intCast(ia.operands.len));
             for (ia.operands) |opnd| {
-                try enc.writeU8(@intFromEnum(opnd.role));
+                try enc.writeU8(@intFromEnum(wireAsmOperandRole(opnd.role)));
                 try enc.writeU32(opnd.name.index());
                 try enc.writeU32(opnd.constraint.index());
-                try enc.writeU32(opnd.operand.index());
+                try enc.writeOptRef(opnd.operand);
                 try enc.writeU32(opnd.out_ty.index());
             }
             try enc.writeU32(@intCast(ia.clobbers.len));
@@ -700,7 +1011,7 @@ fn encodeInst(enc: *Encoder, ins: inst.Inst) !void {
         },
         .closure_create => |cc| {
             try enc.writeU32(cc.func.index());
-            try enc.writeU32(cc.env.index());
+            try enc.writeOptRef(cc.env);
         },
         .global_get, .global_addr => |gid| try enc.writeU32(gid.index()),
         .global_set => |gs| {
@@ -743,7 +1054,7 @@ fn encodeInst(enc: *Encoder, ins: inst.Inst) !void {
             }
             try enc.writeU32(@intCast(sb.category_cases.len));
             for (sb.category_cases) |cc| {
-                try enc.writeU8(@intFromEnum(cc.category));
+                try enc.writeU8(@intFromEnum(wireTypeCategory(cc.category)));
                 try enc.writeU32(cc.target.index());
             }
         },
@@ -775,11 +1086,13 @@ fn valueToConst(alloc: Allocator, mod: *Module, v: comptime_value.Value) !?Const
 /// function bodies are serialized; unreachable functions keep their header slots so
 /// FuncId indices stay dense and unchanged.
 pub fn encodeModule(alloc: Allocator, mod: *Module) ![]u8 {
-    // Evaluate comptime global initializers before string/global emission so any
-    // strings interned by comptime evaluation enter the string pool first.
+    // Evaluate comptime global initializers and intern display/error-tag names
+    // before string pool emission so all strings enter the pool first.
     var eval_arena = std.heap.ArenaAllocator.init(alloc);
     defer eval_arena.deinit();
-    const eval_inits = try eval_arena.allocator().alloc(?ConstantValue, mod.globals.items.len);
+    const scratch = eval_arena.allocator();
+
+    const eval_inits = try scratch.alloc(?ConstantValue, mod.globals.items.len);
     for (mod.globals.items, 0..) |g, gi| {
         var init_val = g.init_val;
         if (g.comptime_func) |fid| {
@@ -787,13 +1100,31 @@ pub fn encodeModule(alloc: Allocator, mod: *Module) ![]u8 {
                 const ev = comptime_vm.tryEval(alloc, mod, fid, &mod.build_config, null, null, .{});
                 defer ev.destroy();
                 if (ev.completed()) |val| {
-                    if (try valueToConst(eval_arena.allocator(), mod, val)) |cv| {
+                    if (try valueToConst(scratch, mod, val)) |cv| {
                         init_val = cv;
                     }
                 }
             }
         }
         eval_inits[gi] = init_val;
+    }
+
+    const type_count = mod.types.infos.items.len;
+    const type_names = try scratch.alloc(StringId, type_count);
+    for (0..type_count) |ti| {
+        const raw_name = mod.types.formatTypeName(scratch, TypeId.fromIndex(@intCast(ti)), null);
+        const owned = try scratch.dupe(u8, raw_name);
+        type_names[ti] = mod.types.internString(owned);
+    }
+
+    const tag_count = mod.types.tags.names.items.len;
+    const tag_member_names = try scratch.alloc(StringId, tag_count);
+    const tag_qual_names = try scratch.alloc(StringId, tag_count);
+    for (0..tag_count) |ti| {
+        const mname = try scratch.dupe(u8, mod.types.tags.names.items[ti]);
+        tag_member_names[ti] = mod.types.internString(mname);
+        const qname = mod.types.memberQualifiedName(scratch, @intCast(ti));
+        tag_qual_names[ti] = mod.types.internString(qname);
     }
 
     var enc = Encoder{ .alloc = alloc };
@@ -811,10 +1142,18 @@ pub fn encodeModule(alloc: Allocator, mod: *Module) ![]u8 {
     for (strings) |s| try enc.writeBytes(s);
 
     // Type table
-    const type_count = mod.types.infos.items.len;
     try enc.writeU32(@intCast(type_count));
     for (0..type_count) |ti| {
-        try encodeType(&enc, &mod.types, TypeId.fromIndex(@intCast(ti)));
+        try encodeType(&enc, &mod.types, TypeId.fromIndex(@intCast(ti)), type_names[ti]);
+    }
+
+    // Error tag table
+    try enc.writeU32(@intCast(tag_count));
+    for (0..tag_count) |ti| {
+        try enc.writeU32(tag_member_names[ti].index());
+        try enc.writeU32(tag_qual_names[ti].index());
+        try enc.writeU32(mod.types.memberOwnerType(@intCast(ti)).index());
+        try enc.writeU32(mod.types.tags.payloads.items[ti].index());
     }
 
     // Globals
@@ -829,8 +1168,9 @@ pub fn encodeModule(alloc: Allocator, mod: *Module) ![]u8 {
         if (g.is_thread_local) flags |= 1 << 2;
         if (g.is_export) flags |= 1 << 3;
         if (init_val != null) flags |= 1 << 4;
+        if (g.alignment != null) flags |= 1 << 5;
         try enc.writeU8(flags);
-        try enc.writeU32(g.alignment orelse 0);
+        if (g.alignment) |al| try enc.writeU32(al);
         if (init_val) |iv| try enc.writeConst(&mod.types, g.ty, iv);
     }
 
@@ -851,8 +1191,8 @@ pub fn encodeModule(alloc: Allocator, mod: *Module) ![]u8 {
         if (f.is_c_variadic) flags |= 1 << 3;
         if (f.is_naked) flags |= 1 << 4;
         try enc.writeU8(flags);
-        try enc.writeU8(@intFromEnum(f.call_conv));
-        try enc.writeU8(@intFromEnum(f.linkage));
+        try enc.writeU8(@intFromEnum(wireCallConv(f.call_conv)));
+        try enc.writeU8(@intFromEnum(wireLinkage(f.linkage)));
         try enc.writeU32(@intCast(f.params.len));
         for (f.params) |p| {
             try enc.writeU32(p.name.index());
@@ -872,4 +1212,47 @@ pub fn encodeModule(alloc: Allocator, mod: *Module) ![]u8 {
     }
 
     return try enc.buf.toOwnedSlice(alloc);
+}
+
+test "optional refs encode with a presence byte" {
+    var enc = Encoder{ .alloc = std.testing.allocator };
+    defer enc.buf.deinit(std.testing.allocator);
+
+    try encodeInst(&enc, .{
+        .op = .{ .enum_init = .{ .tag = 7, .payload = .none } },
+        .ty = .i64,
+    });
+    try std.testing.expectEqual(@as(usize, 1 + 4 + 4 + 4 + 8 + 1), enc.buf.items.len);
+    try std.testing.expectEqual(@as(u8, 0), enc.buf.items[enc.buf.items.len - 1]);
+
+    enc.buf.clearRetainingCapacity();
+    try encodeInst(&enc, .{
+        .op = .{ .closure_create = .{ .func = inst.FuncId.fromIndex(3), .env = .none } },
+        .ty = .i64,
+    });
+    try std.testing.expectEqual(@as(usize, 1 + 4 + 4 + 4 + 4 + 1), enc.buf.items.len);
+    try std.testing.expectEqual(@as(u8, 0), enc.buf.items[enc.buf.items.len - 1]);
+
+    enc.buf.clearRetainingCapacity();
+    try encodeInst(&enc, .{
+        .op = .{ .closure_create = .{ .func = inst.FuncId.fromIndex(3), .env = Ref.fromIndex(9) } },
+        .ty = .i64,
+    });
+    try std.testing.expectEqual(@as(usize, 1 + 4 + 4 + 4 + 4 + 1 + 4), enc.buf.items.len);
+    try std.testing.expectEqual(@as(u8, 1), enc.buf.items[enc.buf.items.len - 5]);
+    try std.testing.expectEqual(@as(u32, 9), std.mem.readInt(u32, enc.buf.items[enc.buf.items.len - 4 ..][0..4], .little));
+}
+
+test "wire enums pin explicit values for builtins and metadata" {
+    try std.testing.expectEqual(@as(u16, 0), @intFromEnum(wireBuiltin(.math_sqrt)));
+    try std.testing.expectEqual(@as(u16, 40), @intFromEnum(wireBuiltin(.trap)));
+    try std.testing.expectEqual(@as(u16, 42), @intFromEnum(wireBuiltin(.mem_move)));
+    try std.testing.expectEqual(@as(u16, 60), @intFromEnum(wireBuiltin(.@"@typeInfo")));
+    try std.testing.expectEqual(@as(u8, 0), @intFromEnum(wireOptShape(.flag)));
+    try std.testing.expectEqual(@as(u8, 3), @intFromEnum(wireOptShape(.slice)));
+    try std.testing.expectEqual(@as(u8, 0), @intFromEnum(wireCallConv(.default)));
+    try std.testing.expectEqual(@as(u8, 2), @intFromEnum(wireCallConv(.win64)));
+    try std.testing.expectEqual(@as(u8, 1), @intFromEnum(wireLinkage(.external)));
+    try std.testing.expectEqual(@as(u8, 4), @intFromEnum(wireAtomicOrdering(.seqCst)));
+    try std.testing.expectEqual(@as(u8, 7), @intFromEnum(wireAtomicRmwKind(.xchg)));
 }
