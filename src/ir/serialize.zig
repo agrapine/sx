@@ -801,12 +801,15 @@ fn encodeType(enc: *Encoder, tt: *const TypeTable, id: TypeId, display_name: Str
             try enc.writeU32(@intCast(cl.params.len));
             for (cl.params) |p| try enc.writeU32(p.index());
         },
-        .@"error" => |es| try enc.writeU32(@intCast(es.tags.len)),
+        .@"error" => |es| {
+            try enc.writeU32(@intCast(es.tags.len));
+            for (es.tags) |tag| try enc.writeU32(tag);
+        },
         .f32, .f64, .void, .bool, .pack, .any, .protocol, .noreturn, .usize, .isize, .type_value, .unresolved => {},
     }
 }
 
-fn encodeInst(enc: *Encoder, ins: inst.Inst) !void {
+fn encodeInst(enc: *Encoder, tt: *const TypeTable, ins: inst.Inst) !void {
     const code: OpCode = switch (ins.op) {
         .const_int => .const_int,
         .const_float => .const_float,
@@ -930,7 +933,7 @@ fn encodeInst(enc: *Encoder, ins: inst.Inst) !void {
     switch (ins.op) {
         .const_int => |v| try enc.writeI64(v),
         .const_float => |v| {
-            if (ins.ty == .f32) {
+            if (tt.canonicalType(ins.ty) == .f32) {
                 const f: f32 = @floatCast(v);
                 try enc.writeU64(@as(u32, @bitCast(f)));
             } else {
@@ -1482,7 +1485,7 @@ pub fn encodeModule(alloc: Allocator, mod: *Module) ![]u8 {
                 try enc.writeU32(@intCast(blk.params.len));
                 for (blk.params) |pt| try enc.writeU32(pt.index());
                 try enc.writeU32(@intCast(blk.insts.items.len));
-                for (blk.insts.items) |ins| try encodeInst(&enc, ins);
+                for (blk.insts.items) |ins| try encodeInst(&enc, &mod.types, ins);
             }
         }
     }
@@ -1491,10 +1494,12 @@ pub fn encodeModule(alloc: Allocator, mod: *Module) ![]u8 {
 }
 
 test "optional refs encode with a presence byte" {
+    var tt = TypeTable.init(std.testing.allocator);
+    defer tt.deinit();
     var enc = Encoder{ .alloc = std.testing.allocator };
     defer enc.buf.deinit(std.testing.allocator);
 
-    try encodeInst(&enc, .{
+    try encodeInst(&enc, &tt, .{
         .op = .{ .enum_init = .{ .tag = 7, .payload = .none } },
         .ty = .i64,
     });
@@ -1502,7 +1507,7 @@ test "optional refs encode with a presence byte" {
     try std.testing.expectEqual(@as(u8, 0), enc.buf.items[enc.buf.items.len - 1]);
 
     enc.buf.clearRetainingCapacity();
-    try encodeInst(&enc, .{
+    try encodeInst(&enc, &tt, .{
         .op = .{ .closure_create = .{ .func = inst.FuncId.fromIndex(3), .env = .none } },
         .ty = .i64,
     });
@@ -1510,7 +1515,7 @@ test "optional refs encode with a presence byte" {
     try std.testing.expectEqual(@as(u8, 0), enc.buf.items[enc.buf.items.len - 1]);
 
     enc.buf.clearRetainingCapacity();
-    try encodeInst(&enc, .{
+    try encodeInst(&enc, &tt, .{
         .op = .{ .closure_create = .{ .func = inst.FuncId.fromIndex(3), .env = Ref.fromIndex(9) } },
         .ty = .i64,
     });
