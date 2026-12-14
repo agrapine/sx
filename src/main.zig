@@ -793,7 +793,10 @@ fn dumpSxIRBin(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8,
     defer ir_module.deinit();
     comp.renderDiagnostics();
 
-    const bytes = sx.ir.serialize.encodeModule(allocator, &ir_module) catch return error.CompileError;
+    const bytes = sx.ir.serialize.encodeModule(allocator, &ir_module, .{
+        .import_sources = &comp.import_sources,
+        .main_file = input_path,
+    }) catch return error.CompileError;
     defer allocator.free(bytes);
 
     if (target_config.output_path) |out_path| {

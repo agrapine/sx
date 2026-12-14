@@ -6,6 +6,7 @@ const module_mod = @import("module.zig");
 const reachability = @import("reachability.zig");
 const comptime_vm = @import("comptime_vm.zig");
 const comptime_value = @import("comptime_value.zig");
+const comptime_escape = @import("comptime_escape.zig");
 
 const TypeId = types.TypeId;
 const TypeInfo = types.TypeInfo;
@@ -1178,17 +1179,35 @@ fn aggregateValueElemType(tt: *const TypeTable, ty: TypeId, elems: []const compt
     };
 }
 
-fn readHostBytes(addr: usize, len: usize) ?[]const u8 {
-    if (addr == 0) return if (len == 0) &.{} else null;
-    const ptr: [*]const u8 = @ptrFromInt(addr);
-    return ptr[0..len];
-}
-
 const ConstLowerer = struct {
     alloc: Allocator,
     mod: *Module,
     extra_globals: std.ArrayList(SyntheticGlobal) = .empty,
-    object_globals: std.AutoHashMap(usize, u32),
+    object_globals: comptime_escape.ObjectTable(u32),
+
+    const ObjectCtx = struct {
+        lowerer: *ConstLowerer,
+        global_name: []const u8,
+    };
+
+    fn createObjectGlobal(ctx: ObjectCtx, name: [:0]const u8, ty: TypeId) anyerror!u32 {
+        const extra_idx = ctx.lowerer.extra_globals.items.len;
+        const gid: u32 = @intCast(ctx.lowerer.mod.globals.items.len + extra_idx);
+        const name_id = ctx.lowerer.mod.types.internString(name);
+        try ctx.lowerer.extra_globals.append(ctx.lowerer.alloc, .{
+            .name = name_id,
+            .ty = ty,
+            .init_val = null,
+        });
+        return gid;
+    }
+
+    fn initObjectGlobal(ctx: ObjectCtx, gid: u32, obj: *const comptime_value.Value.ImageObject) anyerror!u32 {
+        const extra_idx = gid - ctx.lowerer.mod.globals.items.len;
+        const init_wc = try ctx.lowerer.fromValue(obj.value, obj.ty, ctx.global_name);
+        ctx.lowerer.extra_globals.items[extra_idx].init_val = init_wc;
+        return gid;
+    }
 
     fn fromConstVal(self: *ConstLowerer, cv: ConstantValue) !WireConst {
         return switch (cv) {
@@ -1217,26 +1236,17 @@ const ConstLowerer = struct {
                 const off = m.offsetIn(&self.mod.types, self.mod.globals.items[m.global.index()].ty);
                 break :blk .{ .global_ref = .{ .gid = m.global.index(), .offset = @intCast(off) } };
             },
-            .object => |obj| blk: {
-                const key = @intFromPtr(obj);
-                if (self.object_globals.get(key)) |gid| {
-                    break :blk .{ .global_ref = .{ .gid = gid, .offset = 0 } };
-                }
-                const extra_idx = self.extra_globals.items.len;
-                const gid: u32 = @intCast(self.mod.globals.items.len + extra_idx);
-                var name_buf: [64]u8 = undefined;
-                const name_slice = std.fmt.bufPrint(&name_buf, "__sx_ct_obj.{d}", .{extra_idx}) catch "__sx_ct_obj";
-                const name_owned = try self.alloc.dupe(u8, name_slice);
-                const name_id = self.mod.types.internString(name_owned);
-                try self.extra_globals.append(self.alloc, .{
-                    .name = name_id,
-                    .ty = obj.ty,
-                    .init_val = null,
-                });
-                try self.object_globals.put(key, gid);
-                const init_wc = try self.fromValue(obj.value, obj.ty, global_name);
-                self.extra_globals.items[extra_idx].init_val = init_wc;
-                break :blk .{ .global_ref = .{ .gid = gid, .offset = 0 } };
+            .object => |obj| .{
+                .global_ref = .{
+                    .gid = try self.object_globals.getOrIntern(
+                        self.alloc,
+                        obj,
+                        ObjectCtx{ .lowerer = self, .global_name = global_name },
+                        createObjectGlobal,
+                        initObjectGlobal,
+                    ),
+                    .offset = 0,
+                },
             },
         };
     }
@@ -1254,40 +1264,19 @@ const ConstLowerer = struct {
             .image_ref => |ref| try self.fromImageRef(ref, global_name),
             .aggregate => |elems| blk: {
                 const tt = &self.mod.types;
-                const cty = tt.canonicalType(ty);
-                const info = tt.get(cty);
-                const is_slice = info == .slice or (info == .optional and tt.optionalShape(info.optional.child) == .slice);
-                if (is_slice and elems.len == 2) {
-                    const data = elems[0];
-                    const len_i = elems[1].asInt() orelse {
-                        std.debug.print(
-                            "error: comptime init of '{s}' produced a slice whose length is not an integer\n",
-                            .{global_name},
-                        );
-                        return error.ComptimeInitFailed;
-                    };
-                    if (data == .image_ref) {
-                        const out = try self.alloc.alloc(WireConst, 2);
-                        out[0] = try self.fromImageRef(data.image_ref, global_name);
-                        out[1] = .{ .int = len_i };
-                        break :blk .{ .aggregate = out };
+                if (comptime_escape.sliceFatPointerType(tt, ty) != null and elems.len == 2) {
+                    const lifted = comptime_escape.liftSliceAggregate(elems, global_name) orelse return error.ComptimeInitFailed;
+                    switch (lifted) {
+                        .image_ref => |ir| {
+                            const out = try self.alloc.alloc(WireConst, 2);
+                            out[0] = try self.fromImageRef(ir.ref, global_name);
+                            out[1] = .{ .int = @intCast(ir.len) };
+                            break :blk .{ .aggregate = out };
+                        },
+                        .bytes => |bytes| {
+                            break :blk .{ .string = self.mod.types.internString(bytes) };
+                        },
                     }
-                    const len: usize = @intCast(len_i);
-                    const bytes_opt: ?[]const u8 = switch (data) {
-                        .byte_ptr => |addr| readHostBytes(addr, len),
-                        .int => |iv| if (iv == 0 and len == 0) &.{} else if (iv == 0) null else readHostBytes(@as(usize, @bitCast(iv)), len),
-                        .string => |s| if (len <= s.len) s[0..len] else null,
-                        else => null,
-                    };
-                    const bytes = bytes_opt orelse {
-                        std.debug.print(
-                            "error: comptime init of '{s}' produced a slice whose data ({s}) cannot be serialized\n",
-                            .{ global_name, @tagName(data) },
-                        );
-                        return error.ComptimeInitFailed;
-                    };
-                    const owned = try self.alloc.dupe(u8, bytes);
-                    break :blk .{ .string = self.mod.types.internString(owned) };
                 }
                 const out = try self.alloc.alloc(WireConst, elems.len);
                 for (elems, 0..) |e, i| {
@@ -1307,48 +1296,10 @@ const ConstLowerer = struct {
     }
 };
 
-fn comptimeErrChannel(tt: *const TypeTable, ty: TypeId) ?TypeId {
-    if (ty.isBuiltin()) return null;
-    return switch (tt.get(ty)) {
-        .@"error" => ty,
-        .failable => |f| f.err,
-        else => null,
-    };
-}
-
-fn escapedMember(channel: comptime_value.Value) u32 {
-    return switch (channel) {
-        .int => |v| @truncate(@as(u64, @bitCast(v))),
-        .aggregate => |parts| if (parts.len > 0) escapedMember(parts[0]) else 0,
-        else => 0,
-    };
-}
-
-fn unwrapComptimeFailable(mod: *const Module, result: comptime_value.Value, fail_ty: TypeId, gname: []const u8) !comptime_value.Value {
-    const channel = comptimeErrChannel(&mod.types, fail_ty) orelse return result;
-    var tag: u32 = 0;
-    var success: comptime_value.Value = .void_val;
-    if (channel == fail_ty) {
-        tag = escapedMember(result);
-    } else {
-        const fields = switch (result) {
-            .aggregate => |f| f,
-            else => return result,
-        };
-        if (fields.len == 0) return result;
-        tag = escapedMember(fields[fields.len - 1]);
-        success = if (fields.len == 2) fields[0] else .{ .aggregate = fields[0 .. fields.len - 1] };
-    }
-    if (tag == 0) return success;
-    const tname = mod.types.tags.getName(tag);
-    std.debug.print("error: comptime `@run` ({s}) raised an unhandled error: {s}\n", .{ gname, tname });
-    return error.ComptimeInitFailed;
-}
-
 /// Encodes `mod` into a deterministic SXIR v1 byte stream. Only runtime-reachable
 /// function bodies are serialized; unreachable functions keep their header slots so
 /// FuncId indices stay dense and unchanged.
-pub fn encodeModule(alloc: Allocator, mod: *Module) ![]u8 {
+pub fn encodeModule(alloc: Allocator, mod: *Module, src_ctx: comptime_escape.SourceContext) ![]u8 {
     // Evaluate comptime global initializers and intern display/error-tag names
     // before string pool emission so all strings enter the pool first.
     var eval_arena = std.heap.ArenaAllocator.init(alloc);
@@ -1358,22 +1309,22 @@ pub fn encodeModule(alloc: Allocator, mod: *Module) ![]u8 {
     var lowerer = ConstLowerer{
         .alloc = scratch,
         .mod = mod,
-        .object_globals = std.AutoHashMap(usize, u32).init(scratch),
+        .object_globals = comptime_escape.ObjectTable(u32).init(scratch),
     };
 
     const eval_inits = try scratch.alloc(?WireConst, mod.globals.items.len);
     for (mod.globals.items, 0..) |g, gi| {
         var init_val: ?WireConst = if (g.init_val) |iv| try lowerer.fromConstVal(iv) else null;
         if (g.comptime_func) |fid| {
-            const ev = comptime_vm.tryEval(alloc, mod, fid, &mod.build_config, null, null, .{});
+            const ev = comptime_vm.tryEval(alloc, mod, fid, &mod.build_config, src_ctx.import_sources, null, .{});
             defer ev.destroy();
             const gname = mod.types.getString(g.name);
             const raw_val = ev.completed() orelse {
-                std.debug.print("error: comptime init of '{s}' failed: {s}\n", .{ gname, comptime_vm.last_bail_reason orelse "<unknown>" });
+                comptime_escape.reportComptimeFailure(alloc, src_ctx, ev, "comptime init of '{s}' failed: {s}", .{ gname, comptime_vm.last_bail_reason orelse "<unknown>" });
                 return error.ComptimeInitFailed;
             };
             const cf_ret = mod.getFunction(fid).ret;
-            const val = try unwrapComptimeFailable(mod, raw_val, cf_ret, gname);
+            const val = comptime_escape.checkComptimeFailable(mod, src_ctx, ev, raw_val, cf_ret, gname) orelse return error.ComptimeInitFailed;
             if (g.ty != .void) {
                 init_val = try lowerer.fromValue(val, g.ty, gname);
             }
