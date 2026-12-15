@@ -128,6 +128,19 @@ else
     exit 1
 fi
 
+OPT=""
+if [ -n "${LLVM_OPT:-}" ] && [ -x "$LLVM_OPT" ]; then
+    OPT="$LLVM_OPT"
+elif [ -x /opt/homebrew/opt/llvm@22/bin/opt ]; then
+    OPT=/opt/homebrew/opt/llvm@22/bin/opt
+elif [ -x /usr/local/opt/llvm@22/bin/opt ]; then
+    OPT=/usr/local/opt/llvm@22/bin/opt
+elif command -v opt-22 >/dev/null 2>&1; then
+    OPT="$(command -v opt-22)"
+elif command -v opt >/dev/null 2>&1; then
+    OPT="$(command -v opt)"
+fi
+
 HOST_OS="$(uname -s)"
 HOST_LDFLAGS=""
 if [ "$HOST_OS" = "Linux" ]; then
@@ -219,6 +232,99 @@ for spec in "x86_64-linux:x86_64-unknown-linux-gnu" "aarch64-linux:aarch64-unkno
     done
 done
 echo "llvm_parity [cross-target x86_64/aarch64-linux -O0/-O2]: ${cross_ok}/${cross_ok} IR codegen OK"
+
+# Cross-target emit-ll parity across all supported target shorthands and triples.
+"$SX_BIN" build compiler/driver/main.sx -o "$work/sx-boot" >/dev/null
+cat > "$work/target_probe.sx" << 'EOF'
+main :: () -> i32 {
+    inline if @host.os == .ios and @host.isSimulator and @host.arch == .aarch64 { return 11; }
+    inline if @host.os == .ios and @host.isSimulator and @host.arch == .x86_64 { return 12; }
+    inline if @host.os == .ios and !@host.isSimulator { return 13; }
+    inline if @host.os == .android and @host.arch == .aarch64 { return 14; }
+    inline if @host.os == .android and @host.arch == .x86_64 { return 15; }
+    inline if @host.os == .wasm and @host.arch == .wasm32 and @host.pointerSize == 4 { return 16; }
+    inline if @host.os == .wasm and @host.arch == .wasm64 and @host.pointerSize == 8 { return 17; }
+    inline if @host.os == .none and @host.arch == .aarch64 { return 18; }
+    inline if @host.os == .none and @host.arch == .x86_64 { return 19; }
+    inline if @host.os == .sox and @host.arch == .aarch64 { return 20; }
+    inline if @host.os == .uefi and @host.arch == .x86_64 { return 21; }
+    inline if @host.os == .windows and @host.arch == .x86_64 { return 22; }
+    inline if @host.os == .windows and @host.arch == .aarch64 { return 23; }
+    inline if @host.os == .macos and @host.arch == .aarch64 { return 24; }
+    inline if @host.os == .macos and @host.arch == .x86_64 { return 25; }
+    return 99;
+}
+EOF
+
+probe_ok=0
+for spec in \
+    "ios-sim|arm64-apple-ios15.0-simulator|11" \
+    "ios-sim-x86|x86_64-apple-ios15.0-simulator|12" \
+    "ios|arm64-apple-ios15.0|13" \
+    "android|aarch64-unknown-linux-android21|14" \
+    "android-x86_64|x86_64-unknown-linux-android21|15" \
+    "wasm32-unknown-emscripten|wasm32-unknown-emscripten|16" \
+    "wasm32-freestanding|wasm32-freestanding|16" \
+    "wasm64|wasm64-unknown-emscripten|17" \
+    "aarch64-none|aarch64-unknown-none-elf|18" \
+    "x86_64-none|x86_64-unknown-none-elf|19" \
+    "aarch64-sox|aarch64-unknown-none-elf|20" \
+    "x86_64-uefi|x86_64-unknown-uefi|21" \
+    "x86_64-windows-msvc|x86_64-unknown-windows-msvc|22" \
+    "aarch64-windows-msvc|aarch64-unknown-windows-msvc|23" \
+    "aarch64-apple-macos|aarch64-apple-macos|24" \
+    "x86_64-apple-macos|x86_64-apple-macos|25"; do
+    IFS='|' read -r raw_tgt exp_triple exp_ret <<< "$spec"
+    pid="$(printf '%s' "$raw_tgt" | tr '/.-' '___')"
+    ll_out="$work/probe_${pid}.ll"
+    SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --target "$raw_tgt" "$work/target_probe.sx" -o "$ll_out"
+    if ! grep -qx "target triple = \"${exp_triple}\"" "$ll_out"; then
+        echo "FAIL emit-ll target/$raw_tgt: expected triple '${exp_triple}'" >&2
+        exit 1
+    fi
+    if ! grep -q "ret i32 ${exp_ret}" "$ll_out"; then
+        echo "FAIL emit-ll host/$raw_tgt: expected 'ret i32 ${exp_ret}'" >&2
+        exit 1
+    fi
+    if [ -n "$OPT" ]; then
+        "$OPT" --passes=verify -disable-output "$ll_out"
+    fi
+    "$CLANG" -Wno-override-module -target "$exp_triple" -O0 -c "$ll_out" -o /dev/null
+    "$CLANG" -Wno-override-module -target "$exp_triple" -O2 -c "$ll_out" -o /dev/null
+    probe_ok=$((probe_ok + 1))
+done
+echo "llvm_parity [sx-boot emit-ll target matrix]: ${probe_ok}/${probe_ok} targets verified OK"
+
+# Cross-target sx-llvm corpus verification.
+matrix_ok=0
+for spec in \
+    "ios-sim|arm64-apple-ios15.0-simulator|basic/0011-basic-stdout.sx" \
+    "ios-sim|arm64-apple-ios15.0-simulator|cfnptr/1637-cfnptr-cabi-struct-abi.sx" \
+    "ios|arm64-apple-ios15.0|basic/0011-basic-stdout.sx" \
+    "android|aarch64-unknown-linux-android21|ffi-jni/1423-ffi-jni-main-01-emit.sx" \
+    "wasm32-unknown-emscripten|wasm32-unknown-emscripten|ffi/wasm32-c-boundary-passes-multi-field-structs-indirectly.sx" \
+    "wasm32-unknown-emscripten|wasm32-unknown-emscripten|ffi/wasm32-c-boundary-passes-multi-member-unions-indirectly.sx" \
+    "wasm32-unknown-emscripten|wasm32-unknown-emscripten|ffi/1294-ffi-cvariadic-abi-wasm32.sx" \
+    "wasm32-unknown-emscripten|wasm32-unknown-emscripten|std/random-fill-builds-for-emscripten.sx" \
+    "aarch64-none|aarch64-unknown-none-elf|comptime/a-bare-metal-target-is-os-none-and-records-no-error-trace.sx" \
+    "aarch64-sox|aarch64-unknown-none-elf|errors/a-failable-main-on-sox-returns-1-without-the-trace-runtime.sx" \
+    "x86_64-none|x86_64-unknown-none-elf|platform/an-x86-64-none-kernel-calls-an-abi-win64-function-by-the-microsoft-x64-convention.sx" \
+    "x86_64-uefi|x86_64-unknown-uefi|platform/a-uefi-application-takes-the-firmware-tables-by-the-microsoft-x64-convention.sx" \
+    "aarch64-windows-msvc|aarch64-unknown-windows-msvc|ffi/1293-ffi-cvariadic-abi-windows-arm.sx" \
+    "x86_64-windows-msvc|x86_64-unknown-windows-msvc|ffi/1292-ffi-cvariadic-abi-windows-x86.sx" \
+    "aarch64-apple-macos|aarch64-apple-macos|ffi/1291-ffi-cvariadic-abi-apple-arm.sx"; do
+    IFS='|' read -r sx_tgt ll_tgt rel <<< "$spec"
+    cid="$(printf '%s_%s' "$sx_tgt" "$rel" | tr '/.-' '___')"
+    "$SX_BIN" ir-bin --target "$sx_tgt" "examples/$rel" -o "$work/${cid}.sir" >/dev/null
+    "$work/sx-llvm" --target "$sx_tgt" "$work/${cid}.sir" -o "$work/${cid}.ll"
+    if [ -n "$OPT" ]; then
+        "$OPT" --passes=verify -disable-output "$work/${cid}.ll"
+    fi
+    "$CLANG" -Wno-override-module -target "$ll_tgt" -O0 -c "$work/${cid}.ll" -o /dev/null
+    "$CLANG" -Wno-override-module -target "$ll_tgt" -O2 -c "$work/${cid}.ll" -o /dev/null
+    matrix_ok=$((matrix_ok + 1))
+done
+echo "llvm_parity [cross-target sx-llvm matrix -O0/-O2]: ${matrix_ok}/${matrix_ok} IR codegen OK"
 
 # Negative rejection tests.
 check_reject() {
