@@ -439,7 +439,7 @@ PY
 SX_PARITY_CATEGORIES=basic bash tests/ir_parity.sh "$WORK/sx-boot" "$ROOT/library" "$WORK/sx-boot" "$ROOT/library"
 echo "selfhost_cli_parity: --batch wire protocol + tests/ir_parity.sh OK"
 
-# 7b. Verify `@import c` dotted extern target rejection.
+# 7b. Verify `@import c` dotted extern target rejection and `-verify` flag filtering.
 mkdir -p "$WORK/cimport_checks"
 cat > "$WORK/cimport_checks/h1.h" << 'EOF'
 int twice(int x);
@@ -467,6 +467,23 @@ dotted_rc=$?
 set -e
 if [ "$dotted_rc" -eq 0 ] || ! printf '%s\n' "$dotted_err" | grep -q "extern library 's.u' is not declared"; then
     echo "FAIL [cimport dotted target]: rc=$dotted_rc err=$dotted_err" >&2
+    exit 1
+fi
+cat > "$WORK/cimport_checks/verify_source.sx" << 'EOF'
+@import "modules/std.sx";
+@import c {
+    @flags "-Xclang";
+    @flags "-verify";
+    @include "h1.h";
+    @source "t.c";
+};
+main :: () {
+    print("{}\n", twice(6));
+}
+EOF
+verify_out="$(CLANG="$CLANG_BIN" "$WORK/sx-boot" run "$WORK/cimport_checks/verify_source.sx")"
+if [ "$verify_out" != "12" ]; then
+    echo "FAIL [cimport -verify source]: got '$verify_out'" >&2
     exit 1
 fi
 echo "selfhost_cli_parity: @import c checks OK"
