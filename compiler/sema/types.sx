@@ -80,7 +80,7 @@ sema_types :: scope {
             base := baseOpt ?? return null;
             return resolveMemberChain(ctx, base, tail);
         }
-        if checkLocals and ctx.fnState.active {
+        if checkLocals and ctx.fnState.active and ctx.fnState.modId == ctx.syms.scopes.items[scopeId as i64].modId {
             if lv := ctx.lookupLocal(name) {
                 if ld := lv.localDecl {
                     return ld;
@@ -561,6 +561,10 @@ sema_types :: scope {
     }
 
     ensureStructTypeGeneric :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nodeId: ast.NodeId, gargs: []GenericArg) -> ?u32 {
+        return ensureStructTypeWithEnv(ctx, modId, scopeId, nodeId, gargs, null);
+    }
+
+    ensureStructTypeWithEnv :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nodeId: ast.NodeId, gargs: []GenericArg, envSubst: ?*sema_ctx.TypeSubst) -> ?u32 {
         if cd := ctx.syms.contextDecl {
             if cd.modId == modId and cd.nodeId == nodeId and gargs.len == 0 {
                 return ensureContextType(ctx);
@@ -570,6 +574,30 @@ sema_types :: scope {
         ir_types.appendU32(*keyBuf, modId);
         keyBuf.append(':');
         ir_types.appendU32(*keyBuf, nodeId);
+        if es := envSubst {
+            if es.items.len > 0 {
+                keyBuf.append('[');
+                ei : i64 = 0;
+                while ei < es.items.len {
+                    if ei > 0 { keyBuf.append(','); }
+                    b := es.items.items[ei];
+                    ir_types.appendStr(*keyBuf, b.name);
+                    keyBuf.append('=');
+                    if b.kind == .ty_b {
+                        if t := b.ty { ir_types.appendU32(*keyBuf, t); }
+                    } else if b.kind == .val_b {
+                        match b.val {
+                            case .int_v: |iv| { ir_types.appendI64(*keyBuf, iv); }
+                            case .uint_v: |uv| { ir_types.appendI64(*keyBuf, @reinterpret(i64, uv)); }
+                            case .bool_v: |bv| { keyBuf.append(if bv then 'T' else 'F'); }
+                            else: {}
+                        }
+                    }
+                    ei += 1;
+                }
+                keyBuf.append(']');
+            }
+        }
         if gargs.len > 0 {
             keyBuf.append('<');
             ai : i64 = 0;
@@ -620,7 +648,8 @@ sema_types :: scope {
         tid := ctx.irMod.types.createNominalStruct(nameBuf.items, false);
         ctx.declToType.put(keyBuf.items, tid);
 
-        sub := sema_ctx.TypeSubst{ selfType = tid };
+        sub := if es := envSubst { es.clone() } else { sema_ctx.TypeSubst{} };
+        sub.selfType = tid;
         tpi : u32 = 0;
         while tpi < sd.type_params.len {
             tp := tree.typeParams.items[(sd.type_params.start + tpi) as i64];
@@ -1156,10 +1185,10 @@ sema_types :: scope {
         return tid;
     }
 
-    resolveDeclAsTypeGeneric :: (ctx: *sema_ctx.SemaCtx, d: symbols.DeclEntry, gargs: []GenericArg, subst: *sema_ctx.TypeSubst) -> ?u32 {
+    resolveDeclAsTypeGenericWithEnv :: (ctx: *sema_ctx.SemaCtx, d: symbols.DeclEntry, gargs: []GenericArg, subst: *sema_ctx.TypeSubst, envSubst: ?*sema_ctx.TypeSubst) -> ?u32 {
         fd := followDeclAlias(ctx, d) ?? return null;
         match fd.kind {
-            case .struct_d: return ensureStructTypeGeneric(ctx, fd.modId, fd.scopeId, fd.nodeId, gargs);
+            case .struct_d: return ensureStructTypeWithEnv(ctx, fd.modId, fd.scopeId, fd.nodeId, gargs, envSubst);
             case .enum_d: return ensureEnumType(ctx, fd.modId, fd.scopeId, fd.nodeId);
             case .union_d: return ensureUnionType(ctx, fd.modId, fd.scopeId, fd.nodeId);
             case .error_set_d: return ensureErrorSetType(ctx, fd.modId, fd.scopeId, fd.nodeId);
@@ -1182,6 +1211,22 @@ sema_types :: scope {
             }
             else: return null;
         }
+    }
+
+    resolveDeclAsTypeGeneric :: (ctx: *sema_ctx.SemaCtx, d: symbols.DeclEntry, gargs: []GenericArg, subst: *sema_ctx.TypeSubst) -> ?u32 {
+        return resolveDeclAsTypeGenericWithEnv(ctx, d, gargs, subst, null);
+    }
+
+    lookupLocalDeclEnv :: (ctx: *sema_ctx.SemaCtx, scopeId: u32, name: string) -> ?*sema_ctx.TypeSubst {
+        if ctx.fnState.active and ctx.fnState.modId == ctx.syms.scopes.items[scopeId as i64].modId {
+            if lv := ctx.lookupLocal(name) {
+                if lv.localDecl != null {
+                    p : *sema_ctx.TypeSubst = *lv.localSubst;
+                    return p;
+                }
+            }
+        }
+        return null;
     }
 
     resolveDeclAsType :: (ctx: *sema_ctx.SemaCtx, d: symbols.DeclEntry, typeArgs: []u32, subst: *sema_ctx.TypeSubst) -> ?u32 {
@@ -1229,7 +1274,7 @@ sema_types :: scope {
                     }
                     return .not_found;
                 }
-                if ctx.fnState.active {
+                if ctx.fnState.active and ctx.fnState.modId == ctx.syms.scopes.items[scopeId as i64].modId {
                     if lv := ctx.lookupLocal(te.name) {
                         match lv.comptimeVal {
                             case .type_v: |tv| return .ok(tv);
@@ -1239,8 +1284,9 @@ sema_types :: scope {
                 }
                 if bt := lookupBuiltinType(te.name) { return .ok(bt); }
                 if d := resolveDeclName(ctx, scopeId, te.name, true) {
-                    emptyArgs : [0]u32 = .[];
-                    if tid := resolveDeclAsType(ctx, d, emptyArgs[0..0], subst) {
+                    emptyArgs : [0]GenericArg = .[];
+                    envSub := lookupLocalDeclEnv(ctx, scopeId, te.name);
+                    if tid := resolveDeclAsTypeGenericWithEnv(ctx, d, emptyArgs[0..0], subst, envSub) {
                         return .ok(tid);
                     }
                 }
@@ -1258,7 +1304,7 @@ sema_types :: scope {
                     }
                     return .not_found;
                 }
-                if ctx.fnState.active {
+                if ctx.fnState.active and ctx.fnState.modId == ctx.syms.scopes.items[scopeId as i64].modId {
                     if lv := ctx.lookupLocal(nm) {
                         match lv.comptimeVal {
                             case .type_v: |tv| return .ok(tv);
@@ -1268,8 +1314,9 @@ sema_types :: scope {
                 }
                 if bt := lookupBuiltinType(nm) { return .ok(bt); }
                 if d := resolveDeclName(ctx, scopeId, nm, true) {
-                    emptyArgs : [0]u32 = .[];
-                    if tid := resolveDeclAsType(ctx, d, emptyArgs[0..0], subst) {
+                    emptyArgs : [0]GenericArg = .[];
+                    envSub := lookupLocalDeclEnv(ctx, scopeId, nm);
+                    if tid := resolveDeclAsTypeGenericWithEnv(ctx, d, emptyArgs[0..0], subst, envSub) {
                         return .ok(tid);
                     }
                 }
@@ -1361,7 +1408,8 @@ sema_types :: scope {
                     ai += 1;
                 }
                 if d := resolveDeclName(ctx, scopeId, pt.name, true) {
-                    if tid := resolveDeclAsTypeGeneric(ctx, d, args.items, subst) {
+                    envSub := lookupLocalDeclEnv(ctx, scopeId, pt.name);
+                    if tid := resolveDeclAsTypeGenericWithEnv(ctx, d, args.items, subst, envSub) {
                         return .ok(tid);
                     }
                 }
