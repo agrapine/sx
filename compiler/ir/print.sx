@@ -1,0 +1,1087 @@
+// Canonical SXIR v1 text printer.
+
+ir_print :: scope {
+    @import "modules/std.sx";
+    private decimal :: @import "modules/std/internal/decimal.sx";
+    @import "compiler/backend/native/sxir.sx";
+    @import "compiler/ir/types.sx";
+
+    private PrintView :: struct {
+        strings: []string;
+        types: []sxir.TypeRec;
+        globals: []sxir.GlobalRec;
+        funcs: []sxir.FuncRec;
+    }
+
+    private getStr :: (v: *PrintView, id: u32) -> string {
+        idx := id as i64;
+        if idx >= v.strings.len { return ""; }
+        return v.strings[idx];
+    }
+
+    private appendRef :: (out: *List(u8), r: u32) {
+        out.append('%');
+        ir_types.appendU32(out, r);
+    }
+
+    private appendArgs :: (out: *List(u8), args: []u32) {
+        i : i64 = 0;
+        while i < args.len {
+            if i > 0 { ir_types.appendStr(out, ", "); }
+            appendRef(out, args[i]);
+            i += 1;
+        }
+    }
+
+    private decimalLenU64 :: (v: u64) -> i64 {
+        n : i64 = 1;
+        x := v;
+        while x >= 10 {
+            x = x / 10;
+            n += 1;
+        }
+        return n;
+    }
+
+    private appendFloat6 :: (out: *List(u8), val: f64) {
+        bits := @reinterpret(u64, val);
+        expBits := (bits >> 52) & 0x7FF;
+        fracBits := bits & 0x000FFFFFFFFFFFFF;
+        isNeg := (bits >> 63) != 0;
+
+        if expBits == 0x7FF {
+            if isNeg { out.append('-'); }
+            if fracBits != 0 {
+                ir_types.appendStr(out, "nan");
+            } else {
+                ir_types.appendStr(out, "inf");
+            }
+            return;
+        }
+
+        if isNeg { out.append('-'); }
+        absBits := bits & 0x7FFFFFFFFFFFFFFF;
+        if absBits == 0 {
+            ir_types.appendStr(out, "0.000000");
+            return;
+        }
+
+        d := decimal.shortest(@reinterpret(f64, absBits));
+        output := d.mant as u64;
+        exp := d.exp10;
+        olength := decimalLenU64(output);
+
+        if exp <= 0 {
+            minExpReq := 0 - exp;
+            roundDigit : i64 = 0;
+            if 6 + olength > minExpReq {
+                roundDigit = 6 + olength - minExpReq;
+            }
+            if roundDigit < olength {
+                drop := olength - (roundDigit + 1);
+                di : i64 = 0;
+                while di < drop {
+                    output = output / 10;
+                    exp += 1;
+                    di += 1;
+                }
+                if output % 10 >= 5 {
+                    output = (output / 10) + 1;
+                    exp += 1;
+                }
+            }
+        }
+
+        digits : [24]u8 = ---;
+        n := decimalLenU64(output);
+        pos := n;
+        tmp := output;
+        while pos > 0 {
+            pos -= 1;
+            digits[pos] = ('0' as u8) + ((tmp % 10) as u8);
+            tmp = tmp / 10;
+        }
+
+        dpOffset := exp + n;
+        if dpOffset <= 0 {
+            ir_types.appendStr(out, "0.");
+            leadZeros := 0 - dpOffset;
+            k : i64 = 0;
+            while k < 6 {
+                if k < leadZeros {
+                    out.append('0');
+                } else if k - leadZeros < n {
+                    out.append(digits[k - leadZeros]);
+                } else {
+                    out.append('0');
+                }
+                k += 1;
+            }
+            return;
+        }
+
+        if dpOffset >= n {
+            di : i64 = 0;
+            while di < n {
+                out.append(digits[di]);
+                di += 1;
+            }
+            zi := dpOffset - n;
+            while zi > 0 {
+                out.append('0');
+                zi -= 1;
+            }
+            ir_types.appendStr(out, ".000000");
+            return;
+        }
+
+        di : i64 = 0;
+        while di < dpOffset {
+            out.append(digits[di]);
+            di += 1;
+        }
+        out.append('.');
+        k : i64 = 0;
+        while k < 6 {
+            if dpOffset + k < n {
+                out.append(digits[dpOffset + k]);
+            } else {
+                out.append('0');
+            }
+            k += 1;
+        }
+    }
+
+    private builtinTypeName :: (id: u32) -> ?string {
+        if id == 0 { return "<unresolved>"; }
+        if id == ir_types.TYPE_BOOL { return "bool"; }
+        if id == ir_types.TYPE_I8 { return "i8"; }
+        if id == ir_types.TYPE_I16 { return "i16"; }
+        if id == ir_types.TYPE_I32 { return "i32"; }
+        if id == ir_types.TYPE_I64 { return "i64"; }
+        if id == ir_types.TYPE_U8 { return "u8"; }
+        if id == ir_types.TYPE_U16 { return "u16"; }
+        if id == ir_types.TYPE_U32 { return "u32"; }
+        if id == ir_types.TYPE_U64 { return "u64"; }
+        if id == ir_types.TYPE_F32 { return "f32"; }
+        if id == ir_types.TYPE_F64 { return "f64"; }
+        if id == ir_types.TYPE_STRING { return "string"; }
+        if id == ir_types.TYPE_ANY { return "any"; }
+        if id == ir_types.TYPE_NORETURN { return "noreturn"; }
+        if id == ir_types.TYPE_ISIZE { return "isize"; }
+        if id == ir_types.TYPE_USIZE { return "usize"; }
+        if id == ir_types.TYPE_VOID { return "void"; }
+        if id == ir_types.TYPE_STRING_Z { return "[:0]u8"; }
+        if id == ir_types.TYPE_TYPE_VALUE { return "Type"; }
+        return null;
+    }
+
+    private namedTypeStr :: (v: *PrintView, tr: *sxir.TypeRec) -> string {
+        name := getStr(v, tr.name);
+        if name.len > 0 { return name; }
+        return getStr(v, tr.typeName);
+    }
+
+    private shortTypeName :: (v: *PrintView, id: u32) -> string {
+        if nm := builtinTypeName(id) { return nm; }
+        idx := id as i64;
+        if idx >= v.types.len { return "?"; }
+        tr : *sxir.TypeRec = *v.types[idx];
+        match tr.kind {
+            case .struct_ty: return getStr(v, tr.name);
+            case .enum_ty: return getStr(v, tr.name);
+            case .union_ty: return getStr(v, tr.name);
+            case .protocol: return namedTypeStr(v, tr);
+            case .error_ty: return namedTypeStr(v, tr);
+            else: return "?";
+        }
+    }
+
+    private callConvSuffix :: (cc: sxir.CallConv) -> string {
+        match cc {
+            case .default_cc: return "";
+            case .c_cc: return " @abi(.c)";
+            case .win64: return " @abi(.win64)";
+        }
+    }
+
+    private writeType :: (out: *List(u8), v: *PrintView, id: u32) {
+        if id < ir_types.FIRST_USER_TYPE {
+            ir_types.appendStr(out, shortTypeName(v, id));
+            return;
+        }
+        idx := id as i64;
+        if idx >= v.types.len {
+            out.append('?');
+            return;
+        }
+        tr : *sxir.TypeRec = *v.types[idx];
+        match tr.kind {
+            case .struct_ty: ir_types.appendStr(out, getStr(v, tr.name));
+            case .enum_ty: ir_types.appendStr(out, getStr(v, tr.name));
+            case .union_ty: ir_types.appendStr(out, getStr(v, tr.name));
+            case .protocol: ir_types.appendStr(out, namedTypeStr(v, tr));
+            case .error_ty: ir_types.appendStr(out, namedTypeStr(v, tr));
+            case .pointer: {
+                out.append('*');
+                writeType(out, v, tr.elemTy);
+            }
+            case .many_pointer: {
+                if s := tr.sentinel {
+                    ir_types.appendStr(out, "[*:");
+                    ir_types.appendI64(out, s);
+                    out.append(']');
+                } else {
+                    ir_types.appendStr(out, "[*]");
+                }
+                writeType(out, v, tr.elemTy);
+            }
+            case .slice: {
+                if tr.auxTy == ir_types.TYPE_I64 {
+                    if s := tr.sentinel {
+                        ir_types.appendStr(out, "[:");
+                        ir_types.appendI64(out, s);
+                        out.append(']');
+                    } else {
+                        ir_types.appendStr(out, "[]");
+                    }
+                    writeType(out, v, tr.elemTy);
+                } else {
+                    ir_types.appendStr(out, "@Slice(");
+                    writeType(out, v, tr.elemTy);
+                    ir_types.appendStr(out, ", ");
+                    writeType(out, v, tr.auxTy);
+                    out.append(')');
+                }
+            }
+            case .array: {
+                out.append('[');
+                ir_types.appendU32(out, tr.count);
+                if s := tr.sentinel {
+                    out.append(':');
+                    ir_types.appendI64(out, s);
+                }
+                out.append(']');
+                writeType(out, v, tr.elemTy);
+            }
+            case .optional: {
+                out.append('?');
+                writeType(out, v, tr.elemTy);
+            }
+            case .vector: {
+                ir_types.appendStr(out, "@Vector(");
+                ir_types.appendU32(out, tr.count);
+                ir_types.appendStr(out, ", ");
+                writeType(out, v, tr.elemTy);
+                out.append(')');
+            }
+            case .function: {
+                out.append('(');
+                pi : i64 = 0;
+                while pi < tr.params.len {
+                    if pi > 0 { ir_types.appendStr(out, ", "); }
+                    writeType(out, v, tr.params.items[pi]);
+                    pi += 1;
+                }
+                if tr.isCVariadic {
+                    if tr.params.len > 0 { ir_types.appendStr(out, ", "); }
+                    ir_types.appendStr(out, "...");
+                }
+                ir_types.appendStr(out, ") -> ");
+                writeType(out, v, tr.elemTy);
+                ir_types.appendStr(out, callConvSuffix(tr.callConv));
+            }
+            case .signed: {
+                ir_types.appendStr(out, "@int(");
+                ir_types.appendU32(out, tr.intWidth as u32);
+                ir_types.appendStr(out, ", .signed)");
+            }
+            case .unsigned: {
+                ir_types.appendStr(out, "@int(");
+                ir_types.appendU32(out, tr.intWidth as u32);
+                ir_types.appendStr(out, ", .unsigned)");
+            }
+            case .closure: {
+                ir_types.appendStr(out, "closure(");
+                pi : i64 = 0;
+                while pi < tr.params.len {
+                    if pi > 0 { ir_types.appendStr(out, ", "); }
+                    writeType(out, v, tr.params.items[pi]);
+                    pi += 1;
+                }
+                ir_types.appendStr(out, ") -> ");
+                writeType(out, v, tr.elemTy);
+            }
+            else: ir_types.appendStr(out, shortTypeName(v, id));
+        }
+    }
+
+    private writeConstant :: (out: *List(u8), cv: *sxir.ConstVal) {
+        match cv.tag {
+            case .int: ir_types.appendI64(out, cv.intVal);
+            case .float: appendFloat6(out, @reinterpret(f64, cv.intVal));
+            case .boolean: ir_types.appendStr(out, if cv.intVal != 0 then "true" else "false");
+            case .string_val: ir_types.appendStr(out, "\"...\"");
+            case .null_val: ir_types.appendStr(out, "null");
+            case .undef: ir_types.appendStr(out, "undef");
+            case .zeroinit: ir_types.appendStr(out, "zeroinit");
+            case .aggregate: ir_types.appendStr(out, "{...}");
+            case .vtable: ir_types.appendStr(out, "vtable{...}");
+            case .func_ref: {
+                ir_types.appendStr(out, "func_ref(#");
+                ir_types.appendU32(out, cv.idVal);
+                out.append(')');
+            }
+            case .global_ref: {
+                ir_types.appendStr(out, "global_ref(#");
+                ir_types.appendU32(out, cv.idVal);
+                out.append(')');
+            }
+        }
+    }
+
+    private orderingName :: (ord: sxir.AtomicOrdering) -> string {
+        match ord {
+            case .relaxed: return "relaxed";
+            case .acquire: return "acquire";
+            case .release: return "release";
+            case .acq_rel: return "acqRel";
+            case .seq_cst: return "seqCst";
+        }
+    }
+
+    private rmwKindName :: (k: sxir.AtomicRmwKind) -> string {
+        match k {
+            case .add: return "add";
+            case .sub: return "sub";
+            case .bit_and: return "and";
+            case .bit_or: return "or";
+            case .bit_xor: return "xor";
+            case .min: return "min";
+            case .max: return "max";
+            case .xchg: return "xchg";
+        }
+    }
+
+    private categoryName :: (c: sxir.TypeCategory) -> string {
+        match c {
+            case .int: return "int";
+            case .signed: return "signed";
+            case .unsigned: return "unsigned";
+            case .struct_ty: return "struct";
+            case .enum_ty: return "enum";
+            case .union_ty: return "union";
+            case .slice: return "slice";
+            case .array: return "array";
+            case .pointer: return "pointer";
+            case .vector: return "vector";
+            case .optional: return "optional";
+            case .error_ty: return "error";
+            case .closure: return "closure";
+        }
+    }
+
+    private builtinPrintName :: (b: sxir.Builtin) -> string {
+        match b {
+            case .size_of: return "@sizeOf";
+            case .align_of: return "@alignOf";
+            case .rt_size_of: return "rt_@sizeOf";
+            case .rt_align_of: return "rt_@alignOf";
+            case .type_info: return "@typeInfo";
+            else: return sxir.builtinName(b);
+        }
+    }
+
+    private isVoidOp :: (op: sxir.OpCode) -> bool {
+        match op {
+            case .store: return true;
+            case .volatile_store: return true;
+            case .va_start: return true;
+            case .va_copy: return true;
+            case .va_end: return true;
+            case .global_set: return true;
+            case .br: return true;
+            case .cond_br: return true;
+            case .switch_br: return true;
+            case .ret: return true;
+            case .ret_void: return true;
+            case .unreachable_op: return true;
+            else: return false;
+        }
+    }
+
+    private resolveOrdering :: (opt: ?sxir.AtomicOrdering, raw: u32) -> sxir.AtomicOrdering {
+        if o := opt { return o; }
+        return sxir.decodeAtomicOrdering(raw as u8) ?? .seq_cst;
+    }
+
+    private isF32Type :: (v: *PrintView, tid: u32) -> bool {
+        if tid == ir_types.TYPE_F32 { return true; }
+        idx := tid as i64;
+        if idx >= v.types.len { return false; }
+        if v.types[idx].kind == .f32 { return true; }
+        return v.types[idx].canonicalTy == ir_types.TYPE_F32;
+    }
+
+    private writeBinInst :: (out: *List(u8), name: string, a: u32, b: u32) {
+        ir_types.appendStr(out, name);
+        out.append(' ');
+        appendRef(out, a);
+        ir_types.appendStr(out, ", ");
+        appendRef(out, b);
+        ir_types.appendStr(out, " : ");
+    }
+
+    private writeUnaryInst :: (out: *List(u8), name: string, a: u32) {
+        ir_types.appendStr(out, name);
+        out.append(' ');
+        appendRef(out, a);
+        ir_types.appendStr(out, " : ");
+    }
+
+    private writeConvInst :: (out: *List(u8), v: *PrintView, name: string, ins: *sxir.InstRec) {
+        ir_types.appendStr(out, name);
+        out.append(' ');
+        appendRef(out, ins.a);
+        ir_types.appendStr(out, " : ");
+        writeType(out, v, ins.b);
+        ir_types.appendStr(out, " -> ");
+        writeType(out, v, ins.c);
+        out.append('\n');
+    }
+
+    private writeFieldInst :: (out: *List(u8), name: string, base: u32, idx: u32) {
+        ir_types.appendStr(out, name);
+        out.append(' ');
+        appendRef(out, base);
+        ir_types.appendStr(out, ", ");
+        ir_types.appendU32(out, idx);
+        ir_types.appendStr(out, " : ");
+    }
+
+    private printInst :: (out: *List(u8), v: *PrintView, ins: *sxir.InstRec, refIdx: u32) {
+        op := ins.op;
+        ir_types.appendStr(out, "    ");
+        if !isVoidOp(op) {
+            appendRef(out, refIdx);
+            ir_types.appendStr(out, " = ");
+        }
+
+        match op {
+            case .const_int: {
+                ir_types.appendStr(out, "const ");
+                ir_types.appendI64(out, ins.i64Val);
+                ir_types.appendStr(out, " : ");
+            }
+            case .const_float: {
+                ir_types.appendStr(out, "const ");
+                fv : f64 = 0.0;
+                if isF32Type(v, ins.ty) {
+                    u32Bits := (@reinterpret(u64, ins.i64Val) & 0xFFFFFFFF) as u32;
+                    fv = (@reinterpret(f32, u32Bits)) as f64;
+                } else {
+                    fv = @reinterpret(f64, ins.i64Val);
+                }
+                appendFloat6(out, fv);
+                ir_types.appendStr(out, " : ");
+            }
+            case .const_bool: {
+                ir_types.appendStr(out, if ins.i64Val != 0 then "const true : " else "const false : ");
+            }
+            case .const_string: {
+                ir_types.appendStr(out, "const \"");
+                ir_types.appendStr(out, getStr(v, ins.a));
+                ir_types.appendStr(out, "\" : ");
+            }
+            case .const_null: ir_types.appendStr(out, "const null : ");
+            case .const_undef: ir_types.appendStr(out, "const undef : ");
+            case .is_comptime: ir_types.appendStr(out, "is_comptime : ");
+            case .interp_print_frames: ir_types.appendStr(out, "interp_print_frames : ");
+            case .trace_frame: ir_types.appendStr(out, "trace_frame : ");
+            case .trace_resolve: writeUnaryInst(out, "trace_resolve", ins.a);
+            case .const_type: {
+                ir_types.appendStr(out, "const type(");
+                ir_types.appendStr(out, shortTypeName(v, ins.a));
+                ir_types.appendStr(out, ") : ");
+            }
+            case .open_set_layout: {
+                ir_types.appendStr(out, if ins.aux == 0 then "set_@sizeOf(" else "set_@alignOf(");
+                ir_types.appendStr(out, shortTypeName(v, ins.a));
+                ir_types.appendStr(out, ") : ");
+            }
+            case .open_set_tag_of: {
+                ir_types.appendStr(out, "set_tag_of(");
+                ir_types.appendStr(out, shortTypeName(v, ins.a));
+                ir_types.appendStr(out, ", ");
+                ir_types.appendStr(out, shortTypeName(v, ins.b));
+                ir_types.appendStr(out, ") : ");
+            }
+            case .open_set_type_id: {
+                ir_types.appendStr(out, "set_type_id(");
+                ir_types.appendStr(out, shortTypeName(v, ins.a));
+                ir_types.appendStr(out, ") ");
+                appendRef(out, ins.b);
+                ir_types.appendStr(out, ", @");
+                ir_types.appendU32(out, ins.c);
+                ir_types.appendStr(out, " : ");
+            }
+            case .conformance_lookup: {
+                ir_types.appendStr(out, "conformance_lookup(");
+                ir_types.appendStr(out, shortTypeName(v, ins.a));
+                ir_types.appendStr(out, ") ");
+                appendRef(out, ins.b);
+                ir_types.appendStr(out, ", @");
+                ir_types.appendU32(out, ins.c);
+                ir_types.appendStr(out, " : ");
+            }
+
+            case .add: writeBinInst(out, "add", ins.a, ins.b);
+            case .sub: writeBinInst(out, "sub", ins.a, ins.b);
+            case .mul: writeBinInst(out, "mul", ins.a, ins.b);
+            case .div: writeBinInst(out, "div", ins.a, ins.b);
+            case .mod: writeBinInst(out, "mod", ins.a, ins.b);
+            case .neg: writeUnaryInst(out, "neg", ins.a);
+
+            case .bit_and: writeBinInst(out, "bit_and", ins.a, ins.b);
+            case .bit_or: writeBinInst(out, "bit_or", ins.a, ins.b);
+            case .bit_xor: writeBinInst(out, "bit_xor", ins.a, ins.b);
+            case .bit_not: writeUnaryInst(out, "bit_not", ins.a);
+            case .shl: writeBinInst(out, "shl", ins.a, ins.b);
+            case .shr: writeBinInst(out, "shr", ins.a, ins.b);
+
+            case .cmp_eq: writeBinInst(out, "cmp_eq", ins.a, ins.b);
+            case .cmp_ne: writeBinInst(out, "cmp_ne", ins.a, ins.b);
+            case .cmp_lt: writeBinInst(out, "cmp_lt", ins.a, ins.b);
+            case .cmp_le: writeBinInst(out, "cmp_le", ins.a, ins.b);
+            case .cmp_gt: writeBinInst(out, "cmp_gt", ins.a, ins.b);
+            case .cmp_ge: writeBinInst(out, "cmp_ge", ins.a, ins.b);
+            case .str_eq: {
+                ir_types.appendStr(out, "str_eq ");
+                appendRef(out, ins.a);
+                ir_types.appendStr(out, ", ");
+                appendRef(out, ins.b);
+                ir_types.appendStr(out, " x");
+                ir_types.appendU32(out, ins.c);
+                ir_types.appendStr(out, " : ");
+            }
+            case .str_ne: {
+                ir_types.appendStr(out, "str_ne ");
+                appendRef(out, ins.a);
+                ir_types.appendStr(out, ", ");
+                appendRef(out, ins.b);
+                ir_types.appendStr(out, " x");
+                ir_types.appendU32(out, ins.c);
+                ir_types.appendStr(out, " : ");
+            }
+
+            case .bool_and: writeBinInst(out, "bool_and", ins.a, ins.b);
+            case .bool_or: writeBinInst(out, "bool_or", ins.a, ins.b);
+            case .bool_not: writeUnaryInst(out, "bool_not", ins.a);
+
+            case .widen: { writeConvInst(out, v, "widen", ins); return; }
+            case .narrow: { writeConvInst(out, v, "narrow", ins); return; }
+            case .bitcast: { writeConvInst(out, v, "bitcast", ins); return; }
+            case .int_to_float: { writeConvInst(out, v, "int_to_float", ins); return; }
+            case .float_to_int: { writeConvInst(out, v, "float_to_int", ins); return; }
+
+            case .alloca: {
+                ir_types.appendStr(out, "alloca ");
+                writeType(out, v, ins.a);
+                ir_types.appendStr(out, ", align ");
+                ir_types.appendU32(out, ins.b);
+                ir_types.appendStr(out, " : ");
+            }
+            case .load: writeUnaryInst(out, "load", ins.a);
+            case .store: {
+                ir_types.appendStr(out, "store ");
+                appendRef(out, ins.a);
+                ir_types.appendStr(out, ", ");
+                appendRef(out, ins.b);
+                out.append('\n');
+                return;
+            }
+            case .volatile_load: writeUnaryInst(out, "volatile_load", ins.a);
+            case .volatile_store: {
+                ir_types.appendStr(out, "volatile_store ");
+                appendRef(out, ins.a);
+                ir_types.appendStr(out, ", ");
+                appendRef(out, ins.b);
+                out.append('\n');
+                return;
+            }
+            case .va_start: {
+                ir_types.appendStr(out, "va_start ");
+                appendRef(out, ins.a);
+                out.append('\n');
+                return;
+            }
+            case .va_arg: writeUnaryInst(out, "va_arg", ins.a);
+            case .va_copy: {
+                ir_types.appendStr(out, "va_copy ");
+                appendRef(out, ins.a);
+                ir_types.appendStr(out, ", ");
+                appendRef(out, ins.b);
+                out.append('\n');
+                return;
+            }
+            case .va_end: {
+                ir_types.appendStr(out, "va_end ");
+                appendRef(out, ins.a);
+                out.append('\n');
+                return;
+            }
+            case .va_place: writeUnaryInst(out, "va_place", ins.a);
+            case .va_pass: writeUnaryInst(out, "va_pass", ins.a);
+            case .atomic_load: {
+                ord := resolveOrdering(ins.ordering, ins.aux);
+                ir_types.appendStr(out, "atomic_load ");
+                appendRef(out, ins.a);
+                out.append(' ');
+                ir_types.appendStr(out, orderingName(ord));
+                ir_types.appendStr(out, " : ");
+            }
+            case .atomic_store: {
+                ord := resolveOrdering(ins.ordering, ins.aux);
+                ir_types.appendStr(out, "atomic_store ");
+                appendRef(out, ins.a);
+                ir_types.appendStr(out, ", ");
+                appendRef(out, ins.b);
+                out.append(' ');
+                ir_types.appendStr(out, orderingName(ord));
+                out.append('\n');
+                return;
+            }
+            case .atomic_rmw: {
+                ord := resolveOrdering(ins.ordering, ins.d);
+                rk := ins.rmwKind ?? .add;
+                ir_types.appendStr(out, "atomic_rmw.");
+                ir_types.appendStr(out, rmwKindName(rk));
+                out.append(' ');
+                appendRef(out, ins.a);
+                ir_types.appendStr(out, ", ");
+                appendRef(out, ins.b);
+                out.append(' ');
+                ir_types.appendStr(out, orderingName(ord));
+                ir_types.appendStr(out, " : ");
+            }
+            case .atomic_cmpxchg: {
+                succ := resolveOrdering(ins.ordering, ins.d);
+                failOrd := resolveOrdering(ins.failOrdering, ins.aux);
+                ir_types.appendStr(out, if ins.flag then "atomic_cmpxchg_weak " else "atomic_cmpxchg ");
+                appendRef(out, ins.a);
+                ir_types.appendStr(out, ", ");
+                appendRef(out, ins.b);
+                ir_types.appendStr(out, ", ");
+                appendRef(out, ins.c);
+                out.append(' ');
+                ir_types.appendStr(out, orderingName(succ));
+                out.append(' ');
+                ir_types.appendStr(out, orderingName(failOrd));
+                ir_types.appendStr(out, " : ");
+            }
+            case .atomic_fence: {
+                ord := resolveOrdering(ins.ordering, ins.aux);
+                ir_types.appendStr(out, "atomic_fence ");
+                ir_types.appendStr(out, orderingName(ord));
+                out.append('\n');
+                return;
+            }
+
+            case .struct_init: {
+                ir_types.appendStr(out, "struct_init [");
+                appendArgs(out, ins.refs.items);
+                ir_types.appendStr(out, "] : ");
+            }
+            case .struct_get: writeFieldInst(out, "struct_get", ins.a, ins.b);
+            case .struct_gep: writeFieldInst(out, "struct_gep", ins.a, ins.b);
+
+            case .enum_init: {
+                ir_types.appendStr(out, "enum_init tag=");
+                ir_types.appendI64(out, ins.i64Val);
+                if p := ins.optRef {
+                    ir_types.appendStr(out, ", payload=");
+                    appendRef(out, p);
+                }
+                ir_types.appendStr(out, " : ");
+            }
+            case .enum_tag: writeUnaryInst(out, "enum_tag", ins.a);
+            case .enum_payload: writeFieldInst(out, "enum_payload", ins.a, ins.b);
+
+            case .union_get: writeFieldInst(out, "union_get", ins.a, ins.b);
+            case .union_gep: writeFieldInst(out, "union_gep", ins.a, ins.b);
+
+            case .index_get: {
+                ir_types.appendStr(out, "index_get ");
+                appendRef(out, ins.a);
+                out.append('[');
+                appendRef(out, ins.b);
+                ir_types.appendStr(out, "] : ");
+            }
+            case .index_gep: {
+                ir_types.appendStr(out, "index_gep ");
+                appendRef(out, ins.a);
+                out.append('[');
+                appendRef(out, ins.b);
+                ir_types.appendStr(out, "] : ");
+            }
+            case .length: writeUnaryInst(out, "length", ins.a);
+            case .data_ptr: writeUnaryInst(out, "data_ptr", ins.a);
+            case .subslice: {
+                ir_types.appendStr(out, "subslice ");
+                appendRef(out, ins.a);
+                out.append('[');
+                appendRef(out, ins.b);
+                ir_types.appendStr(out, "..");
+                appendRef(out, ins.c);
+                ir_types.appendStr(out, "] : ");
+            }
+            case .array_to_slice: writeUnaryInst(out, "array_to_slice", ins.a);
+
+            case .optional_wrap: writeUnaryInst(out, "optional_wrap", ins.a);
+            case .optional_unwrap: writeUnaryInst(out, "optional_unwrap", ins.a);
+            case .optional_has_value: writeUnaryInst(out, "optional_has_value", ins.a);
+            case .optional_coalesce: writeBinInst(out, "optional_coalesce", ins.a, ins.b);
+
+            case .addr_of: writeUnaryInst(out, "addr_of", ins.a);
+            case .deref: writeUnaryInst(out, "deref", ins.a);
+
+            case .vec_splat: writeUnaryInst(out, "vec_splat", ins.a);
+            case .vec_extract: {
+                ir_types.appendStr(out, "vec_extract ");
+                appendRef(out, ins.a);
+                out.append('[');
+                appendRef(out, ins.b);
+                ir_types.appendStr(out, "] : ");
+            }
+            case .vec_insert: {
+                ir_types.appendStr(out, "vec_insert ");
+                appendRef(out, ins.a);
+                out.append('[');
+                appendRef(out, ins.b);
+                ir_types.appendStr(out, "] = ");
+                appendRef(out, ins.c);
+                ir_types.appendStr(out, " : ");
+            }
+
+            case .call: {
+                ir_types.appendStr(out, "call @");
+                ir_types.appendU32(out, ins.a);
+                out.append('(');
+                appendArgs(out, ins.refs.items);
+                ir_types.appendStr(out, ") : ");
+            }
+            case .call_llvm_intrinsic: {
+                ir_types.appendStr(out, "call_llvm_intrinsic @");
+                ir_types.appendU32(out, ins.a);
+                out.append('(');
+                appendArgs(out, ins.refs.items);
+                ir_types.appendStr(out, ") : ");
+            }
+            case .cpu_has: {
+                ir_types.appendStr(out, "cpu_has : ");
+            }
+            case .call_indirect: {
+                ir_types.appendStr(out, "call_indirect ");
+                appendRef(out, ins.a);
+                out.append('(');
+                appendArgs(out, ins.refs.items);
+                ir_types.appendStr(out, ") : ");
+            }
+            case .call_closure: {
+                ir_types.appendStr(out, "call_closure ");
+                appendRef(out, ins.a);
+                out.append('(');
+                appendArgs(out, ins.refs.items);
+                ir_types.appendStr(out, ") : ");
+            }
+            case .call_builtin: {
+                ir_types.appendStr(out, "call_builtin ");
+                if bid := ins.builtin {
+                    ir_types.appendStr(out, builtinPrintName(bid));
+                } else {
+                    ir_types.appendStr(out, "unknown");
+                }
+                out.append('(');
+                appendArgs(out, ins.refs.items);
+                ir_types.appendStr(out, ") : ");
+            }
+            case .objc_msg_send: {
+                ir_types.appendStr(out, "objc_msg_send recv=");
+                appendRef(out, ins.a);
+                ir_types.appendStr(out, " sel=");
+                appendRef(out, ins.b);
+                out.append('(');
+                appendArgs(out, ins.refs.items);
+                ir_types.appendStr(out, ") : ");
+            }
+            case .jni_msg_send: {
+                ir_types.appendStr(out, "jni_msg_send env=");
+                appendRef(out, ins.a);
+                ir_types.appendStr(out, " name=");
+                appendRef(out, ins.b);
+                ir_types.appendStr(out, " sig=");
+                appendRef(out, ins.c);
+                out.append('(');
+                appendArgs(out, ins.refs.items);
+                ir_types.appendStr(out, ") : ");
+            }
+            case .inline_asm: {
+                ir_types.appendStr(out, if ins.flag then "inline_asm volatile tmpl=#" else "inline_asm tmpl=#");
+                ir_types.appendU32(out, ins.a);
+                ir_types.appendStr(out, " ops=");
+                ir_types.appendI64(out, ins.asmOperands.len);
+                ir_types.appendStr(out, " clobbers=");
+                ir_types.appendI64(out, ins.asmClobbers.len);
+                ir_types.appendStr(out, " : ");
+            }
+
+            case .closure_create: {
+                ir_types.appendStr(out, "closure_create @");
+                ir_types.appendU32(out, ins.a);
+                if env := ins.optRef {
+                    ir_types.appendStr(out, ", env=");
+                    appendRef(out, env);
+                }
+                ir_types.appendStr(out, " : ");
+            }
+
+            case .global_get: {
+                ir_types.appendStr(out, "global_get @");
+                ir_types.appendU32(out, ins.a);
+                ir_types.appendStr(out, " : ");
+            }
+            case .global_addr: {
+                ir_types.appendStr(out, "global_addr @");
+                ir_types.appendU32(out, ins.a);
+                ir_types.appendStr(out, " : ");
+            }
+            case .func_ref: {
+                ir_types.appendStr(out, "func_ref @");
+                ir_types.appendU32(out, ins.a);
+                ir_types.appendStr(out, " : ");
+            }
+            case .global_set: {
+                ir_types.appendStr(out, "global_set @");
+                ir_types.appendU32(out, ins.a);
+                ir_types.appendStr(out, ", ");
+                appendRef(out, ins.b);
+                out.append('\n');
+                return;
+            }
+
+            case .block_param: {
+                ir_types.appendStr(out, "block_param bb");
+                ir_types.appendU32(out, ins.a);
+                out.append('[');
+                ir_types.appendU32(out, ins.b);
+                ir_types.appendStr(out, "] : ");
+            }
+
+            case .box_any: writeUnaryInst(out, "box_any", ins.a);
+            case .unbox_any: writeUnaryInst(out, "unbox_any", ins.a);
+            case .any_data: writeUnaryInst(out, "any_data", ins.a);
+            case .make_any: writeBinInst(out, "make_any", ins.a, ins.b);
+
+            case .error_member_name_get: writeUnaryInst(out, "error_member_name_get", ins.a);
+            case .error_name_get: writeUnaryInst(out, "error_name_get", ins.a);
+            case .error_owner_get: writeUnaryInst(out, "error_owner_get", ins.a);
+            case .error_payload_view: writeUnaryInst(out, "error_payload_view", ins.a);
+
+            case .br: {
+                ir_types.appendStr(out, "br bb");
+                ir_types.appendU32(out, ins.a);
+                if ins.refs.len > 0 {
+                    out.append('(');
+                    appendArgs(out, ins.refs.items);
+                    out.append(')');
+                }
+                out.append('\n');
+                return;
+            }
+            case .cond_br: {
+                ir_types.appendStr(out, "cond_br ");
+                appendRef(out, ins.a);
+                ir_types.appendStr(out, ", bb");
+                ir_types.appendU32(out, ins.b);
+                if ins.refs.len > 0 {
+                    out.append('(');
+                    appendArgs(out, ins.refs.items);
+                    out.append(')');
+                }
+                ir_types.appendStr(out, ", bb");
+                ir_types.appendU32(out, ins.c);
+                if ins.refs2.len > 0 {
+                    out.append('(');
+                    appendArgs(out, ins.refs2.items);
+                    out.append(')');
+                }
+                out.append('\n');
+                return;
+            }
+            case .switch_br: {
+                ir_types.appendStr(out, "switch_br ");
+                appendRef(out, ins.a);
+                ir_types.appendStr(out, " [");
+                ci : i64 = 0;
+                while ci < ins.cases.len {
+                    if ci > 0 { ir_types.appendStr(out, ", "); }
+                    sc := ins.cases.items[ci];
+                    ir_types.appendI64(out, sc.value);
+                    ir_types.appendStr(out, " -> bb");
+                    ir_types.appendU32(out, sc.target);
+                    ci += 1;
+                }
+                cci : i64 = 0;
+                while cci < ins.categoryCases.len {
+                    cc := ins.categoryCases.items[cci];
+                    ir_types.appendStr(out, " category(");
+                    ir_types.appendStr(out, categoryName(cc.category));
+                    ir_types.appendStr(out, ") -> bb");
+                    ir_types.appendU32(out, cc.target);
+                    cci += 1;
+                }
+                ir_types.appendStr(out, "] default bb");
+                ir_types.appendU32(out, ins.b);
+                out.append('\n');
+                return;
+            }
+            case .ret: {
+                ir_types.appendStr(out, "ret ");
+                appendRef(out, ins.a);
+                out.append('\n');
+                return;
+            }
+            case .ret_void: {
+                ir_types.appendStr(out, "ret void\n");
+                return;
+            }
+            case .unreachable_op: {
+                ir_types.appendStr(out, "unreachable\n");
+                return;
+            }
+
+            case .poison: ir_types.appendStr(out, "poison : ");
+            case .awaiting: ir_types.appendStr(out, "awaiting : ");
+        }
+
+        writeType(out, v, ins.ty);
+        out.append('\n');
+    }
+
+    private printBlock :: (out: *List(u8), v: *PrintView, blk: *sxir.BlockRec, blockIdx: u32, refCounter: *u32) {
+        ir_types.appendStr(out, "  ");
+        bname := getStr(v, blk.name);
+        if bname.len > 0 {
+            ir_types.appendStr(out, bname);
+        } else {
+            ir_types.appendStr(out, "bb");
+            ir_types.appendU32(out, blockIdx);
+        }
+        if blk.params.len > 0 {
+            out.append('(');
+            pi : i64 = 0;
+            while pi < blk.params.len {
+                if pi > 0 { ir_types.appendStr(out, ", "); }
+                writeType(out, v, blk.params.items[pi]);
+                pi += 1;
+            }
+            out.append(')');
+        }
+        ir_types.appendStr(out, ":\n");
+
+        ii : i64 = 0;
+        while ii < blk.insts.len {
+            printInst(out, v, *blk.insts.items[ii], refCounter.*);
+            refCounter.* += 1;
+            ii += 1;
+        }
+    }
+
+    private printGlobal :: (out: *List(u8), v: *PrintView, g: *sxir.GlobalRec) {
+        if g.isExtern { ir_types.appendStr(out, "extern "); }
+        if g.isConst {
+            ir_types.appendStr(out, "const ");
+        } else {
+            ir_types.appendStr(out, "global ");
+        }
+        out.append('@');
+        ir_types.appendStr(out, getStr(v, g.name));
+        ir_types.appendStr(out, ": ");
+        writeType(out, v, g.ty);
+        if iv := g.initVal {
+            ir_types.appendStr(out, " = ");
+            writeConstant(out, *iv);
+        }
+        ir_types.appendStr(out, ";\n");
+    }
+
+    private printFunction :: (out: *List(u8), v: *PrintView, f: *sxir.FuncRec) {
+        isDeclOnly := f.isExtern or (!f.emittedBody and f.blocks.len == 0);
+        if isDeclOnly { ir_types.appendStr(out, "extern "); }
+        ir_types.appendStr(out, "func @");
+        ir_types.appendStr(out, getStr(v, f.name));
+        out.append('(');
+        pi : i64 = 0;
+        while pi < f.params.len {
+            if pi > 0 { ir_types.appendStr(out, ", "); }
+            p := f.params.items[pi];
+            pname := getStr(v, p.name);
+            if pname.len > 0 {
+                ir_types.appendStr(out, pname);
+                ir_types.appendStr(out, ": ");
+            }
+            writeType(out, v, p.ty);
+            pi += 1;
+        }
+        ir_types.appendStr(out, ") -> ");
+        writeType(out, v, f.ret);
+
+        if isDeclOnly {
+            ir_types.appendStr(out, ";\n");
+            return;
+        }
+
+        ir_types.appendStr(out, " {\n");
+        bi : i64 = 0;
+        while bi < f.blocks.len {
+            blk : *sxir.BlockRec = *f.blocks.items[bi];
+            refCounter : u32 = blk.firstRef;
+            printBlock(out, v, blk, bi as u32, *refCounter);
+            bi += 1;
+        }
+        ir_types.appendStr(out, "}\n");
+    }
+
+    private writeView :: (out: *List(u8), v: *PrintView) {
+        gi : i64 = 0;
+        while gi < v.globals.len {
+            printGlobal(out, v, *v.globals[gi]);
+            gi += 1;
+        }
+        if v.globals.len > 0 and v.funcs.len > 0 {
+            out.append('\n');
+        }
+        fi : i64 = 0;
+        while fi < v.funcs.len {
+            if fi > 0 { out.append('\n'); }
+            printFunction(out, v, *v.funcs[fi]);
+            fi += 1;
+        }
+    }
+
+    writeModule :: (out: *List(u8), mod: *sxir.Module) {
+        v := PrintView{
+            strings = mod.strings.items,
+            types = mod.types.items,
+            globals = mod.globals.items,
+            funcs = mod.funcs.items,
+        };
+        writeView(out, *v);
+    }
+
+    printModule :: (mod: *sxir.Module) -> string {
+        out := List(u8).withCapacity(4096);
+        writeModule(*out, mod);
+        return out.items;
+    }
+}
