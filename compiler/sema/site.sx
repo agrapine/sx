@@ -1,0 +1,564 @@
+// Source-site path normalization, FNV-1a site ID hashing, and source-site emission.
+
+@import "modules/std.sx";
+@import "modules/std/slice.sx";
+@import "compiler/frontend/ast.sx";
+@import "compiler/imports.sx";
+@import "compiler/ir/types.sx";
+@import "compiler/sema/ctx.sx";
+@import "compiler/sema/types.sx";
+
+sema_site :: scope {
+    private stripDirPrefix :: (path: string, dir: string) -> ?string {
+        end := dir.len;
+        while end > 0 and dir[end - 1] == '/' { end -= 1; }
+        if end == 0 { return null; }
+        if path.len <= end { return null; }
+        if !slice.equal(path[0..end], dir[0..end]) { return null; }
+        if path[end] != '/' { return null; }
+        return path[end + 1 .. path.len];
+    }
+
+    private normalizeSiteFile :: (ctx: *sema_ctx.SemaCtx, modId: u32) -> string {
+        file := ctx.graph.modules.items[modId as i64].path;
+        si : i64 = 0;
+        while si < ctx.graph.stdlibPaths.len {
+            if rel := stripDirPrefix(file, ctx.graph.stdlibPaths.items[si]) {
+                return rel;
+            }
+            si += 1;
+        }
+        mainDir := imports.dirName(ctx.graph.modules.items[0].path);
+        if !slice.equal(mainDir, ".") {
+            if rel := stripDirPrefix(file, mainDir) {
+                return rel;
+            }
+        }
+        return file;
+    }
+
+    private moduleDeclPrefix :: (normFile: string) -> string {
+        stem := normFile;
+        if stem.len >= 3 and slice.equal(stem[stem.len - 3 .. stem.len], ".sx") {
+            stem = stem[0 .. stem.len - 3];
+        }
+        buf := List(u8).withCapacity(stem.len);
+        i : i64 = 0;
+        while i < stem.len {
+            c := stem[i];
+            buf.append(if c == '/' then '.' else c);
+            i += 1;
+        }
+        return buf.items;
+    }
+
+    buildDeclPath :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, name: string) -> string {
+        normFile := normalizeSiteFile(ctx, modId);
+        pref := moduleDeclPrefix(normFile);
+        scopes := List(string).withCapacity(4);
+        defer scopes.deinit();
+        cur : ?u32 = scopeId;
+        while cur != null {
+            sid := cur?!;
+            sc := ctx.syms.scopes.items[sid as i64];
+            if sc.parentScope != null and sc.name.len > 0 {
+                scopes.append(sc.name);
+            }
+            cur = sc.parentScope;
+        }
+        buf := List(u8).withCapacity(pref.len + name.len + 16);
+        ir_types.appendStr(*buf, pref);
+        i := scopes.len;
+        while i > 0 {
+            i -= 1;
+            buf.append('.');
+            ir_types.appendStr(*buf, scopes.items[i]);
+        }
+        buf.append('.');
+        ir_types.appendStr(*buf, name);
+        return buf.items;
+    }
+
+    private fnvWriteByte :: (state: u64, b: u8) -> u64 {
+        return (state ^ (b as u64)) * 0x100000001b3;
+    }
+
+    private fnvWriteU64Le :: (state: u64, v: u64) -> u64 {
+        s := state;
+        i : u64 = 0;
+        while i < 8 {
+            s = fnvWriteByte(s, ((v >> (i * 8)) & 0xFF) as u8);
+            i += 1;
+        }
+        return s;
+    }
+
+    private fnvWriteStr :: (state: u64, str: string) -> u64 {
+        s := fnvWriteU64Le(state, str.len as u64);
+        i : i64 = 0;
+        while i < str.len {
+            s = fnvWriteByte(s, str[i]);
+            i += 1;
+        }
+        return s;
+    }
+
+    private computeSiteId :: (file: string, decl: string, ordinal: u64) -> u64 {
+        s : u64 = 0xcbf29ce484222325;
+        s = fnvWriteStr(s, "sx.source-site.v1");
+        s = fnvWriteStr(s, file);
+        s = fnvWriteStr(s, decl);
+        s = fnvWriteU64Le(s, ordinal);
+        return s;
+    }
+
+    private OrdinalWalk :: struct {
+        next: u64 = 0;
+        found: ?u64 = null;
+        target: ast.NodeId = 0;
+    }
+
+    private walkSiteNode :: (tree: *ast.Ast, nid: ast.NodeId, st: *OrdinalWalk) {
+        if st.found != null { return; }
+        nd := tree.nodes.items[nid as i64].data;
+        match nd {
+            case .fn_decl: |_| return;
+            case .struct_decl: |_| return;
+            case .protocol_decl: |_| return;
+            case .open_set_decl: |_| return;
+            case .impl_block: |_| return;
+            case .runtime_class_decl: |_| return;
+            case .scope_decl: |_| return;
+            case .test_decl: |_| return;
+            else: {}
+        }
+        ord := st.next;
+        st.next += 1;
+        if nid == st.target {
+            st.found = ord;
+            return;
+        }
+        match nd {
+            case .call: |idx| {
+                c := tree.calls.items[idx as i64];
+                walkSiteNode(tree, c.callee, st);
+                i : u32 = 0;
+                while i < c.args.len {
+                    walkSiteNode(tree, tree.nodeIds.items[(c.args.start + i) as i64], st);
+                    i += 1;
+                }
+            }
+            case .const_decl: |idx| {
+                cd := tree.constDecls.items[idx as i64];
+                if ta := cd.type_annotation { walkSiteNode(tree, ta, st); }
+                walkSiteNode(tree, cd.value, st);
+            }
+            case .var_decl: |idx| {
+                vd := tree.varDecls.items[idx as i64];
+                if ta := vd.type_annotation { walkSiteNode(tree, ta, st); }
+                if v := vd.value { walkSiteNode(tree, v, st); }
+            }
+            case .block: |idx| {
+                bk := tree.blocks.items[idx as i64];
+                i : u32 = 0;
+                while i < bk.stmts.len {
+                    walkSiteNode(tree, tree.nodeIds.items[(bk.stmts.start + i) as i64], st);
+                    i += 1;
+                }
+            }
+            case .lambda: |idx| {
+                la := tree.lambdas.items[idx as i64];
+                i : u32 = 0;
+                while i < la.params.len {
+                    p := tree.params.items[(la.params.start + i) as i64];
+                    walkSiteNode(tree, p.type_expr, st);
+                    if d := p.default_expr { walkSiteNode(tree, d, st); }
+                    i += 1;
+                }
+                i = 0;
+                while i < la.env.len {
+                    walkSiteNode(tree, tree.envFields.items[(la.env.start + i) as i64].value, st);
+                    i += 1;
+                }
+                if rt := la.return_type { walkSiteNode(tree, rt, st); }
+                walkSiteNode(tree, la.body, st);
+            }
+            case .juxtaposition: |idx| {
+                jx := tree.juxtapositions.items[idx as i64];
+                walkSiteNode(tree, jx.expr, st);
+                i : u32 = 0;
+                while i < jx.env.len {
+                    walkSiteNode(tree, tree.envFields.items[(jx.env.start + i) as i64].value, st);
+                    i += 1;
+                }
+                walkSiteNode(tree, jx.block, st);
+                if ib := jx.init_block { walkSiteNode(tree, ib, st); }
+            }
+            case .binary_op: |idx| {
+                bo := tree.binaryOps.items[idx as i64];
+                walkSiteNode(tree, bo.lhs, st);
+                walkSiteNode(tree, bo.rhs, st);
+            }
+            case .chained_comparison: |idx| {
+                cc := tree.chainedComparisons.items[idx as i64];
+                i : u32 = 0;
+                while i < cc.operands.len {
+                    walkSiteNode(tree, tree.nodeIds.items[(cc.operands.start + i) as i64], st);
+                    i += 1;
+                }
+            }
+            case .unary_op: |idx| {
+                walkSiteNode(tree, tree.unaryOps.items[idx as i64].operand, st);
+            }
+            case .field_access: |idx| {
+                walkSiteNode(tree, tree.fieldAccesses.items[idx as i64].object, st);
+            }
+            case .if_expr: |idx| {
+                ie := tree.ifExprs.items[idx as i64];
+                walkSiteNode(tree, ie.condition, st);
+                walkSiteNode(tree, ie.then_branch, st);
+                if eb := ie.else_branch { walkSiteNode(tree, eb, st); }
+            }
+            case .match_expr: |idx| {
+                me := tree.matchExprs.items[idx as i64];
+                walkSiteNode(tree, me.subject, st);
+                i : u32 = 0;
+                while i < me.arms.len {
+                    arm := tree.matchArms.items[(me.arms.start + i) as i64];
+                    if p := arm.pattern { walkSiteNode(tree, p, st); }
+                    walkSiteNode(tree, arm.body, st);
+                    i += 1;
+                }
+            }
+            case .assignment: |idx| {
+                asg := tree.assignments.items[idx as i64];
+                walkSiteNode(tree, asg.target, st);
+                walkSiteNode(tree, asg.value, st);
+            }
+            case .multi_assign: |idx| {
+                ma := tree.multiAssigns.items[idx as i64];
+                i : u32 = 0;
+                while i < ma.targets.len {
+                    walkSiteNode(tree, tree.nodeIds.items[(ma.targets.start + i) as i64], st);
+                    i += 1;
+                }
+                i = 0;
+                while i < ma.values.len {
+                    walkSiteNode(tree, tree.nodeIds.items[(ma.values.start + i) as i64], st);
+                    i += 1;
+                }
+            }
+            case .self_block: |idx| {
+                sb := tree.selfBlocks.items[idx as i64];
+                walkSiteNode(tree, sb.operand, st);
+                walkSiteNode(tree, sb.block, st);
+            }
+            case .insert_expr: |inner| { walkSiteNode(tree, inner, st); }
+            case .type_expr: |idx| {
+                te := tree.typeExprs.items[idx as i64];
+                i : u32 = 0;
+                while i < te.protocol_bounds.len {
+                    walkSiteNode(tree, tree.nodeIds.items[(te.protocol_bounds.start + i) as i64], st);
+                    i += 1;
+                }
+            }
+            case .function_type_expr: |idx| {
+                ft := tree.fnTypeExprs.items[idx as i64];
+                i : u32 = 0;
+                while i < ft.param_types.len {
+                    walkSiteNode(tree, tree.nodeIds.items[(ft.param_types.start + i) as i64], st);
+                    i += 1;
+                }
+                if rt := ft.return_type { walkSiteNode(tree, rt, st); }
+            }
+            case .bound_alternatives: |ba| {
+                i : u32 = 0;
+                while i < ba.len {
+                    walkSiteNode(tree, tree.nodeIds.items[(ba.start + i) as i64], st);
+                    i += 1;
+                }
+            }
+            case .closure_type_expr: |idx| {
+                ct := tree.closureTypeExprs.items[idx as i64];
+                i : u32 = 0;
+                while i < ct.param_types.len {
+                    walkSiteNode(tree, tree.nodeIds.items[(ct.param_types.start + i) as i64], st);
+                    i += 1;
+                }
+                if rt := ct.return_type { walkSiteNode(tree, rt, st); }
+            }
+            case .enum_decl: |idx| {
+                ed := tree.enumDecls.items[idx as i64];
+                i : u32 = 0;
+                while i < ed.variant_types.len {
+                    if vt := tree.optNodeIds.items[(ed.variant_types.start + i) as i64] { walkSiteNode(tree, vt, st); }
+                    i += 1;
+                }
+                i = 0;
+                while i < ed.variant_values.len {
+                    if vv := tree.optNodeIds.items[(ed.variant_values.start + i) as i64] { walkSiteNode(tree, vv, st); }
+                    i += 1;
+                }
+                i = 0;
+                while i < ed.variant_defaults.len {
+                    if vd := tree.optNodeIds.items[(ed.variant_defaults.start + i) as i64] { walkSiteNode(tree, vd, st); }
+                    i += 1;
+                }
+                if bt := ed.backing_type { walkSiteNode(tree, bt, st); }
+            }
+            case .union_decl: |idx| {
+                ud := tree.unionDecls.items[idx as i64];
+                i : u32 = 0;
+                while i < ud.field_types.len {
+                    walkSiteNode(tree, tree.nodeIds.items[(ud.field_types.start + i) as i64], st);
+                    i += 1;
+                }
+            }
+            case .ffi_intrinsic_call: |idx| {
+                fc := tree.ffiCalls.items[idx as i64];
+                walkSiteNode(tree, fc.return_type, st);
+                i : u32 = 0;
+                while i < fc.args.len {
+                    walkSiteNode(tree, tree.nodeIds.items[(fc.args.start + i) as i64], st);
+                    i += 1;
+                }
+            }
+            case .asm_expr: |idx| {
+                ae := tree.asmExprs.items[idx as i64];
+                walkSiteNode(tree, ae.template, st);
+                i : u32 = 0;
+                while i < ae.operands.len {
+                    walkSiteNode(tree, tree.asmOperands.items[(ae.operands.start + i) as i64].payload, st);
+                    i += 1;
+                }
+            }
+            case .asm_global: |inner| { walkSiteNode(tree, inner, st); }
+            case .context_extend_decl: |idx| {
+                ce := tree.contextExtends.items[idx as i64];
+                walkSiteNode(tree, ce.type_expr, st);
+                if d := ce.default_expr { walkSiteNode(tree, d, st); }
+            }
+            case .destructure_decl: |idx| {
+                walkSiteNode(tree, tree.destructureDecls.items[idx as i64].value, st);
+            }
+            case .struct_literal: |idx| {
+                sl := tree.structLiterals.items[idx as i64];
+                if te := sl.type_expr { walkSiteNode(tree, te, st); }
+                i : u32 = 0;
+                while i < sl.field_inits.len {
+                    walkSiteNode(tree, tree.fieldInits.items[(sl.field_inits.start + i) as i64].value, st);
+                    i += 1;
+                }
+                if ib := sl.init_block { walkSiteNode(tree, ib, st); }
+            }
+            case .defer_stmt: |inner| { walkSiteNode(tree, inner, st); }
+            case .push_stmt: |idx| {
+                ps := tree.pushStmts.items[idx as i64];
+                walkSiteNode(tree, ps.context_expr, st);
+                walkSiteNode(tree, ps.body, st);
+            }
+            case .comptime_expr: |inner| { walkSiteNode(tree, inner, st); }
+            case .return_expr: |vo| { if v := vo { walkSiteNode(tree, v, st); } }
+            case .array_literal: |idx| {
+                al := tree.arrayLiterals.items[idx as i64];
+                if te := al.type_expr { walkSiteNode(tree, te, st); }
+                i : u32 = 0;
+                while i < al.elements.len {
+                    walkSiteNode(tree, tree.nodeIds.items[(al.elements.start + i) as i64], st);
+                    i += 1;
+                }
+            }
+            case .index_expr: |idx| {
+                ix := tree.indexExprs.items[idx as i64];
+                walkSiteNode(tree, ix.object, st);
+                walkSiteNode(tree, ix.index, st);
+            }
+            case .slice_expr: |idx| {
+                se := tree.sliceExprs.items[idx as i64];
+                walkSiteNode(tree, se.object, st);
+                if s := se.start { walkSiteNode(tree, s, st); }
+                if e := se.end_expr { walkSiteNode(tree, e, st); }
+            }
+            case .pointer_type_expr: |inner| { walkSiteNode(tree, inner, st); }
+            case .many_pointer_type_expr: |idx| { walkSiteNode(tree, tree.manyPointerTypeExprs.items[idx as i64].element_type, st); }
+            case .optional_type_expr: |inner| { walkSiteNode(tree, inner, st); }
+            case .slice_type_expr: |idx| { walkSiteNode(tree, tree.sliceTypeExprs.items[idx as i64].element_type, st); }
+            case .array_type_expr: |idx| {
+                at := tree.arrayTypeExprs.items[idx as i64];
+                walkSiteNode(tree, at.length, st);
+                walkSiteNode(tree, at.element_type, st);
+            }
+            case .parameterized_type_expr: |idx| {
+                pt := tree.paramTypeExprs.items[idx as i64];
+                i : u32 = 0;
+                while i < pt.args.len {
+                    walkSiteNode(tree, tree.nodeIds.items[(pt.args.start + i) as i64], st);
+                    i += 1;
+                }
+            }
+            case .raise_expr: |inner| { walkSiteNode(tree, inner, st); }
+            case .try_expr: |inner| { walkSiteNode(tree, inner, st); }
+            case .catch_expr: |idx| {
+                ce := tree.catchExprs.items[idx as i64];
+                walkSiteNode(tree, ce.operand, st);
+                walkSiteNode(tree, ce.body, st);
+            }
+            case .force_unwrap: |inner| { walkSiteNode(tree, inner, st); }
+            case .null_coalesce: |idx| {
+                nc := tree.nullCoalesces.items[idx as i64];
+                walkSiteNode(tree, nc.lhs, st);
+                walkSiteNode(tree, nc.rhs, st);
+            }
+            case .deref_expr: |inner| { walkSiteNode(tree, inner, st); }
+            case .cast_expr: |idx| {
+                ce := tree.castExprs.items[idx as i64];
+                walkSiteNode(tree, ce.operand, st);
+                walkSiteNode(tree, ce.type_expr, st);
+            }
+            case .while_expr: |idx| {
+                we := tree.whileExprs.items[idx as i64];
+                walkSiteNode(tree, we.condition, st);
+                walkSiteNode(tree, we.body, st);
+            }
+            case .for_expr: |idx| {
+                fe := tree.forExprs.items[idx as i64];
+                i : u32 = 0;
+                while i < fe.iterables.len {
+                    it := tree.forIterables.items[(fe.iterables.start + i) as i64];
+                    walkSiteNode(tree, it.expr, st);
+                    if e := it.range_end { walkSiteNode(tree, e, st); }
+                    i += 1;
+                }
+                walkSiteNode(tree, fe.body, st);
+            }
+            case .spread_expr: |inner| { walkSiteNode(tree, inner, st); }
+            case .named_arg: |idx| { walkSiteNode(tree, tree.namedArgs.items[idx as i64].value, st); }
+            case .tuple_literal: |idx| {
+                tl := tree.tupleLiterals.items[idx as i64];
+                if te := tl.type_expr { walkSiteNode(tree, te, st); }
+                i : u32 = 0;
+                while i < tl.elements.len {
+                    walkSiteNode(tree, tree.tupleElements.items[(tl.elements.start + i) as i64].value, st);
+                    i += 1;
+                }
+            }
+            case .return_type_expr: |idx| {
+                rt := tree.returnTypeExprs.items[idx as i64];
+                i : u32 = 0;
+                while i < rt.field_types.len {
+                    walkSiteNode(tree, tree.nodeIds.items[(rt.field_types.start + i) as i64], st);
+                    i += 1;
+                }
+                i = 0;
+                while i < rt.field_defaults.len {
+                    if d := tree.optNodeIds.items[(rt.field_defaults.start + i) as i64] { walkSiteNode(tree, d, st); }
+                    i += 1;
+                }
+            }
+            case .tuple_type_expr: |idx| {
+                tt := tree.tupleTypeExprs.items[idx as i64];
+                i : u32 = 0;
+                while i < tt.field_types.len {
+                    walkSiteNode(tree, tree.nodeIds.items[(tt.field_types.start + i) as i64], st);
+                    i += 1;
+                }
+            }
+            else: {}
+        }
+    }
+
+    private findNodeOrdinalInDecl :: (tree: *ast.Ast, declNodeId: ast.NodeId, targetNodeId: ast.NodeId) -> ?u64 {
+        st := OrdinalWalk{ target = targetNodeId };
+        match tree.nodes.items[declNodeId as i64].data {
+            case .fn_decl: |idx| {
+                fd := tree.fnDecls.items[idx as i64];
+                pi : u32 = 0;
+                while pi < fd.params.len {
+                    p := tree.params.items[(fd.params.start + pi) as i64];
+                    walkSiteNode(tree, p.type_expr, *st);
+                    if d := p.default_expr { walkSiteNode(tree, d, *st); }
+                    pi += 1;
+                }
+                if rt := fd.return_type { walkSiteNode(tree, rt, *st); }
+                walkSiteNode(tree, fd.body, *st);
+            }
+            case .struct_decl: |idx| {
+                sd := tree.structDecls.items[idx as i64];
+                fi : u32 = 0;
+                while fi < sd.field_defaults.len {
+                    if d := tree.optNodeIds.items[(sd.field_defaults.start + fi) as i64] {
+                        walkSiteNode(tree, d, *st);
+                    }
+                    fi += 1;
+                }
+            }
+            case .const_decl: |idx| {
+                cd := tree.constDecls.items[idx as i64];
+                walkSiteNode(tree, cd.value, *st);
+            }
+            case .var_decl: |idx| {
+                vd := tree.varDecls.items[idx as i64];
+                if v := vd.value { walkSiteNode(tree, v, *st); }
+            }
+            case .context_extend_decl: |idx| {
+                ce := tree.contextExtends.items[idx as i64];
+                walkSiteNode(tree, ce.type_expr, *st);
+                if d := ce.default_expr { walkSiteNode(tree, d, *st); }
+            }
+            case .test_decl: |idx| {
+                td := tree.testDecls.items[idx as i64];
+                walkSiteNode(tree, td.body, *st);
+            }
+            else: {
+                walkSiteNode(tree, declNodeId, *st);
+            }
+        }
+        return st.found;
+    }
+
+    emitSourceSite :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, useCallerSite: bool) -> ?sema_ctx.ExprVal {
+        siteTy := sema_types.ensureSourceSiteType(ctx) ?? {
+            if !ctx.hasErr() {
+                ctx.setErrAt(modId, nid, "cannot resolve '@SourceSite'");
+            }
+            return null;
+        };
+        sMod := modId;
+        sNid := nid;
+        sDeclOpt := ctx.fnState.declPath;
+        sDeclNidOpt := ctx.fnState.declNodeId;
+        if useCallerSite {
+            if cs := ctx.fnState.callerSite {
+                sMod = cs.modId;
+                sNid = cs.nodeId;
+                sDeclOpt = cs.declPath;
+                sDeclNidOpt = cs.declNodeId;
+            }
+        }
+        sDecl := sDeclOpt ?? {
+            ctx.setErrAt(sMod, sNid, "source site has no enclosing declaration path");
+            return null;
+        };
+        sDeclNid := sDeclNidOpt ?? {
+            ctx.setErrAt(sMod, sNid, "source site has no enclosing declaration node");
+            return null;
+        };
+        sTree := ctx.treeOf(sMod);
+        sp := sTree.nodes.items[sNid as i64].span;
+        normPath := normalizeSiteFile(ctx, sMod);
+        ord := findNodeOrdinalInDecl(sTree, sDeclNid, sNid) ?? {
+            ctx.setErrAt(sMod, sNid, "cannot determine source site ordinal within enclosing declaration");
+            return null;
+        };
+        siteId := computeSiteId(normPath, sDecl, ord);
+        fRef := ctx.builder.constString(ir_types.TYPE_STRING, normPath);
+        dRef := ctx.builder.constString(ir_types.TYPE_STRING, sDecl);
+        lRef := ctx.builder.constInt(ir_types.TYPE_I32, sp.line as i64);
+        cRef := ctx.builder.constInt(ir_types.TYPE_I32, sp.col as i64);
+        oRef := ctx.builder.constInt(ir_types.TYPE_U64, @reinterpret(i64, ord));
+        iRef := ctx.builder.constInt(ir_types.TYPE_U64, @reinterpret(i64, siteId));
+        fs : [6]u32 = .[ fRef, dRef, lRef, cRef, oRef, iRef ];
+        sVal := ctx.builder.structInit(siteTy, fs[0..6]);
+        return sema_ctx.ExprVal{ ref = sVal, ty = siteTy };
+    }
+}
