@@ -22,6 +22,7 @@ const instances = @import("../instances.zig");
 const Lowering = lower.Lowering;
 const Scope = lower.Scope;
 const Binding = lower.Binding;
+const Narrowing = lower.Narrowing;
 
 /// What a position DEMANDS of the value under it. A block's tail flows to
 /// whatever demands it and is discarded when nothing does; `;` decides nothing.
@@ -3985,8 +3986,20 @@ pub fn emitCompoundOp(self: *Lowering, lhs: Ref, rhs: Ref, op: ast.Assignment.Op
 // ── Defer / cleanup ─────────────────────────────────────────────
 
 pub fn lowerDefer(self: *Lowering, ds: *const ast.DeferStmt) void {
-    // Push deferred expression onto the stack — emitted at every block exit, LIFO.
-    self.defer_stack.append(self.alloc, ds.expr) catch {};
+    var snap = self.narrowSnapshot();
+    var i: usize = 0;
+    while (i < snap.items.len) {
+        var reachable: usize = 0;
+        while (reachable < snap.items[i].proofs.len and self.proofReaches(snap.items[i].proofs[reachable])) : (reachable += 1) {}
+        if (reachable == 0) {
+            _ = snap.swapRemove(i);
+        } else {
+            snap.items[i].proofs = snap.items[i].proofs[0..reachable];
+            i += 1;
+        }
+    }
+    const narrowed = snap.toOwnedSlice(self.alloc) catch &.{};
+    self.defer_stack.append(self.alloc, .{ .expr = ds.expr, .narrowed = narrowed }) catch {};
 }
 
 /// Emit cleanups from `base`..current in reverse (LIFO) order. Does NOT
@@ -3994,11 +4007,16 @@ pub fn lowerDefer(self: *Lowering, ds: *const ast.DeferStmt) void {
 /// sibling/success edges lowered afterward still own every cleanup registered
 /// before the branch.
 pub fn emitDefers(self: *Lowering, base: usize) void {
-    const stack = self.defer_stack.items;
-    var i = stack.len;
+    var i = self.defer_stack.items.len;
     while (i > base) {
         i -= 1;
-        self.lowerCleanupBody(stack[i]);
+        const entry = self.defer_stack.items[i];
+        var saved = self.narrowSnapshot();
+        var at_defer = std.ArrayList(Narrowing).empty;
+        at_defer.appendSlice(self.alloc, entry.narrowed) catch {};
+        self.narrowRestore(&at_defer);
+        self.lowerCleanupBody(entry.expr);
+        self.narrowRestore(&saved);
     }
 }
 

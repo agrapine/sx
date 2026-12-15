@@ -434,6 +434,9 @@ pub const CallArgument = struct { call: u32, index: u32 };
 /// arguments each layer's proof was made in.
 pub const Narrowing = struct { binding: BindingId, proofs: []const []const CallArgument };
 
+/// A deferred cleanup body with the narrowing proofs standing where it was registered.
+pub const DeferEntry = struct { expr: *const ast.Node, narrowed: []const Narrowing };
+
 /// A call being lowered; `receiver` is the dot-call object it passes as its
 /// first argument.
 pub const OpenCall = struct { id: u32, call: *const ast.Call, receiver: ?*const ast.Node = null };
@@ -1373,7 +1376,7 @@ pub const Lowering = struct {
     // and exempt from the must-set rule.
     named_return_defaults: ?[]const ?*const ast.Node = null,
     in_lambda_body: bool = false, // true while lowering a closure-literal body; sharpens the `raise`-not-failable diagnostic (tell the user to annotate `-> (T, !)`)
-    defer_stack: std.ArrayList(*const ast.Node) = std.ArrayList(*const ast.Node).empty, // block-scoped `defer` bodies, in declaration order
+    defer_stack: std.ArrayList(DeferEntry) = std.ArrayList(DeferEntry).empty, // block-scoped `defer` bodies, in declaration order
     func_defer_base: usize = 0, // defer stack base for current function (lowerReturn drains to this)
     deferred_type_fns: std.ArrayList([]const u8) = std.ArrayList([]const u8).empty, // functions deferred until all types registered
     processing_deferred: bool = false, // true when processing deferred functions (prevents re-deferral)
