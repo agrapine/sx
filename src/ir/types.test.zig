@@ -413,6 +413,12 @@ test "failable value slots: named struct is one slot, anon product flattens" {
     try std.testing.expectEqual(@as(usize, 2), table.failableValueSlotCount(mf));
     try std.testing.expectEqual(TypeId.i64, table.failableValueSlotType(mf, 0));
     try std.testing.expectEqual(TypeId.i64, table.failableValueSlotType(mf, 1));
+    try std.testing.expectEqual(@as(usize, 16), table.failableErrorOffset(nf));
+    try std.testing.expectEqual(@as(usize, 16), table.failableErrorOffset(mf));
+
+    const byte_fail = table.get(table.internFailable(.u8, err)).failable;
+    try std.testing.expectEqual(@as(usize, 4), table.failableErrorOffset(byte_fail));
+    try std.testing.expectEqual(@as(usize, 0), table.failableErrorOffset(.{ .value = .void, .err = err }));
 }
 
 // ── error sets + tag registry ──

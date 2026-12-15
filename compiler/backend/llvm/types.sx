@@ -1,0 +1,781 @@
+// Interned LLVM type model and SXIR-to-LLVM type lowering.
+
+llvm_types :: scope {
+    @import "modules/std.sx";
+    @import "modules/std/slice.sx";
+    @import "compiler/backend/native/sxir.sx";
+    @import "compiler/backend/llvm/target.sx";
+    @import "compiler/backend/llvm/irbuf.sx";
+
+    TYPE_UNRESOLVED : u32 : 0;
+    TYPE_BOOL       : u32 : 1;
+    TYPE_I8         : u32 : 2;
+    TYPE_I16        : u32 : 3;
+    TYPE_I32        : u32 : 4;
+    TYPE_I64        : u32 : 5;
+    TYPE_U8         : u32 : 6;
+    TYPE_U16        : u32 : 7;
+    TYPE_U32        : u32 : 8;
+    TYPE_U64        : u32 : 9;
+    TYPE_F32        : u32 : 10;
+    TYPE_F64        : u32 : 11;
+    TYPE_STRING     : u32 : 12;
+    TYPE_ANY        : u32 : 13;
+    TYPE_NORETURN   : u32 : 14;
+    TYPE_ISIZE      : u32 : 15;
+    TYPE_USIZE      : u32 : 16;
+    TYPE_VOID       : u32 : 17;
+    TYPE_STRING_Z   : u32 : 18;
+    TYPE_TYPE_VALUE : u32 : 19;
+
+    LTypeKind :: enum u8 {
+        void_ty = 0;
+        int_ty = 1;
+        f32_ty = 2;
+        f64_ty = 3;
+        ptr_ty = 4;
+        array_ty = 5;
+        vec_ty = 6;
+        struct_ty = 7;
+    }
+
+    LType :: struct {
+        kind: LTypeKind = .void_ty;
+        bits: u32 = 0;
+        elem: u32 = 0;
+        count: u64 = 0;
+        isPacked: bool = false;
+        fields: List(u32) = .{};
+        abiSize: u64 = 0;
+        abiAlign: u64 = 1;
+        sizeBits: u64 = 0;
+        text: string = "";
+    }
+
+    IntLayout :: struct {
+        width: u8;
+        signed: bool;
+    }
+
+    alignUpU64 :: (v: u64, a: u64) -> u64 {
+        if a <= 1 { return v; }
+        return (v + a - 1) & ~(a - 1);
+    }
+
+    nextPow2U64 :: (v: u64) -> u64 {
+        if v <= 1 { return 1; }
+        p : u64 = 1;
+        while p < v and p < (1 as u64 << 62) {
+            p = p * 2;
+        }
+        return p;
+    }
+
+    intStorageBytes :: (bits: u32) -> u64 {
+        if bits == 0 { return 0; }
+        if bits <= 8 { return 1; }
+        if bits <= 16 { return 2; }
+        if bits <= 32 { return 4; }
+        if bits <= 64 { return 8; }
+        return 16;
+    }
+
+    canonicalType :: (m: *sxir.Module, ty: u32) -> u32 {
+        cur := ty;
+        steps : i64 = 0;
+        while steps < 16 and (cur as i64) < m.types.len {
+            next := m.types.items[cur as i64].canonicalTy;
+            if next == cur or (next as i64) >= m.types.len { return cur; }
+            cur = next;
+            steps += 1;
+        }
+        return cur;
+    }
+
+    integerLayout :: (m: *sxir.Module, ty: u32) -> ?IntLayout {
+        c := canonicalType(m, ty);
+        if (c as i64) >= m.types.len { return null; }
+        tr : *sxir.TypeRec = *m.types.items[c as i64];
+        match tr.kind {
+            case .signed: return .{ width = tr.intWidth, signed = true };
+            case .unsigned: return .{ width = tr.intWidth, signed = false };
+            case .isize: return .{ width = m.pointerSize * 8, signed = true };
+            case .usize: return .{ width = m.pointerSize * 8, signed = false };
+            else: return null;
+        }
+    }
+
+    integerLaneLayout :: (m: *sxir.Module, ty: u32) -> ?IntLayout {
+        c := canonicalType(m, ty);
+        if (c as i64) >= m.types.len { return null; }
+        tr : *sxir.TypeRec = *m.types.items[c as i64];
+        if tr.kind == .vector {
+            return integerLayout(m, tr.elemTy);
+        }
+        return integerLayout(m, c);
+    }
+
+    isFloatOrVecFloat :: (m: *sxir.Module, ty: u32) -> bool {
+        c := canonicalType(m, ty);
+        if (c as i64) >= m.types.len { return false; }
+        tr : *sxir.TypeRec = *m.types.items[c as i64];
+        if tr.kind == .f32 or tr.kind == .f64 { return true; }
+        if tr.kind == .vector {
+            ek := m.types.items[canonicalType(m, tr.elemTy) as i64].kind;
+            return ek == .f32 or ek == .f64;
+        }
+        return false;
+    }
+
+    isBoolVector :: (m: *sxir.Module, ty: u32) -> bool {
+        c := canonicalType(m, ty);
+        if (c as i64) >= m.types.len { return false; }
+        tr : *sxir.TypeRec = *m.types.items[c as i64];
+        if tr.kind != .vector { return false; }
+        return m.types.items[canonicalType(m, tr.elemTy) as i64].kind == .bool;
+    }
+
+    isPayloadCarryingChannel :: (m: *sxir.Module, ty: u32) -> bool {
+        c := canonicalType(m, ty);
+        if (c as i64) >= m.types.len { return false; }
+        tr : *sxir.TypeRec = *m.types.items[c as i64];
+        return tr.kind == .error_ty and tr.size > 4;
+    }
+
+    channelPayloadBytes :: (m: *sxir.Module, ty: u32) -> u64 {
+        c := canonicalType(m, ty);
+        if (c as i64) >= m.types.len { return 0; }
+        tr : *sxir.TypeRec = *m.types.items[c as i64];
+        if tr.kind != .error_ty or tr.size <= 4 { return 0; }
+        return (tr.size - 4) as u64;
+    }
+
+    failableValueSlotCount :: (m: *sxir.Module, ty: u32) -> i64 {
+        c := canonicalType(m, ty);
+        tr : *sxir.TypeRec = *m.types.items[c as i64];
+        valTr : *sxir.TypeRec = *m.types.items[canonicalType(m, tr.elemTy) as i64];
+        if valTr.kind == .struct_ty and valTr.isAnon {
+            return valTr.fields.len;
+        }
+        return 1;
+    }
+
+    failableValueSlotType :: (m: *sxir.Module, ty: u32, idx: i64) -> u32 {
+        c := canonicalType(m, ty);
+        tr : *sxir.TypeRec = *m.types.items[c as i64];
+        valTr : *sxir.TypeRec = *m.types.items[canonicalType(m, tr.elemTy) as i64];
+        if valTr.kind == .struct_ty and valTr.isAnon {
+            return valTr.fields.items[idx].ty;
+        }
+        return tr.elemTy;
+    }
+
+    isCVariadicCursor :: (m: *sxir.Module, ty: u32) -> bool {
+        c := canonicalType(m, ty);
+        if (c as i64) >= m.types.len { return false; }
+        tr : *sxir.TypeRec = *m.types.items[c as i64];
+        if tr.kind != .struct_ty { return false; }
+        return slice.equal(m.strings.items[tr.name as i64], "@VaList");
+    }
+
+    lenTypeOf :: (m: *sxir.Module, ty: u32) -> u32 {
+        c := canonicalType(m, ty);
+        tr : *sxir.TypeRec = *m.types.items[c as i64];
+        if tr.kind == .slice { return tr.auxTy; }
+        return TYPE_I64;
+    }
+
+    optionalNullWord :: (m: *sxir.Module, childTy: u32) -> u64 {
+        sz := sxir.typeSize(m, childTy) as u64;
+        if sz == 0 { return 0; }
+        return (1 as u64) << (sz * 8 - 1);
+    }
+
+    optionalNullLen :: (m: *sxir.Module, childTy: u32) -> u64 {
+        lenTy := lenTypeOf(m, childTy);
+        il := integerLayout(m, lenTy) ?? return (1 as u64) << 63;
+        return (1 as u64) << ((il.width as u64) - 1);
+    }
+
+    TypeCache :: struct {
+        m: *sxir.Module;
+        tgt: *llvm_target.TargetInfo;
+        ltypes: List(LType) = .{};
+        byText: HashMap(string, u32) = .{};
+        irToLlvm: List(?u32) = .{};
+        residentCache: List(?bool) = .{};
+        err: ?string = null;
+
+        ltVoid: u32 = 0;
+        ltI1: u32 = 0;
+        ltI8: u32 = 0;
+        ltI16: u32 = 0;
+        ltI32: u32 = 0;
+        ltI64: u32 = 0;
+        ltI128: u32 = 0;
+        ltF32: u32 = 0;
+        ltF64: u32 = 0;
+        ltPtr: u32 = 0;
+        ltZeroBytes: u32 = 0;
+        ltString: u32 = 0;
+        ltAny: u32 = 0;
+        ltClosure: u32 = 0;
+        ltSizeT: u32 = 0;
+        ltFrame: u32 = 0;
+
+        init :: (m: *sxir.Module, tgt: *llvm_target.TargetInfo) -> TypeCache {
+            tc : TypeCache = .{ m = m, tgt = tgt };
+            i : i64 = 0;
+            while i < m.types.len {
+                tc.irToLlvm.append(null);
+                tc.residentCache.append(null);
+                i += 1;
+            }
+            tc.ltVoid = tc.internLeaf(.void_ty, 0, 0, 1, 0, "void");
+            tc.ltI1 = tc.internInt(1);
+            tc.ltI8 = tc.internInt(8);
+            tc.ltI16 = tc.internInt(16);
+            tc.ltI32 = tc.internInt(32);
+            tc.ltI64 = tc.internInt(64);
+            tc.ltI128 = tc.internInt(128);
+            tc.ltF32 = tc.internLeaf(.f32_ty, 0, 4, 4, 32, "float");
+            tc.ltF64 = tc.internLeaf(.f64_ty, 0, 8, 8, 64, "double");
+            pSz := tgt.pointerSize as u64;
+            tc.ltPtr = tc.internLeaf(.ptr_ty, 0, pSz, pSz, pSz * 8, "ptr");
+            tc.ltZeroBytes = tc.internArray(tc.ltI8, 0);
+            tc.ltSizeT = if tgt.pointerSize == 4 then tc.ltI32 else tc.ltI64;
+
+            strFields : List(u32) = .{};
+            strFields.append(tc.ltPtr);
+            strFields.append(tc.ltI64);
+            tc.ltString = tc.internStruct(false, *strFields);
+            strFields.deinit();
+
+            anyFields : List(u32) = .{};
+            anyFields.append(tc.ltI64);
+            anyFields.append(tc.ltI64);
+            tc.ltAny = tc.internStruct(false, *anyFields);
+            anyFields.deinit();
+
+            clFields : List(u32) = .{};
+            clFields.append(tc.ltPtr);
+            clFields.append(tc.ltPtr);
+            tc.ltClosure = tc.internStruct(false, *clFields);
+            clFields.deinit();
+
+            frFields : List(u32) = .{};
+            frFields.append(tc.ltString);
+            frFields.append(tc.ltI32);
+            frFields.append(tc.ltI32);
+            frFields.append(tc.ltString);
+            frFields.append(tc.ltString);
+            tc.ltFrame = tc.internStruct(false, *frFields);
+            frFields.deinit();
+
+            return tc;
+        }
+
+        setErr :: (self: *TypeCache, msg: string) {
+            if self.err == null { self.err = msg; }
+        }
+
+        get :: (self: *TypeCache, id: u32) -> *LType {
+            return *self.ltypes.items[id as i64];
+        }
+
+        textOf :: (self: *TypeCache, id: u32) -> string {
+            return self.ltypes.items[id as i64].text;
+        }
+
+        internLeaf :: (self: *TypeCache, kind: LTypeKind, bits: u32, sz: u64, al: u64, sb: u64, text: string) -> u32 {
+            if existing := self.byText.get(text) { return existing; }
+            id := self.ltypes.len as u32;
+            lt : LType = .{
+                kind = kind,
+                bits = bits,
+                abiSize = sz,
+                abiAlign = al,
+                sizeBits = sb,
+                text = text,
+            };
+            self.ltypes.append(lt);
+            self.byText.put(text, id);
+            return id;
+        }
+
+        internInt :: (self: *TypeCache, bits: u32) -> u32 {
+            tb : llvm_irbuf.TextBuf = .{};
+            tb.putc('i');
+            tb.putU32(bits);
+            text := tb.asString();
+            if existing := self.byText.get(text) {
+                tb.deinit();
+                return existing;
+            }
+            sz := intStorageBytes(bits);
+            al := sz;
+            id := self.ltypes.len as u32;
+            lt : LType = .{
+                kind = .int_ty,
+                bits = bits,
+                abiSize = sz,
+                abiAlign = al,
+                sizeBits = bits as u64,
+                text = text,
+            };
+            self.ltypes.append(lt);
+            self.byText.put(text, id);
+            return id;
+        }
+
+        internArray :: (self: *TypeCache, elem: u32, count: u64) -> u32 {
+            e : *LType = self.get(elem);
+            tb : llvm_irbuf.TextBuf = .{};
+            tb.putc('[');
+            tb.putU64(count);
+            tb.puts(" x ");
+            tb.puts(e.text);
+            tb.putc(']');
+            text := tb.asString();
+            if existing := self.byText.get(text) {
+                tb.deinit();
+                return existing;
+            }
+            sz := e.abiSize * count;
+            id := self.ltypes.len as u32;
+            lt : LType = .{
+                kind = .array_ty,
+                elem = elem,
+                count = count,
+                abiSize = sz,
+                abiAlign = e.abiAlign,
+                sizeBits = sz * 8,
+                text = text,
+            };
+            self.ltypes.append(lt);
+            self.byText.put(text, id);
+            return id;
+        }
+
+        internVec :: (self: *TypeCache, elem: u32, count: u64) -> u32 {
+            e : *LType = self.get(elem);
+            tb : llvm_irbuf.TextBuf = .{};
+            tb.putc('<');
+            tb.putU64(count);
+            tb.puts(" x ");
+            tb.puts(e.text);
+            tb.putc('>');
+            text := tb.asString();
+            if existing := self.byText.get(text) {
+                tb.deinit();
+                return existing;
+            }
+            rawBits := e.sizeBits * count;
+            rawBytes : u64 = if e.kind == .int_ty and e.bits == 1 then (count + 7) / 8 else e.abiSize * count;
+            sz := nextPow2U64(rawBytes);
+            id := self.ltypes.len as u32;
+            lt : LType = .{
+                kind = .vec_ty,
+                elem = elem,
+                count = count,
+                abiSize = sz,
+                abiAlign = sz,
+                sizeBits = rawBits,
+                text = text,
+            };
+            self.ltypes.append(lt);
+            self.byText.put(text, id);
+            return id;
+        }
+
+        internStruct :: (self: *TypeCache, isPacked: bool, fields: *List(u32)) -> u32 {
+            tb : llvm_irbuf.TextBuf = .{};
+            if isPacked { tb.puts("<{"); } else { tb.putc('{'); }
+            i : i64 = 0;
+            while i < fields.len {
+                if i > 0 { tb.puts(", "); } else { tb.putc(' '); }
+                tb.puts(self.textOf(fields.items[i]));
+                i += 1;
+            }
+            if fields.len > 0 { tb.putc(' '); }
+            if isPacked { tb.puts("}>"); } else { tb.putc('}'); }
+            text := tb.asString();
+            if existing := self.byText.get(text) {
+                tb.deinit();
+                return existing;
+            }
+            off : u64 = 0;
+            maxAl : u64 = 1;
+            copied : List(u32) = .{};
+            i = 0;
+            while i < fields.len {
+                fid := fields.items[i];
+                copied.append(fid);
+                ft : *LType = self.get(fid);
+                if !isPacked {
+                    if ft.abiAlign > maxAl { maxAl = ft.abiAlign; }
+                    off = alignUpU64(off, ft.abiAlign);
+                }
+                off += ft.abiSize;
+                i += 1;
+            }
+            totalSz := if isPacked then off else (if off == 0 then 0 else alignUpU64(off, maxAl));
+            al := if isPacked then 1 else maxAl;
+            id := self.ltypes.len as u32;
+            lt : LType = .{
+                kind = .struct_ty,
+                isPacked = isPacked,
+                fields = copied,
+                abiSize = totalSz,
+                abiAlign = al,
+                sizeBits = totalSz * 8,
+                text = text,
+            };
+            self.ltypes.append(lt);
+            self.byText.put(text, id);
+            return id;
+        }
+
+        structFieldOffset :: (self: *TypeCache, structLt: u32, idx: i64) -> u64 {
+            st : *LType = self.get(structLt);
+            off : u64 = 0;
+            i : i64 = 0;
+            while i < idx and i < st.fields.len {
+                ft : *LType = self.get(st.fields.items[i]);
+                if !st.isPacked { off = alignUpU64(off, ft.abiAlign); }
+                off += ft.abiSize;
+                i += 1;
+            }
+            if !st.isPacked and idx < st.fields.len {
+                ft : *LType = self.get(st.fields.items[idx]);
+                off = alignUpU64(off, ft.abiAlign);
+            }
+            return off;
+        }
+
+        holdsEveryByte :: (self: *TypeCache, id: u32) -> bool {
+            lt : *LType = self.get(id);
+            match lt.kind {
+                case .array_ty: return self.holdsEveryByte(lt.elem);
+                case .struct_ty: {
+                    end : u64 = 0;
+                    i : i64 = 0;
+                    while i < lt.fields.len {
+                        fid := lt.fields.items[i];
+                        foff := self.structFieldOffset(id, i);
+                        if foff != end or !self.holdsEveryByte(fid) { return false; }
+                        end += self.get(fid).abiSize;
+                        i += 1;
+                    }
+                    return end == lt.abiSize;
+                }
+                else: return lt.sizeBits == 8 * lt.abiSize;
+            }
+        }
+
+        isSingleElementStruct :: (self: *TypeCache, id: u32) -> bool {
+            top : *LType = self.get(id);
+            if top.kind != .struct_ty { return false; }
+            cur := id;
+            steps : i64 = 0;
+            while steps < 64 {
+                c : *LType = self.get(cur);
+                match c.kind {
+                    case .struct_ty: {
+                        if c.fields.len != 1 { return false; }
+                        cur = c.fields.items[0];
+                    }
+                    case .array_ty: {
+                        if c.count != 1 { return false; }
+                        cur = c.elem;
+                    }
+                    case .int_ty: return c.abiSize == top.abiSize;
+                    case .f32_ty: return c.abiSize == top.abiSize;
+                    case .f64_ty: return c.abiSize == top.abiSize;
+                    case .ptr_ty: return c.abiSize == top.abiSize;
+                    case .vec_ty: return c.abiSize == top.abiSize;
+                    else: return false;
+                }
+                steps += 1;
+            }
+            return false;
+        }
+
+        isMemoryResidentLLVM :: (self: *TypeCache, id: u32) -> bool {
+            lt : *LType = self.get(id);
+            if lt.kind != .struct_ty and lt.kind != .array_ty { return false; }
+            if lt.abiSize <= 64 { return false; }
+            return !self.isSingleElementStruct(id);
+        }
+
+        isMemoryResident :: (self: *TypeCache, irTy: u32) -> bool {
+            c := canonicalType(self.m, irTy);
+            if (c as i64) >= self.residentCache.len { return false; }
+            if cached := self.residentCache.items[c as i64] { return cached; }
+            tr : *sxir.TypeRec = *self.m.types.items[c as i64];
+            k := tr.kind;
+            if k != .struct_ty and k != .union_ty and k != .array and k != .enum_ty and k != .optional and k != .failable and k != .error_ty {
+                self.residentCache.items[c as i64] = false;
+                return false;
+            }
+            lt := self.toLLVM(c);
+            res := self.isMemoryResidentLLVM(lt);
+            self.residentCache.items[c as i64] = res;
+            return res;
+        }
+
+        holdsVectorWiderThan :: (self: *TypeCache, id: u32, limit: u64) -> bool {
+            lt : *LType = self.get(id);
+            match lt.kind {
+                case .vec_ty: return lt.abiSize > limit;
+                case .array_ty: return self.holdsVectorWiderThan(lt.elem, limit);
+                case .struct_ty: {
+                    i : i64 = 0;
+                    while i < lt.fields.len {
+                        if self.holdsVectorWiderThan(lt.fields.items[i], limit) { return true; }
+                        i += 1;
+                    }
+                    return false;
+                }
+                else: return false;
+            }
+        }
+
+        llvmHoldsWideVector :: (self: *TypeCache, id: u32) -> bool {
+            limit := llvm_target.baselineVectorBytes(self.tgt) ?? return false;
+            return self.holdsVectorWiderThan(id, limit);
+        }
+
+        holdsWideVector :: (self: *TypeCache, irTy: u32) -> bool {
+            c := canonicalType(self.m, irTy);
+            tr : *sxir.TypeRec = *self.m.types.items[c as i64];
+            if tr.kind == .void or tr.kind == .noreturn { return false; }
+            return self.llvmHoldsWideVector(self.toLLVM(c));
+        }
+
+        fieldLLVM :: (self: *TypeCache, irTy: u32) -> u32 {
+            lt := self.toLLVM(irTy);
+            if lt == self.ltVoid { return self.ltZeroBytes; }
+            return lt;
+        }
+
+        storageWordType :: (self: *TypeCache, irTy: u32) -> ?u32 {
+            il := integerLayout(self.m, irTy) ?? return null;
+            bits := (sxir.typeSize(self.m, irTy) as u32) * 8;
+            if (il.width as u32) == bits { return null; }
+            return self.internInt(bits);
+        }
+
+        toLLVM :: (self: *TypeCache, irTy: u32) -> u32 {
+            c := canonicalType(self.m, irTy);
+            if (c as i64) >= self.irToLlvm.len {
+                self.setErr("TypeId out of range");
+                return self.ltI64;
+            }
+            if cached := self.irToLlvm.items[c as i64] { return cached; }
+            lt := self.lowerType(c);
+            self.irToLlvm.items[c as i64] = lt;
+            return lt;
+        }
+
+        lowerType :: (self: *TypeCache, irTy: u32) -> u32 {
+            tr : *sxir.TypeRec = *self.m.types.items[irTy as i64];
+            match tr.kind {
+                case .void: return self.ltVoid;
+                case .noreturn: return self.ltVoid;
+                case .bool: return self.ltI1;
+                case .signed: return self.internInt(tr.intWidth as u32);
+                case .unsigned: return self.internInt(tr.intWidth as u32);
+                case .isize: return self.ltSizeT;
+                case .usize: return self.ltSizeT;
+                case .f32: return self.ltF32;
+                case .f64: return self.ltF64;
+                case .pointer: return self.ltPtr;
+                case .many_pointer: return self.ltPtr;
+                case .function: return self.ltPtr;
+                case .protocol: return self.ltPtr;
+                case .type_value: return self.ltI64;
+                case .any_ty: return self.ltAny;
+                case .closure: return self.ltClosure;
+                case .error_ty: {
+                    if tr.size <= 4 { return self.ltI32; }
+                    payBytes := (tr.size - 4) as u64;
+                    fields : List(u32) = .{};
+                    fields.append(self.ltI32);
+                    fields.append(self.internArray(self.ltI8, payBytes));
+                    res := self.internStruct(false, *fields);
+                    fields.deinit();
+                    return res;
+                }
+                case .slice: {
+                    lenLt := self.toLLVM(tr.auxTy);
+                    if lenLt == self.ltI64 { return self.ltString; }
+                    fields : List(u32) = .{};
+                    fields.append(self.ltPtr);
+                    fields.append(lenLt);
+                    res := self.internStruct(false, *fields);
+                    fields.deinit();
+                    return res;
+                }
+                case .optional: {
+                    match tr.optShape {
+                        case .pointer_word: return self.toLLVM(tr.elemTy);
+                        case .slice: return self.toLLVM(tr.elemTy);
+                        case .high_bit: {
+                            sz := sxir.typeSize(self.m, tr.elemTy) as u32;
+                            return self.internInt(sz * 8);
+                        }
+                        case .flag: {
+                            fields : List(u32) = .{};
+                            fields.append(self.fieldLLVM(tr.elemTy));
+                            fields.append(self.ltI1);
+                            res := self.internStruct(false, *fields);
+                            fields.deinit();
+                            return res;
+                        }
+                    }
+                }
+                case .array: {
+                    elemLt := self.fieldLLVM(tr.elemTy);
+                    return self.internArray(elemLt, tr.storageLen as u64);
+                }
+                case .vector: {
+                    elemC := canonicalType(self.m, tr.elemTy);
+                    elemLt := if self.m.types.items[elemC as i64].kind == .bool then self.ltI8 else self.toLLVM(elemC);
+                    return self.internVec(elemLt, tr.count as u64);
+                }
+                case .struct_ty: {
+                    fields : List(u32) = .{};
+                    i : i64 = 0;
+                    while i < tr.fields.len {
+                        fields.append(self.fieldLLVM(tr.fields.items[i].ty));
+                        i += 1;
+                    }
+                    res := self.internStruct(false, *fields);
+                    fields.deinit();
+                    return res;
+                }
+                case .union_ty: {
+                    if tr.fields.len == 0 or tr.size == 0 {
+                        return self.internArray(self.ltI8, 8);
+                    }
+                    storageIdx : i64 = 0;
+                    bestAl : u64 = 0;
+                    bestSz : u64 = 0;
+                    i : i64 = 0;
+                    while i < tr.fields.len {
+                        fty := tr.fields.items[i].ty;
+                        fsz := sxir.typeSize(self.m, fty) as u64;
+                        fal := self.m.types.items[canonicalType(self.m, fty) as i64].align as u64;
+                        if fal > bestAl or (fal == bestAl and fsz > bestSz) {
+                            storageIdx = i;
+                            bestAl = fal;
+                            bestSz = fsz;
+                        }
+                        i += 1;
+                    }
+                    if bestSz == 0 { return self.internArray(self.ltI8, 8); }
+                    memberLt := self.fieldLLVM(tr.fields.items[storageIdx].ty);
+                    headLt : u32 = memberLt;
+                    if !self.holdsEveryByte(memberLt) {
+                        if bestAl <= 8 {
+                            headLt = self.internInt((bestAl * 8) as u32);
+                        } else {
+                            headLt = self.internVec(self.ltI8, bestAl);
+                        }
+                    }
+                    totalSz := tr.size as u64;
+                    headSz := self.get(headLt).abiSize;
+                    fields : List(u32) = .{};
+                    fields.append(headLt);
+                    if totalSz > headSz {
+                        fields.append(self.internArray(self.ltI8, totalSz - headSz));
+                    }
+                    res := self.internStruct(false, *fields);
+                    fields.deinit();
+                    return res;
+                }
+                case .enum_ty: {
+                    tagSz := sxir.typeSize(self.m, tr.elemTy) as u64;
+                    tagAl := self.m.types.items[canonicalType(self.m, tr.elemTy) as i64].align as u64;
+                    if !tr.hasPayload and (tr.size as u64) == tagSz and (tr.align as u64) == tagAl and tr.auxOffset == 0 {
+                        return self.toLLVM(tr.elemTy);
+                    }
+                    headerSz : u64 = if tr.auxOffset > 0 then tr.auxOffset as u64 else tagSz;
+                    totalSz := tr.size as u64;
+                    enumAl := tr.align as u64;
+                    headerAl := nextPow2U64(headerSz);
+                    if headerAl > 8 { headerAl = 8; }
+                    if enumAl > headerAl and totalSz > headerSz {
+                        hdrLt := self.toLLVM(tr.elemTy);
+                        payOff := alignUpU64(tagSz, enumAl);
+                        payBytes := if totalSz > payOff then totalSz - payOff else enumAl;
+                        payElem := if enumAl <= 8 then self.internInt((enumAl * 8) as u32) else self.internVec(self.ltI8, enumAl);
+                        cnt := (payBytes + enumAl - 1) / enumAl;
+                        fields : List(u32) = .{};
+                        fields.append(hdrLt);
+                        fields.append(self.internArray(payElem, cnt));
+                        res := self.internStruct(false, *fields);
+                        fields.deinit();
+                        return res;
+                    }
+                    hdrLt := self.internInt((headerSz * 8) as u32);
+                    word := self.get(hdrLt).abiAlign;
+                    if word > 8 { word = 8; }
+                    if word == 0 { word = 1; }
+                    payBytes := if totalSz > headerSz then totalSz - headerSz else 8;
+                    cnt := (payBytes + word - 1) / word;
+                    if cnt == 0 { cnt = 1; }
+                    fields : List(u32) = .{};
+                    fields.append(hdrLt);
+                    fields.append(self.internArray(self.internInt((word * 8) as u32), cnt));
+                    res := self.internStruct(false, *fields);
+                    fields.deinit();
+                    return res;
+                }
+                case .failable: {
+                    nVals := failableValueSlotCount(self.m, irTy);
+                    fields : List(u32) = .{};
+                    i : i64 = 0;
+                    while i < nVals {
+                        fields.append(self.fieldLLVM(failableValueSlotType(self.m, irTy, i)));
+                        i += 1;
+                    }
+                    fields.append(self.fieldLLVM(tr.auxTy));
+                    res := self.internStruct(false, *fields);
+                    fields.deinit();
+                    return res;
+                }
+                case .pack: {
+                    self.setErr("pack type cannot be lowered to LLVM IR");
+                    return self.ltVoid;
+                }
+                case .unresolved: {
+                    self.setErr("unresolved type reached LLVM emission");
+                    return self.ltVoid;
+                }
+            }
+        }
+
+        mangleIntrinsicType :: (self: *TypeCache, id: u32) -> string {
+            lt : *LType = self.get(id);
+            tb : llvm_irbuf.TextBuf = .{};
+            match lt.kind {
+                case .f32_ty: tb.puts("f32");
+                case .f64_ty: tb.puts("f64");
+                case .ptr_ty: tb.puts("p0");
+                case .int_ty: {
+                    tb.putc('i');
+                    tb.putU32(lt.bits);
+                }
+                case .vec_ty: {
+                    tb.putc('v');
+                    tb.putU64(lt.count);
+                    tb.puts(self.mangleIntrinsicType(lt.elem));
+                }
+                else: tb.puts("i64");
+            }
+            return tb.asString();
+        }
+    }
+}

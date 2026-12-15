@@ -326,6 +326,8 @@ pub fn runCommand(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]co
         emitIR(allocator, io, path, target_config, stdlib_paths) catch std.process.exit(1);
     } else if (std.mem.eql(u8, command, "ir-dump")) {
         dumpSxIR(allocator, io, path, target_config, stdlib_paths) catch std.process.exit(1);
+    } else if (std.mem.eql(u8, command, "ir-bin")) {
+        dumpSxIRBin(allocator, io, path, target_config, stdlib_paths) catch std.process.exit(1);
     } else if (std.mem.eql(u8, command, "asm")) {
         emitAsm(allocator, io, path, target_config, stdlib_paths) catch std.process.exit(1);
     } else if (std.mem.eql(u8, command, "run")) {
@@ -768,6 +770,47 @@ fn dumpSxIR(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, ta
     // Emit to stdout (fd 1), not stderr: `ir-dump` is a data-emitting command
     // meant to be piped/redirected. Matches `sx ir`'s stdout routing.
     _ = std.c.write(1, result.items.ptr, result.items.len);
+}
+
+fn dumpSxIRBin(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, target_config: sx.target.TargetConfig, stdlib_paths: []const []const u8) !void {
+    const source = try readSource(allocator, io, input_path);
+    var comp = sx.core.Compilation.init(allocator, io, input_path, source, target_config, stdlib_paths);
+    defer comp.deinit();
+
+    comp.parse() catch {
+        comp.renderDiagnostics();
+        return error.CompileError;
+    };
+    comp.resolveImports() catch {
+        comp.renderDiagnostics();
+        return error.CompileError;
+    };
+
+    var ir_module = comp.lowerToIR() catch {
+        comp.renderDiagnostics();
+        return error.CompileError;
+    };
+    defer ir_module.deinit();
+    comp.renderDiagnostics();
+
+    const bytes = sx.ir.serialize.encodeModule(allocator, &ir_module, .{
+        .import_sources = &comp.import_sources,
+        .main_file = input_path,
+    }) catch return error.CompileError;
+    defer allocator.free(bytes);
+
+    if (target_config.output_path) |out_path| {
+        const out_file = try std.Io.Dir.createFile(.cwd(), io, out_path, .{});
+        defer out_file.close(io);
+        try out_file.writeStreamingAll(io, bytes);
+    } else {
+        var written: usize = 0;
+        while (written < bytes.len) {
+            const rc = std.c.write(1, bytes[written..].ptr, bytes.len - written);
+            if (rc <= 0) return error.CompileError;
+            written += @intCast(rc);
+        }
+    }
 }
 
 fn emitIR(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, target_config: sx.target.TargetConfig, stdlib_paths: []const []const u8) !void {

@@ -131,7 +131,10 @@ pub fn of(self: *const Lowering, ty: TypeId) ?Template {
 /// parameter bound to one.
 pub fn named(self: *Lowering, name: []const u8) ?Template {
     if (self.templates.count() == 0) return null;
-    if (self.scope) |scope| if (scope.lookupPtr(name)) |binding| return of(self, self.bindingType(binding));
+    if (self.scope) |scope| if (scope.lookupNearest(name)) |near| {
+        if (near == .local_fn) return null;
+        return of(self, self.bindingType(scope.lookupPtr(name).?));
+    };
     const ty = self.template_aliases.get(name) orelse ofComptimeParam(self, name) orelse return null;
     return self.templates.get(ty);
 }

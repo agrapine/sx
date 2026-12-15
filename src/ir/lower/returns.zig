@@ -65,30 +65,46 @@ pub const Recovered = struct {
     type: TypeId,
 };
 
-/// One inference in progress, linked to the one it runs inside. A call that
-/// reaches a body already on the chain (a self-call, mutual recursion) types as
-/// nothing while that body is being inferred, and every inference running
-/// inside that body leans on its unfinished answer.
+/// A local template's type identifies its captured environment. Its call
+/// arguments can change during recursion without changing that environment.
 pub const Frame = struct {
     body: *const Node,
+    template_type: ?TypeId,
+    types_at_entry: usize,
     outer: ?*Frame,
     leans: bool = false,
+
+    /// A caller can generate a different template at each recursive step.
+    /// A repeated call that builds its own callee is still a cycle.
+    fn formedBy(self: *const Frame) ?*const Node {
+        const ty = self.template_type orelse return null;
+        const caller = self.outer orelse return null;
+        return if (ty.index() >= caller.types_at_entry) caller.body else null;
+    }
 };
 
 /// The return of `body` typed under `root`. `tail_value` holds where the
 /// signature demands a value — an arrow body, a bare `-> $R` binder — so with
-/// no `return` value the body's tail is the value. Null while `body` is
-/// already being inferred. Under `key`, an answer that leans on no unfinished
-/// one is kept once the declared returns are being settled.
-pub fn infer(self: *Lowering, body: *const Node, tail_value: bool, root: *Scope, key: ?instances.Key, sig: ?lower_closure.CallableSig) ?Inferred {
+/// no `return` value the body's tail is the value. Null for a recursive
+/// call. Under `key`, an answer that leans on no unfinished one is kept
+/// once the declared returns are being settled.
+pub fn infer(self: *Lowering, body: *const Node, tail_value: bool, root: *Scope, key: ?instances.Key, sig: ?lower_closure.CallableSig, template_type: ?TypeId) ?Inferred {
+    var frame = Frame{
+        .body = body,
+        .template_type = template_type,
+        .types_at_entry = self.module.types.infos.items.len,
+        .outer = self.inferring_returns,
+    };
     var at = self.inferring_returns;
-    while (at) |frame| : (at = frame.outer) {
-        if (frame.body == body) {
-            leanOn(self, frame);
-            return null;
+    while (at) |other| : (at = other.outer) {
+        if (other.body != body) continue;
+        if (other.template_type != template_type) {
+            const caller = frame.formedBy() orelse continue;
+            if (other.formedBy() != caller) continue;
         }
+        leanOn(self, other);
+        return null;
     }
-    var frame = Frame{ .body = body, .outer = self.inferring_returns };
     self.inferring_returns = &frame;
     defer self.inferring_returns = frame.outer;
 
@@ -733,6 +749,13 @@ fn declarationParent(self: *Lowering, fd: *const ast.FnDecl) ?*Scope {
     return self.scope;
 }
 
+fn localTemplateType(self: *Lowering, fd: *const ast.FnDecl, parent: ?*Scope) ?TypeId {
+    const scope = parent orelse return null;
+    const name = scope.fn_names.get(fd.name) orelse return null;
+    const env = self.local_templates.get(name) orelse return null;
+    return env.ty;
+}
+
 /// `fd`'s inferred return, typed under its own root: each value parameter at
 /// its declared type, a comptime value parameter at its annotation, a
 /// synthesized protocol default's receiver at the conformer registered for it.
@@ -794,7 +817,7 @@ fn ofBody(self: *Lowering, fd: *const ast.FnDecl) ?Inferred {
     defer self.forming_instance = saved_forming;
     const binder = lower_decl.callableReturnBinder(self, fd);
     const sig = if (binder) |b| self.boundCallableSig(b) else null;
-    const answer = infer(self, fd.body, fd.is_arrow or binder != null or open, &root, key, sig);
+    const answer = infer(self, fd.body, fd.is_arrow or binder != null or open, &root, key, sig, localTemplateType(self, fd, parent));
     if (answer) |a| if (a == .untyped) if (self.open_binder_use) |use| refuseCircularBinder(self, fd, use);
     return answer;
 }
@@ -1020,7 +1043,7 @@ pub fn ofPackInstance(self: *Lowering, fd: *const ast.FnDecl, key: instances.Key
     for (element_names, element_types, 0..) |name, ty, i| {
         root.put(name, .{ .ref = Ref.fromIndex(@intCast(i)), .ty = ty, .is_alloca = false });
     }
-    return infer(self, fd.body, tail_value, &root, key, null);
+    return infer(self, fd.body, tail_value, &root, key, null, null);
 }
 
 /// A lambda's inferred return: its parameters and the fields of its env
@@ -1042,7 +1065,7 @@ pub fn ofLambda(self: *Lowering, lam: *const ast.Lambda, params: []const TypeId,
         }
     }
     for (lam.params, params) |p, ty| root.put(p.name, .{ .ref = Ref.fromIndex(0), .ty = ty, .is_alloca = false });
-    return infer(self, lam.body, tail_value, &root, null, null);
+    return infer(self, lam.body, tail_value, &root, null, null, null);
 }
 
 /// Refuse what types no return for `fd` once its body has lowered with

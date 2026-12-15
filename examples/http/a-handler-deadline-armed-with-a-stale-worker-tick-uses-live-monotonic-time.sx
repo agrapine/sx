@@ -1,0 +1,83 @@
+// On a worker loop whose cached tick and wheel clock lag live monotonic time,
+// arming a handler deadline on a slot already filed in a future wheel bucket
+// uses live monotonic time rather than an already-expired stale tick.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+@import "modules/std/atomic.sx";
+
+State :: struct {
+    canceled: atomic.Atomic(bool) = .{ value = false };
+}
+
+route :: (st: *State, req: *http.Request, resp: *http.Response) {
+    if req.path == "/work" {
+        // Advance live monotonic time past requestMs and handlerMs without
+        // returning to the event loop, keeping tickOf(worker) and wheelNow stale.
+        until := time.monoNs() + 200_000_000;
+        while time.monoNs() < until {}
+        canceled := false;
+        io.sleep(io.ms(30)) catch { canceled = true; };
+        st.canceled.store(canceled, .release);
+        resp.body = "second-ok";
+        return;
+    }
+    resp.body = "first";
+}
+
+contains :: (hay: string, needle: string) -> bool {
+    if needle.len > hay.len { return false; }
+    i : i64 = 0;
+    while i + needle.len <= hay.len {
+        if hay[i .. i + needle.len] == needle { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+main :: () -> i64 {
+    st : State = .{};
+    ev : io.Evented = .{ threadLimit = 0, mode = .pinned };
+    ev.setup() catch { return 1; };
+    push .{ io = *ev } {
+        srv, e := http.Server.init(.{
+            port = 0,
+            bindAddr = "127.0.0.1",
+            maxConn = 8,
+            timeoutRequestMs = 80,
+            handlerTimeoutMs = 150,
+        }, |req: *http.Request, resp: *http.Response|_{ s = *st } route(s, req, resp));
+        if e { return 1; }
+        ps := *srv;
+        g : io.Group = .{};
+        g.async(||_{ ps } { ps.run(); });
+
+        to, ok := socket.parseAddr("127.0.0.1", srv.cfg.port);
+        if !ok { return 1; }
+        client := context.io.netConnectIp(*to, .{}) catch { return 1; };
+        // The first pipelined response caches tickOf(worker) via dateNow()
+        // before /work runs in the same turn with no poll in between.
+        req := "GET /a HTTP/1.1\r\nHost: t\r\n\r\nGET /work HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+        _ = context.io.operate(.netSend(.{ handle = client.handle, data = req[0 .. req.len] })) catch { return 1; };
+        buf : [1024]u8 = ---;
+        got : i64 = 0;
+        while got < 1024 {
+            parts : [1][]u8 = .[buf[got .. 1024]];
+            n := io.operateTimeout(.netRead(.{ handle = client.handle, data = parts[0 .. 1] }), io.ms(2000)) catch { break; };
+            if n <= 0 { break; }
+            got += n;
+        }
+        socks : [1]i64 = .[client.handle];
+        context.io.netClose(socks[0 .. 1]);
+
+        srv.stop();
+        g.await() catch {};
+        srv.close();
+
+        resp := string{ ptr = *buf[0], len = got };
+        ok200 := !contains(resp, "504") and contains(resp, "second-ok");
+        print("handler canceled: {}\n", st.canceled.load(.acquire));
+        print("response 200 ok: {}\n", ok200);
+    }
+    ev.deinit();
+    0
+}

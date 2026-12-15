@@ -1,0 +1,669 @@
+// Lexer, @import resolver, and token skippers for Stage 3 (sx-3).
+
+@import "../stage2/rt.sx";
+@import "sx3_buf.sx";
+@import "sx3_state.sx";
+
+g_cur_dir     : [1024]u8;
+g_cur_dir_len : i64 = 0;
+g_argv0_dir   : [1024]u8;
+g_argv0_len   : i64 = 0;
+g_pending_std : i64 = 0;
+
+push_tok_span :: (k: i64, v: u64, off: i64, len: i64) {
+    n := g_tok_cnt;
+    if n >= TOK_CAP { fail(92); }
+    g_tok_kind[n] = k;
+    g_tok_val[n] = v;
+    g_tok_off[n] = off as i32;
+    g_tok_len[n] = len as i32;
+    g_tok_cnt = n + 1;
+}
+
+push_tok :: (k: i64, v: u64) {
+    push_tok_span(k, v, 0, 0);
+}
+
+is_ident_start :: (c: u8) -> bool {
+    if c == '_' { return true; }
+    if c >= 'a' and c <= 'z' { return true; }
+    if c >= 'A' and c <= 'Z' { return true; }
+    return false;
+}
+
+is_digit :: (c: u8) -> bool {
+    return c >= '0' and c <= '9';
+}
+
+is_ident_cont :: (c: u8) -> bool {
+    return is_ident_start(c) or is_digit(c);
+}
+
+hex_val :: (c: u8) -> i64 {
+    if c >= '0' and c <= '9' { return (c - '0') as i64; }
+    if c >= 'A' and c <= 'F' { return ((c - 'A') as i64) + 10; }
+    if c >= 'a' and c <= 'f' { return ((c - 'a') as i64) + 10; }
+    return -1;
+}
+
+decode_escape :: (c: u8) -> u8 {
+    if c == 'n' { return '\n'; }
+    if c == 't' { return '\t'; }
+    if c == 'r' { return '\r'; }
+    if c == '0' { return 0; }
+    return c;
+}
+
+cstr_len :: (p: [*]u8) -> i64 {
+    n : i64 = 0;
+    while p[n] != 0 { n += 1; }
+    return n;
+}
+
+bytes_eq_str :: (ptr: [*]u8, len: i64, s: string) -> bool {
+    if len != s.len { return false; }
+    i : i64 = 0;
+    while i < len {
+        if ptr[i] != s[i] { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+bytes_starts_with :: (ptr: [*]u8, len: i64, prefix: string) -> bool {
+    if len < prefix.len { return false; }
+    i : i64 = 0;
+    while i < prefix.len {
+        if ptr[i] != prefix[i] { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+is_rt_sx_path :: (ptr: [*]u8, len: i64) -> bool {
+    if len < 5 { return false; }
+    base := len - 5;
+    if len > 5 and ptr[base - 1] != '/' { return false; }
+    if ptr[base] != 'r' { return false; }
+    if ptr[base + 1] != 't' { return false; }
+    if ptr[base + 2] != '.' { return false; }
+    if ptr[base + 3] != 's' { return false; }
+    if ptr[base + 4] != 'x' { return false; }
+    return true;
+}
+
+is_std_import_path :: (ptr: [*]u8, len: i64) -> bool {
+    if bytes_eq_str(ptr, len, "modules/std.sx") { return true; }
+    if bytes_starts_with(ptr, len, "modules/std/") { return true; }
+    return false;
+}
+
+has_imported :: (h: u64) -> bool {
+    i : i64 = 0;
+    while i < g_imp_cnt {
+        if g_imp_hashes[i] == h { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+record_imported :: (h: u64) {
+    if g_imp_cnt >= IMP_CAP { fail(96); }
+    g_imp_hashes[g_imp_cnt] = h;
+    g_imp_cnt += 1;
+}
+
+set_dir_from_path :: (dst: [*]u8, ptr: [*]u8, len: i64) -> i64 {
+    last_slash : i64 = -1;
+    i : i64 = 0;
+    while i < len {
+        if ptr[i] == '/' { last_slash = i; }
+        i += 1;
+    }
+    if last_slash < 0 { return 0; }
+    dlen := last_slash + 1;
+    if dlen >= 1020 { fail(20); }
+    i = 0;
+    while i < dlen {
+        dst[i] = ptr[i];
+        i += 1;
+    }
+    dst[dlen] = 0;
+    return dlen;
+}
+
+open_joined :: (dir: [*]u8, dlen: i64, rel: [*]u8, rlen: i64) -> i64 {
+    if dlen + rlen >= 1020 { return -1; }
+    i : i64 = 0;
+    while i < dlen {
+        g_path_tmp[i] = dir[i];
+        i += 1;
+    }
+    j : i64 = 0;
+    while j < rlen {
+        g_path_tmp[dlen + j] = rel[j];
+        j += 1;
+    }
+    g_path_tmp[dlen + rlen] = 0;
+    return rt_open(*g_path_tmp[0], 0, 0);
+}
+
+open_str_path :: (s: string) -> i64 {
+    return open_joined(*g_path_tmp[0], 0, s.ptr, s.len);
+}
+
+read_fd_and_lex :: (fd: i64, resolved_ptr: [*]u8, resolved_len: i64) {
+    fstart := g_src_end;
+    fend := fstart;
+    while true {
+        if fend + 4096 > SRC_CAP { fail(94); }
+        nr := rt_read(fd, *g_src_buf[fend], 4096);
+        if nr <= 0 { break; }
+        fend += nr;
+    }
+    _ = rt_close(fd);
+    g_src_end = fend;
+
+    // Save current directory and switch to imported file's directory
+    saved_dir : [1024]u8;
+    saved_len := g_cur_dir_len;
+    i : i64 = 0;
+    while i < saved_len {
+        saved_dir[i] = g_cur_dir[i];
+        i += 1;
+    }
+    g_cur_dir_len = set_dir_from_path(*g_cur_dir[0], resolved_ptr, resolved_len);
+    lex_range(fstart, fend);
+    i = 0;
+    while i < saved_len {
+        g_cur_dir[i] = saved_dir[i];
+        i += 1;
+    }
+    g_cur_dir_len = saved_len;
+}
+
+load_std_boot :: () {
+    if g_std_loaded != 0 { return; }
+    g_std_loaded = 1;
+    fd : i64 = -1;
+    rlen : i64 = 0;
+
+    if g_argv0_len > 0 {
+        std_name := "std_boot.sx";
+        fd = open_joined(*g_argv0_dir[0], g_argv0_len, std_name.ptr, std_name.len);
+        if fd >= 0 { rlen = g_argv0_len + std_name.len; }
+    }
+    if fd < 0 {
+        p := "bootstrap/stage3/std_boot.sx";
+        fd = open_str_path(p);
+        if fd >= 0 { rlen = p.len; }
+    }
+    if fd < 0 {
+        p := "stage3/std_boot.sx";
+        fd = open_str_path(p);
+        if fd >= 0 { rlen = p.len; }
+    }
+    if fd < 0 {
+        p := "std_boot.sx";
+        fd = open_str_path(p);
+        if fd >= 0 { rlen = p.len; }
+    }
+    if fd < 0 {
+        p := "../std_boot.sx";
+        fd = open_str_path(p);
+        if fd >= 0 { rlen = p.len; }
+    }
+    if fd < 0 {
+        p := "../stage3/std_boot.sx";
+        fd = open_str_path(p);
+        if fd >= 0 { rlen = p.len; }
+    }
+    if fd < 0 {
+        p := "../../bootstrap/stage3/std_boot.sx";
+        fd = open_str_path(p);
+        if fd >= 0 { rlen = p.len; }
+    }
+    if fd < 0 { fail(20); }
+    read_fd_and_lex(fd, *g_path_tmp[0], rlen);
+}
+
+do_import :: (ptr: [*]u8, len: i64) {
+    if is_rt_sx_path(ptr, len) { return; }
+    if is_std_import_path(ptr, len) {
+        g_pending_std = 1;
+        return;
+    }
+    ph := hash_bytes(ptr, len);
+    if has_imported(ph) { return; }
+
+    fd : i64 = -1;
+    rlen : i64 = 0;
+    if g_cur_dir_len > 0 and len > 0 and ptr[0] != '/' {
+        fd = open_joined(*g_cur_dir[0], g_cur_dir_len, ptr, len);
+        if fd >= 0 { rlen = g_cur_dir_len + len; }
+    }
+    if fd < 0 {
+        fd = open_joined(*g_path_tmp[0], 0, ptr, len);
+        if fd >= 0 { rlen = len; }
+    }
+    if fd < 0 and g_base_len > 0 and len > 0 and ptr[0] != '/' {
+        fd = open_joined(*g_base_dir[0], g_base_len, ptr, len);
+        if fd >= 0 { rlen = g_base_len + len; }
+    }
+    if fd < 0 { fail(20); }
+
+    rph := hash_bytes(*g_path_tmp[0], rlen);
+    if has_imported(rph) {
+        _ = rt_close(fd);
+        return;
+    }
+    record_imported(ph);
+    record_imported(rph);
+    read_fd_and_lex(fd, *g_path_tmp[0], rlen);
+}
+
+lex_range :: (start_pos: i64, end_pos: i64) {
+    pos := start_pos;
+    while pos < end_pos {
+        c := g_src_buf[pos];
+        nxt : u8 = 0;
+        if pos + 1 < end_pos { nxt = g_src_buf[pos + 1]; }
+        nxt2 : u8 = 0;
+        if pos + 2 < end_pos { nxt2 = g_src_buf[pos + 2]; }
+
+        if c <= 32 {
+            pos += 1;
+            continue;
+        }
+        // Line comment
+        if c == '/' and nxt == '/' {
+            pos += 2;
+            while pos < end_pos and g_src_buf[pos] != '\n' { pos += 1; }
+            continue;
+        }
+        // Nestable block comment
+        if c == '/' and nxt == '*' {
+            depth : i64 = 1;
+            pos += 2;
+            while pos < end_pos and depth > 0 {
+                if pos + 1 < end_pos and g_src_buf[pos] == '/' and g_src_buf[pos + 1] == '*' {
+                    depth += 1;
+                    pos += 2;
+                } else if pos + 1 < end_pos and g_src_buf[pos] == '*' and g_src_buf[pos + 1] == '/' {
+                    depth -= 1;
+                    pos += 2;
+                } else {
+                    pos += 1;
+                }
+            }
+            if depth != 0 { fail(25); }
+            continue;
+        }
+        // Spread import `..@import "file.sx";`
+        if c == '.' and nxt == '.' and nxt2 == '@' {
+            pos += 2;
+            c = '@';
+        }
+        // @import or @builtin
+        if c == '@' {
+            pos += 1;
+            istart := pos;
+            while pos < end_pos and is_ident_cont(g_src_buf[pos]) { pos += 1; }
+            ilen := pos - istart;
+            if ilen == 0 { fail(21); }
+            ih := hash_bytes(*g_src_buf[istart], ilen);
+            if ih == g_kw_tab[KW_IMPORT] {
+                while pos < end_pos and g_src_buf[pos] <= 32 { pos += 1; }
+                if pos >= end_pos or g_src_buf[pos] != '"' { fail(22); }
+                pos += 1;
+                pstart := pos;
+                while pos < end_pos and g_src_buf[pos] != '"' { pos += 1; }
+                if pos >= end_pos { fail(22); }
+                plen := pos - pstart;
+                pos += 1;
+                while pos < end_pos and g_src_buf[pos] <= 32 { pos += 1; }
+                if pos < end_pos and g_src_buf[pos] == ';' { pos += 1; }
+                do_import(*g_src_buf[pstart], plen);
+                continue;
+            }
+            push_tok_span(TOK_ATIDENT, ih, istart, ilen);
+            continue;
+        }
+        // String literal
+        if c == '"' {
+            pos += 1;
+            sp := align_up(g_str_pos, 8);
+            desc_vaddr := STR_VADDR_BASE + (sp as u64);
+            bpos := sp + 16;
+            slen : i64 = 0;
+            closed : bool = false;
+            while pos < end_pos {
+                ch := g_src_buf[pos];
+                pos += 1;
+                if ch == '"' {
+                    closed = true;
+                    break;
+                }
+                if ch == '\\' {
+                    if pos >= end_pos { fail(23); }
+                    esc := g_src_buf[pos];
+                    pos += 1;
+                    if esc == 'x' {
+                        if pos + 1 >= end_pos { fail(23); }
+                        h1 := hex_val(g_src_buf[pos]);
+                        h2 := hex_val(g_src_buf[pos + 1]);
+                        if h1 < 0 or h2 < 0 { fail(23); }
+                        ch = ((h1 * 16) + h2) as u8;
+                        pos += 2;
+                    } else {
+                        ch = decode_escape(esc);
+                    }
+                }
+                if bpos + slen + 2 >= STR_CAP { fail(93); }
+                g_str_buf[bpos + slen] = ch;
+                slen += 1;
+            }
+            if !closed { fail(23); }
+            g_str_buf[bpos + slen] = 0;
+            write_str_u64(sp, desc_vaddr + (16 as u64));
+            write_str_u64(sp + 8, slen as u64);
+            g_str_pos = bpos + slen + 1;
+            push_tok(TOK_STR, desc_vaddr);
+            continue;
+        }
+        // Char literal
+        if c == '\'' {
+            pos += 1;
+            if pos >= end_pos { fail(23); }
+            ch := g_src_buf[pos];
+            pos += 1;
+            if ch == '\\' {
+                if pos >= end_pos { fail(23); }
+                esc := g_src_buf[pos];
+                pos += 1;
+                if esc == 'x' {
+                    if pos + 1 >= end_pos { fail(23); }
+                    h1 := hex_val(g_src_buf[pos]);
+                    h2 := hex_val(g_src_buf[pos + 1]);
+                    if h1 < 0 or h2 < 0 { fail(23); }
+                    ch = ((h1 * 16) + h2) as u8;
+                    pos += 2;
+                } else {
+                    ch = decode_escape(esc);
+                }
+            }
+            if pos >= end_pos or g_src_buf[pos] != '\'' { fail(23); }
+            pos += 1;
+            push_tok(TOK_INT, ch as u64);
+            continue;
+        }
+        // Integer literal (decimal, 0x hex, 0o octal, 0b binary)
+        if is_digit(c) {
+            val : u64 = 0;
+            if c == '0' and (nxt == 'x' or nxt == 'X') {
+                pos += 2;
+                digits : i64 = 0;
+                while pos < end_pos {
+                    if g_src_buf[pos] == '_' { pos += 1; continue; }
+                    hv := hex_val(g_src_buf[pos]);
+                    if hv < 0 { break; }
+                    val = (val << (4 as u64)) | (hv as u64);
+                    pos += 1;
+                    digits += 1;
+                }
+                if digits == 0 { fail(24); }
+            } else if c == '0' and (nxt == 'o' or nxt == 'O') {
+                pos += 2;
+                digits : i64 = 0;
+                while pos < end_pos {
+                    ch := g_src_buf[pos];
+                    if ch == '_' { pos += 1; continue; }
+                    if ch < '0' or ch > '7' { break; }
+                    val = (val << (3 as u64)) | ((ch - '0') as u64);
+                    pos += 1;
+                    digits += 1;
+                }
+                if digits == 0 { fail(24); }
+            } else if c == '0' and (nxt == 'b' or nxt == 'B') {
+                pos += 2;
+                digits : i64 = 0;
+                while pos < end_pos {
+                    ch := g_src_buf[pos];
+                    if ch == '_' { pos += 1; continue; }
+                    if ch != '0' and ch != '1' { break; }
+                    val = (val << (1 as u64)) | ((ch - '0') as u64);
+                    pos += 1;
+                    digits += 1;
+                }
+                if digits == 0 { fail(24); }
+            } else {
+                while pos < end_pos {
+                    if g_src_buf[pos] == '_' { pos += 1; continue; }
+                    if !is_digit(g_src_buf[pos]) { break; }
+                    val = val * 10 + ((g_src_buf[pos] - '0') as u64);
+                    pos += 1;
+                }
+            }
+            push_tok(TOK_INT, val);
+            continue;
+        }
+        // Identifier
+        if is_ident_start(c) {
+            istart := pos;
+            while pos < end_pos and is_ident_cont(g_src_buf[pos]) { pos += 1; }
+            ilen := pos - istart;
+            push_tok_span(TOK_IDENT, hash_bytes(*g_src_buf[istart], ilen), istart, ilen);
+            continue;
+        }
+        // 3-char operators
+        if c == '<' and nxt == '<' and nxt2 == '=' { push_tok(TOK_SHLEQ, 0); pos += 3; continue; }
+        if c == '>' and nxt == '>' and nxt2 == '=' { push_tok(TOK_SHREQ, 0); pos += 3; continue; }
+        if c == '.' and nxt == '.' and nxt2 == '=' { push_tok(TOK_DOTDOTEQ, 0); pos += 3; continue; }
+        if c == '.' and nxt == '.' and nxt2 == '<' { push_tok(TOK_DOTDOTLT, 0); pos += 3; continue; }
+        if c == '-' and nxt == '-' and nxt2 == '-' { push_tok(TOK_TRIPLEMINUS, 0); pos += 3; continue; }
+        // 2-char operators
+        if c == ':' and nxt == ':' { push_tok(TOK_COLON2, 0); pos += 2; continue; }
+        if c == ':' and nxt == '=' { push_tok(TOK_COLONEQ, 0); pos += 2; continue; }
+        if c == '-' and nxt == '>' { push_tok(TOK_ARROW, 0); pos += 2; continue; }
+        if c == '=' and nxt == '>' { push_tok(TOK_FATARROW, 0); pos += 2; continue; }
+        if c == '+' and nxt == '=' { push_tok(TOK_PLUSEQ, 0); pos += 2; continue; }
+        if c == '-' and nxt == '=' { push_tok(TOK_MINUSEQ, 0); pos += 2; continue; }
+        if c == '*' and nxt == '=' { push_tok(TOK_STAREQ, 0); pos += 2; continue; }
+        if c == '/' and nxt == '=' { push_tok(TOK_SLASHEQ, 0); pos += 2; continue; }
+        if c == '%' and nxt == '=' { push_tok(TOK_PERCENTEQ, 0); pos += 2; continue; }
+        if c == '&' and nxt == '=' { push_tok(TOK_AMPEQ, 0); pos += 2; continue; }
+        if c == '|' and nxt == '=' { push_tok(TOK_PIPEEQ, 0); pos += 2; continue; }
+        if c == '^' and nxt == '=' { push_tok(TOK_CARETEQ, 0); pos += 2; continue; }
+        if c == '<' and nxt == '<' { push_tok(TOK_SHL, 0); pos += 2; continue; }
+        if c == '>' and nxt == '>' { push_tok(TOK_SHR, 0); pos += 2; continue; }
+        if c == '=' and nxt == '=' { push_tok(TOK_EQEQ, 0); pos += 2; continue; }
+        if c == '!' and nxt == '=' { push_tok(TOK_NEQ, 0); pos += 2; continue; }
+        if c == '<' and nxt == '=' { push_tok(TOK_LE, 0); pos += 2; continue; }
+        if c == '>' and nxt == '=' { push_tok(TOK_GE, 0); pos += 2; continue; }
+        if c == '.' and nxt == '*' { push_tok(TOK_DOTSTAR, 0); pos += 2; continue; }
+        if c == '.' and nxt == '{' { push_tok(TOK_DOTLB, 0); pos += 2; continue; }
+        if c == '.' and nxt == '[' { push_tok(TOK_DOTLS, 0); pos += 2; continue; }
+        if c == '.' and nxt == '.' { push_tok(TOK_DOTDOT, 0); pos += 2; continue; }
+        if c == '.' and nxt == '?' { push_tok(TOK_DOTQUEST, 0); pos += 2; continue; }
+        if c == '?' and nxt == '?' { push_tok(TOK_QQUEST, 0); pos += 2; continue; }
+        if c == '?' and nxt == '.' { push_tok(TOK_QDOT, 0); pos += 2; continue; }
+        if c == '?' and nxt == '!' { push_tok(TOK_QBANG, 0); pos += 2; continue; }
+        // 1-char punctuation
+        pos += 1;
+        if c == '(' { push_tok(TOK_LP, 0); }
+        else if c == ')' { push_tok(TOK_RP, 0); }
+        else if c == '{' { push_tok(TOK_LB, 0); }
+        else if c == '}' { push_tok(TOK_RB, 0); }
+        else if c == '[' { push_tok(TOK_LS, 0); }
+        else if c == ']' { push_tok(TOK_RS, 0); }
+        else if c == ';' { push_tok(TOK_SEMI, 0); }
+        else if c == ',' { push_tok(TOK_COMMA, 0); }
+        else if c == '.' { push_tok(TOK_DOT, 0); }
+        else if c == ':' { push_tok(TOK_COLON, 0); }
+        else if c == '=' { push_tok(TOK_EQ, 0); }
+        else if c == '+' { push_tok(TOK_PLUS, 0); }
+        else if c == '-' { push_tok(TOK_MINUS, 0); }
+        else if c == '*' { push_tok(TOK_STAR, 0); }
+        else if c == '/' { push_tok(TOK_SLASH, 0); }
+        else if c == '%' { push_tok(TOK_PERCENT, 0); }
+        else if c == '&' { push_tok(TOK_AMP, 0); }
+        else if c == '|' { push_tok(TOK_PIPE, 0); }
+        else if c == '^' { push_tok(TOK_CARET, 0); }
+        else if c == '~' { push_tok(TOK_TILDE, 0); }
+        else if c == '!' { push_tok(TOK_BANG, 0); }
+        else if c == '<' { push_tok(TOK_LT, 0); }
+        else if c == '>' { push_tok(TOK_GT, 0); }
+        else if c == '?' { push_tok(TOK_QUEST, 0); }
+        else if c == '$' { push_tok(TOK_DOLLAR, 0); }
+        else { fail(24); }
+    }
+}
+
+// =============================================================================
+// Token skippers
+// =============================================================================
+
+skip_braces :: () {
+    _ = expect(TOK_LB);
+    depth : i64 = 1;
+    while depth > 0 {
+        k := pk(0);
+        if k == TOK_EOF { fail(45); }
+        if k == TOK_LB or k == TOK_DOTLB { depth += 1; }
+        if k == TOK_RB { depth -= 1; }
+        adv();
+    }
+}
+
+skip_parens :: () {
+    _ = expect(TOK_LP);
+    depth : i64 = 1;
+    while depth > 0 {
+        k := pk(0);
+        if k == TOK_EOF { fail(45); }
+        if k == TOK_LP { depth += 1; }
+        if k == TOK_RP { depth -= 1; }
+        adv();
+    }
+}
+
+skip_to_semi :: () {
+    bdepth : i64 = 0;
+    while true {
+        k := pk(0);
+        if k == TOK_EOF { fail(45); }
+        if k == TOK_SEMI and bdepth == 0 { return; }
+        if k == TOK_LB or k == TOK_DOTLB { bdepth += 1; }
+        else if k == TOK_RB {
+            bdepth -= 1;
+            if bdepth < 0 { fail(45); }
+        }
+        adv();
+    }
+}
+
+skip_fn_ret_to_body :: () {
+    pdepth : i64 = 0;
+    while true {
+        k := pk(0);
+        if k == TOK_EOF { fail(45); }
+        if k == TOK_LP { pdepth += 1; }
+        else if k == TOK_RP { pdepth -= 1; }
+        else if pdepth == 0 {
+            if k == TOK_LB or k == TOK_FATARROW { return; }
+        }
+        adv();
+    }
+}
+
+skip_fn_body :: () {
+    if pk(0) == TOK_LB {
+        skip_braces();
+        return;
+    }
+    if pk(0) == TOK_FATARROW {
+        adv();
+        skip_to_semi();
+        _ = expect(TOK_SEMI);
+        return;
+    }
+    fail(45);
+}
+
+skip_stmt :: () {
+    k := pk(0);
+    if k == TOK_LB {
+        skip_braces();
+        return;
+    }
+    if is_kw(0, KW_INLINE) and is_kw(1, KW_IF) {
+        adv();
+        skip_stmt();
+        return;
+    }
+    if is_kw(0, KW_INLINE) and is_kw(1, KW_MATCH) {
+        adv();
+        skip_stmt();
+        return;
+    }
+    if is_kw(0, KW_IF) {
+        adv();
+        // Skip condition until `{`
+        pdepth : i64 = 0;
+        while true {
+            ck := pk(0);
+            if ck == TOK_EOF { fail(45); }
+            if ck == TOK_LP { pdepth += 1; }
+            else if ck == TOK_RP { pdepth -= 1; }
+            else if ck == TOK_LB and pdepth == 0 { break; }
+            adv();
+        }
+        skip_braces();
+        if is_kw(0, KW_ELSE) {
+            adv();
+            skip_stmt();
+        }
+        return;
+    }
+    if is_kw(0, KW_WHILE) or is_kw(0, KW_FOR) or is_kw(0, KW_MATCH) {
+        adv();
+        pdepth : i64 = 0;
+        while true {
+            ck := pk(0);
+            if ck == TOK_EOF { fail(45); }
+            if ck == TOK_LP { pdepth += 1; }
+            else if ck == TOK_RP { pdepth -= 1; }
+            else if pdepth == 0 {
+                if ck == TOK_LB { skip_braces(); return; }
+                if ck == TOK_FATARROW { adv(); skip_stmt(); return; }
+            }
+            adv();
+        }
+    }
+    skip_to_semi();
+    _ = expect(TOK_SEMI);
+}
+
+// Skip an arm inside inline match (braced block, or unbraced decls/stmts until next case/else/})
+skip_inline_match_arm :: () {
+    if pk(0) == TOK_LB {
+        skip_braces();
+        if pk(0) == TOK_SEMI { adv(); }
+        return;
+    }
+    bdepth : i64 = 0;
+    pdepth : i64 = 0;
+    while true {
+        k := pk(0);
+        if k == TOK_EOF { fail(45); }
+        if bdepth == 0 and pdepth == 0 {
+            if k == TOK_RB { return; }
+            if is_kw(0, KW_CASE) or (is_kw(0, KW_ELSE) and pk(1) == TOK_COLON) { return; }
+        }
+        if k == TOK_LB or k == TOK_DOTLB { bdepth += 1; }
+        else if k == TOK_RB { bdepth -= 1; }
+        else if k == TOK_LP { pdepth += 1; }
+        else if k == TOK_RP { pdepth -= 1; }
+        adv();
+    }
+}
