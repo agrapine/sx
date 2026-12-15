@@ -3,12 +3,12 @@
 #   audit_hex0.sh -> hex0 -> hex2 -> k0 -> sx1 -> sx2 -> sx3
 # Verifies boot_lint compliance, static linking, sx3 self-compilation fixed point,
 # negative rejection checks, byte-for-byte parity on all SX-Boot tests against
-# production sx, and compiling/running the real unmodified compiler/boot_lint.sx.
+# production sx, and compiling/running unmodified boot_lint, sx-parse, and sx-native.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 S3="$ROOT/bootstrap/stage3"
-SX_BIN="${SX_BIN:-$ROOT/zig-out/bin/sx}"
+SX_BIN="${SX_BIN:-${SX:-$ROOT/zig-out/bin/sx}}"
 ARM64_VM="${STAGE3_ARM64_VM:-${STAGE2_ARM64_VM:-${STAGE1_ARM64_VM:-${STAGE0_ARM64_VM:-sx-bench-mac}}}}"
 X86_VM="${STAGE3_X86_VM:-${STAGE2_X86_VM:-${STAGE1_X86_VM:-${STAGE0_X86_VM:-sx-x86}}}}"
 
@@ -38,13 +38,21 @@ Foo :: interface { bar :: () -> i64; }
 x :: @run { 1 };
 EOF
 
-# Collect production sx oracle outputs for boot_lint.
+# Collect production sx oracle outputs for boot_lint and sx-parse.
 (cd "$ROOT" && "$TMP/boot_lint" compiler/boot_lint.sx compiler/backend/native/*.sx) >"$TMP/ref_lint_pass.out"
 echo "$?" >"$TMP/ref_lint_pass.rc"
 set +e
 (cd "$TMP" && "$TMP/boot_lint" lint_bad.sx) >"$TMP/ref_lint_bad.out"
 echo "$?" >"$TMP/ref_lint_bad.rc"
 set -e
+
+"$SX_BIN" build "$ROOT/compiler/frontend/main.sx" -o "$TMP/ref_sx_parse" >/dev/null
+"$SX_BIN" build "$ROOT/compiler/backend/native/main.sx" -o "$TMP/ref_sx_native" >/dev/null
+(cd "$ROOT" && "$TMP/ref_sx_parse" --dump-ast compiler/boot_lint.sx) >"$TMP/ref_parse_ast.out"
+echo "$?" >"$TMP/ref_parse_ast.rc"
+(cd "$ROOT" && "$TMP/ref_sx_parse" --dump-tokens compiler/boot_lint.sx) >"$TMP/ref_parse_toks.out"
+echo "$?" >"$TMP/ref_parse_toks.rc"
+mkdir -p "$TMP/sxir"
 
 # Collect production sx oracle outputs for all Stage 3 SX-Boot tests.
 TESTS=()
@@ -164,8 +172,6 @@ do
     fi
 done
 
-echo "CHAIN $ARCH hex0=$(wc -c < "$WORK/hex0" | tr -d ' ') hex2=$(wc -c < "$WORK/hex2" | tr -d ' ') k0=$(wc -c < "$WORK/k0" | tr -d ' ') sx1=$(wc -c < "$WORK/sx1" | tr -d ' ') sx2=$(wc -c < "$WORK/sx2" | tr -d ' ') sx3=$(wc -c < "$WORK/sx3" | tr -d ' ') sx3_self=$(wc -c < "$WORK/sx3_self" | tr -d ' ')"
-
 mkdir -p "$WORK/out" "$WORK/run"
 NAMES=()
 for t in stage3/tests/[0-9][0-9]_*.sx; do
@@ -216,22 +222,71 @@ set +e
 echo "$?" > "$WORK/out/lint_bad.rc"
 set -e
 
+# Compile and run unmodified compiler/frontend/main.sx (sx-parse) with sx3.
+(cd "$WORK" && "$WORK/sx3" compiler/frontend/main.sx -o "$WORK/sx-parse_sx3")
+chmod +x "$WORK/sx-parse_sx3"
+info="$(file -b "$WORK/sx-parse_sx3")"
+case "$info" in
+    *"statically linked"*) ;;
+    *) echo "FAIL: $ARCH/sx-parse_sx3 is not statically linked: $info" >&2; exit 1 ;;
+esac
+
+NAMES+=("parse_ast.out" "parse_ast.rc" "parse_toks.out" "parse_toks.rc" "parse_check.rc")
+set +e
+(cd "$WORK" && "$WORK/sx-parse_sx3" --dump-ast compiler/boot_lint.sx) > "$WORK/out/parse_ast.out"
+echo "$?" > "$WORK/out/parse_ast.rc"
+(cd "$WORK" && "$WORK/sx-parse_sx3" --dump-tokens compiler/boot_lint.sx) > "$WORK/out/parse_toks.out"
+echo "$?" > "$WORK/out/parse_toks.rc"
+(cd "$WORK" && "$WORK/sx-parse_sx3" --check compiler/frontend/*.sx compiler/backend/native/*.sx) >/dev/null
+echo "$?" > "$WORK/out/parse_check.rc"
+set -e
+
+# Compile and run unmodified compiler/backend/native/main.sx (sx-native) with sx3.
+(cd "$WORK" && "$WORK/sx3" compiler/backend/native/main.sx -o "$WORK/sx-native_sx3")
+chmod +x "$WORK/sx-native_sx3"
+info="$(file -b "$WORK/sx-native_sx3")"
+case "$info" in
+    *"statically linked"*) ;;
+    *) echo "FAIL: $ARCH/sx-native_sx3 is not statically linked: $info" >&2; exit 1 ;;
+esac
+
+(cd "$WORK" && "$WORK/sx-native_sx3" --arch "$ARCH" "sxir/boot_lint.${ARCH}.sxir" -o "$WORK/out/boot_lint_native.elf")
+chmod +x "$WORK/out/boot_lint_native.elf"
+info="$(file -b "$WORK/out/boot_lint_native.elf")"
+case "$info" in
+    *"statically linked"*) ;;
+    *) echo "FAIL: $ARCH/boot_lint_native.elf is not statically linked: $info" >&2; exit 1 ;;
+esac
+
+NAMES+=("boot_lint_native.elf" "native_run.out" "native_run.rc")
+set +e
+(cd "$WORK" && "$WORK/out/boot_lint_native.elf" compiler/boot_lint.sx compiler/backend/native/*.sx) > "$WORK/out/native_run.out"
+echo "$?" > "$WORK/out/native_run.rc"
+set -e
+
+echo "CHAIN $ARCH hex0=$(wc -c < "$WORK/hex0" | tr -d ' ') hex2=$(wc -c < "$WORK/hex2" | tr -d ' ') k0=$(wc -c < "$WORK/k0" | tr -d ' ') sx1=$(wc -c < "$WORK/sx1" | tr -d ' ') sx2=$(wc -c < "$WORK/sx2" | tr -d ' ') sx3=$(wc -c < "$WORK/sx3" | tr -d ' ') sx3_self=$(wc -c < "$WORK/sx3_self" | tr -d ' ') sx_parse=$(wc -c < "$WORK/sx-parse_sx3" | tr -d ' ') sx_native=$(wc -c < "$WORK/sx-native_sx3" | tr -d ' ')"
 tar -cf - -C "$WORK/out" "${NAMES[@]}"
 EOS
 }
 
 verify_arch() {
     local arch="$1" mode="$2" vm="$3"
+    local triple="aarch64-linux-musl"
+    if [ "$arch" = "x86_64" ]; then triple="x86_64-linux-musl"; fi
+
+    "$SX_BIN" ir-bin --target "$triple" "$ROOT/compiler/boot_lint.sx" -o "$TMP/sxir/boot_lint.${arch}.sxir"
+    "$TMP/ref_sx_native" --arch "$arch" "$TMP/sxir/boot_lint.${arch}.sxir" -o "$TMP/ref_native_${arch}.elf"
+
     local script
     script="$(run_arch_script)"
 
     mkdir -p "$TMP/res_$arch"
     if [ "$mode" = "local" ]; then
-        COPYFILE_DISABLE=1 tar -cf - -C "$ROOT" bootstrap compiler \
+        COPYFILE_DISABLE=1 tar -cf - -C "$ROOT" bootstrap compiler -C "$TMP" sxir \
             | bash -c "$script" _ "$arch" \
             > "$TMP/res_${arch}.stream"
     else
-        if ! COPYFILE_DISABLE=1 tar -cf - -C "$ROOT" bootstrap compiler \
+        if ! COPYFILE_DISABLE=1 tar -cf - -C "$ROOT" bootstrap compiler -C "$TMP" sxir \
             | limactl shell "$vm" bash -c "$script" _ "$arch" \
             > "$TMP/res_${arch}.stream" 2>"$TMP/res_${arch}.err"; then
             cat "$TMP/res_${arch}.err" >&2
@@ -276,7 +331,47 @@ verify_arch() {
         fi
     done
 
-    echo "PASS [$arch]: $pass/$total tests + real boot_lint match sx ($chain_line)"
+    for pcase in parse_ast parse_toks; do
+        local ref_rc got_rc
+        ref_rc="$(cat "$TMP/ref_${pcase}.rc")"
+        got_rc="$(cat "$TMP/res_${arch}/${pcase}.rc")"
+        if [ "$ref_rc" != "$got_rc" ]; then
+            echo "FAIL [$arch/sx-parse:$pcase]: exit $got_rc != ref $ref_rc" >&2
+            return 1
+        fi
+        if ! cmp -s "$TMP/ref_${pcase}.out" "$TMP/res_${arch}/${pcase}.out"; then
+            echo "FAIL [$arch/sx-parse:$pcase]: stdout differs from production sx-parse" >&2
+            diff -u "$TMP/ref_${pcase}.out" "$TMP/res_${arch}/${pcase}.out" | head -n 40 >&2 || true
+            return 1
+        fi
+    done
+
+    local check_rc
+    check_rc="$(cat "$TMP/res_${arch}/parse_check.rc")"
+    if [ "$check_rc" != "0" ]; then
+        echo "FAIL [$arch/sx-parse:check]: exited $check_rc (expected 0)" >&2
+        return 1
+    fi
+
+    if ! cmp -s "$TMP/ref_native_${arch}.elf" "$TMP/res_${arch}/boot_lint_native.elf"; then
+        echo "FAIL [$arch/sx-native]: emitted ELF64 differs from production sx-native" >&2
+        return 1
+    fi
+
+    local nref_rc ngot_rc
+    nref_rc="$(cat "$TMP/ref_lint_pass.rc")"
+    ngot_rc="$(cat "$TMP/res_${arch}/native_run.rc")"
+    if [ "$nref_rc" != "$ngot_rc" ]; then
+        echo "FAIL [$arch/sx-native:run]: exit $ngot_rc != ref $nref_rc" >&2
+        return 1
+    fi
+    if ! cmp -s "$TMP/ref_lint_pass.out" "$TMP/res_${arch}/native_run.out"; then
+        echo "FAIL [$arch/sx-native:run]: stdout differs from production boot_lint" >&2
+        diff -u "$TMP/ref_lint_pass.out" "$TMP/res_${arch}/native_run.out" >&2 || true
+        return 1
+    fi
+
+    echo "PASS [$arch]: $pass/$total tests + boot_lint + sx-parse + sx-native match sx ($chain_line)"
 }
 
 HOST_OS="$(uname -s)"
