@@ -142,6 +142,81 @@ sxName :: (llvm: string) -> string {
     return sb.finish();
 }
 
+// Builds a probe that queries LLVM's `MCSubtargetInfo::checkFeatures` for a
+// `(triple, cpu)` baseline.
+buildBaselineProbe :: (prefix: string, cppPath: string, binPath: string) {
+    src := StringBuilder.init();
+    src.write("#include <cstdio>\n");
+    src.write("#include <memory>\n");
+    src.write("#include <string>\n");
+    src.write("#include \"llvm/MC/MCSubtargetInfo.h\"\n");
+    src.write("#include \"llvm/MC/TargetRegistry.h\"\n");
+    src.write("#include \"llvm/Support/TargetSelect.h\"\n");
+    src.write("#include \"llvm/TargetParser/Triple.h\"\n");
+    src.write("int main(int argc, char **argv) {\n");
+    src.write("    if (argc < 3) return 1;\n");
+    src.write("    llvm::InitializeAllTargetInfos();\n");
+    src.write("    llvm::InitializeAllTargetMCs();\n");
+    src.write("    llvm::Triple tt(llvm::Triple::normalize(argv[1]));\n");
+    src.write("    std::string err;\n");
+    src.write("    const llvm::Target *target = llvm::TargetRegistry::lookupTarget(tt, err);\n");
+    src.write("    if (!target) return 1;\n");
+    src.write("    std::unique_ptr<llvm::MCSubtargetInfo> sti(target->createMCSubtargetInfo(tt, argv[2], \"\"));\n");
+    src.write("    if (!sti) return 1;\n");
+    src.write("    for (int i = 3; i < argc; i++) {\n");
+    src.write("        if (sti->checkFeatures(\"+\" + std::string(argv[i]))) std::printf(\"%s\\n\", argv[i]);\n");
+    src.write("    }\n");
+    src.write("    return 0;\n");
+    src.write("}\n");
+    fs.writeFile(cppPath, src.finish()) catch fail("cannot write baseline probe source");
+    cmd := concat(
+        "LD_LIBRARY_PATH=", prefix, "/lib ",
+        prefix, "/bin/clang++ $(", prefix, "/bin/llvm-config --cxxflags) ",
+        cppPath, " $(", prefix, "/bin/llvm-config --ldflags --link-shared --libs) -o ", binPath, " 2>&1"
+    );
+    r := process.run(cmd) catch fail(concat("cannot compile baseline probe: ", cmd));
+    if r.exitCode != 0 { fail(concat("baseline probe compile failed: ", r.stdout)); }
+}
+
+baselineIndices :: (prefix: string, binPath: string, triple: string, cpu: string, fs_: *List(Feature), baseOffset: i64) -> List(i64) {
+    cmd := StringBuilder.init();
+    cmd.write(concat("LD_LIBRARY_PATH=", prefix, "/lib ", binPath, " ", triple, " ", cpu));
+    for f in fs_.items {
+        cmd.write(" ");
+        cmd.write(f.llvm);
+    }
+    cmd.write(" 2>&1");
+    cmdStr := cmd.finish();
+    r := process.run(cmdStr) catch fail(concat("cannot run baseline probe for ", triple));
+    if r.exitCode != 0 { fail(concat("baseline probe failed for ", triple, ": ", r.stdout)); }
+    enabled : List(string) = .{};
+    it := ascii.lines(r.stdout);
+    while line := it.next() {
+        trimmed := ascii.trimSpace(line);
+        if trimmed.len > 0 { enabled.append(trimmed); }
+    }
+    out : List(i64) = .{};
+    i : i64 = 0;
+    while i < fs_.len {
+        if listed(*enabled, fs_.items[i].llvm) {
+            out.append(baseOffset + i);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+baselineTable :: (sb: *StringBuilder, name: string, indices: *List(i64)) {
+    sb.write(concat("    ", name, " : [", intToString(indices.len), "]u16 : .["));
+    i : i64 = 0;
+    while i < indices.len {
+        if i > 0 { sb.write(", "); } else { sb.write(" "); }
+        sb.write(intToString(indices.items[i]));
+        i += 1;
+    }
+    sb.write(" ];\n");
+}
+
 llvmVersion :: (prefix: string) -> string {
     r := process.run(concat(prefix, "/bin/llvm-config --version")) catch fail("cannot run llvm-config");
     return ascii.trimSpace(r.stdout);
@@ -171,6 +246,18 @@ main :: () {
     x86 := x86Features(prefix);
     aarch64 := aarch64Features(prefix);
     wasm := wasmFeatures(prefix);
+
+    tmpRes := process.run("mktemp -d") catch fail("cannot create temporary directory");
+    if tmpRes.exitCode != 0 { fail("mktemp -d failed"); }
+    tmpDir := ascii.trimSpace(tmpRes.stdout);
+    defer { _, err := process.run(concat("rm -rf ", tmpDir)); if err {} }
+    probeCpp := concat(tmpDir, "/probe.cpp");
+    probeBin := concat(tmpDir, "/probe");
+    buildBaselineProbe(prefix, probeCpp, probeBin);
+    baseX86 := baselineIndices(prefix, probeBin, "x86_64-unknown-linux-gnu", "generic", *x86, 0);
+    baseAarch64 := baselineIndices(prefix, probeBin, "aarch64-unknown-linux-gnu", "generic", *aarch64, x86.len);
+    baseAarch64Mac := baselineIndices(prefix, probeBin, "arm64-apple-darwin", "apple-m1", *aarch64, x86.len);
+    baseWasm := baselineIndices(prefix, probeBin, "wasm32-unknown-unknown", "generic", *wasm, x86.len + aarch64.len);
 
     z := StringBuilder.init();
     z.write(concat("//! The CPU features of the LLVM ", version, " backends that SX names, by\n"));
@@ -219,6 +306,12 @@ main :: () {
     c.write("        aarch64 = 1;\n");
     c.write("        wasm = 2;\n");
     c.write("    }\n\n");
+    c.write("    Baseline :: enum u8 {\n");
+    c.write("        x86_64 = 0;\n");
+    c.write("        aarch64 = 1;\n");
+    c.write("        aarch64_macos = 2;\n");
+    c.write("        wasm = 3;\n");
+    c.write("    }\n\n");
     c.write("    Feature :: struct {\n");
     c.write("        arch: Arch;\n");
     c.write("        sxName: string;\n");
@@ -230,6 +323,11 @@ main :: () {
     compilerTable(*c, "aarch64", *aarch64);
     compilerTable(*c, "wasm", *wasm);
     c.write("    ];\n\n");
+    baselineTable(*c, "BASELINE_X86_64", *baseX86);
+    baselineTable(*c, "BASELINE_AARCH64", *baseAarch64);
+    baselineTable(*c, "BASELINE_AARCH64_MACOS", *baseAarch64Mac);
+    baselineTable(*c, "BASELINE_WASM", *baseWasm);
+    c.write("\n");
     c.write("    archFromName :: (name: string) -> ?Arch {\n");
     c.write("        if slice.equal(name, \"x86\") { return .x86; }\n");
     c.write("        if slice.equal(name, \"aarch64\") { return .aarch64; }\n");
@@ -252,6 +350,44 @@ main :: () {
     c.write("            return lookupIndex(arch, name) != null;\n");
     c.write("        }\n");
     c.write("        return false;\n");
+    c.write("    }\n\n");
+    c.write("    baselineHasIndex :: (profile: Baseline, idx: u32) -> bool {\n");
+    c.write("        match profile {\n");
+    c.write("            case .x86_64: {\n");
+    c.write("                i : i64 = 0;\n");
+    c.write("                while i < BASELINE_X86_64.len {\n");
+    c.write("                    if (BASELINE_X86_64[i] as u32) == idx { return true; }\n");
+    c.write("                    i += 1;\n");
+    c.write("                }\n");
+    c.write("            }\n");
+    c.write("            case .aarch64: {\n");
+    c.write("                i : i64 = 0;\n");
+    c.write("                while i < BASELINE_AARCH64.len {\n");
+    c.write("                    if (BASELINE_AARCH64[i] as u32) == idx { return true; }\n");
+    c.write("                    i += 1;\n");
+    c.write("                }\n");
+    c.write("            }\n");
+    c.write("            case .aarch64_macos: {\n");
+    c.write("                i : i64 = 0;\n");
+    c.write("                while i < BASELINE_AARCH64_MACOS.len {\n");
+    c.write("                    if (BASELINE_AARCH64_MACOS[i] as u32) == idx { return true; }\n");
+    c.write("                    i += 1;\n");
+    c.write("                }\n");
+    c.write("            }\n");
+    c.write("            case .wasm: {\n");
+    c.write("                i : i64 = 0;\n");
+    c.write("                while i < BASELINE_WASM.len {\n");
+    c.write("                    if (BASELINE_WASM[i] as u32) == idx { return true; }\n");
+    c.write("                    i += 1;\n");
+    c.write("                }\n");
+    c.write("            }\n");
+    c.write("        }\n");
+    c.write("        return false;\n");
+    c.write("    }\n\n");
+    c.write("    baselineHas :: (profile: Baseline, archName: string, name: string) -> bool {\n");
+    c.write("        arch := archFromName(archName) ?? return false;\n");
+    c.write("        idx := lookupIndex(arch, name) ?? return false;\n");
+    c.write("        return baselineHasIndex(profile, idx);\n");
     c.write("    }\n");
     c.write("}\n");
     fs.writeFile("compiler/cpu_features.sx", c.finish()) catch fail("cannot write compiler/cpu_features.sx");
