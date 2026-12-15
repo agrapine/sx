@@ -3,12 +3,24 @@
 @import "../stage2/rt.sx";
 @import "sx3_buf.sx";
 @import "sx3_state.sx";
+@import "sx3_float.sx";
 
 g_cur_dir     : [1024]u8;
 g_cur_dir_len : i64 = 0;
 g_argv0_dir   : [1024]u8;
 g_argv0_len   : i64 = 0;
 g_pending_std : i64 = 0;
+g_lex_bdepth  : i64 = 0;
+
+PEND_IMP_CAP  : i64 : 256;
+g_pimp_buf    : [65536]u8;
+g_pimp_bpos   : i64 = 0;
+g_pimp_poff   : [256]i64;
+g_pimp_plen   : [256]i64;
+g_pimp_doff   : [256]i64;
+g_pimp_dlen   : [256]i64;
+g_pimp_head   : i64 = 0;
+g_pimp_tail   : i64 = 0;
 
 push_tok_span :: (k: i64, v: u64, off: i64, len: i64) {
     n := g_tok_cnt;
@@ -227,10 +239,39 @@ load_std_boot :: () {
     read_fd_and_lex(fd, *g_path_tmp[0], rlen);
 }
 
+queue_pending_import :: (ptr: [*]u8, len: i64) {
+    if g_pimp_tail >= PEND_IMP_CAP { fail(96); }
+    if g_pimp_bpos + len + g_cur_dir_len + 2 > 65536 { fail(96); }
+    idx := g_pimp_tail;
+    poff := g_pimp_bpos;
+    i : i64 = 0;
+    while i < len {
+        g_pimp_buf[poff + i] = ptr[i];
+        i += 1;
+    }
+    g_pimp_bpos = poff + len;
+    doff := g_pimp_bpos;
+    i = 0;
+    while i < g_cur_dir_len {
+        g_pimp_buf[doff + i] = g_cur_dir[i];
+        i += 1;
+    }
+    g_pimp_bpos = doff + g_cur_dir_len;
+    g_pimp_poff[idx] = poff;
+    g_pimp_plen[idx] = len;
+    g_pimp_doff[idx] = doff;
+    g_pimp_dlen[idx] = g_cur_dir_len;
+    g_pimp_tail = idx + 1;
+}
+
 do_import :: (ptr: [*]u8, len: i64) {
     if is_rt_sx_path(ptr, len) { return; }
     if is_std_import_path(ptr, len) {
         g_pending_std = 1;
+        return;
+    }
+    if g_lex_bdepth > 0 {
+        queue_pending_import(ptr, len);
         return;
     }
     ph := hash_bytes(ptr, len);
@@ -260,6 +301,36 @@ do_import :: (ptr: [*]u8, len: i64) {
     record_imported(ph);
     record_imported(rph);
     read_fd_and_lex(fd, *g_path_tmp[0], rlen);
+}
+
+drain_pending_imports :: () {
+    saved_dir : [1024]u8;
+    while g_pimp_head < g_pimp_tail {
+        idx := g_pimp_head;
+        g_pimp_head = idx + 1;
+        saved_len := g_cur_dir_len;
+        i : i64 = 0;
+        while i < saved_len {
+            saved_dir[i] = g_cur_dir[i];
+            i += 1;
+        }
+        dlen := g_pimp_dlen[idx];
+        doff := g_pimp_doff[idx];
+        i = 0;
+        while i < dlen {
+            g_cur_dir[i] = g_pimp_buf[doff + i];
+            i += 1;
+        }
+        g_cur_dir[dlen] = 0;
+        g_cur_dir_len = dlen;
+        do_import(*g_pimp_buf[g_pimp_poff[idx]], g_pimp_plen[idx]);
+        i = 0;
+        while i < saved_len {
+            g_cur_dir[i] = saved_dir[i];
+            i += 1;
+        }
+        g_cur_dir_len = saved_len;
+    }
 }
 
 lex_range :: (start_pos: i64, end_pos: i64) {
@@ -397,7 +468,7 @@ lex_range :: (start_pos: i64, end_pos: i64) {
             push_tok(TOK_INT, ch as u64);
             continue;
         }
-        // Integer literal (decimal, 0x hex, 0o octal, 0b binary)
+        // Integer or decimal float literal
         if is_digit(c) {
             val : u64 = 0;
             if c == '0' and (nxt == 'x' or nxt == 'X') {
@@ -412,7 +483,10 @@ lex_range :: (start_pos: i64, end_pos: i64) {
                     digits += 1;
                 }
                 if digits == 0 { fail(24); }
-            } else if c == '0' and (nxt == 'o' or nxt == 'O') {
+                push_tok(TOK_INT, val);
+                continue;
+            }
+            if c == '0' and (nxt == 'o' or nxt == 'O') {
                 pos += 2;
                 digits : i64 = 0;
                 while pos < end_pos {
@@ -424,7 +498,10 @@ lex_range :: (start_pos: i64, end_pos: i64) {
                     digits += 1;
                 }
                 if digits == 0 { fail(24); }
-            } else if c == '0' and (nxt == 'b' or nxt == 'B') {
+                push_tok(TOK_INT, val);
+                continue;
+            }
+            if c == '0' and (nxt == 'b' or nxt == 'B') {
                 pos += 2;
                 digits : i64 = 0;
                 while pos < end_pos {
@@ -436,15 +513,47 @@ lex_range :: (start_pos: i64, end_pos: i64) {
                     digits += 1;
                 }
                 if digits == 0 { fail(24); }
-            } else {
+                push_tok(TOK_INT, val);
+                continue;
+            }
+            num_start := pos;
+            while pos < end_pos {
+                if g_src_buf[pos] == '_' { pos += 1; continue; }
+                if !is_digit(g_src_buf[pos]) { break; }
+                d := (g_src_buf[pos] - '0') as u64;
+                val = val * 10 + d;
+                pos += 1;
+            }
+            is_flt : bool = false;
+            if pos + 1 < end_pos and g_src_buf[pos] == '.' and is_digit(g_src_buf[pos + 1]) {
+                is_flt = true;
+                pos += 1;
                 while pos < end_pos {
                     if g_src_buf[pos] == '_' { pos += 1; continue; }
                     if !is_digit(g_src_buf[pos]) { break; }
-                    val = val * 10 + ((g_src_buf[pos] - '0') as u64);
                     pos += 1;
                 }
             }
-            push_tok(TOK_INT, val);
+            if pos < end_pos and (g_src_buf[pos] == 'e' or g_src_buf[pos] == 'E') {
+                is_flt = true;
+                pos += 1;
+                if pos < end_pos and (g_src_buf[pos] == '+' or g_src_buf[pos] == '-') {
+                    pos += 1;
+                }
+                edig : i64 = 0;
+                while pos < end_pos {
+                    if g_src_buf[pos] == '_' { pos += 1; continue; }
+                    if !is_digit(g_src_buf[pos]) { break; }
+                    edig += 1;
+                    pos += 1;
+                }
+                if edig == 0 { fail(24); }
+            }
+            if is_flt {
+                push_tok(TOK_FLOAT, __sx3_parse_dec_float_bits(*g_src_buf[num_start], pos - num_start, true, false));
+            } else {
+                push_tok(TOK_INT, val);
+            }
             continue;
         }
         // Identifier
@@ -481,7 +590,7 @@ lex_range :: (start_pos: i64, end_pos: i64) {
         if c == '<' and nxt == '=' { push_tok(TOK_LE, 0); pos += 2; continue; }
         if c == '>' and nxt == '=' { push_tok(TOK_GE, 0); pos += 2; continue; }
         if c == '.' and nxt == '*' { push_tok(TOK_DOTSTAR, 0); pos += 2; continue; }
-        if c == '.' and nxt == '{' { push_tok(TOK_DOTLB, 0); pos += 2; continue; }
+        if c == '.' and nxt == '{' { g_lex_bdepth += 1; push_tok(TOK_DOTLB, 0); pos += 2; continue; }
         if c == '.' and nxt == '[' { push_tok(TOK_DOTLS, 0); pos += 2; continue; }
         if c == '.' and nxt == '.' { push_tok(TOK_DOTDOT, 0); pos += 2; continue; }
         if c == '.' and nxt == '?' { push_tok(TOK_DOTQUEST, 0); pos += 2; continue; }
@@ -492,8 +601,8 @@ lex_range :: (start_pos: i64, end_pos: i64) {
         pos += 1;
         if c == '(' { push_tok(TOK_LP, 0); }
         else if c == ')' { push_tok(TOK_RP, 0); }
-        else if c == '{' { push_tok(TOK_LB, 0); }
-        else if c == '}' { push_tok(TOK_RB, 0); }
+        else if c == '{' { g_lex_bdepth += 1; push_tok(TOK_LB, 0); }
+        else if c == '}' { g_lex_bdepth -= 1; push_tok(TOK_RB, 0); }
         else if c == '[' { push_tok(TOK_LS, 0); }
         else if c == ']' { push_tok(TOK_RS, 0); }
         else if c == ';' { push_tok(TOK_SEMI, 0); }
@@ -624,6 +733,33 @@ skip_stmt :: () {
             skip_stmt();
         }
         return;
+    }
+    if is_kw(0, KW_PUSH) {
+        adv();
+        pdepth : i64 = 0;
+        while true {
+            ck := pk(0);
+            if ck == TOK_EOF { fail(45); }
+            if ck == TOK_LP { pdepth += 1; }
+            else if ck == TOK_RP { pdepth -= 1; }
+            else if ck == TOK_DOTLB and pdepth == 0 {
+                adv();
+                bd : i64 = 1;
+                while bd > 0 {
+                    bk := pk(0);
+                    if bk == TOK_EOF { fail(45); }
+                    if bk == TOK_LB or bk == TOK_DOTLB { bd += 1; }
+                    else if bk == TOK_RB { bd -= 1; }
+                    adv();
+                }
+                continue;
+            } else if ck == TOK_LB and pdepth == 0 {
+                skip_braces();
+                if pk(0) == TOK_LB { skip_braces(); }
+                return;
+            }
+            adv();
+        }
     }
     if is_kw(0, KW_WHILE) or is_kw(0, KW_FOR) or is_kw(0, KW_MATCH) {
         adv();
