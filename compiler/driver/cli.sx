@@ -52,6 +52,22 @@ driver_cli :: scope {
         wait_err;
     }
 
+    TestOutcome :: enum u8 {
+        passed = 0;
+        skipped = 1;
+        failed = 2;
+    }
+
+    TestRunResult :: struct {
+        status: ChildStatus;
+        outcome: ?TestOutcome = null;
+    }
+
+    private PipeFds :: struct {
+        readFd: i32;
+        writeFd: i32;
+    }
+
     NulRead :: enum {
         ok: string;
         eof;
@@ -522,7 +538,62 @@ driver_cli :: scope {
         return .signaled(sig as u8);
     }
 
-    private runSubprocessStatus :: (exe: string, argv: []string) -> ChildStatus {
+    private createPipe :: () -> ?PipeFds {
+        inline if @host.os == .linux {
+            fds : [2]i32 = .[ 0, 0 ];
+            pipe2Num : i64 = 59;
+            inline if @host.arch == .x86_64 { pipe2Num = 293; }
+            if linuxSyscall(pipe2Num, @reinterpret(usize, *fds[0]) as i64, 0, 0, 0, 0, 0) < 0 {
+                return null;
+            }
+            return PipeFds{ readFd = fds[0], writeFd = fds[1] };
+        } else {
+            fds : [2]c.Fd = ---;
+            if c.pipe(*fds) != 0 {
+                return null;
+            }
+            return PipeFds{ readFd = fds[0] as i32, writeFd = fds[1] as i32 };
+        }
+    }
+
+    private readPipeOutcome :: (fd: i32) -> List(u8) {
+        out := List(u8).withCapacity(16);
+        buf : [32]u8 = ---;
+        while out.len < 64 {
+            rn : i64 = 0;
+            inline if @host.os == .linux {
+                readNum : i64 = 63;
+                inline if @host.arch == .x86_64 { readNum = 0; }
+                rn = linuxSyscall(readNum, fd as i64, @reinterpret(usize, *buf[0]) as i64, 32, 0, 0, 0);
+                if rn == -4 { continue; }
+            } else {
+                rn = c.read(fd as c.Fd, *buf[0], 32) as i64;
+            }
+            if rn <= 0 { break; }
+            i : i64 = 0;
+            done := false;
+            while i < rn {
+                ch := buf[i];
+                out.append(ch);
+                if ch == '\n' {
+                    done = true;
+                    break;
+                }
+                i += 1;
+            }
+            if done { break; }
+        }
+        return out;
+    }
+
+    private parseTestOutcome :: (data: string) -> ?TestOutcome {
+        if slice.equal(data, sema_lower.TEST_OUTCOME_PASS) { return .passed; }
+        if slice.equal(data, sema_lower.TEST_OUTCOME_SKIP) { return .skipped; }
+        if slice.equal(data, sema_lower.TEST_OUTCOME_FAIL) { return .failed; }
+        return null;
+    }
+
+    private runSubprocessWithOutcome :: (exe: string, argv: []string, outcomeDstFd: ?i32) -> TestRunResult {
         zArgs := List([:0]u8).withCapacity(argv.len);
         cArgv := List(?[*:0]u8).withCapacity(argv.len + 1);
         defer {
@@ -545,6 +616,12 @@ driver_cli :: scope {
 
         exeZ := mem.cloneZ(context.allocator, exe);
         defer mem.free(context.allocator, exeZ);
+
+        pipeFds : ?PipeFds = null;
+        if outcomeDstFd != null {
+            p := createPipe() ?? return TestRunResult{ status = .spawn_err, outcome = null };
+            pipeFds = p;
+        }
 
         inline if @host.os == .linux {
             envEntries := List([:0]u8).withCapacity(16);
@@ -591,8 +668,21 @@ driver_cli :: scope {
             inline if @host.arch == .x86_64 { execNum = 59; }
 
             match forkProcess() {
-                case .failed: return .spawn_err;
+                case .failed: {
+                    if p := pipeFds {
+                        closeRawFd(p.readFd);
+                        closeRawFd(p.writeFd);
+                    }
+                    return TestRunResult{ status = .spawn_err, outcome = null };
+                }
                 case .child: {
+                    if dstFd := outcomeDstFd {
+                        if p := pipeFds {
+                            closeRawFd(p.readFd);
+                            if !dupToStdFd(p.writeFd, dstFd) { exitImmediate(127); }
+                            if p.writeFd != dstFd { closeRawFd(p.writeFd); }
+                        }
+                    }
                     _ = linuxSyscall(
                         execNum,
                         @reinterpret(usize, exeZ.ptr) as i64,
@@ -604,18 +694,55 @@ driver_cli :: scope {
                     );
                     exitImmediate(127);
                 }
-                case .parent: |pid| return waitChildStatus(pid);
+                case .parent: |pid| {
+                    outcome : ?TestOutcome = null;
+                    if p := pipeFds {
+                        closeRawFd(p.writeFd);
+                        raw := readPipeOutcome(p.readFd);
+                        closeRawFd(p.readFd);
+                        outcome = parseTestOutcome(raw.items);
+                        raw.deinit();
+                    }
+                    return TestRunResult{ status = waitChildStatus(pid), outcome = outcome };
+                }
             }
         } else {
             match forkProcess() {
-                case .failed: return .spawn_err;
+                case .failed: {
+                    if p := pipeFds {
+                        closeRawFd(p.readFd);
+                        closeRawFd(p.writeFd);
+                    }
+                    return TestRunResult{ status = .spawn_err, outcome = null };
+                }
                 case .child: {
+                    if dstFd := outcomeDstFd {
+                        if p := pipeFds {
+                            closeRawFd(p.readFd);
+                            if !dupToStdFd(p.writeFd, dstFd) { exitImmediate(127); }
+                            if p.writeFd != dstFd { closeRawFd(p.writeFd); }
+                        }
+                    }
                     _ = c.execvp(exeZ, cArgv.items.ptr);
                     exitImmediate(127);
                 }
-                case .parent: |pid| return waitChildStatus(pid);
+                case .parent: |pid| {
+                    outcome : ?TestOutcome = null;
+                    if p := pipeFds {
+                        closeRawFd(p.writeFd);
+                        raw := readPipeOutcome(p.readFd);
+                        closeRawFd(p.readFd);
+                        outcome = parseTestOutcome(raw.items);
+                        raw.deinit();
+                    }
+                    return TestRunResult{ status = waitChildStatus(pid), outcome = outcome };
+                }
             }
         }
+    }
+
+    private runSubprocessStatus :: (exe: string, argv: []string) -> ChildStatus {
+        return runSubprocessWithOutcome(exe, argv, null).status;
     }
 
     private parseArch :: (name: string) -> ?Arch {
@@ -1270,24 +1397,30 @@ driver_cli :: scope {
                 bytes.deinit();
 
                 runArgv : [1]string = .[ tmpBin ];
-                st := runSubprocessStatus(tmpBin, runArgv[0..1]);
+                runRes := runSubprocessWithOutcome(tmpBin, runArgv[0..1], sema_lower.TEST_OUTCOME_FD);
                 removeFile(tmpBin);
                 mem.free(context.allocator, tmpBin);
 
                 outLine := List(u8).withCapacity(96);
-                match st {
+                match runRes.status {
                     case .exited: |code| {
-                        if code == 0 {
-                            passed += 1;
-                            ir_types.appendStr(*outLine, "PASS  ");
-                            ir_types.appendStr(*outLine, t.displayName);
-                            outLine.append('\n');
-                        } else if code == 2 {
-                            skipped += 1;
-                            ir_types.appendStr(*outLine, "SKIP  ");
-                            ir_types.appendStr(*outLine, t.displayName);
-                            outLine.append('\n');
-                        } else {
+                        reported := false;
+                        if oc := runRes.outcome {
+                            if oc == .passed and code == 0 {
+                                passed += 1;
+                                ir_types.appendStr(*outLine, "PASS  ");
+                                ir_types.appendStr(*outLine, t.displayName);
+                                outLine.append('\n');
+                                reported = true;
+                            } else if oc == .skipped and code == 0 {
+                                skipped += 1;
+                                ir_types.appendStr(*outLine, "SKIP  ");
+                                ir_types.appendStr(*outLine, t.displayName);
+                                outLine.append('\n');
+                                reported = true;
+                            }
+                        }
+                        if !reported {
                             failed += 1;
                             ir_types.appendStr(*outLine, "FAIL  ");
                             ir_types.appendStr(*outLine, t.displayName);
