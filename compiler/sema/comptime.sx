@@ -955,7 +955,32 @@ sema_ct :: scope {
         return v;
     }
 
-    evalCastComptime :: (ctx: *sema_ctx.SemaCtx, cv: sema_ctx.ComptimeVal, dstTy: u32) -> sema_ctx.ComptimeVal {
+    floatFitsInt :: (tt: *ir_types.TypeTable, fv: f64, dstTy: u32) -> bool {
+        if fv != fv { return false; }
+        bits := tt.intBitWidth(dstTy);
+        signed := tt.isSigned(dstTy);
+        if signed {
+            if bits >= 64 {
+                return fv >= -9223372036854775808.0 and fv < 9223372036854775808.0;
+            }
+            lim := ((1 as i64) << ((bits - 1) as u64)) as f64;
+            return fv >= -lim and fv < lim;
+        }
+        if fv < 0.0 { return false; }
+        if bits >= 64 { return fv < 18446744073709551616.0; }
+        lim := ((1 as u64) << (bits as u64)) as f64;
+        return fv < lim;
+    }
+
+    floatFitsF32 :: (fv: f64) -> bool {
+        if fv != fv { return true; }
+        if fv > 3.4028234663852886e38 or fv < -3.4028234663852886e38 {
+            return fv == (1.0 / 0.0) or fv == (-1.0 / 0.0);
+        }
+        return true;
+    }
+
+    evalCastComptime :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, cv: sema_ctx.ComptimeVal, dstTy: u32) -> sema_ctx.ComptimeVal {
         tt := *ctx.irMod.types;
         if tt.isInt(dstTy) {
             match cv {
@@ -964,8 +989,20 @@ sema_ct :: scope {
                     if dstTy == ir_types.TYPE_U64 { return .uint_v(uv); }
                     return .int_v(castIntWidth(tt, @reinterpret(i64, uv), dstTy));
                 }
-                case .f32_v: |fv| return .int_v(castIntWidth(tt, fv as i64, dstTy));
-                case .float_v: |fv| return .int_v(castIntWidth(tt, fv as i64, dstTy));
+                case .f32_v: |fv| {
+                    if !floatFitsInt(tt, fv as f64, dstTy) {
+                        ctx.setErrAt(modId, nid, concat("float constant is out of range for ", tt.formatTypeName(dstTy)));
+                        return .none;
+                    }
+                    return .int_v(castIntWidth(tt, fv as i64, dstTy));
+                }
+                case .float_v: |fv| {
+                    if !floatFitsInt(tt, fv, dstTy) {
+                        ctx.setErrAt(modId, nid, concat("float constant is out of range for ", tt.formatTypeName(dstTy)));
+                        return .none;
+                    }
+                    return .int_v(castIntWidth(tt, fv as i64, dstTy));
+                }
                 case .bool_v: |bv| return .int_v(if bv then 1 else 0);
                 case .enum_v: |ev| return .int_v(castIntWidth(tt, ev.tag, dstTy));
                 else: return .none;
@@ -1055,7 +1092,14 @@ sema_ct :: scope {
                             case .int_v: |iv| { out = .f32_v(iv as f32); }
                             case .uint_v: |uv| { out = .f32_v(uv as f32); }
                             case .f32_v: |fv| { out = .f32_v(fv); }
-                            case .float_v: |fv| { out = .f32_v(fv as f32); }
+                            case .float_v: |fv| {
+                                if !floatFitsF32(fv) {
+                                    ctx.setErrAt(fd.modId, fd.nodeId, "float constant overflows 'f32'");
+                                    out = .none;
+                                } else {
+                                    out = .f32_v(fv as f32);
+                                }
+                            }
                             else: {}
                         }
                     }
@@ -1115,7 +1159,8 @@ sema_ct :: scope {
                 ce := tree.castExprs.items[idx as i64];
                 dstTy := sema_types.resolveConcreteType(ctx, modId, scopeId, ce.type_expr, subst) ?? return .none;
                 inner := evalConst(ctx, modId, scopeId, ce.operand, subst);
-                return evalCastComptime(ctx, inner, dstTy);
+                if ctx.hasErr() { return .none; }
+                return evalCastComptime(ctx, modId, nid, inner, dstTy);
             }
             case .identifier: |idx| {
                 nm := tree.identifiers.items[idx as i64].name;
@@ -1152,6 +1197,16 @@ sema_ct :: scope {
             }
             case .field_access: |idx| {
                 fa := tree.fieldAccesses.items[idx as i64];
+                match tree.nodes.items[fa.object as i64].data {
+                    case .identifier: |idIdx| {
+                        if slice.equal(tree.identifiers.items[idIdx as i64].name, "@comptime") {
+                            if slice.equal(fa.field, "active") { return .bool_v(false); }
+                            ctx.setErrAt(modId, nid, concat("namespace '@comptime' has no member '", concat(fa.field, "'")));
+                            return .none;
+                        }
+                    }
+                    else: {}
+                }
                 hv := imports.evalHostExpr(tree, nid, ctx.graph.target);
                 match hv {
                     case .err: |m| {
@@ -1179,8 +1234,12 @@ sema_ct :: scope {
                 if objTy := sema_types.resolveConcreteType(ctx, modId, scopeId, fa.object, subst) {
                     if ctx.irMod.types.kindOf(objTy) == .enum_ty {
                         if vi := sema_types.findEnumVariant(*ctx.irMod.types, objTy, fa.field) {
-                            tv := ctx.irMod.types.types.items[objTy as i64].variants.items[vi as i64].tagValue;
-                            return .enum_v(sema_ctx.EnumConst{ ty = objTy, tag = tv });
+                            vr := ctx.irMod.types.types.items[objTy as i64].variants.items[vi as i64];
+                            if vr.payload != ir_types.TYPE_VOID {
+                                ctx.setErrAt(modId, nid, concat("'", concat(fa.field, "' carries a payload and cannot be named bare")));
+                                return .none;
+                            }
+                            return .enum_v(sema_ctx.EnumConst{ ty = objTy, tag = vr.tagValue });
                         }
                     }
                 }
@@ -1310,8 +1369,20 @@ sema_ct :: scope {
                                     case .add: return .int_v(li + ri);
                                     case .sub: return .int_v(li - ri);
                                     case .mul: return .int_v(li * ri);
-                                    case .div: { if ri == 0 { return .none; } return .int_v(li / ri); }
-                                    case .mod: { if ri == 0 { return .none; } return .int_v(li % ri); }
+                                    case .div: {
+                                        if ri == 0 {
+                                            ctx.setErrAt(modId, nid, "integer constant divides by zero");
+                                            return .none;
+                                        }
+                                        return .int_v(li / ri);
+                                    }
+                                    case .mod: {
+                                        if ri == 0 {
+                                            ctx.setErrAt(modId, nid, "integer constant divides by zero");
+                                            return .none;
+                                        }
+                                        return .int_v(li % ri);
+                                    }
                                     case .bit_and: return .int_v(li & ri);
                                     case .bit_or: return .int_v(li | ri);
                                     case .bit_xor: return .int_v(li ^ ri);
@@ -1339,8 +1410,20 @@ sema_ct :: scope {
                                 case .add: return .uint_v(lu + ru);
                                 case .sub: return .uint_v(lu - ru);
                                 case .mul: return .uint_v(lu * ru);
-                                case .div: { if ru == 0 { return .none; } return .uint_v(lu / ru); }
-                                case .mod: { if ru == 0 { return .none; } return .uint_v(lu % ru); }
+                                case .div: {
+                                    if ru == 0 {
+                                        ctx.setErrAt(modId, nid, "integer constant divides by zero");
+                                        return .none;
+                                    }
+                                    return .uint_v(lu / ru);
+                                }
+                                case .mod: {
+                                    if ru == 0 {
+                                        ctx.setErrAt(modId, nid, "integer constant divides by zero");
+                                        return .none;
+                                    }
+                                    return .uint_v(lu % ru);
+                                }
                                 case .bit_and: return .uint_v(lu & ru);
                                 case .bit_or: return .uint_v(lu | ru);
                                 case .bit_xor: return .uint_v(lu ^ ru);
@@ -1350,6 +1433,68 @@ sema_ct :: scope {
                                 case .lte: return .bool_v(lu <= ru);
                                 case .gt: return .bool_v(lu > ru);
                                 case .gte: return .bool_v(lu >= ru);
+                                else: return .none;
+                            }
+                        }
+                        return .none;
+                    }
+                    case .float_v: |lf| {
+                        match rv {
+                            case .f32_v: |rf32| {
+                                lf32 := lf as f32;
+                                match bo.op {
+                                    case .add: return .f32_v(lf32 + rf32);
+                                    case .sub: return .f32_v(lf32 - rf32);
+                                    case .mul: return .f32_v(lf32 * rf32);
+                                    case .div: return .f32_v(lf32 / rf32);
+                                    case .lt: return .bool_v(lf32 < rf32);
+                                    case .lte: return .bool_v(lf32 <= rf32);
+                                    case .gt: return .bool_v(lf32 > rf32);
+                                    case .gte: return .bool_v(lf32 >= rf32);
+                                    else: return .none;
+                                }
+                            }
+                            else: {}
+                        }
+                        rfOpt : ?f64 = null;
+                        match rv {
+                            case .float_v: |f| { rfOpt = f; }
+                            case .int_v: |iv| { rfOpt = iv as f64; }
+                            else: {}
+                        }
+                        if rf := rfOpt {
+                            match bo.op {
+                                case .add: return .float_v(lf + rf);
+                                case .sub: return .float_v(lf - rf);
+                                case .mul: return .float_v(lf * rf);
+                                case .div: return .float_v(lf / rf);
+                                case .lt: return .bool_v(lf < rf);
+                                case .lte: return .bool_v(lf <= rf);
+                                case .gt: return .bool_v(lf > rf);
+                                case .gte: return .bool_v(lf >= rf);
+                                else: return .none;
+                            }
+                        }
+                        return .none;
+                    }
+                    case .f32_v: |lf32| {
+                        rf32Opt : ?f32 = null;
+                        match rv {
+                            case .f32_v: |f| { rf32Opt = f; }
+                            case .float_v: |f| { rf32Opt = f as f32; }
+                            case .int_v: |iv| { rf32Opt = iv as f32; }
+                            else: {}
+                        }
+                        if rf32 := rf32Opt {
+                            match bo.op {
+                                case .add: return .f32_v(lf32 + rf32);
+                                case .sub: return .f32_v(lf32 - rf32);
+                                case .mul: return .f32_v(lf32 * rf32);
+                                case .div: return .f32_v(lf32 / rf32);
+                                case .lt: return .bool_v(lf32 < rf32);
+                                case .lte: return .bool_v(lf32 <= rf32);
+                                case .gt: return .bool_v(lf32 > rf32);
+                                case .gte: return .bool_v(lf32 >= rf32);
                                 else: return .none;
                             }
                         }
