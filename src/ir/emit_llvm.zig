@@ -34,6 +34,7 @@ const ir_module = @import("module.zig");
 const Module = ir_module.Module;
 const compiler_hooks = @import("compiler_hooks.zig");
 const Value = @import("comptime_value.zig").Value;
+const comptime_escape = @import("comptime_escape.zig");
 const comptime_vm = @import("comptime_vm.zig");
 const reachability = @import("reachability.zig");
 
@@ -343,7 +344,7 @@ pub const LLVMEmitter = struct {
     pending_comptime_inits: std.ArrayList(PendingComptimeInit),
     // The anonymous image globals minted for escaped comptime temporaries, by
     // the image object each one materializes.
-    image_globals: std.AutoHashMap(usize, c.LLVMValueRef),
+    image_globals: comptime_escape.ObjectTable(c.LLVMValueRef),
 
     // Whether the current function being emitted is "main" (needs i32 return for JIT)
     current_func_is_main: bool = false,
@@ -559,7 +560,7 @@ pub const LLVMEmitter = struct {
             .term_block_map = std.AutoHashMap(u64, c.LLVMBasicBlockRef).init(alloc),
             .pending_phis = std.ArrayList(PendingPhi).empty,
             .pending_comptime_inits = std.ArrayList(PendingComptimeInit).empty,
-            .image_globals = std.AutoHashMap(usize, c.LLVMValueRef).init(alloc),
+            .image_globals = comptime_escape.ObjectTable(c.LLVMValueRef).init(alloc),
             .cached_i1 = c.LLVMInt1TypeInContext(ctx),
             .cached_i8 = c.LLVMInt8TypeInContext(ctx),
             .cached_i16 = c.LLVMInt16TypeInContext(ctx),
@@ -760,16 +761,12 @@ pub const LLVMEmitter = struct {
         self.main_file = main_file;
     }
 
-    /// Source text for `file` via the diagnostics' file→source map (the
-    /// same map `@caller` uses). Empty when unavailable —
-    /// line:col then degrades to 1:1 rather than crash.
+    fn sourceContext(self: *const LLVMEmitter) comptime_escape.SourceContext {
+        return .{ .import_sources = self.import_sources, .main_file = self.main_file };
+    }
+
     pub fn sourceForFile(self: *LLVMEmitter, file: []const u8) []const u8 {
-        const is = self.import_sources orelse return "";
-        if (is.get(file)) |s| return s;
-        if (self.main_file.len > 0) {
-            if (is.get(self.main_file)) |s| return s;
-        }
-        return "";
+        return self.sourceContext().sourceForFile(file);
     }
 
     /// Line starts of the function being emitted. With no source map every
@@ -1276,108 +1273,16 @@ pub const LLVMEmitter = struct {
         }
     }
 
-    /// The error-set channel of a (possibly failable) type: the set itself for
-    /// a pure `-> !` result, or `.failable.err` for `-> (T..., !)`. null if
-    /// the type carries no error channel. Mirror of lower.errorChannelOf.
-    fn comptimeErrChannel(self: *LLVMEmitter, ty: TypeId) ?TypeId {
-        if (ty.isBuiltin()) return null;
-        switch (self.ir_mod.types.get(ty)) {
-            .@"error" => return ty,
-            .failable => |f| return f.err,
-            else => return null,
-        }
-    }
-
-    /// Inspect a failable `@run` result. On a non-zero error tag, print the
-    /// comptime-error diagnostic + return trace, flag compilation failed, and
-    /// return null. On success, return the value part (error channel stripped):
-    /// `void_val` for a pure failable, the lone value for `(T, !)`, the
-    /// value-tuple for multi-value.
     pub fn checkComptimeFailable(self: *LLVMEmitter, evaluation: *const comptime_vm.Evaluation, result: Value, fail_ty: TypeId, label: []const u8) ?Value {
-        const channel = self.comptimeErrChannel(fail_ty) orelse return result;
-        var tag: u32 = 0;
-        var success: Value = .void_val;
-        if (channel == fail_ty) {
-            // pure failable — the result IS the error channel
-            tag = escapedMember(result);
-        } else {
-            // value-carrying — the result is the `{values..., tag}` aggregate
-            const fields = switch (result) {
-                .aggregate => |f| f,
-                else => return result,
-            };
-            if (fields.len == 0) return result;
-            tag = escapedMember(fields[fields.len - 1]);
-            success = if (fields.len == 2) fields[0] else .{ .aggregate = fields[0 .. fields.len - 1] };
+        if (comptime_escape.checkComptimeFailable(self.ir_mod, self.sourceContext(), evaluation, result, fail_ty, label)) |val| {
+            return val;
         }
-        if (tag == 0) {
-            return success;
-        }
-        self.reportComptimeEscape(evaluation, label, tag);
         self.comptime_failed = true;
         return null;
     }
 
-    /// The member word of an escaped error channel: the word itself, or the
-    /// head of a payload-carrying channel's `{ member, payload }`.
-    fn escapedMember(channel: Value) u32 {
-        return switch (channel) {
-            .int => |v| @truncate(@as(u64, @bitCast(v))),
-            .aggregate => |parts| escapedMember(parts[0]),
-            else => 0,
-        };
-    }
-
-    /// Print the locked comptime-escape diagnostic: the raised tag name, the
-    /// resolved return trace from the evaluation's ring, and a help line.
-    fn reportComptimeEscape(self: *LLVMEmitter, evaluation: *const comptime_vm.Evaluation, label: []const u8, tag: u32) void {
-        const tname = self.ir_mod.types.tags.getName(tag);
-        std.debug.print("error: comptime `@run` ({s}) raised an unhandled error: {s}\n", .{ label, tname });
-        const n = evaluation.traceLen();
-        if (n > 0) {
-            std.debug.print("error return trace (most recent call last):\n", .{});
-            if (evaluation.traceTruncated()) {
-                std.debug.print("  ... older frames omitted (buffer full)\n", .{});
-            }
-            var i: u32 = 0;
-            while (i < n) : (i += 1) {
-                const packed_frame = evaluation.traceFrameAt(i) orelse continue;
-                const fid: u32 = @intCast(packed_frame >> 32);
-                const offset: u32 = @truncate(packed_frame);
-                if (fid >= self.ir_mod.functions.items.len) continue;
-                const func = self.ir_mod.getFunction(FuncId.fromIndex(fid));
-                const fname = self.ir_mod.types.getString(func.name);
-                const file_full = func.source_file orelse "";
-                const file = std.fs.path.basename(file_full);
-                var line: usize = 1;
-                var col: usize = 1;
-                if (self.import_sources) |sm| {
-                    if (sm.get(file_full)) |src| {
-                        const loc = errors.SourceLoc.compute(src, offset);
-                        line = loc.line;
-                        col = loc.col;
-                    }
-                }
-                std.debug.print("  {s} at {s}:{d}:{d}\n", .{ fname, file, line, col });
-            }
-        }
-        std.debug.print("help: handle it at the `@run` site — `@run <expr> catch |e| {{ ... }}`\n", .{});
-    }
-
-    /// Report a bailed evaluation: located at its fault when it has one, a
-    /// bare line otherwise.
     pub fn reportComptimeFailure(self: *LLVMEmitter, evaluation: *const comptime_vm.Evaluation, comptime fmt: []const u8, args: anytype) void {
-        const fault = evaluation.vm.fault_loc orelse {
-            std.debug.print("error: " ++ fmt ++ "\n", args);
-            return;
-        };
-        const file = fault.source_file orelse self.main_file;
-        var diagnostics = errors.DiagnosticList.init(self.alloc, self.sourceForFile(file), file);
-        defer diagnostics.deinit();
-        const message = std.fmt.allocPrint(self.alloc, fmt, args) catch unreachable;
-        defer self.alloc.free(message);
-        diagnostics.add(.err, message, .{ .start = fault.span.start, .end = fault.span.end });
-        diagnostics.renderStderr();
+        comptime_escape.reportComptimeFailure(self.alloc, self.sourceContext(), evaluation, fmt, args);
     }
 
     /// Run comptime side-effect functions (e.g., `@run main();` at top level).
@@ -1404,8 +1309,7 @@ pub const LLVMEmitter = struct {
                 self.comptime_failed = true;
                 continue;
             };
-            // A bare failable `@run f();` whose error escapes → diagnostic + halt.
-            if (self.comptimeErrChannel(func.ret) != null) {
+            if (comptime_escape.comptimeErrChannel(&self.ir_mod.types, func.ret) != null) {
                 _ = self.checkComptimeFailable(evaluation, result, func.ret, "top-level statement");
             }
         }
@@ -1544,7 +1448,7 @@ pub const LLVMEmitter = struct {
         // the failable tuple; an escaping error is reported, the success part
         // is the value.
         const cf_ret = self.ir_mod.getFunction(func_id).ret;
-        if (self.comptimeErrChannel(cf_ret) == null) return result;
+        if (comptime_escape.comptimeErrChannel(&self.ir_mod.types, cf_ret) == null) return result;
         return self.checkComptimeFailable(evaluation, result, cf_ret, gname);
     }
 
@@ -1637,38 +1541,33 @@ pub const LLVMEmitter = struct {
         }
     }
 
-    /// The anonymous image global backing an escaped comptime temporary, minted
-    /// once per object: two handles that shared the VM object get this same
-    /// global, so the borrow they had at compile time survives the escape. The
-    /// storage is WRITABLE — an escaped temporary is literal-class static data
-    /// that belongs to no allocator, not a constant. The global is created
-    /// before its initializer is serialized, so a referent that points back at
-    /// itself resolves to the symbol already in hand.
-    fn imageObjectGlobal(self: *LLVMEmitter, obj: *const Value.ImageObject, global_name: []const u8) c.LLVMValueRef {
-        const key = @intFromPtr(obj);
-        if (self.image_globals.get(key)) |g| return g;
-        const llvm_ty = self.toLLVMType(obj.ty);
-        var name_buf: [64]u8 = undefined;
-        const name = std.fmt.bufPrintZ(&name_buf, "__sx_ct_obj.{d}", .{self.image_globals.count()}) catch "__sx_ct_obj";
-        const llvm_global = c.LLVMAddGlobal(self.llvm_module, llvm_ty, name.ptr);
+    const ImageObjectCtx = struct {
+        emitter: *LLVMEmitter,
+        global_name: []const u8,
+    };
+
+    fn createImageObjectPlaceholder(ctx: ImageObjectCtx, name: [:0]const u8, ty: TypeId) anyerror!c.LLVMValueRef {
+        const llvm_ty = ctx.emitter.toLLVMType(ty);
+        const llvm_global = c.LLVMAddGlobal(ctx.emitter.llvm_module, llvm_ty, name.ptr);
         c.LLVMSetLinkage(llvm_global, c.LLVMInternalLinkage);
-        self.image_globals.put(key, llvm_global) catch {};
-        const value = self.valueToLLVMConst(obj.value, obj.ty, global_name);
-        const initialized = self.initializeGlobal(llvm_global, value, obj.ty);
-        self.image_globals.put(key, initialized) catch {};
-        return initialized;
+        return llvm_global;
     }
 
-    /// Read `len` bytes from `addr` in the current process. Used to lift
-    /// comptime-evaluated heap data into a static binary constant — the
-    /// interp ran in this process, so any libc-malloc'd buffer it
-    /// produced is still mapped and readable. Returns `null` on a
-    /// null/zero address (callers handle empty-slice as a special case
-    /// before calling this).
-    fn readHostBytes(addr: usize, len: usize) ?[]const u8 {
-        if (addr == 0) return null;
-        const ptr: [*]const u8 = @ptrFromInt(addr);
-        return ptr[0..len];
+    fn initImageObjectGlobal(ctx: ImageObjectCtx, placeholder: c.LLVMValueRef, obj: *const Value.ImageObject) anyerror!c.LLVMValueRef {
+        const value = ctx.emitter.valueToLLVMConst(obj.value, obj.ty, ctx.global_name);
+        return ctx.emitter.initializeGlobal(placeholder, value, obj.ty);
+    }
+
+    /// Escaped comptime temporaries live in writable internal globals so
+    /// shared handles keep borrow identity across compile-time escape.
+    fn imageObjectGlobal(self: *LLVMEmitter, obj: *const Value.ImageObject, global_name: []const u8) c.LLVMValueRef {
+        return self.image_globals.getOrIntern(
+            self.alloc,
+            obj,
+            ImageObjectCtx{ .emitter = self, .global_name = global_name },
+            createImageObjectPlaceholder,
+            initImageObjectGlobal,
+        ) catch unreachable;
     }
 
     /// Record that a global initializer could not be serialized to a valid
@@ -1787,61 +1686,30 @@ pub const LLVMEmitter = struct {
     ) c.LLVMValueRef {
         const llvm_ty = self.toLLVMType(ty);
 
-        // Fat-pointer types: extract len, then read bytes from the data
-        // field's address (whatever flavour the interp produced for it).
-        const is_fat_pointer = switch (self.ir_mod.types.get(ty)) {
-            .slice => true,
-            else => false,
-        };
-        if (is_fat_pointer and fields.len == 2) {
-            const data = fields[0];
-            const len_i = fields[1].asInt() orelse {
-                std.debug.print(
-                    "error: comptime init of '{s}' produced a fat-pointer aggregate whose len field is not an integer\n",
-                    .{global_name},
-                );
-                return self.failGlobalInit(llvm_ty);
-            };
-            const len: usize = @intCast(len_i);
-            const len_ty = self.ir_mod.types.lenTypeOf(ty);
-
-            if (data == .image_ref) {
-                var flds = [_]c.LLVMValueRef{
-                    self.imageRefConst(data.image_ref, global_name, self.cached_ptr),
-                    c.LLVMConstInt(self.toLLVMType(len_ty), len, 0),
+        if (comptime_escape.sliceFatPointerType(&self.ir_mod.types, ty)) |slice_ty| {
+            if (fields.len == 2) {
+                const lifted = comptime_escape.liftSliceAggregate(fields, global_name) orelse return self.failGlobalInit(llvm_ty);
+                const len_ty = self.ir_mod.types.lenTypeOf(slice_ty);
+                return switch (lifted) {
+                    .image_ref => |ir| blk: {
+                        var flds = [_]c.LLVMValueRef{
+                            self.imageRefConst(ir.ref, global_name, self.cached_ptr),
+                            c.LLVMConstInt(self.toLLVMType(len_ty), ir.len, 0),
+                        };
+                        break :blk c.LLVMConstStructInContext(self.context, &flds, 2, 0);
+                    },
+                    .bytes => |bytes| blk: {
+                        if (len_ty != .i64) {
+                            var flds = [_]c.LLVMValueRef{
+                                self.emitConstBytesGlobal(bytes),
+                                c.LLVMConstInt(self.toLLVMType(len_ty), bytes.len, 0),
+                            };
+                            break :blk c.LLVMConstStructInContext(self.context, &flds, 2, 0);
+                        }
+                        break :blk self.emitConstStringGlobal(bytes);
+                    },
                 };
-                return c.LLVMConstStructInContext(self.context, &flds, 2, 0);
             }
-
-            const bytes_opt: ?[]const u8 = switch (data) {
-                .byte_ptr => |addr| readHostBytes(addr, len),
-                .int => |v| blk: {
-                    if (v == 0 and len == 0) break :blk &.{}; // empty slice
-                    if (v == 0) break :blk null;
-                    break :blk readHostBytes(@as(usize, @bitCast(v)), len);
-                },
-                .string => |s| if (len <= s.len) s[0..len] else null,
-                else => null,
-            };
-
-            const bytes = bytes_opt orelse {
-                std.debug.print(
-                    "error: comptime init of '{s}' produced a fat-pointer aggregate whose data field ({s}) cannot be resolved to {} bytes — needs Phase 1.4a heap-walk for this shape\n",
-                    .{ global_name, @tagName(data), len },
-                );
-                return self.failGlobalInit(llvm_ty);
-            };
-
-            // A narrow `Len` makes the header `{ptr, Len}`, not the shared
-            // `{ptr, i64}` string layout.
-            if (len_ty != .i64) {
-                var flds = [_]c.LLVMValueRef{
-                    self.emitConstBytesGlobal(bytes),
-                    c.LLVMConstInt(self.toLLVMType(len_ty), bytes.len, 0),
-                };
-                return c.LLVMConstStructInContext(self.context, &flds, 2, 0);
-            }
-            return self.emitConstStringGlobal(bytes);
         }
 
         // Generic struct: walk IR fields by their declared TypeIds.

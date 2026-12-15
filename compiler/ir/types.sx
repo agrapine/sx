@@ -1,0 +1,1091 @@
+// SXIR v1 type table, string pool, error tag registry, and ABI layout computation.
+
+ir_types :: scope {
+    @import "modules/std.sx";
+    @import "modules/std/slice.sx";
+    @import "modules/std/strconv.sx";
+    @import "compiler/backend/native/sxir.sx";
+
+    private WIRE_SLOT_RESERVED : u32 : 0;
+    TYPE_BOOL       : u32 : 1;
+    TYPE_I8         : u32 : 2;
+    TYPE_I16        : u32 : 3;
+    TYPE_I32        : u32 : 4;
+    TYPE_I64        : u32 : 5;
+    TYPE_U8         : u32 : 6;
+    TYPE_U16        : u32 : 7;
+    TYPE_U32        : u32 : 8;
+    TYPE_U64        : u32 : 9;
+    TYPE_F32        : u32 : 10;
+    TYPE_F64        : u32 : 11;
+    TYPE_STRING     : u32 : 12;
+    TYPE_ANY        : u32 : 13;
+    TYPE_NORETURN   : u32 : 14;
+    TYPE_ISIZE      : u32 : 15;
+    TYPE_USIZE      : u32 : 16;
+    TYPE_VOID       : u32 : 17;
+    TYPE_STRING_Z   : u32 : 18;
+    TYPE_TYPE_VALUE : u32 : 19;
+    FIRST_USER_TYPE : u32 : 100;
+
+    fnv1a :: (s: string) -> u64 {
+        h : u64 = 14695981039346656037;
+        i : i64 = 0;
+        while i < s.len {
+            h = (h ^ (s[i] as u64)) * 1099511628211;
+            i += 1;
+        }
+        return h;
+    }
+
+    StrMapSlot :: struct {
+        occupied: bool = false;
+        hash: u64 = 0;
+        key: string = "";
+        val: u32 = 0;
+    }
+
+    StrMap :: struct {
+        slots: List(StrMapSlot) = .{};
+        len: i64 = 0;
+
+        grow :: (self: *StrMap, newCap: i64) {
+            next := List(StrMapSlot).withCapacity(newCap);
+            i : i64 = 0;
+            while i < newCap {
+                next.append(StrMapSlot{});
+                i += 1;
+            }
+            mask := (newCap - 1) as u64;
+            i = 0;
+            while i < self.slots.len {
+                sl := self.slots.items[i];
+                if sl.occupied {
+                    idx := (sl.hash & mask) as i64;
+                    while next.items[idx].occupied {
+                        idx = (idx + 1) & (newCap - 1);
+                    }
+                    next.items[idx] = sl;
+                }
+                i += 1;
+            }
+            self.slots.deinit();
+            self.slots = next;
+        }
+
+        get :: (self: *StrMap, key: string) -> ?u32 {
+            if self.slots.len == 0 { return null; }
+            h := fnv1a(key);
+            mask := (self.slots.len - 1) as u64;
+            idx := (h & mask) as i64;
+            while true {
+                sl := self.slots.items[idx];
+                if !sl.occupied { return null; }
+                if sl.hash == h and slice.equal(sl.key, key) {
+                    return sl.val;
+                }
+                idx = (idx + 1) & (self.slots.len - 1);
+            }
+            return null;
+        }
+
+        put :: (self: *StrMap, key: string, val: u32) {
+            if self.slots.len == 0 {
+                self.grow(16);
+            } else if (self.len + 1) * 10 >= self.slots.len * 7 {
+                self.grow(self.slots.len * 2);
+            }
+            h := fnv1a(key);
+            mask := (self.slots.len - 1) as u64;
+            idx := (h & mask) as i64;
+            while true {
+                if !self.slots.items[idx].occupied {
+                    self.slots.items[idx] = StrMapSlot{ occupied = true, hash = h, key = key, val = val };
+                    self.len += 1;
+                    return;
+                }
+                if self.slots.items[idx].hash == h and slice.equal(self.slots.items[idx].key, key) {
+                    self.slots.items[idx].val = val;
+                    return;
+                }
+                idx = (idx + 1) & (self.slots.len - 1);
+            }
+        }
+    }
+
+    StringPool :: struct {
+        strings: List(string) = .{};
+        map: StrMap = .{};
+
+        init :: () -> StringPool {
+            p : StringPool = .{};
+            p.strings.append("");
+            return p;
+        }
+
+        intern :: (self: *StringPool, s: string) -> u32 {
+            if s.len == 0 { return 0; }
+            if existing := self.map.get(s) {
+                return existing;
+            }
+            owned := mem.clone(context.allocator, s);
+            id := self.strings.len as u32;
+            self.strings.append(owned);
+            self.map.put(owned, id);
+            return id;
+        }
+
+        get :: (self: *StringPool, id: u32) -> string {
+            idx := id as i64;
+            if idx < 0 or idx >= self.strings.len {
+                @panic("StringPool.get: string id out of range");
+            }
+            return self.strings.items[idx];
+        }
+    }
+
+    ErrorOwner :: struct {
+        name: u32 = 0;
+        ownerTy: u32 = TYPE_VOID;
+    }
+
+    ErrorTag :: struct {
+        owner: u32 = 0;
+        name: string = "";
+        payloadTy: u32 = TYPE_VOID;
+    }
+
+    TypeMeta :: struct {
+        nominalId: u32 = 0;
+        callConv: sxir.CallConv = .default_cc;
+        isCVariadic: bool = false;
+        sentinel: ?i64 = null;
+        layoutTy: ?u32 = null;
+        errorTags: List(u32) = .{};
+        hasElseMember: bool = false;
+        elseMemberName: u32 = 0;
+    }
+
+    alignUp :: (v: u32, a: u32) -> u32 {
+        if a <= 1 { return v; }
+        return (v + a - 1) & ~(a - 1);
+    }
+
+    intAbiBytes :: (w: u8) -> u32 {
+        if w <= 8 { return 1; }
+        if w <= 16 { return 2; }
+        if w <= 32 { return 4; }
+        return 8;
+    }
+
+    appendStr :: (buf: *List(u8), s: string) {
+        i : i64 = 0;
+        while i < s.len {
+            buf.append(s[i]);
+            i += 1;
+        }
+    }
+
+    appendU32 :: (buf: *List(u8), v: u32) {
+        tmp : [16]u8 = ---;
+        if s := strconv.formatInt(tmp[0..16], v as u64, 10) {
+            appendStr(buf, s);
+        }
+    }
+
+    appendI64 :: (buf: *List(u8), v: i64) {
+        tmp : [32]u8 = ---;
+        if s := strconv.formatInt(tmp[0..32], v, 10) {
+            appendStr(buf, s);
+        }
+    }
+
+    TypeTable :: struct {
+        pointerSize: u8 = 8;
+        strings: StringPool = .{};
+        types: List(sxir.TypeRec) = .{};
+        meta: List(TypeMeta) = .{};
+        internMap: StrMap = .{};
+        errorOwners: List(ErrorOwner) = .{};
+        errorTags: List(ErrorTag) = .{};
+        errorTagMap: StrMap = .{};
+        nextNominalId: u32 = 1;
+
+        init :: (pointerSize: u8) -> TypeTable {
+            tt : TypeTable = .{
+                pointerSize = pointerSize,
+                strings = StringPool.init(),
+            };
+            ps := pointerSize as u32;
+
+            // SXIR v1 reserves type slots 0..19 for builtins and 20..99 as padding.
+            tt.pushBuiltin(sxir.TypeRec{ kind = .unresolved, size = 0, align = 1, canonicalTy = WIRE_SLOT_RESERVED });
+            tt.pushBuiltin(sxir.TypeRec{ kind = .bool, size = 1, align = 1, canonicalTy = TYPE_BOOL });
+            tt.pushBuiltin(sxir.TypeRec{ kind = .signed, size = 1, align = 1, intWidth = 8, canonicalTy = TYPE_I8 });
+            tt.pushBuiltin(sxir.TypeRec{ kind = .signed, size = 2, align = 2, intWidth = 16, canonicalTy = TYPE_I16 });
+            tt.pushBuiltin(sxir.TypeRec{ kind = .signed, size = 4, align = 4, intWidth = 32, canonicalTy = TYPE_I32 });
+            tt.pushBuiltin(sxir.TypeRec{ kind = .signed, size = 8, align = 8, intWidth = 64, canonicalTy = TYPE_I64 });
+            tt.pushBuiltin(sxir.TypeRec{ kind = .unsigned, size = 1, align = 1, intWidth = 8, canonicalTy = TYPE_U8 });
+            tt.pushBuiltin(sxir.TypeRec{ kind = .unsigned, size = 2, align = 2, intWidth = 16, canonicalTy = TYPE_U16 });
+            tt.pushBuiltin(sxir.TypeRec{ kind = .unsigned, size = 4, align = 4, intWidth = 32, canonicalTy = TYPE_U32 });
+            tt.pushBuiltin(sxir.TypeRec{ kind = .unsigned, size = 8, align = 8, intWidth = 64, canonicalTy = TYPE_U64 });
+            tt.pushBuiltin(sxir.TypeRec{ kind = .f32, size = 4, align = 4, canonicalTy = TYPE_F32 });
+            tt.pushBuiltin(sxir.TypeRec{ kind = .f64, size = 8, align = 8, canonicalTy = TYPE_F64 });
+            tt.pushBuiltin(sxir.TypeRec{ kind = .slice, size = ps + 8, align = 8, elemTy = TYPE_U8, auxTy = TYPE_I64, auxOffset = ps, canonicalTy = TYPE_STRING });
+            tt.pushBuiltin(sxir.TypeRec{ kind = .any_ty, size = ps * 2, align = 8, canonicalTy = TYPE_ANY });
+            tt.pushBuiltin(sxir.TypeRec{ kind = .noreturn, size = 0, align = 1, canonicalTy = TYPE_NORETURN });
+            tt.pushBuiltin(sxir.TypeRec{ kind = .isize, size = ps, align = ps, canonicalTy = TYPE_ISIZE });
+            tt.pushBuiltin(sxir.TypeRec{ kind = .usize, size = ps, align = ps, canonicalTy = TYPE_USIZE });
+            tt.pushBuiltin(sxir.TypeRec{ kind = .void, size = 0, align = 1, canonicalTy = TYPE_VOID });
+            tt.pushBuiltin(sxir.TypeRec{ kind = .slice, size = ps + 8, align = 8, elemTy = TYPE_U8, auxTy = TYPE_I64, auxOffset = ps, hasSentinel = true, canonicalTy = TYPE_STRING_Z });
+            tt.meta.items[TYPE_STRING_Z as i64].sentinel = 0;
+            tt.pushBuiltin(sxir.TypeRec{ kind = .type_value, size = 8, align = 8, canonicalTy = TYPE_TYPE_VALUE });
+
+            while (tt.types.len as u32) < FIRST_USER_TYPE {
+                idx := tt.types.len as u32;
+                tt.pushBuiltin(sxir.TypeRec{ kind = .unresolved, size = 0, align = 1, canonicalTy = idx });
+            }
+
+            tt.internMap.put("slice:6:5:none", TYPE_STRING);
+            tt.internMap.put("slice:6:5:0", TYPE_STRING_Z);
+
+            // Slot 0 is the anonymous owner / no-error entry required by SXIR v1.
+            tt.errorOwners.append(ErrorOwner{ name = 0, ownerTy = TYPE_VOID });
+            tt.errorTags.append(ErrorTag{ owner = 0, name = "", payloadTy = TYPE_VOID });
+
+            return tt;
+        }
+
+        pushBuiltin :: (self: *TypeTable, rec: sxir.TypeRec) {
+            self.types.append(rec);
+            self.meta.append(TypeMeta{});
+        }
+
+        internString :: (self: *TypeTable, s: string) -> u32 {
+            return self.strings.intern(s);
+        }
+
+        getString :: (self: *TypeTable, id: u32) -> string {
+            return self.strings.get(id);
+        }
+
+        allocNominalId :: (self: *TypeTable) -> u32 {
+            id := self.nextNominalId;
+            self.nextNominalId += 1;
+            return id;
+        }
+
+        kindOf :: (self: *TypeTable, tid: u32) -> sxir.TypeKind {
+            return self.types.items[tid as i64].kind;
+        }
+
+        sizeOf :: (self: *TypeTable, tid: u32) -> u32 {
+            return self.types.items[tid as i64].size;
+        }
+
+        alignOf :: (self: *TypeTable, tid: u32) -> u32 {
+            return self.types.items[tid as i64].align;
+        }
+
+        canonicalOf :: (self: *TypeTable, tid: u32) -> u32 {
+            return self.types.items[tid as i64].canonicalTy;
+        }
+
+        isInt :: (self: *TypeTable, tid: u32) -> bool {
+            k := self.types.items[tid as i64].kind;
+            return k == .signed or k == .unsigned or k == .isize or k == .usize;
+        }
+
+        isSigned :: (self: *TypeTable, tid: u32) -> bool {
+            k := self.types.items[tid as i64].kind;
+            return k == .signed or k == .isize;
+        }
+
+        isUnsigned :: (self: *TypeTable, tid: u32) -> bool {
+            k := self.types.items[tid as i64].kind;
+            return k == .unsigned or k == .usize;
+        }
+
+        isFloat :: (self: *TypeTable, tid: u32) -> bool {
+            k := self.types.items[tid as i64].kind;
+            return k == .f32 or k == .f64;
+        }
+
+        isNumeric :: (self: *TypeTable, tid: u32) -> bool {
+            return self.isInt(tid) or self.isFloat(tid);
+        }
+
+        intBitWidth :: (self: *TypeTable, tid: u32) -> u8 {
+            tr := self.types.items[tid as i64];
+            if tr.kind == .signed or tr.kind == .unsigned { return tr.intWidth; }
+            if tr.kind == .isize or tr.kind == .usize { return self.pointerSize * 8; }
+            @panic("TypeTable.intBitWidth: non-integer type");
+        }
+
+        optionalShapeFor :: (self: *TypeTable, child: u32) -> sxir.OptShape {
+            tr := self.types.items[child as i64];
+            match tr.kind {
+                case .pointer: return .pointer_word;
+                case .many_pointer: return .pointer_word;
+                case .function: return .pointer_word;
+                case .closure: return .pointer_word;
+                case .slice: return .slice;
+                case .struct_ty: {
+                    if tr.isProtocol { return .pointer_word; }
+                    return .flag;
+                }
+                case .signed: {
+                    if (tr.intWidth as u32) < intAbiBytes(tr.intWidth) * 8 { return .high_bit; }
+                    return .flag;
+                }
+                case .unsigned: {
+                    if (tr.intWidth as u32) < intAbiBytes(tr.intWidth) * 8 { return .high_bit; }
+                    return .flag;
+                }
+                else: return .flag;
+            }
+        }
+
+        computeOptionalProbe :: (self: *TypeTable, child: u32, shape: sxir.OptShape) -> i64 {
+            off : u32 = 0;
+            bit : u32 = 0;
+            match shape {
+                case .flag: {
+                    off = self.sizeOf(child);
+                }
+                case .pointer_word: {
+                    off = 0;
+                }
+                case .high_bit: {
+                    cs := self.sizeOf(child);
+                    off = if cs > 0 then cs - 1 else 0;
+                }
+                case .slice: {
+                    ctr := self.types.items[child as i64];
+                    bits := self.intBitWidth(ctr.auxTy) as u32;
+                    off = ctr.auxOffset + (bits - 1) / 8;
+                    bit = (bits - 1) % 8;
+                }
+            }
+            return (shape as i64) | ((off as i64) << 8) | ((bit as i64) << 32);
+        }
+
+        recomputeLayout :: (self: *TypeTable, tid: u32) {
+            ps := self.pointerSize as u32;
+            k := self.types.items[tid as i64].kind;
+            match k {
+                case .signed: {
+                    b := intAbiBytes(self.types.items[tid as i64].intWidth);
+                    self.types.items[tid as i64].size = b;
+                    self.types.items[tid as i64].align = b;
+                }
+                case .unsigned: {
+                    b := intAbiBytes(self.types.items[tid as i64].intWidth);
+                    self.types.items[tid as i64].size = b;
+                    self.types.items[tid as i64].align = b;
+                }
+                case .pointer: {
+                    self.types.items[tid as i64].size = ps;
+                    self.types.items[tid as i64].align = ps;
+                }
+                case .many_pointer: {
+                    self.types.items[tid as i64].size = ps;
+                    self.types.items[tid as i64].align = ps;
+                }
+                case .function: {
+                    self.types.items[tid as i64].size = ps;
+                    self.types.items[tid as i64].align = ps;
+                }
+                case .closure: {
+                    self.types.items[tid as i64].size = ps * 2;
+                    self.types.items[tid as i64].align = ps;
+                }
+                case .protocol: {
+                    self.types.items[tid as i64].size = ps * 3;
+                    self.types.items[tid as i64].align = ps;
+                }
+                case .slice: {
+                    lenTy := self.types.items[tid as i64].auxTy;
+                    lenSz := self.sizeOf(lenTy);
+                    lenAl := self.alignOf(lenTy);
+                    lenOff := alignUp(ps, lenAl);
+                    al := if ps > lenAl then ps else lenAl;
+                    self.types.items[tid as i64].auxOffset = lenOff;
+                    self.types.items[tid as i64].size = alignUp(lenOff + lenSz, al);
+                    self.types.items[tid as i64].align = al;
+                }
+                case .array: {
+                    elemTy := self.types.items[tid as i64].elemTy;
+                    cnt := self.types.items[tid as i64].count;
+                    hasSent := self.types.items[tid as i64].hasSentinel;
+                    stLen := cnt + (if hasSent then 1 as u32 else 0 as u32);
+                    self.types.items[tid as i64].storageLen = stLen;
+                    self.types.items[tid as i64].size = self.sizeOf(elemTy) * stLen;
+                    self.types.items[tid as i64].align = self.alignOf(elemTy);
+                }
+                case .vector: {
+                    elemTy := self.types.items[tid as i64].elemTy;
+                    cnt := self.types.items[tid as i64].count;
+                    raw := self.sizeOf(elemTy) * cnt;
+                    p2 : u32 = 1;
+                    while p2 < raw { p2 = p2 * 2; }
+                    if raw == 0 { p2 = 1; }
+                    self.types.items[tid as i64].size = if raw == 0 then 0 else p2;
+                    self.types.items[tid as i64].align = p2;
+                }
+                case .optional: {
+                    child := self.types.items[tid as i64].elemTy;
+                    shape := self.optionalShapeFor(child);
+                    cs := self.sizeOf(child);
+                    ca := self.alignOf(child);
+                    self.types.items[tid as i64].optShape = shape;
+                    self.types.items[tid as i64].auxOffset = if shape == .flag then cs else 0;
+                    self.types.items[tid as i64].optProbe = self.computeOptionalProbe(child, shape);
+                    if shape == .flag {
+                        self.types.items[tid as i64].size = alignUp(cs + 1, ca);
+                        self.types.items[tid as i64].align = ca;
+                    } else if shape == .pointer_word {
+                        self.types.items[tid as i64].size = cs;
+                        self.types.items[tid as i64].align = ps;
+                    } else {
+                        self.types.items[tid as i64].size = cs;
+                        self.types.items[tid as i64].align = ca;
+                    }
+                }
+                case .struct_ty: {
+                    off : u32 = 0;
+                    maxAl : u32 = 1;
+                    n := self.types.items[tid as i64].fields.len;
+                    i : i64 = 0;
+                    while i < n {
+                        fty := self.types.items[tid as i64].fields.items[i].ty;
+                        fsz := self.sizeOf(fty);
+                        fal := self.alignOf(fty);
+                        if fal > maxAl { maxAl = fal; }
+                        off = alignUp(off, fal);
+                        self.types.items[tid as i64].fields.items[i].offset = off;
+                        off += fsz;
+                        i += 1;
+                    }
+                    self.types.items[tid as i64].size = if off == 0 then 0 else alignUp(off, maxAl);
+                    self.types.items[tid as i64].align = maxAl;
+                }
+                case .union_ty: {
+                    maxSz : u32 = 0;
+                    maxAl : u32 = 1;
+                    n := self.types.items[tid as i64].fields.len;
+                    i : i64 = 0;
+                    while i < n {
+                        fty := self.types.items[tid as i64].fields.items[i].ty;
+                        fsz := self.sizeOf(fty);
+                        fal := self.alignOf(fty);
+                        if fsz > maxSz { maxSz = fsz; }
+                        if fal > maxAl { maxAl = fal; }
+                        self.types.items[tid as i64].fields.items[i].offset = 0;
+                        i += 1;
+                    }
+                    self.types.items[tid as i64].size = if maxSz == 0 then 8 else alignUp(maxSz, maxAl);
+                    self.types.items[tid as i64].align = maxAl;
+                }
+                case .enum_ty: {
+                    hasPay := false;
+                    maxPay : u32 = 0;
+                    vn := self.types.items[tid as i64].variants.len;
+                    vi : i64 = 0;
+                    while vi < vn {
+                        pty := self.types.items[tid as i64].variants.items[vi].payload;
+                        if pty != TYPE_VOID {
+                            hasPay = true;
+                            psz := self.sizeOf(pty);
+                            if psz > maxPay { maxPay = psz; }
+                        }
+                        vi += 1;
+                    }
+                    self.types.items[tid as i64].hasPayload = hasPay;
+                    if lt := self.meta.items[tid as i64].layoutTy {
+                        self.recomputeLayout(lt);
+                        self.types.items[tid as i64].size = self.sizeOf(lt);
+                        self.types.items[tid as i64].align = self.alignOf(lt);
+                        // Payload offset is the sum of all leading header fields.
+                        hdr : u32 = 0;
+                        lfn := self.types.items[lt as i64].fields.len;
+                        if lfn > 1 {
+                            fi : i64 = 0;
+                            while fi < lfn - 1 {
+                                hdr += self.sizeOf(self.types.items[lt as i64].fields.items[fi].ty);
+                                fi += 1;
+                            }
+                        }
+                        self.types.items[tid as i64].auxOffset = if hasPay then hdr else 0;
+                    } else {
+                        tagTy := self.types.items[tid as i64].elemTy;
+                        tagSz := self.sizeOf(tagTy);
+                        tagAl := self.alignOf(tagTy);
+                        if !hasPay {
+                            self.types.items[tid as i64].auxOffset = 0;
+                            self.types.items[tid as i64].size = tagSz;
+                            self.types.items[tid as i64].align = tagAl;
+                        } else {
+                            if maxPay == 0 { maxPay = 8; }
+                            self.types.items[tid as i64].auxOffset = tagSz;
+                            self.types.items[tid as i64].size = alignUp(tagSz + maxPay, tagAl);
+                            self.types.items[tid as i64].align = tagAl;
+                        }
+                    }
+                }
+                case .failable: {
+                    valTy := self.types.items[tid as i64].elemTy;
+                    errTy := self.types.items[tid as i64].auxTy;
+                    errSz := self.sizeOf(errTy);
+                    errAl := self.alignOf(errTy);
+                    valTr := self.types.items[valTy as i64];
+                    off : u32 = 0;
+                    if valTr.kind == .void {
+                        off = 0;
+                    } else if valTr.kind == .struct_ty and valTr.isAnon {
+                        fi : i64 = 0;
+                        while fi < valTr.fields.len {
+                            fty := valTr.fields.items[fi].ty;
+                            off = alignUp(off, self.alignOf(fty));
+                            off += self.sizeOf(fty);
+                            fi += 1;
+                        }
+                    } else {
+                        off = alignUp(off, self.alignOf(valTy));
+                        off += self.sizeOf(valTy);
+                    }
+                    errOff := alignUp(off, errAl);
+                    valAl := self.alignOf(valTy);
+                    totAl := if valAl > errAl then valAl else errAl;
+                    end := errOff + errSz;
+                    self.types.items[tid as i64].auxOffset = errOff;
+                    self.types.items[tid as i64].size = if end == 0 then 0 else alignUp(end, totAl);
+                    self.types.items[tid as i64].align = totAl;
+                }
+                case .error_ty: {
+                    maxPay : u32 = 0;
+                    tn := self.meta.items[tid as i64].errorTags.len;
+                    self.types.items[tid as i64].count = tn as u32;
+                    ti : i64 = 0;
+                    while ti < tn {
+                        tagId := self.meta.items[tid as i64].errorTags.items[ti];
+                        pty := self.errorTags.items[tagId as i64].payloadTy;
+                        psz := self.sizeOf(pty);
+                        if psz > maxPay { maxPay = psz; }
+                        ti += 1;
+                    }
+                    self.types.items[tid as i64].size = alignUp(4 + maxPay, 4);
+                    self.types.items[tid as i64].align = 4;
+                }
+                else: {}
+            }
+        }
+
+        addUserType :: (self: *TypeTable, rec: sxir.TypeRec, m: TypeMeta) -> u32 {
+            tid := self.types.len as u32;
+            r := rec;
+            r.canonicalTy = tid;
+            self.types.append(r);
+            self.meta.append(m);
+            self.recomputeLayout(tid);
+            return tid;
+        }
+
+        internInt :: (self: *TypeTable, width: u8, signed: bool) -> u32 {
+            if width == 8 { return if signed then TYPE_I8 else TYPE_U8; }
+            if width == 16 { return if signed then TYPE_I16 else TYPE_U16; }
+            if width == 32 { return if signed then TYPE_I32 else TYPE_U32; }
+            if width == 64 { return if signed then TYPE_I64 else TYPE_U64; }
+            keyBuf := List(u8).withCapacity(16);
+            appendStr(*keyBuf, if signed then "si:" else "ui:");
+            appendU32(*keyBuf, width as u32);
+            if existing := self.internMap.get(keyBuf.items) {
+                keyBuf.deinit();
+                return existing;
+            }
+            rec := sxir.TypeRec{
+                kind = if signed then .signed else .unsigned,
+                intWidth = width,
+            };
+            tid := self.addUserType(rec, TypeMeta{});
+            self.internMap.put(keyBuf.items, tid);
+            return tid;
+        }
+
+        pointerTo :: (self: *TypeTable, pointee: u32) -> u32 {
+            keyBuf := List(u8).withCapacity(16);
+            appendStr(*keyBuf, "ptr:");
+            appendU32(*keyBuf, pointee);
+            if existing := self.internMap.get(keyBuf.items) {
+                keyBuf.deinit();
+                return existing;
+            }
+            rec := sxir.TypeRec{ kind = .pointer, elemTy = pointee };
+            tid := self.addUserType(rec, TypeMeta{});
+            self.internMap.put(keyBuf.items, tid);
+            return tid;
+        }
+
+        manyPointerTo :: (self: *TypeTable, elem: u32, sentinel: ?i64) -> u32 {
+            keyBuf := List(u8).withCapacity(24);
+            appendStr(*keyBuf, "mptr:");
+            appendU32(*keyBuf, elem);
+            if s := sentinel {
+                appendStr(*keyBuf, ":");
+                appendI64(*keyBuf, s);
+            } else {
+                appendStr(*keyBuf, ":none");
+            }
+            if existing := self.internMap.get(keyBuf.items) {
+                keyBuf.deinit();
+                return existing;
+            }
+            rec := sxir.TypeRec{ kind = .many_pointer, elemTy = elem, hasSentinel = sentinel != null };
+            tid := self.addUserType(rec, TypeMeta{ sentinel = sentinel });
+            self.internMap.put(keyBuf.items, tid);
+            return tid;
+        }
+
+        sliceOf :: (self: *TypeTable, elem: u32, lenTy: u32, sentinel: ?i64) -> u32 {
+            if elem == TYPE_U8 and lenTy == TYPE_I64 {
+                if s := sentinel {
+                    if s == 0 { return TYPE_STRING_Z; }
+                } else {
+                    return TYPE_STRING;
+                }
+            }
+            keyBuf := List(u8).withCapacity(32);
+            appendStr(*keyBuf, "slice:");
+            appendU32(*keyBuf, elem);
+            keyBuf.append(':');
+            appendU32(*keyBuf, lenTy);
+            keyBuf.append(':');
+            if s := sentinel {
+                appendI64(*keyBuf, s);
+            } else {
+                appendStr(*keyBuf, "none");
+            }
+            if existing := self.internMap.get(keyBuf.items) {
+                keyBuf.deinit();
+                return existing;
+            }
+            rec := sxir.TypeRec{ kind = .slice, elemTy = elem, auxTy = lenTy, hasSentinel = sentinel != null };
+            tid := self.addUserType(rec, TypeMeta{ sentinel = sentinel });
+            self.internMap.put(keyBuf.items, tid);
+            return tid;
+        }
+
+        arrayOf :: (self: *TypeTable, elem: u32, count: u32, sentinel: ?i64) -> u32 {
+            keyBuf := List(u8).withCapacity(32);
+            appendStr(*keyBuf, "arr:");
+            appendU32(*keyBuf, elem);
+            keyBuf.append(':');
+            appendU32(*keyBuf, count);
+            keyBuf.append(':');
+            if s := sentinel {
+                appendI64(*keyBuf, s);
+            } else {
+                appendStr(*keyBuf, "none");
+            }
+            if existing := self.internMap.get(keyBuf.items) {
+                keyBuf.deinit();
+                return existing;
+            }
+            rec := sxir.TypeRec{ kind = .array, elemTy = elem, count = count, hasSentinel = sentinel != null };
+            tid := self.addUserType(rec, TypeMeta{ sentinel = sentinel });
+            self.internMap.put(keyBuf.items, tid);
+            return tid;
+        }
+
+        optionalOf :: (self: *TypeTable, child: u32) -> u32 {
+            keyBuf := List(u8).withCapacity(16);
+            appendStr(*keyBuf, "opt:");
+            appendU32(*keyBuf, child);
+            if existing := self.internMap.get(keyBuf.items) {
+                keyBuf.deinit();
+                return existing;
+            }
+            rec := sxir.TypeRec{ kind = .optional, elemTy = child };
+            tid := self.addUserType(rec, TypeMeta{});
+            self.internMap.put(keyBuf.items, tid);
+            return tid;
+        }
+
+        failableOf :: (self: *TypeTable, valTy: u32, errTy: u32) -> u32 {
+            keyBuf := List(u8).withCapacity(24);
+            appendStr(*keyBuf, "fail:");
+            appendU32(*keyBuf, valTy);
+            keyBuf.append(':');
+            appendU32(*keyBuf, errTy);
+            if existing := self.internMap.get(keyBuf.items) {
+                keyBuf.deinit();
+                return existing;
+            }
+            rec := sxir.TypeRec{ kind = .failable, elemTy = valTy, auxTy = errTy };
+            tid := self.addUserType(rec, TypeMeta{});
+            self.internMap.put(keyBuf.items, tid);
+            return tid;
+        }
+
+        functionType :: (self: *TypeTable, params: []u32, ret: u32, cc: sxir.CallConv, isVar: bool) -> u32 {
+            keyBuf := List(u8).withCapacity(32);
+            appendStr(*keyBuf, "fn:");
+            appendU32(*keyBuf, ret);
+            keyBuf.append(':');
+            appendU32(*keyBuf, cc as u32);
+            keyBuf.append(if isVar then 'v' else 'f');
+            i : i64 = 0;
+            while i < params.len {
+                keyBuf.append(',');
+                appendU32(*keyBuf, params[i]);
+                i += 1;
+            }
+            if existing := self.internMap.get(keyBuf.items) {
+                keyBuf.deinit();
+                return existing;
+            }
+            rec := sxir.TypeRec{ kind = .function, elemTy = ret };
+            i = 0;
+            while i < params.len {
+                rec.params.append(params[i]);
+                i += 1;
+            }
+            tid := self.addUserType(rec, TypeMeta{ callConv = cc, isCVariadic = isVar });
+            self.internMap.put(keyBuf.items, tid);
+            return tid;
+        }
+
+        closureType :: (self: *TypeTable, params: []u32, ret: u32) -> u32 {
+            keyBuf := List(u8).withCapacity(32);
+            appendStr(*keyBuf, "cl:");
+            appendU32(*keyBuf, ret);
+            i : i64 = 0;
+            while i < params.len {
+                keyBuf.append(',');
+                appendU32(*keyBuf, params[i]);
+                i += 1;
+            }
+            if existing := self.internMap.get(keyBuf.items) {
+                keyBuf.deinit();
+                return existing;
+            }
+            rec := sxir.TypeRec{ kind = .closure, elemTy = ret };
+            i = 0;
+            while i < params.len {
+                rec.params.append(params[i]);
+                i += 1;
+            }
+            tid := self.addUserType(rec, TypeMeta{});
+            self.internMap.put(keyBuf.items, tid);
+            return tid;
+        }
+
+        createNominalStruct :: (self: *TypeTable, name: string, isProtocol: bool) -> u32 {
+            nameId := self.internString(name);
+            nom := self.allocNominalId();
+            rec := sxir.TypeRec{ kind = .struct_ty, name = nameId, isProtocol = isProtocol, isAnon = false };
+            return self.addUserType(rec, TypeMeta{ nominalId = nom });
+        }
+
+        setStructFields :: (self: *TypeTable, tid: u32, fields: []sxir.FieldRec) {
+            self.types.items[tid as i64].fields.clear();
+            i : i64 = 0;
+            while i < fields.len {
+                self.types.items[tid as i64].fields.append(fields[i]);
+                i += 1;
+            }
+            self.recomputeLayout(tid);
+        }
+
+        internAnonStruct :: (self: *TypeTable, fields: []sxir.FieldRec) -> u32 {
+            keyBuf := List(u8).withCapacity(48);
+            appendStr(*keyBuf, "anon_struct:");
+            i : i64 = 0;
+            while i < fields.len {
+                if i > 0 { keyBuf.append(';'); }
+                appendU32(*keyBuf, fields[i].name);
+                keyBuf.append(':');
+                appendU32(*keyBuf, fields[i].ty);
+                i += 1;
+            }
+            if existing := self.internMap.get(keyBuf.items) {
+                keyBuf.deinit();
+                return existing;
+            }
+            rec := sxir.TypeRec{ kind = .struct_ty, name = 0, isAnon = true };
+            i = 0;
+            while i < fields.len {
+                rec.fields.append(fields[i]);
+                i += 1;
+            }
+            tid := self.addUserType(rec, TypeMeta{});
+            self.internMap.put(keyBuf.items, tid);
+            return tid;
+        }
+
+        createNominalEnum :: (self: *TypeTable, name: string, tagTy: u32, isFlags: bool, layoutTy: ?u32) -> u32 {
+            nameId := self.internString(name);
+            nom := self.allocNominalId();
+            rec := sxir.TypeRec{ kind = .enum_ty, name = nameId, elemTy = tagTy, isFlags = isFlags };
+            return self.addUserType(rec, TypeMeta{ nominalId = nom, layoutTy = layoutTy });
+        }
+
+        setEnumVariants :: (self: *TypeTable, tid: u32, variants: []sxir.VariantRec) {
+            self.types.items[tid as i64].variants.clear();
+            i : i64 = 0;
+            while i < variants.len {
+                self.types.items[tid as i64].variants.append(variants[i]);
+                i += 1;
+            }
+            self.recomputeLayout(tid);
+        }
+
+        createNominalUnion :: (self: *TypeTable, name: string) -> u32 {
+            nameId := self.internString(name);
+            nom := self.allocNominalId();
+            rec := sxir.TypeRec{ kind = .union_ty, name = nameId };
+            return self.addUserType(rec, TypeMeta{ nominalId = nom });
+        }
+
+        setUnionFields :: (self: *TypeTable, tid: u32, fields: []sxir.FieldRec) {
+            self.types.items[tid as i64].fields.clear();
+            i : i64 = 0;
+            while i < fields.len {
+                self.types.items[tid as i64].fields.append(fields[i]);
+                i += 1;
+            }
+            self.recomputeLayout(tid);
+        }
+
+        addErrorOwner :: (self: *TypeTable, name: string) -> u32 {
+            oid := self.errorOwners.len as u32;
+            self.errorOwners.append(ErrorOwner{ name = self.internString(name), ownerTy = TYPE_VOID });
+            return oid;
+        }
+
+        internErrorTag :: (self: *TypeTable, owner: u32, name: string, payloadTy: u32) -> u32 {
+            keyBuf := List(u8).withCapacity(32);
+            appendU32(*keyBuf, owner);
+            keyBuf.append(':');
+            appendStr(*keyBuf, name);
+            if existing := self.errorTagMap.get(keyBuf.items) {
+                keyBuf.deinit();
+                if payloadTy != TYPE_VOID {
+                    self.errorTags.items[existing as i64].payloadTy = payloadTy;
+                }
+                return existing;
+            }
+            id := self.errorTags.len as u32;
+            ownedName := mem.clone(context.allocator, name);
+            self.errorTags.append(ErrorTag{ owner = owner, name = ownedName, payloadTy = payloadTy });
+            self.errorTagMap.put(keyBuf.items, id);
+            return id;
+        }
+
+        internErrorSet :: (self: *TypeTable, name: string, tags: []u32) -> u32 {
+            sorted := List(u32).withCapacity(tags.len);
+            i : i64 = 0;
+            while i < tags.len {
+                sorted.append(tags[i]);
+                i += 1;
+            }
+            i = 1;
+            while i < sorted.len {
+                v := sorted.items[i];
+                j := i;
+                while j > 0 and sorted.items[j - 1] > v {
+                    sorted.items[j] = sorted.items[j - 1];
+                    j -= 1;
+                }
+                sorted.items[j] = v;
+                i += 1;
+            }
+            dedup := List(u32).withCapacity(sorted.len);
+            i = 0;
+            while i < sorted.len {
+                if dedup.len == 0 or dedup.items[dedup.len - 1] != sorted.items[i] {
+                    dedup.append(sorted.items[i]);
+                }
+                i += 1;
+            }
+            sorted.deinit();
+
+            keyBuf := List(u8).withCapacity(32);
+            appendStr(*keyBuf, "err:");
+            if dedup.len == 0 {
+                appendStr(*keyBuf, "empty:");
+                appendStr(*keyBuf, name);
+            } else {
+                i = 0;
+                while i < dedup.len {
+                    if i > 0 { keyBuf.append(','); }
+                    appendU32(*keyBuf, dedup.items[i]);
+                    i += 1;
+                }
+            }
+            if existing := self.internMap.get(keyBuf.items) {
+                keyBuf.deinit();
+                dedup.deinit();
+                return existing;
+            }
+            nameId := self.internString(name);
+            rec := sxir.TypeRec{ kind = .error_ty, name = nameId, count = dedup.len as u32 };
+            tid := self.addUserType(rec, TypeMeta{ errorTags = dedup });
+            self.internMap.put(keyBuf.items, tid);
+            return tid;
+        }
+
+        formatTypeName :: (self: *TypeTable, tid: u32) -> string {
+            if tid == TYPE_BOOL { return "bool"; }
+            if tid == TYPE_I8 { return "i8"; }
+            if tid == TYPE_I16 { return "i16"; }
+            if tid == TYPE_I32 { return "i32"; }
+            if tid == TYPE_I64 { return "i64"; }
+            if tid == TYPE_U8 { return "u8"; }
+            if tid == TYPE_U16 { return "u16"; }
+            if tid == TYPE_U32 { return "u32"; }
+            if tid == TYPE_U64 { return "u64"; }
+            if tid == TYPE_F32 { return "f32"; }
+            if tid == TYPE_F64 { return "f64"; }
+            if tid == TYPE_STRING { return "string"; }
+            if tid == TYPE_STRING_Z { return "[:0]u8"; }
+            if tid == TYPE_ANY { return "any"; }
+            if tid == TYPE_NORETURN { return "noreturn"; }
+            if tid == TYPE_ISIZE { return "isize"; }
+            if tid == TYPE_USIZE { return "usize"; }
+            if tid == TYPE_VOID { return "void"; }
+            if tid == TYPE_TYPE_VALUE { return "Type"; }
+
+            tr := self.types.items[tid as i64];
+            buf := List(u8).withCapacity(32);
+            match tr.kind {
+                case .signed: {
+                    appendStr(*buf, "@int(");
+                    appendU32(*buf, tr.intWidth as u32);
+                    appendStr(*buf, ", .signed)");
+                }
+                case .unsigned: {
+                    appendStr(*buf, "@int(");
+                    appendU32(*buf, tr.intWidth as u32);
+                    appendStr(*buf, ", .unsigned)");
+                }
+                case .pointer: {
+                    buf.append('*');
+                    appendStr(*buf, self.formatTypeName(tr.elemTy));
+                }
+                case .many_pointer: {
+                    if s := self.meta.items[tid as i64].sentinel {
+                        appendStr(*buf, "[*:");
+                        appendI64(*buf, s);
+                        buf.append(']');
+                    } else {
+                        appendStr(*buf, "[*]");
+                    }
+                    appendStr(*buf, self.formatTypeName(tr.elemTy));
+                }
+                case .slice: {
+                    if s := self.meta.items[tid as i64].sentinel {
+                        appendStr(*buf, "[:");
+                        appendI64(*buf, s);
+                        buf.append(']');
+                    } else {
+                        appendStr(*buf, "[]");
+                    }
+                    appendStr(*buf, self.formatTypeName(tr.elemTy));
+                }
+                case .array: {
+                    buf.append('[');
+                    appendU32(*buf, tr.count);
+                    if s := self.meta.items[tid as i64].sentinel {
+                        buf.append(':');
+                        appendI64(*buf, s);
+                    }
+                    buf.append(']');
+                    appendStr(*buf, self.formatTypeName(tr.elemTy));
+                }
+                case .optional: {
+                    buf.append('?');
+                    appendStr(*buf, self.formatTypeName(tr.elemTy));
+                }
+                case .struct_ty: {
+                    if tr.name != 0 {
+                        appendStr(*buf, self.getString(tr.name));
+                    } else {
+                        appendStr(*buf, "struct");
+                    }
+                }
+                case .enum_ty: {
+                    appendStr(*buf, self.getString(tr.name));
+                }
+                case .union_ty: {
+                    appendStr(*buf, self.getString(tr.name));
+                }
+                case .error_ty: {
+                    if tr.name != 0 {
+                        appendStr(*buf, self.getString(tr.name));
+                    } else {
+                        appendStr(*buf, "!");
+                    }
+                }
+                case .function: {
+                    buf.append('(');
+                    startIdx : i64 = 0;
+                    if self.meta.items[tid as i64].callConv == .default_cc and tr.params.len > 0 {
+                        p0 := tr.params.items[0];
+                        if self.kindOf(p0) == .pointer {
+                            pt := self.types.items[p0 as i64].elemTy;
+                            if self.kindOf(pt) == .struct_ty and slice.equal(self.getString(self.types.items[pt as i64].name), "Context") {
+                                startIdx = 1;
+                            }
+                        }
+                    }
+                    i : i64 = startIdx;
+                    while i < tr.params.len {
+                        if i > startIdx { appendStr(*buf, ", "); }
+                        appendStr(*buf, self.formatTypeName(tr.params.items[i]));
+                        i += 1;
+                    }
+                    appendStr(*buf, ") -> ");
+                    appendStr(*buf, self.formatTypeName(tr.elemTy));
+                }
+                case .closure: {
+                    appendStr(*buf, "Closure(");
+                    i : i64 = 0;
+                    while i < tr.params.len {
+                        if i > 0 { appendStr(*buf, ", "); }
+                        appendStr(*buf, self.formatTypeName(tr.params.items[i]));
+                        i += 1;
+                    }
+                    appendStr(*buf, ") -> ");
+                    appendStr(*buf, self.formatTypeName(tr.elemTy));
+                }
+                case .vector: {
+                    appendStr(*buf, "@Vector(");
+                    appendU32(*buf, tr.count);
+                    appendStr(*buf, ", ");
+                    appendStr(*buf, self.formatTypeName(tr.elemTy));
+                    buf.append(')');
+                }
+                case .failable: {
+                    if tr.elemTy == TYPE_VOID {
+                        buf.append('!');
+                        appendStr(*buf, self.formatTypeName(tr.auxTy));
+                    } else {
+                        buf.append('(');
+                        appendStr(*buf, self.formatTypeName(tr.elemTy));
+                        appendStr(*buf, ", !");
+                        appendStr(*buf, self.formatTypeName(tr.auxTy));
+                        buf.append(')');
+                    }
+                }
+                case .protocol: {
+                    appendStr(*buf, self.getString(tr.name));
+                }
+                else: {
+                    @panic("TypeTable.formatTypeName: unresolved or unexpected type kind");
+                }
+            }
+            return buf.items;
+        }
+    }
+}

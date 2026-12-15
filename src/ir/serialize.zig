@@ -6,6 +6,7 @@ const module_mod = @import("module.zig");
 const reachability = @import("reachability.zig");
 const comptime_vm = @import("comptime_vm.zig");
 const comptime_value = @import("comptime_value.zig");
+const comptime_escape = @import("comptime_escape.zig");
 
 const TypeId = types.TypeId;
 const TypeInfo = types.TypeInfo;
@@ -467,6 +468,26 @@ fn wireBuiltin(b: inst.BuiltinId) Builtin {
     };
 }
 
+const WireConst = union(enum) {
+    int: i64,
+    float: f64,
+    boolean: bool,
+    string: StringId,
+    null_val,
+    undef,
+    zeroinit,
+    aggregate: []const WireConst,
+    vtable: []const ?inst.FuncId,
+    func_ref: inst.FuncId,
+    global_ref: struct { gid: u32, offset: u64 },
+};
+
+const SyntheticGlobal = struct {
+    name: StringId,
+    ty: TypeId,
+    init_val: ?WireConst = null,
+};
+
 const Encoder = struct {
     alloc: Allocator,
     buf: std.ArrayList(u8) = .empty,
@@ -525,7 +546,18 @@ const Encoder = struct {
         }
     }
 
-    fn writeConst(self: *Encoder, tt: *const TypeTable, ty: TypeId, cv: ConstantValue) !void {
+    fn writeOptI64(self: *Encoder, v: ?i64) !void {
+        if (v) |x| {
+            try self.writeU8(1);
+            try self.writeI64(x);
+        } else {
+            try self.writeU8(0);
+        }
+    }
+
+    const ConstWriteError = Allocator.Error || error{InvalidConstant};
+
+    fn writeConst(self: *Encoder, tt: *const TypeTable, ty: TypeId, cv: WireConst) ConstWriteError!void {
         switch (cv) {
             .int => |v| {
                 try self.writeU8(@intFromEnum(ConstTag.int));
@@ -533,7 +565,7 @@ const Encoder = struct {
             },
             .float => |v| {
                 try self.writeU8(@intFromEnum(ConstTag.float));
-                if (ty == .f32) {
+                if (tt.canonicalType(ty) == .f32) {
                     const f: f32 = @floatCast(v);
                     try self.writeU64(@as(u32, @bitCast(f)));
                 } else {
@@ -554,13 +586,14 @@ const Encoder = struct {
             .aggregate => |elems| {
                 try self.writeU8(@intFromEnum(ConstTag.aggregate));
                 try self.writeU32(@intCast(elems.len));
-                const info = tt.get(ty);
+                const head_tag: ?i64 = if (elems.len >= 1 and elems[0] == .int) elems[0].int else null;
                 for (elems, 0..) |e, idx| {
-                    const fty: TypeId = switch (info) {
-                        .@"struct" => |s| if (idx < s.fields.len) s.fields[idx].ty else .i64,
-                        .array => |a| a.element,
-                        .slice => |s| if (idx == 0) .usize else s.len_type,
-                        else => .i64,
+                    const fty = aggregateElemType(tt, ty, head_tag, idx) orelse {
+                        std.debug.print(
+                            "error: cannot serialize aggregate constant element {d} of type '{s}'\n",
+                            .{ idx, tt.typeName(ty) },
+                        );
+                        return error.InvalidConstant;
                     };
                     try self.writeConst(tt, fty, e);
                 }
@@ -581,13 +614,62 @@ const Encoder = struct {
                 try self.writeU8(@intFromEnum(ConstTag.func_ref));
                 try self.writeU32(fid.index());
             },
-            .global_ref => |gid| {
+            .global_ref => |gr| {
                 try self.writeU8(@intFromEnum(ConstTag.global_ref));
-                try self.writeU32(gid.index());
+                try self.writeU32(gr.gid);
+                try self.writeU64(gr.offset);
             },
         }
     }
 };
+
+fn aggregateElemType(tt: *const TypeTable, ty: TypeId, head_tag: ?i64, idx: usize) ?TypeId {
+    const cty = tt.canonicalType(ty);
+    return switch (tt.get(cty)) {
+        .any => if (idx == 0) .usize else if (idx == 1) .type_value else null,
+        .closure => if (idx < 2) .usize else null,
+        .@"struct" => |s| if (idx < s.fields.len) s.fields[idx].ty else null,
+        .array => |a| if (idx < @as(usize, @intCast(a.storageLen()))) a.element else null,
+        .vector => |v| if (idx < v.length) v.element else null,
+        .slice => |s| if (idx == 0) .usize else if (idx == 1) s.len_type else null,
+        .optional => |o| switch (tt.optionalShape(o.child)) {
+            .slice, .pointer_word => aggregateElemType(tt, o.child, head_tag, idx),
+            .flag => if (idx == 0) o.child else if (idx == 1) .bool else null,
+            .high_bit => null,
+        },
+        .@"enum" => |e| blk: {
+            if (e.layout) |lt| break :blk aggregateElemType(tt, lt, head_tag, idx);
+            if (idx == 0) break :blk e.tag_type;
+            if (idx == 1) {
+                if (head_tag) |tag_val| {
+                    for (0..e.variants.len) |vi| {
+                        if (tt.memberValue(cty, @intCast(vi)) == tag_val) {
+                            break :blk e.variants[vi].payload;
+                        }
+                    }
+                }
+            }
+            break :blk null;
+        },
+        .@"error" => blk: {
+            if (idx == 0) break :blk .u32;
+            if (idx == 1) {
+                if (head_tag) |m| {
+                    if (m >= 0 and @as(usize, @intCast(m)) < tt.tags.payloads.items.len) {
+                        break :blk tt.memberPayload(@intCast(m));
+                    }
+                }
+            }
+            break :blk null;
+        },
+        .failable => |f| blk: {
+            const n = tt.failableValueSlotCount(f);
+            break :blk if (idx < n) tt.failableValueSlotType(f, idx) else if (idx == n) f.err else null;
+        },
+        .@"union" => .u8,
+        else => null,
+    };
+}
 
 fn safeTypeSize(tt: *const TypeTable, id: TypeId) u32 {
     const info = tt.get(id);
@@ -689,15 +771,19 @@ fn encodeType(enc: *Encoder, tt: *const TypeTable, id: TypeId, display_name: Str
             try enc.writeU32(a.element.index());
             try enc.writeU32(a.length);
             try enc.writeU32(a.storageLen());
-            try enc.writeU8(@intFromBool(a.sentinel != null));
+            try enc.writeOptI64(a.sentinel);
         },
         .slice => |s| {
             try enc.writeU32(s.element.index());
             try enc.writeU32(s.len_type.index());
             try enc.writeU32(@intCast(tt.fatLenField(s.len_type).offset));
+            try enc.writeOptI64(s.sentinel);
         },
         .pointer => |p| try enc.writeU32(p.pointee.index()),
-        .many_pointer => |m| try enc.writeU32(m.element.index()),
+        .many_pointer => |m| {
+            try enc.writeU32(m.element.index());
+            try enc.writeOptI64(m.sentinel);
+        },
         .vector => |v| {
             try enc.writeU32(v.element.index());
             try enc.writeU32(v.length);
@@ -727,12 +813,15 @@ fn encodeType(enc: *Encoder, tt: *const TypeTable, id: TypeId, display_name: Str
             try enc.writeU32(@intCast(cl.params.len));
             for (cl.params) |p| try enc.writeU32(p.index());
         },
-        .@"error" => |es| try enc.writeU32(@intCast(es.tags.len)),
+        .@"error" => |es| {
+            try enc.writeU32(@intCast(es.tags.len));
+            for (es.tags) |tag| try enc.writeU32(tag);
+        },
         .f32, .f64, .void, .bool, .pack, .any, .protocol, .noreturn, .usize, .isize, .type_value, .unresolved => {},
     }
 }
 
-fn encodeInst(enc: *Encoder, ins: inst.Inst) !void {
+fn encodeInst(enc: *Encoder, tt: *const TypeTable, ins: inst.Inst) !void {
     const code: OpCode = switch (ins.op) {
         .const_int => .const_int,
         .const_float => .const_float,
@@ -856,7 +945,7 @@ fn encodeInst(enc: *Encoder, ins: inst.Inst) !void {
     switch (ins.op) {
         .const_int => |v| try enc.writeI64(v),
         .const_float => |v| {
-            if (ins.ty == .f32) {
+            if (tt.canonicalType(ins.ty) == .f32) {
                 const f: f32 = @floatCast(v);
                 try enc.writeU64(@as(u32, @bitCast(f)));
             } else {
@@ -1061,49 +1150,161 @@ fn encodeInst(enc: *Encoder, ins: inst.Inst) !void {
     }
 }
 
-fn valueToConst(alloc: Allocator, mod: *Module, v: comptime_value.Value) !?ConstantValue {
-    return switch (v) {
-        .int => |x| .{ .int = x },
-        .float => |x| .{ .float = x },
-        .boolean => |x| .{ .boolean = x },
-        .string => |s| .{ .string = mod.types.internString(s) },
-        .null_val => .null_val,
-        .undef, .void_val => .undef,
-        .func_ref => |fid| .{ .func_ref = fid },
-        .type_tag => |tid| .{ .int = @intCast(tid.index()) },
-        .aggregate => |elems| blk: {
-            const out = try alloc.alloc(ConstantValue, elems.len);
-            for (elems, 0..) |e, i| {
-                out[i] = (try valueToConst(alloc, mod, e)) orelse .zeroinit;
-            }
-            break :blk .{ .aggregate = out };
-        },
-        else => null,
+const ConstLowerer = struct {
+    alloc: Allocator,
+    mod: *Module,
+    extra_globals: std.ArrayList(SyntheticGlobal) = .empty,
+    object_globals: comptime_escape.ObjectTable(u32),
+
+    const ObjectCtx = struct {
+        lowerer: *ConstLowerer,
+        global_name: []const u8,
     };
-}
+
+    fn createObjectGlobal(ctx: ObjectCtx, name: [:0]const u8, ty: TypeId) anyerror!u32 {
+        const extra_idx = ctx.lowerer.extra_globals.items.len;
+        const gid: u32 = @intCast(ctx.lowerer.mod.globals.items.len + extra_idx);
+        const name_id = ctx.lowerer.mod.types.internString(name);
+        try ctx.lowerer.extra_globals.append(ctx.lowerer.alloc, .{
+            .name = name_id,
+            .ty = ty,
+            .init_val = null,
+        });
+        return gid;
+    }
+
+    fn initObjectGlobal(ctx: ObjectCtx, gid: u32, obj: *const comptime_value.Value.ImageObject) anyerror!u32 {
+        const extra_idx = gid - ctx.lowerer.mod.globals.items.len;
+        const init_wc = try ctx.lowerer.fromValue(obj.value, obj.ty, ctx.global_name);
+        ctx.lowerer.extra_globals.items[extra_idx].init_val = init_wc;
+        return gid;
+    }
+
+    fn fromConstVal(self: *ConstLowerer, cv: ConstantValue) !WireConst {
+        return switch (cv) {
+            .int => |v| .{ .int = v },
+            .float => |v| .{ .float = v },
+            .boolean => |v| .{ .boolean = v },
+            .string => |s| .{ .string = s },
+            .null_val => .null_val,
+            .undef => .undef,
+            .zeroinit => .zeroinit,
+            .vtable => |slots| .{ .vtable = slots },
+            .func_ref => |fid| .{ .func_ref = fid },
+            .global_ref => |gid| .{ .global_ref = .{ .gid = gid.index(), .offset = 0 } },
+            .aggregate => |elems| blk: {
+                const out = try self.alloc.alloc(WireConst, elems.len);
+                for (elems, 0..) |e, i| out[i] = try self.fromConstVal(e);
+                break :blk .{ .aggregate = out };
+            },
+        };
+    }
+
+    fn fromImageRef(self: *ConstLowerer, ref: comptime_value.Value.ImageRef, global_name: []const u8) anyerror!WireConst {
+        return switch (ref) {
+            .global => |gid| .{ .global_ref = .{ .gid = gid.index(), .offset = 0 } },
+            .member => |m| blk: {
+                const off = m.offsetIn(&self.mod.types, self.mod.globals.items[m.global.index()].ty);
+                break :blk .{ .global_ref = .{ .gid = m.global.index(), .offset = @intCast(off) } };
+            },
+            .object => |obj| .{
+                .global_ref = .{
+                    .gid = try self.object_globals.getOrIntern(
+                        self.alloc,
+                        obj,
+                        ObjectCtx{ .lowerer = self, .global_name = global_name },
+                        createObjectGlobal,
+                        initObjectGlobal,
+                    ),
+                    .offset = 0,
+                },
+            },
+        };
+    }
+
+    fn fromValue(self: *ConstLowerer, v: comptime_value.Value, ty: TypeId, global_name: []const u8) anyerror!WireConst {
+        return switch (v) {
+            .int => |x| .{ .int = x },
+            .float => |x| .{ .float = x },
+            .boolean => |x| .{ .boolean = x },
+            .string => |s| .{ .string = self.mod.types.internString(s) },
+            .null_val => .null_val,
+            .undef, .void_val => .undef,
+            .func_ref => |fid| .{ .func_ref = fid },
+            .type_tag => |tid| .{ .int = @intCast(tid.index()) },
+            .image_ref => |ref| try self.fromImageRef(ref, global_name),
+            .aggregate => |elems| blk: {
+                const tt = &self.mod.types;
+                if (comptime_escape.sliceFatPointerType(tt, ty) != null and elems.len == 2) {
+                    const lifted = comptime_escape.liftSliceAggregate(elems, global_name) orelse return error.ComptimeInitFailed;
+                    switch (lifted) {
+                        .image_ref => |ir| {
+                            const out = try self.alloc.alloc(WireConst, 2);
+                            out[0] = try self.fromImageRef(ir.ref, global_name);
+                            out[1] = .{ .int = @intCast(ir.len) };
+                            break :blk .{ .aggregate = out };
+                        },
+                        .bytes => |bytes| {
+                            break :blk .{ .string = self.mod.types.internString(bytes) };
+                        },
+                    }
+                }
+                const out = try self.alloc.alloc(WireConst, elems.len);
+                const head_tag: ?i64 = if (elems.len >= 1) elems[0].asInt() else null;
+                for (elems, 0..) |e, i| {
+                    const fty = aggregateElemType(tt, ty, head_tag, i) orelse {
+                        std.debug.print(
+                            "error: comptime init of '{s}' produced aggregate element {d} with no field type in '{s}'\n",
+                            .{ global_name, i, tt.typeName(ty) },
+                        );
+                        return error.ComptimeInitFailed;
+                    };
+                    out[i] = try self.fromValue(e, fty, global_name);
+                }
+                break :blk .{ .aggregate = out };
+            },
+            .heap_ptr, .byte_ptr, .slot_ptr, .closure => {
+                std.debug.print(
+                    "error: comptime init of '{s}' produced a {s} value, which cannot be serialized as a static constant\n",
+                    .{ global_name, @tagName(v) },
+                );
+                return error.ComptimeInitFailed;
+            },
+        };
+    }
+};
 
 /// Encodes `mod` into a deterministic SXIR v1 byte stream. Only runtime-reachable
 /// function bodies are serialized; unreachable functions keep their header slots so
 /// FuncId indices stay dense and unchanged.
-pub fn encodeModule(alloc: Allocator, mod: *Module) ![]u8 {
+pub fn encodeModule(alloc: Allocator, mod: *Module, src_ctx: comptime_escape.SourceContext) ![]u8 {
     // Evaluate comptime global initializers and intern display/error-tag names
     // before string pool emission so all strings enter the pool first.
     var eval_arena = std.heap.ArenaAllocator.init(alloc);
     defer eval_arena.deinit();
     const scratch = eval_arena.allocator();
 
-    const eval_inits = try scratch.alloc(?ConstantValue, mod.globals.items.len);
+    var lowerer = ConstLowerer{
+        .alloc = scratch,
+        .mod = mod,
+        .object_globals = comptime_escape.ObjectTable(u32).init(scratch),
+    };
+
+    const eval_inits = try scratch.alloc(?WireConst, mod.globals.items.len);
     for (mod.globals.items, 0..) |g, gi| {
-        var init_val = g.init_val;
+        var init_val: ?WireConst = if (g.init_val) |iv| try lowerer.fromConstVal(iv) else null;
         if (g.comptime_func) |fid| {
+            const ev = comptime_vm.tryEval(alloc, mod, fid, &mod.build_config, src_ctx.import_sources, null, .{});
+            defer ev.destroy();
+            const gname = mod.types.getString(g.name);
+            const raw_val = ev.completed() orelse {
+                comptime_escape.reportComptimeFailure(alloc, src_ctx, ev, "comptime init of '{s}' failed: {s}", .{ gname, comptime_vm.last_bail_reason orelse "<unknown>" });
+                return error.ComptimeInitFailed;
+            };
+            const cf_ret = mod.getFunction(fid).ret;
+            const val = comptime_escape.checkComptimeFailable(mod, src_ctx, ev, raw_val, cf_ret, gname) orelse return error.ComptimeInitFailed;
             if (g.ty != .void) {
-                const ev = comptime_vm.tryEval(alloc, mod, fid, &mod.build_config, null, null, .{});
-                defer ev.destroy();
-                if (ev.completed()) |val| {
-                    if (try valueToConst(scratch, mod, val)) |cv| {
-                        init_val = cv;
-                    }
-                }
+                init_val = try lowerer.fromValue(val, g.ty, gname);
             }
         }
         eval_inits[gi] = init_val;
@@ -1157,7 +1358,7 @@ pub fn encodeModule(alloc: Allocator, mod: *Module) ![]u8 {
     }
 
     // Globals
-    try enc.writeU32(@intCast(mod.globals.items.len));
+    try enc.writeU32(@intCast(mod.globals.items.len + lowerer.extra_globals.items.len));
     for (mod.globals.items, 0..) |g, gi| {
         const init_val = eval_inits[gi];
         try enc.writeU32(g.name.index());
@@ -1172,6 +1373,13 @@ pub fn encodeModule(alloc: Allocator, mod: *Module) ![]u8 {
         try enc.writeU8(flags);
         if (g.alignment) |al| try enc.writeU32(al);
         if (init_val) |iv| try enc.writeConst(&mod.types, g.ty, iv);
+    }
+    for (lowerer.extra_globals.items) |sg| {
+        try enc.writeU32(sg.name.index());
+        try enc.writeU32(sg.ty.index());
+        const flags: u8 = if (sg.init_val != null) (1 << 4) else 0;
+        try enc.writeU8(flags);
+        if (sg.init_val) |iv| try enc.writeConst(&mod.types, sg.ty, iv);
     }
 
     // Functions
@@ -1206,7 +1414,7 @@ pub fn encodeModule(alloc: Allocator, mod: *Module) ![]u8 {
                 try enc.writeU32(@intCast(blk.params.len));
                 for (blk.params) |pt| try enc.writeU32(pt.index());
                 try enc.writeU32(@intCast(blk.insts.items.len));
-                for (blk.insts.items) |ins| try encodeInst(&enc, ins);
+                for (blk.insts.items) |ins| try encodeInst(&enc, &mod.types, ins);
             }
         }
     }
@@ -1215,10 +1423,12 @@ pub fn encodeModule(alloc: Allocator, mod: *Module) ![]u8 {
 }
 
 test "optional refs encode with a presence byte" {
+    var tt = TypeTable.init(std.testing.allocator);
+    defer tt.deinit();
     var enc = Encoder{ .alloc = std.testing.allocator };
     defer enc.buf.deinit(std.testing.allocator);
 
-    try encodeInst(&enc, .{
+    try encodeInst(&enc, &tt, .{
         .op = .{ .enum_init = .{ .tag = 7, .payload = .none } },
         .ty = .i64,
     });
@@ -1226,7 +1436,7 @@ test "optional refs encode with a presence byte" {
     try std.testing.expectEqual(@as(u8, 0), enc.buf.items[enc.buf.items.len - 1]);
 
     enc.buf.clearRetainingCapacity();
-    try encodeInst(&enc, .{
+    try encodeInst(&enc, &tt, .{
         .op = .{ .closure_create = .{ .func = inst.FuncId.fromIndex(3), .env = .none } },
         .ty = .i64,
     });
@@ -1234,7 +1444,7 @@ test "optional refs encode with a presence byte" {
     try std.testing.expectEqual(@as(u8, 0), enc.buf.items[enc.buf.items.len - 1]);
 
     enc.buf.clearRetainingCapacity();
-    try encodeInst(&enc, .{
+    try encodeInst(&enc, &tt, .{
         .op = .{ .closure_create = .{ .func = inst.FuncId.fromIndex(3), .env = Ref.fromIndex(9) } },
         .ty = .i64,
     });
@@ -1255,4 +1465,40 @@ test "wire enums pin explicit values for builtins and metadata" {
     try std.testing.expectEqual(@as(u8, 1), @intFromEnum(wireLinkage(.external)));
     try std.testing.expectEqual(@as(u8, 4), @intFromEnum(wireAtomicOrdering(.seqCst)));
     try std.testing.expectEqual(@as(u8, 7), @intFromEnum(wireAtomicRmwKind(.xchg)));
+}
+
+test "aggregateElemType resolves payload types and rejects unknown elements" {
+    var tt = TypeTable.init(std.testing.allocator);
+    defer tt.deinit();
+
+    const s_fields = [_]TypeInfo.StructInfo.Field{
+        .{ .name = tt.internString("a"), .ty = .f32 },
+        .{ .name = tt.internString("b"), .ty = .bool },
+    };
+    const s_ty = tt.intern(.{ .@"struct" = .{ .name = tt.internString("S"), .fields = &s_fields } });
+    try std.testing.expectEqual(@as(?TypeId, .f32), aggregateElemType(&tt, s_ty, null, 0));
+    try std.testing.expectEqual(@as(?TypeId, .bool), aggregateElemType(&tt, s_ty, null, 1));
+    try std.testing.expectEqual(@as(?TypeId, null), aggregateElemType(&tt, s_ty, null, 2));
+
+    const variants = [_]TypeInfo.EnumInfo.Variant{
+        .{ .name = tt.internString("circle"), .payload = .f32 },
+        .{ .name = tt.internString("none"), .payload = .void },
+    };
+    const e_ty = tt.intern(.{ .@"enum" = .{ .name = tt.internString("Shape"), .tag_type = .i32, .variants = &variants } });
+    try std.testing.expectEqual(@as(?TypeId, .i32), aggregateElemType(&tt, e_ty, 0, 0));
+    try std.testing.expectEqual(@as(?TypeId, .f32), aggregateElemType(&tt, e_ty, 0, 1));
+    try std.testing.expectEqual(@as(?TypeId, null), aggregateElemType(&tt, e_ty, 99, 1));
+    try std.testing.expectEqual(@as(?TypeId, null), aggregateElemType(&tt, e_ty, 0, 2));
+
+    const u_fields = [_]TypeInfo.StructInfo.Field{
+        .{ .name = tt.internString("x"), .ty = .f32 },
+    };
+    const u_ty = tt.intern(.{ .@"union" = .{ .name = tt.internString("U"), .fields = &u_fields } });
+    try std.testing.expectEqual(@as(?TypeId, .u8), aggregateElemType(&tt, u_ty, null, 0));
+    try std.testing.expectEqual(@as(?TypeId, null), aggregateElemType(&tt, .i64, null, 0));
+
+    var enc = Encoder{ .alloc = std.testing.allocator };
+    defer enc.buf.deinit(std.testing.allocator);
+    const bad = [_]WireConst{ .{ .int = 99 }, .{ .float = 1.5 } };
+    try std.testing.expectError(error.InvalidConstant, enc.writeConst(&tt, e_ty, .{ .aggregate = &bad }));
 }

@@ -1,0 +1,167 @@
+// Self-hosted SX compiler driver (`sx-boot`).
+//
+// Usage:
+//   sx-boot ir-bin [--arch <arm64|x86_64>] <input.sx> -o <output.sxir>
+//   sx-boot build-native --arch <arm64|x86_64> <input.sx> -o <output_elf>
+
+@import "modules/std.sx";
+@import "modules/std/slice.sx";
+@import "compiler/imports.sx";
+@import "compiler/ir/types.sx";
+@import "compiler/ir/module.sx";
+@import "compiler/ir/serialize.sx";
+@import "compiler/sema/lower.sx";
+@import "compiler/backend/native/sxir.sx";
+@import "compiler/backend/native/x86_64.sx";
+@import "compiler/backend/native/arm64.sx";
+
+Command :: enum u8 {
+    ir_bin = 0;
+    build_native = 1;
+}
+
+Arch :: enum u8 {
+    arm64 = 0;
+    x86_64 = 1;
+}
+
+writeStderr :: (msg: string) {
+    off : i64 = 0;
+    while off < msg.len {
+        n := c.write(2, *msg[off], msg.len - off);
+        if n <= 0 { return; }
+        off += n as i64;
+    }
+}
+
+fail :: (msg: string) -> noreturn {
+    writeStderr("sx-boot: ");
+    writeStderr(msg);
+    writeStderr("\n");
+    process.exit(1);
+}
+
+parseArch :: (name: string) -> ?Arch {
+    if slice.equal(name, "arm64") or slice.equal(name, "aarch64") {
+        return .arm64;
+    }
+    if slice.equal(name, "x86_64") or slice.equal(name, "amd64") {
+        return .x86_64;
+    }
+    return null;
+}
+
+targetForArch :: (arch: Arch) -> imports.TargetInfo {
+    match arch {
+        case .arm64: {
+            return imports.TargetInfo{
+                os = .linux,
+                arch = .aarch64,
+                pointerSize = 8,
+            };
+        }
+        case .x86_64: {
+            return imports.TargetInfo{
+                os = .linux,
+                arch = .x86_64,
+                pointerSize = 8,
+            };
+        }
+    }
+}
+
+main :: () {
+    args := cli.osArgs();
+    defer mem.free(context.allocator, args);
+
+    if args.len < 2 {
+        fail("usage: sx-boot <ir-bin|build-native> [--arch <arm64|x86_64>] <input.sx> -o <output>");
+    }
+
+    exePath : ?string = args[0];
+
+    cmdArg := args[1];
+    cmd : Command = .ir_bin;
+    if slice.equal(cmdArg, "ir-bin") {
+        cmd = .ir_bin;
+    } else if slice.equal(cmdArg, "build-native") {
+        cmd = .build_native;
+    } else {
+        fail(concat("unknown command: ", cmdArg));
+    }
+
+    arch : ?Arch = null;
+    inPath : ?string = null;
+    outPath : ?string = null;
+
+    i : i64 = 2;
+    while i < args.len {
+        a := args[i];
+        if slice.equal(a, "--arch") {
+            if i + 1 >= args.len { fail("--arch requires arm64 or x86_64"); }
+            i += 1;
+            parsed := parseArch(args[i]) ?? fail(concat("unknown arch: ", args[i]));
+            arch = parsed;
+        } else if slice.equal(a, "-o") {
+            if i + 1 >= args.len { fail("-o requires an output path"); }
+            i += 1;
+            outPath = args[i];
+        } else if a.len > 0 and a[0] == '-' {
+            fail(concat("unknown option: ", a));
+        } else {
+            if inPath != null { fail("multiple input files are not supported"); }
+            inPath = a;
+        }
+        i += 1;
+    }
+
+    srcPath := inPath ?? fail("missing input .sx file");
+    dstPath := outPath ?? fail("missing -o <output> path");
+
+    chosenArch : Arch = .arm64;
+    if cmd == .build_native {
+        chosenArch = arch ?? fail("build-native requires --arch <arm64|x86_64>");
+    } else {
+        chosenArch = arch ?? .arm64;
+    }
+
+    target := targetForArch(chosenArch);
+    loadRes := imports.load(srcPath, target, exePath);
+    graph : imports.ProgramGraph = .{};
+    match loadRes {
+        case .ok: |g| { graph = g; }
+        case .err: |msg| fail(msg);
+    }
+
+    lowRes := sema_lower.lowerProgram(*graph);
+    irMod : ir_mod.IrModule = .{};
+    match lowRes {
+        case .ok: |m| { irMod = m; }
+        case .err: |msg| fail(msg);
+    }
+
+    bytes := ir_ser.encodeModule(*irMod);
+    defer bytes.deinit();
+
+    decoded := sxir.decode(bytes.items) ?? fail("internal error: encoded SXIR failed sxir.decode");
+
+    if cmd == .ir_bin {
+        fs.writeFile(dstPath, bytes.items) catch fail(concat("cannot write ", dstPath));
+        return;
+    }
+
+    res := match chosenArch {
+        case .x86_64: x86_64.compile(*decoded);
+        case .arm64:  arm64.compile(*decoded);
+    };
+    elf := match res {
+        case .elf: |b| b;
+        case .err: |msg| fail(msg);
+    };
+    defer elf.deinit();
+
+    fs.writeFile(dstPath, elf.items) catch fail(concat("cannot write ", dstPath));
+    z := mem.cloneZ(context.allocator, dstPath);
+    defer mem.free(context.allocator, z);
+    _ = c.chmod(z, 0o755);
+}

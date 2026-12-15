@@ -1,0 +1,3993 @@
+// Instruction, builtin, call, aggregate, and terminator lowering to LLVM IR.
+
+llvm_ops :: scope {
+    @import "modules/std.sx";
+    @import "modules/std/slice.sx";
+    @import "compiler/backend/native/sxir.sx";
+    @import "compiler/backend/llvm/target.sx";
+    @import "compiler/backend/llvm/irbuf.sx";
+    @import "compiler/backend/llvm/types.sx";
+    @import "compiler/backend/llvm/abi.sx";
+    @import "compiler/backend/llvm/state.sx";
+    @import "compiler/backend/llvm/reflect.sx";
+
+    testsComptime :: (blk: *sxir.BlockRec, condRef: u32) -> bool {
+        if condRef < blk.firstRef { return false; }
+        rel := (condRef - blk.firstRef) as i64;
+        if rel >= blk.insts.len { return false; }
+        return blk.insts.items[rel].op == .is_comptime;
+    }
+
+    orderingName :: (ord: sxir.AtomicOrdering) -> string {
+        match ord {
+            case .relaxed: return "monotonic";
+            case .acquire: return "acquire";
+            case .release: return "release";
+            case .acq_rel: return "acq_rel";
+            case .seq_cst: return "seq_cst";
+        }
+    }
+
+    rmwOpName :: (kind: sxir.AtomicRmwKind, isUnsigned: bool) -> string {
+        match kind {
+            case .add: return "add";
+            case .sub: return "sub";
+            case .bit_and: return "and";
+            case .bit_or: return "or";
+            case .bit_xor: return "xor";
+            case .min: return if isUnsigned then "umin" else "min";
+            case .max: return if isUnsigned then "umax" else "max";
+            case .xchg: return "xchg";
+        }
+    }
+
+    isFloatLanes :: (tc: *llvm_types.TypeCache, llvmTy: u32) -> bool {
+        lt : *llvm_types.LType = tc.get(llvmTy);
+        lane := if lt.kind == .vec_ty then tc.get(lt.elem) else lt;
+        return lane.kind == .f32_ty or lane.kind == .f64_ty;
+    }
+
+    laneIsSigned :: (m: *sxir.Module, irTy: u32, fallback: bool) -> bool {
+        if l := llvm_types.integerLaneLayout(m, irTy) { return l.signed; }
+        return fallback;
+    }
+
+    intIsSigned :: (m: *sxir.Module, irTy: u32, fallback: bool) -> bool {
+        if l := llvm_types.integerLayout(m, irTy) { return l.signed; }
+        return fallback;
+    }
+
+    isGepAggregate :: (tc: *llvm_types.TypeCache, llvmTy: u32) -> bool {
+        k := tc.get(llvmTy).kind;
+        return k == .struct_ty or k == .array_ty or k == .vec_ty;
+    }
+
+    resolveAggregate :: (m: *sxir.Module, irTy: u32) -> u32 {
+        c := llvm_types.canonicalType(m, irTy);
+        tr : *sxir.TypeRec = *m.types.items[c as i64];
+        if tr.kind == .pointer { return tr.elemTy; }
+        return c;
+    }
+
+    resolveGepStructType :: (e: *llvm_state.Emitter, baseRef: u32, optTy: ?u32) -> ?u32 {
+        if bt := optTy {
+            lt := e.tc.toLLVM(resolveAggregate(e.m, bt));
+            if isGepAggregate(*e.tc, lt) { return lt; }
+        }
+        if (baseRef as i64) < e.allocaIrTypes.len {
+            if aty := e.allocaIrTypes.items[baseRef as i64] {
+                lt := e.tc.toLLVM(aty);
+                if isGepAggregate(*e.tc, lt) { return lt; }
+            }
+        }
+        if irTy := e.getRefIrType(baseRef) {
+            resolved := resolveAggregate(e.m, irTy);
+            lt := e.tc.toLLVM(resolved);
+            if isGepAggregate(*e.tc, lt) { return lt; }
+        }
+        return null;
+    }
+
+    membersInPayloadArea :: (m: *sxir.Module, aggIr: u32) -> bool {
+        c := llvm_types.canonicalType(m, aggIr);
+        return m.types.items[c as i64].kind == .enum_ty;
+    }
+
+    optionalShapeOf :: (m: *sxir.Module, irTyOpt: ?u32) -> sxir.OptShape {
+        irTy := irTyOpt ?? return .flag;
+        c := llvm_types.canonicalType(m, irTy);
+        tr : *sxir.TypeRec = *m.types.items[c as i64];
+        if tr.kind != .optional { return .flag; }
+        return tr.optShape;
+    }
+
+    emitInst :: (e: *llvm_state.Emitter, blk: *sxir.BlockRec, ins: *sxir.InstRec) {
+        op := ins.op;
+        match op {
+            case .const_int: emitConstInt(e, ins);
+            case .const_float: emitConstFloat(e, ins);
+            case .const_bool: e.mapRef(.{ name = if ins.i64Val != 0 then "true" else "false", ty = e.tc.ltI1, isConst = true });
+            case .const_string: emitConstString(e, ins);
+            case .const_null: emitConstNull(e, ins);
+            case .const_undef: emitConstUndef(e, ins);
+            case .is_comptime: e.mapRef(.{ name = "false", ty = e.tc.ltI1, isConst = true });
+            case .interp_print_frames: e.advanceRefCounter();
+            case .trace_frame: emitTraceFrame(e);
+            case .trace_resolve: emitTraceResolve(e, ins);
+            case .const_type: {
+                tb : llvm_irbuf.TextBuf = .{};
+                tb.putU32(ins.a);
+                e.mapRef(.{ name = tb.asString(), ty = e.tc.ltI64, isConst = true });
+            }
+            case .open_set_layout: emitOpenSetLayout(e, ins);
+            case .open_set_type_id: emitOpenSetTypeId(e, ins);
+            case .conformance_lookup: emitConformanceLookup(e, ins);
+
+            case .add: emitArithBin(e, ins, "add", "fadd");
+            case .sub: emitArithBin(e, ins, "sub", "fsub");
+            case .mul: emitArithBin(e, ins, "mul", "fmul");
+            case .div: emitDivMod(e, ins, "sdiv", "udiv", "fdiv");
+            case .mod: emitDivMod(e, ins, "srem", "urem", "frem");
+            case .neg: emitNeg(e, ins);
+
+            case .bit_and: emitSimpleBin(e, ins, "and");
+            case .bit_or: emitSimpleBin(e, ins, "or");
+            case .bit_xor: emitSimpleBin(e, ins, "xor");
+            case .bit_not: emitBitNot(e, ins);
+            case .shl: emitSimpleBin(e, ins, "shl");
+            case .shr: emitShr(e, ins);
+
+            case .cmp_eq: emitCmp(e, ins, "eq", "oeq");
+            case .cmp_ne: emitCmp(e, ins, "ne", "une");
+            case .cmp_lt: emitCmpOrdered(e, ins, "slt", "ult", "olt");
+            case .cmp_le: emitCmpOrdered(e, ins, "sle", "ule", "ole");
+            case .cmp_gt: emitCmpOrdered(e, ins, "sgt", "ugt", "ogt");
+            case .cmp_ge: emitCmpOrdered(e, ins, "sge", "uge", "oge");
+            case .str_eq: emitStrCmp(e, ins, true);
+            case .str_ne: emitStrCmp(e, ins, false);
+
+            case .bool_and: emitSimpleBin(e, ins, "and");
+            case .bool_or: emitSimpleBin(e, ins, "or");
+            case .bool_not: emitBoolNot(e, ins);
+
+            case .widen: emitWidenNarrow(e, ins);
+            case .narrow: emitWidenNarrow(e, ins);
+            case .bitcast: emitBitcast(e, ins);
+            case .int_to_float: emitIntToFloat(e, ins);
+            case .float_to_int: emitFloatToInt(e, ins);
+
+            case .alloca: emitAlloca(e, ins);
+            case .load: emitLoad(e, ins, false);
+            case .store: emitStore(e, ins, false);
+            case .volatile_load: emitLoad(e, ins, true);
+            case .volatile_store: emitStore(e, ins, true);
+
+            case .va_start: emitVaLifetime(e, ins.a, "@llvm.va_start.p0");
+            case .va_end: emitVaLifetime(e, ins.a, "@llvm.va_end.p0");
+            case .va_copy: emitVaCopy(e, ins);
+            case .va_arg: emitVaArg(e, ins);
+            case .va_place: emitVaPlace(e, ins);
+            case .va_pass: emitVaPass(e, ins);
+
+            case .atomic_load: emitAtomicLoad(e, ins);
+            case .atomic_store: emitAtomicStore(e, ins);
+            case .atomic_rmw: emitAtomicRmw(e, ins);
+            case .atomic_cmpxchg: emitAtomicCmpxchg(e, ins);
+            case .atomic_fence: emitAtomicFence(e, ins);
+
+            case .struct_init: emitStructInit(e, ins);
+            case .struct_get: emitStructGet(e, ins);
+            case .struct_gep: emitStructGep(e, ins);
+            case .enum_init: emitEnumInit(e, ins);
+            case .enum_tag: emitEnumTag(e, ins);
+            case .enum_payload: emitEnumPayload(e, ins);
+            case .union_get: emitUnionGet(e, ins);
+            case .union_gep: emitUnionGep(e, ins);
+
+            case .index_get: emitIndexGet(e, ins);
+            case .index_gep: emitIndexGep(e, ins);
+            case .length: emitLength(e, ins);
+            case .data_ptr: emitDataPtr(e, ins);
+            case .subslice: emitSubslice(e, ins);
+            case .array_to_slice: emitArrayToSlice(e, ins);
+
+            case .optional_wrap: emitOptionalWrap(e, ins);
+            case .optional_unwrap: emitOptionalUnwrap(e, ins);
+            case .optional_has_value: emitOptionalHasValue(e, ins);
+            case .optional_coalesce: emitOptionalCoalesce(e, ins);
+
+            case .addr_of: e.mapRef(e.resolveRef(ins.a));
+            case .deref: emitLoad(e, ins, false);
+
+            case .vec_splat: emitVecSplat(e, ins);
+            case .vec_extract: emitVecExtract(e, ins);
+            case .vec_insert: emitVecInsert(e, ins);
+
+            case .call: emitCall(e, ins);
+            case .call_indirect: emitCallIndirect(e, ins);
+            case .call_closure: emitCallClosure(e, ins);
+            case .call_builtin: emitCallBuiltin(e, ins);
+            case .inline_asm: emitInlineAsm(e, ins);
+
+            case .closure_create: emitClosureCreate(e, ins);
+            case .global_get: emitGlobalGet(e, ins);
+            case .global_addr: emitGlobalAddr(e, ins);
+            case .global_set: emitGlobalSet(e, ins);
+            case .func_ref: emitFuncRef(e, ins);
+            case .block_param: emitBlockParam(e, ins);
+
+            case .box_any: emitBoxAny(e, ins);
+            case .unbox_any: emitUnboxAny(e, ins);
+            case .any_data: emitAnyData(e, ins);
+            case .make_any: emitMakeAny(e, ins);
+
+            case .error_member_name_get: emitErrorMemberString(e, ins.a, llvm_reflect.ensureTagNameArray(e));
+            case .error_name_get: emitErrorMemberString(e, ins.a, llvm_reflect.ensureTagQualNameArray(e));
+            case .error_owner_get: emitErrorOwnerGet(e, ins);
+            case .error_payload_view: emitErrorPayloadView(e, ins);
+
+            case .br: emitBr(e, ins);
+            case .cond_br: emitCondBr(e, blk, ins);
+            case .switch_br: emitSwitchBr(e, ins);
+            case .ret: emitRet(e, ins);
+            case .ret_void: emitRetVoid(e);
+            case .unreachable_op: {
+                e.setTerm(.unreachable_t);
+                e.advanceRefCounter();
+            }
+
+            else: {
+                e.setErr(concat("unsupported opcode: ", sxir.opName(op)));
+            }
+        }
+    }
+
+    emitConstInt :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        lt := e.tc.toLLVM(ins.ty);
+        l : *llvm_types.LType = e.tc.get(lt);
+        if l.kind == .int_ty {
+            e.mapRef(.{ name = llvm_irbuf.formatIntConst(l.bits, ins.i64Val), ty = lt, isConst = true });
+        } else if l.kind == .ptr_ty {
+            if ins.i64Val == 0 {
+                e.mapRef(.{ name = "null", ty = lt, isConst = true });
+            } else {
+                tb : llvm_irbuf.TextBuf = .{};
+                tb.puts("inttoptr (i64 ");
+                tb.putI64(ins.i64Val);
+                tb.puts(" to ptr)");
+                e.mapRef(.{ name = tb.asString(), ty = lt, isConst = true });
+            }
+        } else if llvm_types.isPayloadCarryingChannel(e.m, ins.ty) {
+            f0 := l.fields.items[0];
+            f1 := l.fields.items[1];
+            tb : llvm_irbuf.TextBuf = .{};
+            tb.puts("{ ");
+            tb.puts(e.tc.textOf(f0));
+            tb.putc(' ');
+            tb.puts(llvm_irbuf.formatIntConst(e.tc.get(f0).bits, ins.i64Val));
+            tb.puts(", ");
+            tb.puts(e.tc.textOf(f1));
+            tb.puts(" zeroinitializer }");
+            e.mapRef(e.constantOf(ins.ty, tb.asString()));
+        } else if l.kind == .void_ty and ins.i64Val == 0 {
+            e.mapRef(.{ name = "0", ty = e.tc.ltI64, isConst = true });
+        } else if ins.i64Val == 0 and (ins.ty == llvm_types.TYPE_ANY or l.kind == .f32_ty or l.kind == .f64_ty) {
+            e.mapRef(.{ name = if l.kind == .f32_ty or l.kind == .f64_ty then "0.0" else "zeroinitializer", ty = lt, isConst = true });
+        } else {
+            e.setErr(concat("const_int for unsupported LLVM type: ", l.text));
+        }
+    }
+
+    emitConstFloat :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        lt := e.tc.toLLVM(ins.ty);
+        tb : llvm_irbuf.TextBuf = .{};
+        if lt == e.tc.ltF32 {
+            bits32 := (@reinterpret(u64, ins.i64Val) & 0xFFFFFFFF) as u32;
+            tb.putHexFloat32(bits32);
+        } else {
+            tb.putHexFloat64(@reinterpret(u64, ins.i64Val));
+        }
+        e.mapRef(.{ name = tb.asString(), ty = lt, isConst = true });
+    }
+
+    emitConstString :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        s := e.m.strings.items[ins.a as i64];
+        cTy := llvm_types.canonicalType(e.m, ins.ty);
+        tr : *sxir.TypeRec = *e.m.types.items[cTy as i64];
+        if tr.kind == .array {
+            tb : llvm_irbuf.TextBuf = .{};
+            tb.putLlvmStringLiteral(s, tr.sentinel != null);
+            e.mapRef(e.constantOf(ins.ty, tb.asString()));
+            return;
+        }
+        sym := e.internStringSym(ins.a);
+        lt := e.tc.toLLVM(ins.ty);
+        if lt == e.tc.ltPtr {
+            e.mapRef(.{ name = sym, ty = e.tc.ltPtr, isConstGlobal = true, isConst = true });
+            return;
+        }
+        lenLt := e.tc.get(lt).fields.items[1];
+        tb : llvm_irbuf.TextBuf = .{};
+        tb.puts("{ ptr ");
+        tb.puts(sym);
+        tb.puts(", ");
+        tb.puts(e.tc.textOf(lenLt));
+        tb.putc(' ');
+        tb.putI64(s.len);
+        tb.puts(" }");
+        e.mapRef(.{ name = tb.asString(), ty = lt, isConst = true });
+    }
+
+    emitConstNull :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        if ins.ty == llvm_types.TYPE_VOID {
+            e.mapRef(.{ name = "null", ty = e.tc.ltPtr, isConst = true });
+            return;
+        }
+        e.mapRef(e.constantOf(ins.ty, e.nullConstText(ins.ty, e.tc.toLLVM(ins.ty))));
+    }
+
+    emitConstUndef :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        if e.tc.isMemoryResident(ins.ty) {
+            if (e.curRefCounter as i64) < e.refUndef.len {
+                e.refUndef.items[e.curRefCounter as i64] = true;
+            }
+            e.mapRef(e.residentSlot(ins.ty));
+            return;
+        }
+        if ins.ty == llvm_types.TYPE_VOID or ins.ty == llvm_types.TYPE_NORETURN {
+            e.mapRef(.{ name = "undef", ty = e.tc.ltI64, isConst = true });
+            return;
+        }
+        e.mapRef(.{ name = "undef", ty = e.tc.toLLVM(ins.ty), isConst = true });
+    }
+
+    emitTraceFrame :: (e: *llvm_state.Emitter) {
+        fnameSid := e.m.funcs.items[e.curFuncIdx as i64].name;
+        fname := e.m.strings.items[fnameSid as i64];
+        fnSym := e.internStringSym(fnameSid);
+        emptySym := e.emitPrivateBytes("");
+        tb : llvm_irbuf.TextBuf = .{};
+        tb.puts("{ { ptr, i64 } { ptr ");
+        tb.puts(emptySym);
+        tb.puts(", i64 0 }, i32 1, i32 1, { ptr, i64 } { ptr ");
+        tb.puts(fnSym);
+        tb.puts(", i64 ");
+        tb.putI64(fname.len);
+        tb.puts(" }, { ptr, i64 } { ptr ");
+        tb.puts(emptySym);
+        tb.puts(", i64 0 } }");
+        g := e.emitConstGlobal(e.tc.ltFrame, tb.asString(), 8);
+        e.mapRef(e.buildCast("ptrtoint", g, e.tc.ltI64));
+    }
+
+    emitTraceResolve :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        raw := e.resolveRef(ins.a);
+        p := e.buildCast("inttoptr", raw, e.tc.ltPtr);
+        e.mapRef(e.buildLoadRaw(e.tc.ltFrame, p.name, false));
+    }
+
+    emitOpenSetLayout :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        tr : *sxir.TypeRec = *e.m.types.items[ins.a as i64];
+        val : u32 = if ins.aux == 0 then tr.size else tr.align;
+        tb : llvm_irbuf.TextBuf = .{};
+        tb.putU32(val);
+        e.mapRef(.{ name = tb.asString(), ty = e.tc.ltI64, isConst = true });
+    }
+
+    emitOpenSetTypeId :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        gsym := e.globalSyms.items[ins.c as i64] ?? {
+            e.setErr("open_set_type_id references unavailable global");
+            return;
+        };
+        tag := e.resolveRef(ins.b);
+        slot := e.nextTmp();
+        b := e.curBody();
+        b.puts("  ");
+        b.puts(slot);
+        b.puts(" = getelementptr inbounds i64, ptr ");
+        b.puts(gsym);
+        b.puts(", i64 ");
+        b.puts(tag.name);
+        b.putc('\n');
+        e.mapRef(e.buildLoadRaw(e.tc.ltI64, slot, false));
+    }
+
+    emitConformanceLookup :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        gsym := e.globalSyms.items[ins.c as i64] ?? {
+            e.setErr("conformance_lookup references unavailable global");
+            return;
+        };
+        gTy := llvm_types.canonicalType(e.m, e.m.globals.items[ins.c as i64].ty);
+        gTr : *sxir.TypeRec = *e.m.types.items[gTy as i64];
+        n : u64 = if gTr.kind == .array then gTr.count as u64 else 0;
+        rowLt := if ins.aux == 0 then e.tc.ltPtr else e.tc.ltI1;
+        tag := e.resolveRef(ins.b);
+        nTb : llvm_irbuf.TextBuf = .{};
+        nTb.putU64(n);
+        inRange := e.buildICmp("ult", tag, .{ name = nTb.asString(), ty = e.tc.ltI64, isConst = true });
+        safe := e.buildSelect(inRange, tag, .{ name = "0", ty = e.tc.ltI64, isConst = true });
+        slot := e.nextTmp();
+        b := e.curBody();
+        b.puts("  ");
+        b.puts(slot);
+        b.puts(" = getelementptr inbounds ");
+        b.puts(e.tc.textOf(rowLt));
+        b.puts(", ptr ");
+        b.puts(gsym);
+        b.puts(", i64 ");
+        b.puts(safe.name);
+        b.putc('\n');
+        row := e.buildLoadRaw(rowLt, slot, false);
+        e.mapRef(e.buildSelect(inRange, row, e.zeroVal(rowLt)));
+    }
+
+    emitArithBin :: (e: *llvm_state.Emitter, ins: *sxir.InstRec, intOp: string, fltOp: string) {
+        lhs := e.resolveRef(ins.a);
+        rhs := e.resolveRef(ins.b);
+        if lhs.ty != rhs.ty { rhs = e.coerceArg(rhs, lhs.ty); }
+        op := if llvm_types.isFloatOrVecFloat(e.m, ins.ty) then fltOp else intOp;
+        e.mapRef(e.buildBinOp(op, lhs, rhs));
+    }
+
+    emitDivMod :: (e: *llvm_state.Emitter, ins: *sxir.InstRec, sOp: string, uOp: string, fOp: string) {
+        lhs := e.resolveRef(ins.a);
+        rhs := e.resolveRef(ins.b);
+        if lhs.ty != rhs.ty { rhs = e.coerceArg(rhs, lhs.ty); }
+        if llvm_types.isFloatOrVecFloat(e.m, ins.ty) {
+            e.mapRef(e.buildBinOp(fOp, lhs, rhs));
+            return;
+        }
+        signed := laneIsSigned(e.m, ins.ty, true);
+        e.mapRef(e.buildBinOp(if signed then sOp else uOp, lhs, rhs));
+    }
+
+    emitNeg :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        op := e.resolveRef(ins.a);
+        if llvm_types.isFloatOrVecFloat(e.m, ins.ty) {
+            res := e.nextTmp();
+            b := e.curBody();
+            b.puts("  ");
+            b.puts(res);
+            b.puts(" = fneg ");
+            b.puts(e.tc.textOf(op.ty));
+            b.putc(' ');
+            b.puts(op.name);
+            b.putc('\n');
+            e.mapRef(.{ name = res, ty = op.ty });
+            return;
+        }
+        e.mapRef(e.buildBinOp("sub", e.zeroVal(op.ty), op));
+    }
+
+    emitSimpleBin :: (e: *llvm_state.Emitter, ins: *sxir.InstRec, op: string) {
+        lhs := e.resolveRef(ins.a);
+        rhs := e.resolveRef(ins.b);
+        if lhs.ty != rhs.ty { rhs = e.coerceArg(rhs, lhs.ty); }
+        e.mapRef(e.buildBinOp(op, lhs, rhs));
+    }
+
+    emitBitNot :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        op := e.resolveRef(ins.a);
+        if llvm_types.isBoolVector(e.m, ins.ty) {
+            lt : *llvm_types.LType = e.tc.get(op.ty);
+            onesTb : llvm_irbuf.TextBuf = .{};
+            onesTb.putc('<');
+            i : u64 = 0;
+            while i < lt.count {
+                if i > 0 { onesTb.puts(", "); }
+                onesTb.puts("i8 1");
+                i += 1;
+            }
+            onesTb.putc('>');
+            e.mapRef(e.buildBinOp("xor", op, .{ name = onesTb.asString(), ty = op.ty, isConst = true }));
+            return;
+        }
+        lt : *llvm_types.LType = e.tc.get(op.ty);
+        if lt.kind == .vec_ty {
+            onesTb : llvm_irbuf.TextBuf = .{};
+            onesTb.putc('<');
+            elText := e.tc.textOf(lt.elem);
+            i : u64 = 0;
+            while i < lt.count {
+                if i > 0 { onesTb.puts(", "); }
+                onesTb.puts(elText);
+                onesTb.puts(" -1");
+                i += 1;
+            }
+            onesTb.putc('>');
+            e.mapRef(e.buildBinOp("xor", op, .{ name = onesTb.asString(), ty = op.ty, isConst = true }));
+            return;
+        }
+        maskStr := if lt.bits == 1 then "true" else "-1";
+        e.mapRef(e.buildBinOp("xor", op, .{ name = maskStr, ty = op.ty, isConst = true }));
+    }
+
+    emitShr :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        lhs := e.resolveRef(ins.a);
+        rhs := e.resolveRef(ins.b);
+        if lhs.ty != rhs.ty { rhs = e.coerceArg(rhs, lhs.ty); }
+        signed := laneIsSigned(e.m, ins.ty, false);
+        e.mapRef(e.buildBinOp(if signed then "ashr" else "lshr", lhs, rhs));
+    }
+
+    emitBoolNot :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        op := e.coerceArg(e.resolveRef(ins.a), e.tc.ltI1);
+        e.mapRef(e.buildBinOp("xor", op, .{ name = "true", ty = e.tc.ltI1, isConst = true }));
+    }
+
+    scalarForCmp :: (e: *llvm_state.Emitter, val: llvm_state.Val, irTyOpt: ?u32) -> ?llvm_state.Val {
+        lt : *llvm_types.LType = e.tc.get(val.ty);
+        if lt.fields.len == 1 {
+            return e.buildExtractValue(val, 0);
+        }
+        irTy := irTyOpt ?? return null;
+        if !llvm_types.isPayloadCarryingChannel(e.m, irTy) { return null; }
+        return e.channelTag(val, irTy);
+    }
+
+    mapCompare :: (e: *llvm_state.Emitter, res: llvm_state.Val, insTy: u32) {
+        if e.tc.get(res.ty).kind != .vec_ty {
+            e.mapRef(res);
+            return;
+        }
+        e.mapRef(e.buildCast("zext", res, e.tc.toLLVM(insTy)));
+    }
+
+    emitCmp :: (e: *llvm_state.Emitter, ins: *sxir.InstRec, intPred: string, fltPred: string) {
+        lhs := e.resolveRef(ins.a);
+        rhs := e.resolveRef(ins.b);
+        lhsIr := e.getRefIrType(ins.a);
+        rhsIr := e.getRefIrType(ins.b);
+
+        if e.isMemoryResidentRef(ins.a) {
+            if li := lhsIr { lhs = e.residentTag(lhs, li); }
+        }
+        if e.isMemoryResidentRef(ins.b) {
+            if ri := rhsIr { rhs = e.residentTag(rhs, ri); }
+        }
+        if li := lhsIr {
+            if ri := rhsIr {
+                if li == llvm_types.TYPE_TYPE_VALUE and ri == llvm_types.TYPE_TYPE_VALUE {
+                    lhs = llvm_reflect.scalarTableRead(e, .canonical_type, lhs);
+                    rhs = llvm_reflect.scalarTableRead(e, .canonical_type, rhs);
+                }
+            }
+        }
+
+        lk := e.tc.get(lhs.ty).kind;
+        rk := e.tc.get(rhs.ty).kind;
+        if lk == .struct_ty and rk != .struct_ty {
+            if sc := scalarForCmp(e, lhs, lhsIr) {
+                lhs = sc;
+                lk = e.tc.get(lhs.ty).kind;
+            }
+        } else if rk == .struct_ty and lk != .struct_ty {
+            if sc := scalarForCmp(e, rhs, rhsIr) {
+                rhs = sc;
+                rk = e.tc.get(rhs.ty).kind;
+            }
+        }
+
+        if lk == .struct_ty and rk == .struct_ty {
+            st : *llvm_types.LType = e.tc.get(lhs.ty);
+            if st.fields.len >= 2 {
+                isEq := slice.equal(intPred, "eq");
+                f0L := e.buildExtractValue(lhs, 0);
+                f0R := e.buildExtractValue(rhs, 0);
+                cmp0 := if isFloatLanes(*e.tc, f0L.ty) then e.buildFCmp(fltPred, f0L, f0R) else e.buildICmp(intPred, f0L, f0R);
+                if e.tc.get(st.fields.items[1]).kind == .array_ty {
+                    e.mapRef(cmp0);
+                    return;
+                }
+                f1L := e.buildExtractValue(lhs, 1);
+                f1R := e.buildExtractValue(rhs, 1);
+                cmp1 := if isFloatLanes(*e.tc, f1L.ty) then e.buildFCmp(fltPred, f1L, f1R) else e.buildICmp(intPred, f1L, f1R);
+                e.mapRef(e.buildBinOp(if isEq then "and" else "or", cmp0, cmp1));
+                return;
+            }
+        }
+
+        if lk == .int_ty and rk == .int_ty {
+            lw := e.tc.get(lhs.ty).bits;
+            rw := e.tc.get(rhs.ty).bits;
+            if lw < rw {
+                if li := lhsIr {
+                    if ri := rhsIr {
+                        lhs = e.emitConversion(lhs, li, ri, rhs.ty);
+                    } else {
+                        lhs = e.coerceArg(lhs, rhs.ty);
+                    }
+                } else {
+                    lhs = e.coerceArg(lhs, rhs.ty);
+                }
+            } else if rw < lw {
+                if li := lhsIr {
+                    if ri := rhsIr {
+                        rhs = e.emitConversion(rhs, ri, li, lhs.ty);
+                    } else {
+                        rhs = e.coerceArg(rhs, lhs.ty);
+                    }
+                } else {
+                    rhs = e.coerceArg(rhs, lhs.ty);
+                }
+            }
+        }
+        if lk == .ptr_ty and rk == .int_ty {
+            rhs = .{ name = "null", ty = lhs.ty, isConst = true };
+        } else if lk == .int_ty and rk == .ptr_ty {
+            lhs = .{ name = "null", ty = rhs.ty, isConst = true };
+        }
+        if lhs.ty != rhs.ty { rhs = e.coerceArg(rhs, lhs.ty); }
+        res := if isFloatLanes(*e.tc, lhs.ty) then e.buildFCmp(fltPred, lhs, rhs) else e.buildICmp(intPred, lhs, rhs);
+        mapCompare(e, res, ins.ty);
+    }
+
+    emitCmpOrdered :: (e: *llvm_state.Emitter, ins: *sxir.InstRec, sPred: string, uPred: string, fPred: string) {
+        lhs := e.resolveRef(ins.a);
+        rhs := e.resolveRef(ins.b);
+        lhsIr := e.getRefIrType(ins.a);
+        rhsIr := e.getRefIrType(ins.b);
+        isUnsigned := false;
+        if li := lhsIr {
+            if l := llvm_types.integerLaneLayout(e.m, li) {
+                if !l.signed { isUnsigned = true; }
+            }
+        }
+        if ri := rhsIr {
+            if r := llvm_types.integerLaneLayout(e.m, ri) {
+                if !r.signed { isUnsigned = true; }
+            }
+        }
+        lk := e.tc.get(lhs.ty).kind;
+        rk := e.tc.get(rhs.ty).kind;
+        if lk == .int_ty and rk == .int_ty {
+            lw := e.tc.get(lhs.ty).bits;
+            rw := e.tc.get(rhs.ty).bits;
+            if lw < rw {
+                if li := lhsIr {
+                    if ri := rhsIr { lhs = e.emitConversion(lhs, li, ri, rhs.ty); }
+                }
+            } else if rw < lw {
+                if li := lhsIr {
+                    if ri := rhsIr { rhs = e.emitConversion(rhs, ri, li, lhs.ty); }
+                }
+            }
+        }
+        if lhs.ty != rhs.ty { rhs = e.coerceArg(rhs, lhs.ty); }
+        res := if isFloatLanes(*e.tc, lhs.ty)
+            then e.buildFCmp(fPred, lhs, rhs)
+            else e.buildICmp(if isUnsigned then uPred else sPred, lhs, rhs);
+        mapCompare(e, res, ins.ty);
+    }
+
+    emitStrCmp :: (e: *llvm_state.Emitter, ins: *sxir.InstRec, isEq: bool) {
+        lhs := e.resolveRef(ins.a);
+        rhs := e.resolveRef(ins.b);
+        elemSize := ins.c as u64;
+        lhsPtr := e.buildExtractValue(lhs, 0);
+        lhsLen := e.coerceArg(e.buildExtractValue(lhs, 1), e.tc.ltSizeT);
+        rhsPtr := e.buildExtractValue(rhs, 0);
+        rhsLen := e.coerceArg(e.buildExtractValue(rhs, 1), e.tc.ltSizeT);
+
+        lenEq := e.buildICmp("eq", lhsLen, rhsLen);
+        fromBlk := e.curBlockIdx;
+        nonEmptyBlk := e.addBlock(e.nextSubLabel("str.ne."));
+        memcmpBlk := e.addBlock(e.nextSubLabel("str.mc."));
+        mergeBlk := e.addBlock(e.nextSubLabel("str.mg."));
+
+        e.setTerm(.cond_br(.{ condName = lenEq.name, thenBlock = nonEmptyBlk, elseBlock = mergeBlk }));
+
+        e.curBlockIdx = nonEmptyBlk;
+        isEmpty := e.buildICmp("eq", lhsLen, e.zeroVal(e.tc.ltSizeT));
+        e.setTerm(.cond_br(.{ condName = isEmpty.name, thenBlock = mergeBlk, elseBlock = memcmpBlk }));
+
+        e.curBlockIdx = memcmpBlk;
+        e.ensureMemcmpDecl();
+        cmpLen := lhsLen;
+        if elemSize != 1 {
+            esTb : llvm_irbuf.TextBuf = .{};
+            esTb.putU64(elemSize);
+            cmpLen = e.buildBinOp("mul", lhsLen, .{ name = esTb.asString(), ty = e.tc.ltSizeT, isConst = true });
+        }
+        mcRes := e.nextTmp();
+        b := e.curBody();
+        b.puts("  ");
+        b.puts(mcRes);
+        b.puts(" = call i32 @memcmp(ptr ");
+        b.puts(lhsPtr.name);
+        b.puts(", ptr ");
+        b.puts(rhsPtr.name);
+        b.puts(", ");
+        b.puts(e.tc.textOf(e.tc.ltSizeT));
+        b.putc(' ');
+        b.puts(cmpLen.name);
+        b.puts(")\n");
+        ceq := e.buildICmp("eq", .{ name = mcRes, ty = e.tc.ltI32 }, .{ name = "0", ty = e.tc.ltI32, isConst = true });
+        e.setTerm(.br(mergeBlk));
+
+        e.curBlockIdx = mergeBlk;
+        phiRes := e.nextTmp();
+        phi : llvm_state.PhiNode = .{ resName = phiRes, ty = e.tc.ltI1 };
+        phi.incomings.append(.{ valName = "false", predBlock = fromBlk });
+        phi.incomings.append(.{ valName = "true", predBlock = nonEmptyBlk });
+        phi.incomings.append(.{ valName = ceq.name, predBlock = memcmpBlk });
+        e.blocks.items[mergeBlk].phis.append(phi);
+
+        phiVal : llvm_state.Val = .{ name = phiRes, ty = e.tc.ltI1 };
+        if isEq {
+            e.mapRef(phiVal);
+        } else {
+            e.mapRef(e.buildBinOp("xor", phiVal, .{ name = "true", ty = e.tc.ltI1, isConst = true }));
+        }
+    }
+
+    emitWidenNarrow :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        operand := e.resolveRef(ins.a);
+        toLt := e.tc.toLLVM(ins.c);
+        e.mapRef(e.emitConversion(operand, ins.b, ins.c, toLt));
+    }
+
+    emitBitcast :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        operand := e.resolveRef(ins.a);
+        toLt := e.tc.toLLVM(ins.c);
+        fk := e.tc.get(operand.ty).kind;
+        tk := e.tc.get(toLt).kind;
+        if fk == .ptr_ty and tk == .int_ty {
+            i64v := e.buildCast("ptrtoint", operand, e.tc.ltI64);
+            w := e.tc.get(toLt).bits;
+            if w == 64 {
+                e.mapRef(i64v);
+            } else if w < 64 {
+                e.mapRef(e.buildCast("trunc", i64v, toLt));
+            } else {
+                e.mapRef(e.buildCast("zext", i64v, toLt));
+            }
+        } else if fk == .int_ty and tk == .ptr_ty {
+            e.mapRef(e.buildCast("inttoptr", operand, toLt));
+        } else if llvm_types.isPayloadCarryingChannel(e.m, ins.c) {
+            e.mapRef(e.channelRetype(operand, ins.b, ins.c));
+        } else if llvm_types.isPayloadCarryingChannel(e.m, ins.b) {
+            e.mapRef(e.coerceArg(e.channelTag(operand, ins.b), toLt));
+        } else if operand.ty == toLt {
+            e.mapRef(operand);
+        } else if fk == .struct_ty or tk == .struct_ty or fk == .array_ty or tk == .array_ty {
+            e.mapRef(e.bitPunViaStack(operand, toLt));
+        } else {
+            e.mapRef(e.buildCast("bitcast", operand, toLt));
+        }
+    }
+
+    emitIntToFloat :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        operand := e.resolveRef(ins.a);
+        toLt := e.tc.toLLVM(ins.c);
+        signed := laneIsSigned(e.m, ins.b, true);
+        e.mapRef(e.buildCast(if signed then "sitofp" else "uitofp", operand, toLt));
+    }
+
+    emitFloatToInt :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        operand := e.resolveRef(ins.a);
+        toLt := e.tc.toLLVM(ins.c);
+        signed := laneIsSigned(e.m, ins.c, true);
+        e.mapRef(e.buildCast(if signed then "fptosi" else "fptoui", operand, toLt));
+    }
+
+    emitAlloca :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        if (e.curRefCounter as i64) < e.allocaIrTypes.len {
+            e.allocaIrTypes.items[e.curRefCounter as i64] = ins.a;
+        }
+        lt := e.tc.fieldLLVM(ins.a);
+        e.mapRef(e.buildEntryAlloca(lt, ins.b as u64));
+    }
+
+    emitLoad :: (e: *llvm_state.Emitter, ins: *sxir.InstRec, isVolatile: bool) {
+        ptr := e.resolveRef(ins.a);
+        if e.tc.get(ptr.ty).kind != .ptr_ty {
+            e.setErr("load operand is not a pointer");
+            return;
+        }
+        if ins.ty == llvm_types.TYPE_VOID {
+            e.mapRef(e.undefOf(ins.ty));
+            return;
+        }
+        e.mapRef(e.buildLoad(ins.ty, ptr, isVolatile));
+    }
+
+    emitStore :: (e: *llvm_state.Emitter, ins: *sxir.InstRec, isVolatile: bool) {
+        ptr := e.resolveRef(ins.a);
+        if e.tc.get(ptr.ty).kind != .ptr_ty {
+            e.setErr("store target is not a pointer");
+            return;
+        }
+        if valIr := e.getRefIrType(ins.b) {
+            if valIr == llvm_types.TYPE_VOID {
+                e.advanceRefCounter();
+                return;
+            }
+        }
+        val := e.resolveRef(ins.b);
+        if val.ty == e.tc.ltVoid {
+            e.advanceRefCounter();
+            return;
+        }
+        if isVolatile {
+            vty := ins.optTy ?? (e.getRefIrType(ins.b) ?? llvm_types.TYPE_VOID);
+            if vty != llvm_types.TYPE_VOID and e.tc.isMemoryResident(vty) {
+                if (ins.b as i64) >= e.refUndef.len or !e.refUndef.items[ins.b as i64] {
+                    e.copyBytes(ptr.name, val.name, e.tc.toLLVM(vty), true);
+                }
+                e.advanceRefCounter();
+                return;
+            }
+            if vty != llvm_types.TYPE_VOID {
+                e.buildStore(vty, val, ptr.name, true);
+            } else {
+                e.buildStoreRaw(val, ptr.name, true);
+            }
+            e.advanceRefCounter();
+            return;
+        }
+        if valIr := e.getRefIrType(ins.b) {
+            if e.tc.isMemoryResident(valIr) {
+                e.writeResident(ptr.name, ins.b, valIr);
+                e.advanceRefCounter();
+                return;
+            }
+        }
+        pointee : ?u32 = null;
+        if ptrIr := e.getRefIrType(ins.a) {
+            cPtr := llvm_types.canonicalType(e.m, ptrIr);
+            tr : *sxir.TypeRec = *e.m.types.items[cPtr as i64];
+            if tr.kind == .pointer { pointee = tr.elemTy; }
+        }
+        if pt := pointee {
+            if pt != llvm_types.TYPE_VOID {
+                e.buildStore(pt, val, ptr.name, false);
+            }
+        } else if vt := ins.optTy {
+            e.buildStore(vt, val, ptr.name, false);
+        } else {
+            e.buildStoreRaw(val, ptr.name, false);
+        }
+        e.advanceRefCounter();
+    }
+
+    emitVaLifetime :: (e: *llvm_state.Emitter, operand: u32, intrinsicSym: string) {
+        cursor := e.resolveRef(operand);
+        if e.tc.get(cursor.ty).kind != .ptr_ty {
+            e.setErr("va intrinsic operand is not a pointer");
+            return;
+        }
+        e.ensureDecl(intrinsicSym, concat(concat("declare void ", intrinsicSym), "(ptr)"));
+        b := e.curBody();
+        b.puts("  call void ");
+        b.puts(intrinsicSym);
+        b.puts("(ptr ");
+        b.puts(cursor.name);
+        b.puts(")\n");
+        e.advanceRefCounter();
+    }
+
+    emitVaCopy :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        dst := e.resolveRef(ins.a);
+        src := e.resolveRef(ins.b);
+        if e.tc.get(dst.ty).kind != .ptr_ty or e.tc.get(src.ty).kind != .ptr_ty {
+            e.setErr("va_copy operand is not a pointer");
+            return;
+        }
+        e.ensureDecl("@llvm.va_copy.p0", "declare void @llvm.va_copy.p0(ptr, ptr)");
+        b := e.curBody();
+        b.puts("  call void @llvm.va_copy.p0(ptr ");
+        b.puts(dst.name);
+        b.puts(", ptr ");
+        b.puts(src.name);
+        b.puts(")\n");
+        e.advanceRefCounter();
+    }
+
+    emitVaArg :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        cursor := e.resolveRef(ins.a);
+        lt := e.tc.toLLVM(ins.ty);
+        if e.tc.get(cursor.ty).kind != .ptr_ty {
+            e.setErr("va_arg operand is not a pointer");
+            return;
+        }
+        if llvm_target.isX86_64(e.tgt) and !llvm_target.isWin64(e.tgt) {
+            e.mapRef(emitSysVX86VaArg(e, cursor, lt));
+            return;
+        }
+        res := e.nextTmp();
+        b := e.curBody();
+        b.puts("  ");
+        b.puts(res);
+        b.puts(" = va_arg ptr ");
+        b.puts(cursor.name);
+        b.puts(", ");
+        b.puts(e.tc.textOf(lt));
+        b.putc('\n');
+        e.mapRef(.{ name = res, ty = lt });
+    }
+
+    emitSysVX86VaArg :: (e: *llvm_state.Emitter, cursor: llvm_state.Val, lt: u32) -> llvm_state.Val {
+        k := e.tc.get(lt).kind;
+        isFp := k == .f32_ty or k == .f64_ty;
+        offByte : u64 = if isFp then 4 else 0;
+        maxOff : u64 = if isFp then 160 else 40;
+        step : u64 = if isFp then 16 else 8;
+
+        regBlk := e.addBlock(e.nextSubLabel("va.reg."));
+        memBlk := e.addBlock(e.nextSubLabel("va.mem."));
+        endBlk := e.addBlock(e.nextSubLabel("va.end."));
+
+        offPtr := e.nextTmp();
+        b := e.curBody();
+        b.puts("  ");
+        b.puts(offPtr);
+        b.puts(" = getelementptr inbounds i8, ptr ");
+        b.puts(cursor.name);
+        b.puts(", i64 ");
+        b.putU64(offByte);
+        b.putc('\n');
+        curOff := e.buildLoadRaw(e.tc.ltI32, offPtr, false);
+        maxTb : llvm_irbuf.TextBuf = .{};
+        maxTb.putU64(maxOff);
+        fits := e.buildICmp("ule", curOff, .{ name = maxTb.asString(), ty = e.tc.ltI32, isConst = true });
+        e.setTerm(.cond_br(.{ condName = fits.name, thenBlock = regBlk, elseBlock = memBlk }));
+
+        e.curBlockIdx = regBlk;
+        rsaPtr := e.nextTmp();
+        rb := e.curBody();
+        rb.puts("  ");
+        rb.puts(rsaPtr);
+        rb.puts(" = getelementptr inbounds i8, ptr ");
+        rb.puts(cursor.name);
+        rb.puts(", i64 16\n");
+        rsa := e.buildLoadRaw(e.tc.ltPtr, rsaPtr, false);
+        off64 := e.buildCast("zext", curOff, e.tc.ltI64);
+        regAddr := e.nextTmp();
+        rb = e.curBody();
+        rb.puts("  ");
+        rb.puts(regAddr);
+        rb.puts(" = getelementptr inbounds i8, ptr ");
+        rb.puts(rsa.name);
+        rb.puts(", i64 ");
+        rb.puts(off64.name);
+        rb.putc('\n');
+        stepTb : llvm_irbuf.TextBuf = .{};
+        stepTb.putU64(step);
+        nextOff := e.buildBinOp("add", curOff, .{ name = stepTb.asString(), ty = e.tc.ltI32, isConst = true });
+        e.buildStoreRaw(nextOff, offPtr, false);
+        e.setTerm(.br(endBlk));
+
+        e.curBlockIdx = memBlk;
+        ovfPtr := e.nextTmp();
+        mb := e.curBody();
+        mb.puts("  ");
+        mb.puts(ovfPtr);
+        mb.puts(" = getelementptr inbounds i8, ptr ");
+        mb.puts(cursor.name);
+        mb.puts(", i64 8\n");
+        ovf := e.buildLoadRaw(e.tc.ltPtr, ovfPtr, false);
+        nextOvf := e.nextTmp();
+        mb = e.curBody();
+        mb.puts("  ");
+        mb.puts(nextOvf);
+        mb.puts(" = getelementptr inbounds i8, ptr ");
+        mb.puts(ovf.name);
+        mb.puts(", i64 8\n");
+        e.buildStoreRaw(.{ name = nextOvf, ty = e.tc.ltPtr }, ovfPtr, false);
+        e.setTerm(.br(endBlk));
+
+        e.curBlockIdx = endBlk;
+        phiRes := e.nextTmp();
+        phi : llvm_state.PhiNode = .{ resName = phiRes, ty = e.tc.ltPtr };
+        phi.incomings.append(.{ valName = regAddr, predBlock = regBlk });
+        phi.incomings.append(.{ valName = ovf.name, predBlock = memBlk });
+        e.blocks.items[endBlk].phis.append(phi);
+        return e.buildLoadRaw(lt, phiRes, false);
+    }
+
+    emitVaPlace :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        incoming := e.resolveRef(ins.a);
+        if llvm_target.vaListWords(e.tgt) > 1 {
+            e.mapRef(incoming);
+            return;
+        }
+        slot := e.buildEntryAlloca(e.tc.ltPtr, 8);
+        e.buildStoreRaw(incoming, slot.name, false);
+        e.mapRef(slot);
+    }
+
+    emitVaPass :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        place := e.resolveRef(ins.a);
+        if llvm_target.vaListWords(e.tgt) > 1 {
+            e.mapRef(place);
+            return;
+        }
+        e.mapRef(e.buildLoadRaw(e.tc.ltPtr, place.name, false));
+    }
+
+    emitAtomicLoad :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        ptr := e.resolveRef(ins.a);
+        if e.tc.get(ptr.ty).kind != .ptr_ty or ins.ty == llvm_types.TYPE_VOID {
+            e.setErr("atomic_load requires pointer operand and non-void result");
+            return;
+        }
+        ord := ins.ordering ?? {
+            e.setErr("atomic_load missing ordering");
+            return;
+        };
+        promoted := ins.ty == llvm_types.TYPE_BOOL;
+        loadLt := if promoted then e.tc.ltI8 else e.tc.toLLVM(ins.ty);
+        al := sxir.typeSize(e.m, ins.ty) as u64;
+        if al < 1 { al = 1; }
+        res := e.nextTmp();
+        b := e.curBody();
+        b.puts("  ");
+        b.puts(res);
+        b.puts(" = load atomic ");
+        b.puts(e.tc.textOf(loadLt));
+        b.puts(", ptr ");
+        b.puts(ptr.name);
+        b.putc(' ');
+        b.puts(orderingName(ord));
+        b.puts(", align ");
+        b.putU64(al);
+        b.putc('\n');
+        rawVal : llvm_state.Val = .{ name = res, ty = loadLt };
+        if promoted {
+            e.mapRef(e.buildCast("trunc", rawVal, e.tc.ltI1));
+        } else {
+            e.mapRef(rawVal);
+        }
+    }
+
+    emitAtomicStore :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        ptr := e.resolveRef(ins.a);
+        val := e.resolveRef(ins.b);
+        if e.tc.get(ptr.ty).kind != .ptr_ty or val.ty == e.tc.ltVoid {
+            e.setErr("atomic_store requires pointer target and non-void value");
+            return;
+        }
+        valTy := ins.optTy ?? (e.getRefIrType(ins.b) ?? llvm_types.TYPE_VOID);
+        if valTy == llvm_types.TYPE_VOID {
+            e.setErr("atomic_store missing value type");
+            e.advanceRefCounter();
+            return;
+        }
+        ord := ins.ordering ?? {
+            e.setErr("atomic_store missing ordering");
+            e.advanceRefCounter();
+            return;
+        };
+        coerced := e.coerceArg(val, e.tc.toLLVM(valTy));
+        if valTy == llvm_types.TYPE_BOOL {
+            coerced = e.buildCast("zext", coerced, e.tc.ltI8);
+        }
+        al := sxir.typeSize(e.m, valTy) as u64;
+        if al < 1 { al = 1; }
+        b := e.curBody();
+        b.puts("  store atomic ");
+        b.puts(e.tc.textOf(coerced.ty));
+        b.putc(' ');
+        b.puts(coerced.name);
+        b.puts(", ptr ");
+        b.puts(ptr.name);
+        b.putc(' ');
+        b.puts(orderingName(ord));
+        b.puts(", align ");
+        b.putU64(al);
+        b.putc('\n');
+        e.advanceRefCounter();
+    }
+
+    emitAtomicRmw :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        ptr := e.resolveRef(ins.a);
+        val := e.resolveRef(ins.b);
+        if e.tc.get(ptr.ty).kind != .ptr_ty or ins.ty == llvm_types.TYPE_VOID {
+            e.setErr("atomic_rmw requires pointer target and non-void result");
+            return;
+        }
+        kind := ins.rmwKind ?? {
+            e.setErr("atomic_rmw missing kind");
+            return;
+        };
+        ord := ins.ordering ?? {
+            e.setErr("atomic_rmw missing ordering");
+            return;
+        };
+        valTy := ins.optTy ?? ins.ty;
+        isUnsigned := sxir.isUnsignedInt(e.m, valTy);
+        coerced := e.coerceArg(val, e.tc.toLLVM(ins.ty));
+        al := e.tc.get(coerced.ty).abiAlign;
+        if al < 1 { al = 1; }
+        res := e.nextTmp();
+        b := e.curBody();
+        b.puts("  ");
+        b.puts(res);
+        b.puts(" = atomicrmw ");
+        b.puts(rmwOpName(kind, isUnsigned));
+        b.puts(" ptr ");
+        b.puts(ptr.name);
+        b.puts(", ");
+        b.puts(e.tc.textOf(coerced.ty));
+        b.putc(' ');
+        b.puts(coerced.name);
+        b.putc(' ');
+        b.puts(orderingName(ord));
+        b.puts(", align ");
+        b.putU64(al);
+        b.putc('\n');
+        e.mapRef(.{ name = res, ty = coerced.ty });
+    }
+
+    emitAtomicCmpxchg :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        ptr := e.resolveRef(ins.a);
+        cmp := e.resolveRef(ins.b);
+        nw := e.resolveRef(ins.c);
+        if e.tc.get(ptr.ty).kind != .ptr_ty or ins.ty == llvm_types.TYPE_VOID {
+            e.setErr("atomic_cmpxchg requires pointer target and non-void result");
+            return;
+        }
+        valTy := ins.optTy ?? (e.getRefIrType(ins.b) ?? llvm_types.TYPE_I64);
+        valLt := e.tc.toLLVM(valTy);
+        cmpC := e.coerceArg(cmp, valLt);
+        nwC := e.coerceArg(nw, valLt);
+        succOrd := ins.ordering ?? {
+            e.setErr("atomic_cmpxchg missing success ordering");
+            return;
+        };
+        failOrd := ins.failOrdering ?? {
+            e.setErr("atomic_cmpxchg missing failure ordering");
+            return;
+        };
+        al := e.tc.get(valLt).abiAlign;
+        if al < 1 { al = 1; }
+        pairFields : List(u32) = .{};
+        pairFields.append(valLt);
+        pairFields.append(e.tc.ltI1);
+        pairLt := e.tc.internStruct(false, *pairFields);
+        pairFields.deinit();
+
+        pairName := e.nextTmp();
+        b := e.curBody();
+        b.puts("  ");
+        b.puts(pairName);
+        b.puts(" = cmpxchg ");
+        if ins.flag { b.puts("weak "); }
+        b.puts("ptr ");
+        b.puts(ptr.name);
+        b.puts(", ");
+        b.puts(e.tc.textOf(valLt));
+        b.putc(' ');
+        b.puts(cmpC.name);
+        b.puts(", ");
+        b.puts(e.tc.textOf(valLt));
+        b.putc(' ');
+        b.puts(nwC.name);
+        b.putc(' ');
+        b.puts(orderingName(succOrd));
+        b.putc(' ');
+        b.puts(orderingName(failOrd));
+        b.puts(", align ");
+        b.putU64(al);
+        b.putc('\n');
+
+        pairVal : llvm_state.Val = .{ name = pairName, ty = pairLt };
+        actual := e.buildExtractValue(pairVal, 0);
+        success := e.buildExtractValue(pairVal, 1);
+        optLt := e.tc.toLLVM(ins.ty);
+        if optionalShapeOf(e.m, ins.ty) == .high_bit {
+            nullWord := llvm_types.optionalNullWord(e.m, valTy);
+            nullStr := llvm_irbuf.formatIntConst(e.tc.get(optLt).bits, @reinterpret(i64, nullWord));
+            word := e.buildCast("zext", actual, optLt);
+            e.mapRef(e.buildSelect(success, .{ name = nullStr, ty = optLt, isConst = true }, word));
+            return;
+        }
+        has := e.buildBinOp("xor", success, .{ name = "true", ty = e.tc.ltI1, isConst = true });
+        r0 := e.buildInsertValue(.{ name = "undef", ty = optLt, isConst = true }, actual, 0);
+        r1 := e.buildInsertValue(r0, has, 1);
+        e.mapRef(r1);
+    }
+
+    emitAtomicFence :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        ord := ins.ordering ?? {
+            e.setErr("atomic_fence missing ordering");
+            e.advanceRefCounter();
+            return;
+        };
+        b := e.curBody();
+        b.puts("  fence ");
+        b.puts(orderingName(ord));
+        b.putc('\n');
+        e.advanceRefCounter();
+    }
+
+    emitGlobalGet :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        if e.m.globals.items[ins.a as i64].ty == llvm_types.TYPE_VOID {
+            e.mapRef(e.undefOf(ins.ty));
+            return;
+        }
+        gsym := e.globalSyms.items[ins.a as i64] ?? {
+            e.setErr("global_get references unavailable global");
+            return;
+        };
+        e.mapRef(e.buildLoad(ins.ty, .{ name = gsym, ty = e.tc.ltPtr, isConstGlobal = true }, false));
+    }
+
+    emitGlobalAddr :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        gsym := e.globalSyms.items[ins.a as i64] ?? {
+            e.setErr("global_addr references unavailable global");
+            return;
+        };
+        e.mapRef(.{ name = gsym, ty = e.tc.ltPtr, isConstGlobal = true, isConst = true });
+    }
+
+    emitGlobalSet :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        gTy := e.m.globals.items[ins.a as i64].ty;
+        if gTy == llvm_types.TYPE_VOID {
+            e.advanceRefCounter();
+            return;
+        }
+        gsym := e.globalSyms.items[ins.a as i64] ?? {
+            e.setErr("global_set references unavailable global");
+            return;
+        };
+        if e.tc.isMemoryResident(gTy) {
+            e.writeResident(gsym, ins.b, gTy);
+        } else {
+            e.buildStore(gTy, e.resolveRef(ins.b), gsym, false);
+        }
+        e.advanceRefCounter();
+    }
+
+    emitFuncRef :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        fsym := e.funcSyms.items[ins.a as i64] ?? {
+            fname := e.m.strings.items[e.m.funcs.items[ins.a as i64].name as i64];
+            e.setErr(concat("unresolved function reference: ", fname));
+            e.mapRef(.{ name = "undef", ty = e.tc.ltPtr, isConst = true });
+            return;
+        };
+        e.mapRef(.{ name = fsym, ty = e.tc.ltPtr, isConstGlobal = true, isConst = true });
+    }
+
+    emitClosureCreate :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        fsym := e.funcSyms.items[ins.a as i64] ?? {
+            fname := e.m.strings.items[e.m.funcs.items[ins.a as i64].name as i64];
+            e.setErr(concat("unresolved closure function: ", fname));
+            e.mapRef(.{ name = "undef", ty = e.tc.ltClosure, isConst = true });
+            return;
+        };
+        envVal : llvm_state.Val = .{ name = "null", ty = e.tc.ltPtr, isConst = true };
+        if er := ins.optRef {
+            envVal = e.coerceArg(e.resolveRef(er), e.tc.ltPtr);
+        }
+        r0 := e.buildInsertValue(.{ name = "undef", ty = e.tc.ltClosure, isConst = true }, .{ name = fsym, ty = e.tc.ltPtr, isConst = true }, 0);
+        r1 := e.buildInsertValue(r0, envVal, 1);
+        e.mapRef(r1);
+    }
+
+    emitBlockParam :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        irBlk := ins.a;
+        pIdx := ins.b;
+        if e.tc.isMemoryResident(ins.ty) {
+            e.mapRef(e.blockParamSlot(irBlk, pIdx, ins.ty));
+            return;
+        }
+        lt := e.tc.toLLVM(ins.ty);
+        if lt == e.tc.ltVoid {
+            e.mapRef(.{ name = "undef", ty = e.tc.ltI64, isConst = true });
+            return;
+        }
+        res := e.nextTmp();
+        blkIdx := e.irBlockToLlvm.items[irBlk as i64] ?? {
+            e.setErr("missing LLVM block for block_param");
+            return;
+        };
+        phiIdx := e.blocks.items[blkIdx].phis.len;
+        e.blocks.items[blkIdx].phis.append(.{ resName = res, ty = lt });
+        if (irBlk as i64) < e.blockParamPhis.len and (pIdx as i64) < e.blockParamPhis.items[irBlk as i64].len {
+            e.blockParamPhis.items[irBlk as i64].items[pIdx as i64] = .{ blockIdx = blkIdx, phiIdx = phiIdx };
+        }
+        e.mapRef(.{ name = res, ty = lt });
+    }
+
+    emitStructInit :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        lt := e.tc.toLLVM(ins.ty);
+        if e.tc.isMemoryResident(ins.ty) {
+            emitResidentInit(e, ins.ty, lt, ins);
+            return;
+        }
+        l : *llvm_types.LType = e.tc.get(lt);
+        cTy := llvm_types.canonicalType(e.m, ins.ty);
+        tr : *sxir.TypeRec = *e.m.types.items[cTy as i64];
+
+        cur : llvm_state.Val = .{ name = "undef", ty = lt, isConst = true };
+        i : i64 = 0;
+        while i < ins.refs.len {
+            fieldIsVoid := false;
+            if tr.kind == .struct_ty and i < tr.fields.len and tr.fields.items[i].ty == llvm_types.TYPE_VOID {
+                fieldIsVoid = true;
+            } else if tr.kind == .failable {
+                nv := llvm_types.failableValueSlotCount(e.m, ins.ty);
+                if i < nv and llvm_types.failableValueSlotType(e.m, ins.ty, i) == llvm_types.TYPE_VOID {
+                    fieldIsVoid = true;
+                }
+            }
+            if fieldIsVoid {
+                i += 1;
+                continue;
+            }
+            fv := e.resolveRef(ins.refs.items[i]);
+            if l.kind == .vec_ty {
+                fv = e.coerceArg(fv, l.elem);
+                nxt := e.nextTmp();
+                b := e.curBody();
+                b.puts("  ");
+                b.puts(nxt);
+                b.puts(" = insertelement ");
+                b.puts(l.text);
+                b.putc(' ');
+                b.puts(cur.name);
+                b.puts(", ");
+                b.puts(e.tc.textOf(l.elem));
+                b.putc(' ');
+                b.puts(fv.name);
+                b.puts(", i32 ");
+                b.putI64(i);
+                b.putc('\n');
+                cur = .{ name = nxt, ty = lt };
+            } else if l.kind == .array_ty {
+                if fv.ty != l.elem { fv = e.coerceArg(fv, l.elem); }
+                cur = e.buildInsertValue(cur, fv, i as u32);
+            } else if l.kind == .struct_ty and i < l.fields.len {
+                slotLt := l.fields.items[i];
+                if slotLt != e.tc.ltZeroBytes {
+                    if fv.ty != slotLt { fv = e.coerceArg(fv, slotLt); }
+                    cur = e.buildInsertValue(cur, fv, i as u32);
+                }
+            }
+            i += 1;
+        }
+        e.mapRef(cur);
+    }
+
+    emitResidentInit :: (e: *llvm_state.Emitter, irTy: u32, lt: u32, ins: *sxir.InstRec) {
+        slot := e.residentSlot(irTy);
+        if ins.refs.len == 0 and (e.curRefCounter as i64) < e.refUndef.len {
+            e.refUndef.items[e.curRefCounter as i64] = true;
+        }
+        l : *llvm_types.LType = e.tc.get(lt);
+        isStruct := l.kind == .struct_ty;
+        i : i64 = 0;
+        while i < ins.refs.len {
+            fRef := ins.refs.items[i];
+            fIr := e.getRefIrType(fRef) ?? {
+                i += 1;
+                continue;
+            };
+            if fIr == llvm_types.TYPE_VOID or ((fRef as i64) < e.refUndef.len and e.refUndef.items[fRef as i64]) {
+                i += 1;
+                continue;
+            }
+            slotLt := if isStruct then l.fields.items[i] else l.elem;
+            if slotLt == e.tc.ltZeroBytes {
+                i += 1;
+                continue;
+            }
+            idxTb : llvm_irbuf.TextBuf = .{};
+            idxTb.putI64(i);
+            addr := e.residentPartAddr(slot.name, lt, idxTb.asString(), i as u32);
+            fv := e.resolveRef(fRef);
+            if e.tc.isMemoryResident(fIr) {
+                e.copyBytes(addr.name, fv.name, slotLt, false);
+            } else {
+                e.buildStoreRaw(e.coerceArg(fv, slotLt), addr.name, false);
+            }
+            i += 1;
+        }
+        e.mapRef(slot);
+    }
+
+    emitStructGet :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        if e.isMemoryResidentRef(ins.a) {
+            baseIr := e.getRefIrType(ins.a) ?? {
+                e.mapRef(e.undefOf(ins.ty));
+                return;
+            };
+            baseLt := e.tc.toLLVM(baseIr);
+            idxTb : llvm_irbuf.TextBuf = .{};
+            idxTb.putU32(ins.b);
+            addr := e.residentPartAddr(e.resolveRef(ins.a).name, baseLt, idxTb.asString(), ins.b);
+            e.mapRef(e.residentPart(addr, ins.ty));
+            return;
+        }
+        base := e.resolveRef(ins.a);
+        bl : *llvm_types.LType = e.tc.get(base.ty);
+        if bl.kind == .vec_ty {
+            res := e.nextTmp();
+            b := e.curBody();
+            b.puts("  ");
+            b.puts(res);
+            b.puts(" = extractelement ");
+            b.puts(bl.text);
+            b.putc(' ');
+            b.puts(base.name);
+            b.puts(", i32 ");
+            b.putU32(ins.b);
+            b.putc('\n');
+            e.mapRef(e.coerceArg(.{ name = res, ty = bl.elem }, e.tc.toLLVM(ins.ty)));
+        } else if bl.kind == .struct_ty {
+            if (ins.b as i64) < bl.fields.len {
+                e.mapRef(e.buildExtractValue(base, ins.b));
+            } else if ins.ty == llvm_types.TYPE_VOID {
+                e.mapRef(e.undefOf(ins.ty));
+            } else {
+                e.setErr("struct_get field index out of range");
+            }
+        } else if bl.kind == .array_ty {
+            e.mapRef(e.buildExtractValue(base, ins.b));
+        } else if ins.ty == llvm_types.TYPE_VOID {
+            e.mapRef(e.undefOf(ins.ty));
+        } else {
+            e.setErr("struct_get operand is not an aggregate");
+        }
+    }
+
+    emitStructGep :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        basePtr := e.resolveRef(ins.a);
+        if e.tc.get(basePtr.ty).kind != .ptr_ty {
+            e.setErr("struct_gep base is not a pointer");
+            return;
+        }
+        aggLt := resolveGepStructType(e, ins.a, ins.optTy) ?? {
+            e.setErr("struct_gep cannot resolve aggregate type");
+            return;
+        };
+        ak := e.tc.get(aggLt).kind;
+        if ak == .vec_ty or ak == .array_ty {
+            res := e.nextTmp();
+            b := e.curBody();
+            b.puts("  ");
+            b.puts(res);
+            b.puts(" = getelementptr ");
+            b.puts(e.tc.textOf(aggLt));
+            b.puts(", ptr ");
+            b.puts(basePtr.name);
+            b.puts(", i64 0, i64 ");
+            b.putU32(ins.b);
+            b.putc('\n');
+            e.mapRef(.{ name = res, ty = e.tc.ltPtr });
+        } else if ak == .struct_ty {
+            e.mapRef(e.buildStructGep(aggLt, basePtr.name, ins.b));
+        } else {
+            e.setErr("struct_gep aggregate type is invalid");
+        }
+    }
+
+    emitEnumInit :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        lt := e.tc.toLLVM(ins.ty);
+        l : *llvm_types.LType = e.tc.get(lt);
+        if payRef := ins.optRef {
+            if llvm_types.isPayloadCarryingChannel(e.m, ins.ty) {
+                tagVal : llvm_state.Val = .{ name = llvm_irbuf.formatIntConst(32, ins.i64Val), ty = e.tc.ltI32, isConst = true };
+                e.mapRef(e.channelWithPayload(ins.ty, tagVal, payRef));
+                return;
+            }
+            if e.tc.isMemoryResident(ins.ty) {
+                slot := e.residentSlot(ins.ty);
+                e.zeroBytes(slot.name, l.abiSize, l.abiAlign);
+                hdrLt := l.fields.items[0];
+                tagPtr := e.buildStructGep(lt, slot.name, 0);
+                e.buildStoreRaw(.{ name = llvm_irbuf.formatIntConst(e.tc.get(hdrLt).bits, ins.i64Val), ty = hdrLt, isConst = true }, tagPtr.name, false);
+                payPtr := e.buildStructGep(lt, slot.name, 1);
+                if payIr := e.getRefIrType(payRef) {
+                    if e.tc.isMemoryResident(payIr) {
+                        e.writeResident(payPtr.name, payRef, payIr);
+                    } else if (payRef as i64) >= e.refUndef.len or !e.refUndef.items[payRef as i64] {
+                        e.buildStoreRaw(e.resolveRef(payRef), payPtr.name, false);
+                    }
+                }
+                e.mapRef(slot);
+                return;
+            }
+            hdrLt := l.fields.items[0];
+            payVal := e.resolveRef(payRef);
+            tmp := e.buildEntryAlloca(lt, 1);
+            e.buildStoreRaw(e.zeroVal(lt), tmp.name, false);
+            tagPtr := e.buildStructGep(lt, tmp.name, 0);
+            e.buildStoreRaw(.{ name = llvm_irbuf.formatIntConst(e.tc.get(hdrLt).bits, ins.i64Val), ty = hdrLt, isConst = true }, tagPtr.name, false);
+            payPtr := e.buildStructGep(lt, tmp.name, 1);
+            e.buildStoreRaw(payVal, payPtr.name, false);
+            e.mapRef(e.buildLoadRaw(lt, tmp.name, false));
+            return;
+        }
+        if l.kind == .int_ty {
+            e.mapRef(.{ name = llvm_irbuf.formatIntConst(l.bits, ins.i64Val), ty = lt, isConst = true });
+        } else if e.tc.isMemoryResident(ins.ty) {
+            slot := e.residentSlot(ins.ty);
+            e.zeroBytes(slot.name, l.abiSize, l.abiAlign);
+            hdrLt := l.fields.items[0];
+            tagPtr := e.buildStructGep(lt, slot.name, 0);
+            e.buildStoreRaw(.{ name = llvm_irbuf.formatIntConst(e.tc.get(hdrLt).bits, ins.i64Val), ty = hdrLt, isConst = true }, tagPtr.name, false);
+            e.mapRef(slot);
+        } else if l.kind == .struct_ty {
+            hdrLt := l.fields.items[0];
+            tagVal : llvm_state.Val = .{ name = llvm_irbuf.formatIntConst(e.tc.get(hdrLt).bits, ins.i64Val), ty = hdrLt, isConst = true };
+            e.mapRef(e.buildInsertValue(e.zeroVal(lt), tagVal, 0));
+        } else {
+            e.setErr(concat("enum_init for unsupported LLVM type: ", l.text));
+        }
+    }
+
+    emitEnumTag :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        tgtLt := e.tc.toLLVM(ins.ty);
+        if e.isMemoryResidentRef(ins.a) {
+            opIr := e.getRefIrType(ins.a) ?? {
+                e.mapRef(e.undefOf(ins.ty));
+                return;
+            };
+            tag := e.residentTag(e.resolveRef(ins.a), opIr);
+            if e.tc.get(tgtLt).bits < e.tc.get(tag.ty).bits {
+                tag = e.buildCast("trunc", tag, tgtLt);
+            }
+            e.mapRef(tag);
+            return;
+        }
+        val := e.resolveRef(ins.a);
+        if e.tc.get(val.ty).kind == .struct_ty {
+            tag := e.buildExtractValue(val, 0);
+            if e.tc.get(tgtLt).bits < e.tc.get(tag.ty).bits {
+                tag = e.buildCast("trunc", tag, tgtLt);
+            }
+            e.mapRef(tag);
+        } else {
+            e.mapRef(val);
+        }
+    }
+
+    emitEnumPayload :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        if e.isMemoryResidentRef(ins.a) {
+            opIr := e.getRefIrType(ins.a) ?? {
+                e.mapRef(e.undefOf(ins.ty));
+                return;
+            };
+            area := e.buildStructGep(e.tc.toLLVM(opIr), e.resolveRef(ins.a).name, 1);
+            e.mapRef(e.residentPart(area, ins.ty));
+            return;
+        }
+        base := e.resolveRef(ins.a);
+        if baseIr := e.getRefIrType(ins.a) {
+            if llvm_types.isPayloadCarryingChannel(e.m, baseIr) {
+                e.mapRef(e.channelPayload(baseIr, base, e.tc.toLLVM(ins.ty)));
+                return;
+            }
+        }
+        resLt := e.tc.toLLVM(ins.ty);
+        if e.tc.get(base.ty).kind == .struct_ty {
+            tmp := e.buildEntryAlloca(base.ty, 1);
+            e.buildStoreRaw(base, tmp.name, false);
+            pp := e.buildStructGep(base.ty, tmp.name, 1);
+            e.mapRef(e.buildLoadRaw(resLt, pp.name, false));
+        } else if ins.ty == llvm_types.TYPE_VOID {
+            e.mapRef(e.undefOf(ins.ty));
+        } else {
+            e.setErr("enum_payload operand is not a struct");
+        }
+    }
+
+    emitUnionGet :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        aggIr := e.getRefIrType(ins.a) ?? {
+            e.setErr("union_get operand has unknown type");
+            return;
+        };
+        if e.isMemoryResidentRef(ins.a) {
+            storage := e.resolveRef(ins.a);
+            member := if membersInPayloadArea(e.m, aggIr)
+                then e.buildStructGep(e.tc.toLLVM(aggIr), storage.name, 1)
+                else storage;
+            e.mapRef(e.residentPart(member, ins.ty));
+            return;
+        }
+        base := e.resolveRef(ins.a);
+        resLt := e.tc.toLLVM(ins.ty);
+        if membersInPayloadArea(e.m, aggIr) {
+            tmp := e.buildEntryAlloca(base.ty, 1);
+            e.buildStoreRaw(base, tmp.name, false);
+            pp := e.buildStructGep(base.ty, tmp.name, 1);
+            e.mapRef(e.buildLoadRaw(resLt, pp.name, false));
+        } else {
+            al := e.tc.get(base.ty).abiAlign;
+            ral := e.tc.get(resLt).abiAlign;
+            if ral > al { al = ral; }
+            tmp := e.buildEntryAlloca(base.ty, al);
+            e.buildStoreRaw(base, tmp.name, false);
+            e.mapRef(e.buildLoadRaw(resLt, tmp.name, false));
+        }
+    }
+
+    emitUnionGep :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        basePtr := e.resolveRef(ins.a);
+        if e.tc.get(basePtr.ty).kind != .ptr_ty {
+            e.setErr("union_gep base is not a pointer");
+            return;
+        }
+        aggLt := resolveGepStructType(e, ins.a, ins.optTy) ?? {
+            e.setErr("union_gep cannot resolve aggregate type");
+            return;
+        };
+        aggIr := resolveAggregate(e.m, ins.optTy ?? (e.getRefIrType(ins.a) ?? llvm_types.TYPE_VOID));
+        if membersInPayloadArea(e.m, aggIr) {
+            e.mapRef(e.buildStructGep(aggLt, basePtr.name, 1));
+        } else {
+            e.mapRef(basePtr);
+        }
+    }
+
+    emitIndexGet :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        if ins.ty == llvm_types.TYPE_VOID {
+            e.mapRef(.{ name = "undef", ty = e.tc.ltI64, isConst = true });
+            return;
+        }
+        base := e.resolveRef(ins.a);
+        idx := e.resolveRef(ins.b);
+        if e.isMemoryResidentRef(ins.a) {
+            aggLt := e.tc.toLLVM(e.getRefIrType(ins.a) ?? llvm_types.TYPE_VOID);
+            idx64 := e.coerceArg(idx, e.tc.ltI64);
+            addr := e.residentPartAddr(base.name, aggLt, idx64.name, null);
+            e.mapRef(e.residentPart(addr, ins.ty));
+            return;
+        }
+        bl : *llvm_types.LType = e.tc.get(base.ty);
+        if bl.kind == .vec_ty {
+            idx32 := e.coerceArg(idx, e.tc.ltI32);
+            res := e.nextTmp();
+            b := e.curBody();
+            b.puts("  ");
+            b.puts(res);
+            b.puts(" = extractelement ");
+            b.puts(bl.text);
+            b.putc(' ');
+            b.puts(base.name);
+            b.puts(", i32 ");
+            b.puts(idx32.name);
+            b.putc('\n');
+            e.mapRef(e.coerceArg(.{ name = res, ty = bl.elem }, e.tc.toLLVM(ins.ty)));
+        } else if bl.kind == .array_ty {
+            tmp := e.buildEntryAlloca(base.ty, 1);
+            e.buildStoreRaw(base, tmp.name, false);
+            idx64 := e.coerceArg(idx, e.tc.ltI64);
+            ptr := e.nextTmp();
+            b := e.curBody();
+            b.puts("  ");
+            b.puts(ptr);
+            b.puts(" = getelementptr ");
+            b.puts(bl.text);
+            b.puts(", ptr ");
+            b.puts(tmp.name);
+            b.puts(", i64 0, i64 ");
+            b.puts(idx64.name);
+            b.putc('\n');
+            e.mapRef(e.buildLoad(ins.ty, .{ name = ptr, ty = e.tc.ltPtr }, false));
+        } else if bl.kind == .ptr_ty {
+            elemLt := e.tc.fieldLLVM(ins.ty);
+            ptr := e.nextTmp();
+            b := e.curBody();
+            b.puts("  ");
+            b.puts(ptr);
+            b.puts(" = getelementptr ");
+            b.puts(e.tc.textOf(elemLt));
+            b.puts(", ptr ");
+            b.puts(base.name);
+            b.puts(", ");
+            b.puts(e.tc.textOf(idx.ty));
+            b.putc(' ');
+            b.puts(idx.name);
+            b.putc('\n');
+            e.mapRef(e.buildLoad(ins.ty, .{ name = ptr, ty = e.tc.ltPtr }, false));
+        } else if bl.kind == .struct_ty {
+            data := e.buildExtractValue(base, 0);
+            elemLt := e.tc.fieldLLVM(ins.ty);
+            ptr := e.nextTmp();
+            b := e.curBody();
+            b.puts("  ");
+            b.puts(ptr);
+            b.puts(" = getelementptr ");
+            b.puts(e.tc.textOf(elemLt));
+            b.puts(", ptr ");
+            b.puts(data.name);
+            b.puts(", ");
+            b.puts(e.tc.textOf(idx.ty));
+            b.putc(' ');
+            b.puts(idx.name);
+            b.putc('\n');
+            e.mapRef(e.buildLoad(ins.ty, .{ name = ptr, ty = e.tc.ltPtr }, false));
+        } else {
+            e.setErr("index_get operand is not indexable");
+        }
+    }
+
+    gepElemForPtrResult :: (e: *llvm_state.Emitter, resIrTy: u32) -> u32 {
+        c := llvm_types.canonicalType(e.m, resIrTy);
+        tr : *sxir.TypeRec = *e.m.types.items[c as i64];
+        if tr.kind == .pointer or tr.kind == .many_pointer {
+            return e.tc.fieldLLVM(tr.elemTy);
+        }
+        return e.tc.ltI8;
+    }
+
+    emitIndexGep :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        base := e.resolveRef(ins.a);
+        idx := e.resolveRef(ins.b);
+        if e.isMemoryResidentRef(ins.a) {
+            arrIr := e.getRefIrType(ins.a) ?? llvm_types.TYPE_VOID;
+            aggLt := e.tc.toLLVM(arrIr);
+            copied := e.residentCopy(base, arrIr);
+            idx64 := e.coerceArg(idx, e.tc.ltI64);
+            ptr := e.nextTmp();
+            b := e.curBody();
+            b.puts("  ");
+            b.puts(ptr);
+            b.puts(" = getelementptr ");
+            b.puts(e.tc.textOf(aggLt));
+            b.puts(", ptr ");
+            b.puts(copied.name);
+            b.puts(", i64 0, i64 ");
+            b.puts(idx64.name);
+            b.putc('\n');
+            e.mapRef(.{ name = ptr, ty = e.tc.ltPtr });
+            return;
+        }
+        bl : *llvm_types.LType = e.tc.get(base.ty);
+        if bl.kind == .array_ty {
+            tmp := e.buildEntryAlloca(base.ty, 1);
+            e.buildStoreRaw(base, tmp.name, false);
+            idx64 := e.coerceArg(idx, e.tc.ltI64);
+            ptr := e.nextTmp();
+            b := e.curBody();
+            b.puts("  ");
+            b.puts(ptr);
+            b.puts(" = getelementptr ");
+            b.puts(bl.text);
+            b.puts(", ptr ");
+            b.puts(tmp.name);
+            b.puts(", i64 0, i64 ");
+            b.puts(idx64.name);
+            b.putc('\n');
+            e.mapRef(.{ name = ptr, ty = e.tc.ltPtr });
+        } else if bl.kind == .ptr_ty {
+            elemLt := gepElemForPtrResult(e, ins.ty);
+            ptr := e.nextTmp();
+            b := e.curBody();
+            b.puts("  ");
+            b.puts(ptr);
+            b.puts(" = getelementptr ");
+            b.puts(e.tc.textOf(elemLt));
+            b.puts(", ptr ");
+            b.puts(base.name);
+            b.puts(", ");
+            b.puts(e.tc.textOf(idx.ty));
+            b.putc(' ');
+            b.puts(idx.name);
+            b.putc('\n');
+            e.mapRef(.{ name = ptr, ty = e.tc.ltPtr });
+        } else if bl.kind == .struct_ty {
+            data := e.buildExtractValue(base, 0);
+            elemLt := gepElemForPtrResult(e, ins.ty);
+            ptr := e.nextTmp();
+            b := e.curBody();
+            b.puts("  ");
+            b.puts(ptr);
+            b.puts(" = getelementptr ");
+            b.puts(e.tc.textOf(elemLt));
+            b.puts(", ptr ");
+            b.puts(data.name);
+            b.puts(", ");
+            b.puts(e.tc.textOf(idx.ty));
+            b.putc(' ');
+            b.puts(idx.name);
+            b.putc('\n');
+            e.mapRef(.{ name = ptr, ty = e.tc.ltPtr });
+        } else {
+            e.setErr("index_gep operand is not indexable");
+        }
+    }
+
+    writtenArrayLen :: (e: *llvm_state.Emitter, operand: u32) -> ?u64 {
+        irTy := e.getRefIrType(operand) ?? return null;
+        c := llvm_types.canonicalType(e.m, irTy);
+        tr : *sxir.TypeRec = *e.m.types.items[c as i64];
+        if tr.kind == .array { return tr.count as u64; }
+        return null;
+    }
+
+    emitLength :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        val := e.resolveRef(ins.a);
+        valLt := if e.isMemoryResidentRef(ins.a) then e.tc.toLLVM(e.getRefIrType(ins.a) ?? llvm_types.TYPE_VOID) else val.ty;
+        vl : *llvm_types.LType = e.tc.get(valLt);
+        if vl.kind == .array_ty {
+            n := writtenArrayLen(e, ins.a) ?? vl.count;
+            tb : llvm_irbuf.TextBuf = .{};
+            tb.putU64(n);
+            e.mapRef(.{ name = tb.asString(), ty = e.tc.ltI64, isConst = true });
+        } else if vl.kind == .vec_ty {
+            tb : llvm_irbuf.TextBuf = .{};
+            tb.putU64(vl.count);
+            e.mapRef(.{ name = tb.asString(), ty = e.tc.ltI64, isConst = true });
+        } else if vl.kind == .struct_ty {
+            e.mapRef(e.buildExtractValue(val, 1));
+        } else {
+            e.setErr("length operand has no length");
+        }
+    }
+
+    emitDataPtr :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        val := e.resolveRef(ins.a);
+        if e.isMemoryResidentRef(ins.a) {
+            arrIr := e.getRefIrType(ins.a) ?? llvm_types.TYPE_VOID;
+            e.mapRef(e.residentCopy(val, arrIr));
+            return;
+        }
+        vl : *llvm_types.LType = e.tc.get(val.ty);
+        if vl.kind == .struct_ty {
+            e.mapRef(e.buildExtractValue(val, 0));
+        } else if vl.kind == .array_ty {
+            if val.isConst {
+                e.mapRef(e.emitConstGlobal(val.ty, val.name, 1));
+            } else {
+                tmp := e.buildEntryAlloca(val.ty, 1);
+                e.buildStoreRaw(val, tmp.name, false);
+                e.mapRef(tmp);
+            }
+        } else {
+            e.setErr("data_ptr operand has no data pointer");
+        }
+    }
+
+    fitLenWord :: (e: *llvm_state.Emitter, sliceIr: u32, lenVal: llvm_state.Val) -> llvm_state.Val {
+        wantLt := e.tc.toLLVM(llvm_types.lenTypeOf(e.m, sliceIr));
+        if lenVal.ty == wantLt { return lenVal; }
+        wb := e.tc.get(wantLt).bits;
+        hb := e.tc.get(lenVal.ty).bits;
+        if wb < hb { return e.buildCast("trunc", lenVal, wantLt); }
+        return e.buildCast("sext", lenVal, wantLt);
+    }
+
+    emitSubslice :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        base := e.resolveRef(ins.a);
+        lo := e.resolveRef(ins.b);
+        hi := e.resolveRef(ins.c);
+        if lo.ty != e.tc.ltI64 { lo = e.buildCast("zext", lo, e.tc.ltI64); }
+        if hi.ty != e.tc.ltI64 { hi = e.buildCast("zext", hi, e.tc.ltI64); }
+        resident := e.isMemoryResidentRef(ins.a);
+        baseLt := if resident then e.tc.toLLVM(e.getRefIrType(ins.a) ?? llvm_types.TYPE_VOID) else base.ty;
+        bk := e.tc.get(baseLt).kind;
+        sliceLt := e.tc.toLLVM(ins.ty);
+        cRes := llvm_types.canonicalType(e.m, ins.ty);
+        resTr : *sxir.TypeRec = *e.m.types.items[cRes as i64];
+        elemLt := if resTr.kind == .slice then e.tc.fieldLLVM(resTr.elemTy) else e.tc.ltI8;
+
+        newLen := fitLenWord(e, ins.ty, e.buildBinOp("sub", hi, lo));
+        if bk == .struct_ty {
+            data := e.buildExtractValue(base, 0);
+            newPtr := e.nextTmp();
+            b := e.curBody();
+            b.puts("  ");
+            b.puts(newPtr);
+            b.puts(" = getelementptr ");
+            b.puts(e.tc.textOf(elemLt));
+            b.puts(", ptr ");
+            b.puts(data.name);
+            b.puts(", i64 ");
+            b.puts(lo.name);
+            b.putc('\n');
+            r0 := e.buildInsertValue(.{ name = "undef", ty = sliceLt, isConst = true }, .{ name = newPtr, ty = e.tc.ltPtr }, 0);
+            e.mapRef(e.buildInsertValue(r0, newLen, 1));
+        } else if bk == .array_ty {
+            tmp := if resident then e.residentCopy(base, e.getRefIrType(ins.a) ?? llvm_types.TYPE_VOID) else e.buildEntryAlloca(baseLt, 1);
+            if !resident { e.buildStoreRaw(base, tmp.name, false); }
+            newPtr := e.nextTmp();
+            b := e.curBody();
+            b.puts("  ");
+            b.puts(newPtr);
+            b.puts(" = getelementptr ");
+            b.puts(e.tc.textOf(baseLt));
+            b.puts(", ptr ");
+            b.puts(tmp.name);
+            b.puts(", i64 0, i64 ");
+            b.puts(lo.name);
+            b.putc('\n');
+            r0 := e.buildInsertValue(.{ name = "undef", ty = sliceLt, isConst = true }, .{ name = newPtr, ty = e.tc.ltPtr }, 0);
+            e.mapRef(e.buildInsertValue(r0, newLen, 1));
+        } else if bk == .ptr_ty {
+            newPtr := e.nextTmp();
+            b := e.curBody();
+            b.puts("  ");
+            b.puts(newPtr);
+            b.puts(" = getelementptr ");
+            b.puts(e.tc.textOf(elemLt));
+            b.puts(", ptr ");
+            b.puts(base.name);
+            b.puts(", i64 ");
+            b.puts(lo.name);
+            b.putc('\n');
+            r0 := e.buildInsertValue(.{ name = "undef", ty = sliceLt, isConst = true }, .{ name = newPtr, ty = e.tc.ltPtr }, 0);
+            e.mapRef(e.buildInsertValue(r0, newLen, 1));
+        } else {
+            e.setErr("subslice operand cannot be subsliced");
+        }
+    }
+
+    emitArrayToSlice :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        arr := e.resolveRef(ins.a);
+        resident := e.isMemoryResidentRef(ins.a);
+        arrLt := if resident then e.tc.toLLVM(e.getRefIrType(ins.a) ?? llvm_types.TYPE_VOID) else arr.ty;
+        al : *llvm_types.LType = e.tc.get(arrLt);
+        if al.kind != .array_ty {
+            e.setErr("array_to_slice operand is not an array");
+            return;
+        }
+        n := writtenArrayLen(e, ins.a) ?? al.count;
+        tmp := if resident then e.residentCopy(arr, e.getRefIrType(ins.a) ?? llvm_types.TYPE_VOID) else e.buildEntryAlloca(arrLt, 1);
+        if !resident { e.buildStoreRaw(arr, tmp.name, false); }
+        sliceLt := e.tc.toLLVM(ins.ty);
+        lenLt := e.tc.toLLVM(llvm_types.lenTypeOf(e.m, ins.ty));
+        lenStr := llvm_irbuf.formatIntConst(e.tc.get(lenLt).bits, n as i64);
+        r0 := e.buildInsertValue(.{ name = "undef", ty = sliceLt, isConst = true }, tmp, 0);
+        e.mapRef(e.buildInsertValue(r0, .{ name = lenStr, ty = lenLt, isConst = true }, 1));
+    }
+
+    emitVecSplat :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        vecLt := e.tc.toLLVM(ins.ty);
+        vl : *llvm_types.LType = e.tc.get(vecLt);
+        sc := e.coerceArg(e.resolveRef(ins.a), vl.elem);
+        first := e.nextTmp();
+        b := e.curBody();
+        b.puts("  ");
+        b.puts(first);
+        b.puts(" = insertelement ");
+        b.puts(vl.text);
+        b.puts(" undef, ");
+        b.puts(e.tc.textOf(vl.elem));
+        b.putc(' ');
+        b.puts(sc.name);
+        b.puts(", i32 0\n");
+        res := e.nextTmp();
+        b.puts("  ");
+        b.puts(res);
+        b.puts(" = shufflevector ");
+        b.puts(vl.text);
+        b.putc(' ');
+        b.puts(first);
+        b.puts(", ");
+        b.puts(vl.text);
+        b.puts(" undef, <");
+        b.putU64(vl.count);
+        b.puts(" x i32> zeroinitializer\n");
+        e.mapRef(.{ name = res, ty = vecLt });
+    }
+
+    emitVecExtract :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        vec := e.resolveRef(ins.a);
+        idx := e.resolveRef(ins.b);
+        vl : *llvm_types.LType = e.tc.get(vec.ty);
+        res := e.nextTmp();
+        b := e.curBody();
+        b.puts("  ");
+        b.puts(res);
+        b.puts(" = extractelement ");
+        b.puts(vl.text);
+        b.putc(' ');
+        b.puts(vec.name);
+        b.puts(", ");
+        b.puts(e.tc.textOf(idx.ty));
+        b.putc(' ');
+        b.puts(idx.name);
+        b.putc('\n');
+        e.mapRef(e.coerceArg(.{ name = res, ty = vl.elem }, e.tc.toLLVM(ins.ty)));
+    }
+
+    emitVecInsert :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        vec := e.resolveRef(ins.a);
+        idx := e.resolveRef(ins.b);
+        vl : *llvm_types.LType = e.tc.get(vec.ty);
+        val := e.coerceArg(e.resolveRef(ins.c), vl.elem);
+        res := e.nextTmp();
+        b := e.curBody();
+        b.puts("  ");
+        b.puts(res);
+        b.puts(" = insertelement ");
+        b.puts(vl.text);
+        b.putc(' ');
+        b.puts(vec.name);
+        b.puts(", ");
+        b.puts(e.tc.textOf(vl.elem));
+        b.putc(' ');
+        b.puts(val.name);
+        b.puts(", ");
+        b.puts(e.tc.textOf(idx.ty));
+        b.putc(' ');
+        b.puts(idx.name);
+        b.putc('\n');
+        e.mapRef(.{ name = res, ty = vec.ty });
+    }
+
+    sentinelPresent :: (e: *llvm_state.Emitter, val: llvm_state.Val) -> llvm_state.Val {
+        lead := if e.tc.get(val.ty).kind == .struct_ty then e.buildExtractValue(val, 0) else val;
+        return e.buildICmp("ne", lead, e.zeroVal(lead.ty));
+    }
+
+    slicePresent :: (e: *llvm_state.Emitter, val: llvm_state.Val) -> llvm_state.Val {
+        p := e.buildExtractValue(val, 0);
+        l := e.buildExtractValue(val, 1);
+        hasPtr := e.buildICmp("ne", p, e.zeroVal(p.ty));
+        lenClear := e.buildICmp("sge", l, e.zeroVal(l.ty));
+        return e.buildBinOp("or", hasPtr, lenClear);
+    }
+
+    highBitPresent :: (e: *llvm_state.Emitter, val: llvm_state.Val) -> llvm_state.Val {
+        return e.buildICmp("sge", val, e.zeroVal(val.ty));
+    }
+
+    highBitPayload :: (e: *llvm_state.Emitter, optIr: u32, val: llvm_state.Val) -> llvm_state.Val {
+        c := llvm_types.canonicalType(e.m, optIr);
+        childIr := e.m.types.items[c as i64].elemTy;
+        return e.buildCast("trunc", val, e.tc.toLLVM(childIr));
+    }
+
+    residentOptional :: (e: *llvm_state.Emitter, ptr: llvm_state.Val, optIr: u32) -> (llvm_state.Val, llvm_state.Val) {
+        optLt := e.tc.toLLVM(optIr);
+        c := llvm_types.canonicalType(e.m, optIr);
+        childIr := e.m.types.items[c as i64].elemTy;
+        hasPtr := e.buildStructGep(optLt, ptr.name, 1);
+        has := e.buildLoadRaw(e.tc.ltI1, hasPtr.name, false);
+        payPtr := e.buildStructGep(optLt, ptr.name, 0);
+        pay := e.residentPart(payPtr, childIr);
+        return .{ pay, has };
+    }
+
+    emitOptionalWrap :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        optLt := e.tc.toLLVM(ins.ty);
+        shape := optionalShapeOf(e.m, ins.ty);
+        if shape == .pointer_word or shape == .slice {
+            e.mapRef(e.resolveRef(ins.a));
+            return;
+        }
+        if shape == .high_bit {
+            e.mapRef(e.buildCast("zext", e.resolveRef(ins.a), optLt));
+            return;
+        }
+        c := llvm_types.canonicalType(e.m, ins.ty);
+        childIr := e.m.types.items[c as i64].elemTy;
+        if e.tc.isMemoryResident(ins.ty) {
+            slot := e.residentSlot(ins.ty);
+            payPtr := e.buildStructGep(optLt, slot.name, 0);
+            if e.tc.isMemoryResident(childIr) {
+                e.writeResident(payPtr.name, ins.a, childIr);
+            } else if childIr != llvm_types.TYPE_VOID {
+                val := e.resolveRef(ins.a);
+                innerLt := e.tc.get(optLt).fields.items[0];
+                e.buildStoreRaw(e.coerceArg(val, innerLt), payPtr.name, false);
+            }
+            hasPtr := e.buildStructGep(optLt, slot.name, 1);
+            e.buildStoreRaw(.{ name = "true", ty = e.tc.ltI1, isConst = true }, hasPtr.name, false);
+            e.mapRef(slot);
+            return;
+        }
+        innerLt := e.tc.get(optLt).fields.items[0];
+        r0 : llvm_state.Val = .{ name = "undef", ty = optLt, isConst = true };
+        if innerLt != e.tc.ltZeroBytes {
+            val := e.resolveRef(ins.a);
+            r0 = e.buildInsertValue(r0, e.coerceArg(val, innerLt), 0);
+        }
+        r1 := e.buildInsertValue(r0, .{ name = "true", ty = e.tc.ltI1, isConst = true }, 1);
+        e.mapRef(r1);
+    }
+
+    emitOptionalUnwrap :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        val := e.resolveRef(ins.a);
+        optIr := e.getRefIrType(ins.a);
+        if e.isMemoryResidentRef(ins.a) {
+            pay, _ := residentOptional(e, val, optIr ?? llvm_types.TYPE_VOID);
+            e.mapRef(pay);
+            return;
+        }
+        match optionalShapeOf(e.m, optIr) {
+            case .pointer_word: e.mapRef(val);
+            case .slice: e.mapRef(val);
+            case .high_bit: e.mapRef(highBitPayload(e, optIr ?? llvm_types.TYPE_VOID, val));
+            case .flag: e.mapRef(e.buildExtractValue(val, 0));
+        }
+    }
+
+    emitOptionalHasValue :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        val := e.resolveRef(ins.a);
+        optIr := e.getRefIrType(ins.a);
+        if e.isMemoryResidentRef(ins.a) {
+            _, has := residentOptional(e, val, optIr ?? llvm_types.TYPE_VOID);
+            e.mapRef(has);
+            return;
+        }
+        match optionalShapeOf(e.m, optIr) {
+            case .pointer_word: e.mapRef(sentinelPresent(e, val));
+            case .high_bit: e.mapRef(highBitPresent(e, val));
+            case .slice: e.mapRef(slicePresent(e, val));
+            case .flag: e.mapRef(e.buildExtractValue(val, 1));
+        }
+    }
+
+    emitOptionalCoalesce :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        a := e.resolveRef(ins.a);
+        bVal := e.resolveRef(ins.b);
+        optIr := e.getRefIrType(ins.a);
+        has : llvm_state.Val = .{};
+        unwrapped : llvm_state.Val = .{};
+        if e.isMemoryResidentRef(ins.a) {
+            u, h := residentOptional(e, a, optIr ?? llvm_types.TYPE_VOID);
+            unwrapped = u;
+            has = h;
+        } else {
+            match optionalShapeOf(e.m, optIr) {
+                case .pointer_word: {
+                    has = sentinelPresent(e, a);
+                    unwrapped = a;
+                }
+                case .high_bit: {
+                    has = highBitPresent(e, a);
+                    unwrapped = highBitPayload(e, optIr ?? llvm_types.TYPE_VOID, a);
+                }
+                case .slice: {
+                    has = slicePresent(e, a);
+                    unwrapped = a;
+                }
+                case .flag: {
+                    has = e.buildExtractValue(a, 1);
+                    unwrapped = e.buildExtractValue(a, 0);
+                }
+            }
+        }
+        if unwrapped.ty != bVal.ty { bVal = e.coerceArg(bVal, unwrapped.ty); }
+        e.mapRef(e.buildSelect(has, unwrapped, bVal));
+    }
+
+    emitBoxAny :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        addr := e.resolveRef(ins.a);
+        data := if e.tc.get(addr.ty).kind == .ptr_ty then e.buildCast("ptrtoint", addr, e.tc.ltI64) else e.coerceArg(addr, e.tc.ltI64);
+        tagTb : llvm_irbuf.TextBuf = .{};
+        tagTb.putU32(ins.b);
+        r0 := e.buildInsertValue(.{ name = "undef", ty = e.tc.ltAny, isConst = true }, data, 0);
+        e.mapRef(e.buildInsertValue(r0, .{ name = tagTb.asString(), ty = e.tc.ltI64, isConst = true }, 1));
+    }
+
+    emitUnboxAny :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        av := e.resolveRef(ins.a);
+        if e.tc.get(av.ty).kind != .struct_ty {
+            e.setErr("unbox_any operand is not an any struct");
+            return;
+        }
+        if ins.ty == llvm_types.TYPE_VOID {
+            e.mapRef(e.undefOf(ins.ty));
+            return;
+        }
+        raw := e.buildExtractValue(av, 0);
+        p := e.buildCast("inttoptr", raw, e.tc.ltPtr);
+        e.mapRef(e.buildLoad(ins.ty, p, false));
+    }
+
+    emitAnyData :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        av := e.resolveRef(ins.a);
+        raw := e.buildExtractValue(av, 0);
+        tgtLt := e.tc.toLLVM(ins.ty);
+        if e.tc.get(tgtLt).kind == .ptr_ty {
+            e.mapRef(e.buildCast("inttoptr", raw, tgtLt));
+        } else {
+            e.mapRef(raw);
+        }
+    }
+
+    emitMakeAny :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        tag := e.resolveRef(ins.a);
+        data := e.resolveRef(ins.b);
+        if e.tc.get(tag.ty).kind == .ptr_ty { tag = e.buildCast("ptrtoint", tag, e.tc.ltI64); }
+        if e.tc.get(data.ty).kind == .ptr_ty { data = e.buildCast("ptrtoint", data, e.tc.ltI64); }
+        tag = e.coerceArg(tag, e.tc.ltI64);
+        data = e.coerceArg(data, e.tc.ltI64);
+        r0 := e.buildInsertValue(.{ name = "undef", ty = e.tc.ltAny, isConst = true }, data, 0);
+        e.mapRef(e.buildInsertValue(r0, tag, 1));
+    }
+
+    memberIndex :: (e: *llvm_state.Emitter, operand: u32) -> llvm_state.Val {
+        raw := e.channelTag(e.resolveRef(operand), e.getRefIrType(operand));
+        return e.coerceArg(raw, e.tc.ltI64);
+    }
+
+    emitErrorMemberString :: (e: *llvm_state.Emitter, operand: u32, tableSym: string) {
+        idx := memberIndex(e, operand);
+        arrLt := e.tc.internArray(e.tc.ltString, e.m.errorTags.len as u64);
+        gep := e.nextTmp();
+        b := e.curBody();
+        b.puts("  ");
+        b.puts(gep);
+        b.puts(" = getelementptr inbounds ");
+        b.puts(e.tc.textOf(arrLt));
+        b.puts(", ptr ");
+        b.puts(tableSym);
+        b.puts(", i64 0, i64 ");
+        b.puts(idx.name);
+        b.putc('\n');
+        e.mapRef(e.buildLoadRaw(e.tc.ltString, gep, false));
+    }
+
+    emitErrorOwnerGet :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        sym := llvm_reflect.ensureTagOwnerTypeArray(e);
+        idx := memberIndex(e, ins.a);
+        arrLt := e.tc.internArray(e.tc.ltI64, e.m.errorTags.len as u64);
+        gep := e.nextTmp();
+        b := e.curBody();
+        b.puts("  ");
+        b.puts(gep);
+        b.puts(" = getelementptr inbounds ");
+        b.puts(e.tc.textOf(arrLt));
+        b.puts(", ptr ");
+        b.puts(sym);
+        b.puts(", i64 0, i64 ");
+        b.puts(idx.name);
+        b.putc('\n');
+        e.mapRef(e.buildLoadRaw(e.tc.ltI64, gep, false));
+    }
+
+    emitErrorPayloadView :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        opIr := e.getRefIrType(ins.a);
+        if oi := opIr {
+            if oi == llvm_types.TYPE_ANY {
+                emitAnyErrorPayloadView(e, ins.a);
+                return;
+            }
+        }
+        val := e.resolveRef(ins.a);
+        noArea := true;
+        if oi := opIr {
+            noArea = !llvm_types.isPayloadCarryingChannel(e.m, oi);
+        }
+        tidVal : llvm_state.Val = .{ name = llvm_irbuf.formatIntConst(64, llvm_types.TYPE_VOID as i64), ty = e.tc.ltI64, isConst = true };
+        dataVal : llvm_state.Val = .{ name = "0", ty = e.tc.ltI64, isConst = true };
+        if !noArea {
+            chanIr := opIr ?? llvm_types.TYPE_VOID;
+            tag := e.channelTag(val, chanIr);
+            idx := e.coerceArg(tag, e.tc.ltI64);
+            sym := llvm_reflect.ensureTagPayloadTypeArray(e);
+            arrLt := e.tc.internArray(e.tc.ltI64, e.m.errorTags.len as u64);
+            gep := e.nextTmp();
+            b := e.curBody();
+            b.puts("  ");
+            b.puts(gep);
+            b.puts(" = getelementptr inbounds ");
+            b.puts(e.tc.textOf(arrLt));
+            b.puts(", ptr ");
+            b.puts(sym);
+            b.puts(", i64 0, i64 ");
+            b.puts(idx.name);
+            b.putc('\n');
+            tidVal = e.buildLoadRaw(e.tc.ltI64, gep, false);
+            dataVal = e.buildCast("ptrtoint", e.channelPayloadAddr(chanIr, val), e.tc.ltI64);
+        }
+        r0 := e.buildInsertValue(.{ name = "undef", ty = e.tc.ltAny, isConst = true }, dataVal, 0);
+        e.mapRef(e.buildInsertValue(r0, tidVal, 1));
+    }
+
+    emitAnyErrorPayloadView :: (e: *llvm_state.Emitter, operand: u32) {
+        av := e.resolveRef(operand);
+        data := e.buildExtractValue(av, 0);
+        tid := e.buildExtractValue(av, 1);
+        p := e.buildCast("inttoptr", data, e.tc.ltPtr);
+        raw := e.buildLoadRaw(e.tc.ltI32, p.name, false);
+        member := e.buildCast("zext", raw, e.tc.ltI64);
+
+        sizeVal := llvm_reflect.scalarTableRead(e, .size, tid);
+        hasArea := e.buildICmp("ugt", sizeVal, .{ name = "4", ty = e.tc.ltI64, isConst = true });
+
+        ptSym := llvm_reflect.ensureTagPayloadTypeArray(e);
+        ptArrLt := e.tc.internArray(e.tc.ltI64, e.m.errorTags.len as u64);
+        pgep := e.nextTmp();
+        b := e.curBody();
+        b.puts("  ");
+        b.puts(pgep);
+        b.puts(" = getelementptr inbounds ");
+        b.puts(e.tc.textOf(ptArrLt));
+        b.puts(", ptr ");
+        b.puts(ptSym);
+        b.puts(", i64 0, i64 ");
+        b.puts(member.name);
+        b.putc('\n');
+        declTid := e.buildLoadRaw(e.tc.ltI64, pgep, false);
+
+        typeId := e.buildSelect(hasArea, declTid, .{ name = llvm_irbuf.formatIntConst(64, llvm_types.TYPE_VOID as i64), ty = e.tc.ltI64, isConst = true });
+        areaAddr := e.buildBinOp("add", data, .{ name = "4", ty = e.tc.ltI64, isConst = true });
+        area := e.buildSelect(hasArea, areaAddr, .{ name = "0", ty = e.tc.ltI64, isConst = true });
+        r0 := e.buildInsertValue(.{ name = "undef", ty = e.tc.ltAny, isConst = true }, area, 0);
+        e.mapRef(e.buildInsertValue(r0, typeId, 1));
+    }
+
+    emitCall :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        calleeIdx := ins.a as i64;
+        callee : *sxir.FuncRec = *e.m.funcs.items[calleeIdx];
+        sigOpt := e.funcSigs.items[calleeIdx];
+        sig := sigOpt ?? {
+            fname := e.m.strings.items[callee.name as i64];
+            e.setErr(concat("unresolved callee: ", fname));
+            e.mapRef(e.undefOf(ins.ty));
+            return;
+        };
+
+        cAbi := llvm_abi.cAbiOf(*e.tc, callee.callConv, callee.isExtern);
+        calleeNeedsCAbi := cAbi != null;
+        usesSret := sig.usesSret;
+
+        passedRefs : List(u32) = .{};
+        paramIrTys : List(?u32) = .{};
+        defer passedRefs.deinit();
+        defer paramIrTys.deinit();
+        i : i64 = 0;
+        while i < ins.refs.len {
+            pIr : ?u32 = if i < callee.params.len then callee.params.items[i].ty else null;
+            if pt := pIr {
+                if pt == llvm_types.TYPE_VOID {
+                    i += 1;
+                    continue;
+                }
+            }
+            passedRefs.append(ins.refs.items[i]);
+            paramIrTys.append(pIr);
+            i += 1;
+        }
+
+        sretOff : i64 = if usesSret then 1 else 0;
+        args : List(llvm_state.Val) = .{};
+        byvals : List(?u32) = .{};
+        defer args.deinit();
+        defer byvals.deinit();
+
+        sretSlot : ?llvm_state.Val = null;
+        if usesSret {
+            sl := e.residentSlot(callee.ret);
+            sretSlot = sl;
+            args.append(sl);
+            byvals.append(null);
+        }
+
+        budget := llvm_abi.RegBudget.init(usesSret);
+        j : i64 = 0;
+        while j < passedRefs.len {
+            val := e.resolveRef(passedRefs.items[j]);
+            slotIdx := j + sretOff;
+            if slotIdx < sig.paramLts.len {
+                targetLt := sig.paramLts.items[slotIdx];
+                if abi := cAbi {
+                    if !sig.isBuiltinLibc {
+                        if irTy := paramIrTys.items[j] {
+                            rawLt := e.tc.toLLVM(irTy);
+                            a := abi;
+                            cross := a.classifyParam(irTy, rawLt, callee.isExtern, *budget);
+                            if llvm_abi.isIndirect(cross) {
+                                args.append(e.materializeByvalArg(val, irTy));
+                                byvals.append(if a.usesLlvmByvalAttr() then rawLt else null);
+                                j += 1;
+                                continue;
+                            }
+                        }
+                    }
+                } else {
+                    if irTy := paramIrTys.items[j] {
+                        args.append(e.defaultArg(val, irTy, targetLt));
+                        byvals.append(null);
+                        j += 1;
+                        continue;
+                    }
+                }
+                args.append(e.coerceArg(val, targetLt));
+                byvals.append(null);
+            } else {
+                args.append(val);
+                byvals.append(null);
+            }
+            j += 1;
+        }
+
+        callVoid := ins.ty == llvm_types.TYPE_VOID or ins.ty == llvm_types.TYPE_NORETURN;
+        hasRetVal := !callVoid and !usesSret and sig.retLt != e.tc.ltVoid;
+        resName := if hasRetVal then e.nextTmp() else "";
+        needExplicitFnTy := sig.isCVariadic or args.len != sig.paramLts.len;
+
+        b := e.curBody();
+        b.puts("  ");
+        if hasRetVal {
+            b.puts(resName);
+            b.puts(" = ");
+        }
+        b.puts("call ");
+        b.puts(llvm_abi.llvmCallConvPrefix(callee.callConv));
+        b.puts(e.tc.textOf(sig.retLt));
+        if needExplicitFnTy {
+            b.puts(" (");
+            pi : i64 = 0;
+            while pi < sig.paramLts.len {
+                if pi > 0 { b.puts(", "); }
+                b.puts(e.tc.textOf(sig.paramLts.items[pi]));
+                pi += 1;
+            }
+            if sig.isCVariadic or args.len > sig.paramLts.len {
+                if sig.paramLts.len > 0 { b.puts(", "); }
+                b.puts("...");
+            }
+            b.putc(')');
+        }
+        b.putc(' ');
+        b.puts(sig.sym);
+        b.putc('(');
+        ai : i64 = 0;
+        while ai < args.len {
+            if ai > 0 { b.puts(", "); }
+            av := args.items[ai];
+            b.puts(e.tc.textOf(av.ty));
+            if usesSret and ai == 0 {
+                b.puts(" sret(");
+                b.puts(e.tc.textOf(sig.rawRetLt));
+                b.putc(')');
+            } else if bv := byvals.items[ai] {
+                al := e.tc.get(bv).abiAlign;
+                if al < 8 { al = 8; }
+                b.puts(" byval(");
+                b.puts(e.tc.textOf(bv));
+                b.puts(") align ");
+                b.putU64(al);
+            }
+            b.putc(' ');
+            b.puts(av.name);
+            ai += 1;
+        }
+        b.puts(")\n");
+
+        if usesSret {
+            sl := sretSlot ?? .{ name = "undef", ty = e.tc.ltPtr };
+            e.mapRef(e.residentPart(sl, callee.ret));
+        } else if hasRetVal {
+            resVal : llvm_state.Val = .{ name = resName, ty = sig.retLt };
+            if calleeNeedsCAbi {
+                resVal = e.coerceArg(resVal, e.tc.toLLVM(ins.ty));
+            }
+            e.mapRef(resVal);
+        } else {
+            e.mapRef(.{ name = "undef", ty = e.tc.ltI64, isConst = true });
+        }
+    }
+
+    emitCallIndirect :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        callee := e.resolveRef(ins.a);
+        calleeIr := e.getRefIrType(ins.a);
+
+        hasFnParams := false;
+        fnParams : List(u32) = .{};
+        defer fnParams.deinit();
+        fpCc := sxir.CallConv.default_cc;
+        fpIsCVariadic := false;
+        fpCtxSlots : i64 = 0;
+        irRet : u32 = ins.ty;
+
+        if cty := calleeIr {
+            c := llvm_types.canonicalType(e.m, cty);
+            tr : *sxir.TypeRec = *e.m.types.items[c as i64];
+            if tr.kind == .function {
+                hasFnParams = true;
+                pi : i64 = 0;
+                while pi < tr.params.len {
+                    fnParams.append(tr.params.items[pi]);
+                    pi += 1;
+                }
+                irRet = tr.elemTy;
+                fpCc = tr.callConv;
+                fpIsCVariadic = tr.isCVariadic;
+                if e.m.hasImplicitCtx and fpCc == .default_cc {
+                    fpCtxSlots = 1;
+                }
+            } else if tr.kind == .closure {
+                hasFnParams = true;
+                pi : i64 = 0;
+                while pi < tr.params.len {
+                    fnParams.append(tr.params.items[pi]);
+                    pi += 1;
+                }
+                irRet = tr.elemTy;
+            }
+        }
+
+        fpIsCAbi := fpCc != .default_cc;
+        fpAbi := llvm_abi.abiFor(*e.tc, fpCc);
+        rawRetLt := e.tc.toLLVM(irRet);
+        usesSret := (fpIsCAbi and fpAbi.needsByval(irRet, rawRetLt, false)) or
+                    (!fpIsCAbi and llvm_abi.returnsThroughSret(*e.tc, irRet, .default_cc, false));
+
+        passedIdx : List(i64) = .{};
+        defer passedIdx.deinit();
+        i : i64 = 0;
+        while i < ins.refs.len {
+            if hasFnParams and i >= fpCtxSlots and (i - fpCtxSlots) < fnParams.len {
+                if fnParams.items[i - fpCtxSlots] == llvm_types.TYPE_VOID {
+                    i += 1;
+                    continue;
+                }
+            }
+            passedIdx.append(i);
+            i += 1;
+        }
+
+        args : List(llvm_state.Val) = .{};
+        paramLts : List(u32) = .{};
+        byvals : List(?u32) = .{};
+        defer args.deinit();
+        defer paramLts.deinit();
+        defer byvals.deinit();
+
+        sretSlot : ?llvm_state.Val = null;
+        if usesSret {
+            sl := e.residentSlot(irRet);
+            sretSlot = sl;
+            args.append(sl);
+            paramLts.append(e.tc.ltPtr);
+            byvals.append(null);
+        }
+
+        retLt := if usesSret then e.tc.ltVoid else (if fpIsCAbi then fpAbi.abiCoerceParamTypeEx(irRet, rawRetLt, false) else rawRetLt);
+        budget := llvm_abi.RegBudget.init(usesSret);
+
+        j : i64 = 0;
+        while j < passedIdx.len {
+            origI := passedIdx.items[j];
+            av := e.resolveRef(ins.refs.items[origI]);
+            if hasFnParams {
+                if origI < fpCtxSlots {
+                    paramLts.append(e.tc.ltPtr);
+                    args.append(e.coerceArg(av, e.tc.ltPtr));
+                    byvals.append(null);
+                    j += 1;
+                    continue;
+                }
+                fpIdx := origI - fpCtxSlots;
+                if fpIdx < fnParams.len {
+                    pIr := fnParams.items[fpIdx];
+                    rawP := e.tc.toLLVM(pIr);
+                    if fpIsCAbi {
+                        cross := fpAbi.classifyParam(pIr, rawP, false, *budget);
+                        if llvm_abi.isIndirect(cross) {
+                            paramLts.append(e.tc.ltPtr);
+                            args.append(e.materializeByvalArg(av, pIr));
+                            byvals.append(if fpAbi.usesLlvmByvalAttr() then rawP else null);
+                            j += 1;
+                            continue;
+                        }
+                        dirLt := llvm_abi.crossingType(cross, e.tc.ltPtr);
+                        paramLts.append(dirLt);
+                        args.append(e.coerceArg(av, dirLt));
+                        byvals.append(null);
+                    } else {
+                        defLt := llvm_abi.abiCoerceDefaultParamType(*e.tc, pIr, rawP);
+                        paramLts.append(defLt);
+                        args.append(e.defaultArg(av, pIr, defLt));
+                        byvals.append(null);
+                    }
+                    j += 1;
+                    continue;
+                }
+            }
+            paramLts.append(av.ty);
+            args.append(av);
+            byvals.append(null);
+            j += 1;
+        }
+
+        fixedCount := args.len;
+        if fpIsCVariadic and hasFnParams {
+            fc : i64 = if usesSret then 1 else 0;
+            pi : i64 = 0;
+            while pi < fnParams.len {
+                if fnParams.items[pi] != llvm_types.TYPE_VOID { fc += 1; }
+                pi += 1;
+            }
+            fixedCount = fc;
+        }
+
+        icallVoid := ins.ty == llvm_types.TYPE_VOID or ins.ty == llvm_types.TYPE_NORETURN;
+        hasRetVal := !icallVoid and !usesSret and retLt != e.tc.ltVoid;
+        resName := if hasRetVal then e.nextTmp() else "";
+
+        b := e.curBody();
+        b.puts("  ");
+        if hasRetVal {
+            b.puts(resName);
+            b.puts(" = ");
+        }
+        b.puts("call ");
+        b.puts(llvm_abi.llvmCallConvPrefix(fpCc));
+        b.puts(e.tc.textOf(retLt));
+        b.puts(" (");
+        pi : i64 = 0;
+        while pi < fixedCount and pi < paramLts.len {
+            if pi > 0 { b.puts(", "); }
+            b.puts(e.tc.textOf(paramLts.items[pi]));
+            pi += 1;
+        }
+        if fpIsCVariadic {
+            if fixedCount > 0 { b.puts(", "); }
+            b.puts("...");
+        }
+        b.puts(") ");
+        b.puts(callee.name);
+        b.putc('(');
+        ai : i64 = 0;
+        while ai < args.len {
+            if ai > 0 { b.puts(", "); }
+            av := args.items[ai];
+            b.puts(e.tc.textOf(av.ty));
+            if usesSret and ai == 0 {
+                b.puts(" sret(");
+                b.puts(e.tc.textOf(rawRetLt));
+                b.putc(')');
+            } else if bv := byvals.items[ai] {
+                al := e.tc.get(bv).abiAlign;
+                if al < 8 { al = 8; }
+                b.puts(" byval(");
+                b.puts(e.tc.textOf(bv));
+                b.puts(") align ");
+                b.putU64(al);
+            }
+            b.putc(' ');
+            b.puts(av.name);
+            ai += 1;
+        }
+        b.puts(")\n");
+
+        if usesSret {
+            sl := sretSlot ?? .{ name = "undef", ty = e.tc.ltPtr };
+            e.mapRef(e.residentPart(sl, irRet));
+        } else if hasRetVal {
+            rv : llvm_state.Val = .{ name = resName, ty = retLt };
+            expLt := e.tc.toLLVM(ins.ty);
+            if !e.tc.isMemoryResident(ins.ty) and rv.ty != expLt {
+                rv = e.coerceArg(rv, expLt);
+            }
+            e.mapRef(rv);
+        } else {
+            e.mapRef(.{ name = "undef", ty = e.tc.ltI64, isConst = true });
+        }
+    }
+
+    emitCallClosure :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        closure := e.resolveRef(ins.a);
+        if e.tc.get(closure.ty).kind != .struct_ty {
+            e.setErr("call_closure operand is not a closure struct");
+            return;
+        }
+        fnPtr := e.buildExtractValue(closure, 0);
+        envPtr := e.buildExtractValue(closure, 1);
+
+        hasClParams := false;
+        clParams : List(u32) = .{};
+        defer clParams.deinit();
+        if cty := e.getRefIrType(ins.a) {
+            c := llvm_types.canonicalType(e.m, cty);
+            tr : *sxir.TypeRec = *e.m.types.items[c as i64];
+            if tr.kind == .closure {
+                hasClParams = true;
+                pi : i64 = 0;
+                while pi < tr.params.len {
+                    clParams.append(tr.params.items[pi]);
+                    pi += 1;
+                }
+            }
+        }
+
+        hasCtx := e.m.hasImplicitCtx;
+        userOff : i64 = if hasCtx then 1 else 0;
+        usesSret := llvm_abi.returnsThroughSret(*e.tc, ins.ty, .default_cc, false);
+
+        args : List(llvm_state.Val) = .{};
+        defer args.deinit();
+        sretSlot : ?llvm_state.Val = null;
+        if usesSret {
+            sl := e.residentSlot(ins.ty);
+            sretSlot = sl;
+            args.append(sl);
+        }
+        if hasCtx and ins.refs.len > 0 {
+            args.append(e.coerceArg(e.resolveRef(ins.refs.items[0]), e.tc.ltPtr));
+        }
+        args.append(envPtr);
+
+        ui : i64 = 0;
+        while userOff + ui < ins.refs.len {
+            if hasClParams and ui < clParams.len and clParams.items[ui] == llvm_types.TYPE_VOID {
+                ui += 1;
+                continue;
+            }
+            av := e.resolveRef(ins.refs.items[userOff + ui]);
+            if hasClParams and ui < clParams.len {
+                pIr := clParams.items[ui];
+                defLt := llvm_abi.abiCoerceDefaultParamType(*e.tc, pIr, e.tc.toLLVM(pIr));
+                args.append(e.defaultArg(av, pIr, defLt));
+            } else {
+                args.append(av);
+            }
+            ui += 1;
+        }
+
+        isVoid := ins.ty == llvm_types.TYPE_VOID or ins.ty == llvm_types.TYPE_NORETURN;
+        retLt := if usesSret then e.tc.ltVoid else e.tc.toLLVM(ins.ty);
+        hasRetVal := !isVoid and !usesSret and retLt != e.tc.ltVoid;
+        resName := if hasRetVal then e.nextTmp() else "";
+
+        b := e.curBody();
+        b.puts("  ");
+        if hasRetVal {
+            b.puts(resName);
+            b.puts(" = ");
+        }
+        b.puts("call ");
+        b.puts(e.tc.textOf(retLt));
+        b.puts(" (");
+        ai : i64 = 0;
+        while ai < args.len {
+            if ai > 0 { b.puts(", "); }
+            b.puts(e.tc.textOf(args.items[ai].ty));
+            ai += 1;
+        }
+        b.puts(") ");
+        b.puts(fnPtr.name);
+        b.putc('(');
+        ai = 0;
+        while ai < args.len {
+            if ai > 0 { b.puts(", "); }
+            av := args.items[ai];
+            b.puts(e.tc.textOf(av.ty));
+            if usesSret and ai == 0 {
+                b.puts(" sret(");
+                b.puts(e.tc.textOf(e.tc.toLLVM(ins.ty)));
+                b.putc(')');
+            }
+            b.putc(' ');
+            b.puts(av.name);
+            ai += 1;
+        }
+        b.puts(")\n");
+
+        if usesSret {
+            sl := sretSlot ?? .{ name = "undef", ty = e.tc.ltPtr };
+            e.mapRef(e.residentPart(sl, ins.ty));
+        } else if hasRetVal {
+            e.mapRef(.{ name = resName, ty = retLt });
+        } else {
+            e.advanceRefCounter();
+        }
+    }
+
+    asmConstraintIsRW :: (e: *llvm_state.Emitter, op: *sxir.AsmOperandRec) -> bool {
+        s := e.m.strings.items[op.spec as i64];
+        return s.len > 0 and s[0] == '+';
+    }
+
+    asmConstraintIsIndirect :: (e: *llvm_state.Emitter, op: *sxir.AsmOperandRec) -> bool {
+        s := e.m.strings.items[op.spec as i64];
+        i : i64 = 0;
+        while i < s.len {
+            if s[i] == '*' { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    asmConstraintIsSymbol :: (e: *llvm_state.Emitter, op: *sxir.AsmOperandRec) -> bool {
+        return slice.equal(e.m.strings.items[op.spec as i64], "s");
+    }
+
+    asmAppendConstraints :: (e: *llvm_state.Emitter, out: *llvm_irbuf.TextBuf, ins: *sxir.InstRec, wantInputs: bool) {
+        i : i64 = 0;
+        while i < ins.asmOperands.len {
+            op : *sxir.AsmOperandRec = *ins.asmOperands.items[i];
+            isInput := op.role == .input;
+            if isInput != wantInputs {
+                i += 1;
+                continue;
+            }
+            if out.len() > 0 { out.putc(','); }
+            body := e.m.strings.items[op.spec as i64];
+            start : i64 = 0;
+            if !isInput and body.len > 0 and body[0] == '+' {
+                out.putc('=');
+                start = 1;
+            }
+            ci := start;
+            while ci < body.len {
+                ch := body[ci];
+                out.putc(if ch == ',' then '|' else ch);
+                ci += 1;
+            }
+            i += 1;
+        }
+    }
+
+    asmOperandIndex :: (e: *llvm_state.Emitter, ins: *sxir.InstRec, name: string) -> ?i64 {
+        idx : i64 = 0;
+        pass : i64 = 0;
+        while pass < 2 {
+            wantInput := pass == 1;
+            i : i64 = 0;
+            while i < ins.asmOperands.len {
+                op : *sxir.AsmOperandRec = *ins.asmOperands.items[i];
+                isInput := op.role == .input;
+                if isInput == wantInput {
+                    if op.name != 0 {
+                        oname := e.m.strings.items[op.name as i64];
+                        if slice.equal(oname, name) { return idx; }
+                    }
+                    idx += 1;
+                }
+                i += 1;
+            }
+            pass += 1;
+        }
+        return null;
+    }
+
+    asmNamedIsSymbol :: (e: *llvm_state.Emitter, ins: *sxir.InstRec, name: string) -> bool {
+        i : i64 = 0;
+        while i < ins.asmOperands.len {
+            op : *sxir.AsmOperandRec = *ins.asmOperands.items[i];
+            if op.name != 0 and slice.equal(e.m.strings.items[op.name as i64], name) and asmConstraintIsSymbol(e, op) {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    asmRenderTemplate :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) -> string {
+        tmpl := e.m.strings.items[ins.a as i64];
+        out : llvm_irbuf.TextBuf = .{};
+        i : i64 = 0;
+        while i < tmpl.len {
+            ch := tmpl[i];
+            if ch == '$' {
+                out.puts("$$");
+                i += 1;
+                continue;
+            }
+            if ch == '%' and i + 1 < tmpl.len {
+                nxt := tmpl[i + 1];
+                if nxt == '%' {
+                    out.putc('%');
+                    i += 2;
+                    continue;
+                }
+                if nxt == '=' {
+                    out.puts("${:uid}");
+                    i += 2;
+                    continue;
+                }
+                if nxt == '[' {
+                    close := i + 2;
+                    while close < tmpl.len and tmpl[close] != ']' { close += 1; }
+                    if close < tmpl.len {
+                        full := tmpl[i + 2 .. close];
+                        colon : i64 = 0;
+                        while colon < full.len and full[colon] != ':' { colon += 1; }
+                        name := if colon < full.len then full[0 .. colon] else full;
+                        idx := asmOperandIndex(e, ins, name) ?? {
+                            e.setErr("inline_asm references unknown operand");
+                            return "";
+                        };
+                        out.puts("${");
+                        out.putI64(idx);
+                        if colon < full.len {
+                            out.putc(':');
+                            out.puts(full[colon + 1 .. full.len]);
+                        } else if asmNamedIsSymbol(e, ins, name) {
+                            out.puts(":c");
+                        }
+                        out.putc('}');
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+            out.putc(ch);
+            i += 1;
+        }
+        return out.asString();
+    }
+
+    emitInlineAsm :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        outLts : List(u32) = .{};
+        defer outLts.deinit();
+        hasPlace := false;
+        i : i64 = 0;
+        while i < ins.asmOperands.len {
+            op : *sxir.AsmOperandRec = *ins.asmOperands.items[i];
+            if op.role == .out_place { hasPlace = true; }
+            if op.role != .input and !asmConstraintIsIndirect(e, op) {
+                outLts.append(e.tc.toLLVM(op.outTy));
+            }
+            i += 1;
+        }
+        nOut := outLts.len;
+        retLt := e.tc.ltVoid;
+        if nOut == 1 {
+            retLt = outLts.items[0];
+        } else if nOut > 1 {
+            retLt = e.tc.internStruct(false, *outLts);
+        }
+
+        callArgs : List(llvm_state.Val) = .{};
+        elemTypeAttrs : List(?u32) = .{};
+        defer callArgs.deinit();
+        defer elemTypeAttrs.deinit();
+
+        i = 0;
+        while i < ins.asmOperands.len {
+            op : *sxir.AsmOperandRec = *ins.asmOperands.items[i];
+            if op.role == .out_place and asmConstraintIsIndirect(e, op) {
+                v : llvm_state.Val = .{ name = "null", ty = e.tc.ltPtr, isConst = true };
+                if r := op.operand {
+                    v = e.coerceArg(e.resolveRef(r), e.tc.ltPtr);
+                }
+                callArgs.append(v);
+                elemTypeAttrs.append(e.tc.toLLVM(op.outTy));
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < ins.asmOperands.len {
+            op : *sxir.AsmOperandRec = *ins.asmOperands.items[i];
+            if op.role == .input {
+                if r := op.operand {
+                    if asmConstraintIsSymbol(e, op) {
+                        callArgs.append(e.resolveRef(r));
+                    } else {
+                        rawIr := e.getRefIrType(r) ?? llvm_types.TYPE_I64;
+                        argLt := e.tc.toLLVM(rawIr);
+                        callArgs.append(e.coerceArg(e.resolveRef(r), argLt));
+                    }
+                    elemTypeAttrs.append(null);
+                }
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < ins.asmOperands.len {
+            op : *sxir.AsmOperandRec = *ins.asmOperands.items[i];
+            if op.role == .out_place and asmConstraintIsRW(e, op) {
+                if r := op.operand {
+                    seedLt := e.tc.toLLVM(op.outTy);
+                    ptrVal := e.coerceArg(e.resolveRef(r), e.tc.ltPtr);
+                    callArgs.append(e.buildLoadRaw(seedLt, ptrVal.name, false));
+                    elemTypeAttrs.append(null);
+                }
+            }
+            i += 1;
+        }
+
+        cons : llvm_irbuf.TextBuf = .{};
+        asmAppendConstraints(e, *cons, ins, false);
+        asmAppendConstraints(e, *cons, ins, true);
+        outIdx : i64 = 0;
+        i = 0;
+        while i < ins.asmOperands.len {
+            op : *sxir.AsmOperandRec = *ins.asmOperands.items[i];
+            if op.role != .input {
+                if op.role == .out_place and asmConstraintIsRW(e, op) {
+                    if cons.len() > 0 { cons.putc(','); }
+                    cons.putI64(outIdx);
+                }
+                outIdx += 1;
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < ins.asmClobbers.len {
+            if cons.len() > 0 { cons.putc(','); }
+            cons.puts("~{");
+            cons.puts(e.m.strings.items[ins.asmClobbers.items[i] as i64]);
+            cons.putc('}');
+            i += 1;
+        }
+
+        renderedTmpl := asmRenderTemplate(e, ins);
+
+        resName := if nOut > 0 then e.nextTmp() else "";
+        b := e.curBody();
+        b.puts("  ");
+        if nOut > 0 {
+            b.puts(resName);
+            b.puts(" = ");
+        }
+        b.puts("call ");
+        b.puts(e.tc.textOf(retLt));
+        b.puts(" asm ");
+        if ins.flag {
+            b.puts("sideeffect ");
+        }
+        b.putLlvmQuotedString(renderedTmpl);
+        b.puts(", ");
+        b.putLlvmQuotedString(cons.asString());
+        b.putc('(');
+        i = 0;
+        while i < callArgs.len {
+            if i > 0 { b.puts(", "); }
+            av := callArgs.items[i];
+            b.puts(e.tc.textOf(av.ty));
+            if et := elemTypeAttrs.items[i] {
+                b.puts(" elementtype(");
+                b.puts(e.tc.textOf(et));
+                b.putc(')');
+            }
+            b.putc(' ');
+            b.puts(av.name);
+            i += 1;
+        }
+        b.puts(")\n");
+
+        rawVal : llvm_state.Val = .{ name = resName, ty = retLt };
+        if !hasPlace {
+            if nOut > 0 {
+                e.mapRef(rawVal);
+            } else {
+                e.advanceRefCounter();
+            }
+            return;
+        }
+
+        valueVals : List(llvm_state.Val) = .{};
+        defer valueVals.deinit();
+        slot : i64 = 0;
+        i = 0;
+        while i < ins.asmOperands.len {
+            op : *sxir.AsmOperandRec = *ins.asmOperands.items[i];
+            if op.role != .input and !asmConstraintIsIndirect(e, op) {
+                v := if nOut == 1 then rawVal else e.buildExtractValue(rawVal, slot as u32);
+                slot += 1;
+                if op.role == .out_place {
+                    if r := op.operand {
+                        ptrVal := e.coerceArg(e.resolveRef(r), e.tc.ltPtr);
+                        e.buildStoreRaw(v, ptrVal.name, false);
+                    }
+                } else {
+                    valueVals.append(v);
+                }
+            }
+            i += 1;
+        }
+
+        if valueVals.len == 0 {
+            e.advanceRefCounter();
+        } else if valueVals.len == 1 {
+            e.mapRef(valueVals.items[0]);
+        } else {
+            tupLt := e.tc.toLLVM(ins.ty);
+            agg : llvm_state.Val = .{ name = "undef", ty = tupLt, isConst = true };
+            vi : i64 = 0;
+            while vi < valueVals.len {
+                agg = e.buildInsertValue(agg, valueVals.items[vi], vi as u32);
+                vi += 1;
+            }
+            e.mapRef(agg);
+        }
+    }
+
+    reflectArgTypeId :: (e: *llvm_state.Emitter, argRef: u32) -> llvm_state.Val {
+        argVal := e.resolveRef(argRef);
+        argIr := e.getRefIrType(argRef) ?? llvm_types.TYPE_TYPE_VALUE;
+        if argIr != llvm_types.TYPE_ANY {
+            return e.coerceArg(argVal, e.tc.ltI64);
+        }
+        tag := e.buildExtractValue(argVal, 1);
+        payload := e.buildExtractValue(argVal, 0);
+        isType := e.buildICmp("eq", tag, .{ name = llvm_irbuf.formatIntConst(64, llvm_types.TYPE_TYPE_VALUE as i64), ty = e.tc.ltI64, isConst = true });
+        fromBlk := e.curBlockIdx;
+        loadBlk := e.addBlock(e.nextSubLabel("refl.ld."));
+        joinBlk := e.addBlock(e.nextSubLabel("refl.jn."));
+        e.setTerm(.cond_br(.{ condName = isType.name, thenBlock = loadBlk, elseBlock = joinBlk }));
+
+        e.curBlockIdx = loadBlk;
+        p := e.buildCast("inttoptr", payload, e.tc.ltPtr);
+        loaded := e.buildLoadRaw(e.tc.ltI64, p.name, false);
+        e.setTerm(.br(joinBlk));
+
+        e.curBlockIdx = joinBlk;
+        phiRes := e.nextTmp();
+        phi : llvm_state.PhiNode = .{ resName = phiRes, ty = e.tc.ltI64 };
+        phi.incomings.append(.{ valName = tag.name, predBlock = fromBlk });
+        phi.incomings.append(.{ valName = loaded.name, predBlock = loadBlk });
+        e.blocks.items[joinBlk].phis.append(phi);
+        return .{ name = phiRes, ty = e.tc.ltI64 };
+    }
+
+    memLength :: (e: *llvm_state.Emitter, refIdx: u32) -> llvm_state.Val {
+        val := e.resolveRef(refIdx);
+        szLt := e.tc.ltSizeT;
+        fromBits := e.tc.get(val.ty).bits;
+        toBits := e.tc.get(szLt).bits;
+        if fromBits == toBits { return val; }
+        if fromBits > toBits { return e.buildCast("trunc", val, szLt); }
+        signed := false;
+        if irTy := e.getRefIrType(refIdx) {
+            if il := llvm_types.integerLayout(e.m, irTy) {
+                signed = il.signed;
+            }
+        }
+        return e.buildCast(if signed then "sext" else "zext", val, szLt);
+    }
+
+    emitUnaryIntrinsic :: (e: *llvm_state.Emitter, baseName: string, val: llvm_state.Val) -> llvm_state.Val {
+        suf := e.tc.mangleIntrinsicType(val.ty);
+        sym := concat(concat("@", baseName), concat(".", suf));
+        tyText := e.tc.textOf(val.ty);
+        decl := concat(concat("declare ", tyText), concat(" ", concat(sym, concat("(", concat(tyText, ")")))));
+        e.ensureDecl(sym, decl);
+        res := e.nextTmp();
+        b := e.curBody();
+        b.puts("  ");
+        b.puts(res);
+        b.puts(" = call ");
+        b.puts(tyText);
+        b.putc(' ');
+        b.puts(sym);
+        b.putc('(');
+        b.puts(tyText);
+        b.putc(' ');
+        b.puts(val.name);
+        b.puts(")\n");
+        return .{ name = res, ty = val.ty };
+    }
+
+    emitBinaryIntrinsic :: (e: *llvm_state.Emitter, baseName: string, a: llvm_state.Val, av: llvm_state.Val) -> llvm_state.Val {
+        suf := e.tc.mangleIntrinsicType(a.ty);
+        sym := concat(concat("@", baseName), concat(".", suf));
+        tyText := e.tc.textOf(a.ty);
+        decl := concat(concat("declare ", tyText), concat(" ", concat(sym, concat("(", concat(tyText, concat(", ", concat(tyText, ")")))))));
+        e.ensureDecl(sym, decl);
+        res := e.nextTmp();
+        b := e.curBody();
+        b.puts("  ");
+        b.puts(res);
+        b.puts(" = call ");
+        b.puts(tyText);
+        b.putc(' ');
+        b.puts(sym);
+        b.putc('(');
+        b.puts(tyText);
+        b.putc(' ');
+        b.puts(a.name);
+        b.puts(", ");
+        b.puts(tyText);
+        b.putc(' ');
+        b.puts(av.name);
+        b.puts(")\n");
+        return .{ name = res, ty = a.ty };
+    }
+
+    emitCallBuiltin :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        bi := ins.builtin ?? {
+            e.setErr("call_builtin missing builtin id");
+            return;
+        };
+
+        if bi == .math_sqrt or bi == .math_floor or bi == .math_ceil or bi == .math_trunc or bi == .math_round or
+           bi == .math_sin or bi == .math_cos or bi == .math_exp or bi == .math_exp2 or
+           bi == .math_log or bi == .math_log2 or bi == .math_log10 {
+            iname := match bi {
+                case .math_sqrt: "llvm.sqrt";
+                case .math_floor: "llvm.floor";
+                case .math_ceil: "llvm.ceil";
+                case .math_trunc: "llvm.trunc";
+                case .math_round: "llvm.round";
+                case .math_sin: "llvm.sin";
+                case .math_cos: "llvm.cos";
+                case .math_exp: "llvm.exp";
+                case .math_exp2: "llvm.exp2";
+                case .math_log: "llvm.log";
+                case .math_log2: "llvm.log2";
+                else: "llvm.log10";
+            };
+            e.mapRef(emitUnaryIntrinsic(e, iname, e.resolveRef(ins.refs.items[0])));
+            return;
+        }
+        if bi == .math_abs {
+            val := e.resolveRef(ins.refs.items[0]);
+            if isFloatLanes(*e.tc, val.ty) {
+                e.mapRef(emitUnaryIntrinsic(e, "llvm.fabs", val));
+            } else {
+                suf := e.tc.mangleIntrinsicType(val.ty);
+                sym := concat("@llvm.abs.", suf);
+                tyText := e.tc.textOf(val.ty);
+                e.ensureDecl(sym, concat(concat("declare ", tyText), concat(" ", concat(sym, concat("(", concat(tyText, ", i1)"))))));
+                res := e.nextTmp();
+                b := e.curBody();
+                b.puts("  ");
+                b.puts(res);
+                b.puts(" = call ");
+                b.puts(tyText);
+                b.putc(' ');
+                b.puts(sym);
+                b.putc('(');
+                b.puts(tyText);
+                b.putc(' ');
+                b.puts(val.name);
+                b.puts(", i1 false)\n");
+                e.mapRef(.{ name = res, ty = val.ty });
+            }
+            return;
+        }
+        if bi == .math_copysign or bi == .math_pow {
+            a := e.resolveRef(ins.refs.items[0]);
+            av := e.coerceArg(e.resolveRef(ins.refs.items[1]), a.ty);
+            e.mapRef(emitBinaryIntrinsic(e, if bi == .math_copysign then "llvm.copysign" else "llvm.pow", a, av));
+            return;
+        }
+        if bi == .math_fma {
+            a := e.resolveRef(ins.refs.items[0]);
+            av := e.coerceArg(e.resolveRef(ins.refs.items[1]), a.ty);
+            cv := e.coerceArg(e.resolveRef(ins.refs.items[2]), a.ty);
+            suf := e.tc.mangleIntrinsicType(a.ty);
+            sym := concat("@llvm.fma.", suf);
+            tyText := e.tc.textOf(a.ty);
+            e.ensureDecl(sym, concat(concat("declare ", tyText), concat(" ", concat(sym, concat("(", concat(tyText, concat(", ", concat(tyText, concat(", ", concat(tyText, ")"))))))))));
+            res := e.nextTmp();
+            b := e.curBody();
+            b.puts("  ");
+            b.puts(res);
+            b.puts(" = call ");
+            b.puts(tyText);
+            b.putc(' ');
+            b.puts(sym);
+            b.putc('(');
+            b.puts(tyText);
+            b.putc(' ');
+            b.puts(a.name);
+            b.puts(", ");
+            b.puts(tyText);
+            b.putc(' ');
+            b.puts(av.name);
+            b.puts(", ");
+            b.puts(tyText);
+            b.putc(' ');
+            b.puts(cv.name);
+            b.puts(")\n");
+            e.mapRef(.{ name = res, ty = a.ty });
+            return;
+        }
+        if bi == .math_tan or bi == .math_asin or bi == .math_acos or bi == .math_atan {
+            val := e.resolveRef(ins.refs.items[0]);
+            isF32 := val.ty == e.tc.ltF32;
+            sym := match bi {
+                case .math_tan: if isF32 then "@tanf" else "@tan";
+                case .math_asin: if isF32 then "@asinf" else "@asin";
+                case .math_acos: if isF32 then "@acosf" else "@acos";
+                else: if isF32 then "@atanf" else "@atan";
+            };
+            ft := if isF32 then "float" else "double";
+            e.ensureDecl(sym, concat(concat("declare ", ft), concat(" ", concat(sym, concat("(", concat(ft, ")"))))));
+            res := e.nextTmp();
+            b := e.curBody();
+            b.puts("  ");
+            b.puts(res);
+            b.puts(" = call ");
+            b.puts(ft);
+            b.putc(' ');
+            b.puts(sym);
+            b.putc('(');
+            b.puts(ft);
+            b.putc(' ');
+            b.puts(val.name);
+            b.puts(")\n");
+            e.mapRef(.{ name = res, ty = val.ty });
+            return;
+        }
+        if bi == .math_atan2 {
+            y := e.resolveRef(ins.refs.items[0]);
+            x := e.coerceArg(e.resolveRef(ins.refs.items[1]), y.ty);
+            isF32 := y.ty == e.tc.ltF32;
+            sym := if isF32 then "@atan2f" else "@atan2";
+            ft := if isF32 then "float" else "double";
+            e.ensureDecl(sym, concat(concat("declare ", ft), concat(" ", concat(sym, concat("(", concat(ft, concat(", ", concat(ft, ")"))))))));
+            res := e.nextTmp();
+            b := e.curBody();
+            b.puts("  ");
+            b.puts(res);
+            b.puts(" = call ");
+            b.puts(ft);
+            b.putc(' ');
+            b.puts(sym);
+            b.putc('(');
+            b.puts(ft);
+            b.putc(' ');
+            b.puts(y.name);
+            b.puts(", ");
+            b.puts(ft);
+            b.putc(' ');
+            b.puts(x.name);
+            b.puts(")\n");
+            e.mapRef(.{ name = res, ty = y.ty });
+            return;
+        }
+        if bi == .math_add_overflow or bi == .math_sub_overflow or bi == .math_mul_overflow {
+            a := e.resolveRef(ins.refs.items[0]);
+            av := e.coerceArg(e.resolveRef(ins.refs.items[1]), a.ty);
+            cRes := llvm_types.canonicalType(e.m, ins.ty);
+            argIr := e.m.types.items[cRes as i64].fields.items[0].ty;
+            signed := intIsSigned(e.m, argIr, true);
+            base := match bi {
+                case .math_add_overflow: if signed then "@llvm.sadd.with.overflow." else "@llvm.uadd.with.overflow.";
+                case .math_sub_overflow: if signed then "@llvm.ssub.with.overflow." else "@llvm.usub.with.overflow.";
+                else: if signed then "@llvm.smul.with.overflow." else "@llvm.umul.with.overflow.";
+            };
+            suf := e.tc.mangleIntrinsicType(a.ty);
+            sym := concat(base, suf);
+            tyText := e.tc.textOf(a.ty);
+            pairFields : List(u32) = .{};
+            pairFields.append(a.ty);
+            pairFields.append(e.tc.ltI1);
+            pairLt := e.tc.internStruct(false, *pairFields);
+            pairFields.deinit();
+            pairText := e.tc.textOf(pairLt);
+            e.ensureDecl(sym, concat(concat("declare ", pairText), concat(" ", concat(sym, concat("(", concat(tyText, concat(", ", concat(tyText, ")"))))))));
+            pairName := e.nextTmp();
+            b := e.curBody();
+            b.puts("  ");
+            b.puts(pairName);
+            b.puts(" = call ");
+            b.puts(pairText);
+            b.putc(' ');
+            b.puts(sym);
+            b.putc('(');
+            b.puts(tyText);
+            b.putc(' ');
+            b.puts(a.name);
+            b.puts(", ");
+            b.puts(tyText);
+            b.putc(' ');
+            b.puts(av.name);
+            b.puts(")\n");
+            e.mapRef(.{ name = pairName, ty = e.tc.toLLVM(ins.ty) });
+            return;
+        }
+        if bi == .math_saturating_add or bi == .math_saturating_sub {
+            a := e.resolveRef(ins.refs.items[0]);
+            av := e.coerceArg(e.resolveRef(ins.refs.items[1]), a.ty);
+            signed := laneIsSigned(e.m, ins.ty, true);
+            base := if bi == .math_saturating_add
+                then (if signed then "llvm.sadd.sat" else "llvm.uadd.sat")
+                else (if signed then "llvm.ssub.sat" else "llvm.usub.sat");
+            e.mapRef(emitBinaryIntrinsic(e, base, a, av));
+            return;
+        }
+        if bi == .bit_leading_zeros or bi == .bit_trailing_zeros or bi == .bit_count_ones {
+            val := e.resolveRef(ins.refs.items[0]);
+            suf := e.tc.mangleIntrinsicType(val.ty);
+            tyText := e.tc.textOf(val.ty);
+            isCtpop := bi == .bit_count_ones;
+            base := match bi {
+                case .bit_leading_zeros: "@llvm.ctlz.";
+                case .bit_trailing_zeros: "@llvm.cttz.";
+                else: "@llvm.ctpop.";
+            };
+            sym := concat(base, suf);
+            if isCtpop {
+                e.ensureDecl(sym, concat(concat("declare ", tyText), concat(" ", concat(sym, concat("(", concat(tyText, ")"))))));
+            } else {
+                e.ensureDecl(sym, concat(concat("declare ", tyText), concat(" ", concat(sym, concat("(", concat(tyText, ", i1)"))))));
+            }
+            res := e.nextTmp();
+            b := e.curBody();
+            b.puts("  ");
+            b.puts(res);
+            b.puts(" = call ");
+            b.puts(tyText);
+            b.putc(' ');
+            b.puts(sym);
+            b.putc('(');
+            b.puts(tyText);
+            b.putc(' ');
+            b.puts(val.name);
+            if !isCtpop { b.puts(", i1 false"); }
+            b.puts(")\n");
+            e.mapRef(e.coerceArg(.{ name = res, ty = val.ty }, e.tc.ltI64));
+            return;
+        }
+        if bi == .bit_byte_swap {
+            val := e.resolveRef(ins.refs.items[0]);
+            if e.tc.get(val.ty).bits == 8 {
+                e.mapRef(val);
+            } else {
+                e.mapRef(emitUnaryIntrinsic(e, "llvm.bswap", val));
+            }
+            return;
+        }
+        if bi == .bit_reverse {
+            e.mapRef(emitUnaryIntrinsic(e, "llvm.bitreverse", e.resolveRef(ins.refs.items[0])));
+            return;
+        }
+        if bi == .bit_rotate_left or bi == .bit_rotate_right {
+            val := e.resolveRef(ins.refs.items[0]);
+            amt := e.coerceArg(e.resolveRef(ins.refs.items[1]), val.ty);
+            suf := e.tc.mangleIntrinsicType(val.ty);
+            tyText := e.tc.textOf(val.ty);
+            sym := concat(if bi == .bit_rotate_left then "@llvm.fshl." else "@llvm.fshr.", suf);
+            e.ensureDecl(sym, concat(concat("declare ", tyText), concat(" ", concat(sym, concat("(", concat(tyText, concat(", ", concat(tyText, concat(", ", concat(tyText, ")"))))))))));
+            res := e.nextTmp();
+            b := e.curBody();
+            b.puts("  ");
+            b.puts(res);
+            b.puts(" = call ");
+            b.puts(tyText);
+            b.putc(' ');
+            b.puts(sym);
+            b.putc('(');
+            b.puts(tyText);
+            b.putc(' ');
+            b.puts(val.name);
+            b.puts(", ");
+            b.puts(tyText);
+            b.putc(' ');
+            b.puts(val.name);
+            b.puts(", ");
+            b.puts(tyText);
+            b.putc(' ');
+            b.puts(amt.name);
+            b.puts(")\n");
+            e.mapRef(.{ name = res, ty = val.ty });
+            return;
+        }
+        if bi == .simd_mask {
+            lanes := e.resolveRef(ins.refs.items[0]);
+            vl : *llvm_types.LType = e.tc.get(lanes.ty);
+            set := e.buildICmp("ne", lanes, e.zeroVal(lanes.ty));
+            intLt := e.tc.internInt(vl.count as u32);
+            bits := e.buildCast("bitcast", set, intLt);
+            e.mapRef(e.coerceArg(bits, e.tc.toLLVM(ins.ty)));
+            return;
+        }
+        if bi == .simd_select {
+            cond := e.resolveRef(ins.refs.items[0]);
+            a := e.resolveRef(ins.refs.items[1]);
+            av := e.coerceArg(e.resolveRef(ins.refs.items[2]), a.ty);
+            mask := e.buildICmp("ne", cond, e.zeroVal(cond.ty));
+            e.mapRef(e.buildSelect(mask, a, av));
+            return;
+        }
+        if bi == .simd_min or bi == .simd_max {
+            a := e.resolveRef(ins.refs.items[0]);
+            av := e.coerceArg(e.resolveRef(ins.refs.items[1]), a.ty);
+            isMin := bi == .simd_min;
+            iname := "";
+            if llvm_types.isFloatOrVecFloat(e.m, ins.ty) {
+                iname = if isMin then "llvm.minnum" else "llvm.maxnum";
+            } else {
+                signed := laneIsSigned(e.m, ins.ty, true);
+                iname = if signed then (if isMin then "llvm.smin" else "llvm.smax") else (if isMin then "llvm.umin" else "llvm.umax");
+            }
+            e.mapRef(emitBinaryIntrinsic(e, iname, a, av));
+            return;
+        }
+        if bi == .simd_reduce_add {
+            vec := e.resolveRef(ins.refs.items[0]);
+            suf := e.tc.mangleIntrinsicType(vec.ty);
+            vecText := e.tc.textOf(vec.ty);
+            elemLt := e.tc.toLLVM(ins.ty);
+            elemText := e.tc.textOf(elemLt);
+            if elemLt == e.tc.ltF32 or elemLt == e.tc.ltF64 {
+                sym := concat("@llvm.vector.reduce.fadd.", suf);
+                e.ensureDecl(sym, concat(concat("declare ", elemText), concat(" ", concat(sym, concat("(", concat(elemText, concat(", ", concat(vecText, ")"))))))));
+                res := e.nextTmp();
+                b := e.curBody();
+                b.puts("  ");
+                b.puts(res);
+                b.puts(" = call ");
+                b.puts(elemText);
+                b.putc(' ');
+                b.puts(sym);
+                b.putc('(');
+                b.puts(elemText);
+                b.puts(" 0x8000000000000000, ");
+                b.puts(vecText);
+                b.putc(' ');
+                b.puts(vec.name);
+                b.puts(")\n");
+                e.mapRef(.{ name = res, ty = elemLt });
+            } else {
+                sym := concat("@llvm.vector.reduce.add.", suf);
+                e.ensureDecl(sym, concat(concat("declare ", elemText), concat(" ", concat(sym, concat("(", concat(vecText, ")"))))));
+                res := e.nextTmp();
+                b := e.curBody();
+                b.puts("  ");
+                b.puts(res);
+                b.puts(" = call ");
+                b.puts(elemText);
+                b.putc(' ');
+                b.puts(sym);
+                b.putc('(');
+                b.puts(vecText);
+                b.putc(' ');
+                b.puts(vec.name);
+                b.puts(")\n");
+                e.mapRef(.{ name = res, ty = elemLt });
+            }
+            return;
+        }
+        if bi == .simd_reduce_min or bi == .simd_reduce_max {
+            vec := e.resolveRef(ins.refs.items[0]);
+            suf := e.tc.mangleIntrinsicType(vec.ty);
+            vecText := e.tc.textOf(vec.ty);
+            elemLt := e.tc.toLLVM(ins.ty);
+            elemText := e.tc.textOf(elemLt);
+            isMin := bi == .simd_reduce_min;
+            base := "";
+            if elemLt == e.tc.ltF32 or elemLt == e.tc.ltF64 {
+                base = if isMin then "@llvm.vector.reduce.fmin." else "@llvm.vector.reduce.fmax.";
+            } else {
+                signed := intIsSigned(e.m, ins.ty, true);
+                base = if signed then (if isMin then "@llvm.vector.reduce.smin." else "@llvm.vector.reduce.smax.") else (if isMin then "@llvm.vector.reduce.umin." else "@llvm.vector.reduce.umax.");
+            }
+            sym := concat(base, suf);
+            e.ensureDecl(sym, concat(concat("declare ", elemText), concat(" ", concat(sym, concat("(", concat(vecText, ")"))))));
+            res := e.nextTmp();
+            b := e.curBody();
+            b.puts("  ");
+            b.puts(res);
+            b.puts(" = call ");
+            b.puts(elemText);
+            b.putc(' ');
+            b.puts(sym);
+            b.putc('(');
+            b.puts(vecText);
+            b.putc(' ');
+            b.puts(vec.name);
+            b.puts(")\n");
+            e.mapRef(.{ name = res, ty = elemLt });
+            return;
+        }
+        if bi == .trap {
+            e.ensureDecl("@llvm.trap", "declare void @llvm.trap()");
+            e.curBody().puts("  call void @llvm.trap()\n");
+            e.advanceRefCounter();
+            return;
+        }
+        if bi == .mem_copy or bi == .mem_move or bi == .mem_set {
+            dst := e.resolveRef(ins.refs.items[0]);
+            len := memLength(e, ins.refs.items[2]);
+            szText := e.tc.textOf(e.tc.ltSizeT);
+            if bi == .mem_set {
+                byteVal := e.coerceArg(e.resolveRef(ins.refs.items[1]), e.tc.ltI8);
+                sym := e.ensureMemSetDecl();
+                b := e.curBody();
+                b.puts("  call void ");
+                b.puts(sym);
+                b.puts("(ptr align 1 ");
+                b.puts(dst.name);
+                b.puts(", i8 ");
+                b.puts(byteVal.name);
+                b.puts(", ");
+                b.puts(szText);
+                b.putc(' ');
+                b.puts(len.name);
+                b.puts(", i1 false)\n");
+            } else {
+                src := e.resolveRef(ins.refs.items[1]);
+                sym := if bi == .mem_copy then e.ensureMemCpyDecl() else e.ensureMemMoveDecl();
+                b := e.curBody();
+                b.puts("  call void ");
+                b.puts(sym);
+                b.puts("(ptr align 1 ");
+                b.puts(dst.name);
+                b.puts(", ptr align 1 ");
+                b.puts(src.name);
+                b.puts(", ");
+                b.puts(szText);
+                b.putc(' ');
+                b.puts(len.name);
+                b.puts(", i1 false)\n");
+            }
+            e.advanceRefCounter();
+            return;
+        }
+        if bi == .mem_cmp {
+            a := e.resolveRef(ins.refs.items[0]);
+            av := e.resolveRef(ins.refs.items[1]);
+            len := memLength(e, ins.refs.items[2]);
+            e.ensureMemcmpDecl();
+            fromBlk := e.curBlockIdx;
+            callBlk := e.addBlock(e.nextSubLabel("mc.call."));
+            mergeBlk := e.addBlock(e.nextSubLabel("mc.mg."));
+            empty := e.buildICmp("eq", len, e.zeroVal(e.tc.ltSizeT));
+            e.setTerm(.cond_br(.{ condName = empty.name, thenBlock = mergeBlk, elseBlock = callBlk }));
+
+            e.curBlockIdx = callBlk;
+            mcRes := e.nextTmp();
+            b := e.curBody();
+            b.puts("  ");
+            b.puts(mcRes);
+            b.puts(" = call i32 @memcmp(ptr ");
+            b.puts(a.name);
+            b.puts(", ptr ");
+            b.puts(av.name);
+            b.puts(", ");
+            b.puts(e.tc.textOf(e.tc.ltSizeT));
+            b.putc(' ');
+            b.puts(len.name);
+            b.puts(")\n");
+            e.setTerm(.br(mergeBlk));
+
+            e.curBlockIdx = mergeBlk;
+            phiRes := e.nextTmp();
+            phi : llvm_state.PhiNode = .{ resName = phiRes, ty = e.tc.ltI32 };
+            phi.incomings.append(.{ valName = "0", predBlock = fromBlk });
+            phi.incomings.append(.{ valName = mcRes, predBlock = callBlk });
+            e.blocks.items[mergeBlk].phis.append(phi);
+            e.mapRef(.{ name = phiRes, ty = e.tc.ltI32 });
+            return;
+        }
+        if bi == .type_name {
+            tid := reflectArgTypeId(e, ins.refs.items[0]);
+            sym := llvm_reflect.ensureTypeNameArray(e);
+            arrLt := e.tc.internArray(e.tc.ltString, e.m.types.len as u64);
+            gep := e.nextTmp();
+            b := e.curBody();
+            b.puts("  ");
+            b.puts(gep);
+            b.puts(" = getelementptr inbounds ");
+            b.puts(e.tc.textOf(arrLt));
+            b.puts(", ptr ");
+            b.puts(sym);
+            b.puts(", i64 0, i64 ");
+            b.puts(tid.name);
+            b.putc('\n');
+            e.mapRef(e.buildLoadRaw(e.tc.ltString, gep, false));
+            return;
+        }
+        if bi == .is_unsigned {
+            tid := reflectArgTypeId(e, ins.refs.items[0]);
+            sym := llvm_reflect.ensureTypeIsUnsignedArray(e);
+            arrLt := e.tc.internArray(e.tc.ltI1, e.m.types.len as u64);
+            gep := e.nextTmp();
+            b := e.curBody();
+            b.puts("  ");
+            b.puts(gep);
+            b.puts(" = getelementptr inbounds ");
+            b.puts(e.tc.textOf(arrLt));
+            b.puts(", ptr ");
+            b.puts(sym);
+            b.puts(", i64 0, i64 ");
+            b.puts(tid.name);
+            b.putc('\n');
+            e.mapRef(e.buildLoadRaw(e.tc.ltI1, gep, false));
+            return;
+        }
+        if bi == .read_integer {
+            av := e.resolveRef(ins.refs.items[0]);
+            raw := e.buildExtractValue(av, 0);
+            tag := e.buildExtractValue(av, 1);
+            p := e.buildCast("inttoptr", raw, e.tc.ltPtr);
+            invalidBlk := e.addBlock(e.nextSubLabel("ri.inv."));
+            mergeBlk := e.addBlock(e.nextSubLabel("ri.mg."));
+            arms : List(llvm_state.SwitchArm) = .{};
+            phiRes := e.nextTmp();
+            phi : llvm_state.PhiNode = .{ resName = phiRes, ty = e.tc.ltI64 };
+
+            switchBlk := e.curBlockIdx;
+            e.curBlockIdx = invalidBlk;
+            e.setTerm(.unreachable_t);
+
+            ti : i64 = 0;
+            while ti < e.m.types.len {
+                if il := llvm_types.integerLayout(e.m, ti as u32) {
+                    armBlk := e.addBlock(e.nextSubLabel("ri.ld."));
+                    arms.append(.{ val = ti, targetBlock = armBlk });
+                    e.curBlockIdx = armBlk;
+                    loaded := e.buildLoad(ti as u32, p, false);
+                    val64 := loaded;
+                    if il.width < 64 {
+                        val64 = e.buildCast(if il.signed then "sext" else "zext", loaded, e.tc.ltI64);
+                    }
+                    e.setTerm(.br(mergeBlk));
+                    phi.incomings.append(.{ valName = val64.name, predBlock = armBlk });
+                }
+                ti += 1;
+            }
+            e.blocks.items[switchBlk].term = .switch_br(.{ valName = tag.name, ty = e.tc.ltI64, defaultBlock = invalidBlk, arms = arms });
+            e.blocks.items[mergeBlk].phis.append(phi);
+            e.curBlockIdx = mergeBlk;
+            e.mapRef(.{ name = phiRes, ty = e.tc.ltI64 });
+            return;
+        }
+        if bi == .rt_size_of or bi == .size_of or bi == .rt_align_of or bi == .align_of or
+           bi == .rt_is_flags or bi == .rt_member_count or bi == .rt_variant_tag_type or
+           bi == .rt_slice_len_info or bi == .rt_optional_probe {
+            kind : llvm_reflect.ScalarKind = match bi {
+                case .rt_size_of: .size;
+                case .size_of: .size;
+                case .rt_align_of: .alignment;
+                case .align_of: .alignment;
+                case .rt_is_flags: .flags;
+                case .rt_member_count: .member_count;
+                case .rt_variant_tag_type: .tag_type;
+                case .rt_slice_len_info: .slice_len_info;
+                else: .optional_probe;
+            };
+            tid := reflectArgTypeId(e, ins.refs.items[0]);
+            e.mapRef(llvm_reflect.scalarTableRead(e, kind, tid));
+            return;
+        }
+        if bi == .rt_member_type or bi == .rt_field_offset {
+            kind : llvm_reflect.MemberKind = if bi == .rt_member_type then .types else .offsets;
+            tag := reflectArgTypeId(e, ins.refs.items[0]);
+            idx := e.resolveRef(ins.refs.items[1]);
+            if idx.ty != e.tc.ltI64 { idx = e.buildCast("zext", idx, e.tc.ltI64); }
+            stride := llvm_reflect.scalarTableRead(e, .member_stride, tag);
+            strided := e.buildICmp("sge", stride, .{ name = "0", ty = e.tc.ltI64, isConst = true });
+            master := llvm_reflect.ensureMemberPtrs(e, kind);
+            masterLt := e.tc.internArray(e.tc.ltPtr, e.m.types.len as u64);
+            slotGep := e.nextTmp();
+            b := e.curBody();
+            b.puts("  ");
+            b.puts(slotGep);
+            b.puts(" = getelementptr inbounds ");
+            b.puts(e.tc.textOf(masterLt));
+            b.puts(", ptr ");
+            b.puts(master);
+            b.puts(", i64 0, i64 ");
+            b.puts(tag.name);
+            b.putc('\n');
+            perType := e.buildLoadRaw(e.tc.ltPtr, slotGep, false);
+            rowIdx := e.buildSelect(strided, .{ name = "0", ty = e.tc.ltI64, isConst = true }, idx);
+            egep := e.nextTmp();
+            b = e.curBody();
+            b.puts("  ");
+            b.puts(egep);
+            b.puts(" = getelementptr inbounds i64, ptr ");
+            b.puts(perType.name);
+            b.puts(", i64 ");
+            b.puts(rowIdx.name);
+            b.putc('\n');
+            row := e.buildLoadRaw(e.tc.ltI64, egep, false);
+            if kind == .types {
+                e.mapRef(row);
+            } else {
+                scaled := e.buildBinOp("mul", idx, stride);
+                e.mapRef(e.buildSelect(strided, scaled, row));
+            }
+            return;
+        }
+        if bi == .type_info {
+            tag := reflectArgTypeId(e, ins.refs.items[0]);
+            master := llvm_reflect.ensureTypeInfoRecords(e, ins.ty);
+            masterLt := e.tc.internArray(e.tc.ltPtr, e.m.types.len as u64);
+            slot := e.nextTmp();
+            b := e.curBody();
+            b.puts("  ");
+            b.puts(slot);
+            b.puts(" = getelementptr inbounds ");
+            b.puts(e.tc.textOf(masterLt));
+            b.puts(", ptr ");
+            b.puts(master);
+            b.puts(", i64 0, i64 ");
+            b.puts(tag.name);
+            b.putc('\n');
+            recPtr := e.buildLoadRaw(e.tc.ltPtr, slot, false);
+            e.mapRef(e.buildLoad(ins.ty, recPtr, false));
+            return;
+        }
+        if bi == .rt_type_eq {
+            ta := reflectArgTypeId(e, ins.refs.items[0]);
+            tb := reflectArgTypeId(e, ins.refs.items[1]);
+            ca := llvm_reflect.scalarTableRead(e, .canonical_type, ta);
+            cb := llvm_reflect.scalarTableRead(e, .canonical_type, tb);
+            e.mapRef(e.buildICmp("eq", ca, cb));
+            return;
+        }
+        e.setErr(concat("unsupported builtin: ", sxir.builtinName(bi)));
+    }
+
+    emitBr :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        tgt := e.irBlockToLlvm.items[ins.a as i64] ?? {
+            e.setErr("branch target block missing");
+            return;
+        };
+        e.setTerm(.br(tgt));
+        e.advanceRefCounter();
+    }
+
+    emitCondBr :: (e: *llvm_state.Emitter, blk: *sxir.BlockRec, ins: *sxir.InstRec) {
+        if testsComptime(blk, ins.a) {
+            elseTgt := e.irBlockToLlvm.items[ins.c as i64] ?? {
+                e.setErr("cond_br else block missing");
+                return;
+            };
+            e.setTerm(.br(elseTgt));
+            e.advanceRefCounter();
+            return;
+        }
+        cond := e.channelTag(e.resolveRef(ins.a), e.getRefIrType(ins.a));
+        if cond.ty != e.tc.ltI1 {
+            ck := e.tc.get(cond.ty).kind;
+            if ck == .ptr_ty or ck == .int_ty {
+                cond = e.buildICmp("ne", cond, e.zeroVal(cond.ty));
+            } else {
+                e.setErr("cond_br condition is not boolean, integer, or pointer");
+                return;
+            }
+        }
+        thenTgt := e.irBlockToLlvm.items[ins.b as i64] ?? {
+            e.setErr("cond_br then block missing");
+            return;
+        };
+        elseTgt := e.irBlockToLlvm.items[ins.c as i64] ?? {
+            e.setErr("cond_br else block missing");
+            return;
+        };
+        e.setTerm(.cond_br(.{ condName = cond.name, thenBlock = thenTgt, elseBlock = elseTgt }));
+        e.advanceRefCounter();
+    }
+
+    emitSwitchBr :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        opIr := e.getRefIrType(ins.a);
+        rawOp := e.channelTag(e.resolveRef(ins.a), opIr);
+        opVal := rawOp;
+        if oi := opIr {
+            if oi == llvm_types.TYPE_TYPE_VALUE {
+                opVal = llvm_reflect.scalarTableRead(e, .canonical_type, rawOp);
+            }
+        }
+        defBlk := e.irBlockToLlvm.items[ins.b as i64] ?? {
+            e.setErr("switch_br default block missing");
+            return;
+        };
+        arms : List(llvm_state.SwitchArm) = .{};
+        ci : i64 = 0;
+        while ci < ins.cases.len {
+            sc := ins.cases.items[ci];
+            tgt := e.irBlockToLlvm.items[sc.target as i64] ?? {
+                e.setErr("switch_br case block missing");
+                return;
+            };
+            arms.append(.{ val = sc.value, targetBlock = tgt });
+            ci += 1;
+        }
+        if ins.categoryCases.len > 0 {
+            claimed : HashMap(i64, bool) = .{};
+            defer claimed.deinit();
+            ci = 0;
+            while ci < ins.cases.len {
+                claimed.put(ins.cases.items[ci].value, true);
+                ci += 1;
+            }
+            ti : i64 = 0;
+            while ti < e.m.types.len {
+                if claimed.get(ti) == null {
+                    cci : i64 = 0;
+                    while cci < ins.categoryCases.len {
+                        cc := ins.categoryCases.items[cci];
+                        if sxir.inCategory(e.m, ti as u32, cc.category) {
+                            if tgt := e.irBlockToLlvm.items[cc.target as i64] {
+                                arms.append(.{ val = ti, targetBlock = tgt });
+                            }
+                            break;
+                        }
+                        cci += 1;
+                    }
+                }
+                ti += 1;
+            }
+        }
+        e.setTerm(.switch_br(.{ valName = opVal.name, ty = opVal.ty, defaultBlock = defBlk, arms = arms }));
+        e.advanceRefCounter();
+    }
+
+    emitFailableMainRet :: (e: *llvm_state.Emitter, valueOpt: ?llvm_state.Val, tagVal: llvm_state.Val, tagIrTy: u32) {
+        tagI32 := e.coerceArg(e.channelTag(tagVal, tagIrTy), e.tc.ltI32);
+        isErr := e.buildICmp("ne", tagI32, .{ name = "0", ty = e.tc.ltI32, isConst = true });
+        okBlk := e.addBlock(e.nextSubLabel("main.ok."));
+        errBlk := e.addBlock(e.nextSubLabel("main.err."));
+        e.setTerm(.cond_br(.{ condName = isErr.name, thenBlock = errBlk, elseBlock = okBlk }));
+
+        e.curBlockIdx = okBlk;
+        okRet : llvm_state.Val = .{ name = "0", ty = e.tc.ltI32, isConst = true };
+        if v := valueOpt {
+            okRet = e.coerceArg(v, e.tc.ltI32);
+        }
+        e.setTerm(.ret(okRet));
+
+        e.curBlockIdx = errBlk;
+        namePtr : llvm_state.Val = .{ name = "null", ty = e.tc.ltPtr, isConst = true };
+        nameLen : llvm_state.Val = .{ name = "0", ty = e.tc.ltI64, isConst = true };
+        if e.m.errorTags.len > 0 {
+            sym := llvm_reflect.ensureTagQualNameArray(e);
+            idx64 := e.buildCast("zext", tagI32, e.tc.ltI64);
+            arrLt := e.tc.internArray(e.tc.ltString, e.m.errorTags.len as u64);
+            gep := e.nextTmp();
+            b := e.curBody();
+            b.puts("  ");
+            b.puts(gep);
+            b.puts(" = getelementptr inbounds ");
+            b.puts(e.tc.textOf(arrLt));
+            b.puts(", ptr ");
+            b.puts(sym);
+            b.puts(", i64 0, i64 ");
+            b.puts(idx64.name);
+            b.putc('\n');
+            strVal := e.buildLoadRaw(e.tc.ltString, gep, false);
+            namePtr = e.buildExtractValue(strVal, 0);
+            nameLen = e.buildExtractValue(strVal, 1);
+        }
+        e.ensureDecl("@sx_trace_report_unhandled", "declare void @sx_trace_report_unhandled(i32, ptr, i64)");
+        eb := e.curBody();
+        eb.puts("  call void @sx_trace_report_unhandled(i32 ");
+        eb.puts(tagI32.name);
+        eb.puts(", ptr ");
+        eb.puts(namePtr.name);
+        eb.puts(", i64 ");
+        eb.puts(nameLen.name);
+        eb.puts(")\n");
+        e.setTerm(.ret(.{ name = "1", ty = e.tc.ltI32, isConst = true }));
+    }
+
+    emitRet :: (e: *llvm_state.Emitter, ins: *sxir.InstRec) {
+        func : *sxir.FuncRec = *e.m.funcs.items[e.curFuncIdx as i64];
+        sig := e.funcSigs.items[e.curFuncIdx as i64] ?? {
+            e.setErr("ret in function without signature");
+            return;
+        };
+        if !e.curFuncIsMain and !sig.usesSret and sig.retLt == e.tc.ltVoid {
+            e.setTerm(.ret_void);
+            e.advanceRefCounter();
+            return;
+        }
+        val := e.resolveRef(ins.a);
+        if e.curFuncIsMain {
+            cRet := llvm_types.canonicalType(e.m, func.ret);
+            rTr : *sxir.TypeRec = *e.m.types.items[cRet as i64];
+            if rTr.kind == .error_ty {
+                emitFailableMainRet(e, null, val, func.ret);
+                e.advanceRefCounter();
+                return;
+            }
+            if rTr.kind == .failable and llvm_types.failableValueSlotCount(e.m, func.ret) == 1 {
+                v := e.buildExtractValue(val, 0);
+                t := e.buildExtractValue(val, 1);
+                emitFailableMainRet(e, v, t, rTr.auxTy);
+                e.advanceRefCounter();
+                return;
+            }
+        }
+        if !e.curFuncIsMain and sig.usesSret {
+            if e.tc.isMemoryResident(func.ret) {
+                e.writeResident("%sret", ins.a, func.ret);
+            } else {
+                e.buildStoreRaw(e.coerceArg(val, sig.rawRetLt), "%sret", false);
+            }
+            e.setTerm(.ret_void);
+            e.advanceRefCounter();
+            return;
+        }
+        coerced := e.coerceArg(val, sig.retLt);
+        if coerced.ty != sig.retLt {
+            e.setErr("return value type mismatch");
+            return;
+        }
+        e.setTerm(.ret(coerced));
+        e.advanceRefCounter();
+    }
+
+    emitRetVoid :: (e: *llvm_state.Emitter) {
+        if e.curFuncIsMain {
+            e.setTerm(.ret(.{ name = "0", ty = e.tc.ltI32, isConst = true }));
+        } else {
+            e.setTerm(.ret_void);
+        }
+        e.advanceRefCounter();
+    }
+}

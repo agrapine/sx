@@ -1,0 +1,264 @@
+#!/bin/bash
+# Lockstep parity gate for the self-hosted LLVM 22 textual IR backend
+# (`compiler/backend/llvm/`).
+#
+# Usage:
+#   [SX_BIN=/path/to/sx] [JOBS=8] bash tests/llvm_parity.sh
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+run_worker() {
+    local work="$1" sx="$2" clang_bin="$3" ldflags="$4" rel="$5"
+    local id
+    id="$(printf '%s' "$rel" | tr '/.' '__')"
+    local dir="$work/cases/$id"
+    mkdir -p "$dir"
+    local status_file="$work/status/$id"
+    local ex="examples/$rel"
+
+    if [ ! -f "$ex" ]; then
+        printf 'FAIL %s :: missing example file\n' "$rel" > "$status_file"
+        return 0
+    fi
+
+    local err=""
+    if ! err="$("$sx" build "$ex" -o "$dir/oracle" 2>&1)"; then
+        printf 'FAIL %s :: oracle build failed: %s\n' "$rel" "$(printf '%s' "$err" | head -n 3 | tr '\n' ' ')" > "$status_file"
+        return 0
+    fi
+
+    local oec=0
+    set +e
+    "$dir/oracle" > "$dir/oracle.stdout" 2> "$dir/oracle.stderr"
+    oec=$?
+    set -e
+
+    if ! err="$("$sx" ir-bin "$ex" -o "$dir/mod.sxir" 2>&1)"; then
+        printf 'FAIL %s :: ir-bin failed: %s\n' "$rel" "$(printf '%s' "$err" | head -n 3 | tr '\n' ' ')" > "$status_file"
+        return 0
+    fi
+
+    if ! err="$("$work/sx-llvm" "$dir/mod.sxir" -o "$dir/mod.ll" 2>&1)"; then
+        printf 'FAIL %s :: sx-llvm failed: %s\n' "$rel" "$(printf '%s' "$err" | head -n 3 | tr '\n' ' ')" > "$status_file"
+        return 0
+    fi
+
+    if ! err="$("$work/sx-llvm" "$dir/mod.sxir" -o "$dir/mod.det.ll" 2>&1)"; then
+        printf 'FAIL %s :: sx-llvm determinism run failed: %s\n' "$rel" "$(printf '%s' "$err" | head -n 3 | tr '\n' ' ')" > "$status_file"
+        return 0
+    fi
+    if ! cmp -s "$dir/mod.ll" "$dir/mod.det.ll"; then
+        printf 'FAIL %s :: non-deterministic .ll output\n' "$rel" > "$status_file"
+        return 0
+    fi
+
+    local cmd0=("$clang_bin" -Wno-override-module -O0 "$dir/mod.ll")
+    local cmd2=("$clang_bin" -Wno-override-module -O2 "$dir/mod.ll")
+    if grep -q "sx_trace_" "$dir/mod.ll"; then
+        cmd0+=("$work/sx_trace.o")
+        cmd2+=("$work/sx_trace.o")
+    fi
+    if [ -n "$ldflags" ]; then
+        # shellcheck disable=SC2206
+        cmd0+=($ldflags)
+        # shellcheck disable=SC2206
+        cmd2+=($ldflags)
+    fi
+    cmd0+=(-o "$dir/bin.o0")
+    cmd2+=(-o "$dir/bin.o2")
+
+    if ! err="$("${cmd0[@]}" 2>&1)"; then
+        printf 'FAIL %s :: clang -O0 failed: %s\n' "$rel" "$(printf '%s' "$err" | head -n 4 | tr '\n' ' ')" > "$status_file"
+        return 0
+    fi
+
+    if ! err="$("${cmd2[@]}" 2>&1)"; then
+        printf 'FAIL %s :: clang -O2 failed: %s\n' "$rel" "$(printf '%s' "$err" | head -n 4 | tr '\n' ' ')" > "$status_file"
+        return 0
+    fi
+
+    local ec0=0 ec2=0
+    set +e
+    "$dir/bin.o0" > "$dir/o0.stdout" 2> "$dir/o0.stderr"
+    ec0=$?
+    "$dir/bin.o2" > "$dir/o2.stdout" 2> "$dir/o2.stderr"
+    ec2=$?
+    set -e
+
+    if [ "$oec" -ne "$ec0" ] || [ "$oec" -ne "$ec2" ]; then
+        printf 'FAIL %s :: exit code mismatch oracle=%d -O0=%d -O2=%d\n' "$rel" "$oec" "$ec0" "$ec2" > "$status_file"
+        return 0
+    fi
+
+    if ! cmp -s "$dir/oracle.stdout" "$dir/o0.stdout"; then
+        printf 'FAIL %s :: stdout mismatch at -O0\n' "$rel" > "$status_file"
+        return 0
+    fi
+
+    if ! cmp -s "$dir/oracle.stdout" "$dir/o2.stdout"; then
+        printf 'FAIL %s :: stdout mismatch at -O2\n' "$rel" > "$status_file"
+        return 0
+    fi
+
+    printf 'PASS %s\n' "$rel" > "$status_file"
+}
+
+if [ "${1:-}" = "--worker" ]; then
+    run_worker "$2" "$3" "$4" "$5" "$6"
+    exit 0
+fi
+
+SX_BIN="${SX_BIN:-$ROOT/zig-out/bin/sx}"
+if [ ! -x "$SX_BIN" ]; then
+    echo "llvm_parity: SX_BIN not executable: $SX_BIN" >&2
+    exit 1
+fi
+
+if [ -x /opt/homebrew/opt/llvm@22/bin/clang ]; then
+    CLANG=/opt/homebrew/opt/llvm@22/bin/clang
+elif command -v clang-22 >/dev/null 2>&1; then
+    CLANG="$(command -v clang-22)"
+elif command -v clang >/dev/null 2>&1; then
+    CLANG="$(command -v clang)"
+else
+    echo "llvm_parity: clang not found" >&2
+    exit 1
+fi
+
+HOST_OS="$(uname -s)"
+HOST_LDFLAGS=""
+if [ "$HOST_OS" = "Linux" ]; then
+    HOST_LDFLAGS="-lm"
+fi
+
+if [ -n "${JOBS:-}" ]; then
+    PAR_JOBS="$JOBS"
+else
+    PAR_JOBS="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
+    if [ "$PAR_JOBS" -gt 8 ]; then
+        PAR_JOBS=8
+    fi
+fi
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/sx-llvm-parity.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/cases" "$work/status"
+
+"$SX_BIN" build compiler/boot_lint.sx -o "$work/boot_lint" >/dev/null
+"$work/boot_lint" compiler/backend/llvm/*.sx
+echo "llvm_parity: boot_lint OK"
+
+"$SX_BIN" build compiler/backend/llvm/main.sx -o "$work/sx-llvm" >/dev/null
+echo "llvm_parity: built sx-llvm"
+
+"$CLANG" -O2 -c library/vendors/sx_trace_runtime/sx_trace.c -o "$work/sx_trace.o"
+
+locked_count="$(grep -cv '^[[:space:]]*$' tests/llvm_parity_locked.txt)"
+if [ "$locked_count" -lt 150 ]; then
+    echo "llvm_parity: locked list has $locked_count entries, expected at least 150" >&2
+    exit 1
+fi
+
+# Verify every native_parity_locked.txt entry is covered.
+while IFS= read -r base; do
+    [ -z "$base" ] && continue
+    if ! grep -qx "basic/${base}.sx" tests/llvm_parity_locked.txt; then
+        echo "llvm_parity: missing native_parity_locked entry basic/${base}.sx" >&2
+        exit 1
+    fi
+done < tests/native_parity_locked.txt
+
+grep -v '^[[:space:]]*$' tests/llvm_parity_locked.txt | \
+    xargs -P "$PAR_JOBS" -n 1 bash "$0" --worker "$work" "$SX_BIN" "$CLANG" "$HOST_LDFLAGS"
+
+passed=0
+failed=0
+while IFS= read -r rel; do
+    [ -z "$rel" ] && continue
+    id="$(printf '%s' "$rel" | tr '/.' '__')"
+    line="$(cat "$work/status/$id")"
+    case "$line" in
+        PASS\ *)
+            passed=$((passed + 1))
+            ;;
+        *)
+            echo "$line" >&2
+            failed=$((failed + 1))
+            ;;
+    esac
+done < tests/llvm_parity_locked.txt
+
+echo "llvm_parity [host=$HOST_OS -O0/-O2 + determinism]: ${passed}/${locked_count} exact pass"
+if [ "$failed" -ne 0 ]; then
+    exit 1
+fi
+
+# Cross-target IR compilation check for Linux x86_64 and Linux aarch64.
+cross_ok=0
+for spec in "x86_64-linux:x86_64-unknown-linux-gnu" "aarch64-linux:aarch64-unknown-linux-gnu"; do
+    sx_tgt="${spec%%:*}"
+    ll_tgt="${spec##*:}"
+    for rel in \
+        basic/0011-basic-stdout.sx \
+        cfnptr/1637-cfnptr-cabi-struct-abi.sx \
+        errors/1026-errors-failable-main.sx \
+        modules/0721-modules-hashmap.sx \
+        modules/2057-modules-json-float.sx \
+        vectors/1500-vectors-vector-math.sx \
+        atomics/1702-atomics-cas.sx \
+        protocols/0415-protocols-protocols.sx; do
+        cid="$(printf '%s_%s' "$sx_tgt" "$rel" | tr '/.-' '___')"
+        "$SX_BIN" ir-bin --target "$sx_tgt" "examples/$rel" -o "$work/${cid}.sxir" >/dev/null
+        "$work/sx-llvm" --target "$ll_tgt" "$work/${cid}.sxir" -o "$work/${cid}.ll"
+        "$CLANG" -target "$ll_tgt" -O0 -c "$work/${cid}.ll" -o /dev/null
+        "$CLANG" -target "$ll_tgt" -O2 -c "$work/${cid}.ll" -o /dev/null
+        cross_ok=$((cross_ok + 1))
+    done
+done
+echo "llvm_parity [cross-target x86_64/aarch64-linux -O0/-O2]: ${cross_ok}/${cross_ok} IR codegen OK"
+
+# Negative rejection tests.
+check_reject() {
+    local label="$1" needle="$2"
+    shift 2
+    local out="" rc=0
+    set +e
+    out="$("$work/sx-llvm" "$@" 2>&1)"
+    rc=$?
+    set -e
+    if [ "$rc" -eq 0 ] || [[ "$out" != *"$needle"* ]]; then
+        echo "FAIL reject/$label: rc=$rc out=$out (expected non-zero containing '$needle')" >&2
+        exit 1
+    fi
+}
+
+: > "$work/neg_empty.sxir"
+check_reject "empty" "truncated SXIR header" "$work/neg_empty.sxir" -o "$work/neg.ll"
+
+printf 'BAD!\x01\x00\x00\x00\x08\x00\x00\x00' > "$work/neg_badmagic.sxir"
+check_reject "bad-magic" "bad SXIR magic" "$work/neg_badmagic.sxir" -o "$work/neg.ll"
+
+printf 'SXIR\x99\x00\x00\x00\x08\x00\x00\x00' > "$work/neg_badver.sxir"
+check_reject "bad-version" "unsupported SXIR format version" "$work/neg_badver.sxir" -o "$work/neg.ll"
+
+sample_sxir="$work/cases/basic_0010-basic-basic_sx/mod.sxir"
+head -c 20 "$sample_sxir" > "$work/neg_trunc20.sxir"
+check_reject "truncated-20" "truncated SXIR" "$work/neg_trunc20.sxir" -o "$work/neg.ll"
+
+head -c 500 "$sample_sxir" > "$work/neg_trunc500.sxir"
+check_reject "truncated-500" "truncated SXIR" "$work/neg_trunc500.sxir" -o "$work/neg.ll"
+
+cp "$sample_sxir" "$work/neg_trailing.sxir"
+printf '\xff\xff\xff\xff' >> "$work/neg_trailing.sxir"
+check_reject "trailing-bytes" "trailing bytes after SXIR module" "$work/neg_trailing.sxir" -o "$work/neg.ll"
+
+check_reject "bad-target" "unsupported target triple" --target sparc64-unknown-solaris "$sample_sxir" -o "$work/neg.ll"
+check_reject "missing-output" "usage:" "$sample_sxir"
+
+"$SX_BIN" ir-bin --target x86_64-linux examples/vectors/a-wide-vector-crosses-a-call-into-a-cpu-enable-function.sx -o "$work/neg_cpuhas.sxir" >/dev/null
+check_reject "unsupported-op" "unsupported opcode: cpu_has" --target x86_64-unknown-linux-gnu "$work/neg_cpuhas.sxir" -o "$work/neg.ll"
+
+echo "llvm_parity [negative rejection]: 9/9 checks OK"
