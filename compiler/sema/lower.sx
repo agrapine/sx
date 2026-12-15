@@ -829,7 +829,7 @@ sema_lower :: scope {
         }
 
         if fk == .array and tk == .slice {
-            if sema_types.sameType(tt, tt.types.items[val.ty as i64].elemTy, tt.types.items[targetTy as i64].elemTy) {
+            if sema_types.canImplicitConvert(tt, val.ty, targetTy) {
                 srcRef := val.addrRef ?? val.ref;
                 sl := ctx.builder.arrayToSlice(targetTy, srcRef);
                 return sema_ctx.ExprVal{ ref = sl, ty = targetTy };
@@ -837,9 +837,9 @@ sema_lower :: scope {
         }
 
         if fk == .slice and tk == .slice {
-            if sema_types.sameType(tt, tt.types.items[val.ty as i64].elemTy, tt.types.items[targetTy as i64].elemTy) {
+            if sema_types.canImplicitConvert(tt, val.ty, targetTy) {
                 el := tt.types.items[targetTy as i64].elemTy;
-                mp := tt.manyPointerTo(el, null);
+                mp := tt.manyPointerTo(el, tt.meta.items[targetTy as i64].sentinel);
                 p := ctx.builder.dataPtr(mp, val.ref);
                 l := ctx.builder.length(ir_types.TYPE_I64, val.ref);
                 fs : [2]u32 = .[ p, l ];
@@ -1045,6 +1045,8 @@ sema_lower :: scope {
         isExt := false;
         isExp := false;
         isRaw := false;
+        extName : ?string = null;
+        expName : ?string = null;
         match tree.nodes.items[nodeId as i64].data {
             case .var_decl: |idx| {
                 vd := tree.varDecls.items[idx as i64];
@@ -1054,6 +1056,8 @@ sema_lower :: scope {
                 isExt = vd.is_extern;
                 isExp = vd.is_export;
                 isRaw = vd.is_raw;
+                extName = vd.extern_name;
+                expName = vd.export_name;
             }
             case .const_decl: |idx| {
                 cd := tree.constDecls.items[idx as i64];
@@ -1063,6 +1067,7 @@ sema_lower :: scope {
                 isConst = true;
                 isExp = cd.is_export;
                 isRaw = cd.is_raw;
+                expName = cd.export_name;
             }
             else: return null;
         }
@@ -1136,9 +1141,33 @@ sema_lower :: scope {
         }
 
         // Non-exported globals are qualified to avoid cross-module symbol collisions.
-        seq := ctx.nextGlobalSeq;
-        ctx.nextGlobalSeq += 1;
-        symName := if isExt or isExp then gName else concat("__g_", concat(gName, concat("_", sema_ctx.SemaCtx.u32Key(seq))));
+        symName := gName;
+        if isExt {
+            symName = extName ?? gName;
+            if existingGid := ctx.externGlobalBySym.get(symName) {
+                if !sema_types.sameType(*ctx.irMod.types, ctx.globals.items[existingGid as i64].ty, gTy) {
+                    ctx.setErrAt(modId, nodeId, concat("extern symbol '", concat(symName, "' is already bound with a different type")));
+                    return null;
+                }
+                ctx.globalByDecl.put(key, existingGid);
+                return existingGid;
+            }
+        } else if isExp {
+            symName = expName ?? gName;
+            if symName.len >= 5 and slice.equal(symName[0..5], "llvm.") {
+                ctx.setErrAt(modId, nodeId, concat("export symbol '", concat(symName, "' cannot start with reserved prefix 'llvm.'")));
+                return null;
+            }
+            if ctx.exportSymSet.get(symName) != null {
+                ctx.setErrAt(modId, nodeId, concat("duplicate export symbol '", concat(symName, "'")));
+                return null;
+            }
+            ctx.exportSymSet.put(symName, 1);
+        } else {
+            seq := ctx.nextGlobalSeq;
+            ctx.nextGlobalSeq += 1;
+            symName = concat("__g_", concat(gName, concat("_", sema_ctx.SemaCtx.u32Key(seq))));
+        }
         gid := ctx.irMod.addGlobal(sxir.GlobalRec{
             name = ctx.irMod.types.internString(symName),
             ty = gTy,
@@ -1148,6 +1177,9 @@ sema_lower :: scope {
             initVal = initConst,
         });
         ctx.globalByDecl.put(key, gid);
+        if isExt {
+            ctx.externGlobalBySym.put(symName, gid);
+        }
         while ctx.globals.len <= (gid as i64) {
             ctx.globals.append(sema_ctx.GlobalInfo{ gid = ctx.globals.len as u32 });
         }
@@ -2035,6 +2067,19 @@ sema_lower :: scope {
                 match tree.nodes.items[ca.callee as i64].data {
                     case .identifier: |idIdx| {
                         nm := tree.identifiers.items[idIdx as i64].name;
+                        pi : i64 = 0;
+                        while pi < pNames.len {
+                            if slice.equal(pNames.items[pi], nm) {
+                                if pt := pTys.items[pi] {
+                                    pk := ctx.irMod.types.kindOf(pt);
+                                    if pk == .closure or pk == .function {
+                                        return ctx.irMod.types.types.items[pt as i64].elemTy;
+                                    }
+                                }
+                                break;
+                            }
+                            pi += 1;
+                        }
                         if d := sema_types.resolveDeclName(ctx, scopeId, nm, false) {
                             if fd := sema_types.followDeclAlias(ctx, d) {
                                 if fd.kind == .fn_d {
@@ -2405,6 +2450,14 @@ sema_lower :: scope {
                     noArgs : [0]u32 = .[];
                     _ = ctx.builder.call(ir_types.TYPE_VOID, igFid, noArgs[0..0]);
                 }
+            }
+        } else if !fi.hasImplicitCtx and !fi.isExtern and ctx.syms.hasContextStruct {
+            ctx.fnState.ctxPtrRef = initDefaultContextInMain(ctx);
+            if ctx.hasErr() {
+                ctx.popScope();
+                ctx.fnState = savedFn;
+                ctx.builder.restoreCursor(savedCur);
+                return;
             }
         }
 
@@ -4220,9 +4273,14 @@ sema_lower :: scope {
                 s := sema_ct.decodeStringLit(tree.stringLiterals.items[idx as i64]);
                 targetTy := ir_types.TYPE_STRING;
                 if et := expectedTy {
-                    ek := ctx.irMod.types.kindOf(et);
-                    if ek == .many_pointer or ek == .pointer or et == ir_types.TYPE_STRING_Z {
-                        targetTy = et;
+                    eff := if ctx.irMod.types.kindOf(et) == .optional then ctx.irMod.types.types.items[et as i64].elemTy else et;
+                    ek := ctx.irMod.types.kindOf(eff);
+                    if ek == .many_pointer or ek == .pointer or eff == ir_types.TYPE_STRING_Z {
+                        targetTy = eff;
+                    } else if ek == .slice and ctx.irMod.types.types.items[eff as i64].elemTy == ir_types.TYPE_U8 {
+                        if sent := ctx.irMod.types.meta.items[eff as i64].sentinel {
+                            if sent == 0 { targetTy = eff; }
+                        }
                     }
                 }
                 return sema_ctx.ExprVal{ ref = ctx.builder.constString(targetTy, s), ty = targetTy, comptimeVal = .str_v(s) };
@@ -5193,6 +5251,10 @@ sema_lower :: scope {
         }
 
         bk := ctx.irMod.types.kindOf(baseTy);
+        if bk == .array and !haveBase {
+            ctx.setErrAt(modId, nid, concat("cannot slice a temporary array of type '", concat(ctx.irMod.types.formatTypeName(baseTy), "'")));
+            return null;
+        }
         elTy : u32 = ir_types.TYPE_U8;
         if bk == .slice or bk == .array or bk == .many_pointer {
             elTy = ctx.irMod.types.types.items[baseTy as i64].elemTy;
@@ -5204,7 +5266,11 @@ sema_lower :: scope {
             baseTy = slTy;
             bk = .slice;
         }
-        slTy := ctx.irMod.types.sliceOf(elTy, ir_types.TYPE_I64, null);
+        resSent : ?i64 = null;
+        if se.end_expr == null and (bk == .slice or bk == .many_pointer) {
+            resSent = ctx.irMod.types.meta.items[baseTy as i64].sentinel;
+        }
+        slTy := ctx.irMod.types.sliceOf(elTy, ir_types.TYPE_I64, resSent);
 
         loRef : u32 = 0;
         if sn := se.start {
@@ -5226,12 +5292,39 @@ sema_lower :: scope {
             if se.end_inclusive {
                 hiRef = ctx.builder.binOp(.add, ir_types.TYPE_I64, hiRef, ctx.builder.constInt(ir_types.TYPE_I64, 1));
             }
+        } else if bk == .many_pointer {
+            sent := ctx.irMod.types.meta.items[baseTy as i64].sentinel ?? {
+                ctx.setErrAt(modId, nid, concat("slicing a many-pointer '", concat(ctx.irMod.types.formatTypeName(baseTy), "' requires an explicit upper bound")));
+                return null;
+            };
+            idxSlot := ctx.builder.alloca(ir_types.TYPE_I64);
+            ctx.builder.store(idxSlot, loRef, ir_types.TYPE_I64);
+            noTys : [0]u32 = .[];
+            noArgs : [0]u32 = .[];
+            hdrBlk := ctx.builder.appendBlock(ctx.nextBlockName("sent_hdr"), noTys[0..0]);
+            stepBlk := ctx.builder.appendBlock(ctx.nextBlockName("sent_step"), noTys[0..0]);
+            doneBlk := ctx.builder.appendBlock(ctx.nextBlockName("sent_done"), noTys[0..0]);
+            ctx.builder.br(hdrBlk, noArgs[0..0]);
+            ctx.builder.switchToBlock(hdrBlk);
+            curIdx := ctx.builder.load(ir_types.TYPE_I64, idxSlot);
+            pEl := ctx.irMod.types.pointerTo(elTy);
+            elPtr := ctx.builder.indexGep(pEl, baseRef, curIdx);
+            elVal := ctx.builder.load(elTy, elPtr);
+            sentVal := ctx.builder.constInt(elTy, sent);
+            hit := ctx.builder.binOp(.cmp_eq, ir_types.TYPE_BOOL, elVal, sentVal);
+            ctx.builder.condBr(hit, doneBlk, noArgs[0..0], stepBlk, noArgs[0..0]);
+            ctx.builder.switchToBlock(stepBlk);
+            nextIdx := ctx.builder.binOp(.add, ir_types.TYPE_I64, curIdx, ctx.builder.constInt(ir_types.TYPE_I64, 1));
+            ctx.builder.store(idxSlot, nextIdx, ir_types.TYPE_I64);
+            ctx.builder.br(hdrBlk, noArgs[0..0]);
+            ctx.builder.switchToBlock(doneBlk);
+            hiRef = ctx.builder.load(ir_types.TYPE_I64, idxSlot);
         } else {
             hiRef = ctx.builder.length(ir_types.TYPE_I64, baseRef);
         }
 
         if bk == .many_pointer {
-            mpTy := ctx.irMod.types.manyPointerTo(elTy, null);
+            mpTy := ctx.irMod.types.manyPointerTo(elTy, resSent);
             p := ctx.builder.indexGep(mpTy, baseRef, loRef);
             n := ctx.builder.binOp(.sub, ir_types.TYPE_I64, hiRef, loRef);
             fs : [2]u32 = .[ p, n ];
@@ -7489,6 +7582,11 @@ sema_lower :: scope {
                 if !demandProtocolMethod(ctx, baseTy, mIdx) { return null; }
                 pi := ctx.protocolInfoFor(baseTy)?!;
                 pm := pi.methods.items[mIdx as i64];
+                wantArgs := pm.paramTys.len - 1;
+                if (argsRange.len as i64) > wantArgs {
+                    ctx.setErrAt(modId, nid, concat("'", concat(fa.field, "' expects fewer arguments")));
+                    return null;
+                }
                 handleVal := recvVal.ref;
                 if ctx.irMod.types.kindOf(recvVal.ty) == .pointer {
                     handleVal = ctx.builder.load(baseTy, recvVal.ref);
@@ -7502,25 +7600,56 @@ sema_lower :: scope {
                 fnSlot := ctx.builder.structGep(pFn, vtPtr, mIdx, pi.vtableTy);
                 fnPtr := ctx.builder.load(pm.fnPtrTy, fnSlot);
 
-                callArgs := List(u32).withCapacity(argsRange.len as i64 + 2);
+                callArgs := List(u32).withCapacity(wantArgs + 2);
                 defer callArgs.deinit();
                 if ctx.irMod.hasImplicitCtx {
                     if cp := ctx.fnState.ctxPtrRef { callArgs.append(cp); }
                 }
                 callArgs.append(ctxPtr);
-                ai : u32 = 0;
-                while ai < argsRange.len {
-                    aNode := tree.nodeIds.items[(argsRange.start + ai) as i64];
-                    expA : ?u32 = if (ai as i64) + 1 < pm.paramTys.len then pm.paramTys.items[(ai as i64) + 1] else null;
+                ai : i64 = 0;
+                while ai < (argsRange.len as i64) {
+                    aNode := tree.nodeIds.items[(argsRange.start as i64) + ai];
+                    expA := pm.paramTys.items[ai + 1];
                     av := lowerExpr(ctx, aNode, expA) ?? return null;
                     if av.diverged or ctx.builder.isDead() { return av; }
-                    if et := expA {
-                        c := coerceVal(ctx, av, et, modId, aNode) ?? return null;
-                        callArgs.append(c.ref);
-                    } else {
-                        callArgs.append(av.ref);
-                    }
+                    adapted := adaptReceiverOrArg(ctx, av, expA, modId, aNode);
+                    c := coerceVal(ctx, adapted, expA, modId, aNode) ?? return null;
+                    callArgs.append(c.ref);
                     ai += 1;
+                }
+                if (argsRange.len as i64) < wantArgs {
+                    pTree := ctx.treeOf(pi.modId);
+                    pdIdx : u32 = 0;
+                    match pTree.nodes.items[pi.nodeId as i64].data {
+                        case .protocol_decl: |idx| { pdIdx = idx; }
+                        else: {}
+                    }
+                    pmDecl := pTree.protocolMethods.items[(pTree.protocolDecls.items[pdIdx as i64].methods.start + mIdx) as i64];
+                    while ai < wantArgs {
+                        if ai < (pmDecl.param_defaults.len as i64) {
+                            if defN := pTree.optNodeIds.items[(pmDecl.param_defaults.start as i64) + ai] {
+                                expA := pm.paramTys.items[ai + 1];
+                                savedMod := ctx.fnState.modId;
+                                savedScope := ctx.fnState.scopeId;
+                                savedSubst := ctx.fnState.subst;
+                                ctx.fnState.modId = pi.modId;
+                                ctx.fnState.scopeId = pi.scopeId;
+                                ctx.fnState.subst = sema_ctx.TypeSubst{};
+                                dvOpt := lowerExpr(ctx, defN, expA);
+                                ctx.fnState.modId = savedMod;
+                                ctx.fnState.scopeId = savedScope;
+                                ctx.fnState.subst = savedSubst;
+                                dv := dvOpt ?? return null;
+                                if dv.diverged or ctx.builder.isDead() { return dv; }
+                                c := coerceVal(ctx, dv, expA, pi.modId, defN) ?? return null;
+                                callArgs.append(c.ref);
+                                ai += 1;
+                                continue;
+                            }
+                        }
+                        ctx.setErrAt(modId, nid, concat("missing required argument in call to interface method '", concat(fa.field, "'")));
+                        return null;
+                    }
                 }
                 res := ctx.builder.callIndirect(pm.retTy, fnPtr, callArgs.items);
                 return sema_ctx.ExprVal{ ref = res, ty = pm.retTy };
@@ -7562,6 +7691,33 @@ sema_lower :: scope {
         return null;
     }
 
+    private emitProtocolCallRefs :: (ctx: *sema_ctx.SemaCtx, handleRef: u32, protoTy: u32, methodName: string, userArgs: []u32) -> ?u32 {
+        mIdx := findProtocolMethodIdx(ctx, protoTy, methodName) ?? return null;
+        if !demandProtocolMethod(ctx, protoTy, mIdx) { return null; }
+        pi := ctx.protocolInfoFor(protoTy) ?? return null;
+        pm := pi.methods.items[mIdx as i64];
+        pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
+        pVt := ctx.irMod.types.pointerTo(pi.vtableTy);
+        ctxPtr := ctx.builder.structGet(pVoid, handleRef, 0, protoTy);
+        vtVoid := ctx.builder.structGet(pVoid, handleRef, 2, protoTy);
+        vtPtr := ctx.builder.conv(.bitcast, vtVoid, pVoid, pVt);
+        pFn := ctx.irMod.types.pointerTo(pm.fnPtrTy);
+        fnSlot := ctx.builder.structGep(pFn, vtPtr, mIdx, pi.vtableTy);
+        fnPtr := ctx.builder.load(pm.fnPtrTy, fnSlot);
+        callArgs := List(u32).withCapacity(userArgs.len + 2);
+        defer callArgs.deinit();
+        if ctx.irMod.hasImplicitCtx {
+            if cp := ctx.fnState.ctxPtrRef { callArgs.append(cp); }
+        }
+        callArgs.append(ctxPtr);
+        ai : i64 = 0;
+        while ai < userArgs.len {
+            callArgs.append(userArgs[ai]);
+            ai += 1;
+        }
+        return ctx.builder.callIndirect(pm.retTy, fnPtr, callArgs.items);
+    }
+
     private lowerMemClosure :: (ctx: *sema_ctx.SemaCtx, argsRange: ast.SliceRange, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
         tree := ctx.treeOf(modId);
         if argsRange.len < 1 {
@@ -7578,17 +7734,40 @@ sema_lower :: scope {
                 if tfid := si.lambdaTrampolineFid {
                     clTy := si.lambdaClosureTy?!;
                     envSz := ctx.irMod.types.sizeOf(fv.ty) as i64;
+                    envAlign := ctx.irMod.types.alignOf(fv.ty) as i64;
+                    if envAlign < 1 { envAlign = 1; }
                     pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
                     envVoid : ?u32 = null;
                     if envSz > 0 {
-                        mallocFid := ctx.ensureMallocExtern();
-                        szRef := ctx.builder.constInt(ir_types.TYPE_I64, envSz);
-                        mArgs : [1]u32 = .[ szRef ];
-                        raw := ctx.builder.call(pVoid, mallocFid, mArgs[0..1]);
+                        raw : ?u32 = null;
+                        if cp := ctx.fnState.ctxPtrRef {
+                            if ctxTy := sema_types.ensureContextType(ctx) {
+                                if afIdx := sema_types.findStructField(*ctx.irMod.types, ctxTy, "allocator") {
+                                    allocTy := ctx.irMod.types.types.items[ctxTy as i64].fields.items[afIdx as i64].ty;
+                                    if ctx.irMod.types.kindOf(allocTy) == .struct_ty and ctx.irMod.types.types.items[allocTy as i64].isProtocol {
+                                        pAl := ctx.irMod.types.pointerTo(allocTy);
+                                        alPtr := ctx.builder.structGep(pAl, cp, afIdx, ctxTy);
+                                        alHandle := ctx.builder.load(allocTy, alPtr);
+                                        aArgs : [2]u32 = .[
+                                            ctx.builder.constInt(ir_types.TYPE_I64, envSz),
+                                            ctx.builder.constInt(ir_types.TYPE_I64, envAlign),
+                                        ];
+                                        raw = emitProtocolCallRefs(ctx, alHandle, allocTy, "allocBytes", aArgs[0..2]);
+                                        if ctx.hasErr() { return null; }
+                                    }
+                                }
+                            }
+                        }
+                        rawRef := raw ?? {
+                            mallocFid := ctx.ensureMallocExtern();
+                            szRef := ctx.builder.constInt(ir_types.TYPE_I64, envSz);
+                            mArgs : [1]u32 = .[ szRef ];
+                            ctx.builder.call(pVoid, mallocFid, mArgs[0..1])
+                        };
                         pEnv := ctx.irMod.types.pointerTo(fv.ty);
-                        typedP := ctx.builder.conv(.bitcast, raw, pVoid, pEnv);
+                        typedP := ctx.builder.conv(.bitcast, rawRef, pVoid, pEnv);
                         ctx.builder.store(typedP, fv.ref, fv.ty);
-                        envVoid = raw;
+                        envVoid = rawRef;
                     }
                     cl := ctx.builder.closureCreate(clTy, tfid, envVoid);
                     return sema_ctx.ExprVal{ ref = cl, ty = clTy };
@@ -7623,6 +7802,19 @@ sema_lower :: scope {
             ptrRef = ctx.builder.conv(.bitcast, xv.ref, xv.ty, pVoid);
         } else {
             return sema_ctx.ExprVal{ ref = 0, ty = ir_types.TYPE_VOID };
+        }
+        alTy := av.ty;
+        alRef := av.ref;
+        if ctx.irMod.types.kindOf(alTy) == .pointer {
+            alTy = ctx.irMod.types.types.items[alTy as i64].elemTy;
+            alRef = ctx.builder.load(alTy, alRef);
+        }
+        if ctx.irMod.types.kindOf(alTy) == .struct_ty and ctx.irMod.types.types.items[alTy as i64].isProtocol {
+            fArgs : [1]u32 = .[ ptrRef ];
+            if emitProtocolCallRefs(ctx, alRef, alTy, "deallocBytes", fArgs[0..1]) != null {
+                return sema_ctx.ExprVal{ ref = 0, ty = ir_types.TYPE_VOID };
+            }
+            if ctx.hasErr() { return null; }
         }
         freeFid := ctx.ensureFreeExtern();
         fArgs : [1]u32 = .[ ptrRef ];
