@@ -2,6 +2,8 @@
 // Provides memory, allocator, List, HashMap, slice, fs, cli, process, c, and print helpers
 // using Linux syscalls via sx-3 runtime intrinsics.
 
+@import "sx3_float.sx";
+
 // =============================================================================
 // Low-level memory and print runtime routines
 // =============================================================================
@@ -857,62 +859,56 @@ strconv :: scope {
         }
     }
 
-    private packF64Bits :: (mant_in: u64, exp10_in: i64, neg: bool) -> f64 {
-        sign : u64 = if neg then (0x8000000000000000 as u64) else (0 as u64);
-        if mant_in == 0 { return @reinterpret(f64, sign); }
-        if exp10_in > 350 { return @reinterpret(f64, sign | (0x7FF0000000000000 as u64)); }
-        if exp10_in < -350 { return @reinterpret(f64, sign); }
-        mant := mant_in;
-        exp10 := exp10_in;
-        bexp : i64 = 0;
-        lim5 : u64 = 0x3333333333333333 as u64;
-        hi_bit : u64 = 0x8000000000000000 as u64;
-        while exp10 > 0 {
-            while mant > lim5 {
-                mant = (mant + 1) >> (1 as u64);
-                bexp += 1;
+    private packHexBits :: (mant: u64, exp2: i64, sticky: bool, is_f32: bool) -> u64 {
+        if mant == 0 { return 0; }
+        msb : i64 = -1;
+        tmp := mant;
+        while tmp != 0 {
+            msb += 1;
+            tmp = tmp >> (1 as u64);
+        }
+        prec : i64 = 53;
+        min_e : i64 = -1074;
+        max_e : i64 = 971;
+        bias : i64 = 1075;
+        inf_bits : u64 = 0x7FF0000000000000 as u64;
+        if is_f32 {
+            prec = 24;
+            min_e = -149;
+            max_e = 104;
+            bias = 150;
+            inf_bits = 0x7F800000 as u64;
+        }
+        e := exp2 + (msb + 1 - prec);
+        if e < min_e { e = min_e; }
+        rshift := e - exp2;
+        q : u64 = 0;
+        if rshift <= 0 {
+            lshift := 0 - rshift;
+            if lshift >= 64 { return inf_bits; }
+            q = mant << (lshift as u64);
+        } else if rshift > 60 {
+            return 0;
+        } else {
+            q = mant >> (rshift as u64);
+            half := ((mant >> ((rshift - 1) as u64)) & 1) != 0;
+            rem := false;
+            if rshift > 1 {
+                rem = (mant & (((1 as u64) << ((rshift - 1) as u64)) - 1)) != 0;
             }
-            mant = mant * 5;
-            bexp += 1;
-            exp10 -= 1;
-        }
-        while exp10 < 0 {
-            while (mant & hi_bit) == 0 {
-                mant = mant << (1 as u64);
-                bexp -= 1;
+            if half and (rem or sticky or ((q & 1) == 1)) { q += 1; }
+            if q >= ((1 as u64) << (prec as u64)) {
+                q = q >> (1 as u64);
+                e += 1;
             }
-            mant = (mant + 2) / 5;
-            bexp -= 1;
-            exp10 += 1;
         }
-        p53 : u64 = (1 as u64) << (53 as u64);
-        p52 : u64 = (1 as u64) << (52 as u64);
-        while mant >= p53 {
-            half := mant & 1;
-            mant = (mant >> (1 as u64)) + half;
-            bexp += 1;
-        }
-        while mant < p52 {
-            mant = mant << (1 as u64);
-            bexp -= 1;
-        }
-        if mant >= p53 {
-            mant = mant >> (1 as u64);
-            bexp += 1;
-        }
-        biased := bexp + 52 + 1023;
-        if biased >= 2047 { return @reinterpret(f64, sign | (0x7FF0000000000000 as u64)); }
-        if biased <= 0 {
-            sh := 1 - biased;
-            if sh >= 54 { return @reinterpret(f64, sign); }
-            mant = mant >> (sh as u64);
-            return @reinterpret(f64, sign | (mant & (0x000FFFFFFFFFFFFF as u64)));
-        }
-        bits := sign | ((biased as u64) << (52 as u64)) | (mant & (0x000FFFFFFFFFFFFF as u64));
-        return @reinterpret(f64, bits);
+        if e > max_e { return inf_bits; }
+        p_lo := (1 as u64) << ((prec - 1) as u64);
+        if q < p_lo { return q; }
+        return (((e + bias) as u64) << ((prec - 1) as u64)) | (q - p_lo);
     }
 
-    private parseF64 :: (s: string) -> (f64, !ParseError) {
+    private parseFloatBits :: (s: string, is_f32: bool) -> (u64, !ParseError) {
         if s.len == 0 { raise .Empty; }
         i : i64 = 0;
         neg := false;
@@ -920,23 +916,30 @@ strconv :: scope {
         else if s[0] == '+' { i = 1; }
         if i >= s.len { raise .InvalidSyntax; }
 
-        rest := s[i..s.len];
-        if eqAsciiFold(rest, "inf") or eqAsciiFold(rest, "infinity") {
-            sign : u64 = if neg then (0x8000000000000000 as u64) else (0 as u64);
-            return @reinterpret(f64, sign | (0x7FF0000000000000 as u64));
-        }
-        if eqAsciiFold(rest, "nan") {
-            return @reinterpret(f64, 0x7FF8000000000000 as u64);
+        sign : u64 = 0;
+        if neg {
+            if is_f32 { sign = 0x80000000 as u64; }
+            else { sign = 0x8000000000000000 as u64; }
         }
 
-        // Hex float `0x[hex][.hex][p[+-]dec]`
+        rest := s[i..s.len];
+        if eqAsciiFold(rest, "inf") or eqAsciiFold(rest, "infinity") {
+            if is_f32 { return sign | (0x7F800000 as u64); }
+            return sign | (0x7FF0000000000000 as u64);
+        }
+        if eqAsciiFold(rest, "nan") {
+            if is_f32 { return sign | (0x7FC00000 as u64); }
+            return sign | (0x7FF8000000000000 as u64);
+        }
+
         if i + 2 <= s.len and s[i] == '0' and (s[i + 1] == 'x' or s[i + 1] == 'X') {
             i += 2;
             mant : u64 = 0;
-            bexp : i64 = 0;
+            exp2 : i64 = 0;
             ndig : i64 = 0;
+            sig_nibbles : i64 = 0;
+            sticky := false;
             seen_dot := false;
-            lim16 : u64 = 0x0FFFFFFFFFFFFFFF as u64;
             while i < s.len {
                 c := s[i];
                 if c == '.' {
@@ -948,78 +951,20 @@ strconv :: scope {
                 if c == 'p' or c == 'P' { break; }
                 hd := digitVal(c, 16) ?? raise .InvalidSyntax;
                 ndig += 1;
-                if mant <= lim16 {
+                if mant == 0 and hd == 0 {
+                    if seen_dot and exp2 > 0 - SX3_EXP_CLAMP { exp2 -= 4; }
+                } else if sig_nibbles < 15 {
                     mant = (mant << (4 as u64)) | (hd as u64);
-                    if seen_dot { bexp -= 4; }
+                    sig_nibbles += 1;
+                    if seen_dot and exp2 > 0 - SX3_EXP_CLAMP { exp2 -= 4; }
                 } else {
-                    if !seen_dot { bexp += 4; }
+                    if !seen_dot and exp2 < SX3_EXP_CLAMP { exp2 += 4; }
+                    if hd != 0 { sticky = true; }
                 }
                 i += 1;
             }
             if ndig == 0 { raise .InvalidSyntax; }
-            if i < s.len and (s[i] == 'p' or s[i] == 'P') {
-                i += 1;
-                eneg := false;
-                if i < s.len and (s[i] == '+' or s[i] == '-') {
-                    if s[i] == '-' { eneg = true; }
-                    i += 1;
-                }
-                edig : i64 = 0;
-                ev : i64 = 0;
-                while i < s.len {
-                    d := digitVal(s[i], 10) ?? raise .InvalidSyntax;
-                    if ev < 100000 { ev = ev * 10 + d; }
-                    edig += 1;
-                    i += 1;
-                }
-                if edig == 0 { raise .InvalidSyntax; }
-                if eneg { bexp -= ev; } else { bexp += ev; }
-            }
-            if i != s.len { raise .InvalidSyntax; }
-            sign : u64 = if neg then (0x8000000000000000 as u64) else (0 as u64);
-            if mant == 0 { return @reinterpret(f64, sign); }
-            p53 : u64 = (1 as u64) << (53 as u64);
-            p52 : u64 = (1 as u64) << (52 as u64);
-            while mant >= p53 {
-                mant = mant >> (1 as u64);
-                bexp += 1;
-            }
-            while mant < p52 {
-                mant = mant << (1 as u64);
-                bexp -= 1;
-            }
-            biased := bexp + 52 + 1023;
-            if biased >= 2047 { return @reinterpret(f64, sign | (0x7FF0000000000000 as u64)); }
-            if biased <= 0 { return @reinterpret(f64, sign); }
-            return @reinterpret(f64, sign | ((biased as u64) << (52 as u64)) | (mant & (0x000FFFFFFFFFFFFF as u64)));
-        }
-
-        mant : u64 = 0;
-        exp10 : i64 = 0;
-        ndig : i64 = 0;
-        seen_dot := false;
-        lim10 : u64 = 0x1999999999999999 as u64;
-        while i < s.len {
-            c := s[i];
-            if c == '.' {
-                if seen_dot { raise .InvalidSyntax; }
-                seen_dot = true;
-                i += 1;
-                continue;
-            }
-            if c == 'e' or c == 'E' { break; }
-            d := digitVal(c, 10) ?? raise .InvalidSyntax;
-            ndig += 1;
-            if mant < lim10 {
-                mant = mant * 10 + (d as u64);
-                if seen_dot { exp10 -= 1; }
-            } else {
-                if !seen_dot { exp10 += 1; }
-            }
-            i += 1;
-        }
-        if ndig == 0 { raise .InvalidSyntax; }
-        if i < s.len and (s[i] == 'e' or s[i] == 'E') {
+            if i >= s.len or (s[i] != 'p' and s[i] != 'P') { raise .InvalidSyntax; }
             i += 1;
             eneg := false;
             if i < s.len and (s[i] == '+' or s[i] == '-') {
@@ -1030,22 +975,57 @@ strconv :: scope {
             ev : i64 = 0;
             while i < s.len {
                 d := digitVal(s[i], 10) ?? raise .InvalidSyntax;
-                if ev < 100000 { ev = ev * 10 + d; }
+                if ev < SX3_EXP_CLAMP { ev = ev * 10 + d; }
                 edig += 1;
                 i += 1;
             }
             if edig == 0 { raise .InvalidSyntax; }
-            if eneg { exp10 -= ev; } else { exp10 += ev; }
+            if eneg { exp2 -= ev; } else { exp2 += ev; }
+            return sign | packHexBits(mant, exp2, sticky, is_f32);
+        }
+
+        dec_start := i;
+        ndig : i64 = 0;
+        seen_dot := false;
+        while i < s.len {
+            c := s[i];
+            if c == '.' {
+                if seen_dot { raise .InvalidSyntax; }
+                seen_dot = true;
+                i += 1;
+                continue;
+            }
+            if c == 'e' or c == 'E' { break; }
+            _ = digitVal(c, 10) ?? raise .InvalidSyntax;
+            ndig += 1;
+            i += 1;
+        }
+        if ndig == 0 { raise .InvalidSyntax; }
+        if i < s.len and (s[i] == 'e' or s[i] == 'E') {
+            i += 1;
+            if i < s.len and (s[i] == '+' or s[i] == '-') { i += 1; }
+            edig : i64 = 0;
+            while i < s.len {
+                _ = digitVal(s[i], 10) ?? raise .InvalidSyntax;
+                edig += 1;
+                i += 1;
+            }
+            if edig == 0 { raise .InvalidSyntax; }
         }
         if i != s.len { raise .InvalidSyntax; }
-        return packF64Bits(mant, exp10, neg);
+        return sign | __sx3_parse_dec_float_bits(*s[dec_start], s.len - dec_start, false, is_f32);
     }
 
     parseFloat :: ($T: Type, s: string) -> (T, !ParseError) {
-        v := try parseF64(s);
         inline match T {
-            case f32: return v as f32;
-            case f64: return v;
+            case f32: {
+                bits := try parseFloatBits(s, true);
+                return @reinterpret(f32, bits as u32);
+            }
+            case f64: {
+                bits := try parseFloatBits(s, false);
+                return @reinterpret(f64, bits);
+            }
             else: raise .InvalidSyntax;
         }
     }
