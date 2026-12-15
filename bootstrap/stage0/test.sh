@@ -57,6 +57,42 @@ for bin in hex0 hex2 k0; do
     esac
 done
 
+if [ "$ARCH" = "arm64" ]; then
+    # Armv8.0 baseline forbids FEAT_HBC BC.cond encodings ((word & 0xFF000010) == 0x54000010).
+    for bin in hex0 hex2 k0; do
+        od -An -tu1 -v "$WORK/$bin" | LC_ALL=C awk -v name="$ARCH/$bin" '
+        function u16(o) { return b[o] + b[o+1]*256 }
+        function u32(o) { return b[o] + b[o+1]*256 + b[o+2]*65536 + b[o+3]*16777216 }
+        function u64(o) { return u32(o) + u32(o+4)*4294967296 }
+        { for (i = 1; i <= NF; i++) b[n++] = $i + 0 }
+        END {
+            if (n < 64) { print "FAIL: " name ": truncated ELF64 header"; exit 1 }
+            e_entry = u64(24); e_phoff = u64(32); e_phentsize = u16(54); e_phnum = u16(56)
+            scanned = 0; bad = 0
+            for (i = 0; i < e_phnum; i++) {
+                ph = e_phoff + i * e_phentsize
+                if (ph + 56 > n) { print "FAIL: " name ": truncated program header"; exit 1 }
+                p_type = u32(ph); p_flags = u32(ph + 4)
+                p_offset = u64(ph + 8); p_vaddr = u64(ph + 16); p_filesz = u64(ph + 32)
+                if (p_type != 1 || (p_flags % 2) != 1) continue
+                start = p_offset
+                if (e_entry >= p_vaddr && e_entry < p_vaddr + p_filesz) start = p_offset + (e_entry - p_vaddr)
+                end = p_offset + p_filesz
+                if (end > n) { print "FAIL: " name ": truncated PT_LOAD segment"; exit 1 }
+                scanned++
+                for (off = start; off + 3 < end; off += 4) {
+                    if (b[off+3] == 84 && (int(b[off] / 16) % 2) == 1) {
+                        printf "FAIL: %s: BC.cond encoding 0x%08x at file offset 0x%x\n", name, u32(off), off
+                        bad++
+                    }
+                }
+            }
+            if (scanned == 0) { print "FAIL: " name ": no executable PT_LOAD segment"; exit 1 }
+            if (bad > 0) exit 1
+        }' >&2
+    done
+fi
+
 echo "SEED $ARCH hex0=$(wc -c < "$WORK/hex0" | tr -d ' ') hex2=$(wc -c < "$WORK/hex2" | tr -d ' ') k0=$(wc -c < "$WORK/k0" | tr -d ' ')"
 
 mkdir -p "$WORK/out" "$WORK/run"
@@ -94,9 +130,12 @@ verify_arch() {
             | bash -c "$script" _ "$arch" \
             > "$TMP/res_${arch}.stream"
     else
-        COPYFILE_DISABLE=1 tar -cf - -C "$ROOT/bootstrap" stage0 \
+        if ! COPYFILE_DISABLE=1 tar -cf - -C "$ROOT/bootstrap" stage0 \
             | limactl shell "$vm" bash -c "$script" _ "$arch" \
-            > "$TMP/res_${arch}.stream" 2>"$TMP/res_${arch}.err"
+            > "$TMP/res_${arch}.stream" 2>"$TMP/res_${arch}.err"; then
+            cat "$TMP/res_${arch}.err" >&2
+            return 1
+        fi
     fi
 
     # First line is SEED summary; remainder is tar stream.
