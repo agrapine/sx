@@ -68,14 +68,17 @@ pub const Specialization = struct {
     const limit = 64;
 
     pub fn enter(self: *Lowering, fd: *const ast.FnDecl, declaration: imports.DeclId, bindings: *const std.StringHashMap(TypeId)) bool {
-        var depth = if (self.specializations.getLastOrNull()) |last| last.recursive_depth else 0;
-        for (self.specializations.items) |active| {
+        var depth: usize = 0;
+        var i = self.specializations.items.len;
+        while (i > 0) {
+            i -= 1;
+            const active = self.specializations.items[i];
             if (active.declaration != declaration) continue;
-            if (depth == limit) {
+            if (active.recursive_depth == limit) {
                 diagnose(self, fd, declaration);
                 return false;
             }
-            depth += 1;
+            depth = active.recursive_depth + 1;
             break;
         }
         self.specializations.append(self.alloc, .{ .declaration = declaration, .bindings = bindings, .recursive_depth = depth }) catch @panic("out of memory");

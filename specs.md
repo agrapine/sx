@@ -2901,10 +2901,12 @@ sum :: (a: $T, b: T) -> T {
 - Each distinct set of concrete types produces a **separate specialized
   function** (monomorphization). A recursive call can reuse an existing
   specialization, even while the compiler checks its body.
-  The compiler permits up to 64 nested recursive specializations. A new
-  specialization counts when the same declaration already occurs on the
-  active chain. Mutually recursive functions share this limit. A call such
-  as `loop(*x)` that adds another pointer at each step eventually exceeds it.
+  The compiler permits up to 64 nested recursive specializations per
+  declaration: each new specialization counts toward its declaration's
+  depth on the active chain. Unrelated nested recursions do not share a
+  limit, while unbounded direct or mutual recursion reaches it as each
+  cycle enters the same declaration again. A call such as `loop(*x)` that
+  adds another pointer at each step eventually exceeds it.
 - Multiple type parameters are supported: `(a: $T, b: $U) -> T`
 - A type parameter declared as a parameter, `$T: Type`, takes the type argument written at
   its position. It may carry a default, `$T: Type = D`. A call whose argument at that
