@@ -3051,6 +3051,88 @@ sema_ct :: scope {
             return EvalResult{ val = EvalVal{ kind = .void_v } };
         }
 
+        fillCellWithByte :: (self: *Evaluator, cid: i64, byteVal: u8, nBytes: i64) -> bool {
+            if cid < 0 or cid >= self.cells.len or nBytes <= 0 { return false; }
+            tt := *self.ctx.irMod.types;
+            et := self.cells.items[cid].typeId ?? self.inferValTypeId(self.cells.items[cid]);
+            sz := tt.sizeOf(et) as i64;
+            if sz <= 0 or nBytes > sz { return false; }
+            if byteVal == 0 and nBytes == sz {
+                self.cells.items[cid] = self.makeZeroValForType(et);
+                return true;
+            }
+            k := tt.kindOf(et);
+            if tt.isInt(et) or tt.isFloat(et) or k == .bool or (k == .enum_ty and !tt.types.items[et as i64].hasPayload) or k == .error_ty {
+                if sz > 8 { return false; }
+                buf : [8]u8 = ---;
+                if nBytes < sz {
+                    if self.scalarToLeBytes(self.cells.items[cid], et, buf[0..8]) == null { return false; }
+                }
+                bi : i64 = 0;
+                while bi < nBytes {
+                    buf[bi] = byteVal;
+                    bi += 1;
+                }
+                rep : u64 = 0;
+                bi = 0;
+                while bi < sz {
+                    rep = rep | ((buf[bi] as u64) << ((bi * 8) as u64));
+                    bi += 1;
+                }
+                if tt.isInt(et) {
+                    iv := castIntWidth(tt, @reinterpret(i64, rep), et);
+                    self.cells.items[cid] = EvalVal{ kind = .int_v, intVal = iv, isUnsigned = tt.isUnsigned(et), typeId = et };
+                    return true;
+                }
+                if tt.isFloat(et) {
+                    if sz == 4 {
+                        f := @reinterpret(f32, (rep & 0xFFFFFFFF) as u32);
+                        self.cells.items[cid] = EvalVal{ kind = .float_v, floatVal = f as f64, typeId = ir_types.TYPE_F32 };
+                        return true;
+                    }
+                    if sz == 8 {
+                        self.cells.items[cid] = EvalVal{ kind = .float_v, floatVal = @reinterpret(f64, rep), typeId = ir_types.TYPE_F64 };
+                        return true;
+                    }
+                    return false;
+                }
+                if k == .bool {
+                    self.cells.items[cid] = EvalVal{ kind = .bool_v, boolVal = (rep & 0xFF) != 0, typeId = ir_types.TYPE_BOOL };
+                    return true;
+                }
+                if k == .enum_ty {
+                    self.cells.items[cid] = EvalVal{ kind = .enum_v, intVal = @reinterpret(i64, rep), typeId = et };
+                    return true;
+                }
+                if k == .error_ty {
+                    self.cells.items[cid] = EvalVal{ kind = .err_v, intVal = @reinterpret(i64, rep), typeId = et };
+                    return true;
+                }
+            }
+            if (k == .array or k == .vector) and nBytes == sz and self.cells.items[cid].kind == .agg_v {
+                elemSz := tt.sizeOf(tt.types.items[et as i64].elemTy) as i64;
+                if elemSz <= 0 { return false; }
+                ei : i64 = 0;
+                while ei < self.cells.items[cid].elems.len {
+                    if !self.fillCellWithByte(self.cells.items[cid].elems.items[ei], byteVal, elemSz) { return false; }
+                    ei += 1;
+                }
+                return true;
+            }
+            if k == .struct_ty and nBytes == sz and self.cells.items[cid].kind == .agg_v {
+                fi : i64 = 0;
+                while fi < self.cells.items[cid].fields.len {
+                    fc := self.cells.items[cid].fields.items[fi].cellId;
+                    ft := self.cells.items[fc].typeId ?? self.inferValTypeId(self.cells.items[fc]);
+                    fsz := tt.sizeOf(ft) as i64;
+                    if fsz > 0 and !self.fillCellWithByte(fc, byteVal, fsz) { return false; }
+                    fi += 1;
+                }
+                return true;
+            }
+            return false;
+        }
+
         evalMemSet :: (self: *Evaluator, modId: u32, scopeId: u32, argsRange: ast.SliceRange, env: *List(Binding)) -> EvalResult {
             tree := self.ctx.treeOf(modId);
             if argsRange.len < 3 {
@@ -3075,6 +3157,21 @@ sema_ct :: scope {
                 self.errMsg = "comptime byte-memory intrinsic: the bytes run past the end of the address space";
                 return EvalResult{ flow = .failed };
             }
+            byteVal := vr.val.intVal & 0xFF;
+            if !dr.val.boolVal and dstOff == 0 and !self.cells.items[dstCell].isRawHeap and self.cells.items[dstCell].elems.len == 0 {
+                tt := *self.ctx.irMod.types;
+                et := self.cells.items[dstCell].typeId ?? self.inferValTypeId(self.cells.items[dstCell]);
+                cellSz := tt.sizeOf(et) as i64;
+                if n > cellSz {
+                    self.errMsg = "comptime byte-memory intrinsic: the bytes run past the end of the address space";
+                    return EvalResult{ flow = .failed };
+                }
+                if !self.fillCellWithByte(dstCell, byteVal as u8, n) {
+                    self.errMsg = "@run: @memset cannot fill byte pattern into element type";
+                    return EvalResult{ flow = .failed };
+                }
+                return EvalResult{ val = EvalVal{ kind = .void_v } };
+            }
             if self.cells.items[dstCell].isRawHeap and self.cells.items[dstCell].elems.len == 0 {
                 self.cells.items[dstCell].elemStride = 1;
                 capB := self.cells.items[dstCell].intVal;
@@ -3086,26 +3183,32 @@ sema_ct :: scope {
                 }
             }
             stride := self.cells.items[dstCell].elemStride ?? 1;
-            elemCount := n / stride;
-            if dstOff + elemCount > self.cells.items[dstCell].elems.len {
+            fullCount := n / stride;
+            remBytes := n % stride;
+            neededElems := fullCount + (if remBytes > 0 then 1 else 0);
+            if dstOff + neededElems > self.cells.items[dstCell].elems.len {
                 self.errMsg = "comptime byte-memory intrinsic: the bytes run past the end of the address space";
                 return EvalResult{ flow = .failed };
             }
-            byteVal := vr.val.intVal & 0xFF;
             i : i64 = 0;
-            while i < elemCount {
+            while i < fullCount {
                 dcid := self.cells.items[dstCell].elems.items[dstOff + i];
                 if stride == 1 {
                     self.cells.items[dcid] = EvalVal{ kind = .int_v, intVal = byteVal, isUnsigned = true, typeId = ir_types.TYPE_U8 };
-                } else if byteVal == 0 {
-                    if et := self.cells.items[dcid].typeId {
-                        zv := self.makeZeroValForType(et);
-                        self.cells.items[dcid] = zv;
-                    } else {
-                        self.cells.items[dcid].intVal = 0;
+                } else {
+                    if !self.fillCellWithByte(dcid, byteVal as u8, stride) {
+                        self.errMsg = "@run: @memset cannot fill byte pattern into element type";
+                        return EvalResult{ flow = .failed };
                     }
                 }
                 i += 1;
+            }
+            if remBytes > 0 {
+                dcid := self.cells.items[dstCell].elems.items[dstOff + fullCount];
+                if !self.fillCellWithByte(dcid, byteVal as u8, remBytes) {
+                    self.errMsg = "@run: @memset cannot fill partial element byte pattern";
+                    return EvalResult{ flow = .failed };
+                }
             }
             return EvalResult{ val = EvalVal{ kind = .void_v } };
         }
