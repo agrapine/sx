@@ -67,12 +67,38 @@ symbols :: scope {
         ambiguous: string;
     }
 
+    PendingExpansion :: struct {
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+        isMatch: bool = false;
+    }
+
+    ModEnumTag :: struct {
+        modId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+        variant: string = "";
+    }
+
+    ModConstVal :: enum {
+        unknown;
+        bool_v: bool;
+        int_v: i64;
+        str_v: string;
+        bare_tag: string;
+        os_tag: string;
+        arch_tag: string;
+        enum_tag: ModEnumTag;
+        err: string;
+    }
+
     SymbolTable :: struct {
         graph: *imports.ProgramGraph;
         scopes: List(ScopeRec) = .{};
         modRootScope: List(u32) = .{};
         impls: List(ImplEntry) = .{};
         contextExtends: List(ContextExtendEntry) = .{};
+        pendingExpansions: List(PendingExpansion) = .{};
         scopeDeclMap: ir_types.StrMap = .{};
         hasContextStruct: bool = false;
         contextDecl: ?DeclEntry = null;
@@ -117,6 +143,8 @@ symbols :: scope {
                 if st.errMsg != null { return st; }
                 mi += 1;
             }
+            st.resolvePendingExpansions();
+            if st.errMsg != null { return st; }
             // Sort context extensions deterministically by (modPath, fieldName).
             ci : i64 = 1;
             while ci < st.contextExtends.len {
@@ -344,7 +372,7 @@ symbols :: scope {
                 }
                 case .import_decl: |idx| {
                     im := self.graph.modules.items[modId as i64].tree.importDecls.items[idx as i64];
-                    if targetMod := self.graph.modules.items[modId as i64].importTargets.items[idx as i64] {
+                    if targetMod := self.ensureImportTarget(modId, nid, idx) {
                         targetScope := self.modRootScope.items[targetMod as i64];
                         if nm := im.name {
                             self.addEntry(scopeId, DeclEntry{
@@ -365,7 +393,7 @@ symbols :: scope {
                     inNd := self.graph.modules.items[modId as i64].tree.nodes.items[inner as i64].data;
                     match inNd {
                         case .import_decl: |idx| {
-                            if targetMod := self.graph.modules.items[modId as i64].importTargets.items[idx as i64] {
+                            if targetMod := self.ensureImportTarget(modId, inner, idx) {
                                 targetScope := self.modRootScope.items[targetMod as i64];
                                 self.scopes.items[scopeId as i64].spreadImports.append(targetScope);
                             }
@@ -463,10 +491,12 @@ symbols :: scope {
                 case .if_expr: |idx| {
                     ie := self.graph.modules.items[modId as i64].tree.ifExprs.items[idx as i64];
                     if ie.is_comptime {
-                        hv := imports.evalHostExpr(*self.graph.modules.items[modId as i64].tree, ie.condition, self.graph.target);
+                        tree := *self.graph.modules.items[modId as i64].tree;
+                        hv := imports.evalHostExpr(tree, ie.condition, self.graph.target);
                         match hv {
                             case .err: |m| {
                                 self.setErrAt(modId, ie.condition, m);
+                                return;
                             }
                             case .bool_v: |b| {
                                 if b {
@@ -474,28 +504,35 @@ symbols :: scope {
                                 } else if eb := ie.else_branch {
                                     self.collectNode(modId, scopeId, eb);
                                 }
+                                return;
                             }
-                            else: {
-                                if !self.graph.isStdlibModule(modId) {
-                                    self.setErrAt(modId, ie.condition, "cannot evaluate module-scope inline if condition");
-                                }
-                            }
+                            else: {}
                         }
+                        self.pendingExpansions.append(PendingExpansion{
+                            modId = modId,
+                            scopeId = scopeId,
+                            nodeId = nid,
+                            isMatch = false,
+                        });
                     }
                 }
                 case .match_expr: |idx| {
                     me := self.graph.modules.items[modId as i64].tree.matchExprs.items[idx as i64];
                     if me.is_comptime {
-                        subj := imports.evalHostExpr(*self.graph.modules.items[modId as i64].tree, me.subject, self.graph.target);
+                        tree := *self.graph.modules.items[modId as i64].tree;
+                        subj := imports.evalHostExpr(tree, me.subject, self.graph.target);
                         match subj {
                             case .err: |m| {
                                 self.setErrAt(modId, me.subject, m);
                                 return;
                             }
                             case .unknown: {
-                                if !self.graph.isStdlibModule(modId) {
-                                    self.setErrAt(modId, me.subject, "cannot evaluate module-scope inline match subject");
-                                }
+                                self.pendingExpansions.append(PendingExpansion{
+                                    modId = modId,
+                                    scopeId = scopeId,
+                                    nodeId = nid,
+                                    isMatch = true,
+                                });
                                 return;
                             }
                             else: {}
@@ -504,13 +541,13 @@ symbols :: scope {
                         elseBody : ?ast.NodeId = null;
                         ai : u32 = 0;
                         while ai < me.arms.len {
-                            arm := self.graph.modules.items[modId as i64].tree.matchArms.items[(me.arms.start + ai) as i64];
+                            arm := tree.matchArms.items[(me.arms.start + ai) as i64];
                             if pat := arm.pattern {
-                                if em := imports.validateHostMatchPattern(*self.graph.modules.items[modId as i64].tree, subj, pat) {
+                                if em := imports.validateHostMatchPattern(tree, subj, pat) {
                                     self.setErrAt(modId, pat, em);
                                     return;
                                 }
-                                if chosen == null and imports.hostMatchHit(*self.graph.modules.items[modId as i64].tree, subj, pat, self.graph.target) {
+                                if chosen == null and imports.hostMatchHit(tree, subj, pat, self.graph.target) {
                                     chosen = arm.body;
                                 }
                             } else {
@@ -883,6 +920,641 @@ symbols :: scope {
                 if e.isUfcs { return e; }
             }
             return null;
+        }
+
+        ensureImportTarget :: (self: *SymbolTable, modId: u32, nid: ast.NodeId, importIdx: u32) -> ?u32 {
+            if existing := self.graph.modules.items[modId as i64].importTargets.items[importIdx as i64] {
+                return existing;
+            }
+            spelling := self.graph.modules.items[modId as i64].tree.importDecls.items[importIdx as i64].path;
+            curPath := self.graph.modules.items[modId as i64].path;
+            baseDir := imports.dirName(curPath);
+            resolved := self.graph.resolvePath(baseDir, spelling) ?? {
+                self.setErrAt(modId, nid, concat("cannot resolve import \"", concat(spelling, "\"")));
+                return null;
+            };
+            prevCount := self.graph.modules.len;
+            targetId := self.graph.loadModule(resolved) ?? {
+                if m := self.graph.errMsg {
+                    self.errMsg = m;
+                }
+                return null;
+            };
+            self.graph.modules.items[modId as i64].importTargets.items[importIdx as i64] = targetId;
+            ni := prevCount;
+            while ni < self.graph.modules.len {
+                sid := self.scopes.len as u32;
+                self.scopes.append(ScopeRec{
+                    id = sid,
+                    modId = ni as u32,
+                    parentScope = null,
+                    name = self.graph.modules.items[ni].path,
+                });
+                self.modRootScope.append(sid);
+                ni += 1;
+            }
+            ni = prevCount;
+            while ni < self.graph.modules.len and self.errMsg == null {
+                sid := self.modRootScope.items[ni];
+                rootId := self.graph.modules.items[ni].root;
+                self.collectNode(ni as u32, sid, rootId);
+                ni += 1;
+            }
+            return targetId;
+        }
+
+        enumHasVariant :: (self: *SymbolTable, enumModId: u32, enumNodeId: ast.NodeId, variant: string) -> bool {
+            tree := *self.graph.modules.items[enumModId as i64].tree;
+            match tree.nodes.items[enumNodeId as i64].data {
+                case .enum_decl: |edIdx| {
+                    ed := tree.enumDecls.items[edIdx as i64];
+                    vi : u32 = 0;
+                    while vi < ed.variant_names.len {
+                        vnm := tree.strings.items[(ed.variant_names.start + vi) as i64];
+                        if slice.equal(vnm, variant) { return true; }
+                        vi += 1;
+                    }
+                }
+                else: {}
+            }
+            return false;
+        }
+
+        resolvePathDecl :: (self: *SymbolTable, scopeId: u32, path: string, visiting: *List(DeclEntry)) -> ?DeclEntry {
+            firstDot : i64 = 0;
+            while firstDot < path.len and path[firstDot] != '.' { firstDot += 1; }
+            head := path[0..firstDot];
+            cur : DeclEntry = .{};
+            match self.lookupResWithVisiting(scopeId, head, visiting) {
+                case .found: |e| { cur = e; }
+                else: return null;
+            }
+            if resolved := self.resolveAliasTarget(cur, visiting) {
+                cur = resolved;
+            } else {
+                return null;
+            }
+            pos : i64 = if firstDot < path.len then firstDot + 1 else path.len;
+            isFirstMember := true;
+            curModId := self.scopes.items[scopeId as i64].modId;
+            while pos < path.len {
+                nextDot := pos;
+                while nextDot < path.len and path[nextDot] != '.' { nextDot += 1; }
+                seg := path[pos..nextDot];
+                if cur.kind == .scope_d and isFirstMember {
+                    visScopes := List(u32).withCapacity(4);
+                    self.collectVisibleScopes(scopeId, head, *visScopes);
+                    if visScopes.len > 1 {
+                        mres := self.lookupAcrossScopesResWithVisiting(visScopes.items, seg, visiting);
+                        visScopes.deinit();
+                        match mres {
+                            case .found: |nxt| { cur = nxt; }
+                            else: return null;
+                        }
+                        if resolved := self.resolveAliasTarget(cur, visiting) {
+                            cur = resolved;
+                        } else {
+                            return null;
+                        }
+                        isFirstMember = false;
+                        pos = if nextDot < path.len then nextDot + 1 else path.len;
+                        continue;
+                    }
+                    visScopes.deinit();
+                }
+                if cur.kind == .scope_d or cur.kind == .namespace_d {
+                    allowPriv := self.scopes.items[cur.targetScopeId as i64].modId == curModId;
+                    match self.lookupMemberResWithVisiting(cur.targetScopeId, seg, allowPriv, visiting) {
+                        case .found: |nxt| { cur = nxt; }
+                        else: return null;
+                    }
+                    if resolved := self.resolveAliasTarget(cur, visiting) {
+                        cur = resolved;
+                    } else {
+                        return null;
+                    }
+                } else {
+                    return null;
+                }
+                isFirstMember = false;
+                pos = if nextDot < path.len then nextDot + 1 else path.len;
+            }
+            return cur;
+        }
+
+        evalModConstDecl :: (self: *SymbolTable, fd: DeclEntry, visiting: *List(DeclEntry)) -> ModConstVal {
+            vi : i64 = 0;
+            while vi < visiting.len {
+                if visiting.items[vi].modId == fd.modId and visiting.items[vi].nodeId == fd.nodeId {
+                    return .unknown;
+                }
+                vi += 1;
+            }
+            tree := *self.graph.modules.items[fd.modId as i64].tree;
+            mark := visiting.len;
+            visiting.append(fd);
+            out := ModConstVal.unknown;
+            match tree.nodes.items[fd.nodeId as i64].data {
+                case .const_decl: |cdIdx| {
+                    cd := tree.constDecls.items[cdIdx as i64];
+                    out = self.evalModConst(fd.modId, fd.scopeId, cd.value, visiting);
+                    if ta := cd.type_annotation {
+                        match out {
+                            case .bare_tag: |vname| {
+                                if annPath := extractAliasPath(tree, ta) {
+                                    if ed := self.resolvePathDecl(fd.scopeId, annPath, visiting) {
+                                        if ed.kind == .enum_d and self.enumHasVariant(ed.modId, ed.nodeId, vname) {
+                                            out = .enum_tag(ModEnumTag{ modId = ed.modId, nodeId = ed.nodeId, variant = vname });
+                                        }
+                                    }
+                                }
+                            }
+                            else: {}
+                        }
+                    }
+                }
+                else: {}
+            }
+            while visiting.len > mark { _ = visiting.pop(); }
+            return out;
+        }
+
+        evalHostQualifiedTag :: (tree: *ast.Ast, nid: ast.NodeId, wantEnum: string) -> ?ModConstVal {
+            match tree.nodes.items[nid as i64].data {
+                case .enum_literal: |name| return .bare_tag(name);
+                case .field_access: |idx| {
+                    fa := tree.fieldAccesses.items[idx as i64];
+                    okQual := false;
+                    match tree.nodes.items[fa.object as i64].data {
+                        case .identifier: |idIdx| {
+                            okQual = slice.equal(tree.identifiers.items[idIdx as i64].name, wantEnum);
+                        }
+                        case .field_access: |iIdx| {
+                            ifa := tree.fieldAccesses.items[iIdx as i64];
+                            if slice.equal(ifa.field, wantEnum) {
+                                match tree.nodes.items[ifa.object as i64].data {
+                                    case .identifier: |rid| {
+                                        okQual = slice.equal(tree.identifiers.items[rid as i64].name, "target");
+                                    }
+                                    else: {}
+                                }
+                            }
+                        }
+                        else: {}
+                    }
+                    if okQual { return .bare_tag(fa.field); }
+                    return .err(concat("this expression names no variant of target.", wantEnum));
+                }
+                else: return null;
+            }
+        }
+
+        evalModConst :: (self: *SymbolTable, modId: u32, scopeId: u32, nid: ast.NodeId, visiting: *List(DeclEntry)) -> ModConstVal {
+            tree := *self.graph.modules.items[modId as i64].tree;
+            nd := tree.nodes.items[nid as i64].data;
+            match nd {
+                case .bool_literal: |b| return .bool_v(b);
+                case .int_literal: |idx| return .int_v(@reinterpret(i64, tree.intLiterals.items[idx as i64].value));
+                case .char_literal: |idx| return .int_v(tree.charLiterals.items[idx as i64].value);
+                case .string_literal: |idx| return .str_v(tree.stringLiterals.items[idx as i64].raw);
+                case .enum_literal: |name| return .bare_tag(name);
+                case .identifier: |idx| {
+                    nm := tree.identifiers.items[idx as i64].name;
+                    if d := self.resolvePathDecl(scopeId, nm, visiting) {
+                        if d.kind == .const_d {
+                            return self.evalModConstDecl(d, visiting);
+                        }
+                    }
+                    return .unknown;
+                }
+                case .field_access: |idx| {
+                    hv := imports.evalHostExpr(tree, nid, self.graph.target);
+                    match hv {
+                        case .err: |m| return .err(m);
+                        case .bool_v: |b| return .bool_v(b);
+                        case .int_v: |iv| return .int_v(iv);
+                        case .os_tag: |s| return .os_tag(s);
+                        case .arch_tag: |s| return .arch_tag(s);
+                        case .tag_v: |s| return .bare_tag(s);
+                        case .unknown: {}
+                    }
+                    fa := tree.fieldAccesses.items[idx as i64];
+                    if objPath := extractAliasPath(tree, fa.object) {
+                        if ed := self.resolvePathDecl(scopeId, objPath, visiting) {
+                            if ed.kind == .enum_d {
+                                if self.enumHasVariant(ed.modId, ed.nodeId, fa.field) {
+                                    return .enum_tag(ModEnumTag{ modId = ed.modId, nodeId = ed.nodeId, variant = fa.field });
+                                }
+                                return .err(concat("'", concat(fa.field, concat("' is not a variant of '", concat(ed.name, "'")))));
+                            }
+                        }
+                    }
+                    if fullPath := extractAliasPath(tree, nid) {
+                        if fd := self.resolvePathDecl(scopeId, fullPath, visiting) {
+                            if fd.kind == .const_d {
+                                return self.evalModConstDecl(fd, visiting);
+                            }
+                        }
+                    }
+                    return .unknown;
+                }
+                case .unary_op: |idx| {
+                    uo := tree.unaryOps.items[idx as i64];
+                    v := self.evalModConst(modId, scopeId, uo.operand, visiting);
+                    match v {
+                        case .err: |m| return .err(m);
+                        else: {}
+                    }
+                    if uo.op == .not_op {
+                        match v {
+                            case .bool_v: |b| return .bool_v(!b);
+                            else: return .unknown;
+                        }
+                    }
+                    if uo.op == .negate {
+                        match v {
+                            case .int_v: |iv| return .int_v(0 - iv);
+                            else: return .unknown;
+                        }
+                    }
+                    if uo.op == .bit_not {
+                        match v {
+                            case .int_v: |iv| return .int_v(~iv);
+                            else: return .unknown;
+                        }
+                    }
+                    return .unknown;
+                }
+                case .binary_op: |idx| {
+                    bo := tree.binaryOps.items[idx as i64];
+                    lv := self.evalModConst(modId, scopeId, bo.lhs, visiting);
+                    match lv {
+                        case .err: |m| return .err(m);
+                        else: {}
+                    }
+                    if bo.op == .eq or bo.op == .neq {
+                        match lv {
+                            case .os_tag: |ls| {
+                                if qt := SymbolTable.evalHostQualifiedTag(tree, bo.rhs, "OperatingSystem") {
+                                    match qt {
+                                        case .err: |m| return .err(m);
+                                        case .bare_tag: |rs| {
+                                            if !imports.isValidHostOs(rs) {
+                                                return .err(concat("'", concat(rs, "' is not a variant of 'OperatingSystem'")));
+                                            }
+                                            eq := slice.equal(ls, rs);
+                                            return .bool_v(if bo.op == .eq then eq else !eq);
+                                        }
+                                        else: {}
+                                    }
+                                }
+                            }
+                            case .arch_tag: |ls| {
+                                if qt := SymbolTable.evalHostQualifiedTag(tree, bo.rhs, "Architecture") {
+                                    match qt {
+                                        case .err: |m| return .err(m);
+                                        case .bare_tag: |rs| {
+                                            if !imports.isValidHostArch(rs) {
+                                                return .err(concat("'", concat(rs, "' is not a variant of 'Architecture'")));
+                                            }
+                                            eq := slice.equal(ls, rs);
+                                            return .bool_v(if bo.op == .eq then eq else !eq);
+                                        }
+                                        else: {}
+                                    }
+                                }
+                            }
+                            else: {}
+                        }
+                    }
+                    rv := self.evalModConst(modId, scopeId, bo.rhs, visiting);
+                    match rv {
+                        case .err: |m| return .err(m);
+                        else: {}
+                    }
+                    if bo.op == .and_op {
+                        match lv {
+                            case .bool_v: |lb| {
+                                if !lb { return .bool_v(false); }
+                                match rv {
+                                    case .bool_v: |rb| return .bool_v(rb);
+                                    else: return .unknown;
+                                }
+                            }
+                            else: return .unknown;
+                        }
+                    }
+                    if bo.op == .or_op {
+                        match lv {
+                            case .bool_v: |lb| {
+                                if lb { return .bool_v(true); }
+                                match rv {
+                                    case .bool_v: |rb| return .bool_v(rb);
+                                    else: return .unknown;
+                                }
+                            }
+                            else: return .unknown;
+                        }
+                    }
+                    if bo.op == .eq or bo.op == .neq {
+                        match rv {
+                            case .os_tag: |rs| {
+                                if qt := SymbolTable.evalHostQualifiedTag(tree, bo.lhs, "OperatingSystem") {
+                                    match qt {
+                                        case .err: |m| return .err(m);
+                                        case .bare_tag: |ls| {
+                                            if !imports.isValidHostOs(ls) {
+                                                return .err(concat("'", concat(ls, "' is not a variant of 'OperatingSystem'")));
+                                            }
+                                            eq := slice.equal(ls, rs);
+                                            return .bool_v(if bo.op == .eq then eq else !eq);
+                                        }
+                                        else: {}
+                                    }
+                                }
+                            }
+                            case .arch_tag: |rs| {
+                                if qt := SymbolTable.evalHostQualifiedTag(tree, bo.lhs, "Architecture") {
+                                    match qt {
+                                        case .err: |m| return .err(m);
+                                        case .bare_tag: |ls| {
+                                            if !imports.isValidHostArch(ls) {
+                                                return .err(concat("'", concat(ls, "' is not a variant of 'Architecture'")));
+                                            }
+                                            eq := slice.equal(ls, rs);
+                                            return .bool_v(if bo.op == .eq then eq else !eq);
+                                        }
+                                        else: {}
+                                    }
+                                }
+                            }
+                            else: {}
+                        }
+                        cmpRes := self.modConstEqual(lv, rv);
+                        match cmpRes {
+                            case .err: |m| return .err(m);
+                            case .bool_v: |eq| return .bool_v(if bo.op == .eq then eq else !eq);
+                            else: return .unknown;
+                        }
+                    }
+                    match lv {
+                        case .int_v: |li| {
+                            match rv {
+                                case .int_v: |ri| {
+                                    match bo.op {
+                                        case .add: return .int_v(li + ri);
+                                        case .sub: return .int_v(li - ri);
+                                        case .mul: return .int_v(li * ri);
+                                        case .div: { if ri == 0 { return .err("integer constant divides by zero"); } return .int_v(li / ri); }
+                                        case .mod: { if ri == 0 { return .err("integer constant divides by zero"); } return .int_v(li % ri); }
+                                        case .bit_and: return .int_v(li & ri);
+                                        case .bit_or: return .int_v(li | ri);
+                                        case .bit_xor: return .int_v(li ^ ri);
+                                        case .shl: return .int_v(li << (ri as u64));
+                                        case .shr: return .int_v(li >> (ri as u64));
+                                        case .lt: return .bool_v(li < ri);
+                                        case .lte: return .bool_v(li <= ri);
+                                        case .gt: return .bool_v(li > ri);
+                                        case .gte: return .bool_v(li >= ri);
+                                        else: return .unknown;
+                                    }
+                                }
+                                else: return .unknown;
+                            }
+                        }
+                        else: return .unknown;
+                    }
+                }
+                case .if_expr: |idx| {
+                    ie := tree.ifExprs.items[idx as i64];
+                    cv := self.evalModConst(modId, scopeId, ie.condition, visiting);
+                    match cv {
+                        case .err: |m| return .err(m);
+                        case .bool_v: |b| {
+                            if b { return self.evalModConst(modId, scopeId, ie.then_branch, visiting); }
+                            if eb := ie.else_branch { return self.evalModConst(modId, scopeId, eb, visiting); }
+                            return .unknown;
+                        }
+                        else: return .unknown;
+                    }
+                }
+                else: return .unknown;
+            }
+        }
+
+        modConstEqual :: (self: *SymbolTable, lv: ModConstVal, rv: ModConstVal) -> ModConstVal {
+            match lv {
+                case .bool_v: |lb| {
+                    match rv {
+                        case .bool_v: |rb| return .bool_v(lb == rb);
+                        else: return .unknown;
+                    }
+                }
+                case .int_v: |li| {
+                    match rv {
+                        case .int_v: |ri| return .bool_v(li == ri);
+                        else: return .unknown;
+                    }
+                }
+                case .str_v: |ls| {
+                    match rv {
+                        case .str_v: |rs| return .bool_v(slice.equal(ls, rs));
+                        else: return .unknown;
+                    }
+                }
+                case .bare_tag: |ls| {
+                    match rv {
+                        case .bare_tag: |rs| return .bool_v(slice.equal(ls, rs));
+                        case .enum_tag: |re| {
+                            if !self.enumHasVariant(re.modId, re.nodeId, ls) {
+                                return .err(concat("'", concat(ls, "' is not a variant of this enum")));
+                            }
+                            return .bool_v(slice.equal(ls, re.variant));
+                        }
+                        else: return .unknown;
+                    }
+                }
+                case .enum_tag: |le| {
+                    match rv {
+                        case .enum_tag: |re| {
+                            if le.modId == re.modId and le.nodeId == re.nodeId {
+                                return .bool_v(slice.equal(le.variant, re.variant));
+                            }
+                            return .unknown;
+                        }
+                        case .bare_tag: |rs| {
+                            if !self.enumHasVariant(le.modId, le.nodeId, rs) {
+                                return .err(concat("'", concat(rs, "' is not a variant of this enum")));
+                            }
+                            return .bool_v(slice.equal(le.variant, rs));
+                        }
+                        else: return .unknown;
+                    }
+                }
+                case .os_tag: |ls| {
+                    match rv {
+                        case .os_tag: |rs| return .bool_v(slice.equal(ls, rs));
+                        case .bare_tag: |rs| {
+                            if !imports.isValidHostOs(rs) { return .err(concat("'", concat(rs, "' is not a variant of 'OperatingSystem'"))); }
+                            return .bool_v(slice.equal(ls, rs));
+                        }
+                        else: return .unknown;
+                    }
+                }
+                case .arch_tag: |ls| {
+                    match rv {
+                        case .arch_tag: |rs| return .bool_v(slice.equal(ls, rs));
+                        case .bare_tag: |rs| {
+                            if !imports.isValidHostArch(rs) { return .err(concat("'", concat(rs, "' is not a variant of 'Architecture'"))); }
+                            return .bool_v(slice.equal(ls, rs));
+                        }
+                        else: return .unknown;
+                    }
+                }
+                else: return .unknown;
+            }
+        }
+
+        resolvePendingExpansions :: (self: *SymbolTable) {
+            while self.pendingExpansions.len > 0 and self.errMsg == null {
+                work := self.pendingExpansions;
+                self.pendingExpansions = .{};
+                still := List(PendingExpansion).withCapacity(work.len);
+                madeProgress := false;
+
+                wi : i64 = 0;
+                while wi < work.len and self.errMsg == null {
+                    pe := work.items[wi];
+                    tree := *self.graph.modules.items[pe.modId as i64].tree;
+                    visiting : List(DeclEntry) = .{};
+                    if !pe.isMatch {
+                        match tree.nodes.items[pe.nodeId as i64].data {
+                            case .if_expr: |idx| {
+                                ie := tree.ifExprs.items[idx as i64];
+                                cv := self.evalModConst(pe.modId, pe.scopeId, ie.condition, *visiting);
+                                match cv {
+                                    case .err: |m| {
+                                        self.setErrAt(pe.modId, ie.condition, m);
+                                    }
+                                    case .bool_v: |b| {
+                                        madeProgress = true;
+                                        if b {
+                                            self.collectNode(pe.modId, pe.scopeId, ie.then_branch);
+                                        } else if eb := ie.else_branch {
+                                            self.collectNode(pe.modId, pe.scopeId, eb);
+                                        }
+                                    }
+                                    else: {
+                                        still.append(pe);
+                                    }
+                                }
+                            }
+                            else: {}
+                        }
+                    } else {
+                        match tree.nodes.items[pe.nodeId as i64].data {
+                            case .match_expr: |idx| {
+                                me := tree.matchExprs.items[idx as i64];
+                                subj := self.evalModConst(pe.modId, pe.scopeId, me.subject, *visiting);
+                                resolved := true;
+                                match subj {
+                                    case .err: |m| {
+                                        self.setErrAt(pe.modId, me.subject, m);
+                                        resolved = false;
+                                    }
+                                    case .unknown: {
+                                        still.append(pe);
+                                        resolved = false;
+                                    }
+                                    else: {}
+                                }
+                                if resolved {
+                                    chosen : ?ast.NodeId = null;
+                                    elseBody : ?ast.NodeId = null;
+                                    patBlocked := false;
+                                    ai : u32 = 0;
+                                    while ai < me.arms.len and self.errMsg == null and !patBlocked {
+                                        arm := tree.matchArms.items[(me.arms.start + ai) as i64];
+                                        if pat := arm.pattern {
+                                            pv := self.evalModConst(pe.modId, pe.scopeId, pat, *visiting);
+                                            match pv {
+                                                case .err: |m| { self.setErrAt(pe.modId, pat, m); }
+                                                case .unknown: { patBlocked = true; }
+                                                else: {
+                                                    eqRes := self.modConstEqual(subj, pv);
+                                                    match eqRes {
+                                                        case .err: |m| { self.setErrAt(pe.modId, pat, m); }
+                                                        case .bool_v: |hit| {
+                                                            if hit and chosen == null { chosen = arm.body; }
+                                                        }
+                                                        else: { patBlocked = true; }
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            elseBody = arm.body;
+                                        }
+                                        ai += 1;
+                                    }
+                                    if self.errMsg == null {
+                                        if patBlocked {
+                                            still.append(pe);
+                                        } else {
+                                            madeProgress = true;
+                                            if b := chosen {
+                                                self.collectNode(pe.modId, pe.scopeId, b);
+                                            } else if eb := elseBody {
+                                                self.collectNode(pe.modId, pe.scopeId, eb);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            else: {}
+                        }
+                    }
+                    visiting.deinit();
+                    wi += 1;
+                }
+                work.deinit();
+
+                ni : i64 = 0;
+                while ni < self.pendingExpansions.len {
+                    still.append(self.pendingExpansions.items[ni]);
+                    ni += 1;
+                }
+                self.pendingExpansions.deinit();
+                self.pendingExpansions = still;
+
+                if !madeProgress {
+                    si : i64 = 0;
+                    while si < self.pendingExpansions.len and self.errMsg == null {
+                        pe := self.pendingExpansions.items[si];
+                        if !self.graph.isStdlibModule(pe.modId) {
+                            tree := *self.graph.modules.items[pe.modId as i64].tree;
+                            if !pe.isMatch {
+                                match tree.nodes.items[pe.nodeId as i64].data {
+                                    case .if_expr: |idx| {
+                                        ie := tree.ifExprs.items[idx as i64];
+                                        self.setErrAt(pe.modId, ie.condition, "cannot evaluate module-scope inline if condition");
+                                    }
+                                    else: {}
+                                }
+                            } else {
+                                match tree.nodes.items[pe.nodeId as i64].data {
+                                    case .match_expr: |idx| {
+                                        me := tree.matchExprs.items[idx as i64];
+                                        self.setErrAt(pe.modId, me.subject, "cannot evaluate module-scope inline match subject");
+                                    }
+                                    else: {}
+                                }
+                            }
+                        }
+                        si += 1;
+                    }
+                    break;
+                }
+            }
         }
     }
 

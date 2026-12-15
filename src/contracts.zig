@@ -798,6 +798,109 @@ test "compiler/cpu_features.sx declares the entries of src/cpu_features.zig, in 
     try std.testing.expectEqual(cpu_features.features.len, i);
 }
 
+test "compiler/cpu_features.sx baseline tables match LLVM TargetConfig baselines" {
+    const cpu_features = @import("cpu_features.zig");
+    const target = @import("target.zig");
+    const corpus_paths = @import("corpus_paths");
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try std.fs.path.join(a, &.{ corpus_paths.build_root, "compiler/cpu_features.sx" });
+    const src = try std.Io.Dir.readFileAlloc(.cwd(), io, path, a, .limited(1 << 20));
+
+    const Profile = struct {
+        table_name: []const u8,
+        arch: cpu_features.Arch,
+        triples: []const [:0]const u8,
+    };
+    const profiles = [_]Profile{
+        .{
+            .table_name = "BASELINE_X86_64",
+            .arch = .x86,
+            .triples = &.{
+                "x86_64-unknown-linux-gnu",
+                "x86_64-apple-darwin",
+                "x86_64-pc-windows-msvc",
+                "x86_64-unknown-none-elf",
+                "x86_64-unknown-uefi",
+            },
+        },
+        .{
+            .table_name = "BASELINE_AARCH64",
+            .arch = .aarch64,
+            .triples = &.{
+                "aarch64-unknown-linux-gnu",
+                "aarch64-apple-ios",
+                "aarch64-apple-ios-simulator",
+                "aarch64-linux-android21",
+                "aarch64-unknown-none-elf",
+            },
+        },
+        .{
+            .table_name = "BASELINE_AARCH64_MACOS",
+            .arch = .aarch64,
+            .triples = &.{"arm64-apple-darwin"},
+        },
+        .{
+            .table_name = "BASELINE_WASM",
+            .arch = .wasm,
+            .triples = &.{
+                "wasm32-unknown-unknown",
+                "wasm32-unknown-emscripten",
+                "wasm64-unknown-unknown",
+            },
+        },
+    };
+
+    for (profiles) |prof| {
+        const prefix = try std.fmt.allocPrint(a, "\n    {s} : [", .{prof.table_name});
+        const start = (std.mem.indexOf(u8, src, prefix) orelse return error.BaselineTableMissing) + prefix.len;
+        const len_end = std.mem.indexOfScalarPos(u8, src, start, ']') orelse return error.BaselineTableMalformed;
+        const declared_len = try std.fmt.parseInt(usize, src[start..len_end], 10);
+        const body_tag = "]u16 : .[";
+        try std.testing.expect(std.mem.startsWith(u8, src[len_end..], body_tag));
+        const body_start = len_end + body_tag.len;
+        const body_end = std.mem.indexOfPos(u8, src, body_start, "];") orelse return error.BaselineTableUnterminated;
+
+        var got: std.ArrayList(u16) = .empty;
+        var it = std.mem.splitScalar(u8, std.mem.trim(u8, src[body_start..body_end], " "), ',');
+        while (it.next()) |tok| {
+            const trimmed = std.mem.trim(u8, tok, " ");
+            if (trimmed.len == 0) continue;
+            try got.append(a, try std.fmt.parseInt(u16, trimmed, 10));
+        }
+        try std.testing.expectEqual(declared_len, got.items.len);
+
+        var arch_count: usize = 0;
+        for (cpu_features.features) |f| {
+            if (f.arch == prof.arch) arch_count += 1;
+        }
+        const names = try a.alloc([*:0]const u8, arch_count);
+        const indices = try a.alloc(u16, arch_count);
+        const enabled = try a.alloc(?bool, arch_count);
+        var ai: usize = 0;
+        for (cpu_features.features, 0..) |f, idx| {
+            if (f.arch != prof.arch) continue;
+            names[ai] = f.llvm_name.ptr;
+            indices[ai] = @intCast(idx);
+            ai += 1;
+        }
+
+        for (prof.triples) |triple| {
+            const tc = target.TargetConfig{ .triple = triple.ptr };
+            tc.baselineHasFeatures(names, enabled);
+            var want: std.ArrayList(u16) = .empty;
+            for (enabled, 0..) |on, ei| {
+                if (on orelse false) try want.append(a, indices[ei]);
+            }
+            try std.testing.expectEqualSlices(u16, want.items, got.items);
+        }
+    }
+}
+
 /// The `name: type` lines of the top-level `name :: struct { … }` in `src`.
 fn structFields(a: std.mem.Allocator, src: []const u8, name: []const u8, out: *std.ArrayList([]const u8)) !void {
     const head = try std.fmt.allocPrint(a, "\n{s} :: struct {{\n", .{name});
