@@ -251,15 +251,20 @@ const lower_stack_size: usize = if (@sizeOf(usize) >= 8) 256 * 1024 * 1024 else 
 /// Pass 1: Scan all declarations (register ASTs, types, extern stubs).
 /// Pass 2: Lower only `main` (everything else is lowered lazily on demand).
 pub fn lowerRoot(self: *Lowering, root: *Node) void {
-    if (!builtin.single_threaded) {
+    if (builtin.single_threaded) {
+        lowerRootInner(self, root);
+    } else {
         const handoff = heap.ownsThread();
-        if (std.Thread.spawn(.{ .stack_size = lower_stack_size }, lowerRootOnThread, .{ self, root, handoff })) |thread| {
-            thread.join();
-            if (handoff) heap.adoptThread();
-            return;
-        } else |_| {}
+        const thread = std.Thread.spawn(.{ .stack_size = lower_stack_size }, lowerRootOnThread, .{ self, root, handoff }) catch |err| {
+            if (self.diagnostics) |d| {
+                d.addFmt(.err, null, "cannot start the lowering thread: {s}", .{@errorName(err)});
+                return;
+            }
+            std.debug.panic("cannot start the lowering thread: {s}", .{@errorName(err)});
+        };
+        thread.join();
+        if (handoff) heap.adoptThread();
     }
-    lowerRootInner(self, root);
 }
 
 fn lowerRootOnThread(self: *Lowering, root: *Node, handoff: bool) void {
