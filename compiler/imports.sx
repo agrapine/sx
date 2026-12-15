@@ -1,5 +1,7 @@
 // Self-hosted import path resolver and cycle-safe AST module graph loader.
 
+@import "compiler/cimport.sx";
+
 imports :: scope {
     @import "modules/std.sx";
     @import "modules/std/slice.sx";
@@ -16,6 +18,7 @@ imports :: scope {
         pointerSize: u8 = 8;
         isSimulator: bool = false;
         isTest: bool = false;
+        triple: string = "";
     }
 
     targetFromLlvm :: (tgt: *llvm_target.TargetInfo) -> TargetInfo {
@@ -24,76 +27,20 @@ imports :: scope {
             arch = tgt.arch,
             pointerSize = tgt.pointerSize,
             isSimulator = tgt.isSimulator,
+            triple = tgt.triple,
         };
     }
 
     dirName :: (path: string) -> string {
-        lastSep : ?i64 = null;
-        i : i64 = 0;
-        while i < path.len {
-            if path[i] == '/' { lastSep = i; }
-            i += 1;
-        }
-        if sep := lastSep {
-            if sep == 0 { return "/"; }
-            return path[0..sep];
-        }
-        return ".";
+        return cimport.dirName(path);
     }
 
     joinPath :: (a: string, b: string) -> string {
-        if b.len > 0 and b[0] == '/' {
-            return mem.clone(context.allocator, b);
-        }
-        if a.len == 0 or slice.equal(a, ".") {
-            return mem.clone(context.allocator, b);
-        }
-        buf := List(u8).withCapacity(a.len + 1 + b.len);
-        ir_types.appendStr(*buf, a);
-        if a[a.len - 1] != '/' {
-            buf.append('/');
-        }
-        ir_types.appendStr(*buf, b);
-        return buf.items;
+        return cimport.joinPath(a, b);
     }
 
     lexicalNormalize :: (path: string) -> string {
-        isAbs := path.len > 0 and path[0] == '/';
-        segs := List(string).withCapacity(16);
-        defer segs.deinit();
-
-        i : i64 = 0;
-        while i < path.len {
-            while i < path.len and path[i] == '/' { i += 1; }
-            start := i;
-            while i < path.len and path[i] != '/' { i += 1; }
-            if i == start { continue; }
-            seg := path[start..i];
-            if slice.equal(seg, ".") { continue; }
-            if slice.equal(seg, "..") {
-                if segs.len > 0 and !slice.equal(segs.items[segs.len - 1], "..") {
-                    _ = segs.pop();
-                } else if !isAbs {
-                    segs.append(seg);
-                }
-                continue;
-            }
-            segs.append(seg);
-        }
-
-        if segs.len == 0 {
-            return mem.clone(context.allocator, if isAbs then "/" else ".");
-        }
-
-        buf := List(u8).withCapacity(path.len + 2);
-        if isAbs { buf.append('/'); }
-        si : i64 = 0;
-        while si < segs.len {
-            if si > 0 { buf.append('/'); }
-            ir_types.appendStr(*buf, segs.items[si]);
-            si += 1;
-        }
-        return buf.items;
+        return cimport.lexicalNormalize(path);
     }
 
     HostVal :: enum {
@@ -452,50 +399,16 @@ imports :: scope {
         root: ast.NodeId = 0;
         // Parallel to `tree.importDecls`: target module id for each active import decl.
         importTargets: List(?u32) = .{};
+        // Parallel to `tree.cImportDecls`: index into `ProgramGraph.cImportUnits`.
+        cImportUnits: List(?u32) = .{};
     }
 
     fileExists :: (path: string) -> bool {
-        z := mem.cloneZ(context.allocator, path);
-        defer mem.free(context.allocator, z);
-        fd := c.open(z, 0, 0);
-        if fd >= 0 {
-            _ = c.close(fd);
-            return true;
-        }
-        return false;
+        return cimport.fileExists(path);
     }
 
     readEnv :: (name: string) -> ?string {
-        inline if @host.os == .linux {
-            fd := c.open("/proc/self/environ", 0, 0);
-            if fd < 0 { return null; }
-            defer { _ = c.close(fd); }
-            blob := List(u8).withCapacity(4096);
-            defer blob.deinit();
-            chunk : [4096]u8 = ---;
-            while true {
-                n := c.read(fd, *chunk[0], 4096);
-                if n <= 0 { break; }
-                ci : i64 = 0;
-                while ci < (n as i64) {
-                    blob.append(chunk[ci]);
-                    ci += 1;
-                }
-            }
-            pos : i64 = 0;
-            while pos < blob.len {
-                end := pos;
-                while end < blob.len and blob.items[end] != 0 { end += 1; }
-                entry := blob.items[pos..end];
-                if entry.len > name.len and entry[name.len] == '=' and slice.equal(entry[0..name.len], name) {
-                    return mem.clone(context.allocator, entry[name.len + 1 .. entry.len]);
-                }
-                pos = end + 1;
-            }
-            return null;
-        } else {
-            return process.env(name);
-        }
+        return cimport.readEnv(name);
     }
 
     ProgramGraph :: struct {
@@ -503,12 +416,111 @@ imports :: scope {
         stdlibPaths: List(string) = .{};
         modules: List(ParsedModule) = .{};
         pathToId: ir_types.StrMap = .{};
+        cImportUnits: List(cimport.CImportUnit) = .{};
+        tmpSeq: i64 = 0;
         errMsg: ?string = null;
 
         setErr :: (self: *ProgramGraph, msg: string) {
             if self.errMsg == null {
                 self.errMsg = msg;
             }
+        }
+
+        hasCImportSources :: (self: *ProgramGraph) -> bool {
+            i : i64 = 0;
+            while i < self.cImportUnits.len {
+                if self.cImportUnits.items[i].sources.len > 0 { return true; }
+                i += 1;
+            }
+            return false;
+        }
+
+        ensureCImportUnit :: (self: *ProgramGraph, modId: u32, nid: ast.NodeId, cImportIdx: u32, isSpread: bool) -> ?u32 {
+            if existing := self.modules.items[modId as i64].cImportUnits.items[cImportIdx as i64] {
+                return existing;
+            }
+            mod : *ParsedModule = *self.modules.items[modId as i64];
+            ci := mod.tree.cImportDecls.items[cImportIdx as i64];
+            sp := mod.tree.nodes.items[nid as i64].span;
+            baseDir := dirName(mod.path);
+
+            includes := List(string).withCapacity(ci.includes.len as i64);
+            ii : u32 = 0;
+            while ii < ci.includes.len {
+                raw := mod.tree.strings.items[(ci.includes.start + ii) as i64];
+                resolved := self.resolvePath(baseDir, raw) ?? mem.clone(context.allocator, raw);
+                includes.append(resolved);
+                ii += 1;
+            }
+
+            sources := List(string).withCapacity(ci.sources.len as i64);
+            si : u32 = 0;
+            while si < ci.sources.len {
+                raw := mod.tree.strings.items[(ci.sources.start + si) as i64];
+                resolved := self.resolvePath(baseDir, raw) ?? mem.clone(context.allocator, raw);
+                sources.append(resolved);
+                si += 1;
+            }
+
+            defines := List(string).withCapacity(ci.defines.len as i64);
+            di : u32 = 0;
+            while di < ci.defines.len {
+                defines.append(mod.tree.strings.items[(ci.defines.start + di) as i64]);
+                di += 1;
+            }
+
+            flags := List(string).withCapacity(ci.flags.len as i64);
+            fi : u32 = 0;
+            while fi < ci.flags.len {
+                flags.append(mod.tree.strings.items[(ci.flags.start + fi) as i64]);
+                fi += 1;
+            }
+
+            hres := cimport.processHeaders(
+                *mod.tree,
+                sp,
+                includes.items,
+                defines.items,
+                flags.items,
+                self.target.triple,
+                *self.tmpSeq,
+            );
+            fnDecls : List(ast.NodeId) = .{};
+            match hres {
+                case .ok: |fns| { fnDecls = fns; }
+                case .err: |msg| {
+                    buf := List(u8).withCapacity(mod.path.len + msg.len + 32);
+                    ir_types.appendStr(*buf, mod.path);
+                    buf.append(':');
+                    ir_types.appendU32(*buf, sp.line);
+                    buf.append(':');
+                    ir_types.appendU32(*buf, sp.col);
+                    ir_types.appendStr(*buf, ": error: ");
+                    ir_types.appendStr(*buf, msg);
+                    self.setErr(buf.items);
+                    includes.deinit();
+                    sources.deinit();
+                    defines.deinit();
+                    flags.deinit();
+                    return null;
+                }
+            }
+
+            unitIdx := self.cImportUnits.len as u32;
+            self.cImportUnits.append(cimport.CImportUnit{
+                modId = modId,
+                cImportIdx = cImportIdx,
+                nodeId = nid,
+                name = ci.name,
+                isSpread = isSpread,
+                includes = includes,
+                sources = sources,
+                defines = defines,
+                flags = flags,
+                fnDecls = fnDecls,
+            });
+            self.modules.items[modId as i64].cImportUnits.items[cImportIdx as i64] = unitIdx;
+            return unitIdx;
         }
 
         isStdlibModule :: (self: *ProgramGraph, modId: u32) -> bool {
@@ -568,7 +580,15 @@ imports :: scope {
                     self.scanDeclList(modId, r);
                 }
                 case .spread_decl: |inner| {
-                    self.scanNode(modId, inner);
+                    inNd := self.modules.items[modId as i64].tree.nodes.items[inner as i64].data;
+                    match inNd {
+                        case .c_import_decl: |idx| {
+                            _ = self.ensureCImportUnit(modId, inner, idx, true);
+                        }
+                        else: {
+                            self.scanNode(modId, inner);
+                        }
+                    }
                 }
                 case .import_decl: |idx| {
                     spelling := self.modules.items[modId as i64].tree.importDecls.items[idx as i64].path;
@@ -641,10 +661,8 @@ imports :: scope {
                         }
                     }
                 }
-                case .c_import_decl: |_| {
-                    if !self.isStdlibModule(modId) {
-                        self.setErr(concat(self.modules.items[modId as i64].path, ": error: @import c is not supported"));
-                    }
+                case .c_import_decl: |idx| {
+                    _ = self.ensureCImportUnit(modId, nid, idx, false);
                 }
                 case .error_directive: |msg| {
                     self.setErr(concat(self.modules.items[modId as i64].path, concat(": error: ", msg)));
@@ -700,6 +718,13 @@ imports :: scope {
                 targets.append(null);
                 ti += 1;
             }
+            ciCount := parsedTree.cImportDecls.len;
+            ciUnits := List(?u32).withCapacity(ciCount);
+            ci : i64 = 0;
+            while ci < ciCount {
+                ciUnits.append(null);
+                ci += 1;
+            }
 
             self.modules.append(ParsedModule{
                 id = modId,
@@ -708,6 +733,7 @@ imports :: scope {
                 tree = parsedTree,
                 root = parsedRoot,
                 importTargets = targets,
+                cImportUnits = ciUnits,
             });
             self.pathToId.put(canonicalPath, modId);
 
