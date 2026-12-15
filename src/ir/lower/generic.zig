@@ -65,7 +65,7 @@ pub const Specialization = struct {
     bindings: *const std.StringHashMap(TypeId),
     recursive_depth: usize,
 
-    const limit = 64;
+    const limit = 1024;
 
     pub fn enter(self: *Lowering, fd: *const ast.FnDecl, declaration: imports.DeclId, bindings: *const std.StringHashMap(TypeId)) bool {
         var depth: usize = 0;

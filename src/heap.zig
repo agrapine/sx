@@ -68,6 +68,11 @@ pub fn adoptThread() void {
     owner = std.Thread.getCurrentId();
 }
 
+pub fn ownsThread() bool {
+    if (!checked) return false;
+    return owner != null and owner.? == std.Thread.getCurrentId();
+}
+
 fn enter() void {
     if (!checked) return;
     const thread = std.Thread.getCurrentId();

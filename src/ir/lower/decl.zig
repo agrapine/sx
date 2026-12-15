@@ -1,4 +1,6 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const heap = @import("../../heap.zig");
 const lower_cpu = @import("cpu.zig");
 const Allocator = std.mem.Allocator;
 const ast = @import("../../ast.zig");
@@ -243,10 +245,29 @@ fn isBuildRoot(self: *const Lowering, name: []const u8) bool {
     return self.drives_build and std.mem.eql(u8, name, default_build_pipeline);
 }
 
+const lower_stack_size: usize = if (@sizeOf(usize) >= 8) 256 * 1024 * 1024 else 64 * 1024 * 1024;
+
 /// Lower all top-level declarations from a root node.
 /// Pass 1: Scan all declarations (register ASTs, types, extern stubs).
 /// Pass 2: Lower only `main` (everything else is lowered lazily on demand).
 pub fn lowerRoot(self: *Lowering, root: *Node) void {
+    if (!builtin.single_threaded) {
+        const handoff = heap.ownsThread();
+        if (std.Thread.spawn(.{ .stack_size = lower_stack_size }, lowerRootOnThread, .{ self, root, handoff })) |thread| {
+            thread.join();
+            if (handoff) heap.adoptThread();
+            return;
+        } else |_| {}
+    }
+    lowerRootInner(self, root);
+}
+
+fn lowerRootOnThread(self: *Lowering, root: *Node, handoff: bool) void {
+    if (handoff) heap.adoptThread();
+    lowerRootInner(self, root);
+}
+
+fn lowerRootInner(self: *Lowering, root: *Node) void {
     const source_decls = switch (root.data) {
         .root => |r| r.decls,
         else => return,

@@ -2901,7 +2901,7 @@ sum :: (a: $T, b: T) -> T {
 - Each distinct set of concrete types produces a **separate specialized
   function** (monomorphization). A recursive call can reuse an existing
   specialization, even while the compiler checks its body.
-  The compiler permits up to 64 nested recursive specializations per
+  The compiler permits up to 1024 nested recursive specializations per
   declaration: each new specialization counts toward its declaration's
   depth on the active chain. Unrelated nested recursions do not share a
   limit, while unbounded direct or mutual recursion reaches it as each
