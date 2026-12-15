@@ -363,6 +363,13 @@ check_reject "unknown_gen_field"   "examples/types/0171-types-undeclared-type-in
 check_reject "enum_variant_assign" "examples/types/0185-types-payload-enum-member-assign-rejected.sx" "cannot assign directly to enum variant payload"
 check_reject "char_out_of_range"   "examples/types/0220-types-char-out-of-range.sx"                  "char literal does not fit"
 check_reject "unhandled_failable"  "examples/types/2764-types-checked-cast-unhandled-error.sx"       "unhandled failable"
+check_reject "variadic_non_slice"  "examples/diagnostics/named-variadic-refuses-a-non-slice-type.sx" "variadic parameter requires a slice type"
+check_reject "struct_const_cycle"  "examples/diagnostics/struct-constant-defined-by-itself-is-refused.sx" "constant cycle"
+check_reject "mod_const_cycle"     "examples/diagnostics/2747-diagnostics-module-constant-value-cycle.sx" "constant cycle"
+check_reject "receiver_alias_cycle" "examples/diagnostics/alias-cycle-through-a-method-receiver-is-refused.sx" "alias cycle"
+check_reject "mod_struct_cycle"    "examples/diagnostics/module-and-struct-constant-cycle-is-refused.sx" "error:"
+check_reject "dup_top_decl"        "examples/modules/2788-modules-scope-duplicate.sx"                "duplicate top-level declaration"
+check_reject "ambig_member"        "examples/modules/2787-modules-scope-member-ambiguity.sx"         "ambiguous"
 
 EXTRA_DIR="$WORK/extra"
 mkdir -p "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle"
@@ -379,6 +386,21 @@ cases = [
     "examples/basic/2065-basic-whitespace-is-syntax.sx",
     "examples/basic/an-inferred-return-reads-a-return-inside-an-expression.sx",
     "examples/types/type-defaults-to-void.sx",
+    "examples/protocols/2922-protocols-interface-call-passes-a-small-aggregate.sx",
+    "examples/protocols/2128-protocols-void-param-pointer-sources.sx",
+    "examples/protocols/0824-protocols-same-name-method-wrapped-own-wins.sx",
+    "examples/generics/2837-generics-optional-parameter-binds-payload.sx",
+    "examples/generics/declarations-nested-in-a-generic-read-its-parameter.sx",
+    "examples/generics/called-function-reads-its-file-over-generic-caller-parameter.sx",
+    "examples/comptime/inline-for-over-types-declares-a-body-local-function-for-each-type.sx",
+    "examples/closures/0306-closures-closure-env-routes-through-context-allocator.sx",
+    "examples/closures/0325-closures-pipe-literal.sx",
+    "examples/optionals/2259-optionals-terminated-slice-field-layout.sx",
+    "examples/packs/a-slice-variadic-converts-each-argument-to-its-element.sx",
+    "examples/errors/1029-errors-failable-default-chain-propagate.sx",
+    "examples/errors/1026-errors-failable-main.sx",
+    "examples/errors/1033-errors-caller-site.sx",
+    "examples/modules/2088-modules-namespaced-site-names-its-module.sx",
 ]
 
 oracle_results = {}
@@ -437,5 +459,160 @@ for base in names:
         print(f"FAIL [extra/{arch}] {base}: boot_rc={got_rc} oracle_rc={exp_rc} boot_out={got_out!r} oracle_out={exp_out!r}", file=sys.stderr)
         sys.exit(1)
 
-print(f"selfhost_core_parity [{arch}]: extra parity ({len(names)}/{len(names)}) and rejection (5/5) OK")
+print(f"selfhost_core_parity [{arch}]: extra parity ({len(names)}/{len(names)}) and rejection (12/12) OK")
+PY
+
+CORPUS_DIR="$WORK/corpus"
+mkdir -p "$CORPUS_DIR/elf" "$CORPUS_DIR/oracle"
+python3 - "$SX_BIN" "$WORK/sx-boot" "$ARCH" "$CORPUS_DIR/elf" "$CORPUS_DIR/oracle" "$VM" <<'PY'
+import base64, concurrent.futures, glob, io, json, os, platform, re, subprocess, sys, tarfile
+
+sx_bin, sx_boot, arch, elf_dir, oracle_dir, vm = sys.argv[1:7]
+sfx = "." + arch
+host_os = platform.system().lower()
+
+items = []
+for d in sorted(os.listdir("examples")):
+    dp = os.path.join("examples", d)
+    if not os.path.isdir(dp):
+        continue
+    exp_dir = os.path.join(dp, "expected")
+    if not os.path.isdir(exp_dir):
+        continue
+    for src in sorted(glob.glob(os.path.join(dp, "*.sx"))):
+        base = os.path.splitext(os.path.basename(src))[0]
+        if (
+            os.path.exists(os.path.join(exp_dir, base + ".exit"))
+            or os.path.exists(os.path.join(exp_dir, base + ".stdout"))
+            or os.path.exists(os.path.join(exp_dir, base + ".stderr"))
+        ):
+            items.append((d, base, src, exp_dir))
+
+def compile_one(item):
+    d, base, src, exp_dir = item
+    bmeta = {}
+    build_json = os.path.join(exp_dir, base + ".build")
+    if os.path.exists(build_json):
+        try:
+            bmeta = json.load(open(build_json))
+        except Exception:
+            pass
+    key = f"{d}__{base}"
+    elf = os.path.join(elf_dir, f"{key}{sfx}")
+    r = subprocess.run([sx_boot, "build-native", "--arch", arch, src, "-o", elf], capture_output=True, text=True, timeout=25)
+    if r.returncode < 0 or r.returncode >= 128 or "unexpected type kind" in r.stderr or "panic:" in r.stderr.lower():
+        return ("crash", d, base, r.returncode, r.stderr.strip()[:200])
+    if r.returncode != 0:
+        return ("reject", d, base, r.returncode, "")
+    tgt = bmeta.get("target")
+    if tgt and "linux" not in str(tgt):
+        return ("skip_target", d, base, 0, "")
+    if bmeta.get("compile_only"):
+        return ("skip_target", d, base, 0, "")
+    ef = os.path.join(exp_dir, base + ".exit")
+    sf = os.path.join(exp_dir, base + ".stderr")
+    of = os.path.join(exp_dir, base + ".stdout")
+    exp_rc = int(open(ef).read().strip()) if (os.path.exists(ef) and open(ef).read().strip()) else 0
+    if exp_rc != 0 or os.path.exists(sf):
+        oracle_bin = os.path.join(oracle_dir, key)
+        rp = subprocess.run([sx_bin, "build", src, "-o", oracle_bin], capture_output=True, text=True, timeout=30)
+        if rp.returncode != 0:
+            err = (rp.stderr.strip() or rp.stdout.strip()).splitlines()[0] if (rp.stderr.strip() or rp.stdout.strip()) else ""
+            return ("invalid_accept", d, base, rp.returncode, err[:160])
+    return ("accept", d, base, exp_rc, open(of).read() if os.path.exists(of) else "")
+
+crashes = []
+invalid_accepts = []
+accepted = []
+rejected_count = 0
+skipped_target = 0
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+    for res in ex.map(compile_one, items):
+        kind = res[0]
+        if kind == "crash":
+            crashes.append(res)
+        elif kind == "invalid_accept":
+            invalid_accepts.append(res)
+        elif kind == "reject":
+            rejected_count += 1
+        elif kind == "skip_target":
+            skipped_target += 1
+        elif kind == "accept":
+            accepted.append(res)
+
+if crashes:
+    for _, d, base, rc, msg in crashes[:20]:
+        print(f"FAIL [corpus crash] {d}/{base}: rc={rc} {msg}", file=sys.stderr)
+    sys.exit(1)
+
+if invalid_accepts:
+    for _, d, base, rc, msg in invalid_accepts[:20]:
+        print(f"FAIL [corpus invalid accept] {d}/{base}: prod_rc={rc} {msg}", file=sys.stderr)
+    sys.exit(1)
+
+runner_py = """
+import base64, io, json, os, subprocess, sys, tarfile, tempfile
+sfx = "." + sys.argv[1]
+data = sys.stdin.buffer.read()
+with tempfile.TemporaryDirectory() as td:
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+        tf.extractall(td)
+    res = {}
+    for name in sorted(os.listdir(td)):
+        if not name.endswith(sfx):
+            continue
+        p = os.path.join(td, name)
+        os.chmod(p, 0o755)
+        key = name[:-len(sfx)]
+        r = subprocess.run([p], capture_output=True, timeout=10)
+        rc = (128 - r.returncode) if r.returncode < 0 else r.returncode
+        res[key] = [rc, base64.b64encode(r.stdout).decode()]
+    print(json.dumps(res))
+"""
+
+buf = io.BytesIO()
+with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+    for _, d, base, _, _ in accepted:
+        fn = f"{d}__{base}{sfx}"
+        tf.add(os.path.join(elf_dir, fn), arcname=fn)
+
+cmd = ["python3", "-c", runner_py, arch] if host_os == "linux" else ["limactl", "shell", vm, "--", "python3", "-c", runner_py, arch]
+proc = subprocess.run(cmd, input=buf.getvalue(), capture_output=True, check=True)
+boot_results = json.loads(proc.stdout.decode())
+
+def norm(s):
+    return re.sub(r"0x[0-9a-f]{4,}", "0xADDR", s).strip()
+
+mismatches = []
+for _, d, base, exp_rc, exp_out in accepted:
+    key = f"{d}__{base}"
+    got_rc, got_b64 = boot_results[key]
+    got_out = base64.b64decode(got_b64).decode("utf-8", errors="replace")
+    if got_rc == exp_rc and norm(got_out) == norm(exp_out):
+        continue
+    if host_os != "linux" and got_rc == 0 and got_out == "skipped (not macos)\n":
+        continue
+    src = os.path.join("examples", d, base + ".sx")
+    oracle_bin = os.path.join(oracle_dir, key)
+    rp = subprocess.run([sx_bin, "build", src, "-o", oracle_bin], capture_output=True, text=True, timeout=30)
+    if rp.returncode != 0:
+        err = (rp.stderr.strip() or rp.stdout.strip()).splitlines()[0] if (rp.stderr.strip() or rp.stdout.strip()) else ""
+        mismatches.append((d, base, f"prod build failed ({rp.returncode}): {err[:120]}"))
+        continue
+    orun = subprocess.run([oracle_bin], capture_output=True, timeout=15)
+    orc = (128 - orun.returncode) if orun.returncode < 0 else orun.returncode
+    oout = orun.stdout.decode("utf-8", errors="replace")
+    if got_rc != orc or norm(got_out) != norm(oout):
+        mismatches.append((d, base, f"boot_rc={got_rc} prod_rc={orc} boot_out={got_out[:100]!r} prod_out={oout[:100]!r}"))
+
+if mismatches:
+    for d, base, msg in mismatches[:20]:
+        print(f"FAIL [corpus/{arch}] {d}/{base}: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+print(
+    f"selfhost_core_parity [{arch}]: corpus sweep OK "
+    f"(checked={len(items)}, accepted={len(accepted)}, rejected={rejected_count}, skipped_target={skipped_target}, 0 crashes, 0 invalid accepts, 0 mismatches)"
+)
 PY
