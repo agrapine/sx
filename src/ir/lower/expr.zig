@@ -5345,24 +5345,24 @@ pub fn checkConditionType(self: *Lowering, ty: TypeId, span: ast.Span) bool {
 /// type error via `checkConditionType`; on rejection a placeholder `false` is
 /// returned so lowering can continue to surface the diagnostic.
 pub fn lowerBoolCondition(self: *Lowering, node: *const Node) Ref {
-    const raw_ty = self.inferExprType(node);
-    const ty = self.narrowedOptionalType(node, raw_ty);
-    if (!self.checkConditionType(ty, node.span)) {
-        _ = self.lowerExpr(node); // still lower for side effects / further diagnostics
-        return self.builder.constBool(false);
-    }
     const raw_v = self.lowerRead(node);
-    const v = self.unwrapNarrowedOptionalRef(raw_v, raw_ty).ref;
-    if (ty == .unresolved) return v;
-    const v_ty = self.builder.getRefType(v);
+    if (raw_v == .dead) return .dead;
+    const raw_ty = self.builder.getRefType(raw_v);
+    const narrowed = self.unwrapNarrowedOptionalRef(raw_v, raw_ty);
+    const v = narrowed.ref;
+    const ty = narrowed.ty;
+    if (ty == .unresolved) {
+        return if (self.isRecovery(v)) self.recoveryAt(v, .bool) else if (self.expansion.awaiting()) self.awaiting(.bool) else self.poison(.bool);
+    }
+    if (!self.checkConditionType(ty, node.span)) return self.builder.constBool(false);
     return switch (self.module.types.get(ty)) {
         .signed, .unsigned, .usize, .isize, .@"enum", .@"error" => self.builder.emit(.{ .cmp_ne = .{
             .lhs = v,
-            .rhs = self.builder.constInt(0, v_ty),
+            .rhs = self.builder.constInt(0, ty),
         } }, .bool),
         .pointer, .many_pointer => self.builder.emit(.{ .cmp_ne = .{
             .lhs = v,
-            .rhs = self.builder.constNull(v_ty),
+            .rhs = self.builder.constNull(ty),
         } }, .bool),
         .optional => self.builder.emit(.{ .optional_has_value = .{ .operand = v } }, .bool),
         else => v,

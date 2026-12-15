@@ -845,7 +845,7 @@ fn lowerCondition(self: *Lowering, node: *const Node, has_binding: bool) Lowered
     defer self.target_type = saved_target;
 
     const raw_value = self.lowerRead(node);
-    const narrowed = self.unwrapNarrowedOptionalRef(raw_value, self.inferExprType(node));
+    const narrowed = self.unwrapNarrowedOptionalRef(raw_value, self.builder.getRefType(raw_value));
     const value = narrowed.ref;
     const ty = narrowed.ty;
     const is_optional = !ty.isBuiltin() and self.module.types.get(ty) == .optional;
