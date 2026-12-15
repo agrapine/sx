@@ -33,6 +33,7 @@ sema_ct :: scope {
         null_v = 7;
         type_v = 8;
         enum_v = 9;
+        opt_v = 10;
     }
 
     FieldSlot :: struct {
@@ -73,12 +74,158 @@ sema_ct :: scope {
         flow: FlowKind = .normal;
     }
 
+    EvalCondProof :: struct {
+        presentOnTrue: List(string) = .{};
+        presentOnFalse: List(string) = .{};
+
+        deinit :: (self: *EvalCondProof) {
+            self.presentOnTrue.deinit();
+            self.presentOnFalse.deinit();
+        }
+    }
+
+    private stmtAlwaysDiverges :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
+        match tree.nodes.items[nid as i64].data {
+            case .return_expr: |_| return true;
+            case .break_expr: return true;
+            case .continue_expr: return true;
+            case .raise_expr: |_| return true;
+            case .block: |idx| {
+                bk := tree.blocks.items[idx as i64];
+                si : u32 = 0;
+                while si < bk.stmts.len {
+                    if stmtAlwaysDiverges(tree, tree.nodeIds.items[(bk.stmts.start + si) as i64]) {
+                        return true;
+                    }
+                    si += 1;
+                }
+                return false;
+            }
+            case .if_expr: |idx| {
+                ie := tree.ifExprs.items[idx as i64];
+                if eb := ie.else_branch {
+                    return stmtAlwaysDiverges(tree, ie.then_branch) and stmtAlwaysDiverges(tree, eb);
+                }
+                return false;
+            }
+            else: return false;
+        }
+    }
+
+    private analyzeEvalCondProof :: (tree: *ast.Ast, condNid: ast.NodeId) -> EvalCondProof {
+        out := EvalCondProof{};
+        match tree.nodes.items[condNid as i64].data {
+            case .unary_op: |uIdx| {
+                uo := tree.unaryOps.items[uIdx as i64];
+                if uo.op == .not_op {
+                    sub := analyzeEvalCondProof(tree, uo.operand);
+                    out.presentOnTrue = sub.presentOnFalse;
+                    out.presentOnFalse = sub.presentOnTrue;
+                }
+            }
+            case .binary_op: |bIdx| {
+                bo := tree.binaryOps.items[bIdx as i64];
+                if bo.op == .and_op {
+                    lp := analyzeEvalCondProof(tree, bo.lhs);
+                    rp := analyzeEvalCondProof(tree, bo.rhs);
+                    i : i64 = 0;
+                    while i < lp.presentOnTrue.len { out.presentOnTrue.append(lp.presentOnTrue.items[i]); i += 1; }
+                    i = 0;
+                    while i < rp.presentOnTrue.len { out.presentOnTrue.append(rp.presentOnTrue.items[i]); i += 1; }
+                    lp.deinit();
+                    rp.deinit();
+                } else if bo.op == .or_op {
+                    lp := analyzeEvalCondProof(tree, bo.lhs);
+                    rp := analyzeEvalCondProof(tree, bo.rhs);
+                    i : i64 = 0;
+                    while i < lp.presentOnFalse.len { out.presentOnFalse.append(lp.presentOnFalse.items[i]); i += 1; }
+                    i = 0;
+                    while i < rp.presentOnFalse.len { out.presentOnFalse.append(rp.presentOnFalse.items[i]); i += 1; }
+                    lp.deinit();
+                    rp.deinit();
+                } else if bo.op == .eq or bo.op == .neq {
+                    varNm : ?string = null;
+                    match tree.nodes.items[bo.lhs as i64].data {
+                        case .identifier: |idIdx| {
+                            match tree.nodes.items[bo.rhs as i64].data {
+                                case .null_literal: { varNm = tree.identifiers.items[idIdx as i64].name; }
+                                else: {}
+                            }
+                        }
+                        case .null_literal: {
+                            match tree.nodes.items[bo.rhs as i64].data {
+                                case .identifier: |idIdx| { varNm = tree.identifiers.items[idIdx as i64].name; }
+                                else: {}
+                            }
+                        }
+                        else: {}
+                    }
+                    if nm := varNm {
+                        if bo.op == .neq { out.presentOnTrue.append(nm); }
+                        else { out.presentOnFalse.append(nm); }
+                    }
+                }
+            }
+            else: {}
+        }
+        return out;
+    }
+
     Evaluator :: struct {
         ctx: *sema_ctx.SemaCtx;
         cells: List(EvalVal) = .{};
+        provenPresent: List(?string) = .{};
         steps: i64 = 0;
         maxSteps: i64 = 200000;
         errMsg: ?string = null;
+
+        provenPresentCount :: (self: *Evaluator, name: string) -> i64 {
+            cnt : i64 = 0;
+            i : i64 = 0;
+            while i < self.provenPresent.len {
+                if pn := self.provenPresent.items[i] {
+                    if slice.equal(pn, name) { cnt += 1; }
+                }
+                i += 1;
+            }
+            return cnt;
+        }
+
+        clearProvenPresent :: (self: *Evaluator, name: string) {
+            i : i64 = 0;
+            while i < self.provenPresent.len {
+                if pn := self.provenPresent.items[i] {
+                    if slice.equal(pn, name) { self.provenPresent.items[i] = null; }
+                }
+                i += 1;
+            }
+        }
+
+        peelNarrowed :: (self: *Evaluator, name: string, v: EvalVal, keepOpt: bool) -> EvalVal {
+            rem := self.provenPresentCount(name);
+            cur := v;
+            while rem > 0 and cur.kind == .opt_v and cur.boolVal {
+                inner := self.cells.items[cur.cellId];
+                if keepOpt and inner.kind != .opt_v { break; }
+                cur = inner;
+                rem -= 1;
+            }
+            return cur;
+        }
+
+        evalNodeForOpt :: (self: *Evaluator, modId: u32, scopeId: u32, nid: ast.NodeId, env: *List(Binding)) -> EvalResult {
+            tree := self.ctx.treeOf(modId);
+            match tree.nodes.items[nid as i64].data {
+                case .identifier: |idx| {
+                    nm := tree.identifiers.items[idx as i64].name;
+                    if cid := Evaluator.lookupVar(env, nm) {
+                        return EvalResult{ val = self.cloneVal(self.peelNarrowed(nm, self.cells.items[cid], true)) };
+                    }
+                }
+                else: {}
+            }
+            return self.evalNode(modId, scopeId, nid, env);
+        }
 
         allocCell :: (self: *Evaluator, v: EvalVal) -> i64 {
             id := self.cells.len;
@@ -87,6 +234,13 @@ sema_ct :: scope {
         }
 
         cloneVal :: (self: *Evaluator, v: EvalVal) -> EvalVal {
+            if v.kind == .opt_v {
+                if v.boolVal {
+                    nc := self.allocCell(self.cloneVal(self.cells.items[v.cellId]));
+                    return EvalVal{ kind = .opt_v, boolVal = true, cellId = nc, typeId = v.typeId };
+                }
+                return EvalVal{ kind = .opt_v, boolVal = false, typeId = v.typeId };
+            }
             if v.kind == .agg_v {
                 out := EvalVal{
                     kind = .agg_v,
@@ -120,8 +274,96 @@ sema_ct :: scope {
                 case .float_v: return v.floatVal != 0.0;
                 case .ptr_v: return true;
                 case .null_v: return false;
+                case .opt_v: return v.boolVal;
                 case .enum_v: return v.intVal != 0;
                 else: return false;
+            }
+        }
+
+        evalCoerceVal :: (self: *Evaluator, v: EvalVal, dstTy: u32) -> EvalVal {
+            tt := *self.ctx.irMod.types;
+            if tt.kindOf(dstTy) == .optional {
+                childTy := tt.types.items[dstTy as i64].elemTy;
+                if v.kind == .opt_v {
+                    if vt := v.typeId {
+                        if sema_types.sameType(tt, vt, dstTy) { return v; }
+                        if sema_types.sameType(tt, vt, childTy) {
+                            return EvalVal{ kind = .opt_v, boolVal = true, cellId = self.allocCell(self.cloneVal(v)), typeId = dstTy };
+                        }
+                    }
+                    if !v.boolVal {
+                        return EvalVal{ kind = .opt_v, boolVal = false, typeId = dstTy };
+                    }
+                    inner := self.evalCoerceVal(self.cloneVal(self.cells.items[v.cellId]), childTy);
+                    return EvalVal{ kind = .opt_v, boolVal = true, cellId = self.allocCell(inner), typeId = dstTy };
+                }
+                if v.kind == .null_v {
+                    return EvalVal{ kind = .opt_v, boolVal = false, typeId = dstTy };
+                }
+                inner := self.evalCoerceVal(v, childTy);
+                return EvalVal{ kind = .opt_v, boolVal = true, cellId = self.allocCell(inner), typeId = dstTy };
+            }
+            return evalCastVal(self.ctx, v, dstTy);
+        }
+
+        evalValsEqual :: (self: *Evaluator, a: EvalVal, b: EvalVal) -> ?bool {
+            if a.kind == .opt_v and b.kind == .null_v { return !a.boolVal; }
+            if a.kind == .null_v and b.kind == .opt_v { return !b.boolVal; }
+            if a.kind == .opt_v and b.kind == .opt_v {
+                if a.boolVal != b.boolVal { return false; }
+                if !a.boolVal { return true; }
+                return self.evalValsEqual(self.cells.items[a.cellId], self.cells.items[b.cellId]);
+            }
+            if a.kind == .null_v or b.kind == .null_v {
+                return (a.kind == .null_v) == (b.kind == .null_v);
+            }
+            if a.kind == .str_v and b.kind == .str_v { return slice.equal(a.strVal, b.strVal); }
+            if a.kind == .bool_v and b.kind == .bool_v { return a.boolVal == b.boolVal; }
+            if a.kind == .float_v or b.kind == .float_v {
+                if (a.kind == .float_v or a.kind == .int_v) and (b.kind == .float_v or b.kind == .int_v) {
+                    lf := if a.kind == .float_v then a.floatVal else a.intVal as f64;
+                    rf := if b.kind == .float_v then b.floatVal else b.intVal as f64;
+                    return lf == rf;
+                }
+                return null;
+            }
+            if a.kind == .type_v and b.kind == .type_v {
+                if lt := a.typeId {
+                    if rt := b.typeId {
+                        return sema_types.sameType(*self.ctx.irMod.types, lt, rt);
+                    }
+                }
+                return false;
+            }
+            if a.kind == b.kind { return a.intVal == b.intVal; }
+            return null;
+        }
+
+        evalValToComptime :: (self: *Evaluator, v: EvalVal) -> sema_ctx.ComptimeVal {
+            match v.kind {
+                case .int_v: return .int_v(v.intVal);
+                case .float_v: {
+                    if t := v.typeId {
+                        if t == ir_types.TYPE_F32 { return .f32_v(v.floatVal as f32); }
+                    }
+                    return .float_v(v.floatVal);
+                }
+                case .bool_v: return .bool_v(v.boolVal);
+                case .str_v: return .str_v(v.strVal);
+                case .null_v: return .null_v;
+                case .void_v: return .void_v;
+                case .opt_v: {
+                    ot := v.typeId ?? return .none;
+                    if !v.boolVal {
+                        return .opt_v(self.ctx.makeOptConst(ot, false, .none));
+                    }
+                    pay := self.evalValToComptime(self.cells.items[v.cellId]);
+                    match pay {
+                        case .none: return .none;
+                        else: return .opt_v(self.ctx.makeOptConst(ot, true, pay));
+                    }
+                }
+                else: return .none;
             }
         }
 
@@ -340,13 +582,13 @@ sema_ct :: scope {
                 pTyOpt := sema_types.resolveConcreteType(self.ctx, fnModId, fnScopeId, p.type_expr, *emptySub);
                 if bc := boundCells.items[pi] {
                     if pt := pTyOpt {
-                        self.cells.items[bc] = evalCastVal(self.ctx, self.cells.items[bc], pt);
+                        self.cells.items[bc] = self.evalCoerceVal(self.cells.items[bc], pt);
                     }
                     fnEnv.append(Binding{ name = p.name, cellId = bc });
                 } else if defNode := p.default_expr {
                     dr := self.evalNode(fnModId, fnScopeId, defNode, *fnEnv);
                     if dr.flow != .normal { return dr; }
-                    dv := if pt := pTyOpt { evalCastVal(self.ctx, dr.val, pt) } else { dr.val };
+                    dv := if pt := pTyOpt { self.evalCoerceVal(dr.val, pt) } else { dr.val };
                     fnEnv.append(Binding{ name = p.name, cellId = self.allocCell(dv) });
                 } else if p.is_variadic or p.is_pack {
                     fnEnv.append(Binding{ name = p.name, cellId = self.allocCell(EvalVal{ kind = .agg_v }) });
@@ -357,12 +599,16 @@ sema_ct :: scope {
                 pi += 1;
             }
 
+            savedPres := self.provenPresent;
+            self.provenPresent = .{};
             res := self.evalNode(fnModId, fnScopeId, fd.body, *fnEnv);
+            self.provenPresent.deinit();
+            self.provenPresent = savedPres;
             if res.flow == .returned or res.flow == .normal {
                 outVal := res.val;
                 if rt := fd.return_type {
                     if rTy := sema_types.resolveReturnConcreteType(self.ctx, fnModId, fnScopeId, rt, *emptySub) {
-                        outVal = evalCastVal(self.ctx, outVal, rTy);
+                        outVal = self.evalCoerceVal(outVal, rTy);
                     }
                 }
                 return EvalResult{ val = outVal, flow = .normal };
@@ -404,7 +650,7 @@ sema_ct :: scope {
                 case .identifier: |idx| {
                     nm := tree.identifiers.items[idx as i64].name;
                     if cid := Evaluator.lookupVar(env, nm) {
-                        return EvalResult{ val = self.cloneVal(self.cells.items[cid]) };
+                        return EvalResult{ val = self.cloneVal(self.peelNarrowed(nm, self.cells.items[cid], false)) };
                     }
                     if d := sema_types.resolveDeclName(self.ctx, scopeId, nm, false) {
                         if fd := sema_types.followDeclAlias(self.ctx, d) {
@@ -414,7 +660,19 @@ sema_ct :: scope {
                                     case .const_decl: |cdIdx| {
                                         cd := ftree.constDecls.items[cdIdx as i64];
                                         emptyEnv := List(Binding){};
-                                        return self.evalNode(fd.modId, fd.scopeId, cd.value, *emptyEnv);
+                                        savedPres := self.provenPresent;
+                                        self.provenPresent = .{};
+                                        r := self.evalNode(fd.modId, fd.scopeId, cd.value, *emptyEnv);
+                                        self.provenPresent.deinit();
+                                        self.provenPresent = savedPres;
+                                        if r.flow != .normal { return r; }
+                                        if ta := cd.type_annotation {
+                                            emptySub := sema_ctx.TypeSubst{};
+                                            if dt := sema_types.resolveConcreteType(self.ctx, fd.modId, fd.scopeId, ta, *emptySub) {
+                                                return EvalResult{ val = self.evalCoerceVal(r.val, dt) };
+                                            }
+                                        }
+                                        return r;
                                     }
                                     else: {}
                                 }
@@ -483,7 +741,13 @@ sema_ct :: scope {
                         if !self.isTruthy(lr.val) {
                             return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = false } };
                         }
+                        presMark := self.provenPresent.len;
+                        proof := analyzeEvalCondProof(tree, bo.lhs);
+                        pi : i64 = 0;
+                        while pi < proof.presentOnTrue.len { self.provenPresent.append(proof.presentOnTrue.items[pi]); pi += 1; }
                         rr := self.evalNode(modId, scopeId, bo.rhs, env);
+                        while self.provenPresent.len > presMark { _ = self.provenPresent.pop(); }
+                        proof.deinit();
                         if rr.flow != .normal { return rr; }
                         return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = self.isTruthy(rr.val) } };
                     }
@@ -493,13 +757,25 @@ sema_ct :: scope {
                         if self.isTruthy(lr.val) {
                             return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = true } };
                         }
+                        presMark := self.provenPresent.len;
+                        proof := analyzeEvalCondProof(tree, bo.lhs);
+                        pi : i64 = 0;
+                        while pi < proof.presentOnFalse.len { self.provenPresent.append(proof.presentOnFalse.items[pi]); pi += 1; }
                         rr := self.evalNode(modId, scopeId, bo.rhs, env);
+                        while self.provenPresent.len > presMark { _ = self.provenPresent.pop(); }
+                        proof.deinit();
                         if rr.flow != .normal { return rr; }
                         return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = self.isTruthy(rr.val) } };
                     }
-                    lr := self.evalNode(modId, scopeId, bo.lhs, env);
+                    lhsIsNull := false;
+                    rhsIsNull := false;
+                    if bo.op == .eq or bo.op == .neq {
+                        match tree.nodes.items[bo.lhs as i64].data { case .null_literal: { lhsIsNull = true; } else: {} }
+                        match tree.nodes.items[bo.rhs as i64].data { case .null_literal: { rhsIsNull = true; } else: {} }
+                    }
+                    lr := if rhsIsNull then self.evalNodeForOpt(modId, scopeId, bo.lhs, env) else self.evalNode(modId, scopeId, bo.lhs, env);
                     if lr.flow != .normal { return lr; }
-                    rr := self.evalNode(modId, scopeId, bo.rhs, env);
+                    rr := if lhsIsNull then self.evalNodeForOpt(modId, scopeId, bo.rhs, env) else self.evalNode(modId, scopeId, bo.rhs, env);
                     if rr.flow != .normal { return rr; }
                     lv := lr.val.intVal;
                     rv := rr.val.intVal;
@@ -521,56 +797,18 @@ sema_ct :: scope {
                         case .shl: return EvalResult{ val = EvalVal{ kind = .int_v, intVal = lv << (rv as u64) } };
                         case .shr: return EvalResult{ val = EvalVal{ kind = .int_v, intVal = lv >> (rv as u64) } };
                         case .eq: {
-                            if lr.val.kind == .null_v or rr.val.kind == .null_v {
-                                return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = lr.val.kind == .null_v and rr.val.kind == .null_v } };
+                            if eq := self.evalValsEqual(lr.val, rr.val) {
+                                return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = eq } };
                             }
-                            if lr.val.kind == .str_v and rr.val.kind == .str_v {
-                                return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = slice.equal(lr.val.strVal, rr.val.strVal) } };
-                            }
-                            if lr.val.kind == .bool_v and rr.val.kind == .bool_v {
-                                return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = lr.val.boolVal == rr.val.boolVal } };
-                            }
-                            if lr.val.kind == .float_v or rr.val.kind == .float_v {
-                                lf := if lr.val.kind == .float_v then lr.val.floatVal else lr.val.intVal as f64;
-                                rf := if rr.val.kind == .float_v then rr.val.floatVal else rr.val.intVal as f64;
-                                return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = lf == rf } };
-                            }
-                            if lr.val.kind == .type_v and rr.val.kind == .type_v {
-                                eqT := false;
-                                if lt := lr.val.typeId {
-                                    if rt := rr.val.typeId {
-                                        eqT = sema_types.sameType(*self.ctx.irMod.types, lt, rt);
-                                    }
-                                }
-                                return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = eqT } };
-                            }
-                            return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = lv == rv } };
+                            self.errMsg = "@run: incompatible operand types for '=='";
+                            return EvalResult{ flow = .failed };
                         }
                         case .neq: {
-                            if lr.val.kind == .null_v or rr.val.kind == .null_v {
-                                return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = !(lr.val.kind == .null_v and rr.val.kind == .null_v) } };
+                            if eq := self.evalValsEqual(lr.val, rr.val) {
+                                return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = !eq } };
                             }
-                            if lr.val.kind == .str_v and rr.val.kind == .str_v {
-                                return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = !slice.equal(lr.val.strVal, rr.val.strVal) } };
-                            }
-                            if lr.val.kind == .bool_v and rr.val.kind == .bool_v {
-                                return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = lr.val.boolVal != rr.val.boolVal } };
-                            }
-                            if lr.val.kind == .float_v or rr.val.kind == .float_v {
-                                lf := if lr.val.kind == .float_v then lr.val.floatVal else lr.val.intVal as f64;
-                                rf := if rr.val.kind == .float_v then rr.val.floatVal else rr.val.intVal as f64;
-                                return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = lf != rf } };
-                            }
-                            if lr.val.kind == .type_v and rr.val.kind == .type_v {
-                                eqT := false;
-                                if lt := lr.val.typeId {
-                                    if rt := rr.val.typeId {
-                                        eqT = sema_types.sameType(*self.ctx.irMod.types, lt, rt);
-                                    }
-                                }
-                                return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = !eqT } };
-                            }
-                            return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = lv != rv } };
+                            self.errMsg = "@run: incompatible operand types for '!='";
+                            return EvalResult{ flow = .failed };
                         }
                         case .lt: return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = lv < rv } };
                         case .lte: return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = lv <= rv } };
@@ -585,6 +823,7 @@ sema_ct :: scope {
                 case .block: |idx| {
                     bk := tree.blocks.items[idx as i64];
                     mark := env.len;
+                    presMark := self.provenPresent.len;
                     last := EvalVal{ kind = .void_v };
                     si : u32 = 0;
                     while si < bk.stmts.len {
@@ -592,26 +831,34 @@ sema_ct :: scope {
                         r := self.evalNode(modId, scopeId, sn, env);
                         if r.flow != .normal {
                             while env.len > mark { _ = env.pop(); }
+                            while self.provenPresent.len > presMark { _ = self.provenPresent.pop(); }
                             return r;
                         }
                         last = r.val;
                         si += 1;
                     }
                     while env.len > mark { _ = env.pop(); }
+                    while self.provenPresent.len > presMark { _ = self.provenPresent.pop(); }
                     return EvalResult{ val = last };
                 }
                 case .var_decl: |idx| {
                     vd := tree.varDecls.items[idx as i64];
+                    hasInit := false;
                     v := EvalVal{ kind = .int_v, intVal = 0 };
                     if valNode := vd.value {
                         r := self.evalNode(modId, scopeId, valNode, env);
                         if r.flow != .normal { return r; }
                         v = self.cloneVal(r.val);
+                        hasInit = true;
                     }
                     if ta := vd.type_annotation {
                         emptySub := sema_ctx.TypeSubst{};
                         if dt := sema_types.resolveConcreteType(self.ctx, modId, scopeId, ta, *emptySub) {
-                            v = evalCastVal(self.ctx, v, dt);
+                            if !hasInit and self.ctx.irMod.types.kindOf(dt) == .optional {
+                                v = EvalVal{ kind = .opt_v, boolVal = false, typeId = dt };
+                            } else {
+                                v = self.evalCoerceVal(v, dt);
+                            }
                         }
                     }
                     if !slice.equal(vd.name, "_") {
@@ -624,7 +871,14 @@ sema_ct :: scope {
                     cd := tree.constDecls.items[idx as i64];
                     r := self.evalNode(modId, scopeId, cd.value, env);
                     if r.flow != .normal { return r; }
-                    cid := self.allocCell(self.cloneVal(r.val));
+                    v := self.cloneVal(r.val);
+                    if ta := cd.type_annotation {
+                        emptySub := sema_ctx.TypeSubst{};
+                        if dt := sema_types.resolveConcreteType(self.ctx, modId, scopeId, ta, *emptySub) {
+                            v = self.evalCoerceVal(v, dt);
+                        }
+                    }
+                    cid := self.allocCell(v);
                     env.append(Binding{ name = cd.name, cellId = cid });
                     return EvalResult{ val = EvalVal{ kind = .void_v } };
                 }
@@ -646,8 +900,18 @@ sema_ct :: scope {
                     };
                     vr := self.evalNode(modId, scopeId, asg.value, env);
                     if vr.flow != .normal { return vr; }
+                    match tree.nodes.items[asg.target as i64].data {
+                        case .identifier: |idIdx| { self.clearProvenPresent(tree.identifiers.items[idIdx as i64].name); }
+                        else: {}
+                    }
                     match asg.op {
-                        case .assign: { self.cells.items[pl] = self.cloneVal(vr.val); }
+                        case .assign: {
+                            nv := self.cloneVal(vr.val);
+                            if pt := self.cells.items[pl].typeId {
+                                nv = self.evalCoerceVal(nv, pt);
+                            }
+                            self.cells.items[pl] = nv;
+                        }
                         case .add_assign: { self.cells.items[pl].intVal += vr.val.intVal; }
                         case .sub_assign: { self.cells.items[pl].intVal -= vr.val.intVal; }
                         case .mul_assign: { self.cells.items[pl].intVal *= vr.val.intVal; }
@@ -673,15 +937,86 @@ sema_ct :: scope {
                 case .continue_expr: return EvalResult{ flow = .continued };
                 case .if_expr: |idx| {
                     ie := tree.ifExprs.items[idx as i64];
+                    if bname := ie.binding_name {
+                        cr := self.evalNodeForOpt(modId, scopeId, ie.condition, env);
+                        if cr.flow != .normal { return cr; }
+                        if cr.val.kind == .opt_v and cr.val.boolVal {
+                            mark := env.len;
+                            if !slice.equal(bname, "_") {
+                                cid := self.allocCell(self.cloneVal(self.cells.items[cr.val.cellId]));
+                                env.append(Binding{ name = bname, cellId = cid });
+                            }
+                            tr := self.evalNode(modId, scopeId, ie.then_branch, env);
+                            while env.len > mark { _ = env.pop(); }
+                            return tr;
+                        }
+                        if eb := ie.else_branch {
+                            return self.evalNode(modId, scopeId, eb, env);
+                        }
+                        return EvalResult{ val = EvalVal{ kind = .void_v } };
+                    }
                     cr := self.evalNode(modId, scopeId, ie.condition, env);
                     if cr.flow != .normal { return cr; }
+                    proof := analyzeEvalCondProof(tree, ie.condition);
+                    defer proof.deinit();
+                    presMark := self.provenPresent.len;
                     if self.isTruthy(cr.val) {
-                        return self.evalNode(modId, scopeId, ie.then_branch, env);
+                        pi : i64 = 0;
+                        while pi < proof.presentOnTrue.len { self.provenPresent.append(proof.presentOnTrue.items[pi]); pi += 1; }
+                        tr := self.evalNode(modId, scopeId, ie.then_branch, env);
+                        while self.provenPresent.len > presMark { _ = self.provenPresent.pop(); }
+                        if tr.flow == .normal {
+                            if eb := ie.else_branch {
+                                if stmtAlwaysDiverges(tree, eb) {
+                                    pi = 0;
+                                    while pi < proof.presentOnTrue.len { self.provenPresent.append(proof.presentOnTrue.items[pi]); pi += 1; }
+                                }
+                            }
+                        }
+                        return tr;
                     }
                     if eb := ie.else_branch {
-                        return self.evalNode(modId, scopeId, eb, env);
+                        pi : i64 = 0;
+                        while pi < proof.presentOnFalse.len { self.provenPresent.append(proof.presentOnFalse.items[pi]); pi += 1; }
+                        er := self.evalNode(modId, scopeId, eb, env);
+                        while self.provenPresent.len > presMark { _ = self.provenPresent.pop(); }
+                        if er.flow == .normal and stmtAlwaysDiverges(tree, ie.then_branch) {
+                            pi = 0;
+                            while pi < proof.presentOnFalse.len { self.provenPresent.append(proof.presentOnFalse.items[pi]); pi += 1; }
+                        }
+                        return er;
+                    }
+                    if stmtAlwaysDiverges(tree, ie.then_branch) {
+                        pi : i64 = 0;
+                        while pi < proof.presentOnFalse.len { self.provenPresent.append(proof.presentOnFalse.items[pi]); pi += 1; }
                     }
                     return EvalResult{ val = EvalVal{ kind = .void_v } };
+                }
+                case .force_unwrap: |inner| {
+                    r := self.evalNodeForOpt(modId, scopeId, inner, env);
+                    if r.flow != .normal { return r; }
+                    if r.val.kind == .opt_v {
+                        if !r.val.boolVal {
+                            self.errMsg = "@run: force unwrap of null optional";
+                            return EvalResult{ flow = .failed };
+                        }
+                        return EvalResult{ val = self.cloneVal(self.cells.items[r.val.cellId]) };
+                    }
+                    self.errMsg = "@run: force unwrap requires an optional value";
+                    return EvalResult{ flow = .failed };
+                }
+                case .null_coalesce: |idx| {
+                    nc := tree.nullCoalesces.items[idx as i64];
+                    lr := self.evalNodeForOpt(modId, scopeId, nc.lhs, env);
+                    if lr.flow != .normal { return lr; }
+                    if lr.val.kind == .opt_v {
+                        if lr.val.boolVal {
+                            return EvalResult{ val = self.cloneVal(self.cells.items[lr.val.cellId]) };
+                        }
+                        return self.evalNode(modId, scopeId, nc.rhs, env);
+                    }
+                    self.errMsg = "@run: '??' requires an optional left operand";
+                    return EvalResult{ flow = .failed };
                 }
                 case .while_expr: |idx| {
                     we := tree.whileExprs.items[idx as i64];
@@ -891,7 +1226,7 @@ sema_ct :: scope {
                     if r.flow != .normal { return r; }
                     emptySub := sema_ctx.TypeSubst{};
                     if dstTy := sema_types.resolveConcreteType(self.ctx, modId, scopeId, ce.type_expr, *emptySub) {
-                        return EvalResult{ val = evalCastVal(self.ctx, r.val, dstTy) };
+                        return EvalResult{ val = self.evalCoerceVal(r.val, dstTy) };
                     }
                     return r;
                 }
@@ -980,8 +1315,140 @@ sema_ct :: scope {
         return true;
     }
 
+    coerceComptimeVal :: (ctx: *sema_ctx.SemaCtx, cv: sema_ctx.ComptimeVal, dstTy: u32) -> sema_ctx.ComptimeVal {
+        match cv {
+            case .none: return .none;
+            else: {}
+        }
+        tt := *ctx.irMod.types;
+        if tt.kindOf(dstTy) == .optional {
+            childTy := tt.types.items[dstTy as i64].elemTy;
+            match cv {
+                case .null_v: return .opt_v(ctx.makeOptConst(dstTy, false, .none));
+                case .opt_v: |oidx| {
+                    oc := ctx.optConsts.items[oidx as i64];
+                    if sema_types.sameType(tt, oc.ty, dstTy) { return cv; }
+                    if sema_types.sameType(tt, oc.ty, childTy) {
+                        return .opt_v(ctx.makeOptConst(dstTy, true, cv));
+                    }
+                    srcChild := tt.types.items[oc.ty as i64].elemTy;
+                    if !sema_types.canImplicitConvert(tt, srcChild, childTy) { return .none; }
+                    if !oc.hasValue {
+                        return .opt_v(ctx.makeOptConst(dstTy, false, .none));
+                    }
+                    inner := coerceComptimeVal(ctx, oc.payload, childTy);
+                    match inner {
+                        case .none: return .none;
+                        else: return .opt_v(ctx.makeOptConst(dstTy, true, inner));
+                    }
+                }
+                else: {
+                    inner := coerceComptimeVal(ctx, cv, childTy);
+                    match inner {
+                        case .none: return .none;
+                        else: return .opt_v(ctx.makeOptConst(dstTy, true, inner));
+                    }
+                }
+            }
+        }
+        match cv {
+            case .opt_v: |_| return .none;
+            case .int_v: |iv| {
+                if tt.isInt(dstTy) { return cv; }
+                if dstTy == ir_types.TYPE_F32 { return .f32_v(iv as f32); }
+                if dstTy == ir_types.TYPE_F64 { return .float_v(iv as f64); }
+                return .none;
+            }
+            case .uint_v: |uv| {
+                if tt.isInt(dstTy) { return cv; }
+                if dstTy == ir_types.TYPE_F32 { return .f32_v(uv as f32); }
+                if dstTy == ir_types.TYPE_F64 { return .float_v(uv as f64); }
+                return .none;
+            }
+            case .f32_v: |fv| {
+                if dstTy == ir_types.TYPE_F32 { return cv; }
+                if dstTy == ir_types.TYPE_F64 { return .float_v(fv as f64); }
+                if tt.isInt(dstTy) {
+                    iv := fv as i64;
+                    if (iv as f64) == (fv as f64) { return .int_v(iv); }
+                }
+                return .none;
+            }
+            case .float_v: |fv| {
+                if dstTy == ir_types.TYPE_F64 { return cv; }
+                if dstTy == ir_types.TYPE_F32 { return .f32_v(fv as f32); }
+                if tt.isInt(dstTy) {
+                    iv := fv as i64;
+                    if (iv as f64) == fv { return .int_v(iv); }
+                }
+                return .none;
+            }
+            case .bool_v: |_| {
+                if dstTy == ir_types.TYPE_BOOL { return cv; }
+                return .none;
+            }
+            case .str_v: |_| {
+                dk := tt.kindOf(dstTy);
+                if dk == .slice or dk == .many_pointer or dk == .pointer or dstTy == ir_types.TYPE_STRING_Z { return cv; }
+                if dk == .array and tt.types.items[dstTy as i64].elemTy == ir_types.TYPE_U8 { return cv; }
+                return .none;
+            }
+            case .enum_v: |ev| {
+                if sema_types.sameType(tt, ev.ty, dstTy) { return cv; }
+                return .none;
+            }
+            case .host_tag: |vname| {
+                if tt.kindOf(dstTy) == .enum_ty {
+                    if vi := sema_types.findEnumVariant(tt, dstTy, vname) {
+                        tv := tt.types.items[dstTy as i64].variants.items[vi as i64].tagValue;
+                        return .enum_v(sema_ctx.EnumConst{ ty = dstTy, tag = tv });
+                    }
+                }
+                return .none;
+            }
+            case .type_v: |_| {
+                if dstTy == ir_types.TYPE_TYPE_VALUE { return cv; }
+                return .none;
+            }
+            case .null_v: {
+                dk := tt.kindOf(dstTy);
+                if dk == .pointer or dk == .many_pointer or dk == .function or dk == .closure or dk == .error_ty { return cv; }
+                return .none;
+            }
+            else: return .none;
+        }
+    }
+
     evalCastComptime :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, cv: sema_ctx.ComptimeVal, dstTy: u32) -> sema_ctx.ComptimeVal {
         tt := *ctx.irMod.types;
+        if tt.kindOf(dstTy) == .optional {
+            childTy := tt.types.items[dstTy as i64].elemTy;
+            match cv {
+                case .null_v: return .opt_v(ctx.makeOptConst(dstTy, false, .none));
+                case .opt_v: |oidx| {
+                    oc := ctx.optConsts.items[oidx as i64];
+                    if sema_types.sameType(tt, oc.ty, dstTy) { return cv; }
+                    if sema_types.sameType(tt, oc.ty, childTy) {
+                        return .opt_v(ctx.makeOptConst(dstTy, true, cv));
+                    }
+                    if !oc.hasValue {
+                        return .opt_v(ctx.makeOptConst(dstTy, false, .none));
+                    }
+                    inner := evalCastComptime(ctx, modId, nid, oc.payload, childTy);
+                    match inner {
+                        case .none: return .none;
+                        else: return .opt_v(ctx.makeOptConst(dstTy, true, inner));
+                    }
+                }
+                else: {
+                    inner := evalCastComptime(ctx, modId, nid, cv, childTy);
+                    match inner {
+                        case .none: return .none;
+                        else: return .opt_v(ctx.makeOptConst(dstTy, true, inner));
+                    }
+                }
+            }
+        }
         if tt.isInt(dstTy) {
             match cv {
                 case .int_v: |iv| return .int_v(castIntWidth(tt, iv, dstTy));
@@ -1037,7 +1504,7 @@ sema_ct :: scope {
                 else: return .none;
             }
         }
-        return .none;
+        return coerceComptimeVal(ctx, cv, dstTy);
     }
 
     evalConstInDeclScope :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, subst: *sema_ctx.TypeSubst) -> sema_ctx.ComptimeVal {
@@ -1067,7 +1534,9 @@ sema_ct :: scope {
                 ctx.fnState.active = savedActive;
                 out = cv;
                 if dt := annTy {
-                    if ctx.irMod.types.kindOf(dt) == .enum_ty {
+                    if ctx.irMod.types.kindOf(dt) == .optional {
+                        out = coerceComptimeVal(ctx, cv, dt);
+                    } else if ctx.irMod.types.kindOf(dt) == .enum_ty {
                         match cv {
                             case .host_tag: |vname| {
                                 if vi := sema_types.findEnumVariant(*ctx.irMod.types, dt, vname) {
@@ -1113,29 +1582,77 @@ sema_ct :: scope {
 
     evalRunExpr :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId) -> sema_ctx.ComptimeVal {
         ev := Evaluator{ ctx = ctx };
+        defer ev.provenPresent.deinit();
         env := List(Binding){};
         defer env.deinit();
         res := ev.evalNode(modId, scopeId, exprNode, *env);
-        if res.flow != .normal {
+        if res.flow != .normal and res.flow != .returned {
             ctx.setErrAt(modId, exprNode, ev.errMsg ?? "@run evaluation failed");
             return .none;
         }
-        match res.val.kind {
-            case .int_v: return .int_v(res.val.intVal);
-            case .float_v: {
-                if t := res.val.typeId {
-                    if t == ir_types.TYPE_F32 { return .f32_v(res.val.floatVal as f32); }
-                }
-                return .float_v(res.val.floatVal);
-            }
-            case .bool_v: return .bool_v(res.val.boolVal);
-            case .str_v: return .str_v(res.val.strVal);
-            case .null_v: return .null_v;
-            case .void_v: return .void_v;
-            else: {
+        out := ev.evalValToComptime(res.val);
+        match out {
+            case .none: {
                 ctx.setErrAt(modId, exprNode, "@run returned unsupported compile-time value");
                 return .none;
             }
+            else: return out;
+        }
+    }
+
+    private comptimeValsEqual :: (ctx: *sema_ctx.SemaCtx, lv: sema_ctx.ComptimeVal, rv: sema_ctx.ComptimeVal) -> ?bool {
+        match lv {
+            case .opt_v: |li| {
+                loc := ctx.optConsts.items[li as i64];
+                match rv {
+                    case .null_v: return !loc.hasValue;
+                    case .opt_v: |ri| {
+                        roc := ctx.optConsts.items[ri as i64];
+                        if loc.hasValue != roc.hasValue { return false; }
+                        if !loc.hasValue { return true; }
+                        return comptimeValsEqual(ctx, loc.payload, roc.payload);
+                    }
+                    else: return null;
+                }
+            }
+            case .null_v: {
+                match rv {
+                    case .null_v: return true;
+                    case .opt_v: |ri| return !ctx.optConsts.items[ri as i64].hasValue;
+                    else: return null;
+                }
+            }
+            case .host_tag: |ls| {
+                match rv {
+                    case .host_tag: |rs| return slice.equal(ls, rs);
+                    else: return null;
+                }
+            }
+            case .int_v: |li| {
+                match rv {
+                    case .int_v: |ri| return li == ri;
+                    else: return null;
+                }
+            }
+            case .bool_v: |lb| {
+                match rv {
+                    case .bool_v: |rb| return lb == rb;
+                    else: return null;
+                }
+            }
+            case .str_v: |ls| {
+                match rv {
+                    case .str_v: |rs| return slice.equal(ls, rs);
+                    else: return null;
+                }
+            }
+            case .type_v: |lt| {
+                match rv {
+                    case .type_v: |rt| return sema_types.sameType(*ctx.irMod.types, lt, rt);
+                    else: return null;
+                }
+            }
+            else: return null;
         }
     }
 
@@ -1153,6 +1670,17 @@ sema_ct :: scope {
             case .char_literal: |idx| return .int_v(tree.charLiterals.items[idx as i64].value);
             case .string_literal: |idx| return .str_v(decodeStringLit(tree.stringLiterals.items[idx as i64]));
             case .null_literal: return .null_v;
+            case .force_unwrap: |inner| {
+                iv := evalConst(ctx, modId, scopeId, inner, subst);
+                match iv {
+                    case .opt_v: |oidx| {
+                        oc := ctx.optConsts.items[oidx as i64];
+                        if oc.hasValue { return oc.payload; }
+                        return .none;
+                    }
+                    else: return .none;
+                }
+            }
             case .enum_literal: |name| return .host_tag(name);
             case .comptime_expr: |inner| return evalRunExpr(ctx, modId, scopeId, inner);
             case .cast_expr: |idx| {
@@ -1201,7 +1729,32 @@ sema_ct :: scope {
             }
             case .field_access: |idx| {
                 fa := tree.fieldAccesses.items[idx as i64];
+                if tid := sema_types.resolveTypeInfoType(ctx, modId, scopeId, idx, subst) {
+                    return .type_v(tid);
+                }
                 match tree.nodes.items[fa.object as i64].data {
+                    case .field_access: |innerIdx| {
+                        ifa := tree.fieldAccesses.items[innerIdx as i64];
+                        if tid := sema_types.extractTypeInfoTarget(ctx, modId, scopeId, ifa.object, subst) {
+                            tr := ctx.irMod.types.types.items[tid as i64];
+                            if (slice.equal(ifa.field, "array") and tr.kind == .array) or (slice.equal(ifa.field, "vector") and tr.kind == .vector) {
+                                if slice.equal(fa.field, "len") { return .int_v(tr.count as i64); }
+                            }
+                        }
+                        if slice.equal(ifa.field, "fields") and slice.equal(fa.field, "len") {
+                            match tree.nodes.items[ifa.object as i64].data {
+                                case .field_access: |kIdx| {
+                                    kfa := tree.fieldAccesses.items[kIdx as i64];
+                                    if tid := sema_types.extractTypeInfoTarget(ctx, modId, scopeId, kfa.object, subst) {
+                                        tr := ctx.irMod.types.types.items[tid as i64];
+                                        if slice.equal(kfa.field, "struct") and tr.kind == .struct_ty { return .int_v(tr.fields.len); }
+                                        if slice.equal(kfa.field, "enum") and tr.kind == .enum_ty { return .int_v(tr.variants.len); }
+                                    }
+                                }
+                                else: {}
+                            }
+                        }
+                    }
                     case .identifier: |idIdx| {
                         if slice.equal(tree.identifiers.items[idIdx as i64].name, "@comptime") {
                             if slice.equal(fa.field, "active") { return .bool_v(false); }
@@ -1224,14 +1777,30 @@ sema_ct :: scope {
                     case .arch_tag: |tv| return .host_tag(tv);
                     case .unknown: {}
                 }
-                if slice.equal(fa.field, "min") or slice.equal(fa.field, "max") {
+                if slice.equal(fa.field, "min") or slice.equal(fa.field, "max") or slice.equal(fa.field, "inf") or slice.equal(fa.field, "nan") or slice.equal(fa.field, "minPositive") or slice.equal(fa.field, "epsilon") {
                     if tid := sema_types.resolveConcreteType(ctx, modId, scopeId, fa.object, subst) {
-                        if ctx.irMod.types.isInt(tid) {
+                        if ctx.irMod.types.isInt(tid) and (slice.equal(fa.field, "min") or slice.equal(fa.field, "max")) {
                             lim := sema_types.intLimit(*ctx.irMod.types, tid, slice.equal(fa.field, "max"));
                             if !ctx.irMod.types.isSigned(tid) and ctx.irMod.types.intBitWidth(tid) >= 64 {
                                 return .uint_v(@reinterpret(u64, lim));
                             }
                             return .int_v(lim);
+                        }
+                        if tid == ir_types.TYPE_F32 {
+                            if slice.equal(fa.field, "inf") { return .f32_v(@reinterpret(f32, 0x7F800000 as u32)); }
+                            if slice.equal(fa.field, "nan") { return .f32_v(@reinterpret(f32, 0x7FC00000 as u32)); }
+                            if slice.equal(fa.field, "max") { return .f32_v(@reinterpret(f32, 0x7F7FFFFF as u32)); }
+                            if slice.equal(fa.field, "min") { return .f32_v(@reinterpret(f32, 0xFF7FFFFF as u32)); }
+                            if slice.equal(fa.field, "minPositive") { return .f32_v(@reinterpret(f32, 0x00800000 as u32)); }
+                            if slice.equal(fa.field, "epsilon") { return .f32_v(@reinterpret(f32, 0x34000000 as u32)); }
+                        }
+                        if tid == ir_types.TYPE_F64 {
+                            if slice.equal(fa.field, "inf") { return .float_v(@reinterpret(f64, 0x7FF0000000000000 as u64)); }
+                            if slice.equal(fa.field, "nan") { return .float_v(@reinterpret(f64, 0x7FF8000000000000 as u64)); }
+                            if slice.equal(fa.field, "max") { return .float_v(@reinterpret(f64, 0x7FEFFFFFFFFFFFFF as u64)); }
+                            if slice.equal(fa.field, "min") { return .float_v(@reinterpret(f64, 0xFFEFFFFFFFFFFFFF as u64)); }
+                            if slice.equal(fa.field, "minPositive") { return .float_v(@reinterpret(f64, 0x0010000000000000 as u64)); }
+                            if slice.equal(fa.field, "epsilon") { return .float_v(@reinterpret(f64, 0x3CB0000000000000 as u64)); }
                         }
                     }
                 }
@@ -1299,6 +1868,32 @@ sema_ct :: scope {
                     else: {}
                 }
                 bo := tree.binaryOps.items[idx as i64];
+                if bo.op == .is_op {
+                    lhsTyOpt := sema_types.resolveConcreteType(ctx, modId, scopeId, bo.lhs, subst);
+                    if lhsTyOpt == null {
+                        lv0 := evalConst(ctx, modId, scopeId, bo.lhs, subst);
+                        match lv0 {
+                            case .type_v: |tv| { lhsTyOpt = tv; }
+                            else: {}
+                        }
+                    }
+                    tid := lhsTyOpt ?? return .none;
+                    catName : ?string = null;
+                    match tree.nodes.items[bo.rhs as i64].data {
+                        case .identifier: |idIdx| { catName = tree.identifiers.items[idIdx as i64].name; }
+                        case .type_expr: |teIdx| { catName = tree.typeExprs.items[teIdx as i64].name; }
+                        else: {}
+                    }
+                    if cn := catName {
+                        if matched := sema_types.typeMatchesCategory(*ctx.irMod.types, tid, cn) {
+                            return .bool_v(matched);
+                        }
+                    }
+                    if rTy := sema_types.resolveConcreteType(ctx, modId, scopeId, bo.rhs, subst) {
+                        return .bool_v(sema_types.sameType(*ctx.irMod.types, tid, rTy));
+                    }
+                    return .none;
+                }
                 lv := evalConst(ctx, modId, scopeId, bo.lhs, subst);
                 rv := evalConst(ctx, modId, scopeId, bo.rhs, subst);
                 if bo.op == .and_op {
@@ -1326,41 +1921,7 @@ sema_ct :: scope {
                     }
                 }
                 if bo.op == .eq or bo.op == .neq {
-                    eqOpt : ?bool = null;
-                    match lv {
-                        case .host_tag: |ls| {
-                            match rv {
-                                case .host_tag: |rs| { eqOpt = slice.equal(ls, rs); }
-                                else: {}
-                            }
-                        }
-                        case .int_v: |li| {
-                            match rv {
-                                case .int_v: |ri| { eqOpt = li == ri; }
-                                else: {}
-                            }
-                        }
-                        case .bool_v: |lb| {
-                            match rv {
-                                case .bool_v: |rb| { eqOpt = lb == rb; }
-                                else: {}
-                            }
-                        }
-                        case .str_v: |ls| {
-                            match rv {
-                                case .str_v: |rs| { eqOpt = slice.equal(ls, rs); }
-                                else: {}
-                            }
-                        }
-                        case .type_v: |lt| {
-                            match rv {
-                                case .type_v: |rt| { eqOpt = sema_types.sameType(*ctx.irMod.types, lt, rt); }
-                                else: {}
-                            }
-                        }
-                        else: {}
-                    }
-                    if eq := eqOpt {
+                    if eq := comptimeValsEqual(ctx, lv, rv) {
                         return .bool_v(if bo.op == .eq then eq else !eq);
                     }
                     return .none;
