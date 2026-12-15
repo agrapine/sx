@@ -1332,27 +1332,41 @@ private resPendingOut :: (ctx: *void) -> i64 {
     return c.outLen - c.outSent + rs.resPendingLen;
 }
 
+private resClampMs :: (ms: i64) -> i64 {
+    if ms < 1 { return 1; }
+    if ms > TIMEOUT_MS_MAX { return TIMEOUT_MS_MAX; }
+    return ms;
+}
+
 private resSetIdleMs :: (ctx: *void, ms: ?i64) {
     rs : *ResState = ctx;
     c := resLive(rs) ?? { return; };
-    rs.resIdleMs = ms;
     srv := rs.resSrv;
-    rs.resIdleAt = null;
-    if m := ms { rs.resIdleAt = srv.deadlineIn(m); }
+    if m := ms {
+        step := resClampMs(m);
+        rs.resIdleMs = step;
+        rs.resIdleAt = srv.resDeadlineIn(step);
+    } else {
+        rs.resIdleMs = null;
+        rs.resIdleAt = null;
+    }
     srv.resArm(rs.resSlot, c, c.ext?!);
 }
 
 private resSetWriteMs :: (ctx: *void, ms: ?i64) {
     rs : *ResState = ctx;
     c := resLive(rs) ?? { return; };
-    rs.resWriteMs = ms;
+    srv := rs.resSrv;
     // A send that waits starts the new interval from now.
     if m := ms {
-        if rs.resWriteAt != null { rs.resWriteAt = rs.resSrv.deadlineIn(m); }
+        step := resClampMs(m);
+        rs.resWriteMs = step;
+        if rs.resWriteAt != null { rs.resWriteAt = srv.resDeadlineIn(step); }
     } else {
+        rs.resWriteMs = null;
         rs.resWriteAt = null;
     }
-    rs.resSrv.resArm(rs.resSlot, c, c.ext?!);
+    srv.resArm(rs.resSlot, c, c.ext?!);
 }
 
 private resCloseAfterOut :: (ctx: *void) {
@@ -2801,7 +2815,7 @@ WorkerServer :: struct {
         if c.state == CONN_FREE { return; }
         self.wheelUnlink(slot);
         if self.wheelCount == 0 {
-            now := self.deadlineIn(0);
+            now := event.deadlineIn(0);
             if now > self.wheelNow { self.wheelNow = now; }
         }
         self.wheelFile(slot, dl);
@@ -2822,6 +2836,15 @@ WorkerServer :: struct {
             return;
         };
         dl := self.deadlineIn(n);
+        if b := c.wheelBucket {
+            if b < WHEEL_DUE and dl >= c.wheelAt {
+                c.deadline = dl as @int(63, .signed);
+                return;
+            }
+        }
+        now := event.deadlineIn(0);
+        if now < self.wheelNow { now = self.wheelNow; }
+        dl = now + n;
         c.deadline = dl as @int(63, .signed);
         self.armSlot(slot, c, dl);
     }
@@ -2832,9 +2855,20 @@ WorkerServer :: struct {
         self.wheelUnlink(slot);
     }
 
-    // `event.deadlineIn(ms)`, from the tick of the worker of the shard.
+    // `event.deadlineIn(ms)`, from the tick of the worker of the shard,
+    // never before the last tick of the wheel.
     deadlineIn :: (self: *WorkerServer, ms: i64) -> i64 {
-        return evm.evented.tickOf(self.worker) / 1000000 + ms;
+        now := evm.evented.tickOf(self.worker) / 1000000;
+        if now < self.wheelNow { now = self.wheelNow; }
+        return now + ms;
+    }
+
+    // Live monotonic deadline for a resident timer, after `wheelNow`.
+    resDeadlineIn :: (self: *WorkerServer, ms: i64) -> i64 {
+        step := resClampMs(ms);
+        now := event.deadlineIn(0);
+        if now < self.wheelNow { now = self.wheelNow; }
+        return now + step;
     }
 
     // The deadline the sweep enforces for the current state of the slot, or
@@ -7582,7 +7616,7 @@ WorkerServer :: struct {
     resWriteStart :: (self: *WorkerServer, slot: i64, c: *Conn, x: *ConnExt) {
         rs := x.res?!;
         if ms := rs.resWriteMs {
-            rs.resWriteAt = self.deadlineIn(ms);
+            rs.resWriteAt = self.resDeadlineIn(ms);
             self.resArm(slot, c, x);
         }
         self.resPressure(slot, c, x);
@@ -7642,6 +7676,7 @@ WorkerServer :: struct {
                 return;
             }
             if !self.resFlush(slot, c, x) { return; }
+            if !(readable and c.gen == gen and c.state == CONN_RESIDENT) { self.resArm(slot, c, x); }
         }
         if readable and c.gen == gen and c.state == CONN_RESIDENT {
             if c.has(.tlsWrWantRead) and c.outSent < c.outLen {
@@ -7720,7 +7755,7 @@ WorkerServer :: struct {
     resFeed :: (self: *WorkerServer, slot: i64, c: *Conn, x: *ConnExt, p: [*]u8, n: i64) -> bool {
         rs := x.res?!;
         if m := rs.resIdleMs {
-            rs.resIdleAt = self.deadlineIn(m);
+            rs.resIdleAt = self.resDeadlineIn(m);
         }
         f := rs.resOps?!.onBytes;
         inBuf := p == c.readBuf;
@@ -7843,7 +7878,7 @@ WorkerServer :: struct {
         x := c.ext?!;
         rs := x.res?!;
         if c.has(.resBusy) or c.has(.resKicking) { return; }
-        now := self.deadlineIn(0);
+        now := event.deadlineIn(0);
         if w := rs.resWriteAt {
             if w <= now {
                 countAdd(*self.stTimeouts, 1);

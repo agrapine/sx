@@ -1,0 +1,149 @@
+// A `.pinned` worker loop holding a resident WebSocket with an idle ping timer
+// advances the timer wheel on live monotonic time without spinning when a
+// yielding handler wakes the worker while its cached tick is stale.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+@import "modules/std/http/websocket.sx";
+@import "modules/std/atomic.sx";
+
+State :: struct {
+    mu: io.Mutex = .{};
+    ws: ?*websocket.Conn = null;
+    opened: atomic.Atomic(i64) = .{ value = 0 };
+}
+
+state : State = .{};
+
+onWsOpen :: (c: *websocket.Conn, ctx: *void) {
+    state.mu.lockUncancelable();
+    state.ws = c;
+    state.mu.unlock();
+    _ = state.opened.fetchAdd(1, .release);
+}
+
+onWsClose :: (c: *websocket.Conn, code: i64, ctx: *void) {
+    state.mu.lockUncancelable();
+    state.ws = null;
+    state.mu.unlock();
+}
+
+hWs :: (rc: *http.RouteCtx) {
+    websocket.accept(rc, .{
+        onOpen = onWsOpen,
+        onClose = onWsClose,
+        pingIntervalMs = 80,
+    });
+}
+
+hStall :: (rc: *http.RouteCtx) {
+    state.mu.lockUncancelable();
+    ws := state.ws;
+    state.mu.unlock();
+    // Detach the handler and wake `driveWorker` first so `onInlineDetach`
+    // caches `tickOf(worker)` before live time crosses the idle deadline.
+    if c := ws { c.sendText("first") catch {}; }
+    io.yield();
+    // Advance live monotonic time past the 80 ms idle deadline without polling
+    // the OS loop, then wake `driveWorker` so `sweepDeadlines` runs with a
+    // stale cached tick.
+    until := time.monoNs() + 110_000_000;
+    while time.monoNs() < until {}
+    if c := ws { c.sendText("kick") catch {}; }
+    io.yield();
+    rc.resp.body = "stalled";
+}
+
+hOk :: (rc: *http.RouteCtx) {
+    rc.resp.body = "ok";
+}
+
+srvEntry :: (arg: *void) -> *void @abi(.c) {
+    srv : *http.Server = arg;
+    ev : io.Evented = .{ threadLimit = 0, mode = .pinned };
+    ev.setup() catch { @panic("no setup of io.Evented"); };
+    push .{ io = *ev } { srv.run(); }
+    ev.deinit();
+    return null;
+}
+
+contains :: (hay: string, needle: string) -> bool {
+    if needle.len > hay.len { return false; }
+    i : i64 = 0;
+    while i + needle.len <= hay.len {
+        if hay[i .. i + needle.len] == needle { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+httpGet :: (port: i64, path: string, wantBody: string, timeoutMs: i64) -> bool {
+    addr := socket.sockaddrIn(port, 0x0100007F);
+    fd := socket.connect(*addr) catch { return false; };
+    defer c.close(fd);
+    req := format("GET {} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", path);
+    defer mem.free(context.allocator, req);
+    if c.write(fd, req.ptr, req.len) != req.len { return false; }
+    buf : [512]u8 = ---;
+    got : i64 = 0;
+    deadline := time.monoNs() + timeoutMs * 1_000_000;
+    while got < 512 {
+        if !(socket.awaitReady(fd, .read, deadline) catch false) { return false; }
+        n := c.read(fd, *buf[got], 512 - got);
+        if n <= 0 { break; }
+        got += n;
+    }
+    resp := string{ ptr = *buf[0], len = got };
+    return contains(resp, "200 OK") and contains(resp, wantBody);
+}
+
+main :: () -> i64 {
+    router := http.Router.init(0);
+    defer router.deinit();
+    router.get("/ws", hWs);
+    router.get("/stall", hStall);
+    router.get("/ok", hOk);
+    srv, e := http.Server.init(.{ port = 0, bindAddr = "127.0.0.1", maxConn = 8 }, *router);
+    if e { print("server init failed\n"); return 1; }
+    t, te := thread.Thread.spawn(srvEntry, *srv);
+    if te { print("thread spawn failed\n"); srv.close(); return 1; }
+
+    url := format("ws://127.0.0.1:{}/ws", srv.cfg.port);
+    defer mem.free(context.allocator, url);
+    ws, we := websocket.connect(url, "", .{ connectTimeoutMs = 2000, ioTimeoutMs = 2000 });
+    if we {
+        print("ws connect failed\n");
+        srv.stop();
+        t.join();
+        srv.close();
+        return 1;
+    }
+    waited := 0;
+    while state.opened.load(.acquire) == 0 and waited < 1000 {
+        c.usleep(1000);
+        waited += 1;
+    }
+
+    stallOk := httpGet(srv.cfg.port, "/stall", "stalled", 1500);
+    followOk := httpGet(srv.cfg.port, "/ok", "ok", 1500);
+    if !stallOk or !followOk {
+        print("stall answered: {}\n", stallOk);
+        print("follow-up answered: {}\n", followOk);
+        c.exit(1);
+    }
+
+    m1, me1 := ws.recv(1500);
+    firstOk := !me1 and m1.kind == .text and m1.text == "first";
+    if !me1 { m1.deinit(); }
+    m2, me2 := ws.recv(1500);
+    kickOk := !me2 and m2.kind == .text and m2.text == "kick";
+    if !me2 { m2.deinit(); }
+    ws.close(1000) catch {};
+    srv.stop();
+    t.join();
+    srv.close();
+
+    print("stall answered: {}\n", stallOk);
+    print("follow-up answered: {}\n", followOk);
+    print("messages received: {}\n", firstOk and kickOk);
+    0
+}
