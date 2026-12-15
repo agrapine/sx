@@ -202,10 +202,14 @@ with tempfile.TemporaryDirectory(prefix="sx-fp-") as td:
     assert_static_elf(gen3, "sx_gen3")
 
     h1, h2, h3 = sha256_file(gen1), sha256_file(gen2), sha256_file(gen3)
-    if open(gen2, "rb").read() != open(gen3, "rb").read():
+    with open(gen1, "rb") as f1, open(gen2, "rb") as f2, open(gen3, "rb") as f3:
+        b1, b2, b3 = f1.read(), f2.read(), f3.read()
+    if b1 != b2:
+        sys.stderr.write(f"FAIL [fixed-point]: sx_gen1 ({h1}) != sx_gen2 ({h2})\n")
+        sys.exit(1)
+    if b2 != b3:
         sys.stderr.write(f"FAIL [fixed-point]: sx_gen2 ({h2}) != sx_gen3 ({h3})\n")
         sys.exit(1)
-    three_gen_match = (open(gen1, "rb").read() == open(gen2, "rb").read())
 
     # sx_gen2 compiles all four other compiler tools (boot_lint, sx-parse, sx-native, sx-llvm).
     bl_bin = os.path.join(td, "boot_lint_gen2")
@@ -580,7 +584,6 @@ with tempfile.TemporaryDirectory(prefix="sx-fp-") as td:
         "gen2_sha256": h2,
         "gen3_sha256": h3,
         "gen2_size": os.path.getsize(gen2),
-        "three_gen_match": three_gen_match,
         "compiler_file_count": len(comp_files),
         "ast_b64": ast_b64,
         "ll_b64": ll_b64,
@@ -617,8 +620,7 @@ payload = json.loads(proc.stdout.decode())
 print(f"selfhost_fixedpoint: sx_gen1 sha256={payload['gen1_sha256']}")
 print(f"selfhost_fixedpoint: sx_gen2 sha256={payload['gen2_sha256']} ({payload['gen2_size']} B)")
 print(f"selfhost_fixedpoint: sx_gen3 sha256={payload['gen3_sha256']}")
-match_note = "gen1 == gen2 == gen3" if payload["three_gen_match"] else "gen2 == gen3"
-print(f"selfhost_fixedpoint: BIT-IDENTICAL FIXED POINT ({match_note}, zero Zig, zero libc)")
+print("selfhost_fixedpoint: BIT-IDENTICAL FIXED POINT (gen1 == gen2 == gen3, zero Zig, zero libc)")
 
 got_ast = base64.b64decode(payload["ast_b64"])
 if got_ast != prod_ast_bytes:
