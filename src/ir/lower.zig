@@ -4338,7 +4338,23 @@ pub const Lowering = struct {
         return cur;
     }
 
-    pub fn unwrapNarrowedRef(self: *Lowering, ref: Ref, ty: TypeId) struct { ref: Ref, ty: TypeId } {
+    pub fn narrowedOptionalType(self: *Lowering, node: *const ast.Node, ty: TypeId) TypeId {
+        if (node.data != .identifier) return ty;
+        var depth = self.provenDepth(node.data.identifier.name);
+        var cur = ty;
+        while (depth > 0 and !cur.isBuiltin()) : (depth -= 1) {
+            const info = self.module.types.get(cur);
+            if (info != .optional) break;
+            const child = info.optional.child;
+            if (child.isBuiltin() or self.module.types.get(child) != .optional) break;
+            cur = child;
+        }
+        return cur;
+    }
+
+    pub const NarrowedRef = struct { ref: Ref, ty: TypeId };
+
+    pub fn unwrapNarrowedRef(self: *Lowering, ref: Ref, ty: TypeId) NarrowedRef {
         var depth = self.narrowed_refs.get(ref) orelse return .{ .ref = ref, .ty = ty };
         var cur_ref = ref;
         var cur_ty = ty;
@@ -4346,6 +4362,21 @@ pub const Lowering = struct {
             const info = self.module.types.get(cur_ty);
             if (info != .optional) break;
             cur_ty = info.optional.child;
+            cur_ref = self.builder.optionalUnwrap(cur_ref, cur_ty);
+        }
+        return .{ .ref = cur_ref, .ty = cur_ty };
+    }
+
+    pub fn unwrapNarrowedOptionalRef(self: *Lowering, ref: Ref, ty: TypeId) NarrowedRef {
+        var depth = self.narrowed_refs.get(ref) orelse return .{ .ref = ref, .ty = ty };
+        var cur_ref = ref;
+        var cur_ty = ty;
+        while (depth > 0 and !cur_ty.isBuiltin()) : (depth -= 1) {
+            const info = self.module.types.get(cur_ty);
+            if (info != .optional) break;
+            const child = info.optional.child;
+            if (child.isBuiltin() or self.module.types.get(child) != .optional) break;
+            cur_ty = child;
             cur_ref = self.builder.optionalUnwrap(cur_ref, cur_ty);
         }
         return .{ .ref = cur_ref, .ty = cur_ty };

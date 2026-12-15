@@ -1842,21 +1842,12 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
     var obj_ty = self.inferExprType(fa.object);
 
     if (!obj_ty.isBuiltin() and self.narrowed_refs.contains(obj)) {
-        if (!fa.is_optional) {
-            const unwrapped = self.unwrapNarrowedRef(obj, obj_ty);
-            obj = unwrapped.ref;
-            obj_ty = unwrapped.ty;
-        } else {
-            var depth = self.narrowed_refs.get(obj).?;
-            while (depth > 0 and !obj_ty.isBuiltin()) : (depth -= 1) {
-                const info = self.module.types.get(obj_ty);
-                if (info != .optional) break;
-                const child = info.optional.child;
-                if (child.isBuiltin() or self.module.types.get(child) != .optional) break;
-                obj = self.builder.optionalUnwrap(obj, child);
-                obj_ty = child;
-            }
-        }
+        const unwrapped = if (fa.is_optional)
+            self.unwrapNarrowedOptionalRef(obj, obj_ty)
+        else
+            self.unwrapNarrowedRef(obj, obj_ty);
+        obj = unwrapped.ref;
+        obj_ty = unwrapped.ty;
     }
 
     // Auto-deref: if the object is a pointer to a struct, load through it
@@ -4061,7 +4052,7 @@ pub fn lowerNullCoalesce(self: *Lowering, nc: *const ast.NullCoalesce) Ref {
     const raw_lhs = self.lowerExpr(nc.lhs);
     const raw_lhs_ty = self.inferExprType(nc.lhs);
     if (self.isTypelessRecovery(raw_lhs)) {
-        const lhs_ty = self.narrowedType(nc.lhs, raw_lhs_ty);
+        const lhs_ty = self.narrowedOptionalType(nc.lhs, raw_lhs_ty);
         const payload_ty = if (!lhs_ty.isBuiltin() and self.module.types.get(lhs_ty) == .optional) self.module.types.get(lhs_ty).optional.child else .unresolved;
         const saved_target = self.target_type;
         self.target_type = payload_ty;
@@ -4069,7 +4060,7 @@ pub fn lowerNullCoalesce(self: *Lowering, nc: *const ast.NullCoalesce) Ref {
         self.target_type = saved_target;
         return self.recoveryAt(raw_lhs, payload_ty);
     }
-    const narrowed = self.unwrapNarrowedRef(raw_lhs, raw_lhs_ty);
+    const narrowed = self.unwrapNarrowedOptionalRef(raw_lhs, raw_lhs_ty);
     const lhs = narrowed.ref;
     const lhs_ty = narrowed.ty;
 
@@ -5354,12 +5345,14 @@ pub fn checkConditionType(self: *Lowering, ty: TypeId, span: ast.Span) bool {
 /// type error via `checkConditionType`; on rejection a placeholder `false` is
 /// returned so lowering can continue to surface the diagnostic.
 pub fn lowerBoolCondition(self: *Lowering, node: *const Node) Ref {
-    const ty = self.inferExprType(node);
+    const raw_ty = self.inferExprType(node);
+    const ty = self.narrowedOptionalType(node, raw_ty);
     if (!self.checkConditionType(ty, node.span)) {
         _ = self.lowerExpr(node); // still lower for side effects / further diagnostics
         return self.builder.constBool(false);
     }
-    const v = self.lowerRead(node);
+    const raw_v = self.lowerRead(node);
+    const v = self.unwrapNarrowedOptionalRef(raw_v, raw_ty).ref;
     if (ty == .unresolved) return v;
     const v_ty = self.builder.getRefType(v);
     return switch (self.module.types.get(ty)) {
@@ -5592,12 +5585,10 @@ pub fn lowerBinaryOp(self: *Lowering, node: *const Node) Ref {
         if (lhs_is_null or rhs_is_null) {
             const opt_node = if (rhs_is_null) bop.lhs else bop.rhs;
             const raw_ty = self.inferExprType(opt_node);
-            const opt_ty = self.narrowedType(opt_node, raw_ty);
+            const opt_ty = self.narrowedOptionalType(opt_node, raw_ty);
             // An `any` is null when it views no value: its type is `void`.
             if (opt_ty == .any) {
-                const raw_val = self.lowerExpr(opt_node);
-                const val = self.unwrapNarrowedRef(raw_val, raw_ty).ref;
-                const tag = self.builder.structGet(val, 1, .i64);
+                const tag = self.builder.structGet(self.lowerExpr(opt_node), 1, .i64);
                 const void_tag = self.builder.constInt(TypeId.void.index(), .i64);
                 const cmp_op: inst_mod.Op = if (bop.op == .eq) .{ .cmp_eq = .{ .lhs = tag, .rhs = void_tag } } else .{ .cmp_ne = .{ .lhs = tag, .rhs = void_tag } };
                 return self.builder.emit(cmp_op, .bool);
@@ -5606,7 +5597,7 @@ pub fn lowerBinaryOp(self: *Lowering, node: *const Node) Ref {
                 const info = self.module.types.get(opt_ty);
                 if (info == .optional) {
                     const raw_val = self.lowerExpr(opt_node);
-                    const opt_val = self.unwrapNarrowedRef(raw_val, raw_ty).ref;
+                    const opt_val = self.unwrapNarrowedOptionalRef(raw_val, raw_ty).ref;
                     const has = self.builder.emit(.{ .optional_has_value = .{ .operand = opt_val } }, .bool);
                     // == null → !has_value, != null → has_value
                     return if (bop.op == .eq) self.builder.emit(.{ .bool_not = .{ .operand = has } }, .bool) else has;
@@ -5632,7 +5623,7 @@ pub fn lowerBinaryOp(self: *Lowering, node: *const Node) Ref {
         if (null_on_rhs or null_on_lhs) {
             const other_node = if (null_on_rhs) bop.lhs else bop.rhs;
             const raw_other_ty = self.inferExprType(other_node);
-            var other_ty = self.narrowedType(other_node, raw_other_ty);
+            var other_ty = self.narrowedOptionalType(other_node, raw_other_ty);
             // Lower the non-null side first when its type isn't statically
             // inferable, and take the null's type from the lowered value —
             // never a guess.
@@ -5641,7 +5632,7 @@ pub fn lowerBinaryOp(self: *Lowering, node: *const Node) Ref {
                 pre_lowered = self.lowerExpr(other_node);
                 other_ty = self.builder.getRefType(pre_lowered.?);
             } else if (other_ty != raw_other_ty) {
-                pre_lowered = self.unwrapNarrowedRef(self.lowerExpr(other_node), raw_other_ty).ref;
+                pre_lowered = self.unwrapNarrowedOptionalRef(self.lowerExpr(other_node), raw_other_ty).ref;
             }
             if (other_ty != .void and other_ty != .unresolved) {
                 const saved_tt = self.target_type;
