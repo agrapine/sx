@@ -751,6 +751,53 @@ test "std/target/cpu.sx declares the fields of src/cpu_features.zig, in its orde
     }
 }
 
+test "compiler/cpu_features.sx declares the entries of src/cpu_features.zig, in its order" {
+    const cpu_features = @import("cpu_features.zig");
+    const corpus_paths = @import("corpus_paths");
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try std.fs.path.join(a, &.{ corpus_paths.build_root, "compiler/cpu_features.sx" });
+    const src = try std.Io.Dir.readFileAlloc(.cwd(), io, path, a, .limited(1 << 20));
+
+    const arch_head = "\n    Arch :: enum u8 {\n";
+    const arch_start = (std.mem.indexOf(u8, src, arch_head) orelse return error.ArchMissing) + arch_head.len;
+    var arch_lines = std.mem.splitScalar(u8, src[arch_start..], '\n');
+    const arch_values = std.enums.values(cpu_features.Arch);
+    var ai: usize = 0;
+    while (arch_lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " ");
+        if (std.mem.eql(u8, trimmed, "}")) break;
+        try std.testing.expect(ai < arch_values.len);
+        const want = try std.fmt.allocPrint(a, "{s} = {d};", .{ @tagName(arch_values[ai]), @intFromEnum(arch_values[ai]) });
+        try std.testing.expectEqualStrings(want, trimmed);
+        ai += 1;
+    } else return error.ArchUnterminated;
+    try std.testing.expectEqual(arch_values.len, ai);
+
+    const table_head = try std.fmt.allocPrint(a, "\n    FEATURES : [{d}]Feature : .[\n", .{cpu_features.features.len});
+    const table_start = (std.mem.indexOf(u8, src, table_head) orelse return error.TableMissing) + table_head.len;
+    var lines = std.mem.splitScalar(u8, src[table_start..], '\n');
+    var i: usize = 0;
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " ");
+        if (std.mem.eql(u8, trimmed, "];")) break;
+        try std.testing.expect(i < cpu_features.features.len);
+        const f = cpu_features.features[i];
+        const want = try std.fmt.allocPrint(
+            a,
+            ".{{ arch = .{s}, sxName = \"{s}\", llvmName = \"{s}\", userspace = {s} }},",
+            .{ @tagName(f.arch), f.sx_name, f.llvm_name, if (f.userspace) "true" else "false" },
+        );
+        try std.testing.expectEqualStrings(want, trimmed);
+        i += 1;
+    } else return error.TableUnterminated;
+    try std.testing.expectEqual(cpu_features.features.len, i);
+}
+
 /// The `name: type` lines of the top-level `name :: struct { … }` in `src`.
 fn structFields(a: std.mem.Allocator, src: []const u8, name: []const u8, out: *std.ArrayList([]const u8)) !void {
     const head = try std.fmt.allocPrint(a, "\n{s} :: struct {{\n", .{name});
