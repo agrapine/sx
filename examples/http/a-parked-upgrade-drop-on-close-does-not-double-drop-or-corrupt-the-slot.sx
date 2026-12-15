@@ -1,0 +1,140 @@
+// When `connClose` drops an unhanded `Upgrade` whose `drop` parks on a worker
+// loop, the slot is already freed and unlinked from the deadline wheel before
+// `drop` runs: a deadline sweep, follow-up connection, or server stop does not
+// call `drop` twice or corrupt the slot list.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+@import "modules/std/atomic.sx";
+
+Flags :: struct {
+    routed: atomic.Atomic(bool) = .{ value = false };
+    drops: atomic.Atomic(i64) = .{ value = 0 };
+    dropEntered: atomic.Atomic(bool) = .{ value = false };
+    dropDone: atomic.Atomic(bool) = .{ value = false };
+    pad: string = "";
+}
+
+take :: (state: *void, link: http.Link) {
+    _ := state;
+    socks : [1]i64 = .[link.fd as i64];
+    context.io.netClose(socks[0 .. 1]);
+}
+
+drop :: (state: *void) {
+    f : *Flags = state;
+    _ = f.drops.fetchAdd(1, .acqRel);
+    f.dropEntered.store(true, .release);
+    io.sleep(io.ms(120)) catch {};
+    f.dropDone.store(true, .release);
+}
+
+route :: (f: *Flags, req: *http.Request, resp: *http.Response) {
+    if req.path == "/up" {
+        f.routed.store(true, .release);
+        resp.status = 101;
+        resp.addHeader("Upgrade", "probe");
+        resp.addHeader("Connection", "Upgrade");
+        resp.extraHeaders = concat(resp.extraHeaders, f.pad);
+        resp.upgrade = .{ take = take, drop = drop, state = f };
+        return;
+    }
+    resp.body = "ok";
+}
+
+contains :: (hay: string, needle: string) -> bool {
+    if needle.len > hay.len { return false; }
+    i : i64 = 0;
+    while i + needle.len <= hay.len {
+        if hay[i .. i + needle.len] == needle { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+getOk :: (port: i64) -> bool {
+    to, ok := socket.parseAddr("127.0.0.1", port);
+    if !ok { return false; }
+    client := context.io.netConnectIp(*to, .{}) catch { return false; };
+    defer {
+        socks : [1]i64 = .[client.handle];
+        context.io.netClose(socks[0 .. 1]);
+    }
+    req := "GET /ok HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+    _ = context.io.operate(.netSend(.{ handle = client.handle, data = req[0 .. req.len] })) catch { return false; };
+    buf : [256]u8 = ---;
+    got : i64 = 0;
+    while got < 256 {
+        parts : [1][]u8 = .[buf[got .. 256]];
+        n := io.operateTimeout(.netRead(.{ handle = client.handle, data = parts[0 .. 1] }), io.ms(1500)) catch { return false; };
+        if n <= 0 { break; }
+        got += n;
+    }
+    resp := string{ ptr = *buf[0], len = got };
+    return contains(resp, "200 OK") and contains(resp, "ok");
+}
+
+main :: () -> i64 {
+    PAD :: 4 * 1024 * 1024;
+    raw := context.allocator.allocBytes(PAD + 9, 1);
+    pad := string{ ptr = raw as [*]u8, len = PAD + 9 };
+    head := "X-Pad: ";
+    i : i64 = 0;
+    while i < head.len { pad.ptr[i] = head[i]; i += 1; }
+    while i < PAD + 7 { pad.ptr[i] = 'a'; i += 1; }
+    pad.ptr[PAD + 7] = '\r';
+    pad.ptr[PAD + 8] = '\n';
+
+    flags : Flags = .{ pad = pad };
+    ev : io.Evented = .{ threadLimit = 0, mode = .pinned };
+    ev.setup() catch { return 1; };
+    push .{ io = *ev } {
+        srv, e := http.Server.init(.{
+            port = 0,
+            bindAddr = "127.0.0.1",
+            maxConn = 4,
+            timeoutRequestMs = 30,
+            shutdownTimeoutMs = 20,
+        }, |req: *http.Request, resp: *http.Response|_{ f = *flags } route(f, req, resp));
+        if e { return 1; }
+        ps := *srv;
+        g : io.Group = .{};
+        g.async(||_{ ps } { ps.run(); });
+
+        to, ok := socket.parseAddr("127.0.0.1", srv.cfg.port);
+        if !ok { return 1; }
+        client := context.io.netConnectIp(*to, .{}) catch { return 1; };
+        req := "GET /up HTTP/1.1\r\nHost: t\r\nUpgrade: probe\r\nConnection: Upgrade\r\n\r\n";
+        _ = context.io.operate(.netSend(.{ handle = client.handle, data = req[0 .. req.len] })) catch { return 1; };
+        // Wait for the route to run and stall in CONN_WRITING, then close
+        // without reading so the peer resets and triggers `connClose`.
+        rwaits := 0;
+        while !flags.routed.load(.acquire) and rwaits < 500 {
+            io.sleep(io.ms(2)) catch {};
+            rwaits += 1;
+        }
+        io.sleep(io.ms(10)) catch {};
+        socks : [1]i64 = .[client.handle];
+        context.io.netClose(socks[0 .. 1]);
+
+        waits := 0;
+        while !flags.dropEntered.load(.acquire) and waits < 500 {
+            io.sleep(io.ms(2)) catch {};
+            waits += 1;
+        }
+        // Let the 30 ms request deadline pass while `drop` is still parked.
+        io.sleep(io.ms(50)) catch {};
+        ok1 := getOk(srv.cfg.port);
+        ok2 := getOk(srv.cfg.port);
+
+        srv.stop();
+        g.await() catch {};
+        afterDrop := flags.dropDone.load(.acquire);
+        print("drop count: {}\n", flags.drops.load(.acquire));
+        print("follow-up requests ok: {}\n", ok1 and ok2);
+        print("run returned after drop: {}\n", afterDrop);
+        srv.close();
+    }
+    ev.deinit();
+    context.allocator.deallocBytes(raw);
+    0
+}
