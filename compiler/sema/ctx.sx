@@ -28,7 +28,23 @@ sema_ctx :: scope {
         host_tag: string;
         null_v;
         void_v;
+        opt_v: u32;
+        fn_val_v: u32;
     }
+
+    OptConst :: struct {
+        ty: u32 = 0;
+        hasValue: bool = false;
+        payload: ComptimeVal = .none;
+    }
+
+    SpecEntry :: struct {
+        modId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+        recursiveDepth: u32 = 0;
+    }
+
+    SPEC_RECURSION_LIMIT : u32 : 1024;
 
     PackElemVal :: struct {
         ref: u32 = 0;
@@ -100,6 +116,7 @@ sema_ctx :: scope {
         hasPrivateFields: bool = false;
         fieldsReady: bool = false;
         isLambdaEnv: bool = false;
+        isGenericFnVal: bool = false;
         lambdaNodeId: ast.NodeId = 0;
         lambdaTrampolineFid: ?u32 = null;
         lambdaClosureTy: ?u32 = null;
@@ -209,6 +226,7 @@ sema_ctx :: scope {
         scopeDepth: i64 = 0;
         modId: u32 = 0;
         scopeId: u32 = 0;
+        provenPresent: List(?string) = .{};
     }
 
     LoopFrame :: struct {
@@ -224,12 +242,26 @@ sema_ctx :: scope {
         declNodeId: ?ast.NodeId = null;
     }
 
+    RetCallableSource :: enum u8 {
+        fn_ptr = 0;
+        lambda_lit = 1;
+    }
+
+    RhsEndedEntry :: struct {
+        nodeId: ast.NodeId = 0;
+        name: string = "";
+    }
+
     FnState :: struct {
         active: bool = false;
         fid: u32 = 0;
         modId: u32 = 0;
         scopeId: u32 = 0;
         retTy: u32 = ir_types.TYPE_VOID;
+        retTyPending: bool = false;
+        retIsGeneric: bool = false;
+        retCallableSrc: ?RetCallableSource = null;
+        retCallableNode: ?ast.NodeId = null;
         hasImplicitCtx: bool = false;
         ctxPtrRef: ?u32 = null;
         subst: TypeSubst = .{};
@@ -246,6 +278,8 @@ sema_ctx :: scope {
         callerSite: ?CallerSite = null;
         provenNoErr: List(string) = .{};
         provenPresent: List(?string) = .{};
+        addrTaken: List(string) = .{};
+        rhsEnded: List(RhsEndedEntry) = .{};
         errShapeKey: ?string = null;
     }
 
@@ -317,6 +351,9 @@ sema_ctx :: scope {
 
         aliasVisiting: List(string) = .{};
         constVisiting: List(string) = .{};
+        optConsts: List(OptConst) = .{};
+        genericFnValTypes: ir_types.StrMap = .{};
+        activeSpecs: List(SpecEntry) = .{};
         inferredErrShapeKeys: List(string) = .{};
         inferredErrShapeTags: List(u32) = .{};
 
@@ -398,9 +435,52 @@ sema_ctx :: scope {
             }
         }
 
+        makeOptConst :: (self: *SemaCtx, ty: u32, hasVal: bool, pay: ComptimeVal) -> u32 {
+            id := self.optConsts.len as u32;
+            self.optConsts.append(OptConst{ ty = ty, hasValue = hasVal, payload = pay });
+            return id;
+        }
+
+        enterSpecialization :: (self: *SemaCtx, modId: u32, fnNodeId: ast.NodeId, fnName: string, callModId: u32, callNid: ast.NodeId) -> bool {
+            depth : u32 = 0;
+            i := self.activeSpecs.len;
+            while i > 0 {
+                i -= 1;
+                e := self.activeSpecs.items[i];
+                if e.modId == modId and e.nodeId == fnNodeId {
+                    if e.recursiveDepth == SPEC_RECURSION_LIMIT {
+                        msgBuf := List(u8).withCapacity(fnName.len + 64);
+                        ir_types.appendStr(*msgBuf, "call to '");
+                        ir_types.appendStr(*msgBuf, fnName);
+                        ir_types.appendStr(*msgBuf, "' exceeds the limit of ");
+                        ir_types.appendU32(*msgBuf, SPEC_RECURSION_LIMIT);
+                        ir_types.appendStr(*msgBuf, " nested recursive specializations");
+                        self.setErrAt(callModId, callNid, msgBuf.items);
+                        return false;
+                    }
+                    depth = e.recursiveDepth + 1;
+                    break;
+                }
+            }
+            self.activeSpecs.append(SpecEntry{ modId = modId, nodeId = fnNodeId, recursiveDepth = depth });
+            return true;
+        }
+
+        leaveSpecialization :: (self: *SemaCtx) {
+            _ = self.activeSpecs.pop();
+        }
+
         structInfoFor :: (self: *SemaCtx, tid: u32) -> ?*StructTypeInfo {
             if idx := self.typeToStruct.get(SemaCtx.u32Key(tid)) {
                 p : *StructTypeInfo = *self.structInfos.items[idx as i64];
+                return p;
+            }
+            return null;
+        }
+
+        enumInfoFor :: (self: *SemaCtx, tid: u32) -> ?*EnumTypeInfo {
+            if idx := self.typeToEnum.get(SemaCtx.u32Key(tid)) {
+                p : *EnumTypeInfo = *self.enumInfos.items[idx as i64];
                 return p;
             }
             return null;
@@ -439,6 +519,7 @@ sema_ctx :: scope {
         }
 
         addLocal :: (self: *SemaCtx, lv: LocalVar) {
+            self.clearProvenPresent(lv.name);
             self.fnState.locals.append(lv);
         }
 
@@ -466,6 +547,10 @@ sema_ctx :: scope {
 
         ensureWriteExtern :: (self: *SemaCtx) -> u32 {
             if fid := self.writeExternFid { return fid; }
+            if existing := self.irMod.externByName.get("write") {
+                self.writeExternFid = existing;
+                return existing;
+            }
             pVoid := self.irMod.types.pointerTo(ir_types.TYPE_VOID);
             params : [3]sxir.ParamRec = .[
                 sxir.ParamRec{ name = self.irMod.types.internString("fd"), ty = ir_types.TYPE_I32 },
@@ -480,6 +565,10 @@ sema_ctx :: scope {
 
         ensureMallocExtern :: (self: *SemaCtx) -> u32 {
             if fid := self.mallocExternFid { return fid; }
+            if existing := self.irMod.externByName.get("malloc") {
+                self.mallocExternFid = existing;
+                return existing;
+            }
             pVoid := self.irMod.types.pointerTo(ir_types.TYPE_VOID);
             params : [1]sxir.ParamRec = .[
                 sxir.ParamRec{ name = self.irMod.types.internString("size"), ty = ir_types.TYPE_I64 },
@@ -492,6 +581,10 @@ sema_ctx :: scope {
 
         ensureFreeExtern :: (self: *SemaCtx) -> u32 {
             if fid := self.freeExternFid { return fid; }
+            if existing := self.irMod.externByName.get("free") {
+                self.freeExternFid = existing;
+                return existing;
+            }
             pVoid := self.irMod.types.pointerTo(ir_types.TYPE_VOID);
             params : [1]sxir.ParamRec = .[
                 sxir.ParamRec{ name = self.irMod.types.internString("ptr"), ty = pVoid },
@@ -504,6 +597,10 @@ sema_ctx :: scope {
 
         ensureAbortExtern :: (self: *SemaCtx) -> u32 {
             if fid := self.abortExternFid { return fid; }
+            if existing := self.irMod.externByName.get("abort") {
+                self.abortExternFid = existing;
+                return existing;
+            }
             params : [0]sxir.ParamRec = .[];
             fid := self.irMod.declareExtern("abort", params[0..0], ir_types.TYPE_NORETURN, .c_cc, false);
             self.syncFuncInfo(fid, "abort", params[0..0], ir_types.TYPE_NORETURN, false, true, false);
@@ -543,15 +640,30 @@ sema_ctx :: scope {
             return false;
         }
 
-        isProvenPresent :: (self: *SemaCtx, name: string) -> bool {
+        provenPresentCount :: (self: *SemaCtx, name: string) -> i64 {
+            cnt : i64 = 0;
             i : i64 = 0;
             while i < self.fnState.provenPresent.len {
                 if pn := self.fnState.provenPresent.items[i] {
-                    if slice.equal(pn, name) { return true; }
+                    if slice.equal(pn, name) { cnt += 1; }
                 }
                 i += 1;
             }
-            return false;
+            return cnt;
+        }
+
+        isProvenPresent :: (self: *SemaCtx, name: string) -> bool {
+            return self.provenPresentCount(name) > 0;
+        }
+
+        cloneProvenPresent :: (self: *SemaCtx) -> List(?string) {
+            out := List(?string).withCapacity(self.fnState.provenPresent.len);
+            i : i64 = 0;
+            while i < self.fnState.provenPresent.len {
+                out.append(self.fnState.provenPresent.items[i]);
+                i += 1;
+            }
+            return out;
         }
 
         clearProvenPresent :: (self: *SemaCtx, name: string) {
@@ -564,6 +676,43 @@ sema_ctx :: scope {
                 }
                 i += 1;
             }
+        }
+
+        markAddrTaken :: (self: *SemaCtx, name: string) {
+            i : i64 = 0;
+            while i < self.fnState.addrTaken.len {
+                if slice.equal(self.fnState.addrTaken.items[i], name) { return; }
+                i += 1;
+            }
+            self.fnState.addrTaken.append(name);
+        }
+
+        clearAddrTakenProofs :: (self: *SemaCtx) {
+            i : i64 = 0;
+            while i < self.fnState.addrTaken.len {
+                self.clearProvenPresent(self.fnState.addrTaken.items[i]);
+                i += 1;
+            }
+        }
+
+        recordRhsEnded :: (self: *SemaCtx, nid: ast.NodeId, name: string) {
+            i : i64 = 0;
+            while i < self.fnState.rhsEnded.len {
+                e := self.fnState.rhsEnded.items[i];
+                if e.nodeId == nid and slice.equal(e.name, name) { return; }
+                i += 1;
+            }
+            self.fnState.rhsEnded.append(RhsEndedEntry{ nodeId = nid, name = name });
+        }
+
+        isRhsEnded :: (self: *SemaCtx, nid: ast.NodeId, name: string) -> bool {
+            i : i64 = 0;
+            while i < self.fnState.rhsEnded.len {
+                e := self.fnState.rhsEnded.items[i];
+                if e.nodeId == nid and slice.equal(e.name, name) { return true; }
+                i += 1;
+            }
+            return false;
         }
 
         recordInferredErrTag :: (self: *SemaCtx, key: string, tagId: u32) {
