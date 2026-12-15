@@ -535,6 +535,144 @@ symbols :: scope {
             return false;
         }
 
+        resolveAliasTarget :: (self: *SymbolTable, entry: DeclEntry, visiting: *List(DeclEntry)) -> ?DeclEntry {
+            if entry.kind != .const_d { return entry; }
+            vi : i64 = 0;
+            while vi < visiting.len {
+                if visiting.items[vi].modId == entry.modId and visiting.items[vi].nodeId == entry.nodeId {
+                    return null;
+                }
+                vi += 1;
+            }
+            tree := *self.graph.modules.items[entry.modId as i64].tree;
+            valId : ?ast.NodeId = null;
+            match tree.nodes.items[entry.nodeId as i64].data {
+                case .const_decl: |cdIdx| {
+                    cd := tree.constDecls.items[cdIdx as i64];
+                    if cd.type_annotation != null { return entry; }
+                    valId = cd.value;
+                }
+                else: return entry;
+            }
+            vid := valId ?? return entry;
+            path := extractAliasPath(tree, vid) ?? return entry;
+
+            mark := visiting.len;
+            visiting.append(entry);
+
+            firstDot : i64 = 0;
+            while firstDot < path.len and path[firstDot] != '.' { firstDot += 1; }
+            head := path[0..firstDot];
+            cur : DeclEntry = .{};
+            match self.lookupResWithVisiting(entry.scopeId, head, visiting) {
+                case .found: |e| { cur = e; }
+                case .not_found: {
+                    while visiting.len > mark { _ = visiting.pop(); }
+                    return entry;
+                }
+                case .ambiguous: {
+                    while visiting.len > mark { _ = visiting.pop(); }
+                    return null;
+                }
+            }
+            pos : i64 = if firstDot < path.len then firstDot + 1 else path.len;
+            isFirstMember := true;
+            while pos < path.len {
+                nextDot := pos;
+                while nextDot < path.len and path[nextDot] != '.' { nextDot += 1; }
+                seg := path[pos..nextDot];
+                if cur.kind == .const_d {
+                    if resolved := self.resolveAliasTarget(cur, visiting) {
+                        cur = resolved;
+                    } else {
+                        while visiting.len > mark { _ = visiting.pop(); }
+                        return null;
+                    }
+                }
+                if cur.kind == .scope_d and isFirstMember {
+                    visScopes := List(u32).withCapacity(4);
+                    self.collectVisibleScopes(entry.scopeId, head, *visScopes);
+                    if visScopes.len > 1 {
+                        mres := self.lookupAcrossScopesResWithVisiting(visScopes.items, seg, visiting);
+                        visScopes.deinit();
+                        match mres {
+                            case .found: |nxt| { cur = nxt; }
+                            case .not_found: {
+                                while visiting.len > mark { _ = visiting.pop(); }
+                                return entry;
+                            }
+                            case .ambiguous: {
+                                while visiting.len > mark { _ = visiting.pop(); }
+                                return null;
+                            }
+                        }
+                        isFirstMember = false;
+                        pos = if nextDot < path.len then nextDot + 1 else path.len;
+                        continue;
+                    }
+                    visScopes.deinit();
+                }
+                if cur.kind == .scope_d or cur.kind == .namespace_d {
+                    allowPriv := self.scopes.items[cur.targetScopeId as i64].modId == entry.modId;
+                    match self.lookupMemberResWithVisiting(cur.targetScopeId, seg, allowPriv, visiting) {
+                        case .found: |nxt| { cur = nxt; }
+                        case .not_found: {
+                            while visiting.len > mark { _ = visiting.pop(); }
+                            return entry;
+                        }
+                        case .ambiguous: {
+                            while visiting.len > mark { _ = visiting.pop(); }
+                            return null;
+                        }
+                    }
+                } else {
+                    while visiting.len > mark { _ = visiting.pop(); }
+                    return entry;
+                }
+                isFirstMember = false;
+                pos = if nextDot < path.len then nextDot + 1 else path.len;
+            }
+            out := self.resolveAliasTarget(cur, visiting);
+            while visiting.len > mark { _ = visiting.pop(); }
+            return out;
+        }
+
+        resolveHits :: (self: *SymbolTable, name: string, hits: *List(DeclEntry), visiting: *List(DeclEntry)) -> LookupRes {
+            if hits.len == 0 { return .not_found; }
+            if hits.len == 1 { return .found(hits.items[0]); }
+            uniq := List(DeclEntry).withCapacity(hits.len);
+            defer uniq.deinit();
+            hasUnknown := false;
+            hi : i64 = 0;
+            while hi < hits.len {
+                if resolved := self.resolveAliasTarget(hits.items[hi], visiting) {
+                    dup := false;
+                    ui : i64 = 0;
+                    while ui < uniq.len {
+                        if SymbolTable.sameDecl(uniq.items[ui], resolved) { dup = true; break; }
+                        ui += 1;
+                    }
+                    if !dup { uniq.append(resolved); }
+                } else {
+                    hasUnknown = true;
+                }
+                hi += 1;
+            }
+            if !hasUnknown and uniq.len == 1 {
+                return .found(uniq.items[0]);
+            }
+            if !hasUnknown and uniq.len > 1 {
+                allScopes := true;
+                ui : i64 = 0;
+                while ui < uniq.len {
+                    if uniq.items[ui].kind != .scope_d { allScopes = false; break; }
+                    ui += 1;
+                }
+                if allScopes { return .found(uniq.items[0]); }
+            }
+            return .ambiguous(name);
+        }
+
         lookupSpreadAll :: (self: *SymbolTable, startScope: u32, name: string, allowPrivateOnStart: bool, visited: *List(bool), hits: *List(DeclEntry)) {
             queue := List(u32).withCapacity(16);
             defer queue.deinit();
@@ -570,7 +708,7 @@ symbols :: scope {
             }
         }
 
-        lookupMemberRes :: (self: *SymbolTable, scopeId: u32, name: string, allowPrivate: bool) -> LookupRes {
+        lookupMemberResWithVisiting :: (self: *SymbolTable, scopeId: u32, name: string, allowPrivate: bool, visiting: *List(DeclEntry)) -> LookupRes {
             sc : *ScopeRec = *self.scopes.items[scopeId as i64];
             if idx := sc.byName.get(name) {
                 e := sc.entries.items[idx as i64];
@@ -590,16 +728,13 @@ symbols :: scope {
                 self.lookupSpreadAll(sc.spreadImports.items[si], name, false, *visited, *hits);
                 si += 1;
             }
-            if hits.len == 0 { return .not_found; }
-            if hits.len == 1 { return .found(hits.items[0]); }
-            allScopes := true;
-            hi : i64 = 0;
-            while hi < hits.len {
-                if hits.items[hi].kind != .scope_d { allScopes = false; break; }
-                hi += 1;
-            }
-            if allScopes { return .found(hits.items[0]); }
-            return .ambiguous(name);
+            return self.resolveHits(name, *hits, visiting);
+        }
+
+        lookupMemberRes :: (self: *SymbolTable, scopeId: u32, name: string, allowPrivate: bool) -> LookupRes {
+            visiting : List(DeclEntry) = .{};
+            defer visiting.deinit();
+            return self.lookupMemberResWithVisiting(scopeId, name, allowPrivate, *visiting);
         }
 
         lookupMember :: (self: *SymbolTable, scopeId: u32, name: string, allowPrivate: bool) -> ?DeclEntry {
@@ -642,12 +777,12 @@ symbols :: scope {
             }
         }
 
-        lookupAcrossScopesRes :: (self: *SymbolTable, scopeIds: []u32, name: string) -> LookupRes {
+        lookupAcrossScopesResWithVisiting :: (self: *SymbolTable, scopeIds: []u32, name: string, visiting: *List(DeclEntry)) -> LookupRes {
             hits := List(DeclEntry).withCapacity(4);
             defer hits.deinit();
             i : i64 = 0;
             while i < scopeIds.len {
-                match self.lookupMemberRes(scopeIds[i], name, false) {
+                match self.lookupMemberResWithVisiting(scopeIds[i], name, false, visiting) {
                     case .ambiguous: |m| return .ambiguous(m);
                     case .found: |e| {
                         dup := false;
@@ -662,21 +797,18 @@ symbols :: scope {
                 }
                 i += 1;
             }
-            if hits.len == 0 { return .not_found; }
-            if hits.len == 1 { return .found(hits.items[0]); }
-            allScopes := true;
-            hi : i64 = 0;
-            while hi < hits.len {
-                if hits.items[hi].kind != .scope_d { allScopes = false; break; }
-                hi += 1;
-            }
-            if allScopes { return .found(hits.items[0]); }
-            return .ambiguous(name);
+            return self.resolveHits(name, *hits, visiting);
+        }
+
+        lookupAcrossScopesRes :: (self: *SymbolTable, scopeIds: []u32, name: string) -> LookupRes {
+            visiting : List(DeclEntry) = .{};
+            defer visiting.deinit();
+            return self.lookupAcrossScopesResWithVisiting(scopeIds, name, *visiting);
         }
 
         // Lexical lookup from inside `scopeId`:
         // own (including private) -> transitive spreadImports -> direct flatImports (+ their spreads) -> parentScope.
-        lookupRes :: (self: *SymbolTable, scopeId: u32, name: string) -> LookupRes {
+        lookupResWithVisiting :: (self: *SymbolTable, scopeId: u32, name: string, visiting: *List(DeclEntry)) -> LookupRes {
             cur : ?u32 = scopeId;
             while cur != null {
                 sid := cur?!;
@@ -695,24 +827,11 @@ symbols :: scope {
                     self.lookupSpreadAll(sc.spreadImports.items[si], name, false, *visited, *spreadHits);
                     si += 1;
                 }
-                if spreadHits.len == 1 {
-                    res := spreadHits.items[0];
+                if spreadHits.len > 0 {
+                    res := self.resolveHits(name, *spreadHits, visiting);
                     spreadHits.deinit();
                     visited.deinit();
-                    return .found(res);
-                }
-                if spreadHits.len > 1 {
-                    allSc := true;
-                    hi : i64 = 0;
-                    while hi < spreadHits.len {
-                        if spreadHits.items[hi].kind != .scope_d { allSc = false; break; }
-                        hi += 1;
-                    }
-                    first := spreadHits.items[0];
-                    spreadHits.deinit();
-                    visited.deinit();
-                    if allSc { return .found(first); }
-                    return .ambiguous(name);
+                    return res;
                 }
                 spreadHits.deinit();
 
@@ -724,27 +843,21 @@ symbols :: scope {
                     fi += 1;
                 }
                 visited.deinit();
-                if flatHits.len == 1 {
-                    res := flatHits.items[0];
+                if flatHits.len > 0 {
+                    res := self.resolveHits(name, *flatHits, visiting);
                     flatHits.deinit();
-                    return .found(res);
-                }
-                if flatHits.len > 1 {
-                    allSc := true;
-                    hi : i64 = 0;
-                    while hi < flatHits.len {
-                        if flatHits.items[hi].kind != .scope_d { allSc = false; break; }
-                        hi += 1;
-                    }
-                    first := flatHits.items[0];
-                    flatHits.deinit();
-                    if allSc { return .found(first); }
-                    return .ambiguous(name);
+                    return res;
                 }
                 flatHits.deinit();
                 cur = sc.parentScope;
             }
             return .not_found;
+        }
+
+        lookupRes :: (self: *SymbolTable, scopeId: u32, name: string) -> LookupRes {
+            visiting : List(DeclEntry) = .{};
+            defer visiting.deinit();
+            return self.lookupResWithVisiting(scopeId, name, *visiting);
         }
 
         lookup :: (self: *SymbolTable, scopeId: u32, name: string) -> ?DeclEntry {
@@ -770,6 +883,24 @@ symbols :: scope {
                 if e.isUfcs { return e; }
             }
             return null;
+        }
+    }
+
+    private extractAliasPath :: (tree: *ast.Ast, nid: ast.NodeId) -> ?string {
+        nd := tree.nodes.items[nid as i64].data;
+        match nd {
+            case .identifier: |idx| return tree.identifiers.items[idx as i64].name;
+            case .type_expr: |idx| return tree.typeExprs.items[idx as i64].name;
+            case .field_access: |idx| {
+                fa := tree.fieldAccesses.items[idx as i64];
+                base := extractAliasPath(tree, fa.object) ?? return null;
+                buf := List(u8).withCapacity(base.len + 1 + fa.field.len);
+                ir_types.appendStr(*buf, base);
+                buf.append('.');
+                ir_types.appendStr(*buf, fa.field);
+                return buf.items;
+            }
+            else: return null;
         }
     }
 
