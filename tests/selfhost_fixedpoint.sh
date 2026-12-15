@@ -711,5 +711,23 @@ if [ "$nested_opt_out" != "null value absent true true 15 42" ]; then
     echo "FAIL [sx_boot_opt --backend llvm nested optionals]: got '$nested_opt_out'" >&2
     exit 1
 fi
+cat > "$WORK/sub64_int_llvm.sx" << 'EOF'
+@import "modules/std.sx";
+
+main :: () {
+    s63 : @int(63, .signed) = -5;
+    u63 : @int(63, .unsigned) = 4611686018427387903;
+    s40 : @int(40, .signed) = -123456789012;
+    u40 : @int(40, .unsigned) = 1099511627775;
+    formatted := format("{} {} {} {}", s63, u63, s40, u40);
+    print("{} {} {} {} | {}\n", s63, u63, s40, u40, formatted);
+}
+EOF
+CLANG="$CLANG_BIN" "$WORK/sx_boot_opt" build --backend llvm -O2 "$WORK/sub64_int_llvm.sx" -o "$WORK/sub64_int_llvm"
+sub64_int_out="$("$WORK/sub64_int_llvm")"
+if [ "$sub64_int_out" != "-5 4611686018427387903 -123456789012 1099511627775 | -5 4611686018427387903 -123456789012 1099511627775" ]; then
+    echo "FAIL [sx_boot_opt --backend llvm sub64 ints]: got '$sub64_int_out'" >&2
+    exit 1
+fi
 echo "selfhost_fixedpoint: LLVM 22 clang -O2 built working sx_boot_opt ($(wc -c < "$WORK/sx_boot_opt" | tr -d ' ') B, native bit-identical + --backend llvm -O2 OK)"
 echo "selfhost_fixedpoint: ALL GATES PASSED"
