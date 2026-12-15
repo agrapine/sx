@@ -2088,6 +2088,7 @@ sema_lower :: scope {
                 }
                 if sb := subst.find(nm) {
                     if sb.kind == .val_b {
+                        if bt := sb.ty { return bt; }
                         match sb.val {
                             case .int_v: |_| return ir_types.TYPE_I64;
                             case .float_v: |_| return ir_types.TYPE_F64;
@@ -7371,7 +7372,8 @@ sema_lower :: scope {
                 }
             }
             if sb.kind == .val_b {
-                return emitComptimeVal(ctx, sb.val, expectedTy, modId, nid);
+                valExp : ?u32 = if sb.ty != null then sb.ty else expectedTy;
+                return emitComptimeVal(ctx, sb.val, valExp, modId, nid);
             }
         }
         if lv := ctx.lookupLocal(name) {
@@ -12432,6 +12434,57 @@ sema_lower :: scope {
         return sema_types.resolveConcreteType(ctx, modId, scopeId, argN, *ctx.fnState.subst);
     }
 
+    private typeContainsFloat :: (tt: *ir_types.TypeTable, tid: u32, depth: i64) -> bool {
+        if depth > 8 { return false; }
+        k := tt.kindOf(tid);
+        if k == .f32 or k == .f64 { return true; }
+        tr : *sir.TypeRec = *tt.types.items[tid as i64];
+        if k == .array or k == .slice or k == .vector or k == .optional {
+            return typeContainsFloat(tt, tr.elemTy, depth + 1);
+        }
+        if k == .struct_ty and !tr.isProtocol {
+            fi : i64 = 0;
+            while fi < tr.fields.len {
+                if typeContainsFloat(tt, tr.fields.items[fi].ty, depth + 1) { return true; }
+                fi += 1;
+            }
+        }
+        if k == .enum_ty {
+            vi : i64 = 0;
+            while vi < tr.variants.len {
+                p := tr.variants.items[vi].payload;
+                if p != ir_types.TYPE_VOID and typeContainsFloat(tt, p, depth + 1) { return true; }
+                vi += 1;
+            }
+        }
+        return false;
+    }
+
+    private ensureDecimalText :: (ctx: *sema_ctx.SemaCtx) {
+        if ctx.decimalTextResolved { return; }
+        ctx.decimalTextResolved = true;
+        suffix := "modules/std/internal/decimal.sx";
+        mi : i64 = 0;
+        while mi < ctx.graph.modules.len {
+            p := ctx.graph.modules.items[mi].path;
+            if p.len >= suffix.len and slice.equal(p[p.len - suffix.len .. p.len], suffix) {
+                dModId := mi as u32;
+                dScopeId := ctx.syms.modRootScope.items[mi];
+                ftDecl := sema_types.resolveDeclName(ctx, dScopeId, "FloatText", false) ?? return;
+                txDecl := sema_types.resolveDeclName(ctx, dScopeId, "text", false) ?? return;
+                if ftDecl.kind != .struct_d or txDecl.kind != .fn_d { return; }
+                noArgs : [0]u32 = .[];
+                ftTy := sema_types.ensureStructType(ctx, ftDecl.modId, ftDecl.scopeId, ftDecl.nodeId, noArgs[0..0]) ?? return;
+                emptySub := sema_ctx.TypeSubst{};
+                txFid := ensureFunction(ctx, txDecl.modId, txDecl.scopeId, txDecl.nodeId, *emptySub, null) ?? return;
+                ctx.decimalFloatTextTy = ftTy;
+                ctx.decimalTextFid = txFid;
+                return;
+            }
+            mi += 1;
+        }
+    }
+
     private lowerPrintOrFormat :: (ctx: *sema_ctx.SemaCtx, isFormat: bool, argsRange: ast.SliceRange, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
         scopeId := ctx.fnState.scopeId;
         tree := ctx.treeOf(modId);
@@ -12453,14 +12506,22 @@ sema_lower :: scope {
         argTys := List(u32).withCapacity((argsRange.len as i64) - 1);
         defer argRefs.deinit();
         defer argTys.deinit();
+        needDecimal := false;
         ai : u32 = 1;
         while ai < argsRange.len {
             aNode := tree.nodeIds.items[(argsRange.start + ai) as i64];
             av := lowerExpr(ctx, aNode, null) ?? return null;
             if av.diverged or ctx.builder.isDead() { return av; }
+            if !needDecimal and typeContainsFloat(*ctx.irMod.types, av.ty, 0) {
+                needDecimal = true;
+            }
             argRefs.append(av.ref);
             argTys.append(av.ty);
             ai += 1;
+        }
+        if needDecimal {
+            ensureDecimalText(ctx);
+            if ctx.hasErr() { return null; }
         }
         return sema_fmt.emitFormatCall(ctx, isFormat, fmtStr, argRefs.items, argTys.items);
     }
@@ -12873,13 +12934,37 @@ sema_lower :: scope {
         return null;
     }
 
+    private resolveAllocatorProto :: (ctx: *sema_ctx.SemaCtx, scopeId: u32) -> ?u32 {
+        if ad := sema_types.resolveDeclName(ctx, scopeId, "Allocator", true) {
+            if afd := sema_types.followDeclAlias(ctx, ad) {
+                if afd.kind == .protocol_d {
+                    return sema_types.ensureProtocolType(ctx, afd.modId, afd.scopeId, afd.nodeId);
+                }
+            }
+        }
+        if md := sema_types.resolveDeclName(ctx, scopeId, "mem.free", false) {
+            if mfd := sema_types.followDeclAlias(ctx, md) {
+                if ad := sema_types.resolveDeclName(ctx, mfd.scopeId, "Allocator", true) {
+                    if afd := sema_types.followDeclAlias(ctx, ad) {
+                        if afd.kind == .protocol_d {
+                            return sema_types.ensureProtocolType(ctx, afd.modId, afd.scopeId, afd.nodeId);
+                        }
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
     private lowerMemFree :: (ctx: *sema_ctx.SemaCtx, argsRange: ast.SliceRange, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
         tree := ctx.treeOf(modId);
         if argsRange.len < 2 {
             ctx.setErrAt(modId, nid, "mem.free expects (allocator, value)");
             return null;
         }
-        av := lowerExpr(ctx, tree.nodeIds.items[argsRange.start as i64], null) ?? return null;
+        allocProtoTy := resolveAllocatorProto(ctx, ctx.fnState.scopeId);
+        arg0 := tree.nodeIds.items[argsRange.start as i64];
+        av := lowerExpr(ctx, arg0, allocProtoTy) ?? return null;
         if av.diverged or ctx.builder.isDead() { return av; }
         xv := lowerExpr(ctx, tree.nodeIds.items[(argsRange.start + 1) as i64], null) ?? return null;
         if xv.diverged or ctx.builder.isDead() { return xv; }
@@ -12901,8 +12986,18 @@ sema_lower :: scope {
         alTy := av.ty;
         alRef := av.ref;
         if ctx.irMod.types.kindOf(alTy) == .pointer {
-            alTy = ctx.irMod.types.types.items[alTy as i64].elemTy;
-            alRef = ctx.builder.load(alTy, alRef);
+            elemTy := ctx.irMod.types.types.items[alTy as i64].elemTy;
+            if ctx.irMod.types.kindOf(elemTy) == .struct_ty and ctx.irMod.types.types.items[elemTy as i64].isProtocol {
+                alTy = elemTy;
+                alRef = ctx.builder.load(alTy, alRef);
+            }
+        }
+        if !(ctx.irMod.types.kindOf(alTy) == .struct_ty and ctx.irMod.types.types.items[alTy as i64].isProtocol) {
+            if pt := allocProtoTy {
+                coerced := coerceVal(ctx, av, pt, modId, arg0) ?? return null;
+                alTy = coerced.ty;
+                alRef = coerced.ref;
+            }
         }
         if ctx.irMod.types.kindOf(alTy) == .struct_ty and ctx.irMod.types.types.items[alTy as i64].isProtocol {
             fArgs : [1]u32 = .[ ptrRef ];
@@ -13389,7 +13484,13 @@ sema_lower :: scope {
                         }
                         else: {}
                     }
-                    prep.sub.bindVal(p.name, cv);
+                    valTyOpt : ?u32 = null;
+                    if pt := pTypeTyOpt {
+                        if ctx.irMod.types.isInt(pt) or ctx.irMod.types.isFloat(pt) or pt == ir_types.TYPE_BOOL or pt == ir_types.TYPE_STRING or ctx.irMod.types.kindOf(pt) == .enum_ty {
+                            valTyOpt = pt;
+                        }
+                    }
+                    prep.sub.bindTypedVal(p.name, valTyOpt, cv);
                     prep.bound.items[targetIdx] = BoundArg{ present = true, comptimeArg = cv };
                 }
             } else {
