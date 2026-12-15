@@ -38,7 +38,7 @@ Foo :: interface { bar :: () -> i64; }
 x :: @run { 1 };
 EOF
 
-# Collect production sx oracle outputs for boot_lint and sx-parse.
+# Collect production sx oracle outputs for boot_lint, sx-parse, and sx-native.
 (cd "$ROOT" && "$TMP/boot_lint" compiler/boot_lint.sx compiler/backend/native/*.sx) >"$TMP/ref_lint_pass.out"
 echo "$?" >"$TMP/ref_lint_pass.rc"
 set +e
