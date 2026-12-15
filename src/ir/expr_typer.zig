@@ -202,9 +202,14 @@ pub const ExprTyper = struct {
             // resolve — even though `lowerForceUnwrap` produces a correctly
             // typed value. Mirrors lowerForceUnwrap's resolveOptionalInner.
             .force_unwrap => |fu| blk: {
-                const opt_ty = self.l.inferExprType(fu.operand);
+                const raw_ty = self.l.inferExprType(fu.operand);
+                const opt_ty = self.l.narrowedType(fu.operand, raw_ty);
                 if (!opt_ty.isBuiltin()) {
                     const info = self.l.module.types.get(opt_ty);
+                    if (info == .optional) break :blk info.optional.child;
+                }
+                if (!raw_ty.isBuiltin()) {
+                    const info = self.l.module.types.get(raw_ty);
                     if (info == .optional) break :blk info.optional.child;
                 }
                 break :blk .unresolved;
@@ -222,7 +227,8 @@ pub const ExprTyper = struct {
                     return if (outcome) self.l.thenBranchType(&ie, .bool) else self.l.inferExprType(ie.else_branch.?);
                 };
                 if (ie.else_branch) |eb| {
-                    const then_ty = self.l.thenBranchType(&ie, self.l.inferExprType(ie.condition));
+                    const cond_ty = self.l.narrowedOptionalType(ie.condition, self.l.inferExprType(ie.condition));
+                    const then_ty = self.l.thenBranchType(&ie, cond_ty);
                     if (then_ty == .noreturn) return self.l.inferExprType(eb);
                     const else_ty = self.l.inferExprType(eb);
                     if (else_ty == .noreturn) return then_ty;
@@ -332,11 +338,11 @@ pub const ExprTyper = struct {
                 // child for PLAIN access — mirrors the lowerFieldAccess
                 // narrowing unwrap (two-resolver lockstep).
                 // `?.` keeps the optional (the chain arm below).
-                if (!fa.is_optional and !obj_ty.isBuiltin() and fa.object.data == .identifier) {
-                    const nrw_info = self.l.module.types.get(obj_ty);
-                    if (nrw_info == .optional and self.l.provenPresent(fa.object.data.identifier.name)) {
-                        obj_ty = nrw_info.optional.child;
-                    }
+                if (!obj_ty.isBuiltin() and fa.object.data == .identifier) {
+                    obj_ty = if (fa.is_optional)
+                        self.l.narrowedOptionalType(fa.object, obj_ty)
+                    else
+                        self.l.narrowedType(fa.object, obj_ty);
                 }
                 if (self.memberType(obj_ty, fa.field, fa.is_optional)) |ty| return ty;
                 if (self.l.qualifiedErrorSet(fa.object)) |set_ty| return set_ty;
@@ -645,13 +651,7 @@ pub const ExprTyper = struct {
             },
             .chained_comparison => |cc| self.comparisonType(cc.operands),
             .null_coalesce => |nc| blk: {
-                // `opt ?? default` — result is the inner type when lhs is
-                // optional (the unwrap path's value), else falls back to
-                // the rhs's type. Without this arm pack-fn callers
-                // misinferred float-optional coalesces as i64 and the
-                // pack mono mangled the arg as int — the actual f64 value
-                // got truncated through Any boxing.
-                const lhs_ty = self.l.inferExprType(nc.lhs);
+                const lhs_ty = self.l.narrowedOptionalType(nc.lhs, self.l.inferExprType(nc.lhs));
                 if (!lhs_ty.isBuiltin()) {
                     const info = self.l.module.types.get(lhs_ty);
                     if (info == .optional) break :blk info.optional.child;

@@ -1,5 +1,6 @@
 const std = @import("std");
 const lower_cpu = @import("cpu.zig");
+const lower_generic = @import("generic.zig");
 const instances = @import("../instances.zig");
 const ast = @import("../../ast.zig");
 const Node = ast.Node;
@@ -1168,7 +1169,7 @@ pub fn lowerPackFnCallNamed(
     }
     const mangled = name_buf.items;
 
-    const fid = self.monomorphizePackFn(fd, mangled, pack_arg_types.items, call_node, &tparam_bindings) orelse return Ref.none;
+    const fid = self.monomorphizePackFn(fd, mangled, pack_arg_types.items, call_node, &tparam_bindings) orelse return self.poison(.unresolved);
     const func = &self.module.functions.items[@intFromEnum(fid)];
     const ret_ty = func.ret;
     const params = func.params;
@@ -1447,6 +1448,8 @@ pub fn monomorphizePackFn(
     defer arguments.deinit(self.alloc);
     const key = instanceKey(self, fd, call_node.args, type_bindings, arg_types, &arguments);
     if (self.pack_instances.get(key)) |fid| return fid;
+    if (!lower_generic.Specialization.enter(self, fd, key.declaration, type_bindings)) return null;
+    defer _ = self.specializations.pop();
     const owned_name = self.instanceName(mangled_name);
 
     // Flow narrowing is per-function: this monomorphized pack body

@@ -715,6 +715,10 @@ pub const Vm = struct {
     live_slots: std.ArrayList(Slot) = .empty,
     /// The slots of returned frames, by type, for later frames to copy into.
     spare_slots: std.AutoHashMapUnmanaged(TypeId, std.ArrayList(Addr)) = .empty,
+    /// Per-evaluation POSIX thread-specific storage slots so comptime calls to
+    /// `pthread_key_*` never register VM function ids with host libc.
+    pthread_keys: std.AutoHashMapUnmanaged(u64, Addr) = .empty,
+    next_pthread_key: u64 = 1,
 
     const Slot = struct { addr: Addr, ty: TypeId };
 
@@ -760,6 +764,7 @@ pub const Vm = struct {
         var spare = self.spare_slots.valueIterator();
         while (spare.next()) |slots| slots.deinit(self.gpa);
         self.spare_slots.deinit(self.gpa);
+        self.pthread_keys.deinit(self.gpa);
         self.machine.deinit();
     }
 
@@ -2386,7 +2391,7 @@ pub const Vm = struct {
             // A curated set of libc MEMORY builtins is modeled natively on comptime
             // memory (sandboxed, target-aware) — comptime malloc/free/memcpy/…
             // never reach the host heap or dlsym.
-            if (try self.callMemBuiltin(name, args, frame)) |r| return r;
+            if (try self.callMemBuiltin(name, args, frame, ref_types)) |r| return r;
             // An `evaluate`-mode intrinsic: the comptime compiler-API, serviced
             // natively on comptime memory. The REGISTRY is the safety boundary —
             // dispatch only for an entry whose mode says the VM owns it, under
@@ -2660,7 +2665,7 @@ pub const Vm = struct {
     /// not one of them (the caller then bails). libc `malloc` returns
     /// 16-byte-aligned storage; we match that. Only the backing memory differs
     /// from a real libc call (comptime arena vs host heap), which the result can't see.
-    fn callMemBuiltin(self: *Vm, name: []const u8, args: []const Ref, frame: *Frame) Error!?Reg {
+    fn callMemBuiltin(self: *Vm, name: []const u8, args: []const Ref, frame: *Frame, ref_types: []const TypeId) Error!?Reg {
         // Error return-trace runtime (sx_trace.c, linked into the compiler). A
         // comptime failable that raises emits `sx_trace_push(trace_frame())` as it
         // unwinds; service it natively so the trace buffer the host reads is
@@ -2774,6 +2779,41 @@ pub const Vm = struct {
                     }
                 }
             }
+            return @as(Reg, 0);
+        }
+        if (std.mem.eql(u8, name, "pthread_key_create")) {
+            if (args.len < 2) return self.failMsg("comptime pthread_key_create: missing args");
+            const table = try self.requireTable();
+            const key_ptr = frame.get(args[0].index());
+            const ptr_ty = try self.refTy(ref_types, args[0]);
+            const key_size: usize = if (!ptr_ty.isBuiltin() and table.get(ptr_ty) == .pointer)
+                table.typeSizeBytes(table.get(ptr_ty).pointer.pointee)
+            else
+                @sizeOf(usize);
+            if (key_size == 0 or key_size > 8) return self.failMsg("comptime pthread_key_create: invalid key pointer type");
+            try self.touch(key_ptr, key_size, .write);
+            const key = self.next_pthread_key;
+            self.next_pthread_key += 1;
+            self.pthread_keys.put(self.gpa, key, null_addr) catch @panic("comptime VM: out of memory (pthread key)");
+            try self.machine.writeWord(key_ptr, key_size, key);
+            return @as(Reg, 0);
+        }
+        if (std.mem.eql(u8, name, "pthread_key_delete")) {
+            if (args.len < 1) return self.failMsg("comptime pthread_key_delete: missing key arg");
+            const key = frame.get(args[0].index());
+            return if (self.pthread_keys.remove(key)) @as(Reg, 0) else @as(Reg, @intFromEnum(std.c.E.INVAL));
+        }
+        if (std.mem.eql(u8, name, "pthread_getspecific")) {
+            if (args.len < 1) return self.failMsg("comptime pthread_getspecific: missing key arg");
+            const key = frame.get(args[0].index());
+            return self.pthread_keys.get(key) orelse null_addr;
+        }
+        if (std.mem.eql(u8, name, "pthread_setspecific")) {
+            if (args.len < 2) return self.failMsg("comptime pthread_setspecific: missing args");
+            const key = frame.get(args[0].index());
+            const val = frame.get(args[1].index());
+            const slot = self.pthread_keys.getPtr(key) orelse return @as(Reg, @intFromEnum(std.c.E.INVAL));
+            slot.* = val;
             return @as(Reg, 0);
         }
         return null; // not a modeled builtin → caller bails

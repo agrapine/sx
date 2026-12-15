@@ -58,6 +58,55 @@ fn appendIntegerBindings(alloc: Allocator, arguments: *std.ArrayList(instances.A
     for (names.items) |name| arguments.append(alloc, .{ .integer_binding = .{ .name = name, .value = values.get(name).?.value } }) catch @panic("out of memory");
 }
 
+/// Only cache misses enter this path. A recursive call can reuse an
+/// existing instance at any depth.
+pub const Specialization = struct {
+    declaration: imports.DeclId,
+    bindings: *const std.StringHashMap(TypeId),
+    recursive_depth: usize,
+
+    const limit = 1024;
+
+    pub fn enter(self: *Lowering, fd: *const ast.FnDecl, declaration: imports.DeclId, bindings: *const std.StringHashMap(TypeId)) bool {
+        var depth: usize = 0;
+        var i = self.specializations.items.len;
+        while (i > 0) {
+            i -= 1;
+            const active = self.specializations.items[i];
+            if (active.declaration != declaration) continue;
+            if (active.recursive_depth == limit) {
+                diagnose(self, fd, declaration);
+                return false;
+            }
+            depth = active.recursive_depth + 1;
+            break;
+        }
+        self.specializations.append(self.alloc, .{ .declaration = declaration, .bindings = bindings, .recursive_depth = depth }) catch @panic("out of memory");
+        return true;
+    }
+
+    fn diagnose(self: *Lowering, fd: *const ast.FnDecl, declaration: imports.DeclId) void {
+        const d = self.diagnostics orelse return;
+        const span = self.builder.current_span;
+        const id = d.addFmtId(.err, .{ .start = span.start, .end = span.end }, "call to '{s}' exceeds the limit of {d} nested recursive specializations", .{ fd.name, limit });
+        for (fd.type_params) |tp| {
+            var sample: [3]TypeId = undefined;
+            var count: usize = 0;
+            for (self.specializations.items) |active| {
+                if (active.declaration != declaration) continue;
+                sample[count] = active.bindings.get(tp.name) orelse break;
+                count += 1;
+                if (count == sample.len) break;
+            }
+            if (count < sample.len or (sample[0] == sample[1] and sample[1] == sample[2])) continue;
+            d.addNoteFmt(id, null, "the first three specializations bind '{s}' to '{s}', '{s}', then '{s}'", .{ tp.name, self.formatTypeName(sample[0]), self.formatTypeName(sample[1]), self.formatTypeName(sample[2]) });
+            return;
+        }
+        if (self.body_local_fns.contains(fd))
+            d.addNoteFmt(id, null, "each enclosing specialization creates a distinct local function '{s}'", .{fd.name});
+    }
+};
+
 /// Lower `fd` under `bindings`. A method of a generic struct instance also
 /// reads the instance's integer parameters, `values`.
 pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name: []const u8, bindings: *const std.StringHashMap(TypeId), values: ?*const std.StringHashMap(lower.BoundInteger)) ?FuncId {
@@ -81,6 +130,8 @@ pub fn monomorphize(self: *Lowering, fd: *const ast.FnDecl, mangled_name: []cons
         .arguments = arguments.items,
     };
     if (self.function_instances.get(key)) |fid| return fid;
+    if (!Specialization.enter(self, fd, key.declaration, bindings)) return null;
+    defer _ = self.specializations.pop();
     const owned_name = self.instanceName(mangled_name);
 
     // Flow narrowing is per-function: this monomorphized body has
@@ -1358,7 +1409,7 @@ pub fn matchCaptureType(self: *Lowering, subject_ty: TypeId, pattern: ?*const No
 /// a pointer to a payload enum read as the enum (`lowerMatch` auto-derefs
 /// it).
 pub fn matchSubjectType(self: *Lowering, me: *const ast.MatchExpr) TypeId {
-    const subject_ty = self.inferExprType(me.subject);
+    const subject_ty = self.narrowedType(me.subject, self.inferExprType(me.subject));
     if (!subject_ty.isBuiltin()) {
         const sinfo = self.module.types.get(subject_ty);
         if (sinfo == .pointer and !sinfo.pointer.pointee.isBuiltin()) {

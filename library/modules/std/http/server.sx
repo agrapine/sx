@@ -1342,31 +1342,39 @@ private resSetIdleMs :: (ctx: *void, ms: ?i64) {
     rs : *ResState = ctx;
     c := resLive(rs) ?? { return; };
     srv := rs.resSrv;
+    now : ?i64 = null;
     if m := ms {
         step := resClampMs(m);
         rs.resIdleMs = step;
-        rs.resIdleAt = srv.resDeadlineIn(step);
+        t := srv.liveNow();
+        now = t;
+        rs.resIdleAt = t + step;
     } else {
         rs.resIdleMs = null;
         rs.resIdleAt = null;
     }
-    srv.resArm(rs.resSlot, c, c.ext?!);
+    srv.resArmAt(rs.resSlot, c, c.ext?!, now);
 }
 
 private resSetWriteMs :: (ctx: *void, ms: ?i64) {
     rs : *ResState = ctx;
     c := resLive(rs) ?? { return; };
     srv := rs.resSrv;
+    now : ?i64 = null;
     // A send that waits starts the new interval from now.
     if m := ms {
         step := resClampMs(m);
         rs.resWriteMs = step;
-        if rs.resWriteAt != null { rs.resWriteAt = srv.resDeadlineIn(step); }
+        if rs.resWriteAt != null {
+            t := srv.liveNow();
+            now = t;
+            rs.resWriteAt = t + step;
+        }
     } else {
         rs.resWriteMs = null;
         rs.resWriteAt = null;
     }
-    srv.resArm(rs.resSlot, c, c.ext?!);
+    srv.resArmAt(rs.resSlot, c, c.ext?!, now);
 }
 
 private resCloseAfterOut :: (ctx: *void) {
@@ -2807,16 +2815,19 @@ WorkerServer :: struct {
         return first;
     }
 
-    // Files the slot at `dl` unless the wheel holds it at or before `dl`:
-    // a deadline that moves later costs no wheel work.
-    armSlot :: (self: *WorkerServer, slot: i64, c: *Conn, dl: i64) {
-        if c.wheelBucket != null and dl >= c.wheelAt { return; }
+    // Files the slot at `dl` unless the wheel holds it in a future bucket at
+    // or before `dl`: a deadline that moves later costs no wheel work.
+    armSlotAt :: (self: *WorkerServer, slot: i64, c: *Conn, dl: i64, now: ?i64) {
+        if b := c.wheelBucket {
+            if b < WHEEL_DUE and dl >= c.wheelAt { return; }
+        }
         // A free slot has no deadline, and its `next` links the free list.
         if c.state == CONN_FREE { return; }
         self.wheelUnlink(slot);
         if self.wheelCount == 0 {
-            now := event.deadlineIn(0);
-            if now > self.wheelNow { self.wheelNow = now; }
+            t := now ?? event.deadlineIn(0);
+            if dl > self.wheelNow and t >= dl { t = dl - 1; }
+            if t > self.wheelNow { self.wheelNow = t; }
         }
         self.wheelFile(slot, dl);
         if until := self.waitUntil {
@@ -2827,6 +2838,10 @@ WorkerServer :: struct {
         }
     }
 
+    armSlot :: (self: *WorkerServer, slot: i64, c: *Conn, dl: i64) {
+        self.armSlotAt(slot, c, dl, null);
+    }
+
     // Sets the deadline of the slot `ms` from now and files it in the
     // wheel. With no `ms`, the slot has no deadline: the sweep takes it out
     // of the wheel at its bucket and does not close it.
@@ -2835,18 +2850,10 @@ WorkerServer :: struct {
             c.deadline = null;
             return;
         };
-        dl := self.deadlineIn(n);
-        if b := c.wheelBucket {
-            if b < WHEEL_DUE and dl >= c.wheelAt {
-                c.deadline = dl as @int(63, .signed);
-                return;
-            }
-        }
-        now := event.deadlineIn(0);
-        if now < self.wheelNow { now = self.wheelNow; }
-        dl = now + n;
+        now := self.liveNow();
+        dl := now + n;
         c.deadline = dl as @int(63, .signed);
-        self.armSlot(slot, c, dl);
+        self.armSlotAt(slot, c, dl, now);
     }
 
     // The slot has no deadline, and leaves the wheel.
@@ -2855,20 +2862,11 @@ WorkerServer :: struct {
         self.wheelUnlink(slot);
     }
 
-    // `event.deadlineIn(ms)`, from the tick of the worker of the shard,
-    // never before the last tick of the wheel.
-    deadlineIn :: (self: *WorkerServer, ms: i64) -> i64 {
-        now := evm.evented.tickOf(self.worker) / 1000000;
-        if now < self.wheelNow { now = self.wheelNow; }
-        return now + ms;
-    }
-
-    // Live monotonic deadline for a resident timer, after `wheelNow`.
-    resDeadlineIn :: (self: *WorkerServer, ms: i64) -> i64 {
-        step := resClampMs(ms);
+    // Live monotonic millisecond tick, never before the last tick of the wheel.
+    liveNow :: (self: *WorkerServer) -> i64 {
         now := event.deadlineIn(0);
         if now < self.wheelNow { now = self.wheelNow; }
-        return now + step;
+        return now;
     }
 
     // The deadline the sweep enforces for the current state of the slot, or
@@ -3045,7 +3043,7 @@ WorkerServer :: struct {
             if res <= 0 or res & event.READY_ERR != 0 or !evm.evented.watchReady(core, c.fd, *c.rop) {
                 self.emit(EventKind.READ_FAULT, slot, 0);
                 self.connClose(slot);
-                self.redriveAll();
+                if onReactor() { self.redriveAll(); }
                 return;
             }
             c.on(.watching);
@@ -3077,7 +3075,7 @@ WorkerServer :: struct {
         if res < 0 and res != -posix.ECANCELED {
             self.emit(EventKind.WRITE_FAULT, slot, 0);
             self.connClose(slot);
-            self.redriveAll();
+            if onReactor() { self.redriveAll(); }
             return;
         }
         gen := c.gen;
@@ -3093,7 +3091,7 @@ WorkerServer :: struct {
                 self.connClose(slot);
             }
         }
-        self.redriveAll();
+        if onReactor() { self.redriveAll(); }
     }
 
     // A completion of the multishot receive of the connection in `slot`.
@@ -3111,16 +3109,24 @@ WorkerServer :: struct {
             core := self.core?!;
             br := evm.evented.workerBufRing(core, 0, 0)?!;
             more := evm.evented.ringMore(flags);
+            gen := c.gen;
             handing := c.has(.h2Wait) or c.has(.takeWait);
+            // The receive ends with this completion: a close during the
+            // buffer step finds no receive to cancel.
+            if !more { c.off(.recvLive); }
             if bid := evm.evented.recvBufferId(flags) {
                 viewed := false;
                 if res > 0 {
                     if handing {
                         if !self.recvKeep(slot, br.buffer(bid), res as i64, false) {
+                            br.recycle(bid);
+                            br.publish();
                             c.off(.h2Wait);
                             c.off(.takeWait);
-                            handing = false;
+                            if !more { c.off(.rdLive); }
                             self.connClose(slot);
+                            if onReactor() { self.redriveAll(); }
+                            return;
                         }
                     } else if c.has(.watching) and c.state != CONN_LINGER and !c.has(.closeAfter) {
                         // The view needs a spare buffer, which a detach of its
@@ -3154,6 +3160,10 @@ WorkerServer :: struct {
                     br.publish();
                 }
             }
+            if c.gen != gen {
+                if onReactor() { self.redriveAll(); }
+                return;
+            }
             if !more {
                 c.off(.recvLive);
                 if !c.has(.watching) {
@@ -3183,7 +3193,7 @@ WorkerServer :: struct {
                     c.off(.watching);
                     self.emit(EventKind.READ_FAULT, slot, 0);
                     self.connClose(slot);
-                    self.redriveAll();
+                    if onReactor() { self.redriveAll(); }
                     return;
                 }
             }
@@ -3213,7 +3223,7 @@ WorkerServer :: struct {
                     self.connClose(slot);
                 }
             }
-            self.redriveAll();
+            if onReactor() { self.redriveAll(); }
         }
     }
 
@@ -3226,7 +3236,7 @@ WorkerServer :: struct {
             if !evm.evented.recvMulti(core, c.fd, br, *c.rop, c.has(.direct)) {
                 self.emit(EventKind.READ_FAULT, slot, 0);
                 self.connClose(slot);
-                self.redriveAll();
+                if onReactor() { self.redriveAll(); }
                 return false;
             }
             c.on(.recvLive);
@@ -3406,13 +3416,13 @@ WorkerServer :: struct {
         if res <= 0 {
             self.emit(EventKind.WRITE_FAULT, slot, 0);
             self.connClose(slot);
-            self.redriveAll();
+            if onReactor() { self.redriveAll(); }
             return;
         }
         countAdd(*self.stBytesOut, res as i64);
         c.outSent += res as i64;
         self.writeMore(slot, false);
-        self.redriveAll();
+        if onReactor() { self.redriveAll(); }
     }
 
     // The completion of a ring send of `sendRingLarge` that copies.
@@ -3431,13 +3441,13 @@ WorkerServer :: struct {
         if res <= 0 {
             self.emit(EventKind.WRITE_FAULT, slot, 0);
             self.connClose(slot);
-            self.redriveAll();
+            if onReactor() { self.redriveAll(); }
             return;
         }
         countAdd(*self.stBytesOut, res as i64);
         WorkerServer.sentBytes(c, res as i64);
         self.largeSent(slot, c);
-        self.redriveAll();
+        if onReactor() { self.redriveAll(); }
     }
 
     // The last completion of a ring send of `sendRingLarge` for `slot` (`c`)
@@ -3534,7 +3544,7 @@ WorkerServer :: struct {
             if fault {
                 self.emit(EventKind.WRITE_FAULT, slot, 0);
                 self.connClose(slot);
-                self.redriveAll();
+                if onReactor() { self.redriveAll(); }
                 return;
             }
             if again {
@@ -3542,7 +3552,7 @@ WorkerServer :: struct {
                 return;
             }
             self.largeSent(slot, c);
-            self.redriveAll();
+            if onReactor() { self.redriveAll(); }
         }
     }
 
@@ -3561,13 +3571,13 @@ WorkerServer :: struct {
         if res as i64 != CONTINUE_HEAD.len {
             self.emit(EventKind.WRITE_FAULT, slot, 0);
             self.connClose(slot);
-            self.redriveAll();
+            if onReactor() { self.redriveAll(); }
             return;
         }
         countAdd(*self.stBytesOut, res as i64);
         if c.has(.liveStream) { io.wakeWord(*c.ext?!.fiberWord); }
         else if c.outSent < c.outLen or c.has(.vecOut) { self.writeMore(slot, false); }
-        self.redriveAll();
+        if onReactor() { self.redriveAll(); }
     }
 
     // A ring send of `slot` gave -EAGAIN with no byte sent: a SENDMSG that
@@ -3580,7 +3590,7 @@ WorkerServer :: struct {
         if awe {
             self.emit(EventKind.WRITE_FAULT, slot, 0);
             self.connClose(slot);
-            self.redriveAll();
+            if onReactor() { self.redriveAll(); }
             return;
         }
         self.slotAt(slot).on(.writeArmed);
@@ -3695,6 +3705,7 @@ WorkerServer :: struct {
     // Runs the read step of each connection whose read events came back
     // while bytes waited.
     redriveAll :: (self: *WorkerServer) {
+        wasReactor := onReactor();
         while slot := self.redriveHead {
             c: *Conn = self.slotAt(slot);
             self.redriveHead = c.redriveNext;
@@ -3704,6 +3715,10 @@ WorkerServer :: struct {
             c.off(.redrive);
             if wanted and c.state != CONN_FREE and c.has(.watching) and !c.has(.readPaused) and c.has(.readPending) {
                 self.dispatchReady(slot, true, false, false);
+                if wasReactor and !onReactor() {
+                    if self.redriveHead != null { self.wakeLoop(); }
+                    return;
+                }
             }
         }
     }
@@ -4201,10 +4216,11 @@ WorkerServer :: struct {
             // A state with no deadline (CONN_HANDLING with no handler
             // deadline) is skipped.
             rel := self.relevantDeadline(slot) ?? { continue; };
-            if !event.expired(rel) {
+            now := event.deadlineIn(0);
+            if rel > now {
                 // The deadline moved on (keep-alive refresh, 504 window,
                 // state change): file the slot at the current value.
-                self.armSlot(slot, c, rel);
+                self.armSlotAt(slot, c, rel, now);
                 continue;
             }
             if c.state == CONN_H2 {
@@ -5475,7 +5491,7 @@ WorkerServer :: struct {
         if res <= 0 {
             self.emit(EventKind.WRITE_FAULT, slot, 0);
             self.connClose(slot);
-            self.redriveAll();
+            if onReactor() { self.redriveAll(); }
             return;
         }
         countAdd(*self.stBytesOut, res as i64);
@@ -7467,7 +7483,7 @@ WorkerServer :: struct {
     }
 
     // Files the slot of `c` at the earlier of its idle and write deadlines.
-    resArm :: (self: *WorkerServer, slot: i64, c: *Conn, x: *ConnExt) {
+    resArmAt :: (self: *WorkerServer, slot: i64, c: *Conn, x: *ConnExt, now: ?i64) {
         rs := x.res?!;
         dl := rs.resIdleAt;
         if w := rs.resWriteAt {
@@ -7475,10 +7491,14 @@ WorkerServer :: struct {
         }
         if d := dl {
             c.deadline = d as @int(63, .signed);
-            self.armSlot(slot, c, d);
+            self.armSlotAt(slot, c, d, now);
         } else {
             c.deadline = null;
         }
+    }
+
+    resArm :: (self: *WorkerServer, slot: i64, c: *Conn, x: *ConnExt) {
+        self.resArmAt(slot, c, x, null);
     }
 
     // The room of `ResidentHost.reserveOut`: after the bytes in `wbuf`, or
@@ -7618,8 +7638,9 @@ WorkerServer :: struct {
     resWriteStart :: (self: *WorkerServer, slot: i64, c: *Conn, x: *ConnExt) {
         rs := x.res?!;
         if ms := rs.resWriteMs {
-            rs.resWriteAt = self.resDeadlineIn(ms);
-            self.resArm(slot, c, x);
+            now := self.liveNow();
+            rs.resWriteAt = now + resClampMs(ms);
+            self.resArmAt(slot, c, x, now);
         }
         self.resPressure(slot, c, x);
     }
@@ -7650,14 +7671,14 @@ WorkerServer :: struct {
         }
         if res <= 0 {
             self.resEnd(slot, .writeFault);
-            self.redriveAll();
+            if onReactor() { self.redriveAll(); }
             return;
         }
         countAdd(*self.stBytesOut, res as i64);
         c.outSent += res as i64;
         x := c.ext?!;
         if self.resFlush(slot, c, x) and !c.has(.resBusy) { self.resArm(slot, c, x); }
-        self.redriveAll();
+        if onReactor() { self.redriveAll(); }
     }
 
     // The readiness of a resident connection on a watch: a write event goes
@@ -7757,7 +7778,7 @@ WorkerServer :: struct {
     resFeed :: (self: *WorkerServer, slot: i64, c: *Conn, x: *ConnExt, p: [*]u8, n: i64) -> bool {
         rs := x.res?!;
         if m := rs.resIdleMs {
-            rs.resIdleAt = self.resDeadlineIn(m);
+            rs.resIdleAt = self.liveNow() + resClampMs(m);
         }
         f := rs.resOps?!.onBytes;
         inBuf := p == c.readBuf;
@@ -7870,7 +7891,7 @@ WorkerServer :: struct {
                 return;
             }
             if c.has(.readPending) and !c.has(.resBusy) { self.resRead(slot); }
-            self.redriveAll();
+            if onReactor() { self.redriveAll(); }
         }
     }
 

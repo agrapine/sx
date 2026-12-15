@@ -1,4 +1,6 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const heap = @import("../../heap.zig");
 const lower_cpu = @import("cpu.zig");
 const Allocator = std.mem.Allocator;
 const ast = @import("../../ast.zig");
@@ -243,10 +245,34 @@ fn isBuildRoot(self: *const Lowering, name: []const u8) bool {
     return self.drives_build and std.mem.eql(u8, name, default_build_pipeline);
 }
 
+const lower_stack_size: usize = if (@sizeOf(usize) >= 8) 256 * 1024 * 1024 else 64 * 1024 * 1024;
+
 /// Lower all top-level declarations from a root node.
 /// Pass 1: Scan all declarations (register ASTs, types, extern stubs).
 /// Pass 2: Lower only `main` (everything else is lowered lazily on demand).
 pub fn lowerRoot(self: *Lowering, root: *Node) void {
+    if (builtin.single_threaded) {
+        lowerRootInner(self, root);
+    } else {
+        const handoff = heap.ownsThread();
+        const thread = std.Thread.spawn(.{ .stack_size = lower_stack_size }, lowerRootOnThread, .{ self, root, handoff }) catch |err| {
+            if (self.diagnostics) |d| {
+                d.addFmt(.err, null, "cannot start the lowering thread: {s}", .{@errorName(err)});
+                return;
+            }
+            std.debug.panic("cannot start the lowering thread: {s}", .{@errorName(err)});
+        };
+        thread.join();
+        if (handoff) heap.adoptThread();
+    }
+}
+
+fn lowerRootOnThread(self: *Lowering, root: *Node, handoff: bool) void {
+    if (handoff) heap.adoptThread();
+    lowerRootInner(self, root);
+}
+
+fn lowerRootInner(self: *Lowering, root: *Node) void {
     const source_decls = switch (root.data) {
         .root => |r| r.decls,
         else => return,
@@ -2893,18 +2919,9 @@ fn validateTypedConstInit(self: *Lowering, cd: *const ast.ConstDecl, ty: TypeId)
     return false;
 }
 
-/// True iff a literal initializer of `value`'s kind is faithfully
-/// representable at the declared `dst_ty` — the precondition
-/// `emitModuleConst` relies on when it materialises the constant. The arms
-/// match `emitModuleConst`'s arms exactly, using the same type-kind
-/// predicates (`isIntEx` / `isFloat` / the `module.types.get` tag) the rest
-/// of lowering uses.
-///
-/// Deliberately NOT routed through `coercionResolver().classify`
-/// (conversions.zig): that planner judges RUNTIME value coercions and is
-/// unsound as a compile-time literal-representability oracle here — a `null`
-/// literal's natural type is `.void`, so `classify(.void, *T)` yields `.none`
-/// and would reject the valid `P : *void : null`.
+/// A literal can take a type that its natural type does not convert to.
+/// For example, `P : *void : null` is valid even though `void` does not
+/// convert to `*void`.
 pub fn typedConstInitFits(self: *Lowering, value: *const Node, dst_ty: TypeId) bool {
     if (isFloat(dst_ty) and self.isAdaptableFloat(value)) return true;
     if (self.untypedString(value) != null) return self.stringLiteralFits(dst_ty);
@@ -2955,7 +2972,7 @@ pub fn constExprInitFits(self: *Lowering, init_ty: TypeId, dst_ty: TypeId) bool 
     if (isFloat(init_ty)) return isFloat(dst_ty) and !(init_ty == .f64 and dst_ty == .f32);
     if (init_ty == .bool) return dst_ty == .bool;
     if (init_ty == .string_z) return dst_ty == .string_z or dst_ty == .string;
-    // Any other concrete initializer type must match the annotation exactly.
+    if (self.module.types.get(init_ty) == .optional and self.coercionResolver().classify(init_ty, dst_ty) == .optional_wrap) return true;
     return self.module.types.sameType(init_ty, dst_ty);
 }
 
@@ -6382,6 +6399,8 @@ pub fn emitModuleConst(self: *Lowering, name: []const u8, ci: ModuleConstInfo, e
             self.static_literal = true;
             defer self.static_literal = saved_static;
             const ref = self.lowerExpr(ci.value);
+            if (ci.declared_type != null and self.module.types.get(ci.ty) == .optional)
+                return self.coerceToType(ref, self.builder.getRefType(ref), ci.ty);
             if (ci.value.data != .call or self.fieldCall(ci.value) != null or self.builder.getRefType(ref) != .void or errorCount(self) != errors_before) return ref;
             if (self.diagnostics) |d|
                 d.addFmt(.err, ci.value.span, "'{s}' cannot bind 'void' — this expression produces no value", .{name});

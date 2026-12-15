@@ -1841,18 +1841,13 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
     var obj = self.lowerExpr(fa.object);
     var obj_ty = self.inferExprType(fa.object);
 
-    // A guard-narrowed optional local reads through implicitly: the
-    // guard proved presence, so plain field access unwraps exactly as
-    // the coercion sites do (narrowing parity for member
-    // access), BEFORE the pointer auto-deref so a `?*T` takes the
-    // ordinary load-through route. `?.` below keeps the optional;
-    // explicit spellings stay.
-    if (!fa.is_optional and !obj_ty.isBuiltin()) {
-        const nrw_info = self.module.types.get(obj_ty);
-        if (nrw_info == .optional and self.narrowed_refs.contains(obj)) {
-            obj_ty = nrw_info.optional.child;
-            obj = self.builder.emit(.{ .optional_unwrap = .{ .operand = obj } }, obj_ty);
-        }
+    if (!obj_ty.isBuiltin() and self.narrowed_refs.contains(obj)) {
+        const unwrapped = if (fa.is_optional)
+            self.unwrapNarrowedOptionalRef(obj, obj_ty)
+        else
+            self.unwrapNarrowedRef(obj, obj_ty);
+        obj = unwrapped.ref;
+        obj_ty = unwrapped.ty;
     }
 
     // Auto-deref: if the object is a pointer to a struct, load through it
@@ -2166,7 +2161,8 @@ pub fn lowerStructConstant(self: *Lowering, info: StructConstInfo, head: []const
 /// Produces ?FieldType: some(unwrap(p).field) if p has value, else null
 /// If FieldType is already optional (?U), flattens to ?U (no double wrapping)
 pub fn lowerOptionalChain(self: *Lowering, obj: Ref, fa: *const ast.FieldAccess, span: ast.Span) Ref {
-    const obj_ty = self.inferExprType(fa.object);
+    const ref_ty = self.builder.getRefType(obj);
+    const obj_ty = if (ref_ty != .unresolved) ref_ty else self.inferExprType(fa.object);
     // Get the inner (non-optional) type
     const inner_ty = if (!obj_ty.isBuiltin()) blk: {
         const info = self.module.types.get(obj_ty);
@@ -3414,7 +3410,7 @@ pub fn lowerIndexExpr(self: *Lowering, ie: *const ast.IndexExpr) Ref {
     // A guard-narrowed container local indexes its PAYLOAD: the guard proved
     // presence, so `o[i]` is the element, not an optional chain.
     if (self.narrowedContainerChild(ie.object)) |child| {
-        const payload = self.lowerNarrowedContainer(ie.object, child);
+        const payload = self.lowerNarrowedContainer(ie.object);
         const idx = self.lowerIndexOperand(ie.index);
         return self.indexLoweredValue(payload, child, idx, ie.object.span);
     }
@@ -3535,8 +3531,8 @@ pub fn lowerSliceExpr(self: *Lowering, se: *const ast.SliceExpr) Ref {
     // A guard-narrowed container local slices its PAYLOAD; the view is over
     // the payload's storage.
     const narrowed_child = self.narrowedContainerChild(se.object);
-    const obj = if (narrowed_child) |child|
-        self.lowerNarrowedContainer(se.object, child)
+    const obj = if (narrowed_child != null)
+        self.lowerNarrowedContainer(se.object)
     else
         self.lowerExpr(se.object);
     const obj_ty = narrowed_child orelse self.inferExprType(se.object);
@@ -3974,17 +3970,27 @@ pub fn diagOptionalOperand(self: *Lowering, opt_ty: TypeId, span: ast.Span) void
 /// optional. An operand not guard-narrowed is diagnosed and still unwrapped.
 pub fn unwrapOptionalOperand(self: *Lowering, operand: Ref, ty: TypeId, span: ast.Span) ?Ref {
     if (ty.isBuiltin()) return null;
-    const info = self.module.types.get(ty);
-    if (info != .optional) return null;
-    if (!self.narrowed_refs.contains(operand)) self.diagOptionalOperand(ty, span);
-    return self.builder.emit(.{ .optional_unwrap = .{ .operand = operand } }, info.optional.child);
+    if (self.module.types.get(ty) != .optional) return null;
+    const unwrapped = self.unwrapNarrowedRef(operand, ty);
+    var cur_ref = unwrapped.ref;
+    var cur_ty = unwrapped.ty;
+    if (!cur_ty.isBuiltin() and self.module.types.get(cur_ty) == .optional) {
+        self.diagOptionalOperand(cur_ty, span);
+        while (!cur_ty.isBuiltin() and self.module.types.get(cur_ty) == .optional) {
+            cur_ty = self.module.types.get(cur_ty).optional.child;
+            cur_ref = self.builder.emit(.{ .optional_unwrap = .{ .operand = cur_ref } }, cur_ty);
+        }
+    }
+    return cur_ref;
 }
 
 /// Reports `node`, a `?!`, at `level` when its operand is a binding narrowing
-/// proves present; true when it does.
+/// proves present at its innermost optional layer; true when it does.
 pub fn diagProvenUnwrap(self: *Lowering, node: *const Node, level: errors.Level) bool {
     const operand = node.data.force_unwrap.operand;
     if (operand.data != .identifier or !self.provenPresent(operand.data.identifier.name)) return false;
+    const narrowed_ty = self.narrowedType(operand, self.inferExprType(operand));
+    if (!narrowed_ty.isBuiltin() and self.module.types.get(narrowed_ty) == .optional) return false;
     const name = operand.data.identifier.name;
     if (self.diagnostics) |d| d.addFmt(level, node.span, "'{s}' is already proven present here; write '{s}' without '?!'", .{ name, name });
     return true;
@@ -3999,10 +4005,14 @@ pub fn lowerForceUnwrap(self: *Lowering, node: *const Node) Ref {
     // holds.
     if (fu.operand.data == .cast_expr and fu.operand.data.cast_expr.is_checked)
         return lower_cast.lowerChecked(self, &fu.operand.data.cast_expr, node, .assert);
-    const inner_ty = self.resolveOptionalInner(self.inferExprType(fu.operand));
+    const raw_ty = self.inferExprType(fu.operand);
+    const narrowed_ty = self.narrowedType(fu.operand, raw_ty);
+    const opt_ty = if (!narrowed_ty.isBuiltin() and self.module.types.get(narrowed_ty) == .optional) narrowed_ty else raw_ty;
+    const inner_ty = self.resolveOptionalInner(opt_ty);
     if (self.exprHasAddressableStorage(node)) return self.builder.load(forceUnwrapPlace(self, node), inner_ty);
-    _ = self.diagProvenUnwrap(node, .err);
-    const val = self.lowerExpr(fu.operand);
+    const refused = self.diagProvenUnwrap(node, .err);
+    const raw_val = self.lowerExpr(fu.operand);
+    const val = if (!refused and opt_ty != raw_ty) self.unwrapNarrowedRef(raw_val, raw_ty).ref else raw_val;
     stopUnlessPresent(self, val);
     return self.builder.optionalUnwrap(val, inner_ty);
 }
@@ -4011,11 +4021,15 @@ pub fn lowerForceUnwrap(self: *Lowering, node: *const Node) Ref {
 /// place, past the same stop on null.
 pub fn forceUnwrapPlace(self: *Lowering, node: *const Node) Ref {
     const fu = &node.data.force_unwrap;
-    _ = self.diagProvenUnwrap(node, .err);
-    const opt_ty = self.inferExprType(fu.operand);
-    const slot = self.lowerExprAsPtr(fu.operand);
-    stopUnlessPresent(self, self.builder.load(slot, opt_ty));
-    return self.optionalPayloadAddress(slot, opt_ty);
+    const refused = self.diagProvenUnwrap(node, .err);
+    const raw_ty = self.inferExprType(fu.operand);
+    const narrowed_ty = self.narrowedType(fu.operand, raw_ty);
+    const peel = !refused and narrowed_ty != raw_ty and !narrowed_ty.isBuiltin() and self.module.types.get(narrowed_ty) == .optional;
+    const base_slot = self.lowerExprAsPtr(fu.operand);
+    const peel_depth: usize = if (peel) self.provenDepth(fu.operand.data.identifier.name) else 0;
+    const peeled = self.narrowedPayloadAddress(base_slot, raw_ty, peel_depth);
+    stopUnlessPresent(self, self.builder.load(peeled.ptr, peeled.ty));
+    return self.optionalPayloadAddress(peeled.ptr, peeled.ty);
 }
 
 /// Stops the program unless the optional `val` is present; the present path
@@ -4035,16 +4049,20 @@ fn stopUnlessPresent(self: *Lowering, val: Ref) void {
 }
 
 pub fn lowerNullCoalesce(self: *Lowering, nc: *const ast.NullCoalesce) Ref {
-    const lhs = self.lowerExpr(nc.lhs);
-    const lhs_ty = self.inferExprType(nc.lhs);
-    if (self.isTypelessRecovery(lhs)) {
+    const raw_lhs = self.lowerExpr(nc.lhs);
+    const raw_lhs_ty = self.inferExprType(nc.lhs);
+    if (self.isTypelessRecovery(raw_lhs)) {
+        const lhs_ty = self.narrowedOptionalType(nc.lhs, raw_lhs_ty);
         const payload_ty = if (!lhs_ty.isBuiltin() and self.module.types.get(lhs_ty) == .optional) self.module.types.get(lhs_ty).optional.child else .unresolved;
         const saved_target = self.target_type;
         self.target_type = payload_ty;
         _ = self.lowerExpr(nc.rhs);
         self.target_type = saved_target;
-        return self.recoveryAt(lhs, payload_ty);
+        return self.recoveryAt(raw_lhs, payload_ty);
     }
+    const narrowed = self.unwrapNarrowedOptionalRef(raw_lhs, raw_lhs_ty);
+    const lhs = narrowed.ref;
+    const lhs_ty = narrowed.ty;
 
     // `??` requires an optional left operand. A resolved non-optional lhs is
     // malformed user input: diagnose it here instead of letting the
@@ -4387,11 +4405,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                     // `inline for x in xs` element capture — lower the
                     // synthesized `xs[<i>]` it aliases.
                     if (binding.alias_node) |elem| break :blk self.lowerExpr(elem);
-                    // Flow narrowing: a name proven present by a
-                    // `!= null` guard tags its loaded value so the implicit
-                    // `?T → concrete` unwrap in `coerceMode` is permitted (an
-                    // un-narrowed unwrap is rejected, not silently zeroed).
-                    const is_narrowed = self.provenPresent(id.name);
+                    const narrowed_depth = self.provenDepth(id.name);
                     // Reading a cursor's storage as a value would copy a
                     // position the ABI owns; `*name` is the only way to reach
                     // it, and it never lowers the name as a value.
@@ -4399,11 +4413,11 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                         break :blk self.builder.constUndef(binding.ty);
                     if (binding.is_alloca) {
                         const loaded = self.builder.load(binding.ref, binding.ty);
-                        if (is_narrowed) self.narrowed_refs.put(loaded, {}) catch {};
+                        if (narrowed_depth > 0) self.narrowed_refs.put(loaded, narrowed_depth) catch {};
                         if (binding.literal_init) |init| self.literal_local_refs.put(loaded, .{ .binding = binding.id.?, .name = id.name, .init = init }) catch {};
                         break :blk loaded;
                     }
-                    if (is_narrowed) self.narrowed_refs.put(binding.ref, {}) catch {};
+                    if (narrowed_depth > 0) self.narrowed_refs.put(binding.ref, narrowed_depth) catch {};
                     break :blk binding.ref;
                 }
             }
@@ -5331,12 +5345,14 @@ pub fn checkConditionType(self: *Lowering, ty: TypeId, span: ast.Span) bool {
 /// type error via `checkConditionType`; on rejection a placeholder `false` is
 /// returned so lowering can continue to surface the diagnostic.
 pub fn lowerBoolCondition(self: *Lowering, node: *const Node) Ref {
-    const ty = self.inferExprType(node);
+    const raw_ty = self.inferExprType(node);
+    const ty = self.narrowedOptionalType(node, raw_ty);
     if (!self.checkConditionType(ty, node.span)) {
         _ = self.lowerExpr(node); // still lower for side effects / further diagnostics
         return self.builder.constBool(false);
     }
-    const v = self.lowerRead(node);
+    const raw_v = self.lowerRead(node);
+    const v = self.unwrapNarrowedOptionalRef(raw_v, raw_ty).ref;
     if (ty == .unresolved) return v;
     const v_ty = self.builder.getRefType(v);
     return switch (self.module.types.get(ty)) {
@@ -5568,7 +5584,8 @@ pub fn lowerBinaryOp(self: *Lowering, node: *const Node) Ref {
         const rhs_is_null = bop.rhs.data == .null_literal;
         if (lhs_is_null or rhs_is_null) {
             const opt_node = if (rhs_is_null) bop.lhs else bop.rhs;
-            const opt_ty = self.inferExprType(opt_node);
+            const raw_ty = self.inferExprType(opt_node);
+            const opt_ty = self.narrowedOptionalType(opt_node, raw_ty);
             // An `any` is null when it views no value: its type is `void`.
             if (opt_ty == .any) {
                 const tag = self.builder.structGet(self.lowerExpr(opt_node), 1, .i64);
@@ -5579,7 +5596,8 @@ pub fn lowerBinaryOp(self: *Lowering, node: *const Node) Ref {
             if (!opt_ty.isBuiltin()) {
                 const info = self.module.types.get(opt_ty);
                 if (info == .optional) {
-                    const opt_val = self.lowerExpr(opt_node);
+                    const raw_val = self.lowerExpr(opt_node);
+                    const opt_val = self.unwrapNarrowedOptionalRef(raw_val, raw_ty).ref;
                     const has = self.builder.emit(.{ .optional_has_value = .{ .operand = opt_val } }, .bool);
                     // == null → !has_value, != null → has_value
                     return if (bop.op == .eq) self.builder.emit(.{ .bool_not = .{ .operand = has } }, .bool) else has;
@@ -5603,14 +5621,18 @@ pub fn lowerBinaryOp(self: *Lowering, node: *const Node) Ref {
         const null_on_rhs = bop.rhs.data == .null_literal;
         const null_on_lhs = bop.lhs.data == .null_literal;
         if (null_on_rhs or null_on_lhs) {
-            var other_ty = if (null_on_rhs) self.inferExprType(bop.lhs) else self.inferExprType(bop.rhs);
+            const other_node = if (null_on_rhs) bop.lhs else bop.rhs;
+            const raw_other_ty = self.inferExprType(other_node);
+            var other_ty = self.narrowedOptionalType(other_node, raw_other_ty);
             // Lower the non-null side first when its type isn't statically
             // inferable, and take the null's type from the lowered value —
             // never a guess.
             var pre_lowered: ?Ref = null;
             if (other_ty == .unresolved) {
-                pre_lowered = self.lowerExpr(if (null_on_rhs) bop.lhs else bop.rhs);
+                pre_lowered = self.lowerExpr(other_node);
                 other_ty = self.builder.getRefType(pre_lowered.?);
+            } else if (other_ty != raw_other_ty) {
+                pre_lowered = self.unwrapNarrowedOptionalRef(self.lowerExpr(other_node), raw_other_ty).ref;
             }
             if (other_ty != .void and other_ty != .unresolved) {
                 const saved_tt = self.target_type;
@@ -5731,9 +5753,9 @@ fn isRefusedOperand(self: *Lowering, ref: Ref) bool {
 /// A guard-narrowed optional operand's payload: it compares as its payload.
 fn narrowedPayload(self: *Lowering, operand: Ref, ty: TypeId) ?struct { ref: Ref, ty: TypeId } {
     if (ty.isBuiltin() or !self.narrowed_refs.contains(operand)) return null;
-    const info = self.module.types.get(ty);
-    if (info != .optional) return null;
-    return .{ .ref = self.builder.emit(.{ .optional_unwrap = .{ .operand = operand } }, info.optional.child), .ty = info.optional.child };
+    const unwrapped = self.unwrapNarrowedRef(operand, ty);
+    if (unwrapped.ty == ty) return null;
+    return .{ .ref = unwrapped.ref, .ty = unwrapped.ty };
 }
 
 /// The type a refused `op` yields: `bool` for a comparison, else `operands`.

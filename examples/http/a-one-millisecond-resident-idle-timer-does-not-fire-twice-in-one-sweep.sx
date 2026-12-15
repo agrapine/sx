@@ -1,0 +1,147 @@
+// A resident connection whose `onTimeout` re-arms `setIdleMs(1)` across a
+// millisecond boundary while the deadline wheel is otherwise empty is filed in
+// a future bucket, not `WHEEL_DUE`, so `sweepDeadlines` does not fire
+// `onTimeout` twice in one sweep pass.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+@import "modules/std/atomic.sx";
+
+State :: struct {
+    kicked: bool = false;
+    doubleFired: bool = false;
+    timeouts: i64 = 0;
+    boundaryCrossed: i64 = 0;
+    done: atomic.Atomic(bool) = .{ value = false };
+}
+
+ResCtx :: struct {
+    host: *http.ResidentHost;
+    st: *State;
+}
+
+resOpen :: (state: *void, host: *http.ResidentHost, ctx: *void) {
+    rc : *ResCtx = ctx;
+    rc.host = host;
+    rc.st = state;
+    host.setIdleMs(1);
+}
+
+resBytes :: (ctx: *void, data: []u8) -> i64 {
+    _ := ctx;
+    return data.len;
+}
+
+resKick :: (ctx: *void) {
+    rc : *ResCtx = ctx;
+    rc.st.kicked = false;
+}
+
+resTimeout :: (ctx: *void) {
+    rc : *ResCtx = ctx;
+    st := rc.st;
+    // `takeResKicks` runs right after `sweepDeadlines` in `driveWorker`: a
+    // second `onTimeout` while `kicked` is still true fired in the same sweep.
+    if st.kicked {
+        st.doubleFired = true;
+        st.done.store(true, .release);
+        rc.host.closeNow();
+        return;
+    }
+    st.timeouts += 1;
+    if st.boundaryCrossed >= 10 or st.timeouts >= 500 {
+        st.done.store(true, .release);
+        rc.host.closeNow();
+        return;
+    }
+    st.kicked = true;
+    rc.host.kick();
+    margin := (st.timeouts % 40) * 25;
+    targetNs := (time.monoNs() / 1_000_000 + 1) * 1_000_000 - margin;
+    while time.monoNs() < targetNs {}
+    t0 := time.monoNs() / 1_000_000;
+    rc.host.setIdleMs(1);
+    t1 := time.monoNs() / 1_000_000;
+    if t1 > t0 { st.boundaryCrossed += 1; }
+}
+
+resStop :: (ctx: *void) {
+    rc : *ResCtx = ctx;
+    rc.host.closeNow();
+}
+
+resClose :: (ctx: *void, why: http.ResidentClose) {
+    _ := why;
+    rc : *ResCtx = ctx;
+    rc.st.done.store(true, .release);
+}
+
+RES : http.Resident = .{
+    ctxSize = @sizeOf(ResCtx),
+    onOpen = resOpen,
+    onBytes = resBytes,
+    onKick = resKick,
+    onTimeout = resTimeout,
+    onStop = resStop,
+    onClose = resClose,
+};
+
+take :: (state: *void, link: http.Link) {
+    _ := state;
+    socks : [1]i64 = .[link.fd as i64];
+    context.io.netClose(socks[0 .. 1]);
+}
+
+drop :: (state: *void) {
+    _ := state;
+}
+
+route :: (st: *State, req: *http.Request, resp: *http.Response) {
+    _ := req;
+    resp.status = 101;
+    resp.addHeader("Upgrade", "probe");
+    resp.addHeader("Connection", "Upgrade");
+    resp.upgrade = .{ take = take, drop = drop, state = st, resident = *RES };
+}
+
+main :: () -> i64 {
+    st : State = .{};
+    ev : io.Evented = .{ threadLimit = 0, mode = .pinned };
+    ev.setup() catch { return 1; };
+    push .{ io = *ev } {
+        srv, e := http.Server.init(.{
+            port = 0,
+            bindAddr = "127.0.0.1",
+            maxConn = 4,
+            timeoutRequestMs = 2000,
+        }, |req: *http.Request, resp: *http.Response|_{ s = *st } route(s, req, resp));
+        if e { return 1; }
+        ps := *srv;
+        g : io.Group = .{};
+        g.async(||_{ ps } { ps.run(); });
+
+        to, ok := socket.parseAddr("127.0.0.1", srv.cfg.port);
+        if !ok { return 1; }
+        client := context.io.netConnectIp(*to, .{}) catch { return 1; };
+        req := "GET /res HTTP/1.1\r\nHost: t\r\nUpgrade: probe\r\nConnection: Upgrade\r\n\r\n";
+        _ = context.io.operate(.netSend(.{ handle = client.handle, data = req[0 .. req.len] })) catch { return 1; };
+        buf : [256]u8 = ---;
+        parts : [1][]u8 = .[buf[0 .. 256]];
+        _ = io.operateTimeout(.netRead(.{ handle = client.handle, data = parts[0 .. 1] }), io.ms(2000)) catch { 0 };
+
+        waits := 0;
+        while !st.done.load(.acquire) and waits < 2000 {
+            io.sleep(io.ms(2)) catch {};
+            waits += 1;
+        }
+        socks : [1]i64 = .[client.handle];
+        context.io.netClose(socks[0 .. 1]);
+        srv.stop();
+        g.await() catch {};
+        srv.close();
+
+        print("double fired: {}\n", st.doubleFired);
+        print("boundary crossed: {}\n", st.boundaryCrossed > 0);
+    }
+    ev.deinit();
+    0
+}

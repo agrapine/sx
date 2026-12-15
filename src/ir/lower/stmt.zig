@@ -22,6 +22,7 @@ const instances = @import("../instances.zig");
 const Lowering = lower.Lowering;
 const Scope = lower.Scope;
 const Binding = lower.Binding;
+const Narrowing = lower.Narrowing;
 
 /// What a position DEMANDS of the value under it. A block's tail flows to
 /// whatever demands it and is discarded when nothing does; `;` decides nothing.
@@ -827,22 +828,10 @@ pub fn lowerVarDecl(self: *Lowering, vd: *const ast.VarDecl) void {
             if (bindRecovery(self, vd.name, ref, ty)) return;
             if (self.rejectBlockBinding(val, vd.name, self.builder.getRefType(ref))) return;
             if (rejectVoidInitializer(self, val, vd.name, self.builder.getRefType(ref), errs_before)) return;
-            // If target is optional and value isn't null, wrap with optional_wrap
-            // — UNLESS the value is already that optional (e.g. a `?T`-returning
-            // call, or a struct literal that lowered straight to `?T`); wrapping
-            // again would build a `??`-shaped value typed `?T` and corrupt it /
-            // fail LLVM verification.
             if (!ty.isBuiltin()) {
                 const ty_info = self.module.types.get(ty);
-                // Is the initializer value ITSELF an optional (`?A`)? If so the
-                // target `?B` is a presence-PRESERVING coercion (`.optional_to_optional`),
-                // NOT a wrap-present. The manual unwrap-to-child + `optionalWrap(present)`
-                // below classifies `?A → child_B` as an unconditional unwrap (→ 0 for a
-                // null source) then wraps it as always-present, so a null `?A` becomes a
-                // present `?B` carrying zero. Route an optional source through
-                // the trailing general `coerceToType(?A → ?B)` instead, which dispatches to
-                // the presence-preserving arm. The wrap-present path below stays correct for
-                // a non-optional source `T → ?T`.
+                // The general coercion below decides whether an optional
+                // source wraps as a payload or converts its own payload.
                 const ref_ty0 = self.builder.getRefType(ref);
                 const src_is_optional = !ref_ty0.isBuiltin() and self.module.types.get(ref_ty0) == .optional;
                 if (ty_info == .optional and val.data != .null_literal and ref_ty0 != ty and !src_is_optional) {
@@ -1026,7 +1015,7 @@ pub fn lowerVarDecl(self: *Lowering, vd: *const ast.VarDecl) void {
         self.target_type = saved_target;
         if (bindDivergingInitializer(self, vd.name, ref)) return;
         if (bindRecovery(self, vd.name, ref, self.builder.getRefType(ref))) return;
-        if (narrowed) ref = self.builder.optionalUnwrap(ref, self.resolveOptionalInner(self.builder.getRefType(ref)));
+        if (narrowed) ref = self.unwrapNarrowedRef(ref, self.builder.getRefType(ref)).ref;
         const ty = self.builder.getRefType(ref);
         // Asked on the LOWERED type, so every shape a block can arrive through
         // is covered — a bare name, an `if` that yields one, anything.
@@ -3372,12 +3361,12 @@ fn fieldObject(self: *Lowering, obj: *const Node) FieldLvalue {
     if (ty.isBuiltin()) return .{ .ptr = ptr, .ty = ty };
     const info = self.module.types.get(ty);
     if (info == .optional and obj.data == .identifier and self.provenPresent(obj.data.identifier.name)) {
-        const child = info.optional.child;
-        if (!child.isBuiltin() and self.module.types.get(child) == .pointer) {
-            const unwrapped = self.builder.emit(.{ .optional_unwrap = .{ .operand = self.builder.load(ptr, ty) } }, child);
-            return .{ .ptr = unwrapped, .ty = self.module.types.get(child).pointer.pointee };
+        const peeled = self.narrowedPayloadAddress(ptr, ty, self.provenDepth(obj.data.identifier.name));
+        if (!peeled.ty.isBuiltin() and self.module.types.get(peeled.ty) == .pointer) {
+            const loaded = self.builder.load(peeled.ptr, peeled.ty);
+            return .{ .ptr = loaded, .ty = self.module.types.get(peeled.ty).pointer.pointee };
         }
-        return .{ .ptr = self.optionalPayloadAddress(ptr, ty), .ty = child };
+        return .{ .ptr = peeled.ptr, .ty = peeled.ty };
     }
     if (info != .pointer) return .{ .ptr = ptr, .ty = ty };
     // `lowerExprAsPtr` already loaded a pointer-typed namespace-qualified global
@@ -3997,8 +3986,20 @@ pub fn emitCompoundOp(self: *Lowering, lhs: Ref, rhs: Ref, op: ast.Assignment.Op
 // ── Defer / cleanup ─────────────────────────────────────────────
 
 pub fn lowerDefer(self: *Lowering, ds: *const ast.DeferStmt) void {
-    // Push deferred expression onto the stack — emitted at every block exit, LIFO.
-    self.defer_stack.append(self.alloc, ds.expr) catch {};
+    var snap = self.narrowSnapshot();
+    var i: usize = 0;
+    while (i < snap.items.len) {
+        var reachable: usize = 0;
+        while (reachable < snap.items[i].proofs.len and self.proofReaches(snap.items[i].proofs[reachable])) : (reachable += 1) {}
+        if (reachable == 0) {
+            _ = snap.swapRemove(i);
+        } else {
+            snap.items[i].proofs = snap.items[i].proofs[0..reachable];
+            i += 1;
+        }
+    }
+    const narrowed = snap.toOwnedSlice(self.alloc) catch &.{};
+    self.defer_stack.append(self.alloc, .{ .expr = ds.expr, .narrowed = narrowed }) catch {};
 }
 
 /// Emit cleanups from `base`..current in reverse (LIFO) order. Does NOT
@@ -4006,11 +4007,16 @@ pub fn lowerDefer(self: *Lowering, ds: *const ast.DeferStmt) void {
 /// sibling/success edges lowered afterward still own every cleanup registered
 /// before the branch.
 pub fn emitDefers(self: *Lowering, base: usize) void {
-    const stack = self.defer_stack.items;
-    var i = stack.len;
+    var i = self.defer_stack.items.len;
     while (i > base) {
         i -= 1;
-        self.lowerCleanupBody(stack[i]);
+        const entry = self.defer_stack.items[i];
+        var saved = self.narrowSnapshot();
+        var at_defer = std.ArrayList(Narrowing).empty;
+        at_defer.appendSlice(self.alloc, entry.narrowed) catch {};
+        self.narrowRestore(&at_defer);
+        self.lowerCleanupBody(entry.expr);
+        self.narrowRestore(&saved);
     }
 }
 
