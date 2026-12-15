@@ -257,6 +257,11 @@ ty_compat_assign :: (dst: i64, src: i64) -> bool {
         if g_types[dst].elem == g_types[src].elem { return true; }
         if g_types[dst].elem == TY_VOID or g_types[src].elem == TY_VOID { return true; }
     }
+    if g_types[dst].kind == TK_MPTR and ty_is_slice_like(src) {
+        se := TY_U8;
+        if src != TY_STRING { se = g_types[src].elem; }
+        if g_types[dst].elem == se or g_types[dst].elem == TY_VOID { return true; }
+    }
     if g_types[src].kind == TK_ENUM and g_types[src].elem == dst { return true; }
     if g_types[dst].kind == TK_ERRSET and g_types[src].kind == TK_ERRSET {
         return errset_is_subset(g_types[src].aux, g_types[dst].aux);
@@ -348,6 +353,16 @@ add_or_find_scope :: (parent: i64, name_h: u64) -> i64 {
     g_scopes[n].name_h = name_h;
     g_scopes[n].parent = parent;
     g_scopes[n].full_h = scoped_hash(parent, name_h);
+    g_scope_cnt = n + 1;
+    return n;
+}
+
+add_anon_child_scope :: (parent: i64) -> i64 {
+    n := g_scope_cnt;
+    if n >= SCOPE_CAP { fail(96); }
+    g_scopes[n].name_h = 0;
+    g_scopes[n].parent = parent;
+    g_scopes[n].full_h = combine_hash(g_scopes[parent].full_h, (n as u64) ^ (0x517CC1B727220A95 as u64));
     g_scope_cnt = n + 1;
     return n;
 }
@@ -741,6 +756,7 @@ add_fn :: (full_h: u64, scope_id: i64, owner_sid: i64, ret_ty: i64, pstart: i64,
     g_fns[n].tb_cnt = tbc;
     g_fns[n].needed = needed;
     g_fns[n].compiled = 0;
+    g_fns[n].extern_kind = 0;
     g_fn_cnt = n + 1;
     return n;
 }
@@ -2264,6 +2280,27 @@ parse_fn_sig_and_reg :: (full_h: u64, scope_id: i64, owner_sid: i64, needed: i64
         adv();
         is_getter = 1;
     }
+    extern_kind : i64 = 0;
+    if is_atkw(0, KW_EXTERN) {
+        adv();
+        _ = expect(TOK_LP);
+        sym_desc : u64 = 0;
+        pdepth : i64 = 1;
+        while pdepth > 0 {
+            ek := pk(0);
+            if ek == TOK_EOF { fail(45); }
+            if ek == TOK_LP { pdepth += 1; }
+            else if ek == TOK_RP { pdepth -= 1; }
+            else if ek == TOK_STR and pdepth == 1 { sym_desc = pv(0); }
+            adv();
+        }
+        if sym_desc == 0 { fail(48); }
+        sp := (sym_desc - STR_VADDR_BASE) as i64;
+        slen := read_str_u64(sp + 8) as i64;
+        if !bytes_eq_str(*g_str_buf[sp + 16], slen, "syscall") { fail(48); }
+        if np != 7 { fail(48); }
+        extern_kind = 1;
+    }
     is_arrow : i64 = 0;
     body_tok := g_tok_pos;
     if pk(0) == TOK_FATARROW {
@@ -2280,6 +2317,7 @@ parse_fn_sig_and_reg :: (full_h: u64, scope_id: i64, owner_sid: i64, needed: i64
         pi += 1;
     }
     fi := add_fn(full_h, scope_id, owner_sid, rty, pstart, np, body_tok, is_arrow, is_getter, vararg_idx, needed);
+    g_fns[fi].extern_kind = extern_kind;
     skip_fn_body();
     return fi;
 }
@@ -3005,6 +3043,11 @@ emit_coerce_for :: (dst_ty: i64, src_ty: i64, for_store: bool) {
         g_last_is_lval = 0;
         return;
     }
+    if dk == TK_MPTR and ty_is_slice_like(src_ty) {
+        t_emit_load(8, false);
+        g_last_is_lval = 0;
+        return;
+    }
     if ty_is_narrow_int(dst_ty) and src_ty == TY_INTLIT {
         if !for_store {
             t_emit_cast_int(ty_size(dst_ty), ty_is_signed(dst_ty));
@@ -3545,12 +3588,18 @@ compile_compound_lit :: (ty: i64) -> i64 {
 }
 
 compile_array_lit :: (expected_ty: i64) -> i64 {
-    // Empty slice literal `.[]`
+    // Empty slice or zero-length array literal `.[]`
     if pk(0) == TOK_RS {
         adv();
         rty := expected_ty;
         if rty > 0 and g_types[rty].kind == TK_OPT {
             rty = g_types[rty].elem;
+        }
+        if rty > 0 and g_types[rty].kind == TK_ARRAY and g_types[rty].aux == 0 {
+            tmp := alloc_temp_slot(8);
+            t_emit_fp_addr(tmp);
+            g_last_is_lval = 0;
+            return rty;
         }
         if rty <= 0 or !ty_is_slice_like(rty) { fail(58); }
         tmp := alloc_temp_slot(16);
@@ -4119,7 +4168,39 @@ compile_call_args_and_emit :: (fi: i64, start_arg: i64) -> i64 {
     if vidx >= 0 { limit = vidx; }
     while pk(0) != TOK_RP and argc < limit {
         pty := g_param_tys[pstart + argc];
-        aty := compile_expr_ty(pty);
+        aty : i64 = 0;
+        took_addr : bool = false;
+        if g_types[pty].kind == TK_PTR and pk(0) == TOK_IDENT and (pk(1) == TOK_COMMA or pk(1) == TOK_RP) {
+            ah := pv(0);
+            li := find_local(ah);
+            if li >= 0 {
+                lty := g_locals[li].ty;
+                if g_types[lty].kind == TK_OPT and is_loc_narrowed(li) { lty = g_types[lty].elem; }
+                if lty == g_types[pty].elem {
+                    t_emit_fp_addr(g_locals[li].fp_off);
+                    adv();
+                    aty = pty;
+                    g_last_is_lval = 0;
+                    took_addr = true;
+                }
+            } else {
+                gi := lookup_global(g_cur_scope, ah);
+                if gi >= 0 and g_globals[gi].ty == g_types[pty].elem {
+                    t_emit_imm(g_globals[gi].vaddr);
+                    adv();
+                    aty = pty;
+                    g_last_is_lval = 0;
+                    took_addr = true;
+                }
+            }
+        }
+        if !took_addr {
+            aty = compile_expr_ty(pty);
+            if g_types[pty].kind == TK_PTR and aty == g_types[pty].elem and ty_is_agg(aty) and g_last_is_lval != 0 {
+                aty = pty;
+                g_last_is_lval = 0;
+            }
+        }
         if !ty_compat_assign(pty, aty) { fail(62); }
         emit_coerce(pty, aty);
         if ty_is_agg(pty) {
@@ -4836,21 +4917,44 @@ compile_at_intrinsic :: (ah: u64, expected_ty: i64) -> i64 {
 
 compile_if_expr :: (expected_ty: i64) -> i64 {
     adv(); // consume `if`
-    cty := compile_expr_ty(0);
-    if ty_is_agg(cty) or cty == TY_VOID { fail(62); }
-    j_else := t_emit_jz();
+    saved_loc := g_loc_cnt;
+    has_cap : bool = false;
+    j_else : i64 = 0;
+    if pk(0) == TOK_IDENT and pk(1) == TOK_COLONEQ {
+        cap_h := pv(0);
+        adv();
+        adv();
+        oty := compile_expr_ty(0);
+        if g_types[oty].kind != TK_OPT { fail(62); }
+        inner := g_types[oty].elem;
+        foff := g_types[oty].aux;
+        oslot := alloc_temp_slot(ty_size(oty));
+        t_emit_copy_to_fp(oslot, ty_size(oty));
+        t_emit_fp_addr(oslot + foff);
+        t_emit_load(1, false);
+        j_else = t_emit_jz();
+        add_local(cap_h, oslot, inner);
+        has_cap = true;
+    } else {
+        cty := compile_expr_ty(0);
+        if ty_is_agg(cty) or cty == TY_VOID { fail(62); }
+        j_else = t_emit_jz();
+    }
 
     if is_kw(0, KW_THEN) { adv(); }
+    pass_exp := expected_ty;
+    if pass_exp == TY_INTLIT or pass_exp == TY_FLOATLIT or pass_exp == TY_NULL { pass_exp = 0; }
     t_ty : i64 = 0;
-    if pk(0) == TOK_LB { t_ty = compile_block_expr(expected_ty); }
-    else { t_ty = compile_expr_ty(expected_ty); }
+    if pk(0) == TOK_LB { t_ty = compile_block_expr(pass_exp); }
+    else { t_ty = compile_expr_ty(pass_exp); }
+    if has_cap { g_loc_cnt = saved_loc; }
 
-    res_ty := expected_ty;
+    res_ty := pass_exp;
     if res_ty <= 0 and t_ty != TY_NORETURN { res_ty = t_ty; }
     res_slot : i64 = 0;
     has_slot : bool = false;
     if t_ty != TY_NORETURN {
-        if res_ty > 0 {
+        if res_ty > 0 and res_ty != TY_INTLIT and res_ty != TY_FLOATLIT and res_ty != TY_NULL {
             if !ty_compat_assign(res_ty, t_ty) { fail(62); }
             emit_coerce(res_ty, t_ty);
         }
@@ -4866,15 +4970,19 @@ compile_if_expr :: (expected_ty: i64) -> i64 {
     t_patch_jz(j_else, g_code_pos);
     if !is_kw(0, KW_ELSE) { fail(66); }
     adv();
+    else_exp := res_ty;
+    if else_exp == TY_INTLIT or else_exp == TY_FLOATLIT or else_exp == TY_NULL { else_exp = 0; }
     e_ty : i64 = 0;
-    if is_kw(0, KW_IF) { e_ty = compile_if_expr(res_ty); }
-    else if pk(0) == TOK_LB { e_ty = compile_block_expr(res_ty); }
-    else { e_ty = compile_expr_ty(res_ty); }
+    if is_kw(0, KW_IF) { e_ty = compile_if_expr(else_exp); }
+    else if pk(0) == TOK_LB { e_ty = compile_block_expr(else_exp); }
+    else { e_ty = compile_expr_ty(else_exp); }
 
     if e_ty != TY_NORETURN {
         if res_ty <= 0 {
             res_ty = e_ty;
-        } else if res_ty == TY_INTLIT and ty_is_int(e_ty) {
+        } else if res_ty == TY_INTLIT and (ty_is_int(e_ty) or e_ty == TY_INTLIT) {
+            res_ty = e_ty;
+        } else if res_ty == TY_FLOATLIT and (e_ty == TY_F64 or e_ty == TY_FLOATLIT) {
             res_ty = e_ty;
         } else {
             if !ty_compat_assign(res_ty, e_ty) { fail(62); }
@@ -6587,22 +6695,25 @@ compile_cmp :: (expected_ty: i64) -> i64 {
 }
 
 compile_and :: (expected_ty: i64) -> i64 {
-    // Support flow-sensitive narrowing on `x != null and ...`
     nar_li : i64 = -1;
     if pk(0) == TOK_IDENT and pk(1) == TOK_NEQ and is_kw(2, KW_NULL) {
         li := find_local(pv(0));
         if li >= 0 and g_types[g_locals[li].ty].kind == TK_OPT { nar_li = li; }
     }
     ty := compile_cmp(expected_ty);
+    saved_nar := g_narrow_cnt;
     while is_kw(0, KW_AND) {
         if ty_is_agg(ty) or ty == TY_VOID { fail(62); }
         adv();
         j_false := t_emit_jz();
-        saved_nar := g_narrow_cnt;
         if nar_li >= 0 { push_narrow(nar_li); }
+        next_nar : i64 = -1;
+        if pk(0) == TOK_IDENT and pk(1) == TOK_NEQ and is_kw(2, KW_NULL) {
+            li := find_local(pv(0));
+            if li >= 0 and g_types[g_locals[li].ty].kind == TK_OPT { next_nar = li; }
+        }
         rty := compile_cmp(0);
-        g_narrow_cnt = saved_nar;
-        nar_li = -1;
+        nar_li = next_nar;
         if ty_is_agg(rty) or rty == TY_VOID { fail(62); }
         t_emit_bool_norm();
         j_end := t_emit_jmp();
@@ -6612,25 +6723,30 @@ compile_and :: (expected_ty: i64) -> i64 {
         ty = TY_BOOL;
         g_last_is_lval = 0;
     }
+    g_narrow_cnt = saved_nar;
     return ty;
 }
 
 compile_expr_ty :: (expected_ty: i64) -> i64 {
     nar_li : i64 = -1;
-    if pk(0) == TOK_IDENT and pk(1) == TOK_EQEQ and is_kw(2, KW_NULL) {
+    if pk(0) == TOK_IDENT and pk(1) == TOK_EQEQ and is_kw(2, KW_NULL) and is_kw(3, KW_OR) {
         li := find_local(pv(0));
         if li >= 0 and g_types[g_locals[li].ty].kind == TK_OPT { nar_li = li; }
     }
     ty := compile_and(expected_ty);
+    saved_nar := g_narrow_cnt;
     while is_kw(0, KW_OR) {
         if ty_is_agg(ty) or ty == TY_VOID { fail(62); }
         adv();
         j_true := t_emit_jnz();
-        saved_nar := g_narrow_cnt;
         if nar_li >= 0 { push_narrow(nar_li); }
+        next_nar : i64 = -1;
+        if pk(0) == TOK_IDENT and pk(1) == TOK_EQEQ and is_kw(2, KW_NULL) and is_kw(3, KW_OR) {
+            li := find_local(pv(0));
+            if li >= 0 and g_types[g_locals[li].ty].kind == TK_OPT { next_nar = li; }
+        }
         rty := compile_and(0);
-        g_narrow_cnt = saved_nar;
-        nar_li = -1;
+        nar_li = next_nar;
         if ty_is_agg(rty) or rty == TY_VOID { fail(62); }
         t_emit_bool_norm();
         j_end := t_emit_jmp();
@@ -6640,6 +6756,7 @@ compile_expr_ty :: (expected_ty: i64) -> i64 {
         ty = TY_BOOL;
         g_last_is_lval = 0;
     }
+    g_narrow_cnt = saved_nar;
     return ty;
 }
 
@@ -6958,7 +7075,7 @@ is_stmt_only_start :: () -> bool {
     if is_kw(0, KW_WHILE) or is_kw(0, KW_FOR) or is_kw(0, KW_DEFER) or is_kw(0, KW_PUSH) { return true; }
     if is_kw(0, KW_RETURN) or is_kw(0, KW_RAISE) or is_kw(0, KW_BREAK) or is_kw(0, KW_CONTINUE) { return true; }
     if is_kw(0, KW_UNDER) and pk(1) == TOK_EQ { return true; }
-    if pk(0) == TOK_IDENT and (pk(1) == TOK_COLONEQ or pk(1) == TOK_COLON) { return true; }
+    if pk(0) == TOK_IDENT and (pk(1) == TOK_COLONEQ or pk(1) == TOK_COLON or pk(1) == TOK_COLON2) { return true; }
     if is_multi_decl_start() { return true; }
     if stmt_assign_op() != 0 { return true; }
     return false;
@@ -6966,6 +7083,7 @@ is_stmt_only_start :: () -> bool {
 
 compile_block :: () {
     _ = expect(TOK_LB);
+    saved_scope := g_cur_scope;
     saved_loc := g_loc_cnt;
     saved_def := g_defer_cnt;
     saved_nar := g_narrow_cnt;
@@ -6981,10 +7099,12 @@ compile_block :: () {
     g_defer_cnt = saved_def;
     g_loc_cnt = saved_loc;
     g_narrow_cnt = saved_nar;
+    g_cur_scope = saved_scope;
 }
 
 compile_block_expr :: (expected_ty: i64) -> i64 {
     _ = expect(TOK_LB);
+    saved_scope := g_cur_scope;
     saved_loc := g_loc_cnt;
     saved_def := g_defer_cnt;
     saved_nar := g_narrow_cnt;
@@ -7097,6 +7217,7 @@ compile_block_expr :: (expected_ty: i64) -> i64 {
     g_defer_cnt = saved_def;
     g_loc_cnt = saved_loc;
     g_narrow_cnt = saved_nar;
+    g_cur_scope = saved_scope;
 
     g_last_is_lval = 0;
     if has_val {
@@ -7730,6 +7851,98 @@ compile_stmt :: () {
         }
         return;
     }
+    // Function-local constant or type decl: `name :: enum|struct|expr`
+    if k == TOK_IDENT and pk(1) == TOK_COLON2 {
+        h := pv(0);
+        adv();
+        adv();
+        if is_kw(0, KW_ENUM) {
+            adv();
+            base_ty := TY_I64;
+            if pk(0) != TOK_LB {
+                bh := expect(TOK_IDENT);
+                bt := parse_prim_type_hash(bh);
+                if bt < 0 or !ty_is_int(bt) { fail(42); }
+                base_ty = bt;
+            }
+            lsc := add_anon_child_scope(g_cur_scope);
+            g_cur_scope = lsc;
+            full_h := scoped_hash(lsc, h);
+            has_p := enum_body_has_payload();
+            eid := add_enum(full_h, lsc, base_ty, has_p);
+            ety := g_enums[eid].ty_id;
+            vstart := g_evar_cnt;
+            vcnt : i64 = 0;
+            next_v : i64 = 0;
+            _ = expect(TOK_LB);
+            while pk(0) != TOK_RB {
+                vtok := g_tok_pos;
+                vh := expect(TOK_IDENT);
+                if pk(0) == TOK_EQ {
+                    adv();
+                    next_v = eval_const_expr();
+                }
+                pty := TY_VOID;
+                dtok : i64 = -1;
+                if has_p != 0 and pk(0) == TOK_COLON {
+                    adv();
+                    pty = parse_type();
+                    if pk(0) == TOK_EQ {
+                        adv();
+                        dtok = g_tok_pos;
+                        while pk(0) != TOK_SEMI and pk(0) != TOK_COMMA and pk(0) != TOK_RB and pk(0) != TOK_EOF {
+                            if pk(0) == TOK_LB or pk(0) == TOK_DOTLB { skip_braces(); }
+                            else { adv(); }
+                        }
+                    }
+                }
+                tv := const_cast_val(next_v as u64, base_ty);
+                if has_p == 0 {
+                    add_const(combine_hash(full_h, vh), tv, ety);
+                }
+                if g_evar_cnt >= EVAR_CAP { fail(96); }
+                g_evars[g_evar_cnt].name_h = vh;
+                g_evars[g_evar_cnt].tag_val = tv;
+                g_evars[g_evar_cnt].payload_ty = pty;
+                g_evars[g_evar_cnt].def_tok = dtok;
+                g_evars[g_evar_cnt].name_vaddr = intern_dot_name(g_tok_off[vtok] as i64, g_tok_len[vtok] as i64);
+                g_evars[g_evar_cnt].name_len = (g_tok_len[vtok] as i64) + 1;
+                g_evar_cnt += 1;
+                vcnt += 1;
+                next_v += 1;
+                if pk(0) == TOK_SEMI or pk(0) == TOK_COMMA { adv(); }
+            }
+            _ = expect(TOK_RB);
+            g_enums[eid].vstart = vstart;
+            g_enums[eid].vcnt = vcnt;
+            if has_p != 0 {
+                try_finalize_enum_now(eid);
+                if g_enums[eid].finalized == 0 { fail(49); }
+            }
+            return;
+        }
+        if is_kw(0, KW_STRUCT) {
+            adv();
+            lsc := add_anon_child_scope(g_cur_scope);
+            g_cur_scope = lsc;
+            full_h := scoped_hash(lsc, h);
+            sid := add_struct(full_h, lsc);
+            parse_struct_body(sid, full_h, lsc, 0);
+            try_finalize_struct_now(sid);
+            if g_structs[sid].finalized == 0 { fail(49); }
+            return;
+        }
+        ty := compile_expr_ty(0);
+        _ = expect(TOK_SEMI);
+        if ty == TY_VOID or ty == TY_NULL { fail(62); }
+        if ty == TY_NORETURN { g_stmt_diverged = 1; return; }
+        if ty == TY_INTLIT { ty = TY_I64; }
+        else if ty == TY_FLOATLIT { ty = TY_F64; }
+        fp_off := alloc_local_slot(h, ty);
+        if ty_is_agg(ty) { t_emit_copy_to_fp(fp_off, ty_size(ty)); }
+        else { t_emit_store_at_fp(fp_off, ty_size(ty)); }
+        return;
+    }
     // Inferred local decl `name := expr;`
     if k == TOK_IDENT and pk(1) == TOK_COLONEQ {
         h := pv(0);
@@ -7746,7 +7959,7 @@ compile_stmt :: () {
         else { t_emit_store_at_fp(fp_off, ty_size(ty)); }
         return;
     }
-    // Typed local decl `name : Type (= expr | ;)`
+    // Typed local decl `name : Type (= expr | : expr | ;)`
     if k == TOK_IDENT and pk(1) == TOK_COLON {
         h := pv(0);
         adv();
@@ -7767,7 +7980,8 @@ compile_stmt :: () {
             }
             return;
         }
-        _ = expect(TOK_EQ);
+        if pk(0) == TOK_EQ or pk(0) == TOK_COLON { adv(); }
+        else { fail(30 + TOK_EQ); }
         vty := compile_expr_ty(ty);
         _ = expect(TOK_SEMI);
         if !ty_compat_assign(ty, vty) { fail(62); }
@@ -7914,7 +8128,20 @@ compile_one_fn :: (fi: i64) {
     }
 
     g_tok_pos = g_fns[fi].body_tok;
-    if g_fns[fi].is_arrow != 0 {
+    if g_fns[fi].extern_kind == 1 {
+        si : i64 = 0;
+        while si < 6 {
+            pfp := 16 + stride * (6 - si);
+            t_emit_fp_addr(pfp);
+            t_emit_load(8, true);
+            t_emit_push();
+            si += 1;
+        }
+        t_emit_fp_addr(16);
+        t_emit_load(8, true);
+        t_emit_syscall(SYS_RAW);
+        t_emit_epilogue();
+    } else if g_fns[fi].is_arrow != 0 {
         _ = expect(TOK_FATARROW);
         is_fail := (g_types[g_cur_ret_ty].kind == TK_FAILABLE);
         val_ret_ty := g_cur_ret_ty;
@@ -8091,6 +8318,7 @@ run_sx3 :: (arch: i64) -> i64 {
     g_arch = arch;
     g_code_buf = rt_alloc(CODE_CAP);
     g_src_buf = rt_alloc(SRC_CAP);
+    g_fail_src_buf = g_src_buf;
     zi : i64 = 0;
     while zi < 0xB0 {
         g_code_buf[zi] = 0;
@@ -8165,6 +8393,7 @@ run_sx3 :: (arch: i64) -> i64 {
     }
     if in_fd != 0 { _ = rt_close(in_fd); }
     g_src_end = slen;
+    g_fail_src_end = slen;
     g_str_pos = 8;
     g_code_pos = 0xB0;
 
