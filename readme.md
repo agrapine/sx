@@ -7,10 +7,15 @@ interfaces, and an LLVM backend — compiled to native code.
 
 ```sx
 @import "modules/std.sx";
+@import "modules/std/math.sx";
 
 Point :: struct {
     x, y: i32;
-    magnitude :: (self: *@This()) -> f32 { @sqrt(self.x * self.x + self.y * self.y) as f32; }
+    magnitude :: (self: *@This()) -> f32 {
+        x := self.x as f32;
+        y := self.y as f32;
+        return math.sqrt(x * x + y * y);
+    }
 }
 
 main :: () {
@@ -133,39 +138,63 @@ vstack(8.0) { text("hello"); }.padded();
 ### Structs, enums, optionals
 
 ```sx
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+
 Vec3 :: struct {
     x, y, z: f32 = 0;
-    length :: (self: *Vec3) -> f32 { @sqrt(self.x * self.x + self.y * self.y + self.z * self.z); }
-}
-v := Vec3{ x = 1, y = 2, z = 3 };
-v2 := Vec3{ 1, 2, 3 };
-
-Shape :: enum { circle: f32; rect: struct { w, h: f32; }; none; }
-area :: (s: Shape) -> f32 {
-    match s {
-        case .circle: |r| (3.14159 * r * r) as f32;
-        case .rect: |r| r.w * r.h;
-        case .none: 0;
+    length :: (self: *Vec3) -> f32 {
+        return math.sqrt(self.x * self.x + self.y * self.y + self.z * self.z);
     }
 }
-s = .circle(2.0);                // construct; `s.circle = 2.0` is refused
-s.rect.w = 9.0;                  // in-place subfield of the active variant
 
+Shape :: enum { circle: f32; rect: struct { w, h: f32; }; none; }
 Perms :: enum flags { read; write; execute; }
 
-x: ?i32 = 42;
-val := x ?? 0;
-forced := x?!;
-if v := x { print("{}\n", v); }
-name := node?.name ?? "unknown";
-if n != null { takeI32(n); }    // narrowed; a bare `takeI32(n)` is an error
+area :: (s: Shape) -> f32 {
+    return match s {
+        case .circle: |r| 3.14159 * r * r;
+        case .rect: |r| r.w * r.h;
+        case .none: 0;
+    };
+}
+
+main :: () {
+    v := Vec3{ x = 1, y = 2, z = 2 };
+    s: Shape = .circle{2.0};
+    print("length {} circle {}\n", v.length(), area(s));
+    s = .rect{ w = 3, h = 4 };
+    s.rect.w = 9;
+    print("rectangle {}\n", area(s));
+
+    point: ?Vec3 = v;
+    print("x {}\n", point?.x ?? 0);
+    if p := point { print("y {}\n", p.y); }
+}
 ```
 
+You can also initialize the vector by position with `Vec3{ 1, 2, 2 }`.
 `..Base` in a struct body splices Base’s fields. Methods live in the body.
+
+Assign a whole variant to change an enum’s tag and payload together. You can
+write a field of the active payload, as in `s.rect.w = 9`.
+
+Use `value ?? fallback` to supply a default or `value?!` to trap on absence.
+After `if value != null`, the true branch can use `value` as its payload.
+If a field is already optional, `?.` keeps the field’s type.
+
+Nested optionals can distinguish a missing key from a stored null.
+For `HashMap(i64, ?i64)`, `get` returns `?(?i64)`. The outer optional
+indicates whether the key exists. The inner optional holds the stored value.
 
 An enum other than a flags enum has a default value only through `impl Default` (`default :: (self: *Mode) { self.* = .idle; }`). Empty braces carry a variant's payload default: `.circle{}` is `.circle{0.0}`, and a variant may write its own (`square: f32 = 1.0;`).
 
 ### Generics and closures
+
+The compiler can reuse a specialization for a recursive call. If each
+call needs a new type, use `inline if` to stop the expansion at compile
+time. See [Generic functions](specs.md#generic-functions-monomorphization)
+for the limit on recursive specialization.
 
 ```sx
 max :: (a: $T, b: T) -> T { if a > b then a else b; }
@@ -295,19 +324,27 @@ Visibility does not chain. Two flat imports of the same name are ambiguous; an o
 ### Implicit Context
 
 ```sx
-main :: () {
-    list : List(i64) = .{};
-    list.append(42);
-    list.deinit();
-}
-push .{ allocator = myArena } { doWork(); }
+@import "modules/std.sx";
 
-@context.extend logger: ?*Logger = null;
-push .{ logger = *myLogger } { serve(); }
-push .{ panic = logAndExit } { run(); }   // logAndExit :: (msg: string, site: @SourceSite) -> noreturn
+@context.extend label: ?string = null;
+
+report :: (value: i64) {
+    print("{} {}\n", context.label ?? "default", value);
+}
+
+main :: () {
+    push .{ label = "inside" } { report(1); }
+    report(2);
+}
 ```
 
-`Context` is assembled from every `@context.extend`. Defaults are required and comptime. A runtime `@panic(msg)` calls `context.panic`, a `PanicFn` whose default writes `file:line: msg` to stderr and aborts.
+This prints `inside 1` and then `default 2`. Each `@context.extend` adds a
+field with a compile-time default. A `push` overrides the named fields for
+calls inside the block and restores the previous context on exit.
+
+Use `push .{ allocator = myArena } { doWork(); }` to select the allocator
+for new containers. A runtime `@panic(msg)` calls `context.panic`, a
+`PanicFn` whose default writes `file:line: msg` to stderr and aborts.
 
 ## Quick Sort Example
 
@@ -698,26 +735,37 @@ While `fluent.UiRoot.speaking` is set, which the app hands on as it does `reduce
 
 **C-variadic** — a trailing `..` on an `@abi(.c)` / `@extern` / `@export` signature. Read with `@VaList` / `@vaStart` / `@vaArg` / `@vaEnd` / `@vaCopy`. Promotions apply (`f32` → `f64`). See specs.
 
-**Async** — `io.async` / `io.await` / `io.sleep`, dot-callable after `..io;`. Default `Io` is blocking. A `Scheduler` as `context.io` is fibers (aarch64 and x86-64, M:1):
+**Async**
+
+On POSIX targets, `io.async` uses the implementation in `context.io`.
+The default is `io.Threaded`. To run tasks as fibers, install `io.Evented`
+for the scope of a `push` block.
 
 ```sx
 @import "modules/std.sx";
-@import "modules/std/sched.sx";
 ..io;
 
-main :: () {
-    s := sched.Scheduler.init();
-    push .{ io = s } {
-        s.spawn(|| {
-            a := context.io.async(|| -> (i64, !) { try context.io.sleep(10); 1 });
-            print("{}\n", a.await() catch 0);
+main :: () -> i64 {
+    ev: io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { return 1; };
+    defer ev.deinit();
+
+    push .{ io = *ev } {
+        f := io.async(|| -> (i64, !) {
+            try io.sleep(io.ms(10));
+            return 42;
         });
-        s.run();
+        value := f.await() catch { return 1; };
+        print("{}\n", value);
     }
+    return 0;
 }
 ```
 
-`a.await()` parks the current fiber, so the coordinator is `s.spawn`ed. `context.io.waitFd(fd, .read, deadlineNs)` waits until a descriptor is readable or writable, or until `context.io.nowNs()` reaches the deadline, and `context.io.sleep(ms)` waits on the same clock. Under a `Scheduler` they park the fiber, and its run loop waits on an `event.Loop` until the nearest timer. Under the default `Io` they block the thread. The HTTP client, `H2Conn` and `std/grpc` wait this way.
+`setup()` makes the caller the first fiber. With `threadLimit = 0` all
+fibers run on the calling thread. While the task sleeps, `await()` parks
+the caller. When the task finishes, `await()` returns its result or
+propagates its error to the `catch` expression.
 
 **CLI** — `modules/std/cli.sx`: `cli.osArgs`, `cli.parse`, `cli.EX_OK` / `cli.EX_USAGE`.
 

@@ -430,8 +430,12 @@ pub const BindingId = enum(u64) { _ };
 /// lowerings of one call site never share it.
 pub const CallArgument = struct { call: u32, index: u32 };
 
-/// A binding proven present, with the call arguments the proof was made in.
-pub const Narrowing = struct { binding: BindingId, within: []const CallArgument };
+/// A binding proven present at one or more optional layers, with the call
+/// arguments each layer's proof was made in.
+pub const Narrowing = struct { binding: BindingId, proofs: []const []const CallArgument };
+
+/// A deferred cleanup body with the narrowing proofs standing where it was registered.
+pub const DeferEntry = struct { expr: *const ast.Node, narrowed: []const Narrowing };
 
 /// A call being lowered; `receiver` is the dot-call object it passes as its
 /// first argument.
@@ -1155,6 +1159,7 @@ pub const Lowering = struct {
     /// A type-function instance's key, by the TypeId it mints under its instance
     /// name; an aliased or structural (`return T`) result is absent.
     type_function_mints: std.AutoHashMap(TypeId, instances.Key),
+    specializations: std.ArrayList(lower_generic.Specialization) = .empty,
     function_instances: instances.Cache(FuncId),
     pack_instances: instances.Cache(FuncId),
     protocol_instances: instances.Cache(TypeId),
@@ -1316,7 +1321,7 @@ pub const Lowering = struct {
     /// payload of a null optional.
     /// A call's arguments evaluate in an unspecified order, so a proof made
     /// inside one argument does not reach that call's other arguments.
-    narrowed: std.AutoHashMap(BindingId, []const CallArgument) = undefined,
+    narrowed: std.AutoHashMap(BindingId, []const []const CallArgument) = undefined,
     /// Optional bindings whose address has been taken. A write through that
     /// address can clear one, so its proof ends at every call, every store to
     /// anything but a bare name, and every loop header.
@@ -1351,7 +1356,7 @@ pub const Lowering = struct {
     /// The SSA `Ref`s produced by lowering a narrowed identifier — the bridge
     /// from name-keyed narrowing to the Ref-keyed `coerceMode` unwrap gate.
     /// Cleared per function body (the `Ref` space is per-function).
-    narrowed_refs: std.AutoHashMap(Ref, void) = undefined,
+    narrowed_refs: std.AutoHashMap(Ref, usize) = undefined,
     /// The `Ref`s loaded from a `:=` local bound to a literal, for the `::`
     /// fix-it where one reaches a terminated destination. Per function body.
     literal_local_refs: std.AutoHashMap(Ref, LiteralLocal) = undefined,
@@ -1371,7 +1376,7 @@ pub const Lowering = struct {
     // and exempt from the must-set rule.
     named_return_defaults: ?[]const ?*const ast.Node = null,
     in_lambda_body: bool = false, // true while lowering a closure-literal body; sharpens the `raise`-not-failable diagnostic (tell the user to annotate `-> (T, !)`)
-    defer_stack: std.ArrayList(*const ast.Node) = std.ArrayList(*const ast.Node).empty, // block-scoped `defer` bodies, in declaration order
+    defer_stack: std.ArrayList(DeferEntry) = std.ArrayList(DeferEntry).empty, // block-scoped `defer` bodies, in declaration order
     func_defer_base: usize = 0, // defer stack base for current function (lowerReturn drains to this)
     deferred_type_fns: std.ArrayList([]const u8) = std.ArrayList([]const u8).empty, // functions deferred until all types registered
     processing_deferred: bool = false, // true when processing deferred functions (prevents re-deferral)
@@ -1876,10 +1881,10 @@ pub const Lowering = struct {
         inline_return_target: ?InlineExit,
         inline_arg_frame: ?*const lower_comptime.InlineArgFrame,
         error_boundary: ?ErrorBoundary,
-        narrowed: std.AutoHashMap(BindingId, []const CallArgument),
+        narrowed: std.AutoHashMap(BindingId, []const []const CallArgument),
         open_calls: std.ArrayList(OpenCall),
         argument_path: std.ArrayList(CallArgument),
-        narrowed_refs: std.AutoHashMap(Ref, void),
+        narrowed_refs: std.AutoHashMap(Ref, usize),
         literal_local_refs: std.AutoHashMap(Ref, LiteralLocal),
         break_target: ?BlockId,
         continue_target: ?BlockId,
@@ -1934,10 +1939,10 @@ pub const Lowering = struct {
                 .inline_call = l.inline_call,
                 .comptime_param_nodes = l.comptime_param_nodes,
             };
-            l.narrowed = std.AutoHashMap(BindingId, []const CallArgument).init(l.alloc);
+            l.narrowed = std.AutoHashMap(BindingId, []const []const CallArgument).init(l.alloc);
             l.open_calls = .empty;
             l.argument_path = .empty;
-            l.narrowed_refs = std.AutoHashMap(Ref, void).init(l.alloc);
+            l.narrowed_refs = std.AutoHashMap(Ref, usize).init(l.alloc);
             l.literal_local_refs = std.AutoHashMap(Ref, LiteralLocal).init(l.alloc);
             l.break_target = null;
             l.continue_target = null;
@@ -2056,10 +2061,10 @@ pub const Lowering = struct {
     ///   `inline_arg_frame` names a scope of the enclosing function the same way.
     pub const NestedBodyGuard = struct {
         l: *Lowering,
-        narrowed: std.AutoHashMap(BindingId, []const CallArgument),
+        narrowed: std.AutoHashMap(BindingId, []const []const CallArgument),
         open_calls: std.ArrayList(OpenCall),
         argument_path: std.ArrayList(CallArgument),
-        narrowed_refs: std.AutoHashMap(Ref, void),
+        narrowed_refs: std.AutoHashMap(Ref, usize),
         literal_local_refs: std.AutoHashMap(Ref, LiteralLocal),
         break_target: ?BlockId,
         continue_target: ?BlockId,
@@ -2121,10 +2126,10 @@ pub const Lowering = struct {
                 .inline_call = l.inline_call,
                 .comptime_param_nodes = l.comptime_param_nodes,
             };
-            l.narrowed = std.AutoHashMap(BindingId, []const CallArgument).init(l.alloc);
+            l.narrowed = std.AutoHashMap(BindingId, []const []const CallArgument).init(l.alloc);
             l.open_calls = .empty;
             l.argument_path = .empty;
-            l.narrowed_refs = std.AutoHashMap(Ref, void).init(l.alloc);
+            l.narrowed_refs = std.AutoHashMap(Ref, usize).init(l.alloc);
             l.literal_local_refs = std.AutoHashMap(Ref, LiteralLocal).init(l.alloc);
             l.break_target = null;
             l.continue_target = null;
@@ -2476,7 +2481,7 @@ pub const Lowering = struct {
             .comptime_constants = std.StringHashMap(ComptimeValue).init(module.alloc),
             .comptime_type_lists = std.StringHashMap([]const TypeId).init(module.alloc),
             .comptime_type_list_aliases = std.StringHashMap([]const u8).init(module.alloc),
-            .narrowed = std.AutoHashMap(BindingId, []const CallArgument).init(module.alloc),
+            .narrowed = std.AutoHashMap(BindingId, []const []const CallArgument).init(module.alloc),
             .diag_enclosing_seen = std.StringHashMap(void).init(module.alloc),
             .lambda_env_types = std.AutoHashMap(LambdaKey, TypeId).init(module.alloc),
             .init_recipe_owners = std.AutoHashMap(FuncId, LambdaOwner).init(module.alloc),
@@ -2488,7 +2493,7 @@ pub const Lowering = struct {
             .resolving_type_aliases = std.AutoHashMap(imports_mod.DeclId, void).init(module.alloc),
             .comptime_global_names = std.StringHashMap(void).init(module.alloc),
             .lowering_comptime_globals = std.AutoHashMap(imports_mod.DeclId, void).init(module.alloc),
-            .narrowed_refs = std.AutoHashMap(Ref, void).init(module.alloc),
+            .narrowed_refs = std.AutoHashMap(Ref, usize).init(module.alloc),
             .literal_local_refs = std.AutoHashMap(Ref, LiteralLocal).init(module.alloc),
             .convert_reentrancy = std.AutoHashMap(u64, void).init(module.alloc),
             .inferred_error_sets = std.AutoHashMap(imports_mod.DeclId, []const u32).init(module.alloc),
@@ -4307,12 +4312,87 @@ pub const Lowering = struct {
         return if (self.module.types.sliceInfoOf(pointee)) |ps| ps.element else null;
     }
 
+    pub fn provenDepth(self: *Lowering, name: []const u8) usize {
+        if (self.narrowed.count() == 0) return 0;
+        const scope = self.scope orelse return 0;
+        const id = scope.bindingId(name) orelse return 0;
+        const proofs = self.narrowed.get(id) orelse return 0;
+        var depth: usize = 0;
+        while (depth < proofs.len and self.proofReaches(proofs[depth])) : (depth += 1) {}
+        return depth;
+    }
+
     pub fn provenPresent(self: *Lowering, name: []const u8) bool {
-        if (self.narrowed.count() == 0) return false;
-        const scope = self.scope orelse return false;
-        const id = scope.bindingId(name) orelse return false;
-        const within = self.narrowed.get(id) orelse return false;
-        return self.proofReaches(within);
+        return self.provenDepth(name) > 0;
+    }
+
+    pub fn narrowedType(self: *Lowering, node: *const ast.Node, ty: TypeId) TypeId {
+        if (node.data != .identifier) return ty;
+        var depth = self.provenDepth(node.data.identifier.name);
+        var cur = ty;
+        while (depth > 0 and !cur.isBuiltin()) : (depth -= 1) {
+            const info = self.module.types.get(cur);
+            if (info != .optional) break;
+            cur = info.optional.child;
+        }
+        return cur;
+    }
+
+    pub fn narrowedOptionalType(self: *Lowering, node: *const ast.Node, ty: TypeId) TypeId {
+        if (node.data != .identifier) return ty;
+        var depth = self.provenDepth(node.data.identifier.name);
+        var cur = ty;
+        while (depth > 0 and !cur.isBuiltin()) : (depth -= 1) {
+            const info = self.module.types.get(cur);
+            if (info != .optional) break;
+            const child = info.optional.child;
+            if (child.isBuiltin() or self.module.types.get(child) != .optional) break;
+            cur = child;
+        }
+        return cur;
+    }
+
+    pub const NarrowedRef = struct { ref: Ref, ty: TypeId };
+
+    pub fn unwrapNarrowedRef(self: *Lowering, ref: Ref, ty: TypeId) NarrowedRef {
+        var depth = self.narrowed_refs.get(ref) orelse return .{ .ref = ref, .ty = ty };
+        var cur_ref = ref;
+        var cur_ty = ty;
+        while (depth > 0 and !cur_ty.isBuiltin()) : (depth -= 1) {
+            const info = self.module.types.get(cur_ty);
+            if (info != .optional) break;
+            cur_ty = info.optional.child;
+            cur_ref = self.builder.optionalUnwrap(cur_ref, cur_ty);
+        }
+        return .{ .ref = cur_ref, .ty = cur_ty };
+    }
+
+    pub fn unwrapNarrowedOptionalRef(self: *Lowering, ref: Ref, ty: TypeId) NarrowedRef {
+        var depth = self.narrowed_refs.get(ref) orelse return .{ .ref = ref, .ty = ty };
+        var cur_ref = ref;
+        var cur_ty = ty;
+        while (depth > 0 and !cur_ty.isBuiltin()) : (depth -= 1) {
+            const info = self.module.types.get(cur_ty);
+            if (info != .optional) break;
+            const child = info.optional.child;
+            if (child.isBuiltin() or self.module.types.get(child) != .optional) break;
+            cur_ty = child;
+            cur_ref = self.builder.optionalUnwrap(cur_ref, cur_ty);
+        }
+        return .{ .ref = cur_ref, .ty = cur_ty };
+    }
+
+    pub fn narrowedPayloadAddress(self: *Lowering, slot: Ref, opt_ty: TypeId, depth: usize) struct { ptr: Ref, ty: TypeId } {
+        var cur_ptr = slot;
+        var cur_ty = opt_ty;
+        var left = depth;
+        while (left > 0 and !cur_ty.isBuiltin()) : (left -= 1) {
+            const info = self.module.types.get(cur_ty);
+            if (info != .optional) break;
+            cur_ptr = self.optionalPayloadAddress(cur_ptr, cur_ty);
+            cur_ty = info.optional.child;
+        }
+        return .{ .ptr = cur_ptr, .ty = cur_ty };
     }
 
     pub fn killNarrowing(self: *Lowering, name: []const u8) void {
@@ -4331,18 +4411,16 @@ pub const Lowering = struct {
         if (node.data != .identifier) return null;
         if (!self.provenPresent(node.data.identifier.name)) return null;
         const ty = self.inferExprType(node);
-        if (ty.isBuiltin()) return null;
-        const info = self.module.types.get(ty);
-        if (info != .optional) return null;
-        const child = info.optional.child;
+        const child = self.narrowedType(node, ty);
+        if (child == ty) return null;
         const elem = self.ptrToArrayElem(child) orelse self.ptrToSliceElem(child) orelse self.getElementType(child);
         return if (elem == .unresolved) null else child;
     }
 
     /// The payload VALUE of a guard-narrowed container local.
-    pub fn lowerNarrowedContainer(self: *Lowering, node: *const ast.Node, child: TypeId) Ref {
+    pub fn lowerNarrowedContainer(self: *Lowering, node: *const ast.Node) Ref {
         const opt = self.lowerExpr(node);
-        return self.builder.emit(.{ .optional_unwrap = .{ .operand = opt } }, child);
+        return self.unwrapNarrowedRef(opt, self.inferExprType(node)).ref;
     }
 
     /// The payload STORAGE of a guard-narrowed container local — the optional's
@@ -4350,7 +4428,8 @@ pub const Lowering = struct {
     /// the local itself rather than an unwrapped copy.
     pub fn narrowedContainerPtr(self: *Lowering, node: *const ast.Node) Ref {
         const slot = self.getExprAlloca(node) orelse self.lowerExprAsPtr(node);
-        return self.optionalPayloadAddress(slot, self.inferExprType(node));
+        const depth = if (node.data == .identifier) self.provenDepth(node.data.identifier.name) else 1;
+        return self.narrowedPayloadAddress(slot, self.inferExprType(node), depth).ptr;
     }
 
     /// The address of the payload of the `opt_ty` optional stored at `slot`.
@@ -4370,7 +4449,7 @@ pub const Lowering = struct {
     /// value itself.
     pub fn indexBase(self: *Lowering, node: *const ast.Node, obj_ty: TypeId, narrowed_child: ?TypeId) Ref {
         if (!obj_ty.isBuiltin() and self.module.types.get(obj_ty) == .array) return self.containerStorage(node, narrowed_child);
-        if (narrowed_child) |child| return self.derefPtrToSliceIndexBase(self.lowerNarrowedContainer(node, child), obj_ty);
+        if (narrowed_child != null) return self.derefPtrToSliceIndexBase(self.lowerNarrowedContainer(node), obj_ty);
         return self.derefPtrToSliceIndexBase(self.lowerExpr(node), obj_ty);
     }
 
@@ -5540,9 +5619,13 @@ pub const Lowering = struct {
     /// The type an operand carries into an op: an optional shows the payload,
     /// which is what lowering unwraps it to.
     pub fn operandType(self: *Lowering, ty: TypeId) TypeId {
-        if (ty.isBuiltin()) return ty;
-        const info = self.module.types.get(ty);
-        return if (info == .optional) info.optional.child else ty;
+        var cur = ty;
+        while (!cur.isBuiltin()) {
+            const info = self.module.types.get(cur);
+            if (info != .optional) break;
+            cur = info.optional.child;
+        }
+        return cur;
     }
 
     /// Reject a scalar op whose operands are incompatible with it (e.g.
