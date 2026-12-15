@@ -358,6 +358,11 @@ check_reject "wrong_arity_few"  "$NEG/wrong_arity_few.sx"  "missing required arg
 check_reject "wrong_arity_many" "$NEG/wrong_arity_many.sx" "too many arguments"
 echo "selfhost_core_parity: negative checks (4/4) OK"
 
+cat > "$NEG/caller_i64_no_import.sx" << 'EOF'
+f :: (s: i64 = @caller) -> i64 { s + 7 }
+main :: () -> i32 { return f() as i32; }
+EOF
+
 check_reject "reserved_name"       "examples/types/0125-types-type-named-var-rejected.sx"            "reserved type name"
 check_reject "unknown_gen_field"   "examples/types/0171-types-undeclared-type-in-generic-struct-field.sx" "unknown field type"
 check_reject "enum_variant_assign" "examples/types/0185-types-payload-enum-member-assign-rejected.sx" "cannot assign directly to enum variant payload"
@@ -370,6 +375,7 @@ check_reject "receiver_alias_cycle" "examples/diagnostics/alias-cycle-through-a-
 check_reject "mod_struct_cycle"    "examples/diagnostics/module-and-struct-constant-cycle-is-refused.sx" "error:"
 check_reject "dup_top_decl"        "examples/modules/2788-modules-scope-duplicate.sx"                "duplicate top-level declaration"
 check_reject "ambig_member"        "examples/modules/2787-modules-scope-member-ambiguity.sx"         "ambiguous"
+check_reject "caller_i64_no_import" "$NEG/caller_i64_no_import.sx"                                   "type mismatch"
 
 EXTRA_DIR="$WORK/extra"
 mkdir -p "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle"
@@ -459,7 +465,7 @@ for base in names:
         print(f"FAIL [extra/{arch}] {base}: boot_rc={got_rc} oracle_rc={exp_rc} boot_out={got_out!r} oracle_out={exp_out!r}", file=sys.stderr)
         sys.exit(1)
 
-print(f"selfhost_core_parity [{arch}]: extra parity ({len(names)}/{len(names)}) and rejection (12/12) OK")
+print(f"selfhost_core_parity [{arch}]: extra parity ({len(names)}/{len(names)}) and rejection (13/13) OK")
 PY
 
 CORPUS_DIR="$WORK/corpus"
