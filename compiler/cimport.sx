@@ -1,0 +1,2146 @@
+// Zero-Zig `@import c` header extraction, AST synthesis, C/C++/asm compilation, and shared host process utilities.
+
+@import "modules/std.sx";
+@import "modules/std/slice.sx";
+@import "compiler/frontend/token.sx";
+@import "compiler/frontend/ast.sx";
+@import "compiler/ir/types.sx";
+@import "compiler/backend/llvm/target.sx";
+
+cimport :: scope {
+    AT_FDCWD : i64 : -100;
+
+    ForkResult :: enum {
+        failed;
+        child;
+        parent: i64;
+    }
+
+    ChildStatus :: enum {
+        exited: u8;
+        signaled: u8;
+        spawn_err;
+        wait_err;
+    }
+
+    CaptureResult :: struct {
+        status: ChildStatus;
+        stdout: string;
+        stderr: string;
+    }
+
+    CImportUnit :: struct {
+        includes: List(string) = .{};
+        sources: List(string) = .{};
+        defines: List(string) = .{};
+        flags: List(string) = .{};
+        fnDecls: List(ast.NodeId) = .{};
+    }
+
+    HeaderParseResult :: enum {
+        ok: List(ast.NodeId);
+        err: string;
+    }
+
+    CompiledObjects :: struct {
+        objPaths: List(string) = .{};
+        hasCpp: bool = false;
+    }
+
+    CompileObjectsResult :: enum {
+        ok: CompiledObjects;
+        err: string;
+    }
+
+    inline if @host.os == .linux {
+        linuxSyscall :: (n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64 @extern(c.libc, "syscall");
+    }
+
+    dirName :: (path: string) -> string {
+        lastSep : ?i64 = null;
+        i : i64 = 0;
+        while i < path.len {
+            if path[i] == '/' { lastSep = i; }
+            i += 1;
+        }
+        if sep := lastSep {
+            if sep == 0 { return "/"; }
+            return path[0..sep];
+        }
+        return ".";
+    }
+
+    joinPath :: (a: string, b: string) -> string {
+        if b.len > 0 and b[0] == '/' {
+            return mem.clone(context.allocator, b);
+        }
+        if a.len == 0 or slice.equal(a, ".") {
+            return mem.clone(context.allocator, b);
+        }
+        buf := List(u8).withCapacity(a.len + 1 + b.len);
+        ir_types.appendStr(*buf, a);
+        if a[a.len - 1] != '/' {
+            buf.append('/');
+        }
+        ir_types.appendStr(*buf, b);
+        return buf.items;
+    }
+
+    lexicalNormalize :: (path: string) -> string {
+        isAbs := path.len > 0 and path[0] == '/';
+        segs := List(string).withCapacity(16);
+        defer segs.deinit();
+
+        i : i64 = 0;
+        while i < path.len {
+            while i < path.len and path[i] == '/' { i += 1; }
+            start := i;
+            while i < path.len and path[i] != '/' { i += 1; }
+            if i == start { continue; }
+            seg := path[start..i];
+            if slice.equal(seg, ".") { continue; }
+            if slice.equal(seg, "..") {
+                if segs.len > 0 and !slice.equal(segs.items[segs.len - 1], "..") {
+                    _ = segs.pop();
+                } else if !isAbs {
+                    segs.append(seg);
+                }
+                continue;
+            }
+            segs.append(seg);
+        }
+
+        if segs.len == 0 {
+            return mem.clone(context.allocator, if isAbs then "/" else ".");
+        }
+
+        buf := List(u8).withCapacity(path.len + 2);
+        if isAbs { buf.append('/'); }
+        si : i64 = 0;
+        while si < segs.len {
+            if si > 0 { buf.append('/'); }
+            ir_types.appendStr(*buf, segs.items[si]);
+            si += 1;
+        }
+        return buf.items;
+    }
+
+    fileExists :: (path: string) -> bool {
+        z := mem.cloneZ(context.allocator, path);
+        defer mem.free(context.allocator, z);
+        fd := c.open(z, 0, 0);
+        if fd >= 0 {
+            _ = c.close(fd);
+            return true;
+        }
+        return false;
+    }
+
+    readEnv :: (name: string) -> ?string {
+        inline if @host.os == .linux {
+            fd := c.open("/proc/self/environ", 0, 0);
+            if fd < 0 { return null; }
+            defer { _ = c.close(fd); }
+            blob := List(u8).withCapacity(4096);
+            defer blob.deinit();
+            chunk : [4096]u8 = ---;
+            while true {
+                n := c.read(fd, *chunk[0], 4096);
+                if n <= 0 { break; }
+                ci : i64 = 0;
+                while ci < (n as i64) {
+                    blob.append(chunk[ci]);
+                    ci += 1;
+                }
+            }
+            pos : i64 = 0;
+            while pos < blob.len {
+                end := pos;
+                while end < blob.len and blob.items[end] != 0 { end += 1; }
+                entry := blob.items[pos..end];
+                if entry.len > name.len and entry[name.len] == '=' and slice.equal(entry[0..name.len], name) {
+                    return mem.clone(context.allocator, entry[name.len + 1 .. entry.len]);
+                }
+                pos = end + 1;
+            }
+            return null;
+        } else {
+            return process.env(name);
+        }
+    }
+
+    exitImmediate :: (code: u8) -> noreturn {
+        inline if @host.os == .linux {
+            sysNum : i64 = 94;
+            inline if @host.arch == .x86_64 { sysNum = 231; }
+            _ = linuxSyscall(sysNum, code as i64, 0, 0, 0, 0, 0);
+            process.exit(code);
+        } else {
+            c.exit(code as i32);
+        }
+    }
+
+    getPid :: () -> i64 {
+        inline if @host.os == .linux {
+            sysNum : i64 = 172;
+            inline if @host.arch == .x86_64 { sysNum = 39; }
+            return linuxSyscall(sysNum, 0, 0, 0, 0, 0, 0);
+        } else {
+            return c.getpid() as i64;
+        }
+    }
+
+    closeRawFd :: (fd: i32) {
+        inline if @host.os == .linux {
+            sysNum : i64 = 57;
+            inline if @host.arch == .x86_64 { sysNum = 3; }
+            _ = linuxSyscall(sysNum, fd as i64, 0, 0, 0, 0, 0);
+        } else {
+            _ = c.close(fd as c.Fd);
+        }
+    }
+
+    dupToStdFd :: (oldFd: i32, newFd: i32) -> bool {
+        if oldFd == newFd { return true; }
+        inline if @host.os == .linux {
+            sysNum : i64 = 24;
+            inline if @host.arch == .x86_64 { sysNum = 292; }
+            return linuxSyscall(sysNum, oldFd as i64, newFd as i64, 0, 0, 0, 0) >= 0;
+        } else {
+            return c.dup2(oldFd as c.Fd, newFd as c.Fd) >= 0;
+        }
+    }
+
+    openDevNullRead :: () -> ?i32 {
+        z := mem.cloneZ(context.allocator, "/dev/null");
+        defer mem.free(context.allocator, z);
+        inline if @host.os == .linux {
+            sysNum : i64 = 56;
+            inline if @host.arch == .x86_64 { sysNum = 257; }
+            fd := linuxSyscall(sysNum, AT_FDCWD, @reinterpret(usize, z.ptr) as i64, 0, 0, 0, 0);
+            if fd < 0 { return null; }
+            return fd as i32;
+        } else {
+            fd := c.open(z, 0, 0);
+            if fd < 0 { return null; }
+            return fd;
+        }
+    }
+
+    truncateAndRewind :: (fd: i32) -> bool {
+        inline if @host.os == .linux {
+            truncNum : i64 = 46;
+            lseekNum : i64 = 62;
+            inline if @host.arch == .x86_64 {
+                truncNum = 77;
+                lseekNum = 8;
+            }
+            if linuxSyscall(truncNum, fd as i64, 0, 0, 0, 0, 0) < 0 { return false; }
+            if linuxSyscall(lseekNum, fd as i64, 0, 0, 0, 0, 0) < 0 { return false; }
+            return true;
+        } else {
+            if c.ftruncate(fd as c.Fd, 0) != 0 { return false; }
+            if c.lseek(fd as c.Fd, 0, 0) < 0 { return false; }
+            return true;
+        }
+    }
+
+    readWholeFd :: (fd: i32) -> ?List(u8) {
+        inline if @host.os == .linux {
+            lseekNum : i64 = 62;
+            readNum : i64 = 63;
+            inline if @host.arch == .x86_64 {
+                lseekNum = 8;
+                readNum = 0;
+            }
+            if linuxSyscall(lseekNum, fd as i64, 0, 0, 0, 0, 0) < 0 { return null; }
+            out := List(u8).withCapacity(256);
+            chunk := mem.alloc(context.allocator, u8, 8192);
+            defer mem.free(context.allocator, chunk);
+            while true {
+                rn := linuxSyscall(readNum, fd as i64, @reinterpret(usize, chunk.ptr) as i64, 8192, 0, 0, 0);
+                if rn == 0 { break; }
+                if rn < 0 {
+                    out.deinit();
+                    return null;
+                }
+                i : i64 = 0;
+                while i < rn {
+                    out.append(chunk[i]);
+                    i += 1;
+                }
+            }
+            return out;
+        } else {
+            if c.lseek(fd as c.Fd, 0, 0) < 0 { return null; }
+            out := List(u8).withCapacity(256);
+            chunk := mem.alloc(context.allocator, u8, 8192);
+            defer mem.free(context.allocator, chunk);
+            while true {
+                rn := c.read(fd as c.Fd, chunk.ptr, 8192) as i64;
+                if rn == 0 { break; }
+                if rn < 0 {
+                    out.deinit();
+                    return null;
+                }
+                i : i64 = 0;
+                while i < rn {
+                    out.append(chunk[i]);
+                    i += 1;
+                }
+            }
+            return out;
+        }
+    }
+
+    removeFile :: (path: string) {
+        z := mem.cloneZ(context.allocator, path);
+        defer mem.free(context.allocator, z);
+        inline if @host.os == .linux {
+            sysNum : i64 = 35;
+            inline if @host.arch == .x86_64 { sysNum = 263; }
+            _ = linuxSyscall(sysNum, AT_FDCWD, @reinterpret(usize, z.ptr) as i64, 0, 0, 0, 0);
+        } else {
+            _ = c.unlink(z);
+        }
+    }
+
+    getTempDir :: () -> string {
+        if td := readEnv("TMPDIR") {
+            if td.len > 0 {
+                end := td.len;
+                while end > 1 and td[end - 1] == '/' { end -= 1; }
+                res := mem.clone(context.allocator, td[0..end]);
+                mem.free(context.allocator, td);
+                return res;
+            }
+            mem.free(context.allocator, td);
+        }
+        return mem.clone(context.allocator, "/tmp");
+    }
+
+    nextTempPath :: (prefix: string, seq: *i64) -> string {
+        seq.* += 1;
+        dir := getTempDir();
+        defer mem.free(context.allocator, dir);
+        buf := List(u8).withCapacity(dir.len + prefix.len + 48);
+        ir_types.appendStr(*buf, dir);
+        if dir.len > 0 and dir[dir.len - 1] != '/' { buf.append('/'); }
+        ir_types.appendStr(*buf, "sx-boot-");
+        ir_types.appendStr(*buf, prefix);
+        buf.append('-');
+        ir_types.appendI64(*buf, getPid());
+        buf.append('-');
+        ir_types.appendI64(*buf, seq.*);
+        return buf.items;
+    }
+
+    createCaptureFile :: (seq: *i64) -> ?i32 {
+        attempt : i64 = 0;
+        while attempt < 128 {
+            path := nextTempPath("cap", seq);
+            z := mem.cloneZ(context.allocator, path);
+            fdOpt : ?i32 = null;
+            inline if @host.os == .linux {
+                // O_RDWR (0x2) | O_CREAT (0x40) | O_EXCL (0x80) = 0xC2
+                sysNum : i64 = 56;
+                inline if @host.arch == .x86_64 { sysNum = 257; }
+                raw := linuxSyscall(sysNum, AT_FDCWD, @reinterpret(usize, z.ptr) as i64, 0xC2, 0o600, 0, 0);
+                if raw >= 0 { fdOpt = raw as i32; }
+            } else {
+                // macOS: O_RDWR (0x2) | O_CREAT (0x200) | O_EXCL (0x800) = 0xA02
+                raw := c.open(z, 0xA02, 0o600);
+                if raw >= 0 { fdOpt = raw; }
+            }
+            mem.free(context.allocator, z);
+            if fd := fdOpt {
+                removeFile(path);
+                mem.free(context.allocator, path);
+                return fd;
+            }
+            mem.free(context.allocator, path);
+            attempt += 1;
+        }
+        return null;
+    }
+
+    forkProcess :: () -> ForkResult {
+        raw : i64 = 0;
+        inline if @host.os == .linux {
+            cloneNum : i64 = 220;
+            inline if @host.arch == .x86_64 { cloneNum = 56; }
+            raw = linuxSyscall(cloneNum, 17, 0, 0, 0, 0, 0);
+        } else {
+            _ = c.fflush(null);
+            raw = c.fork() as i64;
+        }
+        if raw < 0 { return .failed; }
+        if raw == 0 { return .child; }
+        return .parent(raw);
+    }
+
+    waitChildStatus :: (pid: i64) -> ChildStatus {
+        status : i32 = 0;
+        waited := false;
+        inline if @host.os == .linux {
+            wait4Num : i64 = 260;
+            inline if @host.arch == .x86_64 { wait4Num = 61; }
+            retries : i64 = 0;
+            while retries < 64 {
+                w := linuxSyscall(wait4Num, pid, @reinterpret(usize, *status) as i64, 0, 0, 0, 0);
+                if w >= 0 {
+                    waited = true;
+                    break;
+                }
+                retries += 1;
+            }
+        } else {
+            retries : i64 = 0;
+            while retries < 64 {
+                w := c.waitpid(pid as i32, *status, 0);
+                if w >= 0 {
+                    waited = true;
+                    break;
+                }
+                retries += 1;
+            }
+        }
+        if !waited { return .wait_err; }
+        sig := status & 0x7F;
+        if sig == 0 {
+            return .exited(((status >> 8) & 0xFF) as u8);
+        }
+        return .signaled(sig as u8);
+    }
+
+    findInPath :: (exeName: string) -> ?string {
+        pathEnv := readEnv("PATH") ?? return null;
+        defer mem.free(context.allocator, pathEnv);
+        pos : i64 = 0;
+        while pos <= pathEnv.len {
+            end := pos;
+            while end < pathEnv.len and pathEnv[end] != ':' { end += 1; }
+            dir := pathEnv[pos..end];
+            if dir.len > 0 {
+                cand := joinPath(dir, exeName);
+                if fileExists(cand) {
+                    return cand;
+                }
+                mem.free(context.allocator, cand);
+            }
+            pos = end + 1;
+        }
+        return null;
+    }
+
+    findLlvmTool :: (
+        envVar: string,
+        brewPath: string,
+        usrLocalPath: string,
+        versionedName: string,
+        plainName: string,
+    ) -> ?string {
+        if envPath := readEnv(envVar) {
+            if envPath.len > 0 and fileExists(envPath) {
+                return envPath;
+            }
+            mem.free(context.allocator, envPath);
+        }
+        if fileExists(brewPath) {
+            return mem.clone(context.allocator, brewPath);
+        }
+        if fileExists(usrLocalPath) {
+            return mem.clone(context.allocator, usrLocalPath);
+        }
+        if p := findInPath(versionedName) { return p; }
+        if p := findInPath(plainName) { return p; }
+        return null;
+    }
+
+    findClang :: () -> ?string {
+        return findLlvmTool(
+            "CLANG",
+            "/opt/homebrew/opt/llvm@22/bin/clang",
+            "/usr/local/opt/llvm@22/bin/clang",
+            "clang-22",
+            "clang",
+        );
+    }
+
+    findOpt :: () -> ?string {
+        return findLlvmTool(
+            "LLVM_OPT",
+            "/opt/homebrew/opt/llvm@22/bin/opt",
+            "/usr/local/opt/llvm@22/bin/opt",
+            "opt-22",
+            "opt",
+        );
+    }
+
+    private freeZArgList :: (list: *List([:0]u8)) {
+        i : i64 = 0;
+        while i < list.len {
+            mem.free(context.allocator, list.items[i]);
+            i += 1;
+        }
+        list.deinit();
+    }
+
+    private freeStringList :: (list: *List(string)) {
+        i : i64 = 0;
+        while i < list.len {
+            mem.free(context.allocator, list.items[i]);
+            i += 1;
+        }
+        list.deinit();
+    }
+
+    runSubprocessCapture :: (exe: string, argv: []string, tmpSeq: *i64) -> CaptureResult {
+        outFd := createCaptureFile(tmpSeq) ?? return CaptureResult{ status = .spawn_err, stdout = "", stderr = "" };
+        defer closeRawFd(outFd);
+        errFd := createCaptureFile(tmpSeq) ?? return CaptureResult{ status = .spawn_err, stdout = "", stderr = "" };
+        defer closeRawFd(errFd);
+
+        zArgs := List([:0]u8).withCapacity(argv.len);
+        defer freeZArgList(*zArgs);
+        cArgv := List(?[*:0]u8).withCapacity(argv.len + 1);
+        defer cArgv.deinit();
+        ai : i64 = 0;
+        while ai < argv.len {
+            zs := mem.cloneZ(context.allocator, argv[ai]);
+            zArgs.append(zs);
+            cArgv.append(zs);
+            ai += 1;
+        }
+        cArgv.append(null);
+
+        exeZ := mem.cloneZ(context.allocator, exe);
+        defer mem.free(context.allocator, exeZ);
+
+        status : ChildStatus = .spawn_err;
+
+        inline if @host.os == .linux {
+            envEntries := List([:0]u8).withCapacity(16);
+            defer freeZArgList(*envEntries);
+            cEnvp := List(?[*:0]u8).withCapacity(17);
+            defer cEnvp.deinit();
+            efd := c.open("/proc/self/environ", 0, 0);
+            if efd >= 0 {
+                blob := List(u8).withCapacity(4096);
+                chunk : [4096]u8 = ---;
+                while true {
+                    rn := c.read(efd, *chunk[0], 4096);
+                    if rn <= 0 { break; }
+                    ci : i64 = 0;
+                    while ci < (rn as i64) {
+                        blob.append(chunk[ci]);
+                        ci += 1;
+                    }
+                }
+                _ = c.close(efd);
+                ep : i64 = 0;
+                while ep < blob.len {
+                    ee := ep;
+                    while ee < blob.len and blob.items[ee] != 0 { ee += 1; }
+                    if ee > ep {
+                        ez := mem.cloneZ(context.allocator, blob.items[ep..ee]);
+                        envEntries.append(ez);
+                        cEnvp.append(ez);
+                    }
+                    ep = ee + 1;
+                }
+                blob.deinit();
+            }
+            cEnvp.append(null);
+
+            execNum : i64 = 221;
+            inline if @host.arch == .x86_64 { execNum = 59; }
+
+            match forkProcess() {
+                case .failed: {
+                    return CaptureResult{ status = .spawn_err, stdout = "", stderr = "" };
+                }
+                case .child: {
+                    nullFd := openDevNullRead() ?? exitImmediate(127);
+                    if !dupToStdFd(nullFd, 0) or !dupToStdFd(outFd, 1) or !dupToStdFd(errFd, 2) {
+                        exitImmediate(127);
+                    }
+                    if nullFd > 2 { closeRawFd(nullFd); }
+                    if outFd > 2 { closeRawFd(outFd); }
+                    if errFd > 2 { closeRawFd(errFd); }
+                    _ = linuxSyscall(
+                        execNum,
+                        @reinterpret(usize, exeZ.ptr) as i64,
+                        @reinterpret(usize, cArgv.items.ptr) as i64,
+                        @reinterpret(usize, cEnvp.items.ptr) as i64,
+                        0,
+                        0,
+                        0,
+                    );
+                    exitImmediate(127);
+                }
+                case .parent: |pid| {
+                    status = waitChildStatus(pid);
+                }
+            }
+        } else {
+            match forkProcess() {
+                case .failed: {
+                    return CaptureResult{ status = .spawn_err, stdout = "", stderr = "" };
+                }
+                case .child: {
+                    nullFd := openDevNullRead() ?? exitImmediate(127);
+                    if !dupToStdFd(nullFd, 0) or !dupToStdFd(outFd, 1) or !dupToStdFd(errFd, 2) {
+                        exitImmediate(127);
+                    }
+                    if nullFd > 2 { closeRawFd(nullFd); }
+                    if outFd > 2 { closeRawFd(outFd); }
+                    if errFd > 2 { closeRawFd(errFd); }
+                    _ = c.execvp(exeZ, cArgv.items.ptr);
+                    exitImmediate(127);
+                }
+                case .parent: |pid| {
+                    status = waitChildStatus(pid);
+                }
+            }
+        }
+
+        outStr := "";
+        if od := readWholeFd(outFd) {
+            outStr = od.items;
+        }
+        errStr := "";
+        if ed := readWholeFd(errFd) {
+            errStr = ed.items;
+        }
+        return CaptureResult{ status = status, stdout = outStr, stderr = errStr };
+    }
+
+    private MappedTypeKind :: enum u8 {
+        void_t = 0;
+        i16_t = 1;
+        i32_t = 2;
+        i64_t = 3;
+        u8_t = 4;
+        u16_t = 5;
+        u32_t = 6;
+        u64_t = 7;
+        f32_t = 8;
+        f64_t = 9;
+        va_list_t = 10;
+        ptr_void_t = 11;
+        ptr_i16_t = 12;
+        ptr_i32_t = 13;
+        ptr_u32_t = 14;
+        ptr_f32_t = 15;
+        ptr_f64_t = 16;
+        many_u8_t = 17;
+        cstr_u8_t = 18;
+    }
+
+    private ParsedParamSig :: struct {
+        name: ?string = null;
+        kind: MappedTypeKind = .i64_t;
+    }
+
+    private ParsedFnSig :: struct {
+        name: string;
+        retKind: MappedTypeKind = .void_t;
+        isVariadic: bool = false;
+        params: List(ParsedParamSig) = .{};
+    }
+
+    private ClangTypeObj :: struct {
+        qualType: ?string = null;
+        desugaredQualType: ?string = null;
+        typeAliasDeclId: ?string = null;
+    }
+
+    private RawParamInfo :: struct {
+        name: ?string = null;
+        ty: ClangTypeObj = .{};
+    }
+
+    private BareLocInfo :: struct {
+        hasPos: bool = false;
+        hasIncludedFrom: bool = false;
+        file: ?string = null;
+    }
+
+    private JsonParser :: struct {
+        src: string;
+        pos: i64 = 0;
+        lastFile: ?string = null;
+        failed: bool = false;
+
+        skipWs :: (self: *JsonParser) {
+            while self.pos < self.src.len {
+                b := self.src[self.pos];
+                if b == ' ' or b == '\t' or b == '\r' or b == '\n' {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        peek :: (self: *JsonParser) -> ?u8 {
+            self.skipWs();
+            if self.pos >= self.src.len { return null; }
+            return self.src[self.pos];
+        }
+
+        consumeByte :: (self: *JsonParser, want: u8) -> bool {
+            self.skipWs();
+            if self.pos >= self.src.len or self.src[self.pos] != want {
+                self.failed = true;
+                return false;
+            }
+            self.pos += 1;
+            return true;
+        }
+
+        hexDigit :: (b: u8) -> ?u32 {
+            if b >= '0' and b <= '9' { return (b - '0') as u32; }
+            if b >= 'a' and b <= 'f' { return ((b - 'a') + 10) as u32; }
+            if b >= 'A' and b <= 'F' { return ((b - 'A') + 10) as u32; }
+            return null;
+        }
+
+        parseString :: (self: *JsonParser) -> string {
+            if !self.consumeByte('"') { return ""; }
+            start := self.pos;
+            while self.pos < self.src.len {
+                b := self.src[self.pos];
+                if b == '"' {
+                    res := self.src[start..self.pos];
+                    self.pos += 1;
+                    return res;
+                }
+                if b == '\\' {
+                    break;
+                }
+                self.pos += 1;
+            }
+            if self.pos >= self.src.len {
+                self.failed = true;
+                return "";
+            }
+            buf := List(u8).withCapacity((self.pos - start) + 32);
+            ir_types.appendStr(*buf, self.src[start..self.pos]);
+            while self.pos < self.src.len {
+                b := self.src[self.pos];
+                if b == '"' {
+                    self.pos += 1;
+                    return buf.items;
+                }
+                if b == '\\' {
+                    self.pos += 1;
+                    if self.pos >= self.src.len {
+                        self.failed = true;
+                        return buf.items;
+                    }
+                    esc := self.src[self.pos];
+                    self.pos += 1;
+                    if esc == '"' { buf.append('"'); }
+                    else if esc == '\\' { buf.append('\\'); }
+                    else if esc == '/' { buf.append('/'); }
+                    else if esc == 'b' { buf.append(8); }
+                    else if esc == 'f' { buf.append(12); }
+                    else if esc == 'n' { buf.append('\n'); }
+                    else if esc == 'r' { buf.append('\r'); }
+                    else if esc == 't' { buf.append('\t'); }
+                    else if esc == 'u' and self.pos + 4 <= self.src.len {
+                        h0 := JsonParser.hexDigit(self.src[self.pos]) ?? 0;
+                        h1 := JsonParser.hexDigit(self.src[self.pos + 1]) ?? 0;
+                        h2 := JsonParser.hexDigit(self.src[self.pos + 2]) ?? 0;
+                        h3 := JsonParser.hexDigit(self.src[self.pos + 3]) ?? 0;
+                        self.pos += 4;
+                        cp := (h0 << 12) | (h1 << 8) | (h2 << 4) | h3;
+                        if cp < 0x80 {
+                            buf.append(cp as u8);
+                        } else if cp < 0x800 {
+                            buf.append((0xC0 | (cp >> 6)) as u8);
+                            buf.append((0x80 | (cp & 0x3F)) as u8);
+                        } else {
+                            buf.append((0xE0 | (cp >> 12)) as u8);
+                            buf.append((0x80 | ((cp >> 6) & 0x3F)) as u8);
+                            buf.append((0x80 | (cp & 0x3F)) as u8);
+                        }
+                    } else {
+                        buf.append(esc);
+                    }
+                } else {
+                    buf.append(b);
+                    self.pos += 1;
+                }
+            }
+            self.failed = true;
+            return buf.items;
+        }
+
+        skipStringRaw :: (self: *JsonParser) {
+            if self.pos >= self.src.len or self.src[self.pos] != '"' {
+                self.failed = true;
+                return;
+            }
+            self.pos += 1;
+            while self.pos < self.src.len {
+                b := self.src[self.pos];
+                if b == '\\' {
+                    self.pos += 2;
+                    continue;
+                }
+                self.pos += 1;
+                if b == '"' { return; }
+            }
+            self.failed = true;
+        }
+
+        parseBool :: (self: *JsonParser) -> bool {
+            self.skipWs();
+            if self.pos + 4 <= self.src.len and slice.equal(self.src[self.pos .. self.pos + 4], "true") {
+                self.pos += 4;
+                return true;
+            }
+            if self.pos + 5 <= self.src.len and slice.equal(self.src[self.pos .. self.pos + 5], "false") {
+                self.pos += 5;
+                return false;
+            }
+            self.skipValue(false);
+            return false;
+        }
+
+        // Iteratively skips any JSON value; when `trackFile` is true, keeps `lastFile`
+        // synchronized with Clang's `JSONNodeDumper` while ignoring `includedFrom.file`.
+        skipValue :: (self: *JsonParser, trackFile: bool) {
+            self.skipWs();
+            if self.pos >= self.src.len {
+                self.failed = true;
+                return;
+            }
+            first := self.src[self.pos];
+            if first == '"' {
+                self.skipStringRaw();
+                return;
+            }
+            if first != '{' and first != '[' {
+                while self.pos < self.src.len {
+                    b := self.src[self.pos];
+                    if b == ',' or b == '}' or b == ']' or b == ' ' or b == '\t' or b == '\r' or b == '\n' {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                return;
+            }
+
+            if !trackFile {
+                depth : i64 = 0;
+                while self.pos < self.src.len {
+                    b := self.src[self.pos];
+                    if b == '"' {
+                        self.skipStringRaw();
+                        continue;
+                    }
+                    self.pos += 1;
+                    if b == '{' or b == '[' {
+                        depth += 1;
+                    } else if b == '}' or b == ']' {
+                        depth -= 1;
+                        if depth == 0 { return; }
+                    }
+                }
+                self.failed = true;
+                return;
+            }
+
+            // Stack tracks whether each open container is inside an `includedFrom` object.
+            inIncStack := List(bool).withCapacity(32);
+            defer inIncStack.deinit();
+            nextIsInc := false;
+
+            while self.pos < self.src.len {
+                self.skipWs();
+                if self.pos >= self.src.len { break; }
+                b := self.src[self.pos];
+                if b == '{' {
+                    parentInc := if inIncStack.len > 0 then inIncStack.items[inIncStack.len - 1] else false;
+                    inIncStack.append(parentInc or nextIsInc);
+                    nextIsInc = false;
+                    self.pos += 1;
+                } else if b == '[' {
+                    parentInc := if inIncStack.len > 0 then inIncStack.items[inIncStack.len - 1] else false;
+                    inIncStack.append(parentInc);
+                    nextIsInc = false;
+                    self.pos += 1;
+                } else if b == '}' or b == ']' {
+                    self.pos += 1;
+                    nextIsInc = false;
+                    _ = inIncStack.pop();
+                    if inIncStack.len == 0 { return; }
+                } else if b == '"' {
+                    s := self.parseString();
+                    self.skipWs();
+                    if self.pos < self.src.len and self.src[self.pos] == ':' {
+                        self.pos += 1;
+                        curInc := if inIncStack.len > 0 then inIncStack.items[inIncStack.len - 1] else false;
+                        if slice.equal(s, "includedFrom") {
+                            nextIsInc = true;
+                        } else if slice.equal(s, "file") and !curInc {
+                            self.skipWs();
+                            if self.pos < self.src.len and self.src[self.pos] == '"' {
+                                self.lastFile = self.parseString();
+                            }
+                            nextIsInc = false;
+                        } else {
+                            nextIsInc = false;
+                        }
+                    } else {
+                        nextIsInc = false;
+                    }
+                } else {
+                    self.pos += 1;
+                    nextIsInc = false;
+                }
+            }
+            self.failed = true;
+        }
+
+        parseBareLoc :: (self: *JsonParser) -> BareLocInfo {
+            info := BareLocInfo{};
+            if !self.consumeByte('{') { return info; }
+            while !self.failed {
+                ch := self.peek() ?? { self.failed = true; return info; };
+                if ch == '}' {
+                    self.pos += 1;
+                    break;
+                }
+                key := self.parseString();
+                if !self.consumeByte(':') { return info; }
+                if slice.equal(key, "file") {
+                    f := self.parseString();
+                    self.lastFile = f;
+                    info.file = f;
+                    info.hasPos = true;
+                } else if slice.equal(key, "includedFrom") {
+                    info.hasIncludedFrom = true;
+                    self.skipValue(false);
+                } else if slice.equal(key, "offset") or slice.equal(key, "line") or slice.equal(key, "col") or slice.equal(key, "tokLen") {
+                    info.hasPos = true;
+                    self.skipValue(false);
+                } else {
+                    self.skipValue(false);
+                }
+                nxt := self.peek() ?? { self.failed = true; return info; };
+                if nxt == ',' { self.pos += 1; }
+                else if nxt == '}' { self.pos += 1; break; }
+                else { self.failed = true; return info; }
+            }
+            if info.file == null and info.hasPos {
+                info.file = self.lastFile;
+            }
+            return info;
+        }
+
+        parseLoc :: (self: *JsonParser) -> BareLocInfo {
+            direct := BareLocInfo{};
+            exp := BareLocInfo{};
+            hasExp := false;
+            if !self.consumeByte('{') { return direct; }
+            while !self.failed {
+                ch := self.peek() ?? { self.failed = true; return direct; };
+                if ch == '}' {
+                    self.pos += 1;
+                    break;
+                }
+                key := self.parseString();
+                if !self.consumeByte(':') { return direct; }
+                if slice.equal(key, "spellingLoc") {
+                    _ = self.parseBareLoc();
+                } else if slice.equal(key, "expansionLoc") {
+                    exp = self.parseBareLoc();
+                    hasExp = true;
+                } else if slice.equal(key, "file") {
+                    f := self.parseString();
+                    self.lastFile = f;
+                    direct.file = f;
+                    direct.hasPos = true;
+                } else if slice.equal(key, "includedFrom") {
+                    direct.hasIncludedFrom = true;
+                    self.skipValue(false);
+                } else if slice.equal(key, "offset") or slice.equal(key, "line") or slice.equal(key, "col") or slice.equal(key, "tokLen") {
+                    direct.hasPos = true;
+                    self.skipValue(false);
+                } else {
+                    self.skipValue(false);
+                }
+                nxt := self.peek() ?? { self.failed = true; return direct; };
+                if nxt == ',' { self.pos += 1; }
+                else if nxt == '}' { self.pos += 1; break; }
+                else { self.failed = true; return direct; }
+            }
+            if hasExp { return exp; }
+            if direct.file == null and direct.hasPos {
+                direct.file = self.lastFile;
+            }
+            return direct;
+        }
+
+        parseTypeObj :: (self: *JsonParser) -> ClangTypeObj {
+            out := ClangTypeObj{};
+            if !self.consumeByte('{') { return out; }
+            while !self.failed {
+                ch := self.peek() ?? { self.failed = true; return out; };
+                if ch == '}' {
+                    self.pos += 1;
+                    break;
+                }
+                key := self.parseString();
+                if !self.consumeByte(':') { return out; }
+                if slice.equal(key, "qualType") {
+                    out.qualType = self.parseString();
+                } else if slice.equal(key, "desugaredQualType") {
+                    out.desugaredQualType = self.parseString();
+                } else if slice.equal(key, "typeAliasDeclId") {
+                    out.typeAliasDeclId = self.parseString();
+                } else {
+                    self.skipValue(false);
+                }
+                nxt := self.peek() ?? { self.failed = true; return out; };
+                if nxt == ',' { self.pos += 1; }
+                else if nxt == '}' { self.pos += 1; break; }
+                else { self.failed = true; return out; }
+            }
+            return out;
+        }
+
+        parseFnChild :: (self: *JsonParser) -> ?RawParamInfo {
+            if !self.consumeByte('{') { return null; }
+            kind : ?string = null;
+            name : ?string = null;
+            ty := ClangTypeObj{};
+            while !self.failed {
+                ch := self.peek() ?? { self.failed = true; return null; };
+                if ch == '}' {
+                    self.pos += 1;
+                    break;
+                }
+                key := self.parseString();
+                if !self.consumeByte(':') { return null; }
+                if slice.equal(key, "kind") {
+                    kind = self.parseString();
+                } else if slice.equal(key, "name") {
+                    name = self.parseString();
+                } else if slice.equal(key, "type") {
+                    ty = self.parseTypeObj();
+                } else {
+                    self.skipValue(true);
+                }
+                nxt := self.peek() ?? { self.failed = true; return null; };
+                if nxt == ',' { self.pos += 1; }
+                else if nxt == '}' { self.pos += 1; break; }
+                else { self.failed = true; return null; }
+            }
+            if k := kind {
+                if slice.equal(k, "ParmVarDecl") {
+                    return RawParamInfo{ name = name, ty = ty };
+                }
+            }
+            return null;
+        }
+    }
+
+    private trimSpaces :: (s: string) -> string {
+        lo : i64 = 0;
+        hi := s.len;
+        while lo < hi and (s[lo] == ' ' or s[lo] == '\t' or s[lo] == '\r' or s[lo] == '\n') { lo += 1; }
+        while hi > lo and (s[hi - 1] == ' ' or s[hi - 1] == '\t' or s[hi - 1] == '\r' or s[hi - 1] == '\n') { hi -= 1; }
+        return s[lo..hi];
+    }
+
+    private stripTrailingPtrQuals :: (s: string) -> string {
+        cur := trimSpaces(s);
+        while true {
+            next : ?string = null;
+            if slice.endsWith(cur, "restrict") and cur.len > 8 {
+                cand := trimSpaces(cur[0 .. cur.len - 8]);
+                if cand.len > 0 and cand[cand.len - 1] == '*' { next = cand; }
+            } else if slice.endsWith(cur, "__restrict") and cur.len > 10 {
+                cand := trimSpaces(cur[0 .. cur.len - 10]);
+                if cand.len > 0 and cand[cand.len - 1] == '*' { next = cand; }
+            } else if slice.endsWith(cur, "__restrict__") and cur.len > 12 {
+                cand := trimSpaces(cur[0 .. cur.len - 12]);
+                if cand.len > 0 and cand[cand.len - 1] == '*' { next = cand; }
+            } else if slice.endsWith(cur, "const") and cur.len > 5 {
+                cand := trimSpaces(cur[0 .. cur.len - 5]);
+                if cand.len > 0 and cand[cand.len - 1] == '*' { next = cand; }
+            } else if slice.endsWith(cur, "volatile") and cur.len > 8 {
+                cand := trimSpaces(cur[0 .. cur.len - 8]);
+                if cand.len > 0 and cand[cand.len - 1] == '*' { next = cand; }
+            }
+            if n := next {
+                cur = n;
+            } else {
+                break;
+            }
+        }
+        return cur;
+    }
+
+    private stripNonPtrQuals :: (s: string) -> string {
+        cur := trimSpaces(s);
+        while true {
+            if slice.startsWith(cur, "const ") {
+                cur = trimSpaces(cur[6..cur.len]);
+            } else if slice.startsWith(cur, "volatile ") {
+                cur = trimSpaces(cur[9..cur.len]);
+            } else if slice.startsWith(cur, "restrict ") {
+                cur = trimSpaces(cur[9..cur.len]);
+            } else if slice.endsWith(cur, " const") {
+                cur = trimSpaces(cur[0 .. cur.len - 6]);
+            } else if slice.endsWith(cur, " volatile") {
+                cur = trimSpaces(cur[0 .. cur.len - 9]);
+            } else {
+                break;
+            }
+        }
+        return cur;
+    }
+
+    private resolveTypedefSpelling :: (
+        raw: string,
+        typedefNames: *ir_types.StrMap,
+        typedefTargets: *List(string),
+    ) -> string {
+        cur := stripTrailingPtrQuals(raw);
+        step : i64 = 0;
+        while step < 16 {
+            if idx := typedefNames.get(cur) {
+                cur = stripTrailingPtrQuals(typedefTargets.items[idx as i64]);
+                step += 1;
+                continue;
+            }
+            if cur.len > 0 and cur[cur.len - 1] == '*' {
+                base := trimSpaces(cur[0 .. cur.len - 1]);
+                if slice.startsWith(base, "const ") {
+                    inner := trimSpaces(base[6..base.len]);
+                    if idx := typedefNames.get(inner) {
+                        cur = stripTrailingPtrQuals(concat("const ", concat(typedefTargets.items[idx as i64], " *")));
+                        step += 1;
+                        continue;
+                    }
+                } else if slice.endsWith(base, " const") {
+                    inner := trimSpaces(base[0 .. base.len - 6]);
+                    if idx := typedefNames.get(inner) {
+                        cur = stripTrailingPtrQuals(concat("const ", concat(typedefTargets.items[idx as i64], " *")));
+                        step += 1;
+                        continue;
+                    }
+                } else if idx := typedefNames.get(base) {
+                    cur = stripTrailingPtrQuals(concat(typedefTargets.items[idx as i64], " *"));
+                    step += 1;
+                    continue;
+                }
+                break;
+            }
+            unq := stripNonPtrQuals(cur);
+            if idx := typedefNames.get(unq) {
+                cur = stripTrailingPtrQuals(typedefTargets.items[idx as i64]);
+                step += 1;
+                continue;
+            }
+            break;
+        }
+        return cur;
+    }
+
+    private extractReturnType :: (fnTypeStr: string) -> string {
+        trimmed := trimSpaces(fnTypeStr);
+        if trimmed.len == 0 or trimmed[trimmed.len - 1] != ')' {
+            return trimmed;
+        }
+        depth : i64 = 0;
+        openPos : ?i64 = null;
+        i := trimmed.len - 1;
+        while i >= 0 {
+            b := trimmed[i];
+            if b == ')' {
+                depth += 1;
+            } else if b == '(' {
+                depth -= 1;
+                if depth == 0 {
+                    openPos = i;
+                    break;
+                }
+            }
+            if i == 0 { break; }
+            i -= 1;
+        }
+        op := openPos ?? return trimmed;
+        prefix := trimSpaces(trimmed[0..op]);
+        if prefix.len > 0 and prefix[prefix.len - 1] == ')' {
+            // Function returning a function pointer (e.g. `void (*(int))(int)`).
+            return "void (*)(void)";
+        }
+        return prefix;
+    }
+
+    private classifyCType :: (cType: string) -> MappedTypeKind {
+        trimmed := stripTrailingPtrQuals(cType);
+
+        if trimmed.len > 0 and trimmed[trimmed.len - 1] == '*' {
+            base := trimSpaces(trimmed[0 .. trimmed.len - 1]);
+            if slice.equal(base, "const char") or slice.equal(base, "char const") {
+                return .cstr_u8_t;
+            }
+            if slice.equal(base, "char") {
+                return .many_u8_t;
+            }
+            if slice.equal(base, "unsigned char") or
+               slice.equal(base, "const unsigned char") or
+               slice.equal(base, "unsigned char const") {
+                return .many_u8_t;
+            }
+            if slice.equal(base, "void") or slice.equal(base, "const void") or slice.equal(base, "void const") {
+                return .ptr_void_t;
+            }
+            if slice.equal(base, "int") or slice.equal(base, "const int") or slice.equal(base, "int const") {
+                return .ptr_i32_t;
+            }
+            if slice.equal(base, "unsigned int") or slice.equal(base, "unsigned") or
+               slice.equal(base, "const unsigned int") or slice.equal(base, "unsigned int const") or
+               slice.equal(base, "const unsigned") {
+                return .ptr_u32_t;
+            }
+            if slice.equal(base, "float") or slice.equal(base, "const float") or slice.equal(base, "float const") {
+                return .ptr_f32_t;
+            }
+            if slice.equal(base, "double") or slice.equal(base, "const double") or slice.equal(base, "double const") {
+                return .ptr_f64_t;
+            }
+            if slice.equal(base, "short") or slice.equal(base, "const short") or slice.equal(base, "short const") {
+                return .ptr_i16_t;
+            }
+            if base.len > 0 and base[base.len - 1] == '*' {
+                return .ptr_void_t;
+            }
+            if slice.startsWith(base, "const ") {
+                return classifyCType(concat(base[6..base.len], " *"));
+            }
+            return .ptr_void_t;
+        }
+
+        direct := stripNonPtrQuals(trimmed);
+        if slice.equal(direct, "void") { return .void_t; }
+        if slice.equal(direct, "int") or slice.equal(direct, "signed int") or slice.equal(direct, "signed") { return .i32_t; }
+        if slice.equal(direct, "unsigned int") or slice.equal(direct, "unsigned") { return .u32_t; }
+        if slice.equal(direct, "long") or slice.equal(direct, "long int") or slice.equal(direct, "signed long") or slice.equal(direct, "signed long int") { return .i64_t; }
+        if slice.equal(direct, "unsigned long") or slice.equal(direct, "unsigned long int") { return .u64_t; }
+        if slice.equal(direct, "long long") or slice.equal(direct, "long long int") or slice.equal(direct, "signed long long") or slice.equal(direct, "signed long long int") { return .i64_t; }
+        if slice.equal(direct, "unsigned long long") or slice.equal(direct, "unsigned long long int") { return .u64_t; }
+        if slice.equal(direct, "short") or slice.equal(direct, "short int") or slice.equal(direct, "signed short") or slice.equal(direct, "signed short int") { return .i16_t; }
+        if slice.equal(direct, "unsigned short") or slice.equal(direct, "unsigned short int") { return .u16_t; }
+        if slice.equal(direct, "char") or slice.equal(direct, "signed char") or slice.equal(direct, "unsigned char") { return .u8_t; }
+        if slice.equal(direct, "float") { return .f32_t; }
+        if slice.equal(direct, "double") { return .f64_t; }
+        if slice.equal(direct, "size_t") { return .u64_t; }
+        if slice.equal(direct, "_Bool") or slice.equal(direct, "bool") { return .u8_t; }
+        return .i64_t;
+    }
+
+    private effectiveQualType :: (ty: ClangTypeObj) -> ?string {
+        if dqt := ty.desugaredQualType { return dqt; }
+        return ty.qualType;
+    }
+
+    private isVaListTypeObj :: (ty: ClangTypeObj, vaListIds: *ir_types.StrMap) -> bool {
+        if aid := ty.typeAliasDeclId {
+            if vaListIds.get(aid) != null { return true; }
+        }
+        if qt := ty.qualType {
+            if slice.equal(qt, "va_list") or
+               slice.equal(qt, "__builtin_va_list") or
+               slice.equal(qt, "struct __va_list_tag *") or
+               slice.equal(qt, "struct __va_list") {
+                return true;
+            }
+        }
+        if dqt := ty.desugaredQualType {
+            if slice.equal(dqt, "struct __va_list_tag *") or
+               slice.equal(dqt, "struct __va_list") {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private makeTypeExpr :: (tree: *ast.Ast, span: token.Span, name: string) -> ast.NodeId {
+        idx := tree.typeExprs.len as u32;
+        tree.typeExprs.append(ast.TypeExpr{ name = name });
+        return tree.addNode(span, .type_expr(idx));
+    }
+
+    private makePtrType :: (tree: *ast.Ast, span: token.Span, pointee: string) -> ast.NodeId {
+        inner := makeTypeExpr(tree, span, pointee);
+        return tree.addNode(span, .pointer_type_expr(inner));
+    }
+
+    private makeManyPtrType :: (tree: *ast.Ast, span: token.Span, elem: string, sentinel: ?i64) -> ast.NodeId {
+        inner := makeTypeExpr(tree, span, elem);
+        idx := tree.manyPointerTypeExprs.len as u32;
+        tree.manyPointerTypeExprs.append(ast.ManyPointerTypeExpr{ element_type = inner, sentinel = sentinel });
+        return tree.addNode(span, .many_pointer_type_expr(idx));
+    }
+
+    private astTypeFromKind :: (tree: *ast.Ast, span: token.Span, kind: MappedTypeKind) -> ast.NodeId {
+        match kind {
+            case .void_t: return makeTypeExpr(tree, span, "void");
+            case .i16_t: return makeTypeExpr(tree, span, "i16");
+            case .i32_t: return makeTypeExpr(tree, span, "i32");
+            case .i64_t: return makeTypeExpr(tree, span, "i64");
+            case .u8_t: return makeTypeExpr(tree, span, "u8");
+            case .u16_t: return makeTypeExpr(tree, span, "u16");
+            case .u32_t: return makeTypeExpr(tree, span, "u32");
+            case .u64_t: return makeTypeExpr(tree, span, "u64");
+            case .f32_t: return makeTypeExpr(tree, span, "f32");
+            case .f64_t: return makeTypeExpr(tree, span, "f64");
+            case .va_list_t: return makeTypeExpr(tree, span, "@VaList");
+            case .ptr_void_t: return makePtrType(tree, span, "void");
+            case .ptr_i16_t: return makePtrType(tree, span, "i16");
+            case .ptr_i32_t: return makePtrType(tree, span, "i32");
+            case .ptr_u32_t: return makePtrType(tree, span, "u32");
+            case .ptr_f32_t: return makePtrType(tree, span, "f32");
+            case .ptr_f64_t: return makePtrType(tree, span, "f64");
+            case .many_u8_t: return makeManyPtrType(tree, span, "u8", null);
+            case .cstr_u8_t: return makeManyPtrType(tree, span, "u8", 0);
+        }
+    }
+
+    private sameFnSignature :: (a: *ParsedFnSig, b: *ParsedFnSig) -> bool {
+        if a.retKind != b.retKind { return false; }
+        if a.isVariadic != b.isVariadic { return false; }
+        if a.params.len != b.params.len { return false; }
+        i : i64 = 0;
+        while i < a.params.len {
+            if a.params.items[i].kind != b.params.items[i].kind { return false; }
+            i += 1;
+        }
+        return true;
+    }
+
+    private formatParamPlaceholder :: (index: i64) -> string {
+        buf := List(u8).withCapacity(16);
+        buf.append('p');
+        ir_types.appendI64(*buf, index);
+        return buf.items;
+    }
+
+    private resolveParamName :: (name: ?string, index: i64) -> string {
+        if n := name {
+            if n.len > 0 { return mem.clone(context.allocator, n); }
+        }
+        return formatParamPlaceholder(index);
+    }
+
+    private synthesizeFnDecl :: (tree: *ast.Ast, span: token.Span, sig: *ParsedFnSig) -> ast.NodeId {
+        params := List(ast.Param).withCapacity(sig.params.len);
+        defer params.deinit();
+        pi : i64 = 0;
+        while pi < sig.params.len {
+            ps := sig.params.items[pi];
+            pname := resolveParamName(ps.name, pi);
+            ptyNode := astTypeFromKind(tree, span, ps.kind);
+            params.append(ast.Param{
+                name = pname,
+                name_span = span,
+                type_expr = ptyNode,
+                is_raw = true,
+            });
+            pi += 1;
+        }
+        retNode : ?ast.NodeId = if sig.retKind == .void_t then null else astTypeFromKind(tree, span, sig.retKind);
+        blkIdx := tree.blocks.len as u32;
+        tree.blocks.append(ast.Block{ stmts = .{}, produces_value = false });
+        bodyNode := tree.addNode(span, .block(blkIdx));
+
+        fnIdx := tree.fnDecls.len as u32;
+        tree.fnDecls.append(ast.FnDecl{
+            name = mem.clone(context.allocator, sig.name),
+            params = ast.pushRange(*tree.params, params.items),
+            return_type = retNode,
+            body = bodyNode,
+            abi = .c_abi,
+            linkage = .extern_link,
+            name_span = span,
+            is_raw = true,
+            is_c_variadic = sig.isVariadic,
+        });
+        return tree.addNode(span, .fn_decl(fnIdx));
+    }
+
+    private findSubstr :: (haystack: string, needle: string) -> ?i64 {
+        if needle.len == 0 { return 0; }
+        if needle.len > haystack.len { return null; }
+        lim := haystack.len - needle.len;
+        i : i64 = 0;
+        while i <= lim {
+            if slice.equal(haystack[i .. i + needle.len], needle) { return i; }
+            i += 1;
+        }
+        return null;
+    }
+
+    private extractClangError :: (stderrText: string) -> string {
+        firstNonEmpty : ?string = null;
+        pos : i64 = 0;
+        while pos < stderrText.len {
+            end := pos;
+            while end < stderrText.len and stderrText[end] != '\n' and stderrText[end] != '\r' {
+                end += 1;
+            }
+            line := trimSpaces(stderrText[pos..end]);
+            if line.len > 0 {
+                if firstNonEmpty == null { firstNonEmpty = line; }
+                if fi := findSubstr(line, "fatal error: ") {
+                    return mem.clone(context.allocator, trimSpaces(line[fi + 13 .. line.len]));
+                }
+                if ei := findSubstr(line, "error: ") {
+                    return mem.clone(context.allocator, trimSpaces(line[ei + 7 .. line.len]));
+                }
+            }
+            pos = end + 1;
+        }
+        if f := firstNonEmpty {
+            return mem.clone(context.allocator, f);
+        }
+        return mem.clone(context.allocator, "clang failed to parse header");
+    }
+
+    private isVerifyFlag :: (flag: string) -> bool {
+        return slice.equal(flag, "-verify") or slice.startsWith(flag, "-verify=");
+    }
+
+    private appendFilteredFlags :: (argv: *List(string), flags: []string) {
+        fi : i64 = 0;
+        while fi < flags.len {
+            if slice.equal(flags[fi], "-Xclang") and fi + 1 < flags.len and isVerifyFlag(flags[fi + 1]) {
+                fi += 2;
+                continue;
+            }
+            if isVerifyFlag(flags[fi]) {
+                fi += 1;
+                continue;
+            }
+            argv.append(flags[fi]);
+            fi += 1;
+        }
+    }
+
+    private parseHeaderJson :: (
+        jsonText: string,
+        outFns: *List(ParsedFnSig),
+    ) -> ?string {
+        p := JsonParser{ src = jsonText };
+        typedefNames := ir_types.StrMap{};
+        defer typedefNames.deinit();
+        typedefTargets := List(string).withCapacity(64);
+        defer typedefTargets.deinit();
+        vaListIds := ir_types.StrMap{};
+        defer vaListIds.deinit();
+
+        if !p.consumeByte('{') { return "invalid clang AST JSON output"; }
+        while !p.failed {
+            ch := p.peek() ?? { p.failed = true; break; };
+            if ch == '}' {
+                p.pos += 1;
+                break;
+            }
+            key := p.parseString();
+            if !p.consumeByte(':') { break; }
+            if slice.equal(key, "inner") {
+                if !p.consumeByte('[') { break; }
+                while !p.failed {
+                    ach := p.peek() ?? { p.failed = true; break; };
+                    if ach == ']' {
+                        p.pos += 1;
+                        break;
+                    }
+                    if !p.consumeByte('{') { break; }
+                    declId : ?string = null;
+                    declKind : ?string = null;
+                    declName : ?string = null;
+                    isImplicit := false;
+                    isVariadic := false;
+                    declLoc := BareLocInfo{};
+                    declType := ClangTypeObj{};
+                    rawParams := List(RawParamInfo).withCapacity(4);
+
+                    while !p.failed {
+                        dch := p.peek() ?? { p.failed = true; break; };
+                        if dch == '}' {
+                            p.pos += 1;
+                            break;
+                        }
+                        dk := p.parseString();
+                        if !p.consumeByte(':') { break; }
+                        if slice.equal(dk, "id") {
+                            declId = p.parseString();
+                        } else if slice.equal(dk, "kind") {
+                            declKind = p.parseString();
+                        } else if slice.equal(dk, "name") {
+                            declName = p.parseString();
+                        } else if slice.equal(dk, "isImplicit") {
+                            isImplicit = p.parseBool();
+                        } else if slice.equal(dk, "variadic") {
+                            isVariadic = p.parseBool();
+                        } else if slice.equal(dk, "loc") {
+                            declLoc = p.parseLoc();
+                        } else if slice.equal(dk, "type") {
+                            declType = p.parseTypeObj();
+                        } else if slice.equal(dk, "inner") {
+                            isFnDecl := false;
+                            if dkind := declKind { isFnDecl = slice.equal(dkind, "FunctionDecl"); }
+                            if isFnDecl {
+                                if !p.consumeByte('[') { break; }
+                                while !p.failed {
+                                    ich := p.peek() ?? { p.failed = true; break; };
+                                    if ich == ']' {
+                                        p.pos += 1;
+                                        break;
+                                    }
+                                    if prm := p.parseFnChild() {
+                                        rawParams.append(prm);
+                                    }
+                                    inxt := p.peek() ?? { p.failed = true; break; };
+                                    if inxt == ',' { p.pos += 1; }
+                                    else if inxt == ']' { p.pos += 1; break; }
+                                    else { p.failed = true; break; }
+                                }
+                            } else {
+                                p.skipValue(true);
+                            }
+                        } else {
+                            p.skipValue(true);
+                        }
+                        dnxt := p.peek() ?? { p.failed = true; break; };
+                        if dnxt == ',' { p.pos += 1; }
+                        else if dnxt == '}' { p.pos += 1; break; }
+                        else { p.failed = true; break; }
+                    }
+
+                    if !p.failed {
+                        if dkind := declKind {
+                            if slice.equal(dkind, "TypedefDecl") {
+                                if dn := declName {
+                                    if dn.len > 0 {
+                                        if canon := effectiveQualType(declType) {
+                                            tIdx := typedefTargets.len as u32;
+                                            typedefTargets.append(canon);
+                                            typedefNames.put(dn, tIdx);
+                                        }
+                                    }
+                                }
+                                if did := declId {
+                                    isVa := false;
+                                    if dn := declName {
+                                        if slice.equal(dn, "__builtin_va_list") { isVa = true; }
+                                    }
+                                    if qt := declType.qualType {
+                                        if slice.equal(qt, "__builtin_va_list") or slice.equal(qt, "va_list") { isVa = true; }
+                                    }
+                                    if aid := declType.typeAliasDeclId {
+                                        if vaListIds.get(aid) != null { isVa = true; }
+                                    }
+                                    if isVa {
+                                        vaListIds.put(did, 1);
+                                    }
+                                }
+                            } else if slice.equal(dkind, "FunctionDecl") {
+                                isBuiltinFile := false;
+                                if f := declLoc.file {
+                                    isBuiltinFile = f.len > 0 and f[0] == '<';
+                                }
+                                inMain := !isImplicit and declLoc.hasPos and !declLoc.hasIncludedFrom and !isBuiltinFile;
+                                if dn := declName {
+                                    if inMain and dn.len > 0 and dn[0] != '_' {
+                                        if fnTySpell := effectiveQualType(declType) {
+                                            rawRet := extractReturnType(fnTySpell);
+                                            canonRet := resolveTypedefSpelling(rawRet, *typedefNames, *typedefTargets);
+                                            retKind := classifyCType(canonRet);
+
+                                            psigs := List(ParsedParamSig).withCapacity(rawParams.len);
+                                            pi : i64 = 0;
+                                            while pi < rawParams.len {
+                                                rp := rawParams.items[pi];
+                                                isVa := isVaListTypeObj(rp.ty, *vaListIds);
+                                                pk : MappedTypeKind = .i64_t;
+                                                if isVa {
+                                                    pk = .va_list_t;
+                                                } else if rawPt := effectiveQualType(rp.ty) {
+                                                    canonPt := resolveTypedefSpelling(rawPt, *typedefNames, *typedefTargets);
+                                                    pk = classifyCType(canonPt);
+                                                }
+                                                pname : ?string = null;
+                                                if rn := rp.name {
+                                                    if rn.len > 0 { pname = mem.clone(context.allocator, rn); }
+                                                }
+                                                psigs.append(ParsedParamSig{
+                                                    name = pname,
+                                                    kind = pk,
+                                                });
+                                                pi += 1;
+                                            }
+                                            outFns.append(ParsedFnSig{
+                                                name = mem.clone(context.allocator, dn),
+                                                retKind = retKind,
+                                                isVariadic = isVariadic,
+                                                params = psigs,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    rawParams.deinit();
+
+                    anxt := p.peek() ?? { p.failed = true; break; };
+                    if anxt == ',' { p.pos += 1; }
+                    else if anxt == ']' { p.pos += 1; break; }
+                    else { p.failed = true; break; }
+                }
+            } else {
+                p.skipValue(true);
+            }
+            nxt := p.peek() ?? { p.failed = true; break; };
+            if nxt == ',' { p.pos += 1; }
+            else if nxt == '}' { p.pos += 1; break; }
+            else { p.failed = true; break; }
+        }
+
+        if p.failed {
+            return "failed to parse clang AST JSON output";
+        }
+        return null;
+    }
+
+    private freeParsedFnSigs :: (sigs: *List(ParsedFnSig)) {
+        i : i64 = 0;
+        while i < sigs.len {
+            sigs.items[i].params.deinit();
+            i += 1;
+        }
+        sigs.deinit();
+    }
+
+    processHeaders :: (
+        tree: *ast.Ast,
+        span: token.Span,
+        includes: []string,
+        defines: []string,
+        flags: []string,
+        targetTriple: string,
+        tmpSeq: *i64,
+    ) -> HeaderParseResult {
+        fnNodes := List(ast.NodeId).withCapacity(16);
+        if includes.len == 0 {
+            return .ok(fnNodes);
+        }
+
+        clangPath := findClang() ?? {
+            fnNodes.deinit();
+            return .err("cannot find clang (set CLANG or install clang-22)");
+        };
+        defer mem.free(context.allocator, clangPath);
+
+        ownedArgs := List(string).withCapacity(includes.len + defines.len + 4);
+        defer freeStringList(*ownedArgs);
+
+        baseArgv := List(string).withCapacity(includes.len + defines.len + flags.len + 12);
+        defer baseArgv.deinit();
+        baseArgv.append(clangPath);
+        baseArgv.append("-x");
+        baseArgv.append("c");
+        baseArgv.append("-fsyntax-only");
+        baseArgv.append("-Xclang");
+        baseArgv.append("-ast-dump=json");
+        baseArgv.append("-fno-color-diagnostics");
+        baseArgv.append("-w");
+        baseArgv.append("-target");
+        baseArgv.append(targetTriple);
+        ii : i64 = 0;
+        while ii < includes.len {
+            incFlag := concat("-I", dirName(includes[ii]));
+            ownedArgs.append(incFlag);
+            baseArgv.append(incFlag);
+            ii += 1;
+        }
+        di : i64 = 0;
+        while di < defines.len {
+            defFlag := concat("-D", defines[di]);
+            ownedArgs.append(defFlag);
+            baseArgv.append(defFlag);
+            di += 1;
+        }
+        appendFilteredFlags(*baseArgv, flags);
+
+        seenMap := ir_types.StrMap{};
+        defer seenMap.deinit();
+        seenSigs := List(ParsedFnSig).withCapacity(16);
+        defer freeParsedFnSigs(*seenSigs);
+
+        hi : i64 = 0;
+        while hi < includes.len {
+            hdr := includes[hi];
+            if !fileExists(hdr) {
+                fnNodes.deinit();
+                return .err(concat("@import c failed: cannot parse '", concat(hdr, concat("': error reading '", concat(hdr, "': No such file or directory")))));
+            }
+            baseArgv.append(hdr);
+            cap := runSubprocessCapture(clangPath, baseArgv.items, tmpSeq);
+            _ = baseArgv.pop();
+
+            okExit := false;
+            match cap.status {
+                case .exited: |code| { okExit = code == 0; }
+                else: {}
+            }
+            if !okExit {
+                errDetail := extractClangError(cap.stderr);
+                if cap.stdout.len > 0 { mem.free(context.allocator, cap.stdout); }
+                if cap.stderr.len > 0 { mem.free(context.allocator, cap.stderr); }
+                fnNodes.deinit();
+                msg := concat("@import c failed: cannot parse '", concat(hdr, concat("': ", errDetail)));
+                mem.free(context.allocator, errDetail);
+                return .err(msg);
+            }
+            if cap.stderr.len > 0 { mem.free(context.allocator, cap.stderr); }
+
+            parsedFns := List(ParsedFnSig).withCapacity(16);
+            parseErr := parseHeaderJson(cap.stdout, *parsedFns);
+            if cap.stdout.len > 0 { mem.free(context.allocator, cap.stdout); }
+            if em := parseErr {
+                pfi : i64 = 0;
+                while pfi < parsedFns.len {
+                    parsedFns.items[pfi].params.deinit();
+                    pfi += 1;
+                }
+                parsedFns.deinit();
+                fnNodes.deinit();
+                return .err(concat("@import c failed: cannot parse '", concat(hdr, concat("': ", em))));
+            }
+
+            pfi : i64 = 0;
+            while pfi < parsedFns.len {
+                cand : *ParsedFnSig = *parsedFns.items[pfi];
+                if prevIdx := seenMap.get(cand.name) {
+                    prev : *ParsedFnSig = *seenSigs.items[prevIdx as i64];
+                    if !sameFnSignature(prev, cand) {
+                        conflictName := cand.name;
+                        k := pfi;
+                        while k < parsedFns.len {
+                            parsedFns.items[k].params.deinit();
+                            k += 1;
+                        }
+                        parsedFns.deinit();
+                        fnNodes.deinit();
+                        return .err(concat("@import c: conflicting prototype for '", concat(conflictName, "'")));
+                    }
+                    cand.params.deinit();
+                } else {
+                    sIdx := seenSigs.len as u32;
+                    seenSigs.append(parsedFns.items[pfi]);
+                    seenMap.put(seenSigs.items[sIdx as i64].name, sIdx);
+                    fnNodes.append(synthesizeFnDecl(tree, span, *seenSigs.items[sIdx as i64]));
+                }
+                pfi += 1;
+            }
+            parsedFns.deinit();
+            hi += 1;
+        }
+
+        return .ok(fnNodes);
+    }
+
+    private isCppSource :: (path: string) -> bool {
+        return slice.endsWith(path, ".cc") or
+               slice.endsWith(path, ".cpp") or
+               slice.endsWith(path, ".cxx") or
+               slice.endsWith(path, ".C") or
+               slice.endsWith(path, ".mm") or
+               slice.endsWith(path, ".c++");
+    }
+
+    private unitContentKey :: (unit: *CImportUnit) -> string {
+        buf := List(u8).withCapacity(128);
+        i : i64 = 0;
+        while i < unit.sources.len {
+            norm := lexicalNormalize(unit.sources.items[i]);
+            ir_types.appendStr(*buf, norm);
+            mem.free(context.allocator, norm);
+            buf.append(0);
+            i += 1;
+        }
+        buf.append(1);
+        i = 0;
+        while i < unit.includes.len {
+            norm := lexicalNormalize(unit.includes.items[i]);
+            ir_types.appendStr(*buf, norm);
+            mem.free(context.allocator, norm);
+            buf.append(0);
+            i += 1;
+        }
+        buf.append(1);
+        i = 0;
+        while i < unit.defines.len {
+            ir_types.appendStr(*buf, unit.defines.items[i]);
+            buf.append(0);
+            i += 1;
+        }
+        buf.append(1);
+        i = 0;
+        while i < unit.flags.len {
+            ir_types.appendStr(*buf, unit.flags.items[i]);
+            buf.append(0);
+            i += 1;
+        }
+        return buf.items;
+    }
+
+    private readU16Le :: (data: string, off: i64) -> u16 {
+        return (data[off] as u16) | ((data[off + 1] as u16) << (8 as u16));
+    }
+
+    private readU32Le :: (data: string, off: i64) -> u32 {
+        return (data[off] as u32) |
+               ((data[off + 1] as u32) << (8 as u32)) |
+               ((data[off + 2] as u32) << (16 as u32)) |
+               ((data[off + 3] as u32) << (24 as u32));
+    }
+
+    private readU64Le :: (data: string, off: i64) -> u64 {
+        lo := readU32Le(data, off) as u64;
+        hi := readU32Le(data, off + 4) as u64;
+        return lo | (hi << (32 as u64));
+    }
+
+    private readCStringAt :: (data: string, off: i64, limit: i64) -> ?string {
+        if off < 0 or off >= limit or limit > data.len { return null; }
+        end := off;
+        while end < limit and data[end] != 0 { end += 1; }
+        return data[off..end];
+    }
+
+    private collectMachOStrongDefs :: (data: string, outSyms: *List(string)) {
+        if data.len < 32 { return; }
+        ncmds := readU32Le(data, 16) as i64;
+        off : i64 = 32;
+        ci : i64 = 0;
+        while ci < ncmds and off + 8 <= data.len {
+            cmd := readU32Le(data, off);
+            cmdsize := readU32Le(data, off + 4) as i64;
+            if cmdsize < 8 or off + cmdsize > data.len { break; }
+            if cmd == 2 and cmdsize >= 24 {
+                symoff := readU32Le(data, off + 8) as i64;
+                nsyms := readU32Le(data, off + 12) as i64;
+                stroff := readU32Le(data, off + 16) as i64;
+                strsize := readU32Le(data, off + 20) as i64;
+                strLimit := stroff + strsize;
+                if strLimit > data.len { strLimit = data.len; }
+                si : i64 = 0;
+                while si < nsyms {
+                    soff := symoff + si * 16;
+                    if soff + 16 > data.len { break; }
+                    nStrx := readU32Le(data, soff) as i64;
+                    nType := data[soff + 4];
+                    nDesc := readU16Le(data, soff + 6);
+                    isStab := (nType & 0xE0) != 0;
+                    isExt := (nType & 0x01) != 0;
+                    isSect := (nType & 0x0E) == 0x0E;
+                    isWeak := (nDesc & (0x00C0 as u16)) != 0;
+                    if !isStab and isExt and isSect and !isWeak and nStrx > 0 {
+                        if rawNm := readCStringAt(data, stroff + nStrx, strLimit) {
+                            if rawNm.len > 0 {
+                                disp := if rawNm[0] == '_' then rawNm[1..rawNm.len] else rawNm;
+                                outSyms.append(mem.clone(context.allocator, disp));
+                            }
+                        }
+                    }
+                    si += 1;
+                }
+            }
+            off += cmdsize;
+            ci += 1;
+        }
+    }
+
+    private collectElf64StrongDefs :: (data: string, outSyms: *List(string)) {
+        if data.len < 64 { return; }
+        // Require 64-bit little-endian ELF.
+        if data[4] != 2 or data[5] != 1 { return; }
+        shoff := readU64Le(data, 40) as i64;
+        shentsize := readU16Le(data, 58) as i64;
+        shnum := readU16Le(data, 60) as i64;
+        if shentsize < 64 or shnum <= 0 or shoff <= 0 { return; }
+        if shoff + shnum * shentsize > data.len { return; }
+
+        comdatSec := List(bool).withCapacity(shnum);
+        defer comdatSec.deinit();
+        ci : i64 = 0;
+        while ci < shnum { comdatSec.append(false); ci += 1; }
+
+        si : i64 = 0;
+        while si < shnum {
+            hdr := shoff + si * shentsize;
+            shType := readU32Le(data, hdr + 4);
+            if shType == 17 {
+                // SHT_GROUP: flag 1 (GRP_COMDAT) followed by member section indices.
+                gOff := readU64Le(data, hdr + 24) as i64;
+                gSize := readU64Le(data, hdr + 32) as i64;
+                if gOff >= 0 and gSize >= 4 and gOff + gSize <= data.len {
+                    gFlags := readU32Le(data, gOff);
+                    if (gFlags & 1) != 0 {
+                        pos := gOff + 4;
+                        while pos + 4 <= gOff + gSize {
+                            secIdx := readU32Le(data, pos) as i64;
+                            if secIdx >= 0 and secIdx < shnum {
+                                comdatSec.items[secIdx] = true;
+                            }
+                            pos += 4;
+                        }
+                    }
+                }
+            }
+            si += 1;
+        }
+
+        si = 0;
+        while si < shnum {
+            hdr := shoff + si * shentsize;
+            shType := readU32Le(data, hdr + 4);
+            if shType == 2 {
+                symOff := readU64Le(data, hdr + 24) as i64;
+                symSize := readU64Le(data, hdr + 32) as i64;
+                strSec := readU32Le(data, hdr + 40) as i64;
+                entSize := readU64Le(data, hdr + 56) as i64;
+                if entSize >= 24 and strSec >= 0 and strSec < shnum and symOff >= 0 and symOff + symSize <= data.len {
+                    strHdr := shoff + strSec * shentsize;
+                    strOff := readU64Le(data, strHdr + 24) as i64;
+                    strSize := readU64Le(data, strHdr + 32) as i64;
+                    strLimit := strOff + strSize;
+                    if strLimit > data.len { strLimit = data.len; }
+                    count := symSize / entSize;
+                    i : i64 = 0;
+                    while i < count {
+                        soff := symOff + i * entSize;
+                        stName := readU32Le(data, soff) as i64;
+                        stInfo := data[soff + 4];
+                        stShndx := readU16Le(data, soff + 6);
+                        bind := stInfo >> 4;
+                        stype := stInfo & 0x0F;
+                        // STB_GLOBAL (1), defined outside SHN_UNDEF (0) and SHN_COMMON (0xFFF2).
+                        inComdat := (stShndx as i64) < shnum and comdatSec.items[stShndx as i64];
+                        if bind == 1 and stName > 0 and stShndx != 0 and stShndx != (0xFFF2 as u16) and stype != 3 and stype != 4 and !inComdat {
+                            if nm := readCStringAt(data, strOff + stName, strLimit) {
+                                if nm.len > 0 {
+                                    outSyms.append(mem.clone(context.allocator, nm));
+                                }
+                            }
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            si += 1;
+        }
+    }
+
+    private collectStrongDefs :: (objPath: string, outSyms: *List(string)) {
+        data := fs.readFile(objPath) catch return;
+        defer mem.free(context.allocator, data);
+        if data.len < 4 { return; }
+        if data[0] == 0xCF and data[1] == 0xFA and data[2] == 0xED and data[3] == 0xFE {
+            collectMachOStrongDefs(data, outSyms);
+        } else if data[0] == 0x7F and data[1] == 'E' and data[2] == 'L' and data[3] == 'F' {
+            collectElf64StrongDefs(data, outSyms);
+        }
+    }
+
+    cleanupObjects :: (objs: *List(string)) {
+        i : i64 = 0;
+        while i < objs.len {
+            removeFile(objs.items[i]);
+            mem.free(context.allocator, objs.items[i]);
+            i += 1;
+        }
+        objs.deinit();
+    }
+
+    hasSources :: (units: []CImportUnit) -> bool {
+        ui : i64 = 0;
+        while ui < units.len {
+            if units[ui].sources.len > 0 { return true; }
+            ui += 1;
+        }
+        return false;
+    }
+
+    compileSourcesForLink :: (
+        units: []CImportUnit,
+        tgt: *llvm_target.TargetInfo,
+        explicitTarget: bool,
+        optFlag: string,
+        tmpSeq: *i64,
+    ) -> CompileObjectsResult {
+        out := CompiledObjects{};
+        if !hasSources(units) {
+            return .ok(out);
+        }
+
+        clangPath := findClang() ?? return .err("cannot find clang (set CLANG or install clang-22)");
+        defer mem.free(context.allocator, clangPath);
+
+        seenUnits := ir_types.StrMap{};
+        defer seenUnits.deinit();
+        compiledSrcs := List(string).withCapacity(8);
+        defer compiledSrcs.deinit();
+
+        ui : i64 = 0;
+        while ui < units.len {
+            u : *CImportUnit = *units[ui];
+            if u.sources.len == 0 {
+                ui += 1;
+                continue;
+            }
+            ukey := unitContentKey(u);
+            if seenUnits.get(ukey) != null {
+                mem.free(context.allocator, ukey);
+                ui += 1;
+                continue;
+            }
+            seenUnits.put(ukey, 1);
+
+            ownedFlags := List(string).withCapacity(u.includes.len + u.defines.len);
+            baseArgv := List(string).withCapacity(u.includes.len + u.defines.len + u.flags.len + 12);
+            baseArgv.append(clangPath);
+            baseArgv.append("-c");
+            baseArgv.append("-fPIC");
+            baseArgv.append("-w");
+            baseArgv.append(optFlag);
+            if explicitTarget {
+                baseArgv.append("-target");
+                baseArgv.append(tgt.triple);
+            }
+            ii : i64 = 0;
+            while ii < u.includes.len {
+                incFlag := concat("-I", dirName(u.includes.items[ii]));
+                ownedFlags.append(incFlag);
+                baseArgv.append(incFlag);
+                ii += 1;
+            }
+            di : i64 = 0;
+            while di < u.defines.len {
+                defFlag := concat("-D", u.defines.items[di]);
+                ownedFlags.append(defFlag);
+                baseArgv.append(defFlag);
+                di += 1;
+            }
+            appendFilteredFlags(*baseArgv, u.flags.items);
+
+            si : i64 = 0;
+            while si < u.sources.len {
+                src := u.sources.items[si];
+                if isCppSource(src) { out.hasCpp = true; }
+                tmpBase := nextTempPath("cobj", tmpSeq);
+                objPath := concat(tmpBase, ".o");
+                mem.free(context.allocator, tmpBase);
+
+                baseArgv.append(src);
+                baseArgv.append("-o");
+                baseArgv.append(objPath);
+                cap := runSubprocessCapture(clangPath, baseArgv.items, tmpSeq);
+                _ = baseArgv.pop();
+                _ = baseArgv.pop();
+                _ = baseArgv.pop();
+
+                okExit := false;
+                match cap.status {
+                    case .exited: |code| { okExit = code == 0; }
+                    else: {}
+                }
+                if !okExit {
+                    errDetail := extractClangError(cap.stderr);
+                    if cap.stdout.len > 0 { mem.free(context.allocator, cap.stdout); }
+                    if cap.stderr.len > 0 { mem.free(context.allocator, cap.stderr); }
+                    removeFile(objPath);
+                    mem.free(context.allocator, objPath);
+                    cleanupObjects(*out.objPaths);
+                    oi : i64 = 0;
+                    while oi < ownedFlags.len { mem.free(context.allocator, ownedFlags.items[oi]); oi += 1; }
+                    ownedFlags.deinit();
+                    baseArgv.deinit();
+                    msg := concat("clang compile error for '", concat(src, concat("': ", errDetail)));
+                    mem.free(context.allocator, errDetail);
+                    return .err(msg);
+                }
+                if cap.stdout.len > 0 { mem.free(context.allocator, cap.stdout); }
+                if cap.stderr.len > 0 { mem.free(context.allocator, cap.stderr); }
+                out.objPaths.append(objPath);
+                compiledSrcs.append(src);
+                si += 1;
+            }
+
+            oi : i64 = 0;
+            while oi < ownedFlags.len { mem.free(context.allocator, ownedFlags.items[oi]); oi += 1; }
+            ownedFlags.deinit();
+            baseArgv.deinit();
+            ui += 1;
+        }
+
+        // Reject duplicate strong definitions across compiled objects.
+        symOwner := ir_types.StrMap{};
+        defer symOwner.deinit();
+        oi : i64 = 0;
+        while oi < out.objPaths.len {
+            syms := List(string).withCapacity(16);
+            collectStrongDefs(out.objPaths.items[oi], *syms);
+            si : i64 = 0;
+            while si < syms.len {
+                sym := syms.items[si];
+                if prev := symOwner.get(sym) {
+                    if (prev as i64) != oi {
+                        prevSrc := compiledSrcs.items[prev as i64];
+                        curSrc := compiledSrcs.items[oi];
+                        msg := concat(
+                            "error: C symbol '",
+                            concat(
+                                sym,
+                                concat(
+                                    "' is defined by multiple '@import c' sources: '",
+                                    concat(
+                                        prevSrc,
+                                        concat("' and '", concat(curSrc, "' — all units share one link namespace")),
+                                    ),
+                                ),
+                            ),
+                        );
+                        k := si;
+                        while k < syms.len { mem.free(context.allocator, syms.items[k]); k += 1; }
+                        syms.deinit();
+                        cleanupObjects(*out.objPaths);
+                        return .err(msg);
+                    }
+                    mem.free(context.allocator, sym);
+                } else {
+                    symOwner.put(sym, oi as u32);
+                }
+                si += 1;
+            }
+            syms.deinit();
+            oi += 1;
+        }
+
+        return .ok(out);
+    }
+}
