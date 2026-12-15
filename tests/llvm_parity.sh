@@ -36,17 +36,17 @@ run_worker() {
     oec=$?
     set -e
 
-    if ! err="$("$sx" ir-bin "$ex" -o "$dir/mod.sxir" 2>&1)"; then
+    if ! err="$("$sx" ir-bin "$ex" -o "$dir/mod.sir" 2>&1)"; then
         printf 'FAIL %s :: ir-bin failed: %s\n' "$rel" "$(printf '%s' "$err" | head -n 3 | tr '\n' ' ')" > "$status_file"
         return 0
     fi
 
-    if ! err="$("$work/sx-llvm" "$dir/mod.sxir" -o "$dir/mod.ll" 2>&1)"; then
+    if ! err="$("$work/sx-llvm" "$dir/mod.sir" -o "$dir/mod.ll" 2>&1)"; then
         printf 'FAIL %s :: sx-llvm failed: %s\n' "$rel" "$(printf '%s' "$err" | head -n 3 | tr '\n' ' ')" > "$status_file"
         return 0
     fi
 
-    if ! err="$("$work/sx-llvm" "$dir/mod.sxir" -o "$dir/mod.det.ll" 2>&1)"; then
+    if ! err="$("$work/sx-llvm" "$dir/mod.sir" -o "$dir/mod.det.ll" 2>&1)"; then
         printf 'FAIL %s :: sx-llvm determinism run failed: %s\n' "$rel" "$(printf '%s' "$err" | head -n 3 | tr '\n' ' ')" > "$status_file"
         return 0
     fi
@@ -211,8 +211,8 @@ for spec in "x86_64-linux:x86_64-unknown-linux-gnu" "aarch64-linux:aarch64-unkno
         atomics/1702-atomics-cas.sx \
         protocols/0415-protocols-protocols.sx; do
         cid="$(printf '%s_%s' "$sx_tgt" "$rel" | tr '/.-' '___')"
-        "$SX_BIN" ir-bin --target "$sx_tgt" "examples/$rel" -o "$work/${cid}.sxir" >/dev/null
-        "$work/sx-llvm" --target "$ll_tgt" "$work/${cid}.sxir" -o "$work/${cid}.ll"
+        "$SX_BIN" ir-bin --target "$sx_tgt" "examples/$rel" -o "$work/${cid}.sir" >/dev/null
+        "$work/sx-llvm" --target "$ll_tgt" "$work/${cid}.sir" -o "$work/${cid}.ll"
         "$CLANG" -target "$ll_tgt" -O0 -c "$work/${cid}.ll" -o /dev/null
         "$CLANG" -target "$ll_tgt" -O2 -c "$work/${cid}.ll" -o /dev/null
         cross_ok=$((cross_ok + 1))
@@ -235,30 +235,30 @@ check_reject() {
     fi
 }
 
-: > "$work/neg_empty.sxir"
-check_reject "empty" "truncated SXIR header" "$work/neg_empty.sxir" -o "$work/neg.ll"
+: > "$work/neg_empty.sir"
+check_reject "empty" "truncated SIR header" "$work/neg_empty.sir" -o "$work/neg.ll"
 
-printf 'BAD!\x01\x00\x00\x00\x08\x00\x00\x00' > "$work/neg_badmagic.sxir"
-check_reject "bad-magic" "bad SXIR magic" "$work/neg_badmagic.sxir" -o "$work/neg.ll"
+printf 'BAD\x01\x00\x00\x00\x08\x00\x00\x00' > "$work/neg_badmagic.sir"
+check_reject "bad-magic" "bad SIR magic" "$work/neg_badmagic.sir" -o "$work/neg.ll"
 
-printf 'SXIR\x99\x00\x00\x00\x08\x00\x00\x00' > "$work/neg_badver.sxir"
-check_reject "bad-version" "unsupported SXIR format version" "$work/neg_badver.sxir" -o "$work/neg.ll"
+printf 'SIR\x99\x00\x00\x00\x08\x00\x00\x00' > "$work/neg_badver.sir"
+check_reject "bad-version" "unsupported SIR format version" "$work/neg_badver.sir" -o "$work/neg.ll"
 
-sample_sxir="$work/cases/basic_0010-basic-basic_sx/mod.sxir"
-head -c 20 "$sample_sxir" > "$work/neg_trunc20.sxir"
-check_reject "truncated-20" "truncated SXIR" "$work/neg_trunc20.sxir" -o "$work/neg.ll"
+sample_sir="$work/cases/basic_0010-basic-basic_sx/mod.sir"
+head -c 20 "$sample_sir" > "$work/neg_trunc20.sir"
+check_reject "truncated-20" "truncated SIR" "$work/neg_trunc20.sir" -o "$work/neg.ll"
 
-head -c 500 "$sample_sxir" > "$work/neg_trunc500.sxir"
-check_reject "truncated-500" "truncated SXIR" "$work/neg_trunc500.sxir" -o "$work/neg.ll"
+head -c 500 "$sample_sir" > "$work/neg_trunc500.sir"
+check_reject "truncated-500" "truncated SIR" "$work/neg_trunc500.sir" -o "$work/neg.ll"
 
-cp "$sample_sxir" "$work/neg_trailing.sxir"
-printf '\xff\xff\xff\xff' >> "$work/neg_trailing.sxir"
-check_reject "trailing-bytes" "trailing bytes after SXIR module" "$work/neg_trailing.sxir" -o "$work/neg.ll"
+cp "$sample_sir" "$work/neg_trailing.sir"
+printf '\xff\xff\xff\xff' >> "$work/neg_trailing.sir"
+check_reject "trailing-bytes" "trailing bytes after SIR module" "$work/neg_trailing.sir" -o "$work/neg.ll"
 
-check_reject "bad-target" "unsupported target triple" --target sparc64-unknown-solaris "$sample_sxir" -o "$work/neg.ll"
-check_reject "missing-output" "usage:" "$sample_sxir"
+check_reject "bad-target" "unsupported target triple" --target sparc64-unknown-solaris "$sample_sir" -o "$work/neg.ll"
+check_reject "missing-output" "usage:" "$sample_sir"
 
-"$SX_BIN" ir-bin --target x86_64-linux examples/vectors/a-wide-vector-crosses-a-call-into-a-cpu-enable-function.sx -o "$work/neg_cpuhas.sxir" >/dev/null
-check_reject "unsupported-op" "unsupported opcode: cpu_has" --target x86_64-unknown-linux-gnu "$work/neg_cpuhas.sxir" -o "$work/neg.ll"
+"$SX_BIN" ir-bin --target x86_64-linux examples/vectors/a-wide-vector-crosses-a-call-into-a-cpu-enable-function.sx -o "$work/neg_cpuhas.sir" >/dev/null
+check_reject "unsupported-op" "unsupported opcode: cpu_has" --target x86_64-unknown-linux-gnu "$work/neg_cpuhas.sir" -o "$work/neg.ll"
 
 echo "llvm_parity [negative rejection]: 9/9 checks OK"

@@ -63,8 +63,8 @@ with open("tests/selfhost_core_locked.txt") as f:
 def compile_one(base):
     src = f"examples/basic/{base}.sx"
     oracle_bin = os.path.join(oracle_dir, base)
-    ir1 = os.path.join(ir_dir, f"{base}.1.sxir")
-    ir2 = os.path.join(ir_dir, f"{base}.2.sxir")
+    ir1 = os.path.join(ir_dir, f"{base}.1.sir")
+    ir2 = os.path.join(ir_dir, f"{base}.2.sir")
     elf = os.path.join(elf_dir, f"{base}{sfx}")
 
     r = subprocess.run([sx_bin, "build", src, "-o", oracle_bin], capture_output=True, text=True)
@@ -78,7 +78,7 @@ def compile_one(base):
     if r2.returncode != 0:
         return (base, f"ir-bin run 2 failed: {r2.stderr.strip()}")
     if open(ir1, "rb").read() != open(ir2, "rb").read():
-        return (base, "SXIR output differed across runs")
+        return (base, "SIR output differed across runs")
 
     rb = subprocess.run([sx_boot, "build-native", "--arch", arch, src, "-o", elf], capture_output=True, text=True)
     if rb.returncode != 0:
@@ -105,7 +105,7 @@ if compile_errors:
         print(f"FAIL [{arch}] {base}: {msg}", file=sys.stderr)
     sys.exit(1)
 
-print(f"selfhost_core_parity: compiled {len(bases)}/{len(bases)} locked examples (deterministic SXIR + static ELF64)")
+print(f"selfhost_core_parity: compiled {len(bases)}/{len(bases)} locked examples (deterministic SIR + static ELF64)")
 
 runner_py = """
 import base64, io, json, os, subprocess, sys, tarfile, tempfile
@@ -256,10 +256,10 @@ main :: () -> i32 {
 EOF
 
 sx_build "$MULTI/main.sx" "$MULTI/oracle/multi_import"
-"$WORK/sx-boot" ir-bin --arch "$ARCH" "$MULTI/main.sx" -o "$MULTI/1.sxir"
-"$WORK/sx-boot" ir-bin --arch "$ARCH" "$MULTI/main.sx" -o "$MULTI/2.sxir"
-if ! cmp -s "$MULTI/1.sxir" "$MULTI/2.sxir"; then
-    echo "FAIL [multi_import determinism]: SXIR output differed across runs" >&2
+"$WORK/sx-boot" ir-bin --arch "$ARCH" "$MULTI/main.sx" -o "$MULTI/1.sir"
+"$WORK/sx-boot" ir-bin --arch "$ARCH" "$MULTI/main.sx" -o "$MULTI/2.sir"
+if ! cmp -s "$MULTI/1.sir" "$MULTI/2.sir"; then
+    echo "FAIL [multi_import determinism]: SIR output differed across runs" >&2
     exit 1
 fi
 "$WORK/sx-boot" build-native --arch "$ARCH" "$MULTI/main.sx" -o "$MULTI/elf/multi_import.$ARCH"
@@ -343,7 +343,7 @@ check_reject() {
     local label="$1" src="$2" needle="$3"
     local out="" rc=0
     set +e
-    out="$("$WORK/sx-boot" ir-bin --arch "$ARCH" "$src" -o "$NEG/$label.sxir" 2>&1)"
+    out="$("$WORK/sx-boot" ir-bin --arch "$ARCH" "$src" -o "$NEG/$label.sir" 2>&1)"
     rc=$?
     set -e
     if [ "$rc" -eq 0 ] || [[ "$out" != *"$needle"* ]]; then

@@ -246,7 +246,7 @@ if false_rej or false_acc or loc_diffs or msg_diffs:
 PY
 
 # 5. Verify --dump-ast determinism and CLI mode exit behavior.
-for f in compiler/boot_lint.sx compiler/backend/native/sxir.sx library/modules/std.sx; do
+for f in compiler/boot_lint.sx compiler/ir/sir.sx library/modules/std.sx; do
     "$work/sx-parse" --dump-ast "$f" > "$work/ast_a.txt"
     "$work/sx-parse" --dump-ast "$f" > "$work/ast_b.txt"
     if [ ! -s "$work/ast_a.txt" ] || ! cmp -s "$work/ast_a.txt" "$work/ast_b.txt"; then
@@ -257,7 +257,7 @@ for f in compiler/boot_lint.sx compiler/backend/native/sxir.sx library/modules/s
     echo "frontend_parity: --dump-ast deterministic OK ($f, $bytes bytes)"
 done
 
-"$work/sx-parse" --check compiler/boot_lint.sx compiler/backend/native/sxir.sx library/modules/std.sx
+"$work/sx-parse" --check compiler/boot_lint.sx compiler/ir/sir.sx library/modules/std.sx
 "$work/sx-parse" --dump-tokens compiler/boot_lint.sx > "$work/tokens.txt"
 if [ ! -s "$work/tokens.txt" ]; then
     echo "frontend_parity: FAIL --dump-tokens produced empty output" >&2

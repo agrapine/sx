@@ -325,9 +325,9 @@ pub fn runCommand(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]co
     } else if (std.mem.eql(u8, command, "ir")) {
         emitIR(allocator, io, path, target_config, stdlib_paths) catch std.process.exit(1);
     } else if (std.mem.eql(u8, command, "ir-dump")) {
-        dumpSxIR(allocator, io, path, target_config, stdlib_paths) catch std.process.exit(1);
+        dumpSir(allocator, io, path, target_config, stdlib_paths) catch std.process.exit(1);
     } else if (std.mem.eql(u8, command, "ir-bin")) {
-        dumpSxIRBin(allocator, io, path, target_config, stdlib_paths) catch std.process.exit(1);
+        dumpSirBin(allocator, io, path, target_config, stdlib_paths) catch std.process.exit(1);
     } else if (std.mem.eql(u8, command, "asm")) {
         emitAsm(allocator, io, path, target_config, stdlib_paths) catch std.process.exit(1);
     } else if (std.mem.eql(u8, command, "run")) {
@@ -742,7 +742,7 @@ fn compilePipeline(allocator: std.mem.Allocator, io: std.Io, input_path: []const
     return comp;
 }
 
-fn dumpSxIR(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, target_config: sx.target.TargetConfig, stdlib_paths: []const []const u8) !void {
+fn dumpSir(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, target_config: sx.target.TargetConfig, stdlib_paths: []const []const u8) !void {
     const source = try readSource(allocator, io, input_path);
     var comp = sx.core.Compilation.init(allocator, io, input_path, source, target_config, stdlib_paths);
     defer comp.deinit();
@@ -772,7 +772,7 @@ fn dumpSxIR(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, ta
     _ = std.c.write(1, result.items.ptr, result.items.len);
 }
 
-fn dumpSxIRBin(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, target_config: sx.target.TargetConfig, stdlib_paths: []const []const u8) !void {
+fn dumpSirBin(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, target_config: sx.target.TargetConfig, stdlib_paths: []const []const u8) !void {
     const source = try readSource(allocator, io, input_path);
     var comp = sx.core.Compilation.init(allocator, io, input_path, source, target_config, stdlib_paths);
     defer comp.deinit();

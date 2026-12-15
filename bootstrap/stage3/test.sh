@@ -52,7 +52,7 @@ set -e
 echo "$?" >"$TMP/ref_parse_ast.rc"
 (cd "$ROOT" && "$TMP/ref_sx_parse" --dump-tokens compiler/boot_lint.sx) >"$TMP/ref_parse_toks.out"
 echo "$?" >"$TMP/ref_parse_toks.rc"
-mkdir -p "$TMP/sxir"
+mkdir -p "$TMP/sir"
 
 # Collect production sx oracle outputs for all Stage 3 SX-Boot tests.
 TESTS=()
@@ -250,7 +250,7 @@ case "$info" in
     *) echo "FAIL: $ARCH/sx-native_sx3 is not statically linked: $info" >&2; exit 1 ;;
 esac
 
-(cd "$WORK" && "$WORK/sx-native_sx3" --arch "$ARCH" "sxir/boot_lint.${ARCH}.sxir" -o "$WORK/out/boot_lint_native.elf")
+(cd "$WORK" && "$WORK/sx-native_sx3" --arch "$ARCH" "sir/boot_lint.${ARCH}.sir" -o "$WORK/out/boot_lint_native.elf")
 chmod +x "$WORK/out/boot_lint_native.elf"
 info="$(file -b "$WORK/out/boot_lint_native.elf")"
 case "$info" in
@@ -274,19 +274,19 @@ verify_arch() {
     local triple="aarch64-linux-musl"
     if [ "$arch" = "x86_64" ]; then triple="x86_64-linux-musl"; fi
 
-    "$SX_BIN" ir-bin --target "$triple" "$ROOT/compiler/boot_lint.sx" -o "$TMP/sxir/boot_lint.${arch}.sxir"
-    "$TMP/ref_sx_native" --arch "$arch" "$TMP/sxir/boot_lint.${arch}.sxir" -o "$TMP/ref_native_${arch}.elf"
+    "$SX_BIN" ir-bin --target "$triple" "$ROOT/compiler/boot_lint.sx" -o "$TMP/sir/boot_lint.${arch}.sir"
+    "$TMP/ref_sx_native" --arch "$arch" "$TMP/sir/boot_lint.${arch}.sir" -o "$TMP/ref_native_${arch}.elf"
 
     local script
     script="$(run_arch_script)"
 
     mkdir -p "$TMP/res_$arch"
     if [ "$mode" = "local" ]; then
-        COPYFILE_DISABLE=1 tar -cf - -C "$ROOT" bootstrap compiler -C "$TMP" sxir \
+        COPYFILE_DISABLE=1 tar -cf - -C "$ROOT" bootstrap compiler -C "$TMP" sir \
             | bash -c "$script" _ "$arch" \
             > "$TMP/res_${arch}.stream"
     else
-        if ! COPYFILE_DISABLE=1 tar -cf - -C "$ROOT" bootstrap compiler -C "$TMP" sxir \
+        if ! COPYFILE_DISABLE=1 tar -cf - -C "$ROOT" bootstrap compiler -C "$TMP" sir \
             | limactl shell "$vm" bash -c "$script" _ "$arch" \
             > "$TMP/res_${arch}.stream" 2>"$TMP/res_${arch}.err"; then
             cat "$TMP/res_${arch}.err" >&2

@@ -89,10 +89,10 @@ fi
 echo "selfhost_cli_parity: --version / -V OK ($ver_long)"
 
 # 3. Verify canonical IR printer byte parity against production `sx ir-dump`
-#    on production SXIR modules and clean `sx-boot ir-dump` across all 82 locked examples.
-cat > "$WORK/sxir_print_check.sx" << 'EOF'
+#    on production SIR modules and clean `sx-boot ir-dump` across all 82 locked examples.
+cat > "$WORK/sir_print_check.sx" << 'EOF'
 @import "modules/std.sx";
-@import "compiler/backend/native/sxir.sx";
+@import "compiler/ir/sir.sx";
 @import "compiler/ir/print.sx";
 
 main :: () {
@@ -101,7 +101,7 @@ main :: () {
     if args.len < 2 { process.exit(2); }
     data := fs.readFile(args[1]) catch process.exit(2);
     defer mem.free(context.allocator, data);
-    mod := match sxir.decodeChecked(data) {
+    mod := match sir.decodeChecked(data) {
         case .ok: |m| m;
         case .err: |_| process.exit(1);
     };
@@ -115,9 +115,9 @@ main :: () {
     }
 }
 EOF
-sx_build "$WORK/sxir_print_check.sx" "$WORK/sxir_print_check"
+sx_build "$WORK/sir_print_check.sx" "$WORK/sir_print_check"
 
-python3 - "$SX_BIN" "$WORK/sx-boot" "$WORK/sxir_print_check" "$WORK" << 'PY'
+python3 - "$SX_BIN" "$WORK/sx-boot" "$WORK/sir_print_check" "$WORK" << 'PY'
 import os, re, subprocess, sys
 
 sx_bin, sx_boot, dumper, work = sys.argv[1:5]
@@ -154,13 +154,13 @@ def split_items(text):
         funcs.append(cur)
     return globals_lines, funcs
 
-def check_ir_print(label, src, sxir_path):
+def check_ir_print(label, src, sir_path):
     r_dump = subprocess.run([sx_bin, "ir-dump", src], capture_output=True)
-    r_bin = subprocess.run([sx_bin, "ir-bin", src, "-o", sxir_path], capture_output=True)
+    r_bin = subprocess.run([sx_bin, "ir-bin", src, "-o", sir_path], capture_output=True)
     if r_dump.returncode != 0 or r_bin.returncode != 0:
         print(f"FAIL [oracle ir] {label}: rc={r_dump.returncode}/{r_bin.returncode}", file=sys.stderr)
         sys.exit(1)
-    r_print = subprocess.run([dumper, sxir_path], capture_output=True)
+    r_print = subprocess.run([dumper, sir_path], capture_output=True)
     if r_print.returncode != 0:
         print(f"FAIL [ir_print] {label}: rc={r_print.returncode}", file=sys.stderr)
         sys.exit(1)
@@ -196,12 +196,12 @@ exact_printer = 0
 total_body_funcs = 0
 for base in bases:
     src = f"examples/basic/{base}.sx"
-    sxir_path = os.path.join(work, base + ".sxir")
-    total_body_funcs += check_ir_print(base, src, sxir_path)
+    sir_path = os.path.join(work, base + ".sir")
+    total_body_funcs += check_ir_print(base, src, sir_path)
     exact_printer += 1
 
 float_src = os.path.join(work, "float_const_parity.sx")
-float_sxir = os.path.join(work, "float_const_parity.sxir")
+float_sir = os.path.join(work, "float_const_parity.sir")
 with open(float_src, "w") as f:
     f.write(
         "sink :: (x: f64) -> f64 => x;\n"
@@ -217,7 +217,7 @@ with open(float_src, "w") as f:
         "    return 0;\n"
         "}\n"
     )
-check_ir_print("float_const_parity", float_src, float_sxir)
+check_ir_print("float_const_parity", float_src, float_sir)
 
 # Run sx-boot ir-dump on all 82 locked examples through sx-boot --batch.
 proc = subprocess.Popen([sx_boot, "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
