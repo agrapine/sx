@@ -154,29 +154,26 @@ def split_items(text):
         funcs.append(cur)
     return globals_lines, funcs
 
-exact_printer = 0
-total_body_funcs = 0
-for base in bases:
-    src = f"examples/basic/{base}.sx"
-    sxir_path = os.path.join(work, base + ".sxir")
+def check_ir_print(label, src, sxir_path):
     r_dump = subprocess.run([sx_bin, "ir-dump", src], capture_output=True)
     r_bin = subprocess.run([sx_bin, "ir-bin", src, "-o", sxir_path], capture_output=True)
     if r_dump.returncode != 0 or r_bin.returncode != 0:
-        print(f"FAIL [oracle ir] {base}: rc={r_dump.returncode}/{r_bin.returncode}", file=sys.stderr)
+        print(f"FAIL [oracle ir] {label}: rc={r_dump.returncode}/{r_bin.returncode}", file=sys.stderr)
         sys.exit(1)
     r_print = subprocess.run([dumper, sxir_path], capture_output=True)
     if r_print.returncode != 0:
-        print(f"FAIL [ir_print] {base}: rc={r_print.returncode}", file=sys.stderr)
+        print(f"FAIL [ir_print] {label}: rc={r_print.returncode}", file=sys.stderr)
         sys.exit(1)
     g1, f1 = split_items(r_dump.stdout.decode(errors="replace"))
     g2, f2 = split_items(r_print.stdout.decode(errors="replace"))
     if len(g1) != len(g2) or len(f1) != len(f2):
-        print(f"FAIL [ir_print count] {base}: globals {len(g1)}/{len(g2)} funcs {len(f1)}/{len(f2)}", file=sys.stderr)
+        print(f"FAIL [ir_print count] {label}: globals {len(g1)}/{len(g2)} funcs {len(f1)}/{len(f2)}", file=sys.stderr)
         sys.exit(1)
     for gi, (a, b) in enumerate(zip(g1, g2)):
         if a != b and " = @run @" not in a:
-            print(f"FAIL [ir_print global] {base}[{gi}]: {a!r} != {b!r}", file=sys.stderr)
+            print(f"FAIL [ir_print global] {label}[{gi}]: {a!r} != {b!r}", file=sys.stderr)
             sys.exit(1)
+    body_funcs = 0
     for fi, (a, b) in enumerate(zip(f1, f2)):
         h1 = re.sub(r"^(extern )?comptime func ", r"\1func ", a[0])
         h2 = b[0]
@@ -186,14 +183,41 @@ for base in bases:
                 want_sig = want_sig[len("extern "):]
             got_sig = h2[len("extern "):-1]
             if want_sig != got_sig:
-                print(f"FAIL [ir_print decl] {base}[{fi}]: {want_sig!r} != {got_sig!r}", file=sys.stderr)
+                print(f"FAIL [ir_print decl] {label}[{fi}]: {want_sig!r} != {got_sig!r}", file=sys.stderr)
                 sys.exit(1)
         else:
-            total_body_funcs += 1
+            body_funcs += 1
             if [h1] + a[1:] != b:
-                print(f"FAIL [ir_print body] {base}[{fi}] differs", file=sys.stderr)
+                print(f"FAIL [ir_print body] {label}[{fi}] differs", file=sys.stderr)
                 sys.exit(1)
+    return body_funcs
+
+exact_printer = 0
+total_body_funcs = 0
+for base in bases:
+    src = f"examples/basic/{base}.sx"
+    sxir_path = os.path.join(work, base + ".sxir")
+    total_body_funcs += check_ir_print(base, src, sxir_path)
     exact_printer += 1
+
+float_src = os.path.join(work, "float_const_parity.sx")
+float_sxir = os.path.join(work, "float_const_parity.sxir")
+with open(float_src, "w") as f:
+    f.write(
+        "sink :: (x: f64) -> f64 => x;\n"
+        "main :: () -> i32 {\n"
+        "    _ = sink(1e23);\n"
+        "    _ = sink(123456789.1234565);\n"
+        "    _ = sink(1e300);\n"
+        "    _ = sink(5e-7);\n"
+        "    _ = sink(9.9999995);\n"
+        "    _ = sink(-0.0);\n"
+        "    _ = sink(f64.inf);\n"
+        "    _ = sink(f64.nan);\n"
+        "    return 0;\n"
+        "}\n"
+    )
+check_ir_print("float_const_parity", float_src, float_sxir)
 
 # Run sx-boot ir-dump on all 82 locked examples through sx-boot --batch.
 proc = subprocess.Popen([sx_boot, "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
