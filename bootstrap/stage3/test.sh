@@ -150,7 +150,9 @@ for bad in \
     'main :: () -> i64 { x := @run { 1 }; return x; }' \
     'main :: () -> i64 { x := @typeInfo(i64); return 0; }' \
     'A :: struct { b: B; } B :: struct { a: A; } main :: () -> i64 { return 0; }' \
-    'main :: () -> i64 { break; return 0; }'
+    'main :: () -> i64 { break; return 0; }' \
+    'main :: () { a : [2]i64 = .[1, 2]; for x, i in a { } }' \
+    'main :: () -> i64 { t := .{ 10, 20 }; return t.0; }'
 do
     set +e
     printf '%s\n' "$bad" | "$WORK/sx3" > "$WORK/bad.elf" 2>/dev/null
