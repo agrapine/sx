@@ -68,8 +68,8 @@ run_arch() {
     local count=0
     while IFS= read -r base; do
         [ -z "$base" ] && continue
-        "$SX_BIN" ir-bin --target "$triple" "examples/basic/$base.sx" -o "$stage/$base.sxir"
-        "$work/sx-native" --arch "$arch" "$stage/$base.sxir" -o "$stage/$base.$arch"
+        "$SX_BIN" ir-bin --target "$triple" "examples/basic/$base.sx" -o "$stage/$base.sir"
+        "$work/sx-native" --arch "$arch" "$stage/$base.sir" -o "$stage/$base.$arch"
         count=$((count + 1))
     done < tests/native_parity_locked.txt
 
@@ -144,17 +144,17 @@ run_selfhost_checks() {
     local stage="$work/selfhost_$arch"
     mkdir -p "$stage"
 
-    "$SX_BIN" ir-bin --target "$triple" compiler/boot_lint.sx -o "$stage/boot_lint.sxir"
-    "$SX_BIN" ir-bin --target "$triple" compiler/frontend/main.sx -o "$stage/sx_parse.sxir"
-    "$SX_BIN" ir-bin --target "$triple" compiler/backend/native/main.sx -o "$stage/sx_native.sxir"
-    "$SX_BIN" ir-bin --target "$triple" compiler/backend/llvm/main.sx -o "$stage/sx_llvm.sxir"
+    "$SX_BIN" ir-bin --target "$triple" compiler/boot_lint.sx -o "$stage/boot_lint.sir"
+    "$SX_BIN" ir-bin --target "$triple" compiler/frontend/main.sx -o "$stage/sx_parse.sir"
+    "$SX_BIN" ir-bin --target "$triple" compiler/backend/native/main.sx -o "$stage/sx_native.sir"
+    "$SX_BIN" ir-bin --target "$triple" compiler/backend/llvm/main.sx -o "$stage/sx_llvm.sir"
 
-    "$work/sx-native" --arch "$arch" "$stage/boot_lint.sxir" -o "$stage/boot_lint.$arch"
-    "$work/sx-native" --arch "$arch" "$stage/sx_parse.sxir" -o "$stage/sx_parse.$arch"
-    "$work/sx-native" --arch "$arch" "$stage/sx_native.sxir" -o "$stage/sx_native_gen1.$arch"
-    "$work/sx-native" --arch "$arch" "$stage/sx_llvm.sxir" -o "$stage/sx_llvm.$arch"
+    "$work/sx-native" --arch "$arch" "$stage/boot_lint.sir" -o "$stage/boot_lint.$arch"
+    "$work/sx-native" --arch "$arch" "$stage/sx_parse.sir" -o "$stage/sx_parse.$arch"
+    "$work/sx-native" --arch "$arch" "$stage/sx_native.sir" -o "$stage/sx_native_gen1.$arch"
+    "$work/sx-native" --arch "$arch" "$stage/sx_llvm.sir" -o "$stage/sx_llvm.$arch"
 
-    "$work/sx-llvm" --target "$triple" "$stage/boot_lint.sxir" -o "$stage/ref_boot_lint.ll"
+    "$work/sx-llvm" --target "$triple" "$stage/boot_lint.sir" -o "$stage/ref_boot_lint.ll"
 
     python3 - "$arch" "$triple" "$stage" "$work" "$vm" <<'PY'
 import io, os, platform, subprocess, sys, tarfile
@@ -166,8 +166,8 @@ entries = [
     (os.path.join(stage, f"sx_parse.{arch}"), f"sx_parse.{arch}"),
     (os.path.join(stage, f"sx_native_gen1.{arch}"), f"sx_native_gen1.{arch}"),
     (os.path.join(stage, f"sx_llvm.{arch}"), f"sx_llvm.{arch}"),
-    (os.path.join(stage, "sx_native.sxir"), "sx_native.sxir"),
-    (os.path.join(stage, "boot_lint.sxir"), "boot_lint.sxir"),
+    (os.path.join(stage, "sx_native.sir"), "sx_native.sir"),
+    (os.path.join(stage, "boot_lint.sir"), "boot_lint.sir"),
     (os.path.join(stage, "ref_boot_lint.ll"), "ref_boot_lint.ll"),
     ("compiler/boot_lint.sx", "boot_lint.sx"),
     (os.path.join(work, "bad_boot.sx"), "bad_boot.sx"),
@@ -223,9 +223,9 @@ with tempfile.TemporaryDirectory() as td:
     if r.returncode != 0 or r.stdout != ref_ast:
         raise AssertionError(f"sx-parse AST mismatch: rc={r.returncode} len={len(r.stdout)} exp={len(ref_ast)}")
 
-    # 3. sx-native self-host fixed point (gen1 compiles sx_native.sxir -> gen2, cmp gen1 gen2)
+    # 3. sx-native self-host fixed point (gen1 compiles sx_native.sir -> gen2, cmp gen1 gen2)
     sn2 = os.path.join(td, f"sx_native_gen2.{arch}")
-    r = subprocess.run([sn1, "--arch", arch, "sx_native.sxir", "-o", sn2], cwd=td, capture_output=True, timeout=180)
+    r = subprocess.run([sn1, "--arch", arch, "sx_native.sir", "-o", sn2], cwd=td, capture_output=True, timeout=180)
     if r.returncode != 0:
         raise AssertionError(f"sx-native gen1->gen2 failed: rc={r.returncode} out={r.stdout!r} err={r.stderr!r}")
     if (os.stat(sn2).st_mode & stat.S_IXUSR) == 0:
@@ -236,9 +236,9 @@ with tempfile.TemporaryDirectory() as td:
     if b1 != b2:
         raise AssertionError(f"sx-native fixed-point mismatch: gen1={len(b1)}B gen2={len(b2)}B")
 
-    # 4. sx-llvm on boot_lint.sxir
+    # 4. sx-llvm on boot_lint.sir
     got_ll = os.path.join(td, "got_boot_lint.ll")
-    r = subprocess.run([sl, "--target", triple, "boot_lint.sxir", "-o", got_ll], cwd=td, capture_output=True, timeout=180)
+    r = subprocess.run([sl, "--target", triple, "boot_lint.sir", "-o", got_ll], cwd=td, capture_output=True, timeout=180)
     if r.returncode != 0:
         raise AssertionError(f"sx-llvm failed: rc={r.returncode} out={r.stdout!r} err={r.stderr!r}")
     ref_ll = open(os.path.join(td, "ref_boot_lint.ll"), "rb").read()
@@ -278,13 +278,13 @@ PY
 
 check_reject() {
     local arch="$1" triple="$2" label="$3" src="$4" needle="$5"
-    local sxir="$work/reject_${arch}_${label}.sxir"
+    local sir="$work/reject_${arch}_${label}.sir"
     local out_bin="$work/reject_${arch}_${label}.elf"
-    "$SX_BIN" ir-bin --target "$triple" "$src" -o "$sxir"
+    "$SX_BIN" ir-bin --target "$triple" "$src" -o "$sir"
     local out=""
     local rc=0
     set +e
-    out="$("$work/sx-native" --arch "$arch" "$sxir" -o "$out_bin" 2>&1)"
+    out="$("$work/sx-native" --arch "$arch" "$sir" -o "$out_bin" 2>&1)"
     rc=$?
     set -e
     if [ "$rc" -eq 0 ] || [[ "$out" != *"$needle"* ]]; then

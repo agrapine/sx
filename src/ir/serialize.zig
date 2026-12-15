@@ -17,7 +17,7 @@ const Op = inst.Op;
 const ConstantValue = inst.ConstantValue;
 const Module = module_mod.Module;
 
-pub const magic = "SXIR";
+pub const magic = "SIR";
 pub const format_version: u32 = 1;
 
 pub const TypeKind = enum(u8) {
@@ -1274,7 +1274,7 @@ const ConstLowerer = struct {
     }
 };
 
-/// Encodes `mod` into a deterministic SXIR v1 byte stream. Only runtime-reachable
+/// Encodes `mod` into a deterministic SIR v1 byte stream. Only runtime-reachable
 /// function bodies are serialized; unreachable functions keep their header slots so
 /// FuncId indices stay dense and unchanged.
 pub fn encodeModule(alloc: Allocator, mod: *Module, src_ctx: comptime_escape.SourceContext) ![]u8 {
