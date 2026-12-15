@@ -4418,8 +4418,7 @@ pub const Lowering = struct {
     }
 
     /// The payload VALUE of a guard-narrowed container local.
-    pub fn lowerNarrowedContainer(self: *Lowering, node: *const ast.Node, child: TypeId) Ref {
-        _ = child;
+    pub fn lowerNarrowedContainer(self: *Lowering, node: *const ast.Node) Ref {
         const opt = self.lowerExpr(node);
         return self.unwrapNarrowedRef(opt, self.inferExprType(node)).ref;
     }
@@ -4450,7 +4449,7 @@ pub const Lowering = struct {
     /// value itself.
     pub fn indexBase(self: *Lowering, node: *const ast.Node, obj_ty: TypeId, narrowed_child: ?TypeId) Ref {
         if (!obj_ty.isBuiltin() and self.module.types.get(obj_ty) == .array) return self.containerStorage(node, narrowed_child);
-        if (narrowed_child) |child| return self.derefPtrToSliceIndexBase(self.lowerNarrowedContainer(node, child), obj_ty);
+        if (narrowed_child != null) return self.derefPtrToSliceIndexBase(self.lowerNarrowedContainer(node), obj_ty);
         return self.derefPtrToSliceIndexBase(self.lowerExpr(node), obj_ty);
     }
 

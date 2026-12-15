@@ -1568,7 +1568,7 @@ pub fn lowerFor(self: *Lowering, fe: *const ast.ForExpr) Ref {
             const raw_ty = self.inferExprType(it.expr);
             const peeled_ty = self.narrowedType(it.expr, raw_ty);
             const narrowed_child: ?TypeId = if (peeled_ty != raw_ty) peeled_ty else null;
-            var data = if (narrowed_child) |child| self.lowerNarrowedContainer(it.expr, child) else self.lowerExpr(it.expr);
+            var data = if (narrowed_child != null) self.lowerNarrowedContainer(it.expr) else self.lowerExpr(it.expr);
             const typeless = self.isTypelessRecovery(data);
             var data_ty = narrowed_child orelse self.inferExprType(it.expr);
 

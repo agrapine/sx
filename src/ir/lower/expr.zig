@@ -3410,7 +3410,7 @@ pub fn lowerIndexExpr(self: *Lowering, ie: *const ast.IndexExpr) Ref {
     // A guard-narrowed container local indexes its PAYLOAD: the guard proved
     // presence, so `o[i]` is the element, not an optional chain.
     if (self.narrowedContainerChild(ie.object)) |child| {
-        const payload = self.lowerNarrowedContainer(ie.object, child);
+        const payload = self.lowerNarrowedContainer(ie.object);
         const idx = self.lowerIndexOperand(ie.index);
         return self.indexLoweredValue(payload, child, idx, ie.object.span);
     }
@@ -3531,8 +3531,8 @@ pub fn lowerSliceExpr(self: *Lowering, se: *const ast.SliceExpr) Ref {
     // A guard-narrowed container local slices its PAYLOAD; the view is over
     // the payload's storage.
     const narrowed_child = self.narrowedContainerChild(se.object);
-    const obj = if (narrowed_child) |child|
-        self.lowerNarrowedContainer(se.object, child)
+    const obj = if (narrowed_child != null)
+        self.lowerNarrowedContainer(se.object)
     else
         self.lowerExpr(se.object);
     const obj_ty = narrowed_child orelse self.inferExprType(se.object);
