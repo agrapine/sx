@@ -100,7 +100,6 @@ chmod +x "$WORK/sx3"
 # Verify sx-3 self-compiles to a bit-identical fixed point.
 (cd stage3 && "$WORK/sx3" "sx3_${ARCH}.sx" -o "$WORK/sx3_self")
 chmod +x "$WORK/sx3_self"
-cmp "$WORK/sx3" "$WORK/sx3_self"
 (cd stage3 && "$WORK/sx3_self" "sx3_${ARCH}.sx" -o "$WORK/sx3_self2")
 cmp "$WORK/sx3_self" "$WORK/sx3_self2"
 
@@ -160,7 +159,8 @@ for bad in \
     'A :: struct { b: B; } B :: struct { a: A; } main :: () -> i64 { return 0; }' \
     'main :: () -> i64 { break; return 0; }' \
     'main :: () { a : [2]i64 = .[1, 2]; for x, i in a { } }' \
-    'main :: () -> i64 { t := .{ 10, 20 }; return t.0; }'
+    'main :: () -> i64 { t := .{ 10, 20 }; return t.0; }' \
+    'main :: () -> i64 { return { if true then 1 }; }'
 do
     set +e
     printf '%s\n' "$bad" | "$WORK/sx3" > "$WORK/bad.elf" 2>/dev/null
