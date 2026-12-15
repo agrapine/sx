@@ -12,6 +12,7 @@
 @import "compiler/sema/site.sx";
 @import "compiler/sema/interface.sx";
 @import "compiler/sema/closure.sx";
+@import "compiler/sema/decl.sx";
 @import "compiler/sema/expr.sx";
 
 sema_coerce :: scope {
@@ -400,6 +401,9 @@ sema_coerce :: scope {
         }
 
         if tk == .any_ty {
+            if fk == .struct_ty and tt.types.items[val.ty as i64].isInterface {
+                return emitInterfaceToAny(ctx, val);
+            }
             ptr : u32 = 0;
             if a := val.addrRef {
                 ptr = a;
@@ -734,6 +738,392 @@ sema_coerce :: scope {
         return null;
     }
 
+    private isAnyViewDst :: (tt: *ir_types.TypeTable, dstTy: u32) -> bool {
+        if tt.kindOf(dstTy) != .struct_ty { return false; }
+        tr := tt.types.items[dstTy as i64];
+        if tr.isInterface or tr.fields.len != 2 { return false; }
+        if !slice.equal(tt.getString(tr.name), "@Any") { return false; }
+        if !slice.equal(tt.getString(tr.fields.items[0].name), "data") { return false; }
+        if tt.kindOf(tr.fields.items[0].ty) != .pointer { return false; }
+        if !slice.equal(tt.getString(tr.fields.items[1].name), "typeId") { return false; }
+        return tr.fields.items[1].ty == ir_types.TYPE_TYPE_VALUE;
+    }
+
+    private isInterfaceViewDst :: (tt: *ir_types.TypeTable, dstTy: u32) -> bool {
+        if tt.kindOf(dstTy) != .struct_ty { return false; }
+        tr := tt.types.items[dstTy as i64];
+        if tr.isInterface or tr.fields.len != 2 { return false; }
+        if !slice.equal(tt.getString(tr.name), "@Interface") { return false; }
+        if !slice.equal(tt.getString(tr.fields.items[0].name), "ctx") { return false; }
+        if tt.kindOf(tr.fields.items[0].ty) != .pointer { return false; }
+        if !slice.equal(tt.getString(tr.fields.items[1].name), "typeId") { return false; }
+        return tr.fields.items[1].ty == ir_types.TYPE_TYPE_VALUE;
+    }
+
+    private isConstraintType :: (ctx: *sema_ctx.SemaCtx, tid: u32) -> bool {
+        pi := ctx.interfaceInfoFor(tid) ?? return false;
+        tree := ctx.treeOf(pi.modId);
+        match tree.nodes.items[pi.nodeId as i64].data {
+            case .interface_decl: |idx| return tree.interfaceDecls.items[idx as i64].kind == .constraint_kind;
+            else: return false;
+        }
+    }
+
+    private emitInterfaceToAny :: (ctx: *sema_ctx.SemaCtx, val: sema_ctx.ExprVal) -> sema_ctx.ExprVal {
+        pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
+        ctxPtr := ctx.builder.structGet(pVoid, val.ref, 0, val.ty);
+        tidRef := ctx.builder.structGet(ir_types.TYPE_TYPE_VALUE, val.ref, 1, val.ty);
+        av := ctx.builder.emitInst(sir.InstRec{ op = .make_any, ty = ir_types.TYPE_ANY, a = tidRef, b = ctxPtr });
+        return sema_ctx.ExprVal{ ref = av, ty = ir_types.TYPE_ANY };
+    }
+
+    private lastDotSeg :: (s: string) -> string {
+        last : i64 = 0;
+        i : i64 = 0;
+        while i < s.len {
+            if s[i] == '.' { last = i + 1; }
+            i += 1;
+        }
+        return s[last..s.len];
+    }
+
+    private astNodeHasGeneric :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
+        match tree.nodes.items[nid as i64].data {
+            case .type_expr: |idx| return tree.typeExprs.items[idx as i64].is_generic;
+            case .pointer_type_expr: |inner| return astNodeHasGeneric(tree, inner);
+            case .many_pointer_type_expr: |idx| return astNodeHasGeneric(tree, tree.manyPointerTypeExprs.items[idx as i64].element_type);
+            case .slice_type_expr: |idx| return astNodeHasGeneric(tree, tree.sliceTypeExprs.items[idx as i64].element_type);
+            case .optional_type_expr: |inner| return astNodeHasGeneric(tree, inner);
+            case .array_type_expr: |idx| return astNodeHasGeneric(tree, tree.arrayTypeExprs.items[idx as i64].element_type);
+            case .parameterized_type_expr: |idx| {
+                pt := tree.paramTypeExprs.items[idx as i64];
+                i : u32 = 0;
+                while i < pt.args.len {
+                    if astNodeHasGeneric(tree, tree.nodeIds.items[(pt.args.start + i) as i64]) { return true; }
+                    i += 1;
+                }
+                return false;
+            }
+            else: return false;
+        }
+    }
+
+    private ensureConformanceTable :: (ctx: *sema_ctx.SemaCtx, ifaceTy: u32) -> ?u32 {
+        key := sema_ctx.SemaCtx.u32Key(ifaceTy);
+        if existing := ctx.conformanceGlobals.get(key) {
+            return existing;
+        }
+        pi := ctx.interfaceInfoFor(ifaceTy) ?? return null;
+        tName := concat("__conformance_", key);
+
+        tt := *ctx.irMod.types;
+        emptyArgs : [0]u32 = .[];
+        emptySub := sema_ctx.TypeSubst{};
+        tids := List(u32){};
+        defer tids.deinit();
+        vtGids := List(u32){};
+        defer vtGids.deinit();
+        modIds := List(u32){};
+        defer modIds.deinit();
+        maxTid : u32 = 0;
+
+        ii : i64 = 0;
+        while ii < ctx.syms.impls.len {
+            entry := ctx.syms.impls.items[ii];
+            if slice.equal(lastDotSeg(entry.headName), pi.name) {
+                ifaceMatch := false;
+                if pd := sema_types.resolveDeclName(ctx, entry.scopeId, entry.headName, false) {
+                    if pTid := sema_types.resolveDeclAsType(ctx, pd, emptyArgs[0..0], *emptySub) {
+                        ifaceMatch = sema_types.sameType(tt, pTid, ifaceTy);
+                    }
+                }
+                if ctx.hasErr() { return null; }
+                if ifaceMatch {
+                    impTree := ctx.treeOf(entry.modId);
+                    targetTyOpt : ?u32 = null;
+                    skipGeneric := false;
+                    match impTree.nodes.items[entry.nodeId as i64].data {
+                        case .impl_block: |ibIdx| {
+                            ib := impTree.implBlocks.items[ibIdx as i64];
+                            if ib.target_type_params.len > 0 or ib.head_type_args.len > 0 {
+                                skipGeneric = true;
+                            } else if te := ib.target_type_expr {
+                                if astNodeHasGeneric(impTree, te) {
+                                    skipGeneric = true;
+                                } else {
+                                    targetTyOpt = sema_types.resolveConcreteType(ctx, entry.modId, entry.scopeId, te, *emptySub);
+                                }
+                            }
+                        }
+                        else: { skipGeneric = true; }
+                    }
+                    if ctx.hasErr() { return null; }
+                    if !skipGeneric {
+                        if targetTyOpt == null {
+                            if bt := sema_types.lookupBuiltinType(entry.targetType) {
+                                targetTyOpt = bt;
+                            } else if td := sema_types.resolveDeclName(ctx, entry.scopeId, entry.targetType, false) {
+                                targetTyOpt = sema_types.resolveDeclAsType(ctx, td, emptyArgs[0..0], *emptySub);
+                            }
+                            if ctx.hasErr() { return null; }
+                        }
+                        if concreteTy := targetTyOpt {
+                            if vtGid := sema_iface.ensureVtableGlobal(ctx, ifaceTy, concreteTy) {
+                                tids.append(concreteTy);
+                                vtGids.append(vtGid);
+                                modIds.append(entry.modId);
+                                if concreteTy > maxTid { maxTid = concreteTy; }
+                            }
+                            if ctx.hasErr() { return null; }
+                        }
+                    }
+                }
+            }
+            ii += 1;
+        }
+
+        n : u32 = if tids.len > 0 then maxTid + 1 else 1;
+        agg := sir.ConstVal{ tag = .aggregate };
+        ei : u32 = 0;
+        while ei < n {
+            agg.elems.append(sir.ConstVal{ tag = .null_val });
+            ei += 1;
+        }
+        ki : i64 = 0;
+        while ki < tids.len {
+            tid := tids.items[ki];
+            ambiguous := false;
+            kj : i64 = 0;
+            while kj < tids.len {
+                if tids.items[kj] == tid and modIds.items[kj] != modIds.items[ki] {
+                    ambiguous = true;
+                    break;
+                }
+                kj += 1;
+            }
+            if !ambiguous {
+                agg.elems.items[tid as i64] = sir.ConstVal{ tag = .global_ref, idVal = vtGids.items[ki] };
+            }
+            ki += 1;
+        }
+        pVoid := tt.pointerTo(ir_types.TYPE_VOID);
+        arrTy := tt.arrayOf(pVoid, n, null);
+        gid := ctx.irMod.addGlobal(sir.GlobalRec{
+            name = tt.internString(tName),
+            ty = arrTy,
+            isConst = true,
+            initVal = agg,
+        });
+        ctx.conformanceGlobals.put(key, gid);
+        return gid;
+    }
+
+    private CheckedBranch :: struct {
+        isAssert: bool;
+        dstTy: u32;
+        missBlk: u32;
+    }
+
+    private isStdModulePath :: (ctx: *sema_ctx.SemaCtx, modId: u32, rel: string) -> bool {
+        p := ctx.graph.modules.items[modId as i64].path;
+        si : i64 = 0;
+        while si < ctx.graph.stdlibPaths.len {
+            root := ctx.graph.stdlibPaths.items[si];
+            if slice.equal(root, ".") {
+                if slice.equal(p, rel) { return true; }
+                si += 1;
+                continue;
+            }
+            end := root.len;
+            while end > 0 and root[end - 1] == '/' { end -= 1; }
+            if end > 0 and p.len == end + 1 + rel.len and slice.equal(p[0..end], root[0..end]) and p[end] == '/' and slice.equal(p[end + 1 .. p.len], rel) {
+                return true;
+            }
+            si += 1;
+        }
+        return false;
+    }
+
+    private ensureCastPanic :: (ctx: *sema_ctx.SemaCtx) -> ?u32 {
+        if ctx.castPanicResolved { return ctx.castPanicFid; }
+        ctx.castPanicResolved = true;
+        mi : i64 = 0;
+        while mi < ctx.graph.modules.len {
+            if isStdModulePath(ctx, mi as u32, "modules/std/core.sx") {
+                dScopeId := ctx.syms.modRootScope.items[mi];
+                if d := ctx.syms.lookup(dScopeId, "castPanic") {
+                    if d.kind == .fn_d and d.modId == (mi as u32) {
+                        emptySub := sema_ctx.TypeSubst{};
+                        if fid := sema_decl.ensureFunction(ctx, d.modId, d.scopeId, d.nodeId, *emptySub, null) {
+                            ctx.castPanicFid = fid;
+                            return fid;
+                        }
+                    }
+                }
+                return null;
+            }
+            mi += 1;
+        }
+        return null;
+    }
+
+    private emitCastPanic :: (ctx: *sema_ctx.SemaCtx, dstTy: u32, actualTyRef: u32, modId: u32, nid: ast.NodeId) {
+        if fid := ensureCastPanic(ctx) {
+            if ctx.syms.sourceSiteDecl != null {
+                fi := ctx.funcs.items[fid as i64];
+                wantsCtx := fi.hasImplicitCtx;
+                if !wantsCtx or ctx.fnState.ctxPtrRef != null {
+                    if siteV := sema_site.emitSourceSite(ctx, modId, nid, true) {
+                        args := List(u32).withCapacity(4);
+                        defer args.deinit();
+                        if wantsCtx {
+                            args.append(ctx.fnState.ctxPtrRef?!);
+                        }
+                        args.append(ctx.builder.constType(dstTy));
+                        args.append(actualTyRef);
+                        args.append(siteV.ref);
+                        _ = ctx.builder.call(fi.retTy, fid, args.items);
+                        ctx.builder.emitUnreachable();
+                        return;
+                    }
+                    if ctx.hasErr() { return; }
+                }
+            }
+        }
+        if ctx.hasErr() { return; }
+        emitPanicMsg(ctx, "type assertion failed", modId, nid);
+    }
+
+    private beginCheckedBranch :: (ctx: *sema_ctx.SemaCtx, matches: u32, dstTy: u32, actualTyRef: u32, modId: u32, nid: ast.NodeId, isAssert: bool) -> CheckedBranch {
+        noTys : [0]u32 = .[];
+        noArgs : [0]u32 = .[];
+        hitBlk := ctx.builder.appendBlock(ctx.nextBlockName("cast.hit"), noTys[0..0]);
+        missBlk := ctx.builder.appendBlock(ctx.nextBlockName("cast.miss"), noTys[0..0]);
+        ctx.builder.condBr(matches, hitBlk, noArgs[0..0], missBlk, noArgs[0..0]);
+        if isAssert {
+            ctx.builder.switchToBlock(missBlk);
+            emitCastPanic(ctx, dstTy, actualTyRef, modId, nid);
+        }
+        ctx.builder.switchToBlock(hitBlk);
+        return CheckedBranch{ isAssert = isAssert, dstTy = dstTy, missBlk = missBlk };
+    }
+
+    private finishCheckedBranch :: (ctx: *sema_ctx.SemaCtx, br: CheckedBranch, hitVal: u32) -> sema_ctx.ExprVal {
+        if br.isAssert {
+            return sema_ctx.ExprVal{ ref = hitVal, ty = br.dstTy };
+        }
+        optTy := ctx.irMod.types.optionalOf(br.dstTy);
+        resTys : [1]u32 = .[ optTy ];
+        mergeBlk := ctx.builder.appendBlock(ctx.nextBlockName("cast.merge"), resTys[0..1]);
+        wrapped := ctx.builder.optionalWrap(optTy, hitVal);
+        hArgs : [1]u32 = .[ wrapped ];
+        ctx.builder.br(mergeBlk, hArgs[0..1]);
+
+        ctx.builder.switchToBlock(br.missBlk);
+        nullDst := ctx.builder.constNull(optTy);
+        mArgs : [1]u32 = .[ nullDst ];
+        ctx.builder.br(mergeBlk, mArgs[0..1]);
+
+        ctx.builder.switchToBlock(mergeBlk);
+        return sema_ctx.ExprVal{ ref = ctx.builder.blockParam(optTy, mergeBlk, 0), ty = optTy };
+    }
+
+    private emitAnyCheckedQuery :: (ctx: *sema_ctx.SemaCtx, avRef: u32, dstTy: u32, modId: u32, nid: ast.NodeId, isAssert: bool) -> ?sema_ctx.ExprVal {
+        gotTy := ctx.builder.structGet(ir_types.TYPE_TYPE_VALUE, avRef, 1, ir_types.TYPE_ANY);
+        wantTy := ctx.builder.constType(dstTy);
+        eqArgs : [2]u32 = .[ gotTy, wantTy ];
+        matches := ctx.builder.callBuiltin(ir_types.TYPE_BOOL, .rt_type_eq, eqArgs[0..2]);
+        br := beginCheckedBranch(ctx, matches, dstTy, gotTy, modId, nid, isAssert);
+        if ctx.hasErr() { return null; }
+        unboxed := ctx.builder.emitInst(sir.InstRec{ op = .unbox_any, ty = dstTy, a = avRef });
+        return finishCheckedBranch(ctx, br, unboxed);
+    }
+
+    emitCheckedCast :: (ctx: *sema_ctx.SemaCtx, ce: ast.CastExpr, modId: u32, scopeId: u32, nid: ast.NodeId, isAssert: bool) -> ?sema_ctx.ExprVal {
+        ov := sema_expr.lowerExpr(ctx, ce.operand, null) ?? return null;
+        if ov.diverged or ctx.builder.isDead() { return ov; }
+        tt := *ctx.irMod.types;
+        fk := tt.kindOf(ov.ty);
+        if fk == .optional {
+            ctx.setErrAt(modId, nid, concat("'as?' asks an erased value, and this one is optional ('", concat(tt.formatTypeName(ov.ty), "') — unwrap it first")));
+            return null;
+        }
+        recvIsIface := fk == .struct_ty and tt.types.items[ov.ty as i64].isInterface;
+        if fk != .any_ty and !recvIsIface {
+            ctx.setErrAt(modId, nid, concat("'as?' asks an erased value ('any', an interface value or an open set value), and '", concat(tt.formatTypeName(ov.ty), "' is not one — convert it with 'as'")));
+            return null;
+        }
+        dstTy := sema_types.resolveConcreteType(ctx, modId, scopeId, ce.type_expr, *ctx.fnState.subst) ?? {
+            if !ctx.hasErr() { ctx.setErrAt(modId, ce.type_expr, "unresolved cast target type"); }
+            return null;
+        };
+        tk := tt.kindOf(dstTy);
+
+        if fk == .any_ty {
+            if tk == .struct_ty and tt.types.items[dstTy as i64].isInterface {
+                ctx.setErrAt(modId, nid, concat("an 'any' value's type tag is always a concrete type — it never holds an erased '", concat(tt.formatTypeName(dstTy), "'")));
+                return null;
+            }
+            return emitAnyCheckedQuery(ctx, ov.ref, dstTy, modId, nid, isAssert);
+        }
+
+        if tk == .pointer {
+            pointee := tt.types.items[dstTy as i64].elemTy;
+            pk := tt.kindOf(pointee);
+            if pointee == ir_types.TYPE_VOID or pointee == ir_types.TYPE_ANY or pk == .unresolved or (pk == .struct_ty and tt.types.items[pointee as i64].isInterface) {
+                ctx.setErrAt(modId, ce.type_expr, concat("'as? *T' borrows the concrete value an interface value holds, and '", concat(tt.formatTypeName(pointee), "' is not a concrete type — the raw ctx is 'as *void'")));
+                return null;
+            }
+            gotTy := ctx.builder.structGet(ir_types.TYPE_TYPE_VALUE, ov.ref, 1, ov.ty);
+            wantTy := ctx.builder.constType(pointee);
+            eqArgs : [2]u32 = .[ gotTy, wantTy ];
+            matches := ctx.builder.callBuiltin(ir_types.TYPE_BOOL, .rt_type_eq, eqArgs[0..2]);
+            br := beginCheckedBranch(ctx, matches, dstTy, gotTy, modId, nid, isAssert);
+            if ctx.hasErr() { return null; }
+            pVoid := tt.pointerTo(ir_types.TYPE_VOID);
+            ctxPtr := ctx.builder.structGet(pVoid, ov.ref, 0, ov.ty);
+            typedPtr := ctx.builder.conv(.bitcast, ctxPtr, pVoid, dstTy);
+            return finishCheckedBranch(ctx, br, typedPtr);
+        }
+
+        if tk == .struct_ty and tt.types.items[dstTy as i64].isInterface {
+            if isConstraintType(ctx, dstTy) {
+                ctx.setErrAt(modId, ce.type_expr, concat("cannot re-erase to constraint '", concat(tt.formatTypeName(dstTy), "' — a constraint has no runtime values")));
+                return null;
+            }
+            tableGid := ensureConformanceTable(ctx, dstTy) ?? {
+                if !ctx.hasErr() { ctx.setErrAt(modId, nid, concat("cannot build conformance table for ", tt.formatTypeName(dstTy))); }
+                return null;
+            };
+            pVoid := tt.pointerTo(ir_types.TYPE_VOID);
+            tidRef := ctx.builder.structGet(ir_types.TYPE_TYPE_VALUE, ov.ref, 1, ov.ty);
+            vtRef := ctx.builder.emitInst(sir.InstRec{
+                op = .conformance_lookup,
+                ty = pVoid,
+                a = dstTy,
+                b = tidRef,
+                c = tableGid,
+                aux = sir.ConformanceRow.vtable as u32,
+            });
+            vtU := ctx.builder.conv(.bitcast, vtRef, pVoid, ir_types.TYPE_U64);
+            zeroU := ctx.builder.constInt(ir_types.TYPE_U64, 0);
+            present := ctx.builder.binOp(.cmp_ne, ir_types.TYPE_BOOL, vtU, zeroU);
+            br := beginCheckedBranch(ctx, present, dstTy, tidRef, modId, nid, isAssert);
+            if ctx.hasErr() { return null; }
+            ctxPtr := ctx.builder.structGet(pVoid, ov.ref, 0, ov.ty);
+            fs : [3]u32 = .[ ctxPtr, tidRef, vtRef ];
+            reerased := ctx.builder.structInit(dstTy, fs[0..3]);
+            return finishCheckedBranch(ctx, br, reerased);
+        }
+
+        if tk == .any_ty or isInterfaceViewDst(tt, dstTy) {
+            ctx.setErrAt(modId, nid, concat("the conversion of an interface value to '", concat(tt.formatTypeName(dstTy), "' cannot fail — write 'as'")));
+            return null;
+        }
+        av := emitInterfaceToAny(ctx, ov);
+        return emitAnyCheckedQuery(ctx, av.ref, dstTy, modId, nid, isAssert);
+    }
+
     emitExplicitCast :: (ctx: *sema_ctx.SemaCtx, val: sema_ctx.ExprVal, targetTy: u32, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
         if val.diverged { return val; }
         tt := *ctx.irMod.types;
@@ -780,6 +1170,39 @@ sema_coerce :: scope {
             return sema_ctx.ExprVal{ ref = wrapped, ty = targetTy };
         }
 
+        if fk == .any_ty {
+            if isAnyViewDst(tt, targetTy) {
+                pVoid := tt.pointerTo(ir_types.TYPE_VOID);
+                dataRef := ctx.builder.emitInst(sir.InstRec{ op = .any_data, ty = pVoid, a = val.ref });
+                tidRef := ctx.builder.structGet(ir_types.TYPE_TYPE_VALUE, val.ref, 1, ir_types.TYPE_ANY);
+                fs : [2]u32 = .[ dataRef, tidRef ];
+                return sema_ctx.ExprVal{ ref = ctx.builder.structInit(targetTy, fs[0..2]), ty = targetTy };
+            }
+            ctx.setErrAt(modId, nid, concat("'as' does not read an 'any' — ask it with 'as? ", concat(tt.formatTypeName(targetTy), "'")));
+            return null;
+        }
+        if fk == .struct_ty and tt.types.items[val.ty as i64].isInterface {
+            pVoid := tt.pointerTo(ir_types.TYPE_VOID);
+            if tk == .pointer and tt.types.items[targetTy as i64].elemTy == ir_types.TYPE_VOID {
+                ctxPtr := ctx.builder.structGet(pVoid, val.ref, 0, val.ty);
+                return sema_ctx.ExprVal{ ref = ctxPtr, ty = targetTy };
+            }
+            if tk == .any_ty {
+                return emitInterfaceToAny(ctx, val);
+            }
+            if isInterfaceViewDst(tt, targetTy) {
+                ctxPtr := ctx.builder.structGet(pVoid, val.ref, 0, val.ty);
+                tidRef := ctx.builder.structGet(ir_types.TYPE_TYPE_VALUE, val.ref, 1, val.ty);
+                fs : [2]u32 = .[ ctxPtr, tidRef ];
+                return sema_ctx.ExprVal{ ref = ctx.builder.structInit(targetTy, fs[0..2]), ty = targetTy };
+            }
+            if tk == .struct_ty and tt.types.items[targetTy as i64].isInterface {
+                ctx.setErrAt(modId, nid, concat("an interface value re-erases through a run-time lookup — ask it with 'as? ", concat(tt.formatTypeName(targetTy), "'")));
+                return null;
+            }
+            ctx.setErrAt(modId, nid, concat("'as' cannot check which concrete type an interface value holds — ask it with 'as? ", concat(tt.formatTypeName(targetTy), "'")));
+            return null;
+        }
         if tt.isInt(val.ty) and tt.isInt(targetTy) {
             fsz := tt.sizeOf(val.ty);
             tsz := tt.sizeOf(targetTy);
@@ -826,7 +1249,11 @@ sema_coerce :: scope {
         if fk == .bool and tt.isInt(targetTy) {
             return sema_ctx.ExprVal{ ref = ctx.builder.conv(.widen, val.ref, ir_types.TYPE_BOOL, targetTy), ty = targetTy };
         }
-        if tt.isInt(val.ty) and tk == .bool {
+        if fk == .bool and tt.isFloat(targetTy) {
+            asI := ctx.builder.conv(.widen, val.ref, ir_types.TYPE_BOOL, ir_types.TYPE_I64);
+            return sema_ctx.ExprVal{ ref = ctx.builder.conv(.int_to_float, asI, ir_types.TYPE_I64, targetTy), ty = targetTy };
+        }
+        if (tt.isInt(val.ty) or tt.isFloat(val.ty)) and tk == .bool {
             b := toBool(ctx, val) ?? return null;
             return sema_ctx.ExprVal{ ref = b, ty = ir_types.TYPE_BOOL };
         }
@@ -840,7 +1267,13 @@ sema_coerce :: scope {
             c := emitExplicitCast(ctx, val, tagTy, modId, nid) ?? return null;
             return sema_ctx.ExprVal{ ref = ctx.builder.conv(.bitcast, c.ref, tagTy, targetTy), ty = targetTy };
         }
-        if (fk == .pointer or fk == .many_pointer) and (tk == .pointer or tk == .many_pointer or tt.isInt(targetTy)) {
+        if (fk == .pointer or fk == .many_pointer or fk == .function) and (tk == .pointer or tk == .many_pointer or tk == .function or tt.isInt(targetTy)) {
+            if fk == .function and tk == .function {
+                return coerceVal(ctx, val, targetTy, modId, nid);
+            }
+            if tk == .function and tt.meta.items[targetTy as i64].callConv == .default_cc {
+                return coerceVal(ctx, val, targetTy, modId, nid);
+            }
             if tk == .many_pointer and tt.meta.items[targetTy as i64].sentinel != null {
                 if fk == .pointer and tt.types.items[val.ty as i64].elemTy == ir_types.TYPE_VOID {
                     ctx.setErrAt(modId, nid, concat("a value of type '*void' does not convert to ", tt.formatTypeName(targetTy)));
@@ -849,7 +1282,10 @@ sema_coerce :: scope {
             }
             return sema_ctx.ExprVal{ ref = ctx.builder.conv(.bitcast, val.ref, val.ty, targetTy), ty = targetTy };
         }
-        if tt.isInt(val.ty) and (tk == .pointer or tk == .many_pointer) {
+        if tt.isInt(val.ty) and (tk == .pointer or tk == .many_pointer or tk == .function) {
+            if tk == .function and tt.meta.items[targetTy as i64].callConv == .default_cc {
+                return coerceVal(ctx, val, targetTy, modId, nid);
+            }
             return sema_ctx.ExprVal{ ref = ctx.builder.conv(.bitcast, val.ref, val.ty, targetTy), ty = targetTy };
         }
         return coerceVal(ctx, val, targetTy, modId, nid);
@@ -1015,7 +1451,7 @@ sema_coerce :: scope {
         if tt.isNumeric(ty) or k == .bool or k == .type_value {
             return ctx.builder.binOp(.cmp_eq, ir_types.TYPE_BOOL, lhs.ref, rhs.ref);
         }
-        if k == .pointer or k == .many_pointer {
+        if k == .pointer or k == .many_pointer or k == .function {
             lu := ctx.builder.conv(.bitcast, lhs.ref, ty, ir_types.TYPE_U64);
             ru := ctx.builder.conv(.bitcast, rhs.ref, ty, ir_types.TYPE_U64);
             return ctx.builder.binOp(.cmp_eq, ir_types.TYPE_BOOL, lu, ru);
@@ -1311,8 +1747,8 @@ sema_coerce :: scope {
         }
 
         if (op == .eq or op == .neq or op == .lt or op == .lte or op == .gt or op == .gte) and
-            (tt.kindOf(lhs.ty) == .pointer or tt.kindOf(lhs.ty) == .many_pointer) and
-            (tt.kindOf(rhs.ty) == .pointer or tt.kindOf(rhs.ty) == .many_pointer)
+            (tt.kindOf(lhs.ty) == .pointer or tt.kindOf(lhs.ty) == .many_pointer or tt.kindOf(lhs.ty) == .function) and
+            (tt.kindOf(rhs.ty) == .pointer or tt.kindOf(rhs.ty) == .many_pointer or tt.kindOf(rhs.ty) == .function)
         {
             lu := ctx.builder.conv(.bitcast, lhs.ref, lhs.ty, ir_types.TYPE_U64);
             ru := ctx.builder.conv(.bitcast, rhs.ref, rhs.ty, ir_types.TYPE_U64);
@@ -1323,14 +1759,14 @@ sema_coerce :: scope {
         rhsV := rhs;
         isCmp := op == .eq or op == .neq or op == .lt or op == .lte or op == .gt or op == .gte;
         if isCmp {
-            if (tt.kindOf(lhsV.ty) == .pointer or tt.kindOf(lhsV.ty) == .many_pointer) and
-                (tt.kindOf(rhsV.ty) != .pointer and tt.kindOf(rhsV.ty) != .many_pointer)
+            if (tt.kindOf(lhsV.ty) == .pointer or tt.kindOf(lhsV.ty) == .many_pointer or tt.kindOf(lhsV.ty) == .function) and
+                (tt.kindOf(rhsV.ty) != .pointer and tt.kindOf(rhsV.ty) != .many_pointer and tt.kindOf(rhsV.ty) != .function)
             {
                 ctx.setErrAt(modId, nid, concat("cannot compare values of type '", concat(tt.formatTypeName(lhsV.ty), concat("' and '", concat(tt.formatTypeName(rhsV.ty), "'")))));
                 return null;
             }
-            if (tt.kindOf(rhsV.ty) == .pointer or tt.kindOf(rhsV.ty) == .many_pointer) and
-                (tt.kindOf(lhsV.ty) != .pointer and tt.kindOf(lhsV.ty) != .many_pointer)
+            if (tt.kindOf(rhsV.ty) == .pointer or tt.kindOf(rhsV.ty) == .many_pointer or tt.kindOf(rhsV.ty) == .function) and
+                (tt.kindOf(lhsV.ty) != .pointer and tt.kindOf(lhsV.ty) != .many_pointer and tt.kindOf(lhsV.ty) != .function)
             {
                 ctx.setErrAt(modId, nid, concat("cannot compare values of type '", concat(tt.formatTypeName(lhsV.ty), concat("' and '", concat(tt.formatTypeName(rhsV.ty), "'")))));
                 return null;
