@@ -2218,15 +2218,10 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
             // A recovery receiver with no type has no method to look up.
             if (self.isTypelessRecovery(obj)) return obj;
 
-            // A guard-narrowed optional receiver dispatches through its
-            // child implicitly — parity with field reads and the
-            // coercion sites.
-            if (!obj_ty.isBuiltin()) {
-                const oinfo_nrw = self.module.types.get(obj_ty);
-                if (oinfo_nrw == .optional and self.narrowed_refs.contains(obj)) {
-                    obj_ty = oinfo_nrw.optional.child;
-                    obj = self.builder.emit(.{ .optional_unwrap = .{ .operand = obj } }, obj_ty);
-                }
+            if (!obj_ty.isBuiltin() and self.narrowed_refs.contains(obj)) {
+                const unwrapped = self.unwrapNarrowedRef(obj, obj_ty);
+                obj = unwrapped.ref;
+                obj_ty = unwrapped.ty;
             }
 
             // Receiver is an OPEN SET (or a pointer to one) and the field names a

@@ -2044,15 +2044,16 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
         // guard; reject everything else loudly. `lowerIdentifier` tags the
         // loaded `Ref` of a guard-narrowed local into `narrowed_refs`.
         .optional_unwrap => {
-            if (!self.narrowed_refs.contains(val)) {
+            const depth = self.narrowed_refs.get(val) orelse {
                 if (self.diagnostics) |d| {
                     const cs = self.builder.current_span;
                     d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "cannot use a value of type '{s}' where '{s}' is expected: an optional does not implicitly unwrap; force-unwrap with '?!', supply a fallback with '?? <default>', bind it (`if v := ...`), or guard with '!= null'", .{ self.formatTypeName(src_ty), self.formatTypeName(dst_ty) });
                 }
                 return refusedCoercion(self, dst_ty);
-            }
+            };
             const child_ty = self.module.types.get(src_ty).optional.child;
             const unwrapped = self.builder.emit(.{ .optional_unwrap = .{ .operand = val } }, child_ty);
+            if (depth > 1) self.narrowed_refs.put(unwrapped, depth - 1) catch {};
             return self.coerceMode(unwrapped, child_ty, dst_ty, mode);
         },
         // Optional → bool: there is no implicit presence-test coercion. An
@@ -2074,6 +2075,12 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
         .void_to_optional => return self.builder.constNull(dst_ty),
         // The interpreter can unwrap a payload only on the present branch.
         .optional_to_optional => {
+            if (self.narrowed_refs.get(val)) |depth| {
+                const src_child = self.module.types.get(src_ty).optional.child;
+                const unwrapped = self.builder.optionalUnwrap(val, src_child);
+                if (depth > 1) self.narrowed_refs.put(unwrapped, depth - 1) catch {};
+                return self.coerceMode(unwrapped, src_child, dst_ty, mode);
+            }
             const src_child = self.module.types.get(src_ty).optional.child;
             const dst_child = self.module.types.get(dst_ty).optional.child;
 

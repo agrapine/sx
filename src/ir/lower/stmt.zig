@@ -1014,7 +1014,7 @@ pub fn lowerVarDecl(self: *Lowering, vd: *const ast.VarDecl) void {
         self.target_type = saved_target;
         if (bindDivergingInitializer(self, vd.name, ref)) return;
         if (bindRecovery(self, vd.name, ref, self.builder.getRefType(ref))) return;
-        if (narrowed) ref = self.builder.optionalUnwrap(ref, self.resolveOptionalInner(self.builder.getRefType(ref)));
+        if (narrowed) ref = self.unwrapNarrowedRef(ref, self.builder.getRefType(ref)).ref;
         const ty = self.builder.getRefType(ref);
         // Asked on the LOWERED type, so every shape a block can arrive through
         // is covered — a bare name, an `if` that yields one, anything.
@@ -3360,12 +3360,12 @@ fn fieldObject(self: *Lowering, obj: *const Node) FieldLvalue {
     if (ty.isBuiltin()) return .{ .ptr = ptr, .ty = ty };
     const info = self.module.types.get(ty);
     if (info == .optional and obj.data == .identifier and self.provenPresent(obj.data.identifier.name)) {
-        const child = info.optional.child;
-        if (!child.isBuiltin() and self.module.types.get(child) == .pointer) {
-            const unwrapped = self.builder.emit(.{ .optional_unwrap = .{ .operand = self.builder.load(ptr, ty) } }, child);
-            return .{ .ptr = unwrapped, .ty = self.module.types.get(child).pointer.pointee };
+        const peeled = self.narrowedPayloadAddress(ptr, ty, self.provenDepth(obj.data.identifier.name));
+        if (!peeled.ty.isBuiltin() and self.module.types.get(peeled.ty) == .pointer) {
+            const loaded = self.builder.load(peeled.ptr, peeled.ty);
+            return .{ .ptr = loaded, .ty = self.module.types.get(peeled.ty).pointer.pointee };
         }
-        return .{ .ptr = self.optionalPayloadAddress(ptr, ty), .ty = child };
+        return .{ .ptr = peeled.ptr, .ty = peeled.ty };
     }
     if (info != .pointer) return .{ .ptr = ptr, .ty = ty };
     // `lowerExprAsPtr` already loaded a pointer-typed namespace-qualified global

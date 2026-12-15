@@ -1409,7 +1409,7 @@ pub fn matchCaptureType(self: *Lowering, subject_ty: TypeId, pattern: ?*const No
 /// a pointer to a payload enum read as the enum (`lowerMatch` auto-derefs
 /// it).
 pub fn matchSubjectType(self: *Lowering, me: *const ast.MatchExpr) TypeId {
-    const subject_ty = self.inferExprType(me.subject);
+    const subject_ty = self.narrowedType(me.subject, self.inferExprType(me.subject));
     if (!subject_ty.isBuiltin()) {
         const sinfo = self.module.types.get(subject_ty);
         if (sinfo == .pointer and !sinfo.pointer.pointee.isBuiltin()) {

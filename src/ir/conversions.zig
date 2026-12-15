@@ -272,7 +272,7 @@ pub const CoercionResolver = struct {
                 // position wants an explicit presence test. Reject loudly unless
                 // the payload is itself a bool (`?bool → bool` is a genuine
                 // unwrap of a bool payload, handled by the same arm below).
-                if (dst_ty == .bool and child_ty != .bool) {
+                if (dst_ty == .bool and child_ty != .bool and self.classify(child_ty, dst_ty) != .optional_unwrap) {
                     return .optional_to_bool_reject;
                 }
                 if (self.l.module.types.sameType(child_ty, dst_ty) or (dst_ty.isBuiltin() and dst_ty != .unresolved and child_ty.isBuiltin())) {
@@ -284,8 +284,8 @@ pub const CoercionResolver = struct {
                     if (self.l.module.types.sameType(src_ty, dst.optional.child)) return .optional_wrap;
                     return .optional_to_optional;
                 }
-                // A proven-present optional uses its payload's implicit pointer conversion.
-                if (self.classify(child_ty, dst_ty).implicitPointer()) return .optional_unwrap;
+                const child_plan = self.classify(child_ty, dst_ty);
+                if (child_plan.implicitPointer() or child_plan == .optional_unwrap) return .optional_unwrap;
             }
         }
 

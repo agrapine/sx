@@ -44,8 +44,9 @@ pub fn narrowableLocal(self: *Lowering, node: *const Node) ?BindingId {
     if (node.data != .identifier) return null;
     const scope = self.scope orelse return null;
     const b = scope.lookup(node.data.identifier.name) orelse return null;
-    if (b.ty.isBuiltin()) return null;
-    if (self.module.types.get(b.ty) != .optional) return null;
+    const ty = self.narrowedType(node, b.ty);
+    if (ty.isBuiltin()) return null;
+    if (self.module.types.get(ty) != .optional) return null;
     return b.id;
 }
 
@@ -505,9 +506,15 @@ pub fn lowerShortCircuitRhs(self: *Lowering, node: *const Node) Ref {
     if (present.items.len == 0) return self.lowerBoolCondition(bop.rhs);
     var saved = self.narrowSnapshot();
     self.applyNarrowing(present.items);
+    var after_apply = self.narrowSnapshot();
+    defer after_apply.deinit(self.alloc);
     const rhs = self.lowerBoolCondition(bop.rhs);
     var ended = std.ArrayList(BindingId).empty;
-    for (present.items) |b| if (!self.narrowed.contains(b)) ended.append(self.alloc, b) catch unreachable;
+    for (present.items) |b| {
+        const want = if (proofOf(after_apply.items, b)) |p| p.len else 0;
+        const got = if (self.narrowed.get(b)) |p| p.len else 0;
+        if (got < want) ended.append(self.alloc, b) catch unreachable;
+    }
     self.rhs_ended.put(self.alloc, node, ended.toOwnedSlice(self.alloc) catch unreachable) catch unreachable;
     self.narrowRestore(&saved);
     return rhs;
@@ -518,18 +525,18 @@ pub fn lowerShortCircuitRhs(self: *Lowering, node: *const Node) Ref {
 pub fn narrowSnapshot(self: *Lowering) std.ArrayList(Narrowing) {
     var list = std.ArrayList(Narrowing).empty;
     var it = self.narrowed.iterator();
-    while (it.next()) |e| list.append(self.alloc, .{ .binding = e.key_ptr.*, .within = e.value_ptr.* }) catch {};
+    while (it.next()) |e| list.append(self.alloc, .{ .binding = e.key_ptr.*, .proofs = e.value_ptr.* }) catch {};
     return list;
 }
 
 /// Replace the narrowed set with exactly `facts`.
 pub fn narrowSet(self: *Lowering, facts: []const Narrowing) void {
     self.narrowed.clearRetainingCapacity();
-    for (facts) |f| self.narrowed.put(f.binding, f.within) catch {};
+    for (facts) |f| self.narrowed.put(f.binding, f.proofs) catch {};
 }
 
-fn proofOf(facts: []const Narrowing, binding: BindingId) ?[]const CallArgument {
-    for (facts) |f| if (f.binding == binding) return f.within;
+fn proofOf(facts: []const Narrowing, binding: BindingId) ?[]const []const CallArgument {
+    for (facts) |f| if (f.binding == binding) return f.proofs;
     return null;
 }
 
@@ -540,8 +547,13 @@ fn proofOf(facts: []const Narrowing, binding: BindingId) ?[]const CallArgument {
 pub fn narrowRestore(self: *Lowering, saved: *std.ArrayList(Narrowing)) void {
     var i: usize = 0;
     while (i < saved.items.len) {
-        if (self.narrowed.get(saved.items[i].binding)) |within| {
-            saved.items[i].within = within;
+        if (self.narrowed.get(saved.items[i].binding)) |current| {
+            const keep = @min(saved.items[i].proofs.len, current.len);
+            if (keep == 0) {
+                _ = saved.swapRemove(i);
+                continue;
+            }
+            saved.items[i].proofs = current[0..keep];
             i += 1;
         } else _ = saved.swapRemove(i);
     }
@@ -562,7 +574,19 @@ fn joinNarrowEdge(self: *Lowering, merged: *?std.ArrayList(Narrowing), edge: std
                 _ = m.swapRemove(i);
                 continue;
             };
-            if (other.ptr != fact.within.ptr) fact.within = std.mem.concat(self.alloc, CallArgument, &.{ fact.within, other }) catch unreachable;
+            const keep = @min(fact.proofs.len, other.len);
+            if (keep == 0) {
+                _ = m.swapRemove(i);
+                continue;
+            }
+            const joined = self.alloc.alloc([]const CallArgument, keep) catch unreachable;
+            for (0..keep) |k| {
+                joined[k] = if (other[k].ptr != fact.proofs[k].ptr)
+                    std.mem.concat(self.alloc, CallArgument, &.{ fact.proofs[k], other[k] }) catch unreachable
+                else
+                    fact.proofs[k];
+            }
+            fact.proofs = joined;
             i += 1;
         }
         incoming.deinit(self.alloc);
@@ -571,13 +595,25 @@ fn joinNarrowEdge(self: *Lowering, merged: *?std.ArrayList(Narrowing), edge: std
     }
 }
 
-/// Mark every binding in `bindings` as narrowed (proven present) in the
-/// current set. A proof that already reaches here stands.
+/// Mark every binding in `bindings` as narrowed one optional layer deeper in
+/// the current set.
 pub fn applyNarrowing(self: *Lowering, bindings: []const BindingId) void {
+    if (bindings.len == 0) return;
+    const within = self.alloc.dupe(CallArgument, self.argument_path.items) catch unreachable;
     for (bindings) |b| {
         const entry = self.narrowed.getOrPut(b) catch unreachable;
-        if (entry.found_existing and self.proofReaches(entry.value_ptr.*)) continue;
-        entry.value_ptr.* = self.alloc.dupe(CallArgument, self.argument_path.items) catch unreachable;
+        if (entry.found_existing) {
+            var reachable: usize = 0;
+            while (reachable < entry.value_ptr.*.len and self.proofReaches(entry.value_ptr.*[reachable])) : (reachable += 1) {}
+            const next = self.alloc.alloc([]const CallArgument, reachable + 1) catch unreachable;
+            @memcpy(next[0..reachable], entry.value_ptr.*[0..reachable]);
+            next[reachable] = within;
+            entry.value_ptr.* = next;
+        } else {
+            const next = self.alloc.alloc([]const CallArgument, 1) catch unreachable;
+            next[0] = within;
+            entry.value_ptr.* = next;
+        }
     }
 }
 
@@ -610,8 +646,12 @@ pub fn enterArgument(self: *Lowering, node: *const Node) ArgumentEntry {
     var proofs = std.ArrayList(Narrowing).empty;
     if (self.argument_path.items.len > depth) {
         var it = self.narrowed.iterator();
-        while (it.next()) |e| if (self.proofReaches(e.value_ptr.*))
-            proofs.append(self.alloc, .{ .binding = e.key_ptr.*, .within = e.value_ptr.* }) catch unreachable;
+        while (it.next()) |e| {
+            var reachable: usize = 0;
+            while (reachable < e.value_ptr.*.len and self.proofReaches(e.value_ptr.*[reachable])) : (reachable += 1) {}
+            if (reachable > 0)
+                proofs.append(self.alloc, .{ .binding = e.key_ptr.*, .proofs = e.value_ptr.*[0..reachable] }) catch unreachable;
+        }
     }
     return .{ .depth = depth, .proofs = proofs };
 }
@@ -621,7 +661,16 @@ pub fn enterArgument(self: *Lowering, node: *const Node) ArgumentEntry {
 pub fn leaveArgument(self: *Lowering, entry: ArgumentEntry) void {
     var proofs = entry.proofs;
     for (proofs.items) |proof| {
-        if (self.narrowed.getPtr(proof.binding)) |within| within.* = proof.within;
+        if (self.narrowed.getPtr(proof.binding)) |cur| {
+            if (cur.*.len > proof.proofs.len) {
+                const kept = self.alloc.alloc([]const CallArgument, cur.*.len) catch unreachable;
+                @memcpy(kept[0..proof.proofs.len], proof.proofs);
+                @memcpy(kept[proof.proofs.len..], cur.*[proof.proofs.len..]);
+                cur.* = kept;
+            } else {
+                cur.* = proof.proofs[0..cur.*.len];
+            }
+        }
     }
     proofs.deinit(self.alloc);
     self.argument_path.shrinkRetainingCapacity(entry.depth);
@@ -795,8 +844,10 @@ fn lowerCondition(self: *Lowering, node: *const Node, has_binding: bool) Lowered
     self.target_type = null;
     defer self.target_type = saved_target;
 
-    const value = self.lowerRead(node);
-    const ty = self.inferExprType(node);
+    const raw_value = self.lowerRead(node);
+    const narrowed = self.unwrapNarrowedRef(raw_value, self.inferExprType(node));
+    const value = narrowed.ref;
+    const ty = narrowed.ty;
     const is_optional = !ty.isBuiltin() and self.module.types.get(ty) == .optional;
     const test_bit = if (is_optional)
         self.builder.emit(.{ .optional_has_value = .{ .operand = value } }, .bool)
@@ -1514,10 +1565,9 @@ pub fn lowerFor(self: *Lowering, fe: *const ast.ForExpr) Ref {
             preps.append(self.alloc, .{ .is_range = true, .slot = slot }) catch unreachable;
         } else {
             // A guard-narrowed binding iterates its payload.
-            const narrowed_child = if (it.expr.data == .identifier and self.provenPresent(it.expr.data.identifier.name))
-                self.resolveOptionalInner(self.inferExprType(it.expr))
-            else
-                null;
+            const raw_ty = self.inferExprType(it.expr);
+            const peeled_ty = self.narrowedType(it.expr, raw_ty);
+            const narrowed_child: ?TypeId = if (peeled_ty != raw_ty) peeled_ty else null;
             var data = if (narrowed_child) |child| self.lowerNarrowedContainer(it.expr, child) else self.lowerExpr(it.expr);
             const typeless = self.isTypelessRecovery(data);
             var data_ty = narrowed_child orelse self.inferExprType(it.expr);
@@ -1954,9 +2004,11 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
     }
 
     var is_type_match = isTypeCategoryMatch(me);
-    var subject = self.lowerRead(me.subject);
-    if (subject == .dead) return .dead;
-    var subject_ty = self.inferExprType(me.subject);
+    const raw_subject = self.lowerRead(me.subject);
+    if (raw_subject == .dead) return .dead;
+    const narrowed_subject = self.unwrapNarrowedRef(raw_subject, self.inferExprType(me.subject));
+    var subject = narrowed_subject.ref;
+    var subject_ty = narrowed_subject.ty;
     // A pointer subject (e.g. a `for *x in xs` element capture) matches
     // through the deref (specs §for, by-reference capture): deref to the
     // pointed-to enum so tag/payload extraction works, and to
