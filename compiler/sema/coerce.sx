@@ -12,6 +12,7 @@
 @import "compiler/sema/site.sx";
 @import "compiler/sema/interface.sx";
 @import "compiler/sema/closure.sx";
+@import "compiler/sema/decl.sx";
 @import "compiler/sema/expr.sx";
 
 sema_coerce :: scope {
@@ -924,7 +925,77 @@ sema_coerce :: scope {
         missBlk: u32;
     }
 
-    private beginCheckedBranch :: (ctx: *sema_ctx.SemaCtx, matches: u32, dstTy: u32, modId: u32, nid: ast.NodeId, isAssert: bool) -> CheckedBranch {
+    private isStdModulePath :: (ctx: *sema_ctx.SemaCtx, modId: u32, rel: string) -> bool {
+        p := ctx.graph.modules.items[modId as i64].path;
+        si : i64 = 0;
+        while si < ctx.graph.stdlibPaths.len {
+            root := ctx.graph.stdlibPaths.items[si];
+            if slice.equal(root, ".") {
+                if slice.equal(p, rel) { return true; }
+                si += 1;
+                continue;
+            }
+            end := root.len;
+            while end > 0 and root[end - 1] == '/' { end -= 1; }
+            if end > 0 and p.len == end + 1 + rel.len and slice.equal(p[0..end], root[0..end]) and p[end] == '/' and slice.equal(p[end + 1 .. p.len], rel) {
+                return true;
+            }
+            si += 1;
+        }
+        return false;
+    }
+
+    private ensureCastPanic :: (ctx: *sema_ctx.SemaCtx) -> ?u32 {
+        if ctx.castPanicResolved { return ctx.castPanicFid; }
+        ctx.castPanicResolved = true;
+        mi : i64 = 0;
+        while mi < ctx.graph.modules.len {
+            if isStdModulePath(ctx, mi as u32, "modules/std/core.sx") {
+                dScopeId := ctx.syms.modRootScope.items[mi];
+                if d := ctx.syms.lookup(dScopeId, "castPanic") {
+                    if d.kind == .fn_d and d.modId == (mi as u32) {
+                        emptySub := sema_ctx.TypeSubst{};
+                        if fid := sema_decl.ensureFunction(ctx, d.modId, d.scopeId, d.nodeId, *emptySub, null) {
+                            ctx.castPanicFid = fid;
+                            return fid;
+                        }
+                    }
+                }
+                return null;
+            }
+            mi += 1;
+        }
+        return null;
+    }
+
+    private emitCastPanic :: (ctx: *sema_ctx.SemaCtx, dstTy: u32, actualTyRef: u32, modId: u32, nid: ast.NodeId) {
+        if fid := ensureCastPanic(ctx) {
+            if ctx.syms.sourceSiteDecl != null {
+                fi := ctx.funcs.items[fid as i64];
+                wantsCtx := fi.hasImplicitCtx;
+                if !wantsCtx or ctx.fnState.ctxPtrRef != null {
+                    if siteV := sema_site.emitSourceSite(ctx, modId, nid, true) {
+                        args := List(u32).withCapacity(4);
+                        defer args.deinit();
+                        if wantsCtx {
+                            args.append(ctx.fnState.ctxPtrRef?!);
+                        }
+                        args.append(ctx.builder.constType(dstTy));
+                        args.append(actualTyRef);
+                        args.append(siteV.ref);
+                        _ = ctx.builder.call(fi.retTy, fid, args.items);
+                        ctx.builder.emitUnreachable();
+                        return;
+                    }
+                    if ctx.hasErr() { return; }
+                }
+            }
+        }
+        if ctx.hasErr() { return; }
+        emitPanicMsg(ctx, "type assertion failed", modId, nid);
+    }
+
+    private beginCheckedBranch :: (ctx: *sema_ctx.SemaCtx, matches: u32, dstTy: u32, actualTyRef: u32, modId: u32, nid: ast.NodeId, isAssert: bool) -> CheckedBranch {
         noTys : [0]u32 = .[];
         noArgs : [0]u32 = .[];
         hitBlk := ctx.builder.appendBlock(ctx.nextBlockName("cast.hit"), noTys[0..0]);
@@ -932,7 +1003,7 @@ sema_coerce :: scope {
         ctx.builder.condBr(matches, hitBlk, noArgs[0..0], missBlk, noArgs[0..0]);
         if isAssert {
             ctx.builder.switchToBlock(missBlk);
-            emitPanicMsg(ctx, "type assertion failed", modId, nid);
+            emitCastPanic(ctx, dstTy, actualTyRef, modId, nid);
         }
         ctx.builder.switchToBlock(hitBlk);
         return CheckedBranch{ isAssert = isAssert, dstTy = dstTy, missBlk = missBlk };
@@ -958,12 +1029,13 @@ sema_coerce :: scope {
         return sema_ctx.ExprVal{ ref = ctx.builder.blockParam(optTy, mergeBlk, 0), ty = optTy };
     }
 
-    private emitAnyCheckedQuery :: (ctx: *sema_ctx.SemaCtx, avRef: u32, dstTy: u32, modId: u32, nid: ast.NodeId, isAssert: bool) -> sema_ctx.ExprVal {
+    private emitAnyCheckedQuery :: (ctx: *sema_ctx.SemaCtx, avRef: u32, dstTy: u32, modId: u32, nid: ast.NodeId, isAssert: bool) -> ?sema_ctx.ExprVal {
         gotTy := ctx.builder.structGet(ir_types.TYPE_TYPE_VALUE, avRef, 1, ir_types.TYPE_ANY);
         wantTy := ctx.builder.constType(dstTy);
         eqArgs : [2]u32 = .[ gotTy, wantTy ];
         matches := ctx.builder.callBuiltin(ir_types.TYPE_BOOL, .rt_type_eq, eqArgs[0..2]);
-        br := beginCheckedBranch(ctx, matches, dstTy, modId, nid, isAssert);
+        br := beginCheckedBranch(ctx, matches, dstTy, gotTy, modId, nid, isAssert);
+        if ctx.hasErr() { return null; }
         unboxed := ctx.builder.emitInst(sir.InstRec{ op = .unbox_any, ty = dstTy, a = avRef });
         return finishCheckedBranch(ctx, br, unboxed);
     }
@@ -1007,7 +1079,8 @@ sema_coerce :: scope {
             wantTy := ctx.builder.constType(pointee);
             eqArgs : [2]u32 = .[ gotTy, wantTy ];
             matches := ctx.builder.callBuiltin(ir_types.TYPE_BOOL, .rt_type_eq, eqArgs[0..2]);
-            br := beginCheckedBranch(ctx, matches, dstTy, modId, nid, isAssert);
+            br := beginCheckedBranch(ctx, matches, dstTy, gotTy, modId, nid, isAssert);
+            if ctx.hasErr() { return null; }
             pVoid := tt.pointerTo(ir_types.TYPE_VOID);
             ctxPtr := ctx.builder.structGet(pVoid, ov.ref, 0, ov.ty);
             typedPtr := ctx.builder.conv(.bitcast, ctxPtr, pVoid, dstTy);
@@ -1036,7 +1109,8 @@ sema_coerce :: scope {
             vtU := ctx.builder.conv(.bitcast, vtRef, pVoid, ir_types.TYPE_U64);
             zeroU := ctx.builder.constInt(ir_types.TYPE_U64, 0);
             present := ctx.builder.binOp(.cmp_ne, ir_types.TYPE_BOOL, vtU, zeroU);
-            br := beginCheckedBranch(ctx, present, dstTy, modId, nid, isAssert);
+            br := beginCheckedBranch(ctx, present, dstTy, tidRef, modId, nid, isAssert);
+            if ctx.hasErr() { return null; }
             ctxPtr := ctx.builder.structGet(pVoid, ov.ref, 0, ov.ty);
             fs : [3]u32 = .[ ctxPtr, tidRef, vtRef ];
             reerased := ctx.builder.structInit(dstTy, fs[0..3]);
