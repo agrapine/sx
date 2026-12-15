@@ -92,6 +92,7 @@ chmod +x "$WORK/sx3"
 # Verify sx-3 self-compiles to a bit-identical fixed point.
 (cd stage3 && "$WORK/sx3" "sx3_${ARCH}.sx" -o "$WORK/sx3_self")
 chmod +x "$WORK/sx3_self"
+cmp "$WORK/sx3" "$WORK/sx3_self"
 (cd stage3 && "$WORK/sx3_self" "sx3_${ARCH}.sx" -o "$WORK/sx3_self2")
 cmp "$WORK/sx3_self" "$WORK/sx3_self2"
 
