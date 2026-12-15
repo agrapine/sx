@@ -396,13 +396,27 @@ main :: () -> i32 {
     0
 }
 EOF
-python3 - "$SX_BIN" "$WORK/sx-boot" "$ARCH" "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle" "$VM" "$EXTRA_DIR/alias_target_dedup.sx" <<'PY'
+cat > "$EXTRA_DIR/lambda_caller_site.sx" << 'EOF'
+@import "modules/std.sx";
+@import "modules/std/core.sx";
+
+probe :: (site: @SourceSite = @caller) -> @SourceSite { site }
+
+main :: () -> i32 {
+    f := || -> @SourceSite { probe() };
+    s := f();
+    print("{} {} {}\n", s.declaration, s.ordinal > 0, s.line);
+    0
+}
+EOF
+python3 - "$SX_BIN" "$WORK/sx-boot" "$ARCH" "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle" "$VM" "$EXTRA_DIR/alias_target_dedup.sx" "$EXTRA_DIR/lambda_caller_site.sx" <<'PY'
 import base64, io, json, os, platform, subprocess, sys, tarfile
 
-sx_bin, sx_boot, arch, elf_dir, oracle_dir, vm, alias_dedup_src = sys.argv[1:8]
+sx_bin, sx_boot, arch, elf_dir, oracle_dir, vm, alias_dedup_src, lambda_site_src = sys.argv[1:9]
 sfx = "." + arch
 cases = [
     alias_dedup_src,
+    lambda_site_src,
     "examples/memory/0887-memory-context-extend-basic.sx",
     "examples/basic/0052-basic-slice-range-bounds.sx",
     "examples/basic/2841-basic-slice-header-word-place.sx",
