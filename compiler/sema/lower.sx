@@ -6805,6 +6805,10 @@ sema_lower :: scope {
                 walkSiteNode(tree, ce.type_expr, *st);
                 if d := ce.default_expr { walkSiteNode(tree, d, *st); }
             }
+            case .test_decl: |idx| {
+                td := tree.testDecls.items[idx as i64];
+                walkSiteNode(tree, td.body, *st);
+            }
             else: {
                 walkSiteNode(tree, declNodeId, *st);
             }
@@ -13475,7 +13479,208 @@ sema_lower :: scope {
         }
     }
 
-    lowerProgram :: (g: *imports.ProgramGraph) -> LowerResult {
+    TEST_OUTCOME_FD : i32 : 3;
+    TEST_OUTCOME_PASS : string : "PASS\n";
+    TEST_OUTCOME_SKIP : string : "SKIP\n";
+    TEST_OUTCOME_FAIL : string : "FAIL\n";
+
+    TestTarget :: struct {
+        scopeNames: []string;
+        testNodeId: ast.NodeId;
+    }
+
+    private emitWriteTextToFd :: (ctx: *sema_ctx.SemaCtx, writeFid: u32, fd: i32, text: string) {
+        tt := *ctx.irMod.types;
+        mpU8 := tt.manyPointerTo(ir_types.TYPE_U8, null);
+        pVoid := tt.pointerTo(ir_types.TYPE_VOID);
+        fdRef := ctx.builder.constInt(ir_types.TYPE_I32, fd as i64);
+        sRef := ctx.builder.constString(ir_types.TYPE_STRING, text);
+        sPtr := ctx.builder.conv(.bitcast, ctx.builder.dataPtr(mpU8, sRef), mpU8, pVoid);
+        args : [3]u32 = .[ fdRef, sPtr, ctx.builder.length(ir_types.TYPE_I64, sRef) ];
+        _ = ctx.builder.call(ir_types.TYPE_ISIZE, writeFid, args[0..3]);
+    }
+
+    private lowerTestEntry :: (ctx: *sema_ctx.SemaCtx, entryScope: u32, spec: TestTarget) {
+        targetScope := entryScope;
+        si : i64 = 0;
+        while si < spec.scopeNames.len {
+            sname := spec.scopeNames[si];
+            idx := ctx.syms.scopes.items[targetScope as i64].byName.get(sname) ?? {
+                ctx.setErrAt(0, spec.testNodeId, concat("unknown test scope: ", sname));
+                return;
+            };
+            ent := ctx.syms.scopes.items[targetScope as i64].entries.items[idx as i64];
+            if ent.kind != .scope_d {
+                ctx.setErrAt(0, spec.testNodeId, concat("test target is not a scope: ", sname));
+                return;
+            }
+            targetScope = ent.targetScopeId;
+            si += 1;
+        }
+
+        entryTree := ctx.treeOf(0);
+        tdIdxOpt : ?u32 = null;
+        match entryTree.nodes.items[spec.testNodeId as i64].data {
+            case .test_decl: |idx| { tdIdxOpt = idx; }
+            else: {}
+        }
+        tdIdx := tdIdxOpt ?? {
+            ctx.setErrAt(0, spec.testNodeId, "expected @test declaration");
+            return;
+        };
+        td := entryTree.testDecls.items[tdIdx as i64];
+
+        tt := *ctx.irMod.types;
+        emptyTags : [0]u32 = .[];
+        anyErrTy := tt.internErrorSet("", emptyTags[0..0]);
+        failTy := tt.failableOf(ir_types.TYPE_VOID, anyErrTy);
+        hasCtx := ctx.irMod.hasImplicitCtx and ctx.syms.hasContextStruct;
+
+        bParams := List(sxir.ParamRec).withCapacity(1);
+        if hasCtx {
+            ct := sema_types.ensureContextType(ctx) ?? {
+                bParams.deinit();
+                return;
+            };
+            bParams.append(sxir.ParamRec{ name = tt.internString("__ctx"), ty = tt.pointerTo(ct) });
+        }
+        bodyFid := ctx.irMod.declareFunc("__sx_test_body", bParams.items, failTy, hasCtx, .default_cc, .internal);
+        ctx.syncFuncInfo(bodyFid, "__sx_test_body", bParams.items, failTy, hasCtx, false, false);
+        bParams.deinit();
+
+        noTys : [0]u32 = .[];
+        noArgs : [0]u32 = .[];
+        ctx.fnState = sema_ctx.FnState{
+            active = true,
+            fid = bodyFid,
+            modId = 0,
+            scopeId = targetScope,
+            retTy = failTy,
+            hasImplicitCtx = hasCtx,
+            ctxPtrRef = if hasCtx then 0 as u32 else null,
+            declPath = buildDeclPath(ctx, 0, targetScope, td.name),
+            declNodeId = spec.testNodeId,
+        };
+        _ = ctx.builder.enterFunction(bodyFid);
+        bEntry := ctx.builder.appendBlock("entry", noTys[0..0]);
+        ctx.builder.switchToBlock(bEntry);
+        ctx.pushScope();
+        _ = lowerExpr(ctx, td.body, ir_types.TYPE_VOID);
+        if !ctx.hasErr() and !ctx.builder.isDead() {
+            runDefersDownTo(ctx, 0);
+            if !ctx.hasErr() and !ctx.builder.isDead() {
+                okFs : [2]u32 = .[ ctx.builder.constNull(ir_types.TYPE_VOID), ctx.builder.constNull(anyErrTy) ];
+                ctx.builder.ret(ctx.builder.structInit(failTy, okFs[0..2]));
+            }
+        }
+        ctx.popScope();
+        ctx.fnState.active = false;
+        if ctx.hasErr() { return; }
+
+        noParams : [0]sxir.ParamRec = .[];
+        mainFid := ctx.irMod.declareFunc("main", noParams[0..0], ir_types.TYPE_I32, false, .default_cc, .external);
+        ctx.syncFuncInfo(mainFid, "main", noParams[0..0], ir_types.TYPE_I32, false, false, false);
+
+        ctx.fnState = sema_ctx.FnState{
+            active = true,
+            fid = mainFid,
+            modId = 0,
+            scopeId = entryScope,
+            retTy = ir_types.TYPE_I32,
+            hasImplicitCtx = false,
+            declPath = buildDeclPath(ctx, 0, entryScope, "main"),
+            declNodeId = spec.testNodeId,
+        };
+        _ = ctx.builder.enterFunction(mainFid);
+        mEntry := ctx.builder.appendBlock("entry", noTys[0..0]);
+        ctx.builder.switchToBlock(mEntry);
+        ctx.pushScope();
+
+        if ctx.syms.hasContextStruct {
+            ctx.fnState.ctxPtrRef = initDefaultContextInMain(ctx);
+            if ctx.hasErr() {
+                ctx.popScope();
+                ctx.fnState.active = false;
+                return;
+            }
+        }
+        if igFid := ctx.initGlobalsFid {
+            igFi := ctx.funcs.items[igFid as i64];
+            if igFi.hasImplicitCtx {
+                if cp := ctx.fnState.ctxPtrRef {
+                    igArgs : [1]u32 = .[ cp ];
+                    _ = ctx.builder.call(ir_types.TYPE_VOID, igFid, igArgs[0..1]);
+                }
+            } else {
+                _ = ctx.builder.call(ir_types.TYPE_VOID, igFid, noArgs[0..0]);
+            }
+        }
+
+        callRes : u32 = 0;
+        if hasCtx {
+            if cp := ctx.fnState.ctxPtrRef {
+                uArgs : [1]u32 = .[ cp ];
+                callRes = ctx.builder.call(failTy, bodyFid, uArgs[0..1]);
+            } else {
+                callRes = ctx.builder.call(failTy, bodyFid, noArgs[0..0]);
+            }
+        } else {
+            callRes = ctx.builder.call(failTy, bodyFid, noArgs[0..0]);
+        }
+
+        errRef := ctx.builder.structGet(anyErrTy, callRes, 1, failTy);
+        tagVal := readErrorTag(ctx, sema_ctx.ExprVal{ ref = errRef, ty = anyErrTy });
+        hasErr := ctx.builder.binOp(.cmp_ne, ir_types.TYPE_BOOL, tagVal, ctx.builder.constInt(ir_types.TYPE_U32, 0));
+
+        errBlk := ctx.builder.appendBlock("test_err", noTys[0..0]);
+        okBlk := ctx.builder.appendBlock("test_ok", noTys[0..0]);
+        ctx.builder.condBr(hasErr, errBlk, noArgs[0..0], okBlk, noArgs[0..0]);
+
+        ctx.builder.switchToBlock(errBlk);
+        errNm := ctx.builder.unOp(.error_name_get, ir_types.TYPE_STRING, errRef);
+        skipStr := ctx.builder.constString(ir_types.TYPE_STRING, "TestError.Skipped");
+        isSkip := ctx.builder.seqCmp(.str_eq, errNm, skipStr, 1);
+        skipBlk := ctx.builder.appendBlock("test_skip", noTys[0..0]);
+        failBlk := ctx.builder.appendBlock("test_fail", noTys[0..0]);
+        ctx.builder.condBr(isSkip, skipBlk, noArgs[0..0], failBlk, noArgs[0..0]);
+
+        writeFid := ctx.ensureWriteExtern();
+
+        ctx.builder.switchToBlock(skipBlk);
+        emitWriteTextToFd(ctx, writeFid, TEST_OUTCOME_FD, TEST_OUTCOME_SKIP);
+        ctx.builder.ret(ctx.builder.constInt(ir_types.TYPE_I32, 0));
+
+        ctx.builder.switchToBlock(failBlk);
+        failStr := ctx.builder.constString(ir_types.TYPE_STRING, "TestError.Failed");
+        isStdFail := ctx.builder.seqCmp(.str_eq, errNm, failStr, 1);
+        printBlk := ctx.builder.appendBlock("test_print_err", noTys[0..0]);
+        exitFailBlk := ctx.builder.appendBlock("test_exit_fail", noTys[0..0]);
+        ctx.builder.condBr(isStdFail, exitFailBlk, noArgs[0..0], printBlk, noArgs[0..0]);
+
+        ctx.builder.switchToBlock(printBlk);
+        emitWriteTextToFd(ctx, writeFid, 2, "unhandled error: ");
+        fd2 := ctx.builder.constInt(ir_types.TYPE_I32, 2);
+        mpU8 := tt.manyPointerTo(ir_types.TYPE_U8, null);
+        pVoid := tt.pointerTo(ir_types.TYPE_VOID);
+        nmP := ctx.builder.conv(.bitcast, ctx.builder.dataPtr(mpU8, errNm), mpU8, pVoid);
+        nmA : [3]u32 = .[ fd2, nmP, ctx.builder.length(ir_types.TYPE_I64, errNm) ];
+        _ = ctx.builder.call(ir_types.TYPE_ISIZE, writeFid, nmA[0..3]);
+        emitWriteTextToFd(ctx, writeFid, 2, "\n");
+        ctx.builder.br(exitFailBlk, noArgs[0..0]);
+
+        ctx.builder.switchToBlock(exitFailBlk);
+        emitWriteTextToFd(ctx, writeFid, TEST_OUTCOME_FD, TEST_OUTCOME_FAIL);
+        ctx.builder.ret(ctx.builder.constInt(ir_types.TYPE_I32, 1));
+
+        ctx.builder.switchToBlock(okBlk);
+        emitWriteTextToFd(ctx, writeFid, TEST_OUTCOME_FD, TEST_OUTCOME_PASS);
+        ctx.builder.ret(ctx.builder.constInt(ir_types.TYPE_I32, 0));
+
+        ctx.popScope();
+        ctx.fnState.active = false;
+    }
+
+    private lowerProgramWithTest :: (g: *imports.ProgramGraph, testSpec: ?TestTarget) -> LowerResult {
         syms := symbols.SymbolTable.build(g);
         if msg := syms.errMsg {
             return .err(msg);
@@ -13542,19 +13747,26 @@ sema_lower :: scope {
         entryScope := syms.modRootScope.items[0];
         emptySub := sema_ctx.TypeSubst{};
 
-        mainDecl := syms.lookup(entryScope, "main") ?? {
-            return .err(concat(g.modules.items[0].path, ": error: missing 'main' function"));
-        };
-        resolvedMain := sema_types.followDeclAlias(*ctx, mainDecl) ?? {
-            return .err("cyclic alias for 'main'");
-        };
-        if resolvedMain.kind != .fn_d {
-            return .err("'main' must be a function");
-        }
+        if ts := testSpec {
+            lowerTestEntry(*ctx, entryScope, ts);
+            if msg := ctx.errMsg {
+                return .err(msg);
+            }
+        } else {
+            mainDecl := syms.lookup(entryScope, "main") ?? {
+                return .err(concat(g.modules.items[0].path, ": error: missing 'main' function"));
+            };
+            resolvedMain := sema_types.followDeclAlias(*ctx, mainDecl) ?? {
+                return .err("cyclic alias for 'main'");
+            };
+            if resolvedMain.kind != .fn_d {
+                return .err("'main' must be a function");
+            }
 
-        _ = ensureFunction(*ctx, resolvedMain.modId, resolvedMain.scopeId, resolvedMain.nodeId, *emptySub, null);
-        if msg := ctx.errMsg {
-            return .err(msg);
+            _ = ensureFunction(*ctx, resolvedMain.modId, resolvedMain.scopeId, resolvedMain.nodeId, *emptySub, null);
+            if msg := ctx.errMsg {
+                return .err(msg);
+            }
         }
 
         ctx.fnState = sema_ctx.FnState{
@@ -13626,5 +13838,13 @@ sema_lower :: scope {
             return .err(msg);
         }
         return .ok(irMod);
+    }
+
+    lowerProgram :: (g: *imports.ProgramGraph) -> LowerResult {
+        return lowerProgramWithTest(g, null);
+    }
+
+    lowerTestProgram :: (g: *imports.ProgramGraph, spec: TestTarget) -> LowerResult {
+        return lowerProgramWithTest(g, spec);
     }
 }
