@@ -431,6 +431,19 @@ sema_ct :: scope {
         flow: FlowKind = .normal;
     }
 
+    ByteSpanPlace :: struct {
+        bufCell: i64 = 0;
+        byteOff: i64 = 0;
+        pointeeTy: u32 = 0;
+    }
+
+    PlaceTarget :: enum {
+        cell: i64;
+        byte_span: ByteSpanPlace;
+        invalid;
+        flow_stop: EvalResult;
+    }
+
     EvalCondProof :: struct {
         presentOnTrue: List(string) = .{};
         presentOnFalse: List(string) = .{};
@@ -1070,6 +1083,154 @@ sema_ct :: scope {
             }
         }
 
+        pointeeTypeOf :: (self: *Evaluator, ptrVal: EvalVal) -> ?u32 {
+            tt := *self.ctx.irMod.types;
+            pt := ptrVal.typeId ?? return null;
+            pk := tt.kindOf(pt);
+            if pk != .pointer and pk != .many_pointer { return null; }
+            et := tt.types.items[pt as i64].elemTy;
+            if et == ir_types.TYPE_VOID or tt.kindOf(et) == .unresolved { return null; }
+            return et;
+        }
+
+        isByteBackedAgg :: (self: *Evaluator, cellId: i64) -> bool {
+            if cellId < 0 or cellId >= self.cells.len { return false; }
+            bc := self.cells.items[cellId];
+            if bc.kind != .agg_v or bc.elems.len == 0 { return false; }
+            if st := bc.elemStride {
+                if st != 1 { return false; }
+                e0 := self.cells.items[bc.elems.items[0]];
+                return e0.kind == .int_v and (e0.typeId == null or e0.typeId?! == ir_types.TYPE_U8);
+            }
+            return false;
+        }
+
+        byteOverlayPointee :: (self: *Evaluator, ptrVal: EvalVal) -> ?u32 {
+            if ptrVal.kind != .ptr_v or !ptrVal.boolVal { return null; }
+            if !self.isByteBackedAgg(ptrVal.cellId) { return null; }
+            et := self.pointeeTypeOf(ptrVal) ?? return null;
+            if et == ir_types.TYPE_U8 { return null; }
+            return et;
+        }
+
+        hasStrideMismatch :: (self: *Evaluator, ptrVal: EvalVal) -> bool {
+            if ptrVal.kind != .ptr_v or !ptrVal.boolVal { return false; }
+            if ptrVal.cellId < 0 or ptrVal.cellId >= self.cells.len { return false; }
+            bc := self.cells.items[ptrVal.cellId];
+            if bc.kind != .agg_v { return false; }
+            st := bc.elemStride ?? return false;
+            et := self.pointeeTypeOf(ptrVal) ?? return false;
+            pSz := self.ctx.irMod.types.sizeOf(et) as i64;
+            return pSz > 0 and st != pSz;
+        }
+
+        scalarToLeBytes :: (self: *Evaluator, val: EvalVal, targetTy: u32, out: []u8) -> ?i64 {
+            tt := *self.ctx.irMod.types;
+            sz := tt.sizeOf(targetTy) as i64;
+            if sz < 1 or sz > 8 or out.len < sz { return null; }
+            cv := self.evalCoerceVal(self.cloneVal(val), targetTy);
+            k := tt.kindOf(targetTy);
+            bits : u64 = 0;
+            if tt.isInt(targetTy) {
+                if cv.kind != .int_v { return null; }
+                bits = @reinterpret(u64, cv.intVal);
+            } else if k == .bool {
+                if cv.kind != .bool_v { return null; }
+                bits = if cv.boolVal then 1 else 0;
+            } else if tt.isFloat(targetTy) {
+                if cv.kind != .float_v { return null; }
+                if sz == 4 {
+                    bits = @reinterpret(u32, cv.floatVal as f32) as u64;
+                } else if sz == 8 {
+                    bits = @reinterpret(u64, cv.floatVal);
+                } else {
+                    return null;
+                }
+            } else if k == .enum_ty {
+                if tt.types.items[targetTy as i64].hasPayload or cv.kind != .enum_v { return null; }
+                bits = @reinterpret(u64, cv.intVal);
+            } else if k == .error_ty {
+                if cv.kind != .err_v { return null; }
+                bits = @reinterpret(u64, cv.intVal);
+            } else if k == .pointer or k == .many_pointer {
+                if cv.kind == .null_v {
+                    bits = 0;
+                } else if cv.kind == .ptr_v {
+                    addr := ((cv.cellId + 1) * SYNTH_ADDR_STRIDE) + cv.ptrOffset;
+                    bits = @reinterpret(u64, addr);
+                } else {
+                    return null;
+                }
+            } else {
+                return null;
+            }
+            bi : i64 = 0;
+            while bi < sz {
+                out[bi] = ((bits >> ((bi * 8) as u64)) & 0xFF) as u8;
+                bi += 1;
+            }
+            return sz;
+        }
+
+        scalarFromLeBytes :: (self: *Evaluator, bufCell: i64, byteOff: i64, targetTy: u32) -> ?EvalVal {
+            tt := *self.ctx.irMod.types;
+            sz := tt.sizeOf(targetTy) as i64;
+            if sz < 1 or sz > 8 { return null; }
+            if bufCell < 0 or bufCell >= self.cells.len { return null; }
+            if byteOff < 0 or byteOff + sz > self.cells.items[bufCell].elems.len { return null; }
+            bits : u64 = 0;
+            bi : i64 = 0;
+            while bi < sz {
+                ec := self.cells.items[bufCell].elems.items[byteOff + bi];
+                b := @reinterpret(u64, self.cells.items[ec].intVal) & 0xFF;
+                bits = bits | (b << ((bi * 8) as u64));
+                bi += 1;
+            }
+            k := tt.kindOf(targetTy);
+            if tt.isInt(targetTy) {
+                iv := castIntWidth(tt, @reinterpret(i64, bits), targetTy);
+                return EvalVal{ kind = .int_v, intVal = iv, isUnsigned = tt.isUnsigned(targetTy), typeId = targetTy };
+            }
+            if k == .bool {
+                return EvalVal{ kind = .bool_v, boolVal = (bits & 1) != 0, typeId = ir_types.TYPE_BOOL };
+            }
+            if tt.isFloat(targetTy) {
+                if sz == 4 {
+                    f := @reinterpret(f32, (bits & 0xFFFFFFFF) as u32);
+                    return EvalVal{ kind = .float_v, floatVal = f as f64, typeId = ir_types.TYPE_F32 };
+                }
+                if sz == 8 {
+                    return EvalVal{ kind = .float_v, floatVal = @reinterpret(f64, bits), typeId = ir_types.TYPE_F64 };
+                }
+                return null;
+            }
+            if k == .enum_ty {
+                if tt.types.items[targetTy as i64].hasPayload { return null; }
+                return EvalVal{ kind = .enum_v, intVal = @reinterpret(i64, bits), typeId = targetTy };
+            }
+            if k == .error_ty {
+                return EvalVal{ kind = .err_v, intVal = @reinterpret(i64, bits), typeId = targetTy };
+            }
+            if k == .pointer or k == .many_pointer {
+                return self.evalReinterpret(targetTy, EvalVal{ kind = .int_v, intVal = @reinterpret(i64, bits), isUnsigned = true, typeId = ir_types.TYPE_U64 });
+            }
+            return null;
+        }
+
+        storeScalarBytes :: (self: *Evaluator, bufCell: i64, byteOff: i64, val: EvalVal, targetTy: u32) -> bool {
+            buf : [8]u8 = ---;
+            sz := self.scalarToLeBytes(val, targetTy, buf[0..8]) ?? return false;
+            if bufCell < 0 or bufCell >= self.cells.len { return false; }
+            if byteOff < 0 or byteOff + sz > self.cells.items[bufCell].elems.len { return false; }
+            bi : i64 = 0;
+            while bi < sz {
+                ec := self.cells.items[bufCell].elems.items[byteOff + bi];
+                self.cells.items[ec] = EvalVal{ kind = .int_v, intVal = buf[bi] as i64, isUnsigned = true, typeId = ir_types.TYPE_U8 };
+                bi += 1;
+            }
+            return true;
+        }
+
         stringToByteCell :: (self: *Evaluator, s: string) -> i64 {
             out := EvalVal{ kind = .agg_v, intVal = s.len + 1, isRawHeap = true, elemStride = 1 };
             i : i64 = 0;
@@ -1350,6 +1511,8 @@ sema_ct :: scope {
                     }
                     elemTy := tt.types.items[dstTy as i64].elemTy;
                     coerced := self.cloneVal(v);
+                    elemSz := tt.sizeOf(elemTy) as i64;
+                    coerced.elemStride = if elemSz > 0 then elemSz else 1;
                     ei : i64 = 0;
                     while ei < coerced.elems.len {
                         cid := coerced.elems.items[ei];
@@ -1884,6 +2047,9 @@ sema_ct :: scope {
                     if r.flow != .normal { return null; }
                     if r.val.kind == .ptr_v {
                         if r.val.boolVal {
+                            if self.byteOverlayPointee(r.val) != null or self.hasStrideMismatch(r.val) {
+                                return null;
+                            }
                             bc := self.cells.items[r.val.cellId];
                             if bc.kind == .agg_v and r.val.ptrOffset >= 0 and r.val.ptrOffset < bc.elems.len {
                                 return bc.elems.items[r.val.ptrOffset];
@@ -1982,6 +2148,9 @@ sema_ct :: scope {
                     }
                     if baseVal.kind == .ptr_v {
                         if baseVal.boolVal {
+                            if self.byteOverlayPointee(baseVal) != null or self.hasStrideMismatch(baseVal) {
+                                return null;
+                            }
                             target := self.cells.items[baseVal.cellId];
                             eff := baseVal.ptrOffset + pos;
                             if target.kind == .agg_v and eff >= 0 and eff < target.elems.len {
@@ -2052,6 +2221,100 @@ sema_ct :: scope {
             }
         }
 
+        evalAssignTarget :: (self: *Evaluator, modId: u32, scopeId: u32, nid: ast.NodeId, env: *List(Binding)) -> PlaceTarget {
+            tree := self.ctx.treeOf(modId);
+            nd := tree.nodes.items[nid as i64].data;
+            match nd {
+                case .deref_expr: |inner| {
+                    r := self.evalNode(modId, scopeId, inner, env);
+                    if r.flow != .normal { return .flow_stop(r); }
+                    if r.val.kind != .ptr_v { return .invalid; }
+                    if r.val.boolVal {
+                        if et := self.byteOverlayPointee(r.val) {
+                            return .byte_span(ByteSpanPlace{ bufCell = r.val.cellId, byteOff = r.val.ptrOffset, pointeeTy = et });
+                        }
+                        if self.hasStrideMismatch(r.val) {
+                            return .invalid;
+                        }
+                        bc := self.cells.items[r.val.cellId];
+                        if bc.kind == .agg_v and r.val.ptrOffset >= 0 and r.val.ptrOffset < bc.elems.len {
+                            return .cell(bc.elems.items[r.val.ptrOffset]);
+                        }
+                        return .invalid;
+                    }
+                    return .cell(r.val.cellId);
+                }
+                case .index_expr: |idx| {
+                    ix := tree.indexExprs.items[idx as i64];
+                    ir := self.evalNode(modId, scopeId, ix.index, env);
+                    if ir.flow != .normal { return .flow_stop(ir); }
+                    pos := ir.val.intVal;
+                    baseVal := EvalVal{};
+                    baseCell : i64 = 0;
+                    if bc := self.evalPlace(modId, scopeId, ix.object, env) {
+                        baseCell = bc;
+                        baseVal = self.cells.items[bc];
+                    } else {
+                        r := self.evalNode(modId, scopeId, ix.object, env);
+                        if r.flow != .normal { return .flow_stop(r); }
+                        baseVal = r.val;
+                        if r.val.kind == .ptr_v {
+                            baseCell = r.val.cellId;
+                        } else {
+                            baseCell = self.allocCell(r.val);
+                        }
+                    }
+                    if baseVal.kind == .ptr_v {
+                        if baseVal.boolVal {
+                            if et := self.byteOverlayPointee(baseVal) {
+                                pSz := self.ctx.irMod.types.sizeOf(et) as i64;
+                                if pSz < 1 { return .invalid; }
+                                return .byte_span(ByteSpanPlace{ bufCell = baseVal.cellId, byteOff = baseVal.ptrOffset + pos * pSz, pointeeTy = et });
+                            }
+                            if self.hasStrideMismatch(baseVal) {
+                                return .invalid;
+                            }
+                            target := self.cells.items[baseVal.cellId];
+                            eff := baseVal.ptrOffset + pos;
+                            if target.kind == .agg_v and eff >= 0 and eff < target.elems.len {
+                                return .cell(target.elems.items[eff]);
+                            }
+                            return .invalid;
+                        }
+                        if pos == 0 {
+                            if self.cells.items[baseVal.cellId].kind == .agg_v and self.cells.items[baseVal.cellId].elems.len > 0 {
+                                return .cell(self.cells.items[baseVal.cellId].elems.items[0]);
+                            }
+                            return .cell(baseVal.cellId);
+                        }
+                        baseCell = baseVal.cellId;
+                        baseVal = self.cells.items[baseCell];
+                    }
+                    if baseVal.kind == .slice_v {
+                        if bc := baseVal.backingCell {
+                            eff := baseVal.ptrOffset + pos;
+                            if eff >= 0 and eff < self.cells.items[bc].elems.len {
+                                return .cell(self.cells.items[bc].elems.items[eff]);
+                            }
+                        }
+                        return .invalid;
+                    }
+                    if self.cells.items[baseCell].kind == .agg_v {
+                        if pos >= 0 and pos < self.cells.items[baseCell].elems.len {
+                            return .cell(self.cells.items[baseCell].elems.items[pos]);
+                        }
+                    }
+                    return .invalid;
+                }
+                else: {
+                    if cid := self.evalPlace(modId, scopeId, nid, env) {
+                        return .cell(cid);
+                    }
+                    return .invalid;
+                }
+            }
+        }
+
         evalAddrOfExpr :: (self: *Evaluator, modId: u32, scopeId: u32, opNode: ast.NodeId, env: *List(Binding)) -> EvalResult {
             tree := self.ctx.treeOf(modId);
             match tree.nodes.items[opNode as i64].data {
@@ -2081,16 +2344,34 @@ sema_ct :: scope {
                                 }
                             }
                             if bv.boolVal {
-                                return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = bv.cellId, ptrOffset = bv.ptrOffset + pos, boolVal = true } };
+                                step : i64 = 1;
+                                if et := self.byteOverlayPointee(bv) {
+                                    pSz := self.ctx.irMod.types.sizeOf(et) as i64;
+                                    if pSz > 0 { step = pSz; }
+                                }
+                                return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = bv.cellId, ptrOffset = bv.ptrOffset + pos * step, boolVal = true, typeId = bv.typeId } };
                             }
                         }
                         if bv.kind == .slice_v {
                             if sc := bv.backingCell {
-                                return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = sc, ptrOffset = bv.ptrOffset + pos, boolVal = true } };
+                                mpTy : ?u32 = null;
+                                if st := bv.typeId {
+                                    if self.ctx.irMod.types.kindOf(st) == .slice {
+                                        mpTy = self.ctx.irMod.types.manyPointerTo(self.ctx.irMod.types.types.items[st as i64].elemTy, null);
+                                    }
+                                }
+                                return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = sc, ptrOffset = bv.ptrOffset + pos, boolVal = true, typeId = mpTy } };
                             }
                         }
                         if bv.kind == .agg_v {
-                            return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = bc, ptrOffset = pos, boolVal = true } };
+                            mpTy : ?u32 = null;
+                            if at := bv.typeId {
+                                ak := self.ctx.irMod.types.kindOf(at);
+                                if ak == .array or ak == .vector {
+                                    mpTy = self.ctx.irMod.types.manyPointerTo(self.ctx.irMod.types.types.items[at as i64].elemTy, null);
+                                }
+                            }
+                            return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = bc, ptrOffset = pos, boolVal = true, typeId = mpTy } };
                         }
                     } else {
                         objRes := self.evalNode(modId, scopeId, ix.object, env);
@@ -2114,12 +2395,23 @@ sema_ct :: scope {
                                 }
                             }
                             if objRes.val.boolVal {
-                                return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = objRes.val.cellId, ptrOffset = objRes.val.ptrOffset + pos, boolVal = true } };
+                                step : i64 = 1;
+                                if et := self.byteOverlayPointee(objRes.val) {
+                                    pSz := self.ctx.irMod.types.sizeOf(et) as i64;
+                                    if pSz > 0 { step = pSz; }
+                                }
+                                return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = objRes.val.cellId, ptrOffset = objRes.val.ptrOffset + pos * step, boolVal = true, typeId = objRes.val.typeId } };
                             }
                         }
                         if objRes.val.kind == .slice_v {
                             if sc := objRes.val.backingCell {
-                                return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = sc, ptrOffset = objRes.val.ptrOffset + pos, boolVal = true } };
+                                mpTy : ?u32 = null;
+                                if st := objRes.val.typeId {
+                                    if self.ctx.irMod.types.kindOf(st) == .slice {
+                                        mpTy = self.ctx.irMod.types.manyPointerTo(self.ctx.irMod.types.types.items[st as i64].elemTy, null);
+                                    }
+                                }
+                                return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = sc, ptrOffset = objRes.val.ptrOffset + pos, boolVal = true, typeId = mpTy } };
                             }
                         }
                     }
@@ -5037,6 +5329,17 @@ sema_ct :: scope {
                     if r.flow != .normal { return r; }
                     if r.val.kind == .ptr_v {
                         if r.val.boolVal {
+                            if et := self.byteOverlayPointee(r.val) {
+                                if sv := self.scalarFromLeBytes(r.val.cellId, r.val.ptrOffset, et) {
+                                    return EvalResult{ val = sv };
+                                }
+                                self.errMsg = "@run: unsupported typed dereference over byte buffer";
+                                return EvalResult{ flow = .failed };
+                            }
+                            if self.hasStrideMismatch(r.val) {
+                                self.errMsg = "@run: unsupported typed dereference with mismatched element stride";
+                                return EvalResult{ flow = .failed };
+                            }
                             bc := self.cells.items[r.val.cellId];
                             if bc.kind == .agg_v and r.val.ptrOffset >= 0 and r.val.ptrOffset < bc.elems.len {
                                 return EvalResult{ val = self.cloneVal(self.cells.items[bc.elems.items[r.val.ptrOffset]]) };
@@ -5583,60 +5886,99 @@ sema_ct :: scope {
                         }
                         else: {}
                     }
-                    pl := self.evalPlace(modId, scopeId, asg.target, env) ?? {
-                        self.errMsg = "@run: invalid assignment target";
-                        return EvalResult{ flow = .failed };
-                    };
-                    vr := self.evalNode(modId, scopeId, asg.value, env);
-                    if vr.flow != .normal { return vr; }
-                    match tree.nodes.items[asg.target as i64].data {
-                        case .identifier: |idIdx| { self.clearProvenPresent(tree.identifiers.items[idIdx as i64].name); }
-                        else: {}
-                    }
-                    if asg.op == .assign {
-                        nv := self.cloneVal(vr.val);
-                        if self.cells.items[pl].kind == .any_v {
-                            if nv.kind == .any_v {
-                                self.cells.items[pl] = nv;
-                            } else {
-                                vTy := self.inferValTypeId(nv);
-                                ac := self.allocCell(nv);
-                                self.cells.items[pl] = EvalVal{ kind = .any_v, cellId = ac, typeId = vTy };
+                    tgt := self.evalAssignTarget(modId, scopeId, asg.target, env);
+                    match tgt {
+                        case .flow_stop: |fr| return fr;
+                        case .invalid: {
+                            self.errMsg = "@run: invalid assignment target";
+                            return EvalResult{ flow = .failed };
+                        }
+                        case .byte_span: |bs| {
+                            vr := self.evalNode(modId, scopeId, asg.value, env);
+                            if vr.flow != .normal { return vr; }
+                            nv := vr.val;
+                            if asg.op != .assign {
+                                cur := self.scalarFromLeBytes(bs.bufCell, bs.byteOff, bs.pointeeTy) ?? {
+                                    self.errMsg = "@run: unsupported typed compound assignment over byte buffer";
+                                    return EvalResult{ flow = .failed };
+                                };
+                                bop : ast.BinOp = .add;
+                                match asg.op {
+                                    case .add_assign: { bop = .add; }
+                                    case .sub_assign: { bop = .sub; }
+                                    case .mul_assign: { bop = .mul; }
+                                    case .div_assign: { bop = .div; }
+                                    case .mod_assign: { bop = .mod; }
+                                    case .and_assign: { bop = .bit_and; }
+                                    case .or_assign: { bop = .bit_or; }
+                                    case .xor_assign: { bop = .bit_xor; }
+                                    case .shl_assign: { bop = .shl; }
+                                    case .shr_assign: { bop = .shr; }
+                                    else: { bop = .add; }
+                                }
+                                br := self.evalBinaryVals(bop, cur, vr.val);
+                                if br.flow != .normal { return br; }
+                                nv = br.val;
                             }
-                        } else {
+                            if !self.storeScalarBytes(bs.bufCell, bs.byteOff, nv, bs.pointeeTy) {
+                                self.errMsg = "@run: unsupported typed store over byte buffer";
+                                return EvalResult{ flow = .failed };
+                            }
+                            return EvalResult{ val = EvalVal{ kind = .void_v } };
+                        }
+                        case .cell: |pl| {
+                            vr := self.evalNode(modId, scopeId, asg.value, env);
+                            if vr.flow != .normal { return vr; }
+                            match tree.nodes.items[asg.target as i64].data {
+                                case .identifier: |idIdx| { self.clearProvenPresent(tree.identifiers.items[idIdx as i64].name); }
+                                else: {}
+                            }
+                            if asg.op == .assign {
+                                nv := self.cloneVal(vr.val);
+                                if self.cells.items[pl].kind == .any_v {
+                                    if nv.kind == .any_v {
+                                        self.cells.items[pl] = nv;
+                                    } else {
+                                        vTy := self.inferValTypeId(nv);
+                                        ac := self.allocCell(nv);
+                                        self.cells.items[pl] = EvalVal{ kind = .any_v, cellId = ac, typeId = vTy };
+                                    }
+                                } else {
+                                    if pt := self.cells.items[pl].typeId {
+                                        nv = self.evalCoerceVal(nv, pt);
+                                    }
+                                    if self.cells.items[pl].kind == .opt_v and self.cells.items[pl].boolVal and nv.kind == .opt_v and nv.boolVal {
+                                        self.cells.items[self.cells.items[pl].cellId] = self.cells.items[nv.cellId];
+                                    } else {
+                                        self.cells.items[pl] = nv;
+                                    }
+                                }
+                                return EvalResult{ val = EvalVal{ kind = .void_v } };
+                            }
+                            bop : ast.BinOp = .add;
+                            match asg.op {
+                                case .add_assign: { bop = .add; }
+                                case .sub_assign: { bop = .sub; }
+                                case .mul_assign: { bop = .mul; }
+                                case .div_assign: { bop = .div; }
+                                case .mod_assign: { bop = .mod; }
+                                case .and_assign: { bop = .bit_and; }
+                                case .or_assign: { bop = .bit_or; }
+                                case .xor_assign: { bop = .bit_xor; }
+                                case .shl_assign: { bop = .shl; }
+                                case .shr_assign: { bop = .shr; }
+                                else: { bop = .add; }
+                            }
+                            br := self.evalBinaryVals(bop, self.cells.items[pl], vr.val);
+                            if br.flow != .normal { return br; }
+                            nv := br.val;
                             if pt := self.cells.items[pl].typeId {
                                 nv = self.evalCoerceVal(nv, pt);
                             }
-                            if self.cells.items[pl].kind == .opt_v and self.cells.items[pl].boolVal and nv.kind == .opt_v and nv.boolVal {
-                                self.cells.items[self.cells.items[pl].cellId] = self.cells.items[nv.cellId];
-                            } else {
-                                self.cells.items[pl] = nv;
-                            }
+                            self.cells.items[pl] = nv;
+                            return EvalResult{ val = EvalVal{ kind = .void_v } };
                         }
-                        return EvalResult{ val = EvalVal{ kind = .void_v } };
                     }
-                    bop : ast.BinOp = .add;
-                    match asg.op {
-                        case .add_assign: { bop = .add; }
-                        case .sub_assign: { bop = .sub; }
-                        case .mul_assign: { bop = .mul; }
-                        case .div_assign: { bop = .div; }
-                        case .mod_assign: { bop = .mod; }
-                        case .and_assign: { bop = .bit_and; }
-                        case .or_assign: { bop = .bit_or; }
-                        case .xor_assign: { bop = .bit_xor; }
-                        case .shl_assign: { bop = .shl; }
-                        case .shr_assign: { bop = .shr; }
-                        else: { bop = .add; }
-                    }
-                    br := self.evalBinaryVals(bop, self.cells.items[pl], vr.val);
-                    if br.flow != .normal { return br; }
-                    nv := br.val;
-                    if pt := self.cells.items[pl].typeId {
-                        nv = self.evalCoerceVal(nv, pt);
-                    }
-                    self.cells.items[pl] = nv;
-                    return EvalResult{ val = EvalVal{ kind = .void_v } };
                 }
                 case .return_expr: |valOpt| {
                     if vn := valOpt {
@@ -6200,6 +6542,17 @@ sema_ct :: scope {
                         }
                     }
                     if objRes.val.kind == .ptr_v and objRes.val.cellId >= 0 and objRes.val.cellId < self.cells.len {
+                        if et := self.byteOverlayPointee(objRes.val) {
+                            pSz := self.ctx.irMod.types.sizeOf(et) as i64;
+                            if pSz >= 1 {
+                                byteOff := objRes.val.ptrOffset + pos * pSz;
+                                if sv := self.scalarFromLeBytes(objRes.val.cellId, byteOff, et) {
+                                    return EvalResult{ val = sv };
+                                }
+                            }
+                            self.errMsg = "@run: cannot read typed index over byte buffer";
+                            return EvalResult{ flow = .failed };
+                        }
                         byteIdx := objRes.val.ptrOffset + pos;
                         if byteIdx >= 0 {
                             tt := *self.ctx.irMod.types;
