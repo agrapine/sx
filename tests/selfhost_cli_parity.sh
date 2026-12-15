@@ -246,21 +246,34 @@ PY
 # 4. Verify `sx-boot ir` emits valid LLVM 22 textual IR to stdout.
 "$WORK/sx-boot" ir --opt 0 examples/basic/0011-basic-stdout.sx > "$WORK/stdout_ex.ll"
 grep -q "define i32 @main()" "$WORK/stdout_ex.ll"
-if [ -n "$OPT_BIN" ]; then
-    "$OPT_BIN" --passes=verify -disable-output "$WORK/stdout_ex.ll"
-fi
 LLVM_LDFLAGS=""
 if [ "$HOST_OS" = "Linux" ]; then LLVM_LDFLAGS="-lm"; fi
-"$CLANG_BIN" -Wno-override-module -O2 "$WORK/stdout_ex.ll" -o "$WORK/stdout_ex_boot" $LLVM_LDFLAGS
 sx_build examples/basic/0011-basic-stdout.sx "$WORK/stdout_ex_ref"
-"$WORK/stdout_ex_boot" > "$WORK/stdout_ex_boot.out"
 "$WORK/stdout_ex_ref" > "$WORK/stdout_ex_ref.out"
+if [ -n "$OPT_BIN" ]; then
+    "$OPT_BIN" --passes=verify -disable-output "$WORK/stdout_ex.ll"
+    IR_TMP="$WORK/ir_tmp"
+    mkdir -p "$IR_TMP"
+    TMPDIR="$IR_TMP" LLVM_OPT="$OPT_BIN" "$WORK/sx-boot" ir --opt 2 examples/basic/0011-basic-stdout.sx > "$WORK/stdout_ex_o2.ll"
+    "$OPT_BIN" --passes=verify -disable-output "$WORK/stdout_ex_o2.ll"
+    o0_lines="$(wc -l < "$WORK/stdout_ex.ll" | tr -d ' ')"
+    o2_lines="$(wc -l < "$WORK/stdout_ex_o2.ll" | tr -d ' ')"
+    if cmp -s "$WORK/stdout_ex.ll" "$WORK/stdout_ex_o2.ll" || [ "$o2_lines" -ge "$o0_lines" ] || [ -n "$(ls -A "$IR_TMP")" ]; then
+        echo "FAIL [ir --opt 2]: o0=$o0_lines o2=$o2_lines leftover='$(ls -A "$IR_TMP")'" >&2
+        exit 1
+    fi
+    "$CLANG_BIN" -Wno-override-module -O0 "$WORK/stdout_ex_o2.ll" -o "$WORK/stdout_ex_o2_boot" $LLVM_LDFLAGS
+    "$WORK/stdout_ex_o2_boot" > "$WORK/stdout_ex_o2_boot.out"
+    cmp -s "$WORK/stdout_ex_o2_boot.out" "$WORK/stdout_ex_ref.out"
+fi
+"$CLANG_BIN" -Wno-override-module -O2 "$WORK/stdout_ex.ll" -o "$WORK/stdout_ex_boot" $LLVM_LDFLAGS
+"$WORK/stdout_ex_boot" > "$WORK/stdout_ex_boot.out"
 cmp -s "$WORK/stdout_ex_boot.out" "$WORK/stdout_ex_ref.out"
 if "$WORK/sx-boot" ir --opt invalid examples/basic/0010-basic-basic.sx >/dev/null 2>&1; then
     echo "FAIL [ir invalid --opt]: unexpectedly succeeded" >&2
     exit 1
 fi
-echo "selfhost_cli_parity: ir LLVM 22 verify + clang -O2 parity OK"
+echo "selfhost_cli_parity: ir LLVM 22 verify + --opt 2 + clang -O2 parity OK"
 
 # 5. Verify `sx-boot run` (args, exit 0, exit 42, and temp cleanup).
 RUN_TMP="$WORK/run_tmp"
