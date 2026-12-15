@@ -1405,6 +1405,7 @@ sema_lower :: scope {
         isRaw := false;
         extName : ?string = null;
         expName : ?string = null;
+        storageAttrs := ast.StorageAttrs{};
         match tree.nodes.items[nodeId as i64].data {
             case .var_decl: |idx| {
                 vd := tree.varDecls.items[idx as i64];
@@ -1416,6 +1417,7 @@ sema_lower :: scope {
                 isRaw = vd.is_raw;
                 extName = vd.extern_name;
                 expName = vd.export_name;
+                storageAttrs = vd.storage;
             }
             case .const_decl: |idx| {
                 cd := tree.constDecls.items[idx as i64];
@@ -1426,6 +1428,7 @@ sema_lower :: scope {
                 isExp = cd.is_export;
                 isRaw = cd.is_raw;
                 expName = cd.export_name;
+                storageAttrs = cd.storage;
             }
             else: return null;
         }
@@ -1527,12 +1530,14 @@ sema_lower :: scope {
             ctx.nextGlobalSeq += 1;
             symName = concat("__g_", concat(gName, concat("_", sema_ctx.SemaCtx.u32Key(seq))));
         }
+        alignOpt := evalStorageAlignOpt(ctx, modId, scopeId, storageAttrs, *emptySub);
         gid := ctx.irMod.addGlobal(sir.GlobalRec{
             name = ctx.irMod.types.internString(symName),
             ty = gTy,
             isExtern = isExt,
             isConst = isConst,
             isExport = isExp,
+            align = alignOpt,
             initVal = initConst,
         });
         ctx.globalByDecl.put(key, gid);
@@ -2133,7 +2138,12 @@ sema_lower :: scope {
                 if uo.op == .xx_op { return null; }
                 if uo.op == .not_op { return ir_types.TYPE_BOOL; }
                 subTy := inferNodeType(ctx, modId, scopeId, uo.operand, subst) ?? return null;
-                if uo.op == .address_of { return ctx.irMod.types.pointerTo(subTy); }
+                if uo.op == .address_of {
+                    match tree.nodes.items[uo.operand as i64].data {
+                        case .index_expr: |_| return ctx.irMod.types.manyPointerTo(subTy, null);
+                        else: return ctx.irMod.types.pointerTo(subTy);
+                    }
+                }
                 return subTy;
             }
             case .binary_op: |idx| {
@@ -4416,6 +4426,7 @@ sema_lower :: scope {
                         }
                     }
                 }
+                varAlignOpt := evalStorageAlignOpt(ctx, modId, scopeId, vd.storage, *ctx.fnState.subst);
                 if vn := vd.value {
                     isUndef := false;
                     match tree.nodes.items[vn as i64].data {
@@ -4427,7 +4438,7 @@ sema_lower :: scope {
                             ctx.setErrAt(modId, nid, "undefined initializer requires an explicit type");
                             return;
                         };
-                        slot := ctx.builder.alloca(dt);
+                        slot := ctx.builder.allocaAligned(dt, varAlignOpt);
                         u := ctx.builder.constUndef(dt);
                         ctx.builder.store(slot, u, dt);
                         if !slice.equal(vd.name, "_") {
@@ -4453,7 +4464,7 @@ sema_lower :: scope {
                         return;
                     }
                     c := coerceVal(ctx, ev, finalTy, modId, vn) ?? return;
-                    slot := ctx.builder.alloca(finalTy);
+                    slot := ctx.builder.allocaAligned(finalTy, varAlignOpt);
                     ctx.builder.store(slot, c.ref, finalTy);
                     if !slice.equal(vd.name, "_") {
                         ctx.addLocal(sema_ctx.LocalVar{ name = vd.name, ty = finalTy, ptrRef = slot, errCalleeFid = ev.calleeFid, errCalleeGroup = ev.calleeGroup });
@@ -4463,7 +4474,7 @@ sema_lower :: scope {
                         ctx.setErrAt(modId, nid, "variable declaration requires a type or initializer");
                         return;
                     };
-                    slot := ctx.builder.alloca(dt);
+                    slot := ctx.builder.allocaAligned(dt, varAlignOpt);
                     defVal := emitDefaultValue(ctx, dt) ?? return;
                     ctx.builder.store(slot, defVal, dt);
                     if !slice.equal(vd.name, "_") {
@@ -4503,6 +4514,7 @@ sema_lower :: scope {
                     }
                 }
                 cv := sema_ct.evalConst(ctx, modId, scopeId, cd.value, *ctx.fnState.subst);
+                if ctx.hasErr() { return; }
                 if declTy == null {
                     match cv {
                         case .type_v: |tv| {
@@ -4512,7 +4524,13 @@ sema_lower :: scope {
                         else: {}
                     }
                 }
-                ev := lowerExpr(ctx, cd.value, declTy) ?? return;
+                isComptimeRun := false;
+                match vnd {
+                    case .comptime_expr: |_| { isComptimeRun = true; }
+                    else: {}
+                }
+                evOpt := if isComptimeRun then emitComptimeVal(ctx, cv, declTy, modId, cd.value) else lowerExpr(ctx, cd.value, declTy);
+                ev := evOpt ?? return;
                 if ev.diverged or ctx.builder.isDead() { return; }
                 if ctx.irMod.types.kindOf(ev.ty) == .failable and ctx.irMod.types.types.items[ev.ty as i64].elemTy == ir_types.TYPE_VOID {
                     fTr := ctx.irMod.types.types.items[ev.ty as i64];
@@ -4527,7 +4545,8 @@ sema_lower :: scope {
                 }
                 c := coerceVal(ctx, ev, finalTy, modId, cd.value) ?? return;
                 storedCv := if ctx.irMod.types.kindOf(finalTy) == .optional then sema_ct.coerceComptimeVal(ctx, cv, finalTy) else cv;
-                slot := ctx.builder.alloca(finalTy);
+                constAlignOpt := evalStorageAlignOpt(ctx, modId, scopeId, cd.storage, *ctx.fnState.subst);
+                slot := ctx.builder.allocaAligned(finalTy, constAlignOpt);
                 ctx.builder.store(slot, c.ref, finalTy);
                 ctx.addLocal(sema_ctx.LocalVar{ name = cd.name, ty = finalTy, ptrRef = slot, isConst = true, errCalleeFid = ev.calleeFid, errCalleeGroup = ev.calleeGroup, comptimeVal = storedCv });
             }
@@ -14462,6 +14481,17 @@ sema_lower :: scope {
         if tt.isInt(tid) or tt.isFloat(tid) { return true; }
         k := tt.kindOf(tid);
         return k == .bool or k == .pointer or k == .many_pointer or k == .slice or k == .optional or k == .array;
+    }
+
+    private evalStorageAlignOpt :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, sa: ast.StorageAttrs, subst: *sema_ctx.TypeSubst) -> ?u32 {
+        if alNode := sa.alignment {
+            if av := sema_types.evalTypeInt(ctx, modId, scopeId, alNode, subst) {
+                if av >= 1 and av <= 2147483648 and (av & (av - 1)) == 0 {
+                    return av as u32;
+                }
+            }
+        }
+        return null;
     }
 
     private validateStorageAttrs :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, sa: ast.StorageAttrs) {
