@@ -1,0 +1,923 @@
+// Module and nested scope symbol index, import visibility, UFCS, impl, and context-extension collector.
+
+symbols :: scope {
+    @import "modules/std.sx";
+    @import "modules/std/slice.sx";
+    @import "compiler/frontend/ast.sx";
+    @import "compiler/ir/types.sx";
+    @import "compiler/imports.sx";
+
+    DeclKind :: enum u8 {
+        fn_d = 0;
+        const_d = 1;
+        var_d = 2;
+        struct_d = 3;
+        enum_d = 4;
+        union_d = 5;
+        error_set_d = 6;
+        protocol_d = 7;
+        scope_d = 8;
+        namespace_d = 9;
+        ufcs_alias_d = 10;
+        library_d = 11;
+        open_set_d = 12;
+    }
+
+    DeclEntry :: struct {
+        kind: DeclKind = .const_d;
+        name: string = "";
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+        targetScopeId: u32 = 0;
+        isPrivate: bool = false;
+        isUfcs: bool = false;
+    }
+
+    ImplEntry :: struct {
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+        protocolName: string = "";
+        targetType: string = "";
+    }
+
+    ContextExtendEntry :: struct {
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+        modPath: string = "";
+        fieldName: string = "";
+    }
+
+    ScopeRec :: struct {
+        id: u32 = 0;
+        modId: u32 = 0;
+        parentScope: ?u32 = null;
+        name: string = "";
+        entries: List(DeclEntry) = .{};
+        byName: ir_types.StrMap = .{};
+        flatImports: List(u32) = .{};
+        spreadImports: List(u32) = .{};
+    }
+
+    LookupRes :: enum {
+        found: DeclEntry;
+        not_found;
+        ambiguous: string;
+    }
+
+    SymbolTable :: struct {
+        graph: *imports.ProgramGraph;
+        scopes: List(ScopeRec) = .{};
+        modRootScope: List(u32) = .{};
+        impls: List(ImplEntry) = .{};
+        contextExtends: List(ContextExtendEntry) = .{};
+        scopeDeclMap: ir_types.StrMap = .{};
+        hasContextStruct: bool = false;
+        contextDecl: ?DeclEntry = null;
+        sourceSiteDecl: ?DeclEntry = null;
+        errMsg: ?string = null;
+
+        setErrAt :: (self: *SymbolTable, modId: u32, nid: ast.NodeId, msg: string) {
+            if self.errMsg != null { return; }
+            path := self.graph.modules.items[modId as i64].path;
+            sp := self.graph.modules.items[modId as i64].tree.nodes.items[nid as i64].span;
+            buf := List(u8).withCapacity(path.len + msg.len + 32);
+            ir_types.appendStr(*buf, path);
+            buf.append(':');
+            ir_types.appendU32(*buf, sp.line);
+            buf.append(':');
+            ir_types.appendU32(*buf, sp.col);
+            ir_types.appendStr(*buf, ": error: ");
+            ir_types.appendStr(*buf, msg);
+            self.errMsg = buf.items;
+        }
+
+        build :: (g: *imports.ProgramGraph) -> SymbolTable {
+            st := SymbolTable{ graph = g };
+            mc := g.modules.len;
+            mi : i64 = 0;
+            while mi < mc {
+                sid := st.scopes.len as u32;
+                st.scopes.append(ScopeRec{
+                    id = sid,
+                    modId = mi as u32,
+                    parentScope = null,
+                    name = g.modules.items[mi].path,
+                });
+                st.modRootScope.append(sid);
+                mi += 1;
+            }
+            mi = 0;
+            while mi < mc {
+                sid := st.modRootScope.items[mi];
+                rootId := g.modules.items[mi].root;
+                st.collectNode(mi as u32, sid, rootId);
+                if st.errMsg != null { return st; }
+                mi += 1;
+            }
+            // Sort context extensions deterministically by (modPath, fieldName).
+            ci : i64 = 1;
+            while ci < st.contextExtends.len {
+                cur := st.contextExtends.items[ci];
+                j := ci;
+                while j > 0 and ctxExtLess(cur, st.contextExtends.items[j - 1]) {
+                    st.contextExtends.items[j] = st.contextExtends.items[j - 1];
+                    j -= 1;
+                }
+                st.contextExtends.items[j] = cur;
+                ci += 1;
+            }
+            ci = 0;
+            while ci < st.contextExtends.len {
+                cj := ci + 1;
+                while cj < st.contextExtends.len {
+                    if slice.equal(st.contextExtends.items[ci].fieldName, st.contextExtends.items[cj].fieldName) {
+                        dup := st.contextExtends.items[cj];
+                        st.setErrAt(dup.modId, dup.nodeId, concat("duplicate context field '", concat(dup.fieldName, "'")));
+                        return st;
+                    }
+                    cj += 1;
+                }
+                ci += 1;
+            }
+            return st;
+        }
+
+        addEntry :: (self: *SymbolTable, scopeId: u32, e: DeclEntry) {
+            if self.errMsg != null { return; }
+            if e.name.len > 0 and e.name[0] == '@' and !self.graph.isStdlibModule(e.modId) {
+                self.setErrAt(e.modId, e.nodeId, concat("'", concat(e.name, "' is a compiler-reserved '@' declaration name")));
+                return;
+            }
+            sc : *ScopeRec = *self.scopes.items[scopeId as i64];
+            if e.name.len > 0 {
+                if existingIdx := sc.byName.get(e.name) {
+                    ex := sc.entries.items[existingIdx as i64];
+                    if ex.kind == .scope_d and e.kind == .scope_d {
+                        return;
+                    }
+                    self.setErrAt(e.modId, e.nodeId, concat("duplicate top-level declaration '", concat(e.name, "'")));
+                    return;
+                }
+            }
+            idx := sc.entries.len as u32;
+            sc.entries.append(e);
+            if e.name.len > 0 {
+                sc.byName.put(e.name, idx);
+            }
+        }
+
+        collectList :: (self: *SymbolTable, modId: u32, scopeId: u32, r: ast.SliceRange) {
+            i : u32 = 0;
+            while i < r.len {
+                nid := self.graph.modules.items[modId as i64].tree.nodeIds.items[(r.start + i) as i64];
+                self.collectNode(modId, scopeId, nid);
+                i += 1;
+            }
+        }
+
+        collectNode :: (self: *SymbolTable, modId: u32, scopeId: u32, nid: ast.NodeId) {
+            node := self.graph.modules.items[modId as i64].tree.nodes.items[nid as i64];
+            isPriv := node.visibility == .priv_vis;
+            match node.data {
+                case .root: |r| {
+                    self.collectList(modId, scopeId, r);
+                }
+                case .block: |idx| {
+                    r := self.graph.modules.items[modId as i64].tree.blocks.items[idx as i64].stmts;
+                    self.collectList(modId, scopeId, r);
+                }
+                case .fn_decl: |idx| {
+                    fd := self.graph.modules.items[modId as i64].tree.fnDecls.items[idx as i64];
+                    self.addEntry(scopeId, DeclEntry{
+                        kind = .fn_d,
+                        name = fd.name,
+                        modId = modId,
+                        scopeId = scopeId,
+                        nodeId = nid,
+                        isPrivate = isPriv,
+                        isUfcs = fd.is_ufcs,
+                    });
+                }
+                case .const_decl: |idx| {
+                    cd := self.graph.modules.items[modId as i64].tree.constDecls.items[idx as i64];
+                    valNd := self.graph.modules.items[modId as i64].tree.nodes.items[cd.value as i64].data;
+                    kind := DeclKind.const_d;
+                    isUfcs := false;
+                    match valNd {
+                        case .fn_decl: |fIdx| {
+                            kind = .fn_d;
+                            isUfcs = self.graph.modules.items[modId as i64].tree.fnDecls.items[fIdx as i64].is_ufcs;
+                        }
+                        else: {}
+                    }
+                    self.addEntry(scopeId, DeclEntry{
+                        kind = kind,
+                        name = cd.name,
+                        modId = modId,
+                        scopeId = scopeId,
+                        nodeId = if kind == .fn_d then cd.value else nid,
+                        isPrivate = isPriv,
+                        isUfcs = isUfcs,
+                    });
+                }
+                case .var_decl: |idx| {
+                    vd := self.graph.modules.items[modId as i64].tree.varDecls.items[idx as i64];
+                    self.addEntry(scopeId, DeclEntry{
+                        kind = .var_d,
+                        name = vd.name,
+                        modId = modId,
+                        scopeId = scopeId,
+                        nodeId = nid,
+                        isPrivate = isPriv,
+                    });
+                }
+                case .struct_decl: |idx| {
+                    sd := self.graph.modules.items[modId as i64].tree.structDecls.items[idx as i64];
+                    entry := DeclEntry{
+                        kind = .struct_d,
+                        name = sd.name,
+                        modId = modId,
+                        scopeId = scopeId,
+                        nodeId = nid,
+                        isPrivate = isPriv,
+                    };
+                    self.addEntry(scopeId, entry);
+                    if slice.equal(sd.name, "Context") and sd.field_names.len == 0 and sd.type_params.len == 0 {
+                        self.hasContextStruct = true;
+                        self.contextDecl = entry;
+                    }
+                    if slice.equal(sd.name, "@SourceSite") and self.graph.isStdlibModule(modId) {
+                        self.sourceSiteDecl = entry;
+                    }
+                }
+                case .enum_decl: |idx| {
+                    ed := self.graph.modules.items[modId as i64].tree.enumDecls.items[idx as i64];
+                    self.addEntry(scopeId, DeclEntry{
+                        kind = .enum_d,
+                        name = ed.name,
+                        modId = modId,
+                        scopeId = scopeId,
+                        nodeId = nid,
+                        isPrivate = isPriv,
+                    });
+                }
+                case .union_decl: |idx| {
+                    ud := self.graph.modules.items[modId as i64].tree.unionDecls.items[idx as i64];
+                    self.addEntry(scopeId, DeclEntry{
+                        kind = .union_d,
+                        name = ud.name,
+                        modId = modId,
+                        scopeId = scopeId,
+                        nodeId = nid,
+                        isPrivate = isPriv,
+                    });
+                }
+                case .error_set_decl: |idx| {
+                    es := self.graph.modules.items[modId as i64].tree.errorSetDecls.items[idx as i64];
+                    self.addEntry(scopeId, DeclEntry{
+                        kind = .error_set_d,
+                        name = es.name,
+                        modId = modId,
+                        scopeId = scopeId,
+                        nodeId = nid,
+                        isPrivate = isPriv,
+                    });
+                }
+                case .protocol_decl: |idx| {
+                    pd := self.graph.modules.items[modId as i64].tree.protocolDecls.items[idx as i64];
+                    self.addEntry(scopeId, DeclEntry{
+                        kind = .protocol_d,
+                        name = pd.name,
+                        modId = modId,
+                        scopeId = scopeId,
+                        nodeId = nid,
+                        isPrivate = isPriv,
+                    });
+                }
+                case .scope_decl: |idx| {
+                    sc := self.graph.modules.items[modId as i64].tree.scopeDecls.items[idx as i64];
+                    if sc.name.len > 0 and sc.name[0] == '@' and !self.graph.isStdlibModule(modId) {
+                        self.setErrAt(modId, nid, concat("'", concat(sc.name, "' is a compiler-reserved '@' scope name")));
+                        return;
+                    }
+                    targetChild : ?u32 = null;
+                    curSc : *ScopeRec = *self.scopes.items[scopeId as i64];
+                    if existingIdx := curSc.byName.get(sc.name) {
+                        ex := curSc.entries.items[existingIdx as i64];
+                        if ex.kind == .scope_d {
+                            targetChild = ex.targetScopeId;
+                        } else {
+                            self.setErrAt(modId, nid, concat("duplicate top-level declaration '", concat(sc.name, "'")));
+                            return;
+                        }
+                    }
+                    childId : u32 = 0;
+                    if tc := targetChild {
+                        childId = tc;
+                    } else {
+                        childId = self.scopes.len as u32;
+                        self.scopes.append(ScopeRec{
+                            id = childId,
+                            modId = modId,
+                            parentScope = scopeId,
+                            name = sc.name,
+                        });
+                        self.addEntry(scopeId, DeclEntry{
+                            kind = .scope_d,
+                            name = sc.name,
+                            modId = modId,
+                            scopeId = scopeId,
+                            nodeId = nid,
+                            targetScopeId = childId,
+                            isPrivate = isPriv,
+                        });
+                    }
+                    keyBuf := List(u8).withCapacity(24);
+                    ir_types.appendU32(*keyBuf, modId);
+                    keyBuf.append(':');
+                    ir_types.appendU32(*keyBuf, idx);
+                    self.scopeDeclMap.put(keyBuf.items, childId);
+                    self.collectList(modId, childId, sc.decls);
+                }
+                case .import_decl: |idx| {
+                    im := self.graph.modules.items[modId as i64].tree.importDecls.items[idx as i64];
+                    if targetMod := self.graph.modules.items[modId as i64].importTargets.items[idx as i64] {
+                        targetScope := self.modRootScope.items[targetMod as i64];
+                        if nm := im.name {
+                            self.addEntry(scopeId, DeclEntry{
+                                kind = .namespace_d,
+                                name = nm,
+                                modId = modId,
+                                scopeId = scopeId,
+                                nodeId = nid,
+                                targetScopeId = targetScope,
+                                isPrivate = isPriv,
+                            });
+                        } else {
+                            self.scopes.items[scopeId as i64].flatImports.append(targetScope);
+                        }
+                    }
+                }
+                case .spread_decl: |inner| {
+                    inNd := self.graph.modules.items[modId as i64].tree.nodes.items[inner as i64].data;
+                    match inNd {
+                        case .import_decl: |idx| {
+                            if targetMod := self.graph.modules.items[modId as i64].importTargets.items[idx as i64] {
+                                targetScope := self.modRootScope.items[targetMod as i64];
+                                self.scopes.items[scopeId as i64].spreadImports.append(targetScope);
+                            }
+                        }
+                        else: {
+                            self.setErrAt(modId, nid, "spread target is not an import");
+                        }
+                    }
+                }
+                case .open_set_decl: |idx| {
+                    os := self.graph.modules.items[modId as i64].tree.openSetDecls.items[idx as i64];
+                    self.addEntry(scopeId, DeclEntry{
+                        kind = .open_set_d,
+                        name = os.name,
+                        modId = modId,
+                        scopeId = scopeId,
+                        nodeId = nid,
+                        isPrivate = isPriv,
+                    });
+                }
+                case .ufcs_alias: |idx| {
+                    ua := self.graph.modules.items[modId as i64].tree.ufcsAliases.items[idx as i64];
+                    self.addEntry(scopeId, DeclEntry{
+                        kind = .ufcs_alias_d,
+                        name = ua.name,
+                        modId = modId,
+                        scopeId = scopeId,
+                        nodeId = nid,
+                        isPrivate = isPriv,
+                        isUfcs = true,
+                    });
+                }
+                case .library_decl: |idx| {
+                    ld := self.graph.modules.items[modId as i64].tree.libraryDecls.items[idx as i64];
+                    self.addEntry(scopeId, DeclEntry{
+                        kind = .library_d,
+                        name = ld.name,
+                        modId = modId,
+                        scopeId = scopeId,
+                        nodeId = nid,
+                        isPrivate = isPriv,
+                    });
+                }
+                case .impl_block: |idx| {
+                    ib := self.graph.modules.items[modId as i64].tree.implBlocks.items[idx as i64];
+                    self.impls.append(ImplEntry{
+                        modId = modId,
+                        scopeId = scopeId,
+                        nodeId = nid,
+                        protocolName = ib.protocol_name,
+                        targetType = ib.target_type,
+                    });
+                }
+                case .context_extend_decl: |idx| {
+                    ce := self.graph.modules.items[modId as i64].tree.contextExtends.items[idx as i64];
+                    if ce.default_expr == null {
+                        self.setErrAt(modId, nid, concat("@context.extend '", concat(ce.name, "' has no default value")));
+                        return;
+                    }
+                    self.contextExtends.append(ContextExtendEntry{
+                        modId = modId,
+                        scopeId = scopeId,
+                        nodeId = nid,
+                        modPath = self.graph.modules.items[modId as i64].path,
+                        fieldName = ce.name,
+                    });
+                }
+                case .error_directive: |msg| {
+                    self.setErrAt(modId, nid, msg);
+                }
+                case .c_import_decl: |_| {
+                    if !self.graph.isStdlibModule(modId) {
+                        self.setErrAt(modId, nid, "@import c is not supported");
+                    }
+                }
+                case .runtime_class_decl: |_| {
+                    if !self.graph.isStdlibModule(modId) {
+                        self.setErrAt(modId, nid, "@objc/@jni runtime class declarations are not supported");
+                    }
+                }
+                case .asm_global: |_| {
+                    if !self.graph.isStdlibModule(modId) {
+                        self.setErrAt(modId, nid, "@asm global is not supported");
+                    }
+                }
+                case .insert_expr: |_| {
+                    self.setErrAt(modId, nid, "module-scope @insert is not supported");
+                }
+                case .for_expr: |idx| {
+                    fe := self.graph.modules.items[modId as i64].tree.forExprs.items[idx as i64];
+                    if fe.is_inline {
+                        self.setErrAt(modId, nid, "module-scope inline for is not supported");
+                    }
+                }
+                case .if_expr: |idx| {
+                    ie := self.graph.modules.items[modId as i64].tree.ifExprs.items[idx as i64];
+                    if ie.is_comptime {
+                        hv := imports.evalHostExpr(*self.graph.modules.items[modId as i64].tree, ie.condition, self.graph.target);
+                        match hv {
+                            case .err: |m| {
+                                self.setErrAt(modId, ie.condition, m);
+                            }
+                            case .bool_v: |b| {
+                                if b {
+                                    self.collectNode(modId, scopeId, ie.then_branch);
+                                } else if eb := ie.else_branch {
+                                    self.collectNode(modId, scopeId, eb);
+                                }
+                            }
+                            else: {
+                                if !self.graph.isStdlibModule(modId) {
+                                    self.setErrAt(modId, ie.condition, "cannot evaluate module-scope inline if condition");
+                                }
+                            }
+                        }
+                    }
+                }
+                case .match_expr: |idx| {
+                    me := self.graph.modules.items[modId as i64].tree.matchExprs.items[idx as i64];
+                    if me.is_comptime {
+                        subj := imports.evalHostExpr(*self.graph.modules.items[modId as i64].tree, me.subject, self.graph.target);
+                        match subj {
+                            case .err: |m| {
+                                self.setErrAt(modId, me.subject, m);
+                                return;
+                            }
+                            case .unknown: {
+                                if !self.graph.isStdlibModule(modId) {
+                                    self.setErrAt(modId, me.subject, "cannot evaluate module-scope inline match subject");
+                                }
+                                return;
+                            }
+                            else: {}
+                        }
+                        chosen : ?ast.NodeId = null;
+                        elseBody : ?ast.NodeId = null;
+                        ai : u32 = 0;
+                        while ai < me.arms.len {
+                            arm := self.graph.modules.items[modId as i64].tree.matchArms.items[(me.arms.start + ai) as i64];
+                            if pat := arm.pattern {
+                                if em := imports.validateHostMatchPattern(*self.graph.modules.items[modId as i64].tree, subj, pat) {
+                                    self.setErrAt(modId, pat, em);
+                                    return;
+                                }
+                                if chosen == null and imports.hostMatchHit(*self.graph.modules.items[modId as i64].tree, subj, pat, self.graph.target) {
+                                    chosen = arm.body;
+                                }
+                            } else {
+                                elseBody = arm.body;
+                            }
+                            ai += 1;
+                        }
+                        if b := chosen {
+                            self.collectNode(modId, scopeId, b);
+                        } else if eb := elseBody {
+                            self.collectNode(modId, scopeId, eb);
+                        }
+                    }
+                }
+                else: {}
+            }
+        }
+
+        sameDecl :: (a: DeclEntry, b: DeclEntry) -> bool {
+            if a.modId == b.modId and a.nodeId == b.nodeId { return true; }
+            if a.kind == .namespace_d and b.kind == .namespace_d and a.targetScopeId == b.targetScopeId { return true; }
+            return false;
+        }
+
+        resolveAliasTarget :: (self: *SymbolTable, entry: DeclEntry, visiting: *List(DeclEntry)) -> ?DeclEntry {
+            if entry.kind != .const_d { return entry; }
+            vi : i64 = 0;
+            while vi < visiting.len {
+                if visiting.items[vi].modId == entry.modId and visiting.items[vi].nodeId == entry.nodeId {
+                    return null;
+                }
+                vi += 1;
+            }
+            tree := *self.graph.modules.items[entry.modId as i64].tree;
+            valId : ?ast.NodeId = null;
+            match tree.nodes.items[entry.nodeId as i64].data {
+                case .const_decl: |cdIdx| {
+                    cd := tree.constDecls.items[cdIdx as i64];
+                    if cd.type_annotation != null { return entry; }
+                    valId = cd.value;
+                }
+                else: return entry;
+            }
+            vid := valId ?? return entry;
+            path := extractAliasPath(tree, vid) ?? return entry;
+
+            mark := visiting.len;
+            visiting.append(entry);
+
+            firstDot : i64 = 0;
+            while firstDot < path.len and path[firstDot] != '.' { firstDot += 1; }
+            head := path[0..firstDot];
+            cur : DeclEntry = .{};
+            match self.lookupResWithVisiting(entry.scopeId, head, visiting) {
+                case .found: |e| { cur = e; }
+                case .not_found: {
+                    while visiting.len > mark { _ = visiting.pop(); }
+                    return entry;
+                }
+                case .ambiguous: {
+                    while visiting.len > mark { _ = visiting.pop(); }
+                    return null;
+                }
+            }
+            pos : i64 = if firstDot < path.len then firstDot + 1 else path.len;
+            isFirstMember := true;
+            while pos < path.len {
+                nextDot := pos;
+                while nextDot < path.len and path[nextDot] != '.' { nextDot += 1; }
+                seg := path[pos..nextDot];
+                if cur.kind == .const_d {
+                    if resolved := self.resolveAliasTarget(cur, visiting) {
+                        cur = resolved;
+                    } else {
+                        while visiting.len > mark { _ = visiting.pop(); }
+                        return null;
+                    }
+                }
+                if cur.kind == .scope_d and isFirstMember {
+                    visScopes := List(u32).withCapacity(4);
+                    self.collectVisibleScopes(entry.scopeId, head, *visScopes);
+                    if visScopes.len > 1 {
+                        mres := self.lookupAcrossScopesResWithVisiting(visScopes.items, seg, visiting);
+                        visScopes.deinit();
+                        match mres {
+                            case .found: |nxt| { cur = nxt; }
+                            case .not_found: {
+                                while visiting.len > mark { _ = visiting.pop(); }
+                                return entry;
+                            }
+                            case .ambiguous: {
+                                while visiting.len > mark { _ = visiting.pop(); }
+                                return null;
+                            }
+                        }
+                        isFirstMember = false;
+                        pos = if nextDot < path.len then nextDot + 1 else path.len;
+                        continue;
+                    }
+                    visScopes.deinit();
+                }
+                if cur.kind == .scope_d or cur.kind == .namespace_d {
+                    allowPriv := self.scopes.items[cur.targetScopeId as i64].modId == entry.modId;
+                    match self.lookupMemberResWithVisiting(cur.targetScopeId, seg, allowPriv, visiting) {
+                        case .found: |nxt| { cur = nxt; }
+                        case .not_found: {
+                            while visiting.len > mark { _ = visiting.pop(); }
+                            return entry;
+                        }
+                        case .ambiguous: {
+                            while visiting.len > mark { _ = visiting.pop(); }
+                            return null;
+                        }
+                    }
+                } else {
+                    while visiting.len > mark { _ = visiting.pop(); }
+                    return entry;
+                }
+                isFirstMember = false;
+                pos = if nextDot < path.len then nextDot + 1 else path.len;
+            }
+            out := self.resolveAliasTarget(cur, visiting);
+            while visiting.len > mark { _ = visiting.pop(); }
+            return out;
+        }
+
+        resolveHits :: (self: *SymbolTable, name: string, hits: *List(DeclEntry), visiting: *List(DeclEntry)) -> LookupRes {
+            if hits.len == 0 { return .not_found; }
+            if hits.len == 1 { return .found(hits.items[0]); }
+            uniq := List(DeclEntry).withCapacity(hits.len);
+            defer uniq.deinit();
+            hasUnknown := false;
+            hi : i64 = 0;
+            while hi < hits.len {
+                if resolved := self.resolveAliasTarget(hits.items[hi], visiting) {
+                    dup := false;
+                    ui : i64 = 0;
+                    while ui < uniq.len {
+                        if SymbolTable.sameDecl(uniq.items[ui], resolved) { dup = true; break; }
+                        ui += 1;
+                    }
+                    if !dup { uniq.append(resolved); }
+                } else {
+                    hasUnknown = true;
+                }
+                hi += 1;
+            }
+            if !hasUnknown and uniq.len == 1 {
+                return .found(uniq.items[0]);
+            }
+            if !hasUnknown and uniq.len > 1 {
+                allScopes := true;
+                ui : i64 = 0;
+                while ui < uniq.len {
+                    if uniq.items[ui].kind != .scope_d { allScopes = false; break; }
+                    ui += 1;
+                }
+                if allScopes { return .found(uniq.items[0]); }
+            }
+            return .ambiguous(name);
+        }
+
+        lookupSpreadAll :: (self: *SymbolTable, startScope: u32, name: string, allowPrivateOnStart: bool, visited: *List(bool), hits: *List(DeclEntry)) {
+            queue := List(u32).withCapacity(16);
+            defer queue.deinit();
+            if visited.items[startScope as i64] { return; }
+            queue.append(startScope);
+            visited.items[startScope as i64] = true;
+            qi : i64 = 0;
+            while qi < queue.len {
+                sid := queue.items[qi];
+                qi += 1;
+                sc : *ScopeRec = *self.scopes.items[sid as i64];
+                if idx := sc.byName.get(name) {
+                    e := sc.entries.items[idx as i64];
+                    if !e.isPrivate or (sid == startScope and allowPrivateOnStart) {
+                        dup := false;
+                        hi : i64 = 0;
+                        while hi < hits.len {
+                            if SymbolTable.sameDecl(hits.items[hi], e) { dup = true; break; }
+                            hi += 1;
+                        }
+                        if !dup { hits.append(e); }
+                    }
+                }
+                si : i64 = 0;
+                while si < sc.spreadImports.len {
+                    next := sc.spreadImports.items[si];
+                    if !visited.items[next as i64] {
+                        visited.items[next as i64] = true;
+                        queue.append(next);
+                    }
+                    si += 1;
+                }
+            }
+        }
+
+        lookupMemberResWithVisiting :: (self: *SymbolTable, scopeId: u32, name: string, allowPrivate: bool, visiting: *List(DeclEntry)) -> LookupRes {
+            sc : *ScopeRec = *self.scopes.items[scopeId as i64];
+            if idx := sc.byName.get(name) {
+                e := sc.entries.items[idx as i64];
+                if !e.isPrivate or allowPrivate {
+                    return .found(e);
+                }
+            }
+            visited := List(bool).withCapacity(self.scopes.len);
+            defer visited.deinit();
+            i : i64 = 0;
+            while i < self.scopes.len { visited.append(false); i += 1; }
+            visited.items[scopeId as i64] = true;
+            hits := List(DeclEntry).withCapacity(4);
+            defer hits.deinit();
+            si : i64 = 0;
+            while si < sc.spreadImports.len {
+                self.lookupSpreadAll(sc.spreadImports.items[si], name, false, *visited, *hits);
+                si += 1;
+            }
+            return self.resolveHits(name, *hits, visiting);
+        }
+
+        lookupMemberRes :: (self: *SymbolTable, scopeId: u32, name: string, allowPrivate: bool) -> LookupRes {
+            visiting : List(DeclEntry) = .{};
+            defer visiting.deinit();
+            return self.lookupMemberResWithVisiting(scopeId, name, allowPrivate, *visiting);
+        }
+
+        lookupMember :: (self: *SymbolTable, scopeId: u32, name: string, allowPrivate: bool) -> ?DeclEntry {
+            match self.lookupMemberRes(scopeId, name, allowPrivate) {
+                case .found: |e| return e;
+                else: return null;
+            }
+        }
+
+        collectVisibleScopes :: (self: *SymbolTable, scopeId: u32, name: string, out: *List(u32)) {
+            cur : ?u32 = scopeId;
+            while cur != null {
+                sid := cur?!;
+                sc : *ScopeRec = *self.scopes.items[sid as i64];
+                visited := List(bool).withCapacity(self.scopes.len);
+                i : i64 = 0;
+                while i < self.scopes.len { visited.append(false); i += 1; }
+                hits := List(DeclEntry).withCapacity(4);
+                self.lookupSpreadAll(sid, name, true, *visited, *hits);
+                fi : i64 = 0;
+                while fi < sc.flatImports.len {
+                    self.lookupSpreadAll(sc.flatImports.items[fi], name, false, *visited, *hits);
+                    fi += 1;
+                }
+                hi : i64 = 0;
+                while hi < hits.len {
+                    if hits.items[hi].kind == .scope_d {
+                        ts := hits.items[hi].targetScopeId;
+                        has := false;
+                        oi : i64 = 0;
+                        while oi < out.len { if out.items[oi] == ts { has = true; break; } oi += 1; }
+                        if !has { out.append(ts); }
+                    }
+                    hi += 1;
+                }
+                hits.deinit();
+                visited.deinit();
+                if out.len > 0 { return; }
+                cur = sc.parentScope;
+            }
+        }
+
+        lookupAcrossScopesResWithVisiting :: (self: *SymbolTable, scopeIds: []u32, name: string, visiting: *List(DeclEntry)) -> LookupRes {
+            hits := List(DeclEntry).withCapacity(4);
+            defer hits.deinit();
+            i : i64 = 0;
+            while i < scopeIds.len {
+                match self.lookupMemberResWithVisiting(scopeIds[i], name, false, visiting) {
+                    case .ambiguous: |m| return .ambiguous(m);
+                    case .found: |e| {
+                        dup := false;
+                        hi : i64 = 0;
+                        while hi < hits.len {
+                            if SymbolTable.sameDecl(hits.items[hi], e) { dup = true; break; }
+                            hi += 1;
+                        }
+                        if !dup { hits.append(e); }
+                    }
+                    case .not_found: {}
+                }
+                i += 1;
+            }
+            return self.resolveHits(name, *hits, visiting);
+        }
+
+        lookupAcrossScopesRes :: (self: *SymbolTable, scopeIds: []u32, name: string) -> LookupRes {
+            visiting : List(DeclEntry) = .{};
+            defer visiting.deinit();
+            return self.lookupAcrossScopesResWithVisiting(scopeIds, name, *visiting);
+        }
+
+        // Lexical lookup from inside `scopeId`:
+        // own (including private) -> transitive spreadImports -> direct flatImports (+ their spreads) -> parentScope.
+        lookupResWithVisiting :: (self: *SymbolTable, scopeId: u32, name: string, visiting: *List(DeclEntry)) -> LookupRes {
+            cur : ?u32 = scopeId;
+            while cur != null {
+                sid := cur?!;
+                sc : *ScopeRec = *self.scopes.items[sid as i64];
+                if idx := sc.byName.get(name) {
+                    return .found(sc.entries.items[idx as i64]);
+                }
+                visited := List(bool).withCapacity(self.scopes.len);
+                i : i64 = 0;
+                while i < self.scopes.len { visited.append(false); i += 1; }
+                visited.items[sid as i64] = true;
+
+                spreadHits := List(DeclEntry).withCapacity(4);
+                si : i64 = 0;
+                while si < sc.spreadImports.len {
+                    self.lookupSpreadAll(sc.spreadImports.items[si], name, false, *visited, *spreadHits);
+                    si += 1;
+                }
+                if spreadHits.len > 0 {
+                    res := self.resolveHits(name, *spreadHits, visiting);
+                    spreadHits.deinit();
+                    visited.deinit();
+                    return res;
+                }
+                spreadHits.deinit();
+
+                flatHits := List(DeclEntry).withCapacity(4);
+                fi : i64 = 0;
+                while fi < sc.flatImports.len {
+                    impScope := sc.flatImports.items[fi];
+                    self.lookupSpreadAll(impScope, name, false, *visited, *flatHits);
+                    fi += 1;
+                }
+                visited.deinit();
+                if flatHits.len > 0 {
+                    res := self.resolveHits(name, *flatHits, visiting);
+                    flatHits.deinit();
+                    return res;
+                }
+                flatHits.deinit();
+                cur = sc.parentScope;
+            }
+            return .not_found;
+        }
+
+        lookupRes :: (self: *SymbolTable, scopeId: u32, name: string) -> LookupRes {
+            visiting : List(DeclEntry) = .{};
+            defer visiting.deinit();
+            return self.lookupResWithVisiting(scopeId, name, *visiting);
+        }
+
+        lookup :: (self: *SymbolTable, scopeId: u32, name: string) -> ?DeclEntry {
+            match self.lookupRes(scopeId, name) {
+                case .found: |e| return e;
+                else: return null;
+            }
+        }
+
+        lookupUfcsRes :: (self: *SymbolTable, scopeId: u32, name: string) -> LookupRes {
+            match self.lookupRes(scopeId, name) {
+                case .found: |e| {
+                    if e.isUfcs { return .found(e); }
+                    return .not_found;
+                }
+                case .ambiguous: |m| return .ambiguous(m);
+                case .not_found: return .not_found;
+            }
+        }
+
+        lookupUfcs :: (self: *SymbolTable, scopeId: u32, name: string) -> ?DeclEntry {
+            if e := self.lookup(scopeId, name) {
+                if e.isUfcs { return e; }
+            }
+            return null;
+        }
+    }
+
+    private extractAliasPath :: (tree: *ast.Ast, nid: ast.NodeId) -> ?string {
+        nd := tree.nodes.items[nid as i64].data;
+        match nd {
+            case .identifier: |idx| return tree.identifiers.items[idx as i64].name;
+            case .type_expr: |idx| return tree.typeExprs.items[idx as i64].name;
+            case .field_access: |idx| {
+                fa := tree.fieldAccesses.items[idx as i64];
+                base := extractAliasPath(tree, fa.object) ?? return null;
+                buf := List(u8).withCapacity(base.len + 1 + fa.field.len);
+                ir_types.appendStr(*buf, base);
+                buf.append('.');
+                ir_types.appendStr(*buf, fa.field);
+                return buf.items;
+            }
+            else: return null;
+        }
+    }
+
+    private strLess :: (a: string, b: string) -> bool {
+        n := if a.len < b.len then a.len else b.len;
+        i : i64 = 0;
+        while i < n {
+            if a[i] != b[i] { return a[i] < b[i]; }
+            i += 1;
+        }
+        return a.len < b.len;
+    }
+
+    private ctxExtLess :: (a: ContextExtendEntry, b: ContextExtendEntry) -> bool {
+        if !slice.equal(a.modPath, b.modPath) {
+            return strLess(a.modPath, b.modPath);
+        }
+        return strLess(a.fieldName, b.fieldName);
+    }
+}

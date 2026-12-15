@@ -1,0 +1,653 @@
+// Deterministic SXIR v1 binary serializer.
+
+ir_ser :: scope {
+    @import "modules/std.sx";
+    @import "modules/std/slice.sx";
+    @import "compiler/backend/native/sxir.sx";
+    @import "compiler/ir/types.sx";
+    @import "compiler/ir/module.sx";
+
+    Writer :: struct {
+        buf: List(u8) = .{};
+
+        wU8 :: (self: *Writer, v: u8) {
+            self.buf.append(v);
+        }
+
+        wU16 :: (self: *Writer, v: u16) {
+            self.buf.append((v & 0xFF) as u8);
+            self.buf.append(((v >> 8) & 0xFF) as u8);
+        }
+
+        wU32 :: (self: *Writer, v: u32) {
+            self.buf.append((v & 0xFF) as u8);
+            self.buf.append(((v >> 8) & 0xFF) as u8);
+            self.buf.append(((v >> 16) & 0xFF) as u8);
+            self.buf.append(((v >> 24) & 0xFF) as u8);
+        }
+
+        wU64 :: (self: *Writer, v: u64) {
+            self.wU32((v & 0xFFFFFFFF) as u32);
+            self.wU32(((v >> 32) & 0xFFFFFFFF) as u32);
+        }
+
+        wI64 :: (self: *Writer, v: i64) {
+            self.wU64(@reinterpret(u64, v));
+        }
+
+        wOptU32 :: (self: *Writer, v: ?u32) {
+            if x := v {
+                self.wU8(1);
+                self.wU32(x);
+            } else {
+                self.wU8(0);
+            }
+        }
+
+        wBytes :: (self: *Writer, s: string) {
+            self.wU32(s.len as u32);
+            i : i64 = 0;
+            while i < s.len {
+                self.buf.append(s[i]);
+                i += 1;
+            }
+        }
+
+        wRefs :: (self: *Writer, refs: *List(u32)) {
+            self.wU32(refs.len as u32);
+            i : i64 = 0;
+            while i < refs.len {
+                self.wU32(refs.items[i]);
+                i += 1;
+            }
+        }
+    }
+
+    private encodeConst :: (w: *Writer, cv: *sxir.ConstVal) {
+        w.wU8(cv.tag as u8);
+        match cv.tag {
+            case .int: w.wI64(cv.intVal);
+            case .float: w.wI64(cv.intVal);
+            case .boolean: w.wU8(if cv.intVal != 0 then 1 else 0);
+            case .string_val: w.wU32(cv.idVal);
+            case .func_ref: w.wU32(cv.idVal);
+            case .global_ref: w.wU32(cv.idVal);
+            case .null_val: {}
+            case .undef: {}
+            case .zeroinit: {}
+            case .aggregate: {
+                w.wU32(cv.elems.len as u32);
+                i : i64 = 0;
+                while i < cv.elems.len {
+                    encodeConst(w, *cv.elems.items[i]);
+                    i += 1;
+                }
+            }
+            case .vtable: {
+                w.wU32(cv.vtableSlots.len as u32);
+                i : i64 = 0;
+                while i < cv.vtableSlots.len {
+                    w.wOptU32(cv.vtableSlots.items[i]);
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    private encodeType :: (w: *Writer, tr: *sxir.TypeRec, meta: *ir_types.TypeMeta) {
+        w.wU8(tr.kind as u8);
+        w.wU32(tr.size);
+        w.wU32(tr.align);
+        w.wU32(tr.typeName);
+        w.wU32(tr.canonicalTy);
+        match tr.kind {
+            case .signed: w.wU8(tr.intWidth);
+            case .unsigned: w.wU8(tr.intWidth);
+            case .struct_ty: {
+                w.wU32(tr.name);
+                sf : u8 = 0;
+                if tr.isProtocol { sf |= 1; }
+                if tr.isAnon { sf |= 2; }
+                w.wU8(sf);
+                w.wU32(tr.fields.len as u32);
+                i : i64 = 0;
+                while i < tr.fields.len {
+                    f := tr.fields.items[i];
+                    w.wU32(f.name);
+                    w.wU32(f.ty);
+                    w.wU32(f.offset);
+                    i += 1;
+                }
+            }
+            case .enum_ty: {
+                w.wU32(tr.name);
+                w.wU32(tr.elemTy);
+                ef : u8 = 0;
+                if tr.hasPayload { ef |= 1; }
+                if tr.isFlags { ef |= 2; }
+                w.wU8(ef);
+                w.wU32(tr.auxOffset);
+                w.wU32(tr.variants.len as u32);
+                i : i64 = 0;
+                while i < tr.variants.len {
+                    v := tr.variants.items[i];
+                    w.wU32(v.name);
+                    w.wU32(v.payload);
+                    w.wI64(v.tagValue);
+                    i += 1;
+                }
+            }
+            case .union_ty: {
+                w.wU32(tr.name);
+                w.wU32(tr.fields.len as u32);
+                i : i64 = 0;
+                while i < tr.fields.len {
+                    f := tr.fields.items[i];
+                    w.wU32(f.name);
+                    w.wU32(f.ty);
+                    i += 1;
+                }
+            }
+            case .array: {
+                w.wU32(tr.elemTy);
+                w.wU32(tr.count);
+                w.wU32(tr.storageLen);
+                w.wU8(if tr.hasSentinel then 1 else 0);
+            }
+            case .slice: {
+                w.wU32(tr.elemTy);
+                w.wU32(tr.auxTy);
+                w.wU32(tr.auxOffset);
+            }
+            case .pointer: w.wU32(tr.elemTy);
+            case .many_pointer: w.wU32(tr.elemTy);
+            case .vector: {
+                w.wU32(tr.elemTy);
+                w.wU32(tr.count);
+            }
+            case .optional: {
+                w.wU32(tr.elemTy);
+                w.wU8(tr.optShape as u8);
+                w.wU32(tr.auxOffset);
+                w.wI64(tr.optProbe);
+            }
+            case .failable: {
+                w.wU32(tr.elemTy);
+                w.wU32(tr.auxTy);
+                w.wU32(tr.auxOffset);
+            }
+            case .function: {
+                w.wU32(tr.elemTy);
+                w.wU8(meta.callConv as u8);
+                w.wU8(if meta.isCVariadic then 1 else 0);
+                w.wU32(tr.params.len as u32);
+                i : i64 = 0;
+                while i < tr.params.len {
+                    w.wU32(tr.params.items[i]);
+                    i += 1;
+                }
+            }
+            case .closure: {
+                w.wU32(tr.elemTy);
+                w.wU32(tr.params.len as u32);
+                i : i64 = 0;
+                while i < tr.params.len {
+                    w.wU32(tr.params.items[i]);
+                    i += 1;
+                }
+            }
+            case .error_ty: w.wU32(tr.count);
+            else: {}
+        }
+    }
+
+    private encodeInst :: (w: *Writer, ins: *sxir.InstRec) {
+        op := ins.op;
+        w.wU8(op as u8);
+        w.wU32(ins.ty);
+        w.wU32(ins.spanStart);
+        w.wU32(ins.spanEnd);
+
+        if op == .const_int or op == .const_float {
+            w.wI64(ins.i64Val);
+        } else if op == .const_bool {
+            w.wU8(if ins.i64Val != 0 then 1 else 0);
+        } else if op == .const_string or op == .const_type or op == .global_get or op == .global_addr or op == .func_ref {
+            w.wU32(ins.a);
+        } else if op == .const_null or op == .const_undef or op == .is_comptime or op == .interp_print_frames or op == .trace_frame or op == .ret_void or op == .unreachable_op or op == .poison or op == .awaiting {
+        } else if op == .open_set_layout {
+            w.wU32(ins.a);
+            w.wU8(ins.aux as u8);
+        } else if op == .open_set_tag_of {
+            w.wU32(ins.a);
+            w.wU32(ins.b);
+        } else if op == .open_set_type_id {
+            w.wU32(ins.a);
+            w.wU32(ins.b);
+            w.wU32(ins.c);
+        } else if op == .conformance_lookup {
+            w.wU32(ins.a);
+            w.wU32(ins.b);
+            w.wU32(ins.c);
+            w.wU8(ins.aux as u8);
+        } else if op == .add or op == .sub or op == .mul or op == .div or op == .mod or op == .bit_and or op == .bit_or or op == .bit_xor or op == .shl or op == .shr or op == .cmp_eq or op == .cmp_ne or op == .cmp_lt or op == .cmp_le or op == .cmp_gt or op == .cmp_ge or op == .bool_and or op == .bool_or or op == .index_get or op == .index_gep or op == .optional_coalesce or op == .vec_extract {
+            w.wU32(ins.a);
+            w.wU32(ins.b);
+        } else if op == .str_eq or op == .str_ne {
+            w.wU32(ins.a);
+            w.wU32(ins.b);
+            w.wU32(ins.c);
+        } else if op == .neg or op == .bit_not or op == .bool_not or op == .load or op == .volatile_load or op == .trace_resolve or op == .va_start or op == .va_arg or op == .va_end or op == .va_place or op == .va_pass or op == .enum_tag or op == .length or op == .data_ptr or op == .array_to_slice or op == .optional_wrap or op == .optional_unwrap or op == .optional_has_value or op == .addr_of or op == .deref or op == .vec_splat or op == .unbox_any or op == .any_data or op == .error_member_name_get or op == .error_name_get or op == .error_owner_get or op == .error_payload_view or op == .ret {
+            w.wU32(ins.a);
+        } else if op == .widen or op == .narrow or op == .bitcast or op == .int_to_float or op == .float_to_int {
+            w.wU32(ins.a);
+            w.wU32(ins.b);
+            w.wU32(ins.c);
+        } else if op == .alloca or op == .va_copy or op == .global_set or op == .block_param or op == .box_any or op == .make_any {
+            w.wU32(ins.a);
+            w.wU32(ins.b);
+        } else if op == .closure_create {
+            w.wU32(ins.a);
+            w.wOptU32(ins.optRef);
+        } else if op == .store or op == .volatile_store {
+            w.wU32(ins.a);
+            w.wU32(ins.b);
+            w.wOptU32(ins.optTy);
+        } else if op == .vec_insert {
+            w.wU32(ins.a);
+            w.wU32(ins.b);
+            w.wU32(ins.c);
+        } else if op == .atomic_load {
+            w.wU32(ins.a);
+            w.wU8(ins.aux as u8);
+        } else if op == .atomic_store {
+            w.wU32(ins.a);
+            w.wU32(ins.b);
+            w.wOptU32(ins.optTy);
+            w.wU8(ins.aux as u8);
+        } else if op == .atomic_rmw {
+            w.wU32(ins.a);
+            w.wU32(ins.b);
+            w.wOptU32(ins.optTy);
+            w.wU8(ins.d as u8);
+            rk := ins.rmwKind?!;
+            w.wU8(rk as u8);
+        } else if op == .atomic_cmpxchg {
+            w.wU32(ins.a);
+            w.wU32(ins.b);
+            w.wU32(ins.c);
+            w.wOptU32(ins.optTy);
+            w.wU8(ins.d as u8);
+            w.wU8(ins.aux as u8);
+            w.wU8(if ins.flag then 1 else 0);
+        } else if op == .atomic_fence {
+            w.wU8(ins.aux as u8);
+        } else if op == .struct_init {
+            w.wRefs(*ins.refs);
+        } else if op == .struct_get or op == .struct_gep or op == .enum_payload or op == .union_get or op == .union_gep {
+            w.wU32(ins.a);
+            w.wU32(ins.b);
+            w.wOptU32(ins.optTy);
+        } else if op == .enum_init {
+            w.wI64(ins.i64Val);
+            w.wOptU32(ins.optRef);
+        } else if op == .subslice {
+            w.wU32(ins.a);
+            w.wU32(ins.b);
+            w.wU32(ins.c);
+            w.wU32(ins.d);
+        } else if op == .call or op == .call_indirect or op == .call_closure or op == .call_llvm_intrinsic {
+            w.wU32(ins.a);
+            w.wRefs(*ins.refs);
+        } else if op == .call_builtin {
+            bid := ins.builtin?!;
+            w.wU16(bid as u16);
+            w.wRefs(*ins.refs);
+        } else if op == .cpu_has {
+            w.wU32(0);
+        } else if op == .objc_msg_send {
+            w.wU32(ins.a);
+            w.wU32(ins.b);
+            w.wRefs(*ins.refs);
+        } else if op == .jni_msg_send {
+            w.wU32(ins.a);
+            w.wU32(ins.b);
+            w.wU32(ins.c);
+            w.wRefs(*ins.refs);
+        } else if op == .inline_asm {
+            w.wU32(ins.a);
+            w.wU8(if ins.flag then 1 else 0);
+            w.wU32(0);
+            w.wU32(0);
+        } else if op == .br {
+            w.wU32(ins.a);
+            w.wRefs(*ins.refs);
+        } else if op == .cond_br {
+            w.wU32(ins.a);
+            w.wU32(ins.b);
+            w.wRefs(*ins.refs);
+            w.wU32(ins.c);
+            w.wRefs(*ins.refs2);
+        } else if op == .switch_br {
+            w.wU32(ins.a);
+            w.wU32(ins.b);
+            w.wRefs(*ins.refs);
+            w.wU32(ins.cases.len as u32);
+            ci : i64 = 0;
+            while ci < ins.cases.len {
+                sc : *sxir.SwitchCase = *ins.cases.items[ci];
+                w.wI64(sc.value);
+                w.wU32(sc.target);
+                w.wRefs(*sc.args);
+                ci += 1;
+            }
+            w.wU32(ins.categoryCases.len as u32);
+            cci : i64 = 0;
+            while cci < ins.categoryCases.len {
+                cc := ins.categoryCases.items[cci];
+                w.wU8(cc.category as u8);
+                w.wU32(cc.target);
+                cci += 1;
+            }
+        }
+    }
+
+    private markConstFuncs :: (cv: *sxir.ConstVal, reachable: *List(bool), worklist: *List(u32)) {
+        match cv.tag {
+            case .func_ref: {
+                fid := cv.idVal;
+                if (fid as i64) < reachable.len and !reachable.items[fid as i64] {
+                    reachable.items[fid as i64] = true;
+                    worklist.append(fid);
+                }
+            }
+            case .aggregate: {
+                i : i64 = 0;
+                while i < cv.elems.len {
+                    markConstFuncs(*cv.elems.items[i], reachable, worklist);
+                    i += 1;
+                }
+            }
+            case .vtable: {
+                i : i64 = 0;
+                while i < cv.vtableSlots.len {
+                    if fid := cv.vtableSlots.items[i] {
+                        if (fid as i64) < reachable.len and !reachable.items[fid as i64] {
+                            reachable.items[fid as i64] = true;
+                            worklist.append(fid);
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            else: {}
+        }
+    }
+
+    private computeReachable :: (m: *ir_mod.IrModule) -> List(bool) {
+        fc := m.funcs.len;
+        reach := List(bool).withCapacity(fc);
+        work := List(u32).withCapacity(fc);
+        i : i64 = 0;
+        while i < fc {
+            reach.append(false);
+            i += 1;
+        }
+        i = 0;
+        while i < fc {
+            f : *sxir.FuncRec = *m.funcs.items[i];
+            if !f.isExtern {
+                if f.emittedBody {
+                    nm := m.types.getString(f.name);
+                    if slice.equal(nm, "main") or f.linkage == .external {
+                        reach.items[i] = true;
+                        work.append(i as u32);
+                    }
+                }
+            }
+            i += 1;
+        }
+        gi : i64 = 0;
+        while gi < m.globals.len {
+            if initVal := m.globals.items[gi].initVal {
+                markConstFuncs(*initVal, *reach, *work);
+            }
+            gi += 1;
+        }
+        wi : i64 = 0;
+        while wi < work.len {
+            fid := work.items[wi];
+            wi += 1;
+            f : *sxir.FuncRec = *m.funcs.items[fid as i64];
+            if !f.emittedBody { continue; }
+            bi : i64 = 0;
+            while bi < f.blocks.len {
+                blk : *sxir.BlockRec = *f.blocks.items[bi];
+                ii : i64 = 0;
+                while ii < blk.insts.len {
+                    ins : *sxir.InstRec = *blk.insts.items[ii];
+                    if ins.op == .call or ins.op == .func_ref or ins.op == .closure_create {
+                        callee := ins.a;
+                        if (callee as i64) < fc and !reach.items[callee as i64] {
+                            reach.items[callee as i64] = true;
+                            work.append(callee);
+                        }
+                    }
+                    ii += 1;
+                }
+                bi += 1;
+            }
+        }
+        work.deinit();
+        return reach;
+    }
+
+    encodeModule :: (m: *ir_mod.IrModule) -> List(u8) {
+        // Recompute layouts to fixed point so forward-declared nested aggregates settle.
+        tc := m.types.types.len;
+        pass : i64 = 0;
+        while pass < 8 {
+            changed := false;
+            ti : i64 = 0;
+            while ti < tc {
+                oldSz := m.types.types.items[ti].size;
+                oldAl := m.types.types.items[ti].align;
+                oldAux := m.types.types.items[ti].auxOffset;
+                m.types.recomputeLayout(ti as u32);
+                if m.types.types.items[ti].size != oldSz or m.types.types.items[ti].align != oldAl or m.types.types.items[ti].auxOffset != oldAux {
+                    changed = true;
+                }
+                ti += 1;
+            }
+            if !changed { break; }
+            pass += 1;
+        }
+        ti : i64 = 0;
+        while ti < tc {
+            if m.types.types.items[ti].kind != .unresolved {
+                disp := m.types.formatTypeName(ti as u32);
+                m.types.types.items[ti].typeName = m.types.internString(disp);
+            }
+            ti += 1;
+        }
+
+        vgi : i64 = 0;
+        while vgi < m.globals.len {
+            if m.types.kindOf(m.globals.items[vgi].ty) == .unresolved {
+                @panic("ir_ser.encodeModule: global has unresolved type");
+            }
+            vgi += 1;
+        }
+        vfi : i64 = 0;
+        while vfi < m.funcs.len {
+            vf : *sxir.FuncRec = *m.funcs.items[vfi];
+            if m.types.kindOf(vf.ret) == .unresolved {
+                @panic("ir_ser.encodeModule: function return has unresolved type");
+            }
+            vpi : i64 = 0;
+            while vpi < vf.params.len {
+                if m.types.kindOf(vf.params.items[vpi].ty) == .unresolved {
+                    @panic("ir_ser.encodeModule: function param has unresolved type");
+                }
+                vpi += 1;
+            }
+            vbi : i64 = 0;
+            while vbi < vf.blocks.len {
+                vblk : *sxir.BlockRec = *vf.blocks.items[vbi];
+                vii : i64 = 0;
+                while vii < vblk.insts.len {
+                    if m.types.kindOf(vblk.insts.items[vii].ty) == .unresolved {
+                        @panic("ir_ser.encodeModule: instruction has unresolved type");
+                    }
+                    vii += 1;
+                }
+                vbi += 1;
+            }
+            vfi += 1;
+        }
+
+        etc := m.types.errorTags.len;
+        tagMemberNames := List(u32).withCapacity(etc);
+        tagQualNames := List(u32).withCapacity(etc);
+        tagOwnerTys := List(u32).withCapacity(etc);
+        ti = 0;
+        while ti < etc {
+            et := m.types.errorTags.items[ti];
+            mId := m.types.internString(et.name);
+            tagMemberNames.append(mId);
+            owner := m.types.errorOwners.items[et.owner as i64];
+            tagOwnerTys.append(owner.ownerTy);
+            ownerName := m.types.getString(owner.name);
+            if et.owner != 0 and ownerName.len > 0 and et.name.len > 0 {
+                qBuf := List(u8).withCapacity(ownerName.len + 1 + et.name.len);
+                ir_types.appendStr(*qBuf, ownerName);
+                qBuf.append('.');
+                ir_types.appendStr(*qBuf, et.name);
+                tagQualNames.append(m.types.internString(qBuf.items));
+                qBuf.deinit();
+            } else {
+                tagQualNames.append(mId);
+            }
+            ti += 1;
+        }
+
+        w : Writer = .{ buf = List(u8).withCapacity(4096) };
+
+        w.wU8('S');
+        w.wU8('X');
+        w.wU8('I');
+        w.wU8('R');
+        w.wU32(1);
+        w.wU8(m.pointerSize);
+        w.wU8(if m.hasImplicitCtx then 1 else 0);
+        w.wU16(0);
+
+        sc := m.types.strings.strings.len;
+        w.wU32(sc as u32);
+        si : i64 = 0;
+        while si < sc {
+            w.wBytes(m.types.strings.strings.items[si]);
+            si += 1;
+        }
+
+        w.wU32(tc as u32);
+        ti = 0;
+        while ti < tc {
+            encodeType(*w, *m.types.types.items[ti], *m.types.meta.items[ti]);
+            ti += 1;
+        }
+
+        w.wU32(etc as u32);
+        ti = 0;
+        while ti < etc {
+            w.wU32(tagMemberNames.items[ti]);
+            w.wU32(tagQualNames.items[ti]);
+            w.wU32(tagOwnerTys.items[ti]);
+            w.wU32(m.types.errorTags.items[ti].payloadTy);
+            ti += 1;
+        }
+        tagMemberNames.deinit();
+        tagQualNames.deinit();
+        tagOwnerTys.deinit();
+
+        gc := m.globals.len;
+        w.wU32(gc as u32);
+        gi : i64 = 0;
+        while gi < gc {
+            g : *sxir.GlobalRec = *m.globals.items[gi];
+            w.wU32(g.name);
+            w.wU32(g.ty);
+            fl : u8 = 0;
+            if g.isExtern { fl |= 1; }
+            if g.isConst { fl |= 2; }
+            if g.isThreadLocal { fl |= 4; }
+            if g.isExport { fl |= 8; }
+            if g.initVal != null { fl |= 16; }
+            if g.align != null { fl |= 32; }
+            w.wU8(fl);
+            if al := g.align { w.wU32(al); }
+            if iv := g.initVal { encodeConst(*w, *iv); }
+            gi += 1;
+        }
+
+        reach := computeReachable(m);
+        defer reach.deinit();
+
+        fc := m.funcs.len;
+        w.wU32(fc as u32);
+        fi : i64 = 0;
+        while fi < fc {
+            f : *sxir.FuncRec = *m.funcs.items[fi];
+            emitBody := false;
+            if !f.isExtern {
+                if f.emittedBody {
+                    if reach.items[fi] { emitBody = true; }
+                }
+            }
+            w.wU32(f.name);
+            w.wU32(f.ret);
+            fl : u8 = 0;
+            if f.isExtern { fl |= 1; }
+            if emitBody { fl |= 2; }
+            if f.hasImplicitCtx { fl |= 4; }
+            if f.isCVariadic { fl |= 8; }
+            if f.isNaked { fl |= 16; }
+            w.wU8(fl);
+            w.wU8(f.callConv as u8);
+            w.wU8(f.linkage as u8);
+            w.wU32(f.params.len as u32);
+            pi : i64 = 0;
+            while pi < f.params.len {
+                p := f.params.items[pi];
+                w.wU32(p.name);
+                w.wU32(p.ty);
+                pi += 1;
+            }
+            if emitBody {
+                w.wU32(f.blocks.len as u32);
+                bi : i64 = 0;
+                while bi < f.blocks.len {
+                    blk : *sxir.BlockRec = *f.blocks.items[bi];
+                    w.wU32(blk.name);
+                    w.wU32(blk.firstRef);
+                    w.wU32(blk.params.len as u32);
+                    bpi : i64 = 0;
+                    while bpi < blk.params.len {
+                        w.wU32(blk.params.items[bpi]);
+                        bpi += 1;
+                    }
+                    w.wU32(blk.insts.len as u32);
+                    ii : i64 = 0;
+                    while ii < blk.insts.len {
+                        encodeInst(*w, *blk.insts.items[ii]);
+                        ii += 1;
+                    }
+                    bi += 1;
+                }
+            }
+            fi += 1;
+        }
+
+        return w.buf;
+    }
+}
