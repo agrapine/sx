@@ -570,14 +570,13 @@ const Encoder = struct {
         return (tt.strings.map.get(s) orelse return error.UnpooledString).index();
     }
 
-    /// An empty path writes as absent.
-    fn writeOptPath(self: *Encoder, tt: *const TypeTable, path: []const u8) !void {
-        if (path.len == 0) return self.writeU8(0);
+    fn writeOptPath(self: *Encoder, tt: *const TypeTable, path: ?[]const u8) !void {
+        const p = path orelse return self.writeU8(0);
         try self.writeU8(1);
-        try self.writeU32(try pooledString(tt, path));
+        try self.writeU32(try pooledString(tt, p));
     }
 
-    fn writeJniDispatch(self: *Encoder, tt: *const TypeTable, kind: JniDispatch, target: Ref, class_path: []const u8, key: ?inst.CacheKey) !void {
+    fn writeJniDispatch(self: *Encoder, tt: *const TypeTable, kind: JniDispatch, target: Ref, class_path: ?[]const u8, key: ?inst.CacheKey) !void {
         try self.writeU8(@intFromEnum(kind));
         try self.writeOptRef(target);
         try self.writeOptPath(tt, class_path);
@@ -1117,9 +1116,9 @@ fn encodeInst(enc: *Encoder, tt: *const TypeTable, ins: inst.Inst) !void {
             try enc.writeU32(j.sig.index());
             try enc.writeRefs(j.args);
             switch (j.dispatch) {
-                .instance => |d| try enc.writeJniDispatch(tt, .instance, d.receiver, "", d.cache_key),
-                .static => |d| try enc.writeJniDispatch(tt, .static, d.class, "", d.cache_key),
-                .class_static => |key| try enc.writeJniDispatch(tt, .class_static, .none, "", key),
+                .instance => |d| try enc.writeJniDispatch(tt, .instance, d.receiver, null, d.cache_key),
+                .static => |d| try enc.writeJniDispatch(tt, .static, d.class, null, d.cache_key),
+                .class_static => |key| try enc.writeJniDispatch(tt, .class_static, .none, null, key),
                 .nonvirtual => |d| try enc.writeJniDispatch(tt, .nonvirtual, d.receiver, d.class_path, null),
                 .constructor => |path| try enc.writeJniDispatch(tt, .constructor, .none, path, null),
             }
@@ -1381,7 +1380,7 @@ fn internFfiTables(scratch: Allocator, mod: *Module, reach: *const reachability.
                     else => {},
                 }
                 if (j.dispatch.cacheKey()) |key| {
-                    _ = mod.types.internString(key.class_path);
+                    if (key.class_path) |cp| _ = mod.types.internString(cp);
                     _ = mod.types.internString(key.name_str);
                     _ = mod.types.internString(key.sig_str);
                 }
@@ -1681,6 +1680,30 @@ test "a jni_msg_send carries its dispatch kind, target, class path and cache key
     try std.testing.expectEqual(path, std.mem.readInt(u32, tail[5..9], .little));
     try std.testing.expectEqual(name, std.mem.readInt(u32, tail[9..13], .little));
     try std.testing.expectEqual(sig, std.mem.readInt(u32, tail[13..17], .little));
+
+    enc.buf.clearRetainingCapacity();
+    try encodeInst(&enc, &tt, .{
+        .op = .{ .jni_msg_send = .{
+            .env = Ref.fromIndex(1),
+            .dispatch = .{ .instance = .{
+                .receiver = Ref.fromIndex(4),
+                .cache_key = .{ .class_path = null, .name_str = "max", .sig_str = "(II)I" },
+            } },
+            .name = Ref.fromIndex(2),
+            .sig = Ref.fromIndex(3),
+            .args = &.{},
+        } },
+        .ty = .i32,
+    });
+    const inst_tail = enc.buf.items[enc.buf.items.len - 17 ..];
+    try std.testing.expectEqual(@as(u8, @intFromEnum(JniDispatch.instance)), inst_tail[0]);
+    try std.testing.expectEqual(@as(u8, 1), inst_tail[1]);
+    try std.testing.expectEqual(@as(u32, 4), std.mem.readInt(u32, inst_tail[2..6], .little));
+    try std.testing.expectEqual(@as(u8, 0), inst_tail[6]);
+    try std.testing.expectEqual(@as(u8, 1), inst_tail[7]);
+    try std.testing.expectEqual(@as(u8, 0), inst_tail[8]);
+    try std.testing.expectEqual(name, std.mem.readInt(u32, inst_tail[9..13], .little));
+    try std.testing.expectEqual(sig, std.mem.readInt(u32, inst_tail[13..17], .little));
 
     enc.buf.clearRetainingCapacity();
     try std.testing.expectError(error.UnpooledString, encodeInst(&enc, &tt, .{
