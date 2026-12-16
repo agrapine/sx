@@ -831,6 +831,28 @@ sema_stmt :: scope {
         }
     }
 
+    private allocLocalSlot :: (
+        ctx: *sema_ctx.SemaCtx,
+        preSlot: ?u32,
+        alignOpt: ?u32,
+        allowLiteralReuse: bool,
+        ty: u32,
+        valRef: u32,
+    ) -> u32 {
+        if ps := preSlot {
+            ctx.builder.store(ps, valRef, ty);
+            return ps;
+        }
+        if allowLiteralReuse and alignOpt == null {
+            if ls := ctx.takeLiteralStorage(valRef) {
+                return ls;
+            }
+        }
+        slot := ctx.builder.allocaAligned(ty, alignOpt);
+        ctx.builder.store(slot, valRef, ty);
+        return slot;
+    }
+
     lowerStmt :: (ctx: *sema_ctx.SemaCtx, nid: ast.NodeId) {
         if ctx.hasErr() or ctx.builder.isDead() { return; }
         modId := ctx.fnState.modId;
@@ -872,15 +894,20 @@ sema_stmt :: scope {
                         }
                         return;
                     }
-                    inPlace := sema_expr.initializesInPlace(tree, vn);
                     preSlot : ?u32 = null;
                     if dt := declTy {
-                        if inPlace and dt != ir_types.TYPE_VOID and ctx.irMod.types.kindOf(dt) != .failable {
-                            preSlot = ctx.builder.allocaAligned(dt, varAlignOpt);
+                        if dt != ir_types.TYPE_VOID and ctx.irMod.types.kindOf(dt) != .failable and sema_coerce.initializesInPlace(ctx, modId, vn) {
+                            ps := ctx.builder.allocaAligned(dt, varAlignOpt);
+                            preSlot = ps;
+                            ctx.fnState.targetSlot = sema_ctx.TargetSlot{ ptr = ps, ty = dt };
                         }
                     }
-                    dest : ?sema_expr.TargetSlot = if ps := preSlot { sema_expr.TargetSlot{ ptr = ps, ty = declTy?! } } else { null };
-                    ev := sema_expr.lowerExprAt(ctx, vn, declTy, dest) ?? return;
+                    if preSlot == null {
+                        ctx.fnState.literalStorage = null;
+                    }
+                    evOpt := sema_expr.lowerExpr(ctx, vn, declTy);
+                    ctx.fnState.targetSlot = null;
+                    ev := evOpt ?? return;
                     if ev.diverged or ctx.builder.isDead() { return; }
                     if ctx.irMod.types.kindOf(ev.ty) == .failable and ctx.irMod.types.types.items[ev.ty as i64].elemTy == ir_types.TYPE_VOID {
                         fTr := ctx.irMod.types.types.items[ev.ty as i64];
@@ -898,18 +925,7 @@ sema_stmt :: scope {
                         return;
                     }
                     c := sema_coerce.coerceVal(ctx, ev, finalTy, modId, vn) ?? return;
-                    slot : u32 = 0;
-                    if ps := preSlot {
-                        slot = ps;
-                        if c.addrRef == null or c.addrRef?! != slot {
-                            ctx.builder.store(slot, c.ref, finalTy);
-                        }
-                    } else if declTy == null and varAlignOpt == null and inPlace and c.addrRef != null and sema_types.sameType(*ctx.irMod.types, finalTy, c.ty) {
-                        slot = c.addrRef?!;
-                    } else {
-                        slot = ctx.builder.allocaAligned(finalTy, varAlignOpt);
-                        ctx.builder.store(slot, c.ref, finalTy);
-                    }
+                    slot := allocLocalSlot(ctx, preSlot, varAlignOpt, true, finalTy, c.ref);
                     if !slice.equal(vd.name, "_") {
                         ctx.addLocal(sema_ctx.LocalVar{ name = vd.name, ty = finalTy, ptrRef = slot, errCalleeFid = ev.calleeFid, errCalleeGroup = ev.calleeGroup });
                     }
@@ -918,8 +934,12 @@ sema_stmt :: scope {
                         ctx.setErrAt(modId, nid, "variable declaration requires a type or initializer");
                         return;
                     };
+                    if sema_types.cursorReach(ctx, dt) == .owned {
+                        _ = sema_types.refuseCursorEscape(ctx, modId, nid, dt, "default-initialize");
+                        return;
+                    }
                     slot := ctx.builder.allocaAligned(dt, varAlignOpt);
-                    if !sema_expr.initDefaultAt(ctx, slot, dt, modId, nid) { return; }
+                    if !sema_coerce.emitDefaultInto(ctx, slot, dt) { return; }
                     if !slice.equal(vd.name, "_") {
                         ctx.addLocal(sema_ctx.LocalVar{ name = vd.name, ty = dt, ptrRef = slot });
                     }
@@ -982,15 +1002,21 @@ sema_stmt :: scope {
                     }
                 }
                 constAlignOpt := sema_decl.evalStorageAlignOpt(ctx, modId, scopeId, cd.storage, *ctx.fnState.subst);
-                inPlaceConst := !isComptimeRun and sema_expr.initializesInPlace(tree, cd.value);
-                preConstSlot : ?u32 = null;
-                if dt := declTy {
-                    if inPlaceConst and dt != ir_types.TYPE_VOID and ctx.irMod.types.kindOf(dt) != .failable {
-                        preConstSlot = ctx.builder.allocaAligned(dt, constAlignOpt);
+                cPreSlot : ?u32 = null;
+                if !isComptimeRun {
+                    if dt := declTy {
+                        if dt != ir_types.TYPE_VOID and ctx.irMod.types.kindOf(dt) != .failable and sema_coerce.initializesInPlace(ctx, modId, cd.value) {
+                            ps := ctx.builder.allocaAligned(dt, constAlignOpt);
+                            cPreSlot = ps;
+                            ctx.fnState.targetSlot = sema_ctx.TargetSlot{ ptr = ps, ty = dt };
+                        }
+                    }
+                    if cPreSlot == null {
+                        ctx.fnState.literalStorage = null;
                     }
                 }
-                constDest : ?sema_expr.TargetSlot = if ps := preConstSlot { sema_expr.TargetSlot{ ptr = ps, ty = declTy?! } } else { null };
-                evOpt := if isComptimeRun then sema_coerce.emitComptimeVal(ctx, cv, declTy, modId, cd.value) else sema_expr.lowerExprAt(ctx, cd.value, declTy, constDest);
+                evOpt := if isComptimeRun then sema_coerce.emitComptimeVal(ctx, cv, declTy, modId, cd.value) else sema_expr.lowerExpr(ctx, cd.value, declTy);
+                ctx.fnState.targetSlot = null;
                 ev := evOpt ?? return;
                 if ev.diverged or ctx.builder.isDead() { return; }
                 if ctx.irMod.types.kindOf(ev.ty) == .failable and ctx.irMod.types.types.items[ev.ty as i64].elemTy == ir_types.TYPE_VOID {
@@ -1006,18 +1032,7 @@ sema_stmt :: scope {
                 }
                 c := sema_coerce.coerceVal(ctx, ev, finalTy, modId, cd.value) ?? return;
                 storedCv := if ctx.irMod.types.kindOf(finalTy) == .optional then sema_ct.coerceComptimeVal(ctx, cv, finalTy) else cv;
-                slot : u32 = 0;
-                if ps := preConstSlot {
-                    slot = ps;
-                    if c.addrRef == null or c.addrRef?! != slot {
-                        ctx.builder.store(slot, c.ref, finalTy);
-                    }
-                } else if declTy == null and constAlignOpt == null and inPlaceConst and c.addrRef != null and sema_types.sameType(*ctx.irMod.types, finalTy, c.ty) {
-                    slot = c.addrRef?!;
-                } else {
-                    slot = ctx.builder.allocaAligned(finalTy, constAlignOpt);
-                    ctx.builder.store(slot, c.ref, finalTy);
-                }
+                slot := allocLocalSlot(ctx, cPreSlot, constAlignOpt, !isComptimeRun, finalTy, c.ref);
                 ctx.addLocal(sema_ctx.LocalVar{ name = cd.name, ty = finalTy, ptrRef = slot, isConst = true, errCalleeFid = ev.calleeFid, errCalleeGroup = ev.calleeGroup, comptimeVal = storedCv });
             }
             case .fn_decl: |idx| {
@@ -1147,21 +1162,13 @@ sema_stmt :: scope {
                         }
                         return;
                     }
-                    isDefaultRhs := false;
-                    match tree.nodes.items[asg.value as i64].data {
-                        case .default_value: { isDefaultRhs = true; }
-                        else: {}
-                    }
-                    rhsDest : ?sema_expr.TargetSlot = if pl.kind == .mem_addr and isDefaultRhs then sema_expr.TargetSlot{ ptr = pl.addrRef, ty = pl.pointeeTy } else null;
-                    rhs := sema_expr.lowerExprAt(ctx, asg.value, pl.pointeeTy, rhsDest) ?? return;
+                    rhs := sema_expr.lowerExpr(ctx, asg.value, pl.pointeeTy) ?? return;
                     if rhs.diverged or ctx.builder.isDead() { return; }
                     match tree.nodes.items[asg.target as i64].data {
                         case .identifier: |idIdx| { ctx.clearProvenPresent(tree.identifiers.items[idIdx as i64].name); }
                         else: { ctx.clearAddrTakenProofs(); }
                     }
-                    if !(pl.kind == .mem_addr and rhs.addrRef != null and rhs.addrRef?! == pl.addrRef and sema_types.sameType(*ctx.irMod.types, rhs.ty, pl.pointeeTy)) {
-                        writePlace(ctx, pl, rhs, modId, asg.value);
-                    }
+                    writePlace(ctx, pl, rhs, modId, asg.value);
                 } else {
                     rhsExp : ?u32 = null;
                     if tgtTy := sema_decl.inferNodeType(ctx, modId, scopeId, asg.target, *ctx.fnState.subst) {
