@@ -339,6 +339,7 @@ main :: () -> i32 {
 }
 EOF
 
+REJECT_COUNT=0
 check_reject() {
     local label="$1" src="$2" needle="$3"
     local out="" rc=0
@@ -350,17 +351,40 @@ check_reject() {
         echo "FAIL [reject/$label]: rc=$rc out=$out (expected non-zero containing '$needle')" >&2
         exit 1
     fi
+    REJECT_COUNT=$((REJECT_COUNT + 1))
 }
 
 check_reject "undef_ident"      "$NEG/undef_ident.sx"      "undefined identifier"
 check_reject "type_mismatch"    "$NEG/type_mismatch.sx"    "type mismatch"
 check_reject "wrong_arity_few"  "$NEG/wrong_arity_few.sx"  "missing required argument"
 check_reject "wrong_arity_many" "$NEG/wrong_arity_many.sx" "too many arguments"
-echo "selfhost_core_parity: negative checks (4/4) OK"
+echo "selfhost_core_parity: negative checks ($REJECT_COUNT/$REJECT_COUNT) OK"
 
+REJECT_COUNT=0
 cat > "$NEG/caller_i64_no_import.sx" << 'EOF'
 f :: (s: i64 = @caller) -> i64 { s + 7 }
 main :: () -> i32 { return f() as i32; }
+EOF
+
+mkdir -p "$NEG/c_int_shadow"
+cat > "$NEG/c_int_shadow/a.sx" << 'EOF'
+c_int :: struct { x: i64; }
+P :: []c_int;
+EOF
+cat > "$NEG/c_int_shadow/b.sx" << 'EOF'
+c_int :: struct { y: i32; z: i32; }
+P :: []c_int;
+mk :: () -> P { return .[]; }
+EOF
+cat > "$NEG/c_int_shadow/main.sx" << 'EOF'
+@import "modules/std.sx";
+@import "a.sx";
+@import "b.sx";
+main :: () -> i32 {
+    s : P = mk();
+    print("{}\n", s.len);
+    0
+}
 EOF
 
 check_reject "reserved_name"       "examples/types/0125-types-type-named-var-rejected.sx"            "reserved type name"
@@ -376,6 +400,8 @@ check_reject "mod_struct_cycle"    "examples/diagnostics/module-and-struct-const
 check_reject "dup_top_decl"        "examples/modules/2788-modules-scope-duplicate.sx"                "duplicate top-level declaration"
 check_reject "ambig_member"        "examples/modules/2787-modules-scope-member-ambiguity.sx"         "ambiguous"
 check_reject "caller_i64_no_import" "$NEG/caller_i64_no_import.sx"                                   "type mismatch"
+check_reject "c_int_shadow_ambig"  "$NEG/c_int_shadow/main.sx"                                       "ambiguous"
+check_reject "dir_file_ambiguous"  "examples/diagnostics/1158-diagnostics-import-dir-file-ambiguous.sx" "ambiguous import"
 
 EXTRA_DIR="$WORK/extra"
 mkdir -p "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle"
@@ -409,14 +435,394 @@ main :: () -> i32 {
     0
 }
 EOF
-python3 - "$SX_BIN" "$WORK/sx-boot" "$ARCH" "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle" "$VM" "$EXTRA_DIR/alias_target_dedup.sx" "$EXTRA_DIR/lambda_caller_site.sx" <<'PY'
+mkdir -p "$EXTRA_DIR/iface_fn_call" "$EXTRA_DIR/ptr_alias" "$EXTRA_DIR/onbuild_inline_if"
+cat > "$EXTRA_DIR/iface_fn_call/a.sx" << 'EOF'
+Shape :: interface { area :: (self: *Self) -> i64; }
+EOF
+cat > "$EXTRA_DIR/iface_fn_call/b.sx" << 'EOF'
+Shape :: () -> i64 { 7 }
+EOF
+cat > "$EXTRA_DIR/iface_fn_call/iface_fn_call_domain.sx" << 'EOF'
+@import "modules/std.sx";
+@import "a.sx";
+@import "b.sx";
+S :: struct { n: i64; }
+impl Shape for S { area :: (self: *S) -> i64 { self.n } }
+take :: (item: Shape) -> i64 { item.area() }
+main :: () -> i32 {
+    s := S{ n = 3 };
+    print("{} {}\n", take(xx s), Shape());
+    0
+}
+EOF
+
+cat > "$EXTRA_DIR/ptr_alias/a.sx" << 'EOF'
+P :: *i32;
+EOF
+cat > "$EXTRA_DIR/ptr_alias/b.sx" << 'EOF'
+P :: *i32;
+EOF
+cat > "$EXTRA_DIR/ptr_alias/ptr_alias_dedup.sx" << 'EOF'
+@import "modules/std.sx";
+@import "a.sx";
+@import "b.sx";
+main :: () -> i32 {
+    v : i32 = 5;
+    p : P = *v;
+    print("{}\n", p.*);
+    0
+}
+EOF
+
+cat > "$EXTRA_DIR/onbuild_inline_if/main.sx" << 'EOF'
+@import "modules/std.sx";
+@import "modules/build.sx";
+
+postLink :: (opts: *@BuildOptions) -> bool {
+    print("survive-postlink linkFlags={}\n", opts.linkFlags.len);
+    true
+}
+
+step1 :: () -> bool {
+    @buildOptions().linkFlags.append("-Wl,-dead_strip");
+    @onBuild(postLink);
+    true
+}
+
+step2 :: () -> bool {
+    LATER_CONST == 7
+}
+
+inline if @run step2() {
+    RESULT :: 99;
+}
+
+inline if @run step1() {
+    LATER_CONST :: 7;
+}
+
+main :: () -> i32 {
+    print("{}\n", RESULT);
+    0
+}
+EOF
+onbuild_oracle_out="$("$SX_BIN" build "$EXTRA_DIR/onbuild_inline_if/main.sx" -o "$EXTRA_DIR/onbuild_inline_if/oracle_out" 2>/dev/null)"
+onbuild_boot_out="$("$WORK/sx-boot" build "$EXTRA_DIR/onbuild_inline_if/main.sx" -o "$EXTRA_DIR/onbuild_inline_if/boot_out" 2>/dev/null)"
+if [ "$onbuild_boot_out" != "$onbuild_oracle_out" ] || [ "$onbuild_boot_out" != "survive-postlink linkFlags=1" ]; then
+    echo "FAIL [onbuild_inline_if]: boot='$onbuild_boot_out' oracle='$onbuild_oracle_out'" >&2
+    exit 1
+fi
+
+REMAP_DIR="$EXTRA_DIR/build_opt_remap"
+mkdir -p "$REMAP_DIR/std/modules"
+for f in "$ROOT/library/modules"/*; do
+    bn="$(basename "$f")"
+    if [ "$bn" != "build.sx" ]; then
+        ln -s "$f" "$REMAP_DIR/std/modules/$bn"
+    fi
+done
+cat > "$REMAP_DIR/std/modules/build.sx" << 'EOF'
+@import "modules/std.sx";
+
+@BuildOptions :: struct {
+    fnTy: Type = void;
+    closTy: Type = void;
+    badTy: Type = void;
+}
+
+@buildOptions :: () -> *@BuildOptions;
+@onBuild :: (cb: (opt: *@BuildOptions) -> bool);
+EOF
+cat > "$REMAP_DIR/types.sx" << 'EOF'
+@import "modules/std.sx";
+@import "modules/build.sx";
+
+MyErr :: error { Boom; }
+FnT :: (i64) -> (i64, !MyErr);
+ClosT :: Closure(i64) -> i64;
+
+postLink :: (opts: *@BuildOptions) -> bool {
+    print("fn={} clos={}\n", @typeName(opts.fnTy), @typeName(opts.closTy));
+    true
+}
+
+step1 :: () -> bool {
+    @buildOptions().fnTy = FnT;
+    @buildOptions().closTy = ClosT;
+    @onBuild(postLink);
+    true
+}
+
+step2 :: () -> bool {
+    LATER == 1
+}
+
+inline if @run step2() {
+    OK :: 1;
+}
+
+inline if @run step1() {
+    LATER :: 1;
+}
+
+main :: () -> i32 {
+    print("{}\n", OK);
+    0
+}
+EOF
+remap_types_out="$(SX_STDLIB_PATH="$REMAP_DIR/std" "$WORK/sx-boot" build "$REMAP_DIR/types.sx" -o "$REMAP_DIR/types_out" 2>/dev/null)"
+if [ "$remap_types_out" != "fn=(i64) -> (i64, !MyErr) clos=Closure(i64) -> i64" ]; then
+    echo "FAIL [build_opt_remap_types]: got '$remap_types_out'" >&2
+    exit 1
+fi
+
+cat > "$REMAP_DIR/empty_err_union.sx" << 'EOF'
+@import "modules/std.sx";
+@import "modules/build.sx";
+
+E1 :: error { }
+E2 :: error { }
+A1 :: error { X; }
+A2 :: error { Y; }
+
+postLink :: (opts: *@BuildOptions) -> bool {
+    print("empty={} full={}\n", @typeName(opts.fnTy), @typeName(opts.closTy));
+    true
+}
+
+step1 :: () -> bool {
+    @buildOptions().fnTy = E1 | E2;
+    @buildOptions().closTy = A1 | A2;
+    @onBuild(postLink);
+    true
+}
+
+step2 :: () -> bool {
+    LATER == 1
+}
+
+inline if @run step2() {
+    OK :: 1;
+}
+
+inline if @run step1() {
+    LATER :: 1;
+}
+
+main :: () -> i32 {
+    print("{}\n", OK);
+    0
+}
+EOF
+set +e
+remap_err_union_out="$(SX_STDLIB_PATH="$REMAP_DIR/std" "$WORK/sx-boot" build "$REMAP_DIR/empty_err_union.sx" -o "$REMAP_DIR/empty_err_union_out" 2>"$REMAP_DIR/empty_err_union.err")"
+remap_err_union_rc=$?
+set -e
+if [ "$remap_err_union_rc" -ne 0 ] || [ "$remap_err_union_out" != "empty=E1 | E2 full=A1 | A2" ]; then
+    echo "FAIL [build_opt_remap_empty_err_union]: rc=$remap_err_union_rc out='$remap_err_union_out' err='$(cat "$REMAP_DIR/empty_err_union.err")'" >&2
+    exit 1
+fi
+
+cat > "$REMAP_DIR/unremappable.sx" << 'EOF'
+@import "modules/std.sx";
+@import "modules/build.sx";
+
+postLink :: (opts: *@BuildOptions) -> bool {
+    print("bad={}\n", @typeName(opts.badTy));
+    true
+}
+
+step1 :: () -> bool {
+    u := union { a: i64; b: f64; };
+    @buildOptions().badTy = u;
+    @onBuild(postLink);
+    true
+}
+
+inline if @run step1() {
+    OK :: 1;
+}
+
+main :: () -> i32 {
+    print("{}\n", OK);
+    0
+}
+EOF
+set +e
+remap_bad_out="$(SX_STDLIB_PATH="$REMAP_DIR/std" "$WORK/sx-boot" ir-bin --arch "$ARCH" "$REMAP_DIR/unremappable.sx" -o "$REMAP_DIR/unremappable.sir" 2>&1)"
+remap_bad_rc=$?
+set -e
+if [ "$remap_bad_rc" -eq 0 ] || [[ "$remap_bad_out" != *"cannot remap build option 'badTy'"* ]]; then
+    echo "FAIL [build_opt_unremappable]: rc=$remap_bad_rc out='$remap_bad_out'" >&2
+    exit 1
+fi
+
+cat > "$REMAP_DIR/fixture.sx" << 'EOF'
+ErrA :: error { Alpha; Beta: i64; }
+ErrB :: error { Gamma; }
+id :: ($T: Type, x: T) -> T { x }
+main :: () -> i32 { 0 }
+EOF
+cat > "$REMAP_DIR/remap_unit.sx" << 'EOF'
+@import "modules/std.sx";
+@import "modules/std/slice.sx";
+@import "compiler/backend/llvm/target.sx";
+@import "compiler/imports.sx";
+@import "compiler/ir/sir.sx";
+@import "compiler/ir/types.sx";
+@import "compiler/ir/module.sx";
+@import "compiler/sema/symbols.sx";
+@import "compiler/sema/ctx.sx";
+@import "compiler/sema/types.sx";
+@import "compiler/sema/decl.sx";
+@import "compiler/sema/lower.sx";
+
+check :: (cond: bool, label: string) {
+    if !cond {
+        print("FAIL: {}\n", label);
+        process.exit(1);
+    }
+}
+
+main :: () -> i32 {
+    args := cli.osArgs();
+    defer mem.free(context.allocator, args);
+    check(args.len >= 2, "fixture path arg");
+
+    tgt := imports.TargetInfo{
+        os = .linux,
+        arch = .aarch64,
+        pointerSize = 8,
+        triple = "aarch64-unknown-linux-gnu",
+    };
+    g : imports.ProgramGraph = .{ target = tgt };
+    match imports.load(args[1], tgt, null) {
+        case .ok: |loaded| { g = loaded; }
+        case .err: |msg| {
+            print("load failed: {}\n", msg);
+            return 1;
+        }
+    }
+    syms := symbols.SymbolTable.build(*g);
+    check(syms.errMsg == null, "syms build");
+
+    srcIr := ir_mod.IrModule.init(8);
+    dstIr := ir_mod.IrModule.init(8);
+    src := sema_ctx.SemaCtx.init(*g, *syms, *srcIr);
+    dst := sema_ctx.SemaCtx.init(*g, *syms, *dstIr);
+
+    _ = src.irMod.types.pointerTo(ir_types.TYPE_I8);
+    _ = src.irMod.types.pointerTo(ir_types.TYPE_I16);
+    _ = dst.irMod.types.pointerTo(ir_types.TYPE_F64);
+
+    check(sema_lower.remapTypeId(*src, *dst, 0) == null, "slot 0 unresolved");
+    check(sema_lower.remapTypeId(*src, *dst, 99999) == null, "oob tid");
+    packTid := src.irMod.types.addUserType(sir.TypeRec{ kind = .pack }, ir_types.TypeMeta{});
+    check(sema_lower.remapTypeId(*src, *dst, packTid) == null, "pack kind");
+    check(sema_lower.remapTypeId(*src, *dst, src.irMod.types.pointerTo(packTid)) == null, "pointer to pack");
+    orphanStruct := src.irMod.types.createNominalStruct("Orphan", false);
+    check(sema_lower.remapTypeId(*src, *dst, orphanStruct) == null, "missing structInfo");
+    lambdaTid := src.irMod.types.createNominalStruct("__lambda_env", false);
+    lIdx := src.structInfos.len as u32;
+    src.structInfos.append(sema_ctx.StructTypeInfo{ tid = lambdaTid, isLambdaEnv = true, fieldsReady = true });
+    src.typeToStruct.put(sema_ctx.SemaCtx.u32Key(lambdaTid), lIdx);
+    check(sema_lower.remapTypeId(*src, *dst, lambdaTid) == null, "lambdaEnv struct");
+
+    rootScope := syms.modRootScope.items[0];
+    errADecl := syms.lookup(rootScope, "ErrA")?!;
+    errBDecl := syms.lookup(rootScope, "ErrB")?!;
+    _ = sema_types.ensureErrorSetType(*src, errBDecl.modId, errBDecl.scopeId, errBDecl.nodeId)?!;
+    srcErrA := sema_types.ensureErrorSetType(*src, errADecl.modId, errADecl.scopeId, errADecl.nodeId)?!;
+    dstErrA0 := sema_types.ensureErrorSetType(*dst, errADecl.modId, errADecl.scopeId, errADecl.nodeId)?!;
+    srcErrB := sema_types.ensureErrorSetType(*src, errBDecl.modId, errBDecl.scopeId, errBDecl.nodeId)?!;
+
+    srcFail := src.irMod.types.failableOf(ir_types.TYPE_I64, srcErrA);
+    dstFail := sema_lower.remapTypeId(*src, *dst, srcFail) ?? { check(false, "remap failable"); return 1; };
+    check(dst.irMod.types.kindOf(dstFail) == .failable, "failable kind");
+    check(dst.irMod.types.types.items[dstFail as i64].elemTy == ir_types.TYPE_I64, "failable valTy");
+    check(dst.irMod.types.types.items[dstFail as i64].auxTy == dstErrA0, "failable errTy");
+
+    fnParams : [2]u32 = .[ ir_types.TYPE_I32, srcFail ];
+    srcFn := src.irMod.types.functionType(fnParams[0..2], ir_types.TYPE_STRING, .c_cc, true);
+    dstFn := sema_lower.remapTypeId(*src, *dst, srcFn) ?? { check(false, "remap fn"); return 1; };
+    dstFnRec := dst.irMod.types.types.items[dstFn as i64];
+    check(dstFnRec.kind == .function and dstFnRec.callConv == .c_cc and dstFnRec.isCVariadic, "fn meta");
+    check(dstFnRec.elemTy == ir_types.TYPE_STRING and dstFnRec.params.len == 2 and dstFnRec.params.items[1] == dstFail, "fn sig");
+
+    clParams : [1]u32 = .[ ir_types.TYPE_I64 ];
+    srcCl := src.irMod.types.closureType(clParams[0..1], srcFail);
+    dstCl := sema_lower.remapTypeId(*src, *dst, srcCl) ?? { check(false, "remap closure"); return 1; };
+    check(dst.irMod.types.kindOf(dstCl) == .closure and dst.irMod.types.types.items[dstCl as i64].elemTy == dstFail, "closure sig");
+
+    srcEriA := src.errorInfoFor(srcErrA)?!;
+    srcEriB := src.errorInfoFor(srcErrB)?!;
+    mergedTags : [2]u32 = .[ srcEriA.tagIds.items[1], srcEriB.tagIds.items[0] ];
+    srcMerged := src.irMod.types.internErrorSet("ErrA | ErrB", mergedTags[0..2]);
+    dstMerged := sema_lower.remapTypeId(*src, *dst, srcMerged) ?? { check(false, "remap merged err"); return 1; };
+    check(dst.irMod.types.kindOf(dstMerged) == .error_ty and dst.irMod.types.meta.items[dstMerged as i64].errorTags.len == 2, "merged err tags");
+
+    idDecl := syms.lookup(rootScope, "id")?!;
+    emptySub := sema_ctx.TypeSubst{};
+    srcFnValTid := sema_decl.ensureGenericFnValType(*src, idDecl.modId, idDecl.scopeId, idDecl.nodeId, *emptySub);
+    clonedFnVal := sema_lower.cloneComptimeVal(*src, *dst, .fn_val_v(srcFnValTid)) ?? { check(false, "clone fn_val_v"); return 1; };
+    match clonedFnVal {
+        case .fn_val_v: |dstFnValTid| {
+            check(dstFnValTid != srcFnValTid, "fn_val_v tid differs between src and dst");
+            si := dst.structInfoFor(dstFnValTid) ?? { check(false, "dst fn_val_v structInfo"); return 1; };
+            check(si.isGenericFnVal and si.modId == idDecl.modId and si.nodeId == idDecl.nodeId, "dst fn_val_v metadata");
+        }
+        else: { check(false, "clone fn_val_v variant"); }
+    }
+    check(sema_lower.cloneComptimeVal(*src, *dst, .fn_val_v(packTid)) == null, "bad fn_val_v returns null");
+    check(sema_lower.cloneComptimeVal(*src, *dst, .type_v(packTid)) == null, "bad type_v returns null");
+
+    srcErrBetaId := srcEriA.tagIds.items[1];
+    dstEriA := dst.errorInfoFor(dstErrA0)?!;
+    dstErrBetaId := dstEriA.tagIds.items[1];
+    check(srcErrBetaId != dstErrBetaId, "error tag ids differ");
+    srcErrConst := src.makeErrConst(sema_ctx.ErrConst{ ty = srcErrA, tagId = srcErrBetaId, name = "Beta", hasPayload = true, payload = .int_v(42) });
+    clonedErr := sema_lower.cloneComptimeVal(*src, *dst, .err_v(srcErrConst)) ?? { check(false, "clone err_v"); return 1; };
+    match clonedErr {
+        case .err_v: |eidx| {
+            ec := dst.errConsts.items[eidx as i64];
+            check(ec.ty == dstErrA0 and ec.tagId == dstErrBetaId, "err_v remapped ty and tagId");
+        }
+        else: { check(false, "clone err_v variant"); }
+    }
+
+    src.setBuildOptField("goodFn", .type_v(srcFn));
+    src.setBuildOptField("goodFnVal", .fn_val_v(srcFnValTid));
+    check(sema_lower.transferBuildState(*src, *dst), "transfer valid build state");
+    check(!dst.hasErr() and dst.buildOptSnapshot.len == 2, "dst received valid build state");
+
+    src.setBuildOptField("brokenPack", .type_v(packTid));
+    dstBadIr := ir_mod.IrModule.init(8);
+    dstBad := sema_ctx.SemaCtx.init(*g, *syms, *dstBadIr);
+    check(!sema_lower.transferBuildState(*src, *dstBad), "transfer rejects unremappable build option");
+    errMsg := dstBad.errMsg ?? { check(false, "dstBad error message set"); return 1; };
+    check(slice.equal(errMsg, "cannot remap build option 'brokenPack'"), "dstBad error text");
+
+    0
+}
+EOF
+sx_build "$REMAP_DIR/remap_unit.sx" "$REMAP_DIR/remap_unit"
+"$REMAP_DIR/remap_unit" "$REMAP_DIR/fixture.sx"
+echo "selfhost_core_parity: build option remap checks OK"
+
+python3 - "$SX_BIN" "$WORK/sx-boot" "$ARCH" "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle" "$VM" "$REJECT_COUNT" \
+    "$EXTRA_DIR/alias_target_dedup.sx" "$EXTRA_DIR/lambda_caller_site.sx" \
+    "$EXTRA_DIR/iface_fn_call/iface_fn_call_domain.sx" "$EXTRA_DIR/ptr_alias/ptr_alias_dedup.sx" <<'PY'
 import base64, io, json, os, platform, subprocess, sys, tarfile
 
-sx_bin, sx_boot, arch, elf_dir, oracle_dir, vm, alias_dedup_src, lambda_site_src = sys.argv[1:9]
+sx_bin, sx_boot, arch, elf_dir, oracle_dir, vm, reject_count, alias_dedup_src, lambda_site_src, iface_fn_src, ptr_alias_src = sys.argv[1:12]
 sfx = "." + arch
 cases = [
     alias_dedup_src,
     lambda_site_src,
+    iface_fn_src,
+    ptr_alias_src,
+    "examples/modules/0707-modules-import-dir-scan-order.sx",
+    "examples/protocols/0900-protocols-head-filters-nonprotocol-authors.sx",
     "examples/memory/0887-memory-context-extend-basic.sx",
     "examples/basic/0052-basic-slice-range-bounds.sx",
     "examples/basic/2841-basic-slice-header-word-place.sx",
@@ -424,6 +830,11 @@ cases = [
     "examples/basic/2065-basic-whitespace-is-syntax.sx",
     "examples/basic/an-inferred-return-reads-a-return-inside-an-expression.sx",
     "examples/types/type-defaults-to-void.sx",
+    "examples/types/generic-struct-sets-its-default-through-impl-default.sx",
+    "examples/types/global-payload-enum-bare-variant-from-run.sx",
+    "examples/types/impl-default-receives-destination-slot-address.sx",
+    "examples/types/an-impl-default-runs-on-each-slot-it-initializes.sx",
+    "examples/types/a-self-block-runs-on-the-slot-its-literal-built.sx",
     "examples/protocols/2922-protocols-interface-call-passes-a-small-aggregate.sx",
     "examples/protocols/2128-protocols-void-param-pointer-sources.sx",
     "examples/protocols/0824-protocols-same-name-method-wrapped-own-wins.sx",
@@ -431,6 +842,7 @@ cases = [
     "examples/generics/declarations-nested-in-a-generic-read-its-parameter.sx",
     "examples/generics/called-function-reads-its-file-over-generic-caller-parameter.sx",
     "examples/comptime/inline-for-over-types-declares-a-body-local-function-for-each-type.sx",
+    "examples/comptime/run-returns-vector-with-its-lanes.sx",
     "examples/closures/0306-closures-closure-env-routes-through-context-allocator.sx",
     "examples/closures/0325-closures-pipe-literal.sx",
     "examples/optionals/2259-optionals-terminated-slice-field-layout.sx",
@@ -497,7 +909,7 @@ for base in names:
         print(f"FAIL [extra/{arch}] {base}: boot_rc={got_rc} oracle_rc={exp_rc} boot_out={got_out!r} oracle_out={exp_out!r}", file=sys.stderr)
         sys.exit(1)
 
-print(f"selfhost_core_parity [{arch}]: extra parity ({len(names)}/{len(names)}) and rejection (13/13) OK")
+print(f"selfhost_core_parity [{arch}]: extra parity ({len(names)}/{len(names)}) and rejection ({reject_count}/{reject_count}) OK")
 PY
 
 CORPUS_DIR="$WORK/corpus"
@@ -551,16 +963,28 @@ def compile_one(item):
     sf = os.path.join(exp_dir, base + ".stderr")
     of = os.path.join(exp_dir, base + ".stdout")
     exp_rc = int(open(ef).read().strip()) if (os.path.exists(ef) and open(ef).read().strip()) else 0
+    oracle_built = False
+    oracle_bin = os.path.join(oracle_dir, key)
     if exp_rc != 0 or os.path.exists(sf):
-        oracle_bin = os.path.join(oracle_dir, key)
         rp = subprocess.run([sx_bin, "build", src, "-o", oracle_bin], capture_output=True, text=True, timeout=30)
+        oracle_built = True
         if rp.returncode != 0:
             err = (rp.stderr.strip() or rp.stdout.strip()).splitlines()[0] if (rp.stderr.strip() or rp.stdout.strip()) else ""
             return ("invalid_accept", d, base, rp.returncode, err[:160])
+    if not os.path.exists(elf):
+        if not oracle_built:
+            rp = subprocess.run([sx_bin, "build", src, "-o", oracle_bin], capture_output=True, text=True, timeout=30)
+            if rp.returncode != 0:
+                err = (rp.stderr.strip() or rp.stdout.strip()).splitlines()[0] if (rp.stderr.strip() or rp.stdout.strip()) else ""
+                return ("invalid_accept", d, base, rp.returncode, err[:160])
+        if os.path.exists(oracle_bin):
+            return ("missing_output", d, base, 0, "sx-boot exited 0 with no output file while sx wrote one")
+        return ("skip_target", d, base, 0, "")
     return ("accept", d, base, exp_rc, open(of).read() if os.path.exists(of) else "")
 
 crashes = []
 invalid_accepts = []
+missing_outputs = []
 accepted = []
 rejected_count = 0
 skipped_target = 0
@@ -572,6 +996,8 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
             crashes.append(res)
         elif kind == "invalid_accept":
             invalid_accepts.append(res)
+        elif kind == "missing_output":
+            missing_outputs.append(res)
         elif kind == "reject":
             rejected_count += 1
         elif kind == "skip_target":
@@ -587,6 +1013,11 @@ if crashes:
 if invalid_accepts:
     for _, d, base, rc, msg in invalid_accepts[:20]:
         print(f"FAIL [corpus invalid accept] {d}/{base}: prod_rc={rc} {msg}", file=sys.stderr)
+    sys.exit(1)
+
+if missing_outputs:
+    for _, d, base, rc, msg in missing_outputs[:20]:
+        print(f"FAIL [corpus missing output] {d}/{base}: {msg}", file=sys.stderr)
     sys.exit(1)
 
 runner_py = """
@@ -651,6 +1082,6 @@ if mismatches:
 
 print(
     f"selfhost_core_parity [{arch}]: corpus sweep OK "
-    f"(checked={len(items)}, accepted={len(accepted)}, rejected={rejected_count}, skipped_target={skipped_target}, 0 crashes, 0 invalid accepts, 0 mismatches)"
+    f"(checked={len(items)}, accepted={len(accepted)}, rejected={rejected_count}, skipped_target={skipped_target}, 0 crashes, 0 invalid accepts, 0 missing outputs, 0 mismatches)"
 )
 PY

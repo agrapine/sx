@@ -1,6 +1,7 @@
 // CLI command dispatch, process execution, test discovery, and batch worker for `sx-boot`.
 
 @import "compiler/cimport.sx";
+@import "compiler/sema/comptime_fs.sx";
 
 driver_cli :: scope {
     @import "modules/std.sx";
@@ -13,6 +14,7 @@ driver_cli :: scope {
     @import "compiler/ir/module.sx";
     @import "compiler/ir/serialize.sx";
     @import "compiler/ir/print.sx";
+    @import "compiler/sema/ctx.sx";
     @import "compiler/sema/lower.sx";
     @import "compiler/ir/sir.sx";
     @import "compiler/backend/native/x86_64.sx";
@@ -105,6 +107,18 @@ driver_cli :: scope {
             res: sema_lower.LowerResult;
         }
 
+        private PostLinkThreadJob :: struct {
+            ctx: Context;
+            low: *sema_lower.LoweredProgram;
+            binaryPath: string;
+            outputPath: string;
+            targetTriple: string;
+            cObjPaths: []string;
+            hooks: sema_ctx.BuildHooks;
+            runDefaultWhenUnset: bool;
+            errMsg: ?string;
+        }
+
         private lowerThreadEntry :: (raw: *void) -> *void @abi(.c) {
             job := @reinterpret(*LowerThreadJob, raw);
             push job.ctx {
@@ -115,6 +129,63 @@ driver_cli :: scope {
                 }
             }
             return @reinterpret(*void, 0 as usize);
+        }
+
+        private postLinkThreadEntry :: (raw: *void) -> *void @abi(.c) {
+            job := @reinterpret(*PostLinkThreadJob, raw);
+            push job.ctx {
+                job.errMsg = sema_lower.runPostLink(
+                    job.low,
+                    job.binaryPath,
+                    job.outputPath,
+                    job.targetTriple,
+                    job.cObjPaths,
+                    job.hooks,
+                    job.runDefaultWhenUnset,
+                );
+            }
+            return @reinterpret(*void, 0 as usize);
+        }
+    }
+
+    private runPostLinkWithSizedStack :: (
+        low: *sema_lower.LoweredProgram,
+        binaryPath: string,
+        outputPath: string,
+        targetTriple: string,
+        cObjPaths: []string,
+        hooks: sema_ctx.BuildHooks,
+        runDefaultWhenUnset: bool,
+    ) -> ?string {
+        inline if @host.os == .linux {
+            return sema_lower.runPostLink(low, binaryPath, outputPath, targetTriple, cObjPaths, hooks, runDefaultWhenUnset);
+        } else {
+            attrBuf : [16]u64 = .[ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
+            attrPtr := @reinterpret(*void, *attrBuf[0]);
+            if cPthreadAttrInit(attrPtr) != 0 {
+                return "cannot initialize post-link thread attributes";
+            }
+            defer { _ = cPthreadAttrDestroy(attrPtr); }
+            if cPthreadAttrSetStackSize(attrPtr, LOWER_STACK_BYTES as usize) != 0 {
+                return "cannot size post-link thread stack";
+            }
+            job := PostLinkThreadJob{
+                ctx = context,
+                low = low,
+                binaryPath = binaryPath,
+                outputPath = outputPath,
+                targetTriple = targetTriple,
+                cObjPaths = cObjPaths,
+                hooks = hooks,
+                runDefaultWhenUnset = runDefaultWhenUnset,
+                errMsg = null,
+            };
+            tid : usize = 0;
+            if c.pthread_create(*tid, attrPtr, postLinkThreadEntry, @reinterpret(*void, *job)) != 0 {
+                return "cannot start the post-link thread";
+            }
+            _ = c.pthread_join(tid, null);
+            return job.errMsg;
         }
     }
 
@@ -621,21 +692,441 @@ driver_cli :: scope {
         return optimized;
     }
 
-    private compileToNativeElf :: (decoded: *sir.Module, arch: Arch, dstPath: string) {
+    private compileToNativeElfChecked :: (decoded: *sir.Module, arch: Arch, dstPath: string) -> ?string {
         res := match arch {
             case .x86_64: x86_64.compile(decoded);
             case .arm64:  arm64.compile(decoded);
         };
         elf := match res {
             case .elf: |b| b;
-            case .err: |msg| fail(msg);
+            case .err: |msg| return msg;
         };
         defer elf.deinit();
 
-        fs.writeFile(dstPath, elf.items) catch fail(concat("cannot write ", dstPath));
+        fs.writeFile(dstPath, elf.items) catch return concat("cannot write ", dstPath);
         z := mem.cloneZ(context.allocator, dstPath);
         defer mem.free(context.allocator, z);
         _ = c.chmod(z, 0o755);
+        return null;
+    }
+
+    private compileToNativeElf :: (decoded: *sir.Module, arch: Arch, dstPath: string) {
+        if errMsg := compileToNativeElfChecked(decoded, arch, dstPath) {
+            fail(errMsg);
+        }
+    }
+
+    private ensureDirAll :: (dir: string) {
+        if dir.len == 0 or slice.equal(dir, ".") or slice.equal(dir, "/") { return; }
+        parent := cimport.dirName(dir);
+        if parent.len > 0 and !slice.equal(parent, ".") and !slice.equal(parent, "/") and !slice.equal(parent, dir) {
+            ensureDirAll(parent);
+        }
+        _ = sema_ct_fs.createDir(dir, 0o755);
+    }
+
+    private ensureParentDir :: (path: string) {
+        dir := cimport.dirName(path);
+        if dir.len > 0 and !slice.equal(dir, ".") and !slice.equal(dir, "/") {
+            ensureDirAll(dir);
+        }
+    }
+
+    private hasStaticLinkFlag :: (flags: []string) -> bool {
+        fi : i64 = 0;
+        while fi < flags.len {
+            f := flags[fi];
+            pos : i64 = 0;
+            while pos < f.len {
+                while pos < f.len and f[pos] == ' ' { pos += 1; }
+                start := pos;
+                while pos < f.len and f[pos] != ' ' { pos += 1; }
+                if pos > start and slice.equal(f[start..pos], "-static") {
+                    return true;
+                }
+            }
+            fi += 1;
+        }
+        return false;
+    }
+
+    private appendSplitLinkFlags :: (cargs: *List(string), flags: []string) {
+        fi : i64 = 0;
+        while fi < flags.len {
+            f := flags[fi];
+            pos : i64 = 0;
+            while pos < f.len {
+                while pos < f.len and f[pos] == ' ' { pos += 1; }
+                start := pos;
+                while pos < f.len and f[pos] != ' ' { pos += 1; }
+                if pos > start {
+                    cargs.append(f[start..pos]);
+                }
+            }
+            fi += 1;
+        }
+    }
+
+    private discoverAppleSdk :: (sdkName: string, tmpSeq: *i64) -> ?string {
+        xcrunPath := cimport.findInPath("xcrun") ?? return null;
+        defer mem.free(context.allocator, xcrunPath);
+        argv : [4]string = .[ xcrunPath, "--sdk", sdkName, "--show-sdk-path" ];
+        cap := cimport.runSubprocessCapture(xcrunPath, argv[0..4], tmpSeq);
+        if cap.stderr.len > 0 { mem.free(context.allocator, cap.stderr); }
+        ok := false;
+        match cap.status {
+            case .exited: |code| { ok = code == 0; }
+            else: {}
+        }
+        if !ok {
+            if cap.stdout.len > 0 { mem.free(context.allocator, cap.stdout); }
+            return null;
+        }
+        end := cap.stdout.len;
+        while end > 0 and (cap.stdout[end - 1] == '\n' or cap.stdout[end - 1] == '\r' or cap.stdout[end - 1] == ' ' or cap.stdout[end - 1] == '\t') {
+            end -= 1;
+        }
+        if end == 0 {
+            if cap.stdout.len > 0 { mem.free(context.allocator, cap.stdout); }
+            return null;
+        }
+        res := mem.clone(context.allocator, cap.stdout[0..end]);
+        mem.free(context.allocator, cap.stdout);
+        return res;
+    }
+
+    private compileLlToObj :: (
+        decoded: *sir.Module,
+        tgt: *llvm_target.TargetInfo,
+        explicitTarget: bool,
+        optFlag: string,
+        objPath: string,
+        tmpSeq: *i64,
+    ) -> ?string {
+        if errMsg := llvm_validate.validateModule(decoded) {
+            return concat("internal error: lowered SIR failed llvm_validate: ", errMsg);
+        }
+        llText := match llvm_emit.compile(decoded, tgt) {
+            case .ir: |s| s;
+            case .err: |msg| return msg;
+        };
+
+        tmpBase := cimport.nextTempPath("mod", tmpSeq);
+        tmpLl := concat(tmpBase, ".ll");
+        mem.free(context.allocator, tmpBase);
+        defer {
+            cimport.removeFile(tmpLl);
+            mem.free(context.allocator, tmpLl);
+        }
+
+        fs.writeFile(tmpLl, llText) catch return concat("cannot write ", tmpLl);
+
+        clangPath := cimport.findClang() ?? return "cannot find clang (set CLANG or install clang-22)";
+        defer mem.free(context.allocator, clangPath);
+
+        cargs := List(string).withCapacity(12);
+        defer cargs.deinit();
+        cargs.append(clangPath);
+        cargs.append("-Wno-override-module");
+        cargs.append("-c");
+        cargs.append(optFlag);
+        if tgt.os == .android {
+            cargs.append("-fPIC");
+        }
+        if explicitTarget or tgt.os == .ios {
+            cargs.append("-target");
+            cargs.append(tgt.triple);
+        }
+        cargs.append(tmpLl);
+        cargs.append("-o");
+        cargs.append(objPath);
+
+        st := runSubprocessStatus(clangPath, cargs.items);
+        match st {
+            case .exited: |code| {
+                if code != 0 {
+                    cimport.removeFile(objPath);
+                    return "clang failed to compile LLVM IR to object file";
+                }
+            }
+            case .signaled: |_| {
+                cimport.removeFile(objPath);
+                return "clang terminated by signal";
+            }
+            case .spawn_err: {
+                cimport.removeFile(objPath);
+                return "failed to spawn clang";
+            }
+            case .wait_err: {
+                cimport.removeFile(objPath);
+                return "failed waiting for clang";
+            }
+        }
+        return null;
+    }
+
+    private runClangLink :: (
+        objects: []string,
+        output: string,
+        libraries: []string,
+        frameworks: []string,
+        flags: []string,
+        tgt: *llvm_target.TargetInfo,
+        explicitTarget: bool,
+        hasCpp: bool,
+        tmpSeq: *i64,
+    ) -> ?string {
+        if objects.len == 0 {
+            return "comptime link: no object files given";
+        }
+        clangPath := cimport.findClang() ?? return "cannot find clang (set CLANG or install clang-22)";
+        defer mem.free(context.allocator, clangPath);
+
+        ownedArgs := List(string).withCapacity(libraries.len + 4);
+        defer {
+            oi : i64 = 0;
+            while oi < ownedArgs.len {
+                mem.free(context.allocator, ownedArgs.items[oi]);
+                oi += 1;
+            }
+            ownedArgs.deinit();
+        }
+
+        cargs := List(string).withCapacity(16 + objects.len + libraries.len + frameworks.len * 2 + flags.len);
+        defer cargs.deinit();
+        cargs.append(clangPath);
+
+        if tgt.os == .ios {
+            sdkName := if tgt.isSimulator then "iphonesimulator" else "iphoneos";
+            sdkPath := discoverAppleSdk(sdkName, tmpSeq) ?? return "comptime link: xcrun --show-sdk-path failed for iOS SDK";
+            ownedArgs.append(sdkPath);
+            cargs.append("-target");
+            cargs.append(tgt.triple);
+            cargs.append("-isysroot");
+            cargs.append(sdkPath);
+            cargs.append(if tgt.isSimulator then "-mios-simulator-version-min=15.0" else "-mios-version-min=15.0");
+            cargs.append("-Wl,-rpath,@executable_path/Frameworks");
+        } else {
+            if explicitTarget {
+                cargs.append("-target");
+                cargs.append(tgt.triple);
+            }
+            if tgt.os == .linux and !hasStaticLinkFlag(flags) {
+                cargs.append("-rdynamic");
+            }
+        }
+
+        oi : i64 = 0;
+        while oi < objects.len {
+            cargs.append(objects[oi]);
+            oi += 1;
+        }
+        cargs.append("-o");
+        cargs.append(output);
+
+        if hasCpp {
+            if tgt.os == .macos or tgt.os == .ios {
+                cargs.append("-lc++");
+            } else {
+                cargs.append("-lstdc++");
+            }
+        }
+
+        if libraries.len > 0 and !explicitTarget and tgt.os != .ios {
+            inline if @host.os == .macos {
+                inline if @host.arch == .aarch64 {
+                    cargs.append("-L/opt/homebrew/lib");
+                }
+                cargs.append("-L/usr/local/lib");
+            } else {
+                inline if @host.os == .linux {
+                    cargs.append("-L/usr/local/lib");
+                    cargs.append("-L/usr/lib");
+                }
+            }
+        }
+
+        li : i64 = 0;
+        while li < libraries.len {
+            lflag := concat("-l", libraries[li]);
+            ownedArgs.append(lflag);
+            cargs.append(lflag);
+            li += 1;
+        }
+
+        if tgt.os == .linux {
+            cargs.append("-lm");
+        }
+
+        if tgt.os == .macos or tgt.os == .ios {
+            fi : i64 = 0;
+            while fi < frameworks.len {
+                cargs.append("-framework");
+                cargs.append(frameworks[fi]);
+                fi += 1;
+            }
+        }
+
+        appendSplitLinkFlags(*cargs, flags);
+
+        st := runSubprocessStatus(clangPath, cargs.items);
+        match st {
+            case .exited: |code| {
+                if code != 0 { return "comptime link: clang failed to link"; }
+            }
+            case .signaled: |_| return "comptime link: clang terminated by signal";
+            case .spawn_err: return "comptime link: failed to spawn clang";
+            case .wait_err: return "comptime link: failed waiting for clang";
+        }
+        return null;
+    }
+
+    private LlvmBuildHooksCtx :: struct {
+        decoded: *sir.Module;
+        tgt: llvm_target.TargetInfo;
+        explicitTarget: bool;
+        optFlag: string;
+        hasCpp: bool;
+        tmpSeq: *i64;
+        emittedObjs: List(string) = .{};
+    }
+
+    private llvmEmitObjectHook :: (raw: *void) -> sema_ctx.BuildEmitResult {
+        hc := @reinterpret(*LlvmBuildHooksCtx, raw);
+        tmpBase := cimport.nextTempPath("obj", hc.tmpSeq);
+        objPath := concat(tmpBase, ".o");
+        mem.free(context.allocator, tmpBase);
+        if errMsg := compileLlToObj(hc.decoded, *hc.tgt, hc.explicitTarget, hc.optFlag, objPath, hc.tmpSeq) {
+            mem.free(context.allocator, objPath);
+            return .err(errMsg);
+        }
+        hc.emittedObjs.append(objPath);
+        return .ok(objPath);
+    }
+
+    private llvmLinkHook :: (raw: *void, req: *sema_ctx.BuildLinkRequest) -> ?string {
+        hc := @reinterpret(*LlvmBuildHooksCtx, raw);
+        linkTgt := hc.tgt;
+        useExplicitTarget := hc.explicitTarget;
+        if req.target.len > 0 and !slice.equal(req.target, hc.tgt.triple) {
+            linkTgt = llvm_target.resolve(req.target) ?? return concat("comptime link: unsupported target triple: ", req.target);
+            useExplicitTarget = true;
+        }
+        return runClangLink(
+            req.objects,
+            req.output,
+            req.libraries,
+            req.frameworks,
+            req.flags,
+            *linkTgt,
+            useExplicitTarget,
+            hc.hasCpp,
+            hc.tmpSeq,
+        );
+    }
+
+    private copyExecutableFile :: (srcPath: string, dstPath: string) -> ?string {
+        data := fs.readFile(srcPath) catch return concat("cannot read ", srcPath);
+        defer mem.free(context.allocator, data);
+        fs.writeFile(dstPath, data) catch return concat("cannot write ", dstPath);
+        z := mem.cloneZ(context.allocator, dstPath);
+        defer mem.free(context.allocator, z);
+        _ = c.chmod(z, 0o755);
+        return null;
+    }
+
+    private NativeBuildHooksCtx :: struct {
+        decoded: *sir.Module;
+        arch: Arch;
+        triple: string;
+        tmpSeq: *i64;
+        emittedObjs: List(string) = .{};
+    }
+
+    private nativeEmitObjectHook :: (raw: *void) -> sema_ctx.BuildEmitResult {
+        hc := @reinterpret(*NativeBuildHooksCtx, raw);
+        tmpBase := cimport.nextTempPath("native", hc.tmpSeq);
+        objPath := concat(tmpBase, ".o");
+        mem.free(context.allocator, tmpBase);
+        if errMsg := compileToNativeElfChecked(hc.decoded, hc.arch, objPath) {
+            cimport.removeFile(objPath);
+            mem.free(context.allocator, objPath);
+            return .err(errMsg);
+        }
+        hc.emittedObjs.append(objPath);
+        return .ok(objPath);
+    }
+
+    private isEmittedNativeObj :: (hc: *NativeBuildHooksCtx, path: string) -> bool {
+        i : i64 = 0;
+        while i < hc.emittedObjs.len {
+            if slice.equal(hc.emittedObjs.items[i], path) {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    private nativeLinkHook :: (raw: *void, req: *sema_ctx.BuildLinkRequest) -> ?string {
+        hc := @reinterpret(*NativeBuildHooksCtx, raw);
+        if req.objects.len == 0 {
+            return "comptime link: no object files given";
+        }
+        if req.objects.len != 1 or !isEmittedNativeObj(hc, req.objects[0]) {
+            return "native backend links only the emitted module object. Use build --backend llvm";
+        }
+        if req.flags.len > 0 or req.frameworks.len > 0 {
+            return "native backend does not support linker flags or frameworks. Use build --backend llvm";
+        }
+        if req.target.len > 0 and !slice.equal(req.target, hc.triple) {
+            return "native backend cannot link for another target. Use build --backend llvm";
+        }
+        li : i64 = 0;
+        while li < req.libraries.len {
+            if !slice.equal(req.libraries[li], "c") {
+                return "native backend does not support external libraries. Use build --backend llvm";
+            }
+            li += 1;
+        }
+        return copyExecutableFile(req.objects[0], req.output);
+    }
+
+    private runNativeBuild :: (
+        decoded: *sir.Module,
+        graph: *imports.ProgramGraph,
+        low: *sema_lower.LoweredProgram,
+        chosenArch: Arch,
+        dstPath: string,
+        triple: string,
+        tmpSeq: *i64,
+    ) {
+        if cimport.hasSources(graph.cImportUnits.items) {
+            fail("native backend does not support linking @import c @source files. Use build --backend llvm");
+        }
+        ensureParentDir(dstPath);
+        if low.ctx.postLinkCallback == null and low.ctx.getBuildOptString("bundlePath") == null {
+            compileToNativeElf(decoded, chosenArch, dstPath);
+            return;
+        }
+        nativeCtx := NativeBuildHooksCtx{
+            decoded = decoded,
+            arch = chosenArch,
+            triple = triple,
+            tmpSeq = tmpSeq,
+        };
+        nativeHooks := sema_ctx.BuildHooks{
+            ctx = @reinterpret(*void, *nativeCtx),
+            emitObject = nativeEmitObjectHook,
+            link = nativeLinkHook,
+        };
+        emptyObjs : [0]string = .[];
+        postErr := runPostLinkWithSizedStack(low, dstPath, dstPath, triple, emptyObjs[0..0], nativeHooks, false);
+        cimport.cleanupObjects(*nativeCtx.emittedObjs);
+        if errMsg := postErr {
+            cimport.removeFile(dstPath);
+            fail(errMsg);
+        }
     }
 
     private linkLlvmToExe :: (
@@ -647,64 +1138,48 @@ driver_cli :: scope {
         dstPath: string,
         tmpSeq: *i64,
     ) {
-        llText := compileToLl(decoded, tgt);
-        tmpLl := concat(dstPath, ".ll");
-        fs.writeFile(tmpLl, llText) catch fail(concat("cannot write ", tmpLl));
-
         cRes := cimport.compileSourcesForLink(graph.cImportUnits.items, tgt, explicitTarget, optFlag, tmpSeq);
         compiledC := cimport.CompiledObjects{};
         match cRes {
             case .ok: |objs| { compiledC = objs; }
-            case .err: |msg| {
-                cimport.removeFile(tmpLl);
-                fail(msg);
-            }
+            case .err: |msg| { fail(msg); }
         }
         defer cimport.cleanupObjects(*compiledC.objPaths);
 
-        clangPath := cimport.findClang() ?? {
-            cimport.removeFile(tmpLl);
-            fail("cannot find clang (set CLANG or install clang-22)");
-        };
-        defer mem.free(context.allocator, clangPath);
-
-        cargs := List(string).withCapacity(12 + compiledC.objPaths.len);
-        defer cargs.deinit();
-        cargs.append(clangPath);
-        cargs.append("-Wno-override-module");
-        cargs.append(optFlag);
-        if explicitTarget {
-            cargs.append("-target");
-            cargs.append(tgt.triple);
+        tmpBase := cimport.nextTempPath("obj", tmpSeq);
+        objPath := concat(tmpBase, ".o");
+        mem.free(context.allocator, tmpBase);
+        defer {
+            cimport.removeFile(objPath);
+            mem.free(context.allocator, objPath);
         }
-        cargs.append(tmpLl);
+
+        if errMsg := compileLlToObj(decoded, tgt, explicitTarget, optFlag, objPath, tmpSeq) {
+            fail(errMsg);
+        }
+
+        allObjs := List(string).withCapacity(compiledC.objPaths.len + 1);
+        defer allObjs.deinit();
         oi : i64 = 0;
         while oi < compiledC.objPaths.len {
-            cargs.append(compiledC.objPaths.items[oi]);
+            allObjs.append(compiledC.objPaths.items[oi]);
             oi += 1;
         }
-        cargs.append("-o");
-        cargs.append(dstPath);
-        if compiledC.hasCpp {
-            if tgt.os == .macos or tgt.os == .ios {
-                cargs.append("-lc++");
-            } else {
-                cargs.append("-lstdc++");
-            }
-        }
-        if tgt.os == .linux {
-            cargs.append("-lm");
-        }
+        allObjs.append(objPath);
 
-        st := runSubprocessStatus(clangPath, cargs.items);
-        cimport.removeFile(tmpLl);
-        match st {
-            case .exited: |code| {
-                if code != 0 { fail("clang failed to link LLVM IR"); }
-            }
-            case .signaled: |_| fail("clang terminated by signal");
-            case .spawn_err: fail("failed to spawn clang");
-            case .wait_err: fail("failed waiting for clang");
+        empty : [0]string = .[];
+        if errMsg := runClangLink(
+            allObjs.items,
+            dstPath,
+            empty[0..0],
+            empty[0..0],
+            empty[0..0],
+            tgt,
+            explicitTarget,
+            compiledC.hasCpp,
+            tmpSeq,
+        ) {
+            fail(errMsg);
         }
     }
 
@@ -737,9 +1212,12 @@ driver_cli :: scope {
         linkLlvmToExe(decoded, graph, *tgt, explicitTarget, optFlag, dstPath, tmpSeq);
     }
 
-    private chooseBackend :: (backend: ?Backend, arch: ?Arch, rawTarget: ?string) -> Backend {
+    private chooseBackend :: (cmd: Command, backend: ?Backend, arch: ?Arch, rawTarget: ?string) -> Backend {
         if b := backend { return b; }
         if arch != null and rawTarget == null { return .native; }
+        if cmd == .build {
+            return .llvm;
+        }
         inline if @host.os == .linux {
             return if rawTarget != null then .llvm else .native;
         } else {
@@ -994,7 +1472,7 @@ driver_cli :: scope {
             inputPaths.append(".");
         }
 
-        chosenBackend := chooseBackend(backend, arch, rawTarget);
+        chosenBackend := chooseBackend(.run, backend, arch, rawTarget);
         chosenArch := arch ?? hostNativeArch();
         llvmTgt : ?llvm_target.TargetInfo = null;
         impTarget := targetForArch(chosenArch);
@@ -1160,12 +1638,11 @@ driver_cli :: scope {
                     scopeNames = t.scopeNames.items,
                     testNodeId = t.nodeId,
                 });
-                irMod : ir_mod.IrModule = .{};
-                match lowRes {
-                    case .ok: |m| { irMod = m; }
+                low := match lowRes {
+                    case .ok: |lp| lp;
                     case .err: |msg| fail(msg);
-                }
-                bytes := ir_ser.encodeModule(*irMod);
+                };
+                bytes := ir_ser.encodeModule(low.irMod);
                 decoded := decodeEncodedIr(bytes.items);
                 tmpBin := cimport.nextTempPath("test", tmpSeq);
                 emitExecutable(
@@ -1514,7 +1991,7 @@ driver_cli :: scope {
         } else if cmd == .build_native {
             chosenBackend = .native;
         } else if cmd == .build or cmd == .run {
-            chosenBackend = chooseBackend(backend, arch, rawTarget);
+            chosenBackend = chooseBackend(cmd, backend, arch, rawTarget);
         }
 
         chosenArch : Arch = .arm64;
@@ -1553,7 +2030,7 @@ driver_cli :: scope {
             impTarget = targetForArch(chosenArch);
         }
 
-        loadRes := imports.load(srcPath, impTarget, exePath);
+        loadRes := if cmd == .build and chosenBackend == .llvm then imports.loadForBuild(srcPath, impTarget, exePath) else imports.load(srcPath, impTarget, exePath);
         graph := imports.ProgramGraph{ target = impTarget };
         match loadRes {
             case .ok: |g| { graph = g; }
@@ -1561,13 +2038,12 @@ driver_cli :: scope {
         }
 
         lowRes := lowerWithSizedStack(*graph, null);
-        irMod : ir_mod.IrModule = .{};
-        match lowRes {
-            case .ok: |m| { irMod = m; }
+        low := match lowRes {
+            case .ok: |lp| lp;
             case .err: |msg| fail(msg);
-        }
+        };
 
-        bytes := ir_ser.encodeModule(*irMod);
+        bytes := ir_ser.encodeModule(low.irMod);
         defer bytes.deinit();
         decoded := decodeEncodedIr(bytes.items);
 
@@ -1604,35 +2080,59 @@ driver_cli :: scope {
 
         if cmd == .build_native {
             dstPath := outPath ?? fail("missing -o <output> path");
-            if cimport.hasSources(graph.cImportUnits.items) {
-                fail("native backend does not support linking @import c @source files; use build --backend llvm");
-            }
-            compileToNativeElf(*decoded, chosenArch, dstPath);
+            runNativeBuild(*decoded, *graph, *low, chosenArch, dstPath, impTarget.triple, tmpSeq);
             return;
         }
 
         if cmd == .build {
             ownedOut : ?string = null;
             dstPath := outPath ?? {
-                d := deriveOutputName(srcPath);
-                ownedOut = d;
-                d
+                if boOut := low.ctx.getBuildOptString("outputPath") {
+                    boOut
+                } else {
+                    d := deriveOutputName(srcPath);
+                    ownedOut = d;
+                    d
+                }
             };
             defer {
                 if o := ownedOut { mem.free(context.allocator, o); }
             }
-            emitExecutable(
-                *decoded,
-                *graph,
-                chosenBackend,
-                backend != null or arch != null,
-                chosenArch,
-                llvmTgt,
-                rawTarget != null,
-                optFlag,
-                dstPath,
-                tmpSeq,
-            );
+            if chosenBackend == .native {
+                runNativeBuild(*decoded, *graph, *low, chosenArch, dstPath, impTarget.triple, tmpSeq);
+                return;
+            }
+            ensureParentDir(dstPath);
+
+            tgt := llvmTgt?!;
+            cRes := cimport.compileSourcesForLink(graph.cImportUnits.items, *tgt, rawTarget != null, optFlag, tmpSeq);
+            compiledC := cimport.CompiledObjects{};
+            match cRes {
+                case .ok: |objs| { compiledC = objs; }
+                case .err: |msg| { fail(msg); }
+            }
+
+            hookCtx := LlvmBuildHooksCtx{
+                decoded = *decoded,
+                tgt = tgt,
+                explicitTarget = rawTarget != null,
+                optFlag = optFlag,
+                hasCpp = compiledC.hasCpp,
+                tmpSeq = tmpSeq,
+            };
+
+            hooks := sema_ctx.BuildHooks{
+                ctx = @reinterpret(*void, *hookCtx),
+                emitObject = llvmEmitObjectHook,
+                link = llvmLinkHook,
+            };
+            postErr := runPostLinkWithSizedStack(*low, dstPath, dstPath, tgt.triple, compiledC.objPaths.items, hooks, true);
+            cimport.cleanupObjects(*hookCtx.emittedObjs);
+            cimport.cleanupObjects(*compiledC.objPaths);
+            if errMsg := postErr {
+                cimport.removeFile(dstPath);
+                fail(errMsg);
+            }
             return;
         }
 

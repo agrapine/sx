@@ -4012,11 +4012,13 @@ pub fn emitDefers(self: *Lowering, base: usize) void {
         i -= 1;
         const entry = self.defer_stack.items[i];
         var saved = self.narrowSnapshot();
+        defer saved.deinit(self.alloc);
         var at_defer = std.ArrayList(Narrowing).empty;
         at_defer.appendSlice(self.alloc, entry.narrowed) catch {};
         self.narrowRestore(&at_defer);
         self.lowerCleanupBody(entry.expr);
-        self.narrowRestore(&saved);
+        self.narrowSet(saved.items);
+        self.endCleanupProofs(entry.expr);
     }
 }
 
