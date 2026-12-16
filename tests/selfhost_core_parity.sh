@@ -847,6 +847,7 @@ cases = [
     "examples/closures/0306-closures-closure-env-routes-through-context-allocator.sx",
     "examples/closures/0325-closures-pipe-literal.sx",
     "examples/optionals/2259-optionals-terminated-slice-field-layout.sx",
+    "examples/optionals/optional-to-optional-conversion-copies-payload.sx",
     "examples/packs/a-slice-variadic-converts-each-argument-to-its-element.sx",
     "examples/errors/1029-errors-failable-default-chain-propagate.sx",
     "examples/errors/1026-errors-failable-main.sx",
