@@ -22,6 +22,7 @@
 @import "modules/std.sx";
 @import "modules/std/ascii.sx";
 @import "modules/std/slice.sx";
+@import "modules/std/strconv.sx";
 
 // x86 features whose instructions run only at CPL 0.
 X86_PRIVILEGED : [5]string : .[ "hreset", "invpcid", "pconfig", "wbnoinvd", "xsaves" ];
@@ -32,6 +33,11 @@ AARCH64_EL0 : [2]string : .[ "fptoint", "lse2" ];
 Feature :: struct {
     llvm: string;
     userspace: bool;
+}
+
+Implication :: struct {
+    feature: i64;
+    implied: i64;
 }
 
 fail :: (msg: string) -> noreturn {
@@ -142,11 +148,12 @@ sxName :: (llvm: string) -> string {
     return sb.finish();
 }
 
-buildBaselineProbe :: (prefix: string, cppPath: string, binPath: string) {
+buildSubtargetProbe :: (prefix: string, cppPath: string, binPath: string) {
     src := StringBuilder.init();
     src.write("#include <cstdio>\n");
     src.write("#include <memory>\n");
     src.write("#include <string>\n");
+    src.write("#include <vector>\n");
     src.write("#include \"llvm/MC/MCSubtargetInfo.h\"\n");
     src.write("#include \"llvm/MC/TargetRegistry.h\"\n");
     src.write("#include \"llvm/Support/TargetSelect.h\"\n");
@@ -155,30 +162,56 @@ buildBaselineProbe :: (prefix: string, cppPath: string, binPath: string) {
     src.write("    if (argc < 3) return 1;\n");
     src.write("    llvm::InitializeAllTargetInfos();\n");
     src.write("    llvm::InitializeAllTargetMCs();\n");
-    src.write("    llvm::Triple tt(llvm::Triple::normalize(argv[1]));\n");
+    src.write("    std::string mode = argv[1];\n");
+    src.write("    llvm::Triple tt(llvm::Triple::normalize(argv[2]));\n");
     src.write("    std::string err;\n");
     src.write("    const llvm::Target *target = llvm::TargetRegistry::lookupTarget(tt, err);\n");
     src.write("    if (!target) return 1;\n");
-    src.write("    std::unique_ptr<llvm::MCSubtargetInfo> sti(target->createMCSubtargetInfo(tt, argv[2], \"\"));\n");
-    src.write("    if (!sti) return 1;\n");
-    src.write("    for (int i = 3; i < argc; i++) {\n");
-    src.write("        if (sti->checkFeatures(\"+\" + std::string(argv[i]))) std::printf(\"%s\\n\", argv[i]);\n");
+    src.write("    if (mode == \"baseline\") {\n");
+    src.write("        if (argc < 4) return 1;\n");
+    src.write("        std::unique_ptr<llvm::MCSubtargetInfo> sti(target->createMCSubtargetInfo(tt, argv[3], \"\"));\n");
+    src.write("        if (!sti) return 1;\n");
+    src.write("        for (int i = 4; i < argc; i++) {\n");
+    src.write("            if (sti->checkFeatures(\"+\" + std::string(argv[i]))) std::printf(\"%s\\n\", argv[i]);\n");
+    src.write("        }\n");
+    src.write("        return 0;\n");
     src.write("    }\n");
-    src.write("    return 0;\n");
+    src.write("    if (mode == \"implications\") {\n");
+    src.write("        std::vector<std::string> feats;\n");
+    src.write("        for (int i = 3; i < argc; i++) feats.push_back(argv[i]);\n");
+    src.write("        std::unique_ptr<llvm::MCSubtargetInfo> base(target->createMCSubtargetInfo(tt, \"generic\", \"\"));\n");
+    src.write("        if (!base) return 1;\n");
+    src.write("        std::vector<bool> baseOn(feats.size(), false);\n");
+    src.write("        for (size_t i = 0; i < feats.size(); i++) {\n");
+    src.write("            baseOn[i] = base->checkFeatures(\"+\" + feats[i]);\n");
+    src.write("        }\n");
+    src.write("        for (size_t i = 0; i < feats.size(); i++) {\n");
+    src.write("            std::unique_ptr<llvm::MCSubtargetInfo> with(target->createMCSubtargetInfo(tt, \"generic\", \"+\" + feats[i]));\n");
+    src.write("            if (!with) return 1;\n");
+    src.write("            for (size_t k = 0; k < feats.size(); k++) {\n");
+    src.write("                if (k == i) continue;\n");
+    src.write("                if (!baseOn[k] && with->checkFeatures(\"+\" + feats[k])) {\n");
+    src.write("                    std::printf(\"%zu %zu\\n\", i, k);\n");
+    src.write("                }\n");
+    src.write("            }\n");
+    src.write("        }\n");
+    src.write("        return 0;\n");
+    src.write("    }\n");
+    src.write("    return 1;\n");
     src.write("}\n");
-    fs.writeFile(cppPath, src.finish()) catch fail("cannot write baseline probe source");
+    fs.writeFile(cppPath, src.finish()) catch fail("cannot write subtarget probe source");
     cmd := concat(
         "LD_LIBRARY_PATH=", prefix, "/lib ",
         prefix, "/bin/clang++ $(", prefix, "/bin/llvm-config --cxxflags) ",
         cppPath, " $(", prefix, "/bin/llvm-config --ldflags --link-shared --libs) -o ", binPath, " 2>&1"
     );
-    r := process.run(cmd) catch fail(concat("cannot compile baseline probe: ", cmd));
-    if r.exitCode != 0 { fail(concat("baseline probe compile failed: ", r.stdout)); }
+    r := process.run(cmd) catch fail(concat("cannot compile subtarget probe: ", cmd));
+    if r.exitCode != 0 { fail(concat("subtarget probe compile failed: ", r.stdout)); }
 }
 
 baselineIndices :: (prefix: string, binPath: string, triple: string, cpu: string, fs_: *List(Feature), baseOffset: i64) -> List(i64) {
     cmd := StringBuilder.init();
-    cmd.write(concat("LD_LIBRARY_PATH=", prefix, "/lib ", binPath, " ", triple, " ", cpu));
+    cmd.write(concat("LD_LIBRARY_PATH=", prefix, "/lib ", binPath, " baseline ", triple, " ", cpu));
     for f in fs_.items {
         cmd.write(" ");
         cmd.write(f.llvm);
@@ -202,6 +235,66 @@ baselineIndices :: (prefix: string, binPath: string, triple: string, cpu: string
         i += 1;
     }
     return out;
+}
+
+implicationEdges :: (prefix: string, binPath: string, triple: string, fs_: *List(Feature), baseOffset: i64) -> List(Implication) {
+    cmd := StringBuilder.init();
+    cmd.write(concat("LD_LIBRARY_PATH=", prefix, "/lib ", binPath, " implications ", triple));
+    for f in fs_.items {
+        cmd.write(" ");
+        cmd.write(f.llvm);
+    }
+    cmd.write(" 2>&1");
+    cmdStr := cmd.finish();
+    r := process.run(cmdStr) catch fail(concat("cannot run implications probe for ", triple));
+    if r.exitCode != 0 { fail(concat("implications probe failed for ", triple, ": ", r.stdout)); }
+    out : List(Implication) = .{};
+    it := ascii.lines(r.stdout);
+    while line := it.next() {
+        trimmed := ascii.trimSpace(line);
+        if trimmed.len == 0 { continue; }
+        sp := slice.indexOf(trimmed, ' ' as u8) ?? fail(concat("malformed implication line: ", trimmed));
+        srcIdx := strconv.parseInt(i64, trimmed[..sp]) catch fail(concat("invalid feature index: ", trimmed));
+        dstIdx := strconv.parseInt(i64, trimmed[sp + 1..]) catch fail(concat("invalid implied index: ", trimmed));
+        out.append(.{ feature = baseOffset + srcIdx, implied = baseOffset + dstIdx });
+    }
+    return out;
+}
+
+implicationsEqual :: (a: *List(Implication), b: *List(Implication)) -> bool {
+    if a.len != b.len { return false; }
+    i : i64 = 0;
+    while i < a.len {
+        if a.items[i].feature != b.items[i].feature or a.items[i].implied != b.items[i].implied {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+archImplications :: (prefix: string, binPath: string, triples: []string, fs_: *List(Feature), baseOffset: i64) -> List(Implication) {
+    first := implicationEdges(prefix, binPath, triples[0], fs_, baseOffset);
+    i : i64 = 1;
+    while i < triples.len {
+        other := implicationEdges(prefix, binPath, triples[i], fs_, baseOffset);
+        if !implicationsEqual(*first, *other) {
+            fail(concat("implications differ between ", triples[0], " and ", triples[i]));
+        }
+        i += 1;
+    }
+    return first;
+}
+
+implicationsTable :: (sb: *StringBuilder, edges: *List(Implication)) {
+    sb.write(concat("    IMPLICATIONS : [", intToString(edges.len), "]Implication : .[\n"));
+    i : i64 = 0;
+    while i < edges.len {
+        e := edges.items[i];
+        sb.write(concat("        .{ feature = ", intToString(e.feature), ", implied = ", intToString(e.implied), " },\n"));
+        i += 1;
+    }
+    sb.write("    ];\n");
 }
 
 baselineTable :: (sb: *StringBuilder, name: string, indices: *List(i64)) {
@@ -251,11 +344,22 @@ main :: () {
     defer { _, err := process.run(concat("rm -rf ", tmpDir)); if err {} }
     probeCpp := concat(tmpDir, "/probe.cpp");
     probeBin := concat(tmpDir, "/probe");
-    buildBaselineProbe(prefix, probeCpp, probeBin);
+    buildSubtargetProbe(prefix, probeCpp, probeBin);
     baseX86 := baselineIndices(prefix, probeBin, "x86_64-unknown-linux-gnu", "generic", *x86, 0);
     baseAarch64 := baselineIndices(prefix, probeBin, "aarch64-unknown-linux-gnu", "generic", *aarch64, x86.len);
     baseAarch64Mac := baselineIndices(prefix, probeBin, "arm64-apple-darwin", "apple-m1", *aarch64, x86.len);
     baseWasm := baselineIndices(prefix, probeBin, "wasm32-unknown-unknown", "generic", *wasm, x86.len + aarch64.len);
+
+    x86Triples : [3]string = .[ "x86_64-unknown-linux-gnu", "x86_64-apple-darwin", "x86_64-pc-windows-msvc" ];
+    aarch64Triples : [3]string = .[ "aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "aarch64-unknown-windows-msvc" ];
+    wasmTriples : [1]string = .[ "wasm32-unknown-unknown" ];
+    impX86 := archImplications(prefix, probeBin, x86Triples[..], *x86, 0);
+    impAarch64 := archImplications(prefix, probeBin, aarch64Triples[..], *aarch64, x86.len);
+    impWasm := archImplications(prefix, probeBin, wasmTriples[..], *wasm, x86.len + aarch64.len);
+    allImps : List(Implication) = .{};
+    for e in impX86.items { allImps.append(e); }
+    for e in impAarch64.items { allImps.append(e); }
+    for e in impWasm.items { allImps.append(e); }
 
     z := StringBuilder.init();
     z.write(concat("//! The CPU features of the LLVM ", version, " backends that SX names, by\n"));
@@ -316,6 +420,10 @@ main :: () {
     c.write("        llvmName: string;\n");
     c.write("        userspace: bool;\n");
     c.write("    }\n\n");
+    c.write("    Implication :: struct {\n");
+    c.write("        feature: u16;\n");
+    c.write("        implied: u16;\n");
+    c.write("    }\n\n");
     c.write(concat("    FEATURES : [", intToString(total), "]Feature : .[\n"));
     compilerTable(*c, "x86", *x86);
     compilerTable(*c, "aarch64", *aarch64);
@@ -325,6 +433,8 @@ main :: () {
     baselineTable(*c, "BASELINE_AARCH64", *baseAarch64);
     baselineTable(*c, "BASELINE_AARCH64_MACOS", *baseAarch64Mac);
     baselineTable(*c, "BASELINE_WASM", *baseWasm);
+    c.write("\n");
+    implicationsTable(*c, *allImps);
     c.write("\n");
     c.write("    archFromName :: (name: string) -> ?Arch {\n");
     c.write("        if slice.equal(name, \"x86\") { return .x86; }\n");
@@ -337,6 +447,17 @@ main :: () {
     c.write("        while i < FEATURES.len {\n");
     c.write("            f := FEATURES[i];\n");
     c.write("            if f.arch == arch and slice.equal(f.sxName, name) {\n");
+    c.write("                return i as u32;\n");
+    c.write("            }\n");
+    c.write("            i += 1;\n");
+    c.write("        }\n");
+    c.write("        return null;\n");
+    c.write("    }\n\n");
+    c.write("    lookupLlvmIndex :: (arch: Arch, llvmName: string) -> ?u32 {\n");
+    c.write("        i : i64 = 0;\n");
+    c.write("        while i < FEATURES.len {\n");
+    c.write("            f := FEATURES[i];\n");
+    c.write("            if f.arch == arch and slice.equal(f.llvmName, llvmName) {\n");
     c.write("                return i as u32;\n");
     c.write("            }\n");
     c.write("            i += 1;\n");
