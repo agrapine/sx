@@ -432,6 +432,7 @@ cases = [
     "examples/generics/declarations-nested-in-a-generic-read-its-parameter.sx",
     "examples/generics/called-function-reads-its-file-over-generic-caller-parameter.sx",
     "examples/comptime/inline-for-over-types-declares-a-body-local-function-for-each-type.sx",
+    "examples/comptime/run-returns-vector-with-its-lanes.sx",
     "examples/closures/0306-closures-closure-env-routes-through-context-allocator.sx",
     "examples/closures/0325-closures-pipe-literal.sx",
     "examples/optionals/2259-optionals-terminated-slice-field-layout.sx",
