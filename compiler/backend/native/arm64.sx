@@ -46,6 +46,8 @@ arm64 :: scope {
         func_mov64 = 1;   // 4-insn movz/movk sequence for funcId vaddr
         global_mov64 = 2; // 4-insn movz/movk sequence for globalId vaddr
         rt_mov64 = 3;     // 4-insn movz/movk sequence for dataVaddr + addend
+        fmod32_bl = 4;    // BL internal fmod32 stub
+        fmod64_bl = 5;    // BL internal fmod64 stub
     }
 
     CodeReloc :: struct {
@@ -68,6 +70,10 @@ arm64 :: scope {
         rodataVaddr: u64 = 0;
         funcCodeOffs: List(?i64) = .{};
         relocs: List(CodeReloc) = .{};
+        needFmod32: bool = false;
+        needFmod64: bool = false;
+        fmod32Off: ?i64 = null;
+        fmod64Off: ?i64 = null;
         err: ?string = null;
 
         setErr :: (self: *Emitter, msg: string) {
@@ -948,12 +954,171 @@ arm64 :: scope {
             self.insn(0x91000000 | ((imm as u32) << 10) | (reg << 5) | reg);
         }
 
+        // IEEE-754 binary remainder (X0 % X1 -> X0); preserves X4..X8, X13, X29, X30, SP.
+        emitFmodStub :: (self: *Emitter, is32: bool) {
+            signMask : u64 = if is32 then 0x80000000 else 0x8000000000000000;
+            absMask  : u64 = if is32 then 0x7FFFFFFF else 0x7FFFFFFFFFFFFFFF;
+            infBits  : u64 = if is32 then 0x7F800000 else 0x7FF0000000000000;
+            qnanBits : u64 = if is32 then 0x7FC00000 else 0x7FF8000000000000;
+            expMax   : u64 = if is32 then 0xFF else 0x7FF;
+            mantBits : u64 = if is32 then 23 else 52;
+            impBit   : u64 = if is32 then 0x00800000 else 0x0010000000000000;
+            fracMask : u64 = if is32 then 0x007FFFFF else 0x000FFFFFFFFFFFFF;
+
+            if is32 {
+                self.zeroExtendReg(X0, 4);
+                self.zeroExtendReg(X1, 4);
+            }
+            self.movImm64(X11, signMask);
+            self.insn(0x8A000000 | (X11 << 16) | (X0 << 5) | X2); // and x2, x0, x11 (sx)
+            self.movImm64(X11, absMask);
+            self.insn(0x8A000000 | (X11 << 16) | (X0 << 5) | X3); // and x3, x0, x11 (ax)
+            self.insn(0x8A000000 | (X11 << 16) | (X1 << 5) | X1); // and x1, x1, x11 (ay)
+
+            self.movImm64(X11, mantBits);
+            self.insn(0x9AC02400 | (X11 << 16) | (X3 << 5) | X9);  // lsrv x9, x3, x11 (ex)
+            self.insn(0x9AC02400 | (X11 << 16) | (X1 << 5) | X10); // lsrv x10, x1, x11 (ey)
+
+            nan1Off := self.code.len;
+            self.insn(0xB4000000 | X1); // cbz x1, .ret_nan
+            self.movImm64(X11, expMax);
+            self.insn(0xEB00001F | (X11 << 16) | (X9 << 5)); // cmp x9, x11
+            nan2Off := self.code.len;
+            self.insn(0x54000000 | COND_EQ); // b.eq .ret_nan
+            self.movImm64(X11, infBits);
+            self.insn(0xEB00001F | (X11 << 16) | (X1 << 5)); // cmp x1, x11
+            nan3Off := self.code.len;
+            self.insn(0x54000000 | COND_HI); // b.hi .ret_nan
+
+            self.insn(0xEB00001F | (X1 << 16) | (X3 << 5)); // cmp x3, x1
+            reduceOff := self.code.len;
+            self.insn(0x54000000 | COND_HI); // b.hi .reduce
+            retUxOff := self.code.len;
+            self.insn(0x54000000 | COND_CC); // b.lo .ret_ux
+            self.movReg(X0, X2);
+            retUxAt := self.code.len;
+            self.patchInsn(retUxOff, 0x54000000 | ((((retUxAt - retUxOff) / 4) as u32 & 0x7FFFF) << 5) | COND_CC);
+            self.insn(0xD65F03C0); // ret
+
+            nanAt := self.code.len;
+            self.patchInsn(nan1Off, 0xB4000000 | ((((nanAt - nan1Off) / 4) as u32 & 0x7FFFF) << 5) | X1);
+            self.patchInsn(nan2Off, 0x54000000 | ((((nanAt - nan2Off) / 4) as u32 & 0x7FFFF) << 5) | COND_EQ);
+            self.patchInsn(nan3Off, 0x54000000 | ((((nanAt - nan3Off) / 4) as u32 & 0x7FFFF) << 5) | COND_HI);
+            self.movImm64(X0, qnanBits);
+            self.insn(0xD65F03C0); // ret
+
+            zeroAt := self.code.len;
+            self.movReg(X0, X2);
+            self.insn(0xD65F03C0); // ret
+
+            reduceAt := self.code.len;
+            self.patchInsn(reduceOff, 0x54000000 | ((((reduceAt - reduceOff) / 4) as u32 & 0x7FFFF) << 5) | COND_HI);
+            self.movImm64(X11, impBit);
+            self.movImm64(X12, fracMask);
+
+            normXNormOff := self.code.len;
+            self.insn(0xB5000000 | X9); // cbnz x9, .norm_x_normal
+            self.movImm64(X9, 1);
+            normXLoop := self.code.len;
+            self.insn(0xEA00001F | (X11 << 16) | (X3 << 5)); // tst x3, x11
+            normXDone1Off := self.code.len;
+            self.insn(0x54000000 | COND_NE); // b.ne .norm_x_done
+            self.addReg(X3, X3, X3);
+            self.insn(0xD1000400 | (X9 << 5) | X9); // sub x9, x9, #1
+            self.insn(0x14000000 | (((normXLoop - self.code.len) / 4) as u32 & 0x03FFFFFF));
+            normXNormAt := self.code.len;
+            self.patchInsn(normXNormOff, 0xB5000000 | ((((normXNormAt - normXNormOff) / 4) as u32 & 0x7FFFF) << 5) | X9);
+            self.insn(0x8A000000 | (X12 << 16) | (X3 << 5) | X3); // and x3, x3, x12
+            self.insn(0xAA000000 | (X11 << 16) | (X3 << 5) | X3); // orr x3, x3, x11
+            normXDoneAt := self.code.len;
+            self.patchInsn(normXDone1Off, 0x54000000 | ((((normXDoneAt - normXDone1Off) / 4) as u32 & 0x7FFFF) << 5) | COND_NE);
+
+            normYNormOff := self.code.len;
+            self.insn(0xB5000000 | X10); // cbnz x10, .norm_y_normal
+            self.movImm64(X10, 1);
+            normYLoop := self.code.len;
+            self.insn(0xEA00001F | (X11 << 16) | (X1 << 5)); // tst x1, x11
+            normYDone1Off := self.code.len;
+            self.insn(0x54000000 | COND_NE); // b.ne .norm_y_done
+            self.addReg(X1, X1, X1);
+            self.insn(0xD1000400 | (X10 << 5) | X10); // sub x10, x10, #1
+            self.insn(0x14000000 | (((normYLoop - self.code.len) / 4) as u32 & 0x03FFFFFF));
+            normYNormAt := self.code.len;
+            self.patchInsn(normYNormOff, 0xB5000000 | ((((normYNormAt - normYNormOff) / 4) as u32 & 0x7FFFF) << 5) | X10);
+            self.insn(0x8A000000 | (X12 << 16) | (X1 << 5) | X1); // and x1, x1, x12
+            self.insn(0xAA000000 | (X11 << 16) | (X1 << 5) | X1); // orr x1, x1, x11
+            normYDoneAt := self.code.len;
+            self.patchInsn(normYDone1Off, 0x54000000 | ((((normYDoneAt - normYDone1Off) / 4) as u32 & 0x7FFFF) << 5) | COND_NE);
+
+            divLoop := self.code.len;
+            self.insn(0xEB00001F | (X10 << 16) | (X9 << 5)); // cmp x9, x10
+            divFinalOff := self.code.len;
+            self.insn(0x54000000 | COND_LE); // b.le .div_final
+            self.insn(0xEB00001F | (X1 << 16) | (X3 << 5)); // cmp x3, x1
+            divShiftOff := self.code.len;
+            self.insn(0x54000000 | COND_CC); // b.lo .div_shift
+            self.subReg(X3, X3, X1);
+            self.insn(0xB4000000 | ((((zeroAt - self.code.len) / 4) as u32 & 0x7FFFF) << 5) | X3); // cbz x3, .ret_zero
+            divShiftAt := self.code.len;
+            self.patchInsn(divShiftOff, 0x54000000 | ((((divShiftAt - divShiftOff) / 4) as u32 & 0x7FFFF) << 5) | COND_CC);
+            self.addReg(X3, X3, X3);
+            self.insn(0xD1000400 | (X9 << 5) | X9); // sub x9, x9, #1
+            self.insn(0x14000000 | (((divLoop - self.code.len) / 4) as u32 & 0x03FFFFFF));
+
+            divFinalAt := self.code.len;
+            self.patchInsn(divFinalOff, 0x54000000 | ((((divFinalAt - divFinalOff) / 4) as u32 & 0x7FFFF) << 5) | COND_LE);
+            self.insn(0xEB00001F | (X1 << 16) | (X3 << 5)); // cmp x3, x1
+            repackOff := self.code.len;
+            self.insn(0x54000000 | COND_CC); // b.lo .repack
+            self.subReg(X3, X3, X1);
+            self.insn(0xB4000000 | ((((zeroAt - self.code.len) / 4) as u32 & 0x7FFFF) << 5) | X3); // cbz x3, .ret_zero
+
+            repackLoop := self.code.len;
+            self.patchInsn(repackOff, 0x54000000 | ((((repackLoop - repackOff) / 4) as u32 & 0x7FFFF) << 5) | COND_CC);
+            self.insn(0xEA00001F | (X11 << 16) | (X3 << 5)); // tst x3, x11
+            repackNormOff := self.code.len;
+            self.insn(0x54000000 | COND_NE); // b.ne .repack_norm
+            self.addReg(X3, X3, X3);
+            self.insn(0xD1000400 | (X10 << 5) | X10); // sub x10, x10, #1
+            self.insn(0x14000000 | (((repackLoop - self.code.len) / 4) as u32 & 0x03FFFFFF));
+
+            repackNormAt := self.code.len;
+            self.patchInsn(repackNormOff, 0x54000000 | ((((repackNormAt - repackNormOff) / 4) as u32 & 0x7FFFF) << 5) | COND_NE);
+            self.insn(0xEB00001F | (XZR << 16) | (X10 << 5)); // cmp x10, xzr
+            subnormOff := self.code.len;
+            self.insn(0x54000000 | COND_LE); // b.le .repack_subnorm
+            self.insn(0x8A000000 | (X12 << 16) | (X3 << 5) | X3); // and x3, x3, x12
+            self.movImm64(X11, mantBits);
+            self.insn(0x9AC02000 | (X11 << 16) | (X10 << 5) | X10); // lslv x10, x10, x11
+            self.insn(0xAA000000 | (X10 << 16) | (X2 << 5) | X0); // orr x0, x2, x10
+            self.insn(0xAA000000 | (X3 << 16) | (X0 << 5) | X0); // orr x0, x0, x3
+            self.insn(0xD65F03C0); // ret
+
+            subnormAt := self.code.len;
+            self.patchInsn(subnormOff, 0x54000000 | ((((subnormAt - subnormOff) / 4) as u32 & 0x7FFFF) << 5) | COND_LE);
+            self.movImm64(X11, 1);
+            self.subReg(X11, X11, X10);
+            self.insn(0x9AC02400 | (X11 << 16) | (X3 << 5) | X3); // lsrv x3, x3, x11
+            self.insn(0xAA000000 | (X3 << 16) | (X2 << 5) | X0); // orr x0, x2, x3
+            self.insn(0xD65F03C0); // ret
+        }
+
         // Scalar arithmetic on X0, X1 -> X0; preserves X4..X8, X13.
         emitScalarArith :: (self: *Emitter, op: sir.OpCode, elemTy: u32) {
             sz := sir.typeSize(self.m, elemTy);
             if sir.isFloat(self.m, elemTy) {
                 is32 := sir.typeKind(self.m, elemTy) == .f32;
-                if is32 {
+                if op == .mod {
+                    off := self.code.len;
+                    self.insn(0x94000000); // bl fmod_stub
+                    if is32 {
+                        self.needFmod32 = true;
+                        self.relocs.append(.{ codeOff = off, kind = .fmod32_bl, targetId = 0 });
+                    } else {
+                        self.needFmod64 = true;
+                        self.relocs.append(.{ codeOff = off, kind = .fmod64_bl, targetId = 0 });
+                    }
+                } else if is32 {
                     self.insn(0x1E270000); self.insn(0x1E270021);
                     if op == .add { self.insn(0x1E212800); }
                     else if op == .sub { self.insn(0x1E213800); }
@@ -2284,13 +2449,17 @@ arm64 :: scope {
                         self.patchInsn(doneOff, 0x14000000 | (((doneAt - doneOff) / 4) as u32 & 0x03FFFFFF));
                         self.storeScalarRef(fl, rIdx, X0);
                     } else if bid == .type_info {
-                        self.loadReflectTypeId(fl, X0, ins.refs.items[0]);
-                        self.movImm64(X1, self.img.typeInfoStride as u64);
-                        self.insn(0x9B007C00 | (X1 << 16) | (X0 << 5) | X0); // mul x0, x0, x1
-                        self.emitRtAddr(X10, self.img.typeInfoTableOff);
-                        self.addReg(X10, X10, X0);
-                        self.leaFp(X9, -fl.refOffs.items[rIdx as i64]);
-                        self.emitCopyBytes(self.img.typeInfoStride);
+                        if errMsg := layout.ensureTypeInfoTable(self.m, self.img, ty) {
+                            self.setErr(errMsg);
+                        } else if tiOff := self.img.typeInfoTableOff {
+                            self.loadReflectTypeId(fl, X0, ins.refs.items[0]);
+                            self.movImm64(X1, self.img.typeInfoStride as u64);
+                            self.insn(0x9B007C00 | (X1 << 16) | (X0 << 5) | X0); // mul x0, x0, x1
+                            self.emitRtAddr(X10, tiOff);
+                            self.addReg(X10, X10, X0);
+                            self.leaFp(X9, -fl.refOffs.items[rIdx as i64]);
+                            self.emitCopyBytes(self.img.typeInfoStride);
+                        }
                     } else {
                         self.setErr(concat("unsupported builtin: ", sir.builtinName(bid)));
                     }
@@ -2660,6 +2829,15 @@ arm64 :: scope {
             fi += 1;
         }
 
+        if em.needFmod32 {
+            em.fmod32Off = em.code.len;
+            em.emitFmodStub(true);
+        }
+        if em.needFmod64 {
+            em.fmod64Off = em.code.len;
+            em.emitFmodStub(false);
+        }
+
         rx : List(u8) = .{};
         ri : i64 = 0;
         while ri < img.rodata.len { rx.append(img.rodata.items[ri]); ri += 1; }
@@ -2691,6 +2869,20 @@ arm64 :: scope {
                 }
             } else if rl.kind == .rt_mov64 {
                 em.patchMovImm64(rl.codeOff, rl.reg, dataVaddr + rl.addend);
+            } else if rl.kind == .fmod32_bl {
+                if sOff := em.fmod32Off {
+                    words := ((sOff - rl.codeOff) / 4) as u32;
+                    em.patchInsn(rl.codeOff, 0x94000000 | (words & 0x03FFFFFF));
+                } else {
+                    return .err("missing internal fmod32 stub");
+                }
+            } else if rl.kind == .fmod64_bl {
+                if sOff := em.fmod64Off {
+                    words := ((sOff - rl.codeOff) / 4) as u32;
+                    em.patchInsn(rl.codeOff, 0x94000000 | (words & 0x03FFFFFF));
+                } else {
+                    return .err("missing internal fmod64 stub");
+                }
             }
             rli += 1;
         }
