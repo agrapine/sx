@@ -1,0 +1,641 @@
+// Build-host filesystem operations backing `@comptime.fs` intrinsics.
+
+@import "modules/std.sx";
+@import "modules/std/slice.sx";
+@import "compiler/cimport.sx";
+
+sema_ct_fs :: scope {
+    Failure :: struct {
+        errnoVal: i32 = 0;
+        name: ?string = null;
+    }
+
+    VoidRes :: enum {
+        ok;
+        failed: Failure;
+    }
+
+    I64Res :: enum {
+        ok: i64;
+        failed: Failure;
+    }
+
+    OptLenRes :: enum {
+        entry: i64;
+        eof;
+        failed: Failure;
+    }
+
+    private Timespec64 :: struct {
+        sec: i64 = 0;
+        nsec: i64 = 0;
+    }
+
+    inline if @host.os == .linux {
+        private LinuxDirState :: struct {
+            fd: i64 = 0;
+            buf: [8192]u8 = ---;
+            pos: i64 = 0;
+            end: i64 = 0;
+        }
+
+        private O_RDONLY : i64 : 0x0000;
+        private O_WRONLY : i64 : 0x0001;
+        private O_RDWR : i64 : 0x0002;
+        private O_CREAT : i64 : 0x0040;
+        private O_TRUNC : i64 : 0x0200;
+        private O_APPEND : i64 : 0x0400;
+        private O_CLOEXEC : i64 : 0x80000;
+        private O_PATH : i64 : 0x200000;
+        private AT_REMOVEDIR : i64 : 0x0200;
+        private UTIME_OMIT : i64 : 1073741822;
+        private STAT_MTIME_SEC_OFF : i64 : 88;
+        private DIRENT_RECLEN_OFF : i64 : 16;
+        private DIRENT_NAME_OFF : i64 : 19;
+
+        private EPERM : i32 : 1;
+        private ENOENT : i32 : 2;
+        private EINTR : i32 : 4;
+        private EAGAIN : i32 : 11;
+        private ENOMEM : i32 : 12;
+        private EACCES : i32 : 13;
+        private EBUSY : i32 : 16;
+        private EEXIST : i32 : 17;
+        private EXDEV : i32 : 18;
+        private ENOTDIR : i32 : 20;
+        private EISDIR : i32 : 21;
+        private EINVAL : i32 : 22;
+        private ENFILE : i32 : 23;
+        private EMFILE : i32 : 24;
+        private ETXTBSY : i32 : 26;
+        private EFBIG : i32 : 27;
+        private ENOSPC : i32 : 28;
+        private EROFS : i32 : 30;
+        private ENAMETOOLONG : i32 : 36;
+        private ENOTEMPTY : i32 : 39;
+        private ELOOP : i32 : 40;
+        private EDQUOT : i32 : 122;
+
+        private linuxErr :: (rc: i64) -> i32 {
+            inline if @sizeOf(Allocator) > @sizeOf(*void) + @sizeOf(*void) {
+                _ = rc;
+                return c.errnoLocation().*;
+            } else {
+                return (0 - rc) as i32;
+            }
+        }
+
+        private failureFromErrno :: (e: i32) -> Failure {
+            nm : ?string = null;
+            if e == ENOENT { nm = "FileNotFound"; }
+            else if e == EEXIST { nm = "PathAlreadyExists"; }
+            else if e == EACCES { nm = "AccessDenied"; }
+            else if e == EPERM { nm = "PermissionDenied"; }
+            else if e == ENOTDIR { nm = "NotDir"; }
+            else if e == EISDIR { nm = "IsDir"; }
+            else if e == ENOTEMPTY { nm = "DirNotEmpty"; }
+            else if e == ENAMETOOLONG { nm = "NameTooLong"; }
+            else if e == ELOOP { nm = "SymLinkLoop"; }
+            else if e == ENOSPC or e == EDQUOT { nm = "NoSpaceLeft"; }
+            else if e == EROFS { nm = "ReadOnlyFileSystem"; }
+            else if e == EBUSY or e == ETXTBSY { nm = "FileBusy"; }
+            else if e == EXDEV { nm = "CrossDevice"; }
+            else if e == EFBIG { nm = "FileTooBig"; }
+            else if e == EINVAL { nm = "InvalidArgument"; }
+            else if e == EAGAIN { nm = "WouldBlock"; }
+            else if e == ENOMEM or e == EMFILE or e == ENFILE { nm = "SystemResources"; }
+            return Failure{ errnoVal = e, name = nm };
+        }
+
+        private formatProcFd :: (fd: i64, buf: [*]u8) -> i64 {
+            prefix := "/proc/self/fd/";
+            @memcpy(buf, prefix.ptr, prefix.len);
+            at := prefix.len;
+            digits : [20]u8 = ---;
+            dc : i64 = 0;
+            v := fd;
+            if v == 0 {
+                digits[0] = '0';
+                dc = 1;
+            } else {
+                while v > 0 {
+                    digits[dc] = ('0' + ((v % 10) as u8));
+                    dc += 1;
+                    v = v / 10;
+                }
+            }
+            while dc > 0 {
+                dc -= 1;
+                buf[at] = digits[dc];
+                at += 1;
+            }
+            buf[at] = 0;
+            return at;
+        }
+    } else {
+        private cUtimensat :: (dir: i32, path: [*:0]u8, times: *void, flags: i32) -> i32 @extern(c.libc, "utimensat");
+        private cRealpath :: (path: [*:0]u8, resolved: [*]u8) -> ?[*:0]u8 @extern(c.libc, "realpath$DARWIN_EXTSN");
+        inline if @host.arch == .x86_64 {
+            private cFstat :: (fd: c.Fd, buf: *void) -> i32 @extern(c.libc, "fstat$INODE64");
+            private cOpendir :: (path: [*:0]u8) -> ?*void @extern(c.libc, "opendir$INODE64");
+            private cReaddir :: (dir: *void) -> ?[*]u8 @extern(c.libc, "readdir$INODE64");
+        } else {
+            private cOpendir :: (path: [*:0]u8) -> ?*void @extern(c.libc, "opendir");
+            private cReaddir :: (dir: *void) -> ?[*]u8 @extern(c.libc, "readdir");
+        }
+        private cClosedir :: (dir: *void) -> i32 @extern(c.libc, "closedir");
+
+        private O_RDONLY : i32 : 0x0000;
+        private O_WRONLY : i32 : 0x0001;
+        private O_RDWR : i32 : 0x0002;
+        private O_APPEND : i32 : 0x0008;
+        private O_CREAT : i32 : 0x0200;
+        private O_TRUNC : i32 : 0x0400;
+        private O_CLOEXEC : i32 : 0x1000000;
+        private AT_FDCWD : i32 : -2;
+        private UTIME_OMIT : i64 : -2;
+        private STAT_MTIME_SEC_OFF : i64 : 48;
+        private DIRENT_NAME_OFF : i64 : 21;
+
+        private EPERM : i32 : 1;
+        private ENOENT : i32 : 2;
+        private EINTR : i32 : 4;
+        private ENOMEM : i32 : 12;
+        private EACCES : i32 : 13;
+        private EBUSY : i32 : 16;
+        private EEXIST : i32 : 17;
+        private EXDEV : i32 : 18;
+        private ENOTDIR : i32 : 20;
+        private EISDIR : i32 : 21;
+        private EINVAL : i32 : 22;
+        private ENFILE : i32 : 23;
+        private EMFILE : i32 : 24;
+        private ETXTBSY : i32 : 26;
+        private EFBIG : i32 : 27;
+        private ENOSPC : i32 : 28;
+        private EROFS : i32 : 30;
+        private EAGAIN : i32 : 35;
+        private ELOOP : i32 : 62;
+        private ENAMETOOLONG : i32 : 63;
+        private ENOTEMPTY : i32 : 66;
+        private EDQUOT : i32 : 69;
+
+        private lastErrno :: () -> i32 {
+            return c.errnoLocation().*;
+        }
+
+        private failureFromErrno :: (e: i32) -> Failure {
+            nm : ?string = null;
+            if e == ENOENT { nm = "FileNotFound"; }
+            else if e == EEXIST { nm = "PathAlreadyExists"; }
+            else if e == EACCES { nm = "AccessDenied"; }
+            else if e == EPERM { nm = "PermissionDenied"; }
+            else if e == ENOTDIR { nm = "NotDir"; }
+            else if e == EISDIR { nm = "IsDir"; }
+            else if e == ENOTEMPTY { nm = "DirNotEmpty"; }
+            else if e == ENAMETOOLONG { nm = "NameTooLong"; }
+            else if e == ELOOP { nm = "SymLinkLoop"; }
+            else if e == ENOSPC or e == EDQUOT { nm = "NoSpaceLeft"; }
+            else if e == EROFS { nm = "ReadOnlyFileSystem"; }
+            else if e == EBUSY or e == ETXTBSY { nm = "FileBusy"; }
+            else if e == EXDEV { nm = "CrossDevice"; }
+            else if e == EFBIG { nm = "FileTooBig"; }
+            else if e == EINVAL { nm = "InvalidArgument"; }
+            else if e == EAGAIN { nm = "WouldBlock"; }
+            else if e == ENOMEM or e == EMFILE or e == ENFILE { nm = "SystemResources"; }
+            return Failure{ errnoVal = e, name = nm };
+        }
+    }
+
+    open :: (path: string, mode: i32) -> I64Res {
+        z := mem.cloneZ(context.allocator, path);
+        defer mem.free(context.allocator, z);
+        inline if @host.os == .linux {
+            flags : i64 = O_CLOEXEC;
+            if mode == 0 { flags = flags | O_RDONLY; }
+            else if mode == 1 { flags = flags | O_WRONLY | O_CREAT | O_TRUNC; }
+            else if mode == 2 { flags = flags | O_WRONLY | O_CREAT | O_APPEND; }
+            else if mode == 3 { flags = flags | O_RDWR; }
+            else { return .failed(failureFromErrno(EINVAL)); }
+            sysNum : i64 = 56;
+            inline if @host.arch == .x86_64 { sysNum = 257; }
+            while true {
+                rc := cimport.linuxSyscall(sysNum, cimport.AT_FDCWD, @reinterpret(usize, z.ptr) as i64, flags, 420, 0, 0);
+                if rc >= 0 { return .ok(rc); }
+                e := linuxErr(rc);
+                if e != EINTR { return .failed(failureFromErrno(e)); }
+            }
+            return .failed(failureFromErrno(EINVAL));
+        } else {
+            flags : i32 = O_CLOEXEC;
+            if mode == 0 { flags = flags | O_RDONLY; }
+            else if mode == 1 { flags = flags | O_WRONLY | O_CREAT | O_TRUNC; }
+            else if mode == 2 { flags = flags | O_WRONLY | O_CREAT | O_APPEND; }
+            else if mode == 3 { flags = flags | O_RDWR; }
+            else { return .failed(failureFromErrno(EINVAL)); }
+            while true {
+                fd := c.open(z, flags, 420);
+                if fd >= 0 { return .ok(fd as i64); }
+                e := lastErrno();
+                if e != EINTR { return .failed(failureFromErrno(e)); }
+            }
+            return .failed(failureFromErrno(EINVAL));
+        }
+    }
+
+    close :: (fd: i64) -> VoidRes {
+        inline if @host.os == .linux {
+            sysNum : i64 = 57;
+            inline if @host.arch == .x86_64 { sysNum = 3; }
+            rc := cimport.linuxSyscall(sysNum, fd, 0, 0, 0, 0, 0);
+            if rc < 0 { return .failed(failureFromErrno(linuxErr(rc))); }
+            return .ok;
+        } else {
+            if c.close(fd as c.Fd) != 0 { return .failed(failureFromErrno(lastErrno())); }
+            return .ok;
+        }
+    }
+
+    read :: (fd: i64, out: []u8) -> I64Res {
+        inline if @host.os == .linux {
+            sysNum : i64 = 63;
+            inline if @host.arch == .x86_64 { sysNum = 0; }
+            while true {
+                rc := cimport.linuxSyscall(sysNum, fd, @reinterpret(usize, out.ptr) as i64, out.len, 0, 0, 0);
+                if rc >= 0 { return .ok(rc); }
+                e := linuxErr(rc);
+                if e != EINTR { return .failed(failureFromErrno(e)); }
+            }
+            return .failed(failureFromErrno(EINVAL));
+        } else {
+            while true {
+                n := c.read(fd as c.Fd, out.ptr, out.len) as i64;
+                if n >= 0 { return .ok(n); }
+                e := lastErrno();
+                if e != EINTR { return .failed(failureFromErrno(e)); }
+            }
+            return .failed(failureFromErrno(EINVAL));
+        }
+    }
+
+    write :: (fd: i64, data: string) -> I64Res {
+        inline if @host.os == .linux {
+            sysNum : i64 = 64;
+            inline if @host.arch == .x86_64 { sysNum = 1; }
+            while true {
+                rc := cimport.linuxSyscall(sysNum, fd, @reinterpret(usize, data.ptr) as i64, data.len, 0, 0, 0);
+                if rc >= 0 { return .ok(rc); }
+                e := linuxErr(rc);
+                if e != EINTR { return .failed(failureFromErrno(e)); }
+            }
+            return .failed(failureFromErrno(EINVAL));
+        } else {
+            while true {
+                n := c.write(fd as c.Fd, data.ptr, data.len) as i64;
+                if n >= 0 { return .ok(n); }
+                e := lastErrno();
+                if e != EINTR { return .failed(failureFromErrno(e)); }
+            }
+            return .failed(failureFromErrno(EINVAL));
+        }
+    }
+
+    seek :: (fd: i64, offset: i64, from: i32) -> I64Res {
+        if from < 0 or from > 2 { return .failed(failureFromErrno(EINVAL)); }
+        inline if @host.os == .linux {
+            sysNum : i64 = 62;
+            inline if @host.arch == .x86_64 { sysNum = 8; }
+            rc := cimport.linuxSyscall(sysNum, fd, offset, from as i64, 0, 0, 0);
+            if rc < 0 { return .failed(failureFromErrno(linuxErr(rc))); }
+            return .ok(rc);
+        } else {
+            at := c.lseek(fd as c.Fd, offset, from);
+            if at < 0 { return .failed(failureFromErrno(lastErrno())); }
+            return .ok(at);
+        }
+    }
+
+    setLength :: (fd: i64, len: i64) -> VoidRes {
+        inline if @host.os == .linux {
+            sysNum : i64 = 46;
+            inline if @host.arch == .x86_64 { sysNum = 77; }
+            rc := cimport.linuxSyscall(sysNum, fd, len, 0, 0, 0, 0);
+            if rc < 0 { return .failed(failureFromErrno(linuxErr(rc))); }
+            return .ok;
+        } else {
+            if c.ftruncate(fd as c.Fd, len) != 0 { return .failed(failureFromErrno(lastErrno())); }
+            return .ok;
+        }
+    }
+
+    private readI64Le :: (buf: [*]u8, off: i64) -> i64 {
+        u : u64 = 0;
+        i : i64 = 0;
+        while i < 8 {
+            u = u | ((buf[off + i] as u64) << ((i * 8) as u64));
+            i += 1;
+        }
+        return @reinterpret(i64, u);
+    }
+
+    modifiedSeconds :: (fd: i64) -> I64Res {
+        raw : [256]u8 = ---;
+        @memset(*raw[0], 0, 256);
+        inline if @host.os == .linux {
+            sysNum : i64 = 80;
+            inline if @host.arch == .x86_64 { sysNum = 5; }
+            rc := cimport.linuxSyscall(sysNum, fd, @reinterpret(usize, *raw[0]) as i64, 0, 0, 0, 0);
+            if rc < 0 { return .failed(failureFromErrno(linuxErr(rc))); }
+            return .ok(readI64Le(*raw[0], STAT_MTIME_SEC_OFF));
+        } else {
+            rc : i32 = 0;
+            inline if @host.arch == .x86_64 {
+                rc = cFstat(fd as c.Fd, *raw[0]);
+            } else {
+                rc = c.fstat(fd as c.Fd, *raw[0]);
+            }
+            if rc != 0 { return .failed(failureFromErrno(lastErrno())); }
+            return .ok(readI64Le(*raw[0], STAT_MTIME_SEC_OFF));
+        }
+    }
+
+    access :: (path: string) -> VoidRes {
+        z := mem.cloneZ(context.allocator, path);
+        defer mem.free(context.allocator, z);
+        inline if @host.os == .linux {
+            sysNum : i64 = 48;
+            inline if @host.arch == .x86_64 { sysNum = 269; }
+            rc := cimport.linuxSyscall(sysNum, cimport.AT_FDCWD, @reinterpret(usize, z.ptr) as i64, 0, 0, 0, 0);
+            if rc < 0 { return .failed(failureFromErrno(linuxErr(rc))); }
+            return .ok;
+        } else {
+            if c.access(z, 0) != 0 { return .failed(failureFromErrno(lastErrno())); }
+            return .ok;
+        }
+    }
+
+    createDir :: (path: string, mode: u32) -> VoidRes {
+        z := mem.cloneZ(context.allocator, path);
+        defer mem.free(context.allocator, z);
+        inline if @host.os == .linux {
+            sysNum : i64 = 34;
+            inline if @host.arch == .x86_64 { sysNum = 258; }
+            rc := cimport.linuxSyscall(sysNum, cimport.AT_FDCWD, @reinterpret(usize, z.ptr) as i64, mode as i64, 0, 0, 0);
+            if rc < 0 { return .failed(failureFromErrno(linuxErr(rc))); }
+            return .ok;
+        } else {
+            if c.mkdir(z, mode) != 0 { return .failed(failureFromErrno(lastErrno())); }
+            return .ok;
+        }
+    }
+
+    deleteFile :: (path: string) -> VoidRes {
+        z := mem.cloneZ(context.allocator, path);
+        defer mem.free(context.allocator, z);
+        inline if @host.os == .linux {
+            sysNum : i64 = 35;
+            inline if @host.arch == .x86_64 { sysNum = 263; }
+            rc := cimport.linuxSyscall(sysNum, cimport.AT_FDCWD, @reinterpret(usize, z.ptr) as i64, 0, 0, 0, 0);
+            if rc < 0 { return .failed(failureFromErrno(linuxErr(rc))); }
+            return .ok;
+        } else {
+            if c.unlink(z) != 0 { return .failed(failureFromErrno(lastErrno())); }
+            return .ok;
+        }
+    }
+
+    deleteDir :: (path: string) -> VoidRes {
+        z := mem.cloneZ(context.allocator, path);
+        defer mem.free(context.allocator, z);
+        inline if @host.os == .linux {
+            sysNum : i64 = 35;
+            inline if @host.arch == .x86_64 { sysNum = 263; }
+            rc := cimport.linuxSyscall(sysNum, cimport.AT_FDCWD, @reinterpret(usize, z.ptr) as i64, AT_REMOVEDIR, 0, 0, 0);
+            if rc < 0 { return .failed(failureFromErrno(linuxErr(rc))); }
+            return .ok;
+        } else {
+            if c.rmdir(z) != 0 { return .failed(failureFromErrno(lastErrno())); }
+            return .ok;
+        }
+    }
+
+    rename :: (oldPath: string, newPath: string) -> VoidRes {
+        oz := mem.cloneZ(context.allocator, oldPath);
+        defer mem.free(context.allocator, oz);
+        nz := mem.cloneZ(context.allocator, newPath);
+        defer mem.free(context.allocator, nz);
+        inline if @host.os == .linux {
+            sysNum : i64 = 38;
+            inline if @host.arch == .x86_64 { sysNum = 264; }
+            rc := cimport.linuxSyscall(sysNum, cimport.AT_FDCWD, @reinterpret(usize, oz.ptr) as i64, cimport.AT_FDCWD, @reinterpret(usize, nz.ptr) as i64, 0, 0);
+            if rc < 0 { return .failed(failureFromErrno(linuxErr(rc))); }
+            return .ok;
+        } else {
+            if c.rename(oz, nz) != 0 { return .failed(failureFromErrno(lastErrno())); }
+            return .ok;
+        }
+    }
+
+    setMode :: (path: string, mode: u32) -> VoidRes {
+        z := mem.cloneZ(context.allocator, path);
+        defer mem.free(context.allocator, z);
+        inline if @host.os == .linux {
+            sysNum : i64 = 53;
+            inline if @host.arch == .x86_64 { sysNum = 268; }
+            rc := cimport.linuxSyscall(sysNum, cimport.AT_FDCWD, @reinterpret(usize, z.ptr) as i64, mode as i64, 0, 0, 0);
+            if rc < 0 { return .failed(failureFromErrno(linuxErr(rc))); }
+            return .ok;
+        } else {
+            if c.chmod(z, mode) != 0 { return .failed(failureFromErrno(lastErrno())); }
+            return .ok;
+        }
+    }
+
+    setModifiedSeconds :: (path: string, seconds: i64) -> VoidRes {
+        z := mem.cloneZ(context.allocator, path);
+        defer mem.free(context.allocator, z);
+        times : [2]Timespec64 = ---;
+        times[0] = Timespec64{ sec = 0, nsec = UTIME_OMIT };
+        times[1] = Timespec64{ sec = seconds, nsec = 0 };
+        inline if @host.os == .linux {
+            sysNum : i64 = 88;
+            inline if @host.arch == .x86_64 { sysNum = 280; }
+            rc := cimport.linuxSyscall(sysNum, cimport.AT_FDCWD, @reinterpret(usize, z.ptr) as i64, @reinterpret(usize, *times[0]) as i64, 0, 0, 0);
+            if rc < 0 { return .failed(failureFromErrno(linuxErr(rc))); }
+            return .ok;
+        } else {
+            if cUtimensat(AT_FDCWD, z, *times[0], 0) != 0 { return .failed(failureFromErrno(lastErrno())); }
+            return .ok;
+        }
+    }
+
+    realPath :: (path: string, out: []u8) -> I64Res {
+        z := mem.cloneZ(context.allocator, path);
+        defer mem.free(context.allocator, z);
+        inline if @host.os == .linux {
+            openNum : i64 = 56;
+            readlinkNum : i64 = 78;
+            closeNum : i64 = 57;
+            inline if @host.arch == .x86_64 {
+                openNum = 257;
+                readlinkNum = 267;
+                closeNum = 3;
+            }
+            fd := cimport.linuxSyscall(openNum, cimport.AT_FDCWD, @reinterpret(usize, z.ptr) as i64, O_PATH | O_CLOEXEC, 0, 0, 0);
+            if fd < 0 { return .failed(failureFromErrno(linuxErr(fd))); }
+            procBuf : [32]u8 = ---;
+            _ = formatProcFd(fd, *procBuf[0]);
+            tmp : [4096]u8 = ---;
+            n := cimport.linuxSyscall(readlinkNum, cimport.AT_FDCWD, @reinterpret(usize, *procBuf[0]) as i64, @reinterpret(usize, *tmp[0]) as i64, 4096, 0, 0);
+            _ = cimport.linuxSyscall(closeNum, fd, 0, 0, 0, 0, 0);
+            if n < 0 { return .failed(failureFromErrno(linuxErr(n))); }
+            if n > out.len { return .failed(failureFromErrno(ENAMETOOLONG)); }
+            if n > 0 { @memcpy(out.ptr, *tmp[0], n); }
+            return .ok(n);
+        } else {
+            tmp : [1024]u8 = ---;
+            resolved := cRealpath(z, *tmp[0]) ?? return .failed(failureFromErrno(lastErrno()));
+            n : i64 = 0;
+            while resolved[n] != 0 { n += 1; }
+            if n > out.len { return .failed(failureFromErrno(ENAMETOOLONG)); }
+            if n > 0 { @memcpy(out.ptr, resolved, n); }
+            return .ok(n);
+        }
+    }
+
+    symLink :: (target: string, path: string) -> VoidRes {
+        tz := mem.cloneZ(context.allocator, target);
+        defer mem.free(context.allocator, tz);
+        pz := mem.cloneZ(context.allocator, path);
+        defer mem.free(context.allocator, pz);
+        inline if @host.os == .linux {
+            sysNum : i64 = 36;
+            inline if @host.arch == .x86_64 { sysNum = 266; }
+            rc := cimport.linuxSyscall(sysNum, @reinterpret(usize, tz.ptr) as i64, cimport.AT_FDCWD, @reinterpret(usize, pz.ptr) as i64, 0, 0, 0);
+            if rc < 0 { return .failed(failureFromErrno(linuxErr(rc))); }
+            return .ok;
+        } else {
+            if c.symlink(tz, pz) != 0 { return .failed(failureFromErrno(lastErrno())); }
+            return .ok;
+        }
+    }
+
+    readLink :: (path: string, out: []u8) -> I64Res {
+        z := mem.cloneZ(context.allocator, path);
+        defer mem.free(context.allocator, z);
+        inline if @host.os == .linux {
+            sysNum : i64 = 78;
+            inline if @host.arch == .x86_64 { sysNum = 267; }
+            rc := cimport.linuxSyscall(sysNum, cimport.AT_FDCWD, @reinterpret(usize, z.ptr) as i64, @reinterpret(usize, out.ptr) as i64, out.len, 0, 0);
+            if rc >= 0 { return .ok(rc); }
+            e := linuxErr(rc);
+            if e == EINVAL { return .failed(Failure{ errnoVal = e, name = "NotLink" }); }
+            return .failed(failureFromErrno(e));
+        } else {
+            n := c.readlink(z, out.ptr, out.len) as i64;
+            if n >= 0 { return .ok(n); }
+            e := lastErrno();
+            if e == EINVAL { return .failed(Failure{ errnoVal = e, name = "NotLink" }); }
+            return .failed(failureFromErrno(e));
+        }
+    }
+
+    openDir :: (path: string) -> I64Res {
+        z := mem.cloneZ(context.allocator, path);
+        defer mem.free(context.allocator, z);
+        inline if @host.os == .linux {
+            openNum : i64 = 56;
+            oDir : i64 = 0x4000;
+            inline if @host.arch == .x86_64 {
+                openNum = 257;
+                oDir = 0x10000;
+            }
+            fd := cimport.linuxSyscall(openNum, cimport.AT_FDCWD, @reinterpret(usize, z.ptr) as i64, O_RDONLY | oDir | O_CLOEXEC, 0, 0, 0);
+            if fd < 0 { return .failed(failureFromErrno(linuxErr(fd))); }
+            raw := context.allocator.allocBytes(@sizeOf(LinuxDirState), @alignOf(LinuxDirState));
+            st := @reinterpret(*LinuxDirState, raw);
+            st.fd = fd;
+            st.pos = 0;
+            st.end = 0;
+            return .ok(@reinterpret(usize, st) as i64);
+        } else {
+            dir := cOpendir(z) ?? return .failed(failureFromErrno(lastErrno()));
+            return .ok(@reinterpret(usize, dir) as i64);
+        }
+    }
+
+    readDir :: (dir: i64, out: []u8) -> OptLenRes {
+        inline if @host.os == .linux {
+            dentsNum : i64 = 61;
+            inline if @host.arch == .x86_64 { dentsNum = 217; }
+            st := @reinterpret(*LinuxDirState, dir as usize);
+            while true {
+                if st.pos >= st.end {
+                    nread := cimport.linuxSyscall(dentsNum, st.fd, @reinterpret(usize, *st.buf[0]) as i64, 8192, 0, 0, 0);
+                    if nread < 0 { return .failed(failureFromErrno(linuxErr(nread))); }
+                    if nread == 0 { return .eof; }
+                    st.pos = 0;
+                    st.end = nread;
+                }
+                if st.pos + DIRENT_NAME_OFF >= st.end {
+                    st.pos = st.end;
+                    continue;
+                }
+                recLen := (st.buf[st.pos + DIRENT_RECLEN_OFF] as i64) | ((st.buf[st.pos + DIRENT_RECLEN_OFF + 1] as i64) << 8);
+                if recLen <= 0 or st.pos + recLen > st.end {
+                    st.pos = st.end;
+                    continue;
+                }
+                nameStart := st.pos + DIRENT_NAME_OFF;
+                nameEnd := nameStart;
+                limit := st.pos + recLen;
+                while nameEnd < limit and st.buf[nameEnd] != 0 { nameEnd += 1; }
+                st.pos += recLen;
+                nlen := nameEnd - nameStart;
+                name := string{ ptr = *st.buf[nameStart], len = nlen };
+                if slice.equal(name, ".") or slice.equal(name, "..") { continue; }
+                if nlen > out.len { return .failed(failureFromErrno(ENAMETOOLONG)); }
+                if nlen > 0 { @memcpy(out.ptr, name.ptr, nlen); }
+                return .entry(nlen);
+            }
+            return .eof;
+        } else {
+            handle := @reinterpret(*void, dir as usize);
+            while true {
+                c.errnoLocation().* = 0;
+                entOpt := cReaddir(handle);
+                ent := entOpt ?? {
+                    e := lastErrno();
+                    if e == 0 { return .eof; }
+                    return .failed(failureFromErrno(e));
+                };
+                namePtr := *ent[DIRENT_NAME_OFF];
+                nlen : i64 = 0;
+                while namePtr[nlen] != 0 { nlen += 1; }
+                name := string{ ptr = namePtr, len = nlen };
+                if slice.equal(name, ".") or slice.equal(name, "..") { continue; }
+                if nlen > out.len { return .failed(failureFromErrno(ENAMETOOLONG)); }
+                if nlen > 0 { @memcpy(out.ptr, namePtr, nlen); }
+                return .entry(nlen);
+            }
+            return .eof;
+        }
+    }
+
+    closeDir :: (dir: i64) -> VoidRes {
+        inline if @host.os == .linux {
+            st := @reinterpret(*LinuxDirState, dir as usize);
+            fd := st.fd;
+            context.allocator.deallocBytes(@reinterpret([*]u8, st));
+            sysNum : i64 = 57;
+            inline if @host.arch == .x86_64 { sysNum = 3; }
+            rc := cimport.linuxSyscall(sysNum, fd, 0, 0, 0, 0, 0);
+            if rc < 0 { return .failed(failureFromErrno(linuxErr(rc))); }
+            return .ok;
+        } else {
+            handle := @reinterpret(*void, dir as usize);
+            if cClosedir(handle) != 0 { return .failed(failureFromErrno(lastErrno())); }
+            return .ok;
+        }
+    }
+}
