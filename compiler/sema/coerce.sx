@@ -1867,6 +1867,245 @@ sema_coerce :: scope {
         return false;
     }
 
+    initializesInPlace :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId) -> bool {
+        tree := ctx.treeOf(modId);
+        match tree.nodes.items[nid as i64].data {
+            case .struct_literal: |_| return true;
+            case .juxtaposition: |_| return true;
+            case .array_literal: |_| return true;
+            case .default_value: return true;
+            else: return false;
+        }
+    }
+
+    slotFor :: (ctx: *sema_ctx.SemaCtx, dest: ?sema_ctx.TargetSlot, ty: u32) -> ?u32 {
+        d := dest ?? return null;
+        tt := *ctx.irMod.types;
+        if sema_types.sameType(tt, d.ty, ty) {
+            return d.ptr;
+        }
+        if tt.kindOf(d.ty) == .optional {
+            tr := tt.types.items[d.ty as i64];
+            if sema_types.sameType(tt, tr.elemTy, ty) and tr.optShape == .flag {
+                return ctx.builder.structGep(tt.pointerTo(ty), d.ptr, 0, d.ty);
+            }
+        }
+        return null;
+    }
+
+    buildRunsImpl :: (ctx: *sema_ctx.SemaCtx, ty: u32) -> bool {
+        if sema_iface.hasDefaultImpl(ctx, ty) { return true; }
+        tt := *ctx.irMod.types;
+        k := tt.kindOf(ty);
+        if k == .array {
+            tr := tt.types.items[ty as i64];
+            return tr.count > 0 and buildRunsImpl(ctx, tr.elemTy);
+        }
+        if k == .optional {
+            return buildRunsImpl(ctx, tt.types.items[ty as i64].elemTy);
+        }
+        if k == .struct_ty {
+            tr := tt.types.items[ty as i64];
+            if tr.isInterface { return false; }
+            fi : i64 = 0;
+            while fi < tr.fields.len {
+                if buildRunsImpl(ctx, tr.fields.items[fi].ty) { return true; }
+                fi += 1;
+            }
+            return false;
+        }
+        if k == .union_ty {
+            tr := tt.types.items[ty as i64];
+            fi : i64 = 0;
+            while fi < tr.fields.len {
+                if buildRunsImpl(ctx, tr.fields.items[fi].ty) { return true; }
+                fi += 1;
+            }
+            return false;
+        }
+        if k == .enum_ty {
+            tr := tt.types.items[ty as i64];
+            vi : i64 = 0;
+            while vi < tr.variants.len {
+                p := tr.variants.items[vi].payload;
+                if p != ir_types.TYPE_VOID and buildRunsImpl(ctx, p) { return true; }
+                vi += 1;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    defaultRunsImpl :: (ctx: *sema_ctx.SemaCtx, ty: u32) -> bool {
+        if sema_iface.hasDefaultImpl(ctx, ty) { return true; }
+        tt := *ctx.irMod.types;
+        k := tt.kindOf(ty);
+        if k == .array {
+            tr := tt.types.items[ty as i64];
+            return tr.count > 0 and defaultRunsImpl(ctx, tr.elemTy);
+        }
+        if k == .struct_ty {
+            tr := tt.types.items[ty as i64];
+            if tr.isInterface { return false; }
+            siOpt := ctx.structInfoFor(ty);
+            fi : i64 = 0;
+            while fi < tr.fields.len {
+                fty := tr.fields.items[fi].ty;
+                hasDecl := false;
+                if si := siOpt {
+                    if fi < si.fieldDefaults.len {
+                        if dn := si.fieldDefaults.items[fi] {
+                            hasDecl = true;
+                            if initializesInPlace(ctx, si.modId, dn) and buildRunsImpl(ctx, fty) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                if !hasDecl and defaultRunsImpl(ctx, fty) {
+                    return true;
+                }
+                fi += 1;
+            }
+        }
+        return false;
+    }
+
+    emitDeclaredFieldDefaultInto :: (
+        ctx: *sema_ctx.SemaCtx,
+        slot: u32,
+        fty: u32,
+        siModId: u32,
+        siScopeId: u32,
+        siNodeId: ast.NodeId,
+        siSubst: sema_ctx.TypeSubst,
+        structName: string,
+        dn: ast.NodeId,
+    ) -> bool {
+        savedMod := ctx.fnState.modId;
+        savedScope := ctx.fnState.scopeId;
+        savedSubst := ctx.fnState.subst;
+        savedDeclPath := ctx.fnState.declPath;
+        savedDeclNodeId := ctx.fnState.declNodeId;
+        savedTargetSlot := ctx.fnState.targetSlot;
+        ctx.fnState.modId = siModId;
+        ctx.fnState.scopeId = siScopeId;
+        ctx.fnState.subst = siSubst;
+        ctx.fnState.declPath = sema_site.buildDeclPath(ctx, siModId, siScopeId, structName);
+        ctx.fnState.declNodeId = siNodeId;
+        if fty != ir_types.TYPE_VOID and initializesInPlace(ctx, siModId, dn) {
+            ctx.fnState.targetSlot = sema_ctx.TargetSlot{ ptr = slot, ty = fty };
+        } else {
+            ctx.fnState.targetSlot = null;
+        }
+        dvOpt := sema_expr.lowerExpr(ctx, dn, fty);
+        ctx.fnState.modId = savedMod;
+        ctx.fnState.scopeId = savedScope;
+        ctx.fnState.subst = savedSubst;
+        ctx.fnState.declPath = savedDeclPath;
+        ctx.fnState.declNodeId = savedDeclNodeId;
+        ctx.fnState.targetSlot = savedTargetSlot;
+        dv := dvOpt ?? return false;
+        if dv.diverged or ctx.builder.isDead() { return false; }
+        c := coerceVal(ctx, dv, fty, siModId, dn) ?? return false;
+        if fty != ir_types.TYPE_VOID {
+            ctx.builder.store(slot, c.ref, fty);
+        }
+        return true;
+    }
+
+    emitDefaultInto :: (ctx: *sema_ctx.SemaCtx, slot: u32, ty: u32) -> bool {
+        if ty == ir_types.TYPE_VOID { return true; }
+        tt := *ctx.irMod.types;
+        k := tt.kindOf(ty);
+        if k == .type_value {
+            ctx.builder.store(slot, ctx.builder.constType(ir_types.TYPE_VOID), ty);
+            return true;
+        }
+        if sema_iface.hasDefaultImpl(ctx, ty) {
+            if hit := findDefaultImplMethod(ctx, ty) {
+                return emitDefaultImplIntoSlot(ctx, slot, ty, hit);
+            }
+            if ctx.hasErr() { return false; }
+            if k == .enum_ty and !tt.types.items[ty as i64].isFlags {
+                ctx.setErr(concat("'", concat(tt.formatTypeName(ty), "' has no default value")));
+                return false;
+            }
+        }
+        if !sema_iface.checkHasDefault(ctx, ty, 0) { return false; }
+        if !hasNonZeroDefault(ctx, ty) {
+            ctx.builder.store(slot, ctx.builder.constNull(ty), ty);
+            return true;
+        }
+        if k == .array {
+            tr := tt.types.items[ty as i64];
+            pEl := tt.pointerTo(tr.elemTy);
+            if tr.count > 0 {
+                if defaultRunsImpl(ctx, tr.elemTy) or tr.count > 8 {
+                    noTys : [0]u32 = .[];
+                    noArgs : [0]u32 = .[];
+                    cursor := ctx.builder.alloca(ir_types.TYPE_I64);
+                    ctx.builder.store(cursor, ctx.builder.constInt(ir_types.TYPE_I64, 0), ir_types.TYPE_I64);
+                    hdrBlk := ctx.builder.appendBlock(ctx.nextBlockName("def_arr_hdr"), noTys[0..0]);
+                    bodyBlk := ctx.builder.appendBlock(ctx.nextBlockName("def_arr_body"), noTys[0..0]);
+                    exitBlk := ctx.builder.appendBlock(ctx.nextBlockName("def_arr_exit"), noTys[0..0]);
+                    ctx.builder.br(hdrBlk, noArgs[0..0]);
+                    ctx.builder.switchToBlock(hdrBlk);
+                    idx := ctx.builder.load(ir_types.TYPE_I64, cursor);
+                    cond := ctx.builder.binOp(.cmp_lt, ir_types.TYPE_BOOL, idx, ctx.builder.constInt(ir_types.TYPE_I64, tr.count as i64));
+                    ctx.builder.condBr(cond, bodyBlk, noArgs[0..0], exitBlk, noArgs[0..0]);
+                    ctx.builder.switchToBlock(bodyBlk);
+                    gep := ctx.builder.indexGep(pEl, slot, idx);
+                    if !emitDefaultInto(ctx, gep, tr.elemTy) { return false; }
+                    nextIdx := ctx.builder.binOp(.add, ir_types.TYPE_I64, idx, ctx.builder.constInt(ir_types.TYPE_I64, 1));
+                    ctx.builder.store(cursor, nextIdx, ir_types.TYPE_I64);
+                    ctx.builder.br(hdrBlk, noArgs[0..0]);
+                    ctx.builder.switchToBlock(exitBlk);
+                } else {
+                    i : i64 = 0;
+                    while i < (tr.count as i64) {
+                        gep := ctx.builder.indexGep(pEl, slot, ctx.builder.constInt(ir_types.TYPE_I64, i));
+                        if !emitDefaultInto(ctx, gep, tr.elemTy) { return false; }
+                        i += 1;
+                    }
+                }
+            }
+            if sent := tt.meta.items[ty as i64].sentinel {
+                gep := ctx.builder.indexGep(pEl, slot, ctx.builder.constInt(ir_types.TYPE_I64, tr.count as i64));
+                ctx.builder.store(gep, ctx.builder.constInt(tr.elemTy, sent), tr.elemTy);
+            }
+            return true;
+        }
+        if k == .struct_ty {
+            nf := tt.types.items[ty as i64].fields.len;
+            sName := tt.getString(tt.types.items[ty as i64].name);
+            fi : i64 = 0;
+            while fi < nf {
+                fty := tt.types.items[ty as i64].fields.items[fi].ty;
+                filled := false;
+                if si := ctx.structInfoFor(ty) {
+                    if fi < si.fieldDefaults.len {
+                        if dn := si.fieldDefaults.items[fi] {
+                            fSlot := if fty != ir_types.TYPE_VOID then ctx.builder.structGep(tt.pointerTo(fty), slot, fi as u32, ty) else slot;
+                            if !emitDeclaredFieldDefaultInto(ctx, fSlot, fty, si.modId, si.scopeId, si.nodeId, si.subst, sName, dn) {
+                                return false;
+                            }
+                            filled = true;
+                        }
+                    }
+                }
+                if !filled and fty != ir_types.TYPE_VOID {
+                    fSlot := ctx.builder.structGep(tt.pointerTo(fty), slot, fi as u32, ty);
+                    if !emitDefaultInto(ctx, fSlot, fty) { return false; }
+                }
+                fi += 1;
+            }
+            return true;
+        }
+        ctx.builder.store(slot, ctx.builder.constNull(ty), ty);
+        return true;
+    }
+
     emitDefaultValue :: (ctx: *sema_ctx.SemaCtx, ty: u32) -> ?u32 {
         tt := *ctx.irMod.types;
         k := tt.kindOf(ty);
@@ -1874,60 +2113,45 @@ sema_coerce :: scope {
             return ctx.builder.constType(ir_types.TYPE_VOID);
         }
         if sema_iface.hasDefaultImpl(ctx, ty) {
-            if hit := findDefaultImplMethod(ctx, ty) {
-                slot := ctx.builder.alloca(ty);
-                if !emitDefaultImplIntoSlot(ctx, slot, ty, hit) { return null; }
-                return ctx.builder.load(ty, slot);
-            }
-            if ctx.hasErr() { return null; }
-            if k == .enum_ty and !tt.types.items[ty as i64].isFlags {
-                ctx.setErr(concat("'", concat(tt.formatTypeName(ty), "' has no default value")));
-                return null;
-            }
+            slot := ctx.builder.alloca(ty);
+            if !emitDefaultInto(ctx, slot, ty) { return null; }
+            return ctx.builder.load(ty, slot);
         }
         if !sema_iface.checkHasDefault(ctx, ty, 0) { return null; }
         if !hasNonZeroDefault(ctx, ty) {
             return ctx.builder.constNull(ty);
         }
-        if k == .array {
-            tr := tt.types.items[ty as i64];
+        if defaultRunsImpl(ctx, ty) or k == .array {
             slot := ctx.builder.alloca(ty);
-            pEl := tt.pointerTo(tr.elemTy);
-            i : i64 = 0;
-            while i < (tr.count as i64) {
-                dv := emitDefaultValue(ctx, tr.elemTy) ?? return null;
-                gep := ctx.builder.indexGep(pEl, slot, ctx.builder.constInt(ir_types.TYPE_I64, i));
-                ctx.builder.store(gep, dv, tr.elemTy);
-                i += 1;
-            }
-            if sent := tt.meta.items[ty as i64].sentinel {
-                gep := ctx.builder.indexGep(pEl, slot, ctx.builder.constInt(ir_types.TYPE_I64, tr.count as i64));
-                ctx.builder.store(gep, ctx.builder.constInt(tr.elemTy, sent), tr.elemTy);
-            }
+            if !emitDefaultInto(ctx, slot, ty) { return null; }
             return ctx.builder.load(ty, slot);
         }
         if k == .struct_ty {
-            tr := tt.types.items[ty as i64];
-            siOpt := ctx.structInfoFor(ty);
-            fRefs := List(u32).withCapacity(tr.fields.len);
+            nf := tt.types.items[ty as i64].fields.len;
+            sName := tt.getString(tt.types.items[ty as i64].name);
+            fRefs := List(u32).withCapacity(nf);
             defer fRefs.deinit();
             fi : i64 = 0;
-            while fi < tr.fields.len {
-                fty := tr.fields.items[fi].ty;
+            while fi < nf {
+                fty := tt.types.items[ty as i64].fields.items[fi].ty;
                 filled := false;
-                if si := siOpt {
+                if si := ctx.structInfoFor(ty) {
                     if fi < si.fieldDefaults.len {
                         if dn := si.fieldDefaults.items[fi] {
+                            siModId := si.modId;
+                            siScopeId := si.scopeId;
+                            siNodeId := si.nodeId;
+                            siSubst := si.subst;
                             savedMod := ctx.fnState.modId;
                             savedScope := ctx.fnState.scopeId;
                             savedSubst := ctx.fnState.subst;
                             savedDeclPath := ctx.fnState.declPath;
                             savedDeclNodeId := ctx.fnState.declNodeId;
-                            ctx.fnState.modId = si.modId;
-                            ctx.fnState.scopeId = si.scopeId;
-                            ctx.fnState.subst = si.subst;
-                            ctx.fnState.declPath = sema_site.buildDeclPath(ctx, si.modId, si.scopeId, tt.getString(tr.name));
-                            ctx.fnState.declNodeId = si.nodeId;
+                            ctx.fnState.modId = siModId;
+                            ctx.fnState.scopeId = siScopeId;
+                            ctx.fnState.subst = siSubst;
+                            ctx.fnState.declPath = sema_site.buildDeclPath(ctx, siModId, siScopeId, sName);
+                            ctx.fnState.declNodeId = siNodeId;
                             dvOpt := sema_expr.lowerExpr(ctx, dn, fty);
                             ctx.fnState.modId = savedMod;
                             ctx.fnState.scopeId = savedScope;
@@ -1936,7 +2160,7 @@ sema_coerce :: scope {
                             ctx.fnState.declNodeId = savedDeclNodeId;
                             dv := dvOpt ?? return null;
                             if dv.diverged or ctx.builder.isDead() { return null; }
-                            c := coerceVal(ctx, dv, fty, si.modId, dn) ?? return null;
+                            c := coerceVal(ctx, dv, fty, siModId, dn) ?? return null;
                             fRefs.append(c.ref);
                             filled = true;
                         }
@@ -2867,16 +3091,14 @@ sema_coerce :: scope {
                     pEl := tt.pointerTo(elTy);
                     ei : i64 = 0;
                     while ei < cnt {
-                        valRef : u32 = 0;
+                        gep := ctx.builder.indexGep(pEl, slot, ctx.builder.constInt(ir_types.TYPE_I64, ei));
                         if ei < ac.elems.len {
                             ev := emitComptimeVal(ctx, ac.elems.items[ei], elTy, modId, nid) ?? return null;
                             ec := coerceVal(ctx, ev, elTy, modId, nid) ?? return null;
-                            valRef = ec.ref;
+                            ctx.builder.store(gep, ec.ref, elTy);
                         } else {
-                            valRef = emitDefaultValue(ctx, elTy) ?? return null;
+                            if !emitDefaultInto(ctx, gep, elTy) { return null; }
                         }
-                        gep := ctx.builder.indexGep(pEl, slot, ctx.builder.constInt(ir_types.TYPE_I64, ei));
-                        ctx.builder.store(gep, valRef, elTy);
                         ei += 1;
                     }
                     if sent := tt.meta.items[ty as i64].sentinel {
