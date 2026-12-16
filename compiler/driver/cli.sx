@@ -1025,30 +1025,71 @@ driver_cli :: scope {
         );
     }
 
+    private copyExecutableFile :: (srcPath: string, dstPath: string) -> ?string {
+        data := fs.readFile(srcPath) catch return concat("cannot read ", srcPath);
+        defer mem.free(context.allocator, data);
+        fs.writeFile(dstPath, data) catch return concat("cannot write ", dstPath);
+        z := mem.cloneZ(context.allocator, dstPath);
+        defer mem.free(context.allocator, z);
+        _ = c.chmod(z, 0o755);
+        return null;
+    }
+
     private NativeBuildHooksCtx :: struct {
         decoded: *sir.Module;
         arch: Arch;
-        objTag: string;
+        triple: string;
+        tmpSeq: *i64;
+        emittedObjs: List(string) = .{};
     }
 
     private nativeEmitObjectHook :: (raw: *void) -> sema_ctx.BuildEmitResult {
         hc := @reinterpret(*NativeBuildHooksCtx, raw);
-        return .ok(hc.objTag);
+        tmpBase := cimport.nextTempPath("native", hc.tmpSeq);
+        objPath := concat(tmpBase, ".o");
+        mem.free(context.allocator, tmpBase);
+        if errMsg := compileToNativeElfChecked(hc.decoded, hc.arch, objPath) {
+            cimport.removeFile(objPath);
+            mem.free(context.allocator, objPath);
+            return .err(errMsg);
+        }
+        hc.emittedObjs.append(objPath);
+        return .ok(objPath);
+    }
+
+    private isEmittedNativeObj :: (hc: *NativeBuildHooksCtx, path: string) -> bool {
+        i : i64 = 0;
+        while i < hc.emittedObjs.len {
+            if slice.equal(hc.emittedObjs.items[i], path) {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
     }
 
     private nativeLinkHook :: (raw: *void, req: *sema_ctx.BuildLinkRequest) -> ?string {
         hc := @reinterpret(*NativeBuildHooksCtx, raw);
-        if req.objects.len != 1 or req.flags.len > 0 or req.frameworks.len > 0 {
-            return "native backend does not support linker flags, frameworks, or multiple objects; use build --backend llvm";
+        if req.objects.len == 0 {
+            return "comptime link: no object files given";
+        }
+        if req.objects.len != 1 or !isEmittedNativeObj(hc, req.objects[0]) {
+            return "native backend links only the emitted module object. Use build --backend llvm";
+        }
+        if req.flags.len > 0 or req.frameworks.len > 0 {
+            return "native backend does not support linker flags or frameworks. Use build --backend llvm";
+        }
+        if req.target.len > 0 and !slice.equal(req.target, hc.triple) {
+            return "native backend cannot link for another target. Use build --backend llvm";
         }
         li : i64 = 0;
         while li < req.libraries.len {
             if !slice.equal(req.libraries[li], "c") {
-                return "native backend does not support external libraries; use build --backend llvm";
+                return "native backend does not support external libraries. Use build --backend llvm";
             }
             li += 1;
         }
-        return compileToNativeElfChecked(hc.decoded, hc.arch, req.output);
+        return copyExecutableFile(req.objects[0], req.output);
     }
 
     private runNativeBuild :: (
@@ -1058,9 +1099,10 @@ driver_cli :: scope {
         chosenArch: Arch,
         dstPath: string,
         triple: string,
+        tmpSeq: *i64,
     ) {
         if cimport.hasSources(graph.cImportUnits.items) {
-            fail("native backend does not support linking @import c @source files; use build --backend llvm");
+            fail("native backend does not support linking @import c @source files. Use build --backend llvm");
         }
         ensureParentDir(dstPath);
         if low.ctx.postLinkCallback == null and low.ctx.getBuildOptString("bundlePath") == null {
@@ -1070,16 +1112,18 @@ driver_cli :: scope {
         nativeCtx := NativeBuildHooksCtx{
             decoded = decoded,
             arch = chosenArch,
-            objTag = concat(dstPath, ".o"),
+            triple = triple,
+            tmpSeq = tmpSeq,
         };
-        defer mem.free(context.allocator, nativeCtx.objTag);
         nativeHooks := sema_ctx.BuildHooks{
             ctx = @reinterpret(*void, *nativeCtx),
             emitObject = nativeEmitObjectHook,
             link = nativeLinkHook,
         };
         emptyObjs : [0]string = .[];
-        if errMsg := runPostLinkWithSizedStack(low, dstPath, dstPath, triple, emptyObjs[0..0], nativeHooks, false) {
+        postErr := runPostLinkWithSizedStack(low, dstPath, dstPath, triple, emptyObjs[0..0], nativeHooks, false);
+        cimport.cleanupObjects(*nativeCtx.emittedObjs);
+        if errMsg := postErr {
             cimport.removeFile(dstPath);
             fail(errMsg);
         }
@@ -2036,7 +2080,7 @@ driver_cli :: scope {
 
         if cmd == .build_native {
             dstPath := outPath ?? fail("missing -o <output> path");
-            runNativeBuild(*decoded, *graph, *low, chosenArch, dstPath, impTarget.triple);
+            runNativeBuild(*decoded, *graph, *low, chosenArch, dstPath, impTarget.triple, tmpSeq);
             return;
         }
 
@@ -2055,7 +2099,7 @@ driver_cli :: scope {
                 if o := ownedOut { mem.free(context.allocator, o); }
             }
             if chosenBackend == .native {
-                runNativeBuild(*decoded, *graph, *low, chosenArch, dstPath, impTarget.triple);
+                runNativeBuild(*decoded, *graph, *low, chosenArch, dstPath, impTarget.triple, tmpSeq);
                 return;
             }
             ensureParentDir(dstPath);
@@ -2067,7 +2111,6 @@ driver_cli :: scope {
                 case .ok: |objs| { compiledC = objs; }
                 case .err: |msg| { fail(msg); }
             }
-            defer cimport.cleanupObjects(*compiledC.objPaths);
 
             hookCtx := LlvmBuildHooksCtx{
                 decoded = *decoded,
@@ -2077,7 +2120,6 @@ driver_cli :: scope {
                 hasCpp = compiledC.hasCpp,
                 tmpSeq = tmpSeq,
             };
-            defer cimport.cleanupObjects(*hookCtx.emittedObjs);
 
             hooks := sema_ctx.BuildHooks{
                 ctx = @reinterpret(*void, *hookCtx),
@@ -2085,6 +2127,8 @@ driver_cli :: scope {
                 link = llvmLinkHook,
             };
             postErr := runPostLinkWithSizedStack(*low, dstPath, dstPath, tgt.triple, compiledC.objPaths.items, hooks, true);
+            cimport.cleanupObjects(*hookCtx.emittedObjs);
+            cimport.cleanupObjects(*compiledC.objPaths);
             if errMsg := postErr {
                 cimport.removeFile(dstPath);
                 fail(errMsg);
