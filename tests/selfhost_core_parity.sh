@@ -424,6 +424,7 @@ cases = [
     "examples/basic/2065-basic-whitespace-is-syntax.sx",
     "examples/basic/an-inferred-return-reads-a-return-inside-an-expression.sx",
     "examples/types/type-defaults-to-void.sx",
+    "examples/types/generic-struct-sets-its-default-through-impl-default.sx",
     "examples/protocols/2922-protocols-interface-call-passes-a-small-aggregate.sx",
     "examples/protocols/2128-protocols-void-param-pointer-sources.sx",
     "examples/protocols/0824-protocols-same-name-method-wrapped-own-wins.sx",
