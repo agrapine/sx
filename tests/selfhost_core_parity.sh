@@ -747,6 +747,66 @@ if [ "$remap_types_out" != "fn=(i64) -> (i64, !MyErr) clos=Closure(i64) -> i64" 
     exit 1
 fi
 
+cat > "$REMAP_DIR/anon_agg.sx" << 'EOF'
+@import "modules/std.sx";
+@import "modules/build.sx";
+
+Box :: struct ($T: Type) {
+    v: T;
+    pickU :: (self: *Box(T)) -> Type {
+        u := union { a: T; b: f64; };
+        return u;
+    }
+    pickE :: (self: *Box(T)) -> Type {
+        e := enum { a: T; b; };
+        return e;
+    }
+}
+
+postLink :: (opts: *@BuildOptions) -> bool {
+    u1 := union { a: i64; b: f64; };
+    u2 := union { a: u8; b: f64; };
+    e2 := enum { a: u8; b; };
+    print("u1={} eq1={} u2={} eq2={} s2={} e2={} eq3={} s3={}\n",
+        @typeName(opts.fnTy), opts.fnTy == u1,
+        @typeName(opts.closTy), opts.closTy == u2, @sizeOf(opts.closTy),
+        @typeName(opts.badTy), opts.badTy == e2, @sizeOf(opts.badTy));
+    true
+}
+
+step1 :: () -> bool {
+    u := union { a: i64; b: f64; };
+    b := Box(u8){ v = 1 };
+    @buildOptions().fnTy = u;
+    @buildOptions().closTy = b.pickU();
+    @buildOptions().badTy = b.pickE();
+    @onBuild(postLink);
+    true
+}
+
+step2 :: () -> bool {
+    LATER == 1
+}
+
+inline if @run step2() {
+    OK :: 1;
+}
+
+inline if @run step1() {
+    LATER :: 1;
+}
+
+main :: () -> i32 {
+    print("{}\n", OK);
+    0
+}
+EOF
+remap_anon_out="$(SX_STDLIB_PATH="$REMAP_DIR/std" "$WORK/sx-boot" build "$REMAP_DIR/anon_agg.sx" -o "$REMAP_DIR/anon_agg_out" 2>/dev/null)"
+if [ "$remap_anon_out" != "u1=__anon eq1=true u2=__anon eq2=true s2=8 e2=__anon eq3=true s3=16" ]; then
+    echo "FAIL [build_opt_remap_anon_agg]: got '$remap_anon_out'" >&2
+    exit 1
+fi
+
 cat > "$REMAP_DIR/empty_err_union.sx" << 'EOF'
 @import "modules/std.sx";
 @import "modules/build.sx";
@@ -804,8 +864,7 @@ postLink :: (opts: *@BuildOptions) -> bool {
 }
 
 step1 :: () -> bool {
-    u := union { a: i64; b: f64; };
-    @buildOptions().badTy = u;
+    @buildOptions().badTy = []@VaList;
     @onBuild(postLink);
     true
 }
@@ -931,6 +990,38 @@ main :: () -> i32 {
     srcMerged := src.irMod.types.internErrorSet("ErrA | ErrB", mergedTags[0..2]);
     dstMerged := sema_lower.remapTypeId(*src, *dst, srcMerged) ?? { check(false, "remap merged err"); return 1; };
     check(dst.irMod.types.kindOf(dstMerged) == .error_ty and dst.irMod.types.meta.items[dstMerged as i64].errorTags.len == 2, "merged err tags");
+
+    srcUnionFields : [2]sir.FieldRec = .[
+        sir.FieldRec{ name = src.irMod.types.internString("a"), ty = srcFail, offset = 0 },
+        sir.FieldRec{ name = src.irMod.types.internString("b"), ty = ir_types.TYPE_F64, offset = 0 },
+    ];
+    srcAnonUnion := sema_types.internAnonUnion(*src, 0, rootScope, 0, "__anon", srcUnionFields[0..2]);
+    dstAnonUnion := sema_lower.remapTypeId(*src, *dst, srcAnonUnion) ?? { check(false, "remap anon union"); return 1; };
+    dstAnonUnion2 := sema_lower.remapTypeId(*src, *dst, srcAnonUnion) ?? { check(false, "remap anon union repeat"); return 1; };
+    check(dstAnonUnion == dstAnonUnion2, "anon union deduplicates in dst");
+    dstUnionRec := dst.irMod.types.types.items[dstAnonUnion as i64];
+    check(dstUnionRec.kind == .union_ty and dstUnionRec.fields.len == 2 and dstUnionRec.fields.items[0].ty == dstFail, "anon union fields");
+    dstUnionInfo := dst.unionInfoFor(dstAnonUnion) ?? { check(false, "dst anon union info"); return 1; };
+    check(dstUnionInfo.isAnon, "dst anon union isAnon");
+
+    srcEnumLayoutFields : [1]sir.FieldRec = .[
+        sir.FieldRec{ name = src.irMod.types.internString("tag"), ty = ir_types.TYPE_U8, offset = 0 },
+    ];
+    srcEnumLayout := src.irMod.types.internAnonStruct(srcEnumLayoutFields[0..1]);
+    srcEnumVars : [2]sir.VariantRec = .[
+        sir.VariantRec{ name = src.irMod.types.internString("x"), payload = srcFail, tagValue = 1 },
+        sir.VariantRec{ name = src.irMod.types.internString("y"), payload = ir_types.TYPE_VOID, tagValue = 2 },
+    ];
+    srcAnonEnum := sema_types.internAnonEnum(*src, 0, rootScope, 0, "__anon", ir_types.TYPE_U8, true, srcEnumLayout, "other", srcEnumVars[0..2]);
+    dstAnonEnum := sema_lower.remapTypeId(*src, *dst, srcAnonEnum) ?? { check(false, "remap anon enum"); return 1; };
+    dstAnonEnum2 := sema_lower.remapTypeId(*src, *dst, srcAnonEnum) ?? { check(false, "remap anon enum repeat"); return 1; };
+    check(dstAnonEnum == dstAnonEnum2, "anon enum deduplicates in dst");
+    dstEnumRec := dst.irMod.types.types.items[dstAnonEnum as i64];
+    check(dstEnumRec.kind == .enum_ty and dstEnumRec.isFlags and dstEnumRec.elemTy == ir_types.TYPE_U8, "anon enum header");
+    check(dstEnumRec.variants.len == 2 and dstEnumRec.variants.items[0].payload == dstFail and dstEnumRec.variants.items[1].tagValue == 2, "anon enum variants");
+    check(dst.irMod.types.meta.items[dstAnonEnum as i64].layoutTy != null, "anon enum layoutTy");
+    dstEnumInfo := dst.enumInfoFor(dstAnonEnum) ?? { check(false, "dst anon enum info"); return 1; };
+    check(dstEnumInfo.isAnon and dstEnumInfo.elseName != null, "dst anon enum metadata");
 
     idDecl := syms.lookup(rootScope, "id")?!;
     emptySub := sema_ctx.TypeSubst{};
