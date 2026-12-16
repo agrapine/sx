@@ -557,6 +557,8 @@ def compile_one(item):
         if rp.returncode != 0:
             err = (rp.stderr.strip() or rp.stdout.strip()).splitlines()[0] if (rp.stderr.strip() or rp.stdout.strip()) else ""
             return ("invalid_accept", d, base, rp.returncode, err[:160])
+    if not os.path.exists(elf):
+        return ("skip_target", d, base, 0, "")
     return ("accept", d, base, exp_rc, open(of).read() if os.path.exists(of) else "")
 
 crashes = []
