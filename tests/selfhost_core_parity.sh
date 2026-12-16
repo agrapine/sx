@@ -387,6 +387,32 @@ main :: () -> i32 {
 }
 EOF
 
+cat > "$NEG/box_labeled_mismatch.sx" << 'EOF'
+@import "modules/std.sx";
+Labeled :: interface { label :: (self: *Self) -> string; }
+Box :: struct($T: Type) { v: T; }
+impl Labeled for Box($T) { label :: (self: *Box(T)) -> T { self.v } }
+main :: () -> i32 {
+    b := Box(i64){ v = 1 };
+    m : Labeled = *b;
+    print("{}\n", m.label());
+    0
+}
+EOF
+
+cat > "$NEG/plain_tail_void.sx" << 'EOF'
+@import "modules/std.sx";
+View :: interface { area :: (self: *Self) -> i64; }
+Widget :: struct { n: i64; }
+impl View for Widget { area :: (self: *Widget) { self.n } }
+main :: () -> i32 {
+    w := Widget{ n = 4 };
+    v := w as View;
+    print("{}\n", v.area());
+    0
+}
+EOF
+
 check_reject "reserved_name"       "examples/types/0125-types-type-named-var-rejected.sx"            "reserved type name"
 check_reject "unknown_gen_field"   "examples/types/0171-types-undeclared-type-in-generic-struct-field.sx" "unknown field type"
 check_reject "enum_variant_assign" "examples/types/0185-types-payload-enum-member-assign-rejected.sx" "cannot assign directly to enum variant payload"
@@ -402,6 +428,12 @@ check_reject "ambig_member"        "examples/modules/2787-modules-scope-member-a
 check_reject "caller_i64_no_import" "$NEG/caller_i64_no_import.sx"                                   "type mismatch"
 check_reject "c_int_shadow_ambig"  "$NEG/c_int_shadow/main.sx"                                       "ambiguous"
 check_reject "dir_file_ambiguous"  "examples/diagnostics/1158-diagnostics-import-dir-file-ambiguous.sx" "ambiguous import"
+check_reject "empty_impl_missing"  "examples/protocols/0885-protocols-nominal-empty-impl-no-cross-adoption.sx" "provides method 'value'"
+check_reject "no_impl_erasure"     "examples/diagnostics/1197-diagnostics-protocol-erasure-no-impl.sx" "provides method 'speak'"
+check_reject "empty_generic_impl"  "examples/protocols/erasure-of-incomplete-generic-impl-names-missing-method.sx" "provides method 'name'"
+check_reject "callable_sig_mismatch" "examples/errors/callable-impl-call-signature-mismatch.sx" "'call' is '(string) -> i64', and the impl head is '(i64) -> i64'"
+check_reject "box_labeled_mismatch" "$NEG/box_labeled_mismatch.sx" "return type: required 'string', impl 'i64'"
+check_reject "plain_tail_void"     "$NEG/plain_tail_void.sx" "mismatched return type"
 
 EXTRA_DIR="$WORK/extra"
 mkdir -p "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle"
@@ -838,6 +870,8 @@ cases = [
     "examples/protocols/2922-protocols-interface-call-passes-a-small-aggregate.sx",
     "examples/protocols/2128-protocols-void-param-pointer-sources.sx",
     "examples/protocols/0824-protocols-same-name-method-wrapped-own-wins.sx",
+    "examples/protocols/interface-erasure-reads-module-alias-past-local-shadow.sx",
+    "examples/protocols/inferred-impl-return-reads-param-field-and-local.sx",
     "examples/generics/2837-generics-optional-parameter-binds-payload.sx",
     "examples/generics/declarations-nested-in-a-generic-read-its-parameter.sx",
     "examples/generics/called-function-reads-its-file-over-generic-caller-parameter.sx",
