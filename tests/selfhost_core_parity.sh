@@ -527,6 +527,25 @@ main :: () -> i32 {
 }
 EOF
 
+cat > "$NEG/pack_non_conform.sx" << 'EOF'
+@import "modules/std.sx";
+Show :: constraint {
+    show :: (self: *Self) -> i64;
+}
+Box :: struct { v: i64; }
+impl Show for Box {
+    show :: (self: *Box) -> i64 { self.v }
+}
+Naked :: struct { x: i64; }
+howmany :: (..$xs/Show) -> i64 { xs.len }
+main :: () -> i32 {
+    a := Box{ v = 1 };
+    n := Naked{ x = 2 };
+    print("{}\n", howmany(a, n));
+    0
+}
+EOF
+
 check_reject "reserved_name"       "examples/types/0125-types-type-named-var-rejected.sx"            "reserved type name"
 check_reject "unknown_gen_field"   "examples/types/0171-types-undeclared-type-in-generic-struct-field.sx" "unknown field type"
 check_reject "enum_variant_assign" "examples/types/0185-types-payload-enum-member-assign-rejected.sx" "cannot assign directly to enum variant payload"
@@ -567,6 +586,9 @@ check_reject "const_write_rejected"  "examples/diagnostics/1162-diagnostics-cons
 check_reject "named_return_must_set" "examples/types/0206-types-named-return-must-set.sx" "may be unset"
 check_reject "named_return_cond_unset" "examples/types/0208-types-named-return-conditional-unset.sx" "may be unset"
 check_reject "named_return_param_collision" "examples/types/0211-types-named-return-param-collision.sx" "collides with a parameter"
+check_reject "raw_make_any_non_ptr" "examples/diagnostics/1246-diagnostics-raw-make-any-data-pointer.sx" "@rawMakeAny expects a pointer"
+check_reject "variant_no_payload" "examples/diagnostics/variant-refuses-a-payload-that-does-not-fit-its-variant.sx" "carries no payload"
+check_reject "pack_non_conform" "$NEG/pack_non_conform.sx" "does not conform to"
 
 EXTRA_DIR="$WORK/extra"
 mkdir -p "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle"
@@ -584,6 +606,34 @@ main :: () -> i32 {
     sum : i64 = 0;
     for x in xs.items { sum += x; }
     print("{} {} {}\n", xs.len, sum, xs.items[xs.len - 1]);
+    0
+}
+EOF
+cat > "$EXTRA_DIR/error_payload_view.sx" << 'EOF'
+@import "modules/std.sx";
+PayErr :: error { Bare; Code: i64; Msg: string; }
+fail :: (k: i64) -> (i64, !PayErr) {
+    if k == 0 { raise .Bare; }
+    if k == 1 { raise .Code{42}; }
+    if k == 2 { raise .Msg{"oops"}; }
+    return k;
+}
+main :: () -> i32 {
+    _ = fail(0) catch |e| {
+        p := @errorPayload(e);
+        print("bare={} {}\n", @typeName(p), e);
+        0
+    };
+    _ = fail(1) catch |e| {
+        p := @errorPayload(e);
+        print("code={} {} {}\n", @typeName(p), (p as? i64)?!, e);
+        0
+    };
+    _ = fail(2) catch |e| {
+        p := @errorPayload(e);
+        print("msg={} {} {}\n", @typeName(p), (p as? string)?!, e);
+        0
+    };
     0
 }
 EOF
@@ -794,7 +844,7 @@ set +e
 remap_err_union_out="$(SX_STDLIB_PATH="$REMAP_DIR/std" "$WORK/sx-boot" build "$REMAP_DIR/empty_err_union.sx" -o "$REMAP_DIR/empty_err_union_out" 2>"$REMAP_DIR/empty_err_union.err")"
 remap_err_union_rc=$?
 set -e
-if [ "$remap_err_union_rc" -ne 0 ] || [ "$remap_err_union_out" != "empty=E1 | E2 full=A1 | A2" ]; then
+if [ "$remap_err_union_rc" -ne 0 ] || [ "$remap_err_union_out" != "empty=error {} full=A1 | A2" ]; then
     echo "FAIL [build_opt_remap_empty_err_union]: rc=$remap_err_union_rc out='$remap_err_union_out' err='$(cat "$REMAP_DIR/empty_err_union.err")'" >&2
     exit 1
 fi
@@ -986,14 +1036,15 @@ sx_build "$REMAP_DIR/remap_unit.sx" "$REMAP_DIR/remap_unit"
 echo "selfhost_core_parity: build option remap checks OK"
 
 python3 - "$SX_BIN" "$WORK/sx-boot" "$ARCH" "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle" "$VM" "$REJECT_COUNT" \
-    "$EXTRA_DIR/alias_target_dedup.sx" "$EXTRA_DIR/lambda_caller_site.sx" \
+    "$EXTRA_DIR/alias_target_dedup.sx" "$EXTRA_DIR/error_payload_view.sx" "$EXTRA_DIR/lambda_caller_site.sx" \
     "$EXTRA_DIR/iface_fn_call/iface_fn_call_domain.sx" "$EXTRA_DIR/ptr_alias/ptr_alias_dedup.sx" <<'PY'
 import base64, io, json, os, platform, subprocess, sys, tarfile
 
-sx_bin, sx_boot, arch, elf_dir, oracle_dir, vm, reject_count, alias_dedup_src, lambda_site_src, iface_fn_src, ptr_alias_src = sys.argv[1:12]
+sx_bin, sx_boot, arch, elf_dir, oracle_dir, vm, reject_count, alias_dedup_src, error_payload_src, lambda_site_src, iface_fn_src, ptr_alias_src = sys.argv[1:13]
 sfx = "." + arch
 cases = [
     alias_dedup_src,
+    error_payload_src,
     lambda_site_src,
     iface_fn_src,
     ptr_alias_src,
@@ -1024,12 +1075,31 @@ cases = [
     "examples/types/0207-types-named-return-defaults.sx",
     "examples/types/0210-types-multi-return-name-order.sx",
     "examples/types/0218-types-multi-return-generic-named.sx",
+    "examples/types/0860-types-any-field-view-aliasing.sx",
+    "examples/types/0861-types-any-receiver-field-views.sx",
+    "examples/types/0862-types-any-element-stride-views.sx",
+    "examples/types/0863-types-any-raw-store-roundtrip.sx",
+    "examples/types/0864-types-any-print-walker.sx",
+    "examples/types/0870-types-len-of-a-type.sx",
+    "examples/types/0871-types-runtime-variant-reflection.sx",
+    "examples/types/2242-types-boxed-value-views.sx",
+    "examples/types/2248-types-boxed-optional-inner.sx",
+    "examples/types/2301-types-enum-tag.sx",
+    "examples/types/2392-types-any-semantic-integer-read.sx",
+    "examples/types/2393-types-any-typed-storage.sx",
     "examples/types/2864-types-untyped-shift-takes-context-type.sx",
     "examples/types/a-field-the-literal-supplies-needs-no-default.sx",
+    "examples/types/a-part-index-of-a-narrower-integer-type-selects-that-part.sx",
+    "examples/types/any-element-boxes-a-concrete-receiver.sx",
     "examples/types/named-return-slots-synthesize-after-control-tail.sx",
     "examples/types/negated-zero-float-keeps-its-sign-bit.sx",
     "examples/types/open-ended-slice-of-terminated-array-keeps-its-sentinel.sx",
     "examples/types/unterminated-array-decays-to-many-pointer-at-call.sx",
+    "examples/protocols/0408-protocols-optional-protocol.sx",
+    "examples/protocols/0880-protocols-optional-view-dispatch.sx",
+    "examples/protocols/0883-protocols-view-dispatch-arg-targets.sx",
+    "examples/protocols/0898-protocols-qualified-alias-abi.sx",
+    "examples/protocols/1635-protocols-erasure-lvalue-single-eval.sx",
     "examples/protocols/2922-protocols-interface-call-passes-a-small-aggregate.sx",
     "examples/protocols/2128-protocols-void-param-pointer-sources.sx",
     "examples/protocols/0824-protocols-same-name-method-wrapped-own-wins.sx",
@@ -1041,6 +1111,7 @@ cases = [
     "examples/comptime/2080-comptime-inline-body-exit-shapes.sx",
     "examples/comptime/inline-for-over-types-declares-a-body-local-function-for-each-type.sx",
     "examples/comptime/run-returns-vector-with-its-lanes.sx",
+    "examples/comptime/variant-builds-the-enum-value-a-reflected-index-names.sx",
     "examples/closures/0302-closures-closures.sx",
     "examples/closures/0306-closures-closure-env-routes-through-context-allocator.sx",
     "examples/closures/0309-closures-literal-as-bare-fn-param.sx",
@@ -1049,8 +1120,10 @@ cases = [
     "examples/closures/callable-bound-lambda-hands-back-its-tail.sx",
     "examples/closures/a-pure-failable-lambda-returns-its-match-tail-error.sx",
     "examples/optionals/2259-optionals-terminated-slice-field-layout.sx",
+    "examples/optionals/2697-optionals-an-optional-slice-is-the-size-of-the-slice.sx",
     "examples/optionals/optional-to-optional-conversion-copies-payload.sx",
     "examples/optionals/an-optional-destination-types-the-operands-of-an-operator-as-its-payload.sx",
+    "examples/packs/0528-packs-protocol-pack-methods.sx",
     "examples/packs/a-slice-variadic-converts-each-argument-to-its-element.sx",
     "examples/errors/1029-errors-failable-default-chain-propagate.sx",
     "examples/errors/1026-errors-failable-main.sx",
