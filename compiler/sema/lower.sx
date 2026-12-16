@@ -54,11 +54,11 @@ sema_lower :: scope {
         si : i64 = 0;
         while si < spec.scopeNames.len {
             sname := spec.scopeNames[si];
-            idx := ctx.syms.scopes.items[targetScope as i64].byName.get(sname) ?? {
+            idx := ctx.syms.scopes.items[ctx.syms.envOf(targetScope) as i64].byName.get(sname) ?? {
                 ctx.setErrAt(0, spec.testNodeId, concat("unknown test scope: ", sname));
                 return;
             };
-            ent := ctx.syms.scopes.items[targetScope as i64].entries.items[idx as i64];
+            ent := ctx.syms.scopes.items[ctx.syms.envOf(targetScope) as i64].entries.items[idx as i64];
             if ent.kind != .scope_d {
                 ctx.setErrAt(0, spec.testNodeId, concat("test target is not a scope: ", sname));
                 return;
@@ -494,10 +494,10 @@ sema_lower :: scope {
                 sd := tree.scopeDecls.items[idx as i64];
                 nextScope : ?u32 = null;
                 if cs := curScope {
-                    scRec : *symbols.ScopeRec = *ctx.syms.scopes.items[cs as i64];
+                    scRec : *symbols.ScopeRec = *ctx.syms.scopes.items[ctx.syms.envOf(cs) as i64];
                     if exIdx := scRec.byName.get(sd.name) {
                         ex := scRec.entries.items[exIdx as i64];
-                        if ex.kind == .scope_d { nextScope = ex.targetScopeId; }
+                        if ex.kind == .scope_d { nextScope = ctx.syms.envOf(ex.targetScopeId); }
                     }
                 }
                 childSub := sub;
@@ -505,7 +505,7 @@ sema_lower :: scope {
                     if scopeDeclsDeclareName(tree, sd.decls, childSub.typeVar) {
                         childSub.typeShadowed = true;
                     } else if ns := nextScope {
-                        if ctx.syms.scopes.items[ns as i64].byName.get(childSub.typeVar) != null {
+                        if ctx.syms.scopes.items[ctx.syms.envOf(ns) as i64].byName.get(childSub.typeVar) != null {
                             childSub.typeShadowed = true;
                         }
                     }
@@ -515,7 +515,7 @@ sema_lower :: scope {
                         if scopeDeclsDeclareName(tree, sd.decls, iv) {
                             childSub.idxShadowed = true;
                         } else if ns := nextScope {
-                            if ctx.syms.scopes.items[ns as i64].byName.get(iv) != null {
+                            if ctx.syms.scopes.items[ctx.syms.envOf(ns) as i64].byName.get(iv) != null {
                                 childSub.idxShadowed = true;
                             }
                         }
@@ -1031,6 +1031,295 @@ sema_lower :: scope {
         }
     }
 
+    private subtreeHasImport :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
+        match tree.nodes.items[nid as i64].data {
+            case .import_decl: |_| return true;
+            case .spread_decl: |_| return true;
+            case .block: |idx| {
+                r := tree.blocks.items[idx as i64].stmts;
+                i : u32 = 0;
+                while i < r.len {
+                    if subtreeHasImport(tree, tree.nodeIds.items[(r.start + i) as i64]) { return true; }
+                    i += 1;
+                }
+            }
+            case .if_expr: |idx| {
+                ie := tree.ifExprs.items[idx as i64];
+                if subtreeHasImport(tree, ie.then_branch) { return true; }
+                if eb := ie.else_branch { if subtreeHasImport(tree, eb) { return true; } }
+            }
+            case .match_expr: |idx| {
+                me := tree.matchExprs.items[idx as i64];
+                i : u32 = 0;
+                while i < me.arms.len {
+                    if subtreeHasImport(tree, tree.matchArms.items[(me.arms.start + i) as i64].body) { return true; }
+                    i += 1;
+                }
+            }
+            case .for_expr: |idx| return subtreeHasImport(tree, tree.forExprs.items[idx as i64].body);
+            case .scope_decl: |idx| {
+                r := tree.scopeDecls.items[idx as i64].decls;
+                i : u32 = 0;
+                while i < r.len {
+                    if subtreeHasImport(tree, tree.nodeIds.items[(r.start + i) as i64]) { return true; }
+                    i += 1;
+                }
+            }
+            else: {}
+        }
+        return false;
+    }
+
+    private subtreeCollectOpenImpls :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, openKeys: *ir_types.StrMap, hasAny: *bool, hasUnknown: *bool) {
+        tree := ctx.treeOf(modId);
+        match tree.nodes.items[nid as i64].data {
+            case .impl_block: |ibIdx| {
+                hasAny.* = true;
+                ib := tree.implBlocks.items[ibIdx as i64];
+                if ib.head_fn_type != null {
+                    hasUnknown.* = true;
+                    return;
+                }
+                match ctx.syms.lookupInterfacePathRes(scopeId, ib.head_name) {
+                    case .found: |d| {
+                        if fd := sema_types.followDeclAlias(ctx, d) {
+                            if fd.kind == .interface_d {
+                                openKeys.put(sema_ctx.SemaCtx.declKey(fd.modId, fd.nodeId), 1);
+                                return;
+                            }
+                        }
+                        hasUnknown.* = true;
+                    }
+                    else: {
+                        hasUnknown.* = true;
+                    }
+                }
+            }
+            case .import_decl: |_| {
+                hasAny.* = true;
+                hasUnknown.* = true;
+            }
+            case .spread_decl: |_| {
+                hasAny.* = true;
+                hasUnknown.* = true;
+            }
+            case .block: |idx| {
+                r := tree.blocks.items[idx as i64].stmts;
+                i : u32 = 0;
+                while i < r.len {
+                    subtreeCollectOpenImpls(ctx, modId, scopeId, tree.nodeIds.items[(r.start + i) as i64], openKeys, hasAny, hasUnknown);
+                    i += 1;
+                }
+            }
+            case .if_expr: |idx| {
+                ie := tree.ifExprs.items[idx as i64];
+                subtreeCollectOpenImpls(ctx, modId, scopeId, ie.then_branch, openKeys, hasAny, hasUnknown);
+                if eb := ie.else_branch {
+                    subtreeCollectOpenImpls(ctx, modId, scopeId, eb, openKeys, hasAny, hasUnknown);
+                }
+            }
+            case .match_expr: |idx| {
+                me := tree.matchExprs.items[idx as i64];
+                i : u32 = 0;
+                while i < me.arms.len {
+                    subtreeCollectOpenImpls(ctx, modId, scopeId, tree.matchArms.items[(me.arms.start + i) as i64].body, openKeys, hasAny, hasUnknown);
+                    i += 1;
+                }
+            }
+            case .for_expr: |idx| {
+                subtreeCollectOpenImpls(ctx, modId, scopeId, tree.forExprs.items[idx as i64].body, openKeys, hasAny, hasUnknown);
+            }
+            case .scope_decl: |idx| {
+                r := tree.scopeDecls.items[idx as i64].decls;
+                i : u32 = 0;
+                while i < r.len {
+                    subtreeCollectOpenImpls(ctx, modId, scopeId, tree.nodeIds.items[(r.start + i) as i64], openKeys, hasAny, hasUnknown);
+                    i += 1;
+                }
+            }
+            else: {}
+        }
+    }
+
+    private subtreeCollectDeclNames :: (tree: *ast.Ast, nid: ast.NodeId, names: *ir_types.StrMap) {
+        match tree.nodes.items[nid as i64].data {
+            case .const_decl: |idx| { names.put(tree.constDecls.items[idx as i64].name, 1); }
+            case .var_decl: |idx| { names.put(tree.varDecls.items[idx as i64].name, 1); }
+            case .fn_decl: |idx| { names.put(tree.fnDecls.items[idx as i64].name, 1); }
+            case .struct_decl: |idx| { names.put(tree.structDecls.items[idx as i64].name, 1); }
+            case .enum_decl: |idx| { names.put(tree.enumDecls.items[idx as i64].name, 1); }
+            case .union_decl: |idx| { names.put(tree.unionDecls.items[idx as i64].name, 1); }
+            case .error_set_decl: |idx| { names.put(tree.errorSetDecls.items[idx as i64].name, 1); }
+            case .interface_decl: |idx| { names.put(tree.interfaceDecls.items[idx as i64].name, 1); }
+            case .scope_decl: |idx| {
+                sd := tree.scopeDecls.items[idx as i64];
+                names.put(sd.name, 1);
+                i : u32 = 0;
+                while i < sd.decls.len {
+                    subtreeCollectDeclNames(tree, tree.nodeIds.items[(sd.decls.start + i) as i64], names);
+                    i += 1;
+                }
+            }
+            case .block: |idx| {
+                r := tree.blocks.items[idx as i64].stmts;
+                i : u32 = 0;
+                while i < r.len {
+                    subtreeCollectDeclNames(tree, tree.nodeIds.items[(r.start + i) as i64], names);
+                    i += 1;
+                }
+            }
+            case .if_expr: |idx| {
+                ie := tree.ifExprs.items[idx as i64];
+                subtreeCollectDeclNames(tree, ie.then_branch, names);
+                if eb := ie.else_branch { subtreeCollectDeclNames(tree, eb, names); }
+            }
+            case .match_expr: |idx| {
+                me := tree.matchExprs.items[idx as i64];
+                i : u32 = 0;
+                while i < me.arms.len {
+                    subtreeCollectDeclNames(tree, tree.matchArms.items[(me.arms.start + i) as i64].body, names);
+                    i += 1;
+                }
+            }
+            case .for_expr: |idx| { subtreeCollectDeclNames(tree, tree.forExprs.items[idx as i64].body, names); }
+            else: {}
+        }
+    }
+
+    private exprRefsPendingName :: (tree: *ast.Ast, nid: ast.NodeId, names: *ir_types.StrMap) -> bool {
+        match tree.nodes.items[nid as i64].data {
+            case .identifier: |idx| return names.get(tree.identifiers.items[idx as i64].name) != null;
+            case .type_expr: |idx| return names.get(tree.typeExprs.items[idx as i64].name) != null;
+            case .field_access: |idx| {
+                fa := tree.fieldAccesses.items[idx as i64];
+                return names.get(fa.field) != null or exprRefsPendingName(tree, fa.object, names);
+            }
+            case .unary_op: |idx| return exprRefsPendingName(tree, tree.unaryOps.items[idx as i64].operand, names);
+            case .binary_op: |idx| {
+                bo := tree.binaryOps.items[idx as i64];
+                return exprRefsPendingName(tree, bo.lhs, names) or exprRefsPendingName(tree, bo.rhs, names);
+            }
+            case .call: |idx| {
+                ca := tree.calls.items[idx as i64];
+                if exprRefsPendingName(tree, ca.callee, names) { return true; }
+                i : u32 = 0;
+                while i < ca.args.len {
+                    if exprRefsPendingName(tree, tree.nodeIds.items[(ca.args.start + i) as i64], names) { return true; }
+                    i += 1;
+                }
+            }
+            case .comptime_expr: |inner| return exprRefsPendingName(tree, inner, names);
+            else: {}
+        }
+        return false;
+    }
+
+    private extractIsHeadPath :: (tree: *ast.Ast, rhs: ast.NodeId) -> ?string {
+        match tree.nodes.items[rhs as i64].data {
+            case .identifier: |idx| return tree.identifiers.items[idx as i64].name;
+            case .type_expr: |idx| return tree.typeExprs.items[idx as i64].name;
+            case .parameterized_type_expr: |idx| return tree.paramTypeExprs.items[idx as i64].name;
+            case .call: |idx| return extractIsHeadPath(tree, tree.calls.items[idx as i64].callee);
+            case .field_access: |_| return sema_types.extractDotPath(tree, rhs);
+            else: return null;
+        }
+    }
+
+    private isExprBlockedByOpenImpls :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, openKeys: *ir_types.StrMap, hasUnknown: bool, depth: u32) -> bool {
+        if depth > 8 { return false; }
+        tree := ctx.treeOf(modId);
+        match tree.nodes.items[nid as i64].data {
+            case .binary_op: |idx| {
+                bo := tree.binaryOps.items[idx as i64];
+                if bo.op == .is_op {
+                    if hasUnknown { return true; }
+                    if headPath := extractIsHeadPath(tree, bo.rhs) {
+                        match ctx.syms.lookupInterfacePathRes(scopeId, headPath) {
+                            case .found: |d| {
+                                if fd := sema_types.followDeclAlias(ctx, d) {
+                                    if fd.kind == .interface_d {
+                                        k := sema_ctx.SemaCtx.declKey(fd.modId, fd.nodeId);
+                                        if openKeys.get(k) != null {
+                                            isConstraint := false;
+                                            pTree := ctx.treeOf(fd.modId);
+                                            match pTree.nodes.items[fd.nodeId as i64].data {
+                                                case .interface_decl: |pdIdx| {
+                                                    isConstraint = pTree.interfaceDecls.items[pdIdx as i64].kind == .constraint_kind;
+                                                }
+                                                else: {}
+                                            }
+                                            if isConstraint {
+                                                emptySub := sema_ctx.TypeSubst{};
+                                                saved := ctx.errMsg;
+                                                ctx.errMsg = null;
+                                                cv := sema_ct.evalConst(ctx, modId, scopeId, nid, *emptySub);
+                                                ctx.errMsg = saved;
+                                                match cv {
+                                                    case .bool_v: |b| {
+                                                        if b { return false; }
+                                                    }
+                                                    else: {}
+                                                }
+                                            }
+                                            return true;
+                                        }
+                                    }
+                                }
+                            }
+                            else: {}
+                        }
+                    }
+                    return false;
+                }
+                return isExprBlockedByOpenImpls(ctx, modId, scopeId, bo.lhs, openKeys, hasUnknown, depth + 1) or
+                    isExprBlockedByOpenImpls(ctx, modId, scopeId, bo.rhs, openKeys, hasUnknown, depth + 1);
+            }
+            case .unary_op: |idx| return isExprBlockedByOpenImpls(ctx, modId, scopeId, tree.unaryOps.items[idx as i64].operand, openKeys, hasUnknown, depth + 1);
+            case .comptime_expr: |inner| return isExprBlockedByOpenImpls(ctx, modId, scopeId, inner, openKeys, hasUnknown, depth + 1);
+            case .identifier: |idx| {
+                nm := tree.identifiers.items[idx as i64].name;
+                if d := ctx.syms.lookup(scopeId, nm) {
+                    if d.kind == .const_d {
+                        dt := ctx.treeOf(d.modId);
+                        match dt.nodes.items[d.nodeId as i64].data {
+                            case .const_decl: |ci| return isExprBlockedByOpenImpls(ctx, d.modId, d.scopeId, dt.constDecls.items[ci as i64].value, openKeys, hasUnknown, depth + 1);
+                            else: {}
+                        }
+                    }
+                }
+            }
+            case .field_access: |_| {
+                if path := sema_types.extractDotPath(tree, nid) {
+                    if d := sema_types.resolveDeclName(ctx, scopeId, path, false) {
+                        if d.kind == .const_d {
+                            dt := ctx.treeOf(d.modId);
+                            match dt.nodes.items[d.nodeId as i64].data {
+                                case .const_decl: |ci| return isExprBlockedByOpenImpls(ctx, d.modId, d.scopeId, dt.constDecls.items[ci as i64].value, openKeys, hasUnknown, depth + 1);
+                                else: {}
+                            }
+                        }
+                    }
+                }
+            }
+            else: {}
+        }
+        return false;
+    }
+
+    private peIsBlockedByOpenImpls :: (ctx: *sema_ctx.SemaCtx, pe: symbols.PendingExpansion, openKeys: *ir_types.StrMap, hasUnknown: bool) -> bool {
+        tree := ctx.treeOf(pe.modId);
+        match tree.nodes.items[pe.nodeId as i64].data {
+            case .if_expr: |idx| return isExprBlockedByOpenImpls(ctx, pe.modId, pe.scopeId, tree.ifExprs.items[idx as i64].condition, openKeys, hasUnknown, 0);
+            case .match_expr: |idx| return isExprBlockedByOpenImpls(ctx, pe.modId, pe.scopeId, tree.matchExprs.items[idx as i64].subject, openKeys, hasUnknown, 0);
+            case .for_expr: |idx| {
+                fe := tree.forExprs.items[idx as i64];
+                if fe.iterables.len == 0 { return false; }
+                return isExprBlockedByOpenImpls(ctx, pe.modId, pe.scopeId, tree.forIterables.items[fe.iterables.start as i64].expr, openKeys, hasUnknown, 0);
+            }
+            else: return false;
+        }
+    }
+
     private subtreeHasImpl :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
         match tree.nodes.items[nid as i64].data {
             case .impl_block: |_| return true;
@@ -1461,7 +1750,7 @@ sema_lower :: scope {
         }
     }
 
-    private runExpansionTier :: (ctx: *sema_ctx.SemaCtx, tier: u32, hasPendingCtxExt: bool, hasPendingImpl: bool, savedErr: *?string) -> bool {
+    private runExpansionTier :: (ctx: *sema_ctx.SemaCtx, tier: u32, hasPendingCtxExt: bool, hasPendingImpl: bool, openImplKeys: *ir_types.StrMap, hasUnknownImpl: bool, savedErr: *?string, ctxDirty: *bool) -> bool {
         madeProgress := false;
         cur := ctx.syms.pendingExpansions;
         ctx.syms.pendingExpansions = List(symbols.PendingExpansion).withCapacity(cur.len);
@@ -1470,13 +1759,14 @@ sema_lower :: scope {
             pe := cur.items[i];
             usesIs := peConditionUses(ctx, pe, true, false);
             usesRun := peConditionUses(ctx, pe, false, true);
+            blockedOnImpl := if usesRun then hasPendingImpl else if usesIs then peIsBlockedByOpenImpls(ctx, pe, openImplKeys, hasUnknownImpl) else false;
             eligible := false;
             if tier == 0 {
                 eligible = !usesIs and !usesRun;
             } else if tier == 1 {
-                eligible = !usesIs and (!hasPendingCtxExt or !usesRun);
+                eligible = !usesIs and (!hasPendingCtxExt or !usesRun) and (!usesRun or !hasPendingImpl);
             } else if tier == 2 {
-                eligible = !hasPendingImpl and (!hasPendingCtxExt or !usesRun);
+                eligible = !blockedOnImpl and (!hasPendingCtxExt or !usesRun);
             } else {
                 eligible = true;
             }
@@ -1506,6 +1796,7 @@ sema_lower :: scope {
                     if msg := ctx.errMsg {
                         if savedErr.* == null { savedErr.* = msg; }
                         ctx.errMsg = null;
+                        ctxDirty.* = true;
                     }
                     ctx.syms.pendingExpansions.append(pe);
                 }
@@ -1516,30 +1807,39 @@ sema_lower :: scope {
         return madeProgress;
     }
 
-    private expandModuleDirectives :: (ctx: *sema_ctx.SemaCtx) {
-        ctx.inModuleExpansion = true;
-        defer { ctx.inModuleExpansion = false; }
-        while ctx.syms.pendingExpansions.len > 0 or ctx.syms.pendingSpreads.len > 0 {
-            if ctx.syms.resolvePendingStep() {
-                if msg := ctx.syms.errMsg {
-                    ctx.errMsg = msg;
-                    return;
+    private expandModuleDirectives :: (g: *imports.ProgramGraph, syms: *symbols.SymbolTable) -> ?string {
+        expIrMod := ir_mod.IrModule.init(g.target.pointerSize);
+        expCtx := sema_ctx.SemaCtx.init(g, syms, *expIrMod);
+        expCtx.inModuleExpansion = true;
+        ctxDirty := false;
+        while syms.pendingExpansions.len > 0 or syms.pendingSpreads.len > 0 {
+            if syms.resolvePendingStep() {
+                if msg := syms.errMsg {
+                    return msg;
                 }
                 continue;
             }
-            if msg := ctx.syms.errMsg {
-                ctx.errMsg = msg;
-                return;
+            if msg := syms.errMsg {
+                return msg;
+            }
+
+            if ctxDirty {
+                expIrMod = ir_mod.IrModule.init(g.target.pointerSize);
+                expCtx = sema_ctx.SemaCtx.init(g, syms, *expIrMod);
+                expCtx.inModuleExpansion = true;
+                ctxDirty = false;
             }
 
             hasPendingCtxExt := false;
             hasPendingImpl := false;
+            hasUnknownImpl := false;
+            openImplKeys := ir_types.StrMap{};
             pi : i64 = 0;
-            while pi < ctx.syms.pendingExpansions.len {
-                pe := ctx.syms.pendingExpansions.items[pi];
-                tr := ctx.treeOf(pe.modId);
-                if subtreeHasCtxExtend(tr, pe.nodeId) { hasPendingCtxExt = true; }
-                if subtreeHasImpl(tr, pe.nodeId) { hasPendingImpl = true; }
+            while pi < syms.pendingExpansions.len {
+                pe := syms.pendingExpansions.items[pi];
+                tr := expCtx.treeOf(pe.modId);
+                if subtreeHasCtxExtend(tr, pe.nodeId) or subtreeHasImport(tr, pe.nodeId) { hasPendingCtxExt = true; }
+                subtreeCollectOpenImpls(*expCtx, pe.modId, pe.scopeId, pe.nodeId, *openImplKeys, *hasPendingImpl, *hasUnknownImpl);
                 pi += 1;
             }
 
@@ -1547,58 +1847,81 @@ sema_lower :: scope {
             tier : u32 = 0;
             progressed := false;
             while tier < 3 {
-                if runExpansionTier(ctx, tier, hasPendingCtxExt, hasPendingImpl, *savedErr) {
+                if runExpansionTier(*expCtx, tier, hasPendingCtxExt, hasPendingImpl, *openImplKeys, hasUnknownImpl, *savedErr, *ctxDirty) {
                     progressed = true;
                     break;
                 }
-                if ctx.hasErr() { return; }
+                if msg := expCtx.errMsg {
+                    openImplKeys.slots.deinit();
+                    return msg;
+                }
                 tier += 1;
             }
+            openImplKeys.slots.deinit();
             if progressed { continue; }
 
-            if ctx.syms.resolvePendingStep() {
-                if msg := ctx.syms.errMsg {
-                    ctx.errMsg = msg;
-                    return;
+            if syms.resolvePendingStep() {
+                if msg := syms.errMsg {
+                    return msg;
                 }
                 continue;
             }
-            if msg := ctx.syms.errMsg {
-                ctx.errMsg = msg;
-                return;
+            if msg := syms.errMsg {
+                return msg;
             }
 
             if msg := savedErr {
-                ctx.errMsg = msg;
-                return;
+                return msg;
             }
-            if ctx.syms.pendingSpreads.len > 0 {
-                ps := ctx.syms.pendingSpreads.items[0];
-                match ctx.syms.resolveSpreadTarget(ps) {
+            if syms.pendingSpreads.len > 0 {
+                ps := syms.pendingSpreads.items[0];
+                match syms.resolveSpreadTarget(ps) {
                     case .ambiguous: {
-                        ctx.setErrAt(ps.modId, ps.nodeId, "spread target is ambiguous");
-                        return;
+                        expCtx.setErrAt(ps.modId, ps.nodeId, "spread target is ambiguous");
+                        return expCtx.errMsg;
                     }
                     case .not_namespace: {
-                        ctx.setErrAt(ps.modId, ps.nodeId, "spread target is not a namespace");
-                        return;
+                        expCtx.setErrAt(ps.modId, ps.nodeId, "spread target is not a namespace");
+                        return expCtx.errMsg;
                     }
                     else: {
-                        ctx.setErrAt(ps.modId, ps.nodeId, "spread target is not declared");
-                        return;
+                        expCtx.setErrAt(ps.modId, ps.nodeId, "spread target is not declared");
+                        return expCtx.errMsg;
                     }
                 }
             }
-            if ctx.syms.pendingExpansions.len > 0 {
-                pe := ctx.syms.pendingExpansions.items[0];
-                if hasPendingImpl or hasPendingCtxExt {
-                    ctx.setErrAt(pe.modId, pe.nodeId, "expansion deadlock: pending module-scope expansion depends on unresolved declarations");
-                } else {
-                    ctx.setErrAt(pe.modId, pe.nodeId, "unresolved compile-time condition in module-scope inline expansion");
+            if syms.pendingExpansions.len > 0 {
+                pendingNames := ir_types.StrMap{};
+                defer pendingNames.slots.deinit();
+                pi = 0;
+                while pi < syms.pendingExpansions.len {
+                    p := syms.pendingExpansions.items[pi];
+                    subtreeCollectDeclNames(expCtx.treeOf(p.modId), p.nodeId, *pendingNames);
+                    pi += 1;
                 }
-                return;
+                pe := syms.pendingExpansions.items[0];
+                peTree := expCtx.treeOf(pe.modId);
+                isNameDeadlock := false;
+                match peTree.nodes.items[pe.nodeId as i64].data {
+                    case .if_expr: |idx| { isNameDeadlock = exprRefsPendingName(peTree, peTree.ifExprs.items[idx as i64].condition, *pendingNames); }
+                    case .match_expr: |idx| { isNameDeadlock = exprRefsPendingName(peTree, peTree.matchExprs.items[idx as i64].subject, *pendingNames); }
+                    case .for_expr: |idx| {
+                        fe := peTree.forExprs.items[idx as i64];
+                        if fe.iterables.len > 0 {
+                            isNameDeadlock = exprRefsPendingName(peTree, peTree.forIterables.items[fe.iterables.start as i64].expr, *pendingNames);
+                        }
+                    }
+                    else: {}
+                }
+                if hasPendingImpl or hasPendingCtxExt or isNameDeadlock {
+                    expCtx.setErrAt(pe.modId, pe.nodeId, "expansion deadlock: pending module-scope expansion depends on unresolved declarations");
+                } else {
+                    expCtx.setErrAt(pe.modId, pe.nodeId, "unresolved compile-time condition in module-scope inline expansion");
+                }
+                return expCtx.errMsg;
             }
         }
+        return null;
     }
 
     private lowerProgramWithTest :: (g: *imports.ProgramGraph, testSpec: ?TestTarget) -> LowerResult {
@@ -1606,17 +1929,15 @@ sema_lower :: scope {
         if msg := syms.errMsg {
             return .err(msg);
         }
-        irMod := ir_mod.IrModule.init(g.target.pointerSize);
-        ctx := sema_ctx.SemaCtx.init(g, *syms, *irMod);
-
-        expandModuleDirectives(*ctx);
-        if msg := ctx.errMsg {
+        if msg := expandModuleDirectives(g, *syms) {
             return .err(msg);
         }
         syms.finalizeContextExtends();
         if msg := syms.errMsg {
             return .err(msg);
         }
+        irMod := ir_mod.IrModule.init(g.target.pointerSize);
+        ctx := sema_ctx.SemaCtx.init(g, *syms, *irMod);
 
         if syms.hasContextStruct {
             if sema_types.ensureContextType(*ctx) == null {
@@ -1716,7 +2037,24 @@ sema_lower :: scope {
                 return .err(msg);
             }
         } else {
-            mainDecl := syms.lookup(entryScope, "main") ?? {
+            mainDeclOpt := syms.lookup(entryScope, "main");
+            if mainDeclOpt == null {
+                sci = 0;
+                while sci < syms.scopes.len {
+                    sc : *symbols.ScopeRec = *syms.scopes.items[sci];
+                    if sc.modId == 0 and sc.viewOfScope == null {
+                        if idx := sc.byName.get("main") {
+                            ent := sc.entries.items[idx as i64];
+                            if ent.kind == .fn_d {
+                                mainDeclOpt = ent;
+                                break;
+                            }
+                        }
+                    }
+                    sci += 1;
+                }
+            }
+            mainDecl := mainDeclOpt ?? {
                 return .err(concat(g.modules.items[0].path, ": error: missing 'main' function"));
             };
             resolvedMain := sema_types.followDeclAlias(*ctx, mainDecl) ?? {
