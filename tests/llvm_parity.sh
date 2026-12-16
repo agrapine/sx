@@ -361,6 +361,7 @@ done
 echo "llvm_parity [Obj-C/JNI emission vs Zig backend]: ${ffi_ok}/${ffi_ok} OK"
 
 # Negative rejection tests.
+reject_ok=0
 check_reject() {
     local label="$1" needle="$2"
     shift 2
@@ -373,6 +374,7 @@ check_reject() {
         echo "FAIL reject/$label: rc=$rc out=$out (expected non-zero containing '$needle')" >&2
         exit 1
     fi
+    reject_ok=$((reject_ok + 1))
 }
 
 : > "$work/neg_empty.sir"
@@ -402,4 +404,8 @@ check_reject "missing-output" "usage:" "$sample_sir"
 "$work/sir_poison_module" "$work/neg_poison.sir"
 check_reject "unsupported-op" "unsupported opcode: poison" "$work/neg_poison.sir" -o "$work/neg.ll"
 
-echo "llvm_parity [negative rejection]: 9/9 checks OK"
+"$SX_BIN" build tests/fixtures/sir_jni_missing_target.sx -o "$work/sir_jni_missing_target" >/dev/null
+"$work/sir_jni_missing_target" "$work/neg_jni_target.sir"
+check_reject "jni-missing-target" "jni_msg_send requires a target" "$work/neg_jni_target.sir" -o "$work/neg.ll"
+
+echo "llvm_parity [negative rejection]: ${reject_ok}/${reject_ok} checks OK"
