@@ -1,6 +1,7 @@
 // Semantic analyzer and SIR v1 lowering entry points.
 
 @import "modules/std.sx";
+@import "modules/std/slice.sx";
 @import "compiler/frontend/ast.sx";
 @import "compiler/imports.sx";
 @import "compiler/ir/module.sx";
@@ -13,6 +14,7 @@
 @import "compiler/sema/coerce.sx";
 @import "compiler/sema/interface.sx";
 @import "compiler/sema/decl.sx";
+@import "compiler/sema/comptime.sx";
 @import "compiler/sema/stmt.sx";
 @import "compiler/sema/control.sx";
 @import "compiler/sema/expr.sx";
@@ -227,6 +229,1378 @@ sema_lower :: scope {
         ctx.fnState.active = false;
     }
 
+    private CloneSubst :: struct {
+        typeVar: string;
+        typeName: string;
+        typeIsRaw: bool = false;
+        idxVar: ?string = null;
+        idxVal: u64 = 0;
+        typeShadowed: bool = false;
+        idxShadowed: bool = false;
+    }
+
+    private shadowName :: (sub: CloneSubst, nm: string) -> CloneSubst {
+        out := sub;
+        if slice.equal(nm, out.typeVar) { out.typeShadowed = true; }
+        if iv := out.idxVar {
+            if slice.equal(nm, iv) { out.idxShadowed = true; }
+        }
+        return out;
+    }
+
+    private shadowOptName :: (sub: CloneSubst, optNm: ?string) -> CloneSubst {
+        if nm := optNm { return shadowName(sub, nm); }
+        return sub;
+    }
+
+    private addClonedNode :: (tree: *ast.Ast, src: ast.Node, data: ast.NodeData) -> ast.NodeId {
+        id := tree.nodes.len as ast.NodeId;
+        tree.nodes.append(ast.Node{ span = src.span, data = data, visibility = src.visibility });
+        return id;
+    }
+
+    private cloneOptNode :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, curScope: ?u32, optN: ?ast.NodeId, sub: CloneSubst) -> ?ast.NodeId {
+        if n := optN { return cloneNodeWithSubst(ctx, tree, curScope, n, sub); }
+        return null;
+    }
+
+    private cloneNodeIdRange :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, curScope: ?u32, r: ast.SliceRange, sub: CloneSubst) -> ast.SliceRange {
+        if r.len == 0 { return ast.SliceRange{}; }
+        tmp := List(ast.NodeId).withCapacity(r.len as i64);
+        defer tmp.deinit();
+        i : u32 = 0;
+        while i < r.len {
+            orig := tree.nodeIds.items[(r.start + i) as i64];
+            tmp.append(cloneNodeWithSubst(ctx, tree, curScope, orig, sub));
+            i += 1;
+        }
+        return ast.pushRange(*tree.nodeIds, tmp.items);
+    }
+
+    private cloneOptNodeIdRange :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, curScope: ?u32, r: ast.SliceRange, sub: CloneSubst) -> ast.SliceRange {
+        if r.len == 0 { return ast.SliceRange{}; }
+        tmp := List(?ast.NodeId).withCapacity(r.len as i64);
+        defer tmp.deinit();
+        i : u32 = 0;
+        while i < r.len {
+            orig := tree.optNodeIds.items[(r.start + i) as i64];
+            tmp.append(cloneOptNode(ctx, tree, curScope, orig, sub));
+            i += 1;
+        }
+        return ast.pushRange(*tree.optNodeIds, tmp.items);
+    }
+
+    private cloneTypeParams :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, curScope: ?u32, r: ast.SliceRange, sub: CloneSubst) -> ast.SliceRange {
+        if r.len == 0 { return ast.SliceRange{}; }
+        tmp := List(ast.TypeParam).withCapacity(r.len as i64);
+        defer tmp.deinit();
+        i : u32 = 0;
+        while i < r.len {
+            tp := tree.typeParams.items[(r.start + i) as i64];
+            tp.bound_type = cloneNodeWithSubst(ctx, tree, curScope, tp.bound_type, sub);
+            tp.type_bounds = cloneNodeIdRange(ctx, tree, curScope, tp.type_bounds, sub);
+            tmp.append(tp);
+            i += 1;
+        }
+        return ast.pushRange(*tree.typeParams, tmp.items);
+    }
+
+    private shadowTypeParams :: (tree: *ast.Ast, r: ast.SliceRange, sub: CloneSubst) -> CloneSubst {
+        out := sub;
+        i : u32 = 0;
+        while i < r.len {
+            out = shadowName(out, tree.typeParams.items[(r.start + i) as i64].name);
+            i += 1;
+        }
+        return out;
+    }
+
+    private cloneParams :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, curScope: ?u32, r: ast.SliceRange, sub: CloneSubst) -> ast.SliceRange {
+        if r.len == 0 { return ast.SliceRange{}; }
+        tmp := List(ast.Param).withCapacity(r.len as i64);
+        defer tmp.deinit();
+        i : u32 = 0;
+        while i < r.len {
+            p := tree.params.items[(r.start + i) as i64];
+            p.type_expr = cloneNodeWithSubst(ctx, tree, curScope, p.type_expr, sub);
+            p.default_expr = cloneOptNode(ctx, tree, curScope, p.default_expr, sub);
+            tmp.append(p);
+            i += 1;
+        }
+        return ast.pushRange(*tree.params, tmp.items);
+    }
+
+    private shadowParams :: (tree: *ast.Ast, r: ast.SliceRange, sub: CloneSubst) -> CloneSubst {
+        out := sub;
+        i : u32 = 0;
+        while i < r.len {
+            out = shadowName(out, tree.params.items[(r.start + i) as i64].name);
+            i += 1;
+        }
+        return out;
+    }
+
+    private cloneEnvFields :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, curScope: ?u32, r: ast.SliceRange, sub: CloneSubst) -> ast.SliceRange {
+        if r.len == 0 { return ast.SliceRange{}; }
+        tmp := List(ast.EnvField).withCapacity(r.len as i64);
+        defer tmp.deinit();
+        i : u32 = 0;
+        while i < r.len {
+            ef := tree.envFields.items[(r.start + i) as i64];
+            ef.value = cloneNodeWithSubst(ctx, tree, curScope, ef.value, sub);
+            tmp.append(ef);
+            i += 1;
+        }
+        return ast.pushRange(*tree.envFields, tmp.items);
+    }
+
+    private cloneRequiredMethods :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, curScope: ?u32, r: ast.SliceRange, sub: CloneSubst) -> ast.SliceRange {
+        if r.len == 0 { return ast.SliceRange{}; }
+        tmp := List(ast.RequiredMethodDecl).withCapacity(r.len as i64);
+        defer tmp.deinit();
+        i : u32 = 0;
+        while i < r.len {
+            rm := tree.requiredMethods.items[(r.start + i) as i64];
+            rm.params = cloneNodeIdRange(ctx, tree, curScope, rm.params, sub);
+            rm.param_defaults = cloneOptNodeIdRange(ctx, tree, curScope, rm.param_defaults, sub);
+            rm.return_type = cloneOptNode(ctx, tree, curScope, rm.return_type, sub);
+            rm.default_body = cloneOptNode(ctx, tree, curScope, rm.default_body, sub);
+            tmp.append(rm);
+            i += 1;
+        }
+        return ast.pushRange(*tree.requiredMethods, tmp.items);
+    }
+
+    private cloneStorageAttrs :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, curScope: ?u32, sa: ast.StorageAttrs, sub: CloneSubst) -> ast.StorageAttrs {
+        out := sa;
+        out.alignment = cloneOptNode(ctx, tree, curScope, sa.alignment, sub);
+        return out;
+    }
+
+    private scopeDeclsDeclareName :: (tree: *ast.Ast, r: ast.SliceRange, nm: string) -> bool {
+        i : u32 = 0;
+        while i < r.len {
+            sn := tree.nodeIds.items[(r.start + i) as i64];
+            match tree.nodes.items[sn as i64].data {
+                case .fn_decl: |idx| if slice.equal(tree.fnDecls.items[idx as i64].name, nm) { return true; }
+                case .const_decl: |idx| if slice.equal(tree.constDecls.items[idx as i64].name, nm) { return true; }
+                case .var_decl: |idx| if slice.equal(tree.varDecls.items[idx as i64].name, nm) { return true; }
+                case .struct_decl: |idx| if slice.equal(tree.structDecls.items[idx as i64].name, nm) { return true; }
+                case .enum_decl: |idx| if slice.equal(tree.enumDecls.items[idx as i64].name, nm) { return true; }
+                case .union_decl: |idx| if slice.equal(tree.unionDecls.items[idx as i64].name, nm) { return true; }
+                case .error_set_decl: |idx| if slice.equal(tree.errorSetDecls.items[idx as i64].name, nm) { return true; }
+                case .interface_decl: |idx| if slice.equal(tree.interfaceDecls.items[idx as i64].name, nm) { return true; }
+                case .open_set_decl: |idx| if slice.equal(tree.openSetDecls.items[idx as i64].name, nm) { return true; }
+                case .scope_decl: |idx| if slice.equal(tree.scopeDecls.items[idx as i64].name, nm) { return true; }
+                case .library_decl: |idx| if slice.equal(tree.libraryDecls.items[idx as i64].name, nm) { return true; }
+                case .ufcs_alias: |idx| if slice.equal(tree.ufcsAliases.items[idx as i64].name, nm) { return true; }
+                case .import_decl: |idx| {
+                    if inm := tree.importDecls.items[idx as i64].name {
+                        if slice.equal(inm, nm) { return true; }
+                    }
+                }
+                else: {}
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    private cloneNodeWithSubst :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, curScope: ?u32, nid: ast.NodeId, sub: CloneSubst) -> ast.NodeId {
+        src := tree.nodes.items[nid as i64];
+        match src.data {
+            case .root: |r| {
+                nr := cloneNodeIdRange(ctx, tree, curScope, r, sub);
+                return addClonedNode(tree, src, .root(nr));
+            }
+            case .identifier: |idx| {
+                id := tree.identifiers.items[idx as i64];
+                if !sub.typeShadowed and slice.equal(id.name, sub.typeVar) {
+                    ni := tree.identifiers.len as u32;
+                    tree.identifiers.append(ast.Identifier{ name = sub.typeName, is_raw = sub.typeIsRaw });
+                    return addClonedNode(tree, src, .identifier(ni));
+                }
+                if iv := sub.idxVar {
+                    if !sub.idxShadowed and slice.equal(id.name, iv) {
+                        rb := List(u8).withCapacity(16);
+                        ir_types.appendI64(*rb, sub.idxVal as i64);
+                        li := tree.intLiterals.len as u32;
+                        tree.intLiterals.append(ast.IntLiteral{ value = sub.idxVal, raw = rb.items });
+                        return addClonedNode(tree, src, .int_literal(li));
+                    }
+                }
+                return addClonedNode(tree, src, src.data);
+            }
+            case .type_expr: |idx| {
+                te := tree.typeExprs.items[idx as i64];
+                if !sub.typeShadowed and !te.is_generic and !te.is_this and slice.equal(te.name, sub.typeVar) {
+                    te.name = sub.typeName;
+                    te.is_raw = sub.typeIsRaw;
+                }
+                te.type_bounds = cloneNodeIdRange(ctx, tree, curScope, te.type_bounds, sub);
+                ni := tree.typeExprs.len as u32;
+                tree.typeExprs.append(te);
+                return addClonedNode(tree, src, .type_expr(ni));
+            }
+            case .fn_decl: |idx| {
+                fd := tree.fnDecls.items[idx as i64];
+                fnSub := shadowTypeParams(tree, fd.type_params, sub);
+                fd.type_params = cloneTypeParams(ctx, tree, curScope, fd.type_params, fnSub);
+                fd.params = cloneParams(ctx, tree, curScope, fd.params, fnSub);
+                fd.return_type = cloneOptNode(ctx, tree, curScope, fd.return_type, fnSub);
+                fd.storage = cloneStorageAttrs(ctx, tree, curScope, fd.storage, fnSub);
+                bodySub := shadowParams(tree, fd.params, fnSub);
+                fd.body = cloneNodeWithSubst(ctx, tree, null, fd.body, bodySub);
+                ni := tree.fnDecls.len as u32;
+                tree.fnDecls.append(fd);
+                return addClonedNode(tree, src, .fn_decl(ni));
+            }
+            case .block: |idx| {
+                blk := tree.blocks.items[idx as i64];
+                tmp := List(ast.NodeId).withCapacity(blk.stmts.len as i64);
+                defer tmp.deinit();
+                bSub := sub;
+                i : u32 = 0;
+                while i < blk.stmts.len {
+                    st := tree.nodeIds.items[(blk.stmts.start + i) as i64];
+                    tmp.append(cloneNodeWithSubst(ctx, tree, curScope, st, bSub));
+                    if curScope == null {
+                        match tree.nodes.items[st as i64].data {
+                            case .const_decl: |ci| { bSub = shadowName(bSub, tree.constDecls.items[ci as i64].name); }
+                            case .var_decl: |vi| { bSub = shadowName(bSub, tree.varDecls.items[vi as i64].name); }
+                            case .fn_decl: |fi| { bSub = shadowName(bSub, tree.fnDecls.items[fi as i64].name); }
+                            case .struct_decl: |si| { bSub = shadowName(bSub, tree.structDecls.items[si as i64].name); }
+                            case .enum_decl: |ei| { bSub = shadowName(bSub, tree.enumDecls.items[ei as i64].name); }
+                            case .union_decl: |ui| { bSub = shadowName(bSub, tree.unionDecls.items[ui as i64].name); }
+                            case .destructure_decl: |di| {
+                                dd := tree.destructureDecls.items[di as i64];
+                                k : u32 = 0;
+                                while k < dd.names.len {
+                                    bSub = shadowName(bSub, tree.strings.items[(dd.names.start + k) as i64]);
+                                    k += 1;
+                                }
+                            }
+                            else: {}
+                        }
+                    }
+                    i += 1;
+                }
+                blk.stmts = ast.pushRange(*tree.nodeIds, tmp.items);
+                ni := tree.blocks.len as u32;
+                tree.blocks.append(blk);
+                return addClonedNode(tree, src, .block(ni));
+            }
+            case .scope_decl: |idx| {
+                sd := tree.scopeDecls.items[idx as i64];
+                nextScope : ?u32 = null;
+                if cs := curScope {
+                    scRec : *symbols.ScopeRec = *ctx.syms.scopes.items[cs as i64];
+                    if exIdx := scRec.byName.get(sd.name) {
+                        ex := scRec.entries.items[exIdx as i64];
+                        if ex.kind == .scope_d { nextScope = ex.targetScopeId; }
+                    }
+                }
+                childSub := sub;
+                if !childSub.typeShadowed {
+                    if scopeDeclsDeclareName(tree, sd.decls, childSub.typeVar) {
+                        childSub.typeShadowed = true;
+                    } else if ns := nextScope {
+                        if ctx.syms.scopes.items[ns as i64].byName.get(childSub.typeVar) != null {
+                            childSub.typeShadowed = true;
+                        }
+                    }
+                }
+                if iv := childSub.idxVar {
+                    if !childSub.idxShadowed {
+                        if scopeDeclsDeclareName(tree, sd.decls, iv) {
+                            childSub.idxShadowed = true;
+                        } else if ns := nextScope {
+                            if ctx.syms.scopes.items[ns as i64].byName.get(iv) != null {
+                                childSub.idxShadowed = true;
+                            }
+                        }
+                    }
+                }
+                sd.decls = cloneNodeIdRange(ctx, tree, nextScope, sd.decls, childSub);
+                ni := tree.scopeDecls.len as u32;
+                tree.scopeDecls.append(sd);
+                return addClonedNode(tree, src, .scope_decl(ni));
+            }
+            case .impl_block: |idx| {
+                ib := tree.implBlocks.items[idx as i64];
+                if !sub.typeShadowed and slice.equal(ib.target_type, sub.typeVar) {
+                    ib.target_type = sub.typeName;
+                    ib.target_is_raw = sub.typeIsRaw;
+                }
+                if !sub.typeShadowed and slice.equal(ib.head_name, sub.typeVar) {
+                    ib.head_name = sub.typeName;
+                }
+                ibSub := shadowTypeParams(tree, ib.target_type_params, sub);
+                ib.target_type_params = cloneTypeParams(ctx, tree, curScope, ib.target_type_params, ibSub);
+                ib.head_type_args = cloneNodeIdRange(ctx, tree, curScope, ib.head_type_args, ibSub);
+                ib.target_type_expr = cloneOptNode(ctx, tree, curScope, ib.target_type_expr, ibSub);
+                ib.head_fn_type = cloneOptNode(ctx, tree, curScope, ib.head_fn_type, ibSub);
+                ib.methods = cloneNodeIdRange(ctx, tree, curScope, ib.methods, ibSub);
+                ni := tree.implBlocks.len as u32;
+                tree.implBlocks.append(ib);
+                return addClonedNode(tree, src, .impl_block(ni));
+            }
+            case .struct_decl: |idx| {
+                sd := tree.structDecls.items[idx as i64];
+                sSub := shadowTypeParams(tree, sd.type_params, sub);
+                sd.type_params = cloneTypeParams(ctx, tree, curScope, sd.type_params, sSub);
+                sd.field_types = cloneOptNodeIdRange(ctx, tree, curScope, sd.field_types, sSub);
+                sd.field_defaults = cloneOptNodeIdRange(ctx, tree, curScope, sd.field_defaults, sSub);
+                sd.methods = cloneNodeIdRange(ctx, tree, curScope, sd.methods, sSub);
+                sd.constants = cloneNodeIdRange(ctx, tree, curScope, sd.constants, sSub);
+                ni := tree.structDecls.len as u32;
+                tree.structDecls.append(sd);
+                return addClonedNode(tree, src, .struct_decl(ni));
+            }
+            case .enum_decl: |idx| {
+                ed := tree.enumDecls.items[idx as i64];
+                ed.variant_types = cloneOptNodeIdRange(ctx, tree, curScope, ed.variant_types, sub);
+                ed.variant_defaults = cloneOptNodeIdRange(ctx, tree, curScope, ed.variant_defaults, sub);
+                ed.variant_values = cloneOptNodeIdRange(ctx, tree, curScope, ed.variant_values, sub);
+                ed.backing_type = cloneOptNode(ctx, tree, curScope, ed.backing_type, sub);
+                ni := tree.enumDecls.len as u32;
+                tree.enumDecls.append(ed);
+                return addClonedNode(tree, src, .enum_decl(ni));
+            }
+            case .union_decl: |idx| {
+                ud := tree.unionDecls.items[idx as i64];
+                ud.field_types = cloneNodeIdRange(ctx, tree, curScope, ud.field_types, sub);
+                ni := tree.unionDecls.len as u32;
+                tree.unionDecls.append(ud);
+                return addClonedNode(tree, src, .union_decl(ni));
+            }
+            case .error_set_decl: |idx| {
+                es := tree.errorSetDecls.items[idx as i64];
+                es.tag_types = cloneOptNodeIdRange(ctx, tree, curScope, es.tag_types, sub);
+                ni := tree.errorSetDecls.len as u32;
+                tree.errorSetDecls.append(es);
+                return addClonedNode(tree, src, .error_set_decl(ni));
+            }
+            case .interface_decl: |idx| {
+                id := tree.interfaceDecls.items[idx as i64];
+                iSub := shadowTypeParams(tree, id.type_params, sub);
+                id.type_params = cloneTypeParams(ctx, tree, curScope, id.type_params, iSub);
+                id.methods = cloneRequiredMethods(ctx, tree, curScope, id.methods, iSub);
+                ni := tree.interfaceDecls.len as u32;
+                tree.interfaceDecls.append(id);
+                return addClonedNode(tree, src, .interface_decl(ni));
+            }
+            case .open_set_decl: |idx| {
+                os := tree.openSetDecls.items[idx as i64];
+                os.methods = cloneRequiredMethods(ctx, tree, curScope, os.methods, sub);
+                os.options = cloneOptNode(ctx, tree, curScope, os.options, sub);
+                ni := tree.openSetDecls.len as u32;
+                tree.openSetDecls.append(os);
+                return addClonedNode(tree, src, .open_set_decl(ni));
+            }
+            case .const_decl: |idx| {
+                cd := tree.constDecls.items[idx as i64];
+                cd.type_annotation = cloneOptNode(ctx, tree, curScope, cd.type_annotation, sub);
+                cd.value = cloneNodeWithSubst(ctx, tree, curScope, cd.value, sub);
+                cd.storage = cloneStorageAttrs(ctx, tree, curScope, cd.storage, sub);
+                ni := tree.constDecls.len as u32;
+                tree.constDecls.append(cd);
+                return addClonedNode(tree, src, .const_decl(ni));
+            }
+            case .var_decl: |idx| {
+                vd := tree.varDecls.items[idx as i64];
+                vd.type_annotation = cloneOptNode(ctx, tree, curScope, vd.type_annotation, sub);
+                vd.value = cloneOptNode(ctx, tree, curScope, vd.value, sub);
+                vd.storage = cloneStorageAttrs(ctx, tree, curScope, vd.storage, sub);
+                ni := tree.varDecls.len as u32;
+                tree.varDecls.append(vd);
+                return addClonedNode(tree, src, .var_decl(ni));
+            }
+            case .context_extend_decl: |idx| {
+                ce := tree.contextExtends.items[idx as i64];
+                ce.type_expr = cloneNodeWithSubst(ctx, tree, curScope, ce.type_expr, sub);
+                ce.default_expr = cloneOptNode(ctx, tree, curScope, ce.default_expr, sub);
+                ni := tree.contextExtends.len as u32;
+                tree.contextExtends.append(ce);
+                return addClonedNode(tree, src, .context_extend_decl(ni));
+            }
+            case .test_decl: |idx| {
+                td := tree.testDecls.items[idx as i64];
+                td.body = cloneNodeWithSubst(ctx, tree, null, td.body, sub);
+                ni := tree.testDecls.len as u32;
+                tree.testDecls.append(td);
+                return addClonedNode(tree, src, .test_decl(ni));
+            }
+            case .binary_op: |idx| {
+                bo := tree.binaryOps.items[idx as i64];
+                bo.lhs = cloneNodeWithSubst(ctx, tree, curScope, bo.lhs, sub);
+                bo.rhs = cloneNodeWithSubst(ctx, tree, curScope, bo.rhs, sub);
+                ni := tree.binaryOps.len as u32;
+                tree.binaryOps.append(bo);
+                return addClonedNode(tree, src, .binary_op(ni));
+            }
+            case .chained_comparison: |idx| {
+                cc := tree.chainedComparisons.items[idx as i64];
+                cc.operands = cloneNodeIdRange(ctx, tree, curScope, cc.operands, sub);
+                ni := tree.chainedComparisons.len as u32;
+                tree.chainedComparisons.append(cc);
+                return addClonedNode(tree, src, .chained_comparison(ni));
+            }
+            case .unary_op: |idx| {
+                uo := tree.unaryOps.items[idx as i64];
+                uo.operand = cloneNodeWithSubst(ctx, tree, curScope, uo.operand, sub);
+                ni := tree.unaryOps.len as u32;
+                tree.unaryOps.append(uo);
+                return addClonedNode(tree, src, .unary_op(ni));
+            }
+            case .call: |idx| {
+                ca := tree.calls.items[idx as i64];
+                ca.callee = cloneNodeWithSubst(ctx, tree, curScope, ca.callee, sub);
+                ca.args = cloneNodeIdRange(ctx, tree, curScope, ca.args, sub);
+                ni := tree.calls.len as u32;
+                tree.calls.append(ca);
+                return addClonedNode(tree, src, .call(ni));
+            }
+            case .field_access: |idx| {
+                fa := tree.fieldAccesses.items[idx as i64];
+                fa.object = cloneNodeWithSubst(ctx, tree, curScope, fa.object, sub);
+                ni := tree.fieldAccesses.len as u32;
+                tree.fieldAccesses.append(fa);
+                return addClonedNode(tree, src, .field_access(ni));
+            }
+            case .if_expr: |idx| {
+                ie := tree.ifExprs.items[idx as i64];
+                ie.condition = cloneNodeWithSubst(ctx, tree, curScope, ie.condition, sub);
+                thenSub := shadowOptName(sub, ie.binding_name);
+                ie.then_branch = cloneNodeWithSubst(ctx, tree, curScope, ie.then_branch, thenSub);
+                ie.else_branch = cloneOptNode(ctx, tree, curScope, ie.else_branch, sub);
+                ni := tree.ifExprs.len as u32;
+                tree.ifExprs.append(ie);
+                return addClonedNode(tree, src, .if_expr(ni));
+            }
+            case .match_expr: |idx| {
+                me := tree.matchExprs.items[idx as i64];
+                me.subject = cloneNodeWithSubst(ctx, tree, curScope, me.subject, sub);
+                tmp := List(ast.MatchArm).withCapacity(me.arms.len as i64);
+                defer tmp.deinit();
+                ai : u32 = 0;
+                while ai < me.arms.len {
+                    arm := tree.matchArms.items[(me.arms.start + ai) as i64];
+                    arm.pattern = cloneOptNode(ctx, tree, curScope, arm.pattern, sub);
+                    armSub := shadowOptName(sub, arm.capture);
+                    arm.body = cloneNodeWithSubst(ctx, tree, curScope, arm.body, armSub);
+                    tmp.append(arm);
+                    ai += 1;
+                }
+                me.arms = ast.pushRange(*tree.matchArms, tmp.items);
+                ni := tree.matchExprs.len as u32;
+                tree.matchExprs.append(me);
+                return addClonedNode(tree, src, .match_expr(ni));
+            }
+            case .assignment: |idx| {
+                asg := tree.assignments.items[idx as i64];
+                asg.target = cloneNodeWithSubst(ctx, tree, curScope, asg.target, sub);
+                asg.value = cloneNodeWithSubst(ctx, tree, curScope, asg.value, sub);
+                ni := tree.assignments.len as u32;
+                tree.assignments.append(asg);
+                return addClonedNode(tree, src, .assignment(ni));
+            }
+            case .multi_assign: |idx| {
+                ma := tree.multiAssigns.items[idx as i64];
+                ma.targets = cloneNodeIdRange(ctx, tree, curScope, ma.targets, sub);
+                ma.values = cloneNodeIdRange(ctx, tree, curScope, ma.values, sub);
+                ni := tree.multiAssigns.len as u32;
+                tree.multiAssigns.append(ma);
+                return addClonedNode(tree, src, .multi_assign(ni));
+            }
+            case .destructure_decl: |idx| {
+                dd := tree.destructureDecls.items[idx as i64];
+                dd.value = cloneNodeWithSubst(ctx, tree, curScope, dd.value, sub);
+                ni := tree.destructureDecls.len as u32;
+                tree.destructureDecls.append(dd);
+                return addClonedNode(tree, src, .destructure_decl(ni));
+            }
+            case .struct_literal: |idx| {
+                sl := tree.structLiterals.items[idx as i64];
+                if sn := sl.struct_name {
+                    if !sub.typeShadowed and slice.equal(sn, sub.typeVar) {
+                        sl.struct_name = sub.typeName;
+                        sl.struct_name_is_raw = sub.typeIsRaw;
+                    }
+                }
+                sl.type_expr = cloneOptNode(ctx, tree, curScope, sl.type_expr, sub);
+                tmp := List(ast.StructFieldInit).withCapacity(sl.field_inits.len as i64);
+                defer tmp.deinit();
+                fi : u32 = 0;
+                while fi < sl.field_inits.len {
+                    f := tree.fieldInits.items[(sl.field_inits.start + fi) as i64];
+                    f.value = cloneNodeWithSubst(ctx, tree, curScope, f.value, sub);
+                    tmp.append(f);
+                    fi += 1;
+                }
+                sl.field_inits = ast.pushRange(*tree.fieldInits, tmp.items);
+                ibSub := shadowOptName(sub, sl.init_block_self);
+                sl.init_block = cloneOptNode(ctx, tree, null, sl.init_block, ibSub);
+                ni := tree.structLiterals.len as u32;
+                tree.structLiterals.append(sl);
+                return addClonedNode(tree, src, .struct_literal(ni));
+            }
+            case .lambda: |idx| {
+                lam := tree.lambdas.items[idx as i64];
+                lSub := shadowTypeParams(tree, lam.type_params, sub);
+                lam.type_params = cloneTypeParams(ctx, tree, curScope, lam.type_params, lSub);
+                lam.params = cloneParams(ctx, tree, curScope, lam.params, lSub);
+                lam.env = cloneEnvFields(ctx, tree, curScope, lam.env, lSub);
+                lam.return_type = cloneOptNode(ctx, tree, curScope, lam.return_type, lSub);
+                bodySub := shadowParams(tree, lam.params, lSub);
+                lam.body = cloneNodeWithSubst(ctx, tree, null, lam.body, bodySub);
+                ni := tree.lambdas.len as u32;
+                tree.lambdas.append(lam);
+                return addClonedNode(tree, src, .lambda(ni));
+            }
+            case .defer_stmt: |inner| return addClonedNode(tree, src, .defer_stmt(cloneNodeWithSubst(ctx, tree, curScope, inner, sub)));
+            case .push_stmt: |idx| {
+                ps := tree.pushStmts.items[idx as i64];
+                ps.context_expr = cloneNodeWithSubst(ctx, tree, curScope, ps.context_expr, sub);
+                ps.body = cloneNodeWithSubst(ctx, tree, null, ps.body, sub);
+                ni := tree.pushStmts.len as u32;
+                tree.pushStmts.append(ps);
+                return addClonedNode(tree, src, .push_stmt(ni));
+            }
+            case .comptime_expr: |inner| return addClonedNode(tree, src, .comptime_expr(cloneNodeWithSubst(ctx, tree, curScope, inner, sub)));
+            case .insert_expr: |inner| return addClonedNode(tree, src, .insert_expr(cloneNodeWithSubst(ctx, tree, curScope, inner, sub)));
+            case .return_expr: |optN| return addClonedNode(tree, src, .return_expr(cloneOptNode(ctx, tree, curScope, optN, sub)));
+            case .spread_decl: |inner| return addClonedNode(tree, src, .spread_decl(cloneNodeWithSubst(ctx, tree, curScope, inner, sub)));
+            case .array_type_expr: |idx| {
+                at := tree.arrayTypeExprs.items[idx as i64];
+                at.length = cloneNodeWithSubst(ctx, tree, curScope, at.length, sub);
+                at.element_type = cloneNodeWithSubst(ctx, tree, curScope, at.element_type, sub);
+                ni := tree.arrayTypeExprs.len as u32;
+                tree.arrayTypeExprs.append(at);
+                return addClonedNode(tree, src, .array_type_expr(ni));
+            }
+            case .slice_type_expr: |idx| {
+                st := tree.sliceTypeExprs.items[idx as i64];
+                st.element_type = cloneNodeWithSubst(ctx, tree, curScope, st.element_type, sub);
+                ni := tree.sliceTypeExprs.len as u32;
+                tree.sliceTypeExprs.append(st);
+                return addClonedNode(tree, src, .slice_type_expr(ni));
+            }
+            case .array_literal: |idx| {
+                al := tree.arrayLiterals.items[idx as i64];
+                al.elements = cloneNodeIdRange(ctx, tree, curScope, al.elements, sub);
+                al.type_expr = cloneOptNode(ctx, tree, curScope, al.type_expr, sub);
+                ni := tree.arrayLiterals.len as u32;
+                tree.arrayLiterals.append(al);
+                return addClonedNode(tree, src, .array_literal(ni));
+            }
+            case .parameterized_type_expr: |idx| {
+                pt := tree.paramTypeExprs.items[idx as i64];
+                if !sub.typeShadowed and slice.equal(pt.name, sub.typeVar) {
+                    pt.name = sub.typeName;
+                    pt.is_raw = sub.typeIsRaw;
+                }
+                pt.args = cloneNodeIdRange(ctx, tree, curScope, pt.args, sub);
+                ni := tree.paramTypeExprs.len as u32;
+                tree.paramTypeExprs.append(pt);
+                return addClonedNode(tree, src, .parameterized_type_expr(ni));
+            }
+            case .index_expr: |idx| {
+                ix := tree.indexExprs.items[idx as i64];
+                ix.object = cloneNodeWithSubst(ctx, tree, curScope, ix.object, sub);
+                ix.index = cloneNodeWithSubst(ctx, tree, curScope, ix.index, sub);
+                ni := tree.indexExprs.len as u32;
+                tree.indexExprs.append(ix);
+                return addClonedNode(tree, src, .index_expr(ni));
+            }
+            case .slice_expr: |idx| {
+                se := tree.sliceExprs.items[idx as i64];
+                se.object = cloneNodeWithSubst(ctx, tree, curScope, se.object, sub);
+                se.start = cloneOptNode(ctx, tree, curScope, se.start, sub);
+                se.end_expr = cloneOptNode(ctx, tree, curScope, se.end_expr, sub);
+                ni := tree.sliceExprs.len as u32;
+                tree.sliceExprs.append(se);
+                return addClonedNode(tree, src, .slice_expr(ni));
+            }
+            case .pointer_type_expr: |inner| return addClonedNode(tree, src, .pointer_type_expr(cloneNodeWithSubst(ctx, tree, curScope, inner, sub)));
+            case .many_pointer_type_expr: |idx| {
+                mp := tree.manyPointerTypeExprs.items[idx as i64];
+                mp.element_type = cloneNodeWithSubst(ctx, tree, curScope, mp.element_type, sub);
+                ni := tree.manyPointerTypeExprs.len as u32;
+                tree.manyPointerTypeExprs.append(mp);
+                return addClonedNode(tree, src, .many_pointer_type_expr(ni));
+            }
+            case .optional_type_expr: |inner| return addClonedNode(tree, src, .optional_type_expr(cloneNodeWithSubst(ctx, tree, curScope, inner, sub)));
+            case .error_type_expr: |idx| {
+                et := tree.errorTypeExprs.items[idx as i64];
+                if et.operands.len > 0 and !sub.typeShadowed {
+                    tmp := List(string).withCapacity(et.operands.len as i64);
+                    defer tmp.deinit();
+                    oi : u32 = 0;
+                    while oi < et.operands.len {
+                        onm := tree.strings.items[(et.operands.start + oi) as i64];
+                        if slice.equal(onm, sub.typeVar) {
+                            tmp.append(sub.typeName);
+                        } else {
+                            tmp.append(onm);
+                        }
+                        oi += 1;
+                    }
+                    et.operands = ast.pushRange(*tree.strings, tmp.items);
+                }
+                ni := tree.errorTypeExprs.len as u32;
+                tree.errorTypeExprs.append(et);
+                return addClonedNode(tree, src, .error_type_expr(ni));
+            }
+            case .raise_expr: |inner| return addClonedNode(tree, src, .raise_expr(cloneNodeWithSubst(ctx, tree, curScope, inner, sub)));
+            case .try_expr: |inner| return addClonedNode(tree, src, .try_expr(cloneNodeWithSubst(ctx, tree, curScope, inner, sub)));
+            case .catch_expr: |idx| {
+                ce := tree.catchExprs.items[idx as i64];
+                ce.operand = cloneNodeWithSubst(ctx, tree, curScope, ce.operand, sub);
+                bSub := shadowOptName(sub, ce.binding);
+                ce.body = cloneNodeWithSubst(ctx, tree, null, ce.body, bSub);
+                ni := tree.catchExprs.len as u32;
+                tree.catchExprs.append(ce);
+                return addClonedNode(tree, src, .catch_expr(ni));
+            }
+            case .force_unwrap: |inner| return addClonedNode(tree, src, .force_unwrap(cloneNodeWithSubst(ctx, tree, curScope, inner, sub)));
+            case .null_coalesce: |idx| {
+                nc := tree.nullCoalesces.items[idx as i64];
+                nc.lhs = cloneNodeWithSubst(ctx, tree, curScope, nc.lhs, sub);
+                nc.rhs = cloneNodeWithSubst(ctx, tree, curScope, nc.rhs, sub);
+                ni := tree.nullCoalesces.len as u32;
+                tree.nullCoalesces.append(nc);
+                return addClonedNode(tree, src, .null_coalesce(ni));
+            }
+            case .deref_expr: |inner| return addClonedNode(tree, src, .deref_expr(cloneNodeWithSubst(ctx, tree, curScope, inner, sub)));
+            case .cast_expr: |idx| {
+                ce := tree.castExprs.items[idx as i64];
+                ce.operand = cloneNodeWithSubst(ctx, tree, curScope, ce.operand, sub);
+                ce.type_expr = cloneNodeWithSubst(ctx, tree, curScope, ce.type_expr, sub);
+                ni := tree.castExprs.len as u32;
+                tree.castExprs.append(ce);
+                return addClonedNode(tree, src, .cast_expr(ni));
+            }
+            case .while_expr: |idx| {
+                we := tree.whileExprs.items[idx as i64];
+                we.condition = cloneNodeWithSubst(ctx, tree, curScope, we.condition, sub);
+                bSub := shadowOptName(sub, we.binding_name);
+                we.body = cloneNodeWithSubst(ctx, tree, null, we.body, bSub);
+                ni := tree.whileExprs.len as u32;
+                tree.whileExprs.append(we);
+                return addClonedNode(tree, src, .while_expr(ni));
+            }
+            case .for_expr: |idx| {
+                fe := tree.forExprs.items[idx as i64];
+                tmpI := List(ast.ForIterable).withCapacity(fe.iterables.len as i64);
+                defer tmpI.deinit();
+                ii : u32 = 0;
+                while ii < fe.iterables.len {
+                    it := tree.forIterables.items[(fe.iterables.start + ii) as i64];
+                    it.expr = cloneNodeWithSubst(ctx, tree, curScope, it.expr, sub);
+                    it.range_end = cloneOptNode(ctx, tree, curScope, it.range_end, sub);
+                    tmpI.append(it);
+                    ii += 1;
+                }
+                fe.iterables = ast.pushRange(*tree.forIterables, tmpI.items);
+                tmpC := List(ast.ForCapture).withCapacity(fe.captures.len as i64);
+                defer tmpC.deinit();
+                bSub := sub;
+                ci : u32 = 0;
+                while ci < fe.captures.len {
+                    cap := tree.forCaptures.items[(fe.captures.start + ci) as i64];
+                    cap.type_annotation = cloneOptNode(ctx, tree, curScope, cap.type_annotation, sub);
+                    bSub = shadowName(bSub, cap.name);
+                    tmpC.append(cap);
+                    ci += 1;
+                }
+                fe.captures = ast.pushRange(*tree.forCaptures, tmpC.items);
+                fe.body = cloneNodeWithSubst(ctx, tree, curScope, fe.body, bSub);
+                ni := tree.forExprs.len as u32;
+                tree.forExprs.append(fe);
+                return addClonedNode(tree, src, .for_expr(ni));
+            }
+            case .spread_expr: |inner| return addClonedNode(tree, src, .spread_expr(cloneNodeWithSubst(ctx, tree, curScope, inner, sub)));
+            case .named_arg: |idx| {
+                na := tree.namedArgs.items[idx as i64];
+                na.value = cloneNodeWithSubst(ctx, tree, curScope, na.value, sub);
+                ni := tree.namedArgs.len as u32;
+                tree.namedArgs.append(na);
+                return addClonedNode(tree, src, .named_arg(ni));
+            }
+            case .juxtaposition: |idx| {
+                jux := tree.juxtapositions.items[idx as i64];
+                jux.expr = cloneNodeWithSubst(ctx, tree, curScope, jux.expr, sub);
+                jSub := shadowTypeParams(tree, jux.type_params, sub);
+                jux.type_params = cloneTypeParams(ctx, tree, curScope, jux.type_params, jSub);
+                jux.params = cloneParams(ctx, tree, curScope, jux.params, jSub);
+                jux.env = cloneEnvFields(ctx, tree, curScope, jux.env, jSub);
+                bSub := shadowParams(tree, jux.params, jSub);
+                jux.block = cloneNodeWithSubst(ctx, tree, null, jux.block, bSub);
+                ibSub := shadowOptName(sub, jux.init_block_self);
+                jux.init_block = cloneOptNode(ctx, tree, null, jux.init_block, ibSub);
+                ni := tree.juxtapositions.len as u32;
+                tree.juxtapositions.append(jux);
+                return addClonedNode(tree, src, .juxtaposition(ni));
+            }
+            case .self_block: |idx| {
+                sb := tree.selfBlocks.items[idx as i64];
+                sb.operand = cloneNodeWithSubst(ctx, tree, curScope, sb.operand, sub);
+                bSub := shadowName(sub, sb.binder);
+                sb.block = cloneNodeWithSubst(ctx, tree, null, sb.block, bSub);
+                ni := tree.selfBlocks.len as u32;
+                tree.selfBlocks.append(sb);
+                return addClonedNode(tree, src, .self_block(ni));
+            }
+            case .function_type_expr: |idx| {
+                ft := tree.fnTypeExprs.items[idx as i64];
+                ft.param_types = cloneNodeIdRange(ctx, tree, curScope, ft.param_types, sub);
+                ft.return_type = cloneOptNode(ctx, tree, curScope, ft.return_type, sub);
+                ni := tree.fnTypeExprs.len as u32;
+                tree.fnTypeExprs.append(ft);
+                return addClonedNode(tree, src, .function_type_expr(ni));
+            }
+            case .bound_alternatives: |r| return addClonedNode(tree, src, .bound_alternatives(cloneNodeIdRange(ctx, tree, curScope, r, sub)));
+            case .closure_type_expr: |idx| {
+                ct := tree.closureTypeExprs.items[idx as i64];
+                ct.param_types = cloneNodeIdRange(ctx, tree, curScope, ct.param_types, sub);
+                ct.return_type = cloneOptNode(ctx, tree, curScope, ct.return_type, sub);
+                ni := tree.closureTypeExprs.len as u32;
+                tree.closureTypeExprs.append(ct);
+                return addClonedNode(tree, src, .closure_type_expr(ni));
+            }
+            case .tuple_type_expr: |idx| {
+                tt := tree.tupleTypeExprs.items[idx as i64];
+                tt.field_types = cloneNodeIdRange(ctx, tree, curScope, tt.field_types, sub);
+                ni := tree.tupleTypeExprs.len as u32;
+                tree.tupleTypeExprs.append(tt);
+                return addClonedNode(tree, src, .tuple_type_expr(ni));
+            }
+            case .return_type_expr: |idx| {
+                rt := tree.returnTypeExprs.items[idx as i64];
+                rt.field_types = cloneNodeIdRange(ctx, tree, curScope, rt.field_types, sub);
+                rt.field_defaults = cloneOptNodeIdRange(ctx, tree, curScope, rt.field_defaults, sub);
+                ni := tree.returnTypeExprs.len as u32;
+                tree.returnTypeExprs.append(rt);
+                return addClonedNode(tree, src, .return_type_expr(ni));
+            }
+            case .tuple_literal: |idx| {
+                tl := tree.tupleLiterals.items[idx as i64];
+                tmp := List(ast.TupleElement).withCapacity(tl.elements.len as i64);
+                defer tmp.deinit();
+                ei : u32 = 0;
+                while ei < tl.elements.len {
+                    te := tree.tupleElements.items[(tl.elements.start + ei) as i64];
+                    te.value = cloneNodeWithSubst(ctx, tree, curScope, te.value, sub);
+                    tmp.append(te);
+                    ei += 1;
+                }
+                tl.elements = ast.pushRange(*tree.tupleElements, tmp.items);
+                tl.type_expr = cloneOptNode(ctx, tree, curScope, tl.type_expr, sub);
+                ni := tree.tupleLiterals.len as u32;
+                tree.tupleLiterals.append(tl);
+                return addClonedNode(tree, src, .tuple_literal(ni));
+            }
+            case .ffi_intrinsic_call: |idx| {
+                fc := tree.ffiCalls.items[idx as i64];
+                fc.return_type = cloneNodeWithSubst(ctx, tree, curScope, fc.return_type, sub);
+                fc.args = cloneNodeIdRange(ctx, tree, curScope, fc.args, sub);
+                ni := tree.ffiCalls.len as u32;
+                tree.ffiCalls.append(fc);
+                return addClonedNode(tree, src, .ffi_intrinsic_call(ni));
+            }
+            case .asm_expr: |idx| {
+                ae := tree.asmExprs.items[idx as i64];
+                ae.template = cloneNodeWithSubst(ctx, tree, curScope, ae.template, sub);
+                tmp := List(ast.AsmOperand).withCapacity(ae.operands.len as i64);
+                defer tmp.deinit();
+                oi : u32 = 0;
+                while oi < ae.operands.len {
+                    op := tree.asmOperands.items[(ae.operands.start + oi) as i64];
+                    op.payload = cloneNodeWithSubst(ctx, tree, curScope, op.payload, sub);
+                    tmp.append(op);
+                    oi += 1;
+                }
+                ae.operands = ast.pushRange(*tree.asmOperands, tmp.items);
+                ni := tree.asmExprs.len as u32;
+                tree.asmExprs.append(ae);
+                return addClonedNode(tree, src, .asm_expr(ni));
+            }
+            case .asm_global: |inner| return addClonedNode(tree, src, .asm_global(cloneNodeWithSubst(ctx, tree, curScope, inner, sub)));
+            else: return addClonedNode(tree, src, src.data);
+        }
+    }
+
+    private subtreeHasImpl :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
+        match tree.nodes.items[nid as i64].data {
+            case .impl_block: |_| return true;
+            case .block: |idx| {
+                r := tree.blocks.items[idx as i64].stmts;
+                i : u32 = 0;
+                while i < r.len {
+                    if subtreeHasImpl(tree, tree.nodeIds.items[(r.start + i) as i64]) { return true; }
+                    i += 1;
+                }
+            }
+            case .if_expr: |idx| {
+                ie := tree.ifExprs.items[idx as i64];
+                if subtreeHasImpl(tree, ie.then_branch) { return true; }
+                if eb := ie.else_branch { if subtreeHasImpl(tree, eb) { return true; } }
+            }
+            case .match_expr: |idx| {
+                me := tree.matchExprs.items[idx as i64];
+                i : u32 = 0;
+                while i < me.arms.len {
+                    if subtreeHasImpl(tree, tree.matchArms.items[(me.arms.start + i) as i64].body) { return true; }
+                    i += 1;
+                }
+            }
+            case .for_expr: |idx| return subtreeHasImpl(tree, tree.forExprs.items[idx as i64].body);
+            case .scope_decl: |idx| {
+                r := tree.scopeDecls.items[idx as i64].decls;
+                i : u32 = 0;
+                while i < r.len {
+                    if subtreeHasImpl(tree, tree.nodeIds.items[(r.start + i) as i64]) { return true; }
+                    i += 1;
+                }
+            }
+            else: {}
+        }
+        return false;
+    }
+
+    private subtreeHasCtxExtend :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
+        match tree.nodes.items[nid as i64].data {
+            case .context_extend_decl: |_| return true;
+            case .block: |idx| {
+                r := tree.blocks.items[idx as i64].stmts;
+                i : u32 = 0;
+                while i < r.len {
+                    if subtreeHasCtxExtend(tree, tree.nodeIds.items[(r.start + i) as i64]) { return true; }
+                    i += 1;
+                }
+            }
+            case .if_expr: |idx| {
+                ie := tree.ifExprs.items[idx as i64];
+                if subtreeHasCtxExtend(tree, ie.then_branch) { return true; }
+                if eb := ie.else_branch { if subtreeHasCtxExtend(tree, eb) { return true; } }
+            }
+            case .match_expr: |idx| {
+                me := tree.matchExprs.items[idx as i64];
+                i : u32 = 0;
+                while i < me.arms.len {
+                    if subtreeHasCtxExtend(tree, tree.matchArms.items[(me.arms.start + i) as i64].body) { return true; }
+                    i += 1;
+                }
+            }
+            case .for_expr: |idx| return subtreeHasCtxExtend(tree, tree.forExprs.items[idx as i64].body);
+            case .scope_decl: |idx| {
+                r := tree.scopeDecls.items[idx as i64].decls;
+                i : u32 = 0;
+                while i < r.len {
+                    if subtreeHasCtxExtend(tree, tree.nodeIds.items[(r.start + i) as i64]) { return true; }
+                    i += 1;
+                }
+            }
+            else: {}
+        }
+        return false;
+    }
+
+    private exprUsesOp :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, checkIs: bool, checkRun: bool, depth: u32) -> bool {
+        if depth > 8 { return false; }
+        tree := ctx.treeOf(modId);
+        match tree.nodes.items[nid as i64].data {
+            case .comptime_expr: |inner| {
+                if checkRun { return true; }
+                return exprUsesOp(ctx, modId, scopeId, inner, checkIs, checkRun, depth + 1);
+            }
+            case .binary_op: |idx| {
+                bo := tree.binaryOps.items[idx as i64];
+                if checkIs and bo.op == .is_op { return true; }
+                return exprUsesOp(ctx, modId, scopeId, bo.lhs, checkIs, checkRun, depth + 1) or
+                    exprUsesOp(ctx, modId, scopeId, bo.rhs, checkIs, checkRun, depth + 1);
+            }
+            case .unary_op: |idx| return exprUsesOp(ctx, modId, scopeId, tree.unaryOps.items[idx as i64].operand, checkIs, checkRun, depth + 1);
+            case .call: |idx| {
+                ca := tree.calls.items[idx as i64];
+                if exprUsesOp(ctx, modId, scopeId, ca.callee, checkIs, checkRun, depth + 1) { return true; }
+                i : u32 = 0;
+                while i < ca.args.len {
+                    if exprUsesOp(ctx, modId, scopeId, tree.nodeIds.items[(ca.args.start + i) as i64], checkIs, checkRun, depth + 1) { return true; }
+                    i += 1;
+                }
+            }
+            case .block: |idx| {
+                r := tree.blocks.items[idx as i64].stmts;
+                i : u32 = 0;
+                while i < r.len {
+                    if exprUsesOp(ctx, modId, scopeId, tree.nodeIds.items[(r.start + i) as i64], checkIs, checkRun, depth + 1) { return true; }
+                    i += 1;
+                }
+            }
+            case .identifier: |idx| {
+                nm := tree.identifiers.items[idx as i64].name;
+                if d := ctx.syms.lookup(scopeId, nm) {
+                    if d.kind == .const_d {
+                        dt := ctx.treeOf(d.modId);
+                        match dt.nodes.items[d.nodeId as i64].data {
+                            case .const_decl: |ci| {
+                                return exprUsesOp(ctx, d.modId, d.scopeId, dt.constDecls.items[ci as i64].value, checkIs, checkRun, depth + 1);
+                            }
+                            else: {}
+                        }
+                    }
+                }
+            }
+            case .field_access: |_| {
+                if path := sema_types.extractDotPath(tree, nid) {
+                    if d := sema_types.resolveDeclName(ctx, scopeId, path, false) {
+                        if d.kind == .const_d {
+                            dt := ctx.treeOf(d.modId);
+                            match dt.nodes.items[d.nodeId as i64].data {
+                                case .const_decl: |ci| {
+                                    return exprUsesOp(ctx, d.modId, d.scopeId, dt.constDecls.items[ci as i64].value, checkIs, checkRun, depth + 1);
+                                }
+                                else: {}
+                            }
+                        }
+                    }
+                }
+            }
+            else: {}
+        }
+        return false;
+    }
+
+    private peConditionUses :: (ctx: *sema_ctx.SemaCtx, pe: symbols.PendingExpansion, checkIs: bool, checkRun: bool) -> bool {
+        tree := ctx.treeOf(pe.modId);
+        match tree.nodes.items[pe.nodeId as i64].data {
+            case .if_expr: |idx| return exprUsesOp(ctx, pe.modId, pe.scopeId, tree.ifExprs.items[idx as i64].condition, checkIs, checkRun, 0);
+            case .match_expr: |idx| return exprUsesOp(ctx, pe.modId, pe.scopeId, tree.matchExprs.items[idx as i64].subject, checkIs, checkRun, 0);
+            case .for_expr: |idx| {
+                fe := tree.forExprs.items[idx as i64];
+                if fe.iterables.len == 0 { return false; }
+                return exprUsesOp(ctx, pe.modId, pe.scopeId, tree.forIterables.items[fe.iterables.start as i64].expr, checkIs, checkRun, 0);
+            }
+            else: return false;
+        }
+    }
+
+    private IterableRes :: enum u8 {
+        ok = 0;
+        deferred = 1;
+        hard_err = 2;
+    }
+
+    private bareTypeNameOf :: (tree: *ast.Ast, nid: ast.NodeId, outIsRaw: *bool) -> ?string {
+        match tree.nodes.items[nid as i64].data {
+            case .identifier: |idx| {
+                id := tree.identifiers.items[idx as i64];
+                outIsRaw.* = id.is_raw;
+                return id.name;
+            }
+            case .type_expr: |idx| {
+                te := tree.typeExprs.items[idx as i64];
+                if te.is_generic or te.is_this or te.type_bounds.len > 0 { return null; }
+                outIsRaw.* = te.is_raw;
+                return te.name;
+            }
+            else: return null;
+        }
+    }
+
+    private resolveTypeListIterable :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNid: ast.NodeId, depth: u32, outNames: *List(string), outRaw: *List(bool)) -> IterableRes {
+        if depth > 8 {
+            ctx.setErrAt(modId, exprNid, "cyclic type-list alias in module-scope inline for");
+            return .hard_err;
+        }
+        tree := ctx.treeOf(modId);
+        match tree.nodes.items[exprNid as i64].data {
+            case .array_literal: |alIdx| {
+                al := tree.arrayLiterals.items[alIdx as i64];
+                ei : u32 = 0;
+                while ei < al.elements.len {
+                    en := tree.nodeIds.items[(al.elements.start + ei) as i64];
+                    isRaw := false;
+                    nm := bareTypeNameOf(tree, en, *isRaw) ?? {
+                        ctx.setErrAt(modId, en, "a type-list element must name a type; bind an instantiation to a type alias first");
+                        return .hard_err;
+                    };
+                    outNames.append(nm);
+                    outRaw.append(isRaw);
+                    ei += 1;
+                }
+                return .ok;
+            }
+            case .identifier: |idIdx| {
+                nm := tree.identifiers.items[idIdx as i64].name;
+                d := ctx.syms.lookup(scopeId, nm) ?? return .deferred;
+                if d.kind != .const_d {
+                    ctx.setErrAt(modId, exprNid, "a module-scope `inline for` iterates a comptime type list — this is not an array literal or a constant bound to one");
+                    return .hard_err;
+                }
+                dt := ctx.treeOf(d.modId);
+                match dt.nodes.items[d.nodeId as i64].data {
+                    case .const_decl: |ci| return resolveTypeListIterable(ctx, d.modId, d.scopeId, dt.constDecls.items[ci as i64].value, depth + 1, outNames, outRaw);
+                    else: return .hard_err;
+                }
+            }
+            case .field_access: |_| {
+                path := sema_types.extractDotPath(tree, exprNid) ?? {
+                    ctx.setErrAt(modId, exprNid, "a module-scope `inline for` iterates a comptime type list — this is not an array literal or a constant bound to one");
+                    return .hard_err;
+                };
+                d := sema_types.resolveDeclName(ctx, scopeId, path, false) ?? return .deferred;
+                if d.kind != .const_d {
+                    ctx.setErrAt(modId, exprNid, "a module-scope `inline for` iterates a comptime type list — this is not an array literal or a constant bound to one");
+                    return .hard_err;
+                }
+                dt := ctx.treeOf(d.modId);
+                match dt.nodes.items[d.nodeId as i64].data {
+                    case .const_decl: |ci| return resolveTypeListIterable(ctx, d.modId, d.scopeId, dt.constDecls.items[ci as i64].value, depth + 1, outNames, outRaw);
+                    else: return .hard_err;
+                }
+            }
+            case .comptime_expr: |inner| {
+                cv := sema_ct.evalRunExpr(ctx, modId, scopeId, inner);
+                if ctx.hasErr() { return .deferred; }
+                aidxOpt : ?u32 = null;
+                match cv {
+                    case .agg_v: |ai| { aidxOpt = ai; }
+                    case .slice_v: |ai| { aidxOpt = ai; }
+                    else: {}
+                }
+                aidx := aidxOpt ?? {
+                    ctx.setErrAt(modId, exprNid, "a module-scope `inline for` `@run` iterable must return an array or slice of types");
+                    return .hard_err;
+                };
+                ac := ctx.aggConsts.items[aidx as i64];
+                ei : i64 = 0;
+                while ei < ac.elems.len {
+                    match ac.elems.items[ei] {
+                        case .type_v: |tid| {
+                            outNames.append(ctx.irMod.types.formatTypeName(tid));
+                            outRaw.append(false);
+                        }
+                        else: {
+                            ctx.setErrAt(modId, exprNid, "a type-list element must be a Type");
+                            return .hard_err;
+                        }
+                    }
+                    ei += 1;
+                }
+                return .ok;
+            }
+            else: {
+                ctx.setErrAt(modId, exprNid, "a module-scope `inline for` iterates a comptime type list — this is not an array literal or a constant bound to one");
+                return .hard_err;
+            }
+        }
+    }
+
+    private ExpandAttempt :: enum u8 {
+        expanded = 0;
+        deferred = 1;
+        hard_err = 2;
+    }
+
+    private tryExpandPendingOne :: (ctx: *sema_ctx.SemaCtx, pe: symbols.PendingExpansion) -> ExpandAttempt {
+        tree := ctx.treeOf(pe.modId);
+        emptySub := sema_ctx.TypeSubst{};
+        match pe.kind {
+            case .if_exp: {
+                ieIdx : u32 = 0;
+                match tree.nodes.items[pe.nodeId as i64].data {
+                    case .if_expr: |idx| { ieIdx = idx; }
+                    else: return .expanded;
+                }
+                ie := tree.ifExprs.items[ieIdx as i64];
+                cv := sema_ct.evalConst(ctx, pe.modId, pe.scopeId, ie.condition, *emptySub);
+                if ctx.hasErr() { return .deferred; }
+                match cv {
+                    case .bool_v: |b| {
+                        if b {
+                            ctx.syms.collectNode(pe.modId, pe.scopeId, ie.then_branch);
+                        } else if eb := ie.else_branch {
+                            ctx.syms.collectNode(pe.modId, pe.scopeId, eb);
+                        }
+                        if msg := ctx.syms.errMsg {
+                            ctx.errMsg = msg;
+                            return .hard_err;
+                        }
+                        return .expanded;
+                    }
+                    case .none: return .deferred;
+                    else: {
+                        ctx.setErrAt(pe.modId, ie.condition, "module-scope inline if condition must evaluate to a bool");
+                        return .hard_err;
+                    }
+                }
+            }
+            case .match_exp: {
+                meIdx : u32 = 0;
+                match tree.nodes.items[pe.nodeId as i64].data {
+                    case .match_expr: |idx| { meIdx = idx; }
+                    else: return .expanded;
+                }
+                me := tree.matchExprs.items[meIdx as i64];
+                subjVal := sema_ct.evalConst(ctx, pe.modId, pe.scopeId, me.subject, *emptySub);
+                if ctx.hasErr() { return .deferred; }
+                match subjVal {
+                    case .none: return .deferred;
+                    else: {}
+                }
+                ai : u32 = 0;
+                while ai < me.arms.len {
+                    arm := tree.matchArms.items[(me.arms.start + ai) as i64];
+                    if pat := arm.pattern {
+                        patVal := sema_ct.evalConst(ctx, pe.modId, pe.scopeId, pat, *emptySub);
+                        if ctx.hasErr() { return .deferred; }
+                        match patVal {
+                            case .none: return .deferred;
+                            else: {}
+                        }
+                        if eq := sema_ct.comptimeValsEqual(ctx, subjVal, patVal) {
+                            if eq {
+                                ctx.syms.collectNode(pe.modId, pe.scopeId, arm.body);
+                                if msg := ctx.syms.errMsg {
+                                    ctx.errMsg = msg;
+                                    return .hard_err;
+                                }
+                                return .expanded;
+                            }
+                        }
+                    } else {
+                        ctx.syms.collectNode(pe.modId, pe.scopeId, arm.body);
+                        if msg := ctx.syms.errMsg {
+                            ctx.errMsg = msg;
+                            return .hard_err;
+                        }
+                        return .expanded;
+                    }
+                    ai += 1;
+                }
+                return .expanded;
+            }
+            case .for_exp: {
+                feIdx : u32 = 0;
+                match tree.nodes.items[pe.nodeId as i64].data {
+                    case .for_expr: |idx| { feIdx = idx; }
+                    else: return .expanded;
+                }
+                fe := tree.forExprs.items[feIdx as i64];
+                if fe.captures.len == 0 or tree.forCaptures.items[fe.captures.start as i64].name.len == 0 {
+                    ctx.setErrAt(pe.modId, pe.nodeId, "a module-scope `inline for` needs a cursor");
+                    return .hard_err;
+                }
+                cap0 := tree.forCaptures.items[fe.captures.start as i64];
+                if cap0.by_ref {
+                    ctx.setErrAt(pe.modId, pe.nodeId, "a type-list cursor cannot be captured by reference");
+                    return .hard_err;
+                }
+                ci : u32 = 0;
+                while ci < fe.captures.len {
+                    if ta := tree.forCaptures.items[(fe.captures.start + ci) as i64].type_annotation {
+                        ctx.setErrAt(pe.modId, ta, "a module-scope `inline for` cursor takes no type annotation");
+                        return .hard_err;
+                    }
+                    ci += 1;
+                }
+                if fe.iterables.len == 0 or tree.forIterables.items[fe.iterables.start as i64].is_range {
+                    ctx.setErrAt(pe.modId, pe.nodeId, "a module-scope `inline for` iterates a comptime type list");
+                    return .hard_err;
+                }
+                iterExpr := tree.forIterables.items[fe.iterables.start as i64].expr;
+                elemNames := List(string).withCapacity(4);
+                defer elemNames.deinit();
+                elemRaw := List(bool).withCapacity(4);
+                defer elemRaw.deinit();
+                match resolveTypeListIterable(ctx, pe.modId, pe.scopeId, iterExpr, 0, *elemNames, *elemRaw) {
+                    case .ok: {}
+                    case .deferred: return .deferred;
+                    case .hard_err: return .hard_err;
+                }
+                ei : i64 = 0;
+                while ei < elemNames.len {
+                    ej : i64 = 0;
+                    while ej < ei {
+                        if slice.equal(elemNames.items[ei], elemNames.items[ej]) and elemRaw.items[ei] == elemRaw.items[ej] {
+                            ctx.setErrAt(pe.modId, pe.nodeId, concat("type list repeats '", concat(elemNames.items[ei], "'")));
+                            return .hard_err;
+                        }
+                        ej += 1;
+                    }
+                    ei += 1;
+                }
+                idxVarName : ?string = null;
+                if fe.captures.len > 1 {
+                    c1 := tree.forCaptures.items[(fe.captures.start + 1) as i64];
+                    if c1.name.len > 0 { idxVarName = c1.name; }
+                }
+                ei = 0;
+                while ei < elemNames.len {
+                    sub := CloneSubst{
+                        typeVar = cap0.name,
+                        typeName = elemNames.items[ei],
+                        typeIsRaw = elemRaw.items[ei],
+                        idxVar = idxVarName,
+                        idxVal = ei as u64,
+                    };
+                    mTree : *ast.Ast = *ctx.graph.modules.items[pe.modId as i64].tree;
+                    clonedBody := cloneNodeWithSubst(ctx, mTree, pe.scopeId, fe.body, sub);
+                    ctx.syms.collectNode(pe.modId, pe.scopeId, clonedBody);
+                    if msg := ctx.syms.errMsg {
+                        ctx.errMsg = msg;
+                        return .hard_err;
+                    }
+                    ei += 1;
+                }
+                return .expanded;
+            }
+        }
+    }
+
+    private runExpansionTier :: (ctx: *sema_ctx.SemaCtx, tier: u32, hasPendingCtxExt: bool, hasPendingImpl: bool, savedErr: *?string) -> bool {
+        madeProgress := false;
+        cur := ctx.syms.pendingExpansions;
+        ctx.syms.pendingExpansions = List(symbols.PendingExpansion).withCapacity(cur.len);
+        i : i64 = 0;
+        while i < cur.len {
+            pe := cur.items[i];
+            usesIs := peConditionUses(ctx, pe, true, false);
+            usesRun := peConditionUses(ctx, pe, false, true);
+            eligible := false;
+            if tier == 0 {
+                eligible = !usesIs and !usesRun;
+            } else if tier == 1 {
+                eligible = !usesIs and (!hasPendingCtxExt or !usesRun);
+            } else if tier == 2 {
+                eligible = !hasPendingImpl and (!hasPendingCtxExt or !usesRun);
+            } else {
+                eligible = true;
+            }
+            if !eligible {
+                ctx.syms.pendingExpansions.append(pe);
+                i += 1;
+                continue;
+            }
+            if usesRun and !hasPendingCtxExt and ctx.syms.contextExtends.len > 0 {
+                ctx.syms.finalizeContextExtends();
+                if msg := ctx.syms.errMsg {
+                    ctx.errMsg = msg;
+                    cur.deinit();
+                    return false;
+                }
+            }
+            ctx.errMsg = null;
+            match tryExpandPendingOne(ctx, pe) {
+                case .expanded: {
+                    madeProgress = true;
+                }
+                case .hard_err: {
+                    cur.deinit();
+                    return false;
+                }
+                case .deferred: {
+                    if msg := ctx.errMsg {
+                        if savedErr.* == null { savedErr.* = msg; }
+                        ctx.errMsg = null;
+                    }
+                    ctx.syms.pendingExpansions.append(pe);
+                }
+            }
+            i += 1;
+        }
+        cur.deinit();
+        return madeProgress;
+    }
+
+    private expandModuleDirectives :: (ctx: *sema_ctx.SemaCtx) {
+        ctx.inModuleExpansion = true;
+        defer { ctx.inModuleExpansion = false; }
+        while ctx.syms.pendingExpansions.len > 0 or ctx.syms.pendingSpreads.len > 0 {
+            if ctx.syms.resolvePendingStep() {
+                if msg := ctx.syms.errMsg {
+                    ctx.errMsg = msg;
+                    return;
+                }
+                continue;
+            }
+            if msg := ctx.syms.errMsg {
+                ctx.errMsg = msg;
+                return;
+            }
+
+            hasPendingCtxExt := false;
+            hasPendingImpl := false;
+            pi : i64 = 0;
+            while pi < ctx.syms.pendingExpansions.len {
+                pe := ctx.syms.pendingExpansions.items[pi];
+                tr := ctx.treeOf(pe.modId);
+                if subtreeHasCtxExtend(tr, pe.nodeId) { hasPendingCtxExt = true; }
+                if subtreeHasImpl(tr, pe.nodeId) { hasPendingImpl = true; }
+                pi += 1;
+            }
+
+            savedErr : ?string = null;
+            tier : u32 = 0;
+            progressed := false;
+            while tier < 3 {
+                if runExpansionTier(ctx, tier, hasPendingCtxExt, hasPendingImpl, *savedErr) {
+                    progressed = true;
+                    break;
+                }
+                if ctx.hasErr() { return; }
+                tier += 1;
+            }
+            if progressed { continue; }
+
+            if ctx.syms.resolvePendingStep() {
+                if msg := ctx.syms.errMsg {
+                    ctx.errMsg = msg;
+                    return;
+                }
+                continue;
+            }
+            if msg := ctx.syms.errMsg {
+                ctx.errMsg = msg;
+                return;
+            }
+
+            if msg := savedErr {
+                ctx.errMsg = msg;
+                return;
+            }
+            if ctx.syms.pendingSpreads.len > 0 {
+                ps := ctx.syms.pendingSpreads.items[0];
+                match ctx.syms.resolveSpreadTarget(ps) {
+                    case .ambiguous: {
+                        ctx.setErrAt(ps.modId, ps.nodeId, "spread target is ambiguous");
+                        return;
+                    }
+                    case .not_namespace: {
+                        ctx.setErrAt(ps.modId, ps.nodeId, "spread target is not a namespace");
+                        return;
+                    }
+                    else: {
+                        ctx.setErrAt(ps.modId, ps.nodeId, "spread target is not declared");
+                        return;
+                    }
+                }
+            }
+            if ctx.syms.pendingExpansions.len > 0 {
+                pe := ctx.syms.pendingExpansions.items[0];
+                if hasPendingImpl or hasPendingCtxExt {
+                    ctx.setErrAt(pe.modId, pe.nodeId, "expansion deadlock: pending module-scope expansion depends on unresolved declarations");
+                } else {
+                    ctx.setErrAt(pe.modId, pe.nodeId, "unresolved compile-time condition in module-scope inline expansion");
+                }
+                return;
+            }
+        }
+    }
+
     private lowerProgramWithTest :: (g: *imports.ProgramGraph, testSpec: ?TestTarget) -> LowerResult {
         syms := symbols.SymbolTable.build(g);
         if msg := syms.errMsg {
@@ -234,6 +1608,15 @@ sema_lower :: scope {
         }
         irMod := ir_mod.IrModule.init(g.target.pointerSize);
         ctx := sema_ctx.SemaCtx.init(g, *syms, *irMod);
+
+        expandModuleDirectives(*ctx);
+        if msg := ctx.errMsg {
+            return .err(msg);
+        }
+        syms.finalizeContextExtends();
+        if msg := syms.errMsg {
+            return .err(msg);
+        }
 
         if syms.hasContextStruct {
             if sema_types.ensureContextType(*ctx) == null {
@@ -257,6 +1640,11 @@ sema_lower :: scope {
             sci += 1;
         }
 
+        sema_decl.preIndexExternSigs(*ctx);
+        if msg := ctx.errMsg {
+            return .err(msg);
+        }
+
         igParams := List(sir.ParamRec).withCapacity(1);
         igHasCtx := irMod.hasImplicitCtx and syms.hasContextStruct;
         if igHasCtx {
@@ -271,21 +1659,14 @@ sema_lower :: scope {
         igParams.deinit();
         ctx.initGlobalsFid = igFid;
 
-        modIdx : i64 = 0;
-        while modIdx < g.modules.len {
-            if !g.isStdlibModule(modIdx as u32) {
-                mTree := ctx.treeOf(modIdx as u32);
-                mRoot := g.modules.items[modIdx].root;
-                mScope := syms.modRootScope.items[modIdx];
-                match mTree.nodes.items[mRoot as i64].data {
-                    case .root: |mr| {
-                        sema_decl.validateScopeDecls(*ctx, modIdx as u32, mScope, mr);
-                    }
-                    else: {}
-                }
+        sci = 0;
+        while sci < syms.scopes.len {
+            sc : *symbols.ScopeRec = *syms.scopes.items[sci];
+            if !g.isStdlibModule(sc.modId) {
+                sema_decl.validateScopeNodes(*ctx, sc.modId, sc.id, sc.collectedStmts.items);
                 if msg := ctx.errMsg { return .err(msg); }
             }
-            modIdx += 1;
+            sci += 1;
         }
 
         sema_iface.validateImplBlocks(*ctx);
@@ -293,6 +1674,41 @@ sema_lower :: scope {
 
         entryScope := syms.modRootScope.items[0];
         emptySub := sema_ctx.TypeSubst{};
+
+        sci = 0;
+        while sci < syms.scopes.len {
+            sc : *symbols.ScopeRec = *syms.scopes.items[sci];
+            if !g.isStdlibModule(sc.modId) {
+                ei : i64 = 0;
+                while ei < sc.entries.len {
+                    ent := sc.entries.items[ei];
+                    if ent.kind == .fn_d {
+                        et := ctx.treeOf(ent.modId);
+                        match et.nodes.items[ent.nodeId as i64].data {
+                            case .fn_decl: |fdIdx| {
+                                fd := et.fnDecls.items[fdIdx as i64];
+                                if fd.linkage == .export_link and fd.type_params.len == 0 {
+                                    hasCt := false;
+                                    pi : u32 = 0;
+                                    while pi < fd.params.len {
+                                        p := et.params.items[(fd.params.start + pi) as i64];
+                                        if p.is_comptime or p.is_pack { hasCt = true; break; }
+                                        pi += 1;
+                                    }
+                                    if !hasCt {
+                                        _ = sema_decl.ensureFunction(*ctx, ent.modId, ent.scopeId, ent.nodeId, *emptySub, null);
+                                        if msg := ctx.errMsg { return .err(msg); }
+                                    }
+                                }
+                            }
+                            else: {}
+                        }
+                    }
+                    ei += 1;
+                }
+            }
+            sci += 1;
+        }
 
         if ts := testSpec {
             lowerTestEntry(*ctx, entryScope, ts);
