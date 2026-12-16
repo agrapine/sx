@@ -881,6 +881,9 @@ sema_decl :: scope {
     }
 
     inferIdentType :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nm: string, subst: *sema_ctx.TypeSubst) -> ?u32 {
+        if slice.equal(nm, "context") and ctx.syms.hasContextStruct {
+            return sema_types.ensureContextType(ctx);
+        }
         if ctx.fnState.active and modId == ctx.fnState.modId {
             if lv := ctx.lookupLocal(nm) {
                 if lt := lv.ty { return sema_coerce.narrowedType(ctx, nm, lt); }
@@ -983,6 +986,97 @@ sema_decl :: scope {
         return null;
     }
 
+    private isKnownNonVectorNode :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
+        match tree.nodes.items[nid as i64].data {
+            case .null_literal: return true;
+            case .enum_literal: return true;
+            case .string_literal: return true;
+            case .struct_literal: return true;
+            else: return false;
+        }
+    }
+
+    inferComparisonType :: (tt: *ir_types.TypeTable, tree: *ast.Ast, bo: ast.BinaryOp, ltOpt: ?u32, rtOpt: ?u32) -> ?u32 {
+        if lt := ltOpt {
+            if tt.kindOf(lt) == .vector {
+                return tt.vectorOf(ir_types.TYPE_BOOL, tt.types.items[lt as i64].count);
+            }
+        }
+        if rt := rtOpt {
+            if tt.kindOf(rt) == .vector {
+                return tt.vectorOf(ir_types.TYPE_BOOL, tt.types.items[rt as i64].count);
+            }
+        }
+        if ltOpt == null and !isKnownNonVectorNode(tree, bo.lhs) {
+            if rt := rtOpt {
+                if tt.isNumeric(rt) or rt == ir_types.TYPE_BOOL { return null; }
+            } else {
+                return null;
+            }
+        }
+        if rtOpt == null and !isKnownNonVectorNode(tree, bo.rhs) {
+            if lt := ltOpt {
+                if tt.isNumeric(lt) or lt == ir_types.TYPE_BOOL { return null; }
+            } else {
+                return null;
+            }
+        }
+        return ir_types.TYPE_BOOL;
+    }
+
+    private bindExplicitTypeArgsForInfer :: (
+        ctx: *sema_ctx.SemaCtx,
+        fnModId: u32,
+        fnScopeId: u32,
+        fdecl: ast.FnDecl,
+        callModId: u32,
+        callScopeId: u32,
+        argsRange: ast.SliceRange,
+        callSubst: *sema_ctx.TypeSubst,
+        fnSub: *sema_ctx.TypeSubst,
+    ) {
+        fnTree := ctx.treeOf(fnModId);
+        callTree := ctx.treeOf(callModId);
+        pCount := fdecl.params.len as i64;
+        posIdx : i64 = 0;
+        ai : u32 = 0;
+        while ai < argsRange.len {
+            aNode := callTree.nodeIds.items[(argsRange.start + ai) as i64];
+            argExpr := aNode;
+            targetIdx := posIdx;
+            isNamed := false;
+            match callTree.nodes.items[aNode as i64].data {
+                case .named_arg: |naIdx| {
+                    na := callTree.namedArgs.items[naIdx as i64];
+                    argExpr = na.value;
+                    isNamed = true;
+                    k : i64 = 0;
+                    while k < pCount {
+                        if slice.equal(fnTree.params.items[(fdecl.params.start as i64) + k].name, na.name) { targetIdx = k; break; }
+                        k += 1;
+                    }
+                }
+                else: {}
+            }
+            if targetIdx >= 0 and targetIdx < pCount {
+                p := fnTree.params.items[(fdecl.params.start as i64) + targetIdx];
+                isTypeP := isTypeKindParam(fnTree, p);
+                if !isTypeP and p.is_comptime {
+                    if pt := sema_types.resolveConcreteType(ctx, fnModId, fnScopeId, p.type_expr, fnSub) {
+                        if pt == ir_types.TYPE_TYPE_VALUE { isTypeP = true; }
+                    }
+                }
+                if isTypeP {
+                    if tid := sema_types.resolveConcreteType(ctx, callModId, callScopeId, argExpr, callSubst) {
+                        fnSub.bindType(p.name, tid);
+                    }
+                }
+            }
+            if !isNamed { posIdx += 1; }
+            ai += 1;
+        }
+    }
+
     inferNodeType :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, subst: *sema_ctx.TypeSubst) -> ?u32 {
         tree := ctx.treeOf(modId);
         nd := tree.nodes.items[nid as i64].data;
@@ -1018,21 +1112,13 @@ sema_decl :: scope {
             }
             case .binary_op: |idx| {
                 bo := tree.binaryOps.items[idx as i64];
-                if bo.op == .and_op or bo.op == .or_op {
+                if bo.op == .and_op or bo.op == .or_op or bo.op == .is_op or bo.op == .in_op {
                     return ir_types.TYPE_BOOL;
                 }
                 if bo.op == .eq or bo.op == .neq or bo.op == .lt or bo.op == .lte or bo.op == .gt or bo.op == .gte {
-                    if lt := inferNodeType(ctx, modId, scopeId, bo.lhs, subst) {
-                        if ctx.irMod.types.kindOf(lt) == .vector {
-                            return ctx.irMod.types.vectorOf(ir_types.TYPE_BOOL, ctx.irMod.types.types.items[lt as i64].count);
-                        }
-                    }
-                    if rt := inferNodeType(ctx, modId, scopeId, bo.rhs, subst) {
-                        if ctx.irMod.types.kindOf(rt) == .vector {
-                            return ctx.irMod.types.vectorOf(ir_types.TYPE_BOOL, ctx.irMod.types.types.items[rt as i64].count);
-                        }
-                    }
-                    return ir_types.TYPE_BOOL;
+                    ltOpt := inferNodeType(ctx, modId, scopeId, bo.lhs, subst);
+                    rtOpt := inferNodeType(ctx, modId, scopeId, bo.rhs, subst);
+                    return inferComparisonType(*ctx.irMod.types, tree, bo, ltOpt, rtOpt);
                 }
                 lt := inferNodeType(ctx, modId, scopeId, bo.lhs, subst) ?? return null;
                 rt := inferNodeType(ctx, modId, scopeId, bo.rhs, subst) ?? return null;
@@ -1232,15 +1318,17 @@ sema_decl :: scope {
                                     match ftree.nodes.items[fd.nodeId as i64].data {
                                         case .fn_decl: |fIdx| {
                                             fdecl := ftree.fnDecls.items[fIdx as i64];
-                                            emptySub := sema_ctx.TypeSubst{};
+                                            fnSub := sema_ctx.TypeSubst{};
+                                            defer fnSub.items.deinit();
+                                            bindExplicitTypeArgsForInfer(ctx, fd.modId, fd.scopeId, fdecl, modId, scopeId, ca.args, subst, *fnSub);
                                             if rt := fdecl.return_type {
-                                                if r := sema_types.resolveReturnConcreteType(ctx, fd.modId, fd.scopeId, rt, *emptySub) {
+                                                if r := sema_types.resolveReturnConcreteType(ctx, fd.modId, fd.scopeId, rt, *fnSub) {
                                                     return r;
                                                 }
                                             }
                                             visited := List(string).withCapacity(8);
                                             defer visited.deinit();
-                                            return inferFnReturnType(ctx, fd.modId, fd.scopeId, fd.nodeId, *emptySub, *visited);
+                                            return inferFnReturnType(ctx, fd.modId, fd.scopeId, fd.nodeId, *fnSub, *visited);
                                         }
                                         else: {}
                                     }
@@ -1259,15 +1347,17 @@ sema_decl :: scope {
                                         match ftree.nodes.items[fd.nodeId as i64].data {
                                             case .fn_decl: |fIdx| {
                                                 fdecl := ftree.fnDecls.items[fIdx as i64];
-                                                emptySub := sema_ctx.TypeSubst{};
+                                                fnSub := sema_ctx.TypeSubst{};
+                                                defer fnSub.items.deinit();
+                                                bindExplicitTypeArgsForInfer(ctx, fd.modId, fd.scopeId, fdecl, modId, scopeId, ca.args, subst, *fnSub);
                                                 if rt := fdecl.return_type {
-                                                    if r := sema_types.resolveReturnConcreteType(ctx, fd.modId, fd.scopeId, rt, *emptySub) {
+                                                    if r := sema_types.resolveReturnConcreteType(ctx, fd.modId, fd.scopeId, rt, *fnSub) {
                                                         return r;
                                                     }
                                                 }
                                                 visited := List(string).withCapacity(8);
                                                 defer visited.deinit();
-                                                return inferFnReturnType(ctx, fd.modId, fd.scopeId, fd.nodeId, *emptySub, *visited);
+                                                return inferFnReturnType(ctx, fd.modId, fd.scopeId, fd.nodeId, *fnSub, *visited);
                                             }
                                             else: {}
                                         }
@@ -1283,8 +1373,11 @@ sema_decl :: scope {
                                         match stree.nodes.items[mNode as i64].data {
                                             case .fn_decl: |fIdx| {
                                                 fdecl := stree.fnDecls.items[fIdx as i64];
+                                                fnSub := si.subst.clone();
+                                                defer fnSub.items.deinit();
+                                                bindExplicitTypeArgsForInfer(ctx, si.modId, si.scopeId, fdecl, modId, scopeId, ca.args, subst, *fnSub);
                                                 if rt := fdecl.return_type {
-                                                    if r := sema_types.resolveReturnConcreteType(ctx, si.modId, si.scopeId, rt, *si.subst) {
+                                                    if r := sema_types.resolveReturnConcreteType(ctx, si.modId, si.scopeId, rt, *fnSub) {
                                                         return r;
                                                     }
                                                 }
@@ -1355,6 +1448,9 @@ sema_decl :: scope {
                     return lt;
                 }
                 return null;
+            }
+            case .comptime_expr: |inner| {
+                return inferNodeType(ctx, modId, scopeId, inner, subst);
             }
             case .index_expr: |idx| {
                 ix := tree.indexExprs.items[idx as i64];
