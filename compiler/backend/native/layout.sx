@@ -2,6 +2,7 @@
 
 layout :: scope {
     @import "modules/std.sx";
+    @import "modules/std/slice.sx";
     @import "compiler/ir/sir.sx";
 
     RT_ERRNO_OFF    : u64 : 0;   // 8 bytes: single-threaded errno cell
@@ -36,8 +37,8 @@ layout :: scope {
         data: List(u8) = .{};
         globalOffs: List(?u64) = .{};
         dataRelocs: List(DataReloc) = .{};
-        typeInfoTableOff: u64 = 0;
-        typeInfoStride: i64 = 40;
+        typeInfoTableOff: ?u64 = null;
+        typeInfoStride: i64 = 0;
         intMetaTableOff: u64 = 0;
         sizeTableOff: u64 = 0;
         alignTableOff: u64 = 0;
@@ -238,78 +239,9 @@ layout :: scope {
             gi += 1;
         }
 
-        // Build runtime TypeInfo reflection table (40-byte entries: 8B tag + 32B payload)
-        // and compact int-meta table (1B per type: bit7=signed, bits0..3=byteSize).
-        paddedTi := alignUp(img.data.len as u64, 8);
-        pushZeroes(*img.data, (paddedTi as i64) - img.data.len);
-        img.typeInfoTableOff = img.data.len as u64;
-        tiStride : i64 = 40;
-        img.typeInfoStride = tiStride;
-        pushZeroes(*img.data, m.types.len * tiStride);
-
-        ti : i64 = 0;
-        while ti < m.types.len {
-            tr : *sir.TypeRec = *m.types.items[ti];
-            base := (img.typeInfoTableOff as i64) + ti * tiStride;
-            k := tr.kind;
-            if k == .signed or k == .unsigned or k == .usize or k == .isize {
-                writeU64At(*img.data, base, 4); // TypeInfo.int
-                bits : u64 = if k == .usize or k == .isize then (m.pointerSize as u64) * 8 else tr.intWidth as u64;
-                signed : u8 = if k == .signed or k == .isize then 1 else 0;
-                writeU64At(*img.data, base + 8, bits);
-                img.data.items[base + 16] = signed;
-            } else if k == .f32 or k == .f64 {
-                writeU64At(*img.data, base, 5); // TypeInfo.float
-                writeU64At(*img.data, base + 8, if k == .f32 then 32 else 64);
-            } else {
-                match k {
-                    case .bool: writeU64At(*img.data, base, 6);
-                    case .void: writeU64At(*img.data, base, 7);
-                    case .struct_ty: writeU64At(*img.data, base, 1);
-                    case .enum_ty: writeU64At(*img.data, base, 0);
-                    case .union_ty: writeU64At(*img.data, base, 2);
-                    case .array: {
-                        writeU64At(*img.data, base, 8);
-                        writeU64At(*img.data, base + 8, tr.elemTy as u64);
-                        writeU64At(*img.data, base + 16, tr.count as u64);
-                    }
-                    case .vector: {
-                        writeU64At(*img.data, base, 9);
-                        writeU64At(*img.data, base + 8, tr.elemTy as u64);
-                        writeU64At(*img.data, base + 16, tr.count as u64);
-                    }
-                    case .slice: {
-                        writeU64At(*img.data, base, 10);
-                        writeU64At(*img.data, base + 8, tr.elemTy as u64);
-                    }
-                    case .pointer: {
-                        writeU64At(*img.data, base, 11);
-                        writeU64At(*img.data, base + 8, tr.elemTy as u64);
-                    }
-                    case .many_pointer: {
-                        writeU64At(*img.data, base, 12);
-                        writeU64At(*img.data, base + 8, tr.elemTy as u64);
-                    }
-                    case .optional: {
-                        writeU64At(*img.data, base, 13);
-                        writeU64At(*img.data, base + 8, tr.elemTy as u64);
-                    }
-                    case .function: writeU64At(*img.data, base, 14);
-                    case .closure: writeU64At(*img.data, base, 15);
-                    case .interface_ty: writeU64At(*img.data, base, 16);
-                    case .pack: writeU64At(*img.data, base, 17);
-                    case .any_ty: writeU64At(*img.data, base, 18);
-                    case .noreturn: writeU64At(*img.data, base, 19);
-                    case .type_value: writeU64At(*img.data, base, 20);
-                    case .error_ty: writeU64At(*img.data, base, 3);
-                    else: {}
-                }
-            }
-            ti += 1;
-        }
-
+        // Compact int-meta table (1B per type: bit7=signed, bits0..3=byteSize).
         img.intMetaTableOff = img.data.len as u64;
-        ti = 0;
+        ti : i64 = 0;
         while ti < m.types.len {
             tr : *sir.TypeRec = *m.types.items[ti];
             k := tr.kind;
@@ -529,6 +461,239 @@ layout :: scope {
         }
 
         return img;
+    }
+
+    private canonicalType :: (m: *sir.Module, ty: u32) -> u32 {
+        return m.types.items[ty as i64].canonicalTy;
+    }
+
+    private findVariant :: (m: *sir.Module, tiTr: *sir.TypeRec, name: string) -> ?*sir.VariantRec {
+        i : i64 = 0;
+        while i < tiTr.variants.len {
+            v : *sir.VariantRec = *tiTr.variants.items[i];
+            if slice.equal(m.strings.items[v.name as i64], name) { return v; }
+            i += 1;
+        }
+        return null;
+    }
+
+    private findField :: (m: *sir.Module, stTr: *sir.TypeRec, name: string) -> ?sir.FieldRec {
+        i : i64 = 0;
+        while i < stTr.fields.len {
+            f := stTr.fields.items[i];
+            if slice.equal(m.strings.items[f.name as i64], name) { return f; }
+            i += 1;
+        }
+        return null;
+    }
+
+    private writeStructIntField :: (m: *sir.Module, img: *ImageData, stTr: *sir.TypeRec, base: i64, name: string, val: u64) -> ?string {
+        f := findField(m, stTr, name) ?? return concat("TypeInfo struct missing field: ", name);
+        fSz := sir.typeSize(m, canonicalType(m, f.ty));
+        writeIntAt(*img.data, base + (f.offset as i64), fSz, val);
+        return null;
+    }
+
+    private writeStructStringField :: (m: *sir.Module, img: *ImageData, stTr: *sir.TypeRec, base: i64, name: string, sid: u32) -> ?string {
+        f := findField(m, stTr, name) ?? return concat("TypeInfo struct missing string field: ", name);
+        strTr : *sir.TypeRec = *m.types.items[canonicalType(m, f.ty) as i64];
+        if strTr.kind != .slice { return concat("TypeInfo string field is not a slice: ", name); }
+        off := base + (f.offset as i64);
+        img.dataRelocs.append(.{ dataOff = off as u64, kind = .string_addr, targetId = sid });
+        lenSz := sir.typeSize(m, canonicalType(m, strTr.auxTy));
+        writeIntAt(*img.data, off + (strTr.auxOffset as i64), lenSz, m.strings.items[sid as i64].len as u64);
+        return null;
+    }
+
+    private writeStructSentinelField :: (m: *sir.Module, img: *ImageData, stTr: *sir.TypeRec, base: i64, sentinel: ?i64) -> ?string {
+        f := findField(m, stTr, "sentinel") ?? return "TypeInfo payload missing sentinel field";
+        optTr : *sir.TypeRec = *m.types.items[canonicalType(m, f.ty) as i64];
+        if optTr.kind != .optional { return "TypeInfo sentinel field is not optional"; }
+        if optTr.optShape != .flag { return "TypeInfo sentinel field must have flag optional shape"; }
+        if x := sentinel {
+            off := base + (f.offset as i64);
+            valSz := sir.typeSize(m, canonicalType(m, optTr.elemTy));
+            writeIntAt(*img.data, off, valSz, @reinterpret(u64, x));
+            writeIntAt(*img.data, off + (optTr.auxOffset as i64), 1, 1);
+        }
+        return null;
+    }
+
+    private writeMemberSlice :: (m: *sir.Module, img: *ImageData, payTr: *sir.TypeRec, payOff: i64, sliceFieldName: string, tid: i64) -> ?string {
+        sf := findField(m, payTr, sliceFieldName) ?? return concat("TypeInfo payload missing slice field: ", sliceFieldName);
+        sliceTr : *sir.TypeRec = *m.types.items[canonicalType(m, sf.ty) as i64];
+        if sliceTr.kind != .slice { return concat("TypeInfo member field is not a slice: ", sliceFieldName); }
+        elemTr : *sir.TypeRec = *m.types.items[canonicalType(m, sliceTr.elemTy) as i64];
+        if elemTr.kind != .struct_ty { return concat("TypeInfo member element is not a struct: ", sliceFieldName); }
+        tr : *sir.TypeRec = *m.types.items[tid];
+        cnt : i64 = match tr.kind {
+            case .struct_ty: tr.fields.len;
+            case .union_ty: tr.fields.len;
+            case .enum_ty: tr.variants.len;
+            case .error_ty: tr.errorTagIds.len;
+            else: 0;
+        };
+        if cnt <= 0 { return null; }
+
+        elemSz := elemTr.size as i64;
+        if elemSz <= 0 { return "TypeInfo member element has empty size"; }
+        padded := alignUp(img.data.len as u64, elemTr.align as u64);
+        pushZeroes(*img.data, (padded as i64) - img.data.len);
+        arrOff := img.data.len as u64;
+        pushZeroes(*img.data, cnt * elemSz);
+
+        slOff := payOff + (sf.offset as i64);
+        img.dataRelocs.append(.{ dataOff = slOff as u64, kind = .data_addr, targetId = 0, addend = arrOff });
+        lenSz := sir.typeSize(m, canonicalType(m, sliceTr.auxTy));
+        writeIntAt(*img.data, slOff + (sliceTr.auxOffset as i64), lenSz, cnt as u64);
+
+        mi : i64 = 0;
+        while mi < cnt {
+            rowOff := (arrOff as i64) + mi * elemSz;
+            if tr.kind == .struct_ty {
+                f := tr.fields.items[mi];
+                if e := writeStructStringField(m, img, elemTr, rowOff, "name", f.name) { return e; }
+                if e := writeStructIntField(m, img, elemTr, rowOff, "type", f.ty as u64) { return e; }
+                if e := writeStructIntField(m, img, elemTr, rowOff, "offset", f.offset as u64) { return e; }
+                if e := writeStructIntField(m, img, elemTr, rowOff, "index", mi as u64) { return e; }
+            } else if tr.kind == .enum_ty {
+                v := tr.variants.items[mi];
+                if e := writeStructStringField(m, img, elemTr, rowOff, "name", v.name) { return e; }
+                if e := writeStructIntField(m, img, elemTr, rowOff, "payload", v.payload as u64) { return e; }
+                if e := writeStructIntField(m, img, elemTr, rowOff, "value", @reinterpret(u64, v.tagValue)) { return e; }
+            } else if tr.kind == .union_ty {
+                f := tr.fields.items[mi];
+                if e := writeStructStringField(m, img, elemTr, rowOff, "name", f.name) { return e; }
+                if e := writeStructIntField(m, img, elemTr, rowOff, "type", f.ty as u64) { return e; }
+            } else if tr.kind == .error_ty {
+                tagIdx := tr.errorTagIds.items[mi] as i64;
+                et := m.errorTags.items[tagIdx];
+                if e := writeStructIntField(m, img, elemTr, rowOff, "tag", tagIdx as u64) { return e; }
+                if e := writeStructIntField(m, img, elemTr, rowOff, "owner", et.ownerTy as u64) { return e; }
+                if e := writeStructStringField(m, img, elemTr, rowOff, "name", et.memberName) { return e; }
+                if e := writeStructIntField(m, img, elemTr, rowOff, "payload", et.payloadTy as u64) { return e; }
+            }
+            mi += 1;
+        }
+        return null;
+    }
+
+    // Materializes the runtime TypeInfo table and member arrays from `tiTy`'s schema in `m.types`.
+    ensureTypeInfoTable :: (m: *sir.Module, img: *ImageData, tiTy: u32) -> ?string {
+        tiCanon := canonicalType(m, tiTy);
+        tiTr : *sir.TypeRec = *m.types.items[tiCanon as i64];
+        if tiTr.kind != .enum_ty { return "TypeInfo is not an enum"; }
+        if !tiTr.hasPayload { return "TypeInfo enum has no payload"; }
+        recSz := tiTr.size as i64;
+        if recSz <= 0 { return "TypeInfo has empty size"; }
+        if img.typeInfoTableOff != null {
+            if img.typeInfoStride != recSz { return "TypeInfo stride mismatch"; }
+            return null;
+        }
+
+        tagTy := canonicalType(m, tiTr.elemTy);
+        tagSz := sir.typeSize(m, tagTy);
+        if tagSz <= 0 { return "TypeInfo tag type has empty size"; }
+        payBase := tiTr.auxOffset as i64;
+
+        paddedTi := alignUp(img.data.len as u64, tiTr.align as u64);
+        pushZeroes(*img.data, (paddedTi as i64) - img.data.len);
+        tableOff := img.data.len as u64;
+        img.typeInfoTableOff = tableOff;
+        img.typeInfoStride = recSz;
+        pushZeroes(*img.data, m.types.len * recSz);
+
+        ti : i64 = 0;
+        while ti < m.types.len {
+            tr : *sir.TypeRec = *m.types.items[ti];
+            base := (tableOff as i64) + ti * recSz;
+            payOff := base + payBase;
+            k := tr.kind;
+
+            vname := match k {
+                case .signed: "int";
+                case .unsigned: "int";
+                case .isize: "int";
+                case .usize: "int";
+                case .f32: "float";
+                case .f64: "float";
+                case .bool: "bool";
+                case .void: "void";
+                case .failable: "void";
+                case .any_ty: "any";
+                case .noreturn: "noreturn";
+                case .type_value: "typeValue";
+                case .unresolved: "typeValue";
+                case .function: "function";
+                case .closure: "closure";
+                case .interface_ty: "protocol";
+                case .pack: "pack";
+                case .array: "array";
+                case .vector: "vector";
+                case .slice: "slice";
+                case .pointer: "pointer";
+                case .many_pointer: "manyPointer";
+                case .optional: "optional";
+                case .struct_ty: "struct";
+                case .union_ty: "union";
+                case .enum_ty: "enum";
+                case .error_ty: "error";
+            };
+            variant := findVariant(m, tiTr, vname) ?? return concat("TypeInfo missing variant: ", vname);
+            writeIntAt(*img.data, base, tagSz, @reinterpret(u64, variant.tagValue));
+
+            payTr : *sir.TypeRec = *m.types.items[canonicalType(m, variant.payload) as i64];
+            if k == .signed or k == .unsigned or k == .isize or k == .usize {
+                if payTr.kind != .struct_ty { return "TypeInfo int payload is not a struct"; }
+                bits : u64 = if k == .isize or k == .usize then (m.pointerSize as u64) * 8 else tr.intWidth as u64;
+                signed : u64 = if k == .signed or k == .isize then 1 else 0;
+                if e := writeStructIntField(m, img, payTr, payOff, "bits", bits) { return e; }
+                if e := writeStructIntField(m, img, payTr, payOff, "signed", signed) { return e; }
+            } else if k == .f32 or k == .f64 {
+                if payTr.kind != .struct_ty { return "TypeInfo float payload is not a struct"; }
+                if e := writeStructIntField(m, img, payTr, payOff, "bits", if k == .f32 then 32 else 64) { return e; }
+            } else if k == .array {
+                if payTr.kind != .struct_ty { return "TypeInfo array payload is not a struct"; }
+                if e := writeStructIntField(m, img, payTr, payOff, "elem", tr.elemTy as u64) { return e; }
+                if e := writeStructIntField(m, img, payTr, payOff, "len", tr.count as u64) { return e; }
+                if e := writeStructSentinelField(m, img, payTr, payOff, tr.sentinel) { return e; }
+            } else if k == .vector {
+                if payTr.kind != .struct_ty { return "TypeInfo vector payload is not a struct"; }
+                if e := writeStructIntField(m, img, payTr, payOff, "elem", tr.elemTy as u64) { return e; }
+                if e := writeStructIntField(m, img, payTr, payOff, "len", tr.count as u64) { return e; }
+            } else if k == .slice {
+                if payTr.kind != .struct_ty { return "TypeInfo slice payload is not a struct"; }
+                if e := writeStructIntField(m, img, payTr, payOff, "elem", tr.elemTy as u64) { return e; }
+                if e := writeStructSentinelField(m, img, payTr, payOff, tr.sentinel) { return e; }
+            } else if k == .pointer {
+                if payTr.kind != .struct_ty { return "TypeInfo pointer payload is not a struct"; }
+                if e := writeStructIntField(m, img, payTr, payOff, "pointee", tr.elemTy as u64) { return e; }
+                if e := writeStructSentinelField(m, img, payTr, payOff, null) { return e; }
+            } else if k == .many_pointer {
+                if payTr.kind != .struct_ty { return "TypeInfo manyPointer payload is not a struct"; }
+                if e := writeStructIntField(m, img, payTr, payOff, "pointee", tr.elemTy as u64) { return e; }
+                if e := writeStructSentinelField(m, img, payTr, payOff, tr.sentinel) { return e; }
+            } else if k == .optional {
+                if payTr.kind != .struct_ty { return "TypeInfo optional payload is not a struct"; }
+                if e := writeStructIntField(m, img, payTr, payOff, "inner", tr.elemTy as u64) { return e; }
+            } else if k == .struct_ty {
+                if payTr.kind != .struct_ty { return "TypeInfo struct payload is not a struct"; }
+                if e := writeMemberSlice(m, img, payTr, payOff, "fields", ti) { return e; }
+            } else if k == .union_ty {
+                if payTr.kind != .struct_ty { return "TypeInfo union payload is not a struct"; }
+                if e := writeMemberSlice(m, img, payTr, payOff, "arms", ti) { return e; }
+            } else if k == .enum_ty {
+                if payTr.kind != .struct_ty { return "TypeInfo enum payload is not a struct"; }
+                if e := writeMemberSlice(m, img, payTr, payOff, "fields", ti) { return e; }
+                if e := writeStructIntField(m, img, payTr, payOff, "tag", tr.elemTy as u64) { return e; }
+                if e := writeStructIntField(m, img, payTr, payOff, "tagOffset", 0) { return e; }
+            } else if k == .error_ty {
+                if payTr.kind != .struct_ty { return "TypeInfo error payload is not a struct"; }
+                if e := writeMemberSlice(m, img, payTr, payOff, "members", ti) { return e; }
+            }
+            ti += 1;
+        }
+        return null;
     }
 
     // Per-function stack layout:

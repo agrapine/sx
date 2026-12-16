@@ -4099,6 +4099,7 @@ pub fn lowerNullCoalesce(self: *Lowering, nc: *const ast.NullCoalesce) Ref {
     self.builder.br(merge_bb, &.{unwrapped});
 
     // RHS block: evaluate fallback and branch to merge
+    var entry_snap = self.narrowSnapshot();
     self.builder.switchToBlock(rhs_bb);
     // Thread the optional's child type as the expected/target type so an
     // untyped struct literal default (`?? .{ ... }`) resolves to `T` rather
@@ -4111,6 +4112,7 @@ pub fn lowerNullCoalesce(self: *Lowering, nc: *const ast.NullCoalesce) Ref {
     var rhs = self.lowerExpr(nc.rhs);
     self.target_type = saved_tt;
     if (self.expressionDiverged(rhs)) {
+        self.narrowMergeSideBranch(&entry_snap, true);
         self.builder.switchToBlock(merge_bb);
         return self.builder.blockParam(merge_bb, 0, inner_ty);
     }
@@ -4136,6 +4138,7 @@ pub fn lowerNullCoalesce(self: *Lowering, nc: *const ast.NullCoalesce) Ref {
         rhs = self.builder.constNull(inner_ty); // typed placeholder — keeps the PHI well-formed
     }
     self.builder.br(merge_bb, &.{rhs});
+    self.narrowMergeSideBranch(&entry_snap, false);
 
     // Continue at merge
     self.builder.switchToBlock(merge_bb);
