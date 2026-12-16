@@ -312,7 +312,9 @@ for spec in \
     "x86_64-uefi|x86_64-unknown-uefi|platform/a-uefi-application-takes-the-firmware-tables-by-the-microsoft-x64-convention.sx" \
     "aarch64-windows-msvc|aarch64-unknown-windows-msvc|ffi/1293-ffi-cvariadic-abi-windows-arm.sx" \
     "x86_64-windows-msvc|x86_64-unknown-windows-msvc|ffi/1292-ffi-cvariadic-abi-windows-x86.sx" \
-    "aarch64-apple-macos|aarch64-apple-macos|ffi/1291-ffi-cvariadic-abi-apple-arm.sx"; do
+    "aarch64-apple-macos|aarch64-apple-macos|ffi/1291-ffi-cvariadic-abi-apple-arm.sx" \
+    "x86_64-linux|x86_64-unknown-linux-gnu|vectors/a-wide-vector-crosses-a-call-into-a-cpu-enable-function.sx" \
+    "x86_64-linux|x86_64-unknown-linux-gnu|types/0906-types-open-set-formation.sx"; do
     IFS='|' read -r sx_tgt ll_tgt rel <<< "$spec"
     cid="$(printf '%s_%s' "$sx_tgt" "$rel" | tr '/.-' '___')"
     "$SX_BIN" ir-bin --target "$sx_tgt" "examples/$rel" -o "$work/${cid}.sir" >/dev/null
@@ -364,7 +366,7 @@ check_reject "trailing-bytes" "trailing bytes after SIR module" "$work/neg_trail
 check_reject "bad-target" "unsupported target triple" --target sparc64-unknown-solaris "$sample_sir" -o "$work/neg.ll"
 check_reject "missing-output" "usage:" "$sample_sir"
 
-"$SX_BIN" ir-bin --target x86_64-linux examples/vectors/a-wide-vector-crosses-a-call-into-a-cpu-enable-function.sx -o "$work/neg_cpuhas.sir" >/dev/null
-check_reject "unsupported-op" "unsupported opcode: cpu_has" --target x86_64-unknown-linux-gnu "$work/neg_cpuhas.sir" -o "$work/neg.ll"
+"$SX_BIN" ir-bin --target aarch64-unknown-linux-android21 examples/ffi-jni/1401-ffi-jni-call-02-void.sx -o "$work/neg_jni.sir" >/dev/null
+check_reject "unsupported-op" "unsupported opcode: jni_msg_send" --target aarch64-unknown-linux-android21 "$work/neg_jni.sir" -o "$work/neg.ll"
 
 echo "llvm_parity [negative rejection]: 9/9 checks OK"
