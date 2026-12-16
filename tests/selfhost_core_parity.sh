@@ -470,6 +470,63 @@ main :: () -> i32 {
 }
 EOF
 
+cat > "$NEG/box_labeled_mismatch.sx" << 'EOF'
+@import "modules/std.sx";
+Labeled :: interface { label :: (self: *Self) -> string; }
+Box :: struct($T: Type) { v: T; }
+impl Labeled for Box($T) { label :: (self: *Box(T)) -> T { self.v } }
+main :: () -> i32 {
+    b := Box(i64){ v = 1 };
+    m : Labeled = *b;
+    print("{}\n", m.label());
+    0
+}
+EOF
+
+cat > "$NEG/plain_tail_void.sx" << 'EOF'
+@import "modules/std.sx";
+View :: interface { area :: (self: *Self) -> i64; }
+Widget :: struct { n: i64; }
+impl View for Widget { area :: (self: *Widget) { self.n } }
+main :: () -> i32 {
+    w := Widget{ n = 4 };
+    v := w as View;
+    print("{}\n", v.area());
+    0
+}
+EOF
+
+cat > "$NEG/unannotated_anon_return.sx" << 'EOF'
+@import "modules/std.sx";
+View :: interface { area :: (self: *Self) -> i64; }
+W :: struct { n: i64; }
+pick :: (k: i64) -> string { return "s"; }
+impl View for W { area :: (self: *W) { m := .{ a = pick(1) }; return m.a; } }
+main :: () -> i32 { w := W{ n = 4 }; x := w as View; print("{}\n", x.area()); 0 }
+EOF
+
+cat > "$NEG/dead_inline_if_void_return.sx" << 'EOF'
+@import "modules/std.sx";
+View :: interface { area :: (self: *Self) -> i64; }
+W :: struct { n: i64; }
+pick :: (k: i64) -> string { return "s"; }
+impl View for W { area :: (self: *W) { inline if false { m := .{ a = pick(1) }; return m.a; } } }
+main :: () -> i32 { w := W{ n = 4 }; x := w as View; print("{}\n", x.area()); 0 }
+EOF
+
+cat > "$NEG/box_take_param_mismatch.sx" << 'EOF'
+@import "modules/std.sx";
+Take :: interface { take :: (self: *Self, x: string) -> i64; }
+Box :: struct($T: Type) { v: T; }
+impl Take for Box($T) { take :: (self: *Box(T), x: T) -> i64 { 1 } }
+main :: () -> i32 {
+    b := Box(i64){ v = 1 };
+    t : Take = *b;
+    print("{}\n", t.take("a"));
+    0
+}
+EOF
+
 check_reject "reserved_name"       "examples/types/0125-types-type-named-var-rejected.sx"            "reserved type name"
 check_reject "unknown_gen_field"   "examples/types/0171-types-undeclared-type-in-generic-struct-field.sx" "unknown field type"
 check_reject "enum_variant_assign" "examples/types/0185-types-payload-enum-member-assign-rejected.sx" "cannot assign directly to enum variant payload"
@@ -494,6 +551,17 @@ check_reject "cvar_indirect_default_fn_tail" "$NEG/cvar_indirect_default_fn_tail
 check_reject "bare_slot_capturing_lambda" "$NEG/bare_slot_capturing_lambda.sx" "a capturing closure cannot be passed as a bare function pointer"
 check_reject "bare_slot_failable_lambda" "$NEG/bare_slot_failable_lambda.sx" "failable closure cannot be assigned to a non-failable function-type slot; extern code can't observe the error channel — handle the error in a wrapper closure that absorbs it"
 check_reject "opt_bare_fn_unannot_lambda" "$NEG/opt_bare_fn_unannot_lambda.sx" "cannot infer type of lambda parameter 'x'; annotate it or use the lambda where a closure type is expected"
+check_reject "empty_impl_missing"  "examples/protocols/0885-protocols-nominal-empty-impl-no-cross-adoption.sx" "provides method 'value'"
+check_reject "no_impl_erasure"     "examples/diagnostics/1197-diagnostics-protocol-erasure-no-impl.sx" "provides method 'speak'"
+check_reject "empty_generic_impl"  "examples/protocols/erasure-of-incomplete-generic-impl-names-missing-method.sx" "provides method 'name'"
+check_reject "callable_sig_mismatch" "examples/errors/callable-impl-call-signature-mismatch.sx" "'call' is '(string) -> i64', and the impl head is '(i64) -> i64'"
+check_reject "box_labeled_mismatch" "$NEG/box_labeled_mismatch.sx" "return type: required 'string', impl 'i64'"
+check_reject "plain_tail_void"     "$NEG/plain_tail_void.sx" "mismatched return type"
+check_reject "return_binder_anon_mismatch" "examples/protocols/erasure-refuses-return-binder-mismatch-from-anon-local.sx" ":10:10: error: 'W' does not implement interface 'View': method 'area' has a mismatched signature — return type: required 'i64', impl 'string'"
+check_reject "unannotated_anon_return" "$NEG/unannotated_anon_return.sx" ":5:63: error: cannot return a value from a void function"
+check_reject "dead_inline_if_void_return" "$NEG/dead_inline_if_void_return.sx" ":6:43: error: 'W' does not implement interface 'View': method 'area' has a mismatched signature — return type: required 'i64', impl 'void'"
+check_reject "box_take_param_mismatch" "$NEG/box_take_param_mismatch.sx" "parameter 'x': required 'string', impl 'i64'"
+check_reject "iface_bound_param_mismatch" "examples/protocols/interface-bound-refuses-parameter-type-mismatch.sx" "'Show' does not satisfy the bound 'NeedInt' on '\$T'"
 
 EXTRA_DIR="$WORK/extra"
 mkdir -p "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle"
@@ -945,6 +1013,8 @@ cases = [
     "examples/protocols/2922-protocols-interface-call-passes-a-small-aggregate.sx",
     "examples/protocols/2128-protocols-void-param-pointer-sources.sx",
     "examples/protocols/0824-protocols-same-name-method-wrapped-own-wins.sx",
+    "examples/protocols/interface-erasure-reads-module-alias-past-local-shadow.sx",
+    "examples/protocols/inferred-impl-return-reads-param-field-and-local.sx",
     "examples/generics/2837-generics-optional-parameter-binds-payload.sx",
     "examples/generics/declarations-nested-in-a-generic-read-its-parameter.sx",
     "examples/generics/called-function-reads-its-file-over-generic-caller-parameter.sx",
