@@ -1,5 +1,6 @@
 // Compile-time constant folder and bounded AST evaluator for `@run` and `@insert`.
 
+@import "compiler/cimport.sx";
 @import "compiler/sema/comptime_fs.sx";
 
 sema_ct :: scope {
@@ -196,6 +197,7 @@ sema_ct :: scope {
     EvalResult :: struct {
         val: EvalVal = .{};
         flow: FlowKind = .normal;
+        fromFailable: bool = false;
     }
 
     ByteSpanPlace :: struct {
@@ -490,6 +492,17 @@ sema_ct :: scope {
         subCell: i64 = 0;
     }
 
+    PopenStream :: struct {
+        data: string = "";
+        pos: i64 = 0;
+        waitStatus: i32 = 0;
+    }
+
+    PostLinkResult :: enum {
+        ok: bool;
+        err: string;
+    }
+
     Evaluator :: struct {
         ctx: *sema_ctx.SemaCtx;
         cells: List(EvalVal) = .{};
@@ -499,6 +512,8 @@ sema_ct :: scope {
         globalInitializing: List(string) = .{};
         contextStack: List(i64) = .{};
         heapSubRegions: List(HeapSubRegion) = .{};
+        popenStreams: List(PopenStream) = .{};
+        popenTmpSeq: i64 = 0;
         currentSubst: sema_ctx.TypeSubst = .{};
         currentErrTy: ?u32 = null;
         buildOptCell: ?i64 = null;
@@ -518,6 +533,7 @@ sema_ct :: scope {
             self.globalInitializing.deinit();
             self.contextStack.deinit();
             self.heapSubRegions.deinit();
+            self.popenStreams.deinit();
             self.currentSubst.items.deinit();
         }
 
@@ -3238,7 +3254,7 @@ sema_ct :: scope {
                 if rTy := retTyOpt {
                     outVal = self.evalCoerceVal(outVal, rTy);
                 }
-                return EvalResult{ val = outVal, flow = .normal };
+                return EvalResult{ val = outVal, flow = .normal, fromFailable = retErrTyOpt != null };
             }
             if res.flow == .raised {
                 outErr := res.val;
@@ -3424,8 +3440,160 @@ sema_ct :: scope {
                 if ch >= ('A' as i64) and ch <= ('Z' as i64) { ch += 32; }
                 return EvalResult{ val = EvalVal{ kind = .int_v, intVal = ch, typeId = ir_types.TYPE_I32 } };
             }
+            if slice.equal(name, "puts") and argsRange.len >= 1 {
+                sr := self.evalNode(callModId, callScopeId, callTree.nodeIds.items[argsRange.start as i64], env);
+                if sr.flow != .normal { return sr; }
+                s := self.readCStringFromVal(sr.val) ?? {
+                    self.errMsg = "@run: invalid pointer in puts";
+                    return EvalResult{ flow = .failed };
+                };
+                _ = sema_ct_fs.write(1, s);
+                _ = sema_ct_fs.write(1, "\n");
+                return EvalResult{ val = EvalVal{ kind = .int_v, intVal = 0, typeId = ir_types.TYPE_I32 } };
+            }
+            if slice.equal(name, "access") and argsRange.len >= 2 {
+                pr := self.evalNode(callModId, callScopeId, callTree.nodeIds.items[argsRange.start as i64], env);
+                if pr.flow != .normal { return pr; }
+                mr := self.evalNode(callModId, callScopeId, callTree.nodeIds.items[(argsRange.start + 1) as i64], env);
+                if mr.flow != .normal { return mr; }
+                path := self.readCStringFromVal(pr.val) ?? {
+                    self.errMsg = "@run: invalid path in access";
+                    return EvalResult{ flow = .failed };
+                };
+                match sema_ct_fs.accessMode(path, mr.val.intVal as i32) {
+                    case .ok: return EvalResult{ val = EvalVal{ kind = .int_v, intVal = 0, typeId = ir_types.TYPE_I32 } };
+                    case .failed: |_| return EvalResult{ val = EvalVal{ kind = .int_v, intVal = -1, typeId = ir_types.TYPE_I32 } };
+                }
+            }
+            if slice.equal(name, "getenv") and argsRange.len >= 1 {
+                nr := self.evalNode(callModId, callScopeId, callTree.nodeIds.items[argsRange.start as i64], env);
+                if nr.flow != .normal { return nr; }
+                envName := self.readCStringFromVal(nr.val) ?? {
+                    self.errMsg = "@run: invalid name in getenv";
+                    return EvalResult{ flow = .failed };
+                };
+                if val := cimport.readEnv(envName) {
+                    defer mem.free(context.allocator, val);
+                    arr := EvalVal{ kind = .agg_v, elemStride = 1 };
+                    bi : i64 = 0;
+                    while bi < val.len {
+                        arr.elems.append(self.allocCell(EvalVal{ kind = .int_v, intVal = val[bi] as i64, isUnsigned = true, typeId = ir_types.TYPE_U8 }));
+                        bi += 1;
+                    }
+                    arr.elems.append(self.allocCell(EvalVal{ kind = .int_v, intVal = 0, isUnsigned = true, typeId = ir_types.TYPE_U8 }));
+                    mpTy := self.ctx.irMod.types.manyPointerTo(ir_types.TYPE_U8, 0);
+                    return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = self.allocCell(arr), ptrOffset = 0, boolVal = true, typeId = mpTy } };
+                }
+                return EvalResult{ val = EvalVal{ kind = .null_v } };
+            }
+            if slice.equal(name, "popen") and argsRange.len >= 2 {
+                cr := self.evalNode(callModId, callScopeId, callTree.nodeIds.items[argsRange.start as i64], env);
+                if cr.flow != .normal { return cr; }
+                mr := self.evalNode(callModId, callScopeId, callTree.nodeIds.items[(argsRange.start + 1) as i64], env);
+                if mr.flow != .normal { return mr; }
+                cmd := self.readCStringFromVal(cr.val) ?? {
+                    self.errMsg = "@run: invalid command in popen";
+                    return EvalResult{ flow = .failed };
+                };
+                shArgv : [3]string = .[ "/bin/sh", "-c", cmd ];
+                cap := cimport.runSubprocessCapture("/bin/sh", shArgv[0..3], *self.popenTmpSeq);
+                wstat : i32 = -1;
+                match cap.status {
+                    case .exited: |code| { wstat = (code as i32) << 8; }
+                    case .signaled: |sig| { wstat = (sig as i32) & 0x7F; }
+                    case .spawn_err: return EvalResult{ val = EvalVal{ kind = .null_v } };
+                    case .wait_err: { wstat = -1; }
+                }
+                sid := self.popenStreams.len;
+                self.popenStreams.append(PopenStream{ data = cap.stdout, pos = 0, waitStatus = wstat });
+                hCell := self.allocCell(EvalVal{ kind = .int_v, intVal = sid });
+                return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = hCell } };
+            }
+            if slice.equal(name, "fread") and argsRange.len >= 4 {
+                br := self.evalNode(callModId, callScopeId, callTree.nodeIds.items[argsRange.start as i64], env);
+                if br.flow != .normal { return br; }
+                szr := self.evalNode(callModId, callScopeId, callTree.nodeIds.items[(argsRange.start + 1) as i64], env);
+                if szr.flow != .normal { return szr; }
+                cntr := self.evalNode(callModId, callScopeId, callTree.nodeIds.items[(argsRange.start + 2) as i64], env);
+                if cntr.flow != .normal { return cntr; }
+                strr := self.evalNode(callModId, callScopeId, callTree.nodeIds.items[(argsRange.start + 3) as i64], env);
+                if strr.flow != .normal { return strr; }
+                sz := szr.val.intVal;
+                cnt := cntr.val.intVal;
+                if sz <= 0 or cnt <= 0 or strr.val.kind != .ptr_v or strr.val.cellId < 0 or strr.val.cellId >= self.cells.len {
+                    return EvalResult{ val = EvalVal{ kind = .int_v, intVal = 0, isUnsigned = true, typeId = ir_types.TYPE_USIZE } };
+                }
+                sid := self.cells.items[strr.val.cellId].intVal;
+                if sid < 0 or sid >= self.popenStreams.len {
+                    return EvalResult{ val = EvalVal{ kind = .int_v, intVal = 0, isUnsigned = true, typeId = ir_types.TYPE_USIZE } };
+                }
+                st : *PopenStream = *self.popenStreams.items[sid];
+                rem := st.data.len - st.pos;
+                want := sz * cnt;
+                take := if want < rem then want else rem;
+                if take <= 0 {
+                    return EvalResult{ val = EvalVal{ kind = .int_v, intVal = 0, isUnsigned = true, typeId = ir_types.TYPE_USIZE } };
+                }
+                chunk := st.data[st.pos .. st.pos + take];
+                if !self.fsWriteBackBytes(br.val, chunk, take) {
+                    self.errMsg = "@run: invalid buffer pointer in fread";
+                    return EvalResult{ flow = .failed };
+                }
+                st.pos += take;
+                return EvalResult{ val = EvalVal{ kind = .int_v, intVal = take / sz, isUnsigned = true, typeId = ir_types.TYPE_USIZE } };
+            }
+            if slice.equal(name, "pclose") and argsRange.len >= 1 {
+                strr := self.evalNode(callModId, callScopeId, callTree.nodeIds.items[argsRange.start as i64], env);
+                if strr.flow != .normal { return strr; }
+                if strr.val.kind != .ptr_v or strr.val.cellId < 0 or strr.val.cellId >= self.cells.len {
+                    return EvalResult{ val = EvalVal{ kind = .int_v, intVal = -1, typeId = ir_types.TYPE_I32 } };
+                }
+                sid := self.cells.items[strr.val.cellId].intVal;
+                if sid < 0 or sid >= self.popenStreams.len {
+                    return EvalResult{ val = EvalVal{ kind = .int_v, intVal = -1, typeId = ir_types.TYPE_I32 } };
+                }
+                return EvalResult{ val = EvalVal{ kind = .int_v, intVal = self.popenStreams.items[sid].waitStatus as i64, typeId = ir_types.TYPE_I32 } };
+            }
             self.errMsg = concat("@run cannot call extern function: ", name);
             return EvalResult{ flow = .failed };
+        }
+
+        readCStringFromVal :: (self: *Evaluator, v: EvalVal) -> ?string {
+            if v.kind == .str_v {
+                n : i64 = 0;
+                while n < v.strVal.len and v.strVal[n] != 0 { n += 1; }
+                return v.strVal[0..n];
+            }
+            if v.kind == .slice_v {
+                if s := self.evalValAsString(v) {
+                    n : i64 = 0;
+                    while n < s.len and s[n] != 0 { n += 1; }
+                    return s[0..n];
+                }
+            }
+            if v.kind == .ptr_v and v.cellId >= 0 and v.cellId < self.cells.len {
+                bc := self.cells.items[v.cellId];
+                if bc.kind == .str_v {
+                    start := v.ptrOffset;
+                    if start < 0 or start > bc.strVal.len { return null; }
+                    end := start;
+                    while end < bc.strVal.len and bc.strVal[end] != 0 { end += 1; }
+                    return bc.strVal[start..end];
+                }
+                if bc.kind == .agg_v {
+                    if v.ptrOffset < 0 { return null; }
+                    buf := List(u8).withCapacity(64);
+                    idx := v.ptrOffset;
+                    while idx < bc.elems.len {
+                        ch := (self.cells.items[bc.elems.items[idx]].intVal & 0xFF) as u8;
+                        if ch == 0 { break; }
+                        buf.append(ch);
+                        idx += 1;
+                    }
+                    return buf.items;
+                }
+            }
+            return null;
         }
 
         findNamedTypeAnyScope :: (self: *Evaluator, scopeId: u32, name: string) -> ?u32 {
@@ -4926,23 +5094,7 @@ sema_ct :: scope {
                 return self.evalMemCmp(modId, scopeId, argsRange, env);
             }
             if slice.equal(nm, "@buildOptions") {
-                if bc := self.buildOptCell {
-                    return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = bc } };
-                }
-                mainPath := if self.ctx.graph.modules.len > 0 then self.ctx.graph.modules.items[0].path else ".";
-                bo := EvalVal{ kind = .agg_v };
-                if boTid := self.findNamedTypeAnyScope(scopeId, "@BuildOptions") {
-                    bo = self.makeDefaultStructVal(boTid);
-                }
-                self.setFieldInVal(*bo, "mainDir", EvalVal{ kind = .str_v, strVal = dirNameOf(mainPath), typeId = ir_types.TYPE_STRING });
-                si : i64 = 0;
-                while si < self.ctx.buildOptSnapshot.len {
-                    bf := self.ctx.buildOptSnapshot.items[si];
-                    self.setFieldInVal(*bo, bf.name, self.comptimeToEvalVal(bf.val));
-                    si += 1;
-                }
-                bc := self.allocCell(bo);
-                self.buildOptCell = bc;
+                bc := self.materializeBuildOptions(scopeId);
                 return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = bc } };
             }
             if slice.equal(nm, "@onBuild") and argsRange.len == 1 {
@@ -4951,6 +5103,57 @@ sema_ct :: scope {
                 if cbr.val.kind != .fn_v {
                     self.errMsg = "comptime onBuild: cb arg is not a function value";
                     return EvalResult{ flow = .failed };
+                }
+                fnNode := cbr.val.structNodeId ?? {
+                    self.errMsg = "comptime onBuild: cb arg is not a function value";
+                    return EvalResult{ flow = .failed };
+                };
+                self.ctx.postLinkCallback = sema_ctx.PostLinkCallback{
+                    modId = cbr.val.structModId,
+                    scopeId = cbr.val.structScopeId,
+                    nodeId = fnNode,
+                    isLambda = cbr.val.boolVal,
+                };
+                return EvalResult{ val = EvalVal{ kind = .void_v } };
+            }
+            if slice.equal(nm, "@emitObject") and argsRange.len == 0 {
+                if !self.ctx.postLinkState.active {
+                    self.errMsg = "comptime emitObject: no build hooks installed (emit is a post-codegen-only action)";
+                    return EvalResult{ flow = .failed };
+                }
+                return EvalResult{ val = EvalVal{ kind = .str_v, strVal = concat(self.ctx.postLinkState.binaryPath, ".o"), typeId = ir_types.TYPE_STRING } };
+            }
+            if slice.equal(nm, "@cObjectPaths") and argsRange.len == 0 {
+                if !self.ctx.postLinkState.active {
+                    self.errMsg = "comptime cObjectPaths: no build config threaded into the VM";
+                    return EvalResult{ flow = .failed };
+                }
+                return EvalResult{ val = self.makeStringListVal(scopeId, self.ctx.postLinkState.cObjectPaths.items) };
+            }
+            if slice.equal(nm, "@linkLibraries") and argsRange.len == 0 {
+                if !self.ctx.postLinkState.active {
+                    self.errMsg = "comptime linkLibraries: no build config threaded into the VM";
+                    return EvalResult{ flow = .failed };
+                }
+                return EvalResult{ val = self.makeStringListVal(scopeId, self.ctx.postLinkState.linkLibraries.items) };
+            }
+            if slice.equal(nm, "@buildFlags") and argsRange.len == 0 {
+                if !self.ctx.postLinkState.active {
+                    self.errMsg = "comptime buildFlags: no build config";
+                    return EvalResult{ flow = .failed };
+                }
+                return EvalResult{ val = self.makeStringListVal(scopeId, self.ctx.postLinkState.buildFlags.items) };
+            }
+            if slice.equal(nm, "@link") and argsRange.len == 6 {
+                if !self.ctx.postLinkState.active {
+                    self.errMsg = "comptime link: no build hooks installed (link is a post-codegen-only action)";
+                    return EvalResult{ flow = .failed };
+                }
+                ai : u32 = 0;
+                while ai < argsRange.len {
+                    ar := self.evalNode(modId, scopeId, tree.nodeIds.items[(argsRange.start + ai) as i64], env);
+                    if ar.flow != .normal { return ar; }
+                    ai += 1;
                 }
                 return EvalResult{ val = EvalVal{ kind = .void_v } };
             }
@@ -5926,6 +6129,103 @@ sema_ct :: scope {
             agg.fields.append(FieldSlot{ name = fname, cellId = self.allocCell(v) });
         }
 
+        findFieldCell :: (agg: *EvalVal, fname: string) -> ?i64 {
+            i : i64 = 0;
+            while i < agg.fields.len {
+                if fnm := agg.fields.items[i].name {
+                    if slice.equal(fnm, fname) { return agg.fields.items[i].cellId; }
+                }
+                i += 1;
+            }
+            return null;
+        }
+
+        findStringListType :: (self: *Evaluator, scopeId: u32) -> ?u32 {
+            tt := *self.ctx.irMod.types;
+            if boTid := self.findNamedTypeAnyScope(scopeId, "@BuildOptions") {
+                _ = self.ensureStructFieldsReady(boTid);
+                tr := tt.types.items[boTid as i64];
+                fi : i64 = 0;
+                while fi < tr.fields.len {
+                    if slice.equal(tt.getString(tr.fields.items[fi].name), "linkFlags") {
+                        return tr.fields.items[fi].ty;
+                    }
+                    fi += 1;
+                }
+            }
+            return null;
+        }
+
+        makeStringListVal :: (self: *Evaluator, scopeId: u32, items: []string) -> EvalVal {
+            tt := *self.ctx.irMod.types;
+            strSliceTy := tt.sliceOf(ir_types.TYPE_STRING, ir_types.TYPE_I64, null);
+            listVal := if listTy := self.findStringListType(scopeId) {
+                self.makeDefaultStructVal(listTy)
+            } else {
+                EvalVal{ kind = .agg_v }
+            };
+            backing := EvalVal{ kind = .agg_v };
+            strSz := tt.sizeOf(ir_types.TYPE_STRING) as i64;
+            backing.elemStride = if strSz > 0 then strSz else 16;
+            i : i64 = 0;
+            while i < items.len {
+                backing.elems.append(self.allocCell(EvalVal{ kind = .str_v, strVal = items[i], typeId = ir_types.TYPE_STRING }));
+                i += 1;
+            }
+            bc : ?i64 = if items.len > 0 then self.allocCell(backing) else null;
+            sl := EvalVal{ kind = .slice_v, backingCell = bc, ptrOffset = 0, sliceLen = items.len, typeId = strSliceTy };
+            self.setFieldInVal(*listVal, "items", sl);
+            self.setFieldInVal(*listVal, "cap", EvalVal{ kind = .int_v, intVal = items.len, typeId = ir_types.TYPE_I64 });
+            return listVal;
+        }
+
+        materializeBuildOptions :: (self: *Evaluator, scopeId: u32) -> i64 {
+            if bc := self.buildOptCell {
+                return bc;
+            }
+            mainPath := if self.ctx.graph.modules.len > 0 then self.ctx.graph.modules.items[0].path else ".";
+            bo := EvalVal{ kind = .agg_v };
+            if boTid := self.findNamedTypeAnyScope(scopeId, "@BuildOptions") {
+                bo = self.makeDefaultStructVal(boTid);
+            }
+            self.setFieldInVal(*bo, "mainDir", EvalVal{ kind = .str_v, strVal = dirNameOf(mainPath), typeId = ir_types.TYPE_STRING });
+            si : i64 = 0;
+            while si < self.ctx.buildOptSnapshot.len {
+                bf := self.ctx.buildOptSnapshot.items[si];
+                restoredList := false;
+                match bf.val {
+                    case .slice_v: |_| {
+                        if fCell := Evaluator.findFieldCell(*bo, bf.name) {
+                            listVal := self.cells.items[fCell];
+                            if listVal.kind == .agg_v and Evaluator.findFieldCell(*listVal, "items") != null and Evaluator.findFieldCell(*listVal, "cap") != null {
+                                sl := self.comptimeToEvalVal(bf.val);
+                                self.setFieldInVal(*listVal, "items", sl);
+                                self.setFieldInVal(*listVal, "cap", EvalVal{ kind = .int_v, intVal = sl.sliceLen, typeId = ir_types.TYPE_I64 });
+                                self.cells.items[fCell] = listVal;
+                                restoredList = true;
+                            }
+                        }
+                    }
+                    else: {}
+                }
+                if !restoredList {
+                    self.setFieldInVal(*bo, bf.name, self.comptimeToEvalVal(bf.val));
+                }
+                si += 1;
+            }
+            if self.ctx.postLinkState.active {
+                self.setFieldInVal(*bo, "binaryPath", EvalVal{ kind = .str_v, strVal = self.ctx.postLinkState.binaryPath, typeId = ir_types.TYPE_STRING });
+                self.setFieldInVal(*bo, "outputPath", EvalVal{ kind = .str_v, strVal = self.ctx.postLinkState.outputPath, typeId = ir_types.TYPE_STRING });
+                self.setFieldInVal(*bo, "targetTriple", EvalVal{ kind = .str_v, strVal = self.ctx.postLinkState.targetTriple, typeId = ir_types.TYPE_STRING });
+                if self.ctx.postLinkState.targetFrameworks.len > 0 {
+                    self.setFieldInVal(*bo, "targetFrameworks", self.makeStringListVal(scopeId, self.ctx.postLinkState.targetFrameworks.items));
+                }
+            }
+            bc := self.allocCell(bo);
+            self.buildOptCell = bc;
+            return bc;
+        }
+
         flushBuildOptions :: (self: *Evaluator) {
             bc := self.buildOptCell ?? return;
             bo := self.cells.items[bc];
@@ -5933,10 +6233,29 @@ sema_ct :: scope {
             while fi < bo.fields.len {
                 fs := bo.fields.items[fi];
                 if fnm := fs.name {
-                    cv := self.evalValToComptime(self.cells.items[fs.cellId]);
-                    match cv {
-                        case .none: {}
-                        else: { self.ctx.setBuildOptField(fnm, cv); }
+                    fv := self.cells.items[fs.cellId];
+                    flushedList := false;
+                    if fv.kind == .agg_v and Evaluator.findFieldCell(*fv, "allocator") != null {
+                        if itemsCell := Evaluator.findFieldCell(*fv, "items") {
+                            itemsVal := self.cells.items[itemsCell];
+                            if itemsVal.kind == .slice_v {
+                                cv := self.evalValToComptime(itemsVal);
+                                match cv {
+                                    case .none: {}
+                                    else: {
+                                        self.ctx.setBuildOptField(fnm, cv);
+                                        flushedList = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !flushedList {
+                        cv := self.evalValToComptime(fv);
+                        match cv {
+                            case .none: {}
+                            else: { self.ctx.setBuildOptField(fnm, cv); }
+                        }
                     }
                 }
                 fi += 1;
@@ -7177,21 +7496,22 @@ sema_ct :: scope {
                     dd := tree.destructureDecls.items[idx as i64];
                     r := self.evalNode(modId, scopeId, dd.value, env);
                     if r.flow == .raised {
-                        if dd.names.len == 2 {
-                            n0 := tree.strings.items[dd.names.start as i64];
-                            n1 := tree.strings.items[(dd.names.start + 1) as i64];
-                            if !slice.equal(n0, "_") {
-                                env.append(Binding{ name = n0, cellId = self.allocCell(EvalVal{ kind = .int_v, intVal = 0 }) });
-                            }
-                            if !slice.equal(n1, "_") {
-                                env.append(Binding{ name = n1, cellId = self.allocCell(self.cloneVal(r.val)) });
+                        if dd.names.len >= 2 {
+                            ni : u32 = 0;
+                            while ni < dd.names.len {
+                                nm := tree.strings.items[(dd.names.start + ni) as i64];
+                                if !slice.equal(nm, "_") {
+                                    ev := if ni + 1 == dd.names.len then self.cloneVal(r.val) else EvalVal{ kind = .int_v, intVal = 0 };
+                                    env.append(Binding{ name = nm, cellId = self.allocCell(ev) });
+                                }
+                                ni += 1;
                             }
                             return EvalResult{ val = EvalVal{ kind = .void_v } };
                         }
                         return r;
                     }
                     if r.flow != .normal { return r; }
-                    if dd.names.len == 2 and r.val.kind != .agg_v {
+                    if (r.fromFailable and dd.names.len == 2) or (dd.names.len == 2 and r.val.kind != .agg_v) {
                         n0 := tree.strings.items[dd.names.start as i64];
                         n1 := tree.strings.items[(dd.names.start + 1) as i64];
                         if !slice.equal(n0, "_") {
@@ -7207,7 +7527,9 @@ sema_ct :: scope {
                         nm := tree.strings.items[(dd.names.start + ni) as i64];
                         if !slice.equal(nm, "_") {
                             ev := EvalVal{ kind = .int_v, intVal = 0 };
-                            if r.val.kind == .agg_v {
+                            if r.fromFailable and ni + 1 == dd.names.len {
+                                ev = EvalVal{ kind = .err_v, intVal = 0 };
+                            } else if r.val.kind == .agg_v {
                                 if (ni as i64) < r.val.fields.len {
                                     ev = self.cloneVal(self.cells.items[r.val.fields.items[ni as i64].cellId]);
                                 } else if (ni as i64) < r.val.elems.len {
@@ -7540,6 +7862,7 @@ sema_ct :: scope {
                 }
                 case .try_expr: |inner| {
                     r := self.evalNode(modId, scopeId, inner, env);
+                    if r.flow == .normal { r.fromFailable = false; }
                     return r;
                 }
                 case .catch_expr: |idx| {
@@ -9290,6 +9613,63 @@ sema_ct :: scope {
             }
             return;
         }
+    }
+
+    evalPostLinkCallback :: (ctx: *sema_ctx.SemaCtx, cb: sema_ctx.PostLinkCallback) -> PostLinkResult {
+        ev := Evaluator{ ctx = ctx };
+        defer ev.deinit();
+        boCell := ev.materializeBuildOptions(cb.scopeId);
+        optArg := EvalVal{ kind = .ptr_v, cellId = boCell };
+        tree := ctx.treeOf(cb.modId);
+        paramsRange := ast.SliceRange{};
+        bodyNode : ast.NodeId = 0;
+        if cb.isLambda {
+            match tree.nodes.items[cb.nodeId as i64].data {
+                case .lambda: |li| {
+                    lam := tree.lambdas.items[li as i64];
+                    paramsRange = lam.params;
+                    bodyNode = lam.body;
+                }
+                else: return .err("post-link callback is not a function");
+            }
+        } else {
+            match tree.nodes.items[cb.nodeId as i64].data {
+                case .fn_decl: |fi| {
+                    fd := tree.fnDecls.items[fi as i64];
+                    paramsRange = fd.params;
+                    bodyNode = fd.body;
+                }
+                else: return .err("post-link callback is not a function");
+            }
+        }
+        fnEnv := List(Binding).withCapacity((paramsRange.len as i64) + 2);
+        defer fnEnv.deinit();
+        pi : u32 = 0;
+        while pi < paramsRange.len {
+            p := tree.params.items[(paramsRange.start + pi) as i64];
+            if pi == 0 {
+                fnEnv.append(Binding{ name = p.name, cellId = ev.allocCell(optArg) });
+            } else if defNode := p.default_expr {
+                dr := ev.evalNode(cb.modId, cb.scopeId, defNode, *fnEnv);
+                if dr.flow != .normal {
+                    return .err(ev.errMsg ?? "post-link callback default argument evaluation failed");
+                }
+                fnEnv.append(Binding{ name = p.name, cellId = ev.allocCell(dr.val) });
+            } else {
+                return .err("post-link callback expects more than one required argument");
+            }
+            pi += 1;
+        }
+        res := ev.evalNode(cb.modId, cb.scopeId, bodyNode, *fnEnv);
+        ev.flushBuildOptions();
+        if res.flow == .raised {
+            msg := if res.val.strVal.len > 0 then concat("post-link callback raised uncaught error: ", res.val.strVal) else "post-link callback raised uncaught error";
+            return .err(msg);
+        }
+        if res.flow != .normal and res.flow != .returned {
+            return .err(ev.errMsg ?? "post-link callback evaluation failed");
+        }
+        return .ok(ev.isTruthy(res.val));
     }
 
     private hasConcreteSourceTypeAuthor :: (ctx: *sema_ctx.SemaCtx, name: string) -> bool {

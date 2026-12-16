@@ -105,6 +105,16 @@ driver_cli :: scope {
             res: sema_lower.LowerResult;
         }
 
+        private PostLinkThreadJob :: struct {
+            ctx: Context;
+            low: *sema_lower.LoweredProgram;
+            binaryPath: string;
+            outputPath: string;
+            targetTriple: string;
+            cObjPaths: []string;
+            errMsg: ?string;
+        }
+
         private lowerThreadEntry :: (raw: *void) -> *void @abi(.c) {
             job := @reinterpret(*LowerThreadJob, raw);
             push job.ctx {
@@ -115,6 +125,51 @@ driver_cli :: scope {
                 }
             }
             return @reinterpret(*void, 0 as usize);
+        }
+
+        private postLinkThreadEntry :: (raw: *void) -> *void @abi(.c) {
+            job := @reinterpret(*PostLinkThreadJob, raw);
+            push job.ctx {
+                job.errMsg = sema_lower.runPostLink(job.low, job.binaryPath, job.outputPath, job.targetTriple, job.cObjPaths);
+            }
+            return @reinterpret(*void, 0 as usize);
+        }
+    }
+
+    private runPostLinkWithSizedStack :: (
+        low: *sema_lower.LoweredProgram,
+        binaryPath: string,
+        outputPath: string,
+        targetTriple: string,
+        cObjPaths: []string,
+    ) -> ?string {
+        inline if @host.os == .linux {
+            return sema_lower.runPostLink(low, binaryPath, outputPath, targetTriple, cObjPaths);
+        } else {
+            attrBuf : [16]u64 = .[ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
+            attrPtr := @reinterpret(*void, *attrBuf[0]);
+            if cPthreadAttrInit(attrPtr) != 0 {
+                return "cannot initialize post-link thread attributes";
+            }
+            defer { _ = cPthreadAttrDestroy(attrPtr); }
+            if cPthreadAttrSetStackSize(attrPtr, LOWER_STACK_BYTES as usize) != 0 {
+                return "cannot size post-link thread stack";
+            }
+            job := PostLinkThreadJob{
+                ctx = context,
+                low = low,
+                binaryPath = binaryPath,
+                outputPath = outputPath,
+                targetTriple = targetTriple,
+                cObjPaths = cObjPaths,
+                errMsg = null,
+            };
+            tid : usize = 0;
+            if c.pthread_create(*tid, attrPtr, postLinkThreadEntry, @reinterpret(*void, *job)) != 0 {
+                return "cannot start the post-link thread";
+            }
+            _ = c.pthread_join(tid, null);
+            return job.errMsg;
         }
     }
 
@@ -646,6 +701,7 @@ driver_cli :: scope {
         optFlag: string,
         dstPath: string,
         tmpSeq: *i64,
+        keepObjsOut: ?*List(string),
     ) {
         llText := compileToLl(decoded, tgt);
         tmpLl := concat(dstPath, ".ll");
@@ -660,10 +716,16 @@ driver_cli :: scope {
                 fail(msg);
             }
         }
-        defer cimport.cleanupObjects(*compiledC.objPaths);
+        keepObjs := keepObjsOut != null;
+        defer {
+            if !keepObjs {
+                cimport.cleanupObjects(*compiledC.objPaths);
+            }
+        }
 
         clangPath := cimport.findClang() ?? {
             cimport.removeFile(tmpLl);
+            cimport.cleanupObjects(*compiledC.objPaths);
             fail("cannot find clang (set CLANG or install clang-22)");
         };
         defer mem.free(context.allocator, clangPath);
@@ -700,11 +762,26 @@ driver_cli :: scope {
         cimport.removeFile(tmpLl);
         match st {
             case .exited: |code| {
-                if code != 0 { fail("clang failed to link LLVM IR"); }
+                if code != 0 {
+                    cimport.cleanupObjects(*compiledC.objPaths);
+                    fail("clang failed to link LLVM IR");
+                }
             }
-            case .signaled: |_| fail("clang terminated by signal");
-            case .spawn_err: fail("failed to spawn clang");
-            case .wait_err: fail("failed waiting for clang");
+            case .signaled: |_| {
+                cimport.cleanupObjects(*compiledC.objPaths);
+                fail("clang terminated by signal");
+            }
+            case .spawn_err: {
+                cimport.cleanupObjects(*compiledC.objPaths);
+                fail("failed to spawn clang");
+            }
+            case .wait_err: {
+                cimport.cleanupObjects(*compiledC.objPaths);
+                fail("failed waiting for clang");
+            }
+        }
+        if outList := keepObjsOut {
+            outList.* = compiledC.objPaths;
         }
     }
 
@@ -719,6 +796,7 @@ driver_cli :: scope {
         optFlag: string,
         dstPath: string,
         tmpSeq: *i64,
+        keepObjsOut: ?*List(string),
     ) {
         if chosenBackend == .native {
             if cimport.hasSources(graph.cImportUnits.items) {
@@ -727,14 +805,14 @@ driver_cli :: scope {
                 }
                 tripleStr := llvm_target.hostDefaultTriple();
                 tgt := llvm_target.resolve(tripleStr) ?? fail(concat("unsupported target triple: ", tripleStr));
-                linkLlvmToExe(decoded, graph, *tgt, false, optFlag, dstPath, tmpSeq);
+                linkLlvmToExe(decoded, graph, *tgt, false, optFlag, dstPath, tmpSeq, keepObjsOut);
                 return;
             }
             compileToNativeElf(decoded, chosenArch, dstPath);
             return;
         }
         tgt := llvmTgt?!;
-        linkLlvmToExe(decoded, graph, *tgt, explicitTarget, optFlag, dstPath, tmpSeq);
+        linkLlvmToExe(decoded, graph, *tgt, explicitTarget, optFlag, dstPath, tmpSeq, keepObjsOut);
     }
 
     private chooseBackend :: (backend: ?Backend, arch: ?Arch, rawTarget: ?string) -> Backend {
@@ -1160,12 +1238,11 @@ driver_cli :: scope {
                     scopeNames = t.scopeNames.items,
                     testNodeId = t.nodeId,
                 });
-                irMod : ir_mod.IrModule = .{};
-                match lowRes {
-                    case .ok: |m| { irMod = m; }
+                low := match lowRes {
+                    case .ok: |lp| lp;
                     case .err: |msg| fail(msg);
-                }
-                bytes := ir_ser.encodeModule(*irMod);
+                };
+                bytes := ir_ser.encodeModule(low.irMod);
                 decoded := decodeEncodedIr(bytes.items);
                 tmpBin := cimport.nextTempPath("test", tmpSeq);
                 emitExecutable(
@@ -1179,6 +1256,7 @@ driver_cli :: scope {
                     optFlag,
                     tmpBin,
                     tmpSeq,
+                    null,
                 );
                 bytes.deinit();
 
@@ -1561,13 +1639,12 @@ driver_cli :: scope {
         }
 
         lowRes := lowerWithSizedStack(*graph, null);
-        irMod : ir_mod.IrModule = .{};
-        match lowRes {
-            case .ok: |m| { irMod = m; }
+        low := match lowRes {
+            case .ok: |lp| lp;
             case .err: |msg| fail(msg);
-        }
+        };
 
-        bytes := ir_ser.encodeModule(*irMod);
+        bytes := ir_ser.encodeModule(low.irMod);
         defer bytes.deinit();
         decoded := decodeEncodedIr(bytes.items);
 
@@ -1608,19 +1685,29 @@ driver_cli :: scope {
                 fail("native backend does not support linking @import c @source files; use build --backend llvm");
             }
             compileToNativeElf(*decoded, chosenArch, dstPath);
+            emptyObjs : [0]string = .[];
+            if errMsg := runPostLinkWithSizedStack(*low, dstPath, dstPath, impTarget.triple, emptyObjs[0..0]) {
+                cimport.removeFile(dstPath);
+                fail(errMsg);
+            }
             return;
         }
 
         if cmd == .build {
             ownedOut : ?string = null;
             dstPath := outPath ?? {
-                d := deriveOutputName(srcPath);
-                ownedOut = d;
-                d
+                if boOut := low.ctx.getBuildOptString("outputPath") {
+                    boOut
+                } else {
+                    d := deriveOutputName(srcPath);
+                    ownedOut = d;
+                    d
+                }
             };
             defer {
                 if o := ownedOut { mem.free(context.allocator, o); }
             }
+            cObjPaths := List(string){};
             emitExecutable(
                 *decoded,
                 *graph,
@@ -1632,7 +1719,15 @@ driver_cli :: scope {
                 optFlag,
                 dstPath,
                 tmpSeq,
+                *cObjPaths,
             );
+            tripleStr := if lt := llvmTgt { lt.triple } else { impTarget.triple };
+            postErr := runPostLinkWithSizedStack(*low, dstPath, dstPath, tripleStr, cObjPaths.items);
+            cimport.cleanupObjects(*cObjPaths);
+            if errMsg := postErr {
+                cimport.removeFile(dstPath);
+                fail(errMsg);
+            }
             return;
         }
 
@@ -1649,6 +1744,7 @@ driver_cli :: scope {
             optFlag,
             tmpBin,
             tmpSeq,
+            null,
         );
 
         childArgv := List(string).withCapacity(runArgs.len + 1);
