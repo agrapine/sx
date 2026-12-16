@@ -494,6 +494,11 @@ check_reject "cvar_indirect_default_fn_tail" "$NEG/cvar_indirect_default_fn_tail
 check_reject "bare_slot_capturing_lambda" "$NEG/bare_slot_capturing_lambda.sx" "a capturing closure cannot be passed as a bare function pointer"
 check_reject "bare_slot_failable_lambda" "$NEG/bare_slot_failable_lambda.sx" "failable closure cannot be assigned to a non-failable function-type slot; extern code can't observe the error channel — handle the error in a wrapper closure that absorbs it"
 check_reject "opt_bare_fn_unannot_lambda" "$NEG/opt_bare_fn_unannot_lambda.sx" "cannot infer type of lambda parameter 'x'; annotate it or use the lambda where a closure type is expected"
+check_reject "field_index_immutable" "examples/diagnostics/field-index-immutable.sx" "cannot assign through constant"
+check_reject "const_write_rejected"  "examples/diagnostics/1162-diagnostics-const-write-rejected.sx" "cannot assign through constant"
+check_reject "named_return_must_set" "examples/types/0206-types-named-return-must-set.sx" "may be unset"
+check_reject "named_return_cond_unset" "examples/types/0208-types-named-return-conditional-unset.sx" "may be unset"
+check_reject "named_return_param_collision" "examples/types/0211-types-named-return-param-collision.sx" "collides with a parameter"
 
 EXTRA_DIR="$WORK/extra"
 mkdir -p "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle"
@@ -931,6 +936,7 @@ cases = [
     "examples/basic/2841-basic-slice-header-word-place.sx",
     "examples/basic/2139-basic-match-header.sx",
     "examples/basic/2065-basic-whitespace-is-syntax.sx",
+    "examples/basic/2076-basic-pure-failable-body-forms.sx",
     "examples/basic/an-inferred-return-reads-a-return-inside-an-expression.sx",
     "examples/types/type-defaults-to-void.sx",
     "examples/types/generic-struct-sets-its-default-through-impl-default.sx",
@@ -940,7 +946,21 @@ cases = [
     "examples/types/a-self-block-runs-on-the-slot-its-literal-built.sx",
     "examples/types/global-any-null-and-default-compare-as-null.sx",
     "examples/types/anonymous-struct-coercion-is-positional.sx",
+    "examples/types/0104-types-union.sx",
+    "examples/types/0118-types-type-all-interactions.sx",
+    "examples/types/0121-types-types.sx",
+    "examples/types/0166-types-union-promoted-member-lvalue.sx",
+    "examples/types/0180-types-struct-const-globals.sx",
+    "examples/types/0182-types-cast-compound-types.sx",
+    "examples/types/0205-types-named-return-locals.sx",
+    "examples/types/0207-types-named-return-defaults.sx",
     "examples/types/0210-types-multi-return-name-order.sx",
+    "examples/types/0218-types-multi-return-generic-named.sx",
+    "examples/types/2864-types-untyped-shift-takes-context-type.sx",
+    "examples/types/a-field-the-literal-supplies-needs-no-default.sx",
+    "examples/types/named-return-slots-synthesize-after-control-tail.sx",
+    "examples/types/negated-zero-float-keeps-its-sign-bit.sx",
+    "examples/types/open-ended-slice-of-terminated-array-keeps-its-sentinel.sx",
     "examples/types/unterminated-array-decays-to-many-pointer-at-call.sx",
     "examples/protocols/2922-protocols-interface-call-passes-a-small-aggregate.sx",
     "examples/protocols/2128-protocols-void-param-pointer-sources.sx",
@@ -948,6 +968,7 @@ cases = [
     "examples/generics/2837-generics-optional-parameter-binds-payload.sx",
     "examples/generics/declarations-nested-in-a-generic-read-its-parameter.sx",
     "examples/generics/called-function-reads-its-file-over-generic-caller-parameter.sx",
+    "examples/comptime/2080-comptime-inline-body-exit-shapes.sx",
     "examples/comptime/inline-for-over-types-declares-a-body-local-function-for-each-type.sx",
     "examples/comptime/run-returns-vector-with-its-lanes.sx",
     "examples/closures/0302-closures-closures.sx",
@@ -959,13 +980,17 @@ cases = [
     "examples/closures/a-pure-failable-lambda-returns-its-match-tail-error.sx",
     "examples/optionals/2259-optionals-terminated-slice-field-layout.sx",
     "examples/optionals/optional-to-optional-conversion-copies-payload.sx",
+    "examples/optionals/an-optional-destination-types-the-operands-of-an-operator-as-its-payload.sx",
     "examples/packs/a-slice-variadic-converts-each-argument-to-its-element.sx",
     "examples/errors/1029-errors-failable-default-chain-propagate.sx",
     "examples/errors/1026-errors-failable-main.sx",
     "examples/errors/1033-errors-caller-site.sx",
     "examples/errors/1036-errors-failable-smoke.sx",
     "examples/errors/1040-errors-failable-closure-composition.sx",
+    "examples/errors/an-error-set-with-no-members-is-the-empty-set.sx",
     "examples/modules/2088-modules-namespaced-site-names-its-module.sx",
+    "examples/modules/2900-modules-hashmap-slice-keys-hash-by-content.sx",
+    "examples/modules/own-declaration-hides-flat-import-of-another-kind.sx",
 ]
 
 oracle_results = {}
