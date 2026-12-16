@@ -403,6 +403,7 @@ check_reject "caller_i64_no_import" "$NEG/caller_i64_no_import.sx"              
 check_reject "c_int_shadow_ambig"  "$NEG/c_int_shadow/main.sx"                                       "ambiguous"
 check_reject "dir_file_ambiguous"  "examples/diagnostics/1158-diagnostics-import-dir-file-ambiguous.sx" "ambiguous import"
 check_reject "multi_return_name_invalid" "examples/types/0214-types-multi-return-name-invalid.sx" "does not name any return slot"
+check_reject "unterm_array_init_many_ptr" "examples/types/unterminated-array-initializer-to-many-pointer-rejected.sx" "type mismatch"
 
 EXTRA_DIR="$WORK/extra"
 mkdir -p "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle"
@@ -839,6 +840,7 @@ cases = [
     "examples/types/global-any-null-and-default-compare-as-null.sx",
     "examples/types/anonymous-struct-coercion-is-positional.sx",
     "examples/types/0210-types-multi-return-name-order.sx",
+    "examples/types/unterminated-array-decays-to-many-pointer-at-call.sx",
     "examples/protocols/2922-protocols-interface-call-passes-a-small-aggregate.sx",
     "examples/protocols/2128-protocols-void-param-pointer-sources.sx",
     "examples/protocols/0824-protocols-same-name-method-wrapped-own-wins.sx",
