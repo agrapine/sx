@@ -887,7 +887,113 @@ sema_iface :: scope {
         return wfid;
     }
 
-    private implSatisfiesContract :: (ctx: *sema_ctx.SemaCtx, ifaceModId: u32, ifaceScopeId: u32, ifaceNodeId: ast.NodeId, imp: symbols.ImplEntry, concreteTy: u32, ifaceTyOpt: ?u32) -> bool {
+    private ContractFailKind :: enum u8 {
+        missing = 0;
+        type_params = 1;
+        missing_receiver = 2;
+        arity = 3;
+        param_type = 4;
+        return_type = 5;
+    }
+
+    private ContractFail :: struct {
+        kind: ContractFailKind = .missing;
+        methodName: string = "";
+        paramName: string = "";
+        wantCount: i64 = 0;
+        gotCount: i64 = 0;
+        wantTy: u32 = 0;
+        gotTy: u32 = 0;
+    }
+
+    private ContractResult :: enum {
+        ok;
+        failed: ContractFail;
+        error_reported;
+    }
+
+    private formatContractFailure :: (tt: *ir_types.TypeTable, concreteTy: u32, ifaceTy: u32, fail: ContractFail) -> string {
+        concrete := tt.formatTypeName(concreteTy);
+        proto := tt.formatTypeName(ifaceTy);
+        buf := List(u8).withCapacity(192);
+        buf.append('\'');
+        ir_types.appendStr(*buf, concrete);
+        ir_types.appendStr(*buf, "' does not implement interface '");
+        ir_types.appendStr(*buf, proto);
+        ir_types.appendStr(*buf, "': ");
+        match fail.kind {
+            case .missing: {
+                ir_types.appendStr(*buf, "no `impl ");
+                ir_types.appendStr(*buf, proto);
+                ir_types.appendStr(*buf, " for ");
+                ir_types.appendStr(*buf, concrete);
+                ir_types.appendStr(*buf, "` provides method '");
+                ir_types.appendStr(*buf, fail.methodName);
+                ir_types.appendStr(*buf, "' (handle coercion is impl-driven — a plain or `ufcs` free function with a matching receiver does not satisfy an interface)");
+            }
+            case .type_params: {
+                ir_types.appendStr(*buf, "method '");
+                ir_types.appendStr(*buf, fail.methodName);
+                ir_types.appendStr(*buf, "' has a mismatched signature — an interface-method impl must not introduce its own type parameters (e.g. `$T: Type`); it must match the interface's signature exactly");
+            }
+            case .missing_receiver: {
+                ir_types.appendStr(*buf, "method '");
+                ir_types.appendStr(*buf, fail.methodName);
+                ir_types.appendStr(*buf, "' takes no receiver");
+            }
+            case .arity: {
+                ir_types.appendStr(*buf, "method '");
+                ir_types.appendStr(*buf, fail.methodName);
+                ir_types.appendStr(*buf, "' expects ");
+                ir_types.appendI64(*buf, fail.wantCount);
+                ir_types.appendStr(*buf, if fail.wantCount == 1 then " parameter (after self), but the impl declares " else " parameters (after self), but the impl declares ");
+                ir_types.appendI64(*buf, fail.gotCount);
+            }
+            case .param_type: {
+                wantName := tt.formatTypeName(fail.wantTy);
+                gotName := tt.formatTypeName(fail.gotTy);
+                ir_types.appendStr(*buf, "method '");
+                ir_types.appendStr(*buf, fail.methodName);
+                ir_types.appendStr(*buf, "' has a mismatched signature — parameter");
+                if fail.paramName.len > 0 {
+                    ir_types.appendStr(*buf, " '");
+                    ir_types.appendStr(*buf, fail.paramName);
+                    buf.append('\'');
+                }
+                ir_types.appendStr(*buf, ": required '");
+                ir_types.appendStr(*buf, wantName);
+                ir_types.appendStr(*buf, "', impl '");
+                ir_types.appendStr(*buf, gotName);
+                buf.append('\'');
+                if slice.equal(wantName, gotName) {
+                    ir_types.appendStr(*buf, " (same spelling, distinct nominal declarations)");
+                }
+                ir_types.appendStr(*buf, " (an interface-method impl must match the interface's declared types exactly, with `Self` written as `");
+                ir_types.appendStr(*buf, concrete);
+                ir_types.appendStr(*buf, "`)");
+            }
+            case .return_type: {
+                wantName := tt.formatTypeName(fail.wantTy);
+                gotName := tt.formatTypeName(fail.gotTy);
+                ir_types.appendStr(*buf, "method '");
+                ir_types.appendStr(*buf, fail.methodName);
+                ir_types.appendStr(*buf, "' has a mismatched signature — return type: required '");
+                ir_types.appendStr(*buf, wantName);
+                ir_types.appendStr(*buf, "', impl '");
+                ir_types.appendStr(*buf, gotName);
+                buf.append('\'');
+                if slice.equal(wantName, gotName) {
+                    ir_types.appendStr(*buf, " (same spelling, distinct nominal declarations)");
+                }
+                ir_types.appendStr(*buf, " (an interface-method impl must match the interface's declared types exactly, with `Self` written as `");
+                ir_types.appendStr(*buf, concrete);
+                ir_types.appendStr(*buf, "`)");
+            }
+        }
+        return buf.items;
+    }
+
+    private checkImplContract :: (ctx: *sema_ctx.SemaCtx, ifaceModId: u32, ifaceScopeId: u32, ifaceNodeId: ast.NodeId, imp: symbols.ImplEntry, concreteTy: u32, ifaceTyOpt: ?u32) -> ContractResult {
         savedActive := ctx.fnState.active;
         ctx.fnState.active = false;
         defer { ctx.fnState.active = savedActive; }
@@ -895,14 +1001,14 @@ sema_iface :: scope {
         ibIdx : u32 = 0;
         match impTree.nodes.items[imp.nodeId as i64].data {
             case .impl_block: |idx| { ibIdx = idx; }
-            else: return false;
+            else: return .error_reported;
         }
         ib := impTree.implBlocks.items[ibIdx as i64];
         pTree := ctx.treeOf(ifaceModId);
         pdIdx : u32 = 0;
         match pTree.nodes.items[ifaceNodeId as i64].data {
             case .interface_decl: |idx| { pdIdx = idx; }
-            else: return false;
+            else: return .error_reported;
         }
         pd := pTree.interfaceDecls.items[pdIdx as i64];
         piOpt : ?*sema_ctx.InterfaceTypeInfo = null;
@@ -946,30 +1052,50 @@ sema_iface :: scope {
                     foundNode = hit.fnNodeId;
                 }
             }
-            if ctx.hasErr() { return false; }
+            if ctx.hasErr() { return .error_reported; }
             if fnN := foundNode {
                 fTree := ctx.treeOf(foundMod);
                 match fTree.nodes.items[fnN as i64].data {
                     case .fn_decl: |fIdx| {
                         mfd := fTree.fnDecls.items[fIdx as i64];
-                        if methodIntroducesTypeParams(fTree, mfd, *foundSub) { return false; }
-                        if (mfd.params.len as i64) != (rm.params.len as i64) + 1 { return false; }
+                        if methodIntroducesTypeParams(fTree, mfd, *foundSub) {
+                            return .failed(ContractFail{ kind = .type_params, methodName = rm.name });
+                        }
+                        if mfd.params.len == 0 {
+                            return .failed(ContractFail{ kind = .missing_receiver, methodName = rm.name });
+                        }
+                        if (mfd.params.len as i64) != (rm.params.len as i64) + 1 {
+                            return .failed(ContractFail{
+                                kind = .arity,
+                                methodName = rm.name,
+                                wantCount = rm.params.len as i64,
+                                gotCount = (mfd.params.len as i64) - 1,
+                            });
+                        }
                         pi : u32 = 0;
                         while pi < rm.params.len {
                             mp := fTree.params.items[(mfd.params.start + pi + 1) as i64];
                             mpTyOpt := sema_types.resolveConcreteType(ctx, foundMod, foundScope, mp.type_expr, *foundSub);
-                            if ctx.hasErr() { return false; }
+                            if ctx.hasErr() { return .error_reported; }
                             rpTyOpt : ?u32 = null;
                             if pm := pmOpt {
                                 rpTyOpt = pm.paramTys.items[(pi + 1) as i64];
                             } else {
                                 rpNode := pTree.nodeIds.items[(rm.params.start + pi) as i64];
                                 rpTyOpt = sema_types.resolveConcreteType(ctx, ifaceModId, ifaceScopeId, rpNode, *reqSub);
-                                if ctx.hasErr() { return false; }
+                                if ctx.hasErr() { return .error_reported; }
                             }
                             if mpTy := mpTyOpt {
                                 if rpTy := rpTyOpt {
-                                    if !sema_types.sameType(tt, mpTy, rpTy) { return false; }
+                                    if !sema_types.sameType(tt, mpTy, rpTy) {
+                                        return .failed(ContractFail{
+                                            kind = .param_type,
+                                            methodName = rm.name,
+                                            paramName = mp.name,
+                                            wantTy = rpTy,
+                                            gotTy = mpTy,
+                                        });
+                                    }
                                 }
                             }
                             pi += 1;
@@ -979,13 +1105,20 @@ sema_iface :: scope {
                             reqRetOpt = pm.retTy;
                         } else if rrt := rm.return_type {
                             reqRetOpt = sema_types.resolveReturnConcreteType(ctx, ifaceModId, ifaceScopeId, rrt, *reqSub);
-                            if ctx.hasErr() { return false; }
+                            if ctx.hasErr() { return .error_reported; }
                         }
                         implRetOpt := resolveImplMethodReturnType(ctx, foundMod, foundScope, mfd, *foundSub);
-                        if ctx.hasErr() { return false; }
+                        if ctx.hasErr() { return .error_reported; }
                         if reqRet := reqRetOpt {
                             if implRet := implRetOpt {
-                                if !sema_types.sameType(tt, implRet, reqRet) { return false; }
+                                if !sema_types.sameType(tt, implRet, reqRet) {
+                                    return .failed(ContractFail{
+                                        kind = .return_type,
+                                        methodName = rm.name,
+                                        wantTy = reqRet,
+                                        gotTy = implRet,
+                                    });
+                                }
                             }
                         }
                     }
@@ -994,7 +1127,15 @@ sema_iface :: scope {
             } else if tmi := ifaceTargetMethIdx {
                 if targetPi := ctx.interfaceInfoFor(concreteTy) {
                     tpm := targetPi.methods.items[tmi as i64];
-                    if tpm.paramTys.len != (rm.params.len as i64) + 1 { return false; }
+                    if tpm.paramTys.len != (rm.params.len as i64) + 1 {
+                        gotExtra : i64 = if tpm.paramTys.len > 0 then tpm.paramTys.len - 1 else 0;
+                        return .failed(ContractFail{
+                            kind = .arity,
+                            methodName = rm.name,
+                            wantCount = rm.params.len as i64,
+                            gotCount = gotExtra,
+                        });
+                    }
                     pi : u32 = 0;
                     while pi < rm.params.len {
                         rpTyOpt : ?u32 = null;
@@ -1003,10 +1144,18 @@ sema_iface :: scope {
                         } else {
                             rpNode := pTree.nodeIds.items[(rm.params.start + pi) as i64];
                             rpTyOpt = sema_types.resolveConcreteType(ctx, ifaceModId, ifaceScopeId, rpNode, *reqSub);
-                            if ctx.hasErr() { return false; }
+                            if ctx.hasErr() { return .error_reported; }
                         }
                         if rpTy := rpTyOpt {
-                            if !sema_types.sameType(tt, tpm.paramTys.items[(pi + 1) as i64], rpTy) { return false; }
+                            gotP := tpm.paramTys.items[(pi + 1) as i64];
+                            if !sema_types.sameType(tt, gotP, rpTy) {
+                                return .failed(ContractFail{
+                                    kind = .param_type,
+                                    methodName = rm.name,
+                                    wantTy = rpTy,
+                                    gotTy = gotP,
+                                });
+                            }
                         }
                         pi += 1;
                     }
@@ -1015,18 +1164,25 @@ sema_iface :: scope {
                         reqRetOpt = pm.retTy;
                     } else if rrt := rm.return_type {
                         reqRetOpt = sema_types.resolveReturnConcreteType(ctx, ifaceModId, ifaceScopeId, rrt, *reqSub);
-                        if ctx.hasErr() { return false; }
+                        if ctx.hasErr() { return .error_reported; }
                     }
                     if reqRet := reqRetOpt {
-                        if !sema_types.sameType(tt, tpm.retTy, reqRet) { return false; }
+                        if !sema_types.sameType(tt, tpm.retTy, reqRet) {
+                            return .failed(ContractFail{
+                                kind = .return_type,
+                                methodName = rm.name,
+                                wantTy = reqRet,
+                                gotTy = tpm.retTy,
+                            });
+                        }
                     }
                 }
             } else if rm.default_body == null {
-                return false;
+                return .failed(ContractFail{ kind = .missing, methodName = rm.name });
             }
             mi += 1;
         }
-        return true;
+        return .ok;
     }
 
     private fillVtableSlot :: (ctx: *sema_ctx.SemaCtx, inst: sema_ctx.VtableInstance, mIdx: u32) -> bool {
@@ -1090,6 +1246,16 @@ sema_iface :: scope {
             fidOpt := sema_decl.ensureFunction(ctx, foundMod, foundScope, fnNode, *sub, ovName);
             ctx.fnState.active = savedActive;
             fid := fidOpt ?? return false;
+            actualRet := ctx.irMod.funcs.items[fid as i64].ret;
+            if actualRet != ir_types.TYPE_NORETURN and !sema_types.sameType(*ctx.irMod.types, actualRet, pm.retTy) {
+                ctx.setErr(formatContractFailure(*ctx.irMod.types, inst.concreteTy, inst.ifaceTy, ContractFail{
+                    kind = .return_type,
+                    methodName = pm.name,
+                    wantTy = pm.retTy,
+                    gotTy = actualRet,
+                }));
+                return false;
+            }
             slotFid := ensureVtableThunkIfNeeded(ctx, inst.ifaceTy, inst.concreteTy, mIdx, pm, fid, ovName) ?? return false;
             g2 : *sir.GlobalRec = *ctx.irMod.globals.items[inst.gid as i64];
             if iv := g2.initVal {
@@ -1119,7 +1285,7 @@ sema_iface :: scope {
         return true;
     }
 
-    ensureVtableGlobal :: (ctx: *sema_ctx.SemaCtx, ifaceTy: u32, concreteTy: u32) -> ?u32 {
+    private ensureVtableGlobalImpl :: (ctx: *sema_ctx.SemaCtx, ifaceTy: u32, concreteTy: u32, errModId: ?u32, errNid: ast.NodeId) -> ?u32 {
         keyBuf := List(u8).withCapacity(24);
         ir_types.appendU32(*keyBuf, ifaceTy);
         keyBuf.append(':');
@@ -1133,12 +1299,32 @@ sema_iface :: scope {
             return null;
         };
         imp := findImplBlock(ctx, ifaceTy, concreteTy) ?? {
+            if !ctx.hasErr() {
+                if em := errModId {
+                    if pi.methods.len > 0 {
+                        ctx.setErrAt(em, errNid, formatContractFailure(*ctx.irMod.types, concreteTy, ifaceTy, ContractFail{
+                            kind = .missing,
+                            methodName = pi.methods.items[0].name,
+                        }));
+                    }
+                }
+            }
             keyBuf.deinit();
             return null;
         };
-        if !implSatisfiesContract(ctx, pi.modId, pi.scopeId, pi.nodeId, imp, concreteTy, ifaceTy) {
-            keyBuf.deinit();
-            return null;
+        match checkImplContract(ctx, pi.modId, pi.scopeId, pi.nodeId, imp, concreteTy, ifaceTy) {
+            case .ok: {}
+            case .error_reported: {
+                keyBuf.deinit();
+                return null;
+            }
+            case .failed: |fail| {
+                if em := errModId {
+                    ctx.setErrAt(em, errNid, formatContractFailure(*ctx.irMod.types, concreteTy, ifaceTy, fail));
+                }
+                keyBuf.deinit();
+                return null;
+            }
         }
 
         vtConst := sir.ConstVal{ tag = .vtable };
@@ -1175,6 +1361,14 @@ sema_iface :: scope {
             mi += 1;
         }
         return gid;
+    }
+
+    ensureVtableGlobal :: (ctx: *sema_ctx.SemaCtx, ifaceTy: u32, concreteTy: u32) -> ?u32 {
+        return ensureVtableGlobalImpl(ctx, ifaceTy, concreteTy, null, 0);
+    }
+
+    ensureVtableGlobalAt :: (ctx: *sema_ctx.SemaCtx, ifaceTy: u32, concreteTy: u32, modId: u32, nid: ast.NodeId) -> ?u32 {
+        return ensureVtableGlobalImpl(ctx, ifaceTy, concreteTy, modId, nid);
     }
 
     isDefaultImplHead :: (ctx: *sema_ctx.SemaCtx, imp: symbols.ImplEntry) -> bool {
@@ -2448,8 +2642,17 @@ sema_iface :: scope {
                                 if !sema_types.sameType(tt, aTy, wantArgs[ai as i64]) { argsOk = false; break; }
                                 ai += 1;
                             }
-                            if argsOk and (wantArgs.len > 0 or implSatisfiesContract(ctx, headDecl.modId, headDecl.scopeId, headDecl.nodeId, imp, actualTy, null)) {
-                                concreteHits += 1;
+                            if argsOk {
+                                contractOk := wantArgs.len > 0;
+                                if !contractOk {
+                                    match checkImplContract(ctx, headDecl.modId, headDecl.scopeId, headDecl.nodeId, imp, actualTy, null) {
+                                        case .ok: { contractOk = true; }
+                                        else: {}
+                                    }
+                                }
+                                if contractOk {
+                                    concreteHits += 1;
+                                }
                             }
                         }
                     }
