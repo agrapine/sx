@@ -387,6 +387,89 @@ main :: () -> i32 {
 }
 EOF
 
+cat > "$NEG/cvar_indirect_arity.sx" << 'EOF'
+@import "modules/std.sx";
+Probe :: (i32, i32, ...) -> i64 @abi(.c);
+callee :: (a: i32, b: i32, ...) -> i64 @abi(.c) { (a + b) as i64 }
+main :: () -> i32 {
+    through : Probe = callee;
+    _ = through(1);
+    0
+}
+EOF
+
+cat > "$NEG/cvar_indirect_valist_escape.sx" << 'EOF'
+@import "modules/std.sx";
+Printf :: ([*:0]u8, ...) -> i32 @abi(.c);
+printf :: (fmt: [*:0]u8, ...) -> i32 @extern();
+bad :: (n: i32, ...) -> i64 @abi(.c) {
+    ap : @VaList = ---;
+    @vaStart(*ap);
+    p : Printf = printf;
+    _ = p("%p\n", *ap);
+    @vaEnd(*ap);
+    0
+}
+main :: () -> i32 { _ = bad(0); 0 }
+EOF
+
+cat > "$NEG/cvar_indirect_slice_tail.sx" << 'EOF'
+@import "modules/std.sx";
+Printf :: ([*:0]u8, ...) -> i32 @abi(.c);
+printf :: (fmt: [*:0]u8, ...) -> i32 @extern();
+main :: () -> i32 {
+    p : Printf = printf;
+    s : []u8 = "hi";
+    _ = p("%s\n", s);
+    0
+}
+EOF
+
+cat > "$NEG/cvar_indirect_default_fn_tail.sx" << 'EOF'
+@import "modules/std.sx";
+Printf :: ([*:0]u8, ...) -> i32 @abi(.c);
+printf :: (fmt: [*:0]u8, ...) -> i32 @extern();
+helper :: (x: i64) -> i64 { x }
+main :: () -> i32 {
+    p : Printf = printf;
+    f : (i64) -> i64 = helper;
+    _ = p("%p\n", f);
+    0
+}
+EOF
+
+cat > "$NEG/bare_slot_capturing_lambda.sx" << 'EOF'
+@import "modules/std.sx";
+take :: (f: (i64) -> i64) -> i64 { f(1) }
+main :: () -> i32 {
+    k := 5;
+    _ = take(|x: i64|_{ k } -> i64 x + k);
+    0
+}
+EOF
+
+cat > "$NEG/bare_slot_failable_lambda.sx" << 'EOF'
+@import "modules/std.sx";
+E :: error { Fail; }
+take :: (f: (i64) -> i64) -> i64 { f(1) }
+main :: () -> i32 {
+    _ = take(|x: i64| -> (i64, !E) { if x == 0 { raise .Fail; } x });
+    0
+}
+EOF
+
+cat > "$NEG/opt_bare_fn_unannot_lambda.sx" << 'EOF'
+@import "modules/std.sx";
+applyOpt :: (f: ?(i64) -> i64) -> i64 {
+    if cb := f { return cb(6); }
+    0
+}
+main :: () -> i32 {
+    _ = applyOpt(|x| x * 3);
+    0
+}
+EOF
+
 cat > "$NEG/box_labeled_mismatch.sx" << 'EOF'
 @import "modules/std.sx";
 Labeled :: interface { label :: (self: *Self) -> string; }
@@ -459,6 +542,15 @@ check_reject "ambig_member"        "examples/modules/2787-modules-scope-member-a
 check_reject "caller_i64_no_import" "$NEG/caller_i64_no_import.sx"                                   "type mismatch"
 check_reject "c_int_shadow_ambig"  "$NEG/c_int_shadow/main.sx"                                       "ambiguous"
 check_reject "dir_file_ambiguous"  "examples/diagnostics/1158-diagnostics-import-dir-file-ambiguous.sx" "ambiguous import"
+check_reject "multi_return_name_invalid" "examples/types/0214-types-multi-return-name-invalid.sx" "does not name any return slot"
+check_reject "unterm_array_init_many_ptr" "examples/types/unterminated-array-initializer-to-many-pointer-rejected.sx" "type mismatch"
+check_reject "cvar_indirect_arity" "$NEG/cvar_indirect_arity.sx" "'through' expects at least 2 arguments, but 1 was given"
+check_reject "cvar_indirect_valist_escape" "$NEG/cvar_indirect_valist_escape.sx" "cannot cross a C-variadic tail as '*@VaList'"
+check_reject "cvar_indirect_slice_tail" "$NEG/cvar_indirect_slice_tail.sx" "cannot cross a C-variadic tail; use a C ABI integer, 'f64', a pointer, or an '@abi(.c)' function value"
+check_reject "cvar_indirect_default_fn_tail" "$NEG/cvar_indirect_default_fn_tail.sx" "cannot cross a C-variadic tail; use a C ABI integer, 'f64', a pointer, or an '@abi(.c)' function value"
+check_reject "bare_slot_capturing_lambda" "$NEG/bare_slot_capturing_lambda.sx" "a capturing closure cannot be passed as a bare function pointer"
+check_reject "bare_slot_failable_lambda" "$NEG/bare_slot_failable_lambda.sx" "failable closure cannot be assigned to a non-failable function-type slot; extern code can't observe the error channel — handle the error in a wrapper closure that absorbs it"
+check_reject "opt_bare_fn_unannot_lambda" "$NEG/opt_bare_fn_unannot_lambda.sx" "cannot infer type of lambda parameter 'x'; annotate it or use the lambda where a closure type is expected"
 check_reject "empty_impl_missing"  "examples/protocols/0885-protocols-nominal-empty-impl-no-cross-adoption.sx" "provides method 'value'"
 check_reject "no_impl_erasure"     "examples/diagnostics/1197-diagnostics-protocol-erasure-no-impl.sx" "provides method 'speak'"
 check_reject "empty_generic_impl"  "examples/protocols/erasure-of-incomplete-generic-impl-names-missing-method.sx" "provides method 'name'"
@@ -578,6 +670,17 @@ onbuild_oracle_out="$("$SX_BIN" build "$EXTRA_DIR/onbuild_inline_if/main.sx" -o 
 onbuild_boot_out="$("$WORK/sx-boot" build "$EXTRA_DIR/onbuild_inline_if/main.sx" -o "$EXTRA_DIR/onbuild_inline_if/boot_out" 2>/dev/null)"
 if [ "$onbuild_boot_out" != "$onbuild_oracle_out" ] || [ "$onbuild_boot_out" != "survive-postlink linkFlags=1" ]; then
     echo "FAIL [onbuild_inline_if]: boot='$onbuild_boot_out' oracle='$onbuild_oracle_out'" >&2
+    exit 1
+fi
+
+cvar_oracle_bin="$EXTRA_DIR/oracle/1235-ffi-cvariadic-function-type"
+cvar_boot_bin="$EXTRA_DIR/1235-ffi-cvariadic-function-type.boot"
+sx_build examples/ffi/1235-ffi-cvariadic-function-type.sx "$cvar_oracle_bin"
+"$WORK/sx-boot" build examples/ffi/1235-ffi-cvariadic-function-type.sx -o "$cvar_boot_bin" >/dev/null
+cvar_oracle_out="$("$cvar_oracle_bin")"
+cvar_boot_out="$("$cvar_boot_bin")"
+if [ "$cvar_boot_out" != "$cvar_oracle_out" ]; then
+    echo "FAIL [1235-ffi-cvariadic-function-type]: boot='$cvar_boot_out' oracle='$cvar_oracle_out'" >&2
     exit 1
 fi
 
@@ -903,6 +1006,10 @@ cases = [
     "examples/types/impl-default-receives-destination-slot-address.sx",
     "examples/types/an-impl-default-runs-on-each-slot-it-initializes.sx",
     "examples/types/a-self-block-runs-on-the-slot-its-literal-built.sx",
+    "examples/types/global-any-null-and-default-compare-as-null.sx",
+    "examples/types/anonymous-struct-coercion-is-positional.sx",
+    "examples/types/0210-types-multi-return-name-order.sx",
+    "examples/types/unterminated-array-decays-to-many-pointer-at-call.sx",
     "examples/protocols/2922-protocols-interface-call-passes-a-small-aggregate.sx",
     "examples/protocols/2128-protocols-void-param-pointer-sources.sx",
     "examples/protocols/0824-protocols-same-name-method-wrapped-own-wins.sx",
@@ -913,13 +1020,21 @@ cases = [
     "examples/generics/called-function-reads-its-file-over-generic-caller-parameter.sx",
     "examples/comptime/inline-for-over-types-declares-a-body-local-function-for-each-type.sx",
     "examples/comptime/run-returns-vector-with-its-lanes.sx",
+    "examples/closures/0302-closures-closures.sx",
     "examples/closures/0306-closures-closure-env-routes-through-context-allocator.sx",
+    "examples/closures/0309-closures-literal-as-bare-fn-param.sx",
+    "examples/closures/0314-closures-capture-failable-call.sx",
     "examples/closures/0325-closures-pipe-literal.sx",
+    "examples/closures/callable-bound-lambda-hands-back-its-tail.sx",
+    "examples/closures/a-pure-failable-lambda-returns-its-match-tail-error.sx",
     "examples/optionals/2259-optionals-terminated-slice-field-layout.sx",
+    "examples/optionals/optional-to-optional-conversion-copies-payload.sx",
     "examples/packs/a-slice-variadic-converts-each-argument-to-its-element.sx",
     "examples/errors/1029-errors-failable-default-chain-propagate.sx",
     "examples/errors/1026-errors-failable-main.sx",
     "examples/errors/1033-errors-caller-site.sx",
+    "examples/errors/1036-errors-failable-smoke.sx",
+    "examples/errors/1040-errors-failable-closure-composition.sx",
     "examples/modules/2088-modules-namespaced-site-names-its-module.sx",
 ]
 
