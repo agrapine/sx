@@ -551,16 +551,28 @@ def compile_one(item):
     sf = os.path.join(exp_dir, base + ".stderr")
     of = os.path.join(exp_dir, base + ".stdout")
     exp_rc = int(open(ef).read().strip()) if (os.path.exists(ef) and open(ef).read().strip()) else 0
+    oracle_built = False
+    oracle_bin = os.path.join(oracle_dir, key)
     if exp_rc != 0 or os.path.exists(sf):
-        oracle_bin = os.path.join(oracle_dir, key)
         rp = subprocess.run([sx_bin, "build", src, "-o", oracle_bin], capture_output=True, text=True, timeout=30)
+        oracle_built = True
         if rp.returncode != 0:
             err = (rp.stderr.strip() or rp.stdout.strip()).splitlines()[0] if (rp.stderr.strip() or rp.stdout.strip()) else ""
             return ("invalid_accept", d, base, rp.returncode, err[:160])
+    if not os.path.exists(elf):
+        if not oracle_built:
+            rp = subprocess.run([sx_bin, "build", src, "-o", oracle_bin], capture_output=True, text=True, timeout=30)
+            if rp.returncode != 0:
+                err = (rp.stderr.strip() or rp.stdout.strip()).splitlines()[0] if (rp.stderr.strip() or rp.stdout.strip()) else ""
+                return ("invalid_accept", d, base, rp.returncode, err[:160])
+        if os.path.exists(oracle_bin):
+            return ("missing_output", d, base, 0, "sx-boot exited 0 with no output file while sx wrote one")
+        return ("skip_target", d, base, 0, "")
     return ("accept", d, base, exp_rc, open(of).read() if os.path.exists(of) else "")
 
 crashes = []
 invalid_accepts = []
+missing_outputs = []
 accepted = []
 rejected_count = 0
 skipped_target = 0
@@ -572,6 +584,8 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
             crashes.append(res)
         elif kind == "invalid_accept":
             invalid_accepts.append(res)
+        elif kind == "missing_output":
+            missing_outputs.append(res)
         elif kind == "reject":
             rejected_count += 1
         elif kind == "skip_target":
@@ -587,6 +601,11 @@ if crashes:
 if invalid_accepts:
     for _, d, base, rc, msg in invalid_accepts[:20]:
         print(f"FAIL [corpus invalid accept] {d}/{base}: prod_rc={rc} {msg}", file=sys.stderr)
+    sys.exit(1)
+
+if missing_outputs:
+    for _, d, base, rc, msg in missing_outputs[:20]:
+        print(f"FAIL [corpus missing output] {d}/{base}: {msg}", file=sys.stderr)
     sys.exit(1)
 
 runner_py = """
@@ -651,6 +670,6 @@ if mismatches:
 
 print(
     f"selfhost_core_parity [{arch}]: corpus sweep OK "
-    f"(checked={len(items)}, accepted={len(accepted)}, rejected={rejected_count}, skipped_target={skipped_target}, 0 crashes, 0 invalid accepts, 0 mismatches)"
+    f"(checked={len(items)}, accepted={len(accepted)}, rejected={rejected_count}, skipped_target={skipped_target}, 0 crashes, 0 invalid accepts, 0 missing outputs, 0 mismatches)"
 )
 PY
