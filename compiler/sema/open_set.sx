@@ -1,0 +1,1655 @@
+// Semantic lowering for `@OpenSet` and `@OpenVariant`.
+
+@import "modules/std.sx";
+@import "modules/std/slice.sx";
+@import "compiler/frontend/ast.sx";
+@import "compiler/ir/sir.sx";
+@import "compiler/ir/types.sx";
+@import "compiler/ir/module.sx";
+@import "compiler/sema/symbols.sx";
+@import "compiler/sema/ctx.sx";
+@import "compiler/sema/types.sx";
+@import "compiler/sema/comptime.sx";
+@import "compiler/sema/coerce.sx";
+@import "compiler/sema/interface.sx";
+@import "compiler/sema/decl.sx";
+@import "compiler/sema/call.sx";
+@import "compiler/sema/expr.sx";
+
+sema_open_set :: scope {
+    TAG_TYPE : u32 : ir_types.TYPE_I64;
+    DEFAULT_ALIGN : u32 : 8;
+
+    private alignUpU32 :: (val: u32, al: u32) -> u32 {
+        if al <= 1 { return val; }
+        rem := val % al;
+        if rem == 0 { return val; }
+        return val + (al - rem);
+    }
+
+    private effectiveAlign :: (ctx: *sema_ctx.SemaCtx, declared: u32) -> u32 {
+        tagAl := ctx.irMod.types.alignOf(TAG_TYPE);
+        return if declared > tagAl then declared else tagAl;
+    }
+
+    private payloadElement :: (ctx: *sema_ctx.SemaCtx, alignment: u32) -> u32 {
+        tt := *ctx.irMod.types;
+        tagSz := tt.sizeOf(TAG_TYPE);
+        if alignment <= tagSz { return TAG_TYPE; }
+        return tt.vectorOf(TAG_TYPE, alignment / tagSz);
+    }
+
+    private backingType :: (ctx: *sema_ctx.SemaCtx, payloadSize: u32, alignment: u32) -> u32 {
+        tt := *ctx.irMod.types;
+        elem := payloadElement(ctx, alignment);
+        elemSz := tt.sizeOf(elem);
+        bytes := alignUpU32(payloadSize, elemSz);
+        cnt : u32 = if elemSz > 0 then bytes / elemSz else 0;
+        arrTy := tt.arrayOf(elem, cnt, null);
+        fields : [2]sir.FieldRec = .[
+            sir.FieldRec{ name = tt.internString("tag"), ty = TAG_TYPE, offset = 0 },
+            sir.FieldRec{ name = tt.internString("payload"), ty = arrTy, offset = 0 },
+        ];
+        return tt.internAnonStruct(fields[0..2]);
+    }
+
+    isOpenSet :: (ctx: *sema_ctx.SemaCtx, tid: u32) -> bool {
+        if ctx.openSets.sets.len == 0 { return false; }
+        return ctx.openSets.byType.get(sema_ctx.SemaCtx.u32Key(tid)) != null;
+    }
+
+    setIdxOf :: (ctx: *sema_ctx.SemaCtx, tid: u32) -> ?u32 {
+        if ctx.openSets.sets.len == 0 { return null; }
+        return ctx.openSets.byType.get(sema_ctx.SemaCtx.u32Key(tid));
+    }
+
+    openSetReceiver :: (ctx: *sema_ctx.SemaCtx, ty: u32) -> ?u32 {
+        if isOpenSet(ctx, ty) { return ty; }
+        if ctx.irMod.types.kindOf(ty) == .pointer {
+            pt := ctx.irMod.types.types.items[ty as i64].elemTy;
+            if isOpenSet(ctx, pt) { return pt; }
+        }
+        return null;
+    }
+
+    private OpenSetOptions :: struct {
+        maxBytes: u32 = 0;
+        alignment: u32 = 8;
+    }
+
+    private readOptions :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nodeId: ast.NodeId, osd: ast.OpenSetDecl) -> ?OpenSetOptions {
+        tree := ctx.treeOf(modId);
+        optsNode := osd.options ?? {
+            ctx.setErrAt(modId, nodeId, "the open set's options are incomplete: an open set states its payload ceiling: write '@OpenSet(.{ max = <bytes> })'");
+            return null;
+        };
+        slIdxOpt : ?u32 = null;
+        match tree.nodes.items[optsNode as i64].data {
+            case .struct_literal: |idx| { slIdxOpt = idx; }
+            else: {}
+        }
+        slIdx := slIdxOpt ?? {
+            ctx.setErrAt(modId, optsNode, "the open set's options are incomplete: the options are a struct literal: '@OpenSet(.{ max = <bytes>, align = <bytes> })'");
+            return null;
+        };
+        sl := tree.structLiterals.items[slIdx as i64];
+        emptySub := sema_ctx.TypeSubst{};
+        maxOpt : ?i64 = null;
+        alignVal : i64 = DEFAULT_ALIGN as i64;
+        fi : u32 = 0;
+        while fi < sl.field_inits.len {
+            fin := tree.fieldInits.items[(sl.field_inits.start + fi) as i64];
+            fname := fin.name ?? {
+                ctx.setErrAt(modId, optsNode, "the open set's options are incomplete: each option is named: 'max = <bytes>' and 'align = <bytes>'");
+                return null;
+            };
+            valOpt := sema_types.evalTypeInt(ctx, modId, scopeId, fin.value, *emptySub);
+            if ctx.hasErr() { return null; }
+            if valOpt == null {
+                cv := sema_ct.evalConstInDeclScope(ctx, modId, scopeId, fin.value, *emptySub);
+                if ctx.hasErr() { return null; }
+                match cv {
+                    case .int_v: |iv| { valOpt = iv; }
+                    case .uint_v: |uv| { valOpt = @reinterpret(i64, uv); }
+                    else: {}
+                }
+            }
+            val := valOpt ?? {
+                ctx.setErrAt(modId, fin.value, "the open set's options are incomplete: an open set's options are compile-time byte counts");
+                return null;
+            };
+            if slice.equal(fname, "max") {
+                maxOpt = val;
+            } else if slice.equal(fname, "align") {
+                alignVal = val;
+            } else {
+                ctx.setErrAt(modId, fin.value, concat("'", concat(fname, "' is not an open-set option")));
+                return null;
+            }
+            fi += 1;
+        }
+        m := maxOpt ?? {
+            ctx.setErrAt(modId, optsNode, "the open set's options are incomplete: 'max' has no default — state the payload ceiling in bytes");
+            return null;
+        };
+        if m <= 0 {
+            ctx.setErrAt(modId, optsNode, "the open set's options are incomplete: 'max' is a byte count, so it is positive");
+            return null;
+        }
+        if alignVal <= 0 or (alignVal & (alignVal - 1)) != 0 {
+            ctx.setErrAt(modId, optsNode, "the open set's options are incomplete: 'align' is a power of two");
+            return null;
+        }
+        return OpenSetOptions{ maxBytes = m as u32, alignment = alignVal as u32 };
+    }
+
+    private resolveOpenSetDeclSilent :: (ctx: *sema_ctx.SemaCtx, scopeId: u32, path: string) -> ?symbols.DeclEntry {
+        savedErr := ctx.errMsg;
+        dOpt := sema_types.resolveDeclNameWithDomain(ctx, scopeId, path, false, .type_only);
+        if savedErr == null and ctx.errMsg != null {
+            ctx.errMsg = null;
+            return null;
+        }
+        d := dOpt ?? return null;
+        fdOpt := sema_types.followDeclAlias(ctx, d);
+        if savedErr == null and ctx.errMsg != null {
+            ctx.errMsg = null;
+            return null;
+        }
+        fd := fdOpt ?? return null;
+        if fd.kind == .open_set_d { return fd; }
+        return null;
+    }
+
+    private settleGenericNotes :: (ctx: *sema_ctx.SemaCtx, modId: u32, nodeId: ast.NodeId, setIdx: u32) {
+        i : i64 = 0;
+        while i < ctx.openSets.pendingGeneric.len {
+            pg := ctx.openSets.pendingGeneric.items[i];
+            if fd := resolveOpenSetDeclSilent(ctx, pg.scopeId, pg.head) {
+                if fd.modId == modId and fd.nodeId == nodeId {
+                    ctx.openSets.sets.items[setIdx as i64].hasGenericMember = true;
+                    last := ctx.openSets.pendingGeneric.len - 1;
+                    if i != last {
+                        ctx.openSets.pendingGeneric.items[i] = ctx.openSets.pendingGeneric.items[last];
+                    }
+                    _ = ctx.openSets.pendingGeneric.pop();
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    registerOpenSetDecl :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nodeId: ast.NodeId) -> ?u32 {
+        key := sema_ctx.SemaCtx.declKey(modId, nodeId);
+        if existing := ctx.openSets.byDecl.get(key) {
+            return ctx.openSets.sets.items[existing as i64].tid;
+        }
+        tree := ctx.treeOf(modId);
+        declIdx : u32 = 0;
+        match tree.nodes.items[nodeId as i64].data {
+            case .open_set_decl: |idx| { declIdx = idx; }
+            else: return null;
+        }
+        osd := tree.openSetDecls.items[declIdx as i64];
+        if ctx.metaDefinedNames.get(osd.name) != null {
+            ctx.setErrAt(modId, nodeId, concat("cannot declare '", concat(osd.name, "': a compile-time meta.define already defined that name")));
+            return null;
+        }
+        if !sema_types.checkBindingName(ctx, modId, nodeId, osd.name, osd.is_raw) { return null; }
+        opts := readOptions(ctx, modId, scopeId, nodeId, osd) ?? return null;
+        if !sema_types.refuseParamDefaults(ctx, modId, osd.methods, "an open set's") { return null; }
+
+        effAl := effectiveAlign(ctx, opts.alignment);
+        layout0 := backingType(ctx, 0, effAl);
+        tid := ctx.irMod.types.createNominalEnum(osd.name, TAG_TYPE, false, layout0);
+
+        setIdx := ctx.openSets.sets.len as u32;
+        ctx.openSets.sets.append(sema_ctx.OpenSetInfo{
+            tid = tid,
+            modId = modId,
+            scopeId = scopeId,
+            nodeId = nodeId,
+            declIdx = declIdx,
+            name = osd.name,
+            maxBytes = opts.maxBytes,
+            alignment = effAl,
+            declaredAlign = opts.alignment,
+        });
+        ctx.openSets.byDecl.put(key, setIdx);
+        ctx.openSets.byType.put(sema_ctx.SemaCtx.u32Key(tid), setIdx);
+        settleGenericNotes(ctx, modId, nodeId, setIdx);
+        return tid;
+    }
+
+    ensureOpenSetType :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nodeId: ast.NodeId) -> ?u32 {
+        return registerOpenSetDecl(ctx, modId, scopeId, nodeId);
+    }
+
+    noteGenericMember :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nodeId: ast.NodeId, name: string, head: string) {
+        if fd := resolveOpenSetDeclSilent(ctx, scopeId, head) {
+            if idx := ctx.openSets.byDecl.get(sema_ctx.SemaCtx.declKey(fd.modId, fd.nodeId)) {
+                ctx.openSets.sets.items[idx as i64].hasGenericMember = true;
+                return;
+            }
+        }
+        ctx.openSets.pendingGeneric.append(sema_ctx.OpenSetPendingGeneric{
+            modId = modId,
+            scopeId = scopeId,
+            nodeId = nodeId,
+            name = name,
+            head = head,
+        });
+    }
+
+    registerAllOpenSets :: (ctx: *sema_ctx.SemaCtx) {
+        sci : i64 = 0;
+        while sci < ctx.syms.scopes.len {
+            sc : *symbols.ScopeRec = *ctx.syms.scopes.items[sci];
+            if sc.viewOfScope == null {
+                tree := ctx.treeOf(sc.modId);
+                si : i64 = 0;
+                while si < sc.collectedStmts.len {
+                    stmtN := sc.collectedStmts.items[si];
+                    match tree.nodes.items[stmtN as i64].data {
+                        case .open_set_decl: {
+                            _ = registerOpenSetDecl(ctx, sc.modId, sc.id, stmtN);
+                            if ctx.hasErr() { return; }
+                        }
+                        else: {}
+                    }
+                    si += 1;
+                }
+            }
+            sci += 1;
+        }
+        sci = 0;
+        while sci < ctx.syms.scopes.len {
+            sc : *symbols.ScopeRec = *ctx.syms.scopes.items[sci];
+            if sc.viewOfScope == null {
+                tree := ctx.treeOf(sc.modId);
+                si : i64 = 0;
+                while si < sc.collectedStmts.len {
+                    stmtN := sc.collectedStmts.items[si];
+                    match tree.nodes.items[stmtN as i64].data {
+                        case .struct_decl: |sdIdx| {
+                            sd := tree.structDecls.items[sdIdx as i64];
+                            if sd.type_params.len > 0 {
+                                if head := sd.open_variant_of {
+                                    noteGenericMember(ctx, sc.modId, sc.id, stmtN, sd.name, head);
+                                }
+                            }
+                        }
+                        else: {}
+                    }
+                    si += 1;
+                }
+            }
+            sci += 1;
+        }
+    }
+
+    private reportUnreachedGenericHeads :: (ctx: *sema_ctx.SemaCtx) {
+        i : i64 = 0;
+        while i < ctx.openSets.pendingGeneric.len {
+            pg := ctx.openSets.pendingGeneric.items[i];
+            if fd := resolveOpenSetDeclSilent(ctx, pg.scopeId, pg.head) {
+                if idx := ctx.openSets.byDecl.get(sema_ctx.SemaCtx.declKey(fd.modId, fd.nodeId)) {
+                    ctx.openSets.sets.items[idx as i64].hasGenericMember = true;
+                    i += 1;
+                    continue;
+                }
+            }
+            ctx.setErrAt(pg.modId, pg.nodeId, concat("'", concat(pg.name, concat("' joins '", concat(pg.head, "', which is not an open set")))));
+            return;
+        }
+        ctx.openSets.pendingGeneric.clear();
+    }
+
+    admitAllPlainOpenVariants :: (ctx: *sema_ctx.SemaCtx) {
+        emptyArgs : [0]u32 = .[];
+        sci : i64 = 0;
+        while sci < ctx.syms.scopes.len {
+            sc : *symbols.ScopeRec = *ctx.syms.scopes.items[sci];
+            if sc.viewOfScope == null {
+                tree := ctx.treeOf(sc.modId);
+                si : i64 = 0;
+                while si < sc.collectedStmts.len {
+                    stmtN := sc.collectedStmts.items[si];
+                    match tree.nodes.items[stmtN as i64].data {
+                        case .struct_decl: |sdIdx| {
+                            sd := tree.structDecls.items[sdIdx as i64];
+                            if sd.type_params.len == 0 and sd.open_variant_of != null {
+                                tid := sema_types.ensureStructType(ctx, sc.modId, sc.id, stmtN, emptyArgs[0..0]) ?? return;
+                                admitOpenVariant(ctx, sc.modId, sc.id, stmtN, tid, sc.modId, stmtN);
+                                if ctx.hasErr() { return; }
+                            }
+                        }
+                        else: {}
+                    }
+                    si += 1;
+                }
+            }
+            sci += 1;
+        }
+        reportUnreachedGenericHeads(ctx);
+        if ctx.hasErr() { return; }
+        ctx.openSets.declsAdmitted = true;
+    }
+
+    private anyOpenSetNamed :: (ctx: *sema_ctx.SemaCtx, name: string) -> bool {
+        i : i64 = 0;
+        while i < ctx.openSets.sets.len {
+            if slice.equal(ctx.openSets.sets.items[i].name, name) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    private resolveOpenSetHead :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, head: string) -> ?u32 {
+        dOpt := sema_types.resolveDeclNameWithDomain(ctx, scopeId, head, false, .type_only);
+        if ctx.hasErr() { return null; }
+        if d := dOpt {
+            fd := sema_types.followDeclAlias(ctx, d) ?? return null;
+            if fd.kind == .open_set_d {
+                tid := registerOpenSetDecl(ctx, fd.modId, fd.scopeId, fd.nodeId) ?? return null;
+                return setIdxOf(ctx, tid);
+            }
+        }
+        if !slice.contains(head, '.') and anyOpenSetNamed(ctx, head) {
+            ctx.setErrAt(modId, nid, concat("'", concat(head, "' is an open set, but not one this module can see")));
+            return null;
+        }
+        ctx.setErrAt(modId, nid, concat("'", concat(head, "' is not an open set")));
+        return null;
+    }
+
+    private containsByValue :: (ctx: *sema_ctx.SemaCtx, ty: u32, targetSetTid: u32, depth: u32) -> bool {
+        if depth > 32 { return false; }
+        if ty == targetSetTid { return true; }
+        if ty < ir_types.FIRST_USER_TYPE { return false; }
+        tt := *ctx.irMod.types;
+        tr := tt.types.items[ty as i64];
+        match tr.kind {
+            case .struct_ty: {
+                if tr.isInterface { return false; }
+                i : i64 = 0;
+                while i < tr.fields.len {
+                    if containsByValue(ctx, tr.fields.items[i].ty, targetSetTid, depth + 1) { return true; }
+                    i += 1;
+                }
+                return false;
+            }
+            case .array: return containsByValue(ctx, tr.elemTy, targetSetTid, depth + 1);
+            case .optional: return containsByValue(ctx, tr.elemTy, targetSetTid, depth + 1);
+            case .union_ty: {
+                i : i64 = 0;
+                while i < tr.fields.len {
+                    if containsByValue(ctx, tr.fields.items[i].ty, targetSetTid, depth + 1) { return true; }
+                    i += 1;
+                }
+                return false;
+            }
+            case .enum_ty: {
+                if isOpenSet(ctx, ty) { return false; }
+                i : i64 = 0;
+                while i < tr.variants.len {
+                    if tr.variants.items[i].payload != ir_types.TYPE_VOID {
+                        if containsByValue(ctx, tr.variants.items[i].payload, targetSetTid, depth + 1) { return true; }
+                    }
+                    i += 1;
+                }
+                return false;
+            }
+            else: return false;
+        }
+    }
+
+    private collectSetsByValue :: (ctx: *sema_ctx.SemaCtx, ty: u32, out: *List(u32), depth: u32) {
+        if depth > 32 or ty < ir_types.FIRST_USER_TYPE { return; }
+        if isOpenSet(ctx, ty) {
+            i : i64 = 0;
+            while i < out.len {
+                if out.items[i] == ty { return; }
+                i += 1;
+            }
+            out.append(ty);
+            return;
+        }
+        tt := *ctx.irMod.types;
+        tr := tt.types.items[ty as i64];
+        match tr.kind {
+            case .struct_ty: {
+                if tr.isInterface { return; }
+                i : i64 = 0;
+                while i < tr.fields.len {
+                    collectSetsByValue(ctx, tr.fields.items[i].ty, out, depth + 1);
+                    i += 1;
+                }
+            }
+            case .array: collectSetsByValue(ctx, tr.elemTy, out, depth + 1);
+            case .optional: collectSetsByValue(ctx, tr.elemTy, out, depth + 1);
+            case .union_ty: {
+                i : i64 = 0;
+                while i < tr.fields.len {
+                    collectSetsByValue(ctx, tr.fields.items[i].ty, out, depth + 1);
+                    i += 1;
+                }
+            }
+            case .enum_ty: {
+                i : i64 = 0;
+                while i < tr.variants.len {
+                    if tr.variants.items[i].payload != ir_types.TYPE_VOID {
+                        collectSetsByValue(ctx, tr.variants.items[i].payload, out, depth + 1);
+                    }
+                    i += 1;
+                }
+            }
+            else: {}
+        }
+    }
+
+    private fits :: (ctx: *sema_ctx.SemaCtx, sdName: string, setIdx: u32, variantTid: u32, errModId: u32, errNid: ast.NodeId, grownName: ?string) -> bool {
+        tt := *ctx.irMod.types;
+        tt.recomputeLayout(variantTid);
+        sz := tt.sizeOf(variantTid);
+        al := tt.alignOf(variantTid);
+        set := ctx.openSets.sets.items[setIdx as i64];
+        if sz > set.maxBytes {
+            buf := List(u8).withCapacity(128);
+            ir_types.appendStr(*buf, "'");
+            ir_types.appendStr(*buf, sdName);
+            ir_types.appendStr(*buf, "' cannot be a member of '");
+            ir_types.appendStr(*buf, set.name);
+            ir_types.appendStr(*buf, "': it is ");
+            ir_types.appendU32(*buf, sz);
+            ir_types.appendStr(*buf, " bytes, and the set's payload ceiling is ");
+            ir_types.appendU32(*buf, set.maxBytes);
+            if gn := grownName {
+                ir_types.appendStr(*buf, " (it grew when '");
+                ir_types.appendStr(*buf, gn);
+                ir_types.appendStr(*buf, "' did)");
+            }
+            ctx.setErrAt(errModId, errNid, buf.items);
+            return false;
+        }
+        if al > set.alignment {
+            buf := List(u8).withCapacity(128);
+            ir_types.appendStr(*buf, "'");
+            ir_types.appendStr(*buf, sdName);
+            ir_types.appendStr(*buf, "' cannot be a member of '");
+            ir_types.appendStr(*buf, set.name);
+            ir_types.appendStr(*buf, "': it needs ");
+            ir_types.appendU32(*buf, al);
+            ir_types.appendStr(*buf, "-byte alignment, and the set's payload alignment is ");
+            ir_types.appendU32(*buf, set.alignment);
+            ctx.setErrAt(errModId, errNid, buf.items);
+            return false;
+        }
+        return true;
+    }
+
+    private checkRequiredMethods :: (
+        ctx: *sema_ctx.SemaCtx,
+        setIdx: u32,
+        sdName: string,
+        variantTid: u32,
+        errModId: u32,
+        errNid: ast.NodeId,
+    ) -> bool {
+        set := ctx.openSets.sets.items[setIdx as i64];
+        setTree := ctx.treeOf(set.modId);
+        osd := setTree.openSetDecls.items[set.declIdx as i64];
+        tt := *ctx.irMod.types;
+        si := ctx.structInfoFor(variantTid) ?? return true;
+        implTree := ctx.treeOf(si.modId);
+        spelled := tt.formatTypeName(variantTid);
+
+        setSub := sema_ctx.TypeSubst{ selfType = variantTid };
+        implSub := si.subst.clone();
+        defer implSub.items.deinit();
+        implSub.selfType = variantTid;
+
+        mi : u32 = 0;
+        while mi < osd.methods.len {
+            rm := setTree.requiredMethods.items[(osd.methods.start + mi) as i64];
+            if rm.default_body != null {
+                mi += 1;
+                continue;
+            }
+            mNode := sema_iface.findStructMethod(ctx, variantTid, rm.name, false, false) ?? {
+                ctx.setErrAt(errModId, errNid, concat("'", concat(sdName, concat("' cannot be a member of '", concat(set.name, concat("': it has no '", concat(rm.name, "'")))))));
+                return false;
+            };
+            fdIdxOpt : ?u32 = null;
+            match implTree.nodes.items[mNode as i64].data {
+                case .fn_decl: |idx| { fdIdxOpt = idx; }
+                else: {}
+            }
+            fdIdx := fdIdxOpt ?? { mi += 1; continue; };
+            mfd := implTree.fnDecls.items[fdIdx as i64];
+            if mfd.params.len == 0 {
+                mi += 1;
+                continue;
+            }
+            extraLen := mfd.params.len - 1;
+            if extraLen != rm.params.len {
+                ctx.setErrAt(errModId, errNid, concat("'", concat(spelled, concat("' cannot be a member of '", concat(set.name, concat("': its '", concat(rm.name, concat("' is not the '", concat(rm.name, "' the set declares (wrong arity)")))))))));
+                return false;
+            }
+            pi : u32 = 0;
+            while pi < rm.params.len {
+                wantNode := setTree.nodeIds.items[(rm.params.start + pi) as i64];
+                gotParam := implTree.params.items[(mfd.params.start + 1 + pi) as i64];
+                savedErr := ctx.errMsg;
+                wantTy := sema_types.resolveConcreteType(ctx, set.modId, set.scopeId, wantNode, *setSub);
+                if savedErr == null and ctx.errMsg != null { ctx.errMsg = null; }
+                gotTy := sema_types.resolveConcreteType(ctx, si.modId, si.scopeId, gotParam.type_expr, *implSub);
+                if savedErr == null and ctx.errMsg != null { ctx.errMsg = null; }
+                if wt := wantTy {
+                    if gt := gotTy {
+                        if !sema_types.sameType(tt, wt, gt) {
+                            ctx.setErrAt(errModId, errNid, concat("'", concat(spelled, concat("' cannot be a member of '", concat(set.name, concat("': its '", concat(rm.name, concat("' is not the '", concat(rm.name, concat("' the set declares: parameter '", concat(gotParam.name, concat("' is '", concat(tt.formatTypeName(gt), concat("', and the set declares '", concat(tt.formatTypeName(wt), "'")))))))))))))));
+                            return false;
+                        }
+                    }
+                }
+                pi += 1;
+            }
+            savedErr := ctx.errMsg;
+            wantRetOpt : ?u32 = ir_types.TYPE_VOID;
+            if wrt := rm.return_type {
+                wantRetOpt = sema_types.resolveReturnConcreteType(ctx, set.modId, set.scopeId, wrt, *setSub);
+                if savedErr == null and ctx.errMsg != null { ctx.errMsg = null; }
+            }
+            gotRetOpt := sema_iface.resolveImplMethodReturnType(ctx, si.modId, si.scopeId, mfd, *implSub);
+            if savedErr == null and ctx.errMsg != null { ctx.errMsg = null; }
+            if wr := wantRetOpt {
+                if gr := gotRetOpt {
+                    if !sema_types.sameType(tt, wr, gr) {
+                        ctx.setErrAt(errModId, errNid, concat("'", concat(spelled, concat("' cannot be a member of '", concat(set.name, concat("': its '", concat(rm.name, concat("' is not the '", concat(rm.name, concat("' the set declares: it returns '", concat(tt.formatTypeName(gr), concat("', and the set declares '", concat(tt.formatTypeName(wr), "'")))))))))))));
+                        return false;
+                    }
+                }
+            }
+            mi += 1;
+        }
+        return true;
+    }
+
+    private recordDependencies :: (ctx: *sema_ctx.SemaCtx, sdModId: u32, sdScopeId: u32, sdNodeId: ast.NodeId, variantTid: u32, ownerSetIdx: u32) {
+        held := List(u32){};
+        defer held.deinit();
+        collectSetsByValue(ctx, variantTid, *held, 0);
+        hi : i64 = 0;
+        while hi < held.len {
+            targetTid := held.items[hi];
+            exists := false;
+            di : i64 = 0;
+            while di < ctx.openSets.dependents.len {
+                dep := ctx.openSets.dependents.items[di];
+                if dep.targetSetTid == targetTid and dep.memberTid == variantTid {
+                    exists = true;
+                    break;
+                }
+                di += 1;
+            }
+            if !exists {
+                ctx.openSets.dependents.append(sema_ctx.OpenSetDependent{
+                    targetSetTid = targetTid,
+                    memberTid = variantTid,
+                    memberModId = sdModId,
+                    memberScopeId = sdScopeId,
+                    memberNodeId = sdNodeId,
+                    ownerSetIdx = ownerSetIdx,
+                });
+            }
+            hi += 1;
+        }
+    }
+
+    private layoutFields :: (ctx: *sema_ctx.SemaCtx, setIdx: u32) {
+        tt := *ctx.irMod.types;
+        set : *sema_ctx.OpenSetInfo = *ctx.openSets.sets.items[setIdx as i64];
+        maxPay : u32 = 0;
+        variants := List(sir.VariantRec).withCapacity(set.members.len);
+        defer variants.deinit();
+        i : i64 = 0;
+        while i < set.members.len {
+            m := set.members.items[i];
+            msz := tt.sizeOf(m);
+            if msz > maxPay { maxPay = msz; }
+            variants.append(sir.VariantRec{
+                name = tt.internString(tt.formatTypeName(m)),
+                payload = m,
+                tagValue = i,
+            });
+            i += 1;
+        }
+        lt := backingType(ctx, maxPay, set.alignment);
+        tt.setEnumLayoutAndVariants(set.tid, lt, variants.items);
+    }
+
+    private cascade :: (ctx: *sema_ctx.SemaCtx, grownSetIdx: u32) {
+        grown := ctx.openSets.sets.items[grownSetIdx as i64];
+        ri : i64 = 0;
+        while ri < ctx.openSets.relayoutActive.len {
+            if ctx.openSets.relayoutActive.items[ri] == grown.tid {
+                ctx.setErrAt(grown.modId, grown.nodeId, concat("'", concat(grown.name, concat("' has no finite layout: it holds a set by value that holds '", concat(grown.name, "' by value")))));
+                return;
+            }
+            ri += 1;
+        }
+        ctx.openSets.relayoutActive.append(grown.tid);
+        di : i64 = 0;
+        while di < ctx.openSets.dependents.len {
+            dep := ctx.openSets.dependents.items[di];
+            if dep.targetSetTid == grown.tid {
+                mtree := ctx.treeOf(dep.memberModId);
+                mName := ctx.irMod.types.formatTypeName(dep.memberTid);
+                match mtree.nodes.items[dep.memberNodeId as i64].data {
+                    case .struct_decl: |sdIdx| { mName = mtree.structDecls.items[sdIdx as i64].name; }
+                    else: {}
+                }
+                if !fits(ctx, mName, dep.ownerSetIdx, dep.memberTid, dep.memberModId, dep.memberNodeId, grown.name) {
+                    _ = ctx.openSets.relayoutActive.pop();
+                    return;
+                }
+                relayout(ctx, dep.ownerSetIdx);
+                if ctx.hasErr() {
+                    _ = ctx.openSets.relayoutActive.pop();
+                    return;
+                }
+            }
+            di += 1;
+        }
+        _ = ctx.openSets.relayoutActive.pop();
+    }
+
+    relayout :: (ctx: *sema_ctx.SemaCtx, setIdx: u32) {
+        layoutFields(ctx, setIdx);
+        ctx.irMod.types.recomputeCompositeLayouts();
+        cascade(ctx, setIdx);
+    }
+
+    admitOpenVariant :: (
+        ctx: *sema_ctx.SemaCtx,
+        sdModId: u32,
+        sdScopeId: u32,
+        sdNodeId: ast.NodeId,
+        variantTid: u32,
+        siteModId: u32,
+        siteNodeId: ast.NodeId,
+    ) {
+        tree := ctx.treeOf(sdModId);
+        sdIdx : u32 = 0;
+        match tree.nodes.items[sdNodeId as i64].data {
+            case .struct_decl: |idx| { sdIdx = idx; }
+            else: return;
+        }
+        sd := tree.structDecls.items[sdIdx as i64];
+        setPath := sd.open_variant_of ?? return;
+        setIdx := resolveOpenSetHead(ctx, sdModId, sdScopeId, sdNodeId, setPath) ?? return;
+
+        mKey := sema_ctx.SemaCtx.u32Key(variantTid);
+        if existing := ctx.openSets.memberToSet.get(mKey) {
+            if existing == setIdx { return; }
+            other := ctx.openSets.sets.items[existing as i64];
+            ctx.setErrAt(siteModId, siteNodeId, concat("'", concat(sd.name, concat("' already joins the open set '", concat(other.name, "'")))));
+            return;
+        }
+
+        set := ctx.openSets.sets.items[setIdx as i64];
+        if containsByValue(ctx, variantTid, set.tid, 0) {
+            ctx.setErrAt(siteModId, siteNodeId, concat("'", concat(sd.name, concat("' cannot be a member of '", concat(setPath, concat("': it contains '", concat(setPath, "' by value, so its size would be infinite")))))));
+            return;
+        }
+
+        if !fits(ctx, sd.name, setIdx, variantTid, siteModId, siteNodeId, null) { return; }
+        if !checkRequiredMethods(ctx, setIdx, sd.name, variantTid, siteModId, siteNodeId) { return; }
+
+        ctx.openSets.sets.items[setIdx as i64].members.append(variantTid);
+        ctx.openSets.epoch += 1;
+        ctx.openSets.memberToSet.put(mKey, setIdx);
+        recordDependencies(ctx, sdModId, sdScopeId, sdNodeId, variantTid, setIdx);
+        relayout(ctx, setIdx);
+    }
+
+    layoutDependsOnSet :: (ctx: *sema_ctx.SemaCtx, tid: u32) -> bool {
+        if ctx.openSets.sets.len == 0 { return false; }
+        held := List(u32){};
+        defer held.deinit();
+        collectSetsByValue(ctx, tid, *held, 0);
+        return held.len > 0;
+    }
+
+    layoutFinal :: (ctx: *sema_ctx.SemaCtx, tid: u32) -> bool {
+        if ctx.openSets.final { return true; }
+        if !ctx.openSets.declsAdmitted { return false; }
+        anyGeneric := false;
+        si : i64 = 0;
+        while si < ctx.openSets.sets.len {
+            if ctx.openSets.sets.items[si].hasGenericMember {
+                anyGeneric = true;
+                break;
+            }
+            si += 1;
+        }
+        if !anyGeneric { return true; }
+
+        pending := List(u32){};
+        defer pending.deinit();
+        collectSetsByValue(ctx, tid, *pending, 0);
+
+        visited := List(u32){};
+        defer visited.deinit();
+        while pending.len > 0 {
+            curTid := pending.pop()?!;
+            seen := false;
+            vi : i64 = 0;
+            while vi < visited.len {
+                if visited.items[vi] == curTid { seen = true; break; }
+                vi += 1;
+            }
+            if seen { continue; }
+            visited.append(curTid);
+            sIdx := setIdxOf(ctx, curTid) ?? continue;
+            if ctx.openSets.sets.items[sIdx as i64].hasGenericMember { return false; }
+            di : i64 = 0;
+            while di < ctx.openSets.dependents.len {
+                dep := ctx.openSets.dependents.items[di];
+                if dep.ownerSetIdx == sIdx {
+                    pending.append(dep.targetSetTid);
+                }
+                di += 1;
+            }
+        }
+        return true;
+    }
+
+    private firstSetName :: (ctx: *sema_ctx.SemaCtx, measured: u32) -> ?string {
+        if sIdx := setIdxOf(ctx, measured) {
+            return ctx.openSets.sets.items[sIdx as i64].name;
+        }
+        held := List(u32){};
+        defer held.deinit();
+        collectSetsByValue(ctx, measured, *held, 0);
+        best : ?string = null;
+        i : i64 = 0;
+        while i < held.len {
+            if sIdx := setIdxOf(ctx, held.items[i]) {
+                nm := ctx.openSets.sets.items[sIdx as i64].name;
+                if b := best {
+                    if strLess(nm, b) { best = nm; }
+                } else {
+                    best = nm;
+                }
+            }
+            i += 1;
+        }
+        return best;
+    }
+
+    refuseUnfrozenLayout :: (ctx: *sema_ctx.SemaCtx, measured: u32, modId: u32, nid: ast.NodeId) {
+        setName := firstSetName(ctx, measured) ?? "open set";
+        if isOpenSet(ctx, measured) {
+            ctx.setErrAt(modId, nid, concat("the layout of the open set '", concat(setName, "' is not final here")));
+        } else {
+            ctx.setErrAt(modId, nid, concat("the layout of '", concat(ctx.irMod.types.formatTypeName(measured), concat("' is not final here: it holds the open set '", concat(setName, "' by value")))));
+        }
+    }
+
+    declaresMembership :: (ctx: *sema_ctx.SemaCtx, memberTid: u32, setTid: u32) -> bool {
+        setIdx := setIdxOf(ctx, setTid) ?? return false;
+        if existing := ctx.openSets.memberToSet.get(sema_ctx.SemaCtx.u32Key(memberTid)) {
+            return existing == setIdx;
+        }
+        si := ctx.structInfoFor(memberTid) ?? return false;
+        tree := ctx.treeOf(si.modId);
+        match tree.nodes.items[si.nodeId as i64].data {
+            case .struct_decl: |sdIdx| {
+                head := tree.structDecls.items[sdIdx as i64].open_variant_of ?? return false;
+                fd := resolveOpenSetDeclSilent(ctx, si.scopeId, head) ?? return false;
+                set := ctx.openSets.sets.items[setIdx as i64];
+                return fd.modId == set.modId and fd.nodeId == set.nodeId;
+            }
+            else: return false;
+        }
+    }
+
+    satisfiesMembershipBound :: (ctx: *sema_ctx.SemaCtx, actualTy: u32, setTid: u32) -> bool {
+        if sema_types.sameType(*ctx.irMod.types, actualTy, setTid) { return true; }
+        return declaresMembership(ctx, actualTy, setTid);
+    }
+
+    setOfMember :: (ctx: *sema_ctx.SemaCtx, memberTid: u32) -> ?u32 {
+        if existing := ctx.openSets.memberToSet.get(sema_ctx.SemaCtx.u32Key(memberTid)) {
+            return ctx.openSets.sets.items[existing as i64].tid;
+        }
+        si := ctx.structInfoFor(memberTid) ?? return null;
+        tree := ctx.treeOf(si.modId);
+        match tree.nodes.items[si.nodeId as i64].data {
+            case .struct_decl: |sdIdx| {
+                head := tree.structDecls.items[sdIdx as i64].open_variant_of ?? return null;
+                fd := resolveOpenSetDeclSilent(ctx, si.scopeId, head) ?? return null;
+                idx := ctx.openSets.byDecl.get(sema_ctx.SemaCtx.declKey(fd.modId, fd.nodeId)) ?? return null;
+                return ctx.openSets.sets.items[idx as i64].tid;
+            }
+            else: return null;
+        }
+    }
+
+    private membershipHelpText :: (ctx: *sema_ctx.SemaCtx, memberTy: u32, setTy: u32) -> string {
+        tt := *ctx.irMod.types;
+        mName := tt.formatTypeName(memberTy);
+        sName := tt.formatTypeName(setTy);
+        if isOpenSet(ctx, memberTy) {
+            return concat("'", concat(mName, "' is a set, and a set is never a member of one"));
+        }
+        if tt.kindOf(memberTy) != .struct_ty {
+            return concat("'", concat(mName, concat("' cannot declare itself into a set — a member is a struct declared into it: 'YourType :: @OpenVariant(", concat(sName, ") { … }'"))));
+        }
+        si := ctx.structInfoFor(memberTy) ?? {
+            return concat("'", concat(mName, concat("' cannot declare itself into a set — a member is a struct declared into it: 'YourType :: @OpenVariant(", concat(sName, ") { … }'"))));
+        };
+        if otherTid := setOfMember(ctx, memberTy) {
+            return concat("'", concat(mName, concat("' is a member of '", concat(tt.formatTypeName(otherTid), "', and a type belongs to one set"))));
+        }
+        tree := ctx.treeOf(si.modId);
+        match tree.nodes.items[si.nodeId as i64].data {
+            case .struct_decl: |sdIdx| {
+                sd := tree.structDecls.items[sdIdx as i64];
+                if sd.type_params.len > 0 {
+                    return concat("a generic type joins by declaring itself into the set: '", concat(sd.name, concat(" :: @OpenVariant(", concat(sName, ") (…) { … }'"))));
+                }
+            }
+            else: {}
+        }
+        return concat("a type joins by declaring itself into the set: '", concat(mName, concat(" :: @OpenVariant(", concat(sName, ") { … }'"))));
+    }
+
+    refuseNonMember :: (ctx: *sema_ctx.SemaCtx, srcTy: u32, setTy: u32, modId: u32, nid: ast.NodeId) {
+        tt := *ctx.irMod.types;
+        help := membershipHelpText(ctx, srcTy, setTy);
+        ctx.setErrAt(modId, nid, concat("'", concat(tt.formatTypeName(srcTy), concat("' cannot be converted to '", concat(tt.formatTypeName(setTy), concat("': it is not a member of it (", concat(help, ")")))))));
+    }
+
+    refuseNonMemberTarget :: (ctx: *sema_ctx.SemaCtx, setTy: u32, targetTy: u32, modId: u32, nid: ast.NodeId) {
+        tt := *ctx.irMod.types;
+        help := membershipHelpText(ctx, targetTy, setTy);
+        ctx.setErrAt(modId, nid, concat("a '", concat(tt.formatTypeName(setTy), concat("' value is never '", concat(tt.formatTypeName(targetTy), concat("': it is not a member of it (", concat(help, ")")))))));
+    }
+
+    refuseSetArm :: (ctx: *sema_ctx.SemaCtx, subjectTy: u32, armTy: u32, modId: u32, nid: ast.NodeId) {
+        tt := *ctx.irMod.types;
+        ctx.setErrAt(modId, nid, concat("a switch on '", concat(tt.formatTypeName(subjectTy), concat("' opens the member the value carries, and '", concat(tt.formatTypeName(armTy), "' is a set — never a member of one")))));
+    }
+
+    refuseUntemperedDowncast :: (ctx: *sema_ctx.SemaCtx, setTy: u32, memberTy: u32, modId: u32, nid: ast.NodeId) {
+        tt := *ctx.irMod.types;
+        ctx.setErrAt(modId, nid, concat("'", concat(tt.formatTypeName(setTy), concat("' holds one member at a time, so reading a '", concat(tt.formatTypeName(memberTy), "' out of it can fail — use 'as?' or '(v as? M)?!'")))));
+    }
+
+    refuseSetFromAny :: (ctx: *sema_ctx.SemaCtx, setTy: u32, modId: u32, nid: ast.NodeId) {
+        tt := *ctx.irMod.types;
+        ctx.setErrAt(modId, nid, concat("'any' cannot be converted to '", concat(tt.formatTypeName(setTy), "': an 'any' never holds a set value — boxing a set boxes the member it carries")));
+    }
+
+    private payloadAddress :: (ctx: *sema_ctx.SemaCtx, slotRef: u32, setTy: u32, memberTy: u32) -> u32 {
+        tt := *ctx.irMod.types;
+        lt := tt.meta.items[setTy as i64].layoutTy?!;
+        payTy := tt.types.items[lt as i64].fields.items[1].ty;
+        pPay := tt.pointerTo(payTy);
+        bytesPtr := ctx.builder.structGep(pPay, slotRef, 1, setTy);
+        pMem := tt.pointerTo(memberTy);
+        return ctx.builder.conv(.bitcast, bytesPtr, pPay, pMem);
+    }
+
+    writeMemberInto :: (ctx: *sema_ctx.SemaCtx, slotRef: u32, valRef: u32, memberTy: u32, setTy: u32) {
+        tt := *ctx.irMod.types;
+        tagPtr := ctx.builder.structGep(tt.pointerTo(TAG_TYPE), slotRef, 0, setTy);
+        tagVal := ctx.builder.openSetTagOf(setTy, memberTy);
+        ctx.builder.store(tagPtr, tagVal, TAG_TYPE);
+        payPtr := payloadAddress(ctx, slotRef, setTy, memberTy);
+        ctx.builder.store(payPtr, valRef, memberTy);
+    }
+
+    coerceMemberToSet :: (ctx: *sema_ctx.SemaCtx, valRef: u32, memberTy: u32, setTy: u32) -> sema_ctx.ExprVal {
+        slot := ctx.builder.alloca(setTy);
+        writeMemberInto(ctx, slot, valRef, memberTy, setTy);
+        return sema_ctx.ExprVal{ ref = ctx.builder.load(setTy, slot), ty = setTy, addrRef = slot };
+    }
+
+    slotAddress :: (ctx: *sema_ctx.SemaCtx, val: sema_ctx.ExprVal) -> u32 {
+        if a := val.addrRef { return a; }
+        slot := ctx.builder.alloca(val.ty);
+        ctx.builder.store(slot, val.ref, val.ty);
+        return slot;
+    }
+
+    private sanitizeIdent :: (s: string) -> string {
+        buf := List(u8).withCapacity(s.len);
+        i : i64 = 0;
+        while i < s.len {
+            c := s[i];
+            ok := (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_';
+            buf.append(if ok then c else '_');
+            i += 1;
+        }
+        return buf.items;
+    }
+
+    private setSymbolStem :: (ctx: *sema_ctx.SemaCtx, setIdx: u32) -> string {
+        set := ctx.openSets.sets.items[setIdx as i64];
+        buf := List(u8).withCapacity(set.name.len + 24);
+        ir_types.appendStr(*buf, sanitizeIdent(set.name));
+        buf.append('_');
+        ir_types.appendU32(*buf, set.modId);
+        buf.append('_');
+        ir_types.appendU32(*buf, set.nodeId);
+        return buf.items;
+    }
+
+    private ensureTypeIdTable :: (ctx: *sema_ctx.SemaCtx, setIdx: u32) -> u32 {
+        if gid := ctx.openSets.sets.items[setIdx as i64].typeIdTableGid { return gid; }
+        tt := *ctx.irMod.types;
+        gname := concat("__sx_set_", concat(setSymbolStem(ctx, setIdx), "_type_ids"));
+        gty := tt.arrayOf(ir_types.TYPE_TYPE_VALUE, 1, null);
+        gid := ctx.irMod.addGlobal(sir.GlobalRec{
+            name = tt.internString(gname),
+            ty = gty,
+            isConst = true,
+            initVal = sir.ConstVal{ tag = .zeroinit },
+        });
+        ctx.openSets.sets.items[setIdx as i64].typeIdTableGid = gid;
+        return gid;
+    }
+
+    openSetMemberTypeId :: (ctx: *sema_ctx.SemaCtx, setTy: u32, slotRef: u32) -> u32 {
+        sIdx := setIdxOf(ctx, setTy) ?? return ctx.builder.constType(setTy);
+        tt := *ctx.irMod.types;
+        tagPtr := ctx.builder.structGep(tt.pointerTo(TAG_TYPE), slotRef, 0, setTy);
+        tag := ctx.builder.load(TAG_TYPE, tagPtr);
+        tableGid := ensureTypeIdTable(ctx, sIdx);
+        return ctx.builder.openSetTypeId(setTy, tag, tableGid);
+    }
+
+    openSetAnyView :: (ctx: *sema_ctx.SemaCtx, val: sema_ctx.ExprVal) -> sema_ctx.ExprVal {
+        slot := slotAddress(ctx, val);
+        tt := *ctx.irMod.types;
+        lt := tt.meta.items[val.ty as i64].layoutTy?!;
+        payTy := tt.types.items[lt as i64].fields.items[1].ty;
+        pPay := tt.pointerTo(payTy);
+        bytesPtr := ctx.builder.structGep(pPay, slot, 1, val.ty);
+        pVoid := tt.pointerTo(ir_types.TYPE_VOID);
+        dataPtr := ctx.builder.conv(.bitcast, bytesPtr, pPay, pVoid);
+        tidRef := openSetMemberTypeId(ctx, val.ty, slot);
+        avRef := ctx.builder.emitInst(sir.InstRec{ op = .make_any, ty = ir_types.TYPE_ANY, a = tidRef, b = dataPtr });
+        return sema_ctx.ExprVal{ ref = avRef, ty = ir_types.TYPE_ANY };
+    }
+
+    emitOpenSetCheckedCast :: (
+        ctx: *sema_ctx.SemaCtx,
+        ov: sema_ctx.ExprVal,
+        dstTy: u32,
+        modId: u32,
+        nid: ast.NodeId,
+        isAssert: bool,
+    ) -> ?sema_ctx.ExprVal {
+        tt := *ctx.irMod.types;
+        if dstTy == ir_types.TYPE_ANY {
+            ctx.setErrAt(modId, nid, "an open set value converts to 'any' without a check — write 'as any'");
+            return null;
+        }
+        if isOpenSet(ctx, dstTy) {
+            ctx.setErrAt(modId, nid, concat("'as?' asks an open set value for one of its members, and '", concat(tt.formatTypeName(dstTy), "' is an open set")));
+            return null;
+        }
+        if !declaresMembership(ctx, dstTy, ov.ty) {
+            refuseNonMemberTarget(ctx, ov.ty, dstTy, modId, nid);
+            return null;
+        }
+        slot := slotAddress(ctx, ov);
+        tagPtr := ctx.builder.structGep(tt.pointerTo(TAG_TYPE), slot, 0, ov.ty);
+        tag := ctx.builder.load(TAG_TYPE, tagPtr);
+        wantTag := ctx.builder.openSetTagOf(ov.ty, dstTy);
+        matches := ctx.builder.binOp(.cmp_eq, ir_types.TYPE_BOOL, tag, wantTag);
+
+        noTys : [0]u32 = .[];
+        noArgs : [0]u32 = .[];
+        hitBlk := ctx.builder.appendBlock(ctx.nextBlockName("set_cast.hit"), noTys[0..0]);
+        missBlk := ctx.builder.appendBlock(ctx.nextBlockName("set_cast.miss"), noTys[0..0]);
+        ctx.builder.condBr(matches, hitBlk, noArgs[0..0], missBlk, noArgs[0..0]);
+
+        if isAssert {
+            ctx.builder.switchToBlock(missBlk);
+            actualTyRef := openSetMemberTypeId(ctx, ov.ty, slot);
+            sema_coerce.emitCastPanic(ctx, dstTy, actualTyRef, modId, nid);
+            if ctx.hasErr() { return null; }
+            ctx.builder.switchToBlock(hitBlk);
+            valRef := ctx.builder.load(dstTy, payloadAddress(ctx, slot, ov.ty, dstTy));
+            return sema_ctx.ExprVal{ ref = valRef, ty = dstTy };
+        }
+
+        optTy := tt.optionalOf(dstTy);
+        resTys : [1]u32 = .[ optTy ];
+        mergeBlk := ctx.builder.appendBlock(ctx.nextBlockName("set_cast.merge"), resTys[0..1]);
+
+        ctx.builder.switchToBlock(hitBlk);
+        valRef := ctx.builder.load(dstTy, payloadAddress(ctx, slot, ov.ty, dstTy));
+        wrapped := ctx.builder.optionalWrap(optTy, valRef);
+        hArgs : [1]u32 = .[ wrapped ];
+        ctx.builder.br(mergeBlk, hArgs[0..1]);
+
+        ctx.builder.switchToBlock(missBlk);
+        nullDst := ctx.builder.constNull(optTy);
+        mArgs : [1]u32 = .[ nullDst ];
+        ctx.builder.br(mergeBlk, mArgs[0..1]);
+
+        ctx.builder.switchToBlock(mergeBlk);
+        return sema_ctx.ExprVal{ ref = ctx.builder.blockParam(optTy, mergeBlk, 0), ty = optTy };
+    }
+
+    requiredMethodIdx :: (ctx: *sema_ctx.SemaCtx, setIdx: u32, name: string) -> ?u32 {
+        set := ctx.openSets.sets.items[setIdx as i64];
+        tree := ctx.treeOf(set.modId);
+        osd := tree.openSetDecls.items[set.declIdx as i64];
+        mi : u32 = 0;
+        while mi < osd.methods.len {
+            rm := tree.requiredMethods.items[(osd.methods.start + mi) as i64];
+            if slice.equal(rm.name, name) { return mi; }
+            mi += 1;
+        }
+        return null;
+    }
+
+    hasRequiredMethod :: (ctx: *sema_ctx.SemaCtx, setTy: u32, name: string) -> bool {
+        sIdx := setIdxOf(ctx, setTy) ?? return false;
+        return requiredMethodIdx(ctx, sIdx, name) != null;
+    }
+
+    private spellsSelf :: (tree: *ast.Ast, nid: ast.NodeId, depth: u32) -> bool {
+        if depth > 8 { return false; }
+        match tree.nodes.items[nid as i64].data {
+            case .type_expr: |idx| {
+                te := tree.typeExprs.items[idx as i64];
+                return !te.is_raw and slice.equal(te.name, "Self");
+            }
+            case .identifier: |idx| {
+                id := tree.identifiers.items[idx as i64];
+                return !id.is_raw and slice.equal(id.name, "Self");
+            }
+            case .pointer_type_expr: |inner| return spellsSelf(tree, inner, depth + 1);
+            case .many_pointer_type_expr: |idx| return spellsSelf(tree, tree.manyPointerTypeExprs.items[idx as i64].element_type, depth + 1);
+            case .optional_type_expr: |inner| return spellsSelf(tree, inner, depth + 1);
+            case .slice_type_expr: |idx| return spellsSelf(tree, tree.sliceTypeExprs.items[idx as i64].element_type, depth + 1);
+            case .array_type_expr: |idx| return spellsSelf(tree, tree.arrayTypeExprs.items[idx as i64].element_type, depth + 1);
+            case .parameterized_type_expr: |idx| {
+                pte := tree.paramTypeExprs.items[idx as i64];
+                if !pte.is_raw and slice.equal(pte.name, "Self") { return true; }
+                ai : u32 = 0;
+                while ai < pte.args.len {
+                    if spellsSelf(tree, tree.nodeIds.items[(pte.args.start + ai) as i64], depth + 1) { return true; }
+                    ai += 1;
+                }
+                return false;
+            }
+            case .return_type_expr: |idx| {
+                rte := tree.returnTypeExprs.items[idx as i64];
+                ai : u32 = 0;
+                while ai < rte.field_types.len {
+                    if spellsSelf(tree, tree.nodeIds.items[(rte.field_types.start + ai) as i64], depth + 1) { return true; }
+                    ai += 1;
+                }
+                return false;
+            }
+            else: return false;
+        }
+    }
+
+    methodReturnType :: (ctx: *sema_ctx.SemaCtx, setTy: u32, name: string) -> ?u32 {
+        sIdx := setIdxOf(ctx, setTy) ?? return null;
+        mIdx := requiredMethodIdx(ctx, sIdx, name) ?? return null;
+        set := ctx.openSets.sets.items[sIdx as i64];
+        tree := ctx.treeOf(set.modId);
+        osd := tree.openSetDecls.items[set.declIdx as i64];
+        rm := tree.requiredMethods.items[(osd.methods.start + mIdx) as i64];
+        rt := rm.return_type ?? return ir_types.TYPE_VOID;
+        if spellsSelf(tree, rt, 0) { return null; }
+        emptySub := sema_ctx.TypeSubst{};
+        return sema_types.resolveReturnConcreteType(ctx, set.modId, set.scopeId, rt, *emptySub);
+    }
+
+    private ensureDispatchRoutine :: (ctx: *sema_ctx.SemaCtx, setIdx: u32, mIdx: u32, siteModId: u32, siteNodeId: ast.NodeId) -> ?u32 {
+        set := ctx.openSets.sets.items[setIdx as i64];
+        setTree := ctx.treeOf(set.modId);
+        osd := setTree.openSetDecls.items[set.declIdx as i64];
+        rm := setTree.requiredMethods.items[(osd.methods.start + mIdx) as i64];
+        tt := *ctx.irMod.types;
+        mNameSid := tt.internString(rm.name);
+        if existing := ctx.openSets.dispatchByKey.get2(set.tid, mNameSid) {
+            return existing;
+        }
+
+        emptySub := sema_ctx.TypeSubst{};
+        hasCtx := ctx.irMod.hasImplicitCtx and ctx.syms.hasContextStruct;
+        params := List(sir.ParamRec).withCapacity((rm.params.len as i64) + 2);
+        defer params.deinit();
+        if hasCtx {
+            ct := sema_types.ensureContextType(ctx) ?? return null;
+            params.append(sir.ParamRec{ name = tt.internString("__sx_ctx"), ty = tt.pointerTo(ct) });
+        }
+        params.append(sir.ParamRec{ name = tt.internString("v"), ty = tt.pointerTo(set.tid) });
+
+        pi : u32 = 0;
+        while pi < rm.params.len {
+            pNode := setTree.nodeIds.items[(rm.params.start + pi) as i64];
+            if spellsSelf(setTree, pNode, 0) {
+                ctx.setErrAt(siteModId, siteNodeId, concat("'", concat(rm.name, concat("' cannot be dispatched on a '", concat(set.name, "' value: its signature names 'Self' past the receiver")))));
+                return null;
+            }
+            pty := sema_types.resolveConcreteType(ctx, set.modId, set.scopeId, pNode, *emptySub) ?? {
+                if !ctx.hasErr() {
+                    ctx.setErrAt(siteModId, siteNodeId, concat("'", concat(rm.name, concat("' cannot be dispatched on a '", concat(set.name, "' value: unresolved parameter type")))));
+                }
+                return null;
+            };
+            pname := if pi < rm.param_names.len then setTree.strings.items[(rm.param_names.start + pi) as i64] else "a";
+            params.append(sir.ParamRec{ name = tt.internString(pname), ty = pty });
+            pi += 1;
+        }
+
+        retTy : u32 = ir_types.TYPE_VOID;
+        if rt := rm.return_type {
+            if spellsSelf(setTree, rt, 0) {
+                ctx.setErrAt(siteModId, siteNodeId, concat("'", concat(rm.name, concat("' cannot be dispatched on a '", concat(set.name, "' value: its signature names 'Self' past the receiver")))));
+                return null;
+            }
+            retTy = sema_types.resolveReturnConcreteType(ctx, set.modId, set.scopeId, rt, *emptySub) ?? {
+                if !ctx.hasErr() {
+                    ctx.setErrAt(siteModId, siteNodeId, concat("'", concat(rm.name, concat("' cannot be dispatched on a '", concat(set.name, "' value: unresolved return type")))));
+                }
+                return null;
+            };
+        }
+
+        fname := concat("__sx_set_", concat(setSymbolStem(ctx, setIdx), concat("_", rm.name)));
+        fid := ctx.irMod.declareFunc(fname, params.items, retTy, hasCtx, .default_cc, .internal);
+        ctx.syncFuncInfo(fid, fname, params.items, retTy, hasCtx, false, false);
+
+        jobIdx := ctx.openSets.pendingDispatch.len as u32;
+        ctx.openSets.pendingDispatch.append(sema_ctx.OpenSetDispatchJob{
+            setIdx = setIdx,
+            setTid = set.tid,
+            methodIdx = mIdx,
+            methodName = rm.name,
+            fid = fid,
+            retTy = retTy,
+            siteModId = siteModId,
+            siteNodeId = siteNodeId,
+        });
+        ctx.openSets.dispatchByKey.put2(set.tid, mNameSid, jobIdx);
+        return jobIdx;
+    }
+
+    emitOpenSetDispatch :: (
+        ctx: *sema_ctx.SemaCtx,
+        recvVal: sema_ctx.ExprVal,
+        setTy: u32,
+        methodName: string,
+        argsRange: ast.SliceRange,
+        modId: u32,
+        nid: ast.NodeId,
+    ) -> ?sema_ctx.ExprVal {
+        sIdx := setIdxOf(ctx, setTy) ?? return null;
+        mIdx := requiredMethodIdx(ctx, sIdx, methodName) ?? return null;
+        jobIdx := ensureDispatchRoutine(ctx, sIdx, mIdx, modId, nid) ?? return null;
+        job := ctx.openSets.pendingDispatch.items[jobIdx as i64];
+
+        set := ctx.openSets.sets.items[sIdx as i64];
+        setTree := ctx.treeOf(set.modId);
+        osd := setTree.openSetDecls.items[set.declIdx as i64];
+        rm := setTree.requiredMethods.items[(osd.methods.start + mIdx) as i64];
+        if argsRange.len != rm.params.len {
+            ctx.setErrAt(modId, nid, concat("'", concat(methodName, "' called with wrong number of arguments")));
+            return null;
+        }
+
+        tt := *ctx.irMod.types;
+        recvAddr := if tt.kindOf(recvVal.ty) == .pointer then recvVal.ref else slotAddress(ctx, recvVal);
+
+        f := ctx.irMod.funcs.items[job.fid as i64];
+        firstUser : i64 = if f.hasImplicitCtx then 2 else 1;
+        callArgs := List(u32).withCapacity((argsRange.len as i64) + 2);
+        defer callArgs.deinit();
+        if f.hasImplicitCtx {
+            if cp := ctx.fnState.ctxPtrRef { callArgs.append(cp); }
+        }
+        callArgs.append(recvAddr);
+
+        callTree := ctx.treeOf(modId);
+        ai : i64 = 0;
+        while ai < (argsRange.len as i64) {
+            aNode := callTree.nodeIds.items[(argsRange.start as i64) + ai];
+            wantTy := f.params.items[firstUser + ai].ty;
+            av := sema_expr.lowerExpr(ctx, aNode, wantTy) ?? return null;
+            if av.diverged or ctx.builder.isDead() { return av; }
+            c := sema_coerce.coerceVal(ctx, av, wantTy, modId, aNode) ?? return null;
+            callArgs.append(c.ref);
+            ai += 1;
+        }
+
+        res := ctx.builder.call(job.retTy, job.fid, callArgs.items);
+        ctx.clearAddrTakenProofs();
+        return sema_ctx.ExprVal{ ref = res, ty = job.retTy };
+    }
+
+    private materializeArms :: (ctx: *sema_ctx.SemaCtx) -> bool {
+        tt := *ctx.irMod.types;
+        changed := false;
+        ji : i64 = 0;
+        while ji < ctx.openSets.pendingDispatch.len {
+            job := ctx.openSets.pendingDispatch.items[ji];
+            mNameSid := tt.internString(job.methodName);
+            mi : i64 = 0;
+            while mi < ctx.openSets.sets.items[job.setIdx as i64].members.len {
+                memberTid := ctx.openSets.sets.items[job.setIdx as i64].members.items[mi];
+                if ctx.openSets.armsByKey.get3(job.setTid, memberTid, mNameSid) != null {
+                    mi += 1;
+                    continue;
+                }
+                beforeEpoch := ctx.openSets.epoch;
+                if mNode := sema_iface.findStructMethod(ctx, memberTid, job.methodName, false, false) {
+                    if si := ctx.structInfoFor(memberTid) {
+                        savedFn := ctx.fnState;
+                        savedCur := ctx.builder.saveCursor();
+                        ctx.fnState.active = false;
+                        fidOpt := sema_decl.ensureFunction(ctx, si.modId, si.scopeId, mNode, *si.subst, null);
+                        ctx.fnState = savedFn;
+                        ctx.builder.restoreCursor(savedCur);
+                        if ctx.hasErr() { return false; }
+                        if fid := fidOpt {
+                            ctx.openSets.armsByKey.put3(job.setTid, memberTid, mNameSid, fid);
+                            changed = true;
+                        }
+                    }
+                }
+                if ctx.openSets.epoch != beforeEpoch { break; }
+                mi += 1;
+            }
+            ji += 1;
+        }
+        return changed;
+    }
+
+    convergeOpenSets :: (ctx: *sema_ctx.SemaCtx) -> bool {
+        didWork := false;
+        while !ctx.hasErr() {
+            beforeEpoch := ctx.openSets.epoch;
+            changed := materializeArms(ctx);
+            if ctx.hasErr() { return didWork; }
+            if ctx.pendingBodiesHead < ctx.pendingBodies.len {
+                savedFn := ctx.fnState;
+                savedCur := ctx.builder.saveCursor();
+                ctx.fnState.active = false;
+                sema_decl.drainPendingBodies(ctx);
+                ctx.fnState = savedFn;
+                ctx.builder.restoreCursor(savedCur);
+                if ctx.hasErr() { return didWork; }
+                changed = true;
+            }
+            if ctx.openSets.epoch != beforeEpoch { changed = true; }
+            if !changed { break; }
+            didWork = true;
+        }
+        return didWork;
+    }
+
+    private strLess :: (a: string, b: string) -> bool {
+        n := if a.len < b.len then a.len else b.len;
+        i : i64 = 0;
+        while i < n {
+            if a[i] != b[i] { return a[i] < b[i]; }
+            i += 1;
+        }
+        return a.len < b.len;
+    }
+
+    private setLess :: (ctx: *sema_ctx.SemaCtx, aIdx: u32, bIdx: u32) -> bool {
+        a := ctx.openSets.sets.items[aIdx as i64];
+        b := ctx.openSets.sets.items[bIdx as i64];
+        if !slice.equal(a.name, b.name) { return strLess(a.name, b.name); }
+        ap := ctx.graph.modules.items[a.modId as i64].path;
+        bp := ctx.graph.modules.items[b.modId as i64].path;
+        if !slice.equal(ap, bp) { return strLess(ap, bp); }
+        aStart := ctx.treeOf(a.modId).nodes.items[a.nodeId as i64].span.start;
+        bStart := ctx.treeOf(b.modId).nodes.items[b.nodeId as i64].span.start;
+        return aStart < bStart;
+    }
+
+    private memberOrderKey :: (ctx: *sema_ctx.SemaCtx, tid: u32) -> string {
+        tt := *ctx.irMod.types;
+        buf := List(u8).withCapacity(64);
+        ir_types.appendStr(*buf, tt.formatTypeName(tid));
+        if si := ctx.structInfoFor(tid) {
+            buf.append('@');
+            ir_types.appendStr(*buf, ctx.graph.modules.items[si.modId as i64].path);
+            buf.append(':');
+            ir_types.appendU32(*buf, ctx.treeOf(si.modId).nodes.items[si.nodeId as i64].span.start);
+        }
+        return buf.items;
+    }
+
+    private sortSetMembers :: (ctx: *sema_ctx.SemaCtx, setIdx: u32) {
+        members : *List(u32) = *ctx.openSets.sets.items[setIdx as i64].members;
+        i : i64 = 1;
+        while i < members.len {
+            cur := members.items[i];
+            curKey := memberOrderKey(ctx, cur);
+            j := i;
+            while j > 0 and strLess(curKey, memberOrderKey(ctx, members.items[j - 1])) {
+                members.items[j] = members.items[j - 1];
+                j -= 1;
+            }
+            members.items[j] = cur;
+            i += 1;
+        }
+    }
+
+    private fillTypeIdTable :: (ctx: *sema_ctx.SemaCtx, setIdx: u32) {
+        set := ctx.openSets.sets.items[setIdx as i64];
+        gid := set.typeIdTableGid ?? return;
+        tt := *ctx.irMod.types;
+        cnt : i64 = if set.members.len > 0 then set.members.len else 1;
+        agg := sir.ConstVal{ tag = .aggregate };
+        if set.members.len == 0 {
+            agg.elems.append(sir.ConstVal{ tag = .int, intVal = 0 });
+        } else {
+            i : i64 = 0;
+            while i < set.members.len {
+                agg.elems.append(sir.ConstVal{ tag = .int, intVal = set.members.items[i] as i64 });
+                i += 1;
+            }
+        }
+        ctx.irMod.globals.items[gid as i64].ty = tt.arrayOf(ir_types.TYPE_TYPE_VALUE, cnt as u32, null);
+        ctx.irMod.globals.items[gid as i64].initVal = agg;
+    }
+
+    private emitDispatchArm :: (ctx: *sema_ctx.SemaCtx, job: sema_ctx.OpenSetDispatchJob, memberTid: u32, recvRef: u32, userBase: u32, ctxRef: ?u32) {
+        tt := *ctx.irMod.types;
+        mNameSid := tt.internString(job.methodName);
+        callee := ctx.openSets.armsByKey.get3(job.setTid, memberTid, mNameSid) ?? {
+            ctx.builder.emitUnreachable();
+            return;
+        };
+        calleeRec := ctx.irMod.funcs.items[callee as i64];
+        selfPtr := payloadAddress(ctx, recvRef, job.setTid, memberTid);
+        callArgs := List(u32).withCapacity(calleeRec.params.len);
+        defer callArgs.deinit();
+        pIdx : i64 = 0;
+        if calleeRec.hasImplicitCtx {
+            if cp := ctxRef { callArgs.append(cp); }
+            pIdx = 1;
+        }
+        if pIdx < calleeRec.params.len {
+            p0Ty := calleeRec.params.items[pIdx].ty;
+            if tt.kindOf(p0Ty) == .pointer {
+                callArgs.append(selfPtr);
+            } else {
+                callArgs.append(ctx.builder.load(memberTid, selfPtr));
+            }
+            pIdx += 1;
+        }
+        set := ctx.openSets.sets.items[job.setIdx as i64];
+        setTree := ctx.treeOf(set.modId);
+        osd := setTree.openSetDecls.items[set.declIdx as i64];
+        rm := setTree.requiredMethods.items[(osd.methods.start + job.methodIdx) as i64];
+        ai : u32 = 0;
+        while ai < rm.params.len {
+            callArgs.append(userBase + ai);
+            ai += 1;
+        }
+        res := ctx.builder.call(calleeRec.ret, callee, callArgs.items);
+        if job.retTy == ir_types.TYPE_VOID {
+            ctx.builder.retVoid();
+        } else {
+            ctx.builder.ret(res);
+        }
+    }
+
+    private emitDispatchBody :: (ctx: *sema_ctx.SemaCtx, job: sema_ctx.OpenSetDispatchJob) {
+        set := ctx.openSets.sets.items[job.setIdx as i64];
+        if set.members.len == 0 {
+            ctx.setErrAt(job.siteModId, job.siteNodeId, concat("'", concat(job.methodName, concat("' cannot be called on a '", concat(set.name, concat("' value: nothing is a member of '", concat(set.name, "', so no value of it exists")))))));
+            return;
+        }
+        savedFn := ctx.fnState;
+        savedCur := ctx.builder.saveCursor();
+        hasCtx := ctx.irMod.funcs.items[job.fid as i64].hasImplicitCtx;
+        ctxRef : ?u32 = if hasCtx then 0 as u32 else null;
+        ctx.fnState = sema_ctx.FnState{
+            active = true,
+            fid = job.fid,
+            modId = set.modId,
+            scopeId = set.scopeId,
+            retTy = job.retTy,
+            hasImplicitCtx = hasCtx,
+            ctxPtrRef = ctxRef,
+        };
+        _ = ctx.builder.enterFunction(job.fid);
+        noTys : [0]u32 = .[];
+        noArgs : [0]u32 = .[];
+        entry := ctx.builder.appendBlock("entry", noTys[0..0]);
+        ctx.builder.switchToBlock(entry);
+
+        recvRef : u32 = if hasCtx then 1 else 0;
+        userBase : u32 = if hasCtx then 2 else 1;
+
+        if set.members.len == 1 {
+            emitDispatchArm(ctx, job, set.members.items[0], recvRef, userBase, ctxRef);
+            ctx.fnState = savedFn;
+            ctx.builder.restoreCursor(savedCur);
+            return;
+        }
+
+        tt := *ctx.irMod.types;
+        tagPtr := ctx.builder.structGep(tt.pointerTo(TAG_TYPE), recvRef, 0, job.setTid);
+        tag := ctx.builder.load(TAG_TYPE, tagPtr);
+
+        arms := List(u32).withCapacity(set.members.len);
+        defer arms.deinit();
+        cases := List(sir.SwitchCase).withCapacity(set.members.len);
+        defer cases.deinit();
+        mi : i64 = 0;
+        while mi < set.members.len {
+            b := ctx.builder.appendBlock(ctx.nextBlockName("set.arm"), noTys[0..0]);
+            arms.append(b);
+            cases.append(sir.SwitchCase{ value = mi, target = b });
+            mi += 1;
+        }
+        unr := ctx.builder.appendBlock(ctx.nextBlockName("set.unr"), noTys[0..0]);
+        ctx.builder.switchBr(tag, unr, noArgs[0..0], cases.items);
+
+        mi = 0;
+        while mi < set.members.len {
+            ctx.builder.switchToBlock(arms.items[mi]);
+            emitDispatchArm(ctx, job, set.members.items[mi], recvRef, userBase, ctxRef);
+            mi += 1;
+        }
+        ctx.builder.switchToBlock(unr);
+        ctx.builder.emitUnreachable();
+
+        ctx.fnState = savedFn;
+        ctx.builder.restoreCursor(savedCur);
+    }
+
+    private comptimeValToSirConst :: (ctx: *sema_ctx.SemaCtx, cv: sema_ctx.ComptimeVal, ty: u32) -> ?sir.ConstVal {
+        tt := *ctx.irMod.types;
+        match cv {
+            case .int_v: |iv| return sir.ConstVal{ tag = .int, intVal = iv };
+            case .uint_v: |uv| return sir.ConstVal{ tag = .int, intVal = @reinterpret(i64, uv) };
+            case .bool_v: |bv| return sir.ConstVal{ tag = .boolean, intVal = if bv then 1 else 0 };
+            case .f32_v: |fv| {
+                bits := @reinterpret(u32, fv) as u64;
+                return sir.ConstVal{ tag = .float, intVal = @reinterpret(i64, bits) };
+            }
+            case .float_v: |fv| return sir.ConstVal{ tag = .float, intVal = @reinterpret(i64, fv) };
+            case .str_v: |sv| return sir.ConstVal{ tag = .string_val, idVal = tt.internString(sv) };
+            case .type_v: |tid| return sir.ConstVal{ tag = .int, intVal = tid as i64 };
+            case .enum_v: |ev| return sir.ConstVal{ tag = .int, intVal = ev.tag };
+            case .null_v: return sir.ConstVal{ tag = .null_val };
+            else: {
+                _ = ty;
+                return null;
+            }
+        }
+    }
+
+    recordDeferredConstRun :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId, declNode: ast.NodeId, rejectUntyped: bool) {
+        key := sema_ctx.SemaCtx.declKey(modId, exprNode);
+        if ctx.openSets.deferredRunByKey.get(key) != null { return; }
+        idx := ctx.openSets.deferredRuns.len as u32;
+        ctx.openSets.deferredRuns.append(sema_ctx.OpenSetDeferredRun{
+            gid = null,
+            modId = modId,
+            scopeId = scopeId,
+            exprNode = exprNode,
+            declNode = declNode,
+            ty = ir_types.TYPE_VOID,
+            rejectUntypedEnumLit = rejectUntyped,
+        });
+        ctx.openSets.deferredRunByKey.put(key, idx);
+    }
+
+    emitDeferredRunLoad :: (
+        ctx: *sema_ctx.SemaCtx,
+        declModId: u32,
+        declScopeId: u32,
+        exprNode: ast.NodeId,
+        declNode: ast.NodeId,
+        declTy: ?u32,
+        expectedTy: ?u32,
+        useModId: u32,
+        useNid: ast.NodeId,
+    ) -> ?sema_ctx.ExprVal {
+        key := sema_ctx.SemaCtx.declKey(declModId, exprNode);
+        idx : u32 = 0;
+        if existing := ctx.openSets.deferredRunByKey.get(key) {
+            idx = existing;
+        } else {
+            idx = ctx.openSets.deferredRuns.len as u32;
+            ctx.openSets.deferredRuns.append(sema_ctx.OpenSetDeferredRun{
+                gid = null,
+                modId = declModId,
+                scopeId = declScopeId,
+                exprNode = exprNode,
+                declNode = declNode,
+                ty = ir_types.TYPE_VOID,
+                rejectUntypedEnumLit = declTy == null,
+            });
+            ctx.openSets.deferredRunByKey.put(key, idx);
+        }
+
+        tt := *ctx.irMod.types;
+        valTy := declTy;
+        if valTy == null {
+            emptySub := sema_ctx.TypeSubst{};
+            valTy = sema_call.inferTypeOfExpr(ctx, declModId, declScopeId, exprNode, *emptySub);
+        }
+        if valTy == null { valTy = expectedTy; }
+        ty := valTy ?? {
+            ctx.setErrAt(useModId, useNid, "cannot determine type of deferred '@run' expression");
+            return null;
+        };
+
+        dr : *sema_ctx.OpenSetDeferredRun = *ctx.openSets.deferredRuns.items[idx as i64];
+        gid : u32 = 0;
+        if existingGid := dr.gid {
+            gid = existingGid;
+            ty = dr.ty;
+        } else {
+            gname := concat("__sx_open_set_run_", sema_ctx.SemaCtx.u32Key(idx));
+            gid = ctx.irMod.addGlobal(sir.GlobalRec{
+                name = tt.internString(gname),
+                ty = ty,
+                isConst = true,
+                initVal = sir.ConstVal{ tag = .zeroinit },
+            });
+            dr.gid = gid;
+            dr.ty = ty;
+        }
+
+        pG := tt.pointerTo(ty);
+        ga := ctx.builder.globalAddr(pG, gid);
+        loaded := ctx.builder.load(ty, ga);
+        return sema_ctx.ExprVal{ ref = loaded, ty = ty, addrRef = ga, isImmutable = true };
+    }
+
+    private resolveDeferredRuns :: (ctx: *sema_ctx.SemaCtx) {
+        savedActive := ctx.fnState.active;
+        ctx.fnState.active = false;
+        i : i64 = 0;
+        while i < ctx.openSets.deferredRuns.len {
+            dr := ctx.openSets.deferredRuns.items[i];
+            cv := if dr.rejectUntypedEnumLit
+                then sema_ct.evalRunUntypedExpr(ctx, dr.modId, dr.scopeId, dr.exprNode)
+                else sema_ct.evalRunExpr(ctx, dr.modId, dr.scopeId, dr.exprNode);
+            if ctx.hasErr() {
+                ctx.fnState.active = savedActive;
+                return;
+            }
+            if gid := dr.gid {
+                sc := comptimeValToSirConst(ctx, cv, dr.ty) ?? {
+                    ctx.setErrAt(dr.modId, dr.exprNode, "deferred '@run' returned a value that cannot initialize a constant");
+                    ctx.fnState.active = savedActive;
+                    return;
+                };
+                ctx.irMod.globals.items[gid as i64].initVal = sc;
+            }
+            i += 1;
+        }
+        ctx.fnState.active = savedActive;
+    }
+
+    freezeOpenSets :: (ctx: *sema_ctx.SemaCtx) {
+        order := List(u32).withCapacity(ctx.openSets.sets.len);
+        defer order.deinit();
+        i : i64 = 0;
+        while i < ctx.openSets.sets.len {
+            order.append(i as u32);
+            i += 1;
+        }
+        i = 1;
+        while i < order.len {
+            cur := order.items[i];
+            j := i;
+            while j > 0 and setLess(ctx, cur, order.items[j - 1]) {
+                order.items[j] = order.items[j - 1];
+                j -= 1;
+            }
+            order.items[j] = cur;
+            i += 1;
+        }
+
+        i = 0;
+        while i < order.len {
+            sIdx := order.items[i];
+            sortSetMembers(ctx, sIdx);
+            layoutFields(ctx, sIdx);
+            fillTypeIdTable(ctx, sIdx);
+            i += 1;
+        }
+
+        ctx.irMod.types.recomputeCompositeLayouts();
+        ctx.openSets.final = true;
+
+        ji : i64 = 0;
+        while ji < ctx.openSets.pendingDispatch.len {
+            emitDispatchBody(ctx, ctx.openSets.pendingDispatch.items[ji]);
+            if ctx.hasErr() { return; }
+            ji += 1;
+        }
+
+        resolveDeferredRuns(ctx);
+    }
+}

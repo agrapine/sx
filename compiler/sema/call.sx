@@ -18,6 +18,7 @@
 @import "compiler/sema/stmt.sx";
 @import "compiler/sema/control.sx";
 @import "compiler/sema/expr.sx";
+@import "compiler/sema/open_set.sx";
 
 sema_call :: scope {
     lowerCall :: (ctx: *sema_ctx.SemaCtx, idx: u32, expectedTy: ?u32, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
@@ -272,6 +273,15 @@ sema_call :: scope {
             isSize := slice.equal(name, "@sizeOf");
             if tid := resolveTypeOrTypeOf(ctx, modId, scopeId, argN) {
                 if sema_types.refuseCursorInspection(ctx, modId, argN, tid) { return null; }
+                if sema_open_set.layoutDependsOnSet(ctx, tid) {
+                    q := if isSize then sir.LayoutQuery.size else sir.LayoutQuery.alignment;
+                    r := ctx.builder.openSetLayout(tid, q);
+                    if sema_open_set.layoutFinal(ctx, tid) {
+                        val := if isSize then ctx.irMod.types.sizeOf(tid) as i64 else ctx.irMod.types.alignOf(tid) as i64;
+                        return sema_ctx.ExprVal{ ref = r, ty = ir_types.TYPE_I64, comptimeVal = .int_v(val) };
+                    }
+                    return sema_ctx.ExprVal{ ref = r, ty = ir_types.TYPE_I64 };
+                }
                 val := if isSize then ctx.irMod.types.sizeOf(tid) as i64 else ctx.irMod.types.alignOf(tid) as i64;
                 return sema_ctx.ExprVal{ ref = ctx.builder.constInt(ir_types.TYPE_I64, val), ty = ir_types.TYPE_I64, comptimeVal = .int_v(val) };
             }
@@ -293,9 +303,14 @@ sema_call :: scope {
                 if !ctx.hasErr() { ctx.setErrAt(modId, argN, "cannot determine type in @typeOf"); }
                 return null;
             };
-            if isDynamicTypeOfTarget(*ctx.irMod.types, tid) {
+            if isDynamicTypeOfTarget(ctx, tid) {
                 ev := sema_expr.lowerExpr(ctx, argN, null) ?? return null;
                 if ev.diverged or ctx.builder.isDead() { return ev; }
+                if sema_open_set.isOpenSet(ctx, ev.ty) {
+                    slot := sema_open_set.slotAddress(ctx, ev);
+                    tidRef := sema_open_set.openSetMemberTypeId(ctx, ev.ty, slot);
+                    return sema_ctx.ExprVal{ ref = tidRef, ty = ir_types.TYPE_TYPE_VALUE };
+                }
                 tidRef := ctx.builder.structGet(ir_types.TYPE_TYPE_VALUE, ev.ref, 1, ev.ty);
                 return sema_ctx.ExprVal{ ref = tidRef, ty = ir_types.TYPE_TYPE_VALUE };
             }
@@ -1651,15 +1666,10 @@ sema_call :: scope {
             ctx.setErrAt(modId, nid, concat("'@convert(", concat(dname, concat(", …)' allocates, but an interface handle borrows its referent — write 'v as ", concat(dname, "'")))));
             return null;
         }
-        if si := ctx.structInfoFor(dstTy) {
-            match ctx.treeOf(si.modId).nodes.items[si.nodeId as i64].data {
-                case .open_set_decl: |_| {
-                    dname := tt.formatTypeName(dstTy);
-                    ctx.setErrAt(modId, nid, concat("'@convert(", concat(dname, concat(", …)' is not a conversion that allocates: '", concat(dname, "' holds its member inline")))));
-                    return null;
-                }
-                else: {}
-            }
+        if sema_open_set.isOpenSet(ctx, dstTy) {
+            dname := tt.formatTypeName(dstTy);
+            ctx.setErrAt(modId, nid, concat("'@convert(", concat(dname, concat(", …)' is not a conversion that allocates: '", concat(dname, "' holds its member inline")))));
+            return null;
         }
 
         val := sema_expr.lowerExpr(ctx, valNode, null) ?? return null;
@@ -1979,9 +1989,11 @@ sema_call :: scope {
         return null;
     }
 
-    private isDynamicTypeOfTarget :: (tt: *ir_types.TypeTable, tid: u32) -> bool {
+    private isDynamicTypeOfTarget :: (ctx: *sema_ctx.SemaCtx, tid: u32) -> bool {
+        tt := *ctx.irMod.types;
         k := tt.kindOf(tid);
         if k == .any_ty { return true; }
+        if sema_open_set.isOpenSet(ctx, tid) { return true; }
         return k == .struct_ty and tt.types.items[tid as i64].isInterface;
     }
 
@@ -2612,6 +2624,11 @@ sema_call :: scope {
                             }
                         }
                     }
+                    if setTy := sema_open_set.openSetReceiver(ctx, recvTy) {
+                        if rty := sema_open_set.methodReturnType(ctx, setTy, fa.field) {
+                            return rty;
+                        }
+                    }
                     if ctx.irMod.types.kindOf(baseTy) == .struct_ty {
                         if mNode := sema_iface.findStructMethod(ctx, baseTy, fa.field, false, false) {
                             if si := ctx.structInfoFor(baseTy) {
@@ -2970,7 +2987,7 @@ sema_call :: scope {
                         if slice.equal(cnm, "@typeOf") and ca.args.len == 1 {
                             inner := tree.nodeIds.items[ca.args.start as i64];
                             tid := inferTypeOfExprForTypeOf(ctx, modId, scopeId, inner, *ctx.fnState.subst) ?? return null;
-                            if isDynamicTypeOfTarget(*ctx.irMod.types, tid) { return null; }
+                            if isDynamicTypeOfTarget(ctx, tid) { return null; }
                             return tid;
                         }
                         if slice.equal(cnm, "@envType") {
@@ -3283,6 +3300,12 @@ sema_call :: scope {
             baseTy = ctx.irMod.types.types.items[baseTy as i64].elemTy;
         }
 
+        if setTy := sema_open_set.openSetReceiver(ctx, recvVal.ty) {
+            if sema_open_set.hasRequiredMethod(ctx, setTy, fa.field) {
+                return sema_open_set.emitOpenSetDispatch(ctx, recvVal, setTy, fa.field, argsRange, modId, nid);
+            }
+        }
+
         if ctx.irMod.types.kindOf(baseTy) == .struct_ty and ctx.irMod.types.types.items[baseTy as i64].isInterface {
             if mIdx := sema_iface.findInterfaceMethodIdx(ctx, baseTy, fa.field) {
                 if !sema_iface.demandInterfaceMethod(ctx, baseTy, mIdx) { return null; }
@@ -3501,6 +3524,9 @@ sema_call :: scope {
             ptrRef = ctx.builder.conv(.bitcast, p, mp, pVoid);
         } else if xk == .pointer or xk == .many_pointer {
             ptrRef = ctx.builder.conv(.bitcast, xv.ref, xv.ty, pVoid);
+        } else if sema_open_set.isOpenSet(ctx, xv.ty) {
+            ctx.setErrAt(modId, nid, concat("cannot free an open set value ('", concat(ctx.irMod.types.formatTypeName(xv.ty), "') — its active member lives inline in the slot")));
+            return null;
         } else {
             return sema_ctx.ExprVal{ ref = 0, ty = ir_types.TYPE_VOID };
         }
@@ -3592,7 +3618,7 @@ sema_call :: scope {
             if v.diverged or ctx.builder.isDead() { return v; }
             return sema_closure.lowerIndirectCallable(ctx, v, argsRange, modId, nid);
         }
-        if fd.kind == .struct_d or fd.kind == .enum_d or fd.kind == .union_d or fd.kind == .error_set_d or fd.kind == .interface_d {
+        if fd.kind == .struct_d or fd.kind == .enum_d or fd.kind == .union_d or fd.kind == .error_set_d or fd.kind == .interface_d or fd.kind == .open_set_d {
             if tid := sema_types.resolveConcreteType(ctx, modId, ctx.fnState.scopeId, nid, *ctx.fnState.subst) {
                 return sema_ctx.ExprVal{ ref = ctx.builder.constType(tid), ty = ir_types.TYPE_TYPE_VALUE, comptimeVal = .type_v(tid) };
             }
