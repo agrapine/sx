@@ -197,7 +197,11 @@ sema_ct :: scope {
     EvalResult :: struct {
         val: EvalVal = .{};
         flow: FlowKind = .normal;
-        fromFailable: bool = false;
+    }
+
+    private StaticFailableShape :: struct {
+        isFailable: bool = false;
+        valSlots: i64 = 0;
     }
 
     ByteSpanPlace :: struct {
@@ -3254,7 +3258,7 @@ sema_ct :: scope {
                 if rTy := retTyOpt {
                     outVal = self.evalCoerceVal(outVal, rTy);
                 }
-                return EvalResult{ val = outVal, flow = .normal, fromFailable = retErrTyOpt != null };
+                return EvalResult{ val = outVal, flow = .normal };
             }
             if res.flow == .raised {
                 outErr := res.val;
@@ -3320,19 +3324,41 @@ sema_ct :: scope {
                 pi += 1;
             }
 
+            retTyOpt : ?u32 = null;
+            retErrTyOpt : ?u32 = null;
+            if rt := lam.return_type {
+                if rTy := sema_types.resolveReturnConcreteType(self.ctx, lamVal.structModId, lamVal.structScopeId, rt, *self.currentSubst) {
+                    if self.ctx.irMod.types.kindOf(rTy) == .failable {
+                        tr := self.ctx.irMod.types.types.items[rTy as i64];
+                        retTyOpt = tr.elemTy;
+                        retErrTyOpt = tr.auxTy;
+                    } else {
+                        retTyOpt = rTy;
+                    }
+                }
+            }
+
             savedPres := self.provenPresent;
+            savedErrTy := self.currentErrTy;
             self.provenPresent = .{};
+            self.currentErrTy = retErrTyOpt;
             res := self.evalNode(lamVal.structModId, lamVal.structScopeId, lam.body, *fnEnv);
             self.provenPresent.deinit();
             self.provenPresent = savedPres;
+            self.currentErrTy = savedErrTy;
             if res.flow == .returned or res.flow == .normal {
                 outVal := res.val;
-                if rt := lam.return_type {
-                    if rTy := sema_types.resolveReturnConcreteType(self.ctx, lamVal.structModId, lamVal.structScopeId, rt, *self.currentSubst) {
-                        outVal = self.evalCoerceVal(outVal, rTy);
-                    }
+                if rTy := retTyOpt {
+                    outVal = self.evalCoerceVal(outVal, rTy);
                 }
                 return EvalResult{ val = outVal, flow = .normal };
+            }
+            if res.flow == .raised {
+                outErr := res.val;
+                if eTy := retErrTyOpt {
+                    outErr = self.evalCoerceVal(outErr, eTy);
+                }
+                return EvalResult{ val = outErr, flow = .raised };
             }
             return res;
         }
@@ -6752,6 +6778,514 @@ sema_ct :: scope {
             }
         }
 
+        failableShapeOfType :: (self: *Evaluator, tid: u32) -> StaticFailableShape {
+            tt := *self.ctx.irMod.types;
+            if tt.kindOf(tid) != .failable {
+                return StaticFailableShape{};
+            }
+            valTy := tt.types.items[tid as i64].elemTy;
+            valTr := tt.types.items[valTy as i64];
+            slots := if valTr.kind == .void then 0 else if valTr.kind == .struct_ty and valTr.isAnon then valTr.fields.len else 1;
+            return StaticFailableShape{ isFailable = true, valSlots = slots };
+        }
+
+        failableShapeOfReturnNode :: (self: *Evaluator, modId: u32, scopeId: u32, retNode: ast.NodeId, subst: *sema_ctx.TypeSubst) -> StaticFailableShape {
+            tree := self.ctx.treeOf(modId);
+            ftRange : ?ast.SliceRange = null;
+            match tree.nodes.items[retNode as i64].data {
+                case .error_type_expr: |_| {
+                    return StaticFailableShape{ isFailable = true, valSlots = 0 };
+                }
+                case .return_type_expr: |idx| {
+                    ftRange = tree.returnTypeExprs.items[idx as i64].field_types;
+                }
+                case .tuple_type_expr: |idx| {
+                    ftRange = tree.tupleTypeExprs.items[idx as i64].field_types;
+                }
+                else: {}
+            }
+            if ft := ftRange {
+                if ft.len == 0 { return StaticFailableShape{}; }
+                lastNode := tree.nodeIds.items[(ft.start + ft.len - 1) as i64];
+                isErrLast := false;
+                match tree.nodes.items[lastNode as i64].data {
+                    case .error_type_expr: |_| { isErrLast = true; }
+                    else: {}
+                }
+                if !isErrLast { return StaticFailableShape{}; }
+                valCount := (ft.len as i64) - 1;
+                if valCount <= 0 {
+                    return StaticFailableShape{ isFailable = true, valSlots = 0 };
+                }
+                if valCount > 1 {
+                    return StaticFailableShape{ isFailable = true, valSlots = valCount };
+                }
+                vNode := tree.nodeIds.items[ft.start as i64];
+                match tree.nodes.items[vNode as i64].data {
+                    case .tuple_type_expr: |tIdx| {
+                        return StaticFailableShape{
+                            isFailable = true,
+                            valSlots = tree.tupleTypeExprs.items[tIdx as i64].field_types.len as i64,
+                        };
+                    }
+                    else: {}
+                }
+                savedErr := self.ctx.errMsg;
+                valTyOpt := sema_types.resolveConcreteType(self.ctx, modId, scopeId, vNode, subst);
+                if savedErr == null { self.ctx.errMsg = null; }
+                if valTy := valTyOpt {
+                    valTr := self.ctx.irMod.types.types.items[valTy as i64];
+                    slots := if valTr.kind == .void then 0 else if valTr.kind == .struct_ty and valTr.isAnon then valTr.fields.len else 1;
+                    return StaticFailableShape{ isFailable = true, valSlots = slots };
+                }
+                return StaticFailableShape{ isFailable = true, valSlots = 1 };
+            }
+            savedErr := self.ctx.errMsg;
+            rTyOpt := sema_types.resolveReturnConcreteType(self.ctx, modId, scopeId, retNode, subst);
+            if savedErr == null { self.ctx.errMsg = null; }
+            if rTy := rTyOpt {
+                return self.failableShapeOfType(rTy);
+            }
+            return StaticFailableShape{};
+        }
+
+        failableShapeOfCallableNode :: (self: *Evaluator, fnModId: u32, fnScopeId: u32, fnNodeId: ast.NodeId, isLambda: bool, subst: *sema_ctx.TypeSubst) -> StaticFailableShape {
+            ftree := self.ctx.treeOf(fnModId);
+            if isLambda {
+                match ftree.nodes.items[fnNodeId as i64].data {
+                    case .lambda: |li| {
+                        if rt := ftree.lambdas.items[li as i64].return_type {
+                            return self.failableShapeOfReturnNode(fnModId, fnScopeId, rt, subst);
+                        }
+                    }
+                    else: {}
+                }
+                return StaticFailableShape{};
+            }
+            match ftree.nodes.items[fnNodeId as i64].data {
+                case .fn_decl: |fi| {
+                    if rt := ftree.fnDecls.items[fi as i64].return_type {
+                        return self.failableShapeOfReturnNode(fnModId, fnScopeId, rt, subst);
+                    }
+                }
+                else: {}
+            }
+            return StaticFailableShape{};
+        }
+
+        findStructMethodFailableShape :: (self: *Evaluator, sMod: u32, sScope: u32, sNode: ast.NodeId, methodName: string, subst: *sema_ctx.TypeSubst) -> ?StaticFailableShape {
+            sTree := self.ctx.treeOf(sMod);
+            match sTree.nodes.items[sNode as i64].data {
+                case .struct_decl: |sdIdx| {
+                    sd := sTree.structDecls.items[sdIdx as i64];
+                    mi : u32 = 0;
+                    while mi < sd.methods.len {
+                        mNode := sTree.nodeIds.items[(sd.methods.start + mi) as i64];
+                        match sTree.nodes.items[mNode as i64].data {
+                            case .fn_decl: |mfIdx| {
+                                mfd := sTree.fnDecls.items[mfIdx as i64];
+                                if !mfd.is_get and !mfd.is_set and slice.equal(mfd.name, methodName) {
+                                    return self.failableShapeOfCallableNode(sMod, sScope, mNode, false, subst);
+                                }
+                            }
+                            else: {}
+                        }
+                        mi += 1;
+                    }
+                    if mfn := self.findImplMethodOnType(sd.name, methodName, null) {
+                        if mNode := mfn.structNodeId {
+                            return self.failableShapeOfCallableNode(mfn.structModId, mfn.structScopeId, mNode, false, subst);
+                        }
+                    }
+                }
+                else: {}
+            }
+            return null;
+        }
+
+        resolveStaticValType :: (self: *Evaluator, modId: u32, scopeId: u32, nid: ast.NodeId, env: *List(Binding)) -> ?u32 {
+            tree := self.ctx.treeOf(modId);
+            tt := *self.ctx.irMod.types;
+            match tree.nodes.items[nid as i64].data {
+                case .identifier: |idIdx| {
+                    nm := tree.identifiers.items[idIdx as i64].name;
+                    if cid := Evaluator.lookupVar(env, nm) {
+                        return self.cells.items[cid].typeId;
+                    }
+                    if d := sema_types.resolveDeclName(self.ctx, scopeId, nm, false) {
+                        if fd := sema_types.followDeclAlias(self.ctx, d) {
+                            if fd.kind == .const_d {
+                                ftree := self.ctx.treeOf(fd.modId);
+                                match ftree.nodes.items[fd.nodeId as i64].data {
+                                    case .const_decl: |ci| {
+                                        cd := ftree.constDecls.items[ci as i64];
+                                        if ta := cd.type_annotation {
+                                            emptySub := sema_ctx.TypeSubst{};
+                                            savedErr := self.ctx.errMsg;
+                                            t := sema_types.resolveConcreteType(self.ctx, fd.modId, fd.scopeId, ta, *emptySub);
+                                            if savedErr == null { self.ctx.errMsg = null; }
+                                            return t;
+                                        }
+                                    }
+                                    else: {}
+                                }
+                            }
+                        }
+                    }
+                    return null;
+                }
+                case .struct_literal: |slIdx| {
+                    sl := tree.structLiterals.items[slIdx as i64];
+                    savedErr := self.ctx.errMsg;
+                    res : ?u32 = null;
+                    if te := sl.type_expr {
+                        res = sema_types.resolveConcreteType(self.ctx, modId, scopeId, te, *self.currentSubst);
+                    } else if sn := sl.struct_name {
+                        if d := sema_types.resolveDeclName(self.ctx, scopeId, sn, true) {
+                            emptyArgs : [0]u32 = .[];
+                            res = sema_types.resolveDeclAsType(self.ctx, d, emptyArgs[0..0], *self.currentSubst);
+                        }
+                    }
+                    if savedErr == null { self.ctx.errMsg = null; }
+                    return res;
+                }
+                case .field_access: |faIdx| {
+                    fa := tree.fieldAccesses.items[faIdx as i64];
+                    ot := self.resolveStaticValType(modId, scopeId, fa.object, env) ?? return null;
+                    curTy := ot;
+                    if fa.is_optional and tt.kindOf(curTy) == .optional {
+                        curTy = tt.types.items[curTy as i64].elemTy;
+                    }
+                    baseTy := if tt.kindOf(curTy) == .pointer then tt.types.items[curTy as i64].elemTy else curTy;
+                    if tt.kindOf(baseTy) == .struct_ty {
+                        if fi := sema_types.findStructField(tt, baseTy, fa.field) {
+                            return tt.types.items[baseTy as i64].fields.items[fi as i64].ty;
+                        }
+                    }
+                    return null;
+                }
+                case .try_expr: |inner| {
+                    t := self.resolveStaticValType(modId, scopeId, inner, env) ?? return null;
+                    if tt.kindOf(t) == .failable { return tt.types.items[t as i64].elemTy; }
+                    return t;
+                }
+                case .catch_expr: |cIdx| {
+                    ce := tree.catchExprs.items[cIdx as i64];
+                    t := self.resolveStaticValType(modId, scopeId, ce.operand, env) ?? return null;
+                    if tt.kindOf(t) == .failable { return tt.types.items[t as i64].elemTy; }
+                    return t;
+                }
+                case .block: |bIdx| {
+                    bk := tree.blocks.items[bIdx as i64];
+                    if bk.stmts.len == 0 { return ir_types.TYPE_VOID; }
+                    last := tree.nodeIds.items[(bk.stmts.start + bk.stmts.len - 1) as i64];
+                    return self.resolveStaticValType(modId, scopeId, last, env);
+                }
+                case .if_expr: |iIdx| {
+                    ie := tree.ifExprs.items[iIdx as i64];
+                    if t := self.resolveStaticValType(modId, scopeId, ie.then_branch, env) {
+                        if t != ir_types.TYPE_NORETURN { return t; }
+                    }
+                    if eb := ie.else_branch {
+                        return self.resolveStaticValType(modId, scopeId, eb, env);
+                    }
+                    return null;
+                }
+                case .call: |cIdx| {
+                    ca := tree.calls.items[cIdx as i64];
+                    match tree.nodes.items[ca.callee as i64].data {
+                        case .identifier: |idIdx| {
+                            nm := tree.identifiers.items[idIdx as i64].name;
+                            if d := sema_types.resolveDeclName(self.ctx, scopeId, nm, false) {
+                                if fd := sema_types.followDeclAlias(self.ctx, d) {
+                                    if fd.kind == .fn_d {
+                                        ftree := self.ctx.treeOf(fd.modId);
+                                        match ftree.nodes.items[fd.nodeId as i64].data {
+                                            case .fn_decl: |fi| {
+                                                if rt := ftree.fnDecls.items[fi as i64].return_type {
+                                                    emptySub := sema_ctx.TypeSubst{};
+                                                    savedErr := self.ctx.errMsg;
+                                                    r := sema_types.resolveReturnConcreteType(self.ctx, fd.modId, fd.scopeId, rt, *emptySub);
+                                                    if savedErr == null { self.ctx.errMsg = null; }
+                                                    return r;
+                                                }
+                                            }
+                                            else: {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        case .field_access: |faIdx| {
+                            fa := tree.fieldAccesses.items[faIdx as i64];
+                            if objPath := sema_types.extractDotPath(tree, fa.object) {
+                                fullPath := concat(objPath, concat(".", fa.field));
+                                if d := sema_types.resolveDeclName(self.ctx, scopeId, fullPath, false) {
+                                    if fd := sema_types.followDeclAlias(self.ctx, d) {
+                                        if fd.kind == .fn_d {
+                                            ftree := self.ctx.treeOf(fd.modId);
+                                            match ftree.nodes.items[fd.nodeId as i64].data {
+                                                case .fn_decl: |fi| {
+                                                    if rt := ftree.fnDecls.items[fi as i64].return_type {
+                                                        emptySub := sema_ctx.TypeSubst{};
+                                                        savedErr := self.ctx.errMsg;
+                                                        r := sema_types.resolveReturnConcreteType(self.ctx, fd.modId, fd.scopeId, rt, *emptySub);
+                                                        if savedErr == null { self.ctx.errMsg = null; }
+                                                        return r;
+                                                    }
+                                                }
+                                                else: {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        else: {}
+                    }
+                    return null;
+                }
+                else: return null;
+            }
+        }
+
+        exprFailableShape :: (self: *Evaluator, modId: u32, scopeId: u32, nid: ast.NodeId, env: *List(Binding)) -> StaticFailableShape {
+            tree := self.ctx.treeOf(modId);
+            tt := *self.ctx.irMod.types;
+            match tree.nodes.items[nid as i64].data {
+                case .try_expr: |_| return StaticFailableShape{};
+                case .catch_expr: |_| return StaticFailableShape{};
+                case .block: |bIdx| {
+                    bk := tree.blocks.items[bIdx as i64];
+                    if bk.stmts.len == 0 { return StaticFailableShape{}; }
+                    last := tree.nodeIds.items[(bk.stmts.start + bk.stmts.len - 1) as i64];
+                    return self.exprFailableShape(modId, scopeId, last, env);
+                }
+                case .if_expr: |iIdx| {
+                    ie := tree.ifExprs.items[iIdx as i64];
+                    ts := self.exprFailableShape(modId, scopeId, ie.then_branch, env);
+                    if ts.isFailable { return ts; }
+                    if eb := ie.else_branch {
+                        return self.exprFailableShape(modId, scopeId, eb, env);
+                    }
+                    return StaticFailableShape{};
+                }
+                case .match_expr: |mIdx| {
+                    me := tree.matchExprs.items[mIdx as i64];
+                    ai : u32 = 0;
+                    while ai < me.arms.len {
+                        arm := tree.matchArms.items[(me.arms.start + ai) as i64];
+                        ash := self.exprFailableShape(modId, scopeId, arm.body, env);
+                        if ash.isFailable { return ash; }
+                        ai += 1;
+                    }
+                    return StaticFailableShape{};
+                }
+                case .call: |cIdx| {
+                    ca := tree.calls.items[cIdx as i64];
+                    emptySub := sema_ctx.TypeSubst{};
+                    match tree.nodes.items[ca.callee as i64].data {
+                        case .identifier: |idIdx| {
+                            nm := tree.identifiers.items[idIdx as i64].name;
+                            if cid := Evaluator.lookupVar(env, nm) {
+                                cv := self.cells.items[cid];
+                                if cv.kind == .fn_v {
+                                    if fnN := cv.structNodeId {
+                                        return self.failableShapeOfCallableNode(cv.structModId, cv.structScopeId, fnN, cv.boolVal, *self.currentSubst);
+                                    }
+                                    if tid := cv.typeId {
+                                        k := tt.kindOf(tid);
+                                        if k == .function or k == .closure {
+                                            return self.failableShapeOfType(tt.types.items[tid as i64].elemTy);
+                                        }
+                                    }
+                                }
+                            }
+                            if d := sema_types.resolveDeclName(self.ctx, scopeId, nm, false) {
+                                if fd := sema_types.followDeclAlias(self.ctx, d) {
+                                    if fd.kind == .fn_d {
+                                        return self.failableShapeOfCallableNode(fd.modId, fd.scopeId, fd.nodeId, false, *emptySub);
+                                    }
+                                    if fd.kind == .const_d {
+                                        ftree := self.ctx.treeOf(fd.modId);
+                                        match ftree.nodes.items[fd.nodeId as i64].data {
+                                            case .const_decl: |ci| {
+                                                valN := ftree.constDecls.items[ci as i64].value;
+                                                match ftree.nodes.items[valN as i64].data {
+                                                    case .lambda: |_| return self.failableShapeOfCallableNode(fd.modId, fd.scopeId, valN, true, *emptySub);
+                                                    else: {}
+                                                }
+                                            }
+                                            else: {}
+                                        }
+                                    }
+                                }
+                            }
+                            return StaticFailableShape{};
+                        }
+                        case .lambda: |_| {
+                            return self.failableShapeOfCallableNode(modId, scopeId, ca.callee, true, *self.currentSubst);
+                        }
+                        case .field_access: |faIdx| {
+                            fa := tree.fieldAccesses.items[faIdx as i64];
+                            if objPath := sema_types.extractDotPath(tree, fa.object) {
+                                if slice.equal(objPath, "@comptime.fs") {
+                                    if fsd := sema_types.resolveComptimeFsDecl(self.ctx, scopeId, fa.field) {
+                                        return self.failableShapeOfCallableNode(fsd.modId, fsd.scopeId, fsd.nodeId, false, *emptySub);
+                                    }
+                                    return StaticFailableShape{};
+                                }
+                                fullPath := concat(objPath, concat(".", fa.field));
+                                if d := sema_types.resolveDeclName(self.ctx, scopeId, fullPath, false) {
+                                    if fd := sema_types.followDeclAlias(self.ctx, d) {
+                                        if fd.kind == .fn_d {
+                                            return self.failableShapeOfCallableNode(fd.modId, fd.scopeId, fd.nodeId, false, *emptySub);
+                                        }
+                                    }
+                                }
+                                if td := sema_types.resolveDeclName(self.ctx, scopeId, objPath, false) {
+                                    if tfd := sema_types.followDeclAlias(self.ctx, td) {
+                                        if tfd.kind == .struct_d {
+                                            if sh := self.findStructMethodFailableShape(tfd.modId, tfd.scopeId, tfd.nodeId, fa.field, *emptySub) {
+                                                return sh;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            match tree.nodes.items[fa.object as i64].data {
+                                case .identifier: |oidIdx| {
+                                    onm := tree.identifiers.items[oidIdx as i64].name;
+                                    if cid := Evaluator.lookupVar(env, onm) {
+                                        curCell := cid;
+                                        if self.cells.items[curCell].kind == .ptr_v {
+                                            pv := self.cells.items[curCell];
+                                            if pv.boolVal and self.cells.items[pv.cellId].kind == .agg_v and pv.ptrOffset >= 0 and pv.ptrOffset < self.cells.items[pv.cellId].elems.len {
+                                                curCell = self.cells.items[pv.cellId].elems.items[pv.ptrOffset];
+                                            } else {
+                                                curCell = pv.cellId;
+                                            }
+                                        }
+                                        if self.cells.items[curCell].kind == .opt_v and self.cells.items[curCell].boolVal {
+                                            rem := self.provenPresentCount(onm);
+                                            while rem > 0 and self.cells.items[curCell].kind == .opt_v and self.cells.items[curCell].boolVal {
+                                                curCell = self.cells.items[curCell].cellId;
+                                                rem -= 1;
+                                            }
+                                        }
+                                        rv := self.cells.items[curCell];
+                                        if rv.kind == .iface_v {
+                                            ifaceName : ?string = null;
+                                            if pty := rv.ifaceTypeId {
+                                                if pi := self.ctx.interfaceInfoFor(pty) { ifaceName = pi.name; }
+                                            }
+                                            targetNameOpt := rv.structTypeName;
+                                            if targetNameOpt == null {
+                                                if cty := rv.typeId {
+                                                    targetNameOpt = tt.formatTypeName(cty);
+                                                }
+                                            }
+                                            if targetName := targetNameOpt {
+                                                if mfn := self.findImplMethodOnType(targetName, fa.field, ifaceName) {
+                                                    if mNode := mfn.structNodeId {
+                                                        return self.failableShapeOfCallableNode(mfn.structModId, mfn.structScopeId, mNode, false, *emptySub);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if rv.kind == .agg_v {
+                                            if sNode := rv.structNodeId {
+                                                if sh := self.findStructMethodFailableShape(rv.structModId, rv.structScopeId, sNode, fa.field, *rv.typeSubst) {
+                                                    return sh;
+                                                }
+                                            }
+                                            if fc := Evaluator.findFieldCell(*rv, fa.field) {
+                                                fv := self.cells.items[fc];
+                                                if fv.kind == .fn_v {
+                                                    if fnN := fv.structNodeId {
+                                                        return self.failableShapeOfCallableNode(fv.structModId, fv.structScopeId, fnN, fv.boolVal, *emptySub);
+                                                    }
+                                                    if tid := fv.typeId {
+                                                        k := tt.kindOf(tid);
+                                                        if k == .function or k == .closure {
+                                                            return self.failableShapeOfType(tt.types.items[tid as i64].elemTy);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                else: {}
+                            }
+                            if ot := self.resolveStaticValType(modId, scopeId, fa.object, env) {
+                                baseTy := if tt.kindOf(ot) == .pointer then tt.types.items[ot as i64].elemTy else ot;
+                                if tt.kindOf(baseTy) == .struct_ty {
+                                    if si := self.ctx.structInfoFor(baseTy) {
+                                        if sh := self.findStructMethodFailableShape(si.modId, si.scopeId, si.nodeId, fa.field, *si.subst) {
+                                            return sh;
+                                        }
+                                    }
+                                    if fi := sema_types.findStructField(tt, baseTy, fa.field) {
+                                        fty := tt.types.items[baseTy as i64].fields.items[fi as i64].ty;
+                                        fk := tt.kindOf(fty);
+                                        if fk == .function or fk == .closure {
+                                            return self.failableShapeOfType(tt.types.items[fty as i64].elemTy);
+                                        }
+                                    }
+                                } else if pi := self.ctx.interfaceInfoFor(baseTy) {
+                                    ptree := self.ctx.treeOf(pi.modId);
+                                    match ptree.nodes.items[pi.nodeId as i64].data {
+                                        case .interface_decl: |idIdx| {
+                                            pd := ptree.interfaceDecls.items[idIdx as i64];
+                                            mi : u32 = 0;
+                                            while mi < pd.methods.len {
+                                                rm := ptree.requiredMethods.items[(pd.methods.start + mi) as i64];
+                                                if slice.equal(rm.name, fa.field) {
+                                                    if rt := rm.return_type {
+                                                        return self.failableShapeOfReturnNode(pi.modId, pi.scopeId, rt, *emptySub);
+                                                    }
+                                                    return StaticFailableShape{};
+                                                }
+                                                mi += 1;
+                                            }
+                                        }
+                                        else: {}
+                                    }
+                                }
+                            }
+                            if d := sema_types.resolveDeclName(self.ctx, scopeId, fa.field, false) {
+                                if fd := sema_types.followDeclAlias(self.ctx, d) {
+                                    if fd.kind == .fn_d and fd.isUfcs {
+                                        return self.failableShapeOfCallableNode(fd.modId, fd.scopeId, fd.nodeId, false, *emptySub);
+                                    }
+                                    if fd.kind == .ufcs_alias_d {
+                                        utree := self.ctx.treeOf(fd.modId);
+                                        match utree.nodes.items[fd.nodeId as i64].data {
+                                            case .ufcs_alias: |uaIdx| {
+                                                ua := utree.ufcsAliases.items[uaIdx as i64];
+                                                if td := sema_types.resolveDeclName(self.ctx, fd.scopeId, ua.target, false) {
+                                                    if tfd := sema_types.followDeclAlias(self.ctx, td) {
+                                                        if tfd.kind == .fn_d {
+                                                            return self.failableShapeOfCallableNode(tfd.modId, tfd.scopeId, tfd.nodeId, false, *emptySub);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            else: {}
+                                        }
+                                    }
+                                }
+                            }
+                            return StaticFailableShape{};
+                        }
+                        else: return StaticFailableShape{};
+                    }
+                }
+                else: return StaticFailableShape{};
+            }
+        }
+
         evalNode :: (self: *Evaluator, modId: u32, scopeId: u32, nid: ast.NodeId, env: *List(Binding)) -> EvalResult {
             self.steps += 1;
             if self.steps > self.maxSteps {
@@ -7494,9 +8028,10 @@ sema_ct :: scope {
                 }
                 case .destructure_decl: |idx| {
                     dd := tree.destructureDecls.items[idx as i64];
+                    shape := self.exprFailableShape(modId, scopeId, dd.value, env);
                     r := self.evalNode(modId, scopeId, dd.value, env);
                     if r.flow == .raised {
-                        if dd.names.len >= 2 {
+                        if shape.isFailable and dd.names.len >= 2 {
                             ni : u32 = 0;
                             while ni < dd.names.len {
                                 nm := tree.strings.items[(dd.names.start + ni) as i64];
@@ -7511,14 +8046,37 @@ sema_ct :: scope {
                         return r;
                     }
                     if r.flow != .normal { return r; }
-                    if (r.fromFailable and dd.names.len == 2) or (dd.names.len == 2 and r.val.kind != .agg_v) {
-                        n0 := tree.strings.items[dd.names.start as i64];
-                        n1 := tree.strings.items[(dd.names.start + 1) as i64];
-                        if !slice.equal(n0, "_") {
-                            env.append(Binding{ name = n0, cellId = self.allocCell(self.cloneVal(r.val)) });
+                    if shape.isFailable {
+                        if shape.valSlots == 1 and dd.names.len == 2 {
+                            n0 := tree.strings.items[dd.names.start as i64];
+                            n1 := tree.strings.items[(dd.names.start + 1) as i64];
+                            if !slice.equal(n0, "_") {
+                                env.append(Binding{ name = n0, cellId = self.allocCell(self.cloneVal(r.val)) });
+                            }
+                            if !slice.equal(n1, "_") {
+                                env.append(Binding{ name = n1, cellId = self.allocCell(EvalVal{ kind = .err_v, intVal = 0 }) });
+                            }
+                            return EvalResult{ val = EvalVal{ kind = .void_v } };
                         }
-                        if !slice.equal(n1, "_") {
-                            env.append(Binding{ name = n1, cellId = self.allocCell(EvalVal{ kind = .err_v, intVal = 0 }) });
+                        ni : u32 = 0;
+                        while ni < dd.names.len {
+                            nm := tree.strings.items[(dd.names.start + ni) as i64];
+                            if !slice.equal(nm, "_") {
+                                ev := EvalVal{ kind = .int_v, intVal = 0 };
+                                if ni + 1 == dd.names.len {
+                                    ev = EvalVal{ kind = .err_v, intVal = 0 };
+                                } else if r.val.kind == .agg_v {
+                                    if (ni as i64) < r.val.fields.len {
+                                        ev = self.cloneVal(self.cells.items[r.val.fields.items[ni as i64].cellId]);
+                                    } else if (ni as i64) < r.val.elems.len {
+                                        ev = self.cloneVal(self.cells.items[r.val.elems.items[ni as i64]]);
+                                    }
+                                } else if ni == 0 {
+                                    ev = self.cloneVal(r.val);
+                                }
+                                env.append(Binding{ name = nm, cellId = self.allocCell(ev) });
+                            }
+                            ni += 1;
                         }
                         return EvalResult{ val = EvalVal{ kind = .void_v } };
                     }
@@ -7527,9 +8085,7 @@ sema_ct :: scope {
                         nm := tree.strings.items[(dd.names.start + ni) as i64];
                         if !slice.equal(nm, "_") {
                             ev := EvalVal{ kind = .int_v, intVal = 0 };
-                            if r.fromFailable and ni + 1 == dd.names.len {
-                                ev = EvalVal{ kind = .err_v, intVal = 0 };
-                            } else if r.val.kind == .agg_v {
+                            if r.val.kind == .agg_v {
                                 if (ni as i64) < r.val.fields.len {
                                     ev = self.cloneVal(self.cells.items[r.val.fields.items[ni as i64].cellId]);
                                 } else if (ni as i64) < r.val.elems.len {
@@ -7861,9 +8417,7 @@ sema_ct :: scope {
                     return EvalResult{ val = ev, flow = .raised };
                 }
                 case .try_expr: |inner| {
-                    r := self.evalNode(modId, scopeId, inner, env);
-                    if r.flow == .normal { r.fromFailable = false; }
-                    return r;
+                    return self.evalNode(modId, scopeId, inner, env);
                 }
                 case .catch_expr: |idx| {
                     ce := tree.catchExprs.items[idx as i64];
