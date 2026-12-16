@@ -8,6 +8,7 @@
 @import "compiler/sema/ctx.sx";
 @import "compiler/sema/types.sx";
 @import "compiler/sema/interface.sx";
+@import "compiler/sema/decl.sx";
 
 sema_fmt :: scope {
 
@@ -70,352 +71,290 @@ sema_fmt :: scope {
         return fid;
     }
 
-    ensurePrintU64 :: (ctx: *sema_ctx.SemaCtx) -> u32 {
-        if fid := ctx.printU64Fid { return fid; }
-        printStrFid := ensurePrintStr(ctx);
-        savedFn := ctx.fnState;
-        savedCur := ctx.builder.saveCursor();
-
-        params : [1]sir.ParamRec = .[
-            sir.ParamRec{ name = ctx.irMod.types.internString("n"), ty = ir_types.TYPE_U64 },
-        ];
-        fid := ctx.irMod.declareFunc("__sx_print_u64", params[0..1], ir_types.TYPE_VOID, false, .default_cc, .internal);
-        ctx.syncFuncInfo(fid, "__sx_print_u64", params[0..1], ir_types.TYPE_VOID, false, false, false);
-        ctx.printU64Fid = fid;
-
-        _ = ctx.builder.enterFunction(fid);
+    private blk :: (ctx: *sema_ctx.SemaCtx, name: string) -> u32 {
         noTys : [0]u32 = .[];
-        noArgs : [0]u32 = .[];
-        entryBlk := ctx.builder.appendBlock("entry", noTys[0..0]);
-        zeroBlk := ctx.builder.appendBlock("zero", noTys[0..0]);
-        loopBlk := ctx.builder.appendBlock("loop", noTys[0..0]);
-        bodyBlk := ctx.builder.appendBlock("body", noTys[0..0]);
-        emitBlk := ctx.builder.appendBlock("emit", noTys[0..0]);
+        return ctx.builder.appendBlock(name, noTys[0..0]);
+    }
 
-        arrTy := ctx.irMod.types.arrayOf(ir_types.TYPE_U8, 24, null);
+    private fblk :: (ctx: *sema_ctx.SemaCtx, prefix: string) -> u32 {
+        return blk(ctx, ctx.nextBlockName(prefix));
+    }
+
+    private jmp :: (ctx: *sema_ctx.SemaCtx, target: u32) {
+        noArgs : [0]u32 = .[];
+        ctx.builder.br(target, noArgs[0..0]);
+    }
+
+    private branch :: (ctx: *sema_ctx.SemaCtx, cond: u32, t: u32, f: u32) {
+        noArgs : [0]u32 = .[];
+        ctx.builder.condBr(cond, t, noArgs[0..0], f, noArgs[0..0]);
+    }
+
+    private ci64 :: (ctx: *sema_ctx.SemaCtx, v: i64) -> u32 { return ctx.builder.constInt(ir_types.TYPE_I64, v); }
+    private cu64 :: (ctx: *sema_ctx.SemaCtx, v: u64) -> u32 { return ctx.builder.constInt(ir_types.TYPE_U64, @reinterpret(i64, v)); }
+    private cu8 :: (ctx: *sema_ctx.SemaCtx, v: i64) -> u32 { return ctx.builder.constInt(ir_types.TYPE_U8, v); }
+    private i64Op :: (ctx: *sema_ctx.SemaCtx, op: sir.OpCode, a: u32, b: u32) -> u32 { return ctx.builder.binOp(op, ir_types.TYPE_I64, a, b); }
+    private u64Op :: (ctx: *sema_ctx.SemaCtx, op: sir.OpCode, a: u32, b: u32) -> u32 { return ctx.builder.binOp(op, ir_types.TYPE_U64, a, b); }
+    private cmpOp :: (ctx: *sema_ctx.SemaCtx, op: sir.OpCode, a: u32, b: u32) -> u32 { return ctx.builder.binOp(op, ir_types.TYPE_BOOL, a, b); }
+    private loadI64 :: (ctx: *sema_ctx.SemaCtx, slot: u32) -> u32 { return ctx.builder.load(ir_types.TYPE_I64, slot); }
+    private storeI64 :: (ctx: *sema_ctx.SemaCtx, slot: u32, v: u32) { ctx.builder.store(slot, v, ir_types.TYPE_I64); }
+
+    private mkStr :: (ctx: *sema_ctx.SemaCtx, mpPtr: u32, lenRef: u32) -> u32 {
+        fs : [2]u32 = .[ mpPtr, lenRef ];
+        return ctx.builder.structInit(ir_types.TYPE_STRING, fs[0..2]);
+    }
+
+    private callB1 :: (ctx: *sema_ctx.SemaCtx, retTy: u32, op: sir.Builtin, a: u32) -> u32 {
+        args : [1]u32 = .[ a ];
+        return ctx.builder.callBuiltin(retTy, op, args[0..1]);
+    }
+
+    private callB2 :: (ctx: *sema_ctx.SemaCtx, retTy: u32, op: sir.Builtin, a: u32, b: u32) -> u32 {
+        args : [2]u32 = .[ a, b ];
+        return ctx.builder.callBuiltin(retTy, op, args[0..2]);
+    }
+
+    private makeAny :: (ctx: *sema_ctx.SemaCtx, tyRef: u32, ptrRef: u32) -> u32 {
+        return ctx.builder.emitInst(sir.InstRec{ op = .make_any, ty = ir_types.TYPE_ANY, a = tyRef, b = ptrRef });
+    }
+
+    private widenInt :: (ctx: *sema_ctx.SemaCtx, valRef: u32, valTy: u32, dstTy: u32) -> u32 {
+        if valTy == dstTy { return valRef; }
+        if ctx.irMod.types.intBitWidth(valTy) < 64 { return ctx.builder.conv(.widen, valRef, valTy, dstTy); }
+        return ctx.builder.conv(.bitcast, valRef, valTy, dstTy);
+    }
+
+    private buildU64Helper :: (ctx: *sema_ctx.SemaCtx, isBuf: bool) -> ?u32 {
+        name := if isBuf then "__sx_buf_append_u64" else "__sx_print_u64";
+        if existing := ctx.irMod.funcByName.get(name) { return existing; }
+        extra : [1]sir.ParamRec = .[ sir.ParamRec{ name = ctx.irMod.types.internString("n"), ty = ir_types.TYPE_U64 } ];
+        hf := beginHelper(ctx, name, isBuf, false, extra[0..1]) ?? return null;
+        entryBlk := blk(ctx, "entry");
+        zeroBlk := blk(ctx, "zero");
+        loopBlk := blk(ctx, "loop");
+        bodyBlk := blk(ctx, "body");
+        emitBlk := blk(ctx, "emit");
+        bufCap : i64 = 24;
+        arrTy := ctx.irMod.types.arrayOf(ir_types.TYPE_U8, bufCap as u32, null);
         pU8 := ctx.irMod.types.pointerTo(ir_types.TYPE_U8);
         mpU8 := ctx.irMod.types.manyPointerTo(ir_types.TYPE_U8, null);
 
         ctx.builder.switchToBlock(entryBlk);
-        nRef : u32 = 0;
         bufPtr := ctx.builder.alloca(arrTy);
         vSlot := ctx.builder.alloca(ir_types.TYPE_U64);
         iSlot := ctx.builder.alloca(ir_types.TYPE_I64);
-        ctx.builder.store(vSlot, nRef, ir_types.TYPE_U64);
-        c24 := ctx.builder.constInt(ir_types.TYPE_I64, 24);
-        ctx.builder.store(iSlot, c24, ir_types.TYPE_I64);
-        u0 := ctx.builder.constInt(ir_types.TYPE_U64, 0);
-        isZ := ctx.builder.binOp(.cmp_eq, ir_types.TYPE_BOOL, nRef, u0);
-        ctx.builder.condBr(isZ, zeroBlk, noArgs[0..0], loopBlk, noArgs[0..0]);
+        ctx.builder.store(vSlot, hf.argBase, ir_types.TYPE_U64);
+        ctx.builder.store(iSlot, ci64(ctx, bufCap), ir_types.TYPE_I64);
+        branch(ctx, cmpOp(ctx, .cmp_eq, hf.argBase, cu64(ctx, 0)), zeroBlk, loopBlk);
 
         ctx.builder.switchToBlock(zeroBlk);
-        c23 := ctx.builder.constInt(ir_types.TYPE_I64, 23);
-        ctx.builder.store(iSlot, c23, ir_types.TYPE_I64);
-        zPtr := ctx.builder.indexGep(pU8, bufPtr, c23);
-        ch0 := ctx.builder.constInt(ir_types.TYPE_U8, 48);
-        ctx.builder.store(zPtr, ch0, ir_types.TYPE_U8);
-        ctx.builder.br(emitBlk, noArgs[0..0]);
+        cLast := ci64(ctx, bufCap - 1);
+        ctx.builder.store(iSlot, cLast, ir_types.TYPE_I64);
+        ctx.builder.store(ctx.builder.indexGep(pU8, bufPtr, cLast), cu8(ctx, 48), ir_types.TYPE_U8);
+        jmp(ctx, emitBlk);
 
         ctx.builder.switchToBlock(loopBlk);
         curV := ctx.builder.load(ir_types.TYPE_U64, vSlot);
-        u0b := ctx.builder.constInt(ir_types.TYPE_U64, 0);
-        cont := ctx.builder.binOp(.cmp_ne, ir_types.TYPE_BOOL, curV, u0b);
-        ctx.builder.condBr(cont, bodyBlk, noArgs[0..0], emitBlk, noArgs[0..0]);
+        branch(ctx, cmpOp(ctx, .cmp_ne, curV, cu64(ctx, 0)), bodyBlk, emitBlk);
 
         ctx.builder.switchToBlock(bodyBlk);
-        curI := ctx.builder.load(ir_types.TYPE_I64, iSlot);
-        c1 := ctx.builder.constInt(ir_types.TYPE_I64, 1);
-        decI := ctx.builder.binOp(.sub, ir_types.TYPE_I64, curI, c1);
+        decI := i64Op(ctx, .sub, ctx.builder.load(ir_types.TYPE_I64, iSlot), ci64(ctx, 1));
         ctx.builder.store(iSlot, decI, ir_types.TYPE_I64);
-        u10 := ctx.builder.constInt(ir_types.TYPE_U64, 10);
-        rem := ctx.builder.binOp(.mod, ir_types.TYPE_U64, curV, u10);
-        quot := ctx.builder.binOp(.div, ir_types.TYPE_U64, curV, u10);
-        ctx.builder.store(vSlot, quot, ir_types.TYPE_U64);
-        u48 := ctx.builder.constInt(ir_types.TYPE_U64, 48);
-        digU64 := ctx.builder.binOp(.add, ir_types.TYPE_U64, rem, u48);
-        digU8 := ctx.builder.conv(.narrow, digU64, ir_types.TYPE_U64, ir_types.TYPE_U8);
-        slotPtr := ctx.builder.indexGep(pU8, bufPtr, decI);
-        ctx.builder.store(slotPtr, digU8, ir_types.TYPE_U8);
-        ctx.builder.br(loopBlk, noArgs[0..0]);
+        u10 := cu64(ctx, 10);
+        rem := u64Op(ctx, .mod, curV, u10);
+        ctx.builder.store(vSlot, u64Op(ctx, .div, curV, u10), ir_types.TYPE_U64);
+        dig := ctx.builder.conv(.narrow, u64Op(ctx, .add, rem, cu64(ctx, 48)), ir_types.TYPE_U64, ir_types.TYPE_U8);
+        ctx.builder.store(ctx.builder.indexGep(pU8, bufPtr, decI), dig, ir_types.TYPE_U8);
+        jmp(ctx, loopBlk);
 
         ctx.builder.switchToBlock(emitBlk);
         startI := ctx.builder.load(ir_types.TYPE_I64, iSlot);
-        c24b := ctx.builder.constInt(ir_types.TYPE_I64, 24);
-        outLen := ctx.builder.binOp(.sub, ir_types.TYPE_I64, c24b, startI);
-        startPtr := ctx.builder.indexGep(pU8, bufPtr, startI);
-        startMp := ctx.builder.conv(.bitcast, startPtr, pU8, mpU8);
+        outLen := i64Op(ctx, .sub, ci64(ctx, bufCap), startI);
+        startMp := ctx.builder.conv(.bitcast, ctx.builder.indexGep(pU8, bufPtr, startI), pU8, mpU8);
         sFields : [2]u32 = .[ startMp, outLen ];
-        strVal := ctx.builder.structInit(ir_types.TYPE_STRING, sFields[0..2]);
-        pArgs : [1]u32 = .[ strVal ];
-        _ = ctx.builder.call(ir_types.TYPE_VOID, printStrFid, pArgs[0..1]);
+        emitStrRef(ctx, hf.sink, ctx.builder.structInit(ir_types.TYPE_STRING, sFields[0..2]));
+        ctx.builder.retVoid();
+        return endHelper(ctx, hf);
+    }
+
+    ensurePrintU64 :: (ctx: *sema_ctx.SemaCtx) -> u32 {
+        if fid := ctx.printU64Fid { return fid; }
+        fid := buildU64Helper(ctx, false)?!;
+        ctx.printU64Fid = fid;
+        return fid;
+    }
+
+    private buildI64Helper :: (ctx: *sema_ctx.SemaCtx, isBuf: bool) -> ?u32 {
+        name := if isBuf then "__sx_buf_append_i64" else "__sx_print_i64";
+        if existing := ctx.irMod.funcByName.get(name) { return existing; }
+        _ = buildU64Helper(ctx, isBuf) ?? return null;
+        extra : [1]sir.ParamRec = .[ sir.ParamRec{ name = ctx.irMod.types.internString("n"), ty = ir_types.TYPE_I64 } ];
+        hf := beginHelper(ctx, name, isBuf, false, extra[0..1]) ?? return null;
+        entryBlk := blk(ctx, "entry");
+        negBlk := blk(ctx, "neg");
+        posBlk := blk(ctx, "pos");
+
+        ctx.builder.switchToBlock(entryBlk);
+        nRef := hf.argBase;
+        nBits := ctx.builder.conv(.bitcast, nRef, ir_types.TYPE_I64, ir_types.TYPE_U64);
+        branch(ctx, cmpOp(ctx, .cmp_lt, nRef, ci64(ctx, 0)), negBlk, posBlk);
+
+        ctx.builder.switchToBlock(negBlk);
+        emitLit(ctx, hf.sink, "-");
+        emitSinkU64(ctx, hf.sink, u64Op(ctx, .sub, cu64(ctx, 0), nBits));
         ctx.builder.retVoid();
 
-        ctx.fnState = savedFn;
-        ctx.builder.restoreCursor(savedCur);
-        return fid;
+        ctx.builder.switchToBlock(posBlk);
+        emitSinkU64(ctx, hf.sink, nBits);
+        ctx.builder.retVoid();
+        return endHelper(ctx, hf);
     }
 
     ensurePrintI64 :: (ctx: *sema_ctx.SemaCtx) -> u32 {
         if fid := ctx.printI64Fid { return fid; }
-        printStrFid := ensurePrintStr(ctx);
-        printU64Fid := ensurePrintU64(ctx);
-        savedFn := ctx.fnState;
-        savedCur := ctx.builder.saveCursor();
-
-        params : [1]sir.ParamRec = .[
-            sir.ParamRec{ name = ctx.irMod.types.internString("n"), ty = ir_types.TYPE_I64 },
-        ];
-        fid := ctx.irMod.declareFunc("__sx_print_i64", params[0..1], ir_types.TYPE_VOID, false, .default_cc, .internal);
-        ctx.syncFuncInfo(fid, "__sx_print_i64", params[0..1], ir_types.TYPE_VOID, false, false, false);
+        fid := buildI64Helper(ctx, false)?!;
         ctx.printI64Fid = fid;
-
-        _ = ctx.builder.enterFunction(fid);
-        noTys : [0]u32 = .[];
-        noArgs : [0]u32 = .[];
-        entryBlk := ctx.builder.appendBlock("entry", noTys[0..0]);
-        minBlk := ctx.builder.appendBlock("min", noTys[0..0]);
-        chkNegBlk := ctx.builder.appendBlock("chk_neg", noTys[0..0]);
-        negBlk := ctx.builder.appendBlock("neg", noTys[0..0]);
-        posBlk := ctx.builder.appendBlock("pos", noTys[0..0]);
-
-        ctx.builder.switchToBlock(entryBlk);
-        nRef : u32 = 0;
-        minVal := ctx.builder.constInt(ir_types.TYPE_I64, @reinterpret(i64, 0x8000000000000000 as u64));
-        isMin := ctx.builder.binOp(.cmp_eq, ir_types.TYPE_BOOL, nRef, minVal);
-        ctx.builder.condBr(isMin, minBlk, noArgs[0..0], chkNegBlk, noArgs[0..0]);
-
-        ctx.builder.switchToBlock(minBlk);
-        minStr := ctx.builder.constString(ir_types.TYPE_STRING, "-9223372036854775808");
-        mArgs : [1]u32 = .[ minStr ];
-        _ = ctx.builder.call(ir_types.TYPE_VOID, printStrFid, mArgs[0..1]);
-        ctx.builder.retVoid();
-
-        ctx.builder.switchToBlock(chkNegBlk);
-        z0 := ctx.builder.constInt(ir_types.TYPE_I64, 0);
-        isNeg := ctx.builder.binOp(.cmp_lt, ir_types.TYPE_BOOL, nRef, z0);
-        ctx.builder.condBr(isNeg, negBlk, noArgs[0..0], posBlk, noArgs[0..0]);
-
-        ctx.builder.switchToBlock(negBlk);
-        minusStr := ctx.builder.constString(ir_types.TYPE_STRING, "-");
-        msArgs : [1]u32 = .[ minusStr ];
-        _ = ctx.builder.call(ir_types.TYPE_VOID, printStrFid, msArgs[0..1]);
-        z0b := ctx.builder.constInt(ir_types.TYPE_I64, 0);
-        absI := ctx.builder.binOp(.sub, ir_types.TYPE_I64, z0b, nRef);
-        absU := ctx.builder.conv(.bitcast, absI, ir_types.TYPE_I64, ir_types.TYPE_U64);
-        nuArgs : [1]u32 = .[ absU ];
-        _ = ctx.builder.call(ir_types.TYPE_VOID, printU64Fid, nuArgs[0..1]);
-        ctx.builder.retVoid();
-
-        ctx.builder.switchToBlock(posBlk);
-        posU := ctx.builder.conv(.bitcast, nRef, ir_types.TYPE_I64, ir_types.TYPE_U64);
-        puArgs : [1]u32 = .[ posU ];
-        _ = ctx.builder.call(ir_types.TYPE_VOID, printU64Fid, puArgs[0..1]);
-        ctx.builder.retVoid();
-
-        ctx.fnState = savedFn;
-        ctx.builder.restoreCursor(savedCur);
         return fid;
     }
 
-    ensurePrintHex :: (ctx: *sema_ctx.SemaCtx) -> u32 {
-        if fid := ctx.printHexFid { return fid; }
-        printStrFid := ensurePrintStr(ctx);
-        savedFn := ctx.fnState;
-        savedCur := ctx.builder.saveCursor();
-
-        params : [1]sir.ParamRec = .[
-            sir.ParamRec{ name = ctx.irMod.types.internString("n"), ty = ir_types.TYPE_U64 },
-        ];
-        fid := ctx.irMod.declareFunc("__sx_print_hex", params[0..1], ir_types.TYPE_VOID, false, .default_cc, .internal);
-        ctx.syncFuncInfo(fid, "__sx_print_hex", params[0..1], ir_types.TYPE_VOID, false, false, false);
-        ctx.printHexFid = fid;
-
-        _ = ctx.builder.enterFunction(fid);
-        noTys : [0]u32 = .[];
-        noArgs : [0]u32 = .[];
-        entryBlk := ctx.builder.appendBlock("entry", noTys[0..0]);
-        loopBlk := ctx.builder.appendBlock("loop", noTys[0..0]);
-        digitBlk := ctx.builder.appendBlock("digit", noTys[0..0]);
-        alphaBlk := ctx.builder.appendBlock("alpha", noTys[0..0]);
-        storeBlk := ctx.builder.appendBlock("store", noTys[0..0]);
-        emitBlk := ctx.builder.appendBlock("emit", noTys[0..0]);
-
-        arrTy := ctx.irMod.types.arrayOf(ir_types.TYPE_U8, 16, null);
+    private buildHexHelper :: (ctx: *sema_ctx.SemaCtx, isBuf: bool) -> ?u32 {
+        name := if isBuf then "__sx_buf_append_hex" else "__sx_print_hex";
+        if existing := ctx.irMod.funcByName.get(name) { return existing; }
+        extra : [1]sir.ParamRec = .[ sir.ParamRec{ name = ctx.irMod.types.internString("n"), ty = ir_types.TYPE_U64 } ];
+        hf := beginHelper(ctx, name, isBuf, false, extra[0..1]) ?? return null;
+        entryBlk := blk(ctx, "entry");
+        loopBlk := blk(ctx, "loop");
+        digitBlk := blk(ctx, "digit");
+        alphaBlk := blk(ctx, "alpha");
+        storeBlk := blk(ctx, "store");
+        emitBlk := blk(ctx, "emit");
+        bufCap : i64 = 16;
+        arrTy := ctx.irMod.types.arrayOf(ir_types.TYPE_U8, bufCap as u32, null);
         pU8 := ctx.irMod.types.pointerTo(ir_types.TYPE_U8);
         mpU8 := ctx.irMod.types.manyPointerTo(ir_types.TYPE_U8, null);
 
         ctx.builder.switchToBlock(entryBlk);
-        nRef : u32 = 0;
         bufPtr := ctx.builder.alloca(arrTy);
         vSlot := ctx.builder.alloca(ir_types.TYPE_U64);
         iSlot := ctx.builder.alloca(ir_types.TYPE_I64);
         chSlot := ctx.builder.alloca(ir_types.TYPE_U8);
-        ctx.builder.store(vSlot, nRef, ir_types.TYPE_U64);
-        c16 := ctx.builder.constInt(ir_types.TYPE_I64, 16);
-        ctx.builder.store(iSlot, c16, ir_types.TYPE_I64);
-        ctx.builder.br(loopBlk, noArgs[0..0]);
+        ctx.builder.store(vSlot, hf.argBase, ir_types.TYPE_U64);
+        ctx.builder.store(iSlot, ci64(ctx, bufCap), ir_types.TYPE_I64);
+        jmp(ctx, loopBlk);
 
         ctx.builder.switchToBlock(loopBlk);
-        curI := ctx.builder.load(ir_types.TYPE_I64, iSlot);
-        c1 := ctx.builder.constInt(ir_types.TYPE_I64, 1);
-        decI := ctx.builder.binOp(.sub, ir_types.TYPE_I64, curI, c1);
+        decI := i64Op(ctx, .sub, ctx.builder.load(ir_types.TYPE_I64, iSlot), ci64(ctx, 1));
         ctx.builder.store(iSlot, decI, ir_types.TYPE_I64);
         curV := ctx.builder.load(ir_types.TYPE_U64, vSlot);
-        u15 := ctx.builder.constInt(ir_types.TYPE_U64, 15);
-        nib := ctx.builder.binOp(.bit_and, ir_types.TYPE_U64, curV, u15);
-        u4 := ctx.builder.constInt(ir_types.TYPE_U64, 4);
-        nxtV := ctx.builder.binOp(.shr, ir_types.TYPE_U64, curV, u4);
+        nib := u64Op(ctx, .bit_and, curV, cu64(ctx, 15));
+        nxtV := u64Op(ctx, .shr, curV, cu64(ctx, 4));
         ctx.builder.store(vSlot, nxtV, ir_types.TYPE_U64);
-        u10 := ctx.builder.constInt(ir_types.TYPE_U64, 10);
-        isDig := ctx.builder.binOp(.cmp_lt, ir_types.TYPE_BOOL, nib, u10);
-        ctx.builder.condBr(isDig, digitBlk, noArgs[0..0], alphaBlk, noArgs[0..0]);
+        branch(ctx, cmpOp(ctx, .cmp_lt, nib, cu64(ctx, 10)), digitBlk, alphaBlk);
 
         ctx.builder.switchToBlock(digitBlk);
-        u48 := ctx.builder.constInt(ir_types.TYPE_U64, 48);
-        dVal := ctx.builder.binOp(.add, ir_types.TYPE_U64, nib, u48);
-        dU8 := ctx.builder.conv(.narrow, dVal, ir_types.TYPE_U64, ir_types.TYPE_U8);
-        ctx.builder.store(chSlot, dU8, ir_types.TYPE_U8);
-        ctx.builder.br(storeBlk, noArgs[0..0]);
+        ctx.builder.store(chSlot, ctx.builder.conv(.narrow, u64Op(ctx, .add, nib, cu64(ctx, 48)), ir_types.TYPE_U64, ir_types.TYPE_U8), ir_types.TYPE_U8);
+        jmp(ctx, storeBlk);
 
         ctx.builder.switchToBlock(alphaBlk);
-        u87 := ctx.builder.constInt(ir_types.TYPE_U64, 87);
-        aVal := ctx.builder.binOp(.add, ir_types.TYPE_U64, nib, u87);
-        aU8 := ctx.builder.conv(.narrow, aVal, ir_types.TYPE_U64, ir_types.TYPE_U8);
-        ctx.builder.store(chSlot, aU8, ir_types.TYPE_U8);
-        ctx.builder.br(storeBlk, noArgs[0..0]);
+        ctx.builder.store(chSlot, ctx.builder.conv(.narrow, u64Op(ctx, .add, nib, cu64(ctx, 87)), ir_types.TYPE_U64, ir_types.TYPE_U8), ir_types.TYPE_U8);
+        jmp(ctx, storeBlk);
 
         ctx.builder.switchToBlock(storeBlk);
-        ch := ctx.builder.load(ir_types.TYPE_U8, chSlot);
-        sp := ctx.builder.indexGep(pU8, bufPtr, decI);
-        ctx.builder.store(sp, ch, ir_types.TYPE_U8);
-        u0 := ctx.builder.constInt(ir_types.TYPE_U64, 0);
-        more := ctx.builder.binOp(.cmp_ne, ir_types.TYPE_BOOL, nxtV, u0);
-        ctx.builder.condBr(more, loopBlk, noArgs[0..0], emitBlk, noArgs[0..0]);
+        ctx.builder.store(ctx.builder.indexGep(pU8, bufPtr, decI), ctx.builder.load(ir_types.TYPE_U8, chSlot), ir_types.TYPE_U8);
+        branch(ctx, cmpOp(ctx, .cmp_ne, nxtV, cu64(ctx, 0)), loopBlk, emitBlk);
 
         ctx.builder.switchToBlock(emitBlk);
         stI := ctx.builder.load(ir_types.TYPE_I64, iSlot);
-        c16b := ctx.builder.constInt(ir_types.TYPE_I64, 16);
-        outLen := ctx.builder.binOp(.sub, ir_types.TYPE_I64, c16b, stI);
-        stPtr := ctx.builder.indexGep(pU8, bufPtr, stI);
-        stMp := ctx.builder.conv(.bitcast, stPtr, pU8, mpU8);
+        outLen := i64Op(ctx, .sub, ci64(ctx, bufCap), stI);
+        stMp := ctx.builder.conv(.bitcast, ctx.builder.indexGep(pU8, bufPtr, stI), pU8, mpU8);
         sFields : [2]u32 = .[ stMp, outLen ];
-        strVal := ctx.builder.structInit(ir_types.TYPE_STRING, sFields[0..2]);
-        pArgs : [1]u32 = .[ strVal ];
-        _ = ctx.builder.call(ir_types.TYPE_VOID, printStrFid, pArgs[0..1]);
+        emitStrRef(ctx, hf.sink, ctx.builder.structInit(ir_types.TYPE_STRING, sFields[0..2]));
         ctx.builder.retVoid();
+        return endHelper(ctx, hf);
+    }
 
-        ctx.fnState = savedFn;
-        ctx.builder.restoreCursor(savedCur);
+    ensurePrintHex :: (ctx: *sema_ctx.SemaCtx) -> u32 {
+        if fid := ctx.printHexFid { return fid; }
+        fid := buildHexHelper(ctx, false)?!;
+        ctx.printHexFid = fid;
         return fid;
     }
 
-    private buildPrintFloat :: (ctx: *sema_ctx.SemaCtx, name: string, scaleInt: i64, fracDigits: i64, sciScaleInt: i64, sciFracDigits: i64) -> u32 {
-        printStrFid := ensurePrintStr(ctx);
-        printU64Fid := ensurePrintU64(ctx);
-        savedFn := ctx.fnState;
-        savedCur := ctx.builder.saveCursor();
-
-        params : [1]sir.ParamRec = .[
-            sir.ParamRec{ name = ctx.irMod.types.internString("f"), ty = ir_types.TYPE_F64 },
-        ];
-        fid := ctx.irMod.declareFunc(name, params[0..1], ir_types.TYPE_VOID, false, .default_cc, .internal);
-        ctx.syncFuncInfo(fid, name, params[0..1], ir_types.TYPE_VOID, false, false, false);
-
-        _ = ctx.builder.enterFunction(fid);
-        noTys : [0]u32 = .[];
-        noArgs : [0]u32 = .[];
-        entryBlk := ctx.builder.appendBlock("entry", noTys[0..0]);
-        nanBlk := ctx.builder.appendBlock("nan", noTys[0..0]);
-        signBlk := ctx.builder.appendBlock("sign", noTys[0..0]);
-        negBlk := ctx.builder.appendBlock("neg", noTys[0..0]);
-        infChkBlk := ctx.builder.appendBlock("inf_chk", noTys[0..0]);
-        infBlk := ctx.builder.appendBlock("inf", noTys[0..0]);
-        sciChkBlk := ctx.builder.appendBlock("sci_chk", noTys[0..0]);
-        sciLoop := ctx.builder.appendBlock("sci_loop", noTys[0..0]);
-        sciBody := ctx.builder.appendBlock("sci_body", noTys[0..0]);
-        finBlk := ctx.builder.appendBlock("fin", noTys[0..0]);
-        useSciScaleBlk := ctx.builder.appendBlock("sci_scale", noTys[0..0]);
-        useFixScaleBlk := ctx.builder.appendBlock("fix_scale", noTys[0..0]);
-        roundBlk := ctx.builder.appendBlock("round_f", noTys[0..0]);
-        carryBlk := ctx.builder.appendBlock("carry", noTys[0..0]);
-        fracBlk := ctx.builder.appendBlock("frac", noTys[0..0]);
-        fillLoop := ctx.builder.appendBlock("fill_loop", noTys[0..0]);
-        fillBody := ctx.builder.appendBlock("fill_body", noTys[0..0]);
-        trimLoop := ctx.builder.appendBlock("trim_loop", noTys[0..0]);
-        trimChk := ctx.builder.appendBlock("trim_chk", noTys[0..0]);
-        trimDec := ctx.builder.appendBlock("trim_dec", noTys[0..0]);
-        emitBlk := ctx.builder.appendBlock("emit", noTys[0..0]);
-        expBlk := ctx.builder.appendBlock("exp_emit", noTys[0..0]);
-        doneBlk := ctx.builder.appendBlock("done", noTys[0..0]);
+    private buildPrintFloat :: (ctx: *sema_ctx.SemaCtx, isBuf: bool, name: string, scaleInt: i64, fracDigits: i64, sciScaleInt: i64, sciFracDigits: i64) -> ?u32 {
+        if existing := ctx.irMod.funcByName.get(name) { return existing; }
+        _ = buildU64Helper(ctx, isBuf) ?? return null;
+        extra : [1]sir.ParamRec = .[ sir.ParamRec{ name = ctx.irMod.types.internString("f"), ty = ir_types.TYPE_F64 } ];
+        hf := beginHelper(ctx, name, isBuf, false, extra[0..1]) ?? return null;
+        entryBlk := blk(ctx, "entry");
+        nanBlk := blk(ctx, "nan");
+        signBlk := blk(ctx, "sign");
+        negBlk := blk(ctx, "neg");
+        infChkBlk := blk(ctx, "inf_chk");
+        infBlk := blk(ctx, "inf");
+        sciChkBlk := blk(ctx, "sci_chk");
+        sciLoop := blk(ctx, "sci_loop");
+        sciBody := blk(ctx, "sci_body");
+        finBlk := blk(ctx, "fin");
+        useSciScaleBlk := blk(ctx, "sci_scale");
+        useFixScaleBlk := blk(ctx, "fix_scale");
+        roundBlk := blk(ctx, "round_f");
+        carryBlk := blk(ctx, "carry");
+        fracBlk := blk(ctx, "frac");
+        fillLoop := blk(ctx, "fill_loop");
+        fillBody := blk(ctx, "fill_body");
+        trimLoop := blk(ctx, "trim_loop");
+        trimChk := blk(ctx, "trim_chk");
+        trimDec := blk(ctx, "trim_dec");
+        emitBlk := blk(ctx, "emit");
+        expBlk := blk(ctx, "exp_emit");
+        doneBlk := blk(ctx, "done");
 
         arrTy := ctx.irMod.types.arrayOf(ir_types.TYPE_U8, 16, null);
         pU8 := ctx.irMod.types.pointerTo(ir_types.TYPE_U8);
         mpU8 := ctx.irMod.types.manyPointerTo(ir_types.TYPE_U8, null);
+        fRef := hf.argBase;
 
         ctx.builder.switchToBlock(entryBlk);
-        fRef : u32 = 0;
         bits := ctx.builder.conv(.bitcast, fRef, ir_types.TYPE_F64, ir_types.TYPE_U64);
         fSlot := ctx.builder.alloca(ir_types.TYPE_F64);
         ctx.builder.store(fSlot, fRef, ir_types.TYPE_F64);
-        isNan := ctx.builder.binOp(.cmp_ne, ir_types.TYPE_BOOL, fRef, fRef);
-        ctx.builder.condBr(isNan, nanBlk, noArgs[0..0], signBlk, noArgs[0..0]);
+        branch(ctx, cmpOp(ctx, .cmp_ne, fRef, fRef), nanBlk, signBlk);
 
         ctx.builder.switchToBlock(nanBlk);
-        nanS := ctx.builder.constString(ir_types.TYPE_STRING, "nan");
-        nArgs : [1]u32 = .[ nanS ];
-        _ = ctx.builder.call(ir_types.TYPE_VOID, printStrFid, nArgs[0..1]);
+        emitLit(ctx, hf.sink, "nan");
         ctx.builder.retVoid();
 
         ctx.builder.switchToBlock(signBlk);
-        signMask := ctx.builder.constInt(ir_types.TYPE_U64, @reinterpret(i64, 0x8000000000000000 as u64));
-        signBit := ctx.builder.binOp(.bit_and, ir_types.TYPE_U64, bits, signMask);
-        u0 := ctx.builder.constInt(ir_types.TYPE_U64, 0);
-        isNeg := ctx.builder.binOp(.cmp_ne, ir_types.TYPE_BOOL, signBit, u0);
-        ctx.builder.condBr(isNeg, negBlk, noArgs[0..0], infChkBlk, noArgs[0..0]);
+        branch(ctx, cmpOp(ctx, .cmp_ne, u64Op(ctx, .bit_and, bits, cu64(ctx, 0x8000000000000000)), cu64(ctx, 0)), negBlk, infChkBlk);
 
         ctx.builder.switchToBlock(negBlk);
-        mStr := ctx.builder.constString(ir_types.TYPE_STRING, "-");
-        mArgs : [1]u32 = .[ mStr ];
-        _ = ctx.builder.call(ir_types.TYPE_VOID, printStrFid, mArgs[0..1]);
-        absMask := ctx.builder.constInt(ir_types.TYPE_U64, @reinterpret(i64, 0x7FFFFFFFFFFFFFFF as u64));
-        absBits := ctx.builder.binOp(.bit_and, ir_types.TYPE_U64, bits, absMask);
-        absF := ctx.builder.conv(.bitcast, absBits, ir_types.TYPE_U64, ir_types.TYPE_F64);
-        ctx.builder.store(fSlot, absF, ir_types.TYPE_F64);
-        ctx.builder.br(infChkBlk, noArgs[0..0]);
+        emitLit(ctx, hf.sink, "-");
+        ctx.builder.store(fSlot, ctx.builder.conv(.bitcast, u64Op(ctx, .bit_and, bits, cu64(ctx, 0x7FFFFFFFFFFFFFFF)), ir_types.TYPE_U64, ir_types.TYPE_F64), ir_types.TYPE_F64);
+        jmp(ctx, infChkBlk);
 
         ctx.builder.switchToBlock(infChkBlk);
         expSlot := ctx.builder.alloca(ir_types.TYPE_U64);
-        ctx.builder.store(expSlot, ctx.builder.constInt(ir_types.TYPE_U64, 0), ir_types.TYPE_U64);
+        ctx.builder.store(expSlot, cu64(ctx, 0), ir_types.TYPE_U64);
         curF := ctx.builder.load(ir_types.TYPE_F64, fSlot);
         curBits := ctx.builder.conv(.bitcast, curF, ir_types.TYPE_F64, ir_types.TYPE_U64);
-        infMask := ctx.builder.constInt(ir_types.TYPE_U64, @reinterpret(i64, 0x7FF0000000000000 as u64));
-        isInf := ctx.builder.binOp(.cmp_eq, ir_types.TYPE_BOOL, curBits, infMask);
-        ctx.builder.condBr(isInf, infBlk, noArgs[0..0], sciChkBlk, noArgs[0..0]);
+        branch(ctx, cmpOp(ctx, .cmp_eq, curBits, cu64(ctx, 0x7FF0000000000000)), infBlk, sciChkBlk);
 
         ctx.builder.switchToBlock(infBlk);
-        infS := ctx.builder.constString(ir_types.TYPE_STRING, "inf");
-        iArgs : [1]u32 = .[ infS ];
-        _ = ctx.builder.call(ir_types.TYPE_VOID, printStrFid, iArgs[0..1]);
+        emitLit(ctx, hf.sink, "inf");
         ctx.builder.retVoid();
 
         ctx.builder.switchToBlock(sciChkBlk);
-        sciThresh := ctx.builder.constFloat64(1.0e17);
-        useSci := ctx.builder.binOp(.cmp_ge, ir_types.TYPE_BOOL, curF, sciThresh);
-        ctx.builder.condBr(useSci, sciLoop, noArgs[0..0], finBlk, noArgs[0..0]);
+        branch(ctx, cmpOp(ctx, .cmp_ge, curF, ctx.builder.constFloat64(1.0e17)), sciLoop, finBlk);
 
         ctx.builder.switchToBlock(sciLoop);
         sfCur := ctx.builder.load(ir_types.TYPE_F64, fSlot);
         f10 := ctx.builder.constFloat64(10.0);
-        ge10 := ctx.builder.binOp(.cmp_ge, ir_types.TYPE_BOOL, sfCur, f10);
-        ctx.builder.condBr(ge10, sciBody, noArgs[0..0], finBlk, noArgs[0..0]);
+        branch(ctx, cmpOp(ctx, .cmp_ge, sfCur, f10), sciBody, finBlk);
 
         ctx.builder.switchToBlock(sciBody);
-        sfNext := ctx.builder.binOp(.div, ir_types.TYPE_F64, sfCur, f10);
-        ctx.builder.store(fSlot, sfNext, ir_types.TYPE_F64);
-        ePrev := ctx.builder.load(ir_types.TYPE_U64, expSlot);
-        eNext := ctx.builder.binOp(.add, ir_types.TYPE_U64, ePrev, ctx.builder.constInt(ir_types.TYPE_U64, 1));
-        ctx.builder.store(expSlot, eNext, ir_types.TYPE_U64);
-        ctx.builder.br(sciLoop, noArgs[0..0]);
+        ctx.builder.store(fSlot, ctx.builder.binOp(.div, ir_types.TYPE_F64, sfCur, f10), ir_types.TYPE_F64);
+        ctx.builder.store(expSlot, u64Op(ctx, .add, ctx.builder.load(ir_types.TYPE_U64, expSlot), cu64(ctx, 1)), ir_types.TYPE_U64);
+        jmp(ctx, sciLoop);
 
         ctx.builder.switchToBlock(finBlk);
         finF := ctx.builder.load(ir_types.TYPE_F64, fSlot);
@@ -423,140 +362,101 @@ sema_fmt :: scope {
         fracSlot := ctx.builder.alloca(ir_types.TYPE_U64);
         scaleSlot := ctx.builder.alloca(ir_types.TYPE_U64);
         digitsSlot := ctx.builder.alloca(ir_types.TYPE_I64);
-        expFin := ctx.builder.load(ir_types.TYPE_U64, expSlot);
-        isSciFin := ctx.builder.binOp(.cmp_ne, ir_types.TYPE_BOOL, expFin, ctx.builder.constInt(ir_types.TYPE_U64, 0));
-        ctx.builder.condBr(isSciFin, useSciScaleBlk, noArgs[0..0], useFixScaleBlk, noArgs[0..0]);
+        branch(ctx, cmpOp(ctx, .cmp_ne, ctx.builder.load(ir_types.TYPE_U64, expSlot), cu64(ctx, 0)), useSciScaleBlk, useFixScaleBlk);
 
         ctx.builder.switchToBlock(useSciScaleBlk);
         ctx.builder.store(scaleSlot, ctx.builder.constInt(ir_types.TYPE_U64, sciScaleInt), ir_types.TYPE_U64);
-        ctx.builder.store(digitsSlot, ctx.builder.constInt(ir_types.TYPE_I64, sciFracDigits), ir_types.TYPE_I64);
-        ctx.builder.br(roundBlk, noArgs[0..0]);
+        ctx.builder.store(digitsSlot, ci64(ctx, sciFracDigits), ir_types.TYPE_I64);
+        jmp(ctx, roundBlk);
 
         ctx.builder.switchToBlock(useFixScaleBlk);
         ctx.builder.store(scaleSlot, ctx.builder.constInt(ir_types.TYPE_U64, scaleInt), ir_types.TYPE_U64);
-        ctx.builder.store(digitsSlot, ctx.builder.constInt(ir_types.TYPE_I64, fracDigits), ir_types.TYPE_I64);
-        ctx.builder.br(roundBlk, noArgs[0..0]);
+        ctx.builder.store(digitsSlot, ci64(ctx, fracDigits), ir_types.TYPE_I64);
+        jmp(ctx, roundBlk);
 
         ctx.builder.switchToBlock(roundBlk);
         scaleU := ctx.builder.load(ir_types.TYPE_U64, scaleSlot);
         scaleF := ctx.builder.conv(.int_to_float, scaleU, ir_types.TYPE_U64, ir_types.TYPE_F64);
         intPart := ctx.builder.conv(.float_to_int, finF, ir_types.TYPE_F64, ir_types.TYPE_U64);
-        intPartF := ctx.builder.conv(.int_to_float, intPart, ir_types.TYPE_U64, ir_types.TYPE_F64);
-        remF := ctx.builder.binOp(.sub, ir_types.TYPE_F64, finF, intPartF);
-        scaledF := ctx.builder.binOp(.mul, ir_types.TYPE_F64, remF, scaleF);
-        halfF := ctx.builder.constFloat64(0.5);
-        roundedF := ctx.builder.binOp(.add, ir_types.TYPE_F64, scaledF, halfF);
-        fracU := ctx.builder.conv(.float_to_int, roundedF, ir_types.TYPE_F64, ir_types.TYPE_U64);
+        remF := ctx.builder.binOp(.sub, ir_types.TYPE_F64, finF, ctx.builder.conv(.int_to_float, intPart, ir_types.TYPE_U64, ir_types.TYPE_F64));
+        fracU := ctx.builder.conv(.float_to_int, ctx.builder.binOp(.add, ir_types.TYPE_F64, ctx.builder.binOp(.mul, ir_types.TYPE_F64, remF, scaleF), ctx.builder.constFloat64(0.5)), ir_types.TYPE_F64, ir_types.TYPE_U64);
         ctx.builder.store(intSlot, intPart, ir_types.TYPE_U64);
         ctx.builder.store(fracSlot, fracU, ir_types.TYPE_U64);
-        didCarry := ctx.builder.binOp(.cmp_ge, ir_types.TYPE_BOOL, fracU, scaleU);
-        ctx.builder.condBr(didCarry, carryBlk, noArgs[0..0], fracBlk, noArgs[0..0]);
+        branch(ctx, cmpOp(ctx, .cmp_ge, fracU, scaleU), carryBlk, fracBlk);
 
         ctx.builder.switchToBlock(carryBlk);
-        u1 := ctx.builder.constInt(ir_types.TYPE_U64, 1);
-        incInt := ctx.builder.binOp(.add, ir_types.TYPE_U64, intPart, u1);
-        ctx.builder.store(intSlot, incInt, ir_types.TYPE_U64);
-        u0c := ctx.builder.constInt(ir_types.TYPE_U64, 0);
-        ctx.builder.store(fracSlot, u0c, ir_types.TYPE_U64);
-        ctx.builder.br(fracBlk, noArgs[0..0]);
+        ctx.builder.store(intSlot, u64Op(ctx, .add, intPart, cu64(ctx, 1)), ir_types.TYPE_U64);
+        ctx.builder.store(fracSlot, cu64(ctx, 0), ir_types.TYPE_U64);
+        jmp(ctx, fracBlk);
 
         ctx.builder.switchToBlock(fracBlk);
-        finalInt := ctx.builder.load(ir_types.TYPE_U64, intSlot);
-        fiArgs : [1]u32 = .[ finalInt ];
-        _ = ctx.builder.call(ir_types.TYPE_VOID, printU64Fid, fiArgs[0..1]);
-        dotS := ctx.builder.constString(ir_types.TYPE_STRING, ".");
-        dArgs : [1]u32 = .[ dotS ];
-        _ = ctx.builder.call(ir_types.TYPE_VOID, printStrFid, dArgs[0..1]);
-
+        emitSinkU64(ctx, hf.sink, ctx.builder.load(ir_types.TYPE_U64, intSlot));
+        emitLit(ctx, hf.sink, ".");
         fBuf := ctx.builder.alloca(arrTy);
         kSlot := ctx.builder.alloca(ir_types.TYPE_I64);
-        cDigits := ctx.builder.load(ir_types.TYPE_I64, digitsSlot);
-        ctx.builder.store(kSlot, cDigits, ir_types.TYPE_I64);
-        ctx.builder.br(fillLoop, noArgs[0..0]);
+        ctx.builder.store(kSlot, ctx.builder.load(ir_types.TYPE_I64, digitsSlot), ir_types.TYPE_I64);
+        jmp(ctx, fillLoop);
 
         ctx.builder.switchToBlock(fillLoop);
         kCur := ctx.builder.load(ir_types.TYPE_I64, kSlot);
-        zI := ctx.builder.constInt(ir_types.TYPE_I64, 0);
-        kMore := ctx.builder.binOp(.cmp_gt, ir_types.TYPE_BOOL, kCur, zI);
-        ctx.builder.condBr(kMore, fillBody, noArgs[0..0], trimLoop, noArgs[0..0]);
+        branch(ctx, cmpOp(ctx, .cmp_gt, kCur, ci64(ctx, 0)), fillBody, trimLoop);
 
         ctx.builder.switchToBlock(fillBody);
-        c1i := ctx.builder.constInt(ir_types.TYPE_I64, 1);
-        kNext := ctx.builder.binOp(.sub, ir_types.TYPE_I64, kCur, c1i);
+        kNext := i64Op(ctx, .sub, kCur, ci64(ctx, 1));
         ctx.builder.store(kSlot, kNext, ir_types.TYPE_I64);
         fv := ctx.builder.load(ir_types.TYPE_U64, fracSlot);
-        u10 := ctx.builder.constInt(ir_types.TYPE_U64, 10);
-        fRem := ctx.builder.binOp(.mod, ir_types.TYPE_U64, fv, u10);
-        fQuot := ctx.builder.binOp(.div, ir_types.TYPE_U64, fv, u10);
-        ctx.builder.store(fracSlot, fQuot, ir_types.TYPE_U64);
-        u48 := ctx.builder.constInt(ir_types.TYPE_U64, 48);
-        fCh64 := ctx.builder.binOp(.add, ir_types.TYPE_U64, fRem, u48);
-        fCh8 := ctx.builder.conv(.narrow, fCh64, ir_types.TYPE_U64, ir_types.TYPE_U8);
-        fp := ctx.builder.indexGep(pU8, fBuf, kNext);
-        ctx.builder.store(fp, fCh8, ir_types.TYPE_U8);
-        ctx.builder.br(fillLoop, noArgs[0..0]);
+        u10 := cu64(ctx, 10);
+        fRem := u64Op(ctx, .mod, fv, u10);
+        ctx.builder.store(fracSlot, u64Op(ctx, .div, fv, u10), ir_types.TYPE_U64);
+        fCh := ctx.builder.conv(.narrow, u64Op(ctx, .add, fRem, cu64(ctx, 48)), ir_types.TYPE_U64, ir_types.TYPE_U8);
+        ctx.builder.store(ctx.builder.indexGep(pU8, fBuf, kNext), fCh, ir_types.TYPE_U8);
+        jmp(ctx, fillLoop);
 
         ctx.builder.switchToBlock(trimLoop);
         endSlot := ctx.builder.alloca(ir_types.TYPE_I64);
-        cDigits2 := ctx.builder.load(ir_types.TYPE_I64, digitsSlot);
-        ctx.builder.store(endSlot, cDigits2, ir_types.TYPE_I64);
-        ctx.builder.br(trimChk, noArgs[0..0]);
+        ctx.builder.store(endSlot, ctx.builder.load(ir_types.TYPE_I64, digitsSlot), ir_types.TYPE_I64);
+        jmp(ctx, trimChk);
 
         ctx.builder.switchToBlock(trimChk);
         eCur := ctx.builder.load(ir_types.TYPE_I64, endSlot);
-        c1t := ctx.builder.constInt(ir_types.TYPE_I64, 1);
-        gt1 := ctx.builder.binOp(.cmp_gt, ir_types.TYPE_BOOL, eCur, c1t);
-        idxPrev := ctx.builder.binOp(.sub, ir_types.TYPE_I64, eCur, c1t);
-        prevPtr := ctx.builder.indexGep(pU8, fBuf, idxPrev);
-        prevCh := ctx.builder.load(ir_types.TYPE_U8, prevPtr);
-        chZero := ctx.builder.constInt(ir_types.TYPE_U8, 48);
-        isZeroCh := ctx.builder.binOp(.cmp_eq, ir_types.TYPE_BOOL, prevCh, chZero);
-        canTrim := ctx.builder.binOp(.bool_and, ir_types.TYPE_BOOL, gt1, isZeroCh);
-        ctx.builder.condBr(canTrim, trimDec, noArgs[0..0], emitBlk, noArgs[0..0]);
+        c1t := ci64(ctx, 1);
+        idxPrev := i64Op(ctx, .sub, eCur, c1t);
+        prevCh := ctx.builder.load(ir_types.TYPE_U8, ctx.builder.indexGep(pU8, fBuf, idxPrev));
+        canTrim := cmpOp(ctx, .bool_and, cmpOp(ctx, .cmp_gt, eCur, c1t), cmpOp(ctx, .cmp_eq, prevCh, cu8(ctx, 48)));
+        branch(ctx, canTrim, trimDec, emitBlk);
 
         ctx.builder.switchToBlock(trimDec);
         ctx.builder.store(endSlot, idxPrev, ir_types.TYPE_I64);
-        ctx.builder.br(trimChk, noArgs[0..0]);
+        jmp(ctx, trimChk);
 
         ctx.builder.switchToBlock(emitBlk);
         outLen := ctx.builder.load(ir_types.TYPE_I64, endSlot);
-        zIdx := ctx.builder.constInt(ir_types.TYPE_I64, 0);
-        fStart := ctx.builder.indexGep(pU8, fBuf, zIdx);
-        fStartMp := ctx.builder.conv(.bitcast, fStart, pU8, mpU8);
+        fStartMp := ctx.builder.conv(.bitcast, ctx.builder.indexGep(pU8, fBuf, ci64(ctx, 0)), pU8, mpU8);
         sFields : [2]u32 = .[ fStartMp, outLen ];
-        fStr := ctx.builder.structInit(ir_types.TYPE_STRING, sFields[0..2]);
-        pArgs : [1]u32 = .[ fStr ];
-        _ = ctx.builder.call(ir_types.TYPE_VOID, printStrFid, pArgs[0..1]);
+        emitStrRef(ctx, hf.sink, ctx.builder.structInit(ir_types.TYPE_STRING, sFields[0..2]));
         expVal := ctx.builder.load(ir_types.TYPE_U64, expSlot);
-        hasExp := ctx.builder.binOp(.cmp_ne, ir_types.TYPE_BOOL, expVal, ctx.builder.constInt(ir_types.TYPE_U64, 0));
-        ctx.builder.condBr(hasExp, expBlk, noArgs[0..0], doneBlk, noArgs[0..0]);
+        branch(ctx, cmpOp(ctx, .cmp_ne, expVal, cu64(ctx, 0)), expBlk, doneBlk);
 
         ctx.builder.switchToBlock(expBlk);
-        eStr := ctx.builder.constString(ir_types.TYPE_STRING, "e");
-        eStrA : [1]u32 = .[ eStr ];
-        _ = ctx.builder.call(ir_types.TYPE_VOID, printStrFid, eStrA[0..1]);
-        eValA : [1]u32 = .[ expVal ];
-        _ = ctx.builder.call(ir_types.TYPE_VOID, printU64Fid, eValA[0..1]);
-        ctx.builder.br(doneBlk, noArgs[0..0]);
+        emitLit(ctx, hf.sink, "e");
+        emitSinkU64(ctx, hf.sink, expVal);
+        jmp(ctx, doneBlk);
 
         ctx.builder.switchToBlock(doneBlk);
         ctx.builder.retVoid();
-
-        ctx.fnState = savedFn;
-        ctx.builder.restoreCursor(savedCur);
-        return fid;
+        return endHelper(ctx, hf);
     }
 
     ensurePrintF64 :: (ctx: *sema_ctx.SemaCtx) -> u32 {
         if fid := ctx.printF64Fid { return fid; }
-        fid := buildPrintFloat(ctx, "__sx_print_f64", 1000000000, 9, 1000000000, 9);
+        fid := buildPrintFloat(ctx, false, "__sx_print_f64", 1000000000, 9, 1000000000, 9)?!;
         ctx.printF64Fid = fid;
         return fid;
     }
 
     ensurePrintF32 :: (ctx: *sema_ctx.SemaCtx) -> u32 {
         if fid := ctx.printF32Fid { return fid; }
-        fid := buildPrintFloat(ctx, "__sx_print_f32", 1000000, 6, 10000000, 7);
+        fid := buildPrintFloat(ctx, false, "__sx_print_f32", 1000000, 6, 10000000, 7)?!;
         ctx.printF32Fid = fid;
         return fid;
     }
@@ -860,174 +760,14 @@ sema_fmt :: scope {
 
     ensureBufAppendU64 :: (ctx: *sema_ctx.SemaCtx) -> ?u32 {
         if fid := ctx.bufAppendU64Fid { return fid; }
-        appStrFid := ensureBufAppendStr(ctx) ?? return null;
-        hasCtx := ctx.funcs.items[appStrFid as i64].hasImplicitCtx;
-        bufTy := ensureFmtBufType(ctx);
-        pBufTy := ctx.irMod.types.pointerTo(bufTy);
-        savedFn := ctx.fnState;
-        savedCur := ctx.builder.saveCursor();
-
-        params := List(sir.ParamRec).withCapacity(3);
-        defer params.deinit();
-        if hasCtx {
-            ctxTy := sema_types.ensureContextType(ctx)?!;
-            params.append(sir.ParamRec{ name = ctx.irMod.types.internString("__ctx"), ty = ctx.irMod.types.pointerTo(ctxTy) });
-        }
-        params.append(sir.ParamRec{ name = ctx.irMod.types.internString("b"), ty = pBufTy });
-        params.append(sir.ParamRec{ name = ctx.irMod.types.internString("n"), ty = ir_types.TYPE_U64 });
-        fid := ctx.irMod.declareFunc("__sx_buf_append_u64", params.items, ir_types.TYPE_VOID, hasCtx, .default_cc, .internal);
-        ctx.syncFuncInfo(fid, "__sx_buf_append_u64", params.items, ir_types.TYPE_VOID, hasCtx, false, false);
-
-        ctx.fnState = sema_ctx.FnState{
-            active = true,
-            fid = fid,
-            retTy = ir_types.TYPE_VOID,
-            hasImplicitCtx = hasCtx,
-            ctxPtrRef = if hasCtx then 0 as u32 else null,
-        };
-        _ = ctx.builder.enterFunction(fid);
-        noTys : [0]u32 = .[];
-        noArgs : [0]u32 = .[];
-        entryBlk := ctx.builder.appendBlock("entry", noTys[0..0]);
-        zeroBlk := ctx.builder.appendBlock("zero", noTys[0..0]);
-        loopBlk := ctx.builder.appendBlock("loop", noTys[0..0]);
-        bodyBlk := ctx.builder.appendBlock("body", noTys[0..0]);
-        emitBlk := ctx.builder.appendBlock("emit", noTys[0..0]);
-
-        arrTy := ctx.irMod.types.arrayOf(ir_types.TYPE_U8, 24, null);
-        pU8 := ctx.irMod.types.pointerTo(ir_types.TYPE_U8);
-        mpU8 := ctx.irMod.types.manyPointerTo(ir_types.TYPE_U8, null);
-
-        ctx.builder.switchToBlock(entryBlk);
-        bRef : u32 = if hasCtx then 1 else 0;
-        nRef : u32 = if hasCtx then 2 else 1;
-        bufPtr := ctx.builder.alloca(arrTy);
-        vSlot := ctx.builder.alloca(ir_types.TYPE_U64);
-        iSlot := ctx.builder.alloca(ir_types.TYPE_I64);
-        ctx.builder.store(vSlot, nRef, ir_types.TYPE_U64);
-        c24 := ctx.builder.constInt(ir_types.TYPE_I64, 24);
-        ctx.builder.store(iSlot, c24, ir_types.TYPE_I64);
-        u0 := ctx.builder.constInt(ir_types.TYPE_U64, 0);
-        isZ := ctx.builder.binOp(.cmp_eq, ir_types.TYPE_BOOL, nRef, u0);
-        ctx.builder.condBr(isZ, zeroBlk, noArgs[0..0], loopBlk, noArgs[0..0]);
-
-        ctx.builder.switchToBlock(zeroBlk);
-        c23 := ctx.builder.constInt(ir_types.TYPE_I64, 23);
-        ctx.builder.store(iSlot, c23, ir_types.TYPE_I64);
-        zPtr := ctx.builder.indexGep(pU8, bufPtr, c23);
-        ch0 := ctx.builder.constInt(ir_types.TYPE_U8, 48);
-        ctx.builder.store(zPtr, ch0, ir_types.TYPE_U8);
-        ctx.builder.br(emitBlk, noArgs[0..0]);
-
-        ctx.builder.switchToBlock(loopBlk);
-        curV := ctx.builder.load(ir_types.TYPE_U64, vSlot);
-        u0b := ctx.builder.constInt(ir_types.TYPE_U64, 0);
-        cont := ctx.builder.binOp(.cmp_ne, ir_types.TYPE_BOOL, curV, u0b);
-        ctx.builder.condBr(cont, bodyBlk, noArgs[0..0], emitBlk, noArgs[0..0]);
-
-        ctx.builder.switchToBlock(bodyBlk);
-        curI := ctx.builder.load(ir_types.TYPE_I64, iSlot);
-        c1 := ctx.builder.constInt(ir_types.TYPE_I64, 1);
-        decI := ctx.builder.binOp(.sub, ir_types.TYPE_I64, curI, c1);
-        ctx.builder.store(iSlot, decI, ir_types.TYPE_I64);
-        u10 := ctx.builder.constInt(ir_types.TYPE_U64, 10);
-        rem := ctx.builder.binOp(.mod, ir_types.TYPE_U64, curV, u10);
-        quot := ctx.builder.binOp(.div, ir_types.TYPE_U64, curV, u10);
-        ctx.builder.store(vSlot, quot, ir_types.TYPE_U64);
-        u48 := ctx.builder.constInt(ir_types.TYPE_U64, 48);
-        digU64 := ctx.builder.binOp(.add, ir_types.TYPE_U64, rem, u48);
-        digU8 := ctx.builder.conv(.narrow, digU64, ir_types.TYPE_U64, ir_types.TYPE_U8);
-        slotPtr := ctx.builder.indexGep(pU8, bufPtr, decI);
-        ctx.builder.store(slotPtr, digU8, ir_types.TYPE_U8);
-        ctx.builder.br(loopBlk, noArgs[0..0]);
-
-        ctx.builder.switchToBlock(emitBlk);
-        startI := ctx.builder.load(ir_types.TYPE_I64, iSlot);
-        c24b := ctx.builder.constInt(ir_types.TYPE_I64, 24);
-        outLen := ctx.builder.binOp(.sub, ir_types.TYPE_I64, c24b, startI);
-        startPtr := ctx.builder.indexGep(pU8, bufPtr, startI);
-        startMp := ctx.builder.conv(.bitcast, startPtr, pU8, mpU8);
-        sFields : [2]u32 = .[ startMp, outLen ];
-        strVal := ctx.builder.structInit(ir_types.TYPE_STRING, sFields[0..2]);
-        emitBufCall(ctx, appStrFid, bRef, strVal);
-        ctx.builder.retVoid();
-
-        ctx.fnState = savedFn;
-        ctx.builder.restoreCursor(savedCur);
+        fid := buildU64Helper(ctx, true) ?? return null;
         ctx.bufAppendU64Fid = fid;
         return fid;
     }
 
     ensureBufAppendI64 :: (ctx: *sema_ctx.SemaCtx) -> ?u32 {
         if fid := ctx.bufAppendI64Fid { return fid; }
-        appStrFid := ensureBufAppendStr(ctx) ?? return null;
-        appU64Fid := ensureBufAppendU64(ctx) ?? return null;
-        hasCtx := ctx.funcs.items[appStrFid as i64].hasImplicitCtx;
-        bufTy := ensureFmtBufType(ctx);
-        pBufTy := ctx.irMod.types.pointerTo(bufTy);
-        savedFn := ctx.fnState;
-        savedCur := ctx.builder.saveCursor();
-
-        params := List(sir.ParamRec).withCapacity(3);
-        defer params.deinit();
-        if hasCtx {
-            ctxTy := sema_types.ensureContextType(ctx)?!;
-            params.append(sir.ParamRec{ name = ctx.irMod.types.internString("__ctx"), ty = ctx.irMod.types.pointerTo(ctxTy) });
-        }
-        params.append(sir.ParamRec{ name = ctx.irMod.types.internString("b"), ty = pBufTy });
-        params.append(sir.ParamRec{ name = ctx.irMod.types.internString("n"), ty = ir_types.TYPE_I64 });
-        fid := ctx.irMod.declareFunc("__sx_buf_append_i64", params.items, ir_types.TYPE_VOID, hasCtx, .default_cc, .internal);
-        ctx.syncFuncInfo(fid, "__sx_buf_append_i64", params.items, ir_types.TYPE_VOID, hasCtx, false, false);
-
-        ctx.fnState = sema_ctx.FnState{
-            active = true,
-            fid = fid,
-            retTy = ir_types.TYPE_VOID,
-            hasImplicitCtx = hasCtx,
-            ctxPtrRef = if hasCtx then 0 as u32 else null,
-        };
-        _ = ctx.builder.enterFunction(fid);
-        noTys : [0]u32 = .[];
-        noArgs : [0]u32 = .[];
-        entryBlk := ctx.builder.appendBlock("entry", noTys[0..0]);
-        minBlk := ctx.builder.appendBlock("min", noTys[0..0]);
-        chkNegBlk := ctx.builder.appendBlock("chk_neg", noTys[0..0]);
-        negBlk := ctx.builder.appendBlock("neg", noTys[0..0]);
-        posBlk := ctx.builder.appendBlock("pos", noTys[0..0]);
-
-        ctx.builder.switchToBlock(entryBlk);
-        bRef : u32 = if hasCtx then 1 else 0;
-        nRef : u32 = if hasCtx then 2 else 1;
-        minVal := ctx.builder.constInt(ir_types.TYPE_I64, @reinterpret(i64, 0x8000000000000000 as u64));
-        isMin := ctx.builder.binOp(.cmp_eq, ir_types.TYPE_BOOL, nRef, minVal);
-        ctx.builder.condBr(isMin, minBlk, noArgs[0..0], chkNegBlk, noArgs[0..0]);
-
-        ctx.builder.switchToBlock(minBlk);
-        minStr := ctx.builder.constString(ir_types.TYPE_STRING, "-9223372036854775808");
-        emitBufCall(ctx, appStrFid, bRef, minStr);
-        ctx.builder.retVoid();
-
-        ctx.builder.switchToBlock(chkNegBlk);
-        z0 := ctx.builder.constInt(ir_types.TYPE_I64, 0);
-        isNeg := ctx.builder.binOp(.cmp_lt, ir_types.TYPE_BOOL, nRef, z0);
-        ctx.builder.condBr(isNeg, negBlk, noArgs[0..0], posBlk, noArgs[0..0]);
-
-        ctx.builder.switchToBlock(negBlk);
-        minusStr := ctx.builder.constString(ir_types.TYPE_STRING, "-");
-        emitBufCall(ctx, appStrFid, bRef, minusStr);
-        z0b := ctx.builder.constInt(ir_types.TYPE_I64, 0);
-        absI := ctx.builder.binOp(.sub, ir_types.TYPE_I64, z0b, nRef);
-        absU := ctx.builder.conv(.bitcast, absI, ir_types.TYPE_I64, ir_types.TYPE_U64);
-        emitBufCall(ctx, appU64Fid, bRef, absU);
-        ctx.builder.retVoid();
-
-        ctx.builder.switchToBlock(posBlk);
-        posU := ctx.builder.conv(.bitcast, nRef, ir_types.TYPE_I64, ir_types.TYPE_U64);
-        emitBufCall(ctx, appU64Fid, bRef, posU);
-        ctx.builder.retVoid();
-
-        ctx.fnState = savedFn;
-        ctx.builder.restoreCursor(savedCur);
+        fid := buildI64Helper(ctx, true) ?? return null;
         ctx.bufAppendI64Fid = fid;
         return fid;
     }
@@ -1036,17 +776,131 @@ sema_fmt :: scope {
         bufPtr: ?u32 = null;
     }
 
+    private HelperFrame :: struct {
+        savedFn: sema_ctx.FnState;
+        savedCur: ir_mod.Cursor;
+        fid: u32;
+        sink: Sink;
+        argBase: u32;
+    }
+
+    private VariantLookup :: struct {
+        idx: u32;
+        tagValue: i64;
+        payload: u32;
+    }
+
+    private DecimalFixedInfo :: struct {
+        digitsTy: u32;
+        fixedFid: u32;
+        bytesIdx: u32;
+        startIdx: u32;
+        trailIdx: u32;
+        bufCap: i64;
+    }
+
+    private FmtSpecKind :: enum u8 {
+        plain = 0;
+        grouped = 1;
+        fixed = 2;
+        percent = 3;
+    }
+
+    private ParsedSpec :: struct {
+        kind: FmtSpecKind = .plain;
+        prec: i64 = 6;
+        grouped: bool = false;
+    }
+
+    private SpecParseRes :: enum {
+        ok: ParsedSpec;
+        err: string;
+    }
+
+    private emitHelperCall :: (ctx: *sema_ctx.SemaCtx, sink: Sink, fid: u32, extraArgs: []u32) {
+        args := List(u32).withCapacity(extraArgs.len + 2);
+        defer args.deinit();
+        if ctx.funcs.items[fid as i64].hasImplicitCtx {
+            cp := ctx.fnState.ctxPtrRef?!;
+            args.append(cp);
+        }
+        if bp := sink.bufPtr {
+            args.append(bp);
+        }
+        i : i64 = 0;
+        while i < extraArgs.len {
+            args.append(extraArgs[i]);
+            i += 1;
+        }
+        _ = ctx.builder.call(ir_types.TYPE_VOID, fid, args.items);
+    }
+
+    private beginHelper :: (ctx: *sema_ctx.SemaCtx, name: string, isBuf: bool, needCtx: bool, extraParams: []sir.ParamRec) -> ?HelperFrame {
+        hasCtx := false;
+        if isBuf {
+            appStrFid := ensureBufAppendStr(ctx) ?? return null;
+            hasCtx = ctx.funcs.items[appStrFid as i64].hasImplicitCtx;
+        } else {
+            _ = ensurePrintStr(ctx);
+        }
+        if needCtx and ctx.irMod.hasImplicitCtx and ctx.syms.hasContextStruct {
+            hasCtx = true;
+        }
+        savedFn := ctx.fnState;
+        savedCur := ctx.builder.saveCursor();
+
+        params := List(sir.ParamRec).withCapacity(extraParams.len + 2);
+        defer params.deinit();
+        if hasCtx {
+            ctxTy := sema_types.ensureContextType(ctx) ?? {
+                ctx.fnState = savedFn;
+                ctx.builder.restoreCursor(savedCur);
+                return null;
+            };
+            params.append(sir.ParamRec{ name = ctx.irMod.types.internString("__ctx"), ty = ctx.irMod.types.pointerTo(ctxTy) });
+        }
+        if isBuf {
+            bufTy := ensureFmtBufType(ctx);
+            params.append(sir.ParamRec{ name = ctx.irMod.types.internString("b"), ty = ctx.irMod.types.pointerTo(bufTy) });
+        }
+        i : i64 = 0;
+        while i < extraParams.len {
+            params.append(extraParams[i]);
+            i += 1;
+        }
+        fid := ctx.irMod.declareFunc(name, params.items, ir_types.TYPE_VOID, hasCtx, .default_cc, .internal);
+        ctx.syncFuncInfo(fid, name, params.items, ir_types.TYPE_VOID, hasCtx, false, false);
+
+        ctx.fnState = sema_ctx.FnState{
+            active = true,
+            fid = fid,
+            retTy = ir_types.TYPE_VOID,
+            hasImplicitCtx = hasCtx,
+            ctxPtrRef = if hasCtx then 0 as u32 else null,
+        };
+        _ = ctx.builder.enterFunction(fid);
+        pOff : u32 = if hasCtx then 1 else 0;
+        sink := Sink{ bufPtr = if isBuf then pOff else null };
+        argBase : u32 = if isBuf then pOff + 1 else pOff;
+        return HelperFrame{
+            savedFn = savedFn,
+            savedCur = savedCur,
+            fid = fid,
+            sink = sink,
+            argBase = argBase,
+        };
+    }
+
+    private endHelper :: (ctx: *sema_ctx.SemaCtx, hf: HelperFrame) -> u32 {
+        ctx.fnState = hf.savedFn;
+        ctx.builder.restoreCursor(hf.savedCur);
+        return hf.fid;
+    }
+
     emitLit :: (ctx: *sema_ctx.SemaCtx, sink: Sink, text: string) {
         if text.len == 0 { return; }
         sRef := ctx.builder.constString(ir_types.TYPE_STRING, text);
-        if bp := sink.bufPtr {
-            fid := ensureBufAppendStr(ctx) ?? return;
-            emitBufCall(ctx, fid, bp, sRef);
-        } else {
-            fid := ensurePrintStr(ctx);
-            args : [1]u32 = .[ sRef ];
-            _ = ctx.builder.call(ir_types.TYPE_VOID, fid, args[0..1]);
-        }
+        emitStrRef(ctx, sink, sRef);
     }
 
     emitStrRef :: (ctx: *sema_ctx.SemaCtx, sink: Sink, sRef: u32) {
@@ -1060,22 +914,137 @@ sema_fmt :: scope {
         }
     }
 
-    private emitDecimalFloat :: (ctx: *sema_ctx.SemaCtx, sink: Sink, f64Val: u32, isSingle: bool) -> bool {
-        decFid := ctx.decimalTextFid ?? return false;
-        ftTy := ctx.decimalFloatTextTy ?? return false;
-        tt := *ctx.irMod.types;
-        tr : *sir.TypeRec = *tt.types.items[ftTy as i64];
-        bytesIdx : ?u32 = null;
-        lenIdx : ?u32 = null;
-        fi : i64 = 0;
-        while fi < tr.fields.len {
-            fnm := tt.getString(tr.fields.items[fi].name);
-            if slice.equal(fnm, "bytes") { bytesIdx = fi as u32; }
-            if slice.equal(fnm, "len") { lenIdx = fi as u32; }
-            fi += 1;
+    private emitSinkI64 :: (ctx: *sema_ctx.SemaCtx, sink: Sink, v64: u32) {
+        if bp := sink.bufPtr {
+            fid := ensureBufAppendI64(ctx) ?? return;
+            emitBufCall(ctx, fid, bp, v64);
+        } else {
+            fid := ensurePrintI64(ctx);
+            args : [1]u32 = .[ v64 ];
+            _ = ctx.builder.call(ir_types.TYPE_VOID, fid, args[0..1]);
         }
-        bIdx := bytesIdx ?? return false;
-        lIdx := lenIdx ?? return false;
+    }
+
+    private emitSinkU64 :: (ctx: *sema_ctx.SemaCtx, sink: Sink, v64: u32) {
+        if bp := sink.bufPtr {
+            fid := ensureBufAppendU64(ctx) ?? return;
+            emitBufCall(ctx, fid, bp, v64);
+        } else {
+            fid := ensurePrintU64(ctx);
+            args : [1]u32 = .[ v64 ];
+            _ = ctx.builder.call(ir_types.TYPE_VOID, fid, args[0..1]);
+        }
+    }
+
+    private emitSinkHex :: (ctx: *sema_ctx.SemaCtx, sink: Sink, addr: u32) {
+        if bp := sink.bufPtr {
+            fid := buildHexHelper(ctx, true) ?? return;
+            emitBufCall(ctx, fid, bp, addr);
+        } else {
+            fid := ensurePrintHex(ctx);
+            args : [1]u32 = .[ addr ];
+            _ = ctx.builder.call(ir_types.TYPE_VOID, fid, args[0..1]);
+        }
+    }
+
+    private findDecimalScope :: (ctx: *sema_ctx.SemaCtx) -> ?u32 {
+        suffix := "modules/std/internal/decimal.sx";
+        mi : i64 = 0;
+        while mi < ctx.graph.modules.len {
+            p := ctx.graph.modules.items[mi].path;
+            if p.len >= suffix.len and slice.equal(p[p.len - suffix.len .. p.len], suffix) {
+                return ctx.syms.modRootScope.items[mi];
+            }
+            mi += 1;
+        }
+        return null;
+    }
+
+    private ensureDecimalText :: (ctx: *sema_ctx.SemaCtx) {
+        if ctx.decimalTextResolved { return; }
+        ctx.decimalTextResolved = true;
+        dScopeId := findDecimalScope(ctx) ?? return;
+        ftDecl := sema_types.resolveDeclName(ctx, dScopeId, "FloatText", false) ?? return;
+        txDecl := sema_types.resolveDeclName(ctx, dScopeId, "text", false) ?? return;
+        if ftDecl.kind != .struct_d or txDecl.kind != .fn_d { return; }
+        noArgs : [0]u32 = .[];
+        ftTy := sema_types.ensureStructType(ctx, ftDecl.modId, ftDecl.scopeId, ftDecl.nodeId, noArgs[0..0]) ?? return;
+        emptySub := sema_ctx.TypeSubst{};
+        txFid := sema_decl.ensureFunction(ctx, txDecl.modId, txDecl.scopeId, txDecl.nodeId, *emptySub, null) ?? return;
+        ctx.decimalFloatTextTy = ftTy;
+        ctx.decimalTextFid = txFid;
+    }
+
+    private resolveDecimalFixed :: (ctx: *sema_ctx.SemaCtx) -> ?DecimalFixedInfo {
+        dScopeId := findDecimalScope(ctx) ?? return null;
+        fdDecl := sema_types.resolveDeclName(ctx, dScopeId, "FixedDigits", false) ?? return null;
+        fxDecl := sema_types.resolveDeclName(ctx, dScopeId, "fixed", false) ?? return null;
+        if fdDecl.kind != .struct_d or fxDecl.kind != .fn_d { return null; }
+        noArgs : [0]u32 = .[];
+        fdTy := sema_types.ensureStructType(ctx, fdDecl.modId, fdDecl.scopeId, fdDecl.nodeId, noArgs[0..0]) ?? return null;
+        emptySub := sema_ctx.TypeSubst{};
+        fxFid := sema_decl.ensureFunction(ctx, fxDecl.modId, fxDecl.scopeId, fxDecl.nodeId, *emptySub, null) ?? return null;
+        tt := *ctx.irMod.types;
+        bIdx := sema_types.findStructField(tt, fdTy, "bytes") ?? return null;
+        sIdx := sema_types.findStructField(tt, fdTy, "start") ?? return null;
+        tIdx := sema_types.findStructField(tt, fdTy, "trailZeros") ?? return null;
+        bytesTy := tt.types.items[fdTy as i64].fields.items[bIdx as i64].ty;
+        return DecimalFixedInfo{
+            digitsTy = fdTy,
+            fixedFid = fxFid,
+            bytesIdx = bIdx,
+            startIdx = sIdx,
+            trailIdx = tIdx,
+            bufCap = tt.types.items[bytesTy as i64].count as i64,
+        };
+    }
+
+    private resolveTypeInfo :: (ctx: *sema_ctx.SemaCtx) -> ?u32 {
+        if ctx.typeInfoResolved { return ctx.typeInfoTid; }
+        ctx.typeInfoResolved = true;
+        mi : i64 = 0;
+        while mi < ctx.graph.modules.len {
+            if ctx.isStdModulePath(mi as u32, "modules/std/core.sx") {
+                cScopeId := ctx.syms.modRootScope.items[mi];
+                if td := ctx.syms.lookup(cScopeId, "TypeInfo") {
+                    if td.kind == .enum_d and td.modId == (mi as u32) {
+                        savedActive := ctx.fnState.active;
+                        ctx.fnState.active = false;
+                        res := sema_types.ensureEnumType(ctx, td.modId, td.scopeId, td.nodeId);
+                        ctx.fnState.active = savedActive;
+                        ctx.typeInfoTid = res;
+                        return res;
+                    }
+                }
+                return null;
+            }
+            mi += 1;
+        }
+        return null;
+    }
+
+    private reqVariant :: (ctx: *sema_ctx.SemaCtx, tiTy: u32, name: string) -> ?VariantLookup {
+        tt := *ctx.irMod.types;
+        tr : *sir.TypeRec = *tt.types.items[tiTy as i64];
+        vi : i64 = 0;
+        while vi < tr.variants.len {
+            v := tr.variants.items[vi];
+            if slice.equal(tt.getString(v.name), name) {
+                return VariantLookup{ idx = vi as u32, tagValue = v.tagValue, payload = v.payload };
+            }
+            vi += 1;
+        }
+        ctx.setErr(concat("TypeInfo missing ", name));
+        return null;
+    }
+
+    private callDecimalText :: (ctx: *sema_ctx.SemaCtx, f64Val: u32, isSingle: u32) -> ?u32 {
+        decFid := ctx.decimalTextFid ?? return null;
+        ftTy := ctx.decimalFloatTextTy ?? return null;
+        if ctx.funcs.items[decFid as i64].hasImplicitCtx and ctx.fnState.ctxPtrRef == null { return null; }
+        tt := *ctx.irMod.types;
+        bIdx := sema_types.findStructField(tt, ftTy, "bytes") ?? return null;
+        lIdx := sema_types.findStructField(tt, ftTy, "len") ?? return null;
 
         slot := ctx.builder.alloca(ftTy);
         callArgs := List(u32).withCapacity(4);
@@ -1085,105 +1054,1273 @@ sema_fmt :: scope {
         }
         callArgs.append(slot);
         callArgs.append(f64Val);
-        callArgs.append(ctx.builder.constBool(isSingle));
+        callArgs.append(isSingle);
         _ = ctx.builder.call(ir_types.TYPE_VOID, decFid, callArgs.items);
 
-        bytesTy := tr.fields.items[bIdx as i64].ty;
-        pBytes := tt.pointerTo(bytesTy);
+        bytesTy := tt.types.items[ftTy as i64].fields.items[bIdx as i64].ty;
+        pU8 := tt.pointerTo(ir_types.TYPE_U8);
+        mpU8 := tt.manyPointerTo(ir_types.TYPE_U8, null);
+        bytesPtr := ctx.builder.structGep(tt.pointerTo(bytesTy), slot, bIdx, ftTy);
+        dataPtr := ctx.builder.conv(.bitcast, ctx.builder.indexGep(pU8, bytesPtr, ci64(ctx, 0)), pU8, mpU8);
+        lenVal := loadI64(ctx, ctx.builder.structGep(tt.pointerTo(ir_types.TYPE_I64), slot, lIdx, ftTy));
+        return mkStr(ctx, dataPtr, lenVal);
+    }
+
+    private emitSinkFloat :: (ctx: *sema_ctx.SemaCtx, sink: Sink, f64Val: u32, isSingle: bool) {
+        ensureDecimalText(ctx);
+        if ctx.hasErr() { return; }
+        if sVal := callDecimalText(ctx, f64Val, ctx.builder.constBool(isSingle)) {
+            emitStrRef(ctx, sink, sVal);
+            return;
+        }
+        if bp := sink.bufPtr {
+            fid := if isSingle
+                then (buildPrintFloat(ctx, true, "__sx_buf_append_f32", 1000000, 6, 10000000, 7) ?? return)
+                else (buildPrintFloat(ctx, true, "__sx_buf_append_f64", 1000000000, 9, 1000000000, 9) ?? return);
+            emitBufCall(ctx, fid, bp, f64Val);
+        } else {
+            fid := if isSingle then ensurePrintF32(ctx) else ensurePrintF64(ctx);
+            args : [1]u32 = .[ f64Val ];
+            _ = ctx.builder.call(ir_types.TYPE_VOID, fid, args[0..1]);
+        }
+    }
+
+    private emitBytePtrOffset :: (ctx: *sema_ctx.SemaCtx, dataMp: u32, offI64: u32) -> u32 {
+        tt := *ctx.irMod.types;
+        mpU8 := tt.manyPointerTo(ir_types.TYPE_U8, null);
+        return ctx.builder.conv(.bitcast, ctx.builder.indexGep(mpU8, dataMp, offI64), mpU8, tt.pointerTo(ir_types.TYPE_VOID));
+    }
+
+    private emitZextLoadI64 :: (ctx: *sema_ctx.SemaCtx, addrRef: u32, nbytes: u8) -> u32 {
+        tt := *ctx.irMod.types;
+        pU8 := tt.pointerTo(ir_types.TYPE_U8);
+        loadTy : u32 = ir_types.TYPE_U64;
+        if nbytes == 1 { loadTy = ir_types.TYPE_U8; }
+        else if nbytes == 2 { loadTy = ir_types.TYPE_U16; }
+        else if nbytes == 4 { loadTy = ir_types.TYPE_U32; }
+        ptrTy := tt.pointerTo(loadTy);
+        typedPtr := if ptrTy == pU8 then addrRef else ctx.builder.conv(.bitcast, addrRef, pU8, ptrTy);
+        raw := ctx.builder.load(loadTy, typedPtr);
+        u64Val := if loadTy == ir_types.TYPE_U64 then raw else ctx.builder.conv(.widen, raw, loadTy, ir_types.TYPE_U64);
+        return ctx.builder.conv(.bitcast, u64Val, ir_types.TYPE_U64, ir_types.TYPE_I64);
+    }
+
+    private emitSliceLenDecode :: (ctx: *sema_ctx.SemaCtx, tRef: u32, dataMp: u32) -> u32 {
+        pU8 := ctx.irMod.types.pointerTo(ir_types.TYPE_U8);
+        noArgs : [0]u32 = .[];
+        row := callB1(ctx, ir_types.TYPE_I64, .rt_slice_len_info, tRef);
+        c1 := ci64(ctx, 1);
+        bits := i64Op(ctx, .bit_and, row, ci64(ctx, 0xFF));
+        isSigned := i64Op(ctx, .bit_and, i64Op(ctx, .shr, row, ci64(ctx, 8)), c1);
+        off := i64Op(ctx, .bit_and, i64Op(ctx, .shr, row, ci64(ctx, 16)), ci64(ctx, 0xFFFF));
+        atPtr := ctx.builder.indexGep(pU8, dataMp, off);
+        w := i64Op(ctx, .div, i64Op(ctx, .add, bits, ci64(ctx, 7)), ci64(ctx, 8));
+
+        wSlot := ctx.builder.alloca(ir_types.TYPE_I64);
+        w1Blk := fblk(ctx, "sl_w1");
+        w2Blk := fblk(ctx, "sl_w2");
+        w4Blk := fblk(ctx, "sl_w4");
+        w8Blk := fblk(ctx, "sl_w8");
+        mBlk := fblk(ctx, "sl_m");
+        cases : [4]sir.SwitchCase = .[
+            sir.SwitchCase{ value = 1, target = w1Blk },
+            sir.SwitchCase{ value = 2, target = w2Blk },
+            sir.SwitchCase{ value = 3, target = w4Blk },
+            sir.SwitchCase{ value = 4, target = w4Blk },
+        ];
+        ctx.builder.switchBr(w, w8Blk, noArgs[0..0], cases[0..4]);
+        ctx.builder.switchToBlock(w1Blk); storeI64(ctx, wSlot, emitZextLoadI64(ctx, atPtr, 1)); jmp(ctx, mBlk);
+        ctx.builder.switchToBlock(w2Blk); storeI64(ctx, wSlot, emitZextLoadI64(ctx, atPtr, 2)); jmp(ctx, mBlk);
+        ctx.builder.switchToBlock(w4Blk); storeI64(ctx, wSlot, emitZextLoadI64(ctx, atPtr, 4)); jmp(ctx, mBlk);
+        ctx.builder.switchToBlock(w8Blk); storeI64(ctx, wSlot, emitZextLoadI64(ctx, atPtr, 8)); jmp(ctx, mBlk);
+
+        ctx.builder.switchToBlock(mBlk);
+        word := loadI64(ctx, wSlot);
+        top := i64Op(ctx, .shl, c1, i64Op(ctx, .sub, bits, c1));
+        mask := i64Op(ctx, .bit_or, i64Op(ctx, .sub, top, c1), top);
+        cnt := i64Op(ctx, .bit_and, word, mask);
+        sign := i64Op(ctx, .mul, isSigned, i64Op(ctx, .bit_and, cnt, top));
+        return i64Op(ctx, .sub, cnt, i64Op(ctx, .mul, ci64(ctx, 2), sign));
+    }
+
+    private emitOptionalProbe :: (ctx: *sema_ctx.SemaCtx, tRef: u32, dataMp: u32) -> u32 {
+        tt := *ctx.irMod.types;
+        pU8 := tt.pointerTo(ir_types.TYPE_U8);
+        noArgs : [0]u32 = .[];
+        row := callB1(ctx, ir_types.TYPE_I64, .rt_optional_probe, tRef);
+        shape := i64Op(ctx, .bit_and, row, ci64(ctx, 0xFF));
+        off := i64Op(ctx, .bit_and, i64Op(ctx, .shr, row, ci64(ctx, 8)), ci64(ctx, 0xFFFFFF));
+        atPtr := ctx.builder.indexGep(pU8, dataMp, off);
+        basePtr := ctx.builder.indexGep(pU8, dataMp, ci64(ctx, 0));
+
+        probeSlot := ctx.builder.alloca(ir_types.TYPE_I64);
+        flagBlk := fblk(ctx, "opt_fl");
+        wordBlk := fblk(ctx, "opt_wd");
+        highBlk := fblk(ctx, "opt_hi");
+        slBlk := fblk(ctx, "opt_sl");
+        doneBlk := fblk(ctx, "opt_dn");
+        cases : [3]sir.SwitchCase = .[
+            sir.SwitchCase{ value = sir.OptShape.pointer_word as i64, target = wordBlk },
+            sir.SwitchCase{ value = sir.OptShape.high_bit as i64, target = highBlk },
+            sir.SwitchCase{ value = sir.OptShape.slice as i64, target = slBlk },
+        ];
+        ctx.builder.switchBr(shape, flagBlk, noArgs[0..0], cases[0..3]);
+
+        ctx.builder.switchToBlock(flagBlk);
+        storeI64(ctx, probeSlot, emitZextLoadI64(ctx, atPtr, 1));
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(wordBlk);
+        storeI64(ctx, probeSlot, emitZextLoadI64(ctx, basePtr, tt.pointerSize));
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(highBlk);
+        c80 := ci64(ctx, 0x80);
+        storeI64(ctx, probeSlot, i64Op(ctx, .bit_xor, i64Op(ctx, .bit_and, emitZextLoadI64(ctx, atPtr, 1), c80), c80));
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(slBlk);
+        mask := i64Op(ctx, .shl, ci64(ctx, 1), i64Op(ctx, .shr, row, ci64(ctx, 32)));
+        lClear := i64Op(ctx, .bit_xor, i64Op(ctx, .bit_and, emitZextLoadI64(ctx, atPtr, 1), mask), mask);
+        storeI64(ctx, probeSlot, i64Op(ctx, .bit_or, emitZextLoadI64(ctx, basePtr, tt.pointerSize), lClear));
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(doneBlk);
+        return cmpOp(ctx, .cmp_ne, loadI64(ctx, probeSlot), ci64(ctx, 0));
+    }
+
+    private emitErrorPayloadBody :: (ctx: *sema_ctx.SemaCtx, sink: Sink, payAv: u32, tiTy: u32, voidTag: i64, structTag: i64) {
+        noArgs : [0]u32 = .[];
+        pt := ctx.builder.structGet(ir_types.TYPE_TYPE_VALUE, payAv, 1, ir_types.TYPE_ANY);
+        pti := callB1(ctx, tiTy, .type_info, pt);
+        ptag := ctx.builder.enumTag(ctx.irMod.types.types.items[tiTy as i64].elemTy, pti);
+        structBlk := fblk(ctx, "ep_st");
+        wrapBlk := fblk(ctx, "ep_wr");
+        doneBlk := fblk(ctx, "ep_dn");
+        cases : [2]sir.SwitchCase = .[
+            sir.SwitchCase{ value = voidTag, target = doneBlk },
+            sir.SwitchCase{ value = structTag, target = structBlk },
+        ];
+        ctx.builder.switchBr(ptag, wrapBlk, noArgs[0..0], cases[0..2]);
+
+        ctx.builder.switchToBlock(structBlk);
+        emitSinkAny(ctx, sink, payAv);
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(wrapBlk);
+        emitLit(ctx, sink, "{");
+        emitSinkAny(ctx, sink, payAv);
+        emitLit(ctx, sink, "}");
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(doneBlk);
+    }
+
+    private emitAnySeqLoop :: (ctx: *sema_ctx.SemaCtx, sink: Sink, baseMp: u32, lenRef: u32, elemTy: u32, strideOrType: u32, useFieldOff: bool) {
+        emitLit(ctx, sink, "[");
+        iSlot := ctx.builder.alloca(ir_types.TYPE_I64);
+        storeI64(ctx, iSlot, ci64(ctx, 0));
+        lp := fblk(ctx, "sq_lp");
+        bd := fblk(ctx, "sq_bd");
+        sp := fblk(ctx, "sq_sp");
+        el := fblk(ctx, "sq_el");
+        dn := fblk(ctx, "sq_dn");
+        jmp(ctx, lp);
+        ctx.builder.switchToBlock(lp);
+        idx := loadI64(ctx, iSlot);
+        branch(ctx, cmpOp(ctx, .cmp_lt, idx, lenRef), bd, dn);
+        ctx.builder.switchToBlock(bd);
+        branch(ctx, cmpOp(ctx, .cmp_gt, idx, ci64(ctx, 0)), sp, el);
+        ctx.builder.switchToBlock(sp);
+        emitLit(ctx, sink, ", ");
+        jmp(ctx, el);
+        ctx.builder.switchToBlock(el);
+        off := if useFieldOff
+            then callB2(ctx, ir_types.TYPE_I64, .rt_field_offset, strideOrType, idx)
+            else i64Op(ctx, .mul, idx, strideOrType);
+        emitSinkAny(ctx, sink, makeAny(ctx, elemTy, emitBytePtrOffset(ctx, baseMp, off)));
+        storeI64(ctx, iSlot, i64Op(ctx, .add, idx, ci64(ctx, 1)));
+        jmp(ctx, lp);
+        ctx.builder.switchToBlock(dn);
+        emitLit(ctx, sink, "]");
+    }
+
+    private ensureAnyHelper :: (ctx: *sema_ctx.SemaCtx, isBuf: bool) -> ?u32 {
+        name := if isBuf then "__sx_buf_append_any" else "__sx_print_any";
+        if existing := ctx.irMod.funcByName.get(name) { return existing; }
+
+        tiTy := resolveTypeInfo(ctx) ?? {
+            ctx.setErr("unsupported type in format/print: any");
+            return null;
+        };
+        ensureDecimalText(ctx);
+        if ctx.hasErr() { return null; }
+
+        tt := *ctx.irMod.types;
+        vVoid := reqVariant(ctx, tiTy, "void") ?? return null;
+        vBool := reqVariant(ctx, tiTy, "bool") ?? return null;
+        vInt := reqVariant(ctx, tiTy, "int") ?? return null;
+        vFloat := reqVariant(ctx, tiTy, "float") ?? return null;
+        vStruct := reqVariant(ctx, tiTy, "struct") ?? return null;
+        vEnum := reqVariant(ctx, tiTy, "enum") ?? return null;
+        vError := reqVariant(ctx, tiTy, "error") ?? return null;
+        vArray := reqVariant(ctx, tiTy, "array") ?? return null;
+        vVec := reqVariant(ctx, tiTy, "vector") ?? return null;
+        vSlice := reqVariant(ctx, tiTy, "slice") ?? return null;
+        vPtr := reqVariant(ctx, tiTy, "pointer") ?? return null;
+        vMPtr := reqVariant(ctx, tiTy, "manyPointer") ?? return null;
+        vOpt := reqVariant(ctx, tiTy, "optional") ?? return null;
+        vTypeVal := reqVariant(ctx, tiTy, "typeValue") ?? return null;
+
+        decNeedsCtx := false;
+        if dfid := ctx.decimalTextFid { decNeedsCtx = ctx.funcs.items[dfid as i64].hasImplicitCtx; }
+        extra : [1]sir.ParamRec = .[ sir.ParamRec{ name = tt.internString("val"), ty = ir_types.TYPE_ANY } ];
+        hf := beginHelper(ctx, name, isBuf, decNeedsCtx, extra[0..1]) ?? return null;
+        sink := hf.sink;
+        avRef := hf.argBase;
+
+        noArgs : [0]u32 = .[];
+        entryBlk := blk(ctx, "entry");
+        voidBlk := blk(ctx, "k_void");
+        boolBlk := blk(ctx, "k_bool");
+        intBlk := blk(ctx, "k_int");
+        fltBlk := blk(ctx, "k_flt");
+        stBlk := blk(ctx, "k_st");
+        enBlk := blk(ctx, "k_en");
+        errBlk := blk(ctx, "k_err");
+        arrBlk := blk(ctx, "k_arr");
+        vecBlk := blk(ctx, "k_vec");
+        slBlk := blk(ctx, "k_sl");
+        ptrBlk := blk(ctx, "k_ptr");
+        optBlk := blk(ctx, "k_opt");
+        tvBlk := blk(ctx, "k_tv");
+        defBlk := blk(ctx, "k_def");
+        doneBlk := blk(ctx, "done");
+
+        pVoid := tt.pointerTo(ir_types.TYPE_VOID);
+        mpU8 := tt.manyPointerTo(ir_types.TYPE_U8, null);
+
+        ctx.builder.switchToBlock(entryBlk);
+        tRef := ctx.builder.structGet(ir_types.TYPE_TYPE_VALUE, avRef, 1, ir_types.TYPE_ANY);
+        dataRef := ctx.builder.emitInst(sir.InstRec{ op = .any_data, ty = pVoid, a = avRef });
+        dataMp := ctx.builder.conv(.bitcast, dataRef, pVoid, mpU8);
+        tiVal := callB1(ctx, tiTy, .type_info, tRef);
+        tiTag := ctx.builder.enumTag(tt.types.items[tiTy as i64].elemTy, tiVal);
+        cases : [14]sir.SwitchCase = .[
+            sir.SwitchCase{ value = vVoid.tagValue, target = voidBlk },
+            sir.SwitchCase{ value = vBool.tagValue, target = boolBlk },
+            sir.SwitchCase{ value = vInt.tagValue, target = intBlk },
+            sir.SwitchCase{ value = vFloat.tagValue, target = fltBlk },
+            sir.SwitchCase{ value = vStruct.tagValue, target = stBlk },
+            sir.SwitchCase{ value = vEnum.tagValue, target = enBlk },
+            sir.SwitchCase{ value = vError.tagValue, target = errBlk },
+            sir.SwitchCase{ value = vArray.tagValue, target = arrBlk },
+            sir.SwitchCase{ value = vVec.tagValue, target = vecBlk },
+            sir.SwitchCase{ value = vSlice.tagValue, target = slBlk },
+            sir.SwitchCase{ value = vPtr.tagValue, target = ptrBlk },
+            sir.SwitchCase{ value = vMPtr.tagValue, target = ptrBlk },
+            sir.SwitchCase{ value = vOpt.tagValue, target = optBlk },
+            sir.SwitchCase{ value = vTypeVal.tagValue, target = tvBlk },
+        ];
+        ctx.builder.switchBr(tiTag, defBlk, noArgs[0..0], cases[0..14]);
+
+        ctx.builder.switchToBlock(voidBlk);
+        emitLit(ctx, sink, "null");
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(boolBlk);
+        emitVal(ctx, sink, ctx.builder.unOp(.unbox_any, ir_types.TYPE_BOOL, avRef), ir_types.TYPE_BOOL);
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(intBlk);
+        iv := callB1(ctx, ir_types.TYPE_I64, .read_integer, avRef);
+        uBlk := blk(ctx, "int_u");
+        sBlk := blk(ctx, "int_s");
+        branch(ctx, callB1(ctx, ir_types.TYPE_BOOL, .is_unsigned, tRef), uBlk, sBlk);
+        ctx.builder.switchToBlock(uBlk);
+        emitSinkU64(ctx, sink, ctx.builder.conv(.bitcast, iv, ir_types.TYPE_I64, ir_types.TYPE_U64));
+        jmp(ctx, doneBlk);
+        ctx.builder.switchToBlock(sBlk);
+        emitSinkI64(ctx, sink, iv);
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(fltBlk);
+        fiVal := ctx.builder.enumPayload(vFloat.payload, tiVal, vFloat.idx, tiTy);
+        fBits := ctx.builder.structGet(ir_types.TYPE_I64, fiVal, sema_types.findStructField(tt, vFloat.payload, "bits")?!, vFloat.payload);
+        f32Blk := blk(ctx, "flt_32");
+        f64Blk := blk(ctx, "flt_64");
+        branch(ctx, cmpOp(ctx, .cmp_eq, fBits, ci64(ctx, 32)), f32Blk, f64Blk);
+        ctx.builder.switchToBlock(f32Blk);
+        emitSinkFloat(ctx, sink, ctx.builder.conv(.widen, ctx.builder.unOp(.unbox_any, ir_types.TYPE_F32, avRef), ir_types.TYPE_F32, ir_types.TYPE_F64), true);
+        jmp(ctx, doneBlk);
+        ctx.builder.switchToBlock(f64Blk);
+        emitSinkFloat(ctx, sink, ctx.builder.unOp(.unbox_any, ir_types.TYPE_F64, avRef), false);
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(stBlk);
+        siVal := ctx.builder.enumPayload(vStruct.payload, tiVal, vStruct.idx, tiTy);
+        sfIdx := sema_types.findStructField(tt, vStruct.payload, "fields")?!;
+        fSlTy := tt.types.items[vStruct.payload as i64].fields.items[sfIdx as i64].ty;
+        fInfoTy := tt.types.items[fSlTy as i64].elemTy;
+        fSl := ctx.builder.structGet(fSlTy, siVal, sfIdx, vStruct.payload);
+        nf := ctx.builder.length(ir_types.TYPE_I64, fSl);
+        emitLit(ctx, sink, "{");
+        stISlot := ctx.builder.alloca(ir_types.TYPE_I64);
+        storeI64(ctx, stISlot, ci64(ctx, 0));
+        stLoop := blk(ctx, "st_lp");
+        stBody := blk(ctx, "st_bd");
+        stSep := blk(ctx, "st_sp");
+        stEl := blk(ctx, "st_el");
+        stEnd := blk(ctx, "st_dn");
+        jmp(ctx, stLoop);
+        ctx.builder.switchToBlock(stLoop);
+        sfi := loadI64(ctx, stISlot);
+        branch(ctx, cmpOp(ctx, .cmp_lt, sfi, nf), stBody, stEnd);
+        ctx.builder.switchToBlock(stBody);
+        branch(ctx, cmpOp(ctx, .cmp_gt, sfi, ci64(ctx, 0)), stSep, stEl);
+        ctx.builder.switchToBlock(stSep);
+        emitLit(ctx, sink, ", ");
+        jmp(ctx, stEl);
+        ctx.builder.switchToBlock(stEl);
+        fRec := ctx.builder.indexGet(fInfoTy, fSl, sfi);
+        emitStrRef(ctx, sink, ctx.builder.structGet(ir_types.TYPE_STRING, fRec, sema_types.findStructField(tt, fInfoTy, "name")?!, fInfoTy));
+        emitLit(ctx, sink, ": ");
+        cTy := ctx.builder.structGet(ir_types.TYPE_TYPE_VALUE, fRec, sema_types.findStructField(tt, fInfoTy, "type")?!, fInfoTy);
+        cOff := ctx.builder.structGet(ir_types.TYPE_I64, fRec, sema_types.findStructField(tt, fInfoTy, "offset")?!, fInfoTy);
+        emitSinkAny(ctx, sink, makeAny(ctx, cTy, emitBytePtrOffset(ctx, dataMp, cOff)));
+        storeI64(ctx, stISlot, i64Op(ctx, .add, sfi, ci64(ctx, 1)));
+        jmp(ctx, stLoop);
+        ctx.builder.switchToBlock(stEnd);
+        emitLit(ctx, sink, "}");
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(enBlk);
+        eiVal := ctx.builder.enumPayload(vEnum.payload, tiVal, vEnum.idx, tiTy);
+        efIdx := sema_types.findStructField(tt, vEnum.payload, "fields")?!;
+        vSlTy := tt.types.items[vEnum.payload as i64].fields.items[efIdx as i64].ty;
+        vInfoTy := tt.types.items[vSlTy as i64].elemTy;
+        vNmIdx := sema_types.findStructField(tt, vInfoTy, "name")?!;
+        vPayIdx := sema_types.findStructField(tt, vInfoTy, "payload")?!;
+        vValIdx := sema_types.findStructField(tt, vInfoTy, "value")?!;
+        vSl := ctx.builder.structGet(vSlTy, eiVal, efIdx, vEnum.payload);
+        nv := ctx.builder.length(ir_types.TYPE_I64, vSl);
+        tagAv := makeAny(ctx, callB1(ctx, ir_types.TYPE_TYPE_VALUE, .rt_variant_tag_type, tRef), dataRef);
+        tagI64 := callB1(ctx, ir_types.TYPE_I64, .read_integer, tagAv);
+        flBlk := blk(ctx, "en_fl");
+        rgBlk := blk(ctx, "en_rg");
+        branch(ctx, callB1(ctx, ir_types.TYPE_BOOL, .rt_is_flags, tRef), flBlk, rgBlk);
+
+        ctx.builder.switchToBlock(flBlk);
+        flEmpty := ctx.builder.alloca(ir_types.TYPE_BOOL);
+        flISlot := ctx.builder.alloca(ir_types.TYPE_I64);
+        ctx.builder.store(flEmpty, ctx.builder.constBool(true), ir_types.TYPE_BOOL);
+        storeI64(ctx, flISlot, ci64(ctx, 0));
+        flLoop := blk(ctx, "fl_lp");
+        flBody := blk(ctx, "fl_bd");
+        flHit := blk(ctx, "fl_ht");
+        flSep := blk(ctx, "fl_sp");
+        flEmit := blk(ctx, "fl_em");
+        flStep := blk(ctx, "fl_st");
+        flEnd := blk(ctx, "fl_dn");
+        flZero := blk(ctx, "fl_z");
+        jmp(ctx, flLoop);
+        ctx.builder.switchToBlock(flLoop);
+        fli := loadI64(ctx, flISlot);
+        branch(ctx, cmpOp(ctx, .cmp_lt, fli, nv), flBody, flEnd);
+        ctx.builder.switchToBlock(flBody);
+        flRec := ctx.builder.indexGet(vInfoTy, vSl, fli);
+        flBit := ctx.builder.structGet(ir_types.TYPE_I64, flRec, vValIdx, vInfoTy);
+        branch(ctx, cmpOp(ctx, .cmp_ne, i64Op(ctx, .bit_and, tagI64, flBit), ci64(ctx, 0)), flHit, flStep);
+        ctx.builder.switchToBlock(flHit);
+        branch(ctx, ctx.builder.load(ir_types.TYPE_BOOL, flEmpty), flEmit, flSep);
+        ctx.builder.switchToBlock(flSep);
+        emitLit(ctx, sink, " | ");
+        jmp(ctx, flEmit);
+        ctx.builder.switchToBlock(flEmit);
+        emitLit(ctx, sink, ".");
+        emitStrRef(ctx, sink, ctx.builder.structGet(ir_types.TYPE_STRING, flRec, vNmIdx, vInfoTy));
+        ctx.builder.store(flEmpty, ctx.builder.constBool(false), ir_types.TYPE_BOOL);
+        jmp(ctx, flStep);
+        ctx.builder.switchToBlock(flStep);
+        storeI64(ctx, flISlot, i64Op(ctx, .add, fli, ci64(ctx, 1)));
+        jmp(ctx, flLoop);
+        ctx.builder.switchToBlock(flEnd);
+        branch(ctx, ctx.builder.load(ir_types.TYPE_BOOL, flEmpty), flZero, doneBlk);
+        ctx.builder.switchToBlock(flZero);
+        emitLit(ctx, sink, "0");
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(rgBlk);
+        enISlot := ctx.builder.alloca(ir_types.TYPE_I64);
+        storeI64(ctx, enISlot, ci64(ctx, 0));
+        enLoop := blk(ctx, "en_lp");
+        enBody := blk(ctx, "en_bd");
+        enHit := blk(ctx, "en_ht");
+        enPay := blk(ctx, "en_py");
+        enStep := blk(ctx, "en_st");
+        enMiss := blk(ctx, "en_ms");
+        jmp(ctx, enLoop);
+        ctx.builder.switchToBlock(enLoop);
+        eni := loadI64(ctx, enISlot);
+        branch(ctx, cmpOp(ctx, .cmp_lt, eni, nv), enBody, enMiss);
+        ctx.builder.switchToBlock(enBody);
+        enRec := ctx.builder.indexGet(vInfoTy, vSl, eni);
+        branch(ctx, cmpOp(ctx, .cmp_eq, ctx.builder.structGet(ir_types.TYPE_I64, enRec, vValIdx, vInfoTy), tagI64), enHit, enStep);
+        ctx.builder.switchToBlock(enHit);
+        emitLit(ctx, sink, ".");
+        emitStrRef(ctx, sink, ctx.builder.structGet(ir_types.TYPE_STRING, enRec, vNmIdx, vInfoTy));
+        pTy := ctx.builder.structGet(ir_types.TYPE_TYPE_VALUE, enRec, vPayIdx, vInfoTy);
+        branch(ctx, callB2(ctx, ir_types.TYPE_BOOL, .rt_type_eq, pTy, ctx.builder.constType(ir_types.TYPE_VOID)), doneBlk, enPay);
+        ctx.builder.switchToBlock(enPay);
+        emitLit(ctx, sink, "(");
+        pOff := callB2(ctx, ir_types.TYPE_I64, .rt_field_offset, tRef, eni);
+        emitSinkAny(ctx, sink, makeAny(ctx, pTy, emitBytePtrOffset(ctx, dataMp, pOff)));
+        emitLit(ctx, sink, ")");
+        jmp(ctx, doneBlk);
+        ctx.builder.switchToBlock(enStep);
+        storeI64(ctx, enISlot, i64Op(ctx, .add, eni, ci64(ctx, 1)));
+        jmp(ctx, enLoop);
+        ctx.builder.switchToBlock(enMiss);
+        emitLit(ctx, sink, ".(");
+        emitSinkAny(ctx, sink, tagAv);
+        emitLit(ctx, sink, ")");
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(errBlk);
+        emitStrRef(ctx, sink, ctx.builder.unOp(.error_name_get, ir_types.TYPE_STRING, ctx.builder.unOp(.unbox_any, ir_types.TYPE_U32, avRef)));
+        emitErrorPayloadBody(ctx, sink, ctx.builder.unOp(.error_payload_view, ir_types.TYPE_ANY, avRef), tiTy, vVoid.tagValue, vStruct.tagValue);
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(arrBlk);
+        aiVal := ctx.builder.enumPayload(vArray.payload, tiVal, vArray.idx, tiTy);
+        aSentIdx := sema_types.findStructField(tt, vArray.payload, "sentinel")?!;
+        aElTy := ctx.builder.structGet(ir_types.TYPE_TYPE_VALUE, aiVal, sema_types.findStructField(tt, vArray.payload, "elem")?!, vArray.payload);
+        aLen := ctx.builder.structGet(ir_types.TYPE_I64, aiVal, sema_types.findStructField(tt, vArray.payload, "len")?!, vArray.payload);
+        aSent := ctx.builder.structGet(tt.types.items[vArray.payload as i64].fields.items[aSentIdx as i64].ty, aiVal, aSentIdx, vArray.payload);
+        arrTxtBlk := blk(ctx, "arr_txt");
+        arrListBlk := blk(ctx, "arr_lst");
+        branch(ctx, cmpOp(ctx, .bool_and, callB2(ctx, ir_types.TYPE_BOOL, .rt_type_eq, aElTy, ctx.builder.constType(ir_types.TYPE_U8)), ctx.builder.optionalHasValue(aSent)), arrTxtBlk, arrListBlk);
+        ctx.builder.switchToBlock(arrTxtBlk);
+        emitStrRef(ctx, sink, mkStr(ctx, dataMp, aLen));
+        jmp(ctx, doneBlk);
+        ctx.builder.switchToBlock(arrListBlk);
+        emitAnySeqLoop(ctx, sink, dataMp, aLen, aElTy, tRef, true);
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(vecBlk);
+        viVal := ctx.builder.enumPayload(vVec.payload, tiVal, vVec.idx, tiTy);
+        vElTy := ctx.builder.structGet(ir_types.TYPE_TYPE_VALUE, viVal, sema_types.findStructField(tt, vVec.payload, "elem")?!, vVec.payload);
+        vLen := ctx.builder.structGet(ir_types.TYPE_I64, viVal, sema_types.findStructField(tt, vVec.payload, "len")?!, vVec.payload);
+        emitAnySeqLoop(ctx, sink, dataMp, vLen, vElTy, tRef, true);
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(slBlk);
+        sliVal := ctx.builder.enumPayload(vSlice.payload, tiVal, vSlice.idx, tiTy);
+        slElTy := ctx.builder.structGet(ir_types.TYPE_TYPE_VALUE, sliVal, sema_types.findStructField(tt, vSlice.payload, "elem")?!, vSlice.payload);
+        slPtr := ctx.builder.load(mpU8, ctx.builder.conv(.bitcast, dataRef, pVoid, tt.pointerTo(mpU8)));
+        slLen := emitSliceLenDecode(ctx, tRef, dataMp);
+        slTxtBlk := blk(ctx, "sl_txt");
+        slListBlk := blk(ctx, "sl_lst");
+        branch(ctx, callB2(ctx, ir_types.TYPE_BOOL, .rt_type_eq, slElTy, ctx.builder.constType(ir_types.TYPE_U8)), slTxtBlk, slListBlk);
+        ctx.builder.switchToBlock(slTxtBlk);
+        emitStrRef(ctx, sink, mkStr(ctx, slPtr, slLen));
+        jmp(ctx, doneBlk);
+        ctx.builder.switchToBlock(slListBlk);
+        emitAnySeqLoop(ctx, sink, slPtr, slLen, slElTy, callB1(ctx, ir_types.TYPE_I64, .rt_size_of, slElTy), false);
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(ptrBlk);
+        pAddr := ctx.builder.unOp(.unbox_any, ir_types.TYPE_U64, avRef);
+        pNullBlk := blk(ctx, "p_null");
+        pNonBlk := blk(ctx, "p_non");
+        branch(ctx, cmpOp(ctx, .cmp_eq, pAddr, cu64(ctx, 0)), pNullBlk, pNonBlk);
+        ctx.builder.switchToBlock(pNullBlk);
+        emitLit(ctx, sink, "null");
+        jmp(ctx, doneBlk);
+        ctx.builder.switchToBlock(pNonBlk);
+        emitStrRef(ctx, sink, callB1(ctx, ir_types.TYPE_STRING, .type_name, tRef));
+        emitLit(ctx, sink, "@0x");
+        emitSinkHex(ctx, sink, pAddr);
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(optBlk);
+        oiVal := ctx.builder.enumPayload(vOpt.payload, tiVal, vOpt.idx, tiTy);
+        oInTy := ctx.builder.structGet(ir_types.TYPE_TYPE_VALUE, oiVal, sema_types.findStructField(tt, vOpt.payload, "inner")?!, vOpt.payload);
+        oSomeBlk := blk(ctx, "o_some");
+        oNoneBlk := blk(ctx, "o_none");
+        branch(ctx, emitOptionalProbe(ctx, tRef, dataMp), oSomeBlk, oNoneBlk);
+        ctx.builder.switchToBlock(oSomeBlk);
+        emitSinkAny(ctx, sink, makeAny(ctx, oInTy, dataRef));
+        jmp(ctx, doneBlk);
+        ctx.builder.switchToBlock(oNoneBlk);
+        emitLit(ctx, sink, "null");
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(tvBlk);
+        emitStrRef(ctx, sink, callB1(ctx, ir_types.TYPE_STRING, .type_name, ctx.builder.unOp(.unbox_any, ir_types.TYPE_TYPE_VALUE, avRef)));
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(defBlk);
+        emitLit(ctx, sink, "<?>");
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(doneBlk);
+        ctx.builder.retVoid();
+        return endHelper(ctx, hf);
+    }
+
+    private emitSinkAny :: (ctx: *sema_ctx.SemaCtx, sink: Sink, avRef: u32) {
+        fid := ensureAnyHelper(ctx, sink.bufPtr != null) ?? return;
+        args : [1]u32 = .[ avRef ];
+        emitHelperCall(ctx, sink, fid, args[0..1]);
+    }
+
+    private ensureErrorPayloadHelper :: (ctx: *sema_ctx.SemaCtx, isBuf: bool) -> ?u32 {
+        name := if isBuf then "__sx_buf_append_err_payload" else "__sx_print_err_payload";
+        if existing := ctx.irMod.funcByName.get(name) { return existing; }
+        anyFid := ensureAnyHelper(ctx, isBuf) ?? return null;
+        tiTy := resolveTypeInfo(ctx) ?? return null;
+        vVoid := reqVariant(ctx, tiTy, "void") ?? return null;
+        vStruct := reqVariant(ctx, tiTy, "struct") ?? return null;
+        extra : [1]sir.ParamRec = .[ sir.ParamRec{ name = ctx.irMod.types.internString("pay"), ty = ir_types.TYPE_ANY } ];
+        hf := beginHelper(ctx, name, isBuf, ctx.funcs.items[anyFid as i64].hasImplicitCtx, extra[0..1]) ?? return null;
+        ctx.builder.switchToBlock(blk(ctx, "entry"));
+        emitErrorPayloadBody(ctx, hf.sink, hf.argBase, tiTy, vVoid.tagValue, vStruct.tagValue);
+        ctx.builder.retVoid();
+        return endHelper(ctx, hf);
+    }
+
+    private ensureWriteZeros :: (ctx: *sema_ctx.SemaCtx, isBuf: bool) -> ?u32 {
+        name := if isBuf then "__sx_buf_write_zeros" else "__sx_print_write_zeros";
+        if existing := ctx.irMod.funcByName.get(name) { return existing; }
+        extra : [1]sir.ParamRec = .[ sir.ParamRec{ name = ctx.irMod.types.internString("count"), ty = ir_types.TYPE_I64 } ];
+        hf := beginHelper(ctx, name, isBuf, false, extra[0..1]) ?? return null;
+        entryBlk := blk(ctx, "entry");
+        loopBlk := blk(ctx, "loop");
+        bodyBlk := blk(ctx, "body");
+        tailChk := blk(ctx, "tail_chk");
+        tailBlk := blk(ctx, "tail");
+        doneBlk := blk(ctx, "done");
+
+        zeroChunk := "00000000000000000000000000000000";
+        mpU8 := ctx.irMod.types.manyPointerTo(ir_types.TYPE_U8, null);
+        ctx.builder.switchToBlock(entryBlk);
+        zeros := ctx.builder.constString(ir_types.TYPE_STRING, zeroChunk);
+        remSlot := ctx.builder.alloca(ir_types.TYPE_I64);
+        storeI64(ctx, remSlot, hf.argBase);
+        jmp(ctx, loopBlk);
+
+        ctx.builder.switchToBlock(loopBlk);
+        rem := loadI64(ctx, remSlot);
+        cChunk := ci64(ctx, zeroChunk.len);
+        branch(ctx, cmpOp(ctx, .cmp_ge, rem, cChunk), bodyBlk, tailChk);
+        ctx.builder.switchToBlock(bodyBlk);
+        emitStrRef(ctx, hf.sink, zeros);
+        storeI64(ctx, remSlot, i64Op(ctx, .sub, rem, cChunk));
+        jmp(ctx, loopBlk);
+
+        ctx.builder.switchToBlock(tailChk);
+        rem2 := loadI64(ctx, remSlot);
+        branch(ctx, cmpOp(ctx, .cmp_gt, rem2, ci64(ctx, 0)), tailBlk, doneBlk);
+        ctx.builder.switchToBlock(tailBlk);
+        emitStrRef(ctx, hf.sink, mkStr(ctx, ctx.builder.dataPtr(mpU8, zeros), rem2));
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(doneBlk);
+        ctx.builder.retVoid();
+        return endHelper(ctx, hf);
+    }
+
+    private ensureWriteGroupedDigits :: (ctx: *sema_ctx.SemaCtx, isBuf: bool) -> ?u32 {
+        name := if isBuf then "__sx_buf_write_grouped" else "__sx_print_write_grouped";
+        if existing := ctx.irMod.funcByName.get(name) { return existing; }
+        zFid := ensureWriteZeros(ctx, isBuf) ?? return null;
+        tt := *ctx.irMod.types;
+        extra : [2]sir.ParamRec = .[
+            sir.ParamRec{ name = tt.internString("digits"), ty = ir_types.TYPE_STRING },
+            sir.ParamRec{ name = tt.internString("tz"), ty = ir_types.TYPE_I64 },
+        ];
+        hf := beginHelper(ctx, name, isBuf, false, extra[0..2]) ?? return null;
+        entryBlk := blk(ctx, "entry");
+        shortBlk := blk(ctx, "short");
+        longBlk := blk(ctx, "long");
+        remFix := blk(ctx, "rem_fix");
+        loopBlk := blk(ctx, "loop");
+        bodyBlk := blk(ctx, "body");
+        flBlk := blk(ctx, "fl");
+        chkComma := blk(ctx, "chk_c");
+        commaBlk := blk(ctx, "comma");
+        putDBlk := blk(ctx, "put_d");
+        fromDig := blk(ctx, "from_d");
+        fromZero := blk(ctx, "from_z");
+        storeD := blk(ctx, "store_d");
+        endChk := blk(ctx, "end_chk");
+        flEnd := blk(ctx, "fl_end");
+        doneBlk := blk(ctx, "done");
+
+        bufCap : i64 = 64;
+        arrTy := tt.arrayOf(ir_types.TYPE_U8, bufCap as u32, null);
+        pU8 := tt.pointerTo(ir_types.TYPE_U8);
+        mpU8 := tt.manyPointerTo(ir_types.TYPE_U8, null);
+        digRef := hf.argBase;
+        tzRef := hf.argBase + 1;
+
+        ctx.builder.switchToBlock(entryBlk);
+        dLen := ctx.builder.length(ir_types.TYPE_I64, digRef);
+        dPtr := ctx.builder.dataPtr(mpU8, digRef);
+        total := i64Op(ctx, .add, dLen, tzRef);
+        branch(ctx, cmpOp(ctx, .cmp_le, total, ci64(ctx, 3)), shortBlk, longBlk);
+
+        ctx.builder.switchToBlock(shortBlk);
+        emitStrRef(ctx, hf.sink, digRef);
+        tzA : [1]u32 = .[ tzRef ];
+        emitHelperCall(ctx, hf.sink, zFid, tzA[0..1]);
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(longBlk);
+        bufPtr := ctx.builder.alloca(arrTy);
+        bufMp := ctx.builder.conv(.bitcast, ctx.builder.indexGep(pU8, bufPtr, ci64(ctx, 0)), pU8, mpU8);
+        bSlot := ctx.builder.alloca(ir_types.TYPE_I64);
+        remSlot := ctx.builder.alloca(ir_types.TYPE_I64);
+        posSlot := ctx.builder.alloca(ir_types.TYPE_I64);
+        chSlot := ctx.builder.alloca(ir_types.TYPE_U8);
+        storeI64(ctx, bSlot, ci64(ctx, 0));
+        storeI64(ctx, posSlot, ci64(ctx, 0));
+        rem0 := i64Op(ctx, .mod, total, ci64(ctx, 3));
+        storeI64(ctx, remSlot, rem0);
+        branch(ctx, cmpOp(ctx, .cmp_eq, rem0, ci64(ctx, 0)), remFix, loopBlk);
+        ctx.builder.switchToBlock(remFix);
+        storeI64(ctx, remSlot, ci64(ctx, 3));
+        jmp(ctx, loopBlk);
+
+        ctx.builder.switchToBlock(loopBlk);
+        pos := loadI64(ctx, posSlot);
+        branch(ctx, cmpOp(ctx, .cmp_lt, pos, total), bodyBlk, endChk);
+
+        ctx.builder.switchToBlock(bodyBlk);
+        bCur := loadI64(ctx, bSlot);
+        branch(ctx, cmpOp(ctx, .cmp_ge, bCur, ci64(ctx, bufCap - 2)), flBlk, chkComma);
+        ctx.builder.switchToBlock(flBlk);
+        emitStrRef(ctx, hf.sink, mkStr(ctx, bufMp, bCur));
+        storeI64(ctx, bSlot, ci64(ctx, 0));
+        jmp(ctx, chkComma);
+
+        ctx.builder.switchToBlock(chkComma);
+        branch(ctx, cmpOp(ctx, .cmp_eq, loadI64(ctx, remSlot), ci64(ctx, 0)), commaBlk, putDBlk);
+        ctx.builder.switchToBlock(commaBlk);
+        bc := loadI64(ctx, bSlot);
+        ctx.builder.store(ctx.builder.indexGep(pU8, bufPtr, bc), cu8(ctx, 44), ir_types.TYPE_U8);
+        storeI64(ctx, bSlot, i64Op(ctx, .add, bc, ci64(ctx, 1)));
+        storeI64(ctx, remSlot, ci64(ctx, 3));
+        jmp(ctx, putDBlk);
+
+        ctx.builder.switchToBlock(putDBlk);
+        branch(ctx, cmpOp(ctx, .cmp_lt, pos, dLen), fromDig, fromZero);
+        ctx.builder.switchToBlock(fromDig);
+        ctx.builder.store(chSlot, ctx.builder.load(ir_types.TYPE_U8, ctx.builder.indexGep(pU8, dPtr, pos)), ir_types.TYPE_U8);
+        jmp(ctx, storeD);
+        ctx.builder.switchToBlock(fromZero);
+        ctx.builder.store(chSlot, cu8(ctx, 48), ir_types.TYPE_U8);
+        jmp(ctx, storeD);
+
+        ctx.builder.switchToBlock(storeD);
+        bd := loadI64(ctx, bSlot);
+        ctx.builder.store(ctx.builder.indexGep(pU8, bufPtr, bd), ctx.builder.load(ir_types.TYPE_U8, chSlot), ir_types.TYPE_U8);
+        c1 := ci64(ctx, 1);
+        storeI64(ctx, bSlot, i64Op(ctx, .add, bd, c1));
+        storeI64(ctx, posSlot, i64Op(ctx, .add, pos, c1));
+        storeI64(ctx, remSlot, i64Op(ctx, .sub, loadI64(ctx, remSlot), c1));
+        jmp(ctx, loopBlk);
+
+        ctx.builder.switchToBlock(endChk);
+        bEnd := loadI64(ctx, bSlot);
+        branch(ctx, cmpOp(ctx, .cmp_gt, bEnd, ci64(ctx, 0)), flEnd, doneBlk);
+        ctx.builder.switchToBlock(flEnd);
+        emitStrRef(ctx, hf.sink, mkStr(ctx, bufMp, bEnd));
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(doneBlk);
+        ctx.builder.retVoid();
+        return endHelper(ctx, hf);
+    }
+
+    private ensureWriteScaled :: (ctx: *sema_ctx.SemaCtx, isBuf: bool) -> ?u32 {
+        name := if isBuf then "__sx_buf_write_scaled" else "__sx_print_write_scaled";
+        if existing := ctx.irMod.funcByName.get(name) { return existing; }
+        zFid := ensureWriteZeros(ctx, isBuf) ?? return null;
+        gFid := ensureWriteGroupedDigits(ctx, isBuf) ?? return null;
+        tt := *ctx.irMod.types;
+        extra : [5]sir.ParamRec = .[
+            sir.ParamRec{ name = tt.internString("neg"), ty = ir_types.TYPE_BOOL },
+            sir.ParamRec{ name = tt.internString("digits"), ty = ir_types.TYPE_STRING },
+            sir.ParamRec{ name = tt.internString("tz"), ty = ir_types.TYPE_I64 },
+            sir.ParamRec{ name = tt.internString("prec"), ty = ir_types.TYPE_I64 },
+            sir.ParamRec{ name = tt.internString("grouped"), ty = ir_types.TYPE_BOOL },
+        ];
+        hf := beginHelper(ctx, name, isBuf, false, extra[0..5]) ?? return null;
+        entryBlk := blk(ctx, "entry");
+        negBlk := blk(ctx, "neg");
+        chkEmpty := blk(ctx, "chk_emp");
+        empBlk := blk(ctx, "emp");
+        empFrac := blk(ctx, "emp_fr");
+        nonEmp := blk(ctx, "non_emp");
+        smallBlk := blk(ctx, "small");
+        bigBlk := blk(ctx, "big");
+        bigMinA := blk(ctx, "big_ma");
+        bigMinB := blk(ctx, "big_mb");
+        bigInt := blk(ctx, "big_int");
+        bigGrp := blk(ctx, "big_grp");
+        bigRaw := blk(ctx, "big_raw");
+        bigFracChk := blk(ctx, "big_fc");
+        bigFrac := blk(ctx, "big_fr");
+        bigFracDig := blk(ctx, "big_fd");
+        bigFracZ := blk(ctx, "big_fz");
+        doneBlk := blk(ctx, "done");
+
+        mpU8 := tt.manyPointerTo(ir_types.TYPE_U8, null);
+        negRef := hf.argBase;
+        digRef := hf.argBase + 1;
+        tzRef := hf.argBase + 2;
+        precRef := hf.argBase + 3;
+        grpRef := hf.argBase + 4;
+
+        ctx.builder.switchToBlock(entryBlk);
+        z0 := ci64(ctx, 0);
+        dLen := ctx.builder.length(ir_types.TYPE_I64, digRef);
+        dPtr := ctx.builder.dataPtr(mpU8, digRef);
+        branch(ctx, negRef, negBlk, chkEmpty);
+        ctx.builder.switchToBlock(negBlk);
+        emitLit(ctx, hf.sink, "-");
+        jmp(ctx, chkEmpty);
+
+        ctx.builder.switchToBlock(chkEmpty);
+        branch(ctx, cmpOp(ctx, .cmp_eq, dLen, z0), empBlk, nonEmp);
+        ctx.builder.switchToBlock(empBlk);
+        emitLit(ctx, hf.sink, "0");
+        branch(ctx, cmpOp(ctx, .cmp_gt, precRef, z0), empFrac, doneBlk);
+        ctx.builder.switchToBlock(empFrac);
+        emitLit(ctx, hf.sink, ".");
+        pA1 : [1]u32 = .[ precRef ];
+        emitHelperCall(ctx, hf.sink, zFid, pA1[0..1]);
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(nonEmp);
+        intLen := i64Op(ctx, .sub, i64Op(ctx, .add, dLen, tzRef), precRef);
+        branch(ctx, cmpOp(ctx, .cmp_le, intLen, z0), smallBlk, bigBlk);
+
+        ctx.builder.switchToBlock(smallBlk);
+        emitLit(ctx, hf.sink, "0.");
+        lzA : [1]u32 = .[ i64Op(ctx, .sub, z0, intLen) ];
+        emitHelperCall(ctx, hf.sink, zFid, lzA[0..1]);
+        emitStrRef(ctx, hf.sink, digRef);
+        sTzA : [1]u32 = .[ tzRef ];
+        emitHelperCall(ctx, hf.sink, zFid, sTzA[0..1]);
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(bigBlk);
+        dIntSlot := ctx.builder.alloca(ir_types.TYPE_I64);
+        branch(ctx, cmpOp(ctx, .cmp_lt, intLen, dLen), bigMinA, bigMinB);
+        ctx.builder.switchToBlock(bigMinA); storeI64(ctx, dIntSlot, intLen); jmp(ctx, bigInt);
+        ctx.builder.switchToBlock(bigMinB); storeI64(ctx, dIntSlot, dLen); jmp(ctx, bigInt);
+
+        ctx.builder.switchToBlock(bigInt);
+        dInt := loadI64(ctx, dIntSlot);
+        zInt := i64Op(ctx, .sub, intLen, dInt);
+        intStr := mkStr(ctx, dPtr, dInt);
+        branch(ctx, grpRef, bigGrp, bigRaw);
+
+        ctx.builder.switchToBlock(bigGrp);
+        gArgs : [2]u32 = .[ intStr, zInt ];
+        emitHelperCall(ctx, hf.sink, gFid, gArgs[0..2]);
+        jmp(ctx, bigFracChk);
+
+        ctx.builder.switchToBlock(bigRaw);
+        emitStrRef(ctx, hf.sink, intStr);
+        zIntA : [1]u32 = .[ zInt ];
+        emitHelperCall(ctx, hf.sink, zFid, zIntA[0..1]);
+        jmp(ctx, bigFracChk);
+
+        ctx.builder.switchToBlock(bigFracChk);
+        branch(ctx, cmpOp(ctx, .cmp_gt, precRef, z0), bigFrac, doneBlk);
+        ctx.builder.switchToBlock(bigFrac);
+        emitLit(ctx, hf.sink, ".");
+        branch(ctx, cmpOp(ctx, .cmp_lt, dInt, dLen), bigFracDig, bigFracZ);
+        ctx.builder.switchToBlock(bigFracDig);
+        emitStrRef(ctx, hf.sink, mkStr(ctx, ctx.builder.indexGep(mpU8, dPtr, dInt), i64Op(ctx, .sub, dLen, dInt)));
+        fTzA : [1]u32 = .[ tzRef ];
+        emitHelperCall(ctx, hf.sink, zFid, fTzA[0..1]);
+        jmp(ctx, doneBlk);
+        ctx.builder.switchToBlock(bigFracZ);
+        pA2 : [1]u32 = .[ precRef ];
+        emitHelperCall(ctx, hf.sink, zFid, pA2[0..1]);
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(doneBlk);
+        ctx.builder.retVoid();
+        return endHelper(ctx, hf);
+    }
+
+    private ensureFormatIntSpec :: (ctx: *sema_ctx.SemaCtx, isBuf: bool) -> ?u32 {
+        name := if isBuf then "__sx_buf_fmt_int_spec" else "__sx_print_fmt_int_spec";
+        if existing := ctx.irMod.funcByName.get(name) { return existing; }
+        scFid := ensureWriteScaled(ctx, isBuf) ?? return null;
+        tt := *ctx.irMod.types;
+        extra : [5]sir.ParamRec = .[
+            sir.ParamRec{ name = tt.internString("raw"), ty = ir_types.TYPE_U64 },
+            sir.ParamRec{ name = tt.internString("is_signed"), ty = ir_types.TYPE_BOOL },
+            sir.ParamRec{ name = tt.internString("prec"), ty = ir_types.TYPE_I64 },
+            sir.ParamRec{ name = tt.internString("grouped"), ty = ir_types.TYPE_BOOL },
+            sir.ParamRec{ name = tt.internString("scale100"), ty = ir_types.TYPE_BOOL },
+        ];
+        hf := beginHelper(ctx, name, isBuf, false, extra[0..5]) ?? return null;
+        entryBlk := blk(ctx, "entry");
+        negBlk := blk(ctx, "neg");
+        chkZeroBlk := blk(ctx, "chk_z");
+        zeroBlk := blk(ctx, "zero");
+        loopBlk := blk(ctx, "loop");
+        bodyBlk := blk(ctx, "body");
+        emitBlk := blk(ctx, "emit");
+        tzScBlk := blk(ctx, "tz_sc");
+        tzPlBlk := blk(ctx, "tz_pl");
+        callBlk := blk(ctx, "call");
+        pctChk := blk(ctx, "pct_chk");
+        pctBlk := blk(ctx, "pct");
+        doneBlk := blk(ctx, "done");
+
+        digCap : i64 = 20;
+        arrTy := tt.arrayOf(ir_types.TYPE_U8, digCap as u32, null);
+        pU8 := tt.pointerTo(ir_types.TYPE_U8);
+        mpU8 := tt.manyPointerTo(ir_types.TYPE_U8, null);
+        rawRef := hf.argBase;
+        signedRef := hf.argBase + 1;
+        precRef := hf.argBase + 2;
+        grpRef := hf.argBase + 3;
+        scRef := hf.argBase + 4;
+
+        ctx.builder.switchToBlock(entryBlk);
+        bufPtr := ctx.builder.alloca(arrTy);
+        vSlot := ctx.builder.alloca(ir_types.TYPE_U64);
+        iSlot := ctx.builder.alloca(ir_types.TYPE_I64);
+        tzSlot := ctx.builder.alloca(ir_types.TYPE_I64);
+        isNeg := cmpOp(ctx, .bool_and, signedRef, cmpOp(ctx, .cmp_lt, ctx.builder.conv(.bitcast, rawRef, ir_types.TYPE_U64, ir_types.TYPE_I64), ci64(ctx, 0)));
+        ctx.builder.store(vSlot, rawRef, ir_types.TYPE_U64);
+        storeI64(ctx, iSlot, ci64(ctx, digCap));
+        branch(ctx, isNeg, negBlk, chkZeroBlk);
+
+        ctx.builder.switchToBlock(negBlk);
+        ctx.builder.store(vSlot, u64Op(ctx, .sub, cu64(ctx, 0), rawRef), ir_types.TYPE_U64);
+        jmp(ctx, chkZeroBlk);
+
+        ctx.builder.switchToBlock(chkZeroBlk);
+        branch(ctx, cmpOp(ctx, .cmp_eq, ctx.builder.load(ir_types.TYPE_U64, vSlot), cu64(ctx, 0)), zeroBlk, loopBlk);
+
+        ctx.builder.switchToBlock(zeroBlk);
+        zArgs : [5]u32 = .[ ctx.builder.constBool(false), ctx.builder.constString(ir_types.TYPE_STRING, ""), ci64(ctx, 0), precRef, grpRef ];
+        emitHelperCall(ctx, hf.sink, scFid, zArgs[0..5]);
+        jmp(ctx, pctChk);
+
+        ctx.builder.switchToBlock(loopBlk);
+        curV := ctx.builder.load(ir_types.TYPE_U64, vSlot);
+        branch(ctx, cmpOp(ctx, .cmp_ne, curV, cu64(ctx, 0)), bodyBlk, emitBlk);
+
+        ctx.builder.switchToBlock(bodyBlk);
+        nextI := i64Op(ctx, .sub, loadI64(ctx, iSlot), ci64(ctx, 1));
+        storeI64(ctx, iSlot, nextI);
+        u10 := cu64(ctx, 10);
+        rem := u64Op(ctx, .mod, curV, u10);
+        ctx.builder.store(vSlot, u64Op(ctx, .div, curV, u10), ir_types.TYPE_U64);
+        dig := ctx.builder.conv(.narrow, u64Op(ctx, .add, rem, cu64(ctx, 48)), ir_types.TYPE_U64, ir_types.TYPE_U8);
+        ctx.builder.store(ctx.builder.indexGep(pU8, bufPtr, nextI), dig, ir_types.TYPE_U8);
+        jmp(ctx, loopBlk);
+
+        ctx.builder.switchToBlock(emitBlk);
+        branch(ctx, scRef, tzScBlk, tzPlBlk);
+        ctx.builder.switchToBlock(tzScBlk); storeI64(ctx, tzSlot, i64Op(ctx, .add, precRef, ci64(ctx, 2))); jmp(ctx, callBlk);
+        ctx.builder.switchToBlock(tzPlBlk); storeI64(ctx, tzSlot, precRef); jmp(ctx, callBlk);
+
+        ctx.builder.switchToBlock(callBlk);
+        stI := loadI64(ctx, iSlot);
+        dMp := ctx.builder.conv(.bitcast, ctx.builder.indexGep(pU8, bufPtr, stI), pU8, mpU8);
+        scArgs : [5]u32 = .[ isNeg, mkStr(ctx, dMp, i64Op(ctx, .sub, ci64(ctx, digCap), stI)), loadI64(ctx, tzSlot), precRef, grpRef ];
+        emitHelperCall(ctx, hf.sink, scFid, scArgs[0..5]);
+        jmp(ctx, pctChk);
+
+        ctx.builder.switchToBlock(pctChk);
+        branch(ctx, scRef, pctBlk, doneBlk);
+        ctx.builder.switchToBlock(pctBlk);
+        emitLit(ctx, hf.sink, "%");
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(doneBlk);
+        ctx.builder.retVoid();
+        return endHelper(ctx, hf);
+    }
+
+    private ensureFormatFloatSpec :: (ctx: *sema_ctx.SemaCtx, isBuf: bool) -> ?u32 {
+        name := if isBuf then "__sx_buf_fmt_float_spec" else "__sx_print_fmt_float_spec";
+        if existing := ctx.irMod.funcByName.get(name) { return existing; }
+        ensureDecimalText(ctx);
+        if ctx.hasErr() { return null; }
+        fxInfo := resolveDecimalFixed(ctx) ?? {
+            ctx.setErr("format: float specifiers require std decimal formatter");
+            return null;
+        };
+        scFid := ensureWriteScaled(ctx, isBuf) ?? return null;
+        gFid := ensureWriteGroupedDigits(ctx, isBuf) ?? return null;
+
+        decNeedsCtx := ctx.funcs.items[fxInfo.fixedFid as i64].hasImplicitCtx;
+        if dfid := ctx.decimalTextFid {
+            if ctx.funcs.items[dfid as i64].hasImplicitCtx { decNeedsCtx = true; }
+        }
+        tt := *ctx.irMod.types;
+        extra : [6]sir.ParamRec = .[
+            sir.ParamRec{ name = tt.internString("f"), ty = ir_types.TYPE_F64 },
+            sir.ParamRec{ name = tt.internString("single"), ty = ir_types.TYPE_BOOL },
+            sir.ParamRec{ name = tt.internString("has_prec"), ty = ir_types.TYPE_BOOL },
+            sir.ParamRec{ name = tt.internString("prec"), ty = ir_types.TYPE_I64 },
+            sir.ParamRec{ name = tt.internString("grouped"), ty = ir_types.TYPE_BOOL },
+            sir.ParamRec{ name = tt.internString("scale100"), ty = ir_types.TYPE_BOOL },
+        ];
+        hf := beginHelper(ctx, name, isBuf, decNeedsCtx, extra[0..6]) ?? return null;
+        entryBlk := blk(ctx, "entry");
+        grpOnlyBlk := blk(ctx, "grp_only");
+        gHasNeg := blk(ctx, "g_hneg");
+        gStartNeg := blk(ctx, "g_sneg");
+        gStartPos := blk(ctx, "g_spos");
+        gScan := blk(ctx, "g_scan");
+        gScanChk := blk(ctx, "g_schk");
+        gScanInc := blk(ctx, "g_sinc");
+        gDoneScan := blk(ctx, "g_dscan");
+        gShort := blk(ctx, "g_short");
+        gLong := blk(ctx, "g_long");
+        gEmitNeg := blk(ctx, "g_eneg");
+        gEmitBody := blk(ctx, "g_ebody");
+        gEmitTail := blk(ctx, "g_etail");
+        fxEntry := blk(ctx, "fx_entry");
+        fxScale := blk(ctx, "fx_scale");
+        fxChk := blk(ctx, "fx_chk");
+        fxNonFin := blk(ctx, "fx_nf");
+        fxNan := blk(ctx, "fx_nan");
+        fxInfChk := blk(ctx, "fx_ic");
+        fxNInf := blk(ctx, "fx_ninf");
+        fxPInf := blk(ctx, "fx_pinf");
+        fxFin := blk(ctx, "fx_fin");
+        fxZero := blk(ctx, "fx_zero");
+        fxExact := blk(ctx, "fx_ex");
+        pctChk := blk(ctx, "pct_chk");
+        pctBlk := blk(ctx, "pct");
+        doneBlk := blk(ctx, "done");
+
         pU8 := tt.pointerTo(ir_types.TYPE_U8);
         mpU8 := tt.manyPointerTo(ir_types.TYPE_U8, null);
         pI64 := tt.pointerTo(ir_types.TYPE_I64);
-        bytesPtr := ctx.builder.structGep(pBytes, slot, bIdx, ftTy);
-        zIdx := ctx.builder.constInt(ir_types.TYPE_I64, 0);
-        firstByte := ctx.builder.indexGep(pU8, bytesPtr, zIdx);
-        dataPtr := ctx.builder.conv(.bitcast, firstByte, pU8, mpU8);
-        lenPtr := ctx.builder.structGep(pI64, slot, lIdx, ftTy);
-        lenVal := ctx.builder.load(ir_types.TYPE_I64, lenPtr);
-        sFields : [2]u32 = .[ dataPtr, lenVal ];
-        sVal := ctx.builder.structInit(ir_types.TYPE_STRING, sFields[0..2]);
-        emitStrRef(ctx, sink, sVal);
-        return true;
+        fRef := hf.argBase;
+        singleRef := hf.argBase + 1;
+        hasPrecRef := hf.argBase + 2;
+        precRef := hf.argBase + 3;
+        grpRef := hf.argBase + 4;
+        scRef := hf.argBase + 5;
+
+        ctx.builder.switchToBlock(entryBlk);
+        branch(ctx, hasPrecRef, fxEntry, grpOnlyBlk);
+
+        // Grouped-only `{:,}`: shortest decimal via decimal.text + grouped integer run.
+        ctx.builder.switchToBlock(grpOnlyBlk);
+        dtStr := callDecimalText(ctx, fRef, singleRef) ?? {
+            _ = endHelper(ctx, hf);
+            ctx.setErr("format: float grouped specifier requires decimal.text");
+            return null;
+        };
+        sLen := ctx.builder.length(ir_types.TYPE_I64, dtStr);
+        sPtr := ctx.builder.dataPtr(mpU8, dtStr);
+        stSlot := ctx.builder.alloca(ir_types.TYPE_I64);
+        endSlot := ctx.builder.alloca(ir_types.TYPE_I64);
+        z0 := ci64(ctx, 0);
+        c1 := ci64(ctx, 1);
+        branch(ctx, cmpOp(ctx, .cmp_gt, sLen, z0), gHasNeg, gStartPos);
+        ctx.builder.switchToBlock(gHasNeg);
+        ch0 := ctx.builder.load(ir_types.TYPE_U8, ctx.builder.indexGep(pU8, sPtr, z0));
+        branch(ctx, cmpOp(ctx, .cmp_eq, ch0, cu8(ctx, 45)), gStartNeg, gStartPos);
+        ctx.builder.switchToBlock(gStartNeg); storeI64(ctx, stSlot, c1); storeI64(ctx, endSlot, c1); jmp(ctx, gScan);
+        ctx.builder.switchToBlock(gStartPos); storeI64(ctx, stSlot, z0); storeI64(ctx, endSlot, z0); jmp(ctx, gScan);
+        ctx.builder.switchToBlock(gScan);
+        eCur := loadI64(ctx, endSlot);
+        branch(ctx, cmpOp(ctx, .cmp_lt, eCur, sLen), gScanChk, gDoneScan);
+        ctx.builder.switchToBlock(gScanChk);
+        eCh := ctx.builder.load(ir_types.TYPE_U8, ctx.builder.indexGep(pU8, sPtr, eCur));
+        branch(ctx, cmpOp(ctx, .bool_and, cmpOp(ctx, .cmp_ge, eCh, cu8(ctx, 48)), cmpOp(ctx, .cmp_le, eCh, cu8(ctx, 57))), gScanInc, gDoneScan);
+        ctx.builder.switchToBlock(gScanInc);
+        storeI64(ctx, endSlot, i64Op(ctx, .add, eCur, c1));
+        jmp(ctx, gScan);
+        ctx.builder.switchToBlock(gDoneScan);
+        stV := loadI64(ctx, stSlot);
+        enV := loadI64(ctx, endSlot);
+        intRun := i64Op(ctx, .sub, enV, stV);
+        branch(ctx, cmpOp(ctx, .cmp_le, intRun, ci64(ctx, 3)), gShort, gLong);
+        ctx.builder.switchToBlock(gShort); emitStrRef(ctx, hf.sink, dtStr); jmp(ctx, doneBlk);
+        ctx.builder.switchToBlock(gLong); branch(ctx, cmpOp(ctx, .cmp_gt, stV, z0), gEmitNeg, gEmitBody);
+        ctx.builder.switchToBlock(gEmitNeg); emitLit(ctx, hf.sink, "-"); jmp(ctx, gEmitBody);
+        ctx.builder.switchToBlock(gEmitBody);
+        gArgs : [2]u32 = .[ mkStr(ctx, ctx.builder.indexGep(mpU8, sPtr, stV), intRun), z0 ];
+        emitHelperCall(ctx, hf.sink, gFid, gArgs[0..2]);
+        branch(ctx, cmpOp(ctx, .cmp_lt, enV, sLen), gEmitTail, doneBlk);
+        ctx.builder.switchToBlock(gEmitTail);
+        emitStrRef(ctx, hf.sink, mkStr(ctx, ctx.builder.indexGep(mpU8, sPtr, enV), i64Op(ctx, .sub, sLen, enV)));
+        jmp(ctx, doneBlk);
+
+        // Fixed `{:f}` and percent `{:%}` via decimal.fixed.
+        ctx.builder.switchToBlock(fxEntry);
+        fSlot := ctx.builder.alloca(ir_types.TYPE_F64);
+        ctx.builder.store(fSlot, fRef, ir_types.TYPE_F64);
+        branch(ctx, scRef, fxScale, fxChk);
+        ctx.builder.switchToBlock(fxScale);
+        ctx.builder.store(fSlot, ctx.builder.binOp(.mul, ir_types.TYPE_F64, fRef, ctx.builder.constFloat64(100.0)), ir_types.TYPE_F64);
+        jmp(ctx, fxChk);
+
+        ctx.builder.switchToBlock(fxChk);
+        bits := ctx.builder.conv(.bitcast, ctx.builder.load(ir_types.TYPE_F64, fSlot), ir_types.TYPE_F64, ir_types.TYPE_U64);
+        isNeg := cmpOp(ctx, .cmp_ne, u64Op(ctx, .bit_and, bits, cu64(ctx, 0x8000000000000000)), cu64(ctx, 0));
+        expMask := cu64(ctx, 0x7FF0000000000000);
+        branch(ctx, cmpOp(ctx, .cmp_eq, u64Op(ctx, .bit_and, bits, expMask), expMask), fxNonFin, fxFin);
+
+        ctx.builder.switchToBlock(fxNonFin);
+        branch(ctx, cmpOp(ctx, .cmp_ne, u64Op(ctx, .bit_and, bits, cu64(ctx, 0x000FFFFFFFFFFFFF)), cu64(ctx, 0)), fxNan, fxInfChk);
+        ctx.builder.switchToBlock(fxNan); emitLit(ctx, hf.sink, "nan"); jmp(ctx, pctChk);
+        ctx.builder.switchToBlock(fxInfChk); branch(ctx, isNeg, fxNInf, fxPInf);
+        ctx.builder.switchToBlock(fxNInf); emitLit(ctx, hf.sink, "-inf"); jmp(ctx, pctChk);
+        ctx.builder.switchToBlock(fxPInf); emitLit(ctx, hf.sink, "inf"); jmp(ctx, pctChk);
+
+        ctx.builder.switchToBlock(fxFin);
+        absBits := u64Op(ctx, .bit_and, bits, cu64(ctx, 0x7FFFFFFFFFFFFFFF));
+        absF := ctx.builder.conv(.bitcast, absBits, ir_types.TYPE_U64, ir_types.TYPE_F64);
+        branch(ctx, cmpOp(ctx, .cmp_eq, absBits, cu64(ctx, 0)), fxZero, fxExact);
+
+        ctx.builder.switchToBlock(fxZero);
+        zScArgs : [5]u32 = .[ isNeg, ctx.builder.constString(ir_types.TYPE_STRING, ""), ci64(ctx, 0), precRef, grpRef ];
+        emitHelperCall(ctx, hf.sink, scFid, zScArgs[0..5]);
+        jmp(ctx, pctChk);
+
+        ctx.builder.switchToBlock(fxExact);
+        dSlot := ctx.builder.alloca(fxInfo.digitsTy);
+        fxArgs := List(u32).withCapacity(4);
+        defer fxArgs.deinit();
+        if ctx.funcs.items[fxInfo.fixedFid as i64].hasImplicitCtx {
+            if cp := ctx.fnState.ctxPtrRef { fxArgs.append(cp); }
+        }
+        fxArgs.append(dSlot);
+        fxArgs.append(absF);
+        fxArgs.append(precRef);
+        _ = ctx.builder.call(ir_types.TYPE_VOID, fxInfo.fixedFid, fxArgs.items);
+        bytesTy := tt.types.items[fxInfo.digitsTy as i64].fields.items[fxInfo.bytesIdx as i64].ty;
+        bPtr := ctx.builder.structGep(tt.pointerTo(bytesTy), dSlot, fxInfo.bytesIdx, fxInfo.digitsTy);
+        stVal := loadI64(ctx, ctx.builder.structGep(pI64, dSlot, fxInfo.startIdx, fxInfo.digitsTy));
+        tzVal := loadI64(ctx, ctx.builder.structGep(pI64, dSlot, fxInfo.trailIdx, fxInfo.digitsTy));
+        dStart := ctx.builder.conv(.bitcast, ctx.builder.indexGep(pU8, bPtr, stVal), pU8, mpU8);
+        exArgs : [5]u32 = .[ isNeg, mkStr(ctx, dStart, i64Op(ctx, .sub, ci64(ctx, fxInfo.bufCap), stVal)), tzVal, precRef, grpRef ];
+        emitHelperCall(ctx, hf.sink, scFid, exArgs[0..5]);
+        jmp(ctx, pctChk);
+
+        ctx.builder.switchToBlock(pctChk);
+        branch(ctx, scRef, pctBlk, doneBlk);
+        ctx.builder.switchToBlock(pctBlk);
+        emitLit(ctx, hf.sink, "%");
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(doneBlk);
+        ctx.builder.retVoid();
+        return endHelper(ctx, hf);
+    }
+
+    private ensureFormatAnySpec :: (ctx: *sema_ctx.SemaCtx, isBuf: bool) -> ?u32 {
+        name := if isBuf then "__sx_buf_fmt_any_spec" else "__sx_print_fmt_any_spec";
+        if existing := ctx.irMod.funcByName.get(name) { return existing; }
+        tiTy := resolveTypeInfo(ctx) ?? {
+            ctx.setErr("unsupported type in format/print: any");
+            return null;
+        };
+        intFid := ensureFormatIntSpec(ctx, isBuf) ?? return null;
+        fltFid := ensureFormatFloatSpec(ctx, isBuf) ?? return null;
+        vInt := reqVariant(ctx, tiTy, "int") ?? return null;
+        vFloat := reqVariant(ctx, tiTy, "float") ?? return null;
+
+        tt := *ctx.irMod.types;
+        extra : [5]sir.ParamRec = .[
+            sir.ParamRec{ name = tt.internString("val"), ty = ir_types.TYPE_ANY },
+            sir.ParamRec{ name = tt.internString("has_prec"), ty = ir_types.TYPE_BOOL },
+            sir.ParamRec{ name = tt.internString("prec"), ty = ir_types.TYPE_I64 },
+            sir.ParamRec{ name = tt.internString("grouped"), ty = ir_types.TYPE_BOOL },
+            sir.ParamRec{ name = tt.internString("scale100"), ty = ir_types.TYPE_BOOL },
+        ];
+        hf := beginHelper(ctx, name, isBuf, ctx.funcs.items[fltFid as i64].hasImplicitCtx, extra[0..5]) ?? return null;
+        noArgs : [0]u32 = .[];
+        entryBlk := blk(ctx, "entry");
+        intBlk := blk(ctx, "k_int");
+        fltBlk := blk(ctx, "k_flt");
+        f32Blk := blk(ctx, "k_f32");
+        f64Blk := blk(ctx, "k_f64");
+        badBlk := blk(ctx, "k_bad");
+        badNumBlk := blk(ctx, "k_bnum");
+        badGrpBlk := blk(ctx, "k_bgrp");
+        abortBlk := blk(ctx, "k_abt");
+        doneBlk := blk(ctx, "done");
+
+        avRef := hf.argBase;
+        hasPrecRef := hf.argBase + 1;
+        precRef := hf.argBase + 2;
+        grpRef := hf.argBase + 3;
+        scRef := hf.argBase + 4;
+
+        ctx.builder.switchToBlock(entryBlk);
+        tRef := ctx.builder.structGet(ir_types.TYPE_TYPE_VALUE, avRef, 1, ir_types.TYPE_ANY);
+        tiVal := callB1(ctx, tiTy, .type_info, tRef);
+        tiTag := ctx.builder.enumTag(tt.types.items[tiTy as i64].elemTy, tiVal);
+        cases : [2]sir.SwitchCase = .[
+            sir.SwitchCase{ value = vInt.tagValue, target = intBlk },
+            sir.SwitchCase{ value = vFloat.tagValue, target = fltBlk },
+        ];
+        ctx.builder.switchBr(tiTag, badBlk, noArgs[0..0], cases[0..2]);
+
+        ctx.builder.switchToBlock(intBlk);
+        rawBits := ctx.builder.conv(.bitcast, callB1(ctx, ir_types.TYPE_I64, .read_integer, avRef), ir_types.TYPE_I64, ir_types.TYPE_U64);
+        isSigned := cmpOp(ctx, .cmp_eq, callB1(ctx, ir_types.TYPE_BOOL, .is_unsigned, tRef), ctx.builder.constBool(false));
+        iArgs : [5]u32 = .[ rawBits, isSigned, precRef, grpRef, scRef ];
+        emitHelperCall(ctx, hf.sink, intFid, iArgs[0..5]);
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(fltBlk);
+        fiVal := ctx.builder.enumPayload(vFloat.payload, tiVal, vFloat.idx, tiTy);
+        fBits := ctx.builder.structGet(ir_types.TYPE_I64, fiVal, sema_types.findStructField(tt, vFloat.payload, "bits")?!, vFloat.payload);
+        branch(ctx, cmpOp(ctx, .cmp_eq, fBits, ci64(ctx, 32)), f32Blk, f64Blk);
+        ctx.builder.switchToBlock(f32Blk);
+        f32Args : [6]u32 = .[ ctx.builder.conv(.widen, ctx.builder.unOp(.unbox_any, ir_types.TYPE_F32, avRef), ir_types.TYPE_F32, ir_types.TYPE_F64), ctx.builder.constBool(true), hasPrecRef, precRef, grpRef, scRef ];
+        emitHelperCall(ctx, hf.sink, fltFid, f32Args[0..6]);
+        jmp(ctx, doneBlk);
+        ctx.builder.switchToBlock(f64Blk);
+        f64Args : [6]u32 = .[ ctx.builder.unOp(.unbox_any, ir_types.TYPE_F64, avRef), ctx.builder.constBool(false), hasPrecRef, precRef, grpRef, scRef ];
+        emitHelperCall(ctx, hf.sink, fltFid, f64Args[0..6]);
+        jmp(ctx, doneBlk);
+
+        ctx.builder.switchToBlock(badBlk);
+        msgSlot := ctx.builder.alloca(ir_types.TYPE_STRING);
+        branch(ctx, hasPrecRef, badNumBlk, badGrpBlk);
+        ctx.builder.switchToBlock(badNumBlk);
+        ctx.builder.store(msgSlot, ctx.builder.constString(ir_types.TYPE_STRING, "format: numeric specifier requires an integer or float\n"), ir_types.TYPE_STRING);
+        jmp(ctx, abortBlk);
+        ctx.builder.switchToBlock(badGrpBlk);
+        ctx.builder.store(msgSlot, ctx.builder.constString(ir_types.TYPE_STRING, "format: grouped specifier requires an integer or float\n"), ir_types.TYPE_STRING);
+        jmp(ctx, abortBlk);
+        ctx.builder.switchToBlock(abortBlk);
+        msg := ctx.builder.load(ir_types.TYPE_STRING, msgSlot);
+        mpU8 := tt.manyPointerTo(ir_types.TYPE_U8, null);
+        wArgs : [3]u32 = .[ ctx.builder.constInt(ir_types.TYPE_I32, 2), ctx.builder.conv(.bitcast, ctx.builder.dataPtr(mpU8, msg), mpU8, tt.pointerTo(ir_types.TYPE_VOID)), ctx.builder.length(ir_types.TYPE_I64, msg) ];
+        _ = ctx.builder.call(ir_types.TYPE_ISIZE, ctx.ensureWriteExtern(), wArgs[0..3]);
+        _ = ctx.builder.call(ir_types.TYPE_NORETURN, ctx.ensureAbortExtern(), noArgs[0..0]);
+        ctx.builder.emitUnreachable();
+
+        ctx.builder.switchToBlock(doneBlk);
+        ctx.builder.retVoid();
+        return endHelper(ctx, hf);
+    }
+
+    private parseFormatSpec :: (spec: string) -> SpecParseRes {
+        if spec.len == 0 { return .ok(ParsedSpec{ kind = .plain }); }
+        p : i64 = 0;
+        grouped := false;
+        if spec[p] == ',' {
+            grouped = true;
+            p += 1;
+        }
+        hasPrec := false;
+        prec : i64 = 6;
+        if p < spec.len and spec[p] == '.' {
+            p += 1;
+            if p >= spec.len or spec[p] < '0' or spec[p] > '9' {
+                return .err("format: invalid format specifier");
+            }
+            hasPrec = true;
+            prec = 0;
+            while p < spec.len and spec[p] >= '0' and spec[p] <= '9' {
+                next := prec * 10 + (spec[p] - '0') as i64;
+                if next > 1000000 { return .err("format: precision is too large"); }
+                prec = next;
+                p += 1;
+            }
+        }
+        kindCh : ?u8 = null;
+        if p < spec.len {
+            kindCh = spec[p];
+            p += 1;
+        }
+        if p != spec.len { return .err("format: invalid format specifier"); }
+        if kc := kindCh {
+            if kc == 'f' { return .ok(ParsedSpec{ kind = .fixed, prec = prec, grouped = grouped }); }
+            if kc == '%' { return .ok(ParsedSpec{ kind = .percent, prec = prec, grouped = grouped }); }
+            return .err("format: invalid format specifier");
+        }
+        if !grouped or hasPrec { return .err("format: invalid format specifier"); }
+        return .ok(ParsedSpec{ kind = .grouped, prec = 0, grouped = true });
+    }
+
+    private emitNumericSpec :: (ctx: *sema_ctx.SemaCtx, sink: Sink, spec: ParsedSpec, valRef: u32, valTy: u32) {
+        tt := *ctx.irMod.types;
+        k := tt.kindOf(valTy);
+        isBuf := sink.bufPtr != null;
+        hasPrec := spec.kind == .fixed or spec.kind == .percent;
+        scale100 := spec.kind == .percent;
+        precVal := if hasPrec then spec.prec else 0;
+
+        if tt.isSigned(valTy) or tt.isUnsigned(valTy) {
+            isSigned := tt.isSigned(valTy);
+            rawBits := if isSigned
+                then ctx.builder.conv(.bitcast, widenInt(ctx, valRef, valTy, ir_types.TYPE_I64), ir_types.TYPE_I64, ir_types.TYPE_U64)
+                else widenInt(ctx, valRef, valTy, ir_types.TYPE_U64);
+            fid := ensureFormatIntSpec(ctx, isBuf) ?? return;
+            args : [5]u32 = .[ rawBits, ctx.builder.constBool(isSigned), ci64(ctx, precVal), ctx.builder.constBool(spec.grouped), ctx.builder.constBool(scale100) ];
+            emitHelperCall(ctx, sink, fid, args[0..5]);
+            return;
+        }
+        if k == .f32 or k == .f64 {
+            fid := ensureFormatFloatSpec(ctx, isBuf) ?? return;
+            f64Val := if k == .f32 then ctx.builder.conv(.widen, valRef, ir_types.TYPE_F32, ir_types.TYPE_F64) else valRef;
+            fArgs : [6]u32 = .[ f64Val, ctx.builder.constBool(k == .f32), ctx.builder.constBool(hasPrec), ci64(ctx, precVal), ctx.builder.constBool(spec.grouped), ctx.builder.constBool(scale100) ];
+            emitHelperCall(ctx, sink, fid, fArgs[0..6]);
+            return;
+        }
+        if k == .any_ty {
+            fid := ensureFormatAnySpec(ctx, isBuf) ?? return;
+            aArgs : [5]u32 = .[ valRef, ctx.builder.constBool(hasPrec), ci64(ctx, precVal), ctx.builder.constBool(spec.grouped), ctx.builder.constBool(scale100) ];
+            emitHelperCall(ctx, sink, fid, aArgs[0..5]);
+            return;
+        }
+        if spec.kind == .grouped {
+            ctx.setErr("format: grouped specifier requires an integer or float");
+        } else if spec.kind == .fixed {
+            ctx.setErr("format: fixed specifier requires an integer or float");
+        } else {
+            ctx.setErr("format: percent specifier requires an integer or float");
+        }
     }
 
     emitVal :: (ctx: *sema_ctx.SemaCtx, sink: Sink, valRef: u32, valTy: u32) {
         tt := *ctx.irMod.types;
         k := tt.kindOf(valTy);
-        noTys : [0]u32 = .[];
         noArgs : [0]u32 = .[];
 
-        if k == .void {
-            emitLit(ctx, sink, "null");
-            return;
-        }
+        if k == .void { emitLit(ctx, sink, "null"); return; }
         if k == .bool {
-            tBlk := ctx.builder.appendBlock(ctx.nextBlockName("fmt_bt"), noTys[0..0]);
-            fBlk := ctx.builder.appendBlock(ctx.nextBlockName("fmt_bf"), noTys[0..0]);
-            mBlk := ctx.builder.appendBlock(ctx.nextBlockName("fmt_bm"), noTys[0..0]);
-            ctx.builder.condBr(valRef, tBlk, noArgs[0..0], fBlk, noArgs[0..0]);
-            ctx.builder.switchToBlock(tBlk);
-            emitLit(ctx, sink, "true");
-            ctx.builder.br(mBlk, noArgs[0..0]);
-            ctx.builder.switchToBlock(fBlk);
-            emitLit(ctx, sink, "false");
-            ctx.builder.br(mBlk, noArgs[0..0]);
+            tBlk := fblk(ctx, "fmt_bt");
+            fBlk := fblk(ctx, "fmt_bf");
+            mBlk := fblk(ctx, "fmt_bm");
+            branch(ctx, valRef, tBlk, fBlk);
+            ctx.builder.switchToBlock(tBlk); emitLit(ctx, sink, "true"); jmp(ctx, mBlk);
+            ctx.builder.switchToBlock(fBlk); emitLit(ctx, sink, "false"); jmp(ctx, mBlk);
             ctx.builder.switchToBlock(mBlk);
             return;
         }
-        if tt.isSigned(valTy) {
-            v64 := valRef;
-            if valTy != ir_types.TYPE_I64 {
-                if tt.intBitWidth(valTy) < 64 {
-                    v64 = ctx.builder.conv(.widen, valRef, valTy, ir_types.TYPE_I64);
-                } else {
-                    v64 = ctx.builder.conv(.bitcast, valRef, valTy, ir_types.TYPE_I64);
-                }
-            }
-            if bp := sink.bufPtr {
-                fid := ensureBufAppendI64(ctx) ?? return;
-                emitBufCall(ctx, fid, bp, v64);
-            } else {
-                fid := ensurePrintI64(ctx);
-                args : [1]u32 = .[ v64 ];
-                _ = ctx.builder.call(ir_types.TYPE_VOID, fid, args[0..1]);
-            }
-            return;
-        }
-        if tt.isUnsigned(valTy) {
-            v64 := valRef;
-            if valTy != ir_types.TYPE_U64 {
-                if tt.intBitWidth(valTy) < 64 {
-                    v64 = ctx.builder.conv(.widen, valRef, valTy, ir_types.TYPE_U64);
-                } else {
-                    v64 = ctx.builder.conv(.bitcast, valRef, valTy, ir_types.TYPE_U64);
-                }
-            }
-            if bp := sink.bufPtr {
-                fid := ensureBufAppendU64(ctx) ?? return;
-                emitBufCall(ctx, fid, bp, v64);
-            } else {
-                fid := ensurePrintU64(ctx);
-                args : [1]u32 = .[ v64 ];
-                _ = ctx.builder.call(ir_types.TYPE_VOID, fid, args[0..1]);
-            }
-            return;
-        }
-        if k == .f32 {
-            f64Val := ctx.builder.conv(.widen, valRef, ir_types.TYPE_F32, ir_types.TYPE_F64);
-            if !emitDecimalFloat(ctx, sink, f64Val, true) {
-                fid := ensurePrintF32(ctx);
-                args : [1]u32 = .[ f64Val ];
-                _ = ctx.builder.call(ir_types.TYPE_VOID, fid, args[0..1]);
-            }
-            return;
-        }
-        if k == .f64 {
-            if !emitDecimalFloat(ctx, sink, valRef, false) {
-                fid := ensurePrintF64(ctx);
-                args : [1]u32 = .[ valRef ];
-                _ = ctx.builder.call(ir_types.TYPE_VOID, fid, args[0..1]);
-            }
-            return;
-        }
+        if tt.isSigned(valTy) { emitSinkI64(ctx, sink, widenInt(ctx, valRef, valTy, ir_types.TYPE_I64)); return; }
+        if tt.isUnsigned(valTy) { emitSinkU64(ctx, sink, widenInt(ctx, valRef, valTy, ir_types.TYPE_U64)); return; }
+        if k == .f32 { emitSinkFloat(ctx, sink, ctx.builder.conv(.widen, valRef, ir_types.TYPE_F32, ir_types.TYPE_F64), true); return; }
+        if k == .f64 { emitSinkFloat(ctx, sink, valRef, false); return; }
         if k == .slice {
             elTy := tt.types.items[valTy as i64].elemTy;
             if elTy == ir_types.TYPE_U8 {
@@ -1191,43 +2328,30 @@ sema_fmt :: scope {
                     emitStrRef(ctx, sink, valRef);
                 } else {
                     mpU8 := tt.manyPointerTo(ir_types.TYPE_U8, null);
-                    p := ctx.builder.dataPtr(mpU8, valRef);
-                    l := ctx.builder.length(ir_types.TYPE_I64, valRef);
-                    fs : [2]u32 = .[ p, l ];
-                    sVal := ctx.builder.structInit(ir_types.TYPE_STRING, fs[0..2]);
-                    emitStrRef(ctx, sink, sVal);
+                    emitStrRef(ctx, sink, mkStr(ctx, ctx.builder.dataPtr(mpU8, valRef), ctx.builder.length(ir_types.TYPE_I64, valRef)));
                 }
                 return;
             }
             emitLit(ctx, sink, "[");
             lenVal := ctx.builder.length(ir_types.TYPE_I64, valRef);
             idxSlot := ctx.builder.alloca(ir_types.TYPE_I64);
-            z0 := ctx.builder.constInt(ir_types.TYPE_I64, 0);
-            ctx.builder.store(idxSlot, z0, ir_types.TYPE_I64);
-            lBlk := ctx.builder.appendBlock(ctx.nextBlockName("fmt_sl"), noTys[0..0]);
-            bBlk := ctx.builder.appendBlock(ctx.nextBlockName("fmt_sb"), noTys[0..0]);
-            sepBlk := ctx.builder.appendBlock(ctx.nextBlockName("fmt_ssep"), noTys[0..0]);
-            elBlk := ctx.builder.appendBlock(ctx.nextBlockName("fmt_sel"), noTys[0..0]);
-            dBlk := ctx.builder.appendBlock(ctx.nextBlockName("fmt_sd"), noTys[0..0]);
-            ctx.builder.br(lBlk, noArgs[0..0]);
+            storeI64(ctx, idxSlot, ci64(ctx, 0));
+            lBlk := fblk(ctx, "fmt_sl");
+            bBlk := fblk(ctx, "fmt_sb");
+            sepBlk := fblk(ctx, "fmt_ssep");
+            elBlk := fblk(ctx, "fmt_sel");
+            dBlk := fblk(ctx, "fmt_sd");
+            jmp(ctx, lBlk);
             ctx.builder.switchToBlock(lBlk);
-            ci := ctx.builder.load(ir_types.TYPE_I64, idxSlot);
-            cc := ctx.builder.binOp(.cmp_lt, ir_types.TYPE_BOOL, ci, lenVal);
-            ctx.builder.condBr(cc, bBlk, noArgs[0..0], dBlk, noArgs[0..0]);
+            ci := loadI64(ctx, idxSlot);
+            branch(ctx, cmpOp(ctx, .cmp_lt, ci, lenVal), bBlk, dBlk);
             ctx.builder.switchToBlock(bBlk);
-            z0b := ctx.builder.constInt(ir_types.TYPE_I64, 0);
-            gt0 := ctx.builder.binOp(.cmp_gt, ir_types.TYPE_BOOL, ci, z0b);
-            ctx.builder.condBr(gt0, sepBlk, noArgs[0..0], elBlk, noArgs[0..0]);
-            ctx.builder.switchToBlock(sepBlk);
-            emitLit(ctx, sink, ", ");
-            ctx.builder.br(elBlk, noArgs[0..0]);
+            branch(ctx, cmpOp(ctx, .cmp_gt, ci, ci64(ctx, 0)), sepBlk, elBlk);
+            ctx.builder.switchToBlock(sepBlk); emitLit(ctx, sink, ", "); jmp(ctx, elBlk);
             ctx.builder.switchToBlock(elBlk);
-            ev := ctx.builder.indexGet(elTy, valRef, ci);
-            emitVal(ctx, sink, ev, elTy);
-            c1 := ctx.builder.constInt(ir_types.TYPE_I64, 1);
-            ni := ctx.builder.binOp(.add, ir_types.TYPE_I64, ci, c1);
-            ctx.builder.store(idxSlot, ni, ir_types.TYPE_I64);
-            ctx.builder.br(lBlk, noArgs[0..0]);
+            emitVal(ctx, sink, ctx.builder.indexGet(elTy, valRef, ci), elTy);
+            storeI64(ctx, idxSlot, i64Op(ctx, .add, ci, ci64(ctx, 1)));
+            jmp(ctx, lBlk);
             ctx.builder.switchToBlock(dBlk);
             emitLit(ctx, sink, "]");
             return;
@@ -1236,8 +2360,7 @@ sema_fmt :: scope {
             tr : *sir.TypeRec = *tt.types.items[valTy as i64];
             elTy := tr.elemTy;
             if elTy == ir_types.TYPE_U8 and tr.sentinel != null {
-                sl := ctx.builder.arrayToSlice(ir_types.TYPE_STRING, valRef);
-                emitStrRef(ctx, sink, sl);
+                emitStrRef(ctx, sink, ctx.builder.arrayToSlice(ir_types.TYPE_STRING, valRef));
                 return;
             }
             emitLit(ctx, sink, "[");
@@ -1245,9 +2368,7 @@ sema_fmt :: scope {
             i : i64 = 0;
             while i < cnt {
                 if i > 0 { emitLit(ctx, sink, ", "); }
-                idxRef := ctx.builder.constInt(ir_types.TYPE_I64, i);
-                ev := ctx.builder.indexGet(elTy, valRef, idxRef);
-                emitVal(ctx, sink, ev, elTy);
+                emitVal(ctx, sink, ctx.builder.indexGet(elTy, valRef, ci64(ctx, i)), elTy);
                 i += 1;
             }
             emitLit(ctx, sink, "]");
@@ -1261,8 +2382,7 @@ sema_fmt :: scope {
             i : i64 = 0;
             while i < cnt {
                 if i > 0 { emitLit(ctx, sink, ", "); }
-                ev := ctx.builder.structGet(elTy, valRef, i as u32, valTy);
-                emitVal(ctx, sink, ev, elTy);
+                emitVal(ctx, sink, ctx.builder.binOp(.vec_extract, elTy, valRef, ci64(ctx, i)), elTy);
                 i += 1;
             }
             emitLit(ctx, sink, "]");
@@ -1270,39 +2390,27 @@ sema_fmt :: scope {
         }
         if k == .optional {
             childTy := tt.types.items[valTy as i64].elemTy;
-            has := ctx.builder.optionalHasValue(valRef);
-            sBlk := ctx.builder.appendBlock(ctx.nextBlockName("fmt_os"), noTys[0..0]);
-            nBlk := ctx.builder.appendBlock(ctx.nextBlockName("fmt_on"), noTys[0..0]);
-            mBlk := ctx.builder.appendBlock(ctx.nextBlockName("fmt_om"), noTys[0..0]);
-            ctx.builder.condBr(has, sBlk, noArgs[0..0], nBlk, noArgs[0..0]);
-            ctx.builder.switchToBlock(sBlk);
-            inner := ctx.builder.optionalUnwrap(childTy, valRef);
-            emitVal(ctx, sink, inner, childTy);
-            ctx.builder.br(mBlk, noArgs[0..0]);
-            ctx.builder.switchToBlock(nBlk);
-            emitLit(ctx, sink, "null");
-            ctx.builder.br(mBlk, noArgs[0..0]);
+            sBlk := fblk(ctx, "fmt_os");
+            nBlk := fblk(ctx, "fmt_on");
+            mBlk := fblk(ctx, "fmt_om");
+            branch(ctx, ctx.builder.optionalHasValue(valRef), sBlk, nBlk);
+            ctx.builder.switchToBlock(sBlk); emitVal(ctx, sink, ctx.builder.optionalUnwrap(childTy, valRef), childTy); jmp(ctx, mBlk);
+            ctx.builder.switchToBlock(nBlk); emitLit(ctx, sink, "null"); jmp(ctx, mBlk);
             ctx.builder.switchToBlock(mBlk);
             return;
         }
         if k == .pointer or k == .many_pointer {
             addr := ctx.builder.conv(.bitcast, valRef, valTy, ir_types.TYPE_U64);
-            u0 := ctx.builder.constInt(ir_types.TYPE_U64, 0);
-            isNull := ctx.builder.binOp(.cmp_eq, ir_types.TYPE_BOOL, addr, u0);
-            nBlk := ctx.builder.appendBlock(ctx.nextBlockName("fmt_pn"), noTys[0..0]);
-            pBlk := ctx.builder.appendBlock(ctx.nextBlockName("fmt_pp"), noTys[0..0]);
-            mBlk := ctx.builder.appendBlock(ctx.nextBlockName("fmt_pm"), noTys[0..0]);
-            ctx.builder.condBr(isNull, nBlk, noArgs[0..0], pBlk, noArgs[0..0]);
-            ctx.builder.switchToBlock(nBlk);
-            emitLit(ctx, sink, "null");
-            ctx.builder.br(mBlk, noArgs[0..0]);
+            nBlk := fblk(ctx, "fmt_pn");
+            pBlk := fblk(ctx, "fmt_pp");
+            mBlk := fblk(ctx, "fmt_pm");
+            branch(ctx, cmpOp(ctx, .cmp_eq, addr, cu64(ctx, 0)), nBlk, pBlk);
+            ctx.builder.switchToBlock(nBlk); emitLit(ctx, sink, "null"); jmp(ctx, mBlk);
             ctx.builder.switchToBlock(pBlk);
             emitLit(ctx, sink, tt.formatTypeName(valTy));
             emitLit(ctx, sink, "@0x");
-            hexFid := ensurePrintHex(ctx);
-            hArgs : [1]u32 = .[ addr ];
-            _ = ctx.builder.call(ir_types.TYPE_VOID, hexFid, hArgs[0..1]);
-            ctx.builder.br(mBlk, noArgs[0..0]);
+            emitSinkHex(ctx, sink, addr);
+            jmp(ctx, mBlk);
             ctx.builder.switchToBlock(mBlk);
             return;
         }
@@ -1315,8 +2423,7 @@ sema_fmt :: scope {
                 f := tt.types.items[valTy as i64].fields.items[fi];
                 emitLit(ctx, sink, tt.getString(f.name));
                 emitLit(ctx, sink, ": ");
-                fv := ctx.builder.structGet(f.ty, valRef, fi as u32, valTy);
-                emitVal(ctx, sink, fv, f.ty);
+                emitVal(ctx, sink, ctx.builder.structGet(f.ty, valRef, fi as u32, valTy), f.ty);
                 fi += 1;
             }
             emitLit(ctx, sink, "}");
@@ -1326,18 +2433,47 @@ sema_fmt :: scope {
             tagTy := tt.types.items[valTy as i64].elemTy;
             nv := tt.types.items[valTy as i64].variants.len;
             tagRef := ctx.builder.enumTag(tagTy, valRef);
-            mBlk := ctx.builder.appendBlock(ctx.nextBlockName("fmt_em"), noTys[0..0]);
-            defBlk := ctx.builder.appendBlock(ctx.nextBlockName("fmt_ed"), noTys[0..0]);
+            if tt.types.items[valTy as i64].isFlags {
+                bits64 := if tt.isUnsigned(tagTy)
+                    then ctx.builder.conv(.bitcast, widenInt(ctx, tagRef, tagTy, ir_types.TYPE_U64), ir_types.TYPE_U64, ir_types.TYPE_I64)
+                    else widenInt(ctx, tagRef, tagTy, ir_types.TYPE_I64);
+                emptySlot := ctx.builder.alloca(ir_types.TYPE_BOOL);
+                ctx.builder.store(emptySlot, ctx.builder.constBool(true), ir_types.TYPE_BOOL);
+                vi : i64 = 0;
+                while vi < nv {
+                    v := tt.types.items[valTy as i64].variants.items[vi];
+                    hitBlk := fblk(ctx, "fmt_fh");
+                    sepBlk := fblk(ctx, "fmt_fs");
+                    emBlk := fblk(ctx, "fmt_fe");
+                    nxtBlk := fblk(ctx, "fmt_fn");
+                    branch(ctx, cmpOp(ctx, .cmp_ne, i64Op(ctx, .bit_and, bits64, ci64(ctx, v.tagValue)), ci64(ctx, 0)), hitBlk, nxtBlk);
+                    ctx.builder.switchToBlock(hitBlk);
+                    branch(ctx, ctx.builder.load(ir_types.TYPE_BOOL, emptySlot), emBlk, sepBlk);
+                    ctx.builder.switchToBlock(sepBlk); emitLit(ctx, sink, " | "); jmp(ctx, emBlk);
+                    ctx.builder.switchToBlock(emBlk);
+                    emitLit(ctx, sink, ".");
+                    emitLit(ctx, sink, tt.getString(v.name));
+                    ctx.builder.store(emptySlot, ctx.builder.constBool(false), ir_types.TYPE_BOOL);
+                    jmp(ctx, nxtBlk);
+                    ctx.builder.switchToBlock(nxtBlk);
+                    vi += 1;
+                }
+                zBlk := fblk(ctx, "fmt_fz");
+                dBlk := fblk(ctx, "fmt_fd");
+                branch(ctx, ctx.builder.load(ir_types.TYPE_BOOL, emptySlot), zBlk, dBlk);
+                ctx.builder.switchToBlock(zBlk); emitLit(ctx, sink, "0"); jmp(ctx, dBlk);
+                ctx.builder.switchToBlock(dBlk);
+                return;
+            }
+            mBlk := fblk(ctx, "fmt_em");
+            defBlk := fblk(ctx, "fmt_ed");
             cases := List(sir.SwitchCase).withCapacity(nv);
             varBlks := List(u32).withCapacity(nv);
             vi : i64 = 0;
             while vi < nv {
-                vb := ctx.builder.appendBlock(ctx.nextBlockName("fmt_ev"), noTys[0..0]);
+                vb := fblk(ctx, "fmt_ev");
                 varBlks.append(vb);
-                cases.append(sir.SwitchCase{
-                    value = tt.types.items[valTy as i64].variants.items[vi].tagValue,
-                    target = vb,
-                });
+                cases.append(sir.SwitchCase{ value = tt.types.items[valTy as i64].variants.items[vi].tagValue, target = vb });
                 vi += 1;
             }
             ctx.builder.switchBr(tagRef, defBlk, noArgs[0..0], cases.items);
@@ -1351,11 +2487,10 @@ sema_fmt :: scope {
                 emitLit(ctx, sink, tt.getString(v.name));
                 if v.payload != ir_types.TYPE_VOID {
                     emitLit(ctx, sink, "(");
-                    pv := ctx.builder.enumPayload(v.payload, valRef, vi as u32, valTy);
-                    emitVal(ctx, sink, pv, v.payload);
+                    emitVal(ctx, sink, ctx.builder.enumPayload(v.payload, valRef, vi as u32, valTy), v.payload);
                     emitLit(ctx, sink, ")");
                 }
-                ctx.builder.br(mBlk, noArgs[0..0]);
+                jmp(ctx, mBlk);
                 vi += 1;
             }
             varBlks.deinit();
@@ -1364,23 +2499,40 @@ sema_fmt :: scope {
             emitLit(ctx, sink, ".(");
             emitVal(ctx, sink, tagRef, tagTy);
             emitLit(ctx, sink, ")");
-            ctx.builder.br(mBlk, noArgs[0..0]);
-
+            jmp(ctx, mBlk);
             ctx.builder.switchToBlock(mBlk);
             return;
         }
         if k == .error_ty {
-            nmRef := ctx.builder.unOp(.error_name_get, ir_types.TYPE_STRING, valRef);
-            emitStrRef(ctx, sink, nmRef);
+            emitStrRef(ctx, sink, ctx.builder.unOp(.error_name_get, ir_types.TYPE_STRING, valRef));
+            if tt.sizeOf(valTy) > 4 {
+                epFid := ensureErrorPayloadHelper(ctx, sink.bufPtr != null) ?? return;
+                epArgs : [1]u32 = .[ ctx.builder.unOp(.error_payload_view, ir_types.TYPE_ANY, valRef) ];
+                emitHelperCall(ctx, sink, epFid, epArgs[0..1]);
+            }
             return;
         }
-        if k == .type_value {
-            tArgs : [1]u32 = .[ valRef ];
-            nmRef := ctx.builder.callBuiltin(ir_types.TYPE_STRING, .type_name, tArgs[0..1]);
-            emitStrRef(ctx, sink, nmRef);
-            return;
-        }
+        if k == .any_ty { emitSinkAny(ctx, sink, valRef); return; }
+        if k == .type_value { emitStrRef(ctx, sink, callB1(ctx, ir_types.TYPE_STRING, .type_name, valRef)); return; }
+        if k == .union_ty or k == .function or k == .closure or k == .interface_ty { emitLit(ctx, sink, "<?>"); return; }
         ctx.setErr(concat("unsupported type in format/print: ", tt.formatTypeName(valTy)));
+    }
+
+    private emitTopArg :: (ctx: *sema_ctx.SemaCtx, sink: Sink, spec: ParsedSpec, argRef: u32, argTy: u32) {
+        if spec.kind != .plain {
+            emitNumericSpec(ctx, sink, spec, argRef, argTy);
+            return;
+        }
+        tt := *ctx.irMod.types;
+        if tt.kindOf(argTy) == .struct_ty and tt.types.items[argTy as i64].isInterface {
+            ctxIdx := sema_types.findStructField(tt, argTy, "ctx")?!;
+            tidIdx := sema_types.findStructField(tt, argTy, "typeId")?!;
+            ctxPtr := ctx.builder.structGet(tt.pointerTo(ir_types.TYPE_VOID), argRef, ctxIdx, argTy);
+            tidRef := ctx.builder.structGet(ir_types.TYPE_TYPE_VALUE, argRef, tidIdx, argTy);
+            emitSinkAny(ctx, sink, makeAny(ctx, tidRef, ctxPtr));
+            return;
+        }
+        emitVal(ctx, sink, argRef, argTy);
     }
 
     emitFormatCall :: (ctx: *sema_ctx.SemaCtx, isFormat: bool, fmtStr: string, argRefs: []u32, argTys: []u32) -> ?sema_ctx.ExprVal {
@@ -1405,34 +2557,60 @@ sema_fmt :: scope {
         argIdx : i64 = 0;
         while i < fmtStr.len {
             if fmtStr[i] == '{' {
-                if i + 1 >= fmtStr.len {
-                    ctx.setErr("format: unclosed format specifier");
-                    return null;
-                }
-                if fmtStr[i + 1] == '}' {
-                    if i > segStart {
-                        emitLit(ctx, sink, fmtStr[segStart..i]);
+                if i + 1 < fmtStr.len {
+                    if fmtStr[i + 1] == '}' {
+                        if i > segStart {
+                            emitLit(ctx, sink, fmtStr[segStart..i]);
+                            if ctx.hasErr() { return null; }
+                        }
+                        if argIdx >= argRefs.len {
+                            ctx.setErr("format string has more '{}' placeholders than arguments");
+                            return null;
+                        }
+                        emitTopArg(ctx, sink, ParsedSpec{ kind = .plain }, argRefs[argIdx], argTys[argIdx]);
                         if ctx.hasErr() { return null; }
+                        argIdx += 1;
+                        i += 2;
+                        segStart = i;
+                        continue;
+                    } else if fmtStr[i + 1] == '{' {
+                        emitLit(ctx, sink, fmtStr[segStart .. i + 1]);
+                        if ctx.hasErr() { return null; }
+                        i += 2;
+                        segStart = i;
+                        continue;
+                    } else if fmtStr[i + 1] == ':' {
+                        close := i + 2;
+                        while close < fmtStr.len and fmtStr[close] != '}' and fmtStr[close] != '{' {
+                            close += 1;
+                        }
+                        if close >= fmtStr.len or fmtStr[close] != '}' {
+                            ctx.setErr("format: unclosed format specifier");
+                            return null;
+                        }
+                        spec : ParsedSpec = .{};
+                        match parseFormatSpec(fmtStr[i + 2 .. close]) {
+                            case .ok: |ps| { spec = ps; }
+                            case .err: |msg| {
+                                ctx.setErr(msg);
+                                return null;
+                            }
+                        }
+                        if i > segStart {
+                            emitLit(ctx, sink, fmtStr[segStart..i]);
+                            if ctx.hasErr() { return null; }
+                        }
+                        if argIdx >= argRefs.len {
+                            ctx.setErr("format string has more '{}' placeholders than arguments");
+                            return null;
+                        }
+                        emitTopArg(ctx, sink, spec, argRefs[argIdx], argTys[argIdx]);
+                        if ctx.hasErr() { return null; }
+                        argIdx += 1;
+                        i = close + 1;
+                        segStart = i;
+                        continue;
                     }
-                    if argIdx >= argRefs.len {
-                        ctx.setErr("format string has more '{}' placeholders than arguments");
-                        return null;
-                    }
-                    emitVal(ctx, sink, argRefs[argIdx], argTys[argIdx]);
-                    if ctx.hasErr() { return null; }
-                    argIdx += 1;
-                    i += 2;
-                    segStart = i;
-                    continue;
-                } else if fmtStr[i + 1] == '{' {
-                    emitLit(ctx, sink, fmtStr[segStart .. i + 1]);
-                    if ctx.hasErr() { return null; }
-                    i += 2;
-                    segStart = i;
-                    continue;
-                } else {
-                    ctx.setErr("format: invalid or unsupported format specifier");
-                    return null;
                 }
             } else if fmtStr[i] == '}' {
                 if i + 1 < fmtStr.len and fmtStr[i + 1] == '}' {
@@ -1442,8 +2620,6 @@ sema_fmt :: scope {
                     segStart = i;
                     continue;
                 }
-                ctx.setErr("format: unmatched '}' in format string");
-                return null;
             }
             i += 1;
         }
