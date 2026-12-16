@@ -413,6 +413,37 @@ main :: () -> i32 {
 }
 EOF
 
+cat > "$NEG/unannotated_anon_return.sx" << 'EOF'
+@import "modules/std.sx";
+View :: interface { area :: (self: *Self) -> i64; }
+W :: struct { n: i64; }
+pick :: (k: i64) -> string { return "s"; }
+impl View for W { area :: (self: *W) { m := .{ a = pick(1) }; return m.a; } }
+main :: () -> i32 { w := W{ n = 4 }; x := w as View; print("{}\n", x.area()); 0 }
+EOF
+
+cat > "$NEG/dead_inline_if_void_return.sx" << 'EOF'
+@import "modules/std.sx";
+View :: interface { area :: (self: *Self) -> i64; }
+W :: struct { n: i64; }
+pick :: (k: i64) -> string { return "s"; }
+impl View for W { area :: (self: *W) { inline if false { m := .{ a = pick(1) }; return m.a; } } }
+main :: () -> i32 { w := W{ n = 4 }; x := w as View; print("{}\n", x.area()); 0 }
+EOF
+
+cat > "$NEG/box_take_param_mismatch.sx" << 'EOF'
+@import "modules/std.sx";
+Take :: interface { take :: (self: *Self, x: string) -> i64; }
+Box :: struct($T: Type) { v: T; }
+impl Take for Box($T) { take :: (self: *Box(T), x: T) -> i64 { 1 } }
+main :: () -> i32 {
+    b := Box(i64){ v = 1 };
+    t : Take = *b;
+    print("{}\n", t.take("a"));
+    0
+}
+EOF
+
 check_reject "reserved_name"       "examples/types/0125-types-type-named-var-rejected.sx"            "reserved type name"
 check_reject "unknown_gen_field"   "examples/types/0171-types-undeclared-type-in-generic-struct-field.sx" "unknown field type"
 check_reject "enum_variant_assign" "examples/types/0185-types-payload-enum-member-assign-rejected.sx" "cannot assign directly to enum variant payload"
@@ -434,6 +465,11 @@ check_reject "empty_generic_impl"  "examples/protocols/erasure-of-incomplete-gen
 check_reject "callable_sig_mismatch" "examples/errors/callable-impl-call-signature-mismatch.sx" "'call' is '(string) -> i64', and the impl head is '(i64) -> i64'"
 check_reject "box_labeled_mismatch" "$NEG/box_labeled_mismatch.sx" "return type: required 'string', impl 'i64'"
 check_reject "plain_tail_void"     "$NEG/plain_tail_void.sx" "mismatched return type"
+check_reject "return_binder_anon_mismatch" "examples/protocols/erasure-refuses-return-binder-mismatch-from-anon-local.sx" ":10:10: error: 'W' does not implement interface 'View': method 'area' has a mismatched signature — return type: required 'i64', impl 'string'"
+check_reject "unannotated_anon_return" "$NEG/unannotated_anon_return.sx" ":5:63: error: cannot return a value from a void function"
+check_reject "dead_inline_if_void_return" "$NEG/dead_inline_if_void_return.sx" ":6:43: error: 'W' does not implement interface 'View': method 'area' has a mismatched signature — return type: required 'i64', impl 'void'"
+check_reject "box_take_param_mismatch" "$NEG/box_take_param_mismatch.sx" "parameter 'x': required 'string', impl 'i64'"
+check_reject "iface_bound_param_mismatch" "examples/protocols/interface-bound-refuses-parameter-type-mismatch.sx" "'Show' does not satisfy the bound 'NeedInt' on '\$T'"
 
 EXTRA_DIR="$WORK/extra"
 mkdir -p "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle"
