@@ -402,6 +402,8 @@ check_reject "ambig_member"        "examples/modules/2787-modules-scope-member-a
 check_reject "caller_i64_no_import" "$NEG/caller_i64_no_import.sx"                                   "type mismatch"
 check_reject "c_int_shadow_ambig"  "$NEG/c_int_shadow/main.sx"                                       "ambiguous"
 check_reject "dir_file_ambiguous"  "examples/diagnostics/1158-diagnostics-import-dir-file-ambiguous.sx" "ambiguous import"
+check_reject "multi_return_name_invalid" "examples/types/0214-types-multi-return-name-invalid.sx" "does not name any return slot"
+check_reject "unterm_array_init_many_ptr" "examples/types/unterminated-array-initializer-to-many-pointer-rejected.sx" "type mismatch"
 
 EXTRA_DIR="$WORK/extra"
 mkdir -p "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle"
@@ -835,6 +837,10 @@ cases = [
     "examples/types/impl-default-receives-destination-slot-address.sx",
     "examples/types/an-impl-default-runs-on-each-slot-it-initializes.sx",
     "examples/types/a-self-block-runs-on-the-slot-its-literal-built.sx",
+    "examples/types/global-any-null-and-default-compare-as-null.sx",
+    "examples/types/anonymous-struct-coercion-is-positional.sx",
+    "examples/types/0210-types-multi-return-name-order.sx",
+    "examples/types/unterminated-array-decays-to-many-pointer-at-call.sx",
     "examples/protocols/2922-protocols-interface-call-passes-a-small-aggregate.sx",
     "examples/protocols/2128-protocols-void-param-pointer-sources.sx",
     "examples/protocols/0824-protocols-same-name-method-wrapped-own-wins.sx",
@@ -846,6 +852,7 @@ cases = [
     "examples/closures/0306-closures-closure-env-routes-through-context-allocator.sx",
     "examples/closures/0325-closures-pipe-literal.sx",
     "examples/optionals/2259-optionals-terminated-slice-field-layout.sx",
+    "examples/optionals/optional-to-optional-conversion-copies-payload.sx",
     "examples/packs/a-slice-variadic-converts-each-argument-to-its-element.sx",
     "examples/errors/1029-errors-failable-default-chain-propagate.sx",
     "examples/errors/1026-errors-failable-main.sx",

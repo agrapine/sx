@@ -556,9 +556,160 @@ sema_coerce :: scope {
 
     isIntegralFloat :: (fv: f64) -> bool {
         if fv != fv { return false; }
-        if fv < -9223372036854775808.0 or fv >= 9223372036854775808.0 { return false; }
+        if fv >= 0.0 {
+            if fv >= 18446744073709551616.0 { return false; }
+            uv := fv as u64;
+            return (uv as f64) == fv;
+        }
+        if fv < -9223372036854775808.0 { return false; }
         iv := fv as i64;
         return (iv as f64) == fv;
+    }
+
+    private ExactFloatInt :: struct {
+        bits: i64 = 0;
+        cv: sema_ctx.ComptimeVal = .none;
+    }
+
+    private floatToExactInt :: (tt: *ir_types.TypeTable, fv: f64, targetTy: u32) -> ?ExactFloatInt {
+        if !isIntegralFloat(fv) { return null; }
+        if fv >= 0.0 {
+            uv := fv as u64;
+            if !uintFitsTarget(tt, uv, targetTy) { return null; }
+            bits := @reinterpret(i64, uv);
+            cv : sema_ctx.ComptimeVal = if uv > (0x7FFFFFFFFFFFFFFF as u64) then .uint_v(uv) else .int_v(bits);
+            return ExactFloatInt{ bits = bits, cv = cv };
+        }
+        iv := fv as i64;
+        if !intFitsTarget(tt, iv, targetTy) { return null; }
+        return ExactFloatInt{ bits = iv, cv = .int_v(iv) };
+    }
+
+    private isByteElem :: (ty: u32) -> bool {
+        return ty == ir_types.TYPE_U8 or ty == ir_types.TYPE_I8;
+    }
+
+    private terminatorReaches :: (tt: *ir_types.TypeTable, srcElem: u32, srcSent: ?i64, dstElem: u32, dstSent: ?i64) -> bool {
+        term := srcSent ?? return false;
+        if !sema_types.sameType(tt, srcElem, dstElem) and !(isByteElem(srcElem) and isByteElem(dstElem)) {
+            return false;
+        }
+        want := dstSent ?? return true;
+        return want == term;
+    }
+
+    private enumBackingTy :: (tt: *ir_types.TypeTable, ty: u32) -> ?u32 {
+        if tt.kindOf(ty) == .enum_ty and !tt.types.items[ty as i64].hasPayload {
+            return tt.types.items[ty as i64].elemTy;
+        }
+        return null;
+    }
+
+    private isNullComptimeVal :: (v: sema_ctx.ExprVal) -> bool {
+        if v.addrRef != null { return false; }
+        match v.comptimeVal {
+            case .null_v: return true;
+            else: return false;
+        }
+    }
+
+    private isBareNullVal :: (tt: *ir_types.TypeTable, v: sema_ctx.ExprVal) -> bool {
+        if !isNullComptimeVal(v) { return false; }
+        return tt.kindOf(v.ty) == .pointer and tt.types.items[v.ty as i64].elemTy == ir_types.TYPE_VOID;
+    }
+
+    private emitNullAny :: (ctx: *sema_ctx.SemaCtx) -> u32 {
+        pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
+        nullPtr := ctx.builder.constNull(pVoid);
+        return ctx.builder.emitInst(sir.InstRec{ op = .box_any, ty = ir_types.TYPE_ANY, a = nullPtr, b = ir_types.TYPE_VOID });
+    }
+
+    nullAnySirConst :: () -> sir.ConstVal {
+        agg := sir.ConstVal{ tag = .aggregate };
+        agg.elems.append(sir.ConstVal{ tag = .null_val });
+        agg.elems.append(sir.ConstVal{ tag = .int, intVal = ir_types.TYPE_VOID as i64 });
+        return agg;
+    }
+
+    private sequenceElemTy :: (tt: *ir_types.TypeTable, ty: u32) -> ?u32 {
+        k := tt.kindOf(ty);
+        if k == .array or k == .slice {
+            return tt.types.items[ty as i64].elemTy;
+        }
+        return null;
+    }
+
+    private sequenceAsSlice :: (ctx: *sema_ctx.SemaCtx, v: sema_ctx.ExprVal, elemTy: u32) -> sema_ctx.ExprVal {
+        tt := *ctx.irMod.types;
+        if tt.kindOf(v.ty) != .array { return v; }
+        slTy := tt.sliceOf(elemTy, ir_types.TYPE_I64, null);
+        if addr := v.addrRef {
+            return sema_ctx.ExprVal{ ref = emitPtrArrayToSlice(ctx, slTy, addr, v.ty), ty = slTy };
+        }
+        return sema_ctx.ExprVal{ ref = ctx.builder.arrayToSlice(slTy, v.ref), ty = slTy };
+    }
+
+    private comptimeAsFloat :: (cv: sema_ctx.ComptimeVal) -> ?f64 {
+        match cv {
+            case .float_v: |fv| return fv;
+            case .f32_v: |fv| return fv as f64;
+            case .int_v: |iv| return iv as f64;
+            case .uint_v: |uv| return uv as f64;
+            else: return null;
+        }
+    }
+
+    private unequalAnswer :: (op: ast.BinOp, lhsLess: bool) -> bool {
+        match op {
+            case .eq: return false;
+            case .neq: return true;
+            case .lt: return lhsLess;
+            case .lte: return lhsLess;
+            case .gt: return !lhsLess;
+            case .gte: return !lhsLess;
+            else: return false;
+        }
+    }
+
+    private emitOppositeSignednessCmp :: (ctx: *sema_ctx.SemaCtx, op: ast.BinOp, lhsV: sema_ctx.ExprVal, rhsV: sema_ctx.ExprVal, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
+        tt := *ctx.irMod.types;
+        signedLeft := tt.isSigned(lhsV.ty);
+        signedV := if signedLeft then lhsV else rhsV;
+        unsignedV := if signedLeft then rhsV else lhsV;
+        asUnsigned := emitExplicitCast(ctx, signedV, unsignedV.ty, modId, nid) ?? return null;
+        uCmp := if signedLeft
+            then ctx.builder.binOp(mapCmpOp(op), ir_types.TYPE_BOOL, asUnsigned.ref, unsignedV.ref)
+            else ctx.builder.binOp(mapCmpOp(op), ir_types.TYPE_BOOL, unsignedV.ref, asUnsigned.ref);
+        zero := ctx.builder.constInt(signedV.ty, 0);
+        if unequalAnswer(op, signedLeft) {
+            neg := ctx.builder.binOp(.cmp_lt, ir_types.TYPE_BOOL, signedV.ref, zero);
+            return sema_ctx.ExprVal{ ref = ctx.builder.binOp(.bool_or, ir_types.TYPE_BOOL, neg, uCmp), ty = ir_types.TYPE_BOOL };
+        }
+        nonNeg := ctx.builder.binOp(.cmp_ge, ir_types.TYPE_BOOL, signedV.ref, zero);
+        return sema_ctx.ExprVal{ ref = ctx.builder.binOp(.bool_and, ir_types.TYPE_BOOL, nonNeg, uCmp), ty = ir_types.TYPE_BOOL };
+    }
+
+    private strLiteralTargetTy :: (tt: *ir_types.TypeTable, expectedTy: ?u32) -> u32 {
+        et := expectedTy ?? return ir_types.TYPE_STRING;
+        eff := if tt.kindOf(et) == .optional then tt.types.items[et as i64].elemTy else et;
+        ek := tt.kindOf(eff);
+        if ek == .many_pointer {
+            el := tt.types.items[eff as i64].elemTy;
+            if isByteElem(el) {
+                sentOk := true;
+                if sent := tt.meta.items[eff as i64].sentinel {
+                    sentOk = sent == 0;
+                }
+                if sentOk { return eff; }
+            }
+        } else if eff == ir_types.TYPE_STRING_Z {
+            return eff;
+        } else if ek == .slice and tt.types.items[eff as i64].elemTy == ir_types.TYPE_U8 and tt.types.items[eff as i64].auxTy == ir_types.TYPE_I64 {
+            if sent := tt.meta.items[eff as i64].sentinel {
+                if sent == 0 { return eff; }
+            }
+        }
+        return ir_types.TYPE_STRING;
     }
 
     UntypedKind :: enum u8 {
@@ -669,6 +820,9 @@ sema_coerce :: scope {
             return sema_ctx.ExprVal{ ref = 0, ty = ir_types.TYPE_VOID };
         }
         tt := *ctx.irMod.types;
+        if targetTy == ir_types.TYPE_ANY and isNullComptimeVal(val) and (val.ty == ir_types.TYPE_ANY or isBareNullVal(tt, val)) {
+            return sema_ctx.ExprVal{ ref = emitNullAny(ctx), ty = ir_types.TYPE_ANY };
+        }
         if sema_types.sameType(tt, val.ty, targetTy) {
             return sema_ctx.ExprVal{ ref = val.ref, ty = targetTy, addrRef = val.addrRef, comptimeVal = val.comptimeVal };
         }
@@ -779,6 +933,9 @@ sema_coerce :: scope {
         }
 
         if tk == .any_ty {
+            if val.ty == ir_types.TYPE_VOID {
+                return sema_ctx.ExprVal{ ref = emitNullAny(ctx), ty = ir_types.TYPE_ANY };
+            }
             if fk == .struct_ty and tt.types.items[val.ty as i64].isInterface {
                 return emitInterfaceToAny(ctx, val);
             }
@@ -984,16 +1141,16 @@ sema_coerce :: scope {
             }
         }
         if tt.isFloat(val.ty) and tt.isInt(targetTy) {
+            fvOpt : ?f64 = null;
             match val.comptimeVal {
-                case .float_v: |fv| {
-                    if isIntegralFloat(fv) {
-                        iv := fv as i64;
-                        if intFitsTarget(tt, iv, targetTy) {
-                            return sema_ctx.ExprVal{ ref = ctx.builder.constInt(targetTy, iv), ty = targetTy, comptimeVal = .int_v(iv) };
-                        }
-                    }
-                }
+                case .float_v: |fv| { fvOpt = fv; }
+                case .f32_v: |fv| { fvOpt = fv as f64; }
                 else: {}
+            }
+            if fv := fvOpt {
+                if ex := floatToExactInt(tt, fv, targetTy) {
+                    return sema_ctx.ExprVal{ ref = ctx.builder.constInt(targetTy, ex.bits), ty = targetTy, comptimeVal = ex.cv };
+                }
             }
         }
         if tt.isInt(val.ty) and tt.isFloat(targetTy) {
@@ -1012,11 +1169,8 @@ sema_coerce :: scope {
                 }
                 else: {}
             }
-            fw := tt.intBitWidth(val.ty);
-            if (targetTy == ir_types.TYPE_F64 and fw <= 32) or (targetTy == ir_types.TYPE_F32 and fw <= 16) {
-                r := ctx.builder.conv(.int_to_float, val.ref, val.ty, targetTy);
-                return sema_ctx.ExprVal{ ref = r, ty = targetTy };
-            }
+            r := ctx.builder.conv(.int_to_float, val.ref, val.ty, targetTy);
+            return sema_ctx.ExprVal{ ref = r, ty = targetTy };
         }
 
         if fk == .slice and tk == .array and tt.types.items[targetTy as i64].elemTy == ir_types.TYPE_U8 {
@@ -1044,6 +1198,49 @@ sema_coerce :: scope {
             }
         }
 
+        if fk == .array and tk == .array {
+            fTr := tt.types.items[val.ty as i64];
+            tTr := tt.types.items[targetTy as i64];
+            if tt.meta.items[val.ty as i64].sentinel != null and tt.meta.items[targetTy as i64].sentinel == null and
+                sema_types.sameType(tt, fTr.elemTy, tTr.elemTy) and fTr.count == tTr.count
+            {
+                if tTr.count == 0 {
+                    return sema_ctx.ExprVal{ ref = ctx.builder.constNull(targetTy), ty = targetTy };
+                }
+                srcSlot := val.addrRef ?? {
+                    s := ctx.builder.alloca(val.ty);
+                    ctx.builder.store(s, val.ref, val.ty);
+                    s
+                };
+                dstSlot := ctx.builder.alloca(targetTy);
+                pEl := tt.pointerTo(tTr.elemTy);
+                ei : i64 = 0;
+                while ei < (tTr.count as i64) {
+                    idxR := ctx.builder.constInt(ir_types.TYPE_I64, ei);
+                    ev := ctx.builder.load(tTr.elemTy, ctx.builder.indexGep(pEl, srcSlot, idxR));
+                    ctx.builder.store(ctx.builder.indexGep(pEl, dstSlot, idxR), ev, tTr.elemTy);
+                    ei += 1;
+                }
+                return sema_ctx.ExprVal{ ref = ctx.builder.load(targetTy, dstSlot), ty = targetTy, addrRef = dstSlot };
+            }
+        }
+
+        if fk == .array and tk == .many_pointer {
+            fEl := tt.types.items[val.ty as i64].elemTy;
+            tEl := tt.types.items[targetTy as i64].elemTy;
+            fSent := tt.meta.items[val.ty as i64].sentinel;
+            tSent := tt.meta.items[targetTy as i64].sentinel;
+            if terminatorReaches(tt, fEl, fSent, tEl, tSent) {
+                srcAddr := val.addrRef ?? {
+                    s := ctx.builder.alloca(val.ty);
+                    ctx.builder.store(s, val.ref, val.ty);
+                    s
+                };
+                r := ctx.builder.conv(.bitcast, srcAddr, tt.pointerTo(val.ty), targetTy);
+                return sema_ctx.ExprVal{ ref = r, ty = targetTy };
+            }
+        }
+
         if fk == .array and tk == .slice {
             if sema_types.canImplicitConvert(tt, val.ty, targetTy) {
                 if addr := val.addrRef {
@@ -1056,21 +1253,56 @@ sema_coerce :: scope {
         }
 
         if fk == .slice and tk == .slice {
+            if val.ty == ir_types.TYPE_STRING and tt.types.items[targetTy as i64].elemTy == ir_types.TYPE_U8 {
+                if tSent := tt.meta.items[targetTy as i64].sentinel {
+                    if tSent == 0 and tt.types.items[targetTy as i64].auxTy == ir_types.TYPE_I64 {
+                        match val.comptimeVal {
+                            case .str_v: |sv| {
+                                return sema_ctx.ExprVal{ ref = ctx.builder.constString(targetTy, sv), ty = targetTy, comptimeVal = val.comptimeVal };
+                            }
+                            else: {}
+                        }
+                    }
+                }
+            }
             if sema_types.canImplicitConvert(tt, val.ty, targetTy) {
                 el := tt.types.items[targetTy as i64].elemTy;
                 mp := tt.manyPointerTo(el, tt.meta.items[targetTy as i64].sentinel);
                 p := ctx.builder.dataPtr(mp, val.ref);
-                l := ctx.builder.length(ir_types.TYPE_I64, val.ref);
-                fs : [2]u32 = .[ p, l ];
+                srcLenTy := tt.types.items[val.ty as i64].auxTy;
+                dstLenTy := tt.types.items[targetTy as i64].auxTy;
+                rawLen := ctx.builder.length(srcLenTy, val.ref);
+                lenRef := rawLen;
+                if !sema_types.sameType(tt, srcLenTy, dstLenTy) {
+                    lc := emitExplicitCast(ctx, sema_ctx.ExprVal{ ref = rawLen, ty = srcLenTy }, dstLenTy, modId, nid) ?? return null;
+                    lenRef = lc.ref;
+                }
+                fs : [2]u32 = .[ p, lenRef ];
                 sl := ctx.builder.structInit(targetTy, fs[0..2]);
                 return sema_ctx.ExprVal{ ref = sl, ty = targetTy };
             }
         }
 
         if fk == .slice and tk == .many_pointer {
-            if sema_types.canImplicitConvert(tt, val.ty, targetTy) {
+            fEl := tt.types.items[val.ty as i64].elemTy;
+            tEl := tt.types.items[targetTy as i64].elemTy;
+            fSent := tt.meta.items[val.ty as i64].sentinel;
+            tSent := tt.meta.items[targetTy as i64].sentinel;
+            if sema_types.canImplicitConvert(tt, val.ty, targetTy) or terminatorReaches(tt, fEl, fSent, tEl, tSent) {
                 p := ctx.builder.dataPtr(targetTy, val.ref);
                 return sema_ctx.ExprVal{ ref = p, ty = targetTy };
+            }
+            if val.ty == ir_types.TYPE_STRING and isByteElem(tEl) {
+                sentOk := true;
+                if ts := tSent { sentOk = ts == 0; }
+                if sentOk {
+                    match val.comptimeVal {
+                        case .str_v: |sv| {
+                            return sema_ctx.ExprVal{ ref = ctx.builder.constString(targetTy, sv), ty = targetTy, comptimeVal = val.comptimeVal };
+                        }
+                        else: {}
+                    }
+                }
             }
         }
 
@@ -1081,13 +1313,17 @@ sema_coerce :: scope {
             }
         }
 
-        if tt.isInt(val.ty) and tk == .enum_ty and !tt.types.items[targetTy as i64].hasPayload {
-            if ei := ctx.enumInfoFor(targetTy) {
-                if ei.elseName != null {
-                    tagTy := tt.types.items[targetTy as i64].elemTy;
-                    c := coerceVal(ctx, val, tagTy, modId, nid) ?? return null;
-                    return sema_ctx.ExprVal{ ref = ctx.builder.conv(.bitcast, c.ref, tagTy, targetTy), ty = targetTy };
-                }
+        if tt.isInt(val.ty) {
+            if tagTy := enumBackingTy(tt, targetTy) {
+                c := coerceVal(ctx, val, tagTy, modId, nid) ?? return null;
+                return sema_ctx.ExprVal{ ref = ctx.builder.conv(.bitcast, c.ref, tagTy, targetTy), ty = targetTy };
+            }
+        }
+
+        if tt.isInt(targetTy) {
+            if tagTy := enumBackingTy(tt, val.ty) {
+                tv := ctx.builder.enumTag(tagTy, val.ref);
+                return coerceVal(ctx, sema_ctx.ExprVal{ ref = tv, ty = tagTy }, targetTy, modId, nid);
             }
         }
 
@@ -1095,37 +1331,19 @@ sema_coerce :: scope {
             fTr := tt.types.items[val.ty as i64];
             tTr := tt.types.items[targetTy as i64];
             if fTr.isAnon and tTr.isAnon and fTr.fields.len == tTr.fields.len {
-                namesOk := true;
-                ni : i64 = 0;
-                while ni < fTr.fields.len {
-                    fnm := tt.getString(fTr.fields.items[ni].name);
-                    tnm := tt.getString(tTr.fields.items[ni].name);
-                    isPosName := fnm.len > 0;
-                    ci : i64 = 0;
-                    while ci < fnm.len {
-                        if fnm[ci] < '0' or fnm[ci] > '9' { isPosName = false; break; }
-                        ci += 1;
-                    }
-                    if !isPosName and !slice.equal(fnm, tnm) {
-                        namesOk = false;
-                        break;
-                    }
-                    ni += 1;
+                nFields := tTr.fields.len;
+                fs := List(u32).withCapacity(nFields);
+                defer fs.deinit();
+                fi : i64 = 0;
+                while fi < nFields {
+                    sTy := fTr.fields.items[fi].ty;
+                    dTy := tTr.fields.items[fi].ty;
+                    sv := ctx.builder.structGet(sTy, val.ref, fi as u32, val.ty);
+                    cv := coerceVal(ctx, sema_ctx.ExprVal{ ref = sv, ty = sTy }, dTy, modId, nid) ?? return null;
+                    fs.append(cv.ref);
+                    fi += 1;
                 }
-                if namesOk {
-                    fs := List(u32).withCapacity(tTr.fields.len);
-                    defer fs.deinit();
-                    fi : i64 = 0;
-                    while fi < tTr.fields.len {
-                        sTy := fTr.fields.items[fi].ty;
-                        dTy := tTr.fields.items[fi].ty;
-                        sv := ctx.builder.structGet(sTy, val.ref, fi as u32, val.ty);
-                        cv := coerceVal(ctx, sema_ctx.ExprVal{ ref = sv, ty = sTy }, dTy, modId, nid) ?? return null;
-                        fs.append(cv.ref);
-                        fi += 1;
-                    }
-                    return sema_ctx.ExprVal{ ref = ctx.builder.structInit(targetTy, fs.items), ty = targetTy };
-                }
+                return sema_ctx.ExprVal{ ref = ctx.builder.structInit(targetTy, fs.items), ty = targetTy };
             }
         }
 
@@ -1740,7 +1958,7 @@ sema_coerce :: scope {
     hasNonZeroDefault :: (ctx: *sema_ctx.SemaCtx, ty: u32) -> bool {
         tt := *ctx.irMod.types;
         k := tt.kindOf(ty);
-        if k == .type_value { return true; }
+        if k == .type_value or k == .any_ty { return true; }
         if k == .optional {
             sh := tt.types.items[ty as i64].optShape;
             return sh == .slice or sh == .high_bit;
@@ -2024,6 +2242,10 @@ sema_coerce :: scope {
             ctx.builder.store(slot, ctx.builder.constType(ir_types.TYPE_VOID), ty);
             return true;
         }
+        if k == .any_ty {
+            ctx.builder.store(slot, emitNullAny(ctx), ty);
+            return true;
+        }
         if sema_iface.hasDefaultImpl(ctx, ty) {
             if hit := findDefaultImplMethod(ctx, ty) {
                 return emitDefaultImplIntoSlot(ctx, slot, ty, hit);
@@ -2113,6 +2335,9 @@ sema_coerce :: scope {
         k := tt.kindOf(ty);
         if k == .type_value {
             return ctx.builder.constType(ir_types.TYPE_VOID);
+        }
+        if k == .any_ty {
+            return emitNullAny(ctx);
         }
         if sema_iface.hasDefaultImpl(ctx, ty) {
             slot := ctx.builder.alloca(ty);
@@ -2286,7 +2511,13 @@ sema_coerce :: scope {
                 }
             } else if tt.kindOf(lhs.ty) == .vector {
                 elTy := tt.types.items[lhs.ty as i64].elemTy;
-                laneVal := if op == .shl or op == .shr then (emitExplicitCast(ctx, rhs, elTy, modId, nid) ?? return null) else (coerceVal(ctx, rhs, elTy, modId, nid) ?? return null);
+                laneSrc := rhs;
+                if op == .shl or op == .shr {
+                    if rb := enumBackingTy(tt, laneSrc.ty) {
+                        laneSrc = sema_ctx.ExprVal{ ref = ctx.builder.enumTag(rb, laneSrc.ref), ty = rb };
+                    }
+                }
+                laneVal := if op == .shl or op == .shr then (emitExplicitCast(ctx, laneSrc, elTy, modId, nid) ?? return null) else (coerceVal(ctx, laneSrc, elTy, modId, nid) ?? return null);
                 rRef = ctx.builder.unOp(.vec_splat, lhs.ty, laneVal.ref);
             } else {
                 elTy := tt.types.items[rhs.ty as i64].elemTy;
@@ -2323,20 +2554,19 @@ sema_coerce :: scope {
             return null;
         }
         if tt.kindOf(lhs.ty) == .any_ty or tt.kindOf(rhs.ty) == .any_ty {
+            if op == .eq or op == .neq {
+                lhsIsNull := isBareNullVal(tt, lhs);
+                rhsIsNull := isBareNullVal(tt, rhs);
+                if lhsIsNull or rhsIsNull {
+                    anyVal := if rhsIsNull then lhs else rhs;
+                    gotTy := ctx.builder.structGet(ir_types.TYPE_TYPE_VALUE, anyVal.ref, 1, ir_types.TYPE_ANY);
+                    voidTy := ctx.builder.constType(ir_types.TYPE_VOID);
+                    cmpOp := if op == .eq then sir.OpCode.cmp_eq else sir.OpCode.cmp_ne;
+                    return sema_ctx.ExprVal{ ref = ctx.builder.binOp(cmpOp, ir_types.TYPE_BOOL, gotTy, voidTy), ty = ir_types.TYPE_BOOL };
+                }
+            }
             ctx.setErrAt(modId, nid, "cannot apply binary operator to 'any' value");
             return null;
-        }
-
-        if (op == .eq or op == .neq) and tt.kindOf(lhs.ty) == .slice and tt.kindOf(rhs.ty) == .slice {
-            eqR := emitSliceEq(ctx, lhs, rhs, modId, nid) ?? return null;
-            res := if op == .eq then eqR else ctx.builder.unOp(.bool_not, ir_types.TYPE_BOOL, eqR);
-            return sema_ctx.ExprVal{ ref = res, ty = ir_types.TYPE_BOOL };
-        }
-
-        if (op == .eq or op == .neq) and (tt.kindOf(lhs.ty) == .struct_ty or tt.kindOf(lhs.ty) == .array) {
-            eqR := emitValueEq(ctx, lhs, rhs, modId, nid) ?? return null;
-            res := if op == .eq then eqR else ctx.builder.unOp(.bool_not, ir_types.TYPE_BOOL, eqR);
-            return sema_ctx.ExprVal{ ref = res, ty = ir_types.TYPE_BOOL };
         }
 
         if (op == .eq or op == .neq) and (tt.kindOf(lhs.ty) == .optional or tt.kindOf(rhs.ty) == .optional) {
@@ -2411,32 +2641,64 @@ sema_coerce :: scope {
             return null;
         }
 
-        if tt.kindOf(lhs.ty) == .enum_ty and tt.kindOf(rhs.ty) == .enum_ty {
-            if !sema_types.sameType(tt, lhs.ty, rhs.ty) {
-                ctx.setErrAt(modId, nid, concat("cannot compare values of distinct enum types: ", concat(tt.formatTypeName(lhs.ty), concat(" and ", tt.formatTypeName(rhs.ty)))));
+        if op == .eq or op == .neq {
+            lSeqEl := sequenceElemTy(tt, lhs.ty);
+            rSeqEl := sequenceElemTy(tt, rhs.ty);
+            if lEl := lSeqEl {
+                if rEl := rSeqEl {
+                    if !sema_types.sameType(tt, lEl, rEl) {
+                        ctx.setErrAt(modId, nid, concat("cannot compare values of distinct types: ", concat(tt.formatTypeName(lhs.ty), concat(" and ", tt.formatTypeName(rhs.ty)))));
+                        return null;
+                    }
+                    lSl := sequenceAsSlice(ctx, lhs, lEl);
+                    rSl := sequenceAsSlice(ctx, rhs, rEl);
+                    eqR := emitSliceEq(ctx, lSl, rSl, modId, nid) ?? return null;
+                    res := if op == .eq then eqR else ctx.builder.unOp(.bool_not, ir_types.TYPE_BOOL, eqR);
+                    return sema_ctx.ExprVal{ ref = res, ty = ir_types.TYPE_BOOL };
+                }
+                ctx.setErrAt(modId, nid, concat("cannot compare values of distinct types: ", concat(tt.formatTypeName(lhs.ty), concat(" and ", tt.formatTypeName(rhs.ty)))));
+                return null;
+            } else if rSeqEl != null {
+                ctx.setErrAt(modId, nid, concat("cannot compare values of distinct types: ", concat(tt.formatTypeName(lhs.ty), concat(" and ", tt.formatTypeName(rhs.ty)))));
                 return null;
             }
-            if tt.types.items[lhs.ty as i64].hasPayload {
-                if op != .eq and op != .neq {
-                    ctx.setErrAt(modId, nid, concat("unsupported binary operator on payload enum: ", tt.formatTypeName(lhs.ty)));
+        }
+
+        if (op == .eq or op == .neq) and tt.kindOf(lhs.ty) == .struct_ty {
+            eqR := emitValueEq(ctx, lhs, rhs, modId, nid) ?? return null;
+            res := if op == .eq then eqR else ctx.builder.unOp(.bool_not, ir_types.TYPE_BOOL, eqR);
+            return sema_ctx.ExprVal{ ref = res, ty = ir_types.TYPE_BOOL };
+        }
+
+        if tt.kindOf(lhs.ty) == .enum_ty and tt.kindOf(rhs.ty) == .enum_ty {
+            bothPlainShift := (op == .shl or op == .shr) and enumBackingTy(tt, lhs.ty) != null and enumBackingTy(tt, rhs.ty) != null;
+            if !bothPlainShift {
+                if !sema_types.sameType(tt, lhs.ty, rhs.ty) {
+                    ctx.setErrAt(modId, nid, concat("cannot compare values of distinct enum types: ", concat(tt.formatTypeName(lhs.ty), concat(" and ", tt.formatTypeName(rhs.ty)))));
                     return null;
                 }
-                tagOnly := isBareTagRef(ctx, lhs.ref) or isBareTagRef(ctx, rhs.ref);
-                eqRef := emitEnumEq(ctx, lhs, rhs, tagOnly, modId, nid) ?? return null;
-                res := if op == .eq then eqRef else ctx.builder.unOp(.bool_not, ir_types.TYPE_BOOL, eqRef);
-                return sema_ctx.ExprVal{ ref = res, ty = ir_types.TYPE_BOOL };
-            }
-            tagTy := tt.types.items[lhs.ty as i64].elemTy;
-            lt := ctx.builder.enumTag(tagTy, lhs.ref);
-            rt := ctx.builder.enumTag(tagTy, rhs.ref);
-            if op == .eq or op == .neq or op == .lt or op == .lte or op == .gt or op == .gte {
-                cmpOp := mapCmpOp(op);
-                return sema_ctx.ExprVal{ ref = ctx.builder.binOp(cmpOp, ir_types.TYPE_BOOL, lt, rt), ty = ir_types.TYPE_BOOL };
-            }
-            if op == .bit_or or op == .bit_and or op == .bit_xor {
-                bOp := if op == .bit_or then sir.OpCode.bit_or else if op == .bit_and then sir.OpCode.bit_and else sir.OpCode.bit_xor;
-                raw := ctx.builder.binOp(bOp, tagTy, lt, rt);
-                return sema_ctx.ExprVal{ ref = ctx.builder.conv(.bitcast, raw, tagTy, lhs.ty), ty = lhs.ty };
+                if tt.types.items[lhs.ty as i64].hasPayload {
+                    if op != .eq and op != .neq {
+                        ctx.setErrAt(modId, nid, concat("unsupported binary operator on payload enum: ", tt.formatTypeName(lhs.ty)));
+                        return null;
+                    }
+                    tagOnly := isBareTagRef(ctx, lhs.ref) or isBareTagRef(ctx, rhs.ref);
+                    eqRef := emitEnumEq(ctx, lhs, rhs, tagOnly, modId, nid) ?? return null;
+                    res := if op == .eq then eqRef else ctx.builder.unOp(.bool_not, ir_types.TYPE_BOOL, eqRef);
+                    return sema_ctx.ExprVal{ ref = res, ty = ir_types.TYPE_BOOL };
+                }
+                tagTy := tt.types.items[lhs.ty as i64].elemTy;
+                lt := ctx.builder.enumTag(tagTy, lhs.ref);
+                rt := ctx.builder.enumTag(tagTy, rhs.ref);
+                if op == .eq or op == .neq or op == .lt or op == .lte or op == .gt or op == .gte {
+                    cmpOp := mapCmpOp(op);
+                    return sema_ctx.ExprVal{ ref = ctx.builder.binOp(cmpOp, ir_types.TYPE_BOOL, lt, rt), ty = ir_types.TYPE_BOOL };
+                }
+                if op == .bit_or or op == .bit_and or op == .bit_xor {
+                    bOp := if op == .bit_or then sir.OpCode.bit_or else if op == .bit_and then sir.OpCode.bit_and else sir.OpCode.bit_xor;
+                    raw := ctx.builder.binOp(bOp, tagTy, lt, rt);
+                    return sema_ctx.ExprVal{ ref = ctx.builder.conv(.bitcast, raw, tagTy, lhs.ty), ty = lhs.ty };
+                }
             }
         }
 
@@ -2491,7 +2753,48 @@ sema_coerce :: scope {
             }
         }
 
+        if isCmp {
+            if lb := enumBackingTy(tt, lhsV.ty) {
+                if tt.isInt(rhsV.ty) {
+                    lt := ctx.builder.enumTag(lb, lhsV.ref);
+                    return emitBinaryOp(ctx, op, sema_ctx.ExprVal{ ref = lt, ty = lb }, rhsV, modId, nid);
+                }
+            }
+            if rb := enumBackingTy(tt, rhsV.ty) {
+                if tt.isInt(lhsV.ty) {
+                    rt := ctx.builder.enumTag(rb, rhsV.ref);
+                    return emitBinaryOp(ctx, op, lhsV, sema_ctx.ExprVal{ ref = rt, ty = rb }, modId, nid);
+                }
+            }
+        }
+
+        if op == .bit_and or op == .bit_or or op == .bit_xor {
+            if lb := enumBackingTy(tt, lhsV.ty) {
+                if tt.isInt(rhsV.ty) {
+                    lt := ctx.builder.enumTag(lb, lhsV.ref);
+                    r := coerceVal(ctx, rhsV, lb, modId, nid) ?? return null;
+                    bOp := if op == .bit_or then sir.OpCode.bit_or else if op == .bit_and then sir.OpCode.bit_and else sir.OpCode.bit_xor;
+                    raw := ctx.builder.binOp(bOp, lb, lt, r.ref);
+                    return sema_ctx.ExprVal{ ref = ctx.builder.conv(.bitcast, raw, lb, lhsV.ty), ty = lhsV.ty };
+                }
+            }
+            if rb := enumBackingTy(tt, rhsV.ty) {
+                if tt.isInt(lhsV.ty) {
+                    rt := ctx.builder.enumTag(rb, rhsV.ref);
+                    return emitBinaryOp(ctx, op, lhsV, sema_ctx.ExprVal{ ref = rt, ty = rb }, modId, nid);
+                }
+            }
+        }
+
         if op == .shl or op == .shr {
+            lhsEnumTy : ?u32 = null;
+            if lb := enumBackingTy(tt, lhsV.ty) {
+                lhsEnumTy = lhsV.ty;
+                lhsV = sema_ctx.ExprVal{ ref = ctx.builder.enumTag(lb, lhsV.ref), ty = lb };
+            }
+            if rb := enumBackingTy(tt, rhsV.ty) {
+                rhsV = sema_ctx.ExprVal{ ref = ctx.builder.enumTag(rb, rhsV.ref), ty = rb };
+            }
             if !tt.isInt(lhsV.ty) or !tt.isInt(rhsV.ty) {
                 ctx.setErrAt(modId, nid, "shift operands must be integers");
                 return null;
@@ -2541,7 +2844,11 @@ sema_coerce :: scope {
                     else: {}
                 }
             }
-            return sema_ctx.ExprVal{ ref = ctx.builder.binOp(irOp, lhsV.ty, lhsV.ref, r.ref), ty = lhsV.ty, comptimeVal = foldedSh, isUntypedInt = lhsV.isUntypedInt and rhsV.isUntypedInt };
+            rawSh := ctx.builder.binOp(irOp, lhsV.ty, lhsV.ref, r.ref);
+            if et := lhsEnumTy {
+                return sema_ctx.ExprVal{ ref = ctx.builder.conv(.bitcast, rawSh, lhsV.ty, et), ty = et };
+            }
+            return sema_ctx.ExprVal{ ref = rawSh, ty = lhsV.ty, comptimeVal = foldedSh, isUntypedInt = lhsV.isUntypedInt and rhsV.isUntypedInt };
         }
 
         if (op == .bit_and or op == .bit_or or op == .bit_xor) and lhsV.ty == ir_types.TYPE_BOOL and rhsV.ty == ir_types.TYPE_BOOL {
@@ -2552,6 +2859,9 @@ sema_coerce :: scope {
         if tt.isInt(lhsV.ty) and tt.isInt(rhsV.ty) and !lhsV.isUntypedInt and !rhsV.isUntypedInt {
             if tt.isSigned(lhsV.ty) != tt.isSigned(rhsV.ty) {
                 if !sema_types.canImplicitConvert(tt, lhsV.ty, rhsV.ty) and !sema_types.canImplicitConvert(tt, rhsV.ty, lhsV.ty) {
+                    if isCmp {
+                        return emitOppositeSignednessCmp(ctx, op, lhsV, rhsV, modId, nid);
+                    }
                     ctx.setErrAt(modId, nid, concat("cannot mix signed and unsigned values of type '", concat(tt.formatTypeName(lhsV.ty), concat("' and '", concat(tt.formatTypeName(rhsV.ty), "'")))));
                     return null;
                 }
@@ -2602,62 +2912,63 @@ sema_coerce :: scope {
             }
         }
         foldedCv : sema_ctx.ComptimeVal = .none;
-        match lhsV.comptimeVal {
-            case .int_v: |li| {
-                match rhsV.comptimeVal {
-                    case .int_v: |ri| {
-                        match op {
-                            case .add: foldedCv = .int_v(li + ri);
-                            case .sub: foldedCv = .int_v(li - ri);
-                            case .mul: foldedCv = .int_v(li * ri);
-                            case .div: {
-                                if ri == 0 {
-                                    if lhsV.isUntypedInt and rhsV.isUntypedInt {
-                                        ctx.setErrAt(modId, nid, "integer constant divides by zero");
-                                        return null;
-                                    }
-                                } else {
-                                    foldedCv = .int_v(li / ri);
-                                }
-                            }
-                            case .mod: {
-                                if ri == 0 {
-                                    if lhsV.isUntypedInt and rhsV.isUntypedInt {
-                                        ctx.setErrAt(modId, nid, "integer constant divides by zero");
-                                        return null;
-                                    }
-                                } else {
-                                    foldedCv = .int_v(li % ri);
-                                }
-                            }
-                            case .bit_and: foldedCv = .int_v(li & ri);
-                            case .bit_or: foldedCv = .int_v(li | ri);
-                            case .bit_xor: foldedCv = .int_v(li ^ ri);
-                            else: {}
-                        }
-                    }
-                    else: {}
-                }
-            }
-            case .float_v: |lf| {
-                rfOpt : ?f64 = null;
-                match rhsV.comptimeVal {
-                    case .float_v: |rf| { rfOpt = rf; }
-                    case .f32_v: |rf| { rfOpt = rf as f64; }
-                    case .int_v: |ri| { rfOpt = ri as f64; }
-                    else: {}
-                }
-                if rf := rfOpt {
+        if tt.isFloat(commonTy) {
+            if lf := comptimeAsFloat(lhsV.comptimeVal) {
+                if rf := comptimeAsFloat(rhsV.comptimeVal) {
                     match op {
                         case .add: foldedCv = .float_v(lf + rf);
                         case .sub: foldedCv = .float_v(lf - rf);
                         case .mul: foldedCv = .float_v(lf * rf);
                         case .div: foldedCv = .float_v(lf / rf);
+                        case .mod: {
+                            if rf != 0.0 {
+                                foldedCv = .float_v(lf % rf);
+                            }
+                        }
                         else: {}
                     }
                 }
             }
-            else: {}
+        } else {
+            match lhsV.comptimeVal {
+                case .int_v: |li| {
+                    match rhsV.comptimeVal {
+                        case .int_v: |ri| {
+                            match op {
+                                case .add: foldedCv = .int_v(li + ri);
+                                case .sub: foldedCv = .int_v(li - ri);
+                                case .mul: foldedCv = .int_v(li * ri);
+                                case .div: {
+                                    if ri == 0 {
+                                        if lhsV.isUntypedInt and rhsV.isUntypedInt {
+                                            ctx.setErrAt(modId, nid, "integer constant divides by zero");
+                                            return null;
+                                        }
+                                    } else {
+                                        foldedCv = .int_v(li / ri);
+                                    }
+                                }
+                                case .mod: {
+                                    if ri == 0 {
+                                        if lhsV.isUntypedInt and rhsV.isUntypedInt {
+                                            ctx.setErrAt(modId, nid, "integer constant divides by zero");
+                                            return null;
+                                        }
+                                    } else {
+                                        foldedCv = .int_v(li % ri);
+                                    }
+                                }
+                                case .bit_and: foldedCv = .int_v(li & ri);
+                                case .bit_or: foldedCv = .int_v(li | ri);
+                                case .bit_xor: foldedCv = .int_v(li ^ ri);
+                                else: {}
+                            }
+                        }
+                        else: {}
+                    }
+                }
+                else: {}
+            }
         }
         bothUntypedInt := lhsV.isUntypedInt and rhsV.isUntypedInt;
         bothUntypedFloat := (lhsV.isUntypedFloat or lhsV.isUntypedInt) and (rhsV.isUntypedFloat or rhsV.isUntypedInt) and (lhsV.isUntypedFloat or rhsV.isUntypedFloat);
@@ -2725,9 +3036,10 @@ sema_coerce :: scope {
                     bits := if ty == ir_types.TYPE_F32 then (@reinterpret(u32, fv) as u64 as i64) else @reinterpret(i64, fv as f64);
                     return .ok(sir.ConstVal{ tag = .float, intVal = bits });
                 }
-                if tt.isInt(ty) and isIntegralFloat(fv as f64) {
-                    iv := fv as i64;
-                    if intFitsTarget(tt, iv, ty) { return .ok(sir.ConstVal{ tag = .int, intVal = iv }); }
+                if tt.isInt(ty) {
+                    if ex := floatToExactInt(tt, fv as f64, ty) {
+                        return .ok(sir.ConstVal{ tag = .int, intVal = ex.bits });
+                    }
                 }
                 return .not_const;
             }
@@ -2736,9 +3048,10 @@ sema_coerce :: scope {
                     bits := if ty == ir_types.TYPE_F32 then (@reinterpret(u32, fv as f32) as u64 as i64) else @reinterpret(i64, fv);
                     return .ok(sir.ConstVal{ tag = .float, intVal = bits });
                 }
-                if tt.isInt(ty) and isIntegralFloat(fv) {
-                    iv := fv as i64;
-                    if intFitsTarget(tt, iv, ty) { return .ok(sir.ConstVal{ tag = .int, intVal = iv }); }
+                if tt.isInt(ty) {
+                    if ex := floatToExactInt(tt, fv, ty) {
+                        return .ok(sir.ConstVal{ tag = .int, intVal = ex.bits });
+                    }
                 }
                 return .not_const;
             }
@@ -2765,7 +3078,12 @@ sema_coerce :: scope {
                 }
                 return .not_const;
             }
-            case .null_v: return .ok(sir.ConstVal{ tag = .null_val });
+            case .null_v: {
+                if tRec.kind == .any_ty {
+                    return .ok(nullAnySirConst());
+                }
+                return .ok(sir.ConstVal{ tag = .null_val });
+            }
             case .void_v: {
                 if ty != ir_types.TYPE_VOID { return .not_const; }
                 return .ok(sir.ConstVal{ tag = .zeroinit });
@@ -3023,10 +3341,9 @@ sema_coerce :: scope {
                     if et == ir_types.TYPE_F64 {
                         return sema_ctx.ExprVal{ ref = ctx.builder.constFloat64(fv as f64), ty = ir_types.TYPE_F64, comptimeVal = .float_v(fv as f64) };
                     }
-                    if tt.isInt(et) and isIntegralFloat(fv as f64) {
-                        iv := fv as i64;
-                        if intFitsTarget(tt, iv, et) {
-                            return sema_ctx.ExprVal{ ref = ctx.builder.constInt(et, iv), ty = et, comptimeVal = .int_v(iv) };
+                    if tt.isInt(et) {
+                        if ex := floatToExactInt(tt, fv as f64, et) {
+                            return sema_ctx.ExprVal{ ref = ctx.builder.constInt(et, ex.bits), ty = et, comptimeVal = ex.cv };
                         }
                     }
                 }
@@ -3041,21 +3358,40 @@ sema_coerce :: scope {
                         }
                         return sema_ctx.ExprVal{ ref = ctx.builder.constFloat32(fv as f32), ty = ir_types.TYPE_F32, comptimeVal = cv };
                     }
-                    if tt.isInt(et) and isIntegralFloat(fv) {
-                        iv := fv as i64;
-                        if intFitsTarget(tt, iv, et) {
-                            return sema_ctx.ExprVal{ ref = ctx.builder.constInt(et, iv), ty = et, comptimeVal = .int_v(iv) };
+                    if tt.isInt(et) {
+                        if ex := floatToExactInt(tt, fv, et) {
+                            return sema_ctx.ExprVal{ ref = ctx.builder.constInt(et, ex.bits), ty = et, comptimeVal = ex.cv };
                         }
                     }
                 }
                 return sema_ctx.ExprVal{ ref = ctx.builder.constFloat64(fv), ty = ir_types.TYPE_F64, comptimeVal = cv, isUntypedFloat = expectedTy == null };
             }
             case .bool_v: |bv| return sema_ctx.ExprVal{ ref = ctx.builder.constBool(bv), ty = ir_types.TYPE_BOOL, comptimeVal = cv };
-            case .str_v: |sv| return sema_ctx.ExprVal{ ref = ctx.builder.constString(ir_types.TYPE_STRING, sv), ty = ir_types.TYPE_STRING, comptimeVal = cv };
+            case .str_v: |sv| {
+                targetTy := strLiteralTargetTy(tt, expectedTy);
+                return sema_ctx.ExprVal{ ref = ctx.builder.constString(targetTy, sv), ty = targetTy, comptimeVal = cv };
+            }
             case .type_v: |tv| return sema_ctx.ExprVal{ ref = ctx.builder.constType(tv), ty = ir_types.TYPE_TYPE_VALUE, comptimeVal = cv };
             case .enum_v: |ev| return sema_ctx.ExprVal{ ref = ctx.builder.enumInit(ev.ty, ev.tag, null), ty = ev.ty, comptimeVal = cv };
+            case .host_tag: |vname| {
+                if et := expectedTy {
+                    if tt.kindOf(et) == .enum_ty {
+                        if vi := sema_types.findEnumVariant(tt, et, vname) {
+                            vr := tt.types.items[et as i64].variants.items[vi as i64];
+                            if !tt.types.items[et as i64].hasPayload or vr.payload == ir_types.TYPE_VOID {
+                                return sema_ctx.ExprVal{ ref = ctx.builder.enumInit(et, vr.tagValue, null), ty = et, comptimeVal = cv };
+                            }
+                        }
+                    }
+                }
+                ctx.setErrAt(modId, nid, "cannot emit unresolved compile-time value");
+                return null;
+            }
             case .null_v: {
                 ty := expectedTy ?? ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
+                if ty == ir_types.TYPE_ANY {
+                    return sema_ctx.ExprVal{ ref = emitNullAny(ctx), ty = ir_types.TYPE_ANY };
+                }
                 return sema_ctx.ExprVal{ ref = ctx.builder.constNull(ty), ty = ty, comptimeVal = cv };
             }
             case .opt_v: |oidx| {
@@ -3239,6 +3575,38 @@ sema_coerce :: scope {
                     ctx.builder.store(gep, ctx.builder.constInt(elTy, s), elTy);
                 }
                 return sema_ctx.ExprVal{ ref = emitPtrArrayToSlice(ctx, slTy, slot, arrTy), ty = slTy, comptimeVal = cv };
+            }
+            case .global_ptr_v: |gidx| {
+                gr := ctx.globalRefConsts.items[gidx as i64];
+                gid := sema_decl.ensureGlobal(ctx, gr.modId, gr.scopeId, gr.nodeId) ?? {
+                    if !ctx.hasErr() { ctx.setErrAt(modId, nid, "cannot emit unresolved compile-time value"); }
+                    return null;
+                };
+                gTy := ctx.globals.items[gid as i64].ty;
+                pTy := tt.pointerTo(gTy);
+                return sema_ctx.ExprVal{ ref = ctx.builder.globalAddr(pTy, gid), ty = pTy, comptimeVal = cv };
+            }
+            case .err_v: |eidx| {
+                ec := ctx.errConsts.items[eidx as i64];
+                ty := ec.ty;
+                if et := expectedTy {
+                    if tt.kindOf(et) == .error_ty { ty = et; }
+                }
+                if tt.kindOf(ty) != .error_ty {
+                    ctx.setErrAt(modId, nid, "cannot emit unresolved compile-time value");
+                    return null;
+                }
+                payVal : ?sema_ctx.ExprVal = null;
+                if ec.hasPayload {
+                    payTy := tt.errorTags.items[ec.tagId as i64].payloadTy;
+                    if payTy != ir_types.TYPE_VOID {
+                        pv := emitComptimeVal(ctx, ec.payload, payTy, modId, nid) ?? return null;
+                        pc := coerceVal(ctx, pv, payTy, modId, nid) ?? return null;
+                        payVal = pc;
+                    }
+                }
+                ev := buildErrorVal(ctx, ty, ec.tagId, payVal);
+                return sema_ctx.ExprVal{ ref = ev, ty = ty, comptimeVal = cv };
             }
             case .void_v: return sema_ctx.ExprVal{ ref = 0, ty = ir_types.TYPE_VOID };
             else: {
