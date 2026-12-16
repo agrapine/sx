@@ -338,6 +338,28 @@ for spec in \
 done
 echo "llvm_parity [cross-target sx-llvm matrix -O0/-O2]: ${matrix_ok}/${matrix_ok} IR codegen OK"
 
+# sx-llvm emits the JNI slots and the Obj-C selector constructor that the Zig backend emits.
+ffi_facts() {
+    grep -oE '@SX_JNI_[A-Za-z0-9_]+|getelementptr inbounds ptr, ptr %[^,]+, i32 [0-9]+|ptr @__sx_objc_selector_init|^define internal void @__sx_objc_selector_init\(\)|call void @__sx_objc_selector_init\(\)|call ptr @sel_registerName' "$1" |
+        sed -E 's/ptr %[^,]+,/ptr,/' | LC_ALL=C sort
+}
+ffi_ok=0
+for rel in ffi-jni/1408-ffi-jni-call-09-static.sx ffi-objc/1328-ffi-objc-call-02-void-return.sx; do
+    cid="ffi_$(printf '%s' "$rel" | tr '/.-' '___')"
+    "$SX_BIN" ir-bin --target aarch64-apple-macos "examples/$rel" -o "$work/${cid}.sir" >/dev/null
+    "$work/sx-llvm" --target aarch64-apple-macos "$work/${cid}.sir" -o "$work/${cid}.sx.ll"
+    "$SX_BIN" ir --opt 0 --target aarch64-apple-macos "examples/$rel" > "$work/${cid}.zig.ll"
+    want="$(ffi_facts "$work/${cid}.zig.ll")"
+    got="$(ffi_facts "$work/${cid}.sx.ll")"
+    if [ -z "$want" ] || [ "$got" != "$want" ]; then
+        echo "FAIL ffi/$rel: sx-llvm FFI emission differs from the Zig backend" >&2
+        diff <(printf '%s\n' "$want") <(printf '%s\n' "$got") >&2 || true
+        exit 1
+    fi
+    ffi_ok=$((ffi_ok + 1))
+done
+echo "llvm_parity [Obj-C/JNI emission vs Zig backend]: ${ffi_ok}/${ffi_ok} OK"
+
 # Negative rejection tests.
 check_reject() {
     local label="$1" needle="$2"
@@ -376,32 +398,8 @@ check_reject "trailing-bytes" "trailing bytes after SIR module" "$work/neg_trail
 check_reject "bad-target" "unsupported target triple" --target sparc64-unknown-solaris "$sample_sir" -o "$work/neg.ll"
 check_reject "missing-output" "usage:" "$sample_sir"
 
-python3 - "$work/neg_poison.sir" << 'PY'
-import struct, sys
-out = bytearray()
-out += b"SIR"
-out += struct.pack("<IBBH", 1, 8, 0, 0)
-# Strings: "", "main"
-out += struct.pack("<I", 2)
-out += struct.pack("<I", 0)
-out += struct.pack("<I", 4) + b"main"
-# Types: 18 entries (indices 0..17, with 17 = void)
-out += struct.pack("<I", 18)
-for i in range(18):
-    out += struct.pack("<BIIII", 4, 0, 1, 0, i)
-# Error tags, globals
-out += struct.pack("<II", 0, 0)
-# Functions: 1 function "main" -> void, emittedBody=true, linkage=external
-out += struct.pack("<I", 1)
-out += struct.pack("<IIBBBI", 1, 17, 2, 0, 1, 0)
-# Blocks: 1 block with 2 instructions (poison=111, ret_void=109)
-out += struct.pack("<I", 1)
-out += struct.pack("<IIII", 0, 0, 0, 2)
-out += struct.pack("<BIII", 111, 17, 0, 0)
-out += struct.pack("<BIII", 109, 17, 0, 0)
-with open(sys.argv[1], "wb") as f:
-    f.write(out)
-PY
+"$SX_BIN" build tests/fixtures/sir_poison_module.sx -o "$work/sir_poison_module" >/dev/null
+"$work/sir_poison_module" "$work/neg_poison.sir"
 check_reject "unsupported-op" "unsupported opcode: poison" "$work/neg_poison.sir" -o "$work/neg.ll"
 
 echo "llvm_parity [negative rejection]: 9/9 checks OK"

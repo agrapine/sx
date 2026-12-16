@@ -3400,7 +3400,6 @@ llvm_ops :: scope {
         ins: *sir.InstRec,
         ck: sir.JniCacheKey,
         isStatic: bool,
-        isField: bool,
         namePtr: llvm_state.Val,
         sigPtr: llvm_state.Val,
         getIdSlot: u32,
@@ -3409,7 +3408,7 @@ llvm_ops :: scope {
         if cp := ck.classPath { cpStr = e.m.strings.items[cp as i64]; }
         nameStr := e.m.strings.items[ck.nameStr as i64];
         sigStr := e.m.strings.items[ck.sigStr as i64];
-        pair := llvm_ffi_ctors.getOrCreateJniSlots(e, isStatic, isField, cpStr, nameStr, sigStr);
+        pair := llvm_ffi_ctors.getOrCreateJniSlots(e, isStatic, cpStr, nameStr, sigStr);
 
         cachedId := emitAtomicLoadPtr(e, pair.midSym, "acquire");
         isCached := e.buildICmp("ne", cachedId, .{ name = "null", ty = e.tc.ltPtr, isConst = true });
@@ -3422,12 +3421,11 @@ llvm_ops :: scope {
         e.setTerm(.cond_br(.{ condName = isCached.name, thenBlock = contBlk, elseBlock = missBlk }));
 
         e.curBlockIdx = missBlk;
-        usesCallerClass := ins.jniDispatch == .static_call or
-                           ((ins.jniDispatch == .get_static_field or ins.jniDispatch == .set_static_field) and ins.jniTarget != null);
+        usesCallerClass := ins.jniDispatch == .static_call;
         localCls : llvm_state.Val = .{ name = "null", ty = e.tc.ltPtr, isConst = true };
         if usesCallerClass {
             localCls = jniTargetOrNull(e, ins.jniTarget);
-        } else if ins.jniDispatch == .class_static or ins.jniDispatch == .get_static_field or ins.jniDispatch == .set_static_field {
+        } else if ins.jniDispatch == .class_static {
             localCls = emitJniDeclaringClass(e, chain, ifs, env, cpStr);
         } else if cpStr.len > 0 {
             localCls = emitJniDeclaringClass(e, chain, ifs, env, cpStr);
@@ -3518,123 +3516,6 @@ llvm_ops :: scope {
         e.mapRef(closeJniChain(e, *chain, result, rawRet));
     }
 
-    private emitJniField :: (
-        e: *llvm_state.Emitter,
-        ins: *sir.InstRec,
-        ifs: llvm_state.Val,
-        env: llvm_state.Val,
-        namePtr: llvm_state.Val,
-        sigPtr: llvm_state.Val,
-    ) {
-        isStatic := ins.jniDispatch == .get_static_field or ins.jniDispatch == .set_static_field;
-        isSet := ins.jniDispatch == .set_field or ins.jniDispatch == .set_static_field;
-
-        fieldIrTy := ins.ty;
-        if isSet {
-            if ins.refs.len < 1 {
-                e.setErr("jni_msg_send field setter requires a value argument");
-                e.mapRef(e.undefOf(ins.ty));
-                return;
-            }
-            fieldIrTy = e.getRefIrType(ins.refs.items[0]) ?? {
-                e.setErr("missing IR type for jni_msg_send field value");
-                e.mapRef(e.undefOf(ins.ty));
-                return;
-            };
-        }
-
-        fieldSlot := llvm_ffi_ctors.jniFieldSlot(e.m, fieldIrTy, isStatic, isSet) ?? {
-            e.setErr("unsupported JNI field type");
-            e.mapRef(e.undefOf(ins.ty));
-            return;
-        };
-        getFidSlot := if isStatic then llvm_ffi_ctors.JNI_GET_STATIC_FIELD_ID else llvm_ffi_ctors.JNI_GET_FIELD_ID;
-        chain := openJniChain(e, ifs, env);
-
-        cachedPair : ?llvm_state.JniSlotPair = null;
-        ownedStaticCls : ?llvm_state.Val = null;
-        fid : llvm_state.Val = .{ name = "null", ty = e.tc.ltPtr, isConst = true };
-
-        if ck := ins.jniCacheKey {
-            res := emitJniCachedId(e, *chain, ifs, env, ins, ck, isStatic, true, namePtr, sigPtr, getFidSlot);
-            fid = res.id;
-            cachedPair = res.pair;
-        } else {
-            cls : llvm_state.Val = .{ name = "null", ty = e.tc.ltPtr, isConst = true };
-            if isStatic {
-                if ins.jniTarget != null {
-                    cls = jniTargetOrNull(e, ins.jniTarget);
-                } else {
-                    cpSid := ins.jniClassPath ?? {
-                        e.setErr("jni_msg_send static field missing target and classPath");
-                        e.mapRef(e.undefOf(ins.ty));
-                        return;
-                    };
-                    found := emitJniDeclaringClass(e, *chain, ifs, env, e.m.strings.items[cpSid as i64]);
-                    ownedStaticCls = found;
-                    cls = found;
-                }
-            } else {
-                cls = emitJniObjectClass(e, ifs, env, jniTargetOrNull(e, ins.jniTarget));
-            }
-            fid = emitJniGetId(e, ifs, env, cls, namePtr, sigPtr, getFidSlot);
-            if !isStatic {
-                emitJniDeleteLocalRef(e, ifs, env, cls);
-            }
-        }
-        requireJniHandle(e, *chain, fid, ownedStaticCls);
-
-        target : llvm_state.Val = .{ name = "null", ty = e.tc.ltPtr, isConst = true };
-        if !isStatic or ins.jniTarget != null {
-            target = jniTargetOrNull(e, ins.jniTarget);
-        } else if cp := cachedPair {
-            target = emitAtomicLoadPtr(e, cp.clsSym, "acquire");
-        } else if oc := ownedStaticCls {
-            target = oc;
-        }
-
-        fieldFn := loadJniFn(e, ifs, fieldSlot);
-        if isSet {
-            valLt := e.tc.toLLVM(fieldIrTy);
-            val := e.coerceArg(e.resolveRef(ins.refs.items[0]), valLt);
-            b := e.curBody();
-            b.puts("  call void ");
-            b.puts(fieldFn.name);
-            b.puts("(ptr ");
-            b.puts(env.name);
-            b.puts(", ptr ");
-            b.puts(target.name);
-            b.puts(", ptr ");
-            b.puts(fid.name);
-            b.puts(", ");
-            b.puts(e.tc.textOf(valLt));
-            b.putc(' ');
-            b.puts(val.name);
-            b.puts(")\n");
-            if oc := ownedStaticCls { emitJniDeleteLocalRef(e, ifs, env, oc); }
-            e.mapRef(closeJniChain(e, *chain, .{ name = "undef", ty = e.tc.ltI64, isConst = true }, null));
-        } else {
-            rawRet := e.tc.toLLVM(ins.ty);
-            resName := e.nextTmp();
-            b := e.curBody();
-            b.puts("  ");
-            b.puts(resName);
-            b.puts(" = call ");
-            b.puts(e.tc.textOf(rawRet));
-            b.putc(' ');
-            b.puts(fieldFn.name);
-            b.puts("(ptr ");
-            b.puts(env.name);
-            b.puts(", ptr ");
-            b.puts(target.name);
-            b.puts(", ptr ");
-            b.puts(fid.name);
-            b.puts(")\n");
-            if oc := ownedStaticCls { emitJniDeleteLocalRef(e, ifs, env, oc); }
-            e.mapRef(closeJniChain(e, *chain, .{ name = resName, ty = rawRet }, rawRet));
-        }
-    }
-
     emitJniMsgSend :: (e: *llvm_state.Emitter, ins: *sir.InstRec) {
         env := e.coerceArg(e.resolveRef(ins.a), e.tc.ltPtr);
         namePtr := extractSlicePtr(e, e.resolveRef(ins.b));
@@ -3643,11 +3524,6 @@ llvm_ops :: scope {
 
         if ins.jniDispatch == .constructor {
             emitJniConstructor(e, ins, ifs, env, namePtr, sigPtr);
-            return;
-        }
-        if ins.jniDispatch == .get_field or ins.jniDispatch == .set_field or
-           ins.jniDispatch == .get_static_field or ins.jniDispatch == .set_static_field {
-            emitJniField(e, ins, ifs, env, namePtr, sigPtr);
             return;
         }
 
@@ -3668,7 +3544,7 @@ llvm_ops :: scope {
         canCache := ins.jniDispatch == .instance or ins.jniDispatch == .static_call or ins.jniDispatch == .class_static;
         if canCache {
             if ck := ins.jniCacheKey {
-                res := emitJniCachedId(e, *chain, ifs, env, ins, ck, isStatic, false, namePtr, sigPtr, getMidSlot);
+                res := emitJniCachedId(e, *chain, ifs, env, ins, ck, isStatic, namePtr, sigPtr, getMidSlot);
                 mid = res.id;
                 cachedPair = res.pair;
             }
