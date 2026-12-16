@@ -57,6 +57,11 @@ driver_cli :: scope {
         writeFd: i32;
     }
 
+    private LinkOpts :: struct {
+        frameworks: List(string) = .{};
+        frameworkPaths: List(string) = .{};
+    }
+
     NulRead :: enum {
         ok: string;
         eof;
@@ -638,12 +643,151 @@ driver_cli :: scope {
         _ = c.chmod(z, 0o755);
     }
 
+    private appendUniqueString :: (out: *List(string), s: string) {
+        if s.len == 0 { return; }
+        i : i64 = 0;
+        while i < out.len {
+            if slice.equal(out.items[i], s) { return; }
+            i += 1;
+        }
+        out.append(s);
+    }
+
+    private moduleUsesObjc :: (decoded: *sir.Module) -> bool {
+        if decoded.usesObjc or decoded.objcSelectors.len > 0 or decoded.objcClasses.len > 0 or decoded.objcDefinedClasses.len > 0 {
+            return true;
+        }
+        fi : i64 = 0;
+        while fi < decoded.funcs.len {
+            f : *sir.FuncRec = *decoded.funcs.items[fi];
+            if f.emittedBody {
+                bi : i64 = 0;
+                while bi < f.blocks.len {
+                    blk : *sir.BlockRec = *f.blocks.items[bi];
+                    ii : i64 = 0;
+                    while ii < blk.insts.len {
+                        if blk.insts.items[ii].op == .objc_msg_send {
+                            return true;
+                        }
+                        ii += 1;
+                    }
+                    bi += 1;
+                }
+            }
+            fi += 1;
+        }
+        return false;
+    }
+
+    private scanLinkDeclsNode :: (
+        tree: *ast.Ast,
+        nid: ast.NodeId,
+        target: imports.TargetInfo,
+        frameworks: *List(string),
+        hasObjcLib: *bool,
+    ) {
+        nd := tree.nodes.items[nid as i64].data;
+        match nd {
+            case .root: |r| {
+                i : u32 = 0;
+                while i < r.len {
+                    scanLinkDeclsNode(tree, tree.nodeIds.items[(r.start + i) as i64], target, frameworks, hasObjcLib);
+                    i += 1;
+                }
+            }
+            case .block: |idx| {
+                r := tree.blocks.items[idx as i64].stmts;
+                i : u32 = 0;
+                while i < r.len {
+                    scanLinkDeclsNode(tree, tree.nodeIds.items[(r.start + i) as i64], target, frameworks, hasObjcLib);
+                    i += 1;
+                }
+            }
+            case .scope_decl: |idx| {
+                sc := tree.scopeDecls.items[idx as i64];
+                i : u32 = 0;
+                while i < sc.decls.len {
+                    scanLinkDeclsNode(tree, tree.nodeIds.items[(sc.decls.start + i) as i64], target, frameworks, hasObjcLib);
+                    i += 1;
+                }
+            }
+            case .spread_decl: |inner| {
+                scanLinkDeclsNode(tree, inner, target, frameworks, hasObjcLib);
+            }
+            case .if_expr: |idx| {
+                ie := tree.ifExprs.items[idx as i64];
+                if ie.is_comptime {
+                    hv := imports.evalHostExpr(tree, ie.condition, target);
+                    match hv {
+                        case .bool_v: |b| {
+                            if b {
+                                scanLinkDeclsNode(tree, ie.then_branch, target, frameworks, hasObjcLib);
+                            } else if eb := ie.else_branch {
+                                scanLinkDeclsNode(tree, eb, target, frameworks, hasObjcLib);
+                            }
+                        }
+                        else: {}
+                    }
+                }
+            }
+            case .match_expr: |idx| {
+                me := tree.matchExprs.items[idx as i64];
+                if me.is_comptime {
+                    subj := imports.evalHostExpr(tree, me.subject, target);
+                    chosen : ?ast.NodeId = null;
+                    elseBody : ?ast.NodeId = null;
+                    ai : u32 = 0;
+                    while ai < me.arms.len {
+                        arm := tree.matchArms.items[(me.arms.start + ai) as i64];
+                        if pat := arm.pattern {
+                            if chosen == null and imports.hostMatchHit(tree, subj, pat, target) {
+                                chosen = arm.body;
+                            }
+                        } else {
+                            elseBody = arm.body;
+                        }
+                        ai += 1;
+                    }
+                    if b := chosen {
+                        scanLinkDeclsNode(tree, b, target, frameworks, hasObjcLib);
+                    } else if eb := elseBody {
+                        scanLinkDeclsNode(tree, eb, target, frameworks, hasObjcLib);
+                    }
+                }
+            }
+            case .framework_decl: |fwName| {
+                appendUniqueString(frameworks, fwName);
+            }
+            case .library_decl: |idx| {
+                ld := tree.libraryDecls.items[idx as i64];
+                if slice.equal(ld.lib_name, "objc") {
+                    hasObjcLib.* = true;
+                }
+            }
+            else: {}
+        }
+    }
+
+    private collectGraphLinkMetadata :: (
+        graph: *imports.ProgramGraph,
+        frameworks: *List(string),
+        hasObjcLib: *bool,
+    ) {
+        mi : i64 = 0;
+        while mi < graph.modules.len {
+            mod : *imports.ParsedModule = *graph.modules.items[mi];
+            scanLinkDeclsNode(*mod.tree, mod.root, graph.target, frameworks, hasObjcLib);
+            mi += 1;
+        }
+    }
+
     private linkLlvmToExe :: (
         decoded: *sir.Module,
         graph: *imports.ProgramGraph,
         tgt: *llvm_target.TargetInfo,
         explicitTarget: bool,
         optFlag: string,
+        linkOpts: *LinkOpts,
         dstPath: string,
         tmpSeq: *i64,
     ) {
@@ -668,7 +812,28 @@ driver_cli :: scope {
         };
         defer mem.free(context.allocator, clangPath);
 
-        cargs := List(string).withCapacity(12 + compiledC.objPaths.len);
+        frameworks := List(string).withCapacity(4);
+        defer frameworks.deinit();
+        hasObjcLib := false;
+        if tgt.os == .macos or tgt.os == .ios {
+            fwi : i64 = 0;
+            while fwi < decoded.frameworks.len {
+                sid := decoded.frameworks.items[fwi];
+                if (sid as i64) < decoded.strings.len {
+                    appendUniqueString(*frameworks, decoded.strings.items[sid as i64]);
+                }
+                fwi += 1;
+            }
+            collectGraphLinkMetadata(graph, *frameworks, *hasObjcLib);
+            cfi : i64 = 0;
+            while cfi < linkOpts.frameworks.len {
+                appendUniqueString(*frameworks, linkOpts.frameworks.items[cfi]);
+                cfi += 1;
+            }
+        }
+        needsObjc := (tgt.os == .macos or tgt.os == .ios) and (moduleUsesObjc(decoded) or hasObjcLib);
+
+        cargs := List(string).withCapacity(16 + compiledC.objPaths.len + frameworks.len * 2 + linkOpts.frameworkPaths.len * 2);
         defer cargs.deinit();
         cargs.append(clangPath);
         cargs.append("-Wno-override-module");
@@ -690,6 +855,23 @@ driver_cli :: scope {
                 cargs.append("-lc++");
             } else {
                 cargs.append("-lstdc++");
+            }
+        }
+        if tgt.os == .macos or tgt.os == .ios {
+            fpi : i64 = 0;
+            while fpi < linkOpts.frameworkPaths.len {
+                cargs.append("-F");
+                cargs.append(linkOpts.frameworkPaths.items[fpi]);
+                fpi += 1;
+            }
+            if needsObjc {
+                cargs.append("-lobjc");
+            }
+            fwi : i64 = 0;
+            while fwi < frameworks.len {
+                cargs.append("-framework");
+                cargs.append(frameworks.items[fwi]);
+                fwi += 1;
             }
         }
         if tgt.os == .linux {
@@ -717,6 +899,7 @@ driver_cli :: scope {
         llvmTgt: ?llvm_target.TargetInfo,
         explicitTarget: bool,
         optFlag: string,
+        linkOpts: *LinkOpts,
         dstPath: string,
         tmpSeq: *i64,
     ) {
@@ -727,14 +910,14 @@ driver_cli :: scope {
                 }
                 tripleStr := llvm_target.hostDefaultTriple();
                 tgt := llvm_target.resolve(tripleStr) ?? fail(concat("unsupported target triple: ", tripleStr));
-                linkLlvmToExe(decoded, graph, *tgt, false, optFlag, dstPath, tmpSeq);
+                linkLlvmToExe(decoded, graph, *tgt, false, optFlag, linkOpts, dstPath, tmpSeq);
                 return;
             }
             compileToNativeElf(decoded, chosenArch, dstPath);
             return;
         }
         tgt := llvmTgt?!;
-        linkLlvmToExe(decoded, graph, *tgt, explicitTarget, optFlag, dstPath, tmpSeq);
+        linkLlvmToExe(decoded, graph, *tgt, explicitTarget, optFlag, linkOpts, dstPath, tmpSeq);
     }
 
     private chooseBackend :: (backend: ?Backend, arch: ?Arch, rawTarget: ?string) -> Backend {
@@ -952,6 +1135,11 @@ driver_cli :: scope {
         defer filters.deinit();
         inputPaths := List(string).withCapacity(4);
         defer inputPaths.deinit();
+        linkOpts : LinkOpts = .{};
+        defer {
+            linkOpts.frameworks.deinit();
+            linkOpts.frameworkPaths.deinit();
+        }
 
         i : i64 = 2;
         while i < args.len {
@@ -976,6 +1164,16 @@ driver_cli :: scope {
                 optFlag = parseOptValue(args[i]) ?? fail(concat("invalid --opt value: ", args[i]));
             } else if slice.equal(a, "-O0") or slice.equal(a, "-O1") or slice.equal(a, "-O2") or slice.equal(a, "-O3") {
                 optFlag = a;
+            } else if slice.equal(a, "-framework") {
+                if i + 1 >= args.len { fail("-framework requires a framework name"); }
+                i += 1;
+                linkOpts.frameworks.append(args[i]);
+            } else if slice.equal(a, "-F") {
+                if i + 1 >= args.len { fail("-F requires a framework search path"); }
+                i += 1;
+                linkOpts.frameworkPaths.append(args[i]);
+            } else if a.len > 2 and a[0] == '-' and a[1] == 'F' {
+                linkOpts.frameworkPaths.append(a[2..a.len]);
             } else if slice.equal(a, "--filter") {
                 if i + 1 >= args.len { fail("--filter requires a substring pattern"); }
                 i += 1;
@@ -1177,6 +1375,7 @@ driver_cli :: scope {
                     llvmTgt,
                     rawTarget != null,
                     optFlag,
+                    *linkOpts,
                     tmpBin,
                     tmpSeq,
                 );
@@ -1453,6 +1652,11 @@ driver_cli :: scope {
         outPath : ?string = null;
         runArgs := List(string).withCapacity(4);
         defer runArgs.deinit();
+        linkOpts : LinkOpts = .{};
+        defer {
+            linkOpts.frameworks.deinit();
+            linkOpts.frameworkPaths.deinit();
+        }
 
         afterDashDash := false;
         i : i64 = 2;
@@ -1493,6 +1697,16 @@ driver_cli :: scope {
                 optFlag = parseOptValue(args[i]) ?? fail(concat("invalid --opt value: ", args[i]));
             } else if slice.equal(a, "-O0") or slice.equal(a, "-O1") or slice.equal(a, "-O2") or slice.equal(a, "-O3") {
                 optFlag = a;
+            } else if slice.equal(a, "-framework") {
+                if i + 1 >= args.len { fail("-framework requires a framework name"); }
+                i += 1;
+                linkOpts.frameworks.append(args[i]);
+            } else if slice.equal(a, "-F") {
+                if i + 1 >= args.len { fail("-F requires a framework search path"); }
+                i += 1;
+                linkOpts.frameworkPaths.append(args[i]);
+            } else if a.len > 2 and a[0] == '-' and a[1] == 'F' {
+                linkOpts.frameworkPaths.append(a[2..a.len]);
             } else if slice.equal(a, "-o") {
                 if i + 1 >= args.len { fail("-o requires an output path"); }
                 i += 1;
@@ -1630,6 +1844,7 @@ driver_cli :: scope {
                 llvmTgt,
                 rawTarget != null,
                 optFlag,
+                *linkOpts,
                 dstPath,
                 tmpSeq,
             );
@@ -1647,6 +1862,7 @@ driver_cli :: scope {
             llvmTgt,
             rawTarget != null,
             optFlag,
+            *linkOpts,
             tmpBin,
             tmpSeq,
         );

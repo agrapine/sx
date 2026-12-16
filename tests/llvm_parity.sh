@@ -301,7 +301,17 @@ for spec in \
     "ios-sim|arm64-apple-ios15.0-simulator|basic/0011-basic-stdout.sx" \
     "ios-sim|arm64-apple-ios15.0-simulator|cfnptr/1637-cfnptr-cabi-struct-abi.sx" \
     "ios|arm64-apple-ios15.0|basic/0011-basic-stdout.sx" \
+    "android|aarch64-unknown-linux-android21|ffi-jni/1401-ffi-jni-call-02-void.sx" \
     "android|aarch64-unknown-linux-android21|ffi-jni/1423-ffi-jni-main-01-emit.sx" \
+    "android|aarch64-unknown-linux-android21|ffi-jni/1425-ffi-jni-main-03-ctor.sx" \
+    "aarch64-apple-macos|aarch64-apple-macos|ffi-jni/1408-ffi-jni-call-09-static.sx" \
+    "aarch64-apple-macos|aarch64-apple-macos|ffi-jni/1427-ffi-jni-call-12-narrow-int-returns.sx" \
+    "aarch64-apple-macos|aarch64-apple-macos|ffi-objc/1328-ffi-objc-call-02-void-return.sx" \
+    "aarch64-apple-macos|aarch64-apple-macos|ffi-objc/1331-ffi-objc-call-05-struct-returns.sx" \
+    "aarch64-apple-macos|aarch64-apple-macos|ffi-objc/1332-ffi-objc-call-06-sret-return.sx" \
+    "aarch64-apple-macos|aarch64-apple-macos|ffi-objc/1333-ffi-objc-call-07-fp-hfa-return.sx" \
+    "x86_64-apple-macos|x86_64-apple-macos|ffi-objc/1332-ffi-objc-call-06-sret-return.sx" \
+    "x86_64-apple-macos|x86_64-apple-macos|ffi-objc/1351-ffi-objc-dsl-struct-byval.sx" \
     "wasm32-unknown-emscripten|wasm32-unknown-emscripten|ffi/wasm32-c-boundary-passes-multi-field-structs-indirectly.sx" \
     "wasm32-unknown-emscripten|wasm32-unknown-emscripten|ffi/wasm32-c-boundary-passes-multi-member-unions-indirectly.sx" \
     "wasm32-unknown-emscripten|wasm32-unknown-emscripten|ffi/1294-ffi-cvariadic-abi-wasm32.sx" \
@@ -366,7 +376,32 @@ check_reject "trailing-bytes" "trailing bytes after SIR module" "$work/neg_trail
 check_reject "bad-target" "unsupported target triple" --target sparc64-unknown-solaris "$sample_sir" -o "$work/neg.ll"
 check_reject "missing-output" "usage:" "$sample_sir"
 
-"$SX_BIN" ir-bin --target aarch64-unknown-linux-android21 examples/ffi-jni/1401-ffi-jni-call-02-void.sx -o "$work/neg_jni.sir" >/dev/null
-check_reject "unsupported-op" "unsupported opcode: jni_msg_send" --target aarch64-unknown-linux-android21 "$work/neg_jni.sir" -o "$work/neg.ll"
+python3 - "$work/neg_poison.sir" << 'PY'
+import struct, sys
+out = bytearray()
+out += b"SIR"
+out += struct.pack("<IBBH", 1, 8, 0, 0)
+# Strings: "", "main"
+out += struct.pack("<I", 2)
+out += struct.pack("<I", 0)
+out += struct.pack("<I", 4) + b"main"
+# Types: 18 entries (indices 0..17, with 17 = void)
+out += struct.pack("<I", 18)
+for i in range(18):
+    out += struct.pack("<BIIII", 4, 0, 1, 0, i)
+# Error tags, globals
+out += struct.pack("<II", 0, 0)
+# Functions: 1 function "main" -> void, emittedBody=true, linkage=external
+out += struct.pack("<I", 1)
+out += struct.pack("<IIBBBI", 1, 17, 2, 0, 1, 0)
+# Blocks: 1 block with 2 instructions (poison=111, ret_void=109)
+out += struct.pack("<I", 1)
+out += struct.pack("<IIII", 0, 0, 0, 2)
+out += struct.pack("<BIII", 111, 17, 0, 0)
+out += struct.pack("<BIII", 109, 17, 0, 0)
+with open(sys.argv[1], "wb") as f:
+    f.write(out)
+PY
+check_reject "unsupported-op" "unsupported opcode: poison" "$work/neg_poison.sir" -o "$work/neg.ll"
 
 echo "llvm_parity [negative rejection]: 9/9 checks OK"
