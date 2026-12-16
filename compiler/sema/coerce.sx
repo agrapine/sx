@@ -5,6 +5,7 @@
 @import "compiler/frontend/ast.sx";
 @import "compiler/ir/types.sx";
 @import "compiler/ir/sir.sx";
+@import "compiler/ir/module.sx";
 @import "compiler/sema/ctx.sx";
 @import "compiler/sema/types.sx";
 @import "compiler/sema/format.sx";
@@ -149,41 +150,165 @@ sema_coerce :: scope {
     }
 
     readErrorTag :: (ctx: *sema_ctx.SemaCtx, errVal: sema_ctx.ExprVal) -> u32 {
-        pU32 := ctx.irMod.types.pointerTo(ir_types.TYPE_U32);
-        ptr : u32 = 0;
-        if a := errVal.addrRef {
-            ptr = a;
-        } else {
-            slot := ctx.builder.alloca(errVal.ty);
-            ctx.builder.store(slot, errVal.ref, errVal.ty);
-            ptr = slot;
-        }
-        pErr := ctx.irMod.types.pointerTo(errVal.ty);
-        tagPtr := ctx.builder.conv(.bitcast, ptr, pErr, pU32);
-        return ctx.builder.load(ir_types.TYPE_U32, tagPtr);
+        return ctx.builder.enumTag(ir_types.TYPE_U32, errVal.ref);
     }
 
     buildErrorVal :: (ctx: *sema_ctx.SemaCtx, errTy: u32, tagId: u32, payload: ?sema_ctx.ExprVal) -> u32 {
-        slot := ctx.builder.alloca(errTy);
-        z := ctx.builder.constNull(errTy);
-        ctx.builder.store(slot, z, errTy);
-        pErr := ctx.irMod.types.pointerTo(errTy);
-        pU32 := ctx.irMod.types.pointerTo(ir_types.TYPE_U32);
-        tagPtr := ctx.builder.conv(.bitcast, slot, pErr, pU32);
-        tv := ctx.builder.constInt(ir_types.TYPE_U32, tagId as i64);
-        ctx.builder.store(tagPtr, tv, ir_types.TYPE_U32);
+        tt := *ctx.irMod.types;
+        tagSz := tt.sizeOf(ir_types.TYPE_U32);
         if pay := payload {
-            if pay.ty != ir_types.TYPE_VOID {
-                mpU8 := ctx.irMod.types.manyPointerTo(ir_types.TYPE_U8, null);
+            if pay.ty != ir_types.TYPE_VOID and tt.sizeOf(pay.ty) > 0 and tt.sizeOf(errTy) > tagSz {
+                slot := ctx.builder.alloca(errTy);
+                ctx.builder.store(slot, ctx.builder.constNull(errTy), errTy);
+                pErr := tt.pointerTo(errTy);
+                pU32 := tt.pointerTo(ir_types.TYPE_U32);
+                tagPtr := ctx.builder.conv(.bitcast, slot, pErr, pU32);
+                ctx.builder.store(tagPtr, ctx.builder.constInt(ir_types.TYPE_U32, tagId as i64), ir_types.TYPE_U32);
+                paySlot := ctx.builder.alloca(pay.ty);
+                ctx.builder.store(paySlot, pay.ref, pay.ty);
+                mpU8 := tt.manyPointerTo(ir_types.TYPE_U8, null);
+                pVoid := tt.pointerTo(ir_types.TYPE_VOID);
                 baseB := ctx.builder.conv(.bitcast, slot, pErr, mpU8);
-                c4 := ctx.builder.constInt(ir_types.TYPE_I64, 4);
-                payB := ctx.builder.indexGep(mpU8, baseB, c4);
-                pPay := ctx.irMod.types.pointerTo(pay.ty);
-                payPtr := ctx.builder.conv(.bitcast, payB, mpU8, pPay);
-                ctx.builder.store(payPtr, pay.ref, pay.ty);
+                payB := ctx.builder.indexGep(mpU8, baseB, ctx.builder.constInt(ir_types.TYPE_I64, tagSz as i64));
+                dstVoid := ctx.builder.conv(.bitcast, payB, mpU8, pVoid);
+                srcVoid := ctx.builder.conv(.bitcast, paySlot, tt.pointerTo(pay.ty), pVoid);
+                cntRef := ctx.builder.constInt(ir_types.TYPE_I64, tt.sizeOf(pay.ty) as i64);
+                mcArgs : [3]u32 = .[ dstVoid, srcVoid, cntRef ];
+                _ = ctx.builder.callBuiltin(ir_types.TYPE_VOID, .mem_copy, mcArgs[0..3]);
+                return ctx.builder.load(errTy, slot);
             }
         }
-        return ctx.builder.load(errTy, slot);
+        return ctx.builder.enumInit(errTy, tagId as i64, null);
+    }
+
+    private readErrorPayload :: (ctx: *sema_ctx.SemaCtx, errVal: sema_ctx.ExprVal, payTy: u32) -> u32 {
+        tt := *ctx.irMod.types;
+        tagSz := tt.sizeOf(ir_types.TYPE_U32);
+        errSlot := ctx.builder.alloca(errVal.ty);
+        ctx.builder.store(errSlot, errVal.ref, errVal.ty);
+        outSlot := ctx.builder.alloca(payTy);
+        mpU8 := tt.manyPointerTo(ir_types.TYPE_U8, null);
+        pVoid := tt.pointerTo(ir_types.TYPE_VOID);
+        baseB := ctx.builder.conv(.bitcast, errSlot, tt.pointerTo(errVal.ty), mpU8);
+        payB := ctx.builder.indexGep(mpU8, baseB, ctx.builder.constInt(ir_types.TYPE_I64, tagSz as i64));
+        srcVoid := ctx.builder.conv(.bitcast, payB, mpU8, pVoid);
+        dstVoid := ctx.builder.conv(.bitcast, outSlot, tt.pointerTo(payTy), pVoid);
+        cntRef := ctx.builder.constInt(ir_types.TYPE_I64, tt.sizeOf(payTy) as i64);
+        mcArgs : [3]u32 = .[ dstVoid, srcVoid, cntRef ];
+        _ = ctx.builder.callBuiltin(ir_types.TYPE_VOID, .mem_copy, mcArgs[0..3]);
+        return ctx.builder.load(payTy, outSlot);
+    }
+
+    private isOpenErrorChannel :: (tt: *ir_types.TypeTable, tid: u32) -> bool {
+        if tt.kindOf(tid) != .error_ty { return false; }
+        if tt.meta.items[tid as i64].errorTags.len > 0 { return false; }
+        nm := tt.getString(tt.types.items[tid as i64].name);
+        return nm.len == 0 or slice.equal(nm, "!") or slice.equal(nm, "dyn");
+    }
+
+    private errorTagsSubset :: (tt: *ir_types.TypeTable, fromTy: u32, toTy: u32) -> bool {
+        if sema_types.sameType(tt, fromTy, toTy) { return true; }
+        if isOpenErrorChannel(tt, fromTy) or isOpenErrorChannel(tt, toTy) { return true; }
+        fromTags := tt.meta.items[fromTy as i64].errorTags;
+        toTags := tt.meta.items[toTy as i64].errorTags;
+        fi : i64 = 0;
+        while fi < fromTags.len {
+            ftag := fromTags.items[fi];
+            found := false;
+            ti : i64 = 0;
+            while ti < toTags.len {
+                if toTags.items[ti] == ftag { found = true; break; }
+                ti += 1;
+            }
+            if !found { return false; }
+            fi += 1;
+        }
+        return true;
+    }
+
+    private isBareErrorTagRef :: (ctx: *sema_ctx.SemaCtx, r: u32) -> bool {
+        fid := ctx.builder.cursor.func ?? return false;
+        f : *sir.FuncRec = *ctx.irMod.funcs.items[fid as i64];
+        pLen := f.params.len as u32;
+        if r < pLen { return false; }
+        idx := (r - pLen) as i64;
+        refs : *ir_mod.FuncRefs = *ctx.irMod.funcRefs.items[fid as i64];
+        if idx < 0 or idx >= refs.sites.len { return false; }
+        site := refs.sites.items[idx];
+        ins := f.blocks.items[site.block as i64].insts.items[site.index as i64];
+        return ins.op == .enum_init and ins.optRef == null;
+    }
+
+    private emitErrorEq :: (ctx: *sema_ctx.SemaCtx, lhs: sema_ctx.ExprVal, rhs: sema_ctx.ExprVal, tagOnly: bool, modId: u32, nid: ast.NodeId) -> ?u32 {
+        tt := *ctx.irMod.types;
+        lt := readErrorTag(ctx, lhs);
+        rt := readErrorTag(ctx, rhs);
+        tagsEq := ctx.builder.binOp(.cmp_eq, ir_types.TYPE_BOOL, lt, rt);
+        tagSz := tt.sizeOf(ir_types.TYPE_U32);
+        if tagOnly or tt.sizeOf(lhs.ty) <= tagSz or tt.sizeOf(rhs.ty) <= tagSz {
+            return tagsEq;
+        }
+        lTags := tt.meta.items[lhs.ty as i64].errorTags;
+        rTags := tt.meta.items[rhs.ty as i64].errorTags;
+        sharedPayTags := List(u32){};
+        defer sharedPayTags.deinit();
+        sameTy := sema_types.sameType(tt, lhs.ty, rhs.ty);
+        li : i64 = 0;
+        while li < lTags.len {
+            m := lTags.items[li];
+            payTy := tt.errorTags.items[m as i64].payloadTy;
+            if payTy != ir_types.TYPE_VOID and tt.sizeOf(payTy) > 0 {
+                inR := sameTy;
+                if !inR {
+                    ri : i64 = 0;
+                    while ri < rTags.len {
+                        if rTags.items[ri] == m { inR = true; break; }
+                        ri += 1;
+                    }
+                }
+                if inR {
+                    sharedPayTags.append(m);
+                }
+            }
+            li += 1;
+        }
+        if sharedPayTags.len == 0 {
+            return tagsEq;
+        }
+        noTys : [0]u32 = .[];
+        noArgs : [0]u32 = .[];
+        bTys : [1]u32 = .[ ir_types.TYPE_BOOL ];
+        sameBlk := ctx.builder.appendBlock(ctx.nextBlockName("erreq.same"), noTys[0..0]);
+        mergeBlk := ctx.builder.appendBlock(ctx.nextBlockName("erreq.merge"), bTys[0..1]);
+        falseArg : [1]u32 = .[ ctx.builder.constBool(false) ];
+        ctx.builder.condBr(tagsEq, sameBlk, noArgs[0..0], mergeBlk, falseArg[0..1]);
+
+        ctx.builder.switchToBlock(sameBlk);
+        mi : i64 = 0;
+        while mi < sharedPayTags.len {
+            m := sharedPayTags.items[mi];
+            payTy := tt.errorTags.items[m as i64].payloadTy;
+            liveBlk := ctx.builder.appendBlock(ctx.nextBlockName("erreq.member"), noTys[0..0]);
+            nextBlk := ctx.builder.appendBlock(ctx.nextBlockName("erreq.next"), noTys[0..0]);
+            mConst := ctx.builder.constInt(ir_types.TYPE_U32, m as i64);
+            isM := ctx.builder.binOp(.cmp_eq, ir_types.TYPE_BOOL, lt, mConst);
+            ctx.builder.condBr(isM, liveBlk, noArgs[0..0], nextBlk, noArgs[0..0]);
+
+            ctx.builder.switchToBlock(liveBlk);
+            pl := readErrorPayload(ctx, lhs, payTy);
+            pr := readErrorPayload(ctx, rhs, payTy);
+            peq := emitValueEq(ctx, sema_ctx.ExprVal{ ref = pl, ty = payTy }, sema_ctx.ExprVal{ ref = pr, ty = payTy }, modId, nid) ?? return null;
+            pArg : [1]u32 = .[ peq ];
+            ctx.builder.br(mergeBlk, pArg[0..1]);
+
+            ctx.builder.switchToBlock(nextBlk);
+            mi += 1;
+        }
+        trueArg : [1]u32 = .[ ctx.builder.constBool(true) ];
+        ctx.builder.br(mergeBlk, trueArg[0..1]);
+
+        ctx.builder.switchToBlock(mergeBlk);
+        return ctx.builder.blockParam(ir_types.TYPE_BOOL, mergeBlk, 0);
     }
 
     intFitsTarget :: (tt: *ir_types.TypeTable, iv: i64, targetTy: u32) -> bool {
@@ -374,29 +499,65 @@ sema_coerce :: scope {
             fTr := tt.types.items[targetTy as i64];
             valTy := fTr.elemTy;
             errTy := fTr.auxTy;
-            inner := coerceVal(ctx, val, valTy, modId, nid) ?? return null;
-            zErr := ctx.builder.constNull(errTy);
-            valTr := tt.types.items[valTy as i64];
-            if valTr.kind == .void {
-                fs : [2]u32 = .[ ctx.builder.constNull(ir_types.TYPE_VOID), zErr ];
-                r := ctx.builder.structInit(targetTy, fs[0..2]);
-                return sema_ctx.ExprVal{ ref = r, ty = targetTy };
-            } else if valTr.kind == .struct_ty and valTr.isAnon {
-                fs := List(u32).withCapacity(valTr.fields.len + 1);
-                fi : i64 = 0;
-                while fi < valTr.fields.len {
-                    fv := ctx.builder.structGet(valTr.fields.items[fi].ty, inner.ref, fi as u32, valTy);
-                    fs.append(fv);
-                    fi += 1;
+            if fk == .failable {
+                sTr := tt.types.items[val.ty as i64];
+                if sema_types.sameType(tt, sTr.elemTy, valTy) {
+                    sValTr := tt.types.items[sTr.elemTy as i64];
+                    if sValTr.kind == .void {
+                        sErr := ctx.builder.structGet(sTr.auxTy, val.ref, 1, val.ty);
+                        cErr := coerceVal(ctx, sema_ctx.ExprVal{ ref = sErr, ty = sTr.auxTy }, errTy, modId, nid) ?? return null;
+                        fs : [2]u32 = .[ ctx.builder.constNull(ir_types.TYPE_VOID), cErr.ref ];
+                        return sema_ctx.ExprVal{ ref = ctx.builder.structInit(targetTy, fs[0..2]), ty = targetTy };
+                    } else if sValTr.kind == .struct_ty and sValTr.isAnon {
+                        fs := List(u32).withCapacity(sValTr.fields.len + 1);
+                        defer fs.deinit();
+                        fi : i64 = 0;
+                        while fi < sValTr.fields.len {
+                            fv := ctx.builder.structGet(sValTr.fields.items[fi].ty, val.ref, fi as u32, val.ty);
+                            fs.append(fv);
+                            fi += 1;
+                        }
+                        sErr := ctx.builder.structGet(sTr.auxTy, val.ref, sValTr.fields.len as u32, val.ty);
+                        cErr := coerceVal(ctx, sema_ctx.ExprVal{ ref = sErr, ty = sTr.auxTy }, errTy, modId, nid) ?? return null;
+                        fs.append(cErr.ref);
+                        return sema_ctx.ExprVal{ ref = ctx.builder.structInit(targetTy, fs.items), ty = targetTy };
+                    } else {
+                        sv := ctx.builder.structGet(sTr.elemTy, val.ref, 0, val.ty);
+                        sErr := ctx.builder.structGet(sTr.auxTy, val.ref, 1, val.ty);
+                        cErr := coerceVal(ctx, sema_ctx.ExprVal{ ref = sErr, ty = sTr.auxTy }, errTy, modId, nid) ?? return null;
+                        fs : [2]u32 = .[ sv, cErr.ref ];
+                        return sema_ctx.ExprVal{ ref = ctx.builder.structInit(targetTy, fs[0..2]), ty = targetTy };
+                    }
                 }
-                fs.append(zErr);
-                r := ctx.builder.structInit(targetTy, fs.items);
-                fs.deinit();
-                return sema_ctx.ExprVal{ ref = r, ty = targetTy };
+            } else if valTy == ir_types.TYPE_VOID {
+                if val.ty == ir_types.TYPE_VOID {
+                    zErr := ctx.builder.constNull(errTy);
+                    fs : [2]u32 = .[ ctx.builder.constNull(ir_types.TYPE_VOID), zErr ];
+                    return sema_ctx.ExprVal{ ref = ctx.builder.structInit(targetTy, fs[0..2]), ty = targetTy };
+                } else if fk == .error_ty {
+                    cErr := coerceVal(ctx, val, errTy, modId, nid) ?? return null;
+                    fs : [2]u32 = .[ ctx.builder.constNull(ir_types.TYPE_VOID), cErr.ref ];
+                    return sema_ctx.ExprVal{ ref = ctx.builder.structInit(targetTy, fs[0..2]), ty = targetTy };
+                }
             } else {
-                fs : [2]u32 = .[ inner.ref, zErr ];
-                r := ctx.builder.structInit(targetTy, fs[0..2]);
-                return sema_ctx.ExprVal{ ref = r, ty = targetTy };
+                inner := coerceVal(ctx, val, valTy, modId, nid) ?? return null;
+                zErr := ctx.builder.constNull(errTy);
+                valTr := tt.types.items[valTy as i64];
+                if valTr.kind == .struct_ty and valTr.isAnon {
+                    fs := List(u32).withCapacity(valTr.fields.len + 1);
+                    defer fs.deinit();
+                    fi : i64 = 0;
+                    while fi < valTr.fields.len {
+                        fv := ctx.builder.structGet(valTr.fields.items[fi].ty, inner.ref, fi as u32, valTy);
+                        fs.append(fv);
+                        fi += 1;
+                    }
+                    fs.append(zErr);
+                    return sema_ctx.ExprVal{ ref = ctx.builder.structInit(targetTy, fs.items), ty = targetTy };
+                } else {
+                    fs : [2]u32 = .[ inner.ref, zErr ];
+                    return sema_ctx.ExprVal{ ref = ctx.builder.structInit(targetTy, fs[0..2]), ty = targetTy };
+                }
             }
         }
 
@@ -487,7 +648,7 @@ sema_coerce :: scope {
                     fi := ctx.funcs.items[fid as i64];
                     uStart : i64 = if fi.hasImplicitCtx then 1 else 0;
                     userParams := fi.paramTys.items[uStart .. fi.paramTys.len];
-                    if !sema_closure.closureSigMatches(tt, userParams, fi.retTy, targetTy) {
+                    if fi.isCVariadic or !sema_closure.closureSigMatches(tt, userParams, fi.retTy, targetTy) {
                         ctx.setErrAt(modId, nid, concat("cannot convert '", concat(tt.formatTypeName(val.ty), concat("' to '", concat(tt.formatTypeName(targetTy), "': function signatures differ")))));
                         return null;
                     }
@@ -495,12 +656,14 @@ sema_coerce :: scope {
                     cl := ctx.builder.closureCreate(targetTy, wfid, null);
                     return sema_ctx.ExprVal{ ref = cl, ty = targetTy };
                 } else {
-                    uStart : i64 = if ctx.irMod.hasImplicitCtx and fTr.params.len > 0 then 1 else 0;
-                    userParams := fTr.params.items[uStart .. fTr.params.len];
-                    if !sema_closure.closureSigMatches(tt, userParams, fTr.elemTy, targetTy) {
+                    if tt.meta.items[val.ty as i64].isCVariadic or !sema_closure.closureSigMatches(tt, fTr.params.items, fTr.elemTy, targetTy) {
                         ctx.setErrAt(modId, nid, concat("cannot convert '", concat(tt.formatTypeName(val.ty), concat("' to '", concat(tt.formatTypeName(targetTy), "': function signatures differ")))));
                         return null;
                     }
+                    wfid := sema_closure.ensureIndirectFnClosureWrapper(ctx, val.ty, targetTy);
+                    envWord := ctx.builder.conv(.bitcast, val.ref, val.ty, pVoid);
+                    cl := ctx.builder.closureCreate(targetTy, wfid, envWord);
+                    return sema_ctx.ExprVal{ ref = cl, ty = targetTy };
                 }
             }
         }
@@ -697,34 +860,11 @@ sema_coerce :: scope {
         }
 
         if fk == .error_ty and tk == .error_ty {
-            fromTags := tt.meta.items[val.ty as i64].errorTags;
-            toTags := tt.meta.items[targetTy as i64].errorTags;
-            if toTags.len > 0 and fromTags.len > 0 {
-                fi : i64 = 0;
-                while fi < fromTags.len {
-                    ftag := fromTags.items[fi];
-                    found := false;
-                    ti : i64 = 0;
-                    while ti < toTags.len {
-                        if toTags.items[ti] == ftag { found = true; break; }
-                        ti += 1;
-                    }
-                    if !found {
-                        ctx.setErrAt(modId, nid, concat("error member is not in target error set '", concat(tt.formatTypeName(targetTy), "'")));
-                        return null;
-                    }
-                    fi += 1;
-                }
+            if !errorTagsSubset(tt, val.ty, targetTy) {
+                ctx.setErrAt(modId, nid, concat("error member is not in target error set '", concat(tt.formatTypeName(targetTy), "'")));
+                return null;
             }
-            tag := readErrorTag(ctx, val);
-            ev := buildErrorVal(ctx, targetTy, 0, null);
-            slot := ctx.builder.alloca(targetTy);
-            ctx.builder.store(slot, ev, targetTy);
-            pT := tt.pointerTo(targetTy);
-            pU32 := tt.pointerTo(ir_types.TYPE_U32);
-            tPtr := ctx.builder.conv(.bitcast, slot, pT, pU32);
-            ctx.builder.store(tPtr, tag, ir_types.TYPE_U32);
-            res := ctx.builder.load(targetTy, slot);
+            res := ctx.builder.conv(.bitcast, val.ref, val.ty, targetTy);
             return sema_ctx.ExprVal{ ref = res, ty = targetTy };
         }
 
@@ -1242,6 +1382,10 @@ sema_coerce :: scope {
             tv := ctx.builder.enumTag(tagTy, val.ref);
             return emitExplicitCast(ctx, sema_ctx.ExprVal{ ref = tv, ty = tagTy }, targetTy, modId, nid);
         }
+        if fk == .error_ty and tt.isInt(targetTy) {
+            tagVal := readErrorTag(ctx, val);
+            return emitExplicitCast(ctx, sema_ctx.ExprVal{ ref = tagVal, ty = ir_types.TYPE_U32 }, targetTy, modId, nid);
+        }
         if tt.isInt(val.ty) and tk == .enum_ty {
             tagTy := tt.types.items[targetTy as i64].elemTy;
             c := emitExplicitCast(ctx, val, tagTy, modId, nid) ?? return null;
@@ -1457,9 +1601,11 @@ sema_coerce :: scope {
             return ctx.builder.binOp(.cmp_eq, ir_types.TYPE_BOOL, lt, rt);
         }
         if k == .error_ty {
-            lt := readErrorTag(ctx, lhs);
-            rt := readErrorTag(ctx, rhs);
-            return ctx.builder.binOp(.cmp_eq, ir_types.TYPE_BOOL, lt, rt);
+            return emitErrorEq(ctx, lhs, rhs, false, modId, nid);
+        }
+        if k == .optional {
+            eqV := emitBinaryOp(ctx, .eq, lhs, rhs, modId, nid) ?? return null;
+            return eqV.ref;
         }
         if k == .struct_ty {
             tr := tt.types.items[ty as i64];
@@ -1685,45 +1831,14 @@ sema_coerce :: scope {
         }
 
         if (op == .eq or op == .neq) and tt.kindOf(lhs.ty) == .error_ty and tt.kindOf(rhs.ty) == .error_ty {
-            lTags := tt.meta.items[lhs.ty as i64].errorTags;
-            rTags := tt.meta.items[rhs.ty as i64].errorTags;
-            if !sema_types.sameType(tt, lhs.ty, rhs.ty) and lTags.len > 0 and rTags.len > 0 {
-                lInR := true;
-                li : i64 = 0;
-                while li < lTags.len {
-                    found := false;
-                    ri : i64 = 0;
-                    while ri < rTags.len {
-                        if lTags.items[li] == rTags.items[ri] { found = true; break; }
-                        ri += 1;
-                    }
-                    if !found { lInR = false; break; }
-                    li += 1;
-                }
-                rInL := lInR;
-                if !rInL {
-                    rInL = true;
-                    ri : i64 = 0;
-                    while ri < rTags.len {
-                        found := false;
-                        li2 : i64 = 0;
-                        while li2 < lTags.len {
-                            if rTags.items[ri] == lTags.items[li2] { found = true; break; }
-                            li2 += 1;
-                        }
-                        if !found { rInL = false; break; }
-                        ri += 1;
-                    }
-                }
-                if !lInR and !rInL {
-                    ctx.setErrAt(modId, nid, concat("error channels '", concat(tt.formatTypeName(lhs.ty), concat("' and '", concat(tt.formatTypeName(rhs.ty), "' do not compare")))));
-                    return null;
-                }
+            if !errorTagsSubset(tt, lhs.ty, rhs.ty) and !errorTagsSubset(tt, rhs.ty, lhs.ty) {
+                ctx.setErrAt(modId, nid, concat("error channels '", concat(tt.formatTypeName(lhs.ty), concat("' and '", concat(tt.formatTypeName(rhs.ty), "' do not compare")))));
+                return null;
             }
-            lt := readErrorTag(ctx, lhs);
-            rt := readErrorTag(ctx, rhs);
-            cmpOp := if op == .eq then sir.OpCode.cmp_eq else sir.OpCode.cmp_ne;
-            return sema_ctx.ExprVal{ ref = ctx.builder.binOp(cmpOp, ir_types.TYPE_BOOL, lt, rt), ty = ir_types.TYPE_BOOL };
+            tagOnly := isBareErrorTagRef(ctx, lhs.ref) or isBareErrorTagRef(ctx, rhs.ref);
+            eqRef := emitErrorEq(ctx, lhs, rhs, tagOnly, modId, nid) ?? return null;
+            res := if op == .eq then eqRef else ctx.builder.unOp(.bool_not, ir_types.TYPE_BOOL, eqRef);
+            return sema_ctx.ExprVal{ ref = res, ty = ir_types.TYPE_BOOL };
         }
 
         if (op == .eq or op == .neq or op == .lt or op == .lte or op == .gt or op == .gte) and
