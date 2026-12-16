@@ -15,6 +15,7 @@
 @import "compiler/sema/interface.sx";
 @import "compiler/sema/decl.sx";
 @import "compiler/sema/expr.sx";
+@import "compiler/sema/control.sx";
 
 sema_stmt :: scope {
     PlaceKind :: enum u8 {
@@ -55,8 +56,51 @@ sema_stmt :: scope {
         return "pack has no runtime value — a pack is comptime-only and can't be used as a value here";
     }
 
+    private PackCapture :: struct {
+        localIdx: i64 = 0;
+        packName: string = "";
+    }
+
+    private PackCaptureFrame :: struct {
+        fid: u32 = 0;
+        items: *List(PackCapture);
+        prev: ?*PackCaptureFrame = null;
+    }
+
+    private activePackCaptures : ?*PackCaptureFrame = null;
+
+    packCaptureName :: (ctx: *sema_ctx.SemaCtx, name: string) -> ?string {
+        if !ctx.fnState.active { return null; }
+        localIdx : ?i64 = null;
+        li := ctx.fnState.locals.len;
+        while li > 0 {
+            li -= 1;
+            if slice.equal(ctx.fnState.locals.items[li].name, name) {
+                localIdx = li;
+                break;
+            }
+        }
+        wantIdx := localIdx ?? return null;
+        cur := activePackCaptures;
+        while cur != null {
+            fr := cur?!;
+            if fr.fid == ctx.fnState.fid {
+                i := fr.items.len;
+                while i > 0 {
+                    i -= 1;
+                    if fr.items.items[i].localIdx == wantIdx {
+                        return fr.items.items[i].packName;
+                    }
+                }
+            }
+            cur = fr.prev;
+        }
+        return null;
+    }
+
     runDefersDownTo :: (ctx: *sema_ctx.SemaCtx, targetDepth: i64) {
         // Keep defers on the stack because other exit paths from this scope also run them.
+        localsMark := if targetDepth > 0 and targetDepth <= ctx.fnState.scopeMarks.len then ctx.fnState.scopeMarks.items[targetDepth - 1] else ctx.fnState.locals.len;
         i := ctx.fnState.defers.len;
         while i > 0 {
             i -= 1;
@@ -66,20 +110,25 @@ sema_stmt :: scope {
             savedMod := ctx.fnState.modId;
             savedScope := ctx.fnState.scopeId;
             savedPres := ctx.fnState.provenPresent;
+            savedNoErr := sema_control.cloneStringList(*ctx.fnState.provenNoErr);
             deferPres := List(?string).withCapacity(d.provenPresent.len);
             pi : i64 = 0;
             while pi < d.provenPresent.len {
                 deferPres.append(d.provenPresent.items[pi]);
                 pi += 1;
             }
+            sema_control.intersectProvenPresentInto(*deferPres, *savedPres);
             ctx.fnState.modId = d.modId;
             ctx.fnState.scopeId = d.scopeId;
             ctx.fnState.provenPresent = deferPres;
             lowerStmt(ctx, d.nodeId);
             ctx.fnState.provenPresent.deinit();
             ctx.fnState.provenPresent = savedPres;
+            sema_control.replaceStringList(*ctx.fnState.provenNoErr, *savedNoErr);
+            savedNoErr.deinit();
             ctx.fnState.modId = savedMod;
             ctx.fnState.scopeId = savedScope;
+            sema_control.endDeferProof(ctx, d, localsMark);
         }
     }
 
@@ -284,6 +333,7 @@ sema_stmt :: scope {
             case .field_access: |idx| {
                 fa := tree.fieldAccesses.items[idx as i64];
                 if fa.is_optional { return null; }
+                if !sema_expr.checkPackElemField(ctx, tree, fa.object, fa.field, modId, nid) { return null; }
                 rootIsLocal := false;
                 if rn := dotPathRootName(tree, nid) {
                     rootIsLocal = ctx.lookupLocal(rn) != null;
@@ -2766,6 +2816,16 @@ sema_stmt :: scope {
             ctx.fnState.subst = savedSubst.clone();
             ctx.pushScope();
             iterDepth := ctx.scopeDepth();
+            iterPackCaps := List(PackCapture){};
+            defer iterPackCaps.deinit();
+            savedPackCaps := activePackCaptures;
+            packFrame := PackCaptureFrame{
+                fid = ctx.fnState.fid,
+                items = *iterPackCaps,
+                prev = savedPackCaps,
+            };
+            activePackCaptures = *packFrame;
+            defer { activePackCaptures = savedPackCaps; }
 
             ci = 0;
             while ci < fe.captures.len {
@@ -2788,6 +2848,7 @@ sema_stmt :: scope {
                                     slot := ctx.builder.alloca(pe.ty);
                                     ctx.builder.store(slot, pe.ref, pe.ty);
                                     ctx.addLocal(sema_ctx.LocalVar{ name = cap.name, ty = pe.ty, ptrRef = slot });
+                                    iterPackCaps.append(PackCapture{ localIdx = ctx.fnState.locals.len - 1, packName = it.packName });
                                 }
                             }
                             case .type_pack_it: {
