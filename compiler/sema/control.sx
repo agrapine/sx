@@ -2332,6 +2332,9 @@ sema_control :: scope {
                 if et := expectedTy {
                     if et == ir_types.TYPE_VOID { wantsValue = false; }
                 }
+                if wantsValue and isFnBody and ctx.fnState.hasNamedReturns and isVoidStatementTail(ctx, modId, ctx.fnState.scopeId, lastNode, *ctx.fnState.subst) {
+                    wantsValue = false;
+                }
                 if wantsValue {
                     resOpt := sema_expr.lowerExpr(ctx, lastNode, expectedTy);
                     if r := resOpt {
@@ -2838,6 +2841,158 @@ sema_control :: scope {
                 return null;
             }
             else: return null;
+        }
+    }
+
+    private isDivergingTail :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, subst: *sema_ctx.TypeSubst) -> bool {
+        tree := ctx.treeOf(modId);
+        if stmtStaticallyDiverges(tree, nid) { return true; }
+        match tree.nodes.items[nid as i64].data {
+            case .call: |_| {
+                if ty := sema_decl.inferNodeType(ctx, modId, scopeId, nid, subst) {
+                    return ty == ir_types.TYPE_NORETURN;
+                }
+                return false;
+            }
+            case .block: |bIdx| {
+                bk := tree.blocks.items[bIdx as i64];
+                si : u32 = 0;
+                while si < bk.stmts.len {
+                    if isDivergingTail(ctx, modId, scopeId, tree.nodeIds.items[(bk.stmts.start + si) as i64], subst) {
+                        return true;
+                    }
+                    si += 1;
+                }
+                return false;
+            }
+            else: return false;
+        }
+    }
+
+    private isVoidStatementTail :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, subst: *sema_ctx.TypeSubst) -> bool {
+        tree := ctx.treeOf(modId);
+        if isDeclOrVoidStmt(tree, nid) { return true; }
+        match tree.nodes.items[nid as i64].data {
+            case .block: |bIdx| {
+                bk := tree.blocks.items[bIdx as i64];
+                if bk.stmts.len == 0 or !bk.produces_value { return true; }
+                savedPres := ctx.cloneProvenPresent();
+                defer savedPres.deinit();
+                ctx.pushScope();
+                res := false;
+                diverged := false;
+                si : u32 = 0;
+                while si + 1 < bk.stmts.len {
+                    sn := tree.nodeIds.items[(bk.stmts.start + si) as i64];
+                    if isDivergingTail(ctx, modId, scopeId, sn, subst) {
+                        diverged = true;
+                        break;
+                    }
+                    bindInferBlockStmt(ctx, modId, scopeId, sn, subst);
+                    si += 1;
+                }
+                if !diverged {
+                    lastNode := tree.nodeIds.items[(bk.stmts.start + bk.stmts.len - 1) as i64];
+                    if !isDivergingTail(ctx, modId, scopeId, lastNode, subst) {
+                        res = isVoidStatementTail(ctx, modId, scopeId, lastNode, subst);
+                    }
+                }
+                ctx.popScope();
+                replaceProvenPresent(ctx, *savedPres);
+                return res;
+            }
+            case .if_expr: |ifIdx| {
+                ie := tree.ifExprs.items[ifIdx as i64];
+                if ie.else_branch == null { return !ie.is_inline; }
+                eb := ie.else_branch?!;
+                if ie.is_comptime {
+                    cv := evalInlineConst(ctx, modId, scopeId, ie.condition, subst);
+                    if ctx.hasErr() { return false; }
+                    match cv {
+                        case .bool_v: |b| return isVoidStatementTail(ctx, modId, scopeId, if b then ie.then_branch else eb, subst);
+                        case .int_v: |iv| return isVoidStatementTail(ctx, modId, scopeId, if iv != 0 then ie.then_branch else eb, subst);
+                        case .uint_v: |uv| return isVoidStatementTail(ctx, modId, scopeId, if uv != 0 then ie.then_branch else eb, subst);
+                        else: {}
+                    }
+                } else if ie.binding_name == null {
+                    if cBool := tryConstBoolCondition(ctx, modId, scopeId, ie.condition, subst) {
+                        return isVoidStatementTail(ctx, modId, scopeId, if cBool then ie.then_branch else eb, subst);
+                    }
+                }
+                tDiv := isDivergingTail(ctx, modId, scopeId, ie.then_branch, subst);
+                eDiv := isDivergingTail(ctx, modId, scopeId, eb, subst);
+                tVoid := !tDiv and isVoidStatementTail(ctx, modId, scopeId, ie.then_branch, subst);
+                eVoid := !eDiv and isVoidStatementTail(ctx, modId, scopeId, eb, subst);
+                return (tVoid or tDiv) and (eVoid or eDiv) and (tVoid or eVoid);
+            }
+            case .match_expr: |mIdx| {
+                me := tree.matchExprs.items[mIdx as i64];
+                if me.is_comptime {
+                    hvSubj := imports.evalHostExpr(tree, me.subject, ctx.graph.target);
+                    isHostTag := false;
+                    match hvSubj {
+                        case .os_tag: |_| { isHostTag = true; }
+                        case .arch_tag: |_| { isHostTag = true; }
+                        else: {}
+                    }
+                    if isHostTag {
+                        chosenHost : ?ast.NodeId = null;
+                        elseHost : ?ast.NodeId = null;
+                        ai : u32 = 0;
+                        while ai < me.arms.len {
+                            arm := tree.matchArms.items[(me.arms.start + ai) as i64];
+                            if pat := arm.pattern {
+                                if chosenHost == null and imports.hostMatchHit(tree, hvSubj, pat, ctx.graph.target) {
+                                    chosenHost = arm.body;
+                                }
+                            } else {
+                                elseHost = arm.body;
+                            }
+                            ai += 1;
+                        }
+                        if b := chosenHost { return isVoidStatementTail(ctx, modId, scopeId, b, subst); }
+                        if eb := elseHost { return isVoidStatementTail(ctx, modId, scopeId, eb, subst); }
+                        return true;
+                    }
+                    subj := evalInlineConst(ctx, modId, scopeId, me.subject, subst);
+                    if ctx.hasErr() { return false; }
+                    match subj {
+                        case .none: {}
+                        else: {
+                            pick := selectInlineMatchArm(ctx, modId, scopeId, me.arms, subj, false);
+                            defer pick.deinit();
+                            if ctx.hasErr() { return false; }
+                            if b := pick.chosen {
+                                substMark := pushTypePatternBindings(subst, *pick.bindings);
+                                res := isVoidStatementTail(ctx, modId, scopeId, b, subst);
+                                popTypePatternBindings(subst, substMark);
+                                return res;
+                            }
+                            if eb := pick.elseBody { return isVoidStatementTail(ctx, modId, scopeId, eb, subst); }
+                            return true;
+                        }
+                    }
+                }
+                anyVoid := false;
+                ai : u32 = 0;
+                while ai < me.arms.len {
+                    arm := tree.matchArms.items[(me.arms.start + ai) as i64];
+                    if isDivergingTail(ctx, modId, scopeId, arm.body, subst) {
+                        ai += 1;
+                        continue;
+                    }
+                    if !isVoidStatementTail(ctx, modId, scopeId, arm.body, subst) { return false; }
+                    anyVoid = true;
+                    ai += 1;
+                }
+                return anyVoid;
+            }
+            else: {
+                if ty := inferBranchType(ctx, modId, scopeId, nid, subst) {
+                    return ty == ir_types.TYPE_VOID;
+                }
+                return false;
+            }
         }
     }
 
