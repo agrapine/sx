@@ -807,6 +807,59 @@ if [ "$remap_anon_out" != "u1=__anon eq1=true u2=__anon eq2=true s2=8 e2=__anon 
     exit 1
 fi
 
+cat > "$REMAP_DIR/param_iface.sx" << 'EOF'
+@import "modules/std.sx";
+@import "modules/build.sx";
+
+VL :: interface(T: Type) {
+    get :: (self: *Self) -> T;
+}
+
+Buf :: interface(N: i64) {
+    data :: (self: *Self) -> [N]u8;
+}
+
+postLink :: (opts: *@BuildOptions) -> bool {
+    s1 := struct { f: VL(i64); };
+    s2 := struct { b: Buf(4); };
+    print("vl={} sz1={} eq1={} buf={} sz2={} eq2={}\n",
+        @typeName(opts.fnTy), @sizeOf(opts.fnTy), opts.fnTy == s1,
+        @typeName(opts.closTy), @sizeOf(opts.closTy), opts.closTy == s2);
+    true
+}
+
+step1 :: () -> bool {
+    s1 := struct { f: VL(i64); };
+    s2 := struct { b: Buf(4); };
+    @buildOptions().fnTy = s1;
+    @buildOptions().closTy = s2;
+    @onBuild(postLink);
+    true
+}
+
+step2 :: () -> bool {
+    LATER == 1
+}
+
+inline if @run step2() {
+    OK :: 1;
+}
+
+inline if @run step1() {
+    LATER :: 1;
+}
+
+main :: () -> i32 {
+    print("{}\n", OK);
+    0
+}
+EOF
+remap_param_iface_out="$(SX_STDLIB_PATH="$REMAP_DIR/std" "$WORK/sx-boot" build "$REMAP_DIR/param_iface.sx" -o "$REMAP_DIR/param_iface_out" 2>/dev/null)"
+if [ "$remap_param_iface_out" != "vl=struct sz1=24 eq1=true buf=struct sz2=24 eq2=true" ]; then
+    echo "FAIL [build_opt_remap_param_iface]: got '$remap_param_iface_out'" >&2
+    exit 1
+fi
+
 cat > "$REMAP_DIR/empty_err_union.sx" << 'EOF'
 @import "modules/std.sx";
 @import "modules/build.sx";
@@ -890,6 +943,8 @@ fi
 cat > "$REMAP_DIR/fixture.sx" << 'EOF'
 ErrA :: error { Alpha; Beta: i64; }
 ErrB :: error { Gamma; }
+VL :: interface(T: Type) { get :: (self: *Self) -> T; }
+Buf :: interface(N: i64) { data :: (self: *Self) -> [N]u8; }
 id :: ($T: Type, x: T) -> T { x }
 main :: () -> i32 { 0 }
 EOF
@@ -1022,6 +1077,31 @@ main :: () -> i32 {
     check(dst.irMod.types.meta.items[dstAnonEnum as i64].layoutTy != null, "anon enum layoutTy");
     dstEnumInfo := dst.enumInfoFor(dstAnonEnum) ?? { check(false, "dst anon enum info"); return 1; };
     check(dstEnumInfo.isAnon and dstEnumInfo.elseName != null, "dst anon enum metadata");
+
+    vlDecl := syms.lookup(rootScope, "VL")?!;
+    vlSrcArgs : [1]sema_ctx.GenericArg = .[ .ty(srcFail) ];
+    srcVL := sema_types.ensureInterfaceTypeGeneric(*src, vlDecl.modId, vlDecl.scopeId, vlDecl.nodeId, vlSrcArgs[0..1])?!;
+    dstVL := sema_lower.remapTypeId(*src, *dst, srcVL) ?? { check(false, "remap param interface ty"); return 1; };
+    dstVLInfo := dst.interfaceInfoFor(dstVL) ?? { check(false, "dst param interface ty info"); return 1; };
+    check(dstVLInfo.genericArgs.len == 1, "dst param interface ty arg count");
+    match dstVLInfo.genericArgs.items[0] {
+        case .ty: |t| { check(t == dstFail, "dst param interface ty arg remapped"); }
+        else: { check(false, "dst param interface ty arg variant"); }
+    }
+    vlBadArgs : [1]sema_ctx.GenericArg = .[ .ty(orphanStruct) ];
+    srcBadVL := sema_types.ensureInterfaceTypeGeneric(*src, vlDecl.modId, vlDecl.scopeId, vlDecl.nodeId, vlBadArgs[0..1])?!;
+    check(sema_lower.remapTypeId(*src, *dst, srcBadVL) == null, "unremappable param interface arg returns null");
+
+    bufDecl := syms.lookup(rootScope, "Buf")?!;
+    bufSrcArgs : [1]sema_ctx.GenericArg = .[ .int_v(4) ];
+    srcBuf := sema_types.ensureInterfaceTypeGeneric(*src, bufDecl.modId, bufDecl.scopeId, bufDecl.nodeId, bufSrcArgs[0..1])?!;
+    dstBuf := sema_lower.remapTypeId(*src, *dst, srcBuf) ?? { check(false, "remap param interface int"); return 1; };
+    dstBufInfo := dst.interfaceInfoFor(dstBuf) ?? { check(false, "dst param interface int info"); return 1; };
+    check(dstBufInfo.genericArgs.len == 1, "dst param interface int arg count");
+    match dstBufInfo.genericArgs.items[0] {
+        case .int_v: |v| { check(v == 4, "dst param interface int arg value"); }
+        else: { check(false, "dst param interface int arg variant"); }
+    }
 
     idDecl := syms.lookup(rootScope, "id")?!;
     emptySub := sema_ctx.TypeSubst{};
