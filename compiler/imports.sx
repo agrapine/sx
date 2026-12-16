@@ -31,6 +31,20 @@ imports :: scope {
         };
     }
 
+    private DARWIN_DIRENT_NAME_OFF : i64 : 21;
+
+    inline if @host.os != .linux {
+        inline if @host.os == .macos and @host.arch == .x86_64 {
+            private cOpendir :: (path: [*:0]u8) -> ?*void @extern(c.libc, "opendir$INODE64");
+            private cReaddir :: (dir: *void) -> ?[*]u8 @extern(c.libc, "readdir$INODE64");
+        } else {
+            private cOpendir :: (path: [*:0]u8) -> ?*void @extern(c.libc, "opendir");
+            private cReaddir :: (dir: *void) -> ?[*]u8 @extern(c.libc, "readdir");
+        }
+        private cClosedir :: (dir: *void) -> i32 @extern(c.libc, "closedir");
+        private cGetcwd :: (buf: [*]u8, size: usize) -> ?[*]u8 @extern(c.libc, "getcwd");
+    }
+
     dirName :: (path: string) -> string {
         return cimport.dirName(path);
     }
@@ -41,6 +55,155 @@ imports :: scope {
 
     lexicalNormalize :: (path: string) -> string {
         return cimport.lexicalNormalize(path);
+    }
+
+    private strLess :: (a: string, b: string) -> bool {
+        n := if a.len < b.len then a.len else b.len;
+        i : i64 = 0;
+        while i < n {
+            if a[i] != b[i] { return a[i] < b[i]; }
+            i += 1;
+        }
+        return a.len < b.len;
+    }
+
+    private sortStrings :: (items: []string) {
+        i : i64 = 1;
+        while i < items.len {
+            key := items[i];
+            j := i;
+            while j > 0 and strLess(key, items[j - 1]) {
+                items[j] = items[j - 1];
+                j -= 1;
+            }
+            items[j] = key;
+            i += 1;
+        }
+    }
+
+    private getCwd :: () -> ?string {
+        buf := mem.alloc(context.allocator, u8, 4096);
+        defer mem.free(context.allocator, buf);
+        inline if @host.os == .linux {
+            cwdNum : i64 = 17;
+            inline if @host.arch == .x86_64 { cwdNum = 79; }
+            rc := cimport.linuxSyscall(cwdNum, @reinterpret(usize, buf.ptr) as i64, 4096, 0, 0, 0, 0);
+            if rc <= 0 { return null; }
+        } else {
+            _ = cGetcwd(buf.ptr, 4096) ?? return null;
+        }
+        n : i64 = 0;
+        while n < 4096 and buf[n] != 0 { n += 1; }
+        if n == 0 { return null; }
+        return lexicalNormalize(buf[0..n]);
+    }
+
+    canonicalizePath :: (path: string, cwd: ?string) -> string {
+        norm := lexicalNormalize(path);
+        if norm.len > 0 and norm[0] == '/' {
+            if normCwd := cwd {
+                if slice.equal(norm, normCwd) {
+                    return ".";
+                }
+                if normCwd.len > 0 and norm.len > normCwd.len and slice.equal(norm[0..normCwd.len], normCwd) and norm[normCwd.len] == '/' {
+                    return mem.clone(context.allocator, norm[normCwd.len + 1..norm.len]);
+                }
+            }
+        }
+        return norm;
+    }
+
+    isDir :: (path: string) -> bool {
+        if path.len == 0 { return false; }
+        z := mem.cloneZ(context.allocator, path);
+        defer mem.free(context.allocator, z);
+        inline if @host.os == .linux {
+            openNum : i64 = 56;
+            oDir : i64 = 0x4000;
+            inline if @host.arch == .x86_64 {
+                openNum = 257;
+                oDir = 0x10000;
+            }
+            fd := cimport.linuxSyscall(openNum, cimport.AT_FDCWD, @reinterpret(usize, z.ptr) as i64, oDir, 0, 0, 0);
+            if fd < 0 { return false; }
+            cimport.closeRawFd(fd as i32);
+            return true;
+        } else {
+            dp := cOpendir(z) ?? return false;
+            _ = cClosedir(dp);
+            return true;
+        }
+    }
+
+    isRegularFile :: (path: string) -> bool {
+        if path.len == 0 { return false; }
+        return !isDir(path) and cimport.fileExists(path);
+    }
+
+    private listDirSxFiles :: (dirPath: string, cwd: ?string) -> ?List(string) {
+        z := mem.cloneZ(context.allocator, dirPath);
+        defer mem.free(context.allocator, z);
+        out := List(string).withCapacity(16);
+        inline if @host.os == .linux {
+            openNum : i64 = 56;
+            dentsNum : i64 = 61;
+            oDir : i64 = 0x4000;
+            inline if @host.arch == .x86_64 {
+                openNum = 257;
+                dentsNum = 217;
+                oDir = 0x10000;
+            }
+            fd := cimport.linuxSyscall(openNum, cimport.AT_FDCWD, @reinterpret(usize, z.ptr) as i64, oDir, 0, 0, 0);
+            if fd < 0 {
+                out.deinit();
+                return null;
+            }
+            defer cimport.closeRawFd(fd as i32);
+
+            buf := mem.alloc(context.allocator, u8, 8192);
+            defer mem.free(context.allocator, buf);
+            while true {
+                nread := cimport.linuxSyscall(dentsNum, fd, @reinterpret(usize, buf.ptr) as i64, 8192, 0, 0, 0);
+                if nread <= 0 { break; }
+                pos : i64 = 0;
+                while pos + 19 < nread {
+                    recLen := (buf[pos + 16] as i64) | ((buf[pos + 17] as i64) << 8);
+                    if recLen <= 0 or pos + recLen > nread { break; }
+                    nameStart := pos + 19;
+                    nameEnd := nameStart;
+                    while nameEnd < pos + recLen and buf[nameEnd] != 0 { nameEnd += 1; }
+                    nm := buf[nameStart..nameEnd];
+                    if nm.len > 3 and slice.equal(nm[nm.len - 3..nm.len], ".sx") {
+                        child := canonicalizePath(joinPath(dirPath, nm), cwd);
+                        if isRegularFile(child) {
+                            out.append(child);
+                        }
+                    }
+                    pos += recLen;
+                }
+            }
+        } else {
+            dp := cOpendir(z) ?? {
+                out.deinit();
+                return null;
+            };
+            defer { _ = cClosedir(dp); }
+            while true {
+                ent := cReaddir(dp) ?? break;
+                namePtr := *ent[DARWIN_DIRENT_NAME_OFF];
+                nlen : i64 = 0;
+                while namePtr[nlen] != 0 { nlen += 1; }
+                nm := string{ ptr = namePtr, len = nlen };
+                if nm.len > 3 and slice.equal(nm[nm.len - 3..nm.len], ".sx") {
+                    child := canonicalizePath(joinPath(dirPath, nm), cwd);
+                    if isRegularFile(child) {
+                        out.append(child);
+                    }
+                }
+            }
+        }
+        sortStrings(out.items);
+        return out;
     }
 
     HostVal :: enum {
@@ -397,8 +560,9 @@ imports :: scope {
         source: string = "";
         tree: ast.Ast = .{};
         root: ast.NodeId = 0;
-        // Parallel to `tree.importDecls`: target module id for each active import decl.
-        importTargets: List(?u32) = .{};
+        // Parallel to `tree.importDecls`: resolved target module lists and resolved flags.
+        importTargetLists: List(List(u32)) = .{};
+        importResolved: List(bool) = .{};
         // Parallel to `tree.cImportDecls`: index into `ProgramGraph.cImportUnits`.
         cImportUnits: List(?u32) = .{};
     }
@@ -413,10 +577,12 @@ imports :: scope {
 
     ProgramGraph :: struct {
         target: TargetInfo;
+        cwd: ?string = null;
         stdlibPaths: List(string) = .{};
         modules: List(ParsedModule) = .{};
         pathToId: ir_types.StrMap = .{};
         cImportUnits: List(cimport.CImportUnit) = .{};
+        autoBuildModId: ?u32 = null;
         tmpSeq: i64 = 0;
         errMsg: ?string = null;
 
@@ -526,18 +692,84 @@ imports :: scope {
 
         resolvePath :: (self: *ProgramGraph, baseDir: string, spelling: string) -> ?string {
             if baseDir.len > 0 and !slice.equal(baseDir, ".") {
-                c1 := lexicalNormalize(joinPath(baseDir, spelling));
+                c1 := canonicalizePath(joinPath(baseDir, spelling), self.cwd);
                 if fileExists(c1) { return c1; }
             }
-            c2 := lexicalNormalize(spelling);
+            c2 := canonicalizePath(spelling, self.cwd);
             if fileExists(c2) { return c2; }
             si : i64 = 0;
             while si < self.stdlibPaths.len {
-                cand := lexicalNormalize(joinPath(self.stdlibPaths.items[si], spelling));
+                cand := canonicalizePath(joinPath(self.stdlibPaths.items[si], spelling), self.cwd);
                 if fileExists(cand) { return cand; }
                 si += 1;
             }
             return null;
+        }
+
+        resolveImportDecl :: (self: *ProgramGraph, modId: u32, idx: u32) -> bool {
+            if self.modules.items[modId as i64].importResolved.items[idx as i64] {
+                return true;
+            }
+            spelling := self.modules.items[modId as i64].tree.importDecls.items[idx as i64].path;
+            curPath := self.modules.items[modId as i64].path;
+            baseDir := dirName(curPath);
+            resolved := self.resolvePath(baseDir, spelling) ?? {
+                buf := List(u8).withCapacity(128);
+                ir_types.appendStr(*buf, curPath);
+                ir_types.appendStr(*buf, ": error: cannot resolve import \"");
+                ir_types.appendStr(*buf, spelling);
+                ir_types.appendStr(*buf, "\"");
+                self.setErr(buf.items);
+                return false;
+            };
+            loaded := List(u32).withCapacity(4);
+            if isDir(resolved) {
+                sibling := canonicalizePath(concat(resolved, ".sx"), self.cwd);
+                if isRegularFile(sibling) and !slice.equal(sibling, canonicalizePath(curPath, self.cwd)) {
+                    buf := List(u8).withCapacity(256);
+                    ir_types.appendStr(*buf, curPath);
+                    ir_types.appendStr(*buf, ": error: ambiguous import '");
+                    ir_types.appendStr(*buf, spelling);
+                    ir_types.appendStr(*buf, "': both a file '");
+                    ir_types.appendStr(*buf, spelling);
+                    ir_types.appendStr(*buf, ".sx' and a directory '");
+                    ir_types.appendStr(*buf, spelling);
+                    ir_types.appendStr(*buf, "' exist — write \"");
+                    ir_types.appendStr(*buf, spelling);
+                    ir_types.appendStr(*buf, ".sx\" to import the file");
+                    self.setErr(buf.items);
+                    loaded.deinit();
+                    return false;
+                }
+                files := listDirSxFiles(resolved, self.cwd) ?? {
+                    buf := List(u8).withCapacity(128);
+                    ir_types.appendStr(*buf, "cannot read directory: ");
+                    ir_types.appendStr(*buf, resolved);
+                    self.setErr(buf.items);
+                    loaded.deinit();
+                    return false;
+                };
+                fi : i64 = 0;
+                while fi < files.len {
+                    tid := self.loadModule(files.items[fi]) ?? {
+                        loaded.deinit();
+                        files.deinit();
+                        return false;
+                    };
+                    loaded.append(tid);
+                    fi += 1;
+                }
+                files.deinit();
+            } else {
+                targetId := self.loadModule(resolved) ?? {
+                    loaded.deinit();
+                    return false;
+                };
+                loaded.append(targetId);
+            }
+            self.modules.items[modId as i64].importTargetLists.items[idx as i64] = loaded;
+            self.modules.items[modId as i64].importResolved.items[idx as i64] = true;
+            return true;
         }
 
         scanDeclList :: (self: *ProgramGraph, modId: u32, r: ast.SliceRange) {
@@ -577,20 +809,7 @@ imports :: scope {
                     }
                 }
                 case .import_decl: |idx| {
-                    spelling := self.modules.items[modId as i64].tree.importDecls.items[idx as i64].path;
-                    curPath := self.modules.items[modId as i64].path;
-                    baseDir := dirName(curPath);
-                    resolved := self.resolvePath(baseDir, spelling) ?? {
-                        buf := List(u8).withCapacity(128);
-                        ir_types.appendStr(*buf, curPath);
-                        ir_types.appendStr(*buf, ": error: cannot resolve import \"");
-                        ir_types.appendStr(*buf, spelling);
-                        ir_types.appendStr(*buf, "\"");
-                        self.setErr(buf.items);
-                        return;
-                    };
-                    targetId := self.loadModule(resolved) ?? return;
-                    self.modules.items[modId as i64].importTargets.items[idx as i64] = targetId;
+                    _ = self.resolveImportDecl(modId, idx);
                 }
                 case .if_expr: |idx| {
                     ie := self.modules.items[modId as i64].tree.ifExprs.items[idx as i64];
@@ -698,10 +917,12 @@ imports :: scope {
 
             modId := self.modules.len as u32;
             impCount := parsedTree.importDecls.len;
-            targets := List(?u32).withCapacity(impCount);
+            targetLists := List(List(u32)).withCapacity(impCount);
+            resolvedFlags := List(bool).withCapacity(impCount);
             ti : i64 = 0;
             while ti < impCount {
-                targets.append(null);
+                targetLists.append(List(u32){});
+                resolvedFlags.append(false);
                 ti += 1;
             }
             ciCount := parsedTree.cImportDecls.len;
@@ -718,7 +939,8 @@ imports :: scope {
                 source = source,
                 tree = parsedTree,
                 root = parsedRoot,
-                importTargets = targets,
+                importTargetLists = targetLists,
+                importResolved = resolvedFlags,
                 cImportUnits = ciUnits,
             });
             self.pathToId.put(canonicalPath, modId);
@@ -734,32 +956,54 @@ imports :: scope {
         err: string;
     }
 
-    discoverStdlibPaths :: (exePath: ?string) -> List(string) {
+    discoverStdlibPaths :: (exePath: ?string, cwd: ?string) -> List(string) {
         paths := List(string).withCapacity(8);
         if envPath := readEnv("SX_STDLIB_PATH") {
             if envPath.len > 0 {
-                paths.append(lexicalNormalize(envPath));
+                paths.append(canonicalizePath(envPath, cwd));
             }
         }
         paths.append("library");
         if ep := exePath {
             ed := dirName(ep);
-            paths.append(lexicalNormalize(joinPath(ed, "../../library")));
-            paths.append(lexicalNormalize(joinPath(ed, "../library")));
-            paths.append(lexicalNormalize(joinPath(ed, "library")));
+            paths.append(canonicalizePath(joinPath(ed, "../../library"), cwd));
+            paths.append(canonicalizePath(joinPath(ed, "../library"), cwd));
+            paths.append(canonicalizePath(joinPath(ed, "library"), cwd));
         }
         return paths;
     }
 
     load :: (entryPath: string, target: TargetInfo, exePath: ?string) -> LoadResult {
+        cwd := getCwd();
         g := ProgramGraph{
             target = target,
-            stdlibPaths = discoverStdlibPaths(exePath),
+            cwd = cwd,
+            stdlibPaths = discoverStdlibPaths(exePath, cwd),
         };
-        normEntry := lexicalNormalize(entryPath);
+        normEntry := canonicalizePath(entryPath, g.cwd);
         _ = g.loadModule(normEntry) ?? {
             return .err(g.errMsg ?? "failed to load entry module");
         };
+        return .ok(g);
+    }
+
+    loadForBuild :: (entryPath: string, target: TargetInfo, exePath: ?string) -> LoadResult {
+        cwd := getCwd();
+        g := ProgramGraph{
+            target = target,
+            cwd = cwd,
+            stdlibPaths = discoverStdlibPaths(exePath, cwd),
+        };
+        normEntry := canonicalizePath(entryPath, g.cwd);
+        _ = g.loadModule(normEntry) ?? {
+            return .err(g.errMsg ?? "failed to load entry module");
+        };
+        if resolved := g.resolvePath(".", "modules/build.sx") {
+            bm := g.loadModule(resolved) ?? {
+                return .err(g.errMsg ?? "failed to load build driver");
+            };
+            g.autoBuildModId = bm;
+        }
         return .ok(g);
     }
 }
