@@ -20,8 +20,14 @@
 @import "compiler/sema/expr.sx";
 
 sema_lower :: scope {
+    LoweredProgram :: struct {
+        irMod: *ir_mod.IrModule;
+        syms: *symbols.SymbolTable;
+        ctx: *sema_ctx.SemaCtx;
+    }
+
     LowerResult :: enum {
-        ok: ir_mod.IrModule;
+        ok: LoweredProgram;
         err: string;
     }
 
@@ -1750,7 +1756,144 @@ sema_lower :: scope {
         }
     }
 
-    private runExpansionTier :: (ctx: *sema_ctx.SemaCtx, tier: u32, hasPendingCtxExt: bool, hasPendingImpl: bool, openImplKeys: *ir_types.StrMap, hasUnknownImpl: bool, savedErr: *?string, ctxDirty: *bool) -> bool {
+    private remapTypeId :: (src: *sema_ctx.SemaCtx, dst: *sema_ctx.SemaCtx, tid: u32) -> u32 {
+        if tid < ir_types.FIRST_USER_TYPE { return tid; }
+        tr := src.irMod.types.types.items[tid as i64];
+        match tr.kind {
+            case .signed: return dst.irMod.types.internInt(tr.intWidth, true);
+            case .unsigned: return dst.irMod.types.internInt(tr.intWidth, false);
+            case .pointer: return dst.irMod.types.pointerTo(remapTypeId(src, dst, tr.elemTy));
+            case .many_pointer: return dst.irMod.types.manyPointerTo(remapTypeId(src, dst, tr.elemTy), tr.sentinel);
+            case .slice: return dst.irMod.types.sliceOf(remapTypeId(src, dst, tr.elemTy), remapTypeId(src, dst, tr.auxTy), tr.sentinel);
+            case .array: return dst.irMod.types.arrayOf(remapTypeId(src, dst, tr.elemTy), tr.count, tr.sentinel);
+            case .vector: return dst.irMod.types.vectorOf(remapTypeId(src, dst, tr.elemTy), tr.count);
+            case .optional: return dst.irMod.types.optionalOf(remapTypeId(src, dst, tr.elemTy));
+            case .struct_ty: {
+                if tr.isInterface {
+                    if pi := src.interfaceInfoFor(tid) {
+                        return sema_types.ensureInterfaceType(dst, pi.modId, pi.scopeId, pi.nodeId) ?? ir_types.TYPE_VOID;
+                    }
+                    return ir_types.TYPE_VOID;
+                }
+                if si := src.structInfoFor(tid) {
+                    st := src.treeOf(si.modId);
+                    gargs := List(sema_types.GenericArg){};
+                    defer gargs.deinit();
+                    match st.nodes.items[si.nodeId as i64].data {
+                        case .struct_decl: |sdIdx| {
+                            sd := st.structDecls.items[sdIdx as i64];
+                            ti : u32 = 0;
+                            while ti < sd.type_params.len {
+                                tp := st.typeParams.items[(sd.type_params.start + ti) as i64];
+                                if sb := si.subst.find(tp.name) {
+                                    if sb.kind == .ty_b {
+                                        if sty := sb.ty {
+                                            gargs.append(.ty(remapTypeId(src, dst, sty)));
+                                        }
+                                    } else if sb.kind == .val_b {
+                                        match sb.val {
+                                            case .int_v: |iv| gargs.append(.int_v(iv));
+                                            else: {}
+                                        }
+                                    }
+                                }
+                                ti += 1;
+                            }
+                        }
+                        else: {}
+                    }
+                    return sema_types.ensureStructTypeGeneric(dst, si.modId, si.scopeId, si.nodeId, gargs.items) ?? ir_types.TYPE_VOID;
+                }
+                return ir_types.TYPE_VOID;
+            }
+            case .enum_ty: {
+                if ei := src.enumInfoFor(tid) {
+                    return sema_types.ensureEnumType(dst, ei.modId, ei.scopeId, ei.nodeId) ?? ir_types.TYPE_VOID;
+                }
+                return ir_types.TYPE_VOID;
+            }
+            case .union_ty: {
+                if ui := src.unionInfoFor(tid) {
+                    return sema_types.ensureUnionType(dst, ui.modId, ui.scopeId, ui.nodeId) ?? ir_types.TYPE_VOID;
+                }
+                return ir_types.TYPE_VOID;
+            }
+            case .error_ty: {
+                if eri := src.errorInfoFor(tid) {
+                    return sema_types.ensureErrorSetType(dst, eri.modId, eri.scopeId, eri.nodeId) ?? ir_types.TYPE_VOID;
+                }
+                return ir_types.TYPE_VOID;
+            }
+            else: return ir_types.TYPE_VOID;
+        }
+    }
+
+    private cloneComptimeVal :: (src: *sema_ctx.SemaCtx, dst: *sema_ctx.SemaCtx, cv: sema_ctx.ComptimeVal) -> sema_ctx.ComptimeVal {
+        match cv {
+            case .type_v: |t| return .type_v(remapTypeId(src, dst, t));
+            case .enum_v: |ev| return .enum_v(sema_ctx.EnumConst{ ty = remapTypeId(src, dst, ev.ty), tag = ev.tag });
+            case .opt_v: |oidx| {
+                oc := src.optConsts.items[oidx as i64];
+                return .opt_v(dst.makeOptConst(remapTypeId(src, dst, oc.ty), oc.hasValue, cloneComptimeVal(src, dst, oc.payload)));
+            }
+            case .agg_v: |aidx| {
+                ac := src.aggConsts.items[aidx as i64];
+                elems := List(sema_ctx.ComptimeVal).withCapacity(ac.elems.len);
+                ei : i64 = 0;
+                while ei < ac.elems.len {
+                    elems.append(cloneComptimeVal(src, dst, ac.elems.items[ei]));
+                    ei += 1;
+                }
+                return .agg_v(dst.makeAggConst(sema_ctx.AggConst{
+                    ty = remapTypeId(src, dst, ac.ty),
+                    isEnumPayload = ac.isEnumPayload,
+                    enumTag = ac.enumTag,
+                    elems = elems,
+                }));
+            }
+            case .slice_v: |aidx| {
+                ac := src.aggConsts.items[aidx as i64];
+                elems := List(sema_ctx.ComptimeVal).withCapacity(ac.elems.len);
+                ei : i64 = 0;
+                while ei < ac.elems.len {
+                    elems.append(cloneComptimeVal(src, dst, ac.elems.items[ei]));
+                    ei += 1;
+                }
+                return .slice_v(dst.makeAggConst(sema_ctx.AggConst{
+                    ty = remapTypeId(src, dst, ac.ty),
+                    isEnumPayload = ac.isEnumPayload,
+                    enumTag = ac.enumTag,
+                    elems = elems,
+                }));
+            }
+            case .global_ptr_v: |gidx| return .global_ptr_v(dst.makeGlobalRefConst(src.globalRefConsts.items[gidx as i64]));
+            case .err_v: |eidx| {
+                ec := src.errConsts.items[eidx as i64];
+                return .err_v(dst.makeErrConst(sema_ctx.ErrConst{
+                    ty = remapTypeId(src, dst, ec.ty),
+                    tagId = ec.tagId,
+                    name = ec.name,
+                    hasPayload = ec.hasPayload,
+                    payload = cloneComptimeVal(src, dst, ec.payload),
+                }));
+            }
+            else: return cv;
+        }
+    }
+
+    private transferBuildState :: (src: *sema_ctx.SemaCtx, dst: *sema_ctx.SemaCtx) {
+        if cb := src.postLinkCallback {
+            dst.postLinkCallback = cb;
+        }
+        i : i64 = 0;
+        while i < src.buildOptSnapshot.len {
+            bf := src.buildOptSnapshot.items[i];
+            dst.setBuildOptField(bf.name, cloneComptimeVal(src, dst, bf.val));
+            i += 1;
+        }
+    }
+
+    private runExpansionTier :: (ctx: *sema_ctx.SemaCtx, committed: *sema_ctx.SemaCtx, tier: u32, hasPendingCtxExt: bool, hasPendingImpl: bool, openImplKeys: *ir_types.StrMap, hasUnknownImpl: bool, savedErr: *?string, ctxDirty: *bool) -> bool {
         madeProgress := false;
         cur := ctx.syms.pendingExpansions;
         ctx.syms.pendingExpansions = List(symbols.PendingExpansion).withCapacity(cur.len);
@@ -1787,6 +1930,9 @@ sema_lower :: scope {
             match tryExpandPendingOne(ctx, pe) {
                 case .expanded: {
                     madeProgress = true;
+                    if ctx.postLinkCallback != null or ctx.buildOptSnapshot.len > 0 {
+                        transferBuildState(ctx, committed);
+                    }
                 }
                 case .hard_err: {
                     cur.deinit();
@@ -1798,6 +1944,12 @@ sema_lower :: scope {
                         ctx.errMsg = null;
                         ctxDirty.* = true;
                     }
+                    if ctx.postLinkCallback != null or ctx.buildOptSnapshot.len > 0 {
+                        ctx.postLinkCallback = null;
+                        ctx.buildOptSnapshot.clear();
+                        transferBuildState(committed, ctx);
+                        ctxDirty.* = true;
+                    }
                     ctx.syms.pendingExpansions.append(pe);
                 }
             }
@@ -1807,7 +1959,7 @@ sema_lower :: scope {
         return madeProgress;
     }
 
-    private expandModuleDirectives :: (g: *imports.ProgramGraph, syms: *symbols.SymbolTable) -> ?string {
+    private expandModuleDirectives :: (g: *imports.ProgramGraph, syms: *symbols.SymbolTable, committed: *sema_ctx.SemaCtx) -> ?string {
         expIrMod := ir_mod.IrModule.init(g.target.pointerSize);
         expCtx := sema_ctx.SemaCtx.init(g, syms, *expIrMod);
         expCtx.inModuleExpansion = true;
@@ -1827,6 +1979,7 @@ sema_lower :: scope {
                 expIrMod = ir_mod.IrModule.init(g.target.pointerSize);
                 expCtx = sema_ctx.SemaCtx.init(g, syms, *expIrMod);
                 expCtx.inModuleExpansion = true;
+                transferBuildState(committed, *expCtx);
                 ctxDirty = false;
             }
 
@@ -1847,7 +2000,7 @@ sema_lower :: scope {
             tier : u32 = 0;
             progressed := false;
             while tier < 3 {
-                if runExpansionTier(*expCtx, tier, hasPendingCtxExt, hasPendingImpl, *openImplKeys, hasUnknownImpl, *savedErr, *ctxDirty) {
+                if runExpansionTier(*expCtx, committed, tier, hasPendingCtxExt, hasPendingImpl, *openImplKeys, hasUnknownImpl, *savedErr, *ctxDirty) {
                     progressed = true;
                     break;
                 }
@@ -1925,25 +2078,31 @@ sema_lower :: scope {
     }
 
     private lowerProgramWithTest :: (g: *imports.ProgramGraph, testSpec: ?TestTarget) -> LowerResult {
-        syms := symbols.SymbolTable.build(g);
+        syms := mem.create(context.allocator, symbols.SymbolTable);
+        syms.* = symbols.SymbolTable.build(g);
         if msg := syms.errMsg {
             return .err(msg);
         }
-        if msg := expandModuleDirectives(g, *syms) {
+        committedIrMod := ir_mod.IrModule.init(g.target.pointerSize);
+        committedCtx := sema_ctx.SemaCtx.init(g, syms, *committedIrMod);
+        if msg := expandModuleDirectives(g, syms, *committedCtx) {
             return .err(msg);
         }
         syms.finalizeContextExtends();
         if msg := syms.errMsg {
             return .err(msg);
         }
-        irMod := ir_mod.IrModule.init(g.target.pointerSize);
-        ctx := sema_ctx.SemaCtx.init(g, *syms, *irMod);
+        irMod := mem.create(context.allocator, ir_mod.IrModule);
+        irMod.* = ir_mod.IrModule.init(g.target.pointerSize);
+        ctx := mem.create(context.allocator, sema_ctx.SemaCtx);
+        ctx.* = sema_ctx.SemaCtx.init(g, syms, irMod);
 
         if syms.hasContextStruct {
-            if sema_types.ensureContextType(*ctx) == null {
+            if sema_types.ensureContextType(ctx) == null {
                 return .err(ctx.errMsg ?? "failed to resolve Context type");
             }
         }
+        transferBuildState(*committedCtx, ctx);
 
         sci : i64 = 0;
         while sci < syms.scopes.len {
@@ -1952,7 +2111,7 @@ sema_lower :: scope {
             while ei < sc.entries.len {
                 ent := sc.entries.items[ei];
                 if ent.kind == .const_d {
-                    if sema_types.followDeclAlias(*ctx, ent) == null {
+                    if sema_types.followDeclAlias(ctx, ent) == null {
                         return .err(ctx.errMsg ?? concat("alias cycle involving '", concat(ent.name, "'")));
                     }
                 }
@@ -1961,7 +2120,7 @@ sema_lower :: scope {
             sci += 1;
         }
 
-        sema_decl.preIndexExternSigs(*ctx);
+        sema_decl.preIndexExternSigs(ctx);
         if msg := ctx.errMsg {
             return .err(msg);
         }
@@ -1969,7 +2128,7 @@ sema_lower :: scope {
         igParams := List(sir.ParamRec).withCapacity(1);
         igHasCtx := irMod.hasImplicitCtx and syms.hasContextStruct;
         if igHasCtx {
-            ct := sema_types.ensureContextType(*ctx) ?? {
+            ct := sema_types.ensureContextType(ctx) ?? {
                 igParams.deinit();
                 return .err(ctx.errMsg ?? "failed to resolve Context type");
             };
@@ -1984,13 +2143,13 @@ sema_lower :: scope {
         while sci < syms.scopes.len {
             sc : *symbols.ScopeRec = *syms.scopes.items[sci];
             if !g.isStdlibModule(sc.modId) {
-                sema_decl.validateScopeNodes(*ctx, sc.modId, sc.id, sc.collectedStmts.items);
+                sema_decl.validateScopeNodes(ctx, sc.modId, sc.id, sc.collectedStmts.items);
                 if msg := ctx.errMsg { return .err(msg); }
             }
             sci += 1;
         }
 
-        sema_iface.validateImplBlocks(*ctx);
+        sema_iface.validateImplBlocks(ctx);
         if msg := ctx.errMsg { return .err(msg); }
 
         entryScope := syms.modRootScope.items[0];
@@ -2017,7 +2176,7 @@ sema_lower :: scope {
                                         pi += 1;
                                     }
                                     if !hasCt {
-                                        _ = sema_decl.ensureFunction(*ctx, ent.modId, ent.scopeId, ent.nodeId, *emptySub, null);
+                                        _ = sema_decl.ensureFunction(ctx, ent.modId, ent.scopeId, ent.nodeId, *emptySub, null);
                                         if msg := ctx.errMsg { return .err(msg); }
                                     }
                                 }
@@ -2032,7 +2191,7 @@ sema_lower :: scope {
         }
 
         if ts := testSpec {
-            lowerTestEntry(*ctx, entryScope, ts);
+            lowerTestEntry(ctx, entryScope, ts);
             if msg := ctx.errMsg {
                 return .err(msg);
             }
@@ -2057,20 +2216,20 @@ sema_lower :: scope {
             mainDecl := mainDeclOpt ?? {
                 return .err(concat(g.modules.items[0].path, ": error: missing 'main' function"));
             };
-            resolvedMain := sema_types.followDeclAlias(*ctx, mainDecl) ?? {
+            resolvedMain := sema_types.followDeclAlias(ctx, mainDecl) ?? {
                 return .err("cyclic alias for 'main'");
             };
             if resolvedMain.kind != .fn_d {
                 return .err("'main' must be a function");
             }
 
-            _ = sema_decl.ensureFunction(*ctx, resolvedMain.modId, resolvedMain.scopeId, resolvedMain.nodeId, *emptySub, null);
+            _ = sema_decl.ensureFunction(ctx, resolvedMain.modId, resolvedMain.scopeId, resolvedMain.nodeId, *emptySub, null);
             if msg := ctx.errMsg {
                 return .err(msg);
             }
         }
 
-        sema_decl.drainPendingBodies(*ctx);
+        sema_decl.drainPendingBodies(ctx);
         if msg := ctx.errMsg {
             return .err(msg);
         }
@@ -2120,15 +2279,15 @@ sema_lower :: scope {
                     pG := ctx.irMod.types.pointerTo(ginfo.ty);
                     ga := ctx.builder.globalAddr(pG, gid);
                     if ivNode := initExpr {
-                        if ev := sema_expr.lowerExpr(*ctx, ivNode, ginfo.ty) {
+                        if ev := sema_expr.lowerExpr(ctx, ivNode, ginfo.ty) {
                             if !ev.diverged and !ctx.builder.isDead() {
-                                if c := sema_coerce.coerceVal(*ctx, ev, ginfo.ty, ginfo.modId, ivNode) {
+                                if c := sema_coerce.coerceVal(ctx, ev, ginfo.ty, ginfo.modId, ivNode) {
                                     ctx.builder.store(ga, c.ref, ginfo.ty);
                                 }
                             }
                         }
                     } else {
-                        if dv := sema_coerce.emitDefaultValue(*ctx, ginfo.ty) {
+                        if dv := sema_coerce.emitDefaultValue(ctx, ginfo.ty) {
                             ctx.builder.store(ga, dv, ginfo.ty);
                         }
                     }
@@ -2142,7 +2301,7 @@ sema_lower :: scope {
             savedIgFn := ctx.fnState;
             savedIgCur := ctx.builder.saveCursor();
             ctx.fnState.active = false;
-            sema_decl.drainPendingBodies(*ctx);
+            sema_decl.drainPendingBodies(ctx);
             ctx.fnState = savedIgFn;
             ctx.builder.restoreCursor(savedIgCur);
         }
@@ -2152,13 +2311,154 @@ sema_lower :: scope {
         ctx.fnState.active = false;
 
         if !ctx.hasErr() {
-            sema_control.verifyInferredErrorSets(*ctx);
+            sema_control.verifyInferredErrorSets(ctx);
         }
 
         if msg := ctx.errMsg {
             return .err(msg);
         }
-        return .ok(irMod);
+        return .ok(LoweredProgram{ irMod = irMod, syms = syms, ctx = ctx });
+    }
+
+    private findDefaultPipeline :: (low: *LoweredProgram) -> ?sema_ctx.PostLinkCallback {
+        si : i64 = 0;
+        while si < low.syms.scopes.len {
+            sc : *symbols.ScopeRec = *low.syms.scopes.items[si];
+            if sc.parentScope == null and low.ctx.isStdModulePath(sc.modId, "modules/build.sx") {
+                if idx := sc.byName.get("defaultPipeline") {
+                    ent := sc.entries.items[idx as i64];
+                    if ent.kind == .fn_d {
+                        return sema_ctx.PostLinkCallback{
+                            modId = ent.modId,
+                            scopeId = ent.scopeId,
+                            nodeId = ent.nodeId,
+                            isLambda = false,
+                        };
+                    }
+                }
+            }
+            si += 1;
+        }
+        return null;
+    }
+
+    private collectLinkLibraries :: (low: *LoweredProgram) -> List(string) {
+        out := List(string){};
+        seen := ir_types.StrMap{};
+        defer seen.deinit();
+        si : i64 = 0;
+        while si < low.syms.scopes.len {
+            sc : *symbols.ScopeRec = *low.syms.scopes.items[si];
+            t := low.ctx.treeOf(sc.modId);
+            ei : i64 = 0;
+            while ei < sc.entries.len {
+                ent := sc.entries.items[ei];
+                if ent.kind == .library_d {
+                    match t.nodes.items[ent.nodeId as i64].data {
+                        case .library_decl: |li| {
+                            libNm := t.libraryDecls.items[li as i64].lib_name;
+                            if libNm.len > 0 and !slice.equal(libNm, "compiler") and seen.get(libNm) == null {
+                                seen.put(libNm, 1);
+                                out.append(libNm);
+                            }
+                        }
+                        else: {}
+                    }
+                }
+                ei += 1;
+            }
+            si += 1;
+        }
+        return out;
+    }
+
+    private collectTargetFrameworks :: (low: *LoweredProgram) -> List(string) {
+        out := List(string){};
+        seen := ir_types.StrMap{};
+        defer seen.deinit();
+        fi : i64 = 0;
+        while fi < low.syms.frameworks.len {
+            fw := low.syms.frameworks.items[fi];
+            if fw.len > 0 and seen.get(fw) == null {
+                seen.put(fw, 1);
+                out.append(fw);
+            }
+            fi += 1;
+        }
+        optFws := low.ctx.getBuildOptStrings("frameworks");
+        defer optFws.deinit();
+        oi : i64 = 0;
+        while oi < optFws.len {
+            fw := optFws.items[oi];
+            if fw.len > 0 and seen.get(fw) == null {
+                seen.put(fw, 1);
+                out.append(fw);
+            }
+            oi += 1;
+        }
+        return out;
+    }
+
+    runPostLink :: (
+        low: *LoweredProgram,
+        binaryPath: string,
+        outputPath: string,
+        targetTriple: string,
+        cObjPaths: []string,
+        hooks: sema_ctx.BuildHooks,
+        runDefaultWhenUnset: bool,
+    ) -> ?string {
+        cbOpt := low.ctx.postLinkCallback;
+        isDefault := false;
+        if cbOpt == null {
+            if runDefaultWhenUnset or low.ctx.getBuildOptString("bundlePath") != null {
+                cbOpt = findDefaultPipeline(low) ?? return "error: default build pipeline 'defaultPipeline' not found (is the prelude imported?)";
+                isDefault = true;
+            }
+        }
+        cb := cbOpt ?? return null;
+
+        cObjs := List(string).withCapacity(cObjPaths.len);
+        ci : i64 = 0;
+        while ci < cObjPaths.len {
+            cObjs.append(cObjPaths[ci]);
+            ci += 1;
+        }
+        libs := collectLinkLibraries(low);
+        flags := low.ctx.getBuildOptStrings("linkFlags");
+        fws := collectTargetFrameworks(low);
+        defer {
+            cObjs.deinit();
+            libs.deinit();
+            flags.deinit();
+            fws.deinit();
+        }
+
+        low.ctx.postLinkState = sema_ctx.PostLinkBuildState{
+            active = true,
+            binaryPath = binaryPath,
+            outputPath = outputPath,
+            targetTriple = targetTriple,
+            cObjectPaths = cObjs,
+            linkLibraries = libs,
+            buildFlags = flags,
+            targetFrameworks = fws,
+            hooks = hooks,
+        };
+        defer {
+            low.ctx.postLinkState.active = false;
+            low.ctx.postLinkState.hooks = null;
+        }
+
+        match sema_ct.evalPostLinkCallback(low.ctx, cb) {
+            case .ok: |ok| {
+                if !ok {
+                    return if isDefault then "error: default build pipeline returned false" else "error: post-link callback returned false";
+                }
+                return null;
+            }
+            case .err: |msg| return msg;
+        }
     }
 
     lowerProgram :: (g: *imports.ProgramGraph) -> LowerResult {
