@@ -131,6 +131,43 @@ sema_stmt :: scope {
         }
     }
 
+    private resolveConstAggGlobalPlace :: (ctx: *sema_ctx.SemaCtx, fd: symbols.DeclEntry) -> ?Place {
+        key := sema_ctx.SemaCtx.declKey(fd.modId, fd.nodeId);
+        if gid := ctx.globalByDecl.get(key) {
+            gTy := ctx.globals.items[gid as i64].ty;
+            pG := ctx.irMod.types.pointerTo(gTy);
+            ga := ctx.builder.globalAddr(pG, gid);
+            return Place{ kind = .mem_addr, addrRef = ga, pointeeTy = gTy, gid = gid, isImmutable = true, immReason = "cannot assign to constant" };
+        }
+        ftree := ctx.treeOf(fd.modId);
+        cdIdx : u32 = 0;
+        match ftree.nodes.items[fd.nodeId as i64].data {
+            case .const_decl: |idx| { cdIdx = idx; }
+            else: return null;
+        }
+        cd := ftree.constDecls.items[cdIdx as i64];
+        emptySub := sema_ctx.TypeSubst{};
+        tyOpt : ?u32 = null;
+        if ta := cd.type_annotation {
+            tyOpt = sema_types.resolveConcreteType(ctx, fd.modId, fd.scopeId, ta, *emptySub);
+        }
+        if tyOpt == null {
+            tyOpt = sema_decl.inferNodeType(ctx, fd.modId, fd.scopeId, cd.value, *emptySub);
+        }
+        ty := tyOpt ?? return null;
+        k := ctx.irMod.types.kindOf(ty);
+        if k != .struct_ty and k != .array and k != .union_ty { return null; }
+        match sema_decl.tryBuildConstAggregate(ctx, fd.modId, fd.scopeId, cd.value, ty) {
+            case .ok: |_| {}
+            else: return null;
+        }
+        gid := sema_decl.ensureGlobal(ctx, fd.modId, fd.scopeId, fd.nodeId) ?? return null;
+        gTy := ctx.globals.items[gid as i64].ty;
+        pG := ctx.irMod.types.pointerTo(gTy);
+        ga := ctx.builder.globalAddr(pG, gid);
+        return Place{ kind = .mem_addr, addrRef = ga, pointeeTy = gTy, gid = gid, isImmutable = true, immReason = "cannot assign to constant" };
+    }
+
     lowerPlace :: (ctx: *sema_ctx.SemaCtx, nid: ast.NodeId) -> ?Place {
         modId := ctx.fnState.modId;
         scopeId := ctx.fnState.scopeId;
@@ -184,6 +221,9 @@ sema_stmt :: scope {
                             pG := ctx.irMod.types.pointerTo(gTy);
                             ga := ctx.builder.globalAddr(pG, gid);
                             return Place{ kind = .mem_addr, addrRef = ga, pointeeTy = gTy, gid = gid };
+                        }
+                        if fd.kind == .const_d {
+                            return resolveConstAggGlobalPlace(ctx, fd);
                         }
                     }
                 }
@@ -258,6 +298,9 @@ sema_stmt :: scope {
                                     pG := ctx.irMod.types.pointerTo(gTy);
                                     ga := ctx.builder.globalAddr(pG, gid);
                                     return Place{ kind = .mem_addr, addrRef = ga, pointeeTy = gTy, gid = gid };
+                                }
+                                if fd.kind == .const_d {
+                                    return resolveConstAggGlobalPlace(ctx, fd);
                                 }
                             }
                             return null;
@@ -360,7 +403,23 @@ sema_stmt :: scope {
                         fty := ctx.irMod.types.types.items[objTy as i64].fields.items[fIdx as i64].ty;
                         pF := ctx.irMod.types.pointerTo(fty);
                         gep := ctx.builder.unionGep(pF, objPtr, fIdx, objTy);
-                        return Place{ kind = .mem_addr, addrRef = gep, pointeeTy = fty };
+                        return Place{ kind = .mem_addr, addrRef = gep, pointeeTy = fty, isImmutable = objImm, immReason = objImmReason };
+                    }
+                    uTr := ctx.irMod.types.types.items[objTy as i64];
+                    ui : i64 = 0;
+                    while ui < uTr.fields.len {
+                        uf := uTr.fields.items[ui];
+                        if slice.startsWith(ctx.irMod.types.getString(uf.name), "__anon_") and ctx.irMod.types.kindOf(uf.ty) == .struct_ty {
+                            if subIdx := sema_types.findStructField(*ctx.irMod.types, uf.ty, fa.field) {
+                                pSub := ctx.irMod.types.pointerTo(uf.ty);
+                                uGep := ctx.builder.unionGep(pSub, objPtr, ui as u32, objTy);
+                                subTy := ctx.irMod.types.types.items[uf.ty as i64].fields.items[subIdx as i64].ty;
+                                pLeaf := ctx.irMod.types.pointerTo(subTy);
+                                fGep := ctx.builder.structGep(pLeaf, uGep, subIdx, uf.ty);
+                                return Place{ kind = .mem_addr, addrRef = fGep, pointeeTy = subTy, isImmutable = objImm, immReason = objImmReason };
+                            }
+                        }
+                        ui += 1;
                     }
                 }
                 if ok == .enum_ty {
@@ -1892,7 +1951,7 @@ sema_stmt :: scope {
                 if pl := lowerPlace(ctx, it.expr) {
                     if pl.kind == .mem_addr {
                         pk := ctx.irMod.types.kindOf(pl.pointeeTy);
-                        if pk == .array or pk == .struct_ty {
+                        if (pk == .array or pk == .struct_ty) and !pl.isImmutable {
                             collVal = sema_ctx.ExprVal{ ref = pl.addrRef, ty = ctx.irMod.types.pointerTo(pl.pointeeTy), addrRef = pl.addrRef };
                         } else {
                             collVal = readPlace(ctx, pl) ?? return;
