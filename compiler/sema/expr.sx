@@ -540,10 +540,17 @@ sema_expr :: scope {
                 return sema_ctx.ExprVal{ ref = ctx.builder.constUndef(ty), ty = ty };
             }
             case .default_value: {
+                dest := ctx.takeTargetSlot();
                 ty := expectedTy ?? {
                     ctx.setErrAt(modId, nid, "default value '---' requires an expected type");
                     return null;
                 };
+                if into := sema_coerce.slotFor(ctx, dest, ty) {
+                    if sema_coerce.defaultRunsImpl(ctx, ty) {
+                        if !sema_coerce.emitDefaultInto(ctx, into, ty) { return null; }
+                        return sema_ctx.ExprVal{ ref = ctx.builder.load(ty, into), ty = ty, addrRef = into };
+                    }
+                }
                 d := sema_coerce.emitDefaultValue(ctx, ty) ?? return null;
                 return sema_ctx.ExprVal{ ref = d, ty = ty };
             }
@@ -2270,6 +2277,23 @@ sema_expr :: scope {
         return sema_ctx.ExprVal{ ref = sub, ty = slTy };
     }
 
+    private runInitBlock :: (ctx: *sema_ctx.SemaCtx, slot: u32, ty: u32, blockNode: ast.NodeId, binder: string, modId: u32, nid: ast.NodeId) -> bool {
+        if ty == ir_types.TYPE_VOID {
+            ctx.setErrAt(modId, nid, "a self-trailing block requires a non-void value");
+            return false;
+        }
+        ptrTy := ctx.irMod.types.pointerTo(ty);
+        ctx.pushScope();
+        ctx.addLocal(sema_ctx.LocalVar{ name = binder, ty = ptrTy, valRef = slot, isConst = true });
+        savedStatic := ctx.fnState.inStaticInit;
+        ctx.fnState.inStaticInit = false;
+        sema_stmt.lowerStmt(ctx, blockNode);
+        ctx.fnState.inStaticInit = savedStatic;
+        ctx.popScope();
+        if ctx.hasErr() { return false; }
+        return true;
+    }
+
     private lowerInitBlock :: (ctx: *sema_ctx.SemaCtx, val: sema_ctx.ExprVal, blockNode: ast.NodeId, binder: string, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
         if val.diverged or ctx.builder.isDead() { return val; }
         if val.ty == ir_types.TYPE_VOID {
@@ -2278,15 +2302,7 @@ sema_expr :: scope {
         }
         slot := ctx.builder.alloca(val.ty);
         ctx.builder.store(slot, val.ref, val.ty);
-        ptrTy := ctx.irMod.types.pointerTo(val.ty);
-        ctx.pushScope();
-        ctx.addLocal(sema_ctx.LocalVar{ name = binder, ty = ptrTy, valRef = slot, isConst = true });
-        savedStatic := ctx.fnState.inStaticInit;
-        ctx.fnState.inStaticInit = false;
-        sema_stmt.lowerStmt(ctx, blockNode);
-        ctx.fnState.inStaticInit = savedStatic;
-        ctx.popScope();
-        if ctx.hasErr() { return null; }
+        if !runInitBlock(ctx, slot, val.ty, blockNode, binder, modId, nid) { return null; }
         if ctx.builder.isDead() { return sema_ctx.ExprVal{ ty = ir_types.TYPE_NORETURN, diverged = true }; }
         loaded := ctx.builder.load(val.ty, slot);
         return sema_ctx.ExprVal{ ref = loaded, ty = val.ty, addrRef = slot };
@@ -2814,10 +2830,88 @@ sema_expr :: scope {
         return true;
     }
 
-    private finishStructInit :: (ctx: *sema_ctx.SemaCtx, targetTy: u32, fRefs: *List(?u32), initBlock: ?ast.NodeId, initSelf: ?string, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
+    private structBuildNeedsStorage :: (ctx: *sema_ctx.SemaCtx, targetTy: u32) -> bool {
         tr := ctx.irMod.types.types.items[targetTy as i64];
-        nf := tr.fields.len;
-        siOpt := ctx.structInfoFor(targetTy);
+        i : i64 = 0;
+        while i < tr.fields.len {
+            if sema_coerce.buildRunsImpl(ctx, tr.fields.items[i].ty) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    private finishStructInit :: (
+        ctx: *sema_ctx.SemaCtx,
+        targetTy: u32,
+        fRefs: *List(?u32),
+        initBlock: ?ast.NodeId,
+        initSelf: ?string,
+        storageOpt: ?u32,
+        intoOpt: ?u32,
+        dest: ?sema_ctx.TargetSlot,
+        modId: u32,
+        nid: ast.NodeId,
+    ) -> ?sema_ctx.ExprVal {
+        tt := *ctx.irMod.types;
+        nf := tt.types.items[targetTy as i64].fields.len;
+        sName := tt.getString(tt.types.items[targetTy as i64].name);
+        useStorage := storageOpt != null or structBuildNeedsStorage(ctx, targetTy) or initBlock != null;
+        if useStorage {
+            into : ?u32 = intoOpt;
+            if into == null {
+                into = sema_coerce.slotFor(ctx, dest, targetTy);
+            }
+            st := storageOpt ?? (into ?? ctx.builder.alloca(targetTy));
+            i : i64 = 0;
+            while i < nf {
+                fty := tt.types.items[targetTy as i64].fields.items[i].ty;
+                if r := fRefs.items[i] {
+                    if fty != ir_types.TYPE_VOID {
+                        fSlot := ctx.builder.structGep(tt.pointerTo(fty), st, i as u32, targetTy);
+                        ctx.builder.store(fSlot, r, fty);
+                    }
+                } else {
+                    filled := false;
+                    if si := ctx.structInfoFor(targetTy) {
+                        if i < si.fieldDefaults.len {
+                            if defN := si.fieldDefaults.items[i] {
+                                fSlot := if fty != ir_types.TYPE_VOID then ctx.builder.structGep(tt.pointerTo(fty), st, i as u32, targetTy) else st;
+                                if !sema_coerce.emitDeclaredFieldDefaultInto(ctx, fSlot, fty, si.modId, si.scopeId, si.nodeId, si.subst, sName, defN) {
+                                    if ctx.builder.isDead() { return sema_ctx.ExprVal{ ty = ir_types.TYPE_NORETURN, diverged = true }; }
+                                    return null;
+                                }
+                                filled = true;
+                            }
+                        }
+                    }
+                    if !filled and fty != ir_types.TYPE_VOID {
+                        fSlot := ctx.builder.structGep(tt.pointerTo(fty), st, i as u32, targetTy);
+                        isCtxStruct := false;
+                        if cty := ctx.contextTy { isCtxStruct = sema_types.sameType(tt, targetTy, cty); }
+                        if isCtxStruct {
+                            if cp := ctx.fnState.ctxPtrRef {
+                                gep := ctx.builder.structGep(tt.pointerTo(fty), cp, i as u32, targetTy);
+                                ctx.builder.store(fSlot, ctx.builder.load(fty, gep), fty);
+                            } else {
+                                ctx.builder.store(fSlot, ctx.builder.constNull(fty), fty);
+                            }
+                        } else {
+                            if !sema_coerce.emitDefaultInto(ctx, fSlot, fty) { return null; }
+                        }
+                    }
+                }
+                i += 1;
+            }
+            if ib := initBlock {
+                if !runInitBlock(ctx, st, targetTy, ib, initSelf ?? "self", modId, nid) { return null; }
+                if ctx.builder.isDead() { return sema_ctx.ExprVal{ ty = ir_types.TYPE_NORETURN, diverged = true }; }
+            }
+            loaded := ctx.builder.load(targetTy, st);
+            if into == null {
+                ctx.fnState.literalStorage = sema_ctx.LiteralStorage{ fid = ctx.fnState.fid, valRef = loaded, ptrRef = st };
+            }
+            return sema_ctx.ExprVal{ ref = loaded, ty = targetTy, addrRef = st };
+        }
         finalRefs := List(u32).withCapacity(nf);
         defer finalRefs.deinit();
         i : i64 = 0;
@@ -2825,21 +2919,25 @@ sema_expr :: scope {
             if r := fRefs.items[i] {
                 finalRefs.append(r);
             } else {
-                fty := tr.fields.items[i].ty;
+                fty := tt.types.items[targetTy as i64].fields.items[i].ty;
                 filled := false;
-                if si := siOpt {
+                if si := ctx.structInfoFor(targetTy) {
                     if i < si.fieldDefaults.len {
                         if defN := si.fieldDefaults.items[i] {
+                            siModId := si.modId;
+                            siScopeId := si.scopeId;
+                            siNodeId := si.nodeId;
+                            siSubst := si.subst;
                             savedMod := ctx.fnState.modId;
                             savedScope := ctx.fnState.scopeId;
                             savedSubst := ctx.fnState.subst;
                             savedDeclPath := ctx.fnState.declPath;
                             savedDeclNodeId := ctx.fnState.declNodeId;
-                            ctx.fnState.modId = si.modId;
-                            ctx.fnState.scopeId = si.scopeId;
-                            ctx.fnState.subst = si.subst;
-                            ctx.fnState.declPath = sema_site.buildDeclPath(ctx, si.modId, si.scopeId, ctx.irMod.types.getString(tr.name));
-                            ctx.fnState.declNodeId = si.nodeId;
+                            ctx.fnState.modId = siModId;
+                            ctx.fnState.scopeId = siScopeId;
+                            ctx.fnState.subst = siSubst;
+                            ctx.fnState.declPath = sema_site.buildDeclPath(ctx, siModId, siScopeId, sName);
+                            ctx.fnState.declNodeId = siNodeId;
                             dvOpt := lowerExpr(ctx, defN, fty);
                             ctx.fnState.modId = savedMod;
                             ctx.fnState.scopeId = savedScope;
@@ -2848,7 +2946,7 @@ sema_expr :: scope {
                             ctx.fnState.declNodeId = savedDeclNodeId;
                             dv := dvOpt ?? return null;
                             if dv.diverged or ctx.builder.isDead() { return dv; }
-                            dc := sema_coerce.coerceVal(ctx, dv, fty, si.modId, defN) ?? return null;
+                            dc := sema_coerce.coerceVal(ctx, dv, fty, siModId, defN) ?? return null;
                             finalRefs.append(dc.ref);
                             filled = true;
                         }
@@ -2856,10 +2954,10 @@ sema_expr :: scope {
                 }
                 if !filled {
                     isCtxStruct := false;
-                    if cty := ctx.contextTy { isCtxStruct = sema_types.sameType(*ctx.irMod.types, targetTy, cty); }
+                    if cty := ctx.contextTy { isCtxStruct = sema_types.sameType(tt, targetTy, cty); }
                     if isCtxStruct {
                         if cp := ctx.fnState.ctxPtrRef {
-                            pF := ctx.irMod.types.pointerTo(fty);
+                            pF := tt.pointerTo(fty);
                             gep := ctx.builder.structGep(pF, cp, i as u32, targetTy);
                             finalRefs.append(ctx.builder.load(fty, gep));
                         } else {
@@ -2874,7 +2972,7 @@ sema_expr :: scope {
             i += 1;
         }
         res := ctx.builder.structInit(targetTy, finalRefs.items);
-        return applyOptInitBlock(ctx, sema_ctx.ExprVal{ ref = res, ty = targetTy }, initBlock, initSelf, modId, nid);
+        return sema_ctx.ExprVal{ ref = res, ty = targetTy };
     }
 
     private lowerConcreteStructFromInits :: (
@@ -2883,6 +2981,7 @@ sema_expr :: scope {
         inits: []ast.StructFieldInit,
         initBlock: ?ast.NodeId,
         initSelf: ?string,
+        dest: ?sema_ctx.TargetSlot,
         modId: u32,
         nid: ast.NodeId,
     ) -> ?sema_ctx.ExprVal {
@@ -2891,6 +2990,9 @@ sema_expr :: scope {
         tr := tt.types.items[targetTy as i64];
         nf := tr.fields.len;
         anonLayout := isAnonMixedLayout(tt, targetTy);
+        inStorage := structBuildNeedsStorage(ctx, targetTy) or initBlock != null;
+        into : ?u32 = if inStorage then sema_coerce.slotFor(ctx, dest, targetTy) else null;
+        storage : ?u32 = if inStorage then (into ?? ctx.builder.alloca(targetTy)) else null;
         fRefs := List(?u32).withCapacity(nf);
         directSet := List(bool).withCapacity(nf);
         posSet := List(bool).withCapacity(nf);
@@ -2964,13 +3066,21 @@ sema_expr :: scope {
             }
             if isNamed { directSet.items[dstIdx] = true; } else { posSet.items[dstIdx] = true; }
             fty := tr.fields.items[dstIdx].ty;
-            fv := lowerExpr(ctx, fin.value, fty) ?? return null;
+            if st := storage {
+                if fty != ir_types.TYPE_VOID and sema_coerce.initializesInPlace(ctx, modId, fin.value) {
+                    fSlot := ctx.builder.structGep(tt.pointerTo(fty), st, dstIdx as u32, targetTy);
+                    ctx.fnState.targetSlot = sema_ctx.TargetSlot{ ptr = fSlot, ty = fty };
+                }
+            }
+            fvOpt := lowerExpr(ctx, fin.value, fty);
+            ctx.fnState.targetSlot = null;
+            fv := fvOpt ?? return null;
             if fv.diverged or ctx.builder.isDead() { return fv; }
             c := sema_coerce.coerceVal(ctx, fv, fty, modId, fin.value) ?? return null;
             fRefs.items[dstIdx] = c.ref;
             fi += 1;
         }
-        return finishStructInit(ctx, targetTy, *fRefs, initBlock, initSelf, modId, nid);
+        return finishStructInit(ctx, targetTy, *fRefs, initBlock, initSelf, storage, into, null, modId, nid);
     }
 
     private findDeclFieldIdx :: (sTree: *ast.Ast, sd: ast.StructDecl, name: string) -> ?i64 {
@@ -2991,6 +3101,7 @@ sema_expr :: scope {
         initBlock: ?ast.NodeId,
         initSelf: ?string,
         expectedTy: ?u32,
+        dest: ?sema_ctx.TargetSlot,
         modId: u32,
         nid: ast.NodeId,
     ) -> ?sema_ctx.ExprVal {
@@ -3000,7 +3111,7 @@ sema_expr :: scope {
             if ctx.irMod.types.kindOf(cand) == .struct_ty {
                 if si := ctx.structInfoFor(cand) {
                     if si.modId == fd.modId and si.nodeId == fd.nodeId {
-                        return lowerConcreteStructFromInits(ctx, cand, inits, initBlock, initSelf, modId, nid);
+                        return lowerConcreteStructFromInits(ctx, cand, inits, initBlock, initSelf, dest, modId, nid);
                     }
                 }
             }
@@ -3181,7 +3292,7 @@ sema_expr :: scope {
             }
             i += 1;
         }
-        return finishStructInit(ctx, targetTy, *fRefs, initBlock, initSelf, modId, nid);
+        return finishStructInit(ctx, targetTy, *fRefs, initBlock, initSelf, null, null, dest, modId, nid);
     }
 
     private AnonNamedField :: struct {
@@ -3230,6 +3341,7 @@ sema_expr :: scope {
     }
 
     private lowerStructLiteral :: (ctx: *sema_ctx.SemaCtx, idx: u32, expectedTy: ?u32, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
+        dest := ctx.takeTargetSlot();
         scopeId := ctx.fnState.scopeId;
         tree := ctx.treeOf(modId);
         sl := tree.structLiterals.items[idx as i64];
@@ -3243,7 +3355,7 @@ sema_expr :: scope {
                     inits.append(tree.fieldInits.items[(sl.field_inits.start + fi) as i64]);
                     fi += 1;
                 }
-                return lowerGenericStructConstruction(ctx, bgs, inits.items, sl.init_block, sl.init_block_self, expectedTy, modId, nid);
+                return lowerGenericStructConstruction(ctx, bgs, inits.items, sl.init_block, sl.init_block_self, expectedTy, dest, modId, nid);
             }
         } else if sn := sl.struct_name {
             if bgs := resolveBareGenericStructByName(ctx, scopeId, sn, sl.struct_name_is_raw, true) {
@@ -3254,7 +3366,7 @@ sema_expr :: scope {
                     inits.append(tree.fieldInits.items[(sl.field_inits.start + fi) as i64]);
                     fi += 1;
                 }
-                return lowerGenericStructConstruction(ctx, bgs, inits.items, sl.init_block, sl.init_block_self, expectedTy, modId, nid);
+                return lowerGenericStructConstruction(ctx, bgs, inits.items, sl.init_block, sl.init_block_self, expectedTy, dest, modId, nid);
             }
         }
 
@@ -3439,7 +3551,8 @@ sema_expr :: scope {
                 ctx.setErrAt(modId, nid, concat("a union literal may set only one member of ", ctx.irMod.types.formatTypeName(targetTy)));
                 return null;
             }
-            slot := ctx.builder.alloca(targetTy);
+            into := sema_coerce.slotFor(ctx, dest, targetTy);
+            slot := into ?? ctx.builder.alloca(targetTy);
             ctx.builder.store(slot, ctx.builder.constNull(targetTy), targetTy);
             if sl.field_inits.len > 0 {
                 fin := tree.fieldInits.items[sl.field_inits.start as i64];
@@ -3451,14 +3564,27 @@ sema_expr :: scope {
                     };
                 }
                 fty := ctx.irMod.types.types.items[targetTy as i64].fields.items[fIdx as i64].ty;
-                fv := lowerExpr(ctx, fin.value, fty) ?? return null;
-                if fv.diverged or ctx.builder.isDead() { return fv; }
-                fc := sema_coerce.coerceVal(ctx, fv, fty, modId, fin.value) ?? return null;
                 pF := ctx.irMod.types.pointerTo(fty);
                 gep := ctx.builder.unionGep(pF, slot, fIdx, targetTy);
+                if fty != ir_types.TYPE_VOID and sema_coerce.initializesInPlace(ctx, modId, fin.value) {
+                    ctx.fnState.targetSlot = sema_ctx.TargetSlot{ ptr = gep, ty = fty };
+                }
+                fvOpt := lowerExpr(ctx, fin.value, fty);
+                ctx.fnState.targetSlot = null;
+                fv := fvOpt ?? return null;
+                if fv.diverged or ctx.builder.isDead() { return fv; }
+                fc := sema_coerce.coerceVal(ctx, fv, fty, modId, fin.value) ?? return null;
                 ctx.builder.store(gep, fc.ref, fty);
             }
-            return applyOptInitBlock(ctx, sema_ctx.ExprVal{ ref = ctx.builder.load(targetTy, slot), ty = targetTy }, sl.init_block, sl.init_block_self, modId, nid);
+            if ib := sl.init_block {
+                if !runInitBlock(ctx, slot, targetTy, ib, sl.init_block_self ?? "self", modId, nid) { return null; }
+                if ctx.builder.isDead() { return sema_ctx.ExprVal{ ty = ir_types.TYPE_NORETURN, diverged = true }; }
+            }
+            loaded := ctx.builder.load(targetTy, slot);
+            if into == null {
+                ctx.fnState.literalStorage = sema_ctx.LiteralStorage{ fid = ctx.fnState.fid, valRef = loaded, ptrRef = slot };
+            }
+            return sema_ctx.ExprVal{ ref = loaded, ty = targetTy, addrRef = slot };
         }
 
         if tk == .vector {
@@ -3498,7 +3624,7 @@ sema_expr :: scope {
             inits.append(tree.fieldInits.items[(sl.field_inits.start + fi) as i64]);
             fi += 1;
         }
-        return lowerConcreteStructFromInits(ctx, targetTy, inits.items, sl.init_block, sl.init_block_self, modId, nid);
+        return lowerConcreteStructFromInits(ctx, targetTy, inits.items, sl.init_block, sl.init_block_self, dest, modId, nid);
     }
 
     private blockStmtsToFieldInits :: (tree: *ast.Ast, bk: ast.Block, out: *List(ast.StructFieldInit)) {
@@ -4066,6 +4192,7 @@ sema_expr :: scope {
     }
 
     private lowerJuxtaposition :: (ctx: *sema_ctx.SemaCtx, idx: u32, expectedTy: ?u32, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
+        dest := ctx.takeTargetSlot();
         scopeId := ctx.fnState.scopeId;
         tree := ctx.treeOf(modId);
         jux := tree.juxtapositions.items[idx as i64];
@@ -4151,6 +4278,34 @@ sema_expr :: scope {
                     return null;
                 };
                 vr := ctx.irMod.types.types.items[vot as i64].variants.items[vi as i64];
+                if vr.payload != ir_types.TYPE_VOID and sema_coerce.buildRunsImpl(ctx, vr.payload) {
+                    if vBk.stmts.len != 1 {
+                        ctx.setErrAt(modId, nid, concat("enum variant expects 1 payload value: ", vnm));
+                        return null;
+                    }
+                    into := sema_coerce.slotFor(ctx, dest, vot);
+                    storage := into ?? ctx.builder.alloca(vot);
+                    paySlot := ctx.builder.unionGep(ctx.irMod.types.pointerTo(vr.payload), storage, vi, vot);
+                    aNode := tree.nodeIds.items[vBk.stmts.start as i64];
+                    if sema_coerce.initializesInPlace(ctx, modId, aNode) {
+                        ctx.fnState.targetSlot = sema_ctx.TargetSlot{ ptr = paySlot, ty = vr.payload };
+                    }
+                    pvOpt := lowerExpr(ctx, aNode, vr.payload);
+                    ctx.fnState.targetSlot = null;
+                    pv := pvOpt ?? return null;
+                    if pv.diverged or ctx.builder.isDead() { return pv; }
+                    pc := sema_coerce.coerceVal(ctx, pv, vr.payload, modId, aNode) ?? return null;
+                    ctx.builder.store(storage, ctx.builder.enumInit(vot, vr.tagValue, pc.ref), vot);
+                    if ib := jux.init_block {
+                        if !runInitBlock(ctx, storage, vot, ib, jux.init_block_self ?? "self", modId, nid) { return null; }
+                        if ctx.builder.isDead() { return sema_ctx.ExprVal{ ty = ir_types.TYPE_NORETURN, diverged = true }; }
+                    }
+                    loaded := ctx.builder.load(vot, storage);
+                    if into == null {
+                        ctx.fnState.literalStorage = sema_ctx.LiteralStorage{ fid = ctx.fnState.fid, valRef = loaded, ptrRef = storage };
+                    }
+                    return sema_ctx.ExprVal{ ref = loaded, ty = vot, addrRef = storage };
+                }
                 payRef : ?u32 = null;
                 if vr.payload != ir_types.TYPE_VOID {
                     if vBk.stmts.len != 1 {
@@ -4184,7 +4339,7 @@ sema_expr :: scope {
             inits := List(ast.StructFieldInit).withCapacity(bk.stmts.len as i64);
             defer inits.deinit();
             blockStmtsToFieldInits(tree, bk, *inits);
-            return lowerGenericStructConstruction(ctx, bgs, inits.items, jux.init_block, jux.init_block_self, expectedTy, modId, nid);
+            return lowerGenericStructConstruction(ctx, bgs, inits.items, jux.init_block, jux.init_block_self, expectedTy, dest, modId, nid);
         }
 
         targetTyOpt : ?u32 = null;
@@ -4282,7 +4437,8 @@ sema_expr :: scope {
                 ctx.setErrAt(modId, nid, concat("a union literal may set only one member of ", ctx.irMod.types.formatTypeName(targetTy)));
                 return null;
             }
-            slot := ctx.builder.alloca(targetTy);
+            into := sema_coerce.slotFor(ctx, dest, targetTy);
+            slot := into ?? ctx.builder.alloca(targetTy);
             ctx.builder.store(slot, ctx.builder.constNull(targetTy), targetTy);
             if bk.stmts.len > 0 {
                 sn := tree.nodeIds.items[bk.stmts.start as i64];
@@ -4308,14 +4464,27 @@ sema_expr :: scope {
                     else: {}
                 }
                 fty := ctx.irMod.types.types.items[targetTy as i64].fields.items[fIdx as i64].ty;
-                fv := lowerExpr(ctx, valN, fty) ?? return null;
-                if fv.diverged or ctx.builder.isDead() { return fv; }
-                fc := sema_coerce.coerceVal(ctx, fv, fty, modId, valN) ?? return null;
                 pF := ctx.irMod.types.pointerTo(fty);
                 gep := ctx.builder.unionGep(pF, slot, fIdx, targetTy);
+                if fty != ir_types.TYPE_VOID and sema_coerce.initializesInPlace(ctx, modId, valN) {
+                    ctx.fnState.targetSlot = sema_ctx.TargetSlot{ ptr = gep, ty = fty };
+                }
+                fvOpt := lowerExpr(ctx, valN, fty);
+                ctx.fnState.targetSlot = null;
+                fv := fvOpt ?? return null;
+                if fv.diverged or ctx.builder.isDead() { return fv; }
+                fc := sema_coerce.coerceVal(ctx, fv, fty, modId, valN) ?? return null;
                 ctx.builder.store(gep, fc.ref, fty);
             }
-            return applyOptInitBlock(ctx, sema_ctx.ExprVal{ ref = ctx.builder.load(targetTy, slot), ty = targetTy }, jux.init_block, jux.init_block_self, modId, nid);
+            if ib := jux.init_block {
+                if !runInitBlock(ctx, slot, targetTy, ib, jux.init_block_self ?? "self", modId, nid) { return null; }
+                if ctx.builder.isDead() { return sema_ctx.ExprVal{ ty = ir_types.TYPE_NORETURN, diverged = true }; }
+            }
+            loaded := ctx.builder.load(targetTy, slot);
+            if into == null {
+                ctx.fnState.literalStorage = sema_ctx.LiteralStorage{ fid = ctx.fnState.fid, valRef = loaded, ptrRef = slot };
+            }
+            return sema_ctx.ExprVal{ ref = loaded, ty = targetTy, addrRef = slot };
         }
 
         if tk == .vector {
@@ -4351,10 +4520,11 @@ sema_expr :: scope {
         inits := List(ast.StructFieldInit).withCapacity(bk.stmts.len as i64);
         defer inits.deinit();
         blockStmtsToFieldInits(tree, bk, *inits);
-        return lowerConcreteStructFromInits(ctx, targetTy, inits.items, jux.init_block, jux.init_block_self, modId, nid);
+        return lowerConcreteStructFromInits(ctx, targetTy, inits.items, jux.init_block, jux.init_block_self, dest, modId, nid);
     }
 
     private lowerArrayLiteral :: (ctx: *sema_ctx.SemaCtx, idx: u32, expectedTy: ?u32, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
+        dest := ctx.takeTargetSlot();
         scopeId := ctx.fnState.scopeId;
         tree := ctx.treeOf(modId);
         al := tree.arrayLiterals.items[idx as i64];
@@ -4535,6 +4705,65 @@ sema_expr :: scope {
                         else: {}
                     }
                     if ctx.hasErr() { return null; }
+                }
+            }
+        }
+
+        if !hasSpread and al.elements.len > 0 {
+            if elTy := elExp {
+                canInStorage := sema_coerce.buildRunsImpl(ctx, elTy);
+                if canInStorage {
+                    arrTyOpt : ?u32 = null;
+                    if tt := targetTyOpt {
+                        tk := ctx.irMod.types.kindOf(tt);
+                        if tk == .array {
+                            if al.elements.len == ctx.irMod.types.types.items[tt as i64].count {
+                                arrTyOpt = tt;
+                            }
+                        } else if tk == .slice {
+                            arrTyOpt = ctx.irMod.types.arrayOf(elTy, al.elements.len, slicePrefixSent);
+                        }
+                    } else {
+                        arrTyOpt = ctx.irMod.types.arrayOf(elTy, al.elements.len, slicePrefixSent);
+                    }
+                    if arrTy := arrTyOpt {
+                        into := sema_coerce.slotFor(ctx, dest, arrTy);
+                        slot := into ?? ctx.builder.alloca(arrTy);
+                        pEl := ctx.irMod.types.pointerTo(elTy);
+                        ei : u32 = 0;
+                        while ei < al.elements.len {
+                            en := tree.nodeIds.items[(al.elements.start + ei) as i64];
+                            gep := ctx.builder.indexGep(pEl, slot, ctx.builder.constInt(ir_types.TYPE_I64, ei as i64));
+                            if elTy != ir_types.TYPE_VOID and sema_coerce.initializesInPlace(ctx, modId, en) {
+                                ctx.fnState.targetSlot = sema_ctx.TargetSlot{ ptr = gep, ty = elTy };
+                            }
+                            evOpt := lowerExpr(ctx, en, elTy);
+                            ctx.fnState.targetSlot = null;
+                            ev := evOpt ?? return null;
+                            if ev.diverged or ctx.builder.isDead() { return ev; }
+                            c := sema_coerce.coerceVal(ctx, ev, elTy, modId, en) ?? return null;
+                            if elTy != ir_types.TYPE_VOID {
+                                ctx.builder.store(gep, c.ref, elTy);
+                            }
+                            ei += 1;
+                        }
+                        if sent := ctx.irMod.types.meta.items[arrTy as i64].sentinel {
+                            cnt := ctx.irMod.types.types.items[arrTy as i64].count as i64;
+                            gep := ctx.builder.indexGep(pEl, slot, ctx.builder.constInt(ir_types.TYPE_I64, cnt));
+                            ctx.builder.store(gep, ctx.builder.constInt(elTy, sent), elTy);
+                        }
+                        if tt := targetTyOpt {
+                            if ctx.irMod.types.kindOf(tt) == .slice {
+                                sl := sema_coerce.emitPtrArrayToSlice(ctx, tt, slot, arrTy);
+                                return sema_ctx.ExprVal{ ref = sl, ty = tt };
+                            }
+                        }
+                        loaded := ctx.builder.load(arrTy, slot);
+                        if into == null {
+                            ctx.fnState.literalStorage = sema_ctx.LiteralStorage{ fid = ctx.fnState.fid, valRef = loaded, ptrRef = slot };
+                        }
+                        return sema_ctx.ExprVal{ ref = loaded, ty = arrTy, addrRef = slot };
+                    }
                 }
             }
         }
