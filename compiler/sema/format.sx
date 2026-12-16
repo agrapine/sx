@@ -1,12 +1,15 @@
 // Static compile-time `print` and `format` intrinsic lowering and runtime synthesis.
 
+@import "modules/std.sx";
+@import "modules/std/slice.sx";
+@import "compiler/ir/sir.sx";
+@import "compiler/ir/types.sx";
+@import "compiler/ir/module.sx";
+@import "compiler/sema/ctx.sx";
+@import "compiler/sema/types.sx";
+@import "compiler/sema/interface.sx";
+
 sema_fmt :: scope {
-    @import "modules/std.sx";
-    @import "modules/std/slice.sx";
-    @import "compiler/ir/sir.sx";
-    @import "compiler/ir/types.sx";
-    @import "compiler/ir/module.sx";
-    @import "compiler/sema/ctx.sx";
 
     ensurePrintStr :: (ctx: *sema_ctx.SemaCtx) -> u32 {
         if fid := ctx.printStrFid { return fid; }
@@ -572,22 +575,73 @@ sema_fmt :: scope {
         return tid;
     }
 
-    ensureBufAppendStr :: (ctx: *sema_ctx.SemaCtx) -> u32 {
+    private CtxAllocInfo :: struct {
+        ctxTy: u32;
+        fieldIdx: u32;
+        allocTy: u32;
+    }
+
+    private resolveContextAllocator :: (ctx: *sema_ctx.SemaCtx) -> ?CtxAllocInfo {
+        if !ctx.irMod.hasImplicitCtx or !ctx.syms.hasContextStruct { return null; }
+        ctxTy := sema_types.ensureContextType(ctx)?!;
+        afIdx := sema_types.findStructField(*ctx.irMod.types, ctxTy, "allocator") ?? {
+            ctx.setErr("format() requires a Context.allocator field");
+            return null;
+        };
+        allocTy := ctx.irMod.types.types.items[ctxTy as i64].fields.items[afIdx as i64].ty;
+        if ctx.irMod.types.kindOf(allocTy) != .struct_ty or !ctx.irMod.types.types.items[allocTy as i64].isInterface {
+            ctx.setErr("format() requires Context.allocator to be an interface");
+            return null;
+        }
+        if sema_iface.findInterfaceMethodIdx(ctx, allocTy, "allocBytes") == null {
+            ctx.setErr("format() requires Context.allocator to define allocBytes");
+            return null;
+        }
+        if sema_iface.findInterfaceMethodIdx(ctx, allocTy, "deallocBytes") == null {
+            ctx.setErr("format() requires Context.allocator to define deallocBytes");
+            return null;
+        }
+        return CtxAllocInfo{ ctxTy = ctxTy, fieldIdx = afIdx, allocTy = allocTy };
+    }
+
+    private emitBufCall :: (ctx: *sema_ctx.SemaCtx, fid: u32, bufPtr: u32, valRef: u32) {
+        if ctx.funcs.items[fid as i64].hasImplicitCtx {
+            cp := ctx.fnState.ctxPtrRef?!;
+            args : [3]u32 = .[ cp, bufPtr, valRef ];
+            _ = ctx.builder.call(ir_types.TYPE_VOID, fid, args[0..3]);
+        } else {
+            args : [2]u32 = .[ bufPtr, valRef ];
+            _ = ctx.builder.call(ir_types.TYPE_VOID, fid, args[0..2]);
+        }
+    }
+
+    ensureBufAppendStr :: (ctx: *sema_ctx.SemaCtx) -> ?u32 {
         if fid := ctx.bufAppendStrFid { return fid; }
-        mallocFid := ctx.ensureMallocExtern();
+        ctxAlloc := resolveContextAllocator(ctx);
+        if ctx.hasErr() { return null; }
+        hasCtx := ctxAlloc != null;
         bufTy := ensureFmtBufType(ctx);
         pBufTy := ctx.irMod.types.pointerTo(bufTy);
         savedFn := ctx.fnState;
         savedCur := ctx.builder.saveCursor();
 
-        params : [2]sir.ParamRec = .[
-            sir.ParamRec{ name = ctx.irMod.types.internString("b"), ty = pBufTy },
-            sir.ParamRec{ name = ctx.irMod.types.internString("s"), ty = ir_types.TYPE_STRING },
-        ];
-        fid := ctx.irMod.declareFunc("__sx_buf_append_str", params[0..2], ir_types.TYPE_VOID, false, .default_cc, .internal);
-        ctx.syncFuncInfo(fid, "__sx_buf_append_str", params[0..2], ir_types.TYPE_VOID, false, false, false);
-        ctx.bufAppendStrFid = fid;
+        params := List(sir.ParamRec).withCapacity(3);
+        defer params.deinit();
+        if ca := ctxAlloc {
+            params.append(sir.ParamRec{ name = ctx.irMod.types.internString("__ctx"), ty = ctx.irMod.types.pointerTo(ca.ctxTy) });
+        }
+        params.append(sir.ParamRec{ name = ctx.irMod.types.internString("b"), ty = pBufTy });
+        params.append(sir.ParamRec{ name = ctx.irMod.types.internString("s"), ty = ir_types.TYPE_STRING });
+        fid := ctx.irMod.declareFunc("__sx_buf_append_str", params.items, ir_types.TYPE_VOID, hasCtx, .default_cc, .internal);
+        ctx.syncFuncInfo(fid, "__sx_buf_append_str", params.items, ir_types.TYPE_VOID, hasCtx, false, false);
 
+        ctx.fnState = sema_ctx.FnState{
+            active = true,
+            fid = fid,
+            retTy = ir_types.TYPE_VOID,
+            hasImplicitCtx = hasCtx,
+            ctxPtrRef = if hasCtx then 0 as u32 else null,
+        };
         _ = ctx.builder.enterFunction(fid);
         noTys : [0]u32 = .[];
         noArgs : [0]u32 = .[];
@@ -595,6 +649,10 @@ sema_fmt :: scope {
         growBlk := ctx.builder.appendBlock("grow", noTys[0..0]);
         growLoop := ctx.builder.appendBlock("grow_loop", noTys[0..0]);
         growDone := ctx.builder.appendBlock("grow_done", noTys[0..0]);
+        copyOldBlk := ctx.builder.appendBlock("copy_old", noTys[0..0]);
+        chkFreeOldBlk := ctx.builder.appendBlock("chk_free_old", noTys[0..0]);
+        freeOldBlk := ctx.builder.appendBlock("free_old", noTys[0..0]);
+        finishGrowBlk := ctx.builder.appendBlock("finish_grow", noTys[0..0]);
         copyBlk := ctx.builder.appendBlock("copy", noTys[0..0]);
         doCopyBlk := ctx.builder.appendBlock("do_copy", noTys[0..0]);
         doneBlk := ctx.builder.appendBlock("done", noTys[0..0]);
@@ -605,8 +663,10 @@ sema_fmt :: scope {
         pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
 
         ctx.builder.switchToBlock(entryBlk);
-        bRef : u32 = 0;
-        sRef : u32 = 1;
+        ctxRef : u32 = 0;
+        bRef : u32 = if hasCtx then 1 else 0;
+        sRef : u32 = if hasCtx then 2 else 1;
+        ncSlot := ctx.builder.alloca(ir_types.TYPE_I64);
         sLen := ctx.builder.length(ir_types.TYPE_I64, sRef);
         z0 := ctx.builder.constInt(ir_types.TYPE_I64, 0);
         hasBytes := ctx.builder.binOp(.cmp_gt, ir_types.TYPE_BOOL, sLen, z0);
@@ -621,7 +681,6 @@ sema_fmt :: scope {
         ctx.builder.condBr(doGrow, growBlk, noArgs[0..0], copyBlk, noArgs[0..0]);
 
         ctx.builder.switchToBlock(growBlk);
-        ncSlot := ctx.builder.alloca(ir_types.TYPE_I64);
         c64 := ctx.builder.constInt(ir_types.TYPE_I64, 64);
         ctx.builder.store(ncSlot, c64, ir_types.TYPE_I64);
         ctx.builder.br(growLoop, noArgs[0..0]);
@@ -635,12 +694,56 @@ sema_fmt :: scope {
 
         ctx.builder.switchToBlock(growDone);
         finalCap := nc;
-        mArgs : [1]u32 = .[ finalCap ];
-        rawNew := ctx.builder.call(pVoid, mallocFid, mArgs[0..1]);
+        alHandle : u32 = 0;
+        rawNew : u32 = 0;
+        if ca := ctxAlloc {
+            pAl := ctx.irMod.types.pointerTo(ca.allocTy);
+            alPtr := ctx.builder.structGep(pAl, ctxRef, ca.fieldIdx, ca.ctxTy);
+            alHandle = ctx.builder.load(ca.allocTy, alPtr);
+            c1Align := ctx.builder.constInt(ir_types.TYPE_I64, 1);
+            aArgs : [2]u32 = .[ finalCap, c1Align ];
+            rawNew = sema_iface.emitInterfaceCallRefs(ctx, alHandle, ca.allocTy, "allocBytes", aArgs[0..2]) ?? {
+                ctx.fnState = savedFn;
+                ctx.builder.restoreCursor(savedCur);
+                return null;
+            };
+        } else {
+            mallocFid := ctx.ensureMallocExtern();
+            mArgs : [1]u32 = .[ finalCap ];
+            rawNew = ctx.builder.call(pVoid, mallocFid, mArgs[0..1]);
+        }
         oldPtr := ctx.builder.load(mpU8, ptrGep);
         oldVoid := ctx.builder.conv(.bitcast, oldPtr, mpU8, pVoid);
+        z0Copy := ctx.builder.constInt(ir_types.TYPE_I64, 0);
+        hasOldData := ctx.builder.binOp(.cmp_gt, ir_types.TYPE_BOOL, curLen, z0Copy);
+        ctx.builder.condBr(hasOldData, copyOldBlk, noArgs[0..0], chkFreeOldBlk, noArgs[0..0]);
+
+        ctx.builder.switchToBlock(copyOldBlk);
         mcArgs : [3]u32 = .[ rawNew, oldVoid, curLen ];
         _ = ctx.builder.callBuiltin(ir_types.TYPE_VOID, .mem_copy, mcArgs[0..3]);
+        ctx.builder.br(chkFreeOldBlk, noArgs[0..0]);
+
+        ctx.builder.switchToBlock(chkFreeOldBlk);
+        z0Free := ctx.builder.constInt(ir_types.TYPE_I64, 0);
+        hasOldBuf := ctx.builder.binOp(.cmp_gt, ir_types.TYPE_BOOL, curCap, z0Free);
+        ctx.builder.condBr(hasOldBuf, freeOldBlk, noArgs[0..0], finishGrowBlk, noArgs[0..0]);
+
+        ctx.builder.switchToBlock(freeOldBlk);
+        if ca := ctxAlloc {
+            dArgs : [1]u32 = .[ oldVoid ];
+            if sema_iface.emitInterfaceCallRefs(ctx, alHandle, ca.allocTy, "deallocBytes", dArgs[0..1]) == null {
+                ctx.fnState = savedFn;
+                ctx.builder.restoreCursor(savedCur);
+                return null;
+            }
+        } else {
+            freeFid := ctx.ensureFreeExtern();
+            fArgs : [1]u32 = .[ oldVoid ];
+            _ = ctx.builder.call(ir_types.TYPE_VOID, freeFid, fArgs[0..1]);
+        }
+        ctx.builder.br(finishGrowBlk, noArgs[0..0]);
+
+        ctx.builder.switchToBlock(finishGrowBlk);
         newMp := ctx.builder.conv(.bitcast, rawNew, pVoid, mpU8);
         ctx.builder.store(ptrGep, newMp, mpU8);
         ctx.builder.store(capGep, finalCap, ir_types.TYPE_I64);
@@ -665,25 +768,123 @@ sema_fmt :: scope {
 
         ctx.fnState = savedFn;
         ctx.builder.restoreCursor(savedCur);
+        ctx.bufAppendStrFid = fid;
         return fid;
     }
 
-    ensureBufAppendU64 :: (ctx: *sema_ctx.SemaCtx) -> u32 {
-        if fid := ctx.bufAppendU64Fid { return fid; }
-        appStrFid := ensureBufAppendStr(ctx);
+    ensureBufFinish :: (ctx: *sema_ctx.SemaCtx) -> ?u32 {
+        if fid := ctx.bufFinishFid { return fid; }
+        ctxAlloc := resolveContextAllocator(ctx);
+        if ctx.hasErr() { return null; }
+        hasCtx := ctxAlloc != null;
         bufTy := ensureFmtBufType(ctx);
         pBufTy := ctx.irMod.types.pointerTo(bufTy);
         savedFn := ctx.fnState;
         savedCur := ctx.builder.saveCursor();
 
-        params : [2]sir.ParamRec = .[
-            sir.ParamRec{ name = ctx.irMod.types.internString("b"), ty = pBufTy },
-            sir.ParamRec{ name = ctx.irMod.types.internString("n"), ty = ir_types.TYPE_U64 },
-        ];
-        fid := ctx.irMod.declareFunc("__sx_buf_append_u64", params[0..2], ir_types.TYPE_VOID, false, .default_cc, .internal);
-        ctx.syncFuncInfo(fid, "__sx_buf_append_u64", params[0..2], ir_types.TYPE_VOID, false, false, false);
-        ctx.bufAppendU64Fid = fid;
+        params := List(sir.ParamRec).withCapacity(2);
+        defer params.deinit();
+        if ca := ctxAlloc {
+            params.append(sir.ParamRec{ name = ctx.irMod.types.internString("__ctx"), ty = ctx.irMod.types.pointerTo(ca.ctxTy) });
+        }
+        params.append(sir.ParamRec{ name = ctx.irMod.types.internString("b"), ty = pBufTy });
+        fid := ctx.irMod.declareFunc("__sx_buf_finish", params.items, ir_types.TYPE_STRING, hasCtx, .default_cc, .internal);
+        ctx.syncFuncInfo(fid, "__sx_buf_finish", params.items, ir_types.TYPE_STRING, hasCtx, false, false);
 
+        ctx.fnState = sema_ctx.FnState{
+            active = true,
+            fid = fid,
+            retTy = ir_types.TYPE_STRING,
+            hasImplicitCtx = hasCtx,
+            ctxPtrRef = if hasCtx then 0 as u32 else null,
+        };
+        _ = ctx.builder.enterFunction(fid);
+        noTys : [0]u32 = .[];
+        noArgs : [0]u32 = .[];
+        entryBlk := ctx.builder.appendBlock("entry", noTys[0..0]);
+        allocBlk := ctx.builder.appendBlock("alloc", noTys[0..0]);
+        doneBlk := ctx.builder.appendBlock("done", noTys[0..0]);
+
+        mpU8 := ctx.irMod.types.manyPointerTo(ir_types.TYPE_U8, null);
+        pMpU8 := ctx.irMod.types.pointerTo(mpU8);
+        pI64 := ctx.irMod.types.pointerTo(ir_types.TYPE_I64);
+        pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
+
+        ctx.builder.switchToBlock(entryBlk);
+        ctxRef : u32 = 0;
+        bRef : u32 = if hasCtx then 1 else 0;
+        ptrGep := ctx.builder.structGep(pMpU8, bRef, 0, bufTy);
+        lenGep := ctx.builder.structGep(pI64, bRef, 1, bufTy);
+        capGep := ctx.builder.structGep(pI64, bRef, 2, bufTy);
+        curCap := ctx.builder.load(ir_types.TYPE_I64, capGep);
+        z0 := ctx.builder.constInt(ir_types.TYPE_I64, 0);
+        needAlloc := ctx.builder.binOp(.cmp_eq, ir_types.TYPE_BOOL, curCap, z0);
+        ctx.builder.condBr(needAlloc, allocBlk, noArgs[0..0], doneBlk, noArgs[0..0]);
+
+        ctx.builder.switchToBlock(allocBlk);
+        c16 := ctx.builder.constInt(ir_types.TYPE_I64, 16);
+        rawNew : u32 = 0;
+        if ca := ctxAlloc {
+            pAl := ctx.irMod.types.pointerTo(ca.allocTy);
+            alPtr := ctx.builder.structGep(pAl, ctxRef, ca.fieldIdx, ca.ctxTy);
+            alHandle := ctx.builder.load(ca.allocTy, alPtr);
+            c1Align := ctx.builder.constInt(ir_types.TYPE_I64, 1);
+            aArgs : [2]u32 = .[ c16, c1Align ];
+            rawNew = sema_iface.emitInterfaceCallRefs(ctx, alHandle, ca.allocTy, "allocBytes", aArgs[0..2]) ?? {
+                ctx.fnState = savedFn;
+                ctx.builder.restoreCursor(savedCur);
+                return null;
+            };
+        } else {
+            mallocFid := ctx.ensureMallocExtern();
+            mArgs : [1]u32 = .[ c16 ];
+            rawNew = ctx.builder.call(pVoid, mallocFid, mArgs[0..1]);
+        }
+        newMp := ctx.builder.conv(.bitcast, rawNew, pVoid, mpU8);
+        ctx.builder.store(ptrGep, newMp, mpU8);
+        ctx.builder.store(capGep, c16, ir_types.TYPE_I64);
+        ctx.builder.br(doneBlk, noArgs[0..0]);
+
+        ctx.builder.switchToBlock(doneBlk);
+        ptrV := ctx.builder.load(mpU8, ptrGep);
+        lenV := ctx.builder.load(ir_types.TYPE_I64, lenGep);
+        fs : [2]u32 = .[ ptrV, lenV ];
+        res := ctx.builder.structInit(ir_types.TYPE_STRING, fs[0..2]);
+        ctx.builder.ret(res);
+
+        ctx.fnState = savedFn;
+        ctx.builder.restoreCursor(savedCur);
+        ctx.bufFinishFid = fid;
+        return fid;
+    }
+
+    ensureBufAppendU64 :: (ctx: *sema_ctx.SemaCtx) -> ?u32 {
+        if fid := ctx.bufAppendU64Fid { return fid; }
+        appStrFid := ensureBufAppendStr(ctx) ?? return null;
+        hasCtx := ctx.funcs.items[appStrFid as i64].hasImplicitCtx;
+        bufTy := ensureFmtBufType(ctx);
+        pBufTy := ctx.irMod.types.pointerTo(bufTy);
+        savedFn := ctx.fnState;
+        savedCur := ctx.builder.saveCursor();
+
+        params := List(sir.ParamRec).withCapacity(3);
+        defer params.deinit();
+        if hasCtx {
+            ctxTy := sema_types.ensureContextType(ctx)?!;
+            params.append(sir.ParamRec{ name = ctx.irMod.types.internString("__ctx"), ty = ctx.irMod.types.pointerTo(ctxTy) });
+        }
+        params.append(sir.ParamRec{ name = ctx.irMod.types.internString("b"), ty = pBufTy });
+        params.append(sir.ParamRec{ name = ctx.irMod.types.internString("n"), ty = ir_types.TYPE_U64 });
+        fid := ctx.irMod.declareFunc("__sx_buf_append_u64", params.items, ir_types.TYPE_VOID, hasCtx, .default_cc, .internal);
+        ctx.syncFuncInfo(fid, "__sx_buf_append_u64", params.items, ir_types.TYPE_VOID, hasCtx, false, false);
+
+        ctx.fnState = sema_ctx.FnState{
+            active = true,
+            fid = fid,
+            retTy = ir_types.TYPE_VOID,
+            hasImplicitCtx = hasCtx,
+            ctxPtrRef = if hasCtx then 0 as u32 else null,
+        };
         _ = ctx.builder.enterFunction(fid);
         noTys : [0]u32 = .[];
         noArgs : [0]u32 = .[];
@@ -698,8 +899,8 @@ sema_fmt :: scope {
         mpU8 := ctx.irMod.types.manyPointerTo(ir_types.TYPE_U8, null);
 
         ctx.builder.switchToBlock(entryBlk);
-        bRef : u32 = 0;
-        nRef : u32 = 1;
+        bRef : u32 = if hasCtx then 1 else 0;
+        nRef : u32 = if hasCtx then 2 else 1;
         bufPtr := ctx.builder.alloca(arrTy);
         vSlot := ctx.builder.alloca(ir_types.TYPE_U64);
         iSlot := ctx.builder.alloca(ir_types.TYPE_I64);
@@ -748,32 +949,43 @@ sema_fmt :: scope {
         startMp := ctx.builder.conv(.bitcast, startPtr, pU8, mpU8);
         sFields : [2]u32 = .[ startMp, outLen ];
         strVal := ctx.builder.structInit(ir_types.TYPE_STRING, sFields[0..2]);
-        aArgs : [2]u32 = .[ bRef, strVal ];
-        _ = ctx.builder.call(ir_types.TYPE_VOID, appStrFid, aArgs[0..2]);
+        emitBufCall(ctx, appStrFid, bRef, strVal);
         ctx.builder.retVoid();
 
         ctx.fnState = savedFn;
         ctx.builder.restoreCursor(savedCur);
+        ctx.bufAppendU64Fid = fid;
         return fid;
     }
 
-    ensureBufAppendI64 :: (ctx: *sema_ctx.SemaCtx) -> u32 {
+    ensureBufAppendI64 :: (ctx: *sema_ctx.SemaCtx) -> ?u32 {
         if fid := ctx.bufAppendI64Fid { return fid; }
-        appStrFid := ensureBufAppendStr(ctx);
-        appU64Fid := ensureBufAppendU64(ctx);
+        appStrFid := ensureBufAppendStr(ctx) ?? return null;
+        appU64Fid := ensureBufAppendU64(ctx) ?? return null;
+        hasCtx := ctx.funcs.items[appStrFid as i64].hasImplicitCtx;
         bufTy := ensureFmtBufType(ctx);
         pBufTy := ctx.irMod.types.pointerTo(bufTy);
         savedFn := ctx.fnState;
         savedCur := ctx.builder.saveCursor();
 
-        params : [2]sir.ParamRec = .[
-            sir.ParamRec{ name = ctx.irMod.types.internString("b"), ty = pBufTy },
-            sir.ParamRec{ name = ctx.irMod.types.internString("n"), ty = ir_types.TYPE_I64 },
-        ];
-        fid := ctx.irMod.declareFunc("__sx_buf_append_i64", params[0..2], ir_types.TYPE_VOID, false, .default_cc, .internal);
-        ctx.syncFuncInfo(fid, "__sx_buf_append_i64", params[0..2], ir_types.TYPE_VOID, false, false, false);
-        ctx.bufAppendI64Fid = fid;
+        params := List(sir.ParamRec).withCapacity(3);
+        defer params.deinit();
+        if hasCtx {
+            ctxTy := sema_types.ensureContextType(ctx)?!;
+            params.append(sir.ParamRec{ name = ctx.irMod.types.internString("__ctx"), ty = ctx.irMod.types.pointerTo(ctxTy) });
+        }
+        params.append(sir.ParamRec{ name = ctx.irMod.types.internString("b"), ty = pBufTy });
+        params.append(sir.ParamRec{ name = ctx.irMod.types.internString("n"), ty = ir_types.TYPE_I64 });
+        fid := ctx.irMod.declareFunc("__sx_buf_append_i64", params.items, ir_types.TYPE_VOID, hasCtx, .default_cc, .internal);
+        ctx.syncFuncInfo(fid, "__sx_buf_append_i64", params.items, ir_types.TYPE_VOID, hasCtx, false, false);
 
+        ctx.fnState = sema_ctx.FnState{
+            active = true,
+            fid = fid,
+            retTy = ir_types.TYPE_VOID,
+            hasImplicitCtx = hasCtx,
+            ctxPtrRef = if hasCtx then 0 as u32 else null,
+        };
         _ = ctx.builder.enterFunction(fid);
         noTys : [0]u32 = .[];
         noArgs : [0]u32 = .[];
@@ -784,16 +996,15 @@ sema_fmt :: scope {
         posBlk := ctx.builder.appendBlock("pos", noTys[0..0]);
 
         ctx.builder.switchToBlock(entryBlk);
-        bRef : u32 = 0;
-        nRef : u32 = 1;
+        bRef : u32 = if hasCtx then 1 else 0;
+        nRef : u32 = if hasCtx then 2 else 1;
         minVal := ctx.builder.constInt(ir_types.TYPE_I64, @reinterpret(i64, 0x8000000000000000 as u64));
         isMin := ctx.builder.binOp(.cmp_eq, ir_types.TYPE_BOOL, nRef, minVal);
         ctx.builder.condBr(isMin, minBlk, noArgs[0..0], chkNegBlk, noArgs[0..0]);
 
         ctx.builder.switchToBlock(minBlk);
         minStr := ctx.builder.constString(ir_types.TYPE_STRING, "-9223372036854775808");
-        mArgs : [2]u32 = .[ bRef, minStr ];
-        _ = ctx.builder.call(ir_types.TYPE_VOID, appStrFid, mArgs[0..2]);
+        emitBufCall(ctx, appStrFid, bRef, minStr);
         ctx.builder.retVoid();
 
         ctx.builder.switchToBlock(chkNegBlk);
@@ -803,23 +1014,21 @@ sema_fmt :: scope {
 
         ctx.builder.switchToBlock(negBlk);
         minusStr := ctx.builder.constString(ir_types.TYPE_STRING, "-");
-        msArgs : [2]u32 = .[ bRef, minusStr ];
-        _ = ctx.builder.call(ir_types.TYPE_VOID, appStrFid, msArgs[0..2]);
+        emitBufCall(ctx, appStrFid, bRef, minusStr);
         z0b := ctx.builder.constInt(ir_types.TYPE_I64, 0);
         absI := ctx.builder.binOp(.sub, ir_types.TYPE_I64, z0b, nRef);
         absU := ctx.builder.conv(.bitcast, absI, ir_types.TYPE_I64, ir_types.TYPE_U64);
-        nuArgs : [2]u32 = .[ bRef, absU ];
-        _ = ctx.builder.call(ir_types.TYPE_VOID, appU64Fid, nuArgs[0..2]);
+        emitBufCall(ctx, appU64Fid, bRef, absU);
         ctx.builder.retVoid();
 
         ctx.builder.switchToBlock(posBlk);
         posU := ctx.builder.conv(.bitcast, nRef, ir_types.TYPE_I64, ir_types.TYPE_U64);
-        puArgs : [2]u32 = .[ bRef, posU ];
-        _ = ctx.builder.call(ir_types.TYPE_VOID, appU64Fid, puArgs[0..2]);
+        emitBufCall(ctx, appU64Fid, bRef, posU);
         ctx.builder.retVoid();
 
         ctx.fnState = savedFn;
         ctx.builder.restoreCursor(savedCur);
+        ctx.bufAppendI64Fid = fid;
         return fid;
     }
 
@@ -831,9 +1040,8 @@ sema_fmt :: scope {
         if text.len == 0 { return; }
         sRef := ctx.builder.constString(ir_types.TYPE_STRING, text);
         if bp := sink.bufPtr {
-            fid := ensureBufAppendStr(ctx);
-            args : [2]u32 = .[ bp, sRef ];
-            _ = ctx.builder.call(ir_types.TYPE_VOID, fid, args[0..2]);
+            fid := ensureBufAppendStr(ctx) ?? return;
+            emitBufCall(ctx, fid, bp, sRef);
         } else {
             fid := ensurePrintStr(ctx);
             args : [1]u32 = .[ sRef ];
@@ -843,9 +1051,8 @@ sema_fmt :: scope {
 
     emitStrRef :: (ctx: *sema_ctx.SemaCtx, sink: Sink, sRef: u32) {
         if bp := sink.bufPtr {
-            fid := ensureBufAppendStr(ctx);
-            args : [2]u32 = .[ bp, sRef ];
-            _ = ctx.builder.call(ir_types.TYPE_VOID, fid, args[0..2]);
+            fid := ensureBufAppendStr(ctx) ?? return;
+            emitBufCall(ctx, fid, bp, sRef);
         } else {
             fid := ensurePrintStr(ctx);
             args : [1]u32 = .[ sRef ];
@@ -932,9 +1139,8 @@ sema_fmt :: scope {
                 }
             }
             if bp := sink.bufPtr {
-                fid := ensureBufAppendI64(ctx);
-                args : [2]u32 = .[ bp, v64 ];
-                _ = ctx.builder.call(ir_types.TYPE_VOID, fid, args[0..2]);
+                fid := ensureBufAppendI64(ctx) ?? return;
+                emitBufCall(ctx, fid, bp, v64);
             } else {
                 fid := ensurePrintI64(ctx);
                 args : [1]u32 = .[ v64 ];
@@ -952,9 +1158,8 @@ sema_fmt :: scope {
                 }
             }
             if bp := sink.bufPtr {
-                fid := ensureBufAppendU64(ctx);
-                args : [2]u32 = .[ bp, v64 ];
-                _ = ctx.builder.call(ir_types.TYPE_VOID, fid, args[0..2]);
+                fid := ensureBufAppendU64(ctx) ?? return;
+                emitBufCall(ctx, fid, bp, v64);
             } else {
                 fid := ensurePrintU64(ctx);
                 args : [1]u32 = .[ v64 ];
@@ -1207,6 +1412,7 @@ sema_fmt :: scope {
                 if fmtStr[i + 1] == '}' {
                     if i > segStart {
                         emitLit(ctx, sink, fmtStr[segStart..i]);
+                        if ctx.hasErr() { return null; }
                     }
                     if argIdx >= argRefs.len {
                         ctx.setErr("format string has more '{}' placeholders than arguments");
@@ -1220,6 +1426,7 @@ sema_fmt :: scope {
                     continue;
                 } else if fmtStr[i + 1] == '{' {
                     emitLit(ctx, sink, fmtStr[segStart .. i + 1]);
+                    if ctx.hasErr() { return null; }
                     i += 2;
                     segStart = i;
                     continue;
@@ -1230,6 +1437,7 @@ sema_fmt :: scope {
             } else if fmtStr[i] == '}' {
                 if i + 1 < fmtStr.len and fmtStr[i + 1] == '}' {
                     emitLit(ctx, sink, fmtStr[segStart .. i + 1]);
+                    if ctx.hasErr() { return null; }
                     i += 2;
                     segStart = i;
                     continue;
@@ -1241,18 +1449,20 @@ sema_fmt :: scope {
         }
         if segStart < fmtStr.len {
             emitLit(ctx, sink, fmtStr[segStart .. fmtStr.len]);
+            if ctx.hasErr() { return null; }
         }
 
         if bp := bufSlot {
-            mpU8 := ctx.irMod.types.manyPointerTo(ir_types.TYPE_U8, null);
-            pMp := ctx.irMod.types.pointerTo(mpU8);
-            pI64 := ctx.irMod.types.pointerTo(ir_types.TYPE_I64);
-            pG := ctx.builder.structGep(pMp, bp, 0, bufTy);
-            lG := ctx.builder.structGep(pI64, bp, 1, bufTy);
-            ptrV := ctx.builder.load(mpU8, pG);
-            lenV := ctx.builder.load(ir_types.TYPE_I64, lG);
-            fs : [2]u32 = .[ ptrV, lenV ];
-            res := ctx.builder.structInit(ir_types.TYPE_STRING, fs[0..2]);
+            finFid := ensureBufFinish(ctx) ?? return null;
+            res : u32 = 0;
+            if ctx.funcs.items[finFid as i64].hasImplicitCtx {
+                cp := ctx.fnState.ctxPtrRef?!;
+                fArgs : [2]u32 = .[ cp, bp ];
+                res = ctx.builder.call(ir_types.TYPE_STRING, finFid, fArgs[0..2]);
+            } else {
+                fArgs : [1]u32 = .[ bp ];
+                res = ctx.builder.call(ir_types.TYPE_STRING, finFid, fArgs[0..1]);
+            }
             return sema_ctx.ExprVal{ ref = res, ty = ir_types.TYPE_STRING };
         }
         return sema_ctx.ExprVal{ ref = 0, ty = ir_types.TYPE_VOID };

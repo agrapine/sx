@@ -486,6 +486,15 @@ pub fn endLoopProofs(self: *Lowering, parts: []const *const Node) void {
     self.endExposedProofs();
 }
 
+/// Running a deferred cleanup body: end every proof it may invalidate.
+pub fn endCleanupProofs(self: *Lowering, body: *const Node) void {
+    var writes = Writes{};
+    defer writes.deinit(self.alloc);
+    collectWrites(self, body, &writes);
+    endWrites(self, &writes);
+    self.endExposedProofs();
+}
+
 /// Forming the build block `l`: its body runs on the forming frame's locals
 /// within the call that receives it.
 pub fn endBuildBlockProofs(self: *Lowering, l: *const ast.Lambda) void {
@@ -559,6 +568,25 @@ pub fn narrowRestore(self: *Lowering, saved: *std.ArrayList(Narrowing)) void {
     }
     self.narrowSet(saved.items);
     saved.deinit(self.alloc);
+}
+
+/// Merge a side branch (`catch` handler, `??` fallback) with the narrowing
+/// facts `entry` that held before it: a diverging branch leaves `entry`
+/// standing; a branch reaching the merge intersects with `entry`. Consumes
+/// `entry`.
+pub fn narrowMergeSideBranch(self: *Lowering, entry: *std.ArrayList(Narrowing), diverged: bool) void {
+    if (diverged) {
+        self.narrowSet(entry.items);
+        entry.deinit(self.alloc);
+        return;
+    }
+    var merged: ?std.ArrayList(Narrowing) = entry.*;
+    entry.* = .empty;
+    joinNarrowEdge(self, &merged, self.narrowSnapshot());
+    if (merged) |*m| {
+        self.narrowSet(m.items);
+        m.deinit(self.alloc);
+    }
 }
 
 /// Fold one edge arriving at a merge into the facts that hold there: the first
