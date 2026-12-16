@@ -835,6 +835,7 @@ cases = [
     "examples/types/impl-default-receives-destination-slot-address.sx",
     "examples/types/an-impl-default-runs-on-each-slot-it-initializes.sx",
     "examples/types/a-self-block-runs-on-the-slot-its-literal-built.sx",
+    "examples/types/global-any-null-and-default-compare-as-null.sx",
     "examples/protocols/2922-protocols-interface-call-passes-a-small-aggregate.sx",
     "examples/protocols/2128-protocols-void-param-pointer-sources.sx",
     "examples/protocols/0824-protocols-same-name-method-wrapped-own-wins.sx",
