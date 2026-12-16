@@ -408,4 +408,8 @@ check_reject "unsupported-op" "unsupported opcode: poison" "$work/neg_poison.sir
 "$work/sir_jni_missing_target" "$work/neg_jni_target.sir"
 check_reject "jni-missing-target" "jni_msg_send requires a target" "$work/neg_jni_target.sir" -o "$work/neg.ll"
 
+"$SX_BIN" build tests/fixtures/sir_jni_class_static_no_cache.sx -o "$work/sir_jni_class_static_no_cache" >/dev/null
+"$work/sir_jni_class_static_no_cache" "$work/neg_jni_class_static.sir"
+check_reject "jni-class-static-no-cache" "jni_msg_send class_static requires a cache key" "$work/neg_jni_class_static.sir" -o "$work/neg.ll"
+
 echo "llvm_parity [negative rejection]: ${reject_ok}/${reject_ok} checks OK"
