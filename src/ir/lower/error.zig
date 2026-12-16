@@ -1566,6 +1566,8 @@ pub fn lowerTry(self: *Lowering, operand: *const Node, span: ast.Span) Ref {
     // caller), run the function's cleanups, then return the caller's failure
     // carrying this tag (pure caller → `ret(tag)`; value-carrying →
     // `ret {undef…, tag}`).
+    var ok_narrowed = self.narrowSnapshot();
+    defer ok_narrowed.deinit(self.alloc);
     self.builder.switchToBlock(prop_bb);
     self.emitTracePush();
     emitErrorExit(self, exit, err_val);
@@ -1573,6 +1575,7 @@ pub fn lowerTry(self: *Lowering, operand: *const Node, span: ast.Span) Ref {
     // Success: a value-carrying callee yields its value part (the lone
     // value, or a value-tuple); a pure-failable callee has no value (void).
     self.builder.switchToBlock(ok_bb);
+    self.narrowSet(ok_narrowed.items);
     if (callee_value_carrying) {
         const succ_ty = self.failableSuccessType(op_ty);
         return self.extractSuccessValue(result, op_ty, succ_ty);
@@ -1640,16 +1643,19 @@ pub fn lowerCatch(self: *Lowering, ce_in: *const ast.CatchExpr, span: ast.Span) 
         const handle_bb = self.freshBlock("catch.handle");
         const merge_bb = self.freshBlock("catch.merge");
         self.builder.condBr(is_err, handle_bb, &.{}, merge_bb, &.{});
+        var entry_snap = self.narrowSnapshot();
         self.builder.switchToBlock(handle_bb);
         _ = self.runCatchBody(ce, err_val, err_set, null);
         // The handler can inspect the trace (`trace.printCurrent()`); the
         // absorption clear fires once it completes WITHOUT re-raising (a
         // fall-through). A diverging body (`raise` / `return`) keeps /
         // discards the buffer on its own path.
-        if (!self.currentBlockHasTerminator()) {
+        const diverged = self.currentBlockHasTerminator();
+        if (!diverged) {
             self.emitTraceClear();
             self.builder.br(merge_bb, &.{});
         }
+        self.narrowMergeSideBranch(&entry_snap, diverged);
         self.builder.switchToBlock(merge_bb);
         return self.builder.constInt(0, .void);
     }
@@ -1669,11 +1675,15 @@ pub fn lowerCatch(self: *Lowering, ce_in: *const ast.CatchExpr, span: ast.Span) 
     // Success → merge with the value slot; error → run the handler.
     self.builder.condBr(is_err, handle_bb, &.{}, merge_bb, &.{succ_val});
 
+    var entry_snap = self.narrowSnapshot();
     self.builder.switchToBlock(handle_bb);
     const body_val = self.runCatchBody(ce, err_val, err_set, succ_ty);
+    const diverged = self.currentBlockHasTerminator() or
+        (body_val != null and self.builder.getRefType(body_val.?) == .noreturn);
     if (!self.currentBlockHasTerminator()) {
         self.finishCatchHandler(body_val, succ_ty, merge_bb, span);
     }
+    self.narrowMergeSideBranch(&entry_snap, diverged);
 
     self.builder.switchToBlock(merge_bb);
     return self.builder.blockParam(merge_bb, 0, succ_ty);
