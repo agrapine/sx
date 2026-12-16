@@ -576,6 +576,53 @@ if [ "$remap_types_out" != "fn=(i64) -> (i64, !MyErr) clos=Closure(i64) -> i64" 
     exit 1
 fi
 
+cat > "$REMAP_DIR/empty_err_union.sx" << 'EOF'
+@import "modules/std.sx";
+@import "modules/build.sx";
+
+E1 :: error { }
+E2 :: error { }
+A1 :: error { X; }
+A2 :: error { Y; }
+
+postLink :: (opts: *@BuildOptions) -> bool {
+    print("empty={} full={}\n", @typeName(opts.fnTy), @typeName(opts.closTy));
+    true
+}
+
+step1 :: () -> bool {
+    @buildOptions().fnTy = E1 | E2;
+    @buildOptions().closTy = A1 | A2;
+    @onBuild(postLink);
+    true
+}
+
+step2 :: () -> bool {
+    LATER == 1
+}
+
+inline if @run step2() {
+    OK :: 1;
+}
+
+inline if @run step1() {
+    LATER :: 1;
+}
+
+main :: () -> i32 {
+    print("{}\n", OK);
+    0
+}
+EOF
+set +e
+remap_err_union_out="$(SX_STDLIB_PATH="$REMAP_DIR/std" "$WORK/sx-boot" build "$REMAP_DIR/empty_err_union.sx" -o "$REMAP_DIR/empty_err_union_out" 2>"$REMAP_DIR/empty_err_union.err")"
+remap_err_union_rc=$?
+set -e
+if [ "$remap_err_union_rc" -ne 0 ] || [ "$remap_err_union_out" != "empty=E1 | E2 full=A1 | A2" ]; then
+    echo "FAIL [build_opt_remap_empty_err_union]: rc=$remap_err_union_rc out='$remap_err_union_out' err='$(cat "$REMAP_DIR/empty_err_union.err")'" >&2
+    exit 1
+fi
+
 cat > "$REMAP_DIR/unremappable.sx" << 'EOF'
 @import "modules/std.sx";
 @import "modules/build.sx";
