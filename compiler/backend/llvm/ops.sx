@@ -1,5 +1,7 @@
 // Instruction, builtin, call, aggregate, and terminator lowering to LLVM IR.
 
+@import "compiler/backend/llvm/cpu_probe.sx";
+
 llvm_ops :: scope {
     @import "modules/std.sx";
     @import "modules/std/slice.sx";
@@ -120,6 +122,7 @@ llvm_ops :: scope {
                 e.mapRef(.{ name = tb.asString(), ty = e.tc.ltI64, isConst = true });
             }
             case .open_set_layout: emitOpenSetLayout(e, ins);
+            case .open_set_tag_of: emitOpenSetTagOf(e, ins);
             case .open_set_type_id: emitOpenSetTypeId(e, ins);
             case .conformance_lookup: emitConformanceLookup(e, ins);
 
@@ -207,6 +210,8 @@ llvm_ops :: scope {
             case .call_indirect: emitCallIndirect(e, ins);
             case .call_closure: emitCallClosure(e, ins);
             case .call_builtin: emitCallBuiltin(e, ins);
+            case .call_llvm_intrinsic: emitCallLlvmIntrinsic(e, ins);
+            case .cpu_has: e.mapRef(llvm_cpu_probe.emitCpuHas(e, *ins.cpuFeatures));
             case .inline_asm: emitInlineAsm(e, ins);
 
             case .closure_create: emitClosureCreate(e, ins);
@@ -372,6 +377,30 @@ llvm_ops :: scope {
         tb : llvm_irbuf.TextBuf = .{};
         tb.putU32(val);
         e.mapRef(.{ name = tb.asString(), ty = e.tc.ltI64, isConst = true });
+    }
+
+    emitOpenSetTagOf :: (e: *llvm_state.Emitter, ins: *sir.InstRec) {
+        setTy := llvm_types.canonicalType(e.m, ins.a);
+        memberTy := llvm_types.canonicalType(e.m, ins.b);
+        setTr : *sir.TypeRec = *e.m.types.items[setTy as i64];
+        if setTr.kind != .enum_ty {
+            e.setErr("open_set_tag_of requires an enum open-set type");
+            e.mapRef(.{ name = "0", ty = e.tc.ltI64, isConst = true });
+            return;
+        }
+        vi : i64 = 0;
+        while vi < setTr.variants.len {
+            v : *sir.VariantRec = *setTr.variants.items[vi];
+            if v.payload == ins.b or llvm_types.canonicalType(e.m, v.payload) == memberTy {
+                e.mapRef(.{ name = llvm_irbuf.formatIntConst(64, v.tagValue), ty = e.tc.ltI64, isConst = true });
+                return;
+            }
+            vi += 1;
+        }
+        memberName := e.m.strings.items[e.m.types.items[memberTy as i64].typeName as i64];
+        setName := e.m.strings.items[setTr.typeName as i64];
+        e.setErr(concat("open_set_tag_of: '", memberName, "' has no tag in '", setName, "'"));
+        e.mapRef(.{ name = "0", ty = e.tc.ltI64, isConst = true });
     }
 
     emitOpenSetTypeId :: (e: *llvm_state.Emitter, ins: *sir.InstRec) {
@@ -2307,9 +2336,272 @@ llvm_ops :: scope {
         e.mapRef(e.buildInsertValue(r0, typeId, 1));
     }
 
+    parseImmZExtValue :: (text: string, bits: u32) -> ?u64 {
+        if slice.equal(text, "true") { return 1; }
+        if slice.equal(text, "false") { return 0; }
+        if text.len == 0 { return null; }
+        neg := false;
+        i : i64 = 0;
+        if text[0] == '-' {
+            neg = true;
+            i = 1;
+            if i >= text.len { return null; }
+        }
+        acc : u64 = 0;
+        while i < text.len {
+            c := text[i];
+            if c < '0' or c > '9' { return null; }
+            acc = acc * 10 + ((c - '0') as u64);
+            i += 1;
+        }
+        if neg {
+            acc = (~acc) + 1;
+        }
+        if bits > 0 and bits < 64 {
+            mask : u64 = ((1 as u64) << (bits as u64)) - 1;
+            acc = acc & mask;
+        }
+        return acc;
+    }
+
+    emitLlvmIntrinsic :: (e: *llvm_state.Emitter, callee: *sir.FuncRec, name: string, argRefs: *List(u32)) {
+        retLt := e.tc.toLLVM(callee.ret);
+        isVoid := retLt == e.tc.ltVoid;
+        wideRet := !isVoid and e.tc.llvmHoldsWideVector(retLt);
+        immMask := callee.llvmImmMask;
+
+        values : List(llvm_state.Val) = .{};
+        paramLts : List(u32) = .{};
+        defer values.deinit();
+        defer paramLts.deinit();
+
+        i : i64 = 0;
+        while i < argRefs.len {
+            v := e.resolveRef(argRefs.items[i]);
+            pLt := if i < callee.params.len then e.tc.toLLVM(callee.params.items[i].ty) else v.ty;
+            if v.ty != pLt { v = e.coerceArg(v, pLt); }
+            values.append(v);
+            paramLts.append(pLt);
+            i += 1;
+        }
+
+        wName : llvm_irbuf.TextBuf = .{};
+        wName.puts("__sx_intrinsic.");
+        wName.puts(name);
+
+        passed : List(llvm_state.Val) = .{};
+        passedLts : List(u32) = .{};
+        defer passed.deinit();
+        defer passedLts.deinit();
+
+        outSlot : ?llvm_state.Val = null;
+        if wideRet {
+            sl := e.buildEntryAlloca(retLt, e.tc.get(retLt).abiAlign);
+            outSlot = sl;
+            passed.append(sl);
+            passedLts.append(e.tc.ltPtr);
+        }
+
+        i = 0;
+        while i < values.len {
+            v := values.items[i];
+            isImm := i < 64 and (((immMask >> (i as u64)) & 1) != 0);
+            if isImm {
+                if !v.isConst {
+                    e.setErr("LLVM intrinsic immediate argument must be a constant");
+                    e.mapRef(e.undefOf(callee.ret));
+                    wName.deinit();
+                    return;
+                }
+                zval := parseImmZExtValue(v.name, e.tc.get(v.ty).bits) ?? {
+                    e.setErr("LLVM intrinsic immediate argument must be an integer constant");
+                    e.mapRef(e.undefOf(callee.ret));
+                    wName.deinit();
+                    return;
+                };
+                wName.putc('.');
+                wName.putI64(i);
+                wName.putc('_');
+                wName.putU64(zval);
+            } else if e.tc.llvmHoldsWideVector(v.ty) {
+                sl := e.buildEntryAlloca(v.ty, e.tc.get(v.ty).abiAlign);
+                e.buildStoreRaw(v, sl.name, false);
+                passed.append(sl);
+                passedLts.append(e.tc.ltPtr);
+            } else {
+                passed.append(v);
+                passedLts.append(v.ty);
+            }
+            i += 1;
+        }
+
+        wrapperSym := llvm_irbuf.formatGlobalSym(wName.asString());
+        wName.deinit();
+        wrapperRetLt := if wideRet then e.tc.ltVoid else retLt;
+
+        if e.declaredSyms.get(wrapperSym) == null {
+            e.declaredSyms.put(wrapperSym, true);
+
+            intrSym := llvm_irbuf.formatGlobalSym(name);
+            declTb : llvm_irbuf.TextBuf = .{};
+            declTb.puts("declare ");
+            declTb.puts(e.tc.textOf(retLt));
+            declTb.putc(' ');
+            declTb.puts(intrSym);
+            declTb.putc('(');
+            i = 0;
+            while i < paramLts.len {
+                if i > 0 { declTb.puts(", "); }
+                declTb.puts(e.tc.textOf(paramLts.items[i]));
+                i += 1;
+            }
+            declTb.putc(')');
+            e.ensureDecl(intrSym, declTb.asString());
+            declTb.deinit();
+
+            out := *e.funcsBuf;
+            out.puts("define internal ");
+            out.puts(e.tc.textOf(wrapperRetLt));
+            out.putc(' ');
+            out.puts(wrapperSym);
+            out.putc('(');
+            i = 0;
+            while i < passedLts.len {
+                if i > 0 { out.puts(", "); }
+                out.puts(e.tc.textOf(passedLts.items[i]));
+                out.puts(" %p");
+                out.putI64(i);
+                i += 1;
+            }
+            out.puts(") nounwind");
+            if callee.cpuFeatures.len > 0 {
+                out.puts(" \"target-features\"=");
+                out.putLlvmQuotedString(e.enabledTargetFeatures(*callee.cpuFeatures));
+            }
+            out.puts(" {\nentry:\n");
+
+            innerNames : List(string) = .{};
+            defer innerNames.deinit();
+            nextParam : i64 = if wideRet then 1 else 0;
+            loadIdx : i64 = 0;
+            i = 0;
+            while i < values.len {
+                v := values.items[i];
+                isImm := i < 64 and (((immMask >> (i as u64)) & 1) != 0);
+                if isImm {
+                    innerNames.append(v.name);
+                } else {
+                    pName := llvm_irbuf.formatLocalSym("p", nextParam);
+                    nextParam += 1;
+                    if e.tc.llvmHoldsWideVector(v.ty) {
+                        al := e.tc.get(v.ty).abiAlign;
+                        if al < 1 { al = 1; }
+                        ldName := llvm_irbuf.formatLocalSym("a", loadIdx);
+                        loadIdx += 1;
+                        out.puts("  ");
+                        out.puts(ldName);
+                        out.puts(" = load ");
+                        out.puts(e.tc.textOf(v.ty));
+                        out.puts(", ptr ");
+                        out.puts(pName);
+                        out.puts(", align ");
+                        out.putU64(al);
+                        out.putc('\n');
+                        innerNames.append(ldName);
+                    } else {
+                        innerNames.append(pName);
+                    }
+                }
+                i += 1;
+            }
+
+            out.puts("  ");
+            if !isVoid {
+                out.puts("%r = ");
+            }
+            out.puts("call ");
+            out.puts(e.tc.textOf(retLt));
+            out.putc(' ');
+            out.puts(intrSym);
+            out.putc('(');
+            i = 0;
+            while i < innerNames.len {
+                if i > 0 { out.puts(", "); }
+                out.puts(e.tc.textOf(paramLts.items[i]));
+                out.putc(' ');
+                out.puts(innerNames.items[i]);
+                i += 1;
+            }
+            out.puts(")\n");
+
+            if wideRet {
+                al := e.tc.get(retLt).abiAlign;
+                if al < 1 { al = 1; }
+                out.puts("  store ");
+                out.puts(e.tc.textOf(retLt));
+                out.puts(" %r, ptr %p0, align ");
+                out.putU64(al);
+                out.putc('\n');
+                out.puts("  ret void\n");
+            } else if isVoid {
+                out.puts("  ret void\n");
+            } else {
+                out.puts("  ret ");
+                out.puts(e.tc.textOf(retLt));
+                out.puts(" %r\n");
+            }
+            out.puts("}\n\n");
+        }
+
+        hasCallVal := !isVoid and !wideRet;
+        resName := if hasCallVal then e.nextTmp() else "";
+        b := e.curBody();
+        b.puts("  ");
+        if hasCallVal {
+            b.puts(resName);
+            b.puts(" = ");
+        }
+        b.puts("call ");
+        b.puts(e.tc.textOf(wrapperRetLt));
+        b.putc(' ');
+        b.puts(wrapperSym);
+        b.putc('(');
+        i = 0;
+        while i < passed.len {
+            if i > 0 { b.puts(", "); }
+            b.puts(e.tc.textOf(passedLts.items[i]));
+            b.putc(' ');
+            b.puts(passed.items[i].name);
+            i += 1;
+        }
+        b.puts(")\n");
+
+        if sl := outSlot {
+            e.mapRef(e.buildLoadRaw(retLt, sl.name, false));
+        } else if hasCallVal {
+            e.mapRef(.{ name = resName, ty = retLt });
+        } else {
+            e.mapRef(.{ name = "undef", ty = e.tc.ltI64, isConst = true });
+        }
+    }
+
+    emitCallLlvmIntrinsic :: (e: *llvm_state.Emitter, ins: *sir.InstRec) {
+        callee : *sir.FuncRec = *e.m.funcs.items[ins.a as i64];
+        intrSid := callee.llvmIntrinsic ?? {
+            e.setErr("call_llvm_intrinsic callee has no llvmIntrinsic name");
+            e.mapRef(e.undefOf(ins.ty));
+            return;
+        };
+        emitLlvmIntrinsic(e, callee, e.m.strings.items[intrSid as i64], *ins.refs);
+    }
+
     emitCall :: (e: *llvm_state.Emitter, ins: *sir.InstRec) {
         calleeIdx := ins.a as i64;
         callee : *sir.FuncRec = *e.m.funcs.items[calleeIdx];
+        if intrSid := callee.llvmIntrinsic {
+            emitLlvmIntrinsic(e, callee, e.m.strings.items[intrSid as i64], *ins.refs);
+            return;
+        }
         sigOpt := e.funcSigs.items[calleeIdx];
         sig := sigOpt ?? {
             fname := e.m.strings.items[callee.name as i64];
