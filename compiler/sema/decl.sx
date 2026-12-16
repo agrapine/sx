@@ -17,6 +17,84 @@
 @import "compiler/sema/expr.sx";
 
 sema_decl :: scope {
+    private registerGlobal :: (
+        ctx: *sema_ctx.SemaCtx,
+        modId: u32,
+        scopeId: u32,
+        nodeId: ast.NodeId,
+        key: string,
+        gName: string,
+        gTy: u32,
+        isConst: bool,
+        isExt: bool,
+        isExp: bool,
+        extName: ?string,
+        expName: ?string,
+        storageAttrs: ast.StorageAttrs,
+        emptySub: *sema_ctx.TypeSubst,
+        initConst: ?sir.ConstVal,
+        needsRuntimeInit: bool,
+    ) -> ?u32 {
+        // Non-exported globals are qualified to avoid cross-module symbol collisions.
+        symName := gName;
+        if isExt {
+            symName = extName ?? gName;
+            if existingGid := ctx.externGlobalBySym.get(symName) {
+                if !sema_types.sameType(*ctx.irMod.types, ctx.globals.items[existingGid as i64].ty, gTy) {
+                    ctx.setErrAt(modId, nodeId, concat("extern symbol '", concat(symName, "' is already bound with a different type")));
+                    return null;
+                }
+                ctx.globalByDecl.put(key, existingGid);
+                return existingGid;
+            }
+        } else if isExp {
+            symName = expName ?? gName;
+            if symName.len >= 5 and slice.equal(symName[0..5], "llvm.") {
+                ctx.setErrAt(modId, nodeId, concat("export symbol '", concat(symName, "' cannot start with reserved prefix 'llvm.'")));
+                return null;
+            }
+            if ctx.exportSymSet.get(symName) != null {
+                ctx.setErrAt(modId, nodeId, concat("duplicate export symbol '", concat(symName, "'")));
+                return null;
+            }
+            ctx.exportSymSet.put(symName, 1);
+        } else {
+            seq := ctx.nextGlobalSeq;
+            ctx.nextGlobalSeq += 1;
+            symName = concat("__g_", concat(gName, concat("_", sema_ctx.SemaCtx.u32Key(seq))));
+        }
+        alignOpt := evalStorageAlignOpt(ctx, modId, scopeId, storageAttrs, emptySub);
+        gid := ctx.irMod.addGlobal(sir.GlobalRec{
+            name = ctx.irMod.types.internString(symName),
+            ty = gTy,
+            isExtern = isExt,
+            isConst = isConst,
+            isExport = isExp,
+            align = alignOpt,
+            initVal = initConst,
+        });
+        ctx.globalByDecl.put(key, gid);
+        if isExt {
+            ctx.externGlobalBySym.put(symName, gid);
+        }
+        while ctx.globals.len <= (gid as i64) {
+            ctx.globals.append(sema_ctx.GlobalInfo{ gid = ctx.globals.len as u32 });
+        }
+        ctx.globals.items[gid as i64] = sema_ctx.GlobalInfo{
+            gid = gid,
+            ty = gTy,
+            isConst = isConst,
+            modId = modId,
+            scopeId = scopeId,
+            nodeId = nodeId,
+            initDone = !needsRuntimeInit,
+        };
+        if needsRuntimeInit {
+            ctx.runtimeInitGlobals.append(gid);
+        }
+        return gid;
+    }
+
     ensureGlobal :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nodeId: ast.NodeId) -> ?u32 {
         key := sema_ctx.SemaCtx.declKey(modId, nodeId);
         if existing := ctx.globalByDecl.get(key) {
@@ -79,47 +157,24 @@ sema_decl :: scope {
         // Pre-register typed non-extern globals so self/mutual address-taking initializers resolve.
         if !isExt {
             if gt := gTyOpt {
-                preSym := gName;
-                if isExp {
-                    preSym = expName ?? gName;
-                    if preSym.len >= 5 and slice.equal(preSym[0..5], "llvm.") {
-                        ctx.setErrAt(modId, nodeId, concat("export symbol '", concat(preSym, "' cannot start with reserved prefix 'llvm.'")));
-                        return null;
-                    }
-                    if ctx.exportSymSet.get(preSym) != null {
-                        ctx.setErrAt(modId, nodeId, concat("duplicate export symbol '", concat(preSym, "'")));
-                        return null;
-                    }
-                    ctx.exportSymSet.put(preSym, 1);
-                } else {
-                    seq := ctx.nextGlobalSeq;
-                    ctx.nextGlobalSeq += 1;
-                    preSym = concat("__g_", concat(gName, concat("_", sema_ctx.SemaCtx.u32Key(seq))));
-                }
-                alignOpt := evalStorageAlignOpt(ctx, modId, scopeId, storageAttrs, *emptySub);
-                pgid := ctx.irMod.addGlobal(sir.GlobalRec{
-                    name = ctx.irMod.types.internString(preSym),
-                    ty = gt,
-                    isExtern = false,
-                    isConst = isConst,
-                    isExport = isExp,
-                    align = alignOpt,
-                    initVal = null,
-                });
-                ctx.globalByDecl.put(key, pgid);
-                while ctx.globals.len <= (pgid as i64) {
-                    ctx.globals.append(sema_ctx.GlobalInfo{ gid = ctx.globals.len as u32 });
-                }
-                ctx.globals.items[pgid as i64] = sema_ctx.GlobalInfo{
-                    gid = pgid,
-                    ty = gt,
-                    isConst = isConst,
-                    modId = modId,
-                    scopeId = scopeId,
-                    nodeId = nodeId,
-                    initDone = true,
-                };
-                preGidOpt = pgid;
+                preGidOpt = registerGlobal(
+                    ctx,
+                    modId,
+                    scopeId,
+                    nodeId,
+                    key,
+                    gName,
+                    gt,
+                    isConst,
+                    false,
+                    isExp,
+                    extName,
+                    expName,
+                    storageAttrs,
+                    *emptySub,
+                    null,
+                    false,
+                ) ?? return null;
             }
         }
 
@@ -192,64 +247,24 @@ sema_decl :: scope {
             return pgid;
         }
 
-        // Non-exported globals are qualified to avoid cross-module symbol collisions.
-        symName := gName;
-        if isExt {
-            symName = extName ?? gName;
-            if existingGid := ctx.externGlobalBySym.get(symName) {
-                if !sema_types.sameType(*ctx.irMod.types, ctx.globals.items[existingGid as i64].ty, gTy) {
-                    ctx.setErrAt(modId, nodeId, concat("extern symbol '", concat(symName, "' is already bound with a different type")));
-                    return null;
-                }
-                ctx.globalByDecl.put(key, existingGid);
-                return existingGid;
-            }
-        } else if isExp {
-            symName = expName ?? gName;
-            if symName.len >= 5 and slice.equal(symName[0..5], "llvm.") {
-                ctx.setErrAt(modId, nodeId, concat("export symbol '", concat(symName, "' cannot start with reserved prefix 'llvm.'")));
-                return null;
-            }
-            if ctx.exportSymSet.get(symName) != null {
-                ctx.setErrAt(modId, nodeId, concat("duplicate export symbol '", concat(symName, "'")));
-                return null;
-            }
-            ctx.exportSymSet.put(symName, 1);
-        } else {
-            seq := ctx.nextGlobalSeq;
-            ctx.nextGlobalSeq += 1;
-            symName = concat("__g_", concat(gName, concat("_", sema_ctx.SemaCtx.u32Key(seq))));
-        }
-        alignOpt := evalStorageAlignOpt(ctx, modId, scopeId, storageAttrs, *emptySub);
-        gid := ctx.irMod.addGlobal(sir.GlobalRec{
-            name = ctx.irMod.types.internString(symName),
-            ty = gTy,
-            isExtern = isExt,
-            isConst = isConst,
-            isExport = isExp,
-            align = alignOpt,
-            initVal = initConst,
-        });
-        ctx.globalByDecl.put(key, gid);
-        if isExt {
-            ctx.externGlobalBySym.put(symName, gid);
-        }
-        while ctx.globals.len <= (gid as i64) {
-            ctx.globals.append(sema_ctx.GlobalInfo{ gid = ctx.globals.len as u32 });
-        }
-        ctx.globals.items[gid as i64] = sema_ctx.GlobalInfo{
-            gid = gid,
-            ty = gTy,
-            isConst = isConst,
-            modId = modId,
-            scopeId = scopeId,
-            nodeId = nodeId,
-            initDone = !needsRuntimeInit,
-        };
-        if needsRuntimeInit {
-            ctx.runtimeInitGlobals.append(gid);
-        }
-        return gid;
+        return registerGlobal(
+            ctx,
+            modId,
+            scopeId,
+            nodeId,
+            key,
+            gName,
+            gTy,
+            isConst,
+            isExt,
+            isExp,
+            extName,
+            expName,
+            storageAttrs,
+            *emptySub,
+            initConst,
+            needsRuntimeInit,
+        );
     }
 
     private tryBuildConstDefault :: (ctx: *sema_ctx.SemaCtx, ty: u32) -> ?sir.ConstVal {
