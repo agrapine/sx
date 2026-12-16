@@ -173,6 +173,8 @@ sema_ct :: scope {
         isRawHeap: bool = false;
         elemStride: ?i64 = null;
         typeId: ?u32 = null;
+        enumLitModId: u32 = 0;
+        enumLitNodeId: ?ast.NodeId = null;
         ifaceTypeId: ?u32 = null;
         structTypeName: ?string = null;
         structModId: u32 = 0;
@@ -722,6 +724,10 @@ sema_ct :: scope {
                         return EvalVal{ kind = .opt_v, boolVal = false, typeId = oc.ty };
                     }
                     pay := self.comptimeToEvalVal(oc.payload);
+                    elemTy := self.ctx.irMod.types.types.items[oc.ty as i64].elemTy;
+                    if pay.kind == .int_v and self.ctx.irMod.types.isInt(elemTy) {
+                        pay = evalCastVal(self.ctx, pay, elemTy);
+                    }
                     return EvalVal{ kind = .opt_v, boolVal = true, cellId = self.allocCell(pay), typeId = oc.ty };
                 }
                 case .agg_v: |aidx| {
@@ -1443,6 +1449,7 @@ sema_ct :: scope {
                     }
                     out := v;
                     out.typeId = dstTy;
+                    out.enumLitNodeId = null;
                     return out;
                 }
             }
@@ -2153,16 +2160,8 @@ sema_ct :: scope {
                                 if dt := sema_types.resolveConcreteType(self.ctx, fd.modId, fd.scopeId, ta, *emptySub) {
                                     return EvalResult{ val = self.evalCoerceVal(r.val, dt) };
                                 }
-                            } else {
-                                match ftree.nodes.items[cd.value as i64].data {
-                                    case .comptime_expr: |_| {
-                                        if r.val.kind == .enum_v and r.val.typeId == null {
-                                            self.errMsg = concat("enum literal '.", concat(r.val.strVal, "' has no destination type to resolve against"));
-                                            return EvalResult{ flow = .failed };
-                                        }
-                                    }
-                                    else: {}
-                                }
+                            } else if isComptimeExprNode(ftree, cd.value) and rejectUntypedEnumLitVal(self.ctx, r.val) {
+                                return EvalResult{ flow = .failed };
                             }
                             return r;
                         }
@@ -6576,6 +6575,9 @@ sema_ct :: scope {
                                             cr := self.evalNode(objVal.structModId, objVal.structScopeId, cd.value, *emptyEnv);
                                             self.currentSubst.items.deinit();
                                             self.currentSubst = savedSub;
+                                            if cr.flow == .normal and cd.type_annotation == null and isComptimeExprNode(sTree, cd.value) and rejectUntypedEnumLitVal(self.ctx, cr.val) {
+                                                return EvalResult{ flow = .failed };
+                                            }
                                             return cr;
                                         }
                                     }
@@ -7424,7 +7426,7 @@ sema_ct :: scope {
                     return EvalResult{ val = EvalVal{ kind = .int_v, intVal = 0 } };
                 }
                 case .enum_literal: |vname| {
-                    return EvalResult{ val = EvalVal{ kind = .enum_v, strVal = vname } };
+                    return EvalResult{ val = EvalVal{ kind = .enum_v, strVal = vname, enumLitModId = modId, enumLitNodeId = nid } };
                 }
                 case .caller_site: {
                     sMod := modId;
@@ -8120,6 +8122,8 @@ sema_ct :: scope {
                         if dt := sema_types.resolveConcreteType(self.ctx, modId, scopeId, ta, *self.currentSubst) {
                             v = self.evalCoerceVal(v, dt);
                         }
+                    } else if isComptimeExprNode(tree, cd.value) and rejectUntypedEnumLitVal(self.ctx, v) {
+                        return EvalResult{ flow = .failed };
                     }
                     cid := self.allocCell(v);
                     env.append(Binding{ name = cd.name, cellId = cid });
@@ -10001,8 +10005,30 @@ sema_ct :: scope {
                 if dk == .pointer or dk == .many_pointer or dk == .function or dk == .closure or dk == .error_ty { return cv; }
                 return .none;
             }
+            case .void_v: {
+                if dstTy == ir_types.TYPE_VOID { return cv; }
+                return .none;
+            }
+            case .fn_val_v: |ftid| {
+                if sema_types.sameType(tt, ftid, dstTy) { return cv; }
+                return .none;
+            }
             case .agg_v: |aidx| {
-                if sema_types.sameType(tt, ctx.aggConsts.items[aidx as i64].ty, dstTy) { return cv; }
+                ac := ctx.aggConsts.items[aidx as i64];
+                if sema_types.sameType(tt, ac.ty, dstTy) { return cv; }
+                if tt.kindOf(dstTy) == .slice and tt.kindOf(ac.ty) == .array {
+                    slTr := tt.types.items[dstTy as i64];
+                    arrTr := tt.types.items[ac.ty as i64];
+                    if sema_types.sameType(tt, arrTr.elemTy, slTr.elemTy) {
+                        elems := List(sema_ctx.ComptimeVal).withCapacity(ac.elems.len);
+                        ei : i64 = 0;
+                        while ei < ac.elems.len {
+                            elems.append(ac.elems.items[ei]);
+                            ei += 1;
+                        }
+                        return .slice_v(ctx.makeAggConst(sema_ctx.AggConst{ ty = dstTy, elems = elems }));
+                    }
+                }
                 return .none;
             }
             case .slice_v: |aidx| {
@@ -10120,7 +10146,19 @@ sema_ct :: scope {
                 emptySub := sema_ctx.TypeSubst{};
                 savedActive := ctx.fnState.active;
                 ctx.fnState.active = false;
-                cv := evalConst(ctx, fd.modId, fd.scopeId, cd.value, *emptySub);
+                cv := sema_ctx.ComptimeVal.none;
+                if cd.type_annotation == null {
+                    match ftree.nodes.items[cd.value as i64].data {
+                        case .comptime_expr: |inner| {
+                            cv = evalRunUntypedExpr(ctx, fd.modId, fd.scopeId, inner);
+                        }
+                        else: {
+                            cv = evalConst(ctx, fd.modId, fd.scopeId, cd.value, *emptySub);
+                        }
+                    }
+                } else {
+                    cv = evalConst(ctx, fd.modId, fd.scopeId, cd.value, *emptySub);
+                }
                 annTy : ?u32 = null;
                 if ta := cd.type_annotation {
                     annTy = sema_types.resolveConcreteType(ctx, fd.modId, fd.scopeId, ta, *emptySub);
@@ -10174,7 +10212,32 @@ sema_ct :: scope {
         return out;
     }
 
+    private isComptimeExprNode :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
+        match tree.nodes.items[nid as i64].data {
+            case .comptime_expr: |_| return true;
+            else: return false;
+        }
+    }
+
+    private rejectUntypedEnumLitVal :: (ctx: *sema_ctx.SemaCtx, v: EvalVal) -> bool {
+        if v.kind == .enum_v and v.typeId == null {
+            if litNid := v.enumLitNodeId {
+                ctx.setErrAt(v.enumLitModId, litNid, concat("enum literal '.", concat(v.strVal, "' has no destination type to resolve against")));
+                return true;
+            }
+        }
+        return false;
+    }
+
     evalRunExpr :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId) -> sema_ctx.ComptimeVal {
+        return evalRunExprImpl(ctx, modId, scopeId, exprNode, false);
+    }
+
+    evalRunUntypedExpr :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId) -> sema_ctx.ComptimeVal {
+        return evalRunExprImpl(ctx, modId, scopeId, exprNode, true);
+    }
+
+    private evalRunExprImpl :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId, rejectUntypedEnumLit: bool) -> sema_ctx.ComptimeVal {
         ck := sema_ctx.SemaCtx.declKey(modId, exprNode);
         if idx := ctx.runCacheMap.get(ck) {
             return ctx.runCacheVals.items[idx as i64];
@@ -10195,7 +10258,13 @@ sema_ct :: scope {
                     match sb.val {
                         case .none: {}
                         else: {
-                            env.append(Binding{ name = sb.name, cellId = ev.allocCell(ev.comptimeToEvalVal(sb.val)) });
+                            evVal := ev.comptimeToEvalVal(sb.val);
+                            if st := sb.ty {
+                                if evVal.kind == .int_v and ctx.irMod.types.isInt(st) {
+                                    evVal = evalCastVal(ctx, evVal, st);
+                                }
+                            }
+                            env.append(Binding{ name = sb.name, cellId = ev.allocCell(evVal) });
                         }
                     }
                 }
@@ -10207,7 +10276,13 @@ sema_ct :: scope {
                 match lv.comptimeVal {
                     case .none: {}
                     else: {
-                        env.append(Binding{ name = lv.name, cellId = ev.allocCell(ev.comptimeToEvalVal(lv.comptimeVal)) });
+                        evVal := ev.comptimeToEvalVal(lv.comptimeVal);
+                        if lt := lv.ty {
+                            if evVal.kind == .int_v and ctx.irMod.types.isInt(lt) {
+                                evVal = evalCastVal(ctx, evVal, lt);
+                            }
+                        }
+                        env.append(Binding{ name = lv.name, cellId = ev.allocCell(evVal) });
                     }
                 }
                 li += 1;
@@ -10227,6 +10302,9 @@ sema_ct :: scope {
             } else {
                 ctx.setErrAt(modId, exprNode, ev.errMsg ?? "@run evaluation failed");
             }
+            return .none;
+        }
+        if rejectUntypedEnumLit and rejectUntypedEnumLitVal(ctx, res.val) {
             return .none;
         }
         out := ev.evalValToComptime(res.val);
@@ -10441,6 +10519,31 @@ sema_ct :: scope {
         return slice.endsWith(modPath, "modules/std/meta.sx") or slice.endsWith(modPath, "modules\\std\\meta.sx");
     }
 
+    isMetaMintingFn :: (ctx: *sema_ctx.SemaCtx, fd: symbols.DeclEntry) -> bool {
+        return declIsMetaMember(ctx, fd, "declare") or declIsMetaMember(ctx, fd, "define") or declIsMetaMember(ctx, fd, "makeEnum");
+    }
+
+    private callIsMetaMinting :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId) -> bool {
+        tree := ctx.treeOf(modId);
+        match tree.nodes.items[exprNode as i64].data {
+            case .call: |caIdx| {
+                ca := tree.calls.items[caIdx as i64];
+                if path := sema_types.extractDotPath(tree, ca.callee) {
+                    if slice.equal(path, "@rawDeclareType") or slice.equal(path, "@rawRegisterType") {
+                        return true;
+                    }
+                    if d := sema_types.resolveDeclName(ctx, scopeId, path, false) {
+                        if fd := sema_types.followDeclAlias(ctx, d) {
+                            return isMetaMintingFn(ctx, fd);
+                        }
+                    }
+                }
+            }
+            else: {}
+        }
+        return false;
+    }
+
     private callIsMetaDeclare :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, callee: ast.NodeId) -> bool {
         tree := ctx.treeOf(modId);
         match tree.nodes.items[callee as i64].data {
@@ -10590,6 +10693,23 @@ sema_ct :: scope {
         mark := ctx.constVisiting.len;
         if !ctx.enterConstVisiting(modId, declNode, cd.name) { return; }
         preregisterMetaForwardTypes(ctx, modId, scopeId, origVal);
+        if !callIsMetaMinting(ctx, modId, scopeId, origVal) {
+            emptySub := sema_ctx.TypeSubst{};
+            tidOpt := sema_types.resolveConcreteType(ctx, modId, scopeId, origVal, *emptySub);
+            if ctx.hasErr() {
+                ctx.leaveConstVisiting(mark);
+                return;
+            }
+            if tid := tidOpt {
+                ctx.leaveConstVisiting(mark);
+                tk := sema_ctx.SemaCtx.u32Key(tid);
+                if ctx.metaDeclaredSlots.get(tk) != null and ctx.metaDefinedTypes.get(tk) == null {
+                    tName := ctx.irMod.types.formatTypeName(tid);
+                    ctx.setErrAt(modId, origVal, concat("meta.declare('", concat(tName, "') was never completed by meta.define")));
+                }
+                return;
+            }
+        }
         cv := evalRunExpr(ctx, modId, scopeId, origVal);
         ctx.leaveConstVisiting(mark);
         if ctx.hasErr() { return; }

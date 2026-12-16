@@ -913,3 +913,654 @@ fn structFields(a: std.mem.Allocator, src: []const u8, name: []const u8, out: *s
     }
     return error.StructUnterminated;
 }
+
+const SxImplication = struct {
+    feature: u16,
+    implied: u16,
+};
+
+fn parseSxImplications(a: std.mem.Allocator, src: []const u8) ![]const SxImplication {
+    const prefix = "\n    IMPLICATIONS : [";
+    const start = (std.mem.indexOf(u8, src, prefix) orelse return error.ImplicationsTableMissing) + prefix.len;
+    const len_end = std.mem.indexOfScalarPos(u8, src, start, ']') orelse return error.ImplicationsTableMalformed;
+    const declared_len = try std.fmt.parseInt(usize, src[start..len_end], 10);
+    const body_tag = "]Implication : .[\n";
+    if (!std.mem.startsWith(u8, src[len_end..], body_tag)) return error.ImplicationsTableMalformed;
+
+    var out: std.ArrayList(SxImplication) = .empty;
+    var lines = std.mem.splitScalar(u8, src[len_end + body_tag.len ..], '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " ");
+        if (std.mem.eql(u8, trimmed, "];")) break;
+        const feat_prefix = ".{ feature = ";
+        if (!std.mem.startsWith(u8, trimmed, feat_prefix)) return error.ImplicationRowMalformed;
+        const after_feat = trimmed[feat_prefix.len..];
+        const sep = ", implied = ";
+        const sep_pos = std.mem.indexOf(u8, after_feat, sep) orelse return error.ImplicationRowMalformed;
+        const feature = try std.fmt.parseInt(u16, after_feat[0..sep_pos], 10);
+        const after_imp = after_feat[sep_pos + sep.len ..];
+        const suffix = " },";
+        if (!std.mem.endsWith(u8, after_imp, suffix)) return error.ImplicationRowMalformed;
+        const implied = try std.fmt.parseInt(u16, after_imp[0 .. after_imp.len - suffix.len], 10);
+        try out.append(a, .{ .feature = feature, .implied = implied });
+    } else return error.ImplicationsTableUnterminated;
+    try std.testing.expectEqual(declared_len, out.items.len);
+    return out.toOwnedSlice(a);
+}
+
+const SxCpuid = struct {
+    leaf: u32,
+    subleaf: u32 = 0,
+    reg: u8,
+    bit: u8,
+    os: u32 = 0,
+};
+
+const SxAuxval = struct {
+    at: u8,
+    mask: u64,
+};
+
+const SxSysctlKey = struct {
+    name: []const u8,
+    fallback: ?[]const u8 = null,
+};
+
+const SxProbe = union(enum) {
+    cpuid: SxCpuid,
+    auxval: SxAuxval,
+    sysctl: []const SxSysctlKey,
+    windows: u32,
+};
+
+const SxProbeEntry = struct {
+    llvm_name: []const u8,
+    probe: SxProbe,
+};
+
+const SxProbeParser = struct {
+    const sxlex = @import("sxlex");
+    const Tag = sxlex.token.Tag;
+    const Index = sxlex.token_list.Index;
+
+    a: std.mem.Allocator,
+    tl: sxlex.token_list.TokenList,
+    pos: usize = 0,
+    consts: std.StringHashMapUnmanaged(u64) = .empty,
+    apx_probe: ?SxCpuid = null,
+    arm_prefix: ?[]const u8 = null,
+
+    fn init(a: std.mem.Allocator, src: []const u8) !SxProbeParser {
+        const src_z = try a.dupeZ(u8, src);
+        var self = SxProbeParser{
+            .a = a,
+            .tl = try sxlex.lexer.lex(a, src_z),
+        };
+        try self.loadScopeHeader();
+        return self;
+    }
+
+    fn tagAt(self: *const SxProbeParser, i: usize) Tag {
+        if (i >= self.tl.tags.len) return .eof;
+        return self.tl.tags[i];
+    }
+
+    fn textAt(self: *const SxProbeParser, i: usize) []const u8 {
+        if (i >= self.tl.tags.len) return "";
+        return self.tl.slice(@enumFromInt(@as(u32, @intCast(i))));
+    }
+
+    fn curTag(self: *const SxProbeParser) Tag {
+        return self.tagAt(self.pos);
+    }
+
+    fn curText(self: *const SxProbeParser) []const u8 {
+        return self.textAt(self.pos);
+    }
+
+    fn expectTag(self: *SxProbeParser, want: Tag) !void {
+        if (self.curTag() != want) return error.UnexpectedToken;
+        self.pos += 1;
+    }
+
+    fn expectIdent(self: *SxProbeParser, want: []const u8) !void {
+        if (self.curTag() != .identifier or !std.mem.eql(u8, self.curText(), want)) return error.UnexpectedToken;
+        self.pos += 1;
+    }
+
+    fn parseString(self: *SxProbeParser) ![]const u8 {
+        if (self.curTag() != .string_literal) return error.ExpectedString;
+        const raw = self.curText();
+        self.pos += 1;
+        if (raw.len < 2 or raw[0] != '"' or raw[raw.len - 1] != '"') return error.ExpectedString;
+        const inner = raw[1 .. raw.len - 1];
+        if (std.mem.indexOfScalar(u8, inner, '\\') != null) return error.UnsupportedStringEscape;
+        return inner;
+    }
+
+    fn parseOptString(self: *SxProbeParser) !?[]const u8 {
+        if (self.curTag() == .kw_null) {
+            self.pos += 1;
+            return null;
+        }
+        return try self.parseString();
+    }
+
+    const IntExprError = error{ UnexpectedToken, ExpectedIntExpr, UnknownConstant } || std.fmt.ParseIntError;
+
+    fn parseIntPrimary(self: *SxProbeParser) IntExprError!u64 {
+        if (self.curTag() == .l_paren) {
+            self.pos += 1;
+            const v = try self.parseIntExpr();
+            try self.expectTag(.r_paren);
+            return v;
+        }
+        if (self.curTag() == .int_literal) {
+            const raw = self.curText();
+            self.pos += 1;
+            return try std.fmt.parseInt(u64, raw, 0);
+        }
+        if (self.curTag() == .identifier) {
+            const name = self.curText();
+            self.pos += 1;
+            return self.consts.get(name) orelse error.UnknownConstant;
+        }
+        return error.ExpectedIntExpr;
+    }
+
+    fn parseIntShift(self: *SxProbeParser) IntExprError!u64 {
+        var v = try self.parseIntPrimary();
+        while (self.curTag() == .less_less) {
+            self.pos += 1;
+            const sh = try self.parseIntPrimary();
+            v <<= @intCast(sh);
+        }
+        return v;
+    }
+
+    fn parseIntExpr(self: *SxProbeParser) IntExprError!u64 {
+        var v = try self.parseIntShift();
+        while (self.curTag() == .pipe) {
+            self.pos += 1;
+            v |= try self.parseIntShift();
+        }
+        return v;
+    }
+
+    fn parseCpuidStruct(self: *SxProbeParser) !SxCpuid {
+        try self.expectTag(.dot);
+        try self.expectTag(.l_brace);
+        var leaf: ?u32 = null;
+        var subleaf: u32 = 0;
+        var reg: ?u8 = null;
+        var bit: ?u8 = null;
+        var os: u32 = 0;
+        while (self.curTag() != .r_brace) {
+            if (self.curTag() != .identifier) return error.UnexpectedToken;
+            const field = self.curText();
+            self.pos += 1;
+            try self.expectTag(.equal);
+            const val = try self.parseIntExpr();
+            if (std.mem.eql(u8, field, "leaf")) {
+                leaf = @intCast(val);
+            } else if (std.mem.eql(u8, field, "subleaf")) {
+                subleaf = @intCast(val);
+            } else if (std.mem.eql(u8, field, "reg")) {
+                reg = @intCast(val);
+            } else if (std.mem.eql(u8, field, "bit")) {
+                bit = @intCast(val);
+            } else if (std.mem.eql(u8, field, "os")) {
+                os = @intCast(val);
+            } else {
+                return error.UnknownCpuidField;
+            }
+            if (self.curTag() == .comma) self.pos += 1;
+        }
+        try self.expectTag(.r_brace);
+        return .{
+            .leaf = leaf orelse return error.MissingCpuidField,
+            .subleaf = subleaf,
+            .reg = reg orelse return error.MissingCpuidField,
+            .bit = bit orelse return error.MissingCpuidField,
+            .os = os,
+        };
+    }
+
+    fn parseAuxvalMask(self: *SxProbeParser) !u64 {
+        if (self.curTag() == .identifier and self.tagAt(self.pos + 1) == .l_paren) {
+            const helper = self.curText();
+            const want_args: usize = if (std.mem.eql(u8, helper, "bit1"))
+                1
+            else if (std.mem.eql(u8, helper, "bit2"))
+                2
+            else if (std.mem.eql(u8, helper, "bit4"))
+                4
+            else
+                return error.UnknownAuxvalHelper;
+            self.pos += 2;
+            var mask: u64 = 0;
+            var count: usize = 0;
+            while (self.curTag() != .r_paren) {
+                const bit = try self.parseIntExpr();
+                mask |= @as(u64, 1) << @intCast(bit);
+                count += 1;
+                if (self.curTag() == .comma) self.pos += 1;
+            }
+            try self.expectTag(.r_paren);
+            if (count != want_args) return error.WrongHelperArity;
+            return mask;
+        }
+        return try self.parseIntExpr();
+    }
+
+    fn parseAuxvalStruct(self: *SxProbeParser) !SxAuxval {
+        try self.expectTag(.dot);
+        try self.expectTag(.l_brace);
+        var at: ?u8 = null;
+        var mask: ?u64 = null;
+        while (self.curTag() != .r_brace) {
+            if (self.curTag() != .identifier) return error.UnexpectedToken;
+            const field = self.curText();
+            self.pos += 1;
+            try self.expectTag(.equal);
+            if (std.mem.eql(u8, field, "at")) {
+                at = @intCast(try self.parseIntExpr());
+            } else if (std.mem.eql(u8, field, "mask")) {
+                mask = try self.parseAuxvalMask();
+            } else {
+                return error.UnknownAuxvalField;
+            }
+            if (self.curTag() == .comma) self.pos += 1;
+        }
+        try self.expectTag(.r_brace);
+        return .{
+            .at = at orelse return error.MissingAuxvalField,
+            .mask = mask orelse return error.MissingAuxvalField,
+        };
+    }
+
+    fn parseSysctlKey(self: *SxProbeParser) !SxSysctlKey {
+        if (self.curTag() == .identifier and std.mem.eql(u8, self.curText(), "armKey")) {
+            self.pos += 1;
+            try self.expectTag(.l_paren);
+            const feat = try self.parseString();
+            try self.expectTag(.comma);
+            const fb = try self.parseOptString();
+            if (self.curTag() == .comma) self.pos += 1;
+            try self.expectTag(.r_paren);
+            const prefix = self.arm_prefix orelse return error.ArmKeyHelperMissing;
+            return .{
+                .name = try std.fmt.allocPrint(self.a, "{s}{s}", .{ prefix, feat }),
+                .fallback = fb,
+            };
+        }
+        try self.expectTag(.dot);
+        try self.expectTag(.l_brace);
+        var name: ?[]const u8 = null;
+        var fb: ?[]const u8 = null;
+        while (self.curTag() != .r_brace) {
+            if (self.curTag() != .identifier) return error.UnexpectedToken;
+            const field = self.curText();
+            self.pos += 1;
+            try self.expectTag(.equal);
+            if (std.mem.eql(u8, field, "name")) {
+                name = try self.parseString();
+            } else if (std.mem.eql(u8, field, "fallback")) {
+                fb = try self.parseOptString();
+            } else {
+                return error.UnknownSysctlKeyField;
+            }
+            if (self.curTag() == .comma) self.pos += 1;
+        }
+        try self.expectTag(.r_brace);
+        return .{
+            .name = name orelse return error.MissingSysctlKeyField,
+            .fallback = fb,
+        };
+    }
+
+    fn parseSysctlList(self: *SxProbeParser) ![]const SxSysctlKey {
+        if (self.curTag() != .identifier) return error.UnknownSysctlHelper;
+        const helper = self.curText();
+        const want_args: usize = if (std.mem.eql(u8, helper, "sysctl1"))
+            1
+        else if (std.mem.eql(u8, helper, "sysctl2"))
+            2
+        else if (std.mem.eql(u8, helper, "sysctl4"))
+            4
+        else
+            return error.UnknownSysctlHelper;
+        self.pos += 1;
+        try self.expectTag(.l_paren);
+        var keys: std.ArrayList(SxSysctlKey) = .empty;
+        while (self.curTag() != .r_paren) {
+            try keys.append(self.a, try self.parseSysctlKey());
+            if (self.curTag() == .comma) self.pos += 1;
+        }
+        try self.expectTag(.r_paren);
+        if (keys.items.len != want_args) return error.WrongHelperArity;
+        return keys.toOwnedSlice(self.a);
+    }
+
+    fn parseProbeExpr(self: *SxProbeParser) !SxProbe {
+        try self.expectTag(.dot);
+        if (self.curTag() != .identifier) return error.UnexpectedToken;
+        const kind = self.curText();
+        self.pos += 1;
+        try self.expectTag(.l_paren);
+        const probe: SxProbe = if (std.mem.eql(u8, kind, "cpuid"))
+            .{ .cpuid = try self.parseCpuidStruct() }
+        else if (std.mem.eql(u8, kind, "auxval"))
+            .{ .auxval = try self.parseAuxvalStruct() }
+        else if (std.mem.eql(u8, kind, "sysctl"))
+            .{ .sysctl = try self.parseSysctlList() }
+        else if (std.mem.eql(u8, kind, "windows"))
+            .{ .windows = @intCast(try self.parseIntExpr()) }
+        else
+            return error.UnknownProbeKind;
+        try self.expectTag(.r_paren);
+        return probe;
+    }
+
+    fn findFnBody(self: *SxProbeParser, fn_name: []const u8) !usize {
+        var i: usize = 0;
+        while (i + 2 < self.tl.tags.len) : (i += 1) {
+            if (self.tagAt(i) == .identifier and
+                std.mem.eql(u8, self.textAt(i), fn_name) and
+                self.tagAt(i + 1) == .colon_colon)
+            {
+                var j = i + 2;
+                while (j < self.tl.tags.len and self.tagAt(j) != .l_brace) : (j += 1) {}
+                if (j >= self.tl.tags.len) return error.FnBodyMissing;
+                return j + 1;
+            }
+        }
+        return error.FnMissing;
+    }
+
+    fn loadScopeHeader(self: *SxProbeParser) !void {
+        var i: usize = 0;
+        while (i + 5 < self.tl.tags.len) : (i += 1) {
+            if (self.tl.depths[i] == 1 and
+                self.tagAt(i) == .identifier and
+                self.tagAt(i + 1) == .colon and
+                self.tagAt(i + 2) == .identifier and
+                self.tagAt(i + 3) == .colon)
+            {
+                const ty = self.textAt(i + 2);
+                if (std.mem.eql(u8, ty, "u8") or std.mem.eql(u8, ty, "u32") or std.mem.eql(u8, ty, "u64")) {
+                    self.pos = i + 4;
+                    const val = try self.parseIntExpr();
+                    try self.expectTag(.semicolon);
+                    try self.consts.put(self.a, self.textAt(i), val);
+                }
+            }
+        }
+
+        self.pos = try self.findFnBody("armKey");
+        while (self.curTag() != .r_brace and self.curTag() != .eof) {
+            if (self.curTag() == .identifier and std.mem.eql(u8, self.curText(), "concat")) {
+                self.pos += 1;
+                try self.expectTag(.l_paren);
+                self.arm_prefix = try self.parseString();
+                break;
+            }
+            self.pos += 1;
+        }
+        if (self.arm_prefix == null) return error.ArmKeyHelperMissing;
+
+        self.pos = try self.findFnBody("apxEntry");
+        while (self.curTag() != .r_brace and self.curTag() != .eof) {
+            if (self.curTag() == .dot and self.tagAt(self.pos + 1) == .identifier and
+                std.mem.eql(u8, self.textAt(self.pos + 1), "cpuid"))
+            {
+                const probe = try self.parseProbeExpr();
+                self.apx_probe = probe.cpuid;
+                break;
+            }
+            self.pos += 1;
+        }
+        if (self.apx_probe == null) return error.ApxEntryHelperMissing;
+    }
+
+    fn parseTable(self: *SxProbeParser, fn_name: []const u8) ![]const SxProbeEntry {
+        self.pos = try self.findFnBody(fn_name);
+        try self.expectIdent("t");
+        try self.expectTag(.colon);
+        try self.expectIdent("List");
+        try self.expectTag(.l_paren);
+        try self.expectIdent("Entry");
+        try self.expectTag(.r_paren);
+        try self.expectTag(.equal);
+        try self.expectTag(.dot);
+        try self.expectTag(.l_brace);
+        try self.expectTag(.r_brace);
+        try self.expectTag(.semicolon);
+
+        var out: std.ArrayList(SxProbeEntry) = .empty;
+        while (self.curTag() != .kw_return) {
+            try self.expectIdent("t");
+            try self.expectTag(.dot);
+            try self.expectIdent("append");
+            try self.expectTag(.l_paren);
+            if (self.curTag() == .identifier and std.mem.eql(u8, self.curText(), "apxEntry")) {
+                self.pos += 1;
+                try self.expectTag(.l_paren);
+                const name = try self.parseString();
+                try self.expectTag(.r_paren);
+                try out.append(self.a, .{
+                    .llvm_name = name,
+                    .probe = .{ .cpuid = self.apx_probe orelse return error.ApxEntryHelperMissing },
+                });
+            } else {
+                try self.expectTag(.dot);
+                try self.expectTag(.l_brace);
+                var llvm_name: ?[]const u8 = null;
+                var probe: ?SxProbe = null;
+                while (self.curTag() != .r_brace) {
+                    if (self.curTag() != .identifier) return error.UnexpectedToken;
+                    const field = self.curText();
+                    self.pos += 1;
+                    try self.expectTag(.equal);
+                    if (std.mem.eql(u8, field, "llvmName")) {
+                        llvm_name = try self.parseString();
+                    } else if (std.mem.eql(u8, field, "probe")) {
+                        probe = try self.parseProbeExpr();
+                    } else {
+                        return error.UnknownEntryField;
+                    }
+                    if (self.curTag() == .comma) self.pos += 1;
+                }
+                try self.expectTag(.r_brace);
+                try out.append(self.a, .{
+                    .llvm_name = llvm_name orelse return error.MissingEntryField,
+                    .probe = probe orelse return error.MissingEntryField,
+                });
+            }
+            try self.expectTag(.r_paren);
+            try self.expectTag(.semicolon);
+        }
+        try self.expectTag(.kw_return);
+        try self.expectIdent("t");
+        try self.expectTag(.semicolon);
+        try self.expectTag(.r_brace);
+        return out.toOwnedSlice(self.a);
+    }
+};
+
+fn expectProbeTableEqual(zig_table: []const @import("backend/llvm/cpu_probe.zig").Entry, sx_table: []const SxProbeEntry) !void {
+    try std.testing.expectEqual(zig_table.len, sx_table.len);
+    for (zig_table, sx_table) |z, s| {
+        try std.testing.expectEqualStrings(z.llvm_name, s.llvm_name);
+        switch (z.probe) {
+            .cpuid => |zp| {
+                try std.testing.expectEqual(std.meta.Tag(SxProbe).cpuid, std.meta.activeTag(s.probe));
+                const sp = s.probe.cpuid;
+                try std.testing.expectEqual(zp.leaf, sp.leaf);
+                try std.testing.expectEqual(zp.subleaf, sp.subleaf);
+                try std.testing.expectEqual(@as(u8, zp.reg), sp.reg);
+                try std.testing.expectEqual(@as(u8, zp.bit), sp.bit);
+                try std.testing.expectEqual(zp.os, sp.os);
+            },
+            .auxval => |za| {
+                try std.testing.expectEqual(std.meta.Tag(SxProbe).auxval, std.meta.activeTag(s.probe));
+                const sa = s.probe.auxval;
+                var want_mask: u64 = 0;
+                for (za.bits) |b| want_mask |= @as(u64, 1) << b;
+                try std.testing.expectEqual(za.at, sa.at);
+                try std.testing.expectEqual(want_mask, sa.mask);
+            },
+            .sysctl => |zk| {
+                try std.testing.expectEqual(std.meta.Tag(SxProbe).sysctl, std.meta.activeTag(s.probe));
+                const sk = s.probe.sysctl;
+                try std.testing.expectEqual(zk.len, sk.len);
+                for (zk, sk) |zkey, skey| {
+                    try std.testing.expectEqualStrings(zkey.name, skey.name);
+                    if (zkey.fallback) |zfb| {
+                        try std.testing.expectEqualStrings(zfb, skey.fallback orelse return error.MissingSysctlFallback);
+                    } else {
+                        try std.testing.expect(skey.fallback == null);
+                    }
+                }
+            },
+            .windows => |zw| {
+                try std.testing.expectEqual(std.meta.Tag(SxProbe).windows, std.meta.activeTag(s.probe));
+                try std.testing.expectEqual(zw, s.probe.windows);
+            },
+        }
+    }
+}
+
+test "compiler/cpu_features.sx implication table matches LLVM generic subtarget implications" {
+    const cpu_features = @import("cpu_features.zig");
+    const target = @import("target.zig");
+    const corpus_paths = @import("corpus_paths");
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try std.fs.path.join(a, &.{ corpus_paths.build_root, "compiler/cpu_features.sx" });
+    const src = try std.Io.Dir.readFileAlloc(.cwd(), io, path, a, .limited(1 << 20));
+    const got = try parseSxImplications(a, src);
+
+    const ArchCase = struct {
+        arch: cpu_features.Arch,
+        triple: [:0]const u8,
+    };
+    const cases = [_]ArchCase{
+        .{ .arch = .x86, .triple = "x86_64-unknown-linux-gnu" },
+        .{ .arch = .aarch64, .triple = "aarch64-unknown-linux-gnu" },
+        .{ .arch = .wasm, .triple = "wasm32-unknown-unknown" },
+    };
+
+    var want: std.ArrayList(SxImplication) = .empty;
+    for (cases) |ac| {
+        var count: usize = 0;
+        for (cpu_features.features) |f| {
+            if (f.arch == ac.arch) count += 1;
+        }
+        const names = try a.alloc([*:0]const u8, count);
+        const indices = try a.alloc(u16, count);
+        const base = try a.alloc(?bool, count);
+        const with = try a.alloc(?bool, count);
+        var ai: usize = 0;
+        for (cpu_features.features, 0..) |f, idx| {
+            if (f.arch != ac.arch) continue;
+            names[ai] = f.llvm_name.ptr;
+            indices[ai] = @intCast(idx);
+            ai += 1;
+        }
+        const generic = target.TargetConfig{ .triple = ac.triple.ptr, .cpu = "generic", .features = "" };
+        generic.baselineHasFeatures(names, base);
+        var flag_buf: [64]u8 = undefined;
+        for (names, indices, 0..) |name, src_idx, i| {
+            var with_one = generic;
+            with_one.features = (try std.fmt.bufPrintZ(&flag_buf, "+{s}", .{std.mem.span(name)})).ptr;
+            with_one.baselineHasFeatures(names, with);
+            for (with, base, indices, 0..) |on, before, dst_idx, k| {
+                if (k == i) continue;
+                if ((on orelse false) and !(before orelse false)) {
+                    try want.append(a, .{ .feature = src_idx, .implied = dst_idx });
+                }
+            }
+        }
+    }
+    try std.testing.expectEqualSlices(SxImplication, want.items, got);
+}
+
+test "compiler/backend/llvm/cpu_probe.sx probe tables and implication masks match src/backend/llvm/cpu_probe.zig" {
+    const cpu_features = @import("cpu_features.zig");
+    const cpu_probe = @import("backend/llvm/cpu_probe.zig");
+    const corpus_paths = @import("corpus_paths");
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const probe_path = try std.fs.path.join(a, &.{ corpus_paths.build_root, "compiler/backend/llvm/cpu_probe.sx" });
+    const probe_src = try std.Io.Dir.readFileAlloc(.cwd(), io, probe_path, a, .limited(1 << 20));
+    var parser = try SxProbeParser.init(a, probe_src);
+
+    const sx_x86 = try parser.parseTable("buildX86Table");
+    const sx_a64_linux = try parser.parseTable("buildAarch64LinuxTable");
+    const sx_a64_darwin = try parser.parseTable("buildAarch64DarwinTable");
+    const sx_a64_windows = try parser.parseTable("buildAarch64WindowsTable");
+
+    try expectProbeTableEqual(&cpu_probe.x86_table, sx_x86);
+    try expectProbeTableEqual(&cpu_probe.aarch64_linux_table, sx_a64_linux);
+    try expectProbeTableEqual(&cpu_probe.aarch64_darwin_table, sx_a64_darwin);
+    try expectProbeTableEqual(&cpu_probe.aarch64_windows_table, sx_a64_windows);
+
+    const cf_path = try std.fs.path.join(a, &.{ corpus_paths.build_root, "compiler/cpu_features.sx" });
+    const cf_src = try std.Io.Dir.readFileAlloc(.cwd(), io, cf_path, a, .limited(1 << 20));
+    const sx_imps = try parseSxImplications(a, cf_src);
+
+    const TripleCase = struct {
+        triple: [:0]const u8,
+        arch: cpu_features.Arch,
+        zig_table: []const cpu_probe.Entry,
+        sx_table: []const SxProbeEntry,
+    };
+    const cases = [_]TripleCase{
+        .{ .triple = "x86_64-unknown-linux-gnu", .arch = .x86, .zig_table = &cpu_probe.x86_table, .sx_table = sx_x86 },
+        .{ .triple = "x86_64-apple-darwin", .arch = .x86, .zig_table = &cpu_probe.x86_table, .sx_table = sx_x86 },
+        .{ .triple = "x86_64-pc-windows-msvc", .arch = .x86, .zig_table = &cpu_probe.x86_table, .sx_table = sx_x86 },
+        .{ .triple = "aarch64-unknown-linux-gnu", .arch = .aarch64, .zig_table = &cpu_probe.aarch64_linux_table, .sx_table = sx_a64_linux },
+        .{ .triple = "aarch64-apple-darwin", .arch = .aarch64, .zig_table = &cpu_probe.aarch64_darwin_table, .sx_table = sx_a64_darwin },
+        .{ .triple = "aarch64-unknown-windows-msvc", .arch = .aarch64, .zig_table = &cpu_probe.aarch64_windows_table, .sx_table = sx_a64_windows },
+    };
+
+    for (cases) |tc| {
+        var want_buf: [63]u64 = undefined;
+        const want = want_buf[0..tc.zig_table.len];
+        cpu_probe.implications(.{ .triple = tc.triple.ptr }, tc.zig_table, want);
+
+        var slot_of: [cpu_features.features.len]?usize = @splat(null);
+        for (tc.sx_table, 0..) |entry, slot| {
+            var found: ?usize = null;
+            for (cpu_features.features, 0..) |f, idx| {
+                if (f.arch == tc.arch and std.mem.eql(u8, f.llvm_name, entry.llvm_name)) {
+                    found = idx;
+                    break;
+                }
+            }
+            const cat_idx = found orelse return error.UnknownProbeFeature;
+            try std.testing.expect(slot_of[cat_idx] == null);
+            slot_of[cat_idx] = slot;
+        }
+        var got_buf: [63]u64 = @splat(0);
+        const got = got_buf[0..tc.sx_table.len];
+        for (sx_imps) |imp| {
+            if (slot_of[imp.feature]) |src_slot| {
+                if (slot_of[imp.implied]) |dst_slot| {
+                    if (src_slot != dst_slot) got[src_slot] |= @as(u64, 1) << @intCast(dst_slot);
+                }
+            }
+        }
+        try std.testing.expectEqualSlices(u64, want, got);
+    }
+}

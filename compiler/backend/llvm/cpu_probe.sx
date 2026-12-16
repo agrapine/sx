@@ -1,0 +1,869 @@
+// Runtime CPU feature probing for `@cpu.has(...)` in emitted LLVM IR.
+
+@import "modules/std.sx";
+@import "modules/std/slice.sx";
+@import "compiler/cpu_features.sx";
+@import "compiler/backend/llvm/target.sx";
+@import "compiler/backend/llvm/irbuf.sx";
+@import "compiler/backend/llvm/state.sx";
+
+llvm_cpu_probe :: scope {
+    AT_HWCAP    : u8  : 16;
+    AT_HWCAP2   : u8  : 26;
+    XCR0_AVX    : u32 : 0x06;
+    XCR0_AVX512 : u32 : 0xE6;
+    XCR0_APX    : u32 : 1 << 19;
+
+    WORD_SYM  : string : "@__sx_cpu_features";
+    PROBE_SYM : string : "@__sx_cpu_probe";
+
+    CpuidProbe :: struct {
+        leaf: u32;
+        subleaf: u32 = 0;
+        reg: u8;
+        bit: u8;
+        os: u32 = 0;
+    }
+
+    AuxvalProbe :: struct {
+        at: u8;
+        mask: u64;
+    }
+
+    SysctlKey :: struct {
+        name: string;
+        fallback: ?string = null;
+    }
+
+    Probe :: enum {
+        cpuid: CpuidProbe;
+        auxval: AuxvalProbe;
+        sysctl: List(SysctlKey);
+        windows: u32;
+    }
+
+    Entry :: struct {
+        llvmName: string;
+        probe: Probe;
+    }
+
+    private SysctlResult :: struct {
+        found: string;
+        on: string;
+    }
+
+    private ProbeBuilder :: struct {
+        entryAllocas: llvm_irbuf.TextBuf = .{};
+        body: llvm_irbuf.TextBuf = .{};
+        curLabel: string = "entry";
+        tmpCounter: i64 = 0;
+        labelCounter: i64 = 0;
+
+        nextTmp :: (self: *ProbeBuilder) -> string {
+            id := self.tmpCounter;
+            self.tmpCounter += 1;
+            return llvm_irbuf.formatLocalSym("p", id);
+        }
+
+        nextLabel :: (self: *ProbeBuilder, prefix: string) -> string {
+            id := self.labelCounter;
+            self.labelCounter += 1;
+            return llvm_irbuf.formatLabelName(prefix, id);
+        }
+
+        allocaEntry :: (self: *ProbeBuilder, tyText: string, alignBytes: u64) -> string {
+            res := self.nextTmp();
+            self.entryAllocas.puts("  ");
+            self.entryAllocas.puts(res);
+            self.entryAllocas.puts(" = alloca ");
+            self.entryAllocas.puts(tyText);
+            self.entryAllocas.puts(", align ");
+            self.entryAllocas.putU64(alignBytes);
+            self.entryAllocas.putc('\n');
+            return res;
+        }
+
+        emitBinOp :: (self: *ProbeBuilder, op: string, tyText: string, lhs: string, rhs: string) -> string {
+            res := self.nextTmp();
+            self.body.puts("  ");
+            self.body.puts(res);
+            self.body.puts(" = ");
+            self.body.puts(op);
+            self.body.putc(' ');
+            self.body.puts(tyText);
+            self.body.putc(' ');
+            self.body.puts(lhs);
+            self.body.puts(", ");
+            self.body.puts(rhs);
+            self.body.putc('\n');
+            return res;
+        }
+
+        emitICmp :: (self: *ProbeBuilder, pred: string, tyText: string, lhs: string, rhs: string) -> string {
+            res := self.nextTmp();
+            self.body.puts("  ");
+            self.body.puts(res);
+            self.body.puts(" = icmp ");
+            self.body.puts(pred);
+            self.body.putc(' ');
+            self.body.puts(tyText);
+            self.body.putc(' ');
+            self.body.puts(lhs);
+            self.body.puts(", ");
+            self.body.puts(rhs);
+            self.body.putc('\n');
+            return res;
+        }
+
+        emitCast :: (self: *ProbeBuilder, op: string, srcTy: string, val: string, dstTy: string) -> string {
+            res := self.nextTmp();
+            self.body.puts("  ");
+            self.body.puts(res);
+            self.body.puts(" = ");
+            self.body.puts(op);
+            self.body.putc(' ');
+            self.body.puts(srcTy);
+            self.body.putc(' ');
+            self.body.puts(val);
+            self.body.puts(" to ");
+            self.body.puts(dstTy);
+            self.body.putc('\n');
+            return res;
+        }
+
+        emitSelectI1 :: (self: *ProbeBuilder, cond: string, tv: string, fv: string) -> string {
+            res := self.nextTmp();
+            self.body.puts("  ");
+            self.body.puts(res);
+            self.body.puts(" = select i1 ");
+            self.body.puts(cond);
+            self.body.puts(", i1 ");
+            self.body.puts(tv);
+            self.body.puts(", i1 ");
+            self.body.puts(fv);
+            self.body.putc('\n');
+            return res;
+        }
+
+        emitExtract :: (self: *ProbeBuilder, aggTy: string, aggVal: string, idx: u8) -> string {
+            res := self.nextTmp();
+            self.body.puts("  ");
+            self.body.puts(res);
+            self.body.puts(" = extractvalue ");
+            self.body.puts(aggTy);
+            self.body.putc(' ');
+            self.body.puts(aggVal);
+            self.body.puts(", ");
+            self.body.putU64(idx as u64);
+            self.body.putc('\n');
+            return res;
+        }
+    }
+
+    private u64Text :: (v: u64) -> string {
+        tb : llvm_irbuf.TextBuf = .{};
+        tb.putU64(v);
+        return tb.asString();
+    }
+
+    private u32Text :: (v: u32) -> string {
+        tb : llvm_irbuf.TextBuf = .{};
+        tb.putU32(v);
+        return tb.asString();
+    }
+
+    private bit1 :: (b0: u8) -> u64 => (1 as u64) << (b0 as u64);
+
+    private bit2 :: (b0: u8, b1: u8) -> u64 {
+        return ((1 as u64) << (b0 as u64)) | ((1 as u64) << (b1 as u64));
+    }
+
+    private bit4 :: (b0: u8, b1: u8, b2: u8, b3: u8) -> u64 {
+        return bit2(b0, b1) | bit2(b2, b3);
+    }
+
+    private armKey :: (feat: string, fallback: ?string) -> SysctlKey {
+        return .{ name = concat("hw.optional.arm.", feat), fallback = fallback };
+    }
+
+    private sysctl1 :: (k0: SysctlKey) -> List(SysctlKey) {
+        out : List(SysctlKey) = .{};
+        out.append(k0);
+        return out;
+    }
+
+    private sysctl2 :: (k0: SysctlKey, k1: SysctlKey) -> List(SysctlKey) {
+        out : List(SysctlKey) = .{};
+        out.append(k0);
+        out.append(k1);
+        return out;
+    }
+
+    private sysctl4 :: (k0: SysctlKey, k1: SysctlKey, k2: SysctlKey, k3: SysctlKey) -> List(SysctlKey) {
+        out : List(SysctlKey) = .{};
+        out.append(k0);
+        out.append(k1);
+        out.append(k2);
+        out.append(k3);
+        return out;
+    }
+
+    private apxEntry :: (name: string) -> Entry {
+        return .{
+            llvmName = name,
+            probe = .cpuid(.{ leaf = 7, subleaf = 1, reg = 3, bit = 21, os = XCR0_APX }),
+        };
+    }
+
+    private buildX86Table :: () -> List(Entry) {
+        t : List(Entry) = .{};
+        t.append(.{ llvmName = "sse3", probe = .cpuid(.{ leaf = 1, reg = 2, bit = 0 }) });
+        t.append(.{ llvmName = "pclmul", probe = .cpuid(.{ leaf = 1, reg = 2, bit = 1 }) });
+        t.append(.{ llvmName = "ssse3", probe = .cpuid(.{ leaf = 1, reg = 2, bit = 9 }) });
+        t.append(.{ llvmName = "fma", probe = .cpuid(.{ leaf = 1, reg = 2, bit = 12, os = XCR0_AVX }) });
+        t.append(.{ llvmName = "cx16", probe = .cpuid(.{ leaf = 1, reg = 2, bit = 13 }) });
+        t.append(.{ llvmName = "sse4.1", probe = .cpuid(.{ leaf = 1, reg = 2, bit = 19 }) });
+        t.append(.{ llvmName = "sse4.2", probe = .cpuid(.{ leaf = 1, reg = 2, bit = 20 }) });
+        t.append(.{ llvmName = "crc32", probe = .cpuid(.{ leaf = 1, reg = 2, bit = 20 }) });
+        t.append(.{ llvmName = "movbe", probe = .cpuid(.{ leaf = 1, reg = 2, bit = 22 }) });
+        t.append(.{ llvmName = "popcnt", probe = .cpuid(.{ leaf = 1, reg = 2, bit = 23 }) });
+        t.append(.{ llvmName = "aes", probe = .cpuid(.{ leaf = 1, reg = 2, bit = 25 }) });
+        t.append(.{ llvmName = "avx", probe = .cpuid(.{ leaf = 1, reg = 2, bit = 28, os = XCR0_AVX }) });
+        t.append(.{ llvmName = "f16c", probe = .cpuid(.{ leaf = 1, reg = 2, bit = 29, os = XCR0_AVX }) });
+        t.append(.{ llvmName = "rdrnd", probe = .cpuid(.{ leaf = 1, reg = 2, bit = 30 }) });
+        t.append(.{ llvmName = "bmi", probe = .cpuid(.{ leaf = 7, reg = 1, bit = 3 }) });
+        t.append(.{ llvmName = "avx2", probe = .cpuid(.{ leaf = 7, reg = 1, bit = 5, os = XCR0_AVX }) });
+        t.append(.{ llvmName = "bmi2", probe = .cpuid(.{ leaf = 7, reg = 1, bit = 8 }) });
+        t.append(.{ llvmName = "avx512f", probe = .cpuid(.{ leaf = 7, reg = 1, bit = 16, os = XCR0_AVX512 }) });
+        t.append(.{ llvmName = "avx512dq", probe = .cpuid(.{ leaf = 7, reg = 1, bit = 17, os = XCR0_AVX512 }) });
+        t.append(.{ llvmName = "rdseed", probe = .cpuid(.{ leaf = 7, reg = 1, bit = 18 }) });
+        t.append(.{ llvmName = "adx", probe = .cpuid(.{ leaf = 7, reg = 1, bit = 19 }) });
+        t.append(.{ llvmName = "avx512ifma", probe = .cpuid(.{ leaf = 7, reg = 1, bit = 21, os = XCR0_AVX512 }) });
+        t.append(.{ llvmName = "avx512cd", probe = .cpuid(.{ leaf = 7, reg = 1, bit = 28, os = XCR0_AVX512 }) });
+        t.append(.{ llvmName = "sha", probe = .cpuid(.{ leaf = 7, reg = 1, bit = 29 }) });
+        t.append(.{ llvmName = "avx512bw", probe = .cpuid(.{ leaf = 7, reg = 1, bit = 30, os = XCR0_AVX512 }) });
+        t.append(.{ llvmName = "avx512vl", probe = .cpuid(.{ leaf = 7, reg = 1, bit = 31, os = XCR0_AVX512 }) });
+        t.append(.{ llvmName = "avx512vbmi", probe = .cpuid(.{ leaf = 7, reg = 2, bit = 1, os = XCR0_AVX512 }) });
+        t.append(.{ llvmName = "pku", probe = .cpuid(.{ leaf = 7, reg = 2, bit = 4 }) });
+        t.append(.{ llvmName = "gfni", probe = .cpuid(.{ leaf = 7, reg = 2, bit = 8 }) });
+        t.append(.{ llvmName = "vaes", probe = .cpuid(.{ leaf = 7, reg = 2, bit = 9, os = XCR0_AVX }) });
+        t.append(.{ llvmName = "vpclmulqdq", probe = .cpuid(.{ leaf = 7, reg = 2, bit = 10, os = XCR0_AVX }) });
+        t.append(.{ llvmName = "avx512vnni", probe = .cpuid(.{ leaf = 7, reg = 2, bit = 11, os = XCR0_AVX512 }) });
+        t.append(.{ llvmName = "avx512bitalg", probe = .cpuid(.{ leaf = 7, reg = 2, bit = 12, os = XCR0_AVX512 }) });
+        t.append(.{ llvmName = "avx512vpopcntdq", probe = .cpuid(.{ leaf = 7, reg = 2, bit = 14, os = XCR0_AVX512 }) });
+        t.append(.{ llvmName = "lzcnt", probe = .cpuid(.{ leaf = 0x80000001, reg = 2, bit = 5 }) });
+        t.append(.{ llvmName = "sse4a", probe = .cpuid(.{ leaf = 0x80000001, reg = 2, bit = 6 }) });
+        t.append(.{ llvmName = "prfchw", probe = .cpuid(.{ leaf = 0x80000001, reg = 2, bit = 8 }) });
+        t.append(apxEntry("egpr"));
+        t.append(apxEntry("push2pop2"));
+        t.append(apxEntry("ppx"));
+        t.append(apxEntry("ndd"));
+        t.append(apxEntry("ccmp"));
+        t.append(apxEntry("nf"));
+        t.append(apxEntry("cf"));
+        t.append(apxEntry("zu"));
+        return t;
+    }
+
+    private buildAarch64LinuxTable :: () -> List(Entry) {
+        t : List(Entry) = .{};
+        t.append(.{ llvmName = "aes", probe = .auxval(.{ at = AT_HWCAP, mask = bit2(3, 4) }) });
+        t.append(.{ llvmName = "sha2", probe = .auxval(.{ at = AT_HWCAP, mask = bit2(5, 6) }) });
+        t.append(.{ llvmName = "crc", probe = .auxval(.{ at = AT_HWCAP, mask = bit1(7) }) });
+        t.append(.{ llvmName = "lse", probe = .auxval(.{ at = AT_HWCAP, mask = bit1(8) }) });
+        t.append(.{ llvmName = "fullfp16", probe = .auxval(.{ at = AT_HWCAP, mask = bit2(9, 10) }) });
+        t.append(.{ llvmName = "rdm", probe = .auxval(.{ at = AT_HWCAP, mask = bit1(12) }) });
+        t.append(.{ llvmName = "jsconv", probe = .auxval(.{ at = AT_HWCAP, mask = bit1(13) }) });
+        t.append(.{ llvmName = "complxnum", probe = .auxval(.{ at = AT_HWCAP, mask = bit1(14) }) });
+        t.append(.{ llvmName = "rcpc", probe = .auxval(.{ at = AT_HWCAP, mask = bit1(15) }) });
+        t.append(.{ llvmName = "sha3", probe = .auxval(.{ at = AT_HWCAP, mask = bit4(5, 6, 17, 21) }) });
+        t.append(.{ llvmName = "sm4", probe = .auxval(.{ at = AT_HWCAP, mask = bit2(18, 19) }) });
+        t.append(.{ llvmName = "dotprod", probe = .auxval(.{ at = AT_HWCAP, mask = bit1(20) }) });
+        t.append(.{ llvmName = "sve", probe = .auxval(.{ at = AT_HWCAP, mask = bit1(22) }) });
+        t.append(.{ llvmName = "fp16fml", probe = .auxval(.{ at = AT_HWCAP, mask = bit1(23) }) });
+        t.append(.{ llvmName = "dit", probe = .auxval(.{ at = AT_HWCAP, mask = bit1(24) }) });
+        t.append(.{ llvmName = "flagm", probe = .auxval(.{ at = AT_HWCAP, mask = bit1(27) }) });
+        t.append(.{ llvmName = "ssbs", probe = .auxval(.{ at = AT_HWCAP, mask = bit1(28) }) });
+        t.append(.{ llvmName = "sb", probe = .auxval(.{ at = AT_HWCAP, mask = bit1(29) }) });
+        t.append(.{ llvmName = "sve2", probe = .auxval(.{ at = AT_HWCAP2, mask = bit1(1) }) });
+        t.append(.{ llvmName = "i8mm", probe = .auxval(.{ at = AT_HWCAP2, mask = bit1(13) }) });
+        t.append(.{ llvmName = "bf16", probe = .auxval(.{ at = AT_HWCAP2, mask = bit1(14) }) });
+        t.append(.{ llvmName = "rand", probe = .auxval(.{ at = AT_HWCAP2, mask = bit1(16) }) });
+        t.append(.{ llvmName = "bti", probe = .auxval(.{ at = AT_HWCAP2, mask = bit1(17) }) });
+        t.append(.{ llvmName = "mte", probe = .auxval(.{ at = AT_HWCAP2, mask = bit1(18) }) });
+        return t;
+    }
+
+    private buildAarch64DarwinTable :: () -> List(Entry) {
+        t : List(Entry) = .{};
+        t.append(.{ llvmName = "aes", probe = .sysctl(sysctl2(armKey("FEAT_AES", "hw.optional.arm64"), armKey("FEAT_PMULL", "hw.optional.arm64"))) });
+        t.append(.{ llvmName = "sha2", probe = .sysctl(sysctl2(armKey("FEAT_SHA1", "hw.optional.arm64"), armKey("FEAT_SHA256", "hw.optional.arm64"))) });
+        t.append(.{ llvmName = "sha3", probe = .sysctl(sysctl4(
+            armKey("FEAT_SHA1", "hw.optional.arm64"),
+            armKey("FEAT_SHA256", "hw.optional.arm64"),
+            armKey("FEAT_SHA3", "hw.optional.armv8_2_sha3"),
+            armKey("FEAT_SHA512", "hw.optional.armv8_2_sha512"),
+        )) });
+        t.append(.{ llvmName = "crc", probe = .sysctl(sysctl1(.{ name = "hw.optional.armv8_crc32" })) });
+        t.append(.{ llvmName = "lse", probe = .sysctl(sysctl1(armKey("FEAT_LSE", "hw.optional.armv8_1_atomics"))) });
+        t.append(.{ llvmName = "fullfp16", probe = .sysctl(sysctl1(armKey("FEAT_FP16", "hw.optional.neon_fp16"))) });
+        t.append(.{ llvmName = "rdm", probe = .sysctl(sysctl1(armKey("FEAT_RDM", null))) });
+        t.append(.{ llvmName = "dotprod", probe = .sysctl(sysctl1(armKey("FEAT_DotProd", null))) });
+        t.append(.{ llvmName = "fp16fml", probe = .sysctl(sysctl1(armKey("FEAT_FHM", "hw.optional.armv8_2_fhm"))) });
+        t.append(.{ llvmName = "complxnum", probe = .sysctl(sysctl1(armKey("FEAT_FCMA", "hw.optional.armv8_3_compnum"))) });
+        t.append(.{ llvmName = "i8mm", probe = .sysctl(sysctl1(armKey("FEAT_I8MM", null))) });
+        t.append(.{ llvmName = "bf16", probe = .sysctl(sysctl1(armKey("FEAT_BF16", null))) });
+        t.append(.{ llvmName = "bti", probe = .sysctl(sysctl1(armKey("FEAT_BTI", null))) });
+        t.append(.{ llvmName = "mte", probe = .sysctl(sysctl1(armKey("FEAT_MTE2", null))) });
+        t.append(.{ llvmName = "sme", probe = .sysctl(sysctl1(armKey("FEAT_SME", null))) });
+        t.append(.{ llvmName = "sme2", probe = .sysctl(sysctl1(armKey("FEAT_SME2", null))) });
+        return t;
+    }
+
+    private buildAarch64WindowsTable :: () -> List(Entry) {
+        t : List(Entry) = .{};
+        t.append(.{ llvmName = "aes", probe = .windows(30) });
+        t.append(.{ llvmName = "sha2", probe = .windows(30) });
+        t.append(.{ llvmName = "crc", probe = .windows(31) });
+        t.append(.{ llvmName = "lse", probe = .windows(34) });
+        t.append(.{ llvmName = "dotprod", probe = .windows(43) });
+        t.append(.{ llvmName = "jsconv", probe = .windows(44) });
+        t.append(.{ llvmName = "rcpc", probe = .windows(45) });
+        return t;
+    }
+
+    private freeTable :: (table: *List(Entry)) {
+        i : i64 = 0;
+        while i < table.len {
+            match table.items[i].probe {
+                case .sysctl: |keys| {
+                    ks := keys;
+                    ks.deinit();
+                }
+                else: {}
+            }
+            i += 1;
+        }
+        table.deinit();
+    }
+
+    tableFor :: (tgt: *llvm_target.TargetInfo) -> ?List(Entry) {
+        if llvm_target.isFreestanding(tgt) { return null; }
+        if llvm_target.isX86_64(tgt) { return buildX86Table(); }
+        if llvm_target.isAarch64(tgt) {
+            if llvm_target.isLinux(tgt) or llvm_target.isAndroid(tgt) { return buildAarch64LinuxTable(); }
+            if llvm_target.isMacOS(tgt) or llvm_target.isIOS(tgt) { return buildAarch64DarwinTable(); }
+            if llvm_target.isWindows(tgt) { return buildAarch64WindowsTable(); }
+        }
+        return null;
+    }
+
+    private entryIndex :: (table: *List(Entry), llvmName: string) -> ?i64 {
+        i : i64 = 0;
+        while i < table.len {
+            if slice.equal(table.items[i].llvmName, llvmName) { return i; }
+            i += 1;
+        }
+        return null;
+    }
+
+    private computeImplications :: (tgt: *llvm_target.TargetInfo, table: *List(Entry)) -> List(u64) {
+        masks : List(u64) = .{};
+        i : i64 = 0;
+        while i < table.len {
+            masks.append(0);
+            i += 1;
+        }
+        arch := llvm_target.cpuArch(tgt) ?? return masks;
+        slotOf : List(?i64) = .{};
+        defer slotOf.deinit();
+        fi : i64 = 0;
+        while fi < cpu_features.FEATURES.len {
+            slotOf.append(null);
+            fi += 1;
+        }
+        i = 0;
+        while i < table.len {
+            if catIdx := cpu_features.lookupLlvmIndex(arch, table.items[i].llvmName) {
+                slotOf.items[catIdx as i64] = i;
+            }
+            i += 1;
+        }
+        ei : i64 = 0;
+        while ei < cpu_features.IMPLICATIONS.len {
+            imp := cpu_features.IMPLICATIONS[ei];
+            if src := slotOf.items[imp.feature as i64] {
+                if dst := slotOf.items[imp.implied as i64] {
+                    if src != dst {
+                        masks.items[src] = masks.items[src] | ((1 as u64) << (dst as u64));
+                    }
+                }
+            }
+            ei += 1;
+        }
+        return masks;
+    }
+
+    private darwinX86 :: (tgt: *llvm_target.TargetInfo) -> bool {
+        return llvm_target.isX86_64(tgt) and (llvm_target.isMacOS(tgt) or llvm_target.isIOS(tgt));
+    }
+
+    private callsLibc :: (tgt: *llvm_target.TargetInfo, table: *List(Entry)) -> bool {
+        i : i64 = 0;
+        while i < table.len {
+            match table.items[i].probe {
+                case .auxval: |_| return true;
+                case .sysctl: |_| return true;
+                case .cpuid: |p| {
+                    if p.os == XCR0_AVX512 and darwinX86(tgt) { return true; }
+                }
+                case .windows: |_| {}
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    private emitErrnoLocation :: (e: *llvm_state.Emitter, pb: *ProbeBuilder) -> ?string {
+        sym : ?string = null;
+        if llvm_target.isAndroid(e.tgt) {
+            sym = "@__errno";
+        } else if llvm_target.isLinux(e.tgt) {
+            sym = "@__errno_location";
+        } else if llvm_target.isMacOS(e.tgt) or llvm_target.isIOS(e.tgt) {
+            sym = "@__error";
+        }
+        fnSym := sym ?? return null;
+        e.ensureDecl(fnSym, concat("declare ptr ", fnSym, "()"));
+        res := pb.nextTmp();
+        pb.body.puts("  ");
+        pb.body.puts(res);
+        pb.body.puts(" = call ptr ");
+        pb.body.puts(fnSym);
+        pb.body.puts("()\n");
+        return res;
+    }
+
+    private emitAuxvalHas :: (e: *llvm_state.Emitter, pb: *ProbeBuilder, at: u8, mask: u64) -> string {
+        e.ensureDecl("@getauxval", "declare i64 @getauxval(i64)");
+        val := pb.nextTmp();
+        pb.body.puts("  ");
+        pb.body.puts(val);
+        pb.body.puts(" = call i64 @getauxval(i64 ");
+        pb.body.putU64(at as u64);
+        pb.body.puts(")\n");
+        maskStr := u64Text(mask);
+        masked := pb.emitBinOp("and", "i64", val, maskStr);
+        return pb.emitICmp("eq", "i64", masked, maskStr);
+    }
+
+    private emitSysctlRead :: (e: *llvm_state.Emitter, pb: *ProbeBuilder, keyName: string) -> SysctlResult {
+        e.ensureDecl("@sysctlbyname", "declare i32 @sysctlbyname(ptr, ptr, ptr, ptr, i64)");
+        valSlot := pb.allocaEntry("i32", 4);
+        sizeSlot := pb.allocaEntry("i64", 8);
+        pb.body.puts("  store i32 0, ptr ");
+        pb.body.puts(valSlot);
+        pb.body.puts(", align 4\n");
+        pb.body.puts("  store i64 4, ptr ");
+        pb.body.puts(sizeSlot);
+        pb.body.puts(", align 8\n");
+
+        keySym := e.emitPrivateBytes(keyName);
+        ret := pb.nextTmp();
+        pb.body.puts("  ");
+        pb.body.puts(ret);
+        pb.body.puts(" = call i32 @sysctlbyname(ptr ");
+        pb.body.puts(keySym);
+        pb.body.puts(", ptr ");
+        pb.body.puts(valSlot);
+        pb.body.puts(", ptr ");
+        pb.body.puts(sizeSlot);
+        pb.body.puts(", ptr null, i64 0)\n");
+
+        loaded := pb.nextTmp();
+        pb.body.puts("  ");
+        pb.body.puts(loaded);
+        pb.body.puts(" = load i32, ptr ");
+        pb.body.puts(valSlot);
+        pb.body.puts(", align 4\n");
+
+        found := pb.emitICmp("eq", "i32", ret, "0");
+        nz := pb.emitICmp("ne", "i32", loaded, "0");
+        on := pb.emitBinOp("and", "i1", found, nz);
+        return .{ found = found, on = on };
+    }
+
+    private emitSysctlHas :: (e: *llvm_state.Emitter, pb: *ProbeBuilder, keys: *List(SysctlKey)) -> string {
+        all := "true";
+        i : i64 = 0;
+        while i < keys.len {
+            key := keys.items[i];
+            first := emitSysctlRead(e, pb, key.name);
+            val := first.on;
+            if fb := key.fallback {
+                old := emitSysctlRead(e, pb, fb);
+                val = pb.emitSelectI1(first.found, first.on, old.on);
+            }
+            all = pb.emitBinOp("and", "i1", all, val);
+            i += 1;
+        }
+        return all;
+    }
+
+    private emitWindowsHas :: (e: *llvm_state.Emitter, pb: *ProbeBuilder, feature: u32) -> string {
+        e.ensureDecl("@IsProcessorFeaturePresent", "declare i32 @IsProcessorFeaturePresent(i32)");
+        e.kernel32Linked = true;
+        val := pb.nextTmp();
+        pb.body.puts("  ");
+        pb.body.puts(val);
+        pb.body.puts(" = call i32 @IsProcessorFeaturePresent(i32 ");
+        pb.body.putU32(feature);
+        pb.body.puts(")\n");
+        return pb.emitICmp("ne", "i32", val, "0");
+    }
+
+    private emitCpuid :: (pb: *ProbeBuilder, leafText: string, subleafText: string) -> string {
+        res := pb.nextTmp();
+        pb.body.puts("  ");
+        pb.body.puts(res);
+        pb.body.puts(" = call { i32, i32, i32, i32 } asm \"xchgq %rbx, ${1:q}\\0A\\09cpuid\\0A\\09xchgq %rbx, ${1:q}\", \"={ax},=r,={cx},={dx},0,2,~{dirflag},~{fpsr},~{flags}\"(i32 ");
+        pb.body.puts(leafText);
+        pb.body.puts(", i32 ");
+        pb.body.puts(subleafText);
+        pb.body.puts(")\n");
+        return res;
+    }
+
+    private emitXgetbv0 :: (pb: *ProbeBuilder) -> string {
+        pair := pb.nextTmp();
+        pb.body.puts("  ");
+        pb.body.puts(pair);
+        pb.body.puts(" = call { i32, i32 } asm sideeffect \"xgetbv\", \"={ax},={dx},{cx},~{dirflag},~{fpsr},~{flags}\"(i32 0)\n");
+        return pb.emitExtract("{ i32, i32 }", pair, 0);
+    }
+
+    private emitGuardedCpuid :: (pb: *ProbeBuilder, maxVal: string, leaf: u32, subleaf: u32) -> string {
+        needed := if subleaf != 0 then subleaf else leaf;
+        cond := pb.emitICmp("uge", "i32", maxVal, u32Text(needed));
+        hereLabel := pb.curLabel;
+        runLabel := pb.nextLabel("cpuid.run.");
+        joinLabel := pb.nextLabel("cpuid.join.");
+        pb.body.puts("  br i1 ");
+        pb.body.puts(cond);
+        pb.body.puts(", label %");
+        pb.body.puts(runLabel);
+        pb.body.puts(", label %");
+        pb.body.puts(joinLabel);
+        pb.body.putc('\n');
+
+        pb.body.puts(runLabel);
+        pb.body.puts(":\n");
+        pb.curLabel = runLabel;
+        regs := emitCpuid(pb, u32Text(leaf), u32Text(subleaf));
+        pb.body.puts("  br label %");
+        pb.body.puts(joinLabel);
+        pb.body.putc('\n');
+
+        pb.body.puts(joinLabel);
+        pb.body.puts(":\n");
+        pb.curLabel = joinLabel;
+        phi := pb.nextTmp();
+        pb.body.puts("  ");
+        pb.body.puts(phi);
+        pb.body.puts(" = phi { i32, i32, i32, i32 } [ ");
+        pb.body.puts(regs);
+        pb.body.puts(", %");
+        pb.body.puts(runLabel);
+        pb.body.puts(" ], [ zeroinitializer, %");
+        pb.body.puts(hereLabel);
+        pb.body.puts(" ]\n");
+        return phi;
+    }
+
+    private emitGuardedXgetbv :: (pb: *ProbeBuilder, osxsave: string) -> string {
+        hereLabel := pb.curLabel;
+        runLabel := pb.nextLabel("xgetbv.run.");
+        joinLabel := pb.nextLabel("xgetbv.join.");
+        pb.body.puts("  br i1 ");
+        pb.body.puts(osxsave);
+        pb.body.puts(", label %");
+        pb.body.puts(runLabel);
+        pb.body.puts(", label %");
+        pb.body.puts(joinLabel);
+        pb.body.putc('\n');
+
+        pb.body.puts(runLabel);
+        pb.body.puts(":\n");
+        pb.curLabel = runLabel;
+        xcr0 := emitXgetbv0(pb);
+        pb.body.puts("  br label %");
+        pb.body.puts(joinLabel);
+        pb.body.putc('\n');
+
+        pb.body.puts(joinLabel);
+        pb.body.puts(":\n");
+        pb.curLabel = joinLabel;
+        phi := pb.nextTmp();
+        pb.body.puts("  ");
+        pb.body.puts(phi);
+        pb.body.puts(" = phi i32 [ ");
+        pb.body.puts(xcr0);
+        pb.body.puts(", %");
+        pb.body.puts(runLabel);
+        pb.body.puts(" ], [ 0, %");
+        pb.body.puts(hereLabel);
+        pb.body.puts(" ]\n");
+        return phi;
+    }
+
+    private emitX86Probes :: (e: *llvm_state.Emitter, pb: *ProbeBuilder, table: *List(Entry), out: *List(string)) {
+        leaf0 := emitCpuid(pb, "0", "0");
+        maxLeaf := pb.emitExtract("{ i32, i32, i32, i32 }", leaf0, 0);
+        ext0 := emitCpuid(pb, u32Text(0x80000000), "0");
+        maxExt := pb.emitExtract("{ i32, i32, i32, i32 }", ext0, 0);
+        leaf1 := emitCpuid(pb, "1", "0");
+        leaf7 := emitGuardedCpuid(pb, maxLeaf, 7, 0);
+        maxSub7 := pb.emitExtract("{ i32, i32, i32, i32 }", leaf7, 0);
+        leaf7Sub1 := emitGuardedCpuid(pb, maxSub7, 7, 1);
+        ext1 := emitGuardedCpuid(pb, maxExt, 0x80000001, 0);
+
+        ecx1 := pb.emitExtract("{ i32, i32, i32, i32 }", leaf1, 2);
+        osxsaveBit := pb.emitBinOp("and", "i32", ecx1, u64Text((1 as u64) << 27));
+        osxsave := pb.emitICmp("ne", "i32", osxsaveBit, "0");
+        xcr0 := emitGuardedXgetbv(pb, osxsave);
+
+        darwinAvx512 : ?string = null;
+        if darwinX86(e.tgt) {
+            sr := emitSysctlRead(e, pb, "hw.optional.avx512f");
+            darwinAvx512 = sr.on;
+        }
+
+        i : i64 = 0;
+        while i < table.len {
+            match table.items[i].probe {
+                case .cpuid: |p| {
+                    regs := leaf1;
+                    if p.leaf == 7 {
+                        regs = if p.subleaf == 1 then leaf7Sub1 else leaf7;
+                    } else if p.leaf == 0x80000001 {
+                        regs = ext1;
+                    }
+                    reg := pb.emitExtract("{ i32, i32, i32, i32 }", regs, p.reg);
+                    bitMask := u64Text((1 as u64) << (p.bit as u64));
+                    masked := pb.emitBinOp("and", "i32", reg, bitMask);
+                    has := pb.emitICmp("ne", "i32", masked, "0");
+                    if p.os != 0 {
+                        osMask := if p.os == XCR0_AVX512 and darwinAvx512 != null then XCR0_AVX else p.os;
+                        osMaskText := u32Text(osMask);
+                        state := pb.emitBinOp("and", "i32", xcr0, osMaskText);
+                        osOk := pb.emitICmp("eq", "i32", state, osMaskText);
+                        has = pb.emitBinOp("and", "i1", has, osOk);
+                        if p.os == XCR0_AVX512 {
+                            if osOn := darwinAvx512 {
+                                has = pb.emitBinOp("and", "i1", has, osOn);
+                            }
+                        }
+                    }
+                    out.append(has);
+                }
+                else: {
+                    out.append("false");
+                }
+            }
+            i += 1;
+        }
+    }
+
+    private emitProbeHelper :: (e: *llvm_state.Emitter, table: *List(Entry)) {
+        pb : ProbeBuilder = .{};
+        errnoPtr : ?string = null;
+        savedErrno : ?string = null;
+        if callsLibc(e.tgt, table) {
+            errnoPtr = emitErrnoLocation(e, *pb);
+            if ep := errnoPtr {
+                sv := pb.nextTmp();
+                pb.body.puts("  ");
+                pb.body.puts(sv);
+                pb.body.puts(" = load i32, ptr ");
+                pb.body.puts(ep);
+                pb.body.puts(", align 4\n");
+                savedErrno = sv;
+            }
+        }
+
+        has : List(string) = .{};
+        if llvm_target.isX86_64(e.tgt) {
+            emitX86Probes(e, *pb, table, *has);
+        } else {
+            i : i64 = 0;
+            while i < table.len {
+                match table.items[i].probe {
+                    case .auxval: |a| {
+                        has.append(emitAuxvalHas(e, *pb, a.at, a.mask));
+                    }
+                    case .sysctl: |keys| {
+                        ks := keys;
+                        has.append(emitSysctlHas(e, *pb, *ks));
+                    }
+                    case .windows: |pf| {
+                        has.append(emitWindowsHas(e, *pb, pf));
+                    }
+                    case .cpuid: |_| {
+                        has.append("false");
+                    }
+                }
+                i += 1;
+            }
+        }
+
+        implied := computeImplications(e.tgt, table);
+        word := "-9223372036854775808";
+        i : i64 = 0;
+        while i < has.len {
+            all := has.items[i];
+            mask := implied.items[i];
+            k : i64 = 0;
+            while k < has.len {
+                if ((mask >> (k as u64)) & 1) != 0 {
+                    all = pb.emitBinOp("and", "i1", all, has.items[k]);
+                }
+                k += 1;
+            }
+            wide := pb.emitCast("zext", "i1", all, "i64");
+            shifted := pb.emitBinOp("shl", "i64", wide, u64Text(i as u64));
+            word = pb.emitBinOp("or", "i64", word, shifted);
+            i += 1;
+        }
+        implied.deinit();
+        has.deinit();
+
+        if ep := errnoPtr {
+            if sv := savedErrno {
+                pb.body.puts("  store i32 ");
+                pb.body.puts(sv);
+                pb.body.puts(", ptr ");
+                pb.body.puts(ep);
+                pb.body.puts(", align 4\n");
+            }
+        }
+
+        pb.body.puts("  store atomic i64 ");
+        pb.body.puts(word);
+        pb.body.puts(", ptr ");
+        pb.body.puts(WORD_SYM);
+        pb.body.puts(" monotonic, align 8\n");
+        pb.body.puts("  ret i64 ");
+        pb.body.puts(word);
+        pb.body.putc('\n');
+
+        e.funcsBuf.puts("define internal i64 ");
+        e.funcsBuf.puts(PROBE_SYM);
+        e.funcsBuf.puts("() cold noinline nounwind {\n");
+        e.funcsBuf.puts("entry:\n");
+        if pb.entryAllocas.len() > 0 {
+            e.funcsBuf.puts(pb.entryAllocas.asString());
+        }
+        e.funcsBuf.puts(pb.body.asString());
+        e.funcsBuf.puts("}\n\n");
+        pb.entryAllocas.deinit();
+        pb.body.deinit();
+    }
+
+    private ensureProbeWord :: (e: *llvm_state.Emitter, table: *List(Entry)) {
+        if e.cpuFeaturesEmitted { return; }
+        e.cpuFeaturesEmitted = true;
+        e.globalsBuf.puts(WORD_SYM);
+        e.globalsBuf.puts(" = internal global i64 0, align 8\n");
+        emitProbeHelper(e, table);
+    }
+
+    private probeWord :: (e: *llvm_state.Emitter, table: *List(Entry)) -> llvm_state.Val {
+        ensureProbeWord(e, table);
+
+        here := e.curBlockIdx;
+        loaded := e.nextTmp();
+        b := e.curBody();
+        b.puts("  ");
+        b.puts(loaded);
+        b.puts(" = load atomic i64, ptr ");
+        b.puts(WORD_SYM);
+        b.puts(" monotonic, align 8\n");
+
+        loadedVal : llvm_state.Val = .{ name = loaded, ty = e.tc.ltI64 };
+        probed := e.buildICmp("slt", loadedVal, .{ name = "0", ty = e.tc.ltI64, isConst = true });
+
+        slow := e.addBlock(e.nextSubLabel("cpu.probe."));
+        join := e.addBlock(e.nextSubLabel("cpu.join."));
+        e.setTerm(.cond_br(.{ condName = probed.name, thenBlock = join, elseBlock = slow }));
+
+        e.curBlockIdx = slow;
+        fresh := e.nextTmp();
+        sb := e.curBody();
+        sb.puts("  ");
+        sb.puts(fresh);
+        sb.puts(" = call i64 ");
+        sb.puts(PROBE_SYM);
+        sb.puts("()\n");
+        e.setTerm(.br(join));
+
+        e.curBlockIdx = join;
+        phiRes := e.nextTmp();
+        phi : llvm_state.PhiNode = .{ resName = phiRes, ty = e.tc.ltI64 };
+        phi.incomings.append(.{ valName = loaded, predBlock = here });
+        phi.incomings.append(.{ valName = fresh, predBlock = slow });
+        e.blocks.items[join].phis.append(phi);
+        return .{ name = phiRes, ty = e.tc.ltI64 };
+    }
+
+    emitCpuHas :: (e: *llvm_state.Emitter, features: *List(u16)) -> llvm_state.Val {
+        archOpt := llvm_target.cpuArch(e.tgt);
+        table : List(Entry) = .{};
+        tableLoaded := false;
+        mask : u64 = 0;
+
+        i : i64 = 0;
+        while i < features.len {
+            idx := features.items[i];
+            f := cpu_features.FEATURES[idx as i64];
+            if arch := archOpt {
+                if arch != f.arch {
+                    if tableLoaded { freeTable(*table); }
+                    return .{ name = "false", ty = e.tc.ltI1, isConst = true };
+                }
+            } else {
+                if tableLoaded { freeTable(*table); }
+                return .{ name = "false", ty = e.tc.ltI1, isConst = true };
+            }
+            if llvm_target.baselineHasFeatureIndex(e.tgt, idx) {
+                i += 1;
+                continue;
+            }
+            if !tableLoaded {
+                if tbl := tableFor(e.tgt) {
+                    table = tbl;
+                    tableLoaded = true;
+                } else {
+                    return .{ name = "false", ty = e.tc.ltI1, isConst = true };
+                }
+            }
+            bit := entryIndex(*table, f.llvmName) ?? {
+                freeTable(*table);
+                return .{ name = "false", ty = e.tc.ltI1, isConst = true };
+            };
+            mask = mask | ((1 as u64) << (bit as u64));
+            i += 1;
+        }
+
+        if mask == 0 {
+            if tableLoaded { freeTable(*table); }
+            return .{ name = "true", ty = e.tc.ltI1, isConst = true };
+        }
+
+        word := probeWord(e, *table);
+        freeTable(*table);
+
+        maskVal : llvm_state.Val = .{ name = u64Text(mask), ty = e.tc.ltI64, isConst = true };
+        masked := e.buildBinOp("and", word, maskVal);
+        return e.buildICmp("eq", masked, maskVal);
+    }
+}
