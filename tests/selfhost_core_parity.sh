@@ -339,6 +339,7 @@ main :: () -> i32 {
 }
 EOF
 
+REJECT_COUNT=0
 check_reject() {
     local label="$1" src="$2" needle="$3"
     local out="" rc=0
@@ -350,17 +351,40 @@ check_reject() {
         echo "FAIL [reject/$label]: rc=$rc out=$out (expected non-zero containing '$needle')" >&2
         exit 1
     fi
+    REJECT_COUNT=$((REJECT_COUNT + 1))
 }
 
 check_reject "undef_ident"      "$NEG/undef_ident.sx"      "undefined identifier"
 check_reject "type_mismatch"    "$NEG/type_mismatch.sx"    "type mismatch"
 check_reject "wrong_arity_few"  "$NEG/wrong_arity_few.sx"  "missing required argument"
 check_reject "wrong_arity_many" "$NEG/wrong_arity_many.sx" "too many arguments"
-echo "selfhost_core_parity: negative checks (4/4) OK"
+echo "selfhost_core_parity: negative checks ($REJECT_COUNT/$REJECT_COUNT) OK"
 
+REJECT_COUNT=0
 cat > "$NEG/caller_i64_no_import.sx" << 'EOF'
 f :: (s: i64 = @caller) -> i64 { s + 7 }
 main :: () -> i32 { return f() as i32; }
+EOF
+
+mkdir -p "$NEG/c_int_shadow"
+cat > "$NEG/c_int_shadow/a.sx" << 'EOF'
+c_int :: struct { x: i64; }
+P :: []c_int;
+EOF
+cat > "$NEG/c_int_shadow/b.sx" << 'EOF'
+c_int :: struct { y: i32; z: i32; }
+P :: []c_int;
+mk :: () -> P { return .[]; }
+EOF
+cat > "$NEG/c_int_shadow/main.sx" << 'EOF'
+@import "modules/std.sx";
+@import "a.sx";
+@import "b.sx";
+main :: () -> i32 {
+    s : P = mk();
+    print("{}\n", s.len);
+    0
+}
 EOF
 
 check_reject "reserved_name"       "examples/types/0125-types-type-named-var-rejected.sx"            "reserved type name"
@@ -376,6 +400,8 @@ check_reject "mod_struct_cycle"    "examples/diagnostics/module-and-struct-const
 check_reject "dup_top_decl"        "examples/modules/2788-modules-scope-duplicate.sx"                "duplicate top-level declaration"
 check_reject "ambig_member"        "examples/modules/2787-modules-scope-member-ambiguity.sx"         "ambiguous"
 check_reject "caller_i64_no_import" "$NEG/caller_i64_no_import.sx"                                   "type mismatch"
+check_reject "c_int_shadow_ambig"  "$NEG/c_int_shadow/main.sx"                                       "ambiguous"
+check_reject "dir_file_ambiguous"  "examples/diagnostics/1158-diagnostics-import-dir-file-ambiguous.sx" "ambiguous import"
 
 EXTRA_DIR="$WORK/extra"
 mkdir -p "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle"
@@ -409,14 +435,98 @@ main :: () -> i32 {
     0
 }
 EOF
-python3 - "$SX_BIN" "$WORK/sx-boot" "$ARCH" "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle" "$VM" "$EXTRA_DIR/alias_target_dedup.sx" "$EXTRA_DIR/lambda_caller_site.sx" <<'PY'
+mkdir -p "$EXTRA_DIR/iface_fn_call" "$EXTRA_DIR/ptr_alias" "$EXTRA_DIR/onbuild_inline_if"
+cat > "$EXTRA_DIR/iface_fn_call/a.sx" << 'EOF'
+Shape :: interface { area :: (self: *Self) -> i64; }
+EOF
+cat > "$EXTRA_DIR/iface_fn_call/b.sx" << 'EOF'
+Shape :: () -> i64 { 7 }
+EOF
+cat > "$EXTRA_DIR/iface_fn_call/iface_fn_call_domain.sx" << 'EOF'
+@import "modules/std.sx";
+@import "a.sx";
+@import "b.sx";
+S :: struct { n: i64; }
+impl Shape for S { area :: (self: *S) -> i64 { self.n } }
+take :: (item: Shape) -> i64 { item.area() }
+main :: () -> i32 {
+    s := S{ n = 3 };
+    print("{} {}\n", take(xx s), Shape());
+    0
+}
+EOF
+
+cat > "$EXTRA_DIR/ptr_alias/a.sx" << 'EOF'
+P :: *i32;
+EOF
+cat > "$EXTRA_DIR/ptr_alias/b.sx" << 'EOF'
+P :: *i32;
+EOF
+cat > "$EXTRA_DIR/ptr_alias/ptr_alias_dedup.sx" << 'EOF'
+@import "modules/std.sx";
+@import "a.sx";
+@import "b.sx";
+main :: () -> i32 {
+    v : i32 = 5;
+    p : P = *v;
+    print("{}\n", p.*);
+    0
+}
+EOF
+
+cat > "$EXTRA_DIR/onbuild_inline_if/main.sx" << 'EOF'
+@import "modules/std.sx";
+@import "modules/build.sx";
+
+postLink :: (opts: *@BuildOptions) -> bool {
+    print("survive-postlink linkFlags={}\n", opts.linkFlags.len);
+    true
+}
+
+step1 :: () -> bool {
+    @buildOptions().linkFlags.append("-Wl,-dead_strip");
+    @onBuild(postLink);
+    true
+}
+
+step2 :: () -> bool {
+    LATER_CONST == 7
+}
+
+inline if @run step2() {
+    RESULT :: 99;
+}
+
+inline if @run step1() {
+    LATER_CONST :: 7;
+}
+
+main :: () -> i32 {
+    print("{}\n", RESULT);
+    0
+}
+EOF
+onbuild_oracle_out="$("$SX_BIN" build "$EXTRA_DIR/onbuild_inline_if/main.sx" -o "$EXTRA_DIR/onbuild_inline_if/oracle_out" 2>/dev/null)"
+onbuild_boot_out="$("$WORK/sx-boot" build "$EXTRA_DIR/onbuild_inline_if/main.sx" -o "$EXTRA_DIR/onbuild_inline_if/boot_out" 2>/dev/null)"
+if [ "$onbuild_boot_out" != "$onbuild_oracle_out" ] || [ "$onbuild_boot_out" != "survive-postlink linkFlags=1" ]; then
+    echo "FAIL [onbuild_inline_if]: boot='$onbuild_boot_out' oracle='$onbuild_oracle_out'" >&2
+    exit 1
+fi
+
+python3 - "$SX_BIN" "$WORK/sx-boot" "$ARCH" "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle" "$VM" "$REJECT_COUNT" \
+    "$EXTRA_DIR/alias_target_dedup.sx" "$EXTRA_DIR/lambda_caller_site.sx" \
+    "$EXTRA_DIR/iface_fn_call/iface_fn_call_domain.sx" "$EXTRA_DIR/ptr_alias/ptr_alias_dedup.sx" <<'PY'
 import base64, io, json, os, platform, subprocess, sys, tarfile
 
-sx_bin, sx_boot, arch, elf_dir, oracle_dir, vm, alias_dedup_src, lambda_site_src = sys.argv[1:9]
+sx_bin, sx_boot, arch, elf_dir, oracle_dir, vm, reject_count, alias_dedup_src, lambda_site_src, iface_fn_src, ptr_alias_src = sys.argv[1:12]
 sfx = "." + arch
 cases = [
     alias_dedup_src,
     lambda_site_src,
+    iface_fn_src,
+    ptr_alias_src,
+    "examples/modules/0707-modules-import-dir-scan-order.sx",
+    "examples/protocols/0900-protocols-head-filters-nonprotocol-authors.sx",
     "examples/memory/0887-memory-context-extend-basic.sx",
     "examples/basic/0052-basic-slice-range-bounds.sx",
     "examples/basic/2841-basic-slice-header-word-place.sx",
@@ -497,7 +607,7 @@ for base in names:
         print(f"FAIL [extra/{arch}] {base}: boot_rc={got_rc} oracle_rc={exp_rc} boot_out={got_out!r} oracle_out={exp_out!r}", file=sys.stderr)
         sys.exit(1)
 
-print(f"selfhost_core_parity [{arch}]: extra parity ({len(names)}/{len(names)}) and rejection (13/13) OK")
+print(f"selfhost_core_parity [{arch}]: extra parity ({len(names)}/{len(names)}) and rejection ({reject_count}/{reject_count}) OK")
 PY
 
 CORPUS_DIR="$WORK/corpus"
