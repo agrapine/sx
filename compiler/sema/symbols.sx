@@ -50,6 +50,12 @@ symbols :: scope {
         fieldName: string = "";
     }
 
+    SpreadEdge :: struct {
+        targetScope: u32 = 0;
+        modId: u32 = 0;
+        pos: u32 = 0;
+    }
+
     ScopeRec :: struct {
         id: u32 = 0;
         modId: u32 = 0;
@@ -58,7 +64,8 @@ symbols :: scope {
         entries: List(DeclEntry) = .{};
         byName: ir_types.StrMap = .{};
         flatImports: List(u32) = .{};
-        spreadImports: List(u32) = .{};
+        spreadImports: List(SpreadEdge) = .{};
+        collectedStmts: List(ast.NodeId) = .{};
     }
 
     LookupRes :: enum {
@@ -67,11 +74,38 @@ symbols :: scope {
         ambiguous: string;
     }
 
+    ExpansionKind :: enum u8 {
+        if_exp = 0;
+        match_exp = 1;
+        for_exp = 2;
+    }
+
     PendingExpansion :: struct {
         modId: u32 = 0;
         scopeId: u32 = 0;
         nodeId: ast.NodeId = 0;
-        isMatch: bool = false;
+        kind: ExpansionKind = .if_exp;
+    }
+
+    PendingSpread :: struct {
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+        innerNode: ast.NodeId = 0;
+    }
+
+    AliasTargetRes :: enum {
+        resolved: DeclEntry;
+        unresolved_path;
+        ambiguous;
+        cycle;
+    }
+
+    SpreadResolveRes :: enum {
+        ok;
+        pending;
+        ambiguous;
+        not_namespace;
     }
 
     ModEnumTag :: struct {
@@ -99,7 +133,7 @@ symbols :: scope {
         impls: List(ImplEntry) = .{};
         contextExtends: List(ContextExtendEntry) = .{};
         pendingExpansions: List(PendingExpansion) = .{};
-        scopeDeclMap: ir_types.StrMap = .{};
+        pendingSpreads: List(PendingSpread) = .{};
         hasContextStruct: bool = false;
         contextDecl: ?DeclEntry = null;
         sourceSiteDecl: ?DeclEntry = null;
@@ -143,34 +177,56 @@ symbols :: scope {
                 if st.errMsg != null { return st; }
                 mi += 1;
             }
-            st.resolvePendingExpansions();
+            _ = st.resolvePendingStep();
             if st.errMsg != null { return st; }
+            if st.pendingExpansions.len == 0 and st.pendingSpreads.len == 0 {
+                st.finalizeContextExtends();
+            }
+            return st;
+        }
+
+        finalizeContextExtends :: (self: *SymbolTable) {
             // Sort context extensions deterministically by (modPath, fieldName).
             ci : i64 = 1;
-            while ci < st.contextExtends.len {
-                cur := st.contextExtends.items[ci];
+            while ci < self.contextExtends.len {
+                cur := self.contextExtends.items[ci];
                 j := ci;
-                while j > 0 and ctxExtLess(cur, st.contextExtends.items[j - 1]) {
-                    st.contextExtends.items[j] = st.contextExtends.items[j - 1];
+                while j > 0 and ctxExtLess(cur, self.contextExtends.items[j - 1]) {
+                    self.contextExtends.items[j] = self.contextExtends.items[j - 1];
                     j -= 1;
                 }
-                st.contextExtends.items[j] = cur;
+                self.contextExtends.items[j] = cur;
                 ci += 1;
             }
             ci = 0;
-            while ci < st.contextExtends.len {
+            while ci < self.contextExtends.len {
                 cj := ci + 1;
-                while cj < st.contextExtends.len {
-                    if slice.equal(st.contextExtends.items[ci].fieldName, st.contextExtends.items[cj].fieldName) {
-                        dup := st.contextExtends.items[cj];
-                        st.setErrAt(dup.modId, dup.nodeId, concat("duplicate context field '", concat(dup.fieldName, "'")));
-                        return st;
+                while cj < self.contextExtends.len {
+                    if slice.equal(self.contextExtends.items[ci].fieldName, self.contextExtends.items[cj].fieldName) {
+                        dup := self.contextExtends.items[cj];
+                        self.setErrAt(dup.modId, dup.nodeId, concat("duplicate context field '", concat(dup.fieldName, "'")));
+                        return;
                     }
                     cj += 1;
                 }
                 ci += 1;
             }
-            return st;
+        }
+
+        addSpreadImport :: (self: *SymbolTable, scopeId: u32, targetScope: u32, modId: u32, pos: u32) {
+            sc : *ScopeRec = *self.scopes.items[scopeId as i64];
+            i : i64 = 0;
+            while i < sc.spreadImports.len {
+                se := sc.spreadImports.items[i];
+                if se.targetScope == targetScope and se.modId == modId {
+                    if pos < se.pos {
+                        sc.spreadImports.items[i].pos = pos;
+                    }
+                    return;
+                }
+                i += 1;
+            }
+            sc.spreadImports.append(SpreadEdge{ targetScope = targetScope, modId = modId, pos = pos });
         }
 
         addEntry :: (self: *SymbolTable, scopeId: u32, e: DeclEntry) {
@@ -219,6 +275,7 @@ symbols :: scope {
                 }
                 case .fn_decl: |idx| {
                     fd := self.graph.modules.items[modId as i64].tree.fnDecls.items[idx as i64];
+                    self.scopes.items[scopeId as i64].collectedStmts.append(nid);
                     self.addEntry(scopeId, DeclEntry{
                         kind = .fn_d,
                         name = fd.name,
@@ -241,6 +298,7 @@ symbols :: scope {
                         }
                         else: {}
                     }
+                    self.scopes.items[scopeId as i64].collectedStmts.append(nid);
                     self.addEntry(scopeId, DeclEntry{
                         kind = kind,
                         name = cd.name,
@@ -253,6 +311,7 @@ symbols :: scope {
                 }
                 case .var_decl: |idx| {
                     vd := self.graph.modules.items[modId as i64].tree.varDecls.items[idx as i64];
+                    self.scopes.items[scopeId as i64].collectedStmts.append(nid);
                     self.addEntry(scopeId, DeclEntry{
                         kind = .var_d,
                         name = vd.name,
@@ -264,6 +323,7 @@ symbols :: scope {
                 }
                 case .struct_decl: |idx| {
                     sd := self.graph.modules.items[modId as i64].tree.structDecls.items[idx as i64];
+                    self.scopes.items[scopeId as i64].collectedStmts.append(nid);
                     entry := DeclEntry{
                         kind = .struct_d,
                         name = sd.name,
@@ -283,6 +343,7 @@ symbols :: scope {
                 }
                 case .enum_decl: |idx| {
                     ed := self.graph.modules.items[modId as i64].tree.enumDecls.items[idx as i64];
+                    self.scopes.items[scopeId as i64].collectedStmts.append(nid);
                     self.addEntry(scopeId, DeclEntry{
                         kind = .enum_d,
                         name = ed.name,
@@ -294,6 +355,7 @@ symbols :: scope {
                 }
                 case .union_decl: |idx| {
                     ud := self.graph.modules.items[modId as i64].tree.unionDecls.items[idx as i64];
+                    self.scopes.items[scopeId as i64].collectedStmts.append(nid);
                     self.addEntry(scopeId, DeclEntry{
                         kind = .union_d,
                         name = ud.name,
@@ -305,6 +367,7 @@ symbols :: scope {
                 }
                 case .error_set_decl: |idx| {
                     es := self.graph.modules.items[modId as i64].tree.errorSetDecls.items[idx as i64];
+                    self.scopes.items[scopeId as i64].collectedStmts.append(nid);
                     self.addEntry(scopeId, DeclEntry{
                         kind = .error_set_d,
                         name = es.name,
@@ -316,6 +379,7 @@ symbols :: scope {
                 }
                 case .interface_decl: |idx| {
                     pd := self.graph.modules.items[modId as i64].tree.interfaceDecls.items[idx as i64];
+                    self.scopes.items[scopeId as i64].collectedStmts.append(nid);
                     self.addEntry(scopeId, DeclEntry{
                         kind = .interface_d,
                         name = pd.name,
@@ -363,11 +427,6 @@ symbols :: scope {
                             isPrivate = isPriv,
                         });
                     }
-                    keyBuf := List(u8).withCapacity(24);
-                    ir_types.appendU32(*keyBuf, modId);
-                    keyBuf.append(':');
-                    ir_types.appendU32(*keyBuf, idx);
-                    self.scopeDeclMap.put(keyBuf.items, childId);
                     self.collectList(modId, childId, sc.decls);
                 }
                 case .import_decl: |idx| {
@@ -390,12 +449,16 @@ symbols :: scope {
                     }
                 }
                 case .spread_decl: |inner| {
+                    if isPriv {
+                        self.setErrAt(modId, nid, "'private' is not allowed on a spread");
+                        return;
+                    }
                     inNd := self.graph.modules.items[modId as i64].tree.nodes.items[inner as i64].data;
                     match inNd {
                         case .import_decl: |idx| {
                             if targetMod := self.ensureImportTarget(modId, inner, idx) {
                                 targetScope := self.modRootScope.items[targetMod as i64];
-                                self.scopes.items[scopeId as i64].spreadImports.append(targetScope);
+                                self.addSpreadImport(scopeId, targetScope, modId, node.span.start);
                             }
                         }
                         case .c_import_decl: |idx| {
@@ -414,13 +477,21 @@ symbols :: scope {
                                     if self.errMsg != null { return; }
                                     fi += 1;
                                 }
-                                self.scopes.items[scopeId as i64].spreadImports.append(childId);
+                                self.addSpreadImport(scopeId, childId, modId, node.span.start);
                             }
                         }
                         else: {
-                            self.setErrAt(modId, nid, "spread target is not an import");
+                            self.pendingSpreads.append(PendingSpread{
+                                modId = modId,
+                                scopeId = scopeId,
+                                nodeId = nid,
+                                innerNode = inner,
+                            });
                         }
                     }
+                }
+                case .comptime_expr: |_| {
+                    self.scopes.items[scopeId as i64].collectedStmts.append(nid);
                 }
                 case .open_set_decl: |idx| {
                     os := self.graph.modules.items[modId as i64].tree.openSetDecls.items[idx as i64];
@@ -485,6 +556,7 @@ symbols :: scope {
                 }
                 case .c_import_decl: |idx| {
                     ci := self.graph.modules.items[modId as i64].tree.cImportDecls.items[idx as i64];
+                    self.scopes.items[scopeId as i64].collectedStmts.append(nid);
                     unitIdx := self.ensureCImportUnit(modId, nid, idx) ?? return;
                     fnDecls := self.graph.cImportUnits.items[unitIdx as i64].fnDecls;
                     if nm := ci.name {
@@ -536,7 +608,12 @@ symbols :: scope {
                 case .for_expr: |idx| {
                     fe := self.graph.modules.items[modId as i64].tree.forExprs.items[idx as i64];
                     if fe.is_inline {
-                        self.setErrAt(modId, nid, "module-scope inline for is not supported");
+                        self.pendingExpansions.append(PendingExpansion{
+                            modId = modId,
+                            scopeId = scopeId,
+                            nodeId = nid,
+                            kind = .for_exp,
+                        });
                     }
                 }
                 case .if_expr: |idx| {
@@ -563,7 +640,7 @@ symbols :: scope {
                             modId = modId,
                             scopeId = scopeId,
                             nodeId = nid,
-                            isMatch = false,
+                            kind = .if_exp,
                         });
                     }
                 }
@@ -582,7 +659,7 @@ symbols :: scope {
                                     modId = modId,
                                     scopeId = scopeId,
                                     nodeId = nid,
-                                    isMatch = true,
+                                    kind = .match_exp,
                                 });
                                 return;
                             }
@@ -623,12 +700,29 @@ symbols :: scope {
             return false;
         }
 
-        resolveAliasTarget :: (self: *SymbolTable, entry: DeclEntry, visiting: *List(DeclEntry)) -> ?DeclEntry {
-            if entry.kind != .const_d { return entry; }
+        sameScopePath :: (self: *SymbolTable, a: u32, b: u32) -> bool {
+            ca := a;
+            cb := b;
+            while true {
+                sa := self.scopes.items[ca as i64];
+                sb := self.scopes.items[cb as i64];
+                aIsRoot := sa.parentScope == null;
+                bIsRoot := sb.parentScope == null;
+                if aIsRoot and bIsRoot { return true; }
+                if aIsRoot != bIsRoot { return false; }
+                if !slice.equal(sa.name, sb.name) { return false; }
+                ca = sa.parentScope?!;
+                cb = sb.parentScope?!;
+            }
+            return false;
+        }
+
+        resolveAliasTargetWithOrder :: (self: *SymbolTable, entry: DeclEntry, visiting: *List(DeclEntry), orderMod: ?u32, maxPos: u32) -> AliasTargetRes {
+            if entry.kind != .const_d { return .resolved(entry); }
             vi : i64 = 0;
             while vi < visiting.len {
                 if visiting.items[vi].modId == entry.modId and visiting.items[vi].nodeId == entry.nodeId {
-                    return null;
+                    return .cycle;
                 }
                 vi += 1;
             }
@@ -637,13 +731,13 @@ symbols :: scope {
             match tree.nodes.items[entry.nodeId as i64].data {
                 case .const_decl: |cdIdx| {
                     cd := tree.constDecls.items[cdIdx as i64];
-                    if cd.type_annotation != null { return entry; }
+                    if cd.type_annotation != null { return .resolved(entry); }
                     valId = cd.value;
                 }
-                else: return entry;
+                else: return .resolved(entry);
             }
-            vid := valId ?? return entry;
-            path := extractAliasPath(tree, vid) ?? return entry;
+            vid := valId ?? return .resolved(entry);
+            path := extractAliasPath(tree, vid) ?? return .resolved(entry);
 
             mark := visiting.len;
             visiting.append(entry);
@@ -652,15 +746,15 @@ symbols :: scope {
             while firstDot < path.len and path[firstDot] != '.' { firstDot += 1; }
             head := path[0..firstDot];
             cur : DeclEntry = .{};
-            match self.lookupResWithVisiting(entry.scopeId, head, visiting) {
+            match self.lookupResWithOrder(entry.scopeId, head, visiting, orderMod, maxPos) {
                 case .found: |e| { cur = e; }
                 case .not_found: {
                     while visiting.len > mark { _ = visiting.pop(); }
-                    return entry;
+                    return .unresolved_path;
                 }
                 case .ambiguous: {
                     while visiting.len > mark { _ = visiting.pop(); }
-                    return null;
+                    return .ambiguous;
                 }
             }
             pos : i64 = if firstDot < path.len then firstDot + 1 else path.len;
@@ -670,28 +764,37 @@ symbols :: scope {
                 while nextDot < path.len and path[nextDot] != '.' { nextDot += 1; }
                 seg := path[pos..nextDot];
                 if cur.kind == .const_d {
-                    if resolved := self.resolveAliasTarget(cur, visiting) {
-                        cur = resolved;
-                    } else {
-                        while visiting.len > mark { _ = visiting.pop(); }
-                        return null;
+                    match self.resolveAliasTargetWithOrder(cur, visiting, orderMod, maxPos) {
+                        case .resolved: |resolved| { cur = resolved; }
+                        case .unresolved_path: {
+                            while visiting.len > mark { _ = visiting.pop(); }
+                            return .unresolved_path;
+                        }
+                        case .ambiguous: {
+                            while visiting.len > mark { _ = visiting.pop(); }
+                            return .ambiguous;
+                        }
+                        case .cycle: {
+                            while visiting.len > mark { _ = visiting.pop(); }
+                            return .cycle;
+                        }
                     }
                 }
                 if cur.kind == .scope_d and isFirstMember {
                     visScopes := List(u32).withCapacity(4);
-                    self.collectVisibleScopes(entry.scopeId, head, *visScopes);
+                    self.collectVisibleScopesWithOrder(entry.scopeId, head, *visScopes, orderMod, maxPos);
                     if visScopes.len > 1 {
-                        mres := self.lookupAcrossScopesResWithVisiting(visScopes.items, seg, visiting);
+                        mres := self.lookupAcrossScopesResWithOrder(visScopes.items, seg, visiting, orderMod, maxPos);
                         visScopes.deinit();
                         match mres {
                             case .found: |nxt| { cur = nxt; }
                             case .not_found: {
                                 while visiting.len > mark { _ = visiting.pop(); }
-                                return entry;
+                                return .unresolved_path;
                             }
                             case .ambiguous: {
                                 while visiting.len > mark { _ = visiting.pop(); }
-                                return null;
+                                return .ambiguous;
                             }
                         }
                         isFirstMember = false;
@@ -702,27 +805,35 @@ symbols :: scope {
                 }
                 if cur.kind == .scope_d or cur.kind == .namespace_d {
                     allowPriv := self.scopes.items[cur.targetScopeId as i64].modId == entry.modId;
-                    match self.lookupMemberResWithVisiting(cur.targetScopeId, seg, allowPriv, visiting) {
+                    match self.lookupMemberResWithOrder(cur.targetScopeId, seg, allowPriv, visiting, orderMod, maxPos) {
                         case .found: |nxt| { cur = nxt; }
                         case .not_found: {
                             while visiting.len > mark { _ = visiting.pop(); }
-                            return entry;
+                            return .unresolved_path;
                         }
                         case .ambiguous: {
                             while visiting.len > mark { _ = visiting.pop(); }
-                            return null;
+                            return .ambiguous;
                         }
                     }
                 } else {
                     while visiting.len > mark { _ = visiting.pop(); }
-                    return entry;
+                    return .resolved(entry);
                 }
                 isFirstMember = false;
                 pos = if nextDot < path.len then nextDot + 1 else path.len;
             }
-            out := self.resolveAliasTarget(cur, visiting);
+            out := self.resolveAliasTargetWithOrder(cur, visiting, orderMod, maxPos);
             while visiting.len > mark { _ = visiting.pop(); }
             return out;
+        }
+
+        resolveAliasTarget :: (self: *SymbolTable, entry: DeclEntry, visiting: *List(DeclEntry)) -> ?DeclEntry {
+            match self.resolveAliasTargetWithOrder(entry, visiting, null, 0) {
+                case .resolved: |e| return e;
+                case .unresolved_path: return entry;
+                else: return null;
+            }
         }
 
         resolveHits :: (self: *SymbolTable, name: string, hits: *List(DeclEntry), visiting: *List(DeclEntry)) -> LookupRes {
@@ -751,9 +862,13 @@ symbols :: scope {
             }
             if !hasUnknown and uniq.len > 1 {
                 allScopes := true;
+                baseScope := uniq.items[0].targetScopeId;
                 ui : i64 = 0;
                 while ui < uniq.len {
-                    if uniq.items[ui].kind != .scope_d { allScopes = false; break; }
+                    if uniq.items[ui].kind != .scope_d or !self.sameScopePath(baseScope, uniq.items[ui].targetScopeId) {
+                        allScopes = false;
+                        break;
+                    }
                     ui += 1;
                 }
                 if allScopes { return .found(uniq.items[0]); }
@@ -761,7 +876,7 @@ symbols :: scope {
             return .ambiguous(name);
         }
 
-        lookupSpreadAll :: (self: *SymbolTable, startScope: u32, name: string, allowPrivateOnStart: bool, visited: *List(bool), hits: *List(DeclEntry)) {
+        lookupSpreadAll :: (self: *SymbolTable, startScope: u32, name: string, allowPrivateOnStart: bool, stopOnOwn: bool, visited: *List(bool), hits: *List(DeclEntry), orderMod: ?u32, maxPos: u32) {
             queue := List(u32).withCapacity(16);
             defer queue.deinit();
             if visited.items[startScope as i64] { return; }
@@ -772,9 +887,13 @@ symbols :: scope {
                 sid := queue.items[qi];
                 qi += 1;
                 sc : *ScopeRec = *self.scopes.items[sid as i64];
+                foundOwn := false;
                 if idx := sc.byName.get(name) {
                     e := sc.entries.items[idx as i64];
                     if !e.isPrivate or (sid == startScope and allowPrivateOnStart) {
+                        if stopOnOwn and e.kind != .scope_d {
+                            foundOwn = true;
+                        }
                         dup := false;
                         hi : i64 = 0;
                         while hi < hits.len {
@@ -784,19 +903,28 @@ symbols :: scope {
                         if !dup { hits.append(e); }
                     }
                 }
-                si : i64 = 0;
-                while si < sc.spreadImports.len {
-                    next := sc.spreadImports.items[si];
-                    if !visited.items[next as i64] {
-                        visited.items[next as i64] = true;
-                        queue.append(next);
+                if !foundOwn {
+                    si : i64 = 0;
+                    while si < sc.spreadImports.len {
+                        se := sc.spreadImports.items[si];
+                        if om := orderMod {
+                            if se.modId == om and se.pos >= maxPos {
+                                si += 1;
+                                continue;
+                            }
+                        }
+                        next := se.targetScope;
+                        if !visited.items[next as i64] {
+                            visited.items[next as i64] = true;
+                            queue.append(next);
+                        }
+                        si += 1;
                     }
-                    si += 1;
                 }
             }
         }
 
-        lookupMemberResWithVisiting :: (self: *SymbolTable, scopeId: u32, name: string, allowPrivate: bool, visiting: *List(DeclEntry)) -> LookupRes {
+        lookupMemberResWithOrder :: (self: *SymbolTable, scopeId: u32, name: string, allowPrivate: bool, visiting: *List(DeclEntry), orderMod: ?u32, maxPos: u32) -> LookupRes {
             sc : *ScopeRec = *self.scopes.items[scopeId as i64];
             if idx := sc.byName.get(name) {
                 e := sc.entries.items[idx as i64];
@@ -813,16 +941,27 @@ symbols :: scope {
             defer hits.deinit();
             si : i64 = 0;
             while si < sc.spreadImports.len {
-                self.lookupSpreadAll(sc.spreadImports.items[si], name, false, *visited, *hits);
+                se := sc.spreadImports.items[si];
+                if om := orderMod {
+                    if se.modId == om and se.pos >= maxPos {
+                        si += 1;
+                        continue;
+                    }
+                }
+                self.lookupSpreadAll(se.targetScope, name, false, true, *visited, *hits, orderMod, maxPos);
                 si += 1;
             }
             return self.resolveHits(name, *hits, visiting);
         }
 
+        lookupMemberResWithVisiting :: (self: *SymbolTable, scopeId: u32, name: string, allowPrivate: bool, visiting: *List(DeclEntry)) -> LookupRes {
+            return self.lookupMemberResWithOrder(scopeId, name, allowPrivate, visiting, null, 0);
+        }
+
         lookupMemberRes :: (self: *SymbolTable, scopeId: u32, name: string, allowPrivate: bool) -> LookupRes {
             visiting : List(DeclEntry) = .{};
             defer visiting.deinit();
-            return self.lookupMemberResWithVisiting(scopeId, name, allowPrivate, *visiting);
+            return self.lookupMemberResWithOrder(scopeId, name, allowPrivate, *visiting, null, 0);
         }
 
         lookupMember :: (self: *SymbolTable, scopeId: u32, name: string, allowPrivate: bool) -> ?DeclEntry {
@@ -832,7 +971,7 @@ symbols :: scope {
             }
         }
 
-        collectVisibleScopes :: (self: *SymbolTable, scopeId: u32, name: string, out: *List(u32)) {
+        collectVisibleScopesWithOrder :: (self: *SymbolTable, scopeId: u32, name: string, out: *List(u32), orderMod: ?u32, maxPos: u32) {
             cur : ?u32 = scopeId;
             while cur != null {
                 sid := cur?!;
@@ -841,10 +980,10 @@ symbols :: scope {
                 i : i64 = 0;
                 while i < self.scopes.len { visited.append(false); i += 1; }
                 hits := List(DeclEntry).withCapacity(4);
-                self.lookupSpreadAll(sid, name, true, *visited, *hits);
+                self.lookupSpreadAll(sid, name, true, false, *visited, *hits, orderMod, maxPos);
                 fi : i64 = 0;
                 while fi < sc.flatImports.len {
-                    self.lookupSpreadAll(sc.flatImports.items[fi], name, false, *visited, *hits);
+                    self.lookupSpreadAll(sc.flatImports.items[fi], name, false, false, *visited, *hits, orderMod, maxPos);
                     fi += 1;
                 }
                 hi : i64 = 0;
@@ -865,12 +1004,38 @@ symbols :: scope {
             }
         }
 
-        lookupAcrossScopesResWithVisiting :: (self: *SymbolTable, scopeIds: []u32, name: string, visiting: *List(DeclEntry)) -> LookupRes {
-            hits := List(DeclEntry).withCapacity(4);
-            defer hits.deinit();
+        collectVisibleScopes :: (self: *SymbolTable, scopeId: u32, name: string, out: *List(u32)) {
+            self.collectVisibleScopesWithOrder(scopeId, name, out, null, 0);
+        }
+
+        lookupAcrossScopesResWithOrder :: (self: *SymbolTable, scopeIds: []u32, name: string, visiting: *List(DeclEntry), orderMod: ?u32, maxPos: u32) -> LookupRes {
+            ownHits := List(DeclEntry).withCapacity(4);
+            defer ownHits.deinit();
             i : i64 = 0;
             while i < scopeIds.len {
-                match self.lookupMemberResWithVisiting(scopeIds[i], name, false, visiting) {
+                sc : *ScopeRec = *self.scopes.items[scopeIds[i] as i64];
+                if idx := sc.byName.get(name) {
+                    e := sc.entries.items[idx as i64];
+                    if !e.isPrivate {
+                        dup := false;
+                        hi : i64 = 0;
+                        while hi < ownHits.len {
+                            if SymbolTable.sameDecl(ownHits.items[hi], e) { dup = true; break; }
+                            hi += 1;
+                        }
+                        if !dup { ownHits.append(e); }
+                    }
+                }
+                i += 1;
+            }
+            if ownHits.len > 0 {
+                return self.resolveHits(name, *ownHits, visiting);
+            }
+            hits := List(DeclEntry).withCapacity(4);
+            defer hits.deinit();
+            i = 0;
+            while i < scopeIds.len {
+                match self.lookupMemberResWithOrder(scopeIds[i], name, false, visiting, orderMod, maxPos) {
                     case .ambiguous: |m| return .ambiguous(m);
                     case .found: |e| {
                         dup := false;
@@ -888,15 +1053,19 @@ symbols :: scope {
             return self.resolveHits(name, *hits, visiting);
         }
 
+        lookupAcrossScopesResWithVisiting :: (self: *SymbolTable, scopeIds: []u32, name: string, visiting: *List(DeclEntry)) -> LookupRes {
+            return self.lookupAcrossScopesResWithOrder(scopeIds, name, visiting, null, 0);
+        }
+
         lookupAcrossScopesRes :: (self: *SymbolTable, scopeIds: []u32, name: string) -> LookupRes {
             visiting : List(DeclEntry) = .{};
             defer visiting.deinit();
-            return self.lookupAcrossScopesResWithVisiting(scopeIds, name, *visiting);
+            return self.lookupAcrossScopesResWithOrder(scopeIds, name, *visiting, null, 0);
         }
 
         // Lexical lookup from inside `scopeId`:
-        // own (including private) -> transitive spreadImports -> direct flatImports (+ their spreads) -> parentScope.
-        lookupResWithVisiting :: (self: *SymbolTable, scopeId: u32, name: string, visiting: *List(DeclEntry)) -> LookupRes {
+        // own (including private) -> combined spreadImports & flatImports -> parentScope.
+        lookupResWithOrder :: (self: *SymbolTable, scopeId: u32, name: string, visiting: *List(DeclEntry), orderMod: ?u32, maxPos: u32) -> LookupRes {
             cur : ?u32 = scopeId;
             while cur != null {
                 sid := cur?!;
@@ -909,43 +1078,45 @@ symbols :: scope {
                 while i < self.scopes.len { visited.append(false); i += 1; }
                 visited.items[sid as i64] = true;
 
-                spreadHits := List(DeclEntry).withCapacity(4);
+                hits := List(DeclEntry).withCapacity(4);
                 si : i64 = 0;
                 while si < sc.spreadImports.len {
-                    self.lookupSpreadAll(sc.spreadImports.items[si], name, false, *visited, *spreadHits);
+                    se := sc.spreadImports.items[si];
+                    if om := orderMod {
+                        if se.modId == om and se.pos >= maxPos {
+                            si += 1;
+                            continue;
+                        }
+                    }
+                    self.lookupSpreadAll(se.targetScope, name, false, true, *visited, *hits, orderMod, maxPos);
                     si += 1;
                 }
-                if spreadHits.len > 0 {
-                    res := self.resolveHits(name, *spreadHits, visiting);
-                    spreadHits.deinit();
-                    visited.deinit();
-                    return res;
-                }
-                spreadHits.deinit();
-
-                flatHits := List(DeclEntry).withCapacity(4);
                 fi : i64 = 0;
                 while fi < sc.flatImports.len {
                     impScope := sc.flatImports.items[fi];
-                    self.lookupSpreadAll(impScope, name, false, *visited, *flatHits);
+                    self.lookupSpreadAll(impScope, name, false, true, *visited, *hits, orderMod, maxPos);
                     fi += 1;
                 }
                 visited.deinit();
-                if flatHits.len > 0 {
-                    res := self.resolveHits(name, *flatHits, visiting);
-                    flatHits.deinit();
+                if hits.len > 0 {
+                    res := self.resolveHits(name, *hits, visiting);
+                    hits.deinit();
                     return res;
                 }
-                flatHits.deinit();
+                hits.deinit();
                 cur = sc.parentScope;
             }
             return .not_found;
         }
 
+        lookupResWithVisiting :: (self: *SymbolTable, scopeId: u32, name: string, visiting: *List(DeclEntry)) -> LookupRes {
+            return self.lookupResWithOrder(scopeId, name, visiting, null, 0);
+        }
+
         lookupRes :: (self: *SymbolTable, scopeId: u32, name: string) -> LookupRes {
             visiting : List(DeclEntry) = .{};
             defer visiting.deinit();
-            return self.lookupResWithVisiting(scopeId, name, *visiting);
+            return self.lookupResWithOrder(scopeId, name, *visiting, null, 0);
         }
 
         lookup :: (self: *SymbolTable, scopeId: u32, name: string) -> ?DeclEntry {
@@ -959,6 +1130,13 @@ symbols :: scope {
             match self.lookupRes(scopeId, name) {
                 case .found: |e| {
                     if e.isUfcs { return .found(e); }
+                    if e.kind == .const_d {
+                        visiting : List(DeclEntry) = .{};
+                        defer visiting.deinit();
+                        if target := self.resolveAliasTarget(e, *visiting) {
+                            if target.isUfcs { return .found(target); }
+                        }
+                    }
                     return .not_found;
                 }
                 case .ambiguous: |m| return .ambiguous(m);
@@ -967,10 +1145,10 @@ symbols :: scope {
         }
 
         lookupUfcs :: (self: *SymbolTable, scopeId: u32, name: string) -> ?DeclEntry {
-            if e := self.lookup(scopeId, name) {
-                if e.isUfcs { return e; }
+            match self.lookupUfcsRes(scopeId, name) {
+                case .found: |e| return e;
+                else: return null;
             }
-            return null;
         }
 
         ensureImportTarget :: (self: *SymbolTable, modId: u32, nid: ast.NodeId, importIdx: u32) -> ?u32 {
@@ -1476,146 +1654,293 @@ symbols :: scope {
             }
         }
 
-        resolvePendingExpansions :: (self: *SymbolTable) {
-            while self.pendingExpansions.len > 0 and self.errMsg == null {
-                work := self.pendingExpansions;
-                self.pendingExpansions = .{};
-                still := List(PendingExpansion).withCapacity(work.len);
+        resolveSpreadTarget :: (self: *SymbolTable, ps: PendingSpread) -> SpreadResolveRes {
+            tree := *self.graph.modules.items[ps.modId as i64].tree;
+            spreadPos := tree.nodes.items[ps.nodeId as i64].span.start;
+            path := extractAliasPath(tree, ps.innerNode) ?? return .not_namespace;
+
+            visiting : List(DeclEntry) = .{};
+            defer visiting.deinit();
+
+            firstDot : i64 = 0;
+            while firstDot < path.len and path[firstDot] != '.' { firstDot += 1; }
+            head := path[0..firstDot];
+            cur : DeclEntry = .{};
+            match self.lookupResWithOrder(ps.scopeId, head, *visiting, ps.modId, spreadPos) {
+                case .found: |e| { cur = e; }
+                case .not_found: return .pending;
+                case .ambiguous: return .ambiguous;
+            }
+            if firstDot >= path.len {
+                if cur.kind == .scope_d {
+                    visScopes := List(u32).withCapacity(4);
+                    defer visScopes.deinit();
+                    self.collectVisibleScopesWithOrder(ps.scopeId, head, *visScopes, ps.modId, spreadPos);
+                    added := false;
+                    vi : i64 = 0;
+                    while vi < visScopes.len {
+                        ts := visScopes.items[vi];
+                        if self.sameScopePath(cur.targetScopeId, ts) {
+                            self.addSpreadImport(ps.scopeId, ts, ps.modId, spreadPos);
+                            added = true;
+                        }
+                        vi += 1;
+                    }
+                    if !added {
+                        self.addSpreadImport(ps.scopeId, cur.targetScopeId, ps.modId, spreadPos);
+                    }
+                    return .ok;
+                }
+                if cur.kind == .namespace_d {
+                    self.addSpreadImport(ps.scopeId, cur.targetScopeId, ps.modId, spreadPos);
+                    return .ok;
+                }
+                if cur.kind == .const_d {
+                    match self.resolveAliasTargetWithOrder(cur, *visiting, ps.modId, spreadPos) {
+                        case .resolved: |target| {
+                            if target.kind == .scope_d or target.kind == .namespace_d {
+                                self.addSpreadImport(ps.scopeId, target.targetScopeId, ps.modId, spreadPos);
+                                return .ok;
+                            }
+                            return .not_namespace;
+                        }
+                        case .unresolved_path: return .pending;
+                        case .ambiguous: return .ambiguous;
+                        case .cycle: return .not_namespace;
+                    }
+                }
+                return .not_namespace;
+            }
+
+            pos : i64 = firstDot + 1;
+            isFirstMember := true;
+            while pos < path.len {
+                nextDot := pos;
+                while nextDot < path.len and path[nextDot] != '.' { nextDot += 1; }
+                seg := path[pos..nextDot];
+                if cur.kind == .const_d {
+                    match self.resolveAliasTargetWithOrder(cur, *visiting, ps.modId, spreadPos) {
+                        case .resolved: |target| { cur = target; }
+                        case .unresolved_path: return .pending;
+                        case .ambiguous: return .ambiguous;
+                        case .cycle: return .not_namespace;
+                    }
+                }
+                if cur.kind == .scope_d and isFirstMember {
+                    visScopes := List(u32).withCapacity(4);
+                    self.collectVisibleScopesWithOrder(ps.scopeId, head, *visScopes, ps.modId, spreadPos);
+                    if visScopes.len > 1 {
+                        mres := self.lookupAcrossScopesResWithOrder(visScopes.items, seg, *visiting, ps.modId, spreadPos);
+                        visScopes.deinit();
+                        match mres {
+                            case .found: |nxt| { cur = nxt; }
+                            case .not_found: return .pending;
+                            case .ambiguous: return .ambiguous;
+                        }
+                        isFirstMember = false;
+                        pos = if nextDot < path.len then nextDot + 1 else path.len;
+                        continue;
+                    }
+                    visScopes.deinit();
+                }
+                if cur.kind == .scope_d or cur.kind == .namespace_d {
+                    allowPriv := self.scopes.items[cur.targetScopeId as i64].modId == ps.modId;
+                    match self.lookupMemberResWithOrder(cur.targetScopeId, seg, allowPriv, *visiting, ps.modId, spreadPos) {
+                        case .found: |nxt| { cur = nxt; }
+                        case .not_found: return .pending;
+                        case .ambiguous: return .ambiguous;
+                    }
+                } else {
+                    return .not_namespace;
+                }
+                isFirstMember = false;
+                pos = if nextDot < path.len then nextDot + 1 else path.len;
+            }
+            if cur.kind == .const_d {
+                match self.resolveAliasTargetWithOrder(cur, *visiting, ps.modId, spreadPos) {
+                    case .resolved: |target| { cur = target; }
+                    case .unresolved_path: return .pending;
+                    case .ambiguous: return .ambiguous;
+                    case .cycle: return .not_namespace;
+                }
+            }
+            if cur.kind == .scope_d or cur.kind == .namespace_d {
+                self.addSpreadImport(ps.scopeId, cur.targetScopeId, ps.modId, spreadPos);
+                return .ok;
+            }
+            return .not_namespace;
+        }
+
+        resolvePendingSpreads :: (self: *SymbolTable) -> bool {
+            anyProgress := false;
+            while self.pendingSpreads.len > 0 and self.errMsg == null {
+                work := self.pendingSpreads;
+                self.pendingSpreads = .{};
+                still := List(PendingSpread).withCapacity(work.len);
                 madeProgress := false;
 
                 wi : i64 = 0;
                 while wi < work.len and self.errMsg == null {
-                    pe := work.items[wi];
-                    tree := *self.graph.modules.items[pe.modId as i64].tree;
-                    visiting : List(DeclEntry) = .{};
-                    if !pe.isMatch {
-                        match tree.nodes.items[pe.nodeId as i64].data {
-                            case .if_expr: |idx| {
-                                ie := tree.ifExprs.items[idx as i64];
-                                cv := self.evalModConst(pe.modId, pe.scopeId, ie.condition, *visiting);
-                                match cv {
-                                    case .err: |m| {
-                                        self.setErrAt(pe.modId, ie.condition, m);
-                                    }
-                                    case .bool_v: |b| {
-                                        madeProgress = true;
-                                        if b {
-                                            self.collectNode(pe.modId, pe.scopeId, ie.then_branch);
-                                        } else if eb := ie.else_branch {
-                                            self.collectNode(pe.modId, pe.scopeId, eb);
-                                        }
-                                    }
-                                    else: {
-                                        still.append(pe);
-                                    }
-                                }
-                            }
-                            else: {}
+                    ps := work.items[wi];
+                    match self.resolveSpreadTarget(ps) {
+                        case .ok: {
+                            madeProgress = true;
+                            anyProgress = true;
                         }
-                    } else {
-                        match tree.nodes.items[pe.nodeId as i64].data {
-                            case .match_expr: |idx| {
-                                me := tree.matchExprs.items[idx as i64];
-                                subj := self.evalModConst(pe.modId, pe.scopeId, me.subject, *visiting);
-                                resolved := true;
-                                match subj {
-                                    case .err: |m| {
-                                        self.setErrAt(pe.modId, me.subject, m);
-                                        resolved = false;
-                                    }
-                                    case .unknown: {
-                                        still.append(pe);
-                                        resolved = false;
-                                    }
-                                    else: {}
-                                }
-                                if resolved {
-                                    chosen : ?ast.NodeId = null;
-                                    elseBody : ?ast.NodeId = null;
-                                    patBlocked := false;
-                                    ai : u32 = 0;
-                                    while ai < me.arms.len and self.errMsg == null and !patBlocked {
-                                        arm := tree.matchArms.items[(me.arms.start + ai) as i64];
-                                        if pat := arm.pattern {
-                                            pv := self.evalModConst(pe.modId, pe.scopeId, pat, *visiting);
-                                            match pv {
-                                                case .err: |m| { self.setErrAt(pe.modId, pat, m); }
-                                                case .unknown: { patBlocked = true; }
-                                                else: {
-                                                    eqRes := self.modConstEqual(subj, pv);
-                                                    match eqRes {
-                                                        case .err: |m| { self.setErrAt(pe.modId, pat, m); }
-                                                        case .bool_v: |hit| {
-                                                            if hit and chosen == null { chosen = arm.body; }
-                                                        }
-                                                        else: { patBlocked = true; }
-                                                    }
-                                                }
-                                            }
-                                        } else {
-                                            elseBody = arm.body;
-                                        }
-                                        ai += 1;
-                                    }
-                                    if self.errMsg == null {
-                                        if patBlocked {
-                                            still.append(pe);
-                                        } else {
-                                            madeProgress = true;
-                                            if b := chosen {
-                                                self.collectNode(pe.modId, pe.scopeId, b);
-                                            } else if eb := elseBody {
-                                                self.collectNode(pe.modId, pe.scopeId, eb);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            else: {}
+                        case .pending: {
+                            still.append(ps);
+                        }
+                        case .ambiguous: {
+                            self.setErrAt(ps.modId, ps.nodeId, "spread target is ambiguous");
+                        }
+                        case .not_namespace: {
+                            self.setErrAt(ps.modId, ps.nodeId, "spread target is not a scope or namespace");
                         }
                     }
-                    visiting.deinit();
                     wi += 1;
                 }
                 work.deinit();
 
                 ni : i64 = 0;
-                while ni < self.pendingExpansions.len {
-                    still.append(self.pendingExpansions.items[ni]);
+                while ni < self.pendingSpreads.len {
+                    still.append(self.pendingSpreads.items[ni]);
                     ni += 1;
                 }
-                self.pendingExpansions.deinit();
-                self.pendingExpansions = still;
+                self.pendingSpreads.deinit();
+                self.pendingSpreads = still;
 
-                if !madeProgress {
-                    si : i64 = 0;
-                    while si < self.pendingExpansions.len and self.errMsg == null {
-                        pe := self.pendingExpansions.items[si];
-                        if !self.graph.isStdlibModule(pe.modId) {
-                            tree := *self.graph.modules.items[pe.modId as i64].tree;
-                            if !pe.isMatch {
-                                match tree.nodes.items[pe.nodeId as i64].data {
-                                    case .if_expr: |idx| {
-                                        ie := tree.ifExprs.items[idx as i64];
-                                        self.setErrAt(pe.modId, ie.condition, "cannot evaluate module-scope inline if condition");
-                                    }
-                                    else: {}
+                if !madeProgress { break; }
+            }
+            return anyProgress;
+        }
+
+        resolvePendingExpansionsOnce :: (self: *SymbolTable) -> bool {
+            if self.pendingExpansions.len == 0 or self.errMsg != null { return false; }
+            work := self.pendingExpansions;
+            self.pendingExpansions = .{};
+            still := List(PendingExpansion).withCapacity(work.len);
+            madeProgress := false;
+
+            wi : i64 = 0;
+            while wi < work.len and self.errMsg == null {
+                pe := work.items[wi];
+                tree := *self.graph.modules.items[pe.modId as i64].tree;
+                visiting : List(DeclEntry) = .{};
+                if pe.kind == .if_exp {
+                    match tree.nodes.items[pe.nodeId as i64].data {
+                        case .if_expr: |idx| {
+                            ie := tree.ifExprs.items[idx as i64];
+                            cv := self.evalModConst(pe.modId, pe.scopeId, ie.condition, *visiting);
+                            match cv {
+                                case .err: |m| {
+                                    self.setErrAt(pe.modId, ie.condition, m);
                                 }
-                            } else {
-                                match tree.nodes.items[pe.nodeId as i64].data {
-                                    case .match_expr: |idx| {
-                                        me := tree.matchExprs.items[idx as i64];
-                                        self.setErrAt(pe.modId, me.subject, "cannot evaluate module-scope inline match subject");
+                                case .bool_v: |b| {
+                                    madeProgress = true;
+                                    if b {
+                                        self.collectNode(pe.modId, pe.scopeId, ie.then_branch);
+                                    } else if eb := ie.else_branch {
+                                        self.collectNode(pe.modId, pe.scopeId, eb);
                                     }
-                                    else: {}
+                                }
+                                else: {
+                                    still.append(pe);
                                 }
                             }
                         }
-                        si += 1;
+                        else: {}
                     }
+                } else if pe.kind == .match_exp {
+                    match tree.nodes.items[pe.nodeId as i64].data {
+                        case .match_expr: |idx| {
+                            me := tree.matchExprs.items[idx as i64];
+                            subj := self.evalModConst(pe.modId, pe.scopeId, me.subject, *visiting);
+                            resolved := true;
+                            match subj {
+                                case .err: |m| {
+                                    self.setErrAt(pe.modId, me.subject, m);
+                                    resolved = false;
+                                }
+                                case .unknown: {
+                                    still.append(pe);
+                                    resolved = false;
+                                }
+                                else: {}
+                            }
+                            if resolved {
+                                chosen : ?ast.NodeId = null;
+                                elseBody : ?ast.NodeId = null;
+                                patBlocked := false;
+                                ai : u32 = 0;
+                                while ai < me.arms.len and self.errMsg == null and !patBlocked {
+                                    arm := tree.matchArms.items[(me.arms.start + ai) as i64];
+                                    if pat := arm.pattern {
+                                        pv := self.evalModConst(pe.modId, pe.scopeId, pat, *visiting);
+                                        match pv {
+                                            case .err: |m| { self.setErrAt(pe.modId, pat, m); }
+                                            case .unknown: { patBlocked = true; }
+                                            else: {
+                                                eqRes := self.modConstEqual(subj, pv);
+                                                match eqRes {
+                                                    case .err: |m| { self.setErrAt(pe.modId, pat, m); }
+                                                    case .bool_v: |hit| {
+                                                        if hit and chosen == null { chosen = arm.body; }
+                                                    }
+                                                    else: { patBlocked = true; }
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        elseBody = arm.body;
+                                    }
+                                    ai += 1;
+                                }
+                                if self.errMsg == null {
+                                    if patBlocked {
+                                        still.append(pe);
+                                    } else {
+                                        madeProgress = true;
+                                        if b := chosen {
+                                            self.collectNode(pe.modId, pe.scopeId, b);
+                                        } else if eb := elseBody {
+                                            self.collectNode(pe.modId, pe.scopeId, eb);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        else: {}
+                    }
+                } else {
+                    still.append(pe);
+                }
+                visiting.deinit();
+                wi += 1;
+            }
+            work.deinit();
+
+            ni : i64 = 0;
+            while ni < self.pendingExpansions.len {
+                still.append(self.pendingExpansions.items[ni]);
+                ni += 1;
+            }
+            self.pendingExpansions.deinit();
+            self.pendingExpansions = still;
+            return madeProgress;
+        }
+
+        resolvePendingStep :: (self: *SymbolTable) -> bool {
+            changed := false;
+            while self.errMsg == null {
+                sp := self.resolvePendingSpreads();
+                ep := self.resolvePendingExpansionsOnce();
+                if sp or ep {
+                    changed = true;
+                } else {
                     break;
                 }
             }
+            return changed;
         }
     }
 

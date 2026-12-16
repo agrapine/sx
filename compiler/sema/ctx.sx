@@ -10,6 +10,103 @@ sema_ctx :: scope {
     @import "compiler/imports.sx";
     @import "compiler/sema/symbols.sx";
 
+    private hashU32x3 :: (k0: u32, k1: u32, k2: u32) -> u64 {
+        h : u64 = 14695981039346656037;
+        h = (h ^ (k0 as u64)) * 1099511628211;
+        h = (h ^ (k1 as u64)) * 1099511628211;
+        h = (h ^ (k2 as u64)) * 1099511628211;
+        return h ^ (h >> (32 as u64));
+    }
+
+    U32KeySlot :: struct {
+        occupied: bool = false;
+        k0: u32 = 0;
+        k1: u32 = 0;
+        k2: u32 = 0;
+        val: u32 = 0;
+    }
+
+    U32KeyMap :: struct {
+        slots: List(U32KeySlot) = .{};
+        len: i64 = 0;
+
+        deinit :: (self: *U32KeyMap) {
+            self.slots.deinit();
+            self.len = 0;
+        }
+
+        grow :: (self: *U32KeyMap, newCap: i64) {
+            next := List(U32KeySlot).withCapacity(newCap);
+            i : i64 = 0;
+            while i < newCap {
+                next.append(U32KeySlot{});
+                i += 1;
+            }
+            mask := (newCap - 1) as u64;
+            i = 0;
+            while i < self.slots.len {
+                sl := self.slots.items[i];
+                if sl.occupied {
+                    idx := (hashU32x3(sl.k0, sl.k1, sl.k2) & mask) as i64;
+                    while next.items[idx].occupied {
+                        idx = (idx + 1) & (newCap - 1);
+                    }
+                    next.items[idx] = sl;
+                }
+                i += 1;
+            }
+            self.slots.deinit();
+            self.slots = next;
+        }
+
+        get3 :: (self: *U32KeyMap, k0: u32, k1: u32, k2: u32) -> ?u32 {
+            if self.slots.len == 0 { return null; }
+            h := hashU32x3(k0, k1, k2);
+            mask := (self.slots.len - 1) as u64;
+            idx := (h & mask) as i64;
+            while true {
+                sl := self.slots.items[idx];
+                if !sl.occupied { return null; }
+                if sl.k0 == k0 and sl.k1 == k1 and sl.k2 == k2 {
+                    return sl.val;
+                }
+                idx = (idx + 1) & (self.slots.len - 1);
+            }
+            return null;
+        }
+
+        put3 :: (self: *U32KeyMap, k0: u32, k1: u32, k2: u32, val: u32) {
+            if self.slots.len == 0 {
+                self.grow(16);
+            } else if (self.len + 1) * 10 >= self.slots.len * 7 {
+                self.grow(self.slots.len * 2);
+            }
+            h := hashU32x3(k0, k1, k2);
+            mask := (self.slots.len - 1) as u64;
+            idx := (h & mask) as i64;
+            while true {
+                if !self.slots.items[idx].occupied {
+                    self.slots.items[idx] = U32KeySlot{ occupied = true, k0 = k0, k1 = k1, k2 = k2, val = val };
+                    self.len += 1;
+                    return;
+                }
+                if self.slots.items[idx].k0 == k0 and self.slots.items[idx].k1 == k1 and self.slots.items[idx].k2 == k2 {
+                    self.slots.items[idx].val = val;
+                    return;
+                }
+                idx = (idx + 1) & (self.slots.len - 1);
+            }
+        }
+
+        get2 :: (self: *U32KeyMap, k0: u32, k1: u32) -> ?u32 {
+            return self.get3(k0, k1, 0);
+        }
+
+        put2 :: (self: *U32KeyMap, k0: u32, k1: u32, val: u32) {
+            self.put3(k0, k1, 0, val);
+        }
+    }
+
     EnumConst :: struct {
         ty: u32 = 0;
         tag: i64 = 0;
@@ -30,12 +127,33 @@ sema_ctx :: scope {
         void_v;
         opt_v: u32;
         fn_val_v: u32;
+        agg_v: u32;
+        slice_v: u32;
     }
 
     OptConst :: struct {
         ty: u32 = 0;
         hasValue: bool = false;
         payload: ComptimeVal = .none;
+    }
+
+    AggConst :: struct {
+        ty: u32 = 0;
+        isEnumPayload: bool = false;
+        enumTag: i64 = 0;
+        elems: List(ComptimeVal) = .{};
+    }
+
+    CSymSig :: struct {
+        fid: ?u32 = null;
+        paramTys: List(u32) = .{};
+        retTy: u32 = ir_types.TYPE_VOID;
+        isCVariadic: bool = false;
+    }
+
+    BuildOptField :: struct {
+        name: string = "";
+        val: ComptimeVal = .none;
     }
 
     SpecEntry :: struct {
@@ -58,6 +176,7 @@ sema_ctx :: scope {
         retTyPending: bool = false;
         retIsGeneric: bool = false;
         specNode: ?u32 = null;
+        defaultIfaceNode: ?ast.NodeId = null;
     }
 
     SPEC_RECURSION_LIMIT : u32 : 1024;
@@ -200,6 +319,13 @@ sema_ctx :: scope {
         impNodeId: ast.NodeId = 0;
     }
 
+    InheritedParamDefault :: struct {
+        defModId: u32 = 0;
+        defScopeId: u32 = 0;
+        defDeclName: string = "";
+        defExpr: ast.NodeId = 0;
+    }
+
     GlobalInfo :: struct {
         gid: u32 = 0;
         ty: u32 = ir_types.TYPE_VOID;
@@ -300,6 +426,9 @@ sema_ctx :: scope {
         inStaticInit: bool = false;
         declPath: ?string = null;
         declNodeId: ?ast.NodeId = null;
+        defaultIfaceNode: ?ast.NodeId = null;
+        defaultIfaceModId: u32 = 0;
+        defaultIfaceFnNode: ast.NodeId = 0;
         callerSite: ?CallerSite = null;
         provenNoErr: List(string) = .{};
         provenPresent: List(?string) = .{};
@@ -343,6 +472,10 @@ sema_ctx :: scope {
         conformanceGlobals: ir_types.StrMap = .{};
         vtableInstances: List(VtableInstance) = .{};
         demandedIfaceMethods: ir_types.StrMap = .{};
+        defaultMethodFns: U32KeyMap = .{};
+        defaultMethodIfaces: U32KeyMap = .{};
+        inheritedParamDefaults: List(InheritedParamDefault) = .{};
+        inheritedParamDefaultIndex: U32KeyMap = .{};
 
         contextTy: ?u32 = null;
         sourceSiteTy: ?u32 = null;
@@ -387,8 +520,14 @@ sema_ctx :: scope {
         aliasVisiting: List(string) = .{};
         constVisiting: List(string) = .{};
         optConsts: List(OptConst) = .{};
+        aggConsts: List(AggConst) = .{};
         runCacheMap: ir_types.StrMap = .{};
         runCacheVals: List(ComptimeVal) = .{};
+        executedTopRuns: ir_types.StrMap = .{};
+        cSymByName: ir_types.StrMap = .{};
+        cSymSigs: List(CSymSig) = .{};
+        buildOptSnapshot: List(BuildOptField) = .{};
+        inModuleExpansion: bool = false;
         genericFnValTypes: ir_types.StrMap = .{};
         specNodes: List(SpecEntry) = .{};
         currentSpecNode: ?u32 = null;
@@ -502,6 +641,24 @@ sema_ctx :: scope {
             return id;
         }
 
+        makeAggConst :: (self: *SemaCtx, ac: AggConst) -> u32 {
+            id := self.aggConsts.len as u32;
+            self.aggConsts.append(ac);
+            return id;
+        }
+
+        setBuildOptField :: (self: *SemaCtx, name: string, val: ComptimeVal) {
+            i : i64 = 0;
+            while i < self.buildOptSnapshot.len {
+                if slice.equal(self.buildOptSnapshot.items[i].name, name) {
+                    self.buildOptSnapshot.items[i].val = val;
+                    return;
+                }
+                i += 1;
+            }
+            self.buildOptSnapshot.append(BuildOptField{ name = name, val = val });
+        }
+
         enterSpecialization :: (self: *SemaCtx, modId: u32, fnNodeId: ast.NodeId, fnName: string, callModId: u32, callNid: ast.NodeId) -> ?u32 {
             depth : u32 = 0;
             cur := self.currentSpecNode;
@@ -562,6 +719,24 @@ sema_ctx :: scope {
             if idx := self.typeToInterface.get(SemaCtx.u32Key(tid)) {
                 p : *InterfaceTypeInfo = *self.interfaceInfos.items[idx as i64];
                 return p;
+            }
+            return null;
+        }
+
+        putInheritedParamDefault :: (self: *SemaCtx, fnModId: u32, fnNodeId: ast.NodeId, paramIdx: u32, defModId: u32, defScopeId: u32, defDeclName: string, defExpr: ast.NodeId) {
+            idx := self.inheritedParamDefaults.len as u32;
+            self.inheritedParamDefaults.append(InheritedParamDefault{
+                defModId = defModId,
+                defScopeId = defScopeId,
+                defDeclName = defDeclName,
+                defExpr = defExpr,
+            });
+            self.inheritedParamDefaultIndex.put3(fnModId, fnNodeId, paramIdx, idx);
+        }
+
+        getInheritedParamDefault :: (self: *SemaCtx, fnModId: u32, fnNodeId: ast.NodeId, paramIdx: u32) -> ?InheritedParamDefault {
+            if idx := self.inheritedParamDefaultIndex.get3(fnModId, fnNodeId, paramIdx) {
+                return self.inheritedParamDefaults.items[idx as i64];
             }
             return null;
         }
