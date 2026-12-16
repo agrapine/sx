@@ -61,6 +61,181 @@ if [ "$ref_bl_bad_rc" -ne 1 ]; then
 fi
 "$work/sx-parse" --dump-ast compiler/boot_lint.sx > "$work/ref_ast.out"
 
+mkdir -p "$work/feature_ref"
+cat > "$work/probe_frem_typeinfo.sx" << 'EOF'
+@import "modules/std.sx";
+
+Padded :: struct { a: u8; b: i64; c: u16; }
+EmptyStruct :: struct {}
+Color :: enum { red; green; blue; }
+SignedEnum :: enum i32 { neg = -5; zero = 0; big = 1000; }
+PayloadEnum :: enum { none; num: i64; pair: Padded; }
+Overlay :: union { asInt: i64; bytes: [8]u8; }
+MyErr :: error { badInput; ioFail: i32; }
+
+bits64 :: (x: f64) -> u64 { return @reinterpret(u64, x); }
+from64 :: (b: u64) -> f64 { return @reinterpret(f64, b); }
+bits32 :: (x: f32) -> u32 { return @reinterpret(u32, x); }
+from32 :: (b: u32) -> f32 { return @reinterpret(f32, b); }
+
+check64 :: (label: string, x: f64, y: f64) {
+    r := x % y;
+    if r != r {
+        print("f64 {}: NaN\n", label);
+    } else {
+        print("f64 {}: {} bits={}\n", label, r, bits64(r));
+    }
+}
+
+check32 :: (label: string, x: f32, y: f32) {
+    r := x % y;
+    if r != r {
+        print("f32 {}: NaN\n", label);
+    } else {
+        print("f32 {}: {} bits={}\n", label, r as f64, bits32(r));
+    }
+}
+
+describeTi :: (tp: Type) -> string {
+    match @typeInfo(tp) {
+        case .struct: |si| {
+            if si.fields.len == 0 { return "struct empty"; }
+            return format("struct n={} f0={}@{}#{} f1={}@{}#{}", si.fields.len,
+                si.fields[0].name, si.fields[0].offset, si.fields[0].index,
+                si.fields[1].name, si.fields[1].offset, si.fields[1].index);
+        }
+        case .enum: |ei| {
+            return format("enum n={} tag={} off={} v0={}={} v2={}={}",
+                ei.fields.len, @typeName(ei.tag), ei.tagOffset,
+                ei.fields[0].name, ei.fields[0].value,
+                ei.fields[2].name, ei.fields[2].value);
+        }
+        case .union: |ui| {
+            return format("union n={} a0={}:{} a1={}:{}",
+                ui.arms.len, ui.arms[0].name, @typeName(ui.arms[0].type),
+                ui.arms[1].name, @typeName(ui.arms[1].type));
+        }
+        case .error: |er| {
+            return format("error n={} m0={}:{} m1={}:{}",
+                er.members.len,
+                er.members[0].name, @typeName(er.members[0].payload),
+                er.members[1].name, @typeName(er.members[1].payload));
+        }
+        case .int: |ii| { return format("int {} sig={}", ii.bits, ii.signed); }
+        case .float: |fi| { return format("float {}", fi.bits); }
+        case .array: |ai| { return format("array [{}]{} sent={}", ai.len, @typeName(ai.elem), ai.sentinel); }
+        case .vector: |vi| { return format("vector <{}>{}", vi.len, @typeName(vi.elem)); }
+        case .slice: |sl| { return format("slice {} sent={}", @typeName(sl.elem), sl.sentinel); }
+        case .pointer: |pi| { return format("ptr {} sent={}", @typeName(pi.pointee), pi.sentinel); }
+        case .manyPointer: |pi| { return format("mptr {} sent={}", @typeName(pi.pointee), pi.sentinel); }
+        case .optional: |oi| { return format("opt {}", @typeName(oi.inner)); }
+        case .bool: { return "bool"; }
+        case .void: { return "void"; }
+        case .any: { return "any"; }
+        case .typeValue: { return "typeValue"; }
+        else: { return "other"; }
+    }
+    return "?";
+}
+
+main :: () {
+    check64("neg_pos", -7.5, 2.0);
+    check64("pos_neg", 7.5, -2.0);
+    check64("neg_neg", -7.5, -2.0);
+    check64("pos_pos", 7.5, 2.0);
+    check64("neg_zero", -0.0, 2.0);
+    check64("pos_zero", 0.0, -2.0);
+    check64("exact_neg", -4.0, 2.0);
+    check64("exact_eq_neg", -2.0, 2.0);
+    check64("exact_pos", 4.0, -2.0);
+    check64("lt_pos", 1.25, 2.5);
+    check64("lt_neg", -1.25, 2.5);
+    check64("huge_1e20", 1.0e20, 3.0);
+    check64("huge_neg_1e20", -1.0e20, 2.5);
+    check64("huge_1e100", 1.0e100, 3.0);
+    check64("huge_1e300", 1.0e300, 7.5);
+    check64("sub_eq", from64(1), from64(1));
+    check64("sub_3_2", from64(3), from64(2));
+    check64("norm_sub", from64(0x0010000000000000), from64(0x000FFFFFFFFFFFFF));
+    check64("norm_norm_subres", from64(0x0010000000000003), from64(0x0010000000000002));
+    check64("neg_subres", from64(0x8010000000000003), from64(0x0010000000000002));
+    check64("one_submin", 1.0, from64(1));
+    inf64 := from64(0x7FF0000000000000);
+    ninf64 := from64(0xFFF0000000000000);
+    nan64 := from64(0x7FF8000000000000);
+    check64("fin_inf", 3.5, inf64);
+    check64("negfin_ninf", -3.5, ninf64);
+    check64("negzero_inf", -0.0, inf64);
+    check64("div_zero", 1.0, 0.0);
+    check64("div_nzero", 1.0, -0.0);
+    check64("zero_zero", 0.0, 0.0);
+    check64("inf_fin", inf64, 1.0);
+    check64("ninf_fin", ninf64, 2.0);
+    check64("inf_inf", inf64, inf64);
+    check64("nan_fin", nan64, 1.0);
+    check64("fin_nan", 1.0, nan64);
+
+    check32("neg_pos", -7.5 as f32, 2.0 as f32);
+    check32("pos_neg", 7.5 as f32, -2.0 as f32);
+    check32("neg_zero", (-0.0) as f32, 2.0 as f32);
+    check32("exact_neg", (-4.0) as f32, 2.0 as f32);
+    check32("huge_1e30", (1.0e30) as f32, 3.0 as f32);
+    check32("huge_1e38", (1.0e38) as f32, 7.5 as f32);
+    check32("sub_3_2", from32(3), from32(2));
+    check32("neg_subres", from32(0x80800003), from32(0x00800002));
+    check32("fin_inf", 3.5 as f32, from32(0x7F800000));
+    check32("div_zero", 1.0 as f32, 0.0 as f32);
+    check32("inf_fin", from32(0x7F800000), 1.0 as f32);
+    check32("fin_nan", 1.0 as f32, from32(0x7FC00000));
+
+    va : @Vector(4, f32) = .[-7.5, 7.5, -4.0, 1.25];
+    vb : @Vector(4, f32) = .[2.0, -2.0, 2.0, 2.5];
+    vc := va % vb;
+    print("vec4f32: {} {} {} {}\n", vc[0] as f64, vc[1] as f64, bits32(vc[2]), vc[3] as f64);
+
+    vd : @Vector(2, f64) = .[-7.5, 1.0e20];
+    ve : @Vector(2, f64) = .[2.0, 3.0];
+    vf := vd % ve;
+    print("vec2f64: {} {}\n", vf[0], vf[1]);
+
+    av : any = Overlay{ asInt = 5 };
+    pe : PayloadEnum = .none;
+    se : SignedEnum = .neg;
+    es : EmptyStruct = .{};
+    ps : Padded = .{ a = 1, b = 2, c = 3 };
+    me : MyErr = .badInput;
+    ptrVal : *u8 = *ps.a;
+    optVal : ?i64 = null;
+    ts : [19]Type = .[
+        @typeOf(ps), @typeOf(es), @typeOf(Color.red), @typeOf(se), @typeOf(pe), @typeOf(av), @typeOf(me),
+        i16, u64, f32, [2:7]i64, [4]f32, @Vector(4, f32),
+        string, [:0]u8, @typeOf(ptrVal), [*:0]u8, @typeOf(optVal), bool
+    ];
+    i := 0;
+    while i < 19 {
+        print("ti[{}]: {}\n", i, describeTi(ts[i]));
+        i += 1;
+    }
+}
+EOF
+
+FEATURE_PARITY_SPECS=(
+    "2168-div-mod-parity|examples/comptime/2168-comptime-run-div-mod-parity.sx"
+    "0857-type-info-match|examples/types/0857-types-runtime-type-info-match.sx"
+    "0858-type-info-aot|examples/types/0858-types-runtime-type-info-aot.sx"
+    "2898-slice-sentinel|examples/types/2898-types-slice-reflection-carries-sentinel.sx"
+    "frem-typeinfo-edges|$work/probe_frem_typeinfo.sx"
+)
+for spec in "${FEATURE_PARITY_SPECS[@]}"; do
+    name="${spec%%|*}"
+    src="${spec#*|}"
+    "$SX_BIN" build "$src" -o "$work/feature_ref/$name.oracle" >/dev/null
+    set +e
+    "$work/feature_ref/$name.oracle" > "$work/feature_ref/$name.out"
+    echo "$?" > "$work/feature_ref/$name.rc"
+    set -e
+done
+
 run_arch() {
     local arch="$1" triple="$2" vm="$3"
     local stage="$work/$arch"
@@ -315,13 +490,87 @@ EOF
     echo "native_parity [$arch]: unsupported extern/builtin/opcode rejection OK"
 }
 
+run_feature_parity_checks() {
+    local arch="$1" triple="$2" vm="$3"
+    local stage="$work/feature_$arch"
+    mkdir -p "$stage"
+    for spec in "${FEATURE_PARITY_SPECS[@]}"; do
+        local name="${spec%%|*}"
+        local src="${spec#*|}"
+        "$SX_BIN" ir-bin --target "$triple" "$src" -o "$stage/$name.sir" >/dev/null
+        "$work/sx-native" --arch "$arch" "$stage/$name.sir" -o "$stage/$name.$arch"
+    done
+
+    python3 - "$arch" "$stage" "$work/feature_ref" "$vm" <<'PY'
+import base64, io, json, os, platform, subprocess, sys, tarfile
+
+arch, stage, ref_dir, vm = sys.argv[1:5]
+sfx = "." + arch
+bins = sorted(f for f in os.listdir(stage) if f.endswith(sfx))
+
+runner_py = """
+import base64, json, os, subprocess, sys, tarfile, tempfile
+sfx = "." + sys.argv[1]
+with tempfile.TemporaryDirectory() as td:
+    with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as tf:
+        tf.extractall(td)
+    res = {}
+    for name in sorted(os.listdir(td)):
+        if not name.endswith(sfx): continue
+        p = os.path.join(td, name)
+        os.chmod(p, 0o755)
+        base = name[:-len(sfx)]
+        r = subprocess.run([p], capture_output=True, timeout=15)
+        res[base] = [str(r.returncode), base64.b64encode(r.stdout).decode()]
+    print(json.dumps(res))
+"""
+
+host_os = platform.system().lower()
+host_arch = platform.machine().lower()
+native_match = (host_os == "linux") and (
+    (arch == "arm64" and host_arch in ("aarch64", "arm64")) or
+    (arch == "x86_64" and host_arch in ("x86_64", "amd64"))
+)
+
+buf = io.BytesIO()
+with tarfile.open(fileobj=buf, mode="w") as tf:
+    for name in bins:
+        tf.add(os.path.join(stage, name), arcname=name)
+
+if native_match:
+    cmd = ["python3", "-c", runner_py, arch]
+else:
+    cmd = ["limactl", "shell", vm, "--", "python3", "-c", runner_py, arch]
+
+proc = subprocess.run(cmd, input=buf.getvalue(), capture_output=True, check=True)
+results = json.loads(proc.stdout.decode())
+
+failed = 0
+for name in bins:
+    base = name[:-len(sfx)]
+    got_rc, b64 = results[base]
+    got_out = base64.b64decode(b64)
+    exp_rc = open(os.path.join(ref_dir, base + ".rc")).read().strip()
+    exp_out = open(os.path.join(ref_dir, base + ".out"), "rb").read()
+    if got_rc != exp_rc or got_out != exp_out:
+        failed += 1
+        print(f"FAIL [{arch}] feature/{base}: rc={got_rc} (exp {exp_rc}) out={got_out[:120]!r} (exp {exp_out[:120]!r})")
+
+print(f"native_parity [{arch}]: float % and runtime @typeInfo {len(bins) - failed}/{len(bins)} exact pass (zero-libc static ELF64)")
+if failed:
+    sys.exit(1)
+PY
+}
+
 if [ "$arch_mode" = "arm64" ] || [ "$arch_mode" = "both" ]; then
     run_arch arm64 aarch64-linux "$arm64_vm"
+    run_feature_parity_checks arm64 aarch64-linux "$arm64_vm"
     run_selfhost_checks arm64 aarch64-linux "$arm64_vm"
     run_reject_checks arm64 aarch64-linux
 fi
 if [ "$arch_mode" = "x86_64" ] || [ "$arch_mode" = "both" ]; then
     run_arch x86_64 x86_64-linux "$x86_vm"
+    run_feature_parity_checks x86_64 x86_64-linux "$x86_vm"
     run_selfhost_checks x86_64 x86_64-linux "$x86_vm"
     run_reject_checks x86_64 x86_64-linux
 fi
