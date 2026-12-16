@@ -1111,6 +1111,106 @@ sema_control :: scope {
         return ctx.builder.structInit(retTy, fs.items);
     }
 
+    private NamedRetRes :: enum {
+        pass_through;
+        err;
+        done: sema_ctx.ExprVal;
+    }
+
+    private tryLowerNamedTupleReturn :: (ctx: *sema_ctx.SemaCtx, vn: ast.NodeId, retTy: u32, modId: u32) -> NamedRetRes {
+        tree := ctx.treeOf(modId);
+        tlIdx : u32 = 0;
+        match tree.nodes.items[vn as i64].data {
+            case .tuple_literal: |idx| { tlIdx = idx; }
+            else: return .pass_through;
+        }
+        tl := tree.tupleLiterals.items[tlIdx as i64];
+        if tl.elements.len == 0 { return .pass_through; }
+        ei : u32 = 0;
+        while ei < tl.elements.len {
+            if tree.tupleElements.items[(tl.elements.start + ei) as i64].name == null {
+                return .pass_through;
+            }
+            ei += 1;
+        }
+        tt := *ctx.irMod.types;
+        isFailable := tt.kindOf(retTy) == .failable;
+        valTy := if isFailable then tt.types.items[retTy as i64].elemTy else retTy;
+        if tt.kindOf(valTy) != .struct_ty or !tt.types.items[valTy as i64].isAnon {
+            return .pass_through;
+        }
+        nVals := tt.types.items[valTy as i64].fields.len;
+        if (tl.elements.len as i64) != nVals {
+            return .pass_through;
+        }
+        ei = 0;
+        while ei < tl.elements.len {
+            en := tree.tupleElements.items[(tl.elements.start + ei) as i64].name ?? return .pass_through;
+            matchesSlot := false;
+            si : i64 = 0;
+            while si < nVals {
+                sn := tt.getString(tt.types.items[valTy as i64].fields.items[si].name);
+                if sn.len != 0 and slice.equal(en, sn) {
+                    matchesSlot = true;
+                    break;
+                }
+                si += 1;
+            }
+            if !matchesSlot {
+                ctx.setErrAt(modId, vn, concat("named return element '", concat(en, "' does not name any return slot")));
+                return .err;
+            }
+            ej : u32 = ei + 1;
+            while ej < tl.elements.len {
+                en2 := tree.tupleElements.items[(tl.elements.start + ej) as i64].name ?? return .pass_through;
+                if slice.equal(en, en2) {
+                    ctx.setErrAt(modId, vn, concat("named return element '", concat(en, "' is given more than once")));
+                    return .err;
+                }
+                ej += 1;
+            }
+            ei += 1;
+        }
+        cap := if isFailable then nVals + 1 else nVals;
+        fs := List(u32).withCapacity(cap);
+        defer fs.deinit();
+        slot : i64 = 0;
+        while slot < nVals {
+            sn := tt.getString(tt.types.items[valTy as i64].fields.items[slot].name);
+            slotTy := tt.types.items[valTy as i64].fields.items[slot].ty;
+            elemNodeOpt : ?ast.NodeId = null;
+            ei = 0;
+            while ei < tl.elements.len {
+                el := tree.tupleElements.items[(tl.elements.start + ei) as i64];
+                if en := el.name {
+                    if slice.equal(en, sn) {
+                        elemNodeOpt = el.value;
+                        break;
+                    }
+                }
+                ei += 1;
+            }
+            elemNode := elemNodeOpt ?? return .pass_through;
+            sv := sema_expr.lowerExpr(ctx, elemNode, slotTy) ?? return .err;
+            if sv.diverged or ctx.builder.isDead() {
+                return .done(sema_ctx.ExprVal{ ty = ir_types.TYPE_NORETURN, diverged = true });
+            }
+            sc := sema_coerce.coerceVal(ctx, sv, slotTy, modId, elemNode) ?? return .err;
+            fs.append(sc.ref);
+            slot += 1;
+        }
+        if isFailable {
+            errTy := tt.types.items[retTy as i64].auxTy;
+            fs.append(ctx.builder.constNull(errTy));
+        }
+        retRef := ctx.builder.structInit(retTy, fs.items);
+        sema_stmt.runDefersDownTo(ctx, 0);
+        if !ctx.hasErr() and !ctx.builder.isDead() {
+            ctx.builder.ret(retRef);
+        }
+        return .done(sema_ctx.ExprVal{ ty = ir_types.TYPE_NORETURN, diverged = true });
+    }
+
     lowerReturnExpr :: (ctx: *sema_ctx.SemaCtx, valOpt: ?ast.NodeId, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
         tt := *ctx.irMod.types;
         retTy := ctx.fnState.retTy;
@@ -1143,6 +1243,11 @@ sema_control :: scope {
             if retTy == ir_types.TYPE_VOID {
                 ctx.setErrAt(modId, nid, "cannot return a value from a void function");
                 return null;
+            }
+            match tryLowerNamedTupleReturn(ctx, vn, retTy, modId) {
+                case .done: |v| return v;
+                case .err: return null;
+                case .pass_through: {}
             }
             if tt.kindOf(retTy) == .failable {
                 tree := ctx.treeOf(modId);
