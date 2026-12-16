@@ -15,6 +15,7 @@
 @import "compiler/sema/interface.sx";
 @import "compiler/sema/decl.sx";
 @import "compiler/sema/expr.sx";
+@import "compiler/sema/cpu.sx";
 
 sema_stmt :: scope {
     PlaceKind :: enum u8 {
@@ -621,7 +622,7 @@ sema_stmt :: scope {
                     }
                 }
                 if vp := vecBasePtr {
-                    idxVal := sema_expr.lowerExpr(ctx, ix.index, ir_types.TYPE_I64) ?? return null;
+                    idxVal := sema_expr.lowerExpr(ctx, ix.index, null) ?? return null;
                     if idxVal.diverged { return null; }
                     idx32 := sema_coerce.emitExplicitCast(ctx, idxVal, ir_types.TYPE_I32, modId, ix.index) ?? return null;
                     elTy := ctx.irMod.types.types.items[vecBaseTy as i64].elemTy;
@@ -642,7 +643,7 @@ sema_stmt :: scope {
                         immReason = idxImmReason,
                     };
                 }
-                idxVal := sema_expr.lowerExpr(ctx, ix.index, ir_types.TYPE_I64) ?? return null;
+                idxVal := sema_expr.lowerExpr(ctx, ix.index, null) ?? return null;
                 if idxVal.diverged { return null; }
                 idxCoerced := sema_coerce.emitExplicitCast(ctx, idxVal, ir_types.TYPE_I64, modId, ix.index) ?? return null;
 
@@ -1012,6 +1013,14 @@ sema_stmt :: scope {
                             ctx.setErrAt(modId, cd.value, "@abi(.win64) is only supported on x86_64 targets");
                             return;
                         }
+                        if fd.llvm_intrinsic != null {
+                            sema_cpu.validateLlvmIntrinsicDecl(ctx, modId, scopeId, cd.value, fd);
+                            if ctx.hasErr() { return; }
+                        }
+                        if fd.cpu_enable != null {
+                            sema_cpu.validateCpuEnable(ctx, modId, scopeId, cd.value, fd, *ctx.fnState.subst);
+                            if ctx.hasErr() { return; }
+                        }
                         isUfcs := fd.is_ufcs;
                         de := symbols.DeclEntry{
                             kind = .fn_d,
@@ -1096,6 +1105,14 @@ sema_stmt :: scope {
                 if fd.abi == .win64_abi and ctx.graph.target.arch != .x86_64 {
                     ctx.setErrAt(modId, nid, "@abi(.win64) is only supported on x86_64 targets");
                     return;
+                }
+                if fd.llvm_intrinsic != null {
+                    sema_cpu.validateLlvmIntrinsicDecl(ctx, modId, scopeId, nid, fd);
+                    if ctx.hasErr() { return; }
+                }
+                if fd.cpu_enable != null {
+                    sema_cpu.validateCpuEnable(ctx, modId, scopeId, nid, fd, *ctx.fnState.subst);
+                    if ctx.hasErr() { return; }
                 }
                 de := symbols.DeclEntry{
                     kind = .fn_d,
@@ -1830,6 +1847,8 @@ sema_stmt :: scope {
         ctx.builder.switchToBlock(condBlk);
 
         optVal : ?sema_ctx.ExprVal = null;
+        bodyForeign := we.binding_name == null and sema_cpu.narrowsToForeignArch(ctx, tree, we.condition, true);
+        exitForeign := we.binding_name == null and sema_cpu.narrowsToForeignArch(ctx, tree, we.condition, false);
         if we.binding_name != null {
             ov := sema_expr.lowerExprForOpt(ctx, we.condition, null) ?? return;
             if ov.diverged or ctx.builder.isDead() { return; }
@@ -1844,7 +1863,16 @@ sema_stmt :: scope {
             cv := sema_expr.lowerExpr(ctx, we.condition, null) ?? return;
             if cv.diverged or ctx.builder.isDead() { return; }
             condBool := sema_coerce.toBool(ctx, cv) ?? return;
-            ctx.builder.condBr(condBool, bodyBlk, noArgs[0..0], exitBlk, noArgs[0..0]);
+            if exitForeign {
+                deadExit := ctx.builder.appendBlock(ctx.nextBlockName("while_foreign"), noTys[0..0]);
+                ctx.builder.condBr(condBool, bodyBlk, noArgs[0..0], deadExit, noArgs[0..0]);
+                sema_cpu.recordCondBrEdges(ctx, tree, we.condition);
+                ctx.builder.switchToBlock(deadExit);
+                ctx.builder.emitUnreachable();
+            } else {
+                ctx.builder.condBr(condBool, bodyBlk, noArgs[0..0], exitBlk, noArgs[0..0]);
+                sema_cpu.recordCondBrEdges(ctx, tree, we.condition);
+            }
         }
 
         ctx.builder.switchToBlock(bodyBlk);
@@ -1864,7 +1892,11 @@ sema_stmt :: scope {
                 ctx.addLocal(sema_ctx.LocalVar{ name = bn, ty = childTy, ptrRef = slot });
             }
         }
-        lowerStmt(ctx, we.body);
+        if bodyForeign {
+            ctx.builder.emitUnreachable();
+        } else {
+            lowerStmt(ctx, we.body);
+        }
         if !ctx.hasErr() and !ctx.builder.isDead() {
             runDefersDownTo(ctx, loopDepth);
             if !ctx.hasErr() and !ctx.builder.isDead() {
@@ -1876,6 +1908,9 @@ sema_stmt :: scope {
         ctx.popScope();
 
         ctx.builder.switchToBlock(exitBlk);
+        if exitForeign and !sema_cpu.blockHasPredecessor(*ctx.irMod.funcs.items[ctx.fnState.fid as i64], exitBlk) {
+            ctx.builder.emitUnreachable();
+        }
     }
 
     private lowerFor :: (ctx: *sema_ctx.SemaCtx, idx: u32) {
