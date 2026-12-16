@@ -27,6 +27,8 @@ x86_64 :: scope {
         func_abs64 = 1;   // 64-bit absolute vaddr of funcId
         global_abs64 = 2; // 64-bit absolute vaddr of globalId
         rt_abs64 = 3;     // 64-bit absolute vaddr of dataVaddr + addend
+        fmod32_call = 4;  // 32-bit PC-relative call to internal fmod32 stub
+        fmod64_call = 5;  // 32-bit PC-relative call to internal fmod64 stub
     }
 
     CodeReloc :: struct {
@@ -49,6 +51,10 @@ x86_64 :: scope {
         codeBaseOff: u64 = 0;
         funcCodeOffs: List(?i64) = .{};
         relocs: List(CodeReloc) = .{};
+        needFmod32: bool = false;
+        needFmod64: bool = false;
+        fmod32Off: ?i64 = null;
+        fmod64Off: ?i64 = null;
         err: ?string = null;
 
         setErr :: (self: *Emitter, msg: string) {
@@ -866,20 +872,238 @@ x86_64 :: scope {
             self.b(imm as u8);
         }
 
+        aluRR :: (self: *Emitter, op: u8, dst: u8, src: u8) {
+            self.rex(1, src >> 3, 0, dst >> 3);
+            self.b(op);
+            self.modrm(3, src, dst);
+        }
+
+        decReg :: (self: *Emitter, r: u8) {
+            self.rex(1, 0, 0, r >> 3);
+            self.b(0xFF);
+            self.modrm(3, 1, r);
+        }
+
+        shlImm :: (self: *Emitter, r: u8, imm: u8) {
+            self.rex(1, 0, 0, r >> 3);
+            self.b(0xC1);
+            self.modrm(3, 4, r);
+            self.b(imm);
+        }
+
+        shrImm :: (self: *Emitter, r: u8, imm: u8) {
+            self.rex(1, 0, 0, r >> 3);
+            self.b(0xC1);
+            self.modrm(3, 5, r);
+            self.b(imm);
+        }
+
+        jcc32 :: (self: *Emitter, cc: u8) -> i64 {
+            self.b(0x0F);
+            self.b(cc);
+            off := self.code.len;
+            self.emitI32(0);
+            return off;
+        }
+
+        jmp32 :: (self: *Emitter) -> i64 {
+            self.b(0xE9);
+            off := self.code.len;
+            self.emitI32(0);
+            return off;
+        }
+
+        patchRel32Here :: (self: *Emitter, patchOff: i64) {
+            self.patchI32(patchOff, (self.code.len - (patchOff + 4)) as i32);
+        }
+
+        jmp32To :: (self: *Emitter, targetOff: i64) {
+            self.b(0xE9);
+            self.emitI32((targetOff - (self.code.len + 4)) as i32);
+        }
+
+        jcc32To :: (self: *Emitter, cc: u8, targetOff: i64) {
+            self.b(0x0F);
+            self.b(cc);
+            self.emitI32((targetOff - (self.code.len + 4)) as i32);
+        }
+
+        // IEEE-754 binary remainder (RAX % RCX -> RAX); preserves R8..R11, RSI, RDI.
+        emitFmodStub :: (self: *Emitter, is32: bool) {
+            signMask : u64 = if is32 then 0x80000000 else 0x8000000000000000;
+            absMask  : u64 = if is32 then 0x7FFFFFFF else 0x7FFFFFFFFFFFFFFF;
+            infBits  : u64 = if is32 then 0x7F800000 else 0x7FF0000000000000;
+            qnanBits : u64 = if is32 then 0x7FC00000 else 0x7FF8000000000000;
+            expMax   : u64 = if is32 then 0xFF else 0x7FF;
+            mantBits : u8  = if is32 then 23 else 52;
+            impBit   : u64 = if is32 then 0x00800000 else 0x0010000000000000;
+            fracMask : u64 = if is32 then 0x007FFFFF else 0x000FFFFFFFFFFFFF;
+
+            self.b(0x56);               // push rsi
+            self.b(0x57);               // push rdi
+            self.b(0x41); self.b(0x50); // push r8
+            self.b(0x41); self.b(0x51); // push r9
+            self.b(0x41); self.b(0x52); // push r10
+
+            if is32 {
+                self.b(0x89); self.b(0xC0); // mov eax, eax
+                self.b(0x89); self.b(0xC9); // mov ecx, ecx
+            }
+
+            self.movImm64(R10, signMask);
+            self.movReg(RDX, RAX);
+            self.aluRR(0x21, RDX, R10); // rdx = sx
+            self.movImm64(R10, absMask);
+            self.movReg(RSI, RAX);
+            self.aluRR(0x21, RSI, R10); // rsi = ax
+            self.movReg(RDI, RCX);
+            self.aluRR(0x21, RDI, R10); // rdi = ay
+
+            self.movReg(R8, RSI);
+            self.shrImm(R8, mantBits);  // r8 = ex
+            self.movReg(R9, RDI);
+            self.shrImm(R9, mantBits);  // r9 = ey
+
+            self.aluRR(0x85, RDI, RDI);
+            nan1 := self.jcc32(0x84);   // jz .ret_nan
+            self.movImm64(R10, expMax);
+            self.aluRR(0x39, R8, R10);
+            nan2 := self.jcc32(0x84);   // je .ret_nan
+            self.movImm64(R10, infBits);
+            self.aluRR(0x39, RDI, R10);
+            nan3 := self.jcc32(0x87);   // ja .ret_nan
+
+            self.aluRR(0x39, RSI, RDI);
+            reducePatch := self.jcc32(0x87); // ja .reduce
+            retUxPatch := self.jcc32(0x82);  // jb .epilogue
+            self.movReg(RAX, RDX);
+            retEqPatch := self.jmp32();
+
+            self.patchRel32Here(nan1);
+            self.patchRel32Here(nan2);
+            self.patchRel32Here(nan3);
+            self.movImm64(RAX, qnanBits);
+            retNanPatch := self.jmp32();
+
+            zeroAt := self.code.len;
+            self.movReg(RAX, RDX);
+            retZeroPatch := self.jmp32();
+
+            self.patchRel32Here(reducePatch);
+            self.movImm64(R10, impBit);
+            self.movImm64(RCX, fracMask);
+
+            self.aluRR(0x85, R8, R8);
+            normXNorm := self.jcc32(0x85);
+            self.movImm64(R8, 1);
+            normXLoop := self.code.len;
+            self.aluRR(0x85, RSI, R10);
+            normXDone := self.jcc32(0x85);
+            self.aluRR(0x01, RSI, RSI);
+            self.decReg(R8);
+            self.jmp32To(normXLoop);
+            self.patchRel32Here(normXNorm);
+            self.aluRR(0x21, RSI, RCX);
+            self.aluRR(0x09, RSI, R10);
+            self.patchRel32Here(normXDone);
+
+            self.aluRR(0x85, R9, R9);
+            normYNorm := self.jcc32(0x85);
+            self.movImm64(R9, 1);
+            normYLoop := self.code.len;
+            self.aluRR(0x85, RDI, R10);
+            normYDone := self.jcc32(0x85);
+            self.aluRR(0x01, RDI, RDI);
+            self.decReg(R9);
+            self.jmp32To(normYLoop);
+            self.patchRel32Here(normYNorm);
+            self.aluRR(0x21, RDI, RCX);
+            self.aluRR(0x09, RDI, R10);
+            self.patchRel32Here(normYDone);
+
+            divLoop := self.code.len;
+            self.aluRR(0x39, R8, R9);
+            divFinal := self.jcc32(0x8E); // jle .div_final
+            self.aluRR(0x39, RSI, RDI);
+            divShift := self.jcc32(0x82); // jb .div_shift
+            self.aluRR(0x29, RSI, RDI);
+            self.jcc32To(0x84, zeroAt);   // jz .ret_zero
+            self.patchRel32Here(divShift);
+            self.aluRR(0x01, RSI, RSI);
+            self.decReg(R8);
+            self.jmp32To(divLoop);
+
+            self.patchRel32Here(divFinal);
+            self.aluRR(0x39, RSI, RDI);
+            repackPatch := self.jcc32(0x82); // jb .repack
+            self.aluRR(0x29, RSI, RDI);
+            self.jcc32To(0x84, zeroAt);      // jz .ret_zero
+
+            repackLoop := self.code.len;
+            self.patchRel32Here(repackPatch);
+            self.aluRR(0x85, RSI, R10);
+            repackNorm := self.jcc32(0x85); // jnz .repack_norm
+            self.aluRR(0x01, RSI, RSI);
+            self.decReg(R9);
+            self.jmp32To(repackLoop);
+
+            self.patchRel32Here(repackNorm);
+            self.aluRR(0x85, R9, R9);
+            subnormPatch := self.jcc32(0x8E); // jle .repack_subnorm
+            self.aluRR(0x21, RSI, RCX);
+            self.shlImm(R9, mantBits);
+            self.movReg(RAX, RDX);
+            self.aluRR(0x09, RAX, R9);
+            self.aluRR(0x09, RAX, RSI);
+            retNormPatch := self.jmp32();
+
+            self.patchRel32Here(subnormPatch);
+            self.movImm64(RCX, 1);
+            self.aluRR(0x29, RCX, R9);
+            self.b(0x48); self.b(0xD3); self.b(0xEE); // shr rsi, cl
+            self.movReg(RAX, RDX);
+            self.aluRR(0x09, RAX, RSI);
+
+            self.patchRel32Here(retUxPatch);
+            self.patchRel32Here(retEqPatch);
+            self.patchRel32Here(retNanPatch);
+            self.patchRel32Here(retZeroPatch);
+            self.patchRel32Here(retNormPatch);
+            self.b(0x41); self.b(0x5A); // pop r10
+            self.b(0x41); self.b(0x59); // pop r9
+            self.b(0x41); self.b(0x58); // pop r8
+            self.b(0x5F);               // pop rdi
+            self.b(0x5E);               // pop rsi
+            self.b(0xC3);               // ret
+        }
+
         // Scalar arithmetic on RAX, RCX -> RAX; preserves R8..R11, RSI, RDI.
         emitScalarArith :: (self: *Emitter, op: sir.OpCode, elemTy: u32) {
             sz := sir.typeSize(self.m, elemTy);
             if sir.isFloat(self.m, elemTy) {
-                self.b(0x66); self.b(0x48); self.b(0x0F); self.b(0x6E); self.b(0xC0); // movq xmm0, rax
-                self.b(0x66); self.b(0x48); self.b(0x0F); self.b(0x6E); self.b(0xC9); // movq xmm1, rcx
-                pref : u8 = if sir.typeKind(self.m, elemTy) == .f32 then 0xF3 else 0xF2;
-                self.b(pref); self.b(0x0F);
-                if op == .add { self.b(0x58); }
-                else if op == .sub { self.b(0x5C); }
-                else if op == .mul { self.b(0x59); }
-                else { self.b(0x5E); }
-                self.b(0xC1);
-                self.b(0x66); self.b(0x48); self.b(0x0F); self.b(0x7E); self.b(0xC0); // movq rax, xmm0
+                if op == .mod {
+                    self.b(0xE8);
+                    patchOff := self.code.len;
+                    self.emitI32(0);
+                    if sir.typeKind(self.m, elemTy) == .f32 {
+                        self.needFmod32 = true;
+                        self.relocs.append(.{ codeOff = patchOff, kind = .fmod32_call, targetId = 0 });
+                    } else {
+                        self.needFmod64 = true;
+                        self.relocs.append(.{ codeOff = patchOff, kind = .fmod64_call, targetId = 0 });
+                    }
+                } else {
+                    self.b(0x66); self.b(0x48); self.b(0x0F); self.b(0x6E); self.b(0xC0); // movq xmm0, rax
+                    self.b(0x66); self.b(0x48); self.b(0x0F); self.b(0x6E); self.b(0xC9); // movq xmm1, rcx
+                    pref : u8 = if sir.typeKind(self.m, elemTy) == .f32 then 0xF3 else 0xF2;
+                    self.b(pref); self.b(0x0F);
+                    if op == .add { self.b(0x58); }
+                    else if op == .sub { self.b(0x5C); }
+                    else if op == .mul { self.b(0x59); }
+                    else { self.b(0x5E); }
+                    self.b(0xC1);
+                    self.b(0x66); self.b(0x48); self.b(0x0F); self.b(0x7E); self.b(0xC0); // movq rax, xmm0
+                }
             } else if op == .add {
                 self.b(0x48); self.b(0x01); self.b(0xC8); // add rax, rcx
                 self.normalizeScalarRax(elemTy);
@@ -2294,13 +2518,17 @@ x86_64 :: scope {
                         self.patchI32(donePatch, (doneAt - (donePatch + 4)) as i32);
                         self.storeScalarRef(fl, rIdx, RAX);
                     } else if bid == .type_info {
-                        self.loadReflectTypeId(fl, RAX, ins.refs.items[0]);
-                        self.movImm64(RCX, self.img.typeInfoStride as u64);
-                        self.b(0x48); self.b(0x0F); self.b(0xAF); self.b(0xC1); // imul rax, rcx
-                        self.emitRtAddr(RSI, self.img.typeInfoTableOff);
-                        self.b(0x48); self.b(0x01); self.b(0xC6); // add rsi, rax
-                        self.leaRbp(RDI, -(fl.refOffs.items[rIdx as i64] as i32));
-                        self.emitCopyBytes(self.img.typeInfoStride);
+                        if errMsg := layout.ensureTypeInfoTable(self.m, self.img, ty) {
+                            self.setErr(errMsg);
+                        } else if tiOff := self.img.typeInfoTableOff {
+                            self.loadReflectTypeId(fl, RAX, ins.refs.items[0]);
+                            self.movImm64(RCX, self.img.typeInfoStride as u64);
+                            self.b(0x48); self.b(0x0F); self.b(0xAF); self.b(0xC1); // imul rax, rcx
+                            self.emitRtAddr(RSI, tiOff);
+                            self.b(0x48); self.b(0x01); self.b(0xC6); // add rsi, rax
+                            self.leaRbp(RDI, -(fl.refOffs.items[rIdx as i64] as i32));
+                            self.emitCopyBytes(self.img.typeInfoStride);
+                        }
                     } else {
                         self.setErr(concat("unsupported builtin: ", sir.builtinName(bid)));
                     }
@@ -2692,6 +2920,17 @@ x86_64 :: scope {
             fi += 1;
         }
 
+        if em.needFmod32 {
+            while (em.code.len & 15) != 0 { em.b(0x90); }
+            em.fmod32Off = em.code.len;
+            em.emitFmodStub(true);
+        }
+        if em.needFmod64 {
+            while (em.code.len & 15) != 0 { em.b(0x90); }
+            em.fmod64Off = em.code.len;
+            em.emitFmodStub(false);
+        }
+
         // Combine .rodata + .text into RX payload.
         rx : List(u8) = .{};
         ri : i64 = 0;
@@ -2724,6 +2963,18 @@ x86_64 :: scope {
                 }
             } else if rl.kind == .rt_abs64 {
                 em.patchU64(rl.codeOff, dataVaddr + rl.addend);
+            } else if rl.kind == .fmod32_call {
+                if sOff := em.fmod32Off {
+                    em.patchI32(rl.codeOff, (sOff - (rl.codeOff + 4)) as i32);
+                } else {
+                    return .err("missing internal fmod32 stub");
+                }
+            } else if rl.kind == .fmod64_call {
+                if sOff := em.fmod64Off {
+                    em.patchI32(rl.codeOff, (sOff - (rl.codeOff + 4)) as i32);
+                } else {
+                    return .err("missing internal fmod64 stub");
+                }
             }
             rli += 1;
         }
