@@ -77,6 +77,18 @@ sema_call :: scope {
             case .field_access: |faIdx| {
                 return lowerDotCall(ctx, faIdx, ca.args, expectedTy, modId, nid);
             }
+            case .type_expr: |teIdx| {
+                te := tree.typeExprs.items[teIdx as i64];
+                if d := sema_types.resolveDeclName(ctx, scopeId, te.name, false) {
+                    if d.kind == .fn_d {
+                        return lowerDeclCall(ctx, d, ca.args, null, expectedTy, modId, nid);
+                    }
+                }
+                if ctx.hasErr() { return null; }
+                cv := sema_expr.lowerExpr(ctx, ca.callee, null) ?? return null;
+                if cv.diverged or ctx.builder.isDead() { return cv; }
+                return sema_closure.lowerIndirectCallable(ctx, cv, ca.args, modId, nid);
+            }
             else: {
                 cv := sema_expr.lowerExpr(ctx, ca.callee, null) ?? return null;
                 if cv.diverged or ctx.builder.isDead() { return cv; }
@@ -167,12 +179,26 @@ sema_call :: scope {
         }
         if slice.equal(name, "@typeName") and argsRange.len == 1 {
             argN := tree.nodeIds.items[argsRange.start as i64];
-            tid := resolveTypeOrTypeOf(ctx, modId, scopeId, argN) ?? {
-                if !ctx.hasErr() { ctx.setErrAt(modId, argN, "unresolved type argument to @typeName"); }
-                return null;
-            };
-            s := ctx.irMod.types.formatTypeName(tid);
-            return sema_ctx.ExprVal{ ref = ctx.builder.constString(ir_types.TYPE_STRING, s), ty = ir_types.TYPE_STRING, comptimeVal = .str_v(s) };
+            if tid := resolveTypeOrTypeOf(ctx, modId, scopeId, argN) {
+                s := ctx.irMod.types.formatTypeName(tid);
+                return sema_ctx.ExprVal{ ref = ctx.builder.constString(ir_types.TYPE_STRING, s), ty = ir_types.TYPE_STRING, comptimeVal = .str_v(s) };
+            }
+            if ctx.hasErr() { return null; }
+            av := sema_expr.lowerExpr(ctx, argN, ir_types.TYPE_TYPE_VALUE) ?? return null;
+            if av.diverged or ctx.builder.isDead() { return av; }
+            if av.ty == ir_types.TYPE_TYPE_VALUE {
+                match av.comptimeVal {
+                    case .type_v: |tid| {
+                        s := ctx.irMod.types.formatTypeName(tid);
+                        return sema_ctx.ExprVal{ ref = ctx.builder.constString(ir_types.TYPE_STRING, s), ty = ir_types.TYPE_STRING, comptimeVal = .str_v(s) };
+                    }
+                    else: {}
+                }
+                tArgs : [1]u32 = .[ av.ref ];
+                return sema_ctx.ExprVal{ ref = ctx.builder.callBuiltin(ir_types.TYPE_STRING, .type_name, tArgs[0..1]), ty = ir_types.TYPE_STRING };
+            }
+            ctx.setErrAt(modId, argN, "unresolved type argument to @typeName");
+            return null;
         }
         if slice.equal(name, "@typeEq") and argsRange.len == 2 {
             aN := tree.nodeIds.items[argsRange.start as i64];
@@ -1402,6 +1428,28 @@ sema_call :: scope {
         return null;
     }
 
+    private lookupValPackSpread :: (ctx: *sema_ctx.SemaCtx, callTree: *ast.Ast, argExpr: ast.NodeId) -> ?List(sema_ctx.PackElemVal) {
+        match callTree.nodes.items[argExpr as i64].data {
+            case .spread_expr: |inner| {
+                packNmOpt : ?string = null;
+                match callTree.nodes.items[inner as i64].data {
+                    case .identifier: |idIdx| { packNmOpt = callTree.identifiers.items[idIdx as i64].name; }
+                    case .comptime_pack_ref: |pname| { packNmOpt = pname; }
+                    else: {}
+                }
+                if pnm := packNmOpt {
+                    if sb := ctx.fnState.subst.find(pnm) {
+                        if sb.kind == .val_pack_b {
+                            return sb.valPack;
+                        }
+                    }
+                }
+            }
+            else: {}
+        }
+        return null;
+    }
+
     private prepassGenericArgs :: (ctx: *sema_ctx.SemaCtx, fnModId: u32, fnScopeId: u32, fd: ast.FnDecl, argsRange: ast.SliceRange, posStart: i64, packParamIdx: ?i64, callModId: u32, callScopeId: u32, sub: *sema_ctx.TypeSubst, fnGenNames: *List(string)) -> bool {
         fnTree := ctx.treeOf(fnModId);
         callTree := ctx.treeOf(callModId);
@@ -1426,6 +1474,25 @@ sema_call :: scope {
                 }
                 else: {}
             }
+            if !isNamed {
+                if spreadPack := lookupValPackSpread(ctx, callTree, argExpr) {
+                    pki : i64 = 0;
+                    while pki < spreadPack.len {
+                        isPackArg := if ppi := packParamIdx { prePos >= ppi } else { false };
+                        if !isPackArg and prePos >= 0 and prePos < pCount {
+                            p := fnTree.params.items[(fd.params.start as i64) + prePos];
+                            if !p.is_pack and !p.is_variadic and !p.is_comptime and !sema_decl.isTypeKindParam(fnTree, p) {
+                                sema_iface.unifyParamType(ctx, fnModId, fnScopeId, p.type_expr, spreadPack.items[pki].ty, sub, fnGenNames);
+                                if ctx.hasErr() { return false; }
+                            }
+                        }
+                        prePos += 1;
+                        pki += 1;
+                    }
+                    pai += 1;
+                    continue;
+                }
+            }
             isPackArg := if ppi := packParamIdx { !isNamed and tIdx >= ppi } else { false };
             if !isPackArg and tIdx >= 0 and tIdx < pCount {
                 p := fnTree.params.items[(fd.params.start as i64) + tIdx];
@@ -1446,7 +1513,7 @@ sema_call :: scope {
         return true;
     }
 
-    private evalInvokeDefaultArg :: (ctx: *sema_ctx.SemaCtx, fnModId: u32, fnScopeId: u32, fnNodeId: ast.NodeId, fnName: string, p: ast.Param, defN: ast.NodeId, sub: *sema_ctx.TypeSubst, callModId: u32, callNid: ast.NodeId) -> ?sema_ctx.ExprVal {
+    private evalInvokeDefaultArg :: (ctx: *sema_ctx.SemaCtx, fnModId: u32, fnScopeId: u32, p: ast.Param, defModId: u32, defScopeId: u32, defDeclNodeId: ast.NodeId, defDeclName: string, defN: ast.NodeId, sub: *sema_ctx.TypeSubst, callModId: u32, callNid: ast.NodeId) -> ?sema_ctx.ExprVal {
         callTree := ctx.treeOf(callModId);
         pTyOpt := sema_types.resolveConcreteType(ctx, fnModId, fnScopeId, p.type_expr, sub);
         if ctx.hasErr() { return null; }
@@ -1469,11 +1536,11 @@ sema_call :: scope {
                 declNodeId = ctx.fnState.declNodeId,
             };
         }
-        ctx.fnState.modId = fnModId;
-        ctx.fnState.scopeId = fnScopeId;
+        ctx.fnState.modId = defModId;
+        ctx.fnState.scopeId = defScopeId;
         ctx.fnState.subst = sub.clone();
-        ctx.fnState.declPath = sema_site.buildDeclPath(ctx, fnModId, fnScopeId, fnName);
-        ctx.fnState.declNodeId = fnNodeId;
+        ctx.fnState.declPath = sema_site.buildDeclPath(ctx, defModId, defScopeId, defDeclName);
+        ctx.fnState.declNodeId = defDeclNodeId;
         dvOpt := sema_expr.lowerExpr(ctx, defN, pTyOpt);
         ctx.fnState.modId = savedMod;
         ctx.fnState.scopeId = savedScope;
@@ -1595,36 +1662,53 @@ sema_call :: scope {
                 else: {}
             }
 
+            if !isNamed {
+                if spreadPack := lookupValPackSpread(ctx, callTree, argExpr) {
+                    pki : i64 = 0;
+                    while pki < spreadPack.len {
+                        pe := spreadPack.items[pki];
+                        ev := sema_ctx.ExprVal{ ref = pe.ref, ty = pe.ty };
+                        if ppi := prep.packParamIdx {
+                            if posIdx >= ppi {
+                                prep.packVals.append(ev);
+                                prep.packTys.append(pe.ty);
+                                pki += 1;
+                                continue;
+                            }
+                        }
+                        if posIdx >= pCount {
+                            if fd.is_c_variadic {
+                                prep.packVals.append(ev);
+                                prep.packTys.append(pe.ty);
+                                pki += 1;
+                                continue;
+                            }
+                            ctx.setErrAt(callModId, callNid, concat("too many arguments in call to ", fd.name));
+                            return false;
+                        }
+                        p := fnTree.params.items[(fd.params.start as i64) + posIdx];
+                        if p.is_comptime or sema_decl.isTypeKindParam(fnTree, p) {
+                            ctx.setErrAt(callModId, aNode, concat("cannot spread runtime pack into compile-time parameter '", concat(p.name, "'")));
+                            return false;
+                        }
+                        sema_iface.unifyParamType(ctx, fnModId, fnScopeId, p.type_expr, ev.ty, *prep.sub, *fnGenNames);
+                        if ctx.hasErr() { return false; }
+                        prep.bound.items[posIdx] = BoundArg{ present = true, val = ev };
+                        posIdx += 1;
+                        pki += 1;
+                    }
+                    ai += 1;
+                    continue;
+                }
+            }
+
             if ppi := prep.packParamIdx {
                 if !isNamed and targetIdx >= ppi {
                     match callTree.nodes.items[argExpr as i64].data {
                         case .spread_expr: |inner| {
-                            packNmOpt : ?string = null;
-                            match callTree.nodes.items[inner as i64].data {
-                                case .identifier: |idIdx| { packNmOpt = callTree.identifiers.items[idIdx as i64].name; }
-                                case .comptime_pack_ref: |pname| { packNmOpt = pname; }
-                                else: {}
-                            }
-                            expandedPack := false;
-                            if pnm := packNmOpt {
-                                if sb := ctx.fnState.subst.find(pnm) {
-                                    if sb.kind == .val_pack_b {
-                                        pki : i64 = 0;
-                                        while pki < sb.valPack.len {
-                                            pe := sb.valPack.items[pki];
-                                            prep.packVals.append(sema_ctx.ExprVal{ ref = pe.ref, ty = pe.ty });
-                                            prep.packTys.append(pe.ty);
-                                            pki += 1;
-                                        }
-                                        expandedPack = true;
-                                    }
-                                }
-                            }
-                            if !expandedPack {
-                                sv := sema_expr.lowerExpr(ctx, inner, null) ?? return false;
-                                if sv.diverged or ctx.builder.isDead() { prep.divergedVal = sv; return true; }
-                                prep.variadicSpread = sv;
-                            }
+                            sv := sema_expr.lowerExpr(ctx, inner, null) ?? return false;
+                            if sv.diverged or ctx.builder.isDead() { prep.divergedVal = sv; return true; }
+                            prep.variadicSpread = sv;
                             ai += 1;
                             continue;
                         }
@@ -1771,7 +1855,11 @@ sema_call :: scope {
             }
             if !prep.bound.items[pi].present {
                 if defN := p.default_expr {
-                    dv := evalInvokeDefaultArg(ctx, fnModId, fnScopeId, fnNodeId, fd.name, p, defN, *prep.sub, callModId, callNid) ?? return false;
+                    dv := evalInvokeDefaultArg(ctx, fnModId, fnScopeId, p, fnModId, fnScopeId, fnNodeId, fd.name, defN, *prep.sub, callModId, callNid) ?? return false;
+                    if dv.diverged or ctx.builder.isDead() { prep.divergedVal = dv; return true; }
+                    prep.bound.items[pi] = BoundArg{ present = true, val = dv };
+                } else if inh := ctx.getInheritedParamDefault(fnModId, fnNodeId, pi as u32) {
+                    dv := evalInvokeDefaultArg(ctx, fnModId, fnScopeId, p, inh.defModId, inh.defScopeId, inh.defExpr, inh.defDeclName, inh.defExpr, *prep.sub, callModId, callNid) ?? return false;
                     if dv.diverged or ctx.builder.isDead() { prep.divergedVal = dv; return true; }
                     prep.bound.items[pi] = BoundArg{ present = true, val = dv };
                 } else {

@@ -439,6 +439,55 @@ PY
 SX_PARITY_CATEGORIES=basic bash tests/ir_parity.sh "$WORK/sx-boot" "$ROOT/library" "$WORK/sx-boot" "$ROOT/library"
 echo "selfhost_cli_parity: --batch wire protocol + tests/ir_parity.sh OK"
 
+# 7b. Verify `@import c` dotted extern target rejection and `-verify` flag filtering.
+mkdir -p "$WORK/cimport_checks"
+cat > "$WORK/cimport_checks/h1.h" << 'EOF'
+int twice(int x);
+EOF
+cat > "$WORK/cimport_checks/t.c" << 'EOF'
+#include "h1.h"
+int twice(int x) { return x * 2; }
+EOF
+cat > "$WORK/cimport_checks/dotted_cunit.sx" << 'EOF'
+@import "modules/std.sx";
+s :: scope {
+    u :: @import c {
+        @include "h1.h";
+        @source "t.c";
+    };
+}
+tw :: (a: i32) -> i32 @extern(s.u, "twice");
+main :: () {
+    print("{}\n", tw(5));
+}
+EOF
+set +e
+dotted_err="$(CLANG="$CLANG_BIN" "$WORK/sx-boot" ir --opt 0 "$WORK/cimport_checks/dotted_cunit.sx" 2>&1)"
+dotted_rc=$?
+set -e
+if [ "$dotted_rc" -eq 0 ] || ! printf '%s\n' "$dotted_err" | grep -q "extern library 's.u' is not declared"; then
+    echo "FAIL [cimport dotted target]: rc=$dotted_rc err=$dotted_err" >&2
+    exit 1
+fi
+cat > "$WORK/cimport_checks/verify_source.sx" << 'EOF'
+@import "modules/std.sx";
+@import c {
+    @flags "-Xclang";
+    @flags "-verify";
+    @include "h1.h";
+    @source "t.c";
+};
+main :: () {
+    print("{}\n", twice(6));
+}
+EOF
+verify_out="$(CLANG="$CLANG_BIN" "$WORK/sx-boot" run "$WORK/cimport_checks/verify_source.sx")"
+if [ "$verify_out" != "12" ]; then
+    echo "FAIL [cimport -verify source]: got '$verify_out'" >&2
+    exit 1
+fi
+echo "selfhost_cli_parity: @import c checks OK"
+
 # 8. Verify zero-libc native Linux ELF binary CLI (local on Linux, arm64 Lima VM on macOS).
 "$WORK/sx-boot" build-native --arch "$ARCH" compiler/driver/main.sx -o "$WORK/sx-boot-native"
 native_info="$(file -b "$WORK/sx-boot-native")"
