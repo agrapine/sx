@@ -1114,9 +1114,9 @@ pub const Ops = struct {
             c.LLVMPositionBuilderAtEnd(self.e.builder, miss_bb);
             const local_cls = switch (msg.dispatch) {
                 .static => |s| self.e.resolveRef(s.class),
-                .class_static => self.emitJniDeclaringClass(chain, ifs, env, ck.class_path),
-                .instance => |i| if (ck.class_path.len > 0)
-                    self.emitJniDeclaringClass(chain, ifs, env, ck.class_path)
+                .class_static => self.emitJniDeclaringClass(chain, ifs, env, ck.class_path.?),
+                .instance => |i| if (ck.class_path) |cp|
+                    self.emitJniDeclaringClass(chain, ifs, env, cp)
                 else
                     self.emitJniObjectClass(ifs, env, self.e.resolveRef(i.receiver)),
                 .nonvirtual, .constructor => unreachable,

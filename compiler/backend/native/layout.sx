@@ -129,7 +129,16 @@ layout :: scope {
         sz := sir.typeSize(m, ty);
         if sz == 0 { return; }
         match cv.tag {
-            case .int: writeIntAt(*img.data, baseOff, sz, @reinterpret(u64, cv.intVal));
+            case .int: {
+                tr : *sir.TypeRec = *m.types.items[ty as i64];
+                if tr.kind == .error_ty {
+                    writeU32At(*img.data, baseOff, (@reinterpret(u64, cv.intVal) & 0xFFFFFFFF) as u32);
+                } else if tr.kind == .enum_ty {
+                    writeIntAt(*img.data, baseOff, sir.typeSize(m, tr.elemTy), @reinterpret(u64, cv.intVal));
+                } else {
+                    writeIntAt(*img.data, baseOff, sz, @reinterpret(u64, cv.intVal));
+                }
+            }
             case .float: writeIntAt(*img.data, baseOff, sz, @reinterpret(u64, cv.intVal));
             case .boolean: writeIntAt(*img.data, baseOff, sz, cv.intVal as u64);
             case .string_val: {
@@ -164,12 +173,74 @@ layout :: scope {
             case .undef: {}
             case .zeroinit: {}
             case .aggregate: {
-                i : i64 = 0;
-                while i < cv.elems.len {
-                    foff := sir.fieldOffset(m, ty, i as u32);
-                    fty := sir.fieldType(m, ty, i as u32);
-                    emitConstInto(m, img, baseOff + foff, fty, *cv.elems.items[i]);
-                    i += 1;
+                tr : *sir.TypeRec = *m.types.items[ty as i64];
+                if tr.kind == .union_ty {
+                    i : i64 = 0;
+                    while i < cv.elems.len and i < sz {
+                        img.data.items[baseOff + i] = (@reinterpret(u64, cv.elems.items[i].intVal) & 0xFF) as u8;
+                        i += 1;
+                    }
+                } else if tr.kind == .enum_ty {
+                    if cv.elems.len >= 1 {
+                        emitConstInto(m, img, baseOff, tr.elemTy, *cv.elems.items[0]);
+                    }
+                    if cv.elems.len >= 2 {
+                        tagVal := cv.elems.items[0].intVal;
+                        payOff : i64 = if tr.auxOffset > 0 then tr.auxOffset as i64 else sir.typeSize(m, tr.elemTy);
+                        vi : i64 = 0;
+                        while vi < tr.variants.len {
+                            if tr.variants.items[vi].tagValue == tagVal {
+                                payTy := tr.variants.items[vi].payload;
+                                if payTy != sir.TYPE_VOID {
+                                    emitConstInto(m, img, baseOff + payOff, payTy, *cv.elems.items[1]);
+                                }
+                                break;
+                            }
+                            vi += 1;
+                        }
+                    }
+                } else if tr.kind == .error_ty {
+                    if cv.elems.len >= 1 {
+                        tagId := cv.elems.items[0].intVal;
+                        writeU32At(*img.data, baseOff, (@reinterpret(u64, tagId) & 0xFFFFFFFF) as u32);
+                        if cv.elems.len >= 2 and tagId >= 0 and tagId < m.errorTags.len {
+                            payTy := m.errorTags.items[tagId].payloadTy;
+                            if payTy != sir.TYPE_VOID {
+                                emitConstInto(m, img, baseOff + 4, payTy, *cv.elems.items[1]);
+                            }
+                        }
+                    }
+                } else if tr.kind == .optional {
+                    if tr.optShape == .flag {
+                        if cv.elems.len >= 1 {
+                            emitConstInto(m, img, baseOff, tr.elemTy, *cv.elems.items[0]);
+                        }
+                        if cv.elems.len >= 2 {
+                            writeIntAt(*img.data, baseOff + (tr.auxOffset as i64), 1, cv.elems.items[1].intVal as u64);
+                        }
+                    } else if tr.optShape == .slice {
+                        child : *sir.TypeRec = *m.types.items[tr.elemTy as i64];
+                        if cv.elems.len >= 1 {
+                            emitConstInto(m, img, baseOff, sir.TYPE_USIZE, *cv.elems.items[0]);
+                        }
+                        if cv.elems.len >= 2 {
+                            emitConstInto(m, img, baseOff + (child.auxOffset as i64), child.auxTy, *cv.elems.items[1]);
+                        }
+                    } else if tr.optShape == .pointer_word {
+                        emitConstInto(m, img, baseOff, tr.elemTy, cv);
+                    } else {
+                        if cv.elems.len >= 1 {
+                            emitConstInto(m, img, baseOff, tr.elemTy, *cv.elems.items[0]);
+                        }
+                    }
+                } else {
+                    i : i64 = 0;
+                    while i < cv.elems.len {
+                        foff := sir.fieldOffset(m, ty, i as u32);
+                        fty := sir.fieldType(m, ty, i as u32);
+                        emitConstInto(m, img, baseOff + foff, fty, *cv.elems.items[i]);
+                        i += 1;
+                    }
                 }
             }
             case .vtable: {
@@ -210,15 +281,15 @@ layout :: scope {
         // Reserve runtime state block at start of .data.
         pushZeroes(*img.data, RT_BSS_SIZE as i64);
 
-        // Allocate space for reachable globals.
+        // Allocate space for reachable defined globals.
         gi : i64 = 0;
         while gi < m.globals.len {
-            if !liveGlobals.items[gi] {
+            g : *sir.GlobalRec = *m.globals.items[gi];
+            if !liveGlobals.items[gi] or g.isExtern {
                 img.globalOffs.append(null);
                 gi += 1;
                 continue;
             }
-            g : *sir.GlobalRec = *m.globals.items[gi];
             al : u64 = m.types.items[g.ty as i64].align as u64;
             if gAlign := g.align {
                 if (gAlign as u64) > al { al = gAlign as u64; }
@@ -1261,6 +1332,9 @@ layout :: scope {
 
     unresolvedFuncMsg :: (m: *sir.Module, fid: u32) -> string {
         f : *sir.FuncRec = *m.funcs.items[fid as i64];
+        if intr := f.llvmIntrinsic {
+            return concat("unsupported llvm intrinsic: ", m.strings.items[intr as i64]);
+        }
         name := m.strings.items[f.name as i64];
         if f.isExtern {
             return concat("unsupported extern function: ", name);

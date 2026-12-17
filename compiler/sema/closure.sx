@@ -15,6 +15,9 @@
 @import "compiler/sema/control.sx";
 @import "compiler/sema/expr.sx";
 @import "compiler/sema/call.sx";
+@import "compiler/sema/cpu.sx";
+@import "compiler/sema/init_plan.sx";
+@import "compiler/sema/build_block.sx";
 
 sema_closure :: scope {
     ensureFnClosureWrapper :: (ctx: *sema_ctx.SemaCtx, fnFid: u32, closureTy: u32) -> u32 {
@@ -53,6 +56,7 @@ sema_closure :: scope {
         }
         wName := concat("__fn_cl_wrap_", keyBuf.items);
         wfid := ctx.irMod.declareFunc(wName, params.items, retTy, hasCtx, .default_cc, .internal);
+        sema_cpu.copyFuncCpuFeatures(ctx, fnFid, wfid);
         ctx.syncFuncInfo(wfid, wName, params.items, retTy, hasCtx, false, false);
         ctx.fnWrapCache.put(keyBuf.items, wfid);
 
@@ -401,10 +405,11 @@ sema_closure :: scope {
     private unwrapExpectedCallable :: (tt: *ir_types.TypeTable, expectedTy: ?u32) -> ?u32 {
         et := expectedTy ?? return null;
         ek := tt.kindOf(et);
-        if ek == .closure or ek == .function { return et; }
+        if ek == .function { return et; }
+        if ek == .closure and tt.initTargetOf(et) == null and tt.buildIfaceOf(et) == null { return et; }
         if ek == .optional {
             inner := tt.types.items[et as i64].elemTy;
-            if tt.kindOf(inner) == .closure { return inner; }
+            if tt.kindOf(inner) == .closure and tt.initTargetOf(inner) == null and tt.buildIfaceOf(inner) == null { return inner; }
         }
         return null;
     }
@@ -532,6 +537,7 @@ sema_closure :: scope {
         bodyExp := if tt.kindOf(rty) == .failable then tt.types.items[rty as i64].elemTy else rty;
         if bv := sema_expr.lowerExpr(ctx, bodyNid, bodyExp) {
             if !ctx.hasErr() and !ctx.builder.isDead() and !bv.diverged {
+                if sema_build_block.rejectReturn(ctx, modId, bodyNid, bv.ty) { return; }
                 retRefOpt : ?u32 = null;
                 if tt.kindOf(rty) == .failable and tt.kindOf(bv.ty) == .failable {
                     retRefOpt = sema_control.forwardFailableReturn(ctx, bv, rty, modId, bodyNid);
@@ -605,9 +611,26 @@ sema_closure :: scope {
         return inferLambdaTypeWithHint(ctx, idx, modId, scopeId, nid, subst, null);
     }
 
+    private lambdaEnvCacheKey :: (ownerFid: u32, modId: u32, nid: ast.NodeId) -> string {
+        buf := List(u8).withCapacity(28);
+        ir_types.appendU32(*buf, ownerFid);
+        buf.append(':');
+        ir_types.appendU32(*buf, modId);
+        buf.append(':');
+        ir_types.appendU32(*buf, nid);
+        return buf.items;
+    }
+
     inferLambdaTypeWithHint :: (ctx: *sema_ctx.SemaCtx, idx: u32, modId: u32, scopeId: u32, nid: ast.NodeId, subst: *sema_ctx.TypeSubst, hintOpt: ?*LambdaHint) -> ?u32 {
         tree := ctx.treeOf(modId);
         la := tree.lambdas.items[idx as i64];
+
+        if la.has_env and ctx.fnState.active {
+            cacheKey := lambdaEnvCacheKey(sema_init_plan.lambdaOwnerFid(ctx), modId, nid);
+            if existing := ctx.initPlans.lambdaEnvCache.get(cacheKey) {
+                return existing;
+            }
+        }
 
         envFields := List(sir.FieldRec).withCapacity(la.env.len as i64);
         defer envFields.deinit();
@@ -615,6 +638,7 @@ sema_closure :: scope {
         while ei < la.env.len {
             ef := tree.envFields.items[(la.env.start + ei) as i64];
             et := sema_call.inferTypeOfExpr(ctx, modId, scopeId, ef.value, subst) ?? return null;
+            if sema_build_block.rejectCapture(ctx, modId, ef.value, ef.name, et) { return null; }
             envFields.append(sir.FieldRec{ name = ctx.irMod.types.internString(ef.name), ty = et, offset = 0 });
             ei += 1;
         }
@@ -778,11 +802,15 @@ sema_closure :: scope {
             lambdaRetTy = rty,
         });
         ctx.typeToStruct.put(sema_ctx.SemaCtx.u32Key(envTy), sIdx);
+        if ctx.fnState.active {
+            cacheKey := lambdaEnvCacheKey(sema_init_plan.lambdaOwnerFid(ctx), modId, nid);
+            ctx.initPlans.lambdaEnvCache.put(cacheKey, envTy);
+        }
         return envTy;
     }
 
     closureSigMatches :: (tt: *ir_types.TypeTable, gotParams: []u32, gotRet: u32, wantClosureTy: u32) -> bool {
-        if tt.kindOf(wantClosureTy) != .closure { return false; }
+        if tt.kindOf(wantClosureTy) != .closure or tt.initTargetOf(wantClosureTy) != null or tt.buildIfaceOf(wantClosureTy) != null { return false; }
         wTr := tt.types.items[wantClosureTy as i64];
         if gotParams.len != wTr.params.len { return false; }
         i : i64 = 0;
@@ -847,6 +875,10 @@ sema_closure :: scope {
         tree := ctx.treeOf(modId);
         la := tree.lambdas.items[idx as i64];
 
+        if sema_init_plan.hasFormationParam(tree, la) {
+            return sema_init_plan.lowerFormationLambda(ctx, idx, modId, nid);
+        }
+
         retHint : ?LambdaHint = null;
         if expectedTy == null and hintOpt == null and ctx.fnState.active and ctx.fnState.retIsGeneric {
             retHint = sema_call.resolveCurrentFnRetCallableHint(ctx, modId, nid);
@@ -873,6 +905,11 @@ sema_closure :: scope {
                     ctx.fnState.provenPresent = savedEnvPres;
                     return ev;
                 }
+                if sema_build_block.rejectCapture(ctx, modId, ef.value, ef.name, ev.ty) {
+                    ctx.fnState.provenPresent.deinit();
+                    ctx.fnState.provenPresent = savedEnvPres;
+                    return null;
+                }
                 envFields.append(sir.FieldRec{ name = ctx.irMod.types.internString(ef.name), ty = ev.ty, offset = 0 });
                 envRefs.append(ev.ref);
             } else {
@@ -884,6 +921,24 @@ sema_closure :: scope {
         }
         ctx.fnState.provenPresent.deinit();
         ctx.fnState.provenPresent = savedEnvPres;
+
+        if la.has_env and ctx.fnState.active {
+            cacheKey := lambdaEnvCacheKey(sema_init_plan.lambdaOwnerFid(ctx), modId, nid);
+            if existingEnvTy := ctx.initPlans.lambdaEnvCache.get(cacheKey) {
+                tt := *ctx.irMod.types;
+                eFields := tt.types.items[existingEnvTy as i64].fields;
+                k : i64 = 0;
+                while k < envRefs.len and k < eFields.len {
+                    if !sema_types.sameType(tt, envFields.items[k].ty, eFields.items[k].ty) {
+                        c := sema_coerce.coerceVal(ctx, sema_ctx.ExprVal{ ref = envRefs.items[k], ty = envFields.items[k].ty }, eFields.items[k].ty, modId, nid) ?? return null;
+                        envRefs.items[k] = c.ref;
+                    }
+                    k += 1;
+                }
+                envVal := ctx.builder.structInit(existingEnvTy, envRefs.items);
+                return sema_ctx.ExprVal{ ref = envVal, ty = existingEnvTy };
+            }
+        }
 
         pTys := List(u32).withCapacity(la.params.len as i64);
         pNames := List(string).withCapacity(la.params.len as i64);
@@ -1138,9 +1193,709 @@ sema_closure :: scope {
             lambdaRetTy = rty,
         });
         ctx.typeToStruct.put(sema_ctx.SemaCtx.u32Key(envTy), sIdx);
+        if ctx.fnState.active {
+            cacheKey := lambdaEnvCacheKey(sema_init_plan.lambdaOwnerFid(ctx), modId, nid);
+            ctx.initPlans.lambdaEnvCache.put(cacheKey, envTy);
+        }
 
         envVal := ctx.builder.structInit(envTy, envRefs.items);
         return sema_ctx.ExprVal{ ref = envVal, ty = envTy };
+    }
+
+    RecipeCapture :: struct {
+        name: string = "";
+        ty: u32 = ir_types.TYPE_VOID;
+        ptrRef: ?u32 = null;
+        valRef: ?u32 = null;
+        isByRef: bool = false;
+        isConst: bool = false;
+        packConstraint: ?sema_ctx.PackConstraint = null;
+    }
+
+    private RecipePackCap :: struct {
+        name: string = "";
+        startField: u32 = 0;
+        count: u32 = 0;
+        packConstraint: ?sema_ctx.PackConstraint = null;
+    }
+
+    private hasName :: (names: *List(string), nm: string) -> bool {
+        i : i64 = 0;
+        while i < names.len {
+            if slice.equal(names.items[i], nm) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    private hasCapturedLocal :: (caps: *List(RecipeCapture), nm: string) -> bool {
+        i : i64 = 0;
+        while i < caps.len {
+            if slice.equal(caps.items[i].name, nm) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    private collectRecipeCaptures :: (
+        ctx: *sema_ctx.SemaCtx,
+        tree: *ast.Ast,
+        modId: u32,
+        nid: ast.NodeId,
+        boundNames: *List(string),
+        caps: *List(RecipeCapture),
+        packNames: *List(string),
+    ) {
+        if ctx.hasErr() { return; }
+        match tree.nodes.items[nid as i64].data {
+            case .identifier: |idIdx| {
+                nm := tree.identifiers.items[idIdx as i64].name;
+                if hasName(boundNames, nm) { return; }
+                if sb := ctx.fnState.subst.find(nm) {
+                    if sb.kind == .val_pack_b {
+                        if !hasName(packNames, nm) { packNames.append(nm); }
+                        return;
+                    }
+                }
+                if hasCapturedLocal(caps, nm) { return; }
+                if lv := ctx.lookupLocal(nm) {
+                    if lv.ptrRef != null or lv.valRef != null {
+                        if lty := lv.ty {
+                            if sema_build_block.rejectCapture(ctx, modId, nid, nm, lty) {
+                                return;
+                            }
+                            if sema_types.isVaListType(*ctx.irMod.types, lty) {
+                                ctx.setErrAt(modId, nid, "cannot capture a '@VaList' cursor");
+                                return;
+                            }
+                            caps.append(RecipeCapture{
+                                name = nm,
+                                ty = lty,
+                                ptrRef = lv.ptrRef,
+                                valRef = lv.valRef,
+                                isByRef = lv.isByRef,
+                                isConst = lv.isConst,
+                                packConstraint = lv.packConstraint,
+                            });
+                        }
+                    }
+                }
+            }
+            case .comptime_pack_ref: |pnm| {
+                if !hasName(boundNames, pnm) and !hasName(packNames, pnm) {
+                    if sb := ctx.fnState.subst.find(pnm) {
+                        if sb.kind == .val_pack_b { packNames.append(pnm); }
+                    }
+                }
+            }
+            case .binary_op: |idx| {
+                bo := tree.binaryOps.items[idx as i64];
+                collectRecipeCaptures(ctx, tree, modId, bo.lhs, boundNames, caps, packNames);
+                collectRecipeCaptures(ctx, tree, modId, bo.rhs, boundNames, caps, packNames);
+            }
+            case .chained_comparison: |idx| {
+                cc := tree.chainedComparisons.items[idx as i64];
+                i : u32 = 0;
+                while i < cc.operands.len {
+                    collectRecipeCaptures(ctx, tree, modId, tree.nodeIds.items[(cc.operands.start + i) as i64], boundNames, caps, packNames);
+                    i += 1;
+                }
+            }
+            case .unary_op: |idx| {
+                collectRecipeCaptures(ctx, tree, modId, tree.unaryOps.items[idx as i64].operand, boundNames, caps, packNames);
+            }
+            case .call: |idx| {
+                cl := tree.calls.items[idx as i64];
+                collectRecipeCaptures(ctx, tree, modId, cl.callee, boundNames, caps, packNames);
+                i : u32 = 0;
+                while i < cl.args.len {
+                    collectRecipeCaptures(ctx, tree, modId, tree.nodeIds.items[(cl.args.start + i) as i64], boundNames, caps, packNames);
+                    i += 1;
+                }
+            }
+            case .block: |idx| {
+                bk := tree.blocks.items[idx as i64];
+                saved := boundNames.len;
+                i : u32 = 0;
+                while i < bk.stmts.len {
+                    collectRecipeCaptures(ctx, tree, modId, tree.nodeIds.items[(bk.stmts.start + i) as i64], boundNames, caps, packNames);
+                    i += 1;
+                }
+                while boundNames.len > saved { _ = boundNames.pop(); }
+            }
+            case .if_expr: |idx| {
+                ie := tree.ifExprs.items[idx as i64];
+                collectRecipeCaptures(ctx, tree, modId, ie.condition, boundNames, caps, packNames);
+                saved := boundNames.len;
+                if bn := ie.binding_name { boundNames.append(bn); }
+                collectRecipeCaptures(ctx, tree, modId, ie.then_branch, boundNames, caps, packNames);
+                while boundNames.len > saved { _ = boundNames.pop(); }
+                if eb := ie.else_branch {
+                    savedElse := boundNames.len;
+                    collectRecipeCaptures(ctx, tree, modId, eb, boundNames, caps, packNames);
+                    while boundNames.len > savedElse { _ = boundNames.pop(); }
+                }
+            }
+            case .while_expr: |idx| {
+                we := tree.whileExprs.items[idx as i64];
+                collectRecipeCaptures(ctx, tree, modId, we.condition, boundNames, caps, packNames);
+                saved := boundNames.len;
+                if bn := we.binding_name { boundNames.append(bn); }
+                collectRecipeCaptures(ctx, tree, modId, we.body, boundNames, caps, packNames);
+                while boundNames.len > saved { _ = boundNames.pop(); }
+            }
+            case .for_expr: |idx| {
+                fe := tree.forExprs.items[idx as i64];
+                i : u32 = 0;
+                while i < fe.iterables.len {
+                    it := tree.forIterables.items[(fe.iterables.start + i) as i64];
+                    collectRecipeCaptures(ctx, tree, modId, it.expr, boundNames, caps, packNames);
+                    if re := it.range_end { collectRecipeCaptures(ctx, tree, modId, re, boundNames, caps, packNames); }
+                    i += 1;
+                }
+                saved := boundNames.len;
+                i = 0;
+                while i < fe.captures.len {
+                    boundNames.append(tree.forCaptures.items[(fe.captures.start + i) as i64].name);
+                    i += 1;
+                }
+                collectRecipeCaptures(ctx, tree, modId, fe.body, boundNames, caps, packNames);
+                while boundNames.len > saved { _ = boundNames.pop(); }
+            }
+            case .return_expr: |vo| {
+                if v := vo { collectRecipeCaptures(ctx, tree, modId, v, boundNames, caps, packNames); }
+            }
+            case .var_decl: |idx| {
+                vd := tree.varDecls.items[idx as i64];
+                if v := vd.value { collectRecipeCaptures(ctx, tree, modId, v, boundNames, caps, packNames); }
+                boundNames.append(vd.name);
+            }
+            case .const_decl: |idx| {
+                cd := tree.constDecls.items[idx as i64];
+                collectRecipeCaptures(ctx, tree, modId, cd.value, boundNames, caps, packNames);
+                boundNames.append(cd.name);
+            }
+            case .assignment: |idx| {
+                asg := tree.assignments.items[idx as i64];
+                collectRecipeCaptures(ctx, tree, modId, asg.target, boundNames, caps, packNames);
+                collectRecipeCaptures(ctx, tree, modId, asg.value, boundNames, caps, packNames);
+            }
+            case .multi_assign: |idx| {
+                ma := tree.multiAssigns.items[idx as i64];
+                i : u32 = 0;
+                while i < ma.targets.len {
+                    collectRecipeCaptures(ctx, tree, modId, tree.nodeIds.items[(ma.targets.start + i) as i64], boundNames, caps, packNames);
+                    i += 1;
+                }
+                i = 0;
+                while i < ma.values.len {
+                    collectRecipeCaptures(ctx, tree, modId, tree.nodeIds.items[(ma.values.start + i) as i64], boundNames, caps, packNames);
+                    i += 1;
+                }
+            }
+            case .destructure_decl: |idx| {
+                dd := tree.destructureDecls.items[idx as i64];
+                collectRecipeCaptures(ctx, tree, modId, dd.value, boundNames, caps, packNames);
+                i : u32 = 0;
+                while i < dd.names.len {
+                    boundNames.append(tree.strings.items[(dd.names.start + i) as i64]);
+                    i += 1;
+                }
+            }
+            case .field_access: |idx| {
+                collectRecipeCaptures(ctx, tree, modId, tree.fieldAccesses.items[idx as i64].object, boundNames, caps, packNames);
+            }
+            case .index_expr: |idx| {
+                ie := tree.indexExprs.items[idx as i64];
+                collectRecipeCaptures(ctx, tree, modId, ie.object, boundNames, caps, packNames);
+                collectRecipeCaptures(ctx, tree, modId, ie.index, boundNames, caps, packNames);
+            }
+            case .slice_expr: |idx| {
+                se := tree.sliceExprs.items[idx as i64];
+                collectRecipeCaptures(ctx, tree, modId, se.object, boundNames, caps, packNames);
+                if s := se.start { collectRecipeCaptures(ctx, tree, modId, s, boundNames, caps, packNames); }
+                if e := se.end_expr { collectRecipeCaptures(ctx, tree, modId, e, boundNames, caps, packNames); }
+            }
+            case .struct_literal: |idx| {
+                sl := tree.structLiterals.items[idx as i64];
+                i : u32 = 0;
+                while i < sl.field_inits.len {
+                    collectRecipeCaptures(ctx, tree, modId, tree.fieldInits.items[(sl.field_inits.start + i) as i64].value, boundNames, caps, packNames);
+                    i += 1;
+                }
+                if ib := sl.init_block {
+                    saved := boundNames.len;
+                    boundNames.append(sl.init_block_self ?? "self");
+                    collectRecipeCaptures(ctx, tree, modId, ib, boundNames, caps, packNames);
+                    while boundNames.len > saved { _ = boundNames.pop(); }
+                }
+            }
+            case .array_literal: |idx| {
+                al := tree.arrayLiterals.items[idx as i64];
+                i : u32 = 0;
+                while i < al.elements.len {
+                    collectRecipeCaptures(ctx, tree, modId, tree.nodeIds.items[(al.elements.start + i) as i64], boundNames, caps, packNames);
+                    i += 1;
+                }
+            }
+            case .tuple_literal: |idx| {
+                tl := tree.tupleLiterals.items[idx as i64];
+                i : u32 = 0;
+                while i < tl.elements.len {
+                    collectRecipeCaptures(ctx, tree, modId, tree.tupleElements.items[(tl.elements.start + i) as i64].value, boundNames, caps, packNames);
+                    i += 1;
+                }
+            }
+            case .lambda: |idx| {
+                // Nested written lambda is sealed; only its `_{ ... }` field values evaluate here.
+                inner := tree.lambdas.items[idx as i64];
+                i : u32 = 0;
+                while i < inner.env.len {
+                    collectRecipeCaptures(ctx, tree, modId, tree.envFields.items[(inner.env.start + i) as i64].value, boundNames, caps, packNames);
+                    i += 1;
+                }
+            }
+            case .match_expr: |idx| {
+                me := tree.matchExprs.items[idx as i64];
+                collectRecipeCaptures(ctx, tree, modId, me.subject, boundNames, caps, packNames);
+                i : u32 = 0;
+                while i < me.arms.len {
+                    arm := tree.matchArms.items[(me.arms.start + i) as i64];
+                    saved := boundNames.len;
+                    if c := arm.capture { boundNames.append(c); }
+                    collectRecipeCaptures(ctx, tree, modId, arm.body, boundNames, caps, packNames);
+                    while boundNames.len > saved { _ = boundNames.pop(); }
+                    i += 1;
+                }
+            }
+            case .null_coalesce: |idx| {
+                nc := tree.nullCoalesces.items[idx as i64];
+                collectRecipeCaptures(ctx, tree, modId, nc.lhs, boundNames, caps, packNames);
+                collectRecipeCaptures(ctx, tree, modId, nc.rhs, boundNames, caps, packNames);
+            }
+            case .deref_expr: |inner| collectRecipeCaptures(ctx, tree, modId, inner, boundNames, caps, packNames);
+            case .force_unwrap: |inner| collectRecipeCaptures(ctx, tree, modId, inner, boundNames, caps, packNames);
+            case .cast_expr: |idx| collectRecipeCaptures(ctx, tree, modId, tree.castExprs.items[idx as i64].operand, boundNames, caps, packNames);
+            case .named_arg: |idx| collectRecipeCaptures(ctx, tree, modId, tree.namedArgs.items[idx as i64].value, boundNames, caps, packNames);
+            case .spread_expr: |inner| collectRecipeCaptures(ctx, tree, modId, inner, boundNames, caps, packNames);
+            case .try_expr: |inner| collectRecipeCaptures(ctx, tree, modId, inner, boundNames, caps, packNames);
+            case .raise_expr: |inner| collectRecipeCaptures(ctx, tree, modId, inner, boundNames, caps, packNames);
+            case .defer_stmt: |inner| collectRecipeCaptures(ctx, tree, modId, inner, boundNames, caps, packNames);
+            case .comptime_expr: |inner| collectRecipeCaptures(ctx, tree, modId, inner, boundNames, caps, packNames);
+            case .insert_expr: |inner| collectRecipeCaptures(ctx, tree, modId, inner, boundNames, caps, packNames);
+            case .catch_expr: |idx| {
+                ce := tree.catchExprs.items[idx as i64];
+                collectRecipeCaptures(ctx, tree, modId, ce.operand, boundNames, caps, packNames);
+                saved := boundNames.len;
+                if b := ce.binding { boundNames.append(b); }
+                collectRecipeCaptures(ctx, tree, modId, ce.body, boundNames, caps, packNames);
+                while boundNames.len > saved { _ = boundNames.pop(); }
+            }
+            case .push_stmt: |idx| {
+                ps := tree.pushStmts.items[idx as i64];
+                collectRecipeCaptures(ctx, tree, modId, ps.context_expr, boundNames, caps, packNames);
+                collectRecipeCaptures(ctx, tree, modId, ps.body, boundNames, caps, packNames);
+            }
+            case .ffi_intrinsic_call: |idx| {
+                fc := tree.ffiCalls.items[idx as i64];
+                i : u32 = 0;
+                while i < fc.args.len {
+                    collectRecipeCaptures(ctx, tree, modId, tree.nodeIds.items[(fc.args.start + i) as i64], boundNames, caps, packNames);
+                    i += 1;
+                }
+            }
+            case .juxtaposition: |idx| {
+                jx := tree.juxtapositions.items[idx as i64];
+                collectRecipeCaptures(ctx, tree, modId, jx.expr, boundNames, caps, packNames);
+                i : u32 = 0;
+                while i < jx.env.len {
+                    collectRecipeCaptures(ctx, tree, modId, tree.envFields.items[(jx.env.start + i) as i64].value, boundNames, caps, packNames);
+                    i += 1;
+                }
+                if !jx.has_header {
+                    saved := boundNames.len;
+                    collectRecipeCaptures(ctx, tree, modId, jx.block, boundNames, caps, packNames);
+                    while boundNames.len > saved { _ = boundNames.pop(); }
+                }
+                if ib := jx.init_block {
+                    saved := boundNames.len;
+                    boundNames.append(jx.init_block_self ?? "self");
+                    collectRecipeCaptures(ctx, tree, modId, ib, boundNames, caps, packNames);
+                    while boundNames.len > saved { _ = boundNames.pop(); }
+                }
+            }
+            case .self_block: |idx| {
+                sb := tree.selfBlocks.items[idx as i64];
+                collectRecipeCaptures(ctx, tree, modId, sb.operand, boundNames, caps, packNames);
+                saved := boundNames.len;
+                boundNames.append(sb.binder);
+                collectRecipeCaptures(ctx, tree, modId, sb.block, boundNames, caps, packNames);
+                while boundNames.len > saved { _ = boundNames.pop(); }
+            }
+            case .asm_expr: |idx| {
+                ae := tree.asmExprs.items[idx as i64];
+                i : u32 = 0;
+                while i < ae.operands.len {
+                    collectRecipeCaptures(ctx, tree, modId, tree.asmOperands.items[(ae.operands.start + i) as i64].payload, boundNames, caps, packNames);
+                    i += 1;
+                }
+            }
+            else: {}
+        }
+    }
+
+    collectBlockCaptures :: (
+        ctx: *sema_ctx.SemaCtx,
+        tree: *ast.Ast,
+        modId: u32,
+        bodyNid: ast.NodeId,
+        caps: *List(RecipeCapture),
+        packNames: *List(string),
+    ) {
+        boundNames := List(string).withCapacity(4);
+        defer boundNames.deinit();
+        collectRecipeCaptures(ctx, tree, modId, bodyNid, *boundNames, caps, packNames);
+    }
+
+    // Lower a nonescaping `@Init(T)` recipe closure with stack-allocated capture environment.
+    lowerInitRecipeLambda :: (ctx: *sema_ctx.SemaCtx, lamIdx: u32, implTy: u32, modId: u32, lamNid: ast.NodeId) -> ?sema_ctx.ExprVal {
+        tree := ctx.treeOf(modId);
+        la := tree.lambdas.items[lamIdx as i64];
+        tt := *ctx.irMod.types;
+        targetTy := tt.initTargetOf(implTy) ?? {
+            ctx.setErrAt(modId, lamNid, "expected @Init target type");
+            return null;
+        };
+        destPtrTy := tt.pointerTo(targetTy);
+
+        boundNames := List(string).withCapacity(4);
+        caps := List(RecipeCapture).withCapacity(4);
+        packNames := List(string).withCapacity(2);
+        defer boundNames.deinit();
+        defer caps.deinit();
+        defer packNames.deinit();
+
+        pi : u32 = 0;
+        while pi < la.params.len {
+            boundNames.append(tree.params.items[(la.params.start + pi) as i64].name);
+            pi += 1;
+        }
+        collectRecipeCaptures(ctx, tree, modId, la.body, *boundNames, *caps, *packNames);
+        if ctx.hasErr() { return null; }
+
+        envFields := List(sir.FieldRec).withCapacity(caps.len);
+        envVals := List(u32).withCapacity(caps.len);
+        packCaps := List(RecipePackCap).withCapacity(packNames.len);
+        defer envFields.deinit();
+        defer envVals.deinit();
+        defer packCaps.deinit();
+
+        ci : i64 = 0;
+        while ci < caps.len {
+            cap := caps.items[ci];
+            vRef : u32 = 0;
+            if p := cap.ptrRef {
+                vRef = ctx.builder.load(cap.ty, p);
+            } else if vr := cap.valRef {
+                vRef = vr;
+            }
+            envFields.append(sir.FieldRec{ name = tt.internString(cap.name), ty = cap.ty, offset = 0 });
+            envVals.append(vRef);
+            ci += 1;
+        }
+        pki : i64 = 0;
+        while pki < packNames.len {
+            pnm := packNames.items[pki];
+            if sb := ctx.fnState.subst.find(pnm) {
+                if sb.kind == .val_pack_b {
+                    startF := envFields.len as u32;
+                    ei : i64 = 0;
+                    while ei < sb.valPack.len {
+                        pe := sb.valPack.items[ei];
+                        fnm := concat("__pack_cap_", concat(pnm, concat("_", sema_ctx.SemaCtx.u32Key(ei as u32))));
+                        envFields.append(sir.FieldRec{ name = tt.internString(fnm), ty = pe.ty, offset = 0 });
+                        envVals.append(pe.ref);
+                        ei += 1;
+                    }
+                    packCaps.append(RecipePackCap{ name = pnm, startField = startF, count = sb.valPack.len as u32, packConstraint = sb.packConstraint });
+                }
+            }
+            pki += 1;
+        }
+
+        seq := ctx.nextLambdaSeq;
+        ctx.nextLambdaSeq += 1;
+        hasEnv := envFields.len > 0;
+        envTy : u32 = ir_types.TYPE_VOID;
+        if hasEnv {
+            envName := concat("__init_env_", sema_ctx.SemaCtx.u32Key(seq));
+            envTy = tt.createNominalStruct(envName, false);
+            tt.setStructFields(envTy, envFields.items);
+        }
+
+        hasCtx := ctx.irMod.hasImplicitCtx;
+        pVoid := tt.pointerTo(ir_types.TYPE_VOID);
+        irParams := List(sir.ParamRec).withCapacity(3);
+        if hasCtx {
+            ctxTy := sema_types.ensureContextType(ctx) ?? return null;
+            irParams.append(sir.ParamRec{ name = tt.internString("__ctx"), ty = tt.pointerTo(ctxTy) });
+        }
+        irParams.append(sir.ParamRec{ name = tt.internString("__env"), ty = pVoid });
+        irParams.append(sir.ParamRec{ name = tt.internString(sema_init_plan.DEST_PARAM), ty = destPtrTy });
+
+        fnName := concat("__init_recipe_", sema_ctx.SemaCtx.u32Key(seq));
+        ownerFid := sema_init_plan.lambdaOwnerFid(ctx);
+        fid := ctx.irMod.declareFunc(fnName, irParams.items, ir_types.TYPE_VOID, hasCtx, .default_cc, .internal);
+        ctx.syncFuncInfo(fid, fnName, irParams.items, ir_types.TYPE_VOID, hasCtx, false, false);
+        ctx.funcs.items[fid as i64].modId = modId;
+        ctx.funcs.items[fid as i64].nodeId = lamNid;
+        ctx.initPlans.recipeOwners.put(sema_ctx.SemaCtx.u32Key(fid), ownerFid);
+        irParams.deinit();
+
+        inherited := List(sema_ctx.LocalVar){};
+        defer inherited.deinit();
+        li : i64 = 0;
+        while li < ctx.fnState.locals.len {
+            lv := ctx.fnState.locals.items[li];
+            if lv.ptrRef == null and lv.valRef == null {
+                inherited.append(lv);
+            }
+            li += 1;
+        }
+
+        savedFn := ctx.fnState;
+        savedCur := ctx.builder.saveCursor();
+        thunkSubst := savedFn.subst.clone();
+        ctx.fnState = sema_ctx.FnState{
+            active = true,
+            fid = fid,
+            modId = modId,
+            scopeId = savedFn.scopeId,
+            retTy = ir_types.TYPE_VOID,
+            hasImplicitCtx = hasCtx,
+            ctxPtrRef = if hasCtx then 0 as u32 else null,
+            subst = thunkSubst,
+            declPath = savedFn.declPath,
+            declNodeId = savedFn.declNodeId,
+            defaultIfaceNode = savedFn.defaultIfaceNode,
+            defaultIfaceModId = savedFn.defaultIfaceModId,
+            defaultIfaceFnNode = savedFn.defaultIfaceFnNode,
+        };
+        _ = ctx.builder.enterFunction(fid);
+        noTys : [0]u32 = .[];
+        entryBlk := ctx.builder.appendBlock("entry", noTys[0..0]);
+        ctx.builder.switchToBlock(entryBlk);
+        ctx.pushScope();
+
+        li = 0;
+        while li < inherited.len {
+            ctx.addLocal(inherited.items[li]);
+            li += 1;
+        }
+
+        if hasEnv {
+            pEnv := tt.pointerTo(envTy);
+            envParamRef : u32 = if hasCtx then 1 else 0;
+            typedEnv := ctx.builder.conv(.bitcast, envParamRef, pVoid, pEnv);
+            ctx.fnState.envPtrRef = typedEnv;
+            ctx.fnState.envStructTy = envTy;
+            ci = 0;
+            while ci < caps.len {
+                cap := caps.items[ci];
+                pField := tt.pointerTo(cap.ty);
+                fieldPtr := ctx.builder.structGep(pField, typedEnv, ci as u32, envTy);
+                ctx.addLocal(sema_ctx.LocalVar{
+                    name = cap.name,
+                    ty = cap.ty,
+                    ptrRef = fieldPtr,
+                    isByRef = cap.isByRef,
+                    isConst = cap.isConst,
+                    packConstraint = cap.packConstraint,
+                });
+                ci += 1;
+            }
+            pki = 0;
+            while pki < packCaps.len {
+                pc := packCaps.items[pki];
+                rebound := List(sema_ctx.PackElemVal).withCapacity(pc.count as i64);
+                ei : u32 = 0;
+                while ei < pc.count {
+                    fi := pc.startField + ei;
+                    fty := envFields.items[fi as i64].ty;
+                    fPtr := ctx.builder.structGep(tt.pointerTo(fty), typedEnv, fi, envTy);
+                    fVal := ctx.builder.load(fty, fPtr);
+                    rebound.append(sema_ctx.PackElemVal{ ref = fVal, ty = fty });
+                    ei += 1;
+                }
+                ctx.fnState.subst.bindValPack(pc.name, rebound, pc.packConstraint);
+                pki += 1;
+            }
+        }
+
+        destParamRef : u32 = ((if hasCtx then 1 else 0) + 1) as u32;
+        destSlot := ctx.builder.alloca(destPtrTy);
+        ctx.builder.store(destSlot, destParamRef, destPtrTy);
+        ctx.addLocal(sema_ctx.LocalVar{ name = sema_init_plan.DEST_PARAM, ty = destPtrTy, ptrRef = destSlot });
+
+        lowerLambdaBody(ctx, modId, la.body, ir_types.TYPE_VOID);
+        ctx.popScope();
+        ctx.fnState = savedFn;
+        ctx.builder.restoreCursor(savedCur);
+        if ctx.hasErr() { return null; }
+
+        if !hasEnv {
+            cl := ctx.builder.closureCreate(implTy, fid, null);
+            return sema_ctx.ExprVal{ ref = cl, ty = implTy };
+        }
+        envLocal := ctx.builder.alloca(envTy);
+        ei : i64 = 0;
+        while ei < envFields.len {
+            fty := envFields.items[ei].ty;
+            gep := ctx.builder.structGep(tt.pointerTo(fty), envLocal, ei as u32, envTy);
+            ctx.builder.store(gep, envVals.items[ei], fty);
+            ei += 1;
+        }
+        envVoid := ctx.builder.conv(.bitcast, envLocal, tt.pointerTo(envTy), pVoid);
+        cl := ctx.builder.closureCreate(implTy, fid, envVoid);
+        return sema_ctx.ExprVal{ ref = cl, ty = implTy };
+    }
+
+    FormationBodyResult :: struct {
+        fid: u32 = 0;
+        retTy: u32 = ir_types.TYPE_VOID;
+    }
+
+    lowerFormationLambdaInstance :: (
+        ctx: *sema_ctx.SemaCtx,
+        lamIdx: u32,
+        modId: u32,
+        scopeId: u32,
+        nid: ast.NodeId,
+        envTy: u32,
+        instSubst: *sema_ctx.TypeSubst,
+        paramTys: []u32,
+        declPath: ?string,
+        declNodeId: ?ast.NodeId,
+        defaultIfaceNode: ?ast.NodeId,
+        defaultIfaceModId: u32,
+        defaultIfaceFnNode: ast.NodeId,
+        inheritedLocals: *List(sema_ctx.LocalVar),
+    ) -> ?FormationBodyResult {
+        tree := ctx.treeOf(modId);
+        la := tree.lambdas.items[lamIdx as i64];
+        tt := *ctx.irMod.types;
+        envFields := tt.types.items[envTy as i64].fields;
+
+        pNames := List(string).withCapacity(la.params.len as i64);
+        defer pNames.deinit();
+        pi : u32 = 0;
+        while pi < la.params.len {
+            pNames.append(tree.params.items[(la.params.start + pi) as i64].name);
+            pi += 1;
+        }
+
+        rty : u32 = ir_types.TYPE_VOID;
+        if rt := la.return_type {
+            rty = sema_types.resolveReturnConcreteType(ctx, modId, scopeId, rt, instSubst) ?? {
+                if !ctx.hasErr() { ctx.setErrAt(modId, rt, "unresolved lambda return type"); }
+                return null;
+            };
+        } else {
+            allNames := List(string).withCapacity(pNames.len + envFields.len);
+            allTys := List(?u32).withCapacity(paramTys.len + envFields.len);
+            defer allNames.deinit();
+            defer allTys.deinit();
+            k : i64 = 0;
+            while k < pNames.len and k < paramTys.len {
+                allNames.append(pNames.items[k]);
+                allTys.append(paramTys[k]);
+                k += 1;
+            }
+            k = 0;
+            while k < envFields.len {
+                allNames.append(tt.getString(envFields.items[k].name));
+                allTys.append(envFields.items[k].ty);
+                k += 1;
+            }
+            vis := List(string){};
+            defer vis.deinit();
+            if inferred := sema_decl.scanReturnTypes(ctx, modId, scopeId, la.body, instSubst, *allNames, *allTys, *vis) {
+                rty = inferred;
+            } else if !isBlockNode(tree, la.body) {
+                if inferred2 := inferTailExprWithParams(ctx, modId, scopeId, la.body, instSubst, *allNames, *allTys, *vis) {
+                    rty = inferred2;
+                }
+            }
+            if ctx.hasErr() { return null; }
+        }
+
+        hasCtx := ctx.irMod.hasImplicitCtx;
+        pVoid := tt.pointerTo(ir_types.TYPE_VOID);
+        irParams := List(sir.ParamRec).withCapacity(paramTys.len + 2);
+        if hasCtx {
+            ctxTy := sema_types.ensureContextType(ctx) ?? return null;
+            irParams.append(sir.ParamRec{ name = tt.internString("__ctx"), ty = tt.pointerTo(ctxTy) });
+        }
+        irParams.append(sir.ParamRec{ name = tt.internString("__env"), ty = pVoid });
+        i : i64 = 0;
+        while i < paramTys.len {
+            irParams.append(sir.ParamRec{ name = tt.internString(pNames.items[i]), ty = paramTys[i] });
+            i += 1;
+        }
+        seq := ctx.nextLambdaSeq;
+        ctx.nextLambdaSeq += 1;
+        fnName := concat("__form_lambda_", sema_ctx.SemaCtx.u32Key(seq));
+        fid := ctx.irMod.declareFunc(fnName, irParams.items, rty, hasCtx, .default_cc, .internal);
+        ctx.syncFuncInfo(fid, fnName, irParams.items, rty, hasCtx, false, false);
+        ctx.funcs.items[fid as i64].modId = modId;
+        ctx.funcs.items[fid as i64].nodeId = nid;
+        irParams.deinit();
+
+        savedFn := ctx.fnState;
+        savedCur := ctx.builder.saveCursor();
+        ctx.fnState = sema_ctx.FnState{
+            active = true,
+            fid = fid,
+            modId = modId,
+            scopeId = scopeId,
+            retTy = rty,
+            hasImplicitCtx = hasCtx,
+            ctxPtrRef = if hasCtx then 0 as u32 else null,
+            subst = instSubst.clone(),
+            declPath = declPath,
+            declNodeId = declNodeId,
+            defaultIfaceNode = defaultIfaceNode,
+            defaultIfaceModId = defaultIfaceModId,
+            defaultIfaceFnNode = defaultIfaceFnNode,
+        };
+        _ = ctx.builder.enterFunction(fid);
+        noTys : [0]u32 = .[];
+        entryBlk := ctx.builder.appendBlock("entry", noTys[0..0]);
+        ctx.builder.switchToBlock(entryBlk);
+        ctx.pushScope();
+
+        li : i64 = 0;
+        while li < inheritedLocals.len {
+            ctx.addLocal(inheritedLocals.items[li]);
+            li += 1;
+        }
+        if envFields.len > 0 {
+            bindLambdaEnvLocals(ctx, hasCtx, envTy, envFields.items);
+        }
+        userStart : u32 = ((if hasCtx then 1 else 0) + 1) as u32;
+        i = 0;
+        while i < paramTys.len {
+            slot := ctx.builder.alloca(paramTys[i]);
+            ctx.builder.store(slot, userStart + (i as u32), paramTys[i]);
+            ctx.addLocal(sema_ctx.LocalVar{ name = pNames.items[i], ty = paramTys[i], ptrRef = slot });
+            i += 1;
+        }
+        lowerLambdaBody(ctx, modId, la.body, rty);
+        ctx.popScope();
+        ctx.fnState = savedFn;
+        ctx.builder.restoreCursor(savedCur);
+        if ctx.hasErr() { return null; }
+        return FormationBodyResult{ fid = fid, retTy = rty };
     }
 
     private resolveAllocatorIfaceTy :: (ctx: *sema_ctx.SemaCtx) -> ?u32 {
@@ -1274,7 +2029,7 @@ sema_closure :: scope {
         }
 
         fk := tt.kindOf(fv.ty);
-        if fk == .closure {
+        if fk == .closure and tt.initTargetOf(fv.ty) == null and tt.buildIfaceOf(fv.ty) == null {
             return fv;
         }
 
@@ -1284,6 +2039,7 @@ sema_closure :: scope {
             if fid := findFuncRefOf(ctx, fv.ref) {
                 wfid := ensureFnClosureWrapper(ctx, fid, clTy);
                 cl := ctx.builder.closureCreate(clTy, wfid, null);
+                sema_cpu.recordCalleeSite(ctx, wfid, modId, nid);
                 return sema_ctx.ExprVal{ ref = cl, ty = clTy };
             }
             wfid := ensurePersistFnPtrTrampoline(ctx, fv.ty);
@@ -1354,6 +2110,10 @@ sema_closure :: scope {
     lowerIndirectCallable :: (ctx: *sema_ctx.SemaCtx, callee: sema_ctx.ExprVal, argsRange: ast.SliceRange, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
         tt := *ctx.irMod.types;
         ck := tt.kindOf(callee.ty);
+        baseTy := if ck == .pointer then tt.types.items[callee.ty as i64].elemTy else callee.ty;
+        if flIdx := ctx.initPlans.formationLambdaByEnv.get(sema_ctx.SemaCtx.u32Key(baseTy)) {
+            return sema_init_plan.callFormationLambda(ctx, flIdx, callee, argsRange, modId, nid);
+        }
         if ck == .struct_ty {
             if si := ctx.structInfoFor(callee.ty) {
                 if si.isGenericFnVal {
@@ -1547,7 +2307,7 @@ sema_closure :: scope {
             return sema_call.invokeAstFn(ctx, cn.modId, cn.scopeId, cn.callFnNodeId, *cn.subst, argsRange, callee, modId, nid);
         }
 
-        if ck == .closure {
+        if ck == .closure and tt.initTargetOf(callee.ty) == null and tt.buildIfaceOf(callee.ty) == null {
             tr := tt.types.items[callee.ty as i64];
             retTy := tr.elemTy;
             callArgs := List(u32).withCapacity(argsRange.len as i64 + 1);

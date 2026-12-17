@@ -1,0 +1,1310 @@
+// Semantic lowering for @cpu.enable, @cpu.require, @cpu.has, @intrinsic,
+// static branch folding, and intra-procedural CPU feature proof checking.
+
+@import "modules/std.sx";
+@import "modules/std/slice.sx";
+@import "modules/std/strconv.sx";
+@import "compiler/cpu_features.sx";
+@import "compiler/frontend/token.sx";
+@import "compiler/frontend/ast.sx";
+@import "compiler/imports.sx";
+@import "compiler/ir/sir.sx";
+@import "compiler/ir/types.sx";
+@import "compiler/ir/module.sx";
+@import "compiler/sema/symbols.sx";
+@import "compiler/sema/ctx.sx";
+@import "compiler/sema/types.sx";
+@import "compiler/sema/comptime.sx";
+@import "compiler/sema/coerce.sx";
+@import "compiler/sema/expr.sx";
+
+sema_cpu :: scope {
+    private cpuSetWordCount :: () -> i64 {
+        return (cpu_features.FEATURES.len + 63) / 64;
+    }
+
+    CpuSet :: struct {
+        words: List(u64) = .{};
+
+        empty :: () -> CpuSet {
+            n := cpuSetWordCount();
+            out := CpuSet{ words = List(u64).withCapacity(n) };
+            i : i64 = 0;
+            while i < n {
+                out.words.append(0);
+                i += 1;
+            }
+            return out;
+        }
+
+        clone :: (self: *CpuSet) -> CpuSet {
+            n := self.words.len;
+            out := CpuSet{ words = List(u64).withCapacity(n) };
+            i : i64 = 0;
+            while i < n {
+                out.words.append(self.words.items[i]);
+                i += 1;
+            }
+            return out;
+        }
+
+        deinit :: (self: *CpuSet) {
+            self.words.deinit();
+        }
+
+        isSet :: (self: *CpuSet, idx: u32) -> bool {
+            i := idx as i64;
+            w := i >> 6;
+            b := (i & 63) as u64;
+            return (self.words.items[w] & ((1 as u64) << b)) != 0;
+        }
+
+        set :: (self: *CpuSet, idx: u32) {
+            i := idx as i64;
+            w := i >> 6;
+            b := (i & 63) as u64;
+            self.words.items[w] = self.words.items[w] | ((1 as u64) << b);
+        }
+
+        isEmpty :: (self: *CpuSet) -> bool {
+            i : i64 = 0;
+            while i < self.words.len {
+                if self.words.items[i] != 0 { return false; }
+                i += 1;
+            }
+            return true;
+        }
+
+        eql :: (self: *CpuSet, other: *CpuSet) -> bool {
+            i : i64 = 0;
+            while i < self.words.len {
+                if self.words.items[i] != other.words.items[i] { return false; }
+                i += 1;
+            }
+            return true;
+        }
+
+        setUnion :: (self: *CpuSet, other: *CpuSet) {
+            i : i64 = 0;
+            while i < self.words.len {
+                self.words.items[i] = self.words.items[i] | other.words.items[i];
+                i += 1;
+            }
+        }
+
+        setIntersection :: (self: *CpuSet, other: *CpuSet) {
+            i : i64 = 0;
+            while i < self.words.len {
+                self.words.items[i] = self.words.items[i] & other.words.items[i];
+                i += 1;
+            }
+        }
+
+        closeImplications :: (self: *CpuSet) {
+            changed := true;
+            while changed {
+                changed = false;
+                i : i64 = 0;
+                while i < cpu_features.IMPLICATIONS.len {
+                    imp := cpu_features.IMPLICATIONS[i];
+                    if self.isSet(imp.feature as u32) and !self.isSet(imp.implied as u32) {
+                        self.set(imp.implied as u32);
+                        changed = true;
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    CpuEdges :: struct {
+        thenSet: CpuSet;
+        elseSet: CpuSet;
+    }
+
+    CondBrEdgeEntry :: struct {
+        fid: u32 = 0;
+        block: u32 = 0;
+        edges: CpuEdges;
+    }
+
+    InstSiteEntry :: struct {
+        fid: u32 = 0;
+        block: u32 = 0;
+        index: u32 = 0;
+        modId: u32 = 0;
+        nid: ast.NodeId = 0;
+    }
+
+    CpuState :: struct {
+        condBrEdges: List(CondBrEdgeEntry) = .{};
+        instSites: List(InstSiteEntry) = .{};
+    }
+
+    targetArch :: (t: imports.TargetInfo) -> ?cpu_features.Arch {
+        match t.arch {
+            case .x86_64: return .x86;
+            case .aarch64: return .aarch64;
+            case .wasm32: return .wasm;
+            case .wasm64: return .wasm;
+        }
+    }
+
+    baselineProfile :: (t: imports.TargetInfo) -> cpu_features.Baseline {
+        match t.arch {
+            case .x86_64: return .x86_64;
+            case .aarch64: return if t.os == .macos then .aarch64_macos else .aarch64;
+            case .wasm32: return .wasm;
+            case .wasm64: return .wasm;
+        }
+    }
+
+    baselineHasIndex :: (t: imports.TargetInfo, idx: u32) -> bool {
+        arch := targetArch(t) ?? return false;
+        if cpu_features.FEATURES[idx as i64].arch != arch { return false; }
+        return cpu_features.baselineHasIndex(baselineProfile(t), idx);
+    }
+
+    baselineVectorBytes :: (t: imports.TargetInfo) -> ?u64 {
+        if t.arch != .x86_64 { return null; }
+        if idx := cpu_features.lookupLlvmIndex(.x86, "avx512f") {
+            if baselineHasIndex(t, idx) { return 64; }
+        }
+        if idx := cpu_features.lookupLlvmIndex(.x86, "avx") {
+            if baselineHasIndex(t, idx) { return 32; }
+        }
+        return 16;
+    }
+
+    baselineCpuSet :: (t: imports.TargetInfo) -> CpuSet {
+        out := CpuSet.empty();
+        i : i64 = 0;
+        while i < cpu_features.FEATURES.len {
+            if baselineHasIndex(t, i as u32) {
+                out.set(i as u32);
+            }
+            i += 1;
+        }
+        out.closeImplications();
+        return out;
+    }
+
+    cpuSetOfRange :: (tree: *ast.Ast, r: ast.SliceRange) -> CpuSet {
+        out := CpuSet.empty();
+        i : u32 = 0;
+        while i < r.len {
+            out.set(tree.u32s.items[(r.start + i) as i64]);
+            i += 1;
+        }
+        return out;
+    }
+
+    cpuSetOfU16s :: (feats: []u16) -> CpuSet {
+        out := CpuSet.empty();
+        i : i64 = 0;
+        while i < feats.len {
+            out.set(feats[i] as u32);
+            i += 1;
+        }
+        return out;
+    }
+
+    archName :: (arch: cpu_features.Arch) -> string {
+        match arch {
+            case .x86: return "x86";
+            case .aarch64: return "aarch64";
+            case .wasm: return "wasm";
+        }
+    }
+
+    formatMissingList :: (missing: *CpuSet) -> string {
+        buf := List(u8).withCapacity(48);
+        first := true;
+        i : i64 = 0;
+        while i < cpu_features.FEATURES.len {
+            if missing.isSet(i as u32) {
+                if !first { ir_types.appendStr(*buf, ", "); }
+                first = false;
+                f := cpu_features.FEATURES[i];
+                buf.append('.');
+                ir_types.appendStr(*buf, archName(f.arch));
+                buf.append('.');
+                ir_types.appendStr(*buf, f.sxName);
+            }
+            i += 1;
+        }
+        return buf.items;
+    }
+
+    private setErrAtSpan :: (ctx: *sema_ctx.SemaCtx, modId: u32, sp: token.Span, msg: string) {
+        if ctx.errMsg != null { return; }
+        path := ctx.graph.modules.items[modId as i64].path;
+        buf := List(u8).withCapacity(path.len + msg.len + 32);
+        ir_types.appendStr(*buf, path);
+        buf.append(':');
+        ir_types.appendU32(*buf, sp.line);
+        buf.append(':');
+        ir_types.appendU32(*buf, sp.col);
+        ir_types.appendStr(*buf, ": error: ");
+        ir_types.appendStr(*buf, msg);
+        ctx.errMsg = buf.items;
+    }
+
+    staticBranchOutcome :: (tree: *ast.Ast, nid: ast.NodeId, target: ?cpu_features.Arch) -> ?bool {
+        match tree.nodes.items[nid as i64].data {
+            case .bool_literal: |b| return b;
+            case .cpu_has: |cIdx| {
+                arch := target ?? return null;
+                cs := tree.cpuFeatureSets.items[cIdx as i64];
+                i : u32 = 0;
+                while i < cs.features.len {
+                    fIdx := tree.u32s.items[(cs.features.start + i) as i64];
+                    if cpu_features.FEATURES[fIdx as i64].arch != arch { return false; }
+                    i += 1;
+                }
+                return null;
+            }
+            case .unary_op: |uIdx| {
+                uo := tree.unaryOps.items[uIdx as i64];
+                if uo.op != .not_op { return null; }
+                sub := staticBranchOutcome(tree, uo.operand, target) ?? return null;
+                return !sub;
+            }
+            case .binary_op: |bIdx| {
+                bo := tree.binaryOps.items[bIdx as i64];
+                if bo.op == .and_op or bo.op == .or_op {
+                    lhs := staticBranchOutcome(tree, bo.lhs, target) ?? return null;
+                    if lhs == (bo.op == .or_op) { return lhs; }
+                    return staticBranchOutcome(tree, bo.rhs, target);
+                }
+                if bo.op == .eq or bo.op == .neq {
+                    litOpt : ?bool = null;
+                    operand : ast.NodeId = 0;
+                    match tree.nodes.items[bo.rhs as i64].data {
+                        case .bool_literal: |b| {
+                            litOpt = b;
+                            operand = bo.lhs;
+                        }
+                        else: {}
+                    }
+                    if litOpt == null {
+                        match tree.nodes.items[bo.lhs as i64].data {
+                            case .bool_literal: |b| {
+                                litOpt = b;
+                                operand = bo.rhs;
+                            }
+                            else: {}
+                        }
+                    }
+                    lit := litOpt ?? return null;
+                    match tree.nodes.items[operand as i64].data {
+                        case .bool_literal: |_| return null;
+                        else: {}
+                    }
+                    val := staticBranchOutcome(tree, operand, target) ?? return null;
+                    return (val == lit) == (bo.op == .eq);
+                }
+                return null;
+            }
+            else: return null;
+        }
+    }
+
+    takenBranch :: (ie: ast.IfExpr, outcome: bool) -> ?ast.NodeId {
+        if outcome { return ie.then_branch; }
+        return ie.else_branch;
+    }
+
+    staticallyDiverges :: (tree: *ast.Ast, nid: ast.NodeId, target: ?cpu_features.Arch) -> bool {
+        match tree.nodes.items[nid as i64].data {
+            case .return_expr: |_| return true;
+            case .raise_expr: |_| return true;
+            case .break_expr: return true;
+            case .continue_expr: return true;
+            case .block: |bIdx| {
+                bk := tree.blocks.items[bIdx as i64];
+                si : u32 = 0;
+                while si < bk.stmts.len {
+                    if staticallyDiverges(tree, tree.nodeIds.items[(bk.stmts.start + si) as i64], target) {
+                        return true;
+                    }
+                    si += 1;
+                }
+                return false;
+            }
+            case .if_expr: |ifIdx| {
+                ie := tree.ifExprs.items[ifIdx as i64];
+                if ie.binding_name == null {
+                    if outcome := staticBranchOutcome(tree, ie.condition, target) {
+                        taken := takenBranch(ie, outcome) ?? return false;
+                        return staticallyDiverges(tree, taken, target);
+                    }
+                }
+                return false;
+            }
+            else: return false;
+        }
+    }
+
+    cpuNarrowedBy :: (tree: *ast.Ast, cond: ast.NodeId, polarity: bool) -> CpuSet {
+        match tree.nodes.items[cond as i64].data {
+            case .cpu_has: |cIdx| {
+                if !polarity { return CpuSet.empty(); }
+                return cpuSetOfRange(tree, tree.cpuFeatureSets.items[cIdx as i64].features);
+            }
+            case .unary_op: |uIdx| {
+                uo := tree.unaryOps.items[uIdx as i64];
+                if uo.op == .not_op { return cpuNarrowedBy(tree, uo.operand, !polarity); }
+                return CpuSet.empty();
+            }
+            case .binary_op: |bIdx| {
+                bo := tree.binaryOps.items[bIdx as i64];
+                if bo.op == .and_op {
+                    l := cpuNarrowedBy(tree, bo.lhs, polarity);
+                    r := cpuNarrowedBy(tree, bo.rhs, polarity);
+                    defer r.deinit();
+                    if polarity { l.setUnion(*r); } else { l.setIntersection(*r); }
+                    return l;
+                }
+                if bo.op == .or_op {
+                    l := cpuNarrowedBy(tree, bo.lhs, polarity);
+                    r := cpuNarrowedBy(tree, bo.rhs, polarity);
+                    defer r.deinit();
+                    if polarity { l.setIntersection(*r); } else { l.setUnion(*r); }
+                    return l;
+                }
+                if bo.op == .eq or bo.op == .neq {
+                    litOpt : ?bool = null;
+                    operand : ast.NodeId = 0;
+                    match tree.nodes.items[bo.rhs as i64].data {
+                        case .bool_literal: |b| {
+                            litOpt = b;
+                            operand = bo.lhs;
+                        }
+                        else: {}
+                    }
+                    if litOpt == null {
+                        match tree.nodes.items[bo.lhs as i64].data {
+                            case .bool_literal: |b| {
+                                litOpt = b;
+                                operand = bo.rhs;
+                            }
+                            else: {}
+                        }
+                    }
+                    lit := litOpt ?? return CpuSet.empty();
+                    same := lit == (bo.op == .eq);
+                    return cpuNarrowedBy(tree, operand, if same then polarity else !polarity);
+                }
+                return CpuSet.empty();
+            }
+            else: return CpuSet.empty();
+        }
+    }
+
+    cpuEdges :: (tree: *ast.Ast, cond: ast.NodeId) -> CpuEdges {
+        return CpuEdges{
+            thenSet = cpuNarrowedBy(tree, cond, true),
+            elseSet = cpuNarrowedBy(tree, cond, false),
+        };
+    }
+
+    recordCondBrEdges :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, cond: ast.NodeId) {
+        edges := cpuEdges(tree, cond);
+        if edges.thenSet.isEmpty() and edges.elseSet.isEmpty() {
+            edges.thenSet.deinit();
+            edges.elseSet.deinit();
+            return;
+        }
+        fid := ctx.builder.cursor.func?!;
+        bid := ctx.builder.cursor.block?!;
+        ctx.cpuState.condBrEdges.append(CondBrEdgeEntry{
+            fid = fid,
+            block = bid,
+            edges = edges,
+        });
+    }
+
+    recordCalleeSite :: (ctx: *sema_ctx.SemaCtx, calleeFid: u32, modId: u32, nid: ast.NodeId) {
+        callee : *sir.FuncRec = *ctx.irMod.funcs.items[calleeFid as i64];
+        if callee.cpuFeatures.len == 0 and callee.llvmIntrinsic == null { return; }
+        fid := ctx.builder.cursor.func?!;
+        bid := ctx.builder.cursor.block?!;
+        f : *sir.FuncRec = *ctx.irMod.funcs.items[fid as i64];
+        blk : *sir.BlockRec = *f.blocks.items[bid as i64];
+        ctx.cpuState.instSites.append(InstSiteEntry{
+            fid = fid,
+            block = bid,
+            index = (blk.insts.len - 1) as u32,
+            modId = modId,
+            nid = nid,
+        });
+    }
+
+    enablesForeignArch :: (ctx: *sema_ctx.SemaCtx, modId: u32, fd: ast.FnDecl) -> bool {
+        cs := fd.cpu_enable ?? return false;
+        arch := targetArch(ctx.graph.target) ?? return false;
+        tree := ctx.treeOf(modId);
+        fIdx := tree.u32s.items[cs.features.start as i64];
+        return cpu_features.FEATURES[fIdx as i64].arch != arch;
+    }
+
+    narrowsToForeignArch :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, cond: ast.NodeId, polarity: bool) -> bool {
+        arch := targetArch(ctx.graph.target) ?? return false;
+        set := cpuNarrowedBy(tree, cond, polarity);
+        defer set.deinit();
+        if set.isEmpty() { return false; }
+        i : i64 = 0;
+        while i < cpu_features.FEATURES.len {
+            if set.isSet(i as u32) and cpu_features.FEATURES[i].arch != arch {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    blockHasPredecessor :: (f: *sir.FuncRec, targetBlk: u32) -> bool {
+        bi : i64 = 0;
+        while bi < f.blocks.len {
+            blk : *sir.BlockRec = *f.blocks.items[bi];
+            if blk.insts.len > 0 {
+                term : *sir.InstRec = *blk.insts.items[blk.insts.len - 1];
+                if term.op == .br {
+                    if term.a == targetBlk { return true; }
+                } else if term.op == .cond_br {
+                    if term.b == targetBlk or term.c == targetBlk { return true; }
+                } else if term.op == .switch_br {
+                    if term.b == targetBlk { return true; }
+                    ci : i64 = 0;
+                    while ci < term.cases.len {
+                        if term.cases.items[ci].target == targetBlk { return true; }
+                        ci += 1;
+                    }
+                    cci : i64 = 0;
+                    while cci < term.categoryCases.len {
+                        if term.categoryCases.items[cci].target == targetBlk { return true; }
+                        cci += 1;
+                    }
+                }
+            }
+            bi += 1;
+        }
+        return false;
+    }
+
+    applyFnDeclCpuFeatures :: (ctx: *sema_ctx.SemaCtx, modId: u32, fd: ast.FnDecl, fid: u32) {
+        csOpt := if fd.cpu_enable != null then fd.cpu_enable else fd.cpu_require;
+        cs := csOpt ?? return;
+        tree := ctx.treeOf(modId);
+        f : *sir.FuncRec = *ctx.irMod.funcs.items[fid as i64];
+        f.cpuFeatures.clear();
+        i : u32 = 0;
+        while i < cs.features.len {
+            f.cpuFeatures.append(tree.u32s.items[(cs.features.start + i) as i64] as u16);
+            i += 1;
+        }
+    }
+
+    copyFuncCpuFeatures :: (ctx: *sema_ctx.SemaCtx, srcFid: u32, dstFid: u32) {
+        srcLen := ctx.irMod.funcs.items[srcFid as i64].cpuFeatures.len;
+        if srcLen == 0 { return; }
+        ctx.irMod.funcs.items[dstFid as i64].cpuFeatures.clear();
+        i : i64 = 0;
+        while i < srcLen {
+            feat := ctx.irMod.funcs.items[srcFid as i64].cpuFeatures.items[i];
+            ctx.irMod.funcs.items[dstFid as i64].cpuFeatures.append(feat);
+            i += 1;
+        }
+    }
+
+    isStdArchFile :: (ctx: *sema_ctx.SemaCtx, modId: u32) -> bool {
+        p := ctx.graph.modules.items[modId as i64].path;
+        dir := imports.canonicalizePath(imports.dirName(p), ctx.graph.cwd);
+        si : i64 = 0;
+        while si < ctx.graph.stdlibPaths.len {
+            root := ctx.graph.stdlibPaths.items[si];
+            cand := imports.canonicalizePath(imports.joinPath(root, "modules/std/arch"), ctx.graph.cwd);
+            if slice.equal(dir, cand) { return true; }
+            si += 1;
+        }
+        return false;
+    }
+
+    private hasComptimeValueParams :: (tree: *ast.Ast, fd: ast.FnDecl) -> bool {
+        pi : u32 = 0;
+        while pi < fd.params.len {
+            if tree.params.items[(fd.params.start + pi) as i64].is_comptime {
+                return true;
+            }
+            pi += 1;
+        }
+        return false;
+    }
+
+    private ceilPow2U64 :: (n: u64) -> u64 {
+        if n <= 1 { return 1; }
+        p : u64 = 1;
+        while p < n { p = p * 2; }
+        return p;
+    }
+
+    private holdsVectorWiderThan :: (tt: *ir_types.TypeTable, ty: u32, limit: u64) -> bool {
+        tr := tt.types.items[ty as i64];
+        match tr.kind {
+            case .vector: {
+                raw := (tt.sizeOf(tr.elemTy) as u64) * (tr.count as u64);
+                return ceilPow2U64(raw) > limit;
+            }
+            case .array: return holdsVectorWiderThan(tt, tr.elemTy, limit);
+            case .struct_ty: {
+                i : i64 = 0;
+                while i < tr.fields.len {
+                    if holdsVectorWiderThan(tt, tr.fields.items[i].ty, limit) { return true; }
+                    i += 1;
+                }
+                return false;
+            }
+            else: return false;
+        }
+    }
+
+    validateCpuEnable :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, fnNodeId: ast.NodeId, fd: ast.FnDecl, subst: *sema_ctx.TypeSubst) {
+        _ = fnNodeId;
+        cs := fd.cpu_enable ?? return;
+        tree := ctx.treeOf(modId);
+        why : ?string = null;
+        if slice.equal(fd.name, "main") or slice.equal(fd.name, "JNI_OnLoad") or slice.startsWith(fd.name, "Java_") {
+            why = "an entry point that the OS calls";
+        } else if fd.linkage != .none_link {
+            why = "an '@extern' or '@export' function";
+        } else if fd.is_get or fd.is_set {
+            why = "a '@get' or '@set' accessor";
+        } else if hasComptimeValueParams(tree, fd) {
+            why = "a function with a compile-time value parameter";
+        }
+        if reason := why {
+            setErrAtSpan(ctx, modId, cs.span, concat("'@cpu.enable' is not allowed on ", concat(reason, ": its callers cannot prove the features")));
+            return;
+        }
+
+        if fd.abi == .c_abi or fd.abi == .win64_abi {
+            if limit := baselineVectorBytes(ctx.graph.target) {
+                tt := *ctx.irMod.types;
+                hasWide := false;
+                if rt := fd.return_type {
+                    if rty := sema_types.resolveReturnConcreteType(ctx, modId, scopeId, rt, subst) {
+                        if holdsVectorWiderThan(tt, rty, limit) { hasWide = true; }
+                    }
+                    if ctx.hasErr() { return; }
+                }
+                pi : u32 = 0;
+                while !hasWide and pi < fd.params.len {
+                    p := tree.params.items[(fd.params.start + pi) as i64];
+                    if !p.is_comptime and !p.is_pack {
+                        if pty := sema_types.resolveConcreteType(ctx, modId, scopeId, p.type_expr, subst) {
+                            if holdsVectorWiderThan(tt, pty, limit) { hasWide = true; }
+                        }
+                        if ctx.hasErr() { return; }
+                    }
+                    pi += 1;
+                }
+                if hasWide {
+                    abiStr := if fd.abi == .win64_abi then "win64" else "c";
+                    buf := List(u8).withCapacity(160);
+                    ir_types.appendStr(*buf, "'@cpu.enable' is not allowed on an '@abi(.");
+                    ir_types.appendStr(*buf, abiStr);
+                    ir_types.appendStr(*buf, ")' function that takes or returns a vector wider than ");
+                    ir_types.appendU32(*buf, limit as u32);
+                    ir_types.appendStr(*buf, " bytes: the C convention places it by the CPU features of each side");
+                    setErrAtSpan(ctx, modId, cs.span, buf.items);
+                    return;
+                }
+            }
+        }
+
+        if ctx.graph.target.arch == .wasm32 or ctx.graph.target.arch == .wasm64 {
+            i : u32 = 0;
+            while i < cs.features.len {
+                fIdx := tree.u32s.items[(cs.features.start + i) as i64];
+                f := cpu_features.FEATURES[fIdx as i64];
+                if f.arch == .wasm and !baselineHasIndex(ctx.graph.target, fIdx) {
+                    setErrAtSpan(ctx, modId, cs.span, concat("WebAssembly cannot enable '.wasm.", concat(f.sxName, "' in one function: build with a '--cpu' that has it")));
+                    return;
+                }
+                i += 1;
+            }
+        }
+    }
+
+    refuseCpuEnableInMethods :: (ctx: *sema_ctx.SemaCtx, modId: u32, methods: ast.SliceRange, what: string) {
+        tree := ctx.treeOf(modId);
+        mi : u32 = 0;
+        while mi < methods.len {
+            mNode := tree.nodeIds.items[(methods.start + mi) as i64];
+            match tree.nodes.items[mNode as i64].data {
+                case .fn_decl: |fIdx| {
+                    mfd := tree.fnDecls.items[fIdx as i64];
+                    if cs := mfd.cpu_enable {
+                        setErrAtSpan(ctx, modId, cs.span, concat("'@cpu.enable' is not allowed on ", concat(what, ": its callers cannot prove the features")));
+                        return;
+                    }
+                }
+                else: {}
+            }
+            mi += 1;
+        }
+    }
+
+    refuseAdoptedCpuEnable :: (ctx: *sema_ctx.SemaCtx, methodModId: u32, methodNodeId: ast.NodeId, ifaceName: string) -> bool {
+        mTree := ctx.treeOf(methodModId);
+        match mTree.nodes.items[methodNodeId as i64].data {
+            case .fn_decl: |fIdx| {
+                mfd := mTree.fnDecls.items[fIdx as i64];
+                if cs := mfd.cpu_enable {
+                    setErrAtSpan(ctx, methodModId, cs.span, concat("'@cpu.enable' is not allowed on a method that an 'impl' of '", concat(ifaceName, "' adopts: its callers cannot prove the features")));
+                    return true;
+                }
+            }
+            else: {}
+        }
+        return false;
+    }
+
+    private isValidIntrinsicType :: (tt: *ir_types.TypeTable, ty: u32, allowVoid: bool) -> bool {
+        if ty == ir_types.TYPE_VOID { return allowVoid; }
+        if tt.isInt(ty) or tt.isFloat(ty) { return true; }
+        tr := tt.types.items[ty as i64];
+        if tr.kind == .pointer { return true; }
+        if tr.kind == .vector {
+            if tr.elemTy == ir_types.TYPE_BOOL { return false; }
+            return tt.isInt(tr.elemTy) or tt.isFloat(tr.elemTy);
+        }
+        return false;
+    }
+
+    private validateRequiredArch :: (ctx: *sema_ctx.SemaCtx, modId: u32, fd: ast.FnDecl) -> bool {
+        req := fd.cpu_require ?? return true;
+        intrName := fd.llvm_intrinsic ?? return true;
+        tree := ctx.treeOf(modId);
+        fIdx := tree.u32s.items[req.features.start as i64];
+        arch := cpu_features.FEATURES[fIdx as i64].arch;
+        prefix := match arch {
+            case .x86: "llvm.x86.";
+            case .aarch64: "llvm.aarch64.";
+            case .wasm: "llvm.wasm.";
+        };
+        if !slice.startsWith(intrName, prefix) {
+            setErrAtSpan(ctx, modId, req.span, concat("'", concat(intrName, concat("' is no intrinsic of '", concat(archName(arch), "'")))));
+            return false;
+        }
+        return true;
+    }
+
+    intrinsicArch :: (name: string) -> ?cpu_features.Arch {
+        if slice.startsWith(name, "llvm.x86.") { return .x86; }
+        if slice.startsWith(name, "llvm.aarch64.") { return .aarch64; }
+        if slice.startsWith(name, "llvm.wasm.") { return .wasm; }
+        return null;
+    }
+
+    foreignIntrinsicError :: (ctx: *sema_ctx.SemaCtx, fd: ast.FnDecl) -> ?string {
+        intrName := fd.llvm_intrinsic ?? return null;
+        arch := intrinsicArch(intrName) ?? return null;
+        tArch := targetArch(ctx.graph.target) ?? return null;
+        if arch == tArch { return null; }
+        return concat("'", concat(intrName, concat("' is an intrinsic of '", concat(archName(arch), "', and the target is not"))));
+    }
+
+    refuseForeignIntrinsic :: (ctx: *sema_ctx.SemaCtx, fd: ast.FnDecl, callModId: u32, callNid: ast.NodeId) -> bool {
+        msg := foreignIntrinsicError(ctx, fd) ?? return false;
+        ctx.setErrAt(callModId, callNid, msg);
+        return true;
+    }
+
+    validateLlvmIntrinsicDecl :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, fnNodeId: ast.NodeId, fd: ast.FnDecl) {
+        _ = declareLlvmIntrinsic(ctx, modId, scopeId, fnNodeId, fd);
+    }
+
+    declareLlvmIntrinsic :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, fnNodeId: ast.NodeId, fd: ast.FnDecl) -> ?u32 {
+        key := concat("intr:", sema_ctx.SemaCtx.declKey(modId, fnNodeId));
+        if existing := ctx.funcByKey.get(key) {
+            return existing;
+        }
+        intrName := fd.llvm_intrinsic ?? return null;
+        tree := ctx.treeOf(modId);
+        intrSpan := fd.llvm_intrinsic_span ?? tree.nodes.items[fnNodeId as i64].span;
+        if !isStdArchFile(ctx, modId) {
+            setErrAtSpan(ctx, modId, intrSpan, "'@intrinsic' is declared only in modules/std/arch; import the declaration from there");
+            return null;
+        }
+
+        emptySub := sema_ctx.TypeSubst{};
+        tt := *ctx.irMod.types;
+        irParams := List(sir.ParamRec).withCapacity(fd.params.len as i64);
+        defer irParams.deinit();
+        immMask : u64 = 0;
+
+        pi : u32 = 0;
+        while pi < fd.params.len {
+            p := tree.params.items[(fd.params.start + pi) as i64];
+            pty := sema_types.resolveConcreteType(ctx, modId, scopeId, p.type_expr, *emptySub) ?? {
+                if !ctx.hasErr() { ctx.setErrAt(modId, p.type_expr, concat("unresolved parameter type in intrinsic ", fd.name)); }
+                return null;
+            };
+            if !isValidIntrinsicType(tt, pty, false) {
+                ctx.setErrAt(modId, p.type_expr, "an '@intrinsic' parameter is an integer, a float, a pointer or a '@Vector' of integers or floats");
+                return null;
+            }
+            if p.is_comptime {
+                if !tt.isInt(pty) or tt.intBitWidth(pty) > 64 or pi >= 64 {
+                    ctx.setErrAt(modId, p.type_expr, concat("an immediate of '", concat(intrName, "' is at most 64 bits wide")));
+                    return null;
+                }
+                immMask = immMask | ((1 as u64) << (pi as u64));
+            }
+            irParams.append(sir.ParamRec{ name = tt.internString(p.name), ty = pty });
+            pi += 1;
+        }
+
+        retTy : u32 = ir_types.TYPE_VOID;
+        if rt := fd.return_type {
+            r := sema_types.resolveReturnConcreteType(ctx, modId, scopeId, rt, *emptySub) ?? {
+                if !ctx.hasErr() { ctx.setErrAt(modId, rt, concat("unresolved return type in intrinsic ", fd.name)); }
+                return null;
+            };
+            retTy = r;
+        }
+        if !isValidIntrinsicType(tt, retTy, true) {
+            if rt := fd.return_type {
+                ctx.setErrAt(modId, rt, "an '@intrinsic' returns nothing, an integer, a float, a pointer or a '@Vector' of integers or floats");
+            } else {
+                setErrAtSpan(ctx, modId, intrSpan, "an '@intrinsic' returns nothing, an integer, a float, a pointer or a '@Vector' of integers or floats");
+            }
+            return null;
+        }
+        if !validateRequiredArch(ctx, modId, fd) {
+            return null;
+        }
+
+        f := sir.FuncRec{
+            name = tt.internString(fd.name),
+            ret = retTy,
+            isExtern = true,
+            emittedBody = false,
+            hasImplicitCtx = false,
+            isCVariadic = false,
+            isNaked = false,
+            callConv = .default_cc,
+            linkage = .internal,
+            llvmIntrinsic = tt.internString(intrName),
+            llvmImmMask = immMask,
+        };
+        i : i64 = 0;
+        while i < irParams.len {
+            f.params.append(irParams.items[i]);
+            i += 1;
+        }
+        fid := ctx.irMod.addFunc(f);
+        applyFnDeclCpuFeatures(ctx, modId, fd, fid);
+        ctx.syncFuncInfo(fid, fd.name, irParams.items, retTy, false, true, false);
+        ctx.funcs.items[fid as i64].modId = modId;
+        ctx.funcs.items[fid as i64].scopeId = scopeId;
+        ctx.funcs.items[fid as i64].nodeId = fnNodeId;
+        ctx.funcByKey.put(key, fid);
+        return fid;
+    }
+
+    private evalImmediateArg :: (ctx: *sema_ctx.SemaCtx, callModId: u32, argExpr: ast.NodeId, pName: string, pTy: u32) -> ?u32 {
+        cv := sema_ct.evalConst(ctx, callModId, ctx.fnState.scopeId, argExpr, *ctx.fnState.subst);
+        if ctx.hasErr() { return null; }
+        tt := *ctx.irMod.types;
+        width := tt.intBitWidth(pTy);
+        signed := tt.isSigned(pTy);
+        fits := false;
+        rawVal : i64 = 0;
+        valBuf : [32]u8 = ---;
+        valText := "";
+
+        match cv {
+            case .int_v: |iv| {
+                rawVal = iv;
+                valText = strconv.formatInt(valBuf[0..32], iv, 10)?!;
+                if signed {
+                    if width >= 64 {
+                        fits = true;
+                    } else {
+                        half : i64 = (1 as i64) << ((width - 1) as u64);
+                        fits = iv >= -half and iv < half;
+                    }
+                } else {
+                    if iv >= 0 {
+                        if width >= 64 {
+                            fits = true;
+                        } else {
+                            limit : u64 = (1 as u64) << (width as u64);
+                            fits = (iv as u64) < limit;
+                        }
+                    }
+                }
+            }
+            case .uint_v: |uv| {
+                rawVal = @reinterpret(i64, uv);
+                valText = strconv.formatInt(valBuf[0..32], uv, 10)?!;
+                if signed {
+                    if width >= 64 {
+                        fits = uv <= (9223372036854775807 as u64);
+                    } else {
+                        half : u64 = (1 as u64) << ((width - 1) as u64);
+                        fits = uv < half;
+                    }
+                } else {
+                    if width >= 64 {
+                        fits = true;
+                    } else {
+                        limit : u64 = (1 as u64) << (width as u64);
+                        fits = uv < limit;
+                    }
+                }
+            }
+            else: {
+                ctx.setErrAt(callModId, argExpr, concat("'$", concat(pName, "' takes a compile-time integer")));
+                return null;
+            }
+        }
+        if !fits {
+            ctx.setErrAt(callModId, argExpr, concat(valText, concat(" does not fit the immediate '$", concat(pName, concat(": ", concat(tt.formatTypeName(pTy), "'"))))));
+            return null;
+        }
+        return ctx.builder.constInt(pTy, rawVal);
+    }
+
+    lowerLlvmIntrinsicCall :: (ctx: *sema_ctx.SemaCtx, fnModId: u32, fnScopeId: u32, fnNodeId: ast.NodeId, fd: ast.FnDecl, argsRange: ast.SliceRange, callModId: u32, callNid: ast.NodeId) -> ?sema_ctx.ExprVal {
+        fid := declareLlvmIntrinsic(ctx, fnModId, fnScopeId, fnNodeId, fd) ?? return null;
+        if refuseForeignIntrinsic(ctx, fd, callModId, callNid) { return null; }
+        pCount := fd.params.len as i64;
+        if (argsRange.len as i64) != pCount {
+            buf := List(u8).withCapacity(64);
+            buf.append('\'');
+            ir_types.appendStr(*buf, fd.name);
+            ir_types.appendStr(*buf, "' takes ");
+            ir_types.appendU32(*buf, fd.params.len);
+            ir_types.appendStr(*buf, " arguments, and the call gives ");
+            ir_types.appendU32(*buf, argsRange.len);
+            ctx.setErrAt(callModId, callNid, buf.items);
+            return null;
+        }
+
+        fnTree := ctx.treeOf(fnModId);
+        callTree := ctx.treeOf(callModId);
+        argNodes := List(?ast.NodeId).withCapacity(pCount);
+        defer argNodes.deinit();
+        evalOrder := List(i64).withCapacity(pCount);
+        defer evalOrder.deinit();
+        irArgs := List(u32).withCapacity(pCount);
+        defer irArgs.deinit();
+        zi : i64 = 0;
+        while zi < pCount {
+            argNodes.append(null);
+            irArgs.append(0);
+            zi += 1;
+        }
+
+        sawNamed := false;
+        ai : i64 = 0;
+        while ai < pCount {
+            aNode := callTree.nodeIds.items[(argsRange.start as i64) + ai];
+            slotIdx : i64 = ai;
+            exprNode := aNode;
+            match callTree.nodes.items[aNode as i64].data {
+                case .named_arg: |naIdx| {
+                    sawNamed = true;
+                    na := callTree.namedArgs.items[naIdx as i64];
+                    foundSlot : ?i64 = null;
+                    pi : i64 = 0;
+                    while pi < pCount {
+                        if slice.equal(fnTree.params.items[(fd.params.start as i64) + pi].name, na.name) {
+                            foundSlot = pi;
+                            break;
+                        }
+                        pi += 1;
+                    }
+                    slotIdx = foundSlot ?? {
+                        ctx.setErrAt(callModId, aNode, concat("unknown named argument '", concat(na.name, concat("' in call to ", fd.name))));
+                        return null;
+                    };
+                    exprNode = na.value;
+                }
+                else: {
+                    if sawNamed {
+                        ctx.setErrAt(callModId, aNode, "positional argument cannot follow named argument");
+                        return null;
+                    }
+                }
+            }
+            if argNodes.items[slotIdx] != null {
+                ctx.setErrAt(callModId, aNode, concat("duplicate argument for parameter '", concat(fnTree.params.items[(fd.params.start as i64) + slotIdx].name, "'")));
+                return null;
+            }
+            argNodes.items[slotIdx] = exprNode;
+            evalOrder.append(slotIdx);
+            ai += 1;
+        }
+
+        retTy := ctx.irMod.funcs.items[fid as i64].ret;
+        ei : i64 = 0;
+        while ei < evalOrder.len {
+            slotIdx := evalOrder.items[ei];
+            p := fnTree.params.items[(fd.params.start as i64) + slotIdx];
+            pTy := ctx.irMod.funcs.items[fid as i64].params.items[slotIdx].ty;
+            argExpr := argNodes.items[slotIdx]?!;
+            if p.is_comptime {
+                immRef := evalImmediateArg(ctx, callModId, argExpr, p.name, pTy) ?? return null;
+                irArgs.items[slotIdx] = immRef;
+            } else {
+                av := sema_expr.lowerExpr(ctx, argExpr, pTy) ?? return null;
+                if av.diverged or ctx.builder.isDead() { return av; }
+                cv := sema_coerce.coerceVal(ctx, av, pTy, callModId, argExpr) ?? return null;
+                irArgs.items[slotIdx] = cv.ref;
+            }
+            ei += 1;
+        }
+
+        resRef := ctx.builder.callLlvmIntrinsic(retTy, fid, irArgs.items);
+        recordCalleeSite(ctx, fid, callModId, callNid);
+        return sema_ctx.ExprVal{ ref = resRef, ty = retTy, calleeFid = fid };
+    }
+
+    lowerCpuHas :: (ctx: *sema_ctx.SemaCtx, idx: u32, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
+        _ = nid;
+        tree := ctx.treeOf(modId);
+        cs := tree.cpuFeatureSets.items[idx as i64];
+        feats := List(u16).withCapacity(cs.features.len as i64);
+        defer feats.deinit();
+        i : u32 = 0;
+        while i < cs.features.len {
+            fIdx := tree.u32s.items[(cs.features.start + i) as i64];
+            f := cpu_features.FEATURES[fIdx as i64];
+            if !f.userspace {
+                setErrAtSpan(ctx, modId, cs.span, concat("'.", concat(archName(f.arch), concat(".", concat(f.sxName, "' is not a feature that a process can probe")))));
+                return null;
+            }
+            feats.append(fIdx as u16);
+            i += 1;
+        }
+        r := ctx.builder.cpuHas(feats.items);
+        return sema_ctx.ExprVal{ ref = r, ty = ir_types.TYPE_BOOL };
+    }
+
+    refuseIntrinsicFuncRef :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, name: string) {
+        ctx.setErrAt(modId, nid, concat("'", concat(name, "' is an LLVM intrinsic and has no address: call it")));
+    }
+
+    ComptimeEvalRole :: enum u8 {
+        run_expr = 0;
+        global_init = 1;
+        fn_body = 2;
+    }
+
+    checkComptimeCpuFeatures :: (ctx: *sema_ctx.SemaCtx, fnModId: u32, fd: ast.FnDecl, name: string, role: ComptimeEvalRole) -> ?string {
+        csOpt := if fd.cpu_enable != null then fd.cpu_enable else fd.cpu_require;
+        cs := csOpt ?? return null;
+        tree := ctx.treeOf(fnModId);
+        baseline := baselineCpuSet(ctx.graph.target);
+        defer baseline.deinit();
+        missing := CpuSet.empty();
+        defer missing.deinit();
+        i : u32 = 0;
+        while i < cs.features.len {
+            fIdx := tree.u32s.items[(cs.features.start + i) as i64];
+            if !baseline.isSet(fIdx) {
+                missing.set(fIdx);
+            }
+            i += 1;
+        }
+        if missing.isEmpty() { return null; }
+        list := formatMissingList(*missing);
+        suffix := match role {
+            case .global_init: ", and a global's initializer proves only the target's baseline";
+            case .run_expr: ", and '@run' proves only the target's baseline";
+            case .fn_body: ", which are not proven here";
+        };
+        return concat("'", concat(name, concat("' needs the CPU features ", concat(list, suffix))));
+    }
+
+    checkGlobalConstFuncRef :: (ctx: *sema_ctx.SemaCtx, fid: u32, modId: u32, nid: ast.NodeId) -> bool {
+        callee : *sir.FuncRec = *ctx.irMod.funcs.items[fid as i64];
+        name := displayFuncName(ctx, fid);
+        if callee.llvmIntrinsic != null {
+            refuseIntrinsicFuncRef(ctx, modId, nid, name);
+            return false;
+        }
+        if callee.cpuFeatures.len == 0 { return true; }
+        baseline := baselineCpuSet(ctx.graph.target);
+        defer baseline.deinit();
+        missing := CpuSet.empty();
+        defer missing.deinit();
+        i : i64 = 0;
+        while i < callee.cpuFeatures.len {
+            fIdx := callee.cpuFeatures.items[i] as u32;
+            if !baseline.isSet(fIdx) { missing.set(fIdx); }
+            i += 1;
+        }
+        if missing.isEmpty() { return true; }
+        list := formatMissingList(*missing);
+        ctx.setErrAt(modId, nid, concat("'", concat(name, concat("' needs the CPU features ", concat(list, ", and a global's initializer proves only the target's baseline")))));
+        return false;
+    }
+
+    displayDeclFuncName :: (ctx: *sema_ctx.SemaCtx, modId: u32, nodeId: ast.NodeId, selfTyOpt: ?u32, name: string) -> string {
+        if st := selfTyOpt {
+            if si := ctx.structInfoFor(st) {
+                if si.modId == modId and !si.isLambdaEnv and !si.isGenericFnVal {
+                    tree := ctx.treeOf(si.modId);
+                    match tree.nodes.items[si.nodeId as i64].data {
+                        case .struct_decl: |sdIdx| {
+                            sd := tree.structDecls.items[sdIdx as i64];
+                            mi : u32 = 0;
+                            while mi < sd.methods.len {
+                                if tree.nodeIds.items[(sd.methods.start + mi) as i64] == nodeId {
+                                    return concat(ctx.irMod.types.formatTypeName(st), concat(".", name));
+                                }
+                                mi += 1;
+                            }
+                        }
+                        else: {}
+                    }
+                }
+            }
+        }
+        return name;
+    }
+
+    private displayFuncName :: (ctx: *sema_ctx.SemaCtx, fid: u32) -> string {
+        fi := ctx.funcs.items[fid as i64];
+        tree := ctx.treeOf(fi.modId);
+        match tree.nodes.items[fi.nodeId as i64].data {
+            case .fn_decl: |fdIdx| {
+                return displayDeclFuncName(ctx, fi.modId, fi.nodeId, fi.subst.selfType, tree.fnDecls.items[fdIdx as i64].name);
+            }
+            else: {}
+        }
+        return ctx.irMod.types.getString(ctx.irMod.funcs.items[fid as i64].name);
+    }
+
+    private findCondBrEdges :: (ctx: *sema_ctx.SemaCtx, fid: u32, bid: u32) -> ?CpuEdges {
+        i : i64 = 0;
+        while i < ctx.cpuState.condBrEdges.len {
+            e := ctx.cpuState.condBrEdges.items[i];
+            if e.fid == fid and e.block == bid {
+                return e.edges;
+            }
+            i += 1;
+        }
+        return null;
+    }
+
+    private findInstSite :: (ctx: *sema_ctx.SemaCtx, fid: u32, bid: u32, idx: u32) -> ?sema_ctx.SourceSite {
+        i : i64 = 0;
+        while i < ctx.cpuState.instSites.len {
+            s := ctx.cpuState.instSites.items[i];
+            if s.fid == fid and s.block == bid and s.index == idx {
+                return sema_ctx.SourceSite{ modId = s.modId, nid = s.nid };
+            }
+            i += 1;
+        }
+        return null;
+    }
+
+    private visitCfgEdge :: (target: u32, proven: *CpuSet, hasSet: *List(bool), sets: *List(CpuSet), queued: *List(bool), pending: *List(u32)) {
+        ti := target as i64;
+        next := proven.clone();
+        if hasSet.items[ti] {
+            old : *CpuSet = *sets.items[ti];
+            next.setIntersection(old);
+            if old.eql(*next) {
+                next.deinit();
+                return;
+            }
+        }
+        sets.items[ti].deinit();
+        hasSet.items[ti] = true;
+        sets.items[ti] = next;
+        if !queued.items[ti] {
+            queued.items[ti] = true;
+            pending.append(target);
+        }
+    }
+
+    private funcHasCpuCalleeOrRef :: (ctx: *sema_ctx.SemaCtx, f: *sir.FuncRec) -> bool {
+        bi : i64 = 0;
+        while bi < f.blocks.len {
+            blk : *sir.BlockRec = *f.blocks.items[bi];
+            ii : i64 = 0;
+            while ii < blk.insts.len {
+                ins : *sir.InstRec = *blk.insts.items[ii];
+                if ins.op == .call or ins.op == .closure_create or ins.op == .func_ref or ins.op == .call_llvm_intrinsic {
+                    callee : *sir.FuncRec = *ctx.irMod.funcs.items[ins.a as i64];
+                    if callee.cpuFeatures.len > 0 or callee.llvmIntrinsic != null {
+                        return true;
+                    }
+                }
+                ii += 1;
+            }
+            bi += 1;
+        }
+        return false;
+    }
+
+    private checkFunctionCpuProof :: (ctx: *sema_ctx.SemaCtx, fid: u32, baseline: *CpuSet, isInitGlobals: bool) {
+        f : *sir.FuncRec = *ctx.irMod.funcs.items[fid as i64];
+        nBlocks := f.blocks.len;
+        if nBlocks == 0 { return; }
+        if !funcHasCpuCalleeOrRef(ctx, f) { return; }
+
+        hasSet := List(bool).withCapacity(nBlocks);
+        defer hasSet.deinit();
+        sets := List(CpuSet).withCapacity(nBlocks);
+        defer {
+            si : i64 = 0;
+            while si < sets.len {
+                sets.items[si].deinit();
+                si += 1;
+            }
+            sets.deinit();
+        }
+        queued := List(bool).withCapacity(nBlocks);
+        defer queued.deinit();
+        pending := List(u32).withCapacity(nBlocks);
+        defer pending.deinit();
+
+        bi : i64 = 0;
+        while bi < nBlocks {
+            hasSet.append(false);
+            sets.append(CpuSet.empty());
+            queued.append(false);
+            bi += 1;
+        }
+
+        entry := baseline.clone();
+        if f.cpuFeatures.len > 0 {
+            fnSet := cpuSetOfU16s(f.cpuFeatures.items);
+            defer fnSet.deinit();
+            entry.setUnion(*fnSet);
+        }
+        sets.items[0].deinit();
+        hasSet.items[0] = true;
+        sets.items[0] = entry;
+        queued.items[0] = true;
+        pending.append(0);
+
+        while pending.len > 0 {
+            b := pending.pop()?!;
+            queued.items[b as i64] = false;
+            here := sets.items[b as i64].clone();
+            defer here.deinit();
+            blk : *sir.BlockRec = *f.blocks.items[b as i64];
+            if blk.insts.len == 0 { continue; }
+            term : *sir.InstRec = *blk.insts.items[blk.insts.len - 1];
+            match term.op {
+                case .br: {
+                    visitCfgEdge(term.a, *here, *hasSet, *sets, *queued, *pending);
+                }
+                case .cond_br: {
+                    thenSet := here.clone();
+                    defer thenSet.deinit();
+                    elseSet := here.clone();
+                    defer elseSet.deinit();
+                    if edges := findCondBrEdges(ctx, fid, b) {
+                        thenSet.setUnion(*edges.thenSet);
+                        elseSet.setUnion(*edges.elseSet);
+                    }
+                    visitCfgEdge(term.b, *thenSet, *hasSet, *sets, *queued, *pending);
+                    visitCfgEdge(term.c, *elseSet, *hasSet, *sets, *queued, *pending);
+                }
+                case .switch_br: {
+                    visitCfgEdge(term.b, *here, *hasSet, *sets, *queued, *pending);
+                    ci : i64 = 0;
+                    while ci < term.cases.len {
+                        visitCfgEdge(term.cases.items[ci].target, *here, *hasSet, *sets, *queued, *pending);
+                        ci += 1;
+                    }
+                    cci : i64 = 0;
+                    while cci < term.categoryCases.len {
+                        visitCfgEdge(term.categoryCases.items[cci].target, *here, *hasSet, *sets, *queued, *pending);
+                        cci += 1;
+                    }
+                }
+                else: {}
+            }
+        }
+
+        bi = 0;
+        while bi < nBlocks {
+            if !hasSet.items[bi] {
+                bi += 1;
+                continue;
+            }
+            proven : *CpuSet = *sets.items[bi];
+            blk : *sir.BlockRec = *f.blocks.items[bi];
+            ii : i64 = 0;
+            while ii < blk.insts.len {
+                ins : *sir.InstRec = *blk.insts.items[ii];
+                isCheckOp := ins.op == .call or ins.op == .closure_create or ins.op == .func_ref or ins.op == .call_llvm_intrinsic;
+                if isCheckOp {
+                    calleeFid := ins.a;
+                    callee : *sir.FuncRec = *ctx.irMod.funcs.items[calleeFid as i64];
+                    if ins.op == .func_ref and callee.llvmIntrinsic != null {
+                        site := findInstSite(ctx, fid, bi as u32, ii as u32) ?? sema_ctx.SourceSite{
+                            modId = ctx.funcs.items[fid as i64].modId,
+                            nid = ctx.funcs.items[fid as i64].nodeId,
+                        };
+                        refuseIntrinsicFuncRef(ctx, site.modId, site.nid, displayFuncName(ctx, calleeFid));
+                        return;
+                    }
+                    if callee.cpuFeatures.len > 0 {
+                        missing := CpuSet.empty();
+                        defer missing.deinit();
+                        fi : i64 = 0;
+                        while fi < callee.cpuFeatures.len {
+                            fIdx := callee.cpuFeatures.items[fi] as u32;
+                            if !proven.isSet(fIdx) { missing.set(fIdx); }
+                            fi += 1;
+                        }
+                        if !missing.isEmpty() {
+                            site := findInstSite(ctx, fid, bi as u32, ii as u32) ?? sema_ctx.SourceSite{
+                                modId = ctx.funcs.items[fid as i64].modId,
+                                nid = ctx.funcs.items[fid as i64].nodeId,
+                            };
+                            name := displayFuncName(ctx, calleeFid);
+                            list := formatMissingList(*missing);
+                            if isInitGlobals {
+                                ctx.setErrAt(site.modId, site.nid, concat("'", concat(name, concat("' needs the CPU features ", concat(list, ", and a global's initializer proves only the target's baseline")))));
+                            } else {
+                                ctx.setErrAt(site.modId, site.nid, concat("'", concat(name, concat("' needs the CPU features ", concat(list, ", which are not proven here")))));
+                            }
+                            return;
+                        }
+                    }
+                }
+                ii += 1;
+            }
+            bi += 1;
+        }
+    }
+
+    reportUnprovenCpu :: (ctx: *sema_ctx.SemaCtx) {
+        baseline := baselineCpuSet(ctx.graph.target);
+        defer baseline.deinit();
+        fi : i64 = 0;
+        while fi < ctx.irMod.funcs.len {
+            isInitGlobals := false;
+            if ig := ctx.initGlobalsFid {
+                isInitGlobals = ig == (fi as u32);
+            }
+            checkFunctionCpuProof(ctx, fi as u32, *baseline, isInitGlobals);
+            if ctx.hasErr() { return; }
+            fi += 1;
+        }
+    }
+}

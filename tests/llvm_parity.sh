@@ -236,6 +236,9 @@ echo "llvm_parity [cross-target x86_64/aarch64-linux -O0/-O2]: ${cross_ok}/${cro
 # Cross-target emit-ll parity across all supported target shorthands and triples.
 "$SX_BIN" build compiler/driver/main.sx -o "$work/sx-boot" >/dev/null
 cat > "$work/target_probe.sx" << 'EOF'
+inline if @host.os == .android {
+    ProbeActivity :: @JniClass("co/example/ProbeActivity", main = true) { }
+}
 main :: () -> i32 {
     inline if @host.os == .ios and @host.isSimulator and @host.arch == .aarch64 { return 11; }
     inline if @host.os == .ios and @host.isSimulator and @host.arch == .x86_64 { return 12; }
@@ -295,13 +298,53 @@ for spec in \
 done
 echo "llvm_parity [sx-boot emit-ll target matrix]: ${probe_ok}/${probe_ok} targets verified OK"
 
+# sx-boot emit-ll FFI lowering checks (JNI, extern Obj-C, Android Activity, negative diagnostic).
+boot_ffi_ok=0
+for spec in \
+    "|examples/ffi-jni/1408-ffi-jni-call-09-static.sx" \
+    "|examples/ffi-objc/1328-ffi-objc-call-02-void-return.sx" \
+    "android|examples/ffi-jni/1423-ffi-jni-main-01-emit.sx"; do
+    IFS='|' read -r f_tgt f_src <<< "$spec"
+    fid="$(printf '%s' "$f_src" | tr '/.-' '___')"
+    f_ll="$work/boot_ffi_${fid}.ll"
+    if [ -n "$f_tgt" ]; then
+        SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --target "$f_tgt" "$f_src" -o "$f_ll"
+    else
+        SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll "$f_src" -o "$f_ll"
+    fi
+    if [ -n "$OPT" ]; then
+        "$OPT" --passes=verify -disable-output "$f_ll"
+    fi
+    boot_ffi_ok=$((boot_ffi_ok + 1))
+done
+set +e
+SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll examples/ffi-jni/1410-ffi-jni-call-11-unsupported-return-diag.sx -o "$work/boot_ffi_neg.ll" >/dev/null 2>&1
+neg_rc=$?
+set -e
+if [ "$neg_rc" -eq 0 ]; then
+    echo "FAIL sx-boot emit-ll FFI negative: expected non-zero exit on 1410-ffi-jni-call-11-unsupported-return-diag.sx" >&2
+    exit 1
+fi
+boot_ffi_ok=$((boot_ffi_ok + 1))
+echo "llvm_parity [sx-boot emit-ll FFI]: ${boot_ffi_ok}/${boot_ffi_ok} checks OK"
+
 # Cross-target sx-llvm corpus verification.
 matrix_ok=0
 for spec in \
     "ios-sim|arm64-apple-ios15.0-simulator|basic/0011-basic-stdout.sx" \
     "ios-sim|arm64-apple-ios15.0-simulator|cfnptr/1637-cfnptr-cabi-struct-abi.sx" \
     "ios|arm64-apple-ios15.0|basic/0011-basic-stdout.sx" \
+    "android|aarch64-unknown-linux-android21|ffi-jni/1401-ffi-jni-call-02-void.sx" \
     "android|aarch64-unknown-linux-android21|ffi-jni/1423-ffi-jni-main-01-emit.sx" \
+    "android|aarch64-unknown-linux-android21|ffi-jni/1425-ffi-jni-main-03-ctor.sx" \
+    "aarch64-apple-macos|aarch64-apple-macos|ffi-jni/1408-ffi-jni-call-09-static.sx" \
+    "aarch64-apple-macos|aarch64-apple-macos|ffi-jni/1427-ffi-jni-call-12-narrow-int-returns.sx" \
+    "aarch64-apple-macos|aarch64-apple-macos|ffi-objc/1328-ffi-objc-call-02-void-return.sx" \
+    "aarch64-apple-macos|aarch64-apple-macos|ffi-objc/1331-ffi-objc-call-05-struct-returns.sx" \
+    "aarch64-apple-macos|aarch64-apple-macos|ffi-objc/1332-ffi-objc-call-06-sret-return.sx" \
+    "aarch64-apple-macos|aarch64-apple-macos|ffi-objc/1333-ffi-objc-call-07-fp-hfa-return.sx" \
+    "x86_64-apple-macos|x86_64-apple-macos|ffi-objc/1332-ffi-objc-call-06-sret-return.sx" \
+    "x86_64-apple-macos|x86_64-apple-macos|ffi-objc/1351-ffi-objc-dsl-struct-byval.sx" \
     "wasm32-unknown-emscripten|wasm32-unknown-emscripten|ffi/wasm32-c-boundary-passes-multi-field-structs-indirectly.sx" \
     "wasm32-unknown-emscripten|wasm32-unknown-emscripten|ffi/wasm32-c-boundary-passes-multi-member-unions-indirectly.sx" \
     "wasm32-unknown-emscripten|wasm32-unknown-emscripten|ffi/1294-ffi-cvariadic-abi-wasm32.sx" \
@@ -328,7 +371,375 @@ for spec in \
 done
 echo "llvm_parity [cross-target sx-llvm matrix -O0/-O2]: ${matrix_ok}/${matrix_ok} IR codegen OK"
 
+# sx-llvm emits the JNI slots and the Obj-C selector constructor that the Zig backend emits.
+ffi_facts() {
+    grep -oE '@SX_JNI_[A-Za-z0-9_]+|getelementptr inbounds ptr, ptr %[^,]+, i32 [0-9]+|ptr @__sx_objc_selector_init|^define internal void @__sx_objc_selector_init\(\)|call void @__sx_objc_selector_init\(\)|call ptr @sel_registerName' "$1" |
+        sed -E 's/ptr %[^,]+,/ptr,/' | LC_ALL=C sort
+}
+ffi_ok=0
+for rel in ffi-jni/1408-ffi-jni-call-09-static.sx ffi-objc/1328-ffi-objc-call-02-void-return.sx; do
+    cid="ffi_$(printf '%s' "$rel" | tr '/.-' '___')"
+    "$SX_BIN" ir-bin --target aarch64-apple-macos "examples/$rel" -o "$work/${cid}.sir" >/dev/null
+    "$work/sx-llvm" --target aarch64-apple-macos "$work/${cid}.sir" -o "$work/${cid}.sx.ll"
+    "$SX_BIN" ir --opt 0 --target aarch64-apple-macos "examples/$rel" > "$work/${cid}.zig.ll"
+    want="$(ffi_facts "$work/${cid}.zig.ll")"
+    got="$(ffi_facts "$work/${cid}.sx.ll")"
+    if [ -z "$want" ] || [ "$got" != "$want" ]; then
+        echo "FAIL ffi/$rel: sx-llvm FFI emission differs from the Zig backend" >&2
+        diff <(printf '%s\n' "$want") <(printf '%s\n' "$got") >&2 || true
+        exit 1
+    fi
+    ffi_ok=$((ffi_ok + 1))
+done
+echo "llvm_parity [Obj-C/JNI emission vs Zig backend]: ${ffi_ok}/${ffi_ok} OK"
+
+# Freestanding failable main returns 1 without the trace runtime.
+cat > "$work/freestanding_fail_main.sx" << 'EOF'
+Fault :: error { bad; }
+
+check :: (n: i64) -> !Fault {
+    if n > 3 { raise .bad; }
+}
+
+main :: () -> ! {
+    try check(5);
+}
+EOF
+freestanding_ok=0
+for spec in \
+    "aarch64-sox|aarch64-unknown-none-elf|examples/errors/a-failable-main-on-sox-returns-1-without-the-trace-runtime.sx" \
+    "x86_64-none|x86_64-unknown-none-elf|$work/freestanding_fail_main.sx" \
+    "aarch64-none|aarch64-unknown-none-elf|$work/freestanding_fail_main.sx" \
+    "x86_64-uefi|x86_64-unknown-uefi|$work/freestanding_fail_main.sx"; do
+    IFS='|' read -r sx_tgt ll_tgt src_path <<< "$spec"
+    cid="fs_$(printf '%s' "$sx_tgt" | tr '/.-' '___')"
+    "$SX_BIN" ir-bin --target "$sx_tgt" "$src_path" -o "$work/${cid}.sir" >/dev/null
+    "$work/sx-llvm" --target "$sx_tgt" "$work/${cid}.sir" -o "$work/${cid}.ll"
+    if grep -q "sx_trace_" "$work/${cid}.ll"; then
+        echo "FAIL freestanding-main/$sx_tgt: emitted sx_trace reference on freestanding target" >&2
+        exit 1
+    fi
+    if ! grep -q "ret i32 1" "$work/${cid}.ll"; then
+        echo "FAIL freestanding-main/$sx_tgt: missing 'ret i32 1' on error path" >&2
+        exit 1
+    fi
+    if [ -n "$OPT" ]; then
+        "$OPT" --passes=verify -disable-output "$work/${cid}.ll"
+    fi
+    "$CLANG" -Wno-override-module -target "$ll_tgt" -O0 -c "$work/${cid}.ll" -o /dev/null
+    "$CLANG" -Wno-override-module -target "$ll_tgt" -O2 -c "$work/${cid}.ll" -o /dev/null
+    freestanding_ok=$((freestanding_ok + 1))
+done
+"$SX_BIN" ir-bin --target x86_64-linux "$work/freestanding_fail_main.sx" -o "$work/fs_hosted.sir" >/dev/null
+"$work/sx-llvm" --target x86_64-linux "$work/fs_hosted.sir" -o "$work/fs_hosted.ll"
+if ! grep -q "call void @sx_trace_report_unhandled" "$work/fs_hosted.ll"; then
+    echo "FAIL freestanding-main/hosted: hosted target missing @sx_trace_report_unhandled" >&2
+    exit 1
+fi
+freestanding_ok=$((freestanding_ok + 1))
+echo "llvm_parity [freestanding failable main]: ${freestanding_ok}/${freestanding_ok} OK"
+
+# Target function attributes on every defined function.
+check_define_attrs() {
+    local label="$1" ll_file="$2" want_csv="$3" forbid_csv="$4"
+    local defs
+    defs="$(grep '^define ' "$ll_file" || true)"
+    if [ -z "$defs" ]; then
+        echo "FAIL attrs/$label: no defined functions in $ll_file" >&2
+        exit 1
+    fi
+    local line
+    while IFS= read -r line; do
+        if [ -n "$want_csv" ]; then
+            IFS=',' read -ra wants <<< "$want_csv"
+            for attr in "${wants[@]}"; do
+                if [[ "$line" != *"$attr"* ]]; then
+                    echo "FAIL attrs/$label: missing '$attr' on: $line" >&2
+                    exit 1
+                fi
+            done
+        fi
+        if [ -n "$forbid_csv" ]; then
+            IFS=',' read -ra forbids <<< "$forbid_csv"
+            for attr in "${forbids[@]}"; do
+                if [[ "$line" == *"$attr"* ]]; then
+                    echo "FAIL attrs/$label: unexpected '$attr' on: $line" >&2
+                    exit 1
+                fi
+            done
+        fi
+    done <<< "$defs"
+}
+
+attrs_ok=0
+"$work/sx-llvm" --target x86_64-none \
+    "$work/x86_64_none_platform_an_x86_64_none_kernel_calls_an_abi_win64_function_by_the_microsoft_x64_convention_sx.sir" \
+    -o "$work/attrs_x86_none.ll"
+check_define_attrs "x86_64-none" "$work/attrs_x86_none.ll" "noredzone" '"no-stack-arg-probe","no-builtins"'
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/attrs_x86_none.ll"
+attrs_ok=$((attrs_ok + 1))
+
+"$work/sx-llvm" --target x86_64-none --no-builtins \
+    "$work/x86_64_none_platform_an_x86_64_none_kernel_calls_an_abi_win64_function_by_the_microsoft_x64_convention_sx.sir" \
+    -o "$work/attrs_x86_none_nb.ll"
+check_define_attrs "x86_64-none+no-builtins" "$work/attrs_x86_none_nb.ll" 'noredzone,"no-builtins"' '"no-stack-arg-probe"'
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/attrs_x86_none_nb.ll"
+"$CLANG" -Wno-override-module -target x86_64-unknown-none-elf -O0 -c "$work/attrs_x86_none_nb.ll" -o /dev/null
+"$CLANG" -Wno-override-module -target x86_64-unknown-none-elf -O2 -c "$work/attrs_x86_none_nb.ll" -o /dev/null
+attrs_ok=$((attrs_ok + 1))
+
+"$work/sx-llvm" --target x86_64-uefi \
+    "$work/x86_64_uefi_platform_a_uefi_application_takes_the_firmware_tables_by_the_microsoft_x64_convention_sx.sir" \
+    -o "$work/attrs_uefi.ll"
+check_define_attrs "x86_64-uefi" "$work/attrs_uefi.ll" '"no-stack-arg-probe"' 'noredzone,"no-builtins"'
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/attrs_uefi.ll"
+attrs_ok=$((attrs_ok + 1))
+
+"$work/sx-llvm" --target x86_64-uefi --no-builtins \
+    "$work/x86_64_uefi_platform_a_uefi_application_takes_the_firmware_tables_by_the_microsoft_x64_convention_sx.sir" \
+    -o "$work/attrs_uefi_nb.ll"
+check_define_attrs "x86_64-uefi+no-builtins" "$work/attrs_uefi_nb.ll" '"no-stack-arg-probe","no-builtins"' 'noredzone'
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/attrs_uefi_nb.ll"
+"$CLANG" -Wno-override-module -target x86_64-unknown-uefi -O0 -c "$work/attrs_uefi_nb.ll" -o /dev/null
+"$CLANG" -Wno-override-module -target x86_64-unknown-uefi -O2 -c "$work/attrs_uefi_nb.ll" -o /dev/null
+attrs_ok=$((attrs_ok + 1))
+
+"$work/sx-llvm" --target aarch64-none \
+    "$work/aarch64_none_comptime_a_bare_metal_target_is_os_none_and_records_no_error_trace_sx.sir" \
+    -o "$work/attrs_a64_none.ll"
+check_define_attrs "aarch64-none" "$work/attrs_a64_none.ll" "" 'noredzone,"no-stack-arg-probe","no-builtins"'
+attrs_ok=$((attrs_ok + 1))
+
+"$work/sx-llvm" --target x86_64-sox \
+    "$work/x86_64_none_platform_an_x86_64_none_kernel_calls_an_abi_win64_function_by_the_microsoft_x64_convention_sx.sir" \
+    -o "$work/attrs_x86_sox.ll"
+check_define_attrs "x86_64-sox" "$work/attrs_x86_sox.ll" "" 'noredzone,"no-stack-arg-probe","no-builtins"'
+attrs_ok=$((attrs_ok + 1))
+
+"$work/sx-llvm" --target x86_64-linux --no-builtins \
+    "$work/x86_64_linux_vectors_a_wide_vector_crosses_a_call_into_a_cpu_enable_function_sx.sir" \
+    -o "$work/attrs_cpu_probe_nb.ll"
+if ! grep -q '^define internal i64 @__sx_cpu_probe()' "$work/attrs_cpu_probe_nb.ll"; then
+    echo "FAIL attrs/cpu-probe: missing @__sx_cpu_probe definition" >&2
+    exit 1
+fi
+check_define_attrs "cpu-probe+no-builtins" "$work/attrs_cpu_probe_nb.ll" '"no-builtins"' 'noredzone,"no-stack-arg-probe"'
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/attrs_cpu_probe_nb.ll"
+attrs_ok=$((attrs_ok + 1))
+
+"$work/sx-llvm" --target aarch64-apple-macos --no-builtins \
+    "$work/ffi_ffi_objc_1328_ffi_objc_call_02_void_return_sx.sir" \
+    -o "$work/attrs_objc_nb.ll"
+if ! grep -q '^define internal void @__sx_objc_selector_init()' "$work/attrs_objc_nb.ll"; then
+    echo "FAIL attrs/objc-ctor: missing @__sx_objc_selector_init definition" >&2
+    exit 1
+fi
+check_define_attrs "objc-ctor+no-builtins" "$work/attrs_objc_nb.ll" '"no-builtins"' 'noredzone,"no-stack-arg-probe"'
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/attrs_objc_nb.ll"
+attrs_ok=$((attrs_ok + 1))
+echo "llvm_parity [target function attributes]: ${attrs_ok}/${attrs_ok} OK"
+
+# Constant immediate coercion in LLVM intrinsic wrappers.
+cat > "$work/sir_imm_coerce.sx" << 'EOF'
+@import "modules/std.sx";
+@import "compiler/cpu_features.sx";
+@import "compiler/ir/sir.sx";
+@import "compiler/ir/types.sx";
+@import "compiler/ir/module.sx";
+@import "compiler/ir/serialize.sx";
+
+main :: () {
+    args := cli.osArgs();
+    defer mem.free(context.allocator, args);
+    m := ir_mod.IrModule.init(8);
+    b := ir_mod.Builder.init(*m);
+
+    vecI64 := m.types.vectorOf(ir_types.TYPE_I64, 2);
+    aesIntr := sir.FuncRec{
+        name = m.types.internString("aeskeygenassist"),
+        ret = vecI64,
+        isExtern = true,
+        linkage = .internal,
+        llvmIntrinsic = m.types.internString("llvm.x86.aesni.aeskeygenassist"),
+        llvmImmMask = 2,
+    };
+    aesIntr.params.append(.{ name = m.types.internString("a"), ty = vecI64 });
+    aesIntr.params.append(.{ name = m.types.internString("rcon"), ty = ir_types.TYPE_I8 });
+    if idx := cpu_features.lookupLlvmIndex(.x86, "aes") {
+        aesIntr.cpuFeatures.append(idx as u16);
+    }
+    aesFid := m.addFunc(aesIntr);
+
+    vecF32 := m.types.vectorOf(ir_types.TYPE_F32, 4);
+    roundIntr := sir.FuncRec{
+        name = m.types.internString("roundss"),
+        ret = vecF32,
+        isExtern = true,
+        linkage = .internal,
+        llvmIntrinsic = m.types.internString("llvm.x86.sse41.round.ss"),
+        llvmImmMask = 4,
+    };
+    roundIntr.params.append(.{ name = m.types.internString("a"), ty = vecF32 });
+    roundIntr.params.append(.{ name = m.types.internString("b"), ty = vecF32 });
+    roundIntr.params.append(.{ name = m.types.internString("mode"), ty = ir_types.TYPE_I32 });
+    if idx := cpu_features.lookupLlvmIndex(.x86, "sse4.1") {
+        roundIntr.cpuFeatures.append(idx as u16);
+    }
+    roundFid := m.addFunc(roundIntr);
+
+    noBlockParams : [0]u32 = .[];
+
+    p1 : [1]sir.ParamRec = .[ .{ name = m.types.internString("v"), ty = vecI64 } ];
+    f1 := m.declareFunc("keygen", p1[0..1], vecI64, false, .default_cc, .external);
+    _ = b.enterFunction(f1);
+    b.switchToBlock(b.appendBlock("entry", noBlockParams[0..0]));
+    imm64 := b.constInt(ir_types.TYPE_I64, 3);
+    a1 : [2]u32 = .[ 0, imm64 ];
+    b.ret(b.callLlvmIntrinsic(vecI64, aesFid, a1[0..2]));
+
+    p2 : [2]sir.ParamRec = .[
+        .{ name = m.types.internString("a"), ty = vecF32 },
+        .{ name = m.types.internString("b"), ty = vecF32 },
+    ];
+    f2 := m.declareFunc("round1", p2[0..2], vecF32, false, .default_cc, .external);
+    _ = b.enterFunction(f2);
+    b.switchToBlock(b.appendBlock("entry", noBlockParams[0..0]));
+    imm8 := b.constInt(ir_types.TYPE_I8, 2);
+    a2 : [3]u32 = .[ 0, 1, imm8 ];
+    b.ret(b.callLlvmIntrinsic(vecF32, roundFid, a2[0..3]));
+
+    bytes := ir_ser.encodeModule(*m);
+    fs.writeFile(args[1], bytes.items) catch process.exit(1);
+}
+EOF
+"$SX_BIN" build "$work/sir_imm_coerce.sx" -o "$work/sir_imm_coerce" >/dev/null
+"$work/sir_imm_coerce" "$work/imm_coerce.sir"
+"$work/sx-llvm" --target x86_64-none --no-builtins "$work/imm_coerce.sir" -o "$work/imm_coerce.ll"
+imm_ok=0
+if ! grep -q '@__sx_intrinsic\.llvm\.x86\.aesni\.aeskeygenassist\.1_3' "$work/imm_coerce.ll" || \
+   ! grep -q 'call <2 x i64> @llvm\.x86\.aesni\.aeskeygenassist(<2 x i64> %p0, i8 3)' "$work/imm_coerce.ll"; then
+    echo "FAIL imm-coerce: missing folded i64->i8 immediate call" >&2
+    exit 1
+fi
+imm_ok=$((imm_ok + 1))
+if ! grep -q '@__sx_intrinsic\.llvm\.x86\.sse41\.round\.ss\.2_2' "$work/imm_coerce.ll" || \
+   ! grep -q 'call <4 x float> @llvm\.x86\.sse41\.round\.ss(<4 x float> %p0, <4 x float> %p1, i32 2)' "$work/imm_coerce.ll"; then
+    echo "FAIL imm-coerce: missing folded i8->i32 immediate call" >&2
+    exit 1
+fi
+imm_ok=$((imm_ok + 1))
+check_define_attrs "imm-wrapper+x86_64-none+no-builtins" "$work/imm_coerce.ll" 'noredzone,"no-builtins"' '"no-stack-arg-probe"'
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/imm_coerce.ll"
+"$CLANG" -Wno-override-module -target x86_64-unknown-none-elf -O0 -c "$work/imm_coerce.ll" -o /dev/null
+"$CLANG" -Wno-override-module -target x86_64-unknown-none-elf -O2 -c "$work/imm_coerce.ll" -o /dev/null
+echo "llvm_parity [LLVM intrinsic ImmArg constant folding]: ${imm_ok}/${imm_ok} OK"
+
+# Single memory-resident block-param edge staging on self-aliasing.
+cat > "$work/sir_resident_self_alias.sx" << 'EOF'
+@import "modules/std.sx";
+@import "compiler/ir/sir.sx";
+@import "compiler/ir/types.sx";
+@import "compiler/ir/module.sx";
+@import "compiler/ir/serialize.sx";
+
+main :: () {
+    args := cli.osArgs();
+    defer mem.free(context.allocator, args);
+    m := ir_mod.IrModule.init(8);
+    b := ir_mod.Builder.init(*m);
+
+    bigTy := m.types.arrayOf(ir_types.TYPE_I64, 10, null);
+    optBigTy := m.types.optionalOf(bigTy);
+
+    fnParams : [3]sir.ParamRec = .[
+        .{ name = m.types.internString("opt"), ty = optBigTy },
+        .{ name = m.types.internString("cond"), ty = ir_types.TYPE_BOOL },
+        .{ name = m.types.internString("init"), ty = bigTy },
+    ];
+    fid := m.declareFunc("loop_step", fnParams[0..3], bigTy, false, .default_cc, .external);
+    _ = b.enterFunction(fid);
+
+    noParams : [0]u32 = .[];
+    entryBlk := b.appendBlock("entry", noParams[0..0]);
+    hdrParams : [1]u32 = .[ bigTy ];
+    hdrBlk := b.appendBlock("hdr", hdrParams[0..1]);
+    exitBlk := b.appendBlock("exit", noParams[0..0]);
+
+    b.switchToBlock(entryBlk);
+    initArg : [1]u32 = .[ 2 ];
+    b.br(hdrBlk, initArg[0..1]);
+
+    b.switchToBlock(hdrBlk);
+    cur := b.blockParam(bigTy, hdrBlk, 0);
+    next := b.emitInst(sir.InstRec{ op = .optional_coalesce, ty = bigTy, a = 0, b = cur });
+    nextArg : [1]u32 = .[ next ];
+    b.condBr(1, hdrBlk, nextArg[0..1], exitBlk, noParams[0..0]);
+
+    b.switchToBlock(exitBlk);
+    b.ret(cur);
+
+    outerTy := m.types.arrayOf(bigTy, 2, null);
+    gepParams : [4]sir.ParamRec = .[
+        .{ name = m.types.internString("nextOuter"), ty = outerTy },
+        .{ name = m.types.internString("cond"), ty = ir_types.TYPE_BOOL },
+        .{ name = m.types.internString("initOuter"), ty = outerTy },
+        .{ name = m.types.internString("initInner"), ty = bigTy },
+    ];
+    gid := m.declareFunc("gep_step", gepParams[0..4], bigTy, false, .default_cc, .external);
+    _ = b.enterFunction(gid);
+    gEntry := b.appendBlock("entry", noParams[0..0]);
+    gHdrParams : [2]u32 = .[ outerTy, bigTy ];
+    gHdr := b.appendBlock("hdr", gHdrParams[0..2]);
+    gExit := b.appendBlock("exit", noParams[0..0]);
+
+    b.switchToBlock(gEntry);
+    gInitArgs : [2]u32 = .[ 2, 3 ];
+    b.br(gHdr, gInitArgs[0..2]);
+
+    b.switchToBlock(gHdr);
+    curOuter := b.blockParam(outerTy, gHdr, 0);
+    curInner := b.blockParam(bigTy, gHdr, 1);
+    oneRef := b.constInt(ir_types.TYPE_I64, 1);
+    subInner := b.indexGet(bigTy, curOuter, oneRef);
+    gBackArgs : [2]u32 = .[ 0, subInner ];
+    b.condBr(1, gHdr, gBackArgs[0..2], gExit, noParams[0..0]);
+
+    b.switchToBlock(gExit);
+    b.ret(curInner);
+
+    bytes := ir_ser.encodeModule(*m);
+    fs.writeFile(args[1], bytes.items) catch process.exit(1);
+}
+EOF
+"$SX_BIN" build "$work/sir_resident_self_alias.sx" -o "$work/sir_resident_self_alias" >/dev/null
+"$work/sir_resident_self_alias" "$work/resident_self_alias.sir"
+"$work/sx-llvm" "$work/resident_self_alias.sir" -o "$work/resident_self_alias.ll"
+alias_ok=0
+awk '/^define .* @loop_step\(/,/^\}/' "$work/resident_self_alias.ll" > "$work/loop_step.ll"
+edge0_copies="$(awk '/^edge\.0:/,/^edge\.1:|^\}/' "$work/loop_step.ll" | grep -c '@llvm\.memcpy')"
+edge1_copies="$(awk '/^edge\.1:/,/^\}/' "$work/loop_step.ll" | grep -c '@llvm\.memcpy')"
+if [ "$edge0_copies" -ne 1 ] || [ "$edge1_copies" -ne 2 ]; then
+    echo "FAIL resident-self-alias/loop_step: expected edge.0=1 copy and edge.1=2 staged copies, got edge.0=$edge0_copies edge.1=$edge1_copies" >&2
+    cat "$work/loop_step.ll" >&2
+    exit 1
+fi
+alias_ok=$((alias_ok + 1))
+awk '/^define .* @gep_step\(/,/^\}/' "$work/resident_self_alias.ll" > "$work/gep_step.ll"
+gedge0_copies="$(awk '/^edge\.0:/,/^edge\.1:|^\}/' "$work/gep_step.ll" | grep -c '@llvm\.memcpy')"
+gedge1_copies="$(awk '/^edge\.1:/,/^\}/' "$work/gep_step.ll" | grep -c '@llvm\.memcpy')"
+if [ "$gedge0_copies" -ne 2 ] || [ "$gedge1_copies" -ne 3 ]; then
+    echo "FAIL resident-self-alias/gep_step: expected edge.0=2 copies and edge.1=3 staged copies, got edge.0=$gedge0_copies edge.1=$gedge1_copies" >&2
+    cat "$work/gep_step.ll" >&2
+    exit 1
+fi
+alias_ok=$((alias_ok + 1))
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/resident_self_alias.ll"
+"$CLANG" -Wno-override-module -O0 -c "$work/resident_self_alias.ll" -o /dev/null
+"$CLANG" -Wno-override-module -O2 -c "$work/resident_self_alias.ll" -o /dev/null
+echo "llvm_parity [single resident block-param self-aliasing]: ${alias_ok}/${alias_ok} OK"
+
 # Negative rejection tests.
+reject_ok=0
 check_reject() {
     local label="$1" needle="$2"
     shift 2
@@ -341,6 +752,7 @@ check_reject() {
         echo "FAIL reject/$label: rc=$rc out=$out (expected non-zero containing '$needle')" >&2
         exit 1
     fi
+    reject_ok=$((reject_ok + 1))
 }
 
 : > "$work/neg_empty.sir"
@@ -366,7 +778,16 @@ check_reject "trailing-bytes" "trailing bytes after SIR module" "$work/neg_trail
 check_reject "bad-target" "unsupported target triple" --target sparc64-unknown-solaris "$sample_sir" -o "$work/neg.ll"
 check_reject "missing-output" "usage:" "$sample_sir"
 
-"$SX_BIN" ir-bin --target aarch64-unknown-linux-android21 examples/ffi-jni/1401-ffi-jni-call-02-void.sx -o "$work/neg_jni.sir" >/dev/null
-check_reject "unsupported-op" "unsupported opcode: jni_msg_send" --target aarch64-unknown-linux-android21 "$work/neg_jni.sir" -o "$work/neg.ll"
+"$SX_BIN" build tests/fixtures/sir_poison_module.sx -o "$work/sir_poison_module" >/dev/null
+"$work/sir_poison_module" "$work/neg_poison.sir"
+check_reject "unsupported-op" "unsupported opcode: poison" "$work/neg_poison.sir" -o "$work/neg.ll"
 
-echo "llvm_parity [negative rejection]: 9/9 checks OK"
+"$SX_BIN" build tests/fixtures/sir_jni_missing_target.sx -o "$work/sir_jni_missing_target" >/dev/null
+"$work/sir_jni_missing_target" "$work/neg_jni_target.sir"
+check_reject "jni-missing-target" "jni_msg_send requires a target" "$work/neg_jni_target.sir" -o "$work/neg.ll"
+
+"$SX_BIN" build tests/fixtures/sir_jni_class_static_no_cache.sx -o "$work/sir_jni_class_static_no_cache" >/dev/null
+"$work/sir_jni_class_static_no_cache" "$work/neg_jni_class_static.sir"
+check_reject "jni-class-static-no-cache" "jni_msg_send class_static requires a cache key" "$work/neg_jni_class_static.sir" -o "$work/neg.ll"
+
+echo "llvm_parity [negative rejection]: ${reject_ok}/${reject_ok} checks OK"

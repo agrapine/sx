@@ -59,6 +59,34 @@ driver_cli :: scope {
         writeFd: i32;
     }
 
+    private LinkOpts :: struct {
+        libPaths: List(string) = .{};
+        frameworks: List(string) = .{};
+        frameworkPaths: List(string) = .{};
+        linkFlags: List(string) = .{};
+
+        deinit :: (self: *LinkOpts) {
+            self.libPaths.deinit();
+            self.frameworks.deinit();
+            self.frameworkPaths.deinit();
+            self.linkFlags.deinit();
+        }
+
+        hasAny :: (self: *LinkOpts) -> bool {
+            return self.libPaths.len > 0 or self.frameworks.len > 0 or self.frameworkPaths.len > 0 or self.linkFlags.len > 0;
+        }
+    }
+
+    private RuntimeShims :: struct {
+        jniEnvTl: bool = false;
+        trace: bool = false;
+        fiber: bool = false;
+
+        anyNeeded :: (self: *RuntimeShims) -> bool {
+            return self.jniEnvTl or self.trace or self.fiber;
+        }
+    }
+
     NulRead :: enum {
         ok: string;
         eof;
@@ -868,8 +896,10 @@ driver_cli :: scope {
     private runClangLink :: (
         objects: []string,
         output: string,
+        libPaths: []string,
         libraries: []string,
         frameworks: []string,
+        frameworkPaths: []string,
         flags: []string,
         tgt: *llvm_target.TargetInfo,
         explicitTarget: bool,
@@ -882,7 +912,7 @@ driver_cli :: scope {
         clangPath := cimport.findClang() ?? return "cannot find clang (set CLANG or install clang-22)";
         defer mem.free(context.allocator, clangPath);
 
-        ownedArgs := List(string).withCapacity(libraries.len + 4);
+        ownedArgs := List(string).withCapacity(libPaths.len + libraries.len + 4);
         defer {
             oi : i64 = 0;
             while oi < ownedArgs.len {
@@ -892,7 +922,7 @@ driver_cli :: scope {
             ownedArgs.deinit();
         }
 
-        cargs := List(string).withCapacity(16 + objects.len + libraries.len + frameworks.len * 2 + flags.len);
+        cargs := List(string).withCapacity(16 + objects.len + libPaths.len + libraries.len + frameworks.len * 2 + frameworkPaths.len * 2 + flags.len);
         defer cargs.deinit();
         cargs.append(clangPath);
 
@@ -932,6 +962,14 @@ driver_cli :: scope {
             }
         }
 
+        lpi : i64 = 0;
+        while lpi < libPaths.len {
+            lpflag := concat("-L", libPaths[lpi]);
+            ownedArgs.append(lpflag);
+            cargs.append(lpflag);
+            lpi += 1;
+        }
+
         if libraries.len > 0 and !explicitTarget and tgt.os != .ios {
             inline if @host.os == .macos {
                 inline if @host.arch == .aarch64 {
@@ -959,6 +997,12 @@ driver_cli :: scope {
         }
 
         if tgt.os == .macos or tgt.os == .ios {
+            fpi : i64 = 0;
+            while fpi < frameworkPaths.len {
+                cargs.append("-F");
+                cargs.append(frameworkPaths[fpi]);
+                fpi += 1;
+            }
             fi : i64 = 0;
             while fi < frameworks.len {
                 cargs.append("-framework");
@@ -986,13 +1030,21 @@ driver_cli :: scope {
         tgt: llvm_target.TargetInfo;
         explicitTarget: bool;
         optFlag: string;
+        linkOpts: *LinkOpts;
         hasCpp: bool;
+        emitObjPath: ?string = null;
         tmpSeq: *i64;
         emittedObjs: List(string) = .{};
     }
 
     private llvmEmitObjectHook :: (raw: *void) -> sema_ctx.BuildEmitResult {
         hc := @reinterpret(*LlvmBuildHooksCtx, raw);
+        if keepPath := hc.emitObjPath {
+            if errMsg := compileLlToObj(hc.decoded, *hc.tgt, hc.explicitTarget, hc.optFlag, keepPath, hc.tmpSeq) {
+                return .err(errMsg);
+            }
+            return .ok(keepPath);
+        }
         tmpBase := cimport.nextTempPath("obj", hc.tmpSeq);
         objPath := concat(tmpBase, ".o");
         mem.free(context.allocator, tmpBase);
@@ -1012,12 +1064,42 @@ driver_cli :: scope {
             linkTgt = llvm_target.resolve(req.target) ?? return concat("comptime link: unsupported target triple: ", req.target);
             useExplicitTarget = true;
         }
+        libraries := List(string).withCapacity(req.libraries.len + 1);
+        defer libraries.deinit();
+        frameworks := List(string).withCapacity(req.frameworks.len + 4);
+        defer frameworks.deinit();
+        frameworkPaths := List(string).withCapacity(hc.linkOpts.frameworkPaths.len);
+        defer frameworkPaths.deinit();
+        collectLinkInputs(
+            hc.decoded,
+            hc.linkOpts,
+            *linkTgt,
+            req.libraries,
+            req.frameworks,
+            *libraries,
+            *frameworks,
+            *frameworkPaths,
+        );
+        mergedFlags := List(string).withCapacity(hc.linkOpts.linkFlags.len + req.flags.len);
+        defer mergedFlags.deinit();
+        fi : i64 = 0;
+        while fi < hc.linkOpts.linkFlags.len {
+            mergedFlags.append(hc.linkOpts.linkFlags.items[fi]);
+            fi += 1;
+        }
+        fi = 0;
+        while fi < req.flags.len {
+            mergedFlags.append(req.flags[fi]);
+            fi += 1;
+        }
         return runClangLink(
             req.objects,
             req.output,
-            req.libraries,
-            req.frameworks,
-            req.flags,
+            hc.linkOpts.libPaths.items,
+            libraries.items,
+            frameworks.items,
+            frameworkPaths.items,
+            mergedFlags.items,
             *linkTgt,
             useExplicitTarget,
             hc.hasCpp,
@@ -1092,6 +1174,150 @@ driver_cli :: scope {
         return copyExecutableFile(req.objects[0], req.output);
     }
 
+    private canonicalSirType :: (m: *sir.Module, ty: u32) -> u32 {
+        cur := ty;
+        steps : i64 = 0;
+        while steps < 16 and (cur as i64) < m.types.len {
+            next := m.types.items[cur as i64].canonicalTy;
+            if next == cur or (next as i64) >= m.types.len { return cur; }
+            cur = next;
+            steps += 1;
+        }
+        return cur;
+    }
+
+    private isFailableReturnType :: (m: *sir.Module, ty: u32) -> bool {
+        c := canonicalSirType(m, ty);
+        if (c as i64) >= m.types.len { return false; }
+        tr : *sir.TypeRec = *m.types.items[c as i64];
+        if tr.kind == .error_ty or tr.kind == .failable { return true; }
+        if tr.kind == .struct_ty and tr.fields.len > 0 {
+            lastTy := canonicalSirType(m, tr.fields.items[tr.fields.len - 1].ty);
+            if (lastTy as i64) < m.types.len and m.types.items[lastTy as i64].kind == .error_ty {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private isFreestandingOs :: (os: llvm_target.Os) -> bool {
+        return os == .none or os == .sox or os == .uefi;
+    }
+
+    private detectRuntimeShims :: (m: *sir.Module, targetOs: llvm_target.Os) -> RuntimeShims {
+        out := RuntimeShims{};
+        if m.funcs.len == 0 { return out; }
+
+        usedGlobals, usedFuncs := llvm_emit.collectUsed(m);
+        defer usedGlobals.deinit();
+        defer usedFuncs.deinit();
+
+        i : i64 = 0;
+        while i < m.funcs.len {
+            f : *sir.FuncRec = *m.funcs.items[i];
+            nm := if (f.name as i64) < m.strings.len then m.strings.items[f.name as i64] else "";
+            if f.isExtern {
+                if usedFuncs.items[i] {
+                    if slice.startsWith(nm, "sx_jni_env_tl_") { out.jniEnvTl = true; }
+                    if slice.startsWith(nm, "sx_trace_") { out.trace = true; }
+                    if slice.startsWith(nm, "sx_fiber_") { out.fiber = true; }
+                }
+            } else if f.emittedBody {
+                if slice.equal(nm, "main") and !isFreestandingOs(targetOs) and isFailableReturnType(m, f.ret) {
+                    out.trace = true;
+                }
+                if !out.trace and f.blocks.len > 0 {
+                    liveBlks := llvm_emit.compiledBlocks(f);
+                    bi : i64 = 0;
+                    while bi < f.blocks.len and !out.trace {
+                        if !liveBlks.items[bi] {
+                            bi += 1;
+                            continue;
+                        }
+                        blk : *sir.BlockRec = *f.blocks.items[bi];
+                        ii : i64 = 0;
+                        while ii < blk.insts.len {
+                            if blk.insts.items[ii].op == .trace_frame {
+                                out.trace = true;
+                                break;
+                            }
+                            ii += 1;
+                        }
+                        bi += 1;
+                    }
+                    liveBlks.deinit();
+                }
+            }
+            i += 1;
+        }
+        return out;
+    }
+
+    private resolveStdlibFile :: (graph: *imports.ProgramGraph, relPath: string) -> ?string {
+        si : i64 = 0;
+        while si < graph.stdlibPaths.len {
+            joined := imports.joinPath(graph.stdlibPaths.items[si], relPath);
+            cand := imports.canonicalizePath(joined, graph.cwd);
+            mem.free(context.allocator, joined);
+            if imports.isRegularFile(cand) { return cand; }
+            mem.free(context.allocator, cand);
+            si += 1;
+        }
+        return null;
+    }
+
+    private appendRuntimeShimUnit :: (
+        graph: *imports.ProgramGraph,
+        relPath: string,
+        outUnits: *List(cimport.CImportUnit),
+        outOwnedPaths: *List(string),
+    ) {
+        resolved := resolveStdlibFile(graph, relPath) ?? fail(concat("cannot locate runtime C shim in stdlib: ", relPath));
+        outOwnedPaths.append(resolved);
+        srcs := List(string).withCapacity(1);
+        srcs.append(resolved);
+        outUnits.append(cimport.CImportUnit{ sources = srcs });
+    }
+
+    private buildCompileUnits :: (
+        graph: *imports.ProgramGraph,
+        decoded: *sir.Module,
+        targetOs: llvm_target.Os,
+        outUnits: *List(cimport.CImportUnit),
+        outOwnedPaths: *List(string),
+    ) {
+        ui : i64 = 0;
+        while ui < graph.cImportUnits.len {
+            outUnits.append(graph.cImportUnits.items[ui]);
+            ui += 1;
+        }
+        shims := detectRuntimeShims(decoded, targetOs);
+        if shims.jniEnvTl {
+            appendRuntimeShimUnit(graph, "vendors/sx_jni_runtime/sx_jni_env_tl.c", outUnits, outOwnedPaths);
+        }
+        if shims.trace {
+            appendRuntimeShimUnit(graph, "vendors/sx_trace_runtime/sx_trace.c", outUnits, outOwnedPaths);
+        }
+        if shims.fiber {
+            appendRuntimeShimUnit(graph, "vendors/sx_fiber_runtime/sx_fiber.c", outUnits, outOwnedPaths);
+        }
+    }
+
+    private freeShimCompileUnits :: (baseCount: i64, units: *List(cimport.CImportUnit), ownedPaths: *List(string)) {
+        i := baseCount;
+        while i < units.len {
+            units.items[i].sources.deinit();
+            i += 1;
+        }
+        units.deinit();
+        pi : i64 = 0;
+        while pi < ownedPaths.len {
+            mem.free(context.allocator, ownedPaths.items[pi]);
+            pi += 1;
+        }
+        ownedPaths.deinit();
+    }
+
     private runNativeBuild :: (
         decoded: *sir.Module,
         graph: *imports.ProgramGraph,
@@ -1099,10 +1325,18 @@ driver_cli :: scope {
         chosenArch: Arch,
         dstPath: string,
         triple: string,
+        linkOpts: *LinkOpts,
         tmpSeq: *i64,
     ) {
         if cimport.hasSources(graph.cImportUnits.items) {
             fail("native backend does not support linking @import c @source files. Use build --backend llvm");
+        }
+        shims := detectRuntimeShims(decoded, .linux);
+        if shims.anyNeeded() {
+            fail("native backend does not support linking C runtime shims. Use build --backend llvm");
+        }
+        if linkOpts.hasAny() {
+            fail("native backend does not support linker flags, library paths, or frameworks. Use build --backend llvm");
         }
         ensureParentDir(dstPath);
         if low.ctx.postLinkCallback == null and low.ctx.getBuildOptString("bundlePath") == null {
@@ -1129,22 +1363,77 @@ driver_cli :: scope {
         }
     }
 
+    private appendUniqueString :: (out: *List(string), s: string) {
+        if s.len == 0 { return; }
+        i : i64 = 0;
+        while i < out.len {
+            if slice.equal(out.items[i], s) { return; }
+            i += 1;
+        }
+        out.append(s);
+    }
+
+    private collectLinkInputs :: (
+        decoded: *sir.Module,
+        linkOpts: *LinkOpts,
+        tgt: *llvm_target.TargetInfo,
+        baseLibraries: []string,
+        baseFrameworks: []string,
+        outLibraries: *List(string),
+        outFrameworks: *List(string),
+        outFrameworkPaths: *List(string),
+    ) {
+        li : i64 = 0;
+        while li < baseLibraries.len {
+            appendUniqueString(outLibraries, baseLibraries[li]);
+            li += 1;
+        }
+        if tgt.os == .macos or tgt.os == .ios {
+            fi : i64 = 0;
+            while fi < baseFrameworks.len {
+                appendUniqueString(outFrameworks, baseFrameworks[fi]);
+                fi += 1;
+            }
+            cfi : i64 = 0;
+            while cfi < linkOpts.frameworks.len {
+                appendUniqueString(outFrameworks, linkOpts.frameworks.items[cfi]);
+                cfi += 1;
+            }
+            fpi : i64 = 0;
+            while fpi < linkOpts.frameworkPaths.len {
+                appendUniqueString(outFrameworkPaths, linkOpts.frameworkPaths.items[fpi]);
+                fpi += 1;
+            }
+            if decoded.usesObjc {
+                appendUniqueString(outLibraries, "objc");
+            }
+        }
+    }
+
     private linkLlvmToExe :: (
         decoded: *sir.Module,
         graph: *imports.ProgramGraph,
+        low: *sema_lower.LoweredProgram,
         tgt: *llvm_target.TargetInfo,
         explicitTarget: bool,
         optFlag: string,
+        useCache: bool,
+        linkOpts: *LinkOpts,
         dstPath: string,
         tmpSeq: *i64,
     ) {
-        cRes := cimport.compileSourcesForLink(graph.cImportUnits.items, tgt, explicitTarget, optFlag, tmpSeq);
+        allUnits := List(cimport.CImportUnit).withCapacity(graph.cImportUnits.len + 3);
+        ownedShimPaths := List(string).withCapacity(3);
+        buildCompileUnits(graph, decoded, tgt.os, *allUnits, *ownedShimPaths);
+        cRes := cimport.compileSourcesForLink(allUnits.items, tgt, explicitTarget, optFlag, useCache, tmpSeq);
+        freeShimCompileUnits(graph.cImportUnits.len, *allUnits, *ownedShimPaths);
+
         compiledC := cimport.CompiledObjects{};
         match cRes {
             case .ok: |objs| { compiledC = objs; }
             case .err: |msg| { fail(msg); }
         }
-        defer cimport.cleanupObjects(*compiledC.objPaths);
+        defer cimport.cleanupCompiledObjects(*compiledC);
 
         tmpBase := cimport.nextTempPath("obj", tmpSeq);
         objPath := concat(tmpBase, ".o");
@@ -1167,13 +1456,51 @@ driver_cli :: scope {
         }
         allObjs.append(objPath);
 
-        empty : [0]string = .[];
+        baseLibraries := sema_lower.collectLinkLibraries(low);
+        defer baseLibraries.deinit();
+        baseFrameworks := sema_lower.collectTargetFrameworks(low);
+        defer baseFrameworks.deinit();
+        buildFlags := low.ctx.getBuildOptStrings("linkFlags");
+        defer buildFlags.deinit();
+
+        libraries := List(string).withCapacity(baseLibraries.len + 1);
+        defer libraries.deinit();
+        frameworks := List(string).withCapacity(baseFrameworks.len + linkOpts.frameworks.len);
+        defer frameworks.deinit();
+        frameworkPaths := List(string).withCapacity(linkOpts.frameworkPaths.len);
+        defer frameworkPaths.deinit();
+        collectLinkInputs(
+            decoded,
+            linkOpts,
+            tgt,
+            baseLibraries.items,
+            baseFrameworks.items,
+            *libraries,
+            *frameworks,
+            *frameworkPaths,
+        );
+
+        mergedFlags := List(string).withCapacity(linkOpts.linkFlags.len + buildFlags.len);
+        defer mergedFlags.deinit();
+        fi : i64 = 0;
+        while fi < linkOpts.linkFlags.len {
+            mergedFlags.append(linkOpts.linkFlags.items[fi]);
+            fi += 1;
+        }
+        fi = 0;
+        while fi < buildFlags.len {
+            mergedFlags.append(buildFlags.items[fi]);
+            fi += 1;
+        }
+
         if errMsg := runClangLink(
             allObjs.items,
             dstPath,
-            empty[0..0],
-            empty[0..0],
-            empty[0..0],
+            linkOpts.libPaths.items,
+            libraries.items,
+            frameworks.items,
+            frameworkPaths.items,
+            mergedFlags.items,
             tgt,
             explicitTarget,
             compiledC.hasCpp,
@@ -1186,30 +1513,41 @@ driver_cli :: scope {
     private emitExecutable :: (
         decoded: *sir.Module,
         graph: *imports.ProgramGraph,
+        low: *sema_lower.LoweredProgram,
         chosenBackend: Backend,
         explicitNative: bool,
         chosenArch: Arch,
         llvmTgt: ?llvm_target.TargetInfo,
         explicitTarget: bool,
         optFlag: string,
+        useCache: bool,
+        linkOpts: *LinkOpts,
         dstPath: string,
         tmpSeq: *i64,
     ) {
         if chosenBackend == .native {
-            if cimport.hasSources(graph.cImportUnits.items) {
+            hasC := cimport.hasSources(graph.cImportUnits.items);
+            shims := detectRuntimeShims(decoded, .linux);
+            if hasC or shims.anyNeeded() or linkOpts.hasAny() {
                 if explicitNative {
-                    fail("native backend does not support linking @import c @source files; use --backend llvm");
+                    if hasC {
+                        fail("native backend does not support linking @import c @source files; use --backend llvm");
+                    }
+                    if shims.anyNeeded() {
+                        fail("native backend does not support linking C runtime shims; use --backend llvm");
+                    }
+                    fail("native backend does not support linker flags, library paths, or frameworks; use --backend llvm");
                 }
                 tripleStr := llvm_target.hostDefaultTriple();
                 tgt := llvm_target.resolve(tripleStr) ?? fail(concat("unsupported target triple: ", tripleStr));
-                linkLlvmToExe(decoded, graph, *tgt, false, optFlag, dstPath, tmpSeq);
+                linkLlvmToExe(decoded, graph, low, *tgt, false, optFlag, useCache, linkOpts, dstPath, tmpSeq);
                 return;
             }
             compileToNativeElf(decoded, chosenArch, dstPath);
             return;
         }
         tgt := llvmTgt?!;
-        linkLlvmToExe(decoded, graph, *tgt, explicitTarget, optFlag, dstPath, tmpSeq);
+        linkLlvmToExe(decoded, graph, low, *tgt, explicitTarget, optFlag, useCache, linkOpts, dstPath, tmpSeq);
     }
 
     private chooseBackend :: (cmd: Command, backend: ?Backend, arch: ?Arch, rawTarget: ?string) -> Backend {
@@ -1425,11 +1763,14 @@ driver_cli :: scope {
         arch : ?Arch = null;
         rawTarget : ?string = null;
         optFlag := "-O0";
+        useCache := true;
         listOnly := false;
         filters := List(string).withCapacity(4);
         defer filters.deinit();
         inputPaths := List(string).withCapacity(4);
         defer inputPaths.deinit();
+        linkOpts : LinkOpts = .{};
+        defer linkOpts.deinit();
 
         i : i64 = 2;
         while i < args.len {
@@ -1454,6 +1795,30 @@ driver_cli :: scope {
                 optFlag = parseOptValue(args[i]) ?? fail(concat("invalid --opt value: ", args[i]));
             } else if slice.equal(a, "-O0") or slice.equal(a, "-O1") or slice.equal(a, "-O2") or slice.equal(a, "-O3") {
                 optFlag = a;
+            } else if slice.equal(a, "--no-cache") {
+                useCache = false;
+            } else if slice.equal(a, "--cache") {
+                useCache = true;
+            } else if slice.equal(a, "-L") {
+                if i + 1 >= args.len { fail("-L requires a library search path"); }
+                i += 1;
+                linkOpts.libPaths.append(args[i]);
+            } else if a.len > 2 and a[0] == '-' and a[1] == 'L' {
+                linkOpts.libPaths.append(a[2..a.len]);
+            } else if slice.equal(a, "--lflags") {
+                if i + 1 >= args.len { fail("--lflags requires a value"); }
+                i += 1;
+                linkOpts.linkFlags.append(args[i]);
+            } else if slice.equal(a, "-framework") {
+                if i + 1 >= args.len { fail("-framework requires a framework name"); }
+                i += 1;
+                linkOpts.frameworks.append(args[i]);
+            } else if slice.equal(a, "-F") {
+                if i + 1 >= args.len { fail("-F requires a framework search path"); }
+                i += 1;
+                linkOpts.frameworkPaths.append(args[i]);
+            } else if a.len > 2 and a[0] == '-' and a[1] == 'F' {
+                linkOpts.frameworkPaths.append(a[2..a.len]);
             } else if slice.equal(a, "--filter") {
                 if i + 1 >= args.len { fail("--filter requires a substring pattern"); }
                 i += 1;
@@ -1648,12 +2013,15 @@ driver_cli :: scope {
                 emitExecutable(
                     *decoded,
                     *graph,
+                    *low,
                     chosenBackend,
                     backend != null or arch != null,
                     chosenArch,
                     llvmTgt,
                     rawTarget != null,
                     optFlag,
+                    useCache,
+                    *linkOpts,
                     tmpBin,
                     tmpSeq,
                 );
@@ -1926,10 +2294,15 @@ driver_cli :: scope {
         arch : ?Arch = null;
         rawTarget : ?string = null;
         optFlag := "-O0";
+        emitObj := false;
+        compileOnly := false;
+        useCache := true;
         inPath : ?string = null;
         outPath : ?string = null;
         runArgs := List(string).withCapacity(4);
         defer runArgs.deinit();
+        linkOpts : LinkOpts = .{};
+        defer linkOpts.deinit();
 
         afterDashDash := false;
         i : i64 = 2;
@@ -1970,6 +2343,34 @@ driver_cli :: scope {
                 optFlag = parseOptValue(args[i]) ?? fail(concat("invalid --opt value: ", args[i]));
             } else if slice.equal(a, "-O0") or slice.equal(a, "-O1") or slice.equal(a, "-O2") or slice.equal(a, "-O3") {
                 optFlag = a;
+            } else if slice.equal(a, "--emit-obj") {
+                emitObj = true;
+            } else if slice.equal(a, "--compile-only") {
+                compileOnly = true;
+            } else if slice.equal(a, "--no-cache") {
+                useCache = false;
+            } else if slice.equal(a, "--cache") {
+                useCache = true;
+            } else if slice.equal(a, "-L") {
+                if i + 1 >= args.len { fail("-L requires a library search path"); }
+                i += 1;
+                linkOpts.libPaths.append(args[i]);
+            } else if a.len > 2 and a[0] == '-' and a[1] == 'L' {
+                linkOpts.libPaths.append(a[2..a.len]);
+            } else if slice.equal(a, "--lflags") {
+                if i + 1 >= args.len { fail("--lflags requires a value"); }
+                i += 1;
+                linkOpts.linkFlags.append(args[i]);
+            } else if slice.equal(a, "-framework") {
+                if i + 1 >= args.len { fail("-framework requires a framework name"); }
+                i += 1;
+                linkOpts.frameworks.append(args[i]);
+            } else if slice.equal(a, "-F") {
+                if i + 1 >= args.len { fail("-F requires a framework search path"); }
+                i += 1;
+                linkOpts.frameworkPaths.append(args[i]);
+            } else if a.len > 2 and a[0] == '-' and a[1] == 'F' {
+                linkOpts.frameworkPaths.append(a[2..a.len]);
             } else if slice.equal(a, "-o") {
                 if i + 1 >= args.len { fail("-o requires an output path"); }
                 i += 1;
@@ -1981,6 +2382,13 @@ driver_cli :: scope {
                 inPath = a;
             }
             i += 1;
+        }
+
+        if emitObj and cmd != .build {
+            fail("--emit-obj is only supported for build");
+        }
+        if compileOnly and cmd != .build and cmd != .run {
+            fail("--compile-only is only supported for build and run");
         }
 
         srcPath := inPath ?? fail("missing input .sx file");
@@ -2030,7 +2438,7 @@ driver_cli :: scope {
             impTarget = targetForArch(chosenArch);
         }
 
-        loadRes := if cmd == .build and chosenBackend == .llvm then imports.loadForBuild(srcPath, impTarget, exePath) else imports.load(srcPath, impTarget, exePath);
+        loadRes := if cmd == .build and chosenBackend == .llvm and !compileOnly then imports.loadForBuild(srcPath, impTarget, exePath) else imports.load(srcPath, impTarget, exePath);
         graph := imports.ProgramGraph{ target = impTarget };
         match loadRes {
             case .ok: |g| { graph = g; }
@@ -2080,11 +2488,52 @@ driver_cli :: scope {
 
         if cmd == .build_native {
             dstPath := outPath ?? fail("missing -o <output> path");
-            runNativeBuild(*decoded, *graph, *low, chosenArch, dstPath, impTarget.triple, tmpSeq);
+            runNativeBuild(*decoded, *graph, *low, chosenArch, dstPath, impTarget.triple, *linkOpts, tmpSeq);
             return;
         }
 
         if cmd == .build {
+            if compileOnly {
+                if chosenBackend == .native {
+                    fail("native backend does not support --compile-only; use --backend llvm");
+                }
+                tgt := llvmTgt?!;
+                allUnits := List(cimport.CImportUnit).withCapacity(graph.cImportUnits.len + 3);
+                ownedShimPaths := List(string).withCapacity(3);
+                buildCompileUnits(*graph, *decoded, tgt.os, *allUnits, *ownedShimPaths);
+                firstCSrc : ?string = null;
+                ui : i64 = 0;
+                while ui < allUnits.len {
+                    if allUnits.items[ui].sources.len > 0 {
+                        firstCSrc = mem.clone(context.allocator, allUnits.items[ui].sources.items[0]);
+                        break;
+                    }
+                    ui += 1;
+                }
+                freeShimCompileUnits(graph.cImportUnits.len, *allUnits, *ownedShimPaths);
+                if csrc := firstCSrc {
+                    msg := concat("--compile-only writes the object of the sx code alone, and the program compiles the C source '", concat(csrc, "'"));
+                    mem.free(context.allocator, csrc);
+                    fail(msg);
+                }
+                ownedObjOut : ?string = null;
+                objOut := outPath ?? {
+                    base := deriveOutputName(srcPath);
+                    d := concat(base, ".o");
+                    mem.free(context.allocator, base);
+                    ownedObjOut = d;
+                    d
+                };
+                defer {
+                    if o := ownedObjOut { mem.free(context.allocator, o); }
+                }
+                ensureParentDir(objOut);
+                if errMsg := compileLlToObj(*decoded, *tgt, rawTarget != null, optFlag, objOut, tmpSeq) {
+                    fail(errMsg);
+                }
+                return;
+            }
+
             ownedOut : ?string = null;
             dstPath := outPath ?? {
                 if boOut := low.ctx.getBuildOptString("outputPath") {
@@ -2099,17 +2548,30 @@ driver_cli :: scope {
                 if o := ownedOut { mem.free(context.allocator, o); }
             }
             if chosenBackend == .native {
-                runNativeBuild(*decoded, *graph, *low, chosenArch, dstPath, impTarget.triple, tmpSeq);
+                if emitObj {
+                    fail("native backend does not support --emit-obj; use --backend llvm");
+                }
+                runNativeBuild(*decoded, *graph, *low, chosenArch, dstPath, impTarget.triple, *linkOpts, tmpSeq);
                 return;
             }
             ensureParentDir(dstPath);
 
             tgt := llvmTgt?!;
-            cRes := cimport.compileSourcesForLink(graph.cImportUnits.items, *tgt, rawTarget != null, optFlag, tmpSeq);
+            allUnits := List(cimport.CImportUnit).withCapacity(graph.cImportUnits.len + 3);
+            ownedShimPaths := List(string).withCapacity(3);
+            buildCompileUnits(*graph, *decoded, tgt.os, *allUnits, *ownedShimPaths);
+            cRes := cimport.compileSourcesForLink(allUnits.items, *tgt, rawTarget != null, optFlag, useCache, tmpSeq);
+            freeShimCompileUnits(graph.cImportUnits.len, *allUnits, *ownedShimPaths);
+
             compiledC := cimport.CompiledObjects{};
             match cRes {
                 case .ok: |objs| { compiledC = objs; }
                 case .err: |msg| { fail(msg); }
+            }
+
+            keepObjPath : ?string = if emitObj then concat(dstPath, ".o") else null;
+            defer {
+                if kp := keepObjPath { mem.free(context.allocator, kp); }
             }
 
             hookCtx := LlvmBuildHooksCtx{
@@ -2117,7 +2579,9 @@ driver_cli :: scope {
                 tgt = tgt,
                 explicitTarget = rawTarget != null,
                 optFlag = optFlag,
+                linkOpts = *linkOpts,
                 hasCpp = compiledC.hasCpp,
+                emitObjPath = keepObjPath,
                 tmpSeq = tmpSeq,
             };
 
@@ -2128,7 +2592,7 @@ driver_cli :: scope {
             };
             postErr := runPostLinkWithSizedStack(*low, dstPath, dstPath, tgt.triple, compiledC.objPaths.items, hooks, true);
             cimport.cleanupObjects(*hookCtx.emittedObjs);
-            cimport.cleanupObjects(*compiledC.objPaths);
+            cimport.cleanupCompiledObjects(*compiledC);
             if errMsg := postErr {
                 cimport.removeFile(dstPath);
                 fail(errMsg);
@@ -2141,15 +2605,23 @@ driver_cli :: scope {
         emitExecutable(
             *decoded,
             *graph,
+            *low,
             chosenBackend,
             backend != null or arch != null,
             chosenArch,
             llvmTgt,
             rawTarget != null,
             optFlag,
+            useCache,
+            *linkOpts,
             tmpBin,
             tmpSeq,
         );
+        if compileOnly {
+            cimport.removeFile(tmpBin);
+            mem.free(context.allocator, tmpBin);
+            return;
+        }
 
         childArgv := List(string).withCapacity(runArgs.len + 1);
         childArgv.append(tmpBin);
