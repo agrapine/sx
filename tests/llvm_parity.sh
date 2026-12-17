@@ -790,4 +790,224 @@ check_reject "jni-missing-target" "jni_msg_send requires a target" "$work/neg_jn
 "$work/sir_jni_class_static_no_cache" "$work/neg_jni_class_static.sir"
 check_reject "jni-class-static-no-cache" "jni_msg_send class_static requires a cache key" "$work/neg_jni_class_static.sir" -o "$work/neg.ll"
 
+check_reject "empty-cpu" "--cpu requires a non-empty CPU name" --cpu "" "$sample_sir" -o "$work/neg.ll"
+check_reject "unknown-cpu" "unknown CPU 'apple-m1' for target 'x86_64-unknown-linux-gnu'" --target x86_64-linux --cpu apple-m1 "$sample_sir" -o "$work/neg.ll"
+check_reject "bad-features-sign" "invalid feature entry in --features" --features "avx2" "$sample_sir" -o "$work/neg.ll"
+
 echo "llvm_parity [negative rejection]: ${reject_ok}/${reject_ok} checks OK"
+
+# Zig SIR FuncRec bits 5 and 6 (@intrinsic and @cpu.enable) through sx ir-bin -> sx-llvm.
+sir_cpu_ok=0
+"$SX_BIN" ir-bin --target x86_64-linux examples/std/every-x86-intrinsic-of-std-arch-compiles-and-agrees-with-software.sx -o "$work/zig_x86_intr.sir" >/dev/null
+"$work/sx-llvm" --target x86_64-linux "$work/zig_x86_intr.sir" -o "$work/zig_x86_intr.ll"
+if ! grep -q '^define internal <2 x i64> @__sx_intrinsic\.llvm\.x86\.pclmulqdq\.2_1(<2 x i64> %p0, <2 x i64> %p1) nounwind "target-features"="+pclmul" {' "$work/zig_x86_intr.ll" || \
+   ! grep -q 'call <2 x i64> @llvm\.x86\.pclmulqdq(<2 x i64> %p0, <2 x i64> %p1, i8 1)' "$work/zig_x86_intr.ll" || \
+   ! grep -q '^define internal i64 @sx\.[0-9]*\.clmul(.*) nounwind "frame-pointer"="all" "target-features"="+pclmul" {' "$work/zig_x86_intr.ll" || \
+   ! grep -q '^define internal i32 @__sx_intrinsic\.llvm\.x86\.sse42\.crc32\.32\.8(i32 %p0, i8 %p1) nounwind "target-features"="+crc32" {' "$work/zig_x86_intr.ll" || \
+   ! grep -q '^define internal \[4 x i64\] @sx\.[0-9]*\.crc32c(.*) nounwind "frame-pointer"="all" "target-features"="+crc32" {' "$work/zig_x86_intr.ll"; then
+    echo "FAIL sir-bits/x86-intr: missing @intrinsic wrapper or @cpu.enable target-features" >&2
+    exit 1
+fi
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/zig_x86_intr.ll"
+"$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O0 -c "$work/zig_x86_intr.ll" -o /dev/null
+"$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O2 -c "$work/zig_x86_intr.ll" -o /dev/null
+sir_cpu_ok=$((sir_cpu_ok + 1))
+
+"$SX_BIN" ir-bin --target aarch64-linux examples/std/every-aarch64-intrinsic-of-std-arch-compiles-and-agrees-with-software.sx -o "$work/zig_a64_intr.sir" >/dev/null
+"$work/sx-llvm" --target aarch64-linux "$work/zig_a64_intr.sir" -o "$work/zig_a64_intr.ll"
+if ! grep -q '^define internal i32 @__sx_intrinsic\.llvm\.aarch64\.crc32b(i32 %p0, i32 %p1) nounwind "target-features"="+crc" {' "$work/zig_a64_intr.ll" || \
+   ! grep -q '^define internal <16 x i8> @__sx_intrinsic\.llvm\.aarch64\.neon\.pmull64(i64 %p0, i64 %p1) nounwind "target-features"="+aes" {' "$work/zig_a64_intr.ll" || \
+   ! grep -q '^define internal i8 @sx\.[0-9]*\.pmullLow(.*) nounwind "frame-pointer"="all" "target-features"="+aes" {' "$work/zig_a64_intr.ll"; then
+    echo "FAIL sir-bits/aarch64-intr: missing @intrinsic wrapper or @cpu.enable target-features" >&2
+    exit 1
+fi
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/zig_a64_intr.ll"
+"$CLANG" -Wno-override-module -target aarch64-unknown-linux-gnu -O0 -c "$work/zig_a64_intr.ll" -o /dev/null
+"$CLANG" -Wno-override-module -target aarch64-unknown-linux-gnu -O2 -c "$work/zig_a64_intr.ll" -o /dev/null
+sir_cpu_ok=$((sir_cpu_ok + 1))
+
+wide_vec_sir="$work/x86_64_linux_vectors_a_wide_vector_crosses_a_call_into_a_cpu_enable_function_sx.sir"
+"$work/sx-llvm" --target x86_64-linux "$wide_vec_sir" -o "$work/zig_wide_vec.ll"
+if ! grep -q '^define internal void @sx\.[0-9]*\.sum(ptr sret(<8 x i32>) %sret, .*) nounwind "frame-pointer"="all" "target-features"="+avx2" {' "$work/zig_wide_vec.ll" || \
+   ! grep -q '^define internal void @sx\.[0-9]*\.twice(ptr sret({ <8 x i32>, i64 }) %sret, .*) nounwind "frame-pointer"="all" "target-features"="+avx2" {' "$work/zig_wide_vec.ll"; then
+    echo "FAIL sir-bits/wide-vec: missing @cpu.enable +avx2 on baseline x86_64" >&2
+    exit 1
+fi
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/zig_wide_vec.ll"
+sir_cpu_ok=$((sir_cpu_ok + 1))
+echo "llvm_parity [Zig SIR FuncRec bits 5 & 6]: ${sir_cpu_ok}/${sir_cpu_ok} OK"
+
+# --cpu and --features attribute formatting and deduplicated target-features merging.
+cpu_feat_ok=0
+"$work/sx-llvm" --target x86_64-linux --cpu x86-64-v3 --features "+avx,+pclmul" "$work/zig_x86_intr.sir" -o "$work/cpu_feat_merge.ll"
+check_define_attrs "cpu+features" "$work/cpu_feat_merge.ll" '"target-cpu"="x86-64-v3","target-features"="+avx,+pclmul' ""
+if ! grep -q '^define internal <2 x i64> @__sx_intrinsic\.llvm\.x86\.pclmulqdq\.2_1(.*) nounwind "target-cpu"="x86-64-v3" "target-features"="+avx,+pclmul" {' "$work/cpu_feat_merge.ll" || \
+   ! grep -q '^define internal i64 @sx\.[0-9]*\.clmul(.*) nounwind "frame-pointer"="all" "target-cpu"="x86-64-v3" "target-features"="+avx,+pclmul" {' "$work/cpu_feat_merge.ll" || \
+   ! grep -q '^define internal \[4 x i64\] @sx\.[0-9]*\.crc32c(.*) nounwind "frame-pointer"="all" "target-cpu"="x86-64-v3" "target-features"="+avx,+pclmul,+crc32" {' "$work/cpu_feat_merge.ll"; then
+    echo "FAIL cpu-features/merge: unexpected merged target-cpu/target-features attributes" >&2
+    exit 1
+fi
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/cpu_feat_merge.ll"
+"$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O0 -c "$work/cpu_feat_merge.ll" -o /dev/null
+"$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O2 -c "$work/cpu_feat_merge.ll" -o /dev/null
+cpu_feat_ok=$((cpu_feat_ok + 1))
+
+"$work/sx-llvm" --target x86_64-linux --features "+avx,-pclmul" "$work/zig_x86_intr.sir" -o "$work/cpu_feat_override.ll"
+if grep -q '"target-cpu"' "$work/cpu_feat_override.ll" || \
+   ! grep -q '^define i32 @main() nounwind "frame-pointer"="all" "target-features"="+avx,-pclmul" {' "$work/cpu_feat_override.ll" || \
+   ! grep -q '^define internal i64 @sx\.[0-9]*\.clmul(.*) nounwind "frame-pointer"="all" "target-features"="+avx,-pclmul,+pclmul" {' "$work/cpu_feat_override.ll"; then
+    echo "FAIL cpu-features/override: expected target-features=\"+avx,-pclmul,+pclmul\" on clmul" >&2
+    exit 1
+fi
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/cpu_feat_override.ll"
+"$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O0 -c "$work/cpu_feat_override.ll" -o /dev/null
+"$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O2 -c "$work/cpu_feat_override.ll" -o /dev/null
+cpu_feat_ok=$((cpu_feat_ok + 1))
+
+"$work/sx-llvm" --target x86_64-linux --cpu x86-64-v3 "$wide_vec_sir" -o "$work/wide_vec_v3.ll"
+if ! grep -q '^define internal <8 x i32> @sx\.[0-9]*\.sum(ptr %p0, <8 x i32> %p1, <8 x i32> %p2) nounwind "frame-pointer"="all" "target-cpu"="x86-64-v3" "target-features"="+avx2" {' "$work/wide_vec_v3.ll"; then
+    echo "FAIL cpu-features/wide-vec-v3: expected direct YMM passing and target-cpu=x86-64-v3" >&2
+    exit 1
+fi
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/wide_vec_v3.ll"
+"$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O0 -c "$work/wide_vec_v3.ll" -o /dev/null
+"$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O2 -c "$work/wide_vec_v3.ll" -o /dev/null
+cpu_feat_ok=$((cpu_feat_ok + 1))
+
+"$work/sx-llvm" --target x86_64-linux --cpu haswell "$wide_vec_sir" -o "$work/wide_vec_haswell.ll"
+if ! grep -q '^define internal <8 x i32> @sx\.[0-9]*\.sum(ptr %p0, <8 x i32> %p1, <8 x i32> %p2) nounwind "frame-pointer"="all" "target-cpu"="haswell" "target-features"="+avx2" {' "$work/wide_vec_haswell.ll"; then
+    echo "FAIL cpu-features/wide-vec-haswell: expected direct YMM passing and target-cpu=haswell" >&2
+    exit 1
+fi
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/wide_vec_haswell.ll"
+"$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O0 -c "$work/wide_vec_haswell.ll" -o /dev/null
+"$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O2 -c "$work/wide_vec_haswell.ll" -o /dev/null
+cpu_feat_ok=$((cpu_feat_ok + 1))
+
+"$work/sx-llvm" --target x86_64-linux --cpu x86-64-v2 --features "+avx2,-avx" "$wide_vec_sir" -o "$work/wide_vec_reorder.ll"
+if ! grep -q '^define internal void @sx\.[0-9]*\.sum(ptr sret(<8 x i32>) %sret, .*) nounwind "frame-pointer"="all" "target-cpu"="x86-64-v2" "target-features"="-avx,+avx2" {' "$work/wide_vec_reorder.ll"; then
+    echo "FAIL cpu-features/wide-vec-reorder: expected target-features=\"-avx,+avx2\" on sum" >&2
+    exit 1
+fi
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/wide_vec_reorder.ll"
+"$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O0 -c "$work/wide_vec_reorder.ll" -o /dev/null
+"$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O2 -c "$work/wide_vec_reorder.ll" -o /dev/null
+cpu_feat_ok=$((cpu_feat_ok + 1))
+
+"$work/sx-llvm" --target x86_64-linux --cpu x86-64-v2 --features "+avx2,-avx,+avx" "$wide_vec_sir" -o "$work/wide_vec_dep_disable.ll"
+if ! grep -q '^define i32 @main() nounwind "frame-pointer"="all" "target-cpu"="x86-64-v2" "target-features"="+avx2,-avx,+avx" {' "$work/wide_vec_dep_disable.ll" || \
+   ! grep -q '^define internal <8 x i32> @sx\.[0-9]*\.sum(ptr %p0, <8 x i32> %p1, <8 x i32> %p2) nounwind "frame-pointer"="all" "target-cpu"="x86-64-v2" "target-features"="-avx,+avx,+avx2" {' "$work/wide_vec_dep_disable.ll"; then
+    echo "FAIL cpu-features/wide-vec-dep-disable: expected +avx2,-avx,+avx on main and -avx,+avx,+avx2 on sum" >&2
+    exit 1
+fi
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/wide_vec_dep_disable.ll"
+"$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O0 -c "$work/wide_vec_dep_disable.ll" -o /dev/null
+"$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O2 -c "$work/wide_vec_dep_disable.ll" -o /dev/null
+cpu_feat_ok=$((cpu_feat_ok + 1))
+
+"$work/sx-llvm" --target x86_64-linux --cpu haswell --features "-sse2" "$wide_vec_sir" -o "$work/wide_vec_no_sse2.ll"
+awk '/^define i32 @main\(/,/^\}/' "$work/wide_vec_no_sse2.ll" > "$work/wide_vec_no_sse2_main.ll"
+if ! grep -q '^define internal void @sx\.[0-9]*\.sum(ptr sret(<8 x i32>) %sret, .*) nounwind "frame-pointer"="all" "target-cpu"="haswell" "target-features"="-sse2,+avx2" {' "$work/wide_vec_no_sse2.ll" || \
+   grep -q 'br i1 true' "$work/wide_vec_no_sse2_main.ll" || \
+   ! grep -q 'call i64 @__sx_cpu_probe()' "$work/wide_vec_no_sse2_main.ll"; then
+    echo "FAIL cpu-features/wide-vec-no-sse2: expected sret(<8 x i32>) on sum and runtime probe without br i1 true in main" >&2
+    exit 1
+fi
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/wide_vec_no_sse2.ll"
+cpu_feat_ok=$((cpu_feat_ok + 1))
+echo "llvm_parity [--cpu and --features merge]: ${cpu_feat_ok}/${cpu_feat_ok} OK"
+
+# Canonical signedness resolution in sir.isUnsignedInt for atomicrmw and reflection tables.
+cat > "$work/sir_canon_signedness.sx" << 'EOF'
+@import "modules/std.sx";
+@import "compiler/ir/sir.sx";
+@import "compiler/ir/types.sx";
+@import "compiler/ir/module.sx";
+@import "compiler/ir/serialize.sx";
+
+main :: () {
+    args := cli.osArgs();
+    defer mem.free(context.allocator, args);
+    m := ir_mod.IrModule.init(8);
+    b := ir_mod.Builder.init(*m);
+
+    // Non-canonical aliases whose canonicalTy resolves to u32 / i32.
+    u32Alias := m.types.addUserType(sir.TypeRec{ kind = .struct_ty, size = 4, align = 4 }, ir_types.TypeMeta{});
+    m.types.types.items[u32Alias].canonicalTy = ir_types.TYPE_U32;
+    i32Alias := m.types.addUserType(sir.TypeRec{ kind = .struct_ty, size = 4, align = 4 }, ir_types.TypeMeta{});
+    m.types.types.items[i32Alias].canonicalTy = ir_types.TYPE_I32;
+
+    // Unsigned-backed enum stays non-integer under TypeTable.isUnsignedInt semantics.
+    u8Enum := m.types.createNominalEnum("ByteTag", ir_types.TYPE_U8, false, null);
+    ev : [1]sir.VariantRec = .[ .{ name = m.types.internString("zero"), payload = ir_types.TYPE_VOID, tagValue = 0 } ];
+    m.types.setEnumVariants(u8Enum, ev[0..1]);
+
+    ptrU := m.types.pointerTo(u32Alias);
+    ptrI := m.types.pointerTo(i32Alias);
+    noParams : [0]u32 = .[];
+
+    p1 : [2]sir.ParamRec = .[
+        .{ name = m.types.internString("p"), ty = ptrU },
+        .{ name = m.types.internString("v"), ty = u32Alias },
+    ];
+    f1 := m.declareFunc("rmw_u_alias", p1[0..2], u32Alias, false, .default_cc, .external);
+    _ = b.enterFunction(f1);
+    b.switchToBlock(b.appendBlock("entry", noParams[0..0]));
+    _ = b.emitInst(sir.InstRec{ op = .atomic_rmw, ty = u32Alias, a = 0, b = 1, optTy = u32Alias, ordering = .seq_cst, rmwKind = .min });
+    r1 := b.emitInst(sir.InstRec{ op = .atomic_rmw, ty = u32Alias, a = 0, b = 1, optTy = u32Alias, ordering = .seq_cst, rmwKind = .max });
+    b.ret(r1);
+
+    p2 : [2]sir.ParamRec = .[
+        .{ name = m.types.internString("p"), ty = ptrI },
+        .{ name = m.types.internString("v"), ty = i32Alias },
+    ];
+    f2 := m.declareFunc("rmw_i_alias", p2[0..2], i32Alias, false, .default_cc, .external);
+    _ = b.enterFunction(f2);
+    b.switchToBlock(b.appendBlock("entry", noParams[0..0]));
+    _ = b.emitInst(sir.InstRec{ op = .atomic_rmw, ty = i32Alias, a = 0, b = 1, optTy = i32Alias, ordering = .seq_cst, rmwKind = .min });
+    r2 := b.emitInst(sir.InstRec{ op = .atomic_rmw, ty = i32Alias, a = 0, b = 1, optTy = i32Alias, ordering = .seq_cst, rmwKind = .max });
+    b.ret(r2);
+
+    p3 : [1]sir.ParamRec = .[ .{ name = m.types.internString("t"), ty = ir_types.TYPE_TYPE_VALUE } ];
+    f3 := m.declareFunc("is_unsigned_rt", p3[0..1], ir_types.TYPE_BOOL, false, .default_cc, .external);
+    _ = b.enterFunction(f3);
+    b.switchToBlock(b.appendBlock("entry", noParams[0..0]));
+    biArgs : [1]u32 = .[ 0 ];
+    r3 := b.callBuiltin(ir_types.TYPE_BOOL, .is_unsigned, biArgs[0..1]);
+    b.ret(r3);
+
+    bytes := ir_ser.encodeModule(*m);
+    fs.writeFile(args[1], bytes.items) catch process.exit(1);
+}
+EOF
+"$SX_BIN" build "$work/sir_canon_signedness.sx" -o "$work/sir_canon_signedness" >/dev/null
+"$work/sir_canon_signedness" "$work/canon_signedness.sir"
+"$work/sx-llvm" "$work/canon_signedness.sir" -o "$work/canon_signedness.ll"
+canon_ok=0
+awk '/^define .* @rmw_u_alias\(/,/^\}/' "$work/canon_signedness.ll" > "$work/rmw_u_alias.ll"
+if ! grep -q 'atomicrmw umin ptr %p0, i32 %p1 seq_cst' "$work/rmw_u_alias.ll" || \
+   ! grep -q 'atomicrmw umax ptr %p0, i32 %p1 seq_cst' "$work/rmw_u_alias.ll"; then
+    echo "FAIL canon-signedness/rmw-u: expected umin/umax for canonical u32 alias" >&2
+    cat "$work/rmw_u_alias.ll" >&2
+    exit 1
+fi
+canon_ok=$((canon_ok + 1))
+awk '/^define .* @rmw_i_alias\(/,/^\}/' "$work/canon_signedness.ll" > "$work/rmw_i_alias.ll"
+if ! grep -q 'atomicrmw min ptr %p0, i32 %p1 seq_cst' "$work/rmw_i_alias.ll" || \
+   ! grep -q 'atomicrmw max ptr %p0, i32 %p1 seq_cst' "$work/rmw_i_alias.ll"; then
+    echo "FAIL canon-signedness/rmw-i: expected min/max for canonical i32 alias" >&2
+    cat "$work/rmw_i_alias.ll" >&2
+    exit 1
+fi
+canon_ok=$((canon_ok + 1))
+# Tail slots: u32Alias (true), i32Alias (false), u8Enum (false), ptrU (false), ptrI (false).
+is_uns_line="$(grep '^@__sx_type_is_unsigned = ' "$work/canon_signedness.ll")"
+if [[ "$is_uns_line" != *", i1 true, i1 false, i1 false, i1 false, i1 false]" ]]; then
+    echo "FAIL canon-signedness/reflect: unexpected tail in @__sx_type_is_unsigned: $is_uns_line" >&2
+    exit 1
+fi
+canon_ok=$((canon_ok + 1))
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/canon_signedness.ll"
+"$CLANG" -Wno-override-module -O0 -c "$work/canon_signedness.ll" -o /dev/null
+"$CLANG" -Wno-override-module -O2 -c "$work/canon_signedness.ll" -o /dev/null
+echo "llvm_parity [canonical signedness resolution]: ${canon_ok}/${canon_ok} OK"

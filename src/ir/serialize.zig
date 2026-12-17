@@ -1340,7 +1340,7 @@ const FfiTables = struct {
 };
 
 fn emitsBody(f: *const inst.Function, fid: inst.FuncId, reach: *const reachability.Reachability) bool {
-    return !f.is_extern and !f.isComptimeOnly() and f.intrinsic == null and reach.emits(fid);
+    return !f.is_extern and !f.isComptimeOnly() and f.intrinsic == null and f.llvm_intrinsic == null and reach.emits(fid);
 }
 
 fn globalNamed(mod: *const Module, name: StringId) ?inst.GlobalId {
@@ -1595,6 +1595,8 @@ pub fn encodeModule(alloc: Allocator, mod: *Module, src_ctx: comptime_escape.Sou
         if (f.has_implicit_ctx) flags |= 1 << 2;
         if (f.is_c_variadic) flags |= 1 << 3;
         if (f.is_naked) flags |= 1 << 4;
+        if (f.llvm_intrinsic != null) flags |= 1 << 5;
+        if (f.cpu_features.len > 0) flags |= 1 << 6;
         try enc.writeU8(flags);
         try enc.writeU8(@intFromEnum(wireCallConv(f.call_conv)));
         try enc.writeU8(@intFromEnum(wireLinkage(f.linkage)));
@@ -1602,6 +1604,14 @@ pub fn encodeModule(alloc: Allocator, mod: *Module, src_ctx: comptime_escape.Sou
         for (f.params) |p| {
             try enc.writeU32(p.name.index());
             try enc.writeU32(p.ty.index());
+        }
+        if (f.llvm_intrinsic) |intr| {
+            try enc.writeU32(intr.index());
+            try enc.writeU64(f.llvm_imm_mask);
+        }
+        if (f.cpu_features.len > 0) {
+            try enc.writeU32(@intCast(f.cpu_features.len));
+            for (f.cpu_features) |feat| try enc.writeU16(feat);
         }
         if (emit_body) {
             try enc.writeU32(@intCast(f.blocks.items.len));
