@@ -921,12 +921,14 @@ test "compiler/cpu_features.sx CPU profiles match LLVM TargetConfig" {
     const DefaultCheck = struct {
         arch: cpu_features.Arch,
         cpu_name: []const u8,
+        const_name: []const u8,
         triples: []const [:0]const u8,
     };
     const defaults = [_]DefaultCheck{
         .{
             .arch = .x86,
             .cpu_name = "generic",
+            .const_name = "CPU_X86_GENERIC",
             .triples = &.{
                 "x86_64-unknown-linux-gnu",
                 "x86_64-apple-darwin",
@@ -938,6 +940,7 @@ test "compiler/cpu_features.sx CPU profiles match LLVM TargetConfig" {
         .{
             .arch = .aarch64,
             .cpu_name = "generic",
+            .const_name = "CPU_AARCH64_GENERIC",
             .triples = &.{
                 "aarch64-unknown-linux-gnu",
                 "aarch64-apple-ios",
@@ -949,11 +952,13 @@ test "compiler/cpu_features.sx CPU profiles match LLVM TargetConfig" {
         .{
             .arch = .aarch64,
             .cpu_name = "apple-m1",
+            .const_name = "CPU_AARCH64_APPLE_M1",
             .triples = &.{"arm64-apple-darwin"},
         },
         .{
             .arch = .wasm,
             .cpu_name = "generic",
+            .const_name = "CPU_WASM_GENERIC",
             .triples = &.{
                 "wasm32-unknown-unknown",
                 "wasm32-unknown-emscripten",
@@ -963,9 +968,12 @@ test "compiler/cpu_features.sx CPU profiles match LLVM TargetConfig" {
     };
 
     for (defaults) |def| {
-        const matched = for (rows.items) |row| {
-            if (row.arch == def.arch and std.mem.eql(u8, row.name, def.cpu_name)) break row;
+        const matched_idx: usize = for (rows.items, 0..) |row, idx| {
+            if (row.arch == def.arch and std.mem.eql(u8, row.name, def.cpu_name)) break idx;
         } else return error.DefaultCpuProfileMissing;
+        const matched = rows.items[matched_idx];
+        const const_decl = try std.fmt.allocPrint(a, "\n    {s} : u32 : {d};\n", .{ def.const_name, matched_idx });
+        try std.testing.expect(std.mem.indexOf(u8, src, const_decl) != null);
         const q = arch_queries[@intFromEnum(def.arch)];
         for (def.triples) |triple| {
             const tc = target.TargetConfig{ .triple = triple.ptr };
