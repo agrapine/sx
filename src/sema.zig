@@ -589,7 +589,7 @@ pub const Analyzer = struct {
             // Array type: [N]T
             if (tn.data == .array_type_expr) {
                 const ate = tn.data.array_type_expr;
-                const length = if (ate.length) |len| self.arrayDimLength(len) else 0;
+                const length = if (ate.length) |len| self.arrayDimLength(len) else null;
                 const elem_type = self.resolveTypeNode(ate.element_type);
                 const elem_name = elem_type.displayName(self.allocator) catch return .void_type;
                 return .{ .array_type = .{ .element_name = elem_name, .length = length, .is_raw = typeExprIsRaw(ate.element_type), .sentinel = ate.sentinel } };
@@ -3143,4 +3143,28 @@ test "sema: mixed contributions retain named layout and last types" {
         }
     }
     try std.testing.expectEqual(@as(usize, 3), found);
+}
+
+test "sema: inferred array type preserves unknown length" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const source = "main :: () { a : [_]i32 = .[1, 2]; b : [_:0]u8 = \"hi\"; }";
+    var parser = try @import("parser.zig").Parser.init(alloc, source);
+    var analyzer = Analyzer.init(alloc);
+    analyzer.source = source;
+    const result = try analyzer.analyze(try parser.parse());
+    var found: usize = 0;
+    for (result.symbols) |symbol| {
+        if (std.mem.eql(u8, symbol.name, "a")) {
+            try std.testing.expectEqual(@as(?u32, null), symbol.ty.?.array_type.length);
+            try std.testing.expectEqualStrings("[_]i32", try symbol.ty.?.displayName(alloc));
+            found += 1;
+        } else if (std.mem.eql(u8, symbol.name, "b")) {
+            try std.testing.expectEqual(@as(?u32, null), symbol.ty.?.array_type.length);
+            try std.testing.expectEqualStrings("[_:0]u8", try symbol.ty.?.displayName(alloc));
+            found += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), found);
 }
