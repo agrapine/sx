@@ -625,10 +625,10 @@ pub const JniMsgSend = struct {
 
 pub const CacheKey = struct {
     /// Runtime path of the class the method is declared on, e.g.
-    /// `com/example/A`. Empty for a site that names the method by
+    /// `com/example/A`. Null for a site that names the method by
     /// literal alone (`@JniCall`), which shares its slot with no
     /// declared class.
-    class_path: []const u8,
+    class_path: ?[]const u8,
     name_str: []const u8,
     sig_str: []const u8,
 };
