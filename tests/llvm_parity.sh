@@ -822,8 +822,8 @@ cpu_feat_ok=$((cpu_feat_ok + 1))
 "$work/sx-llvm" --target x86_64-linux --features "+avx,-pclmul" "$work/zig_x86_intr.sir" -o "$work/cpu_feat_override.ll"
 if grep -q '"target-cpu"' "$work/cpu_feat_override.ll" || \
    ! grep -q '^define i32 @main() nounwind "frame-pointer"="all" "target-features"="+avx,-pclmul" {' "$work/cpu_feat_override.ll" || \
-   ! grep -q '^define internal i64 @sx\.[0-9]*\.clmul(.*) nounwind "frame-pointer"="all" "target-features"="+avx,+pclmul" {' "$work/cpu_feat_override.ll"; then
-    echo "FAIL cpu-features/override: per-function +pclmul did not cleanly override target -pclmul" >&2
+   ! grep -q '^define internal i64 @sx\.[0-9]*\.clmul(.*) nounwind "frame-pointer"="all" "target-features"="+avx,-pclmul,+pclmul" {' "$work/cpu_feat_override.ll"; then
+    echo "FAIL cpu-features/override: expected target-features=\"+avx,-pclmul,+pclmul\" on clmul" >&2
     exit 1
 fi
 [ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/cpu_feat_override.ll"
@@ -859,6 +859,17 @@ fi
 [ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/wide_vec_reorder.ll"
 "$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O0 -c "$work/wide_vec_reorder.ll" -o /dev/null
 "$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O2 -c "$work/wide_vec_reorder.ll" -o /dev/null
+cpu_feat_ok=$((cpu_feat_ok + 1))
+
+"$work/sx-llvm" --target x86_64-linux --cpu x86-64-v2 --features "+avx2,-avx,+avx" "$wide_vec_sir" -o "$work/wide_vec_dep_disable.ll"
+if ! grep -q '^define i32 @main() nounwind "frame-pointer"="all" "target-cpu"="x86-64-v2" "target-features"="+avx2,-avx,+avx" {' "$work/wide_vec_dep_disable.ll" || \
+   ! grep -q '^define internal <8 x i32> @sx\.[0-9]*\.sum(ptr %p0, <8 x i32> %p1, <8 x i32> %p2) nounwind "frame-pointer"="all" "target-cpu"="x86-64-v2" "target-features"="-avx,+avx,+avx2" {' "$work/wide_vec_dep_disable.ll"; then
+    echo "FAIL cpu-features/wide-vec-dep-disable: expected +avx2,-avx,+avx on main and -avx,+avx,+avx2 on sum" >&2
+    exit 1
+fi
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/wide_vec_dep_disable.ll"
+"$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O0 -c "$work/wide_vec_dep_disable.ll" -o /dev/null
+"$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O2 -c "$work/wide_vec_dep_disable.ll" -o /dev/null
 cpu_feat_ok=$((cpu_feat_ok + 1))
 echo "llvm_parity [--cpu and --features merge]: ${cpu_feat_ok}/${cpu_feat_ok} OK"
 
