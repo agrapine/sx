@@ -101,12 +101,115 @@ __sx3_print_bool :: (v: bool) {
     }
 }
 
+__sx3_fmod_bits :: (ux_in: u64, uy_in: u64, is32: bool) -> u64 {
+    ux := ux_in;
+    uy := uy_in;
+    signMask : u64 = 0x8000000000000000 as u64;
+    absMask  : u64 = 0x7FFFFFFFFFFFFFFF as u64;
+    infBits  : u64 = 0x7FF0000000000000 as u64;
+    qnanBits : u64 = 0x7FF8000000000000 as u64;
+    expMax   : u64 = 0x7FF;
+    mantBits : u64 = 52;
+    impBit   : u64 = 0x0010000000000000 as u64;
+    fracMask : u64 = 0x000FFFFFFFFFFFFF as u64;
+    if is32 {
+        ux = ux & (0xFFFFFFFF as u64);
+        uy = uy & (0xFFFFFFFF as u64);
+        signMask = 0x80000000 as u64;
+        absMask  = 0x7FFFFFFF as u64;
+        infBits  = 0x7F800000 as u64;
+        qnanBits = 0x7FC00000 as u64;
+        expMax   = 0xFF;
+        mantBits = 23;
+        impBit   = 0x00800000 as u64;
+        fracMask = 0x007FFFFF as u64;
+    }
+
+    sx := ux & signMask;
+    ax := ux & absMask;
+    ay := uy & absMask;
+    ex := (ax >> mantBits) as i64;
+    ey := (ay >> mantBits) as i64;
+
+    if ay == 0 or (ex as u64) == expMax or ay > infBits {
+        return qnanBits;
+    }
+    if ax < ay { return ux; }
+    if ax == ay { return sx; }
+
+    if ex == 0 {
+        ex = 1;
+        while (ax & impBit) == 0 {
+            ax = ax << (1 as u64);
+            ex -= 1;
+        }
+    } else {
+        ax = (ax & fracMask) | impBit;
+    }
+    if ey == 0 {
+        ey = 1;
+        while (ay & impBit) == 0 {
+            ay = ay << (1 as u64);
+            ey -= 1;
+        }
+    } else {
+        ay = (ay & fracMask) | impBit;
+    }
+
+    while ex > ey {
+        if ax >= ay {
+            ax -= ay;
+            if ax == 0 { return sx; }
+        }
+        ax = ax << (1 as u64);
+        ex -= 1;
+    }
+    if ax >= ay {
+        ax -= ay;
+        if ax == 0 { return sx; }
+    }
+
+    while (ax & impBit) == 0 {
+        ax = ax << (1 as u64);
+        ey -= 1;
+    }
+    if ey > 0 {
+        return sx | ((ey as u64) << mantBits) | (ax & fracMask);
+    }
+    sh := (1 - ey) as u64;
+    if sh >= 64 { return sx; }
+    return sx | (ax >> sh);
+}
+
+__sx3_fmod32 :: (a: u64, b: u64) -> u64 {
+    return __sx3_fmod_bits(a, b, true);
+}
+
+__sx3_fmod64 :: (a: u64, b: u64) -> u64 {
+    return __sx3_fmod_bits(a, b, false);
+}
+
 // =============================================================================
-// Zero-libc mmap bump allocator and Context
+// Zero-libc size-classed / mmap allocator and Context
 // =============================================================================
 
-__sx3_heap_ptr : [*]u8 = null;
-__sx3_heap_rem : i64 = 0;
+__sx3_raw_syscall :: (n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64 @extern("syscall");
+
+__sx3_munmap :: (addr: u64, len: i64) {
+    if addr == 0 or len <= 0 { return; }
+    sysNum : i64 = 215;
+    inline if @host.arch == .x86_64 { sysNum = 11; }
+    _ = __sx3_raw_syscall(sysNum, addr as i64, len, 0, 0, 0, 0);
+}
+
+__SX3_FREE_CLASSES    : i64 : 14;
+__SX3_MIN_CLASS_BYTES : i64 : 32;
+__SX3_MAX_CLASS_BYTES : i64 : __SX3_MIN_CLASS_BYTES << (__SX3_FREE_CLASSES - 1);
+__SX3_HEAP_HDR_BYTES  : i64 : 16;
+
+__sx3_heap_ptr   : [*]u8 = null;
+__sx3_heap_rem   : i64 = 0;
+__sx3_free_heads : [__SX3_FREE_CLASSES]u64;
 
 __sx3_align_up :: (v: i64, a: i64) -> i64 {
     al := a;
@@ -120,27 +223,56 @@ __sx3_heap_alloc :: (size: i64, align: i64) -> [*]u8 {
     if req <= 0 { req = 16; }
     al := align;
     if al < 16 { al = 16; }
-    if req >= 1048576 {
-        pages := __sx3_align_up(req, 4096);
-        return rt_alloc(pages);
-    }
-    need := __sx3_align_up(req, al);
-    if __sx3_heap_ptr != null {
-        cur_addr := @reinterpret(i64, __sx3_heap_ptr);
-        aligned_addr := __sx3_align_up(cur_addr, al);
-        pad := aligned_addr - cur_addr;
-        if pad + need <= __sx3_heap_rem {
-            res := @reinterpret([*]u8, aligned_addr);
-            __sx3_heap_ptr = @reinterpret([*]u8, aligned_addr + need);
-            __sx3_heap_rem -= pad + need;
-            return res;
+
+    if al <= __SX3_HEAP_HDR_BYTES and req + __SX3_HEAP_HDR_BYTES <= __SX3_MAX_CLASS_BYTES {
+        cls : i64 = 0;
+        blk_sz := __SX3_MIN_CLASS_BYTES;
+        need := req + __SX3_HEAP_HDR_BYTES;
+        while blk_sz < need {
+            blk_sz = blk_sz * 2;
+            cls += 1;
         }
+        blk : u64 = 0;
+        if __sx3_free_heads[cls] != 0 {
+            blk = __sx3_free_heads[cls];
+            __sx3_free_heads[cls] = (@reinterpret(*u64, blk)).*;
+        } else {
+            if __sx3_heap_ptr == null or blk_sz > __sx3_heap_rem {
+                chunk_sz : i64 = 4194304;
+                __sx3_heap_ptr = rt_alloc(chunk_sz);
+                __sx3_heap_rem = chunk_sz;
+            }
+            blk = @reinterpret(u64, __sx3_heap_ptr);
+            __sx3_heap_ptr = @reinterpret([*]u8, blk + (blk_sz as u64));
+            __sx3_heap_rem -= blk_sz;
+        }
+        (@reinterpret(*u64, blk)).* = cls as u64;
+        (@reinterpret(*u64, blk + 8)).* = blk;
+        return @reinterpret([*]u8, blk + (__SX3_HEAP_HDR_BYTES as u64));
     }
-    chunk_sz : i64 = 4194304;
-    chunk := rt_alloc(chunk_sz);
-    __sx3_heap_ptr = *chunk[need];
-    __sx3_heap_rem = chunk_sz - need;
-    return chunk;
+
+    pages := __sx3_align_up(req + al + __SX3_HEAP_HDR_BYTES, 4096);
+    raw := rt_alloc(pages);
+    base := @reinterpret(u64, raw);
+    data_addr := __sx3_align_up((base as i64) + __SX3_HEAP_HDR_BYTES, al) as u64;
+    hdr := data_addr - (__SX3_HEAP_HDR_BYTES as u64);
+    (@reinterpret(*u64, hdr)).* = pages as u64;
+    (@reinterpret(*u64, hdr + 8)).* = base;
+    return @reinterpret([*]u8, data_addr);
+}
+
+__sx3_heap_free :: (ptr: [*]u8) {
+    if ptr == null { return; }
+    hdr := @reinterpret(u64, ptr) - (__SX3_HEAP_HDR_BYTES as u64);
+    tag := (@reinterpret(*u64, hdr)).*;
+    base := (@reinterpret(*u64, hdr + 8)).*;
+    if tag < (__SX3_FREE_CLASSES as u64) {
+        cls := tag as i64;
+        (@reinterpret(*u64, base)).* = __sx3_free_heads[cls];
+        __sx3_free_heads[cls] = base;
+        return;
+    }
+    __sx3_munmap(base, tag as i64);
 }
 
 __Sx3ArenaChunk :: struct {
@@ -172,6 +304,13 @@ Allocator :: struct {
     reset :: (self: *Allocator) {
         if st := self.arena {
             if ch := st.head {
+                cur := ch.next;
+                while c := cur {
+                    nxt := c.next;
+                    __sx3_munmap(@reinterpret(u64, c.data), c.cap);
+                    __sx3_heap_free(@reinterpret([*]u8, c));
+                    cur = nxt;
+                }
                 ch.next = null;
                 ch.pos = 0;
             }
@@ -180,7 +319,16 @@ Allocator :: struct {
 
     deinit :: (self: *Allocator) {
         if st := self.arena {
+            cur := st.head;
+            while c := cur {
+                nxt := c.next;
+                __sx3_munmap(@reinterpret(u64, c.data), c.cap);
+                __sx3_heap_free(@reinterpret([*]u8, c));
+                cur = nxt;
+            }
             st.head = null;
+            __sx3_heap_free(@reinterpret([*]u8, st));
+            self.arena = null;
         }
     }
 
@@ -219,8 +367,8 @@ Allocator :: struct {
     }
 
     deallocBytes :: (self: *Allocator, ptr: [*]u8) {
-        _ = self;
-        _ = ptr;
+        if self.arena != null { return; }
+        __sx3_heap_free(ptr);
     }
 }
 
@@ -236,6 +384,12 @@ context : Context = .{};
 
 mem :: scope {
     LocalArena :: Allocator;
+
+    create :: (a: Allocator, $T: Type) -> *T {
+        if @sizeOf(T) == 0 { return null; }
+        raw := a.allocBytes(@sizeOf(T), @alignOf(T));
+        return @reinterpret(*T, raw);
+    }
 
     alloc :: (a: Allocator, $T: Type, count: i64) -> []T {
         n := count;
@@ -736,6 +890,16 @@ process :: scope {
     }
 }
 
+__sx3_errno : i32 = 0;
+
+__sx3_fix_errno :: (rc: i64) -> i64 {
+    if (rc as u64) >= (0xFFFFFFFFFFFFF001 as u64) {
+        __sx3_errno = (0 - rc) as i32;
+        return -1;
+    }
+    return rc;
+}
+
 c :: scope {
     Fd :: enum i32 {
         stdin = 0;
@@ -743,24 +907,28 @@ c :: scope {
         stderr = 2;
     }
 
+    errnoLocation :: () -> *i32 {
+        return *__sx3_errno;
+    }
+
     read :: (fd: Fd, buf: [*]u8, len: i64) -> i64 {
-        return rt_read(fd as i64, buf, len);
+        return __sx3_fix_errno(rt_read(fd as i64, buf, len));
     }
 
     write :: (fd: Fd, buf: [*]u8, len: i64) -> i64 {
-        return rt_write(fd as i64, buf, len);
+        return __sx3_fix_errno(rt_write(fd as i64, buf, len));
     }
 
     open :: (path: [:0]u8, flags: i32, mode: i32) -> Fd {
-        return rt_open(path.ptr, flags as i64, mode as i64) as Fd;
+        return __sx3_fix_errno(rt_open(path.ptr, flags as i64, mode as i64)) as Fd;
     }
 
     close :: (fd: Fd) -> i32 {
-        return rt_close(fd as i64) as i32;
+        return __sx3_fix_errno(rt_close(fd as i64)) as i32;
     }
 
     chmod :: (path: [:0]u8, mode: u32) -> i32 {
-        return rt_chmod(path.ptr, mode as i64) as i32;
+        return __sx3_fix_errno(rt_chmod(path.ptr, mode as i64)) as i32;
     }
 }
 
