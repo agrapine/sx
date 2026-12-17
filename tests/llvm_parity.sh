@@ -1142,4 +1142,76 @@ if [ "$ct_zrc" -ne 0 ] || [ "$ct_brc" -ne 0 ] || \
     exit 1
 fi
 dwarf_ok=$((dwarf_ok + 1))
+
+cat > "$work/comptime_trace_bytebuf_probe.sx" << 'EOF'
+@import "modules/std.sx";
+@import "modules/std/trace.sx";
+
+E :: error { Boom }
+
+fail :: (depth: i64) -> !E {
+    if depth <= 1 {
+        raise .Boom;
+    }
+    try fail(depth - 1);
+}
+
+readLeU32 :: (buf: []u8, off: i64) -> u32 {
+    return (buf[off] as u32) |
+           ((buf[off + 1] as u32) << 8) |
+           ((buf[off + 2] as u32) << 16) |
+           ((buf[off + 3] as u32) << 24);
+}
+
+fieldOffset :: ($T: Type, name: string) -> i64 {
+    inline for f in @typeInfo(T).struct.fields {
+        if f.name == name { return f.offset; }
+    }
+    @panic("missing field");
+}
+
+checkByteBuf :: () -> i64 {
+    buf := mem.alloc(context.allocator, u8, @sizeOf(trace.Ring));
+    defer mem.free(context.allocator, buf);
+    i : i64 = 0;
+    while i < buf.len {
+        buf[i] = 0;
+        i += 1;
+    }
+    ringPtr : *trace.Ring = @reinterpret(*trace.Ring, *buf[0]);
+    outer := trace.swap(ringPtr);
+    fail(4) catch {
+        lenVal := trace.sx_trace_len();
+        truncVal := trace.sx_trace_truncated();
+        countVal := readLeU32(buf, fieldOffset(trace.Ring, "count"));
+        headVal := readLeU32(buf, fieldOffset(trace.Ring, "head"));
+        frame0 := trace.sx_trace_frame_at(0);
+        frame3 := trace.sx_trace_frame_at(3);
+        _ = trace.swap(outer);
+        if lenVal != 4 or truncVal != 0 or frame0 == 0 or frame3 == 0 {
+            @panic("unexpected trace ring state");
+        }
+        return (countVal as i64) * 10 + (headVal as i64);
+    };
+    _ = trace.swap(outer);
+    @panic("expected raise");
+}
+
+V :: @run checkByteBuf();
+
+main :: () -> i64 {
+    print("{}\n", V);
+    0
+}
+EOF
+set +e
+CLANG="$CLANG" SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" run --backend llvm "$work/comptime_trace_bytebuf_probe.sx" > "$work/ct_bytebuf_boot.out" 2> "$work/ct_bytebuf_boot.err"
+ct_bb_rc=$?
+set -e
+if [ "$ct_bb_rc" -ne 0 ] || [ "$(cat "$work/ct_bytebuf_boot.out")" != "44" ] || [ -s "$work/ct_bytebuf_boot.err" ]; then
+    echo "FAIL dwarf/comptime-trace-bytebuf: rc boot=$ct_bb_rc" >&2
+    cat "$work/ct_bytebuf_boot.out" "$work/ct_bytebuf_boot.err" >&2 || true
+    exit 1
+fi
+dwarf_ok=$((dwarf_ok + 1))
 echo "llvm_parity [DWARF metadata + trace_frame parity]: ${dwarf_ok}/${dwarf_ok} OK"
