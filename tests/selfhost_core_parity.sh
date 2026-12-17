@@ -664,6 +664,33 @@ main :: () -> i32 {
 }
 EOF
 
+{
+    cat << 'EOF'
+@import "modules/std.sx";
+Color :: enum { Red; Green; }
+S40 :: struct { c: Color; }
+EOF
+    for i in $(seq 39 -1 0); do
+        echo "S${i} :: struct { v: S$((i + 1)); }"
+    done
+    cat << 'EOF'
+main :: () -> i32 { x : S0; _ = x; 0 }
+EOF
+} > "$NEG/defaultless_deep.sx"
+
+cat > "$NEG/defaultless_openset.sx" << 'EOF'
+@import "modules/std.sx";
+Event :: @OpenSet(.{ max = 16 }) {}
+Ping :: @OpenVariant(Event) { v: i64; }
+main :: () -> i32 { e : Event; _ = e; 0 }
+EOF
+
+cat > "$NEG/defaultless_cursor_bound.sx" << 'EOF'
+@import "modules/std.sx";
+need :: ($T: Type/Default) -> i64 { 1 }
+main :: () -> i32 { _ = need(@VaList); 0 }
+EOF
+
 check_reject "reserved_name"       "examples/types/0125-types-type-named-var-rejected.sx"            "reserved type name"
 check_reject "unknown_gen_field"   "examples/types/0171-types-undeclared-type-in-generic-struct-field.sx" "unknown field type"
 check_reject "enum_variant_assign" "examples/types/0185-types-payload-enum-member-assign-rejected.sx" "cannot assign directly to enum variant payload"
@@ -729,6 +756,9 @@ check_reject "pack_capture_field_read" "$NEG/pack_capture_field_read.sx" "'v' is
 check_reject "pack_elem_field_assign" "$NEG/pack_elem_field_assign.sx" "pack 'xs' has no runtime value — a pack is comptime-only and can't be used as a value here"
 check_reject "defer_reassigned_proof" "$NEG/defer_reassigned_proof.sx" "type mismatch: expected 'string', got '?string'"
 check_reject "nested_opt_variant_brace" "$NEG/nested_opt_variant_brace.sx" "this expression does not take a block"
+check_reject "defaultless_deep" "$NEG/defaultless_deep.sx" "'S0' has no default value: an enum's default is the value its 'impl Default' sets"
+check_reject "defaultless_openset" "$NEG/defaultless_openset.sx" "'Event' has no default value: a set value always carries a member"
+check_reject "defaultless_cursor_bound" "$NEG/defaultless_cursor_bound.sx" "'@VaList' has no default value: it has no value form"
 
 root_cwd_rel="$(printf '%s' "$NEG/root_cwd_err.sx" | sed 's://*:/:g; s:^/::'):3:12:"
 set +e
@@ -995,6 +1025,35 @@ main :: () -> i32 {
     0
 }
 EOF
+{
+    cat << 'EOF'
+@import "modules/std.sx";
+
+Color :: enum { Red; Green; }
+S40 :: struct { c: Color; }
+EOF
+    for i in $(seq 39 -1 0); do
+        echo "S${i} :: struct { v: S$((i + 1)); }"
+    done
+    cat << 'EOF'
+Ord :: constraint { less :: (self: *Self, other: Self) -> bool; }
+Event :: @OpenSet(.{ max = 16 }) {}
+Ping :: @OpenVariant(Event) { v: i64; }
+chk :: ($T: Type) -> bool { T is Default }
+
+main :: () -> i32 {
+    t0 : Type = S0;
+    tOrd : Type = Ord;
+    tEvent : Type = Event;
+    tCtx : Type = Context;
+    print("{} {} {} {}\n", S40 is Default, S10 is Default, S0 is Default, t0 is Default);
+    print("{} {} {} {} {} {} {} {}\n",
+        Ord is Default, Event is Default, Context is Default, chk(@VaList), chk(*@VaList),
+        tOrd is Default, tEvent is Default, tCtx is Default);
+    0
+}
+EOF
+} > "$EXTRA_DIR/is_deep_default.sx"
 mkdir -p "$EXTRA_DIR/iface_fn_call" "$EXTRA_DIR/ptr_alias" "$EXTRA_DIR/onbuild_inline_if" "$EXTRA_DIR/deferred_inline_match"
 cat > "$EXTRA_DIR/deferred_inline_match/untaken.sx" << 'EOF'
 @error("untaken else was scanned");
@@ -1136,6 +1195,7 @@ check_llvm_parity() {
     fi
 }
 check_llvm_parity "is_runtime_default" "$EXTRA_DIR/is_runtime_default.sx"
+check_llvm_parity "is_deep_default" "$EXTRA_DIR/is_deep_default.sx"
 check_llvm_parity "2223-protocols-is-handle-family" "examples/protocols/2223-protocols-is-handle-family.sx"
 check_llvm_parity "2231-types-runtime-constraint-is" "examples/types/2231-types-runtime-constraint-is.sx"
 
