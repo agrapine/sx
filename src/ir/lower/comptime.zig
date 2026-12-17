@@ -842,6 +842,10 @@ fn constStructLiteralInner(self: *Lowering, sl: *const ast.StructLiteral, ty: Ty
         for (sl.field_inits) |fi| {
             if (fi.value.data == .spread_expr) {
                 if (!appendConstSpreadElements(self, &vals, fi.value.data.spread_expr.operand, info.element, frame)) return null;
+            } else if (fi.name != null and !fi.was_shorthand) {
+                if (self.diagnostics) |d|
+                    d.add(.err, "cannot use a named field initializer in an array literal", fi.name_span orelse fi.value.span);
+                return null;
             } else {
                 const v = constExprValueInner(self, fi.value, info.element, frame) orelse return null;
                 vals.append(self.alloc, v) catch return null;
