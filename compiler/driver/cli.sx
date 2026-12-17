@@ -1204,248 +1204,30 @@ driver_cli :: scope {
         return os == .none or os == .sox or os == .uefi;
     }
 
-    private markSirConstFuncs :: (cv: *sir.ConstVal, reach: *List(bool), work: *List(u32), fc: i64) {
-        match cv.tag {
-            case .func_ref: {
-                if (cv.idVal as i64) < fc and !reach.items[cv.idVal as i64] {
-                    reach.items[cv.idVal as i64] = true;
-                    work.append(cv.idVal);
-                }
-            }
-            case .vtable: {
-                i : i64 = 0;
-                while i < cv.vtableSlots.len {
-                    if sid := cv.vtableSlots.items[i] {
-                        if (sid as i64) < fc and !reach.items[sid as i64] {
-                            reach.items[sid as i64] = true;
-                            work.append(sid);
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            case .aggregate: {
-                i : i64 = 0;
-                while i < cv.elems.len {
-                    markSirConstFuncs(*cv.elems.items[i], reach, work, fc);
-                    i += 1;
-                }
-            }
-            else: {}
-        }
-    }
-
-    private knownRuntimeBool :: (blk: *sir.BlockRec, ref: u32, depth: i64) -> ?bool {
-        if depth > 8 or ref < blk.firstRef { return null; }
-        idx := (ref - blk.firstRef) as i64;
-        if idx >= blk.insts.len { return null; }
-        ins : *sir.InstRec = *blk.insts.items[idx];
-        if ins.op == .is_comptime { return false; }
-        if ins.op == .const_bool { return ins.i64Val != 0; }
-        if ins.op == .bool_not {
-            if v := knownRuntimeBool(blk, ins.a, depth + 1) { return !v; }
-            return null;
-        }
-        if ins.op == .bool_or {
-            lv := knownRuntimeBool(blk, ins.a, depth + 1);
-            rv := knownRuntimeBool(blk, ins.b, depth + 1);
-            if l := lv {
-                if l { return true; }
-                if r := rv { return r; }
-            } else if r := rv {
-                if r { return true; }
-            }
-            return null;
-        }
-        if ins.op == .bool_and {
-            lv := knownRuntimeBool(blk, ins.a, depth + 1);
-            rv := knownRuntimeBool(blk, ins.b, depth + 1);
-            if l := lv {
-                if !l { return false; }
-                if r := rv { return r; }
-            } else if r := rv {
-                if !r { return false; }
-            }
-            return null;
-        }
-        return null;
-    }
-
-    private markLiveBlock :: (target: u32, seen: *List(bool), stack: *List(u32)) {
-        ti := target as i64;
-        if ti < 0 or ti >= seen.len or seen.items[ti] { return; }
-        seen.items[ti] = true;
-        stack.append(target);
-    }
-
-    private computeLiveBlocks :: (f: *sir.FuncRec) -> List(bool) {
-        bc := f.blocks.len;
-        seen := List(bool).withCapacity(bc);
-        i : i64 = 0;
-        while i < bc {
-            seen.append(false);
-            i += 1;
-        }
-        if bc == 0 { return seen; }
-        stack := List(u32).withCapacity(bc);
-        defer stack.deinit();
-        seen.items[0] = true;
-        stack.append(0);
-        while stack.len > 0 {
-            bi := stack.pop()?!;
-            blk : *sir.BlockRec = *f.blocks.items[bi as i64];
-            ii : i64 = 0;
-            while ii < blk.insts.len {
-                ins : *sir.InstRec = *blk.insts.items[ii];
-                if ins.op == .br {
-                    markLiveBlock(ins.a, *seen, *stack);
-                } else if ins.op == .cond_br {
-                    if kv := knownRuntimeBool(blk, ins.a, 0) {
-                        if kv {
-                            markLiveBlock(ins.b, *seen, *stack);
-                        } else {
-                            markLiveBlock(ins.c, *seen, *stack);
-                        }
-                    } else {
-                        markLiveBlock(ins.b, *seen, *stack);
-                        markLiveBlock(ins.c, *seen, *stack);
-                    }
-                } else if ins.op == .switch_br {
-                    ci : i64 = 0;
-                    while ci < ins.cases.len {
-                        markLiveBlock(ins.cases.items[ci].target, *seen, *stack);
-                        ci += 1;
-                    }
-                    cci : i64 = 0;
-                    while cci < ins.categoryCases.len {
-                        markLiveBlock(ins.categoryCases.items[cci].target, *seen, *stack);
-                        cci += 1;
-                    }
-                    markLiveBlock(ins.b, *seen, *stack);
-                }
-                ii += 1;
-            }
-        }
-        return seen;
-    }
-
     private detectRuntimeShims :: (m: *sir.Module, targetOs: llvm_target.Os) -> RuntimeShims {
         out := RuntimeShims{};
-        fc := m.funcs.len;
-        if fc == 0 { return out; }
+        if m.funcs.len == 0 { return out; }
 
-        reach := List(bool).withCapacity(fc);
-        defer reach.deinit();
-        work := List(u32).withCapacity(fc);
-        defer work.deinit();
+        usedGlobals, usedFuncs := llvm_emit.collectUsed(m);
+        defer usedGlobals.deinit();
+        defer usedFuncs.deinit();
 
         i : i64 = 0;
-        while i < fc {
-            reach.append(false);
-            i += 1;
-        }
-
-        i = 0;
-        while i < fc {
-            f : *sir.FuncRec = *m.funcs.items[i];
-            if !f.isExtern and f.emittedBody and f.llvmIntrinsic == null {
-                nm := if (f.name as i64) < m.strings.len then m.strings.items[f.name as i64] else "";
-                if slice.equal(nm, "main") or f.linkage == .external {
-                    reach.items[i] = true;
-                    work.append(i as u32);
-                }
-            }
-            i += 1;
-        }
-
-        gi : i64 = 0;
-        while gi < m.globals.len {
-            if iv := m.globals.items[gi].initVal {
-                markSirConstFuncs(*iv, *reach, *work, fc);
-            }
-            gi += 1;
-        }
-
-        ci : i64 = 0;
-        while ci < m.objcDefinedClasses.len {
-            dc : *sir.ObjcDefinedClassRec = *m.objcDefinedClasses.items[ci];
-            if (dc.allocImp as i64) < fc and !reach.items[dc.allocImp as i64] {
-                reach.items[dc.allocImp as i64] = true;
-                work.append(dc.allocImp);
-            }
-            if (dc.deallocImp as i64) < fc and !reach.items[dc.deallocImp as i64] {
-                reach.items[dc.deallocImp as i64] = true;
-                work.append(dc.deallocImp);
-            }
-            mi : i64 = 0;
-            while mi < dc.methods.len {
-                imp := dc.methods.items[mi].imp;
-                if (imp as i64) < fc and !reach.items[imp as i64] {
-                    reach.items[imp as i64] = true;
-                    work.append(imp);
-                }
-                mi += 1;
-            }
-            ci += 1;
-        }
-
-        if work.len == 0 {
-            i = 0;
-            while i < fc {
-                reach.items[i] = true;
-                i += 1;
-            }
-        } else {
-            wi : i64 = 0;
-            while wi < work.len {
-                fid := work.items[wi];
-                wi += 1;
-                f : *sir.FuncRec = *m.funcs.items[fid as i64];
-                if !f.emittedBody { continue; }
-                liveBlks := computeLiveBlocks(f);
-                bi : i64 = 0;
-                while bi < f.blocks.len {
-                    if !liveBlks.items[bi] {
-                        bi += 1;
-                        continue;
-                    }
-                    blk : *sir.BlockRec = *f.blocks.items[bi];
-                    ii : i64 = 0;
-                    while ii < blk.insts.len {
-                        ins : *sir.InstRec = *blk.insts.items[ii];
-                        if ins.op == .call or ins.op == .func_ref or ins.op == .closure_create or ins.op == .call_llvm_intrinsic {
-                            callee := ins.a;
-                            if (callee as i64) < fc and !reach.items[callee as i64] {
-                                reach.items[callee as i64] = true;
-                                work.append(callee);
-                            }
-                        }
-                        ii += 1;
-                    }
-                    bi += 1;
-                }
-                liveBlks.deinit();
-            }
-        }
-
-        i = 0;
-        while i < fc {
-            if !reach.items[i] {
-                i += 1;
-                continue;
-            }
+        while i < m.funcs.len {
             f : *sir.FuncRec = *m.funcs.items[i];
             nm := if (f.name as i64) < m.strings.len then m.strings.items[f.name as i64] else "";
             if f.isExtern {
-                if slice.startsWith(nm, "sx_jni_env_tl_") { out.jniEnvTl = true; }
-                if slice.startsWith(nm, "sx_trace_") { out.trace = true; }
-                if slice.startsWith(nm, "sx_fiber_") { out.fiber = true; }
+                if usedFuncs.items[i] {
+                    if slice.startsWith(nm, "sx_jni_env_tl_") { out.jniEnvTl = true; }
+                    if slice.startsWith(nm, "sx_trace_") { out.trace = true; }
+                    if slice.startsWith(nm, "sx_fiber_") { out.fiber = true; }
+                }
             } else if f.emittedBody {
                 if slice.equal(nm, "main") and !isFreestandingOs(targetOs) and isFailableReturnType(m, f.ret) {
                     out.trace = true;
                 }
-                if !out.trace {
-                    liveBlks := computeLiveBlocks(f);
+                if !out.trace and f.blocks.len > 0 {
+                    liveBlks := llvm_emit.compiledBlocks(f);
                     bi : i64 = 0;
                     while bi < f.blocks.len and !out.trace {
                         if !liveBlks.items[bi] {

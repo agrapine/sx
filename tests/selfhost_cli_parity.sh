@@ -548,6 +548,19 @@ EOF
 (cd "$WORK/shim_checks" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build fiber_tls.sx -o fiber_tls_boot)
 "$WORK/shim_checks/fiber_tls_boot"
 
+cat > "$WORK/shim_checks/const_branch_fiber.sx" << 'EOF'
+@import "modules/std/evented.sx";
+ON :: false;
+main :: () -> i32 {
+    if ON { _ = evented.currentWorker(); }
+    return 0;
+}
+EOF
+sx_build "$WORK/shim_checks/const_branch_fiber.sx" "$WORK/shim_checks/const_branch_fiber_zig"
+"$WORK/shim_checks/const_branch_fiber_zig"
+(cd "$WORK/shim_checks" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build const_branch_fiber.sx -o const_branch_fiber_boot)
+"$WORK/shim_checks/const_branch_fiber_boot"
+
 cat > "$WORK/shim_checks/jni_tls.sx" << 'EOF'
 sx_jni_env_tl_get :: () -> ?*void @extern();
 sx_jni_env_tl_set :: (env: ?*void) @extern();
