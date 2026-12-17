@@ -39,16 +39,104 @@ sema_types :: scope {
     private pendingStructsPtr : ?*List(PendingStruct) = null;
 
     private drainPendingStructs :: (ctx: *sema_ctx.SemaCtx, list: *List(PendingStruct)) -> bool {
+        completed := false;
         while list.len > 0 {
             p := list.pop() ?? break;
             if ctx.hasErr() {
                 list.len = 0;
                 return false;
             }
+            wasComplete := isTypeComplete(ctx, p.tid);
             if !completeStructFields(ctx, p.tid, p.sIdx, p.visitKey) {
                 list.len = 0;
                 return false;
             }
+            if !wasComplete and isTypeComplete(ctx, p.tid) {
+                completed = true;
+            }
+        }
+        if completed and !ctx.hasErr() {
+            ctx.irMod.types.recomputeCompositeLayouts();
+        }
+        return !ctx.hasErr();
+    }
+
+    private completePendingByValueInner :: (ctx: *sema_ctx.SemaCtx, tid: u32, visited: *List(u32), completedAny: *bool) -> bool {
+        vi : i64 = 0;
+        while vi < visited.len {
+            if visited.items[vi] == tid { return true; }
+            vi += 1;
+        }
+        visited.append(tid);
+        tt := *ctx.irMod.types;
+        k := tt.kindOf(tid);
+        match k {
+            case .struct_ty: {
+                if !tt.types.items[tid as i64].isInterface {
+                    if !isTypeComplete(ctx, tid) {
+                        if plist := pendingStructsPtr {
+                            pi : i64 = 0;
+                            while pi < plist.len {
+                                p := plist.items[pi];
+                                if p.tid == tid {
+                                    if !completeStructFields(ctx, p.tid, p.sIdx, p.visitKey) { return false; }
+                                    if isTypeComplete(ctx, tid) { completedAny.* = true; }
+                                    break;
+                                }
+                                pi += 1;
+                            }
+                        }
+                    }
+                    fc := tt.types.items[tid as i64].fields.len;
+                    fi : i64 = 0;
+                    while fi < fc {
+                        fty := tt.types.items[tid as i64].fields.items[fi].ty;
+                        if !completePendingByValueInner(ctx, fty, visited, completedAny) { return false; }
+                        fi += 1;
+                    }
+                }
+            }
+            case .array: return completePendingByValueInner(ctx, tt.types.items[tid as i64].elemTy, visited, completedAny);
+            case .optional: return completePendingByValueInner(ctx, tt.types.items[tid as i64].elemTy, visited, completedAny);
+            case .failable: {
+                valTy := tt.types.items[tid as i64].elemTy;
+                errTy := tt.types.items[tid as i64].auxTy;
+                if !completePendingByValueInner(ctx, valTy, visited, completedAny) { return false; }
+                return completePendingByValueInner(ctx, errTy, visited, completedAny);
+            }
+            case .union_ty: {
+                fc := tt.types.items[tid as i64].fields.len;
+                fi : i64 = 0;
+                while fi < fc {
+                    fty := tt.types.items[tid as i64].fields.items[fi].ty;
+                    if !completePendingByValueInner(ctx, fty, visited, completedAny) { return false; }
+                    fi += 1;
+                }
+            }
+            case .enum_ty: {
+                vc := tt.types.items[tid as i64].variants.len;
+                vidx : i64 = 0;
+                while vidx < vc {
+                    pt := tt.types.items[tid as i64].variants.items[vidx].payload;
+                    if pt != ir_types.TYPE_VOID {
+                        if !completePendingByValueInner(ctx, pt, visited, completedAny) { return false; }
+                    }
+                    vidx += 1;
+                }
+            }
+            else: {}
+        }
+        return true;
+    }
+
+    private completePendingByValue :: (ctx: *sema_ctx.SemaCtx, tid: u32) -> bool {
+        if pendingStructsPtr == null { return true; }
+        visited := List(u32).withCapacity(8);
+        defer visited.deinit();
+        completedAny := false;
+        if !completePendingByValueInner(ctx, tid, *visited, *completedAny) { return false; }
+        if completedAny and !ctx.hasErr() {
+            ctx.irMod.types.recomputeCompositeLayouts();
         }
         return !ctx.hasErr();
     }
@@ -1052,6 +1140,7 @@ sema_types :: scope {
                         if (slice.equal(nm, "@sizeOf") or slice.equal(nm, "@alignOf")) and ca.args.len == 1 {
                             argId := tree.nodeIds.items[ca.args.start as i64];
                             if tid := resolveConcreteType(ctx, modId, scopeId, argId, subst) {
+                                if !completePendingByValue(ctx, tid) { return null; }
                                 if !ctx.fnState.active {
                                     if hit := findDeferredUntypedField(ctx, tid) {
                                         ctx.setErrAt(modId, nid, concat("the layout of '", concat(ctx.irMod.types.formatTypeName(hit.structTid), concat("' is not final here: its field '", concat(hit.fieldName, "' has no type yet")))));
@@ -1731,6 +1820,9 @@ sema_types :: scope {
                 if exIdx := ctx.typeToStruct.get(sema_ctx.SemaCtx.u32Key(existing)) {
                     keyBuf.deinit();
                     if !completeStructFields(ctx, existing, exIdx, vkey) { return null; }
+                    if isTypeComplete(ctx, existing) {
+                        ctx.irMod.types.recomputeCompositeLayouts();
+                    }
                     return existing;
                 }
             }
