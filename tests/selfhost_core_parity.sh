@@ -584,6 +584,33 @@ main :: () -> i32 {
 }
 EOF
 
+cat > "$NEG/init_formation_mismatch.sx" << 'EOF'
+@import "modules/std.sx";
+Plain :: struct { text: string = ""; }
+Box :: struct { v: i64 = 0; }
+take :: (v: $I/@Init(Box)) {
+    slot: Box = ---;
+    v.write(*slot);
+}
+main :: () -> i32 {
+    take(Plain{ text = "x" });
+    0
+}
+EOF
+
+cat > "$NEG/init_formation_nested_anon_mismatch.sx" << 'EOF'
+@import "modules/std.sx";
+take :: (v: $I/@Init(struct { a: i64; b: i64; })) {
+    slot : struct { a: i64; b: i64; } = .{ a = 0, b = 0 };
+    v.write(*slot);
+}
+main :: () -> i32 {
+    p := .{ a = 1, b = "hi" };
+    take(p);
+    0
+}
+EOF
+
 check_reject "reserved_name"       "examples/types/0125-types-type-named-var-rejected.sx"            "reserved type name"
 check_reject "unknown_gen_field"   "examples/types/0171-types-undeclared-type-in-generic-struct-field.sx" "unknown field type"
 check_reject "enum_variant_assign" "examples/types/0185-types-payload-enum-member-assign-rejected.sx" "cannot assign directly to enum variant payload"
@@ -638,6 +665,11 @@ check_reject "alias_before_spread" "examples/diagnostics/alias-before-spread-doe
 check_reject "qualified_alias_before_spread" "$NEG/qualified_alias_before_spread.sx" "undefined function: N"
 check_reject "alias_ordered_spread" "$NEG/alias_ordered_spread.sx" "spread target is not a scope or namespace"
 check_reject "at_comptime_not_value" "examples/diagnostics/the-comptime-scope-and-its-fs-scope-are-not-values.sx" "cannot use declaration as value: @comptime"
+check_reject "init_bound_unformed" "examples/diagnostics/2034-diagnostics-init-bound-unformed.sx" "'i64' does not satisfy the bound '@Init(Button)' on '\$T'"
+check_reject "init_from_protocol_refused" "examples/fluent/2107-fluent-init-from-protocol-refused.sx" "'Boxed' cannot form an initializer for 'Round': a handle names its conformer, not the conformer"
+check_reject "init_target_binder_unpinnable" "examples/fluent/init-target-binder-is-the-callees-own.sx" "cannot infer generic type parameter 'U' for 'store' from this call's arguments"
+check_reject "init_formation_mismatch" "$NEG/init_formation_mismatch.sx" "'Plain' cannot form an initializer for 'Box': no conversion applies"
+check_reject "init_formation_nested_anon_mismatch" "$NEG/init_formation_nested_anon_mismatch.sx" "type mismatch: expected 'i64', got 'string'"
 
 root_cwd_rel="$(printf '%s' "$NEG/root_cwd_err.sx" | sed 's://*:/:g; s:^/::'):3:12:"
 set +e
@@ -1442,14 +1474,29 @@ cases = extra_cases + [
     "examples/comptime/inline-for-over-types-declares-a-body-local-function-for-each-type.sx",
     "examples/comptime/run-instantiates-parameterized-interface-as-type-value.sx",
     "examples/comptime/run-returns-vector-with-its-lanes.sx",
+    "examples/comptime/run-waits-for-a-later-group-to-declare-a-name-a-lambda-with-an-env-or-a-formation-parameter-reads.sx",
     "examples/comptime/variant-builds-the-enum-value-a-reflected-index-names.sx",
     "examples/closures/0302-closures-closures.sx",
     "examples/closures/0306-closures-closure-env-routes-through-context-allocator.sx",
     "examples/closures/0309-closures-literal-as-bare-fn-param.sx",
     "examples/closures/0314-closures-capture-failable-call.sx",
     "examples/closures/0325-closures-pipe-literal.sx",
+    "examples/closures/2371-closures-lambda-signature-binds-an-enclosing-binder.sx",
     "examples/closures/callable-bound-lambda-hands-back-its-tail.sx",
     "examples/closures/a-pure-failable-lambda-returns-its-match-tail-error.sx",
+    "examples/closures/formation-lambda-provenance.sx",
+    "examples/closures/initializer-lambda-identity.sx",
+    "examples/fluent/2020-fluent-init-store-into-slot.sx",
+    "examples/fluent/2021-fluent-init-lvalue-snapshot.sx",
+    "examples/fluent/2022-fluent-init-side-effect-order.sx",
+    "examples/fluent/2034-fluent-init-multi-write.sx",
+    "examples/fluent/2040-fluent-init-form-or-conform.sx",
+    "examples/fluent/2041-fluent-init-site.sx",
+    "examples/fluent/2105-fluent-init-ufcs-arity.sx",
+    "examples/fluent/init-argument-instantiating-a-generic-binds-an-instance-method.sx",
+    "examples/fluent/init-before-a-comptime-pack-forms-its-argument.sx",
+    "examples/fluent/init-site-in-an-unannotated-function.sx",
+    "examples/fluent/init-target-reads-call-and-instance-binders.sx",
     "examples/optionals/2259-optionals-terminated-slice-field-layout.sx",
     "examples/optionals/2697-optionals-an-optional-slice-is-the-size-of-the-slice.sx",
     "examples/optionals/optional-to-optional-conversion-copies-payload.sx",

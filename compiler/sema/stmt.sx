@@ -15,7 +15,9 @@
 @import "compiler/sema/interface.sx";
 @import "compiler/sema/decl.sx";
 @import "compiler/sema/expr.sx";
+@import "compiler/sema/open_set.sx";
 @import "compiler/sema/cpu.sx";
+@import "compiler/sema/init_plan.sx";
 
 sema_stmt :: scope {
     PlaceKind :: enum u8 {
@@ -158,6 +160,19 @@ sema_stmt :: scope {
         ty := tyOpt ?? return null;
         k := ctx.irMod.types.kindOf(ty);
         if k != .struct_ty and k != .array and k != .union_ty { return null; }
+        if !ctx.openSets.final {
+            match ftree.nodes.items[cd.value as i64].data {
+                case .comptime_expr: |inner| {
+                    cvDef := sema_ct.evalRunGlobalInitMayDefer(ctx, fd.modId, fd.scopeId, inner, cd.type_annotation == null);
+                    if ctx.hasErr() { return null; }
+                    match cvDef {
+                        case .none: return null;
+                        else: {}
+                    }
+                }
+                else: {}
+            }
+        }
         match sema_decl.tryBuildConstAggregate(ctx, fd.modId, fd.scopeId, cd.value, ty) {
             case .ok: |_| {}
             else: return null;
@@ -1056,7 +1071,16 @@ sema_stmt :: scope {
                     }
                     else: {}
                 }
-                cv := if isComptimeRun and declTy == null then sema_ct.evalRunUntypedExpr(ctx, modId, scopeId, runInner) else sema_ct.evalConst(ctx, modId, scopeId, cd.value, *ctx.fnState.subst);
+                cv := sema_ctx.ComptimeVal.none;
+                if isComptimeRun {
+                    cv = if !ctx.openSets.final
+                        then sema_ct.evalRunExprMayDefer(ctx, modId, scopeId, runInner, declTy == null)
+                        else if declTy == null
+                            then sema_ct.evalRunUntypedExpr(ctx, modId, scopeId, runInner)
+                            else sema_ct.evalRunExpr(ctx, modId, scopeId, runInner);
+                } else {
+                    cv = sema_ct.evalConst(ctx, modId, scopeId, cd.value, *ctx.fnState.subst);
+                }
                 if ctx.hasErr() { return; }
                 if declTy == null {
                     match cv {
@@ -1081,7 +1105,19 @@ sema_stmt :: scope {
                         ctx.fnState.literalStorage = null;
                     }
                 }
-                evOpt := if isComptimeRun then sema_coerce.emitComptimeVal(ctx, cv, declTy, modId, cd.value) else sema_expr.lowerExpr(ctx, cd.value, declTy);
+                evOpt : ?sema_ctx.ExprVal = null;
+                if isComptimeRun {
+                    match cv {
+                        case .none: {
+                            evOpt = sema_open_set.emitDeferredRunLoad(ctx, modId, scopeId, runInner, declTy, declTy, modId, cd.value, declTy == null, false);
+                        }
+                        else: {
+                            evOpt = sema_coerce.emitComptimeVal(ctx, cv, declTy, modId, cd.value);
+                        }
+                    }
+                } else {
+                    evOpt = sema_expr.lowerExpr(ctx, cd.value, declTy);
+                }
                 ctx.fnState.targetSlot = null;
                 ev := evOpt ?? return;
                 if ev.diverged or ctx.builder.isDead() { return; }
@@ -1234,6 +1270,25 @@ sema_stmt :: scope {
                         if ctx.irMod.types.kindOf(ev.ty) == .failable {
                             ctx.setErrAt(modId, asg.value, "cannot discard unhandled failable value");
                         }
+                        return;
+                    }
+                    if fmtTarget := ctx.initPlans.formationWrites.get(sema_ctx.SemaCtx.declKey(modId, nid)) {
+                        usedTargetSlot := false;
+                        if fmtTarget != ir_types.TYPE_VOID and ctx.irMod.types.kindOf(fmtTarget) != .failable and sema_coerce.initializesInPlace(ctx, modId, asg.value) {
+                            ctx.fnState.targetSlot = sema_ctx.TargetSlot{ ptr = pl.addrRef, ty = fmtTarget };
+                            usedTargetSlot = true;
+                        }
+                        rhsOpt := sema_expr.lowerExpr(ctx, asg.value, fmtTarget);
+                        if usedTargetSlot { ctx.fnState.targetSlot = null; }
+                        rhs := rhsOpt ?? return;
+                        if rhs.diverged or ctx.builder.isDead() { return; }
+                        formed := sema_init_plan.formationWriteValue(ctx, rhs, fmtTarget, modId, asg.value) ?? return;
+                        if a := formed.addrRef {
+                            if a == pl.addrRef and sema_types.sameType(*ctx.irMod.types, formed.ty, fmtTarget) {
+                                return;
+                            }
+                        }
+                        ctx.builder.store(pl.addrRef, formed.ref, fmtTarget);
                         return;
                     }
                     rhs := sema_expr.lowerExpr(ctx, asg.value, pl.pointeeTy) ?? return;

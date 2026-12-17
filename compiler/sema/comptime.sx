@@ -2,6 +2,7 @@
 
 @import "compiler/cimport.sx";
 @import "compiler/sema/comptime_fs.sx";
+@import "compiler/sema/open_set.sx";
 @import "compiler/sema/cpu.sx";
 
 sema_ct :: scope {
@@ -1390,6 +1391,12 @@ sema_ct :: scope {
                 cid := self.allocCell(self.cloneVal(v));
                 return EvalVal{ kind = .any_v, cellId = cid, typeId = vTy };
             }
+            if sema_open_set.isOpenSet(self.ctx, dstTy) {
+                if v.kind == .any_v { return v; }
+                vTy := self.inferValTypeId(v);
+                cid := self.allocCell(self.cloneVal(v));
+                return EvalVal{ kind = .any_v, cellId = cid, typeId = vTy };
+            }
             if isInterfaceType(tt, dstTy) {
                 if v.kind == .iface_v { return v; }
                 targetCell : i64 = 0;
@@ -2405,6 +2412,11 @@ sema_ct :: scope {
                         else: {}
                     }
                 }
+                case .open_set_d: {
+                    if tid := sema_open_set.ensureOpenSetType(self.ctx, fd.modId, fd.scopeId, fd.nodeId) {
+                        return EvalResult{ val = self.makeTypeVal(tid) };
+                    }
+                }
                 case .fn_d: {
                     fnTree := self.ctx.treeOf(fd.modId);
                     match fnTree.nodes.items[fd.nodeId as i64].data {
@@ -2912,7 +2924,7 @@ sema_ct :: scope {
                                     return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = gc } };
                                 }
                             }
-                            if fd.kind == .struct_d or fd.kind == .enum_d or fd.kind == .union_d or fd.kind == .error_set_d or fd.kind == .interface_d or fd.kind == .const_d {
+                            if fd.kind == .struct_d or fd.kind == .enum_d or fd.kind == .union_d or fd.kind == .error_set_d or fd.kind == .interface_d or fd.kind == .open_set_d or fd.kind == .const_d {
                                 emptyArgs : [0]u32 = .[];
                                 if tid := sema_types.resolveDeclAsType(self.ctx, fd, emptyArgs[0..0], *self.currentSubst) {
                                     return EvalResult{ val = self.makeTypeVal(self.ctx.irMod.types.pointerTo(tid)) };
@@ -3038,7 +3050,8 @@ sema_ct :: scope {
                             case .parameterized_type_expr: |ptIdx| {
                                 pt := fnTree.paramTypeExprs.items[ptIdx as i64];
                                 if slice.equal(pt.name, "@Init") and pt.args.len == 1 {
-                                    self.bindGenericParamPattern(fnTree, fnTree.nodeIds.items[pt.args.start as i64], argTy, sub);
+                                    valueTy := tt.initTargetOf(argTy) ?? argTy;
+                                    self.bindGenericParamPattern(fnTree, fnTree.nodeIds.items[pt.args.start as i64], valueTy, sub);
                                 }
                             }
                             else: {}
@@ -3835,7 +3848,7 @@ sema_ct :: scope {
                     ent := self.ctx.syms.scopes.items[si].entries.items[ei];
                     if slice.equal(ent.name, name) {
                         if fd := sema_types.followDeclAlias(self.ctx, ent) {
-                            if fd.kind == .struct_d or fd.kind == .enum_d or fd.kind == .union_d or fd.kind == .error_set_d or fd.kind == .interface_d {
+                            if fd.kind == .struct_d or fd.kind == .enum_d or fd.kind == .union_d or fd.kind == .error_set_d or fd.kind == .interface_d or fd.kind == .open_set_d {
                                 if tid := sema_types.resolveDeclAsType(self.ctx, fd, emptyArgs[0..0], *emptySub) {
                                     return tid;
                                 }
@@ -4900,6 +4913,11 @@ sema_ct :: scope {
                         self.errMsg = "@run: incomplete struct type in @sizeOf";
                         return EvalResult{ flow = .failed };
                     }
+                    if sema_open_set.layoutDependsOnSet(self.ctx, tid) and !sema_open_set.layoutFinal(self.ctx, tid) {
+                        self.ctx.openSets.awaitingLayout = true;
+                        self.errMsg = concat("expansion deadlock: awaits open set layout of '", concat(tt.formatTypeName(tid), "' to freeze"));
+                        return EvalResult{ flow = .failed };
+                    }
                     return EvalResult{ val = EvalVal{ kind = .int_v, intVal = tt.sizeOf(tid) as i64, typeId = ir_types.TYPE_I64 } };
                 }
                 self.errMsg = "@run: unresolved type argument to @sizeOf";
@@ -4909,6 +4927,11 @@ sema_ct :: scope {
                 if tid := self.resolveTypeArg(modId, scopeId, tree.nodeIds.items[argsRange.start as i64], env) {
                     if !self.ensureStructFieldsReady(tid) {
                         self.errMsg = "@run: incomplete struct type in @alignOf";
+                        return EvalResult{ flow = .failed };
+                    }
+                    if sema_open_set.layoutDependsOnSet(self.ctx, tid) and !sema_open_set.layoutFinal(self.ctx, tid) {
+                        self.ctx.openSets.awaitingLayout = true;
+                        self.errMsg = concat("expansion deadlock: awaits open set layout of '", concat(tt.formatTypeName(tid), "' to freeze"));
                         return EvalResult{ flow = .failed };
                     }
                     return EvalResult{ val = EvalVal{ kind = .int_v, intVal = tt.alignOf(tid) as i64, typeId = ir_types.TYPE_I64 } };
@@ -5892,7 +5915,7 @@ sema_ct :: scope {
                 if fd := sema_types.followDeclAlias(self.ctx, d) {
                     emptyArgs : [0]u32 = .[];
                     emptySub := sema_ctx.TypeSubst{};
-                    if fd.kind == .struct_d or fd.kind == .enum_d or fd.kind == .union_d or fd.kind == .error_set_d or fd.kind == .interface_d {
+                    if fd.kind == .struct_d or fd.kind == .enum_d or fd.kind == .union_d or fd.kind == .error_set_d or fd.kind == .interface_d or fd.kind == .open_set_d {
                         if tid := sema_types.resolveDeclAsType(self.ctx, fd, emptyArgs[0..0], *emptySub) {
                             return tid;
                         }
@@ -10414,11 +10437,7 @@ sema_ct :: scope {
                 cv := sema_ctx.ComptimeVal.none;
                 match ftree.nodes.items[cd.value as i64].data {
                     case .comptime_expr: |inner| {
-                        if cd.type_annotation == null {
-                            cv = evalRunGlobalInitUntyped(ctx, fd.modId, fd.scopeId, inner);
-                        } else {
-                            cv = evalRunGlobalInit(ctx, fd.modId, fd.scopeId, inner);
-                        }
+                        cv = evalRunGlobalInitMayDefer(ctx, fd.modId, fd.scopeId, inner, cd.type_annotation == null);
                     }
                     else: {
                         cv = evalConst(ctx, fd.modId, fd.scopeId, cd.value, *emptySub);
@@ -10499,17 +10518,17 @@ sema_ct :: scope {
     }
 
     evalRunExpr :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId) -> sema_ctx.ComptimeVal {
-        return evalRunExprImpl(ctx, modId, scopeId, exprNode, false, false);
+        return evalRunExprImpl(ctx, modId, scopeId, exprNode, false, false, false);
     }
 
     evalRunUntypedExpr :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId) -> sema_ctx.ComptimeVal {
-        return evalRunExprImpl(ctx, modId, scopeId, exprNode, true, false);
+        return evalRunExprImpl(ctx, modId, scopeId, exprNode, true, false, false);
     }
 
     evalRunGlobalInit :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId) -> sema_ctx.ComptimeVal {
         savedActive := ctx.fnState.active;
         ctx.fnState.active = false;
-        cv := evalRunExprImpl(ctx, modId, scopeId, exprNode, false, true);
+        cv := evalRunExprImpl(ctx, modId, scopeId, exprNode, false, true, false);
         ctx.fnState.active = savedActive;
         return cv;
     }
@@ -10517,17 +10536,33 @@ sema_ct :: scope {
     evalRunGlobalInitUntyped :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId) -> sema_ctx.ComptimeVal {
         savedActive := ctx.fnState.active;
         ctx.fnState.active = false;
-        cv := evalRunExprImpl(ctx, modId, scopeId, exprNode, true, true);
+        cv := evalRunExprImpl(ctx, modId, scopeId, exprNode, true, true, false);
         ctx.fnState.active = savedActive;
         return cv;
     }
 
-    private evalRunExprImpl :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId, rejectUntypedEnumLit: bool, isGlobalInit: bool) -> sema_ctx.ComptimeVal {
+    evalRunExprMayDefer :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId, rejectUntyped: bool) -> sema_ctx.ComptimeVal {
+        return evalRunExprImpl(ctx, modId, scopeId, exprNode, rejectUntyped, false, true);
+    }
+
+    evalRunGlobalInitMayDefer :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId, rejectUntyped: bool) -> sema_ctx.ComptimeVal {
+        savedActive := ctx.fnState.active;
+        ctx.fnState.active = false;
+        cv := evalRunExprImpl(ctx, modId, scopeId, exprNode, rejectUntyped, true, true);
+        ctx.fnState.active = savedActive;
+        return cv;
+    }
+
+    private evalRunExprImpl :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId, rejectUntypedEnumLit: bool, isGlobalInit: bool, mayDeferOpenSet: bool) -> sema_ctx.ComptimeVal {
         ck := sema_ctx.SemaCtx.declKey(modId, exprNode);
-        if idx := ctx.runCacheMap.get(ck) {
-            return ctx.runCacheVals.items[idx as i64];
+        if !ctx.fnState.active {
+            if idx := ctx.runCacheMap.get(ck) {
+                return ctx.runCacheVals.items[idx as i64];
+            }
         }
         cacheKey : ?string = if !ctx.fnState.active then ck else null;
+        savedAwait := ctx.openSets.awaitingLayout;
+        ctx.openSets.awaitingLayout = false;
         ev := Evaluator{ ctx = ctx, isGlobalInit = isGlobalInit };
         defer ev.deinit();
         env := List(Binding){};
@@ -10577,11 +10612,18 @@ sema_ct :: scope {
         res := ev.evalNode(modId, scopeId, exprNode, *env);
         ev.flushBuildOptions();
         if res.flow == .raised {
+            ctx.openSets.awaitingLayout = savedAwait;
             msg := if res.val.strVal.len > 0 then concat("@run: uncaught error raised: ", res.val.strVal) else "@run: uncaught error raised";
             ctx.setErrAt(modId, exprNode, msg);
             return .none;
         }
         if res.flow != .normal and res.flow != .returned {
+            if ctx.openSets.awaitingLayout and mayDeferOpenSet {
+                ctx.openSets.awaitingLayout = savedAwait;
+                sema_open_set.recordDeferredConstRun(ctx, modId, scopeId, exprNode, rejectUntypedEnumLit, isGlobalInit);
+                return .none;
+            }
+            ctx.openSets.awaitingLayout = savedAwait;
             if ev.isPanic {
                 ctx.setErr(ev.errMsg ?? "@run: comptime panic");
             } else if es := ev.errSite {
@@ -10591,6 +10633,7 @@ sema_ct :: scope {
             }
             return .none;
         }
+        ctx.openSets.awaitingLayout = savedAwait;
         if rejectUntypedEnumLit and rejectUntypedEnumLitVal(ctx, res.val) {
             return .none;
         }
@@ -11300,7 +11343,7 @@ sema_ct :: scope {
                 }
             }
             case .enum_literal: |name| return .host_tag(name);
-            case .comptime_expr: |inner| return evalRunExpr(ctx, modId, scopeId, inner);
+            case .comptime_expr: |inner| return evalRunExprMayDefer(ctx, modId, scopeId, inner, false);
             case .cast_expr: |idx| {
                 ce := tree.castExprs.items[idx as i64];
                 dstTy := sema_types.resolveConcreteType(ctx, modId, scopeId, ce.type_expr, subst) ?? return .none;
@@ -11335,7 +11378,7 @@ sema_ct :: scope {
                     if fd := sema_types.followDeclAlias(ctx, d) {
                         if fd.kind == .const_d {
                             return evalConstDecl(ctx, fd);
-                        } else if fd.kind == .struct_d or fd.kind == .enum_d or fd.kind == .union_d or fd.kind == .error_set_d or fd.kind == .interface_d {
+                        } else if fd.kind == .struct_d or fd.kind == .enum_d or fd.kind == .union_d or fd.kind == .error_set_d or fd.kind == .interface_d or fd.kind == .open_set_d {
                             emptyArgs : [0]u32 = .[];
                             if tid := sema_types.resolveDeclAsType(ctx, fd, emptyArgs[0..0], subst) {
                                 return .type_v(tid);
@@ -11809,6 +11852,10 @@ sema_ct :: scope {
                                 if sema_types.refuseCursorInspection(ctx, modId, argN, tid) { return .none; }
                                 if si := ctx.structInfoFor(tid) {
                                     if !si.fieldsReady { return .none; }
+                                }
+                                if sema_open_set.layoutDependsOnSet(ctx, tid) and !sema_open_set.layoutFinal(ctx, tid) {
+                                    sema_open_set.refuseUnfrozenLayout(ctx, tid, modId, argN);
+                                    return .none;
                                 }
                                 sz := if slice.equal(nm, "@sizeOf") then ctx.irMod.types.sizeOf(tid) as i64 else ctx.irMod.types.alignOf(tid) as i64;
                                 return .int_v(sz);
