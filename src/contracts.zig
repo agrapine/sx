@@ -1517,7 +1517,7 @@ fn expectProbeTableEqual(zig_table: []const @import("backend/llvm/cpu_probe.zig"
     }
 }
 
-test "compiler/cpu_features.sx implication table matches LLVM generic subtarget implications" {
+test "compiler/cpu_features.sx implication table matches LLVM feature implications" {
     const cpu_features = @import("cpu_features.zig");
     const target = @import("target.zig");
     const corpus_paths = @import("corpus_paths");
@@ -1560,14 +1560,26 @@ test "compiler/cpu_features.sx implication table matches LLVM generic subtarget 
         }
         const generic = target.TargetConfig{ .triple = ac.triple.ptr, .cpu = "generic", .features = "" };
         generic.baselineHasFeatures(names, base);
-        var flag_buf: [64]u8 = undefined;
+        var clear: std.ArrayList(u8) = .empty;
+        for (names, base) |name, on| {
+            if (on orelse false) {
+                if (clear.items.len > 0) try clear.append(a, ',');
+                try clear.append(a, '-');
+                try clear.appendSlice(a, std.mem.span(name));
+            }
+        }
+        var cleared = generic;
+        cleared.features = (try a.dupeZ(u8, clear.items)).ptr;
+        cleared.baselineHasFeatures(names, base);
+        for (base) |on| try std.testing.expect(!(on orelse false));
+        const sep = if (clear.items.len > 0) "," else "";
         for (names, indices, 0..) |name, src_idx, i| {
             var with_one = generic;
-            with_one.features = (try std.fmt.bufPrintZ(&flag_buf, "+{s}", .{std.mem.span(name)})).ptr;
+            with_one.features = (try std.fmt.allocPrintSentinel(a, "{s}{s}+{s}", .{ clear.items, sep, std.mem.span(name) }, 0)).ptr;
             with_one.baselineHasFeatures(names, with);
-            for (with, base, indices, 0..) |on, before, dst_idx, k| {
+            for (with, indices, 0..) |on, dst_idx, k| {
                 if (k == i) continue;
-                if ((on orelse false) and !(before orelse false)) {
+                if (on orelse false) {
                     try want.append(a, .{ .feature = src_idx, .implied = dst_idx });
                 }
             }

@@ -871,6 +871,17 @@ fi
 "$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O0 -c "$work/wide_vec_dep_disable.ll" -o /dev/null
 "$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O2 -c "$work/wide_vec_dep_disable.ll" -o /dev/null
 cpu_feat_ok=$((cpu_feat_ok + 1))
+
+"$work/sx-llvm" --target x86_64-linux --cpu haswell --features "-sse2" "$wide_vec_sir" -o "$work/wide_vec_no_sse2.ll"
+awk '/^define i32 @main\(/,/^\}/' "$work/wide_vec_no_sse2.ll" > "$work/wide_vec_no_sse2_main.ll"
+if ! grep -q '^define internal void @sx\.[0-9]*\.sum(ptr sret(<8 x i32>) %sret, .*) nounwind "frame-pointer"="all" "target-cpu"="haswell" "target-features"="-sse2,+avx2" {' "$work/wide_vec_no_sse2.ll" || \
+   grep -q 'br i1 true' "$work/wide_vec_no_sse2_main.ll" || \
+   ! grep -q 'call i64 @__sx_cpu_probe()' "$work/wide_vec_no_sse2_main.ll"; then
+    echo "FAIL cpu-features/wide-vec-no-sse2: expected sret(<8 x i32>) on sum and runtime probe without br i1 true in main" >&2
+    exit 1
+fi
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/wide_vec_no_sse2.ll"
+cpu_feat_ok=$((cpu_feat_ok + 1))
 echo "llvm_parity [--cpu and --features merge]: ${cpu_feat_ok}/${cpu_feat_ok} OK"
 
 # Canonical signedness resolution in sir.isUnsignedInt for atomicrmw and reflection tables.
