@@ -2186,6 +2186,17 @@ cases = extra_cases + [
     "examples/modules/qualified-alias-layered-scope.sx",
     "examples/modules/qualified-alias-through-scope-spread.sx",
     "examples/modules/same-file-private-scope-members-resolve-qualified.sx",
+    "examples/modules/0714-modules-json-reader.sx",
+    "examples/modules/0715-modules-json-suite.sx",
+    "examples/modules/2057-modules-json-float.sx",
+    "examples/modules/local-type-hides-a-same-named-module-alias.sx",
+    "examples/types/a-struct-constant-reads-the-types-where-it-is-written.sx",
+    "examples/errors/1099-errors-payload-channel-forward.sx",
+    "examples/errors/1100-errors-payload-channel-retype.sx",
+    "examples/errors/an-empty-set-channel-is-written-inline.sx",
+    "examples/generics/an-element-address-binds-a-pointer-parameter-to-its-element.sx",
+    "examples/memory/1710-memory-volatile-load-store.sx",
+    "examples/generics/an-anonymous-literal-binds-a-type-parameter-to-its-own-type.sx",
 ]
 
 oracle_results = {}
