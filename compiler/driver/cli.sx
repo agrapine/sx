@@ -1311,6 +1311,91 @@ driver_cli :: scope {
         }
     }
 
+    private TimingEntry :: struct {
+        name: string = "";
+        durNs: i64 = 0;
+    }
+
+    private Timing :: struct {
+        enabled: bool = false;
+        entries: List(TimingEntry) = .{};
+        lastNs: i64 = 0;
+
+        init :: (enabled: bool) -> Timing {
+            return Timing{
+                enabled = enabled,
+                entries = List(TimingEntry).withCapacity(if enabled then 16 else 0),
+                lastNs = if enabled then monoNowNs() else 0,
+            };
+        }
+
+        deinit :: (self: *Timing) {
+            self.entries.deinit();
+        }
+
+        mark :: (self: *Timing) {
+            if self.enabled {
+                self.lastNs = monoNowNs();
+            }
+        }
+
+        record :: (self: *Timing, name: string) {
+            if !self.enabled { return; }
+            now := monoNowNs();
+            elapsed := now - self.lastNs;
+            if elapsed < 0 { elapsed = 0; }
+            self.entries.append(TimingEntry{ name = name, durNs = elapsed });
+            self.lastNs = now;
+        }
+
+        printAll :: (self: *Timing) {
+            if !self.enabled or self.entries.len == 0 { return; }
+            totalNs : i64 = 0;
+            i : i64 = 0;
+            while i < self.entries.len {
+                totalNs += self.entries.items[i].durNs;
+                i += 1;
+            }
+            out := List(u8).withCapacity(256);
+            defer out.deinit();
+            ir_types.appendStr(*out, "\n--- timing ---\n");
+            i = 0;
+            while i < self.entries.len {
+                appendTimingRow(*out, self.entries.items[i].name, self.entries.items[i].durNs);
+                i += 1;
+            }
+            appendTimingRow(*out, "total", totalNs);
+            writeStderr(out.items);
+        }
+    }
+
+    private appendTimingRow :: (out: *List(u8), name: string, durNs: i64) {
+        ir_types.appendStr(out, "  ");
+        ir_types.appendStr(out, name);
+        pad := 10 - name.len;
+        while pad > 0 {
+            out.append(' ');
+            pad -= 1;
+        }
+        out.append(' ');
+        ns := if durNs < 0 then 0 else durNs;
+        tenths := (ns + 50_000) / 100_000;
+        whole := tenths / 10;
+        frac := tenths % 10;
+        numBuf := List(u8).withCapacity(16);
+        defer numBuf.deinit();
+        ir_types.appendI64(*numBuf, whole);
+        numBuf.append('.');
+        ir_types.appendI64(*numBuf, frac);
+        numPad := 7 - numBuf.len;
+        while numPad > 0 {
+            out.append(' ');
+            numPad -= 1;
+        }
+        ir_types.appendStr(out, numBuf.items);
+        ir_types.appendStr(out, " ms\n");
+    }
+
     private linkLlvmToExe :: (
         decoded: *sir.Module,
         graph: *imports.ProgramGraph,
@@ -1319,15 +1404,19 @@ driver_cli :: scope {
         explicitTarget: bool,
         optFlag: string,
         useCache: bool,
+        emitObj: bool,
         linkOpts: *LinkOpts,
         dstPath: string,
+        timer: ?*Timing,
         tmpSeq: *i64,
     ) {
+        if t := timer { t.mark(); }
         allUnits := List(cimport.CImportUnit).withCapacity(graph.cImportUnits.len + 3);
         ownedShimPaths := List(string).withCapacity(3);
         buildCompileUnits(graph, decoded, tgt.os, *allUnits, *ownedShimPaths);
         cRes := cimport.compileSourcesForLink(allUnits.items, tgt, explicitTarget, optFlag, useCache, tmpSeq);
         freeShimCompileUnits(graph.cImportUnits.len, *allUnits, *ownedShimPaths);
+        if t := timer { t.record("c-import"); }
 
         compiledC := cimport.CompiledObjects{};
         match cRes {
@@ -1336,17 +1425,26 @@ driver_cli :: scope {
         }
         defer cimport.cleanupCompiledObjects(*compiledC);
 
-        tmpBase := cimport.nextTempPath("obj", tmpSeq);
-        objPath := concat(tmpBase, ".o");
-        mem.free(context.allocator, tmpBase);
+        objPath := if emitObj {
+            concat(dstPath, ".o")
+        } else {
+            tmpBase := cimport.nextTempPath("obj", tmpSeq);
+            p := concat(tmpBase, ".o");
+            mem.free(context.allocator, tmpBase);
+            p
+        };
         defer {
-            cimport.removeFile(objPath);
+            if !emitObj {
+                cimport.removeFile(objPath);
+            }
             mem.free(context.allocator, objPath);
         }
 
+        if t := timer { t.mark(); }
         if errMsg := compileLlToObj(decoded, tgt, explicitTarget, optFlag, objPath, tmpSeq) {
             fail(errMsg);
         }
+        if t := timer { t.record("codegen"); }
 
         allObjs := List(string).withCapacity(compiledC.objPaths.len + 1);
         defer allObjs.deinit();
@@ -1394,6 +1492,7 @@ driver_cli :: scope {
             fi += 1;
         }
 
+        if t := timer { t.mark(); }
         if errMsg := runClangLink(
             allObjs.items,
             dstPath,
@@ -1409,6 +1508,7 @@ driver_cli :: scope {
         ) {
             fail(errMsg);
         }
+        if t := timer { t.record("link"); }
     }
 
     private emitExecutable :: (
@@ -1422,8 +1522,10 @@ driver_cli :: scope {
         explicitTarget: bool,
         optFlag: string,
         useCache: bool,
+        emitObj: bool,
         linkOpts: *LinkOpts,
         dstPath: string,
+        timer: ?*Timing,
         tmpSeq: *i64,
     ) {
         if chosenBackend == .native {
@@ -1441,14 +1543,19 @@ driver_cli :: scope {
                 }
                 tripleStr := llvm_target.hostDefaultTriple();
                 tgt := llvm_target.resolve(tripleStr) ?? fail(concat("unsupported target triple: ", tripleStr));
-                linkLlvmToExe(decoded, graph, low, *tgt, false, optFlag, useCache, linkOpts, dstPath, tmpSeq);
+                linkLlvmToExe(decoded, graph, low, *tgt, false, optFlag, useCache, emitObj, linkOpts, dstPath, timer, tmpSeq);
                 return;
             }
+            if emitObj {
+                fail("native backend does not support --emit-obj; use --backend llvm");
+            }
+            if t := timer { t.mark(); }
             compileToNativeElf(decoded, chosenArch, dstPath);
+            if t := timer { t.record("codegen"); }
             return;
         }
         tgt := llvmTgt?!;
-        linkLlvmToExe(decoded, graph, low, *tgt, explicitTarget, optFlag, useCache, linkOpts, dstPath, tmpSeq);
+        linkLlvmToExe(decoded, graph, low, *tgt, explicitTarget, optFlag, useCache, emitObj, linkOpts, dstPath, timer, tmpSeq);
     }
 
     private chooseBackend :: (cmd: Command, backend: ?Backend, arch: ?Arch, rawTarget: ?string) -> Backend {
@@ -1483,6 +1590,7 @@ driver_cli :: scope {
         noRun: bool = false;
         useCache: bool = true;
         showTiming: bool = false;
+        emitObj: bool = false;
         outPath: ?string = null;
         extraArgs: List(string) = .{};
 
@@ -1933,10 +2041,110 @@ driver_cli :: scope {
         writeStderr(out.items);
     }
 
+    private pathBaseName :: (path: string) -> string {
+        start : i64 = 0;
+        i : i64 = 0;
+        while i < path.len {
+            if path[i] == '/' { start = i + 1; }
+            i += 1;
+        }
+        return path[start..path.len];
+    }
+
+    private formatTargetSummary :: (files: []string) -> string {
+        if files.len == 1 {
+            return mem.clone(context.allocator, files[0]);
+        }
+        out := List(u8).withCapacity(64);
+        ir_types.appendI64(*out, files.len);
+        ir_types.appendStr(*out, " files (");
+        show := if files.len < 3 then files.len else 3;
+        i : i64 = 0;
+        while i < show {
+            if i > 0 { ir_types.appendStr(*out, ", "); }
+            ir_types.appendStr(*out, pathBaseName(files[i]));
+            i += 1;
+        }
+        if files.len > show {
+            ir_types.appendStr(*out, ", +");
+            ir_types.appendI64(*out, files.len - show);
+            ir_types.appendStr(*out, " more");
+        }
+        out.append(')');
+        return out.items;
+    }
+
+    private printCompiledHeader :: (targetSummary: string, durNs: i64, note: ?string) {
+        color := useStderrColor();
+        cReset := if color then "\x1b[0m" else "";
+        cBold := if color then "\x1b[1m" else "";
+        cDim := if color then "\x1b[2m" else "";
+        cGreen := if color then "\x1b[1;32m" else "";
+        out := List(u8).withCapacity(128 + targetSummary.len);
+        defer out.deinit();
+        ir_types.appendStr(*out, cGreen);
+        ir_types.appendStr(*out, "  ✓ Compiled ");
+        ir_types.appendStr(*out, cReset);
+        ir_types.appendStr(*out, cBold);
+        ir_types.appendStr(*out, targetSummary);
+        ir_types.appendStr(*out, cReset);
+        ir_types.appendStr(*out, "  ");
+        ir_types.appendStr(*out, cDim);
+        out.append('(');
+        appendDur(*out, durNs);
+        if n := note {
+            ir_types.appendStr(*out, ", ");
+            ir_types.appendStr(*out, n);
+        }
+        out.append(')');
+        ir_types.appendStr(*out, cReset);
+        out.append('\n');
+        writeStderr(out.items);
+    }
+
     private printTestUsage :: () {
         writeStderr("Usage: sx test [options] [paths...]\n\n");
         writeStderr("Discover and run `@test` blocks in the given files or directories\n");
-        writeStderr("(defaults to `.`, recursing into subdirectories).\n");
+        writeStderr("(defaults to `.`, recursing into subdirectories).\n\n");
+        writeStderr("Targeting & filtering:\n");
+        writeStderr("  path.sx::pattern     Target file and add filter pattern\n");
+        writeStderr("  --shallow            Do not recurse into subdirectories\n");
+        writeStderr("  --filter <pattern>   Include tests matching substring or glob (*, ?) (repeatable)\n");
+        writeStderr("  --exclude <pattern>  Exclude tests matching pattern (repeatable)\n");
+        writeStderr("  --exact              Match filter/exclude patterns against exact test names\n");
+        writeStderr("  --list               List matching tests without running them\n");
+        writeStderr("  --allow-empty        Exit 0 when no test matches --filter\n\n");
+        writeStderr("Execution:\n");
+        writeStderr("  --jobs <N>           Parallel worker processes (default: CPU count, capped at 16)\n");
+        writeStderr("  --timeout <secs>     Per-test timeout in seconds (default: 60)\n");
+        writeStderr("  --fail-fast          Stop scheduling new tests after the first failure\n");
+        writeStderr("  --update-goldens     Update/create golden files instead of failing on diff\n");
+        writeStderr("  --verbose            Show passing and skipped tests plus captured output\n");
+        writeStderr("  --nocapture          Stream test stdout/stderr directly to the terminal\n");
+        writeStderr("  --direct             Run tests directly in-process (for lldb/gdb debugging),\n");
+        writeStderr("                       naming each test before it runs\n");
+        writeStderr("  --slowest [N]        List the N slowest runtime tests after the run (default: 10)\n\n");
+        writeStderr("Build:\n");
+        writeStderr("  --opt <level>        Optimization: none/0 (default), less/1, default/2, aggressive/3\n");
+        writeStderr("  -O0, -O1, -O2, -O3   Shorthand optimization level\n");
+        writeStderr("  --no-run             Build the test binary without executing it\n");
+        writeStderr("  -o <path>            Write the test binary to <path>\n");
+        writeStderr("  --emit-obj           Keep debug object (DWARF) for lldb/gdb\n");
+        writeStderr("  --no-cache           Bypass the cache\n");
+        writeStderr("  --cache              Enable the cache (default)\n");
+        writeStderr("  --backend <name>     Backend: llvm (default) or native\n");
+        writeStderr("  --arch <arch>        Native backend architecture: arm64 or x86_64\n");
+        writeStderr("  --target <target>    Cross-compile target\n");
+        writeStderr("  -L <path>            Library search path (repeatable)\n");
+        writeStderr("  -F <path>            Framework search path (repeatable)\n");
+        writeStderr("  -framework <name>    Link macOS/iOS framework (repeatable)\n");
+        writeStderr("  --lflags <flag>      Extra linker flag (repeatable)\n");
+        writeStderr("  --time               Show compilation and execution timing breakdown and the\n");
+        writeStderr("                       cache decision\n");
+        writeStderr("  --progress-interval <secs>\n");
+        writeStderr("                       Seconds between test progress lines when stderr is not\n");
+        writeStderr("                       a terminal (default: 30)\n");
+        writeStderr("  -h, --help           Show this help message\n");
     }
 
     private runTestCommand :: (args: []string, exePath: ?string, tmpSeq: *i64) {
@@ -2028,7 +2236,7 @@ driver_cli :: scope {
             } else if slice.equal(a, "--time") {
                 opts.showTiming = true;
             } else if slice.equal(a, "--emit-obj") {
-                fail("--emit-obj is only supported for build");
+                opts.emitObj = true;
             } else if slice.equal(a, "-o") {
                 if i + 1 >= args.len { fail("-o requires a value"); }
                 i += 1;
@@ -2110,6 +2318,10 @@ driver_cli :: scope {
         }
         impTarget.isTest = true;
 
+        timer := Timing.init(opts.showTiming);
+        defer timer.deinit();
+        timer.mark();
+
         candidates := List(string).withCapacity(16);
         defer {
             ci : i64 = 0;
@@ -2159,6 +2371,7 @@ driver_cli :: scope {
             ci += 1;
         }
         sortStrings(discoveredFiles.items);
+        timer.record("discover");
 
         if discoveredFiles.len == 0 {
             if opts.filters.len > 0 and !opts.allowEmpty {
@@ -2168,24 +2381,54 @@ driver_cli :: scope {
             if !opts.listOnly {
                 writeStderr("0 passed (0.0ms)\n");
             }
+            timer.printAll();
             return;
         }
 
         synthSrc := synthesizeTestRoot(discoveredFiles.items);
         defer mem.free(context.allocator, synthSrc);
 
+        timer.mark();
         loadRes := imports.loadFromSource(".sx-test-root.sx", synthSrc, impTarget, exePath, discoveredFiles.items);
         graph := imports.ProgramGraph{ target = impTarget };
         match loadRes {
             case .ok: |g| { graph = g; }
             case .err: |msg| fail(msg);
         }
+        timer.record("imports");
 
+        if opts.showTiming {
+            lookup := if !opts.useCache {
+                "off (--no-cache)"
+            } else if opts.outPath != null {
+                "off (-o names the binary)"
+            } else if opts.emitObj {
+                "off (--emit-obj)"
+            } else if opts.noRun {
+                "off (--no-run)"
+            } else {
+                "off (no test binary cache)"
+            };
+            cbuf := List(u8).withCapacity(64);
+            defer cbuf.deinit();
+            ir_types.appendStr(*cbuf, "cache: ");
+            ir_types.appendStr(*cbuf, lookup);
+            cbuf.append('\n');
+            writeStderr(cbuf.items);
+        }
+
+        targetSummary := formatTargetSummary(discoveredFiles.items);
+        defer mem.free(context.allocator, targetSummary);
+        showStatus := !opts.listOnly and !opts.noRun;
+        compileStartNs := monoNowNs();
+
+        timer.mark();
         lowRes := lowerWithSizedStack(*graph);
         low := match lowRes {
             case .ok: |lp| lp;
             case .err: |msg| fail(msg);
         };
+        timer.record("lower");
 
         if opts.listOnly {
             listed : i64 = 0;
@@ -2225,6 +2468,7 @@ driver_cli :: scope {
                 printNoTestMatches(opts.filters.items);
                 process.exit(1);
             }
+            timer.printAll();
             return;
         }
 
@@ -2246,6 +2490,7 @@ driver_cli :: scope {
                 process.exit(1);
             }
             writeStderr("0 passed (0.0ms)\n");
+            timer.printAll();
             return;
         }
 
@@ -2255,6 +2500,11 @@ driver_cli :: scope {
         defer {
             if tb := cleanupTmpBin {
                 cimport.removeFile(tb);
+                if opts.emitObj {
+                    tmpObj := concat(tb, ".o");
+                    cimport.removeFile(tmpObj);
+                    mem.free(context.allocator, tmpObj);
+                }
                 mem.free(context.allocator, tb);
             }
         }
@@ -2287,14 +2537,22 @@ driver_cli :: scope {
                 rawTarget != null,
                 optFlag,
                 opts.useCache,
+                opts.emitObj,
                 *linkOpts,
                 dstPath,
+                *timer,
                 tmpSeq,
             );
             binPathOpt = dstPath;
+            if showStatus {
+                printCompiledHeader(targetSummary, monoNowNs() - compileStartNs, null);
+            }
+        } else if showStatus {
+            printCompiledHeader(targetSummary, monoNowNs() - compileStartNs, "comptime only");
         }
 
         if opts.noRun {
+            timer.printAll();
             return;
         }
 
@@ -2309,6 +2567,7 @@ driver_cli :: scope {
         if comptimeSelected > 0 {
             printTestingHeader(comptimeSelected, runtimeSelected, discoveredFiles.len);
             headerPrinted = true;
+            timer.mark();
             ctStartNs := monoNowNs();
             ti = 0;
             while ti < low.ctx.compiledTests.len {
@@ -2349,8 +2608,10 @@ driver_cli :: scope {
                 ti += 1;
             }
             comptimeDurNs = monoNowNs() - ctStartNs;
+            timer.record("comptime");
             if runtimeSelected == 0 {
                 printComptimeSummary(comptimePassed, comptimeFailed, comptimeSkipped, comptimeDurNs);
+                timer.printAll();
                 if comptimeFailed > 0 { process.exit(1); }
                 return;
             }
@@ -2437,7 +2698,20 @@ driver_cli :: scope {
             }
         }
 
+        timer.mark();
         st := runSubprocessStatus(binPath, argv.items);
+        timer.record("exec");
+        if tb := cleanupTmpBin {
+            cimport.removeFile(tb);
+            if opts.emitObj {
+                tmpObj := concat(tb, ".o");
+                cimport.removeFile(tmpObj);
+                mem.free(context.allocator, tmpObj);
+            }
+            mem.free(context.allocator, tb);
+            cleanupTmpBin = null;
+        }
+        timer.printAll();
         match st {
             case .exited: |code| {
                 if code != 0 { process.exit(code); }
@@ -2962,8 +3236,10 @@ driver_cli :: scope {
             rawTarget != null,
             optFlag,
             useCache,
+            false,
             *linkOpts,
             tmpBin,
+            null,
             tmpSeq,
         );
         if compileOnly {
