@@ -1757,6 +1757,53 @@ cimport :: scope {
         }
     }
 
+    private resolveHostFallbackSysroot :: (tmpSeq: *i64) -> ?ResolvedSysroot {
+        inline if @host.os == .macos {
+            if hostSdk := resolveAppleSdk(.macosx, tmpSeq) {
+                return ResolvedSysroot{ flagKind = .isysroot, path = hostSdk };
+            }
+        }
+        return null;
+    }
+
+    private isZeroExit :: (status: ChildStatus) -> bool {
+        match status {
+            case .exited: |code| return code == 0;
+            else: return false;
+        }
+    }
+
+    private buildHeaderParseArgv :: (
+        argv: *List(string),
+        clangPath: string,
+        targetTriple: ?string,
+        sysroot: ?ResolvedSysroot,
+        incDefArgs: []string,
+        flags: []string,
+    ) {
+        argv.append(clangPath);
+        argv.append("-x");
+        argv.append("c");
+        argv.append("-fsyntax-only");
+        argv.append("-Xclang");
+        argv.append("-ast-dump=json");
+        argv.append("-fno-color-diagnostics");
+        argv.append("-w");
+        if tt := targetTriple {
+            argv.append("-target");
+            argv.append(tt);
+        }
+        if sr := sysroot {
+            appendSysrootArgs(argv, sr);
+        }
+        i : i64 = 0;
+        while i < incDefArgs.len {
+            argv.append(incDefArgs[i]);
+            i += 1;
+        }
+        appendFilteredFlags(argv, flags);
+    }
+
     private parseHeaderJson :: (
         jsonText: string,
         outFns: *List(ParsedFnSig),
@@ -1976,58 +2023,37 @@ cimport :: scope {
 
         ownedArgs := List(string).withCapacity(includes.len + defines.len + 4);
         defer freeStringList(*ownedArgs);
+        ii : i64 = 0;
+        while ii < includes.len {
+            ownedArgs.append(concat("-I", dirName(includes[ii])));
+            ii += 1;
+        }
+        di : i64 = 0;
+        while di < defines.len {
+            ownedArgs.append(concat("-D", defines[di]));
+            di += 1;
+        }
 
         hasUserSysroot := hasExplicitSysroot(flags);
         tgtOpt := llvm_target.resolve(targetTriple);
-        useTargetTriple := true;
         resolvedSr : ?ResolvedSysroot = null;
+        canFallbackToHost := false;
         if !hasUserSysroot {
             if tgt := tgtOpt {
                 resolvedSr = resolveTargetSysroot(*tgt, tmpSeq);
                 if resolvedSr == null and !isHostTargetOs(tgt.os) {
-                    // Cross-target without a local sysroot: extract prototypes against the host sysroot.
-                    useTargetTriple = false;
-                    inline if @host.os == .macos {
-                        if hostSdk := resolveAppleSdk(.macosx, tmpSeq) {
-                            resolvedSr = ResolvedSysroot{ flagKind = .isysroot, path = hostSdk };
-                        }
-                    }
+                    canFallbackToHost = true;
                 }
             }
         }
 
         baseArgv := List(string).withCapacity(includes.len + defines.len + flags.len + 14);
         defer baseArgv.deinit();
-        baseArgv.append(clangPath);
-        baseArgv.append("-x");
-        baseArgv.append("c");
-        baseArgv.append("-fsyntax-only");
-        baseArgv.append("-Xclang");
-        baseArgv.append("-ast-dump=json");
-        baseArgv.append("-fno-color-diagnostics");
-        baseArgv.append("-w");
-        if useTargetTriple {
-            baseArgv.append("-target");
-            baseArgv.append(targetTriple);
-        }
-        if sr := resolvedSr {
-            appendSysrootArgs(*baseArgv, sr);
-        }
-        ii : i64 = 0;
-        while ii < includes.len {
-            incFlag := concat("-I", dirName(includes[ii]));
-            ownedArgs.append(incFlag);
-            baseArgv.append(incFlag);
-            ii += 1;
-        }
-        di : i64 = 0;
-        while di < defines.len {
-            defFlag := concat("-D", defines[di]);
-            ownedArgs.append(defFlag);
-            baseArgv.append(defFlag);
-            di += 1;
-        }
-        appendFilteredFlags(*baseArgv, flags);
+        buildHeaderParseArgv(*baseArgv, clangPath, targetTriple, resolvedSr, ownedArgs.items, flags);
+
+        hostArgv : List(string) = .{};
+        defer hostArgv.deinit();
+        hostArgvReady := false;
 
         seenMap := ir_types.StrMap{};
         defer seenMap.deinit();
@@ -2045,10 +2071,19 @@ cimport :: scope {
             cap := runSubprocessCapture(clangPath, baseArgv.items, tmpSeq);
             _ = baseArgv.pop();
 
-            okExit := false;
-            match cap.status {
-                case .exited: |code| { okExit = code == 0; }
-                else: {}
+            okExit := isZeroExit(cap.status);
+            if !okExit and canFallbackToHost {
+                if !hostArgvReady {
+                    hostArgvReady = true;
+                    hostSr := resolveHostFallbackSysroot(tmpSeq);
+                    buildHeaderParseArgv(*hostArgv, clangPath, null, hostSr, ownedArgs.items, flags);
+                }
+                if cap.stdout.len > 0 { mem.free(context.allocator, cap.stdout); }
+                if cap.stderr.len > 0 { mem.free(context.allocator, cap.stderr); }
+                hostArgv.append(hdr);
+                cap = runSubprocessCapture(clangPath, hostArgv.items, tmpSeq);
+                _ = hostArgv.pop();
+                okExit = isZeroExit(cap.status);
             }
             if !okExit {
                 errDetail := extractClangError(cap.stderr);

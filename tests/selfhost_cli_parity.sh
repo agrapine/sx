@@ -579,6 +579,27 @@ EOF
         CLANG="$WORK/cimport_checks/clang_nocfg.sh" \
             "$WORK/sx-boot" emit-ll --target android examples/platform/android-secure-store-compiles-into-an-activity.sx -o "$WORK/cimport_checks/stbi_android.ll"
     fi
+    cat > "$WORK/cimport_checks/linux_macro.h" << 'EOF'
+#ifdef __linux__
+int linux_only_fn(void);
+#endif
+EOF
+    cat > "$WORK/cimport_checks/linux_macro.sx" << 'EOF'
+@import c {
+    @include "linux_macro.h";
+};
+main :: () -> i32 {
+    return linux_only_fn();
+}
+EOF
+    CLANG="$WORK/cimport_checks/clang_nocfg.sh" \
+        "$WORK/sx-boot" emit-ll --target linux "$WORK/cimport_checks/linux_macro.sx" -o "$WORK/cimport_checks/linux_macro.ll"
+    if ! grep -q "declare i32 @linux_only_fn()" "$WORK/cimport_checks/linux_macro.ll"; then
+        echo "FAIL [cimport linux target macro]: missing @linux_only_fn declaration" >&2
+        exit 1
+    fi
+    env -u SDKROOT CLANG="$WORK/cimport_checks/clang_nocfg.sh" \
+        "$WORK/sx-boot" emit-ll --target linux "$WORK/cimport_checks/stbi_probe.sx" -o "$WORK/cimport_checks/stbi_linux.ll"
 fi
 echo "selfhost_cli_parity: @import c checks OK"
 
