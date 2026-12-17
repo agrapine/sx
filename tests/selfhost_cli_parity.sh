@@ -464,6 +464,91 @@ if ! printf '%s\n' "$pkg_filt_out" | grep -q "2 packages: 1 passed" \
     echo "FAIL [test packages filter]: tmp='$(ls -A "$WORK/pkg_tmp")' out=$pkg_filt_out" >&2
     exit 1
 fi
+python3 - "$SX_BIN" "$WORK/sx-boot" "$WORK/pkg_suite" "$WORK/pkg_tmp" "$CLANG_BIN" << 'PY'
+import os, re, subprocess, sys
+
+sx_bin, boot_bin, suite_dir, pkg_tmp, clang_bin = sys.argv[1:6]
+env = dict(os.environ)
+env["CLANG"] = clang_bin
+env["TMPDIR"] = pkg_tmp
+
+dur_re = re.compile(r"\b\d+(?:\.\d+)?(?:us|ms|s)\b")
+
+def norm(text: str) -> str:
+    return dur_re.sub("<dur>", text)
+
+def split_pkg_blocks(text: str):
+    lines = text.splitlines()
+    blocks = []
+    cur = []
+    tail = []
+    in_tail = False
+    for line in lines:
+        if line.startswith("═══"):
+            if cur:
+                blocks.append("\n".join(cur))
+                cur = []
+            in_tail = True
+        if in_tail:
+            tail.append(line)
+        elif line.startswith("  ✓ Compiled "):
+            if cur:
+                blocks.append("\n".join(cur))
+            cur = [line]
+        else:
+            cur.append(line)
+    if cur:
+        blocks.append("\n".join(cur))
+    return sorted(blocks), "\n".join(tail)
+
+def run_cmd(exe: str, args: list[str]):
+    p = subprocess.run(
+        [exe, "test", "--no-cache", *args],
+        cwd=suite_dir,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    return p.returncode, norm(p.stdout)
+
+single_cases = [
+    (["--filter", "nomatch", "--allow-empty", "right"], 0),
+    (["--exclude", "right", "right"], 0),
+    (["--filter", "nomatch", "right"], 1),
+    (["--filter", "nomatch", "--allow-empty", "left"], 0),
+    (["--filter", "nomatch", "left"], 1),
+]
+for args, want_rc in single_cases:
+    z_rc, z_out = run_cmd(sx_bin, args)
+    b_rc, b_out = run_cmd(boot_bin, args)
+    if z_rc != want_rc or b_rc != z_rc or b_out != z_out:
+        sys.stderr.write(
+            f"FAIL [test zero-selected {args}]: sx=({z_rc}) boot=({b_rc})\n"
+            f"--- sx ---\n{z_out}--- boot ---\n{b_out}"
+        )
+        sys.exit(1)
+
+pkg_cases = [
+    (["--filter", "nomatch", "--allow-empty", "left", "right"], 0),
+    (["--filter", "nomatch", "left", "right"], 1),
+]
+for args, want_rc in pkg_cases:
+    z_rc, z_out = run_cmd(sx_bin, args)
+    b_rc, b_out = run_cmd(boot_bin, args)
+    z_blocks, z_tail = split_pkg_blocks(z_out)
+    b_blocks, b_tail = split_pkg_blocks(b_out)
+    if z_rc != want_rc or b_rc != z_rc or b_blocks != z_blocks or b_tail != z_tail:
+        sys.stderr.write(
+            f"FAIL [test packages zero-selected {args}]: sx=({z_rc}) boot=({b_rc})\n"
+            f"--- sx ---\n{z_out}--- boot ---\n{b_out}"
+        )
+        sys.exit(1)
+
+if os.listdir(pkg_tmp):
+    sys.stderr.write(f"FAIL [test zero-selected tmp]: leftover {os.listdir(pkg_tmp)}\n")
+    sys.exit(1)
+PY
 set +e
 pkg_list_empty_out="$(cd "$WORK/pkg_suite" && "$WORK/sx-boot" test --list --filter "no_such_pkg_test" . 2>&1)"
 pkg_list_empty_rc=$?
