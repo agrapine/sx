@@ -758,6 +758,7 @@ check_reject "jni-missing-target" "jni_msg_send requires a target" "$work/neg_jn
 check_reject "jni-class-static-no-cache" "jni_msg_send class_static requires a cache key" "$work/neg_jni_class_static.sir" -o "$work/neg.ll"
 
 check_reject "empty-cpu" "--cpu requires a non-empty CPU name" --cpu "" "$sample_sir" -o "$work/neg.ll"
+check_reject "unknown-cpu" "unknown CPU 'apple-m1' for target 'x86_64-unknown-linux-gnu'" --target x86_64-linux --cpu apple-m1 "$sample_sir" -o "$work/neg.ll"
 check_reject "bad-features-sign" "invalid feature entry in --features" --features "avx2" "$sample_sir" -o "$work/neg.ll"
 
 echo "llvm_parity [negative rejection]: ${reject_ok}/${reject_ok} checks OK"
@@ -838,6 +839,16 @@ fi
 [ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/wide_vec_v3.ll"
 "$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O0 -c "$work/wide_vec_v3.ll" -o /dev/null
 "$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O2 -c "$work/wide_vec_v3.ll" -o /dev/null
+cpu_feat_ok=$((cpu_feat_ok + 1))
+
+"$work/sx-llvm" --target x86_64-linux --cpu haswell "$wide_vec_sir" -o "$work/wide_vec_haswell.ll"
+if ! grep -q '^define internal <8 x i32> @sx\.[0-9]*\.sum(ptr %p0, <8 x i32> %p1, <8 x i32> %p2) nounwind "frame-pointer"="all" "target-cpu"="haswell" "target-features"="+avx2" {' "$work/wide_vec_haswell.ll"; then
+    echo "FAIL cpu-features/wide-vec-haswell: expected direct YMM passing and target-cpu=haswell" >&2
+    exit 1
+fi
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/wide_vec_haswell.ll"
+"$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O0 -c "$work/wide_vec_haswell.ll" -o /dev/null
+"$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O2 -c "$work/wide_vec_haswell.ll" -o /dev/null
 cpu_feat_ok=$((cpu_feat_ok + 1))
 echo "llvm_parity [--cpu and --features merge]: ${cpu_feat_ok}/${cpu_feat_ok} OK"
 
