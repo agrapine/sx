@@ -367,75 +367,209 @@ x86_64 :: scope {
             self.b(0xC3);                               // ret
         }
 
-        // Bump allocator over Linux mmap (syscall 9), aligned to 16 bytes.
+        loadMemOff8 :: (self: *Emitter, dst: u8, base: u8, disp: u8) {
+            self.rex(1, dst >> 3, 0, base >> 3);
+            self.b(0x8B);
+            self.modrm(1, dst, base);
+            self.b(disp);
+        }
+
+        storeMemOff8 :: (self: *Emitter, base: u8, disp: u8, src: u8) {
+            self.rex(1, src >> 3, 0, base >> 3);
+            self.b(0x89);
+            self.modrm(1, src, base);
+            self.b(disp);
+        }
+
+        // Allocate `R8` bytes aligned to `R11` (power of 2, >= 16); result in `RAX` (0 on failure).
+        emitAllocCore :: (self: *Emitter) {
+            // Clamp size == 0 -> 1.
+            self.movImm64(RAX, 1);
+            self.b(0x4D); self.b(0x85); self.b(0xC0);             // test r8, r8
+            self.b(0x4C); self.b(0x0F); self.b(0x44); self.b(0xC0); // cmove r8, rax
+
+            // Direct mmap when align > 16 or size > RT_ALLOC_MAX_SMALL.
+            self.b(0x49); self.b(0x83); self.b(0xFB); self.b(16); // cmp r11, 16
+            self.b(0x0F); self.b(0x87);
+            directAlignPatch := self.code.len;
+            self.emitI32(0);
+            self.movImm64(RAX, layout.RT_ALLOC_MAX_SMALL);
+            self.b(0x49); self.b(0x39); self.b(0xC0);             // cmp r8, rax
+            self.b(0x0F); self.b(0x87);
+            directSizePatch := self.code.len;
+            self.emitI32(0);
+
+            // Pooled path: find smallest class RCX with blkSz (RDX) = 32 << RCX >= size.
+            self.movImm64(RCX, 0);
+            self.movImm64(RDX, layout.RT_ALLOC_MIN_CLASS_SIZE);
+            classLoopAt := self.code.len;
+            self.b(0x4C); self.b(0x39); self.b(0xC2);             // cmp rdx, r8
+            self.b(0x0F); self.b(0x83);
+            classDonePatch := self.code.len;
+            self.emitI32(0);
+            self.b(0x48); self.b(0x01); self.b(0xD2);             // add rdx, rdx
+            self.b(0x48); self.b(0xFF); self.b(0xC1);             // inc rcx
+            self.b(0xE9);
+            self.emitI32((classLoopAt - (self.code.len + 4)) as i32);
+            classDoneAt := self.code.len;
+            self.patchI32(classDonePatch, (classDoneAt - (classDonePatch + 4)) as i32);
+
+            // Pop freelist head if present.
+            self.movReg(RSI, RCX);
+            self.b(0x48); self.b(0xC1); self.b(0xE6); self.b(3);  // shl rsi, 3
+            self.emitRtAddr(R9, layout.RT_FREELISTS_OFF);
+            self.b(0x49); self.b(0x01); self.b(0xF1);             // add r9, rsi
+            self.loadMem(RAX, R9, 8);
+            self.b(0x48); self.b(0x85); self.b(0xC0);             // test rax, rax
+            self.b(0x0F); self.b(0x84);
+            carvePatch := self.code.len;
+            self.emitI32(0);
+            self.loadMem(R10, RAX, 8);
+            self.storeMem(R9, R10, 8);
+            self.b(0xE9);
+            donePopPatch := self.code.len;
+            self.emitI32(0);
+
+            // Carve (RT_ALLOC_HDR_SIZE + blkSz) bytes from the bump arena.
+            carveAt := self.code.len;
+            self.patchI32(carvePatch, (carveAt - (carvePatch + 4)) as i32);
+            self.movReg(R8, RDX);
+            self.b(0x49); self.b(0x83); self.b(0xC0); self.b(layout.RT_ALLOC_HDR_SIZE as u8); // add r8, RT_ALLOC_HDR_SIZE
+            self.emitRtAddr(R9, layout.RT_HEAP_CUR_OFF);
+            self.loadMem(RAX, R9, 8);
+            self.b(0x48); self.b(0x85); self.b(0xC0);             // test rax, rax
+            self.b(0x0F); self.b(0x84);
+            refillPatch1 := self.code.len;
+            self.emitI32(0);
+            self.movReg(R10, RAX);
+            self.b(0x4D); self.b(0x01); self.b(0xC2);             // add r10, r8
+            self.emitRtAddr(RDI, layout.RT_HEAP_END_OFF);
+            self.loadMem(RSI, RDI, 8);
+            self.b(0x49); self.b(0x39); self.b(0xF2);             // cmp r10, rsi
+            self.b(0x0F); self.b(0x87);
+            refillPatch2 := self.code.len;
+            self.emitI32(0);
+            self.storeMem(R9, R10, 8);
+            self.b(0xE9);
+            writePoolHdrPatch := self.code.len;
+            self.emitI32(0);
+
+            // Refill bump arena with a chunk >= max(need, RT_ALLOC_CHUNK_SIZE).
+            refillAt := self.code.len;
+            self.patchI32(refillPatch1, (refillAt - (refillPatch1 + 4)) as i32);
+            self.patchI32(refillPatch2, (refillAt - (refillPatch2 + 4)) as i32);
+            self.movReg(RSI, R8);
+            self.movImm64(RAX, layout.RT_ALLOC_CHUNK_SIZE);
+            self.b(0x48); self.b(0x39); self.b(0xC6);             // cmp rsi, rax
+            self.b(0x48); self.b(0x0F); self.b(0x42); self.b(0xF0); // cmovb rsi, rax
+            self.b(0x48); self.b(0x81); self.b(0xC6); self.emitU32(4095);
+            self.movImm64(RAX, 0xFFFFFFFFFFFFF000);
+            self.b(0x48); self.b(0x21); self.b(0xC6);             // and rsi, rax
+            self.b(0x41); self.b(0x50);                           // push r8
+            self.b(0x56);                                         // push rsi
+            self.b(0x51);                                         // push rcx
+            self.b(0x50);                                         // push rax
+            self.movImm64(RDI, 0);
+            self.movImm64(RDX, 3);    // PROT_READ | PROT_WRITE
+            self.movImm64(R10, 0x22); // MAP_PRIVATE | MAP_ANON
+            self.movImm64(R8, 0xFFFFFFFFFFFFFFFF);
+            self.movImm64(R9, 0);
+            self.movImm64(RAX, 9);    // SYS_mmap
+            self.b(0x0F); self.b(0x05);
+            self.b(0x5A);                                         // pop rdx
+            self.b(0x59);                                         // pop rcx
+            self.b(0x5E);                                         // pop rsi
+            self.b(0x41); self.b(0x58);                           // pop r8
+            self.movImm64(RDX, 0xFFFFFFFFFFFFF001);
+            self.b(0x48); self.b(0x39); self.b(0xD0);             // cmp rax, rdx
+            self.b(0x0F); self.b(0x83);
+            failRefillPatch := self.code.len;
+            self.emitI32(0);
+            self.movReg(R10, RAX);
+            self.b(0x4D); self.b(0x01); self.b(0xC2);             // add r10, r8
+            self.emitRtAddr(R9, layout.RT_HEAP_CUR_OFF);
+            self.storeMem(R9, R10, 8);
+            self.movReg(RDX, RAX);
+            self.b(0x48); self.b(0x01); self.b(0xF2);             // add rdx, rsi
+            self.emitRtAddr(R10, layout.RT_HEAP_END_OFF);
+            self.storeMem(R10, RDX, 8);
+
+            // Pooled header: [raw + 0] = classIdx, [raw + 8] = 0; return raw + RT_ALLOC_HDR_SIZE.
+            writePoolHdrAt := self.code.len;
+            self.patchI32(writePoolHdrPatch, (writePoolHdrAt - (writePoolHdrPatch + 4)) as i32);
+            self.storeMem(RAX, RCX, 8);
+            self.movImm64(RDX, 0);
+            self.storeMemOff8(RAX, 8, RDX);
+            self.b(0x48); self.b(0x83); self.b(0xC0); self.b(layout.RT_ALLOC_HDR_SIZE as u8); // add rax, RT_ALLOC_HDR_SIZE
+            self.b(0xE9);
+            donePoolPatch := self.code.len;
+            self.emitI32(0);
+
+            // Direct mmap path: mapLen = alignUp(size + align, 4096).
+            directAt := self.code.len;
+            self.patchI32(directAlignPatch, (directAt - (directAlignPatch + 4)) as i32);
+            self.patchI32(directSizePatch, (directAt - (directSizePatch + 4)) as i32);
+            self.movReg(RSI, R8);
+            self.b(0x4C); self.b(0x01); self.b(0xDE);             // add rsi, r11
+            self.b(0x0F); self.b(0x82);
+            failAdd1Patch := self.code.len;
+            self.emitI32(0);
+            self.b(0x48); self.b(0x81); self.b(0xC6); self.emitU32(4095);
+            self.b(0x0F); self.b(0x82);
+            failAdd2Patch := self.code.len;
+            self.emitI32(0);
+            self.movImm64(RAX, 0xFFFFFFFFFFFFF000);
+            self.b(0x48); self.b(0x21); self.b(0xC6);             // and rsi, rax
+            self.b(0x41); self.b(0x53);                           // push r11
+            self.b(0x56);                                         // push rsi
+            self.movImm64(RDI, 0);
+            self.movImm64(RDX, 3);
+            self.movImm64(R10, 0x22);
+            self.movImm64(R8, 0xFFFFFFFFFFFFFFFF);
+            self.movImm64(R9, 0);
+            self.movImm64(RAX, 9);
+            self.b(0x0F); self.b(0x05);
+            self.b(0x5E);                                         // pop rsi
+            self.b(0x41); self.b(0x5B);                           // pop r11
+            self.movImm64(RCX, 0xFFFFFFFFFFFFF001);
+            self.b(0x48); self.b(0x39); self.b(0xC8);             // cmp rax, rcx
+            self.b(0x0F); self.b(0x83);
+            failDirectPatch := self.code.len;
+            self.emitI32(0);
+            // ptr = alignUp(raw + RT_ALLOC_HDR_SIZE, align); [ptr - RT_ALLOC_HDR_SIZE] = mapLen; [ptr - RT_ALLOC_HDR_SIZE + 8] = raw.
+            self.movReg(RDI, RAX);
+            self.b(0x48); self.b(0x83); self.b(0xC7); self.b(layout.RT_ALLOC_HDR_SIZE as u8); // add rdi, RT_ALLOC_HDR_SIZE
+            self.movReg(RCX, R11);
+            self.b(0x48); self.b(0xFF); self.b(0xC9);             // dec rcx
+            self.b(0x48); self.b(0x01); self.b(0xCF);             // add rdi, rcx
+            self.b(0x48); self.b(0xF7); self.b(0xD1);             // not rcx
+            self.b(0x48); self.b(0x21); self.b(0xCF);             // and rdi, rcx
+            self.storeMemOff8(RDI, ((0 - (layout.RT_ALLOC_HDR_SIZE as i64)) & 0xFF) as u8, RSI);
+            self.storeMemOff8(RDI, ((8 - (layout.RT_ALLOC_HDR_SIZE as i64)) & 0xFF) as u8, RAX);
+            self.movReg(RAX, RDI);
+            self.b(0xE9);
+            doneDirectPatch := self.code.len;
+            self.emitI32(0);
+
+            failAt := self.code.len;
+            self.patchI32(failRefillPatch, (failAt - (failRefillPatch + 4)) as i32);
+            self.patchI32(failAdd1Patch, (failAt - (failAdd1Patch + 4)) as i32);
+            self.patchI32(failAdd2Patch, (failAt - (failAdd2Patch + 4)) as i32);
+            self.patchI32(failDirectPatch, (failAt - (failDirectPatch + 4)) as i32);
+            self.movImm64(RAX, 0);
+
+            doneAt := self.code.len;
+            self.patchI32(donePopPatch, (doneAt - (donePopPatch + 4)) as i32);
+            self.patchI32(donePoolPatch, (doneAt - (donePoolPatch + 4)) as i32);
+            self.patchI32(doneDirectPatch, (doneAt - (doneDirectPatch + 4)) as i32);
+        }
+
         emitMallocStub :: (self: *Emitter) {
             self.b(0x55);
             self.b(0x48); self.b(0x89); self.b(0xE5);
-            self.loadRbp(R8, 16); // size
-            self.b(0x49); self.b(0x83); self.b(0xC0); self.b(16); // add r8, 16 (guarantees >= 16)
-            self.b(0x49); self.b(0x83); self.b(0xE0); self.b(0xF0); // and r8, -16
-            self.emitRtAddr(R9, layout.RT_HEAP_CUR_OFF);
-            self.loadMem(RAX, R9, 8);                   // rax = cur
-            self.movReg(RCX, RAX);
-            self.b(0x4C); self.b(0x01); self.b(0xC1);   // add rcx, r8 (new_cur)
-            self.emitRtAddr(R10, layout.RT_HEAP_END_OFF);
-            self.loadMem(RDX, R10, 8);                  // rdx = end
-            self.b(0x48); self.b(0x39); self.b(0xD1);   // cmp rcx, rdx
-            self.b(0x0F); self.b(0x87);                 // ja .grow
-            growPatch := self.code.len;
-            self.emitI32(0);
-            self.b(0x48); self.b(0x85); self.b(0xC0);   // test rax, rax
-            self.b(0x0F); self.b(0x84);                 // jz .grow
-            growPatch2 := self.code.len;
-            self.emitI32(0);
-            // fast path: store new_cur, return old cur in rax
-            self.storeMem(R9, RCX, 8);
-            self.b(0x5D);
-            self.b(0xC3);
-            // .grow:
-            growAt := self.code.len;
-            self.patchI32(growPatch, (growAt - (growPatch + 4)) as i32);
-            self.patchI32(growPatch2, (growAt - (growPatch2 + 4)) as i32);
-            // chunk = max(r8, 1MB), page-aligned
-            self.movReg(RSI, R8);
-            self.movImm64(RAX, 1048576);
-            self.b(0x48); self.b(0x39); self.b(0xC6);   // cmp rsi, rax
-            self.b(0x48); self.b(0x0F); self.b(0x42); self.b(0xF0);   // cmovb rsi, rax
-            self.b(0x48); self.b(0x81); self.b(0xC6); self.emitU32(4095); // add rsi, 4095
-            self.movImm64(RAX, 0xFFFFFFFFFFFFF000);
-            self.b(0x48); self.b(0x21); self.b(0xC6);   // and rsi, rax
-            // Push r8 (size) and rsi (chunk) across syscall
-            self.b(0x41); self.b(0x50);                 // push r8
-            self.b(0x56);                               // push rsi
-            self.movImm64(RDI, 0);                      // addr = null
-            // rsi already = chunk
-            self.movImm64(RDX, 3);                      // PROT_READ | PROT_WRITE
-            self.movImm64(R10, 0x22);                   // MAP_PRIVATE | MAP_ANON
-            self.movImm64(R8, 0xFFFFFFFFFFFFFFFF);      // fd = -1
-            self.movImm64(R9, 0);                       // offset = 0
-            self.movImm64(RAX, 9);                      // SYS_mmap
-            self.b(0x0F); self.b(0x05);                 // syscall
-            self.b(0x5E);                               // pop rsi (chunk)
-            self.b(0x41); self.b(0x58);                 // pop r8 (size)
-            // Check mmap error (-4095..-1)
-            self.movImm64(RCX, 0xFFFFFFFFFFFFF001);
-            self.b(0x48); self.b(0x39); self.b(0xC8);   // cmp rax, rcx
-            self.b(0x72);                               // jb .ok
-            okPatch := self.code.len;
-            self.b(0);
-            self.movImm64(RAX, 0);
-            self.b(0x5D);
-            self.b(0xC3);
-            self.code.items[okPatch] = (self.code.len - okPatch - 1) as u8;
-            // Store cur = rax + r8, end = rax + rsi
-            self.movReg(RCX, RAX);
-            self.b(0x4C); self.b(0x01); self.b(0xC1);   // add rcx, r8
-            self.emitRtAddr(R9, layout.RT_HEAP_CUR_OFF);
-            self.storeMem(R9, RCX, 8);
-            self.movReg(RDX, RAX);
-            self.b(0x48); self.b(0x01); self.b(0xF2);   // add rdx, rsi
-            self.emitRtAddr(R10, layout.RT_HEAP_END_OFF);
-            self.storeMem(R10, RDX, 8);
+            self.loadRbp(R8, 16);
+            self.movImm64(R11, 16);
+            self.emitAllocCore();
             self.b(0x5D);
             self.b(0xC3);
         }
@@ -465,95 +599,86 @@ x86_64 :: scope {
             self.b(0xC3);
         }
 
-        // Aligned bump allocation over Linux mmap (syscall 9) for posix_memalign.
         emitPosixMemalignStub :: (self: *Emitter) {
             self.b(0x55);
             self.b(0x48); self.b(0x89); self.b(0xE5);
-            self.loadRbp(R11, 24); // alignment
-            self.movImm64(RAX, 16);
-            self.b(0x49); self.b(0x39); self.b(0xC3); // cmp r11, rax
-            self.b(0x4C); self.b(0x0F); self.b(0x42); self.b(0xD8); // cmovb r11, rax
-            self.loadRbp(R8, 32); // size
-            self.b(0x49); self.b(0x83); self.b(0xC0); self.b(16); // add r8, 16
-            self.b(0x49); self.b(0x83); self.b(0xE0); self.b(0xF0); // and r8, -16
+            self.loadRbp(R11, 24);
+            // Require alignment >= 8 and power of two.
+            self.b(0x49); self.b(0x83); self.b(0xFB); self.b(8);  // cmp r11, 8
+            self.b(0x0F); self.b(0x82);
+            einvalLoPatch := self.code.len;
+            self.emitI32(0);
             self.movReg(RCX, R11);
-            self.b(0x48); self.b(0xFF); self.b(0xC9); // dec rcx (align - 1)
-            self.movReg(RDX, RCX);
-            self.b(0x48); self.b(0xF7); self.b(0xD2); // not rdx (~(align - 1))
-            self.emitRtAddr(R9, layout.RT_HEAP_CUR_OFF);
-            self.loadMem(RAX, R9, 8);
-            self.b(0x48); self.b(0x85); self.b(0xC0); // test rax, rax
+            self.b(0x48); self.b(0xFF); self.b(0xC9);             // dec rcx
+            self.b(0x49); self.b(0x85); self.b(0xCB);             // test r11, rcx
+            self.b(0x0F); self.b(0x85);
+            einvalPowPatch := self.code.len;
+            self.emitI32(0);
+            // Clamp alignment < 16 -> 16.
+            self.movImm64(RAX, 16);
+            self.b(0x49); self.b(0x39); self.b(0xC3);             // cmp r11, rax
+            self.b(0x4C); self.b(0x0F); self.b(0x42); self.b(0xD8); // cmovb r11, rax
+            self.loadRbp(R8, 32);
+            self.emitAllocCore();
+            self.b(0x48); self.b(0x85); self.b(0xC0);             // test rax, rax
             self.b(0x0F); self.b(0x84);
-            growPatch1 := self.code.len;
+            enomemPatch := self.code.len;
             self.emitI32(0);
-            self.b(0x48); self.b(0x01); self.b(0xC8); // add rax, rcx
-            self.b(0x48); self.b(0x21); self.b(0xD0); // and rax, rdx (aligned_cur)
-            self.movReg(RSI, RAX);
-            self.b(0x4C); self.b(0x01); self.b(0xC6); // add rsi, r8 (new_cur)
-            self.emitRtAddr(R10, layout.RT_HEAP_END_OFF);
-            self.loadMem(RDI, R10, 8);
-            self.b(0x48); self.b(0x39); self.b(0xFE); // cmp rsi, rdi
-            self.b(0x0F); self.b(0x87);
-            growPatch2 := self.code.len;
-            self.emitI32(0);
-            // fast path
-            self.storeMem(R9, RSI, 8);
             self.loadRbp(RDI, 16);
             self.storeMem(RDI, RAX, 8);
             self.movImm64(RAX, 0);
-            self.b(0x5D);
-            self.b(0xC3);
-            // .grow:
-            growAt := self.code.len;
-            self.patchI32(growPatch1, (growAt - (growPatch1 + 4)) as i32);
-            self.patchI32(growPatch2, (growAt - (growPatch2 + 4)) as i32);
-            self.movReg(RSI, R8);
-            self.b(0x4C); self.b(0x01); self.b(0xDE); // add rsi, r11
-            self.movImm64(RAX, 1048576);
-            self.b(0x48); self.b(0x39); self.b(0xC6);
-            self.b(0x48); self.b(0x0F); self.b(0x42); self.b(0xF0); // cmovb rsi, rax
-            self.b(0x48); self.b(0x81); self.b(0xC6); self.emitU32(4095);
-            self.movImm64(RAX, 0xFFFFFFFFFFFFF000);
-            self.b(0x48); self.b(0x21); self.b(0xC6);
-            self.b(0x41); self.b(0x50); // push r8
-            self.b(0x56);               // push rsi
-            self.b(0x41); self.b(0x53); // push r11
-            self.b(0x50);               // push rax
-            self.movImm64(RDI, 0);
-            self.movImm64(RDX, 3);
-            self.movImm64(R10, 0x22);
-            self.movImm64(R8, 0xFFFFFFFFFFFFFFFF);
-            self.movImm64(R9, 0);
-            self.movImm64(RAX, 9);
-            self.b(0x0F); self.b(0x05);
-            self.b(0x59);               // pop rcx
-            self.b(0x41); self.b(0x5B); // pop r11
-            self.b(0x5E);               // pop rsi
-            self.b(0x41); self.b(0x58); // pop r8
-            self.movImm64(RCX, 0xFFFFFFFFFFFFF001);
-            self.b(0x48); self.b(0x39); self.b(0xC8);
-            self.b(0x72);
-            okPatch := self.code.len;
-            self.b(0);
+            self.b(0xE9);
+            retOkPatch := self.code.len;
+            self.emitI32(0);
+            einvalAt := self.code.len;
+            self.patchI32(einvalLoPatch, (einvalAt - (einvalLoPatch + 4)) as i32);
+            self.patchI32(einvalPowPatch, (einvalAt - (einvalPowPatch + 4)) as i32);
+            self.movImm64(RAX, 22); // EINVAL
+            self.b(0xE9);
+            retEinvalPatch := self.code.len;
+            self.emitI32(0);
+            enomemAt := self.code.len;
+            self.patchI32(enomemPatch, (enomemAt - (enomemPatch + 4)) as i32);
             self.movImm64(RAX, 12); // ENOMEM
+            retAt := self.code.len;
+            self.patchI32(retOkPatch, (retAt - (retOkPatch + 4)) as i32);
+            self.patchI32(retEinvalPatch, (retAt - (retEinvalPatch + 4)) as i32);
             self.b(0x5D);
             self.b(0xC3);
-            self.code.items[okPatch] = (self.code.len - okPatch - 1) as u8;
-            self.movReg(RDX, RAX);
-            self.b(0x48); self.b(0x01); self.b(0xF2); // rdx = base + chunk
-            self.movReg(RCX, R11);
-            self.b(0x48); self.b(0xFF); self.b(0xC9); // align - 1
-            self.b(0x48); self.b(0x01); self.b(0xC8); // add rax, rcx
-            self.b(0x48); self.b(0xF7); self.b(0xD1); // not rcx
-            self.b(0x48); self.b(0x21); self.b(0xC8); // aligned_cur
-            self.movReg(RCX, RAX);
-            self.b(0x4C); self.b(0x01); self.b(0xC1); // new_cur = aligned_cur + r8
-            self.emitRtAddr(R9, layout.RT_HEAP_CUR_OFF);
-            self.storeMem(R9, RCX, 8);
-            self.emitRtAddr(R10, layout.RT_HEAP_END_OFF);
-            self.storeMem(R10, RDX, 8);
-            self.loadRbp(RDI, 16);
-            self.storeMem(RDI, RAX, 8);
+        }
+
+        emitFreeStub :: (self: *Emitter) {
+            self.b(0x55);
+            self.b(0x48); self.b(0x89); self.b(0xE5);
+            self.loadRbp(RDX, 16);
+            self.b(0x48); self.b(0x85); self.b(0xD2);             // test rdx, rdx
+            self.b(0x0F); self.b(0x84);
+            doneNullPatch := self.code.len;
+            self.emitI32(0);
+            self.loadMemOff8(RSI, RDX, ((0 - (layout.RT_ALLOC_HDR_SIZE as i64)) & 0xFF) as u8); // [ptr - RT_ALLOC_HDR_SIZE]: sizeOrClass
+            self.loadMemOff8(RDI, RDX, ((8 - (layout.RT_ALLOC_HDR_SIZE as i64)) & 0xFF) as u8); // [ptr - RT_ALLOC_HDR_SIZE + 8]: baseOrZero
+            self.b(0x48); self.b(0x85); self.b(0xFF);             // test rdi, rdi
+            self.b(0x0F); self.b(0x84);
+            poolPatch := self.code.len;
+            self.emitI32(0);
+            // Direct mmap block: munmap(base, mapLen).
+            self.movImm64(RAX, 11); // SYS_munmap
+            self.b(0x0F); self.b(0x05);
+            self.b(0xE9);
+            doneMunmapPatch := self.code.len;
+            self.emitI32(0);
+            // Pooled block: push onto RT_FREELISTS[classIdx].
+            poolAt := self.code.len;
+            self.patchI32(poolPatch, (poolAt - (poolPatch + 4)) as i32);
+            self.b(0x48); self.b(0xC1); self.b(0xE6); self.b(3);  // shl rsi, 3
+            self.emitRtAddr(R9, layout.RT_FREELISTS_OFF);
+            self.b(0x49); self.b(0x01); self.b(0xF1);             // add r9, rsi
+            self.loadMem(RCX, R9, 8);
+            self.storeMem(RDX, RCX, 8);
+            self.storeMem(R9, RDX, 8);
+            doneAt := self.code.len;
+            self.patchI32(doneNullPatch, (doneAt - (doneNullPatch + 4)) as i32);
+            self.patchI32(doneMunmapPatch, (doneAt - (doneMunmapPatch + 4)) as i32);
             self.movImm64(RAX, 0);
             self.b(0x5D);
             self.b(0xC3);
@@ -624,9 +749,7 @@ x86_64 :: scope {
             } else if slice.equal(name, "posix_memalign") {
                 self.emitPosixMemalignStub();
             } else if slice.equal(name, "free") {
-                // Bump allocator does not reclaim individual blocks.
-                self.movImm64(RAX, 0);
-                self.b(0xC3);
+                self.emitFreeStub();
             } else if slice.equal(name, "__errno_location") {
                 self.b(0x55); self.b(0x48); self.b(0x89); self.b(0xE5);
                 self.emitRtAddr(RAX, layout.RT_ERRNO_OFF);
@@ -700,7 +823,7 @@ x86_64 :: scope {
             } else if slice.equal(name, "pthread_getspecific") {
                 self.b(0x55); self.b(0x48); self.b(0x89); self.b(0xE5);
                 self.loadRbp(RCX, 16);
-                self.b(0x48); self.b(0x83); self.b(0xE1); self.b(63); // and rcx, 63
+                self.b(0x48); self.b(0x83); self.b(0xE1); self.b((layout.RT_TLS_SLOTS - 1) as u8); // and rcx, RT_TLS_SLOTS - 1
                 self.b(0x48); self.b(0xC1); self.b(0xE1); self.b(3);  // shl rcx, 3
                 self.emitRtAddr(RDI, layout.RT_TLS_VALS_OFF);
                 self.b(0x48); self.b(0x01); self.b(0xCF); // add rdi, rcx
@@ -710,7 +833,7 @@ x86_64 :: scope {
                 self.b(0x55); self.b(0x48); self.b(0x89); self.b(0xE5);
                 self.loadRbp(RCX, 16);
                 self.loadRbp(RAX, 24);
-                self.b(0x48); self.b(0x83); self.b(0xE1); self.b(63);
+                self.b(0x48); self.b(0x83); self.b(0xE1); self.b((layout.RT_TLS_SLOTS - 1) as u8);
                 self.b(0x48); self.b(0xC1); self.b(0xE1); self.b(3);
                 self.emitRtAddr(RDI, layout.RT_TLS_VALS_OFF);
                 self.b(0x48); self.b(0x01); self.b(0xCF);
