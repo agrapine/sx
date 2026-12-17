@@ -377,15 +377,17 @@ if [ "$filt_cnt" -ne 2 ]; then
     echo "FAIL [test --list --filter]: expected 2 matches, got $filt_cnt" >&2
     exit 1
 fi
-pass_out="$(CLANG="$CLANG_BIN" "$WORK/sx-boot" test "$WORK/test_suite/pass_suite.sx")"
-printf '%s\n' "$pass_out" | grep -q "2 passed, 0 failed, 2 skipped"
+pass_out="$(CLANG="$CLANG_BIN" "$WORK/sx-boot" test "$WORK/test_suite/pass_suite.sx" 2>&1)"
+printf '%s\n' "$pass_out" | grep -q "2 passed · 2 skipped"
 set +e
 fail_out="$(CLANG="$CLANG_BIN" "$WORK/sx-boot" test "$WORK/test_suite/sub/fail_suite.sx" 2>&1)"
 fail_rc=$?
 set -e
-if [ "$fail_rc" -eq 0 ] || ! printf '%s\n' "$fail_out" | grep -q "1 passed, 4 failed" \
-   || ! printf '%s\n' "$fail_out" | grep -q "FAIL  exits two (exit 2)" \
-   || ! printf '%s\n' "$fail_out" | grep -q "FAIL  exits zero (exit 0)" \
+if [ "$fail_rc" -eq 0 ] || ! printf '%s\n' "$fail_out" | grep -q "1 passed · 4 failed" \
+   || ! printf '%s\n' "$fail_out" | grep -q "CRASH exits two" \
+   || ! printf '%s\n' "$fail_out" | grep -q "worker exited with code 2" \
+   || ! printf '%s\n' "$fail_out" | grep -q "CRASH exits zero" \
+   || ! printf '%s\n' "$fail_out" | grep -q "worker exited with code 0" \
    || printf '%s\n' "$fail_out" | grep -q "SKIP"; then
     echo "FAIL [test fail_suite]: rc=$fail_rc out=$fail_out" >&2
     exit 1
@@ -821,14 +823,24 @@ cat > "$W/tdir/nested/bad.sx" << 'EOF'
 EOF
 [ "$(./sx-boot-native test --list "$W/tdir" | wc -l | tr -d ' ')" -eq 5 ]
 [ "$(./sx-boot-native test --list --filter skip "$W/tdir" | wc -l | tr -d ' ')" -eq 2 ]
-./sx-boot-native test "$W/tdir/ok.sx" | grep -q "1 passed, 0 failed, 2 skipped"
-set +e
-bad_out="$(./sx-boot-native test "$W/tdir/nested/bad.sx" 2>&1)"
-brc=$?
-set -e
-[ "$brc" -ne 0 ]
-printf '%s\n' "$bad_out" | grep -q "0 passed, 2 failed"
-printf '%s\n' "$bad_out" | grep -q "FAIL  bad exit2 (exit 2)"
+cat > "$W/ct.sx" << 'EOF'
+@import "modules/std.sx";
+@test("ct check", stage = .comptime) {
+    try test.expect(@host.isTest);
+    try test.expect(@comptime.active);
+}
+EOF
+./sx-boot-native test "$W/ct.sx" 2>&1 | grep -q "1 passed (comptime)"
+if command -v clang-22 >/dev/null 2>&1 || command -v clang >/dev/null 2>&1; then
+    ./sx-boot-native test "$W/tdir/ok.sx" 2>&1 | grep -q "1 passed · 2 skipped"
+    set +e
+    bad_out="$(./sx-boot-native test "$W/tdir/nested/bad.sx" 2>&1)"
+    brc=$?
+    set -e
+    [ "$brc" -ne 0 ]
+    printf '%s\n' "$bad_out" | grep -q "0 passed · 2 failed"
+    printf '%s\n' "$bad_out" | grep -q "CRASH bad exit2"
+fi
 
 python3 - "$W/sx-boot-native" << 'PY'
 import subprocess, sys

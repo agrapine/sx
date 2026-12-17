@@ -4,6 +4,7 @@
 @import "compiler/sema/comptime_fs.sx";
 @import "compiler/sema/open_set.sx";
 @import "compiler/sema/cpu.sx";
+@import "compiler/sema/interface.sx";
 
 sema_ct :: scope {
     @import "modules/std.sx";
@@ -512,6 +513,18 @@ sema_ct :: scope {
         err: string;
     }
 
+    ComptimeTestStatus :: enum u8 {
+        passed = 0;
+        skipped = 1;
+        failed = 2;
+    }
+
+    ComptimeTestResult :: struct {
+        status: ComptimeTestStatus = .failed;
+        detail: string = "";
+        captured: string = "";
+    }
+
     Evaluator :: struct {
         ctx: *sema_ctx.SemaCtx;
         cells: List(EvalVal) = .{};
@@ -532,6 +545,7 @@ sema_ct :: scope {
         cpuCallDepth: u32 = 0;
         errSite: ?sema_ctx.SourceSite = null;
         isPanic: bool = false;
+        captureBuf: ?*List(u8) = null;
         depth: u32 = 0;
         steps: i64 = 0;
         maxSteps: i64 = MAX_VM_STEPS;
@@ -1105,6 +1119,51 @@ sema_ct :: scope {
                 }
                 i += 1;
             }
+            i = 0;
+            while i < self.ctx.syms.impls.len {
+                imp := self.ctx.syms.impls.items[i];
+                if slice.equal(baseNominalName(imp.targetType), tb) {
+                    headOk := true;
+                    if pf := headFilter {
+                        headOk = slice.equal(baseNominalName(imp.headName), baseNominalName(pf));
+                    }
+                    if headOk {
+                        match self.ctx.syms.lookupInterfacePathRes(imp.scopeId, imp.headName) {
+                            case .found: |d| {
+                                if fd := sema_types.followDeclAlias(self.ctx, d) {
+                                    if fd.kind == .interface_d {
+                                        pTree := self.ctx.treeOf(fd.modId);
+                                        match pTree.nodes.items[fd.nodeId].data {
+                                            case .interface_decl: |pdIdx| {
+                                                pd := pTree.interfaceDecls.items[pdIdx];
+                                                rmi : u32 = 0;
+                                                while rmi < pd.methods.len {
+                                                    rm := pTree.requiredMethods.items[pd.methods.start + rmi];
+                                                    if slice.equal(rm.name, methodName) and rm.default_body != null {
+                                                        if defNode := sema_iface.ensureDefaultMethodFnNode(self.ctx, fd.modId, fd.nodeId, rmi) {
+                                                            return EvalVal{
+                                                                kind = .fn_v,
+                                                                structModId = fd.modId,
+                                                                structScopeId = fd.scopeId,
+                                                                structNodeId = defNode,
+                                                                strVal = rm.name,
+                                                            };
+                                                        }
+                                                    }
+                                                    rmi += 1;
+                                                }
+                                            }
+                                            else: {}
+                                        }
+                                    }
+                                }
+                            }
+                            else: {}
+                        }
+                    }
+                }
+                i += 1;
+            }
             return null;
         }
 
@@ -1403,6 +1462,9 @@ sema_ct :: scope {
                 targetCell : i64 = 0;
                 if v.kind == .ptr_v {
                     targetCell = v.cellId;
+                    while self.cells.items[targetCell].kind == .ptr_v {
+                        targetCell = self.cells.items[targetCell].cellId;
+                    }
                 } else {
                     targetCell = self.allocCell(self.cloneVal(v));
                 }
@@ -3332,7 +3394,7 @@ sema_ct :: scope {
                     } else if wantIface {
                         if pl := self.evalPlace(callModId, callScopeId, argExpr, callerEnv) {
                             pv := self.cells.items[pl];
-                            if pv.kind == .iface_v {
+                            if pv.kind == .iface_v or pv.kind == .ptr_v {
                                 argCell = self.allocCell(pv);
                             } else {
                                 argCell = self.allocCell(EvalVal{ kind = .ptr_v, cellId = pl });
@@ -3623,6 +3685,12 @@ sema_ct :: scope {
                     return EvalResult{ flow = .failed };
                 };
                 defer mem.free(context.allocator, data);
+                if cap := self.captureBuf {
+                    if fdr.val.intVal == 1 or fdr.val.intVal == 2 {
+                        ir_types.appendStr(cap, data);
+                        return EvalResult{ val = EvalVal{ kind = .int_v, intVal = data.len, typeId = ir_types.TYPE_ISIZE } };
+                    }
+                }
                 match sema_ct_fs.write(fdr.val.intVal, data) {
                     case .ok: |n| return EvalResult{ val = EvalVal{ kind = .int_v, intVal = n, typeId = ir_types.TYPE_ISIZE } };
                     case .failed: |_| return EvalResult{ val = EvalVal{ kind = .int_v, intVal = -1, typeId = ir_types.TYPE_ISIZE } };
@@ -3687,8 +3755,13 @@ sema_ct :: scope {
                     self.errMsg = "@run: invalid pointer in puts";
                     return EvalResult{ flow = .failed };
                 };
-                _ = sema_ct_fs.write(1, s);
-                _ = sema_ct_fs.write(1, "\n");
+                if cap := self.captureBuf {
+                    ir_types.appendStr(cap, s);
+                    cap.append('\n');
+                } else {
+                    _ = sema_ct_fs.write(1, s);
+                    _ = sema_ct_fs.write(1, "\n");
+                }
                 return EvalResult{ val = EvalVal{ kind = .int_v, intVal = 0, typeId = ir_types.TYPE_I32 } };
             }
             if slice.equal(name, "access") and argsRange.len >= 2 {
@@ -4709,15 +4782,55 @@ sema_ct :: scope {
             return EvalResult{ val = EvalVal{ kind = .str_v, strVal = buf.items, typeId = ir_types.TYPE_STRING } };
         }
 
+        formatErrorName :: (self: *Evaluator, v: EvalVal) -> string {
+            buf := List(u8).withCapacity(32);
+            tt := *self.ctx.irMod.types;
+            if v.intVal > 0 and v.intVal < tt.errorTags.len {
+                tag := tt.errorTags.items[v.intVal];
+                if (tag.owner as i64) < tt.errorOwners.len {
+                    ownName := tt.getString(tt.errorOwners.items[tag.owner].name);
+                    if ownName.len > 0 {
+                        ir_types.appendStr(*buf, ownName);
+                        buf.append('.');
+                        ir_types.appendStr(*buf, tag.name);
+                        return buf.items;
+                    }
+                }
+            }
+            if v.strVal.len > 0 {
+                if et := v.typeId {
+                    if ei := self.ctx.errorInfoFor(et) {
+                        if oid := ei.ownerId {
+                            if (oid as i64) < tt.errorOwners.len {
+                                ownName := tt.getString(tt.errorOwners.items[oid].name);
+                                if ownName.len > 0 {
+                                    ir_types.appendStr(*buf, ownName);
+                                    buf.append('.');
+                                }
+                            }
+                        }
+                    }
+                }
+                ir_types.appendStr(*buf, v.strVal);
+                return buf.items;
+            }
+            ir_types.appendI64(*buf, v.intVal);
+            return buf.items;
+        }
+
         evalStdPrint :: (self: *Evaluator, modId: u32, scopeId: u32, argsRange: ast.SliceRange, env: *List(Binding)) -> EvalResult {
             r := self.evalStdFormat(modId, scopeId, argsRange, env);
             if r.flow != .normal { return r; }
             if s := self.evalValAsString(r.val) {
-                off : i64 = 0;
-                while off < s.len {
-                    n := c.write(c.Fd.stdout, *s[off], s.len - off);
-                    if n <= 0 { break; }
-                    off += n as i64;
+                if cap := self.captureBuf {
+                    ir_types.appendStr(cap, s);
+                } else {
+                    off : i64 = 0;
+                    while off < s.len {
+                        n := c.write(c.Fd.stdout, *s[off], s.len - off);
+                        if n <= 0 { break; }
+                        off += n as i64;
+                    }
                 }
             }
             return EvalResult{ val = EvalVal{ kind = .void_v } };
@@ -5184,6 +5297,11 @@ sema_ct :: scope {
                 }
                 self.errMsg = "@run: @rawMakeAny expects a pointer";
                 return EvalResult{ flow = .failed };
+            }
+            if slice.equal(nm, "@errorName") and argsRange.len == 1 {
+                vr := self.evalNode(modId, scopeId, tree.nodeIds.items[argsRange.start], env);
+                if vr.flow != .normal { return vr; }
+                return EvalResult{ val = EvalVal{ kind = .str_v, strVal = self.formatErrorName(vr.val), typeId = ir_types.TYPE_STRING } };
             }
             if slice.equal(nm, "@tag") and argsRange.len == 1 {
                 vr := self.evalNode(modId, scopeId, tree.nodeIds.items[argsRange.start as i64], env);
@@ -10751,6 +10869,60 @@ sema_ct :: scope {
             return .err(ev.errMsg ?? "post-link callback evaluation failed");
         }
         return .ok(ev.isTruthy(res.val));
+    }
+
+    evalComptimeTest :: (ctx: *sema_ctx.SemaCtx, ct: *sema_ctx.CompiledTest) -> ComptimeTestResult {
+        capBuf := List(u8).withCapacity(64);
+        ev := Evaluator{ ctx = ctx, captureBuf = *capBuf };
+        defer ev.deinit();
+        ev.callerModId = ct.modId;
+        ev.callerNodeId = ct.nodeId;
+        env := List(Binding){};
+        defer env.deinit();
+
+        res := ev.evalNode(ct.modId, ct.scopeId, ct.bodyNodeId, *env);
+        if res.flow == .normal or res.flow == .returned {
+            cap := if capBuf.len > 0 then capBuf.items else "";
+            if capBuf.len == 0 { capBuf.deinit(); }
+            return ComptimeTestResult{ status = .passed, detail = "", captured = cap };
+        }
+        if res.flow == .raised {
+            errName := ev.formatErrorName(res.val);
+            defer mem.free(context.allocator, errName);
+            if slice.equal(errName, "TestError.Skipped") {
+                reason := "";
+                if res.val.boolVal and res.val.cellId >= 0 and res.val.cellId < ev.cells.len {
+                    if s := ev.evalValAsString(ev.cells.items[res.val.cellId]) {
+                        reason = mem.clone(context.allocator, s);
+                    }
+                }
+                cap := if capBuf.len > 0 then capBuf.items else "";
+                if capBuf.len == 0 { capBuf.deinit(); }
+                return ComptimeTestResult{ status = .skipped, detail = reason, captured = cap };
+            }
+            if !slice.equal(errName, "TestError.Failed") {
+                ir_types.appendStr(*capBuf, "unhandled error: ");
+                ir_types.appendStr(*capBuf, errName);
+                if res.val.boolVal and res.val.cellId >= 0 and res.val.cellId < ev.cells.len {
+                    capBuf.append('(');
+                    ev.formatEvalVal(*capBuf, ev.cells.items[res.val.cellId]);
+                    capBuf.append(')');
+                }
+                capBuf.append('\n');
+            }
+            cap := if capBuf.len > 0 then capBuf.items else "";
+            if capBuf.len == 0 { capBuf.deinit(); }
+            return ComptimeTestResult{ status = .failed, detail = "", captured = cap };
+        }
+        detail := "";
+        if msg := ev.errMsg {
+            detail = mem.clone(context.allocator, msg);
+        } else {
+            detail = mem.clone(context.allocator, "comptime evaluation failed");
+        }
+        cap := if capBuf.len > 0 then capBuf.items else "";
+        if capBuf.len == 0 { capBuf.deinit(); }
+        return ComptimeTestResult{ status = .failed, detail = detail, captured = cap };
     }
 
     private hasConcreteSourceTypeAuthor :: (ctx: *sema_ctx.SemaCtx, name: string) -> bool {
