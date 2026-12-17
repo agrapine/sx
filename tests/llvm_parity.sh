@@ -1011,3 +1011,82 @@ canon_ok=$((canon_ok + 1))
 "$CLANG" -Wno-override-module -O0 -c "$work/canon_signedness.ll" -o /dev/null
 "$CLANG" -Wno-override-module -O2 -c "$work/canon_signedness.ll" -o /dev/null
 echo "llvm_parity [canonical signedness resolution]: ${canon_ok}/${canon_ok} OK"
+
+# DWARF debug metadata and real trace_frame location parity.
+dwarf_ok=0
+cat > "$work/dbg_dwarf_probe.sx" << 'EOF'
+add :: (a: i32, b: i32) -> i32 {
+    c := a + b;
+    return c;
+}
+main :: () -> i32 {
+    return add(40, 2);
+}
+EOF
+SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll "$work/dbg_dwarf_probe.sx" -o "$work/dbg_dwarf_o0.ll"
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/dbg_dwarf_o0.ll"
+if ! grep -q '!DICompileUnit' "$work/dbg_dwarf_o0.ll" || \
+   ! grep -q '!DILocation' "$work/dbg_dwarf_o0.ll" || \
+   ! grep -q '!DISubprogram(name: "add", linkageName: "sx\.' "$work/dbg_dwarf_o0.ll"; then
+    echo "FAIL dwarf/emit-ll-O0: missing DICompileUnit, DILocation, or internal linkageName" >&2
+    exit 1
+fi
+dwarf_ok=$((dwarf_ok + 1))
+
+SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --opt 2 "$work/dbg_dwarf_probe.sx" -o "$work/dbg_dwarf_o2.ll"
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/dbg_dwarf_o2.ll"
+if grep -q '!DICompileUnit\|!DILocation\|!dbg' "$work/dbg_dwarf_o2.ll"; then
+    echo "FAIL dwarf/emit-ll-O2: unexpected DWARF metadata at -O2" >&2
+    exit 1
+fi
+dwarf_ok=$((dwarf_ok + 1))
+
+SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll \
+    examples/errors/2925-errors-trace-names-a-generic-instance-by-its-source.sx \
+    -o "$work/dbg_multi_o0.ll"
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/dbg_multi_o0.ll"
+if ! grep -q '!DIFile(filename: "2925-errors-trace-names-a-generic-instance-by-its-source.sx"' "$work/dbg_multi_o0.ll" || \
+   ! grep -q '!DIFile(filename: "lib.sx"' "$work/dbg_multi_o0.ll"; then
+    echo "FAIL dwarf/multi-file: missing expected DIFile entries" >&2
+    exit 1
+fi
+dwarf_ok=$((dwarf_ok + 1))
+
+CLANG="$CLANG" SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --emit-obj "$work/dbg_dwarf_probe.sx" -o "$work/dbg_dwarf_probe"
+if [ ! -f "$work/dbg_dwarf_probe.o" ]; then
+    echo "FAIL dwarf/emit-obj: missing object file" >&2
+    exit 1
+fi
+DWARFDUMP=""
+if command -v dwarfdump >/dev/null 2>&1; then
+    DWARFDUMP="$(command -v dwarfdump)"
+elif [ -x /opt/homebrew/opt/llvm@22/bin/llvm-dwarfdump ]; then
+    DWARFDUMP=/opt/homebrew/opt/llvm@22/bin/llvm-dwarfdump
+elif command -v llvm-dwarfdump-22 >/dev/null 2>&1; then
+    DWARFDUMP="$(command -v llvm-dwarfdump-22)"
+elif command -v llvm-dwarfdump >/dev/null 2>&1; then
+    DWARFDUMP="$(command -v llvm-dwarfdump)"
+fi
+if [ -n "$DWARFDUMP" ]; then
+    "$DWARFDUMP" --verify "$work/dbg_dwarf_probe.o" >/dev/null
+fi
+dwarf_ok=$((dwarf_ok + 1))
+
+for rel in \
+    errors/1025-errors-trace-format.sx \
+    errors/2925-errors-trace-names-a-generic-instance-by-its-source.sx; do
+    tid="$(printf '%s' "$rel" | tr '/.-' '___')"
+    set +e
+    "$SX_BIN" run "examples/$rel" > "$work/tr_zig_${tid}.out" 2> "$work/tr_zig_${tid}.err"
+    zrc=$?
+    CLANG="$CLANG" SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" run --backend llvm "examples/$rel" > "$work/tr_boot_${tid}.out" 2> "$work/tr_boot_${tid}.err"
+    brc=$?
+    set -e
+    if [ "$zrc" -ne "$brc" ] || ! cmp -s "$work/tr_zig_${tid}.out" "$work/tr_boot_${tid}.out" || ! cmp -s "$work/tr_zig_${tid}.err" "$work/tr_boot_${tid}.err"; then
+        echo "FAIL dwarf/trace-parity/$rel: rc zig=$zrc boot=$brc" >&2
+        diff -u "$work/tr_zig_${tid}.err" "$work/tr_boot_${tid}.err" >&2 || true
+        exit 1
+    fi
+    dwarf_ok=$((dwarf_ok + 1))
+done
+echo "llvm_parity [DWARF metadata + trace_frame parity]: ${dwarf_ok}/${dwarf_ok} OK"

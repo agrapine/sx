@@ -1,6 +1,7 @@
 // Mutable emission state, SSA block model, and shared LLVM IR builders.
 
 @import "compiler/cpu_features.sx";
+@import "compiler/backend/llvm/debug.sx";
 
 llvm_state :: scope {
     @import "modules/std.sx";
@@ -67,10 +68,12 @@ llvm_state :: scope {
         phis: List(PhiNode) = .{};
         body: llvm_irbuf.TextBuf = .{};
         term: Terminator = .none;
+        termDbgLoc: ?u32 = null;
     }
 
     FuncSig :: struct {
         sym: string;
+        rawSym: string = "";
         retLt: u32;
         rawRetLt: u32;
         paramLts: List(u32) = .{};
@@ -108,12 +111,14 @@ llvm_state :: scope {
         m: *sir.Module;
         tgt: *llvm_target.TargetInfo;
         tc: llvm_types.TypeCache;
+        dbg: llvm_debug.DebugState = .{};
         err: ?string = null;
 
         globalsBuf: llvm_irbuf.TextBuf = .{};
         declsBuf: llvm_irbuf.TextBuf = .{};
         funcsBuf: llvm_irbuf.TextBuf = .{};
         declaredSyms: HashMap(string, bool) = .{};
+        traceStrSyms: HashMap(string, string) = .{};
         cpuFeaturesEmitted: bool = false;
         kernel32Linked: bool = false;
         jniSlots: HashMap(string, JniSlotPair) = .{};
@@ -149,6 +154,11 @@ llvm_state :: scope {
 
         curFuncIdx: u32 = 0;
         curFuncIsMain: bool = false;
+        curSubprogramId: ?u32 = null;
+        curFuncModId: ?u32 = null;
+        curDbgActive: bool = false;
+        curInstSpan: u32 = 0;
+        curInstLocId: ?u32 = null;
         curRefCounter: u32 = 0;
         tmpCounter: i64 = 0;
         subBlockCounter: i64 = 0;
@@ -165,10 +175,15 @@ llvm_state :: scope {
         blockParamSlots: List(List(?Val)) = .{};
 
         init :: (m: *sir.Module, tgt: *llvm_target.TargetInfo) -> Emitter {
+            return Emitter.initWithDebug(m, tgt, null);
+        }
+
+        initWithDebug :: (m: *sir.Module, tgt: *llvm_target.TargetInfo, dbgCtx: ?*llvm_debug.DebugContext) -> Emitter {
             e : Emitter = .{
                 m = m,
                 tgt = tgt,
                 tc = llvm_types.TypeCache.init(m, tgt),
+                dbg = llvm_debug.DebugState.init(dbgCtx),
             };
             i : i64 = 0;
             while i < m.strings.len {
@@ -187,6 +202,27 @@ llvm_state :: scope {
                 i += 1;
             }
             return e;
+        }
+
+        setCurInstSpan :: (self: *Emitter, spanStart: u32) {
+            self.curInstSpan = spanStart;
+            self.curInstLocId = null;
+            self.curDbgActive = self.curSubprogramId != null;
+        }
+
+        clearCurInstDebug :: (self: *Emitter) {
+            self.curDbgActive = false;
+            self.curInstLocId = null;
+        }
+
+        resolveCurDbgLoc :: (self: *Emitter) -> ?u32 {
+            if !self.curDbgActive { return null; }
+            if cached := self.curInstLocId { return cached; }
+            spId := self.curSubprogramId ?? return null;
+            modId := self.curFuncModId ?? return null;
+            locId := self.dbg.locationFor(spId, modId, self.curInstSpan);
+            self.curInstLocId = locId;
+            return locId;
         }
 
         setErr :: (self: *Emitter, msg: string) {
@@ -236,6 +272,7 @@ llvm_state :: scope {
 
         setTerm :: (self: *Emitter, t: Terminator) {
             self.blocks.items[self.curBlockIdx].term = t;
+            self.blocks.items[self.curBlockIdx].termDbgLoc = self.resolveCurDbgLoc();
         }
 
         ensureDecl :: (self: *Emitter, symKey: string, declLine: string) {
@@ -368,6 +405,15 @@ llvm_state :: scope {
             self.globalsBuf.puts(" x i8] ");
             self.globalsBuf.putLlvmStringLiteral(s, true);
             self.globalsBuf.puts(", align 1\n");
+            return sym;
+        }
+
+        internTraceString :: (self: *Emitter, s: string) -> string {
+            if existing := self.traceStrSyms.get(s) {
+                return existing;
+            }
+            sym := self.emitPrivateCString(s, ".tstr.");
+            self.traceStrSyms.put(s, sym);
             return sym;
         }
 
