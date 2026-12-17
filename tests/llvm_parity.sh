@@ -582,21 +582,24 @@ EOF
 "$SX_BIN" build "$work/sir_imm_coerce.sx" -o "$work/sir_imm_coerce" >/dev/null
 "$work/sir_imm_coerce" "$work/imm_coerce.sir"
 "$work/sx-llvm" --target x86_64-none --no-builtins "$work/imm_coerce.sir" -o "$work/imm_coerce.ll"
+imm_ok=0
 if ! grep -q '@__sx_intrinsic\.llvm\.x86\.aesni\.aeskeygenassist\.1_3' "$work/imm_coerce.ll" || \
    ! grep -q 'call <2 x i64> @llvm\.x86\.aesni\.aeskeygenassist(<2 x i64> %p0, i8 3)' "$work/imm_coerce.ll"; then
     echo "FAIL imm-coerce: missing folded i64->i8 immediate call" >&2
     exit 1
 fi
+imm_ok=$((imm_ok + 1))
 if ! grep -q '@__sx_intrinsic\.llvm\.x86\.sse41\.round\.ss\.2_2' "$work/imm_coerce.ll" || \
    ! grep -q 'call <4 x float> @llvm\.x86\.sse41\.round\.ss(<4 x float> %p0, <4 x float> %p1, i32 2)' "$work/imm_coerce.ll"; then
     echo "FAIL imm-coerce: missing folded i8->i32 immediate call" >&2
     exit 1
 fi
+imm_ok=$((imm_ok + 1))
 check_define_attrs "imm-wrapper+x86_64-none+no-builtins" "$work/imm_coerce.ll" 'noredzone,"no-builtins"' '"no-stack-arg-probe"'
 [ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/imm_coerce.ll"
 "$CLANG" -Wno-override-module -target x86_64-unknown-none-elf -O0 -c "$work/imm_coerce.ll" -o /dev/null
 "$CLANG" -Wno-override-module -target x86_64-unknown-none-elf -O2 -c "$work/imm_coerce.ll" -o /dev/null
-echo "llvm_parity [LLVM intrinsic ImmArg constant folding]: 2/2 OK"
+echo "llvm_parity [LLVM intrinsic ImmArg constant folding]: ${imm_ok}/${imm_ok} OK"
 
 # Single memory-resident block-param edge staging on self-aliasing.
 cat > "$work/sir_resident_self_alias.sx" << 'EOF'
@@ -678,6 +681,7 @@ EOF
 "$SX_BIN" build "$work/sir_resident_self_alias.sx" -o "$work/sir_resident_self_alias" >/dev/null
 "$work/sir_resident_self_alias" "$work/resident_self_alias.sir"
 "$work/sx-llvm" "$work/resident_self_alias.sir" -o "$work/resident_self_alias.ll"
+alias_ok=0
 awk '/^define .* @loop_step\(/,/^\}/' "$work/resident_self_alias.ll" > "$work/loop_step.ll"
 edge0_copies="$(awk '/^edge\.0:/,/^edge\.1:|^\}/' "$work/loop_step.ll" | grep -c '@llvm\.memcpy')"
 edge1_copies="$(awk '/^edge\.1:/,/^\}/' "$work/loop_step.ll" | grep -c '@llvm\.memcpy')"
@@ -686,6 +690,7 @@ if [ "$edge0_copies" -ne 1 ] || [ "$edge1_copies" -ne 2 ]; then
     cat "$work/loop_step.ll" >&2
     exit 1
 fi
+alias_ok=$((alias_ok + 1))
 awk '/^define .* @gep_step\(/,/^\}/' "$work/resident_self_alias.ll" > "$work/gep_step.ll"
 gedge0_copies="$(awk '/^edge\.0:/,/^edge\.1:|^\}/' "$work/gep_step.ll" | grep -c '@llvm\.memcpy')"
 gedge1_copies="$(awk '/^edge\.1:/,/^\}/' "$work/gep_step.ll" | grep -c '@llvm\.memcpy')"
@@ -694,10 +699,11 @@ if [ "$gedge0_copies" -ne 2 ] || [ "$gedge1_copies" -ne 3 ]; then
     cat "$work/gep_step.ll" >&2
     exit 1
 fi
+alias_ok=$((alias_ok + 1))
 [ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/resident_self_alias.ll"
 "$CLANG" -Wno-override-module -O0 -c "$work/resident_self_alias.ll" -o /dev/null
 "$CLANG" -Wno-override-module -O2 -c "$work/resident_self_alias.ll" -o /dev/null
-echo "llvm_parity [single resident block-param self-aliasing]: 2/2 OK"
+echo "llvm_parity [single resident block-param self-aliasing]: ${alias_ok}/${alias_ok} OK"
 
 # Negative rejection tests.
 reject_ok=0
