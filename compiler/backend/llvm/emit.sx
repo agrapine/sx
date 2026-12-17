@@ -1106,6 +1106,82 @@ llvm_emit :: scope {
         }
     }
 
+    findInstForRef :: (f: *sir.FuncRec, refIdx: u32) -> ?*sir.InstRec {
+        bi : i64 = 0;
+        while bi < f.blocks.len {
+            blk : *sir.BlockRec = *f.blocks.items[bi];
+            if refIdx >= blk.firstRef {
+                rel := (refIdx - blk.firstRef) as i64;
+                if rel < blk.insts.len {
+                    return *blk.insts.items[rel];
+                }
+            }
+            bi += 1;
+        }
+        return null;
+    }
+
+    storageWithinRef :: (e: *llvm_state.Emitter, f: *sir.FuncRec, refIdx: u32, slotName: string) -> bool {
+        val := e.resolveRef(refIdx);
+        if slice.equal(val.name, slotName) { return true; }
+        ins := findInstForRef(f, refIdx) ?? return false;
+        match ins.op {
+            case .struct_get: {
+                if e.isMemoryResidentRef(ins.a) and e.tc.isMemoryResident(ins.ty) {
+                    return storageWithinRef(e, f, ins.a, slotName);
+                }
+                return false;
+            }
+            case .struct_gep: return storageWithinRef(e, f, ins.a, slotName);
+            case .enum_payload: {
+                if e.isMemoryResidentRef(ins.a) and e.tc.isMemoryResident(ins.ty) {
+                    return storageWithinRef(e, f, ins.a, slotName);
+                }
+                return false;
+            }
+            case .union_get: {
+                if e.isMemoryResidentRef(ins.a) and e.tc.isMemoryResident(ins.ty) {
+                    return storageWithinRef(e, f, ins.a, slotName);
+                }
+                return false;
+            }
+            case .union_gep: return storageWithinRef(e, f, ins.a, slotName);
+            case .index_get: {
+                if e.isMemoryResidentRef(ins.a) and e.tc.isMemoryResident(ins.ty) {
+                    return storageWithinRef(e, f, ins.a, slotName);
+                }
+                return false;
+            }
+            case .index_gep: {
+                if !e.isMemoryResidentRef(ins.a) and e.tc.get(e.resolveRef(ins.a).ty).kind == .ptr_ty {
+                    return storageWithinRef(e, f, ins.a, slotName);
+                }
+                return false;
+            }
+            case .optional_unwrap: {
+                if e.isMemoryResidentRef(ins.a) and e.tc.isMemoryResident(ins.ty) {
+                    return storageWithinRef(e, f, ins.a, slotName);
+                }
+                return false;
+            }
+            case .optional_coalesce: {
+                if e.tc.isMemoryResident(ins.ty) {
+                    inA := e.isMemoryResidentRef(ins.a) and storageWithinRef(e, f, ins.a, slotName);
+                    return inA or storageWithinRef(e, f, ins.b, slotName);
+                }
+                return false;
+            }
+            case .addr_of: return storageWithinRef(e, f, ins.a, slotName);
+            case .bitcast: {
+                if slice.equal(val.name, e.resolveRef(ins.a).name) {
+                    return storageWithinRef(e, f, ins.a, slotName);
+                }
+                return false;
+            }
+            else: return false;
+        }
+    }
+
     addEdge :: (e: *llvm_state.Emitter, f: *sir.FuncRec, srcLlvmBlk: i64, succIdx: i64, targetIr: u32, args: *List(u32)) {
         tBlk : *sir.BlockRec = *f.blocks.items[targetIr as i64];
         if tBlk.params.len == 0 or args.len == 0 { return; }
@@ -1133,39 +1209,52 @@ llvm_emit :: scope {
             e.curBlockIdx = edgeBlk;
 
             if residentCount > 0 {
-                temps : List(?llvm_state.Val) = .{};
-                defer temps.deinit();
+                sources : List(?llvm_state.Val) = .{};
+                defer sources.deinit();
                 pi = 0;
                 while pi < args.len and pi < tBlk.params.len {
                     pIr := tBlk.params.items[pi];
                     argRef := args.items[pi];
                     if !e.tc.isMemoryResident(pIr) or ((argRef as i64) < e.refUndef.len and e.refUndef.items[argRef as i64]) {
-                        temps.append(null);
+                        sources.append(null);
                         pi += 1;
                         continue;
                     }
                     srcVal := e.resolveRef(argRef);
                     ownSlot := e.blockParamSlot(targetIr, pi as u32, pIr);
-                    if slice.equal(srcVal.name, ownSlot.name) {
-                        temps.append(null);
-                        pi += 1;
-                        continue;
-                    }
-                    if residentCount > 1 {
+                    staged : ?llvm_state.Val = null;
+                    pj : i64 = 0;
+                    while pj < tBlk.params.len {
+                        otherIr := tBlk.params.items[pj];
+                        if !e.tc.isMemoryResident(otherIr) {
+                            pj += 1;
+                            continue;
+                        }
+                        otherSlot := e.blockParamSlot(targetIr, pj as u32, otherIr);
+                        if slice.equal(otherSlot.name, ownSlot.name) and slice.equal(srcVal.name, ownSlot.name) {
+                            pj += 1;
+                            continue;
+                        }
+                        if !storageWithinRef(e, f, argRef, otherSlot.name) {
+                            pj += 1;
+                            continue;
+                        }
                         tmp := e.residentSlot(pIr);
                         e.copyResident(tmp.name, srcVal.name, pIr);
-                        temps.append(tmp);
-                    } else {
-                        temps.append(srcVal);
+                        staged = tmp;
+                        break;
                     }
+                    sources.append(staged ?? srcVal);
                     pi += 1;
                 }
                 pi = 0;
-                while pi < temps.len {
-                    if srcVal := temps.items[pi] {
+                while pi < sources.len {
+                    if fromVal := sources.items[pi] {
                         pIr := tBlk.params.items[pi];
                         ownSlot := e.blockParamSlot(targetIr, pi as u32, pIr);
-                        e.copyResident(ownSlot.name, srcVal.name, pIr);
+                        if !slice.equal(fromVal.name, ownSlot.name) {
+                            e.copyResident(ownSlot.name, fromVal.name, pIr);
+                        }
                     }
                     pi += 1;
                 }
@@ -1515,6 +1604,7 @@ llvm_emit :: scope {
         } else {
             out.puts(") nounwind \"frame-pointer\"=\"all\"");
         }
+        out.puts(llvm_target.targetFuncAttrs(e.tgt));
         if f.cpuFeatures.len > 0 {
             out.puts(" \"target-features\"=");
             out.putLlvmQuotedString(e.enabledTargetFeatures(*f.cpuFeatures));

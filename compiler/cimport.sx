@@ -42,7 +42,13 @@ cimport :: scope {
         err: string;
     }
 
+    CompiledObject :: struct {
+        path: string;
+        isCached: bool = false;
+    }
+
     CompiledObjects :: struct {
+        objects: List(CompiledObject) = .{};
         objPaths: List(string) = .{};
         hasCpp: bool = false;
     }
@@ -54,6 +60,8 @@ cimport :: scope {
 
     inline if @host.os == .linux {
         linuxSyscall :: (n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64 @extern(c.libc, "syscall");
+    } else {
+        private cRealpath :: (path: [*:0]u8, resolved: [*]u8) -> ?[*:0]u8 @extern(c.libc, "realpath$DARWIN_EXTSN");
     }
 
     dirName :: (path: string) -> string {
@@ -1977,6 +1985,20 @@ cimport :: scope {
         objs.deinit();
     }
 
+    cleanupCompiledObjects :: (compiled: *CompiledObjects) {
+        i : i64 = 0;
+        while i < compiled.objects.len {
+            rec := compiled.objects.items[i];
+            if !rec.isCached {
+                removeFile(rec.path);
+            }
+            mem.free(context.allocator, rec.path);
+            i += 1;
+        }
+        compiled.objects.deinit();
+        compiled.objPaths.deinit();
+    }
+
     hasSources :: (units: []CImportUnit) -> bool {
         ui : i64 = 0;
         while ui < units.len {
@@ -1986,11 +2008,543 @@ cimport :: scope {
         return false;
     }
 
+    private CACHE_MIX_C1 : u64 : 0xbf58476d1ce4e5b9;
+    private CACHE_MIX_C2 : u64 : 0x94d049bb133111eb;
+
+    private CacheHasher :: struct {
+        h: u64 = 14695981039346656037;
+
+        mixByte :: (self: *CacheHasher, b: u8) {
+            self.h = (self.h ^ (b as u64)) * 1099511628211;
+        }
+
+        mixU64 :: (self: *CacheHasher, v: u64) {
+            i : u64 = 0;
+            while i < 8 {
+                self.mixByte(((v >> (i * 8)) & 0xFF) as u8);
+                i += 1;
+            }
+        }
+
+        mixBytes :: (self: *CacheHasher, data: string) {
+            self.mixU64(data.len as u64);
+            i : i64 = 0;
+            while i < data.len {
+                self.mixByte(data[i]);
+                i += 1;
+            }
+        }
+
+        mixTag :: (self: *CacheHasher, tag: string) {
+            self.mixByte(1);
+            self.mixBytes(tag);
+        }
+
+        finish :: (self: *CacheHasher) -> u64 {
+            z := self.h;
+            z = (z ^ (z >> (30 as u64))) * CACHE_MIX_C1;
+            z = (z ^ (z >> (27 as u64))) * CACHE_MIX_C2;
+            return z ^ (z >> (31 as u64));
+        }
+    }
+
+    private hexLower :: (nibble: u8) -> u8 {
+        if nibble < 10 { return '0' + nibble; }
+        return 'a' + (nibble - 10);
+    }
+
+    private formatCCachePath :: (key: u64) -> string {
+        buf := List(u8).withCapacity(36);
+        ir_types.appendStr(*buf, ".sx-cache/c/");
+        hi := ((key >> (56 as u64)) & 0xFF) as u8;
+        buf.append(hexLower((hi >> 4) & 0xF));
+        buf.append(hexLower(hi & 0xF));
+        buf.append('/');
+        shift : i64 = 60;
+        while shift >= 0 {
+            nib := ((key >> (shift as u64)) & 0xF) as u8;
+            buf.append(hexLower(nib));
+            shift -= 4;
+        }
+        ir_types.appendStr(*buf, ".o");
+        return buf.items;
+    }
+
+    private formatCacheStagePath :: (dir: string, seq: i64) -> string {
+        buf := List(u8).withCapacity(dir.len + 40);
+        ir_types.appendStr(*buf, dir);
+        if dir.len > 0 and dir[dir.len - 1] != '/' { buf.append('/'); }
+        ir_types.appendStr(*buf, ".tmp-c-");
+        ir_types.appendI64(*buf, getPid());
+        buf.append('-');
+        ir_types.appendI64(*buf, seq);
+        ir_types.appendStr(*buf, ".o");
+        return buf.items;
+    }
+
+    objectMagicOk :: (data: string) -> bool {
+        if data.len < 4 { return false; }
+        b0 := data[0];
+        b1 := data[1];
+        b2 := data[2];
+        b3 := data[3];
+        if b0 == 0x7F and b1 == 'E' and b2 == 'L' and b3 == 'F' { return true; }
+        if b0 == 0xCF and b1 == 0xFA and b2 == 0xED and b3 == 0xFE { return true; }
+        if b0 == 0xFE and b1 == 0xED and b2 == 0xFA and b3 == 0xCF { return true; }
+        if b0 == 0xCE and b1 == 0xFA and b2 == 0xED and b3 == 0xFE { return true; }
+        if b0 == 0xFE and b1 == 0xED and b2 == 0xFA and b3 == 0xCE { return true; }
+        if b0 == 0xCA and b1 == 0xFE and b2 == 0xBA and b3 == 0xBE { return true; }
+        if b0 == 0xBE and b1 == 0xBA and b2 == 0xFE and b3 == 0xCA { return true; }
+        if b0 == 0x00 and b1 == 'a' and b2 == 's' and b3 == 'm' { return true; }
+        return false;
+    }
+
+    private isValidObjectFile :: (path: string) -> bool {
+        z := mem.cloneZ(context.allocator, path);
+        defer mem.free(context.allocator, z);
+        buf : [4]u8 = .[ 0, 0, 0, 0 ];
+        n : i64 = 0;
+        inline if @host.os == .linux {
+            openNum : i64 = 56;
+            readNum : i64 = 63;
+            inline if @host.arch == .x86_64 {
+                openNum = 257;
+                readNum = 0;
+            }
+            fd := linuxSyscall(openNum, AT_FDCWD, @reinterpret(usize, z.ptr) as i64, 0, 0, 0, 0);
+            if fd < 0 { return false; }
+            defer closeRawFd(fd as i32);
+            while n < 4 {
+                rn := linuxSyscall(readNum, fd, @reinterpret(usize, *buf[n]) as i64, 4 - n, 0, 0, 0);
+                if rn <= 0 { break; }
+                n += rn;
+            }
+        } else {
+            fd := c.open(z, 0, 0);
+            if fd < 0 { return false; }
+            defer { _ = c.close(fd); }
+            while n < 4 {
+                rn := c.read(fd, *buf[n], 4 - n) as i64;
+                if rn <= 0 { break; }
+                n += rn;
+            }
+        }
+        if n < 4 { return false; }
+        return objectMagicOk(string{ ptr = *buf[0], len = 4 });
+    }
+
+    private ensureDir :: (path: string) -> bool {
+        z := mem.cloneZ(context.allocator, path);
+        defer mem.free(context.allocator, z);
+        inline if @host.os == .linux {
+            mkdirNum : i64 = 34;
+            openNum : i64 = 56;
+            oDir : i64 = 0x4000;
+            inline if @host.arch == .x86_64 {
+                mkdirNum = 258;
+                openNum = 257;
+                oDir = 0x10000;
+            }
+            if linuxSyscall(mkdirNum, AT_FDCWD, @reinterpret(usize, z.ptr) as i64, 0o755, 0, 0, 0) >= 0 {
+                return true;
+            }
+            fd := linuxSyscall(openNum, AT_FDCWD, @reinterpret(usize, z.ptr) as i64, oDir, 0, 0, 0);
+            if fd >= 0 {
+                closeRawFd(fd as i32);
+                return true;
+            }
+            return false;
+        } else {
+            if c.mkdir(z, 0o755) == 0 { return true; }
+            fd := c.open(z, 0x100000, 0);
+            if fd >= 0 {
+                _ = c.close(fd);
+                return true;
+            }
+            return false;
+        }
+    }
+
+    private ensureDirAll :: (dir: string) -> bool {
+        if dir.len == 0 or slice.equal(dir, ".") or slice.equal(dir, "/") { return true; }
+        parent := dirName(dir);
+        if parent.len > 0 and !slice.equal(parent, ".") and !slice.equal(parent, "/") and !slice.equal(parent, dir) {
+            if !ensureDirAll(parent) { return false; }
+        }
+        return ensureDir(dir);
+    }
+
+    private renameFile :: (oldPath: string, newPath: string) -> bool {
+        oz := mem.cloneZ(context.allocator, oldPath);
+        defer mem.free(context.allocator, oz);
+        nz := mem.cloneZ(context.allocator, newPath);
+        defer mem.free(context.allocator, nz);
+        inline if @host.os == .linux {
+            sysNum : i64 = 38;
+            inline if @host.arch == .x86_64 { sysNum = 264; }
+            return linuxSyscall(sysNum, AT_FDCWD, @reinterpret(usize, oz.ptr) as i64, AT_FDCWD, @reinterpret(usize, nz.ptr) as i64, 0, 0) >= 0;
+        } else {
+            return c.rename(oz, nz) == 0;
+        }
+    }
+
+    private realPathAlloc :: (path: string) -> ?string {
+        z := mem.cloneZ(context.allocator, path);
+        defer mem.free(context.allocator, z);
+        inline if @host.os == .linux {
+            openNum : i64 = 56;
+            readlinkNum : i64 = 78;
+            closeNum : i64 = 57;
+            inline if @host.arch == .x86_64 {
+                openNum = 257;
+                readlinkNum = 267;
+                closeNum = 3;
+            }
+            fd := linuxSyscall(openNum, AT_FDCWD, @reinterpret(usize, z.ptr) as i64, 0x280000, 0, 0, 0);
+            if fd < 0 { return null; }
+            procBuf := List(u8).withCapacity(32);
+            defer procBuf.deinit();
+            ir_types.appendStr(*procBuf, "/proc/self/fd/");
+            ir_types.appendI64(*procBuf, fd);
+            procBuf.append(0);
+            tmp : [4096]u8 = ---;
+            n := linuxSyscall(readlinkNum, AT_FDCWD, @reinterpret(usize, procBuf.items.ptr) as i64, @reinterpret(usize, *tmp[0]) as i64, 4096, 0, 0);
+            _ = linuxSyscall(closeNum, fd, 0, 0, 0, 0, 0);
+            if n <= 0 { return null; }
+            return mem.clone(context.allocator, string{ ptr = *tmp[0], len = n });
+        } else {
+            tmp : [1024]u8 = ---;
+            resolved := cRealpath(z, *tmp[0]) ?? return null;
+            n : i64 = 0;
+            while resolved[n] != 0 { n += 1; }
+            return mem.clone(context.allocator, string{ ptr = resolved, len = n });
+        }
+    }
+
+    private ScannedInclude :: struct {
+        name: string;
+        isQuoted: bool;
+    }
+
+    private onlyBlanksBefore :: (src: string, idx: i64) -> bool {
+        i := idx;
+        while i > 0 {
+            ch := src[i - 1];
+            if ch == '\n' { return true; }
+            if ch != ' ' and ch != '\t' { return false; }
+            i -= 1;
+        }
+        return true;
+    }
+
+    private scanIncludes :: (src: string, out: *List(ScannedInclude)) {
+        pos : i64 = 0;
+        while pos < src.len {
+            if src[pos] != '#' {
+                pos += 1;
+                continue;
+            }
+            hash := pos;
+            pos += 1;
+            if !onlyBlanksBefore(src, hash) { continue; }
+            lineEnd := hash + 1;
+            while lineEnd < src.len and src[lineEnd] != '\n' { lineEnd += 1; }
+            p := hash + 1;
+            while p < lineEnd and (src[p] == ' ' or src[p] == '\t') { p += 1; }
+            if p + 7 > lineEnd or !slice.equal(src[p .. p + 7], "include") { continue; }
+            p += 7;
+            while p < lineEnd and (src[p] == ' ' or src[p] == '\t') { p += 1; }
+            if p + 2 > lineEnd { continue; }
+            isQuoted := false;
+            closeCh : u8 = 0;
+            if src[p] == '"' {
+                isQuoted = true;
+                closeCh = '"';
+            } else if src[p] == '<' {
+                isQuoted = false;
+                closeCh = '>';
+            } else {
+                continue;
+            }
+            p += 1;
+            nameStart := p;
+            while p < lineEnd and src[p] != closeCh { p += 1; }
+            if p >= lineEnd or p == nameStart { continue; }
+            out.append(ScannedInclude{ name = src[nameStart..p], isQuoted = isQuoted });
+        }
+    }
+
+    private CachedHeaderEntry :: struct {
+        exists: bool = false;
+        bytes: string = "";
+        includes: List(ScannedInclude) = .{};
+        canonicalPath: string = "";
+    }
+
+    private IncludeDepCache :: struct {
+        map: ir_types.StrMap = .{};
+        entries: List(CachedHeaderEntry) = .{};
+        ownedKeys: List(string) = .{};
+
+        deinit :: (self: *IncludeDepCache) {
+            i : i64 = 0;
+            while i < self.entries.len {
+                e : *CachedHeaderEntry = *self.entries.items[i];
+                if e.exists {
+                    mem.free(context.allocator, e.bytes);
+                    e.includes.deinit();
+                    mem.free(context.allocator, e.canonicalPath);
+                }
+                i += 1;
+            }
+            self.entries.deinit();
+            i = 0;
+            while i < self.ownedKeys.len {
+                mem.free(context.allocator, self.ownedKeys.items[i]);
+                i += 1;
+            }
+            self.ownedKeys.deinit();
+            self.map.deinit();
+        }
+
+        load :: (self: *IncludeDepCache, rawPath: string) -> ?i64 {
+            if idx := self.map.get(rawPath) {
+                if self.entries.items[idx as i64].exists { return idx as i64; }
+                return null;
+            }
+            key := mem.clone(context.allocator, rawPath);
+            self.ownedKeys.append(key);
+            readOk := true;
+            bytes := fs.readFile(rawPath) catch {
+                readOk = false;
+                ""
+            };
+            if !readOk {
+                idx := self.entries.len as u32;
+                self.entries.append(CachedHeaderEntry{ exists = false });
+                self.map.put(key, idx);
+                return null;
+            }
+            incs := List(ScannedInclude).withCapacity(8);
+            scanIncludes(bytes, *incs);
+            canon := realPathAlloc(rawPath) ?? mem.clone(context.allocator, rawPath);
+            idx := self.entries.len as u32;
+            self.entries.append(CachedHeaderEntry{
+                exists = true,
+                bytes = bytes,
+                includes = incs,
+                canonicalPath = canon,
+            });
+            self.map.put(key, idx);
+            return idx as i64;
+        }
+    }
+
+    private PendingInclude :: struct {
+        path: string;
+        entryIdx: ?i64;
+    }
+
+    private collectIncludeDepBytes :: (
+        depCache: *IncludeDepCache,
+        rootPath: string,
+        rootBytes: string,
+        incDirs: []string,
+        outDeps: *List(string),
+    ) {
+        rootIncs := List(ScannedInclude).withCapacity(8);
+        defer rootIncs.deinit();
+        scanIncludes(rootBytes, *rootIncs);
+
+        visited := ir_types.StrMap{};
+        defer visited.deinit();
+        ownedPaths := List(string).withCapacity(16);
+        defer freeStringList(*ownedPaths);
+        queue := List(PendingInclude).withCapacity(16);
+        defer queue.deinit();
+
+        visited.put(rootPath, 1);
+        if realRoot := realPathAlloc(rootPath) {
+            ownedPaths.append(realRoot);
+            visited.put(realRoot, 1);
+        }
+        queue.append(PendingInclude{ path = rootPath, entryIdx = null });
+
+        qi : i64 = 0;
+        while qi < queue.len {
+            cur := queue.items[qi];
+            qi += 1;
+            incs := if ei := cur.entryIdx { depCache.entries.items[ei].includes.items } else { rootIncs.items };
+            ii : i64 = 0;
+            while ii < incs.len {
+                inc := incs[ii];
+                if inc.name.len > 0 and inc.name[0] == '/' {
+                    if visited.get(inc.name) == null {
+                        if eIdx := depCache.load(inc.name) {
+                            canon := depCache.entries.items[eIdx].canonicalPath;
+                            if visited.get(canon) == null {
+                                visited.put(inc.name, 1);
+                                visited.put(canon, 1);
+                                outDeps.append(depCache.entries.items[eIdx].bytes);
+                                queue.append(PendingInclude{ path = inc.name, entryIdx = eIdx });
+                            }
+                        }
+                    }
+                    ii += 1;
+                    continue;
+                }
+                dirIdx : i64 = if inc.isQuoted then 0 else 1;
+                while dirIdx <= incDirs.len {
+                    baseDir := if dirIdx == 0 then dirName(cur.path) else incDirs[dirIdx - 1];
+                    cand := joinPath(baseDir, inc.name);
+                    if visited.get(cand) != null {
+                        mem.free(context.allocator, cand);
+                        break;
+                    }
+                    if eIdx := depCache.load(cand) {
+                        canon := depCache.entries.items[eIdx].canonicalPath;
+                        if visited.get(canon) != null {
+                            mem.free(context.allocator, cand);
+                            break;
+                        }
+                        ownedPaths.append(cand);
+                        visited.put(cand, 1);
+                        visited.put(canon, 1);
+                        outDeps.append(depCache.entries.items[eIdx].bytes);
+                        queue.append(PendingInclude{ path = cand, entryIdx = eIdx });
+                        break;
+                    }
+                    mem.free(context.allocator, cand);
+                    dirIdx += 1;
+                }
+                ii += 1;
+            }
+        }
+    }
+
+    private fileExtension :: (path: string) -> string {
+        i := path.len;
+        while i > 0 {
+            i -= 1;
+            ch := path[i];
+            if ch == '/' { return ""; }
+            if ch == '.' { return path[i..path.len]; }
+        }
+        return "";
+    }
+
+    private queryClangVersion :: (clangPath: string, tmpSeq: *i64) -> ?string {
+        argv : [2]string = .[ clangPath, "--version" ];
+        cap := runSubprocessCapture(clangPath, argv[0..2], tmpSeq);
+        if cap.stderr.len > 0 { mem.free(context.allocator, cap.stderr); }
+        ok := false;
+        match cap.status {
+            case .exited: |code| { ok = code == 0; }
+            else: {}
+        }
+        if !ok or cap.stdout.len == 0 {
+            if cap.stdout.len > 0 { mem.free(context.allocator, cap.stdout); }
+            return null;
+        }
+        end : i64 = 0;
+        while end < cap.stdout.len and cap.stdout[end] != '\n' and cap.stdout[end] != '\r' {
+            end += 1;
+        }
+        line := trimSpaces(cap.stdout[0..end]);
+        res := mem.clone(context.allocator, line);
+        mem.free(context.allocator, cap.stdout);
+        return res;
+    }
+
+    private collectIncludeDirs :: (u: *CImportUnit, filteredFlags: []string, outDirs: *List(string)) {
+        ii : i64 = 0;
+        while ii < u.includes.len {
+            outDirs.append(dirName(u.includes.items[ii]));
+            ii += 1;
+        }
+        fi : i64 = 0;
+        while fi < filteredFlags.len {
+            f := filteredFlags[fi];
+            if slice.equal(f, "-I") or slice.equal(f, "-isystem") {
+                if fi + 1 < filteredFlags.len {
+                    outDirs.append(filteredFlags[fi + 1]);
+                    fi += 2;
+                    continue;
+                }
+            } else if f.len > 2 and f[0] == '-' and f[1] == 'I' {
+                outDirs.append(f[2..f.len]);
+            }
+            fi += 1;
+        }
+    }
+
+    private computeCSourceCacheKey :: (
+        srcPath: string,
+        srcBytes: string,
+        headerBytes: []string,
+        depBytes: []string,
+        defines: []string,
+        flags: []string,
+        incDirs: []string,
+        clangPath: string,
+        clangVersion: ?string,
+        triple: string,
+        explicitTarget: bool,
+    ) -> u64 {
+        hs := CacheHasher{};
+        hs.mixTag("sx-boot-c-import-v1");
+        hs.mixBytes(fileExtension(srcPath));
+        hs.mixBytes(srcBytes);
+        hs.mixTag("headers");
+        i : i64 = 0;
+        while i < headerBytes.len {
+            hs.mixBytes(headerBytes[i]);
+            i += 1;
+        }
+        hs.mixTag("deps");
+        i = 0;
+        while i < depBytes.len {
+            hs.mixBytes(depBytes[i]);
+            i += 1;
+        }
+        hs.mixTag("defines");
+        i = 0;
+        while i < defines.len {
+            hs.mixBytes(defines[i]);
+            i += 1;
+        }
+        hs.mixTag("flags");
+        i = 0;
+        while i < flags.len {
+            hs.mixBytes(flags[i]);
+            i += 1;
+        }
+        hs.mixTag("incdirs");
+        i = 0;
+        while i < incDirs.len {
+            hs.mixBytes(incDirs[i]);
+            i += 1;
+        }
+        hs.mixTag("clang");
+        hs.mixBytes(clangPath);
+        if cv := clangVersion {
+            hs.mixByte(1);
+            hs.mixBytes(cv);
+        } else {
+            hs.mixByte(0);
+        }
+        hs.mixTag("target");
+        hs.mixByte(if explicitTarget then 1 else 0);
+        hs.mixBytes(triple);
+        return hs.finish();
+    }
+
     compileSourcesForLink :: (
         units: []CImportUnit,
         tgt: *llvm_target.TargetInfo,
         explicitTarget: bool,
         optFlag: string,
+        useCache: bool,
         tmpSeq: *i64,
     ) -> CompileObjectsResult {
         out := CompiledObjects{};
@@ -2001,8 +2555,18 @@ cimport :: scope {
         clangPath := findClang() ?? return .err("cannot find clang (set CLANG or install clang-22)");
         defer mem.free(context.allocator, clangPath);
 
+        clangVersionLoaded := false;
+        clangVersion : ?string = null;
+        defer {
+            if cv := clangVersion { mem.free(context.allocator, cv); }
+        }
+        depCache := IncludeDepCache{};
+        defer depCache.deinit();
+
         seenUnits := ir_types.StrMap{};
         defer seenUnits.deinit();
+        ownedUnitKeys := List(string).withCapacity(units.len);
+        defer freeStringList(*ownedUnitKeys);
         compiledSrcs := List(string).withCapacity(8);
         defer compiledSrcs.deinit();
 
@@ -2019,16 +2583,22 @@ cimport :: scope {
                 ui += 1;
                 continue;
             }
+            ownedUnitKeys.append(ukey);
             seenUnits.put(ukey, 1);
 
+            filteredFlags := List(string).withCapacity(u.flags.len);
+            defer filteredFlags.deinit();
+            appendFilteredFlags(*filteredFlags, u.flags.items);
+
             ownedFlags := List(string).withCapacity(u.includes.len + u.defines.len);
-            baseArgv := List(string).withCapacity(u.includes.len + u.defines.len + u.flags.len + 12);
+            baseArgv := List(string).withCapacity(u.includes.len + u.defines.len + filteredFlags.len + 14);
             baseArgv.append(clangPath);
             baseArgv.append("-c");
             baseArgv.append("-fPIC");
             baseArgv.append("-w");
             baseArgv.append(optFlag);
-            if explicitTarget {
+            baseArgv.append("-fno-emulated-tls");
+            if explicitTarget or tgt.os == .ios {
                 baseArgv.append("-target");
                 baseArgv.append(tgt.triple);
             }
@@ -2046,15 +2616,107 @@ cimport :: scope {
                 baseArgv.append(defFlag);
                 di += 1;
             }
-            appendFilteredFlags(*baseArgv, u.flags.items);
+            fi : i64 = 0;
+            while fi < filteredFlags.len {
+                baseArgv.append(filteredFlags.items[fi]);
+                fi += 1;
+            }
+
+            incDirs := List(string).withCapacity(u.includes.len + 4);
+            defer incDirs.deinit();
+            collectIncludeDirs(u, filteredFlags.items, *incDirs);
+
+            effectiveFlags := List(string).withCapacity(filteredFlags.len + 4);
+            defer effectiveFlags.deinit();
+            effectiveFlags.append("-fPIC");
+            effectiveFlags.append("-w");
+            effectiveFlags.append(optFlag);
+            effectiveFlags.append("-fno-emulated-tls");
+            fi = 0;
+            while fi < filteredFlags.len {
+                effectiveFlags.append(filteredFlags.items[fi]);
+                fi += 1;
+            }
+
+            headerBytes := List(string).withCapacity(u.includes.len);
+            defer headerBytes.deinit();
+            unitCacheOk := useCache;
+            if unitCacheOk {
+                hi : i64 = 0;
+                while hi < u.includes.len {
+                    if eIdx := depCache.load(u.includes.items[hi]) {
+                        headerBytes.append(depCache.entries.items[eIdx].bytes);
+                    } else {
+                        unitCacheOk = false;
+                        break;
+                    }
+                    hi += 1;
+                }
+            }
 
             si : i64 = 0;
             while si < u.sources.len {
                 src := u.sources.items[si];
                 if isCppSource(src) { out.hasCpp = true; }
-                tmpBase := nextTempPath("cobj", tmpSeq);
-                objPath := concat(tmpBase, ".o");
-                mem.free(context.allocator, tmpBase);
+
+                cachePathOpt : ?string = null;
+                if unitCacheOk {
+                    srcReadOk := true;
+                    srcBytes := fs.readFile(src) catch {
+                        srcReadOk = false;
+                        ""
+                    };
+                    if srcReadOk {
+                        if !clangVersionLoaded {
+                            clangVersionLoaded = true;
+                            clangVersion = queryClangVersion(clangPath, tmpSeq);
+                        }
+                        depBytes := List(string).withCapacity(8);
+                        collectIncludeDepBytes(*depCache, src, srcBytes, incDirs.items, *depBytes);
+                        key := computeCSourceCacheKey(
+                            src,
+                            srcBytes,
+                            headerBytes.items,
+                            depBytes.items,
+                            u.defines.items,
+                            effectiveFlags.items,
+                            incDirs.items,
+                            clangPath,
+                            clangVersion,
+                            tgt.triple,
+                            explicitTarget or tgt.os == .ios,
+                        );
+                        depBytes.deinit();
+                        mem.free(context.allocator, srcBytes);
+                        cachePathOpt = formatCCachePath(key);
+                    }
+                }
+
+                if cp := cachePathOpt {
+                    if isValidObjectFile(cp) {
+                        out.objects.append(CompiledObject{ path = cp, isCached = true });
+                        out.objPaths.append(cp);
+                        compiledSrcs.append(src);
+                        si += 1;
+                        continue;
+                    }
+                }
+
+                stagePathOpt : ?string = null;
+                if cp := cachePathOpt {
+                    cdir := dirName(cp);
+                    if ensureDirAll(cdir) {
+                        tmpSeq.* += 1;
+                        stagePathOpt = formatCacheStagePath(cdir, tmpSeq.*);
+                    }
+                }
+                stagingForCache := stagePathOpt != null;
+                objPath := stagePathOpt ?? {
+                    tmpBase := nextTempPath("cobj", tmpSeq);
+                    p := concat(tmpBase, ".o");
+                    mem.free(context.allocator, tmpBase);
+                    p
+                };
 
                 baseArgv.append(src);
                 baseArgv.append("-o");
@@ -2075,7 +2737,8 @@ cimport :: scope {
                     if cap.stderr.len > 0 { mem.free(context.allocator, cap.stderr); }
                     removeFile(objPath);
                     mem.free(context.allocator, objPath);
-                    cleanupObjects(*out.objPaths);
+                    if cp := cachePathOpt { mem.free(context.allocator, cp); }
+                    cleanupCompiledObjects(*out);
                     oi : i64 = 0;
                     while oi < ownedFlags.len { mem.free(context.allocator, ownedFlags.items[oi]); oi += 1; }
                     ownedFlags.deinit();
@@ -2086,7 +2749,23 @@ cimport :: scope {
                 }
                 if cap.stdout.len > 0 { mem.free(context.allocator, cap.stdout); }
                 if cap.stderr.len > 0 { mem.free(context.allocator, cap.stderr); }
-                out.objPaths.append(objPath);
+
+                if stagingForCache {
+                    cp := cachePathOpt?!;
+                    if isValidObjectFile(objPath) and renameFile(objPath, cp) {
+                        mem.free(context.allocator, objPath);
+                        out.objects.append(CompiledObject{ path = cp, isCached = true });
+                        out.objPaths.append(cp);
+                    } else {
+                        mem.free(context.allocator, cp);
+                        out.objects.append(CompiledObject{ path = objPath, isCached = false });
+                        out.objPaths.append(objPath);
+                    }
+                } else {
+                    if cp := cachePathOpt { mem.free(context.allocator, cp); }
+                    out.objects.append(CompiledObject{ path = objPath, isCached = false });
+                    out.objPaths.append(objPath);
+                }
                 compiledSrcs.append(src);
                 si += 1;
             }
@@ -2128,7 +2807,7 @@ cimport :: scope {
                         k := si;
                         while k < syms.len { mem.free(context.allocator, syms.items[k]); k += 1; }
                         syms.deinit();
-                        cleanupObjects(*out.objPaths);
+                        cleanupCompiledObjects(*out);
                         return .err(msg);
                     }
                     mem.free(context.allocator, sym);
