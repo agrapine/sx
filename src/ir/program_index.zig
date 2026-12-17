@@ -141,6 +141,7 @@ pub const ModuleConstInfo = struct {
     value: *const Node,
     ty: TypeId,
     declared_type: ?TypeId = null,
+    poisoned: bool = false,
 };
 
 pub fn isIntegralFloat(v: f64) bool {
@@ -423,6 +424,7 @@ pub fn evalConstFloatInit(node: *const Node, ctx: anytype, ty: TypeId) ?f64 {
 fn moduleConstFloatValuedFramed(index: *const ProgramIndex, table: *types.TypeTable, name: []const u8, parent: ?*const ModuleConstFrame) bool {
     if (moduleConstFrameContains(parent, name)) return false;
     const ci = index.lookup(.module_const, name) orelse return false;
+    if (ci.poisoned) return false;
     if (isFloatConstType(ci.ty)) return true;
     var frame = ModuleConstFrame{ .name = name, .parent = parent };
     return isFloatValuedExpr(ci.value, ModuleConstCtx{ .index = index, .table = table, .frame = &frame });
@@ -889,7 +891,7 @@ pub fn intTypeRange(name: []const u8) ?IntRange {
     return null;
 }
 
-pub const GlobalInfo = struct { id: inst.GlobalId, ty: TypeId };
+pub const GlobalInfo = struct { id: inst.GlobalId, ty: TypeId, poisoned: bool = false };
 
 /// One `@context.extend` declaration, collected program-wide by
 /// `collectContextExtensions` (design/context-extension.md). Three consumers

@@ -1,0 +1,547 @@
+// DWARF v4 debug metadata emission and source location resolution for LLVM 22 IR.
+
+@import "modules/std.sx";
+@import "modules/std/slice.sx";
+@import "compiler/ir/sir.sx";
+@import "compiler/backend/llvm/irbuf.sx";
+
+llvm_debug :: scope {
+    ModuleSource :: struct {
+        path: string = "";
+        source: string = "";
+    }
+
+    FuncDebugInfo :: struct {
+        modId: ?u32 = null;
+        displayName: ?string = null;
+        declSpanStart: ?u32 = null;
+    }
+
+    DebugContext :: struct {
+        modules: List(ModuleSource) = .{};
+        funcs: List(FuncDebugInfo) = .{};
+        mainModId: u32 = 0;
+        emitDebugInfo: bool = false;
+
+        deinit :: (self: *DebugContext) {
+            self.modules.deinit();
+            self.funcs.deinit();
+        }
+    }
+
+    SourceLoc :: struct {
+        line: u32 = 1;
+        col: u32 = 1;
+    }
+
+    TraceFrameInfo :: struct {
+        file: string = "";
+        line: u32 = 1;
+        col: u32 = 1;
+        func: string = "";
+        lineText: string = "";
+    }
+
+    LineTable :: struct {
+        built: bool = false;
+        sourceLen: u32 = 0;
+        offsets: List(u32) = .{};
+
+        deinit :: (self: *LineTable) {
+            self.offsets.deinit();
+            self.built = false;
+            self.sourceLen = 0;
+        }
+
+        build :: (self: *LineTable, source: string) {
+            if self.built { return; }
+            self.built = true;
+            self.sourceLen = source.len as u32;
+            self.offsets.append(0);
+            i : i64 = 0;
+            while i < source.len {
+                if source[i] == '\n' {
+                    self.offsets.append((i + 1) as u32);
+                }
+                i += 1;
+            }
+        }
+
+        locate :: (self: *LineTable, byteOffset: u32) -> SourceLoc {
+            if !self.built or self.offsets.len == 0 {
+                return .{ line = 1, col = 1 };
+            }
+            at := if byteOffset > self.sourceLen then self.sourceLen else byteOffset;
+            lo : i64 = 0;
+            candidates := self.offsets.len;
+            while candidates > 1 {
+                half := candidates / 2;
+                if self.offsets.items[lo + half] <= at {
+                    lo += half;
+                }
+                candidates -= half;
+            }
+            return .{
+                line = (lo + 1) as u32,
+                col = (at - self.offsets.items[lo]) + 1,
+            };
+        }
+    }
+
+    private hashLocKey :: (scopeId: u32, line: u32, col: u32) -> u64 {
+        h : u64 = 14695981039346656037;
+        h = (h ^ (scopeId as u64)) * 1099511628211;
+        h = (h ^ (line as u64)) * 1099511628211;
+        h = (h ^ (col as u64)) * 1099511628211;
+        return h ^ (h >> 32);
+    }
+
+    private LocKeySlot :: struct {
+        occupied: bool = false;
+        scopeId: u32 = 0;
+        line: u32 = 0;
+        col: u32 = 0;
+        mdId: u32 = 0;
+    }
+
+    LocCache :: struct {
+        slots: List(LocKeySlot) = .{};
+        len: i64 = 0;
+
+        deinit :: (self: *LocCache) {
+            self.slots.deinit();
+            self.len = 0;
+        }
+
+        grow :: (self: *LocCache, newCap: i64) {
+            next := List(LocKeySlot).withCapacity(newCap);
+            i : i64 = 0;
+            while i < newCap {
+                next.append(.{});
+                i += 1;
+            }
+            mask := (newCap - 1) as u64;
+            i = 0;
+            while i < self.slots.len {
+                sl := self.slots.items[i];
+                if sl.occupied {
+                    idx := (hashLocKey(sl.scopeId, sl.line, sl.col) & mask) as i64;
+                    while next.items[idx].occupied {
+                        idx = (idx + 1) & (newCap - 1);
+                    }
+                    next.items[idx] = sl;
+                }
+                i += 1;
+            }
+            self.slots.deinit();
+            self.slots = next;
+        }
+
+        get :: (self: *LocCache, scopeId: u32, line: u32, col: u32) -> ?u32 {
+            if self.slots.len == 0 { return null; }
+            mask := (self.slots.len - 1) as u64;
+            idx := (hashLocKey(scopeId, line, col) & mask) as i64;
+            while true {
+                sl := self.slots.items[idx];
+                if !sl.occupied { return null; }
+                if sl.scopeId == scopeId and sl.line == line and sl.col == col {
+                    return sl.mdId;
+                }
+                idx = (idx + 1) & (self.slots.len - 1);
+            }
+            return null;
+        }
+
+        put :: (self: *LocCache, scopeId: u32, line: u32, col: u32, mdId: u32) {
+            if self.slots.len == 0 {
+                self.grow(64);
+            } else if (self.len + 1) * 10 >= self.slots.len * 7 {
+                self.grow(self.slots.len * 2);
+            }
+            mask := (self.slots.len - 1) as u64;
+            idx := (hashLocKey(scopeId, line, col) & mask) as i64;
+            while true {
+                if !self.slots.items[idx].occupied {
+                    self.slots.items[idx] = .{
+                        occupied = true,
+                        scopeId = scopeId,
+                        line = line,
+                        col = col,
+                        mdId = mdId,
+                    };
+                    self.len += 1;
+                    return;
+                }
+                if self.slots.items[idx].scopeId == scopeId and
+                   self.slots.items[idx].line == line and
+                   self.slots.items[idx].col == col {
+                    self.slots.items[idx].mdId = mdId;
+                    return;
+                }
+                idx = (idx + 1) & (self.slots.len - 1);
+            }
+        }
+    }
+
+    // Split a path into (filename, directory). Apple ld drops a file's debug map
+    // when DW_AT_comp_dir is empty, so bare filenames receive directory ".".
+    splitPath :: (path: string) -> (string, string) {
+        slash : ?i64 = null;
+        i : i64 = 0;
+        while i < path.len {
+            if path[i] == '/' { slash = i; }
+            i += 1;
+        }
+        if s := slash {
+            dir := if s == 0 then "/" else path[0..s];
+            base := path[s + 1 .. path.len];
+            return .{ base, dir };
+        }
+        return .{ path, "." };
+    }
+
+    baseName :: (path: string) -> string {
+        slash : ?i64 = null;
+        i : i64 = 0;
+        while i < path.len {
+            if path[i] == '/' { slash = i; }
+            i += 1;
+        }
+        if s := slash {
+            return path[s + 1 .. path.len];
+        }
+        return path;
+    }
+
+    lineAt :: (source: string, byteOffset: u32) -> string {
+        if source.len == 0 { return ""; }
+        at := byteOffset as i64;
+        if at > source.len { at = source.len; }
+        start := at;
+        while start > 0 and source[start - 1] != '\n' {
+            start -= 1;
+        }
+        end := at;
+        while end < source.len and source[end] != '\n' {
+            end += 1;
+        }
+        return source[start..end];
+    }
+
+    // Attach `, !dbg !<locId>` before every newline in buf[startOff..].
+    stampDbgOnTextBuf :: (buf: *llvm_irbuf.TextBuf, startOff: i64, locId: u32) {
+        total := buf.len();
+        if startOff >= total { return; }
+        nlCount : i64 = 0;
+        i := startOff;
+        while i < total {
+            if buf.buf.items[i] == '\n' { nlCount += 1; }
+            i += 1;
+        }
+        if nlCount == 0 { return; }
+
+        suffix : llvm_irbuf.TextBuf = .{};
+        defer suffix.deinit();
+        suffix.puts(", !dbg !");
+        suffix.putU32(locId);
+        sufStr := suffix.asString();
+
+        tailLen := total - startOff;
+        stamped : llvm_irbuf.TextBuf = .{};
+        defer stamped.deinit();
+        stamped.buf.ensureCapacity(tailLen + nlCount * sufStr.len);
+
+        segStart := startOff;
+        i = startOff;
+        while i < total {
+            if buf.buf.items[i] == '\n' {
+                if i > segStart {
+                    stamped.puts(buf.buf.items[segStart..i]);
+                    stamped.puts(sufStr);
+                }
+                stamped.putc('\n');
+                segStart = i + 1;
+            }
+            i += 1;
+        }
+        if segStart < total {
+            stamped.puts(buf.buf.items[segStart..total]);
+        }
+
+        buf.buf.items.len = startOff;
+        buf.puts(stamped.asString());
+    }
+
+    DebugState :: struct {
+        ctx: ?*DebugContext = null;
+        lineTables: List(LineTable) = .{};
+        nextMdId: u32 = 0;
+        enabled: bool = false;
+        debugInfoVerMd: ?u32 = null;
+        dwarfVerMd: ?u32 = null;
+        cuMd: ?u32 = null;
+        emptyTupleMd: ?u32 = null;
+        subroutineTyMd: ?u32 = null;
+        diFilesByPath: HashMap(string, u32) = .{};
+        locCache: LocCache = .{};
+        nodesBuf: llvm_irbuf.TextBuf = .{};
+
+        init :: (dbg: ?*DebugContext) -> DebugState {
+            st : DebugState = .{ ctx = dbg };
+            if c := dbg {
+                i : i64 = 0;
+                while i < c.modules.len {
+                    st.lineTables.append(.{});
+                    i += 1;
+                }
+            }
+            return st;
+        }
+
+        deinit :: (self: *DebugState) {
+            i : i64 = 0;
+            while i < self.lineTables.len {
+                self.lineTables.items[i].deinit();
+                i += 1;
+            }
+            self.lineTables.deinit();
+            self.diFilesByPath.deinit();
+            self.locCache.deinit();
+            self.nodesBuf.deinit();
+        }
+
+        allocMdId :: (self: *DebugState) -> u32 {
+            id := self.nextMdId;
+            self.nextMdId += 1;
+            return id;
+        }
+
+        ensureLineTable :: (self: *DebugState, modId: u32) -> ?*LineTable {
+            c := self.ctx ?? return null;
+            idx := modId as i64;
+            if idx < 0 or idx >= c.modules.len or idx >= self.lineTables.len { return null; }
+            lt : *LineTable = *self.lineTables.items[idx];
+            if !lt.built {
+                lt.build(c.modules.items[idx].source);
+            }
+            return lt;
+        }
+
+        locate :: (self: *DebugState, modId: u32, byteOffset: u32) -> SourceLoc {
+            if lt := self.ensureLineTable(modId) {
+                return lt.locate(byteOffset);
+            }
+            return .{ line = 1, col = 1 };
+        }
+
+        getOrCreateDiFile :: (self: *DebugState, rawPath: string) -> u32 {
+            path := if rawPath.len > 0 then rawPath else "sx";
+            if existing := self.diFilesByPath.get(path) {
+                return existing;
+            }
+            id := self.allocMdId();
+            base, dir := splitPath(path);
+            self.nodesBuf.putc('!');
+            self.nodesBuf.putU32(id);
+            self.nodesBuf.puts(" = !DIFile(filename: ");
+            self.nodesBuf.putLlvmQuotedString(base);
+            self.nodesBuf.puts(", directory: ");
+            self.nodesBuf.putLlvmQuotedString(dir);
+            self.nodesBuf.puts(")\n");
+            self.diFilesByPath.put(path, id);
+            return id;
+        }
+
+        initDebugInfo :: (self: *DebugState) {
+            c := self.ctx ?? return;
+            if !c.emitDebugInfo or c.modules.len == 0 { return; }
+            self.enabled = true;
+
+            divId := self.allocMdId();
+            self.debugInfoVerMd = divId;
+            self.nodesBuf.putc('!');
+            self.nodesBuf.putU32(divId);
+            self.nodesBuf.puts(" = !{i32 2, !\"Debug Info Version\", i32 3}\n");
+
+            dwId := self.allocMdId();
+            self.dwarfVerMd = dwId;
+            self.nodesBuf.putc('!');
+            self.nodesBuf.putU32(dwId);
+            self.nodesBuf.puts(" = !{i32 2, !\"Dwarf Version\", i32 4}\n");
+
+            mainIdx := c.mainModId as i64;
+            mainPath := if mainIdx >= 0 and mainIdx < c.modules.len then c.modules.items[mainIdx].path else "sx";
+            cuFileId := self.getOrCreateDiFile(mainPath);
+
+            cuId := self.allocMdId();
+            self.cuMd = cuId;
+            self.nodesBuf.putc('!');
+            self.nodesBuf.putU32(cuId);
+            self.nodesBuf.puts(" = distinct !DICompileUnit(language: DW_LANG_C, file: !");
+            self.nodesBuf.putU32(cuFileId);
+            self.nodesBuf.puts(", producer: \"sx\", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug, splitDebugInlining: false)\n");
+
+            emptyId := self.allocMdId();
+            self.emptyTupleMd = emptyId;
+            self.nodesBuf.putc('!');
+            self.nodesBuf.putU32(emptyId);
+            self.nodesBuf.puts(" = !{}\n");
+
+            subTyId := self.allocMdId();
+            self.subroutineTyMd = subTyId;
+            self.nodesBuf.putc('!');
+            self.nodesBuf.putU32(subTyId);
+            self.nodesBuf.puts(" = !DISubroutineType(types: !");
+            self.nodesBuf.putU32(emptyId);
+            self.nodesBuf.puts(")\n");
+        }
+
+        funcModId :: (self: *DebugState, funcIdx: u32) -> ?u32 {
+            c := self.ctx ?? return null;
+            idx := funcIdx as i64;
+            if idx >= 0 and idx < c.funcs.len {
+                return c.funcs.items[idx].modId;
+            }
+            if c.funcs.len == 0 and c.modules.len > 0 {
+                return c.mainModId;
+            }
+            return null;
+        }
+
+        funcDisplayName :: (self: *DebugState, funcIdx: u32, fallback: string) -> string {
+            c := self.ctx ?? return fallback;
+            idx := funcIdx as i64;
+            if idx >= 0 and idx < c.funcs.len {
+                if dn := c.funcs.items[idx].displayName {
+                    return dn;
+                }
+            }
+            return fallback;
+        }
+
+        beginFunction :: (self: *DebugState, funcIdx: u32, f: *sir.FuncRec, sirName: string, rawSym: string, isMain: bool) -> ?u32 {
+            if !self.enabled { return null; }
+            c := self.ctx ?? return null;
+            modId := self.funcModId(funcIdx) ?? return null;
+            modIdx := modId as i64;
+            if modIdx < 0 or modIdx >= c.modules.len { return null; }
+
+            diFileId := self.getOrCreateDiFile(c.modules.items[modIdx].path);
+            subTyId := self.subroutineTyMd ?? return null;
+            cuId := self.cuMd ?? return null;
+
+            line : u32 = 1;
+            idx := funcIdx as i64;
+            if idx >= 0 and idx < c.funcs.len {
+                if ds := c.funcs.items[idx].declSpanStart {
+                    line = self.locate(modId, ds).line;
+                } else if f.blocks.len > 0 and f.blocks.items[0].insts.len > 0 {
+                    line = self.locate(modId, f.blocks.items[0].insts.items[0].spanStart).line;
+                }
+            } else if f.blocks.len > 0 and f.blocks.items[0].insts.len > 0 {
+                line = self.locate(modId, f.blocks.items[0].insts.items[0].spanStart).line;
+            }
+
+            displayName := self.funcDisplayName(funcIdx, sirName);
+            isLocal := !isMain and f.linkage != .external;
+            spId := self.allocMdId();
+
+            self.nodesBuf.putc('!');
+            self.nodesBuf.putU32(spId);
+            self.nodesBuf.puts(" = distinct !DISubprogram(name: ");
+            self.nodesBuf.putLlvmQuotedString(displayName);
+            if !slice.equal(rawSym, displayName) {
+                self.nodesBuf.puts(", linkageName: ");
+                self.nodesBuf.putLlvmQuotedString(rawSym);
+            }
+            self.nodesBuf.puts(", scope: !");
+            self.nodesBuf.putU32(diFileId);
+            self.nodesBuf.puts(", file: !");
+            self.nodesBuf.putU32(diFileId);
+            self.nodesBuf.puts(", line: ");
+            self.nodesBuf.putU32(line);
+            self.nodesBuf.puts(", type: !");
+            self.nodesBuf.putU32(subTyId);
+            self.nodesBuf.puts(", scopeLine: ");
+            self.nodesBuf.putU32(line);
+            if isLocal {
+                self.nodesBuf.puts(", spFlags: DISPFlagLocalToUnit | DISPFlagDefinition, unit: !");
+            } else {
+                self.nodesBuf.puts(", spFlags: DISPFlagDefinition, unit: !");
+            }
+            self.nodesBuf.putU32(cuId);
+            self.nodesBuf.puts(")\n");
+            return spId;
+        }
+
+        locationFor :: (self: *DebugState, scopeId: u32, modId: u32, spanStart: u32) -> u32 {
+            loc := self.locate(modId, spanStart);
+            if existing := self.locCache.get(scopeId, loc.line, loc.col) {
+                return existing;
+            }
+            mdId := self.allocMdId();
+            self.nodesBuf.putc('!');
+            self.nodesBuf.putU32(mdId);
+            self.nodesBuf.puts(" = !DILocation(line: ");
+            self.nodesBuf.putU32(loc.line);
+            self.nodesBuf.puts(", column: ");
+            self.nodesBuf.putU32(loc.col);
+            self.nodesBuf.puts(", scope: !");
+            self.nodesBuf.putU32(scopeId);
+            self.nodesBuf.puts(")\n");
+            self.locCache.put(scopeId, loc.line, loc.col, mdId);
+            return mdId;
+        }
+
+        traceFrameInfo :: (self: *DebugState, funcIdx: u32, fallbackFuncName: string, spanStart: u32) -> TraceFrameInfo {
+            funcName := self.funcDisplayName(funcIdx, fallbackFuncName);
+            c := self.ctx ?? return .{ func = funcName };
+            modId := self.funcModId(funcIdx) ?? c.mainModId;
+            modIdx := modId as i64;
+            if modIdx < 0 or modIdx >= c.modules.len {
+                return .{ func = funcName };
+            }
+            mod := c.modules.items[modIdx];
+            loc := self.locate(modId, spanStart);
+            return .{
+                file = baseName(mod.path),
+                line = loc.line,
+                col = loc.col,
+                func = funcName,
+                lineText = lineAt(mod.source, spanStart),
+            };
+        }
+
+        emitModuleMetadata :: (self: *DebugState, out: *llvm_irbuf.TextBuf, kernel32Linked: bool) {
+            if self.enabled {
+                if divId := self.debugInfoVerMd {
+                    if dwId := self.dwarfVerMd {
+                        out.puts("!llvm.module.flags = !{!");
+                        out.putU32(divId);
+                        out.puts(", !");
+                        out.putU32(dwId);
+                        out.puts("}\n");
+                    }
+                }
+                if cuId := self.cuMd {
+                    out.puts("!llvm.dbg.cu = !{!");
+                    out.putU32(cuId);
+                    out.puts("}\n");
+                }
+            }
+            if kernel32Linked {
+                k32Id := self.allocMdId();
+                out.puts("!llvm.linker.options = !{!");
+                out.putU32(k32Id);
+                out.puts("}\n");
+                self.nodesBuf.putc('!');
+                self.nodesBuf.putU32(k32Id);
+                self.nodesBuf.puts(" = !{!\"/DEFAULTLIB:kernel32.lib\"}\n");
+            }
+            if self.nodesBuf.len() > 0 {
+                out.putc('\n');
+                out.puts(self.nodesBuf.asString());
+            }
+        }
+    }
+}

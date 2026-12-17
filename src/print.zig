@@ -365,7 +365,11 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
             try writer.writeAll("?!");
         },
         .juxtaposition => |jx| {
-            try emitObject(jx.expr, false, writer);
+            if (jx.expr.data == .array_type_expr) {
+                try emitBare(jx.expr, writer);
+            } else {
+                try emitObject(jx.expr, false, writer);
+            }
             try writer.writeAll(" {");
             if (jx.has_header) {
                 try writer.writeAll(" |");
@@ -783,7 +787,7 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
         },
         .array_type_expr => |a| {
             try writer.writeByte('[');
-            try emit(a.length, Level.open, writer);
+            if (a.length) |len| try emit(len, Level.open, writer) else try writer.writeByte('_');
             try printSentinel(a.sentinel, writer);
             try writer.writeByte(']');
             try emit(a.element_type, Level.open, writer);

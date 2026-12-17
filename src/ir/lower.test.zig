@@ -4686,3 +4686,213 @@ test "deferred site index materializes on prefixFor and count" {
     defer by_count.deinit();
     try std.testing.expect(by_count.count() > 0);
 }
+
+test "inferred array length lowers to concrete fixed arrays and rejects invalid positions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    {
+        const src =
+            \\BYTES : [_]u8 : "abc";
+            \\ZBYTES : [_:0]u8 : "hi";
+            \\BASE : [_]i32 : .[1, 2];
+            \\EXT : [_]i32 : .[ ..BASE, 3, 4 ];
+            \\BRACE_EXT :: [_]i32{ ..BASE, 5 };
+            \\DOT_EXT : [_]i32 : .{ ..BASE, 6 };
+            \\RUN_ELEM :: @run {
+            \\    x : [_]u8 = .[1, 3];
+            \\    x[1]
+            \\};
+            \\RUN_ARR :: @run {
+            \\    s : [_]u8 = "ab";
+            \\    s
+            \\};
+            \\pick :: () -> $R {
+            \\    x : [_]u8 = .[4, 9];
+            \\    return x[1];
+            \\}
+            \\main :: () -> i64 {
+            \\    a := [_]u8.[1, 2, 3];
+            \\    b : [_]u8 = a;
+            \\    BYTES.len + ZBYTES.len + EXT.len + BRACE_EXT.len + DOT_EXT.len + b.len + (RUN_ELEM as i64) + RUN_ARR.len + (pick() as i64)
+            \\}
+        ;
+        var p = try parser.Parser.init(alloc, src);
+        const root = try p.parse();
+        var module = ir_mod.Module.init(alloc);
+        defer module.deinit();
+        var diagnostics = errors.DiagnosticList.init(alloc, src, "test.sx");
+        var lowering = Lowering.init(&module);
+        lowering.diagnostics = &diagnostics;
+        lowering.lowerRoot(root);
+        try std.testing.expect(!diagnostics.hasErrors());
+
+        const bytes_info = module.types.get(lowering.program_index.lookup(.module_const, "BYTES").?.ty);
+        try std.testing.expect(bytes_info == .array);
+        try std.testing.expectEqual(@as(u32, 3), bytes_info.array.length);
+        try std.testing.expectEqual(TypeId.u8, bytes_info.array.element);
+        try std.testing.expectEqual(@as(?i64, null), bytes_info.array.sentinel);
+
+        const zbytes_info = module.types.get(lowering.program_index.lookup(.module_const, "ZBYTES").?.ty);
+        try std.testing.expect(zbytes_info == .array);
+        try std.testing.expectEqual(@as(u32, 2), zbytes_info.array.length);
+        try std.testing.expectEqual(TypeId.u8, zbytes_info.array.element);
+        try std.testing.expectEqual(@as(?i64, 0), zbytes_info.array.sentinel);
+
+        const ext_info = module.types.get(lowering.program_index.lookup(.module_const, "EXT").?.ty);
+        try std.testing.expect(ext_info == .array);
+        try std.testing.expectEqual(@as(u32, 4), ext_info.array.length);
+        try std.testing.expectEqual(TypeId.i32, ext_info.array.element);
+
+        const brace_ext_info = module.types.get(lowering.program_index.lookup(.module_const, "BRACE_EXT").?.ty);
+        try std.testing.expect(brace_ext_info == .array);
+        try std.testing.expectEqual(@as(u32, 3), brace_ext_info.array.length);
+        try std.testing.expectEqual(TypeId.i32, brace_ext_info.array.element);
+
+        const dot_ext_info = module.types.get(lowering.program_index.lookup(.module_const, "DOT_EXT").?.ty);
+        try std.testing.expect(dot_ext_info == .array);
+        try std.testing.expectEqual(@as(u32, 3), dot_ext_info.array.length);
+        try std.testing.expectEqual(TypeId.i32, dot_ext_info.array.element);
+
+        try std.testing.expectEqual(TypeId.u8, lowering.program_index.lookup(.global, "RUN_ELEM").?.ty);
+        const run_arr_info = module.types.get(lowering.program_index.lookup(.global, "RUN_ARR").?.ty);
+        try std.testing.expect(run_arr_info == .array);
+        try std.testing.expectEqual(@as(u32, 2), run_arr_info.array.length);
+        try std.testing.expectEqual(TypeId.u8, run_arr_info.array.element);
+    }
+
+    const bad_sources = [_][:0]const u8{
+        "Box :: struct ($T: Type) { a: [_]T; }\nmain :: () {}",
+        "f :: (a: [_]$T) {}\nmain :: () {}",
+        "A :: [_]i32;\nmain :: () {}",
+        "main :: () { x : [_]i32; _ = x; }",
+        "main :: () { x : [_][_]i32 = .[ .[1], .[2] ]; _ = x; }",
+        "G :: [_]i32{ ..123, 3 };\nmain :: () {}",
+        "G : [_]i32 : .{ ..123, 3 };\nmain :: () {}",
+    };
+    for (bad_sources) |src| {
+        var p = try parser.Parser.init(alloc, src);
+        const root = try p.parse();
+        var module = ir_mod.Module.init(alloc);
+        defer module.deinit();
+        var diagnostics = errors.DiagnosticList.init(alloc, src, "bad.sx");
+        var lowering = Lowering.init(&module);
+        lowering.diagnostics = &diagnostics;
+        lowering.lowerRoot(root);
+        try std.testing.expect(diagnostics.hasErrors());
+    }
+}
+
+test "inferred array length spread cycles report the cycle" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const cases = [_]struct {
+        src: [:0]const u8,
+        expected: []const u8,
+        forbidden: []const u8,
+    }{
+        .{
+            .src = "G :: [_]i32{ ..G, 3 };\nmain :: () -> i32 { G[0] }",
+            .expected = "constant 'G' depends on itself",
+            .forbidden = "literal spread requires",
+        },
+        .{
+            .src = "G : [_]i32 : .{ ..H, 3 };\nH : [_]i32 : .{ ..G, 3 };\nmain :: () -> i32 { G[0] }",
+            .expected = "constant 'G' depends on itself",
+            .forbidden = "literal spread requires",
+        },
+        .{
+            .src = "V : [_]i32 = .{ ..V, 1 };\nmain :: () -> i32 { V[0] }",
+            .expected = "constant 'V' depends on itself",
+            .forbidden = "must be initialized by a compile-time constant",
+        },
+        .{
+            .src = "SL : []i32 = .[1, 2];\nG :: [_]i32{ ..H, 3 };\nH :: [_]i32{ ..SL };\nmain :: () -> i32 { G[0] }",
+            .expected = "literal spread requires a pack, struct or fixed-length array value",
+            .forbidden = "depends on itself",
+        },
+    };
+
+    for (cases) |c| {
+        var p = try parser.Parser.init(alloc, c.src);
+        const root = try p.parse();
+        var module = ir_mod.Module.init(alloc);
+        defer module.deinit();
+        var diagnostics = errors.DiagnosticList.init(alloc, c.src, "cycle.sx");
+        var lowering = Lowering.init(&module);
+        lowering.diagnostics = &diagnostics;
+        lowering.lowerRoot(root);
+        try std.testing.expectEqual(@as(usize, 1), diagnostics.errorCount());
+        const msg = diagnostics.items.items[0].message;
+        try std.testing.expect(std.mem.indexOf(u8, msg, c.expected) != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, c.forbidden) == null);
+    }
+}
+
+test "array brace module constants reading own length report a cycle" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const cycle_cases = [_]struct {
+        src: [:0]const u8,
+        expected: []const u8,
+    }{
+        .{
+            .src = "G : [2]i32 : .{ 1, G.len as i32 };\nmain :: () -> i32 { G[1] }",
+            .expected = "constant 'G' depends on itself",
+        },
+        .{
+            .src = "G :: [_]i32{ 1, G.len as i32 };\nmain :: () -> i32 { G[1] }",
+            .expected = "constant 'G' depends on itself",
+        },
+        .{
+            .src = "A : [2]i32 : .{ 1, B.len as i32 };\nB : [2]i32 : .{ 1, A.len as i32 };\nmain :: () -> i32 { A[1] }",
+            .expected = "constant 'A' depends on itself",
+        },
+        .{
+            .src = "H :: G.len;\nG : [2]i32 : .{ 1, H as i32 };\nmain :: () -> i32 { G[1] }",
+            .expected = "constant 'G' depends on itself",
+        },
+    };
+
+    for (cycle_cases) |c| {
+        var p = try parser.Parser.init(alloc, c.src);
+        const root = try p.parse();
+        var table = imports.DeclTable.init(alloc);
+        const file = try table.internEnvironment("len_cycle.sx", &.{});
+        for (root.data.root.decls) |decl| try std.testing.expect(try table.claim(file, decl));
+        var module = ir_mod.Module.init(alloc);
+        defer module.deinit();
+        var diagnostics = errors.DiagnosticList.init(alloc, c.src, "len_cycle.sx");
+        var lowering = Lowering.init(&module);
+        lowering.main_file = "len_cycle.sx";
+        lowering.program_index.decl_table = &table;
+        lowering.diagnostics = &diagnostics;
+        lowering.lowerRoot(root);
+        try std.testing.expectEqual(@as(usize, 1), diagnostics.errorCount());
+        try std.testing.expect(std.mem.indexOf(u8, diagnostics.items.items[0].message, c.expected) != null);
+    }
+
+    const ok_src: [:0]const u8 =
+        "A :: [_]i32{ 1, B.len as i32 };\n" ++
+        "B :: [_]i32{ 1, 2 };\n" ++
+        "main :: () -> i32 { A[1] }";
+    var p = try parser.Parser.init(alloc, ok_src);
+    const root = try p.parse();
+    var table = imports.DeclTable.init(alloc);
+    const file = try table.internEnvironment("len_ok.sx", &.{});
+    for (root.data.root.decls) |decl| try std.testing.expect(try table.claim(file, decl));
+    var module = ir_mod.Module.init(alloc);
+    defer module.deinit();
+    var diagnostics = errors.DiagnosticList.init(alloc, ok_src, "len_ok.sx");
+    var lowering = Lowering.init(&module);
+    lowering.main_file = "len_ok.sx";
+    lowering.program_index.decl_table = &table;
+    lowering.diagnostics = &diagnostics;
+    lowering.lowerRoot(root);
+    try std.testing.expect(!diagnostics.hasErrors());
+}

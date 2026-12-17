@@ -1073,16 +1073,36 @@ const SxProbeParser = struct {
     tl: sxlex.token_list.TokenList,
     pos: usize = 0,
     consts: std.StringHashMapUnmanaged(u64) = .empty,
+    imported_consts: ?*const std.StringHashMapUnmanaged(u64) = null,
     apx_probe: ?SxCpuid = null,
     arm_prefix: ?[]const u8 = null,
 
-    fn init(a: std.mem.Allocator, src: []const u8) !SxProbeParser {
+    const TableKind = enum {
+        x86_entries,
+        auxval_entries,
+        llvm_entries,
+    };
+
+    fn initTables(a: std.mem.Allocator, src: []const u8) !SxProbeParser {
         const src_z = try a.dupeZ(u8, src);
         var self = SxProbeParser{
             .a = a,
             .tl = try sxlex.lexer.lex(a, src_z),
         };
-        try self.loadScopeHeader();
+        try self.loadConsts();
+        try self.loadApxEntry();
+        return self;
+    }
+
+    fn initLlvm(a: std.mem.Allocator, src: []const u8, shared_consts: *const std.StringHashMapUnmanaged(u64)) !SxProbeParser {
+        const src_z = try a.dupeZ(u8, src);
+        var self = SxProbeParser{
+            .a = a,
+            .tl = try sxlex.lexer.lex(a, src_z),
+            .imported_consts = shared_consts,
+        };
+        try self.loadConsts();
+        try self.loadArmKey();
         return self;
     }
 
@@ -1149,6 +1169,17 @@ const SxProbeParser = struct {
         if (self.curTag() == .identifier) {
             const name = self.curText();
             self.pos += 1;
+            if (self.curTag() == .dot and self.tagAt(self.pos + 1) == .identifier) {
+                self.pos += 1;
+                const field = self.curText();
+                self.pos += 1;
+                if (std.mem.eql(u8, name, "cpu_probe_tables")) {
+                    if (self.imported_consts) |imported| {
+                        return imported.get(field) orelse error.UnknownConstant;
+                    }
+                }
+                return error.UnknownConstant;
+            }
             return self.consts.get(name) orelse error.UnknownConstant;
         }
         return error.ExpectedIntExpr;
@@ -1364,7 +1395,7 @@ const SxProbeParser = struct {
         return error.FnMissing;
     }
 
-    fn loadScopeHeader(self: *SxProbeParser) !void {
+    fn loadConsts(self: *SxProbeParser) !void {
         var i: usize = 0;
         while (i + 5 < self.tl.tags.len) : (i += 1) {
             if (self.tl.depths[i] == 1 and
@@ -1382,7 +1413,9 @@ const SxProbeParser = struct {
                 }
             }
         }
+    }
 
+    fn loadArmKey(self: *SxProbeParser) !void {
         self.pos = try self.findFnBody("armKey");
         while (self.curTag() != .r_brace and self.curTag() != .eof) {
             if (self.curTag() == .identifier and std.mem.eql(u8, self.curText(), "concat")) {
@@ -1394,28 +1427,62 @@ const SxProbeParser = struct {
             self.pos += 1;
         }
         if (self.arm_prefix == null) return error.ArmKeyHelperMissing;
+    }
 
+    fn loadApxEntry(self: *SxProbeParser) !void {
         self.pos = try self.findFnBody("apxEntry");
         while (self.curTag() != .r_brace and self.curTag() != .eof) {
-            if (self.curTag() == .dot and self.tagAt(self.pos + 1) == .identifier and
-                std.mem.eql(u8, self.textAt(self.pos + 1), "cpuid"))
+            if (self.curTag() == .identifier and std.mem.eql(u8, self.curText(), "probe") and
+                self.tagAt(self.pos + 1) == .equal)
             {
-                const probe = try self.parseProbeExpr();
-                self.apx_probe = probe.cpuid;
-                break;
+                self.pos += 2;
+                self.apx_probe = try self.parseCpuidStruct();
+                return;
             }
             self.pos += 1;
         }
-        if (self.apx_probe == null) return error.ApxEntryHelperMissing;
+        return error.ApxEntryHelperMissing;
     }
 
-    fn parseTable(self: *SxProbeParser, fn_name: []const u8) ![]const SxProbeEntry {
+    fn expectDelegatedTable(self: *SxProbeParser, fn_name: []const u8, source_fn: []const u8, probe_tag: []const u8) !void {
+        self.pos = try self.findFnBody(fn_name);
+        var depth: usize = 1;
+        var saw_source = false;
+        var saw_probe = false;
+        while (depth > 0 and self.curTag() != .eof) {
+            if (self.curTag() == .l_brace) {
+                depth += 1;
+            } else if (self.curTag() == .r_brace) {
+                depth -= 1;
+            } else if (self.curTag() == .identifier and std.mem.eql(u8, self.curText(), "cpu_probe_tables") and
+                self.tagAt(self.pos + 1) == .dot and
+                self.tagAt(self.pos + 2) == .identifier and std.mem.eql(u8, self.textAt(self.pos + 2), source_fn) and
+                self.tagAt(self.pos + 3) == .l_paren and self.tagAt(self.pos + 4) == .r_paren)
+            {
+                saw_source = true;
+            } else if (self.curTag() == .dot and
+                self.tagAt(self.pos + 1) == .identifier and std.mem.eql(u8, self.textAt(self.pos + 1), probe_tag) and
+                self.tagAt(self.pos + 2) == .l_paren)
+            {
+                saw_probe = true;
+            }
+            self.pos += 1;
+        }
+        if (!saw_source or !saw_probe) return error.DelegatedTableMissing;
+    }
+
+    fn parseTable(self: *SxProbeParser, fn_name: []const u8, kind: TableKind) ![]const SxProbeEntry {
+        const elem_type: []const u8 = switch (kind) {
+            .x86_entries => "X86Entry",
+            .auxval_entries => "AuxvalEntry",
+            .llvm_entries => "Entry",
+        };
         self.pos = try self.findFnBody(fn_name);
         try self.expectIdent("t");
         try self.expectTag(.colon);
         try self.expectIdent("List");
         try self.expectTag(.l_paren);
-        try self.expectIdent("Entry");
+        try self.expectIdent(elem_type);
         try self.expectTag(.r_paren);
         try self.expectTag(.equal);
         try self.expectTag(.dot);
@@ -1429,7 +1496,7 @@ const SxProbeParser = struct {
             try self.expectTag(.dot);
             try self.expectIdent("append");
             try self.expectTag(.l_paren);
-            if (self.curTag() == .identifier and std.mem.eql(u8, self.curText(), "apxEntry")) {
+            if (kind == .x86_entries and self.curTag() == .identifier and std.mem.eql(u8, self.curText(), "apxEntry")) {
                 self.pos += 1;
                 try self.expectTag(.l_paren);
                 const name = try self.parseString();
@@ -1451,7 +1518,11 @@ const SxProbeParser = struct {
                     if (std.mem.eql(u8, field, "llvmName")) {
                         llvm_name = try self.parseString();
                     } else if (std.mem.eql(u8, field, "probe")) {
-                        probe = try self.parseProbeExpr();
+                        probe = switch (kind) {
+                            .x86_entries => .{ .cpuid = try self.parseCpuidStruct() },
+                            .auxval_entries => .{ .auxval = try self.parseAuxvalStruct() },
+                            .llvm_entries => try self.parseProbeExpr(),
+                        };
                     } else {
                         return error.UnknownEntryField;
                     }
@@ -1588,7 +1659,7 @@ test "compiler/cpu_features.sx implication table matches LLVM feature implicatio
     try std.testing.expectEqualSlices(SxImplication, want.items, got);
 }
 
-test "compiler/backend/llvm/cpu_probe.sx probe tables and implication masks match src/backend/llvm/cpu_probe.zig" {
+test "compiler/cpu_probe_tables.sx and compiler/backend/llvm/cpu_probe.sx probe tables and implication masks match src/backend/llvm/cpu_probe.zig" {
     const cpu_features = @import("cpu_features.zig");
     const cpu_probe = @import("backend/llvm/cpu_probe.zig");
     const corpus_paths = @import("corpus_paths");
@@ -1599,14 +1670,21 @@ test "compiler/backend/llvm/cpu_probe.sx probe tables and implication masks matc
     defer arena.deinit();
     const a = arena.allocator();
 
+    const tables_path = try std.fs.path.join(a, &.{ corpus_paths.build_root, "compiler/cpu_probe_tables.sx" });
+    const tables_src = try std.Io.Dir.readFileAlloc(.cwd(), io, tables_path, a, .limited(1 << 20));
+    var tables_parser = try SxProbeParser.initTables(a, tables_src);
+
     const probe_path = try std.fs.path.join(a, &.{ corpus_paths.build_root, "compiler/backend/llvm/cpu_probe.sx" });
     const probe_src = try std.Io.Dir.readFileAlloc(.cwd(), io, probe_path, a, .limited(1 << 20));
-    var parser = try SxProbeParser.init(a, probe_src);
+    var llvm_parser = try SxProbeParser.initLlvm(a, probe_src, &tables_parser.consts);
 
-    const sx_x86 = try parser.parseTable("buildX86Table");
-    const sx_a64_linux = try parser.parseTable("buildAarch64LinuxTable");
-    const sx_a64_darwin = try parser.parseTable("buildAarch64DarwinTable");
-    const sx_a64_windows = try parser.parseTable("buildAarch64WindowsTable");
+    try llvm_parser.expectDelegatedTable("buildX86Table", "buildX86Entries", "cpuid");
+    try llvm_parser.expectDelegatedTable("buildAarch64LinuxTable", "buildAarch64LinuxEntries", "auxval");
+
+    const sx_x86 = try tables_parser.parseTable("buildX86Entries", .x86_entries);
+    const sx_a64_linux = try tables_parser.parseTable("buildAarch64LinuxEntries", .auxval_entries);
+    const sx_a64_darwin = try llvm_parser.parseTable("buildAarch64DarwinTable", .llvm_entries);
+    const sx_a64_windows = try llvm_parser.parseTable("buildAarch64WindowsTable", .llvm_entries);
 
     try expectProbeTableEqual(&cpu_probe.x86_table, sx_x86);
     try expectProbeTableEqual(&cpu_probe.aarch64_linux_table, sx_a64_linux);
