@@ -88,18 +88,8 @@ driver_cli :: scope {
     private LOWER_STACK_BYTES : u64 : 256 * 1024 * 1024;
     private RLIMIT_STACK : i64 : 3;
     private RLIM64_INFINITY : u64 : 0xFFFFFFFFFFFFFFFF;
-    // Offset of d_name in Darwin 64-bit-inode struct dirent.
-    private DARWIN_DIRENT_NAME_OFF : i64 : 21;
 
     inline if @host.os != .linux {
-        inline if @host.os == .macos and @host.arch == .x86_64 {
-            private cOpendir :: (path: [*:0]u8) -> ?*void @extern(c.libc, "opendir$INODE64");
-            private cReaddir :: (dir: *void) -> ?[*]u8 @extern(c.libc, "readdir$INODE64");
-        } else {
-            private cOpendir :: (path: [*:0]u8) -> ?*void @extern(c.libc, "opendir");
-            private cReaddir :: (dir: *void) -> ?[*]u8 @extern(c.libc, "readdir");
-        }
-        private cClosedir :: (dir: *void) -> i32 @extern(c.libc, "closedir");
         private cIsatty :: (fd: c.Fd) -> i32 @extern(c.libc, "isatty");
         private cPthreadAttrInit :: (attr: *void) -> i32 @extern(c.libc, "pthread_attr_init");
         private cPthreadAttrSetStackSize :: (attr: *void, size: usize) -> i32 @extern(c.libc, "pthread_attr_setstacksize");
@@ -299,30 +289,6 @@ driver_cli :: scope {
         process.exit(1);
     }
 
-    private strLess :: (a: string, b: string) -> bool {
-        n := if a.len < b.len then a.len else b.len;
-        i : i64 = 0;
-        while i < n {
-            if a[i] != b[i] { return a[i] < b[i]; }
-            i += 1;
-        }
-        return a.len < b.len;
-    }
-
-    private sortStrings :: (items: []string) {
-        i : i64 = 1;
-        while i < items.len {
-            key := items[i];
-            j := i;
-            while j > 0 and strLess(key, items[j - 1]) {
-                items[j] = items[j - 1];
-                j -= 1;
-            }
-            items[j] = key;
-            i += 1;
-        }
-    }
-
     private containsSubstring :: (haystack: string, needle: string) -> bool {
         if needle.len == 0 { return true; }
         if needle.len > haystack.len { return false; }
@@ -333,63 +299,6 @@ driver_cli :: scope {
             i += 1;
         }
         return false;
-    }
-
-    private listDirEntries :: (dirPath: string) -> ?List(string) {
-        z := mem.cloneZ(context.allocator, dirPath);
-        defer mem.free(context.allocator, z);
-        inline if @host.os == .linux {
-            openNum : i64 = 56;
-            dentsNum : i64 = 61;
-            oDir : i64 = 0x4000;
-            inline if @host.arch == .x86_64 {
-                openNum = 257;
-                dentsNum = 217;
-                oDir = 0x10000;
-            }
-            fd := cimport.linuxSyscall(openNum, cimport.AT_FDCWD, @reinterpret(usize, z.ptr) as i64, oDir, 0, 0, 0);
-            if fd < 0 { return null; }
-            defer cimport.closeRawFd(fd as i32);
-
-            out := List(string).withCapacity(16);
-            buf := mem.alloc(context.allocator, u8, 8192);
-            defer mem.free(context.allocator, buf);
-            while true {
-                nread := cimport.linuxSyscall(dentsNum, fd, @reinterpret(usize, buf.ptr) as i64, 8192, 0, 0, 0);
-                if nread <= 0 { break; }
-                pos : i64 = 0;
-                while pos + 19 < nread {
-                    recLen := (buf[pos + 16] as i64) | ((buf[pos + 17] as i64) << 8);
-                    if recLen <= 0 or pos + recLen > nread { break; }
-                    nameStart := pos + 19;
-                    nameEnd := nameStart;
-                    while nameEnd < pos + recLen and buf[nameEnd] != 0 { nameEnd += 1; }
-                    nm := buf[nameStart..nameEnd];
-                    if nm.len > 0 and !slice.equal(nm, ".") and !slice.equal(nm, "..") {
-                        out.append(mem.clone(context.allocator, nm));
-                    }
-                    pos += recLen;
-                }
-            }
-            sortStrings(out.items);
-            return out;
-        } else {
-            dp := cOpendir(z) ?? return null;
-            defer { _ = cClosedir(dp); }
-            out := List(string).withCapacity(16);
-            while true {
-                ent := cReaddir(dp) ?? break;
-                namePtr := *ent[DARWIN_DIRENT_NAME_OFF];
-                nlen : i64 = 0;
-                while namePtr[nlen] != 0 { nlen += 1; }
-                nm := string{ ptr = namePtr, len = nlen };
-                if nm.len > 0 and !slice.equal(nm, ".") and !slice.equal(nm, "..") {
-                    out.append(mem.clone(context.allocator, nm));
-                }
-            }
-            sortStrings(out.items);
-            return out;
-        }
     }
 
     private runSubprocessStatus :: (exe: string, argv: []string) -> cimport.ChildStatus {
@@ -725,34 +634,6 @@ driver_cli :: scope {
         }
     }
 
-    private discoverAppleSdk :: (sdkName: string, tmpSeq: *i64) -> ?string {
-        xcrunPath := cimport.findInPath("xcrun") ?? return null;
-        defer mem.free(context.allocator, xcrunPath);
-        argv : [4]string = .[ xcrunPath, "--sdk", sdkName, "--show-sdk-path" ];
-        cap := cimport.runSubprocessCapture(xcrunPath, argv[0..4], tmpSeq);
-        if cap.stderr.len > 0 { mem.free(context.allocator, cap.stderr); }
-        ok := false;
-        match cap.status {
-            case .exited: |code| { ok = code == 0; }
-            else: {}
-        }
-        if !ok {
-            if cap.stdout.len > 0 { mem.free(context.allocator, cap.stdout); }
-            return null;
-        }
-        end := cap.stdout.len;
-        while end > 0 and (cap.stdout[end - 1] == '\n' or cap.stdout[end - 1] == '\r' or cap.stdout[end - 1] == ' ' or cap.stdout[end - 1] == '\t') {
-            end -= 1;
-        }
-        if end == 0 {
-            if cap.stdout.len > 0 { mem.free(context.allocator, cap.stdout); }
-            return null;
-        }
-        res := mem.clone(context.allocator, cap.stdout[0..end]);
-        mem.free(context.allocator, cap.stdout);
-        return res;
-    }
-
     private compileLlToObj :: (
         decoded: *sir.Module,
         tgt: *llvm_target.TargetInfo,
@@ -858,9 +739,8 @@ driver_cli :: scope {
         cargs.append(clangPath);
 
         if tgt.os == .ios {
-            sdkName := if tgt.isSimulator then "iphonesimulator" else "iphoneos";
-            sdkPath := discoverAppleSdk(sdkName, tmpSeq) ?? return "comptime link: xcrun --show-sdk-path failed for iOS SDK";
-            ownedArgs.append(sdkPath);
+            sdkKind : cimport.AppleSdkKind = if tgt.isSimulator then .iphonesimulator else .iphoneos;
+            sdkPath := cimport.resolveAppleSdk(sdkKind, tmpSeq) ?? return "comptime link: xcrun --show-sdk-path failed for iOS SDK";
             cargs.append("-target");
             cargs.append(tgt.triple);
             cargs.append("-isysroot");
@@ -1809,7 +1689,7 @@ driver_cli :: scope {
     }
 
     private collectTestFilesFromDir :: (dirPath: string, shallow: bool, out: *List(string)) {
-        entries := listDirEntries(dirPath) ?? return;
+        entries := cimport.listDirNames(dirPath) ?? return;
         defer {
             ei : i64 = 0;
             while ei < entries.len {
@@ -2259,7 +2139,7 @@ driver_cli :: scope {
     }
 
     private removeDirTree :: (dirPath: string) {
-        if entries := listDirEntries(dirPath) {
+        if entries := cimport.listDirNames(dirPath) {
             ei : i64 = 0;
             while ei < entries.len {
                 child := imports.joinPath(dirPath, entries.items[ei]);
@@ -2309,7 +2189,7 @@ driver_cli :: scope {
         while i < pkgs.len {
             key := pkgs.items[i];
             j := i;
-            while j > 0 and strLess(key.dir, pkgs.items[j - 1].dir) {
+            while j > 0 and cimport.strLess(key.dir, pkgs.items[j - 1].dir) {
                 pkgs.items[j] = pkgs.items[j - 1];
                 j -= 1;
             }
@@ -3164,7 +3044,7 @@ driver_cli :: scope {
             }
             ci += 1;
         }
-        sortStrings(discoveredFiles.items);
+        cimport.sortStrings(discoveredFiles.items);
         timer.record("discover");
 
         if discoveredFiles.len == 0 {

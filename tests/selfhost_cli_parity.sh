@@ -665,6 +665,121 @@ if [ "$verify_out" != "12" ]; then
     echo "FAIL [cimport -verify source]: got '$verify_out'" >&2
     exit 1
 fi
+cat > "$WORK/cimport_checks/stdio_api.h" << 'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+int stdio_sum(int a, int b);
+const char * _Nullable stdio_tag(void);
+EOF
+cat > "$WORK/cimport_checks/stdio_api.c" << 'EOF'
+#include "stdio_api.h"
+int stdio_sum(int a, int b) {
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), "%d", a + b);
+    return n > 0 ? atoi(buf) : -1;
+}
+const char * _Nullable stdio_tag(void) { return "ok"; }
+EOF
+cat > "$WORK/cimport_checks/stdio_use.sx" << 'EOF'
+@import "modules/std.sx";
+@import c {
+    @include "stdio_api.h";
+    @source "stdio_api.c";
+};
+main :: () -> i32 {
+    print("{}:{}\n", stdio_sum(19, 23), stdio_tag()[0..]);
+    return 0;
+}
+EOF
+cat > "$WORK/cimport_checks/stbi_probe.sx" << 'EOF'
+@import "vendors/stb_image/stb_image.sx";
+main :: () -> i32 {
+    _ = stb_image.stbi_load_from_memory;
+    _ = stb_image.stbi_image_free;
+    return 0;
+}
+EOF
+CLANG="$CLANG_BIN" "$WORK/sx-boot" emit-ll "$WORK/cimport_checks/stdio_use.sx" -o "$WORK/cimport_checks/stdio_use.ll"
+CLANG="$CLANG_BIN" "$WORK/sx-boot" build --no-cache "$WORK/cimport_checks/stdio_use.sx" -o "$WORK/cimport_checks/stdio_use_bin"
+stdio_out="$("$WORK/cimport_checks/stdio_use_bin")"
+if [ "$stdio_out" != "42:ok" ]; then
+    echo "FAIL [cimport stdio build+run]: got '$stdio_out'" >&2
+    exit 1
+fi
+CLANG="$CLANG_BIN" "$WORK/sx-boot" emit-ll "$WORK/cimport_checks/stbi_probe.sx" -o "$WORK/cimport_checks/stbi_probe.ll"
+if [ "$HOST_OS" = "Darwin" ]; then
+    cat > "$WORK/cimport_checks/clang_nocfg.sh" << EOF
+#!/usr/bin/env bash
+exec "$CLANG_BIN" --no-default-config "\$@"
+EOF
+    chmod +x "$WORK/cimport_checks/clang_nocfg.sh"
+    mkdir -p "$WORK/cimport_checks/xcrun_bin"
+    cat > "$WORK/cimport_checks/xcrun_bin/xcrun" << EOF
+#!/usr/bin/env bash
+echo "\$*" >> "$WORK/cimport_checks/xcrun_calls.log"
+exec /usr/bin/xcrun "\$@"
+EOF
+    chmod +x "$WORK/cimport_checks/xcrun_bin/xcrun"
+    macos_sdk="$(/usr/bin/xcrun --sdk macosx --show-sdk-path)"
+    env -u SDKROOT PATH="$WORK/cimport_checks/xcrun_bin:$PATH" CLANG="$WORK/cimport_checks/clang_nocfg.sh" \
+        "$WORK/sx-boot" build --no-cache --lflags "-isysroot $macos_sdk" \
+        "$WORK/cimport_checks/stdio_use.sx" -o "$WORK/cimport_checks/stdio_nocfg_bin"
+    stdio_nocfg_out="$("$WORK/cimport_checks/stdio_nocfg_bin")"
+    if [ "$stdio_nocfg_out" != "42:ok" ]; then
+        echo "FAIL [cimport stdio no-cfg build+run]: got '$stdio_nocfg_out'" >&2
+        exit 1
+    fi
+    xcrun_cnt="$(wc -l < "$WORK/cimport_checks/xcrun_calls.log" | tr -d ' ')"
+    if [ "$xcrun_cnt" -ne 1 ]; then
+        echo "FAIL [cimport xcrun cache]: expected 1 xcrun call across header parse + C compile, got $xcrun_cnt" >&2
+        exit 1
+    fi
+    env -u SDKROOT CLANG="$WORK/cimport_checks/clang_nocfg.sh" \
+        "$WORK/sx-boot" emit-ll "$WORK/cimport_checks/stbi_probe.sx" -o "$WORK/cimport_checks/stbi_nocfg.ll"
+    if SDKROOT="$WORK/cimport_checks/no_such_sdk" CLANG="$WORK/cimport_checks/clang_nocfg.sh" \
+        "$WORK/sx-boot" emit-ll "$WORK/cimport_checks/stdio_use.sx" -o "$WORK/cimport_checks/stdio_badsdk.ll" >/dev/null 2>&1; then
+        echo "FAIL [cimport SDKROOT]: invalid SDKROOT unexpectedly succeeded" >&2
+        exit 1
+    fi
+    if xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1; then
+        SDKROOT="$WORK/cimport_checks/no_such_sdk" CLANG="$WORK/cimport_checks/clang_nocfg.sh" \
+            "$WORK/sx-boot" emit-ll --target ios-sim "$WORK/cimport_checks/stbi_probe.sx" -o "$WORK/cimport_checks/stbi_iossim.ll"
+        : > "$WORK/cimport_checks/xcrun_calls.log"
+        env -u SDKROOT PATH="$WORK/cimport_checks/xcrun_bin:$PATH" CLANG="$WORK/cimport_checks/clang_nocfg.sh" \
+            "$WORK/sx-boot" build --no-cache --target ios-sim \
+            "$WORK/cimport_checks/stdio_use.sx" -o "$WORK/cimport_checks/stdio_iossim_bin"
+        ios_xcrun_cnt="$(wc -l < "$WORK/cimport_checks/xcrun_calls.log" | tr -d ' ')"
+        if [ "$ios_xcrun_cnt" -ne 1 ]; then
+            echo "FAIL [cimport ios-sim xcrun cache]: expected 1 xcrun call across header parse + C compile + link, got $ios_xcrun_cnt" >&2
+            exit 1
+        fi
+    fi
+    if [ -n "${ANDROID_NDK_HOME:-}" ] || [ -n "${ANDROID_NDK_ROOT:-}" ] || [ -d "$HOME/Library/Android/sdk/ndk" ]; then
+        CLANG="$WORK/cimport_checks/clang_nocfg.sh" \
+            "$WORK/sx-boot" emit-ll --target android examples/platform/android-secure-store-compiles-into-an-activity.sx -o "$WORK/cimport_checks/stbi_android.ll"
+    fi
+    cat > "$WORK/cimport_checks/linux_macro.h" << 'EOF'
+#ifdef __linux__
+int linux_only_fn(void);
+#endif
+EOF
+    cat > "$WORK/cimport_checks/linux_macro.sx" << 'EOF'
+@import c {
+    @include "linux_macro.h";
+};
+main :: () -> i32 {
+    return linux_only_fn();
+}
+EOF
+    CLANG="$WORK/cimport_checks/clang_nocfg.sh" \
+        "$WORK/sx-boot" emit-ll --target linux "$WORK/cimport_checks/linux_macro.sx" -o "$WORK/cimport_checks/linux_macro.ll"
+    if ! grep -q "declare i32 @linux_only_fn()" "$WORK/cimport_checks/linux_macro.ll"; then
+        echo "FAIL [cimport linux target macro]: missing @linux_only_fn declaration" >&2
+        exit 1
+    fi
+    env -u SDKROOT CLANG="$WORK/cimport_checks/clang_nocfg.sh" \
+        "$WORK/sx-boot" emit-ll --target linux "$WORK/cimport_checks/stbi_probe.sx" -o "$WORK/cimport_checks/stbi_linux.ll"
+fi
 echo "selfhost_cli_parity: @import c checks OK"
 
 # 7c. Verify auto-linked runtime C shims (sx_trace, sx_fiber, sx_jni_env_tl) and reachability gating.
