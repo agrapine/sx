@@ -17,6 +17,7 @@
 @import "compiler/sema/call.sx";
 @import "compiler/sema/cpu.sx";
 @import "compiler/sema/init_plan.sx";
+@import "compiler/sema/build_block.sx";
 
 sema_closure :: scope {
     ensureFnClosureWrapper :: (ctx: *sema_ctx.SemaCtx, fnFid: u32, closureTy: u32) -> u32 {
@@ -405,10 +406,10 @@ sema_closure :: scope {
         et := expectedTy ?? return null;
         ek := tt.kindOf(et);
         if ek == .function { return et; }
-        if ek == .closure and tt.initTargetOf(et) == null { return et; }
+        if ek == .closure and tt.initTargetOf(et) == null and tt.buildIfaceOf(et) == null { return et; }
         if ek == .optional {
             inner := tt.types.items[et as i64].elemTy;
-            if tt.kindOf(inner) == .closure and tt.initTargetOf(inner) == null { return inner; }
+            if tt.kindOf(inner) == .closure and tt.initTargetOf(inner) == null and tt.buildIfaceOf(inner) == null { return inner; }
         }
         return null;
     }
@@ -536,6 +537,7 @@ sema_closure :: scope {
         bodyExp := if tt.kindOf(rty) == .failable then tt.types.items[rty as i64].elemTy else rty;
         if bv := sema_expr.lowerExpr(ctx, bodyNid, bodyExp) {
             if !ctx.hasErr() and !ctx.builder.isDead() and !bv.diverged {
+                if sema_build_block.rejectReturn(ctx, modId, bodyNid, bv.ty) { return; }
                 retRefOpt : ?u32 = null;
                 if tt.kindOf(rty) == .failable and tt.kindOf(bv.ty) == .failable {
                     retRefOpt = sema_control.forwardFailableReturn(ctx, bv, rty, modId, bodyNid);
@@ -636,6 +638,7 @@ sema_closure :: scope {
         while ei < la.env.len {
             ef := tree.envFields.items[(la.env.start + ei) as i64];
             et := sema_call.inferTypeOfExpr(ctx, modId, scopeId, ef.value, subst) ?? return null;
+            if sema_build_block.rejectCapture(ctx, modId, ef.value, ef.name, et) { return null; }
             envFields.append(sir.FieldRec{ name = ctx.irMod.types.internString(ef.name), ty = et, offset = 0 });
             ei += 1;
         }
@@ -807,7 +810,7 @@ sema_closure :: scope {
     }
 
     closureSigMatches :: (tt: *ir_types.TypeTable, gotParams: []u32, gotRet: u32, wantClosureTy: u32) -> bool {
-        if tt.kindOf(wantClosureTy) != .closure or tt.initTargetOf(wantClosureTy) != null { return false; }
+        if tt.kindOf(wantClosureTy) != .closure or tt.initTargetOf(wantClosureTy) != null or tt.buildIfaceOf(wantClosureTy) != null { return false; }
         wTr := tt.types.items[wantClosureTy as i64];
         if gotParams.len != wTr.params.len { return false; }
         i : i64 = 0;
@@ -901,6 +904,11 @@ sema_closure :: scope {
                     ctx.fnState.provenPresent.deinit();
                     ctx.fnState.provenPresent = savedEnvPres;
                     return ev;
+                }
+                if sema_build_block.rejectCapture(ctx, modId, ef.value, ef.name, ev.ty) {
+                    ctx.fnState.provenPresent.deinit();
+                    ctx.fnState.provenPresent = savedEnvPres;
+                    return null;
                 }
                 envFields.append(sir.FieldRec{ name = ctx.irMod.types.internString(ef.name), ty = ev.ty, offset = 0 });
                 envRefs.append(ev.ref);
@@ -1194,7 +1202,7 @@ sema_closure :: scope {
         return sema_ctx.ExprVal{ ref = envVal, ty = envTy };
     }
 
-    private RecipeCapture :: struct {
+    RecipeCapture :: struct {
         name: string = "";
         ty: u32 = ir_types.TYPE_VOID;
         ptrRef: ?u32 = null;
@@ -1251,6 +1259,9 @@ sema_closure :: scope {
                 if lv := ctx.lookupLocal(nm) {
                     if lv.ptrRef != null or lv.valRef != null {
                         if lty := lv.ty {
+                            if sema_build_block.rejectCapture(ctx, modId, nid, nm, lty) {
+                                return;
+                            }
                             if sema_types.isVaListType(*ctx.irMod.types, lty) {
                                 ctx.setErrAt(modId, nid, "cannot capture a '@VaList' cursor");
                                 return;
@@ -1317,7 +1328,9 @@ sema_closure :: scope {
                 collectRecipeCaptures(ctx, tree, modId, ie.then_branch, boundNames, caps, packNames);
                 while boundNames.len > saved { _ = boundNames.pop(); }
                 if eb := ie.else_branch {
+                    savedElse := boundNames.len;
                     collectRecipeCaptures(ctx, tree, modId, eb, boundNames, caps, packNames);
+                    while boundNames.len > savedElse { _ = boundNames.pop(); }
                 }
             }
             case .while_expr: |idx| {
@@ -1526,6 +1539,19 @@ sema_closure :: scope {
             }
             else: {}
         }
+    }
+
+    collectBlockCaptures :: (
+        ctx: *sema_ctx.SemaCtx,
+        tree: *ast.Ast,
+        modId: u32,
+        bodyNid: ast.NodeId,
+        caps: *List(RecipeCapture),
+        packNames: *List(string),
+    ) {
+        boundNames := List(string).withCapacity(4);
+        defer boundNames.deinit();
+        collectRecipeCaptures(ctx, tree, modId, bodyNid, *boundNames, caps, packNames);
     }
 
     // Lower a nonescaping `@Init(T)` recipe closure with stack-allocated capture environment.
@@ -1999,7 +2025,7 @@ sema_closure :: scope {
         }
 
         fk := tt.kindOf(fv.ty);
-        if fk == .closure and tt.initTargetOf(fv.ty) == null {
+        if fk == .closure and tt.initTargetOf(fv.ty) == null and tt.buildIfaceOf(fv.ty) == null {
             return fv;
         }
 
@@ -2277,7 +2303,7 @@ sema_closure :: scope {
             return sema_call.invokeAstFn(ctx, cn.modId, cn.scopeId, cn.callFnNodeId, *cn.subst, argsRange, callee, modId, nid);
         }
 
-        if ck == .closure and tt.initTargetOf(callee.ty) == null {
+        if ck == .closure and tt.initTargetOf(callee.ty) == null and tt.buildIfaceOf(callee.ty) == null {
             tr := tt.types.items[callee.ty as i64];
             retTy := tr.elemTy;
             callArgs := List(u32).withCapacity(argsRange.len as i64 + 1);
