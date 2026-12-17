@@ -12,6 +12,7 @@ const Function = inst_mod.Function;
 const Module = mod_mod.Module;
 
 const lower = @import("../lower.zig");
+const ffi_objc = @import("../ffi_objc.zig");
 const lower_ffi = @import("ffi.zig");
 const Lowering = lower.Lowering;
 
@@ -364,14 +365,10 @@ pub fn emitObjcDefinedClassPropertyImps(self: *Lowering, fcd: *const ast.Runtime
     }
     const fidx = field_idx orelse return;
     const field_ty = self.resolveType(field.field_type);
-
-    // Validate modifiers + resolve ARC kind. Side-effect: emits diagnostics
-    // for typos, weak-on-non-object, ambiguous *void, etc. The setter/getter
-    // emit bare load/store; the kind is not wired to ARC ops.
-    _ = self.objc().objcPropertyKind(field);
+    const kind = self.objc().objcPropertyKind(field) orelse return;
 
     // (1) Getter: __<Cls>_<field>_imp
-    self.emitObjcDefinedPropertyGetter(fcd, field, state_ty, fidx, field_ty);
+    self.emitObjcDefinedPropertyGetter(fcd, field, state_ty, fidx, field_ty, kind);
 
     // (2) Setter — skipped for `readonly`.
     var is_readonly = false;
@@ -382,7 +379,7 @@ pub fn emitObjcDefinedClassPropertyImps(self: *Lowering, fcd: *const ast.Runtime
         }
     }
     if (!is_readonly) {
-        self.emitObjcDefinedPropertySetter(fcd, field, state_ty, fidx, field_ty);
+        self.emitObjcDefinedPropertySetter(fcd, field, state_ty, fidx, field_ty, kind);
     }
 
     // (3) Register in the cache's methods slice. Both IMPs use the
@@ -391,7 +388,7 @@ pub fn emitObjcDefinedClassPropertyImps(self: *Lowering, fcd: *const ast.Runtime
     self.registerObjcDefinedPropertyMethodEntries(fcd, field, field_ty, is_readonly);
 }
 
-pub fn emitObjcDefinedPropertyGetter(self: *Lowering, fcd: *const ast.RuntimeClassDecl, field: ast.RuntimeFieldDecl, state_ty: TypeId, fidx: u32, field_ty: TypeId) void {
+pub fn emitObjcDefinedPropertyGetter(self: *Lowering, fcd: *const ast.RuntimeClassDecl, field: ast.RuntimeFieldDecl, state_ty: TypeId, fidx: u32, field_ty: TypeId, kind: ffi_objc.ObjcPropertyKind) void {
     const saved_cursor = self.builder.cursor;
     defer {
         self.builder.restoreCursor(saved_cursor);
@@ -434,7 +431,6 @@ pub fn emitObjcDefinedPropertyGetter(self: *Lowering, fcd: *const ast.RuntimeCla
     // Weak fields go through objc_loadWeakRetained + objc_autorelease for
     // race-safe reads. The bare-load path (strong/copy/assign) is the common
     // case and reads the slot directly.
-    const kind = self.objc().objcPropertyKind(field);
     if (kind == .weak) {
         self.ensureArcRuntimeDecls();
         const load_weak_fid = self.ensureCRuntimeDecl("objc_loadWeakRetained", &.{ptr_void}, ptr_void);
@@ -466,7 +462,7 @@ pub fn emitObjcDefinedPropertyGetter(self: *Lowering, fcd: *const ast.RuntimeCla
     self.builder.finalize();
 }
 
-pub fn emitObjcDefinedPropertySetter(self: *Lowering, fcd: *const ast.RuntimeClassDecl, field: ast.RuntimeFieldDecl, state_ty: TypeId, fidx: u32, field_ty: TypeId) void {
+pub fn emitObjcDefinedPropertySetter(self: *Lowering, fcd: *const ast.RuntimeClassDecl, field: ast.RuntimeFieldDecl, state_ty: TypeId, fidx: u32, field_ty: TypeId, kind: ffi_objc.ObjcPropertyKind) void {
     const saved_cursor = self.builder.cursor;
     defer {
         self.builder.restoreCursor(saved_cursor);
@@ -516,7 +512,6 @@ pub fn emitObjcDefinedPropertySetter(self: *Lowering, fcd: *const ast.RuntimeCla
     const field_addr = self.builder.emit(.{ .struct_gep = .{ .base = state_ptr, .field_index = fidx, .base_type = state_ty } }, self.module.types.ptrTo(field_ty));
 
     // The ARC ops emitted follow the property's modifier kind.
-    const kind = self.objc().objcPropertyKind(field);
     switch (kind) {
         .assign => {
             // Primitives or explicit assign: bare store, no ARC.
@@ -571,7 +566,7 @@ pub fn emitObjcDefinedPropertySetter(self: *Lowering, fcd: *const ast.RuntimeCla
                 .recv = val_ref,
                 .sel = sel_copy,
                 .args = copy_args,
-            } }, ptr_void);
+            } }, field_ty);
 
             const old_val = self.builder.load(field_addr, field_ty);
             self.builder.store(field_addr, copied);
@@ -1142,7 +1137,7 @@ pub fn emitObjcDefinedClassDeallocImp(self: *Lowering, fcd: *const ast.RuntimeCl
                 }
                 const fidx = pfidx orelse continue;
                 const field_ty = self.resolveType(f.field_type);
-                const kind = self.objc().objcPropertyKind(f);
+                const kind = self.objc().objcPropertyKind(f) orelse continue;
 
                 switch (kind) {
                     .assign => {}, // no ARC ops
