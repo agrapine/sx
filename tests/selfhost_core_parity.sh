@@ -627,6 +627,8 @@ check_reject "named_return_param_collision" "examples/types/0211-types-named-ret
 check_reject "raw_make_any_non_ptr" "examples/diagnostics/1246-diagnostics-raw-make-any-data-pointer.sx" "@rawMakeAny expects a pointer"
 check_reject "variant_no_payload" "examples/diagnostics/variant-refuses-a-payload-that-does-not-fit-its-variant.sx" "carries no payload"
 check_reject "pack_non_conform" "$NEG/pack_non_conform.sx" "does not conform to"
+check_reject "pack_param_non_conform" "examples/packs/0527-packs-pack-non-conform.sx" "pack argument of type 'Naked' does not conform to 'Show'"
+check_reject "pack_interface_only" "examples/packs/0530-packs-pack-interface-only.sx" "'v' is not part of 'Box' — a pack element exposes only the methods of that constraint or interface"
 check_reject "host_inline_match_bad_variant" "examples/diagnostics/host-inline-match-arm-names-no-variant.sx" "this arm names no variant of 'target.OperatingSystem'"
 check_reject "host_inline_if_bad_variant" "examples/diagnostics/host-inline-if-unknown-variant-does-not-fold.sx" "cannot evaluate this module-scope \`inline if\` condition; it must fold to a compile-time constant"
 check_reject "host_arm_other_name" "examples/diagnostics/host-arm-qualified-by-another-name.sx" "this arm names no variant of 'target.OperatingSystem'"
@@ -1452,6 +1454,7 @@ cases = extra_cases + [
     "examples/optionals/optional-to-optional-conversion-copies-payload.sx",
     "examples/optionals/an-optional-destination-types-the-operands-of-an-operator-as-its-payload.sx",
     "examples/packs/0528-packs-protocol-pack-methods.sx",
+    "examples/packs/0529-packs-protocol-pack-parameterized.sx",
     "examples/packs/a-slice-variadic-converts-each-argument-to-its-element.sx",
     "examples/errors/1029-errors-failable-default-chain-propagate.sx",
     "examples/errors/1026-errors-failable-main.sx",
