@@ -652,6 +652,31 @@ echo "selfhost_core_parity: root cwd path check OK"
 "$WORK/sx-boot" build-native --arch "$ARCH" examples/comptime/host-os-ignores-a-program-operating-system-enum.sx -o "$NEG/host_no_target.$ARCH" >/dev/null
 echo "selfhost_core_parity: host enum without target.sx check OK"
 
+check_no_signal() {
+    local label="$1" require_zero="$2"
+    shift 2
+    local out="" rc=0
+    set +e
+    out="$("$@" 2>&1)"
+    rc=$?
+    set -e
+    if [ "$rc" -ge 128 ]; then
+        echo "FAIL [$label]: exited by signal (rc=$rc) out=$out" >&2
+        exit 1
+    fi
+    if [ "$require_zero" = "1" ] && [ "$rc" -ne 0 ]; then
+        echo "FAIL [$label]: rc=$rc out=$out (expected 0)" >&2
+        exit 1
+    fi
+}
+check_no_signal "epoll_ir_bin" 1 "$WORK/sx-boot" ir-bin --arch x86_64 examples/event/1633-event-epoll-bindings-linux.sx -o "$NEG/epoll_scope_realloc.sir"
+check_no_signal "epoll_build_native" 0 "$WORK/sx-boot" build-native --arch x86_64 examples/event/1633-event-epoll-bindings-linux.sx -o "$NEG/epoll_scope_realloc.x86_64"
+if [ "$(uname -s)" = "Darwin" ] && [ -f /usr/lib/libgmalloc.dylib ]; then
+    check_no_signal "epoll_ir_bin_gmalloc" 1 env DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib "$WORK/sx-boot" ir-bin --arch x86_64 examples/event/1633-event-epoll-bindings-linux.sx -o "$NEG/epoll_scope_realloc_gm.sir"
+    check_no_signal "epoll_build_native_gmalloc" 0 env DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib "$WORK/sx-boot" build-native --arch x86_64 examples/event/1633-event-epoll-bindings-linux.sx -o "$NEG/epoll_scope_realloc_gm.x86_64"
+fi
+echo "selfhost_core_parity: epoll relative-path no-signal check OK"
+
 EXTRA_DIR="$WORK/extra"
 mkdir -p "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle"
 cat > "$EXTRA_DIR/alias_target_dedup.sx" << 'EOF'
