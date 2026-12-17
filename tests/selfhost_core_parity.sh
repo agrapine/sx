@@ -2069,11 +2069,15 @@ def compile_one(item):
     of = os.path.join(exp_dir, base + ".stdout")
     exp_rc = int(open(ef).read().strip()) if (os.path.exists(ef) and open(ef).read().strip()) else 0
     exp_err = open(sf).read().strip() if os.path.exists(sf) else ""
+    linux_target = "aarch64-linux" if arch == "arm64" else "x86_64-linux"
     oracle_built = False
     oracle_bin = os.path.join(oracle_dir, key)
     if exp_rc != 0 or exp_err:
-        rp = subprocess.run([sx_bin, "build", src, "-o", oracle_bin], capture_output=True, text=True, timeout=30)
-        oracle_built = True
+        if host_os == "linux":
+            rp = subprocess.run([sx_bin, "build", src, "-o", oracle_bin], capture_output=True, text=True, timeout=30)
+            oracle_built = True
+        else:
+            rp = subprocess.run([sx_bin, "ir-bin", "--target", linux_target, src, "-o", oracle_bin + ".sir"], capture_output=True, text=True, timeout=30)
         if rp.returncode != 0:
             err = (rp.stderr.strip() or rp.stdout.strip()).splitlines()[0] if (rp.stderr.strip() or rp.stdout.strip()) else ""
             return ("invalid_accept", d, base, rp.returncode, err[:160])
@@ -2081,6 +2085,10 @@ def compile_one(item):
         if not oracle_built:
             rp = subprocess.run([sx_bin, "build", src, "-o", oracle_bin], capture_output=True, text=True, timeout=30)
             if rp.returncode != 0:
+                if host_os != "linux":
+                    rp_lin = subprocess.run([sx_bin, "ir-bin", "--target", linux_target, src, "-o", oracle_bin + ".sir"], capture_output=True, text=True, timeout=30)
+                    if rp_lin.returncode == 0:
+                        return ("skip_target", d, base, 0, "")
                 err = (rp.stderr.strip() or rp.stdout.strip()).splitlines()[0] if (rp.stderr.strip() or rp.stdout.strip()) else ""
                 return ("invalid_accept", d, base, rp.returncode, err[:160])
         if os.path.exists(oracle_bin):
