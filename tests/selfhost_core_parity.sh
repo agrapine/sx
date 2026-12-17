@@ -1415,6 +1415,7 @@ cases = extra_cases + [
     "examples/types/2301-types-enum-tag.sx",
     "examples/types/2392-types-any-semantic-integer-read.sx",
     "examples/types/2393-types-any-typed-storage.sx",
+    "examples/types/2751-types-anonymous-annotation-defaults.sx",
     "examples/types/2864-types-untyped-shift-takes-context-type.sx",
     "examples/types/a-field-the-literal-supplies-needs-no-default.sx",
     "examples/types/a-part-index-of-a-narrower-integer-type-selects-that-part.sx",
