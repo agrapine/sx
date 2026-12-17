@@ -526,6 +526,9 @@ sema_ct :: scope {
         buildOptCell: ?i64 = null;
         callerModId: u32 = 0;
         callerNodeId: ?ast.NodeId = null;
+        isGlobalInit: bool = false;
+        cpuCallDepth: u32 = 0;
+        errSite: ?sema_ctx.SourceSite = null;
         isPanic: bool = false;
         depth: u32 = 0;
         steps: i64 = 0;
@@ -2157,9 +2160,24 @@ sema_ct :: scope {
                                 emptyEnv := List(Binding){};
                                 savedSub := self.currentSubst;
                                 savedPres := self.provenPresent;
+                                savedGlobalInit := self.isGlobalInit;
+                                savedCpuDepth := self.cpuCallDepth;
                                 self.currentSubst = .{};
                                 self.provenPresent = .{};
-                                vr := self.evalNode(fd.modId, fd.scopeId, valNode, *emptyEnv);
+                                self.cpuCallDepth = 0;
+                                vr := EvalResult{};
+                                match ftree.nodes.items[valNode as i64].data {
+                                    case .comptime_expr: |inner| {
+                                        self.isGlobalInit = true;
+                                        vr = self.evalNode(fd.modId, fd.scopeId, inner, *emptyEnv);
+                                    }
+                                    else: {
+                                        self.isGlobalInit = false;
+                                        vr = self.evalNode(fd.modId, fd.scopeId, valNode, *emptyEnv);
+                                    }
+                                }
+                                self.isGlobalInit = savedGlobalInit;
+                                self.cpuCallDepth = savedCpuDepth;
                                 self.provenPresent.deinit();
                                 self.provenPresent = savedPres;
                                 self.currentSubst.items.deinit();
@@ -2181,7 +2199,13 @@ sema_ct :: scope {
             }
         }
 
-        evalDeclEntry :: (self: *Evaluator, fd: symbols.DeclEntry, originScopeId: u32) -> EvalResult {
+        currentCpuRole :: (self: *Evaluator) -> sema_cpu.ComptimeEvalRole {
+            if self.cpuCallDepth > 0 { return .fn_body; }
+            if self.isGlobalInit { return .global_init; }
+            return .run_expr;
+        }
+
+        evalDeclEntry :: (self: *Evaluator, fd: symbols.DeclEntry, originScopeId: u32, refModId: u32, refNid: ast.NodeId) -> EvalResult {
             match fd.kind {
                 case .const_d: {
                     ftree := self.ctx.treeOf(fd.modId);
@@ -2196,9 +2220,24 @@ sema_ct :: scope {
                             emptyEnv := List(Binding){};
                             savedPres := self.provenPresent;
                             savedSub := self.currentSubst;
+                            savedGlobalInit := self.isGlobalInit;
+                            savedCpuDepth := self.cpuCallDepth;
                             self.provenPresent = .{};
                             self.currentSubst = .{};
-                            r := self.evalNode(fd.modId, fd.scopeId, cd.value, *emptyEnv);
+                            self.cpuCallDepth = 0;
+                            r := EvalResult{};
+                            match ftree.nodes.items[cd.value as i64].data {
+                                case .comptime_expr: |inner| {
+                                    self.isGlobalInit = true;
+                                    r = self.evalNode(fd.modId, fd.scopeId, inner, *emptyEnv);
+                                }
+                                else: {
+                                    self.isGlobalInit = false;
+                                    r = self.evalNode(fd.modId, fd.scopeId, cd.value, *emptyEnv);
+                                }
+                            }
+                            self.isGlobalInit = savedGlobalInit;
+                            self.cpuCallDepth = savedCpuDepth;
                             self.provenPresent.deinit();
                             self.provenPresent = savedPres;
                             self.currentSubst.items.deinit();
@@ -2300,10 +2339,12 @@ sema_ct :: scope {
                             fdecl := fnTree.fnDecls.items[fIdx as i64];
                             if fdecl.llvm_intrinsic != null {
                                 self.errMsg = concat("'", concat(fdecl.name, "' is an LLVM intrinsic and has no address: call it"));
+                                self.errSite = sema_ctx.SourceSite{ modId = refModId, nid = refNid };
                                 return EvalResult{ flow = .failed };
                             }
-                            if msg := sema_cpu.checkComptimeCpuEnable(self.ctx, fd.modId, fdecl) {
+                            if msg := sema_cpu.checkComptimeCpuFeatures(self.ctx, fd.modId, fdecl, fdecl.name, self.currentCpuRole()) {
                                 self.errMsg = msg;
+                                self.errSite = sema_ctx.SourceSite{ modId = refModId, nid = refNid };
                                 return EvalResult{ flow = .failed };
                             }
                         }
@@ -2952,12 +2993,12 @@ sema_ct :: scope {
             }
         }
 
-        evalCallFn :: (self: *Evaluator, fnModId: u32, fnScopeId: u32, fnNodeId: ast.NodeId, callModId: u32, callScopeId: u32, argsRange: ast.SliceRange, recvCell: ?i64, callerEnv: *List(Binding), initSubst: ?*sema_ctx.TypeSubst) -> EvalResult {
+        evalCallFn :: (self: *Evaluator, fnModId: u32, fnScopeId: u32, fnNodeId: ast.NodeId, callModId: u32, callScopeId: u32, callNid: ast.NodeId, argsRange: ast.SliceRange, recvCell: ?i64, callerEnv: *List(Binding), initSubst: ?*sema_ctx.TypeSubst) -> EvalResult {
             emptyPre : [0]i64 = .[];
-            return self.evalCallFnArgs(fnModId, fnScopeId, fnNodeId, callModId, callScopeId, argsRange, recvCell, emptyPre[0..0], callerEnv, initSubst);
+            return self.evalCallFnArgs(fnModId, fnScopeId, fnNodeId, callModId, callScopeId, callNid, argsRange, recvCell, emptyPre[0..0], callerEnv, initSubst);
         }
 
-        evalCallFnArgs :: (self: *Evaluator, fnModId: u32, fnScopeId: u32, fnNodeId: ast.NodeId, callModId: u32, callScopeId: u32, argsRange: ast.SliceRange, recvCell: ?i64, preArgs: []i64, callerEnv: *List(Binding), initSubst: ?*sema_ctx.TypeSubst) -> EvalResult {
+        evalCallFnArgs :: (self: *Evaluator, fnModId: u32, fnScopeId: u32, fnNodeId: ast.NodeId, callModId: u32, callScopeId: u32, callNid: ast.NodeId, argsRange: ast.SliceRange, recvCell: ?i64, preArgs: []i64, callerEnv: *List(Binding), initSubst: ?*sema_ctx.TypeSubst) -> EvalResult {
             if self.depth >= MAX_VM_DEPTH {
                 self.errMsg = "@run exceeded recursion depth limit";
                 return EvalResult{ flow = .failed };
@@ -2976,12 +3017,25 @@ sema_ct :: scope {
             }
             fd := fnTree.fnDecls.items[fdIdx as i64];
 
+            role := self.currentCpuRole();
             if fd.llvm_intrinsic != null {
+                if msg := sema_cpu.foreignIntrinsicError(self.ctx, fd) {
+                    self.errMsg = msg;
+                    self.errSite = sema_ctx.SourceSite{ modId = callModId, nid = callNid };
+                    return EvalResult{ flow = .failed };
+                }
+                if msg := sema_cpu.checkComptimeCpuFeatures(self.ctx, fnModId, fd, fd.name, role) {
+                    self.errMsg = msg;
+                    self.errSite = sema_ctx.SourceSite{ modId = callModId, nid = callNid };
+                    return EvalResult{ flow = .failed };
+                }
                 self.errMsg = "an LLVM intrinsic of the target CPU does not run at compile time";
+                self.errSite = sema_ctx.SourceSite{ modId = callModId, nid = callNid };
                 return EvalResult{ flow = .failed };
             }
-            if msg := sema_cpu.checkComptimeCpuEnable(self.ctx, fnModId, fd) {
+            if msg := sema_cpu.checkComptimeCpuFeatures(self.ctx, fnModId, fd, fd.name, role) {
                 self.errMsg = msg;
+                self.errSite = sema_ctx.SourceSite{ modId = callModId, nid = callNid };
                 return EvalResult{ flow = .failed };
             }
 
@@ -3314,7 +3368,9 @@ sema_ct :: scope {
             savedErrTy := self.currentErrTy;
             self.provenPresent = .{};
             self.currentErrTy = retErrTyOpt;
+            self.cpuCallDepth += 1;
             res := self.evalNode(fnModId, fnScopeId, fd.body, *fnEnv);
+            self.cpuCallDepth -= 1;
             self.provenPresent.deinit();
             self.provenPresent = savedPres;
             self.currentErrTy = savedErrTy;
@@ -3410,7 +3466,9 @@ sema_ct :: scope {
             savedErrTy := self.currentErrTy;
             self.provenPresent = .{};
             self.currentErrTy = retErrTyOpt;
+            self.cpuCallDepth += 1;
             res := self.evalNode(lamVal.structModId, lamVal.structScopeId, lam.body, *fnEnv);
+            self.cpuCallDepth -= 1;
             self.provenPresent.deinit();
             self.provenPresent = savedPres;
             self.currentErrTy = savedErrTy;
@@ -6669,7 +6727,7 @@ sema_ct :: scope {
                 }
                 if d := self.lookupScopeMember(objVal, fa.field, modId) {
                     if fd := sema_types.followDeclAlias(self.ctx, d) {
-                        return self.evalDeclEntry(fd, objVal.structScopeId);
+                        return self.evalDeclEntry(fd, objVal.structScopeId, modId, nid);
                     }
                 }
                 self.errMsg = concat("@run: unresolved scope member: ", fa.field);
@@ -6869,7 +6927,7 @@ sema_ct :: scope {
                                         if mfd.is_get and slice.equal(mfd.name, fa.field) {
                                             rc := derefCell ?? self.allocCell(objVal);
                                             emptyArgs := ast.SliceRange{};
-                                            return self.evalCallFn(objVal.structModId, objVal.structScopeId, mNode, modId, scopeId, emptyArgs, rc, env, *objVal.typeSubst);
+                                            return self.evalCallFn(objVal.structModId, objVal.structScopeId, mNode, modId, scopeId, nid, emptyArgs, rc, env, *objVal.typeSubst);
                                         }
                                     }
                                     else: {}
@@ -7612,7 +7670,14 @@ sema_ct :: scope {
                     return EvalResult{ val = siteVal };
                 }
                 case .comptime_expr: |inner| {
-                    return self.evalNode(modId, scopeId, inner, env);
+                    savedGlobalInit := self.isGlobalInit;
+                    savedCpuDepth := self.cpuCallDepth;
+                    self.isGlobalInit = false;
+                    self.cpuCallDepth = 0;
+                    r := self.evalNode(modId, scopeId, inner, env);
+                    self.isGlobalInit = savedGlobalInit;
+                    self.cpuCallDepth = savedCpuDepth;
+                    return r;
                 }
                 case .comptime_pack_ref: |pname| {
                     if cid := Evaluator.lookupVar(env, concat("$", pname)) {
@@ -7705,7 +7770,7 @@ sema_ct :: scope {
                     if d := sema_types.resolveDeclName(self.ctx, scopeId, pt.name, false) {
                         if fd := sema_types.followDeclAlias(self.ctx, d) {
                             if fd.kind == .fn_d {
-                                return self.evalCallFn(fd.modId, fd.scopeId, fd.nodeId, modId, scopeId, pt.args, null, env, null);
+                                return self.evalCallFn(fd.modId, fd.scopeId, fd.nodeId, modId, scopeId, nid, pt.args, null, env, null);
                             }
                         }
                     }
@@ -7931,7 +7996,7 @@ sema_ct :: scope {
                                     }
                                 }
                             }
-                            return self.evalDeclEntry(fd, scopeId);
+                            return self.evalDeclEntry(fd, scopeId, modId, nid);
                         }
                     }
                     if ftid := self.ctx.metaForwardByName.get(nm) {
@@ -8508,7 +8573,7 @@ sema_ct :: scope {
                                                                 self.errMsg = "@run: compound assignment on @set property requires a @get getter";
                                                                 return EvalResult{ flow = .failed };
                                                             };
-                                                            gr := self.evalCallFn(sMod, sScope, gn, modId, scopeId, ast.SliceRange{}, targetCell, env, *self.cells.items[targetCell].typeSubst);
+                                                            gr := self.evalCallFn(sMod, sScope, gn, modId, scopeId, nid, ast.SliceRange{}, targetCell, env, *self.cells.items[targetCell].typeSubst);
                                                             if gr.flow != .normal { return gr; }
                                                             bop : ast.BinOp = .add;
                                                             match asg.op {
@@ -8529,7 +8594,7 @@ sema_ct :: scope {
                                                             setVal = br.val;
                                                         }
                                                         preArgs : [1]i64 = .[self.allocCell(setVal)];
-                                                        return self.evalCallFnArgs(sMod, sScope, sn, modId, scopeId, ast.SliceRange{}, targetCell, preArgs[0..1], env, *self.cells.items[targetCell].typeSubst);
+                                                        return self.evalCallFnArgs(sMod, sScope, sn, modId, scopeId, nid, ast.SliceRange{}, targetCell, preArgs[0..1], env, *self.cells.items[targetCell].typeSubst);
                                                     }
                                                 }
                                                 else: {}
@@ -9569,7 +9634,7 @@ sema_ct :: scope {
                                         return self.evalCallLambda(cv, modId, scopeId, ca.args, env);
                                     }
                                     if fnN := cv.structNodeId {
-                                        return self.evalCallFn(cv.structModId, cv.structScopeId, fnN, modId, scopeId, ca.args, cv.envCell, env, null);
+                                        return self.evalCallFn(cv.structModId, cv.structScopeId, fnN, modId, scopeId, nid, ca.args, cv.envCell, env, null);
                                     }
                                 }
                                 if cv.kind == .type_v {
@@ -9579,7 +9644,7 @@ sema_ct :: scope {
                             if d := sema_types.resolveDeclName(self.ctx, scopeId, nm, false) {
                                 if fd := sema_types.followDeclAlias(self.ctx, d) {
                                     if fd.kind == .fn_d {
-                                        return self.evalCallFn(fd.modId, fd.scopeId, fd.nodeId, modId, scopeId, ca.args, null, env, null);
+                                        return self.evalCallFn(fd.modId, fd.scopeId, fd.nodeId, modId, scopeId, nid, ca.args, null, env, null);
                                     }
                                     if fd.kind == .struct_d {
                                         tv := EvalVal{
@@ -9592,14 +9657,14 @@ sema_ct :: scope {
                                         return self.instantiateGenericType(tv, modId, scopeId, ca.args, env);
                                     }
                                     if fd.kind == .var_d or fd.kind == .const_d {
-                                        dr := self.evalDeclEntry(fd, scopeId);
+                                        dr := self.evalDeclEntry(fd, scopeId, modId, ca.callee);
                                         if dr.flow != .normal { return dr; }
                                         if dr.val.kind == .fn_v {
                                             if dr.val.boolVal {
                                                 return self.evalCallLambda(dr.val, modId, scopeId, ca.args, env);
                                             }
                                             if fnN := dr.val.structNodeId {
-                                                return self.evalCallFn(dr.val.structModId, dr.val.structScopeId, fnN, modId, scopeId, ca.args, null, env, null);
+                                                return self.evalCallFn(dr.val.structModId, dr.val.structScopeId, fnN, modId, scopeId, nid, ca.args, null, env, null);
                                             }
                                         }
                                     }
@@ -9662,7 +9727,7 @@ sema_ct :: scope {
                                 if d := self.lookupScopeMember(objVal, fa.field, modId) {
                                     if fd := sema_types.followDeclAlias(self.ctx, d) {
                                         if fd.kind == .fn_d {
-                                            return self.evalCallFn(fd.modId, fd.scopeId, fd.nodeId, modId, scopeId, ca.args, null, env, null);
+                                            return self.evalCallFn(fd.modId, fd.scopeId, fd.nodeId, modId, scopeId, nid, ca.args, null, env, null);
                                         }
                                         if fd.kind == .struct_d {
                                             tv := EvalVal{
@@ -9693,7 +9758,7 @@ sema_ct :: scope {
                                                     case .fn_decl: |mfIdx| {
                                                         mfd := sTree.fnDecls.items[mfIdx as i64];
                                                         if slice.equal(mfd.name, fa.field) {
-                                                            return self.evalCallFn(objVal.structModId, objVal.structScopeId, mNode, modId, scopeId, ca.args, null, env, *objVal.typeSubst);
+                                                            return self.evalCallFn(objVal.structModId, objVal.structScopeId, mNode, modId, scopeId, nid, ca.args, null, env, *objVal.typeSubst);
                                                         }
                                                     }
                                                     else: {}
@@ -9770,7 +9835,7 @@ sema_ct :: scope {
                                 if targetName := targetNameOpt {
                                     if mfn := self.findImplMethodOnType(targetName, fa.field, ifaceName) {
                                         if mNode := mfn.structNodeId {
-                                            return self.evalCallFn(mfn.structModId, mfn.structScopeId, mNode, modId, scopeId, ca.args, derefVal.cellId, env, null);
+                                            return self.evalCallFn(mfn.structModId, mfn.structScopeId, mNode, modId, scopeId, nid, ca.args, derefVal.cellId, env, null);
                                         }
                                     }
                                 }
@@ -9793,7 +9858,7 @@ sema_ct :: scope {
                                                         mfd := sTree.fnDecls.items[mfIdx as i64];
                                                         if !mfd.is_get and !mfd.is_set and slice.equal(mfd.name, fa.field) {
                                                             passRecv := if self.cells.items[recvCell].kind == .ptr_v then recvCell else derefCell;
-                                                            return self.evalCallFn(sMod, sScope, mNode, modId, scopeId, ca.args, passRecv, env, *derefVal.typeSubst);
+                                                            return self.evalCallFn(sMod, sScope, mNode, modId, scopeId, nid, ca.args, passRecv, env, *derefVal.typeSubst);
                                                         }
                                                     }
                                                     else: {}
@@ -9803,7 +9868,7 @@ sema_ct :: scope {
                                             if mfn := self.findImplMethodOnType(sd.name, fa.field, null) {
                                                 if mNode := mfn.structNodeId {
                                                     passRecv := if self.cells.items[recvCell].kind == .ptr_v then recvCell else derefCell;
-                                                    return self.evalCallFn(mfn.structModId, mfn.structScopeId, mNode, modId, scopeId, ca.args, passRecv, env, *derefVal.typeSubst);
+                                                    return self.evalCallFn(mfn.structModId, mfn.structScopeId, mNode, modId, scopeId, nid, ca.args, passRecv, env, *derefVal.typeSubst);
                                                 }
                                             }
                                         }
@@ -9818,7 +9883,7 @@ sema_ct :: scope {
                                             fv := self.cells.items[fs.cellId];
                                             if fv.kind == .fn_v {
                                                 if fv.boolVal { return self.evalCallLambda(fv, modId, scopeId, ca.args, env); }
-                                                if fnN := fv.structNodeId { return self.evalCallFn(fv.structModId, fv.structScopeId, fnN, modId, scopeId, ca.args, null, env, null); }
+                                                if fnN := fv.structNodeId { return self.evalCallFn(fv.structModId, fv.structScopeId, fnN, modId, scopeId, nid, ca.args, null, env, null); }
                                             }
                                         }
                                     }
@@ -9829,7 +9894,7 @@ sema_ct :: scope {
                             if d := sema_types.resolveDeclName(self.ctx, scopeId, fa.field, false) {
                                 if fd := sema_types.followDeclAlias(self.ctx, d) {
                                     if fd.kind == .fn_d and fd.isUfcs {
-                                        return self.evalCallFn(fd.modId, fd.scopeId, fd.nodeId, modId, scopeId, ca.args, recvCell, env, null);
+                                        return self.evalCallFn(fd.modId, fd.scopeId, fd.nodeId, modId, scopeId, nid, ca.args, recvCell, env, null);
                                     }
                                     if fd.kind == .ufcs_alias_d {
                                         utree := self.ctx.treeOf(fd.modId);
@@ -9839,7 +9904,7 @@ sema_ct :: scope {
                                                 if td := sema_types.resolveDeclName(self.ctx, fd.scopeId, ua.target, false) {
                                                     if tfd := sema_types.followDeclAlias(self.ctx, td) {
                                                         if tfd.kind == .fn_d {
-                                                            return self.evalCallFn(tfd.modId, tfd.scopeId, tfd.nodeId, modId, scopeId, ca.args, recvCell, env, null);
+                                                            return self.evalCallFn(tfd.modId, tfd.scopeId, tfd.nodeId, modId, scopeId, nid, ca.args, recvCell, env, null);
                                                         }
                                                     }
                                                 }
@@ -9870,7 +9935,7 @@ sema_ct :: scope {
                                     return self.evalCallLambda(cr.val, modId, scopeId, ca.args, env);
                                 }
                                 if fnN := cr.val.structNodeId {
-                                    return self.evalCallFn(cr.val.structModId, cr.val.structScopeId, fnN, modId, scopeId, ca.args, null, env, null);
+                                    return self.evalCallFn(cr.val.structModId, cr.val.structScopeId, fnN, modId, scopeId, nid, ca.args, null, env, null);
                                 }
                             }
                             if cr.val.kind == .type_v {
@@ -10283,17 +10348,17 @@ sema_ct :: scope {
                 savedActive := ctx.fnState.active;
                 ctx.fnState.active = false;
                 cv := sema_ctx.ComptimeVal.none;
-                if cd.type_annotation == null {
-                    match ftree.nodes.items[cd.value as i64].data {
-                        case .comptime_expr: |inner| {
-                            cv = evalRunUntypedExpr(ctx, fd.modId, fd.scopeId, inner);
-                        }
-                        else: {
-                            cv = evalConst(ctx, fd.modId, fd.scopeId, cd.value, *emptySub);
+                match ftree.nodes.items[cd.value as i64].data {
+                    case .comptime_expr: |inner| {
+                        if cd.type_annotation == null {
+                            cv = evalRunGlobalInitUntyped(ctx, fd.modId, fd.scopeId, inner);
+                        } else {
+                            cv = evalRunGlobalInit(ctx, fd.modId, fd.scopeId, inner);
                         }
                     }
-                } else {
-                    cv = evalConst(ctx, fd.modId, fd.scopeId, cd.value, *emptySub);
+                    else: {
+                        cv = evalConst(ctx, fd.modId, fd.scopeId, cd.value, *emptySub);
+                    }
                 }
                 annTy : ?u32 = null;
                 if ta := cd.type_annotation {
@@ -10366,20 +10431,36 @@ sema_ct :: scope {
     }
 
     evalRunExpr :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId) -> sema_ctx.ComptimeVal {
-        return evalRunExprImpl(ctx, modId, scopeId, exprNode, false);
+        return evalRunExprImpl(ctx, modId, scopeId, exprNode, false, false);
     }
 
     evalRunUntypedExpr :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId) -> sema_ctx.ComptimeVal {
-        return evalRunExprImpl(ctx, modId, scopeId, exprNode, true);
+        return evalRunExprImpl(ctx, modId, scopeId, exprNode, true, false);
     }
 
-    private evalRunExprImpl :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId, rejectUntypedEnumLit: bool) -> sema_ctx.ComptimeVal {
+    evalRunGlobalInit :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId) -> sema_ctx.ComptimeVal {
+        savedActive := ctx.fnState.active;
+        ctx.fnState.active = false;
+        cv := evalRunExprImpl(ctx, modId, scopeId, exprNode, false, true);
+        ctx.fnState.active = savedActive;
+        return cv;
+    }
+
+    evalRunGlobalInitUntyped :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId) -> sema_ctx.ComptimeVal {
+        savedActive := ctx.fnState.active;
+        ctx.fnState.active = false;
+        cv := evalRunExprImpl(ctx, modId, scopeId, exprNode, true, true);
+        ctx.fnState.active = savedActive;
+        return cv;
+    }
+
+    private evalRunExprImpl :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId, rejectUntypedEnumLit: bool, isGlobalInit: bool) -> sema_ctx.ComptimeVal {
         ck := sema_ctx.SemaCtx.declKey(modId, exprNode);
         if idx := ctx.runCacheMap.get(ck) {
             return ctx.runCacheVals.items[idx as i64];
         }
         cacheKey : ?string = if !ctx.fnState.active then ck else null;
-        ev := Evaluator{ ctx = ctx };
+        ev := Evaluator{ ctx = ctx, isGlobalInit = isGlobalInit };
         defer ev.deinit();
         env := List(Binding){};
         defer env.deinit();
@@ -10435,6 +10516,8 @@ sema_ct :: scope {
         if res.flow != .normal and res.flow != .returned {
             if ev.isPanic {
                 ctx.setErr(ev.errMsg ?? "@run: comptime panic");
+            } else if es := ev.errSite {
+                ctx.setErrAt(es.modId, es.nid, ev.errMsg ?? "@run evaluation failed");
             } else {
                 ctx.setErrAt(modId, exprNode, ev.errMsg ?? "@run evaluation failed");
             }
@@ -10475,6 +10558,8 @@ sema_ct :: scope {
         if res.flow != .normal and res.flow != .returned {
             if ev.isPanic {
                 ctx.setErr(ev.errMsg ?? "@run: comptime panic");
+            } else if es := ev.errSite {
+                ctx.setErrAt(es.modId, es.nid, ev.errMsg ?? "@run evaluation failed");
             } else {
                 ctx.setErrAt(modId, exprNode, ev.errMsg ?? "@run evaluation failed");
             }
