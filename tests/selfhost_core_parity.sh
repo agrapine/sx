@@ -726,6 +726,7 @@ check_reject "pack_capture_field_read" "$NEG/pack_capture_field_read.sx" "'v' is
 check_reject "pack_elem_field_assign" "$NEG/pack_elem_field_assign.sx" "pack 'xs' has no runtime value — a pack is comptime-only and can't be used as a value here"
 check_reject "defer_reassigned_proof" "$NEG/defer_reassigned_proof.sx" "type mismatch: expected 'string', got '?string'"
 check_reject "nested_opt_variant_brace" "$NEG/nested_opt_variant_brace.sx" "this expression does not take a block"
+check_reject "buildblock_call_ends_proof" "examples/optionals/a-build-block-that-passes-a-binding-to-a-call-ends-its-proof.sx" ":23:5: error: cannot use an optional value as an operand without unwrapping it"
 
 root_cwd_rel="$(printf '%s' "$NEG/root_cwd_err.sx" | sed 's://*:/:g; s:^/::'):3:12:"
 set +e
@@ -949,6 +950,18 @@ main :: () -> i32 {
     big : i64 = 300;
     print("{} {} {}\n", neg == xx a, xx a == neg, lo < neg == xx a);
     print("{} {} {} {}\n", (xx f + xx g) as i32, (xx p + xx q) as i64, (-(xx p)) as i32, (xx big + 10) as u8);
+    0
+}
+EOF
+
+cat > "$EXTRA_DIR/buildblock_default_only_iface.sx" << 'EOF'
+@import "modules/std.sx";
+Named :: interface { tag :: (self: *Self) -> i64 { 7 } }
+Label :: struct { text: string = ""; }
+Tally :: struct { n: i32 = 0; expression :: (self: *Tally, value: $I) { self.n += 1; } }
+countN :: (content: $B/@BuildBlock(Named)) -> i32 { sink := Tally{}; content.run(*sink); sink.n }
+main :: () -> i32 {
+    print("{}\n", countN() { Label{ text = "a" }; 5; });
     0
 }
 EOF
@@ -1304,7 +1317,7 @@ python3 - "$SX_BIN" "$WORK/sx-boot" "$ARCH" "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle"
     "$EXTRA_DIR/private_bare_spread.sx" "$EXTRA_DIR/spread_cycle_and_pinning.sx" "$EXTRA_DIR/at_comptime_fs_open.sx" \
     "$EXTRA_DIR/deferred_inline_match/deferred_inline_match.sx" \
     "$EXTRA_DIR/iface_fn_call/iface_fn_call_domain.sx" "$EXTRA_DIR/ptr_alias/ptr_alias_dedup.sx" \
-    "$EXTRA_DIR/xx_targets.sx" <<'PY'
+    "$EXTRA_DIR/xx_targets.sx" "$EXTRA_DIR/buildblock_default_only_iface.sx" <<'PY'
 import base64, io, json, os, platform, subprocess, sys, tarfile
 
 sx_bin, sx_boot, arch, elf_dir, oracle_dir, vm, reject_count = sys.argv[1:8]
@@ -1405,6 +1418,7 @@ cases = extra_cases + [
     "examples/optionals/2697-optionals-an-optional-slice-is-the-size-of-the-slice.sx",
     "examples/optionals/optional-to-optional-conversion-copies-payload.sx",
     "examples/optionals/an-optional-destination-types-the-operands-of-an-operator-as-its-payload.sx",
+    "examples/optionals/force-unwrap-after-a-build-block-passes-the-binding-to-a-call-stops-the-program.sx",
     "examples/packs/0528-packs-protocol-pack-methods.sx",
     "examples/packs/a-slice-variadic-converts-each-argument-to-its-element.sx",
     "examples/errors/1029-errors-failable-default-chain-propagate.sx",
@@ -1441,7 +1455,8 @@ for src in cases:
         print(f"FAIL [extra boot] {src}: {rb.stderr.strip()}", file=sys.stderr)
         sys.exit(1)
     orun = subprocess.run([oracle_bin], capture_output=True, timeout=15)
-    oracle_results[base] = (orun.returncode, orun.stdout)
+    orc = (128 - orun.returncode) if orun.returncode < 0 else orun.returncode
+    oracle_results[base] = (orc, orun.stdout)
     names.append(base)
 
 runner_py = """
@@ -1459,7 +1474,8 @@ with tempfile.TemporaryDirectory() as td:
         os.chmod(p, 0o755)
         base = name[:-len(sfx)]
         r = subprocess.run([p], capture_output=True, timeout=10)
-        res[base] = [r.returncode, base64.b64encode(r.stdout).decode()]
+        rc = (128 - r.returncode) if r.returncode < 0 else r.returncode
+        res[base] = [rc, base64.b64encode(r.stdout).decode()]
     print(json.dumps(res))
 """
 
