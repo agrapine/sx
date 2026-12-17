@@ -631,8 +631,11 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
         // diagnostic + poison.
         structLiteralHeadType(self, name, sl.struct_name_is_raw, span)
     else if (sl.type_expr) |te|
-        // Generic struct literal: Pair(i32){ ... } — resolve type from type_expr
-        self.resolveTypeWithBindings(te)
+        if (te.data == .array_type_expr and te.data.array_type_expr.length == null)
+            resolveInferredArrayFromStructLiteral(self, te, sl, true) orelse .unresolved
+        else
+            // Generic struct literal: Pair(i32){ ... } — resolve type from type_expr
+            self.resolveTypeWithBindings(te)
     else
         self.target_type orelse .unresolved;
 
@@ -819,6 +822,10 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
         return self.zeroValue(ty);
     }
 
+    if (!ty.isBuiltin() and self.module.types.get(ty) == .array) {
+        return lowerArrayBraceLiteral(self, sl, ty, dest, span);
+    }
+
     // Get struct field types for coercion and ordering
     const struct_fields = self.getStructFields(ty);
 
@@ -976,6 +983,83 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
     // The self-trailing block writes into the value just built.
     if (sl.init_block) |ib| return self.lowerInitBlock(result, ty, ib, sl.init_block_self.?);
 
+    return result;
+}
+
+fn lowerArrayBraceLiteral(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId, dest: ?Lowering.TargetSlot, span: ast.Span) Ref {
+    const arr = self.module.types.get(ty).array;
+    const elem_ty = arr.element;
+    const sentinel = arr.sentinel;
+    const in_storage = self.buildRunsImpl(elem_ty);
+    const into: ?Ref = if (in_storage) self.slotFor(dest, ty) else null;
+    const storage: ?Ref = if (!in_storage) null else into orelse self.builder.alloca(ty);
+
+    var elems = std.ArrayList(Ref).empty;
+    defer elems.deinit(self.alloc);
+    var out_idx: usize = 0;
+
+    for (sl.field_inits) |fi| {
+        if (fi.value.data == .spread_expr) {
+            const contributions = lowerLiteralSpread(self, fi.value) orelse return self.zeroValue(ty);
+            defer self.alloc.free(contributions);
+            for (contributions) |c| {
+                var val = c.value;
+                if (elem_ty != .unresolved) {
+                    const val_ty = self.builder.getRefType(val);
+                    if (refuseVoidElement(self, val_ty, elem_ty, null, out_idx, fi.value.span)) {
+                        val = self.zeroValue(elem_ty);
+                    } else if (val_ty != elem_ty) {
+                        val = self.coerceToType(val, val_ty, elem_ty);
+                    }
+                }
+                if (storage) |at| self.builder.store(elementSlot(self, at, elem_ty, out_idx), val) else elems.append(self.alloc, val) catch unreachable;
+                out_idx += 1;
+            }
+            continue;
+        }
+        if (fi.name != null and !fi.was_shorthand) {
+            if (self.diagnostics) |d|
+                d.add(.err, "cannot use a named field initializer in an array literal", fi.name_span orelse fi.value.span);
+            return self.zeroValue(ty);
+        }
+        const saved_tt = self.target_type;
+        self.target_type = elem_ty;
+        const elem_at: ?Ref = if (storage) |at| elementSlot(self, at, elem_ty, out_idx) else null;
+        if (elem_at) |at| {
+            if (Lowering.initializesInPlace(fi.value)) self.target_slot = .{ .ptr = at, .ty = elem_ty };
+        }
+        var val = self.foldComptimeFloatInit(fi.value, elem_ty) orelse self.lowerExpr(fi.value);
+        self.target_slot = null;
+        self.target_type = saved_tt;
+        if (elem_ty != .unresolved) {
+            const val_ty = self.builder.getRefType(val);
+            if (refuseVoidElement(self, val_ty, elem_ty, null, out_idx, fi.value.span)) {
+                val = self.zeroValue(elem_ty);
+            } else if (val_ty != elem_ty) {
+                val = self.coerceToType(val, val_ty, elem_ty);
+            }
+        }
+        if (elem_at) |at| self.builder.store(at, val) else elems.append(self.alloc, val) catch unreachable;
+        out_idx += 1;
+    }
+
+    if (out_idx != arr.length) {
+        if (self.diagnostics) |d|
+            d.addFmt(.err, span, "array literal has {d} elements, expected {d}", .{ out_idx, arr.length });
+        return self.zeroValue(ty);
+    }
+
+    const at = storage orelse {
+        if (sentinel) |x| elems.append(self.alloc, self.sentinelValue(x, elem_ty)) catch unreachable;
+        const result = self.builder.structInit(elems.items, ty);
+        if (sl.init_block) |ib| return self.lowerInitBlock(result, ty, ib, sl.init_block_self.?);
+        return result;
+    };
+    if (sentinel) |x| self.builder.store(elementSlot(self, at, elem_ty, out_idx), self.sentinelValue(x, elem_ty));
+    if (sl.init_block) |ib| runInitBlock(self, at, ty, ib, sl.init_block_self.?);
+    const result = self.builder.load(at, ty);
+    if (into == null)
+        self.literal_storage = .{ .func = self.builder.cursor.func, .value = result, .ptr = at };
     return result;
 }
 
@@ -1615,6 +1699,7 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
                         self.restoreLexicalContext(saved_global_src);
                     }
                     if (global_info) |gi| {
+                        if (gi.poisoned) return self.poison(.unresolved);
                         var obj_ty = self.selectedGlobalType(sel.author, gi);
                         var obj = self.builder.emit(.{ .global_get = gi.id }, obj_ty);
                         if (!obj_ty.isBuiltin() and self.module.types.get(obj_ty) == .pointer) {
@@ -3094,6 +3179,179 @@ pub fn resolveVariantIndex(self: *Lowering, ty: TypeId, variant_name: []const u8
     return 0;
 }
 
+fn literalSpreadCount(self: *Lowering, spread: *const Node, diagnose: bool) ?u32 {
+    const fields = literalSpreadTypes(self, spread.data.spread_expr.operand) orelse {
+        if (diagnose) {
+            if (self.diagnostics) |d|
+                d.add(.err, "literal spread requires a pack, struct or fixed-length array value", spread.span);
+        }
+        return null;
+    };
+    defer self.alloc.free(fields);
+    return std.math.cast(u32, fields.len) orelse {
+        if (diagnose) {
+            if (self.diagnostics) |d|
+                d.add(.err, "array dimension does not fit in u32", spread.span);
+        }
+        return null;
+    };
+}
+
+pub fn expandedElementCount(self: *Lowering, elements: []const *const Node, diagnose: bool) ?u32 {
+    var total: u64 = 0;
+    for (elements) |elem| {
+        if (elem.data == .spread_expr) {
+            const count = literalSpreadCount(self, elem, diagnose) orelse return null;
+            total += count;
+        } else {
+            total += 1;
+        }
+        if (total > std.math.maxInt(u32)) {
+            if (diagnose) {
+                if (self.diagnostics) |d|
+                    d.add(.err, "array dimension does not fit in u32", elem.span);
+            }
+            return null;
+        }
+    }
+    return @intCast(total);
+}
+
+pub fn expandedFieldInitCount(self: *Lowering, inits: []const ast.StructFieldInit, diagnose: bool) ?u32 {
+    var total: u64 = 0;
+    for (inits) |fi| {
+        if (fi.value.data == .spread_expr) {
+            const count = literalSpreadCount(self, fi.value, diagnose) orelse return null;
+            total += count;
+        } else {
+            total += 1;
+        }
+        if (total > std.math.maxInt(u32)) {
+            if (diagnose) {
+                if (self.diagnostics) |d|
+                    d.add(.err, "array dimension does not fit in u32", fi.value.span);
+            }
+            return null;
+        }
+    }
+    return @intCast(total);
+}
+
+pub fn resolveInferredArrayFromStructLiteral(self: *Lowering, te: *const Node, sl: *const ast.StructLiteral, diagnose: bool) ?TypeId {
+    const mute = if (!diagnose) Lowering.Mute.enter(self) else null;
+    defer if (mute) |m| m.restore();
+    const at = te.data.array_type_expr;
+    const elem = self.resolveTypeWithBindings(at.element_type);
+    if (elem == .unresolved) return null;
+    const count = expandedFieldInitCount(self, sl.field_inits, diagnose) orelse return null;
+    const ty = self.module.types.arrayOfSentinel(elem, count, at.sentinel);
+    if (diagnose) self.checkTerminatorFits(te, ty);
+    return ty;
+}
+
+pub fn resolveDeclTypeAnnotation(self: *Lowering, ta: *const Node, init: ?*const Node) TypeId {
+    return resolveDeclTypeAnnotationInner(self, ta, init, true);
+}
+
+pub fn resolveDeclTypeAnnotationQuiet(self: *Lowering, ta: *const Node, init: ?*const Node) TypeId {
+    const mute = Lowering.Mute.enter(self);
+    defer mute.restore();
+    return resolveDeclTypeAnnotationInner(self, ta, init, false);
+}
+
+fn resolveDeclTypeAnnotationInner(self: *Lowering, ta: *const Node, init: ?*const Node, diagnose: bool) TypeId {
+    if (ta.data != .array_type_expr or ta.data.array_type_expr.length != null) {
+        return self.resolveType(ta);
+    }
+    const at = ta.data.array_type_expr;
+    const val = init orelse {
+        if (diagnose) self.refuseInferredArrayLength(ta.span);
+        return .unresolved;
+    };
+    const elem = self.resolveTypeWithBindings(at.element_type);
+    if (elem == .unresolved) return .unresolved;
+
+    switch (val.data) {
+        .array_literal => |al| {
+            const count = expandedElementCount(self, al.elements, diagnose) orelse return .unresolved;
+            const ty = self.module.types.arrayOfSentinel(elem, count, at.sentinel);
+            if (diagnose) self.checkTerminatorFits(ta, ty);
+            return ty;
+        },
+        .struct_literal => |sl| {
+            const is_anon = sl.struct_name == null and sl.type_expr == null;
+            const is_array_head = sl.type_expr != null and sl.type_expr.?.data == .array_type_expr;
+            if (is_anon or is_array_head) {
+                const count = expandedFieldInitCount(self, sl.field_inits, diagnose) orelse return .unresolved;
+                const ty = self.module.types.arrayOfSentinel(elem, count, at.sentinel);
+                if (diagnose) self.checkTerminatorFits(ta, ty);
+                return ty;
+            }
+        },
+        .undef_literal, .default_value => {
+            if (diagnose) {
+                if (self.diagnostics) |d|
+                    d.add(.err, "cannot infer array length for '[_]' from this initializer", val.span);
+            }
+            return .unresolved;
+        },
+        else => {},
+    }
+
+    if (self.untypedString(val)) |lit| {
+        if (elem != .u8) {
+            if (diagnose) {
+                if (self.diagnostics) |d|
+                    d.add(.err, "cannot infer array length for '[_]' from a string when the element type is not 'u8'", val.span);
+            }
+            return .unresolved;
+        }
+        if (at.sentinel) |s| {
+            if (s != 0) {
+                if (diagnose) {
+                    if (self.diagnostics) |d|
+                        d.add(.err, "cannot infer array length for '[_]' from a string with a non-zero sentinel", ta.span);
+                }
+                return .unresolved;
+            }
+        }
+        const bytes = self.stringLiteralBytes(lit);
+        const count = std.math.cast(u32, bytes.len) orelse {
+            if (diagnose) {
+                if (self.diagnostics) |d|
+                    d.add(.err, "array dimension does not fit in u32", val.span);
+            }
+            return .unresolved;
+        };
+        const ty = self.module.types.arrayOfSentinel(.u8, count, at.sentinel);
+        if (diagnose) self.checkTerminatorFits(ta, ty);
+        return ty;
+    }
+
+    const saved_target = self.target_type;
+    self.target_type = null;
+    const init_ty = switch (val.data) {
+        .comptime_expr => |ce| self.runGlobalType(self.inferExprType(ce.expr)),
+        else => self.inferExprType(val),
+    };
+    self.target_type = saved_target;
+
+    if (!init_ty.isBuiltin() and self.module.types.get(init_ty) == .array) {
+        const arr_len = self.module.types.get(init_ty).array.length;
+        const ty = self.module.types.arrayOfSentinel(elem, arr_len, at.sentinel);
+        if (diagnose) self.checkTerminatorFits(ta, ty);
+        return ty;
+    }
+
+    if (diagnose) {
+        if (self.diagnostics) |d| {
+            if (init_ty != .unresolved or !d.hasErrors())
+                d.add(.err, "cannot infer array length for '[_]' from this initializer", val.span);
+        }
+    }
+    return .unresolved;
+}
+
 pub fn lowerArrayLiteral(self: *Lowering, al: *const ast.ArrayLiteral, span: ast.Span) Ref {
     const dest = self.takeTargetSlot();
     var elems = std.ArrayList(Ref).empty;
@@ -3112,11 +3370,30 @@ pub fn lowerArrayLiteral(self: *Lowering, al: *const ast.ArrayLiteral, span: ast
     const in_storage = self.module.types.get(result_ty) == .array and self.buildRunsImpl(elem_ty);
     const into: ?Ref = if (in_storage) self.slotFor(dest, result_ty) else null;
     const storage: ?Ref = if (!in_storage) null else into orelse self.builder.alloca(result_ty);
+    var out_idx: usize = 0;
 
-    for (al.elements, 0..) |elem, i| {
+    for (al.elements) |elem| {
+        if (elem.data == .spread_expr) {
+            const contributions = lowerLiteralSpread(self, elem) orelse return self.typelessRecovery();
+            defer self.alloc.free(contributions);
+            for (contributions) |c| {
+                var val = c.value;
+                if (elem_ty != .unresolved) {
+                    const val_ty = self.builder.getRefType(val);
+                    if (refuseVoidElement(self, val_ty, elem_ty, null, out_idx, elem.span)) {
+                        val = self.zeroValue(elem_ty);
+                    } else if (val_ty != elem_ty) {
+                        val = self.coerceToType(val, val_ty, elem_ty);
+                    }
+                }
+                if (storage) |at| self.builder.store(elementSlot(self, at, elem_ty, out_idx), val) else elems.append(self.alloc, val) catch unreachable;
+                out_idx += 1;
+            }
+            continue;
+        }
         const old_tt = self.target_type;
         self.target_type = elem_ty;
-        const elem_at: ?Ref = if (storage) |at| elementSlot(self, at, elem_ty, i) else null;
+        const elem_at: ?Ref = if (storage) |at| elementSlot(self, at, elem_ty, out_idx) else null;
         if (elem_at) |at| {
             if (Lowering.initializesInPlace(elem)) self.target_slot = .{ .ptr = at, .ty = elem_ty };
         }
@@ -3136,20 +3413,21 @@ pub fn lowerArrayLiteral(self: *Lowering, al: *const ast.ArrayLiteral, span: ast
         // at `elem_ty` (the common `[N]i64`/`[N]Struct` case).
         if (elem_ty != .unresolved) {
             const val_ty = self.builder.getRefType(val);
-            if (refuseVoidElement(self, val_ty, elem_ty, null, elems.items.len, elem.span)) {
+            if (refuseVoidElement(self, val_ty, elem_ty, null, out_idx, elem.span)) {
                 val = self.zeroValue(elem_ty);
             } else if (val_ty != elem_ty) {
                 val = self.coerceToType(val, val_ty, elem_ty);
             }
         }
         if (elem_at) |at| self.builder.store(at, val) else elems.append(self.alloc, val) catch unreachable;
+        out_idx += 1;
     }
 
     const at = storage orelse {
         if (sentinel) |x| elems.append(self.alloc, self.sentinelValue(x, elem_ty)) catch unreachable;
         return self.builder.structInit(elems.items, result_ty);
     };
-    if (sentinel) |x| self.builder.store(elementSlot(self, at, elem_ty, al.elements.len), self.sentinelValue(x, elem_ty));
+    if (sentinel) |x| self.builder.store(elementSlot(self, at, elem_ty, out_idx), self.sentinelValue(x, elem_ty));
     const result = self.builder.load(at, result_ty);
     if (into == null)
         self.literal_storage = .{ .func = self.builder.cursor.func, .value = result, .ptr = at };
@@ -3164,7 +3442,8 @@ fn staticSliceArray(self: *Lowering, al: *const ast.ArrayLiteral, ty: TypeId) ?R
     var target = self.target_type orelse return null;
     while (!target.isBuiltin() and self.module.types.get(target) == .optional) target = self.module.types.get(target).optional.child;
     const slice = self.module.types.sliceInfoOf(target) orelse return null;
-    if (slice.sentinel != null or ty != self.module.types.arrayOf(slice.element, @intCast(al.elements.len))) return null;
+    const expanded_len = expandedElementCount(self, al.elements, false) orelse return null;
+    if (slice.sentinel != null or ty != self.module.types.arrayOf(slice.element, expanded_len)) return null;
     const errors_before = if (self.diagnostics) |d| d.errorCount() else 0;
     const global = self.constArrayGlobal(al.elements, slice.element) orelse {
         const errors_after = if (self.diagnostics) |d| d.errorCount() else 0;
@@ -3182,14 +3461,31 @@ fn elementSlot(self: *Lowering, storage: Ref, elem_ty: TypeId, index: usize) Ref
 /// slice is diagnosed here. A literal nothing types is diagnosed only where it
 /// is built, because a caller asking its type may still give it a target.
 pub fn arrayLiteralType(self: *Lowering, al: *const ast.ArrayLiteral) error{ NotAggregatePrefix, NoElementType }!TypeId {
-    const length: u32 = @intCast(al.elements.len);
+    return arrayLiteralTypeInner(self, al, false);
+}
+
+fn arrayLiteralTypeInner(self: *Lowering, al: *const ast.ArrayLiteral, diagnose: bool) error{ NotAggregatePrefix, NoElementType }!TypeId {
+    const mute = if (!diagnose) Lowering.Mute.enter(self) else null;
+    defer if (mute) |m| m.restore();
+    if (al.type_expr) |te| {
+        if (te.data == .array_type_expr and te.data.array_type_expr.length == null) {
+            const at = te.data.array_type_expr;
+            const elem = self.resolveTypeWithBindings(at.element_type);
+            if (elem == .unresolved) return error.NotAggregatePrefix;
+            const length = expandedElementCount(self, al.elements, diagnose) orelse return error.NotAggregatePrefix;
+            const ty = self.module.types.arrayOfSentinel(elem, length, at.sentinel);
+            if (diagnose) self.checkTerminatorFits(te, ty);
+            return ty;
+        }
+    }
+    const length = expandedElementCount(self, al.elements, diagnose) orelse return error.NotAggregatePrefix;
     if (al.type_expr) |te| {
         const resolved = self.resolveArrayLiteralType(te);
         if (resolved != .unresolved) {
             if (literalAggregate(self, resolved, length)) |ty| return ty;
             if (self.diagnostics) |d| {
                 const name = self.formatTypeName(resolved);
-                d.addFmt(.err, te.span, "a '.[ ]' literal's type prefix names the aggregate type, not the element type — '{s}' is not an array/vector/slice; annotate the binding instead: `x : [{d}]{s} = .[ … ]`", .{ name, al.elements.len, name });
+                d.addFmt(.err, te.span, "a '.[ ]' literal's type prefix names the aggregate type, not the element type — '{s}' is not an array/vector/slice; annotate the binding instead: `x : [{d}]{s} = .[ … ]`", .{ name, length, name });
             }
             return error.NotAggregatePrefix;
         }
@@ -3203,7 +3499,7 @@ pub fn arrayLiteralType(self: *Lowering, al: *const ast.ArrayLiteral) error{ Not
 /// The type of a `.[…]` literal built at `span`, where a literal nothing
 /// types is diagnosed.
 pub fn builtArrayLiteralType(self: *Lowering, al: *const ast.ArrayLiteral, span: ast.Span) ?TypeId {
-    const ty = self.arrayLiteralType(al) catch |err| {
+    const ty = arrayLiteralTypeInner(self, al, true) catch |err| {
         if (err == error.NoElementType) if (self.diagnostics) |d|
             d.add(.err, "cannot infer the element type of this array literal — annotate it", span);
         return null;
@@ -4461,7 +4757,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
             // same-named one.
             if (self.lookupGlobal(id.name)) |gi| {
                 switch (self.selectGlobalAuthor(id.name)) {
-                    .resolved => |g| break :blk self.builder.emit(.{ .global_get = g.id }, g.ty),
+                    .resolved => |g| break :blk if (g.poisoned) self.poison(.unresolved) else self.builder.emit(.{ .global_get = g.id }, g.ty),
                     .not_a_global => {},
                     .ambiguous => {
                         if (self.diagnostics) |d|
@@ -4472,7 +4768,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                         if (self.bareNameMissWaits(id.name)) break :blk self.awaiting(.unresolved);
                         break :blk self.emitNotVisible(id.name, node.span);
                     },
-                    .untracked => break :blk self.builder.emit(.{ .global_get = gi.id }, gi.ty),
+                    .untracked => break :blk if (gi.poisoned) self.poison(.unresolved) else self.builder.emit(.{ .global_get = gi.id }, gi.ty),
                 }
             }
             // Check module-level value constants (e.g. AF_INET :i32: 2)
@@ -4710,6 +5006,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 }
                 // address_of(global) → emit global_addr (pointer to global, not load)
                 if (self.resolveGlobalRef(id_name, node.span)) |gi| {
+                    if (gi.poisoned) break :blk self.poison(.unresolved);
                     const ptr_ty = self.module.types.ptrTo(gi.ty);
                     break :blk self.builder.emit(.{ .global_addr = gi.id }, ptr_ty);
                 }
@@ -4717,15 +5014,19 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 // not a storage-backed array/struct const — those resolve above).
                 // Same defect as the local case: without storage, `@FORTY` would
                 // become `inttoptr (i64 <value> to ptr)`. Diagnose.
-                if (self.program_index.lookup(.module_const, id_name) != null) {
-                    switch (self.selectModuleConst(id_name)) {
-                        .resolved, .ambiguous, .none => {
-                            if (self.diagnostics) |d|
-                                d.addFmt(.err, node.span, "cannot take the address of constant '{s}' — a scalar '::' constant has no storage (use a '=' variable or a local copy for mutable data)", .{id_name});
-                            const const_ty = self.inferExprType(uop.operand);
-                            break :blk self.poison(if (const_ty == .unresolved) .unresolved else self.module.types.ptrTo(const_ty));
-                        },
-                        .own_opaque, .not_a_const => {},
+                if (self.program_index.lookup(.module_const, id_name)) |ci_global| {
+                    const poisoned: ?bool = switch (self.selectModuleConst(id_name)) {
+                        .resolved => |sel| sel.info.poisoned,
+                        .ambiguous => false,
+                        .none => ci_global.poisoned,
+                        .own_opaque, .not_a_const => null,
+                    };
+                    if (poisoned) |is_poisoned| {
+                        if (is_poisoned) break :blk self.poison(.unresolved);
+                        if (self.diagnostics) |d|
+                            d.addFmt(.err, node.span, "cannot take the address of constant '{s}' — a scalar '::' constant has no storage (use a '=' variable or a local copy for mutable data)", .{id_name});
+                        const const_ty = self.inferExprType(uop.operand);
+                        break :blk self.poison(if (const_ty == .unresolved) .unresolved else self.module.types.ptrTo(const_ty));
                     }
                 }
             }
@@ -4982,6 +5283,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 };
             }
             if (self.lookupGlobal(te.name)) |gi| {
+                if (gi.poisoned) break :blk self.poison(.unresolved);
                 break :blk self.builder.emit(.{ .global_get = gi.id }, gi.ty);
             }
             // Type literal in expression position → first-class

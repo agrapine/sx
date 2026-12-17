@@ -697,6 +697,16 @@ pub const GenericResolver = struct {
         var bound: ?TypeId = null;
         for ([2]bool{ false, true }) |literal_round| {
             for (elements) |elem| {
+                if (elem.data == .spread_expr) {
+                    if (literal_round) continue;
+                    const fields = self.l.literalSpreadTypes(elem.data.spread_expr.operand) orelse continue;
+                    defer self.l.alloc.free(fields);
+                    for (fields) |field| {
+                        if (field.ty == .void or field.ty == .unresolved or field.ty == .noreturn) continue;
+                        bound = widerBinding(self.l, bound, field.ty);
+                    }
+                    continue;
+                }
                 if (isContextualArgument(self.l, elem) != literal_round) continue;
                 if (literal_round and bound != null and contextualArgumentFits(self.l, elem, bound.?)) continue;
                 const ty = self.l.inferExprType(elem);

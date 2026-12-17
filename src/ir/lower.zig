@@ -319,7 +319,7 @@ pub const SourceConstCtx = struct {
         return self.lowering.sourceConstIsFloatTyped(name, self.frame);
     }
     pub fn lookupConstAggLen(self: SourceConstCtx, name: []const u8) ?i64 {
-        return self.lowering.foldConstAggLen(name);
+        return self.lowering.foldConstAggLen(name, self.frame, true);
     }
     pub fn lookupConstArrayElem(self: SourceConstCtx, name: []const u8, idx: i64, span: ?ast.Span) ?i128 {
         return self.lowering.foldConstArrayElem(name, idx, span, self.frame);
@@ -2837,6 +2837,39 @@ pub const Lowering = struct {
         return self.module.types.internString(self.current_source_file orelse "");
     }
 
+    pub fn refuseInferredArrayLength(self: *Lowering, span: ast.Span) void {
+        if (self.diagnostics) |d|
+            d.add(.err, "inferred array length '[_]' needs an array literal or an initialized binding", span);
+    }
+
+    pub fn checkTypeNodeNoInferredArray(self: *Lowering, node: *const Node) void {
+        switch (node.data) {
+            .array_type_expr => |at| {
+                if (at.length == null) {
+                    self.refuseInferredArrayLength(node.span);
+                    return;
+                }
+                self.checkTypeNodeNoInferredArray(at.element_type);
+            },
+            .pointer_type_expr => |pt| self.checkTypeNodeNoInferredArray(pt.pointee_type),
+            .optional_type_expr => |ot| self.checkTypeNodeNoInferredArray(ot.inner_type),
+            .many_pointer_type_expr => |mp| self.checkTypeNodeNoInferredArray(mp.element_type),
+            .slice_type_expr => |st| self.checkTypeNodeNoInferredArray(st.element_type),
+            .tuple_type_expr => |tt| for (tt.field_types) |ft| self.checkTypeNodeNoInferredArray(ft),
+            .return_type_expr => |rt| for (rt.field_types) |ft| self.checkTypeNodeNoInferredArray(ft),
+            .function_type_expr => |ft| {
+                for (ft.param_types) |pt| self.checkTypeNodeNoInferredArray(pt);
+                if (ft.return_type) |rt| self.checkTypeNodeNoInferredArray(rt);
+            },
+            .closure_type_expr => |ct| {
+                for (ct.param_types) |pt| self.checkTypeNodeNoInferredArray(pt);
+                if (ct.return_type) |rt| self.checkTypeNodeNoInferredArray(rt);
+            },
+            .parameterized_type_expr => |pt| for (pt.args) |a| self.checkTypeNodeNoInferredArray(a),
+            else => {},
+        }
+    }
+
     /// Fixed-array dimension hook for `TypeResolver.resolveCompound`. A literal
     /// `[16]T` and a named-const `N :: 16; [N]T` must resolve to the SAME length:
     /// the dimension folds to a compile-time integer (looked up in the comptime /
@@ -3097,7 +3130,7 @@ pub const Lowering = struct {
                 return null;
             }
         }
-        return self.foldSourceConstFloat(name, null);
+        return self.foldSourceConstFloat(name, self.module_const_frame);
     }
 
     pub fn nameIsFloatTyped(self: *Lowering, name: []const u8) bool {
@@ -3106,39 +3139,39 @@ pub const Lowering = struct {
             if (scoped.crossed != .none and scoped.constantOwner() == null) return false;
             if (scoped.binding) |binding| return isFloat(binding.ty);
         }
-        return self.sourceConstIsFloatTyped(name, null);
+        return self.sourceConstIsFloatTyped(name, self.module_const_frame);
     }
 
     pub fn lookupConstAggLen(self: *Lowering, name: []const u8) ?i64 {
-        return self.foldConstAggLen(name);
+        return self.foldConstAggLen(name, self.module_const_frame, self.module_const_frame != null);
     }
     pub fn lookupConstArrayElem(self: *Lowering, name: []const u8, idx: i64, span: ?ast.Span) ?i128 {
-        return self.foldConstArrayElem(name, idx, span, null);
+        return self.foldConstArrayElem(name, idx, span, self.module_const_frame);
     }
     pub fn lookupConstStructField(self: *Lowering, name: []const u8, field: []const u8, span: ?ast.Span) ?i128 {
         if (self.foldComptimeStructField(name, field)) |v| return v;
-        return self.foldConstStructField(name, field, span, null);
+        return self.foldConstStructField(name, field, span, self.module_const_frame);
     }
     /// Qualified-import-member const leaf (`m.CAP`) for the shared
     /// dimension evaluator — resolves the namespace alias `ns` to its target
     /// module and folds its `field` const there.
     pub fn lookupQualifiedConst(self: *Lowering, ns: []const u8, field: []const u8) ?i128 {
-        return self.foldQualifiedConstInt(ns, field, null);
+        return self.foldQualifiedConstInt(ns, field, self.module_const_frame);
     }
     pub fn lookupQualifiedConstFloat(self: *Lowering, ns: []const u8, field: []const u8) ?f64 {
-        return self.foldQualifiedConstFloat(ns, field, null);
+        return self.foldQualifiedConstFloat(ns, field, self.module_const_frame);
     }
     pub fn qualifiedNameIsFloatTyped(self: *Lowering, ns: []const u8, field: []const u8) bool {
-        return self.qualifiedConstIsFloatTyped(ns, field, null);
+        return self.qualifiedConstIsFloatTyped(ns, field, self.module_const_frame);
     }
     pub fn lookupQualifiedConstNode(self: *Lowering, node: *const Node) ?i128 {
-        return self.foldQualifiedConstNodeInt(node, null);
+        return self.foldQualifiedConstNodeInt(node, self.module_const_frame);
     }
     pub fn lookupQualifiedConstNodeFloat(self: *Lowering, node: *const Node) ?f64 {
-        return self.foldQualifiedConstNodeFloat(node, null);
+        return self.foldQualifiedConstNodeFloat(node, self.module_const_frame);
     }
     pub fn qualifiedNodeIsFloatTyped(self: *Lowering, node: *const Node) bool {
-        return self.qualifiedConstNodeIsFloatTyped(node, null);
+        return self.qualifiedConstNodeIsFloatTyped(node, self.module_const_frame);
     }
 
     /// The type a proved namespace selection names, selected in the TARGET
@@ -3243,7 +3276,7 @@ pub const Lowering = struct {
     /// integer element's range, or an element type with no numeric values at
     /// all. The type is still interned, so lowering continues and surfaces
     /// further errors.
-    fn checkTerminatorFits(self: *Lowering, node: *const Node, ty: TypeId) void {
+    pub fn checkTerminatorFits(self: *Lowering, node: *const Node, ty: TypeId) void {
         if (ty.isBuiltin()) return;
         const elem: TypeId, const x: i64 = switch (self.module.types.get(ty)) {
             .array => |a| .{ a.element, a.sentinel orelse return },
@@ -6534,6 +6567,11 @@ pub const Lowering = struct {
     pub const arrayLiteralType = lower_expr.arrayLiteralType;
     pub const builtArrayLiteralType = lower_expr.builtArrayLiteralType;
     pub const resolveArrayLiteralType = lower_expr.resolveArrayLiteralType;
+    pub const resolveDeclTypeAnnotation = lower_expr.resolveDeclTypeAnnotation;
+    pub const resolveDeclTypeAnnotationQuiet = lower_expr.resolveDeclTypeAnnotationQuiet;
+    pub const resolveInferredArrayFromStructLiteral = lower_expr.resolveInferredArrayFromStructLiteral;
+    pub const expandedElementCount = lower_expr.expandedElementCount;
+    pub const expandedFieldInitCount = lower_expr.expandedFieldInitCount;
     pub const lowerIndexExpr = lower_expr.lowerIndexExpr;
     pub const lowerIndexOperand = lower_expr.lowerIndexOperand;
     pub const indexLoweredValue = lower_expr.indexLoweredValue;

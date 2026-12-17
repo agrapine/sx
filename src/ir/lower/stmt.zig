@@ -776,7 +776,11 @@ pub fn lowerVarDecl(self: *Lowering, vd: *const ast.VarDecl) void {
     if (vd.type_annotation) |ta| {
         // Explicit type annotation — resolve type first, then lower value
         _ = self.rejectMultiReturnValueType(ta, "variable");
-        const ty = self.resolveType(ta);
+        const ty = self.resolveDeclTypeAnnotation(ta, vd.value);
+        if (ty == .unresolved and ta.data == .array_type_expr and ta.data.array_type_expr.length == null) {
+            if (self.scope) |scope| scope.put(vd.name, .{ .ref = self.poison(.unresolved), .ty = .unresolved, .is_alloca = false });
+            return;
+        }
         if (vd.value) |val| if (ty == .void and bindVoidAnnotated(self, ta, vd.name, val, .void_local)) return;
         if (rejectVoidAnnotation(self, ta, vd.name, ty, "a variable holds a value")) return;
         _ = self.refuseCursorSignature(ty, ta.span);
@@ -1471,7 +1475,13 @@ pub fn lowerConstDecl(self: *Lowering, cd: *const ast.ConstDecl) void {
     defer self.comptime_const_name = saved_ct_name;
 
     const errs_before: usize = if (self.diagnostics) |d| d.errorCount() else 0;
-    const annotated: ?TypeId = if (cd.type_annotation) |ta| self.resolveType(ta) else null;
+    const annotated: ?TypeId = if (cd.type_annotation) |ta| self.resolveDeclTypeAnnotation(ta, cd.value) else null;
+    if (cd.type_annotation) |ta| {
+        if (annotated == .unresolved and ta.data == .array_type_expr and ta.data.array_type_expr.length == null) {
+            if (self.scope) |scope| scope.put(cd.name, .{ .ref = self.poison(.unresolved), .ty = .unresolved, .is_alloca = false, .origin = .local_const });
+            return;
+        }
+    }
     if (annotated == .void and bindVoidAnnotated(self, cd.type_annotation.?, cd.name, cd.value, .local_const)) return;
     if (annotated == null) {
         if (untypedIntegerValue(self, cd.value)) |v| {
