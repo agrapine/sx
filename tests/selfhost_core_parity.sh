@@ -664,6 +664,100 @@ main :: () -> i32 {
 }
 EOF
 
+{
+    cat << 'EOF'
+@import "modules/std.sx";
+Color :: enum { Red; Green; }
+S40 :: struct { c: Color; }
+EOF
+    for i in $(seq 39 -1 0); do
+        echo "S${i} :: struct { v: S$((i + 1)); }"
+    done
+    cat << 'EOF'
+main :: () -> i32 { x : S0; _ = x; 0 }
+EOF
+} > "$NEG/defaultless_deep.sx"
+
+cat > "$NEG/defaultless_openset.sx" << 'EOF'
+@import "modules/std.sx";
+Event :: @OpenSet(.{ max = 16 }) {}
+Ping :: @OpenVariant(Event) { v: i64; }
+main :: () -> i32 { e : Event; _ = e; 0 }
+EOF
+
+cat > "$NEG/defaultless_cursor_bound.sx" << 'EOF'
+@import "modules/std.sx";
+need :: ($T: Type/Default) -> i64 { 1 }
+main :: () -> i32 { _ = need(@VaList); 0 }
+EOF
+
+cat > "$NEG/defaultless_omitted_field.sx" << 'EOF'
+@import "modules/std.sx";
+Color :: enum { Red; Green; }
+H :: struct { c: Color; k: i64; }
+g : H = .{ k = 3 };
+main :: () { print("{}\n", g.k); }
+EOF
+
+cat > "$NEG/defaultless_omitted_const_field.sx" << 'EOF'
+@import "modules/std.sx";
+Color :: enum { Red; Green; }
+H :: struct { c: Color; k: i64; }
+bval := 3;
+c : H : .{ k = bval };
+main :: () { print("{}\n", c.k); }
+EOF
+
+cat > "$NEG/defaultless_omitted_jux_nested.sx" << 'EOF'
+@import "modules/std.sx";
+Color :: enum { Red; Green; }
+Inner :: struct { c: Color; }
+Outer :: struct { inner: Inner; k: i64; }
+g : Outer = Outer{ k = 3 };
+main :: () { print("{}\n", g.k); }
+EOF
+
+cat > "$NEG/field_default_sizeof_deep_chain.sx" << 'EOF'
+@import "modules/std.sx";
+@context.extend depthN: i64 = 4;
+Container :: struct {
+    n := shared + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1;
+}
+shared := context.depthN;
+buf : [@sizeOf(Container)]u8 = ---;
+main :: () { print("{}\n", @sizeOf(Container)); }
+EOF
+
+cat > "$NEG/field_default_sizeof_if_field.sx" << 'EOF'
+@import "modules/std.sx";
+@context.extend depthN: i64 = 4;
+Container :: struct {
+    n := if true then shared else 0;
+}
+shared := context.depthN;
+buf : [@sizeOf(Container)]u8 = ---;
+main :: () { print("{}\n", @sizeOf(Container)); }
+EOF
+
+cat > "$NEG/field_default_sizeof_if_global.sx" << 'EOF'
+@import "modules/std.sx";
+@context.extend depthN: i64 = 4;
+Container :: struct {
+    n := shared;
+}
+shared := if true then context.depthN else 0;
+buf : [@sizeOf(Container)]u8 = ---;
+main :: () { print("{}\n", @sizeOf(Container)); }
+EOF
+
+cat > "$NEG/field_default_sizeof_before_global.sx" << 'EOF'
+@import "modules/std.sx";
+S :: struct { n := bval; }
+buf : [@sizeOf(S)]u8 = ---;
+bval := 3;
+main :: () { print("{}\n", @sizeOf(S)); }
+EOF
+
 check_reject "reserved_name"       "examples/types/0125-types-type-named-var-rejected.sx"            "reserved type name"
 check_reject "unknown_gen_field"   "examples/types/0171-types-undeclared-type-in-generic-struct-field.sx" "unknown field type"
 check_reject "enum_variant_assign" "examples/types/0185-types-payload-enum-member-assign-rejected.sx" "cannot assign directly to enum variant payload"
@@ -723,11 +817,25 @@ check_reject "init_from_protocol_refused" "examples/fluent/2107-fluent-init-from
 check_reject "init_target_binder_unpinnable" "examples/fluent/init-target-binder-is-the-callees-own.sx" "cannot infer generic type parameter 'U' for 'store' from this call's arguments"
 check_reject "init_formation_mismatch" "$NEG/init_formation_mismatch.sx" "'Plain' cannot form an initializer for 'Box': no conversion applies"
 check_reject "init_formation_nested_anon_mismatch" "$NEG/init_formation_nested_anon_mismatch.sx" "type mismatch: expected 'i64', got 'string'"
+check_reject "field_default_no_type" "examples/types/a-field-whose-default-has-no-type-asks-for-its-type.sx" "field 'next' has no type: its default has none of its own"
+check_reject "field_default_mutual_cycle" "examples/types/name-value-fields-that-read-each-other-have-no-type.sx" "field 'peer' has no type: its default has none of its own"
+check_reject "field_default_sizeof_deferred" "examples/types/a-size-folded-before-a-name-value-field-has-its-type-is-refused.sx" "the layout of 'Container' is not final here: its field 'allocator' has no type yet"
+check_reject "field_default_sizeof_deep_chain" "$NEG/field_default_sizeof_deep_chain.sx" "the layout of 'Container' is not final here: its field 'n' has no type yet"
+check_reject "field_default_sizeof_if_field" "$NEG/field_default_sizeof_if_field.sx" "the layout of 'Container' is not final here: its field 'n' has no type yet"
+check_reject "field_default_sizeof_if_global" "$NEG/field_default_sizeof_if_global.sx" "the layout of 'Container' is not final here: its field 'n' has no type yet"
+check_reject "field_default_sizeof_before_global" "$NEG/field_default_sizeof_before_global.sx" "the layout of 'S' is not final here: its field 'n' has no type yet"
 check_reject "pack_elem_field_read" "$NEG/pack_elem_field_read.sx" "'v' is not part of 'Show' — a pack element exposes only the methods of that constraint or interface"
 check_reject "pack_capture_field_read" "$NEG/pack_capture_field_read.sx" "'v' is not part of 'Show' — a pack element exposes only the methods of that constraint or interface"
 check_reject "pack_elem_field_assign" "$NEG/pack_elem_field_assign.sx" "pack 'xs' has no runtime value — a pack is comptime-only and can't be used as a value here"
 check_reject "defer_reassigned_proof" "$NEG/defer_reassigned_proof.sx" "type mismatch: expected 'string', got '?string'"
 check_reject "nested_opt_variant_brace" "$NEG/nested_opt_variant_brace.sx" "this expression does not take a block"
+check_reject "buildblock_call_ends_proof" "examples/optionals/a-build-block-that-passes-a-binding-to-a-call-ends-its-proof.sx" ":23:5: error: cannot use an optional value as an operand without unwrapping it"
+check_reject "defaultless_deep" "$NEG/defaultless_deep.sx" "'S0' has no default value: an enum's default is the value its 'impl Default' sets"
+check_reject "defaultless_openset" "$NEG/defaultless_openset.sx" "'Event' has no default value: a set value always carries a member"
+check_reject "defaultless_cursor_bound" "$NEG/defaultless_cursor_bound.sx" "'@VaList' has no default value: it has no value form"
+check_reject "defaultless_omitted_field" "$NEG/defaultless_omitted_field.sx" ":4:9: error: field 'c' of 'H' is typed 'Color', which has no default value: an enum's default is the value its 'impl Default' sets"
+check_reject "defaultless_omitted_const_field" "$NEG/defaultless_omitted_const_field.sx" ":5:9: error: field 'c' of 'H' is typed 'Color', which has no default value: an enum's default is the value its 'impl Default' sets"
+check_reject "defaultless_omitted_jux_nested" "$NEG/defaultless_omitted_jux_nested.sx" ":5:13: error: field 'inner.c' of 'Outer' is typed 'Color', which has no default value: an enum's default is the value its 'impl Default' sets"
 
 root_cwd_rel="$(printf '%s' "$NEG/root_cwd_err.sx" | sed 's://*:/:g; s:^/::'):3:12:"
 set +e
@@ -880,7 +988,209 @@ main :: () -> i32 {
     0
 }
 EOF
-mkdir -p "$EXTRA_DIR/iface_fn_call" "$EXTRA_DIR/ptr_alias" "$EXTRA_DIR/onbuild_inline_if" "$EXTRA_DIR/deferred_inline_match"
+cat > "$EXTRA_DIR/field_default_type_arg_simd.sx" << 'EOF'
+@import "modules/std.sx";
+
+pick :: ($T: Type) -> T {
+    inline if T == i64 { return 5; }
+    @default
+}
+
+shared := 7;
+
+Container :: struct {
+    count := pick(i64);
+    n := shared;
+}
+
+SZ :: @sizeOf(Container);
+
+id :: (x: $T) -> T { x }
+
+main :: () -> i32 {
+    c := Container{};
+    v : @Vector(4, f32) = .[ 1.0, 2.0, 3.0, 4.0 ];
+    w : @Vector(4, f32) = .[ 2.0, 2.0, 1.0, 4.0 ];
+    lt := id(v < w);
+    eq := id(v == w);
+    print("{} {} {} {} {} {} {} {} {}\n",
+        SZ, c.count, c.n,
+        lt[0], lt[1], lt[2],
+        eq[0], eq[1], eq[3]);
+    0
+}
+EOF
+cat > "$EXTRA_DIR/alias_deferred_struct_layout.sx" << 'EOF'
+@import "modules/std.sx";
+
+ListArr :: [2]List(i64);
+NestedArr :: [3]ListArr;
+OptList :: ?List(i64);
+ArrNext :: [2]Next;
+Next :: struct {
+    x: *ArrNext;
+    v: i64;
+}
+
+main :: () -> i32 {
+    print("{} {} {} {} {} {} {}\n",
+        @sizeOf(ListArr), @sizeOf([2]List(i64)), @sizeOf(List(i64)),
+        @sizeOf(NestedArr), @sizeOf(OptList), @sizeOf(ArrNext), @sizeOf(Next));
+    0
+}
+EOF
+cat > "$EXTRA_DIR/is_default_generic_cat.sx" << 'EOF'
+@import "modules/std.sx";
+
+P :: struct { v: i64; }
+Show :: interface { show :: (self: *Self) -> i64; }
+Ord :: constraint { less :: (self: *Self, other: Self) -> bool; }
+Color :: enum { Red; Green; }
+ColorDef :: enum { Red; Green; }
+impl Default for ColorDef { default :: () -> ColorDef { .Red } }
+HasIface :: struct { s: Show; }
+HasEnum :: struct { c: Color; }
+HasEnumImpl :: struct { c: Color; }
+impl Default for HasEnumImpl { default :: () -> HasEnumImpl { .{ c = .Green } } }
+
+Box :: struct($T: Type) { v: T; }
+impl Show for Box($T) { show :: (self: *Box(T)) -> i64 { 1 } }
+BoxI64 :: Box(i64);
+
+chk :: ($T: Type) -> bool {
+    inline if T is Show { return true; }
+    false
+}
+
+add :: (a: i64, b: i64) -> i64 { a + b }
+
+main :: () -> i32 {
+    b := Box(i64){ v = 1 };
+    tf : Type = @typeOf(add);
+    tv : Type = Show;
+    cv : Type = Ord;
+    print("def: {} {} {} {} {} {} {} {} {}\n",
+        i64 is Default, P is Default, Color is Default, ColorDef is Default,
+        HasIface is Default, HasEnum is Default, HasEnumImpl is Default,
+        [2]Color is Default, ?Color is Default);
+    print("gen: {} {} {}\n", b is Show, BoxI64 is Show, chk(Box(i64)));
+    print("fn:  {} {}\n", tf is function, @typeOf(add) is function);
+    print("cat: {} {} {} {} {} {}\n",
+        Show is interface, Ord is interface, tv is interface, cv is interface,
+        Show is Show, Ord is Ord);
+    0
+}
+EOF
+cat > "$EXTRA_DIR/is_runtime_default.sx" << 'EOF'
+@import "modules/std.sx";
+
+P :: struct { v: i64; }
+Color :: enum { Red; Green; }
+isDef :: (t: Type) -> bool { t is Default }
+Later :: struct { x: i64; }
+
+main :: () -> i32 {
+    t1 : Type = i64;
+    t2 : Type = P;
+    t3 : Type = Color;
+    t4 : Type = Later;
+    a1 : any = 42;
+    a2 : any = Color.Red;
+    print("{} {} {} {} {} {}\n",
+        t1 is Default, t2 is Default, t3 is Default, isDef(t4),
+        a1 is Default, a2 is Default);
+    0
+}
+EOF
+{
+    cat << 'EOF'
+@import "modules/std.sx";
+
+Color :: enum { Red; Green; }
+S40 :: struct { c: Color; }
+EOF
+    for i in $(seq 39 -1 0); do
+        echo "S${i} :: struct { v: S$((i + 1)); }"
+    done
+    cat << 'EOF'
+Ord :: constraint { less :: (self: *Self, other: Self) -> bool; }
+Event :: @OpenSet(.{ max = 16 }) {}
+Ping :: @OpenVariant(Event) { v: i64; }
+chk :: ($T: Type) -> bool { T is Default }
+
+main :: () -> i32 {
+    t0 : Type = S0;
+    tOrd : Type = Ord;
+    tEvent : Type = Event;
+    tCtx : Type = Context;
+    print("{} {} {} {}\n", S40 is Default, S10 is Default, S0 is Default, t0 is Default);
+    print("{} {} {} {} {} {} {} {}\n",
+        Ord is Default, Event is Default, Context is Default, chk(@VaList), chk(*@VaList),
+        tOrd is Default, tEvent is Default, tCtx is Default);
+    0
+}
+EOF
+} > "$EXTRA_DIR/is_deep_default.sx"
+mkdir -p "$EXTRA_DIR/iface_fn_call" "$EXTRA_DIR/ptr_alias" "$EXTRA_DIR/onbuild_inline_if" "$EXTRA_DIR/deferred_inline_match" "$EXTRA_DIR/field_default_import_order"
+cat > "$EXTRA_DIR/field_default_global_run.sx" << 'EOF'
+@import "modules/std.sx";
+S :: struct { n := bval; }
+bval := 3;
+K :: @run @sizeOf(S);
+main :: () -> i32 {
+    print("{}\n", K);
+    0
+}
+EOF
+cat > "$EXTRA_DIR/field_default_global_const.sx" << 'EOF'
+@import "modules/std.sx";
+S :: struct { n := bval; }
+bval := 3;
+c : S : .{};
+main :: () -> i32 {
+    print("{}\n", c.n);
+    0
+}
+EOF
+cat > "$EXTRA_DIR/field_default_ctx_run.sx" << 'EOF'
+@import "modules/std.sx";
+@context.extend depthN: i64 = 4;
+shared := context.depthN;
+S :: struct { n := shared; }
+K :: @run @sizeOf(S);
+main :: () -> i32 {
+    print("{}\n", K);
+    0
+}
+EOF
+cat > "$EXTRA_DIR/field_default_ctx_const.sx" << 'EOF'
+@import "modules/std.sx";
+@context.extend depthN: i64 = 4;
+shared := context.depthN;
+S :: struct { n := shared; }
+c : S : .{};
+main :: () -> i32 {
+    print("{}\n", c.n);
+    0
+}
+EOF
+cat > "$EXTRA_DIR/field_default_import_order/b.sx" << 'EOF'
+bval := 3;
+EOF
+cat > "$EXTRA_DIR/field_default_import_order/c.sx" << 'EOF'
+@import "b.sx";
+S :: struct { n := bval; }
+buf : [@sizeOf(S)]u8 = ---;
+EOF
+cat > "$EXTRA_DIR/field_default_import_order/field_default_import_order.sx" << 'EOF'
+@import "modules/std.sx";
+@import "b.sx";
+@import "c.sx";
+main :: () -> i32 {
+    print("{} {}\n", @sizeOf(S), buf.len);
+    0
+}
+EOF
 cat > "$EXTRA_DIR/deferred_inline_match/untaken.sx" << 'EOF'
 @error("untaken else was scanned");
 EOF
@@ -955,6 +1265,18 @@ main :: () -> i32 {
 }
 EOF
 
+cat > "$EXTRA_DIR/buildblock_default_only_iface.sx" << 'EOF'
+@import "modules/std.sx";
+Named :: interface { tag :: (self: *Self) -> i64 { 7 } }
+Label :: struct { text: string = ""; }
+Tally :: struct { n: i32 = 0; expression :: (self: *Tally, value: $I) { self.n += 1; } }
+countN :: (content: $B/@BuildBlock(Named)) -> i32 { sink := Tally{}; content.run(*sink); sink.n }
+main :: () -> i32 {
+    print("{}\n", countN() { Label{ text = "a" }; 5; });
+    0
+}
+EOF
+
 cat > "$EXTRA_DIR/onbuild_inline_if/main.sx" << 'EOF'
 @import "modules/std.sx";
 @import "modules/build.sx";
@@ -1004,6 +1326,26 @@ if [ "$cvar_boot_out" != "$cvar_oracle_out" ]; then
     echo "FAIL [1235-ffi-cvariadic-function-type]: boot='$cvar_boot_out' oracle='$cvar_oracle_out'" >&2
     exit 1
 fi
+
+check_llvm_parity() {
+    local label="$1" src="$2"
+    local obin="$EXTRA_DIR/oracle/$label" bbin="$EXTRA_DIR/$label.boot"
+    local oout="" bout="" orc=0 brc=0
+    sx_build "$src" "$obin"
+    "$WORK/sx-boot" build "$src" -o "$bbin" >/dev/null
+    set +e
+    oout="$("$obin")"; orc=$?
+    bout="$("$bbin")"; brc=$?
+    set -e
+    if [ "$brc" -ne "$orc" ] || [ "$bout" != "$oout" ]; then
+        echo "FAIL [llvm/$label]: boot_rc=$brc oracle_rc=$orc boot='$bout' oracle='$oout'" >&2
+        exit 1
+    fi
+}
+check_llvm_parity "is_runtime_default" "$EXTRA_DIR/is_runtime_default.sx"
+check_llvm_parity "is_deep_default" "$EXTRA_DIR/is_deep_default.sx"
+check_llvm_parity "2223-protocols-is-handle-family" "examples/protocols/2223-protocols-is-handle-family.sx"
+check_llvm_parity "2231-types-runtime-constraint-is" "examples/types/2231-types-runtime-constraint-is.sx"
 
 REMAP_DIR="$EXTRA_DIR/build_opt_remap"
 mkdir -p "$REMAP_DIR/std/modules"
@@ -1475,9 +1817,13 @@ echo "selfhost_core_parity: build option remap checks OK"
 python3 - "$SX_BIN" "$WORK/sx-boot" "$ARCH" "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle" "$VM" "$REJECT_COUNT" \
     "$EXTRA_DIR/alias_target_dedup.sx" "$EXTRA_DIR/error_payload_view.sx" "$EXTRA_DIR/lambda_caller_site.sx" \
     "$EXTRA_DIR/private_bare_spread.sx" "$EXTRA_DIR/spread_cycle_and_pinning.sx" "$EXTRA_DIR/at_comptime_fs_open.sx" \
+    "$EXTRA_DIR/field_default_type_arg_simd.sx" "$EXTRA_DIR/alias_deferred_struct_layout.sx" "$EXTRA_DIR/is_default_generic_cat.sx" \
+    "$EXTRA_DIR/field_default_global_run.sx" "$EXTRA_DIR/field_default_global_const.sx" \
+    "$EXTRA_DIR/field_default_ctx_run.sx" "$EXTRA_DIR/field_default_ctx_const.sx" \
+    "$EXTRA_DIR/field_default_import_order/field_default_import_order.sx" \
     "$EXTRA_DIR/deferred_inline_match/deferred_inline_match.sx" \
     "$EXTRA_DIR/iface_fn_call/iface_fn_call_domain.sx" "$EXTRA_DIR/ptr_alias/ptr_alias_dedup.sx" \
-    "$EXTRA_DIR/xx_targets.sx" <<'PY'
+    "$EXTRA_DIR/xx_targets.sx" "$EXTRA_DIR/buildblock_default_only_iface.sx" <<'PY'
 import base64, io, json, os, platform, subprocess, sys, tarfile
 
 sx_bin, sx_boot, arch, elf_dir, oracle_dir, vm, reject_count = sys.argv[1:8]
@@ -1504,6 +1850,7 @@ cases = extra_cases + [
     "examples/types/0104-types-union.sx",
     "examples/types/0118-types-type-all-interactions.sx",
     "examples/types/0121-types-types.sx",
+    "examples/types/0164-types-reflection-any-tag.sx",
     "examples/types/0166-types-union-promoted-member-lvalue.sx",
     "examples/types/0180-types-struct-const-globals.sx",
     "examples/types/0182-types-cast-compound-types.sx",
@@ -1512,6 +1859,7 @@ cases = extra_cases + [
     "examples/types/0210-types-multi-return-name-order.sx",
     "examples/types/0218-types-multi-return-generic-named.sx",
     "examples/types/0225-types-payload-enum-explicit-tag-payload-construct.sx",
+    "examples/types/0805-types-alias-forward-element.sx",
     "examples/types/0860-types-any-field-view-aliasing.sx",
     "examples/types/0861-types-any-receiver-field-views.sx",
     "examples/types/0862-types-any-element-stride-views.sx",
@@ -1520,6 +1868,9 @@ cases = extra_cases + [
     "examples/types/0866-types-inline-anon-annotations-shape-keyed.sx",
     "examples/types/0870-types-len-of-a-type.sx",
     "examples/types/0871-types-runtime-variant-reflection.sx",
+    "examples/types/2219-types-reified-contract-categories.sx",
+    "examples/types/2220-types-is-left-operands.sx",
+    "examples/types/2230-types-reified-interface-array.sx",
     "examples/types/2242-types-boxed-value-views.sx",
     "examples/types/2248-types-boxed-optional-inner.sx",
     "examples/types/2301-types-enum-tag.sx",
@@ -1580,9 +1931,12 @@ cases = extra_cases + [
     "examples/optionals/2697-optionals-an-optional-slice-is-the-size-of-the-slice.sx",
     "examples/optionals/optional-to-optional-conversion-copies-payload.sx",
     "examples/optionals/an-optional-destination-types-the-operands-of-an-operator-as-its-payload.sx",
+    "examples/optionals/force-unwrap-after-a-build-block-passes-the-binding-to-a-call-stops-the-program.sx",
+    "examples/packs/0517-packs-pack-reflection-intrinsics.sx",
     "examples/packs/0528-packs-protocol-pack-methods.sx",
     "examples/packs/0529-packs-protocol-pack-parameterized.sx",
     "examples/packs/a-slice-variadic-converts-each-argument-to-its-element.sx",
+    "examples/http/a-router-pattern-with-a-segment-after-its-star-panics.sx",
     "examples/errors/1029-errors-failable-default-chain-propagate.sx",
     "examples/errors/1026-errors-failable-main.sx",
     "examples/errors/1033-errors-caller-site.sx",
@@ -1617,7 +1971,8 @@ for src in cases:
         print(f"FAIL [extra boot] {src}: {rb.stderr.strip()}", file=sys.stderr)
         sys.exit(1)
     orun = subprocess.run([oracle_bin], capture_output=True, timeout=15)
-    oracle_results[base] = (orun.returncode, orun.stdout)
+    orc = (128 - orun.returncode) if orun.returncode < 0 else orun.returncode
+    oracle_results[base] = (orc, orun.stdout)
     names.append(base)
 
 runner_py = """
@@ -1635,7 +1990,8 @@ with tempfile.TemporaryDirectory() as td:
         os.chmod(p, 0o755)
         base = name[:-len(sfx)]
         r = subprocess.run([p], capture_output=True, timeout=10)
-        res[base] = [r.returncode, base64.b64encode(r.stdout).decode()]
+        rc = (128 - r.returncode) if r.returncode < 0 else r.returncode
+        res[base] = [rc, base64.b64encode(r.stdout).decode()]
     print(json.dumps(res))
 """
 
@@ -1713,11 +2069,15 @@ def compile_one(item):
     of = os.path.join(exp_dir, base + ".stdout")
     exp_rc = int(open(ef).read().strip()) if (os.path.exists(ef) and open(ef).read().strip()) else 0
     exp_err = open(sf).read().strip() if os.path.exists(sf) else ""
+    linux_target = "aarch64-linux" if arch == "arm64" else "x86_64-linux"
     oracle_built = False
     oracle_bin = os.path.join(oracle_dir, key)
     if exp_rc != 0 or exp_err:
-        rp = subprocess.run([sx_bin, "build", src, "-o", oracle_bin], capture_output=True, text=True, timeout=30)
-        oracle_built = True
+        if host_os == "linux":
+            rp = subprocess.run([sx_bin, "build", src, "-o", oracle_bin], capture_output=True, text=True, timeout=30)
+            oracle_built = True
+        else:
+            rp = subprocess.run([sx_bin, "ir-bin", "--target", linux_target, src, "-o", oracle_bin + ".sir"], capture_output=True, text=True, timeout=30)
         if rp.returncode != 0:
             err = (rp.stderr.strip() or rp.stdout.strip()).splitlines()[0] if (rp.stderr.strip() or rp.stdout.strip()) else ""
             return ("invalid_accept", d, base, rp.returncode, err[:160])
@@ -1725,6 +2085,10 @@ def compile_one(item):
         if not oracle_built:
             rp = subprocess.run([sx_bin, "build", src, "-o", oracle_bin], capture_output=True, text=True, timeout=30)
             if rp.returncode != 0:
+                if host_os != "linux":
+                    rp_lin = subprocess.run([sx_bin, "ir-bin", "--target", linux_target, src, "-o", oracle_bin + ".sir"], capture_output=True, text=True, timeout=30)
+                    if rp_lin.returncode == 0:
+                        return ("skip_target", d, base, 0, "")
                 err = (rp.stderr.strip() or rp.stdout.strip()).splitlines()[0] if (rp.stderr.strip() or rp.stdout.strip()) else ""
                 return ("invalid_accept", d, base, rp.returncode, err[:160])
         if os.path.exists(oracle_bin):

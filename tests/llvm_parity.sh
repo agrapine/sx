@@ -236,6 +236,9 @@ echo "llvm_parity [cross-target x86_64/aarch64-linux -O0/-O2]: ${cross_ok}/${cro
 # Cross-target emit-ll parity across all supported target shorthands and triples.
 "$SX_BIN" build compiler/driver/main.sx -o "$work/sx-boot" >/dev/null
 cat > "$work/target_probe.sx" << 'EOF'
+inline if @host.os == .android {
+    ProbeActivity :: @JniClass("co/example/ProbeActivity", main = true) { }
+}
 main :: () -> i32 {
     inline if @host.os == .ios and @host.isSimulator and @host.arch == .aarch64 { return 11; }
     inline if @host.os == .ios and @host.isSimulator and @host.arch == .x86_64 { return 12; }
@@ -294,6 +297,36 @@ for spec in \
     probe_ok=$((probe_ok + 1))
 done
 echo "llvm_parity [sx-boot emit-ll target matrix]: ${probe_ok}/${probe_ok} targets verified OK"
+
+# sx-boot emit-ll FFI lowering checks (JNI, extern Obj-C, Android Activity, negative diagnostic).
+boot_ffi_ok=0
+for spec in \
+    "|examples/ffi-jni/1408-ffi-jni-call-09-static.sx" \
+    "|examples/ffi-objc/1328-ffi-objc-call-02-void-return.sx" \
+    "android|examples/ffi-jni/1423-ffi-jni-main-01-emit.sx"; do
+    IFS='|' read -r f_tgt f_src <<< "$spec"
+    fid="$(printf '%s' "$f_src" | tr '/.-' '___')"
+    f_ll="$work/boot_ffi_${fid}.ll"
+    if [ -n "$f_tgt" ]; then
+        SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --target "$f_tgt" "$f_src" -o "$f_ll"
+    else
+        SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll "$f_src" -o "$f_ll"
+    fi
+    if [ -n "$OPT" ]; then
+        "$OPT" --passes=verify -disable-output "$f_ll"
+    fi
+    boot_ffi_ok=$((boot_ffi_ok + 1))
+done
+set +e
+SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll examples/ffi-jni/1410-ffi-jni-call-11-unsupported-return-diag.sx -o "$work/boot_ffi_neg.ll" >/dev/null 2>&1
+neg_rc=$?
+set -e
+if [ "$neg_rc" -eq 0 ]; then
+    echo "FAIL sx-boot emit-ll FFI negative: expected non-zero exit on 1410-ffi-jni-call-11-unsupported-return-diag.sx" >&2
+    exit 1
+fi
+boot_ffi_ok=$((boot_ffi_ok + 1))
+echo "llvm_parity [sx-boot emit-ll FFI]: ${boot_ffi_ok}/${boot_ffi_ok} checks OK"
 
 # Cross-target sx-llvm corpus verification.
 matrix_ok=0
