@@ -2563,13 +2563,36 @@ fn finishScannedDecls(self: *Lowering, decls: []const *const Node) void {
     // initializer has been folded — so each brace group is already the
     // aggregate or the trailing block wherever a registration pass reads it.
     self.settleModuleJuxtapositions(decls);
+    const DeferredDeclKind = enum {
+        untyped_struct_const,
+        typed_inferred_const,
+        array_const,
+        typed_inferred_global,
+    };
+    const DeferredDecl = struct {
+        decl: *const Node,
+        kind: DeferredDeclKind,
+        done: bool = false,
+    };
+    var deferred = std.ArrayList(DeferredDecl).empty;
+    defer deferred.deinit(self.alloc);
+
     for (decls) |decl| {
         if (decl.data != .const_decl) continue;
         const cd = decl.data.const_decl;
         if (cd.type_annotation != null) continue;
         self.setDeclarationContext(decl);
         switch (cd.value.data) {
-            .struct_literal, .cast_expr => {},
+            .struct_literal => {
+                const ty = self.inferExprType(cd.value);
+                if (ty == .unresolved) {
+                    deferred.append(self.alloc, .{ .decl = decl, .kind = .untyped_struct_const }) catch @panic("out of memory");
+                    continue;
+                }
+                self.putModuleConst(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, .{ .value = cd.value, .ty = ty });
+                continue;
+            },
+            .cast_expr => {},
             // A value member of a type (`Mode.b`, `S.K`, `i32.max`) is a compile-time constant.
             .field_access => |fa| {
                 if (self.inferExprType(fa.object) != .type_value) continue;
@@ -2589,27 +2612,122 @@ fn finishScannedDecls(self: *Lowering, decls: []const *const Node) void {
     // in either declaration order.
     for (decls) |decl| {
         if (decl.data != .const_decl) continue;
+        const cd = &decl.data.const_decl;
         self.setDeclarationContext(decl);
-        self.registerTypedModuleConst(&decl.data.const_decl);
+        if (isInferredArrayAnnotation(cd.type_annotation) and isTypedModuleConstValue(cd.value)) {
+            if (self.resolveDeclTypeAnnotationQuiet(cd.type_annotation.?, cd.value) == .unresolved) {
+                deferred.append(self.alloc, .{ .decl = decl, .kind = .typed_inferred_const }) catch @panic("out of memory");
+                continue;
+            }
+        }
+        self.registerTypedModuleConst(cd);
     }
     for (decls) |decl| {
         self.setDeclarationContext(decl);
         switch (decl.data) {
-            .var_decl => self.registerTopLevelGlobal(&decl.data.var_decl),
+            .var_decl => |*vd| {
+                if (isInferredArrayAnnotation(vd.type_annotation) and self.resolveDeclTypeAnnotationQuiet(vd.type_annotation.?, vd.value) == .unresolved) {
+                    deferred.append(self.alloc, .{ .decl = decl, .kind = .typed_inferred_global }) catch @panic("out of memory");
+                } else {
+                    self.registerTopLevelGlobal(vd);
+                }
+            },
             // The STABLE AST field pointer, never the switch-capture copy:
             // `&cd` is a per-iteration stack temporary, so every declaration
             // in the loop would address the same identity.
             .const_decl => |cd| if (cd.value.data == .array_literal) {
-                if (!self.registerComptimeTypeList(&decl.data.const_decl)) self.registerConstArrayGlobal(&decl.data.const_decl);
+                if (!self.registerComptimeTypeList(&decl.data.const_decl)) {
+                    if (resolveConstArrayTypeQuiet(self, &decl.data.const_decl) == .unresolved) {
+                        deferred.append(self.alloc, .{ .decl = decl, .kind = .array_const }) catch @panic("out of memory");
+                    } else {
+                        self.registerConstArrayGlobal(&decl.data.const_decl);
+                    }
+                }
             } else if (cd.value.data == .struct_literal) {
-                self.registerComptimeTypeListAlias(&decl.data.const_decl);
-                self.maybeRegisterConstStructGlobal(&decl.data.const_decl);
+                if (!hasDeferredDecl(deferred.items, decl)) {
+                    self.registerComptimeTypeListAlias(&decl.data.const_decl);
+                    self.maybeRegisterConstStructGlobal(&decl.data.const_decl);
+                }
             } else if (constHasStorage(&decl.data.const_decl)) {
-                registerConstScalarGlobal(self, &decl.data.const_decl);
-            } else {
+                if (!hasDeferredDecl(deferred.items, decl)) {
+                    registerConstScalarGlobal(self, &decl.data.const_decl);
+                }
+            } else if (!hasDeferredDecl(deferred.items, decl)) {
                 self.registerComptimeTypeListAlias(&decl.data.const_decl);
             },
             else => {},
+        }
+    }
+    if (deferred.items.len > 0) {
+        var resolved_any = true;
+        while (resolved_any) {
+            resolved_any = false;
+            registerConstAliases(self, decls);
+            for (deferred.items) |*entry| {
+                if (entry.done) continue;
+                self.setDeclarationContext(entry.decl);
+                switch (entry.kind) {
+                    .untyped_struct_const => {
+                        const cd = &entry.decl.data.const_decl;
+                        const ty = self.inferExprType(cd.value);
+                        if (ty == .unresolved) continue;
+                        self.putModuleConst(self.declId(.{ .const_decl = cd }, entry.decl.source_file), cd.name, .{ .value = cd.value, .ty = ty });
+                        self.registerComptimeTypeListAlias(cd);
+                        self.maybeRegisterConstStructGlobal(cd);
+                        entry.done = true;
+                        resolved_any = true;
+                    },
+                    .typed_inferred_const => {
+                        const cd = &entry.decl.data.const_decl;
+                        if (self.resolveDeclTypeAnnotationQuiet(cd.type_annotation.?, cd.value) == .unresolved) continue;
+                        self.registerTypedModuleConst(cd);
+                        if (cd.value.data == .struct_literal) {
+                            self.registerComptimeTypeListAlias(cd);
+                            self.maybeRegisterConstStructGlobal(cd);
+                        } else if (constHasStorage(cd)) {
+                            registerConstScalarGlobal(self, cd);
+                        } else {
+                            self.registerComptimeTypeListAlias(cd);
+                        }
+                        entry.done = true;
+                        resolved_any = true;
+                    },
+                    .array_const => {
+                        const cd = &entry.decl.data.const_decl;
+                        if (resolveConstArrayTypeQuiet(self, cd) == .unresolved) continue;
+                        self.registerConstArrayGlobal(cd);
+                        entry.done = true;
+                        resolved_any = true;
+                    },
+                    .typed_inferred_global => {
+                        const vd = &entry.decl.data.var_decl;
+                        if (self.resolveDeclTypeAnnotationQuiet(vd.type_annotation.?, vd.value) == .unresolved) continue;
+                        self.registerTopLevelGlobal(vd);
+                        entry.done = true;
+                        resolved_any = true;
+                    },
+                }
+            }
+        }
+        for (deferred.items) |entry| {
+            if (entry.done) continue;
+            self.setDeclarationContext(entry.decl);
+            switch (entry.kind) {
+                .untyped_struct_const => {
+                    const cd = &entry.decl.data.const_decl;
+                    const sl = &cd.value.data.struct_literal;
+                    if (isInferredArrayAnnotation(sl.type_expr)) {
+                        _ = self.resolveInferredArrayFromStructLiteral(sl.type_expr.?, sl, true);
+                        continue;
+                    }
+                    self.putModuleConst(self.declId(.{ .const_decl = cd }, entry.decl.source_file), cd.name, .{ .value = cd.value, .ty = .unresolved });
+                    self.registerComptimeTypeListAlias(cd);
+                    self.maybeRegisterConstStructGlobal(cd);
+                },
+                .typed_inferred_const => self.registerTypedModuleConst(&entry.decl.data.const_decl),
+                .array_const => self.registerConstArrayGlobal(&entry.decl.data.const_decl),
+                .typed_inferred_global => self.registerTopLevelGlobal(&entry.decl.data.var_decl),
+            }
         }
     }
     refreshExpressionConstTypes(self, decls);
@@ -2875,6 +2993,37 @@ fn enterValueConst(self: *Lowering, decl: *const Node) ?*const ast.ConstDecl {
     }
 }
 
+fn isInferredArrayAnnotation(ta: ?*const Node) bool {
+    const node = ta orelse return false;
+    return node.data == .array_type_expr and node.data.array_type_expr.length == null;
+}
+
+fn isTypedModuleConstValue(value: *const Node) bool {
+    return switch (value.data) {
+        .int_literal, .float_literal, .bool_literal, .string_literal, .char_literal, .undef_literal, .default_value, .null_literal, .enum_literal, .binary_op, .unary_op, .struct_literal, .cast_expr, .identifier, .field_access, .index_expr => true,
+        .call => Lowering.layoutQuery(value) != null,
+        else => false,
+    };
+}
+
+fn hasDeferredDecl(items: anytype, decl: *const Node) bool {
+    for (items) |entry| if (entry.decl == decl) return true;
+    return false;
+}
+
+fn resolveConstArrayTypeQuiet(self: *Lowering, cd: *const ast.ConstDecl) TypeId {
+    const mute = Lowering.Mute.enter(self);
+    defer mute.restore();
+    const al = &cd.value.data.array_literal;
+    if (cd.type_annotation) |ta| {
+        const ty = self.resolveDeclTypeAnnotationQuiet(ta, cd.value);
+        if (ty == .unresolved) return .unresolved;
+        if (self.expandedElementCount(al.elements, false) == null) return .unresolved;
+        return ty;
+    }
+    return self.arrayLiteralType(al) catch .unresolved;
+}
+
 /// Register a typed module-level value constant (`AF_INET :i32: 2`). Run in
 /// scanDecls pass 2 (after `resolveForwardIdentifierAliases`) so a forward
 /// identifier alias in the annotation (`A :: B; B :: i32; K : A : 42;`)
@@ -2882,11 +3031,7 @@ fn enterValueConst(self: *Lowering, decl: *const Node) ?*const ast.ConstDecl {
 /// would otherwise mistype the constant.
 pub fn registerTypedModuleConst(self: *Lowering, cd: *const ast.ConstDecl) void {
     const ta = cd.type_annotation orelse return;
-    switch (cd.value.data) {
-        .int_literal, .float_literal, .bool_literal, .string_literal, .char_literal, .undef_literal, .default_value, .null_literal, .enum_literal, .binary_op, .unary_op, .struct_literal, .cast_expr, .identifier, .field_access, .index_expr => {},
-        .call => if (Lowering.layoutQuery(cd.value) == null) return,
-        else => return,
-    }
+    if (!isTypedModuleConstValue(cd.value)) return;
     const ty = self.resolveDeclTypeAnnotation(ta, cd.value);
     // An unresolvable annotation is already diagnosed by the type resolver;
     // don't pile a bogus type-mismatch on top, and don't leave the pass-0

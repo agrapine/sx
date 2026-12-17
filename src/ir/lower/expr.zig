@@ -3237,6 +3237,8 @@ pub fn expandedFieldInitCount(self: *Lowering, inits: []const ast.StructFieldIni
 }
 
 pub fn resolveInferredArrayFromStructLiteral(self: *Lowering, te: *const Node, sl: *const ast.StructLiteral, diagnose: bool) ?TypeId {
+    const mute = if (!diagnose) Lowering.Mute.enter(self) else null;
+    defer if (mute) |m| m.restore();
     const at = te.data.array_type_expr;
     const elem = self.resolveTypeWithBindings(at.element_type);
     if (elem == .unresolved) return null;
@@ -3247,12 +3249,22 @@ pub fn resolveInferredArrayFromStructLiteral(self: *Lowering, te: *const Node, s
 }
 
 pub fn resolveDeclTypeAnnotation(self: *Lowering, ta: *const Node, init: ?*const Node) TypeId {
+    return resolveDeclTypeAnnotationInner(self, ta, init, true);
+}
+
+pub fn resolveDeclTypeAnnotationQuiet(self: *Lowering, ta: *const Node, init: ?*const Node) TypeId {
+    const mute = Lowering.Mute.enter(self);
+    defer mute.restore();
+    return resolveDeclTypeAnnotationInner(self, ta, init, false);
+}
+
+fn resolveDeclTypeAnnotationInner(self: *Lowering, ta: *const Node, init: ?*const Node, diagnose: bool) TypeId {
     if (ta.data != .array_type_expr or ta.data.array_type_expr.length != null) {
         return self.resolveType(ta);
     }
     const at = ta.data.array_type_expr;
     const val = init orelse {
-        self.refuseInferredArrayLength(ta.span);
+        if (diagnose) self.refuseInferredArrayLength(ta.span);
         return .unresolved;
     };
     const elem = self.resolveTypeWithBindings(at.element_type);
@@ -3260,24 +3272,26 @@ pub fn resolveDeclTypeAnnotation(self: *Lowering, ta: *const Node, init: ?*const
 
     switch (val.data) {
         .array_literal => |al| {
-            const count = expandedElementCount(self, al.elements, true) orelse return .unresolved;
+            const count = expandedElementCount(self, al.elements, diagnose) orelse return .unresolved;
             const ty = self.module.types.arrayOfSentinel(elem, count, at.sentinel);
-            self.checkTerminatorFits(ta, ty);
+            if (diagnose) self.checkTerminatorFits(ta, ty);
             return ty;
         },
         .struct_literal => |sl| {
             const is_anon = sl.struct_name == null and sl.type_expr == null;
             const is_array_head = sl.type_expr != null and sl.type_expr.?.data == .array_type_expr;
             if (is_anon or is_array_head) {
-                const count = expandedFieldInitCount(self, sl.field_inits, true) orelse return .unresolved;
+                const count = expandedFieldInitCount(self, sl.field_inits, diagnose) orelse return .unresolved;
                 const ty = self.module.types.arrayOfSentinel(elem, count, at.sentinel);
-                self.checkTerminatorFits(ta, ty);
+                if (diagnose) self.checkTerminatorFits(ta, ty);
                 return ty;
             }
         },
         .undef_literal, .default_value => {
-            if (self.diagnostics) |d|
-                d.add(.err, "cannot infer array length for '[_]' from this initializer", val.span);
+            if (diagnose) {
+                if (self.diagnostics) |d|
+                    d.add(.err, "cannot infer array length for '[_]' from this initializer", val.span);
+            }
             return .unresolved;
         },
         else => {},
@@ -3285,25 +3299,31 @@ pub fn resolveDeclTypeAnnotation(self: *Lowering, ta: *const Node, init: ?*const
 
     if (self.untypedString(val)) |lit| {
         if (elem != .u8) {
-            if (self.diagnostics) |d|
-                d.add(.err, "cannot infer array length for '[_]' from a string when the element type is not 'u8'", val.span);
+            if (diagnose) {
+                if (self.diagnostics) |d|
+                    d.add(.err, "cannot infer array length for '[_]' from a string when the element type is not 'u8'", val.span);
+            }
             return .unresolved;
         }
         if (at.sentinel) |s| {
             if (s != 0) {
-                if (self.diagnostics) |d|
-                    d.add(.err, "cannot infer array length for '[_]' from a string with a non-zero sentinel", ta.span);
+                if (diagnose) {
+                    if (self.diagnostics) |d|
+                        d.add(.err, "cannot infer array length for '[_]' from a string with a non-zero sentinel", ta.span);
+                }
                 return .unresolved;
             }
         }
         const bytes = self.stringLiteralBytes(lit);
         const count = std.math.cast(u32, bytes.len) orelse {
-            if (self.diagnostics) |d|
-                d.add(.err, "array dimension does not fit in u32", val.span);
+            if (diagnose) {
+                if (self.diagnostics) |d|
+                    d.add(.err, "array dimension does not fit in u32", val.span);
+            }
             return .unresolved;
         };
         const ty = self.module.types.arrayOfSentinel(.u8, count, at.sentinel);
-        self.checkTerminatorFits(ta, ty);
+        if (diagnose) self.checkTerminatorFits(ta, ty);
         return ty;
     }
 
@@ -3318,13 +3338,15 @@ pub fn resolveDeclTypeAnnotation(self: *Lowering, ta: *const Node, init: ?*const
     if (!init_ty.isBuiltin() and self.module.types.get(init_ty) == .array) {
         const arr_len = self.module.types.get(init_ty).array.length;
         const ty = self.module.types.arrayOfSentinel(elem, arr_len, at.sentinel);
-        self.checkTerminatorFits(ta, ty);
+        if (diagnose) self.checkTerminatorFits(ta, ty);
         return ty;
     }
 
-    if (self.diagnostics) |d| {
-        if (init_ty != .unresolved or !d.hasErrors())
-            d.add(.err, "cannot infer array length for '[_]' from this initializer", val.span);
+    if (diagnose) {
+        if (self.diagnostics) |d| {
+            if (init_ty != .unresolved or !d.hasErrors())
+                d.add(.err, "cannot infer array length for '[_]' from this initializer", val.span);
+        }
     }
     return .unresolved;
 }
@@ -3442,6 +3464,8 @@ pub fn arrayLiteralType(self: *Lowering, al: *const ast.ArrayLiteral) error{ Not
 }
 
 fn arrayLiteralTypeInner(self: *Lowering, al: *const ast.ArrayLiteral, diagnose: bool) error{ NotAggregatePrefix, NoElementType }!TypeId {
+    const mute = if (!diagnose) Lowering.Mute.enter(self) else null;
+    defer if (mute) |m| m.restore();
     if (al.type_expr) |te| {
         if (te.data == .array_type_expr and te.data.array_type_expr.length == null) {
             const at = te.data.array_type_expr;

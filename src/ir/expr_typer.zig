@@ -547,10 +547,9 @@ pub const ExprTyper = struct {
                     // A `.X{ … }` head names a variant, never a type — what it
                     // builds is the contextual target's, settled below.
                     if (te.data != .enum_literal) {
-                        const ty = if (te.data == .array_type_expr and te.data.array_type_expr.length == null)
-                            self.l.resolveInferredArrayFromStructLiteral(te, &sl, false) orelse .unresolved
-                        else
-                            self.l.resolveTypeWithBindings(te);
+                        if (te.data == .array_type_expr and te.data.array_type_expr.length == null)
+                            return self.l.resolveInferredArrayFromStructLiteral(te, &sl, false) orelse .unresolved;
+                        const ty = self.l.resolveTypeWithBindings(te);
                         if (ty != .unresolved) return ty;
                     }
                 }

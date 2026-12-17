@@ -6568,6 +6568,7 @@ pub const Lowering = struct {
     pub const builtArrayLiteralType = lower_expr.builtArrayLiteralType;
     pub const resolveArrayLiteralType = lower_expr.resolveArrayLiteralType;
     pub const resolveDeclTypeAnnotation = lower_expr.resolveDeclTypeAnnotation;
+    pub const resolveDeclTypeAnnotationQuiet = lower_expr.resolveDeclTypeAnnotationQuiet;
     pub const resolveInferredArrayFromStructLiteral = lower_expr.resolveInferredArrayFromStructLiteral;
     pub const expandedElementCount = lower_expr.expandedElementCount;
     pub const expandedFieldInitCount = lower_expr.expandedFieldInitCount;

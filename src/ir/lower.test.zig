@@ -4673,6 +4673,8 @@ test "inferred array length lowers to concrete fixed arrays and rejects invalid 
             \\ZBYTES : [_:0]u8 : "hi";
             \\BASE : [_]i32 : .[1, 2];
             \\EXT : [_]i32 : .[ ..BASE, 3, 4 ];
+            \\BRACE_EXT :: [_]i32{ ..BASE, 5 };
+            \\DOT_EXT : [_]i32 : .{ ..BASE, 6 };
             \\RUN_ELEM :: @run {
             \\    x : [_]u8 = .[1, 3];
             \\    x[1]
@@ -4688,7 +4690,7 @@ test "inferred array length lowers to concrete fixed arrays and rejects invalid 
             \\main :: () -> i64 {
             \\    a := [_]u8.[1, 2, 3];
             \\    b : [_]u8 = a;
-            \\    BYTES.len + ZBYTES.len + EXT.len + b.len + (RUN_ELEM as i64) + RUN_ARR.len + (pick() as i64)
+            \\    BYTES.len + ZBYTES.len + EXT.len + BRACE_EXT.len + DOT_EXT.len + b.len + (RUN_ELEM as i64) + RUN_ARR.len + (pick() as i64)
             \\}
         ;
         var p = try parser.Parser.init(alloc, src);
@@ -4718,6 +4720,16 @@ test "inferred array length lowers to concrete fixed arrays and rejects invalid 
         try std.testing.expectEqual(@as(u32, 4), ext_info.array.length);
         try std.testing.expectEqual(TypeId.i32, ext_info.array.element);
 
+        const brace_ext_info = module.types.get(lowering.program_index.lookup(.module_const, "BRACE_EXT").?.ty);
+        try std.testing.expect(brace_ext_info == .array);
+        try std.testing.expectEqual(@as(u32, 3), brace_ext_info.array.length);
+        try std.testing.expectEqual(TypeId.i32, brace_ext_info.array.element);
+
+        const dot_ext_info = module.types.get(lowering.program_index.lookup(.module_const, "DOT_EXT").?.ty);
+        try std.testing.expect(dot_ext_info == .array);
+        try std.testing.expectEqual(@as(u32, 3), dot_ext_info.array.length);
+        try std.testing.expectEqual(TypeId.i32, dot_ext_info.array.element);
+
         try std.testing.expectEqual(TypeId.u8, lowering.program_index.lookup(.global, "RUN_ELEM").?.ty);
         const run_arr_info = module.types.get(lowering.program_index.lookup(.global, "RUN_ARR").?.ty);
         try std.testing.expect(run_arr_info == .array);
@@ -4731,6 +4743,8 @@ test "inferred array length lowers to concrete fixed arrays and rejects invalid 
         "A :: [_]i32;\nmain :: () {}",
         "main :: () { x : [_]i32; _ = x; }",
         "main :: () { x : [_][_]i32 = .[ .[1], .[2] ]; _ = x; }",
+        "G :: [_]i32{ ..123, 3 };\nmain :: () {}",
+        "G : [_]i32 : .{ ..123, 3 };\nmain :: () {}",
     };
     for (bad_sources) |src| {
         var p = try parser.Parser.init(alloc, src);
