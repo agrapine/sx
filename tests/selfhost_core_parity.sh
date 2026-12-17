@@ -1886,6 +1886,7 @@ cases = extra_cases + [
     "examples/types/a-global-default-keeps-a-view-into-the-global.sx",
     "examples/types/a-global-default-reads-another-global-through-its-address.sx",
     "examples/types/a-global-default-reads-another-whose-default-calls-extern.sx",
+    "examples/types/a-global-default-reads-through-a-build-block-with-extern.sx",
     "examples/types/a-global-default-reads-through-a-captured-global-pointer.sx",
     "examples/types/a-global-default-reads-through-a-closure-argument.sx",
     "examples/types/a-global-default-reads-through-a-closure-return.sx",
