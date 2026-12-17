@@ -22,6 +22,7 @@
 @import "compiler/sema/call.sx";
 @import "compiler/sema/open_set.sx";
 @import "compiler/sema/cpu.sx";
+@import "compiler/sema/ffi.sx";
 
 sema_expr :: scope {
     private inUntypedCastOperand : bool = false;
@@ -600,18 +601,7 @@ sema_expr :: scope {
             case .char_literal: |idx| return lowerCharLit(ctx, idx, expectedTy, modId, nid);
             case .string_literal: |idx| {
                 s := sema_ct.decodeStringLit(tree.stringLiterals.items[idx as i64]);
-                targetTy := ir_types.TYPE_STRING;
-                if et := expectedTy {
-                    eff := if ctx.irMod.types.kindOf(et) == .optional then ctx.irMod.types.types.items[et as i64].elemTy else et;
-                    ek := ctx.irMod.types.kindOf(eff);
-                    if ek == .many_pointer or ek == .pointer or eff == ir_types.TYPE_STRING_Z {
-                        targetTy = eff;
-                    } else if ek == .slice and ctx.irMod.types.types.items[eff as i64].elemTy == ir_types.TYPE_U8 {
-                        if sent := ctx.irMod.types.meta.items[eff as i64].sentinel {
-                            if sent == 0 { targetTy = eff; }
-                        }
-                    }
-                }
+                targetTy := sema_coerce.strLiteralTargetTy(*ctx.irMod.types, expectedTy);
                 return sema_ctx.ExprVal{ ref = ctx.builder.constString(targetTy, s), ty = targetTy, comptimeVal = .str_v(s) };
             }
             case .null_literal: {
@@ -906,6 +896,7 @@ sema_expr :: scope {
             case .lambda: |idx| return sema_closure.lowerLambda(ctx, idx, expectedTy, modId, nid);
             case .asm_expr: |idx| return lowerAsmExpr(ctx, idx, expectedTy, modId, scopeId, nid);
             case .cpu_has: |idx| return sema_cpu.lowerCpuHas(ctx, idx, modId, nid);
+            case .ffi_intrinsic_call: |idx| return sema_ffi.lowerFfiIntrinsicCall(ctx, idx, modId, nid);
             else: return lowerLeafExpr(ctx, nid, expectedTy, modId, scopeId);
         }
     }
@@ -1054,7 +1045,7 @@ sema_expr :: scope {
                         else: {}
                     }
                 }
-                return lowerDeclValue(ctx, ld, expectedTy, modId, nid);
+                return lowerDeclValueWithSubst(ctx, ld, *lv.localSubst, expectedTy, modId, nid);
             }
             match lv.comptimeVal {
                 case .none: {}
@@ -1090,6 +1081,11 @@ sema_expr :: scope {
     }
 
     lowerDeclValue :: (ctx: *sema_ctx.SemaCtx, d: symbols.DeclEntry, expectedTy: ?u32, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
+        emptySub := sema_ctx.TypeSubst{};
+        return lowerDeclValueWithSubst(ctx, d, *emptySub, expectedTy, modId, nid);
+    }
+
+    private lowerDeclValueWithSubst :: (ctx: *sema_ctx.SemaCtx, d: symbols.DeclEntry, fnSub: *sema_ctx.TypeSubst, expectedTy: ?u32, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
         fd := sema_types.followDeclAlias(ctx, d) ?? {
             ctx.setErrAt(modId, nid, concat("cyclic alias: ", d.name));
             return null;
@@ -1222,8 +1218,7 @@ sema_expr :: scope {
                     }
                     else: {}
                 }
-                emptySub := sema_ctx.TypeSubst{};
-                fid := sema_decl.ensureFunction(ctx, fd.modId, fd.scopeId, fd.nodeId, *emptySub, null) ?? return null;
+                fid := sema_decl.ensureFunction(ctx, fd.modId, fd.scopeId, fd.nodeId, fnSub, null) ?? return null;
                 if ctx.irMod.funcs.items[fid as i64].llvmIntrinsic != null {
                     sema_cpu.refuseIntrinsicFuncRef(ctx, modId, nid, fd.name);
                     return null;
@@ -1272,6 +1267,15 @@ sema_expr :: scope {
                 return sema_ctx.ExprVal{ ref = ctx.builder.constType(tid), ty = ir_types.TYPE_TYPE_VALUE, comptimeVal = .type_v(tid) };
             }
             case .enum_d: {
+                emptyArgs : [0]u32 = .[];
+                emptySub := sema_ctx.TypeSubst{};
+                tid := sema_types.resolveDeclAsType(ctx, fd, emptyArgs[0..0], *emptySub) ?? {
+                    if !ctx.hasErr() { ctx.setErrAt(modId, nid, concat("unresolved type: ", fd.name)); }
+                    return null;
+                };
+                return sema_ctx.ExprVal{ ref = ctx.builder.constType(tid), ty = ir_types.TYPE_TYPE_VALUE, comptimeVal = .type_v(tid) };
+            }
+            case .runtime_class_d: {
                 emptyArgs : [0]u32 = .[];
                 emptySub := sema_ctx.TypeSubst{};
                 tid := sema_types.resolveDeclAsType(ctx, fd, emptyArgs[0..0], *emptySub) ?? {
@@ -2314,6 +2318,12 @@ sema_expr :: scope {
     }
 
     lowerFieldAccessOnVal :: (ctx: *sema_ctx.SemaCtx, ov: sema_ctx.ExprVal, fa: ast.FieldAccess, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
+        if slice.equal(fa.field, "class") and sema_ffi.isObjcClassPointer(ctx, ov.ty) {
+            return sema_ffi.lowerObjcObjectClass(ctx, ov);
+        }
+        if prop := sema_ffi.findRuntimePropertyOnPointer(ctx, ov.ty, fa.field) {
+            return sema_ffi.lowerObjcPropertyGetter(ctx, ov, prop, modId, nid);
+        }
         objTy := ov.ty;
         objRef := ov.ref;
         objAddr := ov.addrRef;
@@ -4056,7 +4066,7 @@ sema_expr :: scope {
     }
 
     private isTypeDeclKind :: (k: symbols.DeclKind) -> bool {
-        return k == .struct_d or k == .enum_d or k == .union_d or k == .error_set_d or k == .interface_d or k == .open_set_d;
+        return k == .struct_d or k == .enum_d or k == .union_d or k == .error_set_d or k == .interface_d or k == .open_set_d or k == .runtime_class_d;
     }
 
     private isTypeConstructorCall :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, cIdx: u32) -> bool {
