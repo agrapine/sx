@@ -20,6 +20,7 @@
 @import "compiler/sema/cpu.sx";
 @import "compiler/sema/build_block.sx";
 @import "compiler/sema/ffi.sx";
+@import "compiler/sema/objc_class.sx";
 
 sema_decl :: scope {
     private registerGlobal :: (
@@ -1776,6 +1777,7 @@ sema_decl :: scope {
                         return ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
                     }
                     if pt := sema_ffi.inferObjcPropertyType(ctx, ot, fa.field) { return pt; }
+                    if st := sema_objc_class.inferStateFieldType(ctx, ot, fa.field) { return st; }
                     if ft := inferFieldAccessOnType(*ctx.irMod.types, ot, fa) { return ft; }
                 }
                 if path := sema_types.extractDotPath(tree, nid) {
@@ -2890,6 +2892,46 @@ sema_decl :: scope {
         isFailableMain: bool = false;
     }
 
+    private buildDisplayName :: (ctx: *sema_ctx.SemaCtx, fd: ast.FnDecl, subst: *sema_ctx.TypeSubst, packArgTys: []u32, overrideName: ?string, isMain: bool) -> string {
+        if isMain { return "main"; }
+        if ov := overrideName { return ov; }
+        hasTySubst := false;
+        i : i64 = 0;
+        while i < subst.items.len {
+            if subst.items.items[i].kind == .ty_b and subst.items.items[i].ty != null {
+                hasTySubst = true;
+                break;
+            }
+            i += 1;
+        }
+        if !hasTySubst and packArgTys.len == 0 {
+            return fd.name;
+        }
+        buf := List(u8).withCapacity(fd.name.len + 32);
+        ir_types.appendStr(*buf, fd.name);
+        i = 0;
+        while i < subst.items.len {
+            sb := subst.items.items[i];
+            if sb.kind == .ty_b {
+                if tid := sb.ty {
+                    ir_types.appendStr(*buf, "__");
+                    ir_types.appendStr(*buf, ctx.irMod.types.formatTypeName(tid));
+                }
+            }
+            i += 1;
+        }
+        if packArgTys.len > 0 {
+            ir_types.appendStr(*buf, "__pack");
+            pi : i64 = 0;
+            while pi < packArgTys.len {
+                buf.append('_');
+                ir_types.appendStr(*buf, ctx.irMod.types.formatTypeName(packArgTys[pi]));
+                pi += 1;
+            }
+        }
+        return buf.items;
+    }
+
     private declareSpecializedFunction :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, fnNodeId: ast.NodeId, fd: ast.FnDecl, subst: *sema_ctx.TypeSubst, packArgTys: []u32, overrideName: ?string, key: string) -> ?DeclaredFn {
         if fd.abi == .win64_abi and ctx.graph.target.arch != .x86_64 {
             ctx.setErrAt(modId, fnNodeId, "'@abi(.win64)' is the Microsoft x64 convention, and the target is not x86-64");
@@ -3078,10 +3120,13 @@ sema_decl :: scope {
                 }
                 userFid := ctx.irMod.declareFunc("__sx_user_main", userParams.items, rty, userHasCtx, .default_cc, .internal);
                 ctx.syncFuncInfo(userFid, "__sx_user_main", userParams.items, rty, userHasCtx, false, false);
-                ctx.funcs.items[userFid as i64].modId = modId;
-                ctx.funcs.items[userFid as i64].scopeId = scopeId;
-                ctx.funcs.items[userFid as i64].nodeId = fnNodeId;
-                ctx.funcs.items[userFid as i64].subst = subst.clone();
+                ctx.funcs.items[userFid].modId = modId;
+                ctx.funcs.items[userFid].scopeId = scopeId;
+                ctx.funcs.items[userFid].nodeId = fnNodeId;
+                ctx.funcs.items[userFid].sourceModId = modId;
+                ctx.funcs.items[userFid].sourceName = "main";
+                ctx.funcs.items[userFid].declSpanStart = tree.nodes.items[fnNodeId].span.start;
+                ctx.funcs.items[userFid].subst = subst.clone();
                 userParams.deinit();
 
                 noParams : [0]sir.ParamRec = .[];
@@ -3150,15 +3195,16 @@ sema_decl :: scope {
                     ctx.builder.condBr(hasErr, errBlk, noArgs[0..0], okBlk, noArgs[0..0]);
 
                     ctx.builder.switchToBlock(errBlk);
-                    wFid := ctx.ensureWriteExtern();
-                    errMsg := "error: unhandled error reached main\n";
-                    sRef := ctx.builder.constString(ir_types.TYPE_STRING, errMsg);
-                    pU8 := ctx.irMod.types.manyPointerTo(ir_types.TYPE_U8, null);
-                    pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
-                    dp := ctx.builder.dataPtr(pU8, sRef);
-                    vp := ctx.builder.conv(.bitcast, dp, pU8, pVoid);
-                    wArgs : [3]u32 = .[ ctx.builder.constInt(ir_types.TYPE_I32, 2), vp, ctx.builder.constInt(ir_types.TYPE_I64, errMsg.len) ];
-                    _ = ctx.builder.call(ir_types.TYPE_ISIZE, wFid, wArgs[0..3]);
+                    isFreestanding := ctx.graph.target.os == .none or ctx.graph.target.os == .sox or ctx.graph.target.os == .uefi;
+                    if !isFreestanding {
+                        errNm := ctx.builder.unOp(.error_name_get, ir_types.TYPE_STRING, errRef);
+                        pU8 := ctx.irMod.types.manyPointerTo(ir_types.TYPE_U8, null);
+                        dp := ctx.builder.dataPtr(pU8, errNm);
+                        nLen := ctx.builder.length(ir_types.TYPE_I64, errNm);
+                        repFid := ctx.ensureTraceReportExtern();
+                        rArgs : [3]u32 = .[ tagVal, dp, nLen ];
+                        _ = ctx.builder.call(ir_types.TYPE_VOID, repFid, rArgs[0..3]);
+                    }
                     ctx.builder.ret(ctx.builder.constInt(ir_types.TYPE_I32, 1));
 
                     ctx.builder.switchToBlock(okBlk);
@@ -3191,6 +3237,9 @@ sema_decl :: scope {
         cc := if fd.abi == .win64_abi then sir.CallConv.win64 else if isCAbi then sir.CallConv.c_cc else sir.CallConv.default_cc;
         lk := if isMain or isJniEntry or fd.linkage == .export_link then sir.Linkage.external else sir.Linkage.internal;
 
+        dispName := buildDisplayName(ctx, fd, subst, packArgTys, overrideName, isMain);
+        fnSpanStart := tree.nodes.items[fnNodeId].span.start;
+
         if fd.linkage == .export_link {
             if csIdx := ctx.cSymByName.get(irName) {
                 cs : *sema_ctx.CSymSig = *ctx.cSymSigs.items[csIdx as i64];
@@ -3216,11 +3265,14 @@ sema_decl :: scope {
                             epi += 1;
                         }
                         ctx.syncFuncInfo(existingFid, irName, irParams.items, rty, hasCtx, false, fd.is_c_variadic);
-                        ctx.funcs.items[existingFid as i64].modId = modId;
-                        ctx.funcs.items[existingFid as i64].scopeId = scopeId;
-                        ctx.funcs.items[existingFid as i64].nodeId = fnNodeId;
-                        ctx.funcs.items[existingFid as i64].subst = subst.clone();
-                        ctx.funcs.items[existingFid as i64].bodyLowered = false;
+                        ctx.funcs.items[existingFid].modId = modId;
+                        ctx.funcs.items[existingFid].scopeId = scopeId;
+                        ctx.funcs.items[existingFid].nodeId = fnNodeId;
+                        ctx.funcs.items[existingFid].sourceModId = modId;
+                        ctx.funcs.items[existingFid].sourceName = dispName;
+                        ctx.funcs.items[existingFid].declSpanStart = fnSpanStart;
+                        ctx.funcs.items[existingFid].subst = subst.clone();
+                        ctx.funcs.items[existingFid].bodyLowered = false;
                         sema_cpu.applyFnDeclCpuFeatures(ctx, modId, fd, existingFid);
                         ctx.funcByKey.put(key, existingFid);
                         irParams.deinit();
@@ -3235,10 +3287,13 @@ sema_decl :: scope {
                 sema_cpu.applyFnDeclCpuFeatures(ctx, modId, fd, fid);
                 cs.fid = fid;
                 ctx.syncFuncInfo(fid, irName, irParams.items, rty, hasCtx, false, fd.is_c_variadic);
-                ctx.funcs.items[fid as i64].modId = modId;
-                ctx.funcs.items[fid as i64].scopeId = scopeId;
-                ctx.funcs.items[fid as i64].nodeId = fnNodeId;
-                ctx.funcs.items[fid as i64].subst = subst.clone();
+                ctx.funcs.items[fid].modId = modId;
+                ctx.funcs.items[fid].scopeId = scopeId;
+                ctx.funcs.items[fid].nodeId = fnNodeId;
+                ctx.funcs.items[fid].sourceModId = modId;
+                ctx.funcs.items[fid].sourceName = dispName;
+                ctx.funcs.items[fid].declSpanStart = fnSpanStart;
+                ctx.funcs.items[fid].subst = subst.clone();
                 ctx.funcByKey.put(key, fid);
                 irParams.deinit();
                 return DeclaredFn{ fid = fid, packStartRef = packStartRef, isMain = isMain, retTyPending = retTyPending, retIsGeneric = retIsGeneric };
@@ -3252,10 +3307,13 @@ sema_decl :: scope {
             registerCSym(ctx, irName, irParams.items, rty, fd.is_c_variadic, fid);
         }
         ctx.syncFuncInfo(fid, irName, irParams.items, rty, hasCtx, false, fd.is_c_variadic);
-        ctx.funcs.items[fid as i64].modId = modId;
-        ctx.funcs.items[fid as i64].scopeId = scopeId;
-        ctx.funcs.items[fid as i64].nodeId = fnNodeId;
-        ctx.funcs.items[fid as i64].subst = subst.clone();
+        ctx.funcs.items[fid].modId = modId;
+        ctx.funcs.items[fid].scopeId = scopeId;
+        ctx.funcs.items[fid].nodeId = fnNodeId;
+        ctx.funcs.items[fid].sourceModId = modId;
+        ctx.funcs.items[fid].sourceName = dispName;
+        ctx.funcs.items[fid].declSpanStart = fnSpanStart;
+        ctx.funcs.items[fid].subst = subst.clone();
         ctx.funcByKey.put(key, fid);
         irParams.deinit();
         return DeclaredFn{ fid = fid, packStartRef = packStartRef, isMain = isMain, retTyPending = retTyPending, retIsGeneric = retIsGeneric };
@@ -3501,6 +3559,11 @@ sema_decl :: scope {
         };
 
         _ = ctx.builder.enterFunction(fid);
+        fnSp := tree.nodes.items[fnNodeId].span;
+        if fnSp.start != 0 or fnSp.len != 0 {
+            ctx.builder.spanStart = fnSp.start;
+            ctx.builder.spanEnd = fnSp.end();
+        }
         noTys : [0]u32 = .[];
         entryBlk := ctx.builder.appendBlock("entry", noTys[0..0]);
         ctx.builder.switchToBlock(entryBlk);

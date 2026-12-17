@@ -4,6 +4,8 @@ layout :: scope {
     @import "modules/std.sx";
     @import "modules/std/slice.sx";
     @import "compiler/ir/sir.sx";
+    @import "compiler/cpu_features.sx";
+    @import "compiler/cpu_probe_tables.sx";
 
     RT_TLS_SLOTS            : u64 : 64;
     RT_ALLOC_HDR_SIZE       : u64 : 16;
@@ -17,7 +19,13 @@ layout :: scope {
     RT_TLS_NEXT_OFF         : u64 : RT_HEAP_END_OFF + 8;
     RT_TLS_VALS_OFF         : u64 : RT_TLS_NEXT_OFF + 8;
     RT_FREELISTS_OFF        : u64 : RT_TLS_VALS_OFF + RT_TLS_SLOTS * 8;
-    RT_BSS_SIZE             : u64 : RT_FREELISTS_OFF + RT_ALLOC_CLASSES * 8;
+    RT_HWCAP_OFF            : u64 : RT_FREELISTS_OFF + RT_ALLOC_CLASSES * 8;
+    RT_HWCAP2_OFF           : u64 : RT_HWCAP_OFF + 8;
+    RT_CPU_PROBED_OFF       : u64 : RT_HWCAP2_OFF + 8;
+    RT_CPU_W0_OFF           : u64 : RT_CPU_PROBED_OFF + 8;
+    RT_CPU_W1_OFF           : u64 : RT_CPU_W0_OFF + 8;
+    RT_CPU_W2_OFF           : u64 : RT_CPU_W1_OFF + 8;
+    RT_BSS_SIZE             : u64 : RT_CPU_W2_OFF + 8;
 
     DataRelocKind :: enum u8 {
         func_addr = 0;
@@ -142,8 +150,9 @@ layout :: scope {
             case .float: writeIntAt(*img.data, baseOff, sz, @reinterpret(u64, cv.intVal));
             case .boolean: writeIntAt(*img.data, baseOff, sz, cv.intVal as u64);
             case .string_val: {
-                if sir.typeKind(m, ty) == .array {
-                    s := m.strings.items[cv.idVal as i64];
+                tr : *sir.TypeRec = *m.types.items[canonicalType(m, ty)];
+                if tr.kind == .array {
+                    s := m.strings.items[cv.idVal];
                     copyLen := if s.len < sz then s.len else sz;
                     bi : i64 = 0;
                     while bi < copyLen {
@@ -151,22 +160,29 @@ layout :: scope {
                         bi += 1;
                     }
                 } else {
-                    // String constant: either {ptr, len} (16B) or [*:0]u8 (8B)
                     img.dataRelocs.append(.{ dataOff = baseOff as u64, kind = .string_addr, targetId = cv.idVal });
-                    if sz >= 16 {
-                        slen := m.strings.items[cv.idVal as i64].len as u64;
-                        writeU64At(*img.data, baseOff + 8, slen);
+                    if tr.kind == .slice {
+                        slen := m.strings.items[cv.idVal].len as u64;
+                        lenSz := sir.typeSize(m, tr.auxTy);
+                        writeIntAt(*img.data, baseOff + (tr.auxOffset as i64), lenSz, slen);
+                    } else if tr.kind == .optional and tr.optShape == .slice {
+                        child : *sir.TypeRec = *m.types.items[canonicalType(m, tr.elemTy)];
+                        slen := m.strings.items[cv.idVal].len as u64;
+                        lenSz := sir.typeSize(m, child.auxTy);
+                        writeIntAt(*img.data, baseOff + (child.auxOffset as i64), lenSz, slen);
                     }
                 }
             }
             case .null_val: {
                 if sir.typeKind(m, ty) == .optional {
-                    tr : *sir.TypeRec = *m.types.items[ty as i64];
+                    tr : *sir.TypeRec = *m.types.items[ty];
                     if tr.optShape == .high_bit {
                         highBit : u64 = (1 as u64) << ((sz * 8 - 1) as u64);
                         writeIntAt(*img.data, baseOff, sz, highBit);
-                    } else if tr.optShape == .slice and sz >= 16 {
-                        writeU64At(*img.data, baseOff + 8, 0x8000000000000000);
+                    } else if tr.optShape == .slice {
+                        child : *sir.TypeRec = *m.types.items[canonicalType(m, tr.elemTy)];
+                        lenSz := sir.typeSize(m, child.auxTy);
+                        writeIntAt(*img.data, baseOff + (child.auxOffset as i64), lenSz, sliceNullLen(m, tr.elemTy));
                     }
                 }
             }
@@ -219,7 +235,7 @@ layout :: scope {
                             writeIntAt(*img.data, baseOff + (tr.auxOffset as i64), 1, cv.elems.items[1].intVal as u64);
                         }
                     } else if tr.optShape == .slice {
-                        child : *sir.TypeRec = *m.types.items[tr.elemTy as i64];
+                        child : *sir.TypeRec = *m.types.items[canonicalType(m, tr.elemTy)];
                         if cv.elems.len >= 1 {
                             emitConstInto(m, img, baseOff, sir.TYPE_USIZE, *cv.elems.items[0]);
                         }
@@ -236,7 +252,7 @@ layout :: scope {
                 } else {
                     i : i64 = 0;
                     while i < cv.elems.len {
-                        foff := sir.fieldOffset(m, ty, i as u32);
+                        foff := fieldOffset(m, ty, i as u32);
                         fty := sir.fieldType(m, ty, i as u32);
                         emitConstInto(m, img, baseOff + foff, fty, *cv.elems.items[i]);
                         i += 1;
@@ -542,8 +558,205 @@ layout :: scope {
         return img;
     }
 
-    private canonicalType :: (m: *sir.Module, ty: u32) -> u32 {
-        return m.types.items[ty as i64].canonicalTy;
+    canonicalType :: (m: *sir.Module, ty: u32) -> u32 {
+        return m.types.items[ty].canonicalTy;
+    }
+
+    sliceLenBits :: (m: *sir.Module, sliceTy: u32) -> i64 {
+        tr : *sir.TypeRec = *m.types.items[canonicalType(m, sliceTy)];
+        lt : *sir.TypeRec = *m.types.items[canonicalType(m, tr.auxTy)];
+        if lt.kind == .usize or lt.kind == .isize {
+            return (m.pointerSize as i64) * 8;
+        }
+        return lt.intWidth as i64;
+    }
+
+    sliceNullLen :: (m: *sir.Module, sliceTy: u32) -> u64 {
+        bits := sliceLenBits(m, sliceTy);
+        return (1 as u64) << ((bits - 1) as u64);
+    }
+
+    fieldOffset :: (m: *sir.Module, ty: u32, idx: u32) -> i64 {
+        tr : *sir.TypeRec = *m.types.items[ty];
+        if tr.kind == .enum_ty {
+            if idx == 0 { return 0; }
+            return if tr.auxOffset > 0 then tr.auxOffset as i64 else sir.typeSize(m, tr.elemTy);
+        }
+        if tr.kind == .error_ty {
+            if idx == 0 { return 0; }
+            return 4;
+        }
+        return sir.fieldOffset(m, ty, idx);
+    }
+
+    OpenSetTagResult :: enum {
+        ok: i64;
+        err: string;
+    }
+
+    resolveOpenSetTag :: (m: *sir.Module, setId: u32, memberId: u32) -> OpenSetTagResult {
+        setTy := canonicalType(m, setId);
+        memberTy := canonicalType(m, memberId);
+        setTr : *sir.TypeRec = *m.types.items[setTy];
+        if setTr.kind != .enum_ty {
+            return .err("open_set_tag_of requires an enum open-set type");
+        }
+        vi : i64 = 0;
+        while vi < setTr.variants.len {
+            v : *sir.VariantRec = *setTr.variants.items[vi];
+            if v.payload == memberId or canonicalType(m, v.payload) == memberTy {
+                return .ok(v.tagValue);
+            }
+            vi += 1;
+        }
+        memberName := m.strings.items[m.types.items[memberTy].typeName];
+        setName := m.strings.items[setTr.typeName];
+        return .err(concat("open_set_tag_of: '", memberName, "' has no tag in '", setName, "'"));
+    }
+
+    Arm64CpuMasks :: struct {
+        hwcap: u64 = 0;
+        hwcap2: u64 = 0;
+    }
+
+    Arm64CpuQuery :: enum {
+        bad_index;
+        never;
+        always;
+        probe: Arm64CpuMasks;
+    }
+
+    X86CpuMasks :: struct {
+        w0: u64 = 0;
+        w1: u64 = 0;
+        w2: u64 = 0;
+    }
+
+    X86CpuQuery :: enum {
+        bad_index;
+        never;
+        always;
+        probe: X86CpuMasks;
+    }
+
+    private applyAuxvalProbe :: (masks: *Arm64CpuMasks, p: cpu_probe_tables.AuxvalProbe) -> bool {
+        if p.at == cpu_probe_tables.AT_HWCAP {
+            masks.hwcap |= p.mask;
+            return true;
+        }
+        if p.at == cpu_probe_tables.AT_HWCAP2 {
+            masks.hwcap2 |= p.mask;
+            return true;
+        }
+        return false;
+    }
+
+    private cpuidToX86Bits :: (p: cpu_probe_tables.CpuidProbe) -> ?X86CpuMasks {
+        osMask : u64 = (p.os as u64) << 32;
+        b : u64 = (1 as u64) << (p.bit as u64);
+        if p.leaf == 1 and p.subleaf == 0 and p.reg == 2 {
+            return X86CpuMasks{ w0 = b, w2 = osMask };
+        }
+        if p.leaf == 7 and p.subleaf == 0 and p.reg == 1 {
+            return X86CpuMasks{ w0 = b << 32, w2 = osMask };
+        }
+        if p.leaf == 7 and p.subleaf == 0 and p.reg == 2 {
+            return X86CpuMasks{ w1 = b, w2 = osMask };
+        }
+        if p.leaf == 7 and p.subleaf == 1 and p.reg == 3 {
+            return X86CpuMasks{ w1 = b << 32, w2 = osMask };
+        }
+        if p.leaf == 0x80000001 and p.subleaf == 0 and p.reg == 2 {
+            return X86CpuMasks{ w2 = b | osMask };
+        }
+        return null;
+    }
+
+    resolveArm64CpuHas :: (features: *List(u16)) -> Arm64CpuQuery {
+        entries := cpu_probe_tables.buildAarch64LinuxEntries();
+        defer entries.deinit();
+        masks : Arm64CpuMasks = .{};
+        i : i64 = 0;
+        while i < features.len {
+            idx := features.items[i];
+            if (idx as i64) >= cpu_features.FEATURES.len {
+                return .bad_index;
+            }
+            f := cpu_features.FEATURES[idx];
+            if f.arch != .aarch64 {
+                return .never;
+            }
+            if cpu_features.baselineHasIndex(.aarch64, idx as u32) {
+                i += 1;
+                continue;
+            }
+            p := cpu_probe_tables.findAarch64Linux(*entries, f.llvmName) ?? return .never;
+            if !applyAuxvalProbe(*masks, p) {
+                return .never;
+            }
+            ei : i64 = 0;
+            while ei < cpu_features.IMPLICATIONS.len {
+                imp := cpu_features.IMPLICATIONS[ei];
+                if imp.feature == idx and !cpu_features.baselineHasIndex(.aarch64, imp.implied as u32) {
+                    if ip := cpu_probe_tables.findAarch64Linux(*entries, cpu_features.FEATURES[imp.implied].llvmName) {
+                        if !applyAuxvalProbe(*masks, ip) {
+                            return .never;
+                        }
+                    }
+                }
+                ei += 1;
+            }
+            i += 1;
+        }
+        if masks.hwcap == 0 and masks.hwcap2 == 0 {
+            return .always;
+        }
+        return .probe(masks);
+    }
+
+    resolveX86CpuHas :: (features: *List(u16)) -> X86CpuQuery {
+        entries := cpu_probe_tables.buildX86Entries();
+        defer entries.deinit();
+        masks : X86CpuMasks = .{};
+        i : i64 = 0;
+        while i < features.len {
+            idx := features.items[i];
+            if (idx as i64) >= cpu_features.FEATURES.len {
+                return .bad_index;
+            }
+            f := cpu_features.FEATURES[idx];
+            if f.arch != .x86 {
+                return .never;
+            }
+            if cpu_features.baselineHasIndex(.x86_64, idx as u32) {
+                i += 1;
+                continue;
+            }
+            p := cpu_probe_tables.findX86(*entries, f.llvmName) ?? return .never;
+            bits := cpuidToX86Bits(p) ?? return .never;
+            masks.w0 |= bits.w0;
+            masks.w1 |= bits.w1;
+            masks.w2 |= bits.w2;
+            ei : i64 = 0;
+            while ei < cpu_features.IMPLICATIONS.len {
+                imp := cpu_features.IMPLICATIONS[ei];
+                if imp.feature == idx and !cpu_features.baselineHasIndex(.x86_64, imp.implied as u32) {
+                    if ip := cpu_probe_tables.findX86(*entries, cpu_features.FEATURES[imp.implied].llvmName) {
+                        if ib := cpuidToX86Bits(ip) {
+                            masks.w0 |= ib.w0;
+                            masks.w1 |= ib.w1;
+                            masks.w2 |= ib.w2;
+                        }
+                    }
+                }
+                ei += 1;
+            }
+            i += 1;
+        }
+        if masks.w0 == 0 and masks.w1 == 0 and masks.w2 == 0 {
+            return .always;
+        }
+        return .probe(masks);
     }
 
     private findVariant :: (m: *sir.Module, tiTr: *sir.TypeRec, name: string) -> ?*sir.VariantRec {
@@ -1331,15 +1544,23 @@ layout :: scope {
     }
 
     unresolvedFuncMsg :: (m: *sir.Module, fid: u32) -> string {
-        f : *sir.FuncRec = *m.funcs.items[fid as i64];
+        f : *sir.FuncRec = *m.funcs.items[fid];
         if intr := f.llvmIntrinsic {
-            return concat("unsupported llvm intrinsic: ", m.strings.items[intr as i64]);
+            return concat("unsupported llvm intrinsic: ", m.strings.items[intr]);
         }
-        name := m.strings.items[f.name as i64];
+        name := m.strings.items[f.name];
         if f.isExtern {
             return concat("unsupported extern function: ", name);
         }
         return concat("unresolved function: ", name);
+    }
+
+    unsupportedIntrinsicMsg :: (m: *sir.Module, fid: u32) -> string {
+        f : *sir.FuncRec = *m.funcs.items[fid];
+        if intr := f.llvmIntrinsic {
+            return concat("unsupported llvm intrinsic: ", m.strings.items[intr]);
+        }
+        return concat("unsupported llvm intrinsic: ", m.strings.items[f.name]);
     }
 
     unresolvedGlobalMsg :: (m: *sir.Module, gid: u32) -> string {

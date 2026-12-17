@@ -1,6 +1,7 @@
 // Module-level SIR to LLVM 22 textual IR emission orchestrator.
 
 @import "compiler/backend/llvm/ffi_ctors.sx";
+@import "compiler/backend/llvm/debug.sx";
 
 llvm_emit :: scope {
     @import "modules/std.sx";
@@ -344,9 +345,11 @@ llvm_emit :: scope {
             }
 
             isMain := slice.equal(name, "main");
-            sym := if f.isExtern or f.linkage == .external or isMain
-                then llvm_irbuf.formatGlobalSym(name)
-                else llvm_irbuf.formatGlobalSym(llvm_irbuf.formatSanitized("sx.", fi, name));
+            displayName := e.dbg.funcDisplayName(fi as u32, name);
+            rawSym := if f.isExtern or f.linkage == .external or isMain
+                then name
+                else llvm_irbuf.formatSanitized("sx.", fi, displayName);
+            sym := llvm_irbuf.formatGlobalSym(rawSym);
 
             rawRetLt := e.tc.toLLVM(f.ret);
             cAbi := llvm_abi.cAbiOf(*e.tc, f.callConv, f.isExtern);
@@ -394,6 +397,7 @@ llvm_emit :: scope {
 
             sig : llvm_state.FuncSig = .{
                 sym = sym,
+                rawSym = rawSym,
                 retLt = retLt,
                 rawRetLt = rawRetLt,
                 paramLts = paramLts,
@@ -1331,11 +1335,19 @@ llvm_emit :: scope {
         }
     }
 
-    emitTerminatorText :: (e: *llvm_state.Emitter, out: *llvm_irbuf.TextBuf, term: *llvm_state.Terminator) {
+    private putOptDbg :: (out: *llvm_irbuf.TextBuf, dbgLoc: ?u32) {
+        if loc := dbgLoc {
+            out.puts(", !dbg !");
+            out.putU32(loc);
+        }
+    }
+
+    emitTerminatorText :: (e: *llvm_state.Emitter, out: *llvm_irbuf.TextBuf, term: *llvm_state.Terminator, dbgLoc: ?u32) {
         match term.* {
             case .br: |tgt| {
                 out.puts("  br label %");
                 out.puts(e.blocks.items[tgt].label);
+                putOptDbg(out, dbgLoc);
                 out.putc('\n');
             }
             case .cond_br: |cb| {
@@ -1345,6 +1357,7 @@ llvm_emit :: scope {
                 out.puts(e.blocks.items[cb.thenBlock].label);
                 out.puts(", label %");
                 out.puts(e.blocks.items[cb.elseBlock].label);
+                putOptDbg(out, dbgLoc);
                 out.putc('\n');
             }
             case .switch_br: |sw| {
@@ -1370,18 +1383,33 @@ llvm_emit :: scope {
                     out.putc('\n');
                     i += 1;
                 }
-                out.puts("  ]\n");
+                out.puts("  ]");
+                putOptDbg(out, dbgLoc);
+                out.putc('\n');
             }
             case .ret: |v| {
                 out.puts("  ret ");
                 out.puts(e.tc.textOf(v.ty));
                 out.putc(' ');
                 out.puts(v.name);
+                putOptDbg(out, dbgLoc);
                 out.putc('\n');
             }
-            case .ret_void: out.puts("  ret void\n");
-            case .unreachable_t: out.puts("  unreachable\n");
-            case .none: out.puts("  unreachable\n");
+            case .ret_void: {
+                out.puts("  ret void");
+                putOptDbg(out, dbgLoc);
+                out.putc('\n');
+            }
+            case .unreachable_t: {
+                out.puts("  unreachable");
+                putOptDbg(out, dbgLoc);
+                out.putc('\n');
+            }
+            case .none: {
+                out.puts("  unreachable");
+                putOptDbg(out, dbgLoc);
+                out.putc('\n');
+            }
         }
     }
 
@@ -1398,6 +1426,10 @@ llvm_emit :: scope {
 
         e.curFuncIdx = funcIdx;
         e.curFuncIsMain = isMain;
+        subprogramId := e.dbg.beginFunction(funcIdx, f, name, sig.rawSym, isMain);
+        e.curSubprogramId = subprogramId;
+        e.curFuncModId = e.dbg.funcModId(funcIdx);
+        e.clearCurInstDebug();
         e.tmpCounter = 0;
         e.subBlockCounter = 0;
         e.entryAllocas.clear();
@@ -1552,14 +1584,38 @@ llvm_emit :: scope {
 
             ii : i64 = 0;
             while ii < blk.insts.len {
-                llvm_ops.emitInst(e, blk, *blk.insts.items[ii]);
+                ins : *sir.InstRec = *blk.insts.items[ii];
+                startBlk := e.curBlockIdx;
+                startLen := e.blocks.items[startBlk].body.len();
+                startBlockCount := e.blocks.len;
+                if subprogramId != null {
+                    e.setCurInstSpan(ins.spanStart);
+                }
+                llvm_ops.emitInst(e, blk, ins);
                 if e.hasErr() { return; }
+                if subprogramId != null {
+                    bodyGrew := e.blocks.items[startBlk].body.len() > startLen;
+                    addedBlocks := e.blocks.len > startBlockCount;
+                    if bodyGrew or addedBlocks {
+                        if locId := e.resolveCurDbgLoc() {
+                            if bodyGrew {
+                                llvm_debug.stampDbgOnTextBuf(*e.blocks.items[startBlk].body, startLen, locId);
+                            }
+                            sbi := startBlockCount;
+                            while sbi < e.blocks.len {
+                                llvm_debug.stampDbgOnTextBuf(*e.blocks.items[sbi].body, 0, locId);
+                                sbi += 1;
+                            }
+                        }
+                    }
+                }
                 ii += 1;
             }
             e.irBlockEndLlvm.items[bi] = e.curBlockIdx;
             bi += 1;
         }
 
+        e.clearCurInstDebug();
         fixupPhiNodes(e, f, *reach);
         if e.hasErr() { return; }
 
@@ -1605,6 +1661,10 @@ llvm_emit :: scope {
             out.puts(") nounwind \"frame-pointer\"=\"all\"");
         }
         e.putFuncTargetAttrs(out, *f.cpuFeatures);
+        if spId := subprogramId {
+            out.puts(" !dbg !");
+            out.putU32(spId);
+        }
         out.puts(" {\n");
 
         bi = 0;
@@ -1659,14 +1719,23 @@ llvm_emit :: scope {
             if blk.body.len() > 0 {
                 out.puts(blk.body.asString());
             }
-            emitTerminatorText(e, out, *blk.term);
+            emitTerminatorText(e, out, *blk.term, blk.termDbgLoc);
             bi += 1;
         }
         out.puts("}\n\n");
+        e.curSubprogramId = null;
+        e.curFuncModId = null;
     }
 
     compile :: (m: *sir.Module, tgt: *llvm_target.TargetInfo) -> CompileResult {
-        e := llvm_state.Emitter.init(m, tgt);
+        return compileWithDebug(m, tgt, null);
+    }
+
+    compileWithDebug :: (m: *sir.Module, tgt: *llvm_target.TargetInfo, dbg: ?*llvm_debug.DebugContext) -> CompileResult {
+        e := llvm_state.Emitter.initWithDebug(m, tgt, dbg);
+        defer e.dbg.deinit();
+        defer e.traceStrSyms.deinit();
+        e.dbg.initDebugInfo();
 
         usedGlobals, usedFuncs := collectUsed(m);
         defer usedGlobals.deinit();
@@ -1726,10 +1795,7 @@ llvm_emit :: scope {
         if e.funcsBuf.len() > 0 {
             out.puts(e.funcsBuf.asString());
         }
-        if e.kernel32Linked {
-            out.puts("!llvm.linker.options = !{!0}\n");
-            out.puts("!0 = !{!\"/DEFAULTLIB:kernel32.lib\"}\n");
-        }
+        e.dbg.emitModuleMetadata(*out, e.kernel32Linked);
         return .ir(out.asString());
     }
 }
