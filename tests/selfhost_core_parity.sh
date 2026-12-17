@@ -1869,6 +1869,7 @@ cases = extra_cases + [
     "examples/types/2751-types-anonymous-annotation-defaults.sx",
     "examples/types/2864-types-untyped-shift-takes-context-type.sx",
     "examples/types/a-field-the-literal-supplies-needs-no-default.sx",
+    "examples/types/a-global-default-ignores-an-untaken-cycle-branch.sx",
     "examples/types/a-global-default-keeps-a-view-into-the-global.sx",
     "examples/types/a-global-default-reads-another-global-through-its-address.sx",
     "examples/types/a-global-default-runs-on-the-global.sx",

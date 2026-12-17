@@ -512,13 +512,48 @@ sema_ct :: scope {
         err: string;
     }
 
+    GlobalEvalState :: enum u8 {
+        unset = 0;
+        building = 1;
+        settled = 2;
+    }
+
+    GlobalAccess :: enum u8 {
+        addr = 0;
+        read = 1;
+        write = 2;
+    }
+
+    GlobalSlotRec :: struct {
+        key: string = "";
+        name: string = "";
+        gid: ?u32 = null;
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+        ty: ?u32 = null;
+        cellId: i64 = 0;
+        state: GlobalEvalState = .unset;
+        buildsInPlace: bool = false;
+    }
+
+    RuntimeCycleRes :: enum {
+        ok: List(u32);
+        err;
+    }
+
     Evaluator :: struct {
         ctx: *sema_ctx.SemaCtx;
         cells: List(EvalVal) = .{};
+        cellGlobalOwner: List(?i64) = .{};
         provenPresent: List(?string) = .{};
         globalCells: ir_types.StrMap = .{};
+        globalSlots: List(GlobalSlotRec) = .{};
+        globalSlotByKey: ir_types.StrMap = .{};
+        initGlobalStack: List(i64) = .{};
+        trackedRuntimeGids: List(u32) = .{};
+        settledRuntimeGids: List(u32) = .{};
         cellGlobalDecls: List(CellGlobalEntry) = .{};
-        globalInitializing: List(string) = .{};
         contextStack: List(i64) = .{};
         heapSubRegions: List(HeapSubRegion) = .{};
         popenStreams: List(PopenStream) = .{};
@@ -529,6 +564,10 @@ sema_ct :: scope {
         callerModId: u32 = 0;
         callerNodeId: ?ast.NodeId = null;
         isGlobalInit: bool = false;
+        checkRuntimeGlobalInit: bool = false;
+        cycleErr: bool = false;
+        cycleErrModId: u32 = 0;
+        cycleErrNodeId: ast.NodeId = 0;
         cpuCallDepth: u32 = 0;
         errSite: ?sema_ctx.SourceSite = null;
         isPanic: bool = false;
@@ -539,10 +578,15 @@ sema_ct :: scope {
         errMsg: ?string = null;
 
         deinit :: (self: *Evaluator) {
+            self.cellGlobalOwner.deinit();
             self.provenPresent.deinit();
             self.globalCells.deinit();
+            self.globalSlots.deinit();
+            self.globalSlotByKey.deinit();
+            self.initGlobalStack.deinit();
+            self.trackedRuntimeGids.deinit();
+            self.settledRuntimeGids.deinit();
             self.cellGlobalDecls.deinit();
-            self.globalInitializing.deinit();
             self.contextStack.deinit();
             self.heapSubRegions.deinit();
             self.popenStreams.deinit();
@@ -611,7 +655,82 @@ sema_ct :: scope {
         allocCell :: (self: *Evaluator, v: EvalVal) -> i64 {
             id := self.cells.len;
             self.cells.append(v);
+            self.cellGlobalOwner.append(null);
             return id;
+        }
+
+        markCellTreeOwner :: (self: *Evaluator, cid: i64, ownerSlot: i64) {
+            if cid < 0 or cid >= self.cells.len { return; }
+            if cur := self.cellGlobalOwner.items[cid] {
+                if cur == ownerSlot { return; }
+            }
+            self.cellGlobalOwner.items[cid] = ownerSlot;
+            cv := self.cells.items[cid];
+            if cv.kind == .agg_v {
+                fi : i64 = 0;
+                while fi < cv.fields.len {
+                    self.markCellTreeOwner(cv.fields.items[fi].cellId, ownerSlot);
+                    fi += 1;
+                }
+                ei : i64 = 0;
+                while ei < cv.elems.len {
+                    self.markCellTreeOwner(cv.elems.items[ei], ownerSlot);
+                    ei += 1;
+                }
+            } else if cv.kind == .opt_v and cv.boolVal {
+                self.markCellTreeOwner(cv.cellId, ownerSlot);
+            } else if (cv.kind == .enum_v or cv.kind == .err_v) and cv.boolVal {
+                self.markCellTreeOwner(cv.cellId, ownerSlot);
+            }
+        }
+
+        storeIntoCell :: (self: *Evaluator, dstCell: i64, nv: EvalVal) {
+            cur := self.cells.items[dstCell];
+            if cur.kind == .agg_v and nv.kind == .agg_v and cur.fields.len == nv.fields.len and cur.elems.len == nv.elems.len {
+                fi : i64 = 0;
+                while fi < cur.fields.len {
+                    self.storeIntoCell(cur.fields.items[fi].cellId, self.cells.items[nv.fields.items[fi].cellId]);
+                    fi += 1;
+                }
+                ei : i64 = 0;
+                while ei < cur.elems.len {
+                    self.storeIntoCell(cur.elems.items[ei], self.cells.items[nv.elems.items[ei]]);
+                    ei += 1;
+                }
+                return;
+            }
+            if cur.kind == .opt_v and cur.boolVal and nv.kind == .opt_v and nv.boolVal {
+                self.storeIntoCell(cur.cellId, self.cells.items[nv.cellId]);
+                return;
+            }
+            self.cells.items[dstCell] = nv;
+            if owner := self.cellGlobalOwner.items[dstCell] {
+                self.markCellTreeOwner(dstCell, owner);
+            }
+        }
+
+        isTrackedRuntimeGid :: (self: *Evaluator, gid: u32) -> bool {
+            i : i64 = 0;
+            while i < self.trackedRuntimeGids.len {
+                if self.trackedRuntimeGids.items[i] == gid { return true; }
+                i += 1;
+            }
+            return false;
+        }
+
+        needsDerefTouch :: (self: *Evaluator, cid: i64) -> bool {
+            if cid < 0 or cid >= self.cells.len { return false; }
+            cv := self.cells.items[cid];
+            if cv.kind == .ptr_v or cv.kind == .slice_v or cv.kind == .str_v or cv.kind == .any_v or cv.kind == .iface_v {
+                return true;
+            }
+            if cv.kind == .null_v {
+                if tid := cv.typeId {
+                    k := self.ctx.irMod.types.kindOf(tid);
+                    return k == .pointer or k == .many_pointer or k == .slice;
+                }
+            }
+            return false;
         }
 
         cloneVal :: (self: *Evaluator, v: EvalVal) -> EvalVal {
@@ -825,7 +944,7 @@ sema_ct :: scope {
                 case .global_ptr_v: |gidx| {
                     gr := self.ctx.globalRefConsts.items[gidx as i64];
                     fd := symbols.DeclEntry{ kind = .var_d, modId = gr.modId, scopeId = gr.scopeId, nodeId = gr.nodeId };
-                    if gc := self.ensureGlobalCell(fd, false) {
+                    if gc := self.ensureGlobalCell(fd, .addr) {
                         return EvalVal{ kind = .ptr_v, cellId = gc };
                     }
                     return EvalVal{ kind = .null_v };
@@ -890,6 +1009,14 @@ sema_ct :: scope {
         }
 
         makeZeroValForType :: (self: *Evaluator, tid: u32) -> EvalVal {
+            return self.makeZeroValForTypeImpl(tid, true);
+        }
+
+        makeRawZeroValForType :: (self: *Evaluator, tid: u32) -> EvalVal {
+            return self.makeZeroValForTypeImpl(tid, false);
+        }
+
+        makeZeroValForTypeImpl :: (self: *Evaluator, tid: u32, evalFieldDefaults: bool) -> EvalVal {
             tt := *self.ctx.irMod.types;
             tr := tt.types.items[tid as i64];
             match tr.kind {
@@ -927,7 +1054,7 @@ sema_ct :: scope {
                     out.elemStride = if elemSz > 0 then elemSz else 1;
                     i : u32 = 0;
                     while i < tr.count {
-                        ev := self.makeZeroValForType(tr.elemTy);
+                        ev := self.makeZeroValForTypeImpl(tr.elemTy, evalFieldDefaults);
                         out.elems.append(self.allocCell(ev));
                         i += 1;
                     }
@@ -939,7 +1066,7 @@ sema_ct :: scope {
                     out.elemStride = if elemSz > 0 then elemSz else 1;
                     i : u32 = 0;
                     while i < tr.count {
-                        ev := self.makeZeroValForType(tr.elemTy);
+                        ev := self.makeZeroValForTypeImpl(tr.elemTy, evalFieldDefaults);
                         out.elems.append(self.allocCell(ev));
                         i += 1;
                     }
@@ -947,14 +1074,17 @@ sema_ct :: scope {
                 }
                 case .struct_ty: {
                     if tr.isInterface { return EvalVal{ kind = .iface_v, ifaceTypeId = tid }; }
-                    return self.makeDefaultStructVal(tid);
+                    if evalFieldDefaults {
+                        return self.makeDefaultStructVal(tid);
+                    }
+                    return self.makeRawStructVal(tid);
                 }
                 case .union_ty: {
                     out := EvalVal{ kind = .agg_v, typeId = tid };
                     fi : i64 = 0;
                     while fi < tr.fields.len {
                         fr := tr.fields.items[fi];
-                        fv := self.makeZeroValForType(fr.ty);
+                        fv := self.makeZeroValForTypeImpl(fr.ty, evalFieldDefaults);
                         out.fields.append(FieldSlot{ name = tt.getString(fr.name), cellId = self.allocCell(fv) });
                         fi += 1;
                     }
@@ -962,6 +1092,32 @@ sema_ct :: scope {
                 }
                 else: return EvalVal{ kind = .int_v, intVal = 0, typeId = tid };
             }
+        }
+
+        makeRawStructVal :: (self: *Evaluator, tid: u32) -> EvalVal {
+            _ = self.ensureStructFieldsReady(tid);
+            tt := *self.ctx.irMod.types;
+            tr := tt.types.items[tid as i64];
+            out := EvalVal{ kind = .agg_v, typeId = tid };
+            if si := self.ctx.structInfoFor(tid) {
+                out.structModId = si.modId;
+                out.structScopeId = si.scopeId;
+                out.structNodeId = si.nodeId;
+                out.typeSubst = si.subst.clone();
+                st := self.ctx.treeOf(si.modId);
+                match st.nodes.items[si.nodeId as i64].data {
+                    case .struct_decl: |sdIdx| { out.structTypeName = st.structDecls.items[sdIdx as i64].name; }
+                    else: {}
+                }
+            }
+            fi : i64 = 0;
+            while fi < tr.fields.len {
+                fr := tr.fields.items[fi];
+                fv := self.makeRawZeroValForType(fr.ty);
+                out.fields.append(FieldSlot{ name = tt.getString(fr.name), cellId = self.allocCell(fv) });
+                fi += 1;
+            }
+            return out;
         }
 
         ensureStructFieldsReady :: (self: *Evaluator, tid: u32) -> bool {
@@ -2266,69 +2422,437 @@ sema_ct :: scope {
             return ctxCell;
         }
 
-        ensureGlobalCell :: (self: *Evaluator, fd: symbols.DeclEntry, initIfNeeded: bool) -> ?i64 {
+        ensureGlobalSlot :: (self: *Evaluator, fd: symbols.DeclEntry, gidOpt: ?u32) -> ?i64 {
             k := sema_ctx.SemaCtx.declKey(fd.modId, fd.nodeId);
-            if existing := self.globalCells.get(k) {
-                return existing as i64;
+            if existing := self.globalSlotByKey.get(k) {
+                slotIdx := existing as i64;
+                if gidOpt != null and self.globalSlots.items[slotIdx].gid == null {
+                    self.globalSlots.items[slotIdx].gid = gidOpt;
+                }
+                return slotIdx;
             }
             ftree := self.ctx.treeOf(fd.modId);
+            gName := fd.name;
+            resolvedGid := gidOpt;
+            gTyOpt : ?u32 = null;
+            buildsInPlace := true;
+            isExt := false;
+            if gid := resolvedGid {
+                gt := self.ctx.globals.items[gid as i64].ty;
+                if gt != sir.TYPE_UNRESOLVED { gTyOpt = gt; }
+            } else if existingGid := self.ctx.globalByDecl.get(k) {
+                resolvedGid = existingGid;
+                gt := self.ctx.globals.items[existingGid as i64].ty;
+                if gt != sir.TYPE_UNRESOLVED { gTyOpt = gt; }
+            }
             match ftree.nodes.items[fd.nodeId as i64].data {
                 case .var_decl: |vdIdx| {
                     vd := ftree.varDecls.items[vdIdx as i64];
-                    emptySub := sema_ctx.TypeSubst{};
-                    annTyOpt : ?u32 = null;
-                    if ta := vd.type_annotation {
-                        annTyOpt = sema_types.resolveConcreteType(self.ctx, fd.modId, fd.scopeId, ta, *emptySub);
-                    }
-                    placeholder := if dt := annTyOpt { self.makeZeroValForType(dt) } else { EvalVal{ kind = .int_v, intVal = 0 } };
-                    cid := self.allocCell(placeholder);
-                    self.globalCells.put(k, cid as u32);
-                    self.cellGlobalDecls.append(CellGlobalEntry{ cellId = cid, modId = fd.modId, scopeId = fd.scopeId, nodeId = fd.nodeId });
-                    if initIfNeeded {
-                        if !sema_ctx.SemaCtx.hasVisitingKey(*self.globalInitializing, k) {
-                            mark := self.globalInitializing.len;
-                            self.globalInitializing.append(k);
-                            if valNode := vd.value {
-                                emptyEnv := List(Binding){};
-                                savedSub := self.currentSubst;
-                                savedPres := self.provenPresent;
-                                savedGlobalInit := self.isGlobalInit;
-                                savedCpuDepth := self.cpuCallDepth;
-                                self.currentSubst = .{};
-                                self.provenPresent = .{};
-                                self.cpuCallDepth = 0;
-                                vr := EvalResult{};
-                                match ftree.nodes.items[valNode as i64].data {
-                                    case .comptime_expr: |inner| {
-                                        self.isGlobalInit = true;
-                                        vr = self.evalNode(fd.modId, fd.scopeId, inner, *emptyEnv);
-                                    }
-                                    else: {
-                                        self.isGlobalInit = false;
-                                        vr = self.evalNode(fd.modId, fd.scopeId, valNode, *emptyEnv);
-                                    }
-                                }
-                                self.isGlobalInit = savedGlobalInit;
-                                self.cpuCallDepth = savedCpuDepth;
-                                self.provenPresent.deinit();
-                                self.provenPresent = savedPres;
-                                self.currentSubst.items.deinit();
-                                self.currentSubst = savedSub;
-                                if vr.flow == .normal {
-                                    v := self.cloneVal(vr.val);
-                                    if dt := annTyOpt {
-                                        v = self.evalCoerceVal(v, dt);
-                                    }
-                                    self.cells.items[cid] = v;
-                                }
-                            }
-                            while self.globalInitializing.len > mark { _ = self.globalInitializing.pop(); }
+                    gName = vd.name;
+                    isExt = vd.is_extern;
+                    if gTyOpt == null {
+                        emptySub := sema_ctx.TypeSubst{};
+                        if ta := vd.type_annotation {
+                            gTyOpt = sema_types.resolveConcreteType(self.ctx, fd.modId, fd.scopeId, ta, *emptySub);
                         }
                     }
-                    return cid;
+                    if iv := vd.value {
+                        match ftree.nodes.items[iv as i64].data {
+                            case .comptime_expr: |_| { buildsInPlace = false; }
+                            else: {}
+                        }
+                    }
+                }
+                case .const_decl: |cdIdx| {
+                    cd := ftree.constDecls.items[cdIdx as i64];
+                    gName = cd.name;
+                    if gTyOpt == null {
+                        emptySub := sema_ctx.TypeSubst{};
+                        if ta := cd.type_annotation {
+                            gTyOpt = sema_types.resolveConcreteType(self.ctx, fd.modId, fd.scopeId, ta, *emptySub);
+                        }
+                    }
+                    match ftree.nodes.items[cd.value as i64].data {
+                        case .comptime_expr: |_| { buildsInPlace = false; }
+                        else: {}
+                    }
                 }
                 else: return null;
             }
+            placeholder := if dt := gTyOpt { self.makeRawZeroValForType(dt) } else { EvalVal{ kind = .int_v, intVal = 0 } };
+            cid := self.allocCell(placeholder);
+            slotIdx := self.globalSlots.len;
+            self.globalSlots.append(GlobalSlotRec{
+                key = k,
+                name = gName,
+                gid = resolvedGid,
+                modId = fd.modId,
+                scopeId = fd.scopeId,
+                nodeId = fd.nodeId,
+                ty = gTyOpt,
+                cellId = cid,
+                state = if isExt then .settled else .unset,
+                buildsInPlace = buildsInPlace,
+            });
+            self.globalSlotByKey.put(k, slotIdx as u32);
+            self.globalCells.put(k, cid as u32);
+            self.cellGlobalDecls.append(CellGlobalEntry{ cellId = cid, modId = fd.modId, scopeId = fd.scopeId, nodeId = fd.nodeId });
+            self.markCellTreeOwner(cid, slotIdx);
+            return slotIdx;
+        }
+
+        initCellDefaultInPlace :: (self: *Evaluator, cellId: i64, ty: u32) -> bool {
+            tt := *self.ctx.irMod.types;
+            if hit := sema_iface.findDefaultImplMethod(self.ctx, ty) {
+                itree := self.ctx.treeOf(hit.modId);
+                match itree.nodes.items[hit.fnNodeId as i64].data {
+                    case .fn_decl: |mfIdx| {
+                        mfd := itree.fnDecls.items[mfIdx as i64];
+                        if mfd.linkage == .extern_link {
+                            hitSub := hit.subst;
+                            hitSub.items.deinit();
+                            return true;
+                        }
+                        savedSub := self.currentSubst;
+                        savedPres := self.provenPresent;
+                        savedCpuDepth := self.cpuCallDepth;
+                        self.currentSubst = hit.subst;
+                        self.provenPresent = .{};
+                        self.cpuCallDepth = 0;
+                        fnEnv := List(Binding){};
+                        defer fnEnv.deinit();
+                        r := EvalResult{};
+                        if mfd.params.len == 1 {
+                            p0 := itree.params.items[mfd.params.start as i64];
+                            ptrTy := tt.pointerTo(ty);
+                            selfPtrCell := self.allocCell(EvalVal{ kind = .ptr_v, cellId = cellId, typeId = ptrTy });
+                            fnEnv.append(Binding{ name = p0.name, cellId = selfPtrCell });
+                            r = self.evalNode(hit.modId, hit.scopeId, mfd.body, *fnEnv);
+                        } else if mfd.params.len == 0 {
+                            r = self.evalNode(hit.modId, hit.scopeId, mfd.body, *fnEnv);
+                            if (r.flow == .normal or r.flow == .returned) and self.errMsg == null {
+                                cv := self.evalCoerceVal(self.cloneVal(r.val), ty);
+                                self.storeIntoCell(cellId, cv);
+                            }
+                        } else {
+                            self.errMsg = concat("invalid Default impl signature for ", tt.formatTypeName(ty));
+                            r = EvalResult{ flow = .failed };
+                        }
+                        self.cpuCallDepth = savedCpuDepth;
+                        self.provenPresent.deinit();
+                        self.provenPresent = savedPres;
+                        self.currentSubst.items.deinit();
+                        self.currentSubst = savedSub;
+                        return (r.flow == .normal or r.flow == .returned) and self.errMsg == null;
+                    }
+                    else: {
+                        hitSub := hit.subst;
+                        hitSub.items.deinit();
+                    }
+                }
+            }
+            tr := tt.types.items[ty as i64];
+            if tr.kind == .array {
+                ei : i64 = 0;
+                while ei < self.cells.items[cellId].elems.len {
+                    if !self.initCellDefaultInPlace(self.cells.items[cellId].elems.items[ei], tr.elemTy) { return false; }
+                    ei += 1;
+                }
+                return true;
+            }
+            if tr.kind == .struct_ty and !tr.isInterface {
+                _ = self.ensureStructFieldsReady(ty);
+                siOpt := self.ctx.structInfoFor(ty);
+                fi : i64 = 0;
+                while fi < tr.fields.len and fi < self.cells.items[cellId].fields.len {
+                    fty := tr.fields.items[fi].ty;
+                    fCell := self.cells.items[cellId].fields.items[fi].cellId;
+                    usedDef := false;
+                    if si := siOpt {
+                        if fi < si.fieldDefaults.len {
+                            if defNode := si.fieldDefaults.items[fi] {
+                                siModId := si.modId;
+                                siScopeId := si.scopeId;
+                                savedSub := self.currentSubst;
+                                self.currentSubst = si.subst.clone();
+                                emptyEnv := List(Binding){};
+                                ok := self.initCellFromExprInPlace(fCell, fty, siModId, siScopeId, defNode, *emptyEnv);
+                                emptyEnv.deinit();
+                                self.currentSubst.items.deinit();
+                                self.currentSubst = savedSub;
+                                if !ok { return false; }
+                                usedDef = true;
+                            }
+                        }
+                    }
+                    if !usedDef {
+                        if !self.initCellDefaultInPlace(fCell, fty) { return false; }
+                    }
+                    fi += 1;
+                }
+            }
+            return true;
+        }
+
+        initCellFromExprInPlace :: (self: *Evaluator, cellId: i64, tyOpt: ?u32, modId: u32, scopeId: u32, valNode: ast.NodeId, env: *List(Binding)) -> bool {
+            tree := self.ctx.treeOf(modId);
+            tt := *self.ctx.irMod.types;
+            match tree.nodes.items[valNode as i64].data {
+                case .default_value: {
+                    if ty := tyOpt { return self.initCellDefaultInPlace(cellId, ty); }
+                    return true;
+                }
+                case .undef_literal: return true;
+                case .struct_literal: |slIdx| {
+                    if ty := tyOpt {
+                        tr := tt.types.items[ty as i64];
+                        if tr.kind == .struct_ty and !tr.isInterface and self.cells.items[cellId].kind == .agg_v and self.cells.items[cellId].fields.len == tr.fields.len {
+                            sl := tree.structLiterals.items[slIdx as i64];
+                            hasSpread := false;
+                            ii : u32 = 0;
+                            while ii < sl.field_inits.len {
+                                fin := tree.fieldInits.items[(sl.field_inits.start + ii) as i64];
+                                match tree.nodes.items[fin.value as i64].data {
+                                    case .spread_expr: |_| { hasSpread = true; break; }
+                                    else: {}
+                                }
+                                ii += 1;
+                            }
+                            if !hasSpread {
+                                nf := tr.fields.len;
+                                explicitSet := List(bool).withCapacity(nf);
+                                defer explicitSet.deinit();
+                                fi : i64 = 0;
+                                while fi < nf { explicitSet.append(false); fi += 1; }
+                                posIdx : i64 = 0;
+                                ii = 0;
+                                while ii < sl.field_inits.len {
+                                    fin := tree.fieldInits.items[(sl.field_inits.start + ii) as i64];
+                                    targetIdx : ?i64 = null;
+                                    if fnm := fin.name {
+                                        if fIdx := sema_types.findStructField(tt, ty, fnm) {
+                                            if (fIdx as i64) < nf { targetIdx = fIdx as i64; }
+                                        }
+                                    } else if posIdx < nf {
+                                        targetIdx = posIdx;
+                                        posIdx += 1;
+                                    }
+                                    if ti := targetIdx {
+                                        explicitSet.items[ti] = true;
+                                        fty := tr.fields.items[ti].ty;
+                                        fCell := self.cells.items[cellId].fields.items[ti].cellId;
+                                        if !self.initCellFromExprInPlace(fCell, fty, modId, scopeId, fin.value, env) { return false; }
+                                    }
+                                    ii += 1;
+                                }
+                                siOpt := self.ctx.structInfoFor(ty);
+                                fi = 0;
+                                while fi < nf {
+                                    if !explicitSet.items[fi] {
+                                        fty := tr.fields.items[fi].ty;
+                                        fCell := self.cells.items[cellId].fields.items[fi].cellId;
+                                        usedDef := false;
+                                        if si := siOpt {
+                                            if fi < si.fieldDefaults.len {
+                                                if defNode := si.fieldDefaults.items[fi] {
+                                                    siModId := si.modId;
+                                                    siScopeId := si.scopeId;
+                                                    savedSub := self.currentSubst;
+                                                    self.currentSubst = si.subst.clone();
+                                                    emptyEnv := List(Binding){};
+                                                    ok := self.initCellFromExprInPlace(fCell, fty, siModId, siScopeId, defNode, *emptyEnv);
+                                                    emptyEnv.deinit();
+                                                    self.currentSubst.items.deinit();
+                                                    self.currentSubst = savedSub;
+                                                    if !ok { return false; }
+                                                    usedDef = true;
+                                                }
+                                            }
+                                        }
+                                        if !usedDef {
+                                            if !self.initCellDefaultInPlace(fCell, fty) { return false; }
+                                        }
+                                    }
+                                    fi += 1;
+                                }
+                                if ib := sl.init_block {
+                                    mark := env.len;
+                                    selfNm := sl.init_block_self ?? "self";
+                                    selfPtrCell := self.allocCell(EvalVal{ kind = .ptr_v, cellId = cellId, typeId = tt.pointerTo(ty) });
+                                    env.append(Binding{ name = selfNm, cellId = selfPtrCell });
+                                    br := self.evalNode(modId, scopeId, ib, env);
+                                    while env.len > mark { _ = env.pop(); }
+                                    if (br.flow != .normal and br.flow != .returned) or self.errMsg != null { return false; }
+                                }
+                                return self.errMsg == null;
+                            }
+                        }
+                    }
+                }
+                case .juxtaposition: |jIdx| {
+                    jux := tree.juxtapositions.items[jIdx as i64];
+                    isStructBlock := false;
+                    match tree.nodes.items[jux.block as i64].data {
+                        case .struct_literal: |_| { isStructBlock = true; }
+                        else: {}
+                    }
+                    if isStructBlock {
+                        if ty := tyOpt {
+                            tr := tt.types.items[ty as i64];
+                            if tr.kind == .struct_ty and !tr.isInterface {
+                                if !self.initCellFromExprInPlace(cellId, ty, modId, scopeId, jux.block, env) { return false; }
+                                if ib := jux.init_block {
+                                    mark := env.len;
+                                    selfNm := jux.init_block_self ?? "self";
+                                    selfPtrCell := self.allocCell(EvalVal{ kind = .ptr_v, cellId = cellId, typeId = tt.pointerTo(ty) });
+                                    env.append(Binding{ name = selfNm, cellId = selfPtrCell });
+                                    br := self.evalNode(modId, scopeId, ib, env);
+                                    while env.len > mark { _ = env.pop(); }
+                                    if (br.flow != .normal and br.flow != .returned) or self.errMsg != null { return false; }
+                                }
+                                return self.errMsg == null;
+                            }
+                        }
+                    }
+                }
+                case .self_block: |sbIdx| {
+                    sb := tree.selfBlocks.items[sbIdx as i64];
+                    if !self.initCellFromExprInPlace(cellId, tyOpt, modId, scopeId, sb.operand, env) { return false; }
+                    mark := env.len;
+                    ptrTy : ?u32 = null;
+                    if ty := tyOpt { ptrTy = tt.pointerTo(ty); }
+                    selfPtrCell := self.allocCell(EvalVal{ kind = .ptr_v, cellId = cellId, typeId = ptrTy });
+                    env.append(Binding{ name = sb.binder, cellId = selfPtrCell });
+                    br := self.evalNode(modId, scopeId, sb.block, env);
+                    while env.len > mark { _ = env.pop(); }
+                    return (br.flow == .normal or br.flow == .returned) and self.errMsg == null;
+                }
+                case .array_literal: |alIdx| {
+                    if ty := tyOpt {
+                        tr := tt.types.items[ty as i64];
+                        al := tree.arrayLiterals.items[alIdx as i64];
+                        if tr.kind == .array and self.cells.items[cellId].kind == .agg_v and (al.elements.len as i64) == self.cells.items[cellId].elems.len {
+                            ei : u32 = 0;
+                            while ei < al.elements.len {
+                                eCell := self.cells.items[cellId].elems.items[ei as i64];
+                                eNode := tree.nodeIds.items[(al.elements.start + ei) as i64];
+                                if !self.initCellFromExprInPlace(eCell, tr.elemTy, modId, scopeId, eNode, env) { return false; }
+                                ei += 1;
+                            }
+                            return self.errMsg == null;
+                        }
+                    }
+                }
+                case .comptime_expr: |inner| {
+                    savedGlobalInit := self.isGlobalInit;
+                    self.isGlobalInit = true;
+                    vr := self.evalNode(modId, scopeId, inner, env);
+                    self.isGlobalInit = savedGlobalInit;
+                    if (vr.flow != .normal and vr.flow != .returned) or self.errMsg != null { return false; }
+                    v := self.cloneVal(vr.val);
+                    if dt := tyOpt { v = self.evalCoerceVal(v, dt); }
+                    self.storeIntoCell(cellId, v);
+                    return self.errMsg == null;
+                }
+                else: {}
+            }
+            savedGlobalInit := self.isGlobalInit;
+            self.isGlobalInit = false;
+            vr := self.evalNode(modId, scopeId, valNode, env);
+            self.isGlobalInit = savedGlobalInit;
+            if (vr.flow != .normal and vr.flow != .returned) or self.errMsg != null { return false; }
+            v := self.cloneVal(vr.val);
+            if dt := tyOpt { v = self.evalCoerceVal(v, dt); }
+            self.storeIntoCell(cellId, v);
+            return self.errMsg == null;
+        }
+
+        initGlobalSlot :: (self: *Evaluator, slotIdx: i64) -> bool {
+            if self.globalSlots.items[slotIdx].state == .settled { return true; }
+            self.globalSlots.items[slotIdx].state = .building;
+            stackMark := self.initGlobalStack.len;
+            self.initGlobalStack.append(slotIdx);
+
+            slot := self.globalSlots.items[slotIdx];
+            ftree := self.ctx.treeOf(slot.modId);
+            valOpt : ?ast.NodeId = null;
+            match ftree.nodes.items[slot.nodeId as i64].data {
+                case .var_decl: |vdIdx| { valOpt = ftree.varDecls.items[vdIdx as i64].value; }
+                case .const_decl: |cdIdx| { valOpt = ftree.constDecls.items[cdIdx as i64].value; }
+                else: {}
+            }
+
+            savedSub := self.currentSubst;
+            savedPres := self.provenPresent;
+            savedGlobalInit := self.isGlobalInit;
+            savedCpuDepth := self.cpuCallDepth;
+            self.currentSubst = .{};
+            self.provenPresent = .{};
+            self.isGlobalInit = true;
+            self.cpuCallDepth = 0;
+
+            ok := true;
+            if valNode := valOpt {
+                emptyEnv := List(Binding){};
+                defer emptyEnv.deinit();
+                ok = self.initCellFromExprInPlace(slot.cellId, slot.ty, slot.modId, slot.scopeId, valNode, *emptyEnv);
+            } else if dt := slot.ty {
+                ok = self.initCellDefaultInPlace(slot.cellId, dt);
+            }
+
+            self.isGlobalInit = savedGlobalInit;
+            self.cpuCallDepth = savedCpuDepth;
+            self.provenPresent.deinit();
+            self.provenPresent = savedPres;
+            self.currentSubst.items.deinit();
+            self.currentSubst = savedSub;
+            while self.initGlobalStack.len > stackMark { _ = self.initGlobalStack.pop(); }
+
+            if !ok or self.errMsg != null {
+                return false;
+            }
+            self.globalSlots.items[slotIdx].state = .settled;
+            if gid := self.globalSlots.items[slotIdx].gid {
+                if self.isTrackedRuntimeGid(gid) {
+                    self.settledRuntimeGids.append(gid);
+                }
+            }
+            return true;
+        }
+
+        touchCell :: (self: *Evaluator, cid: i64, access: GlobalAccess) -> bool {
+            if access == .addr { return true; }
+            if cid < 0 or cid >= self.cellGlobalOwner.len { return true; }
+            ownerIdx := self.cellGlobalOwner.items[cid] ?? return true;
+            st := self.globalSlots.items[ownerIdx].state;
+            if st == .settled { return true; }
+            if st == .building {
+                if self.initGlobalStack.len > 0 {
+                    innermost := self.initGlobalStack.items[self.initGlobalStack.len - 1];
+                    if innermost == ownerIdx and self.globalSlots.items[ownerIdx].buildsInPlace {
+                        return true;
+                    }
+                    userSlot := self.globalSlots.items[innermost];
+                    usedSlot := self.globalSlots.items[ownerIdx];
+                    self.cycleErr = true;
+                    self.cycleErrModId = userSlot.modId;
+                    self.cycleErrNodeId = userSlot.nodeId;
+                    verb := if access == .write then "' writes to '" else "' reads the value of '";
+                    self.errMsg = concat("the initializer of '", concat(userSlot.name, concat(verb, concat(usedSlot.name, "', whose own initializer is still running"))));
+                    return false;
+                }
+                return true;
+            }
+            return self.initGlobalSlot(ownerIdx);
+        }
+
+        ensureGlobalCell :: (self: *Evaluator, fd: symbols.DeclEntry, access: GlobalAccess) -> ?i64 {
+            slotIdx := self.ensureGlobalSlot(fd, null) ?? return null;
+            cid := self.globalSlots.items[slotIdx].cellId;
+            if access != .addr {
+                if !self.touchCell(cid, access) { return null; }
+            }
+            return cid;
         }
 
         currentCpuRole :: (self: *Evaluator) -> sema_cpu.ComptimeEvalRole {
@@ -2393,10 +2917,12 @@ sema_ct :: scope {
                     }
                 }
                 case .var_d: {
-                    if gc := self.ensureGlobalCell(fd, true) {
+                    if gc := self.ensureGlobalCell(fd, .read) {
                         return EvalResult{ val = self.cloneVal(self.cells.items[gc]) };
                     }
-                    self.errMsg = concat("@run: unresolved global variable: ", fd.name);
+                    if self.errMsg == null {
+                        self.errMsg = concat("@run: unresolved global variable: ", fd.name);
+                    }
                     return EvalResult{ flow = .failed };
                 }
                 case .scope_d: {
@@ -2570,6 +3096,10 @@ sema_ct :: scope {
         }
 
         evalPlace :: (self: *Evaluator, modId: u32, scopeId: u32, nid: ast.NodeId, env: *List(Binding)) -> ?i64 {
+            return self.evalPlaceAccess(modId, scopeId, nid, env, .read);
+        }
+
+        evalPlaceAccess :: (self: *Evaluator, modId: u32, scopeId: u32, nid: ast.NodeId, env: *List(Binding), access: GlobalAccess) -> ?i64 {
             tree := self.ctx.treeOf(modId);
             nd := tree.nodes.items[nid as i64].data;
             match nd {
@@ -2580,7 +3110,7 @@ sema_ct :: scope {
                     if d := sema_types.resolveDeclName(self.ctx, scopeId, nm, false) {
                         if fd := sema_types.followDeclAlias(self.ctx, d) {
                             if fd.kind == .var_d {
-                                return self.ensureGlobalCell(fd, true);
+                                return self.ensureGlobalCell(fd, access);
                             }
                         }
                     }
@@ -2588,29 +3118,34 @@ sema_ct :: scope {
                 }
                 case .unary_op: |uIdx| {
                     uo := tree.unaryOps.items[uIdx as i64];
-                    if uo.op == .xx_op { return self.evalPlace(modId, scopeId, uo.operand, env); }
+                    if uo.op == .xx_op { return self.evalPlaceAccess(modId, scopeId, uo.operand, env, access); }
                     return null;
                 }
                 case .deref_expr: |inner| {
                     r := self.evalNode(modId, scopeId, inner, env);
                     if r.flow != .normal { return null; }
                     if r.val.kind == .ptr_v {
+                        targetCell := r.val.cellId;
                         if r.val.boolVal {
                             if self.byteOverlayPointee(r.val) != null or self.hasStrideMismatch(r.val) {
                                 return null;
                             }
                             bc := self.cells.items[r.val.cellId];
                             if bc.kind == .agg_v and r.val.ptrOffset >= 0 and r.val.ptrOffset < bc.elems.len {
-                                return bc.elems.items[r.val.ptrOffset];
+                                targetCell = bc.elems.items[r.val.ptrOffset];
                             }
                         }
-                        return r.val.cellId;
+                        if access != .addr {
+                            if !self.touchCell(targetCell, access) { return null; }
+                        }
+                        return targetCell;
                     }
                     return null;
                 }
                 case .field_access: |idx| {
                     fa := tree.fieldAccesses.items[idx as i64];
-                    baseCellOpt := self.evalPlace(modId, scopeId, fa.object, env);
+                    baseCellOpt := self.evalPlaceAccess(modId, scopeId, fa.object, env, .addr);
+                    if self.errMsg != null { return null; }
                     baseCell : i64 = 0;
                     if bc := baseCellOpt {
                         baseCell = bc;
@@ -2621,7 +3156,7 @@ sema_ct :: scope {
                             if d := self.lookupScopeMember(r.val, fa.field, modId) {
                                 if fd := sema_types.followDeclAlias(self.ctx, d) {
                                     if fd.kind == .var_d {
-                                        return self.ensureGlobalCell(fd, true);
+                                        return self.ensureGlobalCell(fd, access);
                                     }
                                 }
                             }
@@ -2637,6 +3172,9 @@ sema_ct :: scope {
                             baseCell = self.allocCell(r.val);
                         }
                     }
+                    if self.needsDerefTouch(baseCell) {
+                        if !self.touchCell(baseCell, .read) { return null; }
+                    }
                     if self.cells.items[baseCell].kind == .ptr_v {
                         pv := self.cells.items[baseCell];
                         if pv.boolVal and self.cells.items[pv.cellId].kind == .agg_v and pv.ptrOffset >= 0 and pv.ptrOffset < self.cells.items[pv.cellId].elems.len {
@@ -2646,27 +3184,37 @@ sema_ct :: scope {
                         }
                     }
                     if self.cells.items[baseCell].kind == .agg_v {
+                        resCellOpt : ?i64 = null;
                         fi : i64 = 0;
                         while fi < self.cells.items[baseCell].fields.len {
                             fs := self.cells.items[baseCell].fields.items[fi];
                             if fnm := fs.name {
                                 if slice.equal(fnm, fa.field) {
-                                    return fs.cellId;
+                                    resCellOpt = fs.cellId;
+                                    break;
                                 }
                             }
                             fi += 1;
                         }
-                        if idxNum := parseDecimalIndex(fa.field) {
-                            if idxNum >= 0 and idxNum < self.cells.items[baseCell].fields.len {
-                                return self.cells.items[baseCell].fields.items[idxNum].cellId;
-                            }
-                        }
-                        if fa.field.len == 1 and self.cells.items[baseCell].elems.len > 0 {
-                            if swi := swizzleIndex(fa.field[0]) {
-                                if swi >= 0 and swi < self.cells.items[baseCell].elems.len {
-                                    return self.cells.items[baseCell].elems.items[swi];
+                        if resCellOpt == null {
+                            if idxNum := parseDecimalIndex(fa.field) {
+                                if idxNum >= 0 and idxNum < self.cells.items[baseCell].fields.len {
+                                    resCellOpt = self.cells.items[baseCell].fields.items[idxNum].cellId;
                                 }
                             }
+                        }
+                        if resCellOpt == null and fa.field.len == 1 and self.cells.items[baseCell].elems.len > 0 {
+                            if swi := swizzleIndex(fa.field[0]) {
+                                if swi >= 0 and swi < self.cells.items[baseCell].elems.len {
+                                    resCellOpt = self.cells.items[baseCell].elems.items[swi];
+                                }
+                            }
+                        }
+                        if rc := resCellOpt {
+                            if access != .addr {
+                                if !self.touchCell(rc, access) { return null; }
+                            }
+                            return rc;
                         }
                     }
                     return null;
@@ -2676,10 +3224,14 @@ sema_ct :: scope {
                     ir := self.evalNode(modId, scopeId, ix.index, env);
                     if ir.flow != .normal { return null; }
                     pos := ir.val.intVal;
-                    baseCellOpt := self.evalPlace(modId, scopeId, ix.object, env);
+                    baseCellOpt := self.evalPlaceAccess(modId, scopeId, ix.object, env, .addr);
+                    if self.errMsg != null { return null; }
                     baseVal := EvalVal{};
                     baseCell : i64 = 0;
                     if bc := baseCellOpt {
+                        if self.needsDerefTouch(bc) {
+                            if !self.touchCell(bc, .read) { return null; }
+                        }
                         baseCell = bc;
                         baseVal = self.cells.items[bc];
                     } else {
@@ -2692,6 +3244,7 @@ sema_ct :: scope {
                             baseCell = self.allocCell(r.val);
                         }
                     }
+                    resCellOpt : ?i64 = null;
                     if baseVal.kind == .ptr_v {
                         if baseVal.boolVal {
                             if self.byteOverlayPointee(baseVal) != null or self.hasStrideMismatch(baseVal) {
@@ -2700,32 +3253,40 @@ sema_ct :: scope {
                             target := self.cells.items[baseVal.cellId];
                             eff := baseVal.ptrOffset + pos;
                             if target.kind == .agg_v and eff >= 0 and eff < target.elems.len {
-                                return target.elems.items[eff];
+                                resCellOpt = target.elems.items[eff];
+                            } else {
+                                return null;
                             }
-                            return null;
-                        }
-                        if pos == 0 {
+                        } else if pos == 0 {
                             if self.cells.items[baseVal.cellId].kind == .agg_v and self.cells.items[baseVal.cellId].elems.len > 0 {
-                                return self.cells.items[baseVal.cellId].elems.items[0];
+                                resCellOpt = self.cells.items[baseVal.cellId].elems.items[0];
+                            } else {
+                                resCellOpt = baseVal.cellId;
                             }
-                            return baseVal.cellId;
+                        } else {
+                            baseCell = baseVal.cellId;
+                            baseVal = self.cells.items[baseCell];
                         }
-                        baseCell = baseVal.cellId;
-                        baseVal = self.cells.items[baseCell];
                     }
-                    if baseVal.kind == .slice_v {
+                    if resCellOpt == null and baseVal.kind == .slice_v {
                         if bc := baseVal.backingCell {
                             eff := baseVal.ptrOffset + pos;
                             if eff >= 0 and eff < self.cells.items[bc].elems.len {
-                                return self.cells.items[bc].elems.items[eff];
+                                resCellOpt = self.cells.items[bc].elems.items[eff];
                             }
                         }
-                        return null;
+                        if resCellOpt == null { return null; }
                     }
-                    if self.cells.items[baseCell].kind == .agg_v {
+                    if resCellOpt == null and self.cells.items[baseCell].kind == .agg_v {
                         if pos >= 0 and pos < self.cells.items[baseCell].elems.len {
-                            return self.cells.items[baseCell].elems.items[pos];
+                            resCellOpt = self.cells.items[baseCell].elems.items[pos];
                         }
+                    }
+                    if rc := resCellOpt {
+                        if access != .addr {
+                            if !self.touchCell(rc, access) { return null; }
+                        }
+                        return rc;
                     }
                     return null;
                 }
@@ -2739,18 +3300,27 @@ sema_ct :: scope {
                                 ir := self.evalNode(modId, scopeId, idxNode, env);
                                 if ir.flow != .normal { return null; }
                                 fi := ir.val.intVal;
-                                objCell := self.evalPlace(modId, scopeId, objNode, env) ?? return null;
+                                objCell := self.evalPlaceAccess(modId, scopeId, objNode, env, .addr) ?? return null;
+                                if self.needsDerefTouch(objCell) {
+                                    if !self.touchCell(objCell, .read) { return null; }
+                                }
                                 cv := self.cells.items[objCell];
                                 if cv.kind == .any_v or cv.kind == .ptr_v {
                                     objCell = cv.cellId;
                                     cv = self.cells.items[objCell];
                                 }
                                 if cv.kind == .agg_v {
+                                    resCellOpt : ?i64 = null;
                                     if cv.elems.len > 0 and fi >= 0 and fi < cv.elems.len {
-                                        return cv.elems.items[fi];
+                                        resCellOpt = cv.elems.items[fi];
+                                    } else if fi >= 0 and fi < cv.fields.len {
+                                        resCellOpt = cv.fields.items[fi].cellId;
                                     }
-                                    if fi >= 0 and fi < cv.fields.len {
-                                        return cv.fields.items[fi].cellId;
+                                    if rc := resCellOpt {
+                                        if access != .addr {
+                                            if !self.touchCell(rc, access) { return null; }
+                                        }
+                                        return rc;
                                     }
                                 }
                             }
@@ -2793,10 +3363,14 @@ sema_ct :: scope {
                     pos := ir.val.intVal;
                     baseVal := EvalVal{};
                     baseCell : i64 = 0;
-                    if bc := self.evalPlace(modId, scopeId, ix.object, env) {
+                    if bc := self.evalPlaceAccess(modId, scopeId, ix.object, env, .addr) {
+                        if self.needsDerefTouch(bc) {
+                            if !self.touchCell(bc, .read) { return .flow_stop(EvalResult{ flow = .failed }); }
+                        }
                         baseCell = bc;
                         baseVal = self.cells.items[bc];
                     } else {
+                        if self.errMsg != null { return .flow_stop(EvalResult{ flow = .failed }); }
                         r := self.evalNode(modId, scopeId, ix.object, env);
                         if r.flow != .normal { return .flow_stop(r); }
                         baseVal = r.val;
@@ -2849,9 +3423,10 @@ sema_ct :: scope {
                     return .invalid;
                 }
                 else: {
-                    if cid := self.evalPlace(modId, scopeId, nid, env) {
+                    if cid := self.evalPlaceAccess(modId, scopeId, nid, env, .addr) {
                         return .cell(cid);
                     }
+                    if self.errMsg != null { return .flow_stop(EvalResult{ flow = .failed }); }
                     return .invalid;
                 }
             }
@@ -2865,7 +3440,10 @@ sema_ct :: scope {
                     ir := self.evalNode(modId, scopeId, ix.index, env);
                     if ir.flow != .normal { return ir; }
                     pos := ir.val.intVal;
-                    if bc := self.evalPlace(modId, scopeId, ix.object, env) {
+                    if bc := self.evalPlaceAccess(modId, scopeId, ix.object, env, .addr) {
+                        if self.needsDerefTouch(bc) {
+                            if !self.touchCell(bc, .read) { return EvalResult{ flow = .failed }; }
+                        }
                         bv := self.cells.items[bc];
                         if bv.kind == .ptr_v {
                             tt := *self.ctx.irMod.types;
@@ -2919,6 +3497,7 @@ sema_ct :: scope {
                             return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = bc, ptrOffset = pos, boolVal = true, typeId = mpTy } };
                         }
                     } else {
+                        if self.errMsg != null { return EvalResult{ flow = .failed }; }
                         objRes := self.evalNode(modId, scopeId, ix.object, env);
                         if objRes.flow != .normal { return objRes; }
                         if objRes.val.kind == .ptr_v {
@@ -2991,7 +3570,7 @@ sema_ct :: scope {
                     if d := sema_types.resolveDeclName(self.ctx, scopeId, nm, false) {
                         if fd := sema_types.followDeclAlias(self.ctx, d) {
                             if fd.kind == .var_d {
-                                if gc := self.ensureGlobalCell(fd, false) {
+                                if gc := self.ensureGlobalCell(fd, .addr) {
                                     return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = gc } };
                                 }
                             }
@@ -3005,15 +3584,17 @@ sema_ct :: scope {
                     }
                 }
                 else: {
+                    savedErr := self.ctx.errMsg;
                     if tid := sema_types.resolveConcreteType(self.ctx, modId, scopeId, opNode, *self.currentSubst) {
                         return EvalResult{ val = self.makeTypeVal(self.ctx.irMod.types.pointerTo(tid)) };
                     }
-                    self.ctx.errMsg = null;
+                    if savedErr == null { self.ctx.errMsg = null; }
                 }
             }
-            if pl := self.evalPlace(modId, scopeId, opNode, env) {
+            if pl := self.evalPlaceAccess(modId, scopeId, opNode, env, .addr) {
                 return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = pl } };
             }
+            if self.errMsg != null { return EvalResult{ flow = .failed }; }
             r := self.evalNode(modId, scopeId, opNode, env);
             if r.flow != .normal { return r; }
             cid := self.allocCell(r.val);
@@ -3245,15 +3826,20 @@ sema_ct :: scope {
                         else: {}
                     }
                     if p0IsPtr {
+                        if self.needsDerefTouch(rc) {
+                            if !self.touchCell(rc, .read) { return EvalResult{ flow = .failed }; }
+                        }
                         if self.cells.items[rc].kind == .ptr_v {
                             boundCells.items[0] = self.allocCell(self.cells.items[rc]);
                         } else {
                             boundCells.items[0] = self.allocCell(EvalVal{ kind = .ptr_v, cellId = rc });
                         }
                     } else {
+                        if !self.touchCell(rc, .read) { return EvalResult{ flow = .failed }; }
                         if self.cells.items[rc].kind == .ptr_v {
                             pv := self.cells.items[rc];
                             srcCell := if pv.boolVal and self.cells.items[pv.cellId].kind == .agg_v and pv.ptrOffset >= 0 and pv.ptrOffset < self.cells.items[pv.cellId].elems.len then self.cells.items[pv.cellId].elems.items[pv.ptrOffset] else pv.cellId;
+                            if !self.touchCell(srcCell, .read) { return EvalResult{ flow = .failed }; }
                             boundCells.items[0] = self.allocCell(self.cloneVal(self.cells.items[srcCell]));
                         } else {
                             boundCells.items[0] = self.allocCell(self.cloneVal(self.cells.items[rc]));
@@ -3368,13 +3954,17 @@ sema_ct :: scope {
 
                     argCell : i64 = 0;
                     if wantPtr {
-                        if pl := self.evalPlace(callModId, callScopeId, argExpr, callerEnv) {
+                        if pl := self.evalPlaceAccess(callModId, callScopeId, argExpr, callerEnv, .addr) {
+                            if self.needsDerefTouch(pl) {
+                                if !self.touchCell(pl, .read) { return EvalResult{ flow = .failed }; }
+                            }
                             if self.cells.items[pl].kind == .ptr_v {
                                 argCell = self.allocCell(self.cells.items[pl]);
                             } else {
                                 argCell = self.allocCell(EvalVal{ kind = .ptr_v, cellId = pl });
                             }
                         } else {
+                            if self.errMsg != null { return EvalResult{ flow = .failed }; }
                             er := self.evalNode(callModId, callScopeId, argExpr, callerEnv);
                             if er.flow != .normal { return er; }
                             argCell = self.allocCell(er.val);
@@ -6856,8 +7446,10 @@ sema_ct :: scope {
             if pl := self.evalPlace(modId, scopeId, nid, env) {
                 return EvalResult{ val = self.cloneVal(self.cells.items[pl]) };
             }
+            if self.errMsg != null { return EvalResult{ flow = .failed }; }
 
             objPlace := self.evalPlace(modId, scopeId, fa.object, env);
+            if self.errMsg != null { return EvalResult{ flow = .failed }; }
             objVal := EvalVal{};
             if op := objPlace {
                 objVal = self.cells.items[op];
@@ -6881,6 +7473,7 @@ sema_ct :: scope {
                 } else {
                     derefCell = objVal.cellId;
                 }
+                if !self.touchCell(derefCell?!, .read) { return EvalResult{ flow = .failed }; }
                 objVal = self.cells.items[derefCell?!];
             }
 
@@ -8173,6 +8766,7 @@ sema_ct :: scope {
                     if r.val.kind == .ptr_v {
                         if r.val.boolVal {
                             if et := self.byteOverlayPointee(r.val) {
+                                if !self.touchCell(r.val.cellId, .read) { return EvalResult{ flow = .failed }; }
                                 if sv := self.scalarFromLeBytes(r.val.cellId, r.val.ptrOffset, et) {
                                     return EvalResult{ val = sv };
                                 }
@@ -8185,9 +8779,12 @@ sema_ct :: scope {
                             }
                             bc := self.cells.items[r.val.cellId];
                             if bc.kind == .agg_v and r.val.ptrOffset >= 0 and r.val.ptrOffset < bc.elems.len {
-                                return EvalResult{ val = self.cloneVal(self.cells.items[bc.elems.items[r.val.ptrOffset]]) };
+                                ec := bc.elems.items[r.val.ptrOffset];
+                                if !self.touchCell(ec, .read) { return EvalResult{ flow = .failed }; }
+                                return EvalResult{ val = self.cloneVal(self.cells.items[ec]) };
                             }
                         }
+                        if !self.touchCell(r.val.cellId, .read) { return EvalResult{ flow = .failed }; }
                         return EvalResult{ val = self.cloneVal(self.cells.items[r.val.cellId]) };
                     }
                     self.errMsg = "@run: dereference of non-pointer";
@@ -8199,10 +8796,11 @@ sema_ct :: scope {
                         return self.evalAddrOfExpr(modId, scopeId, uo.operand, env);
                     }
                     if uo.op == .pre_decrement {
-                        pl := self.evalPlace(modId, scopeId, uo.operand, env) ?? {
-                            self.errMsg = "@run: invalid pre-decrement place";
+                        pl := self.evalPlaceAccess(modId, scopeId, uo.operand, env, .read) ?? {
+                            if self.errMsg == null { self.errMsg = "@run: invalid pre-decrement place"; }
                             return EvalResult{ flow = .failed };
                         };
+                        if !self.touchCell(pl, .write) { return EvalResult{ flow = .failed }; }
                         self.cells.items[pl].intVal -= 1;
                         return EvalResult{ val = self.cells.items[pl] };
                     }
@@ -8420,14 +9018,15 @@ sema_ct :: scope {
                     }
                     hasInit := false;
                     isDefault := false;
+                    isUndef := false;
                     v := EvalVal{ kind = .int_v, intVal = 0 };
                     if valNode := vd.value {
                         match tree.nodes.items[valNode as i64].data {
                             case .default_value: { isDefault = true; }
-                            case .undef_literal: { isDefault = true; }
+                            case .undef_literal: { isUndef = true; }
                             else: {}
                         }
-                        if !isDefault {
+                        if !isDefault and !isUndef {
                             // Preserve place borrowing when binding an `any` or interface variable.
                             borrowed := false;
                             if dt := annTyOpt {
@@ -8452,6 +9051,8 @@ sema_ct :: scope {
                                             };
                                             borrowed = true;
                                         }
+                                    } else if self.errMsg != null {
+                                        return EvalResult{ flow = .failed };
                                     }
                                 }
                             }
@@ -8464,14 +9065,21 @@ sema_ct :: scope {
                         }
                     }
                     if dt := annTyOpt {
-                        if !hasInit or isDefault {
-                            v = self.makeZeroValForType(dt);
+                        if !hasInit or isDefault or isUndef {
+                            v = self.makeRawZeroValForType(dt);
                         } else {
                             v = self.evalCoerceVal(v, dt);
                         }
                     }
+                    cid := self.allocCell(v);
+                    if dt := annTyOpt {
+                        if (!hasInit or isDefault) and !isUndef {
+                            if !self.initCellDefaultInPlace(cid, dt) {
+                                return EvalResult{ flow = .failed };
+                            }
+                        }
+                    }
                     if !slice.equal(vd.name, "_") {
-                        cid := self.allocCell(v);
                         env.append(Binding{ name = vd.name, cellId = cid });
                     }
                     return EvalResult{ val = EvalVal{ kind = .void_v } };
@@ -8588,15 +9196,15 @@ sema_ct :: scope {
                             else: {}
                         }
                         if !isDiscard {
-                            pl := self.evalPlace(modId, scopeId, tn, env) ?? {
-                                self.errMsg = "@run: invalid multi-assignment target";
+                            pl := self.evalPlaceAccess(modId, scopeId, tn, env, .write) ?? {
+                                if self.errMsg == null { self.errMsg = "@run: invalid multi-assignment target"; }
                                 return EvalResult{ flow = .failed };
                             };
                             nv := vals.items[ti as i64];
                             if pt := self.cells.items[pl].typeId {
                                 nv = self.evalCoerceVal(nv, pt);
                             }
-                            self.cells.items[pl] = nv;
+                            self.storeIntoCell(pl, nv);
                         }
                         ti += 1;
                     }
@@ -8612,7 +9220,7 @@ sema_ct :: scope {
                                 if r.flow != .normal { return r; }
                                 return EvalResult{ val = EvalVal{ kind = .void_v } };
                             }
-                            if Evaluator.lookupVar(env, tnm) == null and !slice.equal(tnm, "context") {
+                            if !self.checkRuntimeGlobalInit and Evaluator.lookupVar(env, tnm) == null and !slice.equal(tnm, "context") {
                                 if d := sema_types.resolveDeclName(self.ctx, scopeId, tnm, false) {
                                     if fd := sema_types.followDeclAlias(self.ctx, d) {
                                         if fd.kind == .var_d {
@@ -8628,8 +9236,11 @@ sema_ct :: scope {
                     match tree.nodes.items[asg.target as i64].data {
                         case .field_access: |faIdx| {
                             fa := tree.fieldAccesses.items[faIdx as i64];
-                            if objPl := self.evalPlace(modId, scopeId, fa.object, env) {
+                            if objPl := self.evalPlaceAccess(modId, scopeId, fa.object, env, .addr) {
                                 targetCell := objPl;
+                                if self.needsDerefTouch(targetCell) and self.cells.items[targetCell].kind != .slice_v and self.cells.items[targetCell].kind != .str_v {
+                                    if !self.touchCell(targetCell, .read) { return EvalResult{ flow = .failed }; }
+                                }
                                 if self.cells.items[targetCell].kind == .ptr_v {
                                     pv := self.cells.items[targetCell];
                                     if pv.boolVal and self.cells.items[pv.cellId].kind == .agg_v and pv.ptrOffset >= 0 and pv.ptrOffset < self.cells.items[pv.cellId].elems.len {
@@ -8639,6 +9250,7 @@ sema_ct :: scope {
                                     }
                                 }
                                 if self.cells.items[targetCell].kind == .str_v and (slice.equal(fa.field, "ptr") or slice.equal(fa.field, "len")) {
+                                    if !self.touchCell(targetCell, .write) { return EvalResult{ flow = .failed }; }
                                     sv := self.cells.items[targetCell].strVal;
                                     sTy := self.cells.items[targetCell].typeId;
                                     bc : ?i64 = if sv.len > 0 then self.stringToByteCell(sv) else null;
@@ -8647,6 +9259,7 @@ sema_ct :: scope {
                                 if self.cells.items[targetCell].kind == .slice_v {
                                     vr := self.evalNode(modId, scopeId, asg.value, env);
                                     if vr.flow != .normal { return vr; }
+                                    if !self.touchCell(targetCell, .write) { return EvalResult{ flow = .failed }; }
                                     if slice.equal(fa.field, "ptr") {
                                         if vr.val.kind == .ptr_v {
                                             if st := self.cells.items[targetCell].typeId {
@@ -8676,6 +9289,7 @@ sema_ct :: scope {
                                     if fa.field.len > 1 and self.cells.items[targetCell].elems.len > 0 and isSwizzleName(fa.field, self.cells.items[targetCell].elems.len) {
                                         vr := self.evalNode(modId, scopeId, asg.value, env);
                                         if vr.flow != .normal { return vr; }
+                                        if !self.touchCell(targetCell, .write) { return EvalResult{ flow = .failed }; }
                                         if vr.val.kind == .agg_v and vr.val.elems.len == fa.field.len {
                                             si : i64 = 0;
                                             while si < fa.field.len {
@@ -8802,6 +9416,7 @@ sema_ct :: scope {
                                 if br.flow != .normal { return br; }
                                 nv = br.val;
                             }
+                            if !self.touchCell(bs.bufCell, if asg.op == .assign then .write else .read) { return EvalResult{ flow = .failed }; }
                             if !self.storeScalarBytes(bs.bufCell, bs.byteOff, nv, bs.pointeeTy) {
                                 self.errMsg = "@run: unsupported typed store over byte buffer";
                                 return EvalResult{ flow = .failed };
@@ -8816,27 +9431,26 @@ sema_ct :: scope {
                                 else: {}
                             }
                             if asg.op == .assign {
+                                if !self.touchCell(pl, .write) { return EvalResult{ flow = .failed }; }
                                 nv := self.cloneVal(vr.val);
                                 if self.cells.items[pl].kind == .any_v {
                                     if nv.kind == .any_v {
-                                        self.cells.items[pl] = nv;
+                                        self.storeIntoCell(pl, nv);
                                     } else {
                                         vTy := self.inferValTypeId(nv);
                                         ac := self.allocCell(nv);
-                                        self.cells.items[pl] = EvalVal{ kind = .any_v, cellId = ac, typeId = vTy };
+                                        self.storeIntoCell(pl, EvalVal{ kind = .any_v, cellId = ac, typeId = vTy });
                                     }
                                 } else {
                                     if pt := self.cells.items[pl].typeId {
                                         nv = self.evalCoerceVal(nv, pt);
                                     }
-                                    if self.cells.items[pl].kind == .opt_v and self.cells.items[pl].boolVal and nv.kind == .opt_v and nv.boolVal {
-                                        self.cells.items[self.cells.items[pl].cellId] = self.cells.items[nv.cellId];
-                                    } else {
-                                        self.cells.items[pl] = nv;
-                                    }
+                                    self.storeIntoCell(pl, nv);
                                 }
                                 return EvalResult{ val = EvalVal{ kind = .void_v } };
                             }
+                            if !self.touchCell(pl, .read) { return EvalResult{ flow = .failed }; }
+                            if !self.touchCell(pl, .write) { return EvalResult{ flow = .failed }; }
                             bop : ast.BinOp = .add;
                             match asg.op {
                                 case .add_assign: { bop = .add; }
@@ -8857,7 +9471,7 @@ sema_ct :: scope {
                             if pt := self.cells.items[pl].typeId {
                                 nv = self.evalCoerceVal(nv, pt);
                             }
-                            self.cells.items[pl] = nv;
+                            self.storeIntoCell(pl, nv);
                             return EvalResult{ val = EvalVal{ kind = .void_v } };
                         }
                     }
@@ -9124,6 +9738,7 @@ sema_ct :: scope {
                         }
 
                         itPlace := self.evalPlace(modId, scopeId, it.expr, env);
+                        if self.errMsg != null { return EvalResult{ flow = .failed }; }
                         itVal := EvalVal{};
                         if ip := itPlace {
                             itVal = self.cells.items[ip];
@@ -9133,6 +9748,7 @@ sema_ct :: scope {
                             itVal = ir.val;
                         }
                         if itVal.kind == .ptr_v {
+                            if !self.touchCell(itVal.cellId, .read) { return EvalResult{ flow = .failed }; }
                             itVal = self.cells.items[itVal.cellId];
                         }
                         if itVal.kind == .str_v {
@@ -9568,6 +10184,7 @@ sema_ct :: scope {
                     if pl := self.evalPlace(modId, scopeId, nid, env) {
                         return EvalResult{ val = self.cloneVal(self.cells.items[pl]) };
                     }
+                    if self.errMsg != null { return EvalResult{ flow = .failed }; }
                     ix := tree.indexExprs.items[idx as i64];
                     objRes := self.evalNode(modId, scopeId, ix.object, env);
                     if objRes.flow != .normal { return objRes; }
@@ -9603,6 +10220,7 @@ sema_ct :: scope {
                         }
                     }
                     if objRes.val.kind == .ptr_v and objRes.val.cellId >= 0 and objRes.val.cellId < self.cells.len {
+                        if !self.touchCell(objRes.val.cellId, .read) { return EvalResult{ flow = .failed }; }
                         if pt := objRes.val.typeId {
                             tr := self.ctx.irMod.types.types.items[pt as i64];
                             if sent := tr.sentinel {
@@ -9685,9 +10303,13 @@ sema_ct :: scope {
                         if sr.flow != .normal { return sr; }
                         lo = sr.val.intVal + (if se.start_exclusive then 1 else 0);
                     }
-                    objPlace := self.evalPlace(modId, scopeId, se.object, env);
+                    objPlace := self.evalPlaceAccess(modId, scopeId, se.object, env, .addr);
+                    if self.errMsg != null { return EvalResult{ flow = .failed }; }
                     objVal := EvalVal{};
                     if op := objPlace {
+                        if self.needsDerefTouch(op) {
+                            if !self.touchCell(op, .read) { return EvalResult{ flow = .failed }; }
+                        }
                         objVal = self.cells.items[op];
                     } else {
                         objRes := self.evalNode(modId, scopeId, se.object, env);
@@ -9853,7 +10475,8 @@ sema_ct :: scope {
                         }
                         case .field_access: |faIdx| {
                             fa := tree.fieldAccesses.items[faIdx as i64];
-                            recvPlace := self.evalPlace(modId, scopeId, fa.object, env);
+                            recvPlace := self.evalPlaceAccess(modId, scopeId, fa.object, env, .addr);
+                            if self.errMsg != null { return EvalResult{ flow = .failed }; }
                             objVal := EvalVal{};
                             recvCell : i64 = 0;
                             if rp := recvPlace {
@@ -9959,6 +10582,9 @@ sema_ct :: scope {
                             }
 
                             derefCell := recvCell;
+                            if self.needsDerefTouch(derefCell) {
+                                if !self.touchCell(derefCell, .read) { return EvalResult{ flow = .failed }; }
+                            }
                             if self.cells.items[derefCell].kind == .ptr_v {
                                 pv := self.cells.items[derefCell];
                                 if pv.boolVal and self.cells.items[pv.cellId].kind == .agg_v and pv.ptrOffset >= 0 and pv.ptrOffset < self.cells.items[pv.cellId].elems.len {
@@ -10630,6 +11256,65 @@ sema_ct :: scope {
 
     evalRunUntypedExpr :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId) -> sema_ctx.ComptimeVal {
         return evalRunExprImpl(ctx, modId, scopeId, exprNode, true, false, false);
+    }
+
+    resolveRuntimeGlobalCycle :: (ctx: *sema_ctx.SemaCtx, cycleGids: []u32) -> RuntimeCycleRes {
+        if ctx.syms.hasContextStruct {
+            _ = sema_types.assembleContext(ctx);
+            if ctx.hasErr() { return .err; }
+        }
+        ev := Evaluator{
+            ctx = ctx,
+            isGlobalInit = true,
+            checkRuntimeGlobalInit = true,
+        };
+        defer ev.deinit();
+
+        ci : i64 = 0;
+        while ci < cycleGids.len {
+            ev.trackedRuntimeGids.append(cycleGids[ci]);
+            ci += 1;
+        }
+        ri : i64 = 0;
+        while ri < ctx.runtimeInitGlobals.len {
+            rgid := ctx.runtimeInitGlobals.items[ri];
+            ginfo := ctx.globals.items[rgid as i64];
+            fd := symbols.DeclEntry{ kind = .var_d, modId = ginfo.modId, scopeId = ginfo.scopeId, nodeId = ginfo.nodeId };
+            _ = ev.ensureGlobalSlot(fd, rgid);
+            ri += 1;
+        }
+
+        ci = 0;
+        while ci < cycleGids.len {
+            gid := cycleGids[ci];
+            ginfo := ctx.globals.items[gid as i64];
+            fd := symbols.DeclEntry{ kind = .var_d, modId = ginfo.modId, scopeId = ginfo.scopeId, nodeId = ginfo.nodeId };
+            slotIdx := ev.ensureGlobalSlot(fd, gid) ?? {
+                ctx.setErrAt(ginfo.modId, ginfo.nodeId, ev.errMsg ?? "unresolved global initializer");
+                return .err;
+            };
+            if ev.globalSlots.items[slotIdx].state == .unset {
+                if !ev.initGlobalSlot(slotIdx) {
+                    if ev.cycleErr {
+                        ctx.setErrAt(ev.cycleErrModId, ev.cycleErrNodeId, ev.errMsg ?? "cyclic global initializer");
+                    } else if ev.errMsg != null {
+                        ctx.setErrAt(ginfo.modId, ginfo.nodeId, ev.errMsg?!);
+                    } else if !ctx.hasErr() {
+                        ctx.setErrAt(ginfo.modId, ginfo.nodeId, "global initializer evaluation failed");
+                    }
+                    return .err;
+                }
+            }
+            ci += 1;
+        }
+
+        out := List(u32).withCapacity(cycleGids.len);
+        si : i64 = 0;
+        while si < ev.settledRuntimeGids.len {
+            out.append(ev.settledRuntimeGids.items[si]);
+            si += 1;
+        }
+        return .ok(out);
     }
 
     evalRunGlobalInit :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId) -> sema_ctx.ComptimeVal {
