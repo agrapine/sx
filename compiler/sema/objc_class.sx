@@ -1,0 +1,1516 @@
+// Semantic lowering for sx-defined Objective-C classes, state structs, and IMP trampolines.
+
+@import "modules/std.sx";
+@import "modules/std/slice.sx";
+@import "compiler/frontend/ast.sx";
+@import "compiler/ir/sir.sx";
+@import "compiler/ir/types.sx";
+@import "compiler/ir/module.sx";
+@import "compiler/sema/ctx.sx";
+@import "compiler/sema/types.sx";
+@import "compiler/sema/site.sx";
+@import "compiler/sema/coerce.sx";
+@import "compiler/sema/interface.sx";
+@import "compiler/sema/decl.sx";
+@import "compiler/sema/stmt.sx";
+@import "compiler/sema/expr.sx";
+@import "compiler/sema/ffi.sx";
+
+sema_objc_class :: scope {
+    ObjcPropertyKind :: enum u8 {
+        assign = 0;
+        strong = 1;
+        weak = 2;
+        copy = 3;
+    }
+
+    ObjcStateField :: struct {
+        fieldTy: u32 = 0;
+        stateTy: u32 = 0;
+        fieldIdx: u32 = 0;
+        clsIdx: u32 = 0;
+    }
+
+    private encodingStackContains :: (stack: *List(u32), tid: u32) -> bool {
+        i : i64 = 0;
+        while i < stack.len {
+            if stack.items[i] == tid { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    // ── Hierarchy and pure Obj-C metadata helpers ─────────────────────────
+
+    definedSuperclassIdx :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32) -> ?u32 {
+        cls : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[clsIdx];
+        ext := cls.extendsAlias ?? return null;
+        pIdx := sema_ffi.lookupParentClassIdx(ctx, cls.extendsScopeId, ext) ?? return null;
+        if pIdx == clsIdx { return null; }
+        parent : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[pIdx];
+        if parent.isExtern or parent.runtime != .objc_class { return null; }
+        return pIdx;
+    }
+
+    resolveObjcParentName :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32) -> string {
+        cls : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[clsIdx];
+        if ext := cls.extendsAlias {
+            if pIdx := sema_ffi.lookupParentClassIdx(ctx, cls.extendsScopeId, ext) {
+                parent : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[pIdx];
+                return if parent.isExtern then parent.runtimePath else parent.name;
+            }
+            return ext;
+        }
+        return "NSObject";
+    }
+
+    private appendObjcEncoding :: (
+        ctx: *sema_ctx.SemaCtx,
+        out: *List(u8),
+        ty: u32,
+        modId: u32,
+        nid: ast.NodeId,
+        stack: *List(u32),
+    ) -> bool {
+        tt := *ctx.irMod.types;
+        tr := tt.types.items[ty];
+        match tr.kind {
+            case .void: {
+                out.append('v');
+                return true;
+            }
+            case .bool: {
+                out.append('B');
+                return true;
+            }
+            case .signed: {
+                if tr.intWidth == 8 { out.append('c'); return true; }
+                if tr.intWidth == 16 { out.append('s'); return true; }
+                if tr.intWidth == 32 { out.append('i'); return true; }
+                if tr.intWidth == 64 { out.append('q'); return true; }
+                msg := List(u8).withCapacity(96);
+                defer msg.deinit();
+                ir_types.appendStr(*msg, "cannot derive Obj-C type encoding: signed integer with non-standard bit width (detail=");
+                ir_types.appendU32(*msg, tr.intWidth as u32);
+                msg.append(')');
+                ctx.setErrAt(modId, nid, msg.items);
+                return false;
+            }
+            case .unsigned: {
+                if tr.intWidth == 8 { out.append('C'); return true; }
+                if tr.intWidth == 16 { out.append('S'); return true; }
+                if tr.intWidth == 32 { out.append('I'); return true; }
+                if tr.intWidth == 64 { out.append('Q'); return true; }
+                msg := List(u8).withCapacity(96);
+                defer msg.deinit();
+                ir_types.appendStr(*msg, "cannot derive Obj-C type encoding: unsigned integer with non-standard bit width (detail=");
+                ir_types.appendU32(*msg, tr.intWidth as u32);
+                msg.append(')');
+                ctx.setErrAt(modId, nid, msg.items);
+                return false;
+            }
+            case .f32: {
+                out.append('f');
+                return true;
+            }
+            case .f64: {
+                out.append('d');
+                return true;
+            }
+            case .isize: {
+                out.append('q');
+                return true;
+            }
+            case .usize: {
+                out.append('Q');
+                return true;
+            }
+            case .pointer: {
+                if sema_ffi.runtimeClassOfType(ctx, tr.elemTy) != null {
+                    out.append('@');
+                } else {
+                    ir_types.appendStr(out, "^v");
+                }
+                return true;
+            }
+            case .many_pointer: {
+                el := tt.types.items[tr.elemTy];
+                if el.kind == .unsigned and el.intWidth == 8 {
+                    out.append('*');
+                } else {
+                    ir_types.appendStr(out, "^v");
+                }
+                return true;
+            }
+            case .optional: {
+                return appendObjcEncoding(ctx, out, tr.elemTy, modId, nid, stack);
+            }
+            case .struct_ty: {
+                name := tt.getString(tr.name);
+                out.append('{');
+                ir_types.appendStr(out, name);
+                if encodingStackContains(stack, ty) {
+                    out.append('}');
+                    return true;
+                }
+                stack.append(ty);
+                out.append('=');
+                fieldCount := tr.fields.len;
+                fi : i64 = 0;
+                while fi < fieldCount {
+                    fty := ctx.irMod.types.types.items[ty].fields.items[fi].ty;
+                    if !appendObjcEncoding(ctx, out, fty, modId, nid, stack) {
+                        _ = stack.pop();
+                        return false;
+                    }
+                    fi += 1;
+                }
+                _ = stack.pop();
+                out.append('}');
+                return true;
+            }
+            else: {
+                msg := List(u8).withCapacity(96);
+                defer msg.deinit();
+                ir_types.appendStr(*msg, "cannot derive Obj-C type encoding: type kind not yet supported by Obj-C encoding (detail=");
+                ir_types.appendU32(*msg, tr.kind as u32);
+                msg.append(')');
+                ctx.setErrAt(modId, nid, msg.items);
+                return false;
+            }
+        }
+    }
+
+    objcTypeEncodingFromSignature :: (
+        ctx: *sema_ctx.SemaCtx,
+        retTy: u32,
+        paramTys: []u32,
+        modId: u32,
+        nid: ast.NodeId,
+    ) -> ?string {
+        out := List(u8).withCapacity(32);
+        stack := List(u32){};
+        defer stack.deinit();
+        if !appendObjcEncoding(ctx, *out, retTy, modId, nid, *stack) {
+            out.deinit();
+            return null;
+        }
+        out.append('@');
+        out.append(':');
+        pi : i64 = 0;
+        while pi < paramTys.len {
+            if !appendObjcEncoding(ctx, *out, paramTys[pi], modId, nid, *stack) {
+                out.deinit();
+                return null;
+            }
+            pi += 1;
+        }
+        return out.items;
+    }
+
+    classifyPropertyKind :: (
+        ctx: *sema_ctx.SemaCtx,
+        entry: sema_ctx.RuntimeFieldEntry,
+        field: ast.RuntimeFieldDecl,
+        fieldTy: u32,
+        diagnose: bool,
+    ) -> ObjcPropertyKind {
+        tree := ctx.treeOf(entry.modId);
+        hasStrong := false;
+        hasWeak := false;
+        hasCopy := false;
+        hasAssign := false;
+        mi : u32 = 0;
+        while mi < field.property_modifiers.len {
+            mod := tree.strings.items[field.property_modifiers.start + mi];
+            if slice.equal(mod, "strong") {
+                hasStrong = true;
+            } else if slice.equal(mod, "weak") {
+                hasWeak = true;
+            } else if slice.equal(mod, "copy") {
+                hasCopy = true;
+            } else if slice.equal(mod, "assign") {
+                hasAssign = true;
+            } else if slice.equal(mod, "readonly") or slice.equal(mod, "readwrite") or
+                slice.equal(mod, "nonatomic") or slice.equal(mod, "atomic") or
+                slice.equal(mod, "getter") or slice.equal(mod, "setter") or
+                slice.startsWith(mod, "getter(") or slice.startsWith(mod, "setter(")
+            {
+            } else if diagnose {
+                msg := List(u8).withCapacity(160);
+                defer msg.deinit();
+                ir_types.appendStr(*msg, "unknown @ObjcProperty modifier '");
+                ir_types.appendStr(*msg, mod);
+                ir_types.appendStr(*msg, "' on field '");
+                ir_types.appendStr(*msg, field.name);
+                ir_types.appendStr(*msg, "' — expected one of: strong, weak, copy, assign, readonly, nonatomic, atomic, getter(\"...\"), setter(\"...\")");
+                ctx.setErrAt(entry.modId, field.field_type, msg.items);
+            }
+            mi += 1;
+        }
+
+        explicitCount : u32 =
+            (if hasStrong then 1 as u32 else 0 as u32) +
+            (if hasWeak then 1 as u32 else 0 as u32) +
+            (if hasCopy then 1 as u32 else 0 as u32) +
+            (if hasAssign then 1 as u32 else 0 as u32);
+        if explicitCount > 1 and diagnose {
+            msg := List(u8).withCapacity(128);
+            defer msg.deinit();
+            ir_types.appendStr(*msg, "conflicting @ObjcProperty modifiers on field '");
+            ir_types.appendStr(*msg, field.name);
+            ir_types.appendStr(*msg, "' — strong/weak/copy/assign are mutually exclusive");
+            ctx.setErrAt(entry.modId, field.field_type, msg.items);
+        }
+
+        tt := *ctx.irMod.types;
+        isPointer := tt.kindOf(fieldTy) == .pointer;
+        isObjectPtr := sema_ffi.isObjcClassPointer(ctx, fieldTy);
+
+        if hasWeak and !isObjectPtr and diagnose {
+            msg := List(u8).withCapacity(128);
+            defer msg.deinit();
+            ir_types.appendStr(*msg, "@ObjcProperty(weak) on field '");
+            ir_types.appendStr(*msg, field.name);
+            ir_types.appendStr(*msg, "' requires a pointer-to-Obj-C-class type; got '");
+            ir_types.appendStr(*msg, tt.formatTypeName(fieldTy));
+            msg.append('\'');
+            ctx.setErrAt(entry.modId, field.field_type, msg.items);
+        }
+
+        if hasCopy and !isObjectPtr and diagnose {
+            msg := List(u8).withCapacity(128);
+            defer msg.deinit();
+            ir_types.appendStr(*msg, "@ObjcProperty(copy) on field '");
+            ir_types.appendStr(*msg, field.name);
+            ir_types.appendStr(*msg, "' requires a pointer-to-Obj-C-class type (typically NSString or NSArray)");
+            ctx.setErrAt(entry.modId, field.field_type, msg.items);
+        }
+
+        if isPointer and tt.types.items[fieldTy].elemTy == ir_types.TYPE_VOID and explicitCount == 0 {
+            if diagnose {
+                msg := List(u8).withCapacity(160);
+                defer msg.deinit();
+                ir_types.appendStr(*msg, "@ObjcProperty on field '");
+                ir_types.appendStr(*msg, field.name);
+                ir_types.appendStr(*msg, "' of type '*void' is ambiguous — specify `@ObjcProperty(strong|weak|copy|assign)` explicitly (Obj-C object vs raw memory)");
+                ctx.setErrAt(entry.modId, field.field_type, msg.items);
+            }
+            return .assign;
+        }
+
+        if hasWeak { return .weak; }
+        if hasCopy { return .copy; }
+        if hasStrong { return .strong; }
+        if hasAssign { return .assign; }
+        return if isObjectPtr then .strong else .assign;
+    }
+
+    private isPropertyReadonly :: (ctx: *sema_ctx.SemaCtx, entry: sema_ctx.RuntimeFieldEntry, field: ast.RuntimeFieldDecl) -> bool {
+        tree := ctx.treeOf(entry.modId);
+        mi : u32 = 0;
+        while mi < field.property_modifiers.len {
+            if slice.equal(tree.strings.items[field.property_modifiers.start + mi], "readonly") {
+                return true;
+            }
+            mi += 1;
+        }
+        return false;
+    }
+
+    // ── Hidden state struct layout and field lookup ───────────────────────
+
+    private appendStateFields :: (ctx: *sema_ctx.SemaCtx, fields: *List(sir.FieldRec), targetClsIdx: u32) -> bool {
+        fieldCount := ctx.ffi.classes.items[targetClsIdx].fields.len;
+        fi : i64 = 0;
+        while fi < fieldCount {
+            fe := ctx.ffi.classes.items[targetClsIdx].fields.items[fi];
+            fd := ctx.treeOf(fe.modId).runtimeFields.items[fe.fieldIdx];
+            fty := sema_ffi.resolveRuntimeClassMemberType(ctx, targetClsIdx, fe.modId, fe.scopeId, fd.field_type) ?? {
+                if !ctx.hasErr() {
+                    ctx.setErrAt(fe.modId, fd.field_type, concat("unresolved field type on @ObjcClass field '", concat(fd.name, "'")));
+                }
+                return false;
+            };
+            fields.append(sir.FieldRec{
+                name = ctx.irMod.types.internString(fd.name),
+                ty = fty,
+            });
+            fi += 1;
+        }
+        return true;
+    }
+
+    ensureStateStructType :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32) -> ?u32 {
+        if existing := ctx.ffi.classes.items[clsIdx].stateStructTy {
+            return existing;
+        }
+        clsName := ctx.ffi.classes.items[clsIdx].name;
+        nameBuf := List(u8).withCapacity(clsName.len + 7);
+        defer nameBuf.deinit();
+        ir_types.appendStr(*nameBuf, "__");
+        ir_types.appendStr(*nameBuf, clsName);
+        ir_types.appendStr(*nameBuf, "State");
+
+        stateTy := ctx.irMod.types.createNominalStruct(nameBuf.items, false);
+        ctx.ffi.classes.items[clsIdx].stateStructTy = stateTy;
+
+        fields := List(sir.FieldRec).withCapacity(8);
+        defer fields.deinit();
+
+        // Field 0 stores the per-instance Allocator captured at +alloc for -dealloc.
+        if ctx.syms.hasContextStruct {
+            if ctxTy := sema_types.assembleContext(ctx) {
+                if afIdx := sema_types.findStructField(*ctx.irMod.types, ctxTy, "allocator") {
+                    allocTy := ctx.irMod.types.types.items[ctxTy].fields.items[afIdx].ty;
+                    fields.append(sir.FieldRec{
+                        name = ctx.irMod.types.internString("__sx_allocator"),
+                        ty = allocTy,
+                    });
+                }
+            }
+        }
+
+        // Ancestor fields sit outermost-first so subclass state extends its base layout.
+        chain := List(u32){};
+        defer chain.deinit();
+        curIdx := clsIdx;
+        limit := ctx.ffi.classes.len;
+        while chain.len < limit {
+            pIdx := definedSuperclassIdx(ctx, curIdx) ?? break;
+            chain.append(pIdx);
+            curIdx = pIdx;
+        }
+        depth := chain.len;
+        while depth > 0 {
+            depth -= 1;
+            if !appendStateFields(ctx, *fields, chain.items[depth]) { return null; }
+        }
+        if !appendStateFields(ctx, *fields, clsIdx) { return null; }
+
+        ctx.irMod.types.setStructFields(stateTy, fields.items);
+        return stateTy;
+    }
+
+    private findStateFieldIdx :: (ctx: *sema_ctx.SemaCtx, stateTy: u32, name: string) -> ?u32 {
+        nameId := ctx.irMod.types.internString(name);
+        fields := *ctx.irMod.types.types.items[stateTy].fields;
+        i := fields.len;
+        while i > 0 {
+            i -= 1;
+            if fields.items[i].name == nameId { return i as u32; }
+        }
+        return null;
+    }
+
+    inferStateFieldType :: (ctx: *sema_ctx.SemaCtx, objTy: u32, fieldName: string) -> ?u32 {
+        tt := *ctx.irMod.types;
+        if tt.kindOf(objTy) != .pointer { return null; }
+        pt := tt.types.items[objTy].elemTy;
+        clsIdx := sema_ffi.runtimeClassOfType(ctx, pt) ?? return null;
+        cls : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[clsIdx];
+        if cls.isExtern or cls.runtime != .objc_class { return null; }
+
+        curIdx := clsIdx;
+        steps : i64 = 0;
+        limit := ctx.ffi.classes.len + 1;
+        while steps < limit {
+            cur : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[curIdx];
+            fi : i64 = 0;
+            while fi < cur.fields.len {
+                fe := cur.fields.items[fi];
+                fd := ctx.treeOf(fe.modId).runtimeFields.items[fe.fieldIdx];
+                if slice.equal(fd.name, fieldName) {
+                    if fd.is_property { return null; }
+                    return sema_ffi.resolveRuntimeClassMemberType(ctx, curIdx, fe.modId, fe.scopeId, fd.field_type);
+                }
+                fi += 1;
+            }
+            curIdx = definedSuperclassIdx(ctx, curIdx) ?? return null;
+            steps += 1;
+        }
+        return null;
+    }
+
+    lookupStateFieldOnPointer :: (ctx: *sema_ctx.SemaCtx, objTy: u32, fieldName: string) -> ?ObjcStateField {
+        tt := *ctx.irMod.types;
+        if tt.kindOf(objTy) != .pointer { return null; }
+        pt := tt.types.items[objTy].elemTy;
+        clsIdx := sema_ffi.runtimeClassOfType(ctx, pt) ?? return null;
+        cls : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[clsIdx];
+        if cls.isExtern or cls.runtime != .objc_class { return null; }
+
+        foundPlain := false;
+        curIdx := clsIdx;
+        steps : i64 = 0;
+        limit := ctx.ffi.classes.len + 1;
+        while steps < limit {
+            cur : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[curIdx];
+            fi : i64 = 0;
+            while fi < cur.fields.len {
+                fe := cur.fields.items[fi];
+                fd := ctx.treeOf(fe.modId).runtimeFields.items[fe.fieldIdx];
+                if slice.equal(fd.name, fieldName) {
+                    if fd.is_property { return null; }
+                    foundPlain = true;
+                    break;
+                }
+                fi += 1;
+            }
+            if foundPlain { break; }
+            curIdx = definedSuperclassIdx(ctx, curIdx) ?? return null;
+            steps += 1;
+        }
+        if !foundPlain { return null; }
+
+        stateTy := ensureStateStructType(ctx, clsIdx) ?? return null;
+        fidx := findStateFieldIdx(ctx, stateTy, fieldName) ?? return null;
+        fieldTy := ctx.irMod.types.types.items[stateTy].fields.items[fidx].ty;
+        return ObjcStateField{
+            fieldTy = fieldTy,
+            stateTy = stateTy,
+            fieldIdx = fidx,
+            clsIdx = clsIdx,
+        };
+    }
+
+    // ── Registration of per-class runtime globals ─────────────────────────
+
+    registerDefinedClassStubs :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32) {
+        ctx.irMod.usesObjc = true;
+        clsName := ctx.ffi.classes.items[clsIdx].name;
+        pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
+
+        if ctx.ffi.classes.items[clsIdx].stateIvarGid == null {
+            ivarBuf := List(u8).withCapacity(clsName.len + 13);
+            defer ivarBuf.deinit();
+            ir_types.appendStr(*ivarBuf, "__");
+            ir_types.appendStr(*ivarBuf, clsName);
+            ir_types.appendStr(*ivarBuf, "_state_ivar");
+            ivarGid := ctx.irMod.addGlobal(sir.GlobalRec{
+                name = ctx.irMod.types.internString(ivarBuf.items),
+                ty = pVoid,
+                isExtern = false,
+                isConst = false,
+                initVal = sir.ConstVal{ tag = .null_val },
+            });
+            ctx.ffi.classes.items[clsIdx].stateIvarGid = ivarGid;
+        }
+
+        if ctx.ffi.classes.items[clsIdx].classSlotGid == null {
+            clsBuf := List(u8).withCapacity(clsName.len + 8);
+            defer clsBuf.deinit();
+            ir_types.appendStr(*clsBuf, "__");
+            ir_types.appendStr(*clsBuf, clsName);
+            ir_types.appendStr(*clsBuf, "_class");
+            clsSlotGid := ctx.irMod.addGlobal(sir.GlobalRec{
+                name = ctx.irMod.types.internString(clsBuf.items),
+                ty = pVoid,
+                isExtern = false,
+                isConst = false,
+                initVal = sir.ConstVal{ tag = .null_val },
+            });
+            ctx.ffi.classes.items[clsIdx].classSlotGid = clsSlotGid;
+        }
+    }
+
+    // ── Runtime helper declarations and state access emission ─────────────
+
+    ensureCRuntimeDecl :: (ctx: *sema_ctx.SemaCtx, name: string, paramTys: []u32, retTy: u32) -> u32 {
+        if existing := ctx.irMod.externByName.get(name) {
+            return existing;
+        }
+        if existing := ctx.irMod.funcByName.get(name) {
+            if ctx.irMod.funcs.items[existing].isExtern {
+                return existing;
+            }
+        }
+        params := List(sir.ParamRec).withCapacity(paramTys.len);
+        defer params.deinit();
+        pi : i64 = 0;
+        while pi < paramTys.len {
+            pbuf := List(u8).withCapacity(8);
+            pbuf.append('a');
+            ir_types.appendU32(*pbuf, pi as u32);
+            params.append(sir.ParamRec{
+                name = ctx.irMod.types.internString(pbuf.items),
+                ty = paramTys[pi],
+            });
+            pbuf.deinit();
+            pi += 1;
+        }
+        fid := ctx.irMod.declareExtern(name, params.items, retTy, .c_cc, false);
+        ctx.syncFuncInfo(fid, name, params.items, retTy, false, true, false);
+        return fid;
+    }
+
+    private ensureArcRuntimeDecls :: (ctx: *sema_ctx.SemaCtx) {
+        pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
+        p1 : [1]u32 = .[ pVoid ];
+        p2 : [2]u32 = .[ pVoid, pVoid ];
+        _ = ensureCRuntimeDecl(ctx, "objc_retain", p1[0..1], pVoid);
+        _ = ensureCRuntimeDecl(ctx, "objc_release", p1[0..1], ir_types.TYPE_VOID);
+        _ = ensureCRuntimeDecl(ctx, "objc_storeWeak", p2[0..2], pVoid);
+        _ = ensureCRuntimeDecl(ctx, "objc_loadWeakRetained", p1[0..1], pVoid);
+        _ = ensureCRuntimeDecl(ctx, "objc_initWeak", p2[0..2], pVoid);
+        _ = ensureCRuntimeDecl(ctx, "objc_destroyWeak", p1[0..1], ir_types.TYPE_VOID);
+    }
+
+    private ensureObjcSuperStructType :: (ctx: *sema_ctx.SemaCtx) -> u32 {
+        if existing := ctx.ffi.objcSuperStructTy { return existing; }
+        pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
+        tid := ctx.irMod.types.createNominalStruct("__sx_objc_super", false);
+        fs : [2]sir.FieldRec = .[
+            sir.FieldRec{ name = ctx.irMod.types.internString("receiver"), ty = pVoid },
+            sir.FieldRec{ name = ctx.irMod.types.internString("super_class"), ty = pVoid },
+        ];
+        ctx.irMod.types.setStructFields(tid, fs[0..2]);
+        ctx.ffi.objcSuperStructTy = tid;
+        return tid;
+    }
+
+    emitGetStatePtr :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32, objRef: u32) -> ?u32 {
+        pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
+        ivarGid := ctx.ffi.classes.items[clsIdx].stateIvarGid ?? return null;
+        ivarAddr := ctx.builder.globalAddr(ctx.irMod.types.pointerTo(pVoid), ivarGid);
+        ivarHandle := ctx.builder.load(pVoid, ivarAddr);
+        p2 : [2]u32 = .[ pVoid, pVoid ];
+        getIvarFid := ensureCRuntimeDecl(ctx, "object_getIvar", p2[0..2], pVoid);
+        args : [2]u32 = .[ objRef, ivarHandle ];
+        return ctx.builder.call(pVoid, getIvarFid, args[0..2]);
+    }
+
+    emitStateFieldAddr :: (ctx: *sema_ctx.SemaCtx, objRef: u32, info: ObjcStateField) -> ?u32 {
+        statePtr := emitGetStatePtr(ctx, info.clsIdx, objRef) ?? return null;
+        pField := ctx.irMod.types.pointerTo(info.fieldTy);
+        return ctx.builder.structGep(pField, statePtr, info.fieldIdx, info.stateTy);
+    }
+
+    emitStateFieldRead :: (ctx: *sema_ctx.SemaCtx, objVal: sema_ctx.ExprVal, info: ObjcStateField) -> ?sema_ctx.ExprVal {
+        fieldAddr := emitStateFieldAddr(ctx, objVal.ref, info) ?? return null;
+        val := ctx.builder.load(info.fieldTy, fieldAddr);
+        return sema_ctx.ExprVal{ ref = val, ty = info.fieldTy, addrRef = fieldAddr };
+    }
+
+    private dispatchAllocator :: (
+        ctx: *sema_ctx.SemaCtx,
+        allocatorRef: u32,
+        allocTy: u32,
+        methodName: string,
+        args: []u32,
+        ctxAddr: u32,
+    ) -> ?u32 {
+        savedCtx := ctx.fnState.ctxPtrRef;
+        ctx.fnState.ctxPtrRef = ctxAddr;
+        out := sema_iface.emitInterfaceCallRefs(ctx, allocatorRef, allocTy, methodName, args);
+        ctx.fnState.ctxPtrRef = savedCtx;
+        return out;
+    }
+
+    private emitDefaultContextSlot :: (ctx: *sema_ctx.SemaCtx) -> ?u32 {
+        if !ctx.syms.hasContextStruct { return null; }
+        savedCtx := ctx.fnState.ctxPtrRef;
+        slot := sema_decl.initDefaultContextInMain(ctx);
+        ctx.fnState.ctxPtrRef = savedCtx;
+        return slot;
+    }
+
+    // ── +alloc and -dealloc synthesis ─────────────────────────────────────
+
+    emitAllocAndInit :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32, clsRef: u32, ctxAddr: u32) -> ?u32 {
+        pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
+        pPVoid := ctx.irMod.types.pointerTo(pVoid);
+
+        // Route instance allocation through the root extern superclass's +alloc.
+        topIdx := clsIdx;
+        steps : i64 = 0;
+        limit := ctx.ffi.classes.len + 1;
+        while steps < limit {
+            pIdx := definedSuperclassIdx(ctx, topIdx) ?? break;
+            topIdx = pIdx;
+            steps += 1;
+        }
+        parentName := resolveObjcParentName(ctx, topIdx);
+
+        p1 : [1]u32 = .[ pVoid ];
+        p2 : [2]u32 = .[ pVoid, pVoid ];
+        p3 : [3]u32 = .[ pVoid, pVoid, pVoid ];
+
+        getClassFid := ensureCRuntimeDecl(ctx, "objc_getClass", p1[0..1], pVoid);
+        parentStr := ctx.builder.constString(pVoid, parentName);
+        gcArgs : [1]u32 = .[ parentStr ];
+        parentCls := ctx.builder.call(pVoid, getClassFid, gcArgs[0..1]);
+
+        objGetClassFid := ensureCRuntimeDecl(ctx, "object_getClass", p1[0..1], pVoid);
+        ogcArgs : [1]u32 = .[ parentCls ];
+        parentMeta := ctx.builder.call(pVoid, objGetClassFid, ogcArgs[0..1]);
+
+        superTy := ensureObjcSuperStructType(ctx);
+        superAlloca := ctx.builder.alloca(superTy);
+        recvGep := ctx.builder.structGep(pPVoid, superAlloca, 0, superTy);
+        ctx.builder.store(recvGep, clsRef, pVoid);
+        sclsGep := ctx.builder.structGep(pPVoid, superAlloca, 1, superTy);
+        ctx.builder.store(sclsGep, parentMeta, pVoid);
+
+        selRegFid := ensureCRuntimeDecl(ctx, "sel_registerName", p1[0..1], pVoid);
+        selStr := ctx.builder.constString(pVoid, "alloc");
+        selArgs : [1]u32 = .[ selStr ];
+        selAlloc := ctx.builder.call(pVoid, selRegFid, selArgs[0..1]);
+
+        sendSuperFid := ensureCRuntimeDecl(ctx, "objc_msgSendSuper", p2[0..2], pVoid);
+        sendArgs : [2]u32 = .[ superAlloca, selAlloc ];
+        instance := ctx.builder.call(pVoid, sendSuperFid, sendArgs[0..2]);
+
+        stateTy := ensureStateStructType(ctx, clsIdx) ?? return null;
+        rawSize := ctx.irMod.types.sizeOf(stateTy);
+        stateSize : i64 = if rawSize == 0 then 1 else rawSize as i64;
+        rawAlign := ctx.irMod.types.alignOf(stateTy);
+        stateAlign : i64 = if rawAlign == 0 then 1 else rawAlign as i64;
+
+        clsName := ctx.ffi.classes.items[clsIdx].name;
+        ctxTy := sema_types.assembleContext(ctx) ?? {
+            ctx.setErr(concat("Context type not found in module for @ObjcClass '", concat(clsName, "'")));
+            return null;
+        };
+        afIdx := sema_types.findStructField(*ctx.irMod.types, ctxTy, "allocator") ?? {
+            ctx.setErr(concat("Context has no 'allocator' field for @ObjcClass '", concat(clsName, "'")));
+            return null;
+        };
+        allocTy := ctx.irMod.types.types.items[ctxTy].fields.items[afIdx].ty;
+        alPtr := ctx.builder.structGep(ctx.irMod.types.pointerTo(allocTy), ctxAddr, afIdx, ctxTy);
+        allocator := ctx.builder.load(allocTy, alPtr);
+
+        allocArgs : [2]u32 = .[
+            ctx.builder.constInt(ir_types.TYPE_I64, stateSize),
+            ctx.builder.constInt(ir_types.TYPE_I64, stateAlign),
+        ];
+        statePtr := dispatchAllocator(ctx, allocator, allocTy, "allocBytes", allocArgs[0..2], ctxAddr) ?? return null;
+
+        memsetParams : [3]u32 = .[ pVoid, ir_types.TYPE_I32, ir_types.TYPE_U64 ];
+        memsetFid := ensureCRuntimeDecl(ctx, "memset", memsetParams[0..3], pVoid);
+        memsetArgs : [3]u32 = .[
+            statePtr,
+            ctx.builder.constInt(ir_types.TYPE_I32, 0),
+            ctx.builder.constInt(ir_types.TYPE_U64, stateSize),
+        ];
+        _ = ctx.builder.call(pVoid, memsetFid, memsetArgs[0..3]);
+
+        // Capture the allocator in field 0 so -dealloc frees through the same allocator.
+        stateAllocAddr := ctx.builder.structGep(ctx.irMod.types.pointerTo(allocTy), statePtr, 0, stateTy);
+        ctx.builder.store(stateAllocAddr, allocator, allocTy);
+
+        ivarGid := ctx.ffi.classes.items[clsIdx].stateIvarGid ?? {
+            ctx.setErr(concat("missing state ivar global for @ObjcClass '", concat(clsName, "'")));
+            return null;
+        };
+        ivarAddr := ctx.builder.globalAddr(pPVoid, ivarGid);
+        ivarHandle := ctx.builder.load(pVoid, ivarAddr);
+        setIvarFid := ensureCRuntimeDecl(ctx, "object_setIvar", p3[0..3], ir_types.TYPE_VOID);
+        setArgs : [3]u32 = .[ instance, ivarHandle, statePtr ];
+        _ = ctx.builder.call(ir_types.TYPE_VOID, setIvarFid, setArgs[0..3]);
+
+        return instance;
+    }
+
+    lowerDefinedAllocCall :: (
+        ctx: *sema_ctx.SemaCtx,
+        clsIdx: u32,
+        clsObj: u32,
+        retTy: u32,
+        modId: u32,
+        nid: ast.NodeId,
+    ) -> ?sema_ctx.ExprVal {
+        ctxAddr : u32 = 0;
+        if cp := ctx.fnState.ctxPtrRef {
+            ctxAddr = cp;
+        } else {
+            ctxAddr = emitDefaultContextSlot(ctx) ?? {
+                if !ctx.hasErr() {
+                    clsName := ctx.ffi.classes.items[clsIdx].name;
+                    ctx.setErrAt(modId, nid, concat("Cls.alloc() on sx-defined class '", concat(clsName, "': no current context available")));
+                }
+                return null;
+            };
+        }
+
+        instance := emitAllocAndInit(ctx, clsIdx, clsObj, ctxAddr) ?? return null;
+        pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
+        if retTy == pVoid {
+            return sema_ctx.ExprVal{ ref = instance, ty = pVoid };
+        }
+        if ctx.irMod.types.kindOf(retTy) == .optional {
+            inner := ctx.irMod.types.types.items[retTy].elemTy;
+            casted := if inner == pVoid then instance else ctx.builder.conv(.bitcast, instance, pVoid, inner);
+            wrapped := ctx.builder.optionalWrap(retTy, casted);
+            return sema_ctx.ExprVal{ ref = wrapped, ty = retTy };
+        }
+        casted := ctx.builder.conv(.bitcast, instance, pVoid, retTy);
+        return sema_ctx.ExprVal{ ref = casted, ty = retTy };
+    }
+
+    private emitAllocImp :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32) -> ?u32 {
+        clsName := ctx.ffi.classes.items[clsIdx].name;
+        clsModId := ctx.ffi.classes.items[clsIdx].modId;
+        clsScopeId := ctx.ffi.classes.items[clsIdx].scopeId;
+        pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
+
+        impBuf := List(u8).withCapacity(clsName.len + 12);
+        defer impBuf.deinit();
+        ir_types.appendStr(*impBuf, "__");
+        ir_types.appendStr(*impBuf, clsName);
+        ir_types.appendStr(*impBuf, "_alloc_imp");
+
+        params : [2]sir.ParamRec = .[
+            sir.ParamRec{ name = ctx.irMod.types.internString("cls"), ty = pVoid },
+            sir.ParamRec{ name = ctx.irMod.types.internString("_cmd"), ty = pVoid },
+        ];
+        impFid := ctx.irMod.declareFunc(impBuf.items, params[0..2], pVoid, false, .c_cc, .external);
+        ctx.syncFuncInfo(impFid, impBuf.items, params[0..2], pVoid, false, false, false);
+        ctx.funcs.items[impFid].bodyLowered = true;
+
+        savedFn := ctx.fnState;
+        savedCur := ctx.builder.enterFunction(impFid);
+        ctx.fnState = sema_ctx.FnState{
+            active = true,
+            fid = impFid,
+            modId = clsModId,
+            scopeId = clsScopeId,
+            retTy = pVoid,
+            hasImplicitCtx = false,
+        };
+
+        noTys : [0]u32 = .[];
+        entryBlk := ctx.builder.appendBlock("entry", noTys[0..0]);
+        ctx.builder.switchToBlock(entryBlk);
+
+        ctxAddr := emitDefaultContextSlot(ctx) ?? {
+            if !ctx.hasErr() {
+                ctx.setErr(concat("failed to build default Context for +alloc IMP of '", concat(clsName, "'")));
+            }
+            ctx.fnState = savedFn;
+            ctx.builder.restoreCursor(savedCur);
+            return null;
+        };
+
+        instance := emitAllocAndInit(ctx, clsIdx, 0, ctxAddr) ?? {
+            ctx.fnState = savedFn;
+            ctx.builder.restoreCursor(savedCur);
+            return null;
+        };
+        ctx.builder.ret(instance);
+
+        ctx.fnState = savedFn;
+        ctx.builder.restoreCursor(savedCur);
+        return impFid;
+    }
+
+    private emitSuperDealloc :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32, selfRef: u32) {
+        pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
+        pPVoid := ctx.irMod.types.pointerTo(pVoid);
+        superTy := ensureObjcSuperStructType(ctx);
+        superAlloca := ctx.builder.alloca(superTy);
+
+        recvGep := ctx.builder.structGep(pPVoid, superAlloca, 0, superTy);
+        ctx.builder.store(recvGep, selfRef, pVoid);
+
+        clsSlotGid := ctx.ffi.classes.items[clsIdx].classSlotGid ?? return;
+        clsAddr := ctx.builder.globalAddr(pPVoid, clsSlotGid);
+        clsVal := ctx.builder.load(pVoid, clsAddr);
+        clsGep := ctx.builder.structGep(pPVoid, superAlloca, 1, superTy);
+        ctx.builder.store(clsGep, clsVal, pVoid);
+
+        p1 : [1]u32 = .[ pVoid ];
+        p2 : [2]u32 = .[ pVoid, pVoid ];
+        selRegFid := ensureCRuntimeDecl(ctx, "sel_registerName", p1[0..1], pVoid);
+        selStr := ctx.builder.constString(pVoid, "dealloc");
+        selArgs : [1]u32 = .[ selStr ];
+        selDealloc := ctx.builder.call(pVoid, selRegFid, selArgs[0..1]);
+
+        sendSuper2Fid := ensureCRuntimeDecl(ctx, "objc_msgSendSuper2", p2[0..2], ir_types.TYPE_VOID);
+        sendArgs : [2]u32 = .[ superAlloca, selDealloc ];
+        _ = ctx.builder.call(ir_types.TYPE_VOID, sendSuper2Fid, sendArgs[0..2]);
+    }
+
+    private emitDeallocImp :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32) -> ?u32 {
+        clsName := ctx.ffi.classes.items[clsIdx].name;
+        clsModId := ctx.ffi.classes.items[clsIdx].modId;
+        clsScopeId := ctx.ffi.classes.items[clsIdx].scopeId;
+        pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
+        pPVoid := ctx.irMod.types.pointerTo(pVoid);
+
+        impBuf := List(u8).withCapacity(clsName.len + 14);
+        defer impBuf.deinit();
+        ir_types.appendStr(*impBuf, "__");
+        ir_types.appendStr(*impBuf, clsName);
+        ir_types.appendStr(*impBuf, "_dealloc_imp");
+
+        params : [2]sir.ParamRec = .[
+            sir.ParamRec{ name = ctx.irMod.types.internString("self"), ty = pVoid },
+            sir.ParamRec{ name = ctx.irMod.types.internString("_cmd"), ty = pVoid },
+        ];
+        impFid := ctx.irMod.declareFunc(impBuf.items, params[0..2], ir_types.TYPE_VOID, false, .c_cc, .external);
+        ctx.syncFuncInfo(impFid, impBuf.items, params[0..2], ir_types.TYPE_VOID, false, false, false);
+        ctx.funcs.items[impFid].bodyLowered = true;
+
+        savedFn := ctx.fnState;
+        savedCur := ctx.builder.enterFunction(impFid);
+        ctx.fnState = sema_ctx.FnState{
+            active = true,
+            fid = impFid,
+            modId = clsModId,
+            scopeId = clsScopeId,
+            retTy = ir_types.TYPE_VOID,
+            hasImplicitCtx = false,
+        };
+
+        noTys : [0]u32 = .[];
+        entryBlk := ctx.builder.appendBlock("entry", noTys[0..0]);
+        ctx.builder.switchToBlock(entryBlk);
+
+        selfRef : u32 = 0;
+        statePtr := emitGetStatePtr(ctx, clsIdx, selfRef) ?? {
+            ctx.fnState = savedFn;
+            ctx.builder.restoreCursor(savedCur);
+            return null;
+        };
+
+        stateTy := ensureStateStructType(ctx, clsIdx) ?? {
+            ctx.fnState = savedFn;
+            ctx.builder.restoreCursor(savedCur);
+            return null;
+        };
+
+        p1 : [1]u32 = .[ pVoid ];
+        p3 : [3]u32 = .[ pVoid, pVoid, pVoid ];
+
+        // Release own strong/copy properties and tear down own weak slots before freeing state.
+        fieldCount := ctx.ffi.classes.items[clsIdx].fields.len;
+        fi : i64 = 0;
+        while fi < fieldCount {
+            fe := ctx.ffi.classes.items[clsIdx].fields.items[fi];
+            fd := ctx.treeOf(fe.modId).runtimeFields.items[fe.fieldIdx];
+            if fd.is_property {
+                if fidx := findStateFieldIdx(ctx, stateTy, fd.name) {
+                    if fieldTy := sema_ffi.resolveRuntimeClassMemberType(ctx, clsIdx, fe.modId, fe.scopeId, fd.field_type) {
+                        kind := classifyPropertyKind(ctx, fe, fd, fieldTy, false);
+                        if kind == .strong or kind == .copy {
+                            ensureArcRuntimeDecls(ctx);
+                            releaseFid := ensureCRuntimeDecl(ctx, "objc_release", p1[0..1], ir_types.TYPE_VOID);
+                            pField := ctx.irMod.types.pointerTo(fieldTy);
+                            fieldAddr := ctx.builder.structGep(pField, statePtr, fidx, stateTy);
+                            val := ctx.builder.load(fieldTy, fieldAddr);
+                            valVoid := if fieldTy == pVoid then val else ctx.builder.conv(.bitcast, val, fieldTy, pVoid);
+                            relArgs : [1]u32 = .[ valVoid ];
+                            _ = ctx.builder.call(ir_types.TYPE_VOID, releaseFid, relArgs[0..1]);
+                        } else if kind == .weak {
+                            ensureArcRuntimeDecls(ctx);
+                            destroyWeakFid := ensureCRuntimeDecl(ctx, "objc_destroyWeak", p1[0..1], ir_types.TYPE_VOID);
+                            fieldAddr := ctx.builder.structGep(pVoid, statePtr, fidx, stateTy);
+                            dwArgs : [1]u32 = .[ fieldAddr ];
+                            _ = ctx.builder.call(ir_types.TYPE_VOID, destroyWeakFid, dwArgs[0..1]);
+                        }
+                    }
+                }
+            }
+            fi += 1;
+        }
+
+        // Only the root sx-defined class frees the shared __sx_state block.
+        if definedSuperclassIdx(ctx, clsIdx) != null {
+            emitSuperDealloc(ctx, clsIdx, selfRef);
+            ctx.builder.retVoid();
+            ctx.fnState = savedFn;
+            ctx.builder.restoreCursor(savedCur);
+            return impFid;
+        }
+
+        ctxTy := sema_types.assembleContext(ctx) ?? {
+            ctx.setErr(concat("Context type not found for -dealloc IMP of '", concat(clsName, "'")));
+            ctx.fnState = savedFn;
+            ctx.builder.restoreCursor(savedCur);
+            return null;
+        };
+        afIdx := sema_types.findStructField(*ctx.irMod.types, ctxTy, "allocator") ?? {
+            ctx.setErr(concat("Context has no 'allocator' field for -dealloc IMP of '", concat(clsName, "'")));
+            ctx.fnState = savedFn;
+            ctx.builder.restoreCursor(savedCur);
+            return null;
+        };
+        allocTy := ctx.irMod.types.types.items[ctxTy].fields.items[afIdx].ty;
+        stateAllocAddr := ctx.builder.structGep(ctx.irMod.types.pointerTo(allocTy), statePtr, 0, stateTy);
+        allocator := ctx.builder.load(allocTy, stateAllocAddr);
+
+        defaultCtxAddr := emitDefaultContextSlot(ctx) ?? {
+            ctx.fnState = savedFn;
+            ctx.builder.restoreCursor(savedCur);
+            return null;
+        };
+        deallocArgs : [1]u32 = .[ statePtr ];
+        _ = dispatchAllocator(ctx, allocator, allocTy, "deallocBytes", deallocArgs[0..1], defaultCtxAddr) ?? {
+            ctx.fnState = savedFn;
+            ctx.builder.restoreCursor(savedCur);
+            return null;
+        };
+
+        ivarGid := ctx.ffi.classes.items[clsIdx].stateIvarGid ?? {
+            ctx.fnState = savedFn;
+            ctx.builder.restoreCursor(savedCur);
+            return null;
+        };
+        ivarAddr := ctx.builder.globalAddr(pPVoid, ivarGid);
+        ivarHandle := ctx.builder.load(pVoid, ivarAddr);
+        setIvarFid := ensureCRuntimeDecl(ctx, "object_setIvar", p3[0..3], ir_types.TYPE_VOID);
+        nullPtr := ctx.builder.constNull(pVoid);
+        setArgs : [3]u32 = .[ selfRef, ivarHandle, nullPtr ];
+        _ = ctx.builder.call(ir_types.TYPE_VOID, setIvarFid, setArgs[0..3]);
+
+        emitSuperDealloc(ctx, clsIdx, selfRef);
+        ctx.builder.retVoid();
+
+        ctx.fnState = savedFn;
+        ctx.builder.restoreCursor(savedCur);
+        return impFid;
+    }
+
+    // ── Bodied method lowering and IMP trampoline emission ────────────────
+
+    private emitDefinedMethod :: (
+        ctx: *sema_ctx.SemaCtx,
+        clsIdx: u32,
+        entry: sema_ctx.RuntimeMethodEntry,
+        md: ast.RuntimeMethodDecl,
+        methodsOut: *List(sir.ObjcMethodRec),
+    ) -> bool {
+        bodyNode := md.body ?? return true;
+        tree := ctx.treeOf(entry.modId);
+        clsName := ctx.ffi.classes.items[clsIdx].name;
+        clsTid := ctx.ffi.classes.items[clsIdx].tid;
+        hasCtx := ctx.irMod.hasImplicitCtx and ctx.syms.hasContextStruct;
+        pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
+
+        bodyParams := List(sir.ParamRec).withCapacity((md.params.len + 1) as i64);
+        defer bodyParams.deinit();
+        if hasCtx {
+            ctxTy := sema_types.assembleContext(ctx) ?? return false;
+            bodyParams.append(sir.ParamRec{
+                name = ctx.irMod.types.internString("__ctx"),
+                ty = ctx.irMod.types.pointerTo(ctxTy),
+            });
+        }
+
+        paramTys := List(u32).withCapacity(md.params.len as i64);
+        defer paramTys.deinit();
+        pi : u32 = 0;
+        while pi < md.params.len {
+            pNode := tree.nodeIds.items[md.params.start + pi];
+            pName := tree.strings.items[md.param_names.start + pi];
+            pty := sema_ffi.resolveRuntimeClassMemberType(ctx, clsIdx, entry.modId, entry.scopeId, pNode) ?? {
+                if !ctx.hasErr() {
+                    ctx.setErrAt(entry.modId, pNode, "unresolved parameter type in @ObjcClass method");
+                }
+                return false;
+            };
+            paramTys.append(pty);
+            bodyParams.append(sir.ParamRec{
+                name = ctx.irMod.types.internString(pName),
+                ty = pty,
+            });
+            pi += 1;
+        }
+
+        retTy := sema_ffi.resolveRuntimeMethodReturnType(ctx, clsIdx, entry.modId, entry.scopeId, md) ?? {
+            if !ctx.hasErr() {
+                ctx.setErrAt(entry.modId, bodyNode, "unresolved return type in @ObjcClass method");
+            }
+            return false;
+        };
+
+        bodyNameBuf := List(u8).withCapacity(clsName.len + md.name.len + 1);
+        defer bodyNameBuf.deinit();
+        ir_types.appendStr(*bodyNameBuf, clsName);
+        bodyNameBuf.append('.');
+        ir_types.appendStr(*bodyNameBuf, md.name);
+
+        bodyFid := ctx.irMod.declareFunc(bodyNameBuf.items, bodyParams.items, retTy, hasCtx, .default_cc, .internal);
+        ctx.syncFuncInfo(bodyFid, bodyNameBuf.items, bodyParams.items, retTy, hasCtx, false, false);
+        ctx.funcs.items[bodyFid].bodyLowered = true;
+
+        savedFn := ctx.fnState;
+        savedCur := ctx.builder.enterFunction(bodyFid);
+        ctx.fnState = sema_ctx.FnState{
+            active = true,
+            fid = bodyFid,
+            modId = entry.modId,
+            scopeId = entry.scopeId,
+            retTy = retTy,
+            hasImplicitCtx = hasCtx,
+            ctxPtrRef = if hasCtx then 0 as u32 else null,
+            subst = sema_ctx.TypeSubst{ selfType = clsTid },
+            currentRuntimeClass = clsIdx,
+            currentRuntimeMethodMod = entry.modId,
+            currentRuntimeMethodIdx = entry.methodIdx,
+            declPath = sema_site.buildDeclPath(ctx, entry.modId, entry.scopeId, bodyNameBuf.items),
+            declNodeId = bodyNode,
+        };
+
+        noTys : [0]u32 = .[];
+        entryBlk := ctx.builder.appendBlock("entry", noTys[0..0]);
+        ctx.builder.switchToBlock(entryBlk);
+        ctx.pushScope();
+
+        paramStart : i64 = if hasCtx then 1 else 0;
+        bi := paramStart;
+        while bi < bodyParams.len {
+            p := bodyParams.items[bi];
+            slot := ctx.builder.alloca(p.ty);
+            ctx.builder.store(slot, bi as u32, p.ty);
+            pnm := ctx.irMod.types.getString(p.name);
+            ctx.addLocal(sema_ctx.LocalVar{ name = pnm, ty = p.ty, ptrRef = slot });
+            bi += 1;
+        }
+
+        if retTy == ir_types.TYPE_VOID {
+            sema_stmt.lowerStmt(ctx, bodyNode);
+            if !ctx.hasErr() and !ctx.builder.isDead() {
+                sema_stmt.runDefersDownTo(ctx, 0);
+                if !ctx.hasErr() and !ctx.builder.isDead() {
+                    ctx.builder.retVoid();
+                }
+            }
+        } else {
+            if bodyVal := sema_expr.lowerExpr(ctx, bodyNode, retTy) {
+                if !ctx.hasErr() and !ctx.builder.isDead() and !bodyVal.diverged {
+                    if coerced := sema_coerce.coerceVal(ctx, bodyVal, retTy, entry.modId, bodyNode) {
+                        sema_stmt.runDefersDownTo(ctx, 0);
+                        if !ctx.hasErr() and !ctx.builder.isDead() {
+                            ctx.builder.ret(coerced.ref);
+                        }
+                    }
+                }
+            }
+        }
+
+        ctx.popScope();
+        ctx.fnState = savedFn;
+        ctx.builder.restoreCursor(savedCur);
+        if ctx.hasErr() { return false; }
+
+        // Build C-ABI IMP trampoline bridging objc_msgSend to the sx method body.
+        userStart : i64 = if md.is_static then 0 else 1;
+        userParamTys := List(u32).withCapacity(if paramTys.len > userStart then paramTys.len - userStart else 0);
+        defer userParamTys.deinit();
+
+        impParams := List(sir.ParamRec).withCapacity(paramTys.len + 2);
+        defer impParams.deinit();
+        impParams.append(sir.ParamRec{
+            name = ctx.irMod.types.internString(if md.is_static then "cls" else "obj"),
+            ty = pVoid,
+        });
+        impParams.append(sir.ParamRec{
+            name = ctx.irMod.types.internString("_cmd"),
+            ty = pVoid,
+        });
+
+        ui := userStart;
+        while ui < paramTys.len {
+            pty := paramTys.items[ui];
+            userParamTys.append(pty);
+            pName := tree.strings.items[md.param_names.start + (ui as u32)];
+            impParams.append(sir.ParamRec{
+                name = ctx.irMod.types.internString(pName),
+                ty = pty,
+            });
+            ui += 1;
+        }
+
+        encoding := objcTypeEncodingFromSignature(ctx, retTy, userParamTys.items, entry.modId, bodyNode) ?? return false;
+        derived := sema_ffi.deriveObjcSelector(md, userParamTys.len);
+
+        impNameBuf := List(u8).withCapacity(clsName.len + md.name.len + 8);
+        defer impNameBuf.deinit();
+        ir_types.appendStr(*impNameBuf, "__");
+        ir_types.appendStr(*impNameBuf, clsName);
+        impNameBuf.append('_');
+        ir_types.appendStr(*impNameBuf, md.name);
+        ir_types.appendStr(*impNameBuf, "_imp");
+
+        impFid := ctx.irMod.declareFunc(impNameBuf.items, impParams.items, retTy, false, .c_cc, .external);
+        ctx.syncFuncInfo(impFid, impNameBuf.items, impParams.items, retTy, false, false, false);
+        ctx.funcs.items[impFid].bodyLowered = true;
+
+        savedImpFn := ctx.fnState;
+        savedImpCur := ctx.builder.enterFunction(impFid);
+        ctx.fnState = sema_ctx.FnState{
+            active = true,
+            fid = impFid,
+            modId = entry.modId,
+            scopeId = entry.scopeId,
+            retTy = retTy,
+            hasImplicitCtx = false,
+        };
+
+        impEntry := ctx.builder.appendBlock("entry", noTys[0..0]);
+        ctx.builder.switchToBlock(impEntry);
+
+        callArgs := List(u32).withCapacity(impParams.len + 1);
+        defer callArgs.deinit();
+        if hasCtx {
+            ctxSlot := emitDefaultContextSlot(ctx) ?? {
+                ctx.fnState = savedImpFn;
+                ctx.builder.restoreCursor(savedImpCur);
+                return false;
+            };
+            callArgs.append(ctxSlot);
+        }
+        if !md.is_static {
+            selfTy := paramTys.items[0];
+            recvArg := if selfTy == pVoid then 0 as u32 else ctx.builder.conv(.bitcast, 0, pVoid, selfTy);
+            callArgs.append(recvArg);
+        }
+        ip : u32 = 2;
+        while (ip as i64) < impParams.len {
+            callArgs.append(ip);
+            ip += 1;
+        }
+
+        callRes := ctx.builder.call(retTy, bodyFid, callArgs.items);
+        if retTy == ir_types.TYPE_VOID {
+            ctx.builder.retVoid();
+        } else {
+            ctx.builder.ret(callRes);
+        }
+
+        ctx.fnState = savedImpFn;
+        ctx.builder.restoreCursor(savedImpCur);
+        if ctx.hasErr() { return false; }
+
+        methodsOut.append(sir.ObjcMethodRec{
+            sel = ctx.irMod.types.internString(derived.sel),
+            encoding = ctx.irMod.types.internString(encoding),
+            imp = impFid,
+            isClass = md.is_static,
+        });
+        return true;
+    }
+
+    // ── Property getter and setter IMP synthesis ──────────────────────────
+
+    private emitPropertyGetterImp :: (
+        ctx: *sema_ctx.SemaCtx,
+        clsIdx: u32,
+        entry: sema_ctx.RuntimeFieldEntry,
+        field: ast.RuntimeFieldDecl,
+        stateTy: u32,
+        fidx: u32,
+        fieldTy: u32,
+        kind: ObjcPropertyKind,
+    ) -> ?u32 {
+        clsName := ctx.ffi.classes.items[clsIdx].name;
+        pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
+
+        impBuf := List(u8).withCapacity(clsName.len + field.name.len + 8);
+        defer impBuf.deinit();
+        ir_types.appendStr(*impBuf, "__");
+        ir_types.appendStr(*impBuf, clsName);
+        impBuf.append('_');
+        ir_types.appendStr(*impBuf, field.name);
+        ir_types.appendStr(*impBuf, "_imp");
+
+        params : [2]sir.ParamRec = .[
+            sir.ParamRec{ name = ctx.irMod.types.internString("self"), ty = pVoid },
+            sir.ParamRec{ name = ctx.irMod.types.internString("_cmd"), ty = pVoid },
+        ];
+        impFid := ctx.irMod.declareFunc(impBuf.items, params[0..2], fieldTy, false, .c_cc, .external);
+        ctx.syncFuncInfo(impFid, impBuf.items, params[0..2], fieldTy, false, false, false);
+        ctx.funcs.items[impFid].bodyLowered = true;
+
+        savedFn := ctx.fnState;
+        savedCur := ctx.builder.enterFunction(impFid);
+        ctx.fnState = sema_ctx.FnState{
+            active = true,
+            fid = impFid,
+            modId = entry.modId,
+            scopeId = entry.scopeId,
+            retTy = fieldTy,
+            hasImplicitCtx = false,
+        };
+
+        noTys : [0]u32 = .[];
+        entryBlk := ctx.builder.appendBlock("entry", noTys[0..0]);
+        ctx.builder.switchToBlock(entryBlk);
+
+        statePtr := emitGetStatePtr(ctx, clsIdx, 0) ?? {
+            ctx.fnState = savedFn;
+            ctx.builder.restoreCursor(savedCur);
+            return null;
+        };
+
+        pField := ctx.irMod.types.pointerTo(fieldTy);
+        fieldAddr := ctx.builder.structGep(pField, statePtr, fidx, stateTy);
+
+        if kind == .weak {
+            ensureArcRuntimeDecls(ctx);
+            p1 : [1]u32 = .[ pVoid ];
+            loadWeakFid := ensureCRuntimeDecl(ctx, "objc_loadWeakRetained", p1[0..1], pVoid);
+            autoreleaseFid := ensureCRuntimeDecl(ctx, "objc_autorelease", p1[0..1], pVoid);
+            addrVoid := if pField == pVoid then fieldAddr else ctx.builder.conv(.bitcast, fieldAddr, pField, pVoid);
+            lwArgs : [1]u32 = .[ addrVoid ];
+            retained := ctx.builder.call(pVoid, loadWeakFid, lwArgs[0..1]);
+            arArgs : [1]u32 = .[ retained ];
+            autoreleased := ctx.builder.call(pVoid, autoreleaseFid, arArgs[0..1]);
+            retVal := if fieldTy == pVoid then autoreleased else ctx.builder.conv(.bitcast, autoreleased, pVoid, fieldTy);
+            ctx.builder.ret(retVal);
+        } else {
+            val := ctx.builder.load(fieldTy, fieldAddr);
+            ctx.builder.ret(val);
+        }
+
+        ctx.fnState = savedFn;
+        ctx.builder.restoreCursor(savedCur);
+        return impFid;
+    }
+
+    private emitPropertySetterImp :: (
+        ctx: *sema_ctx.SemaCtx,
+        clsIdx: u32,
+        entry: sema_ctx.RuntimeFieldEntry,
+        field: ast.RuntimeFieldDecl,
+        setterBase: string,
+        stateTy: u32,
+        fidx: u32,
+        fieldTy: u32,
+        kind: ObjcPropertyKind,
+    ) -> ?u32 {
+        clsName := ctx.ffi.classes.items[clsIdx].name;
+        pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
+
+        impBuf := List(u8).withCapacity(clsName.len + setterBase.len + 8);
+        defer impBuf.deinit();
+        ir_types.appendStr(*impBuf, "__");
+        ir_types.appendStr(*impBuf, clsName);
+        impBuf.append('_');
+        ir_types.appendStr(*impBuf, setterBase);
+        ir_types.appendStr(*impBuf, "_imp");
+
+        params : [3]sir.ParamRec = .[
+            sir.ParamRec{ name = ctx.irMod.types.internString("self"), ty = pVoid },
+            sir.ParamRec{ name = ctx.irMod.types.internString("_cmd"), ty = pVoid },
+            sir.ParamRec{ name = ctx.irMod.types.internString("val"), ty = fieldTy },
+        ];
+        impFid := ctx.irMod.declareFunc(impBuf.items, params[0..3], ir_types.TYPE_VOID, false, .c_cc, .external);
+        ctx.syncFuncInfo(impFid, impBuf.items, params[0..3], ir_types.TYPE_VOID, false, false, false);
+        ctx.funcs.items[impFid].bodyLowered = true;
+
+        savedFn := ctx.fnState;
+        savedCur := ctx.builder.enterFunction(impFid);
+        ctx.fnState = sema_ctx.FnState{
+            active = true,
+            fid = impFid,
+            modId = entry.modId,
+            scopeId = entry.scopeId,
+            retTy = ir_types.TYPE_VOID,
+            hasImplicitCtx = false,
+        };
+
+        noTys : [0]u32 = .[];
+        entryBlk := ctx.builder.appendBlock("entry", noTys[0..0]);
+        ctx.builder.switchToBlock(entryBlk);
+
+        statePtr := emitGetStatePtr(ctx, clsIdx, 0) ?? {
+            ctx.fnState = savedFn;
+            ctx.builder.restoreCursor(savedCur);
+            return null;
+        };
+
+        valRef : u32 = 2;
+        pField := ctx.irMod.types.pointerTo(fieldTy);
+        fieldAddr := ctx.builder.structGep(pField, statePtr, fidx, stateTy);
+        p1 : [1]u32 = .[ pVoid ];
+        p2 : [2]u32 = .[ pVoid, pVoid ];
+
+        match kind {
+            case .assign: {
+                ctx.builder.store(fieldAddr, valRef, fieldTy);
+            }
+            case .strong: {
+                ensureArcRuntimeDecls(ctx);
+                retainFid := ensureCRuntimeDecl(ctx, "objc_retain", p1[0..1], pVoid);
+                releaseFid := ensureCRuntimeDecl(ctx, "objc_release", p1[0..1], ir_types.TYPE_VOID);
+
+                oldVal := ctx.builder.load(fieldTy, fieldAddr);
+                valVoid := if fieldTy == pVoid then valRef else ctx.builder.conv(.bitcast, valRef, fieldTy, pVoid);
+                retArgs : [1]u32 = .[ valVoid ];
+                _ = ctx.builder.call(pVoid, retainFid, retArgs[0..1]);
+                ctx.builder.store(fieldAddr, valRef, fieldTy);
+                oldVoid := if fieldTy == pVoid then oldVal else ctx.builder.conv(.bitcast, oldVal, fieldTy, pVoid);
+                relArgs : [1]u32 = .[ oldVoid ];
+                _ = ctx.builder.call(ir_types.TYPE_VOID, releaseFid, relArgs[0..1]);
+            }
+            case .weak: {
+                ensureArcRuntimeDecls(ctx);
+                storeWeakFid := ensureCRuntimeDecl(ctx, "objc_storeWeak", p2[0..2], pVoid);
+                addrVoid := if pField == pVoid then fieldAddr else ctx.builder.conv(.bitcast, fieldAddr, pField, pVoid);
+                valVoid := if fieldTy == pVoid then valRef else ctx.builder.conv(.bitcast, valRef, fieldTy, pVoid);
+                swArgs : [2]u32 = .[ addrVoid, valVoid ];
+                _ = ctx.builder.call(pVoid, storeWeakFid, swArgs[0..2]);
+            }
+            case .copy: {
+                ensureArcRuntimeDecls(ctx);
+                releaseFid := ensureCRuntimeDecl(ctx, "objc_release", p1[0..1], ir_types.TYPE_VOID);
+                selCopy := sema_ffi.loadObjcSelectorSlot(ctx, "copy");
+                valVoid := if fieldTy == pVoid then valRef else ctx.builder.conv(.bitcast, valRef, fieldTy, pVoid);
+                noArgs : [0]u32 = .[];
+                copied := ctx.builder.objcMsgSend(pVoid, valVoid, selCopy, noArgs[0..0]);
+                oldVal := ctx.builder.load(fieldTy, fieldAddr);
+                copiedTyped := if fieldTy == pVoid then copied else ctx.builder.conv(.bitcast, copied, pVoid, fieldTy);
+                ctx.builder.store(fieldAddr, copiedTyped, fieldTy);
+                oldVoid := if fieldTy == pVoid then oldVal else ctx.builder.conv(.bitcast, oldVal, fieldTy, pVoid);
+                relArgs : [1]u32 = .[ oldVoid ];
+                _ = ctx.builder.call(ir_types.TYPE_VOID, releaseFid, relArgs[0..1]);
+            }
+        }
+
+        ctx.builder.retVoid();
+        ctx.fnState = savedFn;
+        ctx.builder.restoreCursor(savedCur);
+        return impFid;
+    }
+
+    private emitPropertyImps :: (
+        ctx: *sema_ctx.SemaCtx,
+        clsIdx: u32,
+        entry: sema_ctx.RuntimeFieldEntry,
+        field: ast.RuntimeFieldDecl,
+        methodsOut: *List(sir.ObjcMethodRec),
+    ) -> bool {
+        stateTy := ensureStateStructType(ctx, clsIdx) ?? return false;
+        fidx := findStateFieldIdx(ctx, stateTy, field.name) ?? return false;
+        fieldTy := sema_ffi.resolveRuntimeClassMemberType(ctx, clsIdx, entry.modId, entry.scopeId, field.field_type) ?? {
+            if !ctx.hasErr() {
+                ctx.setErrAt(entry.modId, field.field_type, concat("unresolved @ObjcProperty type for '", concat(field.name, "'")));
+            }
+            return false;
+        };
+
+        kind := classifyPropertyKind(ctx, entry, field, fieldTy, true);
+        if ctx.hasErr() { return false; }
+
+        getterFid := emitPropertyGetterImp(ctx, clsIdx, entry, field, stateTy, fidx, fieldTy, kind) ?? return false;
+        emptyParams : [0]u32 = .[];
+        getterEnc := objcTypeEncodingFromSignature(ctx, fieldTy, emptyParams[0..0], entry.modId, field.field_type) ?? return false;
+        methodsOut.append(sir.ObjcMethodRec{
+            sel = ctx.irMod.types.internString(field.name),
+            encoding = ctx.irMod.types.internString(getterEnc),
+            imp = getterFid,
+            isClass = false,
+        });
+
+        if !isPropertyReadonly(ctx, entry, field) {
+            baseBuf := List(u8).withCapacity(field.name.len + 4);
+            defer baseBuf.deinit();
+            ir_types.appendStr(*baseBuf, "set");
+            if field.name.len > 0 {
+                baseBuf.append(sema_ffi.toUpperAscii(field.name[0]));
+                ir_types.appendStr(*baseBuf, field.name[1 .. field.name.len]);
+            }
+            setterFid := emitPropertySetterImp(ctx, clsIdx, entry, field, baseBuf.items, stateTy, fidx, fieldTy, kind) ?? return false;
+
+            selBuf := List(u8).withCapacity(baseBuf.len + 1);
+            defer selBuf.deinit();
+            ir_types.appendStr(*selBuf, baseBuf.items);
+            selBuf.append(':');
+
+            setterParams : [1]u32 = .[ fieldTy ];
+            setterEnc := objcTypeEncodingFromSignature(ctx, ir_types.TYPE_VOID, setterParams[0..1], entry.modId, field.field_type) ?? return false;
+            methodsOut.append(sir.ObjcMethodRec{
+                sel = ctx.irMod.types.internString(selBuf.items),
+                encoding = ctx.irMod.types.internString(setterEnc),
+                imp = setterFid,
+                isClass = false,
+            });
+        }
+        return true;
+    }
+
+    // ── Module-wide lowering of all sx-defined Obj-C classes ──────────────
+
+    lowerDefinedClasses :: (ctx: *sema_ctx.SemaCtx) -> bool {
+        anyLowered := false;
+        ci : i64 = 0;
+        while ci < ctx.ffi.classes.len {
+            isDef := !ctx.ffi.classes.items[ci].isExtern and ctx.ffi.classes.items[ci].runtime == .objc_class;
+            if !isDef or ctx.ffi.classes.items[ci].objcDefinedLowered {
+                ci += 1;
+                continue;
+            }
+            ctx.ffi.classes.items[ci].objcDefinedLowered = true;
+            anyLowered = true;
+
+            clsIdx := ci as u32;
+            registerDefinedClassStubs(ctx, clsIdx);
+
+            // Force state struct layout up front so field resolution diagnostics fire deterministically.
+            if ensureStateStructType(ctx, clsIdx) == null { return true; }
+
+            methods := List(sir.ObjcMethodRec){};
+            methCount := ctx.ffi.classes.items[clsIdx].methods.len;
+            mi : i64 = 0;
+            while mi < methCount {
+                me := ctx.ffi.classes.items[clsIdx].methods.items[mi];
+                md := ctx.treeOf(me.modId).runtimeMethods.items[me.methodIdx];
+                if md.body != null {
+                    if !emitDefinedMethod(ctx, clsIdx, me, md, *methods) {
+                        methods.deinit();
+                        return true;
+                    }
+                }
+                mi += 1;
+            }
+
+            fieldCount := ctx.ffi.classes.items[clsIdx].fields.len;
+            fi : i64 = 0;
+            while fi < fieldCount {
+                fe := ctx.ffi.classes.items[clsIdx].fields.items[fi];
+                fd := ctx.treeOf(fe.modId).runtimeFields.items[fe.fieldIdx];
+                if fd.is_property {
+                    if !emitPropertyImps(ctx, clsIdx, fe, fd, *methods) {
+                        methods.deinit();
+                        return true;
+                    }
+                }
+                fi += 1;
+            }
+
+            allocImp := emitAllocImp(ctx, clsIdx) ?? {
+                methods.deinit();
+                return true;
+            };
+            deallocImp := emitDeallocImp(ctx, clsIdx) ?? {
+                methods.deinit();
+                return true;
+            };
+
+            cls : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[clsIdx];
+            parentName := resolveObjcParentName(ctx, clsIdx);
+            conformances := List(u32).withCapacity(cls.implementsAliases.len);
+            ii : i64 = 0;
+            while ii < cls.implementsAliases.len {
+                conformances.append(ctx.irMod.types.internString(cls.implementsAliases.items[ii]));
+                ii += 1;
+            }
+
+            ctx.irMod.objcDefinedClasses.append(sir.ObjcDefinedClassRec{
+                name = ctx.irMod.types.internString(cls.name),
+                superName = ctx.irMod.types.internString(parentName),
+                classSlot = cls.classSlotGid?!,
+                stateIvarSlot = cls.stateIvarGid?!,
+                allocImp = allocImp,
+                deallocImp = deallocImp,
+                methods = methods,
+                conformances = conformances,
+            });
+            ci += 1;
+        }
+        return anyLowered;
+    }
+}

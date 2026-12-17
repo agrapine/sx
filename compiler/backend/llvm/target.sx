@@ -26,6 +26,16 @@ llvm_target :: scope {
         uefi = 8;
     }
 
+    TargetFeature :: struct {
+        enabled: bool;
+        name: string;
+    }
+
+    FeaturesParseResult :: enum {
+        ok: List(TargetFeature);
+        err: string;
+    }
+
     TargetInfo :: struct {
         triple: string;
         datalayout: string;
@@ -35,6 +45,9 @@ llvm_target :: scope {
         isSimulator: bool;
         isEmscripten: bool;
         noBuiltins: bool = false;
+        cpuProfile: u32;
+        targetCpu: ?string = null;
+        targetFeatures: List(TargetFeature) = .{};
     }
 
     osName :: (os: Os) -> string {
@@ -254,6 +267,7 @@ llvm_target :: scope {
                 pointerSize = pSz,
                 isSimulator = false,
                 isEmscripten = isEm,
+                cpuProfile = defaultCpuProfile(arch, .wasm),
             };
         }
 
@@ -270,6 +284,7 @@ llvm_target :: scope {
                 pointerSize = 8,
                 isSimulator = false,
                 isEmscripten = false,
+                cpuProfile = defaultCpuProfile(arch, .uefi),
             };
         }
 
@@ -290,6 +305,7 @@ llvm_target :: scope {
                 pointerSize = 8,
                 isSimulator = false,
                 isEmscripten = false,
+                cpuProfile = defaultCpuProfile(arch, .windows),
             };
         }
 
@@ -308,6 +324,7 @@ llvm_target :: scope {
                 pointerSize = 8,
                 isSimulator = false,
                 isEmscripten = false,
+                cpuProfile = defaultCpuProfile(arch, .android),
             };
         }
 
@@ -328,6 +345,7 @@ llvm_target :: scope {
                 pointerSize = 8,
                 isSimulator = false,
                 isEmscripten = false,
+                cpuProfile = defaultCpuProfile(arch, .linux),
             };
         }
 
@@ -346,6 +364,7 @@ llvm_target :: scope {
                 pointerSize = 8,
                 isSimulator = isSim,
                 isEmscripten = false,
+                cpuProfile = defaultCpuProfile(arch, .ios),
             };
         }
 
@@ -365,6 +384,7 @@ llvm_target :: scope {
                 pointerSize = 8,
                 isSimulator = false,
                 isEmscripten = false,
+                cpuProfile = defaultCpuProfile(arch, .macos),
             };
         }
 
@@ -384,6 +404,7 @@ llvm_target :: scope {
                 pointerSize = 8,
                 isSimulator = false,
                 isEmscripten = false,
+                cpuProfile = defaultCpuProfile(arch, os),
             };
         }
 
@@ -426,7 +447,53 @@ llvm_target :: scope {
         return 1;
     }
 
-    cpuArch :: (t: *TargetInfo) -> ?cpu_features.Arch {
+    private defaultCpuProfile :: (arch: Arch, os: Os) -> u32 {
+        match arch {
+            case .x86_64: return cpu_features.CPU_X86_GENERIC;
+            case .aarch64: return if os == .macos then cpu_features.CPU_AARCH64_APPLE_M1 else cpu_features.CPU_AARCH64_GENERIC;
+            case .wasm32: return cpu_features.CPU_WASM_GENERIC;
+            case .wasm64: return cpu_features.CPU_WASM_GENERIC;
+        }
+    }
+
+    setCpu :: (t: *TargetInfo, cpu: string) -> ?string {
+        idx := cpu_features.lookupCpu(cpuArch(t), cpu) ?? return concat("unknown CPU '", cpu, "' for target '", t.triple, "'");
+        t.targetCpu = cpu;
+        t.cpuProfile = idx;
+        return null;
+    }
+
+    parseFeaturesList :: (raw: string) -> FeaturesParseResult {
+        out : List(TargetFeature) = .{};
+        i : i64 = 0;
+        start : i64 = 0;
+        while i <= raw.len {
+            if i == raw.len or raw[i] == ',' {
+                if i > start {
+                    tok := raw[start..i];
+                    if tok.len < 2 or (tok[0] != '+' and tok[0] != '-') {
+                        out.deinit();
+                        return .err("invalid feature entry in --features (expected +name or -name)");
+                    }
+                    ti : i64 = 1;
+                    while ti < tok.len {
+                        c := tok[ti];
+                        if c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == '"' {
+                            out.deinit();
+                            return .err("invalid character in --features entry");
+                        }
+                        ti += 1;
+                    }
+                    out.append(.{ enabled = tok[0] == '+', name = tok[1..tok.len] });
+                }
+                start = i + 1;
+            }
+            i += 1;
+        }
+        return .ok(out);
+    }
+
+    cpuArch :: (t: *TargetInfo) -> cpu_features.Arch {
         match t.arch {
             case .x86_64: return .x86;
             case .aarch64: return .aarch64;
@@ -435,27 +502,86 @@ llvm_target :: scope {
         }
     }
 
-    baselineProfile :: (t: *TargetInfo) -> cpu_features.Baseline {
-        match t.arch {
-            case .x86_64: return .x86_64;
-            case .aarch64: {
-                if t.os == .macos { return .aarch64_macos; }
-                return .aarch64;
+    private enableWithImplications :: (enabled: *List(bool), idx: u32) {
+        work : List(u16) = .{};
+        defer work.deinit();
+        enabled.items[idx] = true;
+        work.append(idx as u16);
+        wi : i64 = 0;
+        while wi < work.len {
+            cur := work.items[wi];
+            wi += 1;
+            ei : i64 = 0;
+            while ei < cpu_features.IMPLICATIONS.len {
+                imp := cpu_features.IMPLICATIONS[ei];
+                if imp.feature == cur and !enabled.items[imp.implied] {
+                    enabled.items[imp.implied] = true;
+                    work.append(imp.implied);
+                }
+                ei += 1;
             }
-            case .wasm32: return .wasm;
-            case .wasm64: return .wasm;
+        }
+    }
+
+    private disableWithImplications :: (enabled: *List(bool), idx: u32) {
+        work : List(u16) = .{};
+        defer work.deinit();
+        enabled.items[idx] = false;
+        work.append(idx as u16);
+        wi : i64 = 0;
+        while wi < work.len {
+            cur := work.items[wi];
+            wi += 1;
+            ei : i64 = 0;
+            while ei < cpu_features.IMPLICATIONS.len {
+                imp := cpu_features.IMPLICATIONS[ei];
+                if imp.implied == cur and enabled.items[imp.feature] {
+                    enabled.items[imp.feature] = false;
+                    work.append(imp.feature);
+                }
+                ei += 1;
+            }
+        }
+    }
+
+    private applyTargetFeatures :: (enabled: *List(bool), arch: cpu_features.Arch, features: *List(TargetFeature)) {
+        i : i64 = 0;
+        while i < features.len {
+            feat := features.items[i];
+            if fi := cpu_features.lookupLlvmIndex(arch, feat.name) {
+                if feat.enabled {
+                    enableWithImplications(enabled, fi);
+                } else {
+                    disableWithImplications(enabled, fi);
+                }
+            }
+            i += 1;
         }
     }
 
     baselineHasFeatureIndex :: (t: *TargetInfo, idx: u16) -> bool {
-        if (idx as i64) >= cpu_features.FEATURES.len { return false; }
-        f := cpu_features.FEATURES[idx as i64];
-        if arch := cpuArch(t) {
-            if arch != f.arch { return false; }
-        } else {
-            return false;
+        f := cpu_features.FEATURES[idx];
+        arch := cpuArch(t);
+        if arch != f.arch { return false; }
+        if t.targetFeatures.len == 0 {
+            return cpu_features.cpuHasIndex(t.cpuProfile, idx as u32);
         }
-        return cpu_features.baselineHasIndex(baselineProfile(t), idx as u32);
+        enabled := List(bool).withCapacity(cpu_features.FEATURES.len);
+        defer enabled.deinit();
+        fi : i64 = 0;
+        while fi < cpu_features.FEATURES.len {
+            enabled.append(false);
+            fi += 1;
+        }
+        p := cpu_features.CPU_PROFILES[t.cpuProfile as i64];
+        pi := p.start as i64;
+        pend := pi + (p.len as i64);
+        while pi < pend {
+            enabled.items[cpu_features.CPU_PROFILE_FEATURES[pi] as i64] = true;
+            pi += 1;
+        }
+        applyTargetFeatures(*enabled, arch, *t.targetFeatures);
+        return enabled.items[idx];
     }
 
     baselineHasLlvmName :: (t: *TargetInfo, arch: cpu_features.Arch, llvmName: string) -> bool {
