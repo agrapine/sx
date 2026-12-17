@@ -298,11 +298,19 @@ for spec in \
 done
 echo "llvm_parity [sx-boot emit-ll target matrix]: ${probe_ok}/${probe_ok} targets verified OK"
 
-# sx-boot emit-ll FFI lowering checks (JNI, extern Obj-C, Android Activity, negative diagnostic).
+# sx-boot emit-ll FFI lowering checks (JNI, extern/defined Obj-C, Android Activity, negative diagnostics).
 boot_ffi_ok=0
 for spec in \
     "|examples/ffi-jni/1408-ffi-jni-call-09-static.sx" \
     "|examples/ffi-objc/1328-ffi-objc-call-02-void-return.sx" \
+    "aarch64-apple-macos|examples/ffi-objc/1319-ffi-objc-property-sx-defined.sx" \
+    "aarch64-apple-macos|examples/ffi-objc/1325-ffi-objc-arc-02-strong-property.sx" \
+    "aarch64-apple-macos|examples/ffi-objc/1326-ffi-objc-arc-03-weak-property.sx" \
+    "aarch64-apple-macos|examples/ffi-objc/1340-ffi-objc-defined-class-02-struct-encoding.sx" \
+    "aarch64-apple-macos|examples/ffi-objc/2283-ffi-objc-exported-base-imps.sx" \
+    "aarch64-apple-macos|examples/ffi-objc/a-subclass-calls-the-class-methods-its-ancestors-declare.sx" \
+    "aarch64-apple-macos|examples/ffi-objc/defined-class-links-the-objc-runtime.sx" \
+    "aarch64-apple-macos|examples/ffi-objc/null-and-an-enum-literal-take-the-type-of-a-field-of-a-defined-class.sx" \
     "android|examples/ffi-jni/1423-ffi-jni-main-01-emit.sx"; do
     IFS='|' read -r f_tgt f_src <<< "$spec"
     fid="$(printf '%s' "$f_src" | tr '/.-' '___')"
@@ -317,15 +325,145 @@ for spec in \
     fi
     boot_ffi_ok=$((boot_ffi_ok + 1))
 done
-set +e
-SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll examples/ffi-jni/1410-ffi-jni-call-11-unsupported-return-diag.sx -o "$work/boot_ffi_neg.ll" >/dev/null 2>&1
-neg_rc=$?
-set -e
-if [ "$neg_rc" -eq 0 ]; then
-    echo "FAIL sx-boot emit-ll FFI negative: expected non-zero exit on 1410-ffi-jni-call-11-unsupported-return-diag.sx" >&2
+deep_depth=19
+deep_last=$((deep_depth - 1))
+{
+    cat << 'EOF'
+@import "modules/std.sx";
+@import "modules/ffi/objc.sx";
+
+SxDeepC0 :: @ObjcClass("SxDeepC0", extends = NSObject) {
+    f0: i64;
+    alloc :: () -> *SxDeepC0;
+    setRoot :: (self: *Self, v: i64) { self.f0 = v; }
+    getRoot :: (self: *Self) -> i64 { return self.f0; }
+}
+EOF
+    for ((i = 1; i < deep_last; i++)); do
+        printf 'SxDeepC%d :: @ObjcClass("SxDeepC%d", extends = SxDeepC%d) { f%d: i64; }\n' "$i" "$i" "$((i - 1))" "$i"
+    done
+    cat << EOF
+SxDeepC${deep_last} :: @ObjcClass("SxDeepC${deep_last}", extends = SxDeepC$((deep_last - 1))) {
+    f${deep_last}: i64;
+    alloc :: () -> *SxDeepC${deep_last};
+    readRootDirect :: (self: *Self) -> i64 { return self.f0; }
+    setLeaf :: (self: *Self, v: i64) { self.f${deep_last} = v; }
+    getLeaf :: (self: *Self) -> i64 { return self.f${deep_last}; }
+}
+main :: () -> i32 {
+    c := SxDeepC${deep_last}.alloc();
+EOF
+    cat << 'EOF'
+    c.setRoot(42);
+    c.setLeaf(99);
+    print("root={} direct={} leaf={}\n", c.getRoot(), c.readRootDirect(), c.getLeaf());
+    c.release();
+    0
+}
+EOF
+} > "$work/boot_ffi_objc_deep_chain.sx"
+SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --target aarch64-apple-macos "$work/boot_ffi_objc_deep_chain.sx" -o "$work/boot_ffi_objc_deep_chain.ll"
+if [ -n "$OPT" ]; then
+    "$OPT" --passes=verify -disable-output "$work/boot_ffi_objc_deep_chain.ll"
+fi
+if ! awk "/^define .*SxDeepC${deep_last}\\.readRootDirect\\(/,/^}/" "$work/boot_ffi_objc_deep_chain.ll" | grep -q "getelementptr inbounds .*, i32 0, i32 1\$" || \
+   ! awk "/^define .*SxDeepC${deep_last}\\.getLeaf\\(/,/^}/" "$work/boot_ffi_objc_deep_chain.ll" | grep -q "getelementptr inbounds .*, i32 0, i32 ${deep_depth}\$"; then
+    echo "FAIL sx-boot emit-ll FFI deep-chain: state layout missing root or leaf field at depth ${deep_depth}" >&2
     exit 1
 fi
 boot_ffi_ok=$((boot_ffi_ok + 1))
+
+deep_enc="{S0=q}"
+{
+    cat << 'EOF'
+@import "modules/std.sx";
+@import "modules/ffi/objc.sx";
+
+S0 :: struct { v: i64; }
+EOF
+    for ((i = 1; i <= deep_last; i++)); do
+        printf 'S%d :: struct { s: S%d; }\n' "$i" "$((i - 1))"
+        deep_enc="{S${i}=${deep_enc}}"
+    done
+    cat << EOF
+SxDeepEnc :: @ObjcClass("SxDeepEnc", extends = NSObject) {
+    alloc :: () -> *SxDeepEnc;
+    echo :: (self: *Self, x: S${deep_last}) -> S${deep_last} { return x; }
+}
+main :: () -> i32 {
+    d := SxDeepEnc.alloc();
+    _ = d;
+    0
+}
+EOF
+} > "$work/boot_ffi_objc_deep_struct.sx"
+SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --target aarch64-apple-macos "$work/boot_ffi_objc_deep_struct.sx" -o "$work/boot_ffi_objc_deep_struct.ll"
+if [ -n "$OPT" ]; then
+    "$OPT" --passes=verify -disable-output "$work/boot_ffi_objc_deep_struct.ll"
+fi
+if ! grep -Fq "${deep_enc}@:${deep_enc}" "$work/boot_ffi_objc_deep_struct.ll"; then
+    echo "FAIL sx-boot emit-ll FFI deep-struct: missing nested encoding ${deep_enc}@:${deep_enc}" >&2
+    exit 1
+fi
+boot_ffi_ok=$((boot_ffi_ok + 1))
+cat > "$work/boot_ffi_neg_objc_weak.sx" << 'EOF'
+@import "modules/std.sx";
+@import "modules/ffi/objc.sx";
+BadWeakProp :: @ObjcClass("BadWeakProp") {
+    x: @ObjcProperty(i32, ownership = weak);
+}
+main :: () -> i32 { 0 }
+EOF
+cat > "$work/boot_ffi_neg_objc_enc.sx" << 'EOF'
+@import "modules/std.sx";
+@import "modules/ffi/objc.sx";
+BadEncMethod :: @ObjcClass("BadEncMethod") {
+    take :: (self: *Self, s: string) -> i32 { return 0; }
+}
+main :: () -> i32 { 0 }
+EOF
+for neg_spec in \
+    "examples/ffi-jni/1410-ffi-jni-call-11-unsupported-return-diag.sx|has no Call<T>Method" \
+    "examples/ffi-objc/2289-ffi-objc-cyclic-extends-refused.sx|cyclic \`extends =\` chain" \
+    "$work/boot_ffi_neg_objc_weak.sx|@ObjcProperty(weak)" \
+    "$work/boot_ffi_neg_objc_enc.sx|cannot derive Obj-C type encoding"; do
+    IFS='|' read -r neg_src neg_needle <<< "$neg_spec"
+    set +e
+    neg_out="$(SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll "$neg_src" -o "$work/boot_ffi_neg.ll" 2>&1)"
+    neg_rc=$?
+    set -e
+    if [ "$neg_rc" -eq 0 ] || [[ "$neg_out" != *"$neg_needle"* ]]; then
+        echo "FAIL sx-boot emit-ll FFI negative ($neg_src): rc=$neg_rc out=$neg_out (expected '$neg_needle')" >&2
+        exit 1
+    fi
+    boot_ffi_ok=$((boot_ffi_ok + 1))
+done
+if [ "$HOST_OS" = "Darwin" ]; then
+    for rel in \
+        "examples/ffi-objc/1325-ffi-objc-arc-02-strong-property.sx" \
+        "examples/ffi-objc/1326-ffi-objc-arc-03-weak-property.sx" \
+        "examples/ffi-objc/2283-ffi-objc-exported-base-imps.sx" \
+        "examples/ffi-objc/defined-class-links-the-objc-runtime.sx"; do
+        rid="$(printf '%s' "$rel" | tr '/.-' '___')"
+        SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build "$rel" -o "$work/boot_run_${rid}" >/dev/null
+        "$SX_BIN" build "$rel" -o "$work/zig_run_${rid}" >/dev/null
+        "$work/boot_run_${rid}" > "$work/boot_run_${rid}.out"
+        "$work/zig_run_${rid}" > "$work/zig_run_${rid}.out"
+        if ! cmp -s "$work/zig_run_${rid}.out" "$work/boot_run_${rid}.out"; then
+            echo "FAIL sx-boot Darwin Obj-C run ($rel): stdout mismatch vs Zig" >&2
+            diff -u "$work/zig_run_${rid}.out" "$work/boot_run_${rid}.out" >&2 || true
+            exit 1
+        fi
+        boot_ffi_ok=$((boot_ffi_ok + 1))
+    done
+    SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build "$work/boot_ffi_objc_deep_chain.sx" -o "$work/boot_run_deep_chain" >/dev/null
+    deep_out="$("$work/boot_run_deep_chain")"
+    if [ "$deep_out" != "root=42 direct=42 leaf=99" ]; then
+        echo "FAIL sx-boot Darwin Obj-C run (deep-chain): got '$deep_out'" >&2
+        exit 1
+    fi
+    boot_ffi_ok=$((boot_ffi_ok + 1))
+fi
 echo "llvm_parity [sx-boot emit-ll FFI]: ${boot_ffi_ok}/${boot_ffi_ok} checks OK"
 
 # Cross-target sx-llvm corpus verification.
@@ -1011,3 +1149,207 @@ canon_ok=$((canon_ok + 1))
 "$CLANG" -Wno-override-module -O0 -c "$work/canon_signedness.ll" -o /dev/null
 "$CLANG" -Wno-override-module -O2 -c "$work/canon_signedness.ll" -o /dev/null
 echo "llvm_parity [canonical signedness resolution]: ${canon_ok}/${canon_ok} OK"
+
+# DWARF debug metadata and real trace_frame location parity.
+dwarf_ok=0
+cat > "$work/dbg_dwarf_probe.sx" << 'EOF'
+add :: (a: i32, b: i32) -> i32 {
+    c := a + b;
+    return c;
+}
+main :: () -> i32 {
+    return add(40, 2);
+}
+EOF
+SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll "$work/dbg_dwarf_probe.sx" -o "$work/dbg_dwarf_o0.ll"
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/dbg_dwarf_o0.ll"
+if ! grep -q '!DICompileUnit' "$work/dbg_dwarf_o0.ll" || \
+   ! grep -q '!DILocation' "$work/dbg_dwarf_o0.ll" || \
+   ! grep -q '!DISubprogram(name: "add", linkageName: "sx\.' "$work/dbg_dwarf_o0.ll"; then
+    echo "FAIL dwarf/emit-ll-O0: missing DICompileUnit, DILocation, or internal linkageName" >&2
+    exit 1
+fi
+dwarf_ok=$((dwarf_ok + 1))
+
+SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --opt 2 "$work/dbg_dwarf_probe.sx" -o "$work/dbg_dwarf_o2.ll"
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/dbg_dwarf_o2.ll"
+if grep -q '!DICompileUnit\|!DILocation\|!dbg' "$work/dbg_dwarf_o2.ll"; then
+    echo "FAIL dwarf/emit-ll-O2: unexpected DWARF metadata at -O2" >&2
+    exit 1
+fi
+dwarf_ok=$((dwarf_ok + 1))
+
+SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll \
+    examples/errors/2925-errors-trace-names-a-generic-instance-by-its-source.sx \
+    -o "$work/dbg_multi_o0.ll"
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/dbg_multi_o0.ll"
+if ! grep -q '!DIFile(filename: "2925-errors-trace-names-a-generic-instance-by-its-source.sx"' "$work/dbg_multi_o0.ll" || \
+   ! grep -q '!DIFile(filename: "lib.sx"' "$work/dbg_multi_o0.ll"; then
+    echo "FAIL dwarf/multi-file: missing expected DIFile entries" >&2
+    exit 1
+fi
+dwarf_ok=$((dwarf_ok + 1))
+
+CLANG="$CLANG" SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --emit-obj "$work/dbg_dwarf_probe.sx" -o "$work/dbg_dwarf_probe"
+if [ ! -f "$work/dbg_dwarf_probe.o" ]; then
+    echo "FAIL dwarf/emit-obj: missing object file" >&2
+    exit 1
+fi
+DWARFDUMP=""
+if command -v dwarfdump >/dev/null 2>&1; then
+    DWARFDUMP="$(command -v dwarfdump)"
+elif [ -x /opt/homebrew/opt/llvm@22/bin/llvm-dwarfdump ]; then
+    DWARFDUMP=/opt/homebrew/opt/llvm@22/bin/llvm-dwarfdump
+elif command -v llvm-dwarfdump-22 >/dev/null 2>&1; then
+    DWARFDUMP="$(command -v llvm-dwarfdump-22)"
+elif command -v llvm-dwarfdump >/dev/null 2>&1; then
+    DWARFDUMP="$(command -v llvm-dwarfdump)"
+fi
+if [ -n "$DWARFDUMP" ]; then
+    "$DWARFDUMP" --verify "$work/dbg_dwarf_probe.o" >/dev/null
+fi
+dwarf_ok=$((dwarf_ok + 1))
+
+for rel in \
+    errors/1025-errors-trace-format.sx \
+    errors/2925-errors-trace-names-a-generic-instance-by-its-source.sx \
+    comptime/a-comptime-trace-swap-does-not-poison-runtime-trace.sx \
+    comptime/at-comptime-a-threaded-runs-an-async-task-inline.sx; do
+    tid="$(printf '%s' "$rel" | tr '/.-' '___')"
+    exp_dir="examples/$(dirname "$rel")/expected"
+    exp_base="$(basename "$rel" .sx)"
+    exp_exit="$(tr -d '[:space:]' < "$exp_dir/${exp_base}.exit")"
+    set +e
+    "$SX_BIN" run "examples/$rel" > "$work/tr_zig_${tid}.out" 2> "$work/tr_zig_${tid}.err"
+    zrc=$?
+    CLANG="$CLANG" SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" run --backend llvm "examples/$rel" > "$work/tr_boot_${tid}.out" 2> "$work/tr_boot_${tid}.err"
+    brc=$?
+    set -e
+    if [ "$zrc" -ne "$brc" ] || [ "$brc" -ne "$exp_exit" ] || \
+       ! cmp -s "$work/tr_zig_${tid}.out" "$work/tr_boot_${tid}.out" || \
+       ! cmp -s "$work/tr_zig_${tid}.err" "$work/tr_boot_${tid}.err" || \
+       [ "$(cat "$work/tr_boot_${tid}.out")" != "$(cat "$exp_dir/${exp_base}.stdout")" ] || \
+       [ "$(cat "$work/tr_boot_${tid}.err")" != "$(cat "$exp_dir/${exp_base}.stderr")" ]; then
+        echo "FAIL dwarf/trace-parity/$rel: rc zig=$zrc boot=$brc expected=$exp_exit" >&2
+        diff -u "$exp_dir/${exp_base}.stdout" "$work/tr_boot_${tid}.out" >&2 || true
+        diff -u "$exp_dir/${exp_base}.stderr" "$work/tr_boot_${tid}.err" >&2 || true
+        exit 1
+    fi
+    dwarf_ok=$((dwarf_ok + 1))
+done
+
+cat > "$work/comptime_trace_swap_probe.sx" << 'EOF'
+@import "modules/std.sx";
+@import "modules/std/trace.sx";
+
+checkSwap :: () -> i64 {
+    trace.sx_trace_push(11);
+    r1 : trace.Ring = .{};
+    outer := trace.swap(*r1);
+    if outer == null or trace.sx_trace_len() != 0 { return -1; }
+    trace.sx_trace_push(22);
+    trace.sx_trace_push(33);
+    if trace.sx_trace_len() != 2 or r1.count != 2 or r1.frames[0] != 22 or r1.frames[1] != 33 { return -2; }
+    prev := trace.swap(outer);
+    if prev != *r1 or trace.sx_trace_len() != 1 or trace.sx_trace_frame_at(0) != 11 { return -3; }
+    _ = trace.swap(*r1);
+    prevNull := trace.swap(null);
+    if prevNull != *r1 or trace.sx_trace_len() != 1 or trace.sx_trace_frame_at(0) != 11 { return -4; }
+    return 42;
+}
+
+V :: @run checkSwap();
+
+main :: () -> i64 {
+    print("{}\n", V);
+    0
+}
+EOF
+set +e
+"$SX_BIN" run "$work/comptime_trace_swap_probe.sx" > "$work/ct_swap_zig.out" 2> "$work/ct_swap_zig.err"
+ct_zrc=$?
+CLANG="$CLANG" SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" run --backend llvm "$work/comptime_trace_swap_probe.sx" > "$work/ct_swap_boot.out" 2> "$work/ct_swap_boot.err"
+ct_brc=$?
+set -e
+if [ "$ct_zrc" -ne 0 ] || [ "$ct_brc" -ne 0 ] || \
+   [ "$(cat "$work/ct_swap_boot.out")" != "42" ] || \
+   ! cmp -s "$work/ct_swap_zig.out" "$work/ct_swap_boot.out" || \
+   ! cmp -s "$work/ct_swap_zig.err" "$work/ct_swap_boot.err"; then
+    echo "FAIL dwarf/comptime-trace-swap: rc zig=$ct_zrc boot=$ct_brc" >&2
+    cat "$work/ct_swap_boot.out" "$work/ct_swap_boot.err" >&2 || true
+    exit 1
+fi
+dwarf_ok=$((dwarf_ok + 1))
+
+cat > "$work/comptime_trace_bytebuf_probe.sx" << 'EOF'
+@import "modules/std.sx";
+@import "modules/std/trace.sx";
+
+E :: error { Boom }
+
+fail :: (depth: i64) -> !E {
+    if depth <= 1 {
+        raise .Boom;
+    }
+    try fail(depth - 1);
+}
+
+readLeU32 :: (buf: []u8, off: i64) -> u32 {
+    return (buf[off] as u32) |
+           ((buf[off + 1] as u32) << 8) |
+           ((buf[off + 2] as u32) << 16) |
+           ((buf[off + 3] as u32) << 24);
+}
+
+fieldOffset :: ($T: Type, name: string) -> i64 {
+    inline for f in @typeInfo(T).struct.fields {
+        if f.name == name { return f.offset; }
+    }
+    @panic("missing field");
+}
+
+checkByteBuf :: () -> i64 {
+    buf := mem.alloc(context.allocator, u8, @sizeOf(trace.Ring));
+    defer mem.free(context.allocator, buf);
+    i : i64 = 0;
+    while i < buf.len {
+        buf[i] = 0;
+        i += 1;
+    }
+    ringPtr : *trace.Ring = @reinterpret(*trace.Ring, *buf[0]);
+    outer := trace.swap(ringPtr);
+    fail(4) catch {
+        lenVal := trace.sx_trace_len();
+        truncVal := trace.sx_trace_truncated();
+        countVal := readLeU32(buf, fieldOffset(trace.Ring, "count"));
+        headVal := readLeU32(buf, fieldOffset(trace.Ring, "head"));
+        frame0 := trace.sx_trace_frame_at(0);
+        frame3 := trace.sx_trace_frame_at(3);
+        _ = trace.swap(outer);
+        if lenVal != 4 or truncVal != 0 or frame0 == 0 or frame3 == 0 {
+            @panic("unexpected trace ring state");
+        }
+        return (countVal as i64) * 10 + (headVal as i64);
+    };
+    _ = trace.swap(outer);
+    @panic("expected raise");
+}
+
+V :: @run checkByteBuf();
+
+main :: () -> i64 {
+    print("{}\n", V);
+    0
+}
+EOF
+set +e
+CLANG="$CLANG" SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" run --backend llvm "$work/comptime_trace_bytebuf_probe.sx" > "$work/ct_bytebuf_boot.out" 2> "$work/ct_bytebuf_boot.err"
+ct_bb_rc=$?
+set -e
+if [ "$ct_bb_rc" -ne 0 ] || [ "$(cat "$work/ct_bytebuf_boot.out")" != "44" ] || [ -s "$work/ct_bytebuf_boot.err" ]; then
+    echo "FAIL dwarf/comptime-trace-bytebuf: rc boot=$ct_bb_rc" >&2
+    cat "$work/ct_bytebuf_boot.out" "$work/ct_bytebuf_boot.err" >&2 || true
+    exit 1
+fi
+dwarf_ok=$((dwarf_ok + 1))
+echo "llvm_parity [DWARF metadata + trace_frame parity]: ${dwarf_ok}/${dwarf_ok} OK"
