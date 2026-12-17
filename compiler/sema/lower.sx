@@ -2170,6 +2170,18 @@ sema_lower :: scope {
                 if (gidx as i64) >= src.globalRefConsts.len { return null; }
                 return sema_ctx.ComptimeVal.global_ptr_v(dst.makeGlobalRefConst(src.globalRefConsts.items[gidx as i64]));
             }
+            case .fn_ref_v: |fidx| {
+                if (fidx as i64) >= src.fnRefConsts.len { return null; }
+                fr := src.fnRefConsts.items[fidx];
+                rt := remapTypeId(src, dst, fr.ty) ?? return null;
+                return sema_ctx.ComptimeVal.fn_ref_v(dst.makeFnRefConst(sema_ctx.FnRefConst{
+                    modId = fr.modId,
+                    scopeId = fr.scopeId,
+                    nodeId = fr.nodeId,
+                    ty = rt,
+                    name = fr.name,
+                }));
+            }
             case .err_v: |eidx| {
                 if (eidx as i64) >= src.errConsts.len { return null; }
                 ec := src.errConsts.items[eidx as i64];
@@ -2576,6 +2588,10 @@ sema_lower :: scope {
             return .err(msg);
         }
 
+        if !orderRuntimeInitGlobals(ctx) {
+            return .err(ctx.errMsg ?? "cyclic global initializer");
+        }
+
         ctx.fnState = sema_ctx.FnState{
             active = true,
             fid = igFid,
@@ -2621,17 +2637,28 @@ sema_lower :: scope {
                     pG := ctx.irMod.types.pointerTo(ginfo.ty);
                     ga := ctx.builder.globalAddr(pG, gid);
                     if ivNode := initExpr {
-                        if ev := sema_expr.lowerExpr(ctx, ivNode, ginfo.ty) {
+                        if ginfo.ty != ir_types.TYPE_VOID and ctx.irMod.types.kindOf(ginfo.ty) != .failable and sema_coerce.initializesInPlace(ctx, ginfo.modId, ivNode) {
+                            ctx.fnState.targetSlot = sema_ctx.TargetSlot{ ptr = ga, ty = ginfo.ty };
+                        }
+                        evOpt := sema_expr.lowerExpr(ctx, ivNode, ginfo.ty);
+                        ctx.fnState.targetSlot = null;
+                        if ev := evOpt {
                             if !ev.diverged and !ctx.builder.isDead() {
                                 if c := sema_coerce.coerceVal(ctx, ev, ginfo.ty, ginfo.modId, ivNode) {
-                                    ctx.builder.store(ga, c.ref, ginfo.ty);
+                                    alreadyStored := false;
+                                    if a := c.addrRef {
+                                        if a == ga and sema_types.sameType(*ctx.irMod.types, c.ty, ginfo.ty) {
+                                            alreadyStored = true;
+                                        }
+                                    }
+                                    if !alreadyStored {
+                                        ctx.builder.store(ga, c.ref, ginfo.ty);
+                                    }
                                 }
                             }
                         }
                     } else {
-                        if dv := sema_coerce.emitDefaultValue(ctx, ginfo.ty) {
-                            ctx.builder.store(ga, dv, ginfo.ty);
-                        }
+                        _ = sema_coerce.emitDefaultInto(ctx, ga, ginfo.ty);
                     }
                     if ctx.hasErr() { break; }
                 }
@@ -2818,6 +2845,483 @@ sema_lower :: scope {
             }
             case .err: |msg| return msg;
         }
+    }
+
+    private globalDeclUserName :: (ctx: *sema_ctx.SemaCtx, gid: u32) -> string {
+        ginfo := ctx.globals.items[gid];
+        gtree := ctx.treeOf(ginfo.modId);
+        match gtree.nodes.items[ginfo.nodeId].data {
+            case .var_decl: |vIdx| return gtree.varDecls.items[vIdx].name;
+            case .const_decl: |cIdx| return gtree.constDecls.items[cIdx].name;
+            else: return ctx.irMod.types.getString(ctx.irMod.globals.items[gid].name);
+        }
+    }
+
+    private hasU32InList :: (list: *List(u32), val: u32) -> bool {
+        i : i64 = 0;
+        while i < list.len {
+            if list.items[i] == val { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    private appendUniqueU32 :: (list: *List(u32), val: u32) {
+        if !hasU32InList(list, val) { list.append(val); }
+    }
+
+    private hasStrInList :: (list: *List(string), s: string) -> bool {
+        i : i64 = 0;
+        while i < list.len {
+            if slice.equal(list.items[i], s) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    private collectGlobalInitDepsForTypeDefault :: (ctx: *sema_ctx.SemaCtx, ty: u32, deps: *List(u32), visitedDecls: *List(string), visitedTypes: *List(u32)) {
+        if ctx.hasErr() { return; }
+        if hasU32InList(visitedTypes, ty) { return; }
+        visitedTypes.append(ty);
+        tt := *ctx.irMod.types;
+        if imp := sema_iface.findDefaultImplEntry(ctx, ty) {
+            itree := ctx.treeOf(imp.modId);
+            match itree.nodes.items[imp.nodeId].data {
+                case .impl_block: |ibIdx| {
+                    ib := itree.implBlocks.items[ibIdx];
+                    mi : u32 = 0;
+                    while mi < ib.methods.len {
+                        mNode := itree.nodeIds.items[ib.methods.start + mi];
+                        match itree.nodes.items[mNode].data {
+                            case .fn_decl: |mfIdx| {
+                                mfd := itree.fnDecls.items[mfIdx];
+                                if slice.equal(mfd.name, "default") {
+                                    if mfd.linkage != .extern_link {
+                                        mLocals := List(string){};
+                                        defer mLocals.deinit();
+                                        pi : u32 = 0;
+                                        while pi < mfd.params.len {
+                                            mLocals.append(itree.params.items[mfd.params.start + pi].name);
+                                            pi += 1;
+                                        }
+                                        collectGlobalInitDepsInNode(ctx, imp.modId, imp.scopeId, mfd.body, null, *mLocals, deps, visitedDecls, visitedTypes);
+                                    }
+                                    break;
+                                }
+                            }
+                            else: {}
+                        }
+                        mi += 1;
+                    }
+                }
+                else: {}
+            }
+            return;
+        }
+        tr := tt.types.items[ty];
+        if tr.kind == .array {
+            collectGlobalInitDepsForTypeDefault(ctx, tr.elemTy, deps, visitedDecls, visitedTypes);
+            return;
+        }
+        if tr.kind != .struct_ty or tr.isInterface { return; }
+        siOpt := ctx.structInfoFor(ty);
+        fi : i64 = 0;
+        while fi < tr.fields.len {
+            fty := tr.fields.items[fi].ty;
+            usedDef := false;
+            if si := siOpt {
+                if fi < si.fieldDefaults.len {
+                    if defN := si.fieldDefaults.items[fi] {
+                        emptyLocals := List(string){};
+                        defer emptyLocals.deinit();
+                        collectGlobalInitDepsInNode(ctx, si.modId, si.scopeId, defN, fty, *emptyLocals, deps, visitedDecls, visitedTypes);
+                        usedDef = true;
+                    }
+                }
+            }
+            if !usedDef {
+                collectGlobalInitDepsForTypeDefault(ctx, fty, deps, visitedDecls, visitedTypes);
+            }
+            fi += 1;
+        }
+    }
+
+    private collectGlobalInitDepsInNode :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, expectedTyOpt: ?u32, localNames: *List(string), deps: *List(u32), visitedDecls: *List(string), visitedTypes: *List(u32)) {
+        if ctx.hasErr() { return; }
+        tree := ctx.treeOf(modId);
+        tt := *ctx.irMod.types;
+        match tree.nodes.items[nid].data {
+            case .unary_op: |uIdx| {
+                uo := tree.unaryOps.items[uIdx];
+                if uo.op == .address_of { return; }
+                collectGlobalInitDepsInNode(ctx, modId, scopeId, uo.operand, null, localNames, deps, visitedDecls, visitedTypes);
+            }
+            case .identifier: |idIdx| {
+                nm := tree.identifiers.items[idIdx].name;
+                if hasStrInList(localNames, nm) { return; }
+                if d := sema_types.resolveDeclName(ctx, scopeId, nm, true) {
+                    if fd := sema_types.followDeclAlias(ctx, d) {
+                        if fd.kind == .var_d {
+                            if depGid := sema_decl.ensureGlobal(ctx, fd.modId, fd.scopeId, fd.nodeId) {
+                                appendUniqueU32(deps, depGid);
+                            }
+                        } else if fd.kind == .const_d {
+                            dk := sema_ctx.SemaCtx.declKey(fd.modId, fd.nodeId);
+                            if !hasStrInList(visitedDecls, dk) {
+                                visitedDecls.append(dk);
+                                ftree := ctx.treeOf(fd.modId);
+                                match ftree.nodes.items[fd.nodeId].data {
+                                    case .const_decl: |cdIdx| {
+                                        subLocals := List(string){};
+                                        defer subLocals.deinit();
+                                        collectGlobalInitDepsInNode(ctx, fd.modId, fd.scopeId, ftree.constDecls.items[cdIdx].value, expectedTyOpt, *subLocals, deps, visitedDecls, visitedTypes);
+                                    }
+                                    else: {}
+                                }
+                            }
+                        } else if fd.kind == .fn_d {
+                            dk := sema_ctx.SemaCtx.declKey(fd.modId, fd.nodeId);
+                            if !hasStrInList(visitedDecls, dk) {
+                                visitedDecls.append(dk);
+                                ftree := ctx.treeOf(fd.modId);
+                                match ftree.nodes.items[fd.nodeId].data {
+                                    case .fn_decl: |fIdx| {
+                                        fdecl := ftree.fnDecls.items[fIdx];
+                                        if fdecl.type_params.len == 0 and fdecl.linkage != .extern_link {
+                                            fnLocals := List(string){};
+                                            defer fnLocals.deinit();
+                                            pi : u32 = 0;
+                                            while pi < fdecl.params.len {
+                                                fnLocals.append(ftree.params.items[fdecl.params.start + pi].name);
+                                                pi += 1;
+                                            }
+                                            collectGlobalInitDepsInNode(ctx, fd.modId, fd.scopeId, fdecl.body, null, *fnLocals, deps, visitedDecls, visitedTypes);
+                                        }
+                                    }
+                                    else: {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            case .field_access: |faIdx| {
+                if path := sema_types.extractDotPath(tree, nid) {
+                    if d := sema_types.resolveDeclName(ctx, scopeId, path, true) {
+                        if fd := sema_types.followDeclAlias(ctx, d) {
+                            if fd.kind == .var_d {
+                                if depGid := sema_decl.ensureGlobal(ctx, fd.modId, fd.scopeId, fd.nodeId) {
+                                    appendUniqueU32(deps, depGid);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+                collectGlobalInitDepsInNode(ctx, modId, scopeId, tree.fieldAccesses.items[faIdx].object, null, localNames, deps, visitedDecls, visitedTypes);
+            }
+            case .default_value: {
+                if et := expectedTyOpt {
+                    collectGlobalInitDepsForTypeDefault(ctx, et, deps, visitedDecls, visitedTypes);
+                }
+            }
+            case .struct_literal: |slIdx| {
+                sl := tree.structLiterals.items[slIdx];
+                ii : u32 = 0;
+                while ii < sl.field_inits.len {
+                    fin := tree.fieldInits.items[sl.field_inits.start + ii];
+                    collectGlobalInitDepsInNode(ctx, modId, scopeId, fin.value, null, localNames, deps, visitedDecls, visitedTypes);
+                    ii += 1;
+                }
+                if et := expectedTyOpt {
+                    tr := tt.types.items[et];
+                    if tr.kind == .struct_ty and !tr.isInterface {
+                        nf := tr.fields.len;
+                        explicitSet := List(bool).withCapacity(nf);
+                        defer explicitSet.deinit();
+                        fi : i64 = 0;
+                        while fi < nf { explicitSet.append(false); fi += 1; }
+                        ii = 0;
+                        while ii < sl.field_inits.len {
+                            fin := tree.fieldInits.items[sl.field_inits.start + ii];
+                            if fnm := fin.name {
+                                if fIdx := sema_types.findStructField(tt, et, fnm) {
+                                    if (fIdx as i64) < nf { explicitSet.items[fIdx] = true; }
+                                }
+                            } else if (ii as i64) < nf {
+                                explicitSet.items[ii] = true;
+                            }
+                            ii += 1;
+                        }
+                        siOpt := ctx.structInfoFor(et);
+                        fi = 0;
+                        while fi < nf {
+                            if !explicitSet.items[fi] {
+                                fty := tr.fields.items[fi].ty;
+                                usedDef := false;
+                                if si := siOpt {
+                                    if fi < si.fieldDefaults.len {
+                                        if defN := si.fieldDefaults.items[fi] {
+                                            subLocals := List(string){};
+                                            defer subLocals.deinit();
+                                            collectGlobalInitDepsInNode(ctx, si.modId, si.scopeId, defN, fty, *subLocals, deps, visitedDecls, visitedTypes);
+                                            usedDef = true;
+                                        }
+                                    }
+                                }
+                                if !usedDef {
+                                    collectGlobalInitDepsForTypeDefault(ctx, fty, deps, visitedDecls, visitedTypes);
+                                }
+                            }
+                            fi += 1;
+                        }
+                    }
+                }
+            }
+            case .juxtaposition: |jIdx| {
+                jux := tree.juxtapositions.items[jIdx];
+                collectGlobalInitDepsInNode(ctx, modId, scopeId, jux.block, null, localNames, deps, visitedDecls, visitedTypes);
+            }
+            case .array_literal: |alIdx| {
+                al := tree.arrayLiterals.items[alIdx];
+                elTyOpt : ?u32 = null;
+                if et := expectedTyOpt {
+                    ek := tt.kindOf(et);
+                    if ek == .array or ek == .slice or ek == .vector { elTyOpt = tt.types.items[et].elemTy; }
+                }
+                ei : u32 = 0;
+                while ei < al.elements.len {
+                    collectGlobalInitDepsInNode(ctx, modId, scopeId, tree.nodeIds.items[al.elements.start + ei], elTyOpt, localNames, deps, visitedDecls, visitedTypes);
+                    ei += 1;
+                }
+            }
+            case .tuple_literal: |tlIdx| {
+                tl := tree.tupleLiterals.items[tlIdx];
+                ei : u32 = 0;
+                while ei < tl.elements.len {
+                    collectGlobalInitDepsInNode(ctx, modId, scopeId, tree.nodeIds.items[tl.elements.start + ei], null, localNames, deps, visitedDecls, visitedTypes);
+                    ei += 1;
+                }
+            }
+            case .binary_op: |bIdx| {
+                bo := tree.binaryOps.items[bIdx];
+                collectGlobalInitDepsInNode(ctx, modId, scopeId, bo.lhs, null, localNames, deps, visitedDecls, visitedTypes);
+                collectGlobalInitDepsInNode(ctx, modId, scopeId, bo.rhs, null, localNames, deps, visitedDecls, visitedTypes);
+            }
+            case .chained_comparison: |cIdx| {
+                cc := tree.chainedComparisons.items[cIdx];
+                oi : u32 = 0;
+                while oi < cc.operands.len {
+                    collectGlobalInitDepsInNode(ctx, modId, scopeId, tree.nodeIds.items[cc.operands.start + oi], null, localNames, deps, visitedDecls, visitedTypes);
+                    oi += 1;
+                }
+            }
+            case .cast_expr: |cIdx| {
+                collectGlobalInitDepsInNode(ctx, modId, scopeId, tree.castExprs.items[cIdx].operand, null, localNames, deps, visitedDecls, visitedTypes);
+            }
+            case .if_expr: |iIdx| {
+                ie := tree.ifExprs.items[iIdx];
+                collectGlobalInitDepsInNode(ctx, modId, scopeId, ie.condition, null, localNames, deps, visitedDecls, visitedTypes);
+                collectGlobalInitDepsInNode(ctx, modId, scopeId, ie.then_branch, expectedTyOpt, localNames, deps, visitedDecls, visitedTypes);
+                if eb := ie.else_branch {
+                    collectGlobalInitDepsInNode(ctx, modId, scopeId, eb, expectedTyOpt, localNames, deps, visitedDecls, visitedTypes);
+                }
+            }
+            case .match_expr: |mIdx| {
+                me := tree.matchExprs.items[mIdx];
+                collectGlobalInitDepsInNode(ctx, modId, scopeId, me.subject, null, localNames, deps, visitedDecls, visitedTypes);
+                ai : u32 = 0;
+                while ai < me.arms.len {
+                    arm := tree.matchArms.items[me.arms.start + ai];
+                    mark := localNames.len;
+                    if cap := arm.capture { localNames.append(cap); }
+                    collectGlobalInitDepsInNode(ctx, modId, scopeId, arm.body, expectedTyOpt, localNames, deps, visitedDecls, visitedTypes);
+                    while localNames.len > mark { _ = localNames.pop(); }
+                    ai += 1;
+                }
+            }
+            case .call: |cIdx| {
+                ca := tree.calls.items[cIdx];
+                collectGlobalInitDepsInNode(ctx, modId, scopeId, ca.callee, null, localNames, deps, visitedDecls, visitedTypes);
+                ai : u32 = 0;
+                while ai < ca.args.len {
+                    collectGlobalInitDepsInNode(ctx, modId, scopeId, tree.nodeIds.items[ca.args.start + ai], null, localNames, deps, visitedDecls, visitedTypes);
+                    ai += 1;
+                }
+            }
+            case .named_arg: |nIdx| {
+                collectGlobalInitDepsInNode(ctx, modId, scopeId, tree.namedArgs.items[nIdx].value, null, localNames, deps, visitedDecls, visitedTypes);
+            }
+            case .index_expr: |iIdx| {
+                ix := tree.indexExprs.items[iIdx];
+                collectGlobalInitDepsInNode(ctx, modId, scopeId, ix.object, null, localNames, deps, visitedDecls, visitedTypes);
+                collectGlobalInitDepsInNode(ctx, modId, scopeId, ix.index, null, localNames, deps, visitedDecls, visitedTypes);
+            }
+            case .slice_expr: |sIdx| {
+                sx := tree.sliceExprs.items[sIdx];
+                collectGlobalInitDepsInNode(ctx, modId, scopeId, sx.object, null, localNames, deps, visitedDecls, visitedTypes);
+                if st := sx.start { collectGlobalInitDepsInNode(ctx, modId, scopeId, st, null, localNames, deps, visitedDecls, visitedTypes); }
+                if en := sx.end_expr { collectGlobalInitDepsInNode(ctx, modId, scopeId, en, null, localNames, deps, visitedDecls, visitedTypes); }
+            }
+            case .block: |bIdx| {
+                bk := tree.blocks.items[bIdx];
+                mark := localNames.len;
+                si : u32 = 0;
+                while si < bk.stmts.len {
+                    sn := tree.nodeIds.items[bk.stmts.start + si];
+                    match tree.nodes.items[sn].data {
+                        case .var_decl: |vIdx| {
+                            vd := tree.varDecls.items[vIdx];
+                            if iv := vd.value {
+                                collectGlobalInitDepsInNode(ctx, modId, scopeId, iv, null, localNames, deps, visitedDecls, visitedTypes);
+                            }
+                            localNames.append(vd.name);
+                        }
+                        case .const_decl: |cIdx| {
+                            cd := tree.constDecls.items[cIdx];
+                            collectGlobalInitDepsInNode(ctx, modId, scopeId, cd.value, null, localNames, deps, visitedDecls, visitedTypes);
+                            localNames.append(cd.name);
+                        }
+                        else: {
+                            collectGlobalInitDepsInNode(ctx, modId, scopeId, sn, null, localNames, deps, visitedDecls, visitedTypes);
+                        }
+                    }
+                    si += 1;
+                }
+                while localNames.len > mark { _ = localNames.pop(); }
+            }
+            case .assignment: |aIdx| {
+                asg := tree.assignments.items[aIdx];
+                collectGlobalInitDepsInNode(ctx, modId, scopeId, asg.target, null, localNames, deps, visitedDecls, visitedTypes);
+                collectGlobalInitDepsInNode(ctx, modId, scopeId, asg.value, null, localNames, deps, visitedDecls, visitedTypes);
+            }
+            case .return_expr: |rOpt| {
+                if rn := rOpt {
+                    collectGlobalInitDepsInNode(ctx, modId, scopeId, rn, null, localNames, deps, visitedDecls, visitedTypes);
+                }
+            }
+            case .while_expr: |wIdx| {
+                we := tree.whileExprs.items[wIdx];
+                collectGlobalInitDepsInNode(ctx, modId, scopeId, we.condition, null, localNames, deps, visitedDecls, visitedTypes);
+                collectGlobalInitDepsInNode(ctx, modId, scopeId, we.body, null, localNames, deps, visitedDecls, visitedTypes);
+            }
+            case .null_coalesce: |ncIdx| {
+                nc := tree.nullCoalesces.items[ncIdx];
+                collectGlobalInitDepsInNode(ctx, modId, scopeId, nc.lhs, null, localNames, deps, visitedDecls, visitedTypes);
+                collectGlobalInitDepsInNode(ctx, modId, scopeId, nc.rhs, expectedTyOpt, localNames, deps, visitedDecls, visitedTypes);
+            }
+            case .force_unwrap: |inner| { collectGlobalInitDepsInNode(ctx, modId, scopeId, inner, null, localNames, deps, visitedDecls, visitedTypes); }
+            case .deref_expr: |inner| { collectGlobalInitDepsInNode(ctx, modId, scopeId, inner, null, localNames, deps, visitedDecls, visitedTypes); }
+            case .spread_expr: |inner| { collectGlobalInitDepsInNode(ctx, modId, scopeId, inner, null, localNames, deps, visitedDecls, visitedTypes); }
+            case .comptime_expr: |inner| { collectGlobalInitDepsInNode(ctx, modId, scopeId, inner, expectedTyOpt, localNames, deps, visitedDecls, visitedTypes); }
+            case .try_expr: |inner| { collectGlobalInitDepsInNode(ctx, modId, scopeId, inner, null, localNames, deps, visitedDecls, visitedTypes); }
+            case .raise_expr: |inner| { collectGlobalInitDepsInNode(ctx, modId, scopeId, inner, null, localNames, deps, visitedDecls, visitedTypes); }
+            case .catch_expr: |cIdx| {
+                ce := tree.catchExprs.items[cIdx];
+                collectGlobalInitDepsInNode(ctx, modId, scopeId, ce.operand, null, localNames, deps, visitedDecls, visitedTypes);
+                collectGlobalInitDepsInNode(ctx, modId, scopeId, ce.body, expectedTyOpt, localNames, deps, visitedDecls, visitedTypes);
+            }
+            else: {}
+        }
+    }
+
+    private findRuntimeGlobalSlot :: (gids: *List(u32), gid: u32) -> ?i64 {
+        i : i64 = 0;
+        while i < gids.len {
+            if gids.items[i] == gid { return i; }
+            i += 1;
+        }
+        return null;
+    }
+
+    private dfsRuntimeInitOrder :: (ctx: *sema_ctx.SemaCtx, idx: i64, gids: *List(u32), allDeps: *List(List(u32)), state: *List(u8), order: *List(u32)) -> bool {
+        state.items[idx] = 1;
+        curGid := gids.items[idx];
+        deps := allDeps.items[idx];
+        di : i64 = 0;
+        while di < deps.len {
+            depGid := deps.items[di];
+            if depSlot := findRuntimeGlobalSlot(gids, depGid) {
+                if state.items[depSlot] == 1 {
+                    userName := globalDeclUserName(ctx, curGid);
+                    usedName := globalDeclUserName(ctx, depGid);
+                    curInfo := ctx.globals.items[curGid];
+                    ctx.setErrAt(curInfo.modId, curInfo.nodeId, concat("the initializer of '", concat(userName, concat("' reads the value of '", concat(usedName, "', whose own initializer is still running")))));
+                    return false;
+                }
+                if state.items[depSlot] == 0 {
+                    if !dfsRuntimeInitOrder(ctx, depSlot, gids, allDeps, state, order) { return false; }
+                }
+            }
+            di += 1;
+        }
+        state.items[idx] = 2;
+        order.append(curGid);
+        return true;
+    }
+
+    private orderRuntimeInitGlobals :: (ctx: *sema_ctx.SemaCtx) -> bool {
+        if ctx.runtimeInitGlobals.len == 0 { return true; }
+        allDeps := List(List(u32)){};
+        gi : i64 = 0;
+        while gi < ctx.runtimeInitGlobals.len {
+            gid := ctx.runtimeInitGlobals.items[gi];
+            ginfo := ctx.globals.items[gid];
+            deps := List(u32){};
+            visitedDecls := List(string){};
+            visitedTypes := List(u32){};
+            localNames := List(string){};
+            gtree := ctx.treeOf(ginfo.modId);
+            initExpr : ?ast.NodeId = null;
+            match gtree.nodes.items[ginfo.nodeId].data {
+                case .var_decl: |vIdx| { initExpr = gtree.varDecls.items[vIdx].value; }
+                case .const_decl: |cIdx| { initExpr = gtree.constDecls.items[cIdx].value; }
+                else: {}
+            }
+            if iv := initExpr {
+                collectGlobalInitDepsInNode(ctx, ginfo.modId, ginfo.scopeId, iv, ginfo.ty, *localNames, *deps, *visitedDecls, *visitedTypes);
+            } else {
+                collectGlobalInitDepsForTypeDefault(ctx, ginfo.ty, *deps, *visitedDecls, *visitedTypes);
+            }
+            visitedDecls.deinit();
+            visitedTypes.deinit();
+            localNames.deinit();
+            allDeps.append(deps);
+            if ctx.hasErr() { break; }
+            gi += 1;
+        }
+        ok := !ctx.hasErr();
+        n := ctx.runtimeInitGlobals.len;
+        state := List(u8).withCapacity(n);
+        order := List(u32).withCapacity(n);
+        if ok {
+            si : i64 = 0;
+            while si < n { state.append(0); si += 1; }
+            si = 0;
+            while si < n {
+                if state.items[si] == 0 {
+                    if !dfsRuntimeInitOrder(ctx, si, *ctx.runtimeInitGlobals, *allDeps, *state, *order) {
+                        ok = false;
+                        break;
+                    }
+                }
+                si += 1;
+            }
+        }
+        ai : i64 = 0;
+        while ai < allDeps.len {
+            allDeps.items[ai].deinit();
+            ai += 1;
+        }
+        allDeps.deinit();
+        state.deinit();
+        if !ok {
+            order.deinit();
+            return false;
+        }
+        ctx.runtimeInitGlobals.deinit();
+        ctx.runtimeInitGlobals = order;
+        return true;
     }
 
     lowerProgram :: (g: *imports.ProgramGraph) -> LowerResult {

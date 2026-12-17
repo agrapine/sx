@@ -728,6 +728,9 @@ check_reject "pack_capture_field_read" "$NEG/pack_capture_field_read.sx" "'v' is
 check_reject "pack_elem_field_assign" "$NEG/pack_elem_field_assign.sx" "pack 'xs' has no runtime value — a pack is comptime-only and can't be used as a value here"
 check_reject "defer_reassigned_proof" "$NEG/defer_reassigned_proof.sx" "type mismatch: expected 'string', got '?string'"
 check_reject "nested_opt_variant_brace" "$NEG/nested_opt_variant_brace.sx" "this expression does not take a block"
+check_reject "static_ctx_cycle" "examples/diagnostics/static-initializer-context-read-refusals.sx" "depends on itself"
+check_reject "global_default_union_addr" "examples/diagnostics/a-union-that-may-hold-an-address-stays-at-compile-time.sx" "may hold an address"
+check_reject "global_default_cycle" "examples/diagnostics/global-defaults-that-read-each-other-are-a-cycle.sx" "whose own initializer is still running"
 
 root_cwd_rel="$(printf '%s' "$NEG/root_cwd_err.sx" | sed 's://*:/:g; s:^/::'):3:12:"
 set +e
@@ -1528,7 +1531,10 @@ cases = extra_cases + [
     "examples/types/2751-types-anonymous-annotation-defaults.sx",
     "examples/types/2864-types-untyped-shift-takes-context-type.sx",
     "examples/types/a-field-the-literal-supplies-needs-no-default.sx",
+    "examples/types/a-global-default-keeps-a-view-into-the-global.sx",
+    "examples/types/a-global-default-runs-on-the-global.sx",
     "examples/types/a-part-index-of-a-narrower-integer-type-selects-that-part.sx",
+    "examples/types/a-type-sets-its-own-default-through-impl-default.sx",
     "examples/types/an-enum-variant-struct-payload-takes-its-field-defaults.sx",
     "examples/types/any-element-boxes-a-concrete-receiver.sx",
     "examples/types/named-return-slots-synthesize-after-control-tail.sx",
@@ -1548,8 +1554,12 @@ cases = extra_cases + [
     "examples/generics/2837-generics-optional-parameter-binds-payload.sx",
     "examples/generics/declarations-nested-in-a-generic-read-its-parameter.sx",
     "examples/generics/called-function-reads-its-file-over-generic-caller-parameter.sx",
+    "examples/comptime/0640-comptime-payload-enum-value-param.sx",
+    "examples/comptime/0642-comptime-value-param-generic-method.sx",
     "examples/comptime/2080-comptime-inline-body-exit-shapes.sx",
     "examples/comptime/2260-comptime-host-value-read.sx",
+    "examples/comptime/a-function-the-value-of-a-body-run-carries-is-in-the-binary.sx",
+    "examples/comptime/a-static-initializer-reads-the-default-context.sx",
     "examples/comptime/inline-for-over-types-declares-a-body-local-function-for-each-type.sx",
     "examples/comptime/run-instantiates-parameterized-interface-as-type-value.sx",
     "examples/comptime/run-returns-vector-with-its-lanes.sx",
