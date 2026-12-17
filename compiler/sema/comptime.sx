@@ -545,6 +545,48 @@ sema_ct :: scope {
 
     private TRACE_RING_CAP : u32 : 32;
 
+    private TraceRingLayout :: struct {
+        typeId: u32 = 0;
+        size: i64 = 0;
+        align: i64 = 1;
+        cap: u32 = 0;
+        framesOff: i64 = 0;
+        frameStride: i64 = 0;
+        frameElemTy: u32 = ir_types.TYPE_U64;
+        countOff: i64 = 0;
+        countTy: u32 = ir_types.TYPE_U32;
+        headOff: i64 = 0;
+        headTy: u32 = ir_types.TYPE_U32;
+        truncatedOff: i64 = 0;
+        truncatedTy: u32 = ir_types.TYPE_U32;
+    }
+
+    private RingField :: enum u8 {
+        count = 0;
+        head = 1;
+        truncated = 2;
+    }
+
+    private ByteRingTarget :: struct {
+        bufCell: i64 = 0;
+        byteOff: i64 = 0;
+        layout: TraceRingLayout = .{};
+    }
+
+    private TraceRingTarget :: enum {
+        eval_own;
+        struct_cell: i64;
+        byte_buf: ByteRingTarget;
+    }
+
+    private RingFieldCells :: struct {
+        framesCell: i64 = 0;
+        countCell: i64 = 0;
+        headCell: i64 = 0;
+        truncatedCell: i64 = 0;
+        cap: u32 = 0;
+    }
+
     TraceFrameInfo :: struct {
         modId: u32 = 0;
         nid: ast.NodeId = 0;
@@ -594,9 +636,13 @@ sema_ct :: scope {
         isPanic: bool = false;
         captureBuf: ?*List(u8) = null;
         currentFnName: string = "";
-        traceRing: List(u64) = .{};
-        traceRingHead: u32 = 0;
-        traceRingTruncated: u32 = 0;
+        ownTraceFrames: List(u64) = .{};
+        ownTraceCount: u32 = 0;
+        ownTraceHead: u32 = 0;
+        ownTraceTruncated: u32 = 0;
+        ownTraceRingCell: ?i64 = null;
+        activeTraceRing: ?TraceRingTarget = null;
+        activeTraceRingPtr: ?EvalVal = null;
         traceFrames: List(TraceFrameInfo) = .{};
         depth: u32 = 0;
         steps: i64 = 0;
@@ -618,32 +664,391 @@ sema_ct :: scope {
             self.heapSubRegions.deinit();
             self.popenStreams.deinit();
             self.currentSubst.items.deinit();
-            self.traceRing.deinit();
+            self.ownTraceFrames.deinit();
             self.traceFrames.deinit();
         }
 
+        resolveTraceRingLayout :: (self: *Evaluator) -> ?TraceRingLayout {
+            rt := resolveTraceRingType(self.ctx) ?? return null;
+            if !self.ensureStructFieldsReady(rt) { return null; }
+            tt := *self.ctx.irMod.types;
+            tr := tt.types.items[rt as i64];
+            if tr.kind != .struct_ty { return null; }
+            framesIdx : ?i64 = null;
+            countIdx : ?i64 = null;
+            headIdx : ?i64 = null;
+            truncIdx : ?i64 = null;
+            fi : i64 = 0;
+            while fi < tr.fields.len {
+                fname := tt.getString(tr.fields.items[fi].name);
+                if slice.equal(fname, "frames") { framesIdx = fi; }
+                else if slice.equal(fname, "count") { countIdx = fi; }
+                else if slice.equal(fname, "head") { headIdx = fi; }
+                else if slice.equal(fname, "truncated") { truncIdx = fi; }
+                fi += 1;
+            }
+            fIdx := framesIdx ?? return null;
+            cIdx := countIdx ?? return null;
+            hIdx := headIdx ?? return null;
+            tIdx := truncIdx ?? return null;
+            fField := tr.fields.items[fIdx];
+            cField := tr.fields.items[cIdx];
+            hField := tr.fields.items[hIdx];
+            tField := tr.fields.items[tIdx];
+            fTr := tt.types.items[fField.ty as i64];
+            if fTr.kind != .array or fTr.count == 0 { return null; }
+            if !tt.isInt(fTr.elemTy) or !tt.isInt(cField.ty) or !tt.isInt(hField.ty) or !tt.isInt(tField.ty) {
+                return null;
+            }
+            frameStride := tt.sizeOf(fTr.elemTy) as i64;
+            ringSize := tt.sizeOf(rt) as i64;
+            ringAlign := tt.alignOf(rt) as i64;
+            if frameStride <= 0 or ringSize <= 0 or ringAlign <= 0 { return null; }
+            return TraceRingLayout{
+                typeId = rt,
+                size = ringSize,
+                align = ringAlign,
+                cap = fTr.count,
+                framesOff = fField.offset as i64,
+                frameStride = frameStride,
+                frameElemTy = fTr.elemTy,
+                countOff = cField.offset as i64,
+                countTy = cField.ty,
+                headOff = hField.offset as i64,
+                headTy = hField.ty,
+                truncatedOff = tField.offset as i64,
+                truncatedTy = tField.ty,
+            };
+        }
+
+        ensureOwnTraceRingCell :: (self: *Evaluator, rl: TraceRingLayout) -> i64 {
+            if cid := self.ownTraceRingCell { return cid; }
+            cid := self.allocCell(self.makeDefaultStructVal(rl.typeId));
+            self.ownTraceRingCell = cid;
+            return cid;
+        }
+
+        defaultTraceRingTarget :: (self: *Evaluator) -> TraceRingTarget {
+            if rl := self.resolveTraceRingLayout() {
+                return .struct_cell(self.ensureOwnTraceRingCell(rl));
+            }
+            return .eval_own;
+        }
+
+        ownTraceRingPtrVal :: (self: *Evaluator, rl: TraceRingLayout) -> EvalVal {
+            cid := self.ensureOwnTraceRingCell(rl);
+            ptrTy := self.ctx.irMod.types.pointerTo(rl.typeId);
+            return EvalVal{ kind = .ptr_v, cellId = cid, typeId = ptrTy };
+        }
+
+        resolveRingStructFields :: (self: *Evaluator, cid: i64) -> ?RingFieldCells {
+            if cid < 0 or cid >= self.cells.len { return null; }
+            v := self.cells.items[cid];
+            if v.kind != .agg_v { return null; }
+            framesOpt : ?i64 = null;
+            countOpt : ?i64 = null;
+            headOpt : ?i64 = null;
+            truncOpt : ?i64 = null;
+            fi : i64 = 0;
+            while fi < v.fields.len {
+                fs := v.fields.items[fi];
+                if fnm := fs.name {
+                    if slice.equal(fnm, "frames") { framesOpt = fs.cellId; }
+                    else if slice.equal(fnm, "count") { countOpt = fs.cellId; }
+                    else if slice.equal(fnm, "head") { headOpt = fs.cellId; }
+                    else if slice.equal(fnm, "truncated") { truncOpt = fs.cellId; }
+                }
+                fi += 1;
+            }
+            fc := framesOpt ?? return null;
+            cc := countOpt ?? return null;
+            hc := headOpt ?? return null;
+            tc := truncOpt ?? return null;
+            if fc < 0 or fc >= self.cells.len or cc < 0 or cc >= self.cells.len or hc < 0 or hc >= self.cells.len or tc < 0 or tc >= self.cells.len {
+                return null;
+            }
+            fv := self.cells.items[fc];
+            if fv.kind != .agg_v or fv.elems.len <= 0 { return null; }
+            return RingFieldCells{ framesCell = fc, countCell = cc, headCell = hc, truncatedCell = tc, cap = fv.elems.len as u32 };
+        }
+
+        ringCap :: (self: *Evaluator, target: TraceRingTarget) -> ?u32 {
+            match target {
+                case .eval_own: return TRACE_RING_CAP;
+                case .struct_cell: |cid| {
+                    rf := self.resolveRingStructFields(cid) ?? return null;
+                    return rf.cap;
+                }
+                case .byte_buf: |bt| return bt.layout.cap;
+            }
+        }
+
+        ringReadU32 :: (self: *Evaluator, target: TraceRingTarget, field: RingField) -> u32 {
+            match target {
+                case .eval_own: {
+                    return match field {
+                        case .count: self.ownTraceCount;
+                        case .head: self.ownTraceHead;
+                        case .truncated: self.ownTraceTruncated;
+                    };
+                }
+                case .struct_cell: |cid| {
+                    rf := self.resolveRingStructFields(cid) ?? return 0;
+                    fc := match field {
+                        case .count: rf.countCell;
+                        case .head: rf.headCell;
+                        case .truncated: rf.truncatedCell;
+                    };
+                    return (@reinterpret(u64, self.cells.items[fc].intVal) & 0xFFFFFFFF) as u32;
+                }
+                case .byte_buf: |bt| {
+                    off := match field {
+                        case .count: bt.layout.countOff;
+                        case .head: bt.layout.headOff;
+                        case .truncated: bt.layout.truncatedOff;
+                    };
+                    fty := match field {
+                        case .count: bt.layout.countTy;
+                        case .head: bt.layout.headTy;
+                        case .truncated: bt.layout.truncatedTy;
+                    };
+                    if v := self.scalarFromLeBytes(bt.bufCell, bt.byteOff + off, fty) {
+                        return (@reinterpret(u64, v.intVal) & 0xFFFFFFFF) as u32;
+                    }
+                    return 0;
+                }
+            }
+        }
+
+        ringWriteU32 :: (self: *Evaluator, target: TraceRingTarget, field: RingField, val: u32) {
+            match target {
+                case .eval_own: {
+                    match field {
+                        case .count: { self.ownTraceCount = val; }
+                        case .head: { self.ownTraceHead = val; }
+                        case .truncated: { self.ownTraceTruncated = val; }
+                    }
+                }
+                case .struct_cell: |cid| {
+                    rf := self.resolveRingStructFields(cid) ?? return;
+                    fc := match field {
+                        case .count: rf.countCell;
+                        case .head: rf.headCell;
+                        case .truncated: rf.truncatedCell;
+                    };
+                    fty := self.cells.items[fc].typeId ?? ir_types.TYPE_U32;
+                    self.cells.items[fc] = EvalVal{ kind = .int_v, intVal = val as i64, isUnsigned = true, typeId = fty };
+                }
+                case .byte_buf: |bt| {
+                    off := match field {
+                        case .count: bt.layout.countOff;
+                        case .head: bt.layout.headOff;
+                        case .truncated: bt.layout.truncatedOff;
+                    };
+                    fty := match field {
+                        case .count: bt.layout.countTy;
+                        case .head: bt.layout.headTy;
+                        case .truncated: bt.layout.truncatedTy;
+                    };
+                    iv := EvalVal{ kind = .int_v, intVal = val as i64, isUnsigned = true, typeId = fty };
+                    _ = self.storeScalarBytes(bt.bufCell, bt.byteOff + off, iv, fty);
+                }
+            }
+        }
+
+        ringReadFrame :: (self: *Evaluator, target: TraceRingTarget, slot: u32) -> u64 {
+            cap := self.ringCap(target) ?? return 0;
+            idx := (slot % cap) as i64;
+            match target {
+                case .eval_own: {
+                    if idx < self.ownTraceFrames.len {
+                        return self.ownTraceFrames.items[idx];
+                    }
+                    return 0;
+                }
+                case .struct_cell: |cid| {
+                    rf := self.resolveRingStructFields(cid) ?? return 0;
+                    ec := self.cells.items[rf.framesCell].elems.items[idx];
+                    return @reinterpret(u64, self.cells.items[ec].intVal);
+                }
+                case .byte_buf: |bt| {
+                    off := bt.byteOff + bt.layout.framesOff + idx * bt.layout.frameStride;
+                    if v := self.scalarFromLeBytes(bt.bufCell, off, bt.layout.frameElemTy) {
+                        return @reinterpret(u64, v.intVal);
+                    }
+                    return 0;
+                }
+            }
+        }
+
+        ringWriteFrame :: (self: *Evaluator, target: TraceRingTarget, slot: u32, frame: u64) {
+            cap := self.ringCap(target) ?? return;
+            idx := (slot % cap) as i64;
+            match target {
+                case .eval_own: {
+                    while self.ownTraceFrames.len <= idx {
+                        self.ownTraceFrames.append(0);
+                    }
+                    self.ownTraceFrames.items[idx] = frame;
+                }
+                case .struct_cell: |cid| {
+                    rf := self.resolveRingStructFields(cid) ?? return;
+                    ec := self.cells.items[rf.framesCell].elems.items[idx];
+                    fty := self.cells.items[ec].typeId ?? ir_types.TYPE_U64;
+                    self.cells.items[ec] = EvalVal{ kind = .int_v, intVal = @reinterpret(i64, frame), isUnsigned = true, typeId = fty };
+                }
+                case .byte_buf: |bt| {
+                    off := bt.byteOff + bt.layout.framesOff + idx * bt.layout.frameStride;
+                    fv := EvalVal{ kind = .int_v, intVal = @reinterpret(i64, frame), isUnsigned = true, typeId = bt.layout.frameElemTy };
+                    _ = self.storeScalarBytes(bt.bufCell, off, fv, bt.layout.frameElemTy);
+                }
+            }
+        }
+
         traceRingPush :: (self: *Evaluator, frame: u64) {
-            if (self.traceRing.len as u32) < TRACE_RING_CAP {
-                self.traceRing.append(frame);
-                self.traceRingHead = (self.traceRing.len as u32) % TRACE_RING_CAP;
+            target := self.activeTraceRing ?? self.defaultTraceRingTarget();
+            self.activeTraceRing = target;
+            cap := self.ringCap(target) ?? return;
+            count := self.ringReadU32(target, .count);
+            head := self.ringReadU32(target, .head);
+            slot := head % cap;
+            self.ringWriteFrame(target, slot, frame);
+            self.ringWriteU32(target, .head, (slot + 1) % cap);
+            if count < cap {
+                self.ringWriteU32(target, .count, count + 1);
             } else {
-                self.traceRing.items[self.traceRingHead as i64] = frame;
-                self.traceRingHead = (self.traceRingHead + 1) % TRACE_RING_CAP;
-                self.traceRingTruncated = 1;
+                self.ringWriteU32(target, .count, cap);
+                self.ringWriteU32(target, .truncated, 1);
             }
         }
 
         traceClear :: (self: *Evaluator) {
-            self.traceRing.clear();
-            self.traceRingHead = 0;
-            self.traceRingTruncated = 0;
+            target := self.activeTraceRing ?? return;
+            self.ringWriteU32(target, .count, 0);
+            self.ringWriteU32(target, .head, 0);
+            self.ringWriteU32(target, .truncated, 0);
+        }
+
+        traceLen :: (self: *Evaluator) -> u32 {
+            target := self.activeTraceRing ?? return 0;
+            cap := self.ringCap(target) ?? return 0;
+            count := self.ringReadU32(target, .count);
+            return if count > cap then cap else count;
+        }
+
+        traceTruncated :: (self: *Evaluator) -> u32 {
+            target := self.activeTraceRing ?? return 0;
+            return self.ringReadU32(target, .truncated);
         }
 
         traceFrameAt :: (self: *Evaluator, idx: u32) -> u64 {
-            n := self.traceRing.len as u32;
-            if idx >= n { return 0; }
-            base : u32 = if n == TRACE_RING_CAP then self.traceRingHead else 0;
-            return self.traceRing.items[((base + idx) % TRACE_RING_CAP) as i64];
+            target := self.activeTraceRing ?? return 0;
+            cap := self.ringCap(target) ?? return 0;
+            rawCount := self.ringReadU32(target, .count);
+            count := if rawCount > cap then cap else rawCount;
+            if idx >= count { return 0; }
+            base : u32 = if count == cap then (self.ringReadU32(target, .head) % cap) else 0;
+            return self.ringReadFrame(target, (base + idx) % cap);
+        }
+
+        evalTraceSwap :: (self: *Evaluator, argVal: EvalVal) -> EvalResult {
+            rl := self.resolveTraceRingLayout() ?? {
+                self.errMsg = "comptime sx_trace_swap: no active evaluation trace ring";
+                return EvalResult{ flow = .failed };
+            };
+            newTarget : TraceRingTarget = .eval_own;
+            newPtr := EvalVal{};
+            if argVal.kind == .null_v {
+                ownCid := self.ensureOwnTraceRingCell(rl);
+                newTarget = .struct_cell(ownCid);
+                newPtr = self.ownTraceRingPtrVal(rl);
+            } else if argVal.kind == .ptr_v {
+                if argVal.cellId < 0 or argVal.cellId >= self.cells.len {
+                    self.errMsg = "comptime sx_trace_swap: invalid ring pointer";
+                    return EvalResult{ flow = .failed };
+                }
+                resolved := false;
+                if argVal.boolVal {
+                    if self.cells.items[argVal.cellId].isRawHeap and self.cells.items[argVal.cellId].elems.len == 0 {
+                        byteCap := self.cells.items[argVal.cellId].intVal;
+                        if argVal.ptrOffset == 0 and byteCap >= rl.size {
+                            self.ensureHeapTyped(argVal.cellId, rl.typeId);
+                        }
+                        if self.cells.items[argVal.cellId].elems.len == 0 {
+                            self.ensureHeapTyped(argVal.cellId, ir_types.TYPE_U8);
+                        }
+                    }
+                    if self.isByteBackedAgg(argVal.cellId) {
+                        if argVal.ptrOffset < 0 {
+                            self.errMsg = "comptime sx_trace_swap: invalid ring pointer";
+                            return EvalResult{ flow = .failed };
+                        }
+                        if (argVal.ptrOffset % rl.align) != 0 {
+                            self.errMsg = "comptime sx_trace_swap: ring pointer is misaligned";
+                            return EvalResult{ flow = .failed };
+                        }
+                        if argVal.ptrOffset + rl.size > self.cells.items[argVal.cellId].elems.len {
+                            self.errMsg = "comptime sx_trace_swap: invalid ring pointer";
+                            return EvalResult{ flow = .failed };
+                        }
+                        newTarget = .byte_buf(ByteRingTarget{ bufCell = argVal.cellId, byteOff = argVal.ptrOffset, layout = rl });
+                        newPtr = argVal;
+                        resolved = true;
+                    } else if self.cells.items[argVal.cellId].kind == .agg_v and self.cells.items[argVal.cellId].elems.len > 0 {
+                        if argVal.ptrOffset < 0 or argVal.ptrOffset >= self.cells.items[argVal.cellId].elems.len {
+                            self.errMsg = "comptime sx_trace_swap: invalid ring pointer";
+                            return EvalResult{ flow = .failed };
+                        }
+                        elemCell := self.cells.items[argVal.cellId].elems.items[argVal.ptrOffset];
+                        rf := self.resolveRingStructFields(elemCell) ?? {
+                            self.errMsg = "comptime sx_trace_swap: invalid ring pointer";
+                            return EvalResult{ flow = .failed };
+                        };
+                        if rf.cap != rl.cap {
+                            self.errMsg = "comptime sx_trace_swap: invalid ring pointer";
+                            return EvalResult{ flow = .failed };
+                        }
+                        newTarget = .struct_cell(elemCell);
+                        newPtr = argVal;
+                        resolved = true;
+                    }
+                }
+                if !resolved {
+                    if argVal.ptrOffset != 0 {
+                        if (argVal.ptrOffset % rl.align) != 0 {
+                            self.errMsg = "comptime sx_trace_swap: ring pointer is misaligned";
+                        } else {
+                            self.errMsg = "comptime sx_trace_swap: invalid ring pointer";
+                        }
+                        return EvalResult{ flow = .failed };
+                    }
+                    rf := self.resolveRingStructFields(argVal.cellId) ?? {
+                        self.errMsg = "comptime sx_trace_swap: invalid ring pointer";
+                        return EvalResult{ flow = .failed };
+                    };
+                    if rf.cap != rl.cap {
+                        self.errMsg = "comptime sx_trace_swap: invalid ring pointer";
+                        return EvalResult{ flow = .failed };
+                    }
+                    newTarget = .struct_cell(argVal.cellId);
+                    newPtr = argVal;
+                }
+            } else if argVal.kind == .int_v and (argVal.intVal % rl.align) != 0 {
+                self.errMsg = "comptime sx_trace_swap: ring pointer is misaligned";
+                return EvalResult{ flow = .failed };
+            } else {
+                self.errMsg = "comptime sx_trace_swap: invalid ring pointer";
+                return EvalResult{ flow = .failed };
+            }
+            prevPtr := EvalVal{};
+            if p := self.activeTraceRingPtr {
+                prevPtr = p;
+            } else {
+                prevPtr = self.ownTraceRingPtrVal(rl);
+            }
+            self.activeTraceRing = newTarget;
+            self.activeTraceRingPtr = newPtr;
+            return EvalResult{ val = prevPtr };
         }
 
         pushTraceFrame :: (self: *Evaluator, modId: u32, nid: ast.NodeId) {
@@ -4620,10 +5025,10 @@ sema_ct :: scope {
                 return EvalResult{ val = EvalVal{ kind = .void_v } };
             }
             if slice.equal(name, "sx_trace_len") {
-                return EvalResult{ val = EvalVal{ kind = .int_v, intVal = self.traceRing.len, isUnsigned = true, typeId = ir_types.TYPE_U32 } };
+                return EvalResult{ val = EvalVal{ kind = .int_v, intVal = self.traceLen() as i64, isUnsigned = true, typeId = ir_types.TYPE_U32 } };
             }
             if slice.equal(name, "sx_trace_truncated") {
-                return EvalResult{ val = EvalVal{ kind = .int_v, intVal = self.traceRingTruncated as i64, isUnsigned = true, typeId = ir_types.TYPE_U32 } };
+                return EvalResult{ val = EvalVal{ kind = .int_v, intVal = self.traceTruncated() as i64, isUnsigned = true, typeId = ir_types.TYPE_U32 } };
             }
             if slice.equal(name, "sx_trace_frame_at") {
                 idx : u32 = 0;
@@ -4634,6 +5039,15 @@ sema_ct :: scope {
                 }
                 raw := self.traceFrameAt(idx);
                 return EvalResult{ val = EvalVal{ kind = .int_v, intVal = @reinterpret(i64, raw), isUnsigned = true, typeId = ir_types.TYPE_U64 } };
+            }
+            if slice.equal(name, "sx_trace_swap") {
+                argVal := EvalVal{ kind = .null_v };
+                if argsRange.len >= 1 {
+                    ar := self.evalNode(callModId, callScopeId, callTree.nodeIds.items[argsRange.start as i64], env);
+                    if ar.flow != .normal { return ar; }
+                    argVal = ar.val;
+                }
+                return self.evalTraceSwap(argVal);
             }
             self.errMsg = concat("@run cannot call extern function: ", name);
             return EvalResult{ flow = .failed };
@@ -11881,12 +12295,12 @@ sema_ct :: scope {
         return src[start..end];
     }
 
-    private resolveTraceFrameType :: (ctx: *sema_ctx.SemaCtx) -> ?u32 {
+    private resolveTraceStructType :: (ctx: *sema_ctx.SemaCtx, name: string) -> ?u32 {
         mi : i64 = 0;
         while mi < ctx.graph.modules.len {
             if ctx.isStdModulePath(mi as u32, "modules/std/trace.sx") {
                 tScopeId := ctx.syms.modRootScope.items[mi];
-                if td := sema_types.resolveDeclName(ctx, tScopeId, "trace.Frame", true) {
+                if td := sema_types.resolveDeclName(ctx, tScopeId, name, true) {
                     if fd := sema_types.followDeclAlias(ctx, td) {
                         if fd.kind == .struct_d and fd.modId == (mi as u32) {
                             savedActive := ctx.fnState.active;
@@ -11903,6 +12317,14 @@ sema_ct :: scope {
             mi += 1;
         }
         return null;
+    }
+
+    private resolveTraceFrameType :: (ctx: *sema_ctx.SemaCtx) -> ?u32 {
+        return resolveTraceStructType(ctx, "trace.Frame");
+    }
+
+    private resolveTraceRingType :: (ctx: *sema_ctx.SemaCtx) -> ?u32 {
+        return resolveTraceStructType(ctx, "trace.Ring");
     }
 
     private findTestErrorHandlerDecl :: (ctx: *sema_ctx.SemaCtx) -> ?symbols.DeclEntry {
