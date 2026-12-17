@@ -1467,7 +1467,36 @@ sema_open_set :: scope {
         ctx.builder.restoreCursor(savedCur);
     }
 
+    private hasActiveComptimeEnv :: (ctx: *sema_ctx.SemaCtx, isGlobalInit: bool) -> bool {
+        if isGlobalInit or !ctx.fnState.active or ctx.fnState.inStaticInit { return false; }
+        if ctx.fnState.subst.items.len > 0 { return true; }
+        li : i64 = 0;
+        while li < ctx.fnState.locals.len {
+            match ctx.fnState.locals.items[li].comptimeVal {
+                case .none: {}
+                else: return true;
+            }
+            li += 1;
+        }
+        return false;
+    }
+
+    private cloneComptimeLocals :: (ctx: *sema_ctx.SemaCtx) -> List(sema_ctx.LocalVar) {
+        out := List(sema_ctx.LocalVar){};
+        li : i64 = 0;
+        while li < ctx.fnState.locals.len {
+            lv := ctx.fnState.locals.items[li];
+            match lv.comptimeVal {
+                case .none: {}
+                else: { out.append(lv); }
+            }
+            li += 1;
+        }
+        return out;
+    }
+
     recordDeferredConstRun :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId, rejectUntyped: bool, isGlobalInit: bool) {
+        if hasActiveComptimeEnv(ctx, isGlobalInit) { return; }
         key := sema_ctx.SemaCtx.declKey(modId, exprNode);
         if ctx.openSets.deferredRunByKey.get(key) != null { return; }
         idx := ctx.openSets.deferredRuns.len as u32;
@@ -1509,29 +1538,51 @@ sema_open_set :: scope {
         expectedTy: ?u32,
         useModId: u32,
         useNid: ast.NodeId,
+        rejectUntyped: bool,
+        isGlobalInit: bool,
     ) -> ?sema_ctx.ExprVal {
-        key := sema_ctx.SemaCtx.declKey(declModId, exprNode);
+        useFnEnv := hasActiveComptimeEnv(ctx, isGlobalInit);
         idx : u32 = 0;
-        if existing := ctx.openSets.deferredRunByKey.get(key) {
-            idx = existing;
-        } else {
+        if useFnEnv {
             idx = ctx.openSets.deferredRuns.len as u32;
             ctx.openSets.deferredRuns.append(sema_ctx.OpenSetDeferredRun{
                 modId = declModId,
                 scopeId = declScopeId,
                 exprNode = exprNode,
                 ty = ir_types.TYPE_VOID,
-                rejectUntypedEnumLit = declTy == null,
-                isGlobalInit = true,
+                rejectUntypedEnumLit = rejectUntyped,
+                isGlobalInit = false,
+                hasFnEnv = true,
+                fnSubst = ctx.fnState.subst.clone(),
+                fnLocals = cloneComptimeLocals(ctx),
             });
-            ctx.openSets.deferredRunByKey.put(key, idx);
+        } else {
+            key := sema_ctx.SemaCtx.declKey(declModId, exprNode);
+            if existing := ctx.openSets.deferredRunByKey.get(key) {
+                idx = existing;
+            } else {
+                idx = ctx.openSets.deferredRuns.len as u32;
+                ctx.openSets.deferredRuns.append(sema_ctx.OpenSetDeferredRun{
+                    modId = declModId,
+                    scopeId = declScopeId,
+                    exprNode = exprNode,
+                    ty = ir_types.TYPE_VOID,
+                    rejectUntypedEnumLit = rejectUntyped,
+                    isGlobalInit = isGlobalInit,
+                });
+                ctx.openSets.deferredRunByKey.put(key, idx);
+            }
         }
 
         tt := *ctx.irMod.types;
         valTy := declTy;
         if valTy == null {
-            emptySub := sema_ctx.TypeSubst{};
-            valTy = sema_call.inferTypeOfExpr(ctx, declModId, declScopeId, exprNode, *emptySub);
+            if useFnEnv {
+                valTy = sema_call.inferTypeOfExpr(ctx, declModId, declScopeId, exprNode, *ctx.fnState.subst);
+            } else {
+                emptySub := sema_ctx.TypeSubst{};
+                valTy = sema_call.inferTypeOfExpr(ctx, declModId, declScopeId, exprNode, *emptySub);
+            }
         }
         if valTy == null { valTy = expectedTy; }
         ty := valTy ?? {
@@ -1563,13 +1614,25 @@ sema_open_set :: scope {
     }
 
     private resolveDeferredRuns :: (ctx: *sema_ctx.SemaCtx) {
-        savedActive := ctx.fnState.active;
+        savedFn := ctx.fnState;
         ctx.fnState.active = false;
         i : i64 = 0;
         while i < ctx.openSets.deferredRuns.len {
             dr := ctx.openSets.deferredRuns.items[i];
             cv := sema_ctx.ComptimeVal.none;
-            if dr.isGlobalInit {
+            if dr.hasFnEnv {
+                ctx.fnState = sema_ctx.FnState{
+                    active = true,
+                    modId = dr.modId,
+                    scopeId = dr.scopeId,
+                    subst = dr.fnSubst,
+                    locals = dr.fnLocals,
+                };
+                cv = if dr.rejectUntypedEnumLit
+                    then sema_ct.evalRunUntypedExpr(ctx, dr.modId, dr.scopeId, dr.exprNode)
+                    else sema_ct.evalRunExpr(ctx, dr.modId, dr.scopeId, dr.exprNode);
+                ctx.fnState.active = false;
+            } else if dr.isGlobalInit {
                 cv = if dr.rejectUntypedEnumLit
                     then sema_ct.evalRunGlobalInitUntyped(ctx, dr.modId, dr.scopeId, dr.exprNode)
                     else sema_ct.evalRunGlobalInit(ctx, dr.modId, dr.scopeId, dr.exprNode);
@@ -1579,7 +1642,7 @@ sema_open_set :: scope {
                     else sema_ct.evalRunExpr(ctx, dr.modId, dr.scopeId, dr.exprNode);
             }
             if ctx.hasErr() {
-                ctx.fnState.active = savedActive;
+                ctx.fnState = savedFn;
                 return;
             }
             if dr.ty != ir_types.TYPE_VOID {
@@ -1596,11 +1659,11 @@ sema_open_set :: scope {
                             if !ctx.hasErr() {
                                 ctx.setErrAt(dr.modId, dr.exprNode, "deferred '@run' returned a value that cannot initialize a constant");
                             }
-                            ctx.fnState.active = savedActive;
+                            ctx.fnState = savedFn;
                             return;
                         }
                         case .err: {
-                            ctx.fnState.active = savedActive;
+                            ctx.fnState = savedFn;
                             return;
                         }
                     }
@@ -1609,7 +1672,7 @@ sema_open_set :: scope {
             }
             i += 1;
         }
-        ctx.fnState.active = savedActive;
+        ctx.fnState = savedFn;
     }
 
     freezeOpenSets :: (ctx: *sema_ctx.SemaCtx) {
