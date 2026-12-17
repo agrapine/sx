@@ -1110,11 +1110,13 @@ pub const LLVMEmitter = struct {
     /// characters rewritten to `_`. The `_` rewrite is lossy, so this
     /// is a reading aid only — `getOrCreateJniSlots` interns on the raw
     /// key.
-    pub fn mangleJniKey(self: *LLVMEmitter, is_static: bool, class_path: []const u8, name: []const u8, sig: []const u8) []u8 {
+    pub fn mangleJniKey(self: *LLVMEmitter, is_static: bool, class_path: ?[]const u8, name: []const u8, sig: []const u8) []u8 {
         var buf = std.ArrayList(u8).empty;
         if (is_static) buf.appendSlice(self.alloc, "static_") catch unreachable;
-        for (class_path) |b| buf.append(self.alloc, if (isIdentByte(b)) b else '_') catch unreachable;
-        if (class_path.len > 0) buf.append(self.alloc, '_') catch unreachable;
+        if (class_path) |cp| {
+            for (cp) |b| buf.append(self.alloc, if (isIdentByte(b)) b else '_') catch unreachable;
+            buf.append(self.alloc, '_') catch unreachable;
+        }
         for (name) |b| buf.append(self.alloc, if (isIdentByte(b)) b else '_') catch unreachable;
         buf.appendSlice(self.alloc, "__") catch unreachable;
         for (sig) |b| buf.append(self.alloc, if (isIdentByte(b)) b else '_') catch unreachable;

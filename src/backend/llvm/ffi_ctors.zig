@@ -502,10 +502,13 @@ pub const FfiCtors = struct {
     /// Both slots are zero-initialized `ptr`; the call-site lowering
     /// does lazy population on first dispatch. The cache (`jni_slots`)
     /// + `mangleJniKey` stay on `LLVMEmitter`.
-    pub fn getOrCreateJniSlots(self: FfiCtors, is_static: bool, class_path: []const u8, name: []const u8, sig: []const u8) JniSlotPair {
+    pub fn getOrCreateJniSlots(self: FfiCtors, is_static: bool, class_path: ?[]const u8, name: []const u8, sig: []const u8) JniSlotPair {
         // NUL joins the components: it appears in no class path, method
         // name or signature, so distinct tuples never share a key.
-        const key = std.fmt.allocPrint(self.e.alloc, "{d}\x00{s}\x00{s}\x00{s}", .{ @intFromBool(is_static), class_path, name, sig }) catch unreachable;
+        const key = if (class_path) |cp|
+            std.fmt.allocPrint(self.e.alloc, "{d}\x001\x00{s}\x00{s}\x00{s}", .{ @intFromBool(is_static), cp, name, sig }) catch unreachable
+        else
+            std.fmt.allocPrint(self.e.alloc, "{d}\x000\x00{s}\x00{s}", .{ @intFromBool(is_static), name, sig }) catch unreachable;
         if (self.e.jni_slots.get(key)) |existing| {
             self.e.alloc.free(key);
             return existing;

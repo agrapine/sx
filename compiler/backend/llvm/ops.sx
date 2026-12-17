@@ -1,6 +1,7 @@
 // Instruction, builtin, call, aggregate, and terminator lowering to LLVM IR.
 
 @import "compiler/backend/llvm/cpu_probe.sx";
+@import "compiler/backend/llvm/ffi_ctors.sx";
 
 llvm_ops :: scope {
     @import "modules/std.sx";
@@ -212,6 +213,8 @@ llvm_ops :: scope {
             case .call_builtin: emitCallBuiltin(e, ins);
             case .call_llvm_intrinsic: emitCallLlvmIntrinsic(e, ins);
             case .cpu_has: e.mapRef(llvm_cpu_probe.emitCpuHas(e, *ins.cpuFeatures));
+            case .objc_msg_send: emitObjcMsgSend(e, ins);
+            case .jni_msg_send: emitJniMsgSend(e, ins);
             case .inline_asm: emitInlineAsm(e, ins);
 
             case .closure_create: emitClosureCreate(e, ins);
@@ -2949,6 +2952,630 @@ llvm_ops :: scope {
         } else {
             e.mapRef(.{ name = "undef", ty = e.tc.ltI64, isConst = true });
         }
+    }
+
+    emitObjcMsgSend :: (e: *llvm_state.Emitter, ins: *sir.InstRec) {
+        e.ensureDecl("@objc_msgSend", "declare ptr @objc_msgSend(ptr, ptr)");
+
+        cAbi := llvm_abi.abiFor(*e.tc, .c_cc);
+        rawRetLt := e.tc.toLLVM(ins.ty);
+        usesSret := cAbi.needsByval(ins.ty, rawRetLt, true);
+        retLt := if usesSret then e.tc.ltVoid else cAbi.abiCoerceParamTypeEx(ins.ty, rawRetLt, true);
+
+        args : List(llvm_state.Val) = .{};
+        paramLts : List(u32) = .{};
+        byvals : List(?u32) = .{};
+        defer args.deinit();
+        defer paramLts.deinit();
+        defer byvals.deinit();
+
+        sretSlot : ?llvm_state.Val = null;
+        if usesSret {
+            sl := e.residentSlot(ins.ty);
+            sretSlot = sl;
+            args.append(sl);
+            paramLts.append(e.tc.ltPtr);
+            byvals.append(null);
+        }
+
+        args.append(e.coerceArg(e.resolveRef(ins.a), e.tc.ltPtr));
+        paramLts.append(e.tc.ltPtr);
+        byvals.append(null);
+
+        args.append(e.coerceArg(e.resolveRef(ins.b), e.tc.ltPtr));
+        paramLts.append(e.tc.ltPtr);
+        byvals.append(null);
+
+        budget := llvm_abi.RegBudget.init(usesSret);
+        budget.takeGp(2);
+
+        i : i64 = 0;
+        while i < ins.refs.len {
+            argRef := ins.refs.items[i];
+            rawIr := e.getRefIrType(argRef) ?? {
+                e.setErr("missing IR type for objc_msg_send argument");
+                e.mapRef(e.undefOf(ins.ty));
+                return;
+            };
+            rawLt := e.tc.toLLVM(rawIr);
+            cross := cAbi.classifyParam(rawIr, rawLt, true, *budget);
+            if llvm_abi.isIndirect(cross) {
+                paramLts.append(e.tc.ltPtr);
+                args.append(e.materializeByvalArg(e.resolveRef(argRef), rawIr));
+                byvals.append(if cAbi.usesLlvmByvalAttr() then rawLt else null);
+            } else {
+                coercedLt := llvm_abi.crossingType(cross, e.tc.ltPtr);
+                paramLts.append(coercedLt);
+                args.append(e.coerceArg(e.resolveRef(argRef), coercedLt));
+                byvals.append(null);
+            }
+            i += 1;
+        }
+
+        callVoid := ins.ty == llvm_types.TYPE_VOID or ins.ty == llvm_types.TYPE_NORETURN;
+        hasRetVal := !callVoid and !usesSret and retLt != e.tc.ltVoid;
+        resName := if hasRetVal then e.nextTmp() else "";
+
+        b := e.curBody();
+        b.puts("  ");
+        if hasRetVal {
+            b.puts(resName);
+            b.puts(" = ");
+        }
+        b.puts("call ");
+        b.puts(e.tc.textOf(retLt));
+        b.puts(" (");
+        pi : i64 = 0;
+        while pi < paramLts.len {
+            if pi > 0 { b.puts(", "); }
+            b.puts(e.tc.textOf(paramLts.items[pi]));
+            pi += 1;
+        }
+        b.puts(") @objc_msgSend(");
+        ai : i64 = 0;
+        while ai < args.len {
+            if ai > 0 { b.puts(", "); }
+            av := args.items[ai];
+            b.puts(e.tc.textOf(av.ty));
+            if usesSret and ai == 0 {
+                b.puts(" sret(");
+                b.puts(e.tc.textOf(rawRetLt));
+                b.putc(')');
+            } else if bv := byvals.items[ai] {
+                al := e.tc.get(bv).abiAlign;
+                if al < 8 { al = 8; }
+                b.puts(" byval(");
+                b.puts(e.tc.textOf(bv));
+                b.puts(") align ");
+                b.putU64(al);
+            }
+            b.putc(' ');
+            b.puts(av.name);
+            ai += 1;
+        }
+        b.puts(")\n");
+
+        if sl := sretSlot {
+            e.mapRef(e.residentPart(sl, ins.ty));
+        } else if hasRetVal {
+            rv : llvm_state.Val = .{ name = resName, ty = retLt };
+            if !e.tc.isMemoryResident(ins.ty) and rv.ty != rawRetLt {
+                rv = e.coerceArg(rv, rawRetLt);
+            }
+            e.mapRef(rv);
+        } else {
+            e.mapRef(.{ name = "undef", ty = e.tc.ltI64, isConst = true });
+        }
+    }
+
+    private JniChain :: struct {
+        ifs: llvm_state.Val;
+        env: llvm_state.Val;
+        skipBlk: i64;
+        doneBlk: i64;
+    }
+
+    private JniCachedId :: struct {
+        id: llvm_state.Val;
+        pair: llvm_state.JniSlotPair;
+    }
+
+    private extractSlicePtr :: (e: *llvm_state.Emitter, val: llvm_state.Val) -> llvm_state.Val {
+        lt : *llvm_types.LType = e.tc.get(val.ty);
+        if lt.kind == .struct_ty and lt.fields.len == 2 {
+            if e.tc.get(lt.fields.items[0]).kind == .ptr_ty {
+                return e.buildExtractValue(val, 0);
+            }
+        }
+        return e.coerceArg(val, e.tc.ltPtr);
+    }
+
+    private loadJniFn :: (e: *llvm_state.Emitter, ifs: llvm_state.Val, slot: u32) -> llvm_state.Val {
+        gep := e.nextTmp();
+        b := e.curBody();
+        b.puts("  ");
+        b.puts(gep);
+        b.puts(" = getelementptr inbounds ptr, ptr ");
+        b.puts(ifs.name);
+        b.puts(", i32 ");
+        b.putU32(slot);
+        b.putc('\n');
+        return e.buildLoadRaw(e.tc.ltPtr, gep, false);
+    }
+
+    private emitAtomicLoadPtr :: (e: *llvm_state.Emitter, ptrSym: string, ord: string) -> llvm_state.Val {
+        res := e.nextTmp();
+        b := e.curBody();
+        b.puts("  ");
+        b.puts(res);
+        b.puts(" = load atomic ptr, ptr ");
+        b.puts(ptrSym);
+        b.putc(' ');
+        b.puts(ord);
+        b.puts(", align ");
+        b.putU64(e.m.pointerSize as u64);
+        b.putc('\n');
+        return .{ name = res, ty = e.tc.ltPtr };
+    }
+
+    private emitAtomicStorePtr :: (e: *llvm_state.Emitter, val: llvm_state.Val, ptrSym: string, ord: string) {
+        b := e.curBody();
+        b.puts("  store atomic ptr ");
+        b.puts(val.name);
+        b.puts(", ptr ");
+        b.puts(ptrSym);
+        b.putc(' ');
+        b.puts(ord);
+        b.puts(", align ");
+        b.putU64(e.m.pointerSize as u64);
+        b.putc('\n');
+    }
+
+    private emitJniIndirect1I8 :: (e: *llvm_state.Emitter, fnVal: llvm_state.Val, a0: llvm_state.Val) -> llvm_state.Val {
+        res := e.nextTmp();
+        b := e.curBody();
+        b.puts("  ");
+        b.puts(res);
+        b.puts(" = call i8 ");
+        b.puts(fnVal.name);
+        b.puts("(ptr ");
+        b.puts(a0.name);
+        b.puts(")\n");
+        return .{ name = res, ty = e.tc.ltI8 };
+    }
+
+    private emitJniIndirect2Void :: (e: *llvm_state.Emitter, fnVal: llvm_state.Val, a0: llvm_state.Val, a1: llvm_state.Val) {
+        b := e.curBody();
+        b.puts("  call void ");
+        b.puts(fnVal.name);
+        b.puts("(ptr ");
+        b.puts(a0.name);
+        b.puts(", ptr ");
+        b.puts(a1.name);
+        b.puts(")\n");
+    }
+
+    private emitJniIndirect2Ptr :: (e: *llvm_state.Emitter, fnVal: llvm_state.Val, a0: llvm_state.Val, a1: llvm_state.Val) -> llvm_state.Val {
+        res := e.nextTmp();
+        b := e.curBody();
+        b.puts("  ");
+        b.puts(res);
+        b.puts(" = call ptr ");
+        b.puts(fnVal.name);
+        b.puts("(ptr ");
+        b.puts(a0.name);
+        b.puts(", ptr ");
+        b.puts(a1.name);
+        b.puts(")\n");
+        return .{ name = res, ty = e.tc.ltPtr };
+    }
+
+    private emitJniIndirect4Ptr :: (
+        e: *llvm_state.Emitter,
+        fnVal: llvm_state.Val,
+        a0: llvm_state.Val,
+        a1: llvm_state.Val,
+        a2: llvm_state.Val,
+        a3: llvm_state.Val,
+    ) -> llvm_state.Val {
+        res := e.nextTmp();
+        b := e.curBody();
+        b.puts("  ");
+        b.puts(res);
+        b.puts(" = call ptr ");
+        b.puts(fnVal.name);
+        b.puts("(ptr ");
+        b.puts(a0.name);
+        b.puts(", ptr ");
+        b.puts(a1.name);
+        b.puts(", ptr ");
+        b.puts(a2.name);
+        b.puts(", ptr ");
+        b.puts(a3.name);
+        b.puts(")\n");
+        return .{ name = res, ty = e.tc.ltPtr };
+    }
+
+    private emitJniDeleteLocalRef :: (e: *llvm_state.Emitter, ifs: llvm_state.Val, env: llvm_state.Val, local: llvm_state.Val) {
+        delFn := loadJniFn(e, ifs, llvm_ffi_ctors.JNI_DELETE_LOCAL_REF);
+        emitJniIndirect2Void(e, delFn, env, local);
+    }
+
+    private emitJniFindClass :: (e: *llvm_state.Emitter, ifs: llvm_state.Val, env: llvm_state.Val, classPath: string) -> llvm_state.Val {
+        pathSym := e.emitPrivateCString(classPath, ".jni.path.");
+        findFn := loadJniFn(e, ifs, llvm_ffi_ctors.JNI_FIND_CLASS);
+        return emitJniIndirect2Ptr(e, findFn, env, .{ name = pathSym, ty = e.tc.ltPtr, isConst = true });
+    }
+
+    private emitJniClass :: (e: *llvm_state.Emitter, ifs: llvm_state.Val, env: llvm_state.Val, classPath: string) -> llvm_state.Val {
+        slotSym := llvm_ffi_ctors.jniClassSlot(e, classPath) ?? return emitJniFindClass(e, ifs, env, classPath);
+        held := emitAtomicLoadPtr(e, slotSym, "acquire");
+        isHeld := e.buildICmp("ne", held, .{ name = "null", ty = e.tc.ltPtr, isConst = true });
+
+        heldBlk := e.addBlock(e.nextSubLabel("jni.held."));
+        findBlk := e.addBlock(e.nextSubLabel("jni.find."));
+        clsBlk := e.addBlock(e.nextSubLabel("jni.cls."));
+        e.setTerm(.cond_br(.{ condName = isHeld.name, thenBlock = heldBlk, elseBlock = findBlk }));
+
+        e.curBlockIdx = heldBlk;
+        nlrFn := loadJniFn(e, ifs, llvm_ffi_ctors.JNI_NEW_LOCAL_REF);
+        local := emitJniIndirect2Ptr(e, nlrFn, env, held);
+        e.setTerm(.br(clsBlk));
+
+        e.curBlockIdx = findBlk;
+        found := emitJniFindClass(e, ifs, env, classPath);
+        e.setTerm(.br(clsBlk));
+
+        e.curBlockIdx = clsBlk;
+        phiName := e.nextTmp();
+        incomings : List(llvm_state.PhiIncoming) = .{};
+        incomings.append(.{ valName = local.name, predBlock = heldBlk });
+        incomings.append(.{ valName = found.name, predBlock = findBlk });
+        e.blocks.items[clsBlk].phis.append(.{ resName = phiName, ty = e.tc.ltPtr, incomings = incomings });
+        return .{ name = phiName, ty = e.tc.ltPtr };
+    }
+
+    private openJniChain :: (e: *llvm_state.Emitter, ifs: llvm_state.Val, env: llvm_state.Val) -> JniChain {
+        runBlk := e.addBlock(e.nextSubLabel("jni.chain."));
+        skipBlk := e.addBlock(e.nextSubLabel("jni.skip."));
+        doneBlk := e.addBlock(e.nextSubLabel("jni.done."));
+        checkFn := loadJniFn(e, ifs, llvm_ffi_ctors.JNI_EXCEPTION_CHECK);
+        pending := emitJniIndirect1I8(e, checkFn, env);
+        isPending := e.buildICmp("ne", pending, .{ name = "0", ty = e.tc.ltI8, isConst = true });
+        e.setTerm(.cond_br(.{ condName = isPending.name, thenBlock = skipBlk, elseBlock = runBlk }));
+        e.curBlockIdx = runBlk;
+        return .{ ifs = ifs, env = env, skipBlk = skipBlk, doneBlk = doneBlk };
+    }
+
+    private requireJniHandle :: (e: *llvm_state.Emitter, chain: *JniChain, handle: llvm_state.Val, release: ?llvm_state.Val) {
+        nextBlk := e.addBlock(e.nextSubLabel("jni.resolved."));
+        resolved := e.buildICmp("ne", handle, .{ name = "null", ty = e.tc.ltPtr, isConst = true });
+        if local := release {
+            dropBlk := e.addBlock(e.nextSubLabel("jni.drop.local."));
+            e.setTerm(.cond_br(.{ condName = resolved.name, thenBlock = nextBlk, elseBlock = dropBlk }));
+            e.curBlockIdx = dropBlk;
+            emitJniDeleteLocalRef(e, chain.ifs, chain.env, local);
+            e.setTerm(.br(chain.skipBlk));
+        } else {
+            e.setTerm(.cond_br(.{ condName = resolved.name, thenBlock = nextBlk, elseBlock = chain.skipBlk }));
+        }
+        e.curBlockIdx = nextBlk;
+    }
+
+    private closeJniChain :: (e: *llvm_state.Emitter, chain: *JniChain, result: llvm_state.Val, retLt: ?u32) -> llvm_state.Val {
+        invokeBlk := e.curBlockIdx;
+        e.setTerm(.br(chain.doneBlk));
+
+        e.curBlockIdx = chain.skipBlk;
+        e.setTerm(.br(chain.doneBlk));
+
+        e.curBlockIdx = chain.doneBlk;
+        ty := retLt ?? return result;
+        phiName := e.nextTmp();
+        incomings : List(llvm_state.PhiIncoming) = .{};
+        incomings.append(.{ valName = result.name, predBlock = invokeBlk });
+        incomings.append(.{ valName = e.zeroConstText(ty), predBlock = chain.skipBlk });
+        e.blocks.items[chain.doneBlk].phis.append(.{ resName = phiName, ty = ty, incomings = incomings });
+        return .{ name = phiName, ty = ty };
+    }
+
+    private emitJniObjectClass :: (e: *llvm_state.Emitter, ifs: llvm_state.Val, env: llvm_state.Val, obj: llvm_state.Val) -> llvm_state.Val {
+        gocFn := loadJniFn(e, ifs, llvm_ffi_ctors.JNI_GET_OBJECT_CLASS);
+        return emitJniIndirect2Ptr(e, gocFn, env, obj);
+    }
+
+    private emitJniDeclaringClass :: (e: *llvm_state.Emitter, chain: *JniChain, ifs: llvm_state.Val, env: llvm_state.Val, classPath: string) -> llvm_state.Val {
+        found := emitJniClass(e, ifs, env, classPath);
+        requireJniHandle(e, chain, found, null);
+        return found;
+    }
+
+    private emitJniGetId :: (
+        e: *llvm_state.Emitter,
+        ifs: llvm_state.Val,
+        env: llvm_state.Val,
+        cls: llvm_state.Val,
+        namePtr: llvm_state.Val,
+        sigPtr: llvm_state.Val,
+        getIdSlot: u32,
+    ) -> llvm_state.Val {
+        getFn := loadJniFn(e, ifs, getIdSlot);
+        return emitJniIndirect4Ptr(e, getFn, env, cls, namePtr, sigPtr);
+    }
+
+    private promoteJniVariadicArg :: (e: *llvm_state.Emitter, argRef: u32) -> llvm_state.Val {
+        val := e.resolveRef(argRef);
+        lt : *llvm_types.LType = e.tc.get(val.ty);
+        if lt.kind == .f32_ty {
+            return e.buildCast("fpext", val, e.tc.ltF64);
+        }
+        if lt.kind == .int_ty and lt.bits < 32 {
+            if lt.bits == 1 {
+                return e.buildCast("zext", val, e.tc.ltI32);
+            }
+            if irTy := e.getRefIrType(argRef) {
+                if intIsSigned(e.m, irTy, false) {
+                    return e.buildCast("sext", val, e.tc.ltI32);
+                }
+            }
+            return e.buildCast("zext", val, e.tc.ltI32);
+        }
+        return val;
+    }
+
+    private emitJniInvoke :: (
+        e: *llvm_state.Emitter,
+        callFn: llvm_state.Val,
+        retLt: u32,
+        fixed: *List(llvm_state.Val),
+        tailRefs: *List(u32),
+        isVoid: bool,
+    ) -> llvm_state.Val {
+        promoted : List(llvm_state.Val) = .{};
+        defer promoted.deinit();
+        ti : i64 = 0;
+        while ti < tailRefs.len {
+            promoted.append(promoteJniVariadicArg(e, tailRefs.items[ti]));
+            ti += 1;
+        }
+
+        hasRet := !isVoid and retLt != e.tc.ltVoid;
+        resName := if hasRet then e.nextTmp() else "";
+        b := e.curBody();
+        b.puts("  ");
+        if hasRet {
+            b.puts(resName);
+            b.puts(" = ");
+        }
+        b.puts("call ");
+        b.puts(e.tc.textOf(if hasRet then retLt else e.tc.ltVoid));
+        b.puts(" (");
+        fi : i64 = 0;
+        while fi < fixed.len {
+            if fi > 0 { b.puts(", "); }
+            b.puts("ptr");
+            fi += 1;
+        }
+        if fixed.len > 0 { b.puts(", "); }
+        b.puts("...) ");
+        b.puts(callFn.name);
+        b.putc('(');
+        fi = 0;
+        while fi < fixed.len {
+            if fi > 0 { b.puts(", "); }
+            b.puts("ptr ");
+            b.puts(fixed.items[fi].name);
+            fi += 1;
+        }
+        ti = 0;
+        while ti < promoted.len {
+            b.puts(", ");
+            av := promoted.items[ti];
+            b.puts(e.tc.textOf(av.ty));
+            b.putc(' ');
+            b.puts(av.name);
+            ti += 1;
+        }
+        b.puts(")\n");
+
+        if hasRet {
+            return .{ name = resName, ty = retLt };
+        }
+        return .{ name = "undef", ty = e.tc.ltI64, isConst = true };
+    }
+
+    private emitJniCachedId :: (
+        e: *llvm_state.Emitter,
+        chain: *JniChain,
+        ifs: llvm_state.Val,
+        env: llvm_state.Val,
+        ins: *sir.InstRec,
+        ck: sir.JniCacheKey,
+        isStatic: bool,
+        namePtr: llvm_state.Val,
+        sigPtr: llvm_state.Val,
+        getIdSlot: u32,
+    ) -> JniCachedId {
+        classPath : ?string = null;
+        if cp := ck.classPath { classPath = e.m.strings.items[cp as i64]; }
+        nameStr := e.m.strings.items[ck.nameStr as i64];
+        sigStr := e.m.strings.items[ck.sigStr as i64];
+        pair := llvm_ffi_ctors.getOrCreateJniSlots(e, isStatic, classPath, nameStr, sigStr);
+
+        cachedId := emitAtomicLoadPtr(e, pair.midSym, "acquire");
+        isCached := e.buildICmp("ne", cachedId, .{ name = "null", ty = e.tc.ltPtr, isConst = true });
+
+        beforeBlk := e.curBlockIdx;
+        missBlk := e.addBlock(e.nextSubLabel("jni.miss."));
+        dropBlk := e.addBlock(e.nextSubLabel("jni.drop."));
+        resolveBlk := e.addBlock(e.nextSubLabel("jni.resolve."));
+        contBlk := e.addBlock(e.nextSubLabel("jni.cont."));
+        e.setTerm(.cond_br(.{ condName = isCached.name, thenBlock = contBlk, elseBlock = missBlk }));
+
+        e.curBlockIdx = missBlk;
+        usesCallerClass := ins.jniDispatch == .static_call;
+        localCls : llvm_state.Val = .{};
+        if usesCallerClass {
+            localCls = e.coerceArg(e.resolveRef(ins.jniTarget?!), e.tc.ltPtr);
+        } else if cp := classPath {
+            localCls = emitJniDeclaringClass(e, chain, ifs, env, cp);
+        } else {
+            localCls = emitJniObjectClass(e, ifs, env, e.coerceArg(e.resolveRef(ins.jniTarget?!), e.tc.ltPtr));
+        }
+
+        ngrFn := loadJniFn(e, ifs, llvm_ffi_ctors.JNI_NEW_GLOBAL_REF);
+        globalCls := emitJniIndirect2Ptr(e, ngrFn, env, localCls);
+        if !usesCallerClass {
+            emitJniDeleteLocalRef(e, ifs, env, localCls);
+        }
+
+        pairFields : List(u32) = .{};
+        pairFields.append(e.tc.ltPtr);
+        pairFields.append(e.tc.ltI1);
+        casLt := e.tc.internStruct(false, *pairFields);
+        pairFields.deinit();
+
+        casRes := e.nextTmp();
+        mb := e.curBody();
+        mb.puts("  ");
+        mb.puts(casRes);
+        mb.puts(" = cmpxchg ptr ");
+        mb.puts(pair.clsSym);
+        mb.puts(", ptr null, ptr ");
+        mb.puts(globalCls.name);
+        mb.puts(" acq_rel acquire, align ");
+        mb.putU64(e.m.pointerSize as u64);
+        mb.putc('\n');
+
+        casVal : llvm_state.Val = .{ name = casRes, ty = casLt };
+        priorCls := e.buildExtractValue(casVal, 0);
+        clsWon := e.buildExtractValue(casVal, 1);
+        ownerCls := e.buildSelect(clsWon, globalCls, priorCls);
+        e.setTerm(.cond_br(.{ condName = clsWon.name, thenBlock = resolveBlk, elseBlock = dropBlk }));
+
+        e.curBlockIdx = dropBlk;
+        dgrFn := loadJniFn(e, ifs, llvm_ffi_ctors.JNI_DELETE_GLOBAL_REF);
+        emitJniIndirect2Void(e, dgrFn, env, globalCls);
+        e.setTerm(.br(resolveBlk));
+
+        e.curBlockIdx = resolveBlk;
+        freshId := emitJniGetId(e, ifs, env, ownerCls, namePtr, sigPtr, getIdSlot);
+        emitAtomicStorePtr(e, freshId, pair.midSym, "release");
+        e.setTerm(.br(contBlk));
+
+        e.curBlockIdx = contBlk;
+        phiName := e.nextTmp();
+        incomings : List(llvm_state.PhiIncoming) = .{};
+        incomings.append(.{ valName = cachedId.name, predBlock = beforeBlk });
+        incomings.append(.{ valName = freshId.name, predBlock = resolveBlk });
+        e.blocks.items[contBlk].phis.append(.{ resName = phiName, ty = e.tc.ltPtr, incomings = incomings });
+        return .{ id = .{ name = phiName, ty = e.tc.ltPtr }, pair = pair };
+    }
+
+    private emitJniConstructor :: (
+        e: *llvm_state.Emitter,
+        ins: *sir.InstRec,
+        ifs: llvm_state.Val,
+        env: llvm_state.Val,
+        namePtr: llvm_state.Val,
+        sigPtr: llvm_state.Val,
+    ) {
+        cpSid := ins.jniClassPath?!;
+        classPath := e.m.strings.items[cpSid as i64];
+        chain := openJniChain(e, ifs, env);
+
+        cls := emitJniClass(e, ifs, env, classPath);
+        requireJniHandle(e, *chain, cls, null);
+
+        mid := emitJniGetId(e, ifs, env, cls, namePtr, sigPtr, llvm_ffi_ctors.JNI_GET_METHOD_ID);
+        requireJniHandle(e, *chain, mid, cls);
+
+        newObjFn := loadJniFn(e, ifs, llvm_ffi_ctors.JNI_NEW_OBJECT);
+        rawRet := e.tc.toLLVM(ins.ty);
+        fixed : List(llvm_state.Val) = .{};
+        defer fixed.deinit();
+        fixed.append(env);
+        fixed.append(cls);
+        fixed.append(mid);
+        result := emitJniInvoke(e, newObjFn, rawRet, *fixed, *ins.refs, false);
+        emitJniDeleteLocalRef(e, ifs, env, cls);
+        e.mapRef(closeJniChain(e, *chain, result, rawRet));
+    }
+
+    emitJniMsgSend :: (e: *llvm_state.Emitter, ins: *sir.InstRec) {
+        env := e.coerceArg(e.resolveRef(ins.a), e.tc.ltPtr);
+        namePtr := extractSlicePtr(e, e.resolveRef(ins.b));
+        sigPtr := extractSlicePtr(e, e.resolveRef(ins.c));
+        ifs := e.buildLoadRaw(e.tc.ltPtr, env.name, false);
+
+        if ins.jniDispatch == .constructor {
+            emitJniConstructor(e, ins, ifs, env, namePtr, sigPtr);
+            return;
+        }
+
+        callSlot := llvm_ffi_ctors.jniCallMethodSlot(e.m, ins.ty, ins.jniDispatch) ?? {
+            e.setErr("unsupported JNI return type");
+            e.mapRef(e.undefOf(ins.ty));
+            return;
+        };
+        isStatic := ins.jniDispatch == .static_call or ins.jniDispatch == .class_static;
+        getMidSlot := if isStatic then llvm_ffi_ctors.JNI_GET_STATIC_METHOD_ID else llvm_ffi_ctors.JNI_GET_METHOD_ID;
+
+        chain := openJniChain(e, ifs, env);
+        boundCls : ?llvm_state.Val = null;
+        cachedPair : ?llvm_state.JniSlotPair = null;
+        mid : llvm_state.Val = .{};
+
+        canCache := ins.jniDispatch == .instance or ins.jniDispatch == .static_call or ins.jniDispatch == .class_static;
+        if canCache {
+            if ck := ins.jniCacheKey {
+                res := emitJniCachedId(e, *chain, ifs, env, ins, ck, isStatic, namePtr, sigPtr, getMidSlot);
+                mid = res.id;
+                cachedPair = res.pair;
+            }
+        }
+
+        if cachedPair == null {
+            cls : llvm_state.Val = .{};
+            if ins.jniDispatch == .static_call {
+                cls = e.coerceArg(e.resolveRef(ins.jniTarget?!), e.tc.ltPtr);
+            } else if ins.jniDispatch == .nonvirtual {
+                cpSid := ins.jniClassPath?!;
+                found := emitJniClass(e, ifs, env, e.m.strings.items[cpSid as i64]);
+                requireJniHandle(e, *chain, found, null);
+                boundCls = found;
+                cls = found;
+            } else {
+                cls = emitJniObjectClass(e, ifs, env, e.coerceArg(e.resolveRef(ins.jniTarget?!), e.tc.ltPtr));
+            }
+            mid = emitJniGetId(e, ifs, env, cls, namePtr, sigPtr, getMidSlot);
+            if ins.jniDispatch == .instance {
+                emitJniDeleteLocalRef(e, ifs, env, cls);
+            }
+        }
+
+        requireJniHandle(e, *chain, mid, boundCls);
+
+        target : llvm_state.Val = .{};
+        if ins.jniDispatch == .class_static {
+            cp := cachedPair?!;
+            target = emitAtomicLoadPtr(e, cp.clsSym, "acquire");
+        } else {
+            target = e.coerceArg(e.resolveRef(ins.jniTarget?!), e.tc.ltPtr);
+        }
+
+        callFn := loadJniFn(e, ifs, callSlot);
+        isVoid := ins.ty == llvm_types.TYPE_VOID or ins.ty == llvm_types.TYPE_NORETURN;
+        rawRet := e.tc.toLLVM(ins.ty);
+        fixed : List(llvm_state.Val) = .{};
+        defer fixed.deinit();
+        fixed.append(env);
+        fixed.append(target);
+        if bc := boundCls { fixed.append(bc); }
+        fixed.append(mid);
+        result := emitJniInvoke(e, callFn, if isVoid then e.tc.ltVoid else rawRet, *fixed, *ins.refs, isVoid);
+        if bc := boundCls { emitJniDeleteLocalRef(e, ifs, env, bc); }
+        e.mapRef(closeJniChain(e, *chain, result, if isVoid then null else rawRet));
     }
 
     emitCallClosure :: (e: *llvm_state.Emitter, ins: *sir.InstRec) {

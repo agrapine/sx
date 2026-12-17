@@ -1,4 +1,4 @@
-// SIR v1 type table, string pool, error tag registry, and ABI layout computation.
+// SIR v2 type table, string pool, error tag registry, and ABI layout computation.
 
 ir_types :: scope {
     @import "modules/std.sx";
@@ -191,6 +191,8 @@ ir_types :: scope {
         errorTags: List(u32) = .{};
         hasElseMember: bool = false;
         elseMemberName: u32 = 0;
+        initTarget: ?u32 = null;
+        initSite: ?u32 = null;
     }
 
     alignUp :: (v: u32, a: u32) -> u32 {
@@ -249,7 +251,7 @@ ir_types :: scope {
             };
             ps := pointerSize as u32;
 
-            // SIR v1 reserves type slots 0..19 for builtins and 20..99 as padding.
+            // SIR v2 reserves type slots 0..19 for builtins and 20..99 as padding.
             tt.pushBuiltin(sir.TypeRec{ kind = .unresolved, size = 0, align = 1, canonicalTy = WIRE_SLOT_RESERVED });
             tt.pushBuiltin(sir.TypeRec{ kind = .bool, size = 1, align = 1, canonicalTy = TYPE_BOOL });
             tt.pushBuiltin(sir.TypeRec{ kind = .signed, size = 1, align = 1, intWidth = 8, canonicalTy = TYPE_I8 });
@@ -280,7 +282,7 @@ ir_types :: scope {
             tt.internMap.put("slice:6:5:none", TYPE_STRING);
             tt.internMap.put("slice:6:5:0", TYPE_STRING_Z);
 
-            // Slot 0 is the anonymous owner / no-error entry required by SIR v1.
+            // Slot 0 is the anonymous owner / no-error entry required by SIR v2.
             tt.errorOwners.append(ErrorOwner{ name = 0, ownerTy = TYPE_VOID });
             tt.errorTags.append(ErrorTag{ owner = 0, name = "", payloadTy = TYPE_VOID });
 
@@ -537,17 +539,9 @@ ir_types :: scope {
                         self.recomputeLayout(lt);
                         self.types.items[tid as i64].size = self.sizeOf(lt);
                         self.types.items[tid as i64].align = self.alignOf(lt);
-                        // Payload offset is the sum of all leading header fields.
-                        hdr : u32 = 0;
                         lfn := self.types.items[lt as i64].fields.len;
-                        if lfn > 1 {
-                            fi : i64 = 0;
-                            while fi < lfn - 1 {
-                                hdr += self.sizeOf(self.types.items[lt as i64].fields.items[fi].ty);
-                                fi += 1;
-                            }
-                        }
-                        self.types.items[tid as i64].auxOffset = if hasPay then hdr else 0;
+                        payOff : u32 = if lfn > 1 then self.types.items[lt as i64].fields.items[lfn - 1].offset else 0;
+                        self.types.items[tid as i64].auxOffset = if hasPay then payOff else 0;
                     } else {
                         tagTy := self.types.items[tid as i64].elemTy;
                         tagSz := self.sizeOf(tagTy);
@@ -827,6 +821,43 @@ ir_types :: scope {
             return tid;
         }
 
+        initImplementorType :: (self: *TypeTable, target: u32, site: ?u32) -> u32 {
+            keyBuf := List(u8).withCapacity(24);
+            appendStr(*keyBuf, "init:");
+            appendU32(*keyBuf, target);
+            keyBuf.append(':');
+            if s := site {
+                appendU32(*keyBuf, s);
+            } else {
+                appendStr(*keyBuf, "none");
+            }
+            if existing := self.internMap.get(keyBuf.items) {
+                keyBuf.deinit();
+                return existing;
+            }
+            pTarget := self.pointerTo(target);
+            rec := sir.TypeRec{ kind = .closure, elemTy = TYPE_VOID };
+            rec.params.append(pTarget);
+            tid := self.addUserType(rec, TypeMeta{ initTarget = target, initSite = site });
+            self.internMap.put(keyBuf.items, tid);
+            return tid;
+        }
+
+        initPlanType :: (self: *TypeTable, target: u32) -> u32 {
+            return self.initImplementorType(target, null);
+        }
+
+        initTargetOf :: (self: *TypeTable, tid: u32) -> ?u32 {
+            if self.types.items[tid as i64].kind != .closure { return null; }
+            return self.meta.items[tid as i64].initTarget;
+        }
+
+        initSiteOf :: (self: *TypeTable, tid: u32) -> ?u32 {
+            if self.types.items[tid as i64].kind != .closure { return null; }
+            if self.meta.items[tid as i64].initTarget == null { return null; }
+            return self.meta.items[tid as i64].initSite;
+        }
+
         createNominalStruct :: (self: *TypeTable, name: string, isInterface: bool) -> u32 {
             nameId := self.internString(name);
             nom := self.allocNominalId();
@@ -885,6 +916,38 @@ ir_types :: scope {
                 i += 1;
             }
             self.recomputeLayout(tid);
+        }
+
+        setEnumLayoutAndVariants :: (self: *TypeTable, tid: u32, layoutTy: u32, variants: []sir.VariantRec) {
+            self.meta.items[tid as i64].layoutTy = layoutTy;
+            self.types.items[tid as i64].variants.clear();
+            i : i64 = 0;
+            while i < variants.len {
+                self.types.items[tid as i64].variants.append(variants[i]);
+                i += 1;
+            }
+            self.recomputeLayout(tid);
+        }
+
+        recomputeCompositeLayouts :: (self: *TypeTable) {
+            while true {
+                changed := false;
+                ti : i64 = FIRST_USER_TYPE as i64;
+                while ti < self.types.len {
+                    k := self.types.items[ti].kind;
+                    if k == .struct_ty or k == .union_ty or k == .array or k == .optional or k == .failable or k == .enum_ty {
+                        oldSz := self.types.items[ti].size;
+                        oldAl := self.types.items[ti].align;
+                        oldOff := self.types.items[ti].auxOffset;
+                        self.recomputeLayout(ti as u32);
+                        if self.types.items[ti].size != oldSz or self.types.items[ti].align != oldAl or self.types.items[ti].auxOffset != oldOff {
+                            changed = true;
+                        }
+                    }
+                    ti += 1;
+                }
+                if !changed { break; }
+            }
         }
 
         createNominalUnion :: (self: *TypeTable, name: string) -> u32 {
@@ -1120,17 +1183,23 @@ ir_types :: scope {
                     }
                 }
                 case .closure: {
-                    appendStr(*buf, "Closure(");
-                    i : i64 = 0;
-                    while i < tr.params.len {
-                        if i > 0 { appendStr(*buf, ", "); }
-                        appendStr(*buf, self.formatTypeName(tr.params.items[i]));
-                        i += 1;
-                    }
-                    buf.append(')');
-                    if tr.elemTy != TYPE_VOID {
-                        appendStr(*buf, " -> ");
-                        appendStr(*buf, self.formatTypeName(tr.elemTy));
+                    if it := self.meta.items[tid as i64].initTarget {
+                        appendStr(*buf, "@Init(");
+                        appendStr(*buf, self.formatTypeName(it));
+                        buf.append(')');
+                    } else {
+                        appendStr(*buf, "Closure(");
+                        i : i64 = 0;
+                        while i < tr.params.len {
+                            if i > 0 { appendStr(*buf, ", "); }
+                            appendStr(*buf, self.formatTypeName(tr.params.items[i]));
+                            i += 1;
+                        }
+                        buf.append(')');
+                        if tr.elemTy != TYPE_VOID {
+                            appendStr(*buf, " -> ");
+                            appendStr(*buf, self.formatTypeName(tr.elemTy));
+                        }
                     }
                 }
                 case .vector: {
