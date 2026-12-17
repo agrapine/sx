@@ -3803,7 +3803,8 @@ pub fn maybeRegisterConstStructGlobal(self: *Lowering, cd: *const ast.ConstDecl)
         return;
     }
     const errors_before = errorCount(self);
-    const init_val = self.constStructLiteral(&cd.value.data.struct_literal, ci.ty, cd.value.span, ci.declared_type != null);
+    const frame = lower.ConstFoldFrame{ .name = cd.name, .environment = self.environmentForSource(src), .parent = null };
+    const init_val = self.constStructLiteral(&cd.value.data.struct_literal, ci.ty, cd.value.span, &frame, ci.declared_type != null);
     if (init_val == null and errorCount(self) == errors_before) {
         if (constHasStorage(cd)) refuseStorageValue(self, cd);
         return;
@@ -4203,7 +4204,7 @@ pub fn globalInitValuePayload(self: *Lowering, vd: *const ast.VarDecl, v: *const
         else if (sl.field_inits.len == 0 and var_ty != .unresolved and self.refuseEmptyLiteral(var_ty, v.span))
             null
         else
-            self.constStructLiteral(&sl, var_ty, v.span, vd.type_annotation != null) orelse self.diagnoseNonConstGlobal(vd, v, errors_before),
+            self.constStructLiteral(&sl, var_ty, v.span, null, vd.type_annotation != null) orelse self.diagnoseNonConstGlobal(vd, v, errors_before),
         .identifier => |id| blk: {
             // A bare identifier at a PROTOCOL-typed global is an
             // identity erasure of the named global — the declared type states

@@ -319,7 +319,7 @@ pub const SourceConstCtx = struct {
         return self.lowering.sourceConstIsFloatTyped(name, self.frame);
     }
     pub fn lookupConstAggLen(self: SourceConstCtx, name: []const u8) ?i64 {
-        return self.lowering.foldConstAggLen(name);
+        return self.lowering.foldConstAggLen(name, self.frame, true);
     }
     pub fn lookupConstArrayElem(self: SourceConstCtx, name: []const u8, idx: i64, span: ?ast.Span) ?i128 {
         return self.lowering.foldConstArrayElem(name, idx, span, self.frame);
@@ -3130,7 +3130,7 @@ pub const Lowering = struct {
                 return null;
             }
         }
-        return self.foldSourceConstFloat(name, null);
+        return self.foldSourceConstFloat(name, self.module_const_frame);
     }
 
     pub fn nameIsFloatTyped(self: *Lowering, name: []const u8) bool {
@@ -3139,39 +3139,39 @@ pub const Lowering = struct {
             if (scoped.crossed != .none and scoped.constantOwner() == null) return false;
             if (scoped.binding) |binding| return isFloat(binding.ty);
         }
-        return self.sourceConstIsFloatTyped(name, null);
+        return self.sourceConstIsFloatTyped(name, self.module_const_frame);
     }
 
     pub fn lookupConstAggLen(self: *Lowering, name: []const u8) ?i64 {
-        return self.foldConstAggLen(name);
+        return self.foldConstAggLen(name, self.module_const_frame, self.module_const_frame != null);
     }
     pub fn lookupConstArrayElem(self: *Lowering, name: []const u8, idx: i64, span: ?ast.Span) ?i128 {
-        return self.foldConstArrayElem(name, idx, span, null);
+        return self.foldConstArrayElem(name, idx, span, self.module_const_frame);
     }
     pub fn lookupConstStructField(self: *Lowering, name: []const u8, field: []const u8, span: ?ast.Span) ?i128 {
         if (self.foldComptimeStructField(name, field)) |v| return v;
-        return self.foldConstStructField(name, field, span, null);
+        return self.foldConstStructField(name, field, span, self.module_const_frame);
     }
     /// Qualified-import-member const leaf (`m.CAP`) for the shared
     /// dimension evaluator — resolves the namespace alias `ns` to its target
     /// module and folds its `field` const there.
     pub fn lookupQualifiedConst(self: *Lowering, ns: []const u8, field: []const u8) ?i128 {
-        return self.foldQualifiedConstInt(ns, field, null);
+        return self.foldQualifiedConstInt(ns, field, self.module_const_frame);
     }
     pub fn lookupQualifiedConstFloat(self: *Lowering, ns: []const u8, field: []const u8) ?f64 {
-        return self.foldQualifiedConstFloat(ns, field, null);
+        return self.foldQualifiedConstFloat(ns, field, self.module_const_frame);
     }
     pub fn qualifiedNameIsFloatTyped(self: *Lowering, ns: []const u8, field: []const u8) bool {
-        return self.qualifiedConstIsFloatTyped(ns, field, null);
+        return self.qualifiedConstIsFloatTyped(ns, field, self.module_const_frame);
     }
     pub fn lookupQualifiedConstNode(self: *Lowering, node: *const Node) ?i128 {
-        return self.foldQualifiedConstNodeInt(node, null);
+        return self.foldQualifiedConstNodeInt(node, self.module_const_frame);
     }
     pub fn lookupQualifiedConstNodeFloat(self: *Lowering, node: *const Node) ?f64 {
-        return self.foldQualifiedConstNodeFloat(node, null);
+        return self.foldQualifiedConstNodeFloat(node, self.module_const_frame);
     }
     pub fn qualifiedNodeIsFloatTyped(self: *Lowering, node: *const Node) bool {
-        return self.qualifiedConstNodeIsFloatTyped(node, null);
+        return self.qualifiedConstNodeIsFloatTyped(node, self.module_const_frame);
     }
 
     /// The type a proved namespace selection names, selected in the TARGET

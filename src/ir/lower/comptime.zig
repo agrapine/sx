@@ -822,8 +822,8 @@ pub fn unfoldablePart(self: *Lowering, ty: TypeId) ?inst_mod.ConstantValue {
 /// Try to convert a struct literal into a compile-time ConstantValue.aggregate of the
 /// struct's fields in declaration order, filling missing fields from the struct's
 /// field defaults. Returns null if any value is not constant-foldable.
-pub fn constStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId, span: ast.Span, contextual: bool) ?inst_mod.ConstantValue {
-    return constStructLiteralInner(self, sl, ty, span, null, null, contextual);
+pub fn constStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId, span: ast.Span, frame: ?*const ConstFoldFrame, contextual: bool) ?inst_mod.ConstantValue {
+    return constStructLiteralInner(self, sl, ty, span, frame, null, contextual);
 }
 
 fn constStructLiteralInner(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId, span: ast.Span, frame: ?*const ConstFoldFrame, field_index: ?u32, contextual: bool) ?inst_mod.ConstantValue {
@@ -3970,7 +3970,7 @@ pub fn comptimeIntNamed(self: *Lowering, name: []const u8) ?i128 {
             return self.intConstantValue(self.foldedInt(binding.ref) orelse return null, binding.ty);
         }
     }
-    return self.foldSourceConstInt(name, null);
+    return self.foldSourceConstInt(name, self.module_const_frame);
 }
 
 /// Lowering-time accessor for the full materialized value of a NON-scalar
@@ -4251,7 +4251,12 @@ pub fn selectModuleConst(self: *Lowering, name: []const u8) ConstAuthor {
 /// while the alias folds fine in scalar positions. Returns the terminal
 /// author, so the caller pins the right source. A chain that leaves the const
 /// domain, or one that loops, yields null.
-fn selectShapedConst(self: *Lowering, name: []const u8) ?SelectedConst {
+const ShapedConst = struct {
+    name: []const u8,
+    selected: SelectedConst,
+};
+
+fn selectShapedConst(self: *Lowering, name: []const u8, frame: ?*const ConstFoldFrame) ?ShapedConst {
     // Each hop resolves from the PREVIOUS hop's author, so a chain whose middle
     // link is visible only inside its own module still follows. The pin is
     // restored on every exit path, including the terminal return.
@@ -4265,7 +4270,9 @@ fn selectShapedConst(self: *Lowering, name: []const u8) ?SelectedConst {
             .resolved => |s| s,
             .own_opaque, .not_a_const, .ambiguous, .none => return null,
         };
-        if (sel.info.value.data != .identifier) return sel;
+        if (sel.info.poisoned) return null;
+        if (constFoldFrameContains(frame, current, sel.environment)) return null;
+        if (sel.info.value.data != .identifier) return .{ .name = current, .selected = sel };
         const id = sel.info.value.data.identifier;
         if (id.is_raw) return null;
         if (sel.environment) |env| self.setCurrentEnvironment(env);
@@ -4275,19 +4282,34 @@ fn selectShapedConst(self: *Lowering, name: []const u8) ?SelectedConst {
     return null;
 }
 
-pub fn foldConstAggLen(self: *Lowering, name: []const u8) ?i64 {
-    const sel = selectShapedConst(self, name) orelse return null;
-    if (!sel.info.ty.isBuiltin() and self.module.types.get(sel.info.ty) == .array)
-        return @intCast(self.module.types.get(sel.info.ty).array.length);
-    if (sel.info.value.data != .array_literal) return null;
-    return @intCast(sel.info.value.data.array_literal.elements.len);
+fn constAlreadyMaterialized(self: *Lowering, name: []const u8, environment: ?@import("../../imports.zig").EnvironmentId) bool {
+    const g = self.program_index.lookupInEnvironment(.global, environment, name) orelse return false;
+    return !g.poisoned;
+}
+
+pub fn foldConstAggLen(self: *Lowering, name: []const u8, frame: ?*const ConstFoldFrame, require_value: bool) ?i64 {
+    const shaped = selectShapedConst(self, name, frame) orelse return null;
+    const sel = shaped.selected;
+    const len: i64 = if (!sel.info.ty.isBuiltin() and self.module.types.get(sel.info.ty) == .array)
+        @intCast(self.module.types.get(sel.info.ty).array.length)
+    else if (sel.info.value.data == .array_literal)
+        @intCast(sel.info.value.data.array_literal.elements.len)
+    else
+        return null;
+    if (require_value and !constAlreadyMaterialized(self, shaped.name, sel.environment)) {
+        const mute = Lowering.Mute.enter(self);
+        defer mute.restore();
+        if (constSelectedValue(self, shaped.name, sel, sel.info.ty, frame) == null) return null;
+    }
+    return len;
 }
 
 /// `K[<const idx>]` over an ARRAY const: the element's compile-time integer
 /// value, folded in the AUTHOR's context. Out-of-range diagnoses loudly —
 /// never a wrap or a silent null-into-runtime.
 pub fn foldConstArrayElem(self: *Lowering, name: []const u8, idx: i64, span: ?ast.Span, frame: ?*const ConstFoldFrame) ?i128 {
-    const sel = selectShapedConst(self, name) orelse return null;
+    const shaped = selectShapedConst(self, name, frame) orelse return null;
+    const sel = shaped.selected;
     if (sel.info.value.data != .array_literal) return null;
     const elems = sel.info.value.data.array_literal.elements;
     if (idx < 0 or idx >= elems.len) {
@@ -4295,8 +4317,7 @@ pub fn foldConstArrayElem(self: *Lowering, name: []const u8, idx: i64, span: ?as
             d.addFmt(.err, span, "index {d} is out of bounds for constant '{s}' ({d} elements)", .{ idx, name, elems.len });
         return null;
     }
-    if (constFoldFrameContains(frame, name, sel.environment)) return null;
-    var f = ConstFoldFrame{ .name = name, .environment = sel.environment, .parent = frame };
+    var f = ConstFoldFrame{ .name = shaped.name, .environment = sel.environment, .parent = frame };
     const restore = self.pinConstValue(sel.info.value, sel.environment);
     defer restore.unpin();
     return program_index_mod.evalConstIntExpr(elems[@intCast(idx)], SourceConstCtx{ .lowering = self, .frame = &f });
@@ -4318,7 +4339,8 @@ pub fn foldComptimeStructField(self: *Lowering, name: []const u8, field: []const
 /// `<struct const>.field` as a compile-time integer — the field's value in
 /// the selected author's literal, folded in the author's context.
 pub fn foldConstStructField(self: *Lowering, name: []const u8, field: []const u8, span: ?ast.Span, frame: ?*const ConstFoldFrame) ?i128 {
-    const sel = selectShapedConst(self, name) orelse return null;
+    const shaped = selectShapedConst(self, name, frame) orelse return null;
+    const sel = shaped.selected;
     if (sel.info.value.data != .struct_literal) return null;
     const sl = &sel.info.value.data.struct_literal;
     // `selectShapedConst` restores the READER's source on every exit path, and
@@ -4335,8 +4357,7 @@ pub fn foldConstStructField(self: *Lowering, name: []const u8, field: []const u8
     };
     const field_ty = self.getStructFields(sel.info.ty)[index].ty;
     if (!program_index_mod.isCountableConstType(&self.module.types, field_ty)) return null;
-    if (constFoldFrameContains(frame, name, sel.environment)) return null;
-    const f = ConstFoldFrame{ .name = name, .environment = sel.environment, .parent = frame };
+    const f = ConstFoldFrame{ .name = shaped.name, .environment = sel.environment, .parent = frame };
     const restore = self.pinConstValue(sel.info.value, sel.environment);
     defer restore.unpin();
     const value = constStructLiteralInner(self, sl, sel.info.ty, sel.info.value.span, &f, index, sel.info.declared_type != null) orelse return null;

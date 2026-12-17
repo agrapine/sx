@@ -4806,3 +4806,68 @@ test "inferred array length spread cycles report the cycle" {
         try std.testing.expect(std.mem.indexOf(u8, msg, c.forbidden) == null);
     }
 }
+
+test "array brace module constants reading own length report a cycle" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const cycle_cases = [_]struct {
+        src: [:0]const u8,
+        expected: []const u8,
+    }{
+        .{
+            .src = "G : [2]i32 : .{ 1, G.len as i32 };\nmain :: () -> i32 { G[1] }",
+            .expected = "constant 'G' depends on itself",
+        },
+        .{
+            .src = "G :: [_]i32{ 1, G.len as i32 };\nmain :: () -> i32 { G[1] }",
+            .expected = "constant 'G' depends on itself",
+        },
+        .{
+            .src = "A : [2]i32 : .{ 1, B.len as i32 };\nB : [2]i32 : .{ 1, A.len as i32 };\nmain :: () -> i32 { A[1] }",
+            .expected = "constant 'A' depends on itself",
+        },
+        .{
+            .src = "H :: G.len;\nG : [2]i32 : .{ 1, H as i32 };\nmain :: () -> i32 { G[1] }",
+            .expected = "constant 'G' depends on itself",
+        },
+    };
+
+    for (cycle_cases) |c| {
+        var p = try parser.Parser.init(alloc, c.src);
+        const root = try p.parse();
+        var table = imports.DeclTable.init(alloc);
+        const file = try table.internEnvironment("len_cycle.sx", &.{});
+        for (root.data.root.decls) |decl| try std.testing.expect(try table.claim(file, decl));
+        var module = ir_mod.Module.init(alloc);
+        defer module.deinit();
+        var diagnostics = errors.DiagnosticList.init(alloc, c.src, "len_cycle.sx");
+        var lowering = Lowering.init(&module);
+        lowering.main_file = "len_cycle.sx";
+        lowering.program_index.decl_table = &table;
+        lowering.diagnostics = &diagnostics;
+        lowering.lowerRoot(root);
+        try std.testing.expectEqual(@as(usize, 1), diagnostics.errorCount());
+        try std.testing.expect(std.mem.indexOf(u8, diagnostics.items.items[0].message, c.expected) != null);
+    }
+
+    const ok_src: [:0]const u8 =
+        "A :: [_]i32{ 1, B.len as i32 };\n" ++
+        "B :: [_]i32{ 1, 2 };\n" ++
+        "main :: () -> i32 { A[1] }";
+    var p = try parser.Parser.init(alloc, ok_src);
+    const root = try p.parse();
+    var table = imports.DeclTable.init(alloc);
+    const file = try table.internEnvironment("len_ok.sx", &.{});
+    for (root.data.root.decls) |decl| try std.testing.expect(try table.claim(file, decl));
+    var module = ir_mod.Module.init(alloc);
+    defer module.deinit();
+    var diagnostics = errors.DiagnosticList.init(alloc, ok_src, "len_ok.sx");
+    var lowering = Lowering.init(&module);
+    lowering.main_file = "len_ok.sx";
+    lowering.program_index.decl_table = &table;
+    lowering.diagnostics = &diagnostics;
+    lowering.lowerRoot(root);
+    try std.testing.expect(!diagnostics.hasErrors());
+}
