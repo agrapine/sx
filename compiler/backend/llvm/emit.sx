@@ -1,5 +1,7 @@
 // Module-level SIR to LLVM 22 textual IR emission orchestrator.
 
+@import "compiler/backend/llvm/ffi_ctors.sx";
+
 llvm_emit :: scope {
     @import "modules/std.sx";
     @import "modules/std/slice.sx";
@@ -76,7 +78,7 @@ llvm_emit :: scope {
         match cv.tag {
             case .global_ref: {
                 gid := cv.idVal as i64;
-                if gid >= 0 and gid < usedGlobals.len and !usedGlobals.items[gid] {
+                if !usedGlobals.items[gid] {
                     usedGlobals.items[gid] = true;
                     pendingGlobals.append(gid);
                 }
@@ -109,6 +111,13 @@ llvm_emit :: scope {
         }
     }
 
+    private markUsedGlobal :: (usedGlobals: *List(bool), pendingGlobals: *List(i64), gid: i64) {
+        if !usedGlobals.items[gid] {
+            usedGlobals.items[gid] = true;
+            pendingGlobals.append(gid);
+        }
+    }
+
     collectUsed :: (m: *sir.Module) -> (List(bool), List(bool)) {
         usedGlobals : List(bool) = .{};
         usedFuncs : List(bool) = .{};
@@ -126,6 +135,31 @@ llvm_emit :: scope {
         while fi < m.funcs.len {
             usedFuncs.append(m.funcs.items[fi].emittedBody);
             fi += 1;
+        }
+
+        osi : i64 = 0;
+        while osi < m.objcSelectors.len {
+            markUsedGlobal(*usedGlobals, *pendingGlobals, m.objcSelectors.items[osi].slot as i64);
+            osi += 1;
+        }
+        oci : i64 = 0;
+        while oci < m.objcClasses.len {
+            markUsedGlobal(*usedGlobals, *pendingGlobals, m.objcClasses.items[oci].slot as i64);
+            oci += 1;
+        }
+        odci : i64 = 0;
+        while odci < m.objcDefinedClasses.len {
+            rec : *sir.ObjcDefinedClassRec = *m.objcDefinedClasses.items[odci];
+            markUsedGlobal(*usedGlobals, *pendingGlobals, rec.classSlot as i64);
+            markUsedGlobal(*usedGlobals, *pendingGlobals, rec.stateIvarSlot as i64);
+            usedFuncs.items[rec.allocImp as i64] = true;
+            usedFuncs.items[rec.deallocImp as i64] = true;
+            mi : i64 = 0;
+            while mi < rec.methods.len {
+                usedFuncs.items[rec.methods.items[mi].imp as i64] = true;
+                mi += 1;
+            }
+            odci += 1;
         }
 
         fi = 0;
@@ -368,7 +402,8 @@ llvm_emit :: scope {
                 isCVariadic = f.isCVariadic,
             };
             e.funcSyms.items[fi] = sym;
-            if f.isExtern {
+            // With sx-defined JNI classes bound, emitJniClassBinding defines `JNI_OnLoad`.
+            if f.isExtern and !(e.jniClassSlots.len > 0 and slice.equal(name, "JNI_OnLoad")) {
                 e.ensureDecl(sym, formatFuncDeclLine(e, f, *sig));
             }
             e.funcSigs.items[fi] = sig;
@@ -1269,6 +1304,8 @@ llvm_emit :: scope {
         };
         name := e.m.strings.items[f.name as i64];
         isMain := slice.equal(name, "main");
+        isJniOnLoad := slice.equal(name, "JNI_OnLoad");
+        if isJniOnLoad { e.hasDefinedJniOnLoad = true; }
 
         e.curFuncIdx = funcIdx;
         e.curFuncIsMain = isMain;
@@ -1517,6 +1554,22 @@ llvm_emit :: scope {
             if bi == 0 and e.entryAllocas.len() > 0 {
                 out.puts(e.entryAllocas.asString());
             }
+            if bi == 0 {
+                if isMain {
+                    if e.m.objcSelectors.len > 0 {
+                        out.puts("  call void @__sx_objc_selector_init()\n");
+                    }
+                    if e.m.objcDefinedClasses.len > 0 {
+                        out.puts("  call void @__sx_objc_defined_class_init()\n");
+                    }
+                    if e.m.objcClasses.len > 0 {
+                        out.puts("  call void @__sx_objc_class_init()\n");
+                    }
+                }
+                if isJniOnLoad and e.jniClassSlots.len > 0 {
+                    out.puts("  call void @__sx_jni_bind_classes(ptr %p0)\n");
+                }
+            }
             if blk.body.len() > 0 {
                 out.puts(blk.body.asString());
             }
@@ -1532,6 +1585,8 @@ llvm_emit :: scope {
         usedGlobals, usedFuncs := collectUsed(m);
         defer usedGlobals.deinit();
         defer usedFuncs.deinit();
+
+        llvm_ffi_ctors.prepareJniClassSlots(*e);
 
         declareFunctions(*e, *usedFuncs);
         if e.hasErr() {
@@ -1553,6 +1608,15 @@ llvm_emit :: scope {
                 }
             }
             fi += 1;
+        }
+
+        llvm_ffi_ctors.emitJniClassBinding(*e);
+        llvm_ffi_ctors.emitObjcSelectorInit(*e);
+        llvm_ffi_ctors.emitObjcDefinedClassInit(*e);
+        llvm_ffi_ctors.emitObjcClassInit(*e);
+        llvm_ffi_ctors.emitGlobalCtors(*e);
+        if e.hasErr() {
+            return .err(e.err ?? "FFI constructor emission failed");
         }
 
         out : llvm_irbuf.TextBuf = .{};

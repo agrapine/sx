@@ -301,7 +301,17 @@ for spec in \
     "ios-sim|arm64-apple-ios15.0-simulator|basic/0011-basic-stdout.sx" \
     "ios-sim|arm64-apple-ios15.0-simulator|cfnptr/1637-cfnptr-cabi-struct-abi.sx" \
     "ios|arm64-apple-ios15.0|basic/0011-basic-stdout.sx" \
+    "android|aarch64-unknown-linux-android21|ffi-jni/1401-ffi-jni-call-02-void.sx" \
     "android|aarch64-unknown-linux-android21|ffi-jni/1423-ffi-jni-main-01-emit.sx" \
+    "android|aarch64-unknown-linux-android21|ffi-jni/1425-ffi-jni-main-03-ctor.sx" \
+    "aarch64-apple-macos|aarch64-apple-macos|ffi-jni/1408-ffi-jni-call-09-static.sx" \
+    "aarch64-apple-macos|aarch64-apple-macos|ffi-jni/1427-ffi-jni-call-12-narrow-int-returns.sx" \
+    "aarch64-apple-macos|aarch64-apple-macos|ffi-objc/1328-ffi-objc-call-02-void-return.sx" \
+    "aarch64-apple-macos|aarch64-apple-macos|ffi-objc/1331-ffi-objc-call-05-struct-returns.sx" \
+    "aarch64-apple-macos|aarch64-apple-macos|ffi-objc/1332-ffi-objc-call-06-sret-return.sx" \
+    "aarch64-apple-macos|aarch64-apple-macos|ffi-objc/1333-ffi-objc-call-07-fp-hfa-return.sx" \
+    "x86_64-apple-macos|x86_64-apple-macos|ffi-objc/1332-ffi-objc-call-06-sret-return.sx" \
+    "x86_64-apple-macos|x86_64-apple-macos|ffi-objc/1351-ffi-objc-dsl-struct-byval.sx" \
     "wasm32-unknown-emscripten|wasm32-unknown-emscripten|ffi/wasm32-c-boundary-passes-multi-field-structs-indirectly.sx" \
     "wasm32-unknown-emscripten|wasm32-unknown-emscripten|ffi/wasm32-c-boundary-passes-multi-member-unions-indirectly.sx" \
     "wasm32-unknown-emscripten|wasm32-unknown-emscripten|ffi/1294-ffi-cvariadic-abi-wasm32.sx" \
@@ -328,7 +338,30 @@ for spec in \
 done
 echo "llvm_parity [cross-target sx-llvm matrix -O0/-O2]: ${matrix_ok}/${matrix_ok} IR codegen OK"
 
+# sx-llvm emits the JNI slots and the Obj-C selector constructor that the Zig backend emits.
+ffi_facts() {
+    grep -oE '@SX_JNI_[A-Za-z0-9_]+|getelementptr inbounds ptr, ptr %[^,]+, i32 [0-9]+|ptr @__sx_objc_selector_init|^define internal void @__sx_objc_selector_init\(\)|call void @__sx_objc_selector_init\(\)|call ptr @sel_registerName' "$1" |
+        sed -E 's/ptr %[^,]+,/ptr,/' | LC_ALL=C sort
+}
+ffi_ok=0
+for rel in ffi-jni/1408-ffi-jni-call-09-static.sx ffi-objc/1328-ffi-objc-call-02-void-return.sx; do
+    cid="ffi_$(printf '%s' "$rel" | tr '/.-' '___')"
+    "$SX_BIN" ir-bin --target aarch64-apple-macos "examples/$rel" -o "$work/${cid}.sir" >/dev/null
+    "$work/sx-llvm" --target aarch64-apple-macos "$work/${cid}.sir" -o "$work/${cid}.sx.ll"
+    "$SX_BIN" ir --opt 0 --target aarch64-apple-macos "examples/$rel" > "$work/${cid}.zig.ll"
+    want="$(ffi_facts "$work/${cid}.zig.ll")"
+    got="$(ffi_facts "$work/${cid}.sx.ll")"
+    if [ -z "$want" ] || [ "$got" != "$want" ]; then
+        echo "FAIL ffi/$rel: sx-llvm FFI emission differs from the Zig backend" >&2
+        diff <(printf '%s\n' "$want") <(printf '%s\n' "$got") >&2 || true
+        exit 1
+    fi
+    ffi_ok=$((ffi_ok + 1))
+done
+echo "llvm_parity [Obj-C/JNI emission vs Zig backend]: ${ffi_ok}/${ffi_ok} OK"
+
 # Negative rejection tests.
+reject_ok=0
 check_reject() {
     local label="$1" needle="$2"
     shift 2
@@ -341,6 +374,7 @@ check_reject() {
         echo "FAIL reject/$label: rc=$rc out=$out (expected non-zero containing '$needle')" >&2
         exit 1
     fi
+    reject_ok=$((reject_ok + 1))
 }
 
 : > "$work/neg_empty.sir"
@@ -366,7 +400,16 @@ check_reject "trailing-bytes" "trailing bytes after SIR module" "$work/neg_trail
 check_reject "bad-target" "unsupported target triple" --target sparc64-unknown-solaris "$sample_sir" -o "$work/neg.ll"
 check_reject "missing-output" "usage:" "$sample_sir"
 
-"$SX_BIN" ir-bin --target aarch64-unknown-linux-android21 examples/ffi-jni/1401-ffi-jni-call-02-void.sx -o "$work/neg_jni.sir" >/dev/null
-check_reject "unsupported-op" "unsupported opcode: jni_msg_send" --target aarch64-unknown-linux-android21 "$work/neg_jni.sir" -o "$work/neg.ll"
+"$SX_BIN" build tests/fixtures/sir_poison_module.sx -o "$work/sir_poison_module" >/dev/null
+"$work/sir_poison_module" "$work/neg_poison.sir"
+check_reject "unsupported-op" "unsupported opcode: poison" "$work/neg_poison.sir" -o "$work/neg.ll"
 
-echo "llvm_parity [negative rejection]: 9/9 checks OK"
+"$SX_BIN" build tests/fixtures/sir_jni_missing_target.sx -o "$work/sir_jni_missing_target" >/dev/null
+"$work/sir_jni_missing_target" "$work/neg_jni_target.sir"
+check_reject "jni-missing-target" "jni_msg_send requires a target" "$work/neg_jni_target.sir" -o "$work/neg.ll"
+
+"$SX_BIN" build tests/fixtures/sir_jni_class_static_no_cache.sx -o "$work/sir_jni_class_static_no_cache" >/dev/null
+"$work/sir_jni_class_static_no_cache" "$work/neg_jni_class_static.sir"
+check_reject "jni-class-static-no-cache" "jni_msg_send class_static requires a cache key" "$work/neg_jni_class_static.sir" -o "$work/neg.ll"
+
+echo "llvm_parity [negative rejection]: ${reject_ok}/${reject_ok} checks OK"
