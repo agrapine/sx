@@ -1,11 +1,11 @@
-// SIR v1 binary decoder for the self-hosted backends.
+// SIR v2 binary decoder for the self-hosted backends.
 // Wire enums and record layouts match `src/ir/serialize.zig`.
 
 sir :: scope {
     @import "modules/std.sx";
 
     MAGIC          : string : "SIR";
-    FORMAT_VERSION : u32 : 1;
+    FORMAT_VERSION : u32 : 2;
 
     TYPE_UNRESOLVED : u32 : 0;
     TYPE_I64        : u32 : 5;
@@ -96,6 +96,14 @@ sir :: scope {
         out_value = 0;
         out_place = 1;
         input = 2;
+    }
+
+    JniDispatchKind :: enum u8 {
+        instance = 0;
+        static_call = 1;
+        class_static = 2;
+        nonvirtual = 3;
+        constructor = 4;
     }
 
     TypeCategory :: enum u8 {
@@ -406,6 +414,17 @@ sir :: scope {
             case 5: return .min;
             case 6: return .max;
             case 7: return .xchg;
+            else: return null;
+        }
+    }
+
+    decodeJniDispatch :: (v: u8) -> ?JniDispatchKind {
+        match v {
+            case 0: return .instance;
+            case 1: return .static_call;
+            case 2: return .class_static;
+            case 3: return .nonvirtual;
+            case 4: return .constructor;
             else: return null;
         }
     }
@@ -915,6 +934,40 @@ sir :: scope {
         target: u32;
     }
 
+    JniCacheKey :: struct {
+        classPath: ?u32 = null;
+        nameStr: u32 = 0;
+        sigStr: u32 = 0;
+    }
+
+    ObjcSelectorRec :: struct {
+        sel: u32 = 0;
+        slot: u32 = 0;
+    }
+
+    ObjcClassRec :: struct {
+        name: u32 = 0;
+        slot: u32 = 0;
+    }
+
+    ObjcMethodRec :: struct {
+        sel: u32 = 0;
+        encoding: u32 = 0;
+        imp: u32 = 0;
+        isClass: bool = false;
+    }
+
+    ObjcDefinedClassRec :: struct {
+        name: u32 = 0;
+        superName: u32 = 0;
+        classSlot: u32 = 0;
+        stateIvarSlot: u32 = 0;
+        allocImp: u32 = 0;
+        deallocImp: u32 = 0;
+        methods: List(ObjcMethodRec) = .{};
+        conformances: List(u32) = .{};
+    }
+
     InstRec :: struct {
         op: OpCode = .const_int;
         ty: u32 = 0;
@@ -927,6 +980,10 @@ sir :: scope {
         d: u32 = 0;
         aux: u32 = 0;
         flag: bool = false;
+        jniDispatch: JniDispatchKind = .instance;
+        jniTarget: ?u32 = null;
+        jniClassPath: ?u32 = null;
+        jniCacheKey: ?JniCacheKey = null;
         optTy: ?u32 = null;
         optRef: ?u32 = null;
         builtin: ?Builtin = null;
@@ -969,11 +1026,16 @@ sir :: scope {
     Module :: struct {
         pointerSize: u8 = 8;
         hasImplicitCtx: bool = false;
+        usesObjc: bool = false;
         strings: List(string) = .{};
         types: List(TypeRec) = .{};
         errorTags: List(ErrorTagRec) = .{};
         globals: List(GlobalRec) = .{};
         funcs: List(FuncRec) = .{};
+        objcSelectors: List(ObjcSelectorRec) = .{};
+        objcClasses: List(ObjcClassRec) = .{};
+        objcDefinedClasses: List(ObjcDefinedClassRec) = .{};
+        jniDefinedClasses: List(u32) = .{};
     }
 
     DecodeResult :: enum {
@@ -1372,6 +1434,16 @@ sir :: scope {
             ins.b = r.u32At() ?? return null;
             ins.c = r.u32At() ?? return null;
             ins.refs = r.refsAt() ?? return null;
+            ins.jniDispatch = decodeJniDispatch(r.u8At() ?? return null) ?? return null;
+            if !r.optU32At(*ins.jniTarget) { return null; }
+            if !r.optU32At(*ins.jniClassPath) { return null; }
+            if (r.u8At() ?? return null) != 0 {
+                ck : JniCacheKey = .{};
+                if !r.optU32At(*ck.classPath) { return null; }
+                ck.nameStr = r.u32At() ?? return null;
+                ck.sigStr = r.u32At() ?? return null;
+                ins.jniCacheKey = ck;
+            }
         } else if op == .inline_asm {
             ins.a = r.u32At() ?? return null;
             ins.flag = (r.u8At() ?? return null) != 0;
@@ -1529,6 +1601,8 @@ sir :: scope {
             f.hasImplicitCtx = (fl & 4) != 0;
             f.isCVariadic = (fl & 8) != 0;
             f.isNaked = (fl & 16) != 0;
+            hasLlvmIntr := (fl & 32) != 0;
+            hasCpuFeats := (fl & 64) != 0;
             cb := r.u8At() ?? return .err("truncated SIR function call conv");
             f.callConv = decodeCallConv(cb) ?? return .err("invalid SIR function call conv");
             lb := r.u8At() ?? return .err("truncated SIR function linkage");
@@ -1541,6 +1615,19 @@ sir :: scope {
                 pty := r.u32At() ?? return .err("truncated SIR param records");
                 f.params.append(.{ name = pnm, ty = pty });
                 pi += 1;
+            }
+            if hasLlvmIntr {
+                f.llvmIntrinsic = r.u32At() ?? return .err("truncated SIR llvm intrinsic name");
+                f.llvmImmMask = r.u64At() ?? return .err("truncated SIR llvm intrinsic imm mask");
+            }
+            if hasCpuFeats {
+                cfc := (r.u32At() ?? return .err("truncated SIR function cpu features")) as i64;
+                if !r.has(cfc * 2) { return .err("truncated SIR function cpu feature records"); }
+                cfi : i64 = 0;
+                while cfi < cfc {
+                    f.cpuFeatures.append(r.u16At() ?? return .err("truncated SIR function cpu feature records"));
+                    cfi += 1;
+                }
             }
             if f.emittedBody {
                 bc := (r.u32At() ?? return .err("truncated SIR block count")) as i64;
@@ -1572,6 +1659,69 @@ sir :: scope {
             m.funcs.append(f);
             i += 1;
         }
+
+        m.usesObjc = (r.u8At() ?? return .err("truncated SIR FFI tables")) != 0;
+        nsel := (r.u32At() ?? return .err("truncated SIR FFI tables")) as i64;
+        if !r.has(nsel * 8) { return .err("truncated SIR objc selector table"); }
+        i = 0;
+        while i < nsel {
+            srec : ObjcSelectorRec = .{};
+            srec.sel = r.u32At() ?? return .err("truncated SIR objc selector table");
+            srec.slot = r.u32At() ?? return .err("truncated SIR objc selector table");
+            m.objcSelectors.append(srec);
+            i += 1;
+        }
+        ncls := (r.u32At() ?? return .err("truncated SIR FFI tables")) as i64;
+        if !r.has(ncls * 8) { return .err("truncated SIR objc class table"); }
+        i = 0;
+        while i < ncls {
+            crec : ObjcClassRec = .{};
+            crec.name = r.u32At() ?? return .err("truncated SIR objc class table");
+            crec.slot = r.u32At() ?? return .err("truncated SIR objc class table");
+            m.objcClasses.append(crec);
+            i += 1;
+        }
+        ndef := (r.u32At() ?? return .err("truncated SIR FFI tables")) as i64;
+        if !r.has(ndef * 32) { return .err("truncated SIR objc defined class table"); }
+        i = 0;
+        while i < ndef {
+            drec : ObjcDefinedClassRec = .{};
+            drec.name = r.u32At() ?? return .err("truncated SIR objc defined class");
+            drec.superName = r.u32At() ?? return .err("truncated SIR objc defined class");
+            drec.classSlot = r.u32At() ?? return .err("truncated SIR objc defined class");
+            drec.stateIvarSlot = r.u32At() ?? return .err("truncated SIR objc defined class");
+            drec.allocImp = r.u32At() ?? return .err("truncated SIR objc defined class");
+            drec.deallocImp = r.u32At() ?? return .err("truncated SIR objc defined class");
+            nmeth := (r.u32At() ?? return .err("truncated SIR objc defined class")) as i64;
+            if !r.has(nmeth * 13) { return .err("truncated SIR objc method records"); }
+            mthi : i64 = 0;
+            while mthi < nmeth {
+                meth : ObjcMethodRec = .{};
+                meth.sel = r.u32At() ?? return .err("truncated SIR objc method records");
+                meth.encoding = r.u32At() ?? return .err("truncated SIR objc method records");
+                meth.imp = r.u32At() ?? return .err("truncated SIR objc method records");
+                meth.isClass = (r.u8At() ?? return .err("truncated SIR objc method records")) != 0;
+                drec.methods.append(meth);
+                mthi += 1;
+            }
+            nconf := (r.u32At() ?? return .err("truncated SIR objc defined class")) as i64;
+            if !r.has(nconf * 4) { return .err("truncated SIR objc conformances"); }
+            cnfi : i64 = 0;
+            while cnfi < nconf {
+                drec.conformances.append(r.u32At() ?? return .err("truncated SIR objc conformances"));
+                cnfi += 1;
+            }
+            m.objcDefinedClasses.append(drec);
+            i += 1;
+        }
+        njni := (r.u32At() ?? return .err("truncated SIR FFI tables")) as i64;
+        if !r.has(njni * 4) { return .err("truncated SIR jni defined class table"); }
+        i = 0;
+        while i < njni {
+            m.jniDefinedClasses.append(r.u32At() ?? return .err("truncated SIR jni defined class table"));
+            i += 1;
+        }
+
         if r.pos != data.len {
             return .err("trailing bytes after SIR module");
         }

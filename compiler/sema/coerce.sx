@@ -15,6 +15,8 @@
 @import "compiler/sema/closure.sx";
 @import "compiler/sema/decl.sx";
 @import "compiler/sema/expr.sx";
+@import "compiler/sema/open_set.sx";
+@import "compiler/sema/cpu.sx";
 
 sema_coerce :: scope {
     SwizzleSet :: enum u8 {
@@ -812,7 +814,21 @@ sema_coerce :: scope {
         return cur;
     }
 
+    FormationSite :: struct {
+        srcTy: u32 = 0;
+        dstTy: u32 = 0;
+    }
+
+    CoerceSite :: enum {
+        ordinary;
+        formation: FormationSite;
+    }
+
     coerceVal :: (ctx: *sema_ctx.SemaCtx, val: sema_ctx.ExprVal, targetTy: u32, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
+        return coerceValAt(ctx, val, targetTy, modId, nid, .ordinary);
+    }
+
+    coerceValAt :: (ctx: *sema_ctx.SemaCtx, val: sema_ctx.ExprVal, targetTy: u32, modId: u32, nid: ast.NodeId, site: CoerceSite) -> ?sema_ctx.ExprVal {
         if val.diverged or val.ty == ir_types.TYPE_NORETURN {
             return val;
         }
@@ -848,7 +864,7 @@ sema_coerce :: scope {
 
                 ctx.builder.switchToBlock(presBlk);
                 unw := sema_ctx.ExprVal{ ref = ctx.builder.optionalUnwrap(srcChild, val.ref), ty = srcChild };
-                coercedInner := coerceVal(ctx, unw, childTy, modId, nid) ?? return null;
+                coercedInner := coerceValAt(ctx, unw, childTy, modId, nid, site) ?? return null;
                 wrapped := ctx.builder.optionalWrap(targetTy, coercedInner.ref);
                 pArgs : [1]u32 = .[ wrapped ];
                 ctx.builder.br(mergeBlk, pArgs[0..1]);
@@ -861,7 +877,7 @@ sema_coerce :: scope {
                 ctx.builder.switchToBlock(mergeBlk);
                 return sema_ctx.ExprVal{ ref = ctx.builder.blockParam(targetTy, mergeBlk, 0), ty = targetTy };
             }
-            inner := coerceVal(ctx, val, childTy, modId, nid) ?? return null;
+            inner := coerceValAt(ctx, val, childTy, modId, nid, site) ?? return null;
             wrapped := ctx.builder.optionalWrap(targetTy, inner.ref);
             return sema_ctx.ExprVal{ ref = wrapped, ty = targetTy };
         }
@@ -911,7 +927,7 @@ sema_coerce :: scope {
                     return sema_ctx.ExprVal{ ref = ctx.builder.structInit(targetTy, fs[0..2]), ty = targetTy };
                 }
             } else {
-                inner := coerceVal(ctx, val, valTy, modId, nid) ?? return null;
+                inner := coerceValAt(ctx, val, valTy, modId, nid, site) ?? return null;
                 zErr := ctx.builder.constNull(errTy);
                 valTr := tt.types.items[valTy as i64];
                 if valTr.kind == .struct_ty and valTr.isAnon {
@@ -939,6 +955,9 @@ sema_coerce :: scope {
             if fk == .struct_ty and tt.types.items[val.ty as i64].isInterface {
                 return emitInterfaceToAny(ctx, val);
             }
+            if sema_open_set.isOpenSet(ctx, val.ty) {
+                return sema_open_set.openSetAnyView(ctx, val);
+            }
             ptr : u32 = 0;
             if a := val.addrRef {
                 ptr = a;
@@ -952,6 +971,26 @@ sema_coerce :: scope {
             vp := ctx.builder.conv(.bitcast, ptr, pVal, pVoid);
             boxed := ctx.builder.emitInst(sir.InstRec{ op = .box_any, ty = ir_types.TYPE_ANY, a = vp, b = val.ty });
             return sema_ctx.ExprVal{ ref = boxed, ty = ir_types.TYPE_ANY };
+        }
+
+        if sema_open_set.isOpenSet(ctx, targetTy) {
+            if val.ty == ir_types.TYPE_ANY {
+                sema_open_set.refuseSetFromAny(ctx, targetTy, modId, nid);
+                return null;
+            }
+            if sema_open_set.declaresMembership(ctx, val.ty, targetTy) {
+                return sema_open_set.coerceMemberToSet(ctx, val.ref, val.ty, targetTy);
+            }
+            sema_open_set.refuseNonMember(ctx, val.ty, targetTy, modId, nid);
+            return null;
+        }
+        if sema_open_set.isOpenSet(ctx, val.ty) and !(tk == .struct_ty and tt.types.items[targetTy as i64].isInterface) {
+            if sema_open_set.declaresMembership(ctx, targetTy, val.ty) {
+                sema_open_set.refuseUntemperedDowncast(ctx, val.ty, targetTy, modId, nid);
+                return null;
+            }
+            sema_open_set.refuseNonMemberTarget(ctx, val.ty, targetTy, modId, nid);
+            return null;
         }
 
         if tk == .struct_ty and tt.types.items[targetTy as i64].isInterface {
@@ -1033,7 +1072,7 @@ sema_coerce :: scope {
             }
         }
 
-        if tk == .closure {
+        if tk == .closure and tt.initTargetOf(targetTy) == null {
             pVoid := tt.pointerTo(ir_types.TYPE_VOID);
             if fk == .pointer {
                 pt := tt.types.items[val.ty as i64].elemTy;
@@ -1080,6 +1119,7 @@ sema_coerce :: scope {
                     }
                     wfid := sema_closure.ensureFnClosureWrapper(ctx, fid, targetTy);
                     cl := ctx.builder.closureCreate(targetTy, wfid, null);
+                    sema_cpu.recordCalleeSite(ctx, wfid, modId, nid);
                     return sema_ctx.ExprVal{ ref = cl, ty = targetTy };
                 } else {
                     fTr := tt.types.items[val.ty as i64];
@@ -1315,7 +1355,7 @@ sema_coerce :: scope {
 
         if tt.isInt(val.ty) {
             if tagTy := enumBackingTy(tt, targetTy) {
-                c := coerceVal(ctx, val, tagTy, modId, nid) ?? return null;
+                c := coerceValAt(ctx, val, tagTy, modId, nid, site) ?? return null;
                 return sema_ctx.ExprVal{ ref = ctx.builder.conv(.bitcast, c.ref, tagTy, targetTy), ty = targetTy };
             }
         }
@@ -1323,7 +1363,7 @@ sema_coerce :: scope {
         if tt.isInt(targetTy) {
             if tagTy := enumBackingTy(tt, val.ty) {
                 tv := ctx.builder.enumTag(tagTy, val.ref);
-                return coerceVal(ctx, sema_ctx.ExprVal{ ref = tv, ty = tagTy }, targetTy, modId, nid);
+                return coerceValAt(ctx, sema_ctx.ExprVal{ ref = tv, ty = tagTy }, targetTy, modId, nid, site);
             }
         }
 
@@ -1357,11 +1397,23 @@ sema_coerce :: scope {
         }
 
         buf := List(u8).withCapacity(96);
-        ir_types.appendStr(*buf, "type mismatch: expected '");
-        ir_types.appendStr(*buf, tt.formatTypeName(targetTy));
-        ir_types.appendStr(*buf, "', got '");
-        ir_types.appendStr(*buf, tt.formatTypeName(val.ty));
-        buf.append('\'');
+        defer buf.deinit();
+        match site {
+            case .ordinary: {
+                ir_types.appendStr(*buf, "type mismatch: expected '");
+                ir_types.appendStr(*buf, tt.formatTypeName(targetTy));
+                ir_types.appendStr(*buf, "', got '");
+                ir_types.appendStr(*buf, tt.formatTypeName(val.ty));
+                buf.append('\'');
+            }
+            case .formation: |fs| {
+                buf.append('\'');
+                ir_types.appendStr(*buf, tt.formatTypeName(fs.srcTy));
+                ir_types.appendStr(*buf, "' cannot form an initializer for '");
+                ir_types.appendStr(*buf, tt.formatTypeName(fs.dstTy));
+                ir_types.appendStr(*buf, "': no conversion applies");
+            }
+        }
         ctx.setErrAt(modId, nid, buf.items);
         return null;
     }
@@ -1588,7 +1640,7 @@ sema_coerce :: scope {
         return null;
     }
 
-    private emitCastPanic :: (ctx: *sema_ctx.SemaCtx, dstTy: u32, actualTyRef: u32, modId: u32, nid: ast.NodeId) {
+    emitCastPanic :: (ctx: *sema_ctx.SemaCtx, dstTy: u32, actualTyRef: u32, modId: u32, nid: ast.NodeId) {
         if fid := ensureCastPanic(ctx) {
             if ctx.syms.sourceSiteDecl != null {
                 fi := ctx.funcs.items[fid as i64];
@@ -1670,7 +1722,8 @@ sema_coerce :: scope {
             return null;
         }
         recvIsIface := fk == .struct_ty and tt.types.items[ov.ty as i64].isInterface;
-        if fk != .any_ty and !recvIsIface {
+        recvIsOpenSet := sema_open_set.isOpenSet(ctx, ov.ty);
+        if fk != .any_ty and !recvIsIface and !recvIsOpenSet {
             ctx.setErrAt(modId, nid, concat("'as?' asks an erased value ('any', an interface value or an open set value), and '", concat(tt.formatTypeName(ov.ty), "' is not one — convert it with 'as'")));
             return null;
         }
@@ -1680,12 +1733,25 @@ sema_coerce :: scope {
         };
         tk := tt.kindOf(dstTy);
 
+        if recvIsOpenSet {
+            return sema_open_set.emitOpenSetCheckedCast(ctx, ov, dstTy, modId, nid, isAssert);
+        }
+
         if fk == .any_ty {
             if tk == .struct_ty and tt.types.items[dstTy as i64].isInterface {
                 ctx.setErrAt(modId, nid, concat("an 'any' value's type tag is always a concrete type — it never holds an erased '", concat(tt.formatTypeName(dstTy), "'")));
                 return null;
             }
+            if sema_open_set.isOpenSet(ctx, dstTy) {
+                sema_open_set.refuseSetFromAny(ctx, dstTy, modId, nid);
+                return null;
+            }
             return emitAnyCheckedQuery(ctx, ov.ref, dstTy, modId, nid, isAssert);
+        }
+
+        if sema_open_set.isOpenSet(ctx, dstTy) {
+            ctx.setErrAt(modId, nid, concat("an interface value never holds an open set value — '", concat(tt.formatTypeName(dstTy), "' is an open set, so ask for one of its members")));
+            return null;
         }
 
         if tk == .pointer {
@@ -1822,6 +1888,28 @@ sema_coerce :: scope {
                 return null;
             }
             ctx.setErrAt(modId, nid, concat("'as' cannot check which concrete type an interface value holds — ask it with 'as? ", concat(tt.formatTypeName(targetTy), "'")));
+            return null;
+        }
+        if sema_open_set.isOpenSet(ctx, targetTy) {
+            if val.ty == ir_types.TYPE_ANY {
+                sema_open_set.refuseSetFromAny(ctx, targetTy, modId, nid);
+                return null;
+            }
+            if sema_open_set.declaresMembership(ctx, val.ty, targetTy) {
+                return sema_open_set.coerceMemberToSet(ctx, val.ref, val.ty, targetTy);
+            }
+            sema_open_set.refuseNonMember(ctx, val.ty, targetTy, modId, nid);
+            return null;
+        }
+        if sema_open_set.isOpenSet(ctx, val.ty) {
+            if tk == .any_ty {
+                return sema_open_set.openSetAnyView(ctx, val);
+            }
+            if sema_open_set.declaresMembership(ctx, targetTy, val.ty) {
+                sema_open_set.refuseUntemperedDowncast(ctx, val.ty, targetTy, modId, nid);
+                return null;
+            }
+            sema_open_set.refuseNonMemberTarget(ctx, val.ty, targetTy, modId, nid);
             return null;
         }
         if tt.isInt(val.ty) and tt.isInt(targetTy) {

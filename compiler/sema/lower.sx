@@ -1,4 +1,4 @@
-// Semantic analyzer and SIR v1 lowering entry points.
+// Semantic analyzer and SIR v2 lowering entry points.
 
 @import "modules/std.sx";
 @import "modules/std/slice.sx";
@@ -18,6 +18,8 @@
 @import "compiler/sema/stmt.sx";
 @import "compiler/sema/control.sx";
 @import "compiler/sema/expr.sx";
+@import "compiler/sema/open_set.sx";
+@import "compiler/sema/cpu.sx";
 
 sema_lower :: scope {
     LoweredProgram :: struct {
@@ -1833,6 +1835,26 @@ sema_lower :: scope {
         return out;
     }
 
+    private remapInterfaceType :: (src: *sema_ctx.SemaCtx, dst: *sema_ctx.SemaCtx, tid: u32) -> ?u32 {
+        pi := src.interfaceInfoFor(tid) ?? return null;
+        gargs := List(sema_ctx.GenericArg).withCapacity(pi.genericArgs.len);
+        defer gargs.deinit();
+        i : i64 = 0;
+        while i < pi.genericArgs.len {
+            match pi.genericArgs.items[i] {
+                case .ty: |t| {
+                    rt := remapTypeId(src, dst, t) ?? return null;
+                    gargs.append(.ty(rt));
+                }
+                case .int_v: |v| {
+                    gargs.append(.int_v(v));
+                }
+            }
+            i += 1;
+        }
+        return sema_types.ensureInterfaceTypeGeneric(dst, pi.modId, pi.scopeId, pi.nodeId, gargs.items);
+    }
+
     remapTypeId :: (src: *sema_ctx.SemaCtx, dst: *sema_ctx.SemaCtx, tid: u32) -> ?u32 {
         if (tid as i64) >= src.irMod.types.types.len { return null; }
         tr := src.irMod.types.types.items[tid as i64];
@@ -1886,6 +1908,11 @@ sema_lower :: scope {
                 return dst.irMod.types.functionType(params.items, retTy, tr.callConv, tr.isCVariadic);
             }
             case .closure: {
+                if it := src.irMod.types.initTargetOf(tid) {
+                    remapped := remapTypeId(src, dst, it) ?? return null;
+                    site := src.irMod.types.initSiteOf(tid);
+                    return dst.irMod.types.initImplementorType(remapped, site);
+                }
                 retTy := remapTypeId(src, dst, tr.elemTy) ?? return null;
                 params := List(u32).withCapacity(tr.params.len);
                 defer params.deinit();
@@ -1899,8 +1926,7 @@ sema_lower :: scope {
             }
             case .struct_ty: {
                 if tr.isInterface {
-                    pi := src.interfaceInfoFor(tid) ?? return null;
-                    return sema_types.ensureInterfaceType(dst, pi.modId, pi.scopeId, pi.nodeId);
+                    return remapInterfaceType(src, dst, tid);
                 }
                 if tr.isAnon {
                     fields := List(sir.FieldRec).withCapacity(tr.fields.len);
@@ -1927,7 +1953,7 @@ sema_lower :: scope {
                     return sema_decl.ensureGenericFnValType(dst, si.modId, si.scopeId, si.nodeId, *remappedSub);
                 }
                 st := src.treeOf(si.modId);
-                gargs := List(sema_types.GenericArg){};
+                gargs := List(sema_ctx.GenericArg){};
                 defer gargs.deinit();
                 envSub := sema_ctx.TypeSubst{};
                 defer envSub.items.deinit();
@@ -1993,15 +2019,55 @@ sema_lower :: scope {
                 return sema_types.ensureStructTypeGeneric(dst, si.modId, si.scopeId, si.nodeId, gargs.items);
             }
             case .interface_ty: {
-                pi := src.interfaceInfoFor(tid) ?? return null;
-                return sema_types.ensureInterfaceType(dst, pi.modId, pi.scopeId, pi.nodeId);
+                return remapInterfaceType(src, dst, tid);
             }
             case .enum_ty: {
                 ei := src.enumInfoFor(tid) ?? return null;
+                if ei.isAnon {
+                    tagTy := remapTypeId(src, dst, tr.elemTy) ?? return null;
+                    layoutTy : ?u32 = null;
+                    if lt := src.irMod.types.meta.items[tid as i64].layoutTy {
+                        layoutTy = remapTypeId(src, dst, lt) ?? return null;
+                    }
+                    variants := List(sir.VariantRec).withCapacity(tr.variants.len);
+                    defer variants.deinit();
+                    vi : i64 = 0;
+                    while vi < tr.variants.len {
+                        vr := tr.variants.items[vi];
+                        pty := remapTypeId(src, dst, vr.payload) ?? return null;
+                        vname := src.irMod.types.getString(vr.name);
+                        variants.append(sir.VariantRec{
+                            name = dst.irMod.types.internString(vname),
+                            payload = pty,
+                            tagValue = vr.tagValue,
+                        });
+                        vi += 1;
+                    }
+                    ename := src.irMod.types.getString(tr.name);
+                    return sema_types.internAnonEnum(dst, ei.modId, ei.scopeId, ei.nodeId, ename, tagTy, tr.isFlags, layoutTy, ei.elseName, variants.items);
+                }
                 return sema_types.ensureEnumType(dst, ei.modId, ei.scopeId, ei.nodeId);
             }
             case .union_ty: {
                 ui := src.unionInfoFor(tid) ?? return null;
+                if ui.isAnon {
+                    fields := List(sir.FieldRec).withCapacity(tr.fields.len);
+                    defer fields.deinit();
+                    fi : i64 = 0;
+                    while fi < tr.fields.len {
+                        fr := tr.fields.items[fi];
+                        fty := remapTypeId(src, dst, fr.ty) ?? return null;
+                        fname := src.irMod.types.getString(fr.name);
+                        fields.append(sir.FieldRec{
+                            name = dst.irMod.types.internString(fname),
+                            ty = fty,
+                            offset = 0,
+                        });
+                        fi += 1;
+                    }
+                    uname := src.irMod.types.getString(tr.name);
+                    return sema_types.internAnonUnion(dst, ui.modId, ui.scopeId, ui.nodeId, uname, fields.items);
+                }
                 return sema_types.ensureUnionType(dst, ui.modId, ui.scopeId, ui.nodeId);
             }
             case .error_ty: {
@@ -2294,7 +2360,7 @@ sema_lower :: scope {
                         return expCtx.errMsg;
                     }
                     case .not_namespace: {
-                        expCtx.setErrAt(ps.modId, ps.nodeId, "spread target is not a namespace");
+                        expCtx.setErrAt(ps.modId, ps.nodeId, "spread target is not a scope or namespace");
                         return expCtx.errMsg;
                     }
                     else: {
@@ -2329,7 +2395,17 @@ sema_lower :: scope {
                 if hasPendingImpl or hasPendingCtxExt or isNameDeadlock {
                     expCtx.setErrAt(pe.modId, pe.nodeId, "expansion deadlock: pending module-scope expansion depends on unresolved declarations");
                 } else {
-                    expCtx.setErrAt(pe.modId, pe.nodeId, "unresolved compile-time condition in module-scope inline expansion");
+                    match peTree.nodes.items[pe.nodeId as i64].data {
+                        case .if_expr: |idx| {
+                            expCtx.setErrAt(pe.modId, peTree.ifExprs.items[idx as i64].condition, "cannot evaluate this module-scope `inline if` condition; it must fold to a compile-time constant");
+                        }
+                        case .match_expr: |idx| {
+                            expCtx.setErrAt(pe.modId, peTree.matchExprs.items[idx as i64].subject, "cannot evaluate this module-scope `inline match` subject; it must fold to an integer, bool, enum constant or `@host` fact");
+                        }
+                        else: {
+                            expCtx.setErrAt(pe.modId, pe.nodeId, "unresolved compile-time condition in module-scope inline expansion");
+                        }
+                    }
                 }
                 return expCtx.errMsg;
             }
@@ -2368,10 +2444,9 @@ sema_lower :: scope {
 
         sci : i64 = 0;
         while sci < syms.scopes.len {
-            sc : *symbols.ScopeRec = *syms.scopes.items[sci];
             ei : i64 = 0;
-            while ei < sc.entries.len {
-                ent := sc.entries.items[ei];
+            while ei < syms.scopes.items[sci].entries.len {
+                ent := syms.scopes.items[sci].entries.items[ei];
                 if ent.kind == .const_d {
                     if sema_types.followDeclAlias(ctx, ent) == null {
                         return .err(ctx.errMsg ?? concat("alias cycle involving '", concat(ent.name, "'")));
@@ -2401,6 +2476,9 @@ sema_lower :: scope {
         igParams.deinit();
         ctx.initGlobalsFid = igFid;
 
+        sema_open_set.registerAllOpenSets(ctx);
+        if msg := ctx.errMsg { return .err(msg); }
+
         sci = 0;
         while sci < syms.scopes.len {
             sc : *symbols.ScopeRec = *syms.scopes.items[sci];
@@ -2411,6 +2489,9 @@ sema_lower :: scope {
             sci += 1;
         }
 
+        sema_open_set.admitAllPlainOpenVariants(ctx);
+        if msg := ctx.errMsg { return .err(msg); }
+
         sema_iface.validateImplBlocks(ctx);
         if msg := ctx.errMsg { return .err(msg); }
 
@@ -2419,11 +2500,10 @@ sema_lower :: scope {
 
         sci = 0;
         while sci < syms.scopes.len {
-            sc : *symbols.ScopeRec = *syms.scopes.items[sci];
-            if !g.isStdlibModule(sc.modId) {
+            if !g.isStdlibModule(syms.scopes.items[sci].modId) {
                 ei : i64 = 0;
-                while ei < sc.entries.len {
-                    ent := sc.entries.items[ei];
+                while ei < syms.scopes.items[sci].entries.len {
+                    ent := syms.scopes.items[sci].entries.items[ei];
                     if ent.kind == .fn_d {
                         et := ctx.treeOf(ent.modId);
                         match et.nodes.items[ent.nodeId as i64].data {
@@ -2557,15 +2637,20 @@ sema_lower :: scope {
                 }
                 gi += 1;
             }
-            if ctx.hasErr() or ctx.pendingBodiesHead >= ctx.pendingBodies.len {
-                break;
+            if ctx.hasErr() { break; }
+            if ctx.pendingBodiesHead < ctx.pendingBodies.len {
+                savedIgFn := ctx.fnState;
+                savedIgCur := ctx.builder.saveCursor();
+                ctx.fnState.active = false;
+                sema_decl.drainPendingBodies(ctx);
+                ctx.fnState = savedIgFn;
+                ctx.builder.restoreCursor(savedIgCur);
+                continue;
             }
-            savedIgFn := ctx.fnState;
-            savedIgCur := ctx.builder.saveCursor();
-            ctx.fnState.active = false;
-            sema_decl.drainPendingBodies(ctx);
-            ctx.fnState = savedIgFn;
-            ctx.builder.restoreCursor(savedIgCur);
+            if sema_open_set.convergeOpenSets(ctx) {
+                continue;
+            }
+            break;
         }
         if !ctx.hasErr() and !ctx.builder.isDead() {
             ctx.builder.retVoid();
@@ -2573,11 +2658,19 @@ sema_lower :: scope {
         ctx.fnState.active = false;
 
         if !ctx.hasErr() {
+            sema_open_set.freezeOpenSets(ctx);
+        }
+
+        if !ctx.hasErr() {
             sema_iface.verifyDeferredVtableReturns(ctx);
         }
 
         if !ctx.hasErr() {
             sema_control.verifyInferredErrorSets(ctx);
+        }
+
+        if !ctx.hasErr() {
+            sema_cpu.reportUnprovenCpu(ctx);
         }
 
         if msg := ctx.errMsg {
@@ -2608,7 +2701,7 @@ sema_lower :: scope {
         return null;
     }
 
-    private collectLinkLibraries :: (low: *LoweredProgram) -> List(string) {
+    collectLinkLibraries :: (low: *LoweredProgram) -> List(string) {
         out := List(string){};
         seen := ir_types.StrMap{};
         defer seen.deinit();
@@ -2638,7 +2731,7 @@ sema_lower :: scope {
         return out;
     }
 
-    private collectTargetFrameworks :: (low: *LoweredProgram) -> List(string) {
+    collectTargetFrameworks :: (low: *LoweredProgram) -> List(string) {
         out := List(string){};
         seen := ir_types.StrMap{};
         defer seen.deinit();
