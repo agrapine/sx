@@ -758,6 +758,105 @@ bval := 3;
 main :: () { print("{}\n", @sizeOf(S)); }
 EOF
 
+cat > "$NEG/capture_range_idx.sx" << 'EOF'
+main :: () -> i32 {
+    xs : [3]i64 = .[10, 20, 30];
+    for v, i in xs, 0.. { i = 99; }
+    0
+}
+EOF
+
+cat > "$NEG/capture_ptr_field_autoderef.sx" << 'EOF'
+Cell :: struct { n: i64 = 0; }
+Holder :: struct { p: *Cell; }
+main :: () -> i32 {
+    cell : Cell = .{ n = 1 };
+    holders : [1]Holder = .[.{ p = *cell }];
+    for h in holders { h.p.n = 7; }
+    0
+}
+EOF
+
+cat > "$NEG/capture_addr_member.sx" << 'EOF'
+Item :: struct { n: i64 = 0; }
+takes :: (p: *i64) {}
+main :: () -> i32 {
+    items : [1]Item = .[.{ n = 1 }];
+    for e in items { takes(*e.n); }
+    0
+}
+EOF
+
+cat > "$NEG/capture_autoref_member.sx" << 'EOF'
+Item :: struct { n: i64 = 0; }
+takes :: (p: *i64) {}
+main :: () -> i32 {
+    items : [1]Item = .[.{ n = 1 }];
+    for e in items { takes(e.n); }
+    0
+}
+EOF
+
+cat > "$NEG/capture_pack_member.sx" << 'EOF'
+Item :: struct { v: i64 = 0; }
+f :: (..$xs/Item) { inline for x in xs { x.v = 3; } }
+main :: () -> i32 { f(.{ v = 1 }); 0 }
+EOF
+
+cat > "$NEG/capture_pack_compound.sx" << 'EOF'
+Item :: struct { v: i64 = 0; }
+f :: (..$xs/Item) { inline for x in xs { x.v += 1; } }
+main :: () -> i32 { f(.{ v = 1 }); 0 }
+EOF
+
+cat > "$NEG/capture_pack_addr.sx" << 'EOF'
+Item :: struct { v: i64 = 0; }
+f :: (..$xs/Item) { inline for x in xs { p := *x.v; _ = p; } }
+main :: () -> i32 { f(.{ v = 1 }); 0 }
+EOF
+
+cat > "$NEG/capture_pack_autoref.sx" << 'EOF'
+Item :: struct { v: i64 = 0; }
+takes :: (p: *i64) {}
+f :: (..$xs/Item) { inline for x in xs { takes(x.v); } }
+main :: () -> i32 { f(.{ v = 1 }); 0 }
+EOF
+
+cat > "$NEG/capture_match_payload.sx" << 'EOF'
+Shape :: enum { box: i64; none; }
+main :: () -> i32 {
+    s : Shape = .box(3);
+    match s { case .box: |b| { b = 4; } case .none: {} }
+    0
+}
+EOF
+
+cat > "$NEG/capture_catch_err.sx" << 'EOF'
+E :: error { Bad; Empty }
+must :: (n: i32) -> !E { if n == 0 { raise .Empty; } return; }
+main :: () -> i32 {
+    must(0) catch |e| { e = .Bad; };
+    0
+}
+EOF
+
+cat > "$NEG/capture_reflected_member.sx" << 'EOF'
+@import "modules/std.sx";
+S :: struct { a: i64; }
+main :: () -> i32 {
+    inline for f in @typeInfo(S).struct.fields { f.name = "x"; }
+    0
+}
+EOF
+
+cat > "$NEG/capture_by_ref_direct.sx" << 'EOF'
+main :: () -> i32 {
+    xs : [2]i64 = .[1, 2];
+    for *x in xs { x = 9; }
+    0
+}
+EOF
+
 check_reject "reserved_name"       "examples/types/0125-types-type-named-var-rejected.sx"            "reserved type name"
 check_reject "unknown_gen_field"   "examples/types/0171-types-undeclared-type-in-generic-struct-field.sx" "unknown field type"
 check_reject "enum_variant_assign" "examples/types/0185-types-payload-enum-member-assign-rejected.sx" "cannot assign directly to enum variant payload"
@@ -835,6 +934,21 @@ check_reject "defaultless_cursor_bound" "$NEG/defaultless_cursor_bound.sx" "'@Va
 check_reject "defaultless_omitted_field" "$NEG/defaultless_omitted_field.sx" ":4:9: error: field 'c' of 'H' is typed 'Color', which has no default value: an enum's default is the value its 'impl Default' sets"
 check_reject "defaultless_omitted_const_field" "$NEG/defaultless_omitted_const_field.sx" ":5:9: error: field 'c' of 'H' is typed 'Color', which has no default value: an enum's default is the value its 'impl Default' sets"
 check_reject "defaultless_omitted_jux_nested" "$NEG/defaultless_omitted_jux_nested.sx" ":5:13: error: field 'inner.c' of 'Outer' is typed 'Color', which has no default value: an enum's default is the value its 'impl Default' sets"
+check_reject "capture_assign_1227" "examples/diagnostics/1227-diagnostics-capture-assignment.sx" 'cannot assign to immutable capture '\''x'\'' — it is a by-value copy of the element; capture by reference with '\''*x'\'' and write '\''x.* = ...'\'' to modify the container, or copy it into a `:=` local to mutate'
+check_reject "capture_member_2236" "examples/diagnostics/2236-diagnostics-capture-member-assignment.sx" 'cannot assign through immutable capture '\''e'\'' — it is a by-value copy of the element; capture by reference with '\''*e'\'' to write into the container, or copy it into a `:=` local to mutate'
+check_reject "capture_ptr_recv" "examples/diagnostics/pointer-receiver-through-a-capture-member-is-refused.sx" 'cannot take the address through immutable capture '\''e'\'' — it is a by-value copy of the element; capture by reference with '\''*e'\'' to write into the container, or copy it into a `:=` local to mutate'
+check_reject "capture_range_idx" "$NEG/capture_range_idx.sx" 'cannot assign to immutable capture '\''i'\'' — a range/index position has no storage to write back into; copy it into a `:=` local to mutate'
+check_reject "capture_ptr_field_autoderef" "$NEG/capture_ptr_field_autoderef.sx" 'cannot assign through immutable capture '\''h'\'' — it is a by-value copy of the element; capture by reference with '\''*h'\'' to write into the container, or copy it into a `:=` local to mutate'
+check_reject "capture_addr_member" "$NEG/capture_addr_member.sx" 'cannot take the address through immutable capture '\''e'\'' — it is a by-value copy of the element; capture by reference with '\''*e'\'' to write into the container, or copy it into a `:=` local to mutate'
+check_reject "capture_autoref_member" "$NEG/capture_autoref_member.sx" 'cannot take the address through immutable capture '\''e'\'' — it is a by-value copy of the element; capture by reference with '\''*e'\'' to write into the container, or copy it into a `:=` local to mutate'
+check_reject "capture_pack_member" "$NEG/capture_pack_member.sx" 'cannot assign through immutable capture '\''x'\'' — a pack-element alias is read-only; copy it into a `:=` local to mutate'
+check_reject "capture_pack_compound" "$NEG/capture_pack_compound.sx" 'cannot assign through immutable capture '\''x'\'' — a pack-element alias is read-only; copy it into a `:=` local to mutate'
+check_reject "capture_pack_addr" "$NEG/capture_pack_addr.sx" 'cannot take the address through immutable capture '\''x'\'' — a pack-element alias is read-only; copy it into a `:=` local to mutate'
+check_reject "capture_pack_autoref" "$NEG/capture_pack_autoref.sx" 'cannot take the address through immutable capture '\''x'\'' — a pack-element alias is read-only; copy it into a `:=` local to mutate'
+check_reject "capture_match_payload" "$NEG/capture_match_payload.sx" 'cannot assign to immutable capture '\''b'\'' — a match payload binding is a read-only copy of the variant'\''s payload; copy it into a `:=` local to mutate'
+check_reject "capture_catch_err" "$NEG/capture_catch_err.sx" 'cannot assign to immutable capture '\''e'\'' — a catch error binding is read-only; copy it into a `:=` local to mutate'
+check_reject "capture_reflected_member" "$NEG/capture_reflected_member.sx" 'cannot assign through immutable capture '\''f'\'' — a reflected member is read-only; copy it into a `:=` local to mutate'
+check_reject "capture_by_ref_direct" "$NEG/capture_by_ref_direct.sx" "cannot assign to by-ref capture 'x' directly — write through it with 'x.* = ...'"
 
 root_cwd_rel="$(printf '%s' "$NEG/root_cwd_err.sx" | sed 's://*:/:g; s:^/::'):3:12:"
 set +e
@@ -1264,6 +1378,59 @@ main :: () -> i32 {
 }
 EOF
 
+cat > "$EXTRA_DIR/local_context_shadow.sx" << 'EOF'
+@import "modules/std.sx";
+LocalCtx :: struct { val: i64 = 7; }
+shadowScalar :: (n: i64) -> i64 {
+    context := n;
+    context += 1;
+    if n > 0 then context + 10 else 0
+}
+shadowStruct :: () -> i64 {
+    context := LocalCtx{ val = 99 };
+    context.val += 1;
+    if true then context.val else 0
+}
+main :: () -> i32 {
+    print("{} {}\n", shadowScalar(41), shadowStruct());
+    0
+}
+EOF
+
+cat > "$EXTRA_DIR/generic_branch_f32.sx" << 'EOF'
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+arcFactor :: (den: f32, num: f32) -> f32 {
+    co := if den == 0.0 then 0.0 else math.sqrt(math.max(num / den, 0.0));
+    co
+}
+skewTan :: (deg: f32) -> f32 {
+    math.tan(deg * math.PI / 180.0)
+}
+main :: () -> i32 {
+    a := arcFactor(2.0, 18.0);
+    b := arcFactor(0.0, 18.0);
+    c := skewTan(0.0);
+    print("{} {} {} {}\n", @typeName(@typeOf(a)), a as i32, b as i32, c as i32);
+    0
+}
+EOF
+
+cat > "$EXTRA_DIR/generic_branch_native.sx" << 'EOF'
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+clampPos :: (den: f32, num: f32) -> f32 {
+    co := if den == 0.0 then 0.0 else math.max(num / den, 0.0);
+    co
+}
+main :: () -> i32 {
+    a := clampPos(2.0, 18.0);
+    b := clampPos(0.0, 18.0);
+    print("{} {} {}\n", @typeName(@typeOf(a)), a as i32, b as i32);
+    0
+}
+EOF
+
 cat > "$EXTRA_DIR/onbuild_inline_if/main.sx" << 'EOF'
 @import "modules/std.sx";
 @import "modules/build.sx";
@@ -1333,6 +1500,7 @@ check_llvm_parity "is_runtime_default" "$EXTRA_DIR/is_runtime_default.sx"
 check_llvm_parity "is_deep_default" "$EXTRA_DIR/is_deep_default.sx"
 check_llvm_parity "2223-protocols-is-handle-family" "examples/protocols/2223-protocols-is-handle-family.sx"
 check_llvm_parity "2231-types-runtime-constraint-is" "examples/types/2231-types-runtime-constraint-is.sx"
+check_llvm_parity "generic_branch_f32" "$EXTRA_DIR/generic_branch_f32.sx"
 
 REMAP_DIR="$EXTRA_DIR/build_opt_remap"
 mkdir -p "$REMAP_DIR/std/modules"
@@ -1810,7 +1978,7 @@ python3 - "$SX_BIN" "$WORK/sx-boot" "$ARCH" "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle"
     "$EXTRA_DIR/field_default_import_order/field_default_import_order.sx" \
     "$EXTRA_DIR/deferred_inline_match/deferred_inline_match.sx" \
     "$EXTRA_DIR/iface_fn_call/iface_fn_call_domain.sx" "$EXTRA_DIR/ptr_alias/ptr_alias_dedup.sx" \
-    "$EXTRA_DIR/xx_targets.sx" <<'PY'
+    "$EXTRA_DIR/xx_targets.sx" "$EXTRA_DIR/local_context_shadow.sx" "$EXTRA_DIR/generic_branch_native.sx" <<'PY'
 import base64, io, json, os, platform, subprocess, sys, tarfile
 
 sx_bin, sx_boot, arch, elf_dir, oracle_dir, vm, reject_count = sys.argv[1:8]
@@ -1825,6 +1993,7 @@ cases = extra_cases + [
     "examples/basic/2139-basic-match-header.sx",
     "examples/basic/2065-basic-whitespace-is-syntax.sx",
     "examples/basic/2076-basic-pure-failable-body-forms.sx",
+    "examples/basic/2237-basic-capture-member-writes.sx",
     "examples/basic/an-inferred-return-reads-a-return-inside-an-expression.sx",
     "examples/types/type-defaults-to-void.sx",
     "examples/types/generic-struct-sets-its-default-through-impl-default.sx",
