@@ -1437,6 +1437,7 @@ cases = extra_cases + [
     "examples/comptime/2080-comptime-inline-body-exit-shapes.sx",
     "examples/comptime/2260-comptime-host-value-read.sx",
     "examples/comptime/inline-for-over-types-declares-a-body-local-function-for-each-type.sx",
+    "examples/comptime/run-instantiates-parameterized-interface-as-type-value.sx",
     "examples/comptime/run-returns-vector-with-its-lanes.sx",
     "examples/comptime/variant-builds-the-enum-value-a-reflected-index-names.sx",
     "examples/closures/0302-closures-closures.sx",
