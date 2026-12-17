@@ -20,6 +20,7 @@
 @import "compiler/sema/expr.sx";
 @import "compiler/sema/open_set.sx";
 @import "compiler/sema/cpu.sx";
+@import "compiler/sema/ffi.sx";
 
 sema_lower :: scope {
     LoweredProgram :: struct {
@@ -399,6 +400,7 @@ sema_lower :: scope {
                 case .error_set_decl: |idx| if slice.equal(tree.errorSetDecls.items[idx as i64].name, nm) { return true; }
                 case .interface_decl: |idx| if slice.equal(tree.interfaceDecls.items[idx as i64].name, nm) { return true; }
                 case .open_set_decl: |idx| if slice.equal(tree.openSetDecls.items[idx as i64].name, nm) { return true; }
+                case .runtime_class_decl: |idx| if slice.equal(tree.runtimeDecls.items[idx].name, nm) { return true; }
                 case .scope_decl: |idx| if slice.equal(tree.scopeDecls.items[idx as i64].name, nm) { return true; }
                 case .library_decl: |idx| if slice.equal(tree.libraryDecls.items[idx as i64].name, nm) { return true; }
                 case .ufcs_alias: |idx| if slice.equal(tree.ufcsAliases.items[idx as i64].name, nm) { return true; }
@@ -480,6 +482,7 @@ sema_lower :: scope {
                             case .struct_decl: |si| { bSub = shadowName(bSub, tree.structDecls.items[si as i64].name); }
                             case .enum_decl: |ei| { bSub = shadowName(bSub, tree.enumDecls.items[ei as i64].name); }
                             case .union_decl: |ui| { bSub = shadowName(bSub, tree.unionDecls.items[ui as i64].name); }
+                            case .runtime_class_decl: |ri| { bSub = shadowName(bSub, tree.runtimeDecls.items[ri].name); }
                             case .destructure_decl: |di| {
                                 dd := tree.destructureDecls.items[di as i64];
                                 k : u32 = 0;
@@ -1159,6 +1162,7 @@ sema_lower :: scope {
             case .union_decl: |idx| { names.put(tree.unionDecls.items[idx as i64].name, 1); }
             case .error_set_decl: |idx| { names.put(tree.errorSetDecls.items[idx as i64].name, 1); }
             case .interface_decl: |idx| { names.put(tree.interfaceDecls.items[idx as i64].name, 1); }
+            case .runtime_class_decl: |idx| { names.put(tree.runtimeDecls.items[idx].name, 1); }
             case .scope_decl: |idx| {
                 sd := tree.scopeDecls.items[idx as i64];
                 names.put(sd.name, 1);
@@ -1945,6 +1949,10 @@ sema_lower :: scope {
                     }
                     return dst.irMod.types.internAnonStruct(fields.items);
                 }
+                if rcIdx := sema_ffi.runtimeClassOfType(src, tid) {
+                    rc := src.ffi.classes.items[rcIdx];
+                    return sema_ffi.ensureRuntimeClassType(dst, rc.modId, rc.scopeId, rc.nodeId);
+                }
                 si := src.structInfoFor(tid) ?? return null;
                 if si.isLambdaEnv { return null; }
                 if si.isGenericFnVal {
@@ -2522,6 +2530,9 @@ sema_lower :: scope {
         sema_open_set.registerAllOpenSets(ctx);
         if msg := ctx.errMsg { return .err(msg); }
 
+        sema_ffi.registerAllRuntimeClasses(ctx);
+        if msg := ctx.errMsg { return .err(msg); }
+
         sci = 0;
         while sci < syms.scopes.len {
             sc : *symbols.ScopeRec = *syms.scopes.items[sci];
@@ -2593,7 +2604,8 @@ sema_lower :: scope {
                         match et.nodes.items[ent.nodeId as i64].data {
                             case .fn_decl: |fdIdx| {
                                 fd := et.fnDecls.items[fdIdx as i64];
-                                if fd.linkage == .export_link and fd.type_params.len == 0 {
+                                isJniEntry := slice.equal(fd.name, "JNI_OnLoad") or slice.startsWith(fd.name, "Java_");
+                                if (fd.linkage == .export_link or isJniEntry) and fd.type_params.len == 0 {
                                     hasCt := false;
                                     pi : u32 = 0;
                                     while pi < fd.params.len {
@@ -2639,20 +2651,45 @@ sema_lower :: scope {
                     sci += 1;
                 }
             }
-            mainDecl := mainDeclOpt ?? {
-                return .err(concat(g.modules.items[0].path, ": error: missing 'main' function"));
-            };
-            resolvedMain := sema_types.followDeclAlias(ctx, mainDecl) ?? {
-                return .err("cyclic alias for 'main'");
-            };
-            if resolvedMain.kind != .fn_d {
-                return .err("'main' must be a function");
-            }
+            if mainDecl := mainDeclOpt {
+                resolvedMain := sema_types.followDeclAlias(ctx, mainDecl) ?? {
+                    return .err("cyclic alias for 'main'");
+                };
+                if resolvedMain.kind != .fn_d {
+                    return .err("'main' must be a function");
+                }
 
-            _ = sema_decl.ensureFunction(ctx, resolvedMain.modId, resolvedMain.scopeId, resolvedMain.nodeId, *emptySub, null);
-            if msg := ctx.errMsg {
-                return .err(msg);
+                _ = sema_decl.ensureFunction(ctx, resolvedMain.modId, resolvedMain.scopeId, resolvedMain.nodeId, *emptySub, null);
+                if msg := ctx.errMsg {
+                    return .err(msg);
+                }
+            } else {
+                hasAndroidMain := false;
+                if g.target.os == .android {
+                    rci : i64 = 0;
+                    while rci < ctx.ffi.classes.len {
+                        rc := ctx.ffi.classes.items[rci];
+                        if rc.isMain and !rc.isExtern and rc.runtime == .jni_class {
+                            hasAndroidMain = true;
+                            break;
+                        }
+                        rci += 1;
+                    }
+                }
+                if !hasAndroidMain {
+                    return .err(concat(g.modules.items[0].path, ": error: missing 'main' function"));
+                }
             }
+        }
+
+        sema_ffi.synthesizeJniClassStubs(ctx);
+        if msg := ctx.errMsg {
+            return .err(msg);
+        }
+
+        sema_ffi.checkRequiredAndroidMain(ctx);
+        if msg := ctx.errMsg {
+            return .err(msg);
         }
 
         sema_decl.drainPendingBodies(ctx);
@@ -2874,11 +2911,20 @@ sema_lower :: scope {
         libs := collectLinkLibraries(low);
         flags := low.ctx.getBuildOptStrings("linkFlags");
         fws := collectTargetFrameworks(low);
+        jniPaths := List(string){};
+        jniSources := List(string){};
+        jniSupers := List(string){};
+        jniMains := List(string){};
+        sema_ffi.collectJniClassEmissions(low.ctx, outputPath, *jniPaths, *jniSources, *jniSupers, *jniMains);
         defer {
             cObjs.deinit();
             libs.deinit();
             flags.deinit();
             fws.deinit();
+            jniPaths.deinit();
+            jniSources.deinit();
+            jniSupers.deinit();
+            jniMains.deinit();
         }
 
         low.ctx.postLinkState = sema_ctx.PostLinkBuildState{
@@ -2890,6 +2936,10 @@ sema_lower :: scope {
             linkLibraries = libs,
             buildFlags = flags,
             targetFrameworks = fws,
+            jniClassRuntimePaths = jniPaths,
+            jniClassJavaSources = jniSources,
+            jniClassSuperclasses = jniSupers,
+            jniMainRuntimePaths = jniMains,
             hooks = hooks,
         };
         defer {
