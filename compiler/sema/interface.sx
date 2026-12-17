@@ -9,6 +9,7 @@
 @import "compiler/sema/ctx.sx";
 @import "compiler/sema/types.sx";
 @import "compiler/sema/decl.sx";
+@import "compiler/sema/coerce.sx";
 @import "compiler/sema/open_set.sx";
 @import "compiler/sema/cpu.sx";
 @import "compiler/sema/init_plan.sx";
@@ -1024,10 +1025,12 @@ sema_iface :: scope {
         }
         pd := pTree.interfaceDecls.items[pdIdx as i64];
         piOpt : ?*sema_ctx.InterfaceTypeInfo = null;
-        if ifaceTy := ifaceTyOpt {
-            if pi := ctx.interfaceInfoFor(ifaceTy) {
-                if pi.methodsReady and pi.methods.len == (pd.methods.len as i64) {
-                    piOpt = pi;
+        if pd.kind == .erased_kind {
+            if ifaceTy := ifaceTyOpt {
+                if pi := ctx.interfaceInfoFor(ifaceTy) {
+                    if pi.methodsReady and pi.methods.len == (pd.methods.len as i64) {
+                        piOpt = pi;
+                    }
                 }
             }
         }
@@ -1424,9 +1427,18 @@ sema_iface :: scope {
         return ensureVtableGlobalImpl(ctx, ifaceTy, concreteTy, sema_ctx.SourceSite{ modId = modId, nid = nid });
     }
 
+    isDefaultConstraintDecl :: (ctx: *sema_ctx.SemaCtx, ifaceDecl: symbols.DeclEntry) -> bool {
+        return slice.equal(ifaceDecl.name, "Default") and ctx.isStdModulePath(ifaceDecl.modId, "modules/std/core.sx");
+    }
+
+    isDefaultConstraintType :: (ctx: *sema_ctx.SemaCtx, tid: u32) -> bool {
+        pi := ctx.interfaceInfoFor(tid) ?? return false;
+        return slice.equal(pi.name, "Default") and ctx.isStdModulePath(pi.modId, "modules/std/core.sx");
+    }
+
     isDefaultImplHead :: (ctx: *sema_ctx.SemaCtx, imp: symbols.ImplEntry) -> bool {
         if hfd := resolveInterfaceHeadDecl(ctx, imp.scopeId, imp.headName) {
-            return slice.equal(hfd.name, "Default");
+            return isDefaultConstraintDecl(ctx, hfd);
         }
         return false;
     }
@@ -1436,6 +1448,7 @@ sema_iface :: scope {
         k := tt.kindOf(ty);
         if k != .struct_ty and k != .enum_ty and k != .union_ty { return false; }
         if k == .struct_ty and tt.types.items[ty as i64].isInterface { return false; }
+        if sema_open_set.isOpenSet(ctx, ty) { return false; }
         i : i64 = 0;
         while i < ctx.syms.impls.len {
             imp := ctx.syms.impls.items[i];
@@ -1454,56 +1467,307 @@ sema_iface :: scope {
         return false;
     }
 
-    checkHasDefault :: (ctx: *sema_ctx.SemaCtx, ty: u32, depth: i64) -> bool {
-        if depth > 32 { return true; }
+    private hasDefaultImplSilent :: (ctx: *sema_ctx.SemaCtx, ty: u32) -> bool {
+        savedErr := ctx.errMsg;
+        hasImpl := hasDefaultImpl(ctx, ty);
+        if savedErr == null and ctx.errMsg != null {
+            ctx.errMsg = null;
+            return false;
+        }
+        return hasImpl;
+    }
+
+    private defaultlessWhy :: (ctx: *sema_ctx.SemaCtx, ty: u32) -> ?string {
+        if sema_types.isErasedInterfaceType(ctx, ty) {
+            return "an interface handle always views a value";
+        }
+        if sema_open_set.isOpenSet(ctx, ty) {
+            return "a set value always carries a member";
+        }
         tt := *ctx.irMod.types;
         k := tt.kindOf(ty);
-        if k == .function {
-            ctx.setErr(concat("'", concat(tt.formatTypeName(ty), "' has no default value: a function value always names a function")));
-            return false;
+        if k == .function { return "a function value always names a function"; }
+        if k == .closure { return "a closure always names a function"; }
+        if k == .enum_ty and !tt.types.items[ty as i64].isFlags {
+            return "an enum's default is the value its 'impl Default' sets";
         }
-        if k == .closure {
-            ctx.setErr(concat("'", concat(tt.formatTypeName(ty), "' has no default value: a closure always names a function")));
-            return false;
+        return null;
+    }
+
+    DefaultlessField :: struct {
+        owner: u32 = 0;
+        index: i64 = 0;
+    }
+
+    Defaultless :: struct {
+        why: string = "";
+        field: ?DefaultlessField = null;
+    }
+
+    private defaultlessInner :: (ctx: *sema_ctx.SemaCtx, ty: u32) -> ?Defaultless {
+        tt := *ctx.irMod.types;
+        leaf := ty;
+        while true {
+            if hasDefaultImplSilent(ctx, leaf) { return null; }
+            if tt.kindOf(leaf) != .array { break; }
+            leaf = tt.types.items[leaf as i64].elemTy;
         }
-        if k == .struct_ty {
-            if cty := ctx.contextTy {
-                if sema_types.sameType(tt, ty, cty) { return true; }
-            }
-            tr := tt.types.items[ty as i64];
-            if tr.isInterface {
-                ctx.setErr(concat("'", concat(tt.formatTypeName(ty), "' has no default value: an interface handle always views a value")));
-                return false;
-            }
-            if hasDefaultImpl(ctx, ty) { return true; }
-            if ctx.hasErr() { return false; }
-            siOpt := ctx.structInfoFor(ty);
-            fi : i64 = 0;
-            while fi < tr.fields.len {
-                hasDef := false;
-                if si := siOpt {
-                    if fi < si.fieldDefaults.len and si.fieldDefaults.items[fi] != null {
-                        hasDef = true;
-                    }
+        if why := defaultlessWhy(ctx, leaf) {
+            return Defaultless{ why = why };
+        }
+        if tt.kindOf(leaf) != .struct_ty { return null; }
+        tr := tt.types.items[leaf as i64];
+        siOpt := ctx.structInfoFor(leaf);
+        fi : i64 = 0;
+        while fi < tr.fields.len {
+            hasDef := false;
+            if si := siOpt {
+                if fi < si.fieldDefaults.len and si.fieldDefaults.items[fi] != null {
+                    hasDef = true;
                 }
-                if !hasDef {
-                    if !checkHasDefault(ctx, tr.fields.items[fi].ty, depth + 1) { return false; }
+            }
+            if !hasDef {
+                if inner := defaultlessInner(ctx, tr.fields.items[fi].ty) {
+                    return Defaultless{
+                        why = inner.why,
+                        field = DefaultlessField{ owner = leaf, index = fi },
+                    };
                 }
-                fi += 1;
             }
-            return true;
+            fi += 1;
         }
-        if k == .enum_ty {
-            tr := tt.types.items[ty as i64];
-            if !tr.isFlags and !hasDefaultImpl(ctx, ty) {
-                ctx.setErr(concat("'", concat(tt.formatTypeName(ty), "' has no default value")));
-                return false;
-            }
+        return null;
+    }
+
+    defaultless :: (ctx: *sema_ctx.SemaCtx, ty: u32) -> ?Defaultless {
+        if sema_types.cursorReach(ctx, ty) == .owned {
+            return Defaultless{ why = "it has no value form" };
         }
-        if k == .array {
-            return checkHasDefault(ctx, tt.types.items[ty as i64].elemTy, depth + 1);
+        return defaultlessInner(ctx, ty);
+    }
+
+    private defaultlessFieldPath :: (ctx: *sema_ctx.SemaCtx, first: DefaultlessField, firstNone: Defaultless, path: *List(u8)) -> DefaultlessField {
+        tt := *ctx.irMod.types;
+        last := first;
+        cur := firstNone;
+        while true {
+            field := tt.types.items[last.owner as i64].fields.items[last.index];
+            if path.len > 0 { path.append('.'); }
+            ir_types.appendStr(path, tt.getString(field.name));
+            next := cur.field ?? return last;
+            last = next;
+            nextTy := tt.types.items[last.owner as i64].fields.items[last.index].ty;
+            cur = defaultless(ctx, nextTy) ?? @panic("defaultlessFieldPath: expected defaultless field");
+        }
+        return last;
+    }
+
+    refuseOmittedField :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, structTy: u32, fieldIdx: i64) -> bool {
+        tt := *ctx.irMod.types;
+        fieldTy := tt.types.items[structTy as i64].fields.items[fieldIdx].ty;
+        none := defaultless(ctx, fieldTy) ?? return false;
+        path := List(u8).withCapacity(32);
+        defer path.deinit();
+        last := defaultlessFieldPath(ctx, DefaultlessField{ owner = structTy, index = fieldIdx }, none, *path);
+        declared := tt.types.items[last.owner as i64].fields.items[last.index];
+        buf := List(u8).withCapacity(path.len + none.why.len + 64);
+        defer buf.deinit();
+        ir_types.appendStr(*buf, "field '");
+        ir_types.appendStr(*buf, path.items);
+        ir_types.appendStr(*buf, "' of '");
+        ir_types.appendStr(*buf, tt.formatTypeName(structTy));
+        ir_types.appendStr(*buf, "' is typed '");
+        ir_types.appendStr(*buf, tt.formatTypeName(declared.ty));
+        ir_types.appendStr(*buf, "', which has no default value: ");
+        ir_types.appendStr(*buf, none.why);
+        ctx.setErrAt(modId, nid, buf.items);
+        return true;
+    }
+
+    hasDefaultValue :: (ctx: *sema_ctx.SemaCtx, ty: u32) -> bool {
+        return defaultless(ctx, ty) == null;
+    }
+
+    checkHasDefault :: (ctx: *sema_ctx.SemaCtx, ty: u32) -> bool {
+        if none := defaultless(ctx, ty) {
+            ctx.setErr(concat("'", concat(ctx.irMod.types.formatTypeName(ty), concat("' has no default value: ", none.why))));
+            return false;
         }
         return true;
+    }
+
+    implSatisfiesContract :: (ctx: *sema_ctx.SemaCtx, ifaceDecl: symbols.DeclEntry, imp: symbols.ImplEntry, concreteTy: u32, ifaceTyOpt: ?u32) -> bool {
+        savedErr := ctx.errMsg;
+        res := checkImplContract(ctx, ifaceDecl.modId, ifaceDecl.scopeId, ifaceDecl.nodeId, imp, concreteTy, ifaceTyOpt);
+        if savedErr == null and ctx.errMsg != null {
+            ctx.errMsg = null;
+        }
+        match res {
+            case .ok: return true;
+            else: return false;
+        }
+    }
+
+    typeConformsToInterfaceDecl :: (ctx: *sema_ctx.SemaCtx, subjectTy: u32, ifaceDecl: symbols.DeclEntry, wantArgs: []sema_ctx.GenericArg) -> bool {
+        if wantArgs.len == 0 and isDefaultConstraintDecl(ctx, ifaceDecl) {
+            return hasDefaultValue(ctx, subjectTy);
+        }
+        pTree := ctx.treeOf(ifaceDecl.modId);
+        pdIdx : u32 = 0;
+        match pTree.nodes.items[ifaceDecl.nodeId as i64].data {
+            case .interface_decl: |idx| { pdIdx = idx; }
+            else: return false;
+        }
+        pd := pTree.interfaceDecls.items[pdIdx as i64];
+        tt := *ctx.irMod.types;
+        if pd.kind == .erased_kind and tt.kindOf(subjectTy) == .struct_ty and tt.types.items[subjectTy as i64].isInterface {
+            if pi := ctx.interfaceInfoFor(subjectTy) {
+                if pi.modId == ifaceDecl.modId and pi.nodeId == ifaceDecl.nodeId {
+                    if wantArgs.len == 0 or sema_types.sameGenericArgs(tt, pi.genericArgs.items, wantArgs) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if wantArgs.len == 0 and pd.type_params.len == 0 and pd.methods.len == 0 and isNominalConformer(tt, subjectTy) {
+            return true;
+        }
+        ifaceTyOpt : ?u32 = null;
+        if wantArgs.len == 0 {
+            ifaceTyOpt = ctx.declToType.get(sema_ctx.SemaCtx.declKey(ifaceDecl.modId, ifaceDecl.nodeId));
+        }
+        i : i64 = 0;
+        while i < ctx.syms.impls.len {
+            imp := ctx.syms.impls.items[i];
+            impTree := ctx.treeOf(imp.modId);
+            match impTree.nodes.items[imp.nodeId as i64].data {
+                case .impl_block: |ibIdx| {
+                    ib := impTree.implBlocks.items[ibIdx as i64];
+                    if ib.head_fn_type == null and (ib.head_type_args.len as i64) == wantArgs.len {
+                        if hfd := resolveInterfaceHeadDecl(ctx, imp.scopeId, imp.headName) {
+                            if hfd.modId == ifaceDecl.modId and hfd.nodeId == ifaceDecl.nodeId {
+                                savedErr := ctx.errMsg;
+                                tmpSub := sema_ctx.TypeSubst{};
+                                defer tmpSub.items.deinit();
+                                matched := matchImplTargetSubst(ctx, imp, subjectTy, *tmpSub);
+                                if savedErr == null and ctx.errMsg != null {
+                                    ctx.errMsg = null;
+                                    matched = false;
+                                }
+                                if matched {
+                                    gotArgs := List(sema_ctx.GenericArg).withCapacity(ib.head_type_args.len as i64);
+                                    defer gotArgs.deinit();
+                                    argsOk := sema_types.collectGenericArgs(ctx, imp.modId, imp.scopeId, ib.head_type_args, *tmpSub, *gotArgs) and
+                                        sema_types.sameGenericArgs(tt, gotArgs.items, wantArgs);
+                                    if savedErr == null and ctx.errMsg != null {
+                                        ctx.errMsg = null;
+                                        argsOk = false;
+                                    }
+                                    if argsOk {
+                                        if wantArgs.len > 0 { return true; }
+                                        if implSatisfiesContract(ctx, ifaceDecl, imp, subjectTy, ifaceTyOpt) {
+                                            return true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                else: {}
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    extractRawAwareWord :: (tree: *ast.Ast, nid: ast.NodeId) -> ?string {
+        match tree.nodes.items[nid as i64].data {
+            case .identifier: |idIdx| {
+                ident := tree.identifiers.items[idIdx as i64];
+                if !ident.is_raw { return ident.name; }
+            }
+            case .type_expr: |teIdx| {
+                te := tree.typeExprs.items[teIdx as i64];
+                if !te.is_raw { return te.name; }
+            }
+            else: {}
+        }
+        return null;
+    }
+
+    evalStaticIsAnswer :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, subjectTy: u32, rhsNode: ast.NodeId, subst: *sema_ctx.TypeSubst) -> ?bool {
+        tree := ctx.treeOf(modId);
+        tt := *ctx.irMod.types;
+        if cn := extractRawAwareWord(tree, rhsNode) {
+            if matched := sema_types.typeMatchesCategory(ctx, subjectTy, cn) {
+                return matched;
+            }
+        }
+        headName : ?string = null;
+        argRange := ast.SliceRange{ start = 0, len = 0 };
+        hasArgs := false;
+        match tree.nodes.items[rhsNode as i64].data {
+            case .parameterized_type_expr: |ptIdx| {
+                pt := tree.paramTypeExprs.items[ptIdx as i64];
+                headName = pt.name;
+                argRange = pt.args;
+                hasArgs = true;
+            }
+            case .call: |cIdx| {
+                ca := tree.calls.items[cIdx as i64];
+                headName = sema_types.extractDotPath(tree, ca.callee);
+                argRange = ca.args;
+                hasArgs = true;
+            }
+            else: {}
+        }
+        if hasArgs {
+            if hn := headName {
+                if d := sema_types.resolveDeclName(ctx, scopeId, hn, false) {
+                    if fd := sema_types.followDeclAlias(ctx, d) {
+                        if fd.kind == .interface_d {
+                            dTree := ctx.treeOf(fd.modId);
+                            match dTree.nodes.items[fd.nodeId as i64].data {
+                                case .interface_decl: |pdIdx| {
+                                    pd := dTree.interfaceDecls.items[pdIdx as i64];
+                                    if pd.type_params.len > 0 {
+                                        if argRange.len != pd.type_params.len { return false; }
+                                        wantArgs := List(sema_ctx.GenericArg).withCapacity(argRange.len as i64);
+                                        defer wantArgs.deinit();
+                                        if !sema_types.collectGenericArgs(ctx, modId, scopeId, argRange, subst, *wantArgs) {
+                                            return false;
+                                        }
+                                        return typeConformsToInterfaceDecl(ctx, subjectTy, fd, wantArgs.items);
+                                    }
+                                }
+                                else: {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        emptyArgs : [0]sema_ctx.GenericArg = .[];
+        if rhsPath := sema_types.extractDotPath(tree, rhsNode) {
+            if d := sema_types.resolveDeclName(ctx, scopeId, rhsPath, false) {
+                if fd := sema_types.followDeclAlias(ctx, d) {
+                    if fd.kind == .interface_d {
+                        return typeConformsToInterfaceDecl(ctx, subjectTy, fd, emptyArgs[0..0]);
+                    }
+                }
+            }
+        }
+        if rTy := sema_types.resolveConcreteType(ctx, modId, scopeId, rhsNode, subst) {
+            if tt.kindOf(rTy) == .struct_ty and tt.types.items[rTy as i64].isInterface {
+                if pi := ctx.interfaceInfoFor(rTy) {
+                    id := symbols.DeclEntry{ kind = .interface_d, name = pi.name, modId = pi.modId, scopeId = pi.scopeId, nodeId = pi.nodeId };
+                    return typeConformsToInterfaceDecl(ctx, subjectTy, id, pi.genericArgs.items);
+                }
+            }
+            return sema_types.sameType(tt, subjectTy, rTy);
+        }
+        return null;
     }
 
     emitInterfaceCallRefs :: (ctx: *sema_ctx.SemaCtx, handleRef: u32, ifaceTy: u32, methodName: string, userArgs: []u32) -> ?u32 {
@@ -2590,7 +2854,7 @@ sema_iface :: scope {
                 ctx.setErrAt(callModId, callNid, "'Default' takes no type arguments");
                 return false;
             }
-            if !checkHasDefault(ctx, actualTy, 0) {
+            if !checkHasDefault(ctx, actualTy) {
                 return false;
             }
             return true;
@@ -2824,24 +3088,6 @@ sema_iface :: scope {
             return !tr.isInterface and !tr.isAnon;
         }
         return false;
-    }
-
-    private hasDefaultWithoutImpl :: (tt: *ir_types.TypeTable, tid: u32) -> bool {
-        k := tt.kindOf(tid);
-        if k == .function or k == .closure { return false; }
-        if k == .struct_ty {
-            tr := tt.types.items[tid as i64];
-            if tr.isInterface { return false; }
-            fi : i64 = 0;
-            while fi < tr.fields.len {
-                if !hasDefaultWithoutImpl(tt, tr.fields.items[fi].ty) { return false; }
-                fi += 1;
-            }
-            return true;
-        }
-        if k == .enum_ty { return tt.types.items[tid as i64].isFlags; }
-        if k == .array { return hasDefaultWithoutImpl(tt, tt.types.items[tid as i64].elemTy); }
-        return true;
     }
 
     private inferImplBodyReturnType :: (ctx: *sema_ctx.SemaCtx, foundMod: u32, foundScope: u32, mfd: ast.FnDecl, foundSub: *sema_ctx.TypeSubst, allowTail: bool) -> ?u32 {
@@ -3248,7 +3494,7 @@ sema_iface :: scope {
                         return;
                     }
                     if slice.equal(pd.name, "Default") and !isDeclaredDefaultConformer(*ctx.irMod.types, targetTid) {
-                        if hasDefaultWithoutImpl(*ctx.irMod.types, targetTid) {
+                        if hasDefaultValue(ctx, targetTid) {
                             ctx.setErrAt(imp.modId, imp.nodeId, concat("'", concat(ctx.irMod.types.formatTypeName(targetTid), "' has its default value built in, and no impl changes it")));
                         } else {
                             ctx.setErrAt(imp.modId, imp.nodeId, concat("'", concat(ctx.irMod.types.formatTypeName(targetTid), "' has no default value, and only a struct, enum or union the program declares implements 'Default'")));
