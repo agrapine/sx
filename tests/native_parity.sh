@@ -198,19 +198,282 @@ main :: () {
 }
 EOF
 
+cat > "$work/probe_error_payload.sx" << 'EOF'
+@import "modules/std.sx";
+
+TagOnly :: error { Alpha; Beta };
+Small   :: error { S: i32; Empty };
+Wide    :: error { Bare; Num: i64; Box: struct { a: i32 = 5; b: i64 = 9 } };
+SmallW  :: TagOnly | Small;
+WideW   :: TagOnly | Small | Wide;
+
+makeTagOnly :: (k: i64) -> (i64, !TagOnly) {
+    if k == 1 { raise .Alpha; }
+    if k == 2 { raise .Beta; }
+    return k;
+}
+
+makeSmall :: (k: i64) -> (i64, !Small) {
+    if k == 1 { raise Small.S{77}; }
+    if k == 2 { raise Small.Empty; }
+    return k;
+}
+
+makeWide :: (k: i64) -> (i64, !Wide) {
+    if k == 1 { raise Wide.Num{123456789}; }
+    if k == 2 { raise Wide.Box{ a = 11, b = 222 }; }
+    if k == 3 { raise Wide.Bare; }
+    return k;
+}
+
+widenToSmallW :: (k: i64) -> (i64, !SmallW) { return makeTagOnly(k); }
+widenSmallToWideW :: (k: i64) -> (i64, !WideW) { return makeSmall(k); }
+widenTagToWideW :: (k: i64) -> (i64, !WideW) { return makeTagOnly(k); }
+narrowWideToBare :: (k: i64) -> (i64, !) { return makeWide(k); }
+
+main :: () {
+    _, e1 := makeSmall(1);
+    print("small_eq={} small_ne={}\n", e1 == Small.S, e1 != Small.Empty);
+    v1 := match e1 {
+        case .S: |x| x;
+        case .Empty: -1;
+    };
+    print("small_pay={}\n", v1);
+
+    _, e2 := makeWide(1);
+    _, e3 := makeWide(2);
+    _, e4 := makeWide(3);
+    _, eok := makeWide(9);
+    print("wide_eq={} wide_ne={} bare_eq={}\n", e2 == Wide.Num, e2 != Wide.Bare, e4 == Wide.Bare);
+    print("wide_truthy={} ok_truthy={}\n", if e2 then 1 else 0, if eok then 1 else 0);
+    m2 := match e2 {
+        case .Bare: -1;
+        case .Num: |n| n;
+        case .Box: |bx| bx.b * 100 + bx.a;
+    };
+    m3 := match e3 {
+        case .Bare: -1;
+        case .Num: |n| n;
+        case .Box: |bx| bx.b * 100 + bx.a;
+    };
+    m4 := match e4 {
+        case .Bare: -1;
+        case .Num: |n| n;
+        case .Box: |bx| bx.b * 100 + bx.a;
+    };
+    print("m2={} m3={} m4={}\n", m2, m3, m4);
+
+    _, sw := widenToSmallW(1);
+    print("sw_eq={}\n", sw == TagOnly.Alpha);
+
+    _, ww1 := widenSmallToWideW(1);
+    w1 := match ww1 {
+        case .S: |s| s;
+        else: -1;
+    };
+    _, ww2 := widenTagToWideW(2);
+    print("ww1={} ww2_eq={}\n", w1, ww2 == TagOnly.Beta);
+
+    nb := narrowWideToBare(2) catch { 99 };
+    nb_ok := narrowWideToBare(5) catch { 99 };
+    print("nb={} nb_ok={}\n", nb, nb_ok);
+}
+EOF
+
+cat > "$work/probe_const_aggregates.sx" << 'EOF'
+@import "modules/std.sx";
+
+Pair :: struct { x: i32; y: i64; }
+Overlay :: union { asInt: u64; bytes: [8]u8; }
+GuardedOverlay :: struct { u: Overlay; guard: u64; }
+SmallEnum :: enum u8 { empty; val: u16; }
+PayEnum :: enum { none; num: i64; pair: Pair; }
+GlobErr :: error { bare; code: i32; pair: Pair; }
+HeldErr :: struct { e: GlobErr; }
+
+failGlob :: (k: i32) -> (i32, !GlobErr) {
+    if k == 0 { raise .bare; }
+    if k == 1 { raise .code{777}; }
+    raise .pair{ x = 5, y = 88 };
+}
+
+mkGuarded :: () -> GuardedOverlay { return .{ u = .{ asInt = 0x0102030405060708 }, guard = 0xDEADBEEFCAFEBABE }; }
+mkSmallEnum :: () -> SmallEnum { return .val(0x1234); }
+mkEnumNum :: () -> PayEnum { return .num(987654321); }
+mkEnumPair :: () -> PayEnum { return .pair(.{ x = 13, y = 4200 }); }
+mkHeldErr :: (k: i32) -> HeldErr { _, e := failGlob(k); return .{ e = e }; }
+mkOptU8 :: (some: bool) -> ?u8 { if some { return 42; } return null; }
+mkOptPair :: (some: bool) -> ?Pair { if some { return .{ x = 10, y = 20 }; } return null; }
+mkOptStr :: (some: bool) -> ?string { if some { return "hello"; } return null; }
+mkOptHb :: (some: bool) -> ?@int(7, .unsigned) { if some { return 55; } return null; }
+
+G_GUARDED   : GuardedOverlay = @run mkGuarded();
+G_SMALL_E   : SmallEnum = @run mkSmallEnum();
+G_ENUM_NONE : PayEnum = .none;
+G_ENUM_NUM  : PayEnum = @run mkEnumNum();
+G_ENUM_PAIR : PayEnum = @run mkEnumPair();
+G_ERR_BARE  : HeldErr = @run mkHeldErr(0);
+G_ERR_CODE  : HeldErr = @run mkHeldErr(1);
+G_ERR_PAIR  : HeldErr = @run mkHeldErr(2);
+G_OPT_U8_S  : ?u8 = @run mkOptU8(true);
+G_OPT_U8_N  : ?u8 = @run mkOptU8(false);
+G_OPT_P_S   : ?Pair = @run mkOptPair(true);
+G_OPT_P_N   : ?Pair = @run mkOptPair(false);
+G_OPT_STR_S : ?string = @run mkOptStr(true);
+G_OPT_STR_N : ?string = @run mkOptStr(false);
+G_OPT_HB_S  : ?@int(7, .unsigned) = @run mkOptHb(true);
+G_OPT_HB_N  : ?@int(7, .unsigned) = @run mkOptHb(false);
+
+readG :: (g: *GuardedOverlay) -> u64 { return g.u.asInt ^ g.guard; }
+readSmallE :: (e: *SmallEnum) -> i64 {
+    return match e.* {
+        case .empty: -1;
+        case .val: |v| v as i64;
+    };
+}
+readE :: (e: *PayEnum) -> i64 {
+    return match e.* {
+        case .none: -1;
+        case .num: |n| n;
+        case .pair: |p| p.y + p.x;
+    };
+}
+readErr :: (h: *HeldErr) -> i64 {
+    return match h.e {
+        case .bare: -1;
+        case .code: |c| c;
+        case .pair: |p| p.y * 10 + p.x;
+    };
+}
+
+main :: () {
+    print("union={} guard={} xor={}\n", G_GUARDED.u.asInt, G_GUARDED.guard, readG(*G_GUARDED));
+    print("enums={} {} {} {}\n", readSmallE(*G_SMALL_E), readE(*G_ENUM_NONE), readE(*G_ENUM_NUM), readE(*G_ENUM_PAIR));
+    print("errs={} {} {}\n", readErr(*G_ERR_BARE), readErr(*G_ERR_CODE), readErr(*G_ERR_PAIR));
+    u8s : i64 = -1;
+    if v := G_OPT_U8_S { u8s = v as i64; }
+    u8n : i64 = -1;
+    if v := G_OPT_U8_N { u8n = v as i64; }
+    ps : i64 = -1;
+    if p := G_OPT_P_S { ps = p.x + p.y; }
+    pn : i64 = -1;
+    if p := G_OPT_P_N { pn = p.x + p.y; }
+    hbs : i64 = -1;
+    if h := G_OPT_HB_S { hbs = h as i64; }
+    hbn : i64 = -1;
+    if h := G_OPT_HB_N { hbn = h as i64; }
+    ss : string = G_OPT_STR_S ?? "NONE";
+    sn : string = G_OPT_STR_N ?? "NONE";
+    print("opts={} {} {} {} {} {} {} {}\n", u8s, u8n, ps, pn, hbs, hbn, ss, sn);
+}
+EOF
+
+cat > "$work/probe_failable_main_ok.sx" << 'EOF'
+E :: error { Fail };
+step :: (ok: bool) -> (i32, !E) {
+    if !ok { raise .Fail; }
+    return 42;
+}
+main :: () -> (i32, !E) {
+    v := try step(true);
+    return v;
+}
+EOF
+
+cat > "$work/probe_failable_main_err.sx" << 'EOF'
+E :: error { Fail };
+step :: (ok: bool) -> (i32, !E) {
+    if !ok { raise .Fail; }
+    return 42;
+}
+main :: () -> (i32, !E) {
+    v := try step(false);
+    return v;
+}
+EOF
+
+cat > "$work/probe_failable_main_sret_ok.sx" << 'EOF'
+BigErr :: error { Big: struct { a: i64; b: i64 } };
+step :: (ok: bool) -> (i32, !BigErr) {
+    if !ok { raise BigErr.Big{ a = 1, b = 2 }; }
+    return 37;
+}
+main :: () -> (i32, !BigErr) {
+    v := try step(true);
+    return v;
+}
+EOF
+
+cat > "$work/probe_failable_main_sret_err.sx" << 'EOF'
+BigErr :: error { Big: struct { a: i64; b: i64 } };
+step :: (ok: bool) -> !BigErr {
+    if !ok { raise BigErr.Big{ a = 10, b = 20 }; }
+    return;
+}
+main :: () -> !BigErr {
+    try step(false);
+    return;
+}
+EOF
+
+cat > "$work/probe_type_eq_branch.sx" << 'EOF'
+@import "modules/std.sx";
+
+cmpTypes :: (a: Type, b: Type) -> bool { return a == b; }
+neTypes  :: (a: Type, b: Type) -> bool { return a != b; }
+checkCond :: (n: i64) -> i64 {
+    if n { return 1; }
+    return 0;
+}
+Dirty12 :: union { raw: u16; narrow: @int(12, .unsigned); }
+checkSwitch12 :: (v: @int(12, .unsigned)) -> i64 {
+    return match v {
+        case 0: 10;
+        case 42: 20;
+        case 4095: 30;
+        else: 99;
+    };
+}
+
+main :: () {
+    v1 : struct { x: i64 = 1 } = .{};
+    v2 : struct { x: i64 = 2 } = .{};
+    v3 : struct { x: i64 } = .{ x = 3 };
+    t1 : Type = @typeOf(v1);
+    t2 : Type = @typeOf(v2);
+    t3 : Type = @typeOf(v3);
+    av : any = v1;
+    print("type_eq={} {} {} ne={} any_eq={}\n",
+        cmpTypes(t1, t2), cmpTypes(t1, t3), cmpTypes(t1, i64),
+        neTypes(t1, t2), cmpTypes(@typeOf(av), t2));
+    print("cond={} {} {}\n", checkCond(0x100), checkCond(0x10000), checkCond(0));
+    d : Dirty12 = .{ raw = 0xF02A };
+    a12 : @int(12, .unsigned) = d.narrow;
+    b12 : @int(12, .unsigned) = 4095;
+    print("sw12={} {}\n", checkSwitch12(a12), checkSwitch12(b12));
+}
+EOF
+
 FEATURE_PARITY_SPECS=(
     "2168-div-mod-parity|examples/comptime/2168-comptime-run-div-mod-parity.sx"
     "0857-type-info-match|examples/types/0857-types-runtime-type-info-match.sx"
     "0858-type-info-aot|examples/types/0858-types-runtime-type-info-aot.sx"
     "2898-slice-sentinel|examples/types/2898-types-slice-reflection-carries-sentinel.sx"
     "frem-typeinfo-edges|$work/probe_frem_typeinfo.sx"
+    "error-payload|$work/probe_error_payload.sx"
+    "const-aggregates|$work/probe_const_aggregates.sx"
+    "failable-main-ok|$work/probe_failable_main_ok.sx"
+    "failable-main-err|$work/probe_failable_main_err.sx"
+    "failable-main-sret-ok|$work/probe_failable_main_sret_ok.sx"
+    "failable-main-sret-err|$work/probe_failable_main_sret_err.sx"
+    "type-eq-branch|$work/probe_type_eq_branch.sx"
 )
 for spec in "${FEATURE_PARITY_SPECS[@]}"; do
     name="${spec%%|*}"
     src="${spec#*|}"
     "$SX_BIN" build "$src" -o "$work/feature_ref/$name.oracle" >/dev/null
     set +e
-    "$work/feature_ref/$name.oracle" > "$work/feature_ref/$name.out"
+    "$work/feature_ref/$name.oracle" > "$work/feature_ref/$name.out" 2>/dev/null
     echo "$?" > "$work/feature_ref/$name.rc"
     set -e
 done
@@ -463,10 +726,18 @@ main :: () {
     print("{}\n", math.sin(x));
 }
 EOF
+    cat > "$work/probe_extern_global.sx" << 'EOF'
+@import "modules/std.sx";
+ext_sym : i64 @extern("sx_probe_ext_global");
+main :: () {
+    print("{}\n", ext_sym);
+}
+EOF
     check_reject "$arch" "$triple" "extern" "$work/probe_extern.sx" "unsupported extern function: access"
+    check_reject "$arch" "$triple" "extern_global" "$work/probe_extern_global.sx" "unsupported extern global: sx_probe_ext_global"
     check_reject "$arch" "$triple" "builtin" "$work/probe_builtin.sx" "unsupported builtin: math_sin"
     check_reject "$arch" "$triple" "opcode" "examples/types/0902-types-open-set-dispatch.sx" "unsupported opcode: open_set_tag_of"
-    echo "native_parity [$arch]: unsupported extern/builtin/opcode rejection OK"
+    echo "native_parity [$arch]: unsupported extern/global/builtin/opcode rejection OK"
 }
 
 run_feature_parity_checks() {
@@ -535,7 +806,7 @@ for name in bins:
         failed += 1
         print(f"FAIL [{arch}] feature/{base}: rc={got_rc} (exp {exp_rc}) out={got_out[:120]!r} (exp {exp_out[:120]!r})")
 
-print(f"native_parity [{arch}]: float % and runtime @typeInfo {len(bins) - failed}/{len(bins)} exact pass (zero-libc static ELF64)")
+print(f"native_parity [{arch}]: feature parity {len(bins) - failed}/{len(bins)} exact pass (zero-libc static ELF64)")
 if failed:
     sys.exit(1)
 PY
