@@ -1518,7 +1518,7 @@ fn scanDeclsIn(self: *Lowering, all_decls: []const *const Node, outer_unclaimed:
                                     // remains the qualified node, so emission and
                                     // nested const folding re-prove the same path.
                                     if (self.program_index.get(.module_const, sel.author.id)) |target| {
-                                        self.putModuleConst(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, .{ .value = cd.value, .ty = target.ty });
+                                        self.putModuleConst(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, .{ .value = cd.value, .ty = target.ty, .poisoned = target.poisoned });
                                     } else switch (self.selectNominalLeaf(sel.member, self.program_index.declaration(sel.author.id).environment.?, cd.value.data.field_access.field_is_raw)) {
                                         .resolved => |tid| self.putTypeAlias(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, tid),
                                         .pending, .forward, .undeclared, .not_visible, .private_elsewhere, .not_a_type, .ambiguous => {},
@@ -2169,8 +2169,9 @@ fn callAliasTypeArgReady(
         .slice_type_expr => |s| return callAliasTypeArgReady(self, s.element_type, source, type_params),
         .optional_type_expr => |o| return callAliasTypeArgReady(self, o.inner_type, source, type_params),
         .array_type_expr => |a| {
-            const len_ready = exprUsesTemplateParam(a.length, type_params) or
-                program_index_mod.foldDimU32(a.length, self, 0) == .ok;
+            const len_node = a.length orelse return false;
+            const len_ready = exprUsesTemplateParam(len_node, type_params) or
+                program_index_mod.foldDimU32(len_node, self, 0) == .ok;
             return len_ready and callAliasTypeArgReady(self, a.element_type, source, type_params);
         },
         .tuple_type_expr => |tt| {
@@ -2562,13 +2563,25 @@ fn finishScannedDecls(self: *Lowering, decls: []const *const Node) void {
     // initializer has been folded — so each brace group is already the
     // aggregate or the trailing block wherever a registration pass reads it.
     self.settleModuleJuxtapositions(decls);
+    var deferred = std.ArrayList(DeferredDecl).empty;
+    defer deferred.deinit(self.alloc);
+
     for (decls) |decl| {
         if (decl.data != .const_decl) continue;
         const cd = decl.data.const_decl;
         if (cd.type_annotation != null) continue;
         self.setDeclarationContext(decl);
         switch (cd.value.data) {
-            .struct_literal, .cast_expr => {},
+            .struct_literal => {
+                const ty = self.inferExprType(cd.value);
+                if (ty == .unresolved) {
+                    deferred.append(self.alloc, .{ .decl = decl, .kind = .untyped_struct_const }) catch @panic("out of memory");
+                    continue;
+                }
+                self.putModuleConst(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, .{ .value = cd.value, .ty = ty });
+                continue;
+            },
+            .cast_expr => {},
             // A value member of a type (`Mode.b`, `S.K`, `i32.max`) is a compile-time constant.
             .field_access => |fa| {
                 if (self.inferExprType(fa.object) != .type_value) continue;
@@ -2588,28 +2601,113 @@ fn finishScannedDecls(self: *Lowering, decls: []const *const Node) void {
     // in either declaration order.
     for (decls) |decl| {
         if (decl.data != .const_decl) continue;
+        const cd = &decl.data.const_decl;
         self.setDeclarationContext(decl);
-        self.registerTypedModuleConst(&decl.data.const_decl);
+        if (isInferredArrayAnnotation(cd.type_annotation) and isTypedModuleConstValue(cd.value)) {
+            if (self.resolveDeclTypeAnnotationQuiet(cd.type_annotation.?, cd.value) == .unresolved) {
+                deferred.append(self.alloc, .{ .decl = decl, .kind = .typed_inferred_const }) catch @panic("out of memory");
+                continue;
+            }
+        }
+        self.registerTypedModuleConst(cd);
     }
     for (decls) |decl| {
         self.setDeclarationContext(decl);
         switch (decl.data) {
-            .var_decl => self.registerTopLevelGlobal(&decl.data.var_decl),
+            .var_decl => |*vd| {
+                if (isInferredArrayAnnotation(vd.type_annotation) and self.resolveDeclTypeAnnotationQuiet(vd.type_annotation.?, vd.value) == .unresolved) {
+                    deferred.append(self.alloc, .{ .decl = decl, .kind = .typed_inferred_global }) catch @panic("out of memory");
+                } else if (vd.type_annotation == null and isInferredArrayValue(vd.value) and inferExprTypeQuiet(self, vd.value.?) == .unresolved) {
+                    deferred.append(self.alloc, .{ .decl = decl, .kind = .untyped_inferred_global }) catch @panic("out of memory");
+                } else {
+                    self.registerTopLevelGlobal(vd);
+                }
+            },
             // The STABLE AST field pointer, never the switch-capture copy:
             // `&cd` is a per-iteration stack temporary, so every declaration
             // in the loop would address the same identity.
             .const_decl => |cd| if (cd.value.data == .array_literal) {
-                if (!self.registerComptimeTypeList(&decl.data.const_decl)) self.registerConstArrayGlobal(&decl.data.const_decl);
+                if (!self.registerComptimeTypeList(&decl.data.const_decl)) {
+                    if (resolveConstArrayTypeQuiet(self, &decl.data.const_decl) == .unresolved) {
+                        deferred.append(self.alloc, .{ .decl = decl, .kind = .array_const }) catch @panic("out of memory");
+                    } else {
+                        self.registerConstArrayGlobal(&decl.data.const_decl);
+                    }
+                }
             } else if (cd.value.data == .struct_literal) {
-                self.registerComptimeTypeListAlias(&decl.data.const_decl);
-                self.maybeRegisterConstStructGlobal(&decl.data.const_decl);
+                if (!hasDeferredDecl(deferred.items, decl)) {
+                    self.registerComptimeTypeListAlias(&decl.data.const_decl);
+                    self.maybeRegisterConstStructGlobal(&decl.data.const_decl);
+                }
             } else if (constHasStorage(&decl.data.const_decl)) {
-                registerConstScalarGlobal(self, &decl.data.const_decl);
-            } else {
+                if (!hasDeferredDecl(deferred.items, decl)) {
+                    registerConstScalarGlobal(self, &decl.data.const_decl);
+                }
+            } else if (!hasDeferredDecl(deferred.items, decl)) {
                 self.registerComptimeTypeListAlias(&decl.data.const_decl);
             },
             else => {},
         }
+    }
+    if (deferred.items.len > 0) {
+        var resolved_any = true;
+        while (resolved_any) {
+            resolved_any = false;
+            registerConstAliases(self, decls);
+            for (deferred.items) |*entry| {
+                if (entry.done) continue;
+                self.setDeclarationContext(entry.decl);
+                switch (entry.kind) {
+                    .untyped_struct_const => {
+                        const cd = &entry.decl.data.const_decl;
+                        const ty = self.inferExprType(cd.value);
+                        if (ty == .unresolved) continue;
+                        self.putModuleConst(self.declId(.{ .const_decl = cd }, entry.decl.source_file), cd.name, .{ .value = cd.value, .ty = ty });
+                        self.registerComptimeTypeListAlias(cd);
+                        self.maybeRegisterConstStructGlobal(cd);
+                        entry.done = true;
+                        resolved_any = true;
+                    },
+                    .typed_inferred_const => {
+                        const cd = &entry.decl.data.const_decl;
+                        if (self.resolveDeclTypeAnnotationQuiet(cd.type_annotation.?, cd.value) == .unresolved) continue;
+                        self.registerTypedModuleConst(cd);
+                        if (cd.value.data == .struct_literal) {
+                            self.registerComptimeTypeListAlias(cd);
+                            self.maybeRegisterConstStructGlobal(cd);
+                        } else if (constHasStorage(cd)) {
+                            registerConstScalarGlobal(self, cd);
+                        } else {
+                            self.registerComptimeTypeListAlias(cd);
+                        }
+                        entry.done = true;
+                        resolved_any = true;
+                    },
+                    .array_const => {
+                        const cd = &entry.decl.data.const_decl;
+                        if (resolveConstArrayTypeQuiet(self, cd) == .unresolved) continue;
+                        self.registerConstArrayGlobal(cd);
+                        entry.done = true;
+                        resolved_any = true;
+                    },
+                    .typed_inferred_global => {
+                        const vd = &entry.decl.data.var_decl;
+                        if (self.resolveDeclTypeAnnotationQuiet(vd.type_annotation.?, vd.value) == .unresolved) continue;
+                        self.registerTopLevelGlobal(vd);
+                        entry.done = true;
+                        resolved_any = true;
+                    },
+                    .untyped_inferred_global => {
+                        const vd = &entry.decl.data.var_decl;
+                        if (inferExprTypeQuiet(self, vd.value.?) == .unresolved) continue;
+                        self.registerTopLevelGlobal(vd);
+                        entry.done = true;
+                        resolved_any = true;
+                    },
+                }
+            }
+        }
+        finishUnresolvedDeferredDecls(self, deferred.items, decls);
     }
     refreshExpressionConstTypes(self, decls);
     var fields_registered = true;
@@ -2653,7 +2751,7 @@ fn finishScannedDecls(self: *Lowering, decls: []const *const Node) void {
         if (obj.data != .identifier) continue;
         const recv = obj.data.identifier.name;
         const recv_is_agg = switch (self.selectModuleConst(recv)) {
-            .resolved => |sel| sel.info.value.data == .array_literal or sel.info.value.data == .struct_literal,
+            .resolved => |sel| !sel.info.poisoned and (sel.info.value.data == .array_literal or sel.info.value.data == .struct_literal),
             .own_opaque, .not_a_const, .ambiguous, .none => if (self.comptime_constants.get(recv)) |cv| cv == .struct_val else false,
         };
         if (!recv_is_agg) continue;
@@ -2675,6 +2773,7 @@ fn finishScannedDecls(self: *Lowering, decls: []const *const Node) void {
         self.setDeclarationContext(decl);
         const id = self.declId(.{ .const_decl = cd }, decl.source_file);
         const info = self.program_index.get(.module_const, id) orelse continue;
+        if (info.poisoned) continue;
         if (!validateTypedConstInit(self, cd, info.ty)) continue;
         const errors_before = errorCount(self);
         _ = self.numericConstValue(info, .{ .lowering = self, .frame = null });
@@ -2717,6 +2816,7 @@ fn constantIndexOperand(self: *Lowering, node: *const Node, frame: ?*const lower
 }
 
 fn constantIndexAuthor(self: *Lowering, name: []const u8, sel: SelectedConst, parent: ?*const lower.ConstFoldFrame) bool {
+    if (sel.info.poisoned) return false;
     if (lower.constFoldFrameContains(parent, name, sel.environment)) return false;
     const frame = lower.ConstFoldFrame{ .name = name, .environment = sel.environment, .parent = parent };
     const pin = self.pinConstValue(sel.info.value, sel.environment);
@@ -2810,7 +2910,7 @@ pub fn registerConstAliases(self: *Lowering, decls: []const *const Node) void {
                 },
                 else => unreachable,
             };
-            self.putModuleConst(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, .{ .value = cd.value, .ty = target.ty });
+            self.putModuleConst(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, .{ .value = cd.value, .ty = target.ty, .poisoned = target.poisoned });
             changed = true;
         }
     }
@@ -2874,6 +2974,438 @@ fn enterValueConst(self: *Lowering, decl: *const Node) ?*const ast.ConstDecl {
     }
 }
 
+const DeferredDeclKind = enum {
+    untyped_struct_const,
+    typed_inferred_const,
+    array_const,
+    typed_inferred_global,
+    untyped_inferred_global,
+};
+
+const DeferredDecl = struct {
+    decl: *const Node,
+    kind: DeferredDeclKind,
+    done: bool = false,
+};
+
+fn isInferredArrayAnnotation(ta: ?*const Node) bool {
+    const node = ta orelse return false;
+    return node.data == .array_type_expr and node.data.array_type_expr.length == null;
+}
+
+fn isInferredArrayValue(val: ?*const Node) bool {
+    const node = val orelse return false;
+    return switch (node.data) {
+        .struct_literal => |sl| isInferredArrayAnnotation(sl.type_expr),
+        .array_literal => |al| isInferredArrayAnnotation(al.type_expr),
+        else => false,
+    };
+}
+
+fn inferExprTypeQuiet(self: *Lowering, node: *const Node) TypeId {
+    const mute = Lowering.Mute.enter(self);
+    defer mute.restore();
+    return self.inferExprType(node);
+}
+
+fn isTypedModuleConstValue(value: *const Node) bool {
+    return switch (value.data) {
+        .int_literal, .float_literal, .bool_literal, .string_literal, .char_literal, .undef_literal, .default_value, .null_literal, .enum_literal, .binary_op, .unary_op, .struct_literal, .cast_expr, .identifier, .field_access, .index_expr => true,
+        .call => Lowering.layoutQuery(value) != null,
+        else => false,
+    };
+}
+
+fn hasDeferredDecl(items: anytype, decl: *const Node) bool {
+    for (items) |entry| if (entry.decl == decl) return true;
+    return false;
+}
+
+fn finishUnresolvedDeferredDecls(self: *Lowering, deferred: []const DeferredDecl, decls: []const *const Node) void {
+    var has_unresolved = false;
+    for (deferred) |entry| {
+        if (!entry.done) {
+            has_unresolved = true;
+            break;
+        }
+    }
+    if (!has_unresolved) return;
+
+    const deps = self.alloc.alloc([]usize, deferred.len) catch @panic("out of memory");
+    defer {
+        for (deps) |list| if (list.len > 0) self.alloc.free(list);
+        self.alloc.free(deps);
+    }
+    @memset(deps, &.{});
+    for (deferred, 0..) |entry, i| {
+        if (entry.done) continue;
+        self.setDeclarationContext(entry.decl);
+        deps[i] = collectDeferredDeps(self, entry, deferred, decls);
+    }
+
+    const handled = self.alloc.alloc(bool, deferred.len) catch @panic("out of memory");
+    defer self.alloc.free(handled);
+    @memset(handled, false);
+
+    const failed = self.alloc.alloc(bool, deferred.len) catch @panic("out of memory");
+    defer self.alloc.free(failed);
+    @memset(failed, false);
+
+    const scratch = self.alloc.alloc(bool, deferred.len) catch @panic("out of memory");
+    defer self.alloc.free(scratch);
+    const scratch2 = self.alloc.alloc(bool, deferred.len) catch @panic("out of memory");
+    defer self.alloc.free(scratch2);
+    const in_scc = self.alloc.alloc(bool, deferred.len) catch @panic("out of memory");
+    defer self.alloc.free(in_scc);
+
+    for (deferred, 0..) |entry, i| {
+        if (entry.done or handled[i]) continue;
+        if (!canReach(deps, i, i, scratch)) continue;
+        @memset(in_scc, false);
+        var pure_alias_scc = true;
+        var alias_cycle_reported = false;
+        for (deferred, 0..) |other, j| {
+            if (other.done or handled[j]) continue;
+            if (j != i and !(canReach(deps, i, j, scratch) and canReach(deps, j, i, scratch2))) continue;
+            in_scc[j] = true;
+            if (!isPureConstAliasDecl(other.decl)) {
+                pure_alias_scc = false;
+            } else if (self.alias_cycle_diagnosed.contains(@intFromPtr(&other.decl.data.const_decl))) {
+                alias_cycle_reported = true;
+            }
+        }
+        if (!(pure_alias_scc and alias_cycle_reported)) {
+            self.setDeclarationContext(entry.decl);
+            if (self.diagnostics) |d| {
+                const info = deferredDeclNameAndSpan(entry.decl);
+                d.addFmt(.err, info.value_span, "constant '{s}' depends on itself", .{info.name});
+            }
+        }
+        for (deferred, 0..) |other, j| {
+            if (!in_scc[j]) continue;
+            self.setDeclarationContext(other.decl);
+            poisonDeferredDecl(self, other);
+            handled[j] = true;
+            failed[j] = true;
+        }
+    }
+
+    for (deferred, 0..) |entry, i| {
+        if (entry.done or handled[i] or deps[i].len != 0) continue;
+        self.setDeclarationContext(entry.decl);
+        const errors_before = errorCount(self);
+        diagnoseDeferredDecl(self, entry);
+        handled[i] = true;
+        if (errorCount(self) > errors_before) {
+            failed[i] = true;
+            poisonDeferredDeclIfMissing(self, entry);
+        }
+    }
+
+    var progress = true;
+    while (progress) {
+        progress = false;
+        for (deferred, 0..) |entry, i| {
+            if (entry.done or handled[i]) continue;
+            var all_deps_handled = true;
+            var any_dep_failed = false;
+            for (deps[i]) |dep| {
+                if (!handled[dep]) {
+                    all_deps_handled = false;
+                    break;
+                }
+                if (failed[dep]) any_dep_failed = true;
+            }
+            if (!all_deps_handled) continue;
+            self.setDeclarationContext(entry.decl);
+            if (any_dep_failed) {
+                poisonDeferredDecl(self, entry);
+                failed[i] = true;
+            } else {
+                const errors_before = errorCount(self);
+                diagnoseDeferredDecl(self, entry);
+                if (errorCount(self) > errors_before) {
+                    failed[i] = true;
+                    poisonDeferredDeclIfMissing(self, entry);
+                }
+            }
+            handled[i] = true;
+            progress = true;
+        }
+    }
+}
+
+fn collectDeferredDeps(self: *Lowering, entry: DeferredDecl, deferred: []const DeferredDecl, decls: []const *const Node) []usize {
+    var out = std.ArrayList(usize).empty;
+    switch (entry.kind) {
+        .untyped_struct_const => {
+            const sl = &entry.decl.data.const_decl.value.data.struct_literal;
+            if (isInferredArrayAnnotation(sl.type_expr) or (sl.struct_name == null and sl.type_expr == null)) {
+                collectSpreadDepsFromFieldInits(self, sl.field_inits, deferred, decls, &out);
+            }
+        },
+        .typed_inferred_const => {
+            const val = entry.decl.data.const_decl.value;
+            collectDeferredDepsFromInit(self, val, true, deferred, decls, &out);
+        },
+        .array_const => {
+            const al = &entry.decl.data.const_decl.value.data.array_literal;
+            collectSpreadDepsFromElements(self, al.elements, deferred, decls, &out);
+        },
+        .typed_inferred_global => {
+            if (entry.decl.data.var_decl.value) |val| {
+                collectDeferredDepsFromInit(self, val, true, deferred, decls, &out);
+            }
+        },
+        .untyped_inferred_global => {
+            collectDeferredDepsFromInit(self, entry.decl.data.var_decl.value.?, false, deferred, decls, &out);
+        },
+    }
+    return out.toOwnedSlice(self.alloc) catch @panic("out of memory");
+}
+
+fn collectDeferredDepsFromInit(self: *Lowering, val: *const Node, include_copy: bool, deferred: []const DeferredDecl, decls: []const *const Node, out: *std.ArrayList(usize)) void {
+    switch (val.data) {
+        .struct_literal => |sl| collectSpreadDepsFromFieldInits(self, sl.field_inits, deferred, decls, out),
+        .array_literal => |al| collectSpreadDepsFromElements(self, al.elements, deferred, decls, out),
+        .identifier, .field_access => if (include_copy) collectDeferredDepsFromOperand(self, val, deferred, decls, out),
+        else => {},
+    }
+}
+
+fn collectSpreadDepsFromFieldInits(self: *Lowering, inits: []const ast.StructFieldInit, deferred: []const DeferredDecl, decls: []const *const Node, out: *std.ArrayList(usize)) void {
+    for (inits) |fi| {
+        if (fi.value.data == .spread_expr) {
+            collectDeferredDepsFromOperand(self, fi.value.data.spread_expr.operand, deferred, decls, out);
+        }
+    }
+}
+
+fn collectSpreadDepsFromElements(self: *Lowering, elements: []const *const Node, deferred: []const DeferredDecl, decls: []const *const Node, out: *std.ArrayList(usize)) void {
+    for (elements) |elem| {
+        if (elem.data == .spread_expr) {
+            collectDeferredDepsFromOperand(self, elem.data.spread_expr.operand, deferred, decls, out);
+        }
+    }
+}
+
+fn collectDeferredDepsFromOperand(self: *Lowering, operand: *const Node, deferred: []const DeferredDecl, decls: []const *const Node, out: *std.ArrayList(usize)) void {
+    switch (operand.data) {
+        .identifier, .field_access => {
+            const target = resolveDeferredTarget(self, operand, deferred, decls) orelse return;
+            for (out.items) |existing| if (existing == target) return;
+            out.append(self.alloc, target) catch @panic("out of memory");
+        },
+        .struct_literal => |sl| collectSpreadDepsFromFieldInits(self, sl.field_inits, deferred, decls, out),
+        .array_literal => |al| collectSpreadDepsFromElements(self, al.elements, deferred, decls, out),
+        else => {},
+    }
+}
+
+fn lookupDeferredSingleAuthor(self: *Lowering, operand: *const Node, from: []const u8) ?resolver_mod.RawAuthor {
+    return switch (operand.data) {
+        .identifier => |id| blk: {
+            const env = self.current_environment orelse self.environmentForSource(from) orelse break :blk null;
+            var res = self.resolver();
+            const set = res.collectVisibleAuthors(id.name, env, .user_bare_flat);
+            defer if (set.flat.len > 0) self.alloc.free(set.flat);
+            if (set.own) |o| break :blk o;
+            if (set.flat.len == 1) break :blk set.flat[0];
+            break :blk null;
+        },
+        .field_access => self.nameAuthor(operand, from),
+        else => null,
+    };
+}
+
+fn resolveDeferredTarget(self: *Lowering, operand: *const Node, deferred: []const DeferredDecl, decls: []const *const Node) ?usize {
+    const mute = Lowering.Mute.enter(self);
+    defer mute.restore();
+    if (self.program_index.decl_table != null) {
+        const from = self.current_source_file orelse self.main_file;
+        if (from) |src| {
+            if (self.current_environment != null or self.environmentForSource(src) != null) {
+                var cur = lookupDeferredSingleAuthor(self, operand, src) orelse return null;
+                var visited: std.ArrayList(*const ast.ConstDecl) = .empty;
+                defer visited.deinit(self.alloc);
+                while (true) {
+                    if (findUnresolvedDeferredByRaw(deferred, cur.raw)) |idx| return idx;
+                    const cd = switch (cur.raw) {
+                        .const_decl => |c| switch (c.value.data) {
+                            .identifier, .field_access => c,
+                            else => return null,
+                        },
+                        else => return null,
+                    };
+                    for (visited.items) |seen| if (seen == cd) return null;
+                    visited.append(self.alloc, cd) catch @panic("out of memory");
+                    const saved = self.lexicalContext();
+                    defer self.restoreLexicalContext(saved);
+                    self.setAuthorContext(cur.id);
+                    cur = lookupDeferredSingleAuthor(self, cd.value, cur.source) orelse return null;
+                }
+            }
+        }
+    }
+    if (operand.data != .identifier) return null;
+    var name = operand.data.identifier.name;
+    var visited: std.ArrayList(*const ast.ConstDecl) = .empty;
+    defer visited.deinit(self.alloc);
+    while (true) {
+        if (findUnresolvedDeferredByName(deferred, name)) |idx| return idx;
+        const alias_cd = findIdentifierConstDecl(decls, name) orelse return null;
+        for (visited.items) |seen| if (seen == alias_cd) return null;
+        visited.append(self.alloc, alias_cd) catch @panic("out of memory");
+        name = alias_cd.value.data.identifier.name;
+    }
+}
+
+fn findUnresolvedDeferredByRaw(deferred: []const DeferredDecl, raw: imports.RawDeclRef) ?usize {
+    for (deferred, 0..) |entry, i| {
+        if (entry.done) continue;
+        const matched = switch (raw) {
+            .const_decl => |cd| entry.decl.data == .const_decl and &entry.decl.data.const_decl == cd,
+            .var_decl => |vd| entry.decl.data == .var_decl and &entry.decl.data.var_decl == vd,
+            else => false,
+        };
+        if (matched) return i;
+    }
+    return null;
+}
+
+fn findUnresolvedDeferredByName(deferred: []const DeferredDecl, name: []const u8) ?usize {
+    for (deferred, 0..) |entry, i| {
+        if (entry.done) continue;
+        const entry_name = switch (entry.decl.data) {
+            .const_decl => |cd| cd.name,
+            .var_decl => |vd| vd.name,
+            else => continue,
+        };
+        if (std.mem.eql(u8, entry_name, name)) return i;
+    }
+    return null;
+}
+
+fn findIdentifierConstDecl(decls: []const *const Node, name: []const u8) ?*const ast.ConstDecl {
+    for (decls) |decl| {
+        if (decl.data != .const_decl) continue;
+        const cd = &decl.data.const_decl;
+        if (std.mem.eql(u8, cd.name, name) and cd.value.data == .identifier) return cd;
+    }
+    return null;
+}
+
+fn canReach(deps: []const []usize, start: usize, target: usize, scratch: []bool) bool {
+    @memset(scratch, false);
+    return dfsReach(deps, start, target, scratch);
+}
+
+fn dfsReach(deps: []const []usize, cur: usize, target: usize, visited: []bool) bool {
+    for (deps[cur]) |next| {
+        if (next == target) return true;
+        if (visited[next]) continue;
+        visited[next] = true;
+        if (dfsReach(deps, next, target, visited)) return true;
+    }
+    return false;
+}
+
+fn isPureConstAliasDecl(decl: *const Node) bool {
+    if (decl.data != .const_decl) return false;
+    return switch (decl.data.const_decl.value.data) {
+        .identifier, .field_access => true,
+        else => false,
+    };
+}
+
+fn deferredDeclNameAndSpan(decl: *const Node) struct { name: []const u8, value_span: ast.Span } {
+    return switch (decl.data) {
+        .const_decl => |cd| .{ .name = cd.name, .value_span = cd.value.span },
+        .var_decl => |vd| .{ .name = vd.name, .value_span = if (vd.value) |v| v.span else vd.name_span },
+        else => unreachable,
+    };
+}
+
+fn diagnoseDeferredDecl(self: *Lowering, entry: DeferredDecl) void {
+    switch (entry.kind) {
+        .untyped_struct_const => {
+            const cd = &entry.decl.data.const_decl;
+            const sl = &cd.value.data.struct_literal;
+            if (isInferredArrayAnnotation(sl.type_expr)) {
+                _ = self.resolveInferredArrayFromStructLiteral(sl.type_expr.?, sl, true);
+                return;
+            }
+            self.putModuleConst(self.declId(.{ .const_decl = cd }, entry.decl.source_file), cd.name, .{ .value = cd.value, .ty = .unresolved });
+            self.registerComptimeTypeListAlias(cd);
+            self.maybeRegisterConstStructGlobal(cd);
+        },
+        .typed_inferred_const => self.registerTypedModuleConst(&entry.decl.data.const_decl),
+        .array_const => self.registerConstArrayGlobal(&entry.decl.data.const_decl),
+        .typed_inferred_global, .untyped_inferred_global => self.registerTopLevelGlobal(&entry.decl.data.var_decl),
+    }
+}
+
+fn poisonDeferredDecl(self: *Lowering, entry: DeferredDecl) void {
+    switch (entry.decl.data) {
+        .const_decl => |*cd| {
+            self.putModuleConst(
+                self.declId(.{ .const_decl = cd }, entry.decl.source_file),
+                cd.name,
+                .{ .value = cd.value, .ty = .unresolved, .poisoned = true },
+            );
+        },
+        .var_decl => |*vd| poisonTopLevelGlobal(self, vd),
+        else => {},
+    }
+}
+
+fn poisonDeferredDeclIfMissing(self: *Lowering, entry: DeferredDecl) void {
+    switch (entry.decl.data) {
+        .const_decl => |*cd| {
+            const id = self.declId(.{ .const_decl = cd }, entry.decl.source_file);
+            if (self.program_index.get(.module_const, id) == null and self.program_index.get(.global, id) == null) {
+                self.putModuleConst(id, cd.name, .{ .value = cd.value, .ty = .unresolved, .poisoned = true });
+            }
+        },
+        .var_decl => |*vd| {
+            const existing = self.global_decl_infos.get(vd);
+            if (existing == null or existing.?.ty == .unresolved) {
+                poisonTopLevelGlobal(self, vd);
+            }
+        },
+        else => {},
+    }
+}
+
+fn poisonTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
+    const gid = if (self.global_decl_infos.get(vd)) |registered| blk: {
+        self.module.globals.items[registered.id.index()].ty = .unresolved;
+        break :blk registered.id;
+    } else self.module.addGlobal(.{
+        .name = self.module.types.internString(vd.extern_name orelse vd.name),
+        .ty = .unresolved,
+        .init_val = null,
+        .is_const = false,
+        .is_extern = vd.is_extern,
+    });
+    const info = program_index_mod.GlobalInfo{ .id = gid, .ty = .unresolved, .poisoned = true };
+    self.global_decl_infos.put(vd, info) catch @panic("out of memory while indexing global declaration identity");
+    self.putGlobal(self.declId(.{ .var_decl = vd }, self.current_source_file), vd.name, info);
+}
+
+fn resolveConstArrayTypeQuiet(self: *Lowering, cd: *const ast.ConstDecl) TypeId {
+    const mute = Lowering.Mute.enter(self);
+    defer mute.restore();
+    const al = &cd.value.data.array_literal;
+    if (cd.type_annotation) |ta| {
+        const ty = self.resolveDeclTypeAnnotationQuiet(ta, cd.value);
+        if (ty == .unresolved) return .unresolved;
+        if (self.expandedElementCount(al.elements, false) == null) return .unresolved;
+        return ty;
+    }
+    return self.arrayLiteralType(al) catch .unresolved;
+}
+
 /// Register a typed module-level value constant (`AF_INET :i32: 2`). Run in
 /// scanDecls pass 2 (after `resolveForwardIdentifierAliases`) so a forward
 /// identifier alias in the annotation (`A :: B; B :: i32; K : A : 42;`)
@@ -2881,12 +3413,8 @@ fn enterValueConst(self: *Lowering, decl: *const Node) ?*const ast.ConstDecl {
 /// would otherwise mistype the constant.
 pub fn registerTypedModuleConst(self: *Lowering, cd: *const ast.ConstDecl) void {
     const ta = cd.type_annotation orelse return;
-    switch (cd.value.data) {
-        .int_literal, .float_literal, .bool_literal, .string_literal, .char_literal, .undef_literal, .default_value, .null_literal, .enum_literal, .binary_op, .unary_op, .struct_literal, .cast_expr, .identifier, .field_access, .index_expr => {},
-        .call => if (Lowering.layoutQuery(cd.value) == null) return,
-        else => return,
-    }
-    const ty = self.resolveType(ta);
+    if (!isTypedModuleConstValue(cd.value)) return;
+    const ty = self.resolveDeclTypeAnnotation(ta, cd.value);
     // An unresolvable annotation is already diagnosed by the type resolver;
     // don't pile a bogus type-mismatch on top, and don't leave the pass-0
     // placeholder behind as a usable const.
@@ -3182,7 +3710,7 @@ fn registerConstScalarGlobal(self: *Lowering, cd: *const ast.ConstDecl) void {
 /// `selectGlobalAuthor` (the per-source partition is written here).
 pub fn registerConstArrayGlobal(self: *Lowering, cd: *const ast.ConstDecl) void {
     const al = &cd.value.data.array_literal;
-    const arr_ty = if (cd.type_annotation) |ta| self.resolveType(ta) else self.builtArrayLiteralType(al, cd.value.span) orelse return;
+    const arr_ty = if (cd.type_annotation) |ta| self.resolveDeclTypeAnnotation(ta, cd.value) else self.builtArrayLiteralType(al, cd.value.span) orelse return;
     if (arr_ty == .unresolved) return; // annotation already diagnosed
     if (arr_ty.isBuiltin() or self.module.types.get(arr_ty) != .array) {
         if (self.diagnostics) |d|
@@ -3190,9 +3718,10 @@ pub fn registerConstArrayGlobal(self: *Lowering, cd: *const ast.ConstDecl) void 
         return;
     }
     const dim = self.module.types.get(arr_ty).array.length;
-    if (dim != al.elements.len) {
+    const expanded_len = self.expandedElementCount(al.elements, true) orelse return;
+    if (dim != expanded_len) {
         if (self.diagnostics) |d|
-            d.addFmt(.err, cd.value.span, "constant '{s}' declares [{d}] elements but its initializer has {d}", .{ cd.name, dim, al.elements.len });
+            d.addFmt(.err, cd.value.span, "constant '{s}' declares [{d}] elements but its initializer has {d}", .{ cd.name, dim, expanded_len });
         return;
     }
     const errors_before = errorCount(self);
@@ -3269,12 +3798,13 @@ pub fn maybeRegisterConstStructGlobal(self: *Lowering, cd: *const ast.ConstDecl)
     if (cd.value.data != .struct_literal) return;
     const src = self.current_source_file orelse self.main_file orelse return;
     const ci = self.sourceModuleConst(src, cd.name) orelse return;
-    if (ci.ty.isBuiltin() or self.module.types.get(ci.ty) != .@"struct") {
+    if (ci.ty.isBuiltin() or (self.module.types.get(ci.ty) != .@"struct" and self.module.types.get(ci.ty) != .array)) {
         if (constHasStorage(cd)) refuseStorageValue(self, cd);
         return;
     }
     const errors_before = errorCount(self);
-    const init_val = self.constStructLiteral(&cd.value.data.struct_literal, ci.ty, cd.value.span, ci.declared_type != null);
+    const frame = lower.ConstFoldFrame{ .name = cd.name, .environment = self.environmentForSource(src), .parent = null };
+    const init_val = self.constStructLiteral(&cd.value.data.struct_literal, ci.ty, cd.value.span, &frame, ci.declared_type != null);
     if (init_val == null and errorCount(self) == errors_before) {
         if (constHasStorage(cd)) refuseStorageValue(self, cd);
         return;
@@ -3305,7 +3835,7 @@ pub fn registerTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
     // expression; extern globals with no annotation are diagnosed
     // because their type can't be inferred without an initializer.
     const var_ty: TypeId = if (vd.type_annotation) |ta|
-        self.resolveType(ta)
+        self.resolveDeclTypeAnnotation(ta, vd.value)
     else if (vd.value) |val| switch (val.data) {
         .comptime_expr => |ce| self.runGlobalType(self.inferExprType(ce.expr)),
         else => self.inferExprType(val),
@@ -3380,6 +3910,7 @@ fn initializeTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
         .untracked => self.program_index.lookup(.global, vd.name) orelse return,
         else => return,
     };
+    if (gi.poisoned) return;
     if (gi.id.index() >= self.module.globals.items.len) return;
     // The fold needs the type, which the scan does not give.
     if (!self.context_settled and (awaitsType(self, vd) or self.holdsUntypedField(gi.ty))) {
@@ -3673,7 +4204,7 @@ pub fn globalInitValuePayload(self: *Lowering, vd: *const ast.VarDecl, v: *const
         else if (sl.field_inits.len == 0 and var_ty != .unresolved and self.refuseEmptyLiteral(var_ty, v.span))
             null
         else
-            self.constStructLiteral(&sl, var_ty, v.span, vd.type_annotation != null) orelse self.diagnoseNonConstGlobal(vd, v, errors_before),
+            self.constStructLiteral(&sl, var_ty, v.span, null, vd.type_annotation != null) orelse self.diagnoseNonConstGlobal(vd, v, errors_before),
         .identifier => |id| blk: {
             // A bare identifier at a PROTOCOL-typed global is an
             // identity erasure of the named global — the declared type states
@@ -4174,6 +4705,7 @@ fn reportCompositeAliasElement(self: *Lowering, cd: *const ast.ConstDecl, node: 
             d.addFmt(.err, node.span, "type alias '{s}' could not be resolved: a tuple element is not a resolvable type", .{cd.name});
         },
         .array_type_expr => |at| {
+            const len_node = at.length orelse return;
             // Precise dimension message where the fold pins it down: an
             // oversized / negative / non-integral constant gets the same
             // located `reportDimError` the direct form (`a : [N]T`) does
@@ -4184,9 +4716,9 @@ fn reportCompositeAliasElement(self: *Lowering, cd: *const ast.ConstDecl, node: 
             // time integer constant", matching the direct form) — so recurse
             // only into the ELEMENT here, never re-emitting a dim message,
             // which would duplicate the resolver's.
-            const dim = type_bridge.foldArrayDim(at.length, &self.module.types, &self.program_index);
+            const dim = type_bridge.foldArrayDim(len_node, &self.module.types, &self.program_index);
             switch (dim) {
-                .too_large, .below_min, .non_integral_float => return program_index_mod.reportDimError(d, at.length.span, dim),
+                .too_large, .below_min, .non_integral_float => return program_index_mod.reportDimError(d, len_node.span, dim),
                 else => {},
             }
             if (typeCarriesUnresolved(&self.module.types, self.resolveTypeWithBindings(at.element_type)))
@@ -5477,6 +6009,8 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, written_name: []c
     // uninstantiated template would otherwise never meet the boundary rules.
     if (fd.type_params.len > 0) {
         self.cursorTemplatePreflight(fd);
+        for (fd.params) |p| self.checkTypeNodeNoInferredArray(p.type_expr);
+        if (fd.return_type) |rt| self.checkTypeNodeNoInferredArray(rt);
         return;
     }
 
@@ -6346,6 +6880,7 @@ pub fn numericConstValue(self: *Lowering, ci: ModuleConstInfo, ctx: lower.Source
 }
 
 pub fn emitModuleConst(self: *Lowering, name: []const u8, ci: ModuleConstInfo, environment: ?imports.EnvironmentId) Ref {
+    if (ci.poisoned) return self.poison(.unresolved);
     const author_pin = self.pinConstValue(ci.value, environment);
     defer author_pin.unpin();
     if (lower.constFoldFrameContains(self.module_const_frame, name, environment)) {
@@ -6382,8 +6917,15 @@ pub fn emitModuleConst(self: *Lowering, name: []const u8, ci: ModuleConstInfo, e
         .string_literal => |lit| {
             const saved_target = self.target_type;
             defer self.target_type = saved_target;
-            self.target_type = self.target_type orelse ci.ty;
-            return self.lowerStringLiteral(lit);
+            self.target_type = if (ci.declared_type) |dt| dt else self.target_type orelse ci.ty;
+            const ref = self.lowerStringLiteral(lit);
+            if (ci.declared_type) |dt| {
+                const ref_ty = self.builder.getRefType(ref);
+                if (ref_ty != dt and ref_ty != .void and dt != .unresolved) {
+                    return self.coerceToType(ref, ref_ty, dt);
+                }
+            }
+            return ref;
         },
         .undef_literal => return self.builder.constUndef(ci.ty),
         .null_literal => {
@@ -6399,8 +6941,14 @@ pub fn emitModuleConst(self: *Lowering, name: []const u8, ci: ModuleConstInfo, e
             self.static_literal = true;
             defer self.static_literal = saved_static;
             const ref = self.lowerExpr(ci.value);
-            if (ci.declared_type != null and self.module.types.get(ci.ty) == .optional)
-                return self.coerceToType(ref, self.builder.getRefType(ref), ci.ty);
+            if (ci.declared_type != null) {
+                const ref_ty = self.builder.getRefType(ref);
+                if (ref_ty != ci.ty and ref_ty != .void and ci.ty != .unresolved and
+                    (self.module.types.get(ci.ty) == .optional or self.module.types.get(ci.ty) == .array))
+                {
+                    return self.coerceToType(ref, ref_ty, ci.ty);
+                }
+            }
             if (ci.value.data != .call or self.fieldCall(ci.value) != null or self.builder.getRefType(ref) != .void or errorCount(self) != errors_before) return ref;
             if (self.diagnostics) |d|
                 d.addFmt(.err, ci.value.span, "'{s}' cannot bind 'void' — this expression produces no value", .{name});

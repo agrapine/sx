@@ -50,7 +50,7 @@ pub fn constructs(self: *Lowering, head: *const Node) bool {
         .call => |c| namesTemplate(self, c.callee) or
             lower_generic.isGenericTypeConstructorCallNode(self, head) or
             lower_generic.isTypeReturningCallNode(self, head),
-        .identifier, .field_access, .enum_literal, .parameterized_type_expr, .type_expr, .tuple_type_expr => true,
+        .identifier, .field_access, .enum_literal, .parameterized_type_expr, .type_expr, .tuple_type_expr, .array_type_expr => true,
         else => false,
     };
 }
@@ -290,7 +290,7 @@ fn walk(self: *Lowering, node: *const Node) void {
         .insert_expr => |ie| walk(self, ie.expr),
         .return_expr => |rs| if (rs.value) |v| walk(self, v),
         .array_type_expr => |at| {
-            walk(self, at.length);
+            if (at.length) |len| walk(self, len);
             walk(self, at.element_type);
         },
         .slice_type_expr => |st| walk(self, st.element_type),

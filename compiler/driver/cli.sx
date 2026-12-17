@@ -3,6 +3,7 @@
 @import "compiler/cimport.sx";
 @import "compiler/sema/comptime_fs.sx";
 @import "compiler/sema/comptime.sx";
+@import "compiler/backend/llvm/debug.sx";
 
 driver_cli :: scope {
     @import "modules/std.sx";
@@ -465,11 +466,39 @@ driver_cli :: scope {
         };
     }
 
-    private compileToLl :: (decoded: *sir.Module, tgt: *llvm_target.TargetInfo) -> string {
+    private isDebugOpt :: (optFlag: string) -> bool {
+        return slice.equal(optFlag, "-O0") or slice.equal(optFlag, "-O1");
+    }
+
+    private buildDebugContext :: (graph: *imports.ProgramGraph, low: *sema_lower.LoweredProgram, optFlag: string) -> llvm_debug.DebugContext {
+        dbg := llvm_debug.DebugContext{
+            mainModId = 0,
+            emitDebugInfo = isDebugOpt(optFlag),
+        };
+        mi : i64 = 0;
+        while mi < graph.modules.len {
+            m := graph.modules.items[mi];
+            dbg.modules.append(.{ path = m.path, source = m.source });
+            mi += 1;
+        }
+        fi : i64 = 0;
+        while fi < low.ctx.funcs.len {
+            f := low.ctx.funcs.items[fi];
+            dbg.funcs.append(.{
+                modId = f.sourceModId,
+                displayName = f.sourceName,
+                declSpanStart = f.declSpanStart,
+            });
+            fi += 1;
+        }
+        return dbg;
+    }
+
+    private compileToLl :: (decoded: *sir.Module, tgt: *llvm_target.TargetInfo, dbg: ?*llvm_debug.DebugContext) -> string {
         if errMsg := llvm_validate.validateModule(decoded) {
             fail(concat("internal error: lowered SIR failed llvm_validate: ", errMsg));
         }
-        res := llvm_emit.compile(decoded, tgt);
+        res := llvm_emit.compileWithDebug(decoded, tgt, dbg);
         return match res {
             case .ir: |s| s;
             case .err: |msg| fail(msg);
@@ -608,6 +637,7 @@ driver_cli :: scope {
     private compileLlToObj :: (
         decoded: *sir.Module,
         tgt: *llvm_target.TargetInfo,
+        dbg: ?*llvm_debug.DebugContext,
         explicitTarget: bool,
         optFlag: string,
         objPath: string,
@@ -616,7 +646,7 @@ driver_cli :: scope {
         if errMsg := llvm_validate.validateModule(decoded) {
             return concat("internal error: lowered SIR failed llvm_validate: ", errMsg);
         }
-        llText := match llvm_emit.compile(decoded, tgt) {
+        llText := match llvm_emit.compileWithDebug(decoded, tgt, dbg) {
             case .ir: |s| s;
             case .err: |msg| return msg;
         };
@@ -809,6 +839,7 @@ driver_cli :: scope {
     private LlvmBuildHooksCtx :: struct {
         decoded: *sir.Module;
         tgt: llvm_target.TargetInfo;
+        dbg: ?*llvm_debug.DebugContext = null;
         explicitTarget: bool;
         optFlag: string;
         linkOpts: *LinkOpts;
@@ -821,7 +852,7 @@ driver_cli :: scope {
     private llvmEmitObjectHook :: (raw: *void) -> sema_ctx.BuildEmitResult {
         hc := @reinterpret(*LlvmBuildHooksCtx, raw);
         if keepPath := hc.emitObjPath {
-            if errMsg := compileLlToObj(hc.decoded, *hc.tgt, hc.explicitTarget, hc.optFlag, keepPath, hc.tmpSeq) {
+            if errMsg := compileLlToObj(hc.decoded, *hc.tgt, hc.dbg, hc.explicitTarget, hc.optFlag, keepPath, hc.tmpSeq) {
                 return .err(errMsg);
             }
             return .ok(keepPath);
@@ -829,7 +860,7 @@ driver_cli :: scope {
         tmpBase := cimport.nextTempPath("obj", hc.tmpSeq);
         objPath := concat(tmpBase, ".o");
         mem.free(context.allocator, tmpBase);
-        if errMsg := compileLlToObj(hc.decoded, *hc.tgt, hc.explicitTarget, hc.optFlag, objPath, hc.tmpSeq) {
+        if errMsg := compileLlToObj(hc.decoded, *hc.tgt, hc.dbg, hc.explicitTarget, hc.optFlag, objPath, hc.tmpSeq) {
             mem.free(context.allocator, objPath);
             return .err(errMsg);
         }
@@ -1321,7 +1352,9 @@ driver_cli :: scope {
         }
 
         if t := timer { t.mark(); }
-        if errMsg := compileLlToObj(decoded, tgt, explicitTarget, optFlag, objPath, tmpSeq) {
+        dbg := buildDebugContext(graph, low, optFlag);
+        defer dbg.deinit();
+        if errMsg := compileLlToObj(decoded, tgt, *dbg, explicitTarget, optFlag, objPath, tmpSeq) {
             fail(errMsg);
         }
         if t := timer { t.record("codegen"); }
@@ -2949,6 +2982,7 @@ driver_cli :: scope {
             tgt := llvm_target.resolve(tripleStr) ?? fail(concat("unsupported target triple: ", tripleStr));
             llvmTgt = tgt;
             impTarget = imports.targetFromLlvm(*tgt);
+            impTarget.errorTraces = !llvm_target.isFreestanding(*tgt) and isDebugOpt(optFlag);
         }
         impTarget.isTest = true;
 
@@ -3690,21 +3724,25 @@ driver_cli :: scope {
             tgt := llvm_target.resolve(tripleStr) ?? fail(concat("unsupported target triple: ", tripleStr));
             llvmTgt = tgt;
             impTarget = imports.targetFromLlvm(*tgt);
+            impTarget.errorTraces = !llvm_target.isFreestanding(*tgt) and isDebugOpt(optFlag);
         } else if cmd == .ir_dump {
             if rt := rawTarget {
                 tgt := llvm_target.resolve(rt) ?? fail(concat("unsupported target triple: ", rt));
                 impTarget = imports.targetFromLlvm(*tgt);
+                impTarget.errorTraces = !llvm_target.isFreestanding(*tgt) and isDebugOpt(optFlag);
             } else if a := arch {
                 impTarget = targetForArch(a);
             } else {
                 tripleStr := llvm_target.hostDefaultTriple();
                 tgt := llvm_target.resolve(tripleStr) ?? fail(concat("unsupported target triple: ", tripleStr));
                 impTarget = imports.targetFromLlvm(*tgt);
+                impTarget.errorTraces = !llvm_target.isFreestanding(*tgt) and isDebugOpt(optFlag);
             }
         } else if cmd == .ir_bin {
             if rt := rawTarget {
                 tgt := llvm_target.resolve(rt) ?? fail(concat("unsupported target triple: ", rt));
                 impTarget = imports.targetFromLlvm(*tgt);
+                impTarget.errorTraces = !llvm_target.isFreestanding(*tgt) and isDebugOpt(optFlag);
             } else {
                 chosenArch = arch ?? .arm64;
                 impTarget = targetForArch(chosenArch);
@@ -3752,7 +3790,9 @@ driver_cli :: scope {
 
         if cmd == .ir {
             tgt := llvmTgt?!;
-            llText := optimizeLl(compileToLl(*decoded, *tgt), optFlag, tmpSeq);
+            dbg := buildDebugContext(*graph, *low, optFlag);
+            defer dbg.deinit();
+            llText := optimizeLl(compileToLl(*decoded, *tgt, *dbg), optFlag, tmpSeq);
             writeStdout(llText);
             return;
         }
@@ -3760,7 +3800,9 @@ driver_cli :: scope {
         if cmd == .emit_ll {
             dstPath := outPath ?? fail("missing -o <output> path");
             tgt := llvmTgt?!;
-            llText := optimizeLl(compileToLl(*decoded, *tgt), optFlag, tmpSeq);
+            dbg := buildDebugContext(*graph, *low, optFlag);
+            defer dbg.deinit();
+            llText := optimizeLl(compileToLl(*decoded, *tgt, *dbg), optFlag, tmpSeq);
             fs.writeFile(dstPath, llText) catch fail(concat("cannot write ", dstPath));
             return;
         }
@@ -3807,7 +3849,9 @@ driver_cli :: scope {
                     if o := ownedObjOut { mem.free(context.allocator, o); }
                 }
                 ensureParentDir(objOut);
-                if errMsg := compileLlToObj(*decoded, *tgt, rawTarget != null, optFlag, objOut, tmpSeq) {
+                dbg := buildDebugContext(*graph, *low, optFlag);
+                defer dbg.deinit();
+                if errMsg := compileLlToObj(*decoded, *tgt, *dbg, rawTarget != null, optFlag, objOut, tmpSeq) {
                     fail(errMsg);
                 }
                 return;
@@ -3853,9 +3897,13 @@ driver_cli :: scope {
                 if kp := keepObjPath { mem.free(context.allocator, kp); }
             }
 
+            dbg := buildDebugContext(*graph, *low, optFlag);
+            defer dbg.deinit();
+
             hookCtx := LlvmBuildHooksCtx{
                 decoded = *decoded,
                 tgt = tgt,
+                dbg = *dbg,
                 explicitTarget = rawTarget != null,
                 optFlag = optFlag,
                 linkOpts = *linkOpts,
