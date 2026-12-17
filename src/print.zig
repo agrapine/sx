@@ -365,7 +365,11 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
             try writer.writeAll("?!");
         },
         .juxtaposition => |jx| {
-            try emitObject(jx.expr, false, writer);
+            if (jx.expr.data == .array_type_expr) {
+                try emitBare(jx.expr, writer);
+            } else {
+                try emitObject(jx.expr, false, writer);
+            }
             try writer.writeAll(" {");
             if (jx.has_header) {
                 try writer.writeAll(" |");
