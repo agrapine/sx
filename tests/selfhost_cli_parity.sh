@@ -488,6 +488,238 @@ if [ "$verify_out" != "12" ]; then
 fi
 echo "selfhost_cli_parity: @import c checks OK"
 
+# 7c. Verify auto-linked runtime C shims (sx_trace, sx_fiber, sx_jni_env_tl) and reachability gating.
+mkdir -p "$WORK/shim_checks"
+cat > "$WORK/shim_checks/trace_ring.sx" << 'EOF'
+@import "modules/std.sx";
+@import "modules/std/trace.sx";
+
+sx_trace_clear :: () @extern();
+
+main :: () -> i32 {
+    sx_trace_clear();
+    trace.sx_trace_push(101 as u64);
+    trace.sx_trace_push(202 as u64);
+    print("len={} trunc={} f0={} f1={}\n", trace.sx_trace_len(), trace.sx_trace_truncated(), trace.sx_trace_frame_at(0), trace.sx_trace_frame_at(1));
+    sx_trace_clear();
+    trace.printCurrent();
+    print("after={}\n", trace.sx_trace_len());
+    return 0;
+}
+EOF
+sx_build "$WORK/shim_checks/trace_ring.sx" "$WORK/shim_checks/trace_ring_zig"
+"$WORK/shim_checks/trace_ring_zig" > "$WORK/shim_checks/trace_ring_zig.out"
+(cd "$WORK/shim_checks" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build trace_ring.sx -o trace_ring_boot)
+"$WORK/shim_checks/trace_ring_boot" > "$WORK/shim_checks/trace_ring_boot.out"
+cmp -s "$WORK/shim_checks/trace_ring_boot.out" "$WORK/shim_checks/trace_ring_zig.out"
+
+cat > "$WORK/shim_checks/failable_main_err.sx" << 'EOF'
+AppErr :: error { Boom };
+main :: () -> !AppErr {
+    raise .Boom;
+}
+EOF
+sx_build "$WORK/shim_checks/failable_main_err.sx" "$WORK/shim_checks/failable_zig"
+(cd "$WORK/shim_checks" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build failable_main_err.sx -o failable_boot)
+set +e
+f_zig_err="$("$WORK/shim_checks/failable_zig" 2>&1)"
+f_zig_rc=$?
+f_boot_err="$("$WORK/shim_checks/failable_boot" 2>&1)"
+f_boot_rc=$?
+set -e
+if [ "$f_zig_rc" -ne 1 ] || [ "$f_boot_rc" -ne 1 ] || ! printf '%s\n' "$f_boot_err" | grep -q "error: unhandled error reached main"; then
+    echo "FAIL [failable main]: zig_rc=$f_zig_rc boot_rc=$f_boot_rc boot_err=$f_boot_err" >&2
+    exit 1
+fi
+
+cat > "$WORK/shim_checks/fiber_tls.sx" << 'EOF'
+@import "modules/std/evented.sx";
+
+main :: () -> i32 {
+    sentinel := @reinterpret(*evented.Worker, 0x4000 as usize);
+    evented.setWorker(sentinel);
+    got := evented.currentWorker();
+    evented.setWorker(@reinterpret(*evented.Worker, 0 as usize));
+    if @reinterpret(usize, got) != (0x4000 as usize) { return 1; }
+    if @reinterpret(usize, evented.currentWorker()) != 0 { return 2; }
+    return 0;
+}
+EOF
+(cd "$WORK/shim_checks" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build fiber_tls.sx -o fiber_tls_boot)
+"$WORK/shim_checks/fiber_tls_boot"
+
+cat > "$WORK/shim_checks/jni_tls.sx" << 'EOF'
+sx_jni_env_tl_get :: () -> ?*void @extern();
+sx_jni_env_tl_set :: (env: ?*void) @extern();
+
+main :: () -> i32 {
+    sentinel := @reinterpret(*void, 0x8000 as usize);
+    sx_jni_env_tl_set(sentinel);
+    got := sx_jni_env_tl_get() ?? return 1;
+    sx_jni_env_tl_set(null);
+    if @reinterpret(usize, got) != (0x8000 as usize) { return 2; }
+    if sx_jni_env_tl_get() != null { return 3; }
+    return 0;
+}
+EOF
+(cd "$WORK/shim_checks" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build jni_tls.sx -o jni_tls_boot)
+"$WORK/shim_checks/jni_tls_boot"
+
+mkdir -p "$WORK/shim_checks/unreach"
+cat > "$WORK/shim_checks/unreach/unused_shims.sx" << 'EOF'
+@import "modules/std/trace.sx";
+@import "modules/std/evented.sx";
+sx_jni_env_tl_get :: () -> ?*void @extern();
+
+dead :: () -> u32 {
+    _ = sx_jni_env_tl_get();
+    _ = evented.currentWorker();
+    return trace.sx_trace_len();
+}
+
+main :: () -> i32 { return 0; }
+EOF
+(cd "$WORK/shim_checks/unreach" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build unused_shims.sx -o unused_shims)
+"$WORK/shim_checks/unreach/unused_shims"
+if [ -d "$WORK/shim_checks/unreach/.sx-cache" ]; then
+    echo "FAIL [shim reachability]: unreachable externs populated .sx-cache" >&2
+    exit 1
+fi
+echo "selfhost_cli_parity: auto-linked runtime C shims (trace, fiber, jni) OK"
+
+# 7d. Verify C .o cache under .sx-cache/c/, cache hit preservation, corrupt recovery, header invalidation, and --no-cache.
+mkdir -p "$WORK/ccache_checks" "$WORK/ccache_nocache" "$WORK/ccache_tmp"
+cat > "$WORK/ccache_checks/inner.h" << 'EOF'
+#define CACHE_DELTA 10
+EOF
+cat > "$WORK/ccache_checks/api.h" << 'EOF'
+#include "inner.h"
+int cache_add(int x);
+EOF
+cat > "$WORK/ccache_checks/impl.c" << 'EOF'
+#include "api.h"
+int cache_add(int x) { return x + CACHE_DELTA; }
+EOF
+cat > "$WORK/ccache_checks/main.sx" << 'EOF'
+@import c {
+    @include "api.h";
+    @source "impl.c";
+};
+main :: () -> i32 { return cache_add(32); }
+EOF
+cat > "$WORK/clang_count.sh" << EOF
+#!/usr/bin/env bash
+for a in "\$@"; do
+    if [ "\$a" = "impl.c" ]; then
+        echo "compile" >> "$WORK/clang_count.log"
+    fi
+done
+exec "$CLANG_BIN" "\$@"
+EOF
+chmod +x "$WORK/clang_count.sh"
+
+(cd "$WORK/ccache_checks" && CLANG="$WORK/clang_count.sh" "$WORK/sx-boot" build main.sx -o bin1)
+set +e; "$WORK/ccache_checks/bin1"; cc_rc=$?; set -e
+if [ "$cc_rc" -ne 42 ]; then
+    echo "FAIL [c cache cold]: rc=$cc_rc" >&2
+    exit 1
+fi
+cached_o="$(find "$WORK/ccache_checks/.sx-cache/c" -name '*.o')"
+cached_cnt="$(printf '%s\n' "$cached_o" | grep -c '\.o$' || true)"
+compile_cnt="$(wc -l < "$WORK/clang_count.log" | tr -d ' ')"
+if [ "$cached_cnt" -ne 1 ] || [ "$compile_cnt" -ne 1 ]; then
+    echo "FAIL [c cache cold]: cached_cnt=$cached_cnt compile_cnt=$compile_cnt" >&2
+    exit 1
+fi
+
+(cd "$WORK/ccache_checks" && CLANG="$WORK/clang_count.sh" "$WORK/sx-boot" build main.sx -o bin2)
+set +e; "$WORK/ccache_checks/bin2"; cc_rc=$?; set -e
+compile_cnt="$(wc -l < "$WORK/clang_count.log" | tr -d ' ')"
+if [ "$cc_rc" -ne 42 ] || [ "$compile_cnt" -ne 1 ] || [ ! -f "$cached_o" ]; then
+    echo "FAIL [c cache warm]: rc=$cc_rc compile_cnt=$compile_cnt exists=$(test -f "$cached_o" && echo yes || echo no)" >&2
+    exit 1
+fi
+
+printf 'bad!' > "$cached_o"
+(cd "$WORK/ccache_checks" && CLANG="$WORK/clang_count.sh" "$WORK/sx-boot" build main.sx -o bin3)
+set +e; "$WORK/ccache_checks/bin3"; cc_rc=$?; set -e
+compile_cnt="$(wc -l < "$WORK/clang_count.log" | tr -d ' ')"
+if [ "$cc_rc" -ne 42 ] || [ "$compile_cnt" -ne 2 ]; then
+    echo "FAIL [c cache corrupt recovery]: rc=$cc_rc compile_cnt=$compile_cnt" >&2
+    exit 1
+fi
+
+cat > "$WORK/ccache_checks/inner.h" << 'EOF'
+#define CACHE_DELTA 20
+EOF
+(cd "$WORK/ccache_checks" && CLANG="$WORK/clang_count.sh" "$WORK/sx-boot" build main.sx -o bin4)
+set +e; "$WORK/ccache_checks/bin4"; cc_rc=$?; set -e
+compile_cnt="$(wc -l < "$WORK/clang_count.log" | tr -d ' ')"
+if [ "$cc_rc" -ne 52 ] || [ "$compile_cnt" -ne 3 ]; then
+    echo "FAIL [c cache transitive header]: rc=$cc_rc compile_cnt=$compile_cnt" >&2
+    exit 1
+fi
+
+cp "$WORK/ccache_checks/inner.h" "$WORK/ccache_checks/api.h" "$WORK/ccache_checks/impl.c" "$WORK/ccache_checks/main.sx" "$WORK/ccache_nocache/"
+(cd "$WORK/ccache_nocache" && TMPDIR="$WORK/ccache_tmp" CLANG="$CLANG_BIN" "$WORK/sx-boot" build --no-cache main.sx -o bin_nc)
+set +e; "$WORK/ccache_nocache/bin_nc"; cc_rc=$?; set -e
+if [ "$cc_rc" -ne 52 ] || [ -d "$WORK/ccache_nocache/.sx-cache" ] || [ -n "$(ls -A "$WORK/ccache_tmp")" ]; then
+    echo "FAIL [c cache --no-cache]: rc=$cc_rc cache=$(test -d "$WORK/ccache_nocache/.sx-cache" && echo yes || echo no) tmp='$(ls -A "$WORK/ccache_tmp")'" >&2
+    exit 1
+fi
+echo "selfhost_cli_parity: C .o cache + hit preservation + corrupt recovery + --no-cache OK"
+
+# 7e. Verify --emit-obj, --compile-only, -L, and --lflags driver flags.
+mkdir -p "$WORK/flag_checks"
+cat > "$WORK/flag_checks/ret7.sx" << 'EOF'
+main :: () -> i32 { return 7; }
+EOF
+CLANG="$CLANG_BIN" "$WORK/sx-boot" build --emit-obj "$WORK/flag_checks/ret7.sx" -o "$WORK/flag_checks/ret7"
+if [ ! -x "$WORK/flag_checks/ret7" ] || [ ! -f "$WORK/flag_checks/ret7.o" ]; then
+    echo "FAIL [--emit-obj]: missing binary or .o" >&2
+    exit 1
+fi
+python3 - "$WORK/flag_checks/ret7.o" << 'PY'
+import sys
+data = open(sys.argv[1], "rb").read(4)
+valid = {b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xce", b"\xca\xfe\xba\xbe", b"\x00asm"}
+assert data in valid, f"unexpected object magic: {data!r}"
+PY
+set +e; "$WORK/flag_checks/ret7"; r7_rc=$?; set -e
+if [ "$r7_rc" -ne 7 ]; then
+    echo "FAIL [--emit-obj run]: rc=$r7_rc" >&2
+    exit 1
+fi
+
+CLANG="$CLANG_BIN" "$WORK/sx-boot" build --compile-only "$WORK/flag_checks/ret7.sx" -o "$WORK/flag_checks/only.o"
+python3 - "$WORK/flag_checks/only.o" << 'PY'
+import sys
+data = open(sys.argv[1], "rb").read(4)
+valid = {b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xce", b"\xca\xfe\xba\xbe", b"\x00asm"}
+assert data in valid, f"unexpected object magic: {data!r}"
+PY
+
+cat > "$WORK/flag_checks/extlib.c" << 'EOF'
+int ext_sum(int a, int b) { return a + b; }
+EOF
+"$CLANG_BIN" -c "$WORK/flag_checks/extlib.c" -o "$WORK/flag_checks/extlib.o"
+ar rcs "$WORK/flag_checks/libextsum.a" "$WORK/flag_checks/extlib.o"
+cat > "$WORK/flag_checks/use_ext.sx" << 'EOF'
+ext_sum :: (a: i32, b: i32) -> i32 @extern();
+main :: () -> i32 { return ext_sum(19, 23); }
+EOF
+CLANG="$CLANG_BIN" "$WORK/sx-boot" build -L "$WORK/flag_checks" --lflags "-lextsum" "$WORK/flag_checks/use_ext.sx" -o "$WORK/flag_checks/use_ext1"
+CLANG="$CLANG_BIN" "$WORK/sx-boot" build "-L$WORK/flag_checks" --lflags "-lextsum" "$WORK/flag_checks/use_ext.sx" -o "$WORK/flag_checks/use_ext2"
+set +e
+"$WORK/flag_checks/use_ext1"; e1_rc=$?
+"$WORK/flag_checks/use_ext2"; e2_rc=$?
+set -e
+if [ "$e1_rc" -ne 42 ] || [ "$e2_rc" -ne 42 ]; then
+    echo "FAIL [-L / --lflags]: rc=$e1_rc / $e2_rc" >&2
+    exit 1
+fi
+echo "selfhost_cli_parity: --emit-obj + --compile-only + -L + --lflags OK"
+
 # 8. Verify zero-libc native Linux ELF binary CLI (local on Linux, arm64 Lima VM on macOS).
 "$WORK/sx-boot" build-native --arch "$ARCH" compiler/driver/main.sx -o "$WORK/sx-boot-native"
 native_info="$(file -b "$WORK/sx-boot-native")"
