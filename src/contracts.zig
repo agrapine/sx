@@ -798,8 +798,9 @@ test "compiler/cpu_features.sx declares the entries of src/cpu_features.zig, in 
     try std.testing.expectEqual(cpu_features.features.len, i);
 }
 
-test "compiler/cpu_features.sx baseline tables match LLVM TargetConfig baselines" {
+test "compiler/cpu_features.sx CPU profiles match LLVM TargetConfig" {
     const cpu_features = @import("cpu_features.zig");
+    const llvm_c = @import("llvm_api.zig").c;
     const target = @import("target.zig");
     const corpus_paths = @import("corpus_paths");
     var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
@@ -811,15 +812,123 @@ test "compiler/cpu_features.sx baseline tables match LLVM TargetConfig baselines
     const path = try std.fs.path.join(a, &.{ corpus_paths.build_root, "compiler/cpu_features.sx" });
     const src = try std.Io.Dir.readFileAlloc(.cwd(), io, path, a, .limited(1 << 20));
 
-    const Profile = struct {
-        table_name: []const u8,
+    const pool_prefix = "\n    CPU_PROFILE_FEATURES : [";
+    const pool_start = (std.mem.indexOf(u8, src, pool_prefix) orelse return error.CpuProfilePoolMissing) + pool_prefix.len;
+    const pool_len_end = std.mem.indexOfScalarPos(u8, src, pool_start, ']') orelse return error.CpuProfilePoolMalformed;
+    const declared_pool_len = try std.fmt.parseInt(usize, src[pool_start..pool_len_end], 10);
+    const pool_tag = "]u16 : .[";
+    try std.testing.expect(std.mem.startsWith(u8, src[pool_len_end..], pool_tag));
+    const pool_body_start = pool_len_end + pool_tag.len;
+    const pool_body_end = std.mem.indexOfPos(u8, src, pool_body_start, "];") orelse return error.CpuProfilePoolUnterminated;
+
+    var pool: std.ArrayList(u16) = .empty;
+    var pool_it = std.mem.tokenizeAny(u8, src[pool_body_start..pool_body_end], ", \t\r\n");
+    while (pool_it.next()) |tok| {
+        try pool.append(a, try std.fmt.parseInt(u16, tok, 10));
+    }
+    try std.testing.expectEqual(declared_pool_len, pool.items.len);
+
+    const ProfileRow = struct {
         arch: cpu_features.Arch,
+        name: [:0]const u8,
+        start: usize,
+        len: usize,
+    };
+    const rows_prefix = "\n    CPU_PROFILES : [";
+    const rows_start = (std.mem.indexOf(u8, src, rows_prefix) orelse return error.CpuProfilesTableMissing) + rows_prefix.len;
+    const rows_len_end = std.mem.indexOfScalarPos(u8, src, rows_start, ']') orelse return error.CpuProfilesTableMalformed;
+    const declared_rows_len = try std.fmt.parseInt(usize, src[rows_start..rows_len_end], 10);
+    const rows_tag = "]CpuProfile : .[\n";
+    try std.testing.expect(std.mem.startsWith(u8, src[rows_len_end..], rows_tag));
+
+    var rows: std.ArrayList(ProfileRow) = .empty;
+    var row_lines = std.mem.splitScalar(u8, src[rows_len_end + rows_tag.len ..], '\n');
+    while (row_lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " ");
+        if (std.mem.eql(u8, trimmed, "];")) break;
+        const arch_pre = ".{ arch = .";
+        try std.testing.expect(std.mem.startsWith(u8, trimmed, arch_pre));
+        const after_arch = trimmed[arch_pre.len..];
+        const name_sep = ", name = \"";
+        const arch_end = std.mem.indexOf(u8, after_arch, name_sep) orelse return error.CpuProfileRowMalformed;
+        const arch_str = after_arch[0..arch_end];
+        const arch: cpu_features.Arch = if (std.mem.eql(u8, arch_str, "x86"))
+            .x86
+        else if (std.mem.eql(u8, arch_str, "aarch64"))
+            .aarch64
+        else if (std.mem.eql(u8, arch_str, "wasm"))
+            .wasm
+        else
+            return error.CpuProfileRowMalformed;
+        const after_name_open = after_arch[arch_end + name_sep.len ..];
+        const start_sep = "\", start = ";
+        const name_end = std.mem.indexOf(u8, after_name_open, start_sep) orelse return error.CpuProfileRowMalformed;
+        const name_z = try a.dupeZ(u8, after_name_open[0..name_end]);
+        const after_start = after_name_open[name_end + start_sep.len ..];
+        const len_sep = ", len = ";
+        const start_end = std.mem.indexOf(u8, after_start, len_sep) orelse return error.CpuProfileRowMalformed;
+        const start_val = try std.fmt.parseInt(usize, after_start[0..start_end], 10);
+        const after_len = after_start[start_end + len_sep.len ..];
+        const suffix = " },";
+        try std.testing.expect(std.mem.endsWith(u8, after_len, suffix));
+        const len_val = try std.fmt.parseInt(usize, after_len[0 .. after_len.len - suffix.len], 10);
+        try std.testing.expect(start_val + len_val <= pool.items.len);
+        try rows.append(a, .{ .arch = arch, .name = name_z, .start = start_val, .len = len_val });
+    } else return error.CpuProfilesTableUnterminated;
+    try std.testing.expectEqual(declared_rows_len, rows.items.len);
+
+    const ArchQuery = struct {
+        names: [][*:0]const u8,
+        indices: []u16,
+        enabled: []?bool,
+    };
+    var arch_queries: [3]ArchQuery = undefined;
+    for ([_]cpu_features.Arch{ .x86, .aarch64, .wasm }, 0..) |arch, qi| {
+        var count: usize = 0;
+        for (cpu_features.features) |f| {
+            if (f.arch == arch) count += 1;
+        }
+        const names = try a.alloc([*:0]const u8, count);
+        const indices = try a.alloc(u16, count);
+        const enabled = try a.alloc(?bool, count);
+        var ai: usize = 0;
+        for (cpu_features.features, 0..) |f, idx| {
+            if (f.arch != arch) continue;
+            names[ai] = f.llvm_name.ptr;
+            indices[ai] = @intCast(idx);
+            ai += 1;
+        }
+        arch_queries[qi] = .{ .names = names, .indices = indices, .enabled = enabled };
+    }
+
+    for (rows.items) |row| {
+        const triple: [:0]const u8 = switch (row.arch) {
+            .x86 => "x86_64-unknown-linux-gnu",
+            .aarch64 => "aarch64-unknown-linux-gnu",
+            .wasm => "wasm32-unknown-unknown",
+        };
+        try std.testing.expect(llvm_c.sx_llvm_cpu_is_valid(triple.ptr, row.name.ptr) != 0);
+        const q = arch_queries[@intFromEnum(row.arch)];
+        const tc = target.TargetConfig{ .triple = triple.ptr, .cpu = row.name.ptr };
+        tc.baselineHasFeatures(q.names, q.enabled);
+        var want: std.ArrayList(u16) = .empty;
+        for (q.enabled, 0..) |on, ei| {
+            if (on orelse false) try want.append(a, q.indices[ei]);
+        }
+        try std.testing.expectEqualSlices(u16, want.items, pool.items[row.start .. row.start + row.len]);
+    }
+
+    const DefaultCheck = struct {
+        arch: cpu_features.Arch,
+        cpu_name: []const u8,
+        const_name: []const u8,
         triples: []const [:0]const u8,
     };
-    const profiles = [_]Profile{
+    const defaults = [_]DefaultCheck{
         .{
-            .table_name = "BASELINE_X86_64",
             .arch = .x86,
+            .cpu_name = "generic",
+            .const_name = "CPU_X86_GENERIC",
             .triples = &.{
                 "x86_64-unknown-linux-gnu",
                 "x86_64-apple-darwin",
@@ -829,8 +938,9 @@ test "compiler/cpu_features.sx baseline tables match LLVM TargetConfig baselines
             },
         },
         .{
-            .table_name = "BASELINE_AARCH64",
             .arch = .aarch64,
+            .cpu_name = "generic",
+            .const_name = "CPU_AARCH64_GENERIC",
             .triples = &.{
                 "aarch64-unknown-linux-gnu",
                 "aarch64-apple-ios",
@@ -840,13 +950,15 @@ test "compiler/cpu_features.sx baseline tables match LLVM TargetConfig baselines
             },
         },
         .{
-            .table_name = "BASELINE_AARCH64_MACOS",
             .arch = .aarch64,
+            .cpu_name = "apple-m1",
+            .const_name = "CPU_AARCH64_APPLE_M1",
             .triples = &.{"arm64-apple-darwin"},
         },
         .{
-            .table_name = "BASELINE_WASM",
             .arch = .wasm,
+            .cpu_name = "generic",
+            .const_name = "CPU_WASM_GENERIC",
             .triples = &.{
                 "wasm32-unknown-unknown",
                 "wasm32-unknown-emscripten",
@@ -855,48 +967,22 @@ test "compiler/cpu_features.sx baseline tables match LLVM TargetConfig baselines
         },
     };
 
-    for (profiles) |prof| {
-        const prefix = try std.fmt.allocPrint(a, "\n    {s} : [", .{prof.table_name});
-        const start = (std.mem.indexOf(u8, src, prefix) orelse return error.BaselineTableMissing) + prefix.len;
-        const len_end = std.mem.indexOfScalarPos(u8, src, start, ']') orelse return error.BaselineTableMalformed;
-        const declared_len = try std.fmt.parseInt(usize, src[start..len_end], 10);
-        const body_tag = "]u16 : .[";
-        try std.testing.expect(std.mem.startsWith(u8, src[len_end..], body_tag));
-        const body_start = len_end + body_tag.len;
-        const body_end = std.mem.indexOfPos(u8, src, body_start, "];") orelse return error.BaselineTableUnterminated;
-
-        var got: std.ArrayList(u16) = .empty;
-        var it = std.mem.splitScalar(u8, std.mem.trim(u8, src[body_start..body_end], " "), ',');
-        while (it.next()) |tok| {
-            const trimmed = std.mem.trim(u8, tok, " ");
-            if (trimmed.len == 0) continue;
-            try got.append(a, try std.fmt.parseInt(u16, trimmed, 10));
-        }
-        try std.testing.expectEqual(declared_len, got.items.len);
-
-        var arch_count: usize = 0;
-        for (cpu_features.features) |f| {
-            if (f.arch == prof.arch) arch_count += 1;
-        }
-        const names = try a.alloc([*:0]const u8, arch_count);
-        const indices = try a.alloc(u16, arch_count);
-        const enabled = try a.alloc(?bool, arch_count);
-        var ai: usize = 0;
-        for (cpu_features.features, 0..) |f, idx| {
-            if (f.arch != prof.arch) continue;
-            names[ai] = f.llvm_name.ptr;
-            indices[ai] = @intCast(idx);
-            ai += 1;
-        }
-
-        for (prof.triples) |triple| {
+    for (defaults) |def| {
+        const matched_idx: usize = for (rows.items, 0..) |row, idx| {
+            if (row.arch == def.arch and std.mem.eql(u8, row.name, def.cpu_name)) break idx;
+        } else return error.DefaultCpuProfileMissing;
+        const matched = rows.items[matched_idx];
+        const const_decl = try std.fmt.allocPrint(a, "\n    {s} : u32 : {d};\n", .{ def.const_name, matched_idx });
+        try std.testing.expect(std.mem.indexOf(u8, src, const_decl) != null);
+        const q = arch_queries[@intFromEnum(def.arch)];
+        for (def.triples) |triple| {
             const tc = target.TargetConfig{ .triple = triple.ptr };
-            tc.baselineHasFeatures(names, enabled);
+            tc.baselineHasFeatures(q.names, q.enabled);
             var want: std.ArrayList(u16) = .empty;
-            for (enabled, 0..) |on, ei| {
-                if (on orelse false) try want.append(a, indices[ei]);
+            for (q.enabled, 0..) |on, ei| {
+                if (on orelse false) try want.append(a, q.indices[ei]);
             }
-            try std.testing.expectEqualSlices(u16, want.items, got.items);
+            try std.testing.expectEqualSlices(u16, want.items, pool.items[matched.start .. matched.start + matched.len]);
         }
     }
 }
@@ -1431,7 +1517,7 @@ fn expectProbeTableEqual(zig_table: []const @import("backend/llvm/cpu_probe.zig"
     }
 }
 
-test "compiler/cpu_features.sx implication table matches LLVM generic subtarget implications" {
+test "compiler/cpu_features.sx implication table matches LLVM feature implications" {
     const cpu_features = @import("cpu_features.zig");
     const target = @import("target.zig");
     const corpus_paths = @import("corpus_paths");
@@ -1474,14 +1560,26 @@ test "compiler/cpu_features.sx implication table matches LLVM generic subtarget 
         }
         const generic = target.TargetConfig{ .triple = ac.triple.ptr, .cpu = "generic", .features = "" };
         generic.baselineHasFeatures(names, base);
-        var flag_buf: [64]u8 = undefined;
+        var clear: std.ArrayList(u8) = .empty;
+        for (names, base) |name, on| {
+            if (on orelse false) {
+                if (clear.items.len > 0) try clear.append(a, ',');
+                try clear.append(a, '-');
+                try clear.appendSlice(a, std.mem.span(name));
+            }
+        }
+        var cleared = generic;
+        cleared.features = (try a.dupeZ(u8, clear.items)).ptr;
+        cleared.baselineHasFeatures(names, base);
+        for (base) |on| try std.testing.expect(!(on orelse false));
+        const sep = if (clear.items.len > 0) "," else "";
         for (names, indices, 0..) |name, src_idx, i| {
             var with_one = generic;
-            with_one.features = (try std.fmt.bufPrintZ(&flag_buf, "+{s}", .{std.mem.span(name)})).ptr;
+            with_one.features = (try std.fmt.allocPrintSentinel(a, "{s}{s}+{s}", .{ clear.items, sep, std.mem.span(name) }, 0)).ptr;
             with_one.baselineHasFeatures(names, with);
-            for (with, base, indices, 0..) |on, before, dst_idx, k| {
+            for (with, indices, 0..) |on, dst_idx, k| {
                 if (k == i) continue;
-                if ((on orelse false) and !(before orelse false)) {
+                if (on orelse false) {
                     try want.append(a, .{ .feature = src_idx, .implied = dst_idx });
                 }
             }
