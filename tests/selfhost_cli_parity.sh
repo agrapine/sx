@@ -435,7 +435,60 @@ if [ "$ct_trace_rc" -eq 0 ] \
     echo "FAIL [test comptime trace]: rc=$ct_trace_rc out=$ct_trace_out" >&2
     exit 1
 fi
-echo "selfhost_cli_parity: test --list + --filter + pass/skip + fail + --time + --help + --emit-obj + comptime trace OK"
+mkdir -p "$WORK/pkg_suite/left" "$WORK/pkg_suite/right" "$WORK/pkg_tmp"
+cat > "$WORK/pkg_suite/left/a.sx" << 'EOF'
+@import "modules/std.sx";
+@test("left passes", stage = .both) { try test.expectEqual(1, 1); }
+@test("left skip", skip = "wip") { @assert(false); }
+EOF
+cat > "$WORK/pkg_suite/right/b.sx" << 'EOF'
+@import "modules/std.sx";
+@test("right passes") { try test.expectEqual(2, 2); }
+@test("right fails") { try test.expectEqual(2, 3); }
+EOF
+set +e
+pkg_all_out="$(cd "$WORK/pkg_suite" && TMPDIR="$WORK/pkg_tmp" CLANG="$CLANG_BIN" "$WORK/sx-boot" test --no-cache . 2>&1)"
+pkg_all_rc=$?
+set -e
+if [ "$pkg_all_rc" -eq 0 ] \
+   || ! printf '%s\n' "$pkg_all_out" | grep -q "Compiled left/a.sx" \
+   || ! printf '%s\n' "$pkg_all_out" | grep -q "Compiled right/b.sx" \
+   || ! printf '%s\n' "$pkg_all_out" | grep -q "2 packages: 3 passed · 1 failed · 1 skipped" \
+   || [ -n "$(ls -A "$WORK/pkg_tmp")" ]; then
+    echo "FAIL [test packages]: rc=$pkg_all_rc tmp='$(ls -A "$WORK/pkg_tmp")' out=$pkg_all_out" >&2
+    exit 1
+fi
+pkg_filt_out="$(cd "$WORK/pkg_suite" && TMPDIR="$WORK/pkg_tmp" CLANG="$CLANG_BIN" "$WORK/sx-boot" test --no-cache --filter "right passes" . 2>&1)"
+if ! printf '%s\n' "$pkg_filt_out" | grep -q "2 packages: 1 passed" \
+   || [ -n "$(ls -A "$WORK/pkg_tmp")" ]; then
+    echo "FAIL [test packages filter]: tmp='$(ls -A "$WORK/pkg_tmp")' out=$pkg_filt_out" >&2
+    exit 1
+fi
+set +e
+pkg_list_empty_out="$(cd "$WORK/pkg_suite" && "$WORK/sx-boot" test --list --filter "no_such_pkg_test" . 2>&1)"
+pkg_list_empty_rc=$?
+set -e
+if [ "$pkg_list_empty_rc" -eq 0 ] || ! printf '%s\n' "$pkg_list_empty_out" | grep -q "no test matches the filter"; then
+    echo "FAIL [test packages --list empty]: rc=$pkg_list_empty_rc out=$pkg_list_empty_out" >&2
+    exit 1
+fi
+mkdir -p "$WORK/pkg_suite/broken"
+cat > "$WORK/pkg_suite/broken/bad.sx" << 'EOF'
+@import "modules/std.sx";
+@test("does not compile") { x : i32 = "a"; }
+EOF
+set +e
+pkg_broken_out="$(cd "$WORK/pkg_suite" && TMPDIR="$WORK/pkg_tmp" CLANG="$CLANG_BIN" "$WORK/sx-boot" test --no-cache --fail-fast broken left 2>&1)"
+pkg_broken_rc=$?
+set -e
+if [ "$pkg_broken_rc" -eq 0 ] \
+   || ! printf '%s\n' "$pkg_broken_out" | grep -q "error: the tests of broken did not compile" \
+   || ! printf '%s\n' "$pkg_broken_out" | grep -q "not compiled" \
+   || [ -n "$(ls -A "$WORK/pkg_tmp")" ]; then
+    echo "FAIL [test packages compile error]: rc=$pkg_broken_rc tmp='$(ls -A "$WORK/pkg_tmp")' out=$pkg_broken_out" >&2
+    exit 1
+fi
+echo "selfhost_cli_parity: test --list + --filter + pass/skip + fail + --time + --help + --emit-obj + comptime trace + packages OK"
 
 # 7. Verify `sx-boot --batch` wire protocol and `tests/ir_parity.sh` compatibility.
 python3 - "$WORK/sx-boot" "$CLANG_BIN" << 'PY'
@@ -876,6 +929,14 @@ set -e
 [ "$brc" -ne 0 ]
 printf '%s\n' "$bad_out" | grep -q "0 passed · 2 failed"
 printf '%s\n' "$bad_out" | grep -q "CRASH bad exit2"
+set +e
+pkg_native_out="$(./sx-boot-native test --no-cache "$W/tdir" 2>&1)"
+pnrc=$?
+set -e
+[ "$pnrc" -ne 0 ]
+printf '%s\n' "$pkg_native_out" | grep -q "Compiled tdir/ok.sx"
+printf '%s\n' "$pkg_native_out" | grep -q "Compiled tdir/nested/bad.sx"
+printf '%s\n' "$pkg_native_out" | grep -q "2 packages: 1 passed · 2 failed · 2 skipped"
 
 python3 - "$W/sx-boot-native" << 'PY'
 import subprocess, sys
