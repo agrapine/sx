@@ -2958,20 +2958,81 @@ sema_lower :: scope {
         if !hasU32InList(list, val) { list.append(val); }
     }
 
-    private hasStrInList :: (list: *List(string), s: string) -> bool {
-        i : i64 = 0;
-        while i < list.len {
-            if slice.equal(list.items[i], s) { return true; }
-            i += 1;
-        }
-        return false;
-    }
-
     private appendAllUniqueU32 :: (dst: *List(u32), src: *List(u32)) {
         i : i64 = 0;
         while i < src.len {
             appendUniqueU32(dst, src.items[i]);
             i += 1;
+        }
+    }
+
+    private appendDeclKeyToBuf :: (buf: *List(u8), modId: u32, nodeId: u32) {
+        ir_types.appendU32(buf, modId);
+        buf.append(':');
+        ir_types.appendU32(buf, nodeId);
+    }
+
+    private appendSortedU32ToBuf :: (buf: *List(u8), list: *List(u32)) {
+        if list.len == 0 { return; }
+        tmp := List(u32).withCapacity(list.len);
+        defer tmp.deinit();
+        i : i64 = 0;
+        while i < list.len {
+            tmp.append(list.items[i]);
+            i += 1;
+        }
+        i = 1;
+        while i < tmp.len {
+            v := tmp.items[i];
+            j := i;
+            while j > 0 and tmp.items[j - 1] > v {
+                tmp.items[j] = tmp.items[j - 1];
+                j -= 1;
+            }
+            tmp.items[j] = v;
+            i += 1;
+        }
+        i = 0;
+        while i < tmp.len {
+            if i > 0 { buf.append(','); }
+            ir_types.appendU32(buf, tmp.items[i]);
+            i += 1;
+        }
+    }
+
+    private cloneU8Buf :: (src: *List(u8)) -> List(u8) {
+        out := List(u8).withCapacity(src.len);
+        ir_types.appendStr(*out, src.items);
+        return out;
+    }
+
+    private DepCacheEntry :: struct {
+        key: List(u8) = .{};
+        retPtrs: List(u32) = .{};
+
+        deinit :: (self: *DepCacheEntry) {
+            self.key.deinit();
+            self.retPtrs.deinit();
+        }
+    }
+
+    private ActiveDepCall :: struct {
+        activeKey: List(u8) = .{};
+        paramPtrs: List(List(u32)) = .{};
+        retPtrs: List(u32) = .{};
+        hitWhileActive: bool = false;
+        paramsGrew: bool = false;
+        minDepIdx: i64 = 0;
+
+        deinit :: (self: *ActiveDepCall) {
+            self.activeKey.deinit();
+            i : i64 = 0;
+            while i < self.paramPtrs.len {
+                self.paramPtrs.items[i].deinit();
+                i += 1;
+            }
+            self.paramPtrs.deinit();
+            self.retPtrs.deinit();
         }
     }
 
@@ -3034,15 +3095,64 @@ sema_lower :: scope {
     private GlobalDepWalk :: struct {
         ctx: *sema_ctx.SemaCtx;
         deps: *GlobalDepLists;
-        visitedDecls: List(string) = .{};
-        activeFns: List(string) = .{};
+        cacheMap: ir_types.StrMap = .{};
+        cacheEntries: List(DepCacheEntry) = .{};
+        activeCalls: List(ActiveDepCall) = .{};
         visitedTypes: List(u32) = .{};
 
         deinit :: (self: *GlobalDepWalk) {
-            self.visitedDecls.deinit();
-            self.activeFns.deinit();
+            self.cacheMap.deinit();
+            i : i64 = 0;
+            while i < self.cacheEntries.len {
+                self.cacheEntries.items[i].deinit();
+                i += 1;
+            }
+            self.cacheEntries.deinit();
+            i = 0;
+            while i < self.activeCalls.len {
+                self.activeCalls.items[i].deinit();
+                i += 1;
+            }
+            self.activeCalls.deinit();
             self.visitedTypes.deinit();
         }
+    }
+
+    private findActiveDepCall :: (w: *GlobalDepWalk, activeKey: string) -> ?i64 {
+        i := w.activeCalls.len - 1;
+        while i >= 0 {
+            if slice.equal(w.activeCalls.items[i].activeKey.items, activeKey) { return i; }
+            i -= 1;
+        }
+        return null;
+    }
+
+    private noteActiveDepEdge :: (w: *GlobalDepWalk, targetIdx: i64) {
+        w.activeCalls.items[targetIdx].hitWhileActive = true;
+        if w.activeCalls.len > 0 {
+            topIdx := w.activeCalls.len - 1;
+            if targetIdx < w.activeCalls.items[topIdx].minDepIdx {
+                w.activeCalls.items[topIdx].minDepIdx = targetIdx;
+            }
+        }
+    }
+
+    private propagateMinDepToParent :: (w: *GlobalDepWalk, childMinDep: i64) {
+        if w.activeCalls.len > 0 {
+            topIdx := w.activeCalls.len - 1;
+            if childMinDep < w.activeCalls.items[topIdx].minDepIdx {
+                w.activeCalls.items[topIdx].minDepIdx = childMinDep;
+            }
+        }
+    }
+
+    private putDepCache :: (w: *GlobalDepWalk, keyBuf: *List(u8), retPtrs: *List(u32)) {
+        if w.cacheMap.get(keyBuf.items) != null { return; }
+        entry := DepCacheEntry{ key = cloneU8Buf(keyBuf) };
+        appendAllUniqueU32(*entry.retPtrs, retPtrs);
+        idx := w.cacheEntries.len as u32;
+        w.cacheEntries.append(entry);
+        w.cacheMap.put(w.cacheEntries.items[idx as i64].key.items, idx);
     }
 
     private pushLocalBinding :: (env: *PtrEnv, name: string, gidsOpt: ?*List(u32)) {
@@ -3136,6 +3246,130 @@ sema_lower :: scope {
         return null;
     }
 
+    private walkCachedDeclExpr :: (w: *GlobalDepWalk, keyBuf: *List(u8), modId: u32, scopeId: u32, exprNid: ast.NodeId, expectedTyOpt: ?u32, inAddrOf: bool, outPtrGids: ?*List(u32)) {
+        if ci := w.cacheMap.get(keyBuf.items) {
+            if op := outPtrGids { appendAllUniqueU32(op, *w.cacheEntries.items[ci as i64].retPtrs); }
+            return;
+        }
+        if targetIdx := findActiveDepCall(w, keyBuf.items) {
+            noteActiveDepEdge(w, targetIdx);
+            if op := outPtrGids { appendAllUniqueU32(op, *w.activeCalls.items[targetIdx].retPtrs); }
+            return;
+        }
+        myIdx := w.activeCalls.len;
+        w.activeCalls.append(ActiveDepCall{ activeKey = cloneU8Buf(keyBuf), minDepIdx = myIdx });
+        while true {
+            prevRet := w.activeCalls.items[myIdx].retPtrs.len;
+            w.activeCalls.items[myIdx].hitWhileActive = false;
+            subEnv := PtrEnv{};
+            iterOut := List(u32){};
+            collectGlobalInitDepsInNode(w, modId, scopeId, exprNid, expectedTyOpt, *subEnv, inAddrOf, *iterOut, null);
+            subEnv.deinit();
+            appendAllUniqueU32(*w.activeCalls.items[myIdx].retPtrs, *iterOut);
+            iterOut.deinit();
+            if w.ctx.hasErr() { break; }
+            if !(w.activeCalls.items[myIdx].hitWhileActive and w.activeCalls.items[myIdx].retPtrs.len > prevRet) {
+                break;
+            }
+        }
+        doneFrame := w.activeCalls.pop()?!;
+        propagateMinDepToParent(w, doneFrame.minDepIdx);
+        if !w.ctx.hasErr() and doneFrame.minDepIdx == myIdx {
+            putDepCache(w, keyBuf, *doneFrame.retPtrs);
+        }
+        if op := outPtrGids { appendAllUniqueU32(op, *doneFrame.retPtrs); }
+        doneFrame.deinit();
+    }
+
+    private walkCachedFnDecl :: (w: *GlobalDepWalk, fd: symbols.DeclEntry, fdecl: ast.FnDecl, boundParams: *List(List(u32)), outPtrGids: ?*List(u32)) {
+        activeKeyBuf := List(u8).withCapacity(24);
+        defer activeKeyBuf.deinit();
+        ir_types.appendStr(*activeKeyBuf, "f:");
+        appendDeclKeyToBuf(*activeKeyBuf, fd.modId, fd.nodeId);
+
+        cacheKeyBuf := List(u8).withCapacity(32);
+        defer cacheKeyBuf.deinit();
+        ir_types.appendStr(*cacheKeyBuf, activeKeyBuf.items);
+        anyParamPtr := false;
+        pi : i64 = 0;
+        while pi < boundParams.len {
+            if boundParams.items[pi].len > 0 { anyParamPtr = true; break; }
+            pi += 1;
+        }
+        if anyParamPtr {
+            pi = 0;
+            while pi < boundParams.len {
+                cacheKeyBuf.append('|');
+                appendSortedU32ToBuf(*cacheKeyBuf, *boundParams.items[pi]);
+                pi += 1;
+            }
+        }
+
+        if ci := w.cacheMap.get(cacheKeyBuf.items) {
+            if op := outPtrGids { appendAllUniqueU32(op, *w.cacheEntries.items[ci as i64].retPtrs); }
+            return;
+        }
+        if targetIdx := findActiveDepCall(w, activeKeyBuf.items) {
+            noteActiveDepEdge(w, targetIdx);
+            pi = 0;
+            while pi < boundParams.len and pi < w.activeCalls.items[targetIdx].paramPtrs.len {
+                dst : *List(u32) = *w.activeCalls.items[targetIdx].paramPtrs.items[pi];
+                beforeLen := dst.len;
+                appendAllUniqueU32(dst, *boundParams.items[pi]);
+                if dst.len > beforeLen {
+                    w.activeCalls.items[targetIdx].paramsGrew = true;
+                }
+                pi += 1;
+            }
+            if op := outPtrGids { appendAllUniqueU32(op, *w.activeCalls.items[targetIdx].retPtrs); }
+            return;
+        }
+
+        myIdx := w.activeCalls.len;
+        frameParams := List(List(u32)).withCapacity(boundParams.len);
+        pi = 0;
+        while pi < boundParams.len {
+            copy := List(u32){};
+            appendAllUniqueU32(*copy, *boundParams.items[pi]);
+            frameParams.append(copy);
+            pi += 1;
+        }
+        w.activeCalls.append(ActiveDepCall{
+            activeKey = cloneU8Buf(*activeKeyBuf),
+            paramPtrs = frameParams,
+            minDepIdx = myIdx,
+        });
+        ftree := w.ctx.treeOf(fd.modId);
+        while true {
+            prevRet := w.activeCalls.items[myIdx].retPtrs.len;
+            w.activeCalls.items[myIdx].paramsGrew = false;
+            w.activeCalls.items[myIdx].hitWhileActive = false;
+            fnEnv := PtrEnv{};
+            ui : u32 = 0;
+            while ui < fdecl.params.len {
+                pnm := ftree.params.items[fdecl.params.start + ui].name;
+                pushLocalBinding(*fnEnv, pnm, *w.activeCalls.items[myIdx].paramPtrs.items[ui as i64]);
+                ui += 1;
+            }
+            iterRet := List(u32){};
+            collectGlobalInitDepsInNode(w, fd.modId, fd.scopeId, fdecl.body, null, *fnEnv, false, *iterRet, *iterRet);
+            fnEnv.deinit();
+            appendAllUniqueU32(*w.activeCalls.items[myIdx].retPtrs, *iterRet);
+            iterRet.deinit();
+            if w.ctx.hasErr() { break; }
+            grewParams := w.activeCalls.items[myIdx].paramsGrew;
+            grewRet := w.activeCalls.items[myIdx].hitWhileActive and w.activeCalls.items[myIdx].retPtrs.len > prevRet;
+            if !grewParams and !grewRet { break; }
+        }
+        doneFrame := w.activeCalls.pop()?!;
+        propagateMinDepToParent(w, doneFrame.minDepIdx);
+        if !w.ctx.hasErr() and doneFrame.minDepIdx == myIdx {
+            putDepCache(w, *cacheKeyBuf, *doneFrame.retPtrs);
+        }
+        if op := outPtrGids { appendAllUniqueU32(op, *doneFrame.retPtrs); }
+        doneFrame.deinit();
+    }
+
     private recordGlobalDep :: (w: *GlobalDepWalk, fd: symbols.DeclEntry, inAddrOf: bool, outPtrGids: ?*List(u32)) {
         depGid := sema_decl.ensureGlobal(w.ctx, fd.modId, fd.scopeId, fd.nodeId) ?? return;
         if inAddrOf {
@@ -3145,32 +3379,20 @@ sema_lower :: scope {
             appendUniqueU32(*w.deps.readDeps, depGid);
         }
         if w.ctx.globals.items[depGid].initDone {
-            dk := sema_ctx.SemaCtx.declKey(fd.modId, fd.nodeId);
-            needPtrOut := !inAddrOf and outPtrGids != null;
-            shouldWalk := false;
-            if needPtrOut {
-                shouldWalk = !hasStrInList(*w.activeFns, dk) and w.activeFns.len < 8;
-            } else if !hasStrInList(*w.visitedDecls, dk) {
-                w.visitedDecls.append(dk);
-                shouldWalk = true;
+            gtree := w.ctx.treeOf(fd.modId);
+            initOpt : ?ast.NodeId = null;
+            match gtree.nodes.items[fd.nodeId].data {
+                case .var_decl: |vIdx| { initOpt = gtree.varDecls.items[vIdx].value; }
+                case .const_decl: |cIdx| { initOpt = gtree.constDecls.items[cIdx].value; }
+                else: {}
             }
-            if shouldWalk {
-                if !hasStrInList(*w.visitedDecls, dk) { w.visitedDecls.append(dk); }
-                w.activeFns.append(dk);
-                gtree := w.ctx.treeOf(fd.modId);
-                initOpt : ?ast.NodeId = null;
-                match gtree.nodes.items[fd.nodeId].data {
-                    case .var_decl: |vIdx| { initOpt = gtree.varDecls.items[vIdx].value; }
-                    case .const_decl: |cIdx| { initOpt = gtree.constDecls.items[cIdx].value; }
-                    else: {}
-                }
-                if iv := initOpt {
-                    subEnv := PtrEnv{};
-                    defer subEnv.deinit();
-                    subOut : ?*List(u32) = if !inAddrOf then outPtrGids else null;
-                    collectGlobalInitDepsInNode(w, fd.modId, fd.scopeId, iv, w.ctx.globals.items[depGid].ty, *subEnv, false, subOut, null);
-                }
-                _ = w.activeFns.pop();
+            if iv := initOpt {
+                keyBuf := List(u8).withCapacity(24);
+                defer keyBuf.deinit();
+                ir_types.appendStr(*keyBuf, "v:");
+                appendDeclKeyToBuf(*keyBuf, fd.modId, fd.nodeId);
+                subOut : ?*List(u32) = if !inAddrOf then outPtrGids else null;
+                walkCachedDeclExpr(w, *keyBuf, fd.modId, fd.scopeId, iv, w.ctx.globals.items[depGid].ty, false, subOut);
             }
         }
     }
@@ -3179,52 +3401,45 @@ sema_lower :: scope {
         if fd.kind == .var_d {
             recordGlobalDep(w, fd, inAddrOf, outPtrGids);
         } else if fd.kind == .const_d {
-            dk := sema_ctx.SemaCtx.declKey(fd.modId, fd.nodeId);
-            needPtrOut := outPtrGids != null;
-            shouldWalk := false;
-            if needPtrOut {
-                shouldWalk = !hasStrInList(*w.activeFns, dk) and w.activeFns.len < 8;
-            } else if !hasStrInList(*w.visitedDecls, dk) {
-                w.visitedDecls.append(dk);
-                shouldWalk = true;
-            }
-            if shouldWalk {
-                if !hasStrInList(*w.visitedDecls, dk) { w.visitedDecls.append(dk); }
-                w.activeFns.append(dk);
-                ftree := w.ctx.treeOf(fd.modId);
-                match ftree.nodes.items[fd.nodeId].data {
-                    case .const_decl: |cdIdx| {
-                        subEnv := PtrEnv{};
-                        defer subEnv.deinit();
-                        collectGlobalInitDepsInNode(w, fd.modId, fd.scopeId, ftree.constDecls.items[cdIdx].value, expectedTyOpt, *subEnv, inAddrOf, outPtrGids, null);
+            ftree := w.ctx.treeOf(fd.modId);
+            match ftree.nodes.items[fd.nodeId].data {
+                case .const_decl: |cdIdx| {
+                    keyBuf := List(u8).withCapacity(32);
+                    defer keyBuf.deinit();
+                    ir_types.appendStr(*keyBuf, if inAddrOf then "c1:" else "c0:");
+                    if et := expectedTyOpt {
+                        ir_types.appendU32(*keyBuf, et);
+                    } else {
+                        keyBuf.append('_');
                     }
-                    else: {}
+                    keyBuf.append(':');
+                    appendDeclKeyToBuf(*keyBuf, fd.modId, fd.nodeId);
+                    walkCachedDeclExpr(w, *keyBuf, fd.modId, fd.scopeId, ftree.constDecls.items[cdIdx].value, expectedTyOpt, inAddrOf, outPtrGids);
                 }
-                _ = w.activeFns.pop();
+                else: {}
             }
         } else if fd.kind == .fn_d {
-            dk := sema_ctx.SemaCtx.declKey(fd.modId, fd.nodeId);
-            if !hasStrInList(*w.visitedDecls, dk) {
-                w.visitedDecls.append(dk);
-                w.activeFns.append(dk);
-                ftree := w.ctx.treeOf(fd.modId);
-                match ftree.nodes.items[fd.nodeId].data {
-                    case .fn_decl: |fIdx| {
-                        fdecl := ftree.fnDecls.items[fIdx];
-                        if fdecl.type_params.len == 0 and fdecl.linkage != .extern_link {
-                            fnEnv := PtrEnv{};
-                            defer fnEnv.deinit();
-                            pi : u32 = 0;
-                            while pi < fdecl.params.len {
-                                pushLocalBinding(*fnEnv, ftree.params.items[fdecl.params.start + pi].name, null);
-                                pi += 1;
-                            }
-                            collectGlobalInitDepsInNode(w, fd.modId, fd.scopeId, fdecl.body, null, *fnEnv, false, null, null);
+            ftree := w.ctx.treeOf(fd.modId);
+            match ftree.nodes.items[fd.nodeId].data {
+                case .fn_decl: |fIdx| {
+                    fdecl := ftree.fnDecls.items[fIdx];
+                    if fdecl.type_params.len == 0 and fdecl.linkage != .extern_link {
+                        emptyParams := List(List(u32)).withCapacity(fdecl.params.len as i64);
+                        pi : u32 = 0;
+                        while pi < fdecl.params.len {
+                            emptyParams.append(List(u32){});
+                            pi += 1;
                         }
+                        walkCachedFnDecl(w, fd, fdecl, *emptyParams, null);
+                        ei : i64 = 0;
+                        while ei < emptyParams.len {
+                            emptyParams.items[ei].deinit();
+                            ei += 1;
+                        }
+                        emptyParams.deinit();
                     }
-                    else: {}
                 }
-                _ = w.activeFns.pop();
+                else: {}
             }
         }
     }
@@ -3673,53 +3888,48 @@ sema_lower :: scope {
                             fdecl := ftree.fnDecls.items[fIdx];
                             if fdecl.type_params.len == 0 and fdecl.linkage != .extern_link {
                                 resolvedStaticFn = true;
-                                dk := sema_ctx.SemaCtx.declKey(fd.modId, fd.nodeId);
-                                needPrecise := anyArgPtr or outPtrGids != null;
-                                shouldWalk := false;
-                                if needPrecise {
-                                    shouldWalk = !hasStrInList(*w.activeFns, dk) and w.activeFns.len < 8;
-                                } else if !hasStrInList(*w.visitedDecls, dk) {
-                                    w.visitedDecls.append(dk);
-                                    shouldWalk = true;
-                                }
-                                if shouldWalk {
-                                    if !anyArgPtr and !hasStrInList(*w.visitedDecls, dk) {
-                                        w.visitedDecls.append(dk);
-                                    }
-                                    w.activeFns.append(dk);
-                                    fnEnv := PtrEnv{};
-                                    defer fnEnv.deinit();
-                                    pi : u32 = 0;
-                                    while pi < fdecl.params.len {
-                                        pnm := ftree.params.items[fdecl.params.start + pi].name;
-                                        boundPtrs := List(u32){};
-                                        matchedNamed := false;
-                                        ki : i64 = 0;
-                                        while ki < argCount {
-                                            if nm := argNames.items[ki] {
-                                                if slice.equal(nm, pnm) {
-                                                    appendAllUniqueU32(*boundPtrs, *argPtrs.items[ki]);
-                                                    matchedNamed = true;
-                                                }
-                                            }
-                                            ki += 1;
-                                        }
-                                        if !matchedNamed and (pi as i64) < argCount and argNames.items[pi as i64] == null {
-                                            appendAllUniqueU32(*boundPtrs, *argPtrs.items[pi as i64]);
-                                        }
-                                        pushLocalBinding(*fnEnv, pnm, *boundPtrs);
-                                        boundPtrs.deinit();
-                                        pi += 1;
-                                    }
-                                    collectGlobalInitDepsInNode(w, fd.modId, fd.scopeId, fdecl.body, null, *fnEnv, false, outPtrGids, outPtrGids);
-                                    _ = w.activeFns.pop();
-                                } else if anyArgPtr {
+                                boundParams := List(List(u32)).withCapacity(fdecl.params.len as i64);
+                                matchedArgs := List(bool).withCapacity(argCount);
+                                mi : i64 = 0;
+                                while mi < argCount { matchedArgs.append(false); mi += 1; }
+                                pi : u32 = 0;
+                                while pi < fdecl.params.len {
+                                    pnm := ftree.params.items[fdecl.params.start + pi].name;
+                                    bp := List(u32){};
+                                    matchedNamed := false;
                                     ki : i64 = 0;
                                     while ki < argCount {
-                                        appendAllUniqueU32(*w.deps.addrUseDeps, *argPtrs.items[ki]);
+                                        if nm := argNames.items[ki] {
+                                            if slice.equal(nm, pnm) {
+                                                appendAllUniqueU32(*bp, *argPtrs.items[ki]);
+                                                matchedArgs.items[ki] = true;
+                                                matchedNamed = true;
+                                            }
+                                        }
                                         ki += 1;
                                     }
+                                    if !matchedNamed and (pi as i64) < argCount and argNames.items[pi as i64] == null {
+                                        appendAllUniqueU32(*bp, *argPtrs.items[pi as i64]);
+                                        matchedArgs.items[pi as i64] = true;
+                                    }
+                                    boundParams.append(bp);
+                                    pi += 1;
                                 }
+                                mi = 0;
+                                while mi < argCount {
+                                    if !matchedArgs.items[mi] {
+                                        appendAllUniqueU32(*w.deps.addrUseDeps, *argPtrs.items[mi]);
+                                    }
+                                    mi += 1;
+                                }
+                                matchedArgs.deinit();
+                                walkCachedFnDecl(w, fd, fdecl, *boundParams, outPtrGids);
+                                bi : i64 = 0;
+                                while bi < boundParams.len {
+                                    boundParams.items[bi].deinit();
+                                    bi += 1;
+                                }
+                                boundParams.deinit();
                             }
                         }
                         else: {}
