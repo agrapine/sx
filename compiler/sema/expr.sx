@@ -20,6 +20,7 @@
 @import "compiler/sema/stmt.sx";
 @import "compiler/sema/control.sx";
 @import "compiler/sema/call.sx";
+@import "compiler/sema/cpu.sx";
 
 sema_expr :: scope {
     private inUntypedCastOperand : bool = false;
@@ -850,6 +851,7 @@ sema_expr :: scope {
             case .call: |idx| return sema_call.lowerCall(ctx, idx, expectedTy, modId, nid);
             case .lambda: |idx| return sema_closure.lowerLambda(ctx, idx, expectedTy, modId, nid);
             case .asm_expr: |idx| return lowerAsmExpr(ctx, idx, expectedTy, modId, scopeId, nid);
+            case .cpu_has: |idx| return sema_cpu.lowerCpuHas(ctx, idx, modId, nid);
             else: return lowerLeafExpr(ctx, nid, expectedTy, modId, scopeId);
         }
     }
@@ -1038,6 +1040,10 @@ sema_expr :: scope {
             ctx.setErrAt(modId, nid, concat("cyclic alias: ", d.name));
             return null;
         };
+        if fd.kind == .const_d and ctx.syms.isAliasBlockedByOrder(fd) {
+            ctx.setErrAt(modId, nid, concat("unresolved '", concat(d.name, "'")));
+            return null;
+        }
         match fd.kind {
             case .var_d: {
                 gid := sema_decl.ensureGlobal(ctx, fd.modId, fd.scopeId, fd.nodeId) ?? return null;
@@ -1136,6 +1142,10 @@ sema_expr :: scope {
                 }
                 emptySub := sema_ctx.TypeSubst{};
                 fid := sema_decl.ensureFunction(ctx, fd.modId, fd.scopeId, fd.nodeId, *emptySub, null) ?? return null;
+                if ctx.irMod.funcs.items[fid as i64].llvmIntrinsic != null {
+                    sema_cpu.refuseIntrinsicFuncRef(ctx, modId, nid, fd.name);
+                    return null;
+                }
                 fi := ctx.funcs.items[fid as i64];
                 cc := ctx.irMod.funcs.items[fid as i64].callConv;
                 pStart : i64 = if fi.hasImplicitCtx and fi.paramTys.len > 0 then 1 else 0;
@@ -1167,6 +1177,7 @@ sema_expr :: scope {
                     }
                 }
                 fr := ctx.builder.funcRef(fnTy, fid);
+                sema_cpu.recordCalleeSite(ctx, fid, modId, nid);
                 return sema_ctx.ExprVal{ ref = fr, ty = fnTy };
             }
             case .struct_d: {
@@ -1477,47 +1488,52 @@ sema_expr :: scope {
                 mArgs : [1]u32 = .[ tConst ];
                 ctx.builder.condBr(lBool, mergeBlk, mArgs[0..1], rhsBlk, noArgs[0..0]);
             }
+            sema_cpu.recordCondBrEdges(ctx, tree, bo.lhs);
 
             ctx.builder.switchToBlock(rhsBlk);
-            noErrMark := ctx.fnState.provenNoErr.len;
-            savedBeforeRhs := ctx.cloneProvenPresent();
-            defer savedBeforeRhs.deinit();
-            condProof := sema_control.analyzeCondProof(ctx, tree, bo.lhs);
-            defer condProof.deinit();
-            pushed := if bo.op == .and_op then *condProof.presentOnTrue else *condProof.presentOnFalse;
-            if bo.op == .and_op {
-                if n := condProof.noErrOnTrue { ctx.fnState.provenNoErr.append(n); }
+            if sema_cpu.narrowsToForeignArch(ctx, tree, bo.lhs, bo.op == .and_op) {
+                ctx.builder.emitUnreachable();
             } else {
-                if n := condProof.noErrOnFalse { ctx.fnState.provenNoErr.append(n); }
-            }
-            pi : i64 = 0;
-            while pi < pushed.len { ctx.fnState.provenPresent.append(pushed.items[pi]); pi += 1; }
-            wantAfterPush := ctx.cloneProvenPresent();
-            defer wantAfterPush.deinit();
-            rvOpt := lowerExpr(ctx, bo.rhs, null);
-            pi = 0;
-            while pi < pushed.len {
-                pnm := pushed.items[pi];
-                wantCnt : i64 = 0;
-                wi : i64 = 0;
-                while wi < wantAfterPush.len {
-                    if wn := wantAfterPush.items[wi] {
-                        if slice.equal(wn, pnm) { wantCnt += 1; }
+                noErrMark := ctx.fnState.provenNoErr.len;
+                savedBeforeRhs := ctx.cloneProvenPresent();
+                defer savedBeforeRhs.deinit();
+                condProof := sema_control.analyzeCondProof(ctx, tree, bo.lhs);
+                defer condProof.deinit();
+                pushed := if bo.op == .and_op then *condProof.presentOnTrue else *condProof.presentOnFalse;
+                if bo.op == .and_op {
+                    if n := condProof.noErrOnTrue { ctx.fnState.provenNoErr.append(n); }
+                } else {
+                    if n := condProof.noErrOnFalse { ctx.fnState.provenNoErr.append(n); }
+                }
+                pi : i64 = 0;
+                while pi < pushed.len { ctx.fnState.provenPresent.append(pushed.items[pi]); pi += 1; }
+                wantAfterPush := ctx.cloneProvenPresent();
+                defer wantAfterPush.deinit();
+                rvOpt := lowerExpr(ctx, bo.rhs, null);
+                pi = 0;
+                while pi < pushed.len {
+                    pnm := pushed.items[pi];
+                    wantCnt : i64 = 0;
+                    wi : i64 = 0;
+                    while wi < wantAfterPush.len {
+                        if wn := wantAfterPush.items[wi] {
+                            if slice.equal(wn, pnm) { wantCnt += 1; }
+                        }
+                        wi += 1;
                     }
-                    wi += 1;
+                    if ctx.provenPresentCount(pnm) < wantCnt {
+                        ctx.recordRhsEnded(nid, pnm);
+                    }
+                    pi += 1;
                 }
-                if ctx.provenPresentCount(pnm) < wantCnt {
-                    ctx.recordRhsEnded(nid, pnm);
+                while ctx.fnState.provenNoErr.len > noErrMark { _ = ctx.fnState.provenNoErr.pop(); }
+                sema_control.restoreProvenPresent(ctx, *savedBeforeRhs);
+                rv := rvOpt ?? return null;
+                if !ctx.builder.isDead() and !rv.diverged {
+                    rBool := sema_coerce.toBool(ctx, rv) ?? return null;
+                    rArgs : [1]u32 = .[ rBool ];
+                    ctx.builder.br(mergeBlk, rArgs[0..1]);
                 }
-                pi += 1;
-            }
-            while ctx.fnState.provenNoErr.len > noErrMark { _ = ctx.fnState.provenNoErr.pop(); }
-            sema_control.restoreProvenPresent(ctx, *savedBeforeRhs);
-            rv := rvOpt ?? return null;
-            if !ctx.builder.isDead() and !rv.diverged {
-                rBool := sema_coerce.toBool(ctx, rv) ?? return null;
-                rArgs : [1]u32 = .[ rBool ];
-                ctx.builder.br(mergeBlk, rArgs[0..1]);
             }
 
             ctx.builder.switchToBlock(mergeBlk);
@@ -1551,7 +1567,7 @@ sema_expr :: scope {
         lhsIsNull := false;
         rhsIsNull := false;
         if bo.op == .eq or bo.op == .neq {
-            hv := imports.evalHostExpr(tree, nid, ctx.graph.target);
+            hv := imports.evalHostExpr(ctx.graph, tree, nid, ctx.graph.target);
             match hv {
                 case .err: |m| {
                     ctx.setErrAt(modId, nid, m);
@@ -1655,25 +1671,6 @@ sema_expr :: scope {
         return sema_ctx.ExprVal{ ref = ctx.builder.load(ir_types.TYPE_BOOL, resSlot), ty = ir_types.TYPE_BOOL };
     }
 
-    private findHostContractType :: (ctx: *sema_ctx.SemaCtx, name: string) -> ?u32 {
-        si : i64 = 0;
-        while si < ctx.syms.scopes.len {
-            sc := ctx.syms.scopes.items[si];
-            if slice.equal(sc.name, "target") {
-                mp := ctx.graph.modules.items[sc.modId as i64].path;
-                if slice.endsWith(mp, "/std/target.sx") or slice.endsWith(mp, "std/target.sx") {
-                    if d := ctx.syms.lookupMember(sc.id, name, true) {
-                        emptyT : [0]u32 = .[];
-                        emptySub := sema_ctx.TypeSubst{};
-                        return sema_types.resolveDeclAsType(ctx, d, emptyT[0..0], *emptySub);
-                    }
-                }
-            }
-            si += 1;
-        }
-        return null;
-    }
-
     private emitHostCpuArchStruct :: (ctx: *sema_ctx.SemaCtx, arch: string, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
         structName : ?string = if slice.equal(arch, "x86") then "X86Features"
             else if slice.equal(arch, "aarch64") then "AArch64Features"
@@ -1683,7 +1680,7 @@ sema_expr :: scope {
             ctx.setErrAt(modId, nid, concat("'@host.cpu' has no field '", concat(arch, "'")));
             return null;
         };
-        tid := findHostContractType(ctx, sn) ?? {
+        tid := sema_types.findHostContractType(ctx, sn) ?? {
             ctx.setErrAt(modId, nid, "reading this '@host' value whole needs its type, which 'modules/std/target.sx' declares");
             return null;
         };
@@ -1701,7 +1698,7 @@ sema_expr :: scope {
     }
 
     private emitHostCpuStruct :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
-        tid := findHostContractType(ctx, "CpuFeatures") ?? {
+        tid := sema_types.findHostContractType(ctx, "CpuFeatures") ?? {
             ctx.setErrAt(modId, nid, "reading this '@host' value whole needs its type, which 'modules/std/target.sx' declares");
             return null;
         };
@@ -1719,7 +1716,7 @@ sema_expr :: scope {
     }
 
     private emitHostEnumVal :: (ctx: *sema_ctx.SemaCtx, enumName: string, variantName: string) -> sema_ctx.ExprVal {
-        if ety := findHostContractType(ctx, enumName) {
+        if ety := sema_types.findHostContractType(ctx, enumName) {
             if vi := sema_types.findEnumVariant(*ctx.irMod.types, ety, variantName) {
                 tv := ctx.irMod.types.types.items[ety as i64].variants.items[vi as i64].tagValue;
                 return sema_ctx.ExprVal{
@@ -1733,7 +1730,7 @@ sema_expr :: scope {
     }
 
     private emitHostStruct :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
-        tid := findHostContractType(ctx, "@host") ?? {
+        tid := sema_types.findHostContractType(ctx, "@host") ?? {
             ctx.setErrAt(modId, nid, "reading this '@host' value whole needs its type, which 'modules/std/target.sx' declares");
             return null;
         };
@@ -1794,7 +1791,7 @@ sema_expr :: scope {
             else: {}
         }
 
-        hv := imports.evalHostExpr(tree, nid, ctx.graph.target);
+        hv := imports.evalHostExpr(ctx.graph, tree, nid, ctx.graph.target);
         match hv {
             case .err: |m| {
                 ctx.setErrAt(modId, nid, m);
