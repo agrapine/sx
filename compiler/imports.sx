@@ -105,7 +105,11 @@ imports :: scope {
                 if slice.equal(norm, normCwd) {
                     return ".";
                 }
-                if normCwd.len > 0 and norm.len > normCwd.len and slice.equal(norm[0..normCwd.len], normCwd) and norm[normCwd.len] == '/' {
+                if slice.equal(normCwd, "/") {
+                    if norm.len > 1 {
+                        return mem.clone(context.allocator, norm[1..norm.len]);
+                    }
+                } else if normCwd.len > 0 and norm.len > normCwd.len and slice.equal(norm[0..normCwd.len], normCwd) and norm[normCwd.len] == '/' {
                     return mem.clone(context.allocator, norm[normCwd.len + 1..norm.len]);
                 }
             }
@@ -216,18 +220,6 @@ imports :: scope {
         err: string;
     }
 
-    isValidHostOs :: (name: string) -> bool {
-        return slice.equal(name, "macos") or slice.equal(name, "linux") or slice.equal(name, "windows") or
-            slice.equal(name, "wasm") or slice.equal(name, "ios") or slice.equal(name, "android") or
-            slice.equal(name, "none") or slice.equal(name, "sox") or slice.equal(name, "uefi") or
-            slice.equal(name, "unknown");
-    }
-
-    isValidHostArch :: (name: string) -> bool {
-        return slice.equal(name, "aarch64") or slice.equal(name, "x86_64") or
-            slice.equal(name, "wasm32") or slice.equal(name, "wasm64") or slice.equal(name, "unknown");
-    }
-
     isValidHostCpuFeature :: (arch: string, feat: string) -> bool {
         return cpu_features.isValidHostFeature(arch, feat);
     }
@@ -241,24 +233,35 @@ imports :: scope {
         }
     }
 
-    private extractQualifiedTag :: (tree: *ast.Ast, nid: ast.NodeId, wantEnum: string) -> HostVal {
+    HostEnumDecl :: struct {
+        modId: u32;
+        nodeId: ast.NodeId;
+    }
+
+    isTargetEnumVariant :: (graph: ?*ProgramGraph, enumName: string, variant: string) -> bool {
+        if g := graph {
+            if has := g.hostEnumHasVariant(enumName, variant) {
+                return has;
+            }
+        }
+        return true;
+    }
+
+    extractTargetArmTag :: (tree: *ast.Ast, nid: ast.NodeId, wantEnum: string) -> ?string {
         nd := tree.nodes.items[nid as i64].data;
         match nd {
-            case .enum_literal: |name| return .tag_v(name);
+            case .enum_literal: |name| return name;
             case .field_access: |idx| {
                 fa := tree.fieldAccesses.items[idx as i64];
-                objNd := tree.nodes.items[fa.object as i64].data;
-                okQual := false;
-                match objNd {
-                    case .identifier: |idIdx| {
-                        okQual = slice.equal(tree.identifiers.items[idIdx as i64].name, wantEnum);
-                    }
+                match tree.nodes.items[fa.object as i64].data {
                     case .field_access: |iIdx| {
                         ifa := tree.fieldAccesses.items[iIdx as i64];
                         if slice.equal(ifa.field, wantEnum) {
                             match tree.nodes.items[ifa.object as i64].data {
                                 case .identifier: |rid| {
-                                    okQual = slice.equal(tree.identifiers.items[rid as i64].name, "target");
+                                    if slice.equal(tree.identifiers.items[rid as i64].name, "target") {
+                                        return fa.field;
+                                    }
                                 }
                                 else: {}
                             }
@@ -266,16 +269,13 @@ imports :: scope {
                     }
                     else: {}
                 }
-                if okQual {
-                    return .tag_v(fa.field);
-                }
-                return .err(concat("this expression names no variant of target.", wantEnum));
+                return null;
             }
-            else: return .unknown;
+            else: return null;
         }
     }
 
-    evalHostExpr :: (tree: *ast.Ast, nid: ast.NodeId, target: TargetInfo) -> HostVal {
+    evalHostExpr :: (graph: ?*ProgramGraph, tree: *ast.Ast, nid: ast.NodeId, target: TargetInfo) -> HostVal {
         nd := tree.nodes.items[nid as i64].data;
         match nd {
             case .bool_literal: |b| return .bool_v(b);
@@ -341,7 +341,7 @@ imports :: scope {
             case .unary_op: |idx| {
                 uo := tree.unaryOps.items[idx as i64];
                 if uo.op == .not_op {
-                    v := evalHostExpr(tree, uo.operand, target);
+                    v := evalHostExpr(graph, tree, uo.operand, target);
                     match v {
                         case .err: |m| return .err(m);
                         case .bool_v: |b| return .bool_v(!b);
@@ -352,8 +352,8 @@ imports :: scope {
             }
             case .binary_op: |idx| {
                 bo := tree.binaryOps.items[idx as i64];
-                lv := evalHostExpr(tree, bo.lhs, target);
-                rv := evalHostExpr(tree, bo.rhs, target);
+                lv := evalHostExpr(graph, tree, bo.lhs, target);
+                rv := evalHostExpr(graph, tree, bo.rhs, target);
                 match lv {
                     case .err: |m| return .err(m);
                     else: {}
@@ -389,68 +389,60 @@ imports :: scope {
                 if bo.op == .eq or bo.op == .neq {
                     match lv {
                         case .os_tag: |ls| {
-                            qt := extractQualifiedTag(tree, bo.rhs, "OperatingSystem");
-                            match qt {
-                                case .err: |m| return .err(m);
-                                case .tag_v: |rs| {
-                                    if !isValidHostOs(rs) {
-                                        return .err(concat("'", concat(rs, "' is not a variant of 'OperatingSystem'")));
-                                    }
-                                    eq := slice.equal(ls, rs);
-                                    return .bool_v(if bo.op == .eq then eq else !eq);
+                            if rs := extractTargetArmTag(tree, bo.rhs, "OperatingSystem") {
+                                if !isTargetEnumVariant(graph, "OperatingSystem", rs) {
+                                    return .unknown;
                                 }
-                                else: {}
+                                eq := slice.equal(ls, rs);
+                                return .bool_v(if bo.op == .eq then eq else !eq);
                             }
                         }
                         case .arch_tag: |ls| {
-                            qt := extractQualifiedTag(tree, bo.rhs, "Architecture");
-                            match qt {
-                                case .err: |m| return .err(m);
-                                case .tag_v: |rs| {
-                                    if !isValidHostArch(rs) {
-                                        return .err(concat("'", concat(rs, "' is not a variant of 'Architecture'")));
-                                    }
-                                    eq := slice.equal(ls, rs);
-                                    return .bool_v(if bo.op == .eq then eq else !eq);
+                            if rs := extractTargetArmTag(tree, bo.rhs, "Architecture") {
+                                if !isTargetEnumVariant(graph, "Architecture", rs) {
+                                    return .unknown;
                                 }
-                                else: {}
+                                eq := slice.equal(ls, rs);
+                                return .bool_v(if bo.op == .eq then eq else !eq);
                             }
                         }
                         else: {}
                     }
                     match rv {
                         case .os_tag: |rs| {
-                            qt := extractQualifiedTag(tree, bo.lhs, "OperatingSystem");
-                            match qt {
-                                case .err: |m| return .err(m);
-                                case .tag_v: |ls| {
-                                    if !isValidHostOs(ls) {
-                                        return .err(concat("'", concat(ls, "' is not a variant of 'OperatingSystem'")));
-                                    }
-                                    eq := slice.equal(ls, rs);
-                                    return .bool_v(if bo.op == .eq then eq else !eq);
+                            if ls := extractTargetArmTag(tree, bo.lhs, "OperatingSystem") {
+                                if !isTargetEnumVariant(graph, "OperatingSystem", ls) {
+                                    return .unknown;
                                 }
-                                else: {}
+                                eq := slice.equal(ls, rs);
+                                return .bool_v(if bo.op == .eq then eq else !eq);
                             }
                         }
                         case .arch_tag: |rs| {
-                            qt := extractQualifiedTag(tree, bo.lhs, "Architecture");
-                            match qt {
-                                case .err: |m| return .err(m);
-                                case .tag_v: |ls| {
-                                    if !isValidHostArch(ls) {
-                                        return .err(concat("'", concat(ls, "' is not a variant of 'Architecture'")));
-                                    }
-                                    eq := slice.equal(ls, rs);
-                                    return .bool_v(if bo.op == .eq then eq else !eq);
+                            if ls := extractTargetArmTag(tree, bo.lhs, "Architecture") {
+                                if !isTargetEnumVariant(graph, "Architecture", ls) {
+                                    return .unknown;
                                 }
-                                else: {}
+                                eq := slice.equal(ls, rs);
+                                return .bool_v(if bo.op == .eq then eq else !eq);
                             }
                         }
                         else: {}
                     }
                     eqRes : ?bool = null;
                     match lv {
+                        case .os_tag: |ls| {
+                            match rv {
+                                case .os_tag: |rs| { eqRes = slice.equal(ls, rs); }
+                                else: {}
+                            }
+                        }
+                        case .arch_tag: |ls| {
+                            match rv {
+                                case .arch_tag: |rs| { eqRes = slice.equal(ls, rs); }
+                                else: {}
+                            }
+                        }
                         case .tag_v: |ls| {
                             match rv {
                                 case .tag_v: |rs| { eqRes = slice.equal(ls, rs); }
@@ -481,70 +473,58 @@ imports :: scope {
         }
     }
 
-    validateHostMatchPattern :: (tree: *ast.Ast, subj: HostVal, patId: ast.NodeId) -> ?string {
+    validateHostMatchPattern :: (graph: ?*ProgramGraph, tree: *ast.Ast, subj: HostVal, patId: ast.NodeId) -> ?string {
         match subj {
             case .os_tag: |_| {
-                qt := extractQualifiedTag(tree, patId, "OperatingSystem");
-                match qt {
-                    case .err: |m| return m;
-                    case .tag_v: |rs| {
-                        if !isValidHostOs(rs) {
-                            return concat("'", concat(rs, "' is not a variant of 'OperatingSystem'"));
-                        }
+                if rs := extractTargetArmTag(tree, patId, "OperatingSystem") {
+                    if isTargetEnumVariant(graph, "OperatingSystem", rs) {
                         return null;
                     }
-                    else: return "this arm names no variant of target.OperatingSystem";
                 }
+                return "this arm names no variant of 'target.OperatingSystem'";
             }
             case .arch_tag: |_| {
-                qt := extractQualifiedTag(tree, patId, "Architecture");
-                match qt {
-                    case .err: |m| return m;
-                    case .tag_v: |rs| {
-                        if !isValidHostArch(rs) {
-                            return concat("'", concat(rs, "' is not a variant of 'Architecture'"));
-                        }
+                if rs := extractTargetArmTag(tree, patId, "Architecture") {
+                    if isTargetEnumVariant(graph, "Architecture", rs) {
                         return null;
                     }
-                    else: return "this arm names no variant of target.Architecture";
                 }
+                return "this arm names no variant of 'target.Architecture'";
             }
             else: return null;
         }
     }
 
-    hostMatchHit :: (tree: *ast.Ast, subj: HostVal, patId: ast.NodeId, target: TargetInfo) -> bool {
+    hostMatchHit :: (graph: ?*ProgramGraph, tree: *ast.Ast, subj: HostVal, patId: ast.NodeId, target: TargetInfo) -> bool {
         match subj {
             case .os_tag: |s| {
-                qt := extractQualifiedTag(tree, patId, "OperatingSystem");
-                match qt {
-                    case .tag_v: |p| return slice.equal(s, p);
-                    else: return false;
+                if p := extractTargetArmTag(tree, patId, "OperatingSystem") {
+                    return isTargetEnumVariant(graph, "OperatingSystem", p) and slice.equal(s, p);
                 }
+                return false;
             }
             case .arch_tag: |s| {
-                qt := extractQualifiedTag(tree, patId, "Architecture");
-                match qt {
-                    case .tag_v: |p| return slice.equal(s, p);
-                    else: return false;
+                if p := extractTargetArmTag(tree, patId, "Architecture") {
+                    return isTargetEnumVariant(graph, "Architecture", p) and slice.equal(s, p);
                 }
+                return false;
             }
             case .tag_v: |s| {
-                pVal := evalHostExpr(tree, patId, target);
+                pVal := evalHostExpr(graph, tree, patId, target);
                 match pVal {
                     case .tag_v: |p| return slice.equal(s, p);
                     else: return false;
                 }
             }
             case .int_v: |s| {
-                pVal := evalHostExpr(tree, patId, target);
+                pVal := evalHostExpr(graph, tree, patId, target);
                 match pVal {
                     case .int_v: |p| return s == p;
                     else: return false;
                 }
             }
             case .bool_v: |s| {
-                pVal := evalHostExpr(tree, patId, target);
+                pVal := evalHostExpr(graph, tree, patId, target);
                 match pVal {
                     case .bool_v: |p| return s == p;
                     else: return false;
@@ -690,6 +670,89 @@ imports :: scope {
             return false;
         }
 
+        isStdModulePath :: (self: *ProgramGraph, modId: u32, rel: string) -> bool {
+            p := self.modules.items[modId as i64].path;
+            si : i64 = 0;
+            while si < self.stdlibPaths.len {
+                root := self.stdlibPaths.items[si];
+                if slice.equal(root, ".") {
+                    if slice.equal(p, rel) { return true; }
+                    si += 1;
+                    continue;
+                }
+                end := root.len;
+                while end > 0 and root[end - 1] == '/' { end -= 1; }
+                if end > 0 and p.len == end + 1 + rel.len and slice.equal(p[0..end], root[0..end]) and p[end] == '/' and slice.equal(p[end + 1 .. p.len], rel) {
+                    return true;
+                }
+                si += 1;
+            }
+            return false;
+        }
+
+        findHostEnumDecl :: (self: *ProgramGraph, enumName: string) -> ?HostEnumDecl {
+            mi : i64 = 0;
+            while mi < self.modules.len {
+                if self.isStdModulePath(mi as u32, "modules/std/target.sx") {
+                    tree := *self.modules.items[mi].tree;
+                    rootId := self.modules.items[mi].root;
+                    match tree.nodes.items[rootId as i64].data {
+                        case .root: |r| {
+                            ri : u32 = 0;
+                            while ri < r.len {
+                                snid := tree.nodeIds.items[(r.start + ri) as i64];
+                                match tree.nodes.items[snid as i64].data {
+                                    case .scope_decl: |sIdx| {
+                                        sd := tree.scopeDecls.items[sIdx as i64];
+                                        if slice.equal(sd.name, "target") {
+                                            di : u32 = 0;
+                                            while di < sd.decls.len {
+                                                dnid := tree.nodeIds.items[(sd.decls.start + di) as i64];
+                                                match tree.nodes.items[dnid as i64].data {
+                                                    case .enum_decl: |eIdx| {
+                                                        ed := tree.enumDecls.items[eIdx as i64];
+                                                        if slice.equal(ed.name, enumName) {
+                                                            return HostEnumDecl{ modId = mi as u32, nodeId = dnid };
+                                                        }
+                                                    }
+                                                    else: {}
+                                                }
+                                                di += 1;
+                                            }
+                                        }
+                                    }
+                                    else: {}
+                                }
+                                ri += 1;
+                            }
+                        }
+                        else: {}
+                    }
+                    return null;
+                }
+                mi += 1;
+            }
+            return null;
+        }
+
+        hostEnumHasVariant :: (self: *ProgramGraph, enumName: string, variant: string) -> ?bool {
+            hd := self.findHostEnumDecl(enumName) ?? return null;
+            tree := *self.modules.items[hd.modId as i64].tree;
+            match tree.nodes.items[hd.nodeId as i64].data {
+                case .enum_decl: |eIdx| {
+                    ed := tree.enumDecls.items[eIdx as i64];
+                    vi : u32 = 0;
+                    while vi < ed.variant_names.len {
+                        vnm := tree.strings.items[(ed.variant_names.start + vi) as i64];
+                        if slice.equal(vnm, variant) { return true; }
+                        vi += 1;
+                    }
+                    return false;
+                }
+                else: return null;
+            }
+        }
+
         resolvePath :: (self: *ProgramGraph, baseDir: string, spelling: string) -> ?string {
             if baseDir.len > 0 and !slice.equal(baseDir, ".") {
                 c1 := canonicalizePath(joinPath(baseDir, spelling), self.cwd);
@@ -814,7 +877,7 @@ imports :: scope {
                 case .if_expr: |idx| {
                     ie := self.modules.items[modId as i64].tree.ifExprs.items[idx as i64];
                     if ie.is_comptime {
-                        hv := evalHostExpr(*self.modules.items[modId as i64].tree, ie.condition, self.target);
+                        hv := evalHostExpr(self, *self.modules.items[modId as i64].tree, ie.condition, self.target);
                         match hv {
                             case .err: |m| {
                                 self.setErr(concat(self.modules.items[modId as i64].path, concat(": error: ", m)));
@@ -833,12 +896,13 @@ imports :: scope {
                 case .match_expr: |idx| {
                     me := self.modules.items[modId as i64].tree.matchExprs.items[idx as i64];
                     if me.is_comptime {
-                        subj := evalHostExpr(*self.modules.items[modId as i64].tree, me.subject, self.target);
+                        subj := evalHostExpr(self, *self.modules.items[modId as i64].tree, me.subject, self.target);
                         match subj {
                             case .err: |m| {
                                 self.setErr(concat(self.modules.items[modId as i64].path, concat(": error: ", m)));
                                 return;
                             }
+                            case .unknown: { return; }
                             else: {}
                         }
                         chosen : ?ast.NodeId = null;
@@ -847,11 +911,10 @@ imports :: scope {
                         while ai < me.arms.len {
                             arm := self.modules.items[modId as i64].tree.matchArms.items[(me.arms.start + ai) as i64];
                             if pat := arm.pattern {
-                                if em := validateHostMatchPattern(*self.modules.items[modId as i64].tree, subj, pat) {
-                                    self.setErr(concat(self.modules.items[modId as i64].path, concat(": error: ", em)));
+                                if validateHostMatchPattern(self, *self.modules.items[modId as i64].tree, subj, pat) != null {
                                     return;
                                 }
-                                if chosen == null and hostMatchHit(*self.modules.items[modId as i64].tree, subj, pat, self.target) {
+                                if chosen == null and hostMatchHit(self, *self.modules.items[modId as i64].tree, subj, pat, self.target) {
                                     chosen = arm.body;
                                 }
                             } else {

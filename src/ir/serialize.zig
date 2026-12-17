@@ -18,7 +18,7 @@ const ConstantValue = inst.ConstantValue;
 const Module = module_mod.Module;
 
 pub const magic = "SIR";
-pub const format_version: u32 = 1;
+pub const format_version: u32 = 2;
 
 pub const TypeKind = enum(u8) {
     signed = 0,
@@ -102,6 +102,14 @@ pub const AsmOperandRole = enum(u8) {
     out_value = 0,
     out_place = 1,
     input = 2,
+};
+
+pub const JniDispatch = enum(u8) {
+    instance = 0,
+    static = 1,
+    class_static = 2,
+    nonvirtual = 3,
+    constructor = 4,
 };
 
 pub const TypeCategory = enum(u8) {
@@ -553,6 +561,30 @@ const Encoder = struct {
         } else {
             try self.writeU8(0);
         }
+    }
+
+    /// The id of `s`, which the string pool must already hold: the pool is
+    /// written before any record that names it.
+    fn pooledString(tt: *const TypeTable, s: []const u8) error{UnpooledString}!u32 {
+        if (s.len == 0) return StringId.empty.index();
+        return (tt.strings.map.get(s) orelse return error.UnpooledString).index();
+    }
+
+    fn writeOptPath(self: *Encoder, tt: *const TypeTable, path: ?[]const u8) !void {
+        const p = path orelse return self.writeU8(0);
+        try self.writeU8(1);
+        try self.writeU32(try pooledString(tt, p));
+    }
+
+    fn writeJniDispatch(self: *Encoder, tt: *const TypeTable, kind: JniDispatch, target: Ref, class_path: ?[]const u8, key: ?inst.CacheKey) !void {
+        try self.writeU8(@intFromEnum(kind));
+        try self.writeOptRef(target);
+        try self.writeOptPath(tt, class_path);
+        const k = key orelse return self.writeU8(0);
+        try self.writeU8(1);
+        try self.writeOptPath(tt, k.class_path);
+        try self.writeU32(try pooledString(tt, k.name_str));
+        try self.writeU32(try pooledString(tt, k.sig_str));
     }
 
     const ConstWriteError = Allocator.Error || error{InvalidConstant};
@@ -1083,6 +1115,13 @@ fn encodeInst(enc: *Encoder, tt: *const TypeTable, ins: inst.Inst) !void {
             try enc.writeU32(j.name.index());
             try enc.writeU32(j.sig.index());
             try enc.writeRefs(j.args);
+            switch (j.dispatch) {
+                .instance => |d| try enc.writeJniDispatch(tt, .instance, d.receiver, null, d.cache_key),
+                .static => |d| try enc.writeJniDispatch(tt, .static, d.class, null, d.cache_key),
+                .class_static => |key| try enc.writeJniDispatch(tt, .class_static, .none, null, key),
+                .nonvirtual => |d| try enc.writeJniDispatch(tt, .nonvirtual, d.receiver, d.class_path, null),
+                .constructor => |path| try enc.writeJniDispatch(tt, .constructor, .none, path, null),
+            }
         },
         .inline_asm => |ia| {
             try enc.writeU32(ia.template.index());
@@ -1274,7 +1313,164 @@ const ConstLowerer = struct {
     }
 };
 
-/// Encodes `mod` into a deterministic SIR v1 byte stream. Only runtime-reachable
+const WireObjcMethod = struct {
+    sel: StringId,
+    encoding: StringId,
+    imp: inst.FuncId,
+    is_class: bool,
+};
+
+const WireObjcDefinedClass = struct {
+    name: StringId,
+    super_name: StringId,
+    class_slot: inst.GlobalId,
+    state_ivar_slot: inst.GlobalId,
+    alloc_imp: inst.FuncId,
+    dealloc_imp: inst.FuncId,
+    methods: []const WireObjcMethod,
+    conformances: []const StringId,
+};
+
+/// The Obj-C and JNI tables of a module, with every string they name interned.
+const FfiTables = struct {
+    selector_names: []const StringId,
+    class_names: []const StringId,
+    defined_classes: []const WireObjcDefinedClass,
+    jni_defined_classes: []const StringId,
+};
+
+fn emitsBody(f: *const inst.Function, fid: inst.FuncId, reach: *const reachability.Reachability) bool {
+    return !f.is_extern and !f.isComptimeOnly() and f.intrinsic == null and reach.emits(fid);
+}
+
+fn globalNamed(mod: *const Module, name: StringId) ?inst.GlobalId {
+    for (mod.globals.items, 0..) |g, gi| {
+        if (g.name == name) return inst.GlobalId.fromIndex(@intCast(gi));
+    }
+    return null;
+}
+
+fn objcClassGlobal(scratch: Allocator, mod: *Module, class_name: []const u8, suffix: []const u8) !inst.GlobalId {
+    const name = try std.fmt.allocPrint(scratch, "__{s}_{s}", .{ class_name, suffix });
+    return globalNamed(mod, mod.types.internString(name)) orelse error.MissingObjcClassSymbol;
+}
+
+fn objcClassFunc(mod: *Module, name: []const u8) !inst.FuncId {
+    return mod.first_func_by_name.get(mod.types.internString(name)) orelse error.MissingObjcClassSymbol;
+}
+
+fn lessThanStr(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
+}
+
+/// Interns the strings the JNI sites of the emitted bodies carry and builds
+/// the module's Obj-C and JNI tables, before the string pool is written.
+fn internFfiTables(scratch: Allocator, mod: *Module, reach: *const reachability.Reachability) !FfiTables {
+    for (mod.functions.items, 0..) |*f, fi| {
+        if (!emitsBody(f, inst.FuncId.fromIndex(@intCast(fi)), reach)) continue;
+        for (f.blocks.items) |blk| {
+            for (blk.insts.items) |ins| {
+                const j = switch (ins.op) {
+                    .jni_msg_send => |j| j,
+                    else => continue,
+                };
+                switch (j.dispatch) {
+                    .nonvirtual => |d| _ = mod.types.internString(d.class_path),
+                    .constructor => |path| _ = mod.types.internString(path),
+                    else => {},
+                }
+                if (j.dispatch.cacheKey()) |key| {
+                    if (key.class_path) |cp| _ = mod.types.internString(cp);
+                    _ = mod.types.internString(key.name_str);
+                    _ = mod.types.internString(key.sig_str);
+                }
+            }
+        }
+    }
+
+    const selector_names = try scratch.alloc(StringId, mod.objc_selector_cache.items.len);
+    for (mod.objc_selector_cache.items, selector_names) |entry, *id| id.* = mod.types.internString(entry.sel);
+
+    const class_names = try scratch.alloc(StringId, mod.objc_class_cache.items.len);
+    for (mod.objc_class_cache.items, class_names) |entry, *id| id.* = mod.types.internString(entry.name);
+
+    const defined = try scratch.alloc(WireObjcDefinedClass, mod.objc_defined_class_cache.items.len);
+    for (mod.objc_defined_class_cache.items, defined) |entry, *rec| {
+        const methods = try scratch.alloc(WireObjcMethod, entry.methods.len);
+        for (entry.methods, methods) |m, *wm| wm.* = .{
+            .sel = mod.types.internString(m.sel),
+            .encoding = mod.types.internString(m.encoding),
+            .imp = try objcClassFunc(mod, m.imp_name),
+            .is_class = m.is_class,
+        };
+        var conformances = std.ArrayList(StringId).empty;
+        for (entry.decl.members) |member| switch (member) {
+            .implements => |alias| try conformances.append(scratch, mod.types.internString(alias)),
+            else => {},
+        };
+        rec.* = .{
+            .name = mod.types.internString(entry.name),
+            .super_name = mod.types.internString(entry.parent_objc_name),
+            .class_slot = try objcClassGlobal(scratch, mod, entry.name, "class"),
+            .state_ivar_slot = try objcClassGlobal(scratch, mod, entry.name, "state_ivar"),
+            .alloc_imp = try objcClassFunc(mod, try std.fmt.allocPrint(scratch, "__{s}_alloc_imp", .{entry.name})),
+            .dealloc_imp = try objcClassFunc(mod, try std.fmt.allocPrint(scratch, "__{s}_dealloc_imp", .{entry.name})),
+            .methods = methods,
+            .conformances = conformances.items,
+        };
+    }
+
+    const paths = try scratch.alloc([]const u8, mod.jni_defined_classes.count());
+    var it = mod.jni_defined_classes.keyIterator();
+    var pi: usize = 0;
+    while (it.next()) |k| : (pi += 1) paths[pi] = k.*;
+    std.mem.sort([]const u8, paths, {}, lessThanStr);
+    const jni_defined = try scratch.alloc(StringId, paths.len);
+    for (paths, jni_defined) |path, *id| id.* = mod.types.internString(path);
+
+    return .{
+        .selector_names = selector_names,
+        .class_names = class_names,
+        .defined_classes = defined,
+        .jni_defined_classes = jni_defined,
+    };
+}
+
+fn encodeFfiTables(enc: *Encoder, mod: *const Module, tables: FfiTables) !void {
+    try enc.writeU8(@intFromBool(mod.calls_objc_runtime));
+    try enc.writeU32(@intCast(tables.selector_names.len));
+    for (mod.objc_selector_cache.items, tables.selector_names) |entry, name| {
+        try enc.writeU32(name.index());
+        try enc.writeU32(entry.slot.index());
+    }
+    try enc.writeU32(@intCast(tables.class_names.len));
+    for (mod.objc_class_cache.items, tables.class_names) |entry, name| {
+        try enc.writeU32(name.index());
+        try enc.writeU32(entry.slot.index());
+    }
+    try enc.writeU32(@intCast(tables.defined_classes.len));
+    for (tables.defined_classes) |rec| {
+        try enc.writeU32(rec.name.index());
+        try enc.writeU32(rec.super_name.index());
+        try enc.writeU32(rec.class_slot.index());
+        try enc.writeU32(rec.state_ivar_slot.index());
+        try enc.writeU32(rec.alloc_imp.index());
+        try enc.writeU32(rec.dealloc_imp.index());
+        try enc.writeU32(@intCast(rec.methods.len));
+        for (rec.methods) |m| {
+            try enc.writeU32(m.sel.index());
+            try enc.writeU32(m.encoding.index());
+            try enc.writeU32(m.imp.index());
+            try enc.writeU8(@intFromBool(m.is_class));
+        }
+        try enc.writeU32(@intCast(rec.conformances.len));
+        for (rec.conformances) |c| try enc.writeU32(c.index());
+    }
+    try enc.writeU32(@intCast(tables.jni_defined_classes.len));
+    for (tables.jni_defined_classes) |path| try enc.writeU32(path.index());
+}
+
+/// Encodes `mod` into a deterministic SIR v2 byte stream. Only runtime-reachable
 /// function bodies are serialized; unreachable functions keep their header slots so
 /// FuncId indices stay dense and unchanged.
 pub fn encodeModule(alloc: Allocator, mod: *Module, src_ctx: comptime_escape.SourceContext) ![]u8 {
@@ -1327,6 +1523,10 @@ pub fn encodeModule(alloc: Allocator, mod: *Module, src_ctx: comptime_escape.Sou
         const qname = mod.types.memberQualifiedName(scratch, @intCast(ti));
         tag_qual_names[ti] = mod.types.internString(qname);
     }
+
+    var reach = try reachability.compute(alloc, mod);
+    defer reach.deinit();
+    const ffi_tables = try internFfiTables(scratch, mod, &reach);
 
     var enc = Encoder{ .alloc = alloc };
     errdefer enc.buf.deinit(alloc);
@@ -1383,13 +1583,10 @@ pub fn encodeModule(alloc: Allocator, mod: *Module, src_ctx: comptime_escape.Sou
     }
 
     // Functions
-    var reach = try reachability.compute(alloc, mod);
-    defer reach.deinit();
-
     try enc.writeU32(@intCast(mod.functions.items.len));
     for (mod.functions.items, 0..) |f, fi| {
         const fid = inst.FuncId.fromIndex(@intCast(fi));
-        const emit_body = !f.is_extern and !f.isComptimeOnly() and f.intrinsic == null and reach.emits(fid);
+        const emit_body = emitsBody(&f, fid, &reach);
         try enc.writeU32(f.name.index());
         try enc.writeU32(f.ret.index());
         var flags: u8 = 0;
@@ -1418,6 +1615,8 @@ pub fn encodeModule(alloc: Allocator, mod: *Module, src_ctx: comptime_escape.Sou
             }
         }
     }
+
+    try encodeFfiTables(&enc, mod, ffi_tables);
 
     return try enc.buf.toOwnedSlice(alloc);
 }
@@ -1453,6 +1652,72 @@ test "optional refs encode with a presence byte" {
     try std.testing.expectEqual(@as(u32, 9), std.mem.readInt(u32, enc.buf.items[enc.buf.items.len - 4 ..][0..4], .little));
 }
 
+test "a jni_msg_send carries its dispatch kind, target, class path and cache key" {
+    var tt = TypeTable.init(std.testing.allocator);
+    defer tt.deinit();
+    const path = tt.internString("com/example/A").index();
+    const name = tt.internString("max").index();
+    const sig = tt.internString("(II)I").index();
+    var enc = Encoder{ .alloc = std.testing.allocator };
+    defer enc.buf.deinit(std.testing.allocator);
+
+    try encodeInst(&enc, &tt, .{
+        .op = .{ .jni_msg_send = .{
+            .env = Ref.fromIndex(1),
+            .dispatch = .{ .class_static = .{ .class_path = "com/example/A", .name_str = "max", .sig_str = "(II)I" } },
+            .name = Ref.fromIndex(2),
+            .sig = Ref.fromIndex(3),
+            .args = &.{},
+        } },
+        .ty = .i32,
+    });
+    const tail = enc.buf.items[enc.buf.items.len - 17 ..];
+    try std.testing.expectEqual(@as(u8, @intFromEnum(JniDispatch.class_static)), tail[0]);
+    try std.testing.expectEqual(@as(u8, 0), tail[1]);
+    try std.testing.expectEqual(@as(u8, 0), tail[2]);
+    try std.testing.expectEqual(@as(u8, 1), tail[3]);
+    try std.testing.expectEqual(@as(u8, 1), tail[4]);
+    try std.testing.expectEqual(path, std.mem.readInt(u32, tail[5..9], .little));
+    try std.testing.expectEqual(name, std.mem.readInt(u32, tail[9..13], .little));
+    try std.testing.expectEqual(sig, std.mem.readInt(u32, tail[13..17], .little));
+
+    enc.buf.clearRetainingCapacity();
+    try encodeInst(&enc, &tt, .{
+        .op = .{ .jni_msg_send = .{
+            .env = Ref.fromIndex(1),
+            .dispatch = .{ .instance = .{
+                .receiver = Ref.fromIndex(4),
+                .cache_key = .{ .class_path = null, .name_str = "max", .sig_str = "(II)I" },
+            } },
+            .name = Ref.fromIndex(2),
+            .sig = Ref.fromIndex(3),
+            .args = &.{},
+        } },
+        .ty = .i32,
+    });
+    const inst_tail = enc.buf.items[enc.buf.items.len - 17 ..];
+    try std.testing.expectEqual(@as(u8, @intFromEnum(JniDispatch.instance)), inst_tail[0]);
+    try std.testing.expectEqual(@as(u8, 1), inst_tail[1]);
+    try std.testing.expectEqual(@as(u32, 4), std.mem.readInt(u32, inst_tail[2..6], .little));
+    try std.testing.expectEqual(@as(u8, 0), inst_tail[6]);
+    try std.testing.expectEqual(@as(u8, 1), inst_tail[7]);
+    try std.testing.expectEqual(@as(u8, 0), inst_tail[8]);
+    try std.testing.expectEqual(name, std.mem.readInt(u32, inst_tail[9..13], .little));
+    try std.testing.expectEqual(sig, std.mem.readInt(u32, inst_tail[13..17], .little));
+
+    enc.buf.clearRetainingCapacity();
+    try std.testing.expectError(error.UnpooledString, encodeInst(&enc, &tt, .{
+        .op = .{ .jni_msg_send = .{
+            .env = Ref.fromIndex(1),
+            .dispatch = .{ .constructor = "com/example/Unpooled" },
+            .name = Ref.fromIndex(2),
+            .sig = Ref.fromIndex(3),
+            .args = &.{},
+        } },
+        .ty = .i64,
+    }));
+}
+
 test "wire enums pin explicit values for builtins and metadata" {
     try std.testing.expectEqual(@as(u16, 0), @intFromEnum(wireBuiltin(.math_sqrt)));
     try std.testing.expectEqual(@as(u16, 40), @intFromEnum(wireBuiltin(.trap)));
@@ -1465,6 +1730,7 @@ test "wire enums pin explicit values for builtins and metadata" {
     try std.testing.expectEqual(@as(u8, 1), @intFromEnum(wireLinkage(.external)));
     try std.testing.expectEqual(@as(u8, 4), @intFromEnum(wireAtomicOrdering(.seqCst)));
     try std.testing.expectEqual(@as(u8, 7), @intFromEnum(wireAtomicRmwKind(.xchg)));
+    try std.testing.expectEqual(@as(u8, 4), @intFromEnum(JniDispatch.constructor));
 }
 
 test "aggregateElemType resolves payload types and rejects unknown elements" {
