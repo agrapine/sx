@@ -33,6 +33,12 @@ sema_stmt :: scope {
         objc_property = 6;
     }
 
+    WriteForm :: enum u8 {
+        whole = 0;
+        member = 1;
+        address = 2;
+    }
+
     Place :: struct {
         kind: PlaceKind = .discard;
         addrRef: u32 = 0;
@@ -51,8 +57,63 @@ sema_stmt :: scope {
         swizzleField: string = "";
         isImmutable: bool = false;
         immReason: ?string = null;
+        immName: ?string = null;
+        immOrigin: ?sema_ctx.BindingOrigin = null;
+        immIsMember: bool = false;
         packName: ?string = null;
         isEnumVariantPayload: bool = false;
+    }
+
+    nonstoreBindingMsg :: (name: string, origin: sema_ctx.BindingOrigin, form: WriteForm) -> string {
+        if origin == .by_ref_capture {
+            return concat("cannot assign to by-ref capture '", concat(name, concat("' directly — write through it with '", concat(name, ".* = ...'"))));
+        }
+        verb := if form == .whole then "assign to" else if form == .member then "assign through" else "take the address through";
+        match origin {
+            case .local_const: {
+                return concat("cannot ", concat(verb, concat(" constant '", concat(name, "' — a '::' declaration is immutable; use ':=' to declare a mutable local"))));
+            }
+            case .comptime_param: {
+                return concat("cannot ", concat(verb, concat(" comptime parameter '", concat(name, "' — the call fixes its value; copy it into a `:=` local to mutate"))));
+            }
+            case .for_element: {
+                if form == .whole {
+                    return concat("cannot assign to immutable capture '", concat(name, concat("' — it is a by-value copy of the element; capture by reference with '*", concat(name, concat("' and write '", concat(name, ".* = ...' to modify the container, or copy it into a `:=` local to mutate"))))));
+                }
+                return concat("cannot ", concat(verb, concat(" immutable capture '", concat(name, concat("' — it is a by-value copy of the element; capture by reference with '*", concat(name, "' to write into the container, or copy it into a `:=` local to mutate"))))));
+            }
+            case .range_index: {
+                return concat("cannot ", concat(verb, concat(" immutable capture '", concat(name, "' — a range/index position has no storage to write back into; copy it into a `:=` local to mutate"))));
+            }
+            case .match_payload: {
+                return concat("cannot ", concat(verb, concat(" immutable capture '", concat(name, "' — a match payload binding is a read-only copy of the variant's payload; copy it into a `:=` local to mutate"))));
+            }
+            case .catch_err: {
+                return concat("cannot ", concat(verb, concat(" immutable capture '", concat(name, "' — a catch error binding is read-only; copy it into a `:=` local to mutate"))));
+            }
+            case .pack_elem_alias: {
+                return concat("cannot ", concat(verb, concat(" immutable capture '", concat(name, "' — a pack-element alias is read-only; copy it into a `:=` local to mutate"))));
+            }
+            case .reflected_member_alias: {
+                return concat("cannot ", concat(verb, concat(" immutable capture '", concat(name, "' — a reflected member is read-only; copy it into a `:=` local to mutate"))));
+            }
+            else: {
+                return concat("cannot ", concat(verb, concat(" '", concat(name, "' — it names a binding with no storable location; copy it into a `:=` local to mutate"))));
+            }
+        }
+    }
+
+    diagImmutablePlace :: (ctx: *sema_ctx.SemaCtx, pl: Place, formOverride: ?WriteForm, modId: u32, nid: ast.NodeId) -> bool {
+        if !pl.isImmutable { return false; }
+        if nm := pl.immName {
+            if orig := pl.immOrigin {
+                form := formOverride ?? (if pl.immIsMember then WriteForm.member else WriteForm.whole);
+                ctx.setErrAt(modId, nid, nonstoreBindingMsg(nm, orig, form));
+                return true;
+            }
+        }
+        ctx.setErrAt(modId, nid, pl.immReason ?? "cannot assign to immutable place");
+        return true;
     }
 
     packNoRuntimeValueMsg :: (packName: ?string) -> string {
@@ -138,6 +199,9 @@ sema_stmt :: scope {
                     pointeeTy = curTy,
                     isImmutable = pl.isImmutable,
                     immReason = pl.immReason,
+                    immName = pl.immName,
+                    immOrigin = pl.immOrigin,
+                    immIsMember = pl.immIsMember,
                 };
             }
             else: return pl;
@@ -209,14 +273,8 @@ sema_stmt :: scope {
         nd := tree.nodes.items[nid as i64].data;
         match nd {
             case .identifier: |idx| {
-                nm := tree.identifiers.items[idx as i64].name;
+                nm := tree.identifiers.items[idx].name;
                 if slice.equal(nm, "_") { return Place{ kind = .discard }; }
-                if slice.equal(nm, "context") {
-                    if cp := ctx.fnState.ctxPtrRef {
-                        ctxTy := sema_types.ensureContextType(ctx) ?? return null;
-                        return Place{ kind = .mem_addr, addrRef = cp, pointeeTy = ctxTy, isImmutable = true, immReason = "cannot assign to context field" };
-                    }
-                }
                 if lv := ctx.lookupLocal(nm) {
                     if ge := lv.guardedByErr {
                         if !ctx.isProvenNoErr(ge) {
@@ -227,24 +285,45 @@ sema_stmt :: scope {
                     if p := lv.ptrRef {
                         lt := lv.ty ?? return null;
                         if lv.isByRef {
-                            innerTy := ctx.irMod.types.types.items[lt as i64].elemTy;
+                            innerTy := ctx.irMod.types.types.items[lt].elemTy;
                             loadedPtr := ctx.builder.load(lt, p);
                             return Place{ kind = .mem_addr, addrRef = loadedPtr, pointeeTy = innerTy };
                         }
+                        if lv.origin == .by_ref_capture {
+                            return Place{ kind = .mem_addr, addrRef = p, pointeeTy = lt, isImmutable = true, immName = nm, immOrigin = .by_ref_capture };
+                        }
                         isImm := lv.isConst or lv.isImmutableCapture;
-                        reason : ?string = if lv.isConst then "cannot assign through constant" else if lv.isImmutableCapture then "cannot mutate or take address through immutable capture" else null;
-                        return Place{ kind = .mem_addr, addrRef = p, pointeeTy = lt, isImmutable = isImm, immReason = reason };
+                        if isImm {
+                            orig := if lv.origin != .mutable_local then lv.origin else if lv.isConst then sema_ctx.BindingOrigin.local_const else sema_ctx.BindingOrigin.for_element;
+                            return Place{ kind = .mem_addr, addrRef = p, pointeeTy = lt, isImmutable = true, immName = nm, immOrigin = orig };
+                        }
+                        return Place{ kind = .mem_addr, addrRef = p, pointeeTy = lt };
+                    }
+                    if lv.valRef != null and (lv.isConst or lv.isImmutableCapture) {
+                        orig := if lv.origin != .mutable_local then lv.origin else if lv.isConst then sema_ctx.BindingOrigin.local_const else sema_ctx.BindingOrigin.for_element;
+                        return Place{ kind = .discard, pointeeTy = lv.ty ?? ir_types.TYPE_VOID, isImmutable = true, immName = nm, immOrigin = orig };
                     }
                     return null;
+                }
+                if sb := ctx.fnState.subst.find(nm) {
+                    if sb.kind == .val_b {
+                        return Place{ kind = .discard, pointeeTy = sb.ty ?? ir_types.TYPE_I64, isImmutable = true, immName = nm, immOrigin = .comptime_param };
+                    }
                 }
                 if envPtr := ctx.fnState.envPtrRef {
                     if envTy := ctx.fnState.envStructTy {
                         if fIdx := sema_types.findStructField(*ctx.irMod.types, envTy, nm) {
-                            fty := ctx.irMod.types.types.items[envTy as i64].fields.items[fIdx as i64].ty;
+                            fty := ctx.irMod.types.types.items[envTy].fields.items[fIdx].ty;
                             pF := ctx.irMod.types.pointerTo(fty);
                             gep := ctx.builder.structGep(pF, envPtr, fIdx, envTy);
                             return Place{ kind = .mem_addr, addrRef = gep, pointeeTy = fty };
                         }
+                    }
+                }
+                if slice.equal(nm, "context") {
+                    if cp := ctx.fnState.ctxPtrRef {
+                        ctxTy := sema_types.ensureContextType(ctx) ?? return null;
+                        return Place{ kind = .mem_addr, addrRef = cp, pointeeTy = ctxTy, isImmutable = true, immReason = "cannot assign to context field" };
                     }
                 }
                 if d := sema_types.resolveDeclName(ctx, scopeId, nm, false) {
@@ -292,7 +371,7 @@ sema_stmt :: scope {
                         pOpt := ctx.irMod.types.pointerTo(optTy);
                         pCh := ctx.irMod.types.pointerTo(chTy);
                         chPtr := ctx.builder.conv(.bitcast, basePl.addrRef, pOpt, pCh);
-                        return Place{ kind = .mem_addr, addrRef = chPtr, pointeeTy = chTy, isImmutable = basePl.isImmutable, immReason = basePl.immReason };
+                        return Place{ kind = .mem_addr, addrRef = chPtr, pointeeTy = chTy, isImmutable = basePl.isImmutable, immReason = basePl.immReason, immName = basePl.immName, immOrigin = basePl.immOrigin, immIsMember = basePl.immIsMember or basePl.isImmutable };
                     } else if basePl.kind == .pack_val {
                         if ctx.irMod.types.kindOf(basePl.pointeeTy) != .optional {
                             ctx.setErrAt(modId, nid, "force unwrap '?!' requires an optional value");
@@ -348,6 +427,8 @@ sema_stmt :: scope {
                 haveObj := false;
                 objImm := false;
                 objImmReason : ?string = null;
+                objImmName : ?string = null;
+                objImmOrigin : ?sema_ctx.BindingOrigin = null;
                 if basePl := lowerPlaceMode(ctx, fa.object, checkPackRead) {
                     if basePl.kind == .pack_val {
                         bv := readPlace(ctx, basePl) ?? return null;
@@ -360,6 +441,8 @@ sema_stmt :: scope {
                         objTy = pPl.pointeeTy;
                         objImm = pPl.isImmutable;
                         objImmReason = pPl.immReason;
+                        objImmName = pPl.immName;
+                        objImmOrigin = pPl.immOrigin;
                         haveObj = true;
                     }
                 }
@@ -368,10 +451,22 @@ sema_stmt :: scope {
                     ov := sema_expr.lowerExpr(ctx, fa.object, null) ?? return null;
                     if ov.diverged { return null; }
                     objImm = ov.isImmutable;
+                    objImmName = ov.immName;
+                    objImmOrigin = ov.immOrigin;
                     if ctx.irMod.types.kindOf(ov.ty) == .pointer {
                         objPtr = ov.ref;
-                        objTy = ctx.irMod.types.types.items[ov.ty as i64].elemTy;
-                        objImm = false;
+                        objTy = ctx.irMod.types.types.items[ov.ty].elemTy;
+                        objIsDirectPtr := false;
+                        match tree.nodes.items[fa.object].data {
+                            case .identifier: |_| { objIsDirectPtr = true; }
+                            case .force_unwrap: |_| { objIsDirectPtr = true; }
+                            else: {}
+                        }
+                        if objIsDirectPtr or objImmOrigin == null {
+                            objImm = false;
+                            objImmName = null;
+                            objImmOrigin = null;
+                        }
                     } else if a := ov.addrRef {
                         objPtr = a;
                         objTy = ov.ty;
@@ -383,11 +478,21 @@ sema_stmt :: scope {
                     }
                 }
                 if ctx.irMod.types.kindOf(objTy) == .pointer {
-                    innerTy := ctx.irMod.types.types.items[objTy as i64].elemTy;
+                    innerTy := ctx.irMod.types.types.items[objTy].elemTy;
                     objPtr = ctx.builder.load(objTy, objPtr);
                     objTy = innerTy;
-                    objImm = false;
-                    objImmReason = null;
+                    objIsDirectPtr := false;
+                    match tree.nodes.items[fa.object].data {
+                        case .identifier: |_| { objIsDirectPtr = true; }
+                        case .force_unwrap: |_| { objIsDirectPtr = true; }
+                        else: {}
+                    }
+                    if objIsDirectPtr or objImmOrigin == null {
+                        objImm = false;
+                        objImmReason = null;
+                        objImmName = null;
+                        objImmOrigin = null;
+                    }
                 }
                 ok := ctx.irMod.types.kindOf(objTy);
                 if ok == .struct_ty {
@@ -408,10 +513,10 @@ sema_stmt :: scope {
                             ctx.setErrAt(modId, nid, concat("field '", concat(fa.field, "' is private to its declaring file")));
                             return null;
                         }
-                        fty := ctx.irMod.types.types.items[objTy as i64].fields.items[fIdx as i64].ty;
+                        fty := ctx.irMod.types.types.items[objTy].fields.items[fIdx].ty;
                         pF := ctx.irMod.types.pointerTo(fty);
                         gep := ctx.builder.structGep(pF, objPtr, fIdx, objTy);
-                        return Place{ kind = .mem_addr, addrRef = gep, pointeeTy = fty, isImmutable = objImm, immReason = objImmReason };
+                        return Place{ kind = .mem_addr, addrRef = gep, pointeeTy = fty, isImmutable = objImm, immReason = objImmReason, immName = objImmName, immOrigin = objImmOrigin, immIsMember = objImm };
                     }
                     getNode := sema_iface.findStructMethod(ctx, objTy, fa.field, true, false);
                     setNode := sema_iface.findStructMethod(ctx, objTy, fa.field, false, true);
@@ -420,9 +525,9 @@ sema_stmt :: scope {
                         propTy : u32 = ir_types.TYPE_I64;
                         if gn := getNode {
                             gtree := ctx.treeOf(si.modId);
-                            match gtree.nodes.items[gn as i64].data {
+                            match gtree.nodes.items[gn].data {
                                 case .fn_decl: |gfIdx| {
-                                    if rt := gtree.fnDecls.items[gfIdx as i64].return_type {
+                                    if rt := gtree.fnDecls.items[gfIdx].return_type {
                                         propTy = sema_types.resolveReturnConcreteType(ctx, si.modId, si.scopeId, rt, *si.subst) ?? {
                                             ctx.setErrAt(si.modId, rt, concat("unresolved property return type: ", fa.field));
                                             return null;
@@ -444,27 +549,30 @@ sema_stmt :: scope {
                             setNodeId = setNode,
                             isImmutable = objImm,
                             immReason = objImmReason,
+                            immName = objImmName,
+                            immOrigin = objImmOrigin,
+                            immIsMember = objImm,
                         };
                     }
                 }
                 if ok == .union_ty {
                     if fIdx := sema_types.findUnionField(*ctx.irMod.types, objTy, fa.field) {
-                        fty := ctx.irMod.types.types.items[objTy as i64].fields.items[fIdx as i64].ty;
+                        fty := ctx.irMod.types.types.items[objTy].fields.items[fIdx].ty;
                         pF := ctx.irMod.types.pointerTo(fty);
                         gep := ctx.builder.unionGep(pF, objPtr, fIdx, objTy);
-                        return Place{ kind = .mem_addr, addrRef = gep, pointeeTy = fty, isImmutable = objImm, immReason = objImmReason };
+                        return Place{ kind = .mem_addr, addrRef = gep, pointeeTy = fty, isImmutable = objImm, immReason = objImmReason, immName = objImmName, immOrigin = objImmOrigin, immIsMember = objImm };
                     }
                     if pf := sema_types.findPromotedUnionField(*ctx.irMod.types, objTy, fa.field) {
                         pSub := ctx.irMod.types.pointerTo(pf.memberTy);
                         uGep := ctx.builder.unionGep(pSub, objPtr, pf.memberIdx, objTy);
                         pLeaf := ctx.irMod.types.pointerTo(pf.subTy);
                         fGep := ctx.builder.structGep(pLeaf, uGep, pf.subIdx, pf.memberTy);
-                        return Place{ kind = .mem_addr, addrRef = fGep, pointeeTy = pf.subTy, isImmutable = objImm, immReason = objImmReason };
+                        return Place{ kind = .mem_addr, addrRef = fGep, pointeeTy = pf.subTy, isImmutable = objImm, immReason = objImmReason, immName = objImmName, immOrigin = objImmOrigin, immIsMember = objImm };
                     }
                 }
                 if ok == .enum_ty {
                     if vIdx := sema_types.findEnumVariant(*ctx.irMod.types, objTy, fa.field) {
-                        pty := ctx.irMod.types.types.items[objTy as i64].variants.items[vIdx as i64].payload;
+                        pty := ctx.irMod.types.types.items[objTy].variants.items[vIdx].payload;
                         if pty != ir_types.TYPE_VOID {
                             pF := ctx.irMod.types.pointerTo(pty);
                             gep := ctx.builder.unionGep(pF, objPtr, vIdx, objTy);
@@ -474,6 +582,9 @@ sema_stmt :: scope {
                                 pointeeTy = pty,
                                 isImmutable = objImm,
                                 immReason = objImmReason,
+                                immName = objImmName,
+                                immOrigin = objImmOrigin,
+                                immIsMember = objImm,
                                 isEnumVariantPayload = true,
                             };
                         }
@@ -482,17 +593,17 @@ sema_stmt :: scope {
                 }
                 if ok == .slice {
                     if slice.equal(fa.field, "len") {
-                        lenTy := ctx.irMod.types.types.items[objTy as i64].auxTy;
+                        lenTy := ctx.irMod.types.types.items[objTy].auxTy;
                         pLen := ctx.irMod.types.pointerTo(lenTy);
                         gep := ctx.builder.structGep(pLen, objPtr, 1, objTy);
-                        return Place{ kind = .mem_addr, addrRef = gep, pointeeTy = lenTy, isImmutable = objImm, immReason = objImmReason };
+                        return Place{ kind = .mem_addr, addrRef = gep, pointeeTy = lenTy, isImmutable = objImm, immReason = objImmReason, immName = objImmName, immOrigin = objImmOrigin, immIsMember = objImm };
                     }
                     if slice.equal(fa.field, "ptr") {
-                        elTy := ctx.irMod.types.types.items[objTy as i64].elemTy;
+                        elTy := ctx.irMod.types.types.items[objTy].elemTy;
                         mpTy := ctx.irMod.types.manyPointerTo(elTy, null);
                         pPtr := ctx.irMod.types.pointerTo(mpTy);
                         gep := ctx.builder.structGep(pPtr, objPtr, 0, objTy);
-                        return Place{ kind = .mem_addr, addrRef = gep, pointeeTy = mpTy, isImmutable = objImm, immReason = objImmReason };
+                        return Place{ kind = .mem_addr, addrRef = gep, pointeeTy = mpTy, isImmutable = objImm, immReason = objImmReason, immName = objImmName, immOrigin = objImmOrigin, immIsMember = objImm };
                     }
                 }
                 if ok == .vector or ok == .array or ok == .slice {
@@ -501,13 +612,13 @@ sema_stmt :: scope {
                         case .none: {}
                         case .ok: |sw| {
                             if ok == .vector or ok == .array {
-                                cnt := ctx.irMod.types.types.items[objTy as i64].count;
+                                cnt := ctx.irMod.types.types.items[objTy].count;
                                 if sema_coerce.swizzleMaxLane(sw) >= cnt {
                                     ctx.setErrAt(modId, nid, concat("swizzle '", concat(fa.field, concat("' reads lane out of range for ", ctx.irMod.types.formatTypeName(objTy)))));
                                     return null;
                                 }
                             }
-                            elTy := ctx.irMod.types.types.items[objTy as i64].elemTy;
+                            elTy := ctx.irMod.types.types.items[objTy].elemTy;
                             if sw.len == 1 {
                                 if ok == .vector {
                                     idx32 := ctx.builder.constInt(ir_types.TYPE_I32, sw.lanes[0] as i64);
@@ -519,13 +630,16 @@ sema_stmt :: scope {
                                         laneIdxRef = idx32,
                                         isImmutable = objImm,
                                         immReason = objImmReason,
+                                        immName = objImmName,
+                                        immOrigin = objImmOrigin,
+                                        immIsMember = objImm,
                                     };
                                 }
                                 pEl := ctx.irMod.types.pointerTo(elTy);
                                 idx64 := ctx.builder.constInt(ir_types.TYPE_I64, sw.lanes[0] as i64);
                                 baseGep := if ok == .slice then ctx.builder.load(objTy, objPtr) else objPtr;
                                 gep := ctx.builder.indexGep(pEl, baseGep, idx64);
-                                return Place{ kind = .mem_addr, addrRef = gep, pointeeTy = elTy, isImmutable = objImm, immReason = objImmReason };
+                                return Place{ kind = .mem_addr, addrRef = gep, pointeeTy = elTy, isImmutable = objImm, immReason = objImmReason, immName = objImmName, immOrigin = objImmOrigin, immIsMember = objImm };
                             }
                             resTy := sema_coerce.swizzleResultTy(*ctx.irMod.types, objTy, sw);
                             return Place{
@@ -538,6 +652,9 @@ sema_stmt :: scope {
                                 swizzleField = fa.field,
                                 isImmutable = objImm,
                                 immReason = objImmReason,
+                                immName = objImmName,
+                                immOrigin = objImmOrigin,
+                                immIsMember = objImm,
                             };
                         }
                         else: {
@@ -585,6 +702,8 @@ sema_stmt :: scope {
                 haveBase := false;
                 idxImm := false;
                 idxImmReason : ?string = null;
+                idxImmName : ?string = null;
+                idxImmOrigin : ?sema_ctx.BindingOrigin = null;
                 vecBasePtr : ?u32 = null;
                 vecBaseTy : u32 = ir_types.TYPE_VOID;
                 basePackName : ?string = null;
@@ -603,16 +722,20 @@ sema_stmt :: scope {
                             vecBaseTy = pPl.pointeeTy;
                             idxImm = pPl.isImmutable;
                             idxImmReason = pPl.immReason;
+                            idxImmName = pPl.immName;
+                            idxImmOrigin = pPl.immOrigin;
                             haveBase = true;
-                        } else if bk == .pointer and ctx.irMod.types.kindOf(ctx.irMod.types.types.items[pPl.pointeeTy as i64].elemTy) == .vector {
+                        } else if bk == .pointer and ctx.irMod.types.kindOf(ctx.irMod.types.types.items[pPl.pointeeTy].elemTy) == .vector {
                             vecBasePtr = ctx.builder.load(pPl.pointeeTy, pPl.addrRef);
-                            vecBaseTy = ctx.irMod.types.types.items[pPl.pointeeTy as i64].elemTy;
+                            vecBaseTy = ctx.irMod.types.types.items[pPl.pointeeTy].elemTy;
                             haveBase = true;
                         } else if bk == .array {
                             baseRef = pPl.addrRef;
                             baseTy = ctx.irMod.types.pointerTo(pPl.pointeeTy);
                             idxImm = pPl.isImmutable;
                             idxImmReason = pPl.immReason;
+                            idxImmName = pPl.immName;
+                            idxImmOrigin = pPl.immOrigin;
                             haveBase = true;
                         } else {
                             baseRef = ctx.builder.load(pPl.pointeeTy, pPl.addrRef);
@@ -620,6 +743,8 @@ sema_stmt :: scope {
                             if pPl.isImmutable and sema_types.sameType(*ctx.irMod.types, pPl.pointeeTy, ir_types.TYPE_STRING) {
                                 idxImm = true;
                                 idxImmReason = pPl.immReason;
+                                idxImmName = pPl.immName;
+                                idxImmOrigin = pPl.immOrigin;
                             }
                             haveBase = true;
                         }
@@ -643,13 +768,15 @@ sema_stmt :: scope {
                         ovIsTempVec = true;
                         idxImm = true;
                         idxImmReason = "cannot assign to temporary vector";
-                    } else if ovk == .pointer and ctx.irMod.types.kindOf(ctx.irMod.types.types.items[ov.ty as i64].elemTy) == .vector {
+                    } else if ovk == .pointer and ctx.irMod.types.kindOf(ctx.irMod.types.types.items[ov.ty].elemTy) == .vector {
                         vecBasePtr = ov.ref;
-                        vecBaseTy = ctx.irMod.types.types.items[ov.ty as i64].elemTy;
+                        vecBaseTy = ctx.irMod.types.types.items[ov.ty].elemTy;
                     } else {
                         if ov.isImmutable and (ovk == .array or sema_types.sameType(*ctx.irMod.types, ov.ty, ir_types.TYPE_STRING)) {
                             idxImm = true;
                             idxImmReason = "cannot assign through constant";
+                            idxImmName = ov.immName;
+                            idxImmOrigin = ov.immOrigin;
                         }
                         if ovk == .array {
                             if a := ov.addrRef {
@@ -671,7 +798,7 @@ sema_stmt :: scope {
                     idxVal := sema_expr.lowerExpr(ctx, ix.index, null) ?? return null;
                     if idxVal.diverged { return null; }
                     idx32 := sema_coerce.emitExplicitCast(ctx, idxVal, ir_types.TYPE_I32, modId, ix.index) ?? return null;
-                    elTy := ctx.irMod.types.types.items[vecBaseTy as i64].elemTy;
+                    elTy := ctx.irMod.types.types.items[vecBaseTy].elemTy;
                     if ovIsTempVec {
                         if pnm := basePackName {
                             vecVal := ctx.builder.load(vecBaseTy, vp);
@@ -687,6 +814,9 @@ sema_stmt :: scope {
                         laneIdxRef = idx32.ref,
                         isImmutable = idxImm,
                         immReason = idxImmReason,
+                        immName = idxImmName,
+                        immOrigin = idxImmOrigin,
+                        immIsMember = idxImm,
                     };
                 }
                 idxVal := sema_expr.lowerExpr(ctx, ix.index, null) ?? return null;
@@ -696,15 +826,15 @@ sema_stmt :: scope {
                 bk := ctx.irMod.types.kindOf(baseTy);
                 elTyOpt : ?u32 = null;
                 if bk == .slice or bk == .array or bk == .many_pointer {
-                    elTyOpt = ctx.irMod.types.types.items[baseTy as i64].elemTy;
+                    elTyOpt = ctx.irMod.types.types.items[baseTy].elemTy;
                 } else if bk == .pointer {
-                    pt := ctx.irMod.types.types.items[baseTy as i64].elemTy;
+                    pt := ctx.irMod.types.types.items[baseTy].elemTy;
                     pk := ctx.irMod.types.kindOf(pt);
                     if pk == .array {
-                        elTyOpt = ctx.irMod.types.types.items[pt as i64].elemTy;
+                        elTyOpt = ctx.irMod.types.types.items[pt].elemTy;
                     } else if pk == .slice {
                         baseRef = ctx.builder.load(pt, baseRef);
-                        elTyOpt = ctx.irMod.types.types.items[pt as i64].elemTy;
+                        elTyOpt = ctx.irMod.types.types.items[pt].elemTy;
                     }
                 }
                 elTy := elTyOpt ?? {
@@ -719,15 +849,15 @@ sema_stmt :: scope {
                         return Place{ kind = .pack_val, valRef = ev, pointeeTy = elTy, packName = pnm };
                     }
                 }
-                return Place{ kind = .mem_addr, addrRef = gep, pointeeTy = elTy, isImmutable = idxImm, immReason = idxImmReason };
+                return Place{ kind = .mem_addr, addrRef = gep, pointeeTy = elTy, isImmutable = idxImm, immReason = idxImmReason, immName = idxImmName, immOrigin = idxImmOrigin, immIsMember = idxImm };
             }
             case .call: |idx| {
-                ca := tree.calls.items[idx as i64];
-                match tree.nodes.items[ca.callee as i64].data {
+                ca := tree.calls.items[idx];
+                match tree.nodes.items[ca.callee].data {
                     case .identifier: |idIdx| {
-                        if slice.equal(tree.identifiers.items[idIdx as i64].name, "@field") and ca.args.len == 2 {
-                            aggNode := tree.nodeIds.items[ca.args.start as i64];
-                            idxNode := tree.nodeIds.items[(ca.args.start + 1) as i64];
+                        if slice.equal(tree.identifiers.items[idIdx].name, "@field") and ca.args.len == 2 {
+                            aggNode := tree.nodeIds.items[ca.args.start];
+                            idxNode := tree.nodeIds.items[ca.args.start + 1];
                             fIdxVal := sema_types.evalTypeInt(ctx, modId, scopeId, idxNode, *ctx.fnState.subst) ?? return null;
                             if aggPl := lowerPlaceMode(ctx, aggNode, checkPackRead) {
                                 if aggPl.kind == .mem_addr {
@@ -735,19 +865,31 @@ sema_stmt :: scope {
                                     aggPtr := aggPl.addrRef;
                                     aggImm := aggPl.isImmutable;
                                     aggImmReason := aggPl.immReason;
+                                    aggImmName := aggPl.immName;
+                                    aggImmOrigin := aggPl.immOrigin;
                                     if ctx.irMod.types.kindOf(aggTy) == .pointer {
                                         aggPtr = ctx.builder.load(aggTy, aggPtr);
-                                        aggTy = ctx.irMod.types.types.items[aggTy as i64].elemTy;
-                                        aggImm = false;
-                                        aggImmReason = null;
+                                        aggTy = ctx.irMod.types.types.items[aggTy].elemTy;
+                                        aggIsDirectPtr := false;
+                                        match tree.nodes.items[aggNode].data {
+                                            case .identifier: |_| { aggIsDirectPtr = true; }
+                                            case .force_unwrap: |_| { aggIsDirectPtr = true; }
+                                            else: {}
+                                        }
+                                        if aggIsDirectPtr or aggImmOrigin == null {
+                                            aggImm = false;
+                                            aggImmReason = null;
+                                            aggImmName = null;
+                                            aggImmOrigin = null;
+                                        }
                                     }
                                     if ctx.irMod.types.kindOf(aggTy) == .struct_ty {
-                                        tr := ctx.irMod.types.types.items[aggTy as i64];
+                                        tr := ctx.irMod.types.types.items[aggTy];
                                         if fIdxVal >= 0 and fIdxVal < tr.fields.len {
                                             fty := tr.fields.items[fIdxVal].ty;
                                             pF := ctx.irMod.types.pointerTo(fty);
                                             gep := ctx.builder.structGep(pF, aggPtr, fIdxVal as u32, aggTy);
-                                            return Place{ kind = .mem_addr, addrRef = gep, pointeeTy = fty, isImmutable = aggImm, immReason = aggImmReason };
+                                            return Place{ kind = .mem_addr, addrRef = gep, pointeeTy = fty, isImmutable = aggImm, immReason = aggImmReason, immName = aggImmName, immOrigin = aggImmOrigin, immIsMember = aggImm };
                                         }
                                     }
                                 } else if aggPl.kind == .pack_val {
@@ -783,7 +925,7 @@ sema_stmt :: scope {
         match pl.kind {
             case .mem_addr: {
                 v := ctx.builder.load(pl.pointeeTy, pl.addrRef);
-                return sema_ctx.ExprVal{ ref = v, ty = pl.pointeeTy, addrRef = pl.addrRef, isImmutable = pl.isImmutable };
+                return sema_ctx.ExprVal{ ref = v, ty = pl.pointeeTy, addrRef = pl.addrRef, isImmutable = pl.isImmutable, immName = pl.immName, immOrigin = pl.immOrigin, immIsMember = pl.immIsMember };
             }
             case .pack_val: {
                 return sema_ctx.ExprVal{ ref = pl.valRef, ty = pl.pointeeTy };
@@ -792,7 +934,7 @@ sema_stmt :: scope {
                 vecTy := pl.recvTy?!;
                 vecVal := ctx.builder.load(vecTy, pl.addrRef);
                 el := ctx.builder.binOp(.vec_extract, pl.pointeeTy, vecVal, pl.laneIdxRef);
-                return sema_ctx.ExprVal{ ref = el, ty = pl.pointeeTy, isImmutable = pl.isImmutable };
+                return sema_ctx.ExprVal{ ref = el, ty = pl.pointeeTy, isImmutable = pl.isImmutable, immName = pl.immName, immOrigin = pl.immOrigin, immIsMember = pl.immIsMember };
             }
             case .swizzle: {
                 recvTy := pl.recvTy?!;
@@ -858,8 +1000,7 @@ sema_stmt :: scope {
             ctx.setErrAt(modId, nid, "cannot assign directly to enum variant payload; construct the variant instead");
             return;
         }
-        if pl.isImmutable {
-            ctx.setErrAt(modId, nid, pl.immReason ?? "cannot assign to immutable place");
+        if diagImmutablePlace(ctx, pl, null, modId, nid) {
             return;
         }
         match pl.kind {
@@ -1191,7 +1332,7 @@ sema_stmt :: scope {
                 storedCv := if ctx.irMod.types.kindOf(finalTy) == .optional then sema_ct.coerceComptimeVal(ctx, cv, finalTy) else cv;
                 slot := allocLocalSlot(ctx, cPreSlot, constAlignOpt, !isComptimeRun, finalTy, c.ref);
                 isUntypedStr := cd.type_annotation == null and sema_decl.untypedStringVal(ctx, modId, scopeId, cd.value) != null;
-                ctx.addLocal(sema_ctx.LocalVar{ name = cd.name, ty = finalTy, ptrRef = slot, isConst = true, isUntypedString = isUntypedStr, errCalleeFid = ev.calleeFid, errCalleeGroup = ev.calleeGroup, comptimeVal = storedCv });
+                ctx.addLocal(sema_ctx.LocalVar{ name = cd.name, ty = finalTy, ptrRef = slot, isConst = true, isUntypedString = isUntypedStr, origin = .local_const, errCalleeFid = ev.calleeFid, errCalleeGroup = ev.calleeGroup, comptimeVal = storedCv });
             }
             case .fn_decl: |idx| {
                 fd := tree.fnDecls.items[idx as i64];
@@ -1330,6 +1471,7 @@ sema_stmt :: scope {
                         ctx.setErrAt(modId, asg.target, "cannot assign directly to enum variant payload; construct the variant instead");
                         return;
                     }
+                    if diagImmutablePlace(ctx, pl, null, modId, asg.target) { return; }
                     if pl.kind == .discard {
                         ev := sema_expr.lowerExpr(ctx, asg.value, null) ?? return;
                         if ctx.irMod.types.kindOf(ev.ty) == .failable {
@@ -1389,6 +1531,7 @@ sema_stmt :: scope {
                         ctx.setErrAt(modId, asg.target, "cannot assign directly to enum variant payload; construct the variant instead");
                         return;
                     }
+                    if diagImmutablePlace(ctx, pl, null, modId, asg.target) { return; }
                     old := readPlace(ctx, pl) ?? return;
                     bop := assignToBinOp(asg.op);
                     nv := sema_coerce.emitBinaryOp(ctx, bop, old, rhs, modId, nid) ?? return;
@@ -1420,7 +1563,8 @@ sema_stmt :: scope {
                         ctx.setErrAt(modId, tNode, "cannot assign directly to enum variant payload; construct the variant instead");
                         return;
                     }
-                    match tree.nodes.items[tNode as i64].data {
+                    if diagImmutablePlace(ctx, pl, null, modId, tNode) { return; }
+                    match tree.nodes.items[tNode].data {
                         case .identifier: |idIdx| { ctx.clearProvenPresent(tree.identifiers.items[idIdx as i64].name); }
                         else: { ctx.clearAddrTakenProofs(); }
                     }
@@ -2019,23 +2163,23 @@ sema_stmt :: scope {
                 if st.kind == .range_it or st.kind == .open_range_it {
                     slot := ctx.builder.alloca(ir_types.TYPE_I64);
                     ctx.builder.store(slot, cur, ir_types.TYPE_I64);
-                    ctx.addLocal(sema_ctx.LocalVar{ name = cap.name, ty = ir_types.TYPE_I64, ptrRef = slot });
+                    ctx.addLocal(sema_ctx.LocalVar{ name = cap.name, ty = ir_types.TYPE_I64, ptrRef = slot, isImmutableCapture = true, origin = .range_index });
                 } else if cap.by_ref {
                     pEl := ctx.irMod.types.pointerTo(st.elemTy);
                     gep := ctx.builder.indexGep(pEl, st.baseRef, cur);
                     slot := ctx.builder.alloca(pEl);
                     ctx.builder.store(slot, gep, pEl);
-                    ctx.addLocal(sema_ctx.LocalVar{ name = cap.name, ty = pEl, ptrRef = slot });
+                    ctx.addLocal(sema_ctx.LocalVar{ name = cap.name, ty = pEl, ptrRef = slot, origin = .by_ref_capture });
                 } else if st.elemTy == ir_types.TYPE_VOID {
                     vRef := ctx.builder.constNull(ir_types.TYPE_VOID);
-                    ctx.addLocal(sema_ctx.LocalVar{ name = cap.name, ty = ir_types.TYPE_VOID, valRef = vRef, isImmutableCapture = true });
+                    ctx.addLocal(sema_ctx.LocalVar{ name = cap.name, ty = ir_types.TYPE_VOID, valRef = vRef, isImmutableCapture = true, origin = .for_element });
                 } else {
                     pEl := ctx.irMod.types.pointerTo(st.elemTy);
                     gep := ctx.builder.indexGep(pEl, st.baseRef, cur);
                     ev := ctx.builder.load(st.elemTy, gep);
                     slot := ctx.builder.alloca(st.elemTy);
                     ctx.builder.store(slot, ev, st.elemTy);
-                    ctx.addLocal(sema_ctx.LocalVar{ name = cap.name, ty = st.elemTy, ptrRef = slot, isImmutableCapture = true });
+                    ctx.addLocal(sema_ctx.LocalVar{ name = cap.name, ty = st.elemTy, ptrRef = slot, isImmutableCapture = true, origin = .for_element });
                 }
             }
             ci += 1;
@@ -2457,7 +2601,7 @@ sema_stmt :: scope {
         slot := ctx.builder.alloca(recTy);
         ctx.builder.store(slot, sVal, recTy);
         aggId := ctx.makeAggConst(sema_ctx.AggConst{ ty = recTy, elems = cvs });
-        ctx.addLocal(sema_ctx.LocalVar{ name = capName, ty = recTy, ptrRef = slot, isConst = true, comptimeVal = .agg_v(aggId) });
+        ctx.addLocal(sema_ctx.LocalVar{ name = capName, ty = recTy, ptrRef = slot, isConst = true, isImmutableCapture = true, origin = .reflected_member_alias, comptimeVal = .agg_v(aggId) });
     }
 
     private bindReflectedEnumVariant :: (ctx: *sema_ctx.SemaCtx, scopeId: u32, capName: string, ownerTy: u32, idx: i64) {
@@ -2494,7 +2638,7 @@ sema_stmt :: scope {
         slot := ctx.builder.alloca(recTy);
         ctx.builder.store(slot, sVal, recTy);
         aggId := ctx.makeAggConst(sema_ctx.AggConst{ ty = recTy, elems = cvs });
-        ctx.addLocal(sema_ctx.LocalVar{ name = capName, ty = recTy, ptrRef = slot, isConst = true, comptimeVal = .agg_v(aggId) });
+        ctx.addLocal(sema_ctx.LocalVar{ name = capName, ty = recTy, ptrRef = slot, isConst = true, isImmutableCapture = true, origin = .reflected_member_alias, comptimeVal = .agg_v(aggId) });
     }
 
     private bindReflectedUnionArm :: (ctx: *sema_ctx.SemaCtx, scopeId: u32, capName: string, ownerTy: u32, idx: i64) {
@@ -2527,7 +2671,7 @@ sema_stmt :: scope {
         slot := ctx.builder.alloca(recTy);
         ctx.builder.store(slot, sVal, recTy);
         aggId := ctx.makeAggConst(sema_ctx.AggConst{ ty = recTy, elems = cvs });
-        ctx.addLocal(sema_ctx.LocalVar{ name = capName, ty = recTy, ptrRef = slot, isConst = true, comptimeVal = .agg_v(aggId) });
+        ctx.addLocal(sema_ctx.LocalVar{ name = capName, ty = recTy, ptrRef = slot, isConst = true, isImmutableCapture = true, origin = .reflected_member_alias, comptimeVal = .agg_v(aggId) });
     }
 
     private bindReflectedErrorMember :: (ctx: *sema_ctx.SemaCtx, scopeId: u32, capName: string, errTy: u32, idx: i64) {
@@ -2566,7 +2710,7 @@ sema_stmt :: scope {
         slot := ctx.builder.alloca(recTy);
         ctx.builder.store(slot, sVal, recTy);
         aggId := ctx.makeAggConst(sema_ctx.AggConst{ ty = recTy, elems = cvs });
-        ctx.addLocal(sema_ctx.LocalVar{ name = capName, ty = recTy, ptrRef = slot, isConst = true, comptimeVal = .agg_v(aggId) });
+        ctx.addLocal(sema_ctx.LocalVar{ name = capName, ty = recTy, ptrRef = slot, isConst = true, isImmutableCapture = true, origin = .reflected_member_alias, comptimeVal = .agg_v(aggId) });
     }
 
     private deinitInlineIters :: (iters: *List(InlineIter)) {
@@ -2694,14 +2838,14 @@ sema_stmt :: scope {
                                 r := ctx.builder.constInt(ir_types.TYPE_I64, v);
                                 slot := ctx.builder.alloca(ir_types.TYPE_I64);
                                 ctx.builder.store(slot, r, ir_types.TYPE_I64);
-                                ctx.addLocal(sema_ctx.LocalVar{ name = cap.name, ty = ir_types.TYPE_I64, ptrRef = slot, isConst = true, comptimeVal = .int_v(v) });
+                                ctx.addLocal(sema_ctx.LocalVar{ name = cap.name, ty = ir_types.TYPE_I64, ptrRef = slot, isConst = true, isImmutableCapture = true, origin = .range_index, comptimeVal = .int_v(v) });
                             }
                             case .val_pack_it: {
                                 if sb := savedSubst.find(it.packName) {
                                     pe := sb.valPack.items[iterIdx];
                                     slot := ctx.builder.alloca(pe.ty);
                                     ctx.builder.store(slot, pe.ref, pe.ty);
-                                    ctx.addLocal(sema_ctx.LocalVar{ name = cap.name, ty = pe.ty, ptrRef = slot, packConstraint = sb.packConstraint });
+                                    ctx.addLocal(sema_ctx.LocalVar{ name = cap.name, ty = pe.ty, ptrRef = slot, isImmutableCapture = true, origin = .pack_elem_alias, packConstraint = sb.packConstraint });
                                 }
                             }
                             case .type_pack_it: {
@@ -2752,7 +2896,7 @@ sema_stmt :: scope {
                                         case .slice_v: |_| {}
                                         else: { ctx.fnState.subst.bindTypedVal(cap.name, ev.ty, ev.comptimeVal); }
                                     }
-                                    ctx.addLocal(sema_ctx.LocalVar{ name = cap.name, ty = ev.ty, ptrRef = slot, isConst = true, comptimeVal = ev.comptimeVal });
+                                    ctx.addLocal(sema_ctx.LocalVar{ name = cap.name, ty = ev.ty, ptrRef = slot, isConst = true, isImmutableCapture = true, origin = .for_element, comptimeVal = ev.comptimeVal });
                                 }
                             }
                             case .const_agg_it: {
@@ -2774,7 +2918,7 @@ sema_stmt :: scope {
                                             case .slice_v: |_| {}
                                             else: { ctx.fnState.subst.bindTypedVal(cap.name, ev.ty, elCv); }
                                         }
-                                        ctx.addLocal(sema_ctx.LocalVar{ name = cap.name, ty = ev.ty, ptrRef = slot, isConst = true, comptimeVal = elCv });
+                                        ctx.addLocal(sema_ctx.LocalVar{ name = cap.name, ty = ev.ty, ptrRef = slot, isConst = true, isImmutableCapture = true, origin = .for_element, comptimeVal = elCv });
                                     }
                                 }
                             }
@@ -2785,7 +2929,7 @@ sema_stmt :: scope {
                                 slot := ctx.builder.alloca(ir_types.TYPE_U8);
                                 ctx.builder.store(slot, r, ir_types.TYPE_U8);
                                 ctx.fnState.subst.bindTypedVal(cap.name, ir_types.TYPE_U8, cv);
-                                ctx.addLocal(sema_ctx.LocalVar{ name = cap.name, ty = ir_types.TYPE_U8, ptrRef = slot, isConst = true, comptimeVal = cv });
+                                ctx.addLocal(sema_ctx.LocalVar{ name = cap.name, ty = ir_types.TYPE_U8, ptrRef = slot, isConst = true, isImmutableCapture = true, origin = .for_element, comptimeVal = cv });
                             }
                         }
                     } else if nIter == 1 and ci == 1 {
@@ -2793,7 +2937,7 @@ sema_stmt :: scope {
                         ir := ctx.builder.constInt(ir_types.TYPE_I64, iterIdx);
                         isl := ctx.builder.alloca(ir_types.TYPE_I64);
                         ctx.builder.store(isl, ir, ir_types.TYPE_I64);
-                        ctx.addLocal(sema_ctx.LocalVar{ name = cap.name, ty = ir_types.TYPE_I64, ptrRef = isl, isConst = true, comptimeVal = .int_v(iterIdx) });
+                        ctx.addLocal(sema_ctx.LocalVar{ name = cap.name, ty = ir_types.TYPE_I64, ptrRef = isl, isConst = true, isImmutableCapture = true, origin = .range_index, comptimeVal = .int_v(iterIdx) });
                     }
                 }
                 if ctx.hasErr() or ctx.builder.isDead() { break; }

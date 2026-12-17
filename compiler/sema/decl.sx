@@ -459,6 +459,15 @@ sema_decl :: scope {
     }
 
     private inferGlobalInitType :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, ivNode: ast.NodeId, cv: sema_ctx.ComptimeVal, emptySub: *sema_ctx.TypeSubst) -> ?u32 {
+        tree := ctx.treeOf(modId);
+        isRunInit := false;
+        match tree.nodes.items[ivNode as i64].data {
+            case .comptime_expr: |_| { isRunInit = true; }
+            else: {}
+        }
+        if !isRunInit {
+            if t := inferContextGlobalType(ctx, modId, ivNode) { return t; }
+        }
         match cv {
             case .int_v: |_| return ir_types.TYPE_I64;
             case .uint_v: |_| return ir_types.TYPE_U64;
@@ -473,6 +482,7 @@ sema_decl :: scope {
             case .agg_v: |aidx| return ctx.aggConsts.items[aidx as i64].ty;
             case .slice_v: |aidx| return ctx.aggConsts.items[aidx as i64].ty;
             case .err_v: |eidx| return ctx.errConsts.items[eidx as i64].ty;
+            case .fn_ref_v: |fidx| return ctx.fnRefConsts.items[fidx as i64].ty;
             else: return inferGlobalExprFallback(ctx, modId, scopeId, ivNode, emptySub);
         }
     }
@@ -541,6 +551,9 @@ sema_decl :: scope {
         mark := ctx.constVisiting.len;
         if !ctx.enterConstVisiting(modId, nodeId, gName) { return null; }
         defer ctx.leaveConstVisiting(mark);
+        savedStaticCtxFold := ctx.inStaticContextFold;
+        ctx.inStaticContextFold = !isConst;
+        defer { ctx.inStaticContextFold = savedStaticCtxFold; }
         savedWait := ctx.contextWaitHit;
         ctx.contextWaitHit = false;
         defer { ctx.contextWaitHit = savedWait; }
@@ -714,6 +727,9 @@ sema_decl :: scope {
         mark := ctx.constVisiting.len;
         if !ctx.enterConstVisiting(modId, nodeId, gName) { return false; }
         defer ctx.leaveConstVisiting(mark);
+        savedStaticCtxFold := ctx.inStaticContextFold;
+        ctx.inStaticContextFold = !isConst;
+        defer { ctx.inStaticContextFold = savedStaticCtxFold; }
         savedWait := ctx.contextWaitHit;
         ctx.contextWaitHit = false;
         defer { ctx.contextWaitHit = savedWait; }
@@ -760,16 +776,25 @@ sema_decl :: scope {
                 }
             }
         } else {
-            if sema_iface.hasDefaultImpl(ctx, gTy) {
-                ctx.setErrAt(modId, nodeId, concat("custom Default impl is not supported for global ", gName));
-                return false;
-            }
-            if dcv := tryBuildConstDefault(ctx, gTy) {
-                initConst = dcv;
-            } else {
-                if ctx.hasErr() { return false; }
-                initConst = sir.ConstVal{ tag = .zeroinit };
-                needsRuntimeInit = true;
+            ctx.contextWaitHit = false;
+            match tryBuildConstDefault(ctx, gTy) {
+                case .ok: |dcv| { initConst = dcv; }
+                case .needs_opt_init: {
+                    initConst = sir.ConstVal{ tag = .zeroinit };
+                    needsRuntimeInit = true;
+                }
+                case .not_const: {
+                    if canDeferForContext and ctx.contextWaitHit and !ctx.hasErr() {
+                        ctx.irMod.globals.items[gid as i64].initVal = sir.ConstVal{ tag = .zeroinit };
+                        ctx.globals.items[gid as i64].initDone = true;
+                        ctx.awaitingGlobals.append(sema_ctx.AwaitingGlobal{ gid = gid, modId = modId, scopeId = scopeId, nodeId = nodeId });
+                        return true;
+                    }
+                    if !ctx.hasErr() {
+                        ctx.setErrAt(modId, nodeId, concat("global '", concat(gName, "' must be initialized by a compile-time constant")));
+                    }
+                    return false;
+                }
             }
         }
 
@@ -800,6 +825,9 @@ sema_decl :: scope {
                 mark := ctx.constVisiting.len;
                 if !ctx.enterConstVisiting(ag.modId, ag.nodeId, vd.name) { return false; }
                 defer ctx.leaveConstVisiting(mark);
+                savedStaticCtxFold := ctx.inStaticContextFold;
+                ctx.inStaticContextFold = true;
+                defer { ctx.inStaticContextFold = savedStaticCtxFold; }
                 emptySub := sema_ctx.TypeSubst{};
                 cv := sema_ctx.ComptimeVal.none;
                 match tree.nodes.items[ivNode as i64].data {
@@ -840,6 +868,9 @@ sema_decl :: scope {
                 mark := ctx.constVisiting.len;
                 if !ctx.enterConstVisiting(ag.modId, ag.nodeId, vd.name) { return; }
                 defer ctx.leaveConstVisiting(mark);
+                savedStaticCtxFold := ctx.inStaticContextFold;
+                ctx.inStaticContextFold = true;
+                defer { ctx.inStaticContextFold = savedStaticCtxFold; }
                 initConst : ?sir.ConstVal = null;
                 needsRuntimeInit := false;
                 deferredRun := false;
@@ -874,16 +905,18 @@ sema_decl :: scope {
                         }
                     }
                 } else {
-                    if sema_iface.hasDefaultImpl(ctx, gTy) {
-                        ctx.setErrAt(ag.modId, ag.nodeId, concat("custom Default impl is not supported for global ", vd.name));
-                        return;
-                    }
-                    if dcv := tryBuildConstDefault(ctx, gTy) {
-                        initConst = dcv;
-                    } else {
-                        if ctx.hasErr() { return; }
-                        initConst = sir.ConstVal{ tag = .zeroinit };
-                        needsRuntimeInit = true;
+                    match tryBuildConstDefault(ctx, gTy) {
+                        case .ok: |dcv| { initConst = dcv; }
+                        case .needs_opt_init: {
+                            initConst = sir.ConstVal{ tag = .zeroinit };
+                            needsRuntimeInit = true;
+                        }
+                        case .not_const: {
+                            if !ctx.hasErr() {
+                                ctx.setErrAt(ag.modId, ag.nodeId, concat("global '", concat(vd.name, "' must be initialized by a compile-time constant")));
+                            }
+                            return;
+                        }
                     }
                 }
                 ctx.irMod.globals.items[ag.gid as i64].initVal = initConst;
@@ -959,42 +992,164 @@ sema_decl :: scope {
         ctx.deferredConstChecks.clear();
     }
 
-    private tryBuildConstDefault :: (ctx: *sema_ctx.SemaCtx, ty: u32) -> ?sir.ConstVal {
+    private hasU32Visited :: (visited: *List(u32), ty: u32) -> bool {
+        i : i64 = 0;
+        while i < visited.len {
+            if visited.items[i] == ty { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    private typeHoldsAddress :: (tt: *ir_types.TypeTable, ty: u32, visited: *List(u32)) -> bool {
+        if ty == ir_types.TYPE_STRING or ty == ir_types.TYPE_STRING_Z or ty == ir_types.TYPE_ANY { return true; }
+        if hasU32Visited(visited, ty) { return false; }
+        visited.append(ty);
+        tr := tt.types.items[ty as i64];
+        match tr.kind {
+            case .pointer: return true;
+            case .many_pointer: return true;
+            case .slice: return true;
+            case .function: return true;
+            case .closure: return true;
+            case .interface_ty: return true;
+            case .any_ty: return true;
+            case .struct_ty: {
+                if tr.isInterface { return true; }
+                fi : i64 = 0;
+                while fi < tr.fields.len {
+                    if typeHoldsAddress(tt, tr.fields.items[fi].ty, visited) { return true; }
+                    fi += 1;
+                }
+                return false;
+            }
+            case .union_ty: {
+                fi : i64 = 0;
+                while fi < tr.fields.len {
+                    if typeHoldsAddress(tt, tr.fields.items[fi].ty, visited) { return true; }
+                    fi += 1;
+                }
+                return false;
+            }
+            case .enum_ty: {
+                vi : i64 = 0;
+                while vi < tr.variants.len {
+                    pty := tr.variants.items[vi].payload;
+                    if pty != ir_types.TYPE_VOID and typeHoldsAddress(tt, pty, visited) { return true; }
+                    vi += 1;
+                }
+                return false;
+            }
+            case .error_ty: {
+                ti : i64 = 0;
+                while ti < tt.meta.items[ty as i64].errorTags.len {
+                    tagId := tt.meta.items[ty as i64].errorTags.items[ti];
+                    pty := tt.errorTags.items[tagId as i64].payloadTy;
+                    if pty != ir_types.TYPE_VOID and typeHoldsAddress(tt, pty, visited) { return true; }
+                    ti += 1;
+                }
+                return false;
+            }
+            case .array: return typeHoldsAddress(tt, tr.elemTy, visited);
+            case .optional: return typeHoldsAddress(tt, tr.elemTy, visited);
+            case .failable: return typeHoldsAddress(tt, tr.elemTy, visited) or typeHoldsAddress(tt, tr.auxTy, visited);
+            else: return false;
+        }
+    }
+
+    private checkDefaultGlobalUnionEscape :: (ctx: *sema_ctx.SemaCtx, ty: u32, visited: *List(u32)) -> bool {
+        if hasU32Visited(visited, ty) { return true; }
+        visited.append(ty);
+        tt := *ctx.irMod.types;
+        tr := tt.types.items[ty as i64];
+        if tr.kind == .union_ty {
+            fi : i64 = 0;
+            while fi < tr.fields.len {
+                addrVis := List(u32){};
+                holds := typeHoldsAddress(tt, tr.fields.items[fi].ty, *addrVis);
+                addrVis.deinit();
+                if holds {
+                    fname := tt.getString(tr.fields.items[fi].name);
+                    ctx.setErr(concat("escape: a '", concat(tt.formatTypeName(ty), concat("' value cannot leave compile time: its member '", concat(fname, "' may hold an address, and the value does not say which member is live")))));
+                    return false;
+                }
+                fi += 1;
+            }
+            return true;
+        }
+        if tr.kind == .struct_ty and !tr.isInterface {
+            fi : i64 = 0;
+            while fi < tr.fields.len {
+                if !checkDefaultGlobalUnionEscape(ctx, tr.fields.items[fi].ty, visited) { return false; }
+                fi += 1;
+            }
+        } else if tr.kind == .array or tr.kind == .optional {
+            return checkDefaultGlobalUnionEscape(ctx, tr.elemTy, visited);
+        } else if tr.kind == .enum_ty {
+            vi : i64 = 0;
+            while vi < tr.variants.len {
+                pty := tr.variants.items[vi].payload;
+                if pty != ir_types.TYPE_VOID and !checkDefaultGlobalUnionEscape(ctx, pty, visited) { return false; }
+                vi += 1;
+            }
+        }
+        return true;
+    }
+
+    private tryBuildConstDefault :: (ctx: *sema_ctx.SemaCtx, ty: u32) -> ConstAggRes {
         tt := *ctx.irMod.types;
         k := tt.kindOf(ty);
         if k == .type_value {
-            return sir.ConstVal{ tag = .int, intVal = ir_types.TYPE_VOID as i64 };
+            return .ok(sir.ConstVal{ tag = .int, intVal = ir_types.TYPE_VOID as i64 });
         }
         if k == .any_ty {
-            return sema_coerce.nullAnySirConst();
+            return .ok(sema_coerce.nullAnySirConst());
         }
         if k == .optional {
-            return sir.ConstVal{ tag = .null_val };
+            return .ok(sir.ConstVal{ tag = .null_val });
         }
         if sema_iface.hasDefaultImpl(ctx, ty) {
-            ctx.setErr(concat("custom Default impl is not supported for type ", tt.formatTypeName(ty)));
-            return null;
+            uVis := List(u32){};
+            ok := checkDefaultGlobalUnionEscape(ctx, ty, *uVis);
+            uVis.deinit();
+            if !ok { return .not_const; }
+            return .needs_opt_init;
         }
         if !sema_coerce.hasNonZeroDefault(ctx, ty) {
-            return sir.ConstVal{ tag = .zeroinit };
+            return .ok(sir.ConstVal{ tag = .zeroinit });
         }
         if k == .array {
-            tr := tt.types.items[ty as i64];
+            tr := tt.types.items[ty];
             agg := sir.ConstVal{ tag = .aggregate };
+            needsOpt := false;
             i : u32 = 0;
             while i < tr.count {
-                ecv := tryBuildConstDefault(ctx, tr.elemTy) ?? return null;
-                agg.elems.append(ecv);
+                match tryBuildConstDefault(ctx, tr.elemTy) {
+                    case .ok: |ecv| { agg.elems.append(ecv); }
+                    case .needs_opt_init: {
+                        agg.elems.append(sir.ConstVal{ tag = .zeroinit });
+                        needsOpt = true;
+                    }
+                    case .not_const: {
+                        agg.elems.deinit();
+                        return .not_const;
+                    }
+                }
                 i += 1;
             }
-            if sent := tt.meta.items[ty as i64].sentinel {
+            if sent := tt.meta.items[ty].sentinel {
                 agg.elems.append(sir.ConstVal{ tag = .int, intVal = sent });
             }
-            return agg;
+            if needsOpt {
+                agg.elems.deinit();
+                return .needs_opt_init;
+            }
+            return .ok(agg);
         }
         if k == .struct_ty {
-            tr := tt.types.items[ty as i64];
+            tr := tt.types.items[ty];
             agg := sir.ConstVal{ tag = .aggregate };
+            needsOpt := false;
             fi : i64 = 0;
             while fi < tr.fields.len {
                 fty := tr.fields.items[fi].ty;
@@ -1011,20 +1166,41 @@ sema_decl :: scope {
                                     agg.elems.append(fcv);
                                     filled = true;
                                 }
-                                else: return null;
+                                case .needs_opt_init: {
+                                    agg.elems.append(sir.ConstVal{ tag = .zeroinit });
+                                    needsOpt = true;
+                                    filled = true;
+                                }
+                                case .not_const: {
+                                    agg.elems.deinit();
+                                    return .not_const;
+                                }
                             }
                         }
                     }
                 }
                 if !filled {
-                    dcv := tryBuildConstDefault(ctx, fty) ?? return null;
-                    agg.elems.append(dcv);
+                    match tryBuildConstDefault(ctx, fty) {
+                        case .ok: |dcv| { agg.elems.append(dcv); }
+                        case .needs_opt_init: {
+                            agg.elems.append(sir.ConstVal{ tag = .zeroinit });
+                            needsOpt = true;
+                        }
+                        case .not_const: {
+                            agg.elems.deinit();
+                            return .not_const;
+                        }
+                    }
                 }
                 fi += 1;
             }
-            return agg;
+            if needsOpt {
+                agg.elems.deinit();
+                return .needs_opt_init;
+            }
+            return .ok(agg);
         }
-        return sir.ConstVal{ tag = .zeroinit };
+        return .ok(sir.ConstVal{ tag = .zeroinit });
     }
 
     ConstAggRes :: enum {
@@ -1035,23 +1211,23 @@ sema_decl :: scope {
 
     private inferContextGlobalType :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId) -> ?u32 {
         tree := ctx.treeOf(modId);
-        match tree.nodes.items[nid as i64].data {
+        match tree.nodes.items[nid].data {
             case .identifier: |idIdx| {
                 if slice.equal(tree.identifiers.items[idIdx as i64].name, "context") {
                     if ctx.inModuleExpansion and ctx.inGlobalTypeInfer and !ctx.contextSettled {
                         ctx.contextWaitHit = true;
                         return null;
                     }
-                    return ctx.contextTy;
+                    return sema_types.ensureContextType(ctx);
                 }
             }
             case .field_access: |faIdx| {
-                fa := tree.fieldAccesses.items[faIdx as i64];
+                fa := tree.fieldAccesses.items[faIdx];
                 if objTy := inferContextGlobalType(ctx, modId, fa.object) {
                     tt := *ctx.irMod.types;
                     if tt.kindOf(objTy) == .struct_ty {
                         if fi := sema_types.findStructField(tt, objTy, fa.field) {
-                            return tt.types.items[objTy as i64].fields.items[fi as i64].ty;
+                            return tt.types.items[objTy].fields.items[fi].ty;
                         }
                     }
                 }
@@ -1152,10 +1328,7 @@ sema_decl :: scope {
         tt := *ctx.irMod.types;
         match nd {
             case .undef_literal: return .ok(sir.ConstVal{ tag = .zeroinit });
-            case .default_value: {
-                if d := tryBuildConstDefault(ctx, ty) { return .ok(d); }
-                return if ctx.hasErr() then .not_const else .needs_opt_init;
-            }
+            case .default_value: return tryBuildConstDefault(ctx, ty);
             case .null_literal: {
                 if tt.kindOf(ty) == .any_ty {
                     return .ok(sema_coerce.nullAnySirConst());
@@ -1164,47 +1337,51 @@ sema_decl :: scope {
             }
             case .identifier: |idIdx| {
                 if slice.equal(tree.identifiers.items[idIdx as i64].name, "context") {
-                    if !ctx.contextAssembled and !ctx.inModuleExpansion {
-                        ctx.contextWaitHit = true;
-                        return .not_const;
-                    }
-                    if cty := ctx.contextTy {
-                        if sema_types.sameType(tt, ty, cty) {
-                            cTr := tt.types.items[cty as i64];
-                            agg := sir.ConstVal{ tag = .aggregate };
-                            needsOpt := false;
-                            ci : i64 = 0;
-                            while ci < ctx.syms.contextExtends.len and ci < cTr.fields.len {
-                                ce := ctx.syms.contextExtends.items[ci];
-                                fty := cTr.fields.items[ci].ty;
-                                etree := ctx.treeOf(ce.modId);
-                                filled := false;
-                                match etree.nodes.items[ce.nodeId as i64].data {
-                                    case .context_extend_decl: |ceIdx| {
-                                        if defN := etree.contextExtends.items[ceIdx as i64].default_expr {
-                                            mark := ctx.constVisiting.len;
-                                            if !ctx.enterConstVisiting(ce.modId, ce.nodeId, ce.fieldName) {
-                                                ctx.setErrAt(modId, nid, concat("@context.extend default cycle involving '", concat(ce.fieldName, "'")));
-                                                return .not_const;
-                                            }
-                                            r := tryBuildConstAggregateWithSubst(ctx, ce.modId, ce.scopeId, defN, fty, *emptySub);
-                                            ctx.leaveConstVisiting(mark);
-                                            match r {
-                                                case .ok: |fcv| { agg.elems.append(fcv); filled = true; }
-                                                case .needs_opt_init: { agg.elems.append(sir.ConstVal{ tag = .zeroinit }); needsOpt = true; filled = true; }
-                                                case .not_const: return .not_const;
+                    if ctx.inStaticContextFold and (!ctx.fnState.active or ctx.lookupLocal("context") == null) {
+                        if !ctx.contextAssembled and !ctx.inModuleExpansion {
+                            ctx.contextWaitHit = true;
+                            return .not_const;
+                        }
+                        if cty := sema_types.ensureContextType(ctx) {
+                            if sema_types.sameType(tt, ty, cty) {
+                                cTr := tt.types.items[cty];
+                                agg := sir.ConstVal{ tag = .aggregate };
+                                needsOpt := false;
+                                ci : i64 = 0;
+                                while ci < ctx.syms.contextExtends.len and ci < cTr.fields.len {
+                                    ce := ctx.syms.contextExtends.items[ci];
+                                    fty := cTr.fields.items[ci].ty;
+                                    etree := ctx.treeOf(ce.modId);
+                                    filled := false;
+                                    match etree.nodes.items[ce.nodeId].data {
+                                        case .context_extend_decl: |ceIdx| {
+                                            if defN := etree.contextExtends.items[ceIdx].default_expr {
+                                                mark := ctx.constVisiting.len;
+                                                ck := sema_ctx.SemaCtx.declKey(ce.modId, ce.nodeId);
+                                                if sema_ctx.SemaCtx.hasVisitingKey(*ctx.constVisiting, ck) {
+                                                    ctx.setErrAt(ce.modId, defN, concat("the default of context field '", concat(ce.fieldName, "' depends on itself")));
+                                                    return .not_const;
+                                                }
+                                                ctx.constVisiting.append(ck);
+                                                r := tryBuildConstAggregateWithSubst(ctx, ce.modId, ce.scopeId, defN, fty, *emptySub);
+                                                ctx.leaveConstVisiting(mark);
+                                                match r {
+                                                    case .ok: |fcv| { agg.elems.append(fcv); filled = true; }
+                                                    case .needs_opt_init: { agg.elems.append(sir.ConstVal{ tag = .zeroinit }); needsOpt = true; filled = true; }
+                                                    case .not_const: return .not_const;
+                                                }
                                             }
                                         }
+                                        else: {}
                                     }
-                                    else: {}
+                                    if !filled {
+                                        agg.elems.append(sir.ConstVal{ tag = .zeroinit });
+                                    }
+                                    ci += 1;
                                 }
-                                if !filled {
-                                    agg.elems.append(sir.ConstVal{ tag = .zeroinit });
-                                }
-                                ci += 1;
+                                if needsOpt { return .needs_opt_init; }
+                                return .ok(agg);
                             }
-                            if needsOpt { return .needs_opt_init; }
-                            return .ok(agg);
                         }
                     }
                 } else if tt.kindOf(ty) == .array or tt.kindOf(ty) == .struct_ty {
@@ -1234,42 +1411,41 @@ sema_decl :: scope {
                     }
                 }
             }
-            case .field_access: |faIdx| {
-                fa := tree.fieldAccesses.items[faIdx as i64];
-                match tree.nodes.items[fa.object as i64].data {
-                    case .identifier: |idIdx| {
-                        if slice.equal(tree.identifiers.items[idIdx as i64].name, "context") {
-                            if !ctx.contextAssembled and !ctx.inModuleExpansion {
-                                ctx.contextWaitHit = true;
-                                return .not_const;
-                            }
-                            ci : i64 = 0;
-                            while ci < ctx.syms.contextExtends.len {
-                                ce := ctx.syms.contextExtends.items[ci];
-                                if slice.equal(ce.fieldName, fa.field) {
-                                    etree := ctx.treeOf(ce.modId);
-                                    match etree.nodes.items[ce.nodeId as i64].data {
-                                        case .context_extend_decl: |ceIdx| {
-                                            if defN := etree.contextExtends.items[ceIdx as i64].default_expr {
-                                                mark := ctx.constVisiting.len;
-                                                if !ctx.enterConstVisiting(ce.modId, ce.nodeId, ce.fieldName) {
-                                                    ctx.setErrAt(modId, nid, concat("@context.extend default cycle involving '", concat(ce.fieldName, "'")));
-                                                    return .not_const;
-                                                }
-                                                r := tryBuildConstAggregateWithSubst(ctx, ce.modId, ce.scopeId, defN, ty, *emptySub);
-                                                ctx.leaveConstVisiting(mark);
-                                                return r;
-                                            }
-                                        }
-                                        else: {}
-                                    }
-                                    break;
+            case .field_access: |_| {
+                if ctx.inStaticContextFold {
+                    mark := ctx.constVisiting.len;
+                    match sema_ct.resolveStaticContextLeaf(ctx, modId, nid) {
+                        case .not_context: {}
+                        case .err: {
+                            ctx.leaveConstVisiting(mark);
+                            return .not_const;
+                        }
+                        case .default_val: |dty| {
+                            ctx.leaveConstVisiting(mark);
+                            if tt.kindOf(ty) == .optional and tt.kindOf(dty) != .optional {
+                                if tt.types.items[ty].optShape == .slice {
+                                    return tryBuildConstDefault(ctx, dty);
                                 }
-                                ci += 1;
+                                match tryBuildConstDefault(ctx, dty) {
+                                    case .ok: |_| return .needs_opt_init;
+                                    case .needs_opt_init: return .needs_opt_init;
+                                    case .not_const: return .not_const;
+                                }
                             }
+                            return tryBuildConstDefault(ctx, ty);
+                        }
+                        case .val: |sv| {
+                            ctx.leaveConstVisiting(mark);
+                            return sirConstToAggRes(sema_coerce.comptimeValToSirConst(ctx, modId, nid, sv.cv, ty));
+                        }
+                        case .expr: |leaf| {
+                            leafSub := leaf.subst;
+                            defer leafSub.items.deinit();
+                            r := tryBuildConstAggregateWithSubst(ctx, leaf.modId, leaf.scopeId, leaf.nid, ty, *leafSub);
+                            ctx.leaveConstVisiting(mark);
+                            return r;
                         }
                     }
-                    else: {}
                 }
             }
             case .unary_op: |uIdx| {
@@ -1337,19 +1513,7 @@ sema_decl :: scope {
                         if fd.kind == .fn_d {
                             fid := ensureFunction(ctx, fd.modId, fd.scopeId, fd.nodeId, *emptySub, null) ?? return .not_const;
                             if !sema_cpu.checkGlobalConstFuncRef(ctx, fid, modId, nid) { return .not_const; }
-                            fi := ctx.funcs.items[fid as i64];
-                            if fi.isExtern {
-                                hasSlice := tt.kindOf(fi.retTy) == .slice;
-                                pi : i64 = 0;
-                                while !hasSlice and pi < fi.paramTys.len {
-                                    if tt.kindOf(fi.paramTys.items[pi]) == .slice { hasSlice = true; }
-                                    pi += 1;
-                                }
-                                if hasSlice {
-                                    ctx.setErrAt(modId, nid, concat("extern function '", concat(fi.name, "' takes or returns a slice and has no C function pointer value")));
-                                    return .not_const;
-                                }
-                            }
+                            if !sema_cpu.checkExternSliceConstFuncRef(ctx, fid, modId, nid) { return .not_const; }
                             return .ok(sir.ConstVal{ tag = .func_ref, idVal = fid });
                         }
                     }
@@ -1516,11 +1680,10 @@ sema_decl :: scope {
                             if sema_iface.refuseOmittedField(ctx, modId, nid, ty, fi) {
                                 return .not_const;
                             }
-                            if dcv := tryBuildConstDefault(ctx, tr.fields.items[fi].ty) {
-                                agg.elems.items[fi] = dcv;
-                            } else {
-                                if ctx.hasErr() { return .not_const; }
-                                needsOpt = true;
+                            match tryBuildConstDefault(ctx, tr.fields.items[fi].ty) {
+                                case .ok: |dcv| { agg.elems.items[fi] = dcv; }
+                                case .needs_opt_init: { needsOpt = true; }
+                                case .not_const: return .not_const;
                             }
                         }
                     }
@@ -1663,11 +1826,10 @@ sema_decl :: scope {
                             if sema_iface.refuseOmittedField(ctx, modId, nid, ty, fi) {
                                 return .not_const;
                             }
-                            if dcv := tryBuildConstDefault(ctx, tr.fields.items[fi].ty) {
-                                agg.elems.items[fi] = dcv;
-                            } else {
-                                if ctx.hasErr() { return .not_const; }
-                                needsOpt = true;
+                            match tryBuildConstDefault(ctx, tr.fields.items[fi].ty) {
+                                case .ok: |dcv| { agg.elems.items[fi] = dcv; }
+                                case .needs_opt_init: { needsOpt = true; }
+                                case .not_const: return .not_const;
                             }
                         }
                     }
@@ -1770,13 +1932,6 @@ sema_decl :: scope {
     }
 
     inferIdentType :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nm: string, subst: *sema_ctx.TypeSubst) -> ?u32 {
-        if slice.equal(nm, "context") and ctx.syms.hasContextStruct {
-            if ctx.inModuleExpansion and ctx.inGlobalTypeInfer and !ctx.contextSettled {
-                ctx.contextWaitHit = true;
-                return null;
-            }
-            return sema_types.ensureContextType(ctx);
-        }
         if ctx.fnState.active and modId == ctx.fnState.modId {
             if lv := ctx.lookupLocal(nm) {
                 if lt := lv.ty { return sema_coerce.narrowedType(ctx, nm, lt); }
@@ -1793,6 +1948,13 @@ sema_decl :: scope {
                     else: {}
                 }
             }
+        }
+        if slice.equal(nm, "context") and ctx.syms.hasContextStruct {
+            if ctx.inModuleExpansion and ctx.inGlobalTypeInfer and !ctx.contextSettled {
+                ctx.contextWaitHit = true;
+                return null;
+            }
+            return sema_types.ensureContextType(ctx);
         }
         if d := sema_types.resolveDeclName(ctx, scopeId, nm, false) {
             if fd := sema_types.followDeclAlias(ctx, d) {
@@ -1915,59 +2077,6 @@ sema_decl :: scope {
             }
         }
         return ir_types.TYPE_BOOL;
-    }
-
-    private bindExplicitTypeArgsForInfer :: (
-        ctx: *sema_ctx.SemaCtx,
-        fnModId: u32,
-        fnScopeId: u32,
-        fdecl: ast.FnDecl,
-        callModId: u32,
-        callScopeId: u32,
-        argsRange: ast.SliceRange,
-        callSubst: *sema_ctx.TypeSubst,
-        fnSub: *sema_ctx.TypeSubst,
-    ) {
-        fnTree := ctx.treeOf(fnModId);
-        callTree := ctx.treeOf(callModId);
-        pCount := fdecl.params.len as i64;
-        posIdx : i64 = 0;
-        ai : u32 = 0;
-        while ai < argsRange.len {
-            aNode := callTree.nodeIds.items[(argsRange.start + ai) as i64];
-            argExpr := aNode;
-            targetIdx := posIdx;
-            isNamed := false;
-            match callTree.nodes.items[aNode as i64].data {
-                case .named_arg: |naIdx| {
-                    na := callTree.namedArgs.items[naIdx as i64];
-                    argExpr = na.value;
-                    isNamed = true;
-                    k : i64 = 0;
-                    while k < pCount {
-                        if slice.equal(fnTree.params.items[(fdecl.params.start as i64) + k].name, na.name) { targetIdx = k; break; }
-                        k += 1;
-                    }
-                }
-                else: {}
-            }
-            if targetIdx >= 0 and targetIdx < pCount {
-                p := fnTree.params.items[(fdecl.params.start as i64) + targetIdx];
-                isTypeP := isTypeKindParam(fnTree, p);
-                if !isTypeP and p.is_comptime {
-                    if pt := sema_types.resolveConcreteType(ctx, fnModId, fnScopeId, p.type_expr, fnSub) {
-                        if pt == ir_types.TYPE_TYPE_VALUE { isTypeP = true; }
-                    }
-                }
-                if isTypeP {
-                    if tid := sema_types.resolveConcreteType(ctx, callModId, callScopeId, argExpr, callSubst) {
-                        fnSub.bindType(p.name, tid);
-                    }
-                }
-            }
-            if !isNamed { posIdx += 1; }
-            ai += 1;
-        }
     }
 
     inferNodeType :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, subst: *sema_ctx.TypeSubst) -> ?u32 {
@@ -2186,211 +2295,7 @@ sema_decl :: scope {
                 return inferNodeType(ctx, modId, scopeId, tree.selfBlocks.items[idx as i64].operand, subst);
             }
             case .call: |idx| {
-                ca := tree.calls.items[idx as i64];
-                cnd := tree.nodes.items[ca.callee as i64].data;
-                match cnd {
-                    case .identifier: |idIdx| {
-                        nm := tree.identifiers.items[idIdx as i64].name;
-                        if slice.equal(nm, "@sizeOf") or slice.equal(nm, "@alignOf") or slice.equal(nm, "@len") { return ir_types.TYPE_I64; }
-                        if slice.equal(nm, "@Vector") or slice.equal(nm, "@int") or slice.equal(nm, "@pointeeType") { return ir_types.TYPE_TYPE_VALUE; }
-                        if slice.equal(nm, "@typeOf") { return ir_types.TYPE_TYPE_VALUE; }
-                        if slice.equal(nm, "@typeName") { return ir_types.TYPE_STRING; }
-                        if slice.equal(nm, "@field") and ca.args.len == 2 {
-                            aggN := tree.nodeIds.items[ca.args.start as i64];
-                            idxN := tree.nodeIds.items[(ca.args.start + 1) as i64];
-                            return inferFieldBuiltinType(ctx, modId, scopeId, idxN, subst, inferNodeType(ctx, modId, scopeId, aggN, subst));
-                        }
-                        if (slice.equal(nm, "@reinterpret") or slice.equal(nm, "@unbox")) and ca.args.len == 2 {
-                            return sema_types.resolveConcreteType(ctx, modId, scopeId, tree.nodeIds.items[ca.args.start as i64], subst);
-                        }
-                        if slice.equal(nm, "@simdSplat") and ca.args.len == 2 {
-                            return sema_types.resolveConcreteType(ctx, modId, scopeId, tree.nodeIds.items[ca.args.start as i64], subst);
-                        }
-                        if slice.equal(nm, "@simdMask") and ca.args.len == 1 {
-                            if lt := inferNodeType(ctx, modId, scopeId, tree.nodeIds.items[ca.args.start as i64], subst) {
-                                if ctx.irMod.types.kindOf(lt) == .vector {
-                                    return ctx.irMod.types.internInt(ctx.irMod.types.types.items[lt as i64].count as u8, false);
-                                }
-                            }
-                            return null;
-                        }
-                        if slice.equal(nm, "@simdSelect") and ca.args.len == 3 {
-                            return inferNodeType(ctx, modId, scopeId, tree.nodeIds.items[(ca.args.start + 1) as i64], subst);
-                        }
-                        if (slice.equal(nm, "@simdMin") or slice.equal(nm, "@simdMax")) and ca.args.len == 2 {
-                            return inferNodeType(ctx, modId, scopeId, tree.nodeIds.items[ca.args.start as i64], subst);
-                        }
-                        if (slice.equal(nm, "@simdReduceAdd") or slice.equal(nm, "@simdReduceMin") or slice.equal(nm, "@simdReduceMax")) and ca.args.len == 1 {
-                            if vt := inferNodeType(ctx, modId, scopeId, tree.nodeIds.items[ca.args.start as i64], subst) {
-                                if ctx.irMod.types.kindOf(vt) == .vector {
-                                    return ctx.irMod.types.types.items[vt as i64].elemTy;
-                                }
-                            }
-                            return null;
-                        }
-                        if slice.equal(nm, "@bitLeadingZeros") or slice.equal(nm, "@bitTrailingZeros") or slice.equal(nm, "@bitCountOnes") {
-                            return ir_types.TYPE_I64;
-                        }
-                        if (slice.equal(nm, "@bitByteSwap") or slice.equal(nm, "@bitReverse") or slice.equal(nm, "@bitRotateLeft") or slice.equal(nm, "@bitRotateRight")) and ca.args.len >= 1 {
-                            return inferNodeType(ctx, modId, scopeId, tree.nodeIds.items[ca.args.start as i64], subst);
-                        }
-                        if (slice.equal(nm, "@mathSaturatingAdd") or slice.equal(nm, "@mathSaturatingSub") or
-                            slice.equal(nm, "@mathSqrt") or slice.equal(nm, "@mathAbs") or
-                            slice.equal(nm, "@mathFloor") or slice.equal(nm, "@mathCeil") or
-                            slice.equal(nm, "@mathTrunc") or slice.equal(nm, "@mathRound") or
-                            slice.equal(nm, "@mathCopySign") or slice.equal(nm, "@mathFma") or
-                            slice.equal(nm, "@mathSin") or slice.equal(nm, "@mathCos") or
-                            slice.equal(nm, "@mathTan") or slice.equal(nm, "@mathAsin") or
-                            slice.equal(nm, "@mathAcos") or slice.equal(nm, "@mathAtan") or
-                            slice.equal(nm, "@mathAtan2") or slice.equal(nm, "@mathExp") or
-                            slice.equal(nm, "@mathExp2") or slice.equal(nm, "@mathLog") or
-                            slice.equal(nm, "@mathLog2") or slice.equal(nm, "@mathLog10") or
-                            slice.equal(nm, "@mathPow")) and ca.args.len >= 1
-                        {
-                            return inferNodeType(ctx, modId, scopeId, tree.nodeIds.items[ca.args.start as i64], subst);
-                        }
-                        if slice.equal(nm, "@tag") and ca.args.len == 1 {
-                            if et := inferNodeType(ctx, modId, scopeId, tree.nodeIds.items[ca.args.start as i64], subst) {
-                                if ctx.irMod.types.kindOf(et) == .enum_ty {
-                                    return ctx.irMod.types.types.items[et as i64].elemTy;
-                                }
-                            }
-                            return null;
-                        }
-                        if slice.equal(nm, "print") { return ir_types.TYPE_VOID; }
-                        if slice.equal(nm, "format") { return ir_types.TYPE_STRING; }
-                        if slice.equal(nm, "__interp_print_frames") { return ir_types.TYPE_VOID; }
-                        if d := sema_types.resolveDeclName(ctx, scopeId, nm, true) {
-                            if fd := sema_types.followDeclAlias(ctx, d) {
-                                if fd.kind == .fn_d {
-                                    ftree := ctx.treeOf(fd.modId);
-                                    match ftree.nodes.items[fd.nodeId as i64].data {
-                                        case .fn_decl: |fIdx| {
-                                            fdecl := ftree.fnDecls.items[fIdx as i64];
-                                            fnSub := sema_ctx.TypeSubst{};
-                                            defer fnSub.items.deinit();
-                                            bindExplicitTypeArgsForInfer(ctx, fd.modId, fd.scopeId, fdecl, modId, scopeId, ca.args, subst, *fnSub);
-                                            if rt := fdecl.return_type {
-                                                if r := sema_types.resolveReturnConcreteType(ctx, fd.modId, fd.scopeId, rt, *fnSub) {
-                                                    return r;
-                                                }
-                                            }
-                                            visited := List(string).withCapacity(8);
-                                            defer visited.deinit();
-                                            return inferFnReturnType(ctx, fd.modId, fd.scopeId, fd.nodeId, *fnSub, *visited);
-                                        }
-                                        else: {}
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    case .field_access: |faIdx| {
-                        fa := tree.fieldAccesses.items[faIdx as i64];
-                        if objPath := sema_types.extractDotPath(tree, fa.object) {
-                            fullPath := concat(objPath, concat(".", fa.field));
-                            if d := sema_types.resolveDeclName(ctx, scopeId, fullPath, false) {
-                                if fd := sema_types.followDeclAlias(ctx, d) {
-                                    if fd.kind == .fn_d {
-                                        ftree := ctx.treeOf(fd.modId);
-                                        match ftree.nodes.items[fd.nodeId as i64].data {
-                                            case .fn_decl: |fIdx| {
-                                                fdecl := ftree.fnDecls.items[fIdx as i64];
-                                                fnSub := sema_ctx.TypeSubst{};
-                                                defer fnSub.items.deinit();
-                                                bindExplicitTypeArgsForInfer(ctx, fd.modId, fd.scopeId, fdecl, modId, scopeId, ca.args, subst, *fnSub);
-                                                if rt := fdecl.return_type {
-                                                    if r := sema_types.resolveReturnConcreteType(ctx, fd.modId, fd.scopeId, rt, *fnSub) {
-                                                        return r;
-                                                    }
-                                                }
-                                                visited := List(string).withCapacity(8);
-                                                defer visited.deinit();
-                                                return inferFnReturnType(ctx, fd.modId, fd.scopeId, fd.nodeId, *fnSub, *visited);
-                                            }
-                                            else: {}
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if asTy := sema_types.resolveConcreteType(ctx, modId, scopeId, fa.object, subst) {
-                            if clsIdx := sema_ffi.runtimeClassOfType(ctx, asTy) {
-                                if r := sema_ffi.inferRuntimeMethodReturnType(ctx, clsIdx, fa.field, true) { return r; }
-                            }
-                            if ctx.irMod.types.kindOf(asTy) == .struct_ty {
-                                if mNode := sema_iface.findStructMethod(ctx, asTy, fa.field, false, false) {
-                                    if si := ctx.structInfoFor(asTy) {
-                                        stree := ctx.treeOf(si.modId);
-                                        match stree.nodes.items[mNode as i64].data {
-                                            case .fn_decl: |fIdx| {
-                                                fdecl := stree.fnDecls.items[fIdx as i64];
-                                                fnSub := si.subst.clone();
-                                                defer fnSub.items.deinit();
-                                                bindExplicitTypeArgsForInfer(ctx, si.modId, si.scopeId, fdecl, modId, scopeId, ca.args, subst, *fnSub);
-                                                if rt := fdecl.return_type {
-                                                    if r := sema_types.resolveReturnConcreteType(ctx, si.modId, si.scopeId, rt, *fnSub) {
-                                                        return r;
-                                                    }
-                                                }
-                                            }
-                                            else: {}
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if ot := inferNodeType(ctx, modId, scopeId, fa.object, subst) {
-                            if ctx.irMod.types.initTargetOf(ot) != null {
-                                if slice.equal(fa.field, "site") {
-                                    if st := sema_types.ensureSourceSiteType(ctx) {
-                                        return ctx.irMod.types.optionalOf(st);
-                                    }
-                                }
-                                if slice.equal(fa.field, "write") {
-                                    return ir_types.TYPE_VOID;
-                                }
-                            }
-                            if ctx.irMod.types.buildSiteOf(ot) != null {
-                                if slice.equal(fa.field, sema_build_block.SITE_METHOD) {
-                                    if st := sema_types.ensureSourceSiteType(ctx) {
-                                        return ctx.irMod.types.optionalOf(st);
-                                    }
-                                }
-                                if slice.equal(fa.field, sema_build_block.SHAPE_METHOD) {
-                                    return sema_build_block.ensureBuildShapeType(ctx, scopeId, null);
-                                }
-                                if slice.equal(fa.field, sema_build_block.RUN_METHOD) {
-                                    return ir_types.TYPE_VOID;
-                                }
-                            }
-                            if clsIdx := sema_ffi.receiverRuntimeClass(ctx, ot) {
-                                if r := sema_ffi.inferRuntimeMethodReturnType(ctx, clsIdx, fa.field, false) { return r; }
-                            }
-                            baseTy := if ctx.irMod.types.kindOf(ot) == .pointer then ctx.irMod.types.types.items[ot as i64].elemTy else ot;
-                            if ctx.irMod.types.kindOf(baseTy) == .struct_ty {
-                                if mNode := sema_iface.findStructMethod(ctx, baseTy, fa.field, false, false) {
-                                    if si := ctx.structInfoFor(baseTy) {
-                                        stree := ctx.treeOf(si.modId);
-                                        match stree.nodes.items[mNode as i64].data {
-                                            case .fn_decl: |fIdx| {
-                                                fdecl := stree.fnDecls.items[fIdx as i64];
-                                                if rt := fdecl.return_type {
-                                                    if r := sema_types.resolveReturnConcreteType(ctx, si.modId, si.scopeId, rt, *si.subst) {
-                                                        return r;
-                                                    }
-                                                }
-                                            }
-                                            else: {}
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    else: {}
-                }
-                return null;
+                return sema_call.inferCallReturnType(ctx, modId, scopeId, idx, subst, nid);
             }
             case .ffi_intrinsic_call: |idx| {
                 return sema_ffi.inferFfiCallType(ctx, modId, scopeId, idx, subst);
@@ -3226,6 +3131,10 @@ sema_decl :: scope {
                         ir_types.appendStr(*buf, "fv");
                         ir_types.appendU32(*buf, ftid);
                     }
+                    case .fn_ref_v: |fidx| {
+                        ir_types.appendStr(*buf, "fr");
+                        ir_types.appendU32(*buf, fidx);
+                    }
                     case .agg_v: |aidx| {
                         ir_types.appendStr(*buf, "av");
                         ir_types.appendU32(*buf, aidx);
@@ -3522,7 +3431,9 @@ sema_decl :: scope {
             if ctx.hasErr() { return null; }
         }
         tree := ctx.treeOf(modId);
-        isMain := slice.equal(fd.name, "main") and modId == 0 and overrideName == null;
+        isMain := slice.equal(fd.name, "main") and overrideName == null and (
+            if ctx.graph.target.isTest then ctx.isStdModulePath(modId, "modules/test_runner.sx") else modId == 0
+        );
         isJniEntry := (slice.equal(fd.name, "JNI_OnLoad") or slice.startsWith(fd.name, "Java_")) and overrideName == null;
         isNaked := fd.abi == .naked_abi;
         isCAbi := fd.abi == .c_abi or fd.abi == .win64_abi or isNaked or fd.linkage == .export_link;
@@ -3933,28 +3844,40 @@ sema_decl :: scope {
 
     initDefaultContextInMain :: (ctx: *sema_ctx.SemaCtx) -> ?u32 {
         ctxTy := sema_types.ensureContextType(ctx) ?? return null;
+        order := sema_ct.computeContextInitOrder(ctx) ?? return null;
+        defer order.deinit();
+
         ctxSlot := ctx.builder.alloca(ctxTy);
         z := ctx.builder.constNull(ctxTy);
         ctx.builder.store(ctxSlot, z, ctxTy);
         ctx.fnState.ctxPtrRef = ctxSlot;
 
-        ctxTr := ctx.irMod.types.types.items[ctxTy as i64];
-        ci : i64 = 0;
-        while ci < ctx.syms.contextExtends.len and ci < ctxTr.fields.len {
+        savedStaticFold := ctx.inStaticContextFold;
+        ctx.inStaticContextFold = true;
+        defer { ctx.inStaticContextFold = savedStaticFold; }
+
+        ctxTr := ctx.irMod.types.types.items[ctxTy];
+        oi : i64 = 0;
+        while oi < order.len {
+            ci := order.items[oi];
+            if ci >= ctxTr.fields.len {
+                oi += 1;
+                continue;
+            }
             ce := ctx.syms.contextExtends.items[ci];
             fty := ctxTr.fields.items[ci].ty;
             tree := ctx.treeOf(ce.modId);
-            match tree.nodes.items[ce.nodeId as i64].data {
+            match tree.nodes.items[ce.nodeId].data {
                 case .context_extend_decl: |ceIdx| {
-                    decl := tree.contextExtends.items[ceIdx as i64];
+                    decl := tree.contextExtends.items[ceIdx];
                     if defNode := decl.default_expr {
                         if !ctx.graph.isStdlibModule(ce.modId) {
-                            if ctx.irMod.types.kindOf(fty) == .struct_ty and ctx.irMod.types.types.items[fty as i64].isInterface {
+                            if ctx.irMod.types.kindOf(fty) == .struct_ty and ctx.irMod.types.types.items[fty].isInterface {
                                 innerN := defNode;
-                                match tree.nodes.items[defNode as i64].data {
+                                match tree.nodes.items[defNode].data {
                                     case .unary_op: |uIdx| {
-                                        if tree.unaryOps.items[uIdx as i64].op == .address_of {
-                                            innerN = tree.unaryOps.items[uIdx as i64].operand;
+                                        if tree.unaryOps.items[uIdx].op == .address_of {
+                                            innerN = tree.unaryOps.items[uIdx].operand;
                                         }
                                     }
                                     else: {}
@@ -3968,11 +3891,32 @@ sema_decl :: scope {
                                     }
                                 }
                                 if !validBorrow {
+                                    mark := ctx.constVisiting.len;
+                                    match sema_ct.resolveStaticContextLeaf(ctx, ce.modId, innerN) {
+                                        case .expr: |leaf| {
+                                            leafSub := leaf.subst;
+                                            defer leafSub.items.deinit();
+                                            match tryBuildConstAggregateWithSubst(ctx, leaf.modId, leaf.scopeId, leaf.nid, fty, *leafSub) {
+                                                case .ok: |_| { validBorrow = true; }
+                                                else: {}
+                                            }
+                                        }
+                                        else: {}
+                                    }
+                                    ctx.leaveConstVisiting(mark);
+                                    if ctx.hasErr() { return null; }
+                                }
+                                if !validBorrow {
                                     ctx.setErrAt(ce.modId, defNode, "interface-typed @context.extend default must name a global instance to borrow");
                                     return null;
                                 }
                             } else {
-                                match tryBuildConstAggregate(ctx, ce.modId, ce.scopeId, defNode, fty) {
+                                mark := ctx.constVisiting.len;
+                                ck := sema_ctx.SemaCtx.declKey(ce.modId, ce.nodeId);
+                                ctx.constVisiting.append(ck);
+                                aggRes := tryBuildConstAggregate(ctx, ce.modId, ce.scopeId, defNode, fty);
+                                ctx.leaveConstVisiting(mark);
+                                match aggRes {
                                     case .ok: |_| {}
                                     case .needs_opt_init: {}
                                     case .not_const: {
@@ -4015,7 +3959,7 @@ sema_decl :: scope {
                 }
                 else: {}
             }
-            ci += 1;
+            oi += 1;
         }
         return ctxSlot;
     }
@@ -5309,9 +5253,8 @@ sema_decl :: scope {
             case .ok: |_| {}
             case .needs_opt_init: {}
             case .not_const: {
-                waitHit := ctx.contextWaitHit;
                 ctx.contextWaitHit = savedWait;
-                if canDefer and waitHit and !ctx.hasErr() {
+                if canDefer and !ctx.hasErr() {
                     ctx.deferredConstChecks.append(sema_ctx.DeferredConstCheck{
                         modId = modId,
                         scopeId = scopeId,
@@ -5542,7 +5485,7 @@ sema_decl :: scope {
                         }
                         case .parameterized_type_expr: |ptIdx| {
                             pt := tree.paramTypeExprs.items[ptIdx as i64];
-                            if sema_types.resolveDeclName(ctx, scopeId, pt.name, false) == null and !slice.equal(pt.name, "@int") and !slice.equal(pt.name, "@Slice") and !slice.equal(pt.name, "@pointeeType") and !slice.equal(pt.name, "@Vector") {
+                            if sema_types.resolveDeclName(ctx, scopeId, pt.name, false) == null and !sema_types.isTypeConstructorBuiltin(pt.name) {
                                 if !ctx.hasErr() { ctx.setErrAt(modId, cd.value, concat("unresolved type in alias: ", pt.name)); }
                             }
                         }
