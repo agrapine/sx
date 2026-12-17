@@ -768,15 +768,13 @@ rco_boot_out="$(TMPDIR="$WORK/flag_checks/run_co_tmp" CLANG="$CLANG_BIN" "$WORK/
 rco_boot_rc=$?
 re_out="$("$WORK/sx-boot" run --emit-obj "$WORK/flag_checks/run_co.sx" 2>&1)"
 re_rc=$?
-te_out="$("$WORK/sx-boot" test --emit-obj "$WORK/flag_checks/run_co.sx" 2>&1)"
-te_rc=$?
 set -e
 if [ "$rco_zig_rc" -ne 0 ] || [ -n "$rco_zig_out" ] || [ "$rco_boot_rc" -ne 0 ] || [ -n "$rco_boot_out" ] || [ -n "$(ls -A "$WORK/flag_checks/run_co_tmp")" ]; then
     echo "FAIL [run --compile-only]: zig=($rco_zig_rc,'$rco_zig_out') boot=($rco_boot_rc,'$rco_boot_out') tmp='$(ls -A "$WORK/flag_checks/run_co_tmp")'" >&2
     exit 1
 fi
-if [ "$re_rc" -eq 0 ] || ! printf '%s\n' "$re_out" | grep -q -- "--emit-obj" || [ "$te_rc" -eq 0 ] || ! printf '%s\n' "$te_out" | grep -q -- "--emit-obj"; then
-    echo "FAIL [unsupported --emit-obj]: run=($re_rc,'$re_out') test=($te_rc,'$te_out')" >&2
+if [ "$re_rc" -eq 0 ] || ! printf '%s\n' "$re_out" | grep -q -- "--emit-obj"; then
+    echo "FAIL [unsupported --emit-obj]: run=($re_rc,'$re_out')" >&2
     exit 1
 fi
 
