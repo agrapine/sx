@@ -5521,12 +5521,15 @@ sema_call :: scope {
         return sema_ctx.ExprVal{ ref = resRef, ty = fi.retTy, calleeFid = fid };
     }
 
-    private packArgConformsTo :: (ctx: *sema_ctx.SemaCtx, headDecl: symbols.DeclEntry, wantArgs: []u32, hasExplicitArgs: bool, actualTy: u32) -> bool {
+    private packArgConformsTo :: (ctx: *sema_ctx.SemaCtx, headDecl: symbols.DeclEntry, wantArgs: []sema_ctx.GenericArg, hasExplicitArgs: bool, actualTy: u32) -> bool {
         tt := *ctx.irMod.types;
         if tt.kindOf(actualTy) == .struct_ty and tt.types.items[actualTy as i64].isInterface {
             if pi := ctx.interfaceInfoFor(actualTy) {
-                if pi.modId == headDecl.modId and pi.nodeId == headDecl.nodeId and !hasExplicitArgs {
-                    return true;
+                if pi.modId == headDecl.modId and pi.nodeId == headDecl.nodeId {
+                    if !hasExplicitArgs { return true; }
+                    if sema_types.sameGenericArgs(tt, pi.genericArgs.items, wantArgs) {
+                        return true;
+                    }
                 }
             }
         }
@@ -5541,7 +5544,6 @@ sema_call :: scope {
             return true;
         }
 
-        emptySub := sema_ctx.TypeSubst{};
         i : i64 = 0;
         while i < ctx.syms.impls.len {
             imp := ctx.syms.impls.items[i];
@@ -5563,25 +5565,11 @@ sema_call :: scope {
             }
             if !headOk { i += 1; continue; }
 
-            if hasExplicitArgs {
-                if (ib.head_type_args.len as i64) != wantArgs.len { i += 1; continue; }
-                argsOk := true;
-                ai : u32 = 0;
-                while ai < ib.head_type_args.len {
-                    aN := impTree.nodeIds.items[(ib.head_type_args.start + ai) as i64];
-                    aTy := sema_types.resolveConcreteType(ctx, imp.modId, imp.scopeId, aN, *emptySub) ?? { argsOk = false; break; };
-                    if !sema_types.sameType(tt, aTy, wantArgs[ai as i64]) { argsOk = false; break; }
-                    ai += 1;
-                }
-                if !argsOk { i += 1; continue; }
-            }
-
             targetMatched := false;
             tmpSub := sema_ctx.TypeSubst{};
             if sema_iface.matchImplTargetSubst(ctx, imp, actualTy, *tmpSub) {
                 targetMatched = true;
             }
-            tmpSub.items.deinit();
             if !targetMatched {
                 if tte := ib.target_type_expr {
                     match impTree.nodes.items[tte as i64].data {
@@ -5594,8 +5582,30 @@ sema_call :: scope {
                     }
                 }
             }
-            if targetMatched { return true; }
-            i += 1;
+            if !targetMatched {
+                tmpSub.items.deinit();
+                i += 1;
+                continue;
+            }
+
+            if hasExplicitArgs {
+                if (ib.head_type_args.len as i64) != wantArgs.len {
+                    tmpSub.items.deinit();
+                    i += 1;
+                    continue;
+                }
+                gotArgs := List(sema_ctx.GenericArg).withCapacity(ib.head_type_args.len as i64);
+                savedErr := ctx.errMsg;
+                argsOk := sema_types.collectGenericArgs(ctx, imp.modId, imp.scopeId, ib.head_type_args, *tmpSub, *gotArgs) and sema_types.sameGenericArgs(tt, gotArgs.items, wantArgs);
+                if savedErr == null { ctx.errMsg = null; }
+                gotArgs.deinit();
+                tmpSub.items.deinit();
+                if !argsOk { i += 1; continue; }
+                return true;
+            }
+
+            tmpSub.items.deinit();
+            return true;
         }
         return false;
     }
@@ -5606,48 +5616,28 @@ sema_call :: scope {
         vp := fnTree.params.items[(fd.params.start as i64) + ppi];
         if !vp.is_pack { return true; }
 
-        headNameOpt : ?string = null;
-        wantArgs := List(u32).withCapacity(2);
+        pc := sema_types.resolvePackConstraint(ctx, fnTree, fnScopeId, vp.type_expr) ?? return true;
+        wantArgs := List(sema_ctx.GenericArg).withCapacity(2);
         defer wantArgs.deinit();
         hasExplicitArgs := false;
-
         match fnTree.nodes.items[vp.type_expr as i64].data {
-            case .inferred_type: return true;
-            case .type_expr: |tIdx| {
-                te := fnTree.typeExprs.items[tIdx as i64];
-                if !te.is_generic { headNameOpt = te.name; }
-            }
-            case .identifier: |idIdx| {
-                headNameOpt = fnTree.identifiers.items[idIdx as i64].name;
-            }
-            case .field_access: |_| {
-                headNameOpt = sema_types.extractDotPath(fnTree, vp.type_expr);
-            }
             case .parameterized_type_expr: |ptIdx| {
                 pt := fnTree.paramTypeExprs.items[ptIdx as i64];
-                headNameOpt = pt.name;
                 hasExplicitArgs = true;
-                ai : u32 = 0;
-                while ai < pt.args.len {
-                    aN := fnTree.nodeIds.items[(pt.args.start + ai) as i64];
-                    aTy := sema_types.resolveConcreteType(ctx, fnModId, fnScopeId, aN, *prep.sub) ?? return true;
-                    wantArgs.append(aTy);
-                    ai += 1;
+                if !sema_types.collectGenericArgs(ctx, fnModId, fnScopeId, pt.args, *prep.sub, *wantArgs) {
+                    return true;
                 }
             }
-            else: return true;
+            else: {}
         }
-        headName := headNameOpt ?? return true;
-        bDecl := sema_types.resolveDeclName(ctx, fnScopeId, headName, true) ?? return true;
-        bFd := sema_types.followDeclAlias(ctx, bDecl) ?? return true;
-        if bFd.kind != .interface_d { return true; }
 
+        bFd := symbols.DeclEntry{ kind = .interface_d, name = pc.name, modId = pc.modId, nodeId = pc.nodeId };
         i : i64 = 0;
         while i < prep.packTys.len {
             argTy := prep.packTys.items[i];
             if !packArgConformsTo(ctx, bFd, wantArgs.items, hasExplicitArgs, argTy) {
                 argNode := prep.packArgNodes.items[i];
-                ctx.setErrAt(callModId, argNode, concat("pack argument of type '", concat(ctx.irMod.types.formatTypeName(argTy), concat("' does not conform to '", concat(headName, "'")))));
+                ctx.setErrAt(callModId, argNode, concat("pack argument of type '", concat(ctx.irMod.types.formatTypeName(argTy), concat("' does not conform to '", concat(pc.name, "'")))));
                 return false;
             }
             i += 1;
