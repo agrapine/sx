@@ -2850,6 +2850,39 @@ pub const Lowering = struct {
     /// sentinel (which would `@panic` in `sizeOf` mid-lowering, before the
     /// diagnostic surfaces). The diagnostic — not the returned length — is what
     /// guarantees no garbage ships.
+    pub fn refuseInferredArrayLength(self: *Lowering, span: ast.Span) void {
+        if (self.diagnostics) |d|
+            d.add(.err, "inferred array length '[_]' needs an array literal or an initialized binding", span);
+    }
+
+    pub fn checkTypeNodeNoInferredArray(self: *Lowering, node: *const Node) void {
+        switch (node.data) {
+            .array_type_expr => |at| {
+                if (at.length == null) {
+                    self.refuseInferredArrayLength(node.span);
+                    return;
+                }
+                self.checkTypeNodeNoInferredArray(at.element_type);
+            },
+            .pointer_type_expr => |pt| self.checkTypeNodeNoInferredArray(pt.pointee_type),
+            .optional_type_expr => |ot| self.checkTypeNodeNoInferredArray(ot.inner_type),
+            .many_pointer_type_expr => |mp| self.checkTypeNodeNoInferredArray(mp.element_type),
+            .slice_type_expr => |st| self.checkTypeNodeNoInferredArray(st.element_type),
+            .tuple_type_expr => |tt| for (tt.field_types) |ft| self.checkTypeNodeNoInferredArray(ft),
+            .return_type_expr => |rt| for (rt.field_types) |ft| self.checkTypeNodeNoInferredArray(ft),
+            .function_type_expr => |ft| {
+                for (ft.param_types) |pt| self.checkTypeNodeNoInferredArray(pt);
+                if (ft.return_type) |rt| self.checkTypeNodeNoInferredArray(rt);
+            },
+            .closure_type_expr => |ct| {
+                for (ct.param_types) |pt| self.checkTypeNodeNoInferredArray(pt);
+                if (ct.return_type) |rt| self.checkTypeNodeNoInferredArray(rt);
+            },
+            .parameterized_type_expr => |pt| for (pt.args) |a| self.checkTypeNodeNoInferredArray(a),
+            else => {},
+        }
+    }
+
     pub fn resolveArrayLen(self: *Lowering, len_node: *const Node) ?u32 {
         const result = program_index_mod.foldDimU32(len_node, self, 0);
         if (result == .ok) return result.ok;
@@ -3243,7 +3276,7 @@ pub const Lowering = struct {
     /// integer element's range, or an element type with no numeric values at
     /// all. The type is still interned, so lowering continues and surfaces
     /// further errors.
-    fn checkTerminatorFits(self: *Lowering, node: *const Node, ty: TypeId) void {
+    pub fn checkTerminatorFits(self: *Lowering, node: *const Node, ty: TypeId) void {
         if (ty.isBuiltin()) return;
         const elem: TypeId, const x: i64 = switch (self.module.types.get(ty)) {
             .array => |a| .{ a.element, a.sentinel orelse return },
@@ -6534,6 +6567,10 @@ pub const Lowering = struct {
     pub const arrayLiteralType = lower_expr.arrayLiteralType;
     pub const builtArrayLiteralType = lower_expr.builtArrayLiteralType;
     pub const resolveArrayLiteralType = lower_expr.resolveArrayLiteralType;
+    pub const resolveDeclTypeAnnotation = lower_expr.resolveDeclTypeAnnotation;
+    pub const resolveInferredArrayFromStructLiteral = lower_expr.resolveInferredArrayFromStructLiteral;
+    pub const expandedElementCount = lower_expr.expandedElementCount;
+    pub const expandedFieldInitCount = lower_expr.expandedFieldInitCount;
     pub const lowerIndexExpr = lower_expr.lowerIndexExpr;
     pub const lowerIndexOperand = lower_expr.lowerIndexOperand;
     pub const indexLoweredValue = lower_expr.indexLoweredValue;

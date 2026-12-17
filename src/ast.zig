@@ -921,7 +921,7 @@ pub const ImportDecl = struct {
 };
 
 pub const ArrayTypeExpr = struct {
-    length: *Node, // int_literal for the size
+    length: ?*Node, // null for inferred-length `[_]T`
     element_type: *Node, // type_expr for the element type
     /// The `:X` terminator of `[N:X]T`. Storage is `length + 1` elements, the
     /// last holding `X`; `length` stays the written N.

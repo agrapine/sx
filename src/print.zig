@@ -783,7 +783,7 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
         },
         .array_type_expr => |a| {
             try writer.writeByte('[');
-            try emit(a.length, Level.open, writer);
+            if (a.length) |len| try emit(len, Level.open, writer) else try writer.writeByte('_');
             try printSentinel(a.sentinel, writer);
             try writer.writeByte(']');
             try emit(a.element_type, Level.open, writer);

@@ -2196,6 +2196,70 @@ sema_ct :: scope {
             return ctxCell;
         }
 
+        isInferredArrayNode :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
+            match tree.nodes.items[nid].data {
+                case .array_type_expr: |idx| return tree.arrayTypeExprs.items[idx].length == null;
+                else: return false;
+            }
+        }
+
+        resolveInferredArrayFromVal :: (
+            self: *Evaluator,
+            modId: u32,
+            scopeId: u32,
+            ta: ast.NodeId,
+            val: EvalVal,
+            valNodeOpt: ?ast.NodeId,
+        ) -> ?u32 {
+            tree := self.ctx.treeOf(modId);
+            atIdx : u32 = 0;
+            match tree.nodes.items[ta].data {
+                case .array_type_expr: |idx| { atIdx = idx; }
+                else: return null;
+            }
+            at := tree.arrayTypeExprs.items[atIdx];
+            if at.length != null { return null; }
+            el := sema_types.resolveConcreteType(self.ctx, modId, scopeId, at.element_type, *self.currentSubst) ?? {
+                self.errMsg = self.ctx.errMsg ?? "inferred array length '[_]' needs an array literal or an initialized binding";
+                return null;
+            };
+            if !sema_types.validateTerminator(self.ctx, modId, ta, el, at.sentinel) {
+                self.errMsg = self.ctx.errMsg ?? "invalid array sentinel";
+                return null;
+            }
+            if val.kind == .agg_v {
+                if vn := valNodeOpt {
+                    match tree.nodes.items[vn].data {
+                        case .struct_literal: |slIdx| {
+                            if tree.structLiterals.items[slIdx].field_inits.len == 0 {
+                                emptyTy := self.ctx.irMod.types.arrayOf(el, 0, at.sentinel);
+                                self.errMsg = concat("'.{ }' is a struct literal, and '", concat(self.ctx.irMod.types.formatTypeName(emptyTy), "' is not a struct"));
+                                return null;
+                            }
+                        }
+                        else: {}
+                    }
+                }
+                cnt := if val.elems.len > 0 then val.elems.len else val.fields.len;
+                return self.ctx.irMod.types.arrayOf(el, cnt as u32, at.sentinel);
+            }
+            if val.kind == .str_v {
+                if el != ir_types.TYPE_U8 {
+                    self.errMsg = "cannot infer array length for '[_]' from a string when the element type is not 'u8'";
+                    return null;
+                }
+                if sent := at.sentinel {
+                    if sent != 0 {
+                        self.errMsg = "cannot infer array length for '[_]' from a string with a non-zero sentinel";
+                        return null;
+                    }
+                }
+                return self.ctx.irMod.types.arrayOf(ir_types.TYPE_U8, val.strVal.len as u32, at.sentinel);
+            }
+            self.errMsg = "cannot infer array length for '[_]' from this initializer";
+            return null;
+        }
+
         ensureGlobalCell :: (self: *Evaluator, fd: symbols.DeclEntry, initIfNeeded: bool) -> ?i64 {
             k := sema_ctx.SemaCtx.declKey(fd.modId, fd.nodeId);
             if existing := self.globalCells.get(k) {
@@ -2207,8 +2271,13 @@ sema_ct :: scope {
                     vd := ftree.varDecls.items[vdIdx as i64];
                     emptySub := sema_ctx.TypeSubst{};
                     annTyOpt : ?u32 = null;
+                    inferredArrAnn := false;
                     if ta := vd.type_annotation {
-                        annTyOpt = sema_types.resolveConcreteType(self.ctx, fd.modId, fd.scopeId, ta, *emptySub);
+                        if Evaluator.isInferredArrayNode(ftree, ta) {
+                            inferredArrAnn = true;
+                        } else {
+                            annTyOpt = sema_types.resolveConcreteType(self.ctx, fd.modId, fd.scopeId, ta, *emptySub);
+                        }
                     }
                     placeholder := if dt := annTyOpt { self.makeZeroValForType(dt) } else { EvalVal{ kind = .int_v, intVal = 0 } };
                     cid := self.allocCell(placeholder);
@@ -2246,7 +2315,13 @@ sema_ct :: scope {
                                 self.currentSubst = savedSub;
                                 if vr.flow == .normal {
                                     v := self.cloneVal(vr.val);
-                                    if dt := annTyOpt {
+                                    if inferredArrAnn {
+                                        if ta := vd.type_annotation {
+                                            if dt := self.resolveInferredArrayFromVal(fd.modId, fd.scopeId, ta, v, vd.value) {
+                                                v = self.evalCoerceVal(v, dt);
+                                            }
+                                        }
+                                    } else if dt := annTyOpt {
                                         v = self.evalCoerceVal(v, dt);
                                     }
                                     self.cells.items[cid] = v;
@@ -2307,6 +2382,12 @@ sema_ct :: scope {
                             self.ctx.leaveConstVisiting(mark);
                             if r.flow != .normal { return r; }
                             if ta := cd.type_annotation {
+                                if Evaluator.isInferredArrayNode(ftree, ta) {
+                                    if dt := self.resolveInferredArrayFromVal(fd.modId, fd.scopeId, ta, r.val, cd.value) {
+                                        return EvalResult{ val = self.evalCoerceVal(r.val, dt) };
+                                    }
+                                    return EvalResult{ flow = .failed };
+                                }
                                 emptySub := sema_ctx.TypeSubst{};
                                 if dt := sema_types.resolveConcreteType(self.ctx, fd.modId, fd.scopeId, ta, *emptySub) {
                                     return EvalResult{ val = self.evalCoerceVal(r.val, dt) };
@@ -7453,6 +7534,7 @@ sema_ct :: scope {
                                     case .const_decl: |ci| {
                                         cd := ftree.constDecls.items[ci as i64];
                                         if ta := cd.type_annotation {
+                                            if Evaluator.isInferredArrayNode(ftree, ta) { return null; }
                                             emptySub := sema_ctx.TypeSubst{};
                                             savedErr := self.ctx.errMsg;
                                             t := sema_types.resolveConcreteType(self.ctx, fd.modId, fd.scopeId, ta, *emptySub);
@@ -8428,8 +8510,13 @@ sema_ct :: scope {
                         }
                     }
                     annTyOpt : ?u32 = null;
+                    inferredArrTa : ?ast.NodeId = null;
                     if ta := vd.type_annotation {
-                        annTyOpt = sema_types.resolveConcreteType(self.ctx, modId, scopeId, ta, *self.currentSubst);
+                        if Evaluator.isInferredArrayNode(tree, ta) {
+                            inferredArrTa = ta;
+                        } else {
+                            annTyOpt = sema_types.resolveConcreteType(self.ctx, modId, scopeId, ta, *self.currentSubst);
+                        }
                     }
                     hasInit := false;
                     isDefault := false;
@@ -8476,7 +8563,18 @@ sema_ct :: scope {
                             hasInit = true;
                         }
                     }
-                    if dt := annTyOpt {
+                    if ta := inferredArrTa {
+                        if !hasInit {
+                            self.errMsg = "inferred array length '[_]' needs an array literal or an initialized binding";
+                            return EvalResult{ flow = .failed };
+                        }
+                        if isDefault {
+                            self.errMsg = "cannot infer array length for '[_]' from this initializer";
+                            return EvalResult{ flow = .failed };
+                        }
+                        dt := self.resolveInferredArrayFromVal(modId, scopeId, ta, v, vd.value) ?? return EvalResult{ flow = .failed };
+                        v = self.evalCoerceVal(v, dt);
+                    } else if dt := annTyOpt {
                         if !hasInit or isDefault {
                             v = self.makeZeroValForType(dt);
                         } else {
@@ -8495,7 +8593,10 @@ sema_ct :: scope {
                     if r.flow != .normal { return r; }
                     v := self.cloneVal(r.val);
                     if ta := cd.type_annotation {
-                        if dt := sema_types.resolveConcreteType(self.ctx, modId, scopeId, ta, *self.currentSubst) {
+                        if Evaluator.isInferredArrayNode(tree, ta) {
+                            dt := self.resolveInferredArrayFromVal(modId, scopeId, ta, v, cd.value) ?? return EvalResult{ flow = .failed };
+                            v = self.evalCoerceVal(v, dt);
+                        } else if dt := sema_types.resolveConcreteType(self.ctx, modId, scopeId, ta, *self.currentSubst) {
                             v = self.evalCoerceVal(v, dt);
                         }
                     } else if isComptimeExprNode(tree, cd.value) and rejectUntypedEnumLitVal(self.ctx, v) {
@@ -9459,8 +9560,12 @@ sema_ct :: scope {
                         else: {}
                     }
 
-                    targetTyOpt := self.resolveTypeArg(modId, scopeId, jux.expr, env);
-                    if targetTyOpt == null {
+                    inferredArrHead := Evaluator.isInferredArrayNode(tree, jux.expr);
+                    targetTyOpt : ?u32 = null;
+                    if !inferredArrHead {
+                        targetTyOpt = self.resolveTypeArg(modId, scopeId, jux.expr, env);
+                    }
+                    if targetTyOpt == null and !inferredArrHead {
                         match tree.nodes.items[jux.expr as i64].data {
                             case .identifier: |idIdx| {
                                 nm := tree.identifiers.items[idIdx as i64].name;
@@ -9498,12 +9603,23 @@ sema_ct :: scope {
                                         sr := self.evalNode(modId, scopeId, spInner, env);
                                         if sr.flow != .normal { return sr; }
                                         if sr.val.kind == .agg_v {
-                                            fi : i64 = 0;
-                                            while fi < sr.val.fields.len {
-                                                sfs := sr.val.fields.items[fi];
-                                                raw.fields.append(FieldSlot{ name = sfs.name, cellId = self.allocCell(self.cloneVal(self.cells.items[sfs.cellId])) });
-                                                fi += 1;
+                                            if sr.val.elems.len > 0 {
+                                                ei2 : i64 = 0;
+                                                while ei2 < sr.val.elems.len {
+                                                    raw.fields.append(FieldSlot{ name = null, cellId = self.allocCell(self.cloneVal(self.cells.items[sr.val.elems.items[ei2]])) });
+                                                    ei2 += 1;
+                                                }
+                                            } else {
+                                                fi : i64 = 0;
+                                                while fi < sr.val.fields.len {
+                                                    sfs := sr.val.fields.items[fi];
+                                                    raw.fields.append(FieldSlot{ name = sfs.name, cellId = self.allocCell(self.cloneVal(self.cells.items[sfs.cellId])) });
+                                                    fi += 1;
+                                                }
                                             }
+                                        } else {
+                                            self.errMsg = "literal spread requires a pack, struct or fixed-length array value";
+                                            return EvalResult{ flow = .failed };
                                         }
                                     }
                                     else: {
@@ -9516,6 +9632,14 @@ sema_ct :: scope {
                             }
                         }
                         else: {}
+                    }
+                    if inferredArrHead {
+                        if raw.fields.len == 0 {
+                            self.errMsg = "'.{ }' is a struct literal, not an array";
+                            return EvalResult{ flow = .failed };
+                        }
+                        dt := self.resolveInferredArrayFromVal(modId, scopeId, jux.expr, raw, null) ?? return EvalResult{ flow = .failed };
+                        return EvalResult{ val = self.evalCoerceVal(raw, dt) };
                     }
                     if dt := targetTyOpt {
                         return EvalResult{ val = self.evalCoerceVal(raw, dt) };
@@ -9562,12 +9686,46 @@ sema_ct :: scope {
                     ei : u32 = 0;
                     while ei < al.elements.len {
                         en := tree.nodeIds.items[(al.elements.start + ei) as i64];
+                        isSp := false;
+                        spInner : ast.NodeId = 0;
+                        match tree.nodes.items[en].data {
+                            case .spread_expr: |inner| { isSp = true; spInner = inner; }
+                            else: {}
+                        }
+                        if isSp {
+                            sr := self.evalNode(modId, scopeId, spInner, env);
+                            if sr.flow != .normal { return sr; }
+                            if sr.val.kind == .agg_v {
+                                if sr.val.elems.len > 0 {
+                                    si2 : i64 = 0;
+                                    while si2 < sr.val.elems.len {
+                                        out.elems.append(self.allocCell(self.cloneVal(self.cells.items[sr.val.elems.items[si2]])));
+                                        si2 += 1;
+                                    }
+                                } else {
+                                    fi2 : i64 = 0;
+                                    while fi2 < sr.val.fields.len {
+                                        out.elems.append(self.allocCell(self.cloneVal(self.cells.items[sr.val.fields.items[fi2].cellId])));
+                                        fi2 += 1;
+                                    }
+                                }
+                            } else {
+                                self.errMsg = "literal spread requires a pack, struct or fixed-length array value";
+                                return EvalResult{ flow = .failed };
+                            }
+                            ei += 1;
+                            continue;
+                        }
                         vr := self.evalNode(modId, scopeId, en, env);
                         if vr.flow != .normal { return vr; }
                         out.elems.append(self.allocCell(self.cloneVal(vr.val)));
                         ei += 1;
                     }
                     if te := al.type_expr {
+                        if Evaluator.isInferredArrayNode(tree, te) {
+                            dt := self.resolveInferredArrayFromVal(modId, scopeId, te, out, null) ?? return EvalResult{ flow = .failed };
+                            return EvalResult{ val = self.evalCoerceVal(out, dt) };
+                        }
                         if dt := self.resolveTypeArg(modId, scopeId, te, env) {
                             return EvalResult{ val = self.evalCoerceVal(out, dt) };
                         }
@@ -10534,7 +10692,9 @@ sema_ct :: scope {
                 }
                 annTy : ?u32 = null;
                 if ta := cd.type_annotation {
-                    annTy = sema_types.resolveConcreteType(ctx, fd.modId, fd.scopeId, ta, *emptySub);
+                    if !Evaluator.isInferredArrayNode(ftree, ta) {
+                        annTy = sema_types.resolveConcreteType(ctx, fd.modId, fd.scopeId, ta, *emptySub);
+                    }
                 }
                 ctx.fnState.active = savedActive;
                 out = cv;

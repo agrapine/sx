@@ -2169,8 +2169,9 @@ fn callAliasTypeArgReady(
         .slice_type_expr => |s| return callAliasTypeArgReady(self, s.element_type, source, type_params),
         .optional_type_expr => |o| return callAliasTypeArgReady(self, o.inner_type, source, type_params),
         .array_type_expr => |a| {
-            const len_ready = exprUsesTemplateParam(a.length, type_params) or
-                program_index_mod.foldDimU32(a.length, self, 0) == .ok;
+            const len_node = a.length orelse return false;
+            const len_ready = exprUsesTemplateParam(len_node, type_params) or
+                program_index_mod.foldDimU32(len_node, self, 0) == .ok;
             return len_ready and callAliasTypeArgReady(self, a.element_type, source, type_params);
         },
         .tuple_type_expr => |tt| {
@@ -2886,7 +2887,7 @@ pub fn registerTypedModuleConst(self: *Lowering, cd: *const ast.ConstDecl) void 
         .call => if (Lowering.layoutQuery(cd.value) == null) return,
         else => return,
     }
-    const ty = self.resolveType(ta);
+    const ty = self.resolveDeclTypeAnnotation(ta, cd.value);
     // An unresolvable annotation is already diagnosed by the type resolver;
     // don't pile a bogus type-mismatch on top, and don't leave the pass-0
     // placeholder behind as a usable const.
@@ -3182,7 +3183,7 @@ fn registerConstScalarGlobal(self: *Lowering, cd: *const ast.ConstDecl) void {
 /// `selectGlobalAuthor` (the per-source partition is written here).
 pub fn registerConstArrayGlobal(self: *Lowering, cd: *const ast.ConstDecl) void {
     const al = &cd.value.data.array_literal;
-    const arr_ty = if (cd.type_annotation) |ta| self.resolveType(ta) else self.builtArrayLiteralType(al, cd.value.span) orelse return;
+    const arr_ty = if (cd.type_annotation) |ta| self.resolveDeclTypeAnnotation(ta, cd.value) else self.builtArrayLiteralType(al, cd.value.span) orelse return;
     if (arr_ty == .unresolved) return; // annotation already diagnosed
     if (arr_ty.isBuiltin() or self.module.types.get(arr_ty) != .array) {
         if (self.diagnostics) |d|
@@ -3190,9 +3191,10 @@ pub fn registerConstArrayGlobal(self: *Lowering, cd: *const ast.ConstDecl) void 
         return;
     }
     const dim = self.module.types.get(arr_ty).array.length;
-    if (dim != al.elements.len) {
+    const expanded_len = self.expandedElementCount(al.elements, true) orelse return;
+    if (dim != expanded_len) {
         if (self.diagnostics) |d|
-            d.addFmt(.err, cd.value.span, "constant '{s}' declares [{d}] elements but its initializer has {d}", .{ cd.name, dim, al.elements.len });
+            d.addFmt(.err, cd.value.span, "constant '{s}' declares [{d}] elements but its initializer has {d}", .{ cd.name, dim, expanded_len });
         return;
     }
     const errors_before = errorCount(self);
@@ -3269,7 +3271,7 @@ pub fn maybeRegisterConstStructGlobal(self: *Lowering, cd: *const ast.ConstDecl)
     if (cd.value.data != .struct_literal) return;
     const src = self.current_source_file orelse self.main_file orelse return;
     const ci = self.sourceModuleConst(src, cd.name) orelse return;
-    if (ci.ty.isBuiltin() or self.module.types.get(ci.ty) != .@"struct") {
+    if (ci.ty.isBuiltin() or (self.module.types.get(ci.ty) != .@"struct" and self.module.types.get(ci.ty) != .array)) {
         if (constHasStorage(cd)) refuseStorageValue(self, cd);
         return;
     }
@@ -3305,7 +3307,7 @@ pub fn registerTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
     // expression; extern globals with no annotation are diagnosed
     // because their type can't be inferred without an initializer.
     const var_ty: TypeId = if (vd.type_annotation) |ta|
-        self.resolveType(ta)
+        self.resolveDeclTypeAnnotation(ta, vd.value)
     else if (vd.value) |val| switch (val.data) {
         .comptime_expr => |ce| self.runGlobalType(self.inferExprType(ce.expr)),
         else => self.inferExprType(val),
@@ -4174,6 +4176,7 @@ fn reportCompositeAliasElement(self: *Lowering, cd: *const ast.ConstDecl, node: 
             d.addFmt(.err, node.span, "type alias '{s}' could not be resolved: a tuple element is not a resolvable type", .{cd.name});
         },
         .array_type_expr => |at| {
+            const len_node = at.length orelse return;
             // Precise dimension message where the fold pins it down: an
             // oversized / negative / non-integral constant gets the same
             // located `reportDimError` the direct form (`a : [N]T`) does
@@ -4184,9 +4187,9 @@ fn reportCompositeAliasElement(self: *Lowering, cd: *const ast.ConstDecl, node: 
             // time integer constant", matching the direct form) — so recurse
             // only into the ELEMENT here, never re-emitting a dim message,
             // which would duplicate the resolver's.
-            const dim = type_bridge.foldArrayDim(at.length, &self.module.types, &self.program_index);
+            const dim = type_bridge.foldArrayDim(len_node, &self.module.types, &self.program_index);
             switch (dim) {
-                .too_large, .below_min, .non_integral_float => return program_index_mod.reportDimError(d, at.length.span, dim),
+                .too_large, .below_min, .non_integral_float => return program_index_mod.reportDimError(d, len_node.span, dim),
                 else => {},
             }
             if (typeCarriesUnresolved(&self.module.types, self.resolveTypeWithBindings(at.element_type)))
@@ -5477,6 +5480,8 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, written_name: []c
     // uninstantiated template would otherwise never meet the boundary rules.
     if (fd.type_params.len > 0) {
         self.cursorTemplatePreflight(fd);
+        for (fd.params) |p| self.checkTypeNodeNoInferredArray(p.type_expr);
+        if (fd.return_type) |rt| self.checkTypeNodeNoInferredArray(rt);
         return;
     }
 
@@ -6382,8 +6387,15 @@ pub fn emitModuleConst(self: *Lowering, name: []const u8, ci: ModuleConstInfo, e
         .string_literal => |lit| {
             const saved_target = self.target_type;
             defer self.target_type = saved_target;
-            self.target_type = self.target_type orelse ci.ty;
-            return self.lowerStringLiteral(lit);
+            self.target_type = if (ci.declared_type) |dt| dt else self.target_type orelse ci.ty;
+            const ref = self.lowerStringLiteral(lit);
+            if (ci.declared_type) |dt| {
+                const ref_ty = self.builder.getRefType(ref);
+                if (ref_ty != dt and ref_ty != .void and dt != .unresolved) {
+                    return self.coerceToType(ref, ref_ty, dt);
+                }
+            }
+            return ref;
         },
         .undef_literal => return self.builder.constUndef(ci.ty),
         .null_literal => {
@@ -6399,8 +6411,14 @@ pub fn emitModuleConst(self: *Lowering, name: []const u8, ci: ModuleConstInfo, e
             self.static_literal = true;
             defer self.static_literal = saved_static;
             const ref = self.lowerExpr(ci.value);
-            if (ci.declared_type != null and self.module.types.get(ci.ty) == .optional)
-                return self.coerceToType(ref, self.builder.getRefType(ref), ci.ty);
+            if (ci.declared_type != null) {
+                const ref_ty = self.builder.getRefType(ref);
+                if (ref_ty != ci.ty and ref_ty != .void and ci.ty != .unresolved and
+                    (self.module.types.get(ci.ty) == .optional or self.module.types.get(ci.ty) == .array))
+                {
+                    return self.coerceToType(ref, ref_ty, ci.ty);
+                }
+            }
             if (ci.value.data != .call or self.fieldCall(ci.value) != null or self.builder.getRefType(ref) != .void or errorCount(self) != errors_before) return ref;
             if (self.diagnostics) |d|
                 d.addFmt(.err, ci.value.span, "'{s}' cannot bind 'void' — this expression produces no value", .{name});

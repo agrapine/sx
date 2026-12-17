@@ -589,7 +589,7 @@ pub const Analyzer = struct {
             // Array type: [N]T
             if (tn.data == .array_type_expr) {
                 const ate = tn.data.array_type_expr;
-                const length = self.arrayDimLength(ate.length);
+                const length = if (ate.length) |len| self.arrayDimLength(len) else 0;
                 const elem_type = self.resolveTypeNode(ate.element_type);
                 const elem_name = elem_type.displayName(self.allocator) catch return .void_type;
                 return .{ .array_type = .{ .element_name = elem_name, .length = length, .is_raw = typeExprIsRaw(ate.element_type), .sentinel = ate.sentinel } };

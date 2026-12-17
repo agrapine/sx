@@ -4661,3 +4661,68 @@ test "deferred site index materializes on prefixFor and count" {
     defer by_count.deinit();
     try std.testing.expect(by_count.count() > 0);
 }
+
+test "inferred array length lowers to concrete fixed arrays and rejects invalid positions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    {
+        const src =
+            \\BYTES : [_]u8 : "abc";
+            \\ZBYTES : [_:0]u8 : "hi";
+            \\BASE : [_]i32 : .[1, 2];
+            \\EXT : [_]i32 : .[ ..BASE, 3, 4 ];
+            \\main :: () -> i64 {
+            \\    a := [_]u8.[1, 2, 3];
+            \\    b : [_]u8 = a;
+            \\    BYTES.len + ZBYTES.len + EXT.len + b.len
+            \\}
+        ;
+        var p = try parser.Parser.init(alloc, src);
+        const root = try p.parse();
+        var module = ir_mod.Module.init(alloc);
+        defer module.deinit();
+        var diagnostics = errors.DiagnosticList.init(alloc, src, "test.sx");
+        var lowering = Lowering.init(&module);
+        lowering.diagnostics = &diagnostics;
+        lowering.lowerRoot(root);
+        try std.testing.expect(!diagnostics.hasErrors());
+
+        const bytes_info = module.types.get(lowering.program_index.lookup(.module_const, "BYTES").?.ty);
+        try std.testing.expect(bytes_info == .array);
+        try std.testing.expectEqual(@as(u32, 3), bytes_info.array.length);
+        try std.testing.expectEqual(TypeId.u8, bytes_info.array.element);
+        try std.testing.expectEqual(@as(?i64, null), bytes_info.array.sentinel);
+
+        const zbytes_info = module.types.get(lowering.program_index.lookup(.module_const, "ZBYTES").?.ty);
+        try std.testing.expect(zbytes_info == .array);
+        try std.testing.expectEqual(@as(u32, 2), zbytes_info.array.length);
+        try std.testing.expectEqual(TypeId.u8, zbytes_info.array.element);
+        try std.testing.expectEqual(@as(?i64, 0), zbytes_info.array.sentinel);
+
+        const ext_info = module.types.get(lowering.program_index.lookup(.module_const, "EXT").?.ty);
+        try std.testing.expect(ext_info == .array);
+        try std.testing.expectEqual(@as(u32, 4), ext_info.array.length);
+        try std.testing.expectEqual(TypeId.i32, ext_info.array.element);
+    }
+
+    const bad_sources = [_][:0]const u8{
+        "Box :: struct ($T: Type) { a: [_]T; }\nmain :: () {}",
+        "f :: (a: [_]$T) {}\nmain :: () {}",
+        "A :: [_]i32;\nmain :: () {}",
+        "main :: () { x : [_]i32; _ = x; }",
+        "main :: () { x : [_][_]i32 = .[ .[1], .[2] ]; _ = x; }",
+    };
+    for (bad_sources) |src| {
+        var p = try parser.Parser.init(alloc, src);
+        const root = try p.parse();
+        var module = ir_mod.Module.init(alloc);
+        defer module.deinit();
+        var diagnostics = errors.DiagnosticList.init(alloc, src, "bad.sx");
+        var lowering = Lowering.init(&module);
+        lowering.diagnostics = &diagnostics;
+        lowering.lowerRoot(root);
+        try std.testing.expect(diagnostics.hasErrors());
+    }
+}

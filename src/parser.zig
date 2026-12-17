@@ -873,7 +873,7 @@ pub const Parser = struct {
             return try self.createNode(start, .{ .pointer_type_expr = .{ .pointee_type = pointee_type } });
         }
 
-        // `[N]T`, `[]T`, `[*]T` and each one's `:X`-terminated form.
+        // `[N]T`, `[_]T`, `[]T`, `[*]T` and each one's `:X`-terminated form.
         if (self.tokens.tag(self.tok) == .l_bracket) {
             self.advance(); // skip '['
             if (self.tokens.tag(self.tok) == .colon) {
@@ -893,6 +893,17 @@ pub const Parser = struct {
                 try self.expect(.r_bracket);
                 const elem_type = try self.parseTypeExpr();
                 return try self.createNode(start, .{ .many_pointer_type_expr = .{ .element_type = elem_type, .sentinel = sentinel } });
+            }
+            if (self.tokens.tag(self.tok) == .identifier and
+                !self.tokens.flagsOf(self.tok).is_raw and
+                std.mem.eql(u8, self.tokens.slice(self.tok), "_") and
+                (self.peekNext() == .r_bracket or self.peekNext() == .colon))
+            {
+                self.advance(); // skip '_'
+                const sentinel = if (self.tokens.tag(self.tok) == .colon) try self.parseTypeSentinel() else null;
+                try self.expect(.r_bracket);
+                const elem_type = try self.parseTypeExpr();
+                return try self.createNode(start, .{ .array_type_expr = .{ .length = null, .element_type = elem_type, .sentinel = sentinel } });
             }
             const len_node = try self.parseExpr();
             const sentinel = if (self.tokens.tag(self.tok) == .colon) try self.parseTypeSentinel() else null;
@@ -4170,8 +4181,15 @@ pub const Parser = struct {
                             try self.expect(.comma);
                             if (self.tokens.tag(self.tok) == .r_bracket) break;
                         }
-                        const elem = try self.parseExpr();
-                        try elements.append(self.allocator, elem);
+                        if (self.tokens.tag(self.tok) == .dot_dot) {
+                            const sp_start = self.tokens.start(self.tok);
+                            self.advance();
+                            const operand = try self.parseExpr();
+                            try elements.append(self.allocator, try self.createNode(sp_start, .{ .spread_expr = .{ .operand = operand } }));
+                        } else {
+                            const elem = try self.parseExpr();
+                            try elements.append(self.allocator, elem);
+                        }
                     }
                     try self.expect(.r_bracket);
                     expr = try self.createNode(expr.span.start, .{ .array_literal = .{
@@ -4581,8 +4599,15 @@ pub const Parser = struct {
                             try self.expect(.comma);
                             if (self.tokens.tag(self.tok) == .r_bracket) break;
                         }
-                        const elem = try self.parseExpr();
-                        try elements.append(self.allocator, elem);
+                        if (self.tokens.tag(self.tok) == .dot_dot) {
+                            const sp_start = self.tokens.start(self.tok);
+                            self.advance();
+                            const operand = try self.parseExpr();
+                            try elements.append(self.allocator, try self.createNode(sp_start, .{ .spread_expr = .{ .operand = operand } }));
+                        } else {
+                            const elem = try self.parseExpr();
+                            try elements.append(self.allocator, elem);
+                        }
                     }
                     try self.expect(.r_bracket);
                     return try self.createNode(start, .{ .array_literal = .{ .elements = try elements.toOwnedSlice(self.allocator) } });
@@ -6035,7 +6060,7 @@ pub const Parser = struct {
         return switch (expr.data) {
             // Enum/variant heads (`.key{…}`, `Ev.key{…}`) share the compact
             // aggregate body; contextual `.{…}` still starts with a leading dot alone.
-            .identifier, .field_access, .parameterized_type_expr, .call, .type_expr, .tuple_type_expr, .enum_literal => true,
+            .identifier, .field_access, .parameterized_type_expr, .call, .type_expr, .tuple_type_expr, .array_type_expr, .enum_literal => true,
             else => false,
         };
     }
@@ -6700,9 +6725,59 @@ test "parse array type with identifier length" {
     const param_type = decl.data.fn_decl.params[0].type_expr;
     try std.testing.expect(param_type.data == .array_type_expr);
     // length is an identifier "N", not an int literal
-    try std.testing.expect(param_type.data.array_type_expr.length.data == .identifier);
-    try std.testing.expectEqualStrings("N", param_type.data.array_type_expr.length.data.identifier.name);
+    try std.testing.expect(param_type.data.array_type_expr.length != null);
+    try std.testing.expect(param_type.data.array_type_expr.length.?.data == .identifier);
+    try std.testing.expectEqualStrings("N", param_type.data.array_type_expr.length.?.data.identifier.name);
     try std.testing.expect(param_type.data.array_type_expr.element_type.data == .type_expr);
+}
+
+test "parse inferred array length types and literals" {
+    const source =
+        \\main :: () {
+        \\    a := [_]i32.[1, 2, 3];
+        \\    b := [_:0]u8.['a', 'b'];
+        \\    c := [_]Point{ .{ x = 1 }, .{ x = 2 } };
+        \\    d := [_][3]i32.[ .[1, 2, 3], .[4, 5, 6] ];
+        \\    e : [_]i32 = .[ ..a, 4 ];
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var parser = try Parser.init(arena.allocator(), source);
+    const root = try parser.parse();
+    const stmts = root.data.root.decls[0].data.fn_decl.body.data.block.stmts;
+    try std.testing.expectEqual(@as(usize, 5), stmts.len);
+
+    const a_lit = stmts[0].data.var_decl.value.?.data.array_literal;
+    try std.testing.expect(a_lit.type_expr != null);
+    try std.testing.expect(a_lit.type_expr.?.data == .array_type_expr);
+    try std.testing.expect(a_lit.type_expr.?.data.array_type_expr.length == null);
+    try std.testing.expect(a_lit.type_expr.?.data.array_type_expr.sentinel == null);
+    try std.testing.expectEqual(@as(usize, 3), a_lit.elements.len);
+
+    const b_lit = stmts[1].data.var_decl.value.?.data.array_literal;
+    const b_arr = b_lit.type_expr.?.data.array_type_expr;
+    try std.testing.expect(b_arr.length == null);
+    try std.testing.expectEqual(@as(?i64, 0), b_arr.sentinel);
+
+    const c_jux = stmts[2].data.var_decl.value.?.data.juxtaposition;
+    try std.testing.expect(c_jux.expr.data == .array_type_expr);
+    try std.testing.expect(c_jux.expr.data.array_type_expr.length == null);
+    try std.testing.expectEqual(@as(usize, 2), c_jux.block.data.block.stmts.len);
+
+    const d_lit = stmts[3].data.var_decl.value.?.data.array_literal;
+    const d_outer = d_lit.type_expr.?.data.array_type_expr;
+    try std.testing.expect(d_outer.length == null);
+    try std.testing.expect(d_outer.element_type.data == .array_type_expr);
+    try std.testing.expect(d_outer.element_type.data.array_type_expr.length != null);
+
+    const e_decl = stmts[4].data.var_decl;
+    try std.testing.expect(e_decl.type_annotation != null);
+    try std.testing.expect(e_decl.type_annotation.?.data == .array_type_expr);
+    try std.testing.expect(e_decl.type_annotation.?.data.array_type_expr.length == null);
+    const e_lit = e_decl.value.?.data.array_literal;
+    try std.testing.expectEqual(@as(usize, 2), e_lit.elements.len);
+    try std.testing.expect(e_lit.elements[0].data == .spread_expr);
 }
 
 test "parse fn decl with generic params" {

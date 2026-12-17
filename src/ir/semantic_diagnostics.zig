@@ -1209,7 +1209,7 @@ pub const UnknownTypeChecker = struct {
             .slice_type_expr => |st| self.checkTypeNodeForUnknown(st.element_type, declared, in_scope, type_vals, struct_field),
             .optional_type_expr => |ot| self.checkTypeNodeForUnknown(ot.inner_type, declared, in_scope, type_vals, struct_field),
             .array_type_expr => |at| {
-                self.checkValueTypes(at.length, declared, in_scope, type_vals);
+                if (at.length) |len| self.checkValueTypes(len, declared, in_scope, type_vals);
                 self.checkTypeNodeForUnknown(at.element_type, declared, in_scope, type_vals, struct_field);
             },
             .tuple_type_expr => |tt| for (tt.field_types) |ft| self.checkTypeNodeForUnknown(ft, declared, in_scope, type_vals, struct_field),

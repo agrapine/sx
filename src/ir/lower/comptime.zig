@@ -49,12 +49,62 @@ pub fn constArrayLiteral(self: *Lowering, elements: []const *const Node, array_t
     return constArrayLiteralInner(self, elements, array_ty, null);
 }
 
+fn appendConstSpreadElements(
+    self: *Lowering,
+    vals: *std.ArrayList(inst_mod.ConstantValue),
+    operand: *const Node,
+    dst_elem: TypeId,
+    frame: ?*const ConstFoldFrame,
+) bool {
+    const saved_target = self.target_type;
+    self.target_type = null;
+    const op_ty = self.inferExprType(operand);
+    self.target_type = saved_target;
+    if (op_ty == .unresolved or op_ty.isBuiltin()) return false;
+    switch (self.module.types.get(op_ty)) {
+        .array => |arr| {
+            const value = constNaturalValue(self, operand, op_ty, frame) orelse return false;
+            for (0..arr.length) |i| {
+                const element: inst_mod.ConstantValue = switch (value) {
+                    .aggregate => |items| if (i < items.len) items[i] else return false,
+                    .zeroinit => self.defaultConstant(arr.element) orelse .zeroinit,
+                    .string => |sid| blk: {
+                        const bytes = self.module.types.getString(sid);
+                        break :blk if (i < bytes.len) .{ .int = bytes[i] } else .{ .int = 0 };
+                    },
+                    else => return false,
+                };
+                const converted = self.coerceConstant(element, arr.element, dst_elem) orelse return false;
+                vals.append(self.alloc, converted) catch return false;
+            }
+            return true;
+        },
+        .@"struct" => {
+            const fields = self.literalSpreadTypes(operand) orelse return false;
+            defer self.alloc.free(fields);
+            const value = constNaturalValue(self, operand, op_ty, frame) orelse return false;
+            for (fields, 0..) |field, i| {
+                const element: inst_mod.ConstantValue = switch (value) {
+                    .aggregate => |items| if (i < items.len) items[i] else return false,
+                    .zeroinit => self.defaultConstant(field.ty) orelse .zeroinit,
+                    else => return false,
+                };
+                const converted = self.coerceConstant(element, field.ty, dst_elem) orelse return false;
+                vals.append(self.alloc, converted) catch return false;
+            }
+            return true;
+        },
+        else => return false,
+    }
+}
+
 fn constArrayLiteralInner(self: *Lowering, elements: []const *const Node, array_ty: TypeId, frame: ?*const ConstFoldFrame) ?inst_mod.ConstantValue {
     if (self.module.types.sliceInfoOf(array_ty)) |s| {
         if (s.sentinel != null) return null;
+        const expanded_len = self.expandedElementCount(elements, false) orelse return null;
         const fields = self.alloc.alloc(inst_mod.ConstantValue, 2) catch return null;
         fields[0] = .{ .global_ref = constArrayGlobalInner(self, elements, s.element, frame) orelse return null };
-        fields[1] = .{ .int = @intCast(elements.len) };
+        fields[1] = .{ .int = @intCast(expanded_len) };
         return .{ .aggregate = fields };
     }
     if (array_ty.isBuiltin()) return null;
@@ -62,12 +112,19 @@ fn constArrayLiteralInner(self: *Lowering, elements: []const *const Node, array_
         .array => |a| a,
         else => return null,
     };
-    const vals = self.alloc.alloc(inst_mod.ConstantValue, elements.len + @intFromBool(info.sentinel != null)) catch return null;
-    for (elements, 0..) |elem, i| {
-        vals[i] = constExprValueInner(self, elem, info.element, frame) orelse return null;
+    var vals = std.ArrayList(inst_mod.ConstantValue).empty;
+    defer vals.deinit(self.alloc);
+    for (elements) |elem| {
+        if (elem.data == .spread_expr) {
+            if (!appendConstSpreadElements(self, &vals, elem.data.spread_expr.operand, info.element, frame)) return null;
+        } else {
+            const v = constExprValueInner(self, elem, info.element, frame) orelse return null;
+            vals.append(self.alloc, v) catch return null;
+        }
     }
-    if (info.sentinel) |x| vals[elements.len] = sentinelConstant(x, info.element);
-    return .{ .aggregate = vals };
+    if (vals.items.len != info.length) return null;
+    if (info.sentinel) |x| vals.append(self.alloc, sentinelConstant(x, info.element)) catch return null;
+    return .{ .aggregate = vals.toOwnedSlice(self.alloc) catch return null };
 }
 
 /// An array constant by its type and value.
@@ -102,8 +159,9 @@ pub fn constArrayGlobal(self: *Lowering, elements: []const *const Node, element:
 }
 
 fn constArrayGlobalInner(self: *Lowering, elements: []const *const Node, element: TypeId, frame: ?*const ConstFoldFrame) ?inst_mod.GlobalId {
-    const ty = self.module.types.arrayOf(element, @intCast(elements.len));
-    const value: inst_mod.ConstantValue = if (elements.len == 0)
+    const expanded_len = self.expandedElementCount(elements, false) orelse return null;
+    const ty = self.module.types.arrayOf(element, expanded_len);
+    const value: inst_mod.ConstantValue = if (expanded_len == 0)
         .zeroinit
     else
         constArrayLiteralInner(self, elements, ty, frame) orelse return null;
@@ -775,6 +833,24 @@ fn constStructLiteralInner(self: *Lowering, sl: *const ast.StructLiteral, ty: Ty
     }
     if (ty.isBuiltin()) return null;
     const ti = self.module.types.get(ty);
+    if (ti == .array) {
+        if (field_index != null) return null;
+        if (sl.field_inits.len == 0) return null;
+        const info = ti.array;
+        var vals = std.ArrayList(inst_mod.ConstantValue).empty;
+        defer vals.deinit(self.alloc);
+        for (sl.field_inits) |fi| {
+            if (fi.value.data == .spread_expr) {
+                if (!appendConstSpreadElements(self, &vals, fi.value.data.spread_expr.operand, info.element, frame)) return null;
+            } else {
+                const v = constExprValueInner(self, fi.value, info.element, frame) orelse return null;
+                vals.append(self.alloc, v) catch return null;
+            }
+        }
+        if (vals.items.len != info.length) return null;
+        if (info.sentinel) |x| vals.append(self.alloc, sentinelConstant(x, info.element)) catch return null;
+        return .{ .aggregate = vals.toOwnedSlice(self.alloc) catch return null };
+    }
     if (ti != .@"struct") return null;
     if (!self.checkPlainInitializerNames(sl, ty)) return null;
     const struct_fields = ti.@"struct".fields;
@@ -1452,8 +1528,10 @@ fn sameChannelSpelling(a: *const Node, b: *const Node) bool {
     return true;
 }
 
-fn sameLength(self: *Lowering, a: *const Node, b: *const Node) bool {
-    return (evalComptimeInt(self, a) orelse return false) == (evalComptimeInt(self, b) orelse return false);
+fn sameLength(self: *Lowering, a: ?*const Node, b: ?*const Node) bool {
+    const la = a orelse return b == null;
+    const lb = b orelse return false;
+    return (evalComptimeInt(self, la) orelse return false) == (evalComptimeInt(self, lb) orelse return false);
 }
 
 /// Whether the type pattern `pat` names a binder that an alternative of a
@@ -4186,6 +4264,8 @@ fn selectShapedConst(self: *Lowering, name: []const u8) ?SelectedConst {
 
 pub fn foldConstAggLen(self: *Lowering, name: []const u8) ?i64 {
     const sel = selectShapedConst(self, name) orelse return null;
+    if (!sel.info.ty.isBuiltin() and self.module.types.get(sel.info.ty) == .array)
+        return @intCast(self.module.types.get(sel.info.ty).array.length);
     if (sel.info.value.data != .array_literal) return null;
     return @intCast(sel.info.value.data.array_literal.elements.len);
 }
