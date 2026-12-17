@@ -668,6 +668,9 @@ check_reject "init_from_protocol_refused" "examples/fluent/2107-fluent-init-from
 check_reject "init_target_binder_unpinnable" "examples/fluent/init-target-binder-is-the-callees-own.sx" "cannot infer generic type parameter 'U' for 'store' from this call's arguments"
 check_reject "init_formation_mismatch" "$NEG/init_formation_mismatch.sx" "'Plain' cannot form an initializer for 'Box': no conversion applies"
 check_reject "init_formation_nested_anon_mismatch" "$NEG/init_formation_nested_anon_mismatch.sx" "type mismatch: expected 'i64', got 'string'"
+check_reject "field_default_no_type" "examples/types/a-field-whose-default-has-no-type-asks-for-its-type.sx" "field 'next' has no type: its default has none of its own"
+check_reject "field_default_mutual_cycle" "examples/types/name-value-fields-that-read-each-other-have-no-type.sx" "field 'peer' has no type: its default has none of its own"
+check_reject "field_default_sizeof_deferred" "examples/types/a-size-folded-before-a-name-value-field-has-its-type-is-refused.sx" "the layout of 'Container' is not final here: its field 'allocator' has no type yet"
 
 root_cwd_rel="$(printf '%s' "$NEG/root_cwd_err.sx" | sed 's://*:/:g; s:^/::'):3:12:"
 set +e
@@ -820,6 +823,120 @@ main :: () -> i32 {
     0
 }
 EOF
+cat > "$EXTRA_DIR/field_default_type_arg_simd.sx" << 'EOF'
+@import "modules/std.sx";
+
+pick :: ($T: Type) -> T {
+    inline if T == i64 { return 5; }
+    @default
+}
+
+shared := 7;
+
+Container :: struct {
+    count := pick(i64);
+    n := shared;
+}
+
+SZ :: @sizeOf(Container);
+
+id :: (x: $T) -> T { x }
+
+main :: () -> i32 {
+    c := Container{};
+    v : @Vector(4, f32) = .[ 1.0, 2.0, 3.0, 4.0 ];
+    w : @Vector(4, f32) = .[ 2.0, 2.0, 1.0, 4.0 ];
+    lt := id(v < w);
+    eq := id(v == w);
+    print("{} {} {} {} {} {} {} {} {}\n",
+        SZ, c.count, c.n,
+        lt[0], lt[1], lt[2],
+        eq[0], eq[1], eq[3]);
+    0
+}
+EOF
+cat > "$EXTRA_DIR/alias_deferred_struct_layout.sx" << 'EOF'
+@import "modules/std.sx";
+
+ListArr :: [2]List(i64);
+NestedArr :: [3]ListArr;
+OptList :: ?List(i64);
+ArrNext :: [2]Next;
+Next :: struct {
+    x: *ArrNext;
+    v: i64;
+}
+
+main :: () -> i32 {
+    print("{} {} {} {} {} {} {}\n",
+        @sizeOf(ListArr), @sizeOf([2]List(i64)), @sizeOf(List(i64)),
+        @sizeOf(NestedArr), @sizeOf(OptList), @sizeOf(ArrNext), @sizeOf(Next));
+    0
+}
+EOF
+cat > "$EXTRA_DIR/is_default_generic_cat.sx" << 'EOF'
+@import "modules/std.sx";
+
+P :: struct { v: i64; }
+Show :: interface { show :: (self: *Self) -> i64; }
+Ord :: constraint { less :: (self: *Self, other: Self) -> bool; }
+Color :: enum { Red; Green; }
+ColorDef :: enum { Red; Green; }
+impl Default for ColorDef { default :: () -> ColorDef { .Red } }
+HasIface :: struct { s: Show; }
+HasEnum :: struct { c: Color; }
+HasEnumImpl :: struct { c: Color; }
+impl Default for HasEnumImpl { default :: () -> HasEnumImpl { .{ c = .Green } } }
+
+Box :: struct($T: Type) { v: T; }
+impl Show for Box($T) { show :: (self: *Box(T)) -> i64 { 1 } }
+BoxI64 :: Box(i64);
+
+chk :: ($T: Type) -> bool {
+    inline if T is Show { return true; }
+    false
+}
+
+add :: (a: i64, b: i64) -> i64 { a + b }
+
+main :: () -> i32 {
+    b := Box(i64){ v = 1 };
+    tf : Type = @typeOf(add);
+    tv : Type = Show;
+    cv : Type = Ord;
+    print("def: {} {} {} {} {} {} {} {} {}\n",
+        i64 is Default, P is Default, Color is Default, ColorDef is Default,
+        HasIface is Default, HasEnum is Default, HasEnumImpl is Default,
+        [2]Color is Default, ?Color is Default);
+    print("gen: {} {} {}\n", b is Show, BoxI64 is Show, chk(Box(i64)));
+    print("fn:  {} {}\n", tf is function, @typeOf(add) is function);
+    print("cat: {} {} {} {} {} {}\n",
+        Show is interface, Ord is interface, tv is interface, cv is interface,
+        Show is Show, Ord is Ord);
+    0
+}
+EOF
+cat > "$EXTRA_DIR/is_runtime_default.sx" << 'EOF'
+@import "modules/std.sx";
+
+P :: struct { v: i64; }
+Color :: enum { Red; Green; }
+isDef :: (t: Type) -> bool { t is Default }
+Later :: struct { x: i64; }
+
+main :: () -> i32 {
+    t1 : Type = i64;
+    t2 : Type = P;
+    t3 : Type = Color;
+    t4 : Type = Later;
+    a1 : any = 42;
+    a2 : any = Color.Red;
+    print("{} {} {} {} {} {}\n",
+        t1 is Default, t2 is Default, t3 is Default, isDef(t4),
+        a1 is Default, a2 is Default);
+    0
+}
+EOF
 mkdir -p "$EXTRA_DIR/iface_fn_call" "$EXTRA_DIR/ptr_alias" "$EXTRA_DIR/onbuild_inline_if" "$EXTRA_DIR/deferred_inline_match"
 cat > "$EXTRA_DIR/deferred_inline_match/untaken.sx" << 'EOF'
 @error("untaken else was scanned");
@@ -927,6 +1044,25 @@ if [ "$cvar_boot_out" != "$cvar_oracle_out" ]; then
     echo "FAIL [1235-ffi-cvariadic-function-type]: boot='$cvar_boot_out' oracle='$cvar_oracle_out'" >&2
     exit 1
 fi
+
+check_llvm_parity() {
+    local label="$1" src="$2"
+    local obin="$EXTRA_DIR/oracle/$label" bbin="$EXTRA_DIR/$label.boot"
+    local oout="" bout="" orc=0 brc=0
+    sx_build "$src" "$obin"
+    "$WORK/sx-boot" build "$src" -o "$bbin" >/dev/null
+    set +e
+    oout="$("$obin")"; orc=$?
+    bout="$("$bbin")"; brc=$?
+    set -e
+    if [ "$brc" -ne "$orc" ] || [ "$bout" != "$oout" ]; then
+        echo "FAIL [llvm/$label]: boot_rc=$brc oracle_rc=$orc boot='$bout' oracle='$oout'" >&2
+        exit 1
+    fi
+}
+check_llvm_parity "is_runtime_default" "$EXTRA_DIR/is_runtime_default.sx"
+check_llvm_parity "2223-protocols-is-handle-family" "examples/protocols/2223-protocols-is-handle-family.sx"
+check_llvm_parity "2231-types-runtime-constraint-is" "examples/types/2231-types-runtime-constraint-is.sx"
 
 REMAP_DIR="$EXTRA_DIR/build_opt_remap"
 mkdir -p "$REMAP_DIR/std/modules"
@@ -1227,6 +1363,7 @@ echo "selfhost_core_parity: build option remap checks OK"
 python3 - "$SX_BIN" "$WORK/sx-boot" "$ARCH" "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle" "$VM" "$REJECT_COUNT" \
     "$EXTRA_DIR/alias_target_dedup.sx" "$EXTRA_DIR/error_payload_view.sx" "$EXTRA_DIR/lambda_caller_site.sx" \
     "$EXTRA_DIR/private_bare_spread.sx" "$EXTRA_DIR/spread_cycle_and_pinning.sx" "$EXTRA_DIR/at_comptime_fs_open.sx" \
+    "$EXTRA_DIR/field_default_type_arg_simd.sx" "$EXTRA_DIR/alias_deferred_struct_layout.sx" "$EXTRA_DIR/is_default_generic_cat.sx" \
     "$EXTRA_DIR/deferred_inline_match/deferred_inline_match.sx" \
     "$EXTRA_DIR/iface_fn_call/iface_fn_call_domain.sx" "$EXTRA_DIR/ptr_alias/ptr_alias_dedup.sx" <<'PY'
 import base64, io, json, os, platform, subprocess, sys, tarfile
@@ -1255,6 +1392,7 @@ cases = extra_cases + [
     "examples/types/0104-types-union.sx",
     "examples/types/0118-types-type-all-interactions.sx",
     "examples/types/0121-types-types.sx",
+    "examples/types/0164-types-reflection-any-tag.sx",
     "examples/types/0166-types-union-promoted-member-lvalue.sx",
     "examples/types/0180-types-struct-const-globals.sx",
     "examples/types/0182-types-cast-compound-types.sx",
@@ -1262,6 +1400,7 @@ cases = extra_cases + [
     "examples/types/0207-types-named-return-defaults.sx",
     "examples/types/0210-types-multi-return-name-order.sx",
     "examples/types/0218-types-multi-return-generic-named.sx",
+    "examples/types/0805-types-alias-forward-element.sx",
     "examples/types/0860-types-any-field-view-aliasing.sx",
     "examples/types/0861-types-any-receiver-field-views.sx",
     "examples/types/0862-types-any-element-stride-views.sx",
@@ -1269,6 +1408,9 @@ cases = extra_cases + [
     "examples/types/0864-types-any-print-walker.sx",
     "examples/types/0870-types-len-of-a-type.sx",
     "examples/types/0871-types-runtime-variant-reflection.sx",
+    "examples/types/2219-types-reified-contract-categories.sx",
+    "examples/types/2220-types-is-left-operands.sx",
+    "examples/types/2230-types-reified-interface-array.sx",
     "examples/types/2242-types-boxed-value-views.sx",
     "examples/types/2248-types-boxed-optional-inner.sx",
     "examples/types/2301-types-enum-tag.sx",
@@ -1326,8 +1468,10 @@ cases = extra_cases + [
     "examples/optionals/2697-optionals-an-optional-slice-is-the-size-of-the-slice.sx",
     "examples/optionals/optional-to-optional-conversion-copies-payload.sx",
     "examples/optionals/an-optional-destination-types-the-operands-of-an-operator-as-its-payload.sx",
+    "examples/packs/0517-packs-pack-reflection-intrinsics.sx",
     "examples/packs/0528-packs-protocol-pack-methods.sx",
     "examples/packs/a-slice-variadic-converts-each-argument-to-its-element.sx",
+    "examples/http/a-router-pattern-with-a-segment-after-its-star-panics.sx",
     "examples/errors/1029-errors-failable-default-chain-propagate.sx",
     "examples/errors/1026-errors-failable-main.sx",
     "examples/errors/1033-errors-caller-site.sx",
