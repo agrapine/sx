@@ -21,6 +21,7 @@ symbols :: scope {
         ufcs_alias_d = 10;
         library_d = 11;
         open_set_d = 12;
+        runtime_class_d = 13;
     }
 
     DeclEntry :: struct {
@@ -48,6 +49,14 @@ symbols :: scope {
         nodeId: ast.NodeId = 0;
         modPath: string = "";
         fieldName: string = "";
+    }
+
+    TestDeclEntry :: struct {
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+        testDeclIdx: u32 = 0;
+        scopePath: string = "";
     }
 
     SpreadEdge :: struct {
@@ -157,6 +166,8 @@ symbols :: scope {
         impls: List(ImplEntry) = .{};
         frameworks: List(string) = .{};
         contextExtends: List(ContextExtendEntry) = .{};
+        testDecls: List(TestDeclEntry) = .{};
+        testDeclSeen: ir_types.StrMap = .{};
         pendingExpansions: List(PendingExpansion) = .{};
         pendingSpreads: List(PendingSpread) = .{};
         hasContextStruct: bool = false;
@@ -226,6 +237,30 @@ symbols :: scope {
                 st.finalizeContextExtends();
             }
             return st;
+        }
+
+        buildTestScopePath :: (self: *SymbolTable, scopeId: u32) -> string {
+            parts := List(string).withCapacity(4);
+            defer parts.deinit();
+            cur : ?u32 = scopeId;
+            while cur != null {
+                sid := cur?!;
+                sc := self.scopes.items[sid];
+                if sc.parentScope != null and sc.name.len > 0 {
+                    parts.append(sc.name);
+                }
+                cur = sc.parentScope;
+            }
+            if parts.len == 0 { return ""; }
+            if parts.len == 1 { return parts.items[0]; }
+            buf := List(u8).withCapacity(32);
+            i := parts.len;
+            while i > 0 {
+                i -= 1;
+                if i + 1 < parts.len { buf.append('.'); }
+                ir_types.appendStr(*buf, parts.items[i]);
+            }
+            return buf.items;
         }
 
         finalizeContextExtends :: (self: *SymbolTable) {
@@ -361,6 +396,9 @@ symbols :: scope {
                 if existingIdx := sc.byName.get(e.name) {
                     ex := sc.entries.items[existingIdx as i64];
                     if ex.kind == .scope_d and e.kind == .scope_d {
+                        return;
+                    }
+                    if ex.kind == .runtime_class_d and e.kind == .runtime_class_d {
                         return;
                     }
                     self.setErrAt(e.modId, e.nodeId, concat("duplicate top-level declaration '", concat(e.name, "'")));
@@ -739,10 +777,17 @@ symbols :: scope {
                         }
                     }
                 }
-                case .runtime_class_decl: |_| {
-                    if !self.graph.isStdlibModule(modId) {
-                        self.setErrAt(modId, nid, "@objc/@jni runtime class declarations are not supported");
-                    }
+                case .runtime_class_decl: |idx| {
+                    rcd := self.graph.modules.items[modId].tree.runtimeDecls.items[idx];
+                    self.scopes.items[scopeId].collectedStmts.append(nid);
+                    self.addEntry(scopeId, DeclEntry{
+                        kind = .runtime_class_d,
+                        name = rcd.name,
+                        modId = modId,
+                        scopeId = scopeId,
+                        nodeId = nid,
+                        isPrivate = isPriv,
+                    });
                 }
                 case .asm_global: |_| {
                     if !self.graph.isStdlibModule(modId) {
@@ -751,6 +796,27 @@ symbols :: scope {
                 }
                 case .insert_expr: |_| {
                     self.setErrAt(modId, nid, "module-scope @insert is not supported");
+                }
+                case .test_decl: |tdIdx| {
+                    if !self.graph.target.isTest { return; }
+                    modPath := self.graph.modules.items[modId].path;
+                    if !self.graph.isTestTargetFile(modPath) { return; }
+                    kbuf := List(u8).withCapacity(24);
+                    ir_types.appendU32(*kbuf, modId);
+                    kbuf.append(':');
+                    ir_types.appendU32(*kbuf, nid);
+                    if self.testDeclSeen.get(kbuf.items) != null {
+                        kbuf.deinit();
+                        return;
+                    }
+                    self.testDeclSeen.put(kbuf.items, 1);
+                    self.testDecls.append(TestDeclEntry{
+                        modId = modId,
+                        scopeId = scopeId,
+                        nodeId = nid,
+                        testDeclIdx = tdIdx,
+                        scopePath = self.buildTestScopePath(scopeId),
+                    });
                 }
                 case .for_expr: |idx| {
                     fe := self.graph.modules.items[modId as i64].tree.forExprs.items[idx as i64];
@@ -884,8 +950,27 @@ symbols :: scope {
             return false;
         }
 
+        sameExternRuntimeClass :: (self: *SymbolTable, a: DeclEntry, b: DeclEntry) -> bool {
+            if a.kind != .runtime_class_d or b.kind != .runtime_class_d { return false; }
+            ta := *self.graph.modules.items[a.modId].tree;
+            tb := *self.graph.modules.items[b.modId].tree;
+            match ta.nodes.items[a.nodeId].data {
+                case .runtime_class_decl: |ai| {
+                    match tb.nodes.items[b.nodeId].data {
+                        case .runtime_class_decl: |bi| {
+                            ra := ta.runtimeDecls.items[ai];
+                            rb := tb.runtimeDecls.items[bi];
+                            return ra.is_extern and rb.is_extern and ra.runtime == rb.runtime and slice.equal(ra.runtime_path, rb.runtime_path);
+                        }
+                        else: return false;
+                    }
+                }
+                else: return false;
+            }
+        }
+
         isTypeDeclKind :: (k: DeclKind) -> bool {
-            return k == .struct_d or k == .enum_d or k == .union_d or k == .error_set_d or k == .interface_d or k == .open_set_d;
+            return k == .struct_d or k == .enum_d or k == .union_d or k == .error_set_d or k == .interface_d or k == .open_set_d or k == .runtime_class_d;
         }
 
         pointerInnerNode :: (tree: *ast.Ast, nid: ast.NodeId) -> ?ast.NodeId {
@@ -1425,7 +1510,7 @@ symbols :: scope {
                         dup := false;
                         ui : i64 = 0;
                         while ui < uniq.len {
-                            if SymbolTable.sameDecl(uniq.items[ui], resolved) or self.sameConstTypeAlias(uniq.items[ui], resolved, visiting) {
+                            if SymbolTable.sameDecl(uniq.items[ui], resolved) or self.sameConstTypeAlias(uniq.items[ui], resolved, visiting) or self.sameExternRuntimeClass(uniq.items[ui], resolved) {
                                 dup = true;
                                 break;
                             }

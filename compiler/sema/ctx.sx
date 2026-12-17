@@ -2,6 +2,7 @@
 
 @import "compiler/sema/cpu.sx";
 @import "compiler/sema/init_plan.sx";
+@import "compiler/sema/build_block.sx";
 
 sema_ctx :: scope {
     @import "modules/std.sx";
@@ -510,7 +511,24 @@ sema_ctx :: scope {
         linkLibraries: List(string) = .{};
         buildFlags: List(string) = .{};
         targetFrameworks: List(string) = .{};
+        jniClassRuntimePaths: List(string) = .{};
+        jniClassJavaSources: List(string) = .{};
+        jniClassSuperclasses: List(string) = .{};
+        jniMainRuntimePaths: List(string) = .{};
         hooks: ?BuildHooks = null;
+    }
+
+    CompiledTest :: struct {
+        name: string = "";
+        scopePath: string = "";
+        file: string = "";
+        line: i32 = 0;
+        stage: ast.TestStage = .runtime_stage;
+        skip: ?string = null;
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+        bodyNodeId: ast.NodeId = 0;
     }
 
     FnState :: struct {
@@ -548,6 +566,11 @@ sema_ctx :: scope {
         errShapeKey: ?string = null;
         targetSlot: ?TargetSlot = null;
         literalStorage: ?LiteralStorage = null;
+        buildScopes: List(sema_build_block.BuildScope) = .{};
+        jniEnvStack: List(u32) = .{};
+        currentRuntimeClass: ?u32 = null;
+        currentRuntimeMethodMod: u32 = 0;
+        currentRuntimeMethodIdx: ?u32 = null;
     }
 
     ExprVal :: struct {
@@ -636,6 +659,43 @@ sema_ctx :: scope {
         awaitingLayout: bool = false;
     }
 
+    RuntimeMethodEntry :: struct {
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        methodIdx: u32 = 0;
+    }
+
+    RuntimeFieldEntry :: struct {
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        fieldIdx: u32 = 0;
+    }
+
+    RuntimeClassInfo :: struct {
+        tid: u32 = 0;
+        name: string = "";
+        runtimePath: string = "";
+        runtime: ast.RuntimeKind = .jni_class;
+        isExtern: bool = false;
+        isMain: bool = false;
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+        extendsAlias: ?string = null;
+        extendsScopeId: u32 = 0;
+        implementsAliases: List(string) = .{};
+        methods: List(RuntimeMethodEntry) = .{};
+        fields: List(RuntimeFieldEntry) = .{};
+    }
+
+    FfiState :: struct {
+        classes: List(RuntimeClassInfo) = .{};
+        classByName: ir_types.StrMap = .{};
+        classByType: ir_types.StrMap = .{};
+        selRegisterNameFid: ?u32 = null;
+        objectGetClassFid: ?u32 = null;
+    }
+
     UntypedFieldStruct :: struct {
         tid: u32 = 0;
         modId: u32 = 0;
@@ -697,6 +757,7 @@ sema_ctx :: scope {
         inheritedParamDefaults: List(InheritedParamDefault) = .{};
         inheritedParamDefaultIndex: U32KeyMap = .{};
         openSets: OpenSetState = .{};
+        ffi: FfiState = .{};
 
         contextTy: ?u32 = null;
         contextAssembled: bool = false;
@@ -711,6 +772,11 @@ sema_ctx :: scope {
         awaitingGlobals: List(AwaitingGlobal) = .{};
         deferredConstChecks: List(DeferredConstCheck) = .{};
         sourceSiteTy: ?u32 = null;
+        buildShapeTy: ?u32 = null;
+        testEntryTy: ?u32 = null;
+        testEntriesSliceGid: ?u32 = null;
+        testEntriesSliceTy: ?u32 = null;
+        compiledTests: List(CompiledTest) = .{};
 
         globalByDecl: ir_types.StrMap = .{};
         externGlobalBySym: ir_types.StrMap = .{};
@@ -784,6 +850,7 @@ sema_ctx :: scope {
         errCalleeGroups: List(List(u32)) = .{};
         cpuState: sema_cpu.CpuState = .{};
         initPlans: sema_init_plan.InitPlanState = .{};
+        buildBlocks: sema_build_block.BuildBlockState = .{};
 
         init :: (g: *imports.ProgramGraph, s: *symbols.SymbolTable, m: *ir_mod.IrModule) -> SemaCtx {
             return SemaCtx{
@@ -804,19 +871,40 @@ sema_ctx :: scope {
             }
         }
 
+        setErrAtLoc :: (self: *SemaCtx, modId: u32, line: u32, col: u32, msg: string) {
+            if self.errMsg != null { return; }
+            path := self.graph.modules.items[modId].path;
+            buf := List(u8).withCapacity(path.len + msg.len + 32);
+            ir_types.appendStr(*buf, path);
+            buf.append(':');
+            ir_types.appendU32(*buf, line);
+            buf.append(':');
+            ir_types.appendU32(*buf, col);
+            ir_types.appendStr(*buf, ": error: ");
+            ir_types.appendStr(*buf, msg);
+            self.errMsg = buf.items;
+        }
+
         setErrAt :: (self: *SemaCtx, modId: u32, nid: ast.NodeId, msg: string) {
             if self.errMsg != null { return; }
-            path := self.graph.modules.items[modId as i64].path;
-            sp := self.graph.modules.items[modId as i64].tree.nodes.items[nid as i64].span;
-            buf := List(u8).withCapacity(path.len + msg.len + 32);
+            sp := self.graph.modules.items[modId].tree.nodes.items[nid].span;
+            self.setErrAtLoc(modId, sp.line, sp.col, msg);
+        }
+
+        emitWarnAt :: (self: *SemaCtx, modId: u32, nid: ast.NodeId, msg: string) {
+            path := self.graph.modules.items[modId].path;
+            sp := self.graph.modules.items[modId].tree.nodes.items[nid].span;
+            buf := List(u8).withCapacity(path.len + msg.len + 36);
+            defer buf.deinit();
             ir_types.appendStr(*buf, path);
             buf.append(':');
             ir_types.appendU32(*buf, sp.line);
             buf.append(':');
             ir_types.appendU32(*buf, sp.col);
-            ir_types.appendStr(*buf, ": error: ");
+            ir_types.appendStr(*buf, ": warning: ");
             ir_types.appendStr(*buf, msg);
-            self.errMsg = buf.items;
+            buf.append('\n');
+            _ = c.write(c.Fd.stderr, buf.items.ptr as *void, buf.len);
         }
 
         treeOf :: (self: *SemaCtx, modId: u32) -> *ast.Ast {

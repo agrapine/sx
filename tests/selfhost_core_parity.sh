@@ -832,6 +832,7 @@ check_reject "nested_opt_variant_brace" "$NEG/nested_opt_variant_brace.sx" "this
 check_reject "static_ctx_cycle" "examples/diagnostics/static-initializer-context-read-refusals.sx" "depends on itself"
 check_reject "global_default_union_addr" "examples/diagnostics/a-union-that-may-hold-an-address-stays-at-compile-time.sx" "may hold an address"
 check_reject "global_default_cycle" "examples/diagnostics/global-defaults-that-read-each-other-are-a-cycle.sx" "whose own initializer is still running"
+check_reject "buildblock_call_ends_proof" "examples/optionals/a-build-block-that-passes-a-binding-to-a-call-ends-its-proof.sx" ":23:5: error: cannot use an optional value as an operand without unwrapping it"
 check_reject "defaultless_deep" "$NEG/defaultless_deep.sx" "'S0' has no default value: an enum's default is the value its 'impl Default' sets"
 check_reject "defaultless_openset" "$NEG/defaultless_openset.sx" "'Event' has no default value: a set value always carries a member"
 check_reject "defaultless_cursor_bound" "$NEG/defaultless_cursor_bound.sx" "'@VaList' has no default value: it has no value form"
@@ -1263,6 +1264,18 @@ main :: () -> i32 {
     big : i64 = 300;
     print("{} {} {}\n", neg == xx a, xx a == neg, lo < neg == xx a);
     print("{} {} {} {}\n", (xx f + xx g) as i32, (xx p + xx q) as i64, (-(xx p)) as i32, (xx big + 10) as u8);
+    0
+}
+EOF
+
+cat > "$EXTRA_DIR/buildblock_default_only_iface.sx" << 'EOF'
+@import "modules/std.sx";
+Named :: interface { tag :: (self: *Self) -> i64 { 7 } }
+Label :: struct { text: string = ""; }
+Tally :: struct { n: i32 = 0; expression :: (self: *Tally, value: $I) { self.n += 1; } }
+countN :: (content: $B/@BuildBlock(Named)) -> i32 { sink := Tally{}; content.run(*sink); sink.n }
+main :: () -> i32 {
+    print("{}\n", countN() { Label{ text = "a" }; 5; });
     0
 }
 EOF
@@ -1813,7 +1826,7 @@ python3 - "$SX_BIN" "$WORK/sx-boot" "$ARCH" "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle"
     "$EXTRA_DIR/field_default_import_order/field_default_import_order.sx" \
     "$EXTRA_DIR/deferred_inline_match/deferred_inline_match.sx" \
     "$EXTRA_DIR/iface_fn_call/iface_fn_call_domain.sx" "$EXTRA_DIR/ptr_alias/ptr_alias_dedup.sx" \
-    "$EXTRA_DIR/xx_targets.sx" <<'PY'
+    "$EXTRA_DIR/xx_targets.sx" "$EXTRA_DIR/buildblock_default_only_iface.sx" <<'PY'
 import base64, io, json, os, platform, subprocess, sys, tarfile
 
 sx_bin, sx_boot, arch, elf_dir, oracle_dir, vm, reject_count = sys.argv[1:8]
@@ -1944,6 +1957,7 @@ cases = extra_cases + [
     "examples/optionals/2697-optionals-an-optional-slice-is-the-size-of-the-slice.sx",
     "examples/optionals/optional-to-optional-conversion-copies-payload.sx",
     "examples/optionals/an-optional-destination-types-the-operands-of-an-operator-as-its-payload.sx",
+    "examples/optionals/force-unwrap-after-a-build-block-passes-the-binding-to-a-call-stops-the-program.sx",
     "examples/packs/0517-packs-pack-reflection-intrinsics.sx",
     "examples/packs/0528-packs-protocol-pack-methods.sx",
     "examples/packs/0529-packs-protocol-pack-parameterized.sx",
@@ -1983,7 +1997,8 @@ for src in cases:
         print(f"FAIL [extra boot] {src}: {rb.stderr.strip()}", file=sys.stderr)
         sys.exit(1)
     orun = subprocess.run([oracle_bin], capture_output=True, timeout=15)
-    oracle_results[base] = (orun.returncode, orun.stdout)
+    orc = (128 - orun.returncode) if orun.returncode < 0 else orun.returncode
+    oracle_results[base] = (orc, orun.stdout)
     names.append(base)
 
 runner_py = """
@@ -2001,7 +2016,8 @@ with tempfile.TemporaryDirectory() as td:
         os.chmod(p, 0o755)
         base = name[:-len(sfx)]
         r = subprocess.run([p], capture_output=True, timeout=10)
-        res[base] = [r.returncode, base64.b64encode(r.stdout).decode()]
+        rc = (128 - r.returncode) if r.returncode < 0 else r.returncode
+        res[base] = [rc, base64.b64encode(r.stdout).decode()]
     print(json.dumps(res))
 """
 
@@ -2079,11 +2095,15 @@ def compile_one(item):
     of = os.path.join(exp_dir, base + ".stdout")
     exp_rc = int(open(ef).read().strip()) if (os.path.exists(ef) and open(ef).read().strip()) else 0
     exp_err = open(sf).read().strip() if os.path.exists(sf) else ""
+    linux_target = "aarch64-linux" if arch == "arm64" else "x86_64-linux"
     oracle_built = False
     oracle_bin = os.path.join(oracle_dir, key)
     if exp_rc != 0 or exp_err:
-        rp = subprocess.run([sx_bin, "build", src, "-o", oracle_bin], capture_output=True, text=True, timeout=30)
-        oracle_built = True
+        if host_os == "linux":
+            rp = subprocess.run([sx_bin, "build", src, "-o", oracle_bin], capture_output=True, text=True, timeout=30)
+            oracle_built = True
+        else:
+            rp = subprocess.run([sx_bin, "ir-bin", "--target", linux_target, src, "-o", oracle_bin + ".sir"], capture_output=True, text=True, timeout=30)
         if rp.returncode != 0:
             err = (rp.stderr.strip() or rp.stdout.strip()).splitlines()[0] if (rp.stderr.strip() or rp.stdout.strip()) else ""
             return ("invalid_accept", d, base, rp.returncode, err[:160])
@@ -2091,6 +2111,10 @@ def compile_one(item):
         if not oracle_built:
             rp = subprocess.run([sx_bin, "build", src, "-o", oracle_bin], capture_output=True, text=True, timeout=30)
             if rp.returncode != 0:
+                if host_os != "linux":
+                    rp_lin = subprocess.run([sx_bin, "ir-bin", "--target", linux_target, src, "-o", oracle_bin + ".sir"], capture_output=True, text=True, timeout=30)
+                    if rp_lin.returncode == 0:
+                        return ("skip_target", d, base, 0, "")
                 err = (rp.stderr.strip() or rp.stdout.strip()).splitlines()[0] if (rp.stderr.strip() or rp.stdout.strip()) else ""
                 return ("invalid_accept", d, base, rp.returncode, err[:160])
         if os.path.exists(oracle_bin):
