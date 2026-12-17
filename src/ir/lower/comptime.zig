@@ -851,7 +851,11 @@ fn constStructLiteralInner(self: *Lowering, sl: *const ast.StructLiteral, ty: Ty
                 vals.append(self.alloc, v) catch return null;
             }
         }
-        if (vals.items.len != info.length) return null;
+        if (vals.items.len != info.length) {
+            if (self.diagnostics) |d|
+                d.addFmt(.err, span, "array literal has {d} elements, expected {d}", .{ vals.items.len, info.length });
+            return null;
+        }
         if (info.sentinel) |x| vals.append(self.alloc, sentinelConstant(x, info.element)) catch return null;
         return .{ .aggregate = vals.toOwnedSlice(self.alloc) catch return null };
     }
