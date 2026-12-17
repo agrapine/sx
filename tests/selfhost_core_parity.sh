@@ -691,6 +691,32 @@ need :: ($T: Type/Default) -> i64 { 1 }
 main :: () -> i32 { _ = need(@VaList); 0 }
 EOF
 
+cat > "$NEG/defaultless_omitted_field.sx" << 'EOF'
+@import "modules/std.sx";
+Color :: enum { Red; Green; }
+H :: struct { c: Color; k: i64; }
+g : H = .{ k = 3 };
+main :: () { print("{}\n", g.k); }
+EOF
+
+cat > "$NEG/defaultless_omitted_const_field.sx" << 'EOF'
+@import "modules/std.sx";
+Color :: enum { Red; Green; }
+H :: struct { c: Color; k: i64; }
+bval := 3;
+c : H : .{ k = bval };
+main :: () { print("{}\n", c.k); }
+EOF
+
+cat > "$NEG/defaultless_omitted_jux_nested.sx" << 'EOF'
+@import "modules/std.sx";
+Color :: enum { Red; Green; }
+Inner :: struct { c: Color; }
+Outer :: struct { inner: Inner; k: i64; }
+g : Outer = Outer{ k = 3 };
+main :: () { print("{}\n", g.k); }
+EOF
+
 cat > "$NEG/field_default_sizeof_deep_chain.sx" << 'EOF'
 @import "modules/std.sx";
 @context.extend depthN: i64 = 4;
@@ -806,6 +832,9 @@ check_reject "nested_opt_variant_brace" "$NEG/nested_opt_variant_brace.sx" "this
 check_reject "defaultless_deep" "$NEG/defaultless_deep.sx" "'S0' has no default value: an enum's default is the value its 'impl Default' sets"
 check_reject "defaultless_openset" "$NEG/defaultless_openset.sx" "'Event' has no default value: a set value always carries a member"
 check_reject "defaultless_cursor_bound" "$NEG/defaultless_cursor_bound.sx" "'@VaList' has no default value: it has no value form"
+check_reject "defaultless_omitted_field" "$NEG/defaultless_omitted_field.sx" ":4:9: error: field 'c' of 'H' is typed 'Color', which has no default value: an enum's default is the value its 'impl Default' sets"
+check_reject "defaultless_omitted_const_field" "$NEG/defaultless_omitted_const_field.sx" ":5:9: error: field 'c' of 'H' is typed 'Color', which has no default value: an enum's default is the value its 'impl Default' sets"
+check_reject "defaultless_omitted_jux_nested" "$NEG/defaultless_omitted_jux_nested.sx" ":5:13: error: field 'inner.c' of 'Outer' is typed 'Color', which has no default value: an enum's default is the value its 'impl Default' sets"
 
 root_cwd_rel="$(printf '%s' "$NEG/root_cwd_err.sx" | sed 's://*:/:g; s:^/::'):3:12:"
 set +e
