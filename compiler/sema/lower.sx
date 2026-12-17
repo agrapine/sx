@@ -3009,33 +3009,73 @@ sema_lower :: scope {
     private PtrVal :: struct {
         direct: List(u32) = .{};
         contained: List(u32) = .{};
+        callables: List(u32) = .{};
+        containedCallables: List(u32) = .{};
 
         deinit :: (self: *PtrVal) {
             self.direct.deinit();
             self.contained.deinit();
+            self.callables.deinit();
+            self.containedCallables.deinit();
         }
 
         isEmpty :: (self: *PtrVal) -> bool {
-            return self.direct.len == 0 and self.contained.len == 0;
+            return self.direct.len == 0 and self.contained.len == 0 and self.callables.len == 0 and self.containedCallables.len == 0;
         }
 
         count :: (self: *PtrVal) -> i64 {
-            return self.direct.len + self.contained.len;
+            return self.direct.len + self.contained.len + self.callables.len + self.containedCallables.len;
         }
 
         mergeFrom :: (self: *PtrVal, src: *PtrVal) {
             appendAllUniqueU32(*self.direct, *src.direct);
             appendAllUniqueU32(*self.contained, *src.contained);
+            appendAllUniqueU32(*self.callables, *src.callables);
+            appendAllUniqueU32(*self.containedCallables, *src.containedCallables);
         }
 
         mergeAllIntoContained :: (self: *PtrVal, src: *PtrVal) {
             appendAllUniqueU32(*self.contained, *src.direct);
             appendAllUniqueU32(*self.contained, *src.contained);
+            appendAllUniqueU32(*self.containedCallables, *src.callables);
+            appendAllUniqueU32(*self.containedCallables, *src.containedCallables);
+        }
+
+        unpackContainedFrom :: (self: *PtrVal, src: *PtrVal) {
+            appendAllUniqueU32(*self.direct, *src.contained);
+            appendAllUniqueU32(*self.contained, *src.contained);
+            appendAllUniqueU32(*self.callables, *src.containedCallables);
+            appendAllUniqueU32(*self.containedCallables, *src.containedCallables);
         }
 
         appendAllTo :: (self: *PtrVal, dst: *List(u32)) {
             appendAllUniqueU32(dst, *self.direct);
             appendAllUniqueU32(dst, *self.contained);
+        }
+    }
+
+    private DepCallableKind :: enum u8 {
+        fn_c = 0;
+        lam_c = 1;
+        jux_c = 2;
+    }
+
+    private DepCallable :: struct {
+        kind: DepCallableKind = .fn_c;
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+        key: List(u8) = .{};
+        captures: List(PtrBinding) = .{};
+
+        deinit :: (self: *DepCallable) {
+            self.key.deinit();
+            i : i64 = 0;
+            while i < self.captures.len {
+                self.captures.items[i].deinit();
+                i += 1;
+            }
+            self.captures.deinit();
         }
     }
 
@@ -3084,6 +3124,7 @@ sema_lower :: scope {
     private PtrBinding :: struct {
         name: string;
         val: PtrVal = .{};
+        localFn: ?symbols.DeclEntry = null;
 
         deinit :: (self: *PtrBinding) {
             self.val.deinit();
@@ -3128,10 +3169,14 @@ sema_lower :: scope {
     private GlobalDepWalk :: struct {
         ctx: *sema_ctx.SemaCtx;
         deps: *GlobalDepLists;
+        softOnly: bool = false;
         cacheMap: ir_types.StrMap = .{};
         cacheEntries: List(DepCacheEntry) = .{};
         activeCalls: List(ActiveDepCall) = .{};
         visitedTypes: List(u32) = .{};
+        softVisitedTypes: List(u32) = .{};
+        callableMap: ir_types.StrMap = .{};
+        callables: List(DepCallable) = .{};
 
         deinit :: (self: *GlobalDepWalk) {
             self.cacheMap.deinit();
@@ -3148,7 +3193,149 @@ sema_lower :: scope {
             }
             self.activeCalls.deinit();
             self.visitedTypes.deinit();
+            self.softVisitedTypes.deinit();
+            self.callableMap.deinit();
+            i = 0;
+            while i < self.callables.len {
+                self.callables.items[i].deinit();
+                i += 1;
+            }
+            self.callables.deinit();
         }
+
+        recordAddrDep :: (self: *GlobalDepWalk, gid: u32) {
+            appendUniqueU32(*self.deps.addrDeps, gid);
+        }
+
+        recordReadDep :: (self: *GlobalDepWalk, gid: u32) {
+            if self.softOnly {
+                appendUniqueU32(*self.deps.addrDeps, gid);
+            } else {
+                appendUniqueU32(*self.deps.readDeps, gid);
+            }
+        }
+
+        recordReadDeps :: (self: *GlobalDepWalk, gids: *List(u32)) {
+            if self.softOnly {
+                appendAllUniqueU32(*self.deps.addrDeps, gids);
+            } else {
+                appendAllUniqueU32(*self.deps.readDeps, gids);
+            }
+        }
+
+        recordAddrUseDeps :: (self: *GlobalDepWalk, pv: *PtrVal) {
+            if self.softOnly {
+                pv.appendAllTo(*self.deps.addrDeps);
+            } else {
+                pv.appendAllTo(*self.deps.addrUseDeps);
+            }
+        }
+    }
+
+    private appendPtrValToKeyBuf :: (buf: *List(u8), pv: *PtrVal) {
+        appendSortedU32ToBuf(buf, *pv.direct);
+        buf.append(';');
+        appendSortedU32ToBuf(buf, *pv.contained);
+        buf.append(';');
+        appendSortedU32ToBuf(buf, *pv.callables);
+        buf.append(';');
+        appendSortedU32ToBuf(buf, *pv.containedCallables);
+    }
+
+    private callableMentionsSite :: (w: *GlobalDepWalk, cid: u32, kind: DepCallableKind, modId: u32, nodeId: ast.NodeId) -> bool {
+        c : *DepCallable = *w.callables.items[cid as i64];
+        if c.kind == kind and c.modId == modId and c.nodeId == nodeId { return true; }
+        i : i64 = 0;
+        while i < c.captures.len {
+            cv : *PtrVal = *c.captures.items[i].val;
+            j : i64 = 0;
+            while j < cv.callables.len {
+                if callableMentionsSite(w, cv.callables.items[j], kind, modId, nodeId) { return true; }
+                j += 1;
+            }
+            j = 0;
+            while j < cv.containedCallables.len {
+                if callableMentionsSite(w, cv.containedCallables.items[j], kind, modId, nodeId) { return true; }
+                j += 1;
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    private internFnCallable :: (w: *GlobalDepWalk, fd: symbols.DeclEntry) -> u32 {
+        keyBuf := List(u8).withCapacity(24);
+        defer keyBuf.deinit();
+        ir_types.appendStr(*keyBuf, "fn:");
+        appendDeclKeyToBuf(*keyBuf, fd.modId, fd.nodeId);
+        if existing := w.callableMap.get(keyBuf.items) { return existing; }
+        cid := w.callables.len as u32;
+        w.callables.append(DepCallable{
+            kind = .fn_c,
+            modId = fd.modId,
+            scopeId = fd.scopeId,
+            nodeId = fd.nodeId,
+            key = cloneU8Buf(*keyBuf),
+        });
+        w.callableMap.put(w.callables.items[cid as i64].key.items, cid);
+        return cid;
+    }
+
+    private internLambdaCallable :: (w: *GlobalDepWalk, kind: DepCallableKind, modId: u32, scopeId: u32, nodeId: ast.NodeId, capNames: *List(string), capVals: *List(PtrVal)) -> u32 {
+        sanCaps := List(PtrBinding).withCapacity(capNames.len);
+        keyBuf := List(u8).withCapacity(32);
+        defer keyBuf.deinit();
+        ir_types.appendStr(*keyBuf, if kind == .jux_c then "jux:" else "lam:");
+        appendDeclKeyToBuf(*keyBuf, modId, nodeId);
+        i : i64 = 0;
+        while i < capNames.len {
+            b := PtrBinding{ name = capNames.items[i] };
+            src : *PtrVal = *capVals.items[i];
+            appendAllUniqueU32(*b.val.direct, *src.direct);
+            appendAllUniqueU32(*b.val.contained, *src.contained);
+            j : i64 = 0;
+            while j < src.callables.len {
+                subCid := src.callables.items[j];
+                if !callableMentionsSite(w, subCid, kind, modId, nodeId) {
+                    appendUniqueU32(*b.val.callables, subCid);
+                }
+                j += 1;
+            }
+            j = 0;
+            while j < src.containedCallables.len {
+                subCid := src.containedCallables.items[j];
+                if !callableMentionsSite(w, subCid, kind, modId, nodeId) {
+                    appendUniqueU32(*b.val.containedCallables, subCid);
+                }
+                j += 1;
+            }
+            keyBuf.append('|');
+            ir_types.appendStr(*keyBuf, b.name);
+            keyBuf.append('=');
+            appendPtrValToKeyBuf(*keyBuf, *b.val);
+            sanCaps.append(b);
+            i += 1;
+        }
+        if existing := w.callableMap.get(keyBuf.items) {
+            ci : i64 = 0;
+            while ci < sanCaps.len {
+                sanCaps.items[ci].deinit();
+                ci += 1;
+            }
+            sanCaps.deinit();
+            return existing;
+        }
+        cid := w.callables.len as u32;
+        w.callables.append(DepCallable{
+            kind = kind,
+            modId = modId,
+            scopeId = scopeId,
+            nodeId = nodeId,
+            key = cloneU8Buf(*keyBuf),
+            captures = sanCaps,
+        });
+        w.callableMap.put(w.callables.items[cid as i64].key.items, cid);
+        return cid;
     }
 
     private findActiveDepCall :: (w: *GlobalDepWalk, activeKey: string) -> ?i64 {
@@ -3194,6 +3381,10 @@ sema_lower :: scope {
             b.val.mergeFrom(v);
         }
         env.locals.append(b);
+    }
+
+    private pushLocalFnBinding :: (env: *PtrEnv, name: string, fnDecl: symbols.DeclEntry) {
+        env.locals.append(PtrBinding{ name = name, localFn = fnDecl });
     }
 
     private popLocalsTo :: (env: *PtrEnv, mark: i64) {
@@ -3279,11 +3470,19 @@ sema_lower :: scope {
         return null;
     }
 
+    private canWalkFnDecl :: (w: *GlobalDepWalk, fd: symbols.DeclEntry, fdecl: ast.FnDecl) -> bool {
+        if fdecl.linkage == .extern_link or fdecl.llvm_intrinsic != null { return false; }
+        if fdecl.type_params.len > 0 and w.ctx.graph.isStdlibModule(fd.modId) { return false; }
+        return true;
+    }
+
     private resolveCallFnDecl :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, scopeId: u32, env: *PtrEnv, calleeNid: ast.NodeId) -> ?symbols.DeclEntry {
         match tree.nodes.items[calleeNid].data {
             case .identifier: |idIdx| {
                 nm := tree.identifiers.items[idIdx].name;
-                if lookupLocalPtrs(env, nm) != null { return null; }
+                if li := lookupLocalPtrs(env, nm) {
+                    return env.locals.items[li].localFn;
+                }
                 if d := sema_types.resolveDeclName(ctx, scopeId, nm, true) {
                     if fd := sema_types.followDeclAlias(ctx, d) {
                         if fd.kind == .fn_d { return fd; }
@@ -3305,6 +3504,37 @@ sema_lower :: scope {
             else: {}
         }
         return null;
+    }
+
+    private isDepTypeConstructorCall :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, scopeId: u32, env: *PtrEnv, cIdx: u32) -> bool {
+        ca := tree.calls.items[cIdx as i64];
+        nmOpt : ?string = null;
+        match tree.nodes.items[ca.callee].data {
+            case .identifier: |idIdx| {
+                nm := tree.identifiers.items[idIdx].name;
+                if slice.equal(nm, "@int") or slice.equal(nm, "@Vector") or slice.equal(nm, "@pointeeType") or slice.equal(nm, "@Slice") {
+                    return true;
+                }
+                if lookupLocalPtrs(env, nm) != null { return false; }
+                nmOpt = nm;
+            }
+            case .type_expr: |teIdx| { nmOpt = tree.typeExprs.items[teIdx].name; }
+            case .field_access: |_| {
+                if root := rootIdentOfDotPath(tree, ca.callee) {
+                    if lookupLocalPtrs(env, root) != null { return false; }
+                }
+                nmOpt = sema_types.extractDotPath(tree, ca.callee);
+            }
+            else: {}
+        }
+        if nm := nmOpt {
+            if d := sema_types.resolveDeclName(ctx, scopeId, nm, true) {
+                if fd := sema_types.followDeclAlias(ctx, d) {
+                    return fd.kind == .struct_d or fd.kind == .enum_d or fd.kind == .union_d or fd.kind == .error_set_d or fd.kind == .interface_d or fd.kind == .open_set_d;
+                }
+            }
+        }
+        return false;
     }
 
     private walkCachedDeclExpr :: (w: *GlobalDepWalk, keyBuf: *List(u8), modId: u32, scopeId: u32, exprNid: ast.NodeId, expectedTyOpt: ?u32, inAddrOf: bool, outPtrs: ?*PtrVal) {
@@ -3342,10 +3572,68 @@ sema_lower :: scope {
         doneFrame.deinit();
     }
 
+    private bindCallArgsToParams :: (w: *GlobalDepWalk, ptree: *ast.Ast, calleeModId: u32, calleeScopeId: u32, paramsRange: ast.SliceRange, argPtrs: *List(PtrVal), argNames: *List(?string), outBound: *List(PtrVal)) {
+        argCount := argPtrs.len;
+        matchedArgs := List(bool).withCapacity(argCount);
+        mi : i64 = 0;
+        while mi < argCount { matchedArgs.append(false); mi += 1; }
+        pi : u32 = 0;
+        while pi < paramsRange.len {
+            p := ptree.params.items[(paramsRange.start + pi) as i64];
+            bp := PtrVal{};
+            matchedParam := false;
+            if p.is_variadic or p.is_pack {
+                ki : i64 = pi as i64;
+                while ki < argCount {
+                    if !matchedArgs.items[ki] and argNames.items[ki] == null {
+                        bp.mergeAllIntoContained(*argPtrs.items[ki]);
+                        matchedArgs.items[ki] = true;
+                        matchedParam = true;
+                    }
+                    ki += 1;
+                }
+            } else {
+                ki : i64 = 0;
+                while ki < argCount {
+                    if nm := argNames.items[ki] {
+                        if slice.equal(nm, p.name) {
+                            bp.mergeFrom(*argPtrs.items[ki]);
+                            matchedArgs.items[ki] = true;
+                            matchedParam = true;
+                        }
+                    }
+                    ki += 1;
+                }
+                if !matchedParam and (pi as i64) < argCount and argNames.items[pi as i64] == null {
+                    bp.mergeFrom(*argPtrs.items[pi as i64]);
+                    matchedArgs.items[pi as i64] = true;
+                    matchedParam = true;
+                }
+            }
+            if !matchedParam {
+                if defN := p.default_expr {
+                    defEnv := PtrEnv{};
+                    collectGlobalInitDepsInNode(w, calleeModId, calleeScopeId, defN, null, *defEnv, false, *bp, null);
+                    defEnv.deinit();
+                }
+            }
+            outBound.append(bp);
+            pi += 1;
+        }
+        mi = 0;
+        while mi < argCount {
+            if !matchedArgs.items[mi] {
+                w.recordAddrUseDeps(*argPtrs.items[mi]);
+            }
+            mi += 1;
+        }
+        matchedArgs.deinit();
+    }
+
     private walkCachedFnDecl :: (w: *GlobalDepWalk, fd: symbols.DeclEntry, fdecl: ast.FnDecl, boundParams: *List(PtrVal), outPtrs: ?*PtrVal) {
         activeKeyBuf := List(u8).withCapacity(24);
         defer activeKeyBuf.deinit();
-        ir_types.appendStr(*activeKeyBuf, "f:");
+        ir_types.appendStr(*activeKeyBuf, if w.softOnly then "s:f:" else "r:f:");
         appendDeclKeyToBuf(*activeKeyBuf, fd.modId, fd.nodeId);
 
         cacheKeyBuf := List(u8).withCapacity(32);
@@ -3361,9 +3649,7 @@ sema_lower :: scope {
             pi = 0;
             while pi < boundParams.len {
                 cacheKeyBuf.append('|');
-                appendSortedU32ToBuf(*cacheKeyBuf, *boundParams.items[pi].direct);
-                cacheKeyBuf.append(';');
-                appendSortedU32ToBuf(*cacheKeyBuf, *boundParams.items[pi].contained);
+                appendPtrValToKeyBuf(*cacheKeyBuf, *boundParams.items[pi]);
                 pi += 1;
             }
         }
@@ -3433,13 +3719,230 @@ sema_lower :: scope {
         doneFrame.deinit();
     }
 
+    private walkCachedLambdaLike :: (w: *GlobalDepWalk, cid: u32, kind: DepCallableKind, modId: u32, scopeId: u32, nodeId: ast.NodeId, paramsRange: ast.SliceRange, bodyNid: ast.NodeId, boundParams: *List(PtrVal), outPtrs: ?*PtrVal) {
+        activeKeyBuf := List(u8).withCapacity(24);
+        defer activeKeyBuf.deinit();
+        ir_types.appendStr(*activeKeyBuf, if w.softOnly then (if kind == .jux_c then "s:j:" else "s:l:") else (if kind == .jux_c then "r:j:" else "r:l:"));
+        appendDeclKeyToBuf(*activeKeyBuf, modId, nodeId);
+
+        cacheKeyBuf := List(u8).withCapacity(36);
+        defer cacheKeyBuf.deinit();
+        ir_types.appendStr(*cacheKeyBuf, activeKeyBuf.items);
+        cacheKeyBuf.append('@');
+        ir_types.appendU32(*cacheKeyBuf, cid);
+        anyParamPtr := false;
+        pi : i64 = 0;
+        while pi < boundParams.len {
+            if !boundParams.items[pi].isEmpty() { anyParamPtr = true; break; }
+            pi += 1;
+        }
+        if anyParamPtr {
+            pi = 0;
+            while pi < boundParams.len {
+                cacheKeyBuf.append('|');
+                appendPtrValToKeyBuf(*cacheKeyBuf, *boundParams.items[pi]);
+                pi += 1;
+            }
+        }
+
+        if ci := w.cacheMap.get(cacheKeyBuf.items) {
+            if op := outPtrs { op.mergeFrom(*w.cacheEntries.items[ci as i64].retVal); }
+            return;
+        }
+
+        capLen := w.callables.items[cid as i64].captures.len;
+        if targetIdx := findActiveDepCall(w, activeKeyBuf.items) {
+            noteActiveDepEdge(w, targetIdx);
+            ci : i64 = 0;
+            while ci < capLen and ci < w.activeCalls.items[targetIdx].paramPtrs.len {
+                dst : *PtrVal = *w.activeCalls.items[targetIdx].paramPtrs.items[ci];
+                beforeCount := dst.count();
+                dst.mergeFrom(*w.callables.items[cid as i64].captures.items[ci].val);
+                if dst.count() > beforeCount {
+                    w.activeCalls.items[targetIdx].paramsGrew = true;
+                }
+                ci += 1;
+            }
+            pi = 0;
+            while pi < boundParams.len and (capLen + pi) < w.activeCalls.items[targetIdx].paramPtrs.len {
+                dst : *PtrVal = *w.activeCalls.items[targetIdx].paramPtrs.items[capLen + pi];
+                beforeCount := dst.count();
+                dst.mergeFrom(*boundParams.items[pi]);
+                if dst.count() > beforeCount {
+                    w.activeCalls.items[targetIdx].paramsGrew = true;
+                }
+                pi += 1;
+            }
+            if op := outPtrs { op.mergeFrom(*w.activeCalls.items[targetIdx].retVal); }
+            return;
+        }
+
+        myIdx := w.activeCalls.len;
+        frameParams := List(PtrVal).withCapacity(capLen + boundParams.len);
+        ci : i64 = 0;
+        while ci < capLen {
+            copy := PtrVal{};
+            copy.mergeFrom(*w.callables.items[cid as i64].captures.items[ci].val);
+            frameParams.append(copy);
+            ci += 1;
+        }
+        pi = 0;
+        while pi < boundParams.len {
+            copy := PtrVal{};
+            copy.mergeFrom(*boundParams.items[pi]);
+            frameParams.append(copy);
+            pi += 1;
+        }
+        w.activeCalls.append(ActiveDepCall{
+            activeKey = cloneU8Buf(*activeKeyBuf),
+            paramPtrs = frameParams,
+            minDepIdx = myIdx,
+        });
+        ltree := w.ctx.treeOf(modId);
+        while true {
+            prevRet := w.activeCalls.items[myIdx].retVal.count();
+            w.activeCalls.items[myIdx].paramsGrew = false;
+            w.activeCalls.items[myIdx].hitWhileActive = false;
+            lamEnv := PtrEnv{};
+            ci = 0;
+            while ci < capLen {
+                cnm := w.callables.items[cid as i64].captures.items[ci].name;
+                pushLocalBinding(*lamEnv, cnm, *w.activeCalls.items[myIdx].paramPtrs.items[ci]);
+                ci += 1;
+            }
+            ui : u32 = 0;
+            while ui < paramsRange.len {
+                pnm := ltree.params.items[(paramsRange.start + ui) as i64].name;
+                pushLocalBinding(*lamEnv, pnm, *w.activeCalls.items[myIdx].paramPtrs.items[capLen + (ui as i64)]);
+                ui += 1;
+            }
+            iterRet := PtrVal{};
+            collectGlobalInitDepsInNode(w, modId, scopeId, bodyNid, null, *lamEnv, false, *iterRet, *iterRet);
+            lamEnv.deinit();
+            w.activeCalls.items[myIdx].retVal.mergeFrom(*iterRet);
+            iterRet.deinit();
+            if w.ctx.hasErr() { break; }
+            grewParams := w.activeCalls.items[myIdx].paramsGrew;
+            grewRet := w.activeCalls.items[myIdx].hitWhileActive and w.activeCalls.items[myIdx].retVal.count() > prevRet;
+            if !grewParams and !grewRet { break; }
+        }
+        doneFrame := w.activeCalls.pop()?!;
+        propagateMinDepToParent(w, doneFrame.minDepIdx);
+        if !w.ctx.hasErr() and doneFrame.minDepIdx == myIdx {
+            putDepCache(w, *cacheKeyBuf, *doneFrame.retVal);
+        }
+        if op := outPtrs { op.mergeFrom(*doneFrame.retVal); }
+        doneFrame.deinit();
+    }
+
+    private walkCallable :: (w: *GlobalDepWalk, cid: u32, argPtrs: *List(PtrVal), argNames: *List(?string), outPtrs: ?*PtrVal) {
+        cKind := w.callables.items[cid as i64].kind;
+        cModId := w.callables.items[cid as i64].modId;
+        cScopeId := w.callables.items[cid as i64].scopeId;
+        cNodeId := w.callables.items[cid as i64].nodeId;
+        ctree := w.ctx.treeOf(cModId);
+        if cKind == .fn_c {
+            match ctree.nodes.items[cNodeId].data {
+                case .fn_decl: |fIdx| {
+                    fdecl := ctree.fnDecls.items[fIdx];
+                    fd := symbols.DeclEntry{ kind = .fn_d, name = fdecl.name, modId = cModId, scopeId = cScopeId, nodeId = cNodeId };
+                    if !canWalkFnDecl(w, fd, fdecl) { return; }
+                    boundParams := List(PtrVal).withCapacity(fdecl.params.len as i64);
+                    bindCallArgsToParams(w, ctree, cModId, cScopeId, fdecl.params, argPtrs, argNames, *boundParams);
+                    walkCachedFnDecl(w, fd, fdecl, *boundParams, outPtrs);
+                    bi : i64 = 0;
+                    while bi < boundParams.len {
+                        boundParams.items[bi].deinit();
+                        bi += 1;
+                    }
+                    boundParams.deinit();
+                }
+                else: {}
+            }
+            return;
+        }
+        paramsRange := ast.SliceRange{};
+        bodyNid : ast.NodeId = 0;
+        hasBody := false;
+        if cKind == .lam_c {
+            match ctree.nodes.items[cNodeId].data {
+                case .lambda: |lIdx| {
+                    lam := ctree.lambdas.items[lIdx as i64];
+                    paramsRange = lam.params;
+                    bodyNid = lam.body;
+                    hasBody = true;
+                }
+                else: {}
+            }
+        } else {
+            match ctree.nodes.items[cNodeId].data {
+                case .juxtaposition: |jIdx| {
+                    jux := ctree.juxtapositions.items[jIdx as i64];
+                    paramsRange = jux.params;
+                    bodyNid = jux.block;
+                    hasBody = true;
+                }
+                else: {}
+            }
+        }
+        if !hasBody { return; }
+        boundParams := List(PtrVal).withCapacity(paramsRange.len as i64);
+        bindCallArgsToParams(w, ctree, cModId, cScopeId, paramsRange, argPtrs, argNames, *boundParams);
+        walkCachedLambdaLike(w, cid, cKind, cModId, cScopeId, cNodeId, paramsRange, bodyNid, *boundParams, outPtrs);
+        bi : i64 = 0;
+        while bi < boundParams.len {
+            boundParams.items[bi].deinit();
+            bi += 1;
+        }
+        boundParams.deinit();
+    }
+
+    private collectLambdaLikeDeps :: (w: *GlobalDepWalk, modId: u32, scopeId: u32, nid: ast.NodeId, kind: DepCallableKind, envRange: ast.SliceRange, env: *PtrEnv, outPtrs: ?*PtrVal, retPtrs: ?*PtrVal) {
+        tree := w.ctx.treeOf(modId);
+        capNames := List(string).withCapacity(envRange.len as i64);
+        capVals := List(PtrVal).withCapacity(envRange.len as i64);
+        ei : u32 = 0;
+        while ei < envRange.len {
+            ef := tree.envFields.items[(envRange.start + ei) as i64];
+            cv := PtrVal{};
+            collectGlobalInitDepsInNode(w, modId, scopeId, ef.value, null, env, false, *cv, retPtrs);
+            capNames.append(ef.name);
+            capVals.append(cv);
+            ei += 1;
+        }
+        cid := internLambdaCallable(w, kind, modId, scopeId, nid, *capNames, *capVals);
+        ci : i64 = 0;
+        while ci < capVals.len {
+            capVals.items[ci].deinit();
+            ci += 1;
+        }
+        capVals.deinit();
+        capNames.deinit();
+
+        emptyArgs := List(PtrVal){};
+        emptyNames := List(?string){};
+        lamRet := PtrVal{};
+        savedSoft := w.softOnly;
+        w.softOnly = true;
+        walkCallable(w, cid, *emptyArgs, *emptyNames, *lamRet);
+        w.softOnly = savedSoft;
+        emptyArgs.deinit();
+        emptyNames.deinit();
+
+        if op := outPtrs {
+            appendUniqueU32(*op.callables, cid);
+            op.mergeAllIntoContained(*lamRet);
+        }
+        lamRet.deinit();
+    }
+
     private recordGlobalDep :: (w: *GlobalDepWalk, fd: symbols.DeclEntry, inAddrOf: bool, outPtrs: ?*PtrVal) {
         depGid := sema_decl.ensureGlobal(w.ctx, fd.modId, fd.scopeId, fd.nodeId) ?? return;
         if inAddrOf {
-            appendUniqueU32(*w.deps.addrDeps, depGid);
+            w.recordAddrDep(depGid);
             if op := outPtrs { appendUniqueU32(*op.direct, depGid); }
         } else {
-            appendUniqueU32(*w.deps.readDeps, depGid);
+            w.recordReadDep(depGid);
         }
         if w.ctx.globals.items[depGid].initDone {
             gtree := w.ctx.treeOf(fd.modId);
@@ -3452,7 +3955,7 @@ sema_lower :: scope {
             if iv := initOpt {
                 keyBuf := List(u8).withCapacity(24);
                 defer keyBuf.deinit();
-                ir_types.appendStr(*keyBuf, "v:");
+                ir_types.appendStr(*keyBuf, if w.softOnly then "s:v:" else "r:v:");
                 appendDeclKeyToBuf(*keyBuf, fd.modId, fd.nodeId);
                 subOut : ?*PtrVal = if !inAddrOf then outPtrs else null;
                 walkCachedDeclExpr(w, *keyBuf, fd.modId, fd.scopeId, iv, w.ctx.globals.items[depGid].ty, false, subOut);
@@ -3469,7 +3972,7 @@ sema_lower :: scope {
                 case .const_decl: |cdIdx| {
                     keyBuf := List(u8).withCapacity(32);
                     defer keyBuf.deinit();
-                    ir_types.appendStr(*keyBuf, if inAddrOf then "c1:" else "c0:");
+                    ir_types.appendStr(*keyBuf, if w.softOnly then (if inAddrOf then "s:c1:" else "s:c0:") else (if inAddrOf then "r:c1:" else "r:c0:"));
                     if et := expectedTyOpt {
                         ir_types.appendU32(*keyBuf, et);
                     } else {
@@ -3486,20 +3989,22 @@ sema_lower :: scope {
             match ftree.nodes.items[fd.nodeId].data {
                 case .fn_decl: |fIdx| {
                     fdecl := ftree.fnDecls.items[fIdx];
-                    if fdecl.type_params.len == 0 and fdecl.linkage != .extern_link {
-                        emptyParams := List(PtrVal).withCapacity(fdecl.params.len as i64);
-                        pi : u32 = 0;
-                        while pi < fdecl.params.len {
-                            emptyParams.append(PtrVal{});
-                            pi += 1;
+                    if canWalkFnDecl(w, fd, fdecl) {
+                        cid := internFnCallable(w, fd);
+                        emptyArgs := List(PtrVal){};
+                        emptyNames := List(?string){};
+                        fnRet := PtrVal{};
+                        savedSoft := w.softOnly;
+                        w.softOnly = true;
+                        walkCallable(w, cid, *emptyArgs, *emptyNames, *fnRet);
+                        w.softOnly = savedSoft;
+                        emptyArgs.deinit();
+                        emptyNames.deinit();
+                        if op := outPtrs {
+                            appendUniqueU32(*op.callables, cid);
+                            op.mergeAllIntoContained(*fnRet);
                         }
-                        walkCachedFnDecl(w, fd, fdecl, *emptyParams, null);
-                        ei : i64 = 0;
-                        while ei < emptyParams.len {
-                            emptyParams.items[ei].deinit();
-                            ei += 1;
-                        }
-                        emptyParams.deinit();
+                        fnRet.deinit();
                     }
                 }
                 else: {}
@@ -3578,8 +4083,9 @@ sema_lower :: scope {
 
     private collectGlobalInitDepsForTypeDefault :: (w: *GlobalDepWalk, ty: u32) {
         if w.ctx.hasErr() { return; }
-        if hasU32InList(*w.visitedTypes, ty) { return; }
-        w.visitedTypes.append(ty);
+        vList : *List(u32) = if w.softOnly then *w.softVisitedTypes else *w.visitedTypes;
+        if hasU32InList(vList, ty) { return; }
+        vList.append(ty);
         tt := *w.ctx.irMod.types;
         if hit := sema_iface.findDefaultImplMethod(w.ctx, ty) {
             hitSub := hit.subst;
@@ -3615,12 +4121,14 @@ sema_lower :: scope {
         tree := w.ctx.treeOf(modId);
         tt := *w.ctx.irMod.types;
         sl := tree.structLiterals.items[slIdx];
+        litPtrs := PtrVal{};
+        defer litPtrs.deinit();
         ii : u32 = 0;
         while ii < sl.field_inits.len {
             fin := tree.fieldInits.items[sl.field_inits.start + ii];
             fPtrs := PtrVal{};
             collectGlobalInitDepsInNode(w, modId, scopeId, fin.value, null, env, false, *fPtrs, retPtrs);
-            if op := outPtrs { op.mergeAllIntoContained(*fPtrs); }
+            litPtrs.mergeAllIntoContained(*fPtrs);
             if tp := targetPrefix {
                 if fnm := fin.name {
                     recordFieldInitPtrs(env, concat(tp, concat(".", fnm)), *fPtrs);
@@ -3629,9 +4137,10 @@ sema_lower :: scope {
             fPtrs.deinit();
             ii += 1;
         }
+        if op := outPtrs { op.mergeFrom(*litPtrs); }
         if ib := sl.init_block {
             mark := env.locals.len;
-            if sNm := sl.init_block_self { pushLocalBinding(env, sNm, null); }
+            pushLocalBinding(env, sl.init_block_self ?? "self", *litPtrs);
             collectGlobalInitDepsInNode(w, modId, scopeId, ib, null, env, false, null, retPtrs);
             popLocalsTo(env, mark);
         }
@@ -3660,10 +4169,128 @@ sema_lower :: scope {
         }
     }
 
-    private collectJuxtapositionDeps :: (w: *GlobalDepWalk, modId: u32, scopeId: u32, jIdx: u32, expectedTyOpt: ?u32, env: *PtrEnv, targetPrefix: ?string, outPtrs: ?*PtrVal, retPtrs: ?*PtrVal) {
+    private collectCallDeps :: (w: *GlobalDepWalk, modId: u32, scopeId: u32, cIdx: u32, env: *PtrEnv, extraArgOpt: ?*PtrVal, outPtrs: ?*PtrVal, retPtrs: ?*PtrVal) {
+        tree := w.ctx.treeOf(modId);
+        ca := tree.calls.items[cIdx];
+        extraCount : i64 = if extraArgOpt != null then 1 else 0;
+        argCount := (ca.args.len as i64) + extraCount;
+        argPtrs := List(PtrVal).withCapacity(argCount);
+        argNames := List(?string).withCapacity(argCount);
+        anyArgPtr := false;
+        ai : u32 = 0;
+        while ai < ca.args.len {
+            an := tree.nodeIds.items[ca.args.start + ai];
+            ap := PtrVal{};
+            aname : ?string = null;
+            match tree.nodes.items[an].data {
+                case .named_arg: |nIdx| {
+                    na := tree.namedArgs.items[nIdx];
+                    aname = na.name;
+                    collectGlobalInitDepsInNode(w, modId, scopeId, na.value, null, env, false, *ap, retPtrs);
+                }
+                else: {
+                    collectGlobalInitDepsInNode(w, modId, scopeId, an, null, env, false, *ap, retPtrs);
+                }
+            }
+            if !ap.isEmpty() { anyArgPtr = true; }
+            argPtrs.append(ap);
+            argNames.append(aname);
+            ai += 1;
+        }
+        if ea := extraArgOpt {
+            copy := PtrVal{};
+            copy.mergeFrom(ea);
+            if !copy.isEmpty() { anyArgPtr = true; }
+            argPtrs.append(copy);
+            argNames.append(null);
+        }
+        resolvedStaticFn := false;
+        match tree.nodes.items[ca.callee].data {
+            case .identifier: |idIdx| {
+                if slice.equal(tree.identifiers.items[idIdx].name, "@reinterpret") and argCount >= 2 {
+                    resolvedStaticFn = true;
+                    if op := outPtrs { op.mergeFrom(*argPtrs.items[1]); }
+                }
+            }
+            else: {}
+        }
+        if !resolvedStaticFn {
+            if fd := resolveCallFnDecl(w.ctx, tree, scopeId, env, ca.callee) {
+                if w.ctx.isStdModulePath(fd.modId, "modules/std/mem.sx") and slice.equal(fd.name, "closure") {
+                    resolvedStaticFn = true;
+                    if argCount > 0 {
+                        if op := outPtrs { op.mergeFrom(*argPtrs.items[0]); }
+                    }
+                } else {
+                    ftree := w.ctx.treeOf(fd.modId);
+                    match ftree.nodes.items[fd.nodeId].data {
+                        case .fn_decl: |fIdx| {
+                            fdecl := ftree.fnDecls.items[fIdx];
+                            if canWalkFnDecl(w, fd, fdecl) {
+                                resolvedStaticFn = true;
+                                boundParams := List(PtrVal).withCapacity(fdecl.params.len as i64);
+                                bindCallArgsToParams(w, ftree, fd.modId, fd.scopeId, fdecl.params, *argPtrs, *argNames, *boundParams);
+                                walkCachedFnDecl(w, fd, fdecl, *boundParams, outPtrs);
+                                bi : i64 = 0;
+                                while bi < boundParams.len {
+                                    boundParams.items[bi].deinit();
+                                    bi += 1;
+                                }
+                                boundParams.deinit();
+                            }
+                        }
+                        else: {}
+                    }
+                }
+            }
+        }
+        if !resolvedStaticFn {
+            calleePtrs := PtrVal{};
+            collectGlobalInitDepsInNode(w, modId, scopeId, ca.callee, null, env, false, *calleePtrs, retPtrs);
+            w.recordAddrUseDeps(*calleePtrs);
+            if calleePtrs.callables.len > 0 {
+                ci : i64 = 0;
+                while ci < calleePtrs.callables.len {
+                    walkCallable(w, calleePtrs.callables.items[ci], *argPtrs, *argNames, outPtrs);
+                    ci += 1;
+                }
+            } else if op := outPtrs {
+                op.unpackContainedFrom(*calleePtrs);
+            }
+            calleePtrs.deinit();
+            if anyArgPtr {
+                ki : i64 = 0;
+                while ki < argCount {
+                    w.recordAddrUseDeps(*argPtrs.items[ki]);
+                    ki += 1;
+                }
+            }
+        }
+        ki : i64 = 0;
+        while ki < argPtrs.len {
+            argPtrs.items[ki].deinit();
+            ki += 1;
+        }
+        argPtrs.deinit();
+        argNames.deinit();
+    }
+
+    private collectJuxtapositionDeps :: (w: *GlobalDepWalk, modId: u32, scopeId: u32, juxNid: ast.NodeId, jIdx: u32, expectedTyOpt: ?u32, env: *PtrEnv, targetPrefix: ?string, outPtrs: ?*PtrVal, retPtrs: ?*PtrVal) {
         tree := w.ctx.treeOf(modId);
         tt := *w.ctx.irMod.types;
         jux := tree.juxtapositions.items[jIdx];
+        match tree.nodes.items[jux.expr].data {
+            case .call: |cIdx| {
+                if !isDepTypeConstructorCall(w.ctx, tree, scopeId, env, cIdx) {
+                    trailPtrs := PtrVal{};
+                    collectLambdaLikeDeps(w, modId, scopeId, juxNid, .jux_c, jux.env, env, *trailPtrs, retPtrs);
+                    collectCallDeps(w, modId, scopeId, cIdx, env, *trailPtrs, outPtrs, retPtrs);
+                    trailPtrs.deinit();
+                    return;
+                }
+            }
+            else: {}
+        }
         emptySub := sema_ctx.TypeSubst{};
         savedErr := w.ctx.errMsg;
         jTy : ?u32 = sema_types.resolveConcreteType(w.ctx, modId, scopeId, jux.expr, *emptySub);
@@ -3672,6 +4299,8 @@ sema_lower :: scope {
             jTy = expectedTyOpt;
         }
         handledStructBlock := false;
+        litPtrs := PtrVal{};
+        defer litPtrs.deinit();
         if !jux.has_header {
             if jt := jTy {
                 tr := tt.types.items[jt];
@@ -3705,7 +4334,7 @@ sema_lower :: scope {
                                             }
                                             fPtrs := PtrVal{};
                                             collectGlobalInitDepsInNode(w, modId, scopeId, asg.value, null, env, false, *fPtrs, retPtrs);
-                                            if op := outPtrs { op.mergeAllIntoContained(*fPtrs); }
+                                            litPtrs.mergeAllIntoContained(*fPtrs);
                                             if tp := targetPrefix {
                                                 recordFieldInitPtrs(env, concat(tp, concat(".", fnm)), *fPtrs);
                                             }
@@ -3718,13 +4347,13 @@ sema_lower :: scope {
                                         hasSpread = true;
                                         sPtrs := PtrVal{};
                                         collectGlobalInitDepsInNode(w, modId, scopeId, inner, null, env, false, *sPtrs, retPtrs);
-                                        if op := outPtrs { op.mergeAllIntoContained(*sPtrs); }
+                                        litPtrs.mergeAllIntoContained(*sPtrs);
                                         sPtrs.deinit();
                                     }
                                     else: {
                                         fPtrs := PtrVal{};
                                         collectGlobalInitDepsInNode(w, modId, scopeId, sn, null, env, false, *fPtrs, retPtrs);
-                                        if op := outPtrs { op.mergeAllIntoContained(*fPtrs); }
+                                        litPtrs.mergeAllIntoContained(*fPtrs);
                                         fnmOpt : ?string = null;
                                         match tree.nodes.items[sn].data {
                                             case .identifier: |idIdx| {
@@ -3762,16 +4391,17 @@ sema_lower :: scope {
         if !handledStructBlock {
             match tree.nodes.items[jux.block].data {
                 case .struct_literal: |slIdx| {
-                    collectStructLiteralDeps(w, modId, scopeId, slIdx, jTy, env, targetPrefix, outPtrs, retPtrs);
+                    collectStructLiteralDeps(w, modId, scopeId, slIdx, jTy, env, targetPrefix, *litPtrs, retPtrs);
                 }
                 else: {
-                    collectGlobalInitDepsInNode(w, modId, scopeId, jux.block, jTy, env, false, outPtrs, retPtrs);
+                    collectGlobalInitDepsInNode(w, modId, scopeId, jux.block, jTy, env, false, *litPtrs, retPtrs);
                 }
             }
         }
+        if op := outPtrs { op.mergeFrom(*litPtrs); }
         if ib := jux.init_block {
             mark := env.locals.len;
-            if sNm := jux.init_block_self { pushLocalBinding(env, sNm, null); }
+            pushLocalBinding(env, jux.init_block_self ?? "self", *litPtrs);
             collectGlobalInitDepsInNode(w, modId, scopeId, ib, null, env, false, null, retPtrs);
             popLocalsTo(env, mark);
         }
@@ -3786,7 +4416,7 @@ sema_lower :: scope {
                     return;
                 }
                 case .juxtaposition: |jIdx| {
-                    collectJuxtapositionDeps(w, modId, scopeId, jIdx, null, env, targetPrefix, valPtrs, retPtrs);
+                    collectJuxtapositionDeps(w, modId, scopeId, valNode, jIdx, null, env, targetPrefix, valPtrs, retPtrs);
                     return;
                 }
                 else: {}
@@ -3815,11 +4445,16 @@ sema_lower :: scope {
                     collectGlobalInitDepsInNode(w, modId, scopeId, uo.operand, null, env, true, outPtrs, retPtrs);
                     return;
                 }
-                collectGlobalInitDepsInNode(w, modId, scopeId, uo.operand, null, env, false, null, retPtrs);
+                subOut : ?*PtrVal = if uo.op == .xx_op then outPtrs else null;
+                collectGlobalInitDepsInNode(w, modId, scopeId, uo.operand, null, env, false, subOut, retPtrs);
             }
             case .identifier: |idIdx| {
                 nm := tree.identifiers.items[idIdx].name;
                 if li := lookupLocalPtrs(env, nm) {
+                    if lf := env.locals.items[li].localFn {
+                        collectGlobalInitDepsForDecl(w, lf, expectedTyOpt, inAddrOf, outPtrs);
+                        return;
+                    }
                     if op := outPtrs { op.mergeFrom(*env.locals.items[li].val); }
                     return;
                 }
@@ -3862,10 +4497,11 @@ sema_lower :: scope {
                         }
                         if !matchedField {
                             appendAllUniqueU32(*op.contained, *objPtrs.contained);
+                            appendAllUniqueU32(*op.containedCallables, *objPtrs.containedCallables);
                         }
                     }
                 } else {
-                    appendAllUniqueU32(*w.deps.readDeps, *objPtrs.direct);
+                    w.recordReadDeps(*objPtrs.direct);
                     if op := outPtrs {
                         matchedField := false;
                         if path := pathOpt {
@@ -3875,8 +4511,7 @@ sema_lower :: scope {
                             }
                         }
                         if !matchedField {
-                            appendAllUniqueU32(*op.direct, *objPtrs.contained);
-                            appendAllUniqueU32(*op.contained, *objPtrs.contained);
+                            op.unpackContainedFrom(*objPtrs);
                         }
                     }
                 }
@@ -3890,13 +4525,23 @@ sema_lower :: scope {
                 collectStructLiteralDeps(w, modId, scopeId, slIdx, expectedTyOpt, env, null, outPtrs, retPtrs);
             }
             case .juxtaposition: |jIdx| {
-                collectJuxtapositionDeps(w, modId, scopeId, jIdx, expectedTyOpt, env, null, outPtrs, retPtrs);
+                collectJuxtapositionDeps(w, modId, scopeId, nid, jIdx, expectedTyOpt, env, null, outPtrs, retPtrs);
+            }
+            case .lambda: |lamIdx| {
+                lam := tree.lambdas.items[lamIdx as i64];
+                collectLambdaLikeDeps(w, modId, scopeId, nid, .lam_c, lam.env, env, outPtrs, retPtrs);
             }
             case .self_block: |sbIdx| {
                 sb := tree.selfBlocks.items[sbIdx];
-                collectGlobalInitDepsInNode(w, modId, scopeId, sb.operand, expectedTyOpt, env, false, outPtrs, retPtrs);
+                opPtrs := PtrVal{};
+                defer opPtrs.deinit();
+                collectGlobalInitDepsInNode(w, modId, scopeId, sb.operand, expectedTyOpt, env, false, *opPtrs, retPtrs);
+                if op := outPtrs { op.mergeFrom(*opPtrs); }
                 mark := env.locals.len;
-                pushLocalBinding(env, sb.binder, null);
+                bindPtrs := PtrVal{};
+                bindPtrs.mergeAllIntoContained(*opPtrs);
+                pushLocalBinding(env, sb.binder, *bindPtrs);
+                bindPtrs.deinit();
                 collectGlobalInitDepsInNode(w, modId, scopeId, sb.block, null, env, false, null, retPtrs);
                 popLocalsTo(env, mark);
             }
@@ -3965,6 +4610,9 @@ sema_lower :: scope {
                 ai : u32 = 0;
                 while ai < me.arms.len {
                     arm := tree.matchArms.items[me.arms.start + ai];
+                    if pat := arm.pattern {
+                        collectGlobalInitDepsInNode(w, modId, scopeId, pat, null, env, false, null, retPtrs);
+                    }
                     mark := env.locals.len;
                     if cap := arm.capture { pushLocalBinding(env, cap, *subjPtrs); }
                     collectGlobalInitDepsInNode(w, modId, scopeId, arm.body, expectedTyOpt, env, inAddrOf, outPtrs, retPtrs);
@@ -3973,106 +4621,7 @@ sema_lower :: scope {
                 }
             }
             case .call: |cIdx| {
-                ca := tree.calls.items[cIdx];
-                argCount := ca.args.len as i64;
-                argPtrs := List(PtrVal).withCapacity(argCount);
-                argNames := List(?string).withCapacity(argCount);
-                anyArgPtr := false;
-                ai : u32 = 0;
-                while ai < ca.args.len {
-                    an := tree.nodeIds.items[ca.args.start + ai];
-                    ap := PtrVal{};
-                    aname : ?string = null;
-                    match tree.nodes.items[an].data {
-                        case .named_arg: |nIdx| {
-                            na := tree.namedArgs.items[nIdx];
-                            aname = na.name;
-                            collectGlobalInitDepsInNode(w, modId, scopeId, na.value, null, env, false, *ap, retPtrs);
-                        }
-                        else: {
-                            collectGlobalInitDepsInNode(w, modId, scopeId, an, null, env, false, *ap, retPtrs);
-                        }
-                    }
-                    if !ap.isEmpty() { anyArgPtr = true; }
-                    argPtrs.append(ap);
-                    argNames.append(aname);
-                    ai += 1;
-                }
-                resolvedStaticFn := false;
-                if fd := resolveCallFnDecl(w.ctx, tree, scopeId, env, ca.callee) {
-                    ftree := w.ctx.treeOf(fd.modId);
-                    match ftree.nodes.items[fd.nodeId].data {
-                        case .fn_decl: |fIdx| {
-                            fdecl := ftree.fnDecls.items[fIdx];
-                            if fdecl.type_params.len == 0 and fdecl.linkage != .extern_link {
-                                resolvedStaticFn = true;
-                                boundParams := List(PtrVal).withCapacity(fdecl.params.len as i64);
-                                matchedArgs := List(bool).withCapacity(argCount);
-                                mi : i64 = 0;
-                                while mi < argCount { matchedArgs.append(false); mi += 1; }
-                                pi : u32 = 0;
-                                while pi < fdecl.params.len {
-                                    pnm := ftree.params.items[fdecl.params.start + pi].name;
-                                    bp := PtrVal{};
-                                    matchedNamed := false;
-                                    ki : i64 = 0;
-                                    while ki < argCount {
-                                        if nm := argNames.items[ki] {
-                                            if slice.equal(nm, pnm) {
-                                                bp.mergeFrom(*argPtrs.items[ki]);
-                                                matchedArgs.items[ki] = true;
-                                                matchedNamed = true;
-                                            }
-                                        }
-                                        ki += 1;
-                                    }
-                                    if !matchedNamed and (pi as i64) < argCount and argNames.items[pi as i64] == null {
-                                        bp.mergeFrom(*argPtrs.items[pi as i64]);
-                                        matchedArgs.items[pi as i64] = true;
-                                    }
-                                    boundParams.append(bp);
-                                    pi += 1;
-                                }
-                                mi = 0;
-                                while mi < argCount {
-                                    if !matchedArgs.items[mi] {
-                                        argPtrs.items[mi].appendAllTo(*w.deps.addrUseDeps);
-                                    }
-                                    mi += 1;
-                                }
-                                matchedArgs.deinit();
-                                walkCachedFnDecl(w, fd, fdecl, *boundParams, outPtrs);
-                                bi : i64 = 0;
-                                while bi < boundParams.len {
-                                    boundParams.items[bi].deinit();
-                                    bi += 1;
-                                }
-                                boundParams.deinit();
-                            }
-                        }
-                        else: {}
-                    }
-                }
-                if !resolvedStaticFn {
-                    calleePtrs := PtrVal{};
-                    collectGlobalInitDepsInNode(w, modId, scopeId, ca.callee, null, env, false, *calleePtrs, retPtrs);
-                    calleePtrs.appendAllTo(*w.deps.addrUseDeps);
-                    calleePtrs.deinit();
-                    if anyArgPtr {
-                        ki : i64 = 0;
-                        while ki < argCount {
-                            argPtrs.items[ki].appendAllTo(*w.deps.addrUseDeps);
-                            ki += 1;
-                        }
-                    }
-                }
-                ki : i64 = 0;
-                while ki < argPtrs.len {
-                    argPtrs.items[ki].deinit();
-                    ki += 1;
-                }
-                argPtrs.deinit();
-                argNames.deinit();
+                collectCallDeps(w, modId, scopeId, cIdx, env, null, outPtrs, retPtrs);
             }
             case .named_arg: |nIdx| {
                 collectGlobalInitDepsInNode(w, modId, scopeId, tree.namedArgs.items[nIdx].value, null, env, false, outPtrs, retPtrs);
@@ -4085,10 +4634,9 @@ sema_lower :: scope {
                 if inAddrOf {
                     if op := outPtrs { op.mergeFrom(*objPtrs); }
                 } else {
-                    appendAllUniqueU32(*w.deps.readDeps, *objPtrs.direct);
+                    w.recordReadDeps(*objPtrs.direct);
                     if op := outPtrs {
-                        appendAllUniqueU32(*op.direct, *objPtrs.contained);
-                        appendAllUniqueU32(*op.contained, *objPtrs.contained);
+                        op.unpackContainedFrom(*objPtrs);
                     }
                 }
                 collectGlobalInitDepsInNode(w, modId, scopeId, ix.index, null, env, false, null, retPtrs);
@@ -4121,10 +4669,36 @@ sema_lower :: scope {
                         }
                         case .const_decl: |cIdx| {
                             cd := tree.constDecls.items[cIdx];
-                            valPtrs := PtrVal{};
-                            defer valPtrs.deinit();
-                            collectInitValueForTarget(w, modId, scopeId, cd.value, env, cd.name, *valPtrs, retPtrs);
-                            pushLocalBinding(env, cd.name, *valPtrs);
+                            isLocalFn := false;
+                            match tree.nodes.items[cd.value].data {
+                                case .fn_decl: |_| {
+                                    isLocalFn = true;
+                                    pushLocalFnBinding(env, cd.name, symbols.DeclEntry{
+                                        kind = .fn_d,
+                                        name = cd.name,
+                                        modId = modId,
+                                        scopeId = scopeId,
+                                        nodeId = cd.value,
+                                    });
+                                }
+                                else: {}
+                            }
+                            if !isLocalFn {
+                                valPtrs := PtrVal{};
+                                defer valPtrs.deinit();
+                                collectInitValueForTarget(w, modId, scopeId, cd.value, env, cd.name, *valPtrs, retPtrs);
+                                pushLocalBinding(env, cd.name, *valPtrs);
+                            }
+                        }
+                        case .fn_decl: |fIdx| {
+                            fnName := tree.fnDecls.items[fIdx].name;
+                            pushLocalFnBinding(env, fnName, symbols.DeclEntry{
+                                kind = .fn_d,
+                                name = fnName,
+                                modId = modId,
+                                scopeId = scopeId,
+                                nodeId = sn,
+                            });
                         }
                         case .destructure_decl: |dIdx| {
                             dd := tree.destructureDecls.items[dIdx];
@@ -4177,8 +4751,7 @@ sema_lower :: scope {
                                 valPtrs := PtrVal{};
                                 collectGlobalInitDepsInNode(w, modId, scopeId, dd.value, null, env, false, *valPtrs, retPtrs);
                                 elemPtrs := PtrVal{};
-                                appendAllUniqueU32(*elemPtrs.direct, *valPtrs.contained);
-                                appendAllUniqueU32(*elemPtrs.contained, *valPtrs.contained);
+                                elemPtrs.unpackContainedFrom(*valPtrs);
                                 di : u32 = 0;
                                 while di < dd.names.len {
                                     pushLocalBinding(env, tree.strings.items[(dd.names.start + di) as i64], *elemPtrs);
@@ -4261,8 +4834,7 @@ sema_lower :: scope {
                         valPtrs := PtrVal{};
                         collectGlobalInitDepsInNode(w, modId, scopeId, vn, null, env, false, *valPtrs, retPtrs);
                         elemPtrs := PtrVal{};
-                        appendAllUniqueU32(*elemPtrs.direct, *valPtrs.contained);
-                        appendAllUniqueU32(*elemPtrs.contained, *valPtrs.contained);
+                        elemPtrs.unpackContainedFrom(*valPtrs);
                         ti = 0;
                         while ti < ma.targets.len {
                             recordAssignedTargetPtrs(tree, env, tree.nodeIds.items[ma.targets.start + ti], *elemPtrs);
@@ -4314,7 +4886,7 @@ sema_lower :: scope {
                     it := tree.forIterables.items[fe.iterables.start + ii];
                     ip := PtrVal{};
                     collectGlobalInitDepsInNode(w, modId, scopeId, it.expr, null, env, false, *ip, retPtrs);
-                    appendAllUniqueU32(*w.deps.readDeps, *ip.direct);
+                    w.recordReadDeps(*ip.direct);
                     if re := it.range_end {
                         collectGlobalInitDepsInNode(w, modId, scopeId, re, null, env, false, null, retPtrs);
                     }
@@ -4330,9 +4902,9 @@ sema_lower :: scope {
                         src : *PtrVal = *iterPtrs.items[ci as i64];
                         if cap.by_ref {
                             appendAllUniqueU32(*capPtrs.contained, *src.contained);
+                            appendAllUniqueU32(*capPtrs.containedCallables, *src.containedCallables);
                         } else {
-                            appendAllUniqueU32(*capPtrs.direct, *src.contained);
-                            appendAllUniqueU32(*capPtrs.contained, *src.contained);
+                            capPtrs.unpackContainedFrom(src);
                         }
                     }
                     pushLocalBinding(env, cap.name, *capPtrs);
@@ -4365,10 +4937,9 @@ sema_lower :: scope {
                 if inAddrOf {
                     if op := outPtrs { op.mergeFrom(*innerPtrs); }
                 } else {
-                    appendAllUniqueU32(*w.deps.readDeps, *innerPtrs.direct);
+                    w.recordReadDeps(*innerPtrs.direct);
                     if op := outPtrs {
-                        appendAllUniqueU32(*op.direct, *innerPtrs.contained);
-                        appendAllUniqueU32(*op.contained, *innerPtrs.contained);
+                        op.unpackContainedFrom(*innerPtrs);
                     }
                 }
             }
@@ -4379,7 +4950,10 @@ sema_lower :: scope {
             case .catch_expr: |cIdx| {
                 ce := tree.catchExprs.items[cIdx];
                 collectGlobalInitDepsInNode(w, modId, scopeId, ce.operand, null, env, false, outPtrs, retPtrs);
+                mark := env.locals.len;
+                if bn := ce.binding { pushLocalBinding(env, bn, null); }
                 collectGlobalInitDepsInNode(w, modId, scopeId, ce.body, expectedTyOpt, env, false, outPtrs, retPtrs);
+                popLocalsTo(env, mark);
             }
             case .defer_stmt: |inner| { collectGlobalInitDepsInNode(w, modId, scopeId, inner, null, env, false, null, retPtrs); }
             case .push_stmt: |pIdx| {
