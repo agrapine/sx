@@ -365,7 +365,7 @@ fn printInst(instruction: *const Inst, ref_idx: u32, tt: *const TypeTable, write
             switch (c.dispatch) {
                 .instance => |i| try writer.print(" target=%{d}", .{i.receiver.index()}),
                 .static => |s| try writer.print(" target=%{d}", .{s.class.index()}),
-                .class_static => |key| try writer.print(" class={s}", .{key.class_path}),
+                .class_static => |key| try writer.print(" class={s}", .{key.class_path.?}),
                 .nonvirtual => |n| try writer.print(" target=%{d} class={s}", .{ n.receiver.index(), n.class_path }),
                 .constructor => |path| try writer.print(" class={s}", .{path}),
             }
