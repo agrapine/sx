@@ -611,6 +611,59 @@ main :: () -> i32 {
 }
 EOF
 
+cat > "$NEG/pack_elem_field_read.sx" << 'EOF'
+@import "modules/std.sx";
+Show :: constraint { show :: (self: *Self) -> i64; }
+IntBox :: struct { v: i64 = 5; }
+impl Show for IntBox { show :: (self: *IntBox) -> i64 { self.v } }
+leak :: (..$xs/Show) -> i64 { xs[0].v }
+main :: () -> i32 { _ = leak(IntBox{}); 0 }
+EOF
+
+cat > "$NEG/pack_capture_field_read.sx" << 'EOF'
+@import "modules/std.sx";
+Show :: constraint { show :: (self: *Self) -> i64; }
+IntBox :: struct { v: i64 = 5; }
+impl Show for IntBox { show :: (self: *IntBox) -> i64 { self.v } }
+leak :: (..$xs/Show) -> i64 {
+    sum : i64 = 0;
+    inline for x in xs { sum += x.v; }
+    sum
+}
+main :: () -> i32 { _ = leak(IntBox{}); 0 }
+EOF
+
+cat > "$NEG/pack_elem_field_assign.sx" << 'EOF'
+@import "modules/std.sx";
+Show :: constraint { show :: (self: *Self) -> i64; }
+IntBox :: struct { v: i64 = 5; }
+impl Show for IntBox { show :: (self: *IntBox) -> i64 { self.v } }
+mutate :: (..$xs/Show) { xs[0].v = 3; }
+main :: () -> i32 { mutate(IntBox{}); 0 }
+EOF
+
+cat > "$NEG/defer_reassigned_proof.sx" << 'EOF'
+@import "modules/std.sx";
+use :: (s: string) { _ = s; }
+pick :: (k: i64) -> ?string { if k == 0 { return null; } return "ok"; }
+f :: (a: ?string) {
+    if a == null { return; }
+    defer use(a);
+    a = pick(0);
+}
+main :: () -> i32 { f("hi"); 0 }
+EOF
+
+cat > "$NEG/nested_opt_variant_brace.sx" << 'EOF'
+@import "modules/std.sx";
+Sh :: enum { none; at: i64; }
+main :: () -> i32 {
+    oo : ?(?Sh) = .at{ 6 };
+    _ = oo;
+    0
+}
+EOF
+
 check_reject "reserved_name"       "examples/types/0125-types-type-named-var-rejected.sx"            "reserved type name"
 check_reject "unknown_gen_field"   "examples/types/0171-types-undeclared-type-in-generic-struct-field.sx" "unknown field type"
 check_reject "enum_variant_assign" "examples/types/0185-types-payload-enum-member-assign-rejected.sx" "cannot assign directly to enum variant payload"
@@ -668,6 +721,11 @@ check_reject "init_from_protocol_refused" "examples/fluent/2107-fluent-init-from
 check_reject "init_target_binder_unpinnable" "examples/fluent/init-target-binder-is-the-callees-own.sx" "cannot infer generic type parameter 'U' for 'store' from this call's arguments"
 check_reject "init_formation_mismatch" "$NEG/init_formation_mismatch.sx" "'Plain' cannot form an initializer for 'Box': no conversion applies"
 check_reject "init_formation_nested_anon_mismatch" "$NEG/init_formation_nested_anon_mismatch.sx" "type mismatch: expected 'i64', got 'string'"
+check_reject "pack_elem_field_read" "$NEG/pack_elem_field_read.sx" "'v' is not part of 'Show' — a pack element exposes only the methods of that constraint or interface"
+check_reject "pack_capture_field_read" "$NEG/pack_capture_field_read.sx" "'v' is not part of 'Show' — a pack element exposes only the methods of that constraint or interface"
+check_reject "pack_elem_field_assign" "$NEG/pack_elem_field_assign.sx" "pack 'xs' has no runtime value — a pack is comptime-only and can't be used as a value here"
+check_reject "defer_reassigned_proof" "$NEG/defer_reassigned_proof.sx" "type mismatch: expected 'string', got '?string'"
+check_reject "nested_opt_variant_brace" "$NEG/nested_opt_variant_brace.sx" "this expression does not take a block"
 
 root_cwd_rel="$(printf '%s' "$NEG/root_cwd_err.sx" | sed 's://*:/:g; s:^/::'):3:12:"
 set +e
@@ -874,6 +932,23 @@ main :: () -> i32 {
     v : i32 = 5;
     p : P = *v;
     print("{}\n", p.*);
+    0
+}
+EOF
+
+cat > "$EXTRA_DIR/xx_targets.sx" << 'EOF'
+@import "modules/std.sx";
+main :: () -> i32 {
+    a : u8 = 255;
+    neg : i8 = -1;
+    lo : i8 = -2;
+    f : f64 = 1.9;
+    g : f64 = 2.9;
+    p : u8 = 200;
+    q : u8 = 100;
+    big : i64 = 300;
+    print("{} {} {}\n", neg == xx a, xx a == neg, lo < neg == xx a);
+    print("{} {} {} {}\n", (xx f + xx g) as i32, (xx p + xx q) as i64, (-(xx p)) as i32, (xx big + 10) as u8);
     0
 }
 EOF
@@ -1228,7 +1303,8 @@ python3 - "$SX_BIN" "$WORK/sx-boot" "$ARCH" "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle"
     "$EXTRA_DIR/alias_target_dedup.sx" "$EXTRA_DIR/error_payload_view.sx" "$EXTRA_DIR/lambda_caller_site.sx" \
     "$EXTRA_DIR/private_bare_spread.sx" "$EXTRA_DIR/spread_cycle_and_pinning.sx" "$EXTRA_DIR/at_comptime_fs_open.sx" \
     "$EXTRA_DIR/deferred_inline_match/deferred_inline_match.sx" \
-    "$EXTRA_DIR/iface_fn_call/iface_fn_call_domain.sx" "$EXTRA_DIR/ptr_alias/ptr_alias_dedup.sx" <<'PY'
+    "$EXTRA_DIR/iface_fn_call/iface_fn_call_domain.sx" "$EXTRA_DIR/ptr_alias/ptr_alias_dedup.sx" \
+    "$EXTRA_DIR/xx_targets.sx" <<'PY'
 import base64, io, json, os, platform, subprocess, sys, tarfile
 
 sx_bin, sx_boot, arch, elf_dir, oracle_dir, vm, reject_count = sys.argv[1:8]
@@ -1262,11 +1338,13 @@ cases = extra_cases + [
     "examples/types/0207-types-named-return-defaults.sx",
     "examples/types/0210-types-multi-return-name-order.sx",
     "examples/types/0218-types-multi-return-generic-named.sx",
+    "examples/types/0225-types-payload-enum-explicit-tag-payload-construct.sx",
     "examples/types/0860-types-any-field-view-aliasing.sx",
     "examples/types/0861-types-any-receiver-field-views.sx",
     "examples/types/0862-types-any-element-stride-views.sx",
     "examples/types/0863-types-any-raw-store-roundtrip.sx",
     "examples/types/0864-types-any-print-walker.sx",
+    "examples/types/0866-types-inline-anon-annotations-shape-keyed.sx",
     "examples/types/0870-types-len-of-a-type.sx",
     "examples/types/0871-types-runtime-variant-reflection.sx",
     "examples/types/2242-types-boxed-value-views.sx",
@@ -1277,6 +1355,7 @@ cases = extra_cases + [
     "examples/types/2864-types-untyped-shift-takes-context-type.sx",
     "examples/types/a-field-the-literal-supplies-needs-no-default.sx",
     "examples/types/a-part-index-of-a-narrower-integer-type-selects-that-part.sx",
+    "examples/types/an-enum-variant-struct-payload-takes-its-field-defaults.sx",
     "examples/types/any-element-boxes-a-concrete-receiver.sx",
     "examples/types/named-return-slots-synthesize-after-control-tail.sx",
     "examples/types/negated-zero-float-keeps-its-sign-bit.sx",
@@ -1333,7 +1412,10 @@ cases = extra_cases + [
     "examples/errors/1033-errors-caller-site.sx",
     "examples/errors/1036-errors-failable-smoke.sx",
     "examples/errors/1040-errors-failable-closure-composition.sx",
+    "examples/errors/1114-errors-payload-equality.sx",
+    "examples/errors/1117-errors-named-payload-type.sx",
     "examples/errors/an-error-set-with-no-members-is-the-empty-set.sx",
+    "examples/errors/error-integer-discriminant.sx",
     "examples/modules/2088-modules-namespaced-site-names-its-module.sx",
     "examples/modules/2797-modules-spread-surfaces.sx",
     "examples/modules/2798-modules-spread-parent-identity.sx",
