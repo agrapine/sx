@@ -797,6 +797,15 @@ main :: () -> i32 {
 }
 EOF
 
+cat > "$NEG/capture_autoref_scalar.sx" << 'EOF'
+takes :: (p: *i64) { p.* += 5; }
+main :: () -> i32 {
+    xs : [2]i64 = .[1, 2];
+    for e in xs { takes(e); }
+    0
+}
+EOF
+
 cat > "$NEG/capture_pack_member.sx" << 'EOF'
 Item :: struct { v: i64 = 0; }
 f :: (..$xs/Item) { inline for x in xs { x.v = 3; } }
@@ -942,6 +951,7 @@ check_reject "capture_range_idx" "$NEG/capture_range_idx.sx" 'cannot assign to i
 check_reject "capture_ptr_field_autoderef" "$NEG/capture_ptr_field_autoderef.sx" 'cannot assign through immutable capture '\''h'\'' — it is a by-value copy of the element; capture by reference with '\''*h'\'' to write into the container, or copy it into a `:=` local to mutate'
 check_reject "capture_addr_member" "$NEG/capture_addr_member.sx" 'cannot take the address through immutable capture '\''e'\'' — it is a by-value copy of the element; capture by reference with '\''*e'\'' to write into the container, or copy it into a `:=` local to mutate'
 check_reject "capture_autoref_member" "$NEG/capture_autoref_member.sx" 'cannot take the address through immutable capture '\''e'\'' — it is a by-value copy of the element; capture by reference with '\''*e'\'' to write into the container, or copy it into a `:=` local to mutate'
+check_reject "capture_autoref_scalar" "$NEG/capture_autoref_scalar.sx" "type mismatch: expected '*i64', got 'i64'"
 check_reject "capture_pack_member" "$NEG/capture_pack_member.sx" 'cannot assign through immutable capture '\''x'\'' — a pack-element alias is read-only; copy it into a `:=` local to mutate'
 check_reject "capture_pack_compound" "$NEG/capture_pack_compound.sx" 'cannot assign through immutable capture '\''x'\'' — a pack-element alias is read-only; copy it into a `:=` local to mutate'
 check_reject "capture_pack_addr" "$NEG/capture_pack_addr.sx" 'cannot take the address through immutable capture '\''x'\'' — a pack-element alias is read-only; copy it into a `:=` local to mutate'
@@ -1442,6 +1452,18 @@ f :: (x: i64) -> (i64, !E) {
 }
 main :: () -> i32 {
     print("{} {}\n", f(1) catch 0, f(0) catch 0);
+    0
+}
+EOF
+
+cat > "$EXTRA_DIR/capture_autoref_struct_copy.sx" << 'EOF'
+@import "modules/std.sx";
+Item :: struct { n: i64 = 1; }
+takes :: (p: *Item) { p.n += 5; }
+main :: () -> i32 {
+    xs : [2]Item = .[.{ n = 1 }, .{ n = 1 }];
+    for e in xs { takes(e); }
+    print("{} {}\n", xs[0].n, xs[1].n);
     0
 }
 EOF
@@ -2005,7 +2027,7 @@ python3 - "$SX_BIN" "$WORK/sx-boot" "$ARCH" "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle"
     "$EXTRA_DIR/field_default_import_order/field_default_import_order.sx" \
     "$EXTRA_DIR/deferred_inline_match/deferred_inline_match.sx" \
     "$EXTRA_DIR/iface_fn_call/iface_fn_call_domain.sx" "$EXTRA_DIR/ptr_alias/ptr_alias_dedup.sx" \
-    "$EXTRA_DIR/xx_targets.sx" "$EXTRA_DIR/local_context_shadow.sx" "$EXTRA_DIR/generic_branch_native.sx" "$EXTRA_DIR/infer_error_return_block.sx" "$EXTRA_DIR/buildblock_default_only_iface.sx" <<'PY'
+    "$EXTRA_DIR/xx_targets.sx" "$EXTRA_DIR/local_context_shadow.sx" "$EXTRA_DIR/generic_branch_native.sx" "$EXTRA_DIR/infer_error_return_block.sx" "$EXTRA_DIR/capture_autoref_struct_copy.sx" "$EXTRA_DIR/buildblock_default_only_iface.sx" <<'PY'
 import base64, io, json, os, platform, subprocess, sys, tarfile
 
 sx_bin, sx_boot, arch, elf_dir, oracle_dir, vm, reject_count = sys.argv[1:8]
