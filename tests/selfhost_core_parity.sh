@@ -937,6 +937,9 @@ check_reject "pack_capture_field_read" "$NEG/pack_capture_field_read.sx" "'v' is
 check_reject "pack_elem_field_assign" "$NEG/pack_elem_field_assign.sx" "pack 'xs' has no runtime value — a pack is comptime-only and can't be used as a value here"
 check_reject "defer_reassigned_proof" "$NEG/defer_reassigned_proof.sx" "type mismatch: expected 'string', got '?string'"
 check_reject "nested_opt_variant_brace" "$NEG/nested_opt_variant_brace.sx" "this expression does not take a block"
+check_reject "static_ctx_cycle" "examples/diagnostics/static-initializer-context-read-refusals.sx" "depends on itself"
+check_reject "global_default_union_addr" "examples/diagnostics/a-union-that-may-hold-an-address-stays-at-compile-time.sx" "may hold an address"
+check_reject "global_default_cycle" "examples/diagnostics/global-defaults-that-read-each-other-are-a-cycle.sx" "whose own initializer is still running"
 check_reject "buildblock_call_ends_proof" "examples/optionals/a-build-block-that-passes-a-binding-to-a-call-ends-its-proof.sx" ":23:5: error: cannot use an optional value as an operand without unwrapping it"
 check_reject "defaultless_deep" "$NEG/defaultless_deep.sx" "'S0' has no default value: an enum's default is the value its 'impl Default' sets"
 check_reject "defaultless_openset" "$NEG/defaultless_openset.sx" "'Event' has no default value: a set value always carries a member"
@@ -2084,7 +2087,27 @@ cases = extra_cases + [
     "examples/types/2751-types-anonymous-annotation-defaults.sx",
     "examples/types/2864-types-untyped-shift-takes-context-type.sx",
     "examples/types/a-field-the-literal-supplies-needs-no-default.sx",
+    "examples/types/a-global-default-ignores-an-untaken-cycle-branch.sx",
+    "examples/types/a-global-default-keeps-a-view-into-the-global.sx",
+    "examples/types/a-global-default-reads-another-global-through-its-address.sx",
+    "examples/types/a-global-default-reads-another-whose-default-calls-extern.sx",
+    "examples/types/a-global-default-reads-through-a-build-block-with-extern.sx",
+    "examples/types/a-global-default-reads-through-a-captured-global-pointer.sx",
+    "examples/types/a-global-default-reads-through-a-closure-argument.sx",
+    "examples/types/a-global-default-reads-through-a-closure-return.sx",
+    "examples/types/a-global-default-reads-through-a-deep-call-chain.sx",
+    "examples/types/a-global-default-reads-through-a-deep-call-chain-with-extern.sx",
+    "examples/types/a-global-default-reads-through-a-destructured-tuple-with-extern.sx",
+    "examples/types/a-global-default-reads-through-a-picked-array-element-with-extern.sx",
+    "examples/types/a-global-default-reads-through-a-stdlib-closure-argument-with-extern.sx",
+    "examples/types/a-global-default-reads-through-address-and-calls-extern.sx",
+    "examples/types/a-global-default-reads-through-an-array-element-with-extern.sx",
+    "examples/types/a-global-default-runs-on-the-global.sx",
+    "examples/types/a-global-default-takes-its-own-address-and-calls-extern.sx",
+    "examples/types/global-defaults-hold-each-others-address.sx",
+    "examples/types/global-defaults-hold-each-others-address-and-call-extern.sx",
     "examples/types/a-part-index-of-a-narrower-integer-type-selects-that-part.sx",
+    "examples/types/a-type-sets-its-own-default-through-impl-default.sx",
     "examples/types/an-enum-variant-struct-payload-takes-its-field-defaults.sx",
     "examples/types/any-element-boxes-a-concrete-receiver.sx",
     "examples/types/named-return-slots-synthesize-after-control-tail.sx",
@@ -2104,8 +2127,12 @@ cases = extra_cases + [
     "examples/generics/2837-generics-optional-parameter-binds-payload.sx",
     "examples/generics/declarations-nested-in-a-generic-read-its-parameter.sx",
     "examples/generics/called-function-reads-its-file-over-generic-caller-parameter.sx",
+    "examples/comptime/0640-comptime-payload-enum-value-param.sx",
+    "examples/comptime/0642-comptime-value-param-generic-method.sx",
     "examples/comptime/2080-comptime-inline-body-exit-shapes.sx",
     "examples/comptime/2260-comptime-host-value-read.sx",
+    "examples/comptime/a-function-the-value-of-a-body-run-carries-is-in-the-binary.sx",
+    "examples/comptime/a-static-initializer-reads-the-default-context.sx",
     "examples/comptime/inline-for-over-types-declares-a-body-local-function-for-each-type.sx",
     "examples/comptime/run-instantiates-parameterized-interface-as-type-value.sx",
     "examples/comptime/run-returns-vector-with-its-lanes.sx",

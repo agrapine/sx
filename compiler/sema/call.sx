@@ -2797,6 +2797,97 @@ sema_call :: scope {
         return null;
     }
 
+    private evalComptimeEnumArg :: (ctx: *sema_ctx.SemaCtx, callModId: u32, callScopeId: u32, argExpr: ast.NodeId, enumTy: u32, callSubst: *sema_ctx.TypeSubst, emitErr: bool) -> sema_ctx.ComptimeVal {
+        tt := *ctx.irMod.types;
+        if tt.kindOf(enumTy) != .enum_ty { return .none; }
+        callTree := ctx.treeOf(callModId);
+        match callTree.nodes.items[argExpr].data {
+            case .enum_literal: |vname| {
+                if vi := sema_types.findEnumVariant(tt, enumTy, vname) {
+                    vr := tt.types.items[enumTy].variants.items[vi];
+                    if vr.payload != ir_types.TYPE_VOID {
+                        if emitErr {
+                            ctx.setErrAt(callModId, argExpr, concat("'", concat(vname, "' carries a payload and cannot be named bare")));
+                        }
+                        return .none;
+                    }
+                    return .enum_v(sema_ctx.EnumConst{ ty = enumTy, tag = vr.tagValue });
+                }
+                if emitErr {
+                    ctx.setErrAt(callModId, argExpr, concat("'", concat(vname, concat("' is not a variant of '", concat(tt.formatTypeName(enumTy), "'")))));
+                }
+                return .none;
+            }
+            case .call: |cIdx| {
+                ca := callTree.calls.items[cIdx];
+                vnameOpt : ?string = null;
+                match callTree.nodes.items[ca.callee].data {
+                    case .enum_literal: |vn| { vnameOpt = vn; }
+                    case .field_access: |faIdx| {
+                        fa := callTree.fieldAccesses.items[faIdx];
+                        if objTy := sema_types.resolveConcreteType(ctx, callModId, callScopeId, fa.object, callSubst) {
+                            if sema_types.sameType(tt, objTy, enumTy) {
+                                vnameOpt = fa.field;
+                            }
+                        }
+                    }
+                    else: {}
+                }
+                vname := vnameOpt ?? return .none;
+                vi := sema_types.findEnumVariant(tt, enumTy, vname) ?? {
+                    if emitErr {
+                        ctx.setErrAt(callModId, argExpr, concat("'", concat(vname, concat("' is not a variant of '", concat(tt.formatTypeName(enumTy), "'")))));
+                    }
+                    return .none;
+                };
+                vr := tt.types.items[enumTy].variants.items[vi];
+                if vr.payload == ir_types.TYPE_VOID {
+                    if ca.args.len != 0 {
+                        if emitErr {
+                            ctx.setErrAt(callModId, argExpr, concat("variant '", concat(vname, "' does not take a payload")));
+                        }
+                        return .none;
+                    }
+                    return .enum_v(sema_ctx.EnumConst{ ty = enumTy, tag = vr.tagValue });
+                }
+                if ca.args.len != 1 {
+                    if emitErr {
+                        ctx.setErrAt(callModId, argExpr, concat("variant '", concat(vname, "' expects 1 payload argument")));
+                    }
+                    return .none;
+                }
+                payArg := callTree.nodeIds.items[ca.args.start];
+                payCv := sema_ctx.ComptimeVal.none;
+                if tt.kindOf(vr.payload) == .enum_ty {
+                    payCv = evalComptimeEnumArg(ctx, callModId, callScopeId, payArg, vr.payload, callSubst, emitErr);
+                    if ctx.hasErr() { return .none; }
+                }
+                match payCv {
+                    case .none: {
+                        payCv = sema_control.evalInlineConst(ctx, callModId, callScopeId, payArg, callSubst);
+                        if ctx.hasErr() { return .none; }
+                    }
+                    else: {}
+                }
+                coerced := sema_ct.coerceComptimeVal(ctx, payCv, vr.payload);
+                match coerced {
+                    case .none: return .none;
+                    else: {
+                        elems := List(sema_ctx.ComptimeVal).withCapacity(1);
+                        elems.append(coerced);
+                        return .agg_v(ctx.makeAggConst(sema_ctx.AggConst{
+                            ty = enumTy,
+                            isEnumPayload = true,
+                            enumTag = vr.tagValue,
+                            elems = elems,
+                        }));
+                    }
+                }
+            }
+            else: return .none;
+        }
+    }
+
     private listHasName :: (names: *List(string), nm: string) -> bool {
         i : i64 = 0;
         while i < names.len {
@@ -2903,7 +2994,6 @@ sema_call :: scope {
             else: return true;
         }
     }
-
     private resolveTypeArgForInfer :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, argExpr: ast.NodeId, callSubst: *sema_ctx.TypeSubst) -> ?u32 {
         if tid := sema_types.resolveConcreteType(ctx, modId, scopeId, argExpr, callSubst) {
             return tid;
@@ -3062,8 +3152,33 @@ sema_call :: scope {
                             tid := resolveTypeArgForInfer(ctx, callModId, callScopeId, argExpr, callSubst) ?? return null;
                             sub.bindType(p.name, tid);
                         } else {
-                            cv := sema_control.evalInlineConst(ctx, callModId, callScopeId, argExpr, callSubst);
-                            if ctx.hasErr() { return null; }
+                            cv := sema_ctx.ComptimeVal.none;
+                            if pt := pTypeTyOpt {
+                                if ctx.irMod.types.kindOf(pt) == .enum_ty {
+                                    cv = evalComptimeEnumArg(ctx, callModId, callScopeId, argExpr, pt, callSubst, false);
+                                    if ctx.hasErr() { return null; }
+                                }
+                            }
+                            match cv {
+                                case .none: {
+                                    cv = sema_control.evalInlineConst(ctx, callModId, callScopeId, argExpr, callSubst);
+                                    if ctx.hasErr() { return null; }
+                                    if pt := pTypeTyOpt {
+                                        if ctx.irMod.types.kindOf(pt) == .enum_ty {
+                                            match cv {
+                                                case .host_tag: |vname| {
+                                                    if vi := sema_types.findEnumVariant(*ctx.irMod.types, pt, vname) {
+                                                        tv := ctx.irMod.types.types.items[pt].variants.items[vi].tagValue;
+                                                        cv = .enum_v(sema_ctx.EnumConst{ ty = pt, tag = tv });
+                                                    }
+                                                }
+                                                else: {}
+                                            }
+                                        }
+                                    }
+                                }
+                                else: {}
+                            }
                             match cv {
                                 case .none: {
                                     if fnValTid := sema_decl.resolveGenericFnValArg(ctx, callModId, callScopeId, argExpr) {
@@ -5845,14 +5960,26 @@ sema_call :: scope {
                     soFarSub.bindType(p.name, tid);
                     prep.bound.items[targetIdx] = BoundArg{ present = true, typeArg = tid };
                 } else {
-                    cv := sema_control.evalInlineConst(ctx, callModId, callScopeId, argExpr, *ctx.fnState.subst);
-                    if ctx.hasErr() { return false; }
+                    cv := sema_ctx.ComptimeVal.none;
+                    if pt := pTypeTyOpt {
+                        if ctx.irMod.types.kindOf(pt) == .enum_ty {
+                            cv = evalComptimeEnumArg(ctx, callModId, callScopeId, argExpr, pt, *ctx.fnState.subst, true);
+                            if ctx.hasErr() { return false; }
+                        }
+                    }
+                    match cv {
+                        case .none: {
+                            cv = sema_control.evalInlineConst(ctx, callModId, callScopeId, argExpr, *ctx.fnState.subst);
+                            if ctx.hasErr() { return false; }
+                        }
+                        else: {}
+                    }
                     if pt := pTypeTyOpt {
                         if ctx.irMod.types.kindOf(pt) == .enum_ty {
                             match cv {
                                 case .host_tag: |vname| {
                                     if vi := sema_types.findEnumVariant(*ctx.irMod.types, pt, vname) {
-                                        tv := ctx.irMod.types.types.items[pt as i64].variants.items[vi as i64].tagValue;
+                                        tv := ctx.irMod.types.types.items[pt].variants.items[vi].tagValue;
                                         cv = .enum_v(sema_ctx.EnumConst{ ty = pt, tag = tv });
                                     } else {
                                         ctx.setErrAt(callModId, argExpr, concat("'", concat(vname, concat("' is not a variant of '", concat(ctx.irMod.types.formatTypeName(pt), "'")))));

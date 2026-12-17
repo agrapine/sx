@@ -2272,71 +2272,7 @@ sema_coerce :: scope {
         return false;
     }
 
-    private DefaultMethodHit :: struct {
-        modId: u32 = 0;
-        scopeId: u32 = 0;
-        fnNodeId: ast.NodeId = 0;
-        subst: sema_ctx.TypeSubst = .{};
-    }
-
-    private findDefaultImplMethod :: (ctx: *sema_ctx.SemaCtx, ty: u32) -> ?DefaultMethodHit {
-        i : i64 = 0;
-        while i < ctx.syms.impls.len {
-            imp := ctx.syms.impls.items[i];
-            if sema_iface.isDefaultImplHead(ctx, imp) {
-                impTree := ctx.treeOf(imp.modId);
-                match impTree.nodes.items[imp.nodeId as i64].data {
-                    case .impl_block: |ibIdx| {
-                        ib := impTree.implBlocks.items[ibIdx as i64];
-                        sub := sema_ctx.TypeSubst{};
-                        if sema_iface.matchImplTargetSubst(ctx, imp, ty, *sub) {
-                            mi : u32 = 0;
-                            while mi < ib.methods.len {
-                                mNode := impTree.nodeIds.items[(ib.methods.start + mi) as i64];
-                                match impTree.nodes.items[mNode as i64].data {
-                                    case .fn_decl: |fIdx| {
-                                        if slice.equal(impTree.fnDecls.items[fIdx as i64].name, "default") {
-                                            return DefaultMethodHit{
-                                                modId = imp.modId,
-                                                scopeId = imp.scopeId,
-                                                fnNodeId = mNode,
-                                                subst = sub,
-                                            };
-                                        }
-                                    }
-                                    else: {}
-                                }
-                                mi += 1;
-                            }
-                            sub.items.deinit();
-                            if mNode := sema_iface.findStructMethod(ctx, ty, "default", false, false) {
-                                if si := ctx.structInfoFor(ty) {
-                                    sSub := si.subst.clone();
-                                    sSub.selfType = ty;
-                                    return DefaultMethodHit{
-                                        modId = si.modId,
-                                        scopeId = si.scopeId,
-                                        fnNodeId = mNode,
-                                        subst = sSub,
-                                    };
-                                }
-                            }
-                        } else {
-                            sub.items.deinit();
-                            if ctx.hasErr() { return null; }
-                        }
-                    }
-                    else: {}
-                }
-            } else if ctx.hasErr() {
-                return null;
-            }
-            i += 1;
-        }
-        return null;
-    }
-
-    private emitDefaultImplIntoSlot :: (ctx: *sema_ctx.SemaCtx, slot: u32, ty: u32, hit: DefaultMethodHit) -> bool {
+    private emitDefaultImplIntoSlot :: (ctx: *sema_ctx.SemaCtx, slot: u32, ty: u32, hit: sema_iface.DefaultMethodHit) -> bool {
         tt := *ctx.irMod.types;
         ovName := concat("__sx_default_", sema_ctx.SemaCtx.u32Key(tt.canonicalOf(ty)));
         sub := hit.subst;
@@ -2532,7 +2468,7 @@ sema_coerce :: scope {
             return true;
         }
         if sema_iface.hasDefaultImpl(ctx, ty) {
-            if hit := findDefaultImplMethod(ctx, ty) {
+            if hit := sema_iface.findDefaultImplMethod(ctx, ty) {
                 return emitDefaultImplIntoSlot(ctx, slot, ty, hit);
             }
             if ctx.hasErr() { return false; }
@@ -3548,6 +3484,15 @@ sema_coerce :: scope {
                 gid := sema_decl.ensureGlobal(ctx, gr.modId, gr.scopeId, gr.nodeId) ?? return .not_const;
                 return .ok(sir.ConstVal{ tag = .global_ref, idVal = gid });
             }
+            case .fn_ref_v: |fidx| {
+                if tRec.kind != .function { return .not_const; }
+                fr := ctx.fnRefConsts.items[fidx];
+                emptySub := sema_ctx.TypeSubst{};
+                fid := sema_decl.ensureFunction(ctx, fr.modId, fr.scopeId, fr.nodeId, *emptySub, null) ?? return .err;
+                if !sema_cpu.checkGlobalConstFuncRef(ctx, fid, modId, nid) { return .err; }
+                if !sema_cpu.checkExternSliceConstFuncRef(ctx, fid, modId, nid) { return .err; }
+                return .ok(sir.ConstVal{ tag = .func_ref, idVal = fid });
+            }
             case .err_v: |eidx| {
                 if tRec.kind != .error_ty { return .not_const; }
                 ec := ctx.errConsts.items[eidx as i64];
@@ -3692,6 +3637,28 @@ sema_coerce :: scope {
             }
             case .fn_val_v: |ftid| {
                 return sema_ctx.ExprVal{ ref = ctx.builder.constNull(ftid), ty = ftid, comptimeVal = cv };
+            }
+            case .fn_ref_v: |fidx| {
+                fr := ctx.fnRefConsts.items[fidx];
+                emptySub := sema_ctx.TypeSubst{};
+                fid := sema_decl.ensureFunction(ctx, fr.modId, fr.scopeId, fr.nodeId, *emptySub, null) ?? return null;
+                if ctx.irMod.funcs.items[fid].llvmIntrinsic != null {
+                    sema_cpu.refuseIntrinsicFuncRef(ctx, modId, nid, fr.name);
+                    return null;
+                }
+                if !sema_cpu.checkExternSliceFuncRef(ctx, fid, modId, nid, fr.name) { return null; }
+                fi := ctx.funcs.items[fid];
+                cc := ctx.irMod.funcs.items[fid].callConv;
+                pStart : i64 = if fi.hasImplicitCtx and fi.paramTys.len > 0 then 1 else 0;
+                fnTy := tt.functionType(fi.paramTys.items[pStart..fi.paramTys.len], fi.retTy, cc, fi.isCVariadic);
+                ref := ctx.builder.funcRef(fnTy, fid);
+                sema_cpu.recordCalleeSite(ctx, fid, modId, nid);
+                ev := sema_ctx.ExprVal{ ref = ref, ty = fnTy, comptimeVal = cv };
+                targetTy := expectedTy ?? fr.ty;
+                if tt.kindOf(targetTy) == .closure {
+                    return coerceVal(ctx, ev, targetTy, modId, nid);
+                }
+                return ev;
             }
             case .agg_v: |aidx| {
                 ac := ctx.aggConsts.items[aidx as i64];
