@@ -2480,6 +2480,13 @@ sema_ct :: scope {
                         return EvalResult{ val = self.makeTypeVal(tid) };
                     }
                 }
+                case .runtime_class_d: {
+                    emptyArgs : [0]u32 = .[];
+                    emptySub := sema_ctx.TypeSubst{};
+                    if tid := sema_types.resolveDeclAsType(self.ctx, fd, emptyArgs[0..0], *emptySub) {
+                        return EvalResult{ val = self.makeTypeVal(tid) };
+                    }
+                }
                 case .fn_d: {
                     fnTree := self.ctx.treeOf(fd.modId);
                     match fnTree.nodes.items[fd.nodeId as i64].data {
@@ -2987,7 +2994,7 @@ sema_ct :: scope {
                                     return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = gc } };
                                 }
                             }
-                            if fd.kind == .struct_d or fd.kind == .enum_d or fd.kind == .union_d or fd.kind == .error_set_d or fd.kind == .interface_d or fd.kind == .open_set_d or fd.kind == .const_d {
+                            if fd.kind == .struct_d or fd.kind == .enum_d or fd.kind == .union_d or fd.kind == .error_set_d or fd.kind == .interface_d or fd.kind == .open_set_d or fd.kind == .runtime_class_d or fd.kind == .const_d {
                                 emptyArgs : [0]u32 = .[];
                                 if tid := sema_types.resolveDeclAsType(self.ctx, fd, emptyArgs[0..0], *self.currentSubst) {
                                     return EvalResult{ val = self.makeTypeVal(self.ctx.irMod.types.pointerTo(tid)) };
@@ -3195,6 +3202,12 @@ sema_ct :: scope {
                 }
                 if slice.equal(fd.name, "print") {
                     return self.evalStdPrint(callModId, callScopeId, argsRange, callerEnv);
+                }
+            }
+
+            if fd.name.len > 0 and fd.name[0] == '@' {
+                if br := self.evalBuiltinCall(fd.name, callModId, callScopeId, argsRange, callerEnv) {
+                    return br;
                 }
             }
 
@@ -3425,7 +3438,16 @@ sema_ct :: scope {
             pi = 0;
             while pi < pCount {
                 p := fnTree.params.items[(fd.params.start as i64) + pi];
-                pTyOpt := sema_types.resolveConcreteType(self.ctx, fnModId, fnScopeId, p.type_expr, *self.currentSubst);
+                pIsKindBinder := false;
+                match fnTree.nodes.items[p.type_expr].data {
+                    case .type_expr: |tIdx| {
+                        if fnTree.typeExprs.items[tIdx].binder == .kind_binder {
+                            pIsKindBinder = true;
+                        }
+                    }
+                    else: {}
+                }
+                pTyOpt : ?u32 = if pIsKindBinder then ir_types.TYPE_TYPE_VALUE else sema_types.resolveConcreteType(self.ctx, fnModId, fnScopeId, p.type_expr, *self.currentSubst);
                 if vpi := varParamIdx {
                     if pi == vpi {
                         agg := EvalVal{ kind = .agg_v };
@@ -3922,7 +3944,7 @@ sema_ct :: scope {
                     ent := self.ctx.syms.scopes.items[si].entries.items[ei];
                     if slice.equal(ent.name, name) {
                         if fd := sema_types.followDeclAlias(self.ctx, ent) {
-                            if fd.kind == .struct_d or fd.kind == .enum_d or fd.kind == .union_d or fd.kind == .error_set_d or fd.kind == .interface_d or fd.kind == .open_set_d {
+                            if fd.kind == .struct_d or fd.kind == .enum_d or fd.kind == .union_d or fd.kind == .error_set_d or fd.kind == .interface_d or fd.kind == .open_set_d or fd.kind == .runtime_class_d {
                                 if tid := sema_types.resolveDeclAsType(self.ctx, fd, emptyArgs[0..0], *emptySub) {
                                     return tid;
                                 }
@@ -6021,6 +6043,51 @@ sema_ct :: scope {
                 return EvalResult{ val = EvalVal{ kind = .int_v, intVal = res, isUnsigned = tt.isUnsigned(vTy), typeId = vTy } };
             }
 
+            if slice.equal(nm, "@simdSplat") and argsRange.len == 2 {
+                vecTy := self.resolveTypeArg(modId, scopeId, tree.nodeIds.items[argsRange.start], env) ?? {
+                    self.errMsg = "@run: unresolved vector type in @simdSplat";
+                    return EvalResult{ flow = .failed };
+                };
+                if tt.kindOf(vecTy) != .vector {
+                    self.errMsg = "@run: @simdSplat expects a @Vector(N, T) type";
+                    return EvalResult{ flow = .failed };
+                }
+                sr := self.evalNode(modId, scopeId, tree.nodeIds.items[argsRange.start + 1], env);
+                if sr.flow != .normal { return sr; }
+                vtr := tt.types.items[vecTy];
+                elemVal := self.evalCoerceVal(sr.val, vtr.elemTy);
+                out := EvalVal{ kind = .agg_v, typeId = vecTy, elemStride = tt.sizeOf(vtr.elemTy) as i64 };
+                li : u32 = 0;
+                while li < vtr.count {
+                    out.elems.append(self.allocCell(self.cloneVal(elemVal)));
+                    li += 1;
+                }
+                return EvalResult{ val = out };
+            }
+            if slice.equal(nm, "@simdMask") and argsRange.len == 1 {
+                lr := self.evalNode(modId, scopeId, tree.nodeIds.items[argsRange.start], env);
+                if lr.flow != .normal { return lr; }
+                vecTy := lr.val.typeId ?? {
+                    self.errMsg = "@run: @simdMask expects a @Vector(N, bool) value";
+                    return EvalResult{ flow = .failed };
+                };
+                if lr.val.kind != .agg_v or tt.kindOf(vecTy) != .vector {
+                    self.errMsg = "@run: @simdMask expects a @Vector(N, bool) value";
+                    return EvalResult{ flow = .failed };
+                }
+                vtr := tt.types.items[vecTy];
+                mask : u64 = 0;
+                li : i64 = 0;
+                while li < lr.val.elems.len and li < 64 {
+                    if self.isTruthy(self.cells.items[lr.val.elems.items[li]]) {
+                        mask = mask | ((1 as u64) << (li as u64));
+                    }
+                    li += 1;
+                }
+                resTy := tt.internInt(vtr.count as u8, false);
+                return EvalResult{ val = EvalVal{ kind = .int_v, intVal = @reinterpret(i64, mask), isUnsigned = true, typeId = resTy } };
+            }
+
             if nm.len >= 5 and slice.equal(nm[0..5], "@math") {
                 return self.evalMathBuiltin(nm, modId, scopeId, argsRange, env);
             }
@@ -6044,7 +6111,7 @@ sema_ct :: scope {
                 if fd := sema_types.followDeclAlias(self.ctx, d) {
                     emptyArgs : [0]u32 = .[];
                     emptySub := sema_ctx.TypeSubst{};
-                    if fd.kind == .struct_d or fd.kind == .enum_d or fd.kind == .union_d or fd.kind == .error_set_d or fd.kind == .interface_d or fd.kind == .open_set_d {
+                    if fd.kind == .struct_d or fd.kind == .enum_d or fd.kind == .union_d or fd.kind == .error_set_d or fd.kind == .interface_d or fd.kind == .open_set_d or fd.kind == .runtime_class_d {
                         if tid := sema_types.resolveDeclAsType(self.ctx, fd, emptyArgs[0..0], *emptySub) {
                             return tid;
                         }
@@ -6779,6 +6846,18 @@ sema_ct :: scope {
                 self.setFieldInVal(*bo, "targetTriple", EvalVal{ kind = .str_v, strVal = self.ctx.postLinkState.targetTriple, typeId = ir_types.TYPE_STRING });
                 if self.ctx.postLinkState.targetFrameworks.len > 0 {
                     self.setFieldInVal(*bo, "targetFrameworks", self.makeStringListVal(scopeId, self.ctx.postLinkState.targetFrameworks.items));
+                }
+                if self.ctx.postLinkState.jniClassRuntimePaths.len > 0 {
+                    self.setFieldInVal(*bo, "jniClassRuntimePaths", self.makeStringListVal(scopeId, self.ctx.postLinkState.jniClassRuntimePaths.items));
+                }
+                if self.ctx.postLinkState.jniClassJavaSources.len > 0 {
+                    self.setFieldInVal(*bo, "jniClassJavaSources", self.makeStringListVal(scopeId, self.ctx.postLinkState.jniClassJavaSources.items));
+                }
+                if self.ctx.postLinkState.jniClassSuperclasses.len > 0 {
+                    self.setFieldInVal(*bo, "jniClassSuperclasses", self.makeStringListVal(scopeId, self.ctx.postLinkState.jniClassSuperclasses.items));
+                }
+                if self.ctx.postLinkState.jniMainRuntimePaths.len > 0 {
+                    self.setFieldInVal(*bo, "jniMainRuntimePaths", self.makeStringListVal(scopeId, self.ctx.postLinkState.jniMainRuntimePaths.items));
                 }
             }
             bc := self.allocCell(bo);
@@ -11474,7 +11553,7 @@ sema_ct :: scope {
                     if fd := sema_types.followDeclAlias(ctx, d) {
                         if fd.kind == .const_d {
                             return evalConstDecl(ctx, fd);
-                        } else if fd.kind == .struct_d or fd.kind == .enum_d or fd.kind == .union_d or fd.kind == .error_set_d or fd.kind == .interface_d or fd.kind == .open_set_d {
+                        } else if fd.kind == .struct_d or fd.kind == .enum_d or fd.kind == .union_d or fd.kind == .error_set_d or fd.kind == .interface_d or fd.kind == .open_set_d or fd.kind == .runtime_class_d {
                             emptyArgs : [0]u32 = .[];
                             if tid := sema_types.resolveDeclAsType(ctx, fd, emptyArgs[0..0], subst) {
                                 return .type_v(tid);
