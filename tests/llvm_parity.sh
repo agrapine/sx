@@ -850,6 +850,16 @@ fi
 "$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O0 -c "$work/wide_vec_haswell.ll" -o /dev/null
 "$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O2 -c "$work/wide_vec_haswell.ll" -o /dev/null
 cpu_feat_ok=$((cpu_feat_ok + 1))
+
+"$work/sx-llvm" --target x86_64-linux --cpu x86-64-v2 --features "+avx2,-avx" "$wide_vec_sir" -o "$work/wide_vec_reorder.ll"
+if ! grep -q '^define internal void @sx\.[0-9]*\.sum(ptr sret(<8 x i32>) %sret, .*) nounwind "frame-pointer"="all" "target-cpu"="x86-64-v2" "target-features"="-avx,+avx2" {' "$work/wide_vec_reorder.ll"; then
+    echo "FAIL cpu-features/wide-vec-reorder: expected target-features=\"-avx,+avx2\" on sum" >&2
+    exit 1
+fi
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/wide_vec_reorder.ll"
+"$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O0 -c "$work/wide_vec_reorder.ll" -o /dev/null
+"$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O2 -c "$work/wide_vec_reorder.ll" -o /dev/null
+cpu_feat_ok=$((cpu_feat_ok + 1))
 echo "llvm_parity [--cpu and --features merge]: ${cpu_feat_ok}/${cpu_feat_ok} OK"
 
 # Canonical signedness resolution in sir.isUnsignedInt for atomicrmw and reflection tables.
