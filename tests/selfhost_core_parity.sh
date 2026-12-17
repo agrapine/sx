@@ -1872,6 +1872,8 @@ cases = extra_cases + [
     "examples/types/a-global-default-ignores-an-untaken-cycle-branch.sx",
     "examples/types/a-global-default-keeps-a-view-into-the-global.sx",
     "examples/types/a-global-default-reads-another-global-through-its-address.sx",
+    "examples/types/a-global-default-reads-another-whose-default-calls-extern.sx",
+    "examples/types/a-global-default-reads-through-address-and-calls-extern.sx",
     "examples/types/a-global-default-runs-on-the-global.sx",
     "examples/types/a-global-default-takes-its-own-address-and-calls-extern.sx",
     "examples/types/global-defaults-hold-each-others-address.sx",
