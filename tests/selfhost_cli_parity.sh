@@ -396,7 +396,46 @@ if CLANG="$CLANG_BIN" "$WORK/sx-boot" test --filter "does_not_exist_xyz" "$WORK/
     echo "FAIL [test unmatched filter]: unexpectedly succeeded" >&2
     exit 1
 fi
-echo "selfhost_cli_parity: test --list + --filter + pass/skip + fail OK"
+time_out="$(CLANG="$CLANG_BIN" "$WORK/sx-boot" test --time "$WORK/test_suite/pass_suite.sx" 2>&1)"
+if ! printf '%s\n' "$time_out" | grep -q "cache: " \
+   || ! printf '%s\n' "$time_out" | grep -q "✓ Compiled " \
+   || ! printf '%s\n' "$time_out" | grep -q -- "--- timing ---" \
+   || ! printf '%s\n' "$time_out" | grep -q "total"; then
+    echo "FAIL [test --time]: out=$time_out" >&2
+    exit 1
+fi
+help_out="$("$WORK/sx-boot" test --help 2>&1)"
+if ! printf '%s\n' "$help_out" | grep -q "Targeting & filtering:" \
+   || ! printf '%s\n' "$help_out" | grep -q -- "--emit-obj" \
+   || ! printf '%s\n' "$help_out" | grep -q -- "--time" \
+   || printf '%s\n' "$help_out" | grep -q -- "--cpu"; then
+    echo "FAIL [test --help]: out=$help_out" >&2
+    exit 1
+fi
+CLANG="$CLANG_BIN" "$WORK/sx-boot" test --emit-obj --no-run -o "$WORK/test_suite/emit_bin" "$WORK/test_suite/pass_suite.sx"
+if [ ! -x "$WORK/test_suite/emit_bin" ] || [ ! -f "$WORK/test_suite/emit_bin.o" ]; then
+    echo "FAIL [test --emit-obj]: missing binary or .o" >&2
+    exit 1
+fi
+CLANG="$CLANG_BIN" "$WORK/sx-boot" test --emit-obj "$WORK/test_suite/pass_suite.sx" >/dev/null 2>&1
+cat > "$WORK/test_suite/ct_trace.sx" << 'EOF'
+@import "modules/std.sx";
+helper :: () -> !test.TestError { try test.expect(false); }
+@test("trace fail", stage = .comptime) { try helper(); }
+EOF
+set +e
+ct_trace_out="$("$WORK/sx-boot" test --verbose "$WORK/test_suite/ct_trace.sx" 2>&1)"
+ct_trace_rc=$?
+set -e
+if [ "$ct_trace_rc" -eq 0 ] \
+   || ! printf '%s\n' "$ct_trace_out" | grep -q "error return trace (most recent call last):" \
+   || ! printf '%s\n' "$ct_trace_out" | grep -q "expect at test.sx:" \
+   || ! printf '%s\n' "$ct_trace_out" | grep -q "helper at ct_trace.sx:" \
+   || ! printf '%s\n' "$ct_trace_out" | grep -q "__sx_test_body_0 at ct_trace.sx:"; then
+    echo "FAIL [test comptime trace]: rc=$ct_trace_rc out=$ct_trace_out" >&2
+    exit 1
+fi
+echo "selfhost_cli_parity: test --list + --filter + pass/skip + fail + --time + --help + --emit-obj + comptime trace OK"
 
 # 7. Verify `sx-boot --batch` wire protocol and `tests/ir_parity.sh` compatibility.
 python3 - "$WORK/sx-boot" "$CLANG_BIN" << 'PY'
@@ -831,16 +870,14 @@ cat > "$W/ct.sx" << 'EOF'
 }
 EOF
 ./sx-boot-native test "$W/ct.sx" 2>&1 | grep -q "1 passed (comptime)"
-if command -v clang-22 >/dev/null 2>&1 || command -v clang >/dev/null 2>&1; then
-    ./sx-boot-native test "$W/tdir/ok.sx" 2>&1 | grep -q "1 passed · 2 skipped"
-    set +e
-    bad_out="$(./sx-boot-native test "$W/tdir/nested/bad.sx" 2>&1)"
-    brc=$?
-    set -e
-    [ "$brc" -ne 0 ]
-    printf '%s\n' "$bad_out" | grep -q "0 passed · 2 failed"
-    printf '%s\n' "$bad_out" | grep -q "CRASH bad exit2"
-fi
+./sx-boot-native test "$W/tdir/ok.sx" 2>&1 | grep -q "1 passed · 2 skipped"
+set +e
+bad_out="$(./sx-boot-native test "$W/tdir/nested/bad.sx" 2>&1)"
+brc=$?
+set -e
+[ "$brc" -ne 0 ]
+printf '%s\n' "$bad_out" | grep -q "0 passed · 2 failed"
+printf '%s\n' "$bad_out" | grep -q "CRASH bad exit2"
 
 python3 - "$W/sx-boot-native" << 'PY'
 import subprocess, sys
@@ -885,7 +922,7 @@ fi
 if [ "$HOST_OS" = "Linux" ]; then
     COPYFILE_DISABLE=1 tar "${TAR_OPTS[@]}" -cf - -C "$ROOT" library examples/basic/0010-basic-basic.sx \
         -C "$WORK" sx-boot-native \
-        | bash -c "$NATIVE_SCRIPT"
+        | CLANG="$CLANG_BIN" bash -c "$NATIVE_SCRIPT"
 else
     COPYFILE_DISABLE=1 tar "${TAR_OPTS[@]}" -cf - -C "$ROOT" library examples/basic/0010-basic-basic.sx \
         -C "$WORK" sx-boot-native \
