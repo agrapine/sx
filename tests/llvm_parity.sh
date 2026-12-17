@@ -298,11 +298,19 @@ for spec in \
 done
 echo "llvm_parity [sx-boot emit-ll target matrix]: ${probe_ok}/${probe_ok} targets verified OK"
 
-# sx-boot emit-ll FFI lowering checks (JNI, extern Obj-C, Android Activity, negative diagnostic).
+# sx-boot emit-ll FFI lowering checks (JNI, extern/defined Obj-C, Android Activity, negative diagnostics).
 boot_ffi_ok=0
 for spec in \
     "|examples/ffi-jni/1408-ffi-jni-call-09-static.sx" \
     "|examples/ffi-objc/1328-ffi-objc-call-02-void-return.sx" \
+    "aarch64-apple-macos|examples/ffi-objc/1319-ffi-objc-property-sx-defined.sx" \
+    "aarch64-apple-macos|examples/ffi-objc/1325-ffi-objc-arc-02-strong-property.sx" \
+    "aarch64-apple-macos|examples/ffi-objc/1326-ffi-objc-arc-03-weak-property.sx" \
+    "aarch64-apple-macos|examples/ffi-objc/1340-ffi-objc-defined-class-02-struct-encoding.sx" \
+    "aarch64-apple-macos|examples/ffi-objc/2283-ffi-objc-exported-base-imps.sx" \
+    "aarch64-apple-macos|examples/ffi-objc/a-subclass-calls-the-class-methods-its-ancestors-declare.sx" \
+    "aarch64-apple-macos|examples/ffi-objc/defined-class-links-the-objc-runtime.sx" \
+    "aarch64-apple-macos|examples/ffi-objc/null-and-an-enum-literal-take-the-type-of-a-field-of-a-defined-class.sx" \
     "android|examples/ffi-jni/1423-ffi-jni-main-01-emit.sx"; do
     IFS='|' read -r f_tgt f_src <<< "$spec"
     fid="$(printf '%s' "$f_src" | tr '/.-' '___')"
@@ -317,15 +325,145 @@ for spec in \
     fi
     boot_ffi_ok=$((boot_ffi_ok + 1))
 done
-set +e
-SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll examples/ffi-jni/1410-ffi-jni-call-11-unsupported-return-diag.sx -o "$work/boot_ffi_neg.ll" >/dev/null 2>&1
-neg_rc=$?
-set -e
-if [ "$neg_rc" -eq 0 ]; then
-    echo "FAIL sx-boot emit-ll FFI negative: expected non-zero exit on 1410-ffi-jni-call-11-unsupported-return-diag.sx" >&2
+deep_depth=19
+deep_last=$((deep_depth - 1))
+{
+    cat << 'EOF'
+@import "modules/std.sx";
+@import "modules/ffi/objc.sx";
+
+SxDeepC0 :: @ObjcClass("SxDeepC0", extends = NSObject) {
+    f0: i64;
+    alloc :: () -> *SxDeepC0;
+    setRoot :: (self: *Self, v: i64) { self.f0 = v; }
+    getRoot :: (self: *Self) -> i64 { return self.f0; }
+}
+EOF
+    for ((i = 1; i < deep_last; i++)); do
+        printf 'SxDeepC%d :: @ObjcClass("SxDeepC%d", extends = SxDeepC%d) { f%d: i64; }\n' "$i" "$i" "$((i - 1))" "$i"
+    done
+    cat << EOF
+SxDeepC${deep_last} :: @ObjcClass("SxDeepC${deep_last}", extends = SxDeepC$((deep_last - 1))) {
+    f${deep_last}: i64;
+    alloc :: () -> *SxDeepC${deep_last};
+    readRootDirect :: (self: *Self) -> i64 { return self.f0; }
+    setLeaf :: (self: *Self, v: i64) { self.f${deep_last} = v; }
+    getLeaf :: (self: *Self) -> i64 { return self.f${deep_last}; }
+}
+main :: () -> i32 {
+    c := SxDeepC${deep_last}.alloc();
+EOF
+    cat << 'EOF'
+    c.setRoot(42);
+    c.setLeaf(99);
+    print("root={} direct={} leaf={}\n", c.getRoot(), c.readRootDirect(), c.getLeaf());
+    c.release();
+    0
+}
+EOF
+} > "$work/boot_ffi_objc_deep_chain.sx"
+SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --target aarch64-apple-macos "$work/boot_ffi_objc_deep_chain.sx" -o "$work/boot_ffi_objc_deep_chain.ll"
+if [ -n "$OPT" ]; then
+    "$OPT" --passes=verify -disable-output "$work/boot_ffi_objc_deep_chain.ll"
+fi
+if ! awk "/^define .*SxDeepC${deep_last}\\.readRootDirect\\(/,/^}/" "$work/boot_ffi_objc_deep_chain.ll" | grep -q "getelementptr inbounds .*, i32 0, i32 1\$" || \
+   ! awk "/^define .*SxDeepC${deep_last}\\.getLeaf\\(/,/^}/" "$work/boot_ffi_objc_deep_chain.ll" | grep -q "getelementptr inbounds .*, i32 0, i32 ${deep_depth}\$"; then
+    echo "FAIL sx-boot emit-ll FFI deep-chain: state layout missing root or leaf field at depth ${deep_depth}" >&2
     exit 1
 fi
 boot_ffi_ok=$((boot_ffi_ok + 1))
+
+deep_enc="{S0=q}"
+{
+    cat << 'EOF'
+@import "modules/std.sx";
+@import "modules/ffi/objc.sx";
+
+S0 :: struct { v: i64; }
+EOF
+    for ((i = 1; i <= deep_last; i++)); do
+        printf 'S%d :: struct { s: S%d; }\n' "$i" "$((i - 1))"
+        deep_enc="{S${i}=${deep_enc}}"
+    done
+    cat << EOF
+SxDeepEnc :: @ObjcClass("SxDeepEnc", extends = NSObject) {
+    alloc :: () -> *SxDeepEnc;
+    echo :: (self: *Self, x: S${deep_last}) -> S${deep_last} { return x; }
+}
+main :: () -> i32 {
+    d := SxDeepEnc.alloc();
+    _ = d;
+    0
+}
+EOF
+} > "$work/boot_ffi_objc_deep_struct.sx"
+SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --target aarch64-apple-macos "$work/boot_ffi_objc_deep_struct.sx" -o "$work/boot_ffi_objc_deep_struct.ll"
+if [ -n "$OPT" ]; then
+    "$OPT" --passes=verify -disable-output "$work/boot_ffi_objc_deep_struct.ll"
+fi
+if ! grep -Fq "${deep_enc}@:${deep_enc}" "$work/boot_ffi_objc_deep_struct.ll"; then
+    echo "FAIL sx-boot emit-ll FFI deep-struct: missing nested encoding ${deep_enc}@:${deep_enc}" >&2
+    exit 1
+fi
+boot_ffi_ok=$((boot_ffi_ok + 1))
+cat > "$work/boot_ffi_neg_objc_weak.sx" << 'EOF'
+@import "modules/std.sx";
+@import "modules/ffi/objc.sx";
+BadWeakProp :: @ObjcClass("BadWeakProp") {
+    x: @ObjcProperty(i32, ownership = weak);
+}
+main :: () -> i32 { 0 }
+EOF
+cat > "$work/boot_ffi_neg_objc_enc.sx" << 'EOF'
+@import "modules/std.sx";
+@import "modules/ffi/objc.sx";
+BadEncMethod :: @ObjcClass("BadEncMethod") {
+    take :: (self: *Self, s: string) -> i32 { return 0; }
+}
+main :: () -> i32 { 0 }
+EOF
+for neg_spec in \
+    "examples/ffi-jni/1410-ffi-jni-call-11-unsupported-return-diag.sx|has no Call<T>Method" \
+    "examples/ffi-objc/2289-ffi-objc-cyclic-extends-refused.sx|cyclic \`extends =\` chain" \
+    "$work/boot_ffi_neg_objc_weak.sx|@ObjcProperty(weak)" \
+    "$work/boot_ffi_neg_objc_enc.sx|cannot derive Obj-C type encoding"; do
+    IFS='|' read -r neg_src neg_needle <<< "$neg_spec"
+    set +e
+    neg_out="$(SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll "$neg_src" -o "$work/boot_ffi_neg.ll" 2>&1)"
+    neg_rc=$?
+    set -e
+    if [ "$neg_rc" -eq 0 ] || [[ "$neg_out" != *"$neg_needle"* ]]; then
+        echo "FAIL sx-boot emit-ll FFI negative ($neg_src): rc=$neg_rc out=$neg_out (expected '$neg_needle')" >&2
+        exit 1
+    fi
+    boot_ffi_ok=$((boot_ffi_ok + 1))
+done
+if [ "$HOST_OS" = "Darwin" ]; then
+    for rel in \
+        "examples/ffi-objc/1325-ffi-objc-arc-02-strong-property.sx" \
+        "examples/ffi-objc/1326-ffi-objc-arc-03-weak-property.sx" \
+        "examples/ffi-objc/2283-ffi-objc-exported-base-imps.sx" \
+        "examples/ffi-objc/defined-class-links-the-objc-runtime.sx"; do
+        rid="$(printf '%s' "$rel" | tr '/.-' '___')"
+        SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build "$rel" -o "$work/boot_run_${rid}" >/dev/null
+        "$SX_BIN" build "$rel" -o "$work/zig_run_${rid}" >/dev/null
+        "$work/boot_run_${rid}" > "$work/boot_run_${rid}.out"
+        "$work/zig_run_${rid}" > "$work/zig_run_${rid}.out"
+        if ! cmp -s "$work/zig_run_${rid}.out" "$work/boot_run_${rid}.out"; then
+            echo "FAIL sx-boot Darwin Obj-C run ($rel): stdout mismatch vs Zig" >&2
+            diff -u "$work/zig_run_${rid}.out" "$work/boot_run_${rid}.out" >&2 || true
+            exit 1
+        fi
+        boot_ffi_ok=$((boot_ffi_ok + 1))
+    done
+    SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build "$work/boot_ffi_objc_deep_chain.sx" -o "$work/boot_run_deep_chain" >/dev/null
+    deep_out="$("$work/boot_run_deep_chain")"
+    if [ "$deep_out" != "root=42 direct=42 leaf=99" ]; then
+        echo "FAIL sx-boot Darwin Obj-C run (deep-chain): got '$deep_out'" >&2
+        exit 1
+    fi
+    boot_ffi_ok=$((boot_ffi_ok + 1))
+fi
 echo "llvm_parity [sx-boot emit-ll FFI]: ${boot_ffi_ok}/${boot_ffi_ok} checks OK"
 
 # Cross-target sx-llvm corpus verification.
