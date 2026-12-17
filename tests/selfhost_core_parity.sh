@@ -691,6 +691,39 @@ need :: ($T: Type/Default) -> i64 { 1 }
 main :: () -> i32 { _ = need(@VaList); 0 }
 EOF
 
+cat > "$NEG/field_default_sizeof_deep_chain.sx" << 'EOF'
+@import "modules/std.sx";
+@context.extend depthN: i64 = 4;
+Container :: struct {
+    n := shared + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1;
+}
+shared := context.depthN;
+buf : [@sizeOf(Container)]u8 = ---;
+main :: () { print("{}\n", @sizeOf(Container)); }
+EOF
+
+cat > "$NEG/field_default_sizeof_if_field.sx" << 'EOF'
+@import "modules/std.sx";
+@context.extend depthN: i64 = 4;
+Container :: struct {
+    n := if true then shared else 0;
+}
+shared := context.depthN;
+buf : [@sizeOf(Container)]u8 = ---;
+main :: () { print("{}\n", @sizeOf(Container)); }
+EOF
+
+cat > "$NEG/field_default_sizeof_if_global.sx" << 'EOF'
+@import "modules/std.sx";
+@context.extend depthN: i64 = 4;
+Container :: struct {
+    n := shared;
+}
+shared := if true then context.depthN else 0;
+buf : [@sizeOf(Container)]u8 = ---;
+main :: () { print("{}\n", @sizeOf(Container)); }
+EOF
+
 check_reject "reserved_name"       "examples/types/0125-types-type-named-var-rejected.sx"            "reserved type name"
 check_reject "unknown_gen_field"   "examples/types/0171-types-undeclared-type-in-generic-struct-field.sx" "unknown field type"
 check_reject "enum_variant_assign" "examples/types/0185-types-payload-enum-member-assign-rejected.sx" "cannot assign directly to enum variant payload"
@@ -753,6 +786,9 @@ check_reject "init_formation_nested_anon_mismatch" "$NEG/init_formation_nested_a
 check_reject "field_default_no_type" "examples/types/a-field-whose-default-has-no-type-asks-for-its-type.sx" "field 'next' has no type: its default has none of its own"
 check_reject "field_default_mutual_cycle" "examples/types/name-value-fields-that-read-each-other-have-no-type.sx" "field 'peer' has no type: its default has none of its own"
 check_reject "field_default_sizeof_deferred" "examples/types/a-size-folded-before-a-name-value-field-has-its-type-is-refused.sx" "the layout of 'Container' is not final here: its field 'allocator' has no type yet"
+check_reject "field_default_sizeof_deep_chain" "$NEG/field_default_sizeof_deep_chain.sx" "the layout of 'Container' is not final here: its field 'n' has no type yet"
+check_reject "field_default_sizeof_if_field" "$NEG/field_default_sizeof_if_field.sx" "the layout of 'Container' is not final here: its field 'n' has no type yet"
+check_reject "field_default_sizeof_if_global" "$NEG/field_default_sizeof_if_global.sx" "the layout of 'Container' is not final here: its field 'n' has no type yet"
 check_reject "pack_elem_field_read" "$NEG/pack_elem_field_read.sx" "'v' is not part of 'Show' — a pack element exposes only the methods of that constraint or interface"
 check_reject "pack_capture_field_read" "$NEG/pack_capture_field_read.sx" "'v' is not part of 'Show' — a pack element exposes only the methods of that constraint or interface"
 check_reject "pack_elem_field_assign" "$NEG/pack_elem_field_assign.sx" "pack 'xs' has no runtime value — a pack is comptime-only and can't be used as a value here"
