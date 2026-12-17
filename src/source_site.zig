@@ -565,7 +565,7 @@ fn spellType(alloc: std.mem.Allocator, node: *const Node) anyerror![]const u8 {
         .many_pointer_type_expr => |m| return std.fmt.allocPrint(alloc, "[*{s}]{s}", .{ spellSentinel(m.sentinel, &sentinel_buf), try spellType(alloc, m.element_type) }),
         .optional_type_expr => |o| return std.fmt.allocPrint(alloc, "?{s}", .{try spellType(alloc, o.inner_type)}),
         .slice_type_expr => |s| return std.fmt.allocPrint(alloc, "[{s}]{s}", .{ spellSentinel(s.sentinel, &sentinel_buf), try spellType(alloc, s.element_type) }),
-        .array_type_expr => |a| return std.fmt.allocPrint(alloc, "[{s}{s}]{s}", .{ try spellType(alloc, a.length), spellSentinel(a.sentinel, &sentinel_buf), try spellType(alloc, a.element_type) }),
+        .array_type_expr => |a| return std.fmt.allocPrint(alloc, "[{s}{s}]{s}", .{ if (a.length) |len| try spellType(alloc, len) else "_", spellSentinel(a.sentinel, &sentinel_buf), try spellType(alloc, a.element_type) }),
         .int_literal => |il| return std.fmt.allocPrint(alloc, "{d}", .{il.value}),
         .function_type_expr => |f| {
             var out = std.ArrayList(u8).empty;
@@ -760,7 +760,7 @@ fn walk(b: *Builder, node: *const Node) anyerror!void {
         .insert_expr => |i| try walk(b, i.expr),
         .return_expr => |r| if (r.value) |v| try walk(b, v),
         .array_type_expr => |a| {
-            try walk(b, a.length);
+            if (a.length) |len| try walk(b, len);
             try walk(b, a.element_type);
         },
         .slice_type_expr => |s| try walk(b, s.element_type),

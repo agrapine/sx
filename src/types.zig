@@ -328,7 +328,10 @@ pub const Type = union(enum) {
                 return fmtAlloc(allocator, "[*]{s}", .{info.element_name});
             },
             .array_type => |info| {
-                const n = info.length orelse return fmtAlloc(allocator, "[_]{s}", .{info.element_name});
+                const n = info.length orelse {
+                    if (info.sentinel) |x| return fmtAlloc(allocator, "[_:{d}]{s}", .{ x, info.element_name });
+                    return fmtAlloc(allocator, "[_]{s}", .{info.element_name});
+                };
                 if (info.sentinel) |x| return fmtAlloc(allocator, "[{d}:{d}]{s}", .{ n, x, info.element_name });
                 return fmtAlloc(allocator, "[{d}]{s}", .{ n, info.element_name });
             },

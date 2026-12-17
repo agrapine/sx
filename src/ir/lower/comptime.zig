@@ -49,12 +49,62 @@ pub fn constArrayLiteral(self: *Lowering, elements: []const *const Node, array_t
     return constArrayLiteralInner(self, elements, array_ty, null);
 }
 
+fn appendConstSpreadElements(
+    self: *Lowering,
+    vals: *std.ArrayList(inst_mod.ConstantValue),
+    operand: *const Node,
+    dst_elem: TypeId,
+    frame: ?*const ConstFoldFrame,
+) bool {
+    const saved_target = self.target_type;
+    self.target_type = null;
+    const op_ty = self.inferExprType(operand);
+    self.target_type = saved_target;
+    if (op_ty == .unresolved or op_ty.isBuiltin()) return false;
+    switch (self.module.types.get(op_ty)) {
+        .array => |arr| {
+            const value = constNaturalValue(self, operand, op_ty, frame) orelse return false;
+            for (0..arr.length) |i| {
+                const element: inst_mod.ConstantValue = switch (value) {
+                    .aggregate => |items| if (i < items.len) items[i] else return false,
+                    .zeroinit => self.defaultConstant(arr.element) orelse .zeroinit,
+                    .string => |sid| blk: {
+                        const bytes = self.module.types.getString(sid);
+                        break :blk if (i < bytes.len) .{ .int = bytes[i] } else .{ .int = 0 };
+                    },
+                    else => return false,
+                };
+                const converted = self.coerceConstant(element, arr.element, dst_elem) orelse return false;
+                vals.append(self.alloc, converted) catch return false;
+            }
+            return true;
+        },
+        .@"struct" => {
+            const fields = self.literalSpreadTypes(operand) orelse return false;
+            defer self.alloc.free(fields);
+            const value = constNaturalValue(self, operand, op_ty, frame) orelse return false;
+            for (fields, 0..) |field, i| {
+                const element: inst_mod.ConstantValue = switch (value) {
+                    .aggregate => |items| if (i < items.len) items[i] else return false,
+                    .zeroinit => self.defaultConstant(field.ty) orelse .zeroinit,
+                    else => return false,
+                };
+                const converted = self.coerceConstant(element, field.ty, dst_elem) orelse return false;
+                vals.append(self.alloc, converted) catch return false;
+            }
+            return true;
+        },
+        else => return false,
+    }
+}
+
 fn constArrayLiteralInner(self: *Lowering, elements: []const *const Node, array_ty: TypeId, frame: ?*const ConstFoldFrame) ?inst_mod.ConstantValue {
     if (self.module.types.sliceInfoOf(array_ty)) |s| {
         if (s.sentinel != null) return null;
+        const expanded_len = self.expandedElementCount(elements, false) orelse return null;
         const fields = self.alloc.alloc(inst_mod.ConstantValue, 2) catch return null;
         fields[0] = .{ .global_ref = constArrayGlobalInner(self, elements, s.element, frame) orelse return null };
-        fields[1] = .{ .int = @intCast(elements.len) };
+        fields[1] = .{ .int = @intCast(expanded_len) };
         return .{ .aggregate = fields };
     }
     if (array_ty.isBuiltin()) return null;
@@ -62,12 +112,19 @@ fn constArrayLiteralInner(self: *Lowering, elements: []const *const Node, array_
         .array => |a| a,
         else => return null,
     };
-    const vals = self.alloc.alloc(inst_mod.ConstantValue, elements.len + @intFromBool(info.sentinel != null)) catch return null;
-    for (elements, 0..) |elem, i| {
-        vals[i] = constExprValueInner(self, elem, info.element, frame) orelse return null;
+    var vals = std.ArrayList(inst_mod.ConstantValue).empty;
+    defer vals.deinit(self.alloc);
+    for (elements) |elem| {
+        if (elem.data == .spread_expr) {
+            if (!appendConstSpreadElements(self, &vals, elem.data.spread_expr.operand, info.element, frame)) return null;
+        } else {
+            const v = constExprValueInner(self, elem, info.element, frame) orelse return null;
+            vals.append(self.alloc, v) catch return null;
+        }
     }
-    if (info.sentinel) |x| vals[elements.len] = sentinelConstant(x, info.element);
-    return .{ .aggregate = vals };
+    if (vals.items.len != info.length) return null;
+    if (info.sentinel) |x| vals.append(self.alloc, sentinelConstant(x, info.element)) catch return null;
+    return .{ .aggregate = vals.toOwnedSlice(self.alloc) catch return null };
 }
 
 /// An array constant by its type and value.
@@ -102,8 +159,9 @@ pub fn constArrayGlobal(self: *Lowering, elements: []const *const Node, element:
 }
 
 fn constArrayGlobalInner(self: *Lowering, elements: []const *const Node, element: TypeId, frame: ?*const ConstFoldFrame) ?inst_mod.GlobalId {
-    const ty = self.module.types.arrayOf(element, @intCast(elements.len));
-    const value: inst_mod.ConstantValue = if (elements.len == 0)
+    const expanded_len = self.expandedElementCount(elements, false) orelse return null;
+    const ty = self.module.types.arrayOf(element, expanded_len);
+    const value: inst_mod.ConstantValue = if (expanded_len == 0)
         .zeroinit
     else
         constArrayLiteralInner(self, elements, ty, frame) orelse return null;
@@ -614,6 +672,7 @@ pub fn foldFieldInt(self: *Lowering, node: *const Node, frame: ?*const ConstFold
 }
 
 fn constSelectedValue(self: *Lowering, name: []const u8, sel: SelectedConst, expected_ty: TypeId, frame: ?*const ConstFoldFrame) ?inst_mod.ConstantValue {
+    if (sel.info.poisoned) return null;
     if (constFoldFrameContains(frame, name, sel.environment)) return null;
     const f = ConstFoldFrame{ .name = name, .environment = sel.environment, .parent = frame };
     const pin = self.pinConstValue(sel.info.value, sel.environment);
@@ -763,8 +822,8 @@ pub fn unfoldablePart(self: *Lowering, ty: TypeId) ?inst_mod.ConstantValue {
 /// Try to convert a struct literal into a compile-time ConstantValue.aggregate of the
 /// struct's fields in declaration order, filling missing fields from the struct's
 /// field defaults. Returns null if any value is not constant-foldable.
-pub fn constStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId, span: ast.Span, contextual: bool) ?inst_mod.ConstantValue {
-    return constStructLiteralInner(self, sl, ty, span, null, null, contextual);
+pub fn constStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId, span: ast.Span, frame: ?*const ConstFoldFrame, contextual: bool) ?inst_mod.ConstantValue {
+    return constStructLiteralInner(self, sl, ty, span, frame, null, contextual);
 }
 
 fn constStructLiteralInner(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId, span: ast.Span, frame: ?*const ConstFoldFrame, field_index: ?u32, contextual: bool) ?inst_mod.ConstantValue {
@@ -775,6 +834,32 @@ fn constStructLiteralInner(self: *Lowering, sl: *const ast.StructLiteral, ty: Ty
     }
     if (ty.isBuiltin()) return null;
     const ti = self.module.types.get(ty);
+    if (ti == .array) {
+        if (field_index != null) return null;
+        if (sl.field_inits.len == 0) return null;
+        const info = ti.array;
+        var vals = std.ArrayList(inst_mod.ConstantValue).empty;
+        defer vals.deinit(self.alloc);
+        for (sl.field_inits) |fi| {
+            if (fi.value.data == .spread_expr) {
+                if (!appendConstSpreadElements(self, &vals, fi.value.data.spread_expr.operand, info.element, frame)) return null;
+            } else if (fi.name != null and !fi.was_shorthand) {
+                if (self.diagnostics) |d|
+                    d.add(.err, "cannot use a named field initializer in an array literal", fi.name_span orelse fi.value.span);
+                return null;
+            } else {
+                const v = constExprValueInner(self, fi.value, info.element, frame) orelse return null;
+                vals.append(self.alloc, v) catch return null;
+            }
+        }
+        if (vals.items.len != info.length) {
+            if (self.diagnostics) |d|
+                d.addFmt(.err, span, "array literal has {d} elements, expected {d}", .{ vals.items.len, info.length });
+            return null;
+        }
+        if (info.sentinel) |x| vals.append(self.alloc, sentinelConstant(x, info.element)) catch return null;
+        return .{ .aggregate = vals.toOwnedSlice(self.alloc) catch return null };
+    }
     if (ti != .@"struct") return null;
     if (!self.checkPlainInitializerNames(sl, ty)) return null;
     const struct_fields = ti.@"struct".fields;
@@ -1056,12 +1141,14 @@ fn evalComptimeConditionDepth(self: *Lowering, node: *const Node, depth: u32) ?b
         // Only a bool-shaped fold counts; anything else stays runtime.
         .identifier => |id| switch (self.selectModuleConst(id.name)) {
             .resolved => |sel| {
+                if (sel.info.poisoned) return null;
                 const restore = self.pinConstValue(sel.info.value, sel.environment);
                 defer restore.unpin();
                 return evalComptimeConditionDepth(self, sel.info.value, depth + 1);
             },
             .none => {
                 const info = self.program_index.lookup(.module_const, id.name) orelse return null;
+                if (info.poisoned) return null;
                 return evalComptimeConditionDepth(self, info.value, depth + 1);
             },
             .own_opaque, .not_a_const, .ambiguous => return null,
@@ -1452,8 +1539,10 @@ fn sameChannelSpelling(a: *const Node, b: *const Node) bool {
     return true;
 }
 
-fn sameLength(self: *Lowering, a: *const Node, b: *const Node) bool {
-    return (evalComptimeInt(self, a) orelse return false) == (evalComptimeInt(self, b) orelse return false);
+fn sameLength(self: *Lowering, a: ?*const Node, b: ?*const Node) bool {
+    const la = a orelse return b == null;
+    const lb = b orelse return false;
+    return (evalComptimeInt(self, la) orelse return false) == (evalComptimeInt(self, lb) orelse return false);
 }
 
 /// Whether the type pattern `pat` names a binder that an alternative of a
@@ -3881,7 +3970,7 @@ pub fn comptimeIntNamed(self: *Lowering, name: []const u8) ?i128 {
             return self.intConstantValue(self.foldedInt(binding.ref) orelse return null, binding.ty);
         }
     }
-    return self.foldSourceConstInt(name, null);
+    return self.foldSourceConstInt(name, self.module_const_frame);
 }
 
 /// Lowering-time accessor for the full materialized value of a NON-scalar
@@ -3986,6 +4075,7 @@ pub fn foldQualifiedConstFloat(self: *Lowering, ns: []const u8, field: []const u
 /// division exactly as a bare `K / 3` is.
 pub fn qualifiedConstIsFloatTyped(self: *Lowering, ns: []const u8, field: []const u8, frame: ?*const ConstFoldFrame) bool {
     const sel = self.selectQualifiedConst(ns, field) orelse return false;
+    if (sel.info.poisoned) return false;
     if (constFoldFrameContains(frame, field, sel.environment)) return false;
     if (program_index_mod.isFloatConstType(sel.info.ty)) return true;
     var f = ConstFoldFrame{ .name = field, .environment = sel.environment, .parent = frame };
@@ -4069,6 +4159,7 @@ pub fn foldSourceConstFloat(self: *Lowering, name: []const u8, frame: ?*const Co
 pub fn sourceConstIsFloatTyped(self: *Lowering, name: []const u8, frame: ?*const ConstFoldFrame) bool {
     return switch (self.selectModuleConst(name)) {
         .resolved => |sel| {
+            if (sel.info.poisoned) return false;
             if (constFoldFrameContains(frame, name, sel.environment)) return false;
             if (program_index_mod.isFloatConstType(sel.info.ty)) return true;
             var f = ConstFoldFrame{ .name = name, .environment = sel.environment, .parent = frame };
@@ -4160,7 +4251,12 @@ pub fn selectModuleConst(self: *Lowering, name: []const u8) ConstAuthor {
 /// while the alias folds fine in scalar positions. Returns the terminal
 /// author, so the caller pins the right source. A chain that leaves the const
 /// domain, or one that loops, yields null.
-fn selectShapedConst(self: *Lowering, name: []const u8) ?SelectedConst {
+const ShapedConst = struct {
+    name: []const u8,
+    selected: SelectedConst,
+};
+
+fn selectShapedConst(self: *Lowering, name: []const u8, frame: ?*const ConstFoldFrame) ?ShapedConst {
     // Each hop resolves from the PREVIOUS hop's author, so a chain whose middle
     // link is visible only inside its own module still follows. The pin is
     // restored on every exit path, including the terminal return.
@@ -4174,7 +4270,9 @@ fn selectShapedConst(self: *Lowering, name: []const u8) ?SelectedConst {
             .resolved => |s| s,
             .own_opaque, .not_a_const, .ambiguous, .none => return null,
         };
-        if (sel.info.value.data != .identifier) return sel;
+        if (sel.info.poisoned) return null;
+        if (constFoldFrameContains(frame, current, sel.environment)) return null;
+        if (sel.info.value.data != .identifier) return .{ .name = current, .selected = sel };
         const id = sel.info.value.data.identifier;
         if (id.is_raw) return null;
         if (sel.environment) |env| self.setCurrentEnvironment(env);
@@ -4184,17 +4282,34 @@ fn selectShapedConst(self: *Lowering, name: []const u8) ?SelectedConst {
     return null;
 }
 
-pub fn foldConstAggLen(self: *Lowering, name: []const u8) ?i64 {
-    const sel = selectShapedConst(self, name) orelse return null;
-    if (sel.info.value.data != .array_literal) return null;
-    return @intCast(sel.info.value.data.array_literal.elements.len);
+fn constAlreadyMaterialized(self: *Lowering, name: []const u8, environment: ?@import("../../imports.zig").EnvironmentId) bool {
+    const g = self.program_index.lookupInEnvironment(.global, environment, name) orelse return false;
+    return !g.poisoned;
+}
+
+pub fn foldConstAggLen(self: *Lowering, name: []const u8, frame: ?*const ConstFoldFrame, require_value: bool) ?i64 {
+    const shaped = selectShapedConst(self, name, frame) orelse return null;
+    const sel = shaped.selected;
+    const len: i64 = if (!sel.info.ty.isBuiltin() and self.module.types.get(sel.info.ty) == .array)
+        @intCast(self.module.types.get(sel.info.ty).array.length)
+    else if (sel.info.value.data == .array_literal)
+        @intCast(sel.info.value.data.array_literal.elements.len)
+    else
+        return null;
+    if (require_value and !constAlreadyMaterialized(self, shaped.name, sel.environment)) {
+        const mute = Lowering.Mute.enter(self);
+        defer mute.restore();
+        if (constSelectedValue(self, shaped.name, sel, sel.info.ty, frame) == null) return null;
+    }
+    return len;
 }
 
 /// `K[<const idx>]` over an ARRAY const: the element's compile-time integer
 /// value, folded in the AUTHOR's context. Out-of-range diagnoses loudly —
 /// never a wrap or a silent null-into-runtime.
 pub fn foldConstArrayElem(self: *Lowering, name: []const u8, idx: i64, span: ?ast.Span, frame: ?*const ConstFoldFrame) ?i128 {
-    const sel = selectShapedConst(self, name) orelse return null;
+    const shaped = selectShapedConst(self, name, frame) orelse return null;
+    const sel = shaped.selected;
     if (sel.info.value.data != .array_literal) return null;
     const elems = sel.info.value.data.array_literal.elements;
     if (idx < 0 or idx >= elems.len) {
@@ -4202,8 +4317,7 @@ pub fn foldConstArrayElem(self: *Lowering, name: []const u8, idx: i64, span: ?as
             d.addFmt(.err, span, "index {d} is out of bounds for constant '{s}' ({d} elements)", .{ idx, name, elems.len });
         return null;
     }
-    if (constFoldFrameContains(frame, name, sel.environment)) return null;
-    var f = ConstFoldFrame{ .name = name, .environment = sel.environment, .parent = frame };
+    var f = ConstFoldFrame{ .name = shaped.name, .environment = sel.environment, .parent = frame };
     const restore = self.pinConstValue(sel.info.value, sel.environment);
     defer restore.unpin();
     return program_index_mod.evalConstIntExpr(elems[@intCast(idx)], SourceConstCtx{ .lowering = self, .frame = &f });
@@ -4225,7 +4339,8 @@ pub fn foldComptimeStructField(self: *Lowering, name: []const u8, field: []const
 /// `<struct const>.field` as a compile-time integer — the field's value in
 /// the selected author's literal, folded in the author's context.
 pub fn foldConstStructField(self: *Lowering, name: []const u8, field: []const u8, span: ?ast.Span, frame: ?*const ConstFoldFrame) ?i128 {
-    const sel = selectShapedConst(self, name) orelse return null;
+    const shaped = selectShapedConst(self, name, frame) orelse return null;
+    const sel = shaped.selected;
     if (sel.info.value.data != .struct_literal) return null;
     const sl = &sel.info.value.data.struct_literal;
     // `selectShapedConst` restores the READER's source on every exit path, and
@@ -4242,8 +4357,7 @@ pub fn foldConstStructField(self: *Lowering, name: []const u8, field: []const u8
     };
     const field_ty = self.getStructFields(sel.info.ty)[index].ty;
     if (!program_index_mod.isCountableConstType(&self.module.types, field_ty)) return null;
-    if (constFoldFrameContains(frame, name, sel.environment)) return null;
-    const f = ConstFoldFrame{ .name = name, .environment = sel.environment, .parent = frame };
+    const f = ConstFoldFrame{ .name = shaped.name, .environment = sel.environment, .parent = frame };
     const restore = self.pinConstValue(sel.info.value, sel.environment);
     defer restore.unpin();
     const value = constStructLiteralInner(self, sl, sel.info.ty, sel.info.value.span, &f, index, sel.info.declared_type != null) orelse return null;
@@ -4345,8 +4459,10 @@ pub fn authorGlobal(self: *Lowering, author: resolver_mod.RawAuthor) ?program_in
 pub fn selectedGlobalType(self: *Lowering, author: resolver_mod.RawAuthor, gi: program_index_mod.GlobalInfo) TypeId {
     if (author.raw == .var_decl) {
         if (author.raw.var_decl.type_annotation) |annotation| {
-            const exact_ty = self.resolveTypeInEnvironment(self.program_index.declaration(author.id).environment, annotation);
-            if (exact_ty != .unresolved) return exact_ty;
+            if (annotation.data != .array_type_expr or annotation.data.array_type_expr.length != null) {
+                const exact_ty = self.resolveTypeInEnvironment(self.program_index.declaration(author.id).environment, annotation);
+                if (exact_ty != .unresolved) return exact_ty;
+            }
         }
     }
     return gi.ty;

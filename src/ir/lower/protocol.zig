@@ -1430,13 +1430,14 @@ pub fn resolveProtoTypeSubSelf(self: *Lowering, node: *const Node, concrete_ty: 
         .optional_type_expr => |opt| return self.module.types.optionalOf(resolveProtoTypeSubSelf(self, opt.inner_type, concrete_ty, proto_src)),
         .slice_type_expr => |st| return self.module.types.sliceOf(resolveProtoTypeSubSelf(self, st.element_type, concrete_ty, proto_src)),
         .array_type_expr => |at| {
+            const len_node = at.length orelse return .unresolved;
             const elem = resolveProtoTypeSubSelf(self, at.element_type, concrete_ty, proto_src);
             // Fold the dimension WITHOUT emitting a diagnostic on failure (unlike
             // `resolveArrayLen`, which is a hard error): a non-foldable dim here
             // just means we can't build the array type for the gate, so yield the
             // `.unresolved` sentinel — `typesClearlyDiffer` then treats it as
             // not-clearly-different (conservative, never a false positive).
-            const dim = program_index_mod.foldDimU32(at.length, self, 0);
+            const dim = program_index_mod.foldDimU32(len_node, self, 0);
             if (dim != .ok) return .unresolved;
             return self.module.types.arrayOf(elem, dim.ok);
         },
