@@ -286,11 +286,25 @@ ty_same_fn_abi :: (a: i64, b: i64) -> bool {
     return false;
 }
 
+ty_can_widen_int :: (dst: i64, src: i64) -> bool {
+    if src == TY_INTLIT or dst == TY_INTLIT { return false; }
+    if !ty_is_int(dst) or !ty_is_int(src) { return false; }
+    fs := ty_is_signed_int(src);
+    ts := ty_is_signed_int(dst);
+    fsz := ty_size(src);
+    tsz := ty_size(dst);
+    if fs == ts and fsz <= tsz { return true; }
+    if !fs and ts and fsz < tsz { return true; }
+    return false;
+}
+
 ty_compat_assign :: (dst: i64, src: i64) -> bool {
     if src == TY_NORETURN { return true; }
     if dst == src { return true; }
     if src == TY_INTLIT and ty_is_int(dst) { return true; }
     if src == TY_FLOATLIT and ty_is_float(dst) { return true; }
+    if ty_can_widen_int(dst, src) { return true; }
+    if dst == TY_F64 and src == TY_F32 { return true; }
     if dst == TY_STRING and ty_is_u8_slice(src) { return true; }
     if ty_is_u8_slice(dst) and src == TY_STRING { return true; }
     if src == TY_NULL {
@@ -321,9 +335,10 @@ ty_compat_assign :: (dst: i64, src: i64) -> bool {
         if g_structs[sd].fcnt != g_structs[ss].fcnt { return false; }
         i : i64 = 0;
         while i < g_structs[sd].fcnt {
-            if !ty_compat_assign(g_fields[g_structs[sd].fstart + i].ty, g_fields[g_structs[ss].fstart + i].ty) {
-                return false;
-            }
+            df := g_fields[g_structs[sd].fstart + i].ty;
+            sf := g_fields[g_structs[ss].fstart + i].ty;
+            if ty_size(df) != ty_size(sf) or ty_align(df) != ty_align(sf) { return false; }
+            if !ty_compat_assign(df, sf) { return false; }
             i += 1;
         }
         return true;
@@ -427,7 +442,7 @@ lookup_scope :: (cur: i64, name_h: u64) -> i64 {
 }
 
 push_tbind :: (name_h: u64, ty_id: i64) {
-    if g_tbind_cnt >= 128 { fail(96); }
+    if g_tbind_cnt >= TBIND_STACK_CAP { fail(96); }
     g_tbind_stack[g_tbind_cnt].name_h = name_h;
     g_tbind_stack[g_tbind_cnt].ty_id = ty_id;
     g_tbind_cnt += 1;
@@ -797,6 +812,7 @@ add_fn :: (full_h: u64, scope_id: i64, owner_sid: i64, ret_ty: i64, pstart: i64,
     g_fns[n].body_tok = body_tok;
     g_fns[n].is_arrow = is_arrow;
     g_fns[n].is_getter = is_getter;
+    g_fns[n].is_setter = 0;
     g_fns[n].vararg_idx = vararg_idx;
     tbs : i64 = 0;
     tbc : i64 = 0;
@@ -877,36 +893,27 @@ make_tuple_ty :: (ftys: [*]i64, fnames: [*]u64, nf: i64) -> i64 {
     sid := g_struct_cnt;
     if sid >= STRUCT_CAP { fail(96); }
     fstart := g_field_cnt;
-    off : i64 = 0;
-    max_al : i64 = 1;
     i = 0;
     while i < nf {
         if g_field_cnt >= FIELD_CAP { fail(96); }
-        fty := ftys[i];
-        fsz := ty_size(fty);
-        fal := ty_align(fty);
-        if fal < 1 { fal = 1; }
-        if fal > max_al { max_al = fal; }
-        off = align_up(off, fal);
         g_fields[g_field_cnt].name_h = fnames[i];
-        g_fields[g_field_cnt].off = off;
-        g_fields[g_field_cnt].ty = fty;
+        g_fields[g_field_cnt].off = 0;
+        g_fields[g_field_cnt].ty = ftys[i];
         g_fields[g_field_cnt].def_tok = -1;
         g_field_cnt += 1;
-        off += fsz;
         i += 1;
     }
-    ssz := align_up(off, max_al);
-    ty_id := alloc_type(TK_TUPLE, 0, sid, 0, ssz, max_al);
+    ty_id := alloc_type(TK_TUPLE, 0, sid, 0, 0, 1);
     g_structs[sid].full_h = th;
     g_structs[sid].scope_id = 0;
     g_structs[sid].ty_id = ty_id;
     g_structs[sid].fstart = fstart;
     g_structs[sid].fcnt = nf;
-    g_structs[sid].size = ssz;
-    g_structs[sid].align = max_al;
-    g_structs[sid].finalized = 1;
+    g_structs[sid].size = 0;
+    g_structs[sid].align = 1;
+    g_structs[sid].finalized = 0;
     g_struct_cnt = sid + 1;
+    try_finalize_struct_now(sid);
     return ty_id;
 }
 
@@ -1700,7 +1707,7 @@ looks_like_fn_decl_after_colon2 :: () -> bool {
         else if k == TOK_RP or k == TOK_RS { pdepth -= 1; }
         else if pdepth == 0 {
             if k == TOK_LB or k == TOK_FATARROW { return true; }
-            if k == TOK_ATIDENT and (pv(d) == g_kw_tab[KW_GET] or pv(d) == g_kw_tab[KW_EXTERN]) { return true; }
+            if k == TOK_ATIDENT and (pv(d) == g_kw_tab[KW_GET] or pv(d) == g_kw_tab[KW_SET] or pv(d) == g_kw_tab[KW_EXTERN]) { return true; }
             if k == TOK_SEMI { return false; }
         }
         d += 1;
@@ -2392,9 +2399,14 @@ parse_fn_sig_and_reg :: (full_h: u64, scope_id: i64, owner_sid: i64, needed: i64
         rty = parse_type();
     }
     is_getter : i64 = 0;
+    is_setter : i64 = 0;
     if is_atkw(0, KW_GET) {
         adv();
         is_getter = 1;
+    } else if is_atkw(0, KW_SET) {
+        adv();
+        is_setter = 1;
+        if rty != TY_VOID or np != 2 { fail(48); }
     }
     extern_kind : i64 = 0;
     if is_atkw(0, KW_EXTERN) {
@@ -2432,7 +2444,10 @@ parse_fn_sig_and_reg :: (full_h: u64, scope_id: i64, owner_sid: i64, needed: i64
         g_param_cnt += 1;
         pi += 1;
     }
-    fi := add_fn(full_h, scope_id, owner_sid, rty, pstart, np, body_tok, is_arrow, is_getter, vararg_idx, needed);
+    reg_h := full_h;
+    if is_setter != 0 { reg_h = combine_hash(full_h, g_kw_tab[KW_SET]); }
+    fi := add_fn(reg_h, scope_id, owner_sid, rty, pstart, np, body_tok, is_arrow, is_getter, vararg_idx, needed);
+    g_fns[fi].is_setter = is_setter;
     g_fns[fi].extern_kind = extern_kind;
     skip_fn_body();
     return fi;
@@ -3131,6 +3146,16 @@ emit_coerce_for :: (dst_ty: i64, src_ty: i64, for_store: bool) {
     }
     if dst_ty == TY_F32 and src_ty == TY_FLOATLIT {
         t_emit_f64_to_f32();
+        return;
+    }
+    if dst_ty == TY_F64 and src_ty == TY_F32 {
+        t_emit_f32_to_f64();
+        return;
+    }
+    if ty_can_widen_int(dst_ty, src_ty) {
+        if ty_is_narrow_int(src_ty) {
+            t_emit_cast_int(ty_size(src_ty), ty_is_signed_int(src_ty));
+        }
         return;
     }
     if dk == TK_ERRSET and g_types[src_ty].kind == TK_ERRSET {
@@ -5051,7 +5076,7 @@ compile_if_expr :: (expected_ty: i64) -> i64 {
         cap_h := pv(0);
         adv();
         adv();
-        oty := compile_expr_ty(0);
+        oty := compile_expr_for_opt();
         if g_types[oty].kind != TK_OPT { fail(62); }
         inner := g_types[oty].elem;
         foff := g_types[oty].aux;
@@ -5313,6 +5338,8 @@ compile_match :: (is_expr: bool, expected_ty: i64) -> i64 {
     has_else : bool = false;
     covered_cnt : i64 = 0;
     covered_vals : [512]u64;
+    all_arms_div : bool = true;
+    arm_cnt : i64 = 0;
 
     while pk(0) != TOK_RB {
         if is_kw(0, KW_CASE) {
@@ -5459,6 +5486,7 @@ compile_match :: (is_expr: bool, expected_ty: i64) -> i64 {
             }
 
             saved_loc := g_loc_cnt;
+            saved_nar := g_narrow_cnt;
             if has_cap {
                 cap_ty := pat_ptys[0];
                 poff : i64 = 0;
@@ -5467,8 +5495,12 @@ compile_match :: (is_expr: bool, expected_ty: i64) -> i64 {
                 add_local(cap_h, subj_slot + poff, cap_ty);
             }
 
+            g_stmt_diverged = 0;
             aty := compile_match_arm_body(is_expr, res_ty);
+            if g_stmt_diverged == 0 and aty != TY_NORETURN { all_arms_div = false; }
+            arm_cnt += 1;
             g_loc_cnt = saved_loc;
+            g_narrow_cnt = saved_nar;
 
             if is_expr and aty != TY_NORETURN {
                 if res_ty <= 0 {
@@ -5497,7 +5529,12 @@ compile_match :: (is_expr: bool, expected_ty: i64) -> i64 {
             has_else = true;
             adv();
             _ = expect(TOK_COLON);
+            saved_nar2 := g_narrow_cnt;
+            g_stmt_diverged = 0;
             aty := compile_match_arm_body(is_expr, res_ty);
+            if g_stmt_diverged == 0 and aty != TY_NORETURN { all_arms_div = false; }
+            arm_cnt += 1;
+            g_narrow_cnt = saved_nar2;
             if is_expr and aty != TY_NORETURN {
                 if res_ty <= 0 {
                     res_ty = aty;
@@ -5525,21 +5562,20 @@ compile_match :: (is_expr: bool, expected_ty: i64) -> i64 {
     }
     _ = expect(TOK_RB);
 
-    // Exhaustiveness check for value match
-    if is_expr and !has_else {
-        ok : bool = false;
+    is_exhaustive : bool = has_else;
+    if !is_exhaustive {
         if sk == TK_ENUM or sk == TK_TAGGED_ENUM {
-            if covered_cnt >= g_enums[g_types[subj_ty].aux].vcnt { ok = true; }
+            if covered_cnt >= g_enums[g_types[subj_ty].aux].vcnt { is_exhaustive = true; }
         } else if sk == TK_OPT {
-            if covered_cnt >= 2 { ok = true; }
+            if covered_cnt >= 2 { is_exhaustive = true; }
         } else if sk == TK_BOOL {
-            if covered_cnt >= 2 { ok = true; }
+            if covered_cnt >= 2 { is_exhaustive = true; }
         } else if sk == TK_ERRSET {
             esid := g_types[subj_ty].aux;
-            if esid > 0 and covered_cnt >= g_errsets[esid].mcnt { ok = true; }
+            if esid > 0 and covered_cnt >= g_errsets[esid].mcnt { is_exhaustive = true; }
         }
-        if !ok { fail(65); }
     }
+    if is_expr and !is_exhaustive { fail(65); }
 
     end_pos := g_code_pos;
     i : i64 = 0;
@@ -5548,9 +5584,18 @@ compile_match :: (is_expr: bool, expected_ty: i64) -> i64 {
         i += 1;
     }
 
+    if all_arms_div and arm_cnt > 0 and is_exhaustive {
+        g_stmt_diverged = 1;
+    } else {
+        g_stmt_diverged = 0;
+    }
+
     g_last_is_lval = 0;
     if !is_expr { return TY_VOID; }
-    if !has_slot { return TY_NORETURN; }
+    if !has_slot {
+        g_stmt_diverged = 1;
+        return TY_NORETURN;
+    }
     t_emit_fp_addr(res_slot);
     if !ty_is_agg(res_ty) { t_emit_load(ty_size(res_ty), ty_is_signed(res_ty)); }
     return res_ty;
@@ -5818,6 +5863,13 @@ compile_primary :: (expected_ty: i64) -> i64 {
             g_last_is_lval = 1;
             lty := g_locals[li].ty;
             if g_types[lty].kind == TK_OPT and is_loc_narrowed(li) {
+                nk := pk(0);
+                if nk == TOK_QDOT or nk == TOK_QQUEST {
+                    return lty;
+                }
+                if (nk == TOK_EQEQ or nk == TOK_NEQ) and is_kw(1, KW_NULL) {
+                    return lty;
+                }
                 return g_types[lty].elem;
             }
             return lty;
@@ -6069,6 +6121,9 @@ compile_slice_op :: (base_ty: i64, is_lv: i64) -> i64 {
 }
 
 compile_postfix :: (want_lval: i64, expected_ty: i64) -> i64 {
+    g_last_is_prop = 0;
+    g_last_prop_has_sfi = 0;
+    g_last_prop_has_gfi = 0;
     ty := compile_primary(expected_ty);
     is_lv := g_last_is_lval;
     while true {
@@ -6256,6 +6311,28 @@ compile_postfix :: (want_lval: i64, expected_ty: i64) -> i64 {
                             t_emit_load(ty_size(ty), ty_is_signed(ty));
                         }
                     } else {
+                        nk := pk(0);
+                        if want_lval != 0 and nk != TOK_DOT and nk != TOK_LS and nk != TOK_LP and nk != TOK_DOTSTAR and nk != TOK_QDOT and nk != TOK_QBANG and nk != TOK_DOTQUEST {
+                            sfi := find_fn_exact(combine_hash(combine_hash(g_structs[sid].full_h, fh), g_kw_tab[KW_SET]));
+                            if sfi >= 0 and g_fns[sfi].is_setter != 0 {
+                                gfi := find_fn_exact(combine_hash(g_structs[sid].full_h, fh));
+                                has_gfi : i64 = 0;
+                                gfi_idx : i64 = 0;
+                                if gfi >= 0 and g_fns[gfi].is_getter != 0 {
+                                    has_gfi = 1;
+                                    gfi_idx = gfi;
+                                }
+                                g_last_is_prop = 1;
+                                g_last_prop_has_sfi = 1;
+                                g_last_prop_sfi = sfi;
+                                g_last_prop_has_gfi = has_gfi;
+                                g_last_prop_gfi = gfi_idx;
+                                g_last_prop_rty = ty;
+                                g_last_prop_rlv = is_lv;
+                                g_last_is_lval = 0;
+                                return g_param_tys[g_fns[sfi].pstart + 1];
+                            }
+                        }
                         mfi := find_fn_exact(combine_hash(g_structs[sid].full_h, fh));
                         if mfi >= 0 and g_fns[mfi].is_getter != 0 {
                             ty = compile_getter_call(mfi, ty, is_lv);
@@ -6785,7 +6862,21 @@ compile_cmp :: (expected_ty: i64) -> i64 {
                 return TY_BOOL;
             }
             if ty == TY_NULL {
-                rty := compile_bitor(0);
+                rty : i64 = 0;
+                handled_opt : bool = false;
+                if pk(0) == TOK_IDENT {
+                    nk := pk(1);
+                    if nk == TOK_LB or nk == TOK_SEMI or nk == TOK_RP or nk == TOK_COMMA or nk == TOK_RB or is_kw(1, KW_AND) or is_kw(1, KW_OR) or is_kw(1, KW_THEN) {
+                        li := find_local(pv(0));
+                        if li >= 0 and g_types[g_locals[li].ty].kind == TK_OPT {
+                            adv();
+                            t_emit_fp_addr(g_locals[li].fp_off);
+                            rty = g_locals[li].ty;
+                            handled_opt = true;
+                        }
+                    }
+                }
+                if !handled_opt { rty = compile_bitor(0); }
                 if g_types[rty].kind == TK_OPT {
                     t_emit_add_imm(g_types[rty].aux);
                     t_emit_load(1, false);
@@ -6958,6 +7049,22 @@ compile_expr_ty :: (expected_ty: i64) -> i64 {
     }
     g_narrow_cnt = saved_nar;
     return ty;
+}
+
+compile_expr_for_opt :: () -> i64 {
+    if pk(0) == TOK_IDENT {
+        nk := pk(1);
+        if nk == TOK_LB or nk == TOK_SEMI or nk == TOK_RP or nk == TOK_COMMA or is_kw(1, KW_THEN) {
+            li := find_local(pv(0));
+            if li >= 0 and g_types[g_locals[li].ty].kind == TK_OPT {
+                adv();
+                t_emit_fp_addr(g_locals[li].fp_off);
+                g_last_is_lval = 1;
+                return g_locals[li].ty;
+            }
+        }
+    }
+    return compile_expr_ty(0);
 }
 
 // Statement compiler, defer/loop/for/if/return/raise lowering, Pass 2 worklist,
@@ -7487,6 +7594,134 @@ if_has_else :: () -> bool {
 // Control flow statements: if, inline if, while, for
 // =============================================================================
 
+add_nar_loc :: (out: [*]i64, cnt: *i64, li: i64) {
+    if cnt.* >= NAR_COND_CAP { return; }
+    i : i64 = 0;
+    while i < cnt.* {
+        if out[i] == li { return; }
+        i += 1;
+    }
+    out[cnt.*] = li;
+    cnt.* += 1;
+}
+
+collect_cond_narrows :: (start_t: i64, end_t: i64, then_out: [*]i64, then_cnt: *i64, else_out: [*]i64, else_cnt: *i64) {
+    s := start_t;
+    e := end_t;
+    while e - s >= 2 and g_tok_kind[s] == TOK_LP and g_tok_kind[e - 1] == TOK_RP {
+        depth : i64 = 0;
+        wraps : bool = true;
+        i := s;
+        while i < e - 1 {
+            k := g_tok_kind[i];
+            if k == TOK_LP or k == TOK_LS or k == TOK_LB or k == TOK_DOTLB { depth += 1; }
+            else if k == TOK_RP or k == TOK_RS or k == TOK_RB { depth -= 1; }
+            if depth == 0 { wraps = false; break; }
+            i += 1;
+        }
+        if !wraps { break; }
+        s += 1;
+        e -= 1;
+    }
+    if s >= e { return; }
+
+    // Top-level `or`: false-proofs of every disjunct hold when the whole condition is false.
+    depth : i64 = 0;
+    has_or : bool = false;
+    i := s;
+    while i < e {
+        k := g_tok_kind[i];
+        if k == TOK_LP or k == TOK_LS or k == TOK_LB or k == TOK_DOTLB { depth += 1; }
+        else if k == TOK_RP or k == TOK_RS or k == TOK_RB { depth -= 1; }
+        else if depth == 0 and k == TOK_IDENT and g_tok_val[i] == g_kw_tab[KW_OR] {
+            has_or = true;
+            break;
+        }
+        i += 1;
+    }
+    if has_or {
+        dummy : [NAR_COND_CAP]i64;
+        dcnt : i64 = 0;
+        seg := s;
+        depth = 0;
+        i = s;
+        while i <= e {
+            at_split : bool = (i == e);
+            if !at_split {
+                k := g_tok_kind[i];
+                if k == TOK_LP or k == TOK_LS or k == TOK_LB or k == TOK_DOTLB { depth += 1; }
+                else if k == TOK_RP or k == TOK_RS or k == TOK_RB { depth -= 1; }
+                else if depth == 0 and k == TOK_IDENT and g_tok_val[i] == g_kw_tab[KW_OR] { at_split = true; }
+            }
+            if at_split {
+                dcnt = 0;
+                collect_cond_narrows(seg, i, *dummy[0], *dcnt, else_out, else_cnt);
+                seg = i + 1;
+            }
+            i += 1;
+        }
+        return;
+    }
+
+    // Top-level `and`: true-proofs of every conjunct hold when the whole condition is true.
+    depth = 0;
+    has_and : bool = false;
+    i = s;
+    while i < e {
+        k := g_tok_kind[i];
+        if k == TOK_LP or k == TOK_LS or k == TOK_LB or k == TOK_DOTLB { depth += 1; }
+        else if k == TOK_RP or k == TOK_RS or k == TOK_RB { depth -= 1; }
+        else if depth == 0 and k == TOK_IDENT and g_tok_val[i] == g_kw_tab[KW_AND] {
+            has_and = true;
+            break;
+        }
+        i += 1;
+    }
+    if has_and {
+        dummy : [NAR_COND_CAP]i64;
+        dcnt : i64 = 0;
+        seg := s;
+        depth = 0;
+        i = s;
+        while i <= e {
+            at_split : bool = (i == e);
+            if !at_split {
+                k := g_tok_kind[i];
+                if k == TOK_LP or k == TOK_LS or k == TOK_LB or k == TOK_DOTLB { depth += 1; }
+                else if k == TOK_RP or k == TOK_RS or k == TOK_RB { depth -= 1; }
+                else if depth == 0 and k == TOK_IDENT and g_tok_val[i] == g_kw_tab[KW_AND] { at_split = true; }
+            }
+            if at_split {
+                dcnt = 0;
+                collect_cond_narrows(seg, i, then_out, then_cnt, *dummy[0], *dcnt);
+                seg = i + 1;
+            }
+            i += 1;
+        }
+        return;
+    }
+
+    // Atomic `x != null`, `x == null`, `null != x`, `null == x`.
+    if e - s == 3 and (g_tok_kind[s + 1] == TOK_NEQ or g_tok_kind[s + 1] == TOK_EQEQ) {
+        ih : u64 = 0;
+        found_var : bool = false;
+        if g_tok_kind[s] == TOK_IDENT and g_tok_kind[s + 2] == TOK_IDENT and g_tok_val[s + 2] == g_kw_tab[KW_NULL] {
+            ih = g_tok_val[s];
+            found_var = true;
+        } else if g_tok_kind[s] == TOK_IDENT and g_tok_val[s] == g_kw_tab[KW_NULL] and g_tok_kind[s + 2] == TOK_IDENT {
+            ih = g_tok_val[s + 2];
+            found_var = true;
+        }
+        if found_var {
+            li := find_local(ih);
+            if li >= 0 and g_types[g_locals[li].ty].kind == TK_OPT {
+                if g_tok_kind[s + 1] == TOK_NEQ { add_nar_loc(then_out, then_cnt, li); }
+                else { add_nar_loc(else_out, else_cnt, li); }
+            }
+        }
+    }
+}
+
 compile_if :: () {
     adv(); // `if`
 
@@ -7495,7 +7730,7 @@ compile_if :: () {
         cap_h := pv(0);
         adv();
         adv();
-        oty := compile_expr_ty(0);
+        oty := compile_expr_for_opt();
         if g_types[oty].kind != TK_OPT { fail(62); }
         inner := g_types[oty].elem;
         foff := g_types[oty].aux;
@@ -7528,23 +7763,20 @@ compile_if :: () {
         return;
     }
 
-    // Detect simple `x != null` or `x == null` for flow-sensitive narrowing
-    nar_then_li : i64 = -1;
-    nar_else_li : i64 = -1;
-    if pk(0) == TOK_IDENT and (pk(1) == TOK_NEQ or pk(1) == TOK_EQEQ) and is_kw(2, KW_NULL) and pk(3) == TOK_LB {
-        li := find_local(pv(0));
-        if li >= 0 and g_types[g_locals[li].ty].kind == TK_OPT {
-            if pk(1) == TOK_NEQ { nar_then_li = li; }
-            else { nar_else_li = li; }
-        }
-    }
-
+    cond_start := g_tok_pos;
     cty := compile_expr_ty(0);
+    cond_end := g_tok_pos;
     if ty_is_agg(cty) or cty == TY_VOID { fail(62); }
+    nar_then : [NAR_COND_CAP]i64;
+    nar_then_cnt : i64 = 0;
+    nar_else : [NAR_COND_CAP]i64;
+    nar_else_cnt : i64 = 0;
+    collect_cond_narrows(cond_start, cond_end, *nar_then[0], *nar_then_cnt, *nar_else[0], *nar_else_cnt);
     j_else := t_emit_jz();
 
     saved_nar := g_narrow_cnt;
-    if nar_then_li >= 0 { push_narrow(nar_then_li); }
+    ni : i64 = 0;
+    while ni < nar_then_cnt { push_narrow(nar_then[ni]); ni += 1; }
     if pk(0) == TOK_LB { compile_block(); }
     else { compile_stmt(); }
     then_div := g_stmt_diverged;
@@ -7555,7 +7787,8 @@ compile_if :: () {
         t_patch_jz(j_else, g_code_pos);
         adv();
         saved_nar2 := g_narrow_cnt;
-        if nar_else_li >= 0 { push_narrow(nar_else_li); }
+        ni = 0;
+        while ni < nar_else_cnt { push_narrow(nar_else[ni]); ni += 1; }
         if is_kw(0, KW_IF) { compile_if(); }
         else if pk(0) == TOK_LB { compile_block(); }
         else { compile_stmt(); }
@@ -7566,8 +7799,9 @@ compile_if :: () {
         else { g_stmt_diverged = 0; }
     } else {
         t_patch_jz(j_else, g_code_pos);
-        if then_div != 0 and nar_else_li >= 0 {
-            push_narrow(nar_else_li);
+        if then_div != 0 {
+            ni = 0;
+            while ni < nar_else_cnt { push_narrow(nar_else[ni]); ni += 1; }
         }
         g_stmt_diverged = 0;
     }
@@ -7648,7 +7882,7 @@ compile_while :: () {
         cap_h := pv(0);
         adv();
         adv();
-        oty := compile_expr_ty(0);
+        oty := compile_expr_for_opt();
         if g_types[oty].kind != TK_OPT { fail(62); }
         inner := g_types[oty].elem;
         foff := g_types[oty].aux;
@@ -8192,7 +8426,67 @@ compile_stmt :: () {
             li := find_local(pv(0));
             if li >= 0 and is_loc_narrowed(li) { kill_narrow(li); }
         }
+        g_last_is_prop = 0;
+        g_last_prop_has_sfi = 0;
+        g_last_prop_has_gfi = 0;
         lty := compile_postfix(1, 0);
+        if g_last_is_prop != 0 and g_last_prop_has_sfi != 0 {
+            sfi := g_last_prop_sfi;
+            has_gfi := g_last_prop_has_gfi;
+            gfi := g_last_prop_gfi;
+            rty_recv := g_last_prop_rty;
+            rlv_recv := g_last_prop_rlv;
+            g_last_is_prop = 0;
+            g_last_prop_has_sfi = 0;
+            g_last_prop_has_gfi = 0;
+            adv(); // consume assign operator
+            g_fns[sfi].needed = 1;
+            self_ty := g_param_tys[g_fns[sfi].pstart];
+            val_ty := g_param_tys[g_fns[sfi].pstart + 1];
+            if aop == TOK_EQ {
+                push_method_receiver(self_ty, rty_recv, rlv_recv);
+                rhs_ty := compile_expr_ty(val_ty);
+                _ = expect(TOK_SEMI);
+                if !ty_compat_assign(val_ty, rhs_ty) { fail(62); }
+                if rhs_ty == TY_NORETURN { g_stmt_diverged = 1; return; }
+                emit_coerce(val_ty, rhs_ty);
+                if ty_is_agg(val_ty) and g_last_is_lval != 0 {
+                    arg_tmp := alloc_temp_slot(ty_size(val_ty));
+                    t_emit_copy_to_fp(arg_tmp, ty_size(val_ty));
+                    t_emit_fp_addr(arg_tmp);
+                }
+                t_emit_push();
+                t_emit_call(g_fns[sfi].full_h, 2);
+            } else {
+                if has_gfi == 0 { fail(60); }
+                if ty_is_agg(val_ty) or !ty_is_int(val_ty) { fail(60); }
+                recv_slot := alloc_temp_slot(8);
+                t_emit_store_at_fp(recv_slot, 8);
+                t_emit_fp_addr(recv_slot);
+                t_emit_load(8, false);
+                g_ty := compile_getter_call(gfi, rty_recv, rlv_recv);
+                if !ty_is_int(g_ty) { fail(60); }
+                old_slot := alloc_temp_slot(8);
+                t_emit_store_at_fp(old_slot, 8);
+                t_emit_fp_addr(recv_slot);
+                t_emit_load(8, false);
+                push_method_receiver(self_ty, rty_recv, rlv_recv);
+                t_emit_fp_addr(old_slot);
+                t_emit_load(8, false);
+                t_emit_push();
+                rhs_ty := compile_expr_ty(val_ty);
+                _ = expect(TOK_SEMI);
+                if rhs_ty == TY_NORETURN { g_stmt_diverged = 1; return; }
+                if !ty_is_int(rhs_ty) { fail(62); }
+                t_emit_pop_rhs();
+                bop := assign_tok_to_binop(aop);
+                t_emit_binop(bop, ty_is_unsigned(val_ty));
+                if ty_is_narrow_int(val_ty) { t_emit_cast_int(ty_size(val_ty), ty_is_signed(val_ty)); }
+                t_emit_push();
+                t_emit_call(g_fns[sfi].full_h, 2);
+            }
+            return;
+        }
         if g_last_is_lval == 0 { fail(60); }
         lsz := ty_size(lty);
         adv(); // consume assign operator
@@ -8520,12 +8814,37 @@ write_elf_header :: (code_end: i64, seg1_off: i64) {
 
 run_sx3 :: (arch: i64) -> i64 {
     g_arch = arch;
+    cp_probe : [2]CallPatch;
+    cp_sz := ptr_diff_bytes((*cp_probe[0]) as *void, (*cp_probe[1]) as *void);
+    fn_probe : [2]FnInfo;
+    fn_sz := ptr_diff_bytes((*fn_probe[0]) as *void, (*fn_probe[1]) as *void);
+    i64_probe : [2]i64;
+    i64_sz := ptr_diff_bytes((*i64_probe[0]) as *void, (*i64_probe[1]) as *void);
+    u64_probe : [2]u64;
+    u64_sz := ptr_diff_bytes((*u64_probe[0]) as *void, (*u64_probe[1]) as *void);
+    i32_probe : [2]i32;
+    i32_sz := ptr_diff_bytes((*i32_probe[0]) as *void, (*i32_probe[1]) as *void);
     g_code_buf = rt_alloc(CODE_CAP);
     g_src_buf = rt_alloc(SRC_CAP);
+    g_str_buf = rt_alloc(STR_CAP);
+    g_patch_tab = (rt_alloc(PATCH_CAP * cp_sz) as *void) as [*]CallPatch;
+    g_tok_kind = (rt_alloc(TOK_CAP * i64_sz) as *void) as [*]i64;
+    g_tok_val = (rt_alloc(TOK_CAP * u64_sz) as *void) as [*]u64;
+    g_tok_off = (rt_alloc(TOK_CAP * i32_sz) as *void) as [*]i32;
+    g_tok_len = (rt_alloc(TOK_CAP * i32_sz) as *void) as [*]i32;
+    g_fns = (rt_alloc(FN_CAP * fn_sz) as *void) as [*]FnInfo;
+    g_param_names = (rt_alloc(PARAM_CAP * u64_sz) as *void) as [*]u64;
+    g_param_tys = (rt_alloc(PARAM_CAP * i64_sz) as *void) as [*]i64;
+    g_param_defs = (rt_alloc(PARAM_CAP * i64_sz) as *void) as [*]i64;
     g_fail_src_buf = g_src_buf;
     zi : i64 = 0;
     while zi < 0xB0 {
         g_code_buf[zi] = 0;
+        zi += 1;
+    }
+    zi = 0;
+    while zi < 8 {
+        g_str_buf[zi] = 0;
         zi += 1;
     }
     init_kws();

@@ -2,6 +2,7 @@
 
 @import "compiler/cimport.sx";
 @import "compiler/sema/comptime_fs.sx";
+@import "compiler/sema/comptime.sx";
 
 driver_cli :: scope {
     @import "modules/std.sx";
@@ -43,22 +44,6 @@ driver_cli :: scope {
         x86_64 = 1;
     }
 
-    TestOutcome :: enum u8 {
-        passed = 0;
-        skipped = 1;
-        failed = 2;
-    }
-
-    TestRunResult :: struct {
-        status: cimport.ChildStatus;
-        outcome: ?TestOutcome = null;
-    }
-
-    private PipeFds :: struct {
-        readFd: i32;
-        writeFd: i32;
-    }
-
     private LinkOpts :: struct {
         libPaths: List(string) = .{};
         frameworks: List(string) = .{};
@@ -93,16 +78,6 @@ driver_cli :: scope {
         err: string;
     }
 
-    DiscoveredTest :: struct {
-        filePath: string;
-        line: u32;
-        name: string;
-        displayName: string;
-        scopeNames: List(string);
-        nodeId: ast.NodeId;
-        skip: ?string;
-    }
-
     StdinReader :: struct {
         buf: []u8;
         pos: i64 = 0;
@@ -114,6 +89,7 @@ driver_cli :: scope {
     private RLIM64_INFINITY : u64 : 0xFFFFFFFFFFFFFFFF;
 
     inline if @host.os != .linux {
+        private cIsatty :: (fd: c.Fd) -> i32 @extern(c.libc, "isatty");
         private cPthreadAttrInit :: (attr: *void) -> i32 @extern(c.libc, "pthread_attr_init");
         private cPthreadAttrSetStackSize :: (attr: *void, size: usize) -> i32 @extern(c.libc, "pthread_attr_setstacksize");
         private cPthreadAttrDestroy :: (attr: *void) -> i32 @extern(c.libc, "pthread_attr_destroy");
@@ -121,7 +97,6 @@ driver_cli :: scope {
         private LowerThreadJob :: struct {
             ctx: Context;
             graph: *imports.ProgramGraph;
-            testSpec: ?sema_lower.TestTarget;
             res: sema_lower.LowerResult;
         }
 
@@ -137,14 +112,18 @@ driver_cli :: scope {
             errMsg: ?string;
         }
 
+        private ComptimeTestThreadJob :: struct {
+            ctx: Context;
+            semaCtx: *sema_ctx.SemaCtx;
+            ct: *sema_ctx.CompiledTest;
+            testIdx: i64;
+            res: sema_ct.ComptimeTestResult;
+        }
+
         private lowerThreadEntry :: (raw: *void) -> *void @abi(.c) {
             job := @reinterpret(*LowerThreadJob, raw);
             push job.ctx {
-                if ts := job.testSpec {
-                    job.res = sema_lower.lowerTestProgram(job.graph, ts);
-                } else {
-                    job.res = sema_lower.lowerProgram(job.graph);
-                }
+                job.res = sema_lower.lowerProgram(job.graph);
             }
             return @reinterpret(*void, 0 as usize);
         }
@@ -161,6 +140,14 @@ driver_cli :: scope {
                     job.hooks,
                     job.runDefaultWhenUnset,
                 );
+            }
+            return @reinterpret(*void, 0 as usize);
+        }
+
+        private comptimeTestThreadEntry :: (raw: *void) -> *void @abi(.c) {
+            job := @reinterpret(*ComptimeTestThreadJob, raw);
+            push job.ctx {
+                job.res = sema_ct.evalComptimeTest(job.semaCtx, job.ct, job.testIdx);
             }
             return @reinterpret(*void, 0 as usize);
         }
@@ -207,7 +194,36 @@ driver_cli :: scope {
         }
     }
 
-    private lowerWithSizedStack :: (graph: *imports.ProgramGraph, testSpec: ?sema_lower.TestTarget) -> sema_lower.LowerResult {
+    private evalComptimeTestWithSizedStack :: (semaCtx: *sema_ctx.SemaCtx, ct: *sema_ctx.CompiledTest, testIdx: i64) -> sema_ct.ComptimeTestResult {
+        inline if @host.os == .linux {
+            return sema_ct.evalComptimeTest(semaCtx, ct, testIdx);
+        } else {
+            attrBuf : [16]u64 = .[ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
+            attrPtr := @reinterpret(*void, *attrBuf[0]);
+            if cPthreadAttrInit(attrPtr) != 0 {
+                return sema_ct.ComptimeTestResult{ status = .failed, detail = mem.clone(context.allocator, "cannot initialize comptime test thread attributes") };
+            }
+            defer { _ = cPthreadAttrDestroy(attrPtr); }
+            if cPthreadAttrSetStackSize(attrPtr, LOWER_STACK_BYTES as usize) != 0 {
+                return sema_ct.ComptimeTestResult{ status = .failed, detail = mem.clone(context.allocator, "cannot size comptime test thread stack") };
+            }
+            job := ComptimeTestThreadJob{
+                ctx = context,
+                semaCtx = semaCtx,
+                ct = ct,
+                testIdx = testIdx,
+                res = sema_ct.ComptimeTestResult{ status = .failed, detail = "" },
+            };
+            tid : usize = 0;
+            if c.pthread_create(*tid, attrPtr, comptimeTestThreadEntry, @reinterpret(*void, *job)) != 0 {
+                return sema_ct.ComptimeTestResult{ status = .failed, detail = mem.clone(context.allocator, "cannot start comptime test thread") };
+            }
+            _ = c.pthread_join(tid, null);
+            return job.res;
+        }
+    }
+
+    private lowerWithSizedStack :: (graph: *imports.ProgramGraph) -> sema_lower.LowerResult {
         inline if @host.os == .linux {
             // prlimit64(0, RLIMIT_STACK=3, new_limit, old_limit): 261 on aarch64, 302 on x86_64.
             sysNum : i64 = 261;
@@ -223,9 +239,6 @@ driver_cli :: scope {
                     _ = cimport.linuxSyscall(sysNum, 0, RLIMIT_STACK, @reinterpret(usize, *newLim[0]) as i64, 0, 0, 0);
                 }
             }
-            if ts := testSpec {
-                return sema_lower.lowerTestProgram(graph, ts);
-            }
             return sema_lower.lowerProgram(graph);
         } else {
             attrBuf : [16]u64 = .[ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
@@ -240,7 +253,6 @@ driver_cli :: scope {
             job := LowerThreadJob{
                 ctx = context,
                 graph = graph,
-                testSpec = testSpec,
                 res = .err("lowering thread did not complete"),
             };
             tid : usize = 0;
@@ -288,62 +300,7 @@ driver_cli :: scope {
         return false;
     }
 
-    private createPipe :: () -> ?PipeFds {
-        inline if @host.os == .linux {
-            fds : [2]i32 = .[ 0, 0 ];
-            pipe2Num : i64 = 59;
-            inline if @host.arch == .x86_64 { pipe2Num = 293; }
-            if cimport.linuxSyscall(pipe2Num, @reinterpret(usize, *fds[0]) as i64, 0, 0, 0, 0, 0) < 0 {
-                return null;
-            }
-            return PipeFds{ readFd = fds[0], writeFd = fds[1] };
-        } else {
-            fds : [2]c.Fd = ---;
-            if c.pipe(*fds) != 0 {
-                return null;
-            }
-            return PipeFds{ readFd = fds[0] as i32, writeFd = fds[1] as i32 };
-        }
-    }
-
-    private readPipeOutcome :: (fd: i32) -> List(u8) {
-        out := List(u8).withCapacity(16);
-        buf : [32]u8 = ---;
-        while out.len < 64 {
-            rn : i64 = 0;
-            inline if @host.os == .linux {
-                readNum : i64 = 63;
-                inline if @host.arch == .x86_64 { readNum = 0; }
-                rn = cimport.linuxSyscall(readNum, fd as i64, @reinterpret(usize, *buf[0]) as i64, 32, 0, 0, 0);
-                if rn == -4 { continue; }
-            } else {
-                rn = c.read(fd as c.Fd, *buf[0], 32) as i64;
-            }
-            if rn <= 0 { break; }
-            i : i64 = 0;
-            done := false;
-            while i < rn {
-                ch := buf[i];
-                out.append(ch);
-                if ch == '\n' {
-                    done = true;
-                    break;
-                }
-                i += 1;
-            }
-            if done { break; }
-        }
-        return out;
-    }
-
-    private parseTestOutcome :: (data: string) -> ?TestOutcome {
-        if slice.equal(data, sema_lower.TEST_OUTCOME_PASS) { return .passed; }
-        if slice.equal(data, sema_lower.TEST_OUTCOME_SKIP) { return .skipped; }
-        if slice.equal(data, sema_lower.TEST_OUTCOME_FAIL) { return .failed; }
-        return null;
-    }
-
-    private runSubprocessWithOutcome :: (exe: string, argv: []string, outcomeDstFd: ?i32) -> TestRunResult {
+    private runSubprocessStatus :: (exe: string, argv: []string) -> cimport.ChildStatus {
         zArgs := List([:0]u8).withCapacity(argv.len);
         cArgv := List(?[*:0]u8).withCapacity(argv.len + 1);
         defer {
@@ -366,12 +323,6 @@ driver_cli :: scope {
 
         exeZ := mem.cloneZ(context.allocator, exe);
         defer mem.free(context.allocator, exeZ);
-
-        pipeFds : ?PipeFds = null;
-        if outcomeDstFd != null {
-            p := createPipe() ?? return TestRunResult{ status = .spawn_err, outcome = null };
-            pipeFds = p;
-        }
 
         inline if @host.os == .linux {
             envEntries := List([:0]u8).withCapacity(16);
@@ -418,21 +369,8 @@ driver_cli :: scope {
             inline if @host.arch == .x86_64 { execNum = 59; }
 
             match cimport.forkProcess() {
-                case .failed: {
-                    if p := pipeFds {
-                        cimport.closeRawFd(p.readFd);
-                        cimport.closeRawFd(p.writeFd);
-                    }
-                    return TestRunResult{ status = .spawn_err, outcome = null };
-                }
+                case .failed: return .spawn_err;
                 case .child: {
-                    if dstFd := outcomeDstFd {
-                        if p := pipeFds {
-                            cimport.closeRawFd(p.readFd);
-                            if !cimport.dupToStdFd(p.writeFd, dstFd) { cimport.exitImmediate(127); }
-                            if p.writeFd != dstFd { cimport.closeRawFd(p.writeFd); }
-                        }
-                    }
                     _ = cimport.linuxSyscall(
                         execNum,
                         @reinterpret(usize, exeZ.ptr) as i64,
@@ -444,55 +382,18 @@ driver_cli :: scope {
                     );
                     cimport.exitImmediate(127);
                 }
-                case .parent: |pid| {
-                    outcome : ?TestOutcome = null;
-                    if p := pipeFds {
-                        cimport.closeRawFd(p.writeFd);
-                        raw := readPipeOutcome(p.readFd);
-                        cimport.closeRawFd(p.readFd);
-                        outcome = parseTestOutcome(raw.items);
-                        raw.deinit();
-                    }
-                    return TestRunResult{ status = cimport.waitChildStatus(pid), outcome = outcome };
-                }
+                case .parent: |pid| return cimport.waitChildStatus(pid);
             }
         } else {
             match cimport.forkProcess() {
-                case .failed: {
-                    if p := pipeFds {
-                        cimport.closeRawFd(p.readFd);
-                        cimport.closeRawFd(p.writeFd);
-                    }
-                    return TestRunResult{ status = .spawn_err, outcome = null };
-                }
+                case .failed: return .spawn_err;
                 case .child: {
-                    if dstFd := outcomeDstFd {
-                        if p := pipeFds {
-                            cimport.closeRawFd(p.readFd);
-                            if !cimport.dupToStdFd(p.writeFd, dstFd) { cimport.exitImmediate(127); }
-                            if p.writeFd != dstFd { cimport.closeRawFd(p.writeFd); }
-                        }
-                    }
                     _ = c.execvp(exeZ, cArgv.items.ptr);
                     cimport.exitImmediate(127);
                 }
-                case .parent: |pid| {
-                    outcome : ?TestOutcome = null;
-                    if p := pipeFds {
-                        cimport.closeRawFd(p.writeFd);
-                        raw := readPipeOutcome(p.readFd);
-                        cimport.closeRawFd(p.readFd);
-                        outcome = parseTestOutcome(raw.items);
-                        raw.deinit();
-                    }
-                    return TestRunResult{ status = cimport.waitChildStatus(pid), outcome = outcome };
-                }
+                case .parent: |pid| return cimport.waitChildStatus(pid);
             }
         }
-    }
-
-    private runSubprocessStatus :: (exe: string, argv: []string) -> cimport.ChildStatus {
-        return runSubprocessWithOutcome(exe, argv, null).status;
     }
 
     private parseArch :: (name: string) -> ?Arch {
@@ -1290,6 +1191,91 @@ driver_cli :: scope {
         }
     }
 
+    private TimingEntry :: struct {
+        name: string = "";
+        durNs: i64 = 0;
+    }
+
+    private Timing :: struct {
+        enabled: bool = false;
+        entries: List(TimingEntry) = .{};
+        lastNs: i64 = 0;
+
+        init :: (enabled: bool) -> Timing {
+            return Timing{
+                enabled = enabled,
+                entries = List(TimingEntry).withCapacity(if enabled then 16 else 0),
+                lastNs = if enabled then monoNowNs() else 0,
+            };
+        }
+
+        deinit :: (self: *Timing) {
+            self.entries.deinit();
+        }
+
+        mark :: (self: *Timing) {
+            if self.enabled {
+                self.lastNs = monoNowNs();
+            }
+        }
+
+        record :: (self: *Timing, name: string) {
+            if !self.enabled { return; }
+            now := monoNowNs();
+            elapsed := now - self.lastNs;
+            if elapsed < 0 { elapsed = 0; }
+            self.entries.append(TimingEntry{ name = name, durNs = elapsed });
+            self.lastNs = now;
+        }
+
+        printAll :: (self: *Timing) {
+            if !self.enabled or self.entries.len == 0 { return; }
+            totalNs : i64 = 0;
+            i : i64 = 0;
+            while i < self.entries.len {
+                totalNs += self.entries.items[i].durNs;
+                i += 1;
+            }
+            out := List(u8).withCapacity(256);
+            defer out.deinit();
+            ir_types.appendStr(*out, "\n--- timing ---\n");
+            i = 0;
+            while i < self.entries.len {
+                appendTimingRow(*out, self.entries.items[i].name, self.entries.items[i].durNs);
+                i += 1;
+            }
+            appendTimingRow(*out, "total", totalNs);
+            writeStderr(out.items);
+        }
+    }
+
+    private appendTimingRow :: (out: *List(u8), name: string, durNs: i64) {
+        ir_types.appendStr(out, "  ");
+        ir_types.appendStr(out, name);
+        pad := 10 - name.len;
+        while pad > 0 {
+            out.append(' ');
+            pad -= 1;
+        }
+        out.append(' ');
+        ns := if durNs < 0 then 0 else durNs;
+        tenths := (ns + 50_000) / 100_000;
+        whole := tenths / 10;
+        frac := tenths % 10;
+        numBuf := List(u8).withCapacity(16);
+        defer numBuf.deinit();
+        ir_types.appendI64(*numBuf, whole);
+        numBuf.append('.');
+        ir_types.appendI64(*numBuf, frac);
+        numPad := 7 - numBuf.len;
+        while numPad > 0 {
+            out.append(' ');
+            numPad -= 1;
+        }
+        ir_types.appendStr(out, numBuf.items);
+        ir_types.appendStr(out, " ms\n");
+    }
+
     private linkLlvmToExe :: (
         decoded: *sir.Module,
         graph: *imports.ProgramGraph,
@@ -1298,15 +1284,19 @@ driver_cli :: scope {
         explicitTarget: bool,
         optFlag: string,
         useCache: bool,
+        emitObj: bool,
         linkOpts: *LinkOpts,
         dstPath: string,
+        timer: ?*Timing,
         tmpSeq: *i64,
     ) {
+        if t := timer { t.mark(); }
         allUnits := List(cimport.CImportUnit).withCapacity(graph.cImportUnits.len + 3);
         ownedShimPaths := List(string).withCapacity(3);
         buildCompileUnits(graph, decoded, tgt.os, *allUnits, *ownedShimPaths);
         cRes := cimport.compileSourcesForLink(allUnits.items, tgt, explicitTarget, optFlag, useCache, tmpSeq);
         freeShimCompileUnits(graph.cImportUnits.len, *allUnits, *ownedShimPaths);
+        if t := timer { t.record("c-import"); }
 
         compiledC := cimport.CompiledObjects{};
         match cRes {
@@ -1315,17 +1305,26 @@ driver_cli :: scope {
         }
         defer cimport.cleanupCompiledObjects(*compiledC);
 
-        tmpBase := cimport.nextTempPath("obj", tmpSeq);
-        objPath := concat(tmpBase, ".o");
-        mem.free(context.allocator, tmpBase);
+        objPath := if emitObj {
+            concat(dstPath, ".o")
+        } else {
+            tmpBase := cimport.nextTempPath("obj", tmpSeq);
+            p := concat(tmpBase, ".o");
+            mem.free(context.allocator, tmpBase);
+            p
+        };
         defer {
-            cimport.removeFile(objPath);
+            if !emitObj {
+                cimport.removeFile(objPath);
+            }
             mem.free(context.allocator, objPath);
         }
 
+        if t := timer { t.mark(); }
         if errMsg := compileLlToObj(decoded, tgt, explicitTarget, optFlag, objPath, tmpSeq) {
             fail(errMsg);
         }
+        if t := timer { t.record("codegen"); }
 
         allObjs := List(string).withCapacity(compiledC.objPaths.len + 1);
         defer allObjs.deinit();
@@ -1373,6 +1372,7 @@ driver_cli :: scope {
             fi += 1;
         }
 
+        if t := timer { t.mark(); }
         if errMsg := runClangLink(
             allObjs.items,
             dstPath,
@@ -1388,6 +1388,7 @@ driver_cli :: scope {
         ) {
             fail(errMsg);
         }
+        if t := timer { t.record("link"); }
     }
 
     private emitExecutable :: (
@@ -1401,8 +1402,10 @@ driver_cli :: scope {
         explicitTarget: bool,
         optFlag: string,
         useCache: bool,
+        emitObj: bool,
         linkOpts: *LinkOpts,
         dstPath: string,
+        timer: ?*Timing,
         tmpSeq: *i64,
     ) {
         if chosenBackend == .native {
@@ -1420,14 +1423,19 @@ driver_cli :: scope {
                 }
                 tripleStr := llvm_target.hostDefaultTriple();
                 tgt := llvm_target.resolve(tripleStr) ?? fail(concat("unsupported target triple: ", tripleStr));
-                linkLlvmToExe(decoded, graph, low, *tgt, false, optFlag, useCache, linkOpts, dstPath, tmpSeq);
+                linkLlvmToExe(decoded, graph, low, *tgt, false, optFlag, useCache, emitObj, linkOpts, dstPath, timer, tmpSeq);
                 return;
             }
+            if emitObj {
+                fail("native backend does not support --emit-obj; use --backend llvm");
+            }
+            if t := timer { t.mark(); }
             compileToNativeElf(decoded, chosenArch, dstPath);
+            if t := timer { t.record("codegen"); }
             return;
         }
         tgt := llvmTgt?!;
-        linkLlvmToExe(decoded, graph, low, *tgt, explicitTarget, optFlag, useCache, linkOpts, dstPath, tmpSeq);
+        linkLlvmToExe(decoded, graph, low, *tgt, explicitTarget, optFlag, useCache, emitObj, linkOpts, dstPath, timer, tmpSeq);
     }
 
     private chooseBackend :: (cmd: Command, backend: ?Backend, arch: ?Arch, rawTarget: ?string) -> Backend {
@@ -1443,153 +1451,211 @@ driver_cli :: scope {
         }
     }
 
-    private lineForOffset :: (src: string, off: u32) -> u32 {
-        lim := off as i64;
-        if lim > src.len { lim = src.len; }
-        line : u32 = 1;
+    private TestOpts :: struct {
+        shallow: bool = false;
+        filters: List(string) = .{};
+        excludes: List(string) = .{};
+        exact: bool = false;
+        listOnly: bool = false;
+        allowEmpty: bool = false;
+        jobs: ?string = null;
+        timeout: ?string = null;
+        progressIntervalS: i64 = 30;
+        failFast: bool = false;
+        slowest: ?string = null;
+        updateGoldens: bool = false;
+        verbose: bool = false;
+        nocapture: bool = false;
+        direct: bool = false;
+        noRun: bool = false;
+        useCache: bool = true;
+        showTiming: bool = false;
+        emitObj: bool = false;
+        outPath: ?string = null;
+        extraArgs: List(string) = .{};
+        packageResult: ?string = null;
+        packageFlags: List(string) = .{};
+
+        deinit :: (self: *TestOpts) {
+            self.filters.deinit();
+            self.excludes.deinit();
+            self.extraArgs.deinit();
+            self.packageFlags.deinit();
+        }
+    }
+
+    private monoNowNs :: () -> i64 {
+        ts := c.Timespec{ sec = 0, nsec = 0 };
+        clkId : i32 = 1;
+        inline if @host.os == .macos or @host.os == .ios { clkId = 6; }
+        _ = c.clock_gettime(clkId, *ts);
+        return ts.sec * 1_000_000_000 + ts.nsec;
+    }
+
+    private stderrIsTty :: () -> bool {
+        inline if @host.os == .linux {
+            buf : [64]u8 = ---;
+            ioctlNum : i64 = 29;
+            inline if @host.arch == .x86_64 { ioctlNum = 16; }
+            return cimport.linuxSyscall(ioctlNum, 2, 0x5401, @reinterpret(usize, *buf[0]) as i64, 0, 0, 0) == 0;
+        } else {
+            return cIsatty(c.Fd.stderr) == 1;
+        }
+    }
+
+    private useStderrColor :: () -> bool {
+        if !stderrIsTty() { return false; }
+        if v := cimport.readEnv("NO_COLOR") {
+            nonEmpty := v.len > 0;
+            mem.free(context.allocator, v);
+            if nonEmpty { return false; }
+        }
+        return true;
+    }
+
+    private parsePositiveInt :: (text: string) -> ?i64 {
+        v := strconv.parseInt(i64, text, 10) catch return null;
+        return if v > 0 then v else null;
+    }
+
+    private indexOfDoubleColon :: (s: string) -> ?i64 {
         i : i64 = 0;
-        while i < lim {
-            if src[i] == '\n' { line += 1; }
+        while i + 1 < s.len {
+            if s[i] == ':' and s[i + 1] == ':' { return i; }
             i += 1;
         }
-        return line;
+        return null;
     }
 
-    private formatTestDisplayName :: (scopeStack: *List(string), name: string) -> string {
-        if scopeStack.len == 0 {
-            return mem.clone(context.allocator, name);
-        }
-        buf := List(u8).withCapacity(64);
+    private hasGlobChars :: (pat: string) -> bool {
         i : i64 = 0;
-        while i < scopeStack.len {
-            ir_types.appendStr(*buf, scopeStack.items[i]);
-            ir_types.appendStr(*buf, "::");
+        while i < pat.len {
+            if pat[i] == '*' or pat[i] == '?' { return true; }
             i += 1;
         }
-        ir_types.appendStr(*buf, name);
-        return buf.items;
+        return false;
     }
 
-    private cloneStringList :: (src: *List(string)) -> List(string) {
-        out := List(string).withCapacity(src.len);
+    private globMatch :: (pat: string, text: string) -> bool {
+        pi : i64 = 0;
+        ti : i64 = 0;
+        starPi : ?i64 = null;
+        starTi : i64 = 0;
+        while ti < text.len {
+            if pi < pat.len and (pat[pi] == '?' or pat[pi] == text[ti]) {
+                pi += 1;
+                ti += 1;
+            } else if pi < pat.len and pat[pi] == '*' {
+                starPi = pi;
+                starTi = ti;
+                pi += 1;
+            } else if sp := starPi {
+                pi = sp + 1;
+                starTi += 1;
+                ti = starTi;
+            } else {
+                return false;
+            }
+        }
+        while pi < pat.len and pat[pi] == '*' { pi += 1; }
+        return pi == pat.len;
+    }
+
+    private matchPattern :: (pat: string, text: string, exact: bool) -> bool {
+        if exact { return slice.equal(pat, text); }
+        if hasGlobChars(pat) { return globMatch(pat, text); }
+        return containsSubstring(text, pat);
+    }
+
+    private appendDisplayName :: (out: *List(u8), ct: *sema_ctx.CompiledTest) {
+        if ct.scopePath.len > 0 {
+            ir_types.appendStr(out, ct.scopePath);
+            ir_types.appendStr(out, "::");
+        }
+        ir_types.appendStr(out, ct.name);
+    }
+
+    private compiledTestMatchesPattern :: (ct: *sema_ctx.CompiledTest, pat: string, exact: bool) -> bool {
+        if matchPattern(pat, ct.name, exact) { return true; }
+        if ct.scopePath.len > 0 {
+            dn := List(u8).withCapacity(ct.scopePath.len + ct.name.len + 2);
+            defer dn.deinit();
+            appendDisplayName(*dn, ct);
+            if matchPattern(pat, dn.items, exact) { return true; }
+        }
+        fl := List(u8).withCapacity(ct.file.len + ct.scopePath.len + ct.name.len + 4);
+        defer fl.deinit();
+        ir_types.appendStr(*fl, ct.file);
+        ir_types.appendStr(*fl, "::");
+        appendDisplayName(*fl, ct);
+        return matchPattern(pat, fl.items, exact);
+    }
+
+    private compiledTestSelected :: (ct: *sema_ctx.CompiledTest, opts: *TestOpts) -> bool {
+        if opts.filters.len > 0 {
+            matched := false;
+            fi : i64 = 0;
+            while fi < opts.filters.len {
+                if compiledTestMatchesPattern(ct, opts.filters.items[fi], opts.exact) {
+                    matched = true;
+                    break;
+                }
+                fi += 1;
+            }
+            if !matched { return false; }
+        }
+        ei : i64 = 0;
+        while ei < opts.excludes.len {
+            if compiledTestMatchesPattern(ct, opts.excludes.items[ei], opts.exact) {
+                return false;
+            }
+            ei += 1;
+        }
+        return true;
+    }
+
+    private hasTestDeclHint :: (bytes: string) -> bool {
+        lineStart : i64 = 0;
         i : i64 = 0;
-        while i < src.len {
-            out.append(mem.clone(context.allocator, src.items[i]));
+        while i <= bytes.len {
+            if i == bytes.len or bytes[i] == '\n' {
+                line := bytes[lineStart..i];
+                codeEnd := line.len;
+                ci : i64 = 0;
+                while ci + 1 < line.len {
+                    if line[ci] == '/' and line[ci + 1] == '/' {
+                        codeEnd = ci;
+                        break;
+                    }
+                    ci += 1;
+                }
+                code := line[0..codeEnd];
+                pos : i64 = 0;
+                while pos + 5 <= code.len {
+                    if slice.equal(code[pos .. pos + 5], "@test") {
+                        k := pos + 5;
+                        while k < code.len and (code[k] == ' ' or code[k] == '\t') { k += 1; }
+                        if k < code.len and code[k] == '(' { return true; }
+                        pos += 5;
+                    } else {
+                        pos += 1;
+                    }
+                }
+                lineStart = i + 1;
+            }
             i += 1;
         }
-        return out;
+        return false;
     }
 
-    private scanTestsNode :: (
-        filePath: string,
-        source: string,
-        tree: *ast.Ast,
-        nid: ast.NodeId,
-        target: imports.TargetInfo,
-        scopeStack: *List(string),
-        out: *List(DiscoveredTest),
-    ) {
-        nd := tree.nodes.items[nid as i64].data;
-        match nd {
-            case .root: |r| {
-                i : u32 = 0;
-                while i < r.len {
-                    scanTestsNode(filePath, source, tree, tree.nodeIds.items[(r.start + i) as i64], target, scopeStack, out);
-                    i += 1;
-                }
-            }
-            case .block: |idx| {
-                r := tree.blocks.items[idx as i64].stmts;
-                i : u32 = 0;
-                while i < r.len {
-                    scanTestsNode(filePath, source, tree, tree.nodeIds.items[(r.start + i) as i64], target, scopeStack, out);
-                    i += 1;
-                }
-            }
-            case .scope_decl: |idx| {
-                sc := tree.scopeDecls.items[idx as i64];
-                scopeStack.append(sc.name);
-                i : u32 = 0;
-                while i < sc.decls.len {
-                    scanTestsNode(filePath, source, tree, tree.nodeIds.items[(sc.decls.start + i) as i64], target, scopeStack, out);
-                    i += 1;
-                }
-                _ = scopeStack.pop();
-            }
-            case .spread_decl: |inner| {
-                scanTestsNode(filePath, source, tree, inner, target, scopeStack, out);
-            }
-            case .if_expr: |idx| {
-                ie := tree.ifExprs.items[idx as i64];
-                if ie.is_comptime {
-                    hv := imports.evalHostExpr(null, tree, ie.condition, target);
-                    match hv {
-                        case .bool_v: |b| {
-                            if b {
-                                scanTestsNode(filePath, source, tree, ie.then_branch, target, scopeStack, out);
-                            } else if eb := ie.else_branch {
-                                scanTestsNode(filePath, source, tree, eb, target, scopeStack, out);
-                            }
-                        }
-                        else: {}
-                    }
-                }
-            }
-            case .match_expr: |idx| {
-                me := tree.matchExprs.items[idx as i64];
-                if me.is_comptime {
-                    subj := imports.evalHostExpr(null, tree, me.subject, target);
-                    chosen : ?ast.NodeId = null;
-                    elseBody : ?ast.NodeId = null;
-                    ai : u32 = 0;
-                    while ai < me.arms.len {
-                        arm := tree.matchArms.items[(me.arms.start + ai) as i64];
-                        if pat := arm.pattern {
-                            if chosen == null and imports.hostMatchHit(null, tree, subj, pat, target) {
-                                chosen = arm.body;
-                            }
-                        } else {
-                            elseBody = arm.body;
-                        }
-                        ai += 1;
-                    }
-                    if b := chosen {
-                        scanTestsNode(filePath, source, tree, b, target, scopeStack, out);
-                    } else if eb := elseBody {
-                        scanTestsNode(filePath, source, tree, eb, target, scopeStack, out);
-                    }
-                }
-            }
-            case .test_decl: |idx| {
-                td := tree.testDecls.items[idx as i64];
-                line := lineForOffset(source, tree.nodes.items[nid as i64].span.start);
-                disp := formatTestDisplayName(scopeStack, td.name);
-                skipCopy : ?string = null;
-                if sk := td.skip {
-                    skipCopy = mem.clone(context.allocator, sk);
-                }
-                out.append(DiscoveredTest{
-                    filePath = mem.clone(context.allocator, filePath),
-                    line = line,
-                    name = mem.clone(context.allocator, td.name),
-                    displayName = disp,
-                    scopeNames = cloneStringList(scopeStack),
-                    nodeId = nid,
-                    skip = skipCopy,
-                });
-            }
-            else: {}
-        }
+    private shouldSkipTestDir :: (name: string) -> bool {
+        if name.len == 0 or name[0] == '.' { return true; }
+        if slice.equal(name, "zig-out") { return true; }
+        if slice.equal(name, "node_modules") { return true; }
+        return false;
     }
 
-    private isSkippedDirName :: (name: string) -> bool {
-        return slice.equal(name, ".git") or
-               slice.equal(name, ".sx-tmp") or
-               slice.equal(name, "zig-out") or
-               slice.equal(name, "zig-cache");
-    }
-
-    private collectSxFilesFromDir :: (dirPath: string, out: *List(string)) {
+    private collectTestFilesFromDir :: (dirPath: string, shallow: bool, out: *List(string)) {
         entries := cimport.listDirNames(dirPath) ?? return;
         defer {
             ei : i64 = 0;
@@ -1602,20 +1668,16 @@ driver_cli :: scope {
         i : i64 = 0;
         while i < entries.len {
             name := entries.items[i];
-            if !isSkippedDirName(name) {
+            if name.len > 0 {
                 child := imports.joinPath(dirPath, name);
                 norm := imports.lexicalNormalize(child);
                 mem.free(context.allocator, child);
-                if sub := cimport.listDirNames(norm) {
-                    si : i64 = 0;
-                    while si < sub.len {
-                        mem.free(context.allocator, sub.items[si]);
-                        si += 1;
+                if imports.isDir(norm) {
+                    if !shallow and !shouldSkipTestDir(name) {
+                        collectTestFilesFromDir(norm, shallow, out);
                     }
-                    sub.deinit();
-                    collectSxFilesFromDir(norm, out);
                     mem.free(context.allocator, norm);
-                } else if slice.endsWith(name, ".sx") {
+                } else if name[0] != '.' and slice.endsWith(name, ".sx") {
                     out.append(norm);
                 } else {
                     mem.free(context.allocator, norm);
@@ -1625,37 +1687,1186 @@ driver_cli :: scope {
         }
     }
 
-    private matchesAnyFilter :: (t: *DiscoveredTest, filters: *List(string)) -> bool {
-        if filters.len == 0 { return true; }
+    private synthesizeTestRoot :: (files: []string) -> string {
+        buf := List(u8).withCapacity(128 + files.len * 64);
+        ir_types.appendStr(*buf, "@import \"modules/test_runner.sx\";\n");
+        ir_types.appendStr(*buf, "@import \"modules/build.sx\";\n");
+        fi : i64 = 0;
+        while fi < files.len {
+            ir_types.appendStr(*buf, "__sx_test_file_");
+            ir_types.appendI64(*buf, fi);
+            ir_types.appendStr(*buf, " :: @import \"");
+            file := files[fi];
+            ci : i64 = 0;
+            while ci < file.len {
+                ch := file[ci];
+                if ch == '\\' or ch == '"' { buf.append('\\'); }
+                buf.append(ch);
+                ci += 1;
+            }
+            ir_types.appendStr(*buf, "\";\n");
+            fi += 1;
+        }
+        return buf.items;
+    }
+
+    private appendDur :: (out: *List(u8), durNs: i64) {
+        ns := if durNs < 0 then 0 else durNs;
+        if ns < 1_000_000 {
+            ir_types.appendI64(out, ns / 1_000);
+            ir_types.appendStr(out, "us");
+        } else if ns < 1_000_000_000 {
+            ms := ns / 1_000_000;
+            tenths := (ns % 1_000_000) / 100_000;
+            ir_types.appendI64(out, ms);
+            out.append('.');
+            ir_types.appendI64(out, tenths);
+            ir_types.appendStr(out, "ms");
+        } else {
+            secs := ns / 1_000_000_000;
+            hundredths := (ns % 1_000_000_000) / 10_000_000;
+            ir_types.appendI64(out, secs);
+            out.append('.');
+            if hundredths < 10 { out.append('0'); }
+            ir_types.appendI64(out, hundredths);
+            out.append('s');
+        }
+    }
+
+    private printNoTestMatches :: (filters: []string) {
+        buf := List(u8).withCapacity(128);
+        defer buf.deinit();
+        ir_types.appendStr(*buf, "error: no test matches the filter");
+        fi : i64 = 0;
+        while fi < filters.len {
+            ir_types.appendStr(*buf, " '");
+            ir_types.appendStr(*buf, filters[fi]);
+            buf.append('\'');
+            fi += 1;
+        }
+        ir_types.appendStr(*buf, " (--allow-empty accepts a run of no test)\n");
+        writeStderr(buf.items);
+    }
+
+    private printTestingHeader :: (comptimeCount: i64, runtimeCount: i64, fileCount: i64) {
+        total := comptimeCount + runtimeCount;
+        color := useStderrColor();
+        cReset := if color then "\x1b[0m" else "";
+        cBold := if color then "\x1b[1m" else "";
+        cDim := if color then "\x1b[2m" else "";
+        cCyan := if color then "\x1b[1;36m" else "";
+        buf := List(u8).withCapacity(128);
+        defer buf.deinit();
+        ir_types.appendStr(*buf, "  ");
+        ir_types.appendStr(*buf, cCyan);
+        ir_types.appendStr(*buf, "▶ Testing  ");
+        ir_types.appendStr(*buf, cReset);
+        ir_types.appendStr(*buf, cBold);
+        ir_types.appendI64(*buf, total);
+        ir_types.appendStr(*buf, if total == 1 then " test" else " tests");
+        ir_types.appendStr(*buf, cReset);
+        ir_types.appendStr(*buf, " ");
+        ir_types.appendStr(*buf, cDim);
+        if comptimeCount > 0 and runtimeCount > 0 {
+            buf.append('(');
+            ir_types.appendI64(*buf, comptimeCount);
+            ir_types.appendStr(*buf, " comptime, ");
+            ir_types.appendI64(*buf, runtimeCount);
+            ir_types.appendStr(*buf, " runtime across ");
+            ir_types.appendI64(*buf, fileCount);
+            ir_types.appendStr(*buf, if fileCount == 1 then " file)" else " files)");
+        } else if comptimeCount > 0 {
+            ir_types.appendStr(*buf, "(comptime)");
+        } else {
+            buf.append('(');
+            ir_types.appendI64(*buf, fileCount);
+            ir_types.appendStr(*buf, if fileCount == 1 then " file)" else " files)");
+        }
+        ir_types.appendStr(*buf, cReset);
+        buf.append('\n');
+        writeStderr(buf.items);
+    }
+
+    private printComptimeOutcome :: (
+        ct: *sema_ctx.CompiledTest,
+        status: sema_ct.ComptimeTestStatus,
+        durNs: i64,
+        detail: string,
+        captured: string,
+    ) {
+        color := useStderrColor();
+        cReset := if color then "\x1b[0m" else "";
+        cBold := if color then "\x1b[1m" else "";
+        cDim := if color then "\x1b[2m" else "";
+        cGreen := if color then "\x1b[1;32m" else "";
+        cRed := if color then "\x1b[1;31m" else "";
+        cYellow := if color then "\x1b[1;33m" else "";
+        cCyan := if color then "\x1b[36m" else "";
+
+        badge := if status == .passed then "  ✓ PASS  " else if status == .skipped then "  ○ SKIP  " else "  ✗ FAIL  ";
+        badgeColor := if status == .passed then cGreen else if status == .skipped then cYellow else cRed;
+
+        line := List(u8).withCapacity(160 + captured.len);
+        defer line.deinit();
+        ir_types.appendStr(*line, badgeColor);
+        ir_types.appendStr(*line, badge);
+        ir_types.appendStr(*line, cReset);
+        ir_types.appendStr(*line, cCyan);
+        ir_types.appendStr(*line, "[comptime] ");
+        ir_types.appendStr(*line, cReset);
+        if status == .failed { ir_types.appendStr(*line, cBold); }
+        appendDisplayName(*line, ct);
+        if status == .failed { ir_types.appendStr(*line, cReset); }
+        ir_types.appendStr(*line, "  ");
+        ir_types.appendStr(*line, cDim);
+        line.append('(');
+        ir_types.appendStr(*line, ct.file);
+        line.append(':');
+        ir_types.appendI64(*line, ct.line as i64);
+        line.append(')');
+        ir_types.appendStr(*line, cReset);
+
+        if status != .skipped {
+            ir_types.appendStr(*line, "  ");
+            ir_types.appendStr(*line, cDim);
+            appendDur(*line, durNs);
+            ir_types.appendStr(*line, cReset);
+        }
+        if detail.len > 0 {
+            detColor := if status == .failed then cRed else cDim;
+            ir_types.appendStr(*line, "  ");
+            ir_types.appendStr(*line, detColor);
+            ir_types.appendStr(*line, "— ");
+            ir_types.appendStr(*line, detail);
+            ir_types.appendStr(*line, cReset);
+        }
+        line.append('\n');
+
+        if captured.len > 0 {
+            start : i64 = 0;
+            ci : i64 = 0;
+            while ci < captured.len {
+                if captured[ci] == '\n' {
+                    ir_types.appendStr(*line, "    ");
+                    ir_types.appendStr(*line, cDim);
+                    ir_types.appendStr(*line, "│ ");
+                    ir_types.appendStr(*line, cReset);
+                    ir_types.appendStr(*line, captured[start..ci]);
+                    line.append('\n');
+                    start = ci + 1;
+                }
+                ci += 1;
+            }
+            if start < captured.len {
+                ir_types.appendStr(*line, "    ");
+                ir_types.appendStr(*line, cDim);
+                ir_types.appendStr(*line, "│ ");
+                ir_types.appendStr(*line, cReset);
+                ir_types.appendStr(*line, captured[start..captured.len]);
+                line.append('\n');
+            }
+        }
+        writeStderr(line.items);
+    }
+
+    private printComptimeSummary :: (passed: i64, failed: i64, skipped: i64, durNs: i64) {
+        color := useStderrColor();
+        cReset := if color then "\x1b[0m" else "";
+        cDim := if color then "\x1b[2m" else "";
+        cGreen := if color then "\x1b[1;32m" else "";
+        cRed := if color then "\x1b[1;31m" else "";
+        cYellow := if color then "\x1b[33m" else "";
+        cCyan := if color then "\x1b[36m" else "";
+
+        out := List(u8).withCapacity(192);
+        defer out.deinit();
+        ir_types.appendStr(*out, cDim);
+        ir_types.appendStr(*out, "────────────────────────────────────────────────────────\n");
+        ir_types.appendStr(*out, cReset);
+        if failed > 0 {
+            ir_types.appendStr(*out, cRed);
+            ir_types.appendStr(*out, "  ✗  ");
+            ir_types.appendStr(*out, cReset);
+        } else {
+            ir_types.appendStr(*out, cGreen);
+            ir_types.appendStr(*out, "  ✓  ");
+            ir_types.appendStr(*out, cReset);
+        }
+        ir_types.appendStr(*out, if passed > 0 then cGreen else cDim);
+        ir_types.appendI64(*out, passed);
+        ir_types.appendStr(*out, " passed");
+        ir_types.appendStr(*out, cReset);
+        if failed > 0 {
+            ir_types.appendStr(*out, " · ");
+            ir_types.appendStr(*out, cRed);
+            ir_types.appendI64(*out, failed);
+            ir_types.appendStr(*out, " failed");
+            ir_types.appendStr(*out, cReset);
+        }
+        if skipped > 0 {
+            ir_types.appendStr(*out, " · ");
+            ir_types.appendStr(*out, cYellow);
+            ir_types.appendI64(*out, skipped);
+            ir_types.appendStr(*out, " skipped");
+            ir_types.appendStr(*out, cReset);
+        }
+        ir_types.appendStr(*out, " ");
+        ir_types.appendStr(*out, cCyan);
+        ir_types.appendStr(*out, "(comptime)");
+        ir_types.appendStr(*out, cReset);
+        ir_types.appendStr(*out, "  ");
+        ir_types.appendStr(*out, cDim);
+        out.append('(');
+        appendDur(*out, durNs);
+        out.append(')');
+        ir_types.appendStr(*out, cReset);
+        out.append('\n');
+        writeStderr(out.items);
+    }
+
+    private pathBaseName :: (path: string) -> string {
+        start : i64 = 0;
         i : i64 = 0;
-        while i < filters.len {
-            f := filters.items[i];
-            if containsSubstring(t.displayName, f) or containsSubstring(t.filePath, f) {
-                return true;
+        while i < path.len {
+            if path[i] == '/' { start = i + 1; }
+            i += 1;
+        }
+        return path[start..path.len];
+    }
+
+    private formatTargetSummary :: (files: []string) -> string {
+        if files.len == 1 {
+            return mem.clone(context.allocator, files[0]);
+        }
+        out := List(u8).withCapacity(64);
+        ir_types.appendI64(*out, files.len);
+        ir_types.appendStr(*out, " files (");
+        show := if files.len < 3 then files.len else 3;
+        i : i64 = 0;
+        while i < show {
+            if i > 0 { ir_types.appendStr(*out, ", "); }
+            ir_types.appendStr(*out, pathBaseName(files[i]));
+            i += 1;
+        }
+        if files.len > show {
+            ir_types.appendStr(*out, ", +");
+            ir_types.appendI64(*out, files.len - show);
+            ir_types.appendStr(*out, " more");
+        }
+        out.append(')');
+        return out.items;
+    }
+
+    private printCompiledHeader :: (targetSummary: string, durNs: i64, note: ?string) {
+        color := useStderrColor();
+        cReset := if color then "\x1b[0m" else "";
+        cBold := if color then "\x1b[1m" else "";
+        cDim := if color then "\x1b[2m" else "";
+        cGreen := if color then "\x1b[1;32m" else "";
+        out := List(u8).withCapacity(128 + targetSummary.len);
+        defer out.deinit();
+        ir_types.appendStr(*out, cGreen);
+        ir_types.appendStr(*out, "  ✓ Compiled ");
+        ir_types.appendStr(*out, cReset);
+        ir_types.appendStr(*out, cBold);
+        ir_types.appendStr(*out, targetSummary);
+        ir_types.appendStr(*out, cReset);
+        ir_types.appendStr(*out, "  ");
+        ir_types.appendStr(*out, cDim);
+        out.append('(');
+        appendDur(*out, durNs);
+        if n := note {
+            ir_types.appendStr(*out, ", ");
+            ir_types.appendStr(*out, n);
+        }
+        out.append(')');
+        ir_types.appendStr(*out, cReset);
+        out.append('\n');
+        writeStderr(out.items);
+    }
+
+    private printPackagesSummary :: (totals: []i64, notCompiled: i64, packageCount: i64, durNs: i64, failed: bool) {
+        color := useStderrColor();
+        cReset := if color then "\x1b[0m" else "";
+        cBold := if color then "\x1b[1m" else "";
+        cDim := if color then "\x1b[2m" else "";
+        cGreen := if color then "\x1b[1;32m" else "";
+        cRed := if color then "\x1b[1;31m" else "";
+        cYellow := if color then "\x1b[33m" else "";
+        cCyan := if color then "\x1b[36m" else "";
+
+        out := List(u8).withCapacity(256);
+        defer out.deinit();
+        ir_types.appendStr(*out, cDim);
+        ir_types.appendStr(*out, "════════════════════════════════════════════════════════\n");
+        ir_types.appendStr(*out, cReset);
+        ir_types.appendStr(*out, if failed then cRed else cGreen);
+        ir_types.appendStr(*out, if failed then "  ✗  " else "  ✓  ");
+        ir_types.appendStr(*out, cReset);
+        ir_types.appendStr(*out, cBold);
+        ir_types.appendI64(*out, packageCount);
+        ir_types.appendStr(*out, " packages:");
+        ir_types.appendStr(*out, cReset);
+        out.append(' ');
+        ir_types.appendStr(*out, if totals[0] > 0 then cGreen else cDim);
+        ir_types.appendI64(*out, totals[0]);
+        ir_types.appendStr(*out, " passed");
+        ir_types.appendStr(*out, cReset);
+        if totals[1] > 0 {
+            ir_types.appendStr(*out, " · ");
+            ir_types.appendStr(*out, cRed);
+            ir_types.appendI64(*out, totals[1]);
+            ir_types.appendStr(*out, " failed");
+            ir_types.appendStr(*out, cReset);
+        }
+        if notCompiled > 0 {
+            ir_types.appendStr(*out, " · ");
+            ir_types.appendStr(*out, cRed);
+            ir_types.appendI64(*out, notCompiled);
+            ir_types.appendStr(*out, " not compiled");
+            ir_types.appendStr(*out, cReset);
+        }
+        if totals[2] > 0 {
+            ir_types.appendStr(*out, " · ");
+            ir_types.appendStr(*out, cYellow);
+            ir_types.appendI64(*out, totals[2]);
+            ir_types.appendStr(*out, " skipped");
+            ir_types.appendStr(*out, cReset);
+        }
+        if totals[3] > 0 {
+            ir_types.appendStr(*out, " · ");
+            ir_types.appendStr(*out, cCyan);
+            ir_types.appendI64(*out, totals[3]);
+            ir_types.appendStr(*out, if totals[3] != 1 then " goldens updated" else " golden updated");
+            ir_types.appendStr(*out, cReset);
+        }
+        ir_types.appendStr(*out, "  ");
+        ir_types.appendStr(*out, cDim);
+        out.append('(');
+        appendDur(*out, durNs);
+        out.append(')');
+        ir_types.appendStr(*out, cReset);
+        out.append('\n');
+        writeStderr(out.items);
+    }
+
+    private hostCpuCount :: () -> i64 {
+        inline if @host.os == .linux {
+            mask : [16]u64 = .[ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
+            sysNum : i64 = 123;
+            inline if @host.arch == .x86_64 { sysNum = 204; }
+            rc := cimport.linuxSyscall(sysNum, 0, @sizeOf([16]u64), @reinterpret(usize, *mask[0]) as i64, 0, 0, 0);
+            if rc > 0 {
+                words := rc / @sizeOf(u64);
+                if words > mask.len { words = mask.len; }
+                n : i64 = 0;
+                wi : i64 = 0;
+                while wi < words {
+                    v := mask[wi];
+                    while v != 0 {
+                        v = v & (v - 1);
+                        n += 1;
+                    }
+                    wi += 1;
+                }
+                if n > 0 { return n; }
+            }
+            return 1;
+        } else {
+            n := c.sysconf(58);
+            return if n > 0 then n else 1;
+        }
+    }
+
+    private signalTagName :: (sig: u8) -> string {
+        if sig == 1 { return "HUP"; }
+        if sig == 2 { return "INT"; }
+        if sig == 3 { return "QUIT"; }
+        if sig == 4 { return "ILL"; }
+        if sig == 5 { return "TRAP"; }
+        if sig == 6 { return "ABRT"; }
+        if sig == 8 { return "FPE"; }
+        if sig == 9 { return "KILL"; }
+        if sig == 11 { return "SEGV"; }
+        if sig == 13 { return "PIPE"; }
+        if sig == 14 { return "ALRM"; }
+        if sig == 15 { return "TERM"; }
+        inline if @host.os == .linux {
+            if sig == 7 { return "BUS"; }
+            if sig == 10 { return "USR1"; }
+            if sig == 12 { return "USR2"; }
+            if sig == 31 { return "SYS"; }
+        } else {
+            if sig == 10 { return "BUS"; }
+            if sig == 12 { return "SYS"; }
+            if sig == 30 { return "USR1"; }
+            if sig == 31 { return "USR2"; }
+        }
+        return "unknown";
+    }
+
+    private removeDirTree :: (dirPath: string) {
+        if entries := cimport.listDirNames(dirPath) {
+            ei : i64 = 0;
+            while ei < entries.len {
+                child := imports.joinPath(dirPath, entries.items[ei]);
+                if imports.isDir(child) {
+                    removeDirTree(child);
+                } else {
+                    cimport.removeFile(child);
+                }
+                mem.free(context.allocator, child);
+                mem.free(context.allocator, entries.items[ei]);
+                ei += 1;
+            }
+            entries.deinit();
+        }
+        _ = sema_ct_fs.deleteDir(dirPath);
+    }
+
+    private TestPackage :: struct {
+        dir: string = "";
+        files: List(string) = .{};
+
+        deinit :: (self: *TestPackage) {
+            self.files.deinit();
+        }
+    }
+
+    private groupPackages :: (files: []string) -> List(TestPackage) {
+        byDir := ir_types.StrMap{};
+        defer byDir.deinit();
+        pkgs := List(TestPackage).withCapacity(4);
+        fi : i64 = 0;
+        while fi < files.len {
+            file := files[fi];
+            dir := cimport.dirName(file);
+            if idx := byDir.get(dir) {
+                pkgs.items[idx as i64].files.append(file);
+            } else {
+                idx := pkgs.len as u32;
+                pkg := TestPackage{ dir = dir, files = List(string).withCapacity(4) };
+                pkg.files.append(file);
+                pkgs.append(pkg);
+                byDir.put(dir, idx);
+            }
+            fi += 1;
+        }
+        i : i64 = 1;
+        while i < pkgs.len {
+            key := pkgs.items[i];
+            j := i;
+            while j > 0 and cimport.strLess(key.dir, pkgs.items[j - 1].dir) {
+                pkgs.items[j] = pkgs.items[j - 1];
+                j -= 1;
+            }
+            pkgs.items[j] = key;
+            i += 1;
+        }
+        return pkgs;
+    }
+
+    private PackageBinary :: struct {
+        path: string = "";
+        temporary: bool = false;
+        args: List(string) = .{};
+
+        deinit :: (self: *PackageBinary) {
+            if self.path.len > 0 { mem.free(context.allocator, self.path); }
+            i : i64 = 0;
+            while i < self.args.len {
+                mem.free(context.allocator, self.args.items[i]);
+                i += 1;
+            }
+            self.args.deinit();
+        }
+    }
+
+    private PackageComptimeCounts :: struct {
+        passed: i64 = 0;
+        failed: i64 = 0;
+        skipped: i64 = 0;
+    }
+
+    private PackageResult :: enum {
+        binary: PackageBinary;
+        comptime_counts: PackageComptimeCounts;
+        listed: i64;
+    }
+
+    private parseSpaceI64s :: (text: string, out: []i64) -> i64 {
+        count : i64 = 0;
+        pos : i64 = 0;
+        while pos < text.len and count < out.len {
+            while pos < text.len and (text[pos] == ' ' or text[pos] == '\t' or text[pos] == '\r' or text[pos] == '\n') {
+                pos += 1;
+            }
+            if pos >= text.len { break; }
+            start := pos;
+            while pos < text.len and text[pos] != ' ' and text[pos] != '\t' and text[pos] != '\r' and text[pos] != '\n' {
+                pos += 1;
+            }
+            val := strconv.parseInt(i64, text[start..pos], 10) catch break;
+            out[count] = val;
+            count += 1;
+        }
+        return count;
+    }
+
+    private writePackageResultBinary :: (path: string, binPath: string, temporary: bool, extraArgs: []string) {
+        buf := List(u8).withCapacity(64 + binPath.len + extraArgs.len * 16);
+        defer buf.deinit();
+        ir_types.appendStr(*buf, "binary\n");
+        ir_types.appendStr(*buf, binPath);
+        buf.append('\n');
+        ir_types.appendStr(*buf, if temporary then "temporary\n" else "kept\n");
+        ai : i64 = 0;
+        while ai < extraArgs.len {
+            ir_types.appendStr(*buf, extraArgs[ai]);
+            buf.append('\n');
+            ai += 1;
+        }
+        fs.writeFile(path, buf.items) catch fail(concat("cannot write ", path));
+    }
+
+    private writePackageResultComptime :: (path: string, passed: i64, failed: i64, skipped: i64) {
+        buf := List(u8).withCapacity(64);
+        defer buf.deinit();
+        ir_types.appendStr(*buf, "comptime\n");
+        ir_types.appendI64(*buf, passed);
+        buf.append(' ');
+        ir_types.appendI64(*buf, failed);
+        buf.append(' ');
+        ir_types.appendI64(*buf, skipped);
+        buf.append('\n');
+        fs.writeFile(path, buf.items) catch fail(concat("cannot write ", path));
+    }
+
+    private writePackageResultListed :: (path: string, count: i64) {
+        buf := List(u8).withCapacity(32);
+        defer buf.deinit();
+        ir_types.appendStr(*buf, "listed\n");
+        ir_types.appendI64(*buf, count);
+        buf.append('\n');
+        fs.writeFile(path, buf.items) catch fail(concat("cannot write ", path));
+    }
+
+    private readPackageResult :: (path: string) -> ?PackageResult {
+        text := fs.readFile(path) catch return null;
+        defer mem.free(context.allocator, text);
+        end := text.len;
+        while end > 0 and text[end - 1] == '\n' { end -= 1; }
+        trimmed := text[0..end];
+        if trimmed.len == 0 { return null; }
+
+        lines := List(string).withCapacity(8);
+        defer lines.deinit();
+        start : i64 = 0;
+        ci : i64 = 0;
+        while ci <= trimmed.len {
+            if ci == trimmed.len or trimmed[ci] == '\n' {
+                lines.append(trimmed[start..ci]);
+                start = ci + 1;
+            }
+            ci += 1;
+        }
+        if lines.len == 0 { return null; }
+        kind := lines.items[0];
+        if slice.equal(kind, "comptime") {
+            if lines.len < 2 { return null; }
+            counts : [3]i64 = .[ 0, 0, 0 ];
+            if parseSpaceI64s(lines.items[1], counts[0..counts.len]) != counts.len { return null; }
+            return .comptime_counts(PackageComptimeCounts{
+                passed = counts[0],
+                failed = counts[1],
+                skipped = counts[2],
+            });
+        }
+        if slice.equal(kind, "listed") {
+            if lines.len < 2 { return null; }
+            counts : [1]i64 = .[ 0 ];
+            if parseSpaceI64s(lines.items[1], counts[0..counts.len]) != counts.len { return null; }
+            return .listed(counts[0]);
+        }
+        if !slice.equal(kind, "binary") or lines.len < 3 { return null; }
+        binPath := mem.clone(context.allocator, lines.items[1]);
+        temporary := slice.equal(lines.items[2], "temporary");
+        pargs := List(string).withCapacity(if lines.len > 3 then lines.len - 3 else 0);
+        li : i64 = 3;
+        while li < lines.len {
+            pargs.append(mem.clone(context.allocator, lines.items[li]));
+            li += 1;
+        }
+        return .binary(PackageBinary{ path = binPath, temporary = temporary, args = pargs });
+    }
+
+    private PackageProcState :: enum u8 {
+        pending = 0;
+        running = 1;
+        done = 2;
+    }
+
+    private PackageProc :: struct {
+        pid: ?i64 = null;
+        state: PackageProcState = .pending;
+        term: ?cimport.ChildStatus = null;
+        taken: bool = false;
+    }
+
+    private packageScratchPath :: (scratch: string, idx: i64, ext: string) -> string {
+        buf := List(u8).withCapacity(scratch.len + ext.len + 24);
+        ir_types.appendStr(*buf, scratch);
+        buf.append('/');
+        ir_types.appendI64(*buf, idx);
+        buf.append('.');
+        ir_types.appendStr(*buf, ext);
+        return buf.items;
+    }
+
+    private appendRuntimeArgs :: (argv: *List(string), ownedArgs: *List(string), opts: *TestOpts) {
+        fi : i64 = 0;
+        while fi < opts.filters.len {
+            argv.append("--filter");
+            argv.append(opts.filters.items[fi]);
+            fi += 1;
+        }
+        ei : i64 = 0;
+        while ei < opts.excludes.len {
+            argv.append("--exclude");
+            argv.append(opts.excludes.items[ei]);
+            ei += 1;
+        }
+        if opts.exact { argv.append("--exact"); }
+        if opts.listOnly { argv.append("--list"); }
+        if j := opts.jobs {
+            argv.append("--jobs");
+            argv.append(j);
+        }
+        if t := opts.timeout {
+            argv.append("--timeout");
+            argv.append(t);
+        }
+        if opts.failFast { argv.append("--fail-fast"); }
+        if opts.updateGoldens { argv.append("--update-goldens"); }
+        if opts.verbose { argv.append("--verbose"); }
+        if opts.nocapture { argv.append("--nocapture"); }
+        if opts.direct { argv.append("--direct"); }
+        if opts.allowEmpty { argv.append("--allow-empty"); }
+        if sl := opts.slowest {
+            argv.append("--slowest");
+            argv.append(sl);
+        }
+        piBuf := List(u8).withCapacity(16);
+        ir_types.appendI64(*piBuf, opts.progressIntervalS);
+        ownedArgs.append(piBuf.items);
+        argv.append("--progress-interval");
+        argv.append(piBuf.items);
+    }
+
+    private launchPackageCompile :: (
+        scratch: string,
+        idx: i64,
+        pkg: *TestPackage,
+        opts: *TestOpts,
+        exePath: ?string,
+        proc: *PackageProc,
+        running: *i64,
+    ) {
+        resultPath := packageScratchPath(scratch, idx, "result");
+        defer mem.free(context.allocator, resultPath);
+        buildPath := packageScratchPath(scratch, idx, "build");
+        defer mem.free(context.allocator, buildPath);
+        outPath := packageScratchPath(scratch, idx, "out");
+        defer mem.free(context.allocator, outPath);
+
+        buildFd := cimport.createOutputFile(buildPath) ?? {
+            proc.state = .done;
+            proc.term = .spawn_err;
+            return;
+        };
+        outFd := cimport.createOutputFile(outPath) ?? {
+            cimport.closeRawFd(buildFd);
+            proc.state = .done;
+            proc.term = .spawn_err;
+            return;
+        };
+
+        progName := exePath ?? "sx-boot";
+        childArgs := List(string).withCapacity(5 + opts.packageFlags.len + pkg.files.len);
+        defer childArgs.deinit();
+        childArgs.append(progName);
+        childArgs.append("test");
+        childArgs.append("--package-result");
+        childArgs.append(resultPath);
+        childArgs.append("--allow-empty");
+        fi : i64 = 0;
+        while fi < opts.packageFlags.len {
+            childArgs.append(opts.packageFlags.items[fi]);
+            fi += 1;
+        }
+        pi : i64 = 0;
+        while pi < pkg.files.len {
+            childArgs.append(pkg.files.items[pi]);
+            pi += 1;
+        }
+
+        match cimport.forkProcess() {
+            case .failed: {
+                cimport.closeRawFd(outFd);
+                cimport.closeRawFd(buildFd);
+                proc.state = .done;
+                proc.term = .spawn_err;
+            }
+            case .child: {
+                nullFd := cimport.openDevNullRead() ?? cimport.exitImmediate(1);
+                if !cimport.dupToStdFd(nullFd, 0) or !cimport.dupToStdFd(outFd, 1) or !cimport.dupToStdFd(buildFd, 2) {
+                    cimport.exitImmediate(1);
+                }
+                if nullFd > 2 { cimport.closeRawFd(nullFd); }
+                if outFd > 2 { cimport.closeRawFd(outFd); }
+                if buildFd > 2 { cimport.closeRawFd(buildFd); }
+                childSeq : i64 = 0;
+                runTestCommand(childArgs.items, exePath, *childSeq);
+                cimport.exitImmediate(0);
+            }
+            case .parent: |pid| {
+                cimport.closeRawFd(outFd);
+                cimport.closeRawFd(buildFd);
+                proc.pid = pid;
+                proc.state = .running;
+                running.* += 1;
+            }
+        }
+    }
+
+    private reapPackageChildren :: (procs: []PackageProc, running: *i64, blocking: bool) -> bool {
+        reapedAny := false;
+        wantBlock := blocking;
+        while running.* > 0 {
+            w := cimport.waitAnyChild(wantBlock and !reapedAny);
+            match w {
+                case .reaped: |ent| {
+                    pi : i64 = 0;
+                    while pi < procs.len {
+                        if p := procs[pi].pid {
+                            if p == ent.pid {
+                                procs[pi].pid = null;
+                                procs[pi].term = ent.status;
+                                procs[pi].state = .done;
+                                running.* -= 1;
+                                reapedAny = true;
+                                break;
+                            }
+                        }
+                        pi += 1;
+                    }
+                }
+                case .none: return reapedAny;
+                case .err: return reapedAny;
+            }
+            if wantBlock and reapedAny {
+                wantBlock = false;
+            }
+        }
+        return reapedAny;
+    }
+
+    private findReadyPackage :: (procs: []PackageProc) -> ?i64 {
+        i : i64 = 0;
+        while i < procs.len {
+            if procs[i].state == .done and !procs[i].taken {
+                return i;
             }
             i += 1;
         }
-        return false;
+        return null;
+    }
+
+    private runPackages :: (
+        packages: []TestPackage,
+        opts: *TestOpts,
+        timer: *Timing,
+        exePath: ?string,
+        tmpSeq: *i64,
+    ) -> bool {
+        scratch := cimport.nextTempPath("test-pkgs", tmpSeq);
+        defer mem.free(context.allocator, scratch);
+        ensureDirAll(scratch);
+
+        procs := List(PackageProc).withCapacity(packages.len);
+        defer procs.deinit();
+        pi : i64 = 0;
+        while pi < packages.len {
+            procs.append(PackageProc{});
+            pi += 1;
+        }
+
+        cpus := hostCpuCount();
+        maxJobs := if packages.len < cpus then packages.len else cpus;
+        if maxJobs < 1 { maxJobs = 1; }
+
+        startNs := monoNowNs();
+        timer.mark();
+
+        nextToLaunch : i64 = 0;
+        running : i64 = 0;
+        stopLaunching := false;
+
+        totals : [5]i64 = .[ 0, 0, 0, 0, 0 ];
+        notCompiled : i64 = 0;
+        anyFailed := false;
+
+        processed : i64 = 0;
+        while processed < packages.len {
+            if opts.failFast and anyFailed {
+                stopLaunching = true;
+                break;
+            }
+            while !stopLaunching and running < maxJobs and nextToLaunch < packages.len {
+                launchPackageCompile(scratch, nextToLaunch, *packages[nextToLaunch], opts, exePath, *procs.items[nextToLaunch], *running);
+                nextToLaunch += 1;
+            }
+            _ = reapPackageChildren(procs.items, *running, false);
+            readyIdx := findReadyPackage(procs.items);
+            while readyIdx == null {
+                if running <= 0 { break; }
+                if !reapPackageChildren(procs.items, *running, true) { break; }
+                readyIdx = findReadyPackage(procs.items);
+            }
+            idx := readyIdx ?? break;
+            procs.items[idx].taken = true;
+            processed += 1;
+
+            if !(opts.failFast and anyFailed) {
+                while !stopLaunching and running < maxJobs and nextToLaunch < packages.len {
+                    launchPackageCompile(scratch, nextToLaunch, *packages[nextToLaunch], opts, exePath, *procs.items[nextToLaunch], *running);
+                    nextToLaunch += 1;
+                }
+            }
+
+            pkgDir := packages[idx].dir;
+            buildPath := packageScratchPath(scratch, idx, "build");
+            buildReadOk := true;
+            buildText := fs.readFile(buildPath) catch {
+                buildReadOk = false;
+                ""
+            };
+            if buildReadOk {
+                if buildText.len > 0 { writeStderr(buildText); }
+                mem.free(context.allocator, buildText);
+            }
+            mem.free(context.allocator, buildPath);
+
+            outPath := packageScratchPath(scratch, idx, "out");
+            outReadOk := true;
+            outText := fs.readFile(outPath) catch {
+                outReadOk = false;
+                ""
+            };
+            if outReadOk {
+                if outText.len > 0 { writeStdout(outText); }
+                mem.free(context.allocator, outText);
+            }
+            mem.free(context.allocator, outPath);
+
+            compiled := false;
+            if term := procs.items[idx].term {
+                match term {
+                    case .exited: |code| { compiled = code == 0; }
+                    else: {}
+                }
+            }
+            resultOpt : ?PackageResult = null;
+            if compiled {
+                resultPath := packageScratchPath(scratch, idx, "result");
+                resultOpt = readPackageResult(resultPath);
+                mem.free(context.allocator, resultPath);
+            }
+
+            res := resultOpt ?? {
+                errBuf := List(u8).withCapacity(64 + pkgDir.len);
+                defer errBuf.deinit();
+                ir_types.appendStr(*errBuf, "error: the tests of ");
+                ir_types.appendStr(*errBuf, pkgDir);
+                ir_types.appendStr(*errBuf, " did not compile\n");
+                writeStderr(errBuf.items);
+                notCompiled += 1;
+                anyFailed = true;
+                continue;
+            };
+
+            match res {
+                case .comptime_counts: |counts| {
+                    totals[0] += counts.passed;
+                    totals[1] += counts.failed;
+                    totals[2] += counts.skipped;
+                    if counts.failed > 0 { anyFailed = true; }
+                }
+                case .listed: |count| {
+                    totals[4] += count;
+                }
+                case .binary: |rawBin| {
+                    bin := rawBin;
+                    summaryPath := packageScratchPath(scratch, idx, "summary");
+                    argv := List(string).withCapacity(28 + opts.filters.len * 2 + opts.excludes.len * 2 + bin.args.len + opts.extraArgs.len);
+                    ownedArgs := List(string).withCapacity(4);
+                    argv.append(bin.path);
+                    appendRuntimeArgs(*argv, *ownedArgs, opts);
+                    bi : i64 = 0;
+                    while bi < bin.args.len {
+                        argv.append(bin.args.items[bi]);
+                        bi += 1;
+                    }
+                    argv.append("--allow-empty");
+                    argv.append("--summary-file");
+                    argv.append(summaryPath);
+                    if opts.extraArgs.len > 0 {
+                        argv.append("--");
+                        xi : i64 = 0;
+                        while xi < opts.extraArgs.len {
+                            argv.append(opts.extraArgs.items[xi]);
+                            xi += 1;
+                        }
+                    }
+
+                    st := runSubprocessStatus(bin.path, argv.items);
+                    oi : i64 = 0;
+                    while oi < ownedArgs.len {
+                        mem.free(context.allocator, ownedArgs.items[oi]);
+                        oi += 1;
+                    }
+                    ownedArgs.deinit();
+                    argv.deinit();
+
+                    match st {
+                        case .exited: |code| {
+                            if code != 0 { anyFailed = true; }
+                        }
+                        case .signaled: |sig| {
+                            anyFailed = true;
+                            msgBuf := List(u8).withCapacity(96 + pkgDir.len);
+                            defer msgBuf.deinit();
+                            ir_types.appendStr(*msgBuf, "error: the test binary of ");
+                            ir_types.appendStr(*msgBuf, pkgDir);
+                            ir_types.appendStr(*msgBuf, " ended on signal ");
+                            ir_types.appendStr(*msgBuf, signalTagName(sig));
+                            ir_types.appendStr(*msgBuf, " (");
+                            ir_types.appendI64(*msgBuf, sig as i64);
+                            ir_types.appendStr(*msgBuf, ")\n");
+                            writeStderr(msgBuf.items);
+                        }
+                        case .spawn_err: {
+                            anyFailed = true;
+                            msgBuf := List(u8).withCapacity(64 + bin.path.len);
+                            defer msgBuf.deinit();
+                            ir_types.appendStr(*msgBuf, "error: failed to launch test binary '");
+                            ir_types.appendStr(*msgBuf, bin.path);
+                            ir_types.appendStr(*msgBuf, "'\n");
+                            writeStderr(msgBuf.items);
+                        }
+                        case .wait_err: {
+                            anyFailed = true;
+                            writeStderr("error: test binary execution failed\n");
+                        }
+                    }
+
+                    if bin.temporary {
+                        cimport.removeFile(bin.path);
+                    }
+                    bin.deinit();
+
+                    sumReadOk := true;
+                    sumText := fs.readFile(summaryPath) catch {
+                        sumReadOk = false;
+                        ""
+                    };
+                    mem.free(context.allocator, summaryPath);
+                    if sumReadOk {
+                        if sumText.len > 0 {
+                            parsed : [5]i64 = .[ 0, 0, 0, 0, 0 ];
+                            nParsed := parseSpaceI64s(sumText, parsed[0..parsed.len]);
+                            si : i64 = 0;
+                            while si < nParsed {
+                                totals[si] += parsed[si];
+                                si += 1;
+                            }
+                        }
+                        mem.free(context.allocator, sumText);
+                    }
+                }
+            }
+        }
+        timer.record("packages");
+
+        matched := if opts.listOnly then totals[4] else totals[0] + totals[1] + totals[2];
+        noneMatched := !anyFailed and opts.filters.len > 0 and !opts.allowEmpty and matched == 0;
+        if noneMatched { anyFailed = true; }
+        if !opts.listOnly {
+            durNs := monoNowNs() - startNs;
+            if durNs < 0 { durNs = 0; }
+            printPackagesSummary(totals[0..4], notCompiled, packages.len, durNs, anyFailed);
+        }
+        if noneMatched { printNoTestMatches(opts.filters.items); }
+        timer.printAll();
+
+        while running > 0 {
+            if !reapPackageChildren(procs.items, *running, true) { break; }
+        }
+        removeDirTree(scratch);
+        return anyFailed;
+    }
+
+    private printTestUsage :: () {
+        writeStderr("Usage: sx test [options] [paths...]\n\n");
+        writeStderr("Discover and run `@test` blocks in the given files or directories\n");
+        writeStderr("(defaults to `.`, recursing into subdirectories).\n\n");
+        writeStderr("Targeting & filtering:\n");
+        writeStderr("  path.sx::pattern     Target file and add filter pattern\n");
+        writeStderr("  --shallow            Do not recurse into subdirectories\n");
+        writeStderr("  --filter <pattern>   Include tests matching substring or glob (*, ?) (repeatable)\n");
+        writeStderr("  --exclude <pattern>  Exclude tests matching pattern (repeatable)\n");
+        writeStderr("  --exact              Match filter/exclude patterns against exact test names\n");
+        writeStderr("  --list               List matching tests without running them\n");
+        writeStderr("  --allow-empty        Exit 0 when no test matches --filter\n\n");
+        writeStderr("Execution:\n");
+        writeStderr("  --jobs <N>           Parallel worker processes (default: CPU count, capped at 16)\n");
+        writeStderr("  --timeout <secs>     Per-test timeout in seconds (default: 60)\n");
+        writeStderr("  --fail-fast          Stop scheduling new tests after the first failure\n");
+        writeStderr("  --update-goldens     Update/create golden files instead of failing on diff\n");
+        writeStderr("  --verbose            Show passing and skipped tests plus captured output\n");
+        writeStderr("  --nocapture          Stream test stdout/stderr directly to the terminal\n");
+        writeStderr("  --direct             Run tests directly in-process (for lldb/gdb debugging),\n");
+        writeStderr("                       naming each test before it runs\n");
+        writeStderr("  --slowest [N]        List the N slowest runtime tests after the run (default: 10)\n\n");
+        writeStderr("Build:\n");
+        writeStderr("  --opt <level>        Optimization: none/0 (default), less/1, default/2, aggressive/3\n");
+        writeStderr("  -O0, -O1, -O2, -O3   Shorthand optimization level\n");
+        writeStderr("  --no-run             Build the test binary without executing it\n");
+        writeStderr("  -o <path>            Write the test binary to <path>\n");
+        writeStderr("  --emit-obj           Keep debug object (DWARF) for lldb/gdb\n");
+        writeStderr("  --no-cache           Bypass the cache\n");
+        writeStderr("  --cache              Enable the cache (default)\n");
+        writeStderr("  --backend <name>     Backend: llvm (default) or native\n");
+        writeStderr("  --arch <arch>        Native backend architecture: arm64 or x86_64\n");
+        writeStderr("  --target <target>    Cross-compile target\n");
+        writeStderr("  -L <path>            Library search path (repeatable)\n");
+        writeStderr("  -F <path>            Framework search path (repeatable)\n");
+        writeStderr("  -framework <name>    Link macOS/iOS framework (repeatable)\n");
+        writeStderr("  --lflags <flag>      Extra linker flag (repeatable)\n");
+        writeStderr("  --time               Show compilation and execution timing breakdown and the\n");
+        writeStderr("                       cache decision\n");
+        writeStderr("  --progress-interval <secs>\n");
+        writeStderr("                       Seconds between test progress lines when stderr is not\n");
+        writeStderr("                       a terminal (default: 30)\n");
+        writeStderr("  -h, --help           Show this help message\n");
     }
 
     private runTestCommand :: (args: []string, exePath: ?string, tmpSeq: *i64) {
+        opts : TestOpts = .{};
+        defer opts.deinit();
         backend : ?Backend = null;
         arch : ?Arch = null;
         rawTarget : ?string = null;
         optFlag := "-O0";
-        useCache := true;
-        listOnly := false;
-        filters := List(string).withCapacity(4);
-        defer filters.deinit();
         inputPaths := List(string).withCapacity(4);
         defer inputPaths.deinit();
         linkOpts : LinkOpts = .{};
         defer linkOpts.deinit();
 
+        afterDashDash := false;
         i : i64 = 2;
         while i < args.len {
             a := args[i];
-            if slice.equal(a, "--backend") {
+            flagStart := i;
+            if afterDashDash {
+                opts.extraArgs.append(a);
+                i += 1;
+                continue;
+            }
+            if slice.equal(a, "--") {
+                afterDashDash = true;
+                i += 1;
+                continue;
+            }
+            if slice.equal(a, "--package-result") {
+                if i + 1 >= args.len { fail("--package-result requires a path"); }
+                i += 1;
+                opts.packageResult = args[i];
+                i += 1;
+                continue;
+            }
+            if slice.equal(a, "--shallow") {
+                opts.shallow = true;
+            } else if slice.equal(a, "--filter") {
+                if i + 1 >= args.len { fail("--filter requires a pattern"); }
+                i += 1;
+                opts.filters.append(args[i]);
+            } else if slice.equal(a, "--exclude") {
+                if i + 1 >= args.len { fail("--exclude requires a pattern"); }
+                i += 1;
+                opts.excludes.append(args[i]);
+            } else if slice.equal(a, "--exact") {
+                opts.exact = true;
+            } else if slice.equal(a, "--list") {
+                opts.listOnly = true;
+            } else if slice.equal(a, "--allow-empty") {
+                opts.allowEmpty = true;
+            } else if slice.equal(a, "--jobs") {
+                if i + 1 >= args.len { fail("--jobs requires a positive integer"); }
+                i += 1;
+                _ = parsePositiveInt(args[i]) ?? fail(concat("--jobs requires a positive integer, got '", concat(args[i], "'")));
+                opts.jobs = args[i];
+            } else if slice.equal(a, "--timeout") {
+                if i + 1 >= args.len { fail("--timeout requires a positive integer (seconds)"); }
+                i += 1;
+                _ = parsePositiveInt(args[i]) ?? fail(concat("--timeout requires a positive integer (seconds), got '", concat(args[i], "'")));
+                opts.timeout = args[i];
+            } else if slice.equal(a, "--progress-interval") {
+                if i + 1 >= args.len { fail("--progress-interval requires a positive integer (seconds)"); }
+                i += 1;
+                iv := parsePositiveInt(args[i]) ?? fail(concat("--progress-interval requires a positive integer (seconds), got '", concat(args[i], "'")));
+                opts.progressIntervalS = iv;
+            } else if slice.equal(a, "--fail-fast") {
+                opts.failFast = true;
+            } else if slice.equal(a, "--slowest") {
+                opts.slowest = "10";
+                if i + 1 < args.len {
+                    parsedOk := true;
+                    cnt := strconv.parseInt(i64, args[i + 1], 10) catch {
+                        parsedOk = false;
+                        0
+                    };
+                    if parsedOk {
+                        if cnt <= 0 {
+                            fail(concat("--slowest requires a positive integer, got '", concat(args[i + 1], "'")));
+                        }
+                        i += 1;
+                        opts.slowest = args[i];
+                    }
+                }
+            } else if slice.equal(a, "--update-goldens") {
+                opts.updateGoldens = true;
+            } else if slice.equal(a, "--verbose") {
+                opts.verbose = true;
+            } else if slice.equal(a, "--nocapture") {
+                opts.nocapture = true;
+            } else if slice.equal(a, "--direct") {
+                opts.direct = true;
+            } else if slice.equal(a, "--no-run") {
+                opts.noRun = true;
+            } else if slice.equal(a, "--no-cache") {
+                opts.useCache = false;
+            } else if slice.equal(a, "--cache") {
+                opts.useCache = true;
+            } else if slice.equal(a, "--time") {
+                opts.showTiming = true;
+            } else if slice.equal(a, "--emit-obj") {
+                opts.emitObj = true;
+            } else if slice.equal(a, "-o") {
+                if i + 1 >= args.len { fail("-o requires a value"); }
+                i += 1;
+                opts.outPath = args[i];
+            } else if slice.equal(a, "--backend") {
                 if i + 1 >= args.len { fail("--backend requires native or llvm"); }
                 i += 1;
                 if slice.equal(args[i], "native") { backend = .native; }
@@ -1666,49 +2877,61 @@ driver_cli :: scope {
                 i += 1;
                 arch = parseArch(args[i]) ?? fail(concat("unknown arch: ", args[i]));
             } else if slice.equal(a, "--target") {
-                if i + 1 >= args.len { fail("--target requires a target triple"); }
+                if i + 1 >= args.len { fail("--target requires a value"); }
                 i += 1;
                 rawTarget = args[i];
             } else if slice.equal(a, "--opt") {
-                if i + 1 >= args.len { fail("--opt requires a level (0/1/2/3/none/less/default/aggressive)"); }
+                if i + 1 >= args.len { fail("--opt requires a value"); }
                 i += 1;
-                optFlag = parseOptValue(args[i]) ?? fail(concat("invalid --opt value: ", args[i]));
+                optFlag = parseOptValue(args[i]) ?? fail(concat("invalid --opt value '", concat(args[i], "' (expected: none/0, less/1, default/2, aggressive/3)")));
             } else if slice.equal(a, "-O0") or slice.equal(a, "-O1") or slice.equal(a, "-O2") or slice.equal(a, "-O3") {
                 optFlag = a;
-            } else if slice.equal(a, "--no-cache") {
-                useCache = false;
-            } else if slice.equal(a, "--cache") {
-                useCache = true;
             } else if slice.equal(a, "-L") {
-                if i + 1 >= args.len { fail("-L requires a library search path"); }
+                if i + 1 >= args.len { fail("-L requires a value"); }
                 i += 1;
                 linkOpts.libPaths.append(args[i]);
             } else if a.len > 2 and a[0] == '-' and a[1] == 'L' {
                 linkOpts.libPaths.append(a[2..a.len]);
-            } else if slice.equal(a, "--lflags") {
-                if i + 1 >= args.len { fail("--lflags requires a value"); }
-                i += 1;
-                linkOpts.linkFlags.append(args[i]);
-            } else if slice.equal(a, "-framework") {
-                if i + 1 >= args.len { fail("-framework requires a framework name"); }
-                i += 1;
-                linkOpts.frameworks.append(args[i]);
             } else if slice.equal(a, "-F") {
-                if i + 1 >= args.len { fail("-F requires a framework search path"); }
+                if i + 1 >= args.len { fail("-F requires a value"); }
                 i += 1;
                 linkOpts.frameworkPaths.append(args[i]);
             } else if a.len > 2 and a[0] == '-' and a[1] == 'F' {
                 linkOpts.frameworkPaths.append(a[2..a.len]);
-            } else if slice.equal(a, "--filter") {
-                if i + 1 >= args.len { fail("--filter requires a substring pattern"); }
+            } else if slice.equal(a, "-framework") {
+                if i + 1 >= args.len { fail("-framework requires a framework name"); }
                 i += 1;
-                filters.append(args[i]);
-            } else if slice.equal(a, "--list") {
-                listOnly = true;
+                linkOpts.frameworks.append(args[i]);
+            } else if slice.equal(a, "--lflags") {
+                if i + 1 >= args.len { fail("--lflags requires a value"); }
+                i += 1;
+                linkOpts.linkFlags.append(args[i]);
+            } else if slice.equal(a, "-h") or slice.equal(a, "--help") {
+                printTestUsage();
+                return;
             } else if a.len > 0 and a[0] == '-' {
-                fail(concat("unknown option for test: ", a));
+                fail(concat("unknown flag '", concat(a, "'")));
             } else {
+                if sep := indexOfDoubleColon(a) {
+                    lhs := a[0..sep];
+                    rhs := a[sep + 2 .. a.len];
+                    if lhs.len > 0 and rhs.len > 0 {
+                        inputPaths.append(lhs);
+                        opts.filters.append(rhs);
+                        opts.packageFlags.append("--filter");
+                        opts.packageFlags.append(rhs);
+                        i += 1;
+                        continue;
+                    }
+                }
                 inputPaths.append(a);
+                i += 1;
+                continue;
+            }
+            fi := flagStart;
+            while fi <= i {
+                opts.packageFlags.append(args[fi]);
+                fi += 1;
             }
             i += 1;
         }
@@ -1717,7 +2940,7 @@ driver_cli :: scope {
             inputPaths.append(".");
         }
 
-        chosenBackend := chooseBackend(.run, backend, arch, rawTarget);
+        chosenBackend := chooseBackend(.build, backend, arch, rawTarget);
         chosenArch := arch ?? hostNativeArch();
         llvmTgt : ?llvm_target.TargetInfo = null;
         impTarget := targetForArch(chosenArch);
@@ -1729,261 +2952,437 @@ driver_cli :: scope {
         }
         impTarget.isTest = true;
 
-        sxFiles := List(string).withCapacity(16);
+        timer := Timing.init(opts.showTiming);
+        defer timer.deinit();
+        timer.mark();
+
+        candidates := List(string).withCapacity(16);
         defer {
-            fi : i64 = 0;
-            while fi < sxFiles.len {
-                mem.free(context.allocator, sxFiles.items[fi]);
-                fi += 1;
+            ci : i64 = 0;
+            while ci < candidates.len {
+                mem.free(context.allocator, candidates.items[ci]);
+                ci += 1;
             }
-            sxFiles.deinit();
+            candidates.deinit();
         }
         pi : i64 = 0;
         while pi < inputPaths.len {
-            p := inputPaths.items[pi];
-            if sub := cimport.listDirNames(p) {
-                si : i64 = 0;
-                while si < sub.len {
-                    mem.free(context.allocator, sub.items[si]);
-                    si += 1;
-                }
-                sub.deinit();
-                collectSxFilesFromDir(p, *sxFiles);
-            } else if imports.fileExists(p) {
-                sxFiles.append(imports.lexicalNormalize(p));
+            rawTargetPath := inputPaths.items[pi];
+            if imports.isDir(rawTargetPath) {
+                collectTestFilesFromDir(rawTargetPath, opts.shallow, *candidates);
             } else {
-                fail(concat("cannot access path: ", p));
+                probe := fs.readFile(rawTargetPath) catch fail(concat("cannot read '", concat(rawTargetPath, "'")));
+                mem.free(context.allocator, probe);
+                candidates.append(mem.clone(context.allocator, rawTargetPath));
             }
             pi += 1;
         }
 
-        matched := List(DiscoveredTest).withCapacity(16);
-        fileStartIdx := List(i64).withCapacity(sxFiles.len + 1);
-        defer fileStartIdx.deinit();
+        cwd := imports.getCwd();
+        seen := ir_types.StrMap{};
+        defer seen.deinit();
+        discoveredFiles := List(string).withCapacity(candidates.len);
+        defer discoveredFiles.deinit();
 
-        fi : i64 = 0;
-        while fi < sxFiles.len {
-            fpath := sxFiles.items[fi];
-            fileStartIdx.append(matched.len);
-            source := fs.readFile(fpath) catch fail(concat("cannot read file: ", fpath));
-            pres := parser.parse(source);
-            parsedTree : ast.Ast = .{};
-            parsedRoot : ast.NodeId = 0;
-            match pres {
-                case .ok: |p| {
-                    parsedTree = p.tree;
-                    parsedRoot = p.root;
-                }
-                case .err: |d| {
-                    buf := List(u8).withCapacity(128);
-                    ir_types.appendStr(*buf, fpath);
-                    buf.append(':');
-                    ir_types.appendU32(*buf, d.line);
-                    buf.append(':');
-                    ir_types.appendU32(*buf, d.col);
-                    ir_types.appendStr(*buf, ": error: ");
-                    ir_types.appendStr(*buf, d.msg);
-                    fail(buf.items);
+        hasComptimeStage := false;
+        ci : i64 = 0;
+        while ci < candidates.len {
+            canon := imports.canonicalizePath(candidates.items[ci], cwd);
+            if seen.get(canon) == null {
+                seen.put(canon, 1);
+                readOk := true;
+                bytes := fs.readFile(canon) catch {
+                    readOk = false;
+                    ""
+                };
+                if readOk {
+                    hasHint := hasTestDeclHint(bytes);
+                    if hasHint and !hasComptimeStage {
+                        if containsSubstring(bytes, ".comptime") or containsSubstring(bytes, ".both") {
+                            hasComptimeStage = true;
+                        }
+                    }
+                    mem.free(context.allocator, bytes);
+                    if hasHint {
+                        discoveredFiles.append(canon);
+                    }
                 }
             }
-            scopeStack := List(string).withCapacity(4);
-            fileTests := List(DiscoveredTest).withCapacity(8);
-            scanTestsNode(fpath, source, *parsedTree, parsedRoot, impTarget, *scopeStack, *fileTests);
-            scopeStack.deinit();
-
-            ti : i64 = 0;
-            while ti < fileTests.len {
-                if matchesAnyFilter(*fileTests.items[ti], *filters) {
-                    matched.append(fileTests.items[ti]);
-                }
-                ti += 1;
-            }
-            fileTests.deinit();
-            mem.free(context.allocator, source);
-            fi += 1;
+            ci += 1;
         }
-        fileStartIdx.append(matched.len);
+        cimport.sortStrings(discoveredFiles.items);
+        timer.record("discover");
 
-        if listOnly {
-            lineBuf := List(u8).withCapacity(128);
-            defer lineBuf.deinit();
-            ti : i64 = 0;
-            while ti < matched.len {
-                t := matched.items[ti];
-                lineBuf.clear();
-                ir_types.appendStr(*lineBuf, t.filePath);
-                lineBuf.append(':');
-                ir_types.appendU32(*lineBuf, t.line);
-                ir_types.appendStr(*lineBuf, "  ");
-                ir_types.appendStr(*lineBuf, t.displayName);
-                lineBuf.append('\n');
-                writeStdout(lineBuf.items);
-                ti += 1;
+        if discoveredFiles.len == 0 {
+            if opts.filters.len > 0 and !opts.allowEmpty {
+                printNoTestMatches(opts.filters.items);
+                process.exit(1);
             }
+            if !opts.listOnly {
+                writeStderr("0 passed (0.0ms)\n");
+            }
+            timer.printAll();
             return;
         }
 
-        if filters.len > 0 and matched.len == 0 {
-            fail("no tests matched filter");
+        if opts.packageResult == null and opts.outPath == null and !opts.emitObj and !opts.noRun {
+            packages := groupPackages(discoveredFiles.items);
+            defer {
+                pki : i64 = 0;
+                while pki < packages.len {
+                    packages.items[pki].deinit();
+                    pki += 1;
+                }
+                packages.deinit();
+            }
+            if packages.len > 1 {
+                if runPackages(packages.items, *opts, *timer, exePath, tmpSeq) {
+                    process.exit(1);
+                }
+                return;
+            }
         }
 
-        passed : i64 = 0;
-        failed : i64 = 0;
-        skipped : i64 = 0;
+        synthSrc := synthesizeTestRoot(discoveredFiles.items);
+        defer mem.free(context.allocator, synthSrc);
 
-        fi = 0;
-        while fi < sxFiles.len {
-            start := fileStartIdx.items[fi];
-            end := fileStartIdx.items[fi + 1];
-            if start == end {
-                fi += 1;
-                continue;
-            }
+        timer.mark();
+        loadRes := imports.loadFromSource(".sx-test-root.sx", synthSrc, impTarget, exePath, discoveredFiles.items);
+        graph := imports.ProgramGraph{ target = impTarget };
+        match loadRes {
+            case .ok: |g| { graph = g; }
+            case .err: |msg| fail(msg);
+        }
+        timer.record("imports");
 
-            hasRunnable := false;
-            ti := start;
-            while ti < end {
-                if matched.items[ti].skip == null {
-                    hasRunnable = true;
-                    break;
+        if opts.showTiming {
+            lookup := if !opts.useCache {
+                "off (--no-cache)"
+            } else if opts.outPath != null {
+                "off (-o names the binary)"
+            } else if opts.emitObj {
+                "off (--emit-obj)"
+            } else if opts.noRun {
+                "off (--no-run)"
+            } else {
+                "off (no test binary cache)"
+            };
+            cbuf := List(u8).withCapacity(64);
+            defer cbuf.deinit();
+            ir_types.appendStr(*cbuf, "cache: ");
+            ir_types.appendStr(*cbuf, lookup);
+            cbuf.append('\n');
+            writeStderr(cbuf.items);
+        }
+
+        targetSummary := formatTargetSummary(discoveredFiles.items);
+        defer mem.free(context.allocator, targetSummary);
+        showStatus := !opts.listOnly and !opts.noRun;
+        compileStartNs := monoNowNs();
+
+        timer.mark();
+        lowRes := lowerWithSizedStack(*graph);
+        low := match lowRes {
+            case .ok: |lp| lp;
+            case .err: |msg| fail(msg);
+        };
+        timer.record("lower");
+
+        if opts.listOnly {
+            listed : i64 = 0;
+            lineBuf := List(u8).withCapacity(128);
+            defer lineBuf.deinit();
+            ti : i64 = 0;
+            while ti < low.ctx.compiledTests.len {
+                ct : *sema_ctx.CompiledTest = *low.ctx.compiledTests.items[ti];
+                if compiledTestSelected(ct, *opts) {
+                    listed += 1;
+                    lineBuf.clear();
+                    ir_types.appendStr(*lineBuf, ct.file);
+                    lineBuf.append(':');
+                    ir_types.appendI64(*lineBuf, ct.line as i64);
+                    ir_types.appendStr(*lineBuf, "  ");
+                    if ct.stage == .comptime_stage {
+                        ir_types.appendStr(*lineBuf, "[comptime] ");
+                    } else if ct.stage == .both_stage {
+                        ir_types.appendStr(*lineBuf, "[both] ");
+                    }
+                    appendDisplayName(*lineBuf, ct);
+                    if reason := ct.skip {
+                        if reason.len > 0 {
+                            ir_types.appendStr(*lineBuf, "  [skip: ");
+                            ir_types.appendStr(*lineBuf, reason);
+                            lineBuf.append(']');
+                        } else {
+                            ir_types.appendStr(*lineBuf, "  [skip]");
+                        }
+                    }
+                    lineBuf.append('\n');
+                    writeStdout(lineBuf.items);
                 }
                 ti += 1;
             }
+            if prPath := opts.packageResult {
+                timer.printAll();
+                writePackageResultListed(prPath, listed);
+                return;
+            }
+            if opts.filters.len > 0 and !opts.allowEmpty and listed == 0 {
+                printNoTestMatches(opts.filters.items);
+                process.exit(1);
+            }
+            timer.printAll();
+            return;
+        }
 
-            graph := imports.ProgramGraph{ target = impTarget };
-            if hasRunnable {
-                loadRes := imports.load(sxFiles.items[fi], impTarget, exePath);
-                match loadRes {
-                    case .ok: |g| { graph = g; }
-                    case .err: |msg| fail(msg);
+        comptimeSelected : i64 = 0;
+        runtimeSelected : i64 = 0;
+        if hasComptimeStage and !opts.noRun {
+            ti : i64 = 0;
+            while ti < low.ctx.compiledTests.len {
+                ct : *sema_ctx.CompiledTest = *low.ctx.compiledTests.items[ti];
+                if compiledTestSelected(ct, *opts) {
+                    if ct.stage != .runtime_stage { comptimeSelected += 1; }
+                    if ct.stage != .comptime_stage { runtimeSelected += 1; }
                 }
+                ti += 1;
+            }
+            if comptimeSelected + runtimeSelected == 0 and opts.filters.len > 0 and !opts.allowEmpty {
+                printNoTestMatches(opts.filters.items);
+                process.exit(1);
+            }
+        }
+
+        needRuntimeBinary := opts.noRun or !hasComptimeStage or runtimeSelected > 0;
+        binPathOpt : ?string = null;
+        cleanupTmpBin : ?string = null;
+        defer {
+            if tb := cleanupTmpBin {
+                cimport.removeFile(tb);
+                if opts.emitObj {
+                    tmpObj := concat(tb, ".o");
+                    cimport.removeFile(tmpObj);
+                    mem.free(context.allocator, tmpObj);
+                }
+                mem.free(context.allocator, tb);
+            }
+        }
+
+        if needRuntimeBinary {
+            bytes := ir_ser.encodeModule(low.irMod);
+            defer bytes.deinit();
+            decoded := decodeEncodedIr(bytes.items);
+
+            dstPath := "";
+            if out := opts.outPath {
+                dstPath = out;
+                ensureParentDir(dstPath);
+            } else if opts.noRun {
+                dstPath = "sx_test_bin";
+            } else if prPath := opts.packageResult {
+                tmpBin := concat(prPath, ".bin");
+                cleanupTmpBin = tmpBin;
+                dstPath = tmpBin;
+            } else {
+                tmpBin := cimport.nextTempPath("test", tmpSeq);
+                cleanupTmpBin = tmpBin;
+                dstPath = tmpBin;
             }
 
-            ti = start;
-            while ti < end {
-                t : *DiscoveredTest = *matched.items[ti];
-                if reason := t.skip {
-                    skipped += 1;
-                    outLine := List(u8).withCapacity(96);
-                    ir_types.appendStr(*outLine, "SKIP  ");
-                    ir_types.appendStr(*outLine, t.displayName);
-                    if reason.len > 0 {
-                        ir_types.appendStr(*outLine, " (");
-                        ir_types.appendStr(*outLine, reason);
-                        outLine.append(')');
-                    }
-                    outLine.append('\n');
-                    writeStdout(outLine.items);
-                    outLine.deinit();
+            emitExecutable(
+                *decoded,
+                *graph,
+                *low,
+                chosenBackend,
+                backend != null or arch != null,
+                chosenArch,
+                llvmTgt,
+                rawTarget != null,
+                optFlag,
+                opts.useCache,
+                opts.emitObj,
+                *linkOpts,
+                dstPath,
+                *timer,
+                tmpSeq,
+            );
+            binPathOpt = dstPath;
+            if showStatus {
+                printCompiledHeader(targetSummary, monoNowNs() - compileStartNs, null);
+            }
+        } else if showStatus {
+            printCompiledHeader(targetSummary, monoNowNs() - compileStartNs, "comptime only");
+        }
+
+        if opts.noRun {
+            timer.printAll();
+            return;
+        }
+
+        comptimePassed : i64 = 0;
+        comptimeFailed : i64 = 0;
+        comptimeSkipped : i64 = 0;
+        comptimeDurNs : i64 = 0;
+        comptimeFailedIdx := List(i64).withCapacity(4);
+        defer comptimeFailedIdx.deinit();
+        headerPrinted := false;
+
+        if hasComptimeStage {
+            if showStatus {
+                printTestingHeader(comptimeSelected, runtimeSelected, discoveredFiles.len);
+                headerPrinted = true;
+            }
+            timer.mark();
+            ctStartNs := monoNowNs();
+            ti : i64 = 0;
+            while ti < low.ctx.compiledTests.len {
+                ct : *sema_ctx.CompiledTest = *low.ctx.compiledTests.items[ti];
+                if !compiledTestSelected(ct, *opts) or ct.stage == .runtime_stage {
                     ti += 1;
                     continue;
                 }
-
-                lowRes := lowerWithSizedStack(*graph, sema_lower.TestTarget{
-                    scopeNames = t.scopeNames.items,
-                    testNodeId = t.nodeId,
-                });
-                low := match lowRes {
-                    case .ok: |lp| lp;
-                    case .err: |msg| fail(msg);
-                };
-                bytes := ir_ser.encodeModule(low.irMod);
-                decoded := decodeEncodedIr(bytes.items);
-                tmpBin := cimport.nextTempPath("test", tmpSeq);
-                emitExecutable(
-                    *decoded,
-                    *graph,
-                    *low,
-                    chosenBackend,
-                    backend != null or arch != null,
-                    chosenArch,
-                    llvmTgt,
-                    rawTarget != null,
-                    optFlag,
-                    useCache,
-                    *linkOpts,
-                    tmpBin,
-                    tmpSeq,
-                );
-                bytes.deinit();
-
-                runArgv : [1]string = .[ tmpBin ];
-                runRes := runSubprocessWithOutcome(tmpBin, runArgv[0..1], sema_lower.TEST_OUTCOME_FD);
-                cimport.removeFile(tmpBin);
-                mem.free(context.allocator, tmpBin);
-
-                outLine := List(u8).withCapacity(96);
-                match runRes.status {
-                    case .exited: |code| {
-                        reported := false;
-                        if oc := runRes.outcome {
-                            if oc == .passed and code == 0 {
-                                passed += 1;
-                                ir_types.appendStr(*outLine, "PASS  ");
-                                ir_types.appendStr(*outLine, t.displayName);
-                                outLine.append('\n');
-                                reported = true;
-                            } else if oc == .skipped and code == 0 {
-                                skipped += 1;
-                                ir_types.appendStr(*outLine, "SKIP  ");
-                                ir_types.appendStr(*outLine, t.displayName);
-                                outLine.append('\n');
-                                reported = true;
-                            }
-                        }
-                        if !reported {
-                            failed += 1;
-                            ir_types.appendStr(*outLine, "FAIL  ");
-                            ir_types.appendStr(*outLine, t.displayName);
-                            ir_types.appendStr(*outLine, " (exit ");
-                            ir_types.appendU32(*outLine, code as u32);
-                            ir_types.appendStr(*outLine, ")\n");
-                        }
+                if opts.failFast and comptimeFailed > 0 { break; }
+                if reason := ct.skip {
+                    comptimeSkipped += 1;
+                    if opts.verbose {
+                        printComptimeOutcome(ct, .skipped, 0, reason, "");
                     }
-                    case .signaled: |sig| {
-                        failed += 1;
-                        ir_types.appendStr(*outLine, "FAIL  ");
-                        ir_types.appendStr(*outLine, t.displayName);
-                        ir_types.appendStr(*outLine, " (signal ");
-                        ir_types.appendU32(*outLine, sig as u32);
-                        ir_types.appendStr(*outLine, ")\n");
-                    }
-                    case .spawn_err: {
-                        failed += 1;
-                        ir_types.appendStr(*outLine, "FAIL  ");
-                        ir_types.appendStr(*outLine, t.displayName);
-                        ir_types.appendStr(*outLine, " (spawn failed)\n");
-                    }
-                    case .wait_err: {
-                        failed += 1;
-                        ir_types.appendStr(*outLine, "FAIL  ");
-                        ir_types.appendStr(*outLine, t.displayName);
-                        ir_types.appendStr(*outLine, " (wait failed)\n");
-                    }
+                    ti += 1;
+                    continue;
                 }
-                writeStdout(outLine.items);
-                outLine.deinit();
+                t0 := monoNowNs();
+                ctRes := evalComptimeTestWithSizedStack(low.ctx, ct, ti);
+                durNs := monoNowNs() - t0;
+                if ctRes.status == .passed {
+                    comptimePassed += 1;
+                    if opts.verbose {
+                        printComptimeOutcome(ct, .passed, durNs, "", ctRes.captured);
+                    }
+                } else if ctRes.status == .skipped {
+                    comptimeSkipped += 1;
+                    if opts.verbose {
+                        printComptimeOutcome(ct, .skipped, durNs, ctRes.detail, ctRes.captured);
+                    }
+                } else {
+                    comptimeFailed += 1;
+                    comptimeFailedIdx.append(ti);
+                    printComptimeOutcome(ct, .failed, durNs, ctRes.detail, ctRes.captured);
+                }
+                if ctRes.detail.len > 0 { mem.free(context.allocator, ctRes.detail); }
+                if ctRes.captured.len > 0 { mem.free(context.allocator, ctRes.captured); }
                 ti += 1;
             }
-            fi += 1;
+            comptimeDurNs = monoNowNs() - ctStartNs;
+            timer.record("comptime");
+            if runtimeSelected == 0 {
+                printComptimeSummary(comptimePassed, comptimeFailed, comptimeSkipped, comptimeDurNs);
+                timer.printAll();
+                if prPath := opts.packageResult {
+                    writePackageResultComptime(prPath, comptimePassed, comptimeFailed, comptimeSkipped);
+                    return;
+                }
+                if comptimeFailed > 0 { process.exit(1); }
+                return;
+            }
         }
 
-        sum := List(u8).withCapacity(64);
-        defer sum.deinit();
-        ir_types.appendI64(*sum, passed);
-        ir_types.appendStr(*sum, " passed, ");
-        ir_types.appendI64(*sum, failed);
-        ir_types.appendStr(*sum, " failed");
-        if skipped > 0 {
-            ir_types.appendStr(*sum, ", ");
-            ir_types.appendI64(*sum, skipped);
-            ir_types.appendStr(*sum, " skipped");
+        binPath := binPathOpt ?? fail("test binary was not built");
+        packageArgs := List(string).withCapacity(4 + comptimeFailedIdx.len * 2);
+        ownedArgs := List(string).withCapacity(8 + comptimeFailedIdx.len);
+        defer {
+            oi : i64 = 0;
+            while oi < ownedArgs.len {
+                mem.free(context.allocator, ownedArgs.items[oi]);
+                oi += 1;
+            }
+            ownedArgs.deinit();
+            packageArgs.deinit();
         }
-        sum.append('\n');
-        writeStdout(sum.items);
 
-        if failed > 0 {
-            process.exit(1);
+        if headerPrinted { packageArgs.append("--header-printed"); }
+        if comptimePassed > 0 or comptimeFailed > 0 or comptimeSkipped > 0 {
+            csBuf := List(u8).withCapacity(32);
+            ir_types.appendI64(*csBuf, comptimePassed);
+            csBuf.append(':');
+            ir_types.appendI64(*csBuf, comptimeFailed);
+            csBuf.append(':');
+            ir_types.appendI64(*csBuf, comptimeSkipped);
+            ownedArgs.append(csBuf.items);
+            packageArgs.append("--comptime-summary");
+            packageArgs.append(csBuf.items);
+        }
+        cfi : i64 = 0;
+        while cfi < comptimeFailedIdx.len {
+            idxBuf := List(u8).withCapacity(16);
+            ir_types.appendI64(*idxBuf, comptimeFailedIdx.items[cfi]);
+            ownedArgs.append(idxBuf.items);
+            packageArgs.append("--comptime-failed");
+            packageArgs.append(idxBuf.items);
+            cfi += 1;
+        }
+        if prPath := opts.packageResult {
+            temporary := false;
+            if tb := cleanupTmpBin {
+                if slice.equal(tb, binPath) {
+                    temporary = true;
+                    cleanupTmpBin = null;
+                }
+            }
+            timer.printAll();
+            writePackageResultBinary(prPath, binPath, temporary, packageArgs.items);
+            return;
+        }
+
+        argv := List(string).withCapacity(24 + opts.filters.len * 2 + opts.excludes.len * 2 + packageArgs.len + opts.extraArgs.len);
+        defer argv.deinit();
+
+        argv.append(binPath);
+        appendRuntimeArgs(*argv, *ownedArgs, *opts);
+        pai : i64 = 0;
+        while pai < packageArgs.len {
+            argv.append(packageArgs.items[pai]);
+            pai += 1;
+        }
+        if opts.extraArgs.len > 0 {
+            argv.append("--");
+            xi : i64 = 0;
+            while xi < opts.extraArgs.len {
+                argv.append(opts.extraArgs.items[xi]);
+                xi += 1;
+            }
+        }
+
+        timer.mark();
+        st := runSubprocessStatus(binPath, argv.items);
+        timer.record("exec");
+        if tb := cleanupTmpBin {
+            cimport.removeFile(tb);
+            if opts.emitObj {
+                tmpObj := concat(tb, ".o");
+                cimport.removeFile(tmpObj);
+                mem.free(context.allocator, tmpObj);
+            }
+            mem.free(context.allocator, tb);
+            cleanupTmpBin = null;
+        }
+        timer.printAll();
+        match st {
+            case .exited: |code| {
+                if code != 0 { process.exit(code); }
+            }
+            case .signaled: |sig| {
+                msgBuf := List(u8).withCapacity(64);
+                defer msgBuf.deinit();
+                ir_types.appendStr(*msgBuf, "error: the test binary ended on signal ");
+                ir_types.appendStr(*msgBuf, signalTagName(sig));
+                ir_types.appendStr(*msgBuf, " (");
+                ir_types.appendI64(*msgBuf, sig as i64);
+                ir_types.appendStr(*msgBuf, ")\n");
+                writeStderr(msgBuf.items);
+                process.exit(1);
+            }
+            case .spawn_err: fail(concat("failed to launch test binary '", concat(binPath, "'")));
+            case .wait_err: fail("test binary execution failed");
         }
     }
 
@@ -2265,7 +3664,7 @@ driver_cli :: scope {
         }
 
         if emitObj and cmd != .build {
-            fail("--emit-obj is only supported for build");
+            fail("--emit-obj is only supported for build and test");
         }
         if compileOnly and cmd != .build and cmd != .run {
             fail("--compile-only is only supported for build and run");
@@ -2325,7 +3724,7 @@ driver_cli :: scope {
             case .err: |msg| fail(msg);
         }
 
-        lowRes := lowerWithSizedStack(*graph, null);
+        lowRes := lowerWithSizedStack(*graph);
         low := match lowRes {
             case .ok: |lp| lp;
             case .err: |msg| fail(msg);
@@ -2493,8 +3892,10 @@ driver_cli :: scope {
             rawTarget != null,
             optFlag,
             useCache,
+            false,
             *linkOpts,
             tmpBin,
+            null,
             tmpSeq,
         );
         if compileOnly {

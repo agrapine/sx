@@ -1,0 +1,306 @@
+// Active `@test(...)` lowering, uniform test thunks, and `@tests()` table population.
+
+@import "modules/std.sx";
+@import "modules/std/slice.sx";
+@import "compiler/frontend/ast.sx";
+@import "compiler/ir/types.sx";
+@import "compiler/ir/sir.sx";
+@import "compiler/sema/symbols.sx";
+@import "compiler/sema/ctx.sx";
+@import "compiler/sema/types.sx";
+@import "compiler/sema/site.sx";
+@import "compiler/sema/coerce.sx";
+@import "compiler/sema/decl.sx";
+@import "compiler/sema/stmt.sx";
+@import "compiler/sema/expr.sx";
+
+sema_tests :: scope {
+    resolveTestEntryType :: (ctx: *sema_ctx.SemaCtx) -> ?u32 {
+        if existing := ctx.testEntryTy { return existing; }
+        mi : i64 = 0;
+        while mi < ctx.graph.modules.len {
+            if ctx.isStdModulePath(mi as u32, "modules/std/test.sx") {
+                tScopeId := ctx.syms.modRootScope.items[mi];
+                if td := ctx.syms.lookup(tScopeId, "@TestEntry") {
+                    if td.kind == .struct_d and td.modId == (mi as u32) {
+                        savedActive := ctx.fnState.active;
+                        ctx.fnState.active = false;
+                        emptyArgs : [0]u32 = .[];
+                        res := sema_types.ensureStructType(ctx, td.modId, td.scopeId, td.nodeId, emptyArgs[0..0]);
+                        ctx.fnState.active = savedActive;
+                        ctx.testEntryTy = res;
+                        return res;
+                    }
+                }
+                return null;
+            }
+            mi += 1;
+        }
+        return null;
+    }
+
+    ensureTestEntriesSliceGlobal :: (ctx: *sema_ctx.SemaCtx) -> ?u32 {
+        if existing := ctx.testEntriesSliceGid { return existing; }
+        entryTy := resolveTestEntryType(ctx) ?? return null;
+        tt := *ctx.irMod.types;
+        sliceTy := tt.sliceOf(entryTy, ir_types.TYPE_I64, null);
+        initAgg := sir.ConstVal{ tag = .aggregate };
+        initAgg.elems.append(sir.ConstVal{ tag = .null_val });
+        initAgg.elems.append(sir.ConstVal{ tag = .int, intVal = 0 });
+        gid := ctx.irMod.addGlobal(sir.GlobalRec{
+            name = tt.internString("__sx_test_entries_slice"),
+            ty = sliceTy,
+            isConst = true,
+            isExtern = false,
+            initVal = initAgg,
+        });
+        ctx.testEntriesSliceGid = gid;
+        ctx.testEntriesSliceTy = sliceTy;
+        return gid;
+    }
+
+    findTestRunnerMain :: (ctx: *sema_ctx.SemaCtx) -> ?symbols.DeclEntry {
+        si : i64 = 0;
+        while si < ctx.syms.scopes.len {
+            sc : *symbols.ScopeRec = *ctx.syms.scopes.items[si];
+            if sc.parentScope == null and sc.viewOfScope == null and ctx.isStdModulePath(sc.modId, "modules/test_runner.sx") {
+                if idx := sc.byName.get("main") {
+                    ent := sc.entries.items[idx];
+                    if ent.kind == .fn_d { return ent; }
+                }
+            }
+            si += 1;
+        }
+        return null;
+    }
+
+    private resolveTestErrorHandler :: (ctx: *sema_ctx.SemaCtx) -> ?u32 {
+        si : i64 = 0;
+        while si < ctx.syms.scopes.len {
+            sc : *symbols.ScopeRec = *ctx.syms.scopes.items[si];
+            if sc.envScope == null and sc.viewOfScope == null and slice.equal(sc.name, "test") and ctx.isStdModulePath(sc.modId, "modules/std/test.sx") {
+                if idx := sc.byName.get("__sx_test_handle_error") {
+                    ent := sc.entries.items[idx];
+                    if ent.kind == .fn_d {
+                        emptySub := sema_ctx.TypeSubst{};
+                        return sema_decl.ensureFunction(ctx, ent.modId, ent.scopeId, ent.nodeId, *emptySub, null);
+                    }
+                }
+            }
+            si += 1;
+        }
+        return null;
+    }
+
+    private makeOptionalSomeConst :: (tt: *ir_types.TypeTable, optTy: u32, payload: sir.ConstVal) -> sir.ConstVal {
+        tr := tt.types.items[optTy];
+        if tr.optShape == .slice or tr.optShape == .pointer_word or tr.optShape == .high_bit {
+            return payload;
+        }
+        agg := sir.ConstVal{ tag = .aggregate };
+        agg.elems.append(payload);
+        agg.elems.append(sir.ConstVal{ tag = .boolean, intVal = 1 });
+        return agg;
+    }
+
+    private formatIndexedName :: (prefix: string, idx: i64) -> string {
+        buf := List(u8).withCapacity(prefix.len + 12);
+        ir_types.appendStr(*buf, prefix);
+        ir_types.appendI64(*buf, idx);
+        return buf.items;
+    }
+
+    private emitTestThunk :: (
+        ctx: *sema_ctx.SemaCtx,
+        idx: i64,
+        bodyFid: u32,
+        bodyFailTy: u32,
+        bodyErrTy: u32,
+        handleErrFid: ?u32,
+    ) -> ?u32 {
+        tt := *ctx.irMod.types;
+        hasCtx := ctx.irMod.hasImplicitCtx and ctx.syms.hasContextStruct;
+        tParams := List(sir.ParamRec).withCapacity(1);
+        defer tParams.deinit();
+        if hasCtx {
+            ct := sema_types.ensureContextType(ctx) ?? return null;
+            tParams.append(sir.ParamRec{ name = tt.internString("__ctx"), ty = tt.pointerTo(ct) });
+        }
+        thunkName := formatIndexedName("__sx_test_thunk_", idx);
+        thunkFid := ctx.irMod.declareFunc(thunkName, tParams.items, ir_types.TYPE_I32, hasCtx, .default_cc, .internal);
+        ctx.syncFuncInfo(thunkFid, thunkName, tParams.items, ir_types.TYPE_I32, hasCtx, false, false);
+
+        noTys : [0]u32 = .[];
+        noArgs : [0]u32 = .[];
+        _ = ctx.builder.enterFunction(thunkFid);
+        entryBlk := ctx.builder.appendBlock("entry", noTys[0..0]);
+        ctx.builder.switchToBlock(entryBlk);
+
+        bodyHasCtx := ctx.funcs.items[bodyFid].hasImplicitCtx;
+        callRes : u32 = 0;
+        if bodyHasCtx and hasCtx {
+            bArgs : [1]u32 = .[ 0 as u32 ];
+            callRes = ctx.builder.call(bodyFailTy, bodyFid, bArgs[0..1]);
+        } else {
+            callRes = ctx.builder.call(bodyFailTy, bodyFid, noArgs[0..0]);
+        }
+
+        errRef := ctx.builder.structGet(bodyErrTy, callRes, 1, bodyFailTy);
+        tagVal := sema_coerce.readErrorTag(ctx, sema_ctx.ExprVal{ ref = errRef, ty = bodyErrTy });
+        hasErr := ctx.builder.binOp(.cmp_ne, ir_types.TYPE_BOOL, tagVal, ctx.builder.constInt(ir_types.TYPE_U32, 0));
+
+        okBlk := ctx.builder.appendBlock("test.ok", noTys[0..0]);
+        errBlk := ctx.builder.appendBlock("test.err", noTys[0..0]);
+        ctx.builder.condBr(hasErr, errBlk, noArgs[0..0], okBlk, noArgs[0..0]);
+
+        ctx.builder.switchToBlock(okBlk);
+        ctx.builder.ret(ctx.builder.constInt(ir_types.TYPE_I32, 0));
+
+        ctx.builder.switchToBlock(errBlk);
+        if hfid := handleErrFid {
+            errNm := ctx.builder.unOp(.error_name_get, ir_types.TYPE_STRING, errRef);
+            errPay := ctx.builder.unOp(.error_payload_view, ir_types.TYPE_ANY, errRef);
+            hArgs := List(u32).withCapacity(3);
+            defer hArgs.deinit();
+            if ctx.funcs.items[hfid].hasImplicitCtx and hasCtx {
+                hArgs.append(0 as u32);
+            }
+            hArgs.append(errNm);
+            hArgs.append(errPay);
+            code := ctx.builder.call(ir_types.TYPE_I32, hfid, hArgs.items);
+            ctx.builder.ret(code);
+        } else {
+            ctx.builder.ret(ctx.builder.constInt(ir_types.TYPE_I32, 1));
+        }
+
+        return thunkFid;
+    }
+
+    lowerActiveTests :: (ctx: *sema_ctx.SemaCtx) {
+        if !ctx.graph.target.isTest { return; }
+        sliceGid := ensureTestEntriesSliceGlobal(ctx) ?? return;
+        entryTy := ctx.testEntryTy ?? return;
+
+        handleErrFid := resolveTestErrorHandler(ctx);
+        if ctx.hasErr() { return; }
+
+        tt := *ctx.irMod.types;
+        entryRec := tt.types.items[entryTy];
+        if entryRec.fields.len < 9 {
+            ctx.setErr("@TestEntry must declare 9 fields");
+            return;
+        }
+        skipOptTy := entryRec.fields.items[7].ty;
+        fnOptTy := entryRec.fields.items[8].ty;
+
+        emptyTags : [0]u32 = .[];
+        anyErrTy := tt.internErrorSet("", emptyTags[0..0]);
+        failTy := tt.failableOf(ir_types.TYPE_VOID, anyErrTy);
+        hasCtx := ctx.irMod.hasImplicitCtx and ctx.syms.hasContextStruct;
+
+        entryVals := sir.ConstVal{ tag = .aggregate };
+        noTys : [0]u32 = .[];
+
+        ti : i64 = 0;
+        while ti < ctx.syms.testDecls.len {
+            decl := ctx.syms.testDecls.items[ti];
+            tree := ctx.treeOf(decl.modId);
+            td := tree.testDecls.items[decl.testDeclIdx];
+
+            bParams := List(sir.ParamRec).withCapacity(1);
+            if hasCtx {
+                ct := sema_types.ensureContextType(ctx) ?? {
+                    bParams.deinit();
+                    return;
+                };
+                bParams.append(sir.ParamRec{ name = tt.internString("__ctx"), ty = tt.pointerTo(ct) });
+            }
+            bodyName := formatIndexedName("__sx_test_body_", ti);
+            bodyFid := ctx.irMod.declareFunc(bodyName, bParams.items, failTy, hasCtx, .default_cc, .internal);
+            ctx.syncFuncInfo(bodyFid, bodyName, bParams.items, failTy, hasCtx, false, false);
+            bParams.deinit();
+
+            ctx.fnState = sema_ctx.FnState{
+                active = true,
+                fid = bodyFid,
+                modId = decl.modId,
+                scopeId = decl.scopeId,
+                retTy = failTy,
+                hasImplicitCtx = hasCtx,
+                ctxPtrRef = if hasCtx then 0 as u32 else null,
+                declPath = sema_site.buildDeclPath(ctx, decl.modId, decl.scopeId, td.name),
+                declNodeId = decl.nodeId,
+            };
+            _ = ctx.builder.enterFunction(bodyFid);
+            bEntry := ctx.builder.appendBlock("entry", noTys[0..0]);
+            ctx.builder.switchToBlock(bEntry);
+            ctx.pushScope();
+            _ = sema_expr.lowerExpr(ctx, td.body, ir_types.TYPE_VOID);
+            if !ctx.hasErr() and !ctx.builder.isDead() {
+                sema_stmt.runDefersDownTo(ctx, 0);
+                if !ctx.hasErr() and !ctx.builder.isDead() {
+                    okFs : [2]u32 = .[ ctx.builder.constNull(ir_types.TYPE_VOID), ctx.builder.constNull(anyErrTy) ];
+                    ctx.builder.ret(ctx.builder.structInit(failTy, okFs[0..2]));
+                }
+            }
+            ctx.popScope();
+            ctx.fnState.active = false;
+            if ctx.hasErr() { return; }
+
+            thunkFid := emitTestThunk(ctx, ti, bodyFid, failTy, anyErrTy, handleErrFid) ?? return;
+            if ctx.hasErr() { return; }
+
+            filePath := ctx.graph.modules.items[decl.modId].path;
+            lineNum := td.name_span.line as i32;
+
+            ctx.compiledTests.append(sema_ctx.CompiledTest{
+                name = td.name,
+                scopePath = decl.scopePath,
+                file = filePath,
+                line = lineNum,
+                stage = td.stage,
+                skip = td.skip,
+                modId = decl.modId,
+                scopeId = decl.scopeId,
+                nodeId = decl.nodeId,
+                bodyNodeId = td.body,
+            });
+
+            entryCv := sir.ConstVal{ tag = .aggregate };
+            entryCv.elems.append(sir.ConstVal{ tag = .string_val, idVal = tt.internString(td.name) });
+            entryCv.elems.append(sir.ConstVal{ tag = .string_val, idVal = tt.internString(decl.scopePath) });
+            entryCv.elems.append(sir.ConstVal{ tag = .string_val, idVal = tt.internString(filePath) });
+            entryCv.elems.append(sir.ConstVal{ tag = .int, intVal = lineNum as i64 });
+            entryCv.elems.append(sir.ConstVal{ tag = .int, intVal = td.stage as i64 });
+            entryCv.elems.append(sir.ConstVal{ tag = .boolean, intVal = if td.check_leaks then 1 else 0 });
+            entryCv.elems.append(sir.ConstVal{ tag = .boolean, intVal = if td.serial then 1 else 0 });
+            if reason := td.skip {
+                entryCv.elems.append(makeOptionalSomeConst(tt, skipOptTy, sir.ConstVal{ tag = .string_val, idVal = tt.internString(reason) }));
+            } else {
+                entryCv.elems.append(sir.ConstVal{ tag = .null_val });
+            }
+            if td.stage == .comptime_stage {
+                entryCv.elems.append(sir.ConstVal{ tag = .null_val });
+            } else {
+                entryCv.elems.append(makeOptionalSomeConst(tt, fnOptTy, sir.ConstVal{ tag = .func_ref, idVal = thunkFid }));
+            }
+            entryVals.elems.append(entryCv);
+            ti += 1;
+        }
+
+        if ctx.compiledTests.len > 0 {
+            arrTy := tt.arrayOf(entryTy, ctx.compiledTests.len as u32, null);
+            arrGid := ctx.irMod.addGlobal(sir.GlobalRec{
+                name = tt.internString("__sx_test_entries_arr"),
+                ty = arrTy,
+                isConst = true,
+                isExtern = false,
+                initVal = entryVals,
+            });
+            sliceCv := sir.ConstVal{ tag = .aggregate };
+            sliceCv.elems.append(sir.ConstVal{ tag = .global_ref, idVal = arrGid });
+            sliceCv.elems.append(sir.ConstVal{ tag = .int, intVal = ctx.compiledTests.len });
+            ctx.irMod.globals.items[sliceGid].initVal = sliceCv;
+        }
+    }
+}

@@ -377,15 +377,17 @@ if [ "$filt_cnt" -ne 2 ]; then
     echo "FAIL [test --list --filter]: expected 2 matches, got $filt_cnt" >&2
     exit 1
 fi
-pass_out="$(CLANG="$CLANG_BIN" "$WORK/sx-boot" test "$WORK/test_suite/pass_suite.sx")"
-printf '%s\n' "$pass_out" | grep -q "2 passed, 0 failed, 2 skipped"
+pass_out="$(CLANG="$CLANG_BIN" "$WORK/sx-boot" test "$WORK/test_suite/pass_suite.sx" 2>&1)"
+printf '%s\n' "$pass_out" | grep -q "2 passed · 2 skipped"
 set +e
 fail_out="$(CLANG="$CLANG_BIN" "$WORK/sx-boot" test "$WORK/test_suite/sub/fail_suite.sx" 2>&1)"
 fail_rc=$?
 set -e
-if [ "$fail_rc" -eq 0 ] || ! printf '%s\n' "$fail_out" | grep -q "1 passed, 4 failed" \
-   || ! printf '%s\n' "$fail_out" | grep -q "FAIL  exits two (exit 2)" \
-   || ! printf '%s\n' "$fail_out" | grep -q "FAIL  exits zero (exit 0)" \
+if [ "$fail_rc" -eq 0 ] || ! printf '%s\n' "$fail_out" | grep -q "1 passed · 4 failed" \
+   || ! printf '%s\n' "$fail_out" | grep -q "CRASH exits two" \
+   || ! printf '%s\n' "$fail_out" | grep -q "worker exited with code 2" \
+   || ! printf '%s\n' "$fail_out" | grep -q "CRASH exits zero" \
+   || ! printf '%s\n' "$fail_out" | grep -q "worker exited with code 0" \
    || printf '%s\n' "$fail_out" | grep -q "SKIP"; then
     echo "FAIL [test fail_suite]: rc=$fail_rc out=$fail_out" >&2
     exit 1
@@ -394,7 +396,184 @@ if CLANG="$CLANG_BIN" "$WORK/sx-boot" test --filter "does_not_exist_xyz" "$WORK/
     echo "FAIL [test unmatched filter]: unexpectedly succeeded" >&2
     exit 1
 fi
-echo "selfhost_cli_parity: test --list + --filter + pass/skip + fail OK"
+time_out="$(CLANG="$CLANG_BIN" "$WORK/sx-boot" test --time "$WORK/test_suite/pass_suite.sx" 2>&1)"
+if ! printf '%s\n' "$time_out" | grep -q "cache: " \
+   || ! printf '%s\n' "$time_out" | grep -q "✓ Compiled " \
+   || ! printf '%s\n' "$time_out" | grep -q -- "--- timing ---" \
+   || ! printf '%s\n' "$time_out" | grep -q "total"; then
+    echo "FAIL [test --time]: out=$time_out" >&2
+    exit 1
+fi
+help_out="$("$WORK/sx-boot" test --help 2>&1)"
+if ! printf '%s\n' "$help_out" | grep -q "Targeting & filtering:" \
+   || ! printf '%s\n' "$help_out" | grep -q -- "--emit-obj" \
+   || ! printf '%s\n' "$help_out" | grep -q -- "--time" \
+   || printf '%s\n' "$help_out" | grep -q -- "--cpu"; then
+    echo "FAIL [test --help]: out=$help_out" >&2
+    exit 1
+fi
+CLANG="$CLANG_BIN" "$WORK/sx-boot" test --emit-obj --no-run -o "$WORK/test_suite/emit_bin" "$WORK/test_suite/pass_suite.sx"
+if [ ! -x "$WORK/test_suite/emit_bin" ] || [ ! -f "$WORK/test_suite/emit_bin.o" ]; then
+    echo "FAIL [test --emit-obj]: missing binary or .o" >&2
+    exit 1
+fi
+CLANG="$CLANG_BIN" "$WORK/sx-boot" test --emit-obj "$WORK/test_suite/pass_suite.sx" >/dev/null 2>&1
+cat > "$WORK/test_suite/ct_trace.sx" << 'EOF'
+@import "modules/std.sx";
+helper :: () -> !test.TestError { try test.expect(false); }
+@test("trace fail", stage = .comptime) { try helper(); }
+EOF
+set +e
+ct_trace_out="$("$WORK/sx-boot" test --verbose "$WORK/test_suite/ct_trace.sx" 2>&1)"
+ct_trace_rc=$?
+set -e
+if [ "$ct_trace_rc" -eq 0 ] \
+   || ! printf '%s\n' "$ct_trace_out" | grep -q "error return trace (most recent call last):" \
+   || ! printf '%s\n' "$ct_trace_out" | grep -q "expect at test.sx:" \
+   || ! printf '%s\n' "$ct_trace_out" | grep -q "helper at ct_trace.sx:" \
+   || ! printf '%s\n' "$ct_trace_out" | grep -q "__sx_test_body_0 at ct_trace.sx:"; then
+    echo "FAIL [test comptime trace]: rc=$ct_trace_rc out=$ct_trace_out" >&2
+    exit 1
+fi
+mkdir -p "$WORK/pkg_suite/left" "$WORK/pkg_suite/right" "$WORK/pkg_tmp"
+cat > "$WORK/pkg_suite/left/a.sx" << 'EOF'
+@import "modules/std.sx";
+@test("left passes", stage = .both) { try test.expectEqual(1, 1); }
+@test("left skip", skip = "wip") { @assert(false); }
+EOF
+cat > "$WORK/pkg_suite/right/b.sx" << 'EOF'
+@import "modules/std.sx";
+@test("right passes") { try test.expectEqual(2, 2); }
+@test("right fails") { try test.expectEqual(2, 3); }
+EOF
+set +e
+pkg_all_out="$(cd "$WORK/pkg_suite" && TMPDIR="$WORK/pkg_tmp" CLANG="$CLANG_BIN" "$WORK/sx-boot" test --no-cache . 2>&1)"
+pkg_all_rc=$?
+set -e
+if [ "$pkg_all_rc" -eq 0 ] \
+   || ! printf '%s\n' "$pkg_all_out" | grep -q "Compiled left/a.sx" \
+   || ! printf '%s\n' "$pkg_all_out" | grep -q "Compiled right/b.sx" \
+   || ! printf '%s\n' "$pkg_all_out" | grep -q "2 packages: 3 passed · 1 failed · 1 skipped" \
+   || [ -n "$(ls -A "$WORK/pkg_tmp")" ]; then
+    echo "FAIL [test packages]: rc=$pkg_all_rc tmp='$(ls -A "$WORK/pkg_tmp")' out=$pkg_all_out" >&2
+    exit 1
+fi
+pkg_filt_out="$(cd "$WORK/pkg_suite" && TMPDIR="$WORK/pkg_tmp" CLANG="$CLANG_BIN" "$WORK/sx-boot" test --no-cache --filter "right passes" . 2>&1)"
+if ! printf '%s\n' "$pkg_filt_out" | grep -q "2 packages: 1 passed" \
+   || [ -n "$(ls -A "$WORK/pkg_tmp")" ]; then
+    echo "FAIL [test packages filter]: tmp='$(ls -A "$WORK/pkg_tmp")' out=$pkg_filt_out" >&2
+    exit 1
+fi
+python3 - "$SX_BIN" "$WORK/sx-boot" "$WORK/pkg_suite" "$WORK/pkg_tmp" "$CLANG_BIN" << 'PY'
+import os, re, subprocess, sys
+
+sx_bin, boot_bin, suite_dir, pkg_tmp, clang_bin = sys.argv[1:6]
+env = dict(os.environ)
+env["CLANG"] = clang_bin
+env["TMPDIR"] = pkg_tmp
+
+dur_re = re.compile(r"\b\d+(?:\.\d+)?(?:us|ms|s)\b")
+
+def norm(text: str) -> str:
+    return dur_re.sub("<dur>", text)
+
+def split_pkg_blocks(text: str):
+    lines = text.splitlines()
+    blocks = []
+    cur = []
+    tail = []
+    in_tail = False
+    for line in lines:
+        if line.startswith("═══"):
+            if cur:
+                blocks.append("\n".join(cur))
+                cur = []
+            in_tail = True
+        if in_tail:
+            tail.append(line)
+        elif line.startswith("  ✓ Compiled "):
+            if cur:
+                blocks.append("\n".join(cur))
+            cur = [line]
+        else:
+            cur.append(line)
+    if cur:
+        blocks.append("\n".join(cur))
+    return sorted(blocks), "\n".join(tail)
+
+def run_cmd(exe: str, args: list[str]):
+    p = subprocess.run(
+        [exe, "test", "--no-cache", *args],
+        cwd=suite_dir,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    return p.returncode, norm(p.stdout)
+
+single_cases = [
+    (["--filter", "nomatch", "--allow-empty", "right"], 0),
+    (["--exclude", "right", "right"], 0),
+    (["--filter", "nomatch", "right"], 1),
+    (["--filter", "nomatch", "--allow-empty", "left"], 0),
+    (["--filter", "nomatch", "left"], 1),
+]
+for args, want_rc in single_cases:
+    z_rc, z_out = run_cmd(sx_bin, args)
+    b_rc, b_out = run_cmd(boot_bin, args)
+    if z_rc != want_rc or b_rc != z_rc or b_out != z_out:
+        sys.stderr.write(
+            f"FAIL [test zero-selected {args}]: sx=({z_rc}) boot=({b_rc})\n"
+            f"--- sx ---\n{z_out}--- boot ---\n{b_out}"
+        )
+        sys.exit(1)
+
+pkg_cases = [
+    (["--filter", "nomatch", "--allow-empty", "left", "right"], 0),
+    (["--filter", "nomatch", "left", "right"], 1),
+]
+for args, want_rc in pkg_cases:
+    z_rc, z_out = run_cmd(sx_bin, args)
+    b_rc, b_out = run_cmd(boot_bin, args)
+    z_blocks, z_tail = split_pkg_blocks(z_out)
+    b_blocks, b_tail = split_pkg_blocks(b_out)
+    if z_rc != want_rc or b_rc != z_rc or b_blocks != z_blocks or b_tail != z_tail:
+        sys.stderr.write(
+            f"FAIL [test packages zero-selected {args}]: sx=({z_rc}) boot=({b_rc})\n"
+            f"--- sx ---\n{z_out}--- boot ---\n{b_out}"
+        )
+        sys.exit(1)
+
+if os.listdir(pkg_tmp):
+    sys.stderr.write(f"FAIL [test zero-selected tmp]: leftover {os.listdir(pkg_tmp)}\n")
+    sys.exit(1)
+PY
+set +e
+pkg_list_empty_out="$(cd "$WORK/pkg_suite" && "$WORK/sx-boot" test --list --filter "no_such_pkg_test" . 2>&1)"
+pkg_list_empty_rc=$?
+set -e
+if [ "$pkg_list_empty_rc" -eq 0 ] || ! printf '%s\n' "$pkg_list_empty_out" | grep -q "no test matches the filter"; then
+    echo "FAIL [test packages --list empty]: rc=$pkg_list_empty_rc out=$pkg_list_empty_out" >&2
+    exit 1
+fi
+mkdir -p "$WORK/pkg_suite/broken"
+cat > "$WORK/pkg_suite/broken/bad.sx" << 'EOF'
+@import "modules/std.sx";
+@test("does not compile") { x : i32 = "a"; }
+EOF
+set +e
+pkg_broken_out="$(cd "$WORK/pkg_suite" && TMPDIR="$WORK/pkg_tmp" CLANG="$CLANG_BIN" "$WORK/sx-boot" test --no-cache --fail-fast broken left 2>&1)"
+pkg_broken_rc=$?
+set -e
+if [ "$pkg_broken_rc" -eq 0 ] \
+   || ! printf '%s\n' "$pkg_broken_out" | grep -q "error: the tests of broken did not compile" \
+   || ! printf '%s\n' "$pkg_broken_out" | grep -q "not compiled" \
+   || [ -n "$(ls -A "$WORK/pkg_tmp")" ]; then
+    echo "FAIL [test packages compile error]: rc=$pkg_broken_rc tmp='$(ls -A "$WORK/pkg_tmp")' out=$pkg_broken_out" >&2
+    exit 1
+fi
+echo "selfhost_cli_parity: test --list + --filter + pass/skip + fail + --time + --help + --emit-obj + comptime trace + packages OK"
 
 # 7. Verify `sx-boot --batch` wire protocol and `tests/ir_parity.sh` compatibility.
 python3 - "$WORK/sx-boot" "$CLANG_BIN" << 'PY'
@@ -842,15 +1021,13 @@ rco_boot_out="$(TMPDIR="$WORK/flag_checks/run_co_tmp" CLANG="$CLANG_BIN" "$WORK/
 rco_boot_rc=$?
 re_out="$("$WORK/sx-boot" run --emit-obj "$WORK/flag_checks/run_co.sx" 2>&1)"
 re_rc=$?
-te_out="$("$WORK/sx-boot" test --emit-obj "$WORK/flag_checks/run_co.sx" 2>&1)"
-te_rc=$?
 set -e
 if [ "$rco_zig_rc" -ne 0 ] || [ -n "$rco_zig_out" ] || [ "$rco_boot_rc" -ne 0 ] || [ -n "$rco_boot_out" ] || [ -n "$(ls -A "$WORK/flag_checks/run_co_tmp")" ]; then
     echo "FAIL [run --compile-only]: zig=($rco_zig_rc,'$rco_zig_out') boot=($rco_boot_rc,'$rco_boot_out') tmp='$(ls -A "$WORK/flag_checks/run_co_tmp")'" >&2
     exit 1
 fi
-if [ "$re_rc" -eq 0 ] || ! printf '%s\n' "$re_out" | grep -q -- "--emit-obj" || [ "$te_rc" -eq 0 ] || ! printf '%s\n' "$te_out" | grep -q -- "--emit-obj"; then
-    echo "FAIL [unsupported --emit-obj]: run=($re_rc,'$re_out') test=($te_rc,'$te_out')" >&2
+if [ "$re_rc" -eq 0 ] || ! printf '%s\n' "$re_out" | grep -q -- "--emit-obj"; then
+    echo "FAIL [unsupported --emit-obj]: run=($re_rc,'$re_out')" >&2
     exit 1
 fi
 
@@ -936,14 +1113,30 @@ cat > "$W/tdir/nested/bad.sx" << 'EOF'
 EOF
 [ "$(./sx-boot-native test --list "$W/tdir" | wc -l | tr -d ' ')" -eq 5 ]
 [ "$(./sx-boot-native test --list --filter skip "$W/tdir" | wc -l | tr -d ' ')" -eq 2 ]
-./sx-boot-native test "$W/tdir/ok.sx" | grep -q "1 passed, 0 failed, 2 skipped"
+cat > "$W/ct.sx" << 'EOF'
+@import "modules/std.sx";
+@test("ct check", stage = .comptime) {
+    try test.expect(@host.isTest);
+    try test.expect(@comptime.active);
+}
+EOF
+./sx-boot-native test "$W/ct.sx" 2>&1 | grep -q "1 passed (comptime)"
+./sx-boot-native test "$W/tdir/ok.sx" 2>&1 | grep -q "1 passed · 2 skipped"
 set +e
 bad_out="$(./sx-boot-native test "$W/tdir/nested/bad.sx" 2>&1)"
 brc=$?
 set -e
 [ "$brc" -ne 0 ]
-printf '%s\n' "$bad_out" | grep -q "0 passed, 2 failed"
-printf '%s\n' "$bad_out" | grep -q "FAIL  bad exit2 (exit 2)"
+printf '%s\n' "$bad_out" | grep -q "0 passed · 2 failed"
+printf '%s\n' "$bad_out" | grep -q "CRASH bad exit2"
+set +e
+pkg_native_out="$(./sx-boot-native test --no-cache "$W/tdir" 2>&1)"
+pnrc=$?
+set -e
+[ "$pnrc" -ne 0 ]
+printf '%s\n' "$pkg_native_out" | grep -q "Compiled tdir/ok.sx"
+printf '%s\n' "$pkg_native_out" | grep -q "Compiled tdir/nested/bad.sx"
+printf '%s\n' "$pkg_native_out" | grep -q "2 packages: 1 passed · 2 failed · 2 skipped"
 
 python3 - "$W/sx-boot-native" << 'PY'
 import subprocess, sys
@@ -988,7 +1181,7 @@ fi
 if [ "$HOST_OS" = "Linux" ]; then
     COPYFILE_DISABLE=1 tar "${TAR_OPTS[@]}" -cf - -C "$ROOT" library examples/basic/0010-basic-basic.sx \
         -C "$WORK" sx-boot-native \
-        | bash -c "$NATIVE_SCRIPT"
+        | CLANG="$CLANG_BIN" bash -c "$NATIVE_SCRIPT"
 else
     COPYFILE_DISABLE=1 tar "${TAR_OPTS[@]}" -cf - -C "$ROOT" library examples/basic/0010-basic-basic.sx \
         -C "$WORK" sx-boot-native \

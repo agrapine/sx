@@ -690,6 +690,7 @@ sema_control :: scope {
                 ty = bindErrTy,
                 ptrRef = slot,
                 isImmutableCapture = true,
+                origin = .catch_err,
                 errCalleeFid = fv.calleeFid,
                 errCalleeGroup = fv.calleeGroup,
             });
@@ -2603,13 +2604,48 @@ sema_control :: scope {
                         if sema_types.sameType(tt, le.ty, re.ty) { return le.tag == re.tag; }
                         return null;
                     }
+                    case .agg_v: |ra| {
+                        rac := ctx.aggConsts.items[ra];
+                        if rac.isEnumPayload and sema_types.sameType(tt, le.ty, rac.ty) {
+                            return le.tag == rac.enumTag;
+                        }
+                        return null;
+                    }
                     case .host_tag: |rs| {
                         if vi := sema_types.findEnumVariant(tt, le.ty, rs) {
-                            tv := tt.types.items[le.ty as i64].variants.items[vi as i64].tagValue;
+                            tv := tt.types.items[le.ty].variants.items[vi].tagValue;
                             return le.tag == tv;
                         }
                         ctx.setErrAt(modId, nid, concat("'", concat(rs, concat("' is not a variant of '", concat(tt.formatTypeName(le.ty), "'")))));
                         return null;
+                    }
+                    else: return null;
+                }
+            }
+            case .agg_v: |la| {
+                lac := ctx.aggConsts.items[la];
+                if !lac.isEnumPayload { return null; }
+                match rv {
+                    case .enum_v: |re| {
+                        if sema_types.sameType(tt, lac.ty, re.ty) { return lac.enumTag == re.tag; }
+                        return null;
+                    }
+                    case .host_tag: |rs| {
+                        if vi := sema_types.findEnumVariant(tt, lac.ty, rs) {
+                            tv := tt.types.items[lac.ty].variants.items[vi].tagValue;
+                            return lac.enumTag == tv;
+                        }
+                        ctx.setErrAt(modId, nid, concat("'", concat(rs, concat("' is not a variant of '", concat(tt.formatTypeName(lac.ty), "'")))));
+                        return null;
+                    }
+                    case .agg_v: |ra| {
+                        rac := ctx.aggConsts.items[ra];
+                        if !rac.isEnumPayload or !sema_types.sameType(tt, lac.ty, rac.ty) { return null; }
+                        if lac.enumTag != rac.enumTag { return false; }
+                        if lac.elems.len > 0 and rac.elems.len > 0 {
+                            return inlineComptimeValsEqual(ctx, modId, nid, lac.elems.items[0], rac.elems.items[0]);
+                        }
+                        return lac.elems.len == rac.elems.len;
                     }
                     else: return null;
                 }
@@ -2619,10 +2655,20 @@ sema_control :: scope {
                     case .host_tag: |rs| return slice.equal(ls, rs);
                     case .enum_v: |re| {
                         if vi := sema_types.findEnumVariant(tt, re.ty, ls) {
-                            tv := tt.types.items[re.ty as i64].variants.items[vi as i64].tagValue;
+                            tv := tt.types.items[re.ty].variants.items[vi].tagValue;
                             return tv == re.tag;
                         }
                         ctx.setErrAt(modId, nid, concat("'", concat(ls, concat("' is not a variant of '", concat(tt.formatTypeName(re.ty), "'")))));
+                        return null;
+                    }
+                    case .agg_v: |ra| {
+                        rac := ctx.aggConsts.items[ra];
+                        if !rac.isEnumPayload { return null; }
+                        if vi := sema_types.findEnumVariant(tt, rac.ty, ls) {
+                            tv := tt.types.items[rac.ty].variants.items[vi].tagValue;
+                            return tv == rac.enumTag;
+                        }
+                        ctx.setErrAt(modId, nid, concat("'", concat(ls, concat("' is not a variant of '", concat(tt.formatTypeName(rac.ty), "'")))));
                         return null;
                     }
                     else: return null;
@@ -2645,6 +2691,20 @@ sema_control :: scope {
                 match rv {
                     case .uint_v: |ru| return lu == ru;
                     case .int_v: |ri| return ri >= 0 and lu == (ri as u64);
+                    else: return null;
+                }
+            }
+            case .float_v: |lf| {
+                match rv {
+                    case .float_v: |rf| return lf == rf;
+                    case .f32_v: |rf| return lf == (rf as f64);
+                    else: return null;
+                }
+            }
+            case .f32_v: |lf| {
+                match rv {
+                    case .f32_v: |rf| return lf == rf;
+                    case .float_v: |rf| return (lf as f64) == rf;
                     else: return null;
                 }
             }
@@ -2742,7 +2802,7 @@ sema_control :: scope {
                 match tree.nodes.items[ca.callee as i64].data {
                     case .identifier: |idIdx| {
                         nm := tree.identifiers.items[idIdx as i64].name;
-                        if slice.equal(nm, "@int") or slice.equal(nm, "@Vector") or slice.equal(nm, "@Slice") or slice.equal(nm, "@pointeeType") {
+                        if sema_types.isTypeConstructorBuiltin(nm) {
                             return true;
                         }
                         if d := sema_types.resolveDeclName(ctx, scopeId, nm, true) {
@@ -4022,31 +4082,39 @@ sema_control :: scope {
         ctx.popScope();
         tv := tvOpt ?? return null;
         thenAlive := !ctx.builder.isDead() and !tv.diverged and tv.ty != ir_types.TYPE_NORETURN;
+        thenDeferJoinBlk : ?u32 = null;
         if thenAlive {
-            if wantsVal and valTyOpt == null {
-                if tv.ty == ir_types.TYPE_VOID or tv.ty == ir_types.TYPE_NORETURN {
-                    wantsVal = false;
-                } else {
-                    valTyOpt = if elseIsNull then liftOptional(tt, tv.ty) else tv.ty;
+            deferThen := wantsVal and valTyOpt == null and hasElse and !elseIsNull and (tv.isUntypedFloat or tv.isUntypedInt);
+            if deferThen {
+                jb := ctx.builder.appendBlock(ctx.nextBlockName("if_then_join"), noTys[0..0]);
+                thenDeferJoinBlk = jb;
+                ctx.builder.br(jb, noArgs[0..0]);
+            } else {
+                if wantsVal and valTyOpt == null {
+                    if tv.ty == ir_types.TYPE_VOID or tv.ty == ir_types.TYPE_NORETURN {
+                        wantsVal = false;
+                    } else {
+                        valTyOpt = if elseIsNull then liftOptional(tt, tv.ty) else tv.ty;
+                    }
                 }
-            }
-            if wantsVal {
-                if vt := valTyOpt {
-                    mTys : [1]u32 = .[ vt ];
-                    mb := ctx.builder.appendBlock(ctx.nextBlockName("if_merge"), mTys[0..1]);
-                    mergeBlkOpt = mb;
-                    c := sema_coerce.coerceVal(ctx, tv, vt, modId, ie.then_branch) ?? return null;
-                    mArgs : [1]u32 = .[ c.ref ];
-                    ctx.builder.br(mb, mArgs[0..1]);
+                if wantsVal {
+                    if vt := valTyOpt {
+                        mTys : [1]u32 = .[ vt ];
+                        mb := ctx.builder.appendBlock(ctx.nextBlockName("if_merge"), mTys[0..1]);
+                        mergeBlkOpt = mb;
+                        c := sema_coerce.coerceVal(ctx, tv, vt, modId, ie.then_branch) ?? return null;
+                        mArgs : [1]u32 = .[ c.ref ];
+                        ctx.builder.br(mb, mArgs[0..1]);
+                    } else {
+                        mb := ctx.builder.appendBlock(ctx.nextBlockName("if_merge"), noTys[0..0]);
+                        mergeBlkOpt = mb;
+                        ctx.builder.br(mb, noArgs[0..0]);
+                    }
                 } else {
                     mb := ctx.builder.appendBlock(ctx.nextBlockName("if_merge"), noTys[0..0]);
                     mergeBlkOpt = mb;
                     ctx.builder.br(mb, noArgs[0..0]);
                 }
-            } else {
-                mb := ctx.builder.appendBlock(ctx.nextBlockName("if_merge"), noTys[0..0]);
-                mergeBlkOpt = mb;
-                ctx.builder.br(mb, noArgs[0..0]);
             }
         } else if !ctx.builder.isDead() and tv.ty == ir_types.TYPE_NORETURN {
             ctx.builder.emitUnreachable();
@@ -4095,6 +4163,10 @@ sema_control :: scope {
                 if wantsVal and valTyOpt == null {
                     if ev.ty == ir_types.TYPE_VOID or ev.ty == ir_types.TYPE_NORETURN {
                         wantsVal = false;
+                    } else if thenDeferJoinBlk != null {
+                        tu := if tv.isUntypedFloat then sema_coerce.UntypedKind.untyped_float else sema_coerce.UntypedKind.untyped_int;
+                        eu := if ev.isUntypedFloat then sema_coerce.UntypedKind.untyped_float else if ev.isUntypedInt then sema_coerce.UntypedKind.untyped_int else sema_coerce.UntypedKind.none;
+                        valTyOpt = sema_coerce.mergeExprTypes(tt, tv.ty, tu, ev.ty, eu);
                     } else {
                         valTyOpt = if thenIsNull then liftOptional(tt, ev.ty) else ev.ty;
                     }
@@ -4130,6 +4202,37 @@ sema_control :: scope {
             mb := mergeBlkOpt ?? ctx.builder.appendBlock(ctx.nextBlockName("if_merge"), noTys[0..0]);
             mergeBlkOpt = mb;
             ctx.builder.br(mb, noArgs[0..0]);
+        }
+
+        if jb := thenDeferJoinBlk {
+            if wantsVal and valTyOpt == null {
+                valTyOpt = tv.ty;
+            }
+            if mergeBlkOpt == null {
+                if wantsVal {
+                    if vt := valTyOpt {
+                        mTys : [1]u32 = .[ vt ];
+                        mergeBlkOpt = ctx.builder.appendBlock(ctx.nextBlockName("if_merge"), mTys[0..1]);
+                    } else {
+                        mergeBlkOpt = ctx.builder.appendBlock(ctx.nextBlockName("if_merge"), noTys[0..0]);
+                    }
+                } else {
+                    mergeBlkOpt = ctx.builder.appendBlock(ctx.nextBlockName("if_merge"), noTys[0..0]);
+                }
+            }
+            mb := mergeBlkOpt?!;
+            ctx.builder.switchToBlock(jb);
+            if wantsVal {
+                if vt := valTyOpt {
+                    c := sema_coerce.coerceVal(ctx, tv, vt, modId, ie.then_branch) ?? return null;
+                    mArgs : [1]u32 = .[ c.ref ];
+                    ctx.builder.br(mb, mArgs[0..1]);
+                } else {
+                    ctx.builder.br(mb, noArgs[0..0]);
+                }
+            } else {
+                ctx.builder.br(mb, noArgs[0..0]);
+            }
         }
 
         if !thenAlive and elseAlive {
@@ -7638,7 +7741,7 @@ sema_control :: scope {
                     word := ctx.builder.enumTag(backing, subjVal.ref);
                     slot := ctx.builder.alloca(backing);
                     ctx.builder.store(slot, word, backing);
-                    ctx.addLocal(sema_ctx.LocalVar{ name = cap, ty = backing, ptrRef = slot, isImmutableCapture = true });
+                    ctx.addLocal(sema_ctx.LocalVar{ name = cap, ty = backing, ptrRef = slot, isImmutableCapture = true, origin = .match_payload });
                 } else if sk == .enum_ty {
                     if pat := arm.pattern {
                         vIdx := resolveMatchVariantIdx(ctx, modId, subjVal.ty, pat, false) ?? {
@@ -7655,7 +7758,7 @@ sema_control :: scope {
                         pv := ctx.builder.enumPayload(pty, subjVal.ref, vIdx, subjVal.ty);
                         slot := ctx.builder.alloca(pty);
                         ctx.builder.store(slot, pv, pty);
-                        ctx.addLocal(sema_ctx.LocalVar{ name = cap, ty = pty, ptrRef = slot, isImmutableCapture = true });
+                        ctx.addLocal(sema_ctx.LocalVar{ name = cap, ty = pty, ptrRef = slot, isImmutableCapture = true, origin = .match_payload });
                     } else {
                         ctx.setErrAt(modId, nid, "an 'else:' arm cannot bind a payload");
                         ctx.popScope();
@@ -7680,7 +7783,7 @@ sema_control :: scope {
                     pv := ctx.builder.optionalUnwrap(chTy, subjVal.ref);
                     slot := ctx.builder.alloca(chTy);
                     ctx.builder.store(slot, pv, chTy);
-                    ctx.addLocal(sema_ctx.LocalVar{ name = cap, ty = chTy, ptrRef = slot, isImmutableCapture = true });
+                    ctx.addLocal(sema_ctx.LocalVar{ name = cap, ty = chTy, ptrRef = slot, isImmutableCapture = true, origin = .match_payload });
                 } else if sk == .error_ty {
                     if tid := armErrTags.items[ai as i64] {
                         pty := tt.errorTags.items[tid as i64].payloadTy;
@@ -7692,7 +7795,7 @@ sema_control :: scope {
                         pv := ctx.builder.enumPayload(pty, subjVal.ref, tid, subjVal.ty);
                         slot := ctx.builder.alloca(pty);
                         ctx.builder.store(slot, pv, pty);
-                        ctx.addLocal(sema_ctx.LocalVar{ name = cap, ty = pty, ptrRef = slot, isImmutableCapture = true });
+                        ctx.addLocal(sema_ctx.LocalVar{ name = cap, ty = pty, ptrRef = slot, isImmutableCapture = true, origin = .match_payload });
                     } else {
                         ctx.setErrAt(modId, arm.pattern ?? nid, "this error match arm carries no payload to bind");
                         ctx.popScope();
@@ -7708,12 +7811,12 @@ sema_control :: scope {
                         pv := ctx.builder.emitInst(sir.InstRec{ op = .unbox_any, ty = cty, a = subjVal.ref });
                         slot := ctx.builder.alloca(cty);
                         ctx.builder.store(slot, pv, cty);
-                        ctx.addLocal(sema_ctx.LocalVar{ name = cap, ty = cty, ptrRef = slot, isImmutableCapture = true });
+                        ctx.addLocal(sema_ctx.LocalVar{ name = cap, ty = cty, ptrRef = slot, isImmutableCapture = true, origin = .match_payload });
                     } else if pat := arm.pattern {
                         cv := emitCategoryCapture(ctx, tree, pat, subjVal.ref, *armEffTags.items[ai as i64]);
                         slot := ctx.builder.alloca(cv.ty);
                         ctx.builder.store(slot, cv.ref, cv.ty);
-                        ctx.addLocal(sema_ctx.LocalVar{ name = cap, ty = cv.ty, ptrRef = slot, isImmutableCapture = true });
+                        ctx.addLocal(sema_ctx.LocalVar{ name = cap, ty = cv.ty, ptrRef = slot, isImmutableCapture = true, origin = .match_payload });
                     } else {
                         ctx.setErrAt(modId, nid, "an 'else:' arm cannot bind — the subject keeps its 'any' type there");
                         ctx.popScope();
@@ -7964,6 +8067,11 @@ sema_control :: scope {
             case .uint_v: |uv| return @reinterpret(i64, uv);
             case .bool_v: |bv| return if bv then 1 else 0;
             case .enum_v: |ev| return ev.tag;
+            case .agg_v: |aidx| {
+                ac := ctx.aggConsts.items[aidx];
+                if ac.isEnumPayload { return ac.enumTag; }
+                return null;
+            }
             else: return null;
         }
     }

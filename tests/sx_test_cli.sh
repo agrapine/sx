@@ -11,7 +11,7 @@
 set -uo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-SX="$ROOT_DIR/zig-out/bin/sx"
+SX="${SX_BIN:-${SX:-$ROOT_DIR/zig-out/bin/sx}}"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/sx-test-cli.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 

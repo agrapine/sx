@@ -1011,6 +1011,31 @@ test "lower: objcPropertyKind defaults + explicit ARC modifiers" {
     try std.testing.expect(lowering.objc().objcPropertyKind(.{ .name = "raw", .field_type = obj_ty, .is_property = true, .property_modifiers = &assign_mods }) == .assign);
 }
 
+test "lower: objcPropertyKind rejects ARC ownership on non-object types and ambiguous *void" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var module = ir_mod.Module.init(alloc);
+    defer module.deinit();
+    var diagnostics = errors.DiagnosticList.init(alloc, "", "test.sx");
+    var lowering = Lowering.init(&module);
+    lowering.diagnostics = &diagnostics;
+
+    const i32_ty = typeKeyword(alloc, "i32");
+    const void_ptr_ty = typeKeyword(alloc, "*void");
+
+    const copy_mods = [_][]const u8{"copy"};
+    const conflict_mods = [_][]const u8{ "strong", "weak" };
+
+    try std.testing.expect(lowering.objc().objcPropertyKind(.{ .name = "a", .field_type = i32_ty, .is_property = true, .property_modifiers = &copy_mods }) == null);
+    try std.testing.expect(lowering.objc().objcPropertyKind(.{ .name = "f", .field_type = void_ptr_ty, .is_property = true }) == null);
+    try std.testing.expect(lowering.objc().objcPropertyKind(.{ .name = "g", .field_type = void_ptr_ty, .is_property = true, .property_modifiers = &conflict_mods }) == null);
+    try std.testing.expectEqual(@as(usize, 3), diagnostics.items.items.len);
+
+    try std.testing.expect(lowering.objc().objcPropertyKind(.{ .name = "vc", .field_type = void_ptr_ty, .is_property = true, .property_modifiers = &copy_mods }) == .copy);
+    try std.testing.expectEqual(@as(usize, 3), diagnostics.items.items.len);
+}
+
 // ── Pack projection name resolution ──────────────────────────────────
 
 const errors = @import("../errors.zig");
