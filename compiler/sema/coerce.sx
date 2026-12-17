@@ -2420,32 +2420,27 @@ sema_coerce :: scope {
         siScopeId: u32,
         siNodeId: ast.NodeId,
         siSubst: sema_ctx.TypeSubst,
+        siInherited: ?*List(sema_ctx.LocalVar),
         structName: string,
         dn: ast.NodeId,
     ) -> bool {
-        savedMod := ctx.fnState.modId;
-        savedScope := ctx.fnState.scopeId;
-        savedSubst := ctx.fnState.subst;
-        savedDeclPath := ctx.fnState.declPath;
-        savedDeclNodeId := ctx.fnState.declNodeId;
+        savedEnv := ctx.enterDeclEnv(
+            siModId,
+            siScopeId,
+            siSubst,
+            sema_site.buildDeclPath(ctx, siModId, siScopeId, structName),
+            siNodeId,
+            siInherited,
+        );
         savedTargetSlot := ctx.fnState.targetSlot;
-        ctx.fnState.modId = siModId;
-        ctx.fnState.scopeId = siScopeId;
-        ctx.fnState.subst = siSubst;
-        ctx.fnState.declPath = sema_site.buildDeclPath(ctx, siModId, siScopeId, structName);
-        ctx.fnState.declNodeId = siNodeId;
         if fty != ir_types.TYPE_VOID and initializesInPlace(ctx, siModId, dn) {
             ctx.fnState.targetSlot = sema_ctx.TargetSlot{ ptr = slot, ty = fty };
         } else {
             ctx.fnState.targetSlot = null;
         }
         dvOpt := sema_expr.lowerExpr(ctx, dn, fty);
-        ctx.fnState.modId = savedMod;
-        ctx.fnState.scopeId = savedScope;
-        ctx.fnState.subst = savedSubst;
-        ctx.fnState.declPath = savedDeclPath;
-        ctx.fnState.declNodeId = savedDeclNodeId;
         ctx.fnState.targetSlot = savedTargetSlot;
+        ctx.leaveDeclEnv(*savedEnv);
         dv := dvOpt ?? return false;
         if dv.diverged or ctx.builder.isDead() { return false; }
         c := coerceVal(ctx, dv, fty, siModId, dn) ?? return false;
@@ -2532,7 +2527,8 @@ sema_coerce :: scope {
                     if fi < si.fieldDefaults.len {
                         if dn := si.fieldDefaults.items[fi] {
                             fSlot := if fty != ir_types.TYPE_VOID then ctx.builder.structGep(tt.pointerTo(fty), slot, fi as u32, ty) else slot;
-                            if !emitDeclaredFieldDefaultInto(ctx, fSlot, fty, si.modId, si.scopeId, si.nodeId, si.subst, sName, dn) {
+                            inh : ?*List(sema_ctx.LocalVar) = if si.isBodyLocal then *si.inheritedLocals else null;
+                            if !emitDeclaredFieldDefaultInto(ctx, fSlot, fty, si.modId, si.scopeId, si.nodeId, si.subst, inh, sName, dn) {
                                 return false;
                             }
                             filled = true;
@@ -2590,22 +2586,17 @@ sema_coerce :: scope {
                             siScopeId := si.scopeId;
                             siNodeId := si.nodeId;
                             siSubst := si.subst;
-                            savedMod := ctx.fnState.modId;
-                            savedScope := ctx.fnState.scopeId;
-                            savedSubst := ctx.fnState.subst;
-                            savedDeclPath := ctx.fnState.declPath;
-                            savedDeclNodeId := ctx.fnState.declNodeId;
-                            ctx.fnState.modId = siModId;
-                            ctx.fnState.scopeId = siScopeId;
-                            ctx.fnState.subst = siSubst;
-                            ctx.fnState.declPath = sema_site.buildDeclPath(ctx, siModId, siScopeId, sName);
-                            ctx.fnState.declNodeId = siNodeId;
+                            inh : ?*List(sema_ctx.LocalVar) = if si.isBodyLocal then *si.inheritedLocals else null;
+                            savedEnv := ctx.enterDeclEnv(
+                                siModId,
+                                siScopeId,
+                                siSubst,
+                                sema_site.buildDeclPath(ctx, siModId, siScopeId, sName),
+                                siNodeId,
+                                inh,
+                            );
                             dvOpt := sema_expr.lowerExpr(ctx, dn, fty);
-                            ctx.fnState.modId = savedMod;
-                            ctx.fnState.scopeId = savedScope;
-                            ctx.fnState.subst = savedSubst;
-                            ctx.fnState.declPath = savedDeclPath;
-                            ctx.fnState.declNodeId = savedDeclNodeId;
+                            ctx.leaveDeclEnv(*savedEnv);
                             dv := dvOpt ?? return null;
                             if dv.diverged or ctx.builder.isDead() { return null; }
                             c := coerceVal(ctx, dv, fty, siModId, dn) ?? return null;
@@ -3220,6 +3211,19 @@ sema_coerce :: scope {
         err;
     }
 
+    enumTagSirConst :: (tt: *ir_types.TypeTable, ty: u32, tagVal: i64) -> sir.ConstVal {
+        tRec := tt.types.items[ty];
+        tagSz := tt.sizeOf(tRec.elemTy);
+        tagAl := tt.alignOf(tRec.elemTy);
+        if !tRec.hasPayload and tRec.size == tagSz and tRec.align == tagAl and tRec.auxOffset == 0 {
+            return sir.ConstVal{ tag = .int, intVal = tagVal };
+        }
+        agg := sir.ConstVal{ tag = .aggregate };
+        agg.elems.append(sir.ConstVal{ tag = .int, intVal = tagVal });
+        agg.elems.append(sir.ConstVal{ tag = .zeroinit });
+        return agg;
+    }
+
     comptimeValToSirConst :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, cv: sema_ctx.ComptimeVal, ty: u32) -> SirConstRes {
         tt := *ctx.irMod.types;
         tRec := tt.types.items[ty as i64];
@@ -3315,26 +3319,14 @@ sema_coerce :: scope {
             }
             case .enum_v: |ev| {
                 if tRec.kind != .enum_ty or !sema_types.sameType(tt, ev.ty, ty) { return .not_const; }
-                if !tRec.hasPayload {
-                    return .ok(sir.ConstVal{ tag = .int, intVal = ev.tag });
-                }
-                agg := sir.ConstVal{ tag = .aggregate };
-                agg.elems.append(sir.ConstVal{ tag = .int, intVal = ev.tag });
-                agg.elems.append(sir.ConstVal{ tag = .zeroinit });
-                return .ok(agg);
+                return .ok(enumTagSirConst(tt, ty, ev.tag));
             }
             case .host_tag: |vname| {
                 if tRec.kind == .enum_ty {
                     if vi := sema_types.findEnumVariant(tt, ty, vname) {
-                        vr := tRec.variants.items[vi as i64];
-                        if !tRec.hasPayload {
-                            return .ok(sir.ConstVal{ tag = .int, intVal = vr.tagValue });
-                        }
-                        if vr.payload == ir_types.TYPE_VOID {
-                            agg := sir.ConstVal{ tag = .aggregate };
-                            agg.elems.append(sir.ConstVal{ tag = .int, intVal = vr.tagValue });
-                            agg.elems.append(sir.ConstVal{ tag = .zeroinit });
-                            return .ok(agg);
+                        vr := tRec.variants.items[vi];
+                        if !tRec.hasPayload or vr.payload == ir_types.TYPE_VOID {
+                            return .ok(enumTagSirConst(tt, ty, vr.tagValue));
                         }
                     }
                 }

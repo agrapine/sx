@@ -1673,7 +1673,11 @@ sema_ct :: scope {
                 return EvalVal{ kind = .any_v, cellId = cid, typeId = vTy };
             }
             if isInterfaceType(tt, dstTy) {
-                if v.kind == .iface_v { return v; }
+                if v.kind == .iface_v {
+                    out := v;
+                    out.ifaceTypeId = dstTy;
+                    return out;
+                }
                 targetCell : i64 = 0;
                 if v.kind == .ptr_v {
                     targetCell = v.cellId;
@@ -5108,6 +5112,44 @@ sema_ct :: scope {
             elemCount := n / stride;
             if elemCount == 0 and n > 0 { elemCount = 1; }
             if self.cells.items[srcCell].kind != .agg_v or self.cells.items[dstCell].kind != .agg_v {
+                if self.cells.items[srcCell].kind == .agg_v and self.cells.items[dstCell].kind == .int_v and n >= 1 and n <= 8 {
+                    if srcOff + n > self.cells.items[srcCell].elems.len {
+                        self.errMsg = "comptime byte-memory intrinsic: the bytes run past the end of the address space";
+                        return EvalResult{ flow = .failed };
+                    }
+                    bits : u64 = 0;
+                    bi : i64 = 0;
+                    while bi < n {
+                        scid := self.cells.items[srcCell].elems.items[srcOff + bi];
+                        bv := (@reinterpret(u64, self.cells.items[scid].intVal)) & 255;
+                        bits |= bv << ((bi as u64) * 8);
+                        bi += 1;
+                    }
+                    dstTy := self.cells.items[dstCell].typeId;
+                    dstUnsigned := self.cells.items[dstCell].isUnsigned;
+                    val := EvalVal{ kind = .int_v, intVal = @reinterpret(i64, bits), isUnsigned = dstUnsigned, typeId = dstTy };
+                    if dt := dstTy {
+                        self.cells.items[dstCell] = self.evalCoerceVal(val, dt);
+                    } else {
+                        self.cells.items[dstCell] = val;
+                    }
+                    return EvalResult{ val = EvalVal{ kind = .void_v } };
+                }
+                if self.cells.items[srcCell].kind == .int_v and self.cells.items[dstCell].kind == .agg_v and n >= 1 and n <= 8 {
+                    if dstOff + n > self.cells.items[dstCell].elems.len {
+                        self.errMsg = "comptime byte-memory intrinsic: the bytes run past the end of the address space";
+                        return EvalResult{ flow = .failed };
+                    }
+                    bits := @reinterpret(u64, self.cells.items[srcCell].intVal);
+                    bi : i64 = 0;
+                    while bi < n {
+                        dcid := self.cells.items[dstCell].elems.items[dstOff + bi];
+                        bv := ((bits >> ((bi as u64) * 8)) & 255) as i64;
+                        self.cells.items[dcid] = EvalVal{ kind = .int_v, intVal = bv, isUnsigned = true, typeId = ir_types.TYPE_U8 };
+                        bi += 1;
+                    }
+                    return EvalResult{ val = EvalVal{ kind = .void_v } };
+                }
                 cl := self.cloneVal(self.cells.items[srcCell]);
                 self.cells.items[dstCell] = cl;
                 return EvalResult{ val = EvalVal{ kind = .void_v } };
@@ -6690,6 +6732,30 @@ sema_ct :: scope {
                 return EvalResult{ val = self.makeTypeVal(tt.pointerTo(tid)) };
             }
 
+            if slice.equal(nm, "@volatileLoad") and argsRange.len == 2 {
+                ty := self.resolveTypeArg(modId, scopeId, tree.nodeIds.items[argsRange.start], env) ?? ir_types.TYPE_I64;
+                pr := self.evalNode(modId, scopeId, tree.nodeIds.items[argsRange.start + 1], env);
+                if pr.flow != .normal { return pr; }
+                if pr.val.kind != .ptr_v {
+                    self.errMsg = "@run: @volatileLoad expects pointer";
+                    return EvalResult{ flow = .failed };
+                }
+                return EvalResult{ val = self.evalCoerceVal(self.cloneVal(self.cells.items[pr.val.cellId]), ty) };
+            }
+            if slice.equal(nm, "@volatileStore") and argsRange.len == 3 {
+                ty := self.resolveTypeArg(modId, scopeId, tree.nodeIds.items[argsRange.start], env) ?? ir_types.TYPE_I64;
+                pr := self.evalNode(modId, scopeId, tree.nodeIds.items[argsRange.start + 1], env);
+                if pr.flow != .normal { return pr; }
+                vr := self.evalNode(modId, scopeId, tree.nodeIds.items[argsRange.start + 2], env);
+                if vr.flow != .normal { return vr; }
+                if pr.val.kind != .ptr_v {
+                    self.errMsg = "@run: @volatileStore expects pointer";
+                    return EvalResult{ flow = .failed };
+                }
+                cv := self.evalCoerceVal(self.cloneVal(vr.val), ty);
+                self.cells.items[pr.val.cellId] = cv;
+                return EvalResult{ val = EvalVal{ kind = .void_v } };
+            }
             if slice.equal(nm, "@atomicFence") {
                 return EvalResult{ val = EvalVal{ kind = .void_v } };
             }
@@ -11070,7 +11136,31 @@ sema_ct :: scope {
                         optTy := tt.optionalOf(dstTy);
                         if r.val.kind == .any_v or r.val.kind == .iface_v {
                             if vt := r.val.typeId {
-                                if sema_types.sameType(tt, vt, dstTy) {
+                                if isInterfaceType(tt, dstTy) {
+                                    if pi := self.ctx.interfaceInfoFor(dstTy) {
+                                        bFd := symbols.DeclEntry{
+                                            kind = .interface_d,
+                                            name = pi.name,
+                                            modId = pi.modId,
+                                            scopeId = pi.scopeId,
+                                            nodeId = pi.nodeId,
+                                        };
+                                        if sema_iface.conformsToInterfaceDecl(self.ctx, bFd, pi.genericArgs.items, pi.genericArgs.len > 0, vt, .full_impl) {
+                                            cv := self.cells.items[r.val.cellId];
+                                            erased := EvalVal{
+                                                kind = .iface_v,
+                                                cellId = r.val.cellId,
+                                                typeId = vt,
+                                                ifaceTypeId = dstTy,
+                                                structTypeName = if r.val.structTypeName != null then r.val.structTypeName else cv.structTypeName,
+                                                structModId = if r.val.structNodeId != null then r.val.structModId else cv.structModId,
+                                                structScopeId = if r.val.structNodeId != null then r.val.structScopeId else cv.structScopeId,
+                                                structNodeId = if r.val.structNodeId != null then r.val.structNodeId else cv.structNodeId,
+                                            };
+                                            return EvalResult{ val = EvalVal{ kind = .opt_v, boolVal = true, cellId = self.allocCell(erased), typeId = optTy } };
+                                        }
+                                    }
+                                } else if sema_types.sameType(tt, vt, dstTy) {
                                     unboxed := self.evalCoerceVal(self.cloneVal(self.cells.items[r.val.cellId]), dstTy);
                                     return EvalResult{ val = EvalVal{ kind = .opt_v, boolVal = true, cellId = self.allocCell(unboxed), typeId = optTy } };
                                 }
@@ -13865,6 +13955,7 @@ sema_ct :: scope {
                             argN := tree.nodeIds.items[ca.args.start as i64];
                             if tid := sema_types.resolveConcreteType(ctx, modId, scopeId, argN, subst) {
                                 if sema_types.refuseCursorInspection(ctx, modId, argN, tid) { return .none; }
+                                if !sema_types.completePendingByValue(ctx, tid) { return .none; }
                                 if si := ctx.structInfoFor(tid) {
                                     if !si.fieldsReady { return .none; }
                                 }
