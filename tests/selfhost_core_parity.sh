@@ -584,6 +584,86 @@ main :: () -> i32 {
 }
 EOF
 
+cat > "$NEG/init_formation_mismatch.sx" << 'EOF'
+@import "modules/std.sx";
+Plain :: struct { text: string = ""; }
+Box :: struct { v: i64 = 0; }
+take :: (v: $I/@Init(Box)) {
+    slot: Box = ---;
+    v.write(*slot);
+}
+main :: () -> i32 {
+    take(Plain{ text = "x" });
+    0
+}
+EOF
+
+cat > "$NEG/init_formation_nested_anon_mismatch.sx" << 'EOF'
+@import "modules/std.sx";
+take :: (v: $I/@Init(struct { a: i64; b: i64; })) {
+    slot : struct { a: i64; b: i64; } = .{ a = 0, b = 0 };
+    v.write(*slot);
+}
+main :: () -> i32 {
+    p := .{ a = 1, b = "hi" };
+    take(p);
+    0
+}
+EOF
+
+cat > "$NEG/pack_elem_field_read.sx" << 'EOF'
+@import "modules/std.sx";
+Show :: constraint { show :: (self: *Self) -> i64; }
+IntBox :: struct { v: i64 = 5; }
+impl Show for IntBox { show :: (self: *IntBox) -> i64 { self.v } }
+leak :: (..$xs/Show) -> i64 { xs[0].v }
+main :: () -> i32 { _ = leak(IntBox{}); 0 }
+EOF
+
+cat > "$NEG/pack_capture_field_read.sx" << 'EOF'
+@import "modules/std.sx";
+Show :: constraint { show :: (self: *Self) -> i64; }
+IntBox :: struct { v: i64 = 5; }
+impl Show for IntBox { show :: (self: *IntBox) -> i64 { self.v } }
+leak :: (..$xs/Show) -> i64 {
+    sum : i64 = 0;
+    inline for x in xs { sum += x.v; }
+    sum
+}
+main :: () -> i32 { _ = leak(IntBox{}); 0 }
+EOF
+
+cat > "$NEG/pack_elem_field_assign.sx" << 'EOF'
+@import "modules/std.sx";
+Show :: constraint { show :: (self: *Self) -> i64; }
+IntBox :: struct { v: i64 = 5; }
+impl Show for IntBox { show :: (self: *IntBox) -> i64 { self.v } }
+mutate :: (..$xs/Show) { xs[0].v = 3; }
+main :: () -> i32 { mutate(IntBox{}); 0 }
+EOF
+
+cat > "$NEG/defer_reassigned_proof.sx" << 'EOF'
+@import "modules/std.sx";
+use :: (s: string) { _ = s; }
+pick :: (k: i64) -> ?string { if k == 0 { return null; } return "ok"; }
+f :: (a: ?string) {
+    if a == null { return; }
+    defer use(a);
+    a = pick(0);
+}
+main :: () -> i32 { f("hi"); 0 }
+EOF
+
+cat > "$NEG/nested_opt_variant_brace.sx" << 'EOF'
+@import "modules/std.sx";
+Sh :: enum { none; at: i64; }
+main :: () -> i32 {
+    oo : ?(?Sh) = .at{ 6 };
+    _ = oo;
+    0
+}
+EOF
+
 check_reject "reserved_name"       "examples/types/0125-types-type-named-var-rejected.sx"            "reserved type name"
 check_reject "unknown_gen_field"   "examples/types/0171-types-undeclared-type-in-generic-struct-field.sx" "unknown field type"
 check_reject "enum_variant_assign" "examples/types/0185-types-payload-enum-member-assign-rejected.sx" "cannot assign directly to enum variant payload"
@@ -627,6 +707,8 @@ check_reject "named_return_param_collision" "examples/types/0211-types-named-ret
 check_reject "raw_make_any_non_ptr" "examples/diagnostics/1246-diagnostics-raw-make-any-data-pointer.sx" "@rawMakeAny expects a pointer"
 check_reject "variant_no_payload" "examples/diagnostics/variant-refuses-a-payload-that-does-not-fit-its-variant.sx" "carries no payload"
 check_reject "pack_non_conform" "$NEG/pack_non_conform.sx" "does not conform to"
+check_reject "pack_param_non_conform" "examples/packs/0527-packs-pack-non-conform.sx" "pack argument of type 'Naked' does not conform to 'Show'"
+check_reject "pack_interface_only" "examples/packs/0530-packs-pack-interface-only.sx" "'v' is not part of 'Box' — a pack element exposes only the methods of that constraint or interface"
 check_reject "host_inline_match_bad_variant" "examples/diagnostics/host-inline-match-arm-names-no-variant.sx" "this arm names no variant of 'target.OperatingSystem'"
 check_reject "host_inline_if_bad_variant" "examples/diagnostics/host-inline-if-unknown-variant-does-not-fold.sx" "cannot evaluate this module-scope \`inline if\` condition; it must fold to a compile-time constant"
 check_reject "host_arm_other_name" "examples/diagnostics/host-arm-qualified-by-another-name.sx" "this arm names no variant of 'target.OperatingSystem'"
@@ -636,6 +718,16 @@ check_reject "alias_before_spread" "examples/diagnostics/alias-before-spread-doe
 check_reject "qualified_alias_before_spread" "$NEG/qualified_alias_before_spread.sx" "undefined function: N"
 check_reject "alias_ordered_spread" "$NEG/alias_ordered_spread.sx" "spread target is not a scope or namespace"
 check_reject "at_comptime_not_value" "examples/diagnostics/the-comptime-scope-and-its-fs-scope-are-not-values.sx" "cannot use declaration as value: @comptime"
+check_reject "init_bound_unformed" "examples/diagnostics/2034-diagnostics-init-bound-unformed.sx" "'i64' does not satisfy the bound '@Init(Button)' on '\$T'"
+check_reject "init_from_protocol_refused" "examples/fluent/2107-fluent-init-from-protocol-refused.sx" "'Boxed' cannot form an initializer for 'Round': a handle names its conformer, not the conformer"
+check_reject "init_target_binder_unpinnable" "examples/fluent/init-target-binder-is-the-callees-own.sx" "cannot infer generic type parameter 'U' for 'store' from this call's arguments"
+check_reject "init_formation_mismatch" "$NEG/init_formation_mismatch.sx" "'Plain' cannot form an initializer for 'Box': no conversion applies"
+check_reject "init_formation_nested_anon_mismatch" "$NEG/init_formation_nested_anon_mismatch.sx" "type mismatch: expected 'i64', got 'string'"
+check_reject "pack_elem_field_read" "$NEG/pack_elem_field_read.sx" "'v' is not part of 'Show' — a pack element exposes only the methods of that constraint or interface"
+check_reject "pack_capture_field_read" "$NEG/pack_capture_field_read.sx" "'v' is not part of 'Show' — a pack element exposes only the methods of that constraint or interface"
+check_reject "pack_elem_field_assign" "$NEG/pack_elem_field_assign.sx" "pack 'xs' has no runtime value — a pack is comptime-only and can't be used as a value here"
+check_reject "defer_reassigned_proof" "$NEG/defer_reassigned_proof.sx" "type mismatch: expected 'string', got '?string'"
+check_reject "nested_opt_variant_brace" "$NEG/nested_opt_variant_brace.sx" "this expression does not take a block"
 
 root_cwd_rel="$(printf '%s' "$NEG/root_cwd_err.sx" | sed 's://*:/:g; s:^/::'):3:12:"
 set +e
@@ -846,6 +938,23 @@ main :: () -> i32 {
 }
 EOF
 
+cat > "$EXTRA_DIR/xx_targets.sx" << 'EOF'
+@import "modules/std.sx";
+main :: () -> i32 {
+    a : u8 = 255;
+    neg : i8 = -1;
+    lo : i8 = -2;
+    f : f64 = 1.9;
+    g : f64 = 2.9;
+    p : u8 = 200;
+    q : u8 = 100;
+    big : i64 = 300;
+    print("{} {} {}\n", neg == xx a, xx a == neg, lo < neg == xx a);
+    print("{} {} {} {}\n", (xx f + xx g) as i32, (xx p + xx q) as i64, (-(xx p)) as i32, (xx big + 10) as u8);
+    0
+}
+EOF
+
 cat > "$EXTRA_DIR/onbuild_inline_if/main.sx" << 'EOF'
 @import "modules/std.sx";
 @import "modules/build.sx";
@@ -959,6 +1068,119 @@ if [ "$remap_types_out" != "fn=(i64) -> (i64, !MyErr) clos=Closure(i64) -> i64" 
     exit 1
 fi
 
+cat > "$REMAP_DIR/anon_agg.sx" << 'EOF'
+@import "modules/std.sx";
+@import "modules/build.sx";
+
+Box :: struct ($T: Type) {
+    v: T;
+    pickU :: (self: *Box(T)) -> Type {
+        u := union { a: T; b: f64; };
+        return u;
+    }
+    pickE :: (self: *Box(T)) -> Type {
+        e := enum { a: T; b; };
+        return e;
+    }
+}
+
+postLink :: (opts: *@BuildOptions) -> bool {
+    u1 := union { a: i64; b: f64; };
+    u2 := union { a: u8; b: f64; };
+    e2 := enum { a: u8; b; };
+    print("u1={} eq1={} u2={} eq2={} s2={} e2={} eq3={} s3={}\n",
+        @typeName(opts.fnTy), opts.fnTy == u1,
+        @typeName(opts.closTy), opts.closTy == u2, @sizeOf(opts.closTy),
+        @typeName(opts.badTy), opts.badTy == e2, @sizeOf(opts.badTy));
+    true
+}
+
+step1 :: () -> bool {
+    u := union { a: i64; b: f64; };
+    b := Box(u8){ v = 1 };
+    @buildOptions().fnTy = u;
+    @buildOptions().closTy = b.pickU();
+    @buildOptions().badTy = b.pickE();
+    @onBuild(postLink);
+    true
+}
+
+step2 :: () -> bool {
+    LATER == 1
+}
+
+inline if @run step2() {
+    OK :: 1;
+}
+
+inline if @run step1() {
+    LATER :: 1;
+}
+
+main :: () -> i32 {
+    print("{}\n", OK);
+    0
+}
+EOF
+remap_anon_out="$(SX_STDLIB_PATH="$REMAP_DIR/std" "$WORK/sx-boot" build "$REMAP_DIR/anon_agg.sx" -o "$REMAP_DIR/anon_agg_out" 2>/dev/null)"
+if [ "$remap_anon_out" != "u1=__anon eq1=true u2=__anon eq2=true s2=8 e2=__anon eq3=true s3=16" ]; then
+    echo "FAIL [build_opt_remap_anon_agg]: got '$remap_anon_out'" >&2
+    exit 1
+fi
+
+cat > "$REMAP_DIR/param_iface.sx" << 'EOF'
+@import "modules/std.sx";
+@import "modules/build.sx";
+
+VL :: interface(T: Type) {
+    get :: (self: *Self) -> T;
+}
+
+Buf :: interface(N: i64) {
+    data :: (self: *Self) -> [N]u8;
+}
+
+postLink :: (opts: *@BuildOptions) -> bool {
+    s1 := struct { f: VL(i64); };
+    s2 := struct { b: Buf(4); };
+    print("vl={} sz1={} eq1={} buf={} sz2={} eq2={}\n",
+        @typeName(opts.fnTy), @sizeOf(opts.fnTy), opts.fnTy == s1,
+        @typeName(opts.closTy), @sizeOf(opts.closTy), opts.closTy == s2);
+    true
+}
+
+step1 :: () -> bool {
+    s1 := struct { f: VL(i64); };
+    s2 := struct { b: Buf(4); };
+    @buildOptions().fnTy = s1;
+    @buildOptions().closTy = s2;
+    @onBuild(postLink);
+    true
+}
+
+step2 :: () -> bool {
+    LATER == 1
+}
+
+inline if @run step2() {
+    OK :: 1;
+}
+
+inline if @run step1() {
+    LATER :: 1;
+}
+
+main :: () -> i32 {
+    print("{}\n", OK);
+    0
+}
+EOF
+remap_param_iface_out="$(SX_STDLIB_PATH="$REMAP_DIR/std" "$WORK/sx-boot" build "$REMAP_DIR/param_iface.sx" -o "$REMAP_DIR/param_iface_out" 2>/dev/null)"
+if [ "$remap_param_iface_out" != "vl=struct sz1=24 eq1=true buf=struct sz2=24 eq2=true" ]; then
+    echo "FAIL [build_opt_remap_param_iface]: got '$remap_param_iface_out'" >&2
+    exit 1
+fi
+
 cat > "$REMAP_DIR/empty_err_union.sx" << 'EOF'
 @import "modules/std.sx";
 @import "modules/build.sx";
@@ -1016,8 +1238,7 @@ postLink :: (opts: *@BuildOptions) -> bool {
 }
 
 step1 :: () -> bool {
-    u := union { a: i64; b: f64; };
-    @buildOptions().badTy = u;
+    @buildOptions().badTy = []@VaList;
     @onBuild(postLink);
     true
 }
@@ -1043,6 +1264,8 @@ fi
 cat > "$REMAP_DIR/fixture.sx" << 'EOF'
 ErrA :: error { Alpha; Beta: i64; }
 ErrB :: error { Gamma; }
+VL :: interface(T: Type) { get :: (self: *Self) -> T; }
+Buf :: interface(N: i64) { data :: (self: *Self) -> [N]u8; }
 id :: ($T: Type, x: T) -> T { x }
 main :: () -> i32 { 0 }
 EOF
@@ -1144,6 +1367,63 @@ main :: () -> i32 {
     dstMerged := sema_lower.remapTypeId(*src, *dst, srcMerged) ?? { check(false, "remap merged err"); return 1; };
     check(dst.irMod.types.kindOf(dstMerged) == .error_ty and dst.irMod.types.meta.items[dstMerged as i64].errorTags.len == 2, "merged err tags");
 
+    srcUnionFields : [2]sir.FieldRec = .[
+        sir.FieldRec{ name = src.irMod.types.internString("a"), ty = srcFail, offset = 0 },
+        sir.FieldRec{ name = src.irMod.types.internString("b"), ty = ir_types.TYPE_F64, offset = 0 },
+    ];
+    srcAnonUnion := sema_types.internAnonUnion(*src, 0, rootScope, 0, "__anon", srcUnionFields[0..2]);
+    dstAnonUnion := sema_lower.remapTypeId(*src, *dst, srcAnonUnion) ?? { check(false, "remap anon union"); return 1; };
+    dstAnonUnion2 := sema_lower.remapTypeId(*src, *dst, srcAnonUnion) ?? { check(false, "remap anon union repeat"); return 1; };
+    check(dstAnonUnion == dstAnonUnion2, "anon union deduplicates in dst");
+    dstUnionRec := dst.irMod.types.types.items[dstAnonUnion as i64];
+    check(dstUnionRec.kind == .union_ty and dstUnionRec.fields.len == 2 and dstUnionRec.fields.items[0].ty == dstFail, "anon union fields");
+    dstUnionInfo := dst.unionInfoFor(dstAnonUnion) ?? { check(false, "dst anon union info"); return 1; };
+    check(dstUnionInfo.isAnon, "dst anon union isAnon");
+
+    srcEnumLayoutFields : [1]sir.FieldRec = .[
+        sir.FieldRec{ name = src.irMod.types.internString("tag"), ty = ir_types.TYPE_U8, offset = 0 },
+    ];
+    srcEnumLayout := src.irMod.types.internAnonStruct(srcEnumLayoutFields[0..1]);
+    srcEnumVars : [2]sir.VariantRec = .[
+        sir.VariantRec{ name = src.irMod.types.internString("x"), payload = srcFail, tagValue = 1 },
+        sir.VariantRec{ name = src.irMod.types.internString("y"), payload = ir_types.TYPE_VOID, tagValue = 2 },
+    ];
+    srcAnonEnum := sema_types.internAnonEnum(*src, 0, rootScope, 0, "__anon", ir_types.TYPE_U8, true, srcEnumLayout, "other", srcEnumVars[0..2]);
+    dstAnonEnum := sema_lower.remapTypeId(*src, *dst, srcAnonEnum) ?? { check(false, "remap anon enum"); return 1; };
+    dstAnonEnum2 := sema_lower.remapTypeId(*src, *dst, srcAnonEnum) ?? { check(false, "remap anon enum repeat"); return 1; };
+    check(dstAnonEnum == dstAnonEnum2, "anon enum deduplicates in dst");
+    dstEnumRec := dst.irMod.types.types.items[dstAnonEnum as i64];
+    check(dstEnumRec.kind == .enum_ty and dstEnumRec.isFlags and dstEnumRec.elemTy == ir_types.TYPE_U8, "anon enum header");
+    check(dstEnumRec.variants.len == 2 and dstEnumRec.variants.items[0].payload == dstFail and dstEnumRec.variants.items[1].tagValue == 2, "anon enum variants");
+    check(dst.irMod.types.meta.items[dstAnonEnum as i64].layoutTy != null, "anon enum layoutTy");
+    dstEnumInfo := dst.enumInfoFor(dstAnonEnum) ?? { check(false, "dst anon enum info"); return 1; };
+    check(dstEnumInfo.isAnon and dstEnumInfo.elseName != null, "dst anon enum metadata");
+
+    vlDecl := syms.lookup(rootScope, "VL")?!;
+    vlSrcArgs : [1]sema_ctx.GenericArg = .[ .ty(srcFail) ];
+    srcVL := sema_types.ensureInterfaceTypeGeneric(*src, vlDecl.modId, vlDecl.scopeId, vlDecl.nodeId, vlSrcArgs[0..1])?!;
+    dstVL := sema_lower.remapTypeId(*src, *dst, srcVL) ?? { check(false, "remap param interface ty"); return 1; };
+    dstVLInfo := dst.interfaceInfoFor(dstVL) ?? { check(false, "dst param interface ty info"); return 1; };
+    check(dstVLInfo.genericArgs.len == 1, "dst param interface ty arg count");
+    match dstVLInfo.genericArgs.items[0] {
+        case .ty: |t| { check(t == dstFail, "dst param interface ty arg remapped"); }
+        else: { check(false, "dst param interface ty arg variant"); }
+    }
+    vlBadArgs : [1]sema_ctx.GenericArg = .[ .ty(orphanStruct) ];
+    srcBadVL := sema_types.ensureInterfaceTypeGeneric(*src, vlDecl.modId, vlDecl.scopeId, vlDecl.nodeId, vlBadArgs[0..1])?!;
+    check(sema_lower.remapTypeId(*src, *dst, srcBadVL) == null, "unremappable param interface arg returns null");
+
+    bufDecl := syms.lookup(rootScope, "Buf")?!;
+    bufSrcArgs : [1]sema_ctx.GenericArg = .[ .int_v(4) ];
+    srcBuf := sema_types.ensureInterfaceTypeGeneric(*src, bufDecl.modId, bufDecl.scopeId, bufDecl.nodeId, bufSrcArgs[0..1])?!;
+    dstBuf := sema_lower.remapTypeId(*src, *dst, srcBuf) ?? { check(false, "remap param interface int"); return 1; };
+    dstBufInfo := dst.interfaceInfoFor(dstBuf) ?? { check(false, "dst param interface int info"); return 1; };
+    check(dstBufInfo.genericArgs.len == 1, "dst param interface int arg count");
+    match dstBufInfo.genericArgs.items[0] {
+        case .int_v: |v| { check(v == 4, "dst param interface int arg value"); }
+        else: { check(false, "dst param interface int arg variant"); }
+    }
+
     idDecl := syms.lookup(rootScope, "id")?!;
     emptySub := sema_ctx.TypeSubst{};
     srcFnValTid := sema_decl.ensureGenericFnValType(*src, idDecl.modId, idDecl.scopeId, idDecl.nodeId, *emptySub);
@@ -1196,7 +1476,8 @@ python3 - "$SX_BIN" "$WORK/sx-boot" "$ARCH" "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle"
     "$EXTRA_DIR/alias_target_dedup.sx" "$EXTRA_DIR/error_payload_view.sx" "$EXTRA_DIR/lambda_caller_site.sx" \
     "$EXTRA_DIR/private_bare_spread.sx" "$EXTRA_DIR/spread_cycle_and_pinning.sx" "$EXTRA_DIR/at_comptime_fs_open.sx" \
     "$EXTRA_DIR/deferred_inline_match/deferred_inline_match.sx" \
-    "$EXTRA_DIR/iface_fn_call/iface_fn_call_domain.sx" "$EXTRA_DIR/ptr_alias/ptr_alias_dedup.sx" <<'PY'
+    "$EXTRA_DIR/iface_fn_call/iface_fn_call_domain.sx" "$EXTRA_DIR/ptr_alias/ptr_alias_dedup.sx" \
+    "$EXTRA_DIR/xx_targets.sx" <<'PY'
 import base64, io, json, os, platform, subprocess, sys, tarfile
 
 sx_bin, sx_boot, arch, elf_dir, oracle_dir, vm, reject_count = sys.argv[1:8]
@@ -1230,11 +1511,13 @@ cases = extra_cases + [
     "examples/types/0207-types-named-return-defaults.sx",
     "examples/types/0210-types-multi-return-name-order.sx",
     "examples/types/0218-types-multi-return-generic-named.sx",
+    "examples/types/0225-types-payload-enum-explicit-tag-payload-construct.sx",
     "examples/types/0860-types-any-field-view-aliasing.sx",
     "examples/types/0861-types-any-receiver-field-views.sx",
     "examples/types/0862-types-any-element-stride-views.sx",
     "examples/types/0863-types-any-raw-store-roundtrip.sx",
     "examples/types/0864-types-any-print-walker.sx",
+    "examples/types/0866-types-inline-anon-annotations-shape-keyed.sx",
     "examples/types/0870-types-len-of-a-type.sx",
     "examples/types/0871-types-runtime-variant-reflection.sx",
     "examples/types/2242-types-boxed-value-views.sx",
@@ -1242,9 +1525,11 @@ cases = extra_cases + [
     "examples/types/2301-types-enum-tag.sx",
     "examples/types/2392-types-any-semantic-integer-read.sx",
     "examples/types/2393-types-any-typed-storage.sx",
+    "examples/types/2751-types-anonymous-annotation-defaults.sx",
     "examples/types/2864-types-untyped-shift-takes-context-type.sx",
     "examples/types/a-field-the-literal-supplies-needs-no-default.sx",
     "examples/types/a-part-index-of-a-narrower-integer-type-selects-that-part.sx",
+    "examples/types/an-enum-variant-struct-payload-takes-its-field-defaults.sx",
     "examples/types/any-element-boxes-a-concrete-receiver.sx",
     "examples/types/named-return-slots-synthesize-after-control-tail.sx",
     "examples/types/negated-zero-float-keeps-its-sign-bit.sx",
@@ -1266,27 +1551,47 @@ cases = extra_cases + [
     "examples/comptime/2080-comptime-inline-body-exit-shapes.sx",
     "examples/comptime/2260-comptime-host-value-read.sx",
     "examples/comptime/inline-for-over-types-declares-a-body-local-function-for-each-type.sx",
+    "examples/comptime/run-instantiates-parameterized-interface-as-type-value.sx",
     "examples/comptime/run-returns-vector-with-its-lanes.sx",
+    "examples/comptime/run-waits-for-a-later-group-to-declare-a-name-a-lambda-with-an-env-or-a-formation-parameter-reads.sx",
     "examples/comptime/variant-builds-the-enum-value-a-reflected-index-names.sx",
     "examples/closures/0302-closures-closures.sx",
     "examples/closures/0306-closures-closure-env-routes-through-context-allocator.sx",
     "examples/closures/0309-closures-literal-as-bare-fn-param.sx",
     "examples/closures/0314-closures-capture-failable-call.sx",
     "examples/closures/0325-closures-pipe-literal.sx",
+    "examples/closures/2371-closures-lambda-signature-binds-an-enclosing-binder.sx",
     "examples/closures/callable-bound-lambda-hands-back-its-tail.sx",
     "examples/closures/a-pure-failable-lambda-returns-its-match-tail-error.sx",
+    "examples/closures/formation-lambda-provenance.sx",
+    "examples/closures/initializer-lambda-identity.sx",
+    "examples/fluent/2020-fluent-init-store-into-slot.sx",
+    "examples/fluent/2021-fluent-init-lvalue-snapshot.sx",
+    "examples/fluent/2022-fluent-init-side-effect-order.sx",
+    "examples/fluent/2034-fluent-init-multi-write.sx",
+    "examples/fluent/2040-fluent-init-form-or-conform.sx",
+    "examples/fluent/2041-fluent-init-site.sx",
+    "examples/fluent/2105-fluent-init-ufcs-arity.sx",
+    "examples/fluent/init-argument-instantiating-a-generic-binds-an-instance-method.sx",
+    "examples/fluent/init-before-a-comptime-pack-forms-its-argument.sx",
+    "examples/fluent/init-site-in-an-unannotated-function.sx",
+    "examples/fluent/init-target-reads-call-and-instance-binders.sx",
     "examples/optionals/2259-optionals-terminated-slice-field-layout.sx",
     "examples/optionals/2697-optionals-an-optional-slice-is-the-size-of-the-slice.sx",
     "examples/optionals/optional-to-optional-conversion-copies-payload.sx",
     "examples/optionals/an-optional-destination-types-the-operands-of-an-operator-as-its-payload.sx",
     "examples/packs/0528-packs-protocol-pack-methods.sx",
+    "examples/packs/0529-packs-protocol-pack-parameterized.sx",
     "examples/packs/a-slice-variadic-converts-each-argument-to-its-element.sx",
     "examples/errors/1029-errors-failable-default-chain-propagate.sx",
     "examples/errors/1026-errors-failable-main.sx",
     "examples/errors/1033-errors-caller-site.sx",
     "examples/errors/1036-errors-failable-smoke.sx",
     "examples/errors/1040-errors-failable-closure-composition.sx",
+    "examples/errors/1114-errors-payload-equality.sx",
+    "examples/errors/1117-errors-named-payload-type.sx",
     "examples/errors/an-error-set-with-no-members-is-the-empty-set.sx",
+    "examples/errors/error-integer-discriminant.sx",
     "examples/modules/2088-modules-namespaced-site-names-its-module.sx",
     "examples/modules/2797-modules-spread-surfaces.sx",
     "examples/modules/2798-modules-spread-parent-identity.sx",
