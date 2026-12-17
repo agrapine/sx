@@ -19,6 +19,7 @@
 @import "compiler/sema/open_set.sx";
 @import "compiler/sema/cpu.sx";
 @import "compiler/sema/init_plan.sx";
+@import "compiler/sema/ffi.sx";
 
 sema_stmt :: scope {
     PlaceKind :: enum u8 {
@@ -28,6 +29,7 @@ sema_stmt :: scope {
         vec_lane = 3;
         swizzle = 4;
         pack_val = 5;
+        objc_property = 6;
     }
 
     WriteForm :: enum u8 {
@@ -493,6 +495,18 @@ sema_stmt :: scope {
                 }
                 ok := ctx.irMod.types.kindOf(objTy);
                 if ok == .struct_ty {
+                    if prop := sema_ffi.findRuntimePropertyOnPointer(ctx, ctx.irMod.types.pointerTo(objTy), fa.field) {
+                        propTy := sema_ffi.resolveRuntimeClassMemberType(ctx, prop.ownerClsIdx, prop.entry.modId, prop.entry.scopeId, prop.field.field_type) ?? {
+                            if !ctx.hasErr() { ctx.setErrAt(modId, nid, concat("unresolved @ObjcProperty type for '", concat(prop.field.name, "'"))); }
+                            return null;
+                        };
+                        return Place{
+                            kind = .objc_property,
+                            addrRef = objPtr,
+                            pointeeTy = propTy,
+                            propName = prop.field.name,
+                        };
+                    }
                     if fIdx := sema_types.findStructField(*ctx.irMod.types, objTy, fa.field) {
                         if sema_types.isStructFieldPrivate(ctx, objTy, fIdx, modId) {
                             ctx.setErrAt(modId, nid, concat("field '", concat(fa.field, "' is private to its declaring file")));
@@ -969,6 +983,9 @@ sema_stmt :: scope {
                 ctx.clearAddrTakenProofs();
                 return sema_ctx.ExprVal{ ref = r, ty = fi.retTy };
             }
+            case .objc_property: {
+                return sema_ffi.emitObjcPropertyReadByName(ctx, pl.addrRef, pl.propName, pl.pointeeTy);
+            }
             else: {
                 ctx.setErr("cannot read place");
                 return null;
@@ -1053,6 +1070,9 @@ sema_stmt :: scope {
                 _ = ctx.builder.call(fi.retTy, fid, args.items);
                 args.deinit();
                 ctx.clearAddrTakenProofs();
+            }
+            case .objc_property: {
+                sema_ffi.emitObjcPropertyWriteByName(ctx, pl.addrRef, pl.propName, pl.pointeeTy, val, modId, nid);
             }
             else: {
                 ctx.setErrAt(modId, nid, "cannot assign to non-assignable expression");
@@ -1337,6 +1357,13 @@ sema_stmt :: scope {
                 de := symbols.DeclEntry{ kind = .error_set_d, name = es.name, modId = modId, scopeId = scopeId, nodeId = nid };
                 ctx.addLocal(sema_ctx.LocalVar{ name = es.name, isConst = true, localDecl = de, localSubst = ctx.fnState.subst.clone() });
             }
+            case .runtime_class_decl: |idx| {
+                rcd := tree.runtimeDecls.items[idx];
+                _ = sema_ffi.registerRuntimeClassDecl(ctx, modId, scopeId, nid);
+                if ctx.hasErr() { return; }
+                de := symbols.DeclEntry{ kind = .runtime_class_d, name = rcd.name, modId = modId, scopeId = scopeId, nodeId = nid };
+                ctx.addLocal(sema_ctx.LocalVar{ name = rcd.name, isConst = true, localDecl = de, localSubst = ctx.fnState.subst.clone() });
+            }
             case .ufcs_alias: |idx| {
                 ua := tree.ufcsAliases.items[idx as i64];
                 de := symbols.DeclEntry{ kind = .ufcs_alias_d, name = ua.name, modId = modId, scopeId = scopeId, nodeId = nid, isUfcs = true };
@@ -1608,6 +1635,7 @@ sema_stmt :: scope {
                     }
                     else: {}
                 }
+                pushedJni := false;
                 if isPatch {
                     if oldPtr := ctx.fnState.ctxPtrRef {
                         oldVal := ctx.builder.load(ctxTy, oldPtr);
@@ -1629,6 +1657,10 @@ sema_stmt :: scope {
                                 pF := ctx.irMod.types.pointerTo(fty);
                                 gep := ctx.builder.structGep(pF, newCtxSlot, fIdx, ctxTy);
                                 ctx.builder.store(gep, fc.ref, fty);
+                                if slice.equal(fnm, "jni") {
+                                    ctx.fnState.jniEnvStack.append(fc.ref);
+                                    pushedJni = true;
+                                }
                             }
                         }
                         fi += 1;
@@ -1663,6 +1695,10 @@ sema_stmt :: scope {
                                                         pF := ctx.irMod.types.pointerTo(fty);
                                                         gep := ctx.builder.structGep(pF, newCtxSlot, fIdx, ctxTy);
                                                         ctx.builder.store(gep, fc.ref, fty);
+                                                        if slice.equal(fnm, "jni") {
+                                                            ctx.fnState.jniEnvStack.append(fc.ref);
+                                                            pushedJni = true;
+                                                        }
                                                     }
                                                 }
                                                 else: {}
@@ -1686,6 +1722,9 @@ sema_stmt :: scope {
                 ctx.fnState.ctxPtrRef = newCtxSlot;
                 lowerStmt(ctx, ps.body);
                 ctx.fnState.ctxPtrRef = savedCtx;
+                if pushedJni {
+                    _ = ctx.fnState.jniEnvStack.pop();
+                }
             }
             case .insert_expr: |inner| {
                 cv := sema_ct.evalRunExpr(ctx, modId, scopeId, inner);
