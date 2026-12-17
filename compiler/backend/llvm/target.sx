@@ -35,6 +35,8 @@ llvm_target :: scope {
         isSimulator: bool;
         isEmscripten: bool;
         noBuiltins: bool = false;
+        targetCpu: ?string = null;
+        targetFeatures: ?string = null;
     }
 
     osName :: (os: Os) -> string {
@@ -426,6 +428,40 @@ llvm_target :: scope {
         return 1;
     }
 
+    getCpu :: (t: *TargetInfo) -> string {
+        if cpu := t.targetCpu {
+            if cpu.len > 0 { return cpu; }
+        }
+        if t.os == .macos and t.arch == .aarch64 { return "apple-m1"; }
+        return "generic";
+    }
+
+    validateFeaturesList :: (raw: string) -> ?string {
+        i : i64 = 0;
+        start : i64 = 0;
+        while i <= raw.len {
+            if i == raw.len or raw[i] == ',' {
+                if i > start {
+                    tok := raw[start..i];
+                    if tok.len < 2 or (tok[0] != '+' and tok[0] != '-') {
+                        return "invalid feature entry in --features (expected +name or -name)";
+                    }
+                    ti : i64 = 1;
+                    while ti < tok.len {
+                        c := tok[ti];
+                        if c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == '"' {
+                            return "invalid character in --features entry";
+                        }
+                        ti += 1;
+                    }
+                }
+                start = i + 1;
+            }
+            i += 1;
+        }
+        return null;
+    }
+
     cpuArch :: (t: *TargetInfo) -> ?cpu_features.Arch {
         match t.arch {
             case .x86_64: return .x86;
@@ -439,6 +475,10 @@ llvm_target :: scope {
         match t.arch {
             case .x86_64: return .x86_64;
             case .aarch64: {
+                if cpu := t.targetCpu {
+                    if slice.equal(cpu, "generic") { return .aarch64; }
+                    if slice.startsWith(cpu, "apple-m") { return .aarch64_macos; }
+                }
                 if t.os == .macos { return .aarch64_macos; }
                 return .aarch64;
             }
@@ -447,15 +487,133 @@ llvm_target :: scope {
         }
     }
 
+    private enableWithImplications :: (enabled: *List(bool), idx: u32) {
+        if (idx as i64) >= enabled.len { return; }
+        work : List(u16) = .{};
+        defer work.deinit();
+        enabled.items[idx] = true;
+        work.append(idx as u16);
+        wi : i64 = 0;
+        while wi < work.len {
+            cur := work.items[wi];
+            wi += 1;
+            ei : i64 = 0;
+            while ei < cpu_features.IMPLICATIONS.len {
+                imp := cpu_features.IMPLICATIONS[ei];
+                if imp.feature == cur and !enabled.items[imp.implied] {
+                    enabled.items[imp.implied] = true;
+                    work.append(imp.implied);
+                }
+                ei += 1;
+            }
+        }
+    }
+
+    private disableWithImplications :: (enabled: *List(bool), idx: u32) {
+        if (idx as i64) >= enabled.len { return; }
+        work : List(u16) = .{};
+        defer work.deinit();
+        enabled.items[idx] = false;
+        work.append(idx as u16);
+        wi : i64 = 0;
+        while wi < work.len {
+            cur := work.items[wi];
+            wi += 1;
+            ei : i64 = 0;
+            while ei < cpu_features.IMPLICATIONS.len {
+                imp := cpu_features.IMPLICATIONS[ei];
+                if imp.implied == cur and enabled.items[imp.feature] {
+                    enabled.items[imp.feature] = false;
+                    work.append(imp.feature);
+                }
+                ei += 1;
+            }
+        }
+    }
+
+    private enableByName :: (enabled: *List(bool), arch: cpu_features.Arch, llvmName: string) {
+        if fi := cpu_features.lookupLlvmIndex(arch, llvmName) {
+            enableWithImplications(enabled, fi);
+        }
+    }
+
+    private applyCpuPreset :: (enabled: *List(bool), t: *TargetInfo) {
+        if t.arch != .x86_64 { return; }
+        cpu := t.targetCpu ?? return;
+        level : i64 = 0;
+        if slice.equal(cpu, "x86-64-v2") { level = 2; }
+        else if slice.equal(cpu, "x86-64-v3") { level = 3; }
+        else if slice.equal(cpu, "x86-64-v4") { level = 4; }
+        if level >= 2 {
+            enableByName(enabled, .x86, "cx16");
+            enableByName(enabled, .x86, "popcnt");
+            enableByName(enabled, .x86, "sahf");
+            enableByName(enabled, .x86, "sse4.2");
+            enableByName(enabled, .x86, "crc32");
+        }
+        if level >= 3 {
+            enableByName(enabled, .x86, "avx2");
+            enableByName(enabled, .x86, "bmi");
+            enableByName(enabled, .x86, "bmi2");
+            enableByName(enabled, .x86, "f16c");
+            enableByName(enabled, .x86, "fma");
+            enableByName(enabled, .x86, "lzcnt");
+            enableByName(enabled, .x86, "movbe");
+            enableByName(enabled, .x86, "xsave");
+        }
+        if level >= 4 {
+            enableByName(enabled, .x86, "avx512f");
+            enableByName(enabled, .x86, "avx512bw");
+            enableByName(enabled, .x86, "avx512cd");
+            enableByName(enabled, .x86, "avx512dq");
+            enableByName(enabled, .x86, "avx512vl");
+        }
+    }
+
+    private applyTargetFeatures :: (enabled: *List(bool), arch: cpu_features.Arch, raw: string) {
+        i : i64 = 0;
+        start : i64 = 0;
+        while i <= raw.len {
+            if i == raw.len or raw[i] == ',' {
+                if i > start {
+                    tok := raw[start..i];
+                    if tok.len >= 2 and (tok[0] == '+' or tok[0] == '-') {
+                        if fi := cpu_features.lookupLlvmIndex(arch, tok[1..tok.len]) {
+                            if tok[0] == '+' {
+                                enableWithImplications(enabled, fi);
+                            } else {
+                                disableWithImplications(enabled, fi);
+                            }
+                        }
+                    }
+                }
+                start = i + 1;
+            }
+            i += 1;
+        }
+    }
+
     baselineHasFeatureIndex :: (t: *TargetInfo, idx: u16) -> bool {
         if (idx as i64) >= cpu_features.FEATURES.len { return false; }
-        f := cpu_features.FEATURES[idx as i64];
-        if arch := cpuArch(t) {
-            if arch != f.arch { return false; }
-        } else {
-            return false;
+        f := cpu_features.FEATURES[idx];
+        arch := cpuArch(t) ?? return false;
+        if arch != f.arch { return false; }
+        prof := baselineProfile(t);
+        if t.targetCpu == null and t.targetFeatures == null {
+            return cpu_features.baselineHasIndex(prof, idx as u32);
         }
-        return cpu_features.baselineHasIndex(baselineProfile(t), idx as u32);
+        enabled := List(bool).withCapacity(cpu_features.FEATURES.len);
+        defer enabled.deinit();
+        fi : i64 = 0;
+        while fi < cpu_features.FEATURES.len {
+            enabled.append(cpu_features.baselineHasIndex(prof, fi as u32));
+            fi += 1;
+        }
+        applyCpuPreset(*enabled, t);
+        if raw := t.targetFeatures {
+            applyTargetFeatures(*enabled, arch, raw);
+        }
+        return enabled.items[idx];
     }
 
     baselineHasLlvmName :: (t: *TargetInfo, arch: cpu_features.Arch, llvmName: string) -> bool {
