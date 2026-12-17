@@ -22,6 +22,7 @@
 @import "compiler/sema/call.sx";
 @import "compiler/sema/open_set.sx";
 @import "compiler/sema/cpu.sx";
+@import "compiler/sema/build_block.sx";
 @import "compiler/sema/ffi.sx";
 
 sema_expr :: scope {
@@ -4105,7 +4106,7 @@ sema_expr :: scope {
         return k == .struct_d or k == .enum_d or k == .union_d or k == .error_set_d or k == .interface_d or k == .open_set_d or k == .runtime_class_d;
     }
 
-    private isTypeConstructorCall :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, cIdx: u32) -> bool {
+    isTypeConstructorCall :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, cIdx: u32) -> bool {
         tree := ctx.treeOf(modId);
         ca := tree.calls.items[cIdx as i64];
         match tree.nodes.items[ca.callee as i64].data {
@@ -4345,8 +4346,8 @@ sema_expr :: scope {
                                 baseSubst = si.subst.clone(),
                             };
                         }
-                        if hit := sema_iface.findImplMethodForType(ctx, baseTy, fa.field) {
-                            impSub := sema_ctx.TypeSubst{ selfType = baseTy };
+                        impSub := sema_ctx.TypeSubst{};
+                        if hit := sema_iface.findImplMethodForTypeWithSubst(ctx, baseTy, fa.field, *impSub) {
                             return TrailingCallee{
                                 fnModId = hit.modId,
                                 fnScopeId = hit.scopeId,
@@ -4356,6 +4357,7 @@ sema_expr :: scope {
                                 baseSubst = impSub,
                             };
                         }
+                        impSub.items.deinit();
                     }
                 }
                 if lv := ctx.lookupLocal(fa.field) {
@@ -4404,45 +4406,102 @@ sema_expr :: scope {
         fd := fnTree.fnDecls.items[fdIdx as i64];
         minParams : u32 = if tc.hasRecv then 1 else 0;
         if fd.params.len <= minParams {
-            ctx.setErrAt(modId, nid, concat("'", concat(fd.name, "' cannot take a trailing block: it has no parameters")));
+            ctx.setErrAt(modId, jux.block, concat("'", concat(fd.name, "' cannot take a trailing block — it has no parameters")));
             return null;
         }
         lastParam := fnTree.params.items[(fd.params.start + fd.params.len - 1) as i64];
         if lastParam.is_variadic or lastParam.is_pack {
-            ctx.setErrAt(modId, nid, concat("'", concat(fd.name, concat("' cannot take a trailing block: its last parameter '", concat(lastParam.name, "' is variadic")))));
+            ctx.setErrAt(modId, jux.block, concat("'", concat(fd.name, concat("' cannot take a trailing block — its last parameter '..", concat(lastParam.name, "' is variadic; a variadic tail binds positionally")))));
             return null;
         }
 
         boundFtIdx : ?u32 = null;
-        isBuildBlock := false;
-        match fnTree.nodes.items[lastParam.type_expr as i64].data {
-            case .type_expr: |teIdx| {
-                te := fnTree.typeExprs.items[teIdx as i64];
-                if te.is_generic {
-                    bi : u32 = 0;
-                    while bi < te.type_bounds.len {
-                        bNode := fnTree.nodeIds.items[(te.type_bounds.start + bi) as i64];
-                        match fnTree.nodes.items[bNode as i64].data {
-                            case .function_type_expr: |ftIdx| { boundFtIdx = ftIdx; }
-                            case .parameterized_type_expr: |ptIdx| {
-                                if slice.equal(fnTree.paramTypeExprs.items[ptIdx as i64].name, "@BuildBlock") {
-                                    isBuildBlock = true;
-                                }
+        isBuildBlock := sema_build_block.boundIfaceNode(fnTree, lastParam.type_expr) != null;
+        if !isBuildBlock {
+            match fnTree.nodes.items[lastParam.type_expr].data {
+                case .type_expr: |teIdx| {
+                    te := fnTree.typeExprs.items[teIdx];
+                    if te.is_generic {
+                        bi : u32 = 0;
+                        while bi < te.type_bounds.len {
+                            bNode := fnTree.nodeIds.items[te.type_bounds.start + bi];
+                            match fnTree.nodes.items[bNode].data {
+                                case .function_type_expr: |ftIdx| { boundFtIdx = ftIdx; }
+                                else: {}
                             }
-                            else: {}
+                            bi += 1;
                         }
-                        bi += 1;
                     }
                 }
+                else: {}
             }
-            else: {}
+            if boundFtIdx == null {
+                if pty := sema_types.resolveConcreteType(ctx, tc.fnModId, tc.fnScopeId, lastParam.type_expr, *tc.baseSubst) {
+                    if sema_build_block.blockIfaceOf(ctx, pty) != null {
+                        isBuildBlock = true;
+                    }
+                }
+                if ctx.hasErr() { return null; }
+            }
         }
         if isBuildBlock {
-            ctx.setErrAt(modId, nid, "@BuildBlock trailing blocks are not supported");
-            return null;
+            if jux.has_header {
+                ctx.setErrAt(modId, jux.block, concat("'", concat(fd.name, concat("' takes a build block for '", concat(lastParam.name, "' — a build block has no parameter header")))));
+                return null;
+            }
+            existingArgs := List(ast.NodeId).withCapacity((ca.args.len as i64) + 1);
+            defer existingArgs.deinit();
+            posCnt : u32 = if tc.hasRecv then 1 else 0;
+            ai : u32 = 0;
+            while ai < ca.args.len {
+                aN := tree.nodeIds.items[ca.args.start + ai];
+                existingArgs.append(aN);
+                match tree.nodes.items[aN].data {
+                    case .named_arg: |naIdx| {
+                        if slice.equal(tree.namedArgs.items[naIdx].name, lastParam.name) {
+                            ctx.setErrAt(modId, jux.block, concat("parameter '", concat(lastParam.name, "' is bound both by a named argument and by the trailing block")));
+                            return null;
+                        }
+                    }
+                    else: { posCnt += 1; }
+                }
+                ai += 1;
+            }
+            if posCnt >= fd.params.len {
+                ctx.setErrAt(modId, jux.block, concat("parameter '", concat(lastParam.name, "' is bound both by a positional argument and by the trailing block")));
+                return null;
+            }
+            lamIdx := tree.lambdas.len as u32;
+            tree.lambdas.append(ast.Lambda{
+                params = ast.SliceRange{},
+                return_type = null,
+                body = jux.block,
+                type_params = ast.SliceRange{},
+                env = ast.SliceRange{},
+                has_env = false,
+            });
+            lamNid := tree.addNode(blockSpan, .lambda(lamIdx));
+            sema_build_block.registerTrailingBlockLambda(ctx, modId, lamNid, jux.block);
+
+            naIdx := tree.namedArgs.len as u32;
+            tree.namedArgs.append(ast.NamedArg{ name = lastParam.name, value = lamNid });
+            naNid := tree.addNode(blockSpan, .named_arg(naIdx));
+            existingArgs.append(naNid);
+
+            newArgsRange := ast.pushRange(*tree.nodeIds, existingArgs.items);
+            newCallIdx := tree.calls.len as u32;
+            tree.calls.append(ast.Call{ callee = ca.callee, args = newArgsRange });
+            newCallNid := tree.addNode(nodeSpan, .call(newCallIdx));
+            return sema_call.lowerCall(ctx, newCallIdx, expectedTy, modId, newCallNid);
         }
         ftIdx := boundFtIdx ?? {
-            ctx.setErrAt(modId, nid, concat("'", concat(fd.name, concat("' cannot take a trailing block: its last parameter '", concat(lastParam.name, "' is not a callable bound")))));
+            ptyName := "?";
+            if pty := sema_types.resolveConcreteType(ctx, tc.fnModId, tc.fnScopeId, lastParam.type_expr, *tc.baseSubst) {
+                ptyName = ctx.irMod.types.formatTypeName(pty);
+            }
+            if !ctx.hasErr() {
+                ctx.setErrAt(modId, jux.block, concat("'", concat(fd.name, concat("' cannot take a trailing block — its last parameter '", concat(lastParam.name, concat("' is '", concat(ptyName, "', which is neither `$F/(…) -> R` nor `@BuildBlock(P)`")))))));
+            }
             return null;
         };
         ft := fnTree.fnTypeExprs.items[ftIdx as i64];

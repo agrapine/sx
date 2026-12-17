@@ -17,6 +17,7 @@
 @import "compiler/sema/expr.sx";
 @import "compiler/sema/open_set.sx";
 @import "compiler/sema/cpu.sx";
+@import "compiler/sema/build_block.sx";
 
 sema_control :: scope {
     private ErrorBoundary :: struct {
@@ -1221,6 +1222,7 @@ sema_control :: scope {
                     if !ctx.builder.isDead() { ctx.builder.emitUnreachable(); }
                     return sema_ctx.ExprVal{ ty = ir_types.TYPE_NORETURN, diverged = true };
                 }
+                if sema_build_block.rejectReturn(ctx, modId, vn, ev.ty) { return null; }
                 if !checkGenericRetCallable(ctx, modId, nid, vn, ev.ty) { return null; }
                 if ctx.fnState.retTyPending {
                     ctx.fnState.retTy = ev.ty;
@@ -1307,6 +1309,7 @@ sema_control :: scope {
             valExp := if tt.kindOf(retTy) == .failable then (if tt.types.items[retTy as i64].elemTy == ir_types.TYPE_VOID then tt.types.items[retTy as i64].auxTy else tt.types.items[retTy as i64].elemTy) else retTy;
             ev := sema_expr.lowerExpr(ctx, vn, valExp) ?? return null;
             if ev.diverged or ctx.builder.isDead() { return sema_ctx.ExprVal{ ty = ir_types.TYPE_NORETURN, diverged = true }; }
+            if sema_build_block.rejectReturn(ctx, modId, vn, ev.ty) { return null; }
             if !checkGenericRetCallable(ctx, modId, nid, vn, ev.ty) { return null; }
             retRef : u32 = 0;
             if tt.kindOf(retTy) == .failable and tt.kindOf(ev.ty) == .failable {
@@ -1632,8 +1635,23 @@ sema_control :: scope {
         dst.* = kept;
     }
 
+    private juxtapositionConstructs :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, headNid: ast.NodeId) -> bool {
+        tree := ctx.treeOf(modId);
+        match tree.nodes.items[headNid as i64].data {
+            case .call: |cIdx| return sema_expr.isTypeConstructorCall(ctx, modId, scopeId, cIdx);
+            case .identifier: |_| return true;
+            case .field_access: |_| return true;
+            case .enum_literal: |_| return true;
+            case .parameterized_type_expr: |_| return true;
+            case .type_expr: |_| return true;
+            case .tuple_type_expr: |_| return true;
+            else: return false;
+        }
+    }
+
     private CleanupWalk :: struct {
         ctx: *sema_ctx.SemaCtx;
+        modId: u32;
         tree: *ast.Ast;
         scopeId: u32;
         localsMark: i64;
@@ -1683,7 +1701,6 @@ sema_control :: scope {
             if !nameInLocalRange(self.ctx, self.localsMark, nm) {
                 self.ctx.markAddrTaken(nm);
             }
-            self.ctx.clearProvenPresent(nm);
         }
 
         writeTarget :: (self: *CleanupWalk, target: ast.NodeId, inBody: bool) {
@@ -1796,7 +1813,6 @@ sema_control :: scope {
                                             if !nameInLocalRange(self.ctx, self.localsMark, argNm) {
                                                 self.ctx.markAddrTaken(argNm);
                                             }
-                                            self.ctx.clearProvenPresent(argNm);
                                         }
                                     }
                                 }
@@ -1938,7 +1954,7 @@ sema_control :: scope {
                         self.walk(tree.envFields.items[(jx.env.start + ei) as i64].value, inBody);
                         ei += 1;
                     }
-                    isCtor := !jx.has_header and jx.params.len == 0 and !jx.has_env and isTypePatternNode(tree, jx.expr);
+                    isCtor := juxtapositionConstructs(self.ctx, self.modId, self.scopeId, jx.expr);
                     if isCtor {
                         match tree.nodes.items[jx.block as i64].data {
                             case .block: |bIdx| {
@@ -2063,6 +2079,7 @@ sema_control :: scope {
     endDeferProof :: (ctx: *sema_ctx.SemaCtx, d: sema_ctx.DeferEntry, localsMark: i64) {
         w := CleanupWalk{
             ctx = ctx,
+            modId = d.modId,
             tree = ctx.treeOf(d.modId),
             scopeId = d.scopeId,
             localsMark = localsMark,
@@ -2070,6 +2087,35 @@ sema_control :: scope {
         defer w.deinit();
         w.walk(d.nodeId, false);
         ctx.clearAddrTakenProofs();
+    }
+
+    endLoopProofs :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, parts: []ast.NodeId) {
+        w := CleanupWalk{
+            ctx = ctx,
+            modId = modId,
+            tree = ctx.treeOf(modId),
+            scopeId = scopeId,
+            localsMark = ctx.fnState.locals.len,
+        };
+        defer w.deinit();
+        i : i64 = 0;
+        while i < parts.len {
+            w.walk(parts[i], false);
+            i += 1;
+        }
+        ctx.clearAddrTakenProofs();
+    }
+
+    endBuildBlockProofs :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, bodyNid: ast.NodeId) {
+        w := CleanupWalk{
+            ctx = ctx,
+            modId = modId,
+            tree = ctx.treeOf(modId),
+            scopeId = scopeId,
+            localsMark = ctx.fnState.locals.len,
+        };
+        defer w.deinit();
+        w.walk(bodyNid, true);
     }
 
     private isFnBodyBlock :: (ctx: *sema_ctx.SemaCtx, modId: u32, blockIdx: u32) -> bool {
@@ -3959,6 +4005,11 @@ sema_control :: scope {
             tvOpt = sema_ctx.ExprVal{ ty = ir_types.TYPE_NORETURN, diverged = true };
         } else if isErrTail and !wantsVal {
             tvOpt = lowerErrorOnlyTailNode(ctx, tree, ie.then_branch, modId);
+        } else if !wantsVal {
+            sema_stmt.lowerStmt(ctx, ie.then_branch);
+            if !ctx.hasErr() {
+                tvOpt = if ctx.builder.isDead() then sema_ctx.ExprVal{ ty = ir_types.TYPE_NORETURN, diverged = true } else sema_ctx.ExprVal{ ref = 0, ty = ir_types.TYPE_VOID };
+            }
         } else {
             tvOpt = sema_expr.lowerExpr(ctx, ie.then_branch, thenExp);
         }
@@ -4032,6 +4083,11 @@ sema_control :: scope {
             evOpt : ?sema_ctx.ExprVal = null;
             if isErrTail and !wantsVal {
                 evOpt = lowerErrorOnlyTailNode(ctx, tree, eb, modId);
+            } else if !wantsVal {
+                sema_stmt.lowerStmt(ctx, eb);
+                if !ctx.hasErr() {
+                    evOpt = if ctx.builder.isDead() then sema_ctx.ExprVal{ ty = ir_types.TYPE_NORETURN, diverged = true } else sema_ctx.ExprVal{ ref = 0, ty = ir_types.TYPE_VOID };
+                }
             } else {
                 evOpt = sema_expr.lowerExpr(ctx, eb, elseExp);
             }
@@ -7071,6 +7127,16 @@ sema_control :: scope {
         if isErrTail {
             return lowerErrorOnlyTailNode(ctx, tree, body, modId);
         }
+        if et := expectedTy {
+            if et == ir_types.TYPE_VOID {
+                sema_stmt.lowerStmt(ctx, body);
+                if ctx.hasErr() { return null; }
+                if ctx.builder.isDead() {
+                    return sema_ctx.ExprVal{ ty = ir_types.TYPE_NORETURN, diverged = true };
+                }
+                return sema_ctx.ExprVal{ ref = 0, ty = ir_types.TYPE_VOID };
+            }
+        }
         return sema_expr.lowerExpr(ctx, body, expectedTy);
     }
 
@@ -7706,6 +7772,11 @@ sema_control :: scope {
             avOpt : ?sema_ctx.ExprVal = null;
             if isErrTail and !wantsVal {
                 avOpt = lowerErrorOnlyTailNode(ctx, tree, arm.body, modId);
+            } else if !wantsVal {
+                sema_stmt.lowerStmt(ctx, arm.body);
+                if !ctx.hasErr() {
+                    avOpt = if ctx.builder.isDead() then sema_ctx.ExprVal{ ty = ir_types.TYPE_NORETURN, diverged = true } else sema_ctx.ExprVal{ ref = 0, ty = ir_types.TYPE_VOID };
+                }
             } else {
                 avOpt = sema_expr.lowerExpr(ctx, arm.body, armExp);
             }
