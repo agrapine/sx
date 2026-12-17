@@ -1074,19 +1074,72 @@ dwarf_ok=$((dwarf_ok + 1))
 
 for rel in \
     errors/1025-errors-trace-format.sx \
-    errors/2925-errors-trace-names-a-generic-instance-by-its-source.sx; do
+    errors/2925-errors-trace-names-a-generic-instance-by-its-source.sx \
+    comptime/a-comptime-trace-swap-does-not-poison-runtime-trace.sx \
+    comptime/at-comptime-a-threaded-runs-an-async-task-inline.sx; do
     tid="$(printf '%s' "$rel" | tr '/.-' '___')"
+    exp_dir="examples/$(dirname "$rel")/expected"
+    exp_base="$(basename "$rel" .sx)"
+    exp_exit="$(tr -d '[:space:]' < "$exp_dir/${exp_base}.exit")"
     set +e
     "$SX_BIN" run "examples/$rel" > "$work/tr_zig_${tid}.out" 2> "$work/tr_zig_${tid}.err"
     zrc=$?
     CLANG="$CLANG" SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" run --backend llvm "examples/$rel" > "$work/tr_boot_${tid}.out" 2> "$work/tr_boot_${tid}.err"
     brc=$?
     set -e
-    if [ "$zrc" -ne "$brc" ] || ! cmp -s "$work/tr_zig_${tid}.out" "$work/tr_boot_${tid}.out" || ! cmp -s "$work/tr_zig_${tid}.err" "$work/tr_boot_${tid}.err"; then
-        echo "FAIL dwarf/trace-parity/$rel: rc zig=$zrc boot=$brc" >&2
-        diff -u "$work/tr_zig_${tid}.err" "$work/tr_boot_${tid}.err" >&2 || true
+    if [ "$zrc" -ne "$brc" ] || [ "$brc" -ne "$exp_exit" ] || \
+       ! cmp -s "$work/tr_zig_${tid}.out" "$work/tr_boot_${tid}.out" || \
+       ! cmp -s "$work/tr_zig_${tid}.err" "$work/tr_boot_${tid}.err" || \
+       [ "$(cat "$work/tr_boot_${tid}.out")" != "$(cat "$exp_dir/${exp_base}.stdout")" ] || \
+       [ "$(cat "$work/tr_boot_${tid}.err")" != "$(cat "$exp_dir/${exp_base}.stderr")" ]; then
+        echo "FAIL dwarf/trace-parity/$rel: rc zig=$zrc boot=$brc expected=$exp_exit" >&2
+        diff -u "$exp_dir/${exp_base}.stdout" "$work/tr_boot_${tid}.out" >&2 || true
+        diff -u "$exp_dir/${exp_base}.stderr" "$work/tr_boot_${tid}.err" >&2 || true
         exit 1
     fi
     dwarf_ok=$((dwarf_ok + 1))
 done
+
+cat > "$work/comptime_trace_swap_probe.sx" << 'EOF'
+@import "modules/std.sx";
+@import "modules/std/trace.sx";
+
+checkSwap :: () -> i64 {
+    trace.sx_trace_push(11);
+    r1 : trace.Ring = .{};
+    outer := trace.swap(*r1);
+    if outer == null or trace.sx_trace_len() != 0 { return -1; }
+    trace.sx_trace_push(22);
+    trace.sx_trace_push(33);
+    if trace.sx_trace_len() != 2 or r1.count != 2 or r1.frames[0] != 22 or r1.frames[1] != 33 { return -2; }
+    prev := trace.swap(outer);
+    if prev != *r1 or trace.sx_trace_len() != 1 or trace.sx_trace_frame_at(0) != 11 { return -3; }
+    _ = trace.swap(*r1);
+    prevNull := trace.swap(null);
+    if prevNull != *r1 or trace.sx_trace_len() != 1 or trace.sx_trace_frame_at(0) != 11 { return -4; }
+    return 42;
+}
+
+V :: @run checkSwap();
+
+main :: () -> i64 {
+    print("{}\n", V);
+    0
+}
+EOF
+set +e
+"$SX_BIN" run "$work/comptime_trace_swap_probe.sx" > "$work/ct_swap_zig.out" 2> "$work/ct_swap_zig.err"
+ct_zrc=$?
+CLANG="$CLANG" SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" run --backend llvm "$work/comptime_trace_swap_probe.sx" > "$work/ct_swap_boot.out" 2> "$work/ct_swap_boot.err"
+ct_brc=$?
+set -e
+if [ "$ct_zrc" -ne 0 ] || [ "$ct_brc" -ne 0 ] || \
+   [ "$(cat "$work/ct_swap_boot.out")" != "42" ] || \
+   ! cmp -s "$work/ct_swap_zig.out" "$work/ct_swap_boot.out" || \
+   ! cmp -s "$work/ct_swap_zig.err" "$work/ct_swap_boot.err"; then
+    echo "FAIL dwarf/comptime-trace-swap: rc zig=$ct_zrc boot=$ct_brc" >&2
+    cat "$work/ct_swap_boot.out" "$work/ct_swap_boot.err" >&2 || true
+    exit 1
+fi
+dwarf_ok=$((dwarf_ok + 1))
 echo "llvm_parity [DWARF metadata + trace_frame parity]: ${dwarf_ok}/${dwarf_ok} OK"
