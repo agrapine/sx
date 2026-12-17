@@ -724,6 +724,14 @@ buf : [@sizeOf(Container)]u8 = ---;
 main :: () { print("{}\n", @sizeOf(Container)); }
 EOF
 
+cat > "$NEG/field_default_sizeof_before_global.sx" << 'EOF'
+@import "modules/std.sx";
+S :: struct { n := bval; }
+buf : [@sizeOf(S)]u8 = ---;
+bval := 3;
+main :: () { print("{}\n", @sizeOf(S)); }
+EOF
+
 check_reject "reserved_name"       "examples/types/0125-types-type-named-var-rejected.sx"            "reserved type name"
 check_reject "unknown_gen_field"   "examples/types/0171-types-undeclared-type-in-generic-struct-field.sx" "unknown field type"
 check_reject "enum_variant_assign" "examples/types/0185-types-payload-enum-member-assign-rejected.sx" "cannot assign directly to enum variant payload"
@@ -789,6 +797,7 @@ check_reject "field_default_sizeof_deferred" "examples/types/a-size-folded-befor
 check_reject "field_default_sizeof_deep_chain" "$NEG/field_default_sizeof_deep_chain.sx" "the layout of 'Container' is not final here: its field 'n' has no type yet"
 check_reject "field_default_sizeof_if_field" "$NEG/field_default_sizeof_if_field.sx" "the layout of 'Container' is not final here: its field 'n' has no type yet"
 check_reject "field_default_sizeof_if_global" "$NEG/field_default_sizeof_if_global.sx" "the layout of 'Container' is not final here: its field 'n' has no type yet"
+check_reject "field_default_sizeof_before_global" "$NEG/field_default_sizeof_before_global.sx" "the layout of 'S' is not final here: its field 'n' has no type yet"
 check_reject "pack_elem_field_read" "$NEG/pack_elem_field_read.sx" "'v' is not part of 'Show' — a pack element exposes only the methods of that constraint or interface"
 check_reject "pack_capture_field_read" "$NEG/pack_capture_field_read.sx" "'v' is not part of 'Show' — a pack element exposes only the methods of that constraint or interface"
 check_reject "pack_elem_field_assign" "$NEG/pack_elem_field_assign.sx" "pack 'xs' has no runtime value — a pack is comptime-only and can't be used as a value here"
@@ -1092,7 +1101,66 @@ main :: () -> i32 {
 }
 EOF
 } > "$EXTRA_DIR/is_deep_default.sx"
-mkdir -p "$EXTRA_DIR/iface_fn_call" "$EXTRA_DIR/ptr_alias" "$EXTRA_DIR/onbuild_inline_if" "$EXTRA_DIR/deferred_inline_match"
+mkdir -p "$EXTRA_DIR/iface_fn_call" "$EXTRA_DIR/ptr_alias" "$EXTRA_DIR/onbuild_inline_if" "$EXTRA_DIR/deferred_inline_match" "$EXTRA_DIR/field_default_import_order"
+cat > "$EXTRA_DIR/field_default_global_run.sx" << 'EOF'
+@import "modules/std.sx";
+S :: struct { n := bval; }
+bval := 3;
+K :: @run @sizeOf(S);
+main :: () -> i32 {
+    print("{}\n", K);
+    0
+}
+EOF
+cat > "$EXTRA_DIR/field_default_global_const.sx" << 'EOF'
+@import "modules/std.sx";
+S :: struct { n := bval; }
+bval := 3;
+c : S : .{};
+main :: () -> i32 {
+    print("{}\n", c.n);
+    0
+}
+EOF
+cat > "$EXTRA_DIR/field_default_ctx_run.sx" << 'EOF'
+@import "modules/std.sx";
+@context.extend depthN: i64 = 4;
+shared := context.depthN;
+S :: struct { n := shared; }
+K :: @run @sizeOf(S);
+main :: () -> i32 {
+    print("{}\n", K);
+    0
+}
+EOF
+cat > "$EXTRA_DIR/field_default_ctx_const.sx" << 'EOF'
+@import "modules/std.sx";
+@context.extend depthN: i64 = 4;
+shared := context.depthN;
+S :: struct { n := shared; }
+c : S : .{};
+main :: () -> i32 {
+    print("{}\n", c.n);
+    0
+}
+EOF
+cat > "$EXTRA_DIR/field_default_import_order/b.sx" << 'EOF'
+bval := 3;
+EOF
+cat > "$EXTRA_DIR/field_default_import_order/c.sx" << 'EOF'
+@import "b.sx";
+S :: struct { n := bval; }
+buf : [@sizeOf(S)]u8 = ---;
+EOF
+cat > "$EXTRA_DIR/field_default_import_order/field_default_import_order.sx" << 'EOF'
+@import "modules/std.sx";
+@import "b.sx";
+@import "c.sx";
+main :: () -> i32 {
+    print("{} {}\n", @sizeOf(S), buf.len);
+    0
+}
+EOF
 cat > "$EXTRA_DIR/deferred_inline_match/untaken.sx" << 'EOF'
 @error("untaken else was scanned");
 EOF
@@ -1708,6 +1776,9 @@ python3 - "$SX_BIN" "$WORK/sx-boot" "$ARCH" "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle"
     "$EXTRA_DIR/alias_target_dedup.sx" "$EXTRA_DIR/error_payload_view.sx" "$EXTRA_DIR/lambda_caller_site.sx" \
     "$EXTRA_DIR/private_bare_spread.sx" "$EXTRA_DIR/spread_cycle_and_pinning.sx" "$EXTRA_DIR/at_comptime_fs_open.sx" \
     "$EXTRA_DIR/field_default_type_arg_simd.sx" "$EXTRA_DIR/alias_deferred_struct_layout.sx" "$EXTRA_DIR/is_default_generic_cat.sx" \
+    "$EXTRA_DIR/field_default_global_run.sx" "$EXTRA_DIR/field_default_global_const.sx" \
+    "$EXTRA_DIR/field_default_ctx_run.sx" "$EXTRA_DIR/field_default_ctx_const.sx" \
+    "$EXTRA_DIR/field_default_import_order/field_default_import_order.sx" \
     "$EXTRA_DIR/deferred_inline_match/deferred_inline_match.sx" \
     "$EXTRA_DIR/iface_fn_call/iface_fn_call_domain.sx" "$EXTRA_DIR/ptr_alias/ptr_alias_dedup.sx" \
     "$EXTRA_DIR/xx_targets.sx" <<'PY'
