@@ -9,6 +9,8 @@
 @import "compiler/sema/ctx.sx";
 @import "compiler/sema/types.sx";
 @import "compiler/sema/decl.sx";
+@import "compiler/sema/coerce.sx";
+@import "compiler/sema/open_set.sx";
 @import "compiler/sema/open_set.sx";
 @import "compiler/sema/cpu.sx";
 @import "compiler/sema/init_plan.sx";
@@ -1024,10 +1026,12 @@ sema_iface :: scope {
         }
         pd := pTree.interfaceDecls.items[pdIdx as i64];
         piOpt : ?*sema_ctx.InterfaceTypeInfo = null;
-        if ifaceTy := ifaceTyOpt {
-            if pi := ctx.interfaceInfoFor(ifaceTy) {
-                if pi.methodsReady and pi.methods.len == (pd.methods.len as i64) {
-                    piOpt = pi;
+        if pd.kind == .erased_kind {
+            if ifaceTy := ifaceTyOpt {
+                if pi := ctx.interfaceInfoFor(ifaceTy) {
+                    if pi.methodsReady and pi.methods.len == (pd.methods.len as i64) {
+                        piOpt = pi;
+                    }
                 }
             }
         }
@@ -1424,11 +1428,261 @@ sema_iface :: scope {
         return ensureVtableGlobalImpl(ctx, ifaceTy, concreteTy, sema_ctx.SourceSite{ modId = modId, nid = nid });
     }
 
+    isDefaultConstraintDecl :: (ctx: *sema_ctx.SemaCtx, ifaceDecl: symbols.DeclEntry) -> bool {
+        return slice.equal(ifaceDecl.name, "Default") and ctx.isStdModulePath(ifaceDecl.modId, "modules/std/core.sx");
+    }
+
+    isDefaultConstraintType :: (ctx: *sema_ctx.SemaCtx, tid: u32) -> bool {
+        pi := ctx.interfaceInfoFor(tid) ?? return false;
+        return slice.equal(pi.name, "Default") and ctx.isStdModulePath(pi.modId, "modules/std/core.sx");
+    }
+
     isDefaultImplHead :: (ctx: *sema_ctx.SemaCtx, imp: symbols.ImplEntry) -> bool {
         if hfd := resolveInterfaceHeadDecl(ctx, imp.scopeId, imp.headName) {
-            return slice.equal(hfd.name, "Default");
+            return isDefaultConstraintDecl(ctx, hfd);
         }
         return false;
+    }
+
+    hasDefaultValue :: (ctx: *sema_ctx.SemaCtx, ty: u32, depth: i64) -> bool {
+        if depth > 32 { return true; }
+        if sema_types.cursorReach(ctx, ty) == .owned { return false; }
+        tt := *ctx.irMod.types;
+        k := tt.kindOf(ty);
+        if k == .function or k == .closure { return false; }
+        if k == .struct_ty {
+            if cty := ctx.contextTy {
+                if sema_types.sameType(tt, ty, cty) { return true; }
+            }
+            if sema_open_set.isOpenSet(ctx, ty) { return false; }
+            tr := tt.types.items[ty as i64];
+            if tr.isInterface {
+                return sema_coerce.isConstraintType(ctx, ty);
+            }
+            savedErr := ctx.errMsg;
+            hasImpl := hasDefaultImpl(ctx, ty);
+            if savedErr == null and ctx.errMsg != null {
+                ctx.errMsg = null;
+                hasImpl = false;
+            }
+            if hasImpl { return true; }
+            siOpt := ctx.structInfoFor(ty);
+            fi : i64 = 0;
+            while fi < tr.fields.len {
+                hasDef := false;
+                if si := siOpt {
+                    if fi < si.fieldDefaults.len and si.fieldDefaults.items[fi] != null {
+                        hasDef = true;
+                    }
+                }
+                if !hasDef {
+                    if !hasDefaultValue(ctx, tr.fields.items[fi].ty, depth + 1) { return false; }
+                }
+                fi += 1;
+            }
+            return true;
+        }
+        if k == .enum_ty {
+            tr := tt.types.items[ty as i64];
+            if tr.isFlags { return true; }
+            savedErr := ctx.errMsg;
+            hasImpl := hasDefaultImpl(ctx, ty);
+            if savedErr == null and ctx.errMsg != null {
+                ctx.errMsg = null;
+                hasImpl = false;
+            }
+            return hasImpl;
+        }
+        if k == .array {
+            return hasDefaultValue(ctx, tt.types.items[ty as i64].elemTy, depth + 1);
+        }
+        return true;
+    }
+
+    implSatisfiesContract :: (ctx: *sema_ctx.SemaCtx, ifaceDecl: symbols.DeclEntry, imp: symbols.ImplEntry, concreteTy: u32, ifaceTyOpt: ?u32) -> bool {
+        savedErr := ctx.errMsg;
+        res := checkImplContract(ctx, ifaceDecl.modId, ifaceDecl.scopeId, ifaceDecl.nodeId, imp, concreteTy, ifaceTyOpt);
+        if savedErr == null and ctx.errMsg != null {
+            ctx.errMsg = null;
+        }
+        match res {
+            case .ok: return true;
+            else: return false;
+        }
+    }
+
+    typeConformsToInterfaceDecl :: (ctx: *sema_ctx.SemaCtx, subjectTy: u32, ifaceDecl: symbols.DeclEntry, wantArgs: []u32) -> bool {
+        if wantArgs.len == 0 and isDefaultConstraintDecl(ctx, ifaceDecl) {
+            return hasDefaultValue(ctx, subjectTy, 0);
+        }
+        pTree := ctx.treeOf(ifaceDecl.modId);
+        pdIdx : u32 = 0;
+        match pTree.nodes.items[ifaceDecl.nodeId as i64].data {
+            case .interface_decl: |idx| { pdIdx = idx; }
+            else: return false;
+        }
+        pd := pTree.interfaceDecls.items[pdIdx as i64];
+        tt := *ctx.irMod.types;
+        if wantArgs.len == 0 and pd.kind == .erased_kind and tt.kindOf(subjectTy) == .struct_ty and tt.types.items[subjectTy as i64].isInterface {
+            if pi := ctx.interfaceInfoFor(subjectTy) {
+                if pi.modId == ifaceDecl.modId and pi.nodeId == ifaceDecl.nodeId {
+                    return true;
+                }
+            }
+        }
+        if wantArgs.len == 0 and pd.type_params.len == 0 and pd.methods.len == 0 and isNominalConformer(tt, subjectTy) {
+            return true;
+        }
+        ifaceTyOpt : ?u32 = null;
+        if wantArgs.len == 0 {
+            ifaceTyOpt = ctx.declToType.get(sema_ctx.SemaCtx.declKey(ifaceDecl.modId, ifaceDecl.nodeId));
+        }
+        i : i64 = 0;
+        while i < ctx.syms.impls.len {
+            imp := ctx.syms.impls.items[i];
+            impTree := ctx.treeOf(imp.modId);
+            match impTree.nodes.items[imp.nodeId as i64].data {
+                case .impl_block: |ibIdx| {
+                    ib := impTree.implBlocks.items[ibIdx as i64];
+                    if ib.head_fn_type == null and (ib.head_type_args.len as i64) == wantArgs.len {
+                        if hfd := resolveInterfaceHeadDecl(ctx, imp.scopeId, imp.headName) {
+                            if hfd.modId == ifaceDecl.modId and hfd.nodeId == ifaceDecl.nodeId {
+                                savedErr := ctx.errMsg;
+                                tmpSub := sema_ctx.TypeSubst{};
+                                defer tmpSub.items.deinit();
+                                matched := matchImplTargetSubst(ctx, imp, subjectTy, *tmpSub);
+                                if savedErr == null and ctx.errMsg != null {
+                                    ctx.errMsg = null;
+                                    matched = false;
+                                }
+                                if matched {
+                                    argsOk := true;
+                                    ai : u32 = 0;
+                                    while ai < ib.head_type_args.len {
+                                        aN := impTree.nodeIds.items[(ib.head_type_args.start + ai) as i64];
+                                        aTy := sema_types.resolveConcreteType(ctx, imp.modId, imp.scopeId, aN, *tmpSub) ?? {
+                                            argsOk = false;
+                                            break;
+                                        };
+                                        if !sema_types.sameType(tt, aTy, wantArgs[ai as i64]) {
+                                            argsOk = false;
+                                            break;
+                                        }
+                                        ai += 1;
+                                    }
+                                    if savedErr == null and ctx.errMsg != null {
+                                        ctx.errMsg = null;
+                                        argsOk = false;
+                                    }
+                                    if argsOk {
+                                        if wantArgs.len > 0 { return true; }
+                                        if implSatisfiesContract(ctx, ifaceDecl, imp, subjectTy, ifaceTyOpt) {
+                                            return true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                else: {}
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    extractRawAwareWord :: (tree: *ast.Ast, nid: ast.NodeId) -> ?string {
+        match tree.nodes.items[nid as i64].data {
+            case .identifier: |idIdx| {
+                ident := tree.identifiers.items[idIdx as i64];
+                if !ident.is_raw { return ident.name; }
+            }
+            case .type_expr: |teIdx| {
+                te := tree.typeExprs.items[teIdx as i64];
+                if !te.is_raw { return te.name; }
+            }
+            else: {}
+        }
+        return null;
+    }
+
+    evalStaticIsAnswer :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, subjectTy: u32, rhsNode: ast.NodeId, subst: *sema_ctx.TypeSubst) -> ?bool {
+        tree := ctx.treeOf(modId);
+        tt := *ctx.irMod.types;
+        if cn := extractRawAwareWord(tree, rhsNode) {
+            if matched := sema_types.typeMatchesCategory(ctx, subjectTy, cn) {
+                return matched;
+            }
+        }
+        headName : ?string = null;
+        argRange := ast.SliceRange{ start = 0, len = 0 };
+        hasArgs := false;
+        match tree.nodes.items[rhsNode as i64].data {
+            case .parameterized_type_expr: |ptIdx| {
+                pt := tree.paramTypeExprs.items[ptIdx as i64];
+                headName = pt.name;
+                argRange = pt.args;
+                hasArgs = true;
+            }
+            case .call: |cIdx| {
+                ca := tree.calls.items[cIdx as i64];
+                headName = sema_types.extractDotPath(tree, ca.callee);
+                argRange = ca.args;
+                hasArgs = true;
+            }
+            else: {}
+        }
+        if hasArgs {
+            if hn := headName {
+                if d := sema_types.resolveDeclName(ctx, scopeId, hn, false) {
+                    if fd := sema_types.followDeclAlias(ctx, d) {
+                        if fd.kind == .interface_d {
+                            dTree := ctx.treeOf(fd.modId);
+                            match dTree.nodes.items[fd.nodeId as i64].data {
+                                case .interface_decl: |pdIdx| {
+                                    pd := dTree.interfaceDecls.items[pdIdx as i64];
+                                    if pd.type_params.len > 0 {
+                                        if argRange.len != pd.type_params.len { return false; }
+                                        wantArgs := List(u32).withCapacity(argRange.len as i64);
+                                        defer wantArgs.deinit();
+                                        ai : u32 = 0;
+                                        while ai < argRange.len {
+                                            aN := tree.nodeIds.items[(argRange.start + ai) as i64];
+                                            aTy := sema_types.resolveConcreteType(ctx, modId, scopeId, aN, subst) ?? return false;
+                                            wantArgs.append(aTy);
+                                            ai += 1;
+                                        }
+                                        return typeConformsToInterfaceDecl(ctx, subjectTy, fd, wantArgs.items);
+                                    }
+                                }
+                                else: {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        emptyArgs : [0]u32 = .[];
+        if rhsPath := sema_types.extractDotPath(tree, rhsNode) {
+            if d := sema_types.resolveDeclName(ctx, scopeId, rhsPath, false) {
+                if fd := sema_types.followDeclAlias(ctx, d) {
+                    if fd.kind == .interface_d {
+                        return typeConformsToInterfaceDecl(ctx, subjectTy, fd, emptyArgs[0..0]);
+                    }
+                }
+            }
+        }
+        if rTy := sema_types.resolveConcreteType(ctx, modId, scopeId, rhsNode, subst) {
+            if tt.kindOf(rTy) == .struct_ty and tt.types.items[rTy as i64].isInterface {
+                if pi := ctx.interfaceInfoFor(rTy) {
+                    id := symbols.DeclEntry{ kind = .interface_d, name = pi.name, modId = pi.modId, scopeId = pi.scopeId, nodeId = pi.nodeId };
+                    return typeConformsToInterfaceDecl(ctx, subjectTy, id, emptyArgs[0..0]);
+                }
+            }
+            return sema_types.sameType(tt, subjectTy, rTy);
+        }
+        return null;
     }
 
     hasDefaultImpl :: (ctx: *sema_ctx.SemaCtx, ty: u32) -> bool {
