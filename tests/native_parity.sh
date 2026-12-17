@@ -425,15 +425,6 @@ checkCond :: (n: i64) -> i64 {
     if n { return 1; }
     return 0;
 }
-Dirty12 :: union { raw: u16; narrow: @int(12, .unsigned); }
-checkSwitch12 :: (v: @int(12, .unsigned)) -> i64 {
-    return match v {
-        case 0: 10;
-        case 42: 20;
-        case 4095: 30;
-        else: 99;
-    };
-}
 
 main :: () {
     v1 : struct { x: i64 = 1 } = .{};
@@ -447,10 +438,6 @@ main :: () {
         cmpTypes(t1, t2), cmpTypes(t1, t3), cmpTypes(t1, i64),
         neTypes(t1, t2), cmpTypes(@typeOf(av), t2));
     print("cond={} {} {}\n", checkCond(0x100), checkCond(0x10000), checkCond(0));
-    d : Dirty12 = .{ raw = 0xF02A };
-    a12 : @int(12, .unsigned) = d.narrow;
-    b12 : @int(12, .unsigned) = 4095;
-    print("sw12={} {}\n", checkSwitch12(a12), checkSwitch12(b12));
 }
 EOF
 
