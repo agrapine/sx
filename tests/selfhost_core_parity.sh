@@ -387,6 +387,203 @@ main :: () -> i32 {
 }
 EOF
 
+cat > "$NEG/cvar_indirect_arity.sx" << 'EOF'
+@import "modules/std.sx";
+Probe :: (i32, i32, ...) -> i64 @abi(.c);
+callee :: (a: i32, b: i32, ...) -> i64 @abi(.c) { (a + b) as i64 }
+main :: () -> i32 {
+    through : Probe = callee;
+    _ = through(1);
+    0
+}
+EOF
+
+cat > "$NEG/cvar_indirect_valist_escape.sx" << 'EOF'
+@import "modules/std.sx";
+Printf :: ([*:0]u8, ...) -> i32 @abi(.c);
+printf :: (fmt: [*:0]u8, ...) -> i32 @extern();
+bad :: (n: i32, ...) -> i64 @abi(.c) {
+    ap : @VaList = ---;
+    @vaStart(*ap);
+    p : Printf = printf;
+    _ = p("%p\n", *ap);
+    @vaEnd(*ap);
+    0
+}
+main :: () -> i32 { _ = bad(0); 0 }
+EOF
+
+cat > "$NEG/cvar_indirect_slice_tail.sx" << 'EOF'
+@import "modules/std.sx";
+Printf :: ([*:0]u8, ...) -> i32 @abi(.c);
+printf :: (fmt: [*:0]u8, ...) -> i32 @extern();
+main :: () -> i32 {
+    p : Printf = printf;
+    s : []u8 = "hi";
+    _ = p("%s\n", s);
+    0
+}
+EOF
+
+cat > "$NEG/cvar_indirect_default_fn_tail.sx" << 'EOF'
+@import "modules/std.sx";
+Printf :: ([*:0]u8, ...) -> i32 @abi(.c);
+printf :: (fmt: [*:0]u8, ...) -> i32 @extern();
+helper :: (x: i64) -> i64 { x }
+main :: () -> i32 {
+    p : Printf = printf;
+    f : (i64) -> i64 = helper;
+    _ = p("%p\n", f);
+    0
+}
+EOF
+
+cat > "$NEG/bare_slot_capturing_lambda.sx" << 'EOF'
+@import "modules/std.sx";
+take :: (f: (i64) -> i64) -> i64 { f(1) }
+main :: () -> i32 {
+    k := 5;
+    _ = take(|x: i64|_{ k } -> i64 x + k);
+    0
+}
+EOF
+
+cat > "$NEG/bare_slot_failable_lambda.sx" << 'EOF'
+@import "modules/std.sx";
+E :: error { Fail; }
+take :: (f: (i64) -> i64) -> i64 { f(1) }
+main :: () -> i32 {
+    _ = take(|x: i64| -> (i64, !E) { if x == 0 { raise .Fail; } x });
+    0
+}
+EOF
+
+cat > "$NEG/opt_bare_fn_unannot_lambda.sx" << 'EOF'
+@import "modules/std.sx";
+applyOpt :: (f: ?(i64) -> i64) -> i64 {
+    if cb := f { return cb(6); }
+    0
+}
+main :: () -> i32 {
+    _ = applyOpt(|x| x * 3);
+    0
+}
+EOF
+
+cat > "$NEG/box_labeled_mismatch.sx" << 'EOF'
+@import "modules/std.sx";
+Labeled :: interface { label :: (self: *Self) -> string; }
+Box :: struct($T: Type) { v: T; }
+impl Labeled for Box($T) { label :: (self: *Box(T)) -> T { self.v } }
+main :: () -> i32 {
+    b := Box(i64){ v = 1 };
+    m : Labeled = *b;
+    print("{}\n", m.label());
+    0
+}
+EOF
+
+cat > "$NEG/plain_tail_void.sx" << 'EOF'
+@import "modules/std.sx";
+View :: interface { area :: (self: *Self) -> i64; }
+Widget :: struct { n: i64; }
+impl View for Widget { area :: (self: *Widget) { self.n } }
+main :: () -> i32 {
+    w := Widget{ n = 4 };
+    v := w as View;
+    print("{}\n", v.area());
+    0
+}
+EOF
+
+cat > "$NEG/unannotated_anon_return.sx" << 'EOF'
+@import "modules/std.sx";
+View :: interface { area :: (self: *Self) -> i64; }
+W :: struct { n: i64; }
+pick :: (k: i64) -> string { return "s"; }
+impl View for W { area :: (self: *W) { m := .{ a = pick(1) }; return m.a; } }
+main :: () -> i32 { w := W{ n = 4 }; x := w as View; print("{}\n", x.area()); 0 }
+EOF
+
+cat > "$NEG/dead_inline_if_void_return.sx" << 'EOF'
+@import "modules/std.sx";
+View :: interface { area :: (self: *Self) -> i64; }
+W :: struct { n: i64; }
+pick :: (k: i64) -> string { return "s"; }
+impl View for W { area :: (self: *W) { inline if false { m := .{ a = pick(1) }; return m.a; } } }
+main :: () -> i32 { w := W{ n = 4 }; x := w as View; print("{}\n", x.area()); 0 }
+EOF
+
+cat > "$NEG/box_take_param_mismatch.sx" << 'EOF'
+@import "modules/std.sx";
+Take :: interface { take :: (self: *Self, x: string) -> i64; }
+Box :: struct($T: Type) { v: T; }
+impl Take for Box($T) { take :: (self: *Box(T), x: T) -> i64 { 1 } }
+main :: () -> i32 {
+    b := Box(i64){ v = 1 };
+    t : Take = *b;
+    print("{}\n", t.take("a"));
+    0
+}
+EOF
+
+cat > "$NEG/pack_non_conform.sx" << 'EOF'
+@import "modules/std.sx";
+Show :: constraint {
+    show :: (self: *Self) -> i64;
+}
+Box :: struct { v: i64; }
+impl Show for Box {
+    show :: (self: *Box) -> i64 { self.v }
+}
+Naked :: struct { x: i64; }
+howmany :: (..$xs/Show) -> i64 { xs.len }
+main :: () -> i32 {
+    a := Box{ v = 1 };
+    n := Naked{ x = 2 };
+    print("{}\n", howmany(a, n));
+    0
+}
+EOF
+
+cat > "$NEG/alias_ordered_spread.sx" << 'EOF'
+@import "modules/std.sx";
+m :: scope {
+    s :: scope {
+        g :: () -> i64 { return 5; }
+    }
+}
+A :: s;
+..m;
+..A;
+main :: () -> i32 {
+    print("{}\n", g());
+    0
+}
+EOF
+
+cat > "$NEG/qualified_alias_before_spread.sx" << 'EOF'
+@import "modules/std.sx";
+m :: scope {
+    n :: scope {
+        g :: () -> i64 { return 5; }
+    }
+}
+N :: n.g;
+..m;
+main :: () -> i32 {
+    print("{}\n", N());
+    0
+}
+EOF
+
+cat > "$NEG/root_cwd_err.sx" << 'EOF'
+@import "modules/std.sx";
+main :: () -> i32 {
+    return missing_root_cwd_ident;
+}
+EOF
+
 check_reject "reserved_name"       "examples/types/0125-types-type-named-var-rejected.sx"            "reserved type name"
 check_reject "unknown_gen_field"   "examples/types/0171-types-undeclared-type-in-generic-struct-field.sx" "unknown field type"
 check_reject "enum_variant_assign" "examples/types/0185-types-payload-enum-member-assign-rejected.sx" "cannot assign directly to enum variant payload"
@@ -402,6 +599,83 @@ check_reject "ambig_member"        "examples/modules/2787-modules-scope-member-a
 check_reject "caller_i64_no_import" "$NEG/caller_i64_no_import.sx"                                   "type mismatch"
 check_reject "c_int_shadow_ambig"  "$NEG/c_int_shadow/main.sx"                                       "ambiguous"
 check_reject "dir_file_ambiguous"  "examples/diagnostics/1158-diagnostics-import-dir-file-ambiguous.sx" "ambiguous import"
+check_reject "multi_return_name_invalid" "examples/types/0214-types-multi-return-name-invalid.sx" "does not name any return slot"
+check_reject "unterm_array_init_many_ptr" "examples/types/unterminated-array-initializer-to-many-pointer-rejected.sx" "type mismatch"
+check_reject "cvar_indirect_arity" "$NEG/cvar_indirect_arity.sx" "'through' expects at least 2 arguments, but 1 was given"
+check_reject "cvar_indirect_valist_escape" "$NEG/cvar_indirect_valist_escape.sx" "cannot cross a C-variadic tail as '*@VaList'"
+check_reject "cvar_indirect_slice_tail" "$NEG/cvar_indirect_slice_tail.sx" "cannot cross a C-variadic tail; use a C ABI integer, 'f64', a pointer, or an '@abi(.c)' function value"
+check_reject "cvar_indirect_default_fn_tail" "$NEG/cvar_indirect_default_fn_tail.sx" "cannot cross a C-variadic tail; use a C ABI integer, 'f64', a pointer, or an '@abi(.c)' function value"
+check_reject "bare_slot_capturing_lambda" "$NEG/bare_slot_capturing_lambda.sx" "a capturing closure cannot be passed as a bare function pointer"
+check_reject "bare_slot_failable_lambda" "$NEG/bare_slot_failable_lambda.sx" "failable closure cannot be assigned to a non-failable function-type slot; extern code can't observe the error channel — handle the error in a wrapper closure that absorbs it"
+check_reject "opt_bare_fn_unannot_lambda" "$NEG/opt_bare_fn_unannot_lambda.sx" "cannot infer type of lambda parameter 'x'; annotate it or use the lambda where a closure type is expected"
+check_reject "empty_impl_missing"  "examples/protocols/0885-protocols-nominal-empty-impl-no-cross-adoption.sx" "provides method 'value'"
+check_reject "no_impl_erasure"     "examples/diagnostics/1197-diagnostics-protocol-erasure-no-impl.sx" "provides method 'speak'"
+check_reject "empty_generic_impl"  "examples/protocols/erasure-of-incomplete-generic-impl-names-missing-method.sx" "provides method 'name'"
+check_reject "callable_sig_mismatch" "examples/errors/callable-impl-call-signature-mismatch.sx" "'call' is '(string) -> i64', and the impl head is '(i64) -> i64'"
+check_reject "box_labeled_mismatch" "$NEG/box_labeled_mismatch.sx" "return type: required 'string', impl 'i64'"
+check_reject "plain_tail_void"     "$NEG/plain_tail_void.sx" "mismatched return type"
+check_reject "return_binder_anon_mismatch" "examples/protocols/erasure-refuses-return-binder-mismatch-from-anon-local.sx" ":10:10: error: 'W' does not implement interface 'View': method 'area' has a mismatched signature — return type: required 'i64', impl 'string'"
+check_reject "unannotated_anon_return" "$NEG/unannotated_anon_return.sx" ":5:63: error: cannot return a value from a void function"
+check_reject "dead_inline_if_void_return" "$NEG/dead_inline_if_void_return.sx" ":6:43: error: 'W' does not implement interface 'View': method 'area' has a mismatched signature — return type: required 'i64', impl 'void'"
+check_reject "box_take_param_mismatch" "$NEG/box_take_param_mismatch.sx" "parameter 'x': required 'string', impl 'i64'"
+check_reject "iface_bound_param_mismatch" "examples/protocols/interface-bound-refuses-parameter-type-mismatch.sx" "'Show' does not satisfy the bound 'NeedInt' on '\$T'"
+check_reject "field_index_immutable" "examples/diagnostics/field-index-immutable.sx" "cannot assign through constant"
+check_reject "const_write_rejected"  "examples/diagnostics/1162-diagnostics-const-write-rejected.sx" "cannot assign through constant"
+check_reject "named_return_must_set" "examples/types/0206-types-named-return-must-set.sx" "may be unset"
+check_reject "named_return_cond_unset" "examples/types/0208-types-named-return-conditional-unset.sx" "may be unset"
+check_reject "named_return_param_collision" "examples/types/0211-types-named-return-param-collision.sx" "collides with a parameter"
+check_reject "raw_make_any_non_ptr" "examples/diagnostics/1246-diagnostics-raw-make-any-data-pointer.sx" "@rawMakeAny expects a pointer"
+check_reject "variant_no_payload" "examples/diagnostics/variant-refuses-a-payload-that-does-not-fit-its-variant.sx" "carries no payload"
+check_reject "pack_non_conform" "$NEG/pack_non_conform.sx" "does not conform to"
+check_reject "host_inline_match_bad_variant" "examples/diagnostics/host-inline-match-arm-names-no-variant.sx" "this arm names no variant of 'target.OperatingSystem'"
+check_reject "host_inline_if_bad_variant" "examples/diagnostics/host-inline-if-unknown-variant-does-not-fold.sx" "cannot evaluate this module-scope \`inline if\` condition; it must fold to a compile-time constant"
+check_reject "host_arm_other_name" "examples/diagnostics/host-arm-qualified-by-another-name.sx" "this arm names no variant of 'target.OperatingSystem'"
+check_reject "host_arm_other_name_std" "examples/diagnostics/host-arm-qualified-by-another-name-with-std-imported.sx" "this arm names no variant of 'target.OperatingSystem'"
+check_reject "cross_file_private_scope_member" "examples/diagnostics/cross-file-private-scope-member.sx" "cannot use declaration as value: x"
+check_reject "alias_before_spread" "examples/diagnostics/alias-before-spread-does-not-resolve.sx" "undefined function: F"
+check_reject "qualified_alias_before_spread" "$NEG/qualified_alias_before_spread.sx" "undefined function: N"
+check_reject "alias_ordered_spread" "$NEG/alias_ordered_spread.sx" "spread target is not a scope or namespace"
+check_reject "at_comptime_not_value" "examples/diagnostics/the-comptime-scope-and-its-fs-scope-are-not-values.sx" "cannot use declaration as value: @comptime"
+
+root_cwd_rel="$(printf '%s' "$NEG/root_cwd_err.sx" | sed 's://*:/:g; s:^/::'):3:12:"
+set +e
+root_cwd_out="$(cd / && "$WORK/sx-boot" ir-bin --arch "$ARCH" "$NEG/root_cwd_err.sx" -o "$NEG/root_cwd_err.sir" 2>&1)"
+root_cwd_rc=$?
+set -e
+if [ "$root_cwd_rc" -eq 0 ] || [[ "$root_cwd_out" != *"$root_cwd_rel"* ]] || [[ "$root_cwd_out" == *"/$root_cwd_rel"* ]]; then
+    echo "FAIL [root_cwd_path]: rc=$root_cwd_rc out=$root_cwd_out (expected '$root_cwd_rel' without leading slash)" >&2
+    exit 1
+fi
+echo "selfhost_core_parity: root cwd path check OK"
+
+"$SX_BIN" run examples/comptime/host-os-ignores-a-program-operating-system-enum.sx >/dev/null
+"$WORK/sx-boot" build-native --arch "$ARCH" examples/comptime/host-os-ignores-a-program-operating-system-enum.sx -o "$NEG/host_no_target.$ARCH" >/dev/null
+echo "selfhost_core_parity: host enum without target.sx check OK"
+
+check_no_signal() {
+    local label="$1" require_zero="$2"
+    shift 2
+    local out="" rc=0
+    set +e
+    out="$("$@" 2>&1)"
+    rc=$?
+    set -e
+    if [ "$rc" -ge 128 ]; then
+        echo "FAIL [$label]: exited by signal (rc=$rc) out=$out" >&2
+        exit 1
+    fi
+    if [ "$require_zero" = "1" ] && [ "$rc" -ne 0 ]; then
+        echo "FAIL [$label]: rc=$rc out=$out (expected 0)" >&2
+        exit 1
+    fi
+}
+check_no_signal "epoll_ir_bin" 1 "$WORK/sx-boot" ir-bin --arch x86_64 examples/event/1633-event-epoll-bindings-linux.sx -o "$NEG/epoll_scope_realloc.sir"
+check_no_signal "epoll_build_native" 0 "$WORK/sx-boot" build-native --arch x86_64 examples/event/1633-event-epoll-bindings-linux.sx -o "$NEG/epoll_scope_realloc.x86_64"
+if [ "$(uname -s)" = "Darwin" ] && [ -f /usr/lib/libgmalloc.dylib ]; then
+    check_no_signal "epoll_ir_bin_gmalloc" 1 env DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib "$WORK/sx-boot" ir-bin --arch x86_64 examples/event/1633-event-epoll-bindings-linux.sx -o "$NEG/epoll_scope_realloc_gm.sir"
+    check_no_signal "epoll_build_native_gmalloc" 0 env DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib "$WORK/sx-boot" build-native --arch x86_64 examples/event/1633-event-epoll-bindings-linux.sx -o "$NEG/epoll_scope_realloc_gm.x86_64"
+fi
+echo "selfhost_core_parity: epoll relative-path no-signal check OK"
 
 EXTRA_DIR="$WORK/extra"
 mkdir -p "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle"
@@ -422,6 +696,34 @@ main :: () -> i32 {
     0
 }
 EOF
+cat > "$EXTRA_DIR/error_payload_view.sx" << 'EOF'
+@import "modules/std.sx";
+PayErr :: error { Bare; Code: i64; Msg: string; }
+fail :: (k: i64) -> (i64, !PayErr) {
+    if k == 0 { raise .Bare; }
+    if k == 1 { raise .Code{42}; }
+    if k == 2 { raise .Msg{"oops"}; }
+    return k;
+}
+main :: () -> i32 {
+    _ = fail(0) catch |e| {
+        p := @errorPayload(e);
+        print("bare={} {}\n", @typeName(p), e);
+        0
+    };
+    _ = fail(1) catch |e| {
+        p := @errorPayload(e);
+        print("code={} {} {}\n", @typeName(p), (p as? i64)?!, e);
+        0
+    };
+    _ = fail(2) catch |e| {
+        p := @errorPayload(e);
+        print("msg={} {} {}\n", @typeName(p), (p as? string)?!, e);
+        0
+    };
+    0
+}
+EOF
 cat > "$EXTRA_DIR/lambda_caller_site.sx" << 'EOF'
 @import "modules/std.sx";
 @import "modules/std/core.sx";
@@ -435,7 +737,77 @@ main :: () -> i32 {
     0
 }
 EOF
-mkdir -p "$EXTRA_DIR/iface_fn_call" "$EXTRA_DIR/ptr_alias" "$EXTRA_DIR/onbuild_inline_if"
+cat > "$EXTRA_DIR/private_bare_spread.sx" << 'EOF'
+@import "modules/std.sx";
+a :: scope {
+    private hidden :: () -> i64 { return 42; }
+}
+b :: scope {
+    ..a;
+    get :: () -> i64 { return hidden(); }
+}
+main :: () -> i32 {
+    print("{}\n", b.get());
+    0
+}
+EOF
+cat > "$EXTRA_DIR/spread_cycle_and_pinning.sx" << 'EOF'
+@import "modules/std.sx";
+a :: scope {
+    ..b;
+    va :: 1;
+    nested :: scope { k :: 7; }
+}
+b :: scope {
+    ..a;
+    vb :: 2;
+}
+outer :: scope {
+    inner :: scope {
+        ..outer;
+        v :: 9;
+    }
+}
+AliasNested :: a.nested;
+c :: scope { ..AliasNested; }
+main :: () -> i32 {
+    print("{} {} {} {}\n", a.vb, b.va, outer.inner.inner.v, c.k);
+    0
+}
+EOF
+cat > "$EXTRA_DIR/at_comptime_fs_open.sx" << 'EOF'
+@import "modules/std.sx";
+readOk :: () -> bool {
+    h := @comptime.fs.open("library/modules/std/target.sx", 0) catch { return false; };
+    _ = @comptime.fs.close(h) catch {};
+    true
+}
+OK :: @run readOk();
+main :: () -> i32 {
+    print("{}\n", OK);
+    0
+}
+EOF
+mkdir -p "$EXTRA_DIR/iface_fn_call" "$EXTRA_DIR/ptr_alias" "$EXTRA_DIR/onbuild_inline_if" "$EXTRA_DIR/deferred_inline_match"
+cat > "$EXTRA_DIR/deferred_inline_match/untaken.sx" << 'EOF'
+@error("untaken else was scanned");
+EOF
+cat > "$EXTRA_DIR/deferred_inline_match/deferred_inline_match.sx" << 'EOF'
+@import "modules/std.sx";
+MODE :: 2;
+inline match MODE {
+    case 2: {
+        pick :: () -> i64 { return 2; }
+    }
+    else: {
+        @import "untaken.sx";
+    }
+}
+main :: () -> i32 {
+    print("{}\n", pick());
+    0
+}
+EOF
 cat > "$EXTRA_DIR/iface_fn_call/a.sx" << 'EOF'
 Shape :: interface { area :: (self: *Self) -> i64; }
 EOF
@@ -510,6 +882,17 @@ onbuild_oracle_out="$("$SX_BIN" build "$EXTRA_DIR/onbuild_inline_if/main.sx" -o 
 onbuild_boot_out="$("$WORK/sx-boot" build "$EXTRA_DIR/onbuild_inline_if/main.sx" -o "$EXTRA_DIR/onbuild_inline_if/boot_out" 2>/dev/null)"
 if [ "$onbuild_boot_out" != "$onbuild_oracle_out" ] || [ "$onbuild_boot_out" != "survive-postlink linkFlags=1" ]; then
     echo "FAIL [onbuild_inline_if]: boot='$onbuild_boot_out' oracle='$onbuild_oracle_out'" >&2
+    exit 1
+fi
+
+cvar_oracle_bin="$EXTRA_DIR/oracle/1235-ffi-cvariadic-function-type"
+cvar_boot_bin="$EXTRA_DIR/1235-ffi-cvariadic-function-type.boot"
+sx_build examples/ffi/1235-ffi-cvariadic-function-type.sx "$cvar_oracle_bin"
+"$WORK/sx-boot" build examples/ffi/1235-ffi-cvariadic-function-type.sx -o "$cvar_boot_bin" >/dev/null
+cvar_oracle_out="$("$cvar_oracle_bin")"
+cvar_boot_out="$("$cvar_boot_bin")"
+if [ "$cvar_boot_out" != "$cvar_oracle_out" ]; then
+    echo "FAIL [1235-ffi-cvariadic-function-type]: boot='$cvar_boot_out' oracle='$cvar_oracle_out'" >&2
     exit 1
 fi
 
@@ -618,7 +1001,7 @@ set +e
 remap_err_union_out="$(SX_STDLIB_PATH="$REMAP_DIR/std" "$WORK/sx-boot" build "$REMAP_DIR/empty_err_union.sx" -o "$REMAP_DIR/empty_err_union_out" 2>"$REMAP_DIR/empty_err_union.err")"
 remap_err_union_rc=$?
 set -e
-if [ "$remap_err_union_rc" -ne 0 ] || [ "$remap_err_union_out" != "empty=E1 | E2 full=A1 | A2" ]; then
+if [ "$remap_err_union_rc" -ne 0 ] || [ "$remap_err_union_out" != "empty=error {} full=A1 | A2" ]; then
     echo "FAIL [build_opt_remap_empty_err_union]: rc=$remap_err_union_rc out='$remap_err_union_out' err='$(cat "$REMAP_DIR/empty_err_union.err")'" >&2
     exit 1
 fi
@@ -810,17 +1193,16 @@ sx_build "$REMAP_DIR/remap_unit.sx" "$REMAP_DIR/remap_unit"
 echo "selfhost_core_parity: build option remap checks OK"
 
 python3 - "$SX_BIN" "$WORK/sx-boot" "$ARCH" "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle" "$VM" "$REJECT_COUNT" \
-    "$EXTRA_DIR/alias_target_dedup.sx" "$EXTRA_DIR/lambda_caller_site.sx" \
+    "$EXTRA_DIR/alias_target_dedup.sx" "$EXTRA_DIR/error_payload_view.sx" "$EXTRA_DIR/lambda_caller_site.sx" \
+    "$EXTRA_DIR/private_bare_spread.sx" "$EXTRA_DIR/spread_cycle_and_pinning.sx" "$EXTRA_DIR/at_comptime_fs_open.sx" \
+    "$EXTRA_DIR/deferred_inline_match/deferred_inline_match.sx" \
     "$EXTRA_DIR/iface_fn_call/iface_fn_call_domain.sx" "$EXTRA_DIR/ptr_alias/ptr_alias_dedup.sx" <<'PY'
 import base64, io, json, os, platform, subprocess, sys, tarfile
 
-sx_bin, sx_boot, arch, elf_dir, oracle_dir, vm, reject_count, alias_dedup_src, lambda_site_src, iface_fn_src, ptr_alias_src = sys.argv[1:12]
+sx_bin, sx_boot, arch, elf_dir, oracle_dir, vm, reject_count = sys.argv[1:8]
+extra_cases = sys.argv[8:]
 sfx = "." + arch
-cases = [
-    alias_dedup_src,
-    lambda_site_src,
-    iface_fn_src,
-    ptr_alias_src,
+cases = extra_cases + [
     "examples/modules/0707-modules-import-dir-scan-order.sx",
     "examples/protocols/0900-protocols-head-filters-nonprotocol-authors.sx",
     "examples/memory/0887-memory-context-extend-basic.sx",
@@ -828,6 +1210,7 @@ cases = [
     "examples/basic/2841-basic-slice-header-word-place.sx",
     "examples/basic/2139-basic-match-header.sx",
     "examples/basic/2065-basic-whitespace-is-syntax.sx",
+    "examples/basic/2076-basic-pure-failable-body-forms.sx",
     "examples/basic/an-inferred-return-reads-a-return-inside-an-expression.sx",
     "examples/types/type-defaults-to-void.sx",
     "examples/types/generic-struct-sets-its-default-through-impl-default.sx",
@@ -835,22 +1218,83 @@ cases = [
     "examples/types/impl-default-receives-destination-slot-address.sx",
     "examples/types/an-impl-default-runs-on-each-slot-it-initializes.sx",
     "examples/types/a-self-block-runs-on-the-slot-its-literal-built.sx",
+    "examples/types/global-any-null-and-default-compare-as-null.sx",
+    "examples/types/anonymous-struct-coercion-is-positional.sx",
+    "examples/types/0104-types-union.sx",
+    "examples/types/0118-types-type-all-interactions.sx",
+    "examples/types/0121-types-types.sx",
+    "examples/types/0166-types-union-promoted-member-lvalue.sx",
+    "examples/types/0180-types-struct-const-globals.sx",
+    "examples/types/0182-types-cast-compound-types.sx",
+    "examples/types/0205-types-named-return-locals.sx",
+    "examples/types/0207-types-named-return-defaults.sx",
+    "examples/types/0210-types-multi-return-name-order.sx",
+    "examples/types/0218-types-multi-return-generic-named.sx",
+    "examples/types/0860-types-any-field-view-aliasing.sx",
+    "examples/types/0861-types-any-receiver-field-views.sx",
+    "examples/types/0862-types-any-element-stride-views.sx",
+    "examples/types/0863-types-any-raw-store-roundtrip.sx",
+    "examples/types/0864-types-any-print-walker.sx",
+    "examples/types/0870-types-len-of-a-type.sx",
+    "examples/types/0871-types-runtime-variant-reflection.sx",
+    "examples/types/2242-types-boxed-value-views.sx",
+    "examples/types/2248-types-boxed-optional-inner.sx",
+    "examples/types/2301-types-enum-tag.sx",
+    "examples/types/2392-types-any-semantic-integer-read.sx",
+    "examples/types/2393-types-any-typed-storage.sx",
+    "examples/types/2864-types-untyped-shift-takes-context-type.sx",
+    "examples/types/a-field-the-literal-supplies-needs-no-default.sx",
+    "examples/types/a-part-index-of-a-narrower-integer-type-selects-that-part.sx",
+    "examples/types/any-element-boxes-a-concrete-receiver.sx",
+    "examples/types/named-return-slots-synthesize-after-control-tail.sx",
+    "examples/types/negated-zero-float-keeps-its-sign-bit.sx",
+    "examples/types/open-ended-slice-of-terminated-array-keeps-its-sentinel.sx",
+    "examples/types/unterminated-array-decays-to-many-pointer-at-call.sx",
+    "examples/protocols/0408-protocols-optional-protocol.sx",
+    "examples/protocols/0880-protocols-optional-view-dispatch.sx",
+    "examples/protocols/0883-protocols-view-dispatch-arg-targets.sx",
+    "examples/protocols/0898-protocols-qualified-alias-abi.sx",
+    "examples/protocols/1635-protocols-erasure-lvalue-single-eval.sx",
     "examples/protocols/2922-protocols-interface-call-passes-a-small-aggregate.sx",
     "examples/protocols/2128-protocols-void-param-pointer-sources.sx",
     "examples/protocols/0824-protocols-same-name-method-wrapped-own-wins.sx",
+    "examples/protocols/interface-erasure-reads-module-alias-past-local-shadow.sx",
+    "examples/protocols/inferred-impl-return-reads-param-field-and-local.sx",
     "examples/generics/2837-generics-optional-parameter-binds-payload.sx",
     "examples/generics/declarations-nested-in-a-generic-read-its-parameter.sx",
     "examples/generics/called-function-reads-its-file-over-generic-caller-parameter.sx",
+    "examples/comptime/2080-comptime-inline-body-exit-shapes.sx",
+    "examples/comptime/2260-comptime-host-value-read.sx",
     "examples/comptime/inline-for-over-types-declares-a-body-local-function-for-each-type.sx",
     "examples/comptime/run-returns-vector-with-its-lanes.sx",
+    "examples/comptime/variant-builds-the-enum-value-a-reflected-index-names.sx",
+    "examples/closures/0302-closures-closures.sx",
     "examples/closures/0306-closures-closure-env-routes-through-context-allocator.sx",
+    "examples/closures/0309-closures-literal-as-bare-fn-param.sx",
+    "examples/closures/0314-closures-capture-failable-call.sx",
     "examples/closures/0325-closures-pipe-literal.sx",
+    "examples/closures/callable-bound-lambda-hands-back-its-tail.sx",
+    "examples/closures/a-pure-failable-lambda-returns-its-match-tail-error.sx",
     "examples/optionals/2259-optionals-terminated-slice-field-layout.sx",
+    "examples/optionals/2697-optionals-an-optional-slice-is-the-size-of-the-slice.sx",
+    "examples/optionals/optional-to-optional-conversion-copies-payload.sx",
+    "examples/optionals/an-optional-destination-types-the-operands-of-an-operator-as-its-payload.sx",
+    "examples/packs/0528-packs-protocol-pack-methods.sx",
     "examples/packs/a-slice-variadic-converts-each-argument-to-its-element.sx",
     "examples/errors/1029-errors-failable-default-chain-propagate.sx",
     "examples/errors/1026-errors-failable-main.sx",
     "examples/errors/1033-errors-caller-site.sx",
+    "examples/errors/1036-errors-failable-smoke.sx",
+    "examples/errors/1040-errors-failable-closure-composition.sx",
+    "examples/errors/an-error-set-with-no-members-is-the-empty-set.sx",
     "examples/modules/2088-modules-namespaced-site-names-its-module.sx",
+    "examples/modules/2797-modules-spread-surfaces.sx",
+    "examples/modules/2798-modules-spread-parent-identity.sx",
+    "examples/modules/2900-modules-hashmap-slice-keys-hash-by-content.sx",
+    "examples/modules/own-declaration-hides-flat-import-of-another-kind.sx",
+    "examples/modules/qualified-alias-layered-scope.sx",
+    "examples/modules/qualified-alias-through-scope-spread.sx",
+    "examples/modules/same-file-private-scope-members-resolve-qualified.sx",
 ]
 
 oracle_results = {}
@@ -963,9 +1407,10 @@ def compile_one(item):
     sf = os.path.join(exp_dir, base + ".stderr")
     of = os.path.join(exp_dir, base + ".stdout")
     exp_rc = int(open(ef).read().strip()) if (os.path.exists(ef) and open(ef).read().strip()) else 0
+    exp_err = open(sf).read().strip() if os.path.exists(sf) else ""
     oracle_built = False
     oracle_bin = os.path.join(oracle_dir, key)
-    if exp_rc != 0 or os.path.exists(sf):
+    if exp_rc != 0 or exp_err:
         rp = subprocess.run([sx_bin, "build", src, "-o", oracle_bin], capture_output=True, text=True, timeout=30)
         oracle_built = True
         if rp.returncode != 0:
