@@ -565,6 +565,15 @@ EOF
     if xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1; then
         SDKROOT="$WORK/cimport_checks/no_such_sdk" CLANG="$WORK/cimport_checks/clang_nocfg.sh" \
             "$WORK/sx-boot" emit-ll --target ios-sim "$WORK/cimport_checks/stbi_probe.sx" -o "$WORK/cimport_checks/stbi_iossim.ll"
+        : > "$WORK/cimport_checks/xcrun_calls.log"
+        env -u SDKROOT PATH="$WORK/cimport_checks/xcrun_bin:$PATH" CLANG="$WORK/cimport_checks/clang_nocfg.sh" \
+            "$WORK/sx-boot" build --no-cache --target ios-sim \
+            "$WORK/cimport_checks/stdio_use.sx" -o "$WORK/cimport_checks/stdio_iossim_bin"
+        ios_xcrun_cnt="$(wc -l < "$WORK/cimport_checks/xcrun_calls.log" | tr -d ' ')"
+        if [ "$ios_xcrun_cnt" -ne 1 ]; then
+            echo "FAIL [cimport ios-sim xcrun cache]: expected 1 xcrun call across header parse + C compile + link, got $ios_xcrun_cnt" >&2
+            exit 1
+        fi
     fi
     if [ -n "${ANDROID_NDK_HOME:-}" ] || [ -n "${ANDROID_NDK_ROOT:-}" ] || [ -d "$HOME/Library/Android/sdk/ndk" ]; then
         CLANG="$WORK/cimport_checks/clang_nocfg.sh" \
