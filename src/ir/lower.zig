@@ -2837,19 +2837,6 @@ pub const Lowering = struct {
         return self.module.types.internString(self.current_source_file orelse "");
     }
 
-    /// Fixed-array dimension hook for `TypeResolver.resolveCompound`. A literal
-    /// `[16]T` and a named-const `N :: 16; [N]T` must resolve to the SAME length:
-    /// the dimension folds to a compile-time integer (looked up in the comptime /
-    /// value / module-const tables the stateful lowering owns) and is narrowed to
-    /// `u32` through the single range-checked `program_index.foldDimU32` — never a
-    /// bare `@intCast`, so an oversized-but-valid `i64` dim (`[5_000_000_000]`)
-    /// diagnoses instead of panicking the compiler. A dimension that
-    /// isn't a compile-time integer (or doesn't fit a `u32`) is a hard error:
-    /// emit a diagnostic so the driver aborts (`hasErrors()`), then return a
-    /// harmless `0` so body lowering finishes without touching the `.unresolved`
-    /// sentinel (which would `@panic` in `sizeOf` mid-lowering, before the
-    /// diagnostic surfaces). The diagnostic — not the returned length — is what
-    /// guarantees no garbage ships.
     pub fn refuseInferredArrayLength(self: *Lowering, span: ast.Span) void {
         if (self.diagnostics) |d|
             d.add(.err, "inferred array length '[_]' needs an array literal or an initialized binding", span);
@@ -2883,6 +2870,19 @@ pub const Lowering = struct {
         }
     }
 
+    /// Fixed-array dimension hook for `TypeResolver.resolveCompound`. A literal
+    /// `[16]T` and a named-const `N :: 16; [N]T` must resolve to the SAME length:
+    /// the dimension folds to a compile-time integer (looked up in the comptime /
+    /// value / module-const tables the stateful lowering owns) and is narrowed to
+    /// `u32` through the single range-checked `program_index.foldDimU32` — never a
+    /// bare `@intCast`, so an oversized-but-valid `i64` dim (`[5_000_000_000]`)
+    /// diagnoses instead of panicking the compiler. A dimension that
+    /// isn't a compile-time integer (or doesn't fit a `u32`) is a hard error:
+    /// emit a diagnostic so the driver aborts (`hasErrors()`), then return a
+    /// harmless `0` so body lowering finishes without touching the `.unresolved`
+    /// sentinel (which would `@panic` in `sizeOf` mid-lowering, before the
+    /// diagnostic surfaces). The diagnostic — not the returned length — is what
+    /// guarantees no garbage ships.
     pub fn resolveArrayLen(self: *Lowering, len_node: *const Node) ?u32 {
         const result = program_index_mod.foldDimU32(len_node, self, 0);
         if (result == .ok) return result.ok;
