@@ -1699,6 +1699,7 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
                         self.restoreLexicalContext(saved_global_src);
                     }
                     if (global_info) |gi| {
+                        if (gi.poisoned) return self.poison(.unresolved);
                         var obj_ty = self.selectedGlobalType(sel.author, gi);
                         var obj = self.builder.emit(.{ .global_get = gi.id }, obj_ty);
                         if (!obj_ty.isBuiltin() and self.module.types.get(obj_ty) == .pointer) {
@@ -4756,7 +4757,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
             // same-named one.
             if (self.lookupGlobal(id.name)) |gi| {
                 switch (self.selectGlobalAuthor(id.name)) {
-                    .resolved => |g| break :blk self.builder.emit(.{ .global_get = g.id }, g.ty),
+                    .resolved => |g| break :blk if (g.poisoned) self.poison(.unresolved) else self.builder.emit(.{ .global_get = g.id }, g.ty),
                     .not_a_global => {},
                     .ambiguous => {
                         if (self.diagnostics) |d|
@@ -4767,7 +4768,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                         if (self.bareNameMissWaits(id.name)) break :blk self.awaiting(.unresolved);
                         break :blk self.emitNotVisible(id.name, node.span);
                     },
-                    .untracked => break :blk self.builder.emit(.{ .global_get = gi.id }, gi.ty),
+                    .untracked => break :blk if (gi.poisoned) self.poison(.unresolved) else self.builder.emit(.{ .global_get = gi.id }, gi.ty),
                 }
             }
             // Check module-level value constants (e.g. AF_INET :i32: 2)
@@ -5005,6 +5006,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 }
                 // address_of(global) → emit global_addr (pointer to global, not load)
                 if (self.resolveGlobalRef(id_name, node.span)) |gi| {
+                    if (gi.poisoned) break :blk self.poison(.unresolved);
                     const ptr_ty = self.module.types.ptrTo(gi.ty);
                     break :blk self.builder.emit(.{ .global_addr = gi.id }, ptr_ty);
                 }
@@ -5012,15 +5014,19 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 // not a storage-backed array/struct const — those resolve above).
                 // Same defect as the local case: without storage, `@FORTY` would
                 // become `inttoptr (i64 <value> to ptr)`. Diagnose.
-                if (self.program_index.lookup(.module_const, id_name) != null) {
-                    switch (self.selectModuleConst(id_name)) {
-                        .resolved, .ambiguous, .none => {
-                            if (self.diagnostics) |d|
-                                d.addFmt(.err, node.span, "cannot take the address of constant '{s}' — a scalar '::' constant has no storage (use a '=' variable or a local copy for mutable data)", .{id_name});
-                            const const_ty = self.inferExprType(uop.operand);
-                            break :blk self.poison(if (const_ty == .unresolved) .unresolved else self.module.types.ptrTo(const_ty));
-                        },
-                        .own_opaque, .not_a_const => {},
+                if (self.program_index.lookup(.module_const, id_name)) |ci_global| {
+                    const poisoned: ?bool = switch (self.selectModuleConst(id_name)) {
+                        .resolved => |sel| sel.info.poisoned,
+                        .ambiguous => false,
+                        .none => ci_global.poisoned,
+                        .own_opaque, .not_a_const => null,
+                    };
+                    if (poisoned) |is_poisoned| {
+                        if (is_poisoned) break :blk self.poison(.unresolved);
+                        if (self.diagnostics) |d|
+                            d.addFmt(.err, node.span, "cannot take the address of constant '{s}' — a scalar '::' constant has no storage (use a '=' variable or a local copy for mutable data)", .{id_name});
+                        const const_ty = self.inferExprType(uop.operand);
+                        break :blk self.poison(if (const_ty == .unresolved) .unresolved else self.module.types.ptrTo(const_ty));
                     }
                 }
             }
@@ -5277,6 +5283,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 };
             }
             if (self.lookupGlobal(te.name)) |gi| {
+                if (gi.poisoned) break :blk self.poison(.unresolved);
                 break :blk self.builder.emit(.{ .global_get = gi.id }, gi.ty);
             }
             // Type literal in expression position → first-class

@@ -672,6 +672,7 @@ pub fn foldFieldInt(self: *Lowering, node: *const Node, frame: ?*const ConstFold
 }
 
 fn constSelectedValue(self: *Lowering, name: []const u8, sel: SelectedConst, expected_ty: TypeId, frame: ?*const ConstFoldFrame) ?inst_mod.ConstantValue {
+    if (sel.info.poisoned) return null;
     if (constFoldFrameContains(frame, name, sel.environment)) return null;
     const f = ConstFoldFrame{ .name = name, .environment = sel.environment, .parent = frame };
     const pin = self.pinConstValue(sel.info.value, sel.environment);
@@ -1140,12 +1141,14 @@ fn evalComptimeConditionDepth(self: *Lowering, node: *const Node, depth: u32) ?b
         // Only a bool-shaped fold counts; anything else stays runtime.
         .identifier => |id| switch (self.selectModuleConst(id.name)) {
             .resolved => |sel| {
+                if (sel.info.poisoned) return null;
                 const restore = self.pinConstValue(sel.info.value, sel.environment);
                 defer restore.unpin();
                 return evalComptimeConditionDepth(self, sel.info.value, depth + 1);
             },
             .none => {
                 const info = self.program_index.lookup(.module_const, id.name) orelse return null;
+                if (info.poisoned) return null;
                 return evalComptimeConditionDepth(self, info.value, depth + 1);
             },
             .own_opaque, .not_a_const, .ambiguous => return null,
@@ -4072,6 +4075,7 @@ pub fn foldQualifiedConstFloat(self: *Lowering, ns: []const u8, field: []const u
 /// division exactly as a bare `K / 3` is.
 pub fn qualifiedConstIsFloatTyped(self: *Lowering, ns: []const u8, field: []const u8, frame: ?*const ConstFoldFrame) bool {
     const sel = self.selectQualifiedConst(ns, field) orelse return false;
+    if (sel.info.poisoned) return false;
     if (constFoldFrameContains(frame, field, sel.environment)) return false;
     if (program_index_mod.isFloatConstType(sel.info.ty)) return true;
     var f = ConstFoldFrame{ .name = field, .environment = sel.environment, .parent = frame };
@@ -4155,6 +4159,7 @@ pub fn foldSourceConstFloat(self: *Lowering, name: []const u8, frame: ?*const Co
 pub fn sourceConstIsFloatTyped(self: *Lowering, name: []const u8, frame: ?*const ConstFoldFrame) bool {
     return switch (self.selectModuleConst(name)) {
         .resolved => |sel| {
+            if (sel.info.poisoned) return false;
             if (constFoldFrameContains(frame, name, sel.environment)) return false;
             if (program_index_mod.isFloatConstType(sel.info.ty)) return true;
             var f = ConstFoldFrame{ .name = name, .environment = sel.environment, .parent = frame };

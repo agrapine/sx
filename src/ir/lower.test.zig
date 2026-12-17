@@ -4758,3 +4758,51 @@ test "inferred array length lowers to concrete fixed arrays and rejects invalid 
         try std.testing.expect(diagnostics.hasErrors());
     }
 }
+
+test "inferred array length spread cycles report the cycle" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const cases = [_]struct {
+        src: [:0]const u8,
+        expected: []const u8,
+        forbidden: []const u8,
+    }{
+        .{
+            .src = "G :: [_]i32{ ..G, 3 };\nmain :: () -> i32 { G[0] }",
+            .expected = "constant 'G' depends on itself",
+            .forbidden = "literal spread requires",
+        },
+        .{
+            .src = "G : [_]i32 : .{ ..H, 3 };\nH : [_]i32 : .{ ..G, 3 };\nmain :: () -> i32 { G[0] }",
+            .expected = "constant 'G' depends on itself",
+            .forbidden = "literal spread requires",
+        },
+        .{
+            .src = "V : [_]i32 = .{ ..V, 1 };\nmain :: () -> i32 { V[0] }",
+            .expected = "constant 'V' depends on itself",
+            .forbidden = "must be initialized by a compile-time constant",
+        },
+        .{
+            .src = "SL : []i32 = .[1, 2];\nG :: [_]i32{ ..H, 3 };\nH :: [_]i32{ ..SL };\nmain :: () -> i32 { G[0] }",
+            .expected = "literal spread requires a pack, struct or fixed-length array value",
+            .forbidden = "depends on itself",
+        },
+    };
+
+    for (cases) |c| {
+        var p = try parser.Parser.init(alloc, c.src);
+        const root = try p.parse();
+        var module = ir_mod.Module.init(alloc);
+        defer module.deinit();
+        var diagnostics = errors.DiagnosticList.init(alloc, c.src, "cycle.sx");
+        var lowering = Lowering.init(&module);
+        lowering.diagnostics = &diagnostics;
+        lowering.lowerRoot(root);
+        try std.testing.expectEqual(@as(usize, 1), diagnostics.errorCount());
+        const msg = diagnostics.items.items[0].message;
+        try std.testing.expect(std.mem.indexOf(u8, msg, c.expected) != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, c.forbidden) == null);
+    }
+}
