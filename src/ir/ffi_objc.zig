@@ -358,9 +358,7 @@ pub const ObjcLowering = struct {
                 // Orthogonal to ARC kind.
             } else if (std.mem.eql(u8, mod, "nonatomic") or std.mem.eql(u8, mod, "atomic")) {
                 // Atomicity does not affect ARC kind.
-            } else if (std.mem.eql(u8, mod, "getter") or std.mem.eql(u8, mod, "setter") or
-                std.mem.startsWith(u8, mod, "getter(") or std.mem.startsWith(u8, mod, "setter("))
-            {
+            } else if (std.mem.eql(u8, mod, "getter") or std.mem.eql(u8, mod, "setter")) {
                 // Selector overrides do not affect ARC kind.
             } else {
                 invalid = true;
