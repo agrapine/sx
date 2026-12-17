@@ -134,7 +134,11 @@ sema_decl :: scope {
             }
             else: {}
         }
-        if opTy := inferNodeType(ctx, modId, scopeId, spInner, subst) {
+        opTyOpt := inferNodeType(ctx, modId, scopeId, spInner, subst);
+        if opTyOpt == null {
+            opTyOpt = sema_call.inferTypeOfExpr(ctx, modId, scopeId, spInner, subst);
+        }
+        if opTy := opTyOpt {
             tt := *ctx.irMod.types;
             k := tt.kindOf(opTy);
             if k == .array {
@@ -1316,6 +1320,59 @@ sema_decl :: scope {
         }
     }
 
+    private tryBuildConstArrayElems :: (
+        ctx: *sema_ctx.SemaCtx,
+        modId: u32,
+        scopeId: u32,
+        nid: ast.NodeId,
+        ty: u32,
+        elemNodes: []ast.NodeId,
+        subst: *sema_ctx.TypeSubst,
+    ) -> ConstAggRes {
+        tt := *ctx.irMod.types;
+        tr := tt.types.items[ty];
+        tree := ctx.treeOf(modId);
+        agg := sir.ConstVal{ tag = .aggregate };
+        needsOpt := false;
+        ei : i64 = 0;
+        while ei < elemNodes.len {
+            en := elemNodes[ei];
+            isSp := false;
+            spInner : ast.NodeId = 0;
+            match tree.nodes.items[en].data {
+                case .spread_expr: |inner| { isSp = true; spInner = inner; }
+                else: {}
+            }
+            if isSp {
+                if !appendConstSpreadElems(ctx, modId, scopeId, spInner, tr.elemTy, subst, *agg, *needsOpt) {
+                    return .not_const;
+                }
+                ei += 1;
+                continue;
+            }
+            match tryBuildConstAggregateWithSubst(ctx, modId, scopeId, en, tr.elemTy, subst) {
+                case .ok: |ecv| { agg.elems.append(ecv); }
+                case .needs_opt_init: {
+                    agg.elems.append(sir.ConstVal{ tag = .zeroinit });
+                    needsOpt = true;
+                }
+                case .not_const: return .not_const;
+            }
+            ei += 1;
+        }
+        if agg.elems.len != (tr.count as i64) {
+            ctx.setErrAt(modId, nid, "array initializer length does not match declared array dimension");
+            return .not_const;
+        }
+        if tr.kind == .array {
+            if sent := tt.meta.items[ty].sentinel {
+                agg.elems.append(sir.ConstVal{ tag = .int, intVal = sent });
+            }
+        }
+        if needsOpt { return .needs_opt_init; }
+        return .ok(agg);
+    }
+
     tryBuildConstAggregate :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, ty: u32) -> ConstAggRes {
         emptySub := sema_ctx.TypeSubst{};
         return tryBuildConstAggregateWithSubst(ctx, modId, scopeId, nid, ty, *emptySub);
@@ -1585,43 +1642,23 @@ sema_decl :: scope {
                         ctx.setErrAt(modId, nid, concat("'.{ }' is a struct literal, and '", concat(tt.formatTypeName(ty), "' is not a struct")));
                         return .not_const;
                     }
-                    agg := sir.ConstVal{ tag = .aggregate };
-                    needsOpt := false;
+                    elemNodes := List(ast.NodeId).withCapacity(sl.field_inits.len as i64);
+                    defer elemNodes.deinit();
                     ii : u32 = 0;
                     while ii < sl.field_inits.len {
                         fin := tree.fieldInits.items[sl.field_inits.start + ii];
-                        isSp := false;
-                        spInner : ast.NodeId = 0;
-                        match tree.nodes.items[fin.value].data {
-                            case .spread_expr: |inner| { isSp = true; spInner = inner; }
-                            else: {}
-                        }
-                        if isSp {
-                            if !appendConstSpreadElems(ctx, modId, scopeId, spInner, tr.elemTy, subst, *agg, *needsOpt) {
-                                return .not_const;
+                        if fin.name != null and !fin.was_shorthand {
+                            if sp := fin.name_span {
+                                ctx.setErrAtLoc(modId, sp.line, sp.col, "cannot use a named field initializer in an array literal");
+                            } else {
+                                ctx.setErrAt(modId, fin.value, "cannot use a named field initializer in an array literal");
                             }
-                            ii += 1;
-                            continue;
+                            return .not_const;
                         }
-                        match tryBuildConstAggregateWithSubst(ctx, modId, scopeId, fin.value, tr.elemTy, subst) {
-                            case .ok: |ecv| { agg.elems.append(ecv); }
-                            case .needs_opt_init: {
-                                agg.elems.append(sir.ConstVal{ tag = .zeroinit });
-                                needsOpt = true;
-                            }
-                            case .not_const: return .not_const;
-                        }
+                        elemNodes.append(fin.value);
                         ii += 1;
                     }
-                    if agg.elems.len != (tr.count as i64) {
-                        ctx.setErrAt(modId, nid, "array initializer length does not match declared array dimension");
-                        return .not_const;
-                    }
-                    if sent := tt.meta.items[ty].sentinel {
-                        agg.elems.append(sir.ConstVal{ tag = .int, intVal = sent });
-                    }
-                    if needsOpt { return .needs_opt_init; }
-                    return .ok(agg);
+                    return tryBuildConstArrayElems(ctx, modId, scopeId, nid, ty, elemNodes.items, subst);
                 }
                 if tr.kind != .struct_ty { return .not_const; }
                 if !structLiteralMatchesTargetType(ctx, modId, scopeId, sl, ty, subst) { return .not_const; }
@@ -1707,43 +1744,9 @@ sema_decl :: scope {
                                 ctx.setErrAt(modId, nid, concat("'.{ }' is a struct literal, and '", concat(tt.formatTypeName(ty), "' is not a struct")));
                                 return .not_const;
                             }
-                            agg := sir.ConstVal{ tag = .aggregate };
-                            needsOpt := false;
-                            ii : u32 = 0;
-                            while ii < bk.stmts.len {
-                                sn := tree.nodeIds.items[bk.stmts.start + ii];
-                                isSp := false;
-                                spInner : ast.NodeId = 0;
-                                match tree.nodes.items[sn].data {
-                                    case .spread_expr: |inner| { isSp = true; spInner = inner; }
-                                    else: {}
-                                }
-                                if isSp {
-                                    if !appendConstSpreadElems(ctx, modId, scopeId, spInner, tr.elemTy, subst, *agg, *needsOpt) {
-                                        return .not_const;
-                                    }
-                                    ii += 1;
-                                    continue;
-                                }
-                                match tryBuildConstAggregateWithSubst(ctx, modId, scopeId, sn, tr.elemTy, subst) {
-                                    case .ok: |ecv| { agg.elems.append(ecv); }
-                                    case .needs_opt_init: {
-                                        agg.elems.append(sir.ConstVal{ tag = .zeroinit });
-                                        needsOpt = true;
-                                    }
-                                    case .not_const: return .not_const;
-                                }
-                                ii += 1;
-                            }
-                            if agg.elems.len != (tr.count as i64) {
-                                ctx.setErrAt(modId, nid, "array initializer length does not match declared array dimension");
-                                return .not_const;
-                            }
-                            if sent := tt.meta.items[ty].sentinel {
-                                agg.elems.append(sir.ConstVal{ tag = .int, intVal = sent });
-                            }
-                            if needsOpt { return .needs_opt_init; }
-                            return .ok(agg);
+                            start := bk.stmts.start as i64;
+                            end := start + (bk.stmts.len as i64);
+                            return tryBuildConstArrayElems(ctx, modId, scopeId, nid, ty, tree.nodeIds.items[start..end], subst);
                         }
                         else: return .not_const;
                     }
@@ -1868,45 +1871,9 @@ sema_decl :: scope {
                     return .ok(agg);
                 }
                 if tr.kind != .array and tr.kind != .vector { return .not_const; }
-                agg := sir.ConstVal{ tag = .aggregate };
-                needsOpt := false;
-                ei : u32 = 0;
-                while ei < al.elements.len {
-                    en := tree.nodeIds.items[(al.elements.start + ei) as i64];
-                    isSp := false;
-                    spInner : ast.NodeId = 0;
-                    match tree.nodes.items[en].data {
-                        case .spread_expr: |inner| { isSp = true; spInner = inner; }
-                        else: {}
-                    }
-                    if isSp {
-                        if !appendConstSpreadElems(ctx, modId, scopeId, spInner, tr.elemTy, subst, *agg, *needsOpt) {
-                            return .not_const;
-                        }
-                        ei += 1;
-                        continue;
-                    }
-                    match tryBuildConstAggregateWithSubst(ctx, modId, scopeId, en, tr.elemTy, subst) {
-                        case .ok: |ecv| { agg.elems.append(ecv); }
-                        case .needs_opt_init: {
-                            agg.elems.append(sir.ConstVal{ tag = .zeroinit });
-                            needsOpt = true;
-                        }
-                        case .not_const: return .not_const;
-                    }
-                    ei += 1;
-                }
-                if agg.elems.len != (tr.count as i64) {
-                    ctx.setErrAt(modId, nid, "array initializer length does not match declared array dimension");
-                    return .not_const;
-                }
-                if tr.kind == .array {
-                    if sent := tt.meta.items[ty as i64].sentinel {
-                        agg.elems.append(sir.ConstVal{ tag = .int, intVal = sent });
-                    }
-                }
-                if needsOpt { return .needs_opt_init; }
-                return .ok(agg);
+                start := al.elements.start as i64;
+                end := start + (al.elements.len as i64);
+                return tryBuildConstArrayElems(ctx, modId, scopeId, nid, ty, tree.nodeIds.items[start..end], subst);
             }
             else: {
                 cv := sema_ct.evalConstInDeclScope(ctx, modId, scopeId, nid, subst);
