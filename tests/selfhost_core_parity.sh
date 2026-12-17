@@ -1432,6 +1432,20 @@ main :: () -> i32 {
 }
 EOF
 
+cat > "$EXTRA_DIR/infer_error_return_block.sx" << 'EOF'
+@import "modules/std.sx";
+E :: error { Bad; }
+pass :: () -> (i64, !E) { return 41; }
+f :: (x: i64) -> (i64, !E) {
+    v := if x > 0 then { y := try pass(); y } else 3;
+    return v;
+}
+main :: () -> i32 {
+    print("{} {}\n", f(1) catch 0, f(0) catch 0);
+    0
+}
+EOF
+
 cat > "$EXTRA_DIR/buildblock_default_only_iface.sx" << 'EOF'
 @import "modules/std.sx";
 Named :: interface { tag :: (self: *Self) -> i64 { 7 } }
@@ -1991,7 +2005,7 @@ python3 - "$SX_BIN" "$WORK/sx-boot" "$ARCH" "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle"
     "$EXTRA_DIR/field_default_import_order/field_default_import_order.sx" \
     "$EXTRA_DIR/deferred_inline_match/deferred_inline_match.sx" \
     "$EXTRA_DIR/iface_fn_call/iface_fn_call_domain.sx" "$EXTRA_DIR/ptr_alias/ptr_alias_dedup.sx" \
-    "$EXTRA_DIR/xx_targets.sx" "$EXTRA_DIR/local_context_shadow.sx" "$EXTRA_DIR/generic_branch_native.sx" "$EXTRA_DIR/buildblock_default_only_iface.sx" <<'PY'
+    "$EXTRA_DIR/xx_targets.sx" "$EXTRA_DIR/local_context_shadow.sx" "$EXTRA_DIR/generic_branch_native.sx" "$EXTRA_DIR/infer_error_return_block.sx" "$EXTRA_DIR/buildblock_default_only_iface.sx" <<'PY'
 import base64, io, json, os, platform, subprocess, sys, tarfile
 
 sx_bin, sx_boot, arch, elf_dir, oracle_dir, vm, reject_count = sys.argv[1:8]
