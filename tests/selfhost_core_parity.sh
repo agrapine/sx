@@ -1880,6 +1880,7 @@ cases = extra_cases + [
     "examples/types/a-global-default-reads-through-a-deep-call-chain-with-extern.sx",
     "examples/types/a-global-default-reads-through-a-destructured-tuple-with-extern.sx",
     "examples/types/a-global-default-reads-through-a-picked-array-element-with-extern.sx",
+    "examples/types/a-global-default-reads-through-a-stdlib-closure-argument-with-extern.sx",
     "examples/types/a-global-default-reads-through-address-and-calls-extern.sx",
     "examples/types/a-global-default-reads-through-an-array-element-with-extern.sx",
     "examples/types/a-global-default-runs-on-the-global.sx",
