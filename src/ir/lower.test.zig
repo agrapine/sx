@@ -4673,10 +4673,22 @@ test "inferred array length lowers to concrete fixed arrays and rejects invalid 
             \\ZBYTES : [_:0]u8 : "hi";
             \\BASE : [_]i32 : .[1, 2];
             \\EXT : [_]i32 : .[ ..BASE, 3, 4 ];
+            \\RUN_ELEM :: @run {
+            \\    x : [_]u8 = .[1, 3];
+            \\    x[1]
+            \\};
+            \\RUN_ARR :: @run {
+            \\    s : [_]u8 = "ab";
+            \\    s
+            \\};
+            \\pick :: () -> $R {
+            \\    x : [_]u8 = .[4, 9];
+            \\    return x[1];
+            \\}
             \\main :: () -> i64 {
             \\    a := [_]u8.[1, 2, 3];
             \\    b : [_]u8 = a;
-            \\    BYTES.len + ZBYTES.len + EXT.len + b.len
+            \\    BYTES.len + ZBYTES.len + EXT.len + b.len + (RUN_ELEM as i64) + RUN_ARR.len + (pick() as i64)
             \\}
         ;
         var p = try parser.Parser.init(alloc, src);
@@ -4705,6 +4717,12 @@ test "inferred array length lowers to concrete fixed arrays and rejects invalid 
         try std.testing.expect(ext_info == .array);
         try std.testing.expectEqual(@as(u32, 4), ext_info.array.length);
         try std.testing.expectEqual(TypeId.i32, ext_info.array.element);
+
+        try std.testing.expectEqual(TypeId.u8, lowering.program_index.lookup(.global, "RUN_ELEM").?.ty);
+        const run_arr_info = module.types.get(lowering.program_index.lookup(.global, "RUN_ARR").?.ty);
+        try std.testing.expect(run_arr_info == .array);
+        try std.testing.expectEqual(@as(u32, 2), run_arr_info.array.length);
+        try std.testing.expectEqual(TypeId.u8, run_arr_info.array.element);
     }
 
     const bad_sources = [_][:0]const u8{

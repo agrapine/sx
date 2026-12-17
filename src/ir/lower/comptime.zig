@@ -4425,8 +4425,10 @@ pub fn authorGlobal(self: *Lowering, author: resolver_mod.RawAuthor) ?program_in
 pub fn selectedGlobalType(self: *Lowering, author: resolver_mod.RawAuthor, gi: program_index_mod.GlobalInfo) TypeId {
     if (author.raw == .var_decl) {
         if (author.raw.var_decl.type_annotation) |annotation| {
-            const exact_ty = self.resolveTypeInEnvironment(self.program_index.declaration(author.id).environment, annotation);
-            if (exact_ty != .unresolved) return exact_ty;
+            if (annotation.data != .array_type_expr or annotation.data.array_type_expr.length != null) {
+                const exact_ty = self.resolveTypeInEnvironment(self.program_index.declaration(author.id).environment, annotation);
+                if (exact_ty != .unresolved) return exact_ty;
+            }
         }
     }
     return gi.ty;

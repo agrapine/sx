@@ -600,6 +600,18 @@ pub const Locals = struct {
     /// `of` read at `annotation` when one is written.
     fn annotated(self: *Locals, span: ast.Span, of: ?*Node, annotation: ?*Node) ?*Node {
         const t = annotation orelse return of;
+        if (t.data == .array_type_expr and t.data.array_type_expr.length == null) {
+            const mute = Lowering.Mute.enter(self.l);
+            defer mute.restore();
+            const ty = self.l.resolveDeclTypeAnnotation(t, of);
+            if (!ty.isBuiltin() and self.l.module.types.get(ty) == .array) {
+                const at = t.data.array_type_expr;
+                const len_node = self.node(t.span, .{ .int_literal = .{ .value = self.l.module.types.get(ty).array.length } });
+                const concrete = self.node(t.span, .{ .array_type_expr = .{ .length = len_node, .element_type = at.element_type, .sentinel = at.sentinel } });
+                return self.node(span, .{ .cast_expr = .{ .operand = of orelse concrete, .type_expr = concrete, .is_checked = false } });
+            }
+            return null;
+        }
         return self.node(span, .{ .cast_expr = .{ .operand = of orelse t, .type_expr = t, .is_checked = false } });
     }
 
@@ -609,7 +621,10 @@ pub const Locals = struct {
             .fn_decl => |*fd| self.bindFn(fd.name, fd),
             .struct_decl, .enum_decl, .union_decl, .error_set_decl => self.bindType(stmt.data.declName().?, stmt),
             .var_decl => |vd| {
-                const of = self.annotated(stmt.span, vd.value, vd.type_annotation) orelse return;
+                const of = self.annotated(stmt.span, vd.value, vd.type_annotation) orelse {
+                    if (vd.type_annotation != null) self.push().put(vd.name, .{ .ref = Ref.none, .ty = .unresolved, .is_alloca = false });
+                    return;
+                };
                 self.alias(vd.name, of, .{});
             },
             .const_decl => |cd| {
@@ -619,7 +634,11 @@ pub const Locals = struct {
                     else => {},
                 }
                 const untyped = if (cd.type_annotation == null) program_index_mod.untypedConst(cd.value, self.l) else null;
-                self.alias(cd.name, self.annotated(stmt.span, cd.value, cd.type_annotation).?, .{ .origin = .local_const, .untyped = untyped });
+                const of = self.annotated(stmt.span, cd.value, cd.type_annotation) orelse {
+                    self.push().put(cd.name, .{ .ref = Ref.none, .ty = .unresolved, .is_alloca = false, .origin = .local_const });
+                    return;
+                };
+                self.alias(cd.name, of, .{ .origin = .local_const, .untyped = untyped });
             },
             .destructure_decl => |dd| {
                 const declared_in = self.l.scope;
@@ -670,7 +689,11 @@ pub const Locals = struct {
             }
             const zero = self.node(it.expr.span, .{ .int_literal = .{ .value = 0 } });
             const element = self.node(it.expr.span, .{ .index_expr = .{ .object = it.expr, .index = zero } });
-            self.alias(cap.name, self.annotated(it.expr.span, element, cap.type_annotation).?, .{ .by_ref = cap.by_ref, .origin = .for_element });
+            const of = self.annotated(it.expr.span, element, cap.type_annotation) orelse {
+                self.push().put(cap.name, .{ .ref = Ref.none, .ty = .unresolved, .is_alloca = false, .origin = .for_element });
+                continue;
+            };
+            self.alias(cap.name, of, .{ .by_ref = cap.by_ref, .origin = .for_element });
         }
     }
 
