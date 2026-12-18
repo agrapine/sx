@@ -233,6 +233,21 @@ sema_expr :: scope {
         return sema_coerce.emitExplicitCast(ctx, ov, dstTy, modId, nid);
     }
 
+    // The name of `?!`'s operand when narrowing proves its innermost optional layer present.
+    provenUnwrapName :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, inner: ast.NodeId) -> ?string {
+        match tree.nodes.items[inner].data {
+            case .identifier: |idIdx| {
+                nm := tree.identifiers.items[idIdx].name;
+                if !ctx.isProvenPresent(nm) { return null; }
+                lv := ctx.lookupLocal(nm) ?? return null;
+                lt := lv.ty ?? return null;
+                if ctx.irMod.types.kindOf(sema_coerce.narrowedType(ctx, nm, lt)) == .optional { return null; }
+                return nm;
+            }
+            else: return null;
+        }
+    }
+
     private lowerForceUnwrap :: (ctx: *sema_ctx.SemaCtx, inner: ast.NodeId, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
         tree := ctx.treeOf(modId);
         match tree.nodes.items[inner as i64].data {
@@ -250,14 +265,9 @@ sema_expr :: scope {
                 nm := tree.identifiers.items[idIdx as i64].name;
                 if ctx.isProvenPresent(nm) {
                     innerIsNarrowed = true;
-                    if lv := ctx.lookupLocal(nm) {
-                        if lt := lv.ty {
-                            effTy := sema_coerce.narrowedType(ctx, nm, lt);
-                            if ctx.irMod.types.kindOf(effTy) != .optional {
-                                ctx.setErrAt(modId, nid, concat("'", concat(nm, "' is already proven present here; write it without '?!'")));
-                                return null;
-                            }
-                        }
+                    if provenUnwrapName(ctx, tree, inner) != null {
+                        ctx.setErrAt(modId, nid, concat("'", concat(nm, "' is already proven present here; write it without '?!'")));
+                        return null;
                     }
                 }
             }
@@ -655,20 +665,24 @@ sema_expr :: scope {
             }
             case .comptime_expr: |inner| {
                 if !ctx.openSets.final {
-                    cvDef := sema_ct.evalRunExprMayDefer(ctx, modId, scopeId, inner, expectedTy == null);
+                    runDef := sema_ct.evalRunOutcomeMayDefer(ctx, modId, scopeId, inner, expectedTy == null);
                     if ctx.hasErr() { return null; }
-                    match cvDef {
+                    match runDef.val {
                         case .none: {
                             return sema_open_set.emitDeferredRunLoad(ctx, modId, scopeId, inner, null, expectedTy, modId, nid, expectedTy == null, false);
                         }
                         else: {
-                            return sema_coerce.emitComptimeVal(ctx, cvDef, expectedTy, modId, nid);
+                            want := runDef.ty;
+                            if et := expectedTy { want = et; }
+                            return sema_coerce.emitComptimeVal(ctx, runDef.val, want, modId, nid);
                         }
                     }
                 }
-                cv := if expectedTy == null then sema_ct.evalRunUntypedExpr(ctx, modId, scopeId, inner) else sema_ct.evalRunExpr(ctx, modId, scopeId, inner);
+                run := sema_ct.evalRunOutcomeOf(ctx, modId, scopeId, inner, expectedTy == null);
                 if ctx.hasErr() { return null; }
-                return sema_coerce.emitComptimeVal(ctx, cv, expectedTy, modId, nid);
+                want := run.ty;
+                if et := expectedTy { want = et; }
+                return sema_coerce.emitComptimeVal(ctx, run.val, want, modId, nid);
             }
             case .index_expr: |idx| {
                 ix := tree.indexExprs.items[idx as i64];
@@ -2198,6 +2212,28 @@ sema_expr :: scope {
         }
     }
 
+    // `xs.m` over a constraint pack is the tuple of `xs[i].m()` for each element.
+    private lowerPackMethodProjection :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
+        items := List(SpreadItem).withCapacity(4);
+        defer items.deinit();
+        if !lowerLiteralSpreadItems(ctx, nid, nid, modId, *items) { return null; }
+        fields := List(sir.FieldRec).withCapacity(items.len);
+        defer fields.deinit();
+        refs := List(u32).withCapacity(items.len);
+        defer refs.deinit();
+        ii : i64 = 0;
+        while ii < items.len {
+            nb := List(u8).withCapacity(8);
+            ir_types.appendI64(*nb, ii);
+            fields.append(sir.FieldRec{ name = ctx.irMod.types.internString(nb.items), ty = items.items[ii].val.ty, offset = 0 });
+            nb.deinit();
+            refs.append(items.items[ii].val.ref);
+            ii += 1;
+        }
+        tid := ctx.irMod.types.internAnonStruct(fields.items);
+        return sema_ctx.ExprVal{ ref = ctx.builder.structInit(tid, refs.items), ty = tid };
+    }
+
     private lowerFieldAccess :: (ctx: *sema_ctx.SemaCtx, idx: u32, expectedTy: ?u32, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
         scopeId := ctx.fnState.scopeId;
         tree := ctx.treeOf(modId);
@@ -2257,6 +2293,17 @@ sema_expr :: scope {
                         if sb.kind == .type_pack_b {
                             cnt := sb.typePack.len;
                             return sema_ctx.ExprVal{ ref = ctx.builder.constInt(ir_types.TYPE_I64, cnt), ty = ir_types.TYPE_I64, comptimeVal = .int_v(cnt) };
+                        }
+                    }
+                }
+                if ctx.lookupLocal(onm) == null {
+                    if sb := ctx.fnState.subst.find(onm) {
+                        if sb.kind == .val_pack_b {
+                            if pc := sb.packConstraint {
+                                if sema_types.interfaceDeclHasMethod(ctx, pc.modId, pc.nodeId, fa.field) {
+                                    return lowerPackMethodProjection(ctx, modId, nid);
+                                }
+                            }
                         }
                     }
                 }
@@ -2996,7 +3043,9 @@ sema_expr :: scope {
                         pi : i64 = 0;
                         while pi < sb.valPack.len {
                             pe := sb.valPack.items[pi];
-                            out.append(SpreadItem{ name = null, val = sema_ctx.ExprVal{ ref = pe.ref, ty = pe.ty } });
+                            slot := ctx.builder.alloca(pe.ty);
+                            ctx.builder.store(slot, pe.ref, pe.ty);
+                            out.append(SpreadItem{ name = null, val = sema_ctx.ExprVal{ ref = pe.ref, ty = pe.ty, addrRef = slot } });
                             pi += 1;
                         }
                         return true;
@@ -3249,8 +3298,8 @@ sema_expr :: scope {
 
     private isTypeKindBoundNode :: (tree: *ast.Ast, boundNode: ast.NodeId) -> bool {
         match tree.nodes.items[boundNode as i64].data {
-            case .type_expr: |idx| return slice.equal(tree.typeExprs.items[idx as i64].name, "Type");
-            case .identifier: |idx| return slice.equal(tree.identifiers.items[idx as i64].name, "Type");
+            case .type_expr: |idx| return !tree.typeExprs.items[idx].is_raw and slice.equal(tree.typeExprs.items[idx].name, "Type");
+            case .identifier: |idx| return !tree.identifiers.items[idx].is_raw and slice.equal(tree.identifiers.items[idx].name, "Type");
             else: return false;
         }
     }
@@ -3999,6 +4048,29 @@ sema_expr :: scope {
         return true;
     }
 
+    isAnonSpreadLiteral :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
+        match tree.nodes.items[nid].data {
+            case .struct_literal: |slIdx| {
+                sl := tree.structLiterals.items[slIdx];
+                return sl.type_expr == null and sl.struct_name == null and literalHasSpread(tree, sl);
+            }
+            else: return false;
+        }
+    }
+
+    literalHasSpread :: (tree: *ast.Ast, sl: ast.StructLiteral) -> bool {
+        fi : u32 = 0;
+        while fi < sl.field_inits.len {
+            fin := tree.fieldInits.items[sl.field_inits.start + fi];
+            match tree.nodes.items[fin.value].data {
+                case .spread_expr: |_| { if fin.name == null { return true; } }
+                else: {}
+            }
+            fi += 1;
+        }
+        return false;
+    }
+
     private lowerStructLiteral :: (ctx: *sema_ctx.SemaCtx, idx: u32, expectedTy: ?u32, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
         dest := ctx.takeTargetSlot();
         scopeId := ctx.fnState.scopeId;
@@ -4487,21 +4559,10 @@ sema_expr :: scope {
                 if lv := ctx.lookupLocal(nm) {
                     if lv.localDecl == null { return false; }
                 }
-                if d := sema_types.resolveDeclName(ctx, scopeId, nm, true) {
-                    if fd := sema_types.followDeclAlias(ctx, d) {
-                        return isTypeDeclKind(fd.kind);
-                    }
-                }
-                return false;
+                return namesTypeHead(ctx, scopeId, nm);
             }
             case .type_expr: |teIdx| {
-                nm := tree.typeExprs.items[teIdx as i64].name;
-                if d := sema_types.resolveDeclName(ctx, scopeId, nm, true) {
-                    if fd := sema_types.followDeclAlias(ctx, d) {
-                        return isTypeDeclKind(fd.kind);
-                    }
-                }
-                return false;
+                return namesTypeHead(ctx, scopeId, tree.typeExprs.items[teIdx].name);
             }
             case .field_access: |_| {
                 if rn := sema_stmt.dotPathRootName(tree, ca.callee) {
@@ -4510,16 +4571,23 @@ sema_expr :: scope {
                     }
                 }
                 if path := sema_types.extractDotPath(tree, ca.callee) {
-                    if d := sema_types.resolveDeclName(ctx, scopeId, path, true) {
-                        if fd := sema_types.followDeclAlias(ctx, d) {
-                            return isTypeDeclKind(fd.kind);
-                        }
-                    }
+                    return namesTypeHead(ctx, scopeId, path);
                 }
                 return false;
             }
             else: return false;
         }
+    }
+
+    // A `-> Type` function head constructs the type it returns. The `meta`
+    // minting functions mint a fresh type on every call and stay calls.
+    private namesTypeHead :: (ctx: *sema_ctx.SemaCtx, scopeId: u32, name: string) -> bool {
+        d := sema_types.resolveDeclNameWithDomain(ctx, scopeId, name, true, .type_or_fn_only) ?? return false;
+        fd := sema_types.followDeclAlias(ctx, d) ?? return false;
+        if fd.kind == .fn_d {
+            return ctx.syms.isTypeFnDecl(fd) and !sema_ct.isMetaMintingFn(ctx, fd);
+        }
+        return isTypeDeclKind(fd.kind);
     }
 
     private TrailingCallee :: struct {
