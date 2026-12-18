@@ -2221,6 +2221,22 @@ dereference, or a force-unwrapped optional place (§Force Unwrap). A value
 that names no storage, such as a call's result, has no address: taking it
 is a compile error, and binding the value to a variable first gives it one.
 
+The name of a function names code, not storage. `*next` is the function
+value itself, of the function type `F`, and a call through it calls the
+function. A variable or a field that holds a function is storage: `*fp` is
+a `*F`, the address of the slot. A call through a `*F` reads the function
+that the slot holds when the call runs, and calls it with the signature, the
+convention and the context of `F`. `p.*` reads that function as a value. A
+function value is not a pointer, so `.*` of it is a compile error.
+```sx
+next :: (n: i32) -> i32 { n + 1 }
+g := *next;            // (i32) -> i32, the function
+fp : (i32) -> i32 = next;
+p := *fp;              // *(i32) -> i32, the slot
+p(1);                  // 2: calls the function fp holds now
+g.*;                   // error: a function value is not a pointer
+```
+
 An indexed-element address `*buf[i]` has type `[*]T`. Addressing the
 whole array retains `*[N]T`; addressing a single object retains `*T`.
 
@@ -2270,6 +2286,7 @@ val := mp[2];             // 30
 - `[]T` → `[*]T` (slice decays to many-pointer, extracts `.ptr`)
 - `T` → `*T` at call sites (implicit address-of)
 - `*T` / `[*]T` → `*void`
+- a function value → `*void`
 - `*void` → `*T` or unterminated `[*]T`
 - `[*:X]T` → `[*]T` (drop the terminator guarantee)
 - An ObjC or JNI class pointer → a pointer to a class, interface, or protocol
