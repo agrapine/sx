@@ -1490,6 +1490,9 @@ for src in \
     examples/packs/0532-packs-pack-spread-call.sx \
     examples/packs/0540-packs-pack-type-arg-spread.sx \
     examples/packs/0542-packs-mapper-projection-spread.sx \
+    examples/packs/0534-packs-pack-type-projection.sx \
+    examples/packs/0541-packs-pack-to-protocol-tuple.sx \
+    examples/protocols/0414-protocols-generic-struct-protocol-erase.sx \
     "$work/boot_rt_checks.sx"; do
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/rt_zig_${rid}" >/dev/null
