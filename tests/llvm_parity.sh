@@ -1569,6 +1569,7 @@ for src in \
     examples/types/payload-enum-equality-compares-the-payload.sx \
     examples/types/qualified-variant-without-its-payload-names-the-tag.sx \
     examples/types/a-variant-literal-builds-its-payload-in-the-slot.sx \
+    examples/types/a-variant-literal-at-compile-time-takes-its-payload-default-in-empty-braces.sx \
     "$work/boot_rt_checks.sx"; do
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/rt_zig_${rid}" >/dev/null
