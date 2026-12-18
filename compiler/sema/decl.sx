@@ -2729,15 +2729,143 @@ sema_decl :: scope {
         }
     }
 
+    // The values a body hands back, met at one type as an `if`'s results are: `null` beside a `T`
+    // makes `?T`, and an untyped constant takes its peer's type. A value the scan cannot type adds
+    // nothing. A body that declares a type of its own is typed by its lowering.
+    ReturnMeet :: struct {
+        ty: ?u32 = null;
+        untyped: sema_coerce.UntypedKind = .none;
+        sawNull: bool = false;
+        sawBare: bool = false;
+        declaresType: bool = false;
+    }
+
     scanReturnTypes :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, subst: *sema_ctx.TypeSubst, pNames: *List(string), pTys: *List(?u32), visiting: *List(string)) -> ?u32 {
+        meet := ReturnMeet{};
+        meetReturns(ctx, modId, scopeId, nid, subst, pNames, pTys, visiting, *meet);
+        if meet.declaresType { return null; }
+        tt := *ctx.irMod.types;
+        if ty := meet.ty {
+            if !meet.sawNull { return ty; }
+            if ty == ir_types.TYPE_VOID { return null; }
+            if tt.kindOf(ty) == .optional { return ty; }
+            return tt.optionalOf(ty);
+        }
+        if meet.sawBare and !meet.sawNull { return ir_types.TYPE_VOID; }
+        return null;
+    }
+
+    private meetReturnValue :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, vn: ast.NodeId, subst: *sema_ctx.TypeSubst, pNames: *List(string), pTys: *List(?u32), visiting: *List(string), meet: *ReturnMeet) {
+        tree := ctx.treeOf(modId);
+        uk := sema_coerce.UntypedKind.none;
+        match tree.nodes.items[vn].data {
+            case .null_literal: {
+                meet.sawNull = true;
+                return;
+            }
+            case .identifier: |idIdx| {
+                if !namedIn(pNames, tree.identifiers.items[idIdx].name) {
+                    uk = sema_coerce.untypedExprKind(ctx, modId, scopeId, vn);
+                }
+            }
+            else: { uk = sema_coerce.untypedExprKind(ctx, modId, scopeId, vn); }
+        }
+        ty := inferExprWithParams(ctx, modId, scopeId, vn, subst, pNames, pTys, visiting) ?? return;
+        if ty == ir_types.TYPE_NORETURN { return; }
+        if prev := meet.ty {
+            meet.ty = sema_coerce.mergeExprTypes(*ctx.irMod.types, prev, meet.untyped, ty, uk);
+            if uk == .none { meet.untyped = .none; }
+            else if meet.untyped == .untyped_int and uk == .untyped_float { meet.untyped = .untyped_float; }
+        } else {
+            meet.ty = ty;
+            meet.untyped = uk;
+        }
+    }
+
+    private namedIn :: (names: *List(string), nm: string) -> bool {
+        i : i64 = 0;
+        while i < names.len {
+            if slice.equal(names.items[i], nm) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    // The element a `for` capture binds for an iterable of type `ty`: an array, slice or vector
+    // element, through one pointer too.
+    private forElementType :: (tt: *ir_types.TypeTable, ty: u32) -> ?u32 {
+        k := tt.kindOf(ty);
+        if k == .array or k == .slice or k == .vector { return tt.types.items[ty].elemTy; }
+        if k == .pointer {
+            pointee := tt.types.items[ty].elemTy;
+            pk := tt.kindOf(pointee);
+            if pk == .array or pk == .slice { return tt.types.items[pointee].elemTy; }
+            return null;
+        }
+        return null;
+    }
+
+    private bindForCaptures :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, fe: ast.ForExpr, subst: *sema_ctx.TypeSubst, pNames: *List(string), pTys: *List(?u32), visiting: *List(string)) {
+        tree := ctx.treeOf(modId);
+        tt := *ctx.irMod.types;
+        ci : u32 = 0;
+        while ci < fe.captures.len {
+            cap := tree.forCaptures.items[fe.captures.start + ci];
+            capTy : ?u32 = null;
+            if ta := cap.type_annotation {
+                capTy = sema_types.resolveConcreteType(ctx, modId, scopeId, ta, subst);
+            } else if ci < fe.iterables.len {
+                it := tree.forIterables.items[fe.iterables.start + ci];
+                if it.is_range {
+                    capTy = ir_types.TYPE_I64;
+                } else if iterTy := inferExprWithParams(ctx, modId, scopeId, it.expr, subst, pNames, pTys, visiting) {
+                    if elem := forElementType(tt, iterTy) {
+                        capTy = if cap.by_ref then tt.pointerTo(elem) else elem;
+                    }
+                }
+            } else {
+                capTy = ir_types.TYPE_I64;
+            }
+            pNames.append(cap.name);
+            pTys.append(capTy);
+            ci += 1;
+        }
+    }
+
+    // The payload a match arm's capture binds: an enum variant's payload, or an optional's value
+    // under `.some`.
+    private matchCaptureType :: (ctx: *sema_ctx.SemaCtx, modId: u32, subjTy: u32, arm: ast.MatchArm) -> ?u32 {
+        tree := ctx.treeOf(modId);
+        tt := *ctx.irMod.types;
+        pat := arm.pattern ?? return null;
+        vname : string = "";
+        match tree.nodes.items[pat].data {
+            case .enum_literal: |nm| { vname = nm; }
+            case .field_access: |faIdx| { vname = tree.fieldAccesses.items[faIdx].field; }
+            else: return null;
+        }
+        k := tt.kindOf(subjTy);
+        if k == .enum_ty {
+            vIdx := sema_types.findEnumVariant(tt, subjTy, vname) ?? return null;
+            pty := tt.types.items[subjTy].variants.items[vIdx].payload;
+            if pty == ir_types.TYPE_VOID { return null; }
+            return pty;
+        }
+        if k == .optional and slice.equal(vname, "some") { return tt.types.items[subjTy].elemTy; }
+        return null;
+    }
+
+    private meetReturns :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, subst: *sema_ctx.TypeSubst, pNames: *List(string), pTys: *List(?u32), visiting: *List(string), meet: *ReturnMeet) {
         tree := ctx.treeOf(modId);
         nd := tree.nodes.items[nid as i64].data;
         match nd {
             case .return_expr: |valOpt| {
                 if vn := valOpt {
-                    return inferExprWithParams(ctx, modId, scopeId, vn, subst, pNames, pTys, visiting);
+                    meetReturnValue(ctx, modId, scopeId, vn, subst, pNames, pTys, visiting, meet);
+                    meetReturns(ctx, modId, scopeId, vn, subst, pNames, pTys, visiting, meet);
+                } else {
+                    meet.sawBare = true;
                 }
-                return ir_types.TYPE_VOID;
             }
             case .block: |idx| {
                 bk := tree.blocks.items[idx as i64];
@@ -2746,13 +2874,7 @@ sema_decl :: scope {
                 si : u32 = 0;
                 while si < bk.stmts.len {
                     sn := tree.nodeIds.items[(bk.stmts.start + si) as i64];
-                    if r := scanReturnTypes(ctx, modId, scopeId, sn, subst, pNames, pTys, visiting) {
-                        while pNames.len > mark {
-                            _ = pNames.pop();
-                            _ = pTys.pop();
-                        }
-                        return r;
-                    }
+                    meetReturns(ctx, modId, scopeId, sn, subst, pNames, pTys, visiting, meet);
                     if trackLocals {
                         match tree.nodes.items[sn as i64].data {
                             case .var_decl: |vdIdx| {
@@ -2776,6 +2898,9 @@ sema_decl :: scope {
                                 pNames.append(vd.name);
                                 pTys.append(vtyOpt);
                             }
+                            case .struct_decl: |_| { meet.declaresType = true; }
+                            case .enum_decl: |_| { meet.declaresType = true; }
+                            case .union_decl: |_| { meet.declaresType = true; }
                             else: {}
                         }
                     }
@@ -2785,83 +2910,99 @@ sema_decl :: scope {
                     _ = pNames.pop();
                     _ = pTys.pop();
                 }
-                return null;
             }
             case .if_expr: |idx| {
                 ie := tree.ifExprs.items[idx as i64];
-                if r := scanReturnTypes(ctx, modId, scopeId, ie.condition, subst, pNames, pTys, visiting) { return r; }
-                if r := scanReturnTypes(ctx, modId, scopeId, ie.then_branch, subst, pNames, pTys, visiting) { return r; }
+                meetReturns(ctx, modId, scopeId, ie.condition, subst, pNames, pTys, visiting, meet);
+                meetReturns(ctx, modId, scopeId, ie.then_branch, subst, pNames, pTys, visiting, meet);
                 if eb := ie.else_branch {
-                    return scanReturnTypes(ctx, modId, scopeId, eb, subst, pNames, pTys, visiting);
+                    meetReturns(ctx, modId, scopeId, eb, subst, pNames, pTys, visiting, meet);
                 }
-                return null;
             }
             case .while_expr: |idx| {
                 we := tree.whileExprs.items[idx as i64];
-                if r := scanReturnTypes(ctx, modId, scopeId, we.condition, subst, pNames, pTys, visiting) { return r; }
-                return scanReturnTypes(ctx, modId, scopeId, we.body, subst, pNames, pTys, visiting);
+                meetReturns(ctx, modId, scopeId, we.condition, subst, pNames, pTys, visiting, meet);
+                meetReturns(ctx, modId, scopeId, we.body, subst, pNames, pTys, visiting, meet);
             }
             case .for_expr: |idx| {
                 fe := tree.forExprs.items[idx as i64];
-                if fe.is_inline { return null; }
-                return scanReturnTypes(ctx, modId, scopeId, fe.body, subst, pNames, pTys, visiting);
+                if fe.is_inline { return; }
+                mark := pNames.len;
+                bindForCaptures(ctx, modId, scopeId, fe, subst, pNames, pTys, visiting);
+                meetReturns(ctx, modId, scopeId, fe.body, subst, pNames, pTys, visiting, meet);
+                while pNames.len > mark {
+                    _ = pNames.pop();
+                    _ = pTys.pop();
+                }
             }
             case .match_expr: |idx| {
                 me := tree.matchExprs.items[idx as i64];
-                if r := scanReturnTypes(ctx, modId, scopeId, me.subject, subst, pNames, pTys, visiting) { return r; }
+                meetReturns(ctx, modId, scopeId, me.subject, subst, pNames, pTys, visiting, meet);
+                subjTy : ?u32 = null;
+                if bodyHasValueReturn(tree, nid) {
+                    subjTy = inferExprWithParams(ctx, modId, scopeId, me.subject, subst, pNames, pTys, visiting);
+                }
                 ai : u32 = 0;
                 while ai < me.arms.len {
                     arm := tree.matchArms.items[(me.arms.start + ai) as i64];
-                    if r := scanReturnTypes(ctx, modId, scopeId, arm.body, subst, pNames, pTys, visiting) { return r; }
+                    mark := pNames.len;
+                    if cap := arm.capture {
+                        capTy : ?u32 = null;
+                        if st := subjTy { capTy = matchCaptureType(ctx, modId, st, arm); }
+                        pNames.append(cap);
+                        pTys.append(capTy);
+                    }
+                    meetReturns(ctx, modId, scopeId, arm.body, subst, pNames, pTys, visiting, meet);
+                    while pNames.len > mark {
+                        _ = pNames.pop();
+                        _ = pTys.pop();
+                    }
                     ai += 1;
                 }
-                return null;
             }
             case .var_decl: |idx| {
                 vd := tree.varDecls.items[idx as i64];
                 if vn := vd.value {
-                    return scanReturnTypes(ctx, modId, scopeId, vn, subst, pNames, pTys, visiting);
+                    meetReturns(ctx, modId, scopeId, vn, subst, pNames, pTys, visiting, meet);
                 }
-                return null;
             }
             case .const_decl: |idx| {
-                return scanReturnTypes(ctx, modId, scopeId, tree.constDecls.items[idx as i64].value, subst, pNames, pTys, visiting);
+                meetReturns(ctx, modId, scopeId, tree.constDecls.items[idx as i64].value, subst, pNames, pTys, visiting, meet);
             }
             case .assignment: |idx| {
                 asg := tree.assignments.items[idx as i64];
-                if r := scanReturnTypes(ctx, modId, scopeId, asg.target, subst, pNames, pTys, visiting) { return r; }
-                return scanReturnTypes(ctx, modId, scopeId, asg.value, subst, pNames, pTys, visiting);
+                meetReturns(ctx, modId, scopeId, asg.target, subst, pNames, pTys, visiting, meet);
+                meetReturns(ctx, modId, scopeId, asg.value, subst, pNames, pTys, visiting, meet);
             }
             case .null_coalesce: |idx| {
                 nc := tree.nullCoalesces.items[idx as i64];
-                if r := scanReturnTypes(ctx, modId, scopeId, nc.lhs, subst, pNames, pTys, visiting) { return r; }
-                return scanReturnTypes(ctx, modId, scopeId, nc.rhs, subst, pNames, pTys, visiting);
+                meetReturns(ctx, modId, scopeId, nc.lhs, subst, pNames, pTys, visiting, meet);
+                meetReturns(ctx, modId, scopeId, nc.rhs, subst, pNames, pTys, visiting, meet);
             }
             case .catch_expr: |idx| {
                 ce := tree.catchExprs.items[idx as i64];
-                if r := scanReturnTypes(ctx, modId, scopeId, ce.operand, subst, pNames, pTys, visiting) { return r; }
-                return scanReturnTypes(ctx, modId, scopeId, ce.body, subst, pNames, pTys, visiting);
+                meetReturns(ctx, modId, scopeId, ce.operand, subst, pNames, pTys, visiting, meet);
+                meetReturns(ctx, modId, scopeId, ce.body, subst, pNames, pTys, visiting, meet);
             }
             case .binary_op: |idx| {
                 bo := tree.binaryOps.items[idx as i64];
-                if r := scanReturnTypes(ctx, modId, scopeId, bo.lhs, subst, pNames, pTys, visiting) { return r; }
-                return scanReturnTypes(ctx, modId, scopeId, bo.rhs, subst, pNames, pTys, visiting);
+                meetReturns(ctx, modId, scopeId, bo.lhs, subst, pNames, pTys, visiting, meet);
+                meetReturns(ctx, modId, scopeId, bo.rhs, subst, pNames, pTys, visiting, meet);
             }
             case .unary_op: |idx| {
-                return scanReturnTypes(ctx, modId, scopeId, tree.unaryOps.items[idx as i64].operand, subst, pNames, pTys, visiting);
+                meetReturns(ctx, modId, scopeId, tree.unaryOps.items[idx as i64].operand, subst, pNames, pTys, visiting, meet);
             }
             case .call: |idx| {
                 ca := tree.calls.items[idx as i64];
-                if r := scanReturnTypes(ctx, modId, scopeId, ca.callee, subst, pNames, pTys, visiting) { return r; }
+                meetReturns(ctx, modId, scopeId, ca.callee, subst, pNames, pTys, visiting, meet);
                 ai : u32 = 0;
                 while ai < ca.args.len {
                     an := tree.nodeIds.items[(ca.args.start + ai) as i64];
-                    if r := scanReturnTypes(ctx, modId, scopeId, an, subst, pNames, pTys, visiting) { return r; }
+                    meetReturns(ctx, modId, scopeId, an, subst, pNames, pTys, visiting, meet);
                     ai += 1;
                 }
-                return null;
             }
-            else: return null;
+            else: {}
         }
     }
 
