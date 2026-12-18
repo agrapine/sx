@@ -994,6 +994,15 @@ sumVar :: (n: i32, ...) -> i32 @abi(.c) {
 }
 main :: () -> i32 => sumVar(1, 2);
 EOF
+    cat > "$work/probe_global_asm.sx" << 'EOF'
+asm {
+    @string ASM
+.global sx_probe_global_asm
+sx_probe_global_asm:
+ASM,
+};
+main :: () -> i32 { return 0; }
+EOF
     if [ "$arch" = "arm64" ]; then
         cat > "$work/probe_intrinsic.sx" << 'EOF'
 @import "modules/std/arch/aarch64.sx";
@@ -1022,7 +1031,8 @@ EOF
     check_reject "$arch" "$triple" "builtin" "$work/probe_builtin.sx" "unsupported builtin: math_sin"
     check_reject "$arch" "$triple" "opcode" "$work/probe_va_start.sx" "unsupported opcode: va_start"
     check_reject "$arch" "$triple" "intrinsic" "$work/probe_intrinsic.sx" "unsupported llvm intrinsic: "
-    echo "native_parity [$arch]: unsupported extern/global/builtin/opcode/intrinsic rejection OK"
+    check_reject "$arch" "$triple" "global_asm" "$work/probe_global_asm.sx" "unsupported global asm: the native backend cannot assemble a top-level asm block; use --backend llvm"
+    echo "native_parity [$arch]: unsupported extern/global/builtin/opcode/intrinsic/global asm rejection OK"
 }
 
 run_cpu_probe_check() {
