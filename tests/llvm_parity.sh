@@ -1503,6 +1503,8 @@ for src in \
     examples/protocols/1983-protocols-expansion-run-iterable.sx \
     examples/protocols/1985-protocols-expansion-context-ready.sx \
     examples/types/2739-types-anonymous-spread-shape.sx \
+    examples/types/type-member-constant-waits-for-a-call-constant.sx \
+    examples/types/backtick-type-in-a-signature-is-the-struct-named-type-not-the-kind.sx \
     "$work/boot_rt_checks.sx"; do
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/rt_zig_${rid}" >/dev/null
