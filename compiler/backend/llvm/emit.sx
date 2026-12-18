@@ -941,6 +941,206 @@ llvm_emit :: scope {
         return .{ lt = llvmTy, text = "undef" };
     }
 
+    MachOSectionDefect :: enum {
+        no_comma;
+        second_comma;
+        segment_edge_blank;
+        section_edge_blank;
+        segment_length: i64;
+        section_length: i64;
+    }
+
+    private isSectionBlank :: (b: u8) -> bool {
+        return b == ' ' or b == '\t' or b == '\n' or b == 0x0B or b == 0x0C or b == '\r';
+    }
+
+    private hasEdgeBlank :: (field: string) -> bool {
+        if field.len == 0 { return false; }
+        return isSectionBlank(field[0]) or isSectionBlank(field[field.len - 1]);
+    }
+
+    // LLVM aborts on a Mach-O section name it cannot read: 'segment,section', each field 1 to 16 characters. A blank at the edge of a field is refused so that a section has one spelling. A third field (a section type) is refused: LLVM aborts when it differs from the type of an existing section of that name.
+    machOSectionDefect :: (name: string) -> ?MachOSectionDefect {
+        comma : ?i64 = null;
+        i : i64 = 0;
+        while i < name.len {
+            if name[i] == ',' {
+                if comma != null { return .second_comma; }
+                comma = i;
+            }
+            i += 1;
+        }
+        at := comma ?? return .no_comma;
+        segment := name[0..at];
+        section := name[at + 1..name.len];
+        if hasEdgeBlank(segment) { return .segment_edge_blank; }
+        if hasEdgeBlank(section) { return .section_edge_blank; }
+        if segment.len < 1 or segment.len > 16 { return .segment_length(segment.len); }
+        if section.len < 1 or section.len > 16 { return .section_length(section.len); }
+        return null;
+    }
+
+    machOSectionMessage :: (name: string, defect: MachOSectionDefect) -> string {
+        tb : llvm_irbuf.TextBuf = .{};
+        tb.puts("an Apple target names a section 'segment,section', such as '__DATA,__boot': ");
+        match defect {
+            case .no_comma: {
+                tb.putc('\'');
+                tb.puts(name);
+                tb.puts("' has no ','");
+            }
+            case .second_comma: {
+                tb.putc('\'');
+                tb.puts(name);
+                tb.puts("' has more than one ','");
+            }
+            case .segment_edge_blank: {
+                tb.puts("the segment of '");
+                tb.puts(name);
+                tb.puts("' starts or ends with a blank");
+            }
+            case .section_edge_blank: {
+                tb.puts("the section of '");
+                tb.puts(name);
+                tb.puts("' starts or ends with a blank");
+            }
+            case .segment_length: |n| {
+                tb.puts("the segment of '");
+                tb.puts(name);
+                tb.puts("' has ");
+                tb.putI64(n);
+                tb.puts(" characters, and a segment has 1 to 16");
+            }
+            case .section_length: |n| {
+                tb.puts("the section of '");
+                tb.puts(name);
+                tb.puts("' has ");
+                tb.putI64(n);
+                tb.puts(" characters, and a section has 1 to 16");
+            }
+        }
+        return tb.asString();
+    }
+
+    // `site: level: message`, or `level: message` with no site.
+    private diagnosticAt :: (site: ?string, level: string, message: string) -> string {
+        tb : llvm_irbuf.TextBuf = .{};
+        if s := site {
+            tb.puts(s);
+            tb.puts(": ");
+        }
+        tb.puts(level);
+        tb.puts(": ");
+        tb.puts(message);
+        return tb.asString();
+    }
+
+    private putSection :: (e: *llvm_state.Emitter, out: *llvm_irbuf.TextBuf, section: u32, site: ?string) {
+        name := e.m.strings.items[section as i64];
+        if e.tgt.os == .macos or e.tgt.os == .ios {
+            if defect := machOSectionDefect(name) {
+                msg := machOSectionMessage(name, defect);
+                e.sectionErrs.append(if site != null then diagnosticAt(site, "error", msg) else msg);
+                return;
+            }
+        }
+        out.puts("section ");
+        out.putLlvmQuotedString(name);
+    }
+
+    private warnDroppedSection :: (site: ?string, what: string, name: string, section: string) {
+        tb : llvm_irbuf.TextBuf = .{};
+        tb.puts("the ");
+        tb.puts(what);
+        tb.puts(" '");
+        tb.puts(name);
+        tb.puts("' in section '");
+        tb.puts(section);
+        tb.puts("' is not exported and nothing uses it, so the binary drops it");
+        line : llvm_irbuf.TextBuf = .{};
+        line.puts(diagnosticAt(site, "warning", tb.asString()));
+        line.putc('\n');
+        text := line.asString();
+        _ = c.write(c.Fd.stderr, text.ptr as *void, text.len);
+    }
+
+    // The binary drops a `@section` global that nothing exports or uses, and a `@section` function that is not exported and has no emitted body: an `@extern` function takes no `@section`.
+    warnDroppedSections :: (e: *llvm_state.Emitter, usedGlobals: *List(bool)) {
+        gi : i64 = 0;
+        while gi < e.m.globals.len {
+            g : *sir.GlobalRec = *e.m.globals.items[gi];
+            if sec := g.section {
+                if !usedGlobals.items[gi] {
+                    warnDroppedSection(e.dbg.globalSectionSite(gi as u32), "global", e.dbg.globalDisplayName(gi as u32, e.m.strings.items[g.name as i64]), e.m.strings.items[sec as i64]);
+                }
+            }
+            gi += 1;
+        }
+        fi : i64 = 0;
+        while fi < e.m.funcs.len {
+            f : *sir.FuncRec = *e.m.funcs.items[fi];
+            if sec := f.section {
+                if !f.emittedBody and f.linkage != .external {
+                    warnDroppedSection(e.dbg.funcSectionSite(fi as u32), "function", e.dbg.funcDisplayName(fi as u32, e.m.strings.items[f.name as i64]), e.m.strings.items[sec as i64]);
+                }
+            }
+            fi += 1;
+        }
+    }
+
+    // `@llvm.used`: each exported function and global that `@section` places.
+    emitLlvmUsed :: (e: *llvm_state.Emitter) {
+        used : List(string) = .{};
+        defer used.deinit();
+        fi : i64 = 0;
+        while fi < e.m.funcs.len {
+            f : *sir.FuncRec = *e.m.funcs.items[fi];
+            if f.section != null and f.linkage == .external and f.emittedBody and !f.isExtern and f.blocks.len > 0 {
+                if sym := e.funcSyms.items[fi] { used.append(sym); }
+            }
+            fi += 1;
+        }
+        gi : i64 = 0;
+        while gi < e.m.globals.len {
+            g : *sir.GlobalRec = *e.m.globals.items[gi];
+            if g.section != null and g.isExport {
+                if sym := e.globalSyms.items[gi] { used.append(sym); }
+            }
+            gi += 1;
+        }
+        if used.len == 0 { return; }
+        e.globalsBuf.puts("@llvm.used = appending global [");
+        e.globalsBuf.putI64(used.len);
+        e.globalsBuf.puts(" x ptr] [");
+        ui : i64 = 0;
+        while ui < used.len {
+            if ui > 0 { e.globalsBuf.puts(", "); }
+            e.globalsBuf.puts("ptr ");
+            e.globalsBuf.puts(used.items[ui]);
+            ui += 1;
+        }
+        e.globalsBuf.puts("], section \"llvm.metadata\"\n");
+    }
+
+    private putModuleAsm :: (out: *llvm_irbuf.TextBuf, text: string) {
+        start : i64 = 0;
+        i : i64 = 0;
+        while i < text.len {
+            if text[i] == '\n' {
+                out.puts("module asm ");
+                out.putLlvmQuotedString(text[start..i]);
+                out.putc('\n');
+                start = i + 1;
+            }
+            i += 1;
+        }
+        if start < text.len {
+            out.puts("module asm ");
+            out.putLlvmQuotedString(text[start..text.len]);
+            out.putc('\n');
+        }
+    }
+
     emitGlobals :: (e: *llvm_state.Emitter, usedGlobals: *List(bool)) {
         gi : i64 = 0;
         while gi < e.m.globals.len {
@@ -1019,6 +1219,10 @@ llvm_emit :: scope {
             e.globalsBuf.puts(e.tc.textOf(initR.lt));
             e.globalsBuf.putc(' ');
             e.globalsBuf.puts(initR.text);
+            if sec := g.section {
+                e.globalsBuf.puts(", ");
+                putSection(e, *e.globalsBuf, sec, e.dbg.globalSectionSite(gi as u32));
+            }
             e.globalsBuf.puts(", align ");
             e.globalsBuf.putU64(al);
             e.globalsBuf.putc('\n');
@@ -1661,6 +1865,14 @@ llvm_emit :: scope {
             out.puts(") nounwind \"frame-pointer\"=\"all\"");
         }
         e.putFuncTargetAttrs(out, *f.cpuFeatures);
+        if sec := f.section {
+            out.putc(' ');
+            putSection(e, out, sec, e.dbg.funcSectionSite(funcIdx));
+        }
+        if al := f.align {
+            out.puts(" align ");
+            out.putU32(al);
+        }
         if spId := subprogramId {
             out.puts(" !dbg !");
             out.putU32(spId);
@@ -1740,6 +1952,7 @@ llvm_emit :: scope {
         usedGlobals, usedFuncs := collectUsed(m);
         defer usedGlobals.deinit();
         defer usedFuncs.deinit();
+        warnDroppedSections(*e, *usedGlobals);
 
         llvm_ffi_ctors.prepareJniClassSlots(*e);
 
@@ -1773,6 +1986,17 @@ llvm_emit :: scope {
         if e.hasErr() {
             return .err(e.err ?? "FFI constructor emission failed");
         }
+        if e.sectionErrs.len > 0 {
+            all : llvm_irbuf.TextBuf = .{};
+            sei : i64 = 0;
+            while sei < e.sectionErrs.len {
+                if sei > 0 { all.putc('\n'); }
+                all.puts(e.sectionErrs.items[sei]);
+                sei += 1;
+            }
+            return .err(all.asString());
+        }
+        emitLlvmUsed(*e);
 
         out : llvm_irbuf.TextBuf = .{};
         out.puts("; ModuleID = 'sx_module'\n");
@@ -1783,6 +2007,14 @@ llvm_emit :: scope {
         out.puts("target triple = \"");
         out.puts(tgt.triple);
         out.puts("\"\n\n");
+        if m.globalAsm.len > 0 {
+            gai : i64 = 0;
+            while gai < m.globalAsm.len {
+                putModuleAsm(*out, m.strings.items[m.globalAsm.items[gai] as i64]);
+                gai += 1;
+            }
+            out.putc('\n');
+        }
 
         if e.globalsBuf.len() > 0 {
             out.puts(e.globalsBuf.asString());
