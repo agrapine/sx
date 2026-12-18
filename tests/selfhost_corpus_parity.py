@@ -1094,29 +1094,39 @@ def sweep_classify(tools, category, name, src, exp_dir):
     r = tools.run([tools.sx_boot, "build-native", "--arch", tools.arch, src, "-o", elf], 25)
     if r.returncode < 0 or r.returncode >= 128 or "unexpected type kind" in r.stderr or "panic:" in r.stderr.lower():
         return outcome("crash", r.stderr.strip()[:200], r.returncode)
+    exp_raw = read_text(os.path.join(exp_dir, name + ".exit"))
+    exp_rc = int(exp_raw.strip()) if exp_raw and exp_raw.strip() else 0
+    exp_err = (read_text(os.path.join(exp_dir, name + ".stderr")) or "").strip()
+    exp_out = read_text(os.path.join(exp_dir, name + ".stdout")) or ""
+    why = sweep_exclusion(category, cfg, tools.cpu())
     restriction = None
     if r.returncode != 0:
-        why = sweep_exclusion(category, cfg, tools.cpu())
         if why is not None:
             return outcome("skip", why)
         native_err = first_line(r.stderr)
-        ref_front = tools.run([tools.reference, "ir-bin", "--target", f"{tools.cpu()}-linux", src,
-                               "-o", os.path.join(tools.oracle_dir, key + ".front.sir")])
-        if ref_front.returncode != 0:
-            return outcome("reject", code=r.returncode)
+        if compile_only:
+            ref = tools.run([tools.reference, "ir", src, "--opt", "0"] + compile_flags)
+        else:
+            ref = reference_build(os.path.join(tools.oracle_dir, key + ".linux"))
+        if ref.returncode != 0:
+            # The reference reports some errors of a source after ir-bin. Its
+            # failure is the error of the example unless the expected files
+            # hold a valid program, which it then does not build for Linux.
+            ref_front = tools.run([tools.reference, "ir-bin", "--target", f"{tools.cpu()}-linux", src,
+                                   "-o", os.path.join(tools.oracle_dir, key + ".front.sir")])
+            if ref_front.returncode != 0 or (exp_rc != 0 and exp_err):
+                return outcome("reject", code=r.returncode)
         boot_front = tools.run([tools.sx_boot, "ir-bin", "--arch", tools.arch, src, "-o", elf + ".sir"])
         if boot_front.returncode != 0:
             return outcome("false_reject", first_line(boot_front.stderr) or native_err, boot_front.returncode)
-        # Both frontends accept the source: the native backend alone rejects it.
+        if ref.returncode != 0:
+            return outcome("skip", f"the reference does not build it for {triple}")
+        # Both compilers accept the source: the native backend alone rejects it.
         if compile_only:
-            if tools.run([tools.reference, "ir", src, "--opt", "0"] + compile_flags).returncode != 0:
-                return outcome("reject", code=r.returncode)
             cover = tools.run([tools.sx_boot, "ir", src, "--opt", "0"] + compile_flags)
             if cover.returncode != 0:
                 return outcome("uncovered_restriction", f"native: {native_err} | llvm: {first_line(cover.stderr)}", cover.returncode)
             return outcome("restricted", f"{native_err} | the LLVM backend lowers it for {triple} (compile_only)")
-        if reference_build(os.path.join(tools.oracle_dir, key + ".linux")).returncode != 0:
-            return outcome("reject", code=r.returncode)
         llvm_cmd = [tools.sx_boot, "build", "--backend", "llvm", src, "-o", elf]
         if tools.host_os != "linux":
             llvm_cmd[4:4] = ["--target", triple, "--self-contained"]
@@ -1127,11 +1137,9 @@ def sweep_classify(tools, category, name, src, exp_dir):
         restriction = f"{native_err} | the LLVM backend builds it for {triple}, and the VM runs it"
     if cfg.get("target") is not None and not linux_target(cfg["target"]):
         return outcome("skip", f"target {cfg['target']} is not a Linux target")
-    exp_raw = read_text(os.path.join(exp_dir, name + ".exit"))
-    exp_rc = int(exp_raw.strip()) if exp_raw and exp_raw.strip() else 0
-    exp_err = (read_text(os.path.join(exp_dir, name + ".stderr")) or "").strip()
-    exp_out = read_text(os.path.join(exp_dir, name + ".stdout")) or ""
     if compile_only:
+        if why is not None:
+            return outcome("skip", why)
         if exp_rc != 0 or exp_err:
             rp = tools.run([tools.reference, "ir", src, "--opt", "0"] + compile_flags)
             if rp.returncode != 0:
@@ -1348,6 +1356,8 @@ def self_test(args):
         check(o.kind == "uncovered_restriction", "the sweep fails on a native restriction that the LLVM backend does not build")
         o = sweep("none", "diagnostics/refuses-a-string-for-an-integer.sx")
         check(o.kind == "reject", "the sweep counts a source that both compilers reject")
+        o = sweep("reject-valid", "cimport/links-two-definitions-of-one-c-symbol.sx")
+        check(o.kind == "reject", "an error that the reference reports after ir-bin is a rejection of both compilers")
         o = sweep("native-reject", "basic/runs-on-another-host-only.sx")
         check(o.kind == "skip" and o.detail == "windows-host only", "the sweep skips a host-gated example with its reason")
         o = sweep("none", "basic/is-compiled-and-not-run.sx")
