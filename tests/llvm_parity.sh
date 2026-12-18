@@ -446,7 +446,9 @@ for diag_src in \
     examples/diagnostics/inferred-return-refuses-an-untyped-value.sx \
     examples/diagnostics/inferred-return-of-an-expression-body-refuses-an-untyped-value.sx \
     examples/diagnostics/inferred-return-of-an-inlined-comptime-body-refuses-an-untyped-value.sx \
-    examples/diagnostics/inferred-return-of-a-pack-instance-refuses-an-untyped-value.sx; do
+    examples/diagnostics/inferred-return-of-a-pack-instance-refuses-an-untyped-value.sx \
+    examples/diagnostics/a-void-method-result-binds-no-name-in-an-instance-that-binds-void.sx \
+    examples/diagnostics/try-of-a-missing-namespace-member-reports-the-member.sx; do
     set +e
     zig_diag="$("$SX_BIN" ir-bin --target aarch64-apple-macos "$diag_src" -o "$work/boot_diag.sir" 2>&1 | \
         awk '/^error: /{msg=substr($0,8)} /^  --> /{print substr($0,7) ": error: " msg}')"
@@ -1518,6 +1520,10 @@ for src in \
     examples/comptime/run-block-returns-a-value-of-a-type-it-declares.sx \
     examples/generics/bare-return-binder-infers-from-the-body.sx \
     examples/generics/call-reads-the-instances-inferred-return.sx \
+    examples/comptime/a-value-match-on-a-return-binder-covers-an-open-alternative-with-a-binder-arm.sx \
+    examples/generics/0230-generics-instance-alias-canonical.sx \
+    examples/modules/a-qualified-backtick-type-name-is-the-type-its-module-declares.sx \
+    examples/protocols/the-sites-of-an-impl-for-backtick-i64-are-not-those-of-the-impl-for-i64.sx \
     "$work/boot_rt_checks.sx"; do
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/rt_zig_${rid}" >/dev/null

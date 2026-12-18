@@ -2006,6 +2006,134 @@ sema_types :: scope {
         return nameBuf.items;
     }
 
+    // The name `@typeName` gives: a generic struct instance is its template's
+    // name and one mangled fragment per type parameter (`Buffer__f32`).
+    typeNameOf :: (ctx: *sema_ctx.SemaCtx, tid: u32) -> string {
+        tt := *ctx.irMod.types;
+        if tid < ir_types.FIRST_USER_TYPE { return tt.formatTypeName(tid); }
+        tr := tt.types.items[tid];
+        match tr.kind {
+            case .pointer: return concat("*", typeNameOf(ctx, tr.elemTy));
+            case .optional: return concat("?", typeNameOf(ctx, tr.elemTy));
+            case .struct_ty: return mangledInstanceName(ctx, tid) ?? tt.formatTypeName(tid);
+            else: return tt.formatTypeName(tid);
+        }
+    }
+
+    private mangledInstanceName :: (ctx: *sema_ctx.SemaCtx, tid: u32) -> ?string {
+        si := ctx.structInfoFor(tid) ?? return null;
+        sTree := ctx.treeOf(si.modId);
+        sdIdx : u32 = 0;
+        match sTree.nodes.items[si.nodeId].data {
+            case .struct_decl: |sx| { sdIdx = sx; }
+            else: return null;
+        }
+        sd := sTree.structDecls.items[sdIdx];
+        if sd.type_params.len == 0 { return null; }
+        buf := List(u8).withCapacity(sd.name.len + 16);
+        ir_types.appendStr(*buf, sd.name);
+        pi : u32 = 0;
+        while pi < sd.type_params.len {
+            tp := sTree.typeParams.items[sd.type_params.start + pi];
+            b := si.subst.find(tp.name) ?? return null;
+            match b.kind {
+                case .ty_b: {
+                    ir_types.appendStr(*buf, "__");
+                    ir_types.appendStr(*buf, mangleTypeName(ctx, b.ty ?? return null));
+                }
+                case .val_b: {
+                    ir_types.appendStr(*buf, "__");
+                    match b.val {
+                        case .int_v: |v| ir_types.appendI64(*buf, v);
+                        case .uint_v: |v| ir_types.appendI64(*buf, @reinterpret(i64, v));
+                        else: return null;
+                    }
+                }
+                case .type_pack_b: {
+                    ei : i64 = 0;
+                    while ei < b.typePack.len {
+                        ir_types.appendStr(*buf, "__");
+                        ir_types.appendStr(*buf, mangleTypeName(ctx, b.typePack.items[ei]));
+                        ei += 1;
+                    }
+                }
+                case .val_pack_b: return null;
+            }
+            pi += 1;
+        }
+        return buf.items;
+    }
+
+    // The fragment a type argument adds to an instance name.
+    private mangleTypeName :: (ctx: *sema_ctx.SemaCtx, tid: u32) -> string {
+        tt := *ctx.irMod.types;
+        if tid < ir_types.FIRST_USER_TYPE { return tt.formatTypeName(tid); }
+        tr := tt.types.items[tid];
+        sentinel := tt.meta.items[tid].sentinel;
+        buf := List(u8).withCapacity(16);
+        match tr.kind {
+            case .struct_ty: return mangledInstanceName(ctx, tid) ?? tt.formatTypeName(tid);
+            case .pointer: {
+                ir_types.appendStr(*buf, "ptr_");
+                ir_types.appendStr(*buf, mangleTypeName(ctx, tr.elemTy));
+            }
+            case .optional: {
+                ir_types.appendStr(*buf, "opt_");
+                ir_types.appendStr(*buf, mangleTypeName(ctx, tr.elemTy));
+            }
+            case .many_pointer: {
+                if s := sentinel {
+                    ir_types.appendStr(*buf, "mptrs");
+                    ir_types.appendI64(*buf, s);
+                    buf.append('_');
+                } else {
+                    ir_types.appendStr(*buf, "mptr_");
+                }
+                ir_types.appendStr(*buf, mangleTypeName(ctx, tr.elemTy));
+            }
+            case .slice: {
+                if s := sentinel {
+                    ir_types.appendStr(*buf, "SLs");
+                    ir_types.appendI64(*buf, s);
+                    buf.append('_');
+                } else {
+                    ir_types.appendStr(*buf, "SL_");
+                }
+                ir_types.appendStr(*buf, mangleTypeName(ctx, tr.elemTy));
+            }
+            case .array: {
+                if s := sentinel {
+                    ir_types.appendStr(*buf, "ARs");
+                    ir_types.appendI64(*buf, s);
+                    buf.append('_');
+                } else {
+                    ir_types.appendStr(*buf, "AR_");
+                }
+                ir_types.appendU32(*buf, tr.count);
+                buf.append('_');
+                ir_types.appendStr(*buf, mangleTypeName(ctx, tr.elemTy));
+            }
+            case .vector: {
+                ir_types.appendStr(*buf, "vec_");
+                ir_types.appendU32(*buf, tr.count);
+                buf.append('_');
+                ir_types.appendStr(*buf, mangleTypeName(ctx, tr.elemTy));
+            }
+            case .signed: {
+                ir_types.appendStr(*buf, "int_");
+                ir_types.appendU32(*buf, tr.intWidth as u32);
+                ir_types.appendStr(*buf, "_s");
+            }
+            case .unsigned: {
+                ir_types.appendStr(*buf, "int_");
+                ir_types.appendU32(*buf, tr.intWidth as u32);
+                ir_types.appendStr(*buf, "_u");
+            }
+            else: return tt.formatTypeName(tid);
+        }
+        return buf.items;
+    }
+
     private qualifyAnonType :: (tt: *ir_types.TypeTable, tid: u32, parentName: string, fieldName: string) {
         tr := tt.types.items[tid as i64];
         if tr.kind == .struct_ty {
@@ -4907,6 +5035,17 @@ sema_types :: scope {
         return res;
     }
 
+    // `ns.isize` names the builtin `isize` when `ns` is a namespace: only a
+    // backtick leaf (`` ns.`isize ``) names a type the namespace declares.
+    private qualifiedBuiltinLeaf :: (ctx: *sema_ctx.SemaCtx, scopeId: u32, path: string) -> ?u32 {
+        dot := slice.lastIndexOf(path, '.') ?? return null;
+        bt := ir_types.lookupBuiltinType(path[dot + 1..path.len]) ?? return null;
+        d := resolveDeclName(ctx, scopeId, path[0..dot], false) ?? return null;
+        fd := followDeclAlias(ctx, d) ?? return null;
+        if fd.kind != .scope_d and fd.kind != .namespace_d { return null; }
+        return bt;
+    }
+
     private resolveTypeExprInner :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, subst: *sema_ctx.TypeSubst) -> TypeRes {
         tree := ctx.treeOf(modId);
         nd := tree.nodes.items[nid as i64].data;
@@ -4943,6 +5082,7 @@ sema_types :: scope {
                 }
                 if !te.is_raw {
                     if bt := ir_types.lookupBuiltinType(te.name) { return .ok(bt); }
+                    if bt := qualifiedBuiltinLeaf(ctx, scopeId, te.name) { return .ok(bt); }
                     if slice.equal(te.name, "@SourceSite") {
                         if st := ensureSourceSiteType(ctx) { return .ok(st); }
                         return .not_found;
@@ -5038,6 +5178,9 @@ sema_types :: scope {
                 }
                 if path := extractDotPath(tree, nid) {
                     if !isPathShadowedByLocalValue(ctx, scopeId, path) {
+                        if !fa.field_is_raw {
+                            if bt := qualifiedBuiltinLeaf(ctx, scopeId, path) { return .ok(bt); }
+                        }
                         if d := resolveDeclNameWithDomain(ctx, scopeId, path, true, .type_only) {
                             emptyArgs : [0]u32 = .[];
                             if tid := resolveDeclAsType(ctx, d, emptyArgs[0..0], subst) {
