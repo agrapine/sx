@@ -1564,8 +1564,8 @@ for src in \
     rt_ok=$((rt_ok + 1))
 done
 
-# Compile-time calls, reflection, lexical scope and typed memory: the output of
-# the build, the output of the program and its exit status match the Zig compiler.
+# The output of the build, the output of the program and its exit status match
+# the Zig compiler.
 for src in \
     examples/comptime/0647-comptime-pointee-reflection.sx \
     examples/comptime/an-index-through-a-pointer-to-a-string-byte-at-compile-time-reads-a-later-byte.sx \
