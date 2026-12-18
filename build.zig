@@ -552,14 +552,26 @@ pub fn build(b: *std.Build) void {
         async_step.dependOn(&b.addRunArtifact(async_substrate_tests).step);
     }
 
+    // The self-test runs the corpus comparison on its fixtures with candidates
+    // that inject each fault, and checks that the comparison applies each
+    // `.build` directive that src/corpus_run.test.zig reads.
+    const run_corpus_parity = b.addSystemCommand(&.{"python3"});
+    run_corpus_parity.addFileArg(b.path("tests/selfhost_corpus_parity.py"));
+    run_corpus_parity.addArgs(&.{ "--self-test", "--reference", b.getInstallPath(.bin, "sx") });
+    run_corpus_parity.has_side_effects = true;
+    run_corpus_parity.expectExitCode(0);
+    run_corpus_parity.step.dependOn(b.getInstallStep());
+    const corpus_parity_step = b.step("test-corpus-parity", "Run the self-test of tests/selfhost_corpus_parity.py");
+    corpus_parity_step.dependOn(&run_corpus_parity.step);
+
     const run_library_tests = b.addSystemCommand(&.{ b.getInstallPath(.bin, "sx"), "test", library_dir });
     run_library_tests.setEnvironmentVariable("SX_STDLIB_PATH", library_dir);
     run_library_tests.step.dependOn(b.getInstallStep());
     const lib_step = b.step("test-lib", "Run `sx test library` with the installed sx");
     lib_step.dependOn(&run_library_tests.step);
 
-    const test_step = b.step("test", "Run test-unit, test-lsp, test-corpus, test-stage3, test-selfhost-lsp, test-cross, test-async and test-fmt");
-    for ([_]*std.Build.Step{ unit_step, lsp_step, corpus_step, stage3_step, selfhost_lsp_step, cross_step, async_step, fmt_step }) |step| {
+    const test_step = b.step("test", "Run test-unit, test-lsp, test-corpus, test-corpus-parity, test-stage3, test-selfhost-lsp, test-cross, test-async and test-fmt");
+    for ([_]*std.Build.Step{ unit_step, lsp_step, corpus_step, corpus_parity_step, stage3_step, selfhost_lsp_step, cross_step, async_step, fmt_step }) |step| {
         test_step.dependOn(step);
     }
 }

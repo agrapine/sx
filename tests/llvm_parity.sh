@@ -2,6 +2,10 @@
 # Lockstep parity gate for the self-hosted LLVM 22 textual IR backend
 # (`compiler/backend/llvm/`).
 #
+# The locked set lowers SIR that the Zig reference writes (`sx ir-bin`), so it
+# checks the backend alone. tests/selfhost_corpus_parity.py compares the two
+# compilers end to end.
+#
 # Usage:
 #   [SX_BIN=/path/to/sx] [JOBS=8] bash tests/llvm_parity.sh
 
@@ -204,7 +208,7 @@ while IFS= read -r rel; do
     esac
 done < tests/llvm_parity_locked.txt
 
-echo "llvm_parity [host=$HOST_OS -O0/-O2 + determinism]: ${passed}/${locked_count} exact pass"
+echo "llvm_parity [host=$HOST_OS -O0/-O2 + determinism, backend only: SIR of the Zig reference]: ${passed}/${locked_count} exact pass"
 if [ "$failed" -ne 0 ]; then
     exit 1
 fi
