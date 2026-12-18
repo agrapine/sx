@@ -3341,8 +3341,9 @@ sema_call :: scope {
                 }
                 if targetIdx < pCount {
                     p := fnTree.params.items[(fd.params.start as i64) + targetIdx];
-                    if !p.is_comptime and !sema_decl.isTypeKindParam(fnTree, p) and isFlexibleLiteralArg(ctx, callModId, callScopeId, argExpr) {
+                    if !p.is_comptime and !sema_decl.isTypeKindParam(fnTree, p) and isFlexibleLiteralArg(ctx, callModId, callScopeId, argExpr) and !contextualParamFits(ctx, fnTree, p.type_expr, *sub, callModId, callScopeId, argExpr) {
                         if argTy := inferTypeOfExpr(ctx, callModId, callScopeId, argExpr, callSubst) {
+                            widenGenericBinding(ctx, fnTree, p.type_expr, argTy, *sub);
                             sema_iface.unifyParamType(ctx, fnModId, fnScopeId, p.type_expr, argTy, *sub, *fnGenNames);
                         }
                         if ctx.hasErr() { return null; }
@@ -5470,7 +5471,7 @@ sema_call :: scope {
                             if isBlockP and sema_build_block.isTrailingBlockLambda(ctx, callModId, argExpr) {
                             } else {
                                 isFlex := isFlexibleLiteralArg(ctx, callModId, callScopeId, argExpr);
-                                if isFlex == flexRound {
+                                if isFlex == flexRound and !(flexRound and contextualParamFits(ctx, fnTree, p.type_expr, sub, callModId, callScopeId, argExpr)) {
                                     infTyOpt : ?u32 = null;
                                     if isInitP {
                                         infTyOpt = sema_init_plan.inferInitArgType(ctx, callModId, callScopeId, argExpr, *ctx.fnState.subst);
@@ -5479,6 +5480,7 @@ sema_call :: scope {
                                     }
                                     if infTy := infTyOpt {
                                         if !ctx.hasErr() {
+                                            if flexRound { widenGenericBinding(ctx, fnTree, p.type_expr, infTy, sub); }
                                             sema_iface.unifyParamType(ctx, fnModId, fnScopeId, p.type_expr, infTy, sub, fnGenNames);
                                         }
                                     }
@@ -5504,11 +5506,80 @@ sema_call :: scope {
             if !prepassGenericArgsRound(ctx, fnModId, fnScopeId, fd, argsRange, posStart, packParamIdx, callModId, callScopeId, sub, fnGenNames, true, false) {
                 return false;
             }
-            if !prepassGenericArgsRound(ctx, fnModId, fnScopeId, fd, argsRange, posStart, packParamIdx, callModId, callScopeId, sub, fnGenNames, false, true) {
-                return false;
-            }
         }
-        return true;
+        return prepassGenericArgsRound(ctx, fnModId, fnScopeId, fd, argsRange, posStart, packParamIdx, callModId, callScopeId, sub, fnGenNames, false, true);
+    }
+
+    // A flexible literal argument whose parameter type is already bound and
+    // that the bound type takes as it is (an untyped integer a numeric type,
+    // an untyped float a float type, element by element) does not bind.
+    private contextualParamFits :: (ctx: *sema_ctx.SemaCtx, fnTree: *ast.Ast, patNode: ast.NodeId, sub: *sema_ctx.TypeSubst, callModId: u32, callScopeId: u32, argExpr: ast.NodeId) -> bool {
+        match fnTree.nodes.items[patNode as i64].data {
+            case .type_expr: |idx| {
+                b := sub.find(fnTree.typeExprs.items[idx as i64].name) ?? return false;
+                if b.kind != .ty_b { return false; }
+                t := b.ty ?? return false;
+                return flexibleLiteralFits(ctx, callModId, callScopeId, argExpr, t);
+            }
+            case .slice_type_expr: |idx| return literalElementsFitPattern(ctx, fnTree, fnTree.sliceTypeExprs.items[idx as i64].element_type, sub, callModId, callScopeId, argExpr);
+            case .array_type_expr: |idx| return literalElementsFitPattern(ctx, fnTree, fnTree.arrayTypeExprs.items[idx as i64].element_type, sub, callModId, callScopeId, argExpr);
+            else: return false;
+        }
+    }
+
+    private literalElementsFitPattern :: (ctx: *sema_ctx.SemaCtx, fnTree: *ast.Ast, elemPat: ast.NodeId, sub: *sema_ctx.TypeSubst, callModId: u32, callScopeId: u32, argExpr: ast.NodeId) -> bool {
+        callTree := ctx.treeOf(callModId);
+        match callTree.nodes.items[argExpr as i64].data {
+            case .array_literal: |aIdx| {
+                al := callTree.arrayLiterals.items[aIdx as i64];
+                if al.type_expr != null or al.elements.len == 0 { return false; }
+                ei : u32 = 0;
+                while ei < al.elements.len {
+                    if !contextualParamFits(ctx, fnTree, elemPat, sub, callModId, callScopeId, callTree.nodeIds.items[(al.elements.start + ei) as i64]) { return false; }
+                    ei += 1;
+                }
+                return true;
+            }
+            else: return false;
+        }
+    }
+
+    private flexibleLiteralFits :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, ty: u32) -> bool {
+        tt := *ctx.irMod.types;
+        k := sema_coerce.untypedExprKind(ctx, modId, scopeId, nid);
+        if k == .untyped_int { return tt.isNumeric(ty); }
+        if k == .untyped_float { return tt.isFloat(ty); }
+        tree := ctx.treeOf(modId);
+        match tree.nodes.items[nid as i64].data {
+            case .array_literal: |aIdx| {
+                al := tree.arrayLiterals.items[aIdx as i64];
+                tk := tt.kindOf(ty);
+                if al.type_expr != null or al.elements.len == 0 { return false; }
+                if tk != .array and tk != .slice and tk != .vector { return false; }
+                tr := tt.types.items[ty as i64];
+                if tk != .slice and tr.count != al.elements.len { return false; }
+                ei : u32 = 0;
+                while ei < al.elements.len {
+                    if !flexibleLiteralFits(ctx, modId, scopeId, tree.nodeIds.items[(al.elements.start + ei) as i64], tr.elemTy) { return false; }
+                    ei += 1;
+                }
+                return true;
+            }
+            else: return false;
+        }
+    }
+
+    private widenGenericBinding :: (ctx: *sema_ctx.SemaCtx, fnTree: *ast.Ast, patNode: ast.NodeId, actualTy: u32, sub: *sema_ctx.TypeSubst) {
+        match fnTree.nodes.items[patNode as i64].data {
+            case .type_expr: |idx| {
+                nm := fnTree.typeExprs.items[idx as i64].name;
+                b := sub.find(nm) ?? return;
+                if b.kind != .ty_b { return; }
+                cur := b.ty ?? return;
+                if w := sema_iface.widerBinding(*ctx.irMod.types, cur, actualTy) { sub.setType(nm, w); }
+            }
+            else: {}
+        }
     }
 
     private LambdaRef :: struct {
