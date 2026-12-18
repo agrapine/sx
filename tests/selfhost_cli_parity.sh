@@ -311,6 +311,57 @@ if [ "$run_rc" -ne 42 ] || [ -n "$(ls -A "$RUN_TMP")" ]; then
 fi
 echo "selfhost_cli_parity: run args + exit 0/42 + temp cleanup OK"
 
+# 5b. Verify that `sx-boot` matches `sx` on --cpu and --features, on the host target of `ir-bin`, and on the `@run` delimiter of `run`.
+boot_run_matches_sx() {
+    local label="$1"
+    shift
+    local want got want_rc got_rc
+    set +e
+    want="$("$SX_BIN" run "$@" 2>&1)"
+    want_rc=$?
+    got="$(TMPDIR="$RUN_TMP" CLANG="$CLANG_BIN" "$WORK/sx-boot" run "$@" 2>&1)"
+    got_rc=$?
+    set -e
+    if [ "$got" != "$want" ] || [ "$got_rc" -ne "$want_rc" ]; then
+        echo "FAIL [$label]: sx-boot rc=$got_rc out='$got' sx rc=$want_rc out='$want'" >&2
+        exit 1
+    fi
+}
+CPU_EX=examples/comptime/host-cpu-reads-the-features-of-the-target-cpu-and-false-for-another-architecture.sx
+if [ "$ARCH" = "arm64" ]; then CRC_FEATURE="+crc"; else CRC_FEATURE="+crc32"; fi
+boot_run_matches_sx "run host cpu" "$CPU_EX"
+boot_run_matches_sx "run --cpu generic" --cpu generic "$CPU_EX"
+boot_run_matches_sx "run --features" --cpu generic --features "$CRC_FEATURE" "$CPU_EX"
+
+BUILD_CONFIG_EX=examples/platform/1604-platform-build-config.sx
+"$WORK/sx-boot" ir-bin "$BUILD_CONFIG_EX" -o "$WORK/host_ir_bin.sir"
+"$WORK/sir_print_check" "$WORK/host_ir_bin.sir" > "$WORK/host_ir_bin.txt"
+"$WORK/sx-boot" ir-dump "$BUILD_CONFIG_EX" > "$WORK/host_ir_dump.txt"
+if ! cmp -s "$WORK/host_ir_bin.txt" "$WORK/host_ir_dump.txt"; then
+    echo "FAIL [ir-bin host target]: ir-bin and ir-dump of $BUILD_CONFIG_EX differ" >&2
+    exit 1
+fi
+
+boot_run_matches_sx "run top-level @run" "$BUILD_CONFIG_EX"
+mkdir -p "$WORK/run_marker"
+cat > "$WORK/run_marker/runs.sx" << 'EOF'
+@import "modules/std.sx";
+@run print("imported run\n");
+EOF
+cat > "$WORK/run_marker/flat.sx" << 'EOF'
+@import "modules/std.sx";
+@import "runs.sx";
+main :: () { print("main\n"); }
+EOF
+cat > "$WORK/run_marker/named.sx" << 'EOF'
+@import "modules/std.sx";
+runs :: @import "runs.sx";
+main :: () { print("main\n"); }
+EOF
+boot_run_matches_sx "run flat-imported @run" "$WORK/run_marker/flat.sx"
+boot_run_matches_sx "run named-import @run" "$WORK/run_marker/named.sx"
+echo "selfhost_cli_parity: run --cpu/--features + ir-bin host target + @run delimiter OK"
+
 # 6. Verify `sx-boot test` (--list, --filter, directory walk, pass/skip, and fail).
 mkdir -p "$WORK/test_suite/sub"
 cat > "$WORK/test_suite/pass_suite.sx" << 'EOF'
@@ -1121,22 +1172,24 @@ cat > "$W/ct.sx" << 'EOF'
 }
 EOF
 ./sx-boot-native test "$W/ct.sx" 2>&1 | grep -q "1 passed (comptime)"
-./sx-boot-native test "$W/tdir/ok.sx" 2>&1 | grep -q "1 passed · 2 skipped"
-set +e
-bad_out="$(./sx-boot-native test "$W/tdir/nested/bad.sx" 2>&1)"
-brc=$?
-set -e
-[ "$brc" -ne 0 ]
-printf '%s\n' "$bad_out" | grep -q "0 passed · 2 failed"
-printf '%s\n' "$bad_out" | grep -q "CRASH bad exit2"
-set +e
-pkg_native_out="$(./sx-boot-native test --no-cache "$W/tdir" 2>&1)"
-pnrc=$?
-set -e
-[ "$pnrc" -ne 0 ]
-printf '%s\n' "$pkg_native_out" | grep -q "Compiled tdir/ok.sx"
-printf '%s\n' "$pkg_native_out" | grep -q "Compiled tdir/nested/bad.sx"
-printf '%s\n' "$pkg_native_out" | grep -q "2 packages: 1 passed · 2 failed · 2 skipped"
+if command -v clang-22 >/dev/null 2>&1 || command -v clang >/dev/null 2>&1; then
+    ./sx-boot-native test "$W/tdir/ok.sx" 2>&1 | grep -q "1 passed · 2 skipped"
+    set +e
+    bad_out="$(./sx-boot-native test "$W/tdir/nested/bad.sx" 2>&1)"
+    brc=$?
+    set -e
+    [ "$brc" -ne 0 ]
+    printf '%s\n' "$bad_out" | grep -q "0 passed · 2 failed"
+    printf '%s\n' "$bad_out" | grep -q "CRASH bad exit2"
+    set +e
+    pkg_native_out="$(./sx-boot-native test --no-cache "$W/tdir" 2>&1)"
+    pnrc=$?
+    set -e
+    [ "$pnrc" -ne 0 ]
+    printf '%s\n' "$pkg_native_out" | grep -q "Compiled tdir/ok.sx"
+    printf '%s\n' "$pkg_native_out" | grep -q "Compiled tdir/nested/bad.sx"
+    printf '%s\n' "$pkg_native_out" | grep -q "2 packages: 1 passed · 2 failed · 2 skipped"
+fi
 
 python3 - "$W/sx-boot-native" << 'PY'
 import subprocess, sys
