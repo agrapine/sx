@@ -105,13 +105,13 @@ test "a naked function takes no default context, and a C-convention function tak
     try std.testing.expectEqual(@as(usize, 1), try globalAddrCount(arena.allocator(), source, "c_entry"));
 }
 
-const DebugLines = struct { scope: u32, insts: []const u32 };
+const DebugLines = struct { file: []const u8, scope: u32, insts: []const u32 };
 
-/// The source lines that the debug info of `-O0` gives the function whose
-/// symbol is `symbol`: the line of its `DISubprogram`, then the line of each of
-/// its instructions in order.
-fn debugLines(alloc: std.mem.Allocator, source: [:0]const u8, symbol: []const u8) !DebugLines {
-    var comp = core.Compilation.init(alloc, testIo(), "main.sx", source, .{ .opt_level = .none }, &.{corpus_paths.library_dir});
+/// Where the debug info of `-O0` places the function whose symbol is `symbol`
+/// in the program whose main file is `main_path`: the file and line of its
+/// `DISubprogram`, then the line of each of its instructions in order.
+fn debugLines(alloc: std.mem.Allocator, main_path: []const u8, source: [:0]const u8, symbol: []const u8) !DebugLines {
+    var comp = core.Compilation.init(alloc, testIo(), main_path, source, .{ .opt_level = .none }, &.{corpus_paths.library_dir});
     defer comp.deinit();
     try comp.parse();
     try comp.resolveImports();
@@ -122,14 +122,15 @@ fn debugLines(alloc: std.mem.Allocator, source: [:0]const u8, symbol: []const u8
     var lines = std.mem.splitScalar(u8, ir, '\n');
     while (lines.next()) |line| {
         if (!std.mem.startsWith(u8, line, "define ") or std.mem.indexOf(u8, line, define) == null) continue;
-        const scope = try metadataLine(alloc, ir, try dbgId(line));
+        const subprogram = try dbgId(line);
+        const file = try metadataField(alloc, ir, try metadataField(alloc, ir, subprogram, "file"), "filename");
         var insts: std.ArrayList(u32) = .empty;
         while (lines.next()) |body_line| {
             if (std.mem.eql(u8, body_line, "}")) break;
             if (std.mem.indexOf(u8, body_line, "!dbg !") == null) continue;
             try insts.append(alloc, try metadataLine(alloc, ir, try dbgId(body_line)));
         }
-        return .{ .scope = scope, .insts = insts.items };
+        return .{ .file = std.mem.trim(u8, file, "\""), .scope = try metadataLine(alloc, ir, subprogram), .insts = insts.items };
     }
     return error.FunctionNotFound;
 }
@@ -141,15 +142,22 @@ fn dbgId(line: []const u8) ![]const u8 {
     return line[at..end];
 }
 
-/// The `line:` of the metadata node `id` of `ir`.
-fn metadataLine(alloc: std.mem.Allocator, ir: []const u8, id: []const u8) !u32 {
+/// The value of the field `name` of the metadata node `id` of `ir`.
+fn metadataField(alloc: std.mem.Allocator, ir: []const u8, id: []const u8, name: []const u8) ![]const u8 {
     const head = try std.fmt.allocPrint(alloc, "\n{s} = ", .{id});
     const at = std.mem.indexOf(u8, ir, head) orelse return error.MetadataNotFound;
-    const node = ir[at + head.len ..][0 .. std.mem.indexOfScalar(u8, ir[at + head.len ..], '\n') orelse return error.MetadataNotFound];
-    const field = (std.mem.indexOf(u8, node, "line: ") orelse return error.MetadataHasNoLine) + "line: ".len;
-    var end = field;
-    while (end < node.len and std.ascii.isDigit(node[end])) end += 1;
-    return std.fmt.parseInt(u32, node[field..end], 10);
+    const rest = ir[at + head.len ..];
+    const node = rest[0 .. std.mem.indexOfScalar(u8, rest, '\n') orelse return error.MetadataNotFound];
+    const key = try std.fmt.allocPrint(alloc, "{s}: ", .{name});
+    var from: usize = 0;
+    const start = while (std.mem.indexOfPos(u8, node, from, key)) |p| : (from = p + 1) {
+        if (p > 0 and (node[p - 1] == '(' or node[p - 1] == ' ')) break p + key.len;
+    } else return error.MetadataHasNoField;
+    return node[start .. std.mem.indexOfAnyPos(u8, node, start, ",)") orelse node.len];
+}
+
+fn metadataLine(alloc: std.mem.Allocator, ir: []const u8, id: []const u8) !u32 {
+    return std.fmt.parseInt(u32, try metadataField(alloc, ir, id, "line"), 10);
 }
 
 test "debug info gives a function the lines of its own declaration and closing brace, not the line of its first call" {
@@ -168,13 +176,45 @@ test "debug info gives a function the lines of its own declaration and closing b
         \\}
         \\
     ;
-    const show = try debugLines(arena.allocator(), source, "sx.show");
+    const show = try debugLines(arena.allocator(), "main.sx", source, "sx.show");
     try std.testing.expectEqual(@as(u32, 3), show.scope);
     // The spill of `n`, the body, and the implicit return.
     try std.testing.expectEqualSlices(u32, &.{ 3, 3, 4, 4, 5 }, show.insts);
-    const main = try debugLines(arena.allocator(), source, "main");
+    const main = try debugLines(arena.allocator(), "main.sx", source, "main");
     try std.testing.expectEqual(@as(u32, 7), main.scope);
     try std.testing.expectEqualSlices(u32, &.{ 8, 9, 10 }, main.insts);
+}
+
+test "debug info gives a lambda the file and line of its own body, not those of the function that holds it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dirbuf: [4096]u8 = undefined;
+    const dir = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "helper.sx", .data =
+        \\adder :: (n: i64) -> $F/(i64) -> i64 {
+        \\    return |x: i64|_{ n = n } -> i64 x + n;
+        \\}
+        \\
+    });
+    const source =
+        \\@import "modules/std.sx";
+        \\h :: @import "helper.sx";
+        \\
+        \\main :: () {
+        \\    add := h.adder(2);
+        \\    print("{}\n", add(1));
+        \\}
+        \\
+    ;
+    const lambda = try debugLines(a, try std.fs.path.join(a, &.{ dir, "main.sx" }), source, "sx.helper.__lambda_2_38");
+    try std.testing.expectEqualStrings("helper.sx", lambda.file);
+    try std.testing.expectEqual(@as(u32, 2), lambda.scope);
+    // The env field, the spill of `x`, the body, and the return.
+    try std.testing.expectEqualSlices(u32, &.{ 2, 2, 2, 2, 2, 2, 2 }, lambda.insts);
 }
 
 test "a .none link gives a static ELF executable that starts at the entry the linker script places" {
