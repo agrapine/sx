@@ -1172,22 +1172,24 @@ cat > "$W/ct.sx" << 'EOF'
 }
 EOF
 ./sx-boot-native test "$W/ct.sx" 2>&1 | grep -q "1 passed (comptime)"
-./sx-boot-native test "$W/tdir/ok.sx" 2>&1 | grep -q "1 passed · 2 skipped"
-set +e
-bad_out="$(./sx-boot-native test "$W/tdir/nested/bad.sx" 2>&1)"
-brc=$?
-set -e
-[ "$brc" -ne 0 ]
-printf '%s\n' "$bad_out" | grep -q "0 passed · 2 failed"
-printf '%s\n' "$bad_out" | grep -q "CRASH bad exit2"
-set +e
-pkg_native_out="$(./sx-boot-native test --no-cache "$W/tdir" 2>&1)"
-pnrc=$?
-set -e
-[ "$pnrc" -ne 0 ]
-printf '%s\n' "$pkg_native_out" | grep -q "Compiled tdir/ok.sx"
-printf '%s\n' "$pkg_native_out" | grep -q "Compiled tdir/nested/bad.sx"
-printf '%s\n' "$pkg_native_out" | grep -q "2 packages: 1 passed · 2 failed · 2 skipped"
+if command -v clang-22 >/dev/null 2>&1 || command -v clang >/dev/null 2>&1; then
+    ./sx-boot-native test "$W/tdir/ok.sx" 2>&1 | grep -q "1 passed · 2 skipped"
+    set +e
+    bad_out="$(./sx-boot-native test "$W/tdir/nested/bad.sx" 2>&1)"
+    brc=$?
+    set -e
+    [ "$brc" -ne 0 ]
+    printf '%s\n' "$bad_out" | grep -q "0 passed · 2 failed"
+    printf '%s\n' "$bad_out" | grep -q "CRASH bad exit2"
+    set +e
+    pkg_native_out="$(./sx-boot-native test --no-cache "$W/tdir" 2>&1)"
+    pnrc=$?
+    set -e
+    [ "$pnrc" -ne 0 ]
+    printf '%s\n' "$pkg_native_out" | grep -q "Compiled tdir/ok.sx"
+    printf '%s\n' "$pkg_native_out" | grep -q "Compiled tdir/nested/bad.sx"
+    printf '%s\n' "$pkg_native_out" | grep -q "2 packages: 1 passed · 2 failed · 2 skipped"
+fi
 
 python3 - "$W/sx-boot-native" << 'PY'
 import subprocess, sys
