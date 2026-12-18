@@ -627,8 +627,12 @@ driver_lsp :: scope {
         lines: List(i64) = .{};
         decls: List(Decl) = .{};
         imports: List(string) = .{};
+        // The allocator of `path` and `text`, which the index owns.
+        allocator: Allocator = context.allocator;
 
         deinit :: (self: *Index) {
+            mem.free(self.allocator, self.path);
+            mem.free(self.allocator, self.text);
             self.lines.deinit();
             self.decls.deinit();
             self.imports.deinit();
@@ -663,8 +667,10 @@ driver_lsp :: scope {
         return ts.source.len;
     }
 
-    private buildIndex :: (path: string, text: string) -> Index {
-        idx := Index{ path = path, text = text, lines = lineStarts(text) };
+    // Adds the declarations and imports of `idx.text` to `idx`, and frees every
+    // other allocation it makes: the server runs it on its long-lived allocator.
+    private scanIndex :: (idx: *Index) {
+        text := idx.text;
         ts := lexer.lex(text);
         defer ts.deinit();
         n := ts.tokens.len;
@@ -797,7 +803,6 @@ driver_lsp :: scope {
             }
             i += 1;
         }
-        return idx;
     }
 
     // The LSP SymbolKind of a declaration.
@@ -864,8 +869,11 @@ driver_lsp :: scope {
         decl: i64;
     }
 
+    // A message is handled in an arena that the next message resets. What the
+    // server keeps from one message to the next comes from `allocator`.
     Server :: struct {
-        exePath: ?string;
+        allocator: Allocator;
+        exePath: ?string = null;
         lower: (*imports.ProgramGraph) -> sema_lower.LowerResult;
         target: imports.TargetInfo;
         resolver: imports.ProgramGraph;
@@ -876,6 +884,68 @@ driver_lsp :: scope {
         indexes: List(Index) = .{};
         diagUris: List(string) = .{};
         shutdownRequested: bool = false;
+
+        deinit :: (self: *Server) {
+            while self.docs.len > 0 {
+                self.freeDoc(self.docs.len - 1);
+            }
+            self.docs.deinit();
+            ii : i64 = 0;
+            while ii < self.indexes.len {
+                self.indexes.items[ii].deinit();
+                ii += 1;
+            }
+            self.indexes.deinit();
+            self.freeDiagUris();
+            self.freeDirectory();
+            if r := self.rootPath { mem.free(self.allocator, r); }
+            if e := self.exePath { mem.free(self.allocator, e); }
+        }
+
+        freeDoc :: (self: *Server, di: i64) {
+            d := self.docs.items[di];
+            mem.free(self.allocator, d.uri);
+            mem.free(self.allocator, d.path);
+            mem.free(self.allocator, d.text);
+            self.docs.swapRemove(di);
+        }
+
+        freeDiagUris :: (self: *Server) {
+            ui : i64 = 0;
+            while ui < self.diagUris.len {
+                mem.free(self.allocator, self.diagUris.items[ui]);
+                ui += 1;
+            }
+            self.diagUris.deinit();
+        }
+
+        freeDirectory :: (self: *Server) {
+            if cwd := self.resolver.cwd { mem.free(self.allocator, cwd); }
+            self.resolver.cwd = null;
+            si : i64 = 0;
+            while si < self.resolver.stdlibPaths.len {
+                mem.free(self.allocator, self.resolver.stdlibPaths.items[si]);
+                si += 1;
+            }
+            self.resolver.stdlibPaths.deinit();
+        }
+
+        // Resolves imports from `cwd`, the working directory, and from the
+        // library paths that `exePath` and the environment give against it.
+        setDirectory :: (self: *Server, cwd: ?string) {
+            found := imports.discoverStdlibPaths(self.exePath, cwd);
+            self.freeDirectory();
+            push Context{ allocator = self.allocator } {
+                if c := cwd { self.resolver.cwd = mem.clone(context.allocator, c); }
+                kept := List(string).withCapacity(found.len);
+                si : i64 = 0;
+                while si < found.len {
+                    kept.append(mem.clone(context.allocator, found.items[si]));
+                    si += 1;
+                }
+                self.resolver.stdlibPaths = kept;
+            }
+        }
 
         findDoc :: (self: *Server, path: string) -> ?i64 {
             i : i64 = 0;
@@ -905,13 +975,19 @@ driver_lsp :: scope {
                 if slice.equal(self.indexes.items[i].path, path) { return i; }
                 i += 1;
             }
-            text : string = "";
+            kept : ?string = null;
             if di := self.findDoc(path) {
-                text = self.docs.items[di].text;
+                kept = mem.clone(self.allocator, self.docs.items[di].text);
             } else {
-                text = fs.readFile(path) catch { return null; };
+                push Context{ allocator = self.allocator } { kept = readText(path); }
             }
-            self.indexes.append(buildIndex(path, text));
+            text := kept ?? { return null; };
+            idx : Index = ---;
+            push Context{ allocator = self.allocator } {
+                idx = Index{ path = mem.clone(context.allocator, path), text = text, lines = lineStarts(text) };
+                scanIndex(*idx);
+            }
+            self.indexes.append(idx);
             return self.indexes.len - 1;
         }
 
@@ -1046,8 +1122,13 @@ driver_lsp :: scope {
             if p := params {
                 if rootUri := js.getStr(p, "rootUri") {
                     if root := uriToPath(rootUri) {
-                        self.rootPath = root;
-                        if enterDirectory(root) { self.resolver.cwd = imports.getCwd(); }
+                        if old := self.rootPath { mem.free(self.allocator, old); }
+                        self.rootPath = mem.clone(self.allocator, root);
+                        if enterDirectory(root) {
+                            if old := self.resolver.cwd { mem.free(self.allocator, old); }
+                            self.resolver.cwd = null;
+                            if cwd := imports.getCwd() { self.resolver.cwd = mem.clone(self.allocator, cwd); }
+                        }
                     }
                 }
             }
@@ -1056,13 +1137,13 @@ driver_lsp :: scope {
 
         setText :: (self: *Server, uri: string, text: string, version: i64) -> ?string {
             path := uriToPath(uri) ?? { return null; };
+            kept := mem.clone(self.allocator, text);
             if di := self.findDoc(path) {
-                self.dropIndex(path);
-                mem.free(context.allocator, self.docs.items[di].text);
-                self.docs.items[di].text = text;
+                mem.free(self.allocator, self.docs.items[di].text);
+                self.docs.items[di].text = kept;
                 self.docs.items[di].version = version;
             } else {
-                self.docs.append(Doc{ uri = uri, path = path, text = text, version = version });
+                self.docs.append(Doc{ uri = mem.clone(self.allocator, uri), path = mem.clone(self.allocator, path), text = kept, version = version });
             }
             self.dropIndex(path);
             return path;
@@ -1102,8 +1183,7 @@ driver_lsp :: scope {
             path := uriToPath(uri) ?? { return; };
             if di := self.findDoc(path) {
                 self.dropIndex(path);
-                mem.free(context.allocator, self.docs.items[di].text);
-                self.docs.swapRemove(di);
+                self.freeDoc(di);
             }
         }
 
@@ -1188,8 +1268,8 @@ driver_lsp :: scope {
                     di : i64 = 0;
                     while di < self.indexes.items[q.index].decls.len {
                         d : *Decl = *self.indexes.items[q.index].decls.items[di];
-                        if ownedBy(d, q.decl) {
-                            appendCompletion(*items, *names, prefix, d.name, completionKind(d.kind), signatureText(*self.indexes.items[q.index], d));
+                        if ownedBy(d, q.decl) and admitCompletion(*names, prefix, d.name) {
+                            appendCompletion(*items, d.name, completionKind(d.kind), signatureText(*self.indexes.items[q.index], d));
                         }
                         di += 1;
                     }
@@ -1202,8 +1282,8 @@ driver_lsp :: scope {
             di : i64 = 0;
             while di < self.indexes.items[ii].decls.len {
                 d : *Decl = *self.indexes.items[ii].decls.items[di];
-                if d.scopeStart <= a and a <= d.scopeEnd and (d.owner == null or d.start <= a) {
-                    appendCompletion(*items, *names, prefix, d.name, completionKind(d.kind), signatureText(*self.indexes.items[ii], d));
+                if d.scopeStart <= a and a <= d.scopeEnd and (d.owner == null or d.start <= a) and admitCompletion(*names, prefix, d.name) {
+                    appendCompletion(*items, d.name, completionKind(d.kind), signatureText(*self.indexes.items[ii], d));
                 }
                 di += 1;
             }
@@ -1215,8 +1295,8 @@ driver_lsp :: scope {
                     dj : i64 = 0;
                     while dj < self.indexes.items[ji].decls.len {
                         d : *Decl = *self.indexes.items[ji].decls.items[dj];
-                        if d.owner == null and d.scopeStart == 0 and d.kind != .variable_k {
-                            appendCompletion(*items, *names, prefix, d.name, completionKind(d.kind), signatureText(*self.indexes.items[ji], d));
+                        if d.owner == null and d.scopeStart == 0 and d.kind != .variable_k and admitCompletion(*names, prefix, d.name) {
+                            appendCompletion(*items, d.name, completionKind(d.kind), signatureText(*self.indexes.items[ji], d));
                         }
                         dj += 1;
                     }
@@ -1227,7 +1307,8 @@ driver_lsp :: scope {
             while ks < KEYWORDS.len {
                 ke := ks;
                 while ke < KEYWORDS.len and KEYWORDS[ke] != ' ' { ke += 1; }
-                appendCompletion(*items, *names, prefix, KEYWORDS[ks..ke], 14, "keyword");
+                keyword := KEYWORDS[ks..ke];
+                if admitCompletion(*names, prefix, keyword) { appendCompletion(*items, keyword, 14, "keyword"); }
                 ks = ke + 1;
             }
             items.append(']');
@@ -1408,12 +1489,12 @@ driver_lsp :: scope {
                 }
             }
             _ = diagFor(*diags, changed);
-            keep := List(string).withCapacity(diags.len);
+            keep : List(string) = .{ allocator = self.allocator };
             fi : i64 = 0;
             while fi < diags.len {
                 uri := pathToUri(diags.items[fi].path);
                 sendDiagnostics(uri, diags.items[fi].body.items);
-                if diags.items[fi].count > 0 { keep.append(uri); }
+                if diags.items[fi].count > 0 { keep.append(mem.clone(self.allocator, uri)); }
                 fi += 1;
             }
             ui : i64 = 0;
@@ -1428,7 +1509,7 @@ driver_lsp :: scope {
                 if !still { sendDiagnostics(old, ""); }
                 ui += 1;
             }
-            self.diagUris.deinit();
+            self.freeDiagUris();
             self.diagUris = keep;
         }
 
@@ -1595,14 +1676,19 @@ driver_lsp :: scope {
         sendNotification("textDocument/publishDiagnostics", buf.items);
     }
 
-    private appendCompletion :: (items: *List(u8), names: *List(string), prefix: string, name: string, kind: i64, detail: string) {
-        if !startsWith(name, prefix) { return; }
+    // Whether `name` starts with `prefix` and is not in `names`. An admitted name is added to `names`.
+    private admitCompletion :: (names: *List(string), prefix: string, name: string) -> bool {
+        if !startsWith(name, prefix) { return false; }
         i : i64 = 0;
         while i < names.len {
-            if slice.equal(names.items[i], name) { return; }
+            if slice.equal(names.items[i], name) { return false; }
             i += 1;
         }
         names.append(name);
+        return true;
+    }
+
+    private appendCompletion :: (items: *List(u8), name: string, kind: i64, detail: string) {
         if items.len > 1 { items.append(','); }
         ir_types.appendStr(items, "{\"label\":");
         appendJsonString(items, name);
@@ -1644,26 +1730,39 @@ driver_lsp :: scope {
 
     // Serves one editor session on stdin and stdout until `exit` or the end of stdin.
     serve :: (exePath: ?string, target: imports.TargetInfo, lower: (*imports.ProgramGraph) -> sema_lower.LowerResult) {
-        cwd := imports.getCwd();
         tmpSeq : i64 = 0;
         captureFd := cimport.createCaptureFile(*tmpSeq) ?? {
             writeAllFd(c.Fd.stderr, "sx-boot: lsp: cannot create the capture file of the compiler check\n");
             process.exit(1);
         };
         srv := Server{
-            exePath = exePath,
+            allocator = context.allocator,
             lower = lower,
             target = target,
-            resolver = imports.ProgramGraph{ target = target, cwd = cwd, stdlibPaths = imports.discoverStdlibPaths(exePath, cwd) },
+            resolver = imports.ProgramGraph{ target = target },
             captureFd = captureFd,
         };
+        defer srv.deinit();
+        arena := mem.LocalArena.init(256 * 1024);
+        defer arena.deinit();
+        push Context{ allocator = arena } {
+            cwd := imports.getCwd();
+            if ep := exePath { srv.exePath = mem.clone(srv.allocator, ep); }
+            srv.setDirectory(cwd);
+        }
         inBuf := mem.alloc(context.allocator, u8, 65536);
         defer mem.free(context.allocator, inBuf);
         reader := Reader{ buf = inBuf };
-        while true {
-            body := readMessage(*reader) ?? { return; };
-            srv.handleMessage(body);
-            mem.free(context.allocator, body);
+        open := true;
+        while open {
+            arena.reset();
+            push Context{ allocator = arena } {
+                if body := readMessage(*reader) {
+                    srv.handleMessage(body);
+                } else {
+                    open = false;
+                }
+            }
         }
     }
 }

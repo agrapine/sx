@@ -121,6 +121,48 @@ fn endSession(session: *Session) !void {
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try session.child.wait(session.io));
 }
 
+/// The resident memory of process `pid`, in KiB.
+fn residentKiB(a: std.mem.Allocator, io: std.Io, pid: std.process.Child.Id) !u64 {
+    if (@import("builtin").os.tag == .linux) {
+        const status = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "/proc/{d}/status", .{pid}), a, .limited(1 << 16));
+        var lines = std.mem.splitScalar(u8, status, '\n');
+        while (lines.next()) |line| {
+            if (std.mem.startsWith(u8, line, "VmRSS:")) return std.fmt.parseInt(u64, std.mem.trim(u8, line["VmRSS:".len..], " \tkB"), 10);
+        }
+        return error.MissingVmRSS;
+    }
+    const ps = try std.process.run(a, io, .{ .argv = &.{ "ps", "-o", "rss=", "-p", try std.fmt.allocPrint(a, "{d}", .{pid}) } });
+    return std.fmt.parseInt(u64, std.mem.trim(u8, ps.stdout, " \n"), 10);
+}
+
+/// 300 completion and 300 hover requests that reach into the std import
+/// closure of `<workspace>/main.sx` leave the resident memory of the server
+/// within 16 MiB of its size after the first completion and hover.
+fn expectSteadyMemory(a: std.mem.Allocator, io: std.Io, sx_boot: []const u8, dir: []const u8, workspace: []const u8, env: *const std.process.Environ.Map) !void {
+    const uri = try std.fmt.allocPrint(a, "file://{s}/main.sx", .{workspace});
+    var read_buf: [4096]u8 = undefined;
+    var session = try startSession(a, io, sx_boot, dir, env, &read_buf);
+    errdefer session.child.kill(io);
+    _ = try session.request(1, "initialize", try std.fmt.allocPrint(a, "{{\"rootUri\":{s},\"capabilities\":{{}}}}", .{try jsonString(a, try std.fmt.allocPrint(a, "file://{s}", .{workspace}))}));
+    // `add` on line 13 and `print` on line 14.
+    const completion = try position(a, uri, 13, 15);
+    const hover = try position(a, uri, 14, 5);
+    _ = try session.request(2, "textDocument/completion", completion);
+    _ = try session.request(3, "textDocument/hover", hover);
+    const before = try residentKiB(a, io, session.child.id.?);
+    var id: i64 = 10;
+    while (id < 610) : (id += 2) {
+        _ = try session.request(id, "textDocument/completion", completion);
+        _ = try session.request(id + 1, "textDocument/hover", hover);
+    }
+    const after = try residentKiB(a, io, session.child.id.?);
+    if (after > before + 16 * 1024) {
+        std.debug.print("the resident memory of sx-boot lsp went from {d} KiB to {d} KiB\n", .{ before, after });
+        return error.MemoryGrew;
+    }
+    try endSession(&session);
+}
+
 test "an editor session runs on sx-boot lsp from initialize to exit" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
@@ -225,4 +267,6 @@ test "an editor session runs on sx-boot lsp from initialize to exit" {
     try module_session.notify("textDocument/didChange", try std.fmt.allocPrint(a, "{{\"textDocument\":{{\"uri\":{s},\"version\":2}},\"contentChanges\":[{{\"text\":{s}}}]}}", .{ try jsonString(a, module_uri), try jsonString(a, unclosed) }));
     try std.testing.expectEqual(@as(usize, 1), (try module_session.diagnostics(module_uri)).len);
     try endSession(&module_session);
+
+    try expectSteadyMemory(a, io, sx_boot, dir, workspace, &env);
 }
