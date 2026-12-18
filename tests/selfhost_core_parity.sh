@@ -866,6 +866,17 @@ main :: () -> i32 {
 }
 EOF
 
+cat > "$NEG/optional_multi_return_value.sx" << 'EOF'
+@import "modules/std.sx";
+main :: () { x : ?(i64, bool) = null; if x == null { print("null\n"); } }
+EOF
+
+cat > "$NEG/optional_multi_return_channel.sx" << 'EOF'
+@import "modules/std.sx";
+pair :: (k: i64) -> ?(i64, bool, !) { if k == 0 { return null; } return .{ k, true }; }
+main :: () { r := pair(3); if r == null { print("null\n"); } }
+EOF
+
 check_reject "reserved_name"       "examples/types/0125-types-type-named-var-rejected.sx"            "reserved type name"
 check_reject "unknown_gen_field"   "examples/types/0171-types-undeclared-type-in-generic-struct-field.sx" "unknown field type"
 check_reject "enum_variant_assign" "examples/types/0185-types-payload-enum-member-assign-rejected.sx" "cannot assign directly to enum variant payload"
@@ -882,6 +893,8 @@ check_reject "caller_i64_no_import" "$NEG/caller_i64_no_import.sx"              
 check_reject "c_int_shadow_ambig"  "$NEG/c_int_shadow/main.sx"                                       "ambiguous"
 check_reject "dir_file_ambiguous"  "examples/diagnostics/1158-diagnostics-import-dir-file-ambiguous.sx" "ambiguous import"
 check_reject "multi_return_name_invalid" "examples/types/0214-types-multi-return-name-invalid.sx" "does not name any return slot"
+check_reject "optional_multi_return_value" "$NEG/optional_multi_return_value.sx" "bare-paren multi-return type is only valid as a function return type"
+check_reject "optional_multi_return_channel" "$NEG/optional_multi_return_channel.sx" "an optional multi-return takes no error channel"
 check_reject "unterm_array_init_many_ptr" "examples/types/unterminated-array-initializer-to-many-pointer-rejected.sx" "type mismatch"
 check_reject "cvar_indirect_arity" "$NEG/cvar_indirect_arity.sx" "'through' expects at least 2 arguments, but 1 was given"
 check_reject "cvar_indirect_valist_escape" "$NEG/cvar_indirect_valist_escape.sx" "cannot cross a C-variadic tail as '*@VaList'"
@@ -2062,6 +2075,7 @@ cases = extra_cases + [
     "examples/types/0207-types-named-return-defaults.sx",
     "examples/types/0210-types-multi-return-name-order.sx",
     "examples/types/0218-types-multi-return-generic-named.sx",
+    "examples/types/optional-multi-return-gives-null-or-its-tuple.sx",
     "examples/types/0225-types-payload-enum-explicit-tag-payload-construct.sx",
     "examples/types/0805-types-alias-forward-element.sx",
     "examples/types/0860-types-any-field-view-aliasing.sx",
