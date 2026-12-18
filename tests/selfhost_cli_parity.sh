@@ -1469,6 +1469,54 @@ else
     echo "selfhost_cli_parity: Emscripten page skipped (no emcc)"
 fi
 
+# 7n. Compare a `--self-contained` build, which `zig cc` links: a host
+#     program that runs, and a static x86-64 musl executable.
+if command -v zig >/dev/null 2>&1; then
+    mkdir -p "$WORK/self_contained/zig" "$WORK/self_contained/boot"
+    cat > "$WORK/self_contained/p.sx" << 'EOF'
+@import "modules/std.sx";
+main :: () -> i32 {
+    print("self-contained\n");
+    return 7;
+}
+EOF
+    for side in zig boot; do
+        if [ "$side" = zig ]; then exe="$SX_BIN"; else exe="$WORK/sx-boot"; fi
+        (cd "$WORK/self_contained/$side" && CLANG="$CLANG_BIN" "$exe" build --self-contained ../p.sx -o host >/dev/null 2>&1)
+        (cd "$WORK/self_contained/$side" && CLANG="$CLANG_BIN" "$exe" build --self-contained --target linux-musl ../p.sx -o musl >/dev/null 2>&1)
+    done
+    set +e
+    sc_zig_out="$("$WORK/self_contained/zig/host")"; sc_zig_rc=$?
+    sc_boot_out="$("$WORK/self_contained/boot/host")"; sc_boot_rc=$?
+    set -e
+    if [ "$sc_zig_out" != "self-contained" ] || [ "$sc_boot_out" != "$sc_zig_out" ] || [ "$sc_zig_rc" -ne 7 ] || [ "$sc_boot_rc" -ne 7 ]; then
+        echo "FAIL [--self-contained host]: sx=($sc_zig_rc,'$sc_zig_out') sx-boot=($sc_boot_rc,'$sc_boot_out')" >&2
+        exit 1
+    fi
+    python3 - "$WORK/self_contained/zig/musl" "$WORK/self_contained/boot/musl" << 'PY'
+import struct, sys
+for path in sys.argv[1:]:
+    data = open(path, "rb").read()
+    e_type, e_machine = struct.unpack_from("<HH", data, 16)
+    e_phoff = struct.unpack_from("<Q", data, 32)[0]
+    e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+    kinds = [struct.unpack_from("<I", data, e_phoff + i * e_phentsize)[0] for i in range(e_phnum)]
+    assert data[:4] == b"\x7fELF" and e_machine == 62 and e_type in (2, 3), f"{path}: type {e_type} machine {e_machine}"
+    assert 3 not in kinds, f"{path}: has PT_INTERP, so it is not static"
+PY
+    set +e
+    sc_bad_out="$(CLANG="$CLANG_BIN" "$WORK/sx-boot" build --self-contained --target ios-sim "$WORK/self_contained/p.sx" -o "$WORK/self_contained/ios" 2>&1)"
+    sc_bad_rc=$?
+    set -e
+    if [ "$sc_bad_rc" -eq 0 ] || ! printf '%s\n' "$sc_bad_out" | grep -qF -- "--self-contained supports macOS/Linux/Windows targets only"; then
+        echo "FAIL [--self-contained ios]: rc=$sc_bad_rc out='$sc_bad_out'" >&2
+        exit 1
+    fi
+    echo "selfhost_cli_parity: --self-contained host + musl links OK"
+else
+    echo "selfhost_cli_parity: --self-contained skipped (no zig)"
+fi
+
 # 7m. Compare the default output path of a build, `--time`, and the
 #     messages of `--emit-obj` and `--compile-only`.
 mkdir -p "$WORK/output_checks/zig" "$WORK/output_checks/boot"
