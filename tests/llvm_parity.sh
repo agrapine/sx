@@ -1462,6 +1462,8 @@ for src in \
     examples/comptime/run-waits-for-a-later-group-to-declare-a-name-an-interface-method-with-no-return-type-reads.sx \
     examples/types/0885-types-type-switch-closure.sx \
     examples/types/a-compare-of-two-vectors-gives-one-bool-for-each-lane.sx \
+    examples/generics/a-float-literal-widens-a-type-parameter-a-typed-integer-binds.sx \
+    examples/generics/a-subslice-argument-binds-a-slice-parameter-to-its-element.sx \
     examples/protocols/a-compile-time-re-erasure-dispatches-through-the-vtable-it-finds.sx \
     examples/comptime/comptime-memcpy-respects-array-element-stride.sx \
     "$work/boot_rt_checks.sx"; do
