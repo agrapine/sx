@@ -442,7 +442,11 @@ done
 for diag_src in \
     examples/ffi-objc/objc-property-arc-ownership-refuses-non-object-types.sx \
     examples/diagnostics/a-left-enum-literal-of-a-bit-operator-has-no-destination-type.sx \
-    examples/diagnostics/1230-diagnostics-slice-of-array-literal.sx; do
+    examples/diagnostics/1230-diagnostics-slice-of-array-literal.sx \
+    examples/diagnostics/inferred-return-refuses-an-untyped-value.sx \
+    examples/diagnostics/inferred-return-of-an-expression-body-refuses-an-untyped-value.sx \
+    examples/diagnostics/inferred-return-of-an-inlined-comptime-body-refuses-an-untyped-value.sx \
+    examples/diagnostics/inferred-return-of-a-pack-instance-refuses-an-untyped-value.sx; do
     set +e
     zig_diag="$("$SX_BIN" ir-bin --target aarch64-apple-macos "$diag_src" -o "$work/boot_diag.sir" 2>&1 | \
         awk '/^error: /{msg=substr($0,8)} /^  --> /{print substr($0,7) ": error: " msg}')"
@@ -1511,6 +1515,9 @@ for src in \
     examples/comptime/a-match-on-a-return-binder-selects-the-arm-of-its-alternative.sx \
     examples/comptime/a-return-binder-alternative-binds-its-captures-in-the-body.sx \
     examples/comptime/a-statement-match-on-a-return-binder-skips-an-alternative-no-arm-covers.sx \
+    examples/comptime/run-block-returns-a-value-of-a-type-it-declares.sx \
+    examples/generics/bare-return-binder-infers-from-the-body.sx \
+    examples/generics/call-reads-the-instances-inferred-return.sx \
     "$work/boot_rt_checks.sx"; do
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/rt_zig_${rid}" >/dev/null
