@@ -15014,6 +15014,48 @@ sema_ct :: scope {
         return .default_val(curTy);
     }
 
+    // Whether `nid` is a path of indexes and fields over a declared constant,
+    // whose elements the compile-time evaluator folds.
+    private placeRootIsModuleConst :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId) -> bool {
+        tree := ctx.treeOf(modId);
+        if path := sema_types.extractDotPath(tree, nid) {
+            if d := sema_types.resolveDeclName(ctx, scopeId, path, true) {
+                if fd := sema_types.followDeclAlias(ctx, d) {
+                    if fd.kind == .const_d { return true; }
+                }
+            }
+        }
+        match tree.nodes.items[nid as i64].data {
+            case .index_expr: |idx| return placeRootIsModuleConst(ctx, modId, scopeId, tree.indexExprs.items[idx as i64].object);
+            case .field_access: |faIdx| return placeRootIsModuleConst(ctx, modId, scopeId, tree.fieldAccesses.items[faIdx as i64].object);
+            else: return false;
+        }
+    }
+
+    // The value of the constant member `name` of struct type `structTy`, in the
+    // struct's declaration scope.
+    private evalStructConstMember :: (ctx: *sema_ctx.SemaCtx, structTy: u32, name: string) -> sema_ctx.ComptimeVal {
+        cNode := sema_iface.findStructConst(ctx, structTy, name) ?? return .none;
+        si := ctx.structInfoFor(structTy) ?? return .none;
+        ctree := ctx.treeOf(si.modId);
+        match ctree.nodes.items[cNode as i64].data {
+            case .const_decl: |cdIdx| {
+                cd := ctree.constDecls.items[cdIdx as i64];
+                mark := ctx.constVisiting.len;
+                if !ctx.enterConstVisiting(si.modId, cNode, cd.name) { return .none; }
+                cv := evalConst(ctx, si.modId, si.scopeId, cd.value, *si.subst);
+                ctx.leaveConstVisiting(mark);
+                if ctx.hasErr() { return .none; }
+                if ta := cd.type_annotation {
+                    declTy := sema_types.resolveConcreteType(ctx, si.modId, si.scopeId, ta, *si.subst) ?? return .none;
+                    return coerceComptimeVal(ctx, cv, declTy);
+                }
+                return cv;
+            }
+            else: return .none;
+        }
+    }
+
     evalConst :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, subst: *sema_ctx.TypeSubst) -> sema_ctx.ComptimeVal {
         tree := ctx.treeOf(modId);
         nd := tree.nodes.items[nid as i64].data;
@@ -15252,6 +15294,12 @@ sema_ct :: scope {
                             if fd.kind == .const_d {
                                 return evalConstDecl(ctx, fd);
                             }
+                            if fd.kind == .struct_d {
+                                emptyArgs : [0]u32 = .[];
+                                if tid := sema_types.resolveDeclAsType(ctx, fd, emptyArgs[0..0], subst) {
+                                    return .type_v(tid);
+                                }
+                            }
                         }
                     }
                 }
@@ -15267,8 +15315,18 @@ sema_ct :: scope {
                     case .str_v: |s| {
                         if slice.equal(fa.field, "len") { return .int_v(s.len); }
                     }
+                    case .type_v: |tid| {
+                        if ctx.irMod.types.kindOf(tid) == .struct_ty {
+                            return evalStructConstMember(ctx, tid, fa.field);
+                        }
+                    }
                     case .agg_v: |aidx| {
                         ac := ctx.aggConsts.items[aidx];
+                        if !ac.isEnumPayload and ctx.irMod.types.kindOf(ac.ty) == .struct_ty {
+                            if fi := sema_types.findStructField(*ctx.irMod.types, ac.ty, fa.field) {
+                                if fi < ac.elems.len { return ac.elems.items[fi]; }
+                            }
+                        }
                         if ac.isEnumPayload {
                             tt := *ctx.irMod.types;
                             if tt.kindOf(ac.ty) == .enum_ty {
@@ -15282,6 +15340,36 @@ sema_ct :: scope {
                         }
                     }
                     else: {}
+                }
+                return .none;
+            }
+            case .index_expr: |idx| {
+                ix := tree.indexExprs.items[idx as i64];
+                ov := evalConst(ctx, modId, scopeId, ix.object, subst);
+                if ctx.hasErr() { return .none; }
+                at : i64 = 0;
+                match evalConst(ctx, modId, scopeId, ix.index, subst) {
+                    case .int_v: |iv| { at = iv; }
+                    else: return .none;
+                }
+                if ctx.hasErr() or at < 0 { return .none; }
+                match ov {
+                    case .str_v: |sv| {
+                        if at < sv.len { return .int_v(sv[at] as i64); }
+                    }
+                    case .agg_v: |aidx| {
+                        ac := ctx.aggConsts.items[aidx];
+                        if !ac.isEnumPayload and ctx.irMod.types.kindOf(ac.ty) == .array and at < ac.elems.len {
+                            return ac.elems.items[at];
+                        }
+                    }
+                    else: {}
+                }
+                if placeRootIsModuleConst(ctx, modId, scopeId, ix.object) {
+                    savedInTypeInt := ctx.inTypeIntEval;
+                    ctx.inTypeIntEval = false;
+                    defer { ctx.inTypeIntEval = savedInTypeInt; }
+                    return evalRunGlobalInitMayDefer(ctx, modId, scopeId, nid, false);
                 }
                 return .none;
             }
