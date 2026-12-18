@@ -1552,6 +1552,14 @@ for src in \
     examples/generics/a-type-name-spells-each-generic-instance-it-holds-by-its-instance-name.sx \
     examples/modules/a-qualified-backtick-type-name-is-the-type-its-module-declares.sx \
     examples/protocols/the-sites-of-an-impl-for-backtick-i64-are-not-those-of-the-impl-for-i64.sx \
+    examples/memory/0886-memory-anyraw-view.sx \
+    examples/protocols/2001-protocols-escape-declared-global.sx \
+    examples/protocols/2002-protocols-escape-temporaries.sx \
+    examples/protocols/2003-protocols-escape-nested-recursion.sx \
+    examples/protocols/2004-protocols-escape-allocator-handle.sx \
+    examples/protocols/2155-protocols-context-vtable-field.sx \
+    examples/comptime/an-interface-declared-from-a-pointer-at-compile-time-borrows-the-pointee.sx \
+    examples/comptime/an-optional-interface-returned-from-a-global-at-compile-time-borrows-the-global.sx \
     "$work/boot_rt_checks.sx"; do
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/rt_zig_${rid}" >/dev/null
@@ -1562,6 +1570,23 @@ for src in \
     bout="$("$work/rt_boot_${rid}")" || brc=$?
     if [ "$zout" != "$bout" ] || [ "$zrc" != "$brc" ]; then
         echo "FAIL sx-boot runtime parity [$src]: zig=$zout (exit $zrc) boot=$bout (exit $brc)" >&2
+        exit 1
+    fi
+    rt_ok=$((rt_ok + 1))
+done
+
+# sx-boot refuses a compile-time result that cannot leave compile time, with the reason.
+for spec in \
+    "examples/diagnostics/2006-diagnostics-escape-global-interior.sx|escape: the value points into a global's compile-time state, which is discarded" \
+    "examples/diagnostics/2007-diagnostics-escape-unwalkable-layout.sx|escape: a referent with no layout ('*void') cannot be materialized — carry the concrete type"; do
+    IFS='|' read -r src want <<< "$spec"
+    rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
+    if SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --no-cache "$src" -o "$work/escape_bad_${rid}" 2> "$work/escape_bad_${rid}.err"; then
+        echo "FAIL escape refusal [$src]: sx-boot built it" >&2
+        exit 1
+    fi
+    if ! grep -qF "$want" "$work/escape_bad_${rid}.err"; then
+        echo "FAIL escape refusal [$src]: want \"$want\", got: $(cat "$work/escape_bad_${rid}.err")" >&2
         exit 1
     fi
     rt_ok=$((rt_ok + 1))

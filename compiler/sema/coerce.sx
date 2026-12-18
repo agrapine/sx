@@ -3521,7 +3521,74 @@ sema_coerce :: scope {
                 }
                 return .ok(agg);
             }
+            case .iface_v: |iidx| {
+                if tRec.kind != .struct_ty or !tRec.isInterface { return .not_const; }
+                ic := ctx.ifaceConsts.items[iidx as i64];
+                if !sema_types.sameType(tt, ic.ty, ty) { return .not_const; }
+                refGid := escapedReferentGlobal(ctx, ic.referent, modId, nid) ?? return .err;
+                vtGid := sema_iface.ensureVtableGlobalAt(ctx, ty, ic.concreteTy, modId, nid) ?? {
+                    if !ctx.hasErr() { ctx.setErrAt(modId, nid, "cannot emit unresolved compile-time value"); }
+                    return .err;
+                };
+                agg := sir.ConstVal{ tag = .aggregate };
+                agg.elems.append(sir.ConstVal{ tag = .global_ref, idVal = refGid });
+                agg.elems.append(sir.ConstVal{ tag = .int, intVal = ic.concreteTy as i64 });
+                agg.elems.append(sir.ConstVal{ tag = .global_ref, idVal = vtGid });
+                return .ok(agg);
+            }
+            case .obj_ptr_v: |oidx| {
+                if tRec.kind != .pointer { return .not_const; }
+                gid := escapedObjectGlobal(ctx, oidx, modId, nid) ?? return .err;
+                return .ok(sir.ConstVal{ tag = .global_ref, idVal = gid });
+            }
             else: return .not_const;
+        }
+    }
+
+    // The global an escaped interface handle borrows: a declared global's own
+    // symbol, or the anonymous global of a compile-time temporary.
+    private escapedReferentGlobal :: (ctx: *sema_ctx.SemaCtx, referent: sema_ctx.ComptimeVal, modId: u32, nid: ast.NodeId) -> ?u32 {
+        match referent {
+            case .global_ptr_v: |gidx| {
+                gr := ctx.globalRefConsts.items[gidx as i64];
+                if gid := sema_decl.ensureGlobal(ctx, gr.modId, gr.scopeId, gr.nodeId) { return gid; }
+            }
+            case .obj_ptr_v: |oidx| return escapedObjectGlobal(ctx, oidx, modId, nid);
+            else: {}
+        }
+        if !ctx.hasErr() { ctx.setErrAt(modId, nid, "cannot emit unresolved compile-time value"); }
+        return null;
+    }
+
+    // The anonymous writable global that compile-time temporary `oidx`
+    // materializes as. Every pointer to the object takes this one global, so
+    // the object keeps its identity after the escape. The global exists
+    // before its initializer is built, so an object that points to itself
+    // takes its own address.
+    private escapedObjectGlobal :: (ctx: *sema_ctx.SemaCtx, oidx: u32, modId: u32, nid: ast.NodeId) -> ?u32 {
+        obj := ctx.ctObjects.items[oidx as i64];
+        if gid := obj.gid { return gid; }
+        tt := *ctx.irMod.types;
+        seq := ctx.nextGlobalSeq;
+        ctx.nextGlobalSeq += 1;
+        gid := ctx.irMod.addGlobal(sir.GlobalRec{
+            name = tt.internString(concat("__ct_obj_", sema_ctx.SemaCtx.u32Key(seq))),
+            ty = obj.ty,
+            isConst = false,
+        });
+        ctx.ctObjects.items[oidx as i64].gid = gid;
+        match comptimeValToSirConst(ctx, modId, nid, obj.val, obj.ty) {
+            case .ok: |iv| {
+                ctx.irMod.globals.items[gid as i64].initVal = iv;
+                return gid;
+            }
+            case .not_const: {
+                if !ctx.hasErr() {
+                    ctx.setErrAt(modId, nid, concat("escape: a '", concat(tt.formatTypeName(obj.ty), "' value cannot be materialized as static data")));
+                }
+                return null;
+            }
+            case .err: return null;
         }
     }
 
@@ -3879,6 +3946,20 @@ sema_coerce :: scope {
                 }
                 ev := buildErrorVal(ctx, ty, ec.tagId, payVal);
                 return sema_ctx.ExprVal{ ref = ev, ty = ty, comptimeVal = cv };
+            }
+            case .iface_v: |iidx| {
+                ic := ctx.ifaceConsts.items[iidx as i64];
+                refGid := escapedReferentGlobal(ctx, ic.referent, modId, nid) ?? return null;
+                pVoid := tt.pointerTo(ir_types.TYPE_VOID);
+                pG := tt.pointerTo(ctx.irMod.globals.items[refGid as i64].ty);
+                ctxPtr := ctx.builder.conv(.bitcast, ctx.builder.globalAddr(pG, refGid), pG, pVoid);
+                h := emitInterfaceHandle(ctx, ic.ty, ic.concreteTy, ctxPtr, modId, nid) ?? return null;
+                return sema_ctx.ExprVal{ ref = h, ty = ic.ty, comptimeVal = cv };
+            }
+            case .obj_ptr_v: |oidx| {
+                gid := escapedObjectGlobal(ctx, oidx, modId, nid) ?? return null;
+                pTy := tt.pointerTo(ctx.ctObjects.items[oidx as i64].ty);
+                return sema_ctx.ExprVal{ ref = ctx.builder.globalAddr(pTy, gid), ty = pTy, comptimeVal = cv };
             }
             case .void_v: return sema_ctx.ExprVal{ ref = 0, ty = ir_types.TYPE_VOID };
             else: {
