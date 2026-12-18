@@ -1453,6 +1453,7 @@ for src in \
     examples/comptime/a-narrow-union-member-store-at-compile-time-keeps-the-bytes-after-it.sx \
     examples/comptime/a-union-member-store-at-compile-time-does-not-read-the-member-held-before.sx \
     examples/comptime/a-union-member-store-at-compile-time-can-take-its-value-from-another-member.sx \
+    examples/comptime/a-field-store-into-a-union-member-at-compile-time-does-not-read-the-member-held-before.sx \
     "$work/boot_rt_checks.sx"; do
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/rt_zig_${rid}" >/dev/null
