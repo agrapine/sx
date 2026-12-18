@@ -1574,7 +1574,8 @@ for src in \
     examples/errors/1034-errors-interp-frames.sx \
     examples/types/modeled-conversion-views.sx \
     examples/closures/a-closure-of-a-function-pointer-constant-is-a-compile-time-constant.sx \
-    examples/modules/0738-modules-comptime-arg-caller-context.sx; do
+    examples/modules/0738-modules-comptime-arg-caller-context.sx \
+    examples/comptime/a-body-reads-each-comptime-value-parameter-at-its-declared-type.sx; do
     rid="stage_$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     for comp in zig boot; do
         if [ "$comp" = "zig" ]; then
