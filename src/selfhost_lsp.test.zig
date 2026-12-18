@@ -163,6 +163,40 @@ fn expectSteadyMemory(a: std.mem.Allocator, io: std.Io, sx_boot: []const u8, dir
     try endSession(&session);
 }
 
+/// An editor starts the server with no environment, from a folder that holds
+/// the workspace and a toolchain with the library next to its executable, and
+/// gives the executable as a path relative to that folder. The server enters
+/// the workspace and still finds the library: the check of `main.sx` reports
+/// no error, and `print` resolves into std.
+fn expectLibraryBesideExecutable(a: std.mem.Allocator, io: std.Io, sx_boot: []const u8, dir: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    const home = try std.fs.path.join(a, &.{ dir, "home" });
+    try cwd.createDirPath(io, try std.fs.path.join(a, &.{ home, "tools", "sx", "bin" }));
+    try cwd.symLink(io, sx_boot, try std.fs.path.join(a, &.{ home, "tools", "sx", "bin", "sx-boot" }), .{});
+    try cwd.symLink(io, corpus_paths.library_dir, try std.fs.path.join(a, &.{ home, "tools", "sx", "library" }), .{ .is_directory = true });
+    const project = try std.fs.path.join(a, &.{ home, "project" });
+    try cwd.createDirPath(io, project);
+    const source = "@import \"modules/std.sx\";\n\nmain :: () {\n    print(\"{}\\n\", 1);\n}\n";
+    const main_path = try std.fs.path.join(a, &.{ project, "main.sx" });
+    try cwd.writeFile(io, .{ .sub_path = main_path, .data = source });
+    const uri = try std.fmt.allocPrint(a, "file://{s}", .{main_path});
+
+    var no_env = std.process.Environ.Map.init(a);
+    var read_buf: [4096]u8 = undefined;
+    var session = try startSession(a, io, "tools/sx/bin/sx-boot", home, &no_env, &read_buf);
+    errdefer session.child.kill(io);
+    _ = try session.request(1, "initialize", try std.fmt.allocPrint(a, "{{\"rootUri\":{s},\"capabilities\":{{}}}}", .{try jsonString(a, try std.fmt.allocPrint(a, "file://{s}", .{project}))}));
+    try session.notify("textDocument/didOpen", try std.fmt.allocPrint(a, "{{\"textDocument\":{{\"uri\":{s},\"languageId\":\"sx\",\"version\":1,\"text\":{s}}}}}", .{ try jsonString(a, uri), try jsonString(a, source) }));
+    const errors = try session.diagnostics(uri);
+    for (errors) |e| std.debug.print("unexpected diagnostic: {s}\n", .{e.object.get("message").?.string});
+    try std.testing.expectEqual(@as(usize, 0), errors.len);
+    const definition = try session.request(2, "textDocument/definition", try position(a, uri, 3, 5));
+    const result = definition.object.get("result").?;
+    try std.testing.expect(result == .object);
+    try std.testing.expect(std.mem.endsWith(u8, result.object.get("uri").?.string, "/modules/std.sx"));
+    try endSession(&session);
+}
+
 test "an editor session runs on sx-boot lsp from initialize to exit" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
@@ -269,4 +303,5 @@ test "an editor session runs on sx-boot lsp from initialize to exit" {
     try endSession(&module_session);
 
     try expectSteadyMemory(a, io, sx_boot, dir, workspace, &env);
+    try expectLibraryBesideExecutable(a, io, sx_boot, dir);
 }
