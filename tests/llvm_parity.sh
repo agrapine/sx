@@ -449,7 +449,8 @@ for diag_src in \
     examples/diagnostics/inferred-return-of-a-pack-instance-refuses-an-untyped-value.sx \
     examples/diagnostics/a-void-method-result-binds-no-name-in-an-instance-that-binds-void.sx \
     examples/diagnostics/try-of-a-missing-namespace-member-reports-the-member.sx \
-    examples/diagnostics/an-optional-chain-reads-no-field-of-a-slice-payload.sx; do
+    examples/diagnostics/an-optional-chain-reads-no-field-of-a-slice-payload.sx \
+    examples/diagnostics/force-unwrap-of-an-index-into-an-optional-variable-is-refused.sx; do
     set +e
     zig_diag="$("$SX_BIN" ir-bin --target aarch64-apple-macos "$diag_src" -o "$work/boot_diag.sir" 2>&1 | \
         awk '/^error: /{msg=substr($0,8)} /^  --> /{print substr($0,7) ": error: " msg}')"
