@@ -22,6 +22,7 @@
 @import "compiler/sema/build_block.sx";
 @import "compiler/sema/ffi.sx";
 @import "compiler/sema/objc_class.sx";
+@import "compiler/sema/call.sx";
 
 sema_stmt :: scope {
     PlaceKind :: enum u8 {
@@ -117,75 +118,240 @@ sema_stmt :: scope {
         return true;
     }
 
-    // Whether `nid` is a value written with a type parameter the instance binds
-    // to `void`: a `void` local, or a call or member read of a generic instance.
-    private voidOfTypeParam :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, nid: ast.NodeId) -> bool {
+    // Whether `nid`'s type, as it is written, is a type parameter the instance
+    // binds to `void`: a `void` local, a call whose callee writes its result
+    // value as a type parameter (also under `try` and `catch`), or a field
+    // whose written type is a type parameter of its struct.
+    private voidOfTypeParam :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, modId: u32, nid: ast.NodeId) -> bool {
         match tree.nodes.items[nid].data {
             case .identifier: |idIdx| {
                 lv := ctx.lookupLocal(tree.identifiers.items[idIdx].name) ?? return false;
                 return lv.ty == ir_types.TYPE_VOID;
             }
-            case .try_expr: |inner| return voidOfTypeParam(ctx, tree, inner);
-            case .catch_expr: |ceIdx| return voidOfTypeParam(ctx, tree, tree.catchExprs.items[ceIdx].operand);
-            case .call: |cIdx| return !calleeWritesVoid(ctx, tree, tree.calls.items[cIdx].callee) and instanceBindsVoid(ctx);
-            case .field_access: |_| return instanceBindsVoid(ctx);
+            case .try_expr: |inner| return voidOfTypeParam(ctx, tree, modId, inner);
+            case .catch_expr: |ceIdx| return voidOfTypeParam(ctx, tree, modId, tree.catchExprs.items[ceIdx].operand);
+            case .call: |cIdx| return voidCallResult(ctx, tree, modId, tree.calls.items[cIdx].callee);
+            case .field_access: |faIdx| {
+                wf := writtenField(ctx, tree, modId, faIdx) ?? return false;
+                return namesTypeParam(wf.tree, wf.written, wf.typeParams);
+            }
             else: return false;
         }
     }
 
-    // A named function whose written result is `void` or absent.
-    private calleeWritesVoid :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, callee: ast.NodeId) -> bool {
-        nm := "";
+    // Whether the callee writes its result value as a type parameter: one of
+    // the instance (a callable parameter), of the generic struct that holds
+    // the callee (a callable field or a method), or of the callee itself.
+    private voidCallResult :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, modId: u32, callee: ast.NodeId) -> bool {
         match tree.nodes.items[callee].data {
-            case .identifier: |idIdx| { nm = tree.identifiers.items[idIdx].name; }
+            case .identifier: |idIdx| {
+                if p := instanceParam(ctx, tree.identifiers.items[idIdx].name) {
+                    fTree := ctx.treeOf(ctx.fnState.modId);
+                    result := writtenResult(fTree, p.type_expr) ?? return false;
+                    value := writtenValue(fTree, result) ?? return false;
+                    return voidTypeParam(ctx, fTree, value);
+                }
+            }
+            case .field_access: |faIdx| {
+                if wf := writtenField(ctx, tree, modId, faIdx) {
+                    result := writtenResult(wf.tree, wf.written) ?? return false;
+                    value := writtenValue(wf.tree, result) ?? return false;
+                    return namesTypeParam(wf.tree, value, wf.typeParams);
+                }
+            }
+            else: {}
+        }
+        wc := writtenCallee(ctx, tree, modId, callee) ?? return false;
+        fIdx : u32 = 0;
+        match wc.tree.nodes.items[wc.nodeId].data {
+            case .fn_decl: |fi| { fIdx = fi; }
             else: return false;
         }
-        if ctx.lookupLocal(nm) != null { return false; }
-        d := sema_types.resolveDeclName(ctx, ctx.fnState.scopeId, nm, false) ?? return false;
-        fd := sema_types.followDeclAlias(ctx, d) ?? return false;
-        if fd.kind != .fn_d { return false; }
-        fnTree := ctx.treeOf(fd.modId);
-        match fnTree.nodes.items[fd.nodeId].data {
-            case .fn_decl: |fIdx| {
-                rt := fnTree.fnDecls.items[fIdx].return_type ?? return true;
-                match fnTree.nodes.items[rt].data {
-                    case .type_expr: |tIdx| {
-                        te := fnTree.typeExprs.items[tIdx];
-                        return !te.is_raw and slice.equal(te.name, "void");
-                    }
-                    else: return false;
-                }
+        fd := wc.tree.fnDecls.items[fIdx];
+        rt := fd.return_type ?? return false;
+        value := writtenValue(wc.tree, rt) ?? return false;
+        if namesTypeParam(wc.tree, value, fd.type_params) { return true; }
+        inst := wc.instance ?? return false;
+        match wc.tree.nodes.items[value].data {
+            case .type_expr: |tIdx| {
+                b := inst.find(wc.tree.typeExprs.items[tIdx].name) ?? return false;
+                if b.kind != .ty_b { return false; }
+                return b.ty == ir_types.TYPE_VOID;
             }
             else: return false;
         }
     }
 
-    private instanceBindsVoid :: (ctx: *sema_ctx.SemaCtx) -> bool {
-        si : i64 = 0;
-        while si < ctx.fnState.subst.items.len {
-            b := ctx.fnState.subst.items.items[si];
-            if b.kind == .ty_b {
-                if t := b.ty {
-                    if t == ir_types.TYPE_VOID { return true; }
-                }
+    private WrittenCallee :: struct {
+        tree: *ast.Ast;
+        nodeId: ast.NodeId;
+        instance: ?*sema_ctx.TypeSubst = null;
+    }
+
+    // The declaration a call selects before it lowers: a method of the struct
+    // its receiver value has, with that struct's bindings, or a function the
+    // callee names.
+    private writtenCallee :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, modId: u32, callee: ast.NodeId) -> ?WrittenCallee {
+        match tree.nodes.items[callee].data {
+            case .identifier: |idIdx| {
+                nm := tree.identifiers.items[idIdx].name;
+                if ctx.lookupLocal(nm) != null { return null; }
+                d := sema_types.resolveDeclName(ctx, ctx.fnState.scopeId, nm, false) ?? return null;
+                fd := sema_types.followDeclAlias(ctx, d) ?? return null;
+                if fd.kind != .fn_d { return null; }
+                return WrittenCallee{ tree = ctx.treeOf(fd.modId), nodeId = fd.nodeId };
             }
-            si += 1;
+            case .field_access: |faIdx| {
+                fa := tree.fieldAccesses.items[faIdx];
+                if sTy := receiverStruct(ctx, modId, fa.object) {
+                    si := ctx.structInfoFor(sTy) ?? return null;
+                    mNode := sema_iface.findStructMethod(ctx, sTy, fa.field, false, false) ?? return null;
+                    return WrittenCallee{ tree = ctx.treeOf(si.modId), nodeId = mNode, instance = *si.subst };
+                }
+                path := sema_types.extractDotPath(tree, callee) ?? return null;
+                d := sema_types.resolveDeclNameWithDomain(ctx, ctx.fnState.scopeId, path, false, .callable_only) ?? return null;
+                fd := sema_types.followDeclAlias(ctx, d) ?? return null;
+                if fd.kind != .fn_d { return null; }
+                return WrittenCallee{ tree = ctx.treeOf(fd.modId), nodeId = fd.nodeId };
+            }
+            else: return null;
         }
-        if st := ctx.fnState.subst.selfType {
-            if si2 := ctx.structInfoFor(st) {
-                ti : i64 = 0;
-                while ti < si2.subst.items.len {
-                    b := si2.subst.items.items[ti];
-                    if b.kind == .ty_b {
-                        if t := b.ty {
-                            if t == ir_types.TYPE_VOID { return true; }
-                        }
+    }
+
+    // The struct a receiver value has, through one pointer.
+    private receiverStruct :: (ctx: *sema_ctx.SemaCtx, modId: u32, object: ast.NodeId) -> ?u32 {
+        objTy := sema_call.inferTypeOfExpr(ctx, modId, ctx.fnState.scopeId, object, *ctx.fnState.subst) ?? return null;
+        if ctx.irMod.types.kindOf(objTy) == .pointer {
+            objTy = ctx.irMod.types.types.items[objTy].elemTy;
+        }
+        if ctx.irMod.types.kindOf(objTy) != .struct_ty { return null; }
+        if ctx.structInfoFor(objTy) == null { return null; }
+        return objTy;
+    }
+
+    // A field of a struct instance: the type it is written with, and the
+    // struct's type parameters that type can name.
+    private WrittenField :: struct {
+        tree: *ast.Ast;
+        written: ast.NodeId;
+        typeParams: ast.SliceRange;
+    }
+
+    private writtenField :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, modId: u32, faIdx: u32) -> ?WrittenField {
+        fa := tree.fieldAccesses.items[faIdx];
+        sTy := receiverStruct(ctx, modId, fa.object) ?? return null;
+        si := ctx.structInfoFor(sTy) ?? return null;
+        sTree := ctx.treeOf(si.modId);
+        sdIdx : u32 = 0;
+        match sTree.nodes.items[si.nodeId].data {
+            case .struct_decl: |sx| { sdIdx = sx; }
+            else: return null;
+        }
+        sd := sTree.structDecls.items[sdIdx];
+        fi : u32 = 0;
+        while fi < sd.field_names.len {
+            if slice.equal(sTree.strings.items[sd.field_names.start + fi], fa.field) {
+                written := sTree.optNodeIds.items[sd.field_types.start + fi] ?? return null;
+                return WrittenField{ tree = sTree, written = written, typeParams = sd.type_params };
+            }
+            fi += 1;
+        }
+        return null;
+    }
+
+    // Whether `ty` is written as one of `params`.
+    private namesTypeParam :: (tree: *ast.Ast, ty: ast.NodeId, params: ast.SliceRange) -> bool {
+        match tree.nodes.items[ty].data {
+            case .type_expr: |tIdx| {
+                nm := tree.typeExprs.items[tIdx].name;
+                pi : u32 = 0;
+                while pi < params.len {
+                    if slice.equal(tree.typeParams.items[params.start + pi].name, nm) { return true; }
+                    pi += 1;
+                }
+                return false;
+            }
+            else: return false;
+        }
+    }
+
+    // The parameter of the instance's declaration that `name` reads: null when
+    // a local of the body shadows it. The parameters precede the body's scope.
+    private instanceParam :: (ctx: *sema_ctx.SemaCtx, name: string) -> ?ast.Param {
+        dn := ctx.fnState.declNodeId ?? return null;
+        if ctx.fnState.scopeMarks.len == 0 { return null; }
+        bodyMark := if ctx.fnState.scopeMarks.len > 1 then ctx.fnState.scopeMarks.items[1] else ctx.fnState.locals.len;
+        i := ctx.fnState.locals.len;
+        while i > 0 {
+            i -= 1;
+            if slice.equal(ctx.fnState.locals.items[i].name, name) { break; }
+        }
+        if i >= bodyMark or !slice.equal(ctx.fnState.locals.items[i].name, name) { return null; }
+        fTree := ctx.treeOf(ctx.fnState.modId);
+        fIdx : u32 = 0;
+        match fTree.nodes.items[dn].data {
+            case .fn_decl: |fi| { fIdx = fi; }
+            else: return null;
+        }
+        fd := fTree.fnDecls.items[fIdx];
+        pi : u32 = 0;
+        while pi < fd.params.len {
+            p := fTree.params.items[fd.params.start + pi];
+            if slice.equal(p.name, name) { return p; }
+            pi += 1;
+        }
+        return null;
+    }
+
+    // The result a callable parameter type is written with.
+    private writtenResult :: (tree: *ast.Ast, ty: ast.NodeId) -> ?ast.NodeId {
+        match tree.nodes.items[ty].data {
+            case .closure_type_expr: |ctIdx| return tree.closureTypeExprs.items[ctIdx].return_type;
+            case .function_type_expr: |ftIdx| return tree.fnTypeExprs.items[ftIdx].return_type;
+            case .type_expr: |tIdx| {
+                te := tree.typeExprs.items[tIdx];
+                if !te.is_generic { return null; }
+                bi : u32 = 0;
+                while bi < te.type_bounds.len {
+                    bn := tree.nodeIds.items[te.type_bounds.start + bi];
+                    match tree.nodes.items[bn].data {
+                        case .function_type_expr: |ftIdx| return tree.fnTypeExprs.items[ftIdx].return_type;
+                        else: {}
                     }
-                    ti += 1;
+                    bi += 1;
                 }
+                return null;
             }
+            else: return null;
         }
-        return false;
+    }
+
+    // The one value a written result carries: the result itself, or the value
+    // beside its channel (`(R, !E)`). Null for any other list.
+    private writtenValue :: (tree: *ast.Ast, result: ast.NodeId) -> ?ast.NodeId {
+        fields := ast.SliceRange{};
+        match tree.nodes.items[result].data {
+            case .tuple_type_expr: |ttIdx| { fields = tree.tupleTypeExprs.items[ttIdx].field_types; }
+            case .return_type_expr: |rtIdx| { fields = tree.returnTypeExprs.items[rtIdx].field_types; }
+            else: return result;
+        }
+        if fields.len != 2 { return null; }
+        match tree.nodes.items[tree.nodeIds.items[fields.start + 1]].data {
+            case .error_type_expr: |_| return tree.nodeIds.items[fields.start];
+            else: return null;
+        }
+    }
+
+    // Whether `ty` is written as a type parameter the instance binds to `void`.
+    private voidTypeParam :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, ty: ast.NodeId) -> bool {
+        match tree.nodes.items[ty].data {
+            case .type_expr: |tIdx| {
+                b := ctx.fnState.subst.find(tree.typeExprs.items[tIdx].name) ?? return false;
+                if b.kind != .ty_b { return false; }
+                return b.ty == ir_types.TYPE_VOID;
+            }
+            else: return false;
+        }
     }
 
     packNoRuntimeValueMsg :: (packName: ?string) -> string {
@@ -1273,8 +1439,11 @@ sema_stmt :: scope {
                         ev = sema_ctx.ExprVal{ ref = errRef, ty = errTy, calleeFid = ev.calleeFid, calleeGroup = ev.calleeGroup };
                     }
                     finalTy := declTy ?? ev.ty;
-                    if finalTy == ir_types.TYPE_VOID and !voidOfTypeParam(ctx, tree, initN) {
-                        ctx.setErrAt(modId, nid, concat("cannot initialize variable with void value: ", vd.name));
+                    if finalTy == ir_types.TYPE_VOID and !voidOfTypeParam(ctx, tree, modId, initN) {
+                        match tree.nodes.items[initN].data {
+                            case .catch_expr: |_| ctx.setErrAt(modId, initN, concat("'", concat(vd.name, "' has nothing to bind — `catch` on a pure failable ('!E') produces no value")));
+                            else: ctx.setErrAt(modId, initN, concat("'", concat(vd.name, "' cannot bind 'void' — this expression produces no value")));
+                        }
                         return;
                     }
                     if ctx.irMod.types.kindOf(finalTy) == .failable {
