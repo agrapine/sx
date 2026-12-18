@@ -105,6 +105,78 @@ test "a naked function takes no default context, and a C-convention function tak
     try std.testing.expectEqual(@as(usize, 1), try globalAddrCount(arena.allocator(), source, "c_entry"));
 }
 
+const DebugLines = struct { scope: u32, insts: []const u32 };
+
+/// The source lines that the debug info of `-O0` gives the function whose
+/// symbol is `symbol`: the line of its `DISubprogram`, then the line of each of
+/// its instructions in order.
+fn debugLines(alloc: std.mem.Allocator, source: [:0]const u8, symbol: []const u8) !DebugLines {
+    var comp = core.Compilation.init(alloc, testIo(), "main.sx", source, .{ .opt_level = .none }, &.{corpus_paths.library_dir});
+    defer comp.deinit();
+    try comp.parse();
+    try comp.resolveImports();
+    try comp.generateCode();
+    const ir = comp.ir_emitter.?.dumpToString();
+
+    const define = try std.fmt.allocPrint(alloc, " @{s}(", .{symbol});
+    var lines = std.mem.splitScalar(u8, ir, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "define ") or std.mem.indexOf(u8, line, define) == null) continue;
+        const scope = try metadataLine(alloc, ir, try dbgId(line));
+        var insts: std.ArrayList(u32) = .empty;
+        while (lines.next()) |body_line| {
+            if (std.mem.eql(u8, body_line, "}")) break;
+            if (std.mem.indexOf(u8, body_line, "!dbg !") == null) continue;
+            try insts.append(alloc, try metadataLine(alloc, ir, try dbgId(body_line)));
+        }
+        return .{ .scope = scope, .insts = insts.items };
+    }
+    return error.FunctionNotFound;
+}
+
+fn dbgId(line: []const u8) ![]const u8 {
+    const at = (std.mem.lastIndexOf(u8, line, "!dbg !") orelse return error.NoDebugLocation) + "!dbg ".len;
+    var end = at + 1;
+    while (end < line.len and std.ascii.isDigit(line[end])) end += 1;
+    return line[at..end];
+}
+
+/// The `line:` of the metadata node `id` of `ir`.
+fn metadataLine(alloc: std.mem.Allocator, ir: []const u8, id: []const u8) !u32 {
+    const head = try std.fmt.allocPrint(alloc, "\n{s} = ", .{id});
+    const at = std.mem.indexOf(u8, ir, head) orelse return error.MetadataNotFound;
+    const node = ir[at + head.len ..][0 .. std.mem.indexOfScalar(u8, ir[at + head.len ..], '\n') orelse return error.MetadataNotFound];
+    const field = (std.mem.indexOf(u8, node, "line: ") orelse return error.MetadataHasNoLine) + "line: ".len;
+    var end = field;
+    while (end < node.len and std.ascii.isDigit(node[end])) end += 1;
+    return std.fmt.parseInt(u32, node[field..end], 10);
+}
+
+test "debug info gives a function the lines of its own declaration and closing brace, not the line of its first call" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\@import "modules/std.sx";
+        \\
+        \\show :: (n: i64) {
+        \\    print("{}\n", n);
+        \\}
+        \\
+        \\main :: () {
+        \\    show(1);
+        \\    show(2);
+        \\}
+        \\
+    ;
+    const show = try debugLines(arena.allocator(), source, "sx.show");
+    try std.testing.expectEqual(@as(u32, 3), show.scope);
+    // The spill of `n`, the body, and the implicit return.
+    try std.testing.expectEqualSlices(u32, &.{ 3, 3, 4, 4, 5 }, show.insts);
+    const main = try debugLines(arena.allocator(), source, "main");
+    try std.testing.expectEqual(@as(u32, 7), main.scope);
+    try std.testing.expectEqualSlices(u32, &.{ 8, 9, 10 }, main.insts);
+}
+
 test "a .none link gives a static ELF executable that starts at the entry the linker script places" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

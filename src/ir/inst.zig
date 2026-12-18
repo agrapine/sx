@@ -875,6 +875,11 @@ pub const Function = struct {
     linkage: Linkage = .internal,
     call_conv: CallingConvention = .default,
     source_file: ?[]const u8 = null,
+    /// The span in `source_file` that the function's debug scope starts at and
+    /// that an instruction emitted outside any source node carries: the
+    /// declaration of a declared function, else the span the lowering stood at
+    /// when the builder entered the function. Null until then.
+    decl_span: ?Span = null,
     /// The C calling convention's `...` tail at the IR signature level: a `...`
     /// on an effective-C signature, or an `@extern` decl's `..name: []T`.
     /// An sx-side `..T` param is slice-packed before lowering and reaches IR as

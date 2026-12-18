@@ -81,7 +81,7 @@ pub fn emitTraceClear(self: *Lowering) void {
 }
 
 /// The trace frame value for a failure site. Emits the
-/// niladic `.trace_frame` op (span-stamped via `Builder.current_span`); each
+/// niladic `.trace_frame` op (span-stamped via `Builder.currentSpan`); each
 /// backend resolves it to a real frame — `emit_llvm` to a `Frame*`, `interp`
 /// to a packed `(func_id, offset)`. The result feeds `sx_trace_push`.
 pub fn placeholderTraceFrame(self: *Lowering) Ref {
