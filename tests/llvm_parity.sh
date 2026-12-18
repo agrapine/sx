@@ -1471,17 +1471,6 @@ for src in \
     examples/generics/a-subslice-argument-binds-a-slice-parameter-to-its-element.sx \
     examples/protocols/a-compile-time-re-erasure-dispatches-through-the-vtable-it-finds.sx \
     examples/comptime/comptime-memcpy-respects-array-element-stride.sx \
-    examples/comptime/any-to-string-renders-a-string-and-a-float-at-compile-time.sx \
-    examples/comptime/a-union-member-read-at-compile-time-gives-the-bytes-another-member-wrote.sx \
-    examples/comptime/an-address-of-a-narrow-union-member-at-compile-time-keeps-the-wider-bytes.sx \
-    examples/comptime/a-narrow-union-member-store-at-compile-time-keeps-the-bytes-after-it.sx \
-    examples/comptime/a-union-member-store-at-compile-time-does-not-read-the-member-held-before.sx \
-    examples/comptime/a-union-member-store-at-compile-time-can-take-its-value-from-another-member.sx \
-    examples/comptime/a-field-store-into-a-union-member-at-compile-time-does-not-read-the-member-held-before.sx \
-    examples/comptime/a-field-store-into-a-union-member-at-compile-time-can-take-its-value-from-another-member.sx \
-    examples/comptime/a-property-setter-at-compile-time-evaluates-its-receiver-before-its-value.sx \
-    examples/comptime/a-field-store-at-compile-time-evaluates-its-value-then-its-target-once.sx \
-    examples/comptime/a-property-setter-on-a-union-member-at-compile-time-can-take-its-value-from-another-member.sx \
     examples/comptime/a-pointer-to-a-narrow-union-member-at-compile-time-reads-its-own-bytes-after-a-wider-store.sx \
     examples/comptime/a-store-through-a-pointer-to-a-narrow-union-member-at-compile-time-keeps-the-wider-bytes.sx \
     examples/comptime/a-pointer-into-a-union-member-at-compile-time-reads-at-its-offset-after-another-member-is-stored.sx \
@@ -1494,6 +1483,17 @@ for src in \
     examples/comptime/a-pointer-to-a-union-member-at-compile-time-keeps-its-member-type-after-another-member-is-stored.sx \
     examples/comptime/a-field-of-an-any-over-a-union-at-compile-time-reads-its-member-after-another-member-is-stored.sx \
     examples/types/0194-types-union-literal-init.sx \
+    examples/comptime/any-to-string-renders-a-string-and-a-float-at-compile-time.sx \
+    examples/comptime/a-union-member-read-at-compile-time-gives-the-bytes-another-member-wrote.sx \
+    examples/comptime/an-address-of-a-narrow-union-member-at-compile-time-keeps-the-wider-bytes.sx \
+    examples/comptime/a-narrow-union-member-store-at-compile-time-keeps-the-bytes-after-it.sx \
+    examples/comptime/a-union-member-store-at-compile-time-does-not-read-the-member-held-before.sx \
+    examples/comptime/a-union-member-store-at-compile-time-can-take-its-value-from-another-member.sx \
+    examples/comptime/a-field-store-into-a-union-member-at-compile-time-does-not-read-the-member-held-before.sx \
+    examples/comptime/a-field-store-into-a-union-member-at-compile-time-can-take-its-value-from-another-member.sx \
+    examples/comptime/a-property-setter-at-compile-time-evaluates-its-receiver-before-its-value.sx \
+    examples/comptime/a-field-store-at-compile-time-evaluates-its-value-then-its-target-once.sx \
+    examples/comptime/a-property-setter-on-a-union-member-at-compile-time-can-take-its-value-from-another-member.sx \
     "$work/boot_rt_checks.sx"; do
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/rt_zig_${rid}" >/dev/null
@@ -1506,6 +1506,14 @@ for src in \
     fi
     rt_ok=$((rt_ok + 1))
 done
+
+SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll examples/memory/1710-memory-volatile-load-store.sx -o "$work/boot_volatile.ll"
+if ! grep -q 'load volatile' "$work/boot_volatile.ll" || ! grep -q 'store volatile' "$work/boot_volatile.ll"; then
+    echo "FAIL sx-boot emit-ll volatile: missing load/store volatile" >&2
+    exit 1
+fi
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/boot_volatile.ll"
+rt_ok=$((rt_ok + 1))
 
 for d_src in \
     examples/diagnostics/1191-diagnostics-union-literal-overlap.sx \
@@ -1524,14 +1532,6 @@ for d_src in \
     fi
     rt_ok=$((rt_ok + 1))
 done
-
-SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll examples/memory/1710-memory-volatile-load-store.sx -o "$work/boot_volatile.ll"
-if ! grep -q 'load volatile' "$work/boot_volatile.ll" || ! grep -q 'store volatile' "$work/boot_volatile.ll"; then
-    echo "FAIL sx-boot emit-ll volatile: missing load/store volatile" >&2
-    exit 1
-fi
-[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/boot_volatile.ll"
-rt_ok=$((rt_ok + 1))
 
 SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --target aarch64-none examples/std/the-core-stdlib-builds-for-a-target-with-no-os-and-a-run-uses-the-evaluator.sx -o "$work/boot_noos.ll"
 [ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/boot_noos.ll"
