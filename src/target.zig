@@ -1531,18 +1531,18 @@ pub fn postProcessWasmHtml(allocator: std.mem.Allocator, io: std.Io, html_path: 
 
     var out = std.ArrayList(u8).empty;
     var pos: usize = 0;
+    var search: usize = 0;
     var injected_locateFile = false;
 
     // Find emcc's generated script tag: <script ...src="*.js"></script>
     // Inject ?v=HASH into the src and prepend a Module.locateFile script.
-    while (std.mem.indexOfPos(u8, html, pos, "src=\"")) |src_start| {
+    while (std.mem.indexOfPos(u8, html, search, "src=\"")) |src_start| {
         const val_start = src_start + 5; // past src="
         const val_end = std.mem.indexOfPos(u8, html, val_start, "\"") orelse break;
         const src_val = html[val_start..val_end];
 
         if (!std.mem.endsWith(u8, src_val, ".js")) {
-            // Not a .js src — skip past this attribute and keep searching
-            pos = val_end + 1;
+            search = val_end + 1;
             continue;
         }
 
@@ -1566,6 +1566,7 @@ pub fn postProcessWasmHtml(allocator: std.mem.Allocator, io: std.Io, html_path: 
         out.appendSlice(allocator, hash_hex) catch return;
 
         pos = val_end;
+        search = val_end;
     }
     // Copy remaining HTML
     out.appendSlice(allocator, html[pos..]) catch return;
