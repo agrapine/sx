@@ -5067,7 +5067,31 @@ compile_at_intrinsic :: (ah: u64, expected_ty: i64) -> i64 {
 // If expression, inline if/match expression, and match expression/statement
 // =============================================================================
 
-compile_if_expr :: (expected_ty: i64) -> i64 {
+// The result type of `null` beside a result of `ty`: `ty` when it is optional or `null`,
+// else `?ty`, a pointer included. An untyped literal takes the type of `peer` when it fits,
+// else its default type.
+null_join_ty :: (ty: i64, peer: i64) -> i64 {
+    if ty == TY_NULL or g_types[ty].kind == TK_OPT { return ty; }
+    if (ty == TY_INTLIT or ty == TY_FLOATLIT) and peer > 0 and ty_compat_assign(peer, ty) {
+        return null_join_ty(peer, 0);
+    }
+    if ty == TY_INTLIT { return make_opt_ty(TY_I64); }
+    if ty == TY_FLOATLIT { return make_opt_ty(TY_F64); }
+    return make_opt_ty(ty);
+}
+
+// The type of a result of `ty` beside an earlier result of `peer`: `peer` when a `ty` value converts to it.
+peer_value_ty :: (ty: i64, peer: i64) -> i64 {
+    if peer > 0 and ty_compat_assign(peer, ty) { return peer; }
+    return ty;
+}
+
+// `peer_ty` is the type of an earlier result of an enclosing if that has no expected type. The
+// arms take it as their expected type, and a result that converts to it takes it, but a `null`
+// arm makes the result `?T`.
+// `opt_peer` is set when an earlier result of the enclosing chain is `null` or optional.
+// On return, g_if_null_arm is 1 when a result of this if or of its else-if chain is `null`.
+compile_if_expr :: (expected_ty: i64, peer_ty: i64, opt_peer: bool) -> i64 {
     adv(); // consume `if`
     saved_loc := g_loc_cnt;
     has_cap : bool = false;
@@ -5096,16 +5120,21 @@ compile_if_expr :: (expected_ty: i64) -> i64 {
     if is_kw(0, KW_THEN) { adv(); }
     pass_exp := expected_ty;
     if pass_exp == TY_INTLIT or pass_exp == TY_FLOATLIT or pass_exp == TY_NULL { pass_exp = 0; }
+    arm_exp := pass_exp;
+    if arm_exp <= 0 { arm_exp = peer_ty; }
     t_ty : i64 = 0;
-    if pk(0) == TOK_LB { t_ty = compile_block_expr(pass_exp); }
-    else { t_ty = compile_expr_ty(pass_exp); }
+    if pk(0) == TOK_LB { t_ty = compile_block_expr(arm_exp); }
+    else { t_ty = compile_expr_ty(arm_exp); }
     if has_cap { g_loc_cnt = saved_loc; }
 
+    // With no expected type, `null` in one arm makes the result optional. The then arm is
+    // written by a fixup after the else arm, once the result type and its storage are known.
+    null_then := t_ty == TY_NULL and pass_exp <= 0;
     res_ty := pass_exp;
-    if res_ty <= 0 and t_ty != TY_NORETURN { res_ty = t_ty; }
+    if res_ty <= 0 and t_ty != TY_NORETURN and !null_then { res_ty = peer_value_ty(t_ty, peer_ty); }
     res_slot : i64 = 0;
     has_slot : bool = false;
-    if t_ty != TY_NORETURN {
+    if t_ty != TY_NORETURN and !null_then {
         if res_ty > 0 and res_ty != TY_INTLIT and res_ty != TY_FLOATLIT and res_ty != TY_NULL {
             if !ty_compat_assign(res_ty, t_ty) { fail(62); }
             emit_coerce(res_ty, t_ty);
@@ -5123,19 +5152,47 @@ compile_if_expr :: (expected_ty: i64) -> i64 {
     if !is_kw(0, KW_ELSE) { fail(66); }
     adv();
     else_exp := res_ty;
-    if else_exp == TY_INTLIT or else_exp == TY_FLOATLIT or else_exp == TY_NULL { else_exp = 0; }
+    if else_exp <= 0 or else_exp == TY_INTLIT or else_exp == TY_FLOATLIT or else_exp == TY_NULL { else_exp = arm_exp; }
     e_ty : i64 = 0;
-    if is_kw(0, KW_IF) { e_ty = compile_if_expr(else_exp); }
+    else_null := false;
+    if is_kw(0, KW_IF) {
+        if pass_exp > 0 { e_ty = compile_if_expr(else_exp, 0, false); }
+        else {
+            chain_opt := opt_peer or null_then or (res_ty > 0 and g_types[res_ty].kind == TK_OPT);
+            e_ty = compile_if_expr(0, else_exp, chain_opt);
+        }
+        else_null = g_if_null_arm != 0;
+    }
     else if pk(0) == TOK_LB { e_ty = compile_block_expr(else_exp); }
     else { e_ty = compile_expr_ty(else_exp); }
 
+    wrap_then := false;
+    then_ty : i64 = 0;
+    then_slot : i64 = 0;
     if e_ty != TY_NORETURN {
-        if res_ty <= 0 {
+        // An untyped then result takes `peer_ty`, else the type of an optional else result.
+        lit_peer := arm_exp;
+        if lit_peer <= 0 and g_types[e_ty].kind == TK_OPT { lit_peer = e_ty; }
+        // The then type is the target: an else result of `?T` joins a then result of `T` only when
+        // a `null` result or an earlier optional result makes the chain optional, or when the then
+        // result is an untyped literal.
+        opt_join := g_types[e_ty].kind == TK_OPT and (else_null or opt_peer or res_ty == TY_INTLIT or res_ty == TY_FLOATLIT);
+        if null_then {
+            res_ty = null_join_ty(peer_value_ty(e_ty, peer_ty), arm_exp);
+            emit_coerce(res_ty, e_ty);
+        } else if res_ty <= 0 {
             res_ty = e_ty;
         } else if res_ty == TY_INTLIT and (ty_is_int(e_ty) or e_ty == TY_INTLIT) {
             res_ty = e_ty;
         } else if res_ty == TY_FLOATLIT and (e_ty == TY_F64 or e_ty == TY_FLOATLIT) {
             res_ty = e_ty;
+        } else if pass_exp <= 0 and g_types[res_ty].kind != TK_OPT and (e_ty == TY_NULL or (opt_join and e_ty == null_join_ty(res_ty, lit_peer))) {
+            wrap_then = true;
+            then_ty = res_ty;
+            then_slot = res_slot;
+            res_ty = null_join_ty(then_ty, lit_peer);
+            res_slot = alloc_temp_slot(ty_size(res_ty));
+            emit_coerce(res_ty, e_ty);
         } else {
             if !ty_compat_assign(res_ty, e_ty) { fail(62); }
             emit_coerce(res_ty, e_ty);
@@ -5148,9 +5205,29 @@ compile_if_expr :: (expected_ty: i64) -> i64 {
         }
         if ty_is_agg(res_ty) { t_emit_copy_to_fp(res_slot, ty_size(res_ty)); }
         else { t_emit_store_at_fp(res_slot, ty_size(res_ty)); }
+    } else if null_then {
+        res_ty = TY_NULL;
+        res_slot = alloc_temp_slot(ty_size(res_ty));
+        has_slot = true;
+    }
+    if null_then or wrap_then {
+        j_join := t_emit_jmp();
+        t_patch_jmp(j_end, g_code_pos);
+        if null_then {
+            t_emit_fp_addr(res_slot);
+            t_emit_zero_mem(ty_size(res_ty));
+        } else {
+            t_emit_fp_addr(then_slot);
+            if !ty_is_agg(then_ty) { t_emit_load(ty_size(then_ty), ty_is_signed(then_ty)); }
+            emit_coerce(res_ty, then_ty);
+            t_emit_copy_to_fp(res_slot, ty_size(res_ty));
+        }
+        j_end = j_join;
     }
     t_patch_jmp(j_end, g_code_pos);
 
+    g_if_null_arm = 0;
+    if t_ty == TY_NULL or e_ty == TY_NULL or else_null { g_if_null_arm = 1; }
     g_last_is_lval = 0;
     if !has_slot { return TY_NORETURN; }
     t_emit_fp_addr(res_slot);
@@ -5751,7 +5828,7 @@ compile_primary :: (expected_ty: i64) -> i64 {
     }
     // Expression forms: `if`, `match`, `inline if`, `inline match`
     if is_kw(0, KW_IF) {
-        return compile_if_expr(expected_ty);
+        return compile_if_expr(expected_ty, 0, false);
     }
     if is_kw(0, KW_MATCH) {
         return compile_match(true, expected_ty);
@@ -7161,9 +7238,20 @@ emit_loop_continue :: () {
     g_stmt_diverged = 1;
 }
 
+// The returned or raised value may hold a match or block expression, which resets
+// g_stmt_diverged, so the statement marks its divergence after the value is compiled.
 compile_return_no_semi :: () {
-    adv(); // consume `return`
+    emit_return();
     g_stmt_diverged = 1;
+}
+
+compile_raise_no_semi :: () {
+    emit_raise();
+    g_stmt_diverged = 1;
+}
+
+emit_return :: () {
+    adv(); // consume `return`
     k := pk(0);
     if k == TOK_SEMI or k == TOK_RB or k == TOK_RP {
         if g_cur_ret_ty == TY_VOID {
@@ -7319,9 +7407,8 @@ compile_return_no_semi :: () {
     t_emit_epilogue();
 }
 
-compile_raise_no_semi :: () {
+emit_raise :: () {
     adv(); // consume `raise`
-    g_stmt_diverged = 1;
     if g_types[g_cur_ret_ty].kind != TK_FAILABLE { fail(64); }
     cur_err_ty := g_types[g_cur_ret_ty].aux;
     cur_err_off := g_types[g_cur_ret_ty].aux2;
@@ -7483,7 +7570,7 @@ compile_block_expr :: (expected_ty: i64) -> i64 {
             is_tail := (pk(0) == TOK_RB or (pk(0) == TOK_SEMI and pk(1) == TOK_RB));
             g_tok_pos = spos;
             if is_tail and if_has_else() {
-                vty = compile_if_expr(expected_ty);
+                vty = compile_if_expr(expected_ty, 0, false);
                 if pk(0) == TOK_SEMI { adv(); }
             } else {
                 compile_if();

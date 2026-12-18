@@ -439,19 +439,23 @@ for neg_spec in \
     fi
     boot_ffi_ok=$((boot_ffi_ok + 1))
 done
-diag_src="examples/ffi-objc/objc-property-arc-ownership-refuses-non-object-types.sx"
-set +e
-zig_diag="$("$SX_BIN" ir-bin --target aarch64-apple-macos "$diag_src" -o "$work/boot_diag.sir" 2>&1 | \
-    awk '/^error: /{msg=substr($0,8)} /^  --> /{print substr($0,7) ": error: " msg}')"
-boot_diag="$(SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --target aarch64-apple-macos "$diag_src" -o "$work/boot_diag.ll" 2>&1)"
-boot_diag_rc=$?
-set -e
-if [ "$boot_diag_rc" -eq 0 ] || [ -z "$zig_diag" ] || [ "sx-boot: $zig_diag" != "$boot_diag" ]; then
-    echo "FAIL sx-boot emit-ll diagnostics ($diag_src): rc=$boot_diag_rc, differ from Zig" >&2
-    diff -u <(printf '%s\n' "sx-boot: $zig_diag") <(printf '%s\n' "$boot_diag") >&2 || true
-    exit 1
-fi
-boot_ffi_ok=$((boot_ffi_ok + 1))
+for diag_src in \
+    examples/ffi-objc/objc-property-arc-ownership-refuses-non-object-types.sx \
+    examples/diagnostics/a-left-enum-literal-of-a-bit-operator-has-no-destination-type.sx \
+    examples/diagnostics/1230-diagnostics-slice-of-array-literal.sx; do
+    set +e
+    zig_diag="$("$SX_BIN" ir-bin --target aarch64-apple-macos "$diag_src" -o "$work/boot_diag.sir" 2>&1 | \
+        awk '/^error: /{msg=substr($0,8)} /^  --> /{print substr($0,7) ": error: " msg}')"
+    boot_diag="$(SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --target aarch64-apple-macos "$diag_src" -o "$work/boot_diag.ll" 2>&1)"
+    boot_diag_rc=$?
+    set -e
+    if [ "$boot_diag_rc" -eq 0 ] || [ -z "$zig_diag" ] || [ "sx-boot: $zig_diag" != "$boot_diag" ]; then
+        echo "FAIL sx-boot emit-ll diagnostics ($diag_src): rc=$boot_diag_rc, differ from Zig" >&2
+        diff -u <(printf '%s\n' "sx-boot: $zig_diag") <(printf '%s\n' "$boot_diag") >&2 || true
+        exit 1
+    fi
+    boot_ffi_ok=$((boot_ffi_ok + 1))
+done
 if [ "$HOST_OS" = "Darwin" ]; then
     for rel in \
         "examples/ffi-objc/1325-ffi-objc-arc-02-strong-property.sx" \
@@ -1446,6 +1450,25 @@ for src in \
     examples/concurrency/a-blocking-call-of-a-fiber-runs-on-a-pool-thread-while-the-other-fibers-of-its-thread-run.sx \
     examples/concurrency/an-event-wait-whose-deadline-passed-marks-no-waiter.sx \
     examples/memory/two-fibers-on-two-threads-allocate-from-one-arena.sx \
+    examples/generics/0200-generics-generic.sx \
+    examples/memory/0884-memory-closure-free.sx \
+    examples/optionals/0930-optionals-narrowing-indexable-payload.sx \
+    examples/types/0105-types-flags.sx \
+    examples/types/0122-types-flags.sx \
+    examples/types/0129-types-tuple-operators.sx \
+    examples/types/2317-types-any-global.sx \
+    examples/types/2327-types-is-on-module-global.sx \
+    examples/types/2328-types-value-over-imported-alias.sx \
+    examples/types/2377-types-slice-literal-elements-coerce.sx \
+    examples/types/2394-types-any-global-constants.sx \
+    examples/types/2825-types-array-literal-element-order.sx \
+    examples/basic/bitwise-builtins-and-runtime-ops.sx \
+    examples/protocols/1961-protocols-comptime-probe.sx \
+    examples/comptime/run-waits-for-a-later-group-to-declare-a-name-an-interface-method-with-no-return-type-reads.sx \
+    examples/types/0885-types-type-switch-closure.sx \
+    examples/types/a-compare-of-two-vectors-gives-one-bool-for-each-lane.sx \
+    examples/generics/a-float-literal-widens-a-type-parameter-a-typed-integer-binds.sx \
+    examples/generics/a-subslice-argument-binds-a-slice-parameter-to-its-element.sx \
     examples/protocols/a-compile-time-re-erasure-dispatches-through-the-vtable-it-finds.sx \
     examples/comptime/comptime-memcpy-respects-array-element-stride.sx \
     examples/comptime/any-to-string-renders-a-string-and-a-float-at-compile-time.sx \
