@@ -1353,3 +1353,103 @@ if [ "$ct_bb_rc" -ne 0 ] || [ "$(cat "$work/ct_bytebuf_boot.out")" != "44" ] || 
 fi
 dwarf_ok=$((dwarf_ok + 1))
 echo "llvm_parity [DWARF metadata + trace_frame parity]: ${dwarf_ok}/${dwarf_ok} OK"
+
+# sx-boot runtime parity for composite layout, callable lifting, re-erasure, assignment order, and volatile IR.
+cat > "$work/boot_rt_checks.sx" << 'EOF'
+@import "modules/std.sx";
+
+NullAlloc :: struct {}
+impl Allocator for NullAlloc {
+    allocBytes :: (self: *NullAlloc, size: i64, align: i64) -> *void { return null; }
+    deallocBytes :: (self: *NullAlloc, ptr: *void) {}
+}
+
+RgbVal :: struct { r: u8; g: u8; b: u8; }
+
+Shade :: enum {
+    Reset;
+    Rgb: RgbVal;
+}
+
+PALETTE : [2]Shade : .[ .Reset, .Reset ];
+
+Node :: struct {
+    child: i64 = 0;
+}
+
+growAndPush :: (xs: *List(Node)) -> i64 {
+    i : i64 = 0;
+    while i < 16 {
+        xs.append(Node{ child = i + 10 });
+        i += 1;
+    }
+    return xs.len - 1;
+}
+
+main :: () {
+    na := NullAlloc{};
+    a : Allocator = *na;
+    x : i64 = 7;
+    f := |v: i64|_{ x } -> i64 { return v + x; };
+    cl := mem.closure(f, a);
+    raw := @reinterpret(@Closure, cl);
+    @assert(raw.env == null);
+
+    xs := List(Node).withCapacity(1);
+    defer xs.deinit();
+    xs.append(Node{ child = 0 });
+    xs.items[0].child = growAndPush(*xs);
+    @assert(xs.items[0].child == 16);
+
+    arr : [3]u8 = .[ 10, 20, 30 ];
+    p := arr.ptr;
+    @assert(p[0] == 10 and p[2] == 30);
+
+    @assert(PALETTE[0] == .Reset and PALETTE[1] == .Reset);
+
+    pair := .[-1.0, 2.5] as [2]f32;
+    @assert(pair[0] == -1.0 and pair[1] == 2.5);
+
+    chU8 : u8 = 'A';
+    chNeg : i32 = -'a';
+    chF64 : f64 = 'B';
+    @assert(chU8 == 65 and chNeg == -97 and chF64 == 66.0);
+
+    print("ok {} {} {}\n", xs.items[0].child, p[1], chU8);
+}
+EOF
+
+rt_ok=0
+for src in \
+    examples/modules/0713-modules-json-writer.sx \
+    examples/concurrency/each-worker-of-a-core-starts-at-a-cache-line.sx \
+    examples/concurrency/a-blocking-call-of-a-fiber-runs-on-a-pool-thread-while-the-other-fibers-of-its-thread-run.sx \
+    examples/concurrency/an-event-wait-whose-deadline-passed-marks-no-waiter.sx \
+    examples/memory/two-fibers-on-two-threads-allocate-from-one-arena.sx \
+    examples/protocols/a-compile-time-re-erasure-dispatches-through-the-vtable-it-finds.sx \
+    examples/comptime/comptime-memcpy-respects-array-element-stride.sx \
+    "$work/boot_rt_checks.sx"; do
+    rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
+    SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/rt_zig_${rid}" >/dev/null
+    SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --no-cache "$src" -o "$work/rt_boot_${rid}" >/dev/null
+    zout="$("$work/rt_zig_${rid}")"
+    bout="$("$work/rt_boot_${rid}")"
+    if [ "$zout" != "$bout" ]; then
+        echo "FAIL sx-boot runtime parity [$src]: zig=$zout boot=$bout" >&2
+        exit 1
+    fi
+    rt_ok=$((rt_ok + 1))
+done
+
+SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll examples/memory/1710-memory-volatile-load-store.sx -o "$work/boot_volatile.ll"
+if ! grep -q 'load volatile' "$work/boot_volatile.ll" || ! grep -q 'store volatile' "$work/boot_volatile.ll"; then
+    echo "FAIL sx-boot emit-ll volatile: missing load/store volatile" >&2
+    exit 1
+fi
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/boot_volatile.ll"
+rt_ok=$((rt_ok + 1))
+
+SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --target aarch64-none examples/std/the-core-stdlib-builds-for-a-target-with-no-os-and-a-run-uses-the-evaluator.sx -o "$work/boot_noos.ll"
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/boot_noos.ll"
+rt_ok=$((rt_ok + 1))
+echo "llvm_parity [sx-boot runtime and emit-ll checks]: ${rt_ok}/${rt_ok} OK"

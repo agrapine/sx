@@ -598,6 +598,175 @@ sema_closure :: scope {
         return null;
     }
 
+    // Wraps a channelless callable in a nominal env struct whose trampoline returns (R, !Infallible).
+    liftChannelless :: (ctx: *sema_ctx.SemaCtx, argVal: sema_ctx.ExprVal, sig: *sema_iface.CallableSig) -> ?sema_ctx.ExprVal {
+        tt := *ctx.irMod.types;
+        calleeTy := argVal.ty;
+        calleeKey := sema_ctx.SemaCtx.u32Key(calleeTy);
+        envTy : u32 = 0;
+        if existing := ctx.liftedCallables.get(calleeKey) {
+            envTy = existing;
+        } else {
+            ck := tt.kindOf(calleeTy);
+            baseTy := if ck == .pointer then tt.types.items[calleeTy].elemTy else calleeTy;
+            innerTrampolineFid : ?u32 = null;
+            if tt.kindOf(baseTy) == .struct_ty {
+                if innerSi := ctx.structInfoFor(baseTy) {
+                    if innerSi.isLambdaEnv {
+                        innerTrampolineFid = innerSi.lambdaTrampolineFid;
+                    }
+                }
+            }
+            nomCallFid : ?u32 = null;
+            if ck != .function and ck != .closure and innerTrampolineFid == null {
+                if cn := sema_iface.findCallableNominalImpl(ctx, calleeTy) {
+                    defer cn.sig.params.deinit();
+                    defer cn.subst.items.deinit();
+                    nomCallFid = sema_decl.ensureFunction(ctx, cn.modId, cn.scopeId, cn.callFnNodeId, *cn.subst, null) ?? return null;
+                } else {
+                    return null;
+                }
+            }
+
+            emptyTags : [0]u32 = .[];
+            infallibleTy := tt.internErrorSet("Infallible", emptyTags[0..0]);
+            failRetTy := tt.failableOf(sig.retTy, infallibleTy);
+
+            envTy = tt.createNominalStruct(concat("__lift_", calleeKey), false);
+            envFields : [1]sir.FieldRec = .[ sir.FieldRec{ name = tt.internString("__lifted"), ty = calleeTy, offset = 0 } ];
+            tt.setStructFields(envTy, envFields[0..1]);
+
+            hasCtx := ctx.irMod.hasImplicitCtx;
+            pVoid := tt.pointerTo(ir_types.TYPE_VOID);
+            irParams := List(sir.ParamRec).withCapacity(sig.params.len + 2);
+            defer irParams.deinit();
+            if hasCtx {
+                ct := sema_types.ensureContextType(ctx) ?? return null;
+                irParams.append(sir.ParamRec{ name = tt.internString("__ctx"), ty = tt.pointerTo(ct) });
+            }
+            irParams.append(sir.ParamRec{ name = tt.internString("__env"), ty = pVoid });
+            pi : i64 = 0;
+            while pi < sig.params.len {
+                nb := List(u8).withCapacity(8);
+                nb.append('p');
+                ir_types.appendU32(*nb, pi as u32);
+                irParams.append(sir.ParamRec{ name = tt.internString(nb.items), ty = sig.params.items[pi] });
+                nb.deinit();
+                pi += 1;
+            }
+            fnName := concat("__lift_fn_", calleeKey);
+            tfid := ctx.irMod.declareFunc(fnName, irParams.items, failRetTy, hasCtx, .default_cc, .internal);
+            ctx.syncFuncInfo(tfid, fnName, irParams.items, failRetTy, hasCtx, false, false);
+
+            savedFn := ctx.fnState;
+            savedCur := ctx.builder.saveCursor();
+            _ = ctx.builder.enterFunction(tfid);
+            noTys : [0]u32 = .[];
+            entryBlk := ctx.builder.appendBlock("entry", noTys[0..0]);
+            ctx.builder.switchToBlock(entryBlk);
+
+            envParamRef : u32 = if hasCtx then 1 else 0;
+            firstUserParam : u32 = if hasCtx then 2 else 1;
+            pEnv := tt.pointerTo(envTy);
+            typedEnv := ctx.builder.conv(.bitcast, envParamRef, pVoid, pEnv);
+            fieldPtr := ctx.builder.structGep(tt.pointerTo(calleeTy), typedEnv, 0, envTy);
+
+            callArgs := List(u32).withCapacity(sig.params.len + 2);
+            defer callArgs.deinit();
+            resRef : u32 = 0;
+            if ck == .function {
+                calleeRef := ctx.builder.load(calleeTy, fieldPtr);
+                fMeta := tt.meta.items[calleeTy];
+                if hasCtx and fMeta.callConv == .default_cc { callArgs.append(0); }
+                pi = 0;
+                while pi < sig.params.len { callArgs.append(firstUserParam + (pi as u32)); pi += 1; }
+                resRef = ctx.builder.callIndirect(sig.retTy, calleeRef, callArgs.items);
+            } else if ck == .closure {
+                calleeRef := ctx.builder.load(calleeTy, fieldPtr);
+                if hasCtx { callArgs.append(0); }
+                pi = 0;
+                while pi < sig.params.len { callArgs.append(firstUserParam + (pi as u32)); pi += 1; }
+                resRef = ctx.builder.callClosure(sig.retTy, calleeRef, callArgs.items);
+            } else if innerFid := innerTrampolineFid {
+                innerEnvPtr := if ck == .pointer then ctx.builder.load(calleeTy, fieldPtr) else fieldPtr;
+                innerEnvVoid := ctx.builder.conv(.bitcast, innerEnvPtr, tt.pointerTo(baseTy), pVoid);
+                if hasCtx { callArgs.append(0); }
+                callArgs.append(innerEnvVoid);
+                pi = 0;
+                while pi < sig.params.len { callArgs.append(firstUserParam + (pi as u32)); pi += 1; }
+                resRef = ctx.builder.call(sig.retTy, innerFid, callArgs.items);
+            } else if nFid := nomCallFid {
+                fi := ctx.funcs.items[nFid];
+                recvSlot : i64 = if fi.hasImplicitCtx then 1 else 0;
+                recvIsPtr := recvSlot < fi.paramTys.len and tt.kindOf(fi.paramTys.items[recvSlot]) == .pointer;
+                recvRef : u32 = 0;
+                if ck == .pointer {
+                    ptrVal := ctx.builder.load(calleeTy, fieldPtr);
+                    recvRef = if recvIsPtr then ptrVal else ctx.builder.load(baseTy, ptrVal);
+                } else {
+                    recvRef = if recvIsPtr then fieldPtr else ctx.builder.load(calleeTy, fieldPtr);
+                }
+                if fi.hasImplicitCtx and hasCtx { callArgs.append(0); }
+                callArgs.append(recvRef);
+                pi = 0;
+                while pi < sig.params.len { callArgs.append(firstUserParam + (pi as u32)); pi += 1; }
+                resRef = ctx.builder.call(sig.retTy, nFid, callArgs.items);
+            }
+
+            if sig.retTy == ir_types.TYPE_NORETURN {
+                ctx.builder.emitUnreachable();
+            } else if sig.retTy == ir_types.TYPE_VOID {
+                zErr := ctx.builder.constNull(infallibleTy);
+                fs : [2]u32 = .[ ctx.builder.constNull(ir_types.TYPE_VOID), zErr ];
+                ctx.builder.ret(ctx.builder.structInit(failRetTy, fs[0..2]));
+            } else {
+                zErr := ctx.builder.constNull(infallibleTy);
+                valTr := tt.types.items[sig.retTy];
+                if valTr.kind == .struct_ty and valTr.isAnon {
+                    fs := List(u32).withCapacity(valTr.fields.len + 1);
+                    defer fs.deinit();
+                    fi : i64 = 0;
+                    while fi < valTr.fields.len {
+                        fv := ctx.builder.structGet(valTr.fields.items[fi].ty, resRef, fi as u32, sig.retTy);
+                        fs.append(fv);
+                        fi += 1;
+                    }
+                    fs.append(zErr);
+                    ctx.builder.ret(ctx.builder.structInit(failRetTy, fs.items));
+                } else {
+                    fs : [2]u32 = .[ resRef, zErr ];
+                    ctx.builder.ret(ctx.builder.structInit(failRetTy, fs[0..2]));
+                }
+            }
+
+            ctx.fnState = savedFn;
+            ctx.builder.restoreCursor(savedCur);
+
+            clTy := tt.closureType(sig.params.items, failRetTy);
+            copiedPTys := List(u32).withCapacity(sig.params.len);
+            pi = 0;
+            while pi < sig.params.len { copiedPTys.append(sig.params.items[pi]); pi += 1; }
+            sIdx := ctx.structInfos.len as u32;
+            ctx.structInfos.append(sema_ctx.StructTypeInfo{
+                tid = envTy,
+                modId = ctx.fnState.modId,
+                scopeId = ctx.fnState.scopeId,
+                fieldsReady = true,
+                isLambdaEnv = true,
+                lambdaTrampolineFid = tfid,
+                lambdaClosureTy = clTy,
+                lambdaParamTys = copiedPTys,
+                lambdaRetTy = failRetTy,
+            });
+            ctx.typeToStruct.put(sema_ctx.SemaCtx.u32Key(envTy), sIdx);
+            ctx.liftedCallables.put(calleeKey, envTy);
+        }
+
+        envVals : [1]u32 = .[ argVal.ref ];
+        envRef := ctx.builder.structInit(envTy, envVals[0..1]);
+        return sema_ctx.ExprVal{ ref = envRef, ty = envTy };
+    }
+
     LambdaHint :: struct {
         paramTys: List(u32) = .{};
         retTy: ?u32 = null;
@@ -1980,6 +2149,24 @@ sema_closure :: scope {
         return ctx.builder.call(pVoid, mallocFid, mArgs[0..1]);
     }
 
+    private storeClosureEnvIfNonNull :: (ctx: *sema_ctx.SemaCtx, rawRef: u32, valRef: u32, valTy: u32) {
+        tt := *ctx.irMod.types;
+        pVoid := tt.pointerTo(ir_types.TYPE_VOID);
+        nullP := ctx.builder.constNull(pVoid);
+        nonNull := ctx.builder.binOp(.cmp_ne, ir_types.TYPE_BOOL, rawRef, nullP);
+        noTys : [0]u32 = .[];
+        noArgs : [0]u32 = .[];
+        storeBlk := ctx.builder.appendBlock(ctx.nextBlockName("cl_env_store"), noTys[0..0]);
+        doneBlk := ctx.builder.appendBlock(ctx.nextBlockName("cl_env_done"), noTys[0..0]);
+        ctx.builder.condBr(nonNull, storeBlk, noArgs[0..0], doneBlk, noArgs[0..0]);
+        ctx.builder.switchToBlock(storeBlk);
+        pVal := tt.pointerTo(valTy);
+        typedP := ctx.builder.conv(.bitcast, rawRef, pVoid, pVal);
+        ctx.builder.store(typedP, valRef, valTy);
+        ctx.builder.br(doneBlk, noArgs[0..0]);
+        ctx.builder.switchToBlock(doneBlk);
+    }
+
     lowerMemClosure :: (ctx: *sema_ctx.SemaCtx, argsRange: ast.SliceRange, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
         tree := ctx.treeOf(modId);
         tt := *ctx.irMod.types;
@@ -2070,11 +2257,8 @@ sema_closure :: scope {
             envSz := tt.sizeOf(fv.ty) as i64;
             envAlign := tt.alignOf(fv.ty) as i64;
             if envAlign < 1 { envAlign = 1; }
-            pVoid := tt.pointerTo(ir_types.TYPE_VOID);
             rawRef := allocClosureBytes(ctx, explicitAlHandle, explicitAlTy, envSz, envAlign) ?? return null;
-            pFn := tt.pointerTo(fv.ty);
-            typedP := ctx.builder.conv(.bitcast, rawRef, pVoid, pFn);
-            ctx.builder.store(typedP, fv.ref, fv.ty);
+            storeClosureEnvIfNonNull(ctx, rawRef, fv.ref, fv.ty);
             cl := ctx.builder.closureCreate(clTy, wfid, rawRef);
             return sema_ctx.ExprVal{ ref = cl, ty = clTy };
         }
@@ -2086,13 +2270,10 @@ sema_closure :: scope {
                     envSz := tt.sizeOf(fv.ty) as i64;
                     envAlign := tt.alignOf(fv.ty) as i64;
                     if envAlign < 1 { envAlign = 1; }
-                    pVoid := tt.pointerTo(ir_types.TYPE_VOID);
                     envVoid : ?u32 = null;
                     if envSz > 0 {
                         rawRef := allocClosureBytes(ctx, explicitAlHandle, explicitAlTy, envSz, envAlign) ?? return null;
-                        pEnv := tt.pointerTo(fv.ty);
-                        typedP := ctx.builder.conv(.bitcast, rawRef, pVoid, pEnv);
-                        ctx.builder.store(typedP, fv.ref, fv.ty);
+                        storeClosureEnvIfNonNull(ctx, rawRef, fv.ref, fv.ty);
                         envVoid = rawRef;
                     }
                     cl := ctx.builder.closureCreate(clTy, tfid, envVoid);
@@ -2113,13 +2294,10 @@ sema_closure :: scope {
                 envSz := tt.sizeOf(fv.ty) as i64;
                 envAlign := tt.alignOf(fv.ty) as i64;
                 if envAlign < 1 { envAlign = 1; }
-                pVoid := tt.pointerTo(ir_types.TYPE_VOID);
                 envVoid : ?u32 = null;
                 if envSz > 0 {
                     rawRef := allocClosureBytes(ctx, explicitAlHandle, explicitAlTy, envSz, envAlign) ?? return null;
-                    pEnv := tt.pointerTo(fv.ty);
-                    typedP := ctx.builder.conv(.bitcast, rawRef, pVoid, pEnv);
-                    ctx.builder.store(typedP, fv.ref, fv.ty);
+                    storeClosureEnvIfNonNull(ctx, rawRef, fv.ref, fv.ty);
                     envVoid = rawRef;
                 }
                 cl := ctx.builder.closureCreate(clTy, wfid, envVoid);

@@ -1934,18 +1934,14 @@ sema_ct :: scope {
             return sz;
         }
 
-        scalarFromLeBytes :: (self: *Evaluator, bufCell: i64, byteOff: i64, targetTy: u32) -> ?EvalVal {
+        scalarFromBytes :: (self: *Evaluator, bytes: []u8, targetTy: u32) -> ?EvalVal {
             tt := *self.ctx.irMod.types;
             sz := tt.sizeOf(targetTy) as i64;
-            if sz < 1 or sz > 8 { return null; }
-            if bufCell < 0 or bufCell >= self.cells.len { return null; }
-            if byteOff < 0 or byteOff + sz > self.cells.items[bufCell].elems.len { return null; }
+            if sz < 1 or sz > 8 or bytes.len < sz { return null; }
             bits : u64 = 0;
             bi : i64 = 0;
             while bi < sz {
-                ec := self.cells.items[bufCell].elems.items[byteOff + bi];
-                b := @reinterpret(u64, self.cells.items[ec].intVal) & 0xFF;
-                bits = bits | (b << ((bi * 8) as u64));
+                bits = bits | ((bytes[bi] as u64) << ((bi * 8) as u64));
                 bi += 1;
             }
             k := tt.kindOf(targetTy);
@@ -1977,6 +1973,22 @@ sema_ct :: scope {
                 return self.evalReinterpret(targetTy, EvalVal{ kind = .int_v, intVal = @reinterpret(i64, bits), isUnsigned = true, typeId = ir_types.TYPE_U64 });
             }
             return null;
+        }
+
+        scalarFromLeBytes :: (self: *Evaluator, bufCell: i64, byteOff: i64, targetTy: u32) -> ?EvalVal {
+            tt := *self.ctx.irMod.types;
+            sz := tt.sizeOf(targetTy) as i64;
+            if sz < 1 or sz > 8 { return null; }
+            if bufCell < 0 or bufCell >= self.cells.len { return null; }
+            if byteOff < 0 or byteOff + sz > self.cells.items[bufCell].elems.len { return null; }
+            buf : [8]u8 = ---;
+            bi : i64 = 0;
+            while bi < sz {
+                ec := self.cells.items[bufCell].elems.items[byteOff + bi];
+                buf[bi] = (@reinterpret(u64, self.cells.items[ec].intVal) & 0xFF) as u8;
+                bi += 1;
+            }
+            return self.scalarFromBytes(buf[0..sz], targetTy);
         }
 
         storeScalarBytes :: (self: *Evaluator, bufCell: i64, byteOff: i64, val: EvalVal, targetTy: u32) -> bool {
@@ -2091,7 +2103,11 @@ sema_ct :: scope {
                 return EvalVal{ kind = .any_v, cellId = cid, typeId = vTy };
             }
             if isInterfaceType(tt, dstTy) {
-                if v.kind == .iface_v { return v; }
+                if v.kind == .iface_v {
+                    out := v;
+                    out.ifaceTypeId = dstTy;
+                    return out;
+                }
                 targetCell : i64 = 0;
                 if v.kind == .ptr_v {
                     targetCell = v.cellId;
@@ -5665,6 +5681,147 @@ sema_ct :: scope {
             return v.intVal;
         }
 
+        aggElemType :: (self: *Evaluator, cid: i64) -> ?u32 {
+            c := self.cells.items[cid];
+            tt := *self.ctx.irMod.types;
+            if at := c.typeId {
+                ak := tt.kindOf(at);
+                if ak == .array or ak == .vector {
+                    return tt.types.items[at as i64].elemTy;
+                }
+            }
+            return null;
+        }
+
+        aggElemStride :: (self: *Evaluator, cid: i64) -> i64 {
+            c := self.cells.items[cid];
+            if st := c.elemStride {
+                if st > 0 { return st; }
+            }
+            tt := *self.ctx.irMod.types;
+            if et := self.aggElemType(cid) {
+                sz := tt.sizeOf(et) as i64;
+                if sz > 0 { return sz; }
+            }
+            if c.elems.len > 0 {
+                ev := self.cells.items[c.elems.items[0]];
+                et := ev.typeId ?? self.inferValTypeId(ev);
+                sz := tt.sizeOf(et) as i64;
+                if sz > 0 { return sz; }
+            }
+            return 1;
+        }
+
+        ptrAggByteOffset :: (self: *Evaluator, p: EvalVal, stride: i64) -> i64 {
+            if stride <= 1 { return p.ptrOffset; }
+            tt := *self.ctx.irMod.types;
+            if pt := p.typeId {
+                pk := tt.kindOf(pt);
+                if (pk == .pointer or pk == .many_pointer) and tt.types.items[pt as i64].elemTy == ir_types.TYPE_U8 {
+                    return p.ptrOffset;
+                }
+            }
+            return p.ptrOffset * stride;
+        }
+
+        readAggBytes :: (self: *Evaluator, cellId: i64, stride: i64, byteOff: i64, out: []u8) -> bool {
+            aggElemTy := self.aggElemType(cellId);
+            n := out.len;
+            pos : i64 = 0;
+            while pos < n {
+                curByte := byteOff + pos;
+                eIdx := curByte / stride;
+                subOff := curByte % stride;
+                take := stride - subOff;
+                if take > n - pos { take = n - pos; }
+                ecid := self.cells.items[cellId].elems.items[eIdx];
+                ev := self.cells.items[ecid];
+                eTy := self.inferValTypeId(ev);
+                if ev.typeId == null {
+                    if at := aggElemTy { eTy = at; }
+                }
+                ebuf : [8]u8 = ---;
+                esz := self.scalarToLeBytes(ev, eTy, ebuf[0..8]) ?? return false;
+                if subOff + take > esz { return false; }
+                k : i64 = 0;
+                while k < take {
+                    out[pos + k] = ebuf[subOff + k];
+                    k += 1;
+                }
+                pos += take;
+            }
+            return true;
+        }
+
+        writeAggBytes :: (self: *Evaluator, cellId: i64, stride: i64, byteOff: i64, bytes: []u8) -> bool {
+            tt := *self.ctx.irMod.types;
+            aggElemTy := self.aggElemType(cellId);
+            n := bytes.len;
+            pos : i64 = 0;
+            while pos < n {
+                curByte := byteOff + pos;
+                eIdx := curByte / stride;
+                subOff := curByte % stride;
+                take := stride - subOff;
+                if take > n - pos { take = n - pos; }
+                ecid := self.cells.items[cellId].elems.items[eIdx];
+                ev := self.cells.items[ecid];
+                eTy := self.inferValTypeId(ev);
+                if ev.typeId == null {
+                    if at := aggElemTy { eTy = at; }
+                }
+                esz := tt.sizeOf(eTy) as i64;
+                if esz < 1 or esz > 8 or subOff + take > esz { return false; }
+                ebuf : [8]u8 = ---;
+                if subOff > 0 or take < esz {
+                    if self.scalarToLeBytes(ev, eTy, ebuf[0..8]) == null { return false; }
+                }
+                k : i64 = 0;
+                while k < take {
+                    ebuf[subOff + k] = bytes[pos + k];
+                    k += 1;
+                }
+                nv := self.scalarFromBytes(ebuf[0..esz], eTy) ?? return false;
+                self.cells.items[ecid] = nv;
+                pos += take;
+            }
+            return true;
+        }
+
+        initRawHeapForCopy :: (self: *Evaluator, heapCell: i64, otherCell: i64, otherPtr: EvalVal, heapOff: i64, n: i64) {
+            if !self.cells.items[heapCell].isRawHeap or self.cells.items[heapCell].elems.len != 0 { return; }
+            byteCap := self.cells.items[heapCell].intVal;
+            if self.cells.items[otherCell].kind == .agg_v and self.cells.items[otherCell].elems.len > 0 {
+                oStride := self.aggElemStride(otherCell);
+                oByteOff := self.ptrAggByteOffset(otherPtr, oStride);
+                if heapOff == 0 and (n % oStride) == 0 and (oByteOff % oStride) == 0 and byteCap >= oStride and (byteCap % oStride) == 0 {
+                    oElem0 := self.cells.items[self.cells.items[otherCell].elems.items[0]];
+                    oElemTy := self.inferValTypeId(oElem0);
+                    if oElem0.typeId == null {
+                        if at := self.aggElemType(otherCell) { oElemTy = at; }
+                    }
+                    self.cells.items[heapCell].elemStride = oStride;
+                    capElems := byteCap / oStride;
+                    ci : i64 = 0;
+                    while ci < capElems {
+                        zv := self.makeZeroValForType(oElemTy);
+                        nc := self.allocCell(zv);
+                        self.cells.items[heapCell].elems.append(nc);
+                        ci += 1;
+                    }
+                    return;
+                }
+            }
+            self.cells.items[heapCell].elemStride = 1;
+            capBytes := if byteCap > 0 then byteCap else 1;
+            ci : i64 = 0;
+            while ci < capBytes {
+                nc := self.allocCell(EvalVal{ kind = .int_v, intVal = 0, isUnsigned = true, typeId = ir_types.TYPE_U8 });
+                self.cells.items[heapCell].elems.append(nc);
+                ci += 1;
+            }
+        }
+
         evalMemCopyMove :: (self: *Evaluator, modId: u32, scopeId: u32, argsRange: ast.SliceRange, env: *List(Binding)) -> EvalResult {
             tree := self.ctx.treeOf(modId);
             if argsRange.len < 3 {
@@ -5691,61 +5848,171 @@ sema_ct :: scope {
                 self.errMsg = "comptime byte-memory intrinsic: the bytes run past the end of the address space";
                 return EvalResult{ flow = .failed };
             }
-            stride : i64 = 1;
-            if st := self.cells.items[srcCell].elemStride {
-                stride = st;
-            } else if dt := self.cells.items[dstCell].elemStride {
-                stride = dt;
-            }
-            if stride <= 0 { stride = 1; }
-            if self.cells.items[dstCell].isRawHeap and self.cells.items[dstCell].elems.len == 0 {
-                self.cells.items[dstCell].elemStride = stride;
-                capElems := self.cells.items[dstCell].intVal / stride;
-                if capElems < 1 { capElems = 1; }
-                ci : i64 = 0;
-                while ci < capElems {
-                    nc := self.allocCell(EvalVal{ kind = .int_v, intVal = 0, isUnsigned = true, typeId = ir_types.TYPE_U8 });
-                    self.cells.items[dstCell].elems.append(nc);
-                    ci += 1;
+            self.initRawHeapForCopy(dstCell, srcCell, sr.val, dstOff, n);
+            self.initRawHeapForCopy(srcCell, dstCell, dr.val, srcOff, n);
+            srcIsElemAgg := self.cells.items[srcCell].kind == .agg_v and self.cells.items[srcCell].elems.len > 0;
+            dstIsElemAgg := self.cells.items[dstCell].kind == .agg_v and self.cells.items[dstCell].elems.len > 0;
+            srcIsStr := self.cells.items[srcCell].kind == .str_v;
+            if srcIsElemAgg and dstIsElemAgg {
+                srcStride := self.aggElemStride(srcCell);
+                dstStride := self.aggElemStride(dstCell);
+                srcByteOff := self.ptrAggByteOffset(sr.val, srcStride);
+                dstByteOff := self.ptrAggByteOffset(dr.val, dstStride);
+                srcTotalBytes := self.cells.items[srcCell].elems.len * srcStride;
+                dstTotalBytes := self.cells.items[dstCell].elems.len * dstStride;
+                if srcByteOff < 0 or dstByteOff < 0 or srcByteOff + n > srcTotalBytes or dstByteOff + n > dstTotalBytes {
+                    self.errMsg = "comptime byte-memory intrinsic: the bytes run past the end of the address space";
+                    return EvalResult{ flow = .failed };
                 }
-            }
-            if self.cells.items[srcCell].isRawHeap and self.cells.items[srcCell].elems.len == 0 {
-                self.cells.items[srcCell].elemStride = stride;
-                capElems := self.cells.items[srcCell].intVal / stride;
-                if capElems < 1 { capElems = 1; }
-                ci : i64 = 0;
-                while ci < capElems {
-                    nc := self.allocCell(EvalVal{ kind = .int_v, intVal = 0, isUnsigned = true, typeId = ir_types.TYPE_U8 });
-                    self.cells.items[srcCell].elems.append(nc);
-                    ci += 1;
+                if srcStride == dstStride and (srcByteOff % srcStride) == 0 and (dstByteOff % dstStride) == 0 and (n % srcStride) == 0 {
+                    srcElemIdx := srcByteOff / srcStride;
+                    dstElemIdx := dstByteOff / dstStride;
+                    elemCount := n / srcStride;
+                    srcElem0 := self.cells.items[self.cells.items[srcCell].elems.items[srcElemIdx]];
+                    dstElem0 := self.cells.items[self.cells.items[dstCell].elems.items[dstElemIdx]];
+                    srcETy := self.inferValTypeId(srcElem0);
+                    if srcElem0.typeId == null {
+                        if at := self.aggElemType(srcCell) { srcETy = at; }
+                    }
+                    dstETy := self.inferValTypeId(dstElem0);
+                    if dstElem0.typeId == null {
+                        if at := self.aggElemType(dstCell) { dstETy = at; }
+                    }
+                    if sema_types.sameType(*self.ctx.irMod.types, srcETy, dstETy) {
+                        // Buffer snapshot so overlapping `@memmove` is exact.
+                        tmp := List(EvalVal).withCapacity(elemCount);
+                        defer tmp.deinit();
+                        i : i64 = 0;
+                        while i < elemCount {
+                            scid := self.cells.items[srcCell].elems.items[srcElemIdx + i];
+                            tmp.append(self.cloneVal(self.cells.items[scid]));
+                            i += 1;
+                        }
+                        i = 0;
+                        while i < elemCount {
+                            dcid := self.cells.items[dstCell].elems.items[dstElemIdx + i];
+                            self.cells.items[dcid] = tmp.items[i];
+                            i += 1;
+                        }
+                        return EvalResult{ val = EvalVal{ kind = .void_v } };
+                    }
                 }
-            }
-            elemCount := n / stride;
-            if elemCount == 0 and n > 0 { elemCount = 1; }
-            if self.cells.items[srcCell].kind != .agg_v or self.cells.items[dstCell].kind != .agg_v {
-                cl := self.cloneVal(self.cells.items[srcCell]);
-                self.cells.items[dstCell] = cl;
+                tmpBytes := mem.alloc(context.allocator, u8, n);
+                defer mem.free(context.allocator, tmpBytes);
+                if !self.readAggBytes(srcCell, srcStride, srcByteOff, tmpBytes[0..n]) or
+                   !self.writeAggBytes(dstCell, dstStride, dstByteOff, tmpBytes[0..n]) {
+                    self.errMsg = "comptime byte-memory intrinsic: cannot copy bytes across non-scalar elements";
+                    return EvalResult{ flow = .failed };
+                }
                 return EvalResult{ val = EvalVal{ kind = .void_v } };
             }
-            if srcOff + elemCount > self.cells.items[srcCell].elems.len or dstOff + elemCount > self.cells.items[dstCell].elems.len {
-                self.errMsg = "comptime byte-memory intrinsic: the bytes run past the end of the address space";
-                return EvalResult{ flow = .failed };
+            if srcIsStr and dstIsElemAgg {
+                strVal := self.cells.items[srcCell].strVal;
+                dstStride := self.aggElemStride(dstCell);
+                dstByteOff := self.ptrAggByteOffset(dr.val, dstStride);
+                if srcOff + n > strVal.len or dstByteOff < 0 or dstByteOff + n > self.cells.items[dstCell].elems.len * dstStride {
+                    self.errMsg = "comptime byte-memory intrinsic: the bytes run past the end of the address space";
+                    return EvalResult{ flow = .failed };
+                }
+                if !self.writeAggBytes(dstCell, dstStride, dstByteOff, strVal[srcOff .. srcOff + n]) {
+                    self.errMsg = "comptime byte-memory intrinsic: cannot write bytes to non-scalar element";
+                    return EvalResult{ flow = .failed };
+                }
+                return EvalResult{ val = EvalVal{ kind = .void_v } };
             }
-            // Buffer snapshot so overlapping `@memmove` is exact.
-            tmp := List(EvalVal).withCapacity(elemCount);
-            defer tmp.deinit();
-            i : i64 = 0;
-            while i < elemCount {
-                scid := self.cells.items[srcCell].elems.items[srcOff + i];
-                tmp.append(self.cloneVal(self.cells.items[scid]));
-                i += 1;
+            if (srcIsElemAgg or srcIsStr) and !dstIsElemAgg {
+                dstVal := self.cells.items[dstCell];
+                dstTy := dstVal.typeId ?? self.inferValTypeId(dstVal);
+                dbuf : [8]u8 = ---;
+                if dstSz := self.scalarToLeBytes(dstVal, dstTy, dbuf[0..8]) {
+                    if dstOff + n > dstSz {
+                        self.errMsg = "comptime byte-memory intrinsic: the bytes run past the end of the address space";
+                        return EvalResult{ flow = .failed };
+                    }
+                    tmp : [8]u8 = ---;
+                    if srcIsElemAgg {
+                        srcStride := self.aggElemStride(srcCell);
+                        srcByteOff := self.ptrAggByteOffset(sr.val, srcStride);
+                        if srcByteOff < 0 or srcByteOff + n > self.cells.items[srcCell].elems.len * srcStride {
+                            self.errMsg = "comptime byte-memory intrinsic: the bytes run past the end of the address space";
+                            return EvalResult{ flow = .failed };
+                        }
+                        if !self.readAggBytes(srcCell, srcStride, srcByteOff, tmp[0..n]) {
+                            self.errMsg = "comptime byte-memory intrinsic: cannot read bytes from non-scalar element";
+                            return EvalResult{ flow = .failed };
+                        }
+                    } else {
+                        strVal := self.cells.items[srcCell].strVal;
+                        if srcOff + n > strVal.len {
+                            self.errMsg = "comptime byte-memory intrinsic: the bytes run past the end of the address space";
+                            return EvalResult{ flow = .failed };
+                        }
+                        bi : i64 = 0;
+                        while bi < n {
+                            tmp[bi] = strVal[srcOff + bi];
+                            bi += 1;
+                        }
+                    }
+                    bi : i64 = 0;
+                    while bi < n {
+                        dbuf[dstOff + bi] = tmp[bi];
+                        bi += 1;
+                    }
+                    if nv := self.scalarFromBytes(dbuf[0..dstSz], dstTy) {
+                        self.cells.items[dstCell] = nv;
+                        return EvalResult{ val = EvalVal{ kind = .void_v } };
+                    }
+                }
             }
-            i = 0;
-            while i < elemCount {
-                dcid := self.cells.items[dstCell].elems.items[dstOff + i];
-                self.cells.items[dcid] = tmp.items[i];
-                i += 1;
+            if !srcIsElemAgg and !srcIsStr and dstIsElemAgg {
+                srcVal := self.cells.items[srcCell];
+                srcTy := srcVal.typeId ?? self.inferValTypeId(srcVal);
+                sbuf : [8]u8 = ---;
+                if srcSz := self.scalarToLeBytes(srcVal, srcTy, sbuf[0..8]) {
+                    if srcOff + n > srcSz {
+                        self.errMsg = "comptime byte-memory intrinsic: the bytes run past the end of the address space";
+                        return EvalResult{ flow = .failed };
+                    }
+                    dstStride := self.aggElemStride(dstCell);
+                    dstByteOff := self.ptrAggByteOffset(dr.val, dstStride);
+                    if dstByteOff < 0 or dstByteOff + n > self.cells.items[dstCell].elems.len * dstStride {
+                        self.errMsg = "comptime byte-memory intrinsic: the bytes run past the end of the address space";
+                        return EvalResult{ flow = .failed };
+                    }
+                    if !self.writeAggBytes(dstCell, dstStride, dstByteOff, sbuf[srcOff .. srcOff + n]) {
+                        self.errMsg = "comptime byte-memory intrinsic: cannot write bytes to non-scalar element";
+                        return EvalResult{ flow = .failed };
+                    }
+                    return EvalResult{ val = EvalVal{ kind = .void_v } };
+                }
             }
+            if !srcIsElemAgg and !srcIsStr and !dstIsElemAgg {
+                srcVal := self.cells.items[srcCell];
+                dstVal := self.cells.items[dstCell];
+                srcTy := srcVal.typeId ?? self.inferValTypeId(srcVal);
+                dstTy := dstVal.typeId ?? self.inferValTypeId(dstVal);
+                sbuf : [8]u8 = ---;
+                dbuf : [8]u8 = ---;
+                if srcSz := self.scalarToLeBytes(srcVal, srcTy, sbuf[0..8]) {
+                    if dstSz := self.scalarToLeBytes(dstVal, dstTy, dbuf[0..8]) {
+                        if srcOff + n > srcSz or dstOff + n > dstSz {
+                            self.errMsg = "comptime byte-memory intrinsic: the bytes run past the end of the address space";
+                            return EvalResult{ flow = .failed };
+                        }
+                        bi : i64 = 0;
+                        while bi < n {
+                            dbuf[dstOff + bi] = sbuf[srcOff + bi];
+                            bi += 1;
+                        }
+                        if nv := self.scalarFromBytes(dbuf[0..dstSz], dstTy) {
+                            self.cells.items[dstCell] = nv;
+                            return EvalResult{ val = EvalVal{ kind = .void_v } };
+                        }
+                    }
+                }
+            }
+            cl := self.cloneVal(self.cells.items[srcCell]);
+            self.cells.items[dstCell] = cl;
             return EvalResult{ val = EvalVal{ kind = .void_v } };
         }
 
@@ -7305,6 +7572,36 @@ sema_ct :: scope {
                 return EvalResult{ val = self.makeTypeVal(tt.pointerTo(tid)) };
             }
 
+            if slice.equal(nm, "@volatileLoad") and argsRange.len == 2 {
+                ty := self.resolveTypeArg(modId, scopeId, tree.nodeIds.items[argsRange.start], env) ?? {
+                    self.errMsg = "@run: @volatileLoad invalid type";
+                    return EvalResult{ flow = .failed };
+                };
+                pr := self.evalNode(modId, scopeId, tree.nodeIds.items[argsRange.start + 1], env);
+                if pr.flow != .normal { return pr; }
+                if pr.val.kind != .ptr_v {
+                    self.errMsg = "@run: @volatileLoad expects pointer";
+                    return EvalResult{ flow = .failed };
+                }
+                return EvalResult{ val = self.evalCoerceVal(self.cloneVal(self.cells.items[pr.val.cellId]), ty) };
+            }
+            if slice.equal(nm, "@volatileStore") and argsRange.len == 3 {
+                ty := self.resolveTypeArg(modId, scopeId, tree.nodeIds.items[argsRange.start], env) ?? {
+                    self.errMsg = "@run: @volatileStore invalid type";
+                    return EvalResult{ flow = .failed };
+                };
+                pr := self.evalNode(modId, scopeId, tree.nodeIds.items[argsRange.start + 1], env);
+                if pr.flow != .normal { return pr; }
+                vr := self.evalNode(modId, scopeId, tree.nodeIds.items[argsRange.start + 2], env);
+                if vr.flow != .normal { return vr; }
+                if pr.val.kind != .ptr_v {
+                    self.errMsg = "@run: @volatileStore expects pointer";
+                    return EvalResult{ flow = .failed };
+                }
+                cv := self.evalCoerceVal(self.cloneVal(vr.val), ty);
+                self.cells.items[pr.val.cellId] = cv;
+                return EvalResult{ val = EvalVal{ kind = .void_v } };
+            }
             if slice.equal(nm, "@atomicFence") {
                 return EvalResult{ val = EvalVal{ kind = .void_v } };
             }
@@ -11843,7 +12140,31 @@ sema_ct :: scope {
                         optTy := tt.optionalOf(dstTy);
                         if r.val.kind == .any_v or r.val.kind == .iface_v {
                             if vt := r.val.typeId {
-                                if sema_types.sameType(tt, vt, dstTy) {
+                                if isInterfaceType(tt, dstTy) {
+                                    if pi := self.ctx.interfaceInfoFor(dstTy) {
+                                        bFd := symbols.DeclEntry{
+                                            kind = .interface_d,
+                                            name = pi.name,
+                                            modId = pi.modId,
+                                            scopeId = pi.scopeId,
+                                            nodeId = pi.nodeId,
+                                        };
+                                        if sema_iface.conformsToInterfaceDecl(self.ctx, bFd, pi.genericArgs.items, pi.genericArgs.len > 0, vt, .full_impl) {
+                                            cv := self.cells.items[r.val.cellId];
+                                            erased := EvalVal{
+                                                kind = .iface_v,
+                                                cellId = r.val.cellId,
+                                                typeId = vt,
+                                                ifaceTypeId = dstTy,
+                                                structTypeName = if r.val.structTypeName != null then r.val.structTypeName else cv.structTypeName,
+                                                structModId = if r.val.structNodeId != null then r.val.structModId else cv.structModId,
+                                                structScopeId = if r.val.structNodeId != null then r.val.structScopeId else cv.structScopeId,
+                                                structNodeId = if r.val.structNodeId != null then r.val.structNodeId else cv.structNodeId,
+                                            };
+                                            return EvalResult{ val = EvalVal{ kind = .opt_v, boolVal = true, cellId = self.allocCell(erased), typeId = optTy } };
+                                        }
+                                    }
+                                } else if sema_types.sameType(tt, vt, dstTy) {
                                     unboxed := self.evalCoerceVal(self.cloneVal(self.cells.items[r.val.cellId]), dstTy);
                                     return EvalResult{ val = EvalVal{ kind = .opt_v, boolVal = true, cellId = self.allocCell(unboxed), typeId = optTy } };
                                 }
@@ -14668,6 +14989,7 @@ sema_ct :: scope {
                             argN := tree.nodeIds.items[ca.args.start as i64];
                             if tid := sema_types.resolveConcreteType(ctx, modId, scopeId, argN, subst) {
                                 if sema_types.refuseCursorInspection(ctx, modId, argN, tid) { return .none; }
+                                if !sema_types.completePendingByValue(ctx, tid) { return .none; }
                                 if si := ctx.structInfoFor(tid) {
                                     if !si.fieldsReady { return .none; }
                                 }

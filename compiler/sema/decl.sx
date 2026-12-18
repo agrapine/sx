@@ -1589,20 +1589,20 @@ sema_decl :: scope {
             match nd {
                 case .enum_literal: |vname| {
                     vi := sema_types.findEnumVariant(tt, ty, vname) ?? return .not_const;
-                    if tRec.variants.items[vi as i64].payload != ir_types.TYPE_VOID {
+                    if tRec.variants.items[vi].payload != ir_types.TYPE_VOID {
                         ctx.setErrAt(modId, nid, concat("'", concat(vname, "' carries a payload and cannot be named bare")));
                         return .not_const;
                     }
-                    return .ok(sir.ConstVal{ tag = .int, intVal = tRec.variants.items[vi as i64].tagValue });
+                    return .ok(sema_coerce.enumTagSirConst(tt, ty, tRec.variants.items[vi].tagValue));
                 }
                 case .field_access: |faIdx| {
-                    fa := tree.fieldAccesses.items[faIdx as i64];
+                    fa := tree.fieldAccesses.items[faIdx];
                     if vi := sema_types.findEnumVariant(tt, ty, fa.field) {
-                        if tRec.variants.items[vi as i64].payload != ir_types.TYPE_VOID {
+                        if tRec.variants.items[vi].payload != ir_types.TYPE_VOID {
                             ctx.setErrAt(modId, nid, concat("'", concat(fa.field, "' carries a payload and cannot be named bare")));
                             return .not_const;
                         }
-                        return .ok(sir.ConstVal{ tag = .int, intVal = tRec.variants.items[vi as i64].tagValue });
+                        return .ok(sema_coerce.enumTagSirConst(tt, ty, tRec.variants.items[vi].tagValue));
                     }
                 }
                 else: {}
@@ -3526,6 +3526,39 @@ sema_decl :: scope {
         isCAbi := fd.abi == .c_abi or fd.abi == .win64_abi or isNaked or fd.linkage == .export_link;
         hasCtx := ctx.irMod.hasImplicitCtx and !isMain and !isCAbi and !isJniEntry;
 
+        hideCallerLocals := false;
+        bodyLocalInh : ?*List(sema_ctx.LocalVar) = null;
+        if st := subst.selfType {
+            if si := ctx.structInfoFor(st) {
+                if si.isBodyLocal {
+                    bodyLocalInh = *si.inheritedLocals;
+                } else {
+                    hideCallerLocals = true;
+                }
+            }
+        } else if topD := ctx.syms.lookup(scopeId, fd.name) {
+            if topD.modId == modId and topD.nodeId == fnNodeId {
+                hideCallerLocals = true;
+            }
+        }
+        savedSigActive := ctx.fnState.active;
+        hasSavedSigEnv := false;
+        savedSigEnv := sema_ctx.SavedLocalEnv{};
+        if hideCallerLocals {
+            ctx.fnState.active = false;
+        } else if inh := bodyLocalInh {
+            savedSigEnv = ctx.enterDeclEnv(modId, scopeId, subst.clone(), ctx.fnState.declPath, fnNodeId, inh);
+            ctx.fnState.active = true;
+            hasSavedSigEnv = true;
+        }
+        defer {
+            if hasSavedSigEnv {
+                ctx.fnState.subst.items.deinit();
+                ctx.leaveDeclEnv(*savedSigEnv);
+            }
+            ctx.fnState.active = savedSigActive;
+        }
+
         irParams := List(sir.ParamRec).withCapacity(fd.params.len as i64 + packArgTys.len + 1);
         if hasCtx {
             ct := sema_types.ensureContextType(ctx) ?? {
@@ -3894,15 +3927,18 @@ sema_decl :: scope {
         decl := declareSpecializedFunction(ctx, modId, scopeId, fnNodeId, fd, subst, packArgTys, overrideName, key) ?? return null;
         if decl.isFailableMain { return decl.fid; }
 
-        defIfaceNode := ctx.defaultMethodIfaces.get2(modId, fnNodeId);
-        if decl.retTyPending {
-            lowerFunctionBody(ctx, decl.fid, modId, scopeId, fnNodeId, subst, decl.packStartRef, packArgTys, null, decl.isMain, decl.retTyPending, decl.retIsGeneric, defIfaceNode);
-            if ctx.hasErr() { return null; }
-            return decl.fid;
-        }
-
         inherited := List(sema_ctx.LocalVar).withCapacity(0);
-        if subst.selfType == null and ctx.fnState.active and ctx.fnState.modId == modId {
+        if st := subst.selfType {
+            if si := ctx.structInfoFor(st) {
+                if si.isBodyLocal {
+                    li : i64 = 0;
+                    while li < si.inheritedLocals.len {
+                        inherited.append(si.inheritedLocals.items[li]);
+                        li += 1;
+                    }
+                }
+            }
+        } else if ctx.fnState.active and ctx.fnState.modId == modId {
             isTopDecl := false;
             if topD := ctx.syms.lookup(scopeId, fd.name) {
                 if topD.modId == modId and topD.nodeId == fnNodeId {
@@ -3919,6 +3955,15 @@ sema_decl :: scope {
                     li += 1;
                 }
             }
+        }
+
+        defIfaceNode := ctx.defaultMethodIfaces.get2(modId, fnNodeId);
+        if decl.retTyPending {
+            inhPtr : ?*List(sema_ctx.LocalVar) = if subst.selfType != null or inherited.len > 0 then *inherited else null;
+            lowerFunctionBody(ctx, decl.fid, modId, scopeId, fnNodeId, subst, decl.packStartRef, packArgTys, inhPtr, decl.isMain, decl.retTyPending, decl.retIsGeneric, defIfaceNode);
+            inherited.deinit();
+            if ctx.hasErr() { return null; }
+            return decl.fid;
         }
 
         packCopy := List(u32).withCapacity(packArgTys.len);
@@ -4124,16 +4169,18 @@ sema_decl :: scope {
                     li += 1;
                 }
             }
-            declEnv := filterDeclEnvSubst(tree, fd, subst);
-            selfDecl := symbols.DeclEntry{
-                kind = .fn_d,
-                name = fd.name,
-                modId = modId,
-                scopeId = scopeId,
-                nodeId = fnNodeId,
-                isUfcs = fd.is_ufcs,
-            };
-            ctx.addLocal(sema_ctx.LocalVar{ name = fd.name, isConst = true, localDecl = selfDecl, localSubst = declEnv });
+            if subst.selfType == null {
+                declEnv := filterDeclEnvSubst(tree, fd, subst);
+                selfDecl := symbols.DeclEntry{
+                    kind = .fn_d,
+                    name = fd.name,
+                    modId = modId,
+                    scopeId = scopeId,
+                    nodeId = fnNodeId,
+                    isUfcs = fd.is_ufcs,
+                };
+                ctx.addLocal(sema_ctx.LocalVar{ name = fd.name, isConst = true, localDecl = selfDecl, localSubst = declEnv });
+            }
         }
 
         isNaked := fd.abi == .naked_abi;
@@ -5690,7 +5737,12 @@ sema_decl :: scope {
                             _ = sema_types.resolveConcreteType(ctx, modId, scopeId, cd.value, *emptySub);
                         }
                         case .binary_op: |boIdx| {
-                            _ = boIdx;
+                            if tree.binaryOps.items[boIdx].op == .bit_or {
+                                if sema_types.resolveComposedErrorChannel(ctx, modId, scopeId, cd.value, *emptySub, cd.name) != null {
+                                    return;
+                                }
+                                if ctx.hasErr() { return; }
+                            }
                             _ = sema_ct.evalConstInDeclScope(ctx, modId, scopeId, cd.value, *emptySub);
                         }
                         case .cast_expr: |ceIdx| {

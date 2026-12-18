@@ -195,6 +195,8 @@ ir_types :: scope {
         initSite: ?u32 = null;
         buildIface: ?u32 = null;
         buildSite: ?u32 = null;
+        dependents: List(u32) = .{};
+        lastVisitGen: u32 = 0;
     }
 
     alignUp :: (v: u32, a: u32) -> u32 {
@@ -245,6 +247,7 @@ ir_types :: scope {
         errorTags: List(ErrorTag) = .{};
         errorTagMap: StrMap = .{};
         nextNominalId: u32 = 1;
+        visitGen: u32 = 0;
 
         init :: (pointerSize: u8) -> TypeTable {
             tt : TypeTable = .{
@@ -720,6 +723,7 @@ ir_types :: scope {
             }
             rec := sir.TypeRec{ kind = .array, elemTy = elem, count = count, sentinel = sentinel };
             tid := self.addUserType(rec, TypeMeta{ sentinel = sentinel });
+            self.recordDependent(elem, tid);
             self.internMap.put(keyBuf.items, tid);
             return tid;
         }
@@ -736,6 +740,7 @@ ir_types :: scope {
             }
             rec := sir.TypeRec{ kind = .vector, elemTy = elem, count = count };
             tid := self.addUserType(rec, TypeMeta{});
+            self.recordDependent(elem, tid);
             self.internMap.put(keyBuf.items, tid);
             return tid;
         }
@@ -750,6 +755,7 @@ ir_types :: scope {
             }
             rec := sir.TypeRec{ kind = .optional, elemTy = child };
             tid := self.addUserType(rec, TypeMeta{});
+            self.recordDependent(child, tid);
             self.internMap.put(keyBuf.items, tid);
             return tid;
         }
@@ -766,6 +772,8 @@ ir_types :: scope {
             }
             rec := sir.TypeRec{ kind = .failable, elemTy = valTy, auxTy = errTy };
             tid := self.addUserType(rec, TypeMeta{});
+            self.recordDependent(valTy, tid);
+            self.recordDependent(errTy, tid);
             self.internMap.put(keyBuf.items, tid);
             return tid;
         }
@@ -910,14 +918,90 @@ ir_types :: scope {
             return self.addUserType(rec, TypeMeta{ nominalId = nom });
         }
 
+        recordDependent :: (self: *TypeTable, childTid: u32, parentTid: u32) {
+            if childTid < FIRST_USER_TYPE or childTid == parentTid { return; }
+            ck := self.types.items[childTid].kind;
+            if ck != .struct_ty and ck != .union_ty and ck != .enum_ty and ck != .array and ck != .vector and ck != .optional and ck != .failable and ck != .error_ty {
+                return;
+            }
+            deps := *self.meta.items[childTid].dependents;
+            if deps.len > 0 and deps.items[deps.len - 1] == parentTid { return; }
+            deps.append(parentTid);
+        }
+
+        propagateLayoutChange :: (self: *TypeTable, tid: u32, oldSz: u32, oldAl: u32, oldOff: u32) {
+            tr := self.types.items[tid];
+            if tr.size == oldSz and tr.align == oldAl and tr.auxOffset == oldOff { return; }
+            if self.meta.items[tid].dependents.len == 0 { return; }
+            self.visitGen += 1;
+            if self.visitGen == 0 {
+                mi : i64 = 0;
+                while mi < self.meta.len {
+                    self.meta.items[mi].lastVisitGen = 0;
+                    mi += 1;
+                }
+                self.visitGen = 1;
+            }
+            gen := self.visitGen;
+            affected := List(u32).withCapacity(self.meta.items[tid].dependents.len);
+            defer affected.deinit();
+            self.meta.items[tid].lastVisitGen = gen;
+            di : i64 = 0;
+            while di < self.meta.items[tid].dependents.len {
+                dep := self.meta.items[tid].dependents.items[di];
+                if self.meta.items[dep].lastVisitGen != gen {
+                    self.meta.items[dep].lastVisitGen = gen;
+                    affected.append(dep);
+                }
+                di += 1;
+            }
+            q : i64 = 0;
+            while q < affected.len {
+                cur := affected.items[q];
+                ci : i64 = 0;
+                while ci < self.meta.items[cur].dependents.len {
+                    dep := self.meta.items[cur].dependents.items[ci];
+                    if self.meta.items[dep].lastVisitGen != gen {
+                        self.meta.items[dep].lastVisitGen = gen;
+                        affected.append(dep);
+                    }
+                    ci += 1;
+                }
+                q += 1;
+            }
+            pass : i64 = 0;
+            while pass <= affected.len {
+                changed := false;
+                ai : i64 = 0;
+                while ai < affected.len {
+                    dtid := affected.items[ai];
+                    prevSz := self.types.items[dtid].size;
+                    prevAl := self.types.items[dtid].align;
+                    prevOff := self.types.items[dtid].auxOffset;
+                    self.recomputeLayout(dtid);
+                    if self.types.items[dtid].size != prevSz or self.types.items[dtid].align != prevAl or self.types.items[dtid].auxOffset != prevOff {
+                        changed = true;
+                    }
+                    ai += 1;
+                }
+                if !changed { break; }
+                pass += 1;
+            }
+        }
+
         setStructFields :: (self: *TypeTable, tid: u32, fields: []sir.FieldRec) {
-            self.types.items[tid as i64].fields.clear();
+            oldSz := self.types.items[tid].size;
+            oldAl := self.types.items[tid].align;
+            oldOff := self.types.items[tid].auxOffset;
+            self.types.items[tid].fields.clear();
             i : i64 = 0;
             while i < fields.len {
-                self.types.items[tid as i64].fields.append(fields[i]);
+                self.types.items[tid].fields.append(fields[i]);
+                self.recordDependent(fields[i].ty, tid);
                 i += 1;
             }
             self.recomputeLayout(tid);
+            self.propagateLayoutChange(tid, oldSz, oldAl, oldOff);
         }
 
         internAnonStruct :: (self: *TypeTable, fields: []sir.FieldRec) -> u32 {
@@ -942,6 +1026,11 @@ ir_types :: scope {
                 i += 1;
             }
             tid := self.addUserType(rec, TypeMeta{});
+            i = 0;
+            while i < fields.len {
+                self.recordDependent(fields[i].ty, tid);
+                i += 1;
+            }
             self.internMap.put(keyBuf.items, tid);
             return tid;
         }
@@ -950,28 +1039,47 @@ ir_types :: scope {
             nameId := self.internString(name);
             nom := self.allocNominalId();
             rec := sir.TypeRec{ kind = .enum_ty, name = nameId, elemTy = tagTy, isFlags = isFlags };
-            return self.addUserType(rec, TypeMeta{ nominalId = nom, layoutTy = layoutTy });
+            tid := self.addUserType(rec, TypeMeta{ nominalId = nom, layoutTy = layoutTy });
+            if lt := layoutTy {
+                self.recordDependent(lt, tid);
+            }
+            return tid;
         }
 
         setEnumVariants :: (self: *TypeTable, tid: u32, variants: []sir.VariantRec) {
-            self.types.items[tid as i64].variants.clear();
+            oldSz := self.types.items[tid].size;
+            oldAl := self.types.items[tid].align;
+            oldOff := self.types.items[tid].auxOffset;
+            self.types.items[tid].variants.clear();
             i : i64 = 0;
             while i < variants.len {
-                self.types.items[tid as i64].variants.append(variants[i]);
+                self.types.items[tid].variants.append(variants[i]);
+                if variants[i].payload != TYPE_VOID {
+                    self.recordDependent(variants[i].payload, tid);
+                }
                 i += 1;
             }
             self.recomputeLayout(tid);
+            self.propagateLayoutChange(tid, oldSz, oldAl, oldOff);
         }
 
         setEnumLayoutAndVariants :: (self: *TypeTable, tid: u32, layoutTy: u32, variants: []sir.VariantRec) {
-            self.meta.items[tid as i64].layoutTy = layoutTy;
-            self.types.items[tid as i64].variants.clear();
+            oldSz := self.types.items[tid].size;
+            oldAl := self.types.items[tid].align;
+            oldOff := self.types.items[tid].auxOffset;
+            self.meta.items[tid].layoutTy = layoutTy;
+            self.recordDependent(layoutTy, tid);
+            self.types.items[tid].variants.clear();
             i : i64 = 0;
             while i < variants.len {
-                self.types.items[tid as i64].variants.append(variants[i]);
+                self.types.items[tid].variants.append(variants[i]);
+                if variants[i].payload != TYPE_VOID {
+                    self.recordDependent(variants[i].payload, tid);
+                }
                 i += 1;
             }
             self.recomputeLayout(tid);
+            self.propagateLayoutChange(tid, oldSz, oldAl, oldOff);
         }
 
         recomputeCompositeLayouts :: (self: *TypeTable) {
@@ -980,7 +1088,7 @@ ir_types :: scope {
                 ti : i64 = FIRST_USER_TYPE as i64;
                 while ti < self.types.len {
                     k := self.types.items[ti].kind;
-                    if k == .struct_ty or k == .union_ty or k == .array or k == .optional or k == .failable or k == .enum_ty {
+                    if k == .struct_ty or k == .union_ty or k == .array or k == .vector or k == .optional or k == .failable or k == .enum_ty or k == .error_ty {
                         oldSz := self.types.items[ti].size;
                         oldAl := self.types.items[ti].align;
                         oldOff := self.types.items[ti].auxOffset;
@@ -1003,13 +1111,18 @@ ir_types :: scope {
         }
 
         setUnionFields :: (self: *TypeTable, tid: u32, fields: []sir.FieldRec) {
-            self.types.items[tid as i64].fields.clear();
+            oldSz := self.types.items[tid].size;
+            oldAl := self.types.items[tid].align;
+            oldOff := self.types.items[tid].auxOffset;
+            self.types.items[tid].fields.clear();
             i : i64 = 0;
             while i < fields.len {
-                self.types.items[tid as i64].fields.append(fields[i]);
+                self.types.items[tid].fields.append(fields[i]);
+                self.recordDependent(fields[i].ty, tid);
                 i += 1;
             }
             self.recomputeLayout(tid);
+            self.propagateLayoutChange(tid, oldSz, oldAl, oldOff);
         }
 
         addErrorOwner :: (self: *TypeTable, name: string) -> u32 {
@@ -1097,6 +1210,15 @@ ir_types :: scope {
                 i += 1;
             }
             tid := self.addUserType(rec, TypeMeta{ errorTags = dedup });
+            i = 0;
+            while i < self.meta.items[tid].errorTags.len {
+                tagId := self.meta.items[tid].errorTags.items[i];
+                pty := self.errorTags.items[tagId].payloadTy;
+                if pty != TYPE_VOID {
+                    self.recordDependent(pty, tid);
+                }
+                i += 1;
+            }
             self.internMap.put(keyBuf.items, tid);
             return tid;
         }
