@@ -1522,6 +1522,7 @@ for src in \
     examples/generics/call-reads-the-instances-inferred-return.sx \
     examples/comptime/a-value-match-on-a-return-binder-covers-an-open-alternative-with-a-binder-arm.sx \
     examples/generics/0230-generics-instance-alias-canonical.sx \
+    examples/generics/a-type-name-spells-each-generic-instance-it-holds-by-its-instance-name.sx \
     examples/modules/a-qualified-backtick-type-name-is-the-type-its-module-declares.sx \
     examples/protocols/the-sites-of-an-impl-for-backtick-i64-are-not-those-of-the-impl-for-i64.sx \
     "$work/boot_rt_checks.sx"; do
