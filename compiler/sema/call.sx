@@ -337,7 +337,7 @@ sema_call :: scope {
             argN := tree.nodeIds.items[argsRange.start as i64];
             if tid := resolveTypeOrTypeOf(ctx, modId, scopeId, argN) {
                 if sema_types.refuseCursorInspection(ctx, modId, argN, tid) { return null; }
-                s := ctx.irMod.types.formatTypeName(tid);
+                s := sema_types.typeNameOf(ctx, tid);
                 return sema_ctx.ExprVal{ ref = ctx.builder.constString(ir_types.TYPE_STRING, s), ty = ir_types.TYPE_STRING, comptimeVal = .str_v(s) };
             }
             if ctx.hasErr() { return null; }
@@ -347,7 +347,7 @@ sema_call :: scope {
                 match ev.comptimeVal {
                     case .type_v: |tid| {
                         if sema_types.refuseCursorInspection(ctx, modId, argN, tid) { return null; }
-                        s := ctx.irMod.types.formatTypeName(tid);
+                        s := sema_types.typeNameOf(ctx, tid);
                         return sema_ctx.ExprVal{ ref = ctx.builder.constString(ir_types.TYPE_STRING, s), ty = ir_types.TYPE_STRING, comptimeVal = .str_v(s) };
                     }
                     else: {}
@@ -3766,6 +3766,19 @@ sema_call :: scope {
         return inferTypeOfExpr(ctx, modId, scopeId, nid, subst);
     }
 
+    // A later member of an anonymous literal retypes an earlier one of the same name in place.
+    putAnonField :: (fRecs: *List(sir.FieldRec), name: u32, ty: u32) {
+        ri : i64 = 0;
+        while ri < fRecs.len {
+            if fRecs.items[ri].name == name {
+                fRecs.items[ri].ty = ty;
+                return;
+            }
+            ri += 1;
+        }
+        fRecs.append(sir.FieldRec{ name = name, ty = ty, offset = 0 });
+    }
+
     inferTypeOfExpr :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, subst: *sema_ctx.TypeSubst) -> ?u32 {
         tree := ctx.treeOf(modId);
         match tree.nodes.items[nid as i64].data {
@@ -3824,6 +3837,24 @@ sema_call :: scope {
                     fi : u32 = 0;
                     while fi < sl.field_inits.len {
                         fin := tree.fieldInits.items[(sl.field_inits.start + fi) as i64];
+                        match tree.nodes.items[fin.value].data {
+                            case .spread_expr: |inner| {
+                                if fin.name == null {
+                                    sty := inferTypeOfExpr(ctx, modId, scopeId, inner, subst) ?? return null;
+                                    tt := *ctx.irMod.types;
+                                    if tt.kindOf(sty) != .struct_ty { return null; }
+                                    sfs := tt.types.items[sty].fields;
+                                    si : i64 = 0;
+                                    while si < sfs.len {
+                                        putAnonField(*fRecs, sfs.items[si].name, sfs.items[si].ty);
+                                        si += 1;
+                                    }
+                                    fi += 1;
+                                    continue;
+                                }
+                            }
+                            else: {}
+                        }
                         fty := inferTypeOfExpr(ctx, modId, scopeId, fin.value, subst) ?? return null;
                         fnameId : u32 = 0;
                         if fnm := fin.name {
@@ -3834,7 +3865,7 @@ sema_call :: scope {
                             fnameId = ctx.irMod.types.internString(nb.items);
                             nb.deinit();
                         }
-                        fRecs.append(sir.FieldRec{ name = fnameId, ty = fty, offset = 0 });
+                        putAnonField(*fRecs, fnameId, fty);
                         fi += 1;
                     }
                     return ctx.irMod.types.internAnonStruct(fRecs.items);
@@ -4102,6 +4133,7 @@ sema_call :: scope {
                 return null;
             }
             case .comptime_expr: |inner| {
+                if sema_decl.blockDeclaresType(tree, inner) { return null; }
                 return inferTypeOfExpr(ctx, modId, scopeId, inner, subst);
             }
             case .asm_expr: |aIdx| {
@@ -4770,6 +4802,17 @@ sema_call :: scope {
                     return lowerDeclCall(ctx, d, argsRange, null, expectedTy, modId, nid);
                 }
                 if ctx.hasErr() { return null; }
+                if sema_types.resolveDeclName(ctx, scopeId, fullPath, false) == null {
+                    if od := sema_types.resolveDeclName(ctx, scopeId, objPath, false) {
+                        if fod := sema_types.followDeclAlias(ctx, od) {
+                            if fod.kind == .scope_d or fod.kind == .namespace_d {
+                                ctx.setErrAt(modId, fa.object, concat("namespace '", concat(objPath, concat("' has no member '", concat(fa.field, "'")))));
+                                return null;
+                            }
+                        }
+                    }
+                    if ctx.hasErr() { return null; }
+                }
             }
         }
 
@@ -5954,6 +5997,13 @@ sema_call :: scope {
         divergedVal: ?sema_ctx.ExprVal = null;
     }
 
+    private isBareBinderType :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
+        match tree.nodes.items[nid].data {
+            case .type_expr: |tIdx| return tree.typeExprs.items[tIdx].is_generic;
+            else: return false;
+        }
+    }
+
     private prepareInvokeArgs :: (ctx: *sema_ctx.SemaCtx, fnModId: u32, fnScopeId: u32, fnNodeId: ast.NodeId, fd: ast.FnDecl, baseSubst: *sema_ctx.TypeSubst, argsRange: ast.SliceRange, recvOpt: ?sema_ctx.ExprVal, callModId: u32, callNid: ast.NodeId, prep: *InvokePrep) -> bool {
         fnTree := ctx.treeOf(fnModId);
         callTree := ctx.treeOf(callModId);
@@ -6263,6 +6313,11 @@ sema_call :: scope {
                         case .none: {
                             if fnValTid := sema_decl.resolveGenericFnValArg(ctx, callModId, callScopeId, argExpr) {
                                 cv = .fn_val_v(fnValTid);
+                            } else if pt := pTypeTyOpt {
+                                if ctx.irMod.types.kindOf(pt) == .struct_ty and !ctx.irMod.types.types.items[pt].isInterface {
+                                    cv = sema_ct.evalRunExprMayDefer(ctx, callModId, callScopeId, argExpr, false);
+                                    if ctx.hasErr() { return false; }
+                                }
                             }
                         }
                         else: {}
@@ -6401,7 +6456,11 @@ sema_call :: scope {
                             }
                         }
                         if !usedLambdaHint {
-                            argVal = sema_expr.lowerExpr(ctx, argExpr, expParamTy) ?? return false;
+                            argExp := expParamTy;
+                            // A spread literal binds a parameter written as a bare binder to
+                            // its own shape, where a later member retypes an earlier one.
+                            if isBareBinderType(fnTree, p.type_expr) and sema_expr.isAnonSpreadLiteral(callTree, argExpr) { argExp = null; }
+                            argVal = sema_expr.lowerExpr(ctx, argExpr, argExp) ?? return false;
                         }
                     }
                     if argVal.diverged or ctx.builder.isDead() { prep.divergedVal = argVal; return true; }
