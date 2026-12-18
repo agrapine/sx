@@ -5931,11 +5931,19 @@ sema_call :: scope {
             }
             case .closure_type_expr: |ctIdx| {
                 ct := fnTree.closureTypeExprs.items[ctIdx as i64];
-                if ct.pack_name == null {
-                    h := resolveFnTypeExprHint(ctx, fnModId, fnScopeId, ct.param_types, ct.return_type, sub) ?? return null;
-                    h.emptyChannel = sema_iface.boundChannelIsBinder(fnTree, ct.return_type);
-                    return h;
+                packSb : ?sema_ctx.SubstBinding = null;
+                if pn := ct.pack_name {
+                    packSb = sub.find(pn) ?? return null;
                 }
+                h := resolveFnTypeExprHint(ctx, fnModId, fnScopeId, ct.param_types, ct.return_type, sub) ?? return null;
+                h.emptyChannel = sema_iface.boundChannelIsBinder(fnTree, ct.return_type);
+                if sb := packSb {
+                    if !sema_types.appendPackTypes(ctx, sb, ct.pack_projection, *h.paramTys) {
+                        h.paramTys.deinit();
+                        return null;
+                    }
+                }
+                return h;
             }
             case .function_type_expr: |ftIdx| {
                 ft := fnTree.fnTypeExprs.items[ftIdx as i64];
@@ -6277,6 +6285,50 @@ sema_call :: scope {
         return false;
     }
 
+    // The hint of a callable bound over the call's pack, `Closure(..pack.T) -> R`,
+    // from the types of the pack's arguments before they lower.
+    private resolvePackBoundHint :: (ctx: *sema_ctx.SemaCtx, fnModId: u32, fnScopeId: u32, fd: ast.FnDecl, typeExprNode: ast.NodeId, packParamIdx: i64, argsRange: ast.SliceRange, posStart: i64, callModId: u32, callScopeId: u32, sub: *sema_ctx.TypeSubst) -> ?sema_closure.LambdaHint {
+        fnTree := ctx.treeOf(fnModId);
+        callTree := ctx.treeOf(callModId);
+        packParam := fnTree.params.items[(fd.params.start as i64) + packParamIdx];
+        if !packParam.is_pack { return null; }
+        match fnTree.nodes.items[typeExprNode].data {
+            case .closure_type_expr: |ctIdx| {
+                pn := fnTree.closureTypeExprs.items[ctIdx].pack_name ?? return null;
+                if !slice.equal(pn, packParam.name) { return null; }
+            }
+            else: return null;
+        }
+        vals := List(sema_ctx.PackElemVal){};
+        posIdx := posStart;
+        ai : u32 = 0;
+        while ai < argsRange.len {
+            aNode := callTree.nodeIds.items[argsRange.start + ai];
+            match callTree.nodes.items[aNode].data {
+                case .named_arg: |_| {}
+                else: {
+                    if posIdx >= packParamIdx {
+                        if unwrapLambdaNode(callTree, aNode) != null {
+                            vals.deinit();
+                            return null;
+                        }
+                        aTy := inferTypeOfExpr(ctx, callModId, callScopeId, aNode, sub) ?? {
+                            vals.deinit();
+                            return null;
+                        };
+                        vals.append(sema_ctx.PackElemVal{ ty = aTy });
+                    }
+                    posIdx += 1;
+                }
+            }
+            ai += 1;
+        }
+        withPack := sub.clone();
+        defer withPack.items.deinit();
+        withPack.bindValPack(packParam.name, vals, sema_types.resolvePackConstraint(ctx, fnTree, fnScopeId, packParam.type_expr));
+        return resolveCallableBoundHint(ctx, fnModId, fnScopeId, typeExprNode, fd, *withPack);
+    }
+
     private prepareInvokeArgs :: (ctx: *sema_ctx.SemaCtx, fnModId: u32, fnScopeId: u32, fnNodeId: ast.NodeId, fd: ast.FnDecl, baseSubst: *sema_ctx.TypeSubst, argsRange: ast.SliceRange, recvOpt: ?sema_ctx.ExprVal, callModId: u32, callNid: ast.NodeId, prep: *InvokePrep) -> bool {
         fnTree := ctx.treeOf(fnModId);
         callTree := ctx.treeOf(callModId);
@@ -6315,6 +6367,7 @@ sema_call :: scope {
             prep.bound.items[0] = BoundArg{ present = true, val = adapted };
             posIdx = 1;
         }
+        posStart := posIdx;
 
         if fnGenNames.len > 0 {
             if !prepassGenericArgs(ctx, fnModId, fnScopeId, fd, argsRange, posIdx, prep.packParamIdx, callModId, callScopeId, *prep.sub, *fnGenNames) {
@@ -6728,12 +6781,18 @@ sema_call :: scope {
                         usedLambdaHint := false;
                         if expParamTy == null {
                             if lr := unwrapLambdaNode(callTree, argExpr) {
-                                if hint := resolveCallableBoundHint(ctx, fnModId, fnScopeId, p.type_expr, fd, *soFarSub) {
+                                hintOpt := resolveCallableBoundHint(ctx, fnModId, fnScopeId, p.type_expr, fd, *soFarSub);
+                                if ctx.hasErr() { return false; }
+                                if hintOpt == null {
+                                    if ppi := prep.packParamIdx {
+                                        hintOpt = resolvePackBoundHint(ctx, fnModId, fnScopeId, fd, p.type_expr, ppi, argsRange, posStart, callModId, callScopeId, *soFarSub);
+                                        if ctx.hasErr() { return false; }
+                                    }
+                                }
+                                if hint := hintOpt {
                                     defer hint.paramTys.deinit();
                                     argVal = sema_closure.lowerLambdaWithHint(ctx, lr.idx, null, *hint, callModId, lr.nid) ?? return false;
                                     usedLambdaHint = true;
-                                } else if ctx.hasErr() {
-                                    return false;
                                 }
                             }
                         }
