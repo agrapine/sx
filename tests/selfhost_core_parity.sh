@@ -2260,10 +2260,14 @@ CORPUS_DIR="$WORK/corpus"
 mkdir -p "$CORPUS_DIR/elf" "$CORPUS_DIR/oracle"
 python3 - "$SX_BIN" "$WORK/sx-boot" "$ARCH" "$CORPUS_DIR/elf" "$CORPUS_DIR/oracle" "$VM" <<'PY'
 import base64, concurrent.futures, glob, io, json, os, platform, re, subprocess, sys, tarfile
+sys.dont_write_bytecode = True
+sys.path.insert(0, "tests")
+import selfhost_corpus_parity as corpus
 
 sx_bin, sx_boot, arch, elf_dir, oracle_dir, vm = sys.argv[1:7]
 sfx = "." + arch
 host_os = platform.system().lower()
+tools = corpus.SweepTools(sx_bin, sx_boot, arch, host_os, elf_dir, oracle_dir)
 
 items = []
 for d in sorted(os.listdir("examples")):
@@ -2282,161 +2286,32 @@ for d in sorted(os.listdir("examples")):
         ):
             items.append((d, base, src, exp_dir))
 
-def first_line(text):
-    for line in text.splitlines():
-        if line.strip():
-            return line.strip()[:200]
-    return ""
-
-sweep_cpu = "aarch64" if arch == "arm64" else "x86_64"
-
-def runs_on_linux(d, bmeta):
-    want_os = bmeta.get("host_os") or ("macos" if d == "ffi-objc" else None)
-    if want_os is not None and want_os != "linux":
-        return False
-    want_arch = bmeta.get("host_arch")
-    if want_arch is not None and want_arch.replace("arm64", "aarch64") != sweep_cpu:
-        return False
-    tgt = bmeta.get("target")
-    if tgt is not None:
-        triple = {"linux": "x86_64-linux-gnu", "linux-x86": "x86_64-linux-gnu", "linux-arm": "aarch64-linux-gnu"}.get(tgt, tgt)
-        if triple.split("-", 1)[0].replace("arm64", "aarch64") != sweep_cpu:
-            return False
-    return bmeta.get("bundle") is None and bmeta.get("apk") is None
-
-def compile_one(item):
-    d, base, src, exp_dir = item
-    bmeta = {}
-    build_json = os.path.join(exp_dir, base + ".build")
-    if os.path.exists(build_json):
-        try:
-            bmeta = json.load(open(build_json))
-        except Exception:
-            pass
-    key = f"{d}__{base}"
-    elf = os.path.join(elf_dir, f"{key}{sfx}")
-    linux_target = "aarch64-linux" if arch == "arm64" else "x86_64-linux"
-    r = subprocess.run([sx_boot, "build-native", "--arch", arch, src, "-o", elf], capture_output=True, text=True, timeout=25)
-    if r.returncode < 0 or r.returncode >= 128 or "unexpected type kind" in r.stderr or "panic:" in r.stderr.lower():
-        return ("crash", d, base, r.returncode, r.stderr.strip()[:200])
-    tgt = bmeta.get("target")
-    if tgt and "linux" not in str(tgt):
-        return ("skip_target", d, base, 0, "")
-    if bmeta.get("compile_only"):
-        return ("skip_target", d, base, 0, "")
-    restriction = None
-    if r.returncode != 0:
-        if not runs_on_linux(d, bmeta):
-            return ("skip_target", d, base, 0, "")
-        native_err = first_line(r.stderr)
-        ref_cmd = [sx_bin, "build", src, "-o", os.path.join(oracle_dir, key + ".linux")]
-        if host_os != "linux":
-            ref_cmd[2:2] = ["--target", f"{linux_target}-gnu", "--self-contained"]
-        rr = subprocess.run(ref_cmd, capture_output=True, text=True, timeout=180)
-        if rr.returncode != 0:
-            return ("reject", d, base, r.returncode, "")
-        rf = subprocess.run([sx_boot, "ir-bin", "--arch", arch, src, "-o", elf + ".sir"], capture_output=True, text=True, timeout=180)
-        if rf.returncode != 0:
-            return ("false_reject", d, base, rf.returncode, first_line(rf.stderr) or native_err)
-        # A rejection of the native backend alone is a restriction of it. The
-        # LLVM backend of sx-boot builds the program in its place, and the
-        # program runs with the others.
-        llvm_cmd = [sx_boot, "build", "--backend", "llvm", src, "-o", elf]
-        if host_os != "linux":
-            llvm_cmd[4:4] = ["--target", f"{linux_target}-gnu", "--self-contained"]
-        rl = subprocess.run(llvm_cmd, capture_output=True, text=True, timeout=180)
-        if rl.returncode != 0 or not os.path.exists(elf):
-            return ("uncovered_restriction", d, base, rl.returncode, f"native: {native_err} | llvm: {first_line(rl.stderr) or 'no output file'}")
-        restriction = native_err
-    ef = os.path.join(exp_dir, base + ".exit")
-    sf = os.path.join(exp_dir, base + ".stderr")
-    of = os.path.join(exp_dir, base + ".stdout")
-    exp_rc = int(open(ef).read().strip()) if (os.path.exists(ef) and open(ef).read().strip()) else 0
-    exp_err = open(sf).read().strip() if os.path.exists(sf) else ""
-    oracle_built = False
-    oracle_bin = os.path.join(oracle_dir, key)
-    if exp_rc != 0 or exp_err:
-        if host_os == "linux":
-            rp = subprocess.run([sx_bin, "build", src, "-o", oracle_bin], capture_output=True, text=True, timeout=30)
-            oracle_built = True
-        else:
-            rp = subprocess.run([sx_bin, "ir-bin", "--target", linux_target, src, "-o", oracle_bin + ".sir"], capture_output=True, text=True, timeout=30)
-        if rp.returncode != 0:
-            err = (rp.stderr.strip() or rp.stdout.strip()).splitlines()[0] if (rp.stderr.strip() or rp.stdout.strip()) else ""
-            return ("invalid_accept", d, base, rp.returncode, err[:160])
-    if not os.path.exists(elf):
-        if not oracle_built:
-            rp = subprocess.run([sx_bin, "build", src, "-o", oracle_bin], capture_output=True, text=True, timeout=30)
-            if rp.returncode != 0:
-                if host_os != "linux":
-                    rp_lin = subprocess.run([sx_bin, "ir-bin", "--target", linux_target, src, "-o", oracle_bin + ".sir"], capture_output=True, text=True, timeout=30)
-                    if rp_lin.returncode == 0:
-                        return ("skip_target", d, base, 0, "")
-                err = (rp.stderr.strip() or rp.stdout.strip()).splitlines()[0] if (rp.stderr.strip() or rp.stdout.strip()) else ""
-                return ("invalid_accept", d, base, rp.returncode, err[:160])
-        if os.path.exists(oracle_bin):
-            return ("missing_output", d, base, 0, "sx-boot exited 0 with no output file while sx wrote one")
-        return ("skip_target", d, base, 0, "")
-    out = open(of).read() if os.path.exists(of) else ""
-    if restriction is not None:
-        return ("restricted", d, base, exp_rc, out, restriction)
-    return ("accept", d, base, exp_rc, out)
-
-crashes = []
-invalid_accepts = []
-missing_outputs = []
-false_rejects = []
-uncovered = []
-restricted = []
-accepted = []
-rejected_count = 0
-skipped_target = 0
-
+by_kind = {}
 with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-    for res in ex.map(compile_one, items):
-        kind = res[0]
-        if kind == "crash":
-            crashes.append(res)
-        elif kind == "invalid_accept":
-            invalid_accepts.append(res)
-        elif kind == "missing_output":
-            missing_outputs.append(res)
-        elif kind == "false_reject":
-            false_rejects.append(res)
-        elif kind == "uncovered_restriction":
-            uncovered.append(res)
-        elif kind == "restricted":
-            restricted.append(res)
-            accepted.append(res[:5])
-        elif kind == "reject":
-            rejected_count += 1
-        elif kind == "skip_target":
-            skipped_target += 1
-        elif kind == "accept":
-            accepted.append(res)
+    for o in ex.map(lambda item: corpus.sweep_classify(tools, *item), items):
+        by_kind.setdefault(o.kind, []).append(o)
 
-if crashes:
-    for _, d, base, rc, msg in crashes[:20]:
-        print(f"FAIL [corpus crash] {d}/{base}: rc={rc} {msg}", file=sys.stderr)
+def fail(kind, title, fmt, limit=None):
+    found = by_kind.get(kind, [])
+    for o in found[:limit]:
+        print(f"FAIL [{title}] {o.category}/{o.name}: {fmt(o)}", file=sys.stderr)
+    return len(found)
+
+if fail("crash", "corpus crash", lambda o: f"rc={o.code} {o.detail}", 20):
     sys.exit(1)
-
-if invalid_accepts:
-    for _, d, base, rc, msg in invalid_accepts[:20]:
-        print(f"FAIL [corpus invalid accept] {d}/{base}: prod_rc={rc} {msg}", file=sys.stderr)
+if fail("invalid_accept", "corpus invalid accept", lambda o: f"prod_rc={o.code} {o.detail}", 20):
     sys.exit(1)
-
-if missing_outputs:
-    for _, d, base, rc, msg in missing_outputs[:20]:
-        print(f"FAIL [corpus missing output] {d}/{base}: {msg}", file=sys.stderr)
+if fail("missing_output", "corpus missing output", lambda o: o.detail, 20):
     sys.exit(1)
-
+false_rejects = fail("false_reject", "corpus false rejection",
+                     lambda o: f"the reference accepts it, sx-boot ir-bin exit {o.code}: {o.detail}")
+uncovered = fail("uncovered_restriction", "corpus native restriction without LLVM coverage", lambda o: o.detail)
 if false_rejects or uncovered:
-    for _, d, base, rc, msg in false_rejects:
-        print(f"FAIL [corpus false rejection] {d}/{base}: the reference builds it, sx-boot ir-bin exit {rc}: {msg}", file=sys.stderr)
-    for _, d, base, rc, msg in uncovered:
-        print(f"FAIL [corpus native restriction without LLVM coverage] {d}/{base}: {msg}", file=sys.stderr)
-    print(f"selfhost_core_parity [{arch}]: {len(false_rejects)} false rejections, {len(uncovered)} native restrictions without LLVM coverage", file=sys.stderr)
+    print(f"selfhost_core_parity [{arch}]: {false_rejects} false rejections, {uncovered} native restrictions without LLVM coverage", file=sys.stderr)
     sys.exit(1)
+
+restricted = by_kind.get("restricted", [])
+accepted = by_kind.get("accept", []) + [o for o in restricted if o.runs]
 
 runner_py = """
 import base64, io, json, os, subprocess, sys, tarfile, tempfile
@@ -2460,8 +2335,8 @@ with tempfile.TemporaryDirectory() as td:
 
 buf = io.BytesIO()
 with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-    for _, d, base, _, _ in accepted:
-        fn = f"{d}__{base}{sfx}"
+    for o in accepted:
+        fn = f"{o.category}__{o.name}{sfx}"
         tf.add(os.path.join(elf_dir, fn), arcname=fn)
 
 cmd = ["python3", "-c", runner_py, arch] if host_os == "linux" else ["limactl", "shell", vm, "--", "python3", "-c", runner_py, arch]
@@ -2472,7 +2347,8 @@ def norm(s):
     return re.sub(r"0x[0-9a-f]{4,}", "0xADDR", s).strip()
 
 mismatches = []
-for _, d, base, exp_rc, exp_out in accepted:
+for o in accepted:
+    d, base, exp_rc, exp_out = o.category, o.name, o.exp_rc, o.exp_out
     key = f"{d}__{base}"
     got_rc, got_b64 = boot_results[key]
     got_out = base64.b64decode(got_b64).decode("utf-8", errors="replace")
@@ -2498,10 +2374,17 @@ if mismatches:
         print(f"FAIL [corpus/{arch}] {d}/{base}: {msg}", file=sys.stderr)
     sys.exit(1)
 
-for _, d, base, _, _, why in restricted:
-    print(f"selfhost_core_parity [{arch}]: native restriction, run with the LLVM backend: {d}/{base}: {why}")
+for o in restricted:
+    print(f"selfhost_core_parity [{arch}]: native restriction: {o.category}/{o.name}: {o.detail}")
+skips = {}
+for o in by_kind.get("skip", []):
+    skips.setdefault(o.detail, []).append(f"{o.category}/{o.name}")
+for why in sorted(skips):
+    print(f"selfhost_core_parity [{arch}]: skipped ({why}): {len(skips[why])}: {' '.join(skips[why])}")
 print(
     f"selfhost_core_parity [{arch}]: corpus sweep OK "
-    f"(checked={len(items)}, accepted={len(accepted)}, native restrictions run on LLVM={len(restricted)}, rejected by both={rejected_count}, skipped_target={skipped_target}, 0 crashes, 0 false rejections, 0 invalid accepts, 0 missing outputs, 0 mismatches)"
+    f"(checked={len(items)}, run={len(accepted)}, native restrictions={len(restricted)}, "
+    f"rejected by both={len(by_kind.get('reject', []))}, skipped={len(by_kind.get('skip', []))}, "
+    f"0 crashes, 0 false rejections, 0 invalid accepts, 0 missing outputs, 0 mismatches)"
 )
 PY

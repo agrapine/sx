@@ -49,6 +49,7 @@ MANIFEST_SCHEMA = {
 }
 
 IR_EXCLUSION = "IR text (.ir, ir_expect, ir_forbid) pins the LLVM text of the Zig reference: zig build test checks it, and sx-boot prints its own LLVM text"
+NATIVE_RESTRICTION = "the native backend of sx-boot rejects the source, and the LLVM backend of sx-boot agrees with the expected files"
 
 
 def normalize_arch(arch):
@@ -62,6 +63,70 @@ def normalize_arch(arch):
 
 HOST_OS = {"Darwin": "macos", "Linux": "linux", "Windows": "windows"}.get(platform.system(), platform.system().lower())
 HOST_ARCH = normalize_arch(platform.machine())
+
+
+def read_text(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read().decode("utf-8", "surrogateescape")
+    except FileNotFoundError:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# The target tables of src/corpus_run.test.zig, read from its functions.
+
+class TableError(Exception):
+    pass
+
+
+def zig_if_chain(source, name, test, fallback):
+    """The rules of the Zig function `name`, in order: ([key, ...], value) pairs.
+
+    Each rule is a line `if (<test> or <test> ...) return "<value>";`, where `test`
+    is the text of one test with `{}` in place of its string literal. The only
+    other lines are `const` aliases and a last `return <fallback>;`.
+    """
+    m = re.search(r"^fn " + re.escape(name) + r"\([^\n]*\{\n(.*?)^\}", source, re.S | re.M)
+    if m is None:
+        raise TableError(f"src/corpus_run.test.zig has no function {name}")
+    rules = []
+    ended = False
+    for raw in m.group(1).splitlines():
+        line = raw.split("//", 1)[0].strip()
+        if not line or re.fullmatch(r"const \w+ = [\w.]+(\(\w+\))?;", line):
+            continue
+        rule = re.fullmatch(r'if \((.*)\) return "([^"\\]*)";', line)
+        if not ended and line == f"return {fallback};":
+            ended = True
+            continue
+        keys = re.findall(r'"([^"\\]*)"', rule.group(1)) if rule else []
+        if ended or not keys or rule.group(1) != " or ".join(test.format(f'"{k}"') for k in keys):
+            raise TableError(f"{name} of src/corpus_run.test.zig has a line that this tool cannot read: {line!r}")
+        rules.append((keys, rule.group(2)))
+    if not ended:
+        raise TableError(f"{name} of src/corpus_run.test.zig does not end with 'return {fallback};'")
+    return rules
+
+
+def target_tables(source):
+    """The target shorthands, the OS rules of a triple, and the host OS of each category."""
+    shorthands = {}
+    for keys, triple in zig_if_chain(source, "expandTargetShorthand", "eql(u8, raw, {})", "raw"):
+        for k in keys:
+            shorthands.setdefault(k, triple)
+    os_rules = zig_if_chain(source, "tripleOsName", "has(u8, triple, {}) != null", "null")
+    category_os = {}
+    for keys, os_name in zig_if_chain(source, "categoryHostOs", "std.mem.eql(u8, base, {})", "null"):
+        for k in keys:
+            category_os.setdefault(k, os_name)
+    return shorthands, os_rules, category_os
+
+
+try:
+    SHORTHANDS, TRIPLE_OS_RULES, CATEGORY_HOST_OS = target_tables(read_text(CORPUS_RUNNER) or "")
+except TableError as e:
+    raise SystemExit(f"selfhost_corpus_parity: {e}")
 
 
 # ---------------------------------------------------------------------------
@@ -94,45 +159,29 @@ def trim_nl(text):
 
 
 def expand_target(raw):
-    table = {
-        "macos": "aarch64-apple-macos", "macos-arm": "aarch64-apple-macos",
-        "macos-x86": "x86_64-apple-macos",
-        "linux": "x86_64-linux-gnu", "linux-x86": "x86_64-linux-gnu",
-        "linux-arm": "aarch64-linux-gnu",
-        "windows": "x86_64-windows-msvc",
-        "ios": "aarch64-apple-ios", "ios-arm": "aarch64-apple-ios",
-        "ios-sim": "aarch64-apple-ios-simulator", "ios-sim-arm": "aarch64-apple-ios-simulator",
-        "wasm": "wasm32-unknown-emscripten", "wasm32": "wasm32-unknown-emscripten",
-        "emscripten": "wasm32-unknown-emscripten",
-    }
-    return table.get(raw, raw)
+    return SHORTHANDS.get(raw, raw)
 
 
 def triple_os(triple):
-    if "ios" in triple:
-        return "ios"
-    if "android" in triple:
-        return "linux"
-    if "macos" in triple or "darwin" in triple:
-        return "macos"
-    if "linux" in triple:
-        return "linux"
-    if "windows" in triple:
-        return "windows"
-    if "emscripten" in triple or "wasi" in triple:
-        return "emscripten"
+    for keys, os_name in TRIPLE_OS_RULES:
+        if any(k in triple for k in keys):
+            return os_name
     return None
 
 
-def host_matches_target(value):
+def category_host_os(category):
+    return CATEGORY_HOST_OS.get(category)
+
+
+def host_matches_target(value, host):
     triple = expand_target(value)
     if "-" not in triple:
         return False
-    return normalize_arch(triple.split("-", 1)[0]) == HOST_ARCH and triple_os(triple) == HOST_OS
+    return normalize_arch(triple.split("-", 1)[0]) == host.arch and triple_os(triple) == host.os
 
 
-def rosetta_runs_target(value):
-    if HOST_OS != "macos" or HOST_ARCH != "aarch64":
+def rosetta_runs_target(value, host):
+    if host.os != "macos" or host.arch != "aarch64":
         return False
     triple = expand_target(value)
     if "-" not in triple or normalize_arch(triple.split("-", 1)[0]) != "x86_64" or triple_os(triple) != "macos":
@@ -140,12 +189,8 @@ def rosetta_runs_target(value):
     return os.path.exists("/Library/Apple/usr/libexec/oah/libRosettaRuntime")
 
 
-def host_os_matches(name):
-    return ("macos" if name == "darwin" else name) == HOST_OS
-
-
-def category_host_os(category):
-    return "macos" if category == "ffi-objc" else None
+def host_os_matches(name, host):
+    return ("macos" if name == "darwin" else name) == host.os
 
 
 def is_simulator_target(value):
@@ -161,9 +206,11 @@ def tool_available(argv):
 
 
 class HostTools:
-    """What the host offers to the gated examples, probed once on first use."""
+    """The host of the plan, and what it offers to the gated examples, probed once on first use."""
 
-    def __init__(self):
+    def __init__(self, os_name=None, arch=None):
+        self.os = os_name or HOST_OS
+        self.arch = arch or HOST_ARCH
         self._lock = threading.Lock()
         self._cache = {}
 
@@ -246,14 +293,6 @@ class Example:
     has_ir: bool = False
 
 
-def read_text(path):
-    try:
-        with open(path, "rb") as f:
-            return f.read().decode("utf-8", "surrogateescape")
-    except FileNotFoundError:
-        return None
-
-
 def pattern_matches(pattern, rel):
     if any(c in pattern for c in "*?["):
         return fnmatch.fnmatchcase(rel, pattern)
@@ -303,7 +342,7 @@ class Plan:
     no_exec: bool = False
     simulator_bundle: bool = False
     cross_self_contained: bool = False
-    excluded_checks: list = field(default_factory=list)
+    excluded_checks: list = field(default_factory=list)  # (reason, detail or None)
 
 
 def make_plan(ex, host):
@@ -323,17 +362,17 @@ def make_plan(ex, host):
     if ex.exit_raw is None:
         plan.corpus_error = "no .exit snapshot"
         return plan
-    if bundle is not None and HOST_OS != "macos":
+    if bundle is not None and host.os != "macos":
         plan.excluded = "bundle smoke test: macOS host only"
         return plan
     if cfg.get("apk") is not None and not host.android():
         plan.excluded = "no Android SDK or JDK"
         return plan
     want_os = cfg.get("host_os") or category_host_os(ex.category)
-    if want_os and not host_os_matches(want_os):
+    if want_os and not host_os_matches(want_os, host):
         plan.excluded = f"{want_os}-host only"
         return plan
-    if cfg.get("host_arch") and normalize_arch(cfg["host_arch"]) != HOST_ARCH:
+    if cfg.get("host_arch") and normalize_arch(cfg["host_arch"]) != host.arch:
         plan.excluded = f"{cfg['host_arch']}-host only"
         return plan
     aot = bool(cfg.get("aot"))
@@ -349,7 +388,7 @@ def make_plan(ex, host):
         plan.excluded = "no iPhoneSimulator SDK"
         return plan
     if target is not None:
-        runs_here = host_matches_target(target) or (aot and rosetta_runs_target(target))
+        runs_here = host_matches_target(target, host) or (aot and rosetta_runs_target(target, host))
     else:
         runs_here = not cfg.get("compile_only")
     plan.cross_self_contained = bool(cfg.get("self_contained")) and aot and not runs_here
@@ -370,9 +409,9 @@ def make_plan(ex, host):
     else:
         plan.mode = "run"
     if ex.has_ir or checks_ir:
-        plan.excluded_checks.append(IR_EXCLUSION)
+        plan.excluded_checks.append((IR_EXCLUSION, None))
     if (cfg.get("absent_symbols") or cfg.get("expect_symbols")) and not host.nm():
-        plan.excluded_checks.append("symbol check: no nm on this host")
+        plan.excluded_checks.append(("symbol check: no nm on this host", None))
     return plan
 
 
@@ -764,11 +803,21 @@ def compare_example(ex, ref, cand, host):
                  reference_phase=phase(ref_obs), candidate_phase=phase(cand_obs))
     res.reference_labels = classify(ex, plan, ref_obs, None)
     res.labels = classify(ex, plan, cand_obs, ref_obs)
-    if res.labels and HOST_OS == "linux" and plan.mode == "run" and ex.cfg.get("target") is None:
+    # `sx-boot run` of a Linux host program uses the native backend. Only its
+    # rejection of a source that the reference accepts is a restriction of the
+    # backend, and the LLVM backend of sx-boot must then cover the example.
+    native = host.os == "linux" and plan.mode == "run" and ex.cfg.get("target") is None
+    if native and [label for label, _ in res.labels] == ["false-rejection"]:
+        native_detail = res.labels[0][1]
         llvm_obs = observe(cand, ex, plan, host, ["--backend", "llvm"])
-        if not classify(ex, plan, llvm_obs, ref_obs):
+        llvm_labels = classify(ex, plan, llvm_obs, ref_obs)
+        if llvm_labels:
+            res.labels = [("false-rejection", f"{native_detail}; the LLVM backend does not cover it: "
+                                              f"{llvm_labels[0][0]}: {llvm_labels[0][1]}")]
+        else:
             res.candidate_backend = "llvm"
-            res.excluded_checks.append(f"native backend: {res.labels[0][0]} ({res.labels[0][1]}); the LLVM backend matches")
+            res.candidate_phase = phase(llvm_obs)
+            res.excluded_checks.append((NATIVE_RESTRICTION, native_detail))
             res.labels = []
     if res.reference_labels:
         res.status = "reference-failure"
@@ -814,7 +863,7 @@ def run_corpus(examples, ref, cand, jobs, host, progress=True):
     return results
 
 
-def summarize(results, filtered, out=sys.stdout):
+def summarize(results, filtered, host, out=sys.stdout):
     """Print the report. Returns True for a clean verdict."""
     by_status = {}
     for r in results:
@@ -861,21 +910,21 @@ def summarize(results, filtered, out=sys.stdout):
                 p(f"    {rel}")
     checks = {}
     for r in results:
-        for c in r.excluded_checks:
-            checks.setdefault(c, []).append(r.rel)
+        for reason, detail in r.excluded_checks:
+            checks.setdefault(reason, []).append(f"{r.rel}: {detail}" if detail else r.rel)
     if checks:
-        p(f"== excluded checks of compared examples ==")
+        p("== excluded checks of compared examples ==")
         for c in sorted(checks):
             p(f"excluded check ({c}): {len(checks[c])}")
-            for rel in checks[c]:
-                p(f"    {rel}")
+            for line in checks[c]:
+                p(f"    {line}")
 
     phases = {}
     for r in passed + fails:
         key = f"{r.reference_phase}/{r.candidate_phase}"
         phases[key] = phases.get(key, 0) + 1
     p()
-    p(f"selfhost_corpus_parity: host {HOST_OS}-{HOST_ARCH}")
+    p(f"selfhost_corpus_parity: host {host.os}-{host.arch}")
     p(f"  examples: {len(results)}  compared: {len(passed) + len(fails) + len(ref_fails)}  "
       f"pass: {len(passed)}  sx-boot failures: {len(fails)}  reference failures: {len(ref_fails)}  "
       f"corpus errors: {len(corpus_errors)}  excluded: {len(excluded)}")
@@ -902,7 +951,7 @@ def write_report(path, results, meta):
             "candidate_backend": r.candidate_backend,
             "labels": [{"label": l, "detail": d} for l, d in r.labels],
             "reference_labels": [{"label": l, "detail": d} for l, d in r.reference_labels],
-            "excluded_checks": r.excluded_checks,
+            "excluded_checks": [{"check": c, "detail": d} for c, d in r.excluded_checks],
         }
         for r in results
     ]
@@ -918,7 +967,7 @@ def build_candidate(ref_side, dst):
         raise SystemExit(f"selfhost_corpus_parity: the reference did not build sx-boot from compiler/driver/main.sx (exit {r.exit})")
 
 
-def compare(args, examples_dir, filters, candidate, report=None, progress=True, out=sys.stdout):
+def compare(args, examples_dir, filters, candidate, report=None, progress=True, out=sys.stdout, host=None):
     """Run the comparison. Returns (clean, results)."""
     # The compilers print a path under the working directory relative to it,
     # and the working directory is canonical: so is each path the tool gives.
@@ -935,12 +984,12 @@ def compare(args, examples_dir, filters, candidate, report=None, progress=True, 
         examples = discover(examples_dir, filters)
         if progress:
             print(f"selfhost_corpus_parity: {len(examples)} examples, {args.jobs} jobs", file=sys.stderr, flush=True)
-        host = HostTools()
+        host = host or HostTools()
         results = run_corpus(examples, ref, cand, args.jobs, host, progress)
-        clean = summarize(results, bool(filters), out)
+        clean = summarize(results, bool(filters), host, out)
         if report:
             write_report(report, results, {
-                "host": f"{HOST_OS}-{HOST_ARCH}",
+                "host": f"{host.os}-{host.arch}",
                 "reference": args.reference,
                 "candidate": candidate or "sx-boot built from compiler/driver/main.sx",
                 "examples_dir": os.path.relpath(examples_dir, ROOT),
@@ -953,6 +1002,166 @@ def compare(args, examples_dir, filters, candidate, report=None, progress=True, 
             print(f"selfhost_corpus_parity: scratch kept at {scratch}", file=sys.stderr)
         else:
             shutil.rmtree(scratch, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# The native corpus sweep of tests/selfhost_core_parity.sh: the class of the
+# native build of one example, before the Linux VM runs the programs.
+
+@dataclass
+class SweepTools:
+    reference: str
+    sx_boot: str
+    arch: str  # the --arch of sx-boot build-native: "arm64" or "x86_64"
+    host_os: str  # "linux" builds the programs for the host, another host cross-builds them
+    elf_dir: str
+    oracle_dir: str
+    cwd: Optional[str] = None
+    env: Optional[dict] = None
+
+    def cpu(self):
+        return "aarch64" if self.arch == "arm64" else "x86_64"
+
+    def run(self, argv, timeout=180):
+        return subprocess.run(argv, cwd=self.cwd, env=self.env, capture_output=True, text=True, timeout=timeout)
+
+
+@dataclass
+class SweepOutcome:
+    kind: str  # crash, false_reject, uncovered_restriction, invalid_accept, missing_output, reject, skip, accept or restricted
+    category: str
+    name: str
+    detail: str = ""
+    code: int = 0
+    exp_rc: int = 0
+    exp_out: str = ""
+    runs: bool = False  # the VM runs the ELF of the example
+
+
+def linux_target(value):
+    triple = expand_target(value)
+    return triple_os(triple) == "linux" and "android" not in triple
+
+
+def sweep_exclusion(category, cfg, cpu):
+    """Why the sweep does not build an example as a Linux program of `cpu`, or None."""
+    want_os = cfg.get("host_os") or category_host_os(category)
+    if want_os is not None and want_os != "linux":
+        return f"{want_os}-host only"
+    if cfg.get("host_arch") is not None and normalize_arch(cfg["host_arch"]) != cpu:
+        return f"{cfg['host_arch']}-host only"
+    if cfg.get("bundle") is not None:
+        return "an .app bundle"
+    if cfg.get("apk") is not None:
+        return "an .apk"
+    target = cfg.get("target")
+    if target is not None:
+        if not linux_target(target):
+            return f"target {target} is not a Linux target"
+        if normalize_arch(expand_target(target).split("-", 1)[0]) != cpu:
+            return f"target {target} is not an {cpu} target"
+    return None
+
+
+def sweep_classify(tools, category, name, src, exp_dir):
+    cfg = {}
+    raw = read_text(os.path.join(exp_dir, name + ".build"))
+    if raw is not None:
+        try:
+            cfg = json.loads(raw)
+        except json.JSONDecodeError:
+            pass
+    key = f"{category}__{name}"
+    elf = os.path.join(tools.elf_dir, f"{key}.{tools.arch}")
+    triple = f"{tools.cpu()}-linux-gnu"
+    if cfg.get("target") is not None and linux_target(cfg["target"]):
+        triple = expand_target(cfg["target"])
+    compile_only = bool(cfg.get("compile_only"))
+
+    def outcome(kind, detail="", code=0, **kw):
+        return SweepOutcome(kind, category, name, detail, code, **kw)
+
+    def reference_build(out):
+        cmd = [tools.reference, "build", src, "-o", out]
+        if tools.host_os != "linux":
+            cmd[2:2] = ["--target", triple, "--self-contained"]
+        return tools.run(cmd)
+
+    # A compile_only example is checked by `sx ir`: the corpus builds no
+    # program of it, so no link or C source of the program takes part.
+    compile_flags = target_flags({**cfg, "target": triple})
+
+    r = tools.run([tools.sx_boot, "build-native", "--arch", tools.arch, src, "-o", elf], 25)
+    if r.returncode < 0 or r.returncode >= 128 or "unexpected type kind" in r.stderr or "panic:" in r.stderr.lower():
+        return outcome("crash", r.stderr.strip()[:200], r.returncode)
+    restriction = None
+    if r.returncode != 0:
+        why = sweep_exclusion(category, cfg, tools.cpu())
+        if why is not None:
+            return outcome("skip", why)
+        native_err = first_line(r.stderr)
+        ref_front = tools.run([tools.reference, "ir-bin", "--target", f"{tools.cpu()}-linux", src,
+                               "-o", os.path.join(tools.oracle_dir, key + ".front.sir")])
+        if ref_front.returncode != 0:
+            return outcome("reject", code=r.returncode)
+        boot_front = tools.run([tools.sx_boot, "ir-bin", "--arch", tools.arch, src, "-o", elf + ".sir"])
+        if boot_front.returncode != 0:
+            return outcome("false_reject", first_line(boot_front.stderr) or native_err, boot_front.returncode)
+        # Both frontends accept the source: the native backend alone rejects it.
+        if compile_only:
+            if tools.run([tools.reference, "ir", src, "--opt", "0"] + compile_flags).returncode != 0:
+                return outcome("reject", code=r.returncode)
+            cover = tools.run([tools.sx_boot, "ir", src, "--opt", "0"] + compile_flags)
+            if cover.returncode != 0:
+                return outcome("uncovered_restriction", f"native: {native_err} | llvm: {first_line(cover.stderr)}", cover.returncode)
+            return outcome("restricted", f"{native_err} | the LLVM backend lowers it for {triple} (compile_only)")
+        if reference_build(os.path.join(tools.oracle_dir, key + ".linux")).returncode != 0:
+            return outcome("reject", code=r.returncode)
+        llvm_cmd = [tools.sx_boot, "build", "--backend", "llvm", src, "-o", elf]
+        if tools.host_os != "linux":
+            llvm_cmd[4:4] = ["--target", triple, "--self-contained"]
+        cover = tools.run(llvm_cmd)
+        if cover.returncode != 0 or not os.path.exists(elf):
+            return outcome("uncovered_restriction",
+                           f"native: {native_err} | llvm: {first_line(cover.stderr) or 'no output file'}", cover.returncode)
+        restriction = f"{native_err} | the LLVM backend builds it for {triple}, and the VM runs it"
+    if cfg.get("target") is not None and not linux_target(cfg["target"]):
+        return outcome("skip", f"target {cfg['target']} is not a Linux target")
+    exp_raw = read_text(os.path.join(exp_dir, name + ".exit"))
+    exp_rc = int(exp_raw.strip()) if exp_raw and exp_raw.strip() else 0
+    exp_err = (read_text(os.path.join(exp_dir, name + ".stderr")) or "").strip()
+    exp_out = read_text(os.path.join(exp_dir, name + ".stdout")) or ""
+    if compile_only:
+        if exp_rc != 0 or exp_err:
+            rp = tools.run([tools.reference, "ir", src, "--opt", "0"] + compile_flags)
+            if rp.returncode != 0:
+                return outcome("invalid_accept", first_line(rp.stderr or rp.stdout), rp.returncode)
+        return outcome("skip", "compile_only: the corpus does not run it")
+    oracle_built = False
+    oracle_bin = os.path.join(tools.oracle_dir, key)
+    if exp_rc != 0 or exp_err:
+        if tools.host_os == "linux":
+            rp = tools.run([tools.reference, "build", src, "-o", oracle_bin], 30)
+            oracle_built = True
+        else:
+            rp = tools.run([tools.reference, "ir-bin", "--target", f"{tools.cpu()}-linux", src, "-o", oracle_bin + ".sir"], 30)
+        if rp.returncode != 0:
+            return outcome("invalid_accept", first_line(rp.stderr or rp.stdout), rp.returncode)
+    if not os.path.exists(elf):
+        if not oracle_built:
+            rp = tools.run([tools.reference, "build", src, "-o", oracle_bin], 30)
+            if rp.returncode != 0:
+                if tools.host_os != "linux":
+                    rp_lin = tools.run([tools.reference, "ir-bin", "--target", f"{tools.cpu()}-linux", src, "-o", oracle_bin + ".sir"], 30)
+                    if rp_lin.returncode == 0:
+                        return outcome("skip", "the reference builds it for Linux only, and build-native wrote no file")
+                return outcome("invalid_accept", first_line(rp.stderr or rp.stdout), rp.returncode)
+        if os.path.exists(oracle_bin):
+            return outcome("missing_output", "sx-boot exited 0 with no output file while sx wrote one")
+        return outcome("skip", "neither compiler writes an output file")
+    if restriction is not None:
+        return outcome("restricted", restriction, exp_rc=exp_rc, exp_out=exp_out, runs=True)
+    return outcome("accept", exp_rc=exp_rc, exp_out=exp_out, runs=True)
 
 
 # ---------------------------------------------------------------------------
@@ -985,7 +1194,33 @@ def self_test(args):
     fault = os.path.join(FIXTURES, "fault_compiler.py")
     examples_dir = os.path.join(FIXTURES, "examples")
 
-    def run_with(mode, timeout=None):
+    synthetic = (
+        "fn expandTargetShorthand(raw: []const u8) []const u8 {\n"
+        "    const eql = std.mem.eql;\n"
+        '    if (eql(u8, raw, "linux-arm") or eql(u8, raw, "arm-linux")) return "aarch64-linux-gnu";\n'
+        "    return raw;\n"
+        "}\n"
+        "fn tripleOsName(triple: []const u8) ?[]const u8 {\n"
+        "    const has = std.mem.indexOf;\n"
+        '    if (has(u8, triple, "linux") != null) return "linux"; // a comment\n'
+        "    return null;\n"
+        "}\n"
+        "fn categoryHostOs(rel_prefix: []const u8) ?[]const u8 {\n"
+        "    const base = std.fs.path.basename(rel_prefix);\n"
+        '    if (std.mem.eql(u8, base, "ffi-win")) return "windows";\n'
+        "    return null;\n"
+        "}\n"
+    )
+    check(target_tables(synthetic) == ({"linux-arm": "aarch64-linux-gnu", "arm-linux": "aarch64-linux-gnu"},
+                                       [(["linux"], "linux")], {"ffi-win": "windows"}),
+          "the target tables come from the functions of src/corpus_run.test.zig")
+    try:
+        target_tables(synthetic.replace('    if (has(u8, triple, "linux")', '    if (std.mem.endsWith(u8, triple, "-elf")) return "freestanding";\n    if (has(u8, triple, "linux")'))
+        check(False, "a function line of another shape stops the tool")
+    except TableError as e:
+        check("tripleOsName" in str(e), "a function line of another shape stops the tool")
+
+    def run_with(mode, timeout=None, host_os=None):
         env_before = os.environ.get("SX_FAULT")
         os.environ["SX_FAULT"] = mode
         os.environ["SX_FAULT_REFERENCE"] = os.path.abspath(args.reference)
@@ -994,7 +1229,7 @@ def self_test(args):
             args.timeout = timeout
         try:
             buf = io.StringIO()
-            clean, results = compare(args, examples_dir, [], fault, progress=False, out=buf)
+            clean, results = compare(args, examples_dir, [], fault, progress=False, out=buf, host=HostTools(host_os))
             return clean, {os.path.basename(r.rel)[: -len(".sx")]: r for r in results}, buf.getvalue()
         finally:
             args.timeout = saved_timeout
@@ -1067,6 +1302,66 @@ def self_test(args):
     clean, res, _ = run_with("reject-all")
     check(not clean and all(r.status in ("fail", "excluded") for r in res.values()),
           "a candidate that accepts fewer programs gets no clean verdict")
+
+    # On a Linux host, `sx-boot run` uses the native backend.
+    clean, res, text = run_with("native-reject", host_os="linux")
+    greeting = res["prints-a-greeting"]
+    check(clean and greeting.candidate_backend == "llvm"
+          and any(c == NATIVE_RESTRICTION and "injected feature" in d for c, d in greeting.excluded_checks)
+          and NATIVE_RESTRICTION in text,
+          "a native-only rejection of a source that the reference accepts is an excluded check that the LLVM backend covers")
+    clean, res, _ = run_with("native-wrong-output", host_os="linux")
+    check(not clean and labels(res["prints-a-greeting"]) == ["output-mismatch"] and not res["prints-a-greeting"].excluded_checks,
+          "a wrong output of the native backend stays a failure, though the LLVM backend agrees")
+    clean, res, _ = run_with("reject-valid", host_os="linux")
+    check(not clean and labels(res["prints-a-greeting"]) == ["false-rejection"]
+          and "the LLVM backend does not cover it" in res["prints-a-greeting"].labels[0][1],
+          "a rejection of both backends is a false rejection")
+
+    # The native sweep of tests/selfhost_core_parity.sh, in a private mirror.
+    scratch = os.path.realpath(tempfile.mkdtemp(prefix="sx-corpus-parity-sweep."))
+    try:
+        mirror = os.path.join(scratch, "mirror")
+        boot = make_mirror(mirror, fault)
+        for d in ("elf", "oracle"):
+            os.makedirs(os.path.join(scratch, d))
+        tools = SweepTools(args.reference, boot, "arm64" if HOST_ARCH == "aarch64" else HOST_ARCH, HOST_OS,
+                           os.path.join(scratch, "elf"), os.path.join(scratch, "oracle"), cwd=mirror)
+
+        def sweep(mode, rel):
+            category, file = rel.split("/")
+            name = file[: -len(".sx")]
+            tools.env = dict(os.environ, SX_FAULT=mode, SX_FAULT_REFERENCE=args.reference, SX_FAULT_FIXTURE=name,
+                             TMPDIR=os.path.join(mirror, ".tmp"), SX_STDLIB_PATH=os.path.join(mirror, "library"))
+            src = os.path.relpath(os.path.join(examples_dir, category, file), ROOT)
+            return sweep_classify(tools, category, name, src, os.path.join(examples_dir, category, "expected"))
+
+        o = sweep("none", "basic/prints-a-greeting.sx")
+        check(o.kind == "accept" and o.runs, "the sweep runs a program that the native backend builds")
+        o = sweep("native-reject", "basic/prints-a-greeting.sx")
+        check(o.kind == "restricted" and o.runs and "injected feature" in o.detail,
+              "the sweep runs a program that only the native backend rejects with the LLVM backend")
+        o = sweep("reject-valid", "basic/prints-a-greeting.sx")
+        check(o.kind == "false_reject" and "injected rejection" in o.detail,
+              "the sweep fails on a program that sx-boot ir-bin rejects and the reference accepts")
+        o = sweep("native-and-llvm-reject", "basic/prints-a-greeting.sx")
+        check(o.kind == "uncovered_restriction", "the sweep fails on a native restriction that the LLVM backend does not build")
+        o = sweep("none", "diagnostics/refuses-a-string-for-an-integer.sx")
+        check(o.kind == "reject", "the sweep counts a source that both compilers reject")
+        o = sweep("native-reject", "basic/runs-on-another-host-only.sx")
+        check(o.kind == "skip" and o.detail == "windows-host only", "the sweep skips a host-gated example with its reason")
+        o = sweep("none", "basic/is-compiled-and-not-run.sx")
+        check(o.kind == "skip" and o.detail.startswith("compile_only"), "the sweep does not run a compile_only example")
+        o = sweep("reject-valid", "basic/is-compiled-and-not-run.sx")
+        check(o.kind == "false_reject", "the sweep fails on a false rejection of a compile_only example")
+        o = sweep("native-reject", "basic/is-compiled-and-not-run.sx")
+        check(o.kind == "restricted" and not o.runs and "lowers it" in o.detail,
+              "a native restriction of a compile_only example has the LLVM backend as its coverage")
+        o = sweep("native-and-llvm-reject", "basic/is-compiled-and-not-run.sx")
+        check(o.kind == "uncovered_restriction",
+              "the sweep fails on a native restriction of a compile_only example that the LLVM backend does not lower")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
 
     print(f"selfhost_corpus_parity self-test: {'FAIL' if failures else 'OK'} ({len(failures)} failures)",
           file=sys.stderr if failures else sys.stdout)
