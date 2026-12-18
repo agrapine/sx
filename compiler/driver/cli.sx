@@ -886,6 +886,9 @@ driver_cli :: scope {
         // An Android library whose Java `main` class starts the app takes no
         // NativeActivity glue.
         hasJniMain: bool = false;
+        // The HTML shell of an Emscripten page: the `wasmShell` of
+        // `@BuildOptions`, else the shell of the library.
+        wasmShell: ?string = null;
     }
 
     // The NDK `clang` link of an Android library: its segments align to
@@ -1060,6 +1063,35 @@ driver_cli :: scope {
             return runAndroidLink(objects, output, libPaths, flags, tgt, setup, tmpSeq);
         }
 
+        if tgt.isEmscripten {
+            if l := setup.linker {
+                cargs.append(toolPath(l));
+            } else {
+                cargs.append(toolPath("emcc"));
+            }
+            cargs.append(objects[0]);
+            cargs.append("-o");
+            cargs.append(output);
+            oi : i64 = 1;
+            while oi < objects.len {
+                cargs.append(objects[oi]);
+                oi += 1;
+            }
+            if sr := tgt.sysroot {
+                a := concat("--sysroot=", sr);
+                ownedArgs.append(a);
+                cargs.append(a);
+            }
+            appendLinkArgs(*cargs, *ownedArgs, "-L", libPaths, "");
+            if tgt.arch == .wasm64 { cargs.append("-sMEMORY64"); }
+            if slice.endsWith(output, ".html") {
+                cargs.append("--shell-file");
+                cargs.append(setup.wasmShell ?? return "error: cannot locate modules/platform/wasm_shell.html in the stdlib");
+            }
+            appendSplitLinkFlags(*cargs, flags);
+            return runLinkArgv(cargs.items);
+        }
+
         if z := setup.zigPath {
             cargs.append(z);
             cargs.append("cc");
@@ -1200,6 +1232,168 @@ driver_cli :: scope {
 
         appendSplitLinkFlags(*cargs, flags);
         return runLinkArgv(cargs.items);
+    }
+
+    private WYHASH_S0 : u64 : 0xa0761d6478bd642f;
+    private WYHASH_S1 : u64 : 0xe7037ed1a0b428db;
+    private WYHASH_S2 : u64 : 0x8ebc6af09c88c6e3;
+    private WYHASH_S3 : u64 : 0x589965cc75374cc3;
+
+    private Mum :: struct {
+        lo: u64;
+        hi: u64;
+    }
+
+    // The 128-bit product of `a` and `b`, from four 32-bit products.
+    private wyMum :: (a: u64, b: u64) -> Mum {
+        aL := a & 0xFFFFFFFF;
+        aH := a >> 32;
+        bL := b & 0xFFFFFFFF;
+        bH := b >> 32;
+        ll := aL * bL;
+        lh := aL * bH;
+        hl := aH * bL;
+        hh := aH * bH;
+        mid := (ll >> 32) + (lh & 0xFFFFFFFF) + (hl & 0xFFFFFFFF);
+        return Mum{ lo = (ll & 0xFFFFFFFF) | (mid << 32), hi = hh + (lh >> 32) + (hl >> 32) + (mid >> 32) };
+    }
+
+    private wyMix :: (a: u64, b: u64) -> u64 {
+        m := wyMum(a, b);
+        return m.lo ^ m.hi;
+    }
+
+    private wyRead :: (data: string, at: i64, bytes: i64) -> u64 {
+        v : u64 = 0;
+        k : i64 = 0;
+        while k < bytes {
+            v = v | ((data[at + k] as u64) << ((k * 8) as u64));
+            k += 1;
+        }
+        return v;
+    }
+
+    // `std.hash.Wyhash.hash` of the Zig standard library.
+    private wyhash :: (seed: u64, input: string) -> u64 {
+        s0 := seed ^ wyMix(seed ^ WYHASH_S0, WYHASH_S1);
+        s1 := s0;
+        s2 := s0;
+        a : u64 = 0;
+        b : u64 = 0;
+        n := input.len;
+        if n <= 16 {
+            if n >= 4 {
+                quarter := (n >> 3) << 2;
+                a = (wyRead(input, 0, 4) << 32) | wyRead(input, quarter, 4);
+                b = (wyRead(input, n - 4, 4) << 32) | wyRead(input, n - 4 - quarter, 4);
+            } else if n > 0 {
+                a = ((input[0] as u64) << 16) | ((input[n >> 1] as u64) << 8) | (input[n - 1] as u64);
+            }
+        } else {
+            i : i64 = 0;
+            if n >= 48 {
+                while i + 48 < n {
+                    s0 = wyMix(wyRead(input, i, 8) ^ WYHASH_S1, wyRead(input, i + 8, 8) ^ s0);
+                    s1 = wyMix(wyRead(input, i + 16, 8) ^ WYHASH_S2, wyRead(input, i + 24, 8) ^ s1);
+                    s2 = wyMix(wyRead(input, i + 32, 8) ^ WYHASH_S3, wyRead(input, i + 40, 8) ^ s2);
+                    i += 48;
+                }
+                s0 = s0 ^ s1 ^ s2;
+            }
+            j := i;
+            while j + 16 < n {
+                s0 = wyMix(wyRead(input, j, 8) ^ WYHASH_S1, wyRead(input, j + 8, 8) ^ s0);
+                j += 16;
+            }
+            a = wyRead(input, n - 16, 8);
+            b = wyRead(input, n - 8, 8);
+        }
+        a = a ^ WYHASH_S1;
+        b = b ^ s0;
+        m := wyMum(a, b);
+        return wyMix(m.lo ^ WYHASH_S0 ^ (n as u64), m.hi ^ WYHASH_S1);
+    }
+
+    private indexOfFrom :: (haystack: string, from: i64, needle: string) -> ?i64 {
+        i := from;
+        while i + needle.len <= haystack.len {
+            if slice.equal(haystack[i..i + needle.len], needle) { return i; }
+            i += 1;
+        }
+        return null;
+    }
+
+    // After `emcc` writes `<base>.html`, appends `?v=<hash>` to the `.js`
+    // script sources and makes `Module.locateFile` append it to the files the
+    // script loads, so that a browser fetches each build again. The hash is
+    // that of `<base>.js`, `<base>.wasm` and `<base>.data`.
+    private postProcessWasmHtml :: (htmlPath: string) {
+        if !slice.endsWith(htmlPath, ".html") { return; }
+        base := htmlPath[0..htmlPath.len - 5];
+        hash : u64 = 0;
+        exts : [3]string = .[ ".js", ".wasm", ".data" ];
+        ei : i64 = 0;
+        while ei < 3 {
+            p := concat(base, exts[ei]);
+            readOk := true;
+            data := fs.readFile(p) catch {
+                readOk = false;
+                ""
+            };
+            if readOk {
+                hash = wyhash(hash, data);
+                mem.free(context.allocator, data);
+            }
+            mem.free(context.allocator, p);
+            ei += 1;
+        }
+        hex := List(u8).withCapacity(8);
+        defer hex.deinit();
+        digits := "0123456789abcdef";
+        sh : i64 = 28;
+        while sh >= 0 {
+            hex.append(digits[((hash >> (sh as u64)) & 0xF) as i64]);
+            sh -= 4;
+        }
+        html := fs.readFile(htmlPath) catch return;
+        defer mem.free(context.allocator, html);
+        out := List(u8).withCapacity(html.len + 128);
+        defer out.deinit();
+        pos : i64 = 0;
+        search : i64 = 0;
+        injected := false;
+        while true {
+            srcStart := indexOfFrom(html, search, "src=\"") ?? break;
+            valStart := srcStart + 5;
+            valEnd := indexOfFrom(html, valStart, "\"") ?? break;
+            if !slice.endsWith(html[valStart..valEnd], ".js") {
+                search = valEnd + 1;
+                continue;
+            }
+            tagStart := srcStart;
+            k := srcStart;
+            while k > pos {
+                k -= 1;
+                if html[k] == '<' {
+                    tagStart = k;
+                    break;
+                }
+            }
+            ir_types.appendStr(*out, html[pos..tagStart]);
+            if !injected {
+                ir_types.appendStr(*out, "<script>Module.locateFile=function(p){return p+'?v=");
+                ir_types.appendStr(*out, hex.items);
+                ir_types.appendStr(*out, "'}</script>\n");
+                injected = true;
+            }
+            ir_types.appendStr(*out, html[tagStart..valEnd]);
+            ir_types.appendStr(*out, "?v=");
+            ir_types.appendStr(*out, hex.items);
+            pos = valEnd;
+            search = valEnd;
+        }
+        ir_types.appendStr(*out, html[pos..html.len]);
+        fs.writeFile(htmlPath, out.items) catch {};
     }
 
     private runLinkArgv :: (argv: []string) -> ?string {
@@ -4265,6 +4459,15 @@ driver_cli :: scope {
         }
 
         srcPath := inPath ?? fail("missing input .sx file");
+        if cmd == .run {
+            if rt := rawTarget {
+                if runTgt := llvm_target.resolve(rt) {
+                    if runTgt.arch == .wasm32 or runTgt.arch == .wasm64 {
+                        fail("error: 'run' is not supported for wasm targets. Use 'build' instead.");
+                    }
+                }
+            }
+        }
 
         chosenBackend : Backend = .native;
         if cmd == .emit_ll or cmd == .ir or cmd == .assembly {
@@ -4475,6 +4678,11 @@ driver_cli :: scope {
                 entry = getBuildOptOptionalString(low.ctx, "entry"),
                 zigPath = selectZigLinker(*linkOpts, *tgt, exePath),
             };
+            if shell := low.ctx.getBuildOptString("wasmShell") {
+                setup.wasmShell = shell;
+            } else {
+                setup.wasmShell = resolveStdlibFile(*graph, "modules/platform/wasm_shell.html");
+            }
 
             timer.mark();
             allUnits := List(cimport.CImportUnit).withCapacity(graph.cImportUnits.len + 3);
@@ -4526,6 +4734,7 @@ driver_cli :: scope {
                 fail(errMsg);
             }
             timer.record("link");
+            if tgt.isEmscripten { postProcessWasmHtml(dstPath); }
             timer.printAll();
             writeStderr(concat("compiled: ", concat(dstPath, "\n")));
             if kp := keepObjPath {

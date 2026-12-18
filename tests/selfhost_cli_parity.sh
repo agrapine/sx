@@ -1404,7 +1404,52 @@ else
     echo "selfhost_cli_parity: Android .apk skipped (needs the NDK, the SDK build tools and javac)"
 fi
 
-# 7l. Compare the default output path of a build, `--time`, and the
+# 7l. Compare an Emscripten page: the `emcc` link with the HTML shell of the
+#     library, the cache-busting hash in the page, and the exit of its script.
+if command -v emcc >/dev/null 2>&1; then
+    mkdir -p "$WORK/wasm_checks/zig" "$WORK/wasm_checks/boot"
+    printf 'main :: () -> i32 { return 7; }\n' > "$WORK/wasm_checks/ret7.sx"
+    wasm_zig_err="$(cd "$WORK/wasm_checks/zig" && "$SX_BIN" build --target wasm ../ret7.sx 2>&1)"
+    wasm_boot_err="$(cd "$WORK/wasm_checks/boot" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build --target wasm ../ret7.sx 2>&1)"
+    if [ "$wasm_zig_err" != "compiled: ret7.html" ] || [ "$wasm_boot_err" != "$wasm_zig_err" ]; then
+        echo "FAIL [wasm build]: sx='$wasm_zig_err' sx-boot='$wasm_boot_err'" >&2
+        exit 1
+    fi
+    for f in ret7.js ret7.wasm; do
+        if [ ! -s "$WORK/wasm_checks/boot/$f" ]; then
+            echo "FAIL [wasm build]: sx-boot wrote no $f" >&2
+            exit 1
+        fi
+    done
+    if ! grep -q "Module.locateFile=function(p){return p+'?v=[0-9a-f]\{8\}'}" "$WORK/wasm_checks/boot/ret7.html" \
+       || ! diff <(sed 's/v=[0-9a-f]\{8\}/v=HASH/g' "$WORK/wasm_checks/zig/ret7.html") <(sed 's/v=[0-9a-f]\{8\}/v=HASH/g' "$WORK/wasm_checks/boot/ret7.html") >/dev/null; then
+        echo "FAIL [wasm page]: the page of sx-boot differs from the page of sx" >&2
+        exit 1
+    fi
+    if command -v node >/dev/null 2>&1; then
+        set +e
+        (cd "$WORK/wasm_checks/zig" && node ret7.js); wz_rc=$?
+        (cd "$WORK/wasm_checks/boot" && node ret7.js); wb_rc=$?
+        set -e
+        if [ "$wz_rc" -ne 7 ] || [ "$wb_rc" -ne 7 ]; then
+            echo "FAIL [wasm run]: node exit sx=$wz_rc sx-boot=$wb_rc" >&2
+            exit 1
+        fi
+    fi
+    set +e
+    wasm_run_out="$("$WORK/sx-boot" run --target wasm "$WORK/wasm_checks/ret7.sx" 2>&1)"
+    wasm_run_rc=$?
+    set -e
+    if [ "$wasm_run_rc" -eq 0 ] || ! printf '%s\n' "$wasm_run_out" | grep -qF "'run' is not supported for wasm targets"; then
+        echo "FAIL [wasm run refusal]: rc=$wasm_run_rc out='$wasm_run_out'" >&2
+        exit 1
+    fi
+    echo "selfhost_cli_parity: Emscripten page (emcc link, shell, hash, node exit) OK"
+else
+    echo "selfhost_cli_parity: Emscripten page skipped (no emcc)"
+fi
+
+# 7m. Compare the default output path of a build, `--time`, and the
 #     messages of `--emit-obj` and `--compile-only`.
 mkdir -p "$WORK/output_checks/zig" "$WORK/output_checks/boot"
 printf 'main :: () -> i32 { return 7; }\n' > "$WORK/output_checks/prog.sx"
