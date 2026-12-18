@@ -1679,7 +1679,10 @@ for src in \
     examples/comptime/simd-select-min-max-and-reductions-run-at-compile-time.sx \
     examples/basic/a-byte-of-a-string-that-a-by-value-capture-holds-is-addressable.sx \
     examples/comptime/an-argument-to-an-optional-generic-parameter-at-compile-time-is-present.sx \
-    examples/comptime/a-method-call-with-an-interface-first-parameter-borrows-the-receiver-at-compile-time.sx; do
+    examples/comptime/a-method-call-with-an-interface-first-parameter-borrows-the-receiver-at-compile-time.sx \
+    examples/comptime/a-tuple-literal-of-names-fills-each-position-at-compile-time.sx \
+    examples/comptime/memcmp-at-compile-time-compares-the-bytes-of-wider-elements.sx \
+    examples/comptime/comptime-malloc-gives-a-block-at-a-multiple-of-an-alignment-above-4096.sx; do
     rid="stage_$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     for comp in zig boot; do
         if [ "$comp" = "zig" ]; then

@@ -26,7 +26,10 @@ sema_ct :: scope {
     private MAX_VM_ALLOC : i64 : 268435456;
     private MAX_VM_DEPTH : u32 : 512;
     private MAX_VM_STEPS : i64 : 20000000;
-    private SYNTH_ADDR_STRIDE : i64 : 4096;
+    // The address of cell `k` is `(k + 1) * SYNTH_ADDR_STRIDE`. A block of
+    // at most MAX_VM_ALLOC bytes thus meets each alignment that
+    // `@comptime.malloc` accepts, and its offsets stay in its own stride.
+    private SYNTH_ADDR_STRIDE : i64 : MAX_VM_ALLOC;
     private I64_MIN_VAL : i64 : -9223372036854775807 - 1;
 
     decodeStringLit :: (sl: ast.StringLiteral) -> string {
@@ -157,6 +160,9 @@ sema_ct :: scope {
     FieldSlot :: struct {
         name: ?string = null;
         cellId: i64 = 0;
+        // Written as a bare name (`.{a}`): when the target has no field of
+        // that name, the value takes the next position.
+        shorthand: bool = false;
     }
 
     // The storage cell that the members of a value of union type `unionTy`
@@ -3259,6 +3265,7 @@ sema_ct :: scope {
             }
             out := self.makeDefaultStructVal(dstTy);
             posIdx : i64 = 0;
+            seenNamed := false;
             fi : i64 = 0;
             while fi < v.fields.len {
                 fs := v.fields.items[fi];
@@ -3268,9 +3275,14 @@ sema_ct :: scope {
                     while k < tr.fields.len {
                         if slice.equal(tt.getString(tr.fields.items[k].name), fnm) {
                             targetIdx = k;
+                            seenNamed = true;
                             break;
                         }
                         k += 1;
+                    }
+                    if targetIdx == null and fs.shorthand and !seenNamed and posIdx < tr.fields.len {
+                        targetIdx = posIdx;
+                        posIdx += 1;
                     }
                 } else {
                     if posIdx < tr.fields.len {
@@ -7575,22 +7587,73 @@ sema_ct :: scope {
                 self.errMsg = "comptime byte-memory intrinsic: null or invalid pointer";
                 return EvalResult{ flow = .failed };
             }
-            ac := self.cells.items[ar.val.cellId];
-            bc := self.cells.items[br.val.cellId];
-            if ar.val.ptrOffset < 0 or br.val.ptrOffset < 0 or ar.val.ptrOffset + n > ac.elems.len or br.val.ptrOffset + n > bc.elems.len {
-                self.errMsg = "comptime byte-memory intrinsic: the bytes run past the end of the address space";
+            aBytes := mem.alloc(context.allocator, u8, n);
+            defer mem.free(context.allocator, aBytes);
+            bBytes := mem.alloc(context.allocator, u8, n);
+            defer mem.free(context.allocator, bBytes);
+            if !self.readPtrBytes(ar.val, aBytes[0..n]) or !self.readPtrBytes(br.val, bBytes[0..n]) {
                 return EvalResult{ flow = .failed };
             }
+            order : i64 = 0;
             i : i64 = 0;
-            while i < n {
-                av := self.cells.items[ac.elems.items[ar.val.ptrOffset + i]].intVal & 0xFF;
-                bv := self.cells.items[bc.elems.items[br.val.ptrOffset + i]].intVal & 0xFF;
-                if av != bv {
-                    return EvalResult{ val = EvalVal{ kind = .int_v, intVal = av - bv, typeId = ir_types.TYPE_I32 } };
-                }
+            while i < n and order == 0 {
+                if aBytes[i] < bBytes[i] { order = -1; }
+                else if aBytes[i] > bBytes[i] { order = 1; }
                 i += 1;
             }
-            return EvalResult{ val = EvalVal{ kind = .int_v, intVal = 0, typeId = ir_types.TYPE_I32 } };
+            return EvalResult{ val = EvalVal{ kind = .int_v, intVal = order, typeId = ir_types.TYPE_I32 } };
+        }
+
+        // The `out.len` bytes at `p`: the elements of an aggregate at their
+        // stride, the bytes of a string, or those of a scalar.
+        readPtrBytes :: (self: *Evaluator, p: EvalVal, out: []u8) -> bool {
+            n := out.len;
+            if p.ptrOffset < 0 or p.cellId < 0 or p.cellId >= self.cells.len {
+                self.errMsg = "comptime byte-memory intrinsic: the bytes run past the end of the address space";
+                return false;
+            }
+            c := self.cells.items[p.cellId];
+            if c.kind == .agg_v and c.elems.len > 0 {
+                stride := self.aggElemStride(p.cellId);
+                byteOff := self.ptrAggByteOffset(p, stride);
+                if byteOff < 0 or byteOff + n > c.elems.len * stride {
+                    self.errMsg = "comptime byte-memory intrinsic: the bytes run past the end of the address space";
+                    return false;
+                }
+                if !self.readAggBytes(p.cellId, stride, byteOff, out) {
+                    self.errMsg = "comptime byte-memory intrinsic: cannot read bytes from non-scalar element";
+                    return false;
+                }
+                return true;
+            }
+            if c.kind == .str_v {
+                if p.ptrOffset + n > c.strVal.len {
+                    self.errMsg = "comptime byte-memory intrinsic: the bytes run past the end of the address space";
+                    return false;
+                }
+                i : i64 = 0;
+                while i < n {
+                    out[i] = c.strVal[p.ptrOffset + i];
+                    i += 1;
+                }
+                return true;
+            }
+            sbuf : [8]u8 = ---;
+            ty := c.typeId ?? self.inferValTypeId(c);
+            if sz := self.scalarToLeBytes(c, ty, sbuf[0..8]) {
+                if p.ptrOffset + n > sz {
+                    self.errMsg = "comptime byte-memory intrinsic: the bytes run past the end of the address space";
+                    return false;
+                }
+                i : i64 = 0;
+                while i < n {
+                    out[i] = sbuf[p.ptrOffset + i];
+                    i += 1;
+                }
+                return true;
+            }
+            self.errMsg = "comptime byte-memory intrinsic: cannot read bytes from non-scalar element";
+            false
         }
 
         formatEvalVal :: (self: *Evaluator, buf: *List(u8), v: EvalVal) {
@@ -12929,7 +12992,7 @@ sema_ct :: scope {
                                 }
                                 vr := self.evalNode(modId, scopeId, fin.value, env);
                                 if vr.flow != .normal { return vr; }
-                                raw.fields.append(FieldSlot{ name = fin.name, cellId = self.allocCell(self.cloneVal(vr.val)) });
+                                raw.fields.append(FieldSlot{ name = fin.name, cellId = self.allocCell(self.cloneVal(vr.val)), shorthand = fin.was_shorthand });
                             }
                         }
                         fi += 1;
