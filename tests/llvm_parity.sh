@@ -1493,6 +1493,9 @@ for src in \
     examples/packs/0534-packs-pack-type-projection.sx \
     examples/packs/0541-packs-pack-to-protocol-tuple.sx \
     examples/protocols/0414-protocols-generic-struct-protocol-erase.sx \
+    examples/packs/0514-packs-pack-type-position.sx \
+    examples/packs/0515-packs-pack-type-position-three.sx \
+    examples/packs/0516-packs-pack-type-fnptr.sx \
     "$work/boot_rt_checks.sx"; do
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/rt_zig_${rid}" >/dev/null
