@@ -719,8 +719,17 @@ sema_ct :: scope {
         totalAllocBytes: i64 = 0;
         errMsg: ?string = null;
         currentRetTy: ?u32 = null;
+        // Set while a result leaves compile time: pointers and interface
+        // values then convert to the image symbols they resolve to
+        // (specs.md §6.9).
+        escaping: bool = false;
+        escapeErr: ?string = null;
+        escapedObjects: HashMap(i64, u32) = .{};
+        objectCells: HashMap(u32, i64) = .{};
 
         deinit :: (self: *Evaluator) {
+            self.escapedObjects.deinit();
+            self.objectCells.deinit();
             self.cellGlobalOwner.deinit();
             stores := self.unionStores.iterator();
             while kv := stores.next() {
@@ -1583,6 +1592,34 @@ sema_ct :: scope {
                         strVal = fr.name,
                         typeId = fr.ty,
                     };
+                }
+                case .iface_v: |iidx| {
+                    ic := self.ctx.ifaceConsts.items[iidx as i64];
+                    rv := self.comptimeToEvalVal(ic.referent);
+                    if rv.kind != .ptr_v { return EvalVal{ kind = .void_v }; }
+                    cv := self.cells.items[rv.cellId];
+                    return EvalVal{
+                        kind = .iface_v,
+                        cellId = rv.cellId,
+                        typeId = ic.concreteTy,
+                        ifaceTypeId = ic.ty,
+                        structTypeName = cv.structTypeName,
+                        structModId = cv.structModId,
+                        structScopeId = cv.structScopeId,
+                        structNodeId = cv.structNodeId,
+                    };
+                }
+                case .obj_ptr_v: |oidx| {
+                    tt := *self.ctx.irMod.types;
+                    obj := self.ctx.ctObjects.items[oidx as i64];
+                    pTy := tt.pointerTo(obj.ty);
+                    if cid := self.objectCells.get(oidx) {
+                        return EvalVal{ kind = .ptr_v, cellId = cid, typeId = pTy };
+                    }
+                    cid := self.allocCell(EvalVal{ kind = .void_v });
+                    self.objectCells.put(oidx, cid);
+                    self.cells.items[cid] = self.evalCoerceVal(self.comptimeToEvalVal(obj.val), obj.ty);
+                    return EvalVal{ kind = .ptr_v, cellId = cid, typeId = pTy };
                 }
                 else: return EvalVal{ kind = .void_v };
             }
@@ -3250,6 +3287,93 @@ sema_ct :: scope {
             return null;
         }
 
+        // The compile-time value of `v` held in a slot of type `ty`. While a
+        // result escapes, the slot's type directs the walk: a pointer the
+        // slot erases to an interface becomes a handle over its pointee, and
+        // a pointer's referent materializes by the type the slot points to.
+        slotValToComptime :: (self: *Evaluator, v: EvalVal, ty: u32) -> sema_ctx.ComptimeVal {
+            if self.escaping and v.kind == .ptr_v {
+                tt := *self.ctx.irMod.types;
+                if tt.kindOf(ty) == .optional {
+                    child := tt.types.items[ty as i64].elemTy;
+                    if isInterfaceType(tt, child) or tt.kindOf(child) == .pointer {
+                        pay := self.slotValToComptime(v, child);
+                        match pay {
+                            case .none: return .none;
+                            else: return .opt_v(self.ctx.makeOptConst(ty, true, pay));
+                        }
+                    }
+                }
+                if isInterfaceType(tt, ty) {
+                    return self.evalValToComptime(self.evalCoerceVal(v, ty));
+                }
+                if tt.kindOf(ty) == .pointer {
+                    pointee := tt.types.items[ty as i64].elemTy;
+                    if isInterfaceType(tt, pointee) {
+                        return self.escapeErasingPointer(v, pointee);
+                    }
+                    return self.escapePointer(v, pointee);
+                }
+            }
+            return self.evalValToComptime(v);
+        }
+
+        // A `*I` pointer `p` to a value that is not a handle: the coercion to
+        // `*I` erased the value into a handle of its own, which materializes
+        // as a temporary that `p` points to.
+        escapeErasingPointer :: (self: *Evaluator, p: EvalVal, ifaceTy: u32) -> sema_ctx.ComptimeVal {
+            cell := self.ptrTargetCell(p, false, null) ?? return .none;
+            if self.cells.items[cell].kind == .iface_v { return self.escapePointer(p, ifaceTy); }
+            h := self.evalValToComptime(self.evalCoerceVal(p, ifaceTy));
+            match h {
+                case .none: return .none;
+                else: {}
+            }
+            idx := self.ctx.makeCtObject(ifaceTy);
+            self.ctx.ctObjects.items[idx as i64].val = h;
+            return .obj_ptr_v(idx);
+        }
+
+        // The image symbol that escaping pointer `p` to a `pointee` resolves
+        // to (specs.md §6.9): a declared global relocates to the global's own
+        // symbol, and a compile-time temporary materializes as an anonymous
+        // global, one for each object of the evaluation.
+        escapePointer :: (self: *Evaluator, p: EvalVal, pointee: ?u32) -> sema_ctx.ComptimeVal {
+            if !p.boolVal and p.ptrOffset != 0 { return .none; }
+            if self.byteOverlayPointee(p) != null { return .none; }
+            cell := self.ptrTargetCell(p, false, null) ?? return .none;
+            if self.cells.items[cell].isRawHeap and self.cells.items[cell].elems.len == 0 {
+                self.escapeErr = "escape: a referent with no layout ('*void') cannot be materialized — carry the concrete type";
+                return .none;
+            }
+            if ge := self.findGlobalDeclForCell(cell) {
+                return .global_ptr_v(self.ctx.makeGlobalRefConst(sema_ctx.GlobalRefConst{
+                    modId = ge.modId,
+                    scopeId = ge.scopeId,
+                    nodeId = ge.nodeId,
+                }));
+            }
+            if self.cellGlobalOwner.items[cell] != null {
+                self.escapeErr = "escape: the value points into a global's compile-time state, which is discarded";
+                return .none;
+            }
+            ty := pointee ?? self.inferValTypeId(self.cells.items[cell]);
+            if ty == ir_types.TYPE_VOID or self.ctx.irMod.types.kindOf(ty) == .unresolved {
+                self.escapeErr = "escape: a referent with no layout ('*void') cannot be materialized — carry the concrete type";
+                return .none;
+            }
+            if idx := self.escapedObjects.get(cell) { return .obj_ptr_v(idx); }
+            idx := self.ctx.makeCtObject(ty);
+            self.escapedObjects.put(cell, idx);
+            val := self.slotValToComptime(self.cells.items[cell], ty);
+            match val {
+                case .none: return .none;
+                else: {}
+            }
+            self.ctx.ctObjects.items[idx as i64].val = val;
+            return .obj_ptr_v(idx);
+        }
+
         evalValToComptime :: (self: *Evaluator, v: EvalVal) -> sema_ctx.ComptimeVal {
             tt := *self.ctx.irMod.types;
             match v.kind {
@@ -3351,7 +3475,7 @@ sema_ct :: scope {
                                 cellOpt = v.fields.items[fi].cellId;
                             }
                             fcv := if cid := cellOpt {
-                                self.evalValToComptime(self.cells.items[cid])
+                                self.slotValToComptime(self.cells.items[cid], tr.fields.items[fi].ty)
                             } else {
                                 self.evalValToComptime(self.makeZeroValForType(tr.fields.items[fi].ty))
                             };
@@ -3390,7 +3514,7 @@ sema_ct :: scope {
                         ei : i64 = 0;
                         while ei < cnt {
                             ecv := if ei < v.elems.len {
-                                self.evalValToComptime(self.cells.items[v.elems.items[ei]])
+                                self.slotValToComptime(self.cells.items[v.elems.items[ei]], tr.elemTy)
                             } else {
                                 self.evalValToComptime(self.makeZeroValForType(tr.elemTy))
                             };
@@ -3442,13 +3566,22 @@ sema_ct :: scope {
                     if !v.boolVal {
                         return .opt_v(self.ctx.makeOptConst(ot, false, .none));
                     }
-                    pay := self.evalValToComptime(self.cells.items[v.cellId]);
+                    pay := if tt.kindOf(ot) == .optional {
+                        self.slotValToComptime(self.cells.items[v.cellId], tt.types.items[ot as i64].elemTy)
+                    } else {
+                        self.evalValToComptime(self.cells.items[v.cellId])
+                    };
                     match pay {
                         case .none: return .none;
                         else: return .opt_v(self.ctx.makeOptConst(ot, true, pay));
                     }
                 }
                 case .ptr_v: {
+                    if self.escaping {
+                        if pt := v.typeId {
+                            if tt.kindOf(pt) == .pointer { return self.slotValToComptime(v, pt); }
+                        }
+                    }
                     if v.ptrOffset == 0 {
                         if ge := self.findGlobalDeclForCell(v.cellId) {
                             return .global_ptr_v(self.ctx.makeGlobalRefConst(sema_ctx.GlobalRefConst{
@@ -3459,6 +3592,16 @@ sema_ct :: scope {
                         }
                     }
                     return .none;
+                }
+                case .iface_v: {
+                    if !self.escaping { return .none; }
+                    ifTy := v.ifaceTypeId ?? return .none;
+                    cty := v.typeId ?? self.inferValTypeId(self.cells.items[v.cellId]);
+                    ref := self.escapePointer(EvalVal{ kind = .ptr_v, cellId = v.cellId, unionView = v.unionView }, cty);
+                    match ref {
+                        case .none: return .none;
+                        else: return .iface_v(self.ctx.makeIfaceConst(sema_ctx.IfaceConst{ ty = ifTy, concreteTy = cty, referent = ref }));
+                    }
                 }
                 case .err_v: {
                     et := v.typeId ?? return .none;
@@ -13952,10 +14095,11 @@ sema_ct :: scope {
         if rejectUntypedEnumLit and rejectUntypedEnumLitVal(ctx, res.val) {
             return RunOutcome{};
         }
+        ev.escaping = true;
         out := ev.evalValToComptime(res.val);
         match out {
             case .none: {
-                ctx.setErrAt(modId, exprNode, "@run returned unsupported compile-time value");
+                ctx.setErrAt(modId, exprNode, ev.escapeErr ?? "@run returned unsupported compile-time value");
                 return RunOutcome{};
             }
             else: {
