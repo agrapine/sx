@@ -3418,6 +3418,9 @@ sema_decl :: scope {
             buf.append('=');
             if b.kind == .ty_b {
                 if t := b.ty { ir_types.appendU32(*buf, t); }
+            } else if b.kind == .rt_b {
+                buf.append('r');
+                if t := b.ty { ir_types.appendU32(*buf, t); }
             } else if b.kind == .val_b {
                 match b.val {
                     case .int_v: |iv| ir_types.appendI64(*buf, iv);
@@ -3865,7 +3868,7 @@ sema_decl :: scope {
                     nb.deinit();
                     ki += 1;
                 }
-            } else if p.is_comptime or isTypeKindParam(tree, p) {
+            } else if (p.is_comptime and !subst.bindsRuntime(p.name)) or isTypeKindParam(tree, p) {
             } else {
                 pty := sema_types.resolveConcreteType(ctx, modId, scopeId, p.type_expr, subst) ?? {
                     ctx.setErrAt(modId, p.type_expr, concat("unresolved parameter type in function ", fd.name));
@@ -4233,7 +4236,9 @@ sema_decl :: scope {
         ctx.currentSpecNode = specId;
         defer { ctx.currentSpecNode = savedSpec; }
 
+        comptimeOnly := ctx.lowersComptimeOnly();
         decl := declareSpecializedFunction(ctx, modId, scopeId, fnNodeId, fd, subst, packArgTys, overrideName, key) ?? return null;
+        ctx.funcs.items[decl.fid as i64].comptimeOnly = comptimeOnly;
         if decl.isFailableMain { return decl.fid; }
 
         inherited := List(sema_ctx.LocalVar).withCapacity(0);
@@ -4255,8 +4260,9 @@ sema_decl :: scope {
                 }
             }
             if !isTopDecl {
+                end := nestedFnLocalsEnd(*ctx.fnState.locals, modId, fnNodeId);
                 li : i64 = 0;
-                while li < ctx.fnState.locals.len {
+                while li < end {
                     lv := ctx.fnState.locals.items[li];
                     if lv.ptrRef == null and lv.valRef == null {
                         inherited.append(lv);
@@ -4575,6 +4581,19 @@ sema_decl :: scope {
         }
     }
 
+    // The number of `locals` that the body of the nested function `fnNodeId`
+    // sees: the locals declared before it, and itself.
+    private nestedFnLocalsEnd :: (locals: *List(sema_ctx.LocalVar), modId: u32, fnNodeId: ast.NodeId) -> i64 {
+        li := locals.len;
+        while li > 0 {
+            li -= 1;
+            if ld := locals.items[li].localDecl {
+                if ld.modId == modId and ld.nodeId == fnNodeId { return li + 1; }
+            }
+        }
+        return locals.len;
+    }
+
     private setupFunctionBodyEntry :: (ctx: *sema_ctx.SemaCtx, fid: u32, modId: u32, scopeId: u32, fnNodeId: ast.NodeId, fd: ast.FnDecl, subst: *sema_ctx.TypeSubst, packStartRef: u32, packArgTys: []u32, inheritedLocals: ?*List(sema_ctx.LocalVar), isMain: bool, retTyPending: bool, retIsGeneric: bool, defaultIfaceNode: ?ast.NodeId, savedFn: *sema_ctx.FnState) -> bool {
         tree := ctx.treeOf(modId);
         fi := ctx.funcs.items[fid as i64];
@@ -4630,8 +4649,9 @@ sema_decl :: scope {
                     li += 1;
                 }
             } else if savedFn.active and savedFn.modId == modId {
+                end := nestedFnLocalsEnd(*savedFn.locals, modId, fnNodeId);
                 li : i64 = 0;
-                while li < savedFn.locals.len {
+                while li < end {
                     lv := savedFn.locals.items[li];
                     if lv.ptrRef == null and lv.valRef == null {
                         ctx.addLocal(lv);
@@ -4695,7 +4715,7 @@ sema_decl :: scope {
                     }
                     ctx.fnState.subst.bindValPack(p.name, vp, pcon);
                     irParamIdx += packArgTys.len as u32;
-                } else if p.is_comptime or isTypeKindParam(tree, p) {
+                } else if (p.is_comptime and !subst.bindsRuntime(p.name)) or isTypeKindParam(tree, p) {
                 } else {
                     pRef := irParamIdx;
                     pTy := ctx.irMod.funcs.items[fid as i64].params.items[irParamIdx as i64].ty;
@@ -5103,6 +5123,9 @@ sema_decl :: scope {
         if ctx.funcs.items[fid as i64].bodyLowered { return; }
         ctx.funcs.items[fid as i64].bodyLowered = true;
 
+        savedArmDepth := ctx.comptimeArmDepth;
+        ctx.comptimeArmDepth = 0;
+        defer { ctx.comptimeArmDepth = savedArmDepth; }
         savedFn := ctx.fnState;
         savedCur := ctx.builder.saveCursor();
 
@@ -5273,6 +5296,24 @@ sema_decl :: scope {
         ctx.popScope();
         ctx.fnState = savedFn;
         ctx.builder.restoreCursor(savedCur);
+    }
+
+    // Reports the first call of an intrinsic with no run-time form in each
+    // function that only compile-time code named first, once the binary holds
+    // that function.
+    reportReachedComptimeOnlyCalls :: (ctx: *sema_ctx.SemaCtx) {
+        reach := ctx.irMod.runtimeReachable();
+        defer reach.deinit();
+        fi : i64 = 0;
+        while fi < ctx.funcs.len {
+            if reach.items[fi] {
+                if site := ctx.funcs.items[fi].comptimeOnlyCall {
+                    ctx.setErrAt(site.modId, site.nid, concat("unsupported builtin call: ", site.name));
+                    return;
+                }
+            }
+            fi += 1;
+        }
     }
 
     drainPendingBodies :: (ctx: *sema_ctx.SemaCtx) {
