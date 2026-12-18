@@ -1507,6 +1507,8 @@ for src in \
     examples/types/backtick-type-in-a-signature-is-the-struct-named-type-not-the-kind.sx \
     examples/types/an-array-constant-holds-a-variant-with-a-payload.sx \
     examples/generics/a-return-binder-takes-its-type-from-a-value-that-does-not-read-it.sx \
+    examples/generics/a-parameter-of-a-type-parameter-bound-to-void-holds-the-void-value.sx \
+    examples/generics/a-void-initializer-binds-in-an-instance-that-binds-void.sx \
     "$work/boot_rt_checks.sx"; do
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/rt_zig_${rid}" >/dev/null
