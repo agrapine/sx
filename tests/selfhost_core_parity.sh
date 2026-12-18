@@ -1844,12 +1844,8 @@ main :: () -> i32 {
     defer mem.free(context.allocator, args);
     check(args.len >= 2, "fixture path arg");
 
-    tgt := imports.TargetInfo{
-        os = .linux,
-        arch = .aarch64,
-        pointerSize = 8,
-        triple = "aarch64-unknown-linux-gnu",
-    };
+    linuxTgt := llvm_target.resolve("aarch64-unknown-linux-gnu")?!;
+    tgt := imports.targetFromLlvm(*linuxTgt);
     g : imports.ProgramGraph = .{ target = tgt };
     match imports.load(args[1], tgt, null) {
         case .ok: |loaded| { g = loaded; }

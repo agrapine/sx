@@ -311,6 +311,38 @@ if [ "$run_rc" -ne 42 ] || [ -n "$(ls -A "$RUN_TMP")" ]; then
 fi
 echo "selfhost_cli_parity: run args + exit 0/42 + temp cleanup OK"
 
+# 5b. Verify that `sx-boot` matches `sx` on --cpu and --features, and on the host target of `ir-bin`.
+boot_run_matches_sx() {
+    local label="$1"
+    shift
+    local want got want_rc got_rc
+    set +e
+    want="$("$SX_BIN" run "$@" 2>&1)"
+    want_rc=$?
+    got="$(TMPDIR="$RUN_TMP" CLANG="$CLANG_BIN" "$WORK/sx-boot" run "$@" 2>&1)"
+    got_rc=$?
+    set -e
+    if [ "$got" != "$want" ] || [ "$got_rc" -ne "$want_rc" ]; then
+        echo "FAIL [$label]: sx-boot rc=$got_rc out='$got' sx rc=$want_rc out='$want'" >&2
+        exit 1
+    fi
+}
+CPU_EX=examples/comptime/host-cpu-reads-the-features-of-the-target-cpu-and-false-for-another-architecture.sx
+if [ "$ARCH" = "arm64" ]; then CRC_FEATURE="+crc"; else CRC_FEATURE="+crc32"; fi
+boot_run_matches_sx "run host cpu" "$CPU_EX"
+boot_run_matches_sx "run --cpu generic" --cpu generic "$CPU_EX"
+boot_run_matches_sx "run --features" --cpu generic --features "$CRC_FEATURE" "$CPU_EX"
+
+BUILD_CONFIG_EX=examples/platform/1604-platform-build-config.sx
+"$WORK/sx-boot" ir-bin "$BUILD_CONFIG_EX" -o "$WORK/host_ir_bin.sir"
+"$WORK/sir_print_check" "$WORK/host_ir_bin.sir" > "$WORK/host_ir_bin.txt"
+"$WORK/sx-boot" ir-dump "$BUILD_CONFIG_EX" > "$WORK/host_ir_dump.txt"
+if ! cmp -s "$WORK/host_ir_bin.txt" "$WORK/host_ir_dump.txt"; then
+    echo "FAIL [ir-bin host target]: ir-bin and ir-dump of $BUILD_CONFIG_EX differ" >&2
+    exit 1
+fi
+echo "selfhost_cli_parity: run --cpu/--features + ir-bin host target OK"
+
 # 6. Verify `sx-boot test` (--list, --filter, directory walk, pass/skip, and fail).
 mkdir -p "$WORK/test_suite/sub"
 cat > "$WORK/test_suite/pass_suite.sx" << 'EOF'

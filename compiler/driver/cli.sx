@@ -423,25 +423,27 @@ driver_cli :: scope {
         }
     }
 
-    private targetForArch :: (arch: Arch) -> imports.TargetInfo {
+    private archTriple :: (arch: Arch) -> string {
         match arch {
-            case .arm64: {
-                return imports.TargetInfo{
-                    os = .linux,
-                    arch = .aarch64,
-                    pointerSize = 8,
-                    triple = "aarch64-unknown-linux-gnu",
-                };
-            }
-            case .x86_64: {
-                return imports.TargetInfo{
-                    os = .linux,
-                    arch = .x86_64,
-                    pointerSize = 8,
-                    triple = "x86_64-unknown-linux-gnu",
-                };
+            case .arm64: return "aarch64-unknown-linux-gnu";
+            case .x86_64: return "x86_64-unknown-linux-gnu";
+        }
+    }
+
+    private resolveTarget :: (triple: string, rawCpu: ?string, rawFeatures: ?string) -> llvm_target.TargetInfo {
+        tgt := llvm_target.resolve(triple) ?? fail(concat("unsupported target triple: ", triple));
+        if cpu := rawCpu {
+            if errMsg := llvm_target.setCpu(*tgt, cpu) {
+                fail(errMsg);
             }
         }
+        if rf := rawFeatures {
+            tgt.targetFeatures = match llvm_target.parseFeaturesList(rf) {
+                case .ok: |list| list;
+                case .err: |msg| fail(msg);
+            };
+        }
+        return tgt;
     }
 
     private deriveOutputName :: (srcPath: string) -> string {
@@ -1431,7 +1433,7 @@ driver_cli :: scope {
         chosenBackend: Backend,
         explicitNative: bool,
         chosenArch: Arch,
-        llvmTgt: ?llvm_target.TargetInfo,
+        tgt: *llvm_target.TargetInfo,
         explicitTarget: bool,
         optFlag: string,
         useCache: bool,
@@ -1454,9 +1456,7 @@ driver_cli :: scope {
                     }
                     fail("native backend does not support linker flags, library paths, or frameworks; use --backend llvm");
                 }
-                tripleStr := llvm_target.hostDefaultTriple();
-                tgt := llvm_target.resolve(tripleStr) ?? fail(concat("unsupported target triple: ", tripleStr));
-                linkLlvmToExe(decoded, graph, low, *tgt, false, optFlag, useCache, emitObj, linkOpts, dstPath, timer, tmpSeq);
+                linkLlvmToExe(decoded, graph, low, tgt, false, optFlag, useCache, emitObj, linkOpts, dstPath, timer, tmpSeq);
                 return;
             }
             if emitObj {
@@ -1467,8 +1467,7 @@ driver_cli :: scope {
             if t := timer { t.record("codegen"); }
             return;
         }
-        tgt := llvmTgt?!;
-        linkLlvmToExe(decoded, graph, low, *tgt, explicitTarget, optFlag, useCache, emitObj, linkOpts, dstPath, timer, tmpSeq);
+        linkLlvmToExe(decoded, graph, low, tgt, explicitTarget, optFlag, useCache, emitObj, linkOpts, dstPath, timer, tmpSeq);
     }
 
     private chooseBackend :: (cmd: Command, backend: ?Backend, arch: ?Arch, rawTarget: ?string) -> Backend {
@@ -2975,13 +2974,10 @@ driver_cli :: scope {
 
         chosenBackend := chooseBackend(.build, backend, arch, rawTarget);
         chosenArch := arch ?? hostNativeArch();
-        llvmTgt : ?llvm_target.TargetInfo = null;
-        impTarget := targetForArch(chosenArch);
+        tripleStr := if chosenBackend == .llvm then rawTarget ?? llvm_target.hostDefaultTriple() else archTriple(chosenArch);
+        tgt := resolveTarget(tripleStr, null, null);
+        impTarget := imports.targetFromLlvm(*tgt);
         if chosenBackend == .llvm {
-            tripleStr := rawTarget ?? llvm_target.hostDefaultTriple();
-            tgt := llvm_target.resolve(tripleStr) ?? fail(concat("unsupported target triple: ", tripleStr));
-            llvmTgt = tgt;
-            impTarget = imports.targetFromLlvm(*tgt);
             impTarget.errorTraces = !llvm_target.isFreestanding(*tgt) and isDebugOpt(optFlag);
         }
         impTarget.isTest = true;
@@ -3230,7 +3226,7 @@ driver_cli :: scope {
                 chosenBackend,
                 backend != null or arch != null,
                 chosenArch,
-                llvmTgt,
+                *tgt,
                 rawTarget != null,
                 optFlag,
                 opts.useCache,
@@ -3606,6 +3602,8 @@ driver_cli :: scope {
         backend : ?Backend = null;
         arch : ?Arch = null;
         rawTarget : ?string = null;
+        rawCpu : ?string = null;
+        rawFeatures : ?string = null;
         optFlag := "-O0";
         emitObj := false;
         compileOnly := false;
@@ -3650,6 +3648,15 @@ driver_cli :: scope {
                 if i + 1 >= args.len { fail("--target requires a target triple"); }
                 i += 1;
                 rawTarget = args[i];
+            } else if slice.equal(a, "--cpu") {
+                if i + 1 >= args.len { fail("--cpu requires a CPU name"); }
+                i += 1;
+                if args[i].len == 0 { fail("--cpu requires a non-empty CPU name"); }
+                rawCpu = args[i];
+            } else if slice.equal(a, "--features") {
+                if i + 1 >= args.len { fail("--features requires a feature list"); }
+                i += 1;
+                rawFeatures = args[i];
             } else if slice.equal(a, "--opt") {
                 if i + 1 >= args.len { fail("--opt requires a level (0/1/2/3/none/less/default/aggressive)"); }
                 i += 1;
@@ -3715,44 +3722,28 @@ driver_cli :: scope {
             chosenBackend = chooseBackend(cmd, backend, arch, rawTarget);
         }
 
+        usesLlvm := cmd == .emit_ll or cmd == .ir or ((cmd == .build or cmd == .run) and chosenBackend == .llvm);
         chosenArch : Arch = .arm64;
-        llvmTgt : ?llvm_target.TargetInfo = null;
-        impTarget := targetForArch(chosenArch);
-
-        if cmd == .emit_ll or cmd == .ir or ((cmd == .build or cmd == .run) and chosenBackend == .llvm) {
-            tripleStr := rawTarget ?? llvm_target.hostDefaultTriple();
-            tgt := llvm_target.resolve(tripleStr) ?? fail(concat("unsupported target triple: ", tripleStr));
-            llvmTgt = tgt;
-            impTarget = imports.targetFromLlvm(*tgt);
+        tripleStr := rawTarget ?? llvm_target.hostDefaultTriple();
+        archOnly := false;
+        if cmd == .ir_dump or cmd == .ir_bin {
+            if rawTarget == null {
+                if a := arch {
+                    tripleStr = archTriple(a);
+                    archOnly = true;
+                }
+            }
+        } else if !usesLlvm {
+            chosenArch = if cmd == .build_native then arch ?? fail("build-native requires --arch <arm64|x86_64>") else arch ?? hostNativeArch();
+            tripleStr = archTriple(chosenArch);
+            archOnly = true;
+        }
+        tgt := resolveTarget(tripleStr, rawCpu, rawFeatures);
+        defer tgt.targetFeatures.deinit();
+        impTarget := imports.targetFromLlvm(*tgt);
+        // The Linux target of the native backend, which `--arch` alone names, has no error traces.
+        if !archOnly {
             impTarget.errorTraces = !llvm_target.isFreestanding(*tgt) and isDebugOpt(optFlag);
-        } else if cmd == .ir_dump {
-            if rt := rawTarget {
-                tgt := llvm_target.resolve(rt) ?? fail(concat("unsupported target triple: ", rt));
-                impTarget = imports.targetFromLlvm(*tgt);
-                impTarget.errorTraces = !llvm_target.isFreestanding(*tgt) and isDebugOpt(optFlag);
-            } else if a := arch {
-                impTarget = targetForArch(a);
-            } else {
-                tripleStr := llvm_target.hostDefaultTriple();
-                tgt := llvm_target.resolve(tripleStr) ?? fail(concat("unsupported target triple: ", tripleStr));
-                impTarget = imports.targetFromLlvm(*tgt);
-                impTarget.errorTraces = !llvm_target.isFreestanding(*tgt) and isDebugOpt(optFlag);
-            }
-        } else if cmd == .ir_bin {
-            if rt := rawTarget {
-                tgt := llvm_target.resolve(rt) ?? fail(concat("unsupported target triple: ", rt));
-                impTarget = imports.targetFromLlvm(*tgt);
-                impTarget.errorTraces = !llvm_target.isFreestanding(*tgt) and isDebugOpt(optFlag);
-            } else {
-                chosenArch = arch ?? .arm64;
-                impTarget = targetForArch(chosenArch);
-            }
-        } else if cmd == .build_native {
-            chosenArch = arch ?? fail("build-native requires --arch <arm64|x86_64>");
-            impTarget = targetForArch(chosenArch);
-        } else {
-            chosenArch = arch ?? hostNativeArch();
-            impTarget = targetForArch(chosenArch);
         }
 
         loadRes := if cmd == .build and chosenBackend == .llvm and !compileOnly then imports.loadForBuild(srcPath, impTarget, exePath) else imports.load(srcPath, impTarget, exePath);
@@ -3789,7 +3780,6 @@ driver_cli :: scope {
         }
 
         if cmd == .ir {
-            tgt := llvmTgt?!;
             dbg := buildDebugContext(*graph, *low, optFlag);
             defer dbg.deinit();
             llText := optimizeLl(compileToLl(*decoded, *tgt, *dbg), optFlag, tmpSeq);
@@ -3799,7 +3789,6 @@ driver_cli :: scope {
 
         if cmd == .emit_ll {
             dstPath := outPath ?? fail("missing -o <output> path");
-            tgt := llvmTgt?!;
             dbg := buildDebugContext(*graph, *low, optFlag);
             defer dbg.deinit();
             llText := optimizeLl(compileToLl(*decoded, *tgt, *dbg), optFlag, tmpSeq);
@@ -3818,7 +3807,6 @@ driver_cli :: scope {
                 if chosenBackend == .native {
                     fail("native backend does not support --compile-only; use --backend llvm");
                 }
-                tgt := llvmTgt?!;
                 allUnits := List(cimport.CImportUnit).withCapacity(graph.cImportUnits.len + 3);
                 ownedShimPaths := List(string).withCapacity(3);
                 buildCompileUnits(*graph, *decoded, tgt.os, *allUnits, *ownedShimPaths);
@@ -3879,7 +3867,6 @@ driver_cli :: scope {
             }
             ensureParentDir(dstPath);
 
-            tgt := llvmTgt?!;
             allUnits := List(cimport.CImportUnit).withCapacity(graph.cImportUnits.len + 3);
             ownedShimPaths := List(string).withCapacity(3);
             buildCompileUnits(*graph, *decoded, tgt.os, *allUnits, *ownedShimPaths);
@@ -3936,7 +3923,7 @@ driver_cli :: scope {
             chosenBackend,
             backend != null or arch != null,
             chosenArch,
-            llvmTgt,
+            *tgt,
             rawTarget != null,
             optFlag,
             useCache,
