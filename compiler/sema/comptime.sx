@@ -156,6 +156,34 @@ sema_ct :: scope {
         cellId: i64 = 0;
     }
 
+    // The storage cell that the members of a value of union type `unionTy`
+    // share holds a value of member `held`. `bytes` hold the union's bytes,
+    // except those of the held member, which its value gives. `parked` keeps
+    // the aggregate values that the cell held before, one for each member
+    // type: a member held again decodes into the same cells.
+    UnionStore :: struct {
+        unionTy: u32;
+        held: i64;
+        bytes: []u8;
+        parked: List(ParkedMember) = .{};
+    }
+
+    ParkedMember :: struct {
+        ty: u32;
+        val: EvalVal;
+    }
+
+    // A union storage cell and the member that a place made it hold.
+    UnionHold :: struct {
+        storage: i64;
+        member: i64;
+    }
+
+    PropertyAccessors :: struct {
+        setNode: ?ast.NodeId = null;
+        getNode: ?ast.NodeId = null;
+    }
+
     ErrLoc :: struct {
         modId: u32;
         line: u32;
@@ -358,6 +386,21 @@ sema_ct :: scope {
             i += 1;
         }
         return v;
+    }
+
+    private compoundBinOp :: (op: ast.AssignOp) -> ast.BinOp {
+        match op {
+            case .sub_assign: return .sub;
+            case .mul_assign: return .mul;
+            case .div_assign: return .div;
+            case .mod_assign: return .mod;
+            case .and_assign: return .bit_and;
+            case .or_assign: return .bit_or;
+            case .xor_assign: return .bit_xor;
+            case .shl_assign: return .shl;
+            case .shr_assign: return .shr;
+            else: return .add;
+        }
     }
 
     private dirNameOf :: (path: string) -> string {
@@ -618,6 +661,7 @@ sema_ct :: scope {
         ctx: *sema_ctx.SemaCtx;
         cells: List(EvalVal) = .{};
         cellGlobalOwner: List(?i64) = .{};
+        unionStores: HashMap(i64, UnionStore) = .{};
         provenPresent: List(?string) = .{};
         globalCells: ir_types.StrMap = .{};
         globalSlots: List(GlobalSlotRec) = .{};
@@ -662,6 +706,12 @@ sema_ct :: scope {
 
         deinit :: (self: *Evaluator) {
             self.cellGlobalOwner.deinit();
+            stores := self.unionStores.iterator();
+            while kv := stores.next() {
+                mem.free(context.allocator, kv.valuePtr.bytes);
+                kv.valuePtr.parked.deinit();
+            }
+            self.unionStores.deinit();
             self.provenPresent.deinit();
             self.globalCells.deinit();
             self.globalSlots.deinit();
@@ -1163,6 +1213,21 @@ sema_ct :: scope {
 
         storeIntoCell :: (self: *Evaluator, dstCell: i64, nv: EvalVal) {
             cur := self.cells.items[dstCell];
+            if cur.kind == .agg_v and nv.kind == .agg_v and cur.fields.len > 0 and nv.fields.len > 0 and self.isUnionVal(cur) and self.isUnionVal(nv) {
+                storage := cur.fields.items[0].cellId;
+                src := nv.fields.items[0].cellId;
+                held := self.cells.items[src];
+                if sema_types.sameType(*self.ctx.irMod.types, self.heldMemberTy(storage), self.heldMemberTy(src)) {
+                    self.storeIntoCell(storage, held);
+                } else {
+                    self.cells.items[storage] = held;
+                    if owner := self.cellGlobalOwner.items[storage] {
+                        self.markCellTreeOwner(storage, owner);
+                    }
+                }
+                self.copyUnionStore(storage, src);
+                return;
+            }
             if cur.kind == .agg_v and nv.kind == .agg_v and cur.fields.len == nv.fields.len and cur.elems.len == nv.elems.len {
                 fi : i64 = 0;
                 while fi < cur.fields.len {
@@ -1262,6 +1327,17 @@ sema_ct :: scope {
                     isEmptyBrace = v.isEmptyBrace,
                     typeSubst = v.typeSubst.clone(),
                 };
+                if self.isUnionVal(v) and v.fields.len > 0 {
+                    src := v.fields.items[0].cellId;
+                    storage := self.allocCell(self.cloneVal(self.cells.items[src]));
+                    self.copyUnionStore(storage, src);
+                    fi : i64 = 0;
+                    while fi < v.fields.len {
+                        out.fields.append(FieldSlot{ name = v.fields.items[fi].name, cellId = storage });
+                        fi += 1;
+                    }
+                    return out;
+                }
                 fi : i64 = 0;
                 while fi < v.fields.len {
                     fs := v.fields.items[fi];
@@ -1561,11 +1637,12 @@ sema_ct :: scope {
                 }
                 case .union_ty: {
                     out := EvalVal{ kind = .agg_v, typeId = tid };
+                    if tr.fields.len == 0 { return out; }
+                    storage := self.allocCell(self.makeZeroValForTypeImpl(tr.fields.items[0].ty, evalFieldDefaults));
+                    self.unionStores.put(storage, UnionStore{ unionTy = tid, held = 0, bytes = mem.allocSlice(u8, tt.sizeOf(tid) as i64) });
                     fi : i64 = 0;
                     while fi < tr.fields.len {
-                        fr := tr.fields.items[fi];
-                        fv := self.makeZeroValForTypeImpl(fr.ty, evalFieldDefaults);
-                        out.fields.append(FieldSlot{ name = tt.getString(fr.name), cellId = self.allocCell(fv) });
+                        out.fields.append(FieldSlot{ name = tt.getString(tr.fields.items[fi].name), cellId = storage });
                         fi += 1;
                     }
                     return out;
@@ -2003,6 +2080,256 @@ sema_ct :: scope {
                 bi += 1;
             }
             return true;
+        }
+
+        // Writes `v`, a value of type `ty`, into `out` as the target lays it
+        // out: scalars little-endian at their field offsets, a pointer as its
+        // synthetic address, a union as the member its storage holds.
+        encodeVal :: (self: *Evaluator, v: EvalVal, ty: u32, out: []u8) -> bool {
+            tt := *self.ctx.irMod.types;
+            tr := tt.types.items[ty as i64];
+            if tr.kind == .struct_ty {
+                if tr.isInterface or v.kind != .agg_v or v.fields.len != tr.fields.len { return false; }
+                fi : i64 = 0;
+                while fi < tr.fields.len {
+                    fr := tr.fields.items[fi];
+                    off := fr.offset as i64;
+                    if !self.encodeVal(self.cells.items[v.fields.items[fi].cellId], fr.ty, out[off .. off + (tt.sizeOf(fr.ty) as i64)]) { return false; }
+                    fi += 1;
+                }
+                return true;
+            }
+            if tr.kind == .array or tr.kind == .vector {
+                if v.kind != .agg_v or v.elems.len != (tr.count as i64) { return false; }
+                esz := tt.sizeOf(tr.elemTy) as i64;
+                ei : i64 = 0;
+                while ei < v.elems.len {
+                    if !self.encodeVal(self.cells.items[v.elems.items[ei]], tr.elemTy, out[ei * esz .. (ei + 1) * esz]) { return false; }
+                    ei += 1;
+                }
+                return true;
+            }
+            if tr.kind == .union_ty {
+                if v.kind != .agg_v or v.fields.len == 0 { return false; }
+                storage := v.fields.items[0].cellId;
+                st := self.unionStores.get(storage) ?? return false;
+                @memcpy(out.ptr, st.bytes.ptr, st.bytes.len);
+                return self.encodeVal(self.cells.items[storage], self.heldMemberTy(storage), out);
+            }
+            if tr.kind == .slice {
+                ptr := EvalVal{ kind = .null_v };
+                n : i64 = 0;
+                if v.kind == .str_v {
+                    if v.strVal.len > 0 { ptr = EvalVal{ kind = .ptr_v, cellId = self.stringToByteCell(v.strVal), boolVal = true }; }
+                    n = v.strVal.len;
+                } else if v.kind == .slice_v {
+                    if bc := v.backingCell { ptr = EvalVal{ kind = .ptr_v, cellId = bc, ptrOffset = v.ptrOffset, boolVal = true }; }
+                    n = v.sliceLen;
+                } else {
+                    return false;
+                }
+                lenOff := tr.auxOffset as i64;
+                return self.scalarToLeBytes(ptr, tt.manyPointerTo(tr.elemTy, tr.sentinel), out[0..lenOff]) != null and
+                    self.scalarToLeBytes(EvalVal{ kind = .int_v, intVal = n }, tr.auxTy, out[lenOff..]) != null;
+            }
+            return self.scalarToLeBytes(v, ty, out) != null;
+        }
+
+        // The value of type `ty` that `bytes` hold, laid out as `encodeVal`
+        // writes it.
+        decodeVal :: (self: *Evaluator, bytes: []u8, ty: u32) -> ?EvalVal {
+            tt := *self.ctx.irMod.types;
+            tr := tt.types.items[ty as i64];
+            if tr.kind == .struct_ty {
+                if tr.isInterface { return null; }
+                out := self.makeRawStructVal(ty);
+                fi : i64 = 0;
+                while fi < tr.fields.len {
+                    fr := tr.fields.items[fi];
+                    off := fr.offset as i64;
+                    fv := self.decodeVal(bytes[off .. off + (tt.sizeOf(fr.ty) as i64)], fr.ty) ?? return null;
+                    self.cells.items[out.fields.items[fi].cellId] = fv;
+                    fi += 1;
+                }
+                return out;
+            }
+            if tr.kind == .array or tr.kind == .vector {
+                out := self.makeRawZeroValForType(ty);
+                esz := tt.sizeOf(tr.elemTy) as i64;
+                ei : i64 = 0;
+                while ei < out.elems.len {
+                    ev := self.decodeVal(bytes[ei * esz .. (ei + 1) * esz], tr.elemTy) ?? return null;
+                    self.cells.items[out.elems.items[ei]] = ev;
+                    ei += 1;
+                }
+                return out;
+            }
+            if tr.kind == .union_ty {
+                out := self.makeRawZeroValForType(ty);
+                if tr.fields.len > 0 {
+                    storage := out.fields.items[0].cellId;
+                    st := self.unionStores.get(storage)?!;
+                    @memcpy(st.bytes.ptr, bytes.ptr, st.bytes.len);
+                    mt := tr.fields.items[0].ty;
+                    mv := self.decodeVal(bytes[0 .. tt.sizeOf(mt) as i64], mt) ?? return null;
+                    self.cells.items[storage] = mv;
+                }
+                return out;
+            }
+            if tr.kind == .enum_ty {
+                ev := self.scalarFromBytes(bytes, ty) ?? return null;
+                return evalCastVal(self.ctx, EvalVal{ kind = .int_v, intVal = ev.intVal }, ty);
+            }
+            if tr.kind == .slice {
+                lenOff := tr.auxOffset as i64;
+                ptr := self.scalarFromBytes(bytes[0..lenOff], tt.manyPointerTo(tr.elemTy, tr.sentinel)) ?? return null;
+                n := self.scalarFromBytes(bytes[lenOff..], tr.auxTy) ?? return null;
+                if ptr.kind == .null_v { return EvalVal{ kind = .slice_v, sliceLen = n.intVal, typeId = ty }; }
+                if ptr.kind != .ptr_v { return null; }
+                return EvalVal{ kind = .slice_v, backingCell = ptr.cellId, ptrOffset = ptr.ptrOffset, sliceLen = n.intVal, typeId = ty };
+            }
+            return self.scalarFromBytes(bytes, ty);
+        }
+
+        isUnionVal :: (self: *Evaluator, v: EvalVal) -> bool {
+            t := v.typeId ?? return false;
+            return self.ctx.irMod.types.kindOf(t) == .union_ty;
+        }
+
+        heldMemberTy :: (self: *Evaluator, storage: i64) -> u32 {
+            st := self.unionStores.get(storage)?!;
+            return self.ctx.irMod.types.types.items[st.unionTy as i64].fields.items[st.held].ty;
+        }
+
+        // Gives union storage cell `dst` the held member and the bytes of
+        // union storage cell `src`.
+        copyUnionStore :: (self: *Evaluator, dst: i64, src: i64) {
+            if dst == src { return; }
+            s := self.unionStores.get(src)?!;
+            if d := self.unionStores.getPtr(dst) {
+                @memcpy(d.bytes.ptr, s.bytes.ptr, s.bytes.len);
+                d.held = s.held;
+                return;
+            }
+            b := mem.allocSlice(u8, s.bytes.len);
+            @memcpy(b.ptr, s.bytes.ptr, s.bytes.len);
+            self.unionStores.put(dst, UnionStore{ unionTy = s.unionTy, held = s.held, bytes = b });
+        }
+
+        // Makes union storage cell `storage` hold member `fi`. A member of
+        // another type first writes the held member over the union's bytes
+        // and is then decoded from them. For a `store`, a member that the
+        // bytes cannot give starts from its zero value.
+        holdUnionMember :: (self: *Evaluator, storage: i64, fi: i64, store: bool) -> bool {
+            st := self.unionStores.get(storage)?!;
+            if st.held == fi { return true; }
+            tt := *self.ctx.irMod.types;
+            ur := tt.types.items[st.unionTy as i64];
+            ht := ur.fields.items[st.held].ty;
+            mr := ur.fields.items[fi];
+            if !sema_types.sameType(tt, ht, mr.ty) {
+                hv := self.cells.items[storage];
+                decoded := false;
+                if self.encodeVal(hv, ht, st.bytes) {
+                    mb := st.bytes[0 .. tt.sizeOf(mr.ty) as i64];
+                    if pv := self.takeParkedMember(storage, mr.ty) {
+                        self.cells.items[storage] = pv;
+                        decoded = self.decodeInto(storage, mb, mr.ty);
+                    } else if dv := self.decodeVal(mb, mr.ty) {
+                        self.cells.items[storage] = dv;
+                        decoded = true;
+                    }
+                }
+                if !decoded {
+                    if !store {
+                        self.cells.items[storage] = hv;
+                        self.errMsg = concat("@run: cannot read union member '", concat(tt.getString(mr.name), concat("' from the bytes of a '", concat(tt.formatTypeName(ht), "'"))));
+                        return false;
+                    }
+                    self.cells.items[storage] = self.makeRawZeroValForType(mr.ty);
+                }
+                if hv.kind == .agg_v { self.parkMember(storage, ht, hv); }
+            }
+            sp := self.unionStores.getPtr(storage)?!;
+            sp.held = fi;
+            return true;
+        }
+
+        parkMember :: (self: *Evaluator, storage: i64, ty: u32, v: EvalVal) {
+            sp := self.unionStores.getPtr(storage)?!;
+            tt := *self.ctx.irMod.types;
+            i : i64 = 0;
+            while i < sp.parked.len {
+                if sema_types.sameType(tt, sp.parked.items[i].ty, ty) {
+                    sp.parked.items[i].val = v;
+                    return;
+                }
+                i += 1;
+            }
+            sp.parked.append(ParkedMember{ ty = ty, val = v });
+        }
+
+        takeParkedMember :: (self: *Evaluator, storage: i64, ty: u32) -> ?EvalVal {
+            sp := self.unionStores.getPtr(storage)?!;
+            tt := *self.ctx.irMod.types;
+            i : i64 = 0;
+            while i < sp.parked.len {
+                if sema_types.sameType(tt, sp.parked.items[i].ty, ty) {
+                    v := sp.parked.items[i].val;
+                    sp.parked.swapRemove(i);
+                    return v;
+                }
+                i += 1;
+            }
+            return null;
+        }
+
+        // Decodes the value of type `ty` that `bytes` hold into the value in
+        // cell `cid`: the cells of an aggregate stay and get the new values.
+        decodeInto :: (self: *Evaluator, cid: i64, bytes: []u8, ty: u32) -> bool {
+            tt := *self.ctx.irMod.types;
+            tr := tt.types.items[ty as i64];
+            cv := self.cells.items[cid];
+            if cv.kind == .agg_v {
+                if tr.kind == .struct_ty and !tr.isInterface and cv.fields.len == tr.fields.len {
+                    fi : i64 = 0;
+                    while fi < tr.fields.len {
+                        fr := tr.fields.items[fi];
+                        off := fr.offset as i64;
+                        if !self.decodeInto(cv.fields.items[fi].cellId, bytes[off .. off + (tt.sizeOf(fr.ty) as i64)], fr.ty) { return false; }
+                        fi += 1;
+                    }
+                    return true;
+                }
+                if (tr.kind == .array or tr.kind == .vector) and cv.elems.len == (tr.count as i64) {
+                    esz := tt.sizeOf(tr.elemTy) as i64;
+                    ei : i64 = 0;
+                    while ei < cv.elems.len {
+                        if !self.decodeInto(cv.elems.items[ei], bytes[ei * esz .. (ei + 1) * esz], tr.elemTy) { return false; }
+                        ei += 1;
+                    }
+                    return true;
+                }
+                if tr.kind == .union_ty and cv.fields.len > 0 {
+                    storage := cv.fields.items[0].cellId;
+                    sp := self.unionStores.getPtr(storage)?!;
+                    @memcpy(sp.bytes.ptr, bytes.ptr, sp.bytes.len);
+                    ht := self.heldMemberTy(storage);
+                    return self.decodeInto(storage, bytes[0 .. tt.sizeOf(ht) as i64], ht);
+                }
+            }
+            v := self.decodeVal(bytes, ty) ?? return false;
+            self.cells.items[cid] = v;
+            return true;
+        }
+
+        // The cell of field `fi` of `agg`. Every member of a union shares one
+        // storage cell.
+        memberCell :: (self: *Evaluator, agg: EvalVal, fi: i64, store: bool) -> ?i64 {
+            cid := agg.fields.items[fi].cellId;
+            if !self.isUnionVal(agg) { return cid; }
+            if !self.holdUnionMember(cid, fi, store) { return null; }
+            return cid;
         }
 
         stringToByteCell :: (self: *Evaluator, s: string) -> i64 {
@@ -2446,7 +2773,38 @@ sema_ct :: scope {
                 }
                 return self.makeDefaultStructVal(dstTy);
             }
+            if dk == .union_ty and v.kind == .agg_v {
+                return self.coerceUnionVal(v, dstTy);
+            }
             return evalCastVal(self.ctx, v, dstTy);
+        }
+
+        // A union literal names at most one member, and that member's value
+        // fills the storage every member shares.
+        coerceUnionVal :: (self: *Evaluator, v: EvalVal, dstTy: u32) -> EvalVal {
+            tt := *self.ctx.irMod.types;
+            if vt := v.typeId {
+                if sema_types.sameType(tt, vt, dstTy) { return v; }
+            }
+            if v.fields.len == 0 { return self.makeZeroValForType(dstTy); }
+            tr := tt.types.items[dstTy as i64];
+            fs := v.fields.items[0];
+            mi : i64 = 0;
+            if fnm := fs.name {
+                while mi < tr.fields.len and !slice.equal(tt.getString(tr.fields.items[mi].name), fnm) { mi += 1; }
+                if mi == tr.fields.len {
+                    self.errMsg = concat("field '", concat(fnm, concat("' not found on type '", concat(tt.formatTypeName(dstTy), "'"))));
+                    self.errSite = v.braceLitSite;
+                    return self.makeZeroValForType(dstTy);
+                }
+            }
+            out := self.makeRawZeroValForType(dstTy);
+            storage := out.fields.items[0].cellId;
+            cv := self.evalCoerceVal(self.cloneVal(self.cells.items[fs.cellId]), tr.fields.items[mi].ty);
+            self.cells.items[storage] = cv;
+            sp := self.unionStores.getPtr(storage)?!;
+            sp.held = mi;
+            return out;
         }
 
         coerceStructVal :: (self: *Evaluator, v: EvalVal, dstTy: u32) -> EvalVal {
@@ -3816,6 +4174,13 @@ sema_ct :: scope {
         }
 
         evalPlaceAccess :: (self: *Evaluator, modId: u32, scopeId: u32, nid: ast.NodeId, env: *List(Binding), access: GlobalAccess) -> ?i64 {
+            return self.evalPlaceAccessImpl(modId, scopeId, nid, env, access, access == .write, null);
+        }
+
+        // `store` is set when a `=` store writes the place or a part of it.
+        // `holds` gets each union member that the place selects, outermost
+        // first.
+        evalPlaceAccessImpl :: (self: *Evaluator, modId: u32, scopeId: u32, nid: ast.NodeId, env: *List(Binding), access: GlobalAccess, store: bool, holds: ?*List(UnionHold)) -> ?i64 {
             tree := self.ctx.treeOf(modId);
             nd := tree.nodes.items[nid as i64].data;
             match nd {
@@ -3834,7 +4199,7 @@ sema_ct :: scope {
                 }
                 case .unary_op: |uIdx| {
                     uo := tree.unaryOps.items[uIdx as i64];
-                    if uo.op == .xx_op { return self.evalPlaceAccess(modId, scopeId, uo.operand, env, access); }
+                    if uo.op == .xx_op { return self.evalPlaceAccessImpl(modId, scopeId, uo.operand, env, access, store, holds); }
                     return null;
                 }
                 case .deref_expr: |inner| {
@@ -3860,87 +4225,16 @@ sema_ct :: scope {
                 }
                 case .field_access: |idx| {
                     fa := tree.fieldAccesses.items[idx as i64];
-                    baseCellOpt := self.evalPlaceAccess(modId, scopeId, fa.object, env, .addr);
+                    baseCellOpt := self.evalPlaceAccessImpl(modId, scopeId, fa.object, env, .addr, store, holds);
                     if self.errMsg != null { return null; }
-                    baseCell : i64 = 0;
-                    if bc := baseCellOpt {
-                        baseCell = bc;
-                    } else {
-                        r := self.evalNode(modId, scopeId, fa.object, env);
-                        if r.flow != .normal { return null; }
-                        if r.val.kind == .scope_v {
-                            if d := self.lookupScopeMember(r.val, fa.field, modId) {
-                                if fd := sema_types.followDeclAlias(self.ctx, d) {
-                                    if fd.kind == .var_d {
-                                        return self.ensureGlobalCell(fd, access);
-                                    }
-                                }
-                            }
-                            return null;
-                        }
-                        if r.val.kind == .ptr_v {
-                            if r.val.boolVal and self.cells.items[r.val.cellId].kind == .agg_v and r.val.ptrOffset >= 0 and r.val.ptrOffset < self.cells.items[r.val.cellId].elems.len {
-                                baseCell = self.cells.items[r.val.cellId].elems.items[r.val.ptrOffset];
-                            } else {
-                                baseCell = r.val.cellId;
-                            }
-                        } else {
-                            baseCell = self.allocCell(r.val);
-                        }
-                    }
-                    if self.needsDerefTouch(baseCell) {
-                        if !self.touchCell(baseCell, .read) { return null; }
-                    }
-                    if self.cells.items[baseCell].kind == .ptr_v {
-                        pv := self.cells.items[baseCell];
-                        if pv.boolVal and self.cells.items[pv.cellId].kind == .agg_v and pv.ptrOffset >= 0 and pv.ptrOffset < self.cells.items[pv.cellId].elems.len {
-                            baseCell = self.cells.items[pv.cellId].elems.items[pv.ptrOffset];
-                        } else {
-                            baseCell = pv.cellId;
-                        }
-                    }
-                    if self.cells.items[baseCell].kind == .agg_v {
-                        resCellOpt : ?i64 = null;
-                        fi : i64 = 0;
-                        while fi < self.cells.items[baseCell].fields.len {
-                            fs := self.cells.items[baseCell].fields.items[fi];
-                            if fnm := fs.name {
-                                if slice.equal(fnm, fa.field) {
-                                    resCellOpt = fs.cellId;
-                                    break;
-                                }
-                            }
-                            fi += 1;
-                        }
-                        if resCellOpt == null {
-                            if idxNum := parseDecimalIndex(fa.field) {
-                                if idxNum >= 0 and idxNum < self.cells.items[baseCell].fields.len {
-                                    resCellOpt = self.cells.items[baseCell].fields.items[idxNum].cellId;
-                                }
-                            }
-                        }
-                        if resCellOpt == null and fa.field.len == 1 and self.cells.items[baseCell].elems.len > 0 {
-                            if swi := swizzleIndex(fa.field[0]) {
-                                if swi >= 0 and swi < self.cells.items[baseCell].elems.len {
-                                    resCellOpt = self.cells.items[baseCell].elems.items[swi];
-                                }
-                            }
-                        }
-                        if rc := resCellOpt {
-                            if access != .addr {
-                                if !self.touchCell(rc, access) { return null; }
-                            }
-                            return rc;
-                        }
-                    }
-                    return null;
+                    return self.fieldPlace(modId, scopeId, fa, env, baseCellOpt, access, store, holds);
                 }
                 case .index_expr: |idx| {
                     ix := tree.indexExprs.items[idx as i64];
                     ir := self.evalNode(modId, scopeId, ix.index, env);
                     if ir.flow != .normal { return null; }
                     pos := ir.val.intVal;
-                    baseCellOpt := self.evalPlaceAccess(modId, scopeId, ix.object, env, .addr);
+                    baseCellOpt := self.evalPlaceAccessImpl(modId, scopeId, ix.object, env, .addr, store, holds);
                     if self.errMsg != null { return null; }
                     baseVal := EvalVal{};
                     baseCell : i64 = 0;
@@ -4016,7 +4310,7 @@ sema_ct :: scope {
                                 ir := self.evalNode(modId, scopeId, idxNode, env);
                                 if ir.flow != .normal { return null; }
                                 fi := ir.val.intVal;
-                                objCell := self.evalPlaceAccess(modId, scopeId, objNode, env, .addr) ?? return null;
+                                objCell := self.evalPlaceAccessImpl(modId, scopeId, objNode, env, .addr, store, holds) ?? return null;
                                 if self.needsDerefTouch(objCell) {
                                     if !self.touchCell(objCell, .read) { return null; }
                                 }
@@ -4030,7 +4324,7 @@ sema_ct :: scope {
                                     if cv.elems.len > 0 and fi >= 0 and fi < cv.elems.len {
                                         resCellOpt = cv.elems.items[fi];
                                     } else if fi >= 0 and fi < cv.fields.len {
-                                        resCellOpt = cv.fields.items[fi].cellId;
+                                        resCellOpt = self.placeMemberCell(cv, fi, store, holds) ?? return null;
                                     }
                                     if rc := resCellOpt {
                                         if access != .addr {
@@ -4049,7 +4343,242 @@ sema_ct :: scope {
             }
         }
 
-        evalAssignTarget :: (self: *Evaluator, modId: u32, scopeId: u32, nid: ast.NodeId, env: *List(Binding)) -> PlaceTarget {
+        // The cell of field `fa.field` of the object whose place is
+        // `baseCellOpt`. A null place evaluates the object as a value.
+        fieldPlace :: (self: *Evaluator, modId: u32, scopeId: u32, fa: ast.FieldAccess, env: *List(Binding), baseCellOpt: ?i64, access: GlobalAccess, store: bool, holds: ?*List(UnionHold)) -> ?i64 {
+            baseCell : i64 = 0;
+            if bc := baseCellOpt {
+                baseCell = bc;
+            } else {
+                r := self.evalNode(modId, scopeId, fa.object, env);
+                if r.flow != .normal { return null; }
+                if r.val.kind == .scope_v {
+                    if d := self.lookupScopeMember(r.val, fa.field, modId) {
+                        if fd := sema_types.followDeclAlias(self.ctx, d) {
+                            if fd.kind == .var_d {
+                                return self.ensureGlobalCell(fd, access);
+                            }
+                        }
+                    }
+                    return null;
+                }
+                if r.val.kind == .ptr_v {
+                    if r.val.boolVal and self.cells.items[r.val.cellId].kind == .agg_v and r.val.ptrOffset >= 0 and r.val.ptrOffset < self.cells.items[r.val.cellId].elems.len {
+                        baseCell = self.cells.items[r.val.cellId].elems.items[r.val.ptrOffset];
+                    } else {
+                        baseCell = r.val.cellId;
+                    }
+                } else {
+                    baseCell = self.allocCell(r.val);
+                }
+            }
+            if self.needsDerefTouch(baseCell) {
+                if !self.touchCell(baseCell, .read) { return null; }
+            }
+            baseCell = self.derefObjectCell(baseCell);
+            if self.cells.items[baseCell].kind == .agg_v {
+                resCellOpt : ?i64 = null;
+                fi : i64 = 0;
+                while fi < self.cells.items[baseCell].fields.len {
+                    if fnm := self.cells.items[baseCell].fields.items[fi].name {
+                        if slice.equal(fnm, fa.field) {
+                            resCellOpt = self.placeMemberCell(self.cells.items[baseCell], fi, store, holds) ?? return null;
+                            break;
+                        }
+                    }
+                    fi += 1;
+                }
+                if resCellOpt == null {
+                    if idxNum := parseDecimalIndex(fa.field) {
+                        if idxNum >= 0 and idxNum < self.cells.items[baseCell].fields.len {
+                            resCellOpt = self.placeMemberCell(self.cells.items[baseCell], idxNum, store, holds) ?? return null;
+                        }
+                    }
+                }
+                if resCellOpt == null and fa.field.len == 1 and self.cells.items[baseCell].elems.len > 0 {
+                    if swi := swizzleIndex(fa.field[0]) {
+                        if swi >= 0 and swi < self.cells.items[baseCell].elems.len {
+                            resCellOpt = self.cells.items[baseCell].elems.items[swi];
+                        }
+                    }
+                }
+                if rc := resCellOpt {
+                    if access != .addr {
+                        if !self.touchCell(rc, access) { return null; }
+                    }
+                    return rc;
+                }
+            }
+            return null;
+        }
+
+        placeMemberCell :: (self: *Evaluator, agg: EvalVal, fi: i64, store: bool, holds: ?*List(UnionHold)) -> ?i64 {
+            cid := self.memberCell(agg, fi, store) ?? return null;
+            if h := holds {
+                if self.isUnionVal(agg) { h.append(UnionHold{ storage = cid, member = fi }); }
+            }
+            return cid;
+        }
+
+        derefObjectCell :: (self: *Evaluator, cid: i64) -> i64 {
+            if self.cells.items[cid].kind != .ptr_v { return cid; }
+            pv := self.cells.items[cid];
+            if pv.boolVal and self.cells.items[pv.cellId].kind == .agg_v and pv.ptrOffset >= 0 and pv.ptrOffset < self.cells.items[pv.cellId].elems.len {
+                return self.cells.items[pv.cellId].elems.items[pv.ptrOffset];
+            }
+            return pv.cellId;
+        }
+
+        // The type of the value of `nid`, from the types of the cells that it
+        // names. For a pointer cell with no type, it is the type of the
+        // pointee. Nothing in `nid` is evaluated, and no type is made.
+        peekValType :: (self: *Evaluator, modId: u32, scopeId: u32, nid: ast.NodeId, env: *List(Binding)) -> ?u32 {
+            tree := self.ctx.treeOf(modId);
+            tt := *self.ctx.irMod.types;
+            match tree.nodes.items[nid as i64].data {
+                case .identifier: |idIdx| {
+                    if cid := Evaluator.lookupVar(env, tree.identifiers.items[idIdx as i64].name) {
+                        v := self.cells.items[cid];
+                        if v.kind == .ptr_v and v.typeId == null {
+                            if v.cellId < 0 or v.cellId >= self.cells.len { return null; }
+                            v = self.cells.items[v.cellId];
+                            if v.kind == .ptr_v and v.typeId == null { return null; }
+                        }
+                        return self.inferValTypeId(v);
+                    }
+                }
+                case .field_access: |faIdx| {
+                    fa := tree.fieldAccesses.items[faIdx as i64];
+                    ot := self.peekValType(modId, scopeId, fa.object, env) ?? return null;
+                    bt := if tt.kindOf(ot) == .pointer then tt.types.items[ot as i64].elemTy else ot;
+                    bk := tt.kindOf(bt);
+                    if bk != .struct_ty and bk != .union_ty { return null; }
+                    _ = self.ensureStructFieldsReady(bt);
+                    fields := tt.types.items[bt as i64].fields;
+                    fi : i64 = 0;
+                    while fi < fields.len {
+                        if slice.equal(tt.getString(fields.items[fi].name), fa.field) { return fields.items[fi].ty; }
+                        fi += 1;
+                    }
+                    return null;
+                }
+                case .index_expr: |ixIdx| {
+                    ot := self.peekValType(modId, scopeId, tree.indexExprs.items[ixIdx as i64].object, env) ?? return null;
+                    bt := if tt.kindOf(ot) == .pointer then tt.types.items[ot as i64].elemTy else ot;
+                    bk := tt.kindOf(bt);
+                    if bk == .array or bk == .vector or bk == .slice or bk == .many_pointer { return tt.types.items[bt as i64].elemTy; }
+                    return null;
+                }
+                case .deref_expr: |inner| {
+                    pt := self.peekValType(modId, scopeId, inner, env) ?? return null;
+                    if tt.kindOf(pt) == .pointer { return tt.types.items[pt as i64].elemTy; }
+                    return null;
+                }
+                else: {}
+            }
+            return self.resolveStaticValType(modId, scopeId, nid, env);
+        }
+
+        propertyAccessors :: (self: *Evaluator, sMod: u32, sNode: ast.NodeId, field: string) -> PropertyAccessors {
+            out := PropertyAccessors{};
+            sTree := self.ctx.treeOf(sMod);
+            match sTree.nodes.items[sNode as i64].data {
+                case .struct_decl: |sdIdx| {
+                    sd := sTree.structDecls.items[sdIdx as i64];
+                    mi : u32 = 0;
+                    while mi < sd.methods.len {
+                        mNode := sTree.nodeIds.items[(sd.methods.start + mi) as i64];
+                        match sTree.nodes.items[mNode as i64].data {
+                            case .fn_decl: |mfIdx| {
+                                mfd := sTree.fnDecls.items[mfIdx as i64];
+                                if slice.equal(mfd.name, field) {
+                                    if mfd.is_set { out.setNode = mNode; }
+                                    if mfd.is_get { out.getNode = mNode; }
+                                }
+                            }
+                            else: {}
+                        }
+                        mi += 1;
+                    }
+                }
+                else: {}
+            }
+            return out;
+        }
+
+        // Whether `field` of a struct of type `ty`, or of the struct that `ty`
+        // points to, is a `@set` property. A data field of the name takes
+        // precedence.
+        typeHasSetter :: (self: *Evaluator, ty: u32, field: string) -> bool {
+            tt := *self.ctx.irMod.types;
+            bt := if tt.kindOf(ty) == .pointer then tt.types.items[ty as i64].elemTy else ty;
+            if tt.kindOf(bt) != .struct_ty { return false; }
+            _ = self.ensureStructFieldsReady(bt);
+            if sema_types.findStructField(tt, bt, field) != null { return false; }
+            si := self.ctx.structInfoFor(bt) ?? return false;
+            return self.propertyAccessors(si.modId, si.nodeId, field).setNode != null;
+        }
+
+        // `obj.prop = v` or `obj.prop OP= v`, where `prop` is a `@set`
+        // property: the receiver, then the `@get` of a compound assignment,
+        // then the value, then the setter. Each runs once.
+        evalSetterAssign :: (self: *Evaluator, modId: u32, scopeId: u32, nid: ast.NodeId, asg: ast.Assignment, fa: ast.FieldAccess, env: *List(Binding)) -> EvalResult {
+            store := asg.op == .assign;
+            holds : List(UnionHold) = .{};
+            defer holds.deinit();
+            recv : i64 = 0;
+            if objPl := self.evalPlaceAccessImpl(modId, scopeId, fa.object, env, .addr, store, *holds) {
+                recv = objPl;
+                if self.needsDerefTouch(recv) {
+                    if !self.touchCell(recv, .read) { return EvalResult{ flow = .failed }; }
+                }
+            } else {
+                if self.errMsg != null { return EvalResult{ flow = .failed }; }
+                r := self.evalNode(modId, scopeId, fa.object, env);
+                if r.flow != .normal { return r; }
+                recv = self.allocCell(r.val);
+            }
+            recv = self.derefObjectCell(recv);
+            rv := self.cells.items[recv];
+            sNode := rv.structNodeId ?? {
+                self.errMsg = "@run: invalid assignment target";
+                return EvalResult{ flow = .failed };
+            };
+            acc := self.propertyAccessors(rv.structModId, sNode, fa.field);
+            sn := acc.setNode ?? {
+                self.errMsg = "@run: invalid assignment target";
+                return EvalResult{ flow = .failed };
+            };
+            cur : ?EvalVal = null;
+            if !store {
+                gn := acc.getNode ?? {
+                    self.errMsg = "@run: compound assignment on @set property requires a @get getter";
+                    return EvalResult{ flow = .failed };
+                };
+                gr := self.evalCallFn(rv.structModId, rv.structScopeId, gn, modId, scopeId, nid, ast.SliceRange{}, recv, env, *self.cells.items[recv].typeSubst);
+                if gr.flow != .normal { return gr; }
+                cur = gr.val;
+            }
+            vr := self.evalNode(modId, scopeId, asg.value, env);
+            if vr.flow != .normal { return vr; }
+            // The value can make a union that holds the receiver hold another
+            // member.
+            hi : i64 = 0;
+            while hi < holds.len {
+                if !self.holdUnionMember(holds.items[hi].storage, holds.items[hi].member, store) { return EvalResult{ flow = .failed }; }
+                hi += 1;
+            }
+            setVal := self.cloneVal(vr.val);
+            if c := cur {
+                br := self.evalBinaryVals(compoundBinOp(asg.op), c, setVal);
+                if br.flow != .normal { return br; }
+                setVal = br.val;
+            }
+            preArgs : [1]i64 = .[self.allocCell(setVal)];
+            return self.evalCallFnArgs(rv.structModId, rv.structScopeId, sn, modId, scopeId, nid, ast.SliceRange{}, recv, preArgs[0..1], env, *self.cells.items[recv].typeSubst);
+        }
+
+        evalAssignTarget :: (self: *Evaluator, modId: u32, scopeId: u32, nid: ast.NodeId, env: *List(Binding), access: GlobalAccess) -> PlaceTarget {
             tree := self.ctx.treeOf(modId);
             nd := tree.nodes.items[nid as i64].data;
             match nd {
@@ -4079,7 +4608,7 @@ sema_ct :: scope {
                     pos := ir.val.intVal;
                     baseVal := EvalVal{};
                     baseCell : i64 = 0;
-                    if bc := self.evalPlaceAccess(modId, scopeId, ix.object, env, .addr) {
+                    if bc := self.evalPlaceAccessImpl(modId, scopeId, ix.object, env, .addr, access == .write, null) {
                         if self.needsDerefTouch(bc) {
                             if !self.touchCell(bc, .read) { return .flow_stop(EvalResult{ flow = .failed }); }
                         }
@@ -4139,7 +4668,7 @@ sema_ct :: scope {
                     return .invalid;
                 }
                 else: {
-                    if cid := self.evalPlaceAccess(modId, scopeId, nid, env, .addr) {
+                    if cid := self.evalPlaceAccess(modId, scopeId, nid, env, access) {
                         return .cell(cid);
                     }
                     if self.errMsg != null { return .flow_stop(EvalResult{ flow = .failed }); }
@@ -6839,10 +7368,13 @@ sema_ct :: scope {
                     }
                 }
                 ov := self.cells.items[objCell];
+                // An element's any keeps its container and index in
+                // `backingCell` and `ptrOffset`, so `@rawAnyData` of it
+                // addresses the elements that follow it.
                 if ov.kind == .str_v {
                     if fi >= 0 and fi < ov.strVal.len {
                         bc := self.allocCell(EvalVal{ kind = .int_v, intVal = ov.strVal[fi] as i64, isUnsigned = true, typeId = ir_types.TYPE_U8 });
-                        return EvalResult{ val = if isAny then EvalVal{ kind = .any_v, cellId = bc, typeId = ir_types.TYPE_U8 } else self.cells.items[bc] };
+                        return EvalResult{ val = if isAny then EvalVal{ kind = .any_v, cellId = bc, typeId = ir_types.TYPE_U8, backingCell = objCell, ptrOffset = fi } else self.cells.items[bc] };
                     }
                 }
                 if ov.kind == .slice_v {
@@ -6850,7 +7382,7 @@ sema_ct :: scope {
                         if fi >= 0 and fi < ov.sliceLen {
                             ec := self.cells.items[bc].elems.items[ov.ptrOffset + fi];
                             eTy := self.inferValTypeId(self.cells.items[ec]);
-                            return EvalResult{ val = if isAny then EvalVal{ kind = .any_v, cellId = ec, typeId = eTy } else self.cloneVal(self.cells.items[ec]) };
+                            return EvalResult{ val = if isAny then EvalVal{ kind = .any_v, cellId = ec, typeId = eTy, backingCell = bc, ptrOffset = ov.ptrOffset + fi } else self.cloneVal(self.cells.items[ec]) };
                         }
                     }
                 }
@@ -6858,10 +7390,10 @@ sema_ct :: scope {
                     if ov.elems.len > 0 and fi >= 0 and fi < ov.elems.len {
                         ec := ov.elems.items[fi];
                         eTy := self.inferValTypeId(self.cells.items[ec]);
-                        return EvalResult{ val = if isAny then EvalVal{ kind = .any_v, cellId = ec, typeId = eTy } else self.cloneVal(self.cells.items[ec]) };
+                        return EvalResult{ val = if isAny then EvalVal{ kind = .any_v, cellId = ec, typeId = eTy, backingCell = objCell, ptrOffset = fi } else self.cloneVal(self.cells.items[ec]) };
                     }
                     if fi >= 0 and fi < ov.fields.len {
-                        fc := ov.fields.items[fi].cellId;
+                        fc := self.memberCell(ov, fi, false) ?? return EvalResult{ flow = .failed };
                         fTy := self.inferValTypeId(self.cells.items[fc]);
                         return EvalResult{ val = if isAny then EvalVal{ kind = .any_v, cellId = fc, typeId = fTy } else self.cloneVal(self.cells.items[fc]) };
                     }
@@ -6930,6 +7462,9 @@ sema_ct :: scope {
                 vr := self.evalNode(modId, scopeId, tree.nodeIds.items[argsRange.start as i64], env);
                 if vr.flow != .normal { return vr; }
                 if vr.val.kind == .any_v {
+                    if bc := vr.val.backingCell {
+                        return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = bc, ptrOffset = vr.val.ptrOffset, boolVal = true } };
+                    }
                     return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = vr.val.cellId } };
                 }
                 self.errMsg = "@run: @rawAnyData expects an any value";
@@ -8849,17 +9384,18 @@ sema_ct :: scope {
             if objVal.kind == .agg_v {
                 fi : i64 = 0;
                 while fi < objVal.fields.len {
-                    fs := objVal.fields.items[fi];
-                    if fnm := fs.name {
+                    if fnm := objVal.fields.items[fi].name {
                         if slice.equal(fnm, fa.field) {
-                            return EvalResult{ val = self.cloneVal(self.cells.items[fs.cellId]) };
+                            fc := self.memberCell(objVal, fi, false) ?? return EvalResult{ flow = .failed };
+                            return EvalResult{ val = self.cloneVal(self.cells.items[fc]) };
                         }
                     }
                     fi += 1;
                 }
                 if idxNum := parseDecimalIndex(fa.field) {
                     if idxNum >= 0 and idxNum < objVal.fields.len {
-                        return EvalResult{ val = self.cloneVal(self.cells.items[objVal.fields.items[idxNum].cellId]) };
+                        fc := self.memberCell(objVal, idxNum, false) ?? return EvalResult{ flow = .failed };
+                        return EvalResult{ val = self.cloneVal(self.cells.items[fc]) };
                     }
                 }
                 if objVal.elems.len > 0 or (objVal.typeId != null and (tt.kindOf(objVal.typeId?!) == .array or tt.kindOf(objVal.typeId?!) == .vector)) {
@@ -10489,19 +11025,27 @@ sema_ct :: scope {
                     match tree.nodes.items[asg.target as i64].data {
                         case .field_access: |faIdx| {
                             fa := tree.fieldAccesses.items[faIdx as i64];
-                            if objPl := self.evalPlaceAccess(modId, scopeId, fa.object, env, .addr) {
+                            if ot := self.peekValType(modId, scopeId, fa.object, env) {
+                                if self.typeHasSetter(ot, fa.field) { return self.evalSetterAssign(modId, scopeId, nid, asg, fa, env); }
+                            }
+                        }
+                        else: {}
+                    }
+                    vr := self.evalNode(modId, scopeId, asg.value, env);
+                    if vr.flow != .normal { return vr; }
+                    access : GlobalAccess = if asg.op == .assign then .write else .addr;
+                    tgt : PlaceTarget = .invalid;
+                    match tree.nodes.items[asg.target as i64].data {
+                        case .field_access: |faIdx| {
+                            fa := tree.fieldAccesses.items[faIdx as i64];
+                            objOpt := self.evalPlaceAccessImpl(modId, scopeId, fa.object, env, .addr, asg.op == .assign, null);
+                            if self.errMsg != null { return EvalResult{ flow = .failed }; }
+                            if objPl := objOpt {
                                 targetCell := objPl;
                                 if self.needsDerefTouch(targetCell) and self.cells.items[targetCell].kind != .slice_v and self.cells.items[targetCell].kind != .str_v {
                                     if !self.touchCell(targetCell, .read) { return EvalResult{ flow = .failed }; }
                                 }
-                                if self.cells.items[targetCell].kind == .ptr_v {
-                                    pv := self.cells.items[targetCell];
-                                    if pv.boolVal and self.cells.items[pv.cellId].kind == .agg_v and pv.ptrOffset >= 0 and pv.ptrOffset < self.cells.items[pv.cellId].elems.len {
-                                        targetCell = self.cells.items[pv.cellId].elems.items[pv.ptrOffset];
-                                    } else {
-                                        targetCell = pv.cellId;
-                                    }
-                                }
+                                targetCell = self.derefObjectCell(targetCell);
                                 if self.cells.items[targetCell].kind == .str_v and (slice.equal(fa.field, "ptr") or slice.equal(fa.field, "len")) {
                                     if !self.touchCell(targetCell, .write) { return EvalResult{ flow = .failed }; }
                                     sv := self.cells.items[targetCell].strVal;
@@ -10510,8 +11054,6 @@ sema_ct :: scope {
                                     self.cells.items[targetCell] = EvalVal{ kind = .slice_v, backingCell = bc, ptrOffset = 0, sliceLen = sv.len, typeId = sTy };
                                 }
                                 if self.cells.items[targetCell].kind == .slice_v {
-                                    vr := self.evalNode(modId, scopeId, asg.value, env);
-                                    if vr.flow != .normal { return vr; }
                                     if !self.touchCell(targetCell, .write) { return EvalResult{ flow = .failed }; }
                                     if slice.equal(fa.field, "ptr") {
                                         if vr.val.kind == .ptr_v {
@@ -10540,8 +11082,6 @@ sema_ct :: scope {
                                 }
                                 if self.cells.items[targetCell].kind == .agg_v {
                                     if fa.field.len > 1 and self.cells.items[targetCell].elems.len > 0 and isSwizzleName(fa.field, self.cells.items[targetCell].elems.len) {
-                                        vr := self.evalNode(modId, scopeId, asg.value, env);
-                                        if vr.flow != .normal { return vr; }
                                         if !self.touchCell(targetCell, .write) { return EvalResult{ flow = .failed }; }
                                         if vr.val.kind == .agg_v and vr.val.elems.len == fa.field.len {
                                             si : i64 = 0;
@@ -10572,70 +11112,35 @@ sema_ct :: scope {
                                         if sNode := self.cells.items[targetCell].structNodeId {
                                             sMod := self.cells.items[targetCell].structModId;
                                             sScope := self.cells.items[targetCell].structScopeId;
-                                            sTree := self.ctx.treeOf(sMod);
-                                            match sTree.nodes.items[sNode as i64].data {
-                                                case .struct_decl: |sdIdx| {
-                                                    sd := sTree.structDecls.items[sdIdx as i64];
-                                                    setNode : ?ast.NodeId = null;
-                                                    getNode : ?ast.NodeId = null;
-                                                    mi : u32 = 0;
-                                                    while mi < sd.methods.len {
-                                                        mNode := sTree.nodeIds.items[(sd.methods.start + mi) as i64];
-                                                        match sTree.nodes.items[mNode as i64].data {
-                                                            case .fn_decl: |mfIdx| {
-                                                                mfd := sTree.fnDecls.items[mfIdx as i64];
-                                                                if slice.equal(mfd.name, fa.field) {
-                                                                    if mfd.is_set { setNode = mNode; }
-                                                                    if mfd.is_get { getNode = mNode; }
-                                                                }
-                                                            }
-                                                            else: {}
-                                                        }
-                                                        mi += 1;
-                                                    }
-                                                    if sn := setNode {
-                                                        vr := self.evalNode(modId, scopeId, asg.value, env);
-                                                        if vr.flow != .normal { return vr; }
-                                                        setVal := self.cloneVal(vr.val);
-                                                        if asg.op != .assign {
-                                                            gn := getNode ?? {
-                                                                self.errMsg = "@run: compound assignment on @set property requires a @get getter";
-                                                                return EvalResult{ flow = .failed };
-                                                            };
-                                                            gr := self.evalCallFn(sMod, sScope, gn, modId, scopeId, nid, ast.SliceRange{}, targetCell, env, *self.cells.items[targetCell].typeSubst);
-                                                            if gr.flow != .normal { return gr; }
-                                                            bop : ast.BinOp = .add;
-                                                            match asg.op {
-                                                                case .add_assign: { bop = .add; }
-                                                                case .sub_assign: { bop = .sub; }
-                                                                case .mul_assign: { bop = .mul; }
-                                                                case .div_assign: { bop = .div; }
-                                                                case .mod_assign: { bop = .mod; }
-                                                                case .and_assign: { bop = .bit_and; }
-                                                                case .or_assign: { bop = .bit_or; }
-                                                                case .xor_assign: { bop = .bit_xor; }
-                                                                case .shl_assign: { bop = .shl; }
-                                                                case .shr_assign: { bop = .shr; }
-                                                                else: { bop = .add; }
-                                                            }
-                                                            br := self.evalBinaryVals(bop, gr.val, setVal);
-                                                            if br.flow != .normal { return br; }
-                                                            setVal = br.val;
-                                                        }
-                                                        preArgs : [1]i64 = .[self.allocCell(setVal)];
-                                                        return self.evalCallFnArgs(sMod, sScope, sn, modId, scopeId, nid, ast.SliceRange{}, targetCell, preArgs[0..1], env, *self.cells.items[targetCell].typeSubst);
-                                                    }
+                                            acc := self.propertyAccessors(sMod, sNode, fa.field);
+                                            if sn := acc.setNode {
+                                                setVal := self.cloneVal(vr.val);
+                                                if asg.op != .assign {
+                                                    gn := acc.getNode ?? {
+                                                        self.errMsg = "@run: compound assignment on @set property requires a @get getter";
+                                                        return EvalResult{ flow = .failed };
+                                                    };
+                                                    gr := self.evalCallFn(sMod, sScope, gn, modId, scopeId, nid, ast.SliceRange{}, targetCell, env, *self.cells.items[targetCell].typeSubst);
+                                                    if gr.flow != .normal { return gr; }
+                                                    br := self.evalBinaryVals(compoundBinOp(asg.op), gr.val, setVal);
+                                                    if br.flow != .normal { return br; }
+                                                    setVal = br.val;
                                                 }
-                                                else: {}
+                                                preArgs : [1]i64 = .[self.allocCell(setVal)];
+                                                return self.evalCallFnArgs(sMod, sScope, sn, modId, scopeId, nid, ast.SliceRange{}, targetCell, preArgs[0..1], env, *self.cells.items[targetCell].typeSubst);
                                             }
                                         }
                                     }
                                 }
                             }
+                            if pl := self.fieldPlace(modId, scopeId, fa, env, objOpt, access, asg.op == .assign, null) {
+                                tgt = .cell(pl);
+                            } else if self.errMsg != null {
+                                return EvalResult{ flow = .failed };
+                            }
                         }
-                        else: {}
+                        else: { tgt = self.evalAssignTarget(modId, scopeId, asg.target, env, access); }
                     }
-                    tgt := self.evalAssignTarget(modId, scopeId, asg.target, env);
                     match tgt {
                         case .flow_stop: |fr| return fr;
                         case .invalid: {
@@ -10643,29 +11148,13 @@ sema_ct :: scope {
                             return EvalResult{ flow = .failed };
                         }
                         case .byte_span: |bs| {
-                            vr := self.evalNode(modId, scopeId, asg.value, env);
-                            if vr.flow != .normal { return vr; }
                             nv := vr.val;
                             if asg.op != .assign {
                                 cur := self.scalarFromLeBytes(bs.bufCell, bs.byteOff, bs.pointeeTy) ?? {
                                     self.errMsg = "@run: unsupported typed compound assignment over byte buffer";
                                     return EvalResult{ flow = .failed };
                                 };
-                                bop : ast.BinOp = .add;
-                                match asg.op {
-                                    case .add_assign: { bop = .add; }
-                                    case .sub_assign: { bop = .sub; }
-                                    case .mul_assign: { bop = .mul; }
-                                    case .div_assign: { bop = .div; }
-                                    case .mod_assign: { bop = .mod; }
-                                    case .and_assign: { bop = .bit_and; }
-                                    case .or_assign: { bop = .bit_or; }
-                                    case .xor_assign: { bop = .bit_xor; }
-                                    case .shl_assign: { bop = .shl; }
-                                    case .shr_assign: { bop = .shr; }
-                                    else: { bop = .add; }
-                                }
-                                br := self.evalBinaryVals(bop, cur, vr.val);
+                                br := self.evalBinaryVals(compoundBinOp(asg.op), cur, vr.val);
                                 if br.flow != .normal { return br; }
                                 nv = br.val;
                             }
@@ -10677,8 +11166,6 @@ sema_ct :: scope {
                             return EvalResult{ val = EvalVal{ kind = .void_v } };
                         }
                         case .cell: |pl| {
-                            vr := self.evalNode(modId, scopeId, asg.value, env);
-                            if vr.flow != .normal { return vr; }
                             match tree.nodes.items[asg.target as i64].data {
                                 case .identifier: |idIdx| { self.clearProvenPresent(tree.identifiers.items[idIdx as i64].name); }
                                 else: {}
@@ -10705,21 +11192,7 @@ sema_ct :: scope {
                             }
                             if !self.touchCell(pl, .read) { return EvalResult{ flow = .failed }; }
                             if !self.touchCell(pl, .write) { return EvalResult{ flow = .failed }; }
-                            bop : ast.BinOp = .add;
-                            match asg.op {
-                                case .add_assign: { bop = .add; }
-                                case .sub_assign: { bop = .sub; }
-                                case .mul_assign: { bop = .mul; }
-                                case .div_assign: { bop = .div; }
-                                case .mod_assign: { bop = .mod; }
-                                case .and_assign: { bop = .bit_and; }
-                                case .or_assign: { bop = .bit_or; }
-                                case .xor_assign: { bop = .bit_xor; }
-                                case .shl_assign: { bop = .shl; }
-                                case .shr_assign: { bop = .shr; }
-                                else: { bop = .add; }
-                            }
-                            br := self.evalBinaryVals(bop, self.cells.items[pl], vr.val);
+                            br := self.evalBinaryVals(compoundBinOp(asg.op), self.cells.items[pl], vr.val);
                             if br.flow != .normal { return br; }
                             nv := br.val;
                             if pt := self.cells.items[pl].typeId {

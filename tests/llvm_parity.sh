@@ -1448,6 +1448,17 @@ for src in \
     examples/memory/two-fibers-on-two-threads-allocate-from-one-arena.sx \
     examples/protocols/a-compile-time-re-erasure-dispatches-through-the-vtable-it-finds.sx \
     examples/comptime/comptime-memcpy-respects-array-element-stride.sx \
+    examples/comptime/any-to-string-renders-a-string-and-a-float-at-compile-time.sx \
+    examples/comptime/a-union-member-read-at-compile-time-gives-the-bytes-another-member-wrote.sx \
+    examples/comptime/an-address-of-a-narrow-union-member-at-compile-time-keeps-the-wider-bytes.sx \
+    examples/comptime/a-narrow-union-member-store-at-compile-time-keeps-the-bytes-after-it.sx \
+    examples/comptime/a-union-member-store-at-compile-time-does-not-read-the-member-held-before.sx \
+    examples/comptime/a-union-member-store-at-compile-time-can-take-its-value-from-another-member.sx \
+    examples/comptime/a-field-store-into-a-union-member-at-compile-time-does-not-read-the-member-held-before.sx \
+    examples/comptime/a-field-store-into-a-union-member-at-compile-time-can-take-its-value-from-another-member.sx \
+    examples/comptime/a-property-setter-at-compile-time-evaluates-its-receiver-before-its-value.sx \
+    examples/comptime/a-field-store-at-compile-time-evaluates-its-value-then-its-target-once.sx \
+    examples/comptime/a-property-setter-on-a-union-member-at-compile-time-can-take-its-value-from-another-member.sx \
     "$work/boot_rt_checks.sx"; do
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/rt_zig_${rid}" >/dev/null
