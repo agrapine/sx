@@ -1563,6 +1563,36 @@ for src in \
     rt_ok=$((rt_ok + 1))
 done
 
+# Compile-time calls, reflection, lexical scope and typed memory: the output of
+# the build, the output of the program and its exit status match the Zig compiler.
+for src in \
+    examples/comptime/0647-comptime-pointee-reflection.sx; do
+    rid="stage_$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
+    for comp in zig boot; do
+        if [ "$comp" = "zig" ]; then
+            build_cmd=("$SX_BIN" build --opt 0)
+        else
+            build_cmd=("$work/sx-boot" build --no-cache --opt 0)
+        fi
+        if ! SX_STDLIB_PATH="$ROOT/library" "${build_cmd[@]}" "$src" -o "$work/${rid}_${comp}" > "$work/${rid}_${comp}.build" 2> "$work/${rid}_${comp}.build_err"; then
+            echo "FAIL compile-time parity [$src]: $comp build failed: $(head -n 3 "$work/${rid}_${comp}.build_err" | tr '\n' ' ')" >&2
+            exit 1
+        fi
+        set +e
+        "$work/${rid}_${comp}" > "$work/${rid}_${comp}.out" 2> "$work/${rid}_${comp}.err"
+        echo "$?" > "$work/${rid}_${comp}.rc"
+        set -e
+    done
+    for part in build out err rc; do
+        if ! cmp -s "$work/${rid}_zig.$part" "$work/${rid}_boot.$part"; then
+            echo "FAIL compile-time parity [$src]: $part differs from Zig" >&2
+            diff -u "$work/${rid}_zig.$part" "$work/${rid}_boot.$part" >&2 || true
+            exit 1
+        fi
+    done
+    rt_ok=$((rt_ok + 1))
+done
+
 # A `@run` calls a C function of the process that runs the compiler.
 for src in \
     examples/comptime/a-run-calls-a-c-function-with-three-fixed-arguments-and-a-variadic-one.sx \
