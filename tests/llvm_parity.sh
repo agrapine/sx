@@ -1427,6 +1427,7 @@ for src in \
     examples/concurrency/an-event-wait-whose-deadline-passed-marks-no-waiter.sx \
     examples/memory/two-fibers-on-two-threads-allocate-from-one-arena.sx \
     examples/protocols/a-compile-time-re-erasure-dispatches-through-the-vtable-it-finds.sx \
+    examples/comptime/comptime-memcpy-respects-array-element-stride.sx \
     "$work/boot_rt_checks.sx"; do
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/rt_zig_${rid}" >/dev/null
