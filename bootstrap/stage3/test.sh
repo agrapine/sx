@@ -160,7 +160,9 @@ for bad in \
     'main :: () -> i64 { break; return 0; }' \
     'main :: () { a : [2]i64 = .[1, 2]; for x, i in a { } }' \
     'main :: () -> i64 { t := .{ 10, 20 }; return t.0; }' \
-    'main :: () -> i64 { return { if true then 1 }; }'
+    'main :: () -> i64 { return { if true then 1 }; }' \
+    'mv :: () -> ?u32 { return 9; } main :: () -> i64 { v : u32 = 2; x := if v > 1 then v else mv(); return 0; }' \
+    'mv :: () -> ?u32 { return 9; } main :: () -> i64 { v : u32 = 2; x := if v > 1 then v else if v > 0 then mv() else v; return 0; }'
 do
     set +e
     printf '%s\n' "$bad" | "$WORK/sx3" > "$WORK/bad.elf" 2>/dev/null
