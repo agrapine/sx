@@ -897,7 +897,7 @@ check_reject "callable_sig_mismatch" "examples/errors/callable-impl-call-signatu
 check_reject "box_labeled_mismatch" "$NEG/box_labeled_mismatch.sx" "return type: required 'string', impl 'i64'"
 check_reject "plain_tail_void"     "$NEG/plain_tail_void.sx" "mismatched return type"
 check_reject "return_binder_anon_mismatch" "examples/protocols/erasure-refuses-return-binder-mismatch-from-anon-local.sx" ":10:10: error: 'W' does not implement interface 'View': method 'area' has a mismatched signature — return type: required 'i64', impl 'string'"
-check_reject "unannotated_anon_return" "$NEG/unannotated_anon_return.sx" ":5:63: error: cannot return a value from a void function"
+check_reject "unannotated_anon_return" "$NEG/unannotated_anon_return.sx" ":6:43: error: 'W' does not implement interface 'View': method 'area' has a mismatched signature — return type: required 'i64', impl 'string'"
 check_reject "dead_inline_if_void_return" "$NEG/dead_inline_if_void_return.sx" ":6:43: error: 'W' does not implement interface 'View': method 'area' has a mismatched signature — return type: required 'i64', impl 'void'"
 check_reject "box_take_param_mismatch" "$NEG/box_take_param_mismatch.sx" "parameter 'x': required 'string', impl 'i64'"
 check_reject "iface_bound_param_mismatch" "examples/protocols/interface-bound-refuses-parameter-type-mismatch.sx" "'Show' does not satisfy the bound 'NeedInt' on '\$T'"
