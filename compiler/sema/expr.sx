@@ -3862,6 +3862,20 @@ sema_expr :: scope {
         return true;
     }
 
+    // The address and type of the member of union `unionTy` at `slot` that
+    // `name` names: a direct member, or a member that an anonymous struct arm
+    // promotes.
+    private unionMemberSlot :: (ctx: *sema_ctx.SemaCtx, slot: u32, unionTy: u32, name: string) -> sema_ctx.TargetSlot {
+        tt := *ctx.irMod.types;
+        if fIdx := sema_types.findUnionField(tt, unionTy, name) {
+            fty := tt.types.items[unionTy as i64].fields.items[fIdx as i64].ty;
+            return sema_ctx.TargetSlot{ ptr = ctx.builder.unionGep(tt.pointerTo(fty), slot, fIdx, unionTy), ty = fty };
+        }
+        pf := sema_types.findPromotedUnionField(tt, unionTy, name)?!;
+        arm := ctx.builder.unionGep(tt.pointerTo(pf.memberTy), slot, pf.memberIdx, unionTy);
+        return sema_ctx.TargetSlot{ ptr = ctx.builder.structGep(tt.pointerTo(pf.subTy), arm, pf.subIdx, pf.memberTy), ty = pf.subTy };
+    }
+
     private lowerStructLiteral :: (ctx: *sema_ctx.SemaCtx, idx: u32, expectedTy: ?u32, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
         dest := ctx.takeTargetSlot();
         scopeId := ctx.fnState.scopeId;
@@ -4082,34 +4096,34 @@ sema_expr :: scope {
         }
 
         if tk == .union_ty {
-            if sl.field_inits.len > 1 {
-                ctx.setErrAt(modId, nid, concat("a union literal may set only one member of ", ctx.irMod.types.formatTypeName(targetTy)));
+            names := List(?string).withCapacity(sl.field_inits.len as i64);
+            defer names.deinit();
+            ni : u32 = 0;
+            while ni < sl.field_inits.len {
+                names.append(tree.fieldInits.items[(sl.field_inits.start + ni) as i64].name);
+                ni += 1;
+            }
+            if msg := sema_types.unionLiteralError(*ctx.irMod.types, targetTy, names.items) {
+                ctx.setErrAt(modId, nid, msg);
                 return null;
             }
             into := sema_coerce.slotFor(ctx, dest, targetTy);
             slot := into ?? ctx.builder.alloca(targetTy);
             ctx.builder.store(slot, ctx.builder.constNull(targetTy), targetTy);
-            if sl.field_inits.len > 0 {
-                fin := tree.fieldInits.items[sl.field_inits.start as i64];
-                fIdx : u32 = 0;
-                if fnm := fin.name {
-                    fIdx = sema_types.findUnionField(*ctx.irMod.types, targetTy, fnm) ?? {
-                        ctx.setErrAt(modId, nid, concat("unknown union field: ", fnm));
-                        return null;
-                    };
+            fi : u32 = 0;
+            while fi < sl.field_inits.len {
+                fin := tree.fieldInits.items[(sl.field_inits.start + fi) as i64];
+                ms := unionMemberSlot(ctx, slot, targetTy, fin.name?!);
+                if ms.ty != ir_types.TYPE_VOID and sema_coerce.initializesInPlace(ctx, modId, fin.value) {
+                    ctx.fnState.targetSlot = ms;
                 }
-                fty := ctx.irMod.types.types.items[targetTy as i64].fields.items[fIdx as i64].ty;
-                pF := ctx.irMod.types.pointerTo(fty);
-                gep := ctx.builder.unionGep(pF, slot, fIdx, targetTy);
-                if fty != ir_types.TYPE_VOID and sema_coerce.initializesInPlace(ctx, modId, fin.value) {
-                    ctx.fnState.targetSlot = sema_ctx.TargetSlot{ ptr = gep, ty = fty };
-                }
-                fvOpt := lowerExpr(ctx, fin.value, fty);
+                fvOpt := lowerExpr(ctx, fin.value, ms.ty);
                 ctx.fnState.targetSlot = null;
                 fv := fvOpt ?? return null;
                 if fv.diverged or ctx.builder.isDead() { return fv; }
-                fc := sema_coerce.coerceVal(ctx, fv, fty, modId, fin.value) ?? return null;
-                ctx.builder.store(gep, fc.ref, fty);
+                fc := sema_coerce.coerceVal(ctx, fv, ms.ty, modId, fin.value) ?? return null;
+                ctx.builder.store(ms.ptr, fc.ref, ms.ty);
+                fi += 1;
             }
             if ib := sl.init_block {
                 if !runInitBlock(ctx, slot, targetTy, ib, sl.init_block_self ?? "self", modId, nid) { return null; }
@@ -5197,16 +5211,14 @@ sema_expr :: scope {
         }
 
         if tk == .union_ty {
-            if bk.stmts.len > 1 {
-                ctx.setErrAt(modId, nid, concat("a union literal may set only one member of ", ctx.irMod.types.formatTypeName(targetTy)));
-                return null;
-            }
-            into := sema_coerce.slotFor(ctx, dest, targetTy);
-            slot := into ?? ctx.builder.alloca(targetTy);
-            ctx.builder.store(slot, ctx.builder.constNull(targetTy), targetTy);
-            if bk.stmts.len > 0 {
-                sn := tree.nodeIds.items[bk.stmts.start as i64];
-                fIdx : u32 = 0;
+            names := List(?string).withCapacity(bk.stmts.len as i64);
+            defer names.deinit();
+            vals := List(ast.NodeId).withCapacity(bk.stmts.len as i64);
+            defer vals.deinit();
+            si : u32 = 0;
+            while si < bk.stmts.len {
+                sn := tree.nodeIds.items[(bk.stmts.start + si) as i64];
+                fname : ?string = null;
                 valN := sn;
                 match tree.nodes.items[sn as i64].data {
                     case .assignment: |asgIdx| {
@@ -5214,11 +5226,7 @@ sema_expr :: scope {
                         if asg.op == .assign {
                             match tree.nodes.items[asg.target as i64].data {
                                 case .identifier: |idIdx| {
-                                    fnm := tree.identifiers.items[idIdx as i64].name;
-                                    fIdx = sema_types.findUnionField(*ctx.irMod.types, targetTy, fnm) ?? {
-                                        ctx.setErrAt(modId, nid, concat("unknown union field: ", fnm));
-                                        return null;
-                                    };
+                                    fname = tree.identifiers.items[idIdx as i64].name;
                                     valN = asg.value;
                                 }
                                 else: {}
@@ -5227,18 +5235,31 @@ sema_expr :: scope {
                     }
                     else: {}
                 }
-                fty := ctx.irMod.types.types.items[targetTy as i64].fields.items[fIdx as i64].ty;
-                pF := ctx.irMod.types.pointerTo(fty);
-                gep := ctx.builder.unionGep(pF, slot, fIdx, targetTy);
-                if fty != ir_types.TYPE_VOID and sema_coerce.initializesInPlace(ctx, modId, valN) {
-                    ctx.fnState.targetSlot = sema_ctx.TargetSlot{ ptr = gep, ty = fty };
+                names.append(fname);
+                vals.append(valN);
+                si += 1;
+            }
+            if msg := sema_types.unionLiteralError(*ctx.irMod.types, targetTy, names.items) {
+                ctx.setErrAt(modId, nid, msg);
+                return null;
+            }
+            into := sema_coerce.slotFor(ctx, dest, targetTy);
+            slot := into ?? ctx.builder.alloca(targetTy);
+            ctx.builder.store(slot, ctx.builder.constNull(targetTy), targetTy);
+            vi : i64 = 0;
+            while vi < vals.len {
+                valN := vals.items[vi];
+                ms := unionMemberSlot(ctx, slot, targetTy, names.items[vi]?!);
+                if ms.ty != ir_types.TYPE_VOID and sema_coerce.initializesInPlace(ctx, modId, valN) {
+                    ctx.fnState.targetSlot = ms;
                 }
-                fvOpt := lowerExpr(ctx, valN, fty);
+                fvOpt := lowerExpr(ctx, valN, ms.ty);
                 ctx.fnState.targetSlot = null;
                 fv := fvOpt ?? return null;
                 if fv.diverged or ctx.builder.isDead() { return fv; }
-                fc := sema_coerce.coerceVal(ctx, fv, fty, modId, valN) ?? return null;
-                ctx.builder.store(gep, fc.ref, fty);
+                fc := sema_coerce.coerceVal(ctx, fv, ms.ty, modId, valN) ?? return null;
+                ctx.builder.store(ms.ptr, fc.ref, ms.ty);
+                vi += 1;
             }
             if ib := jux.init_block {
                 if !runInitBlock(ctx, slot, targetTy, ib, jux.init_block_self ?? "self", modId, nid) { return null; }

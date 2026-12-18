@@ -1459,6 +1459,7 @@ for src in \
     examples/comptime/a-property-setter-at-compile-time-evaluates-its-receiver-before-its-value.sx \
     examples/comptime/a-field-store-at-compile-time-evaluates-its-value-then-its-target-once.sx \
     examples/comptime/a-property-setter-on-a-union-member-at-compile-time-can-take-its-value-from-another-member.sx \
+    examples/types/0194-types-union-literal-init.sx \
     "$work/boot_rt_checks.sx"; do
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/rt_zig_${rid}" >/dev/null
@@ -1467,6 +1468,23 @@ for src in \
     bout="$("$work/rt_boot_${rid}")"
     if [ "$zout" != "$bout" ]; then
         echo "FAIL sx-boot runtime parity [$src]: zig=$zout boot=$bout" >&2
+        exit 1
+    fi
+    rt_ok=$((rt_ok + 1))
+done
+
+for d_src in \
+    examples/diagnostics/1191-diagnostics-union-literal-overlap.sx \
+    examples/diagnostics/a-positional-union-literal-is-an-error.sx; do
+    set +e
+    zig_diag="$("$SX_BIN" ir --opt 0 "$d_src" 2>&1 >/dev/null | \
+        awk '/^error: /{msg=substr($0,8)} /^  --> /{print substr($0,7) ": error: " msg}')"
+    boot_diag="$(SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll "$d_src" -o "$work/union_diag.ll" 2>&1)"
+    boot_diag_rc=$?
+    set -e
+    if [ "$boot_diag_rc" -eq 0 ] || [ -z "$zig_diag" ] || [ "sx-boot: $zig_diag" != "$boot_diag" ]; then
+        echo "FAIL sx-boot union literal diagnostics ($d_src): rc=$boot_diag_rc, differ from Zig" >&2
+        diff -u <(printf '%s\n' "sx-boot: $zig_diag") <(printf '%s\n' "$boot_diag") >&2 || true
         exit 1
     fi
     rt_ok=$((rt_ok + 1))
