@@ -1673,7 +1673,13 @@ for src in \
     examples/protocols/a-compile-time-call-in-a-dispatched-method-fills-the-slot-of-another-vtable.sx \
     examples/comptime/inlined-body-names-its-own-scope.sx \
     examples/comptime/0899-comptime-method-call-boundaries.sx \
-    examples/comptime/a-variant-argument-of-a-compile-time-enum-parameter-keeps-its-run-time-payload.sx; do
+    examples/comptime/a-variant-argument-of-a-compile-time-enum-parameter-keeps-its-run-time-payload.sx \
+    examples/comptime/a-math-builtin-on-a-vector-at-compile-time-works-on-each-lane.sx \
+    examples/comptime/bit-not-of-a-bool-vector-at-compile-time-flips-each-lane.sx \
+    examples/comptime/simd-select-min-max-and-reductions-run-at-compile-time.sx \
+    examples/basic/a-byte-of-a-string-that-a-by-value-capture-holds-is-addressable.sx \
+    examples/comptime/an-argument-to-an-optional-generic-parameter-at-compile-time-is-present.sx \
+    examples/comptime/a-method-call-with-an-interface-first-parameter-borrows-the-receiver-at-compile-time.sx; do
     rid="stage_$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     for comp in zig boot; do
         if [ "$comp" = "zig" ]; then
