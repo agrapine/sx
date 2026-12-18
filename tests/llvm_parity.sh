@@ -1576,6 +1576,7 @@ for src in \
     examples/comptime/the-arm-of-if-comptime-active-calls-a-compile-time-only-intrinsic.sx \
     examples/comptime/the-getter-of-the-comptime-scope-reads-through-a-scope-alias.sx \
     examples/errors/1034-errors-interp-frames.sx \
+    examples/errors/a-run-constant-before-a-run-statement-takes-the-first-root-frame-number.sx \
     examples/types/modeled-conversion-views.sx \
     examples/closures/a-closure-of-a-function-pointer-constant-is-a-compile-time-constant.sx \
     examples/modules/0738-modules-comptime-arg-caller-context.sx \
