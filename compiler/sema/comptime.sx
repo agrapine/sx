@@ -529,6 +529,74 @@ sema_ct :: scope {
         return false;
     }
 
+    // Whether the initializer `nid` of a `::` local is a constant form: it
+    // calls nothing but a variant constructor, and a lambda in it names no
+    // environment value that is not one.
+    private isConstantInit :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
+        match tree.nodes.items[nid as i64].data {
+            case .int_literal: |_| return true;
+            case .float_literal: |_| return true;
+            case .bool_literal: |_| return true;
+            case .string_literal: |_| return true;
+            case .char_literal: |_| return true;
+            case .null_literal: return true;
+            case .enum_literal: |_| return true;
+            case .identifier: |_| return true;
+            case .field_access: |idx| return isConstantInit(tree, tree.fieldAccesses.items[idx as i64].object);
+            case .index_expr: |idx| {
+                ix := tree.indexExprs.items[idx as i64];
+                return isConstantInit(tree, ix.object) and isConstantInit(tree, ix.index);
+            }
+            case .unary_op: |idx| return isConstantInit(tree, tree.unaryOps.items[idx as i64].operand);
+            case .binary_op: |idx| {
+                bo := tree.binaryOps.items[idx as i64];
+                return isConstantInit(tree, bo.lhs) and isConstantInit(tree, bo.rhs);
+            }
+            case .null_coalesce: |idx| {
+                nc := tree.nullCoalesces.items[idx as i64];
+                return isConstantInit(tree, nc.lhs) and isConstantInit(tree, nc.rhs);
+            }
+            case .cast_expr: |idx| return isConstantInit(tree, tree.castExprs.items[idx as i64].operand);
+            case .array_literal: |idx| return allConstantInits(tree, tree.arrayLiterals.items[idx as i64].elements);
+            case .struct_literal: |idx| {
+                sl := tree.structLiterals.items[idx as i64];
+                if sl.init_block != null { return false; }
+                fi : u32 = 0;
+                while fi < sl.field_inits.len {
+                    if !isConstantInit(tree, tree.fieldInits.items[(sl.field_inits.start + fi) as i64].value) { return false; }
+                    fi += 1;
+                }
+                return true;
+            }
+            case .call: |idx| {
+                ca := tree.calls.items[idx as i64];
+                match tree.nodes.items[ca.callee as i64].data {
+                    case .enum_literal: |_| return allConstantInits(tree, ca.args);
+                    else: return false;
+                }
+            }
+            case .lambda: |idx| {
+                lam := tree.lambdas.items[idx as i64];
+                ei : u32 = 0;
+                while ei < lam.env.len {
+                    if !isConstantInit(tree, tree.envFields.items[(lam.env.start + ei) as i64].value) { return false; }
+                    ei += 1;
+                }
+                return true;
+            }
+            else: return false;
+        }
+    }
+
+    private allConstantInits :: (tree: *ast.Ast, nodes: ast.SliceRange) -> bool {
+        i : u32 = 0;
+        while i < nodes.len {
+            if !isConstantInit(tree, tree.nodeIds.items[(nodes.start + i) as i64]) { return false; }
+            i += 1;
+        }
+        return true;
+    }
+
     // Whether a call of `fd` inlines its body: `fd` takes a compile-time value
     // parameter. Such a call has no frame of its own.
     private inlinesAtCall :: (tree: *ast.Ast, fd: ast.FnDecl) -> bool {
@@ -744,6 +812,12 @@ sema_ct :: scope {
         // The name of each sx function that the evaluation is in, outermost
         // first: what `trace.printInterpreterFrames` prints.
         callFrames: List(string) = .{};
+        // The locals of the function whose body holds the `@run`, outermost
+        // first.
+        enclosingLocals: List(sema_ctx.LocalVar) = .{};
+        // The bindings that the `@run` expression reads in the scope of the
+        // enclosing function.
+        rootEnv: ?*List(Binding) = null;
         depth: u32 = 0;
         steps: i64 = 0;
         maxSteps: i64 = MAX_VM_STEPS;
@@ -774,6 +848,7 @@ sema_ct :: scope {
             self.ownTraceFrames.deinit();
             self.traceFrames.deinit();
             self.callFrames.deinit();
+            self.enclosingLocals.deinit();
         }
 
         resolveTraceRingLayout :: (self: *Evaluator) -> ?TraceRingLayout {
@@ -7525,6 +7600,40 @@ sema_ct :: scope {
             return EvalResult{ val = EvalVal{ kind = .void_v } };
         }
 
+        // The value of the local constant `nm` of the enclosing function, from
+        // its initializer when that is a constant form. A local function is
+        // its function. Null when `nm` is no such local.
+        evalEnclosingConst :: (self: *Evaluator, nm: string, env: *List(Binding)) -> ?EvalResult {
+            li := self.enclosingLocals.len;
+            while li > 0 {
+                li -= 1;
+                lv := self.enclosingLocals.items[li];
+                if !slice.equal(lv.name, nm) { continue; }
+                if ld := lv.localDecl {
+                    if ld.kind == .fn_d {
+                        return EvalResult{ val = EvalVal{ kind = .fn_v, structModId = ld.modId, structScopeId = ld.scopeId, structNodeId = ld.nodeId, strVal = nm } };
+                    }
+                    return null;
+                }
+                ci := lv.constInit ?? return null;
+                if !isConstantInit(self.ctx.treeOf(ci.modId), ci.nodeId) { return null; }
+                self.enclosingLocals.items[li].constInit = null;
+                r := self.evalNode(ci.modId, ci.scopeId, ci.nodeId, env);
+                self.enclosingLocals.items[li].constInit = ci;
+                if r.flow != .normal { return r; }
+                v := r.val;
+                if lt := lv.ty {
+                    if v.kind != .fn_v {
+                        v = self.evalCoerceVal(v, lt);
+                        if self.errMsg != null { return EvalResult{ flow = .failed }; }
+                    }
+                }
+                env.append(Binding{ name = nm, cellId = self.allocCell(v) });
+                return EvalResult{ val = self.cloneVal(v) };
+            }
+            return null;
+        }
+
         // `@convert(T, v)` or `@convert(T, v, alloc)`: the `convert` method of
         // the `impl Into(T)` for the type of `v`, called with `v`, and with the
         // allocator also in the context of the call.
@@ -11228,6 +11337,11 @@ sema_ct :: scope {
                     if bt := ir_types.lookupBuiltinType(nm) {
                         return EvalResult{ val = self.makeTypeVal(bt) };
                     }
+                    if re := self.rootEnv {
+                        if re == env {
+                            if er := self.evalEnclosingConst(nm, env) { return er; }
+                        }
+                    }
                     if d := sema_types.resolveDeclName(self.ctx, scopeId, nm, false) {
                         if fd := sema_types.followDeclAlias(self.ctx, d) {
                             if fd.kind == .const_d and self.ctx.syms.isAliasBlockedByOrder(fd) {
@@ -13040,6 +13154,21 @@ sema_ct :: scope {
                                     return self.instantiateGenericType(cv, modId, scopeId, ca.args, env);
                                 }
                             }
+                            if re := self.rootEnv {
+                                if re == env {
+                                    if er := self.evalEnclosingConst(nm, env) {
+                                        if er.flow != .normal { return er; }
+                                        if er.val.kind == .fn_v {
+                                            if er.val.boolVal {
+                                                return self.evalCallLambda(er.val, modId, scopeId, ca.args, env);
+                                            }
+                                            if fnN := er.val.structNodeId {
+                                                return self.evalCallFn(er.val.structModId, er.val.structScopeId, fnN, modId, scopeId, nid, ca.args, er.val.envCell, env, null);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             if d := sema_types.resolveDeclName(self.ctx, scopeId, nm, false) {
                                 if fd := sema_types.followDeclAlias(self.ctx, d) {
                                     if fd.kind == .fn_d {
@@ -14044,6 +14173,7 @@ sema_ct :: scope {
 
         // Seed evaluator substitution and comptime locals when invoked inside an active function body.
         if ctx.fnState.active {
+            ev.rootEnv = *env;
             ev.currentSubst = ctx.fnState.subst.clone();
             si : i64 = 0;
             while si < ctx.fnState.subst.items.len {
@@ -14067,6 +14197,7 @@ sema_ct :: scope {
             li : i64 = 0;
             while li < ctx.fnState.locals.len {
                 lv := ctx.fnState.locals.items[li];
+                ev.enclosingLocals.append(lv);
                 match lv.comptimeVal {
                     case .none: {}
                     else: {
