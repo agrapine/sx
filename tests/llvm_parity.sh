@@ -1445,6 +1445,23 @@ for src in \
     examples/concurrency/a-blocking-call-of-a-fiber-runs-on-a-pool-thread-while-the-other-fibers-of-its-thread-run.sx \
     examples/concurrency/an-event-wait-whose-deadline-passed-marks-no-waiter.sx \
     examples/memory/two-fibers-on-two-threads-allocate-from-one-arena.sx \
+    examples/generics/0200-generics-generic.sx \
+    examples/memory/0884-memory-closure-free.sx \
+    examples/optionals/0930-optionals-narrowing-indexable-payload.sx \
+    examples/types/0105-types-flags.sx \
+    examples/types/0122-types-flags.sx \
+    examples/types/0129-types-tuple-operators.sx \
+    examples/types/2317-types-any-global.sx \
+    examples/types/2327-types-is-on-module-global.sx \
+    examples/types/2328-types-value-over-imported-alias.sx \
+    examples/types/2377-types-slice-literal-elements-coerce.sx \
+    examples/types/2394-types-any-global-constants.sx \
+    examples/types/2825-types-array-literal-element-order.sx \
+    examples/basic/bitwise-builtins-and-runtime-ops.sx \
+    examples/protocols/1961-protocols-comptime-probe.sx \
+    examples/comptime/run-waits-for-a-later-group-to-declare-a-name-an-interface-method-with-no-return-type-reads.sx \
+    examples/types/0885-types-type-switch-closure.sx \
+    examples/types/a-compare-of-two-vectors-gives-one-bool-for-each-lane.sx \
     examples/protocols/a-compile-time-re-erasure-dispatches-through-the-vtable-it-finds.sx \
     examples/comptime/comptime-memcpy-respects-array-element-stride.sx \
     "$work/boot_rt_checks.sx"; do
