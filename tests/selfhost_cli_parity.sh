@@ -1405,7 +1405,8 @@ else
 fi
 
 # 7l. Compare an Emscripten page: the `emcc` link with the HTML shell of the
-#     library, the cache-busting hash in the page, and the exit of its script.
+#     library, the cache-busting hash in the page, the `emcc` compile of an
+#     `@import c` source, and the exit of each page's script.
 if command -v emcc >/dev/null 2>&1; then
     mkdir -p "$WORK/wasm_checks/zig" "$WORK/wasm_checks/boot"
     printf 'main :: () -> i32 { return 7; }\n' > "$WORK/wasm_checks/ret7.sx"
@@ -1426,15 +1427,34 @@ if command -v emcc >/dev/null 2>&1; then
         echo "FAIL [wasm page]: the page of sx-boot differs from the page of sx" >&2
         exit 1
     fi
+    cat > "$WORK/wasm_checks/api.h" << 'EOF'
+#include <stdlib.h>
+int c_sum(int a, int b);
+EOF
+    cat > "$WORK/wasm_checks/api.c" << 'EOF'
+#include "api.h"
+int c_sum(int a, int b) { return a + b + atoi("35"); }
+EOF
+    cat > "$WORK/wasm_checks/csum.sx" << 'EOF'
+@import c {
+    @include "api.h";
+    @source "api.c";
+};
+main :: () -> i32 { return c_sum(3, 4); }
+EOF
+    (cd "$WORK/wasm_checks/zig" && "$SX_BIN" build --target wasm ../csum.sx >/dev/null 2>&1)
+    (cd "$WORK/wasm_checks/boot" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build --no-cache --target wasm ../csum.sx >/dev/null 2>&1)
     if command -v node >/dev/null 2>&1; then
-        set +e
-        (cd "$WORK/wasm_checks/zig" && node ret7.js); wz_rc=$?
-        (cd "$WORK/wasm_checks/boot" && node ret7.js); wb_rc=$?
-        set -e
-        if [ "$wz_rc" -ne 7 ] || [ "$wb_rc" -ne 7 ]; then
-            echo "FAIL [wasm run]: node exit sx=$wz_rc sx-boot=$wb_rc" >&2
-            exit 1
-        fi
+        for page in ret7:7 csum:42; do
+            set +e
+            (cd "$WORK/wasm_checks/zig" && node "${page%%:*}.js"); wz_rc=$?
+            (cd "$WORK/wasm_checks/boot" && node "${page%%:*}.js"); wb_rc=$?
+            set -e
+            if [ "$wz_rc" -ne "${page##*:}" ] || [ "$wb_rc" -ne "$wz_rc" ]; then
+                echo "FAIL [wasm run ${page%%:*}]: node exit sx=$wz_rc sx-boot=$wb_rc" >&2
+                exit 1
+            fi
+        done
     fi
     set +e
     wasm_run_out="$("$WORK/sx-boot" run --target wasm "$WORK/wasm_checks/ret7.sx" 2>&1)"
@@ -1444,7 +1464,7 @@ if command -v emcc >/dev/null 2>&1; then
         echo "FAIL [wasm run refusal]: rc=$wasm_run_rc out='$wasm_run_out'" >&2
         exit 1
     fi
-    echo "selfhost_cli_parity: Emscripten page (emcc link, shell, hash, node exit) OK"
+    echo "selfhost_cli_parity: Emscripten page (emcc link + C compile, shell, hash, node exit) OK"
 else
     echo "selfhost_cli_parity: Emscripten page skipped (no emcc)"
 fi
