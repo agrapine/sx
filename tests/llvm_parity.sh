@@ -1683,7 +1683,8 @@ for src in \
     examples/comptime/a-tuple-literal-of-names-fills-each-position-at-compile-time.sx \
     examples/comptime/memcmp-at-compile-time-compares-the-bytes-of-wider-elements.sx \
     examples/comptime/comptime-malloc-gives-a-block-at-a-multiple-of-an-alignment-above-4096.sx \
-    examples/comptime/format-at-compile-time-writes-fixed-grouped-and-percent-numbers.sx; do
+    examples/comptime/format-at-compile-time-writes-fixed-grouped-and-percent-numbers.sx \
+    examples/errors/a-try-argument-binds-a-generic-parameter-to-the-value-type-of-the-call.sx; do
     rid="stage_$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     for comp in zig boot; do
         if [ "$comp" = "zig" ]; then
