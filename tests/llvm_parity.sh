@@ -1495,6 +1495,47 @@ for src in \
     rt_ok=$((rt_ok + 1))
 done
 
+# A host call of `@run`: sx-boot on Linux carries no C library and refuses it.
+for src in \
+    examples/comptime/a-run-calls-a-c-function-with-three-fixed-arguments-and-a-variadic-one.sx \
+    examples/comptime/a-run-of-a-shell-command-whose-child-the-kernel-reaped-raises-nochild.sx; do
+    rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
+    if [ "$HOST_OS" = "Linux" ]; then
+        if SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --no-cache "$src" -o "$work/host_boot_${rid}" 2> "$work/host_boot_${rid}.err"; then
+            echo "FAIL sx-boot host call [$src]: a Linux sx-boot built it" >&2
+            exit 1
+        fi
+        grep -q 'a Linux build of the compiler has no host C library' "$work/host_boot_${rid}.err"
+    else
+        SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/host_zig_${rid}" >/dev/null
+        SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --no-cache "$src" -o "$work/host_boot_${rid}" >/dev/null
+        zout="$("$work/host_zig_${rid}")"
+        bout="$("$work/host_boot_${rid}")"
+        if [ "$zout" != "$bout" ] || [ "$bout" != "$(cat "examples/comptime/expected/$(basename "$src" .sx).stdout")" ]; then
+            echo "FAIL sx-boot host call [$src]: zig=$zout boot=$bout" >&2
+            exit 1
+        fi
+    fi
+    rt_ok=$((rt_ok + 1))
+done
+for spec in \
+    "comptime/a-run-that-passes-a-float-to-a-c-function-fails.sx|argument 2 has no host form" \
+    "platform/1654-platform-asm-global-comptime-call.sx|symbol \`my_add\` not found via dlsym" \
+    "diagnostics/2178-diagnostics-body-local-run-execution-bail.sx|symbol \`no_such_sx_comptime_sym\` not found via dlsym"; do
+    IFS='|' read -r rel want <<< "$spec"
+    if [ "$HOST_OS" = "Linux" ]; then want="a Linux build of the compiler has no host C library"; fi
+    rid="$(printf '%s' "$(basename "$rel" .sx)" | tr '/.-' '___')"
+    if SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --no-cache "examples/$rel" -o "$work/host_bad_${rid}" 2> "$work/host_bad_${rid}.err"; then
+        echo "FAIL sx-boot host call [$rel]: sx-boot built it" >&2
+        exit 1
+    fi
+    if ! grep -qF "$want" "$work/host_bad_${rid}.err"; then
+        echo "FAIL sx-boot host call [$rel]: want \"$want\", got: $(cat "$work/host_bad_${rid}.err")" >&2
+        exit 1
+    fi
+    rt_ok=$((rt_ok + 1))
+done
+
 SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll examples/memory/1710-memory-volatile-load-store.sx -o "$work/boot_volatile.ll"
 if ! grep -q 'load volatile' "$work/boot_volatile.ll" || ! grep -q 'store volatile' "$work/boot_volatile.ll"; then
     echo "FAIL sx-boot emit-ll volatile: missing load/store volatile" >&2

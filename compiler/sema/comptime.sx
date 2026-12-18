@@ -2,6 +2,7 @@
 
 @import "compiler/cimport.sx";
 @import "compiler/sema/comptime_fs.sx";
+@import "compiler/sema/host_call.sx";
 @import "compiler/sema/open_set.sx";
 @import "compiler/sema/cpu.sx";
 @import "compiler/sema/interface.sx";
@@ -5125,7 +5126,7 @@ sema_ct :: scope {
             }
 
             if fd.linkage == .extern_link {
-                return self.evalExternCall(fd.name, callModId, callScopeId, argsRange, callerEnv);
+                return self.evalExternCall(fd, fnModId, fnScopeId, callModId, callScopeId, argsRange, callerEnv);
             }
             callTree := self.ctx.treeOf(callModId);
 
@@ -5612,7 +5613,8 @@ sema_ct :: scope {
             return res;
         }
 
-        evalExternCall :: (self: *Evaluator, name: string, callModId: u32, callScopeId: u32, argsRange: ast.SliceRange, env: *List(Binding)) -> EvalResult {
+        evalExternCall :: (self: *Evaluator, fd: ast.FnDecl, fnModId: u32, fnScopeId: u32, callModId: u32, callScopeId: u32, argsRange: ast.SliceRange, env: *List(Binding)) -> EvalResult {
+            name := fd.name;
             callTree := self.ctx.treeOf(callModId);
             if slice.equal(name, "malloc") and argsRange.len >= 1 {
                 sr := self.evalNode(callModId, callScopeId, callTree.nodeIds.items[argsRange.start as i64], env);
@@ -5877,8 +5879,198 @@ sema_ct :: scope {
                 }
                 return self.evalTraceSwap(argVal);
             }
-            self.errMsg = concat("@run cannot call extern function: ", name);
+            return self.evalHostCall(fd, fnModId, fnScopeId, callModId, callScopeId, argsRange, env);
+        }
+
+        // A call of the extern `fd` that no function above models: a call of
+        // the C function of its symbol in the process that runs the compiler.
+        evalHostCall :: (self: *Evaluator, fd: ast.FnDecl, fnModId: u32, fnScopeId: u32, callModId: u32, callScopeId: u32, argsRange: ast.SliceRange, env: *List(Binding)) -> EvalResult {
+            sym := fd.extern_name ?? fd.name;
+            inline if @host.os == .linux {
+                self.errMsg = concat("@run cannot call extern function `", sym, "`: a Linux build of the compiler has no host C library");
+                return EvalResult{ flow = .failed };
+            } else {
+                addr := sema_host.lookup(sym) ?? {
+                    self.errMsg = concat("comptime extern call: symbol `", sym, "` not found via dlsym (target-specific binding called at compile time?)");
+                    return EvalResult{ flow = .failed };
+                };
+                tt := *self.ctx.irMod.types;
+                fnTree := self.ctx.treeOf(fnModId);
+                callTree := self.ctx.treeOf(callModId);
+                sub := sema_ctx.TypeSubst{};
+                defer sub.items.deinit();
+
+                retTy := ir_types.TYPE_VOID;
+                if rt := fd.return_type {
+                    retTy = sema_types.resolveReturnConcreteType(self.ctx, fnModId, fnScopeId, rt, *sub) ?? {
+                        return self.hostCallFail(sym, "its return type does not resolve");
+                    };
+                }
+                if !self.hostReturnMarshals(retTy) {
+                    return self.hostCallFail(sym, concat("a host function cannot give a `", tt.formatTypeName(retTy), "` to compile-time code"));
+                }
+
+                pCount := fd.params.len as i64;
+                fixed := pCount;
+                tailTy : ?u32 = null;
+                if pCount > 0 {
+                    last := fnTree.params.items[(fd.params.start as i64) + pCount - 1];
+                    if last.is_variadic {
+                        fixed = pCount - 1;
+                        sliceTy := sema_types.resolveConcreteType(self.ctx, fnModId, fnScopeId, last.type_expr, *sub) ?? {
+                            return self.hostCallFail(sym, "the type of its variadic parameter does not resolve");
+                        };
+                        tailTy = tt.types.items[sliceTy as i64].elemTy;
+                    }
+                }
+                variadic := fd.is_c_variadic or fixed < pCount;
+                argc := argsRange.len as i64;
+                if argc > sema_host.MAX_ARGS {
+                    return self.hostCallFail(sym, "a host call passes at most 8 arguments");
+                }
+
+                words := List(u64).withCapacity(argc);
+                defer words.deinit();
+                copies := List([:0]u8){};
+                defer {
+                    ci : i64 = 0;
+                    while ci < copies.len {
+                        mem.free(context.allocator, copies.items[ci]);
+                        ci += 1;
+                    }
+                    copies.deinit();
+                }
+                ai : i64 = 0;
+                while ai < argc {
+                    er := self.evalNode(callModId, callScopeId, callTree.nodeIds.items[(argsRange.start as i64) + ai], env);
+                    if er.flow != .normal { return er; }
+                    pTy := tailTy;
+                    if ai < fixed {
+                        p := fnTree.params.items[(fd.params.start as i64) + ai];
+                        pTy = sema_types.resolveConcreteType(self.ctx, fnModId, fnScopeId, p.type_expr, *sub);
+                    }
+                    w := self.hostArgWord(er.val, pTy, *copies) ?? {
+                        buf := List(u8).withCapacity(64);
+                        ir_types.appendStr(*buf, "argument ");
+                        ir_types.appendI64(*buf, ai + 1);
+                        ir_types.appendStr(*buf, " has no host form: a host call takes an integer, a bool, an enum, null or a C string");
+                        return self.hostCallFail(sym, buf.items);
+                    };
+                    words.append(w);
+                    ai += 1;
+                }
+
+                raw := sema_host.call(addr, words.items, fixed, variadic);
+                rv := self.hostReturnVal(raw, retTy) ?? {
+                    return self.hostCallFail(sym, "it gave a host address, which compile-time code cannot hold");
+                };
+                return EvalResult{ val = rv };
+            }
+        }
+
+        hostCallFail :: (self: *Evaluator, sym: string, why: string) -> EvalResult {
+            self.errMsg = concat("comptime extern call `", sym, "`: ", why);
             return EvalResult{ flow = .failed };
+        }
+
+        // Whether `ty` is `[*:0]u8` or `?[*:0]u8`, which a host function reads
+        // or gives as a C string.
+        isHostCString :: (self: *Evaluator, ty: u32) -> bool {
+            tt := *self.ctx.irMod.types;
+            t := ty;
+            if tt.kindOf(t) == .optional { t = tt.types.items[t as i64].elemTy; }
+            if tt.kindOf(t) != .many_pointer { return false; }
+            s := tt.types.items[t as i64].sentinel ?? return false;
+            if s != 0 { return false; }
+            e := tt.types.items[t as i64].elemTy;
+            return e == ir_types.TYPE_U8 or e == ir_types.TYPE_I8;
+        }
+
+        // Whether a host function's return word reads as a value of type `ty`.
+        hostReturnMarshals :: (self: *Evaluator, ty: u32) -> bool {
+            tt := *self.ctx.irMod.types;
+            k := tt.kindOf(ty);
+            if k == .void or k == .noreturn or k == .bool or tt.isInt(ty) { return true; }
+            if k == .enum_ty { return !tt.types.items[ty as i64].hasPayload; }
+            if self.isHostCString(ty) { return true; }
+            if k == .optional {
+                ek := tt.kindOf(tt.types.items[ty as i64].elemTy);
+                return ek == .pointer or ek == .many_pointer;
+            }
+            return k == .pointer or k == .many_pointer;
+        }
+
+        // The value of type `ty` that the return word `raw` of a host function
+        // gives, or null for a host address other than a C string, which is
+        // copied into compile-time memory.
+        hostReturnVal :: (self: *Evaluator, raw: u64, ty: u32) -> ?EvalVal {
+            tt := *self.ctx.irMod.types;
+            k := tt.kindOf(ty);
+            if k == .void or k == .noreturn { return EvalVal{ kind = .void_v }; }
+            if k == .bool { return EvalVal{ kind = .bool_v, boolVal = (raw & 0xFF) != 0, typeId = ir_types.TYPE_BOOL }; }
+            if tt.isInt(ty) {
+                return EvalVal{ kind = .int_v, intVal = castIntWidth(tt, @reinterpret(i64, raw), ty), isUnsigned = tt.isUnsigned(ty), typeId = ty };
+            }
+            if k == .enum_ty {
+                bits := raw;
+                sz := tt.sizeOf(ty) as u64;
+                if sz < 8 { bits = raw & (((1 as u64) << (sz * 8)) - 1); }
+                return EvalVal{ kind = .enum_v, intVal = @reinterpret(i64, bits), typeId = ty };
+            }
+            if raw == 0 { return EvalVal{ kind = .null_v }; }
+            if self.isHostCString(ty) {
+                host := @reinterpret([*]u8, raw);
+                arr := EvalVal{ kind = .agg_v, elemStride = 1 };
+                n : i64 = 0;
+                while host[n] != 0 {
+                    arr.elems.append(self.allocCell(EvalVal{ kind = .int_v, intVal = host[n] as i64, isUnsigned = true, typeId = ir_types.TYPE_U8 }));
+                    n += 1;
+                }
+                arr.elems.append(self.allocCell(EvalVal{ kind = .int_v, intVal = 0, isUnsigned = true, typeId = ir_types.TYPE_U8 }));
+                mpTy := tt.manyPointerTo(ir_types.TYPE_U8, 0);
+                return EvalVal{ kind = .ptr_v, cellId = self.allocCell(arr), ptrOffset = 0, boolVal = true, typeId = mpTy };
+            }
+            return null;
+        }
+
+        // The word a host function receives for `v` at parameter type `ty`, or
+        // null when `v` has no host form. A variadic tail without a type has
+        // no `ty`. A C string goes as a NUL-terminated copy that `copies`
+        // keeps until the call returns.
+        hostArgWord :: (self: *Evaluator, v: EvalVal, tyOpt: ?u32, copies: *List([:0]u8)) -> ?u64 {
+            tt := *self.ctx.irMod.types;
+            if v.kind == .null_v { return 0; }
+            ty := tyOpt ?? {
+                if v.kind == .int_v or v.kind == .enum_v { return @reinterpret(u64, v.intVal); }
+                if v.kind == .bool_v { return if v.boolVal then 1 else 0; }
+                if v.kind == .str_v { return self.hostCStringWord(v, copies); }
+                return null;
+            };
+            k := tt.kindOf(ty);
+            if k == .slice or self.isHostCString(ty) {
+                if k == .slice and tt.types.items[ty as i64].elemTy != ir_types.TYPE_U8 { return null; }
+                return self.hostCStringWord(v, copies);
+            }
+            if tt.isInt(ty) or k == .bool or k == .enum_ty or k == .error_ty {
+                bytes : [8]u8 = ---;
+                sz := self.scalarToLeBytes(v, ty, bytes[0..8]) ?? return null;
+                bits : u64 = 0;
+                bi : i64 = 0;
+                while bi < sz {
+                    bits = bits | ((bytes[bi] as u64) << ((bi * 8) as u64));
+                    bi += 1;
+                }
+                if tt.isInt(ty) { return @reinterpret(u64, castIntWidth(tt, @reinterpret(i64, bits), ty)); }
+                return bits;
+            }
+            return null;
+        }
+
+        hostCStringWord :: (self: *Evaluator, v: EvalVal, copies: *List([:0]u8)) -> ?u64 {
+            s := self.readCStringFromVal(v) ?? return null;
+            z := mem.cloneZ(context.allocator, s);
+            copies.append(z);
+            return @reinterpret(u64, z.ptr);
         }
 
         readCStringFromVal :: (self: *Evaluator, v: EvalVal) -> ?string {
