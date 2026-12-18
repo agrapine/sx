@@ -1484,7 +1484,8 @@ else
 fi
 
 # 7n. Compare a `--self-contained` build, which `zig cc` links: a host
-#     program that runs, and a static x86-64 musl executable.
+#     program that runs, a static x86-64 musl executable, and an `@import c`
+#     source that compiles against the libc headers of that zig.
 if command -v zig >/dev/null 2>&1; then
     mkdir -p "$WORK/self_contained/zig" "$WORK/self_contained/boot"
     cat > "$WORK/self_contained/p.sx" << 'EOF'
@@ -1518,6 +1519,57 @@ for path in sys.argv[1:]:
     assert data[:4] == b"\x7fELF" and e_machine == 62 and e_type in (2, 3), f"{path}: type {e_type} machine {e_machine}"
     assert 3 not in kinds, f"{path}: has PT_INTERP, so it is not static"
 PY
+    # The libc of the headers is the libc of the link: musl for a
+    # `--self-contained` musl build, and glibc for a glibc target that a
+    # bundled zig (`$SX_ZIG`) links.
+    cat > "$WORK/self_contained/libc.h" << 'EOF'
+#include <stdio.h>
+int c_put(int v);
+EOF
+    cat > "$WORK/self_contained/libc.c" << 'EOF'
+#include "libc.h"
+#ifdef __GLIBC__
+#define SX_LIBC "sx-libc-glibc"
+#else
+#define SX_LIBC "sx-libc-musl"
+#endif
+int c_put(int v) { return printf("%s %d\n", SX_LIBC, v); }
+EOF
+    cat > "$WORK/self_contained/cstdio.sx" << 'EOF'
+@import c {
+    @include "libc.h";
+    @source "libc.c";
+};
+main :: () -> i32 {
+    c_put(42);
+    return 0;
+}
+EOF
+    for side in zig boot; do
+        if [ "$side" = zig ]; then exe="$SX_BIN"; else exe="$WORK/sx-boot"; fi
+        if ! (cd "$WORK/self_contained/$side" && CLANG="$CLANG_BIN" "$exe" build --self-contained --target linux-musl ../cstdio.sx -o musl-c > musl-c.log 2>&1); then
+            echo "FAIL [--self-contained musl @import c]: $side: $(cat "$WORK/self_contained/$side/musl-c.log")" >&2
+            exit 1
+        fi
+        if ! (cd "$WORK/self_contained/$side" && SX_ZIG="$(command -v zig)" CLANG="$CLANG_BIN" "$exe" build --target x86_64-linux-gnu ../cstdio.sx -o gnu-c > gnu-c.log 2>&1); then
+            echo "FAIL [SX_ZIG glibc @import c]: $side: $(cat "$WORK/self_contained/$side/gnu-c.log")" >&2
+            exit 1
+        fi
+    done
+    python3 - "$WORK/self_contained/zig" "$WORK/self_contained/boot" << 'PY'
+import os, struct, sys
+for side in sys.argv[1:]:
+    for name, mark, interp in (("musl-c", b"sx-libc-musl", False), ("gnu-c", b"sx-libc-glibc", True)):
+        path = os.path.join(side, name)
+        data = open(path, "rb").read()
+        e_machine = struct.unpack_from("<H", data, 18)[0]
+        e_phoff = struct.unpack_from("<Q", data, 32)[0]
+        e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+        kinds = [struct.unpack_from("<I", data, e_phoff + i * e_phentsize)[0] for i in range(e_phnum)]
+        assert data[:4] == b"\x7fELF" and e_machine == 62, f"{path}: machine {e_machine}"
+        assert (3 in kinds) == interp, f"{path}: PT_INTERP {3 in kinds}, want {interp}"
+        assert mark in data, f"{path}: compiled against other libc headers (no {mark!r})"
+PY
     set +e
     sc_bad_out="$(CLANG="$CLANG_BIN" "$WORK/sx-boot" build --self-contained --target ios-sim "$WORK/self_contained/p.sx" -o "$WORK/self_contained/ios" 2>&1)"
     sc_bad_rc=$?
@@ -1526,7 +1578,7 @@ PY
         echo "FAIL [--self-contained ios]: rc=$sc_bad_rc out='$sc_bad_out'" >&2
         exit 1
     fi
-    echo "selfhost_cli_parity: --self-contained host + musl links OK"
+    echo "selfhost_cli_parity: --self-contained host + musl links, zig libc headers of @import c OK"
 else
     echo "selfhost_cli_parity: --self-contained skipped (no zig)"
 fi
