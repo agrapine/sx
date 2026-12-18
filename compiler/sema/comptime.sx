@@ -6,6 +6,7 @@
 @import "compiler/sema/open_set.sx";
 @import "compiler/sema/cpu.sx";
 @import "compiler/sema/interface.sx";
+@import "compiler/sema/call.sx";
 
 sema_ct :: scope {
     @import "modules/std.sx";
@@ -7523,6 +7524,108 @@ sema_ct :: scope {
             return EvalResult{ val = EvalVal{ kind = .void_v } };
         }
 
+        // `@convert(T, v)` or `@convert(T, v, alloc)`: the `convert` method of
+        // the `impl Into(T)` for the type of `v`, called with `v`, and with the
+        // allocator also in the context of the call.
+        evalConvert :: (self: *Evaluator, modId: u32, scopeId: u32, argsRange: ast.SliceRange, env: *List(Binding)) -> EvalResult {
+            tree := self.ctx.treeOf(modId);
+            typeNodeOpt : ?ast.NodeId = null;
+            valNodeOpt : ?ast.NodeId = null;
+            allocNodeOpt : ?ast.NodeId = null;
+            posSlot : u32 = 0;
+            ai : u32 = 0;
+            while ai < argsRange.len {
+                aNode := tree.nodeIds.items[(argsRange.start + ai) as i64];
+                match tree.nodes.items[aNode as i64].data {
+                    case .named_arg: |naIdx| {
+                        na := tree.namedArgs.items[naIdx as i64];
+                        if slice.equal(na.name, "T") { typeNodeOpt = na.value; }
+                        else if slice.equal(na.name, "v") { valNodeOpt = na.value; }
+                        else if slice.equal(na.name, "alloc") { allocNodeOpt = na.value; }
+                    }
+                    else: {
+                        if posSlot == 0 { typeNodeOpt = aNode; }
+                        else if posSlot == 1 { valNodeOpt = aNode; }
+                        else if posSlot == 2 { allocNodeOpt = aNode; }
+                        posSlot += 1;
+                    }
+                }
+                ai += 1;
+            }
+            typeNode := typeNodeOpt ?? {
+                self.errMsg = "@run: @convert expects a target type argument";
+                return EvalResult{ flow = .failed };
+            };
+            valNode := valNodeOpt ?? {
+                self.errMsg = "@run: @convert expects a value argument";
+                return EvalResult{ flow = .failed };
+            };
+            dstTy := self.resolveTypeArg(modId, scopeId, typeNode, env) ?? {
+                self.errMsg = "@run: @convert expects a type known at compile time";
+                return EvalResult{ flow = .failed };
+            };
+            nid := self.callerNodeId ?? valNode;
+            vr := self.evalNode(modId, scopeId, valNode, env);
+            if vr.flow != .normal { return vr; }
+            srcTy := self.inferValTypeId(vr.val);
+            allocCellOpt : ?i64 = null;
+            if aNode := allocNodeOpt {
+                ar := self.evalNode(modId, scopeId, aNode, env);
+                if ar.flow != .normal { return ar; }
+                allocCellOpt = self.allocCell(self.cloneVal(ar.val));
+            }
+            hit := sema_call.findConvertImpl(self.ctx, modId, dstTy, srcTy, valNode, nid) ?? return EvalResult{ flow = .failed };
+            defer hit.sub.items.deinit();
+            ctxCell := self.ensureContextCell();
+            callCtxCell := ctxCell;
+            allocFieldCell : ?i64 = null;
+            fi : i64 = 0;
+            while fi < self.cells.items[ctxCell].fields.len {
+                fs := self.cells.items[ctxCell].fields.items[fi];
+                if fnm := fs.name {
+                    if slice.equal(fnm, "allocator") {
+                        allocFieldCell = fs.cellId;
+                        break;
+                    }
+                }
+                fi += 1;
+            }
+            if ac := allocCellOpt {
+                callCtxCell = self.allocCell(self.cloneVal(self.cells.items[ctxCell]));
+                ci : i64 = 0;
+                while ci < self.cells.items[callCtxCell].fields.len {
+                    fs := self.cells.items[callCtxCell].fields.items[ci];
+                    if fnm := fs.name {
+                        if slice.equal(fnm, "allocator") {
+                            cur := self.cells.items[fs.cellId];
+                            nv := self.cloneVal(self.cells.items[ac]);
+                            fieldTy := if cur.kind == .iface_v then cur.ifaceTypeId else cur.typeId;
+                            if ft := fieldTy {
+                                nv = self.evalCoerceVal(nv, ft);
+                                if self.errMsg != null { return EvalResult{ flow = .failed }; }
+                            }
+                            self.cells.items[fs.cellId] = nv;
+                            break;
+                        }
+                    }
+                    ci += 1;
+                }
+            } else if afc := allocFieldCell {
+                allocCellOpt = self.allocCell(self.cloneVal(self.cells.items[afc]));
+            }
+            recv := self.allocCell(vr.val);
+            preArgs : [1]i64 = .[0];
+            nPre : i64 = 0;
+            if ac := allocCellOpt {
+                preArgs[0] = ac;
+                nPre = 1;
+            }
+            self.contextStack.append(callCtxCell);
+            res := self.evalCallFnArgs(hit.impModId, hit.impScopeId, hit.fnNodeId, modId, scopeId, nid, ast.SliceRange{}, recv, preArgs[0..nPre], env, *hit.sub);
+            _ = self.contextStack.pop();
+            return res;
+        }
+
         // Appends `s` to the output of the build.
         writeBuildOutput :: (self: *Evaluator, s: string) {
             if cap := self.captureBuf {
@@ -8048,6 +8151,9 @@ sema_ct :: scope {
                 vr := self.evalNode(modId, scopeId, tree.nodeIds.items[argsRange.start], env);
                 if vr.flow != .normal { return vr; }
                 return EvalResult{ val = EvalVal{ kind = .str_v, strVal = self.formatErrorName(vr.val), typeId = ir_types.TYPE_STRING } };
+            }
+            if slice.equal(nm, "@convert") {
+                return self.evalConvert(modId, scopeId, argsRange, env);
             }
             if slice.equal(nm, "__interp_print_frames") and argsRange.len == 0 {
                 n := self.callFrames.len;
