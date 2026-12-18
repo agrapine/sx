@@ -791,7 +791,7 @@ sema_decl :: scope {
                 initConst = sir.ConstVal{ tag = .zeroinit };
             } else {
                 ctx.contextWaitHit = false;
-                match tryBuildConstAggregate(ctx, modId, scopeId, ivNode, gTy) {
+                match buildGlobalInit(ctx, modId, scopeId, ivNode, gTy) {
                     case .ok: |scv| { initConst = scv; }
                     case .needs_opt_init: {
                         initConst = sir.ConstVal{ tag = .zeroinit };
@@ -926,7 +926,7 @@ sema_decl :: scope {
                     if deferredRun {
                         initConst = sir.ConstVal{ tag = .zeroinit };
                     } else {
-                        match tryBuildConstAggregate(ctx, ag.modId, ag.scopeId, ivNode, gTy) {
+                        match buildGlobalInit(ctx, ag.modId, ag.scopeId, ivNode, gTy) {
                             case .ok: |scv| { initConst = scv; }
                             case .needs_opt_init: {
                                 initConst = sir.ConstVal{ tag = .zeroinit };
@@ -1367,6 +1367,169 @@ sema_decl :: scope {
         }
     }
 
+    private ConstSpreadItem :: struct {
+        name: ?string = null;
+        value: ast.NodeId;
+    }
+
+    private ConstSpreadSource :: struct {
+        modId: u32;
+        scopeId: u32;
+        items: List(ConstSpreadItem) = .{};
+        inPlace: bool;
+    }
+
+    // The untyped literal `nid` is, or the one an untyped constant `nid` names
+    // holds: a spread of it folds item by item, at the types of the fields
+    // it fills.
+    private constSpreadSource :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, inPlace: bool) -> ?ConstSpreadSource {
+        tree := ctx.treeOf(modId);
+        match tree.nodes.items[nid].data {
+            case .tuple_literal: |tlIdx| {
+                tl := tree.tupleLiterals.items[tlIdx];
+                if tl.type_expr != null { return null; }
+                src := ConstSpreadSource{ modId = modId, scopeId = scopeId, inPlace = inPlace };
+                ei : u32 = 0;
+                while ei < tl.elements.len {
+                    te := tree.tupleElements.items[tl.elements.start + ei];
+                    src.items.append(ConstSpreadItem{ name = te.name, value = te.value });
+                    ei += 1;
+                }
+                return src;
+            }
+            case .struct_literal: |slIdx| {
+                sl := tree.structLiterals.items[slIdx];
+                if sl.type_expr != null or sl.struct_name != null or sl.init_block != null or sema_expr.literalHasSpread(tree, sl) { return null; }
+                src := ConstSpreadSource{ modId = modId, scopeId = scopeId, inPlace = inPlace };
+                fi : u32 = 0;
+                while fi < sl.field_inits.len {
+                    fin := tree.fieldInits.items[sl.field_inits.start + fi];
+                    src.items.append(ConstSpreadItem{ name = fin.name, value = fin.value });
+                    fi += 1;
+                }
+                return src;
+            }
+            else: {}
+        }
+        if !inPlace { return null; }
+        path := sema_types.extractDotPath(tree, nid) ?? return null;
+        d := sema_types.resolveDeclName(ctx, scopeId, path, false) ?? return null;
+        fd := sema_types.followDeclAlias(ctx, d) ?? return null;
+        if fd.kind != .const_d { return null; }
+        ftree := ctx.treeOf(fd.modId);
+        match ftree.nodes.items[fd.nodeId].data {
+            case .const_decl: |cdIdx| {
+                cd := ftree.constDecls.items[cdIdx];
+                if cd.type_annotation != null { return null; }
+                return constSpreadSource(ctx, fd.modId, fd.scopeId, cd.value, false);
+            }
+            else: return null;
+        }
+    }
+
+    // The field of struct `ty` that a spread item fills: the one it names, else
+    // the positional one at `posIdx`.
+    private constSpreadDst :: (ctx: *sema_ctx.SemaCtx, modId: u32, spreadNode: ast.NodeId, spInner: ast.NodeId, ty: u32, name: ?string, posIdx: *i64) -> ?i64 {
+        tt := *ctx.irMod.types;
+        dst : i64 = 0;
+        if fnm := name {
+            fIdx := sema_types.findStructField(tt, ty, fnm) ?? {
+                ctx.setErrAt(modId, spInner, concat("field '", concat(fnm, concat("' not found on type '", concat(tt.formatTypeName(ty), "'")))));
+                return null;
+            };
+            dst = fIdx as i64;
+        } else {
+            dst = posIdx.*;
+            if dst >= tt.types.items[ty].fields.len {
+                ctx.setErrAt(modId, spreadNode, "too many field initializers in struct literal");
+                return null;
+            }
+            posIdx.* = dst + 1;
+        }
+        if sema_types.isStructFieldPrivate(ctx, ty, dst as u32, modId) {
+            ctx.setErrAt(modId, spInner, "field is private to its declaring file");
+            return null;
+        }
+        return dst;
+    }
+
+    // Writes into `agg`, a constant of struct type `ty`, each field that the
+    // spread of `spInner` gives, widened to the type of the field it fills.
+    private applyConstStructSpread :: (
+        ctx: *sema_ctx.SemaCtx,
+        modId: u32,
+        scopeId: u32,
+        spreadNode: ast.NodeId,
+        spInner: ast.NodeId,
+        ty: u32,
+        subst: *sema_ctx.TypeSubst,
+        agg: *sir.ConstVal,
+        explicitSet: *List(bool),
+        posIdx: *i64,
+        needsOpt: *bool,
+    ) -> bool {
+        tt := *ctx.irMod.types;
+        tr := tt.types.items[ty];
+        if srcOpt := constSpreadSource(ctx, modId, scopeId, spInner, true) {
+            src := srcOpt;
+            defer src.items.deinit();
+            emptySub := sema_ctx.TypeSubst{};
+            srcSubst := if src.inPlace then subst else *emptySub;
+            ei : i64 = 0;
+            while ei < src.items.len {
+                te := src.items.items[ei];
+                dst := constSpreadDst(ctx, modId, spreadNode, spInner, ty, te.name, posIdx) ?? return false;
+                match tryBuildConstAggregateWithSubst(ctx, src.modId, src.scopeId, te.value, tr.fields.items[dst].ty, srcSubst) {
+                    case .ok: |ecv| { agg.elems.items[dst] = ecv; }
+                    case .needs_opt_init: { needsOpt.* = true; }
+                    case .not_const: return false;
+                }
+                explicitSet.items[dst] = true;
+                ei += 1;
+            }
+            return true;
+        }
+        srcTy := inferNodeType(ctx, modId, scopeId, spInner, subst) ?? return false;
+        if tt.kindOf(srcTy) != .struct_ty { return false; }
+        if bsi := ctx.structInfoFor(srcTy) {
+            if bsi.hasPrivateFields {
+                ctx.setErrAt(modId, spreadNode, "cannot spread a struct containing a private field");
+                return false;
+            }
+        }
+        scv := sir.ConstVal{ tag = .zeroinit };
+        match tryBuildConstAggregateWithSubst(ctx, modId, scopeId, spInner, srcTy, subst) {
+            case .ok: |v| { scv = v; }
+            case .needs_opt_init: { needsOpt.* = true; }
+            case .not_const: return false;
+        }
+        btr := tt.types.items[srcTy];
+        bi : i64 = 0;
+        while bi < btr.fields.len {
+            rawName := tt.getString(btr.fields.items[bi].name);
+            sName := if btr.isAnon then sema_expr.spreadFieldName(rawName) else rawName;
+            dst := constSpreadDst(ctx, modId, spreadNode, spInner, ty, sName, posIdx) ?? return false;
+            fcv := if scv.tag == .aggregate and bi < scv.elems.len then scv.elems.items[bi] else sir.ConstVal{ tag = .zeroinit };
+            agg.elems.items[dst] = constWiden(tt, fcv, btr.fields.items[bi].ty, tr.fields.items[dst].ty) ?? return false;
+            explicitSet.items[dst] = true;
+            bi += 1;
+        }
+        return true;
+    }
+
+    // The constant `cv` of type `from` as a constant of type `to`, where `from`
+    // converts to `to` implicitly.
+    private constWiden :: (tt: *ir_types.TypeTable, cv: sir.ConstVal, from: u32, to: u32) -> ?sir.ConstVal {
+        if sema_types.sameType(tt, from, to) or cv.tag == .zeroinit { return cv; }
+        if !sema_types.canImplicitConvert(tt, from, to) { return null; }
+        if tt.isInt(from) and tt.isInt(to) { return cv; }
+        if from == ir_types.TYPE_F32 and to == ir_types.TYPE_F64 and cv.tag == .float {
+            wide := @reinterpret(f32, cv.intVal as u32) as f64;
+            return sir.ConstVal{ tag = .float, intVal = @reinterpret(i64, wide) };
+        }
+        return null;
+    }
+
     private tryBuildConstArrayElems :: (
         ctx: *sema_ctx.SemaCtx,
         modId: u32,
@@ -1426,6 +1589,47 @@ sema_decl :: scope {
         return .ok(agg);
     }
 
+    // The constant a global's initializer `nid` gives: a bare read of a field
+    // of an aggregate constant is not one (`g : i32 = K.x`), a cast of it is.
+    private buildGlobalInit :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, ty: u32) -> ConstAggRes {
+        emptySub := sema_ctx.TypeSubst{};
+        if aggregateConstFieldType(ctx, modId, scopeId, nid, *emptySub) != null { return .not_const; }
+        return tryBuildConstAggregate(ctx, modId, scopeId, nid, ty);
+    }
+
+    // The declared type of the field that `nid` reads of a module constant
+    // holding an aggregate literal (`K.x` of `K :: Point{ … }`), or null when
+    // `nid` is no such read.
+    private aggregateConstFieldType :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, subst: *sema_ctx.TypeSubst) -> ?u32 {
+        tree := ctx.treeOf(modId);
+        object : ast.NodeId = 0;
+        match tree.nodes.items[nid].data {
+            case .field_access: |faIdx| { object = tree.fieldAccesses.items[faIdx].object; }
+            else: return null;
+        }
+        if path := sema_types.extractDotPath(tree, nid) {
+            if sema_types.resolveDeclName(ctx, scopeId, path, false) != null { return null; }
+        }
+        objPath := sema_types.extractDotPath(tree, object) ?? return null;
+        d := sema_types.resolveDeclName(ctx, scopeId, objPath, false) ?? return null;
+        fd := sema_types.followDeclAlias(ctx, d) ?? return null;
+        if fd.kind != .const_d { return null; }
+        ftree := ctx.treeOf(fd.modId);
+        match ftree.nodes.items[fd.nodeId].data {
+            case .const_decl: |cdIdx| {
+                match ftree.nodes.items[ftree.constDecls.items[cdIdx].value].data {
+                    case .struct_literal: |_| {}
+                    case .juxtaposition: |_| {}
+                    case .array_literal: |_| {}
+                    case .tuple_literal: |_| {}
+                    else: return null;
+                }
+            }
+            else: return null;
+        }
+        return inferNodeType(ctx, modId, scopeId, nid, subst);
+    }
+
     tryBuildConstAggregate :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, ty: u32) -> ConstAggRes {
         emptySub := sema_ctx.TypeSubst{};
         return tryBuildConstAggregateWithSubst(ctx, modId, scopeId, nid, ty, *emptySub);
@@ -1478,9 +1682,21 @@ sema_decl :: scope {
             case .block: |bkIdx| {
                 bk := tree.blocks.items[bkIdx];
                 ii : u32 = 0;
+                posIdx : i64 = 0;
                 while ii < bk.stmts.len {
                     sn := tree.nodeIds.items[bk.stmts.start + ii];
-                    idx : i64 = ii as i64;
+                    match tree.nodes.items[sn].data {
+                        case .spread_expr: |spInner| {
+                            if !applyConstStructSpread(ctx, modId, scopeId, sn, spInner, ty, subst, *agg, *explicitSet, *posIdx, *needsOpt) {
+                                return .not_const;
+                            }
+                            ii += 1;
+                            continue;
+                        }
+                        else: {}
+                    }
+                    idx := posIdx;
+                    posIdx += 1;
                     valN := sn;
                     match tree.nodes.items[sn].data {
                         case .assignment: |asgIdx| {
@@ -1717,6 +1933,13 @@ sema_decl :: scope {
                         }
                     }
                 }
+                if ft := aggregateConstFieldType(ctx, modId, scopeId, nid, subst) {
+                    if !sema_types.sameType(tt, ft, ty) and !sema_types.canImplicitConvert(tt, ft, ty) {
+                        tn := tt.formatTypeName(ty);
+                        ctx.setErrAt(modId, nid, concat("cannot implicitly convert '", concat(tt.formatTypeName(ft), concat("' to '", concat(tn, concat("'; use an explicit cast (`as ", concat(tn, "`)")))))));
+                        return .not_const;
+                    }
+                }
             }
             case .unary_op: |uIdx| {
                 uo := tree.unaryOps.items[uIdx as i64];
@@ -1895,6 +2118,22 @@ sema_decl :: scope {
                     }
                     return tryBuildConstArrayElems(ctx, modId, scopeId, nid, ty, elemNodes.items, subst, true);
                 }
+                // A union literal is built in the storage it initializes, once
+                // each value it holds folds.
+                if tr.kind == .union_ty {
+                    ii : u32 = 0;
+                    while ii < sl.field_inits.len {
+                        fin := tree.fieldInits.items[sl.field_inits.start + ii];
+                        fnm := fin.name ?? return .not_const;
+                        fIdx := sema_types.findUnionField(tt, ty, fnm) ?? return .not_const;
+                        match tryBuildConstAggregateWithSubst(ctx, modId, scopeId, fin.value, tr.fields.items[fIdx].ty, subst) {
+                            case .not_const: return .not_const;
+                            else: {}
+                        }
+                        ii += 1;
+                    }
+                    return .needs_opt_init;
+                }
                 if tr.kind != .struct_ty { return .not_const; }
                 if !structLiteralMatchesTargetType(ctx, modId, scopeId, sl, ty, subst) { return .not_const; }
                 nf := tr.fields.len;
@@ -1909,9 +2148,23 @@ sema_decl :: scope {
                     fi += 1;
                 }
                 ii : u32 = 0;
+                posIdx : i64 = 0;
                 while ii < sl.field_inits.len {
                     fin := tree.fieldInits.items[(sl.field_inits.start + ii) as i64];
-                    idx : i64 = ii as i64;
+                    if fin.name == null {
+                        match tree.nodes.items[fin.value].data {
+                            case .spread_expr: |spInner| {
+                                if !applyConstStructSpread(ctx, modId, scopeId, fin.value, spInner, ty, subst, *agg, *explicitSet, *posIdx, *needsOpt) {
+                                    return .not_const;
+                                }
+                                ii += 1;
+                                continue;
+                            }
+                            else: {}
+                        }
+                    }
+                    idx := posIdx;
+                    posIdx += 1;
                     if fnm := fin.name {
                         fIdx := sema_types.findStructField(tt, ty, fnm) ?? return .not_const;
                         idx = fIdx as i64;
