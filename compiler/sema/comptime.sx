@@ -1163,6 +1163,19 @@ sema_ct :: scope {
 
         storeIntoCell :: (self: *Evaluator, dstCell: i64, nv: EvalVal) {
             cur := self.cells.items[dstCell];
+            if cur.kind == .agg_v and nv.kind == .agg_v and cur.fields.len > 0 and nv.fields.len > 0 and self.isUnionVal(cur) and self.isUnionVal(nv) {
+                storage := cur.fields.items[0].cellId;
+                held := self.cells.items[nv.fields.items[0].cellId];
+                if sema_types.sameType(*self.ctx.irMod.types, self.inferValTypeId(self.cells.items[storage]), self.inferValTypeId(held)) {
+                    self.storeIntoCell(storage, held);
+                    return;
+                }
+                self.cells.items[storage] = held;
+                if owner := self.cellGlobalOwner.items[storage] {
+                    self.markCellTreeOwner(storage, owner);
+                }
+                return;
+            }
             if cur.kind == .agg_v and nv.kind == .agg_v and cur.fields.len == nv.fields.len and cur.elems.len == nv.elems.len {
                 fi : i64 = 0;
                 while fi < cur.fields.len {
@@ -1265,7 +1278,18 @@ sema_ct :: scope {
                 fi : i64 = 0;
                 while fi < v.fields.len {
                     fs := v.fields.items[fi];
-                    nc := self.allocCell(self.cloneVal(self.cells.items[fs.cellId]));
+                    // The members of a union share their storage cell, and so
+                    // do the members of its clone.
+                    shared : ?i64 = null;
+                    pi : i64 = 0;
+                    while pi < fi {
+                        if v.fields.items[pi].cellId == fs.cellId {
+                            shared = out.fields.items[pi].cellId;
+                            break;
+                        }
+                        pi += 1;
+                    }
+                    nc := shared ?? self.allocCell(self.cloneVal(self.cells.items[fs.cellId]));
                     out.fields.append(FieldSlot{ name = fs.name, cellId = nc });
                     fi += 1;
                 }
@@ -1561,11 +1585,11 @@ sema_ct :: scope {
                 }
                 case .union_ty: {
                     out := EvalVal{ kind = .agg_v, typeId = tid };
+                    if tr.fields.len == 0 { return out; }
+                    storage := self.allocCell(self.makeZeroValForTypeImpl(tr.fields.items[0].ty, evalFieldDefaults));
                     fi : i64 = 0;
                     while fi < tr.fields.len {
-                        fr := tr.fields.items[fi];
-                        fv := self.makeZeroValForTypeImpl(fr.ty, evalFieldDefaults);
-                        out.fields.append(FieldSlot{ name = tt.getString(fr.name), cellId = self.allocCell(fv) });
+                        out.fields.append(FieldSlot{ name = tt.getString(tr.fields.items[fi].name), cellId = storage });
                         fi += 1;
                     }
                     return out;
@@ -2003,6 +2027,143 @@ sema_ct :: scope {
                 bi += 1;
             }
             return true;
+        }
+
+        // Writes `v`, a value of type `ty`, into `out` as the target lays it
+        // out: scalars little-endian at their field offsets, a pointer as its
+        // synthetic address, a union as the member its storage holds.
+        encodeVal :: (self: *Evaluator, v: EvalVal, ty: u32, out: []u8) -> bool {
+            tt := *self.ctx.irMod.types;
+            tr := tt.types.items[ty as i64];
+            if tr.kind == .struct_ty {
+                if tr.isInterface or v.kind != .agg_v or v.fields.len != tr.fields.len { return false; }
+                fi : i64 = 0;
+                while fi < tr.fields.len {
+                    fr := tr.fields.items[fi];
+                    off := fr.offset as i64;
+                    if !self.encodeVal(self.cells.items[v.fields.items[fi].cellId], fr.ty, out[off .. off + (tt.sizeOf(fr.ty) as i64)]) { return false; }
+                    fi += 1;
+                }
+                return true;
+            }
+            if tr.kind == .array or tr.kind == .vector {
+                if v.kind != .agg_v or v.elems.len != (tr.count as i64) { return false; }
+                esz := tt.sizeOf(tr.elemTy) as i64;
+                ei : i64 = 0;
+                while ei < v.elems.len {
+                    if !self.encodeVal(self.cells.items[v.elems.items[ei]], tr.elemTy, out[ei * esz .. (ei + 1) * esz]) { return false; }
+                    ei += 1;
+                }
+                return true;
+            }
+            if tr.kind == .union_ty {
+                if v.kind != .agg_v or v.fields.len == 0 { return false; }
+                held := self.cells.items[v.fields.items[0].cellId];
+                return self.encodeVal(held, self.inferValTypeId(held), out);
+            }
+            if tr.kind == .slice {
+                ptr := EvalVal{ kind = .null_v };
+                n : i64 = 0;
+                if v.kind == .str_v {
+                    if v.strVal.len > 0 { ptr = EvalVal{ kind = .ptr_v, cellId = self.stringToByteCell(v.strVal), boolVal = true }; }
+                    n = v.strVal.len;
+                } else if v.kind == .slice_v {
+                    if bc := v.backingCell { ptr = EvalVal{ kind = .ptr_v, cellId = bc, ptrOffset = v.ptrOffset, boolVal = true }; }
+                    n = v.sliceLen;
+                } else {
+                    return false;
+                }
+                lenOff := tr.auxOffset as i64;
+                return self.scalarToLeBytes(ptr, tt.manyPointerTo(tr.elemTy, tr.sentinel), out[0..lenOff]) != null and
+                    self.scalarToLeBytes(EvalVal{ kind = .int_v, intVal = n }, tr.auxTy, out[lenOff..]) != null;
+            }
+            return self.scalarToLeBytes(v, ty, out) != null;
+        }
+
+        // The value of type `ty` that `bytes` hold, laid out as `encodeVal`
+        // writes it.
+        decodeVal :: (self: *Evaluator, bytes: []u8, ty: u32) -> ?EvalVal {
+            tt := *self.ctx.irMod.types;
+            tr := tt.types.items[ty as i64];
+            if tr.kind == .struct_ty {
+                if tr.isInterface { return null; }
+                out := self.makeRawStructVal(ty);
+                fi : i64 = 0;
+                while fi < tr.fields.len {
+                    fr := tr.fields.items[fi];
+                    off := fr.offset as i64;
+                    fv := self.decodeVal(bytes[off .. off + (tt.sizeOf(fr.ty) as i64)], fr.ty) ?? return null;
+                    self.cells.items[out.fields.items[fi].cellId] = fv;
+                    fi += 1;
+                }
+                return out;
+            }
+            if tr.kind == .array or tr.kind == .vector {
+                out := self.makeRawZeroValForType(ty);
+                esz := tt.sizeOf(tr.elemTy) as i64;
+                ei : i64 = 0;
+                while ei < out.elems.len {
+                    ev := self.decodeVal(bytes[ei * esz .. (ei + 1) * esz], tr.elemTy) ?? return null;
+                    self.cells.items[out.elems.items[ei]] = ev;
+                    ei += 1;
+                }
+                return out;
+            }
+            if tr.kind == .union_ty {
+                out := self.makeRawZeroValForType(ty);
+                if tr.fields.len > 0 {
+                    mt := tr.fields.items[0].ty;
+                    mv := self.decodeVal(bytes[0 .. tt.sizeOf(mt) as i64], mt) ?? return null;
+                    self.cells.items[out.fields.items[0].cellId] = mv;
+                }
+                return out;
+            }
+            if tr.kind == .enum_ty {
+                ev := self.scalarFromBytes(bytes, ty) ?? return null;
+                return evalCastVal(self.ctx, EvalVal{ kind = .int_v, intVal = ev.intVal }, ty);
+            }
+            if tr.kind == .slice {
+                lenOff := tr.auxOffset as i64;
+                ptr := self.scalarFromBytes(bytes[0..lenOff], tt.manyPointerTo(tr.elemTy, tr.sentinel)) ?? return null;
+                n := self.scalarFromBytes(bytes[lenOff..], tr.auxTy) ?? return null;
+                if ptr.kind == .null_v { return EvalVal{ kind = .slice_v, sliceLen = n.intVal, typeId = ty }; }
+                if ptr.kind != .ptr_v { return null; }
+                return EvalVal{ kind = .slice_v, backingCell = ptr.cellId, ptrOffset = ptr.ptrOffset, sliceLen = n.intVal, typeId = ty };
+            }
+            return self.scalarFromBytes(bytes, ty);
+        }
+
+        isUnionVal :: (self: *Evaluator, v: EvalVal) -> bool {
+            t := v.typeId ?? return false;
+            return self.ctx.irMod.types.kindOf(t) == .union_ty;
+        }
+
+        // The cell of field `fi` of `agg`. Every member of a union shares one
+        // storage cell, which holds the member last accessed; an access to
+        // another member reinterprets the bytes of that one in place.
+        memberCell :: (self: *Evaluator, agg: EvalVal, fi: i64) -> ?i64 {
+            cid := agg.fields.items[fi].cellId;
+            if !self.isUnionVal(agg) { return cid; }
+            tt := *self.ctx.irMod.types;
+            ut := agg.typeId?!;
+            mr := tt.types.items[ut as i64].fields.items[fi];
+            held := self.cells.items[cid];
+            ht := self.inferValTypeId(held);
+            if sema_types.sameType(tt, ht, mr.ty) { return cid; }
+            usz := tt.sizeOf(ut) as i64;
+            hsz := tt.sizeOf(ht) as i64;
+            n := if hsz > usz then hsz else usz;
+            buf := mem.alloc(context.allocator, u8, n);
+            defer mem.free(context.allocator, buf);
+            @memset(buf.ptr, 0, n);
+            if self.encodeVal(held, ht, buf[0..n]) {
+                if mv := self.decodeVal(buf[0 .. tt.sizeOf(mr.ty) as i64], mr.ty) {
+                    self.cells.items[cid] = mv;
+                    return cid;
+                }
+            }
+            self.errMsg = concat("@run: cannot read union member '", concat(tt.getString(mr.name), concat("' from the bytes of a '", concat(tt.formatTypeName(ht), "'"))));
+            return null;
         }
 
         stringToByteCell :: (self: *Evaluator, s: string) -> i64 {
@@ -2446,7 +2607,35 @@ sema_ct :: scope {
                 }
                 return self.makeDefaultStructVal(dstTy);
             }
+            if dk == .union_ty and v.kind == .agg_v {
+                return self.coerceUnionVal(v, dstTy);
+            }
             return evalCastVal(self.ctx, v, dstTy);
+        }
+
+        // A union literal names at most one member, and that member's value
+        // fills the storage every member shares.
+        coerceUnionVal :: (self: *Evaluator, v: EvalVal, dstTy: u32) -> EvalVal {
+            tt := *self.ctx.irMod.types;
+            if vt := v.typeId {
+                if sema_types.sameType(tt, vt, dstTy) { return v; }
+            }
+            if v.fields.len == 0 { return self.makeZeroValForType(dstTy); }
+            tr := tt.types.items[dstTy as i64];
+            fs := v.fields.items[0];
+            mi : i64 = 0;
+            if fnm := fs.name {
+                while mi < tr.fields.len and !slice.equal(tt.getString(tr.fields.items[mi].name), fnm) { mi += 1; }
+                if mi == tr.fields.len {
+                    self.errMsg = concat("field '", concat(fnm, concat("' not found on type '", concat(tt.formatTypeName(dstTy), "'"))));
+                    self.errSite = v.braceLitSite;
+                    return self.makeZeroValForType(dstTy);
+                }
+            }
+            out := self.makeRawZeroValForType(dstTy);
+            cv := self.evalCoerceVal(self.cloneVal(self.cells.items[fs.cellId]), tr.fields.items[mi].ty);
+            self.cells.items[out.fields.items[0].cellId] = cv;
+            return out;
         }
 
         coerceStructVal :: (self: *Evaluator, v: EvalVal, dstTy: u32) -> EvalVal {
@@ -3903,10 +4092,9 @@ sema_ct :: scope {
                         resCellOpt : ?i64 = null;
                         fi : i64 = 0;
                         while fi < self.cells.items[baseCell].fields.len {
-                            fs := self.cells.items[baseCell].fields.items[fi];
-                            if fnm := fs.name {
+                            if fnm := self.cells.items[baseCell].fields.items[fi].name {
                                 if slice.equal(fnm, fa.field) {
-                                    resCellOpt = fs.cellId;
+                                    resCellOpt = self.memberCell(self.cells.items[baseCell], fi) ?? return null;
                                     break;
                                 }
                             }
@@ -3915,7 +4103,7 @@ sema_ct :: scope {
                         if resCellOpt == null {
                             if idxNum := parseDecimalIndex(fa.field) {
                                 if idxNum >= 0 and idxNum < self.cells.items[baseCell].fields.len {
-                                    resCellOpt = self.cells.items[baseCell].fields.items[idxNum].cellId;
+                                    resCellOpt = self.memberCell(self.cells.items[baseCell], idxNum) ?? return null;
                                 }
                             }
                         }
@@ -4030,7 +4218,7 @@ sema_ct :: scope {
                                     if cv.elems.len > 0 and fi >= 0 and fi < cv.elems.len {
                                         resCellOpt = cv.elems.items[fi];
                                     } else if fi >= 0 and fi < cv.fields.len {
-                                        resCellOpt = cv.fields.items[fi].cellId;
+                                        resCellOpt = self.memberCell(cv, fi) ?? return null;
                                     }
                                     if rc := resCellOpt {
                                         if access != .addr {
@@ -6861,7 +7049,7 @@ sema_ct :: scope {
                         return EvalResult{ val = if isAny then EvalVal{ kind = .any_v, cellId = ec, typeId = eTy } else self.cloneVal(self.cells.items[ec]) };
                     }
                     if fi >= 0 and fi < ov.fields.len {
-                        fc := ov.fields.items[fi].cellId;
+                        fc := self.memberCell(ov, fi) ?? return EvalResult{ flow = .failed };
                         fTy := self.inferValTypeId(self.cells.items[fc]);
                         return EvalResult{ val = if isAny then EvalVal{ kind = .any_v, cellId = fc, typeId = fTy } else self.cloneVal(self.cells.items[fc]) };
                     }
@@ -8849,17 +9037,18 @@ sema_ct :: scope {
             if objVal.kind == .agg_v {
                 fi : i64 = 0;
                 while fi < objVal.fields.len {
-                    fs := objVal.fields.items[fi];
-                    if fnm := fs.name {
+                    if fnm := objVal.fields.items[fi].name {
                         if slice.equal(fnm, fa.field) {
-                            return EvalResult{ val = self.cloneVal(self.cells.items[fs.cellId]) };
+                            fc := self.memberCell(objVal, fi) ?? return EvalResult{ flow = .failed };
+                            return EvalResult{ val = self.cloneVal(self.cells.items[fc]) };
                         }
                     }
                     fi += 1;
                 }
                 if idxNum := parseDecimalIndex(fa.field) {
                     if idxNum >= 0 and idxNum < objVal.fields.len {
-                        return EvalResult{ val = self.cloneVal(self.cells.items[objVal.fields.items[idxNum].cellId]) };
+                        fc := self.memberCell(objVal, idxNum) ?? return EvalResult{ flow = .failed };
+                        return EvalResult{ val = self.cloneVal(self.cells.items[fc]) };
                     }
                 }
                 if objVal.elems.len > 0 or (objVal.typeId != null and (tt.kindOf(objVal.typeId?!) == .array or tt.kindOf(objVal.typeId?!) == .vector)) {
