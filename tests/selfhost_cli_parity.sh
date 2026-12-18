@@ -311,7 +311,7 @@ if [ "$run_rc" -ne 42 ] || [ -n "$(ls -A "$RUN_TMP")" ]; then
 fi
 echo "selfhost_cli_parity: run args + exit 0/42 + temp cleanup OK"
 
-# 5b. Verify that `sx-boot` matches `sx` on --cpu and --features, and on the host target of `ir-bin`.
+# 5b. Verify that `sx-boot` matches `sx` on --cpu and --features, on the host target of `ir-bin`, and on the `@run` delimiter of `run`.
 boot_run_matches_sx() {
     local label="$1"
     shift
@@ -341,7 +341,26 @@ if ! cmp -s "$WORK/host_ir_bin.txt" "$WORK/host_ir_dump.txt"; then
     echo "FAIL [ir-bin host target]: ir-bin and ir-dump of $BUILD_CONFIG_EX differ" >&2
     exit 1
 fi
-echo "selfhost_cli_parity: run --cpu/--features + ir-bin host target OK"
+
+boot_run_matches_sx "run top-level @run" "$BUILD_CONFIG_EX"
+mkdir -p "$WORK/run_marker"
+cat > "$WORK/run_marker/runs.sx" << 'EOF'
+@import "modules/std.sx";
+@run print("imported run\n");
+EOF
+cat > "$WORK/run_marker/flat.sx" << 'EOF'
+@import "modules/std.sx";
+@import "runs.sx";
+main :: () { print("main\n"); }
+EOF
+cat > "$WORK/run_marker/named.sx" << 'EOF'
+@import "modules/std.sx";
+runs :: @import "runs.sx";
+main :: () { print("main\n"); }
+EOF
+boot_run_matches_sx "run flat-imported @run" "$WORK/run_marker/flat.sx"
+boot_run_matches_sx "run named-import @run" "$WORK/run_marker/named.sx"
+echo "selfhost_cli_parity: run --cpu/--features + ir-bin host target + @run delimiter OK"
 
 # 6. Verify `sx-boot test` (--list, --filter, directory walk, pass/skip, and fail).
 mkdir -p "$WORK/test_suite/sub"
