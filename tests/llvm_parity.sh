@@ -1482,6 +1482,7 @@ for src in \
     examples/comptime/a-pointer-taken-from-a-slice-of-a-union-member-at-compile-time-writes-its-own-bytes-after-another-member-is-stored.sx \
     examples/comptime/a-pointer-to-a-union-member-at-compile-time-keeps-its-member-type-after-another-member-is-stored.sx \
     examples/comptime/a-field-of-an-any-over-a-union-at-compile-time-reads-its-member-after-another-member-is-stored.sx \
+    examples/comptime/an-interface-value-from-a-pointer-to-a-union-member-at-compile-time-borrows-the-member-after-a-pointer-member-is-stored.sx \
     examples/types/0194-types-union-literal-init.sx \
     examples/comptime/any-to-string-renders-a-string-and-a-float-at-compile-time.sx \
     examples/comptime/a-union-member-read-at-compile-time-gives-the-bytes-another-member-wrote.sx \
