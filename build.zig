@@ -492,6 +492,24 @@ pub fn build(b: *std.Build) void {
     const stage3_step = b.step("test-stage3", "Build compiler/driver/main.sx with the arm64 and the x86_64 Stage 3 compiler");
     stage3_step.dependOn(&run_stage3_tests.step);
 
+    const selfhost_lsp_tests = b.addTest(.{
+        .name = "selfhost-lsp",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/selfhost_lsp.test.zig"),
+            .target = b.graph.host,
+            .link_libc = true,
+            .imports = &.{.{ .name = "corpus_paths", .module = corpus_paths_mod }},
+        }),
+    });
+    const run_selfhost_lsp_tests = b.addRunArtifact(selfhost_lsp_tests);
+    // The test builds compiler/ and library/, and the build cache does not
+    // track them: the run must not be a cache hit.
+    run_selfhost_lsp_tests.has_side_effects = true;
+    run_selfhost_lsp_tests.setEnvironmentVariable("SX_STDLIB_PATH", library_dir);
+    run_selfhost_lsp_tests.step.dependOn(b.getInstallStep());
+    const selfhost_lsp_step = b.step("test-selfhost-lsp", "Build compiler/driver/main.sx and run an editor session on its lsp command");
+    selfhost_lsp_step.dependOn(&run_selfhost_lsp_tests.step);
+
     // The path layer reaches for the OS stat structs, which zig defines per
     // target — `std.c.Stat` and `std.posix.Stat` are `void` on linux, so a
     // host-target build alone cannot tell whether that code still compiles
@@ -552,8 +570,8 @@ pub fn build(b: *std.Build) void {
     const lib_step = b.step("test-lib", "Run `sx test library` with the installed sx");
     lib_step.dependOn(&run_library_tests.step);
 
-    const test_step = b.step("test", "Run test-unit, test-lsp, test-corpus, test-corpus-parity, test-stage3, test-cross, test-async and test-fmt");
-    for ([_]*std.Build.Step{ unit_step, lsp_step, corpus_step, corpus_parity_step, stage3_step, cross_step, async_step, fmt_step }) |step| {
+    const test_step = b.step("test", "Run test-unit, test-lsp, test-corpus, test-corpus-parity, test-stage3, test-selfhost-lsp, test-cross, test-async and test-fmt");
+    for ([_]*std.Build.Step{ unit_step, lsp_step, corpus_step, corpus_parity_step, stage3_step, selfhost_lsp_step, cross_step, async_step, fmt_step }) |step| {
         test_step.dependOn(step);
     }
 }

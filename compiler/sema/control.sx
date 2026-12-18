@@ -1215,6 +1215,23 @@ sema_control :: scope {
         return .done(sema_ctx.ExprVal{ ty = ir_types.TYPE_NORETURN, diverged = true });
     }
 
+    // The return is the type of the value the body hands back: no return type is written, or a bare return binder.
+    private returnIsValueType :: (ctx: *sema_ctx.SemaCtx) -> bool {
+        fnNode := ctx.fnState.declNodeId ?? return false;
+        fnTree := ctx.treeOf(ctx.fnState.modId);
+        match fnTree.nodes.items[fnNode].data {
+            case .fn_decl: |fIdx| {
+                rt := fnTree.fnDecls.items[fIdx].return_type ?? return true;
+                if !ctx.fnState.retIsGeneric { return false; }
+                match fnTree.nodes.items[rt].data {
+                    case .type_expr: |_| return true;
+                    else: return false;
+                }
+            }
+            else: return false;
+        }
+    }
+
     lowerReturnExpr :: (ctx: *sema_ctx.SemaCtx, valOpt: ?ast.NodeId, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
         tt := *ctx.irMod.types;
         retTy := ctx.fnState.retTy;
@@ -1228,10 +1245,12 @@ sema_control :: scope {
                 if sema_build_block.rejectReturn(ctx, modId, vn, ev.ty) { return null; }
                 if !checkGenericRetCallable(ctx, modId, nid, vn, ev.ty) { return null; }
                 if ctx.fnState.retTyPending {
-                    ctx.fnState.retTy = ev.ty;
+                    if sema_decl.refuseUntypedReturn(ctx, modId, vn) { return null; }
+                    settled := sema_decl.settleOpenReturn(ctx, ev.ty) ?? return null;
+                    ctx.fnState.retTy = settled;
                     ctx.fnState.retTyPending = false;
-                    ctx.funcs.items[ctx.fnState.fid as i64].retTy = ev.ty;
-                    ctx.irMod.funcs.items[ctx.fnState.fid as i64].ret = ev.ty;
+                    ctx.funcs.items[ctx.fnState.fid].retTy = settled;
+                    ctx.irMod.funcs.items[ctx.fnState.fid].ret = settled;
                 }
                 resolvedRet := ctx.fnState.retTy;
                 c := sema_coerce.coerceVal(ctx, ev, resolvedRet, modId, vn) ?? return null;
@@ -1246,8 +1265,15 @@ sema_control :: scope {
                 return sema_ctx.ExprVal{ ty = ir_types.TYPE_NORETURN, diverged = true };
             }
             if retTy == ir_types.TYPE_VOID {
-                ctx.setErrAt(modId, nid, "cannot return a value from a void function");
-                return null;
+                vv := sema_expr.lowerExpr(ctx, vn, ir_types.TYPE_VOID) ?? return null;
+                if vv.diverged or ctx.builder.isDead() { return vv; }
+                if vv.ty != ir_types.TYPE_VOID {
+                    ctx.setErrAt(modId, nid, "cannot return a value from a void function");
+                    return null;
+                }
+                sema_stmt.runDefersDownTo(ctx, 0);
+                if !ctx.hasErr() and !ctx.builder.isDead() { ctx.builder.retVoid(); }
+                return sema_ctx.ExprVal{ ty = ir_types.TYPE_NORETURN, diverged = true };
             }
             match tryLowerNamedTupleReturn(ctx, vn, retTy, modId) {
                 case .done: |v| return v;
@@ -1309,7 +1335,8 @@ sema_control :: scope {
                     else: {}
                 }
             }
-            valExp := if tt.kindOf(retTy) == .failable then (if tt.types.items[retTy as i64].elemTy == ir_types.TYPE_VOID then tt.types.items[retTy as i64].auxTy else tt.types.items[retTy as i64].elemTy) else retTy;
+            valExp : ?u32 = if tt.kindOf(retTy) == .failable then (if tt.types.items[retTy].elemTy == ir_types.TYPE_VOID then tt.types.items[retTy].auxTy else tt.types.items[retTy].elemTy) else retTy;
+            if returnIsValueType(ctx) and sema_expr.isAnonSpreadLiteral(ctx.treeOf(modId), vn) { valExp = null; }
             ev := sema_expr.lowerExpr(ctx, vn, valExp) ?? return null;
             if ev.diverged or ctx.builder.isDead() { return sema_ctx.ExprVal{ ty = ir_types.TYPE_NORETURN, diverged = true }; }
             if sema_build_block.rejectReturn(ctx, modId, vn, ev.ty) { return null; }
@@ -1358,6 +1385,7 @@ sema_control :: scope {
             ctx.fnState.retTyPending = false;
             ctx.funcs.items[ctx.fnState.fid as i64].retTy = ir_types.TYPE_VOID;
             ctx.irMod.funcs.items[ctx.fnState.fid as i64].ret = ir_types.TYPE_VOID;
+            sema_decl.bindReturnBinder(ctx, ir_types.TYPE_VOID);
             retTy = ir_types.TYPE_VOID;
         }
         sema_stmt.runDefersDownTo(ctx, 0);
@@ -6879,6 +6907,12 @@ sema_control :: scope {
                     if boundTy := findPatternBinding(bindings, nm) {
                         return sema_types.sameType(tt, boundTy, errTy);
                     }
+                    if d := sema_types.resolveDeclName(ctx, scopeId, nm, true) {
+                        emptyArgs : [0]u32 = .[];
+                        if setTy := sema_types.resolveDeclAsType(ctx, d, emptyArgs[0..0], *ctx.fnState.subst) {
+                            if sema_types.sameType(tt, setTy, errTy) { return true; }
+                        }
+                    }
                 }
                 if pTy := resolvePatternTypeWithBindings(ctx, modId, scopeId, errNode, bindings) {
                     return sema_types.sameType(tt, pTy, errTy);
@@ -7077,6 +7111,7 @@ sema_control :: scope {
             }
             case .tuple_type_expr: |idx| {
                 tte := tree.tupleTypeExprs.items[idx as i64];
+                if tr.kind == .failable { return matchReturnTypePattern(ctx, modId, scopeId, pat, subjTy, bindings); }
                 if tr.kind != .struct_ty or !tr.isAnon or tr.fields.len != (tte.field_types.len as i64) { return false; }
                 fi : u32 = 0;
                 while fi < tte.field_types.len {
@@ -7240,6 +7275,384 @@ sema_control :: scope {
         return sema_expr.lowerExpr(ctx, body, expectedTy);
     }
 
+    private spanText :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId) -> string {
+        sp := ctx.treeOf(modId).nodes.items[nid].span;
+        src := ctx.graph.modules.items[modId].source;
+        return src[sp.start .. sp.end()];
+    }
+
+    // A value match over the return binder gives a value for every alternative
+    // of its bound: an `else:` arm, an arm that selects for the type a
+    // concrete alternative names, or an arm whose pattern covers the shape of
+    // an alternative that holds a binder.
+    private binderMatchCoversAlternatives :: (ctx: *sema_ctx.SemaCtx, modId: u32, subject: string, arms: ast.SliceRange) -> bool {
+        tree := ctx.treeOf(modId);
+        ai : u32 = 0;
+        while ai < arms.len {
+            if tree.matchArms.items[arms.start + ai].pattern == null { return true; }
+            ai += 1;
+        }
+        rt := ctx.fnState.returnBinderNode ?? return true;
+        fnMod := ctx.fnState.modId;
+        fnTree := ctx.treeOf(fnMod);
+        bounds := ast.SliceRange{};
+        match fnTree.nodes.items[rt].data {
+            case .type_expr: |tIdx| { bounds = fnTree.typeExprs.items[tIdx].type_bounds; }
+            else: return true;
+        }
+        bi : u32 = 0;
+        while bi < bounds.len {
+            bn := fnTree.nodeIds.items[bounds.start + bi];
+            match fnTree.nodes.items[bn].data {
+                case .bound_alternatives: |alts| {
+                    names := List(string){};
+                    defer names.deinit();
+                    li : u32 = 0;
+                    while li < alts.len {
+                        collectWrittenBinders(fnTree, fnTree.nodeIds.items[alts.start + li], *names);
+                        li += 1;
+                    }
+                    li = 0;
+                    while li < alts.len {
+                        alt := fnTree.nodeIds.items[alts.start + li];
+                        covered := false;
+                        if holdsAny(fnTree, alt, names.items) {
+                            ai = 0;
+                            while ai < arms.len and !covered {
+                                if pat := tree.matchArms.items[arms.start + ai].pattern {
+                                    covered = patternCoversShape(ctx, tree, modId, pat, fnTree, fnMod, alt, names.items, subject);
+                                }
+                                ai += 1;
+                            }
+                        } else {
+                            altTy : ?u32 = null;
+                            match sema_types.resolveTypeExpr(ctx, fnMod, ctx.fnState.scopeId, alt, *ctx.fnState.subst) {
+                                case .ok: |t| { altTy = t; }
+                                else: {}
+                            }
+                            at := altTy ?? return true;
+                            pick := selectInlineMatchArm(ctx, modId, ctx.fnState.scopeId, arms, .type_v(at), false);
+                            if ctx.hasErr() { return true; }
+                            covered = pick.chosen != null;
+                        }
+                        if !covered { return false; }
+                        li += 1;
+                    }
+                }
+                else: {}
+            }
+            bi += 1;
+        }
+        return true;
+    }
+
+    // Each `$` binder the type expression `nid` writes.
+    private collectWrittenBinders :: (tree: *ast.Ast, nid: ast.NodeId, out: *List(string)) {
+        match tree.nodes.items[nid].data {
+            case .type_expr: |tIdx| {
+                te := tree.typeExprs.items[tIdx];
+                if te.is_generic { appendNameOnce(out, te.name); }
+            }
+            case .error_type_expr: |eIdx| {
+                et := tree.errorTypeExprs.items[eIdx];
+                if et.binder {
+                    oi : u32 = 0;
+                    while oi < et.operands.len {
+                        appendNameOnce(out, tree.strings.items[et.operands.start + oi]);
+                        oi += 1;
+                    }
+                }
+            }
+            else: {
+                kids := List(ast.NodeId){};
+                defer kids.deinit();
+                typeChildren(tree, nid, *kids);
+                ki : i64 = 0;
+                while ki < kids.len {
+                    collectWrittenBinders(tree, kids.items[ki], out);
+                    ki += 1;
+                }
+            }
+        }
+    }
+
+    private appendNameOnce :: (out: *List(string), name: string) {
+        i : i64 = 0;
+        while i < out.len {
+            if slice.equal(out.items[i], name) { return; }
+            i += 1;
+        }
+        out.append(name);
+    }
+
+    // Whether two channel spellings `!A | B` name one set: the same binder
+    // flag and the same operands in order.
+    private sameChannelSpelling :: (pTree: *ast.Ast, pat: ast.NodeId, aTree: *ast.Ast, alt: ast.NodeId) -> bool {
+        pIdx : u32 = 0;
+        match pTree.nodes.items[pat].data {
+            case .error_type_expr: |e| { pIdx = e; }
+            else: return false;
+        }
+        aIdx : u32 = 0;
+        match aTree.nodes.items[alt].data {
+            case .error_type_expr: |e| { aIdx = e; }
+            else: return false;
+        }
+        pe := pTree.errorTypeExprs.items[pIdx];
+        ae := aTree.errorTypeExprs.items[aIdx];
+        if pe.binder != ae.binder or pe.empty_set != ae.empty_set or pe.operands.len != ae.operands.len { return false; }
+        oi : u32 = 0;
+        while oi < pe.operands.len {
+            if !slice.equal(pTree.strings.items[pe.operands.start + oi], aTree.strings.items[ae.operands.start + oi]) { return false; }
+            oi += 1;
+        }
+        return true;
+    }
+
+    private isChannel :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
+        match tree.nodes.items[nid].data {
+            case .error_type_expr: |_| return true;
+            else: return false;
+        }
+    }
+
+    // The type expressions a composite type expression holds, in order.
+    private typeChildren :: (tree: *ast.Ast, nid: ast.NodeId, out: *List(ast.NodeId)) {
+        match tree.nodes.items[nid].data {
+            case .pointer_type_expr: |inner| out.append(inner);
+            case .optional_type_expr: |inner| out.append(inner);
+            case .slice_type_expr: |idx| out.append(tree.sliceTypeExprs.items[idx].element_type);
+            case .array_type_expr: |idx| out.append(tree.arrayTypeExprs.items[idx].element_type);
+            case .many_pointer_type_expr: |idx| out.append(tree.manyPointerTypeExprs.items[idx].element_type);
+            case .parameterized_type_expr: |idx| appendNodeRange(tree, tree.paramTypeExprs.items[idx].args, out);
+            case .tuple_type_expr: |idx| appendNodeRange(tree, tree.tupleTypeExprs.items[idx].field_types, out);
+            case .return_type_expr: |idx| appendNodeRange(tree, tree.returnTypeExprs.items[idx].field_types, out);
+            case .function_type_expr: |idx| {
+                ft := tree.fnTypeExprs.items[idx];
+                appendNodeRange(tree, ft.param_types, out);
+                if r := ft.return_type { out.append(r); }
+            }
+            else: {}
+        }
+    }
+
+    private appendNodeRange :: (tree: *ast.Ast, r: ast.SliceRange, out: *List(ast.NodeId)) {
+        i : u32 = 0;
+        while i < r.len {
+            out.append(tree.nodeIds.items[r.start + i]);
+            i += 1;
+        }
+    }
+
+    // The name of `names` that the type expression `nid` is written as.
+    private heldName :: (tree: *ast.Ast, nid: ast.NodeId, names: []string) -> ?string {
+        match tree.nodes.items[nid].data {
+            case .type_expr: |tIdx| {
+                nm := tree.typeExprs.items[tIdx].name;
+                i : i64 = 0;
+                while i < names.len {
+                    if slice.equal(names[i], nm) { return nm; }
+                    i += 1;
+                }
+                return null;
+            }
+            else: return null;
+        }
+    }
+
+    // Whether the type expression `nid` holds a name of `names` at any depth.
+    private holdsAny :: (tree: *ast.Ast, nid: ast.NodeId, names: []string) -> bool {
+        if heldName(tree, nid, names) != null { return true; }
+        kids := List(ast.NodeId){};
+        defer kids.deinit();
+        typeChildren(tree, nid, *kids);
+        ki : i64 = 0;
+        while ki < kids.len {
+            if holdsAny(tree, kids.items[ki], names) { return true; }
+            ki += 1;
+        }
+        return false;
+    }
+
+    // Whether the type expression `nid` writes a `$` binder.
+    private writesBinder :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
+        found := List(string){};
+        defer found.deinit();
+        collectWrittenBinders(tree, nid, *found);
+        return found.len > 0;
+    }
+
+    private spelledName :: (tree: *ast.Ast, nid: ast.NodeId) -> ?string {
+        match tree.nodes.items[nid].data {
+            case .type_expr: |tIdx| return tree.typeExprs.items[tIdx].name;
+            case .identifier: |idIdx| return tree.identifiers.items[idIdx].name;
+            else: return null;
+        }
+    }
+
+    // The category each type of the shape `alt` belongs to.
+    private shapeCategory :: (tree: *ast.Ast, alt: ast.NodeId) -> ?string {
+        match tree.nodes.items[alt].data {
+            case .slice_type_expr: |_| return "slice";
+            case .array_type_expr: |_| return "array";
+            case .optional_type_expr: |_| return "optional";
+            case .pointer_type_expr: |_| return "pointer";
+            case .many_pointer_type_expr: |_| return "pointer";
+            else: return null;
+        }
+    }
+
+    // Whether the arm pattern `pat` selects for each type the alternative `alt`
+    // admits. The subject's own name takes every type, a category takes each
+    // shape of its kind, and any other pattern takes `alt` when it takes each
+    // of its places.
+    private patternCoversShape :: (ctx: *sema_ctx.SemaCtx, pTree: *ast.Ast, pMod: u32, pat: ast.NodeId, aTree: *ast.Ast, aMod: u32, alt: ast.NodeId, names: []string, subject: string) -> bool {
+        if nm := spelledName(pTree, pat) {
+            if slice.equal(nm, subject) { return true; }
+            if cat := shapeCategory(aTree, alt) {
+                if slice.equal(nm, cat) { return true; }
+            }
+        }
+        return placeCovers(ctx, pTree, pMod, pat, aTree, aMod, alt, names);
+    }
+
+    // Whether the place `pat` of a pattern takes each type the place `alt` of
+    // an alternative holds. A binder takes any type, and a held name is taken
+    // by the same name. A place that holds no such name is taken by a pattern
+    // that names its type. A shape is taken by the same shape whose places
+    // take its places.
+    private placeCovers :: (ctx: *sema_ctx.SemaCtx, pTree: *ast.Ast, pMod: u32, pat: ast.NodeId, aTree: *ast.Ast, aMod: u32, alt: ast.NodeId, names: []string) -> bool {
+        match pTree.nodes.items[pat].data {
+            case .type_expr: |tIdx| {
+                if pTree.typeExprs.items[tIdx].is_generic { return true; }
+            }
+            case .error_type_expr: |eIdx| {
+                if pTree.errorTypeExprs.items[eIdx].binder { return isChannel(aTree, alt); }
+            }
+            else: {}
+        }
+        if held := heldName(aTree, alt, names) {
+            if isChannel(pTree, pat) { return false; }
+            nm := spelledName(pTree, pat) ?? return false;
+            return slice.equal(nm, held);
+        }
+        if isChannel(aTree, alt) or isChannel(pTree, pat) { return sameChannelSpelling(pTree, pat, aTree, alt); }
+        if !holdsAny(aTree, alt, names) and !writesBinder(pTree, pat) {
+            if holdsAny(pTree, pat, names) { return false; }
+            pt : ?u32 = null;
+            match sema_types.resolveTypeExpr(ctx, pMod, ctx.fnState.scopeId, pat, *ctx.fnState.subst) {
+                case .ok: |t| { pt = t; }
+                else: {}
+            }
+            at : ?u32 = null;
+            match sema_types.resolveTypeExpr(ctx, aMod, ctx.fnState.scopeId, alt, *ctx.fnState.subst) {
+                case .ok: |t| { at = t; }
+                else: {}
+            }
+            p := pt ?? return false;
+            a := at ?? return false;
+            return ctx.irMod.types.canonicalOf(p) == ctx.irMod.types.canonicalOf(a);
+        }
+        if !sameShape(pTree, pat, aTree, alt) { return false; }
+        pk := List(ast.NodeId){};
+        defer pk.deinit();
+        ak := List(ast.NodeId){};
+        defer ak.deinit();
+        typeChildren(pTree, pat, *pk);
+        typeChildren(aTree, alt, *ak);
+        if pk.len != ak.len or ak.len == 0 { return false; }
+        ki : i64 = 0;
+        while ki < ak.len {
+            if !placeCovers(ctx, pTree, pMod, pk.items[ki], aTree, aMod, ak.items[ki], names) { return false; }
+            ki += 1;
+        }
+        return true;
+    }
+
+    // Whether two composite type expressions are one shape: the same kind,
+    // sentinel and name, with a function type taken only by a pattern that
+    // writes a binder.
+    private sameShape :: (pTree: *ast.Ast, pat: ast.NodeId, aTree: *ast.Ast, alt: ast.NodeId) -> bool {
+        match aTree.nodes.items[alt].data {
+            case .pointer_type_expr: |_| {
+                match pTree.nodes.items[pat].data { case .pointer_type_expr: |_| return true; else: return false; }
+            }
+            case .optional_type_expr: |_| {
+                match pTree.nodes.items[pat].data { case .optional_type_expr: |_| return true; else: return false; }
+            }
+            case .slice_type_expr: |a| {
+                match pTree.nodes.items[pat].data {
+                    case .slice_type_expr: |p| return pTree.sliceTypeExprs.items[p].sentinel == aTree.sliceTypeExprs.items[a].sentinel;
+                    else: return false;
+                }
+            }
+            case .many_pointer_type_expr: |a| {
+                match pTree.nodes.items[pat].data {
+                    case .many_pointer_type_expr: |p| return pTree.manyPointerTypeExprs.items[p].sentinel == aTree.manyPointerTypeExprs.items[a].sentinel;
+                    else: return false;
+                }
+            }
+            case .array_type_expr: |a| {
+                match pTree.nodes.items[pat].data {
+                    case .array_type_expr: |p| {
+                        pa := pTree.arrayTypeExprs.items[p];
+                        aa := aTree.arrayTypeExprs.items[a];
+                        if pa.sentinel != aa.sentinel { return false; }
+                        pl := pa.length ?? return aa.length == null;
+                        al := aa.length ?? return false;
+                        match pTree.nodes.items[pl].data {
+                            case .int_literal: |pi| {
+                                match aTree.nodes.items[al].data {
+                                    case .int_literal: |ai| return pTree.intLiterals.items[pi].value == aTree.intLiterals.items[ai].value;
+                                    else: return false;
+                                }
+                            }
+                            else: return false;
+                        }
+                    }
+                    else: return false;
+                }
+            }
+            case .tuple_type_expr: |_| {
+                match pTree.nodes.items[pat].data { case .tuple_type_expr: |_| return true; case .return_type_expr: |_| return true; else: return false; }
+            }
+            case .return_type_expr: |_| {
+                match pTree.nodes.items[pat].data { case .tuple_type_expr: |_| return true; case .return_type_expr: |_| return true; else: return false; }
+            }
+            case .parameterized_type_expr: |a| {
+                match pTree.nodes.items[pat].data {
+                    case .parameterized_type_expr: |p| return slice.equal(pTree.paramTypeExprs.items[p].name, aTree.paramTypeExprs.items[a].name);
+                    else: return false;
+                }
+            }
+            case .function_type_expr: |_| {
+                match pTree.nodes.items[pat].data {
+                    case .function_type_expr: |_| return writesBinder(pTree, pat);
+                    else: return false;
+                }
+            }
+            else: return false;
+        }
+    }
+
+    // A match over the function's bound return binder selects its arm at compile time.
+    private namesReturnBinder :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, subject: ast.NodeId) -> bool {
+        rt := ctx.fnState.returnBinderNode ?? return false;
+        if ctx.fnState.retTyPending { return false; }
+        nm := "";
+        match tree.nodes.items[subject].data {
+            case .identifier: |idIdx| { nm = tree.identifiers.items[idIdx].name; }
+            case .type_expr: |tIdx| { nm = tree.typeExprs.items[tIdx].name; }
+            else: return false;
+        }
+        if ctx.lookupLocal(nm) != null { return false; }
+        fnTree := ctx.treeOf(ctx.fnState.modId);
+        match fnTree.nodes.items[rt].data {
+            case .type_expr: |tIdx| return slice.equal(fnTree.typeExprs.items[tIdx].name, nm);
+            else: return false;
+        }
+    }
+
     lowerMatchExpr :: (ctx: *sema_ctx.SemaCtx, idx: u32, expectedTy: ?u32, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
         scopeId := ctx.fnState.scopeId;
         tree := ctx.treeOf(modId);
@@ -7249,7 +7662,14 @@ sema_control :: scope {
         savedErrTailFid := errorOnlyTailFnFid;
         inErrorOnlyTail = false;
 
-        if me.is_comptime {
+        isBinderMatch := !me.is_comptime and namesReturnBinder(ctx, tree, me.subject);
+        if isBinderMatch and !isInlineMatchVoidPos(expectedTy) and !binderMatchCoversAlternatives(ctx, modId, spanText(ctx, modId, me.subject), me.arms) {
+            ctx.setErrAt(modId, me.subject, concat("non-exhaustive match on '", concat(spanText(ctx, modId, me.subject), "'")));
+            inErrorOnlyTail = savedErrTail;
+            errorOnlyTailFnFid = savedErrTailFid;
+            return null;
+        }
+        if me.is_comptime or isBinderMatch {
             hvSubj := imports.evalHostExpr(ctx.graph, tree, me.subject, ctx.graph.target);
             hostSubj : ?symbols.HostTagSubj = null;
             match hvSubj {

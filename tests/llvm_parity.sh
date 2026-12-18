@@ -446,7 +446,13 @@ done
 for diag_src in \
     examples/ffi-objc/objc-property-arc-ownership-refuses-non-object-types.sx \
     examples/diagnostics/a-left-enum-literal-of-a-bit-operator-has-no-destination-type.sx \
-    examples/diagnostics/1230-diagnostics-slice-of-array-literal.sx; do
+    examples/diagnostics/1230-diagnostics-slice-of-array-literal.sx \
+    examples/diagnostics/inferred-return-refuses-an-untyped-value.sx \
+    examples/diagnostics/inferred-return-of-an-expression-body-refuses-an-untyped-value.sx \
+    examples/diagnostics/inferred-return-of-an-inlined-comptime-body-refuses-an-untyped-value.sx \
+    examples/diagnostics/inferred-return-of-a-pack-instance-refuses-an-untyped-value.sx \
+    examples/diagnostics/a-void-method-result-binds-no-name-in-an-instance-that-binds-void.sx \
+    examples/diagnostics/try-of-a-missing-namespace-member-reports-the-member.sx; do
     set +e
     zig_diag="$("$SX_BIN" ir-bin --target aarch64-apple-macos "$diag_src" -o "$work/boot_diag.sir" 2>&1 | \
         awk '/^error: /{msg=substr($0,8)} /^  --> /{print substr($0,7) ": error: " msg}')"
@@ -1500,6 +1506,43 @@ for src in \
     examples/comptime/a-field-store-at-compile-time-evaluates-its-value-then-its-target-once.sx \
     examples/comptime/a-property-setter-on-a-union-member-at-compile-time-can-take-its-value-from-another-member.sx \
     examples/comptime/a-field-an-index-or-a-slice-of-a-null-checked-optional-at-compile-time-reaches-its-payload.sx \
+    examples/comptime/2941-comptime-type-function-output-prints-on-every-run.sx \
+    examples/comptime/a-type-function-call-is-a-type-value.sx \
+    examples/comptime/a-type-function-instance-over-a-later-group-s-type-types-a-parameter.sx \
+    examples/comptime/run-waits-for-a-later-group-to-declare-a-type-a-callee-s-type-function-parameter-builds-on.sx \
+    examples/packs/0531-packs-pack-value-projection.sx \
+    examples/packs/0532-packs-pack-spread-call.sx \
+    examples/packs/0540-packs-pack-type-arg-spread.sx \
+    examples/packs/0542-packs-mapper-projection-spread.sx \
+    examples/packs/0534-packs-pack-type-projection.sx \
+    examples/packs/0541-packs-pack-to-protocol-tuple.sx \
+    examples/protocols/0414-protocols-generic-struct-protocol-erase.sx \
+    examples/packs/0514-packs-pack-type-position.sx \
+    examples/packs/0515-packs-pack-type-position-three.sx \
+    examples/packs/0516-packs-pack-type-fnptr.sx \
+    examples/types/2930-types-typed-constant-from-an-array-constant-element.sx \
+    examples/types/struct-constant-member-takes-its-initializer-type.sx \
+    examples/types/typed-constant-indexed-values.sx \
+    examples/optionals/force-unwrap-of-a-narrowed-binding-initializing-an-inferred-declaration-warns.sx \
+    examples/protocols/1983-protocols-expansion-run-iterable.sx \
+    examples/protocols/1985-protocols-expansion-context-ready.sx \
+    examples/types/2739-types-anonymous-spread-shape.sx \
+    examples/types/type-member-constant-waits-for-a-call-constant.sx \
+    examples/types/an-array-constant-holds-a-variant-with-a-payload.sx \
+    examples/generics/a-return-binder-takes-its-type-from-a-value-that-does-not-read-it.sx \
+    examples/generics/a-parameter-of-a-type-parameter-bound-to-void-holds-the-void-value.sx \
+    examples/generics/a-void-initializer-binds-in-an-instance-that-binds-void.sx \
+    examples/comptime/a-match-on-a-return-binder-selects-the-arm-of-its-alternative.sx \
+    examples/comptime/a-return-binder-alternative-binds-its-captures-in-the-body.sx \
+    examples/comptime/a-statement-match-on-a-return-binder-skips-an-alternative-no-arm-covers.sx \
+    examples/comptime/run-block-returns-a-value-of-a-type-it-declares.sx \
+    examples/generics/bare-return-binder-infers-from-the-body.sx \
+    examples/generics/call-reads-the-instances-inferred-return.sx \
+    examples/comptime/a-value-match-on-a-return-binder-covers-an-open-alternative-with-a-binder-arm.sx \
+    examples/generics/0230-generics-instance-alias-canonical.sx \
+    examples/generics/a-type-name-spells-each-generic-instance-it-holds-by-its-instance-name.sx \
+    examples/modules/a-qualified-backtick-type-name-is-the-type-its-module-declares.sx \
+    examples/protocols/the-sites-of-an-impl-for-backtick-i64-are-not-those-of-the-impl-for-i64.sx \
     "$work/boot_rt_checks.sx"; do
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/rt_zig_${rid}" >/dev/null
