@@ -87,7 +87,7 @@ pub const Specialization = struct {
 
     fn diagnose(self: *Lowering, fd: *const ast.FnDecl, declaration: imports.DeclId) void {
         const d = self.diagnostics orelse return;
-        const span = self.builder.current_span;
+        const span = self.builder.currentSpan();
         const id = d.addFmtId(.err, .{ .start = span.start, .end = span.end }, "call to '{s}' exceeds the limit of {d} nested recursive specializations", .{ fd.name, limit });
         for (fd.type_params) |tp| {
             var sample: [3]TypeId = undefined;

@@ -293,6 +293,13 @@ fn bodyTailSpan(body: *const Node) ast.Span {
     return body.span;
 }
 
+/// The `}` that ends a block body: the exit of a body that falls off its end
+/// carries it. Null for an arrow body and for a block with no source text.
+fn closingBraceSpan(body: *const Node) ?inst_mod.Span {
+    if (body.data != .block or body.span.end <= body.span.start) return null;
+    return .{ .start = body.span.end - 1, .end = body.span.end };
+}
+
 /// What a value handed back answers to. A return-position callable binder has
 /// no type yet, so it demands the SIGNATURE its bound spells and never a
 /// `Closure` shape: the callable the body hands back keeps its own.
@@ -346,6 +353,9 @@ pub fn lowerFunctionBody(self: *Lowering, body: *const Node, ret_ty_in: TypeId, 
     const demand = self.bodyDemand(ret_ty);
     const tail = lowerDemandedBody(self, body, demand);
     if (self.currentBlockHasTerminator()) return;
+    const body_span = self.builder.cursor.span;
+    defer self.builder.cursor.span = body_span;
+    if (closingBraceSpan(body)) |brace| self.builder.cursor.span = brace;
     switch (tail) {
         // The error leaf already took this function's exit.
         .error_channel => return,
@@ -358,9 +368,9 @@ pub fn lowerFunctionBody(self: *Lowering, body: *const Node, ret_ty_in: TypeId, 
             const val_ty = self.builder.getRefType(val);
             if (val_ty != .void) {
                 const span = bodyTailSpan(body);
-                const saved_span = self.builder.current_span;
-                self.builder.current_span = .{ .start = span.start, .end = span.end };
-                defer self.builder.current_span = saved_span;
+                const saved_span = self.builder.cursor.span;
+                self.builder.cursor.span = .{ .start = span.start, .end = span.end };
+                defer self.builder.cursor.span = saved_span;
                 if (self.rejectBlockReturn(val_ty, span)) {
                     self.ensureTerminator(ret_ty);
                     return;
@@ -680,9 +690,9 @@ pub fn tryLowerAsExpr(self: *Lowering, node: *const Node) ?Ref {
 pub fn lowerStmt(self: *Lowering, node: *const Node) void {
     // Stamp this statement's span onto its instructions; see
     // `lowerExpr`.
-    const saved_span = self.builder.current_span;
-    defer self.builder.current_span = saved_span;
-    if (node.span.start != 0 or node.span.end != 0) self.builder.current_span = .{ .start = node.span.start, .end = node.span.end };
+    const saved_span = self.builder.cursor.span;
+    defer self.builder.cursor.span = saved_span;
+    if (node.span.start != 0 or node.span.end != 0) self.builder.cursor.span = .{ .start = node.span.start, .end = node.span.end };
     // Settle this statement's juxtapositions first: every local type declared
     // above it is registered by now, and the arms below read the settled shape.
     self.settleStatementJuxtapositions(node);
@@ -876,7 +886,7 @@ pub fn lowerVarDecl(self: *Lowering, vd: *const ast.VarDecl) void {
                     if (post_rt != child and post_rt != .void and child != .void) {
                         if (self.diagnostics) |d| {
                             if (d.errorCount() == payload_errors_before) {
-                                const cs = self.builder.current_span;
+                                const cs = self.builder.currentSpan();
                                 // Only mention the `(T)`-is-a-1-tuple gotcha when the
                                 // payload actually IS a tuple (the `?(?T)` typo).
                                 d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "cannot assign a value of type '{s}' to optional '{s}': its payload type is '{s}'", .{ self.formatTypeName(post_rt), self.formatTypeName(ty), self.formatTypeName(child) });
@@ -3969,7 +3979,8 @@ fn refusedOperation(self: *Lowering, ty: TypeId) Ref {
 
 pub fn emitCompoundOp(self: *Lowering, lhs: Ref, rhs: Ref, op: ast.Assignment.Op, ty: TypeId) Ref {
     const rhs_ty = self.builder.getRefType(rhs);
-    const span = ast.Span{ .start = self.builder.current_span.start, .end = self.builder.current_span.end };
+    const cs = self.builder.currentSpan();
+    const span = ast.Span{ .start = cs.start, .end = cs.end };
     if (op != .assign and self.diagOperandTypes(compoundAssignToBinaryOp(op), ty, self.operandType(rhs_ty), span))
         return refusedOperation(self, ty);
     const rhs_c = if (self.isVectorType(ty) and !self.isVectorType(rhs_ty))

@@ -561,9 +561,9 @@ pub fn packVariadicCallArgs(self: *Lowering, fd: *const ast.FnDecl, c: *const as
             // stays well-typed.
             const src_ty = self.builder.getRefType(val);
             if (src_ty != elem_ty) {
-                const saved_span = self.builder.current_span;
-                defer self.builder.current_span = saved_span;
-                if (src_node) |n| self.builder.current_span = .{ .start = n.span.start, .end = n.span.end };
+                const saved_span = self.builder.cursor.span;
+                defer self.builder.cursor.span = saved_span;
+                if (src_node) |n| self.builder.cursor.span = .{ .start = n.span.start, .end = n.span.end };
                 const checked = self.coerceChecked(val, src_ty, elem_ty);
                 val = if (checked.refused) self.builder.constUndef(elem_ty) else checked.ref;
             }

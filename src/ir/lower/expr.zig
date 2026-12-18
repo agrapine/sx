@@ -419,9 +419,9 @@ fn fieldSlot(self: *Lowering, storage: Ref, struct_ty: TypeId, index: usize) Ref
 }
 
 fn coerceStructInitializer(self: *Lowering, value: Ref, field: types.TypeInfo.StructInfo.Field, index: usize, node: *const Node, span: ast.Span) Ref {
-    const saved_span = self.builder.current_span;
-    self.builder.current_span = .{ .start = span.start, .end = span.end };
-    defer self.builder.current_span = saved_span;
+    const saved_span = self.builder.cursor.span;
+    self.builder.cursor.span = .{ .start = span.start, .end = span.end };
+    defer self.builder.cursor.span = saved_span;
     const src_ty = self.builder.getRefType(value);
     if (refuseVoidElement(self, src_ty, field.ty, field.name, index, node.span)) return self.zeroValue(field.ty);
     return self.coerceOrErase(value, src_ty, field.ty, node);
@@ -2754,7 +2754,7 @@ pub fn lowerEnumLiteral(self: *Lowering, node: *const Node) Ref {
         target = info.optional.child;
     }
 
-    const cs = self.builder.current_span;
+    const cs = self.builder.currentSpan();
     const span = ast.Span{ .start = cs.start, .end = cs.end };
 
     // An error-set destination types `.Name` as that set's member, membership
@@ -4335,7 +4335,7 @@ fn stopUnlessPresent(self: *Lowering, val: Ref) void {
     const null_bb = self.freshBlock("unwrap.null");
     self.builder.condBr(self.builder.optionalHasValue(val), present_bb, &.{}, null_bb, &.{});
     self.builder.switchToBlock(null_bb);
-    const cs = self.builder.current_span;
+    const cs = self.builder.currentSpan();
     const span = ast.Span{ .start = cs.start, .end = cs.end };
     const callee = self.synthNode(.{ .identifier = .{ .name = "@panic" } }, span, self.current_source_file);
     const msg = self.synthNode(.{ .string_literal = .{ .raw = "force-unwrap of a null optional" } }, span, self.current_source_file);
@@ -4508,9 +4508,9 @@ pub fn lowerExpr(self: *Lowering, node: *const Node) Ref {
     // restore so a parent's later emits keep the parent's span after a
     // child lowers. Skip the empty default so synthetic nodes don't reset
     // a meaningful enclosing span to offset 0.
-    const saved_span = self.builder.current_span;
-    defer self.builder.current_span = saved_span;
-    if (node.span.start != 0 or node.span.end != 0) self.builder.current_span = .{ .start = node.span.start, .end = node.span.end };
+    const saved_span = self.builder.cursor.span;
+    defer self.builder.cursor.span = saved_span;
+    if (node.span.start != 0 or node.span.end != 0) self.builder.cursor.span = .{ .start = node.span.start, .end = node.span.end };
     // Resolve this node's bare names in the module that wrote it, overriding
     // the body's defining-module pin for the whole recursive lowering.
     const author = Lowering.AuthorScope.enter(self, node);

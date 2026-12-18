@@ -449,12 +449,6 @@ pub const ConstFloatInfo = struct {
 pub const Builder = struct {
     module: *Module,
     cursor: Cursor = .{},
-    /// Source span stamped onto every instruction emitted via `emit`/`emitVoid`
-    /// Lowering sets it (save/restore) at each AST node so the IR
-    /// carries per-instruction locations for DWARF `.debug_line` + comptime
-    /// frame resolution. Defaults empty for instructions emitted outside a
-    /// node context (synthetic prologue/epilogue, etc.).
-    current_span: Span = .{},
     /// Answers what an instruction typed `.unresolved` is appended as, and
     /// which recovery values a function may hold; null when no lowering
     /// drives this builder.
@@ -472,12 +466,17 @@ pub const Builder = struct {
         allowed: *const fn (ctx: *anyopaque, func: FuncId) verify.Allowed,
     };
 
-    /// Where emission goes: a function, its current block, and the ref its
-    /// next instruction takes.
+    /// Where emission goes: a function, its current block, the ref its
+    /// next instruction takes, and the source span that instruction carries.
     pub const Cursor = struct {
         func: ?FuncId = null,
         block: ?BlockId = null,
         counter: u32 = 0,
+        /// The span of the source node being lowered; lowering sets it
+        /// (save/restore) at each node for DWARF `.debug_line` and comptime
+        /// frame resolution. Null outside any node: the instruction carries the
+        /// `decl_span` of `func`.
+        span: ?Span = null,
         /// The function holds a `poison` or an `awaiting`.
         recovery: bool = false,
         /// Control left before the cursor: nothing emitted is kept until the
@@ -508,12 +507,15 @@ pub const Builder = struct {
     }
 
     /// Starts `func`'s body: the cursor names `func`, with refs 0..N-1
-    /// reserved for its parameters and no block. Returns the cursor it
-    /// replaced.
+    /// reserved for its parameters, no block, and no node span. A function
+    /// with no declaration span takes the span the builder stood at. Returns
+    /// the cursor it replaced.
     pub fn enterFunction(self: *Builder, func: FuncId) Cursor {
+        const at = self.currentSpan();
         const f = self.module.getFunctionMut(func);
         std.debug.assert(f.blocks.items.len == 0 and f.refs.items.len == 0 and f.summary.isEmpty());
         f.under_construction = true;
+        if (f.decl_span == null) f.decl_span = at;
         const outer = self.cursor;
         self.cursor = .{ .func = func, .counter = @intCast(f.params.len) };
         return outer;
@@ -710,7 +712,14 @@ pub const Builder = struct {
     // ── Emit helpers ────────────────────────────────────────────────
 
     pub fn emit(self: *Builder, op: Op, ty: TypeId) Ref {
-        return self.emitSpan(op, ty, self.current_span);
+        return self.emitSpan(op, ty, self.currentSpan());
+    }
+
+    /// The span the next instruction carries.
+    pub fn currentSpan(self: *const Builder) Span {
+        if (self.cursor.span) |span| return span;
+        const func = self.cursor.func orelse return .{};
+        return self.module.getFunction(func).decl_span.?;
     }
 
     fn emitSpan(self: *Builder, op: Op, ty: TypeId, span: Span) Ref {
@@ -723,7 +732,7 @@ pub const Builder = struct {
     /// Emit an instruction with no meaningful result (terminators, stores).
     pub fn emitVoid(self: *Builder, op: Op, ty: TypeId) void {
         if (self.cursor.dead) return;
-        self.append(.{ .op = op, .ty = ty, .span = self.current_span });
+        self.append(.{ .op = op, .ty = ty, .span = self.currentSpan() });
     }
 
     /// An operation over a recovery value is a recovery value of its own
