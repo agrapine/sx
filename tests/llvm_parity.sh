@@ -1632,6 +1632,7 @@ for src in \
     examples/comptime/an-index-through-a-pointer-to-a-string-byte-at-compile-time-reads-a-later-byte.sx \
     examples/comptime/print-and-format-at-compile-time-write-an-f32-field-at-its-own-precision.sx \
     examples/comptime/the-arm-of-if-comptime-active-calls-a-compile-time-only-intrinsic.sx \
+    examples/comptime/a-function-that-only-the-arm-of-if-comptime-active-calls-can-call-a-compile-time-only-intrinsic.sx \
     examples/comptime/the-getter-of-the-comptime-scope-reads-through-a-scope-alias.sx \
     examples/errors/1034-errors-interp-frames.sx \
     examples/errors/a-run-constant-before-a-run-statement-takes-the-first-root-frame-number.sx \
