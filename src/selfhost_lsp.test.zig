@@ -91,6 +91,31 @@ fn expectPosition(value: std.json.Value, line: i64, character: i64) !void {
     try std.testing.expectEqual(character, value.object.get("character").?.integer);
 }
 
+fn startSession(a: std.mem.Allocator, io: std.Io, sx_boot: []const u8, cwd: []const u8, env: *const std.process.Environ.Map, read_buf: []u8) !Session {
+    var session: Session = .{
+        .a = a,
+        .io = io,
+        .child = try std.process.spawn(io, .{
+            .argv = &.{ sx_boot, "lsp" },
+            .cwd = .{ .path = cwd },
+            .environ_map = env,
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        }),
+        .reader = undefined,
+    };
+    session.reader = session.child.stdout.?.readerStreaming(io, read_buf);
+    return session;
+}
+
+fn endSession(session: *Session) !void {
+    const shutdown = try session.request(99, "shutdown", "null");
+    try std.testing.expect(shutdown.object.get("result").? == .null);
+    try session.notify("exit", "null");
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try session.child.wait(session.io));
+}
+
 test "an editor session runs on sx-boot lsp from initialize to exit" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
@@ -123,21 +148,8 @@ test "an editor session runs on sx-boot lsp from initialize to exit" {
 
     var env = std.process.Environ.Map.init(a);
     try env.put("SX_STDLIB_PATH", corpus_paths.library_dir);
-    var session: Session = .{
-        .a = a,
-        .io = io,
-        .child = try std.process.spawn(io, .{
-            .argv = &.{ sx_boot, "lsp" },
-            .cwd = .{ .path = workspace },
-            .environ_map = &env,
-            .stdin = .pipe,
-            .stdout = .pipe,
-            .stderr = .ignore,
-        }),
-        .reader = undefined,
-    };
     var read_buf: [4096]u8 = undefined;
-    session.reader = session.child.stdout.?.readerStreaming(io, &read_buf);
+    var session = try startSession(a, io, sx_boot, workspace, &env, &read_buf);
     errdefer session.child.kill(io);
 
     const init = try session.request(1, "initialize", try std.fmt.allocPrint(a, "{{\"rootUri\":{s},\"capabilities\":{{}}}}", .{try jsonString(a, root_uri)}));
@@ -182,8 +194,22 @@ test "an editor session runs on sx-boot lsp from initialize to exit" {
     const imported = (try session.request(5, "textDocument/definition", try position(a, uri, 14, 5))).object.get("result").?.object;
     try std.testing.expect(std.mem.endsWith(u8, imported.get("uri").?.string, "/modules/std.sx"));
 
-    const shutdown = try session.request(6, "shutdown", "null");
-    try std.testing.expect(shutdown.object.get("result").? == .null);
-    try session.notify("exit", "null");
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try session.child.wait(io));
+    try endSession(&session);
+
+    // With no workspace `main.sx`, an open file is its own entry. A file with
+    // no `main` is a module: its check reports the errors of loading it.
+    const module_path = try std.fs.path.join(a, &.{ dir, "module.sx" });
+    const module_source = "@import \"modules/std.sx\";\n\ntwice :: (v: i64) -> i64 {\n    return v * 2;\n}\n";
+    try cwd.writeFile(io, .{ .sub_path = module_path, .data = module_source });
+    const module_uri = try std.fmt.allocPrint(a, "file://{s}", .{module_path});
+    var module_buf: [4096]u8 = undefined;
+    var module_session = try startSession(a, io, sx_boot, dir, &env, &module_buf);
+    errdefer module_session.child.kill(io);
+    _ = try module_session.request(1, "initialize", "{\"capabilities\":{}}");
+    try module_session.notify("textDocument/didOpen", try std.fmt.allocPrint(a, "{{\"textDocument\":{{\"uri\":{s},\"languageId\":\"sx\",\"version\":1,\"text\":{s}}}}}", .{ try jsonString(a, module_uri), try jsonString(a, module_source) }));
+    try std.testing.expectEqual(@as(usize, 0), (try module_session.diagnostics(module_uri)).len);
+    const unclosed = try std.mem.replaceOwned(u8, a, module_source, "return v * 2;\n}", "return v * 2;\n");
+    try module_session.notify("textDocument/didChange", try std.fmt.allocPrint(a, "{{\"textDocument\":{{\"uri\":{s},\"version\":2}},\"contentChanges\":[{{\"text\":{s}}}]}}", .{ try jsonString(a, module_uri), try jsonString(a, unclosed) }));
+    try std.testing.expectEqual(@as(usize, 1), (try module_session.diagnostics(module_uri)).len);
+    try endSession(&module_session);
 }
