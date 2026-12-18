@@ -1392,11 +1392,78 @@ sema_decl :: scope {
         return tryBuildConstAggregateWithSubst(ctx, modId, scopeId, nid, ty, *emptySub);
     }
 
+    // An `any` global is the view `{ payload address, type tag }` over a
+    // mutable payload global beside it: writes through its data pointer land
+    // in the payload.
+    private buildConstAnyGlobal :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, subst: *sema_ctx.TypeSubst) -> ConstAggRes {
+        tt := *ctx.irMod.types;
+        srcTy := inferGlobalSlotType(ctx, modId, scopeId, nid, subst) ?? return .not_const;
+        if srcTy == sir.TYPE_UNRESOLVED or srcTy == ir_types.TYPE_VOID or tt.kindOf(srcTy) == .any_ty { return .not_const; }
+        payload : sir.ConstVal = .{};
+        match tryBuildConstAggregateWithSubst(ctx, modId, scopeId, nid, srcTy, subst) {
+            case .ok: |v| { payload = v; }
+            case .needs_opt_init: return .needs_opt_init;
+            case .not_const: return .not_const;
+        }
+        seq := ctx.nextGlobalSeq;
+        ctx.nextGlobalSeq += 1;
+        payloadGid := ctx.irMod.addGlobal(sir.GlobalRec{
+            name = tt.internString(concat("__any_payload_", sema_ctx.SemaCtx.u32Key(seq))),
+            ty = srcTy,
+            isConst = false,
+            initVal = payload,
+        });
+        agg := sir.ConstVal{ tag = .aggregate };
+        agg.elems.append(sir.ConstVal{ tag = .global_ref, idVal = payloadGid });
+        agg.elems.append(sir.ConstVal{ tag = .int, intVal = srcTy as i64 });
+        return .ok(agg);
+    }
+
     tryBuildConstAggregateWithSubst :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, ty: u32, subst: *sema_ctx.TypeSubst) -> ConstAggRes {
         tree := ctx.treeOf(modId);
         nd := tree.nodes.items[nid as i64].data;
         emptySub := sema_ctx.TypeSubst{};
         tt := *ctx.irMod.types;
+        isBareInit := false;
+        match nd {
+            case .undef_literal: { isBareInit = true; }
+            case .null_literal: { isBareInit = true; }
+            case .default_value: { isBareInit = true; }
+            else: {}
+        }
+        if !isBareInit {
+            tRec0 := tt.types.items[ty];
+            if tRec0.kind == .struct_ty and tRec0.isInterface {
+                innerN := nid;
+                match nd {
+                    case .unary_op: |uIdx| {
+                        uo := tree.unaryOps.items[uIdx];
+                        if uo.op == .address_of or uo.op == .xx_op { innerN = uo.operand; }
+                    }
+                    else: {}
+                }
+                if path := sema_types.extractDotPath(tree, innerN) {
+                    if d := sema_types.resolveDeclName(ctx, scopeId, path, false) {
+                        if fd := sema_types.followDeclAlias(ctx, d) {
+                            if fd.kind == .var_d {
+                                gid := ensureGlobal(ctx, fd.modId, fd.scopeId, fd.nodeId) ?? return .not_const;
+                                gTy := ctx.globals.items[gid].ty;
+                                if vtGid := sema_iface.ensureVtableGlobalAt(ctx, ty, gTy, modId, nid) {
+                                    agg := sir.ConstVal{ tag = .aggregate };
+                                    agg.elems.append(sir.ConstVal{ tag = .global_ref, idVal = gid });
+                                    agg.elems.append(sir.ConstVal{ tag = .int, intVal = gTy as i64 });
+                                    agg.elems.append(sir.ConstVal{ tag = .global_ref, idVal = vtGid });
+                                    return .ok(agg);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if tRec0.kind == .any_ty {
+                return buildConstAnyGlobal(ctx, modId, scopeId, nid, subst);
+            }
+        }
         match nd {
             case .undef_literal: return .ok(sir.ConstVal{ tag = .zeroinit });
             case .default_value: return tryBuildConstDefault(ctx, ty);
@@ -1550,6 +1617,7 @@ sema_decl :: scope {
             else: {}
         }
         tRec := tt.types.items[ty as i64];
+        if tRec.kind == .struct_ty and tRec.isInterface { return .not_const; }
         if tRec.kind == .optional {
             cv := sema_ct.evalConstInDeclScope(ctx, modId, scopeId, nid, subst);
             if ctx.hasErr() { return .not_const; }
@@ -1614,34 +1682,6 @@ sema_decl :: scope {
                 }
                 else: {}
             }
-        }
-        if tRec.kind == .struct_ty and tRec.isInterface {
-            innerN := nid;
-            match nd {
-                case .unary_op: |uIdx| {
-                    uo := tree.unaryOps.items[uIdx as i64];
-                    if uo.op == .address_of { innerN = uo.operand; }
-                }
-                else: {}
-            }
-            if path := sema_types.extractDotPath(tree, innerN) {
-                if d := sema_types.resolveDeclName(ctx, scopeId, path, false) {
-                    if fd := sema_types.followDeclAlias(ctx, d) {
-                        if fd.kind == .var_d {
-                            gid := ensureGlobal(ctx, fd.modId, fd.scopeId, fd.nodeId) ?? return .not_const;
-                            gTy := ctx.globals.items[gid as i64].ty;
-                            if vtGid := sema_iface.ensureVtableGlobalAt(ctx, ty, gTy, modId, nid) {
-                                agg := sir.ConstVal{ tag = .aggregate };
-                                agg.elems.append(sir.ConstVal{ tag = .global_ref, idVal = gid });
-                                agg.elems.append(sir.ConstVal{ tag = .int, intVal = gTy as i64 });
-                                agg.elems.append(sir.ConstVal{ tag = .global_ref, idVal = vtGid });
-                                return .ok(agg);
-                            }
-                        }
-                    }
-                }
-            }
-            return .not_const;
         }
         match nd {
             case .struct_literal: |slIdx| {
@@ -2409,8 +2449,26 @@ sema_decl :: scope {
                 }
                 return null;
             }
+            case .slice_expr: |idx| {
+                se := tree.sliceExprs.items[idx];
+                ot := inferNodeType(ctx, modId, scopeId, se.object, subst) ?? return null;
+                return subsliceType(*ctx.irMod.types, ot, se.end_expr == null);
+            }
             else: return null;
         }
+    }
+
+    // The type of `obj[a..b]` over an `objTy` object: a slice of its element.
+    // An open-ended subslice (`obj[a..]`) keeps the object's sentinel.
+    private subsliceType :: (tt: *ir_types.TypeTable, objTy: u32, openEnded: bool) -> ?u32 {
+        baseTy := objTy;
+        if tt.kindOf(baseTy) == .pointer and tt.kindOf(tt.types.items[baseTy].elemTy) == .array {
+            baseTy = tt.types.items[baseTy].elemTy;
+        }
+        bk := tt.kindOf(baseTy);
+        if bk != .slice and bk != .array and bk != .many_pointer { return null; }
+        sent : ?i64 = if openEnded then tt.meta.items[baseTy].sentinel else null;
+        return tt.sliceOf(tt.types.items[baseTy].elemTy, ir_types.TYPE_I64, sent);
     }
 
     private inferFnReturnType :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, fnNodeId: ast.NodeId, subst: *sema_ctx.TypeSubst, visiting: *List(string)) -> ?u32 {
