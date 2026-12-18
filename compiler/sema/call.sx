@@ -5524,6 +5524,7 @@ sema_call :: scope {
                                     if infTy := infTyOpt {
                                         if !ctx.hasErr() {
                                             if flexRound { widenGenericBinding(ctx, fnTree, p.type_expr, infTy, sub); }
+                                            bindNamedFnChannel(ctx, fnTree, fd, p, ctx.treeOf(callModId), callScopeId, argExpr, infTy, sub);
                                             sema_iface.unifyParamType(ctx, fnModId, fnScopeId, p.type_expr, infTy, sub, fnGenNames);
                                         }
                                     }
@@ -5728,12 +5729,16 @@ sema_call :: scope {
             case .closure_type_expr: |ctIdx| {
                 ct := fnTree.closureTypeExprs.items[ctIdx as i64];
                 if ct.pack_name == null {
-                    return resolveFnTypeExprHint(ctx, fnModId, fnScopeId, ct.param_types, ct.return_type, sub);
+                    h := resolveFnTypeExprHint(ctx, fnModId, fnScopeId, ct.param_types, ct.return_type, sub) ?? return null;
+                    h.emptyChannel = sema_iface.boundChannelIsBinder(fnTree, ct.return_type);
+                    return h;
                 }
             }
             case .function_type_expr: |ftIdx| {
                 ft := fnTree.fnTypeExprs.items[ftIdx as i64];
-                return resolveFnTypeExprHint(ctx, fnModId, fnScopeId, ft.param_types, ft.return_type, sub);
+                h := resolveFnTypeExprHint(ctx, fnModId, fnScopeId, ft.param_types, ft.return_type, sub) ?? return null;
+                h.emptyChannel = sema_iface.boundChannelIsBinder(fnTree, ft.return_type);
+                return h;
             }
             else: {}
         }
@@ -5887,6 +5892,11 @@ sema_call :: scope {
     }
 
     private paramBoundTakesChannel :: (fnTree: *ast.Ast, fd: ast.FnDecl, typeExprNode: ast.NodeId) -> bool {
+        return paramBoundChannelBinder(fnTree, fd, typeExprNode) != null;
+    }
+
+    // The name of the binder that the channel of the parameter's callable bound introduces (`E` in `$F/() -> ($R, !$E)`).
+    private paramBoundChannelBinder :: (fnTree: *ast.Ast, fd: ast.FnDecl, typeExprNode: ast.NodeId) -> ?string {
         match fnTree.nodes.items[typeExprNode].data {
             case .type_expr: |tIdx| {
                 te := fnTree.typeExprs.items[tIdx];
@@ -5895,9 +5905,7 @@ sema_call :: scope {
                     bNode := fnTree.nodeIds.items[te.type_bounds.start + bi];
                     match fnTree.nodes.items[bNode].data {
                         case .function_type_expr: |ftIdx| {
-                            if sema_iface.boundChannelIsBinder(fnTree, fnTree.fnTypeExprs.items[ftIdx].return_type) {
-                                return true;
-                            }
+                            if b := sema_iface.boundChannelBinder(fnTree, fnTree.fnTypeExprs.items[ftIdx].return_type) { return b; }
                         }
                         else: {}
                     }
@@ -5912,9 +5920,7 @@ sema_call :: scope {
                             bNode := fnTree.nodeIds.items[tp.type_bounds.start + bi2];
                             match fnTree.nodes.items[bNode].data {
                                 case .function_type_expr: |ftIdx| {
-                                    if sema_iface.boundChannelIsBinder(fnTree, fnTree.fnTypeExprs.items[ftIdx].return_type) {
-                                        return true;
-                                    }
+                                    if b := sema_iface.boundChannelBinder(fnTree, fnTree.fnTypeExprs.items[ftIdx].return_type) { return b; }
                                 }
                                 else: {}
                             }
@@ -5926,7 +5932,61 @@ sema_call :: scope {
             }
             else: {}
         }
-        return false;
+        return null;
+    }
+
+    // A function named at a bound with a channel binder gives the binder its own channel: the open `!`
+    // when its body has no static member set, else its members joined with those its shape converges to.
+    private bindNamedFnChannel :: (ctx: *sema_ctx.SemaCtx, fnTree: *ast.Ast, fd: ast.FnDecl, p: ast.Param, callTree: *ast.Ast, callScopeId: u32, argExpr: ast.NodeId, argTy: u32, sub: *sema_ctx.TypeSubst) {
+        binder := paramBoundChannelBinder(fnTree, fd, p.type_expr) ?? return;
+        if sub.find(binder) != null { return; }
+        name := "";
+        match callTree.nodes.items[argExpr].data {
+            case .identifier: |idIdx| { name = callTree.identifiers.items[idIdx].name; }
+            else: return;
+        }
+        if ctx.lookupLocal(name) != null { return; }
+        de := sema_types.resolveDeclName(ctx, callScopeId, name, true) ?? return;
+        target := sema_types.followDeclAlias(ctx, de) ?? return;
+        if target.kind != .fn_d { return; }
+        tTree := ctx.treeOf(target.modId);
+        fdIdx : u32 = 0;
+        match tTree.nodes.items[target.nodeId].data {
+            case .fn_decl: |fIdx| { fdIdx = fIdx; }
+            else: return;
+        }
+        tfd := tTree.fnDecls.items[fdIdx];
+        if sema_decl.isGenericFnDecl(tTree, tfd) or !sema_control.writesInferredChannel(tTree, tfd.return_type) { return; }
+        tt := *ctx.irMod.types;
+        empty : [0]u32 = .[];
+        emptySub := sema_ctx.TypeSubst{};
+        own := sema_control.inferredDeclChannel(ctx, target.modId, target.scopeId, target.nodeId, tfd.body, *emptySub) ?? {
+            sub.bindType(binder, tt.internErrorSet("!", empty[0..0]));
+            return;
+        };
+        sig := sema_iface.callableSigOf(ctx, argTy) ?? return;
+        defer sig.params.deinit();
+        if tt.kindOf(sig.retTy) != .failable { return; }
+        shape := sema_iface.convergedCallableErrTy(ctx, sig.params.items, sig.retTy, tt.types.items[sig.retTy].auxTy);
+        tags := List(u32){};
+        defer tags.deinit();
+        ownTags := tt.meta.items[own].errorTags;
+        i : i64 = 0;
+        while i < ownTags.len { tags.append(ownTags.items[i]); i += 1; }
+        shapeTags := tt.meta.items[shape].errorTags;
+        i = 0;
+        while i < shapeTags.len {
+            seen := false;
+            k : i64 = 0;
+            while k < tags.len {
+                if tags.items[k] == shapeTags.items[i] { seen = true; break; }
+                k += 1;
+            }
+            if !seen { tags.append(shapeTags.items[i]); }
+            i += 1;
+        }
+        if tags.len == 0 { return; }
+        sub.bindType(binder, tt.internErrorSet("!", tags.items));
     }
 
     private maybeLiftChannellessArg :: (
@@ -6465,6 +6525,9 @@ sema_call :: scope {
                     }
                     if argVal.diverged or ctx.builder.isDead() { prep.divergedVal = argVal; return true; }
                     argVal = maybeLiftChannellessArg(ctx, fnTree, fd, p, argVal, *prep.sub, *soFarSub) ?? return false;
+                    bindNamedFnChannel(ctx, fnTree, fd, p, callTree, callScopeId, argExpr, argVal.ty, *prep.sub);
+                    bindNamedFnChannel(ctx, fnTree, fd, p, callTree, callScopeId, argExpr, argVal.ty, *soFarSub);
+                    if ctx.hasErr() { return false; }
                     sema_iface.unifyParamType(ctx, fnModId, fnScopeId, p.type_expr, argVal.ty, *prep.sub, *fnGenNames);
                     sema_iface.unifyParamType(ctx, fnModId, fnScopeId, p.type_expr, argVal.ty, *soFarSub, *fnGenNames);
                     if ctx.hasErr() { return false; }

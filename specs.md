@@ -1938,6 +1938,9 @@ stats  :: (a: i32, b: i32) -> (sum: i32, big: bool) { return sum = a + b, big = 
   access (`c := stats(…); c.sum`). For a failable multi-return the error rides
   the separate `!` channel — a bound value (`c := f() catch … `) holds only the
   value slots, never the error.
+- **Optional.** `-> ?(A, B)` returns null or the tuple of the value slots
+  (`return null`, `return .{ a, b }`). It returns one value, the optional, so
+  it takes no `!` slot and no bare comma list `return a, b`.
 - **Named returns as locals.** Named slots are in-scope assignable locals;
   assigning them all *is* the implicit return (no explicit `return` needed). A
   slot may carry a default (`(sum: i32 = 0, good: bool)`), which seeds the local
@@ -8231,7 +8234,7 @@ abi_attr        = '@abi' '(' '.' ('c' | 'win64' | 'naked') ')'
 extern_attr     = '@extern' '(' (lib_ref (',' STRING)? | STRING)? ')'
 export_attr     = '@export' '(' STRING? ')'
 lib_ref         = IDENT ('.' IDENT)*
-ret_type        = type      // the multi-return signature `(A, B)` is a return type only
+ret_type        = type      // the multi-return signature `(A, B)`, alone or under `?`, is a return type only
 chan            = set_ref
                 | '(' set_ref ('|' set_ref)+ ')'   // a composition is parenthesized under `!`
                 | 'error' '{' '}'                  // the empty set
