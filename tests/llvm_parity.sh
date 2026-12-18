@@ -1567,7 +1567,8 @@ done
 # the build, the output of the program and its exit status match the Zig compiler.
 for src in \
     examples/comptime/0647-comptime-pointee-reflection.sx \
-    examples/comptime/an-index-through-a-pointer-to-a-string-byte-at-compile-time-reads-a-later-byte.sx; do
+    examples/comptime/an-index-through-a-pointer-to-a-string-byte-at-compile-time-reads-a-later-byte.sx \
+    examples/comptime/print-and-format-at-compile-time-write-an-f32-field-at-its-own-precision.sx; do
     rid="stage_$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     for comp in zig boot; do
         if [ "$comp" = "zig" ]; then
