@@ -72,7 +72,17 @@ cimport :: scope {
     inline if @host.os == .linux {
         linuxSyscall :: (n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64 @extern(c.libc, "syscall");
     } else {
+        // Offset of d_name in Darwin 64-bit-inode struct dirent.
+        private DARWIN_DIRENT_NAME_OFF : i64 : 21;
         private cRealpath :: (path: [*:0]u8, resolved: [*]u8) -> ?[*:0]u8 @extern(c.libc, "realpath$DARWIN_EXTSN");
+        inline if @host.os == .macos and @host.arch == .x86_64 {
+            private cOpendir :: (path: [*:0]u8) -> ?*void @extern(c.libc, "opendir$INODE64");
+            private cReaddir :: (dir: *void) -> ?[*]u8 @extern(c.libc, "readdir$INODE64");
+        } else {
+            private cOpendir :: (path: [*:0]u8) -> ?*void @extern(c.libc, "opendir");
+            private cReaddir :: (dir: *void) -> ?[*]u8 @extern(c.libc, "readdir");
+        }
+        private cClosedir :: (dir: *void) -> i32 @extern(c.libc, "closedir");
     }
 
     dirName :: (path: string) -> string {
@@ -1130,26 +1140,34 @@ cimport :: scope {
         return s[lo..hi];
     }
 
+    private stripTrailingPtrQualToken :: (s: string, tok: string) -> ?string {
+        if !slice.endsWith(s, tok) or s.len <= tok.len { return null; }
+        sep := s[s.len - tok.len - 1];
+        if sep != ' ' and sep != '\t' and sep != '*' { return null; }
+        cand := trimSpaces(s[0 .. s.len - tok.len]);
+        i : i64 = 0;
+        while i < cand.len {
+            if cand[i] == '*' { return cand; }
+            i += 1;
+        }
+        return null;
+    }
+
     private stripTrailingPtrQuals :: (s: string) -> string {
         cur := trimSpaces(s);
         while true {
-            next : ?string = null;
-            if slice.endsWith(cur, "restrict") and cur.len > 8 {
-                cand := trimSpaces(cur[0 .. cur.len - 8]);
-                if cand.len > 0 and cand[cand.len - 1] == '*' { next = cand; }
-            } else if slice.endsWith(cur, "__restrict") and cur.len > 10 {
-                cand := trimSpaces(cur[0 .. cur.len - 10]);
-                if cand.len > 0 and cand[cand.len - 1] == '*' { next = cand; }
-            } else if slice.endsWith(cur, "__restrict__") and cur.len > 12 {
-                cand := trimSpaces(cur[0 .. cur.len - 12]);
-                if cand.len > 0 and cand[cand.len - 1] == '*' { next = cand; }
-            } else if slice.endsWith(cur, "const") and cur.len > 5 {
-                cand := trimSpaces(cur[0 .. cur.len - 5]);
-                if cand.len > 0 and cand[cand.len - 1] == '*' { next = cand; }
-            } else if slice.endsWith(cur, "volatile") and cur.len > 8 {
-                cand := trimSpaces(cur[0 .. cur.len - 8]);
-                if cand.len > 0 and cand[cand.len - 1] == '*' { next = cand; }
-            }
+            next : ?string = stripTrailingPtrQualToken(cur, "restrict");
+            if next == null { next = stripTrailingPtrQualToken(cur, "__restrict"); }
+            if next == null { next = stripTrailingPtrQualToken(cur, "__restrict__"); }
+            if next == null { next = stripTrailingPtrQualToken(cur, "const"); }
+            if next == null { next = stripTrailingPtrQualToken(cur, "volatile"); }
+            if next == null { next = stripTrailingPtrQualToken(cur, "_Nullable"); }
+            if next == null { next = stripTrailingPtrQualToken(cur, "_Nonnull"); }
+            if next == null { next = stripTrailingPtrQualToken(cur, "_Null_unspecified"); }
+            if next == null { next = stripTrailingPtrQualToken(cur, "_Nullable_result"); }
+            if next == null { next = stripTrailingPtrQualToken(cur, "__nullable"); }
+            if next == null { next = stripTrailingPtrQualToken(cur, "__nonnull"); }
+            if next == null { next = stripTrailingPtrQualToken(cur, "__null_unspecified"); }
             if n := next {
                 cur = n;
             } else {
@@ -1508,6 +1526,347 @@ cimport :: scope {
         }
     }
 
+    AppleSdkKind :: enum u8 {
+        macosx = 0;
+        iphoneos = 1;
+        iphonesimulator = 2;
+    }
+
+    private SysrootFlagKind :: enum u8 {
+        isysroot = 0;
+        sysroot = 1;
+    }
+
+    private ResolvedSysroot :: struct {
+        flagKind: SysrootFlagKind;
+        path: string;
+    }
+
+    private SysrootCacheSlot :: struct {
+        probed: bool = false;
+        path: ?string = null;
+    }
+
+    private cachedMacosSdk : SysrootCacheSlot = .{};
+    private cachedIosSdk : SysrootCacheSlot = .{};
+    private cachedIosSimSdk : SysrootCacheSlot = .{};
+    private cachedAndroidSysroot : SysrootCacheSlot = .{};
+
+    strLess :: (a: string, b: string) -> bool {
+        n := if a.len < b.len then a.len else b.len;
+        i : i64 = 0;
+        while i < n {
+            if a[i] != b[i] { return a[i] < b[i]; }
+            i += 1;
+        }
+        return a.len < b.len;
+    }
+
+    sortStrings :: (items: []string) {
+        i : i64 = 1;
+        while i < items.len {
+            key := items[i];
+            j := i;
+            while j > 0 and strLess(key, items[j - 1]) {
+                items[j] = items[j - 1];
+                j -= 1;
+            }
+            items[j] = key;
+            i += 1;
+        }
+    }
+
+    listDirNames :: (dirPath: string) -> ?List(string) {
+        z := mem.cloneZ(context.allocator, dirPath);
+        defer mem.free(context.allocator, z);
+        inline if @host.os == .linux {
+            openNum : i64 = 56;
+            dentsNum : i64 = 61;
+            oDir : i64 = 0x4000;
+            inline if @host.arch == .x86_64 {
+                openNum = 257;
+                dentsNum = 217;
+                oDir = 0x10000;
+            }
+            fd := linuxSyscall(openNum, AT_FDCWD, @reinterpret(usize, z.ptr) as i64, oDir, 0, 0, 0);
+            if fd < 0 { return null; }
+            defer closeRawFd(fd as i32);
+
+            out := List(string).withCapacity(16);
+            buf := mem.alloc(context.allocator, u8, 8192);
+            defer mem.free(context.allocator, buf);
+            while true {
+                nread := linuxSyscall(dentsNum, fd, @reinterpret(usize, buf.ptr) as i64, 8192, 0, 0, 0);
+                if nread <= 0 { break; }
+                pos : i64 = 0;
+                while pos + 19 < nread {
+                    recLen := (buf[pos + 16] as i64) | ((buf[pos + 17] as i64) << 8);
+                    if recLen <= 0 or pos + recLen > nread { break; }
+                    nameStart := pos + 19;
+                    nameEnd := nameStart;
+                    while nameEnd < pos + recLen and buf[nameEnd] != 0 { nameEnd += 1; }
+                    nm := buf[nameStart..nameEnd];
+                    if nm.len > 0 and !slice.equal(nm, ".") and !slice.equal(nm, "..") {
+                        out.append(mem.clone(context.allocator, nm));
+                    }
+                    pos += recLen;
+                }
+            }
+            sortStrings(out.items);
+            return out;
+        } else {
+            dp := cOpendir(z) ?? return null;
+            defer { _ = cClosedir(dp); }
+            out := List(string).withCapacity(16);
+            while true {
+                ent := cReaddir(dp) ?? break;
+                namePtr := *ent[DARWIN_DIRENT_NAME_OFF];
+                nlen : i64 = 0;
+                while namePtr[nlen] != 0 { nlen += 1; }
+                nm := string{ ptr = namePtr, len = nlen };
+                if nm.len > 0 and !slice.equal(nm, ".") and !slice.equal(nm, "..") {
+                    out.append(mem.clone(context.allocator, nm));
+                }
+            }
+            sortStrings(out.items);
+            return out;
+        }
+    }
+
+    private hasExplicitSysroot :: (flags: []string) -> bool {
+        i : i64 = 0;
+        while i < flags.len {
+            f := flags[i];
+            if slice.startsWith(f, "-isysroot") or
+               slice.equal(f, "--sysroot") or
+               slice.startsWith(f, "--sysroot=") {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    private isHostTargetOs :: (os: llvm_target.Os) -> bool {
+        inline if @host.os == .macos { return os == .macos; }
+        inline if @host.os == .linux { return os == .linux; }
+        inline if @host.os == .windows { return os == .windows; }
+        return false;
+    }
+
+    private discoverAppleSdkViaXcrun :: (sdkName: string, tmpSeq: *i64) -> ?string {
+        inline if @host.os != .macos {
+            return null;
+        } else {
+            xcrunPath := findInPath("xcrun") ?? return null;
+            defer mem.free(context.allocator, xcrunPath);
+            argv : [4]string = .[ xcrunPath, "--sdk", sdkName, "--show-sdk-path" ];
+            cap := runSubprocessCapture(xcrunPath, argv[0..4], tmpSeq);
+            if cap.stderr.len > 0 { mem.free(context.allocator, cap.stderr); }
+            ok := false;
+            match cap.status {
+                case .exited: |code| { ok = code == 0; }
+                else: {}
+            }
+            if !ok {
+                if cap.stdout.len > 0 { mem.free(context.allocator, cap.stdout); }
+                return null;
+            }
+            trimmed := trimSpaces(cap.stdout);
+            if trimmed.len == 0 {
+                if cap.stdout.len > 0 { mem.free(context.allocator, cap.stdout); }
+                return null;
+            }
+            res := mem.clone(context.allocator, trimmed);
+            mem.free(context.allocator, cap.stdout);
+            return res;
+        }
+    }
+
+    resolveAppleSdk :: (kind: AppleSdkKind, tmpSeq: *i64) -> ?string {
+        slot : *SysrootCacheSlot = match kind {
+            case .macosx: *cachedMacosSdk;
+            case .iphoneos: *cachedIosSdk;
+            case .iphonesimulator: *cachedIosSimSdk;
+        };
+        if slot.probed { return slot.path; }
+        slot.probed = true;
+
+        if kind == .macosx {
+            if envSdk := readEnv("SDKROOT") {
+                trimmed := trimSpaces(envSdk);
+                if trimmed.len > 0 {
+                    slot.path = mem.clone(context.allocator, trimmed);
+                    mem.free(context.allocator, envSdk);
+                    return slot.path;
+                }
+                mem.free(context.allocator, envSdk);
+            }
+        }
+
+        sdkName := match kind {
+            case .macosx: "macosx";
+            case .iphoneos: "iphoneos";
+            case .iphonesimulator: "iphonesimulator";
+        };
+        slot.path = discoverAppleSdkViaXcrun(sdkName, tmpSeq);
+        return slot.path;
+    }
+
+    private androidSysrootFromNdkRoot :: (ndkRoot: string) -> string {
+        inline if @host.os == .macos {
+            x86 := joinPath(ndkRoot, "toolchains/llvm/prebuilt/darwin-x86_64/sysroot");
+            if fileExists(x86) { return x86; }
+            arm := joinPath(ndkRoot, "toolchains/llvm/prebuilt/darwin-arm64/sysroot");
+            if fileExists(arm) {
+                mem.free(context.allocator, x86);
+                return arm;
+            }
+            mem.free(context.allocator, arm);
+            return x86;
+        } else {
+            return joinPath(ndkRoot, "toolchains/llvm/prebuilt/linux-x86_64/sysroot");
+        }
+    }
+
+    private discoverAndroidSysroot :: () -> ?string {
+        if ndkHome := readEnv("ANDROID_NDK_HOME") {
+            trimmed := trimSpaces(ndkHome);
+            if trimmed.len > 0 {
+                sr := androidSysrootFromNdkRoot(trimmed);
+                mem.free(context.allocator, ndkHome);
+                return sr;
+            }
+            mem.free(context.allocator, ndkHome);
+        }
+        if ndkRoot := readEnv("ANDROID_NDK_ROOT") {
+            trimmed := trimSpaces(ndkRoot);
+            if trimmed.len > 0 {
+                sr := androidSysrootFromNdkRoot(trimmed);
+                mem.free(context.allocator, ndkRoot);
+                return sr;
+            }
+            mem.free(context.allocator, ndkRoot);
+        }
+        home := readEnv("HOME") ?? return null;
+        defer mem.free(context.allocator, home);
+
+        ndkSubdir := "Android/Sdk/ndk";
+        inline if @host.os == .macos { ndkSubdir = "Library/Android/sdk/ndk"; }
+        ndkParent := joinPath(home, ndkSubdir);
+        defer mem.free(context.allocator, ndkParent);
+
+        entries := listDirNames(ndkParent) ?? return null;
+        defer freeStringList(*entries);
+
+        ei := entries.len - 1;
+        while ei >= 0 {
+            nm := entries.items[ei];
+            candRoot := joinPath(ndkParent, nm);
+            candSr := androidSysrootFromNdkRoot(candRoot);
+            mem.free(context.allocator, candRoot);
+            probeHdr := joinPath(candSr, "usr/include/stdio.h");
+            valid := fileExists(probeHdr);
+            mem.free(context.allocator, probeHdr);
+            if valid {
+                return candSr;
+            }
+            mem.free(context.allocator, candSr);
+            ei -= 1;
+        }
+        return null;
+    }
+
+    private resolveAndroidSysroot :: () -> ?string {
+        if cachedAndroidSysroot.probed { return cachedAndroidSysroot.path; }
+        cachedAndroidSysroot.probed = true;
+        cachedAndroidSysroot.path = discoverAndroidSysroot();
+        return cachedAndroidSysroot.path;
+    }
+
+    private resolveTargetSysroot :: (tgt: *llvm_target.TargetInfo, tmpSeq: *i64) -> ?ResolvedSysroot {
+        if tgt.os == .macos {
+            if sdk := resolveAppleSdk(.macosx, tmpSeq) {
+                return ResolvedSysroot{ flagKind = .isysroot, path = sdk };
+            }
+            return null;
+        }
+        if tgt.os == .ios {
+            kind : AppleSdkKind = if tgt.isSimulator then .iphonesimulator else .iphoneos;
+            if sdk := resolveAppleSdk(kind, tmpSeq) {
+                return ResolvedSysroot{ flagKind = .isysroot, path = sdk };
+            }
+            return null;
+        }
+        if tgt.os == .android {
+            if sr := resolveAndroidSysroot() {
+                return ResolvedSysroot{ flagKind = .sysroot, path = sr };
+            }
+            return null;
+        }
+        return null;
+    }
+
+    private appendSysrootArgs :: (argv: *List(string), sr: ResolvedSysroot) {
+        match sr.flagKind {
+            case .isysroot: {
+                argv.append("-isysroot");
+                argv.append(sr.path);
+            }
+            case .sysroot: {
+                argv.append("--sysroot");
+                argv.append(sr.path);
+            }
+        }
+    }
+
+    private resolveHostFallbackSysroot :: (tmpSeq: *i64) -> ?ResolvedSysroot {
+        inline if @host.os == .macos {
+            if hostSdk := resolveAppleSdk(.macosx, tmpSeq) {
+                return ResolvedSysroot{ flagKind = .isysroot, path = hostSdk };
+            }
+        }
+        return null;
+    }
+
+    private isZeroExit :: (status: ChildStatus) -> bool {
+        match status {
+            case .exited: |code| return code == 0;
+            else: return false;
+        }
+    }
+
+    private buildHeaderParseArgv :: (
+        argv: *List(string),
+        clangPath: string,
+        targetTriple: ?string,
+        sysroot: ?ResolvedSysroot,
+        incDefArgs: []string,
+        flags: []string,
+    ) {
+        argv.append(clangPath);
+        argv.append("-x");
+        argv.append("c");
+        argv.append("-fsyntax-only");
+        argv.append("-Xclang");
+        argv.append("-ast-dump=json");
+        argv.append("-fno-color-diagnostics");
+        argv.append("-w");
+        if tt := targetTriple {
+            argv.append("-target");
+            argv.append(tt);
+        }
+        if sr := sysroot {
+            appendSysrootArgs(argv, sr);
+        }
+        i : i64 = 0;
+        while i < incDefArgs.len {
+            argv.append(incDefArgs[i]);
+            i += 1;
+        }
+        appendFilteredFlags(argv, flags);
+    }
+
     private parseHeaderJson :: (
         jsonText: string,
         outFns: *List(ParsedFnSig),
@@ -1727,34 +2086,37 @@ cimport :: scope {
 
         ownedArgs := List(string).withCapacity(includes.len + defines.len + 4);
         defer freeStringList(*ownedArgs);
-
-        baseArgv := List(string).withCapacity(includes.len + defines.len + flags.len + 12);
-        defer baseArgv.deinit();
-        baseArgv.append(clangPath);
-        baseArgv.append("-x");
-        baseArgv.append("c");
-        baseArgv.append("-fsyntax-only");
-        baseArgv.append("-Xclang");
-        baseArgv.append("-ast-dump=json");
-        baseArgv.append("-fno-color-diagnostics");
-        baseArgv.append("-w");
-        baseArgv.append("-target");
-        baseArgv.append(targetTriple);
         ii : i64 = 0;
         while ii < includes.len {
-            incFlag := concat("-I", dirName(includes[ii]));
-            ownedArgs.append(incFlag);
-            baseArgv.append(incFlag);
+            ownedArgs.append(concat("-I", dirName(includes[ii])));
             ii += 1;
         }
         di : i64 = 0;
         while di < defines.len {
-            defFlag := concat("-D", defines[di]);
-            ownedArgs.append(defFlag);
-            baseArgv.append(defFlag);
+            ownedArgs.append(concat("-D", defines[di]));
             di += 1;
         }
-        appendFilteredFlags(*baseArgv, flags);
+
+        hasUserSysroot := hasExplicitSysroot(flags);
+        tgtOpt := llvm_target.resolve(targetTriple);
+        resolvedSr : ?ResolvedSysroot = null;
+        canFallbackToHost := false;
+        if !hasUserSysroot {
+            if tgt := tgtOpt {
+                resolvedSr = resolveTargetSysroot(*tgt, tmpSeq);
+                if resolvedSr == null and !isHostTargetOs(tgt.os) {
+                    canFallbackToHost = true;
+                }
+            }
+        }
+
+        baseArgv := List(string).withCapacity(includes.len + defines.len + flags.len + 14);
+        defer baseArgv.deinit();
+        buildHeaderParseArgv(*baseArgv, clangPath, targetTriple, resolvedSr, ownedArgs.items, flags);
+
+        hostArgv : List(string) = .{};
+        defer hostArgv.deinit();
+        hostArgvReady := false;
 
         seenMap := ir_types.StrMap{};
         defer seenMap.deinit();
@@ -1772,10 +2134,19 @@ cimport :: scope {
             cap := runSubprocessCapture(clangPath, baseArgv.items, tmpSeq);
             _ = baseArgv.pop();
 
-            okExit := false;
-            match cap.status {
-                case .exited: |code| { okExit = code == 0; }
-                else: {}
+            okExit := isZeroExit(cap.status);
+            if !okExit and canFallbackToHost {
+                if !hostArgvReady {
+                    hostArgvReady = true;
+                    hostSr := resolveHostFallbackSysroot(tmpSeq);
+                    buildHeaderParseArgv(*hostArgv, clangPath, null, hostSr, ownedArgs.items, flags);
+                }
+                if cap.stdout.len > 0 { mem.free(context.allocator, cap.stdout); }
+                if cap.stderr.len > 0 { mem.free(context.allocator, cap.stderr); }
+                hostArgv.append(hdr);
+                cap = runSubprocessCapture(clangPath, hostArgv.items, tmpSeq);
+                _ = hostArgv.pop();
+                okExit = isZeroExit(cap.status);
             }
             if !okExit {
                 errDetail := extractClangError(cap.stderr);
@@ -2553,6 +2924,7 @@ cimport :: scope {
         clangVersion: ?string,
         triple: string,
         explicitTarget: bool,
+        sysrootPath: ?string,
     ) -> u64 {
         hs := CacheHasher{};
         hs.mixTag("sx-boot-c-import-v1");
@@ -2599,6 +2971,10 @@ cimport :: scope {
         hs.mixTag("target");
         hs.mixByte(if explicitTarget then 1 else 0);
         hs.mixBytes(triple);
+        if sr := sysrootPath {
+            hs.mixTag("sysroot");
+            hs.mixBytes(sr);
+        }
         return hs.finish();
     }
 
@@ -2653,17 +3029,29 @@ cimport :: scope {
             defer filteredFlags.deinit();
             appendFilteredFlags(*filteredFlags, u.flags.items);
 
+            resolvedSr : ?ResolvedSysroot = null;
+            if !hasExplicitSysroot(filteredFlags.items) {
+                resolvedSr = resolveTargetSysroot(tgt, tmpSeq);
+            }
+            sysrootPath : ?string = null;
+            if sr := resolvedSr {
+                sysrootPath = sr.path;
+            }
+
             ownedFlags := List(string).withCapacity(u.includes.len + u.defines.len);
-            baseArgv := List(string).withCapacity(u.includes.len + u.defines.len + filteredFlags.len + 14);
+            baseArgv := List(string).withCapacity(u.includes.len + u.defines.len + filteredFlags.len + 16);
             baseArgv.append(clangPath);
             baseArgv.append("-c");
             baseArgv.append("-fPIC");
             baseArgv.append("-w");
             baseArgv.append(optFlag);
             baseArgv.append("-fno-emulated-tls");
-            if explicitTarget or tgt.os == .ios {
+            if explicitTarget or tgt.os == .ios or tgt.os == .android {
                 baseArgv.append("-target");
                 baseArgv.append(tgt.triple);
+            }
+            if sr := resolvedSr {
+                appendSysrootArgs(*baseArgv, sr);
             }
             ii : i64 = 0;
             while ii < u.includes.len {
@@ -2747,7 +3135,8 @@ cimport :: scope {
                             clangPath,
                             clangVersion,
                             tgt.triple,
-                            explicitTarget or tgt.os == .ios,
+                            explicitTarget or tgt.os == .ios or tgt.os == .android,
+                            sysrootPath,
                         );
                         depBytes.deinit();
                         mem.free(context.allocator, srcBytes);
