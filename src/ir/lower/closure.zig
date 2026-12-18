@@ -102,19 +102,28 @@ pub const ValueCallee = union(enum) {
     fn_ptr: types.TypeInfo.FunctionInfo,
 };
 
-/// The one ordered classification of a callable value. A unique lambda and a
-/// callable nominal are reached through one level of `*T`; a `Closure` and a
-/// function pointer are matched on `ty` itself, so `*Closure(…)` and
-/// `*(i64) -> i64` are not callable.
+/// The one ordered classification of a callable value. A unique lambda, a
+/// callable nominal and a function are reached through one level of `*T`; a
+/// `Closure` is matched on `ty` itself, so `*Closure(…)` is not callable.
 pub fn callableShapeOf(self: *Lowering, ty: TypeId) ?ValueCallee {
     if (uniqueLambdaThrough(self, ty)) |u| return .{ .unique = u };
     if (callableNominalThrough(self, ty)) |cn| return .{ .nominal = cn };
+    if (fnTypeThrough(self, ty)) |f| return .{ .fn_ptr = self.module.types.get(f).function };
     if (ty.isBuiltin()) return null;
     return switch (self.module.types.get(ty)) {
         .closure => |c| .{ .closure = c },
-        .function => |f| .{ .fn_ptr = f },
         else => null,
     };
+}
+
+/// The function type a callee of type `ty` calls: `ty` itself, or the pointee
+/// of a `*F`, whose call reads the function the pointer names.
+pub fn fnTypeThrough(self: *Lowering, ty: TypeId) ?TypeId {
+    if (ty.isBuiltin()) return null;
+    const info = self.module.types.get(ty);
+    if (info == .function) return ty;
+    if (info != .pointer or info.pointer.pointee.isBuiltin()) return null;
+    return if (self.module.types.get(info.pointer.pointee) == .function) info.pointer.pointee else null;
 }
 
 /// The signature `ty` is callable at, or null when nothing calls it.

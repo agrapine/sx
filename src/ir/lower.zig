@@ -4270,6 +4270,17 @@ pub const Lowering = struct {
         }
     }
 
+    /// Whether `*operand` is the function `operand` names rather than an
+    /// address: an identifier of a function type that is no binding and no
+    /// global.
+    pub fn addressNamesFunction(self: *Lowering, operand: *const Node) bool {
+        if (operand.data != .identifier) return false;
+        if (self.exprHasAddressableStorage(operand)) return false;
+        if (self.scope) |scope| if (scope.lookupBoundary(operand.data.identifier.name).binding != null) return false;
+        const ty = self.inferExprType(operand);
+        return !ty.isBuiltin() and self.module.types.get(ty) == .function;
+    }
+
     /// Get the element type for a slice/array/vector/many-pointer type. A
     /// non-collection type has no element type — return `.unresolved` (asking
     /// for it is a bug) rather than a plausible `.i64`.
@@ -6616,6 +6627,7 @@ pub const Lowering = struct {
     pub const uniqueLambdaThrough = lower_closure.uniqueLambdaThrough;
     pub const callableSigOf = lower_closure.callableSigOf;
     pub const callableShapeOf = lower_closure.callableShapeOf;
+    pub const fnTypeThrough = lower_closure.fnTypeThrough;
     pub const callableNominalThrough = lower_closure.callableNominalThrough;
 
     // --- lower/init_plan.zig (`@Init(T)`) ---
