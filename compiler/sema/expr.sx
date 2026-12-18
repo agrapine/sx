@@ -720,6 +720,10 @@ sema_expr :: scope {
                     }
                     else: {}
                 }
+                if optIndexElemType(ctx, modId, ix.object) != null {
+                    return lowerOptionalIndexChain(ctx, ix, modId, nid);
+                }
+                if ctx.hasErr() { return null; }
                 pl := sema_stmt.lowerReadPlace(ctx, nid) ?? {
                     if !ctx.hasErr() { ctx.setErrAt(modId, nid, "cannot index expression"); }
                     return null;
@@ -1678,6 +1682,61 @@ sema_expr :: scope {
             }
             else: return ov;
         }
+    }
+
+    // The element type of `o[i]` when `o` is an optional, not narrowed here,
+    // over a slice or a pointer to an array or slice.
+    private optIndexElemType :: (ctx: *sema_ctx.SemaCtx, modId: u32, objNode: ast.NodeId) -> ?u32 {
+        tt := *ctx.irMod.types;
+        ot := sema_call.inferTypeOfExpr(ctx, modId, ctx.fnState.scopeId, objNode, *ctx.fnState.subst) ?? return null;
+        if tt.kindOf(ot) != .optional { return null; }
+        ch := tt.types.items[ot as i64].elemTy;
+        if tt.kindOf(ch) == .slice { return tt.types.items[ch as i64].elemTy; }
+        if tt.kindOf(ch) == .pointer {
+            pt := tt.types.items[ch as i64].elemTy;
+            if tt.kindOf(pt) == .array or tt.kindOf(pt) == .slice { return tt.types.items[pt as i64].elemTy; }
+        }
+        return null;
+    }
+
+    // An index into an optional is the optional chain `?Elem`: null when the
+    // optional is null, else the element wrapped.
+    private lowerOptionalIndexChain :: (ctx: *sema_ctx.SemaCtx, ix: ast.IndexExpr, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
+        tt := *ctx.irMod.types;
+        ov := lowerExprForOpt(ctx, ix.object, null) ?? return null;
+        if ov.diverged or ctx.builder.isDead() { return ov; }
+        elTy := optIndexElemType(ctx, modId, ix.object) ?? return null;
+        chTy := tt.types.items[ov.ty as i64].elemTy;
+        resOptTy := if tt.kindOf(elTy) == .optional then elTy else tt.optionalOf(elTy);
+        has := ctx.builder.optionalHasValue(ov.ref);
+        noTys : [0]u32 = .[];
+        noArgs : [0]u32 = .[];
+        mTys : [1]u32 = .[ resOptTy ];
+        someBlk := ctx.builder.appendBlock(ctx.nextBlockName("opti_some"), noTys[0..0]);
+        noneBlk := ctx.builder.appendBlock(ctx.nextBlockName("opti_none"), noTys[0..0]);
+        mergeBlk := ctx.builder.appendBlock(ctx.nextBlockName("opti_merge"), mTys[0..1]);
+        ctx.builder.condBr(has, someBlk, noArgs[0..0], noneBlk, noArgs[0..0]);
+
+        ctx.builder.switchToBlock(someBlk);
+        base := ctx.builder.optionalUnwrap(chTy, ov.ref);
+        if tt.kindOf(chTy) == .pointer {
+            pt := tt.types.items[chTy as i64].elemTy;
+            if tt.kindOf(pt) == .slice { base = ctx.builder.load(pt, base); }
+        }
+        idxVal := lowerExpr(ctx, ix.index, null) ?? return null;
+        if idxVal.diverged or ctx.builder.isDead() { return idxVal; }
+        idx := sema_coerce.emitExplicitCast(ctx, idxVal, ir_types.TYPE_I64, modId, ix.index) ?? return null;
+        ev := ctx.builder.load(elTy, ctx.builder.indexGep(tt.pointerTo(elTy), base, idx.ref));
+        wrapped := if sema_types.sameType(tt, elTy, resOptTy) then ev else ctx.builder.optionalWrap(resOptTy, ev);
+        sArgs : [1]u32 = .[ wrapped ];
+        ctx.builder.br(mergeBlk, sArgs[0..1]);
+
+        ctx.builder.switchToBlock(noneBlk);
+        nArgs : [1]u32 = .[ ctx.builder.constNull(resOptTy) ];
+        ctx.builder.br(mergeBlk, nArgs[0..1]);
+
+        ctx.builder.switchToBlock(mergeBlk);
+        return sema_ctx.ExprVal{ ref = ctx.builder.blockParam(resOptTy, mergeBlk, 0), ty = resOptTy };
     }
 
     private isEnumLiteralNode :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
