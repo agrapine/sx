@@ -436,11 +436,8 @@ class Proc:
 
 
 def run_proc(argv, cwd, env, timeout):
-    try:
-        p = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-    except OSError as e:
-        return Proc(127, "", f"cannot start {argv[0]}: {e}")
+    p = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     try:
         out, err = p.communicate(timeout=timeout)
         timed_out = False
@@ -625,7 +622,11 @@ def observe(side, ex, plan, host, extra_flags=()):
             if plan.simulator_bundle or plan.cross_self_contained:
                 obs.exit, obs.stdout, obs.stderr = 0, "", ""
                 return obs
-            obs.run = side.exec([bin_path])
+            try:
+                obs.run = side.exec([bin_path])
+            except OSError as e:
+                obs.artifacts.append(("missing-artifact", f"the build wrote a file that does not start as a program: {e.strerror}"))
+                return obs
             obs.exit = obs.run.exit
             obs.stdout = trim_nl(normalize_std(obs.run.stdout))
             obs.stderr = trim_nl(normalize_std(obs.run.stderr))
@@ -1292,6 +1293,23 @@ def self_test(args):
     clean, res, _ = run_with("no-output-file")
     check(not clean and labels(res["builds-an-executable"]) == ["missing-artifact"],
           "a build that exits 0 and writes no file is a missing artifact")
+
+    clean, res, _ = run_with("unstartable-output")
+    check(not clean and labels(res["builds-an-executable"]) == ["missing-artifact"]
+          and "does not start" in res["builds-an-executable"].labels[0][1],
+          "a build that writes a file that does not start as a program is a missing artifact")
+
+    scratch = os.path.realpath(tempfile.mkdtemp(prefix="sx-corpus-parity-start."))
+    try:
+        unstartable = os.path.join(scratch, "sx")
+        with open(unstartable, "w") as f:
+            f.write("not a compiler\n")
+        clean, results = compare(args, examples_dir, [], unstartable, progress=False, out=io.StringIO())
+        compared = [r for r in results if r.status != "excluded"]
+        check(not clean and compared and all(r.status == "corpus-error" and "internal tool error" in r.reason for r in compared),
+              "a compiler that does not start gives corpus errors, not rejections")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
 
     clean, res, _ = run_with("crash")
     check(not clean and labels(res["prints-a-greeting"]) == ["compiler-signal"], "a compiler that ends with a signal is a crash")

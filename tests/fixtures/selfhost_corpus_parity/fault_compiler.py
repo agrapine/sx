@@ -72,6 +72,12 @@ if FAULT == "wrong-output" and command == "run" and not compile_only:
         leave(4, out="failing with three\n")
 if FAULT == "no-output-file" and command == "build" and fixture == "builds-an-executable":
     leave(0, err="compiled: nothing\n")
+if FAULT == "unstartable-output" and command == "build" and fixture == "builds-an-executable":
+    out = args[args.index("-o") + 1]
+    with open(out, "w") as f:
+        f.write("not a program\n")
+    os.chmod(out, 0o755)
+    leave(0)
 if FAULT == "crash" and fixture == "prints-a-greeting":
     os.kill(os.getpid(), signal.SIGSEGV)
 if FAULT == "panic" and fixture == "prints-a-greeting":
