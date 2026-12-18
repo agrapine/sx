@@ -1406,7 +1406,7 @@ fi
 
 # 7l. Compare an Emscripten page: the `emcc` link with the HTML shell of the
 #     library, the cache-busting hash in the page, the `emcc` compile of an
-#     `@import c` source, and the exit of each page's script.
+#     `@import c` source, and the output and exit of each page's script.
 if command -v emcc >/dev/null 2>&1; then
     mkdir -p "$WORK/wasm_checks/zig" "$WORK/wasm_checks/boot"
     printf 'main :: () -> i32 { return 7; }\n' > "$WORK/wasm_checks/ret7.sx"
@@ -1445,6 +1445,20 @@ EOF
     (cd "$WORK/wasm_checks/zig" && "$SX_BIN" build --target wasm ../csum.sx >/dev/null 2>&1)
     (cd "$WORK/wasm_checks/boot" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build --no-cache --target wasm ../csum.sx >/dev/null 2>&1)
     if command -v node >/dev/null 2>&1; then
+        cat > "$WORK/wasm_checks/hello.sx" << 'EOF'
+@import "modules/std.sx";
+main :: () -> i32 {
+    print("hello wasm\n");
+    return 0;
+}
+EOF
+        # The printing page of the Zig driver traps in pthread_setspecific until #5173 is done.
+        (cd "$WORK/wasm_checks/boot" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build --target wasm ../hello.sx >/dev/null 2>&1)
+        hello_boot="$(cd "$WORK/wasm_checks/boot" && node hello.js)"
+        if [ "$hello_boot" != "hello wasm" ]; then
+            echo "FAIL [wasm print]: sx-boot='$hello_boot'" >&2
+            exit 1
+        fi
         for page in ret7:7 csum:42; do
             set +e
             (cd "$WORK/wasm_checks/zig" && node "${page%%:*}.js"); wz_rc=$?
