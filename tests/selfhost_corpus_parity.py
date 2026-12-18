@@ -689,12 +689,13 @@ def classify(ex, plan, obs, ref_obs):
     elif ref_obs is not None and not ref_obs.accepted and obs.accepted:
         labels.append(("false-acceptance", "the reference rejects this source and this compiler accepts it"))
     elif not obs.accepted and diffs:
-        want = first_error(trim_nl(normalize_std(ex.err_raw or "")))
-        got = first_error(obs.stderr)
-        if want is not None and want == got and not any(d[0] == "exit" for d in diffs):
-            labels.append(("diagnostic-format", f"the same first error, another rendering: {first_diff(diffs)}"))
-        elif want is not None and want != got:
-            labels.append(("wrong-diagnostic", f"expected {want[:160]!r}, got {(got or first_line(obs.stderr))[:160]!r}"))
+        expected_err = trim_nl(normalize_std(ex.err_raw or ""))
+        want = first_error(expected_err) or first_line(expected_err, None)
+        got = first_line(obs.stderr, None)
+        if want and got.endswith(want) and not any(d[0] == "exit" for d in diffs):
+            labels.append(("diagnostic-format", f"the same first message, another rendering: {first_diff(diffs)}"))
+        elif want:
+            labels.append(("wrong-diagnostic", f"expected {want[:160]!r}, got {got[:160]!r}"))
         else:
             labels.append(("wrong-diagnostic", first_diff(diffs)))
     labels += obs.artifacts
