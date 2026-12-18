@@ -1491,6 +1491,7 @@ for src in \
     examples/comptime/an-index-store-through-a-slice-of-a-union-member-at-compile-time-writes-its-own-bytes-after-another-member-is-stored.sx \
     examples/comptime/an-interface-or-any-that-borrows-a-union-member-at-compile-time-reads-its-own-bytes-after-another-member-is-stored.sx \
     examples/comptime/a-pointer-taken-from-a-slice-of-a-union-member-at-compile-time-writes-its-own-bytes-after-another-member-is-stored.sx \
+    examples/comptime/a-pointer-to-a-union-member-at-compile-time-keeps-its-member-type-after-another-member-is-stored.sx \
     examples/types/0194-types-union-literal-init.sx \
     "$work/boot_rt_checks.sx"; do
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
