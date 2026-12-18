@@ -2403,11 +2403,16 @@ sema_call :: scope {
         return hit;
     }
 
-    private lowerConvertBuiltin :: (ctx: *sema_ctx.SemaCtx, argsRange: ast.SliceRange, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
-        scopeId := ctx.fnState.scopeId;
-        tree := ctx.treeOf(modId);
-        tt := *ctx.irMod.types;
+    ConvertArgs :: struct {
+        typeNode: ast.NodeId = 0;
+        valNode: ast.NodeId = 0;
+        allocNode: ?ast.NodeId = null;
+    }
 
+    // The arguments of the `@convert` call `nid` by parameter: `T`, `v` and
+    // `alloc`. A call that `@convert` does not take is an error.
+    convertArgs :: (ctx: *sema_ctx.SemaCtx, argsRange: ast.SliceRange, modId: u32, nid: ast.NodeId) -> ?ConvertArgs {
+        tree := ctx.treeOf(modId);
         typeNodeOpt : ?ast.NodeId = null;
         valNodeOpt : ?ast.NodeId = null;
         allocNodeOpt : ?ast.NodeId = null;
@@ -2423,7 +2428,7 @@ sema_call :: scope {
                     else if slice.equal(na.name, "v") { valNodeOpt = na.value; }
                     else if slice.equal(na.name, "alloc") { allocNodeOpt = na.value; }
                     else {
-                        ctx.setErrAt(modId, aNode, concat("unknown named argument in @convert: ", na.name));
+                        ctx.setErrAt(modId, aNode, unknownConvertParam(ctx, na.name));
                         return null;
                     }
                 }
@@ -2457,22 +2462,105 @@ sema_call :: scope {
             ctx.setErrAt(modId, nid, "@convert expects a value argument");
             return null;
         };
+        return ConvertArgs{ typeNode = typeNode, valNode = valNode, allocNode = allocNodeOpt };
+    }
+
+    // The error for the named argument `name`, which `@convert` has no
+    // parameter for: a declared parameter name a few edits away is suggested.
+    private unknownConvertParam :: (ctx: *sema_ctx.SemaCtx, name: string) -> string {
+        best : ?string = null;
+        bestDist := name.len / 3;
+        if bestDist < 1 { bestDist = 1; }
+        bestDist += 1;
+        if fd := findStdBuiltinDecl(ctx, "@convert") {
+            ftree := ctx.treeOf(fd.modId);
+            match ftree.nodes.items[fd.nodeId as i64].data {
+                case .fn_decl: |fIdx| {
+                    fdecl := ftree.fnDecls.items[fIdx as i64];
+                    pi : u32 = 0;
+                    while pi < fdecl.params.len {
+                        pname := ftree.params.items[(fdecl.params.start + pi) as i64].name;
+                        dist := editDistance(pname, name);
+                        if dist < bestDist {
+                            bestDist = dist;
+                            best = pname;
+                        }
+                        pi += 1;
+                    }
+                }
+                else: {}
+            }
+        }
+        msg := concat("'@convert' has no parameter named '", concat(name, "'"));
+        if b := best { return concat(msg, concat(" — did you mean '", concat(b, "'?"))); }
+        return msg;
+    }
+
+    private editDistance :: (a: string, b: string) -> i64 {
+        prev := List(i64).withCapacity(b.len + 1);
+        defer prev.deinit();
+        cur := List(i64).withCapacity(b.len + 1);
+        defer cur.deinit();
+        j : i64 = 0;
+        while j <= b.len {
+            prev.append(j);
+            cur.append(0);
+            j += 1;
+        }
+        i : i64 = 0;
+        while i < a.len {
+            cur.items[0] = i + 1;
+            j = 0;
+            while j < b.len {
+                cost : i64 = if a[i] == b[j] then 0 else 1;
+                best := cur.items[j] + 1;
+                if prev.items[j + 1] + 1 < best { best = prev.items[j + 1] + 1; }
+                if prev.items[j] + cost < best { best = prev.items[j] + cost; }
+                cur.items[j + 1] = best;
+                j += 1;
+            }
+            j = 0;
+            while j <= b.len {
+                prev.items[j] = cur.items[j];
+                j += 1;
+            }
+            i += 1;
+        }
+        return prev.items[b.len];
+    }
+
+    // Whether `@convert` converts to `dstTy`, which `typeNode` of the call
+    // `nid` names. A type that it does not convert to is an error.
+    convertTargetOk :: (ctx: *sema_ctx.SemaCtx, modId: u32, typeNode: ast.NodeId, nid: ast.NodeId, dstTy: u32) -> bool {
+        tt := *ctx.irMod.types;
+        if sema_types.refuseCursorInspection(ctx, modId, typeNode, dstTy) { return false; }
+        if tt.kindOf(dstTy) == .struct_ty and tt.types.items[dstTy as i64].isInterface {
+            dname := tt.formatTypeName(dstTy);
+            ctx.setErrAt(modId, nid, concat("'@convert(", concat(dname, concat(", …)' allocates, but an interface handle borrows its referent — write 'v as ", concat(dname, "'")))));
+            return false;
+        }
+        if sema_open_set.isOpenSet(ctx, dstTy) {
+            dname := tt.formatTypeName(dstTy);
+            ctx.setErrAt(modId, nid, concat("'@convert(", concat(dname, concat(", …)' is not a conversion that allocates: '", concat(dname, "' holds its member inline")))));
+            return false;
+        }
+        return true;
+    }
+
+    private lowerConvertBuiltin :: (ctx: *sema_ctx.SemaCtx, argsRange: ast.SliceRange, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
+        scopeId := ctx.fnState.scopeId;
+        tt := *ctx.irMod.types;
+
+        args := convertArgs(ctx, argsRange, modId, nid) ?? return null;
+        typeNode := args.typeNode;
+        valNode := args.valNode;
+        allocNodeOpt := args.allocNode;
 
         dstTy := resolveTypeOrTypeOf(ctx, modId, scopeId, typeNode) ?? {
             if !ctx.hasErr() { ctx.setErrAt(modId, typeNode, "@convert expects a type known at compile time"); }
             return null;
         };
-        if sema_types.refuseCursorInspection(ctx, modId, typeNode, dstTy) { return null; }
-        if tt.kindOf(dstTy) == .struct_ty and tt.types.items[dstTy as i64].isInterface {
-            dname := tt.formatTypeName(dstTy);
-            ctx.setErrAt(modId, nid, concat("'@convert(", concat(dname, concat(", …)' allocates, but an interface handle borrows its referent — write 'v as ", concat(dname, "'")))));
-            return null;
-        }
-        if sema_open_set.isOpenSet(ctx, dstTy) {
-            dname := tt.formatTypeName(dstTy);
-            ctx.setErrAt(modId, nid, concat("'@convert(", concat(dname, concat(", …)' is not a conversion that allocates: '", concat(dname, "' holds its member inline")))));
-            return null;
-        }
+        if !convertTargetOk(ctx, modId, typeNode, nid, dstTy) { return null; }
 
         val := sema_expr.lowerExpr(ctx, valNode, null) ?? return null;
         if val.diverged or ctx.builder.isDead() { return val; }

@@ -449,7 +449,8 @@ for diag_src in \
     examples/diagnostics/inferred-return-of-a-pack-instance-refuses-an-untyped-value.sx \
     examples/diagnostics/a-void-method-result-binds-no-name-in-an-instance-that-binds-void.sx \
     examples/diagnostics/try-of-a-missing-namespace-member-reports-the-member.sx \
-    examples/diagnostics/a-member-the-comptime-scope-does-not-declare-is-an-error.sx; do
+    examples/diagnostics/a-member-the-comptime-scope-does-not-declare-is-an-error.sx \
+    examples/diagnostics/a-convert-call-evaluated-at-compile-time-takes-at-most-three-arguments.sx; do
     set +e
     zig_diag="$("$SX_BIN" ir-bin --target aarch64-apple-macos "$diag_src" -o "$work/boot_diag.sir" 2>&1 | \
         awk '/^error: /{msg=substr($0,8)} /^  --> /{print substr($0,7) ": error: " msg}')"
