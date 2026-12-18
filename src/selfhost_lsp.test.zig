@@ -1,0 +1,189 @@
+const std = @import("std");
+const corpus_paths = @import("corpus_paths");
+
+// The installed sx builds compiler/driver/main.sx, and an editor session runs
+// `sx-boot lsp` through its stdin and stdout. The program prints at compile
+// time: the server sends that output to its stderr, not into the messages on
+// its stdout.
+
+const main_source =
+    \\@import "modules/std.sx";
+    \\
+    \\Point :: struct {
+    \\    x: i64;
+    \\    y: i64;
+    \\}
+    \\
+    \\add :: (a: i64, b: i64) -> i64 {
+    \\    return a + b;
+    \\}
+    \\
+    \\main :: () {
+    \\    p := Point{ x = 1, y = 2 };
+    \\    total := add(p.x, p.y);
+    \\    print("{}\n", total + ANNOUNCED);
+    \\}
+    \\
+    \\announce :: () -> i64 {
+    \\    print("compile time\n");
+    \\    return 0;
+    \\}
+    \\
+    \\ANNOUNCED :: @run announce();
+    \\
+;
+
+const Session = struct {
+    a: std.mem.Allocator,
+    io: std.Io,
+    child: std.process.Child,
+    reader: std.Io.File.Reader,
+
+    fn send(self: *Session, body: []const u8) !void {
+        const stdin = self.child.stdin.?;
+        try stdin.writeStreamingAll(self.io, try std.fmt.allocPrint(self.a, "Content-Length: {d}\r\n\r\n", .{body.len}));
+        try stdin.writeStreamingAll(self.io, body);
+    }
+
+    fn receive(self: *Session) !std.json.Value {
+        const r = &self.reader.interface;
+        var length: ?usize = null;
+        while (true) {
+            const line = std.mem.trimEnd(u8, try r.takeSentinel('\n'), "\r");
+            if (line.len == 0) break;
+            if (std.mem.startsWith(u8, line, "Content-Length: ")) length = try std.fmt.parseInt(usize, line["Content-Length: ".len..], 10);
+        }
+        const body = try r.readAlloc(self.a, length orelse return error.MissingContentLength);
+        return std.json.parseFromSliceLeaky(std.json.Value, self.a, body, .{});
+    }
+
+    fn request(self: *Session, id: i64, method: []const u8, params: []const u8) !std.json.Value {
+        try self.send(try std.fmt.allocPrint(self.a, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}", .{ id, method, params }));
+        const answer = try self.receive();
+        try std.testing.expectEqual(id, answer.object.get("id").?.integer);
+        return answer;
+    }
+
+    fn notify(self: *Session, method: []const u8, params: []const u8) !void {
+        try self.send(try std.fmt.allocPrint(self.a, "{{\"jsonrpc\":\"2.0\",\"method\":\"{s}\",\"params\":{s}}}", .{ method, params }));
+    }
+
+    /// The diagnostics of the next `publishDiagnostics`, which must be for `uri`.
+    fn diagnostics(self: *Session, uri: []const u8) ![]std.json.Value {
+        const note = try self.receive();
+        try std.testing.expectEqualStrings("textDocument/publishDiagnostics", note.object.get("method").?.string);
+        const params = note.object.get("params").?.object;
+        try std.testing.expectEqualStrings(uri, params.get("uri").?.string);
+        return params.get("diagnostics").?.array.items;
+    }
+};
+
+fn jsonString(a: std.mem.Allocator, s: []const u8) ![]const u8 {
+    return std.json.Stringify.valueAlloc(a, s, .{});
+}
+
+fn position(a: std.mem.Allocator, uri: []const u8, line: usize, character: usize) ![]const u8 {
+    return std.fmt.allocPrint(a, "{{\"textDocument\":{{\"uri\":{s}}},\"position\":{{\"line\":{d},\"character\":{d}}}}}", .{ try jsonString(a, uri), line, character });
+}
+
+fn expectPosition(value: std.json.Value, line: i64, character: i64) !void {
+    try std.testing.expectEqual(line, value.object.get("line").?.integer);
+    try std.testing.expectEqual(character, value.object.get("character").?.integer);
+}
+
+test "an editor session runs on sx-boot lsp from initialize to exit" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = corpus_paths.build_root;
+    const cwd = std.Io.Dir.cwd();
+
+    const sandbox = try std.fs.path.join(a, &.{ root, ".sx-tmp" });
+    try cwd.createDirPath(io, sandbox);
+    const dir = try std.fs.path.join(a, &.{ sandbox, try std.fmt.allocPrint(a, "selfhost-lsp-{d}", .{std.c.getpid()}) });
+    try cwd.deleteTree(io, dir);
+    try cwd.createDir(io, dir, .default_dir);
+    defer cwd.deleteTree(io, dir) catch {};
+
+    const sx_boot = try std.fs.path.join(a, &.{ dir, "sx-boot" });
+    const built = try std.process.run(a, io, .{ .argv = &.{ corpus_paths.sx_exe, "build", "compiler/driver/main.sx", "-o", sx_boot }, .cwd = .{ .path = root } });
+    if (built.term != .exited or built.term.exited != 0) {
+        std.debug.print("sx build compiler/driver/main.sx ended with {any}\n{s}{s}\n", .{ built.term, built.stdout, built.stderr });
+        return error.DriverBuildFailed;
+    }
+
+    const workspace = try std.fs.path.join(a, &.{ dir, "workspace" });
+    try cwd.createDir(io, workspace, .default_dir);
+    const main_path = try std.fs.path.join(a, &.{ workspace, "main.sx" });
+    try cwd.writeFile(io, .{ .sub_path = main_path, .data = main_source });
+    const root_uri = try std.fmt.allocPrint(a, "file://{s}", .{workspace});
+    const uri = try std.fmt.allocPrint(a, "file://{s}", .{main_path});
+
+    var env = std.process.Environ.Map.init(a);
+    try env.put("SX_STDLIB_PATH", corpus_paths.library_dir);
+    var session: Session = .{
+        .a = a,
+        .io = io,
+        .child = try std.process.spawn(io, .{
+            .argv = &.{ sx_boot, "lsp" },
+            .cwd = .{ .path = workspace },
+            .environ_map = &env,
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        }),
+        .reader = undefined,
+    };
+    var read_buf: [4096]u8 = undefined;
+    session.reader = session.child.stdout.?.readerStreaming(io, &read_buf);
+    errdefer session.child.kill(io);
+
+    const init = try session.request(1, "initialize", try std.fmt.allocPrint(a, "{{\"rootUri\":{s},\"capabilities\":{{}}}}", .{try jsonString(a, root_uri)}));
+    const caps = init.object.get("result").?.object.get("capabilities").?.object;
+    try std.testing.expectEqual(@as(i64, 1), caps.get("textDocumentSync").?.object.get("change").?.integer);
+    try std.testing.expect(caps.get("hoverProvider").?.bool);
+    try std.testing.expect(caps.get("definitionProvider").?.bool);
+    try std.testing.expectEqualStrings(".", caps.get("completionProvider").?.object.get("triggerCharacters").?.array.items[0].string);
+    try session.notify("initialized", "{}");
+
+    try session.notify("textDocument/didOpen", try std.fmt.allocPrint(a, "{{\"textDocument\":{{\"uri\":{s},\"languageId\":\"sx\",\"version\":1,\"text\":{s}}}}}", .{ try jsonString(a, uri), try jsonString(a, main_source) }));
+    try std.testing.expectEqual(@as(usize, 0), (try session.diagnostics(uri)).len);
+
+    const broken = try std.mem.replaceOwned(u8, a, main_source, "add(p.x, p.y)", "add(p.x, missing)");
+    try session.notify("textDocument/didChange", try std.fmt.allocPrint(a, "{{\"textDocument\":{{\"uri\":{s},\"version\":2}},\"contentChanges\":[{{\"text\":{s}}}]}}", .{ try jsonString(a, uri), try jsonString(a, broken) }));
+    const errors = try session.diagnostics(uri);
+    try std.testing.expectEqual(@as(usize, 1), errors.len);
+    try std.testing.expectEqualStrings("undefined identifier: missing", errors[0].object.get("message").?.string);
+    try expectPosition(errors[0].object.get("range").?.object.get("start").?, 13, 22);
+    try expectPosition(errors[0].object.get("range").?.object.get("end").?, 13, 29);
+
+    try session.notify("textDocument/didChange", try std.fmt.allocPrint(a, "{{\"textDocument\":{{\"uri\":{s},\"version\":3}},\"contentChanges\":[{{\"text\":{s}}}]}}", .{ try jsonString(a, uri), try jsonString(a, main_source) }));
+    try std.testing.expectEqual(@as(usize, 0), (try session.diagnostics(uri)).len);
+
+    // `total := add(p.x, p.y);` is line 13, and `add` starts at character 13.
+    const completion = try session.request(2, "textDocument/completion", try position(a, uri, 13, 15));
+    var labels: std.ArrayList([]const u8) = .empty;
+    for (completion.object.get("result").?.array.items) |item| try labels.append(a, item.object.get("label").?.string);
+    try std.testing.expect(labels.items.len > 0);
+    for (labels.items) |label| try std.testing.expect(std.mem.startsWith(u8, label, "ad"));
+    try std.testing.expectEqualStrings("add", labels.items[0]);
+
+    const hover = try session.request(3, "textDocument/hover", try position(a, uri, 13, 14));
+    try std.testing.expectEqualStrings("```sx\nadd :: (a: i64, b: i64) -> i64\n```", hover.object.get("result").?.object.get("contents").?.object.get("value").?.string);
+
+    const definition = (try session.request(4, "textDocument/definition", try position(a, uri, 13, 14))).object.get("result").?.object;
+    try std.testing.expectEqualStrings(uri, definition.get("uri").?.string);
+    try expectPosition(definition.get("range").?.object.get("start").?, 7, 0);
+    try expectPosition(definition.get("range").?.object.get("end").?, 7, 3);
+
+    // `print` is declared in library/modules/std.sx.
+    const imported = (try session.request(5, "textDocument/definition", try position(a, uri, 14, 5))).object.get("result").?.object;
+    try std.testing.expect(std.mem.endsWith(u8, imported.get("uri").?.string, "/modules/std.sx"));
+
+    const shutdown = try session.request(6, "shutdown", "null");
+    try std.testing.expect(shutdown.object.get("result").? == .null);
+    try session.notify("exit", "null");
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try session.child.wait(io));
+}
