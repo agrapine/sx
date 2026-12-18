@@ -4032,6 +4032,10 @@ sema_decl :: scope {
                             irParams.deinit();
                             return null;
                         };
+                        if !checkReturnBinderBounds(ctx, modId, scopeId, rt, rty, *retSub) {
+                            irParams.deinit();
+                            return null;
+                        }
                     } else if retIsBare and !fd.is_arrow and !bodyHasValueReturn(tree, fd.body) and bodyTailIsVoid(ctx, modId, scopeId, fd.body, subst) {
                         rty = ir_types.TYPE_VOID;
                     } else {
@@ -4046,6 +4050,10 @@ sema_decl :: scope {
                                 irParams.deinit();
                                 return null;
                             };
+                            if !checkReturnBinderBounds(ctx, modId, scopeId, rt, rty, *retSub) {
+                                irParams.deinit();
+                                return null;
+                            }
                         } else if retIsBare and !fd.is_arrow and !bodyHasValueReturn(tree, fd.body) and bodyTailIsVoid(ctx, modId, scopeId, fd.body, subst) {
                             rty = ir_types.TYPE_VOID;
                         } else {
@@ -4583,8 +4591,12 @@ sema_decl :: scope {
     // The return of the function being lowered once its body hands back a value of type `valueTy`:
     // the binders of the written return take what matching it against that value binds them to.
     settleOpenReturn :: (ctx: *sema_ctx.SemaCtx, valueTy: u32) -> ?u32 {
+        rt := ctx.fnState.returnBinderNode ?? {
+            bindReturnBinder(ctx, valueTy);
+            return valueTy;
+        };
+        if !checkReturnBinderBounds(ctx, ctx.fnState.modId, ctx.fnState.scopeId, rt, valueTy, *ctx.fnState.subst) { return null; }
         bindReturnBinder(ctx, valueTy);
-        rt := ctx.fnState.returnBinderNode ?? return valueTy;
         tree := ctx.treeOf(ctx.fnState.modId);
         match tree.nodes.items[rt].data {
             case .type_expr: |_| return valueTy;
@@ -4617,6 +4629,93 @@ sema_decl :: scope {
         collectReturnBinderNames(tree, rt, *genNames);
         sema_iface.unifyParamType(ctx, modId, scopeId, rt, valueTy, *sub, *genNames);
         return sema_types.resolveReturnConcreteType(ctx, modId, scopeId, rt, *sub);
+    }
+
+    // Each open binder of the written return `rt` meets its bounds with what the return `retTy` binds
+    // it to. A function-type bound is left to the callable value's own shape.
+    checkReturnBinderBounds :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, rt: ast.NodeId, retTy: u32, subst: *sema_ctx.TypeSubst) -> bool {
+        tree := ctx.treeOf(modId);
+        binders := List(ast.NodeId){};
+        defer binders.deinit();
+        collectBoundedReturnBinders(tree, rt, subst, *binders);
+        if binders.len == 0 { return true; }
+        sub := subst.clone();
+        defer sub.items.deinit();
+        genNames := List(string){};
+        defer genNames.deinit();
+        collectReturnBinderNames(tree, rt, *genNames);
+        sema_iface.unifyParamType(ctx, modId, scopeId, rt, retTy, *sub, *genNames);
+        bi : i64 = 0;
+        while bi < binders.len {
+            match tree.nodes.items[binders.items[bi]].data {
+                case .type_expr: |tIdx| {
+                    te := tree.typeExprs.items[tIdx];
+                    if sb := sub.find(te.name) {
+                        if sb.kind == .ty_b {
+                            if boundTy := sb.ty {
+                                ki : u32 = 0;
+                                while ki < te.type_bounds.len {
+                                    bNode := tree.nodeIds.items[te.type_bounds.start + ki];
+                                    if !sema_iface.checkSingleBound(ctx, modId, scopeId, te.name, false, boundTy, bNode, *sub, modId, bNode) { return false; }
+                                    ki += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                else: {}
+            }
+            bi += 1;
+        }
+        return true;
+    }
+
+    private collectBoundedReturnBinders :: (tree: *ast.Ast, nid: ast.NodeId, subst: *sema_ctx.TypeSubst, out: *List(ast.NodeId)) {
+        match tree.nodes.items[nid].data {
+            case .type_expr: |tIdx| {
+                te := tree.typeExprs.items[tIdx];
+                if !te.is_generic or subst.find(te.name) != null or te.type_bounds.len == 0 { return; }
+                ki : u32 = 0;
+                while ki < te.type_bounds.len {
+                    match tree.nodes.items[tree.nodeIds.items[te.type_bounds.start + ki]].data {
+                        case .function_type_expr: |_| return;
+                        else: {}
+                    }
+                    ki += 1;
+                }
+                out.append(nid);
+            }
+            case .pointer_type_expr: |inner| collectBoundedReturnBinders(tree, inner, subst, out);
+            case .optional_type_expr: |inner| collectBoundedReturnBinders(tree, inner, subst, out);
+            case .many_pointer_type_expr: |idx| collectBoundedReturnBinders(tree, tree.manyPointerTypeExprs.items[idx].element_type, subst, out);
+            case .slice_type_expr: |idx| collectBoundedReturnBinders(tree, tree.sliceTypeExprs.items[idx].element_type, subst, out);
+            case .array_type_expr: |idx| collectBoundedReturnBinders(tree, tree.arrayTypeExprs.items[idx].element_type, subst, out);
+            case .parameterized_type_expr: |idx| {
+                args := tree.paramTypeExprs.items[idx].args;
+                i : u32 = 0;
+                while i < args.len {
+                    collectBoundedReturnBinders(tree, tree.nodeIds.items[args.start + i], subst, out);
+                    i += 1;
+                }
+            }
+            case .tuple_type_expr: |idx| {
+                fts := tree.tupleTypeExprs.items[idx].field_types;
+                i : u32 = 0;
+                while i < fts.len {
+                    collectBoundedReturnBinders(tree, tree.nodeIds.items[fts.start + i], subst, out);
+                    i += 1;
+                }
+            }
+            case .return_type_expr: |idx| {
+                fts := tree.returnTypeExprs.items[idx].field_types;
+                i : u32 = 0;
+                while i < fts.len {
+                    collectBoundedReturnBinders(tree, tree.nodeIds.items[fts.start + i], subst, out);
+                    i += 1;
+                }
+            }
+            else: {}
+        }
     }
 
     // A binder nested in a return type that no parameter or binding in force gives a type: `?$R`, `(i64, $R)`, `($R, !)`.
