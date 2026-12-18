@@ -1471,6 +1471,19 @@ for src in \
     examples/generics/a-subslice-argument-binds-a-slice-parameter-to-its-element.sx \
     examples/protocols/a-compile-time-re-erasure-dispatches-through-the-vtable-it-finds.sx \
     examples/comptime/comptime-memcpy-respects-array-element-stride.sx \
+    examples/comptime/a-pointer-to-a-narrow-union-member-at-compile-time-reads-its-own-bytes-after-a-wider-store.sx \
+    examples/comptime/a-store-through-a-pointer-to-a-narrow-union-member-at-compile-time-keeps-the-wider-bytes.sx \
+    examples/comptime/a-pointer-into-a-union-member-at-compile-time-reads-at-its-offset-after-another-member-is-stored.sx \
+    examples/comptime/a-pointer-into-a-union-member-at-compile-time-stays-on-its-storage-when-the-whole-union-is-assigned.sx \
+    examples/comptime/a-promoted-union-member-store-at-compile-time-keeps-the-bytes-around-it.sx \
+    examples/comptime/a-union-literal-at-compile-time-can-name-two-members-of-one-anonymous-arm.sx \
+    examples/comptime/an-index-store-through-a-slice-of-a-union-member-at-compile-time-writes-its-own-bytes-after-another-member-is-stored.sx \
+    examples/comptime/an-interface-or-any-that-borrows-a-union-member-at-compile-time-reads-its-own-bytes-after-another-member-is-stored.sx \
+    examples/comptime/a-pointer-taken-from-a-slice-of-a-union-member-at-compile-time-writes-its-own-bytes-after-another-member-is-stored.sx \
+    examples/comptime/a-pointer-to-a-union-member-at-compile-time-keeps-its-member-type-after-another-member-is-stored.sx \
+    examples/comptime/a-field-of-an-any-over-a-union-at-compile-time-reads-its-member-after-another-member-is-stored.sx \
+    examples/comptime/an-interface-value-from-a-pointer-to-a-union-member-at-compile-time-borrows-the-member-after-a-pointer-member-is-stored.sx \
+    examples/types/0194-types-union-literal-init.sx \
     examples/comptime/any-to-string-renders-a-string-and-a-float-at-compile-time.sx \
     examples/comptime/a-union-member-read-at-compile-time-gives-the-bytes-another-member-wrote.sx \
     examples/comptime/an-address-of-a-narrow-union-member-at-compile-time-keeps-the-wider-bytes.sx \
@@ -1502,6 +1515,24 @@ if ! grep -q 'load volatile' "$work/boot_volatile.ll" || ! grep -q 'store volati
 fi
 [ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/boot_volatile.ll"
 rt_ok=$((rt_ok + 1))
+
+for d_src in \
+    examples/diagnostics/1191-diagnostics-union-literal-overlap.sx \
+    examples/diagnostics/a-union-literal-at-compile-time-that-names-two-overlapping-members-is-an-error.sx \
+    examples/diagnostics/a-positional-union-literal-is-an-error.sx; do
+    set +e
+    zig_diag="$("$SX_BIN" ir --opt 0 "$d_src" 2>&1 >/dev/null | \
+        awk '/^error: /{msg=substr($0,8)} /^  --> /{print substr($0,7) ": error: " msg}')"
+    boot_diag="$(SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll "$d_src" -o "$work/union_diag.ll" 2>&1)"
+    boot_diag_rc=$?
+    set -e
+    if [ "$boot_diag_rc" -eq 0 ] || [ -z "$zig_diag" ] || [ "sx-boot: $zig_diag" != "$boot_diag" ]; then
+        echo "FAIL sx-boot union literal diagnostics ($d_src): rc=$boot_diag_rc, differ from Zig" >&2
+        diff -u <(printf '%s\n' "sx-boot: $zig_diag") <(printf '%s\n' "$boot_diag") >&2 || true
+        exit 1
+    fi
+    rt_ok=$((rt_ok + 1))
+done
 
 SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --target aarch64-none examples/std/the-core-stdlib-builds-for-a-target-with-no-os-and-a-run-uses-the-evaluator.sx -o "$work/boot_noos.ll"
 [ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/boot_noos.ll"
