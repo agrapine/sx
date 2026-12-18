@@ -1499,6 +1499,7 @@ for src in \
     examples/types/2930-types-typed-constant-from-an-array-constant-element.sx \
     examples/types/struct-constant-member-takes-its-initializer-type.sx \
     examples/types/typed-constant-indexed-values.sx \
+    examples/optionals/force-unwrap-of-a-narrowed-binding-initializing-an-inferred-declaration-warns.sx \
     "$work/boot_rt_checks.sx"; do
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/rt_zig_${rid}" >/dev/null
