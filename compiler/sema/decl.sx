@@ -1454,7 +1454,7 @@ sema_decl :: scope {
     }
 
     // Writes into `agg`, a constant of struct type `ty`, each field that the
-    // spread of `spInner` gives, widened to the type of the field it fills.
+    // spread of `spInner` gives, converted to the type of the field it fills.
     private applyConstStructSpread :: (
         ctx: *sema_ctx.SemaCtx,
         modId: u32,
@@ -1510,24 +1510,52 @@ sema_decl :: scope {
             sName := if btr.isAnon then sema_expr.spreadFieldName(rawName) else rawName;
             dst := constSpreadDst(ctx, modId, spreadNode, spInner, ty, sName, posIdx) ?? return false;
             fcv := if scv.tag == .aggregate and bi < scv.elems.len then scv.elems.items[bi] else sir.ConstVal{ tag = .zeroinit };
-            agg.elems.items[dst] = constWiden(tt, fcv, btr.fields.items[bi].ty, tr.fields.items[dst].ty) ?? return false;
+            match convertSpreadField(tt, fcv, btr.fields.items[bi].ty, tr.fields.items[dst].ty) {
+                case .ok: |ccv| { agg.elems.items[dst] = ccv; }
+                case .needs_opt_init: { needsOpt.* = true; }
+                case .not_const: return false;
+            }
             explicitSet.items[dst] = true;
             bi += 1;
         }
         return true;
     }
 
-    // The constant `cv` of type `from` as a constant of type `to`, where `from`
-    // converts to `to` implicitly.
-    private constWiden :: (tt: *ir_types.TypeTable, cv: sir.ConstVal, from: u32, to: u32) -> ?sir.ConstVal {
-        if sema_types.sameType(tt, from, to) or cv.tag == .zeroinit { return cv; }
-        if !sema_types.canImplicitConvert(tt, from, to) { return null; }
-        if tt.isInt(from) and tt.isInt(to) { return cv; }
-        if from == ir_types.TYPE_F32 and to == ir_types.TYPE_F64 and cv.tag == .float {
-            wide := @reinterpret(f32, cv.intVal as u32) as f64;
-            return sir.ConstVal{ tag = .float, intVal = @reinterpret(i64, wide) };
+    // Whether a spread folds a field of type `from` into a field of type `to`:
+    // by an implicit integer, float or pointer conversion, or by the optional
+    // wrap of one.
+    private spreadConversionFolds :: (tt: *ir_types.TypeTable, from: u32, to: u32) -> bool {
+        if sema_types.sameType(tt, from, to) { return true; }
+        if !sema_types.canImplicitConvert(tt, from, to) { return false; }
+        fk := tt.kindOf(from);
+        tk := tt.kindOf(to);
+        if tk == .optional {
+            payload := if fk == .optional then tt.types.items[from].elemTy else from;
+            return spreadConversionFolds(tt, payload, tt.types.items[to].elemTy);
         }
-        return null;
+        if tt.isNumeric(from) and tt.isNumeric(to) { return true; }
+        return (fk == .pointer or fk == .many_pointer) and (tk == .pointer or tk == .many_pointer);
+    }
+
+    // The constant `cv` of a field of type `from` as the value of the field of
+    // type `to` that it fills. An optional `to` gives `.needs_opt_init`: the
+    // initializer of the global is then lowered when the program starts.
+    private convertSpreadField :: (tt: *ir_types.TypeTable, cv: sir.ConstVal, from: u32, to: u32) -> ConstAggRes {
+        if sema_types.sameType(tt, from, to) { return .ok(cv); }
+        if !spreadConversionFolds(tt, from, to) { return .not_const; }
+        if tt.kindOf(to) == .optional { return .needs_opt_init; }
+        if !tt.isFloat(to) or cv.tag == .zeroinit { return .ok(cv); }
+        if tt.isInt(from) and cv.tag == .int {
+            if to == ir_types.TYPE_F32 {
+                return .ok(sir.ConstVal{ tag = .float, intVal = @reinterpret(u32, cv.intVal as f32) as u64 as i64 });
+            }
+            return .ok(sir.ConstVal{ tag = .float, intVal = @reinterpret(i64, cv.intVal as f64) });
+        }
+        if from == ir_types.TYPE_F32 and cv.tag == .float {
+            wide := @reinterpret(f32, cv.intVal as u32) as f64;
+            return .ok(sir.ConstVal{ tag = .float, intVal = @reinterpret(i64, wide) });
+        }
+        return .not_const;
     }
 
     private tryBuildConstArrayElems :: (
