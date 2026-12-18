@@ -1451,6 +1451,14 @@ EOF
 rt_ok=0
 for src in \
     examples/errors/a-payload-crosses-a-function-whose-channel-is-inferred.sx \
+    examples/errors/1101-errors-inferred-channel.sx \
+    examples/errors/each-arm-of-an-if-in-the-tail-forwards-its-failable-as-the-result.sx \
+    examples/errors/a-channel-binder-in-a-closure-slot-takes-the-inferred-channel-of-a-lambda.sx \
+    examples/errors/a-composed-channel-over-a-type-parameter-that-holds-a-dynamic-channel-is-dynamic.sx \
+    examples/errors/receiver-channel-of-a-capture-over-a-narrowed-binding-comes-from-the-payload.sx \
+    examples/errors/receiver-channel-of-a-narrowed-copy-comes-from-the-payload.sx \
+    examples/generics/a-channel-binder-takes-the-empty-set-from-a-lambda-with-no-written-return.sx \
+    examples/vendor/1624-vendor-sqlite-module.sx \
     examples/modules/0713-modules-json-writer.sx \
     examples/concurrency/each-worker-of-a-core-starts-at-a-cache-line.sx \
     examples/concurrency/a-blocking-call-of-a-fiber-runs-on-a-pool-thread-while-the-other-fibers-of-its-thread-run.sx \
@@ -1543,10 +1551,12 @@ for src in \
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/rt_zig_${rid}" >/dev/null
     SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --no-cache "$src" -o "$work/rt_boot_${rid}" >/dev/null
-    zout="$("$work/rt_zig_${rid}")"
-    bout="$("$work/rt_boot_${rid}")"
-    if [ "$zout" != "$bout" ]; then
-        echo "FAIL sx-boot runtime parity [$src]: zig=$zout boot=$bout" >&2
+    zrc=0
+    zout="$("$work/rt_zig_${rid}")" || zrc=$?
+    brc=0
+    bout="$("$work/rt_boot_${rid}")" || brc=$?
+    if [ "$zout" != "$bout" ] || [ "$zrc" != "$brc" ]; then
+        echo "FAIL sx-boot runtime parity [$src]: zig=$zout (exit $zrc) boot=$bout (exit $brc)" >&2
         exit 1
     fi
     rt_ok=$((rt_ok + 1))
