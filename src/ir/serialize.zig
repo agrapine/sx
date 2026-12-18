@@ -1528,6 +1528,9 @@ pub fn encodeModule(alloc: Allocator, mod: *Module, src_ctx: comptime_escape.Sou
     defer reach.deinit();
     const ffi_tables = try internFfiTables(scratch, mod, &reach);
 
+    const global_asm = try scratch.alloc(StringId, mod.global_asm.items.len);
+    for (mod.global_asm.items, global_asm) |text, *id| id.* = mod.types.internString(text);
+
     var enc = Encoder{ .alloc = alloc };
     errdefer enc.buf.deinit(alloc);
 
@@ -1570,8 +1573,10 @@ pub fn encodeModule(alloc: Allocator, mod: *Module, src_ctx: comptime_escape.Sou
         if (g.is_export) flags |= 1 << 3;
         if (init_val != null) flags |= 1 << 4;
         if (g.alignment != null) flags |= 1 << 5;
+        if (g.section != null) flags |= 1 << 6;
         try enc.writeU8(flags);
         if (g.alignment) |al| try enc.writeU32(al);
+        if (g.section) |sec| try enc.writeU32(sec.index());
         if (init_val) |iv| try enc.writeConst(&mod.types, g.ty, iv);
     }
     for (lowerer.extra_globals.items) |sg| {
@@ -1589,7 +1594,7 @@ pub fn encodeModule(alloc: Allocator, mod: *Module, src_ctx: comptime_escape.Sou
         const emit_body = emitsBody(&f, fid, &reach);
         try enc.writeU32(f.name.index());
         try enc.writeU32(f.ret.index());
-        var flags: u8 = 0;
+        var flags: u16 = 0;
         if (f.is_extern) flags |= 1 << 0;
         if (emit_body) flags |= 1 << 1;
         if (f.has_implicit_ctx) flags |= 1 << 2;
@@ -1597,7 +1602,9 @@ pub fn encodeModule(alloc: Allocator, mod: *Module, src_ctx: comptime_escape.Sou
         if (f.is_naked) flags |= 1 << 4;
         if (f.llvm_intrinsic != null) flags |= 1 << 5;
         if (f.cpu_features.len > 0) flags |= 1 << 6;
-        try enc.writeU8(flags);
+        if (f.alignment != null) flags |= 1 << 7;
+        if (f.section != null) flags |= 1 << 8;
+        try enc.writeU16(flags);
         try enc.writeU8(@intFromEnum(wireCallConv(f.call_conv)));
         try enc.writeU8(@intFromEnum(wireLinkage(f.linkage)));
         try enc.writeU32(@intCast(f.params.len));
@@ -1613,6 +1620,8 @@ pub fn encodeModule(alloc: Allocator, mod: *Module, src_ctx: comptime_escape.Sou
             try enc.writeU32(@intCast(f.cpu_features.len));
             for (f.cpu_features) |feat| try enc.writeU16(feat);
         }
+        if (f.alignment) |al| try enc.writeU32(al);
+        if (f.section) |sec| try enc.writeU32(sec.index());
         if (emit_body) {
             try enc.writeU32(@intCast(f.blocks.items.len));
             for (f.blocks.items) |blk| {
@@ -1627,6 +1636,9 @@ pub fn encodeModule(alloc: Allocator, mod: *Module, src_ctx: comptime_escape.Sou
     }
 
     try encodeFfiTables(&enc, mod, ffi_tables);
+
+    try enc.writeU32(@intCast(global_asm.len));
+    for (global_asm) |id| try enc.writeU32(id.index());
 
     return try enc.buf.toOwnedSlice(alloc);
 }
