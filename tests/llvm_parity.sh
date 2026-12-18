@@ -1577,7 +1577,9 @@ for src in \
     examples/modules/0738-modules-comptime-arg-caller-context.sx \
     examples/comptime/a-body-reads-each-comptime-value-parameter-at-its-declared-type.sx \
     examples/protocols/a-compile-time-call-in-a-dispatched-method-fills-the-slot-of-another-vtable.sx \
-    examples/comptime/inlined-body-names-its-own-scope.sx; do
+    examples/comptime/inlined-body-names-its-own-scope.sx \
+    examples/comptime/0899-comptime-method-call-boundaries.sx \
+    examples/comptime/a-variant-argument-of-a-compile-time-enum-parameter-keeps-its-run-time-payload.sx; do
     rid="stage_$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     for comp in zig boot; do
         if [ "$comp" = "zig" ]; then

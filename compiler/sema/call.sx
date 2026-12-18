@@ -2878,6 +2878,29 @@ sema_call :: scope {
         return null;
     }
 
+    // The enum type `paramTy` when `argExpr` is a variant of it whose payload
+    // has no value at compile time: the argument binds at run time.
+    private runtimePayloadVariantType :: (ctx: *sema_ctx.SemaCtx, callModId: u32, argExpr: ast.NodeId, paramTy: ?u32) -> ?u32 {
+        pt := paramTy ?? return null;
+        tt := *ctx.irMod.types;
+        if tt.kindOf(pt) != .enum_ty { return null; }
+        callTree := ctx.treeOf(callModId);
+        match callTree.nodes.items[argExpr].data {
+            case .call: |cIdx| {
+                ca := callTree.calls.items[cIdx];
+                match callTree.nodes.items[ca.callee].data {
+                    case .enum_literal: |vname| {
+                        vi := sema_types.findEnumVariant(tt, pt, vname) ?? return null;
+                        if tt.types.items[pt].variants.items[vi].payload == ir_types.TYPE_VOID or ca.args.len != 1 { return null; }
+                        return pt;
+                    }
+                    else: return null;
+                }
+            }
+            else: return null;
+        }
+    }
+
     private evalComptimeEnumArg :: (ctx: *sema_ctx.SemaCtx, callModId: u32, callScopeId: u32, argExpr: ast.NodeId, enumTy: u32, callSubst: *sema_ctx.TypeSubst, emitErr: bool) -> sema_ctx.ComptimeVal {
         tt := *ctx.irMod.types;
         if tt.kindOf(enumTy) != .enum_ty { return .none; }
@@ -6346,6 +6369,7 @@ sema_call :: scope {
                     prep.bound.items[targetIdx] = BoundArg{ present = true, typeArg = tid };
                 } else {
                     cv := sema_ctx.ComptimeVal.none;
+                    runtimeTy : ?u32 = null;
                     if pt := pTypeTyOpt {
                         if ctx.irMod.types.kindOf(pt) == .enum_ty {
                             cv = evalComptimeEnumArg(ctx, callModId, callScopeId, argExpr, pt, *ctx.fnState.subst, true);
@@ -6381,6 +6405,8 @@ sema_call :: scope {
                         case .none: {
                             if fnValTid := sema_decl.resolveGenericFnValArg(ctx, callModId, callScopeId, argExpr) {
                                 cv = .fn_val_v(fnValTid);
+                            } else if pt := runtimePayloadVariantType(ctx, callModId, argExpr, pTypeTyOpt) {
+                                runtimeTy = pt;
                             } else if !(if pt := pTypeTyOpt { ctx.irMod.types.kindOf(pt) == .struct_ty and ctx.irMod.types.types.items[pt].isInterface } else { false }) {
                                 cv = sema_ct.evalComptimeArg(ctx, callModId, callScopeId, argExpr, pTypeTyOpt);
                                 if ctx.hasErr() { return false; }
@@ -6388,15 +6414,23 @@ sema_call :: scope {
                         }
                         else: {}
                     }
-                    valTyOpt : ?u32 = null;
-                    if pt := pTypeTyOpt {
-                        if ctx.irMod.types.isInt(pt) or ctx.irMod.types.isFloat(pt) or pt == ir_types.TYPE_BOOL or pt == ir_types.TYPE_STRING or ctx.irMod.types.kindOf(pt) == .enum_ty {
-                            valTyOpt = pt;
+                    if rt := runtimeTy {
+                        av := sema_expr.lowerExpr(ctx, argExpr, rt) ?? return false;
+                        if av.diverged or ctx.builder.isDead() { prep.divergedVal = av; return true; }
+                        prep.sub.bindRuntime(p.name, rt);
+                        soFarSub.bindRuntime(p.name, rt);
+                        prep.bound.items[targetIdx] = BoundArg{ present = true, val = av };
+                    } else {
+                        valTyOpt : ?u32 = null;
+                        if pt := pTypeTyOpt {
+                            if ctx.irMod.types.isInt(pt) or ctx.irMod.types.isFloat(pt) or pt == ir_types.TYPE_BOOL or pt == ir_types.TYPE_STRING or ctx.irMod.types.kindOf(pt) == .enum_ty {
+                                valTyOpt = pt;
+                            }
                         }
+                        prep.sub.bindTypedVal(p.name, valTyOpt, cv);
+                        soFarSub.bindTypedVal(p.name, valTyOpt, cv);
+                        prep.bound.items[targetIdx] = BoundArg{ present = true, comptimeArg = cv };
                     }
-                    prep.sub.bindTypedVal(p.name, valTyOpt, cv);
-                    soFarSub.bindTypedVal(p.name, valTyOpt, cv);
-                    prep.bound.items[targetIdx] = BoundArg{ present = true, comptimeArg = cv };
                 }
             } else {
                 if initTargetNid := sema_init_plan.boundTargetNode(fnTree, p.type_expr) {
@@ -6689,7 +6723,7 @@ sema_call :: scope {
                     callArgs.append(svRef);
                     irIdx += 1;
                 }
-            } else if p.is_comptime or sema_decl.isTypeKindParam(fnTree, p) {
+            } else if (p.is_comptime and !prep.sub.bindsRuntime(p.name)) or sema_decl.isTypeKindParam(fnTree, p) {
             } else {
                 pTy := fi.paramTys.items[irIdx];
                 c := coerceCallArg(ctx, prep.bound.items[pi].val, pTy, callModId, callNid) ?? return null;
