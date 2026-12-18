@@ -1467,6 +1467,7 @@ for src in \
     examples/optionals/an-optional-converts-its-payload-where-the-optional-stores-it.sx \
     examples/optionals/optional-to-optional-conversion-copies-payload.sx \
     examples/optionals/a-property-setter-through-a-forced-optional-writes-its-stored-payload.sx \
+    examples/optionals/an-optional-chain-getter-reads-a-copy-of-the-payload.sx \
     examples/types/narrowed-optional-method-receiver.sx \
     examples/comptime/a-compound-property-store-evaluates-its-receiver-before-its-value.sx \
     examples/comptime/a-property-setter-on-a-method-call-receiver-calls-the-method-once.sx \
