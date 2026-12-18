@@ -1696,6 +1696,72 @@ sema_ct :: scope {
             return out;
         }
 
+        // A cast of a place to an interface, `?Interface` or `any` borrows the
+        // place: a mutating call through the erased value writes the original.
+        evalBorrowingCast :: (self: *Evaluator, modId: u32, scopeId: u32, operand: ast.NodeId, dstTy: u32, env: *List(Binding)) -> ?EvalResult {
+            tt := *self.ctx.irMod.types;
+            target := dstTy;
+            if tt.kindOf(dstTy) == .optional { target = tt.types.items[dstTy as i64].elemTy; }
+            if !isInterfaceType(tt, target) and tt.kindOf(target) != .any_ty { return null; }
+            tree := self.ctx.treeOf(modId);
+            match tree.nodes.items[operand as i64].data {
+                case .identifier: |_| {}
+                case .field_access: |_| {}
+                else: return null;
+            }
+            savedErr := self.errMsg;
+            cell := self.evalPlace(modId, scopeId, operand, env) ?? {
+                self.errMsg = savedErr;
+                return null;
+            };
+            cv := self.cells.items[cell];
+            if cv.kind != .agg_v { return null; }
+            if tt.kindOf(target) == .any_ty and tt.kindOf(dstTy) != .optional {
+                return EvalResult{ val = EvalVal{ kind = .any_v, cellId = cell, typeId = self.inferValTypeId(cv) } };
+            }
+            if !isInterfaceType(tt, target) { return null; }
+            vt := cv.typeId ?? return null;
+            if !sema_iface.typeConformsToInterface(self.ctx, vt, target, .full_impl) {
+                if tt.kindOf(dstTy) == .optional {
+                    return EvalResult{ val = EvalVal{ kind = .opt_v, boolVal = false, typeId = dstTy } };
+                }
+                return null;
+            }
+            return EvalResult{ val = self.evalCoerceVal(EvalVal{ kind = .ptr_v, cellId = cell }, dstTy) };
+        }
+
+        // Calls `method` of the impl that makes the erased value's type conform
+        // to its interface, with the impl's type parameters bound from that type.
+        evalIfaceImplMethod :: (self: *Evaluator, v: EvalVal, method: string, modId: u32, scopeId: u32, nid: ast.NodeId, args: ast.SliceRange, env: *List(Binding)) -> ?EvalResult {
+            pty := v.ifaceTypeId ?? return null;
+            cty := v.typeId ?? return null;
+            imp := sema_iface.findImplBlock(self.ctx, pty, cty) ?? return null;
+            impSub := sema_ctx.TypeSubst{};
+            defer impSub.items.deinit();
+            if !sema_iface.matchImplTargetSubst(self.ctx, imp, cty, *impSub) { return null; }
+            itree := self.ctx.treeOf(imp.modId);
+            match itree.nodes.items[imp.nodeId as i64].data {
+                case .impl_block: |ibIdx| {
+                    ib := itree.implBlocks.items[ibIdx as i64];
+                    mi : u32 = 0;
+                    while mi < ib.methods.len {
+                        mNode := itree.nodeIds.items[(ib.methods.start + mi) as i64];
+                        match itree.nodes.items[mNode as i64].data {
+                            case .fn_decl: |mfIdx| {
+                                if slice.equal(itree.fnDecls.items[mfIdx as i64].name, method) {
+                                    return self.evalCallFn(imp.modId, imp.scopeId, mNode, modId, scopeId, nid, args, v.cellId, env, *impSub);
+                                }
+                            }
+                            else: {}
+                        }
+                        mi += 1;
+                    }
+                }
+                else: {}
+            }
+            return null;
+        }
+
         findImplFor :: (self: *Evaluator, headName: string, targetName: string) -> ?symbols.ImplEntry {
             pb := baseNominalName(headName);
             tb := baseNominalName(targetName);
@@ -12018,6 +12084,7 @@ sema_ct :: scope {
                             derefVal := self.cells.items[derefCell];
 
                             if derefVal.kind == .iface_v {
+                                if r := self.evalIfaceImplMethod(derefVal, fa.field, modId, scopeId, nid, ca.args, env) { return r; }
                                 ifaceName : ?string = null;
                                 if pty := derefVal.ifaceTypeId {
                                     if pi := self.ctx.interfaceInfoFor(pty) { ifaceName = pi.name; }
@@ -12144,9 +12211,15 @@ sema_ct :: scope {
                 }
                 case .cast_expr: |idx| {
                     ce := tree.castExprs.items[idx as i64];
+                    dstTyOpt := self.resolveTypeArg(modId, scopeId, ce.type_expr, env);
+                    if !ce.is_checked {
+                        if dt := dstTyOpt {
+                            if b := self.evalBorrowingCast(modId, scopeId, ce.operand, dt, env) { return b; }
+                        }
+                    }
                     r := self.evalNode(modId, scopeId, ce.operand, env);
                     if r.flow != .normal { return r; }
-                    dstTy := self.resolveTypeArg(modId, scopeId, ce.type_expr, env) ?? return r;
+                    dstTy := dstTyOpt ?? return r;
                     tt := *self.ctx.irMod.types;
                     if ce.is_checked {
                         if self.ctx.inModuleExpansion and isInterfaceType(tt, dstTy) {
