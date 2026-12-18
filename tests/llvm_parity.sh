@@ -1489,6 +1489,7 @@ for src in \
     examples/comptime/a-promoted-union-member-store-at-compile-time-keeps-the-bytes-around-it.sx \
     examples/comptime/a-union-literal-at-compile-time-can-name-two-members-of-one-anonymous-arm.sx \
     examples/comptime/an-index-store-through-a-slice-of-a-union-member-at-compile-time-writes-its-own-bytes-after-another-member-is-stored.sx \
+    examples/comptime/an-interface-or-any-that-borrows-a-union-member-at-compile-time-reads-its-own-bytes-after-another-member-is-stored.sx \
     examples/comptime/a-pointer-taken-from-a-slice-of-a-union-member-at-compile-time-writes-its-own-bytes-after-another-member-is-stored.sx \
     examples/types/0194-types-union-literal-init.sx \
     "$work/boot_rt_checks.sx"; do

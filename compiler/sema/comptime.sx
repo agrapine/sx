@@ -233,9 +233,10 @@ sema_ct :: scope {
         fields: List(FieldSlot) = .{};
         elems: List(i64) = .{};
         closureEnv: List(Binding) = .{};
-        // A pointer or a slice taken to a union member, or into one, reads
-        // and writes its target as the members that this entry of
-        // `Evaluator.unionViews` names.
+        // A pointer, a slice, or an `any` or interface value that borrows a
+        // place, taken to a union member or into one, reads and writes its
+        // target as the members that this entry of `Evaluator.unionViews`
+        // names.
         unionView: ?i64 = null;
     }
 
@@ -1810,14 +1811,15 @@ sema_ct :: scope {
                 else: return null;
             }
             savedErr := self.errMsg;
-            cell := self.evalPlace(modId, scopeId, operand, env) ?? {
+            pp := self.evalPlacePointer(modId, scopeId, operand, env) ?? {
                 self.errMsg = savedErr;
                 return null;
             };
+            cell := pp.cellId;
             cv := self.cells.items[cell];
             if cv.kind != .agg_v { return null; }
             if tt.kindOf(target) == .any_ty and tt.kindOf(dstTy) != .optional {
-                return EvalResult{ val = EvalVal{ kind = .any_v, cellId = cell, typeId = self.inferValTypeId(cv) } };
+                return EvalResult{ val = EvalVal{ kind = .any_v, cellId = cell, typeId = self.inferValTypeId(cv), unionView = pp.unionView } };
             }
             if !isInterfaceType(tt, target) { return null; }
             vt := cv.typeId ?? return null;
@@ -1827,7 +1829,7 @@ sema_ct :: scope {
                 }
                 return null;
             }
-            return EvalResult{ val = self.evalCoerceVal(EvalVal{ kind = .ptr_v, cellId = cell }, dstTy) };
+            return EvalResult{ val = self.evalCoerceVal(pp, dstTy) };
         }
 
         // Calls `method` of the impl that makes the erased value's type conform
@@ -1849,7 +1851,8 @@ sema_ct :: scope {
                         match itree.nodes.items[mNode].data {
                             case .fn_decl: |mfIdx| {
                                 if slice.equal(itree.fnDecls.items[mfIdx].name, method) {
-                                    return self.evalCallFn(imp.modId, imp.scopeId, mNode, modId, scopeId, nid, args, v.cellId, env, *impSub);
+                                    recv := self.ifaceRecvCell(v) ?? return EvalResult{ flow = .failed };
+                                    return self.evalCallFn(imp.modId, imp.scopeId, mNode, modId, scopeId, nid, args, recv, env, *impSub);
                                 }
                             }
                             else: {}
@@ -2471,6 +2474,21 @@ sema_ct :: scope {
             return true;
         }
 
+        // The cell that `v`, an `any` or an interface value, holds, read
+        // through the members of its view.
+        erasedCell :: (self: *Evaluator, v: EvalVal) -> ?i64 {
+            if !self.selectView(v.unionView, false) { return null; }
+            return v.cellId;
+        }
+
+        // The receiver of a method call through interface value `v`. A
+        // receiver in union storage is a pointer that keeps the view of `v`.
+        ifaceRecvCell :: (self: *Evaluator, v: EvalVal) -> ?i64 {
+            if v.unionView == null { return v.cellId; }
+            if !self.selectView(v.unionView, false) { return null; }
+            return self.allocCell(EvalVal{ kind = .ptr_v, cellId = v.cellId, unionView = v.unionView });
+        }
+
         // The cell that pointer `pv` targets, through the members of its
         // view.
         ptrTargetCell :: (self: *Evaluator, pv: EvalVal, store: bool, holds: ?*List(UnionHold)) -> ?i64 {
@@ -2585,9 +2603,12 @@ sema_ct :: scope {
                     return out;
                 }
                 targetCell : i64 = 0;
+                view : ?i64 = null;
                 if v.kind == .ptr_v {
                     targetCell = v.cellId;
+                    view = v.unionView;
                     while self.cells.items[targetCell].kind == .ptr_v {
+                        view = self.cells.items[targetCell].unionView;
                         targetCell = self.cells.items[targetCell].cellId;
                     }
                 } else {
@@ -2603,6 +2624,7 @@ sema_ct :: scope {
                     structModId = cv.structModId,
                     structScopeId = cv.structScopeId,
                     structNodeId = cv.structNodeId,
+                    unionView = view,
                 };
             }
             if dk == .optional {
@@ -4350,6 +4372,15 @@ sema_ct :: scope {
             return self.evalPlaceAccess(modId, scopeId, nid, env, .read);
         }
 
+        // A pointer to the place `nid`, with the view of the union members on
+        // its path.
+        evalPlacePointer :: (self: *Evaluator, modId: u32, scopeId: u32, nid: ast.NodeId, env: *List(Binding)) -> ?EvalVal {
+            holds : List(UnionHold) = .{};
+            defer holds.deinit();
+            cell := self.evalPlaceAccessImpl(modId, scopeId, nid, env, .read, false, *holds) ?? return null;
+            return EvalVal{ kind = .ptr_v, cellId = cell, unionView = self.viewOf(*holds) };
+        }
+
         evalPlaceAccess :: (self: *Evaluator, modId: u32, scopeId: u32, nid: ast.NodeId, env: *List(Binding), access: GlobalAccess) -> ?i64 {
             return self.evalPlaceAccessImpl(modId, scopeId, nid, env, access, access == .write, null);
         }
@@ -4491,6 +4522,7 @@ sema_ct :: scope {
                                 }
                                 cv := self.cells.items[objCell];
                                 if cv.kind == .any_v or cv.kind == .ptr_v {
+                                    if !self.enterView(cv, store, holds) { return null; }
                                     objCell = cv.cellId;
                                     cv = self.cells.items[objCell];
                                 }
@@ -5404,13 +5436,13 @@ sema_ct :: scope {
                             argCell = self.allocCell(er.val);
                         }
                     } else if wantAny {
-                        if pl := self.evalPlace(callModId, callScopeId, argExpr, callerEnv) {
-                            pv := self.cells.items[pl];
+                        if pp := self.evalPlacePointer(callModId, callScopeId, argExpr, callerEnv) {
+                            pv := self.cells.items[pp.cellId];
                             if pv.kind == .any_v {
                                 argCell = self.allocCell(pv);
                             } else {
                                 pTy := self.inferValTypeId(pv);
-                                argCell = self.allocCell(EvalVal{ kind = .any_v, cellId = pl, typeId = pTy });
+                                argCell = self.allocCell(EvalVal{ kind = .any_v, cellId = pp.cellId, typeId = pTy, unionView = pp.unionView });
                             }
                         } else {
                             er := self.evalNode(callModId, callScopeId, argExpr, callerEnv);
@@ -5424,12 +5456,12 @@ sema_ct :: scope {
                             }
                         }
                     } else if wantIface {
-                        if pl := self.evalPlace(callModId, callScopeId, argExpr, callerEnv) {
-                            pv := self.cells.items[pl];
+                        if pp := self.evalPlacePointer(callModId, callScopeId, argExpr, callerEnv) {
+                            pv := self.cells.items[pp.cellId];
                             if pv.kind == .iface_v or pv.kind == .ptr_v {
                                 argCell = self.allocCell(pv);
                             } else {
-                                argCell = self.allocCell(EvalVal{ kind = .ptr_v, cellId = pl });
+                                argCell = self.allocCell(pp);
                             }
                         } else {
                             er := self.evalNode(callModId, callScopeId, argExpr, callerEnv);
@@ -7015,7 +7047,7 @@ sema_ct :: scope {
                 }
                 case .any_v: {
                     if v.cellId >= 0 and v.cellId < self.cells.len {
-                        self.formatEvalVal(buf, self.cells.items[v.cellId]);
+                        if cid := self.erasedCell(v) { self.formatEvalVal(buf, self.cells.items[cid]); }
                     }
                 }
                 case .slice_v: {
@@ -7504,7 +7536,10 @@ sema_ct :: scope {
                 r := self.evalNode(modId, scopeId, aNode, env);
                 if r.flow != .normal { return r; }
                 v := r.val;
-                if v.kind == .any_v { v = self.cells.items[v.cellId]; }
+                if v.kind == .any_v {
+                    cid := self.erasedCell(v) ?? return EvalResult{ flow = .failed };
+                    v = self.cells.items[cid];
+                }
                 if v.kind == .type_v {
                     if tid := v.typeId {
                         tr := tt.types.items[tid as i64];
@@ -7530,18 +7565,21 @@ sema_ct :: scope {
                 fi := ir.val.intVal;
                 objCell : i64 = 0;
                 isAny := false;
+                anyView : ?i64 = null;
                 if pl := self.evalPlace(modId, scopeId, objNode, env) {
                     objCell = pl;
                     if self.cells.items[objCell].kind == .any_v {
                         isAny = true;
-                        objCell = self.cells.items[objCell].cellId;
+                        anyView = self.cells.items[objCell].unionView;
+                        objCell = self.erasedCell(self.cells.items[objCell]) ?? return EvalResult{ flow = .failed };
                     }
                 } else {
                     objRes := self.evalNode(modId, scopeId, objNode, env);
                     if objRes.flow != .normal { return objRes; }
                     if objRes.val.kind == .any_v {
                         isAny = true;
-                        objCell = objRes.val.cellId;
+                        anyView = objRes.val.unionView;
+                        objCell = self.erasedCell(objRes.val) ?? return EvalResult{ flow = .failed };
                     } else {
                         objCell = self.allocCell(objRes.val);
                     }
@@ -7553,15 +7591,16 @@ sema_ct :: scope {
                 if ov.kind == .str_v {
                     if fi >= 0 and fi < ov.strVal.len {
                         bc := self.allocCell(EvalVal{ kind = .int_v, intVal = ov.strVal[fi] as i64, isUnsigned = true, typeId = ir_types.TYPE_U8 });
-                        return EvalResult{ val = if isAny then EvalVal{ kind = .any_v, cellId = bc, typeId = ir_types.TYPE_U8, backingCell = objCell, ptrOffset = fi } else self.cells.items[bc] };
+                        return EvalResult{ val = if isAny then EvalVal{ kind = .any_v, cellId = bc, typeId = ir_types.TYPE_U8, backingCell = objCell, ptrOffset = fi, unionView = anyView } else self.cells.items[bc] };
                     }
                 }
                 if ov.kind == .slice_v {
+                    if !self.enterView(ov, false, null) { return EvalResult{ flow = .failed }; }
                     if bc := ov.backingCell {
                         if fi >= 0 and fi < ov.sliceLen {
                             ec := self.cells.items[bc].elems.items[ov.ptrOffset + fi];
                             eTy := self.inferValTypeId(self.cells.items[ec]);
-                            return EvalResult{ val = if isAny then EvalVal{ kind = .any_v, cellId = ec, typeId = eTy, backingCell = bc, ptrOffset = ov.ptrOffset + fi } else self.cloneVal(self.cells.items[ec]) };
+                            return EvalResult{ val = if isAny then EvalVal{ kind = .any_v, cellId = ec, typeId = eTy, backingCell = bc, ptrOffset = ov.ptrOffset + fi, unionView = ov.unionView } else self.cloneVal(self.cells.items[ec]) };
                         }
                     }
                 }
@@ -7569,12 +7608,12 @@ sema_ct :: scope {
                     if ov.elems.len > 0 and fi >= 0 and fi < ov.elems.len {
                         ec := ov.elems.items[fi];
                         eTy := self.inferValTypeId(self.cells.items[ec]);
-                        return EvalResult{ val = if isAny then EvalVal{ kind = .any_v, cellId = ec, typeId = eTy, backingCell = objCell, ptrOffset = fi } else self.cloneVal(self.cells.items[ec]) };
+                        return EvalResult{ val = if isAny then EvalVal{ kind = .any_v, cellId = ec, typeId = eTy, backingCell = objCell, ptrOffset = fi, unionView = anyView } else self.cloneVal(self.cells.items[ec]) };
                     }
                     if fi >= 0 and fi < ov.fields.len {
                         fc := self.memberCell(ov, fi, false) ?? return EvalResult{ flow = .failed };
                         fTy := self.inferValTypeId(self.cells.items[fc]);
-                        return EvalResult{ val = if isAny then EvalVal{ kind = .any_v, cellId = fc, typeId = fTy } else self.cloneVal(self.cells.items[fc]) };
+                        return EvalResult{ val = if isAny then EvalVal{ kind = .any_v, cellId = fc, typeId = fTy, unionView = anyView } else self.cloneVal(self.cells.items[fc]) };
                     }
                 }
                 self.errMsg = "@run: @field index out of bounds";
@@ -7584,13 +7623,16 @@ sema_ct :: scope {
                 r := self.evalNode(modId, scopeId, tree.nodeIds.items[argsRange.start as i64], env);
                 if r.flow != .normal { return r; }
                 v := r.val;
-                if v.kind == .any_v { v = self.cells.items[v.cellId]; }
+                if v.kind == .any_v {
+                    cid := self.erasedCell(v) ?? return EvalResult{ flow = .failed };
+                    v = self.cells.items[cid];
+                }
                 if v.kind == .opt_v {
                     if !v.boolVal {
                         return EvalResult{ val = EvalVal{ kind = .opt_v, boolVal = false } };
                     }
                     innerTy := self.inferValTypeId(self.cells.items[v.cellId]);
-                    anyVal := EvalVal{ kind = .any_v, cellId = v.cellId, typeId = innerTy };
+                    anyVal := EvalVal{ kind = .any_v, cellId = v.cellId, typeId = innerTy, unionView = r.val.unionView };
                     return EvalResult{ val = EvalVal{ kind = .opt_v, boolVal = true, cellId = self.allocCell(anyVal) } };
                 }
                 return EvalResult{ val = EvalVal{ kind = .opt_v, boolVal = false } };
@@ -7602,7 +7644,11 @@ sema_ct :: scope {
                 };
                 vr := self.evalNode(modId, scopeId, tree.nodeIds.items[(argsRange.start + 1) as i64], env);
                 if vr.flow != .normal { return vr; }
-                inner := if vr.val.kind == .any_v then self.cloneVal(self.cells.items[vr.val.cellId]) else self.cloneVal(vr.val);
+                inner := self.cloneVal(vr.val);
+                if vr.val.kind == .any_v {
+                    cid := self.erasedCell(vr.val) ?? return EvalResult{ flow = .failed };
+                    inner = self.cloneVal(self.cells.items[cid]);
+                }
                 return EvalResult{ val = self.evalCoerceVal(inner, dstTy) };
             }
             if slice.equal(nm, "@anyElement") and argsRange.len == 3 {
@@ -7615,24 +7661,34 @@ sema_ct :: scope {
                 if ir.flow != .normal { return ir; }
                 idx := ir.val.intVal;
                 arrCell : i64 = 0;
+                anyView : ?i64 = null;
                 if pl := self.evalPlace(modId, scopeId, arrNode, env) {
                     arrCell = pl;
-                    if self.cells.items[arrCell].kind == .any_v { arrCell = self.cells.items[arrCell].cellId; }
+                    if self.cells.items[arrCell].kind == .any_v {
+                        anyView = self.cells.items[arrCell].unionView;
+                        arrCell = self.erasedCell(self.cells.items[arrCell]) ?? return EvalResult{ flow = .failed };
+                    }
                 } else {
                     ar := self.evalNode(modId, scopeId, arrNode, env);
                     if ar.flow != .normal { return ar; }
-                    arrCell = if ar.val.kind == .any_v then ar.val.cellId else self.allocCell(ar.val);
+                    if ar.val.kind == .any_v {
+                        anyView = ar.val.unionView;
+                        arrCell = self.erasedCell(ar.val) ?? return EvalResult{ flow = .failed };
+                    } else {
+                        arrCell = self.allocCell(ar.val);
+                    }
                 }
                 av := self.cells.items[arrCell];
                 if av.kind == .slice_v {
+                    if !self.enterView(av, false, null) { return EvalResult{ flow = .failed }; }
                     if bc := av.backingCell {
                         if idx >= 0 and idx < av.sliceLen {
-                            return EvalResult{ val = EvalVal{ kind = .any_v, cellId = self.cells.items[bc].elems.items[av.ptrOffset + idx], typeId = elemTy } };
+                            return EvalResult{ val = EvalVal{ kind = .any_v, cellId = self.cells.items[bc].elems.items[av.ptrOffset + idx], typeId = elemTy, unionView = av.unionView } };
                         }
                     }
                 }
                 if av.kind == .agg_v and idx >= 0 and idx < av.elems.len {
-                    return EvalResult{ val = EvalVal{ kind = .any_v, cellId = av.elems.items[idx], typeId = elemTy } };
+                    return EvalResult{ val = EvalVal{ kind = .any_v, cellId = av.elems.items[idx], typeId = elemTy, unionView = anyView } };
                 }
                 self.errMsg = "@run: @anyElement index out of bounds";
                 return EvalResult{ flow = .failed };
@@ -7642,9 +7698,9 @@ sema_ct :: scope {
                 if vr.flow != .normal { return vr; }
                 if vr.val.kind == .any_v {
                     if bc := vr.val.backingCell {
-                        return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = bc, ptrOffset = vr.val.ptrOffset, boolVal = true } };
+                        return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = bc, ptrOffset = vr.val.ptrOffset, boolVal = true, unionView = vr.val.unionView } };
                     }
-                    return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = vr.val.cellId } };
+                    return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = vr.val.cellId, unionView = vr.val.unionView } };
                 }
                 self.errMsg = "@run: @rawAnyData expects an any value";
                 return EvalResult{ flow = .failed };
@@ -7657,7 +7713,7 @@ sema_ct :: scope {
                 pr := self.evalNode(modId, scopeId, tree.nodeIds.items[(argsRange.start + 1) as i64], env);
                 if pr.flow != .normal { return pr; }
                 if pr.val.kind == .ptr_v {
-                    return EvalResult{ val = EvalVal{ kind = .any_v, cellId = pr.val.cellId, typeId = ty } };
+                    return EvalResult{ val = EvalVal{ kind = .any_v, cellId = pr.val.cellId, typeId = ty, unionView = pr.val.unionView } };
                 }
                 self.errMsg = "@run: @rawMakeAny expects a pointer";
                 return EvalResult{ flow = .failed };
@@ -10891,20 +10947,21 @@ sema_ct :: scope {
                                             if slice.equal(cnm, fnm) {
                                                 curFieldVal := self.cells.items[fs.cellId];
                                                 if curFieldVal.kind == .iface_v {
-                                                    if pl := self.evalPlace(modId, scopeId, fin.value, env) {
-                                                        pv := self.cells.items[pl];
+                                                    if pp := self.evalPlacePointer(modId, scopeId, fin.value, env) {
+                                                        pv := self.cells.items[pp.cellId];
                                                         if pv.kind == .iface_v {
                                                             self.cells.items[fs.cellId] = pv;
                                                         } else {
                                                             self.cells.items[fs.cellId] = EvalVal{
                                                                 kind = .iface_v,
-                                                                cellId = pl,
+                                                                cellId = pp.cellId,
                                                                 typeId = pv.typeId,
                                                                 ifaceTypeId = curFieldVal.ifaceTypeId,
                                                                 structTypeName = pv.structTypeName,
                                                                 structModId = pv.structModId,
                                                                 structScopeId = pv.structScopeId,
                                                                 structNodeId = pv.structNodeId,
+                                                                unionView = pp.unionView,
                                                             };
                                                         }
                                                     } else {
@@ -10985,21 +11042,22 @@ sema_ct :: scope {
                                 dk := self.ctx.irMod.types.kindOf(dt);
                                 isIface := isInterfaceType(*self.ctx.irMod.types, dt);
                                 if dk == .any_ty or isIface {
-                                    if pl := self.evalPlace(modId, scopeId, valNode, env) {
-                                        pv := self.cells.items[pl];
+                                    if pp := self.evalPlacePointer(modId, scopeId, valNode, env) {
+                                        pv := self.cells.items[pp.cellId];
                                         if dk == .any_ty {
-                                            v = if pv.kind == .any_v then pv else EvalVal{ kind = .any_v, cellId = pl, typeId = self.inferValTypeId(pv) };
+                                            v = if pv.kind == .any_v then pv else EvalVal{ kind = .any_v, cellId = pp.cellId, typeId = self.inferValTypeId(pv), unionView = pp.unionView };
                                             borrowed = true;
                                         } else if isIface {
                                             v = if pv.kind == .iface_v then pv else EvalVal{
                                                 kind = .iface_v,
-                                                cellId = pl,
+                                                cellId = pp.cellId,
                                                 typeId = pv.typeId,
                                                 ifaceTypeId = dt,
                                                 structTypeName = pv.structTypeName,
                                                 structModId = pv.structModId,
                                                 structScopeId = pv.structScopeId,
                                                 structNodeId = pv.structNodeId,
+                                                unionView = pp.unionView,
                                             };
                                             borrowed = true;
                                         }
@@ -11500,6 +11558,9 @@ sema_ct :: scope {
                     sr := self.evalNode(modId, scopeId, me.subject, env);
                     if sr.flow != .normal { return sr; }
                     subj := sr.val;
+                    if subj.kind == .any_v {
+                        if !self.selectView(subj.unionView, false) { return EvalResult{ flow = .failed }; }
+                    }
                     elseArmIdx : ?u32 = null;
                     ai : u32 = 0;
                     while ai < me.arms.len {
@@ -12673,7 +12734,8 @@ sema_ct :: scope {
                                 if targetName := targetNameOpt {
                                     if mfn := self.findImplMethodOnType(targetName, fa.field, ifaceName) {
                                         if mNode := mfn.structNodeId {
-                                            return self.evalCallFn(mfn.structModId, mfn.structScopeId, mNode, modId, scopeId, nid, ca.args, derefVal.cellId, env, null);
+                                            recv := self.ifaceRecvCell(derefVal) ?? return EvalResult{ flow = .failed };
+                                            return self.evalCallFn(mfn.structModId, mfn.structScopeId, mNode, modId, scopeId, nid, ca.args, recv, env, null);
                                         }
                                     }
                                 }
@@ -12814,22 +12876,25 @@ sema_ct :: scope {
                                             nodeId = pi.nodeId,
                                         };
                                         if sema_iface.conformsToInterfaceDecl(self.ctx, bFd, pi.genericArgs.items, pi.genericArgs.len > 0, vt, .full_impl) {
-                                            cv := self.cells.items[r.val.cellId];
+                                            cid := self.erasedCell(r.val) ?? return EvalResult{ flow = .failed };
+                                            cv := self.cells.items[cid];
                                             erased := EvalVal{
                                                 kind = .iface_v,
-                                                cellId = r.val.cellId,
+                                                cellId = cid,
                                                 typeId = vt,
                                                 ifaceTypeId = dstTy,
                                                 structTypeName = if r.val.structTypeName != null then r.val.structTypeName else cv.structTypeName,
                                                 structModId = if r.val.structNodeId != null then r.val.structModId else cv.structModId,
                                                 structScopeId = if r.val.structNodeId != null then r.val.structScopeId else cv.structScopeId,
                                                 structNodeId = if r.val.structNodeId != null then r.val.structNodeId else cv.structNodeId,
+                                                unionView = r.val.unionView,
                                             };
                                             return EvalResult{ val = EvalVal{ kind = .opt_v, boolVal = true, cellId = self.allocCell(erased), typeId = optTy } };
                                         }
                                     }
                                 } else if sema_types.sameType(tt, vt, dstTy) {
-                                    unboxed := self.evalCoerceVal(self.cloneVal(self.cells.items[r.val.cellId]), dstTy);
+                                    cid := self.erasedCell(r.val) ?? return EvalResult{ flow = .failed };
+                                    unboxed := self.evalCoerceVal(self.cloneVal(self.cells.items[cid]), dstTy);
                                     return EvalResult{ val = EvalVal{ kind = .opt_v, boolVal = true, cellId = self.allocCell(unboxed), typeId = optTy } };
                                 }
                             }
