@@ -1444,6 +1444,7 @@ EOF
 
 rt_ok=0
 for src in \
+    examples/errors/a-payload-crosses-a-function-whose-channel-is-inferred.sx \
     examples/modules/0713-modules-json-writer.sx \
     examples/concurrency/each-worker-of-a-core-starts-at-a-cache-line.sx \
     examples/concurrency/a-blocking-call-of-a-fiber-runs-on-a-pool-thread-while-the-other-fibers-of-its-thread-run.sx \
@@ -1470,6 +1471,17 @@ for src in \
     examples/generics/a-subslice-argument-binds-a-slice-parameter-to-its-element.sx \
     examples/protocols/a-compile-time-re-erasure-dispatches-through-the-vtable-it-finds.sx \
     examples/comptime/comptime-memcpy-respects-array-element-stride.sx \
+    examples/comptime/any-to-string-renders-a-string-and-a-float-at-compile-time.sx \
+    examples/comptime/a-union-member-read-at-compile-time-gives-the-bytes-another-member-wrote.sx \
+    examples/comptime/an-address-of-a-narrow-union-member-at-compile-time-keeps-the-wider-bytes.sx \
+    examples/comptime/a-narrow-union-member-store-at-compile-time-keeps-the-bytes-after-it.sx \
+    examples/comptime/a-union-member-store-at-compile-time-does-not-read-the-member-held-before.sx \
+    examples/comptime/a-union-member-store-at-compile-time-can-take-its-value-from-another-member.sx \
+    examples/comptime/a-field-store-into-a-union-member-at-compile-time-does-not-read-the-member-held-before.sx \
+    examples/comptime/a-field-store-into-a-union-member-at-compile-time-can-take-its-value-from-another-member.sx \
+    examples/comptime/a-property-setter-at-compile-time-evaluates-its-receiver-before-its-value.sx \
+    examples/comptime/a-field-store-at-compile-time-evaluates-its-value-then-its-target-once.sx \
+    examples/comptime/a-property-setter-on-a-union-member-at-compile-time-can-take-its-value-from-another-member.sx \
     "$work/boot_rt_checks.sx"; do
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/rt_zig_${rid}" >/dev/null

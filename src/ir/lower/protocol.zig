@@ -1710,7 +1710,7 @@ pub fn buildProtocolValue(self: *Lowering, concrete_ptr: Ref, proto_name: []cons
 pub fn refuseNonConformer(self: *Lowering, proto_ty: TypeId, concrete_type_name: []const u8, concrete_ty: TypeId, at: ?ast.Span) bool {
     const proto_name = self.getProtocolInfo(proto_ty).?.name;
     const span = at orelse blk: {
-        const cs = self.builder.current_span;
+        const cs = self.builder.currentSpan();
         break :blk ast.Span{ .start = cs.start, .end = cs.end };
     };
     if (firstUnimplementedMethod(self, proto_ty, concrete_type_name, concrete_ty)) |nc| {

@@ -5065,7 +5065,7 @@ pub const Lowering = struct {
         const entry = self.poisons_before_error.getOrPut(self.alloc, self.builder.cursor.func.?) catch @panic("out of memory");
         if (entry.found_existing) {
             entry.value_ptr.count += 1;
-        } else entry.value_ptr.* = .{ .count = 1, .span = self.builder.current_span, .source_file = self.current_source_file };
+        } else entry.value_ptr.* = .{ .count = 1, .span = self.builder.currentSpan(), .source_file = self.current_source_file };
     }
 
     /// The value of a site the current fold awaits.
