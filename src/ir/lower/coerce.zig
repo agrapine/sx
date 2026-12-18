@@ -48,7 +48,7 @@ pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
     // form a set is refused here rather than reaching an arm that would type
     // foreign bytes as one (spec: Open Sets — formation).
     if (target_explicit and self.isOpenSet(dst_ty)) {
-        const cs = self.builder.current_span;
+        const cs = self.builder.currentSpan();
         const span = ast.Span{ .start = cs.start, .end = cs.end };
         if (src_ty == .any) {
             if (self.refuseSetFromAny(dst_ty, span)) return self.builder.constUndef(dst_ty);
@@ -60,7 +60,7 @@ pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
     // can fail. `xx` cannot fail, so it cannot spell that question —
     // and a type that is not a member is not an answer to it at all.
     if (target_explicit and self.isOpenSet(src_ty) and dst_ty != src_ty and dst_ty != .any and dst_ty != .unresolved) {
-        const cs = self.builder.current_span;
+        const cs = self.builder.currentSpan();
         const span = ast.Span{ .start = cs.start, .end = cs.end };
         if (self.openSetDeclaresMembership(dst_ty, self.openSetOf(src_ty).?.decl)) {
             if (self.refuseUntemperedDowncast(src_ty, dst_ty, span)) return self.builder.constUndef(dst_ty);
@@ -74,7 +74,7 @@ pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
         // A boxed value has two spelled readings; `xx` is neither of them.
         .unbox_any => {
             if (self.diagnostics) |d| {
-                const cs = self.builder.current_span;
+                const cs = self.builder.currentSpan();
                 d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "'xx' does not read a boxed value: 'av as? {s}' asks it, '@unbox({s}, av)' reads it unchecked", .{ self.formatTypeName(dst_ty), self.formatTypeName(dst_ty) });
             }
             return self.builder.constUndef(dst_ty);
@@ -87,7 +87,7 @@ pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
                 const natural = self.inferExprType(operand_node);
                 if (self.module.types.sameType(natural, src_ty) or natural == .unresolved) {
                     if (self.diagnostics) |d| {
-                        const cs = self.builder.current_span;
+                        const cs = self.builder.currentSpan();
                         d.addFmt(.warn, ast.Span{ .start = cs.start, .end = cs.end }, "redundant 'xx': the value already is '{s}'", .{self.formatTypeName(src_ty)});
                     }
                 }
@@ -123,7 +123,7 @@ pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
             const void_ptr_ty = self.module.types.ptrTo(.void);
             if (dst_ty != void_ptr_ty) {
                 if (self.diagnostics) |d| {
-                    const cs = self.builder.current_span;
+                    const cs = self.builder.currentSpan();
                     d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "'xx' cannot check which concrete type an interface value holds — ask it with 'as? {s}', or take the raw ctx with 'as *void'", .{self.formatTypeName(dst_ty)});
                 }
                 return self.poison(dst_ty);
@@ -151,7 +151,7 @@ pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
     // Dest-inferred `xx` is an error when implicit conversion already applies.
     if (!self.xx_is_postfix and target_explicit and src_ty != dst_ty and isImplicitlyConvertible(self, src_ty, dst_ty)) {
         if (self.diagnostics) |d| {
-            const cs = self.builder.current_span;
+            const cs = self.builder.currentSpan();
             d.addFmt(.warn, ast.Span{ .start = cs.start, .end = cs.end }, "redundant 'xx': the value already converts to '{s}'", .{self.formatTypeName(dst_ty)});
         }
     }
@@ -162,7 +162,7 @@ pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
 
 fn refuseReerasure(self: *Lowering, dst_ty: TypeId) Ref {
     if (self.diagnostics) |d| {
-        const cs = self.builder.current_span;
+        const cs = self.builder.currentSpan();
         const target = if (!dst_ty.isBuiltin() and self.module.types.get(dst_ty) == .optional) self.module.types.get(dst_ty).optional.child else dst_ty;
         d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "an interface value re-erases only through the query 'p as? {s}'", .{self.formatTypeName(target)});
     }
@@ -626,7 +626,7 @@ pub fn protocolToAnyView(self: *Lowering, operand: Ref) Ref {
 /// address; other values spill to storage that lives for the enclosing frame.
 pub fn boxAnyOf(self: *Lowering, val: Ref, src_ty: TypeId, node: ?*const Node) Ref {
     if (lower_template.of(self, src_ty) != null) {
-        const cs = self.builder.current_span;
+        const cs = self.builder.currentSpan();
         _ = lower_template.refuseConversion(self, src_ty, .any, if (node) |n| n.span else .{ .start = cs.start, .end = cs.end });
         return nullAny(self);
     }
@@ -715,7 +715,7 @@ fn foldedSliceLen(self: *Lowering, val: Ref) ?u64 {
 
 fn diagnoseLenWord(self: *Lowering, n: u64, dst_ty: TypeId, kind: []const u8) void {
     const d = self.diagnostics orelse return;
-    const cs = self.builder.current_span;
+    const cs = self.builder.currentSpan();
     const len_ty = self.module.types.lenTypeOf(dst_ty);
     d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "{s} {} does not fit the {s} length word of '{s}'", .{
         kind, n, self.formatTypeName(len_ty), self.formatTypeName(dst_ty),
@@ -727,7 +727,7 @@ pub fn refuseImplicitLenNarrow(self: *Lowering, src_ty: TypeId, dst_ty: TypeId) 
     const dst_len = self.module.types.lenTypeOf(dst_ty);
     if (self.module.types.lenWordContains(dst_len, src_len)) return false;
     if (self.diagnostics) |d| {
-        const cs = self.builder.current_span;
+        const cs = self.builder.currentSpan();
         d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "cannot implicitly convert '{s}' to '{s}': a non-constant length does not fit a narrower length word", .{
             self.formatTypeName(src_ty), self.formatTypeName(dst_ty),
         });
@@ -1729,7 +1729,7 @@ pub fn emitLiteralLocalHelps(self: *Lowering) void {
 /// Refuses a coercion no plan models, unless it is part of an earlier error's
 /// recovery. True when it refused.
 fn diagnoseUnmodeledCoercion(self: *Lowering, src_ty: TypeId, dst_ty: TypeId, mode: CoerceMode) bool {
-    const cs = self.builder.current_span;
+    const cs = self.builder.currentSpan();
     const span: ast.Span = .{ .start = cs.start, .end = cs.end };
     if (refuseSetWeld(self, src_ty, dst_ty, span)) return true;
     if (recoveringConversion(self, src_ty, dst_ty)) return false;
@@ -1829,7 +1829,7 @@ pub fn isPointerValueKind(self: *Lowering, ty: TypeId) bool {
 
 fn refuseImplicitNumericConversion(self: *Lowering, src_ty: TypeId, dst_ty: TypeId) Ref {
     if (!self.externalErrorsExist()) {
-        const cs = self.builder.current_span;
+        const cs = self.builder.currentSpan();
         diagImplicitNumericConversion(self, src_ty, dst_ty, .{ .start = cs.start, .end = cs.end });
     }
     return self.builder.constUndef(dst_ty);
@@ -1880,14 +1880,14 @@ fn unmodeledCoercion(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, 
 pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mode: CoerceMode) Ref {
     if (self.isRecovery(val)) return self.recoveryAt(val, dst_ty);
     if (src_ty != dst_ty and lower_template.of(self, src_ty) != null) {
-        const cs = self.builder.current_span;
+        const cs = self.builder.currentSpan();
         if (lower_template.refuseConversion(self, src_ty, dst_ty, .{ .start = cs.start, .end = cs.end })) {
             self.assignability_error_count += 1;
             return self.builder.constUndef(dst_ty);
         }
     }
     if (mode == .implicit) {
-        const cs = self.builder.current_span;
+        const cs = self.builder.currentSpan();
         const span = ast.Span{ .start = cs.start, .end = cs.end };
         if (implicitIntegerConversion(self, src_ty, dst_ty)) |widens| {
             if (!widens) {
@@ -1918,7 +1918,7 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
             } else if (self.refStorageAddress(val)) |addr| {
                 if (self.viewOfConcreteAddr(addr, src_ty, dst_ty)) |view| return view;
             } else if (self.diagnostics) |d| {
-                const cs = self.builder.current_span;
+                const cs = self.builder.currentSpan();
                 const pointee = self.module.types.get(dst_ty).pointer.pointee;
                 d.addFmt(.err, .{ .start = cs.start, .end = cs.end }, "cannot store a '{s}' rvalue into '{s}' — an rvalue has no durable storage to view; bind it to a local first, or erase to an owned '{s}' value", .{ self.formatTypeName(src_ty), self.formatTypeName(dst_ty), self.formatTypeName(pointee) });
             }
@@ -1950,7 +1950,7 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
         // `.unbox_any` directly.
         .unbox_any => {
             if (self.diagnostics) |d| {
-                const cs = self.builder.current_span;
+                const cs = self.builder.currentSpan();
                 const span = ast.Span{ .start = cs.start, .end = cs.end };
                 switch (mode) {
                     .implicit => d.addFmt(.err, span, "an 'any' does not implicitly unbox to '{s}': the boxed type is not checked, so a wrong target reinterprets the payload (a wrong scalar silently yields garbage; an aggregate dereferences it and crashes). Dispatch on the value's type with `match`, or ask for the boxed type with `as? {s}`.", .{ self.formatTypeName(dst_ty), self.formatTypeName(dst_ty) }),
@@ -1977,7 +1977,7 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
         // already typed `.function`). Reject the variable case loudly.
         .closure_to_fn_reject => {
             if (self.diagnostics) |d| {
-                const cs = self.builder.current_span;
+                const cs = self.builder.currentSpan();
                 d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "a closure value cannot be passed as a bare function-pointer `(...) -> ...` — its environment can't be carried across the bare ABI; pass the closure literal directly at the call site, or declare the parameter type as `Closure(...)`", .{});
             }
             return refusedCoercion(self, dst_ty);
@@ -1985,7 +1985,7 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
         .closure_signature_reject, .function_signature_reject => {
             if (self.externalErrorsExist()) return refusedCoercion(self, dst_ty);
             if (self.diagnostics) |d| {
-                const cs = self.builder.current_span;
+                const cs = self.builder.currentSpan();
                 const span = ast.Span{ .start = cs.start, .end = cs.end };
                 d.addFmt(.err, span, "cannot convert '{s}' to '{s}': {s} signatures differ", .{ self.formatTypeName(src_ty), self.formatTypeName(dst_ty), if (isFunctionType(self, src_ty)) @as([]const u8, "function") else "closure" });
                 self.assignability_error_count += 1;
@@ -2003,7 +2003,7 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
         },
         .unique_to_closure_reject => {
             if (self.diagnostics) |d| {
-                const cs = self.builder.current_span;
+                const cs = self.builder.currentSpan();
                 const span = ast.Span{ .start = cs.start, .end = cs.end };
                 const id = d.addFmtId(.err, span, "a capturing lambda does not erase to '{s}' — its environment has no home here", .{self.module.types.formatTypeName(self.alloc, dst_ty, null)});
                 d.addHelpFmt(id, span, null, "persist it with 'mem.closure(f)', or 'mem.closure(f, alloc)' to choose the allocator; a pointer to it ('*f') erases by borrowing", .{});
@@ -2018,7 +2018,7 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
         },
         .lambda_ptr_to_closure_reject => {
             if (self.diagnostics) |d| {
-                const cs = self.builder.current_span;
+                const cs = self.builder.currentSpan();
                 const span = ast.Span{ .start = cs.start, .end = cs.end };
                 d.addFmt(.err, span, "a pointer to this lambda does not erase to '{s}': the signatures differ", .{self.module.types.formatTypeName(self.alloc, dst_ty, null)});
             }
@@ -2046,7 +2046,7 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
         .optional_unwrap => {
             const depth = self.narrowed_refs.get(val) orelse {
                 if (self.diagnostics) |d| {
-                    const cs = self.builder.current_span;
+                    const cs = self.builder.currentSpan();
                     d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "cannot use a value of type '{s}' where '{s}' is expected: an optional does not implicitly unwrap; force-unwrap with '?!', supply a fallback with '?? <default>', bind it (`if v := ...`), or guard with '!= null'", .{ self.formatTypeName(src_ty), self.formatTypeName(dst_ty) });
                 }
                 return refusedCoercion(self, dst_ty);
@@ -2061,13 +2061,13 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
         // optional. Reject with a fix-it pointing at `!= null`.
         .optional_to_bool_reject => {
             if (self.diagnostics) |d| {
-                const cs = self.builder.current_span;
+                const cs = self.builder.currentSpan();
                 d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "cannot use a value of type '{s}' where 'bool' is expected; test presence explicitly with '!= null'", .{self.formatTypeName(src_ty)});
             }
             return refusedCoercion(self, dst_ty);
         },
         .adds_terminator_reject => {
-            const cs = self.builder.current_span;
+            const cs = self.builder.currentSpan();
             self.refuseAddedTerminator(src_ty, dst_ty, .{ .start = cs.start, .end = cs.end }, self.literal_local_refs.get(val));
             return refusedCoercion(self, dst_ty);
         },
@@ -2111,7 +2111,7 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
             if (coerced_ty != child_ty) {
                 if (self.diagnostics) |d| {
                     if (!coerced.refused) {
-                        const cs = self.builder.current_span;
+                        const cs = self.builder.currentSpan();
                         d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "cannot wrap a value of type '{s}' into optional '{s}': its payload type is '{s}'", .{ self.formatTypeName(src_ty), self.formatTypeName(dst_ty), self.formatTypeName(child_ty) });
                     }
                 }
@@ -2134,7 +2134,8 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
                 // than the AST: a READ of named storage borrows that storage.
                 concrete_ptr = addr;
             } else {
-                self.refuseRvalueInterfaceErasure(dst_ty, .{ .start = self.builder.current_span.start, .end = self.builder.current_span.end });
+                const cs = self.builder.currentSpan();
+                self.refuseRvalueInterfaceErasure(dst_ty, .{ .start = cs.start, .end = cs.end });
                 return self.poison(dst_ty);
             }
             return self.buildProtocolValue(concrete_ptr, proto_name, ctn, dst_ty, concrete_ty);
@@ -2149,7 +2150,7 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
                 return refuseImplicitNumericConversion(self, src_ty, dst_ty);
             }
             if (self.builder.constFloatInfo(val)) |info| {
-                const cs = self.builder.current_span;
+                const cs = self.builder.currentSpan();
                 const word = constFloatToInt(self, info.value, dst_ty, .{ .start = cs.start, .end = cs.end }) orelse return self.builder.constUndef(dst_ty);
                 return self.builder.constInt(@bitCast(word), dst_ty);
             }
@@ -2266,7 +2267,7 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
         // header implicitly. Diagnose and tell the user to slice with a length.
         .many_to_slice_reject => {
             if (self.diagnostics) |d| {
-                const cs = self.builder.current_span;
+                const cs = self.builder.currentSpan();
                 const span = ast.Span{ .start = cs.start, .end = cs.end };
                 if (scansToSlice(self, src_ty, dst_ty))
                     d.addFmt(.err, span, "a '{s}' does not coerce to '{s}' implicitly (it carries no length) — scan it to its terminator: p[0..]", .{ self.formatTypeName(src_ty), self.formatTypeName(dst_ty) })
@@ -2340,7 +2341,7 @@ pub fn promoteCVariadicArgs(self: *Lowering, args: []Ref, fixed_count: usize) vo
             arg.* = self.coerceExplicit(arg.*, src_ty, promoted);
         }
         const crossed = self.builder.getRefType(arg.*);
-        const cs = self.builder.current_span;
+        const cs = self.builder.currentSpan();
         const span = ast.Span{ .start = cs.start, .end = cs.end };
         // A cursor borrow is admissible as a pointer, but the callee has no
         // typed slot to read it back from — and the tail it names belongs to a
@@ -2398,7 +2399,7 @@ pub fn coerceCallArgs(self: *Lowering, args: []Ref, params: []const Function.Par
                     }
                 } else if (src_info == .@"struct") {
                     if (self.diagnostics) |d| {
-                        const cs = self.builder.current_span;
+                        const cs = self.builder.currentSpan();
                         d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "cannot pass a '{s}' value where '{s}' is expected — a value has no durable storage to borrow; pass an addressable lvalue (or a pointer to one)", .{ self.formatTypeName(src_ty), self.formatTypeName(dst_ty) });
                         self.assignability_error_count += 1;
                     }

@@ -446,6 +446,11 @@ fn lowerLambdaFunction(self: *Lowering, lam: *const ast.Lambda, name: LambdaName
         .given => |given| given,
     });
     const func_id = self.builder.beginFunction(name_id, signature.params, .unresolved);
+    self.builder.currentFunc().source_file = lam.body.source_file orelse switch (name) {
+        .written => |source| source,
+        .given => null,
+    };
+    self.builder.currentFunc().decl_span = .{ .start = lam.body.span.start, .end = lam.body.span.end };
     if (kind == .init_recipe) self.init_recipe_owners.put(func_id, owner) catch unreachable;
     const answer = lambdaReturn(self, lam, signature, env_struct_ty, sig_target);
     signature.ret = answer.ret;

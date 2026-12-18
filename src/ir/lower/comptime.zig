@@ -3522,9 +3522,9 @@ pub fn comptimeConstant(self: *Lowering, name: []const u8, node: *const Node, de
     self.target_type = saved_target;
     const value_ty = self.builder.getRefType(value);
     const ty = if (declared == .unresolved) value_ty else declared;
-    const saved_span = self.builder.current_span;
-    defer self.builder.current_span = saved_span;
-    self.builder.current_span = .{ .start = node.span.start, .end = node.span.end };
+    const saved_span = self.builder.cursor.span;
+    defer self.builder.cursor.span = saved_span;
+    self.builder.cursor.span = .{ .start = node.span.start, .end = node.span.end };
     const bound = bound: {
         if (value_ty == ty) break :bound value;
         if (!self.checkAssignable(value_ty, ty, node.span, "initialize", name)) break :bound self.poison(ty);
@@ -3885,9 +3885,9 @@ fn buildComptimeWrapper(self: *Lowering, prefix: []const u8, phase: ComptimePhas
     if (ret == .void) {
         self.builder.retVoid();
     } else if (!ret.isBuiltin() and self.module.types.get(ret) == .failable) {
-        const saved_span = self.builder.current_span;
-        defer self.builder.current_span = saved_span;
-        self.builder.current_span = .{ .start = expr.span.start, .end = expr.span.end };
+        const saved_span = self.builder.cursor.span;
+        defer self.builder.cursor.span = saved_span;
+        self.builder.cursor.span = .{ .start = expr.span.start, .end = expr.span.end };
         self.lowerFailableSuccessReturn(result, ret, expr.span);
     } else if (ret_ty == .unresolved and ret != .unresolved) {
         self.builder.ret(convertComptimeResult(self, result, expr, ret), ret);
@@ -3935,9 +3935,9 @@ fn lowerComptimeResult(self: *Lowering, expr: *const Node, ret_ty: TypeId) Ref {
 fn convertComptimeResult(self: *Lowering, value: Ref, expr: *const Node, ret_ty: TypeId) Ref {
     const value_ty = self.builder.getRefType(value);
     if (value_ty == ret_ty or value_ty == .void) return value;
-    const saved_span = self.builder.current_span;
-    defer self.builder.current_span = saved_span;
-    self.builder.current_span = .{ .start = expr.span.start, .end = expr.span.end };
+    const saved_span = self.builder.cursor.span;
+    defer self.builder.cursor.span = saved_span;
+    self.builder.cursor.span = .{ .start = expr.span.start, .end = expr.span.end };
     return self.coerceToType(value, value_ty, ret_ty);
 }
 

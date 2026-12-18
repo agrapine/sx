@@ -3644,12 +3644,15 @@ fn placeGlobal(self: *Lowering, gid: inst_mod.GlobalId, decl: *const anyopaque, 
     if (storage.section != null) global.site = .{ .file = self.current_source_file, .start = storage.section_span.start, .end = storage.section_span.end };
 }
 
-/// The `@align` and `@section` of function `fd` onto its function `fid`.
+/// The declaration span, `@align` and `@section` of function `fd` onto its
+/// function `fid`.
 pub fn placeFunction(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId) void {
     if (fd.extern_export == .export_) claimExport(self, fd.extern_name orelse fd.name, fd, fd.name, .code, fd.name_span);
     const alignment = storageAlignment(self, fd.storage, null);
     const section = claimSection(self, fd.storage, .code, fd.name);
     const func = self.module.getFunctionMut(fid);
+    const decl = if (fd.name_span.end > 0) fd.name_span else fd.body.span;
+    func.decl_span = .{ .start = decl.start, .end = decl.end };
     func.alignment = alignment;
     func.section = section;
     if (fd.storage.section != null) func.site = .{ .file = self.current_source_file, .start = fd.storage.section_span.start, .end = fd.storage.section_span.end };
