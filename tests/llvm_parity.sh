@@ -311,6 +311,7 @@ for spec in \
     "aarch64-apple-macos|examples/ffi-objc/a-subclass-calls-the-class-methods-its-ancestors-declare.sx" \
     "aarch64-apple-macos|examples/ffi-objc/defined-class-links-the-objc-runtime.sx" \
     "aarch64-apple-macos|examples/ffi-objc/null-and-an-enum-literal-take-the-type-of-a-field-of-a-defined-class.sx" \
+    "aarch64-apple-macos|examples/ffi-objc/objc-property-copy-object.sx" \
     "android|examples/ffi-jni/1423-ffi-jni-main-01-emit.sx"; do
     IFS='|' read -r f_tgt f_src <<< "$spec"
     fid="$(printf '%s' "$f_src" | tr '/.-' '___')"
@@ -425,7 +426,7 @@ EOF
 for neg_spec in \
     "examples/ffi-jni/1410-ffi-jni-call-11-unsupported-return-diag.sx|has no Call<T>Method" \
     "examples/ffi-objc/2289-ffi-objc-cyclic-extends-refused.sx|cyclic \`extends =\` chain" \
-    "$work/boot_ffi_neg_objc_weak.sx|@ObjcProperty(weak)" \
+    "$work/boot_ffi_neg_objc_weak.sx|@ObjcProperty ownership 'weak' on field 'x' requires an Obj-C object pointer type, got 'i32'" \
     "$work/boot_ffi_neg_objc_enc.sx|cannot derive Obj-C type encoding"; do
     IFS='|' read -r neg_src neg_needle <<< "$neg_spec"
     set +e
@@ -438,12 +439,26 @@ for neg_spec in \
     fi
     boot_ffi_ok=$((boot_ffi_ok + 1))
 done
+diag_src="examples/ffi-objc/objc-property-arc-ownership-refuses-non-object-types.sx"
+set +e
+zig_diag="$("$SX_BIN" ir-bin --target aarch64-apple-macos "$diag_src" -o "$work/boot_diag.sir" 2>&1 | \
+    awk '/^error: /{msg=substr($0,8)} /^  --> /{print substr($0,7) ": error: " msg}')"
+boot_diag="$(SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --target aarch64-apple-macos "$diag_src" -o "$work/boot_diag.ll" 2>&1)"
+boot_diag_rc=$?
+set -e
+if [ "$boot_diag_rc" -eq 0 ] || [ -z "$zig_diag" ] || [ "sx-boot: $zig_diag" != "$boot_diag" ]; then
+    echo "FAIL sx-boot emit-ll diagnostics ($diag_src): rc=$boot_diag_rc, differ from Zig" >&2
+    diff -u <(printf '%s\n' "sx-boot: $zig_diag") <(printf '%s\n' "$boot_diag") >&2 || true
+    exit 1
+fi
+boot_ffi_ok=$((boot_ffi_ok + 1))
 if [ "$HOST_OS" = "Darwin" ]; then
     for rel in \
         "examples/ffi-objc/1325-ffi-objc-arc-02-strong-property.sx" \
         "examples/ffi-objc/1326-ffi-objc-arc-03-weak-property.sx" \
         "examples/ffi-objc/2283-ffi-objc-exported-base-imps.sx" \
-        "examples/ffi-objc/defined-class-links-the-objc-runtime.sx"; do
+        "examples/ffi-objc/defined-class-links-the-objc-runtime.sx" \
+        "examples/ffi-objc/objc-property-copy-object.sx"; do
         rid="$(printf '%s' "$rel" | tr '/.-' '___')"
         SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build "$rel" -o "$work/boot_run_${rid}" >/dev/null
         "$SX_BIN" build "$rel" -o "$work/zig_run_${rid}" >/dev/null

@@ -208,18 +208,20 @@ sema_objc_class :: scope {
         return out.items;
     }
 
+    // Resolves the ARC kind of a `@ObjcProperty` field, or null when its modifiers or its type are invalid.
     classifyPropertyKind :: (
         ctx: *sema_ctx.SemaCtx,
         entry: sema_ctx.RuntimeFieldEntry,
         field: ast.RuntimeFieldDecl,
         fieldTy: u32,
         diagnose: bool,
-    ) -> ObjcPropertyKind {
+    ) -> ?ObjcPropertyKind {
         tree := ctx.treeOf(entry.modId);
         hasStrong := false;
         hasWeak := false;
         hasCopy := false;
         hasAssign := false;
+        invalid := false;
         mi : u32 = 0;
         while mi < field.property_modifiers.len {
             mod := tree.strings.items[field.property_modifiers.start + mi];
@@ -233,18 +235,20 @@ sema_objc_class :: scope {
                 hasAssign = true;
             } else if slice.equal(mod, "readonly") or slice.equal(mod, "readwrite") or
                 slice.equal(mod, "nonatomic") or slice.equal(mod, "atomic") or
-                slice.equal(mod, "getter") or slice.equal(mod, "setter") or
-                slice.startsWith(mod, "getter(") or slice.startsWith(mod, "setter(")
+                slice.equal(mod, "getter") or slice.equal(mod, "setter")
             {
-            } else if diagnose {
-                msg := List(u8).withCapacity(160);
-                defer msg.deinit();
-                ir_types.appendStr(*msg, "unknown @ObjcProperty modifier '");
-                ir_types.appendStr(*msg, mod);
-                ir_types.appendStr(*msg, "' on field '");
-                ir_types.appendStr(*msg, field.name);
-                ir_types.appendStr(*msg, "' — expected one of: strong, weak, copy, assign, readonly, nonatomic, atomic, getter(\"...\"), setter(\"...\")");
-                ctx.setErrAt(entry.modId, field.field_type, msg.items);
+            } else {
+                invalid = true;
+                if diagnose {
+                    msg := List(u8).withCapacity(160);
+                    defer msg.deinit();
+                    ir_types.appendStr(*msg, "unknown @ObjcProperty modifier '");
+                    ir_types.appendStr(*msg, mod);
+                    ir_types.appendStr(*msg, "' on field '");
+                    ir_types.appendStr(*msg, field.name);
+                    ir_types.appendStr(*msg, "' — expected one of: strong, weak, copy, assign, readonly, readwrite, nonatomic, atomic, getter, setter");
+                    ctx.addErrAt(entry.modId, field.field_type, msg.items);
+                }
             }
             mi += 1;
         }
@@ -254,49 +258,49 @@ sema_objc_class :: scope {
             (if hasWeak then 1 as u32 else 0 as u32) +
             (if hasCopy then 1 as u32 else 0 as u32) +
             (if hasAssign then 1 as u32 else 0 as u32);
-        if explicitCount > 1 and diagnose {
-            msg := List(u8).withCapacity(128);
-            defer msg.deinit();
-            ir_types.appendStr(*msg, "conflicting @ObjcProperty modifiers on field '");
-            ir_types.appendStr(*msg, field.name);
-            ir_types.appendStr(*msg, "' — strong/weak/copy/assign are mutually exclusive");
-            ctx.setErrAt(entry.modId, field.field_type, msg.items);
+        if explicitCount > 1 {
+            invalid = true;
+            if diagnose {
+                msg := List(u8).withCapacity(128);
+                defer msg.deinit();
+                ir_types.appendStr(*msg, "conflicting @ObjcProperty modifiers on field '");
+                ir_types.appendStr(*msg, field.name);
+                ir_types.appendStr(*msg, "' — strong, weak, copy, and assign are mutually exclusive");
+                ctx.addErrAt(entry.modId, field.field_type, msg.items);
+            }
         }
+        if invalid { return null; }
 
         tt := *ctx.irMod.types;
-        isPointer := tt.kindOf(fieldTy) == .pointer;
+        isVoidPtr := tt.kindOf(fieldTy) == .pointer and tt.types.items[fieldTy].elemTy == ir_types.TYPE_VOID;
         isObjectPtr := sema_ffi.isObjcClassPointer(ctx, fieldTy);
 
-        if hasWeak and !isObjectPtr and diagnose {
-            msg := List(u8).withCapacity(128);
-            defer msg.deinit();
-            ir_types.appendStr(*msg, "@ObjcProperty(weak) on field '");
-            ir_types.appendStr(*msg, field.name);
-            ir_types.appendStr(*msg, "' requires a pointer-to-Obj-C-class type; got '");
-            ir_types.appendStr(*msg, tt.formatTypeName(fieldTy));
-            msg.append('\'');
-            ctx.setErrAt(entry.modId, field.field_type, msg.items);
+        if (hasWeak or hasCopy or hasStrong) and !isObjectPtr and !isVoidPtr {
+            if diagnose {
+                msg := List(u8).withCapacity(160);
+                defer msg.deinit();
+                ir_types.appendStr(*msg, "@ObjcProperty ownership '");
+                ir_types.appendStr(*msg, if hasWeak then "weak" else if hasCopy then "copy" else "strong");
+                ir_types.appendStr(*msg, "' on field '");
+                ir_types.appendStr(*msg, field.name);
+                ir_types.appendStr(*msg, "' requires an Obj-C object pointer type, got '");
+                ir_types.appendStr(*msg, tt.formatTypeName(fieldTy));
+                msg.append('\'');
+                ctx.addErrAt(entry.modId, field.field_type, msg.items);
+            }
+            return null;
         }
 
-        if hasCopy and !isObjectPtr and diagnose {
-            msg := List(u8).withCapacity(128);
-            defer msg.deinit();
-            ir_types.appendStr(*msg, "@ObjcProperty(copy) on field '");
-            ir_types.appendStr(*msg, field.name);
-            ir_types.appendStr(*msg, "' requires a pointer-to-Obj-C-class type (typically NSString or NSArray)");
-            ctx.setErrAt(entry.modId, field.field_type, msg.items);
-        }
-
-        if isPointer and tt.types.items[fieldTy].elemTy == ir_types.TYPE_VOID and explicitCount == 0 {
+        if isVoidPtr and explicitCount == 0 {
             if diagnose {
                 msg := List(u8).withCapacity(160);
                 defer msg.deinit();
                 ir_types.appendStr(*msg, "@ObjcProperty on field '");
                 ir_types.appendStr(*msg, field.name);
-                ir_types.appendStr(*msg, "' of type '*void' is ambiguous — specify `@ObjcProperty(strong|weak|copy|assign)` explicitly (Obj-C object vs raw memory)");
-                ctx.setErrAt(entry.modId, field.field_type, msg.items);
+                ir_types.appendStr(*msg, "' of type '*void' is ambiguous — specify ownership = strong, weak, copy, or assign explicitly");
+                ctx.addErrAt(entry.modId, field.field_type, msg.items);
             }
-            return .assign;
+            return null;
         }
 
         if hasWeak { return .weak; }
@@ -892,22 +896,23 @@ sema_objc_class :: scope {
             if fd.is_property {
                 if fidx := findStateFieldIdx(ctx, stateTy, fd.name) {
                     if fieldTy := sema_ffi.resolveRuntimeClassMemberType(ctx, clsIdx, fe.modId, fe.scopeId, fd.field_type) {
-                        kind := classifyPropertyKind(ctx, fe, fd, fieldTy, false);
-                        if kind == .strong or kind == .copy {
-                            ensureArcRuntimeDecls(ctx);
-                            releaseFid := ensureCRuntimeDecl(ctx, "objc_release", p1[0..1], ir_types.TYPE_VOID);
-                            pField := ctx.irMod.types.pointerTo(fieldTy);
-                            fieldAddr := ctx.builder.structGep(pField, statePtr, fidx, stateTy);
-                            val := ctx.builder.load(fieldTy, fieldAddr);
-                            valVoid := if fieldTy == pVoid then val else ctx.builder.conv(.bitcast, val, fieldTy, pVoid);
-                            relArgs : [1]u32 = .[ valVoid ];
-                            _ = ctx.builder.call(ir_types.TYPE_VOID, releaseFid, relArgs[0..1]);
-                        } else if kind == .weak {
-                            ensureArcRuntimeDecls(ctx);
-                            destroyWeakFid := ensureCRuntimeDecl(ctx, "objc_destroyWeak", p1[0..1], ir_types.TYPE_VOID);
-                            fieldAddr := ctx.builder.structGep(pVoid, statePtr, fidx, stateTy);
-                            dwArgs : [1]u32 = .[ fieldAddr ];
-                            _ = ctx.builder.call(ir_types.TYPE_VOID, destroyWeakFid, dwArgs[0..1]);
+                        if kind := classifyPropertyKind(ctx, fe, fd, fieldTy, false) {
+                            if kind == .strong or kind == .copy {
+                                ensureArcRuntimeDecls(ctx);
+                                releaseFid := ensureCRuntimeDecl(ctx, "objc_release", p1[0..1], ir_types.TYPE_VOID);
+                                pField := ctx.irMod.types.pointerTo(fieldTy);
+                                fieldAddr := ctx.builder.structGep(pField, statePtr, fidx, stateTy);
+                                val := ctx.builder.load(fieldTy, fieldAddr);
+                                valVoid := if fieldTy == pVoid then val else ctx.builder.conv(.bitcast, val, fieldTy, pVoid);
+                                relArgs : [1]u32 = .[ valVoid ];
+                                _ = ctx.builder.call(ir_types.TYPE_VOID, releaseFid, relArgs[0..1]);
+                            } else if kind == .weak {
+                                ensureArcRuntimeDecls(ctx);
+                                destroyWeakFid := ensureCRuntimeDecl(ctx, "objc_destroyWeak", p1[0..1], ir_types.TYPE_VOID);
+                                fieldAddr := ctx.builder.structGep(pVoid, statePtr, fidx, stateTy);
+                                dwArgs : [1]u32 = .[ fieldAddr ];
+                                _ = ctx.builder.call(ir_types.TYPE_VOID, destroyWeakFid, dwArgs[0..1]);
+                            }
                         }
                     }
                 }
@@ -1360,10 +1365,9 @@ sema_objc_class :: scope {
                 selCopy := sema_ffi.loadObjcSelectorSlot(ctx, "copy");
                 valVoid := if fieldTy == pVoid then valRef else ctx.builder.conv(.bitcast, valRef, fieldTy, pVoid);
                 noArgs : [0]u32 = .[];
-                copied := ctx.builder.objcMsgSend(pVoid, valVoid, selCopy, noArgs[0..0]);
+                copied := ctx.builder.objcMsgSend(fieldTy, valVoid, selCopy, noArgs[0..0]);
                 oldVal := ctx.builder.load(fieldTy, fieldAddr);
-                copiedTyped := if fieldTy == pVoid then copied else ctx.builder.conv(.bitcast, copied, pVoid, fieldTy);
-                ctx.builder.store(fieldAddr, copiedTyped, fieldTy);
+                ctx.builder.store(fieldAddr, copied, fieldTy);
                 oldVoid := if fieldTy == pVoid then oldVal else ctx.builder.conv(.bitcast, oldVal, fieldTy, pVoid);
                 relArgs : [1]u32 = .[ oldVoid ];
                 _ = ctx.builder.call(ir_types.TYPE_VOID, releaseFid, relArgs[0..1]);
@@ -1392,8 +1396,8 @@ sema_objc_class :: scope {
             return false;
         };
 
-        kind := classifyPropertyKind(ctx, entry, field, fieldTy, true);
-        if ctx.hasErr() { return false; }
+        // An invalid field gets its diagnostic and no IMP, and the class's other fields are still checked.
+        kind := classifyPropertyKind(ctx, entry, field, fieldTy, true) ?? return true;
 
         getterFid := emitPropertyGetterImp(ctx, clsIdx, entry, field, stateTy, fidx, fieldTy, kind) ?? return false;
         emptyParams : [0]u32 = .[];
@@ -1479,6 +1483,10 @@ sema_objc_class :: scope {
                     }
                 }
                 fi += 1;
+            }
+            if ctx.hasErr() {
+                methods.deinit();
+                return true;
             }
 
             allocImp := emitAllocImp(ctx, clsIdx) ?? {
