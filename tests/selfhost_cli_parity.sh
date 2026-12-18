@@ -1470,6 +1470,30 @@ EOF
             fi
         done
     fi
+    # The emcc compile of an `@import c` source: a cached object serves only
+    # the `--cpu` it was compiled for.
+    WASM_TOOLS="$WORK/wasm_checks/tools"
+    mkdir -p "$WASM_TOOLS/path"
+    cat > "$WASM_TOOLS/path/emcc" << EOF
+#!/bin/sh
+echo "emcc \$*" >> "\$WASM_TOOL_LOG"
+exec "$(command -v emcc)" "\$@"
+EOF
+    chmod +x "$WASM_TOOLS/path/emcc"
+    for side in zig boot; do
+        if [ "$side" = zig ]; then exe="$SX_BIN"; else exe="$WORK/sx-boot"; fi
+        mkdir -p "$WORK/wasm_checks/cpu_$side"
+        for cpu in generic bleeding-edge generic; do
+            (cd "$WORK/wasm_checks/cpu_$side" && WASM_TOOL_LOG="$WORK/wasm_checks/cpu_$side.log" PATH="$WASM_TOOLS/path:$PATH" \
+                CLANG="$CLANG_BIN" "$exe" build --target wasm --cpu "$cpu" ../csum.sx >/dev/null 2>&1)
+        done
+    done
+    cpu_zig="$(grep -- ' -c ' "$WORK/wasm_checks/cpu_zig.log" | grep -o -- '-mcpu=[a-z-]*' | tr '\n' ' ' || true)"
+    cpu_boot="$(grep -- ' -c ' "$WORK/wasm_checks/cpu_boot.log" | grep -o -- '-mcpu=[a-z-]*' | tr '\n' ' ' || true)"
+    if [ "$cpu_zig" != "-mcpu=generic -mcpu=bleeding-edge " ] || [ "$cpu_boot" != "$cpu_zig" ]; then
+        echo "FAIL [wasm C cache --cpu]: emcc -c sx='$cpu_zig' sx-boot='$cpu_boot'" >&2
+        exit 1
+    fi
     set +e
     wasm_run_out="$("$WORK/sx-boot" run --target wasm "$WORK/wasm_checks/ret7.sx" 2>&1)"
     wasm_run_rc=$?
