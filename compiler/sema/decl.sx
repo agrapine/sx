@@ -16,6 +16,7 @@
 @import "compiler/sema/control.sx";
 @import "compiler/sema/expr.sx";
 @import "compiler/sema/call.sx";
+@import "compiler/sema/closure.sx";
 @import "compiler/sema/open_set.sx";
 @import "compiler/sema/cpu.sx";
 @import "compiler/sema/build_block.sx";
@@ -5365,6 +5366,78 @@ sema_decl :: scope {
         return true;
     }
 
+    // A return binder settles before the body lowers, so the body can name it, when
+    // the first value the body returns is a literal whose env reads only parameters.
+    private settleReturnedLambdaAtEntry :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, fd: ast.FnDecl) -> bool {
+        tree := ctx.treeOf(modId);
+        lamNid := firstReturnedValue(tree, fd.body) ?? return true;
+        lamIdx : u32 = 0;
+        match tree.nodes.items[lamNid].data {
+            case .lambda: |idx| { lamIdx = idx; }
+            else: return true;
+        }
+        la := tree.lambdas.items[lamIdx];
+        if !la.has_env { return true; }
+        ei : u32 = 0;
+        while ei < la.env.len {
+            ef := tree.envFields.items[la.env.start + ei];
+            match tree.nodes.items[ef.value].data {
+                case .identifier: |idIdx| {
+                    if !namesParam(tree, fd, tree.identifiers.items[idIdx].name) { return true; }
+                }
+                else: return true;
+            }
+            ei += 1;
+        }
+        hint := sema_call.resolveCurrentFnRetCallableHint(ctx, modId, lamNid) ?? return !ctx.hasErr();
+        defer hint.paramTys.deinit();
+        envTy := sema_closure.inferLambdaTypeWithHint(ctx, lamIdx, modId, scopeId, lamNid, *ctx.fnState.subst, *hint) ?? return !ctx.hasErr();
+        return sema_control.settlePendingReturn(ctx, envTy);
+    }
+
+    private namesParam :: (tree: *ast.Ast, fd: ast.FnDecl, name: string) -> bool {
+        pi : u32 = 0;
+        while pi < fd.params.len {
+            if slice.equal(tree.params.items[fd.params.start + pi].name, name) { return true; }
+            pi += 1;
+        }
+        return false;
+    }
+
+    // The value node of the first `return` in source order that hands back a value.
+    private firstReturnedValue :: (tree: *ast.Ast, nid: ast.NodeId) -> ?ast.NodeId {
+        match tree.nodes.items[nid].data {
+            case .return_expr: |valOpt| return valOpt;
+            case .block: |idx| {
+                bk := tree.blocks.items[idx];
+                si : u32 = 0;
+                while si < bk.stmts.len {
+                    if v := firstReturnedValue(tree, tree.nodeIds.items[bk.stmts.start + si]) { return v; }
+                    si += 1;
+                }
+                return null;
+            }
+            case .if_expr: |idx| {
+                ie := tree.ifExprs.items[idx];
+                if v := firstReturnedValue(tree, ie.then_branch) { return v; }
+                eb := ie.else_branch ?? return null;
+                return firstReturnedValue(tree, eb);
+            }
+            case .while_expr: |idx| return firstReturnedValue(tree, tree.whileExprs.items[idx].body);
+            case .for_expr: |idx| return firstReturnedValue(tree, tree.forExprs.items[idx].body);
+            case .match_expr: |idx| {
+                me := tree.matchExprs.items[idx];
+                ai : u32 = 0;
+                while ai < me.arms.len {
+                    if v := firstReturnedValue(tree, tree.matchArms.items[me.arms.start + ai].body) { return v; }
+                    ai += 1;
+                }
+                return null;
+            }
+            else: return null;
+        }
+    }
+
     private lowerFunctionBody :: (ctx: *sema_ctx.SemaCtx, fid: u32, modId: u32, scopeId: u32, fnNodeId: ast.NodeId, subst: *sema_ctx.TypeSubst, packStartRef: u32, packArgTys: []u32, inheritedLocals: ?*List(sema_ctx.LocalVar), isMain: bool, retTyPending: bool, retIsGeneric: bool, defaultIfaceNode: ?ast.NodeId) {
         if ctx.funcs.items[fid as i64].bodyLowered { return; }
         ctx.funcs.items[fid as i64].bodyLowered = true;
@@ -5388,6 +5461,15 @@ sema_decl :: scope {
             ctx.fnState = savedFn;
             ctx.builder.restoreCursor(savedCur);
             return;
+        }
+
+        if ctx.fnState.retTyPending and ctx.fnState.returnBinderNode != null {
+            if !settleReturnedLambdaAtEntry(ctx, modId, scopeId, fd) {
+                ctx.popScope();
+                ctx.fnState = savedFn;
+                ctx.builder.restoreCursor(savedCur);
+                return;
+            }
         }
 
         retTy := ctx.fnState.retTy;
