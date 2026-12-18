@@ -1509,6 +1509,9 @@ for src in \
     examples/generics/a-return-binder-takes-its-type-from-a-value-that-does-not-read-it.sx \
     examples/generics/a-parameter-of-a-type-parameter-bound-to-void-holds-the-void-value.sx \
     examples/generics/a-void-initializer-binds-in-an-instance-that-binds-void.sx \
+    examples/comptime/a-match-on-a-return-binder-selects-the-arm-of-its-alternative.sx \
+    examples/comptime/a-return-binder-alternative-binds-its-captures-in-the-body.sx \
+    examples/comptime/a-statement-match-on-a-return-binder-skips-an-alternative-no-arm-covers.sx \
     "$work/boot_rt_checks.sx"; do
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/rt_zig_${rid}" >/dev/null

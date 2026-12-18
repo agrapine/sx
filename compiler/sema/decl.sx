@@ -2577,6 +2577,24 @@ sema_decl :: scope {
         return found;
     }
 
+    // A block body that hands back no value: no tail value, or a tail of type `void`.
+    private bodyTailIsVoid :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, body: ast.NodeId, subst: *sema_ctx.TypeSubst) -> bool {
+        tree := ctx.treeOf(modId);
+        match tree.nodes.items[body as i64].data {
+            case .block: |idx| {
+                bk := tree.blocks.items[idx as i64];
+                if !bk.produces_value or bk.stmts.len == 0 { return true; }
+                last := tree.nodeIds.items[(bk.stmts.start + bk.stmts.len - 1) as i64];
+                savedActive := ctx.fnState.active;
+                ctx.fnState.active = false;
+                tailTy := inferNodeType(ctx, modId, scopeId, last, subst);
+                ctx.fnState.active = savedActive;
+                return tailTy == ir_types.TYPE_VOID;
+            }
+            else: return false;
+        }
+    }
+
     bodyHasValueReturn :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
         match tree.nodes.items[nid as i64].data {
             case .return_expr: |valOpt| return valOpt != null;
@@ -3807,6 +3825,8 @@ sema_decl :: scope {
                     defer visited.deinit();
                     if inf := inferFnReturnType(ctx, modId, scopeId, fnNodeId, subst, *visited) {
                         rty = inf;
+                    } else if retIsGeneric and !fd.is_arrow and !bodyHasValueReturn(tree, fd.body) and bodyTailIsVoid(ctx, modId, scopeId, fd.body, subst) {
+                        rty = ir_types.TYPE_VOID;
                     } else {
                         retTyPending = true;
                     }
@@ -3817,6 +3837,8 @@ sema_decl :: scope {
                         defer visited.deinit();
                         if inf := inferFnReturnType(ctx, modId, scopeId, fnNodeId, subst, *visited) {
                             rty = inf;
+                        } else if !fd.is_arrow and !bodyHasValueReturn(tree, fd.body) and bodyTailIsVoid(ctx, modId, scopeId, fd.body, subst) {
+                            rty = ir_types.TYPE_VOID;
                         } else {
                             retTyPending = true;
                         }
@@ -4307,6 +4329,64 @@ sema_decl :: scope {
         return ctxSlot;
     }
 
+    // Binds the function's return binder to `ty`, and the captures of the
+    // alternative of its bound that `ty` selects.
+    bindReturnBinder :: (ctx: *sema_ctx.SemaCtx, ty: u32) {
+        rt := ctx.fnState.returnBinderNode ?? return;
+        tree := ctx.treeOf(ctx.fnState.modId);
+        genNames := List(string){};
+        defer genNames.deinit();
+        collectReturnBinderNames(tree, rt, *genNames);
+        sema_iface.unifyParamType(ctx, ctx.fnState.modId, ctx.fnState.scopeId, rt, ty, *ctx.fnState.subst, *genNames);
+    }
+
+    private collectReturnBinderNames :: (tree: *ast.Ast, nid: ast.NodeId, out: *List(string)) {
+        match tree.nodes.items[nid as i64].data {
+            case .bound_alternatives: |alts| {
+                ai : u32 = 0;
+                while ai < alts.len {
+                    collectReturnBinderNames(tree, tree.nodeIds.items[(alts.start + ai) as i64], out);
+                    ai += 1;
+                }
+            }
+            case .type_expr: |idx| {
+                te := tree.typeExprs.items[idx as i64];
+                if te.is_generic and !hasNameInList(out, te.name) { out.append(te.name); }
+                bi : u32 = 0;
+                while bi < te.type_bounds.len {
+                    collectReturnBinderNames(tree, tree.nodeIds.items[(te.type_bounds.start + bi) as i64], out);
+                    bi += 1;
+                }
+            }
+            case .function_type_expr: |idx| {
+                ft := tree.fnTypeExprs.items[idx as i64];
+                pi : u32 = 0;
+                while pi < ft.param_types.len {
+                    collectReturnBinderNames(tree, tree.nodeIds.items[(ft.param_types.start + pi) as i64], out);
+                    pi += 1;
+                }
+                if rt := ft.return_type { collectReturnBinderNames(tree, rt, out); }
+            }
+            case .tuple_type_expr: |idx| {
+                fts := tree.tupleTypeExprs.items[idx as i64].field_types;
+                fi : u32 = 0;
+                while fi < fts.len {
+                    collectReturnBinderNames(tree, tree.nodeIds.items[(fts.start + fi) as i64], out);
+                    fi += 1;
+                }
+            }
+            case .return_type_expr: |idx| {
+                fts := tree.returnTypeExprs.items[idx as i64].field_types;
+                fi : u32 = 0;
+                while fi < fts.len {
+                    collectReturnBinderNames(tree, tree.nodeIds.items[(fts.start + fi) as i64], out);
+                    fi += 1;
+                }
+            }
+            else: collectGenericNamesInType(tree, nid, out);
+        }
+    }
+
     private setupFunctionBodyEntry :: (ctx: *sema_ctx.SemaCtx, fid: u32, modId: u32, scopeId: u32, fnNodeId: ast.NodeId, fd: ast.FnDecl, subst: *sema_ctx.TypeSubst, packStartRef: u32, packArgTys: []u32, inheritedLocals: ?*List(sema_ctx.LocalVar), isMain: bool, retTyPending: bool, retIsGeneric: bool, defaultIfaceNode: ?ast.NodeId, savedFn: *sema_ctx.FnState) -> bool {
         tree := ctx.treeOf(modId);
         fi := ctx.funcs.items[fid as i64];
@@ -4331,17 +4411,8 @@ sema_decl :: scope {
         };
         if retIsGeneric {
             if rt := fd.return_type {
-                match tree.nodes.items[rt as i64].data {
-                    case .type_expr: |tIdx| {
-                        rbName := tree.typeExprs.items[tIdx as i64].name;
-                        if retTyPending {
-                            ctx.fnState.returnBinderName = rbName;
-                        } else {
-                            ctx.fnState.subst.bindType(rbName, fi.retTy);
-                        }
-                    }
-                    else: {}
-                }
+                ctx.fnState.returnBinderNode = rt;
+                if !retTyPending { bindReturnBinder(ctx, fi.retTy); }
             }
         }
 
