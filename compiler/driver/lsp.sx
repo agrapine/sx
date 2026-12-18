@@ -1,0 +1,1771 @@
+// Language server of `sx-boot lsp`: JSON-RPC 2.0 messages in `Content-Length`
+// frames on stdin and stdout. Diagnostics come from the self-hosted compiler.
+// Completion, hover, definition and document symbols come from a token index
+// of each document and of the files it imports.
+
+driver_lsp :: scope {
+    @import "modules/std.sx";
+    @import "modules/std/slice.sx";
+    @import "compiler/cimport.sx";
+    @import "compiler/frontend/token.sx";
+    @import "compiler/frontend/lexer.sx";
+    @import "compiler/imports.sx";
+    @import "compiler/ir/types.sx";
+    @import "compiler/sema/lower.sx";
+
+    private METHOD_NOT_FOUND : i64 : -32601;
+    private INVALID_REQUEST : i64 : -32600;
+    private INVALID_PARAMS : i64 : -32602;
+
+    private JKind :: enum u8 {
+        null_k = 0;
+        bool_k = 1;
+        num_k = 2;
+        str_k = 3;
+        arr_k = 4;
+        obj_k = 5;
+    }
+
+    private JNode :: struct {
+        kind: JKind;
+        text: string = "";
+        start: i64 = 0;
+        end: i64 = 0;
+        kids: List(i64) = .{};
+        keys: List(string) = .{};
+    }
+
+    // A parsed JSON text. A value is an index into `nodes`; children precede their parent.
+    private Json :: struct {
+        src: string;
+        nodes: List(JNode) = .{};
+        pos: i64 = 0;
+
+        deinit :: (self: *Json) {
+            i : i64 = 0;
+            while i < self.nodes.len {
+                self.nodes.items[i].kids.deinit();
+                self.nodes.items[i].keys.deinit();
+                i += 1;
+            }
+            self.nodes.deinit();
+        }
+
+        push :: (self: *Json, n: JNode) -> i64 {
+            self.nodes.append(n);
+            return self.nodes.len - 1;
+        }
+
+        skipWs :: (self: *Json) {
+            while self.pos < self.src.len {
+                ch := self.src[self.pos];
+                if ch != ' ' and ch != '\t' and ch != '\n' and ch != '\r' { return; }
+                self.pos += 1;
+            }
+        }
+
+        matchWord :: (self: *Json, word: string) -> bool {
+            if self.pos + word.len > self.src.len { return false; }
+            if !slice.equal(self.src[self.pos..self.pos + word.len], word) { return false; }
+            self.pos += word.len;
+            return true;
+        }
+
+        hex4 :: (self: *Json) -> ?i64 {
+            if self.pos + 4 > self.src.len { return null; }
+            v : i64 = 0;
+            i : i64 = 0;
+            while i < 4 {
+                ch := self.src[self.pos + i];
+                d : i64 = 0;
+                if ch >= '0' and ch <= '9' {
+                    d = (ch - '0') as i64;
+                } else if ch >= 'a' and ch <= 'f' {
+                    d = (ch - 'a') as i64 + 10;
+                } else if ch >= 'A' and ch <= 'F' {
+                    d = (ch - 'A') as i64 + 10;
+                } else {
+                    return null;
+                }
+                v = v * 16 + d;
+                i += 1;
+            }
+            self.pos += 4;
+            return v;
+        }
+
+        parseString :: (self: *Json) -> ?string {
+            self.pos += 1;
+            out := List(u8).withCapacity(16);
+            while self.pos < self.src.len {
+                ch := self.src[self.pos];
+                self.pos += 1;
+                if ch == '"' { return out.items; }
+                if ch != '\\' {
+                    out.append(ch);
+                    continue;
+                }
+                if self.pos >= self.src.len { return null; }
+                e := self.src[self.pos];
+                self.pos += 1;
+                if e == 'n' {
+                    out.append('\n');
+                } else if e == 't' {
+                    out.append('\t');
+                } else if e == 'r' {
+                    out.append('\r');
+                } else if e == 'b' {
+                    out.append(8);
+                } else if e == 'f' {
+                    out.append(12);
+                } else if e == 'u' {
+                    cp := self.hex4() ?? { return null; };
+                    if cp >= 0xD800 and cp < 0xDC00 and self.pos + 1 < self.src.len and self.src[self.pos] == '\\' and self.src[self.pos + 1] == 'u' {
+                        self.pos += 2;
+                        lo := self.hex4() ?? { return null; };
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                    }
+                    appendUtf8(*out, cp);
+                } else {
+                    out.append(e);
+                }
+            }
+            return null;
+        }
+
+        parseValue :: (self: *Json) -> ?i64 {
+            self.skipWs();
+            if self.pos >= self.src.len { return null; }
+            ch := self.src[self.pos];
+            start := self.pos;
+            if ch == '{' { return self.parseObject(); }
+            if ch == '[' { return self.parseArray(); }
+            if ch == '"' {
+                s := self.parseString() ?? { return null; };
+                return self.push(JNode{ kind = .str_k, text = s, start = start, end = self.pos });
+            }
+            if self.matchWord("true") { return self.push(JNode{ kind = .bool_k, text = "true", start = start, end = self.pos }); }
+            if self.matchWord("false") { return self.push(JNode{ kind = .bool_k, text = "false", start = start, end = self.pos }); }
+            if self.matchWord("null") { return self.push(JNode{ kind = .null_k, start = start, end = self.pos }); }
+            if ch == '-' or (ch >= '0' and ch <= '9') {
+                self.pos += 1;
+                while self.pos < self.src.len {
+                    d := self.src[self.pos];
+                    if (d >= '0' and d <= '9') or d == '.' or d == 'e' or d == 'E' or d == '+' or d == '-' {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                return self.push(JNode{ kind = .num_k, text = self.src[start..self.pos], start = start, end = self.pos });
+            }
+            return null;
+        }
+
+        parseArray :: (self: *Json) -> ?i64 {
+            start := self.pos;
+            self.pos += 1;
+            kids := List(i64).withCapacity(4);
+            self.skipWs();
+            if self.pos < self.src.len and self.src[self.pos] == ']' {
+                self.pos += 1;
+                return self.push(JNode{ kind = .arr_k, start = start, end = self.pos, kids = kids });
+            }
+            while true {
+                v := self.parseValue() ?? { return null; };
+                kids.append(v);
+                self.skipWs();
+                if self.pos >= self.src.len { return null; }
+                sep := self.src[self.pos];
+                self.pos += 1;
+                if sep == ']' { break; }
+                if sep != ',' { return null; }
+            }
+            return self.push(JNode{ kind = .arr_k, start = start, end = self.pos, kids = kids });
+        }
+
+        parseObject :: (self: *Json) -> ?i64 {
+            start := self.pos;
+            self.pos += 1;
+            kids := List(i64).withCapacity(4);
+            keys := List(string).withCapacity(4);
+            self.skipWs();
+            if self.pos < self.src.len and self.src[self.pos] == '}' {
+                self.pos += 1;
+                return self.push(JNode{ kind = .obj_k, start = start, end = self.pos, kids = kids, keys = keys });
+            }
+            while true {
+                self.skipWs();
+                if self.pos >= self.src.len or self.src[self.pos] != '"' { return null; }
+                key := self.parseString() ?? { return null; };
+                self.skipWs();
+                if self.pos >= self.src.len or self.src[self.pos] != ':' { return null; }
+                self.pos += 1;
+                v := self.parseValue() ?? { return null; };
+                keys.append(key);
+                kids.append(v);
+                self.skipWs();
+                if self.pos >= self.src.len { return null; }
+                sep := self.src[self.pos];
+                self.pos += 1;
+                if sep == '}' { break; }
+                if sep != ',' { return null; }
+            }
+            return self.push(JNode{ kind = .obj_k, start = start, end = self.pos, kids = kids, keys = keys });
+        }
+
+        get :: (self: *Json, obj: i64, key: string) -> ?i64 {
+            n : *JNode = *self.nodes.items[obj];
+            if n.kind != .obj_k { return null; }
+            i : i64 = 0;
+            while i < n.keys.len {
+                if slice.equal(n.keys.items[i], key) { return n.kids.items[i]; }
+                i += 1;
+            }
+            return null;
+        }
+
+        str :: (self: *Json, idx: i64) -> ?string {
+            n : *JNode = *self.nodes.items[idx];
+            if n.kind != .str_k { return null; }
+            return n.text;
+        }
+
+        int :: (self: *Json, idx: i64) -> ?i64 {
+            n : *JNode = *self.nodes.items[idx];
+            if n.kind != .num_k { return null; }
+            return parseInt(n.text);
+        }
+
+        raw :: (self: *Json, idx: i64) -> string {
+            n : *JNode = *self.nodes.items[idx];
+            return self.src[n.start..n.end];
+        }
+
+        getStr :: (self: *Json, obj: i64, key: string) -> ?string {
+            v := self.get(obj, key) ?? { return null; };
+            return self.str(v);
+        }
+
+        getInt :: (self: *Json, obj: i64, key: string) -> ?i64 {
+            v := self.get(obj, key) ?? { return null; };
+            return self.int(v);
+        }
+    }
+
+    private parseInt :: (s: string) -> ?i64 {
+        if s.len == 0 { return null; }
+        neg := s[0] == '-';
+        i : i64 = if neg then 1 else 0;
+        if i >= s.len { return null; }
+        v : i64 = 0;
+        while i < s.len {
+            ch := s[i];
+            if ch < '0' or ch > '9' { return null; }
+            v = v * 10 + (ch - '0') as i64;
+            i += 1;
+        }
+        return if neg then -v else v;
+    }
+
+    private appendUtf8 :: (buf: *List(u8), cp: i64) {
+        if cp < 0x80 {
+            buf.append(cp as u8);
+        } else if cp < 0x800 {
+            buf.append((0xC0 | (cp >> 6)) as u8);
+            buf.append((0x80 | (cp & 0x3F)) as u8);
+        } else if cp < 0x10000 {
+            buf.append((0xE0 | (cp >> 12)) as u8);
+            buf.append((0x80 | ((cp >> 6) & 0x3F)) as u8);
+            buf.append((0x80 | (cp & 0x3F)) as u8);
+        } else {
+            buf.append((0xF0 | (cp >> 18)) as u8);
+            buf.append((0x80 | ((cp >> 12) & 0x3F)) as u8);
+            buf.append((0x80 | ((cp >> 6) & 0x3F)) as u8);
+            buf.append((0x80 | (cp & 0x3F)) as u8);
+        }
+    }
+
+    private appendJsonString :: (buf: *List(u8), s: string) {
+        buf.append('"');
+        i : i64 = 0;
+        while i < s.len {
+            ch := s[i];
+            if ch == '"' {
+                ir_types.appendStr(buf, "\\\"");
+            } else if ch == '\\' {
+                ir_types.appendStr(buf, "\\\\");
+            } else if ch == '\n' {
+                ir_types.appendStr(buf, "\\n");
+            } else if ch == '\r' {
+                ir_types.appendStr(buf, "\\r");
+            } else if ch == '\t' {
+                ir_types.appendStr(buf, "\\t");
+            } else if ch < 0x20 {
+                ir_types.appendStr(buf, "\\u00");
+                buf.append(hexDigit((ch >> 4) as i64));
+                buf.append(hexDigit((ch & 0xF) as i64));
+            } else {
+                buf.append(ch);
+            }
+            i += 1;
+        }
+        buf.append('"');
+    }
+
+    private hexDigit :: (v: i64) -> u8 {
+        if v < 10 { return ('0' as i64 + v) as u8; }
+        return ('a' as i64 + v - 10) as u8;
+    }
+
+    private upperHexDigit :: (v: i64) -> u8 {
+        if v < 10 { return ('0' as i64 + v) as u8; }
+        return ('A' as i64 + v - 10) as u8;
+    }
+
+    private Reader :: struct {
+        buf: []u8;
+        pos: i64 = 0;
+        len: i64 = 0;
+
+        fill :: (self: *Reader) -> bool {
+            n := c.read(c.Fd.stdin, self.buf.ptr, self.buf.len) as i64;
+            if n <= 0 { return false; }
+            self.pos = 0;
+            self.len = n;
+            return true;
+        }
+
+        byte :: (self: *Reader) -> ?u8 {
+            if self.pos >= self.len {
+                if !self.fill() { return null; }
+            }
+            b := self.buf[self.pos];
+            self.pos += 1;
+            return b;
+        }
+    }
+
+    // The body of the next message, or null at the end of stdin.
+    private readMessage :: (r: *Reader) -> ?[]u8 {
+        line := List(u8).withCapacity(64);
+        defer line.deinit();
+        contentLength : ?i64 = null;
+        while true {
+            line.clear();
+            while true {
+                b := r.byte() ?? { return null; };
+                if b == '\n' { break; }
+                line.append(b);
+            }
+            text : string = line.items;
+            if text.len > 0 and text[text.len - 1] == '\r' { text = text[0..text.len - 1]; }
+            if text.len == 0 {
+                if contentLength != null { break; }
+                continue;
+            }
+            prefix := "Content-Length:";
+            if text.len > prefix.len and asciiEqualFold(text[0..prefix.len], prefix) {
+                contentLength = parseInt(trimSpaces(text[prefix.len..text.len]));
+            }
+        }
+        n := contentLength ?? { return null; };
+        body := List(u8).withCapacity(n);
+        while body.len < n {
+            if r.pos >= r.len {
+                if !r.fill() { return null; }
+            }
+            body.append(r.buf[r.pos]);
+            r.pos += 1;
+        }
+        return body.items;
+    }
+
+    private writeAllFd :: (fd: c.Fd, data: string) {
+        off : i64 = 0;
+        while off < data.len {
+            n := c.write(fd, *data[off], data.len - off);
+            if n <= 0 { return; }
+            off += n as i64;
+        }
+    }
+
+    private send :: (body: string) {
+        hdr := List(u8).withCapacity(32);
+        defer hdr.deinit();
+        ir_types.appendStr(*hdr, "Content-Length: ");
+        ir_types.appendI64(*hdr, body.len);
+        ir_types.appendStr(*hdr, "\r\n\r\n");
+        writeAllFd(c.Fd.stdout, hdr.items);
+        writeAllFd(c.Fd.stdout, body);
+    }
+
+    private sendResult :: (id: string, result: string) {
+        buf := List(u8).withCapacity(64 + result.len);
+        defer buf.deinit();
+        ir_types.appendStr(*buf, "{\"jsonrpc\":\"2.0\",\"id\":");
+        ir_types.appendStr(*buf, id);
+        ir_types.appendStr(*buf, ",\"result\":");
+        ir_types.appendStr(*buf, result);
+        buf.append('}');
+        send(buf.items);
+    }
+
+    private sendError :: (id: string, code: i64, msg: string) {
+        buf := List(u8).withCapacity(96 + msg.len);
+        defer buf.deinit();
+        ir_types.appendStr(*buf, "{\"jsonrpc\":\"2.0\",\"id\":");
+        ir_types.appendStr(*buf, id);
+        ir_types.appendStr(*buf, ",\"error\":{\"code\":");
+        ir_types.appendI64(*buf, code);
+        ir_types.appendStr(*buf, ",\"message\":");
+        appendJsonString(*buf, msg);
+        ir_types.appendStr(*buf, "}}");
+        send(buf.items);
+    }
+
+    private sendNotification :: (method: string, params: string) {
+        buf := List(u8).withCapacity(64 + params.len);
+        defer buf.deinit();
+        ir_types.appendStr(*buf, "{\"jsonrpc\":\"2.0\",\"method\":");
+        appendJsonString(*buf, method);
+        ir_types.appendStr(*buf, ",\"params\":");
+        ir_types.appendStr(*buf, params);
+        buf.append('}');
+        send(buf.items);
+    }
+
+    private isIdentChar :: (ch: u8) -> bool {
+        return (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or ch == '_';
+    }
+
+    private isSpace :: (ch: u8) -> bool {
+        return ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n';
+    }
+
+    private trimSpaces :: (s: string) -> string {
+        a : i64 = 0;
+        b := s.len;
+        while a < b and isSpace(s[a]) { a += 1; }
+        while b > a and isSpace(s[b - 1]) { b -= 1; }
+        return s[a..b];
+    }
+
+    private asciiEqualFold :: (a: string, b: string) -> bool {
+        if a.len != b.len { return false; }
+        i : i64 = 0;
+        while i < a.len {
+            x := a[i];
+            y := b[i];
+            if x >= 'A' and x <= 'Z' { x = x + 32; }
+            if y >= 'A' and y <= 'Z' { y = y + 32; }
+            if x != y { return false; }
+            i += 1;
+        }
+        return true;
+    }
+
+    private startsWith :: (s: string, prefix: string) -> bool {
+        return s.len >= prefix.len and slice.equal(s[0..prefix.len], prefix);
+    }
+
+    // The byte length of the UTF-8 sequence that starts with `lead`.
+    private utf8Len :: (lead: u8) -> i64 {
+        if lead < 0x80 { return 1; }
+        if lead >= 0xF0 { return 4; }
+        if lead >= 0xE0 { return 3; }
+        if lead >= 0xC0 { return 2; }
+        return 1;
+    }
+
+    private Position :: struct {
+        line: i64;
+        character: i64;
+    }
+
+    // The byte offset at which each line of `text` starts.
+    private lineStarts :: (text: string) -> List(i64) {
+        lines := List(i64).withCapacity(64);
+        lines.append(0);
+        i : i64 = 0;
+        while i < text.len {
+            if text[i] == '\n' { lines.append(i + 1); }
+            i += 1;
+        }
+        return lines;
+    }
+
+    // The byte offset of an LSP position, whose character counts UTF-16 code units.
+    private offsetOf :: (text: string, lines: *List(i64), pos: Position) -> ?i64 {
+        if pos.line < 0 or pos.line >= lines.len { return null; }
+        at := lines.items[pos.line];
+        units : i64 = 0;
+        while at < text.len and text[at] != '\n' and units < pos.character {
+            n := utf8Len(text[at]);
+            units += if n == 4 then 2 else 1;
+            at += n;
+        }
+        if at > text.len { return text.len; }
+        return at;
+    }
+
+    private positionOf :: (text: string, lines: *List(i64), offset: i64) -> Position {
+        end := if offset < text.len then offset else text.len;
+        lo : i64 = 0;
+        hi := lines.len - 1;
+        while lo < hi {
+            mid := (lo + hi + 1) / 2;
+            if lines.items[mid] <= end {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        units : i64 = 0;
+        at := lines.items[lo];
+        while at < end {
+            n := utf8Len(text[at]);
+            units += if n == 4 then 2 else 1;
+            at += n;
+        }
+        return Position{ line = lo, character = units };
+    }
+
+    private appendPosition :: (buf: *List(u8), p: Position) {
+        ir_types.appendStr(buf, "{\"line\":");
+        ir_types.appendI64(buf, p.line);
+        ir_types.appendStr(buf, ",\"character\":");
+        ir_types.appendI64(buf, p.character);
+        buf.append('}');
+    }
+
+    private appendRange :: (buf: *List(u8), text: string, lines: *List(i64), start: i64, end: i64) {
+        ir_types.appendStr(buf, "{\"start\":");
+        appendPosition(buf, positionOf(text, lines, start));
+        ir_types.appendStr(buf, ",\"end\":");
+        appendPosition(buf, positionOf(text, lines, end));
+        buf.append('}');
+    }
+
+    private hexValue :: (ch: u8) -> ?i64 {
+        if ch >= '0' and ch <= '9' { return (ch - '0') as i64; }
+        if ch >= 'a' and ch <= 'f' { return (ch - 'a') as i64 + 10; }
+        if ch >= 'A' and ch <= 'F' { return (ch - 'A') as i64 + 10; }
+        return null;
+    }
+
+    private uriToPath :: (uri: string) -> ?string {
+        prefix := "file://";
+        if !startsWith(uri, prefix) { return null; }
+        out := List(u8).withCapacity(uri.len);
+        i := prefix.len;
+        while i < uri.len {
+            ch := uri[i];
+            if ch == '%' and i + 2 < uri.len {
+                if hi := hexValue(uri[i + 1]) {
+                    if lo := hexValue(uri[i + 2]) {
+                        out.append((hi * 16 + lo) as u8);
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+            out.append(ch);
+            i += 1;
+        }
+        return out.items;
+    }
+
+    private pathToUri :: (path: string) -> string {
+        out := List(u8).withCapacity(path.len + 8);
+        ir_types.appendStr(*out, "file://");
+        i : i64 = 0;
+        while i < path.len {
+            ch := path[i];
+            if isIdentChar(ch) or ch == '/' or ch == '.' or ch == '-' or ch == '~' {
+                out.append(ch);
+            } else {
+                out.append('%');
+                out.append(upperHexDigit((ch >> 4) as i64));
+                out.append(upperHexDigit((ch & 0xF) as i64));
+            }
+            i += 1;
+        }
+        return out.items;
+    }
+
+    private DeclKind :: enum u8 {
+        function_k = 0;
+        struct_k = 1;
+        enum_k = 2;
+        union_k = 3;
+        namespace_k = 4;
+        error_k = 5;
+        constant_k = 6;
+        variable_k = 7;
+        member_k = 8;
+    }
+
+    private Decl :: struct {
+        name: string;
+        kind: DeclKind;
+        start: i64;
+        end: i64;
+        // The braces that hold the declaration: the whole file at the top level.
+        scopeStart: i64;
+        scopeEnd: i64;
+        owner: ?i64 = null;
+        // The byte range of the body of a struct, enum, union, scope or error set.
+        bodyStart: ?i64 = null;
+        bodyEnd: ?i64 = null;
+        sigEnd: i64;
+    }
+
+    private Index :: struct {
+        path: string;
+        text: string;
+        lines: List(i64) = .{};
+        decls: List(Decl) = .{};
+        imports: List(string) = .{};
+        // The allocator of `path` and `text`, which the index owns.
+        allocator: Allocator = context.allocator;
+
+        deinit :: (self: *Index) {
+            mem.free(self.allocator, self.path);
+            mem.free(self.allocator, self.text);
+            self.lines.deinit();
+            self.decls.deinit();
+            self.imports.deinit();
+        }
+    }
+
+    private OpenBrace :: struct {
+        tok: i64;
+        owner: ?i64;
+    }
+
+    private isContainer :: (k: DeclKind) -> bool {
+        return k == .struct_k or k == .enum_k or k == .union_k or k == .namespace_k or k == .error_k;
+    }
+
+    // The end of a declaration's signature: its first `{`, `;` or `=>` outside brackets.
+    private signatureEnd :: (ts: *token.TokenStream, from: i64) -> i64 {
+        depth : i64 = 0;
+        i := from;
+        while i < ts.tokens.len {
+            tag := ts.tokens.items[i].tag;
+            if tag == .eof { return ts.startAt(i as u32) as i64; }
+            if tag == .l_paren or tag == .l_bracket {
+                depth += 1;
+            } else if tag == .r_paren or tag == .r_bracket {
+                depth -= 1;
+            } else if depth <= 0 and (tag == .l_brace or tag == .underscore_l_brace or tag == .semicolon or tag == .fat_arrow or tag == .r_brace) {
+                return ts.startAt(i as u32) as i64;
+            }
+            i += 1;
+        }
+        return ts.source.len;
+    }
+
+    // Adds the declarations and imports of `idx.text` to `idx`, and frees every
+    // other allocation it makes: the server runs it on its long-lived allocator.
+    private scanIndex :: (idx: *Index) {
+        text := idx.text;
+        ts := lexer.lex(text);
+        defer ts.deinit();
+        n := ts.tokens.len;
+        closeAt := List(i64).withCapacity(n);
+        stack := List(i64).withCapacity(16);
+        defer stack.deinit();
+        i : i64 = 0;
+        while i < n {
+            closeAt.append(text.len);
+            i += 1;
+        }
+        i = 0;
+        while i < n {
+            tag := ts.tokens.items[i].tag;
+            if tag == .l_brace or tag == .underscore_l_brace {
+                stack.append(i);
+            } else if tag == .r_brace and stack.len > 0 {
+                closeAt.items[stack.items[stack.len - 1]] = ts.startAt(i as u32) as i64;
+                _ = stack.pop();
+            }
+            i += 1;
+        }
+        defer closeAt.deinit();
+
+        open := List(OpenBrace).withCapacity(16);
+        defer open.deinit();
+        pending : ?i64 = null;
+        i = 0;
+        while i < n {
+            tok := ts.tokens.items[i];
+            tag := tok.tag;
+            if tag == .l_brace or tag == .underscore_l_brace {
+                open.append(OpenBrace{ tok = i, owner = pending });
+                if p := pending {
+                    idx.decls.items[p].bodyStart = tok.span.start as i64 + 1;
+                    idx.decls.items[p].bodyEnd = closeAt.items[i];
+                }
+                pending = null;
+                i += 1;
+                continue;
+            }
+            if tag == .r_brace {
+                if open.len > 0 { _ = open.pop(); }
+                i += 1;
+                continue;
+            }
+            if tag == .semicolon {
+                pending = null;
+                i += 1;
+                continue;
+            }
+            if tag == .at_import and i + 1 < n {
+                nt := ts.tokens.items[i + 1].tag;
+                if nt == .string_literal {
+                    lit := ts.sliceAt((i + 1) as u32);
+                    if lit.len >= 2 { idx.imports.append(lit[1..lit.len - 1]); }
+                }
+                i += 1;
+                continue;
+            }
+            if tag != .identifier {
+                i += 1;
+                continue;
+            }
+            prevTag : ?token.Tag = if i > 0 then ts.tokens.items[i - 1].tag else null;
+            nextTag := if i + 1 < n then ts.tokens.items[i + 1].tag else token.Tag.eof;
+            owner : ?i64 = null;
+            scopeStart : i64 = 0;
+            scopeEnd := text.len;
+            if open.len > 0 {
+                ob := open.items[open.len - 1];
+                owner = ob.owner;
+                scopeStart = ts.startAt(ob.tok as u32) as i64;
+                scopeEnd = closeAt.items[ob.tok];
+            }
+            atStatement := true;
+            if pt := prevTag {
+                atStatement = pt == .l_brace or pt == .underscore_l_brace or pt == .semicolon or pt == .r_brace or pt == .kw_private;
+            }
+            afterParamOpen := false;
+            if pt := prevTag {
+                afterParamOpen = pt == .l_paren or pt == .comma;
+            }
+            kind : ?DeclKind = null;
+            inSet := false;
+            inRecord := false;
+            if o := owner {
+                ok := idx.decls.items[o].kind;
+                inSet = ok == .enum_k or ok == .error_k;
+                inRecord = ok == .struct_k or ok == .union_k;
+            }
+            if nextTag == .colon_colon and atStatement {
+                after := if i + 2 < n then ts.tokens.items[i + 2].tag else token.Tag.eof;
+                if after == .l_paren {
+                    kind = .function_k;
+                } else if after == .kw_struct {
+                    kind = .struct_k;
+                } else if after == .kw_enum {
+                    kind = .enum_k;
+                } else if after == .kw_union {
+                    kind = .union_k;
+                } else if after == .kw_scope {
+                    kind = .namespace_k;
+                } else if after == .kw_error {
+                    kind = .error_k;
+                } else {
+                    kind = .constant_k;
+                }
+            } else if inSet and atStatement and (nextTag == .semicolon or nextTag == .equal or nextTag == .colon or nextTag == .r_brace or nextTag == .comma) {
+                kind = .member_k;
+            } else if nextTag == .colon_equal and atStatement {
+                kind = .variable_k;
+            } else if nextTag == .colon and (atStatement or afterParamOpen) {
+                kind = if inRecord then DeclKind.member_k else DeclKind.variable_k;
+            }
+            if k := kind {
+                sp := tok.span;
+                d := Decl{
+                    name = ts.sliceAt(i as u32),
+                    kind = k,
+                    start = sp.start as i64,
+                    end = (sp.start + sp.len) as i64,
+                    scopeStart = scopeStart,
+                    scopeEnd = scopeEnd,
+                    owner = owner,
+                    sigEnd = signatureEnd(*ts, i + 1),
+                };
+                idx.decls.append(d);
+                if isContainer(k) { pending = idx.decls.len - 1; }
+            }
+            i += 1;
+        }
+    }
+
+    // The LSP SymbolKind of a declaration.
+    private symbolKind :: (k: DeclKind) -> i64 {
+        if k == .function_k { return 12; }
+        if k == .struct_k or k == .union_k { return 23; }
+        if k == .enum_k or k == .error_k { return 10; }
+        if k == .namespace_k { return 3; }
+        if k == .constant_k { return 14; }
+        if k == .variable_k { return 13; }
+        return 8;
+    }
+
+    // The LSP CompletionItemKind of a declaration.
+    private completionKind :: (k: DeclKind) -> i64 {
+        if k == .function_k { return 3; }
+        if k == .struct_k or k == .union_k { return 22; }
+        if k == .enum_k or k == .error_k { return 13; }
+        if k == .namespace_k { return 9; }
+        if k == .constant_k { return 21; }
+        if k == .variable_k { return 6; }
+        return 5;
+    }
+
+    private ownedBy :: (d: *Decl, owner: i64) -> bool {
+        if o := d.owner { return o == owner; }
+        return false;
+    }
+
+    // The declaration's text up to its body or value, on one line.
+    private signatureText :: (idx: *Index, d: *Decl) -> string {
+        raw := idx.text[d.start..d.sigEnd];
+        out := List(u8).withCapacity(raw.len);
+        lastSpace := false;
+        i : i64 = 0;
+        while i < raw.len {
+            ch := raw[i];
+            if isSpace(ch) {
+                if !lastSpace and out.len > 0 { out.append(' '); }
+                lastSpace = true;
+            } else {
+                out.append(ch);
+                lastSpace = false;
+            }
+            i += 1;
+        }
+        while out.len > 0 and (out.items[out.len - 1] == ' ' or out.items[out.len - 1] == '=' or out.items[out.len - 1] == '.') {
+            _ = out.pop();
+        }
+        return out.items;
+    }
+
+    private KEYWORDS : string : "if else then while for in match case return break continue defer struct enum union scope error raise try catch push inline private true false null and or is as";
+
+    private Doc :: struct {
+        uri: string;
+        path: string;
+        text: string;
+        version: i64;
+    }
+
+    private Hit :: struct {
+        index: i64;
+        decl: i64;
+    }
+
+    // A message is handled in an arena that the next message resets. What the
+    // server keeps from one message to the next comes from `allocator`.
+    Server :: struct {
+        allocator: Allocator;
+        // An absolute path: the server changes its working directory.
+        exePath: ?string = null;
+        lower: (*imports.ProgramGraph) -> sema_lower.LowerResult;
+        target: imports.TargetInfo;
+        resolver: imports.ProgramGraph;
+        // Each check runs in a child process, which writes its errors here.
+        captureFd: i32;
+        rootPath: ?string = null;
+        docs: List(Doc) = .{};
+        indexes: List(Index) = .{};
+        diagUris: List(string) = .{};
+        shutdownRequested: bool = false;
+
+        deinit :: (self: *Server) {
+            while self.docs.len > 0 {
+                self.freeDoc(self.docs.len - 1);
+            }
+            self.docs.deinit();
+            ii : i64 = 0;
+            while ii < self.indexes.len {
+                self.indexes.items[ii].deinit();
+                ii += 1;
+            }
+            self.indexes.deinit();
+            self.freeDiagUris();
+            self.freeDirectory();
+            if r := self.rootPath { mem.free(self.allocator, r); }
+            if e := self.exePath { mem.free(self.allocator, e); }
+        }
+
+        freeDoc :: (self: *Server, di: i64) {
+            d := self.docs.items[di];
+            mem.free(self.allocator, d.uri);
+            mem.free(self.allocator, d.path);
+            mem.free(self.allocator, d.text);
+            self.docs.swapRemove(di);
+        }
+
+        freeDiagUris :: (self: *Server) {
+            ui : i64 = 0;
+            while ui < self.diagUris.len {
+                mem.free(self.allocator, self.diagUris.items[ui]);
+                ui += 1;
+            }
+            self.diagUris.deinit();
+        }
+
+        freeDirectory :: (self: *Server) {
+            if cwd := self.resolver.cwd { mem.free(self.allocator, cwd); }
+            self.resolver.cwd = null;
+            si : i64 = 0;
+            while si < self.resolver.stdlibPaths.len {
+                mem.free(self.allocator, self.resolver.stdlibPaths.items[si]);
+                si += 1;
+            }
+            self.resolver.stdlibPaths.deinit();
+        }
+
+        // Resolves imports from `cwd`, the working directory, and from the
+        // library paths that `exePath` and the environment give against it.
+        setDirectory :: (self: *Server, cwd: ?string) {
+            found := imports.discoverStdlibPaths(self.exePath, cwd);
+            self.freeDirectory();
+            push Context{ allocator = self.allocator } {
+                if c := cwd { self.resolver.cwd = mem.clone(context.allocator, c); }
+                kept := List(string).withCapacity(found.len);
+                si : i64 = 0;
+                while si < found.len {
+                    kept.append(mem.clone(context.allocator, found.items[si]));
+                    si += 1;
+                }
+                self.resolver.stdlibPaths = kept;
+            }
+        }
+
+        findDoc :: (self: *Server, path: string) -> ?i64 {
+            i : i64 = 0;
+            while i < self.docs.len {
+                if slice.equal(self.docs.items[i].path, path) { return i; }
+                i += 1;
+            }
+            return null;
+        }
+
+        dropIndex :: (self: *Server, path: string) {
+            i : i64 = 0;
+            while i < self.indexes.len {
+                if slice.equal(self.indexes.items[i].path, path) {
+                    self.indexes.items[i].deinit();
+                    self.indexes.swapRemove(i);
+                    return;
+                }
+                i += 1;
+            }
+        }
+
+        // The index of `path`, from the editor's text when the file is open, else from disk.
+        indexOf :: (self: *Server, path: string) -> ?i64 {
+            i : i64 = 0;
+            while i < self.indexes.len {
+                if slice.equal(self.indexes.items[i].path, path) { return i; }
+                i += 1;
+            }
+            kept : ?string = null;
+            if di := self.findDoc(path) {
+                kept = mem.clone(self.allocator, self.docs.items[di].text);
+            } else {
+                push Context{ allocator = self.allocator } { kept = readText(path); }
+            }
+            text := kept ?? { return null; };
+            idx : Index = ---;
+            push Context{ allocator = self.allocator } {
+                idx = Index{ path = mem.clone(context.allocator, path), text = text, lines = lineStarts(text) };
+                scanIndex(*idx);
+            }
+            self.indexes.append(idx);
+            return self.indexes.len - 1;
+        }
+
+        // The files `path` imports, directly and through other imports, `path` first.
+        importClosure :: (self: *Server, path: string) -> List(string) {
+            out := List(string).withCapacity(16);
+            out.append(path);
+            qi : i64 = 0;
+            while qi < out.len {
+                cur := out.items[qi];
+                qi += 1;
+                ii := self.indexOf(cur) ?? { continue; };
+                baseDir := imports.dirName(cur);
+                k : i64 = 0;
+                while k < self.indexes.items[ii].imports.len {
+                    spelling := self.indexes.items[ii].imports.items[k];
+                    k += 1;
+                    found := self.resolver.resolvePath(baseDir, spelling) ?? { continue; };
+                    resolved := self.absolute(found);
+                    seen := false;
+                    j : i64 = 0;
+                    while j < out.len {
+                        if slice.equal(out.items[j], resolved) { seen = true; }
+                        j += 1;
+                    }
+                    if !seen { out.append(resolved); }
+                }
+            }
+            return out;
+        }
+
+        // `path` as an absolute path. The compiler gives a path under the working directory relative to it.
+        absolute :: (self: *Server, path: string) -> string {
+            if path.len > 0 and path[0] == '/' { return path; }
+            if cwd := self.resolver.cwd { return imports.joinPath(cwd, path); }
+            return path;
+        }
+
+        declAt :: (self: *Server, h: Hit) -> *Decl {
+            return *self.indexes.items[h.index].decls.items[h.decl];
+        }
+
+        // The declaration a name at `offset` of `path` refers to.
+        resolveAt :: (self: *Server, path: string, offset: i64) -> ?Hit {
+            ii := self.indexOf(path) ?? { return null; };
+            text := self.indexes.items[ii].text;
+            if offset > text.len { return null; }
+            a := offset;
+            while a > 0 and isIdentChar(text[a - 1]) { a -= 1; }
+            b := offset;
+            while b < text.len and isIdentChar(text[b]) { b += 1; }
+            if a == b { return null; }
+            name := text[a..b];
+
+            di : i64 = 0;
+            while di < self.indexes.items[ii].decls.len {
+                if self.indexes.items[ii].decls.items[di].start == a { return Hit{ index = ii, decl = di }; }
+                di += 1;
+            }
+
+            if a >= 2 and text[a - 1] == '.' and isIdentChar(text[a - 2]) {
+                if q := self.resolveAt(path, a - 1) {
+                    if m := self.memberOf(q, name) { return m; }
+                }
+            }
+
+            if h := self.resolveLocal(ii, name, a) { return h; }
+
+            closure := self.importClosure(path);
+            defer closure.deinit();
+            ci : i64 = 1;
+            while ci < closure.len {
+                if ji := self.indexOf(closure.items[ci]) {
+                    dj : i64 = 0;
+                    while dj < self.indexes.items[ji].decls.len {
+                        d : *Decl = *self.indexes.items[ji].decls.items[dj];
+                        if d.owner == null and d.scopeStart == 0 and d.kind != .variable_k and slice.equal(d.name, name) {
+                            return Hit{ index = ji, decl = dj };
+                        }
+                        dj += 1;
+                    }
+                }
+                ci += 1;
+            }
+            return null;
+        }
+
+        // The nearest earlier declaration of `name` whose braces hold `offset`, else the first later one.
+        resolveLocal :: (self: *Server, ii: i64, name: string, offset: i64) -> ?Hit {
+            best : ?i64 = null;
+            later : ?i64 = null;
+            di : i64 = 0;
+            while di < self.indexes.items[ii].decls.len {
+                d : *Decl = *self.indexes.items[ii].decls.items[di];
+                if slice.equal(d.name, name) and d.scopeStart <= offset and offset <= d.scopeEnd {
+                    if d.start <= offset {
+                        best = di;
+                    } else if later == null {
+                        later = di;
+                    }
+                }
+                di += 1;
+            }
+            if b := best { return Hit{ index = ii, decl = b }; }
+            if l := later { return Hit{ index = ii, decl = l }; }
+            return null;
+        }
+
+        memberOf :: (self: *Server, owner: Hit, name: string) -> ?Hit {
+            di : i64 = 0;
+            while di < self.indexes.items[owner.index].decls.len {
+                d : *Decl = *self.indexes.items[owner.index].decls.items[di];
+                if ownedBy(d, owner.decl) and slice.equal(d.name, name) {
+                    return Hit{ index = owner.index, decl = di };
+                }
+                di += 1;
+            }
+            return null;
+        }
+
+        appendLocation :: (self: *Server, buf: *List(u8), h: Hit) {
+            idx : *Index = *self.indexes.items[h.index];
+            d := self.declAt(h);
+            ir_types.appendStr(buf, "{\"uri\":");
+            appendJsonString(buf, pathToUri(idx.path));
+            ir_types.appendStr(buf, ",\"range\":");
+            appendRange(buf, idx.text, *idx.lines, d.start, d.end);
+            buf.append('}');
+        }
+
+        handleInitialize :: (self: *Server, js: *Json, id: string, params: ?i64) {
+            if p := params {
+                if rootUri := js.getStr(p, "rootUri") {
+                    if root := uriToPath(rootUri) {
+                        if old := self.rootPath { mem.free(self.allocator, old); }
+                        self.rootPath = mem.clone(self.allocator, root);
+                        if enterDirectory(root) { self.setDirectory(imports.getCwd()); }
+                    }
+                }
+            }
+            sendResult(id, "{\"capabilities\":{\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":true},\"definitionProvider\":true,\"hoverProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]}},\"serverInfo\":{\"name\":\"sx-boot\",\"version\":\"0.0.0\"}}");
+        }
+
+        setText :: (self: *Server, uri: string, text: string, version: i64) -> ?string {
+            path := uriToPath(uri) ?? { return null; };
+            kept := mem.clone(self.allocator, text);
+            if di := self.findDoc(path) {
+                mem.free(self.allocator, self.docs.items[di].text);
+                self.docs.items[di].text = kept;
+                self.docs.items[di].version = version;
+            } else {
+                self.docs.append(Doc{ uri = mem.clone(self.allocator, uri), path = mem.clone(self.allocator, path), text = kept, version = version });
+            }
+            self.dropIndex(path);
+            return path;
+        }
+
+        handleDidOpen :: (self: *Server, js: *Json, params: i64) {
+            td := js.get(params, "textDocument") ?? { return; };
+            uri := js.getStr(td, "uri") ?? { return; };
+            text := js.getStr(td, "text") ?? { return; };
+            version := js.getInt(td, "version") ?? 0;
+            path := self.setText(uri, text, version) ?? { return; };
+            self.check(path);
+        }
+
+        handleDidChange :: (self: *Server, js: *Json, params: i64) {
+            td := js.get(params, "textDocument") ?? { return; };
+            uri := js.getStr(td, "uri") ?? { return; };
+            version := js.getInt(td, "version") ?? 0;
+            changes := js.get(params, "contentChanges") ?? { return; };
+            kids := js.nodes.items[changes].kids;
+            if kids.len == 0 { return; }
+            text := js.getStr(kids.items[kids.len - 1], "text") ?? { return; };
+            path := self.setText(uri, text, version) ?? { return; };
+            self.check(path);
+        }
+
+        handleDidSave :: (self: *Server, js: *Json, params: i64) {
+            td := js.get(params, "textDocument") ?? { return; };
+            uri := js.getStr(td, "uri") ?? { return; };
+            path := uriToPath(uri) ?? { return; };
+            self.check(path);
+        }
+
+        handleDidClose :: (self: *Server, js: *Json, params: i64) {
+            td := js.get(params, "textDocument") ?? { return; };
+            uri := js.getStr(td, "uri") ?? { return; };
+            path := uriToPath(uri) ?? { return; };
+            if di := self.findDoc(path) {
+                self.dropIndex(path);
+                self.freeDoc(di);
+            }
+        }
+
+        requestOffset :: (self: *Server, js: *Json, params: i64) -> ?Located {
+            td := js.get(params, "textDocument") ?? { return null; };
+            uri := js.getStr(td, "uri") ?? { return null; };
+            path := uriToPath(uri) ?? { return null; };
+            pos := js.get(params, "position") ?? { return null; };
+            line := js.getInt(pos, "line") ?? { return null; };
+            character := js.getInt(pos, "character") ?? { return null; };
+            ii := self.indexOf(path) ?? { return null; };
+            idx : *Index = *self.indexes.items[ii];
+            off := offsetOf(idx.text, *idx.lines, Position{ line = line, character = character }) ?? { return null; };
+            return Located{ path = path, offset = off };
+        }
+
+        handleDefinition :: (self: *Server, js: *Json, id: string, params: i64) {
+            at := self.requestOffset(js, params) ?? {
+                sendResult(id, "null");
+                return;
+            };
+            h := self.resolveAt(at.path, at.offset) ?? {
+                sendResult(id, "null");
+                return;
+            };
+            buf := List(u8).withCapacity(128);
+            defer buf.deinit();
+            self.appendLocation(*buf, h);
+            sendResult(id, buf.items);
+        }
+
+        handleHover :: (self: *Server, js: *Json, id: string, params: i64) {
+            at := self.requestOffset(js, params) ?? {
+                sendResult(id, "null");
+                return;
+            };
+            h := self.resolveAt(at.path, at.offset) ?? {
+                sendResult(id, "null");
+                return;
+            };
+            idx : *Index = *self.indexes.items[h.index];
+            d := self.declAt(h);
+            md := List(u8).withCapacity(128);
+            defer md.deinit();
+            ir_types.appendStr(*md, "```sx\n");
+            ir_types.appendStr(*md, signatureText(idx, d));
+            ir_types.appendStr(*md, "\n```");
+            if h.index != (self.indexOf(at.path) ?? h.index) {
+                ir_types.appendStr(*md, "\n\n");
+                ir_types.appendStr(*md, idx.path);
+            }
+            buf := List(u8).withCapacity(md.len + 64);
+            defer buf.deinit();
+            ir_types.appendStr(*buf, "{\"contents\":{\"kind\":\"markdown\",\"value\":");
+            appendJsonString(*buf, md.items);
+            ir_types.appendStr(*buf, "}}");
+            sendResult(id, buf.items);
+        }
+
+        handleCompletion :: (self: *Server, js: *Json, id: string, params: i64) {
+            at := self.requestOffset(js, params) ?? {
+                sendResult(id, "[]");
+                return;
+            };
+            ii := self.indexOf(at.path) ?? {
+                sendResult(id, "[]");
+                return;
+            };
+            text := self.indexes.items[ii].text;
+            a := at.offset;
+            while a > 0 and isIdentChar(text[a - 1]) { a -= 1; }
+            prefix := text[a..at.offset];
+
+            items := List(u8).withCapacity(1024);
+            defer items.deinit();
+            names := List(string).withCapacity(64);
+            defer names.deinit();
+            items.append('[');
+
+            if a >= 2 and text[a - 1] == '.' and isIdentChar(text[a - 2]) {
+                if q := self.resolveAt(at.path, a - 1) {
+                    di : i64 = 0;
+                    while di < self.indexes.items[q.index].decls.len {
+                        d : *Decl = *self.indexes.items[q.index].decls.items[di];
+                        if ownedBy(d, q.decl) and admitCompletion(*names, prefix, d.name) {
+                            appendCompletion(*items, d.name, completionKind(d.kind), signatureText(*self.indexes.items[q.index], d));
+                        }
+                        di += 1;
+                    }
+                }
+                items.append(']');
+                sendResult(id, items.items);
+                return;
+            }
+
+            di : i64 = 0;
+            while di < self.indexes.items[ii].decls.len {
+                d : *Decl = *self.indexes.items[ii].decls.items[di];
+                if d.scopeStart <= a and a <= d.scopeEnd and (d.owner == null or d.start <= a) and admitCompletion(*names, prefix, d.name) {
+                    appendCompletion(*items, d.name, completionKind(d.kind), signatureText(*self.indexes.items[ii], d));
+                }
+                di += 1;
+            }
+            closure := self.importClosure(at.path);
+            defer closure.deinit();
+            ci : i64 = 1;
+            while ci < closure.len {
+                if ji := self.indexOf(closure.items[ci]) {
+                    dj : i64 = 0;
+                    while dj < self.indexes.items[ji].decls.len {
+                        d : *Decl = *self.indexes.items[ji].decls.items[dj];
+                        if d.owner == null and d.scopeStart == 0 and d.kind != .variable_k and admitCompletion(*names, prefix, d.name) {
+                            appendCompletion(*items, d.name, completionKind(d.kind), signatureText(*self.indexes.items[ji], d));
+                        }
+                        dj += 1;
+                    }
+                }
+                ci += 1;
+            }
+            ks : i64 = 0;
+            while ks < KEYWORDS.len {
+                ke := ks;
+                while ke < KEYWORDS.len and KEYWORDS[ke] != ' ' { ke += 1; }
+                keyword := KEYWORDS[ks..ke];
+                if admitCompletion(*names, prefix, keyword) { appendCompletion(*items, keyword, 14, "keyword"); }
+                ks = ke + 1;
+            }
+            items.append(']');
+            sendResult(id, items.items);
+        }
+
+        handleDocumentSymbol :: (self: *Server, js: *Json, id: string, params: i64) {
+            td := js.get(params, "textDocument") ?? {
+                sendResult(id, "[]");
+                return;
+            };
+            uri := js.getStr(td, "uri") ?? {
+                sendResult(id, "[]");
+                return;
+            };
+            path := uriToPath(uri) ?? {
+                sendResult(id, "[]");
+                return;
+            };
+            ii := self.indexOf(path) ?? {
+                sendResult(id, "[]");
+                return;
+            };
+            buf := List(u8).withCapacity(512);
+            defer buf.deinit();
+            buf.append('[');
+            first := true;
+            di : i64 = 0;
+            while di < self.indexes.items[ii].decls.len {
+                d : *Decl = *self.indexes.items[ii].decls.items[di];
+                if d.owner == null and d.scopeStart == 0 {
+                    if !first { buf.append(','); }
+                    first = false;
+                    appendSymbol(*buf, *self.indexes.items[ii], di);
+                }
+                di += 1;
+            }
+            buf.append(']');
+            sendResult(id, buf.items);
+        }
+
+        // Loads, in a child process, the program that holds `path`: `<root>/main.sx`
+        // when the workspace has one, else `path`. The check lowers the program
+        // only when its entry declares `main`: lowering type-checks what `main`
+        // reaches, and a file with no `main` is a module, not a program.
+        check :: (self: *Server, path: string) {
+            entry := path;
+            if root := self.rootPath {
+                mainPath := imports.joinPath(root, "main.sx");
+                if self.findDoc(mainPath) != null or imports.fileExists(mainPath) { entry = mainPath; }
+            }
+            source : string = "";
+            if di := self.findDoc(entry) {
+                source = self.docs.items[di].text;
+            } else {
+                source = fs.readFile(entry) catch { return; };
+            }
+            isProgram := self.declaresMain(entry);
+            errText : ?string = null;
+            if !cimport.truncateAndRewind(self.captureFd) {
+                errText = "cannot reset the capture file of the compiler check";
+            } else {
+                match cimport.forkProcess() {
+                    case .failed: { errText = "cannot start the compiler check"; }
+                    case .child: {
+                        nullFd := cimport.openDevNullRead() ?? cimport.exitImmediate(1);
+                        if !cimport.dupToStdFd(nullFd, 0) or !cimport.dupToStdFd(2, 1) {
+                            cimport.exitImmediate(1);
+                        }
+                        if nullFd > 2 { cimport.closeRawFd(nullFd); }
+                        if msg := self.compile(entry, source, isProgram) { writeAllFd(self.captureFd as c.Fd, msg); }
+                        cimport.exitImmediate(0);
+                    }
+                    case .parent: |pid| {
+                        errText = self.checkResult(cimport.waitChildStatus(pid));
+                    }
+                }
+            }
+            self.publish(entry, path, errText);
+        }
+
+        // The errors of loading `entry`, and of lowering it when `isProgram`, one per line, or null when there are none.
+        compile :: (self: *Server, entry: string, source: string, isProgram: bool) -> ?string {
+            match imports.loadFromSource(entry, source, self.target, self.exePath, .[]) {
+                case .ok: |g| {
+                    if !isProgram { return null; }
+                    graph := g;
+                    match self.lower(*graph) {
+                        case .ok: return null;
+                        case .err: |msg| return msg;
+                    }
+                }
+                case .err: |msg| return msg;
+            }
+        }
+
+        // Whether `path` declares `main` at its top level or in a scope.
+        declaresMain :: (self: *Server, path: string) -> bool {
+            ii := self.indexOf(path) ?? { return false; };
+            di : i64 = 0;
+            while di < self.indexes.items[ii].decls.len {
+                d : *Decl = *self.indexes.items[ii].decls.items[di];
+                if slice.equal(d.name, "main") and (d.kind == .function_k or d.kind == .constant_k) {
+                    if o := d.owner {
+                        if self.indexes.items[ii].decls.items[o].kind == .namespace_k { return true; }
+                    } else if d.scopeStart == 0 {
+                        return true;
+                    }
+                }
+                di += 1;
+            }
+            return false;
+        }
+
+        checkResult :: (self: *Server, status: cimport.ChildStatus) -> ?string {
+            match status {
+                case .exited: |code| {
+                    if code != 0 {
+                        buf := List(u8).withCapacity(48);
+                        ir_types.appendStr(*buf, "the compiler check exited with code ");
+                        ir_types.appendI64(*buf, code as i64);
+                        return buf.items;
+                    }
+                    captured := cimport.readWholeFd(self.captureFd) ?? { return "cannot read the result of the compiler check"; };
+                    if captured.len == 0 { return null; }
+                    return captured.items;
+                }
+                case .signaled: |sig| {
+                    buf := List(u8).withCapacity(48);
+                    ir_types.appendStr(*buf, "the compiler check ended on signal ");
+                    ir_types.appendI64(*buf, sig as i64);
+                    return buf.items;
+                }
+                case .spawn_err: return "cannot start the compiler check";
+                case .wait_err: return "cannot wait for the compiler check";
+            }
+        }
+
+        publish :: (self: *Server, entry: string, changed: string, errText: ?string) {
+            diags := List(FileDiag).withCapacity(4);
+            defer {
+                fi : i64 = 0;
+                while fi < diags.len {
+                    diags.items[fi].body.deinit();
+                    fi += 1;
+                }
+                diags.deinit();
+            }
+            if et := errText {
+                start : i64 = 0;
+                while start <= et.len {
+                    end := start;
+                    while end < et.len and et[end] != '\n' { end += 1; }
+                    line := et[start..end];
+                    start = end + 1;
+                    if line.len == 0 { continue; }
+                    loc := splitLocation(line);
+                    file := entry;
+                    lineNo : i64 = 1;
+                    col : i64 = 1;
+                    msg := line;
+                    if l := loc {
+                        file = self.absolute(l.path);
+                        lineNo = l.line;
+                        col = l.col;
+                        msg = l.message;
+                    }
+                    fileText : string = "";
+                    if di := self.findDoc(file) {
+                        fileText = self.docs.items[di].text;
+                    } else if data := readText(file) {
+                        fileText = data;
+                    }
+                    fd := diagFor(*diags, file);
+                    if diags.items[fd].count > 0 { diags.items[fd].body.append(','); }
+                    diags.items[fd].count += 1;
+                    appendDiagnostic(*diags.items[fd].body, fileText, lineNo, col, msg);
+                }
+            }
+            _ = diagFor(*diags, changed);
+            keep : List(string) = .{ allocator = self.allocator };
+            fi : i64 = 0;
+            while fi < diags.len {
+                uri := pathToUri(diags.items[fi].path);
+                sendDiagnostics(uri, diags.items[fi].body.items);
+                if diags.items[fi].count > 0 { keep.append(mem.clone(self.allocator, uri)); }
+                fi += 1;
+            }
+            ui : i64 = 0;
+            while ui < self.diagUris.len {
+                old := self.diagUris.items[ui];
+                still := false;
+                fi = 0;
+                while fi < diags.len {
+                    if slice.equal(pathToUri(diags.items[fi].path), old) { still = true; }
+                    fi += 1;
+                }
+                if !still { sendDiagnostics(old, ""); }
+                ui += 1;
+            }
+            self.freeDiagUris();
+            self.diagUris = keep;
+        }
+
+        handleMessage :: (self: *Server, body: string) {
+            js := Json{ src = body };
+            defer js.deinit();
+            root := js.parseValue() ?? { return; };
+            method := js.getStr(root, "method") ?? { return; };
+            idNode := js.get(root, "id");
+            id : string = "null";
+            if n := idNode { id = js.raw(n); }
+            params := js.get(root, "params");
+
+            if slice.equal(method, "exit") {
+                process.exit(if self.shutdownRequested then 0 else 1);
+            }
+            if self.shutdownRequested and idNode != null {
+                sendError(id, INVALID_REQUEST, "the server is shut down");
+                return;
+            }
+            if slice.equal(method, "initialize") {
+                self.handleInitialize(*js, id, params);
+            } else if slice.equal(method, "shutdown") {
+                self.shutdownRequested = true;
+                sendResult(id, "null");
+            } else if slice.equal(method, "textDocument/didOpen") {
+                if p := params { self.handleDidOpen(*js, p); }
+            } else if slice.equal(method, "textDocument/didChange") {
+                if p := params { self.handleDidChange(*js, p); }
+            } else if slice.equal(method, "textDocument/didSave") {
+                if p := params { self.handleDidSave(*js, p); }
+            } else if slice.equal(method, "textDocument/didClose") {
+                if p := params { self.handleDidClose(*js, p); }
+            } else if idNode != null {
+                isPositional := slice.equal(method, "textDocument/definition") or slice.equal(method, "textDocument/hover") or slice.equal(method, "textDocument/completion") or slice.equal(method, "textDocument/documentSymbol");
+                if !isPositional {
+                    sendError(id, METHOD_NOT_FOUND, concat("unsupported method: ", method));
+                    return;
+                }
+                p := params ?? {
+                    sendError(id, INVALID_PARAMS, concat("missing params of ", method));
+                    return;
+                };
+                if slice.equal(method, "textDocument/definition") {
+                    self.handleDefinition(*js, id, p);
+                } else if slice.equal(method, "textDocument/hover") {
+                    self.handleHover(*js, id, p);
+                } else if slice.equal(method, "textDocument/completion") {
+                    self.handleCompletion(*js, id, p);
+                } else {
+                    self.handleDocumentSymbol(*js, id, p);
+                }
+            }
+        }
+    }
+
+    // Makes `path` the working directory, against which the compiler resolves an import spelled from the root.
+    private enterDirectory :: (path: string) -> bool {
+        z := mem.cloneZ(context.allocator, path);
+        defer mem.free(context.allocator, z);
+        inline if @host.os == .linux {
+            sysNum : i64 = 49;
+            inline if @host.arch == .x86_64 { sysNum = 80; }
+            return cimport.linuxSyscall(sysNum, @reinterpret(usize, z.ptr) as i64, 0, 0, 0, 0, 0) == 0;
+        } else {
+            return c.chdir(z) == 0;
+        }
+    }
+
+    private readText :: (path: string) -> ?string {
+        return fs.readFile(path) catch return null;
+    }
+
+    private Located :: struct {
+        path: string;
+        offset: i64;
+    }
+
+    private FileDiag :: struct {
+        path: string;
+        body: List(u8);
+        count: i64 = 0;
+    }
+
+    private diagFor :: (diags: *List(FileDiag), path: string) -> i64 {
+        i : i64 = 0;
+        while i < diags.len {
+            if slice.equal(diags.items[i].path, path) { return i; }
+            i += 1;
+        }
+        diags.append(FileDiag{ path = path, body = List(u8).withCapacity(128) });
+        return diags.len - 1;
+    }
+
+    private Location :: struct {
+        path: string;
+        line: i64;
+        col: i64;
+        message: string;
+    }
+
+    // Splits `<path>:<line>:<col>: [error: ]<message>` or `<path>: error: <message>`.
+    private splitLocation :: (line: string) -> ?Location {
+        i : i64 = 0;
+        while i < line.len {
+            if line[i] == ':' {
+                j := i + 1;
+                while j < line.len and line[j] >= '0' and line[j] <= '9' { j += 1; }
+                if j > i + 1 and j < line.len and line[j] == ':' {
+                    k := j + 1;
+                    while k < line.len and line[k] >= '0' and line[k] <= '9' { k += 1; }
+                    if k > j + 1 and k < line.len and line[k] == ':' {
+                        msg := trimSpaces(line[k + 1..line.len]);
+                        if startsWith(msg, "error: ") { msg = msg[7..msg.len]; }
+                        return Location{
+                            path = line[0..i],
+                            line = parseInt(line[i + 1..j]) ?? 1,
+                            col = parseInt(line[j + 1..k]) ?? 1,
+                            message = msg,
+                        };
+                    }
+                }
+            }
+            i += 1;
+        }
+        marker := ": error: ";
+        i = 1;
+        while i + marker.len <= line.len {
+            if slice.equal(line[i..i + marker.len], marker) {
+                return Location{ path = line[0..i], line = 1, col = 1, message = line[i + marker.len..line.len] };
+            }
+            i += 1;
+        }
+        return null;
+    }
+
+    // One diagnostic at the 1-based `line` and byte `col` of `text`, over the word that starts there.
+    private appendDiagnostic :: (buf: *List(u8), text: string, line: i64, col: i64, msg: string) {
+        lines := lineStarts(text);
+        defer lines.deinit();
+        start := text.len;
+        if line >= 1 and line <= lines.len {
+            start = lines.items[line - 1] + col - 1;
+            if start > text.len { start = text.len; }
+        }
+        end := start;
+        while end < text.len and isIdentChar(text[end]) { end += 1; }
+        if end == start and end < text.len and text[end] != '\n' { end += utf8Len(text[end]); }
+        ir_types.appendStr(buf, "{\"range\":");
+        appendRange(buf, text, *lines, start, end);
+        ir_types.appendStr(buf, ",\"severity\":1,\"source\":\"sx\",\"message\":");
+        appendJsonString(buf, msg);
+        buf.append('}');
+    }
+
+    private sendDiagnostics :: (uri: string, items: string) {
+        buf := List(u8).withCapacity(64 + items.len);
+        defer buf.deinit();
+        ir_types.appendStr(*buf, "{\"uri\":");
+        appendJsonString(*buf, uri);
+        ir_types.appendStr(*buf, ",\"diagnostics\":[");
+        ir_types.appendStr(*buf, items);
+        ir_types.appendStr(*buf, "]}");
+        sendNotification("textDocument/publishDiagnostics", buf.items);
+    }
+
+    // Whether `name` starts with `prefix` and is not in `names`. An admitted name is added to `names`.
+    private admitCompletion :: (names: *List(string), prefix: string, name: string) -> bool {
+        if !startsWith(name, prefix) { return false; }
+        i : i64 = 0;
+        while i < names.len {
+            if slice.equal(names.items[i], name) { return false; }
+            i += 1;
+        }
+        names.append(name);
+        return true;
+    }
+
+    private appendCompletion :: (items: *List(u8), name: string, kind: i64, detail: string) {
+        if items.len > 1 { items.append(','); }
+        ir_types.appendStr(items, "{\"label\":");
+        appendJsonString(items, name);
+        ir_types.appendStr(items, ",\"kind\":");
+        ir_types.appendI64(items, kind);
+        ir_types.appendStr(items, ",\"detail\":");
+        appendJsonString(items, detail);
+        items.append('}');
+    }
+
+    private appendSymbol :: (buf: *List(u8), idx: *Index, di: i64) {
+        d : *Decl = *idx.decls.items[di];
+        ir_types.appendStr(buf, "{\"name\":");
+        appendJsonString(buf, d.name);
+        ir_types.appendStr(buf, ",\"kind\":");
+        ir_types.appendI64(buf, symbolKind(d.kind));
+        ir_types.appendStr(buf, ",\"range\":");
+        rangeEnd := d.sigEnd;
+        if be := d.bodyEnd { rangeEnd = be + 1; }
+        appendRange(buf, idx.text, *idx.lines, d.start, rangeEnd);
+        ir_types.appendStr(buf, ",\"selectionRange\":");
+        appendRange(buf, idx.text, *idx.lines, d.start, d.end);
+        if d.bodyStart != null {
+            ir_types.appendStr(buf, ",\"children\":[");
+            first := true;
+            ci : i64 = 0;
+            while ci < idx.decls.len {
+                if ownedBy(*idx.decls.items[ci], di) {
+                    if !first { buf.append(','); }
+                    first = false;
+                    appendSymbol(buf, idx, ci);
+                }
+                ci += 1;
+            }
+            buf.append(']');
+        }
+        buf.append('}');
+    }
+
+    // Serves one editor session on stdin and stdout until `exit` or the end of stdin.
+    serve :: (exePath: ?string, target: imports.TargetInfo, lower: (*imports.ProgramGraph) -> sema_lower.LowerResult) {
+        tmpSeq : i64 = 0;
+        captureFd := cimport.createCaptureFile(*tmpSeq) ?? {
+            writeAllFd(c.Fd.stderr, "sx-boot: lsp: cannot create the capture file of the compiler check\n");
+            process.exit(1);
+        };
+        srv := Server{
+            allocator = context.allocator,
+            lower = lower,
+            target = target,
+            resolver = imports.ProgramGraph{ target = target },
+            captureFd = captureFd,
+        };
+        defer srv.deinit();
+        arena := mem.LocalArena.init(256 * 1024);
+        defer arena.deinit();
+        push Context{ allocator = arena } {
+            cwd := imports.getCwd();
+            if ep := exePath {
+                exe := ep;
+                if ep.len == 0 or ep[0] != '/' {
+                    if dir := cwd { exe = imports.joinPath(dir, ep); }
+                }
+                srv.exePath = mem.clone(srv.allocator, exe);
+            }
+            srv.setDirectory(cwd);
+        }
+        inBuf := mem.alloc(context.allocator, u8, 65536);
+        defer mem.free(context.allocator, inBuf);
+        reader := Reader{ buf = inBuf };
+        open := true;
+        while open {
+            arena.reset();
+            push Context{ allocator = arena } {
+                if body := readMessage(*reader) {
+                    srv.handleMessage(body);
+                } else {
+                    open = false;
+                }
+            }
+        }
+    }
+}
