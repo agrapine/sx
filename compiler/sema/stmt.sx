@@ -229,6 +229,37 @@ sema_stmt :: scope {
         return objTy;
     }
 
+    // A store to a `@get`/`@set` property evaluates its receiver before its value.
+    private isPropertyTarget :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, modId: u32, target: ast.NodeId) -> bool {
+        match tree.nodes.items[target].data {
+            case .field_access: |faIdx| {
+                fa := tree.fieldAccesses.items[faIdx];
+                sTy := receiverStruct(ctx, modId, fa.object) ?? return false;
+                if sema_types.findStructField(*ctx.irMod.types, sTy, fa.field) != null { return false; }
+                return sema_iface.findStructMethod(ctx, sTy, fa.field, true, false) != null or sema_iface.findStructMethod(ctx, sTy, fa.field, false, true) != null;
+            }
+            else: return false;
+        }
+    }
+
+    // The place a store writes, or null after a diagnostic.
+    private lowerStorePlace :: (ctx: *sema_ctx.SemaCtx, modId: u32, target: ast.NodeId) -> ?Place {
+        pl := lowerPlace(ctx, target) ?? {
+            if !ctx.hasErr() { ctx.setErrAt(modId, target, "invalid assignment target"); }
+            return null;
+        };
+        if pl.kind == .pack_val {
+            ctx.setErrAt(modId, target, packNoRuntimeValueMsg(pl.packName));
+            return null;
+        }
+        if pl.isEnumVariantPayload {
+            ctx.setErrAt(modId, target, "cannot assign directly to enum variant payload; construct the variant instead");
+            return null;
+        }
+        if diagImmutablePlace(ctx, pl, null, modId, target) { return null; }
+        return pl;
+    }
+
     // A field of a struct instance: the type it is written with, and the
     // struct's type parameters that type can name.
     private WrittenField :: struct {
@@ -413,6 +444,82 @@ sema_stmt :: scope {
         return null;
     }
 
+    // Whether `nid` names storage: a variable, a dereference, or a field, an
+    // index, a `@field` or a `?!` of storage. A local constant, a capture, a
+    // call result and a swizzle of several lanes are values.
+    private hasStorage :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, modId: u32, nid: ast.NodeId) -> bool {
+        scopeId := ctx.fnState.scopeId;
+        match tree.nodes.items[nid].data {
+            case .identifier: |idIdx| {
+                nm := tree.identifiers.items[idIdx].name;
+                if lv := ctx.lookupLocal(nm) { return lv.ptrRef != null and !lv.isConst and !lv.isImmutableCapture; }
+                d := sema_types.resolveDeclName(ctx, scopeId, nm, false) ?? return false;
+                fd := sema_types.followDeclAlias(ctx, d) ?? return false;
+                return fd.kind == .var_d or fd.kind == .const_d;
+            }
+            case .deref_expr: |_| return true;
+            case .field_access: |faIdx| {
+                fa := tree.fieldAccesses.items[faIdx];
+                if rn := dotPathRootName(tree, nid) {
+                    if ctx.lookupLocal(rn) == null {
+                        if path := sema_types.extractDotPath(tree, nid) {
+                            if d := sema_types.resolveDeclName(ctx, scopeId, path, false) {
+                                if fd := sema_types.followDeclAlias(ctx, d) {
+                                    if fd.kind == .var_d or fd.kind == .const_d { return true; }
+                                }
+                            }
+                        }
+                    }
+                }
+                tt := *ctx.irMod.types;
+                if ot := sema_call.inferTypeOfExpr(ctx, modId, scopeId, fa.object, *ctx.fnState.subst) {
+                    rt := if tt.kindOf(ot) == .pointer then tt.types.items[ot].elemTy else ot;
+                    rk := tt.kindOf(rt);
+                    if rk == .vector or rk == .array or rk == .slice {
+                        match sema_coerce.parseSwizzle(fa.field) {
+                            case .ok: |sw| { if sw.len > 1 { return false; } }
+                            else: {}
+                        }
+                    }
+                }
+                return hasStorage(ctx, tree, modId, fa.object);
+            }
+            case .index_expr: |ixIdx| {
+                ix := tree.indexExprs.items[ixIdx];
+                match tree.nodes.items[ix.object].data {
+                    case .comptime_pack_ref: |_| return false;
+                    case .identifier: |idIdx| {
+                        pnm := tree.identifiers.items[idIdx].name;
+                        if ctx.lookupLocal(pnm) == null {
+                            if sb := ctx.fnState.subst.find(pnm) {
+                                if sb.kind == .val_pack_b { return false; }
+                            }
+                        }
+                    }
+                    else: {}
+                }
+                return hasStorage(ctx, tree, modId, ix.object);
+            }
+            case .force_unwrap: |inner| {
+                it := sema_call.inferTypeOfExpr(ctx, modId, scopeId, inner, *ctx.fnState.subst) ?? return false;
+                return ctx.irMod.types.kindOf(it) == .optional and hasStorage(ctx, tree, modId, inner);
+            }
+            case .call: |cIdx| {
+                ca := tree.calls.items[cIdx];
+                match tree.nodes.items[ca.callee].data {
+                    case .identifier: |idIdx| {
+                        if slice.equal(tree.identifiers.items[idIdx].name, "@field") and ca.args.len == 2 {
+                            return hasStorage(ctx, tree, modId, tree.nodeIds.items[ca.args.start]);
+                        }
+                    }
+                    else: {}
+                }
+                return false;
+            }
+            else: return false;
+        }
+    }
+
     peelNarrowedPlace :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, objNid: ast.NodeId, pl: Place) -> Place {
         if pl.kind != .mem_addr { return pl; }
         match tree.nodes.items[objNid as i64].data {
@@ -592,6 +699,17 @@ sema_stmt :: scope {
                 return null;
             }
             case .force_unwrap: |inner| {
+                match tree.nodes.items[inner].data {
+                    case .index_expr: |ixIdx| {
+                        obj := tree.indexExprs.items[ixIdx].object;
+                        if sema_expr.optIndexElemType(ctx, modId, obj) != null and hasStorage(ctx, tree, modId, obj) {
+                            ot := sema_call.inferTypeOfExpr(ctx, modId, scopeId, obj, *ctx.fnState.subst)?!;
+                            ctx.setErrAt(modId, obj, concat("cannot index a value of type '", concat(ctx.irMod.types.formatTypeName(ot), "'")));
+                            return null;
+                        }
+                    }
+                    else: {}
+                }
                 if basePl := lowerPlaceMode(ctx, inner, checkPackRead) {
                     if basePl.kind == .mem_addr and ctx.irMod.types.kindOf(basePl.pointeeTy) == .optional {
                         optTy := basePl.pointeeTy;
@@ -939,6 +1057,14 @@ sema_stmt :: scope {
                         }
                     }
                 }
+                if sema_expr.optIndexElemType(ctx, modId, ix.object) != null {
+                    if !checkPackRead {
+                        ot := sema_call.inferTypeOfExpr(ctx, modId, scopeId, ix.object, *ctx.fnState.subst)?!;
+                        ctx.setErrAt(modId, nid, concat("cannot index a value of type '", concat(ctx.irMod.types.formatTypeName(ot), "'")));
+                    }
+                    return null;
+                }
+                if ctx.hasErr() { return null; }
                 baseRef : u32 = 0;
                 baseTy : u32 = ir_types.TYPE_VOID;
                 haveBase := false;
@@ -1833,22 +1959,21 @@ sema_stmt :: scope {
                             rhsExp = tgtTy;
                         }
                     }
+                    receiverFirst := isPropertyTarget(ctx, tree, modId, asg.target);
+                    if ctx.hasErr() { return; }
+                    pl : Place = .{};
+                    old : sema_ctx.ExprVal = .{};
+                    if receiverFirst {
+                        pl = lowerStorePlace(ctx, modId, asg.target) ?? return;
+                        old = readPlace(ctx, pl) ?? return;
+                        if ctx.builder.isDead() { return; }
+                    }
                     rhs := sema_expr.lowerExpr(ctx, asg.value, rhsExp) ?? return;
                     if rhs.diverged or ctx.builder.isDead() { return; }
-                    pl := lowerPlace(ctx, asg.target) ?? {
-                        if !ctx.hasErr() { ctx.setErrAt(modId, asg.target, "invalid assignment target"); }
-                        return;
-                    };
-                    if pl.kind == .pack_val {
-                        ctx.setErrAt(modId, asg.target, packNoRuntimeValueMsg(pl.packName));
-                        return;
+                    if !receiverFirst {
+                        pl = lowerStorePlace(ctx, modId, asg.target) ?? return;
+                        old = readPlace(ctx, pl) ?? return;
                     }
-                    if pl.isEnumVariantPayload {
-                        ctx.setErrAt(modId, asg.target, "cannot assign directly to enum variant payload; construct the variant instead");
-                        return;
-                    }
-                    if diagImmutablePlace(ctx, pl, null, modId, asg.target) { return; }
-                    old := readPlace(ctx, pl) ?? return;
                     bop := assignToBinOp(asg.op);
                     nv := sema_coerce.emitBinaryOp(ctx, bop, old, rhs, modId, nid) ?? return;
                     match tree.nodes.items[asg.target as i64].data {
