@@ -1457,6 +1457,7 @@ for src in \
     examples/errors/a-composed-channel-over-a-type-parameter-that-holds-a-dynamic-channel-is-dynamic.sx \
     examples/errors/receiver-channel-of-a-capture-over-a-narrowed-binding-comes-from-the-payload.sx \
     examples/errors/receiver-channel-of-a-narrowed-copy-comes-from-the-payload.sx \
+    examples/optionals/a-for-over-a-narrowed-binding-iterates-its-payload.sx \
     examples/generics/a-channel-binder-takes-the-empty-set-from-a-lambda-with-no-written-return.sx \
     examples/vendor/1624-vendor-sqlite-module.sx \
     examples/modules/0713-modules-json-writer.sx \
