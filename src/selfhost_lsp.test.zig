@@ -124,7 +124,11 @@ fn endSession(session: *Session) !void {
 /// The resident memory of process `pid`, in KiB.
 fn residentKiB(a: std.mem.Allocator, io: std.Io, pid: std.process.Child.Id) !u64 {
     if (@import("builtin").os.tag == .linux) {
-        const status = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "/proc/{d}/status", .{pid}), a, .limited(1 << 16));
+        const file = try std.Io.Dir.cwd().openFile(io, try std.fmt.allocPrint(a, "/proc/{d}/status", .{pid}), .{});
+        defer file.close(io);
+        // procfs gives the file a size of 0, where a positional reader stops.
+        var reader = file.readerStreaming(io, &.{});
+        const status = try reader.interface.allocRemaining(a, .limited(1 << 16));
         var lines = std.mem.splitScalar(u8, status, '\n');
         while (lines.next()) |line| {
             if (std.mem.startsWith(u8, line, "VmRSS:")) return std.fmt.parseInt(u64, std.mem.trim(u8, line["VmRSS:".len..], " \tkB"), 10);
