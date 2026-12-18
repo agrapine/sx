@@ -1819,22 +1819,45 @@ sema_ct :: scope {
             return true;
         }
 
-        // The payload that empty braces give variant `vi` of `enumTy`: the
-        // default the variant writes after its type, read where the enum is
-        // declared, else the default of the payload type `payTy`.
-        variantDefaultVal :: (self: *Evaluator, enumTy: u32, vi: u32, payTy: u32) -> EvalVal {
-            dn := sema_types.variantDefault(self.ctx, enumTy, vi) ?? return self.makeZeroValForType(payTy);
-            ei := self.ctx.enumInfoFor(enumTy)?!;
-            eModId := ei.modId;
-            eScopeId := ei.scopeId;
-            savedSub := self.currentSubst;
-            self.currentSubst = ei.subst.clone();
-            emptyEnv := List(Binding){};
-            dr := self.evalNode(eModId, eScopeId, dn, *emptyEnv);
-            self.currentSubst.items.deinit();
-            self.currentSubst = savedSub;
-            if dr.flow != .normal { return self.makeZeroValForType(payTy); }
-            return self.evalCoerceVal(dr.val, payTy);
+        // The payload that empty braces at `site` give variant `vi` of
+        // `enumTy`: the default the variant writes after its type, read where
+        // the enum is declared, else the default of the payload type `payTy`,
+        // which for a struct is the literal `payTy{}`. Null when that default
+        // fails or `payTy` has none.
+        variantDefaultVal :: (self: *Evaluator, enumTy: u32, vi: u32, payTy: u32, site: ?sema_ctx.SourceSite) -> ?EvalVal {
+            cid := self.allocCell(self.makeRawZeroValForType(payTy));
+            if dn := sema_types.variantDefault(self.ctx, enumTy, vi) {
+                ei := self.ctx.enumInfoFor(enumTy)?!;
+                eModId := ei.modId;
+                eScopeId := ei.scopeId;
+                savedSub := self.currentSubst;
+                self.currentSubst = ei.subst.clone();
+                emptyEnv := List(Binding){};
+                ok := self.initCellFromExprInPlace(cid, payTy, eModId, eScopeId, dn, *emptyEnv);
+                emptyEnv.deinit();
+                self.currentSubst.items.deinit();
+                self.currentSubst = savedSub;
+                if !ok { return null; }
+                return self.cells.items[cid];
+            }
+            tt := *self.ctx.irMod.types;
+            if tt.kindOf(payTy) == .struct_ty and !tt.types.items[payTy as i64].isInterface {
+                _ = self.ensureStructFieldsReady(payTy);
+                if msg := sema_iface.emptyLiteralError(self.ctx, payTy) {
+                    self.errMsg = msg;
+                    self.errSite = site;
+                    return null;
+                }
+                if !self.initCellFieldDefaultsInPlace(cid, payTy) { return null; }
+                return self.cells.items[cid];
+            }
+            if msg := sema_iface.defaultlessPayloadError(self.ctx, enumTy, vi, payTy) {
+                self.errMsg = msg;
+                self.errSite = site;
+                return null;
+            }
+            if !self.initCellDefaultInPlace(cid, payTy) { return null; }
+            return self.cells.items[cid];
         }
 
         makeDefaultStructVal :: (self: *Evaluator, tid: u32) -> EvalVal {
@@ -2787,7 +2810,8 @@ sema_ct :: scope {
                                 self.cells.items[v.cellId] = coercedPay;
                             }
                             if !v.boolVal and v.isEmptyBrace and vr.payload != ir_types.TYPE_VOID {
-                                out.cellId = self.allocCell(self.variantDefaultVal(dstTy, vi, vr.payload));
+                                pay := self.variantDefaultVal(dstTy, vi, vr.payload, v.braceLitSite) ?? return out;
+                                out.cellId = self.allocCell(pay);
                                 out.boolVal = true;
                                 out.isEmptyBrace = false;
                             }
@@ -3989,35 +4013,44 @@ sema_ct :: scope {
                 return true;
             }
             if tr.kind == .struct_ty and !tr.isInterface {
-                _ = self.ensureStructFieldsReady(ty);
-                siOpt := self.ctx.structInfoFor(ty);
-                fi : i64 = 0;
-                while fi < tr.fields.len and fi < self.cells.items[cellId].fields.len {
-                    fty := tr.fields.items[fi].ty;
-                    fCell := self.cells.items[cellId].fields.items[fi].cellId;
-                    usedDef := false;
-                    if si := siOpt {
-                        if fi < si.fieldDefaults.len {
-                            if defNode := si.fieldDefaults.items[fi] {
-                                siModId := si.modId;
-                                siScopeId := si.scopeId;
-                                savedSub := self.currentSubst;
-                                self.currentSubst = si.subst.clone();
-                                emptyEnv := List(Binding){};
-                                ok := self.initCellFromExprInPlace(fCell, fty, siModId, siScopeId, defNode, *emptyEnv);
-                                emptyEnv.deinit();
-                                self.currentSubst.items.deinit();
-                                self.currentSubst = savedSub;
-                                if !ok { return false; }
-                                usedDef = true;
-                            }
+                return self.initCellFieldDefaultsInPlace(cellId, ty);
+            }
+            return true;
+        }
+
+        // Builds in `cellId` the fields of struct `ty` as `ty{}` gives them:
+        // each field's written default, else the default of its type.
+        initCellFieldDefaultsInPlace :: (self: *Evaluator, cellId: i64, ty: u32) -> bool {
+            _ = self.ensureStructFieldsReady(ty);
+            tt := *self.ctx.irMod.types;
+            tr := tt.types.items[ty as i64];
+            siOpt := self.ctx.structInfoFor(ty);
+            fi : i64 = 0;
+            while fi < tr.fields.len and fi < self.cells.items[cellId].fields.len {
+                fty := tr.fields.items[fi].ty;
+                fCell := self.cells.items[cellId].fields.items[fi].cellId;
+                usedDef := false;
+                if si := siOpt {
+                    if fi < si.fieldDefaults.len {
+                        if defNode := si.fieldDefaults.items[fi] {
+                            siModId := si.modId;
+                            siScopeId := si.scopeId;
+                            savedSub := self.currentSubst;
+                            self.currentSubst = si.subst.clone();
+                            emptyEnv := List(Binding){};
+                            ok := self.initCellFromExprInPlace(fCell, fty, siModId, siScopeId, defNode, *emptyEnv);
+                            emptyEnv.deinit();
+                            self.currentSubst.items.deinit();
+                            self.currentSubst = savedSub;
+                            if !ok { return false; }
+                            usedDef = true;
                         }
                     }
-                    if !usedDef {
-                        if !self.initCellDefaultInPlace(fCell, fty) { return false; }
-                    }
-                    fi += 1;
                 }
+                if !usedDef {
+                    if !self.initCellDefaultInPlace(fCell, fty) { return false; }
+                }
+                fi += 1;
             }
             return true;
         }
@@ -12485,6 +12518,7 @@ sema_ct :: scope {
                                     strVal = vname,
                                     boolVal = hasPay,
                                     cellId = if hasPay then self.allocCell(payVal) else 0,
+                                    braceLitSite = sema_ctx.SourceSite{ modId = modId, nid = nid },
                                     isEmptyBrace = !hasPay,
                                 },
                             };
@@ -12583,8 +12617,7 @@ sema_ct :: scope {
                                                 if self.errMsg != null { return EvalResult{ flow = .failed }; }
                                             }
                                             if !hasPay and vr.payload != ir_types.TYPE_VOID {
-                                                payVal = self.variantDefaultVal(objTy, vi, vr.payload);
-                                                if self.errMsg != null { return EvalResult{ flow = .failed }; }
+                                                payVal = self.variantDefaultVal(objTy, vi, vr.payload, sema_ctx.SourceSite{ modId = modId, nid = nid }) ?? return EvalResult{ flow = .failed };
                                                 hasPay = true;
                                             }
                                             return EvalResult{
