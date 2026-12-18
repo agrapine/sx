@@ -1419,6 +1419,99 @@ sema_decl :: scope {
         return .ok(agg);
     }
 
+    // A struct constant of type `ty` from the field initializers of `block`.
+    private buildConstStructFromBlock :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, ty: u32, block: ast.NodeId, subst: *sema_ctx.TypeSubst) -> ConstAggRes {
+        tree := ctx.treeOf(modId);
+        tt := *ctx.irMod.types;
+        tr := tt.types.items[ty as i64];
+        nf := tr.fields.len;
+        agg := sir.ConstVal{ tag = .aggregate };
+        explicitSet := List(bool).withCapacity(nf);
+        defer explicitSet.deinit();
+        needsOpt := false;
+        fi : i64 = 0;
+        while fi < nf {
+            agg.elems.append(sir.ConstVal{ tag = .zeroinit });
+            explicitSet.append(false);
+            fi += 1;
+        }
+        match tree.nodes.items[block as i64].data {
+            case .block: |bkIdx| {
+                bk := tree.blocks.items[bkIdx as i64];
+                ii : u32 = 0;
+                while ii < bk.stmts.len {
+                    sn := tree.nodeIds.items[(bk.stmts.start + ii) as i64];
+                    idx : i64 = ii as i64;
+                    valN := sn;
+                    match tree.nodes.items[sn as i64].data {
+                        case .assignment: |asgIdx| {
+                            asg := tree.assignments.items[asgIdx as i64];
+                            if asg.op == .assign {
+                                match tree.nodes.items[asg.target as i64].data {
+                                    case .identifier: |idIdx| {
+                                        fnm := tree.identifiers.items[idIdx as i64].name;
+                                        fIdx := sema_types.findStructField(tt, ty, fnm) ?? return .not_const;
+                                        idx = fIdx as i64;
+                                        valN = asg.value;
+                                    }
+                                    else: {}
+                                }
+                            }
+                        }
+                        else: {}
+                    }
+                    if idx >= nf { return .not_const; }
+                    if sema_types.isStructFieldPrivate(ctx, ty, idx as u32, modId) {
+                        ctx.setErrAt(modId, valN, "field is private to its declaring file");
+                        return .not_const;
+                    }
+                    explicitSet.items[idx] = true;
+                    match tryBuildConstAggregateWithSubst(ctx, modId, scopeId, valN, tr.fields.items[idx].ty, subst) {
+                        case .ok: |fcv| { agg.elems.items[idx] = fcv; }
+                        case .needs_opt_init: { needsOpt = true; }
+                        case .not_const: return .not_const;
+                    }
+                    ii += 1;
+                }
+            }
+            else: return .not_const;
+        }
+        fi = 0;
+        while fi < nf {
+            if !explicitSet.items[fi] {
+                filled := false;
+                if si := ctx.structInfoFor(ty) {
+                    if fi < si.fieldDefaults.len {
+                        if defN := si.fieldDefaults.items[fi] {
+                            siModId := si.modId;
+                            siScopeId := si.scopeId;
+                            defSub := si.subst.clone();
+                            defer defSub.items.deinit();
+                            match tryBuildConstAggregateWithSubst(ctx, siModId, siScopeId, defN, tr.fields.items[fi].ty, *defSub) {
+                                case .ok: |fcv| { agg.elems.items[fi] = fcv; filled = true; }
+                                case .needs_opt_init: { needsOpt = true; filled = true; }
+                                case .not_const: return .not_const;
+                            }
+                        }
+                    }
+                }
+                if !filled {
+                    if sema_iface.refuseOmittedField(ctx, modId, nid, ty, fi) {
+                        return .not_const;
+                    }
+                    match tryBuildConstDefault(ctx, tr.fields.items[fi].ty) {
+                        case .ok: |dcv| { agg.elems.items[fi] = dcv; }
+                        case .needs_opt_init: { needsOpt = true; }
+                        case .not_const: return .not_const;
+                    }
+                }
+            }
+            fi += 1;
+        }
+        if needsOpt { return .needs_opt_init; }
+        return .ok(agg);
+    }
+
     tryBuildConstAggregateWithSubst :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, ty: u32, subst: *sema_ctx.TypeSubst) -> ConstAggRes {
         tree := ctx.treeOf(modId);
         nd := tree.nodes.items[nid as i64].data;
@@ -1680,6 +1773,48 @@ sema_decl :: scope {
                         return .ok(sema_coerce.enumTagSirConst(tt, ty, tRec.variants.items[vi].tagValue));
                     }
                 }
+                case .juxtaposition: |jIdx| {
+                    jux := tree.juxtapositions.items[jIdx as i64];
+                    vnameOpt : ?string = null;
+                    match tree.nodes.items[jux.expr as i64].data {
+                        case .enum_literal: |vn| { vnameOpt = vn; }
+                        case .field_access: |faIdx| {
+                            fa := tree.fieldAccesses.items[faIdx as i64];
+                            if ot := sema_types.resolveConcreteType(ctx, modId, scopeId, fa.object, subst) {
+                                if sema_types.sameType(tt, ot, ty) { vnameOpt = fa.field; }
+                            }
+                        }
+                        else: {}
+                    }
+                    if vname := vnameOpt {
+                        vi := sema_types.findEnumVariant(tt, ty, vname) ?? return .not_const;
+                        payTy := tRec.variants.items[vi].payload;
+                        if payTy == ir_types.TYPE_VOID or jux.init_block != null { return .not_const; }
+                        pres := ConstAggRes.not_const;
+                        if tt.kindOf(payTy) == .struct_ty {
+                            pres = buildConstStructFromBlock(ctx, modId, scopeId, nid, payTy, jux.block, subst);
+                        } else {
+                            match tree.nodes.items[jux.block as i64].data {
+                                case .block: |bkIdx| {
+                                    bk := tree.blocks.items[bkIdx as i64];
+                                    if bk.stmts.len != 1 { return .not_const; }
+                                    pres = tryBuildConstAggregateWithSubst(ctx, modId, scopeId, tree.nodeIds.items[bk.stmts.start as i64], payTy, subst);
+                                }
+                                else: return .not_const;
+                            }
+                        }
+                        match pres {
+                            case .ok: |pcv| {
+                                agg := sir.ConstVal{ tag = .aggregate };
+                                agg.elems.append(sir.ConstVal{ tag = .int, intVal = tRec.variants.items[vi].tagValue });
+                                agg.elems.append(pcv);
+                                return .ok(agg);
+                            }
+                            case .needs_opt_init: return .needs_opt_init;
+                            case .not_const: return .not_const;
+                        }
+                    }
+                }
                 else: {}
             }
         }
@@ -1828,92 +1963,7 @@ sema_decl :: scope {
                 if tr.kind != .struct_ty { return .not_const; }
                 srcTy := sema_types.resolveConcreteType(ctx, modId, scopeId, jux.expr, subst) ?? return .not_const;
                 if !sema_types.sameType(tt, srcTy, ty) { return .not_const; }
-                nf := tr.fields.len;
-                agg := sir.ConstVal{ tag = .aggregate };
-                explicitSet := List(bool).withCapacity(nf);
-                defer explicitSet.deinit();
-                needsOpt := false;
-                fi : i64 = 0;
-                while fi < nf {
-                    agg.elems.append(sir.ConstVal{ tag = .zeroinit });
-                    explicitSet.append(false);
-                    fi += 1;
-                }
-                match tree.nodes.items[jux.block as i64].data {
-                    case .block: |bkIdx| {
-                        bk := tree.blocks.items[bkIdx as i64];
-                        ii : u32 = 0;
-                        while ii < bk.stmts.len {
-                            sn := tree.nodeIds.items[(bk.stmts.start + ii) as i64];
-                            idx : i64 = ii as i64;
-                            valN := sn;
-                            match tree.nodes.items[sn as i64].data {
-                                case .assignment: |asgIdx| {
-                                    asg := tree.assignments.items[asgIdx as i64];
-                                    if asg.op == .assign {
-                                        match tree.nodes.items[asg.target as i64].data {
-                                            case .identifier: |idIdx| {
-                                                fnm := tree.identifiers.items[idIdx as i64].name;
-                                                fIdx := sema_types.findStructField(tt, ty, fnm) ?? return .not_const;
-                                                idx = fIdx as i64;
-                                                valN = asg.value;
-                                            }
-                                            else: {}
-                                        }
-                                    }
-                                }
-                                else: {}
-                            }
-                            if idx >= nf { return .not_const; }
-                            if sema_types.isStructFieldPrivate(ctx, ty, idx as u32, modId) {
-                                ctx.setErrAt(modId, valN, "field is private to its declaring file");
-                                return .not_const;
-                            }
-                            explicitSet.items[idx] = true;
-                            match tryBuildConstAggregateWithSubst(ctx, modId, scopeId, valN, tr.fields.items[idx].ty, subst) {
-                                case .ok: |fcv| { agg.elems.items[idx] = fcv; }
-                                case .needs_opt_init: { needsOpt = true; }
-                                case .not_const: return .not_const;
-                            }
-                            ii += 1;
-                        }
-                    }
-                    else: return .not_const;
-                }
-                fi = 0;
-                while fi < nf {
-                    if !explicitSet.items[fi] {
-                        filled := false;
-                        if si := ctx.structInfoFor(ty) {
-                            if fi < si.fieldDefaults.len {
-                                if defN := si.fieldDefaults.items[fi] {
-                                    siModId := si.modId;
-                                    siScopeId := si.scopeId;
-                                    defSub := si.subst.clone();
-                                    defer defSub.items.deinit();
-                                    match tryBuildConstAggregateWithSubst(ctx, siModId, siScopeId, defN, tr.fields.items[fi].ty, *defSub) {
-                                        case .ok: |fcv| { agg.elems.items[fi] = fcv; filled = true; }
-                                        case .needs_opt_init: { needsOpt = true; filled = true; }
-                                        case .not_const: return .not_const;
-                                    }
-                                }
-                            }
-                        }
-                        if !filled {
-                            if sema_iface.refuseOmittedField(ctx, modId, nid, ty, fi) {
-                                return .not_const;
-                            }
-                            match tryBuildConstDefault(ctx, tr.fields.items[fi].ty) {
-                                case .ok: |dcv| { agg.elems.items[fi] = dcv; }
-                                case .needs_opt_init: { needsOpt = true; }
-                                case .not_const: return .not_const;
-                            }
-                        }
-                    }
-                    fi += 1;
-                }
-                if needsOpt { return .needs_opt_init; }
-                return .ok(agg);
+                return buildConstStructFromBlock(ctx, modId, scopeId, nid, ty, jux.block, subst);
             }
             case .array_literal: |alIdx| {
                 al := tree.arrayLiterals.items[alIdx as i64];
