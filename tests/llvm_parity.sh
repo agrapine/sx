@@ -1682,7 +1682,8 @@ for src in \
     examples/comptime/a-method-call-with-an-interface-first-parameter-borrows-the-receiver-at-compile-time.sx \
     examples/comptime/a-tuple-literal-of-names-fills-each-position-at-compile-time.sx \
     examples/comptime/memcmp-at-compile-time-compares-the-bytes-of-wider-elements.sx \
-    examples/comptime/comptime-malloc-gives-a-block-at-a-multiple-of-an-alignment-above-4096.sx; do
+    examples/comptime/comptime-malloc-gives-a-block-at-a-multiple-of-an-alignment-above-4096.sx \
+    examples/comptime/format-at-compile-time-writes-fixed-grouped-and-percent-numbers.sx; do
     rid="stage_$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     for comp in zig boot; do
         if [ "$comp" = "zig" ]; then

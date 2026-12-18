@@ -32,6 +32,224 @@ sema_ct :: scope {
     private SYNTH_ADDR_STRIDE : i64 : MAX_VM_ALLOC;
     private I64_MIN_VAL : i64 : -9223372036854775807 - 1;
 
+    private bigMulSmall :: (limbs: *List(u32), mul: u64) {
+        carry : u64 = 0;
+        i : i64 = 0;
+        while i < limbs.len {
+            p := (limbs.items[i] as u64) * mul + carry;
+            limbs.items[i] = (p & 0xFFFFFFFF) as u32;
+            carry = p >> 32;
+            i += 1;
+        }
+        while carry != 0 {
+            limbs.append((carry & 0xFFFFFFFF) as u32);
+            carry = carry >> 32;
+        }
+    }
+
+    private bigAddOne :: (limbs: *List(u32)) {
+        i : i64 = 0;
+        while i < limbs.len {
+            if limbs.items[i] != 0xFFFFFFFF {
+                limbs.items[i] += 1;
+                return;
+            }
+            limbs.items[i] = 0;
+            i += 1;
+        }
+        limbs.append(1);
+    }
+
+    private bigShift :: (limbs: *List(u32), left: bool, n: i64) {
+        words := n / 32;
+        sh := (n % 32) as u64;
+        out := List(u32).withCapacity(limbs.len + words + 1);
+        defer out.deinit();
+        if left {
+            w : i64 = 0;
+            while w < words { out.append(0); w += 1; }
+            carry : u64 = 0;
+            i : i64 = 0;
+            while i < limbs.len {
+                v := ((limbs.items[i] as u64) << sh) | carry;
+                out.append((v & 0xFFFFFFFF) as u32);
+                carry = v >> 32;
+                i += 1;
+            }
+            if carry != 0 { out.append(carry as u32); }
+        } else {
+            i := words;
+            while i < limbs.len {
+                lo := (limbs.items[i] as u64) >> sh;
+                hi : u64 = 0;
+                if sh > 0 and i + 1 < limbs.len {
+                    hi = ((limbs.items[i + 1] as u64) << (32 - sh)) & 0xFFFFFFFF;
+                }
+                out.append((lo | hi) as u32);
+                i += 1;
+            }
+        }
+        limbs.clear();
+        i : i64 = 0;
+        while i < out.len { limbs.append(out.items[i]); i += 1; }
+    }
+
+    private bigBit :: (limbs: *List(u32), b: i64) -> bool {
+        if b < 0 or b / 32 >= limbs.len { return false; }
+        return ((limbs.items[b / 32] >> ((b % 32) as u32)) & 1) != 0;
+    }
+
+    private bigAnyBitBelow :: (limbs: *List(u32), b: i64) -> bool {
+        w : i64 = 0;
+        while w < b / 32 and w < limbs.len {
+            if limbs.items[w] != 0 { return true; }
+            w += 1;
+        }
+        if b / 32 >= limbs.len or b % 32 == 0 { return false; }
+        mask := ((1 as u32) << ((b % 32) as u32)) - 1;
+        return (limbs.items[b / 32] & mask) != 0;
+    }
+
+    // The decimal digits of `limbs`, with no leading zero: "" for zero.
+    private bigToDecimal :: (limbs: *List(u32)) -> string {
+        chunks := List(u32).withCapacity(limbs.len * 2);
+        defer chunks.deinit();
+        while limbs.len > 0 and limbs.items[limbs.len - 1] == 0 { limbs.len -= 1; }
+        while limbs.len > 0 {
+            rem : u64 = 0;
+            i := limbs.len - 1;
+            while i >= 0 {
+                cur := (rem << 32) | (limbs.items[i] as u64);
+                limbs.items[i] = (cur / 1000000000) as u32;
+                rem = cur % 1000000000;
+                i -= 1;
+            }
+            chunks.append(rem as u32);
+            while limbs.len > 0 and limbs.items[limbs.len - 1] == 0 { limbs.len -= 1; }
+        }
+        out := List(u8).withCapacity(chunks.len * 9);
+        ci := chunks.len - 1;
+        while ci >= 0 {
+            tmp : [12]u8 = ---;
+            ds := strconv.formatInt(tmp[0..12], chunks.items[ci] as u64, 10) ?? "";
+            if ci != chunks.len - 1 {
+                pad := 9 - ds.len;
+                while pad > 0 { out.append('0'); pad -= 1; }
+            }
+            ir_types.appendStr(*out, ds);
+            ci -= 1;
+        }
+        out.items[0..out.len]
+    }
+
+    // The digits of `x * 10^prec` rounded half to even, as `bigToDecimal`
+    // gives them. `x` is finite and positive.
+    private fixedDigits :: (x: f64, prec: i64) -> string {
+        bits := @reinterpret(u64, x);
+        bexp := ((bits >> 52) & 0x7FF) as i64;
+        frac := bits & 0xFFFFFFFFFFFFF;
+        m := if bexp == 0 then frac else frac | 0x10000000000000;
+        e := if bexp == 0 then -1074 else bexp - 1075;
+        limbs := List(u32).withCapacity(8);
+        defer limbs.deinit();
+        limbs.append((m & 0xFFFFFFFF) as u32);
+        limbs.append((m >> 32) as u32);
+        k : i64 = 0;
+        while k < prec {
+            step := if prec - k >= 9 then 9 else prec - k;
+            mul : u64 = 1;
+            j : i64 = 0;
+            while j < step { mul *= 10; j += 1; }
+            bigMulSmall(*limbs, mul);
+            k += step;
+        }
+        if e >= 0 {
+            bigShift(*limbs, true, e);
+        } else {
+            sh := 0 - e;
+            half := bigBit(*limbs, sh - 1);
+            below := bigAnyBitBelow(*limbs, sh - 1);
+            bigShift(*limbs, false, sh);
+            if half and (below or bigBit(*limbs, 0)) { bigAddOne(*limbs); }
+        }
+        bigToDecimal(*limbs)
+    }
+
+    private appendZeros :: (buf: *List(u8), count: i64) {
+        i : i64 = 0;
+        while i < count { buf.append('0'); i += 1; }
+    }
+
+    private appendGroupedDigits :: (buf: *List(u8), digits: string, trailZeros: i64) {
+        total := digits.len + trailZeros;
+        rem := total % 3;
+        if rem == 0 { rem = 3; }
+        pos : i64 = 0;
+        while pos < total {
+            if rem == 0 {
+                buf.append(',');
+                rem = 3;
+            }
+            buf.append(if pos < digits.len then digits[pos] else '0');
+            pos += 1;
+            rem -= 1;
+        }
+    }
+
+    // `digits` followed by `trailZeros` zeros, with the last `prec` of them
+    // after the point.
+    private appendScaledDecimal :: (buf: *List(u8), negative: bool, digits: string, trailZeros: i64, prec: i64, grouped: bool) {
+        if negative { buf.append('-'); }
+        if digits.len == 0 {
+            buf.append('0');
+            if prec > 0 {
+                buf.append('.');
+                appendZeros(buf, prec);
+            }
+            return;
+        }
+        intLen := digits.len + trailZeros - prec;
+        if intLen <= 0 {
+            buf.append('0');
+            buf.append('.');
+            appendZeros(buf, 0 - intLen);
+            ir_types.appendStr(buf, digits);
+            appendZeros(buf, trailZeros);
+            return;
+        }
+        dInt := if intLen < digits.len then intLen else digits.len;
+        if grouped {
+            appendGroupedDigits(buf, digits[0..dInt], intLen - dInt);
+        } else {
+            ir_types.appendStr(buf, digits[0..dInt]);
+            appendZeros(buf, intLen - dInt);
+        }
+        if prec > 0 {
+            buf.append('.');
+            if dInt < digits.len {
+                ir_types.appendStr(buf, digits[dInt..digits.len]);
+                appendZeros(buf, trailZeros);
+            } else {
+                appendZeros(buf, prec);
+            }
+        }
+    }
+
+    private appendFixedFloat :: (buf: *List(u8), x: f64, prec: i64, grouped: bool) {
+        if x != x {
+            ir_types.appendStr(buf, "nan");
+            return;
+        }
+        negative := (@reinterpret(u64, x) >> 63) != 0;
+        v := if negative then 0.0 - x else x;
+        if v == 1.0 / 0.0 {
+            ir_types.appendStr(buf, if negative then "-inf" else "inf");
+            return;
+        }
+        digits := if v == 0.0 then "" else fixedDigits(v, prec);
+        appendScaledDecimal(buf, negative, digits, 0, prec, grouped);
+    }
+
     decodeStringLit :: (sl: ast.StringLiteral) -> string {
         if sl.form == .quoted_str {
             res := lexer.unescapeString(sl.raw);
@@ -7656,6 +7874,80 @@ sema_ct :: scope {
             false
         }
 
+        // The numeric specifier `[,][.N][f|%]` of `format`. False when
+        // `spec` is not one.
+        formatNumberSpec :: (self: *Evaluator, buf: *List(u8), spec: string, arg: EvalVal) -> bool {
+            v := if arg.kind == .any_v then self.cells.items[arg.cellId] else arg;
+            if v.kind != .int_v and v.kind != .float_v { return false; }
+            i : i64 = 0;
+            grouped := false;
+            if i < spec.len and spec[i] == ',' {
+                grouped = true;
+                i += 1;
+            }
+            precOpt : ?i64 = null;
+            if i < spec.len and spec[i] == '.' {
+                i += 1;
+                pv : i64 = 0;
+                while i < spec.len and spec[i] >= '0' and spec[i] <= '9' {
+                    pv = pv * 10 + ((spec[i] - '0') as i64);
+                    i += 1;
+                }
+                precOpt = pv;
+            }
+            mode : u8 = 0;
+            if i < spec.len and (spec[i] == 'f' or spec[i] == '%') {
+                mode = spec[i];
+                i += 1;
+            }
+            if i != spec.len or (mode == 0 and !grouped) { return false; }
+            tt := *self.ctx.irMod.types;
+            prec := precOpt ?? 6;
+            if v.kind == .float_v {
+                if mode == 0 {
+                    text := List(u8).withCapacity(32);
+                    defer text.deinit();
+                    self.formatEvalVal(*text, v);
+                    t := text.items[0..text.len];
+                    start : i64 = if t.len > 0 and t[0] == '-' then 1 else 0;
+                    end := start;
+                    while end < t.len and t[end] >= '0' and t[end] <= '9' { end += 1; }
+                    if start > 0 { buf.append('-'); }
+                    appendGroupedDigits(buf, t[start..end], 0);
+                    ir_types.appendStr(buf, t[end..t.len]);
+                    return true;
+                }
+                appendFixedFloat(buf, if mode == '%' then v.floatVal * 100.0 else v.floatVal, prec, grouped);
+                if mode == '%' { buf.append('%'); }
+                return true;
+            }
+            negative := !isValUnsigned(tt, v) and v.intVal < 0;
+            mag := if negative then (~@reinterpret(u64, v.intVal)) + 1 else @reinterpret(u64, v.intVal);
+            tmp : [24]u8 = ---;
+            digits := if mag == 0 then "" else strconv.formatInt(tmp[0..24], mag, 10) ?? "";
+            if mode == '%' {
+                appendScaledDecimal(buf, negative, digits, if mag == 0 then 0 else prec + 2, prec, grouped);
+                buf.append('%');
+                return true;
+            }
+            if mode == 0 or mag == 0 {
+                if mode != 0 and mag == 0 {
+                    appendScaledDecimal(buf, false, "", 0, prec, grouped);
+                    return true;
+                }
+                if negative { buf.append('-'); }
+                if mag == 0 { buf.append('0'); } else { appendGroupedDigits(buf, digits, 0); }
+                return true;
+            }
+            if negative { buf.append('-'); }
+            if grouped { appendGroupedDigits(buf, digits, 0); } else { ir_types.appendStr(buf, digits); }
+            if prec > 0 {
+                buf.append('.');
+                appendZeros(buf, prec);
+            }
+            true
+        }
+
         formatEvalVal :: (self: *Evaluator, buf: *List(u8), v: EvalVal) {
             tt := *self.ctx.irMod.types;
             match v.kind {
@@ -7853,7 +8145,7 @@ sema_ct :: scope {
                                     if s := strconv.formatInt(tmp[0..32], @reinterpret(u64, av.intVal), 16) {
                                         ir_types.appendStr(*buf, s);
                                     }
-                                } else {
+                                } else if !self.formatNumberSpec(*buf, spec, av) {
                                     self.formatEvalVal(*buf, av);
                                 }
                             }
