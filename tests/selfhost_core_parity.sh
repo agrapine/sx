@@ -2282,6 +2282,28 @@ for d in sorted(os.listdir("examples")):
         ):
             items.append((d, base, src, exp_dir))
 
+def first_line(text):
+    for line in text.splitlines():
+        if line.strip():
+            return line.strip()[:200]
+    return ""
+
+sweep_cpu = "aarch64" if arch == "arm64" else "x86_64"
+
+def runs_on_linux(d, bmeta):
+    want_os = bmeta.get("host_os") or ("macos" if d == "ffi-objc" else None)
+    if want_os is not None and want_os != "linux":
+        return False
+    want_arch = bmeta.get("host_arch")
+    if want_arch is not None and want_arch.replace("arm64", "aarch64") != sweep_cpu:
+        return False
+    tgt = bmeta.get("target")
+    if tgt is not None:
+        triple = {"linux": "x86_64-linux-gnu", "linux-x86": "x86_64-linux-gnu", "linux-arm": "aarch64-linux-gnu"}.get(tgt, tgt)
+        if triple.split("-", 1)[0].replace("arm64", "aarch64") != sweep_cpu:
+            return False
+    return bmeta.get("bundle") is None and bmeta.get("apk") is None
+
 def compile_one(item):
     d, base, src, exp_dir = item
     bmeta = {}
@@ -2293,22 +2315,44 @@ def compile_one(item):
             pass
     key = f"{d}__{base}"
     elf = os.path.join(elf_dir, f"{key}{sfx}")
+    linux_target = "aarch64-linux" if arch == "arm64" else "x86_64-linux"
     r = subprocess.run([sx_boot, "build-native", "--arch", arch, src, "-o", elf], capture_output=True, text=True, timeout=25)
     if r.returncode < 0 or r.returncode >= 128 or "unexpected type kind" in r.stderr or "panic:" in r.stderr.lower():
         return ("crash", d, base, r.returncode, r.stderr.strip()[:200])
-    if r.returncode != 0:
-        return ("reject", d, base, r.returncode, "")
     tgt = bmeta.get("target")
     if tgt and "linux" not in str(tgt):
         return ("skip_target", d, base, 0, "")
     if bmeta.get("compile_only"):
         return ("skip_target", d, base, 0, "")
+    restriction = None
+    if r.returncode != 0:
+        if not runs_on_linux(d, bmeta):
+            return ("skip_target", d, base, 0, "")
+        native_err = first_line(r.stderr)
+        ref_cmd = [sx_bin, "build", src, "-o", os.path.join(oracle_dir, key + ".linux")]
+        if host_os != "linux":
+            ref_cmd[2:2] = ["--target", f"{linux_target}-gnu", "--self-contained"]
+        rr = subprocess.run(ref_cmd, capture_output=True, text=True, timeout=180)
+        if rr.returncode != 0:
+            return ("reject", d, base, r.returncode, "")
+        rf = subprocess.run([sx_boot, "ir-bin", "--arch", arch, src, "-o", elf + ".sir"], capture_output=True, text=True, timeout=180)
+        if rf.returncode != 0:
+            return ("false_reject", d, base, rf.returncode, first_line(rf.stderr) or native_err)
+        # A rejection of the native backend alone is a restriction of it. The
+        # LLVM backend of sx-boot builds the program in its place, and the
+        # program runs with the others.
+        llvm_cmd = [sx_boot, "build", "--backend", "llvm", src, "-o", elf]
+        if host_os != "linux":
+            llvm_cmd[4:4] = ["--target", f"{linux_target}-gnu", "--self-contained"]
+        rl = subprocess.run(llvm_cmd, capture_output=True, text=True, timeout=180)
+        if rl.returncode != 0 or not os.path.exists(elf):
+            return ("uncovered_restriction", d, base, rl.returncode, f"native: {native_err} | llvm: {first_line(rl.stderr) or 'no output file'}")
+        restriction = native_err
     ef = os.path.join(exp_dir, base + ".exit")
     sf = os.path.join(exp_dir, base + ".stderr")
     of = os.path.join(exp_dir, base + ".stdout")
     exp_rc = int(open(ef).read().strip()) if (os.path.exists(ef) and open(ef).read().strip()) else 0
     exp_err = open(sf).read().strip() if os.path.exists(sf) else ""
-    linux_target = "aarch64-linux" if arch == "arm64" else "x86_64-linux"
     oracle_built = False
     oracle_bin = os.path.join(oracle_dir, key)
     if exp_rc != 0 or exp_err:
@@ -2333,11 +2377,17 @@ def compile_one(item):
         if os.path.exists(oracle_bin):
             return ("missing_output", d, base, 0, "sx-boot exited 0 with no output file while sx wrote one")
         return ("skip_target", d, base, 0, "")
-    return ("accept", d, base, exp_rc, open(of).read() if os.path.exists(of) else "")
+    out = open(of).read() if os.path.exists(of) else ""
+    if restriction is not None:
+        return ("restricted", d, base, exp_rc, out, restriction)
+    return ("accept", d, base, exp_rc, out)
 
 crashes = []
 invalid_accepts = []
 missing_outputs = []
+false_rejects = []
+uncovered = []
+restricted = []
 accepted = []
 rejected_count = 0
 skipped_target = 0
@@ -2351,6 +2401,13 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
             invalid_accepts.append(res)
         elif kind == "missing_output":
             missing_outputs.append(res)
+        elif kind == "false_reject":
+            false_rejects.append(res)
+        elif kind == "uncovered_restriction":
+            uncovered.append(res)
+        elif kind == "restricted":
+            restricted.append(res)
+            accepted.append(res[:5])
         elif kind == "reject":
             rejected_count += 1
         elif kind == "skip_target":
@@ -2371,6 +2428,14 @@ if invalid_accepts:
 if missing_outputs:
     for _, d, base, rc, msg in missing_outputs[:20]:
         print(f"FAIL [corpus missing output] {d}/{base}: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+if false_rejects or uncovered:
+    for _, d, base, rc, msg in false_rejects:
+        print(f"FAIL [corpus false rejection] {d}/{base}: the reference builds it, sx-boot ir-bin exit {rc}: {msg}", file=sys.stderr)
+    for _, d, base, rc, msg in uncovered:
+        print(f"FAIL [corpus native restriction without LLVM coverage] {d}/{base}: {msg}", file=sys.stderr)
+    print(f"selfhost_core_parity [{arch}]: {len(false_rejects)} false rejections, {len(uncovered)} native restrictions without LLVM coverage", file=sys.stderr)
     sys.exit(1)
 
 runner_py = """
@@ -2433,8 +2498,10 @@ if mismatches:
         print(f"FAIL [corpus/{arch}] {d}/{base}: {msg}", file=sys.stderr)
     sys.exit(1)
 
+for _, d, base, _, _, why in restricted:
+    print(f"selfhost_core_parity [{arch}]: native restriction, run with the LLVM backend: {d}/{base}: {why}")
 print(
     f"selfhost_core_parity [{arch}]: corpus sweep OK "
-    f"(checked={len(items)}, accepted={len(accepted)}, rejected={rejected_count}, skipped_target={skipped_target}, 0 crashes, 0 invalid accepts, 0 missing outputs, 0 mismatches)"
+    f"(checked={len(items)}, accepted={len(accepted)}, native restrictions run on LLVM={len(restricted)}, rejected by both={rejected_count}, skipped_target={skipped_target}, 0 crashes, 0 false rejections, 0 invalid accepts, 0 missing outputs, 0 mismatches)"
 )
 PY
