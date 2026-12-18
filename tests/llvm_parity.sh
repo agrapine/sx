@@ -452,7 +452,9 @@ for diag_src in \
     examples/diagnostics/inferred-return-of-an-inlined-comptime-body-refuses-an-untyped-value.sx \
     examples/diagnostics/inferred-return-of-a-pack-instance-refuses-an-untyped-value.sx \
     examples/diagnostics/a-void-method-result-binds-no-name-in-an-instance-that-binds-void.sx \
-    examples/diagnostics/try-of-a-missing-namespace-member-reports-the-member.sx; do
+    examples/diagnostics/try-of-a-missing-namespace-member-reports-the-member.sx \
+    examples/diagnostics/an-optional-chain-reads-no-field-of-a-slice-payload.sx \
+    examples/diagnostics/force-unwrap-of-an-index-into-an-optional-variable-is-refused.sx; do
     set +e
     zig_diag="$("$SX_BIN" ir-bin --target aarch64-apple-macos "$diag_src" -o "$work/boot_diag.sir" 2>&1 | \
         awk '/^error: /{msg=substr($0,8)} /^  --> /{print substr($0,7) ": error: " msg}')"
@@ -1462,6 +1464,19 @@ for src in \
     examples/errors/receiver-channel-of-a-capture-over-a-narrowed-binding-comes-from-the-payload.sx \
     examples/errors/receiver-channel-of-a-narrowed-copy-comes-from-the-payload.sx \
     examples/optionals/a-for-over-a-narrowed-binding-iterates-its-payload.sx \
+    examples/optionals/0907-optionals-accessor-through-chain.sx \
+    examples/optionals/0915-optional-chain-array-field-index.sx \
+    examples/optionals/0929-optionals-narrowing-member-access.sx \
+    examples/optionals/2902-optionals-narrow-integer-null-in-spare-high-bit.sx \
+    examples/optionals/2904-optionals-narrow-integer-store-writes-its-storage-word.sx \
+    examples/optionals/an-optional-converts-its-payload-where-the-optional-stores-it.sx \
+    examples/optionals/optional-to-optional-conversion-copies-payload.sx \
+    examples/optionals/a-property-setter-through-a-forced-optional-writes-its-stored-payload.sx \
+    examples/optionals/an-optional-chain-getter-reads-a-copy-of-the-payload.sx \
+    examples/optionals/an-index-into-an-optional-array-reads-the-array-before-the-index.sx \
+    examples/types/narrowed-optional-method-receiver.sx \
+    examples/comptime/a-compound-property-store-evaluates-its-receiver-before-its-value.sx \
+    examples/comptime/a-property-setter-on-a-method-call-receiver-calls-the-method-once.sx \
     examples/generics/a-channel-binder-takes-the-empty-set-from-a-lambda-with-no-written-return.sx \
     examples/vendor/1624-vendor-sqlite-module.sx \
     examples/modules/0713-modules-json-writer.sx \
@@ -1581,6 +1596,20 @@ for src in \
     bout="$("$work/rt_boot_${rid}")" || brc=$?
     if [ "$zout" != "$bout" ] || [ "$zrc" != "$brc" ]; then
         echo "FAIL sx-boot runtime parity [$src]: zig=$zout (exit $zrc) boot=$bout (exit $brc)" >&2
+        exit 1
+    fi
+    rt_ok=$((rt_ok + 1))
+done
+
+# A warning renders as the Zig compiler renders it.
+for src in \
+    examples/errors/receiver-channel-of-a-narrowed-copy-comes-from-the-payload.sx \
+    examples/optionals/force-unwrap-of-a-narrowed-binding-initializing-an-inferred-declaration-warns.sx; do
+    rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
+    SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/warn_zig_${rid}" 2> "$work/warn_zig_${rid}.err" >/dev/null
+    SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --no-cache "$src" -o "$work/warn_boot_${rid}" 2> "$work/warn_boot_${rid}.err" >/dev/null
+    if ! diff -u <(grep -v '^compiled: ' "$work/warn_zig_${rid}.err") <(grep -v '^compiled: ' "$work/warn_boot_${rid}.err") >&2; then
+        echo "FAIL sx-boot warning parity [$src]: stderr differs from Zig" >&2
         exit 1
     fi
     rt_ok=$((rt_ok + 1))

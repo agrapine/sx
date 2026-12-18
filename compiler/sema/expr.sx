@@ -1702,13 +1702,13 @@ sema_expr :: scope {
     }
 
     // The element type of `o[i]` when `o` is an optional, not narrowed here,
-    // over a slice or a pointer to an array or slice.
-    private optIndexElemType :: (ctx: *sema_ctx.SemaCtx, modId: u32, objNode: ast.NodeId) -> ?u32 {
+    // over an array, a slice, or a pointer to an array or slice.
+    optIndexElemType :: (ctx: *sema_ctx.SemaCtx, modId: u32, objNode: ast.NodeId) -> ?u32 {
         tt := *ctx.irMod.types;
         ot := sema_call.inferTypeOfExpr(ctx, modId, ctx.fnState.scopeId, objNode, *ctx.fnState.subst) ?? return null;
         if tt.kindOf(ot) != .optional { return null; }
         ch := tt.types.items[ot].elemTy;
-        if tt.kindOf(ch) == .slice { return tt.types.items[ch].elemTy; }
+        if tt.kindOf(ch) == .slice or tt.kindOf(ch) == .array { return tt.types.items[ch].elemTy; }
         if tt.kindOf(ch) == .pointer {
             pt := tt.types.items[ch].elemTy;
             if tt.kindOf(pt) == .array or tt.kindOf(pt) == .slice { return tt.types.items[pt].elemTy; }
@@ -1739,6 +1739,10 @@ sema_expr :: scope {
         if tt.kindOf(chTy) == .pointer {
             pt := tt.types.items[chTy].elemTy;
             if tt.kindOf(pt) == .slice { base = ctx.builder.load(pt, base); }
+        } else if tt.kindOf(chTy) == .array {
+            slot := ctx.builder.alloca(chTy);
+            ctx.builder.store(slot, base, chTy);
+            base = slot;
         }
         idxVal := lowerExpr(ctx, ix.index, null) ?? return null;
         if idxVal.diverged or ctx.builder.isDead() { return idxVal; }
@@ -2451,36 +2455,25 @@ sema_expr :: scope {
             }
             chTy := ctx.irMod.types.types.items[ov.ty as i64].elemTy;
             derefTy := if ctx.irMod.types.kindOf(chTy) == .pointer then ctx.irMod.types.types.items[chTy as i64].elemTy else chTy;
-            fIdx := sema_types.findStructField(*ctx.irMod.types, derefTy, fa.field) ?? {
-                ctx.setErrAt(modId, nid, concat("unknown field in '?.': ", fa.field));
-                return null;
-            };
-            if sema_types.isStructFieldPrivate(ctx, derefTy, fIdx, modId) {
-                ctx.setErrAt(modId, nid, concat("field '", concat(fa.field, "' is private to its declaring file")));
+            if ctx.irMod.types.kindOf(derefTy) != .struct_ty and ctx.irMod.types.kindOf(derefTy) != .union_ty {
+                ctx.setErrAt(modId, nid, concat("field '", concat(fa.field, concat("' not found on type '", concat(ctx.irMod.types.formatTypeName(derefTy), "'")))));
                 return null;
             }
-            fTy := ctx.irMod.types.types.items[derefTy as i64].fields.items[fIdx as i64].ty;
-            resOptTy := if ctx.irMod.types.kindOf(fTy) == .optional then fTy else ctx.irMod.types.optionalOf(fTy);
             has := ctx.builder.optionalHasValue(ov.ref);
             noTys : [0]u32 = .[];
             noArgs : [0]u32 = .[];
-            mTys : [1]u32 = .[ resOptTy ];
             someBlk := ctx.builder.appendBlock(ctx.nextBlockName("optf_some"), noTys[0..0]);
             noneBlk := ctx.builder.appendBlock(ctx.nextBlockName("optf_none"), noTys[0..0]);
-            mergeBlk := ctx.builder.appendBlock(ctx.nextBlockName("optf_merge"), mTys[0..1]);
             ctx.builder.condBr(has, someBlk, noArgs[0..0], noneBlk, noArgs[0..0]);
 
             ctx.builder.switchToBlock(someBlk);
-            inner := ctx.builder.optionalUnwrap(chTy, ov.ref);
-            fv : u32 = 0;
-            if ctx.irMod.types.kindOf(chTy) == .pointer {
-                pF := ctx.irMod.types.pointerTo(fTy);
-                gep := ctx.builder.structGep(pF, inner, fIdx, derefTy);
-                fv = ctx.builder.load(fTy, gep);
-            } else {
-                fv = ctx.builder.structGet(fTy, inner, fIdx, derefTy);
-            }
-            wrapped := if sema_types.sameType(*ctx.irMod.types, fTy, resOptTy) then fv else ctx.builder.optionalWrap(resOptTy, fv);
+            payload := sema_ctx.ExprVal{ ref = ctx.builder.optionalUnwrap(chTy, ov.ref), ty = chTy };
+            fv := lowerFieldAccessOnVal(ctx, payload, fa, modId, nid) ?? return null;
+            if fv.diverged or ctx.builder.isDead() { return fv; }
+            resOptTy := if ctx.irMod.types.kindOf(fv.ty) == .optional then fv.ty else ctx.irMod.types.optionalOf(fv.ty);
+            mTys : [1]u32 = .[ resOptTy ];
+            mergeBlk := ctx.builder.appendBlock(ctx.nextBlockName("optf_merge"), mTys[0..1]);
+            wrapped := if sema_types.sameType(*ctx.irMod.types, fv.ty, resOptTy) then fv.ref else ctx.builder.optionalWrap(resOptTy, fv.ref);
             sArgs : [1]u32 = .[ wrapped ];
             ctx.builder.br(mergeBlk, sArgs[0..1]);
 
