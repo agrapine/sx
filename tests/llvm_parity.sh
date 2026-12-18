@@ -1486,6 +1486,10 @@ for src in \
     examples/comptime/a-type-function-call-is-a-type-value.sx \
     examples/comptime/a-type-function-instance-over-a-later-group-s-type-types-a-parameter.sx \
     examples/comptime/run-waits-for-a-later-group-to-declare-a-type-a-callee-s-type-function-parameter-builds-on.sx \
+    examples/packs/0531-packs-pack-value-projection.sx \
+    examples/packs/0532-packs-pack-spread-call.sx \
+    examples/packs/0540-packs-pack-type-arg-spread.sx \
+    examples/packs/0542-packs-mapper-projection-spread.sx \
     "$work/boot_rt_checks.sx"; do
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/rt_zig_${rid}" >/dev/null
