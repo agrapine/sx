@@ -1044,7 +1044,7 @@ def linux_target(value):
 
 
 def sweep_exclusion(category, cfg, cpu):
-    """Why the sweep does not build an example as a Linux program of `cpu`, or None."""
+    """Why the expected files of an example do not hold what a Linux program of `cpu` observes, or None."""
     want_os = cfg.get("host_os") or category_host_os(category)
     if want_os is not None and want_os != "linux":
         return f"{want_os}-host only"
@@ -1073,13 +1073,22 @@ def sweep_classify(tools, category, name, src, exp_dir):
             pass
     key = f"{category}__{name}"
     elf = os.path.join(tools.elf_dir, f"{key}.{tools.arch}")
-    triple = f"{tools.cpu()}-linux-gnu"
-    if cfg.get("target") is not None and linux_target(cfg["target"]):
-        triple = expand_target(cfg["target"])
     compile_only = bool(cfg.get("compile_only"))
 
     def outcome(kind, detail="", code=0, **kw):
         return SweepOutcome(kind, category, name, detail, code, **kw)
+
+    r = tools.run([tools.sx_boot, "build-native", "--arch", tools.arch, src, "-o", elf], 25)
+    if r.returncode < 0 or r.returncode >= 128 or "unexpected type kind" in r.stderr or "panic:" in r.stderr.lower():
+        return outcome("crash", r.stderr.strip()[:200], r.returncode)
+    why = sweep_exclusion(category, cfg, tools.cpu())
+    if why is not None:
+        return outcome("skip", why)
+    triple = expand_target(cfg["target"]) if cfg.get("target") is not None else f"{tools.cpu()}-linux-gnu"
+    exp_raw = read_text(os.path.join(exp_dir, name + ".exit"))
+    exp_rc = int(exp_raw.strip()) if exp_raw and exp_raw.strip() else 0
+    exp_err = (read_text(os.path.join(exp_dir, name + ".stderr")) or "").strip()
+    exp_out = read_text(os.path.join(exp_dir, name + ".stdout")) or ""
 
     def reference_build(out):
         cmd = [tools.reference, "build", src, "-o", out]
@@ -1091,18 +1100,8 @@ def sweep_classify(tools, category, name, src, exp_dir):
     # program of it, so no link or C source of the program takes part.
     compile_flags = target_flags({**cfg, "target": triple})
 
-    r = tools.run([tools.sx_boot, "build-native", "--arch", tools.arch, src, "-o", elf], 25)
-    if r.returncode < 0 or r.returncode >= 128 or "unexpected type kind" in r.stderr or "panic:" in r.stderr.lower():
-        return outcome("crash", r.stderr.strip()[:200], r.returncode)
-    exp_raw = read_text(os.path.join(exp_dir, name + ".exit"))
-    exp_rc = int(exp_raw.strip()) if exp_raw and exp_raw.strip() else 0
-    exp_err = (read_text(os.path.join(exp_dir, name + ".stderr")) or "").strip()
-    exp_out = read_text(os.path.join(exp_dir, name + ".stdout")) or ""
-    why = sweep_exclusion(category, cfg, tools.cpu())
     restriction = None
     if r.returncode != 0:
-        if why is not None:
-            return outcome("skip", why)
         native_err = first_line(r.stderr)
         if compile_only:
             ref = tools.run([tools.reference, "ir", src, "--opt", "0"] + compile_flags)
@@ -1135,11 +1134,7 @@ def sweep_classify(tools, category, name, src, exp_dir):
             return outcome("uncovered_restriction",
                            f"native: {native_err} | llvm: {first_line(cover.stderr) or 'no output file'}", cover.returncode)
         restriction = f"{native_err} | the LLVM backend builds it for {triple}, and the VM runs it"
-    if cfg.get("target") is not None and not linux_target(cfg["target"]):
-        return outcome("skip", f"target {cfg['target']} is not a Linux target")
     if compile_only:
-        if why is not None:
-            return outcome("skip", why)
         if exp_rc != 0 or exp_err:
             rp = tools.run([tools.reference, "ir", src, "--opt", "0"] + compile_flags)
             if rp.returncode != 0:
@@ -1360,6 +1355,9 @@ def self_test(args):
         check(o.kind == "reject", "an error that the reference reports after ir-bin is a rejection of both compilers")
         o = sweep("native-reject", "basic/runs-on-another-host-only.sx")
         check(o.kind == "skip" and o.detail == "windows-host only", "the sweep skips a host-gated example with its reason")
+        o = sweep("none", "basic/runs-on-another-host-only.sx")
+        check(o.kind == "skip" and o.detail == "windows-host only" and not o.runs,
+              "the sweep skips a host-gated example that the native backend builds")
         o = sweep("none", "basic/is-compiled-and-not-run.sx")
         check(o.kind == "skip" and o.detail.startswith("compile_only"), "the sweep does not run a compile_only example")
         o = sweep("reject-valid", "basic/is-compiled-and-not-run.sx")
