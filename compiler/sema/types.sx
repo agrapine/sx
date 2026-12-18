@@ -2486,6 +2486,7 @@ sema_types :: scope {
             fieldsReady = false,
             isBodyLocal = isBodyLocal,
             inheritedLocals = inhLocals,
+            declFid = if isBodyLocal then ctx.fnState.fid else null,
         });
         ctx.typeToStruct.put(sema_ctx.SemaCtx.u32Key(tid), sIdx);
 
@@ -2761,18 +2762,85 @@ sema_types :: scope {
         return buf.items;
     }
 
-    private allocAnonEnum :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nodeId: ast.NodeId, enumName: string, tagTy: u32, isFlags: bool, layoutTy: ?u32, elseName: ?string, variants: []sir.VariantRec, mapKey: string) -> u32 {
+    private allocAnonEnum :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nodeId: ast.NodeId, enumName: string, tagTy: u32, isFlags: bool, layoutTy: ?u32, elseName: ?string, variants: []sir.VariantRec, mapKey: string, subst: *sema_ctx.TypeSubst) -> u32 {
         tt := *ctx.irMod.types;
         tid := tt.createNominalEnum(enumName, tagTy, isFlags, layoutTy);
         eIdx := ctx.enumInfos.len as u32;
+        isBodyLocal := ctx.fnState.active and ctx.fnState.modId == modId;
         ctx.enumInfos.append(sema_ctx.EnumTypeInfo{
             tid = tid, modId = modId, scopeId = scopeId, nodeId = nodeId,
             elseName = elseName, variantsReady = true, isAnon = true,
+            subst = subst.clone(),
+            isBodyLocal = isBodyLocal,
+            inheritedLocals = if isBodyLocal then ctx.snapshotNonValueLocals() else List(sema_ctx.LocalVar){},
+            declFid = if isBodyLocal then ctx.fnState.fid else null,
         });
         ctx.typeToEnum.put(sema_ctx.SemaCtx.u32Key(tid), eIdx);
         tt.setEnumVariants(tid, variants);
         ctx.anonEnumMap.put(mapKey, tid);
         return tid;
+    }
+
+    // Whether `name` is the `else` member of enum `ty`.
+    isElseMember :: (ctx: *sema_ctx.SemaCtx, ty: u32, name: string) -> bool {
+        if ctx.irMod.types.kindOf(ty) != .enum_ty { return false; }
+        ei := ctx.enumInfoFor(ty) ?? return false;
+        en := ei.elseName ?? return false;
+        return slice.equal(en, name);
+    }
+
+    // The refusal of the else member `name` of `ty` spelled without its value.
+    bareElseMemberMessage :: (ctx: *sema_ctx.SemaCtx, ty: u32, name: string) -> string {
+        return concat("'", concat(name, concat("' takes the value it names: ", concat(ctx.irMod.types.formatTypeName(ty), concat(".", concat(name, "(v)"))))));
+    }
+
+    // The payload defaults the enum declaration `nodeId` writes, one per
+    // variant. Null when `nodeId` is no enum declaration.
+    enumVariantDefaults :: (ctx: *sema_ctx.SemaCtx, modId: u32, nodeId: ast.NodeId) -> ?ast.SliceRange {
+        tree := ctx.treeOf(modId);
+        match tree.nodes.items[nodeId].data {
+            case .enum_decl: |idx| return tree.enumDecls.items[idx].variant_defaults;
+            else: return null;
+        }
+    }
+
+    // The payload default variant `vi` of enum `ty` writes after its type.
+    variantDefault :: (ctx: *sema_ctx.SemaCtx, ty: u32, vi: u32) -> ?ast.NodeId {
+        ei := ctx.enumInfoFor(ty) ?? return null;
+        defaults := enumVariantDefaults(ctx, ei.modId, ei.nodeId) ?? return null;
+        if vi >= defaults.len { return null; }
+        return ctx.treeOf(ei.modId).optNodeIds.items[(defaults.start + vi) as i64];
+    }
+
+    // The part of an anonymous enum's key its payload defaults give: two
+    // enums of one shape are distinct types when they write other defaults.
+    anonEnumDefaultsKey :: (ctx: *sema_ctx.SemaCtx, modId: u32, nodeId: ast.NodeId, subst: *sema_ctx.TypeSubst) -> string {
+        tree := ctx.treeOf(modId);
+        defaults := enumVariantDefaults(ctx, modId, nodeId) ?? return "";
+        writes := false;
+        di : u32 = 0;
+        while di < defaults.len {
+            if tree.optNodeIds.items[(defaults.start + di) as i64] != null { writes = true; }
+            di += 1;
+        }
+        if !writes { return ""; }
+        buf := List(u8).withCapacity(32);
+        ir_types.appendStr(*buf, "|ad:");
+        ir_types.appendU32(*buf, modId);
+        di = 0;
+        while di < defaults.len {
+            buf.append(',');
+            if dn := tree.optNodeIds.items[(defaults.start + di) as i64] {
+                ir_types.appendU32(*buf, dn);
+            } else {
+                buf.append('-');
+            }
+            di += 1;
+        }
+        if subst.items.len > 0 {
+            _ = appendSubstKey(ctx, *buf, subst, false);
+        }
+        return buf.items;
     }
 
     internAnonEnum :: (
@@ -2786,13 +2854,15 @@ sema_types :: scope {
         layoutTy: ?u32,
         elseName: ?string,
         variants: []sir.VariantRec,
+        defaultsKey: string,
+        subst: *sema_ctx.TypeSubst,
     ) -> u32 {
         tt := *ctx.irMod.types;
-        shapeKey := buildAnonEnumKey(tt, tagTy, isFlags, layoutTy, elseName, variants, false);
+        shapeKey := concat(buildAnonEnumKey(tt, tagTy, isFlags, layoutTy, elseName, variants, false), defaultsKey);
         if existing := ctx.anonEnumMap.get(shapeKey) {
             return existing;
         }
-        tid := allocAnonEnum(ctx, modId, scopeId, nodeId, enumName, tagTy, isFlags, layoutTy, elseName, variants, shapeKey);
+        tid := allocAnonEnum(ctx, modId, scopeId, nodeId, enumName, tagTy, isFlags, layoutTy, elseName, variants, shapeKey, subst);
         hasNonCanon := false;
         if lt := layoutTy { if tt.canonicalOf(lt) != lt { hasNonCanon = true; } }
         ci : i64 = 0;
@@ -2801,7 +2871,7 @@ sema_types :: scope {
             ci += 1;
         }
         if hasNonCanon {
-            canonKey := buildAnonEnumKey(tt, tagTy, isFlags, layoutTy, elseName, variants, true);
+            canonKey := concat(buildAnonEnumKey(tt, tagTy, isFlags, layoutTy, elseName, variants, true), defaultsKey);
             if existingCanon := ctx.anonEnumMap.get(canonKey) {
                 tt.types.items[tid as i64].canonicalTy = tt.canonicalOf(existingCanon);
             } else {
@@ -2815,7 +2885,7 @@ sema_types :: scope {
                     cVars.append(sir.VariantRec{ name = v.name, payload = tt.canonicalOf(v.payload), tagValue = v.tagValue });
                     ci += 1;
                 }
-                tt.types.items[tid as i64].canonicalTy = allocAnonEnum(ctx, modId, scopeId, nodeId, enumName, tagTy, isFlags, cLayout, elseName, cVars.items, canonKey);
+                tt.types.items[tid as i64].canonicalTy = allocAnonEnum(ctx, modId, scopeId, nodeId, enumName, tagTy, isFlags, cLayout, elseName, cVars.items, canonKey, subst);
             }
         }
         return tid;
@@ -2878,9 +2948,17 @@ sema_types :: scope {
             }
         }
 
-        if ed.else_name != null and !ctx.irMod.types.isInt(tagTy) {
-            ctx.setErrAt(modId, nodeId, "'else' member can only be used for integer enums");
-            return null;
+        if ed.else_name != null {
+            carriesPayload := false;
+            pi : u32 = 0;
+            while pi < ed.variant_types.len {
+                if tree.optNodeIds.items[(ed.variant_types.start + pi) as i64] != null { carriesPayload = true; }
+                pi += 1;
+            }
+            if carriesPayload or layoutTy != null or !ctx.irMod.types.isInt(tagTy) {
+                ctx.setErrAt(modId, nodeId, "'else' member can only be used for integer enums");
+                return null;
+            }
         }
 
         tid : u32 = 0;
@@ -2891,6 +2969,7 @@ sema_types :: scope {
                 ctx.declToType.put(key, tid);
             }
             eIdx = ctx.enumInfos.len as u32;
+            isBodyLocal := ctx.fnState.active and ctx.fnState.modId == modId;
             ctx.enumInfos.append(sema_ctx.EnumTypeInfo{
                 tid = tid,
                 modId = modId,
@@ -2898,6 +2977,10 @@ sema_types :: scope {
                 nodeId = nodeId,
                 elseName = ed.else_name,
                 variantsReady = false,
+                subst = subst.clone(),
+                isBodyLocal = isBodyLocal,
+                inheritedLocals = if isBodyLocal then ctx.snapshotNonValueLocals() else List(sema_ctx.LocalVar){},
+                declFid = if isBodyLocal then ctx.fnState.fid else null,
             });
             ctx.typeToEnum.put(sema_ctx.SemaCtx.u32Key(tid), eIdx);
         }
@@ -2981,7 +3064,7 @@ sema_types :: scope {
             vi += 1;
         }
         if isAnon {
-            tid = internAnonEnum(ctx, modId, scopeId, nodeId, enumName, tagTy, ed.is_flags, layoutTy, ed.else_name, variants.items);
+            tid = internAnonEnum(ctx, modId, scopeId, nodeId, enumName, tagTy, ed.is_flags, layoutTy, ed.else_name, variants.items, anonEnumDefaultsKey(ctx, modId, nodeId, subst), subst);
             variants.deinit();
             shallowTypeRefDepth = savedShallow;
             if ownsPending and typeAliasDepth == 0 and shallowTypeRefDepth == 0 {
@@ -3676,6 +3759,7 @@ sema_types :: scope {
                 fieldsReady = true,
                 isBodyLocal = isBodyLocal,
                 inheritedLocals = inhLocals,
+                declFid = if isBodyLocal then ctx.fnState.fid else null,
             });
             ctx.typeToStruct.put(sema_ctx.SemaCtx.u32Key(tid), sIdx);
             registerUntypedFieldStruct(ctx, tid, modId, scopeId, nodeId, subst, fieldMembers, untypedCount, true);
@@ -3742,6 +3826,7 @@ sema_types :: scope {
             fieldsReady = true,
             isBodyLocal = isBodyLocal,
             inheritedLocals = inhLocals,
+            declFid = if isBodyLocal then ctx.fnState.fid else null,
         });
         ctx.typeToStruct.put(sema_ctx.SemaCtx.u32Key(tid), sIdx);
         return tid;
@@ -4607,12 +4692,28 @@ sema_types :: scope {
 
             pIsType := isTypeParamKind(ctx, fnDecl.modId, fnDecl.scopeId, p, *fnSub);
             pIsInferred := false;
+            sigilName : ?string = null;
             match fnTree.nodes.items[p.type_expr as i64].data {
                 case .inferred_type: { pIsInferred = true; }
+                case .type_expr: |tIdx| {
+                    te := fnTree.typeExprs.items[tIdx as i64];
+                    if te.binder == .sigil_binder and !p.is_comptime { sigilName = te.name; }
+                }
                 else: {}
             }
 
-            if pIsType {
+            if sn := sigilName {
+                // A type function binds the type parameter a `name: $T`
+                // parameter introduces to its argument, a type.
+                tid := resolveConcreteType(ctx, argMod, argScope, argNode, argSub) ?? {
+                    fnSub.items.deinit();
+                    return null;
+                };
+                fnSub.bindType(sn, tid);
+                argVals.append(.type_v(tid));
+                argParamNames.append(sn);
+                argParamTys.append(ir_types.TYPE_TYPE_VALUE);
+            } else if pIsType {
                 tid := resolveConcreteType(ctx, argMod, argScope, argNode, argSub) ?? {
                     fnSub.items.deinit();
                     return null;
