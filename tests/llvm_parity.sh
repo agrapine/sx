@@ -1477,6 +1477,19 @@ for src in \
     examples/generics/a-subslice-argument-binds-a-slice-parameter-to-its-element.sx \
     examples/protocols/a-compile-time-re-erasure-dispatches-through-the-vtable-it-finds.sx \
     examples/comptime/comptime-memcpy-respects-array-element-stride.sx \
+    examples/comptime/a-pointer-to-a-narrow-union-member-at-compile-time-reads-its-own-bytes-after-a-wider-store.sx \
+    examples/comptime/a-store-through-a-pointer-to-a-narrow-union-member-at-compile-time-keeps-the-wider-bytes.sx \
+    examples/comptime/a-pointer-into-a-union-member-at-compile-time-reads-at-its-offset-after-another-member-is-stored.sx \
+    examples/comptime/a-pointer-into-a-union-member-at-compile-time-stays-on-its-storage-when-the-whole-union-is-assigned.sx \
+    examples/comptime/a-promoted-union-member-store-at-compile-time-keeps-the-bytes-around-it.sx \
+    examples/comptime/a-union-literal-at-compile-time-can-name-two-members-of-one-anonymous-arm.sx \
+    examples/comptime/an-index-store-through-a-slice-of-a-union-member-at-compile-time-writes-its-own-bytes-after-another-member-is-stored.sx \
+    examples/comptime/an-interface-or-any-that-borrows-a-union-member-at-compile-time-reads-its-own-bytes-after-another-member-is-stored.sx \
+    examples/comptime/a-pointer-taken-from-a-slice-of-a-union-member-at-compile-time-writes-its-own-bytes-after-another-member-is-stored.sx \
+    examples/comptime/a-pointer-to-a-union-member-at-compile-time-keeps-its-member-type-after-another-member-is-stored.sx \
+    examples/comptime/a-field-of-an-any-over-a-union-at-compile-time-reads-its-member-after-another-member-is-stored.sx \
+    examples/comptime/an-interface-value-from-a-pointer-to-a-union-member-at-compile-time-borrows-the-member-after-a-pointer-member-is-stored.sx \
+    examples/types/0194-types-union-literal-init.sx \
     examples/comptime/any-to-string-renders-a-string-and-a-float-at-compile-time.sx \
     examples/comptime/a-union-member-read-at-compile-time-gives-the-bytes-another-member-wrote.sx \
     examples/comptime/an-address-of-a-narrow-union-member-at-compile-time-keeps-the-wider-bytes.sx \
@@ -1488,6 +1501,7 @@ for src in \
     examples/comptime/a-property-setter-at-compile-time-evaluates-its-receiver-before-its-value.sx \
     examples/comptime/a-field-store-at-compile-time-evaluates-its-value-then-its-target-once.sx \
     examples/comptime/a-property-setter-on-a-union-member-at-compile-time-can-take-its-value-from-another-member.sx \
+    examples/comptime/a-field-an-index-or-a-slice-of-a-null-checked-optional-at-compile-time-reaches-its-payload.sx \
     examples/comptime/2941-comptime-type-function-output-prints-on-every-run.sx \
     examples/comptime/a-type-function-call-is-a-type-value.sx \
     examples/comptime/a-type-function-instance-over-a-later-group-s-type-types-a-parameter.sx \
@@ -1538,6 +1552,66 @@ for src in \
     rt_ok=$((rt_ok + 1))
 done
 
+# A `@run` calls a C function of the process that runs the compiler.
+for src in \
+    examples/comptime/a-run-calls-a-c-function-with-three-fixed-arguments-and-a-variadic-one.sx \
+    examples/comptime/a-run-of-a-shell-command-whose-child-the-kernel-reaped-raises-nochild.sx \
+    examples/comptime/a-run-binds-a-c-string-that-a-c-function-gives-as-an-optional.sx; do
+    base="$(basename "$src" .sx)"
+    rid="$(printf '%s' "$base" | tr '/.-' '___')"
+    want_out="$(cat "examples/comptime/expected/${base}.stdout")"
+    want_err="$(cat "examples/comptime/expected/${base}.stderr")"
+    want_rc="$(cat "examples/comptime/expected/${base}.exit")"
+    for comp in zig boot; do
+        if [ "$comp" = "zig" ]; then
+            SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build --opt 0 "$src" -o "$work/host_${comp}_${rid}" >/dev/null
+        else
+            SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --no-cache --opt 0 "$src" -o "$work/host_${comp}_${rid}" >/dev/null
+        fi
+        set +e
+        got_out="$("$work/host_${comp}_${rid}" 2> "$work/host_${comp}_${rid}.err")"
+        got_rc=$?
+        set -e
+        got_err="$(cat "$work/host_${comp}_${rid}.err")"
+        if [ "$got_out" != "$want_out" ] || [ "$got_err" != "$want_err" ] || [ "$got_rc" != "$want_rc" ]; then
+            echo "FAIL host call [$src] ($comp): rc=$got_rc out=$got_out err=$got_err" >&2
+            exit 1
+        fi
+    done
+    rt_ok=$((rt_ok + 1))
+done
+for spec in \
+    "examples/comptime/a-run-that-passes-a-float-to-a-c-function-fails.sx|comptime extern call \`printf\`: argument 2 has no host form" \
+    "examples/diagnostics/2178-diagnostics-body-local-run-execution-bail.sx|symbol \`no_such_sx_comptime_sym\` not found via dlsym"; do
+    IFS='|' read -r src want <<< "$spec"
+    rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
+    if SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --no-cache "$src" -o "$work/host_bad_${rid}" 2> "$work/host_bad_${rid}.err"; then
+        echo "FAIL host call [$src]: sx-boot built it" >&2
+        exit 1
+    fi
+    if ! grep -qF "$want" "$work/host_bad_${rid}.err"; then
+        echo "FAIL host call [$src]: want \"$want\", got: $(cat "$work/host_bad_${rid}.err")" >&2
+        exit 1
+    fi
+    rt_ok=$((rt_ok + 1))
+done
+# A statically linked compiler has no dynamic loader: its `@run` finds no C function.
+if [ "$HOST_OS" = "Linux" ]; then
+    static_arch="x86_64"
+    if [ "$(uname -m)" = "aarch64" ]; then static_arch="arm64"; fi
+    SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build-native --arch "$static_arch" compiler/driver/main.sx -o "$work/sx-static"
+    src=examples/comptime/a-run-calls-a-c-function-with-three-fixed-arguments-and-a-variadic-one.sx
+    if SX_STDLIB_PATH="$ROOT/library" "$work/sx-static" build-native --arch "$static_arch" "$src" -o "$work/host_static" 2> "$work/host_static.err"; then
+        echo "FAIL host call [$src]: the static compiler built it" >&2
+        exit 1
+    fi
+    if ! grep -qF 'symbol `openat` not found via dlsym' "$work/host_static.err"; then
+        echo "FAIL host call [$src]: static compiler: $(cat "$work/host_static.err")" >&2
+        exit 1
+    fi
+    rt_ok=$((rt_ok + 1))
+fi
+
 SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll examples/memory/1710-memory-volatile-load-store.sx -o "$work/boot_volatile.ll"
 if ! grep -q 'load volatile' "$work/boot_volatile.ll" || ! grep -q 'store volatile' "$work/boot_volatile.ll"; then
     echo "FAIL sx-boot emit-ll volatile: missing load/store volatile" >&2
@@ -1545,6 +1619,24 @@ if ! grep -q 'load volatile' "$work/boot_volatile.ll" || ! grep -q 'store volati
 fi
 [ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/boot_volatile.ll"
 rt_ok=$((rt_ok + 1))
+
+for d_src in \
+    examples/diagnostics/1191-diagnostics-union-literal-overlap.sx \
+    examples/diagnostics/a-union-literal-at-compile-time-that-names-two-overlapping-members-is-an-error.sx \
+    examples/diagnostics/a-positional-union-literal-is-an-error.sx; do
+    set +e
+    zig_diag="$("$SX_BIN" ir --opt 0 "$d_src" 2>&1 >/dev/null | \
+        awk '/^error: /{msg=substr($0,8)} /^  --> /{print substr($0,7) ": error: " msg}')"
+    boot_diag="$(SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll "$d_src" -o "$work/union_diag.ll" 2>&1)"
+    boot_diag_rc=$?
+    set -e
+    if [ "$boot_diag_rc" -eq 0 ] || [ -z "$zig_diag" ] || [ "sx-boot: $zig_diag" != "$boot_diag" ]; then
+        echo "FAIL sx-boot union literal diagnostics ($d_src): rc=$boot_diag_rc, differ from Zig" >&2
+        diff -u <(printf '%s\n' "sx-boot: $zig_diag") <(printf '%s\n' "$boot_diag") >&2 || true
+        exit 1
+    fi
+    rt_ok=$((rt_ok + 1))
+done
 
 SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --target aarch64-none examples/std/the-core-stdlib-builds-for-a-target-with-no-os-and-a-run-uses-the-evaluator.sx -o "$work/boot_noos.ll"
 [ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/boot_noos.ll"
@@ -1621,7 +1713,7 @@ set +e
 comptime_asm_out="$(SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll examples/platform/1654-platform-asm-global-comptime-call.sx -o "$work/place_1654.ll" 2>&1)"
 comptime_asm_rc=$?
 set -e
-if [ "$comptime_asm_rc" -eq 0 ] || [[ "$comptime_asm_out" != *"@run cannot call extern function: my_add"* ]]; then
+if [ "$comptime_asm_rc" -eq 0 ] || [[ "$comptime_asm_out" != *'comptime extern call: symbol `my_add` not found via dlsym'* ]]; then
     echo "FAIL placement/1654: sx-boot accepts a @run call of a global asm symbol: rc=$comptime_asm_rc out=$comptime_asm_out" >&2
     exit 1
 fi

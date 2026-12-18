@@ -69,6 +69,32 @@ cimport :: scope {
         err: string;
     }
 
+    // The `libc/include` header set that `zig` carries for a link target.
+    LibcLayout :: enum {
+        linux: LinuxLibcLayout;
+        // `any-darwin-any`, one set for every arch.
+        darwin;
+    }
+
+    LinuxLibcLayout :: struct {
+        fullArch: string;
+        familyArch: string;
+        // `gnu` or `musl`: the dirs are `<arch>-linux-<abi>`.
+        abi: string;
+        // The dir of `stdio.h`, `string.h` and the other headers of every arch.
+        generic: string;
+    }
+
+    // The libc of the `zig` that links a build. The `@import c` headers parse,
+    // and the sources compile, for its link target and against its headers
+    // alone, so that the headers and the link name one libc.
+    ZigLibc :: struct {
+        zigPath: string;
+        // The `-target` of the `zig cc` link.
+        triple: string;
+        layout: LibcLayout;
+    }
+
     inline if @host.os == .linux {
         linuxSyscall :: (n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64 @extern(c.libc, "syscall");
     } else {
@@ -512,6 +538,13 @@ cimport :: scope {
             pos = end + 1;
         }
         return null;
+    }
+
+    // The path of the tool `name`: `name` itself when it holds a `/`, else
+    // the `name` on the PATH, else `name`.
+    resolveTool :: (name: string) -> string {
+        if slice.indexOf(name, '/') != null { return mem.clone(context.allocator, name); }
+        return findInPath(name) ?? mem.clone(context.allocator, name);
     }
 
     findLlvmTool :: (
@@ -1784,7 +1817,30 @@ cimport :: scope {
         return cachedAndroidSysroot.path;
     }
 
+    // The root of the Android NDK whose sysroot `resolveAndroidSysroot` finds:
+    // the sysroot is `<root>/toolchains/llvm/prebuilt/<host>/sysroot`.
+    resolveAndroidNdkRoot :: () -> ?string {
+        root := resolveAndroidSysroot() ?? return null;
+        k : i64 = 0;
+        while k < 5 {
+            root = dirName(root);
+            k += 1;
+        }
+        return root;
+    }
+
+    // The `clang` of the NDK at `ndkRoot`, which links an Android library.
+    androidNdkClang :: (ndkRoot: string) -> string {
+        return joinPath(dirName(androidSysrootFromNdkRoot(ndkRoot)), "bin/clang");
+    }
+
     private resolveTargetSysroot :: (tgt: *llvm_target.TargetInfo, tmpSeq: *i64) -> ?ResolvedSysroot {
+        if sr := tgt.sysroot {
+            if tgt.os == .android {
+                return ResolvedSysroot{ flagKind = .sysroot, path = androidSysrootFromNdkRoot(sr) };
+            }
+            return ResolvedSysroot{ flagKind = .isysroot, path = sr };
+        }
         if tgt.os == .macos {
             if sdk := resolveAppleSdk(.macosx, tmpSeq) {
                 return ResolvedSysroot{ flagKind = .isysroot, path = sdk };
@@ -1836,11 +1892,180 @@ cimport :: scope {
         }
     }
 
+    private ZigDirResult :: enum {
+        ok: string;
+        err: string;
+    }
+
+    // The `lib_dir` of `<zig> env`, the root of the libc headers of that zig.
+    private zigLibDir :: (zigPath: string, tmpSeq: *i64) -> ZigDirResult {
+        argv : [2]string = .[ zigPath, "env" ];
+        cap := runSubprocessCapture(zigPath, argv[0..2], tmpSeq);
+        if cap.stderr.len > 0 { mem.free(context.allocator, cap.stderr); }
+        failure : ?string = null;
+        match cap.status {
+            case .exited: |code| {
+                if code != 0 { failure = concat("error: `", concat(zigPath, " env` failed")); }
+            }
+            else: { failure = concat("error: failed to run `", concat(zigPath, " env`")); }
+        }
+        if failure == null {
+            key := ".lib_dir = \"";
+            if start := slice.indexOfSlice(cap.stdout, key) {
+                rest := cap.stdout[(start as i64) + key.len..cap.stdout.len];
+                if end := slice.indexOf(rest, '"') {
+                    endAt := end as i64;
+                    libDir := mem.clone(context.allocator, rest[0..endAt]);
+                    mem.free(context.allocator, cap.stdout);
+                    return .ok(libDir);
+                }
+                failure = concat("error: malformed lib_dir in `", concat(zigPath, " env` output"));
+            } else {
+                failure = concat("error: could not find lib_dir in `", concat(zigPath, " env` output"));
+            }
+        }
+        if cap.stdout.len > 0 { mem.free(context.allocator, cap.stdout); }
+        return .err(failure?!);
+    }
+
+    // `<libDir>/libc/include/<sub>`, which must exist.
+    private requireZigLibcDir :: (libDir: string, sub: string, zigPath: string) -> ZigDirResult {
+        return requireZigDir(joinPath(libDir, concat("libc/include/", sub)), zigPath);
+    }
+
+    private requireZigDir :: (dir: string, zigPath: string) -> ZigDirResult {
+        if fileExists(dir) { return .ok(dir); }
+        return .err(concat("error: expected headers at '", concat(dir, concat("' (from zig at '", concat(zigPath, "') but the directory is missing")))));
+    }
+
+    // `<arch>-linux-<suffix>` in the full arch spelling (`x86_64-linux-musl`),
+    // else in the family spelling (`x86-linux-gnu`), as zig names its dirs.
+    private resolveZigArchDir :: (libDir: string, plan: LinuxLibcLayout, suffix: string, zigPath: string) -> ZigDirResult {
+        full := joinPath(libDir, concat("libc/include/", concat(plan.fullArch, concat("-linux-", suffix))));
+        if fileExists(full) { return .ok(full); }
+        family := joinPath(libDir, concat("libc/include/", concat(plan.familyArch, concat("-linux-", suffix))));
+        if fileExists(family) { return .ok(family); }
+        return .err(concat("error: expected libc headers for '", concat(plan.fullArch, concat("'/'", concat(plan.familyArch, concat("' linux-", concat(suffix, concat(" (from zig at '", concat(zigPath, "') but neither directory exists")))))))));
+    }
+
+    private ZigLibcSlot :: struct {
+        probed: bool = false;
+        err: ?string = null;
+        // `-nostdlibinc` and the `-idirafter` dirs of the libc.
+        parseArgs: List(string) = .{};
+        // The libc++ dirs and macros of `zig c++`, then the libc dirs: the C
+        // headers of libc++ `#include_next` the libc ones.
+        compileArgs: List(string) = .{};
+    }
+
+    private cachedZigLibc : ZigLibcSlot = .{};
+
+    private ZigLibcArgsResult :: enum {
+        ok: []string;
+        err: string;
+    }
+
+    // The clang arguments that put the headers of `zl` in place of the
+    // standard system dirs: for a header parse, or for a compile.
+    private zigLibcArgs :: (zl: ZigLibc, compile: bool, tmpSeq: *i64) -> ZigLibcArgsResult {
+        slot := *cachedZigLibc;
+        if !slot.probed {
+            slot.probed = true;
+            slot.err = resolveZigLibcArgs(zl, slot, tmpSeq);
+        }
+        if e := slot.err { return .err(e); }
+        return .ok(if compile then slot.compileArgs.items else slot.parseArgs.items);
+    }
+
+    private appendZigDir :: (res: ZigDirResult, out: *List(string)) -> ?string {
+        match res {
+            case .ok: |d| {
+                out.append(d);
+                return null;
+            }
+            case .err: |e| return e;
+        }
+    }
+
+    private resolveZigLibcArgs :: (zl: ZigLibc, slot: *ZigLibcSlot, tmpSeq: *i64) -> ?string {
+        libDir := "";
+        match zigLibDir(zl.zigPath, tmpSeq) {
+            case .ok: |d| { libDir = d; }
+            case .err: |e| return e;
+        }
+        dirs := List(string).withCapacity(4);
+        defer dirs.deinit();
+        match zl.layout {
+            case .linux: |plan| {
+                if e := appendZigDir(resolveZigArchDir(libDir, plan, plan.abi, zl.zigPath), *dirs) { return e; }
+                if e := appendZigDir(requireZigLibcDir(libDir, plan.generic, zl.zigPath), *dirs) { return e; }
+                if e := appendZigDir(resolveZigArchDir(libDir, plan, "any", zl.zigPath), *dirs) { return e; }
+                if e := appendZigDir(requireZigLibcDir(libDir, "any-linux-any", zl.zigPath), *dirs) { return e; }
+            }
+            case .darwin: {
+                if e := appendZigDir(requireZigLibcDir(libDir, "any-darwin-any", zl.zigPath), *dirs) { return e; }
+            }
+        }
+        cxxDirs := List(string).withCapacity(2);
+        defer cxxDirs.deinit();
+        if e := appendZigDir(requireZigDir(joinPath(libDir, "libcxx/include"), zl.zigPath), *cxxDirs) { return e; }
+        if e := appendZigDir(requireZigDir(joinPath(libDir, "libcxxabi/include"), zl.zigPath), *cxxDirs) { return e; }
+        slot.parseArgs.append("-nostdlibinc");
+        slot.compileArgs.append("-nostdlibinc");
+        i : i64 = 0;
+        while i < cxxDirs.len {
+            slot.compileArgs.append("-stdlib++-isystem");
+            slot.compileArgs.append(cxxDirs.items[i]);
+            i += 1;
+        }
+        i = 0;
+        while i < dirs.len {
+            slot.parseArgs.append("-idirafter");
+            slot.parseArgs.append(dirs.items[i]);
+            slot.compileArgs.append("-idirafter");
+            slot.compileArgs.append(dirs.items[i]);
+            i += 1;
+        }
+        appendLibcxxDefines(zl, *slot.compileArgs);
+        return null;
+    }
+
+    // The macros that `zig c++` defines for its libc++ headers, which zig
+    // ships with no `__config_site`. The hardening mode is `NONE`: any other
+    // mode calls `std::__libcpp_verbose_abort` of the libc++ runtime, which
+    // the link does not add.
+    private appendLibcxxDefines :: (zl: ZigLibc, out: *List(string)) {
+        out.append("-D_LIBCPP_ABI_VERSION=1");
+        out.append("-D_LIBCPP_ABI_NAMESPACE=__1");
+        out.append("-D_LIBCPP_HAS_THREADS=1");
+        out.append("-D_LIBCPP_HAS_MONOTONIC_CLOCK");
+        out.append("-D_LIBCPP_HAS_TERMINAL");
+        out.append("-D_LIBCXXABI_DISABLE_VISIBILITY_ANNOTATIONS");
+        out.append("-D_LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS");
+        out.append("-D_LIBCPP_HAS_VENDOR_AVAILABILITY_ANNOTATIONS=0");
+        out.append("-D_LIBCPP_HAS_FILESYSTEM=1");
+        out.append("-D_LIBCPP_HAS_RANDOM_DEVICE");
+        out.append("-D_LIBCPP_HAS_LOCALIZATION");
+        out.append("-D_LIBCPP_HAS_UNICODE");
+        out.append("-D_LIBCPP_HAS_WIDE_CHARACTERS");
+        out.append("-D_LIBCPP_HAS_NO_STD_MODULES");
+        out.append("-D_LIBCPP_PSTL_BACKEND_SERIAL");
+        out.append("-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_NONE");
+        match zl.layout {
+            case .linux: |plan| {
+                out.append(if slice.equal(plan.abi, "musl") then "-D_LIBCPP_HAS_MUSL_LIBC=1" else "-D_LIBCPP_HAS_MUSL_LIBC=0");
+                out.append("-D_LIBCPP_HAS_TIME_ZONE_DATABASE");
+            }
+            case .darwin: out.append("-D_LIBCPP_HAS_MUSL_LIBC=0");
+        }
+    }
+
     private buildHeaderParseArgv :: (
         argv: *List(string),
         clangPath: string,
         targetTriple: ?string,
         sysroot: ?ResolvedSysroot,
+        libcArgs: []string,
         incDefArgs: []string,
         flags: []string,
     ) {
@@ -1860,6 +2085,11 @@ cimport :: scope {
             appendSysrootArgs(argv, sr);
         }
         i : i64 = 0;
+        while i < libcArgs.len {
+            argv.append(libcArgs[i]);
+            i += 1;
+        }
+        i = 0;
         while i < incDefArgs.len {
             argv.append(incDefArgs[i]);
             i += 1;
@@ -2071,6 +2301,8 @@ cimport :: scope {
         defines: []string,
         flags: []string,
         targetTriple: string,
+        sysroot: ?string,
+        zigLibc: ?ZigLibc,
         tmpSeq: *i64,
     ) -> HeaderParseResult {
         fnNodes := List(ast.NodeId).withCapacity(16);
@@ -2102,17 +2334,32 @@ cimport :: scope {
         resolvedSr : ?ResolvedSysroot = null;
         canFallbackToHost := false;
         if !hasUserSysroot {
-            if tgt := tgtOpt {
+            if tgtVal := tgtOpt {
+                tgt := tgtVal;
+                tgt.sysroot = sysroot;
                 resolvedSr = resolveTargetSysroot(*tgt, tmpSeq);
-                if resolvedSr == null and !isHostTargetOs(tgt.os) {
+                if resolvedSr == null and !isHostTargetOs(tgt.os) and zigLibc == null {
                     canFallbackToHost = true;
                 }
             }
         }
 
-        baseArgv := List(string).withCapacity(includes.len + defines.len + flags.len + 14);
+        parseTriple := targetTriple;
+        libcArgs : []string = .[];
+        if zl := zigLibc {
+            parseTriple = zl.triple;
+            match zigLibcArgs(zl, false, tmpSeq) {
+                case .ok: |args| { libcArgs = args; }
+                case .err: |msg| {
+                    fnNodes.deinit();
+                    return .err(msg);
+                }
+            }
+        }
+
+        baseArgv := List(string).withCapacity(includes.len + defines.len + flags.len + libcArgs.len + 14);
         defer baseArgv.deinit();
-        buildHeaderParseArgv(*baseArgv, clangPath, targetTriple, resolvedSr, ownedArgs.items, flags);
+        buildHeaderParseArgv(*baseArgv, clangPath, parseTriple, resolvedSr, libcArgs, ownedArgs.items, flags);
 
         hostArgv : List(string) = .{};
         defer hostArgv.deinit();
@@ -2139,7 +2386,7 @@ cimport :: scope {
                 if !hostArgvReady {
                     hostArgvReady = true;
                     hostSr := resolveHostFallbackSysroot(tmpSeq);
-                    buildHeaderParseArgv(*hostArgv, clangPath, null, hostSr, ownedArgs.items, flags);
+                    buildHeaderParseArgv(*hostArgv, clangPath, null, hostSr, libcArgs, ownedArgs.items, flags);
                 }
                 if cap.stdout.len > 0 { mem.free(context.allocator, cap.stdout); }
                 if cap.stderr.len > 0 { mem.free(context.allocator, cap.stderr); }
@@ -2920,6 +3167,7 @@ cimport :: scope {
         defines: []string,
         flags: []string,
         incDirs: []string,
+        libcArgs: []string,
         clangPath: string,
         clangVersion: ?string,
         triple: string,
@@ -2960,6 +3208,12 @@ cimport :: scope {
             hs.mixBytes(incDirs[i]);
             i += 1;
         }
+        hs.mixTag("libcargs");
+        i = 0;
+        while i < libcArgs.len {
+            hs.mixBytes(libcArgs[i]);
+            i += 1;
+        }
         hs.mixTag("clang");
         hs.mixBytes(clangPath);
         if cv := clangVersion {
@@ -2982,6 +3236,8 @@ cimport :: scope {
         units: []CImportUnit,
         tgt: *llvm_target.TargetInfo,
         explicitTarget: bool,
+        zigLibc: ?ZigLibc,
+        linker: ?string,
         optFlag: string,
         useCache: bool,
         tmpSeq: *i64,
@@ -2991,8 +3247,35 @@ cimport :: scope {
             return .ok(out);
         }
 
-        clangPath := findClang() ?? return .err("cannot find clang (set CLANG or install clang-22)");
+        // Emscripten compiles the C sources of a wasm build against its own
+        // libc, with the `--linker` of the build else `emcc`. The cache keeps
+        // no object of a `--linker` compile.
+        compilerPath : ?string = null;
+        cacheOk := useCache;
+        if tgt.isEmscripten {
+            if l := linker {
+                compilerPath = resolveTool(l);
+                cacheOk = false;
+            } else {
+                compilerPath = findInPath("emcc");
+            }
+        } else {
+            compilerPath = findClang();
+        }
+        clangPath := compilerPath ?? return .err(if tgt.isEmscripten then "cannot find emcc (install Emscripten)" else "cannot find clang (set CLANG or install clang-22)");
         defer mem.free(context.allocator, clangPath);
+
+        compileTriple := tgt.triple;
+        targetFlag := explicitTarget or tgt.os == .ios or tgt.os == .android;
+        libcArgs : []string = .[];
+        if zl := zigLibc {
+            compileTriple = zl.triple;
+            targetFlag = true;
+            match zigLibcArgs(zl, true, tmpSeq) {
+                case .ok: |args| { libcArgs = args; }
+                case .err: |msg| return .err(msg);
+            }
+        }
 
         clangVersionLoaded := false;
         clangVersion : ?string = null;
@@ -3038,20 +3321,47 @@ cimport :: scope {
                 sysrootPath = sr.path;
             }
 
-            ownedFlags := List(string).withCapacity(u.includes.len + u.defines.len);
-            baseArgv := List(string).withCapacity(u.includes.len + u.defines.len + filteredFlags.len + 16);
+            ownedFlags := List(string).withCapacity(u.includes.len + u.defines.len + 1);
+            compileFlags := List(string).withCapacity(12);
+            defer compileFlags.deinit();
+            if tgt.isEmscripten {
+                compileFlags.append(optFlag);
+                cpuFlag := concat("-mcpu=", tgt.targetCpu ?? "generic");
+                ownedFlags.append(cpuFlag);
+                compileFlags.append(cpuFlag);
+                if llvm_target.baselineHasLlvmName(tgt, llvm_target.cpuArch(tgt), "simd128") {
+                    compileFlags.append("-msimd128");
+                }
+                llvm_target.appendCCodegenFlags(tgt, *compileFlags);
+                if tgt.arch == .wasm64 { compileFlags.append("-sMEMORY64"); }
+            } else {
+                compileFlags.append("-fPIC");
+                compileFlags.append("-w");
+                compileFlags.append(optFlag);
+                compileFlags.append("-fno-emulated-tls");
+                llvm_target.appendCCodegenFlags(tgt, *compileFlags);
+            }
+            baseArgv := List(string).withCapacity(u.includes.len + u.defines.len + filteredFlags.len + compileFlags.len + libcArgs.len + 8);
             baseArgv.append(clangPath);
             baseArgv.append("-c");
-            baseArgv.append("-fPIC");
-            baseArgv.append("-w");
-            baseArgv.append(optFlag);
-            baseArgv.append("-fno-emulated-tls");
-            if explicitTarget or tgt.os == .ios or tgt.os == .android {
-                baseArgv.append("-target");
-                baseArgv.append(tgt.triple);
+            ci : i64 = 0;
+            while ci < compileFlags.len {
+                baseArgv.append(compileFlags.items[ci]);
+                ci += 1;
             }
-            if sr := resolvedSr {
-                appendSysrootArgs(*baseArgv, sr);
+            if !tgt.isEmscripten {
+                if targetFlag {
+                    baseArgv.append("-target");
+                    baseArgv.append(compileTriple);
+                }
+                if sr := resolvedSr {
+                    appendSysrootArgs(*baseArgv, sr);
+                }
+                ci = 0;
+                while ci < libcArgs.len {
+                    baseArgv.append(libcArgs[ci]);
+                    ci += 1;
+                }
             }
             ii : i64 = 0;
             while ii < u.includes.len {
@@ -3077,12 +3387,13 @@ cimport :: scope {
             defer incDirs.deinit();
             collectIncludeDirs(u, filteredFlags.items, *incDirs);
 
-            effectiveFlags := List(string).withCapacity(filteredFlags.len + 4);
+            effectiveFlags := List(string).withCapacity(compileFlags.len + filteredFlags.len);
             defer effectiveFlags.deinit();
-            effectiveFlags.append("-fPIC");
-            effectiveFlags.append("-w");
-            effectiveFlags.append(optFlag);
-            effectiveFlags.append("-fno-emulated-tls");
+            ci = 0;
+            while ci < compileFlags.len {
+                effectiveFlags.append(compileFlags.items[ci]);
+                ci += 1;
+            }
             fi = 0;
             while fi < filteredFlags.len {
                 effectiveFlags.append(filteredFlags.items[fi]);
@@ -3091,7 +3402,7 @@ cimport :: scope {
 
             headerBytes := List(string).withCapacity(u.includes.len);
             defer headerBytes.deinit();
-            unitCacheOk := useCache;
+            unitCacheOk := cacheOk;
             if unitCacheOk {
                 hi : i64 = 0;
                 while hi < u.includes.len {
@@ -3132,10 +3443,11 @@ cimport :: scope {
                             u.defines.items,
                             effectiveFlags.items,
                             incDirs.items,
+                            libcArgs,
                             clangPath,
                             clangVersion,
-                            tgt.triple,
-                            explicitTarget or tgt.os == .ios or tgt.os == .android,
+                            compileTriple,
+                            targetFlag,
                             sysrootPath,
                         );
                         depBytes.deinit();
