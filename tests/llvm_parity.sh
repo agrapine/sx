@@ -1512,7 +1512,8 @@ done
 # A `@run` calls a C function of the process that runs the compiler.
 for src in \
     examples/comptime/a-run-calls-a-c-function-with-three-fixed-arguments-and-a-variadic-one.sx \
-    examples/comptime/a-run-of-a-shell-command-whose-child-the-kernel-reaped-raises-nochild.sx; do
+    examples/comptime/a-run-of-a-shell-command-whose-child-the-kernel-reaped-raises-nochild.sx \
+    examples/comptime/a-run-binds-a-c-string-that-a-c-function-gives-as-an-optional.sx; do
     base="$(basename "$src" .sx)"
     rid="$(printf '%s' "$base" | tr '/.-' '___')"
     want_out="$(cat "examples/comptime/expected/${base}.stdout")"
