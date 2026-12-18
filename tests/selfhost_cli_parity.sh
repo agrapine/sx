@@ -1471,21 +1471,28 @@ EOF
         done
     fi
     # The emcc compile of an `@import c` source: a cached object serves only
-    # the `--cpu` it was compiled for.
+    # the `--cpu` it was compiled for, and a `--linker` compiles every build
+    # with that command and keeps no object in the cache.
     WASM_TOOLS="$WORK/wasm_checks/tools"
     mkdir -p "$WASM_TOOLS/path"
-    cat > "$WASM_TOOLS/path/emcc" << EOF
+    for tool in path/emcc wasm-cc; do
+        cat > "$WASM_TOOLS/$tool" << EOF
 #!/bin/sh
 echo "emcc \$*" >> "\$WASM_TOOL_LOG"
 exec "$(command -v emcc)" "\$@"
 EOF
-    chmod +x "$WASM_TOOLS/path/emcc"
+        chmod +x "$WASM_TOOLS/$tool"
+    done
     for side in zig boot; do
         if [ "$side" = zig ]; then exe="$SX_BIN"; else exe="$WORK/sx-boot"; fi
-        mkdir -p "$WORK/wasm_checks/cpu_$side"
+        mkdir -p "$WORK/wasm_checks/cpu_$side" "$WORK/wasm_checks/linker_$side"
         for cpu in generic bleeding-edge generic; do
             (cd "$WORK/wasm_checks/cpu_$side" && WASM_TOOL_LOG="$WORK/wasm_checks/cpu_$side.log" PATH="$WASM_TOOLS/path:$PATH" \
                 CLANG="$CLANG_BIN" "$exe" build --target wasm --cpu "$cpu" ../csum.sx >/dev/null 2>&1)
+        done
+        for n in 1 2; do
+            (cd "$WORK/wasm_checks/linker_$side" && WASM_TOOL_LOG="$WORK/wasm_checks/linker_$side.log" \
+                CLANG="$CLANG_BIN" "$exe" build --target wasm --linker "$WASM_TOOLS/wasm-cc" ../csum.sx >/dev/null 2>&1)
         done
     done
     cpu_zig="$(grep -- ' -c ' "$WORK/wasm_checks/cpu_zig.log" | grep -o -- '-mcpu=[a-z-]*' | tr '\n' ' ' || true)"
@@ -1493,6 +1500,21 @@ EOF
     if [ "$cpu_zig" != "-mcpu=generic -mcpu=bleeding-edge " ] || [ "$cpu_boot" != "$cpu_zig" ]; then
         echo "FAIL [wasm C cache --cpu]: emcc -c sx='$cpu_zig' sx-boot='$cpu_boot'" >&2
         exit 1
+    fi
+    linker_zig="$(grep -c -- ' -c ' "$WORK/wasm_checks/linker_zig.log" || true)"
+    linker_boot="$(grep -c -- ' -c ' "$WORK/wasm_checks/linker_boot.log" || true)"
+    if [ "$linker_zig" -ne 2 ] || [ "$linker_boot" -ne "$linker_zig" ] || [ ! -s "$WORK/wasm_checks/linker_boot/csum.wasm" ]; then
+        echo "FAIL [wasm C --linker]: compiles sx=$linker_zig sx-boot=$linker_boot" >&2
+        exit 1
+    fi
+    if command -v node >/dev/null 2>&1; then
+        set +e
+        (cd "$WORK/wasm_checks/linker_boot" && node csum.js); wl_rc=$?
+        set -e
+        if [ "$wl_rc" -ne 42 ]; then
+            echo "FAIL [wasm C --linker run]: node exit $wl_rc" >&2
+            exit 1
+        fi
     fi
     set +e
     wasm_run_out="$("$WORK/sx-boot" run --target wasm "$WORK/wasm_checks/ret7.sx" 2>&1)"
