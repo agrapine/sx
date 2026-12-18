@@ -270,6 +270,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     mod.addImport("build_options", build_opts_mod);
+    mod.addAnonymousImport("wasm_shell.html", .{ .root_source_file = b.path("library/modules/platform/wasm_shell.html") });
 
     // The JIT resolves these C runtime entry points via dlsym, and AOT output
     // picks them up via an auto-injected c_import. Pin them on every binary
