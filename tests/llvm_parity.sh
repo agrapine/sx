@@ -1447,6 +1447,7 @@ for src in \
     examples/memory/two-fibers-on-two-threads-allocate-from-one-arena.sx \
     examples/protocols/a-compile-time-re-erasure-dispatches-through-the-vtable-it-finds.sx \
     examples/comptime/comptime-memcpy-respects-array-element-stride.sx \
+    examples/comptime/any-to-string-renders-a-string-and-a-float-at-compile-time.sx \
     examples/comptime/a-union-member-read-at-compile-time-gives-the-bytes-another-member-wrote.sx \
     "$work/boot_rt_checks.sx"; do
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
