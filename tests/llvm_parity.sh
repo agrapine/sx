@@ -1560,6 +1560,15 @@ for src in \
     examples/protocols/2155-protocols-context-vtable-field.sx \
     examples/comptime/an-interface-declared-from-a-pointer-at-compile-time-borrows-the-pointee.sx \
     examples/comptime/an-optional-interface-returned-from-a-global-at-compile-time-borrows-the-global.sx \
+    examples/generics/0201-generics-generic-struct.sx \
+    examples/types/2319-types-enum-else-member.sx \
+    examples/types/a-type-declaration-reads-no-local-where-its-value-is-made.sx \
+    examples/types/a-type-function-enum-keeps-its-payload-defaults.sx \
+    examples/types/an-anonymous-enum-keeps-its-own-payload-defaults.sx \
+    examples/types/an-enum-variant-takes-its-payload-default-in-empty-braces.sx \
+    examples/types/payload-enum-equality-compares-the-payload.sx \
+    examples/types/qualified-variant-without-its-payload-names-the-tag.sx \
+    examples/types/a-variant-literal-builds-its-payload-in-the-slot.sx \
     "$work/boot_rt_checks.sx"; do
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/rt_zig_${rid}" >/dev/null
@@ -1587,6 +1596,24 @@ for spec in \
     fi
     if ! grep -qF "$want" "$work/escape_bad_${rid}.err"; then
         echo "FAIL escape refusal [$src]: want \"$want\", got: $(cat "$work/escape_bad_${rid}.err")" >&2
+        exit 1
+    fi
+    rt_ok=$((rt_ok + 1))
+done
+
+# sx-boot refuses an enum construction that names no payload it can build, with the reason.
+for spec in \
+    "examples/diagnostics/an-empty-brace-variant-needs-a-payload-default.sx|error: variant 'phase' of 'Signal' writes no payload default, and 'Phase' has no default value" \
+    "examples/diagnostics/2321-diagnostics-enum-else-member-payload.sx|error: 'else' member can only be used for integer enums" \
+    "examples/diagnostics/2323-diagnostics-enum-else-member-arity.sx|error: 'raw' takes the value it names: Desc.raw(v)"; do
+    IFS='|' read -r src want <<< "$spec"
+    rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
+    if SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --no-cache "$src" -o "$work/enum_bad_${rid}" 2> "$work/enum_bad_${rid}.err"; then
+        echo "FAIL enum refusal [$src]: sx-boot built it" >&2
+        exit 1
+    fi
+    if ! grep -qF "$want" "$work/enum_bad_${rid}.err"; then
+        echo "FAIL enum refusal [$src]: want \"$want\", got: $(cat "$work/enum_bad_${rid}.err")" >&2
         exit 1
     fi
     rt_ok=$((rt_ok + 1))
