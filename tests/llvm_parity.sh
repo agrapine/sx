@@ -1440,6 +1440,7 @@ EOF
 
 rt_ok=0
 for src in \
+    examples/errors/a-payload-crosses-a-function-whose-channel-is-inferred.sx \
     examples/modules/0713-modules-json-writer.sx \
     examples/concurrency/each-worker-of-a-core-starts-at-a-cache-line.sx \
     examples/concurrency/a-blocking-call-of-a-fiber-runs-on-a-pool-thread-while-the-other-fibers-of-its-thread-run.sx \
