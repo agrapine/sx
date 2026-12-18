@@ -1500,6 +1500,8 @@ for src in \
     examples/types/struct-constant-member-takes-its-initializer-type.sx \
     examples/types/typed-constant-indexed-values.sx \
     examples/optionals/force-unwrap-of-a-narrowed-binding-initializing-an-inferred-declaration-warns.sx \
+    examples/protocols/1983-protocols-expansion-run-iterable.sx \
+    examples/protocols/1985-protocols-expansion-context-ready.sx \
     "$work/boot_rt_checks.sx"; do
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/rt_zig_${rid}" >/dev/null
