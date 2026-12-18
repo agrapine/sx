@@ -2,6 +2,10 @@
 # Lockstep parity gate for the self-hosted LLVM 22 textual IR backend
 # (`compiler/backend/llvm/`).
 #
+# The locked set lowers SIR that the Zig reference writes (`sx ir-bin`), so it
+# checks the backend alone. tests/selfhost_corpus_parity.py compares the two
+# compilers end to end.
+#
 # Usage:
 #   [SX_BIN=/path/to/sx] [JOBS=8] bash tests/llvm_parity.sh
 
@@ -204,7 +208,7 @@ while IFS= read -r rel; do
     esac
 done < tests/llvm_parity_locked.txt
 
-echo "llvm_parity [host=$HOST_OS -O0/-O2 + determinism]: ${passed}/${locked_count} exact pass"
+echo "llvm_parity [host=$HOST_OS -O0/-O2 + determinism, backend only: SIR of the Zig reference]: ${passed}/${locked_count} exact pass"
 if [ "$failed" -ne 0 ]; then
     exit 1
 fi
@@ -449,6 +453,8 @@ for diag_src in \
     examples/diagnostics/inferred-return-of-a-pack-instance-refuses-an-untyped-value.sx \
     examples/diagnostics/a-void-method-result-binds-no-name-in-an-instance-that-binds-void.sx \
     examples/diagnostics/try-of-a-missing-namespace-member-reports-the-member.sx \
+    examples/diagnostics/an-optional-chain-reads-no-field-of-a-slice-payload.sx \
+    examples/diagnostics/force-unwrap-of-an-index-into-an-optional-variable-is-refused.sx \
     examples/diagnostics/a-member-the-comptime-scope-does-not-declare-is-an-error.sx \
     examples/diagnostics/a-convert-call-evaluated-at-compile-time-takes-at-most-three-arguments.sx \
     examples/diagnostics/a-compile-time-argument-that-names-a-run-time-local-does-not-read-the-module-constant-of-that-name.sx \
@@ -1462,6 +1468,19 @@ for src in \
     examples/errors/receiver-channel-of-a-capture-over-a-narrowed-binding-comes-from-the-payload.sx \
     examples/errors/receiver-channel-of-a-narrowed-copy-comes-from-the-payload.sx \
     examples/optionals/a-for-over-a-narrowed-binding-iterates-its-payload.sx \
+    examples/optionals/0907-optionals-accessor-through-chain.sx \
+    examples/optionals/0915-optional-chain-array-field-index.sx \
+    examples/optionals/0929-optionals-narrowing-member-access.sx \
+    examples/optionals/2902-optionals-narrow-integer-null-in-spare-high-bit.sx \
+    examples/optionals/2904-optionals-narrow-integer-store-writes-its-storage-word.sx \
+    examples/optionals/an-optional-converts-its-payload-where-the-optional-stores-it.sx \
+    examples/optionals/optional-to-optional-conversion-copies-payload.sx \
+    examples/optionals/a-property-setter-through-a-forced-optional-writes-its-stored-payload.sx \
+    examples/optionals/an-optional-chain-getter-reads-a-copy-of-the-payload.sx \
+    examples/optionals/an-index-into-an-optional-array-reads-the-array-before-the-index.sx \
+    examples/types/narrowed-optional-method-receiver.sx \
+    examples/comptime/a-compound-property-store-evaluates-its-receiver-before-its-value.sx \
+    examples/comptime/a-property-setter-on-a-method-call-receiver-calls-the-method-once.sx \
     examples/generics/a-channel-binder-takes-the-empty-set-from-a-lambda-with-no-written-return.sx \
     examples/vendor/1624-vendor-sqlite-module.sx \
     examples/modules/0713-modules-json-writer.sx \
@@ -1552,6 +1571,14 @@ for src in \
     examples/generics/a-type-name-spells-each-generic-instance-it-holds-by-its-instance-name.sx \
     examples/modules/a-qualified-backtick-type-name-is-the-type-its-module-declares.sx \
     examples/protocols/the-sites-of-an-impl-for-backtick-i64-are-not-those-of-the-impl-for-i64.sx \
+    examples/memory/0886-memory-anyraw-view.sx \
+    examples/protocols/2001-protocols-escape-declared-global.sx \
+    examples/protocols/2002-protocols-escape-temporaries.sx \
+    examples/protocols/2003-protocols-escape-nested-recursion.sx \
+    examples/protocols/2004-protocols-escape-allocator-handle.sx \
+    examples/protocols/2155-protocols-context-vtable-field.sx \
+    examples/comptime/an-interface-declared-from-a-pointer-at-compile-time-borrows-the-pointee.sx \
+    examples/comptime/an-optional-interface-returned-from-a-global-at-compile-time-borrows-the-global.sx \
     "$work/boot_rt_checks.sx"; do
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/rt_zig_${rid}" >/dev/null
@@ -1562,6 +1589,37 @@ for src in \
     bout="$("$work/rt_boot_${rid}")" || brc=$?
     if [ "$zout" != "$bout" ] || [ "$zrc" != "$brc" ]; then
         echo "FAIL sx-boot runtime parity [$src]: zig=$zout (exit $zrc) boot=$bout (exit $brc)" >&2
+        exit 1
+    fi
+    rt_ok=$((rt_ok + 1))
+done
+
+# A warning renders as the Zig compiler renders it.
+for src in \
+    examples/errors/receiver-channel-of-a-narrowed-copy-comes-from-the-payload.sx \
+    examples/optionals/force-unwrap-of-a-narrowed-binding-initializing-an-inferred-declaration-warns.sx; do
+    rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
+    SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/warn_zig_${rid}" 2> "$work/warn_zig_${rid}.err" >/dev/null
+    SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --no-cache "$src" -o "$work/warn_boot_${rid}" 2> "$work/warn_boot_${rid}.err" >/dev/null
+    if ! diff -u <(grep -v '^compiled: ' "$work/warn_zig_${rid}.err") <(grep -v '^compiled: ' "$work/warn_boot_${rid}.err") >&2; then
+        echo "FAIL sx-boot warning parity [$src]: stderr differs from Zig" >&2
+        exit 1
+    fi
+    rt_ok=$((rt_ok + 1))
+done
+
+# sx-boot refuses a compile-time result that cannot leave compile time, with the reason.
+for spec in \
+    "examples/diagnostics/2006-diagnostics-escape-global-interior.sx|escape: the value points into a global's compile-time state, which is discarded" \
+    "examples/diagnostics/2007-diagnostics-escape-unwalkable-layout.sx|escape: a referent with no layout ('*void') cannot be materialized — carry the concrete type"; do
+    IFS='|' read -r src want <<< "$spec"
+    rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
+    if SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --no-cache "$src" -o "$work/escape_bad_${rid}" 2> "$work/escape_bad_${rid}.err"; then
+        echo "FAIL escape refusal [$src]: sx-boot built it" >&2
+        exit 1
+    fi
+    if ! grep -qF "$want" "$work/escape_bad_${rid}.err"; then
+        echo "FAIL escape refusal [$src]: want \"$want\", got: $(cat "$work/escape_bad_${rid}.err")" >&2
         exit 1
     fi
     rt_ok=$((rt_ok + 1))
