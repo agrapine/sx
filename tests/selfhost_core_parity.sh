@@ -915,7 +915,7 @@ check_reject "host_inline_match_bad_variant" "examples/diagnostics/host-inline-m
 check_reject "host_inline_if_bad_variant" "examples/diagnostics/host-inline-if-unknown-variant-does-not-fold.sx" "cannot evaluate this module-scope \`inline if\` condition; it must fold to a compile-time constant"
 check_reject "host_arm_other_name" "examples/diagnostics/host-arm-qualified-by-another-name.sx" "this arm names no variant of 'target.OperatingSystem'"
 check_reject "host_arm_other_name_std" "examples/diagnostics/host-arm-qualified-by-another-name-with-std-imported.sx" "this arm names no variant of 'target.OperatingSystem'"
-check_reject "cross_file_private_scope_member" "examples/diagnostics/cross-file-private-scope-member.sx" "cannot use declaration as value: x"
+check_reject "cross_file_private_scope_member" "examples/diagnostics/cross-file-private-scope-member.sx" ":5:19: error: namespace 'x' has no member 'q'"
 check_reject "alias_before_spread" "examples/diagnostics/alias-before-spread-does-not-resolve.sx" "undefined function: F"
 check_reject "qualified_alias_before_spread" "$NEG/qualified_alias_before_spread.sx" "undefined function: N"
 check_reject "alias_ordered_spread" "$NEG/alias_ordered_spread.sx" "spread target is not a scope or namespace"
