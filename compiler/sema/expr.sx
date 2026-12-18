@@ -720,6 +720,10 @@ sema_expr :: scope {
                     }
                     else: {}
                 }
+                if optIndexElemType(ctx, modId, ix.object) != null {
+                    return lowerOptionalIndexChain(ctx, ix, modId, nid);
+                }
+                if ctx.hasErr() { return null; }
                 pl := sema_stmt.lowerReadPlace(ctx, nid) ?? {
                     if !ctx.hasErr() { ctx.setErrAt(modId, nid, "cannot index expression"); }
                     return null;
@@ -924,7 +928,7 @@ sema_expr :: scope {
 
     private lowerDotShorthandValue :: (ctx: *sema_ctx.SemaCtx, vname: string, expectedTy: ?u32, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
         et := expectedTy ?? {
-            ctx.setErrAt(modId, nid, concat("dot-shorthand requires an expected type: .", vname));
+            ctx.setErrAt(modId, nid, concat("enum literal '.", concat(vname, "' has no destination type to resolve against")));
             return null;
         };
         tt := *ctx.irMod.types;
@@ -1680,6 +1684,68 @@ sema_expr :: scope {
         }
     }
 
+    // The element type of `o[i]` when `o` is an optional, not narrowed here,
+    // over a slice or a pointer to an array or slice.
+    private optIndexElemType :: (ctx: *sema_ctx.SemaCtx, modId: u32, objNode: ast.NodeId) -> ?u32 {
+        tt := *ctx.irMod.types;
+        ot := sema_call.inferTypeOfExpr(ctx, modId, ctx.fnState.scopeId, objNode, *ctx.fnState.subst) ?? return null;
+        if tt.kindOf(ot) != .optional { return null; }
+        ch := tt.types.items[ot].elemTy;
+        if tt.kindOf(ch) == .slice { return tt.types.items[ch].elemTy; }
+        if tt.kindOf(ch) == .pointer {
+            pt := tt.types.items[ch].elemTy;
+            if tt.kindOf(pt) == .array or tt.kindOf(pt) == .slice { return tt.types.items[pt].elemTy; }
+        }
+        return null;
+    }
+
+    // An index into an optional is the optional chain `?Elem`: null when the
+    // optional is null, else the element wrapped.
+    private lowerOptionalIndexChain :: (ctx: *sema_ctx.SemaCtx, ix: ast.IndexExpr, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
+        tt := *ctx.irMod.types;
+        ov := lowerExprForOpt(ctx, ix.object, null) ?? return null;
+        if ov.diverged or ctx.builder.isDead() { return ov; }
+        elTy := optIndexElemType(ctx, modId, ix.object) ?? return null;
+        chTy := tt.types.items[ov.ty].elemTy;
+        resOptTy := if tt.kindOf(elTy) == .optional then elTy else tt.optionalOf(elTy);
+        has := ctx.builder.optionalHasValue(ov.ref);
+        noTys : [0]u32 = .[];
+        noArgs : [0]u32 = .[];
+        mTys : [1]u32 = .[ resOptTy ];
+        someBlk := ctx.builder.appendBlock(ctx.nextBlockName("opti_some"), noTys[0..0]);
+        noneBlk := ctx.builder.appendBlock(ctx.nextBlockName("opti_none"), noTys[0..0]);
+        mergeBlk := ctx.builder.appendBlock(ctx.nextBlockName("opti_merge"), mTys[0..1]);
+        ctx.builder.condBr(has, someBlk, noArgs[0..0], noneBlk, noArgs[0..0]);
+
+        ctx.builder.switchToBlock(someBlk);
+        base := ctx.builder.optionalUnwrap(chTy, ov.ref);
+        if tt.kindOf(chTy) == .pointer {
+            pt := tt.types.items[chTy].elemTy;
+            if tt.kindOf(pt) == .slice { base = ctx.builder.load(pt, base); }
+        }
+        idxVal := lowerExpr(ctx, ix.index, null) ?? return null;
+        if idxVal.diverged or ctx.builder.isDead() { return idxVal; }
+        idx := sema_coerce.emitExplicitCast(ctx, idxVal, ir_types.TYPE_I64, modId, ix.index) ?? return null;
+        ev := ctx.builder.load(elTy, ctx.builder.indexGep(tt.pointerTo(elTy), base, idx.ref));
+        wrapped := if sema_types.sameType(tt, elTy, resOptTy) then ev else ctx.builder.optionalWrap(resOptTy, ev);
+        sArgs : [1]u32 = .[ wrapped ];
+        ctx.builder.br(mergeBlk, sArgs[0..1]);
+
+        ctx.builder.switchToBlock(noneBlk);
+        nArgs : [1]u32 = .[ ctx.builder.constNull(resOptTy) ];
+        ctx.builder.br(mergeBlk, nArgs[0..1]);
+
+        ctx.builder.switchToBlock(mergeBlk);
+        return sema_ctx.ExprVal{ ref = ctx.builder.blockParam(resOptTy, mergeBlk, 0), ty = resOptTy };
+    }
+
+    private isEnumLiteralNode :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
+        match tree.nodes.items[nid].data {
+            case .enum_literal: |_| return true;
+            else: return false;
+        }
+    }
+
     private lowerBinary :: (ctx: *sema_ctx.SemaCtx, idx: u32, expectedTy: ?u32, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
         tree := ctx.treeOf(modId);
         bo := tree.binaryOps.items[idx as i64];
@@ -1836,6 +1902,13 @@ sema_expr :: scope {
                 }
             }
         }
+        isBitOp := bo.op == .bit_and or bo.op == .bit_or or bo.op == .bit_xor;
+        if lExp == null and isCmp and isEnumLiteralNode(tree, bo.lhs) {
+            if rt := sema_decl.inferNodeType(ctx, modId, ctx.fnState.scopeId, bo.rhs, *ctx.fnState.subst) {
+                peerTy := peelOptionalExpected(*ctx.irMod.types, rt) ?? rt;
+                if ctx.irMod.types.kindOf(peerTy) == .enum_ty { lExp = peerTy; }
+            }
+        }
         if isCastReached and lhsUntyped == .none {
             castReachedMod = modId;
             castReachedNode = bo.lhs;
@@ -1853,6 +1926,10 @@ sema_expr :: scope {
         }
         if (bo.op == .eq or bo.op == .neq) and (ctx.irMod.types.kindOf(lv.ty) == .enum_ty or ctx.irMod.types.kindOf(lv.ty) == .error_ty or ctx.irMod.types.kindOf(lv.ty) == .optional) {
             rExp = lv.ty;
+        }
+        if rExp == null and (isBitOp or isCmp) and isEnumLiteralNode(tree, bo.rhs) {
+            peerTy := peelOptionalExpected(*ctx.irMod.types, lv.ty) ?? lv.ty;
+            if ctx.irMod.types.kindOf(peerTy) == .enum_ty { rExp = peerTy; }
         }
         if rExp == null and isCmp and isAutoCastNode(tree, bo.rhs) {
             peerTy := if bo.op == .eq or bo.op == .neq then (peelOptionalExpected(*ctx.irMod.types, lv.ty) ?? lv.ty) else lv.ty;
@@ -1887,54 +1964,86 @@ sema_expr :: scope {
         return sema_coerce.emitBinaryOp(ctx, bo.op, lv, rv, modId, nid);
     }
 
+    // `a < b < c` is `(a < b) and (b < c)` with each operand evaluated once,
+    // all of them before any compare. A chain over vectors ands its lane-wise
+    // compares lane by lane.
     private lowerChainedCmp :: (ctx: *sema_ctx.SemaCtx, idx: u32, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
         tree := ctx.treeOf(modId);
         cc := tree.chainedComparisons.items[idx as i64];
-        if cc.operands.len < 2 { return sema_ctx.ExprVal{ ref = ctx.builder.constBool(true), ty = ir_types.TYPE_BOOL }; }
+        if cc.operands.len < 2 or cc.ops.len == 0 { return sema_ctx.ExprVal{ ref = ctx.builder.constBool(true), ty = ir_types.TYPE_BOOL }; }
+        tt := *ctx.irMod.types;
+        scopeId := ctx.fnState.scopeId;
 
-        resSlot := ctx.builder.alloca(ir_types.TYPE_BOOL);
-        ctx.builder.store(resSlot, ctx.builder.constBool(false), ir_types.TYPE_BOOL);
-        noTys : [0]u32 = .[];
-        noArgs : [0]u32 = .[];
-        doneBlk := ctx.builder.appendBlock(ctx.nextBlockName("cc_done"), noTys[0..0]);
-
-        firstNode := tree.nodeIds.items[cc.operands.start as i64];
-        firstExp : ?u32 = null;
-        if isAutoCastNode(tree, firstNode) and cc.ops.len > 0 {
-            firstOp := tree.binOps.items[cc.ops.start as i64];
-            if rt := sema_decl.inferNodeType(ctx, modId, ctx.fnState.scopeId, tree.nodeIds.items[(cc.operands.start + 1) as i64], *ctx.fnState.subst) {
-                peerTy := if firstOp == .eq or firstOp == .neq then (peelOptionalExpected(*ctx.irMod.types, rt) ?? rt) else rt;
-                if peerTy != ir_types.TYPE_VOID { firstExp = peerTy; }
+        vals := List(sema_ctx.ExprVal).withCapacity(cc.operands.len as i64);
+        defer vals.deinit();
+        i : u32 = 0;
+        while i < cc.operands.len {
+            node := tree.nodeIds.items[cc.operands.start + i];
+            exp : ?u32 = null;
+            if sema_coerce.untypedExprKind(ctx, modId, scopeId, node) == .untyped_int {
+                exp = untypedChainPeer(ctx, modId, cc, i);
+            } else if isAutoCastNode(tree, node) {
+                peerOp := tree.binOps.items[cc.ops.start];
+                if i > 0 { peerOp = tree.binOps.items[cc.ops.start + i - 1]; }
+                peerTyOpt : ?u32 = null;
+                if i > 0 {
+                    peerTyOpt = vals.items[i - 1].ty;
+                } else {
+                    peerTyOpt = sema_decl.inferNodeType(ctx, modId, scopeId, tree.nodeIds.items[cc.operands.start + 1], *ctx.fnState.subst);
+                }
+                if rt := peerTyOpt {
+                    peerTy := if peerOp == .eq or peerOp == .neq then (peelOptionalExpected(tt, rt) ?? rt) else rt;
+                    if peerTy != ir_types.TYPE_VOID { exp = peerTy; }
+                }
             }
+            v := lowerExpr(ctx, node, exp) ?? return null;
+            if v.diverged or ctx.builder.isDead() { return v; }
+            vals.append(v);
+            i += 1;
         }
-        prevVal := lowerExpr(ctx, firstNode, firstExp) ?? return null;
-        if prevVal.diverged or ctx.builder.isDead() { return prevVal; }
 
+        acc : ?sema_ctx.ExprVal = null;
         oi : u32 = 0;
         while oi < cc.ops.len {
             op := tree.binOps.items[(cc.ops.start + oi) as i64];
-            nextNode := tree.nodeIds.items[(cc.operands.start + oi + 1) as i64];
-            nextExp : ?u32 = null;
-            if isAutoCastNode(tree, nextNode) {
-                peerTy := if op == .eq or op == .neq then (peelOptionalExpected(*ctx.irMod.types, prevVal.ty) ?? prevVal.ty) else prevVal.ty;
-                if peerTy != ir_types.TYPE_VOID { nextExp = peerTy; }
-            }
-            nextVal := lowerExpr(ctx, nextNode, nextExp) ?? return null;
-            if nextVal.diverged or ctx.builder.isDead() { return nextVal; }
-            cmp := sema_coerce.emitBinaryOp(ctx, op, prevVal, nextVal, modId, nid) ?? return null;
-            if oi + 1 == cc.ops.len {
-                ctx.builder.store(resSlot, cmp.ref, ir_types.TYPE_BOOL);
-                ctx.builder.br(doneBlk, noArgs[0..0]);
+            cmp := sema_coerce.emitBinaryOp(ctx, op, vals.items[oi], vals.items[oi + 1], modId, nid) ?? return null;
+            if a := acc {
+                if !sema_types.sameType(tt, a.ty, cmp.ty) {
+                    ctx.setErrAt(modId, tree.nodeIds.items[cc.operands.start + oi + 1], concat("cannot chain a comparison of type '", concat(tt.formatTypeName(a.ty), concat("' with one of type '", concat(tt.formatTypeName(cmp.ty), "'")))));
+                    return null;
+                }
+                acc = sema_ctx.ExprVal{ ref = ctx.builder.binOp(.bool_and, a.ty, a.ref, cmp.ref), ty = a.ty };
             } else {
-                contBlk := ctx.builder.appendBlock(ctx.nextBlockName("cc_next"), noTys[0..0]);
-                ctx.builder.condBr(cmp.ref, contBlk, noArgs[0..0], doneBlk, noArgs[0..0]);
-                ctx.builder.switchToBlock(contBlk);
+                acc = cmp;
             }
-            prevVal = nextVal;
             oi += 1;
         }
-        ctx.builder.switchToBlock(doneBlk);
-        return sema_ctx.ExprVal{ ref = ctx.builder.load(ir_types.TYPE_BOOL, resSlot), ty = ir_types.TYPE_BOOL };
+        return acc;
+    }
+
+    // The type an untyped integer operand of a chain takes: a typed
+    // neighbour's numeric type, the left one first, a vector's lane type.
+    private untypedChainPeer :: (ctx: *sema_ctx.SemaCtx, modId: u32, cc: ast.ChainedComparison, i: u32) -> ?u32 {
+        tree := ctx.treeOf(modId);
+        tt := *ctx.irMod.types;
+        scopeId := ctx.fnState.scopeId;
+        side : u32 = 0;
+        while side < 2 {
+            hasN := if side == 0 then i > 0 else i + 1 < cc.operands.len;
+            if hasN {
+                ni := if side == 0 then i - 1 else i + 1;
+                n := tree.nodeIds.items[cc.operands.start + ni];
+                if sema_coerce.untypedExprKind(ctx, modId, scopeId, n) != .untyped_int {
+                    if pt := sema_decl.inferNodeType(ctx, modId, scopeId, n, *ctx.fnState.subst) {
+                        ty := peelOptionalExpected(tt, pt) ?? pt;
+                        if tt.kindOf(ty) == .vector { ty = tt.types.items[ty].elemTy; }
+                        if tt.isNumeric(ty) { return ty; }
+                    }
+                }
+            }
+            side += 1;
+        }
+        return null;
     }
 
     private emitHostCpuArchStruct :: (ctx: *sema_ctx.SemaCtx, arch: string, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
@@ -2684,7 +2793,8 @@ sema_expr :: scope {
         baseRef : u32 = 0;
         baseTy : u32 = ir_types.TYPE_VOID;
         haveBase := false;
-        if pl := sema_stmt.lowerReadPlace(ctx, se.object) {
+        if rawPl := sema_stmt.lowerReadPlace(ctx, se.object) {
+            pl := sema_stmt.peelNarrowedPlace(ctx, tree, se.object, rawPl);
             if pl.kind == .mem_addr and ctx.irMod.types.kindOf(pl.pointeeTy) == .array {
                 arrTy := pl.pointeeTy;
                 elTy := ctx.irMod.types.types.items[arrTy as i64].elemTy;
@@ -2711,7 +2821,7 @@ sema_expr :: scope {
 
         bk := ctx.irMod.types.kindOf(baseTy);
         if bk == .array {
-            ctx.setErrAt(modId, nid, concat("cannot slice a temporary array of type '", concat(ctx.irMod.types.formatTypeName(baseTy), "'")));
+            ctx.setErrAt(modId, nid, concat("cannot slice a temporary array of type '", concat(ctx.irMod.types.formatTypeName(baseTy), "' — a slice is a view into the array's storage, and a temporary has none; bind it to a local first (`a := <expr>; a[..]`)")));
             return null;
         }
         elTy : u32 = ir_types.TYPE_U8;
@@ -3862,6 +3972,19 @@ sema_expr :: scope {
         return true;
     }
 
+    // A slice literal that names only `ptr`/`len` writes the fat pointer's own
+    // slots; any other field list is a list of elements.
+    private isSliceHeaderLiteral :: (tree: *ast.Ast, sl: ast.StructLiteral) -> bool {
+        fi : u32 = 0;
+        while fi < sl.field_inits.len {
+            fin := tree.fieldInits.items[sl.field_inits.start + fi];
+            nm := fin.name ?? return false;
+            if !slice.equal(nm, "ptr") and !slice.equal(nm, "len") { return false; }
+            fi += 1;
+        }
+        return true;
+    }
+
     private lowerStructLiteral :: (ctx: *sema_ctx.SemaCtx, idx: u32, expectedTy: ?u32, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
         dest := ctx.takeTargetSlot();
         scopeId := ctx.fnState.scopeId;
@@ -4001,6 +4124,24 @@ sema_expr :: scope {
         };
 
         tk := ctx.irMod.types.kindOf(targetTy);
+        if tk == .slice and sl.field_inits.len == 0 {
+            ctx.setErrAt(modId, nid, concat("'.{ }' is a struct literal, and '", concat(ctx.irMod.types.formatTypeName(targetTy), "' is not a struct")));
+            return null;
+        }
+        if tk == .slice and sl.struct_name == null and sl.type_expr == null and sl.init_block == null and !isSliceHeaderLiteral(tree, sl) {
+            elems := List(ast.NodeId).withCapacity(sl.field_inits.len as i64);
+            defer elems.deinit();
+            ei : u32 = 0;
+            while ei < sl.field_inits.len {
+                elems.append(tree.fieldInits.items[sl.field_inits.start + ei].value);
+                ei += 1;
+            }
+            alIdx := tree.arrayLiterals.len as u32;
+            tree.arrayLiterals.append(ast.ArrayLiteral{ elements = ast.pushRange(*tree.nodeIds, elems.items) });
+            arr := lowerArrayLiteral(ctx, alIdx, targetTy, modId, nid) ?? return null;
+            if arr.diverged or ctx.builder.isDead() { return arr; }
+            return sema_coerce.coerceVal(ctx, arr, targetTy, modId, nid);
+        }
         if tk == .slice {
             elTy := ctx.irMod.types.types.items[targetTy as i64].elemTy;
             mpTy := ctx.irMod.types.manyPointerTo(elTy, null);
@@ -5447,6 +5588,9 @@ sema_expr :: scope {
                         eu := sema_coerce.untypedExprKind(ctx, modId, scopeId, en);
                         if cur := accOpt {
                             accOpt = sema_coerce.mergeExprTypes(*ctx.irMod.types, cur, accUntyped, et, eu);
+                            if ctx.irMod.types.kindOf(cur) == .array {
+                                if w := sema_iface.widerBinding(*ctx.irMod.types, cur, et) { accOpt = w; }
+                            }
                             if eu == .none { accUntyped = .none; }
                             else if accUntyped == .untyped_int and eu == .untyped_float { accUntyped = .untyped_float; }
                         } else {
