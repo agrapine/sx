@@ -442,7 +442,8 @@ done
 for diag_src in \
     examples/ffi-objc/objc-property-arc-ownership-refuses-non-object-types.sx \
     examples/diagnostics/a-left-enum-literal-of-a-bit-operator-has-no-destination-type.sx \
-    examples/diagnostics/1230-diagnostics-slice-of-array-literal.sx; do
+    examples/diagnostics/1230-diagnostics-slice-of-array-literal.sx \
+    examples/diagnostics/a-value-match-on-a-return-binder-needs-an-arm-for-an-alternative-the-call-does-not-select.sx; do
     set +e
     zig_diag="$("$SX_BIN" ir-bin --target aarch64-apple-macos "$diag_src" -o "$work/boot_diag.sir" 2>&1 | \
         awk '/^error: /{msg=substr($0,8)} /^  --> /{print substr($0,7) ": error: " msg}')"
