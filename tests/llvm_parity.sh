@@ -1495,6 +1495,7 @@ for src in \
     examples/comptime/a-property-setter-at-compile-time-evaluates-its-receiver-before-its-value.sx \
     examples/comptime/a-field-store-at-compile-time-evaluates-its-value-then-its-target-once.sx \
     examples/comptime/a-property-setter-on-a-union-member-at-compile-time-can-take-its-value-from-another-member.sx \
+    examples/comptime/a-field-an-index-or-a-slice-of-a-null-checked-optional-at-compile-time-reaches-its-payload.sx \
     "$work/boot_rt_checks.sx"; do
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/rt_zig_${rid}" >/dev/null
