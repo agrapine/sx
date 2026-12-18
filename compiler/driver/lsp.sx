@@ -15,6 +15,7 @@ driver_lsp :: scope {
 
     private METHOD_NOT_FOUND : i64 : -32601;
     private INVALID_REQUEST : i64 : -32600;
+    private INVALID_PARAMS : i64 : -32602;
 
     private JKind :: enum u8 {
         null_k = 0;
@@ -346,7 +347,7 @@ driver_lsp :: scope {
     }
 
     // The body of the next message, or null at the end of stdin.
-    private readMessage :: (r: *Reader) -> ?string {
+    private readMessage :: (r: *Reader) -> ?[]u8 {
         line := List(u8).withCapacity(64);
         defer line.deinit();
         contentLength : ?i64 = null;
@@ -482,23 +483,22 @@ driver_lsp :: scope {
         character: i64;
     }
 
-    private lineStartOf :: (text: string, line: i64) -> ?i64 {
-        if line == 0 { return 0; }
-        seen : i64 = 0;
+    // The byte offset at which each line of `text` starts.
+    private lineStarts :: (text: string) -> List(i64) {
+        lines := List(i64).withCapacity(64);
+        lines.append(0);
         i : i64 = 0;
         while i < text.len {
-            if text[i] == '\n' {
-                seen += 1;
-                if seen == line { return i + 1; }
-            }
+            if text[i] == '\n' { lines.append(i + 1); }
             i += 1;
         }
-        return null;
+        return lines;
     }
 
     // The byte offset of an LSP position, whose character counts UTF-16 code units.
-    private offsetOf :: (text: string, pos: Position) -> ?i64 {
-        at := lineStartOf(text, pos.line) ?? { return null; };
+    private offsetOf :: (text: string, lines: *List(i64), pos: Position) -> ?i64 {
+        if pos.line < 0 or pos.line >= lines.len { return null; }
+        at := lines.items[pos.line];
         units : i64 = 0;
         while at < text.len and text[at] != '\n' and units < pos.character {
             n := utf8Len(text[at]);
@@ -509,26 +509,26 @@ driver_lsp :: scope {
         return at;
     }
 
-    private positionOf :: (text: string, offset: i64) -> Position {
-        line : i64 = 0;
-        lineStart : i64 = 0;
+    private positionOf :: (text: string, lines: *List(i64), offset: i64) -> Position {
         end := if offset < text.len then offset else text.len;
-        i : i64 = 0;
-        while i < end {
-            if text[i] == '\n' {
-                line += 1;
-                lineStart = i + 1;
+        lo : i64 = 0;
+        hi := lines.len - 1;
+        while lo < hi {
+            mid := (lo + hi + 1) / 2;
+            if lines.items[mid] <= end {
+                lo = mid;
+            } else {
+                hi = mid - 1;
             }
-            i += 1;
         }
         units : i64 = 0;
-        at := lineStart;
+        at := lines.items[lo];
         while at < end {
             n := utf8Len(text[at]);
             units += if n == 4 then 2 else 1;
             at += n;
         }
-        return Position{ line = line, character = units };
+        return Position{ line = lo, character = units };
     }
 
     private appendPosition :: (buf: *List(u8), p: Position) {
@@ -539,11 +539,11 @@ driver_lsp :: scope {
         buf.append('}');
     }
 
-    private appendRange :: (buf: *List(u8), text: string, start: i64, end: i64) {
+    private appendRange :: (buf: *List(u8), text: string, lines: *List(i64), start: i64, end: i64) {
         ir_types.appendStr(buf, "{\"start\":");
-        appendPosition(buf, positionOf(text, start));
+        appendPosition(buf, positionOf(text, lines, start));
         ir_types.appendStr(buf, ",\"end\":");
-        appendPosition(buf, positionOf(text, end));
+        appendPosition(buf, positionOf(text, lines, end));
         buf.append('}');
     }
 
@@ -624,10 +624,12 @@ driver_lsp :: scope {
     private Index :: struct {
         path: string;
         text: string;
+        lines: List(i64) = .{};
         decls: List(Decl) = .{};
         imports: List(string) = .{};
 
         deinit :: (self: *Index) {
+            self.lines.deinit();
             self.decls.deinit();
             self.imports.deinit();
         }
@@ -662,7 +664,7 @@ driver_lsp :: scope {
     }
 
     private buildIndex :: (path: string, text: string) -> Index {
-        idx := Index{ path = path, text = text };
+        idx := Index{ path = path, text = text, lines = lineStarts(text) };
         ts := lexer.lex(text);
         defer ts.deinit();
         n := ts.tokens.len;
@@ -927,7 +929,8 @@ driver_lsp :: scope {
                 while k < self.indexes.items[ii].imports.len {
                     spelling := self.indexes.items[ii].imports.items[k];
                     k += 1;
-                    resolved := self.resolver.resolvePath(baseDir, spelling) ?? { continue; };
+                    found := self.resolver.resolvePath(baseDir, spelling) ?? { continue; };
+                    resolved := self.absolute(found);
                     seen := false;
                     j : i64 = 0;
                     while j < out.len {
@@ -938,6 +941,13 @@ driver_lsp :: scope {
                 }
             }
             return out;
+        }
+
+        // `path` as an absolute path. The compiler gives a path under the working directory relative to it.
+        absolute :: (self: *Server, path: string) -> string {
+            if path.len > 0 and path[0] == '/' { return path; }
+            if cwd := self.resolver.cwd { return imports.joinPath(cwd, path); }
+            return path;
         }
 
         declAt :: (self: *Server, h: Hit) -> *Decl {
@@ -1028,14 +1038,17 @@ driver_lsp :: scope {
             ir_types.appendStr(buf, "{\"uri\":");
             appendJsonString(buf, pathToUri(idx.path));
             ir_types.appendStr(buf, ",\"range\":");
-            appendRange(buf, idx.text, d.start, d.end);
+            appendRange(buf, idx.text, *idx.lines, d.start, d.end);
             buf.append('}');
         }
 
         handleInitialize :: (self: *Server, js: *Json, id: string, params: ?i64) {
             if p := params {
                 if rootUri := js.getStr(p, "rootUri") {
-                    self.rootPath = uriToPath(rootUri);
+                    if root := uriToPath(rootUri) {
+                        self.rootPath = root;
+                        if enterDirectory(root) { self.resolver.cwd = imports.getCwd(); }
+                    }
                 }
             }
             sendResult(id, "{\"capabilities\":{\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":true},\"definitionProvider\":true,\"hoverProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]}},\"serverInfo\":{\"name\":\"sx-boot\",\"version\":\"0.0.0\"}}");
@@ -1044,6 +1057,8 @@ driver_lsp :: scope {
         setText :: (self: *Server, uri: string, text: string, version: i64) -> ?string {
             path := uriToPath(uri) ?? { return null; };
             if di := self.findDoc(path) {
+                self.dropIndex(path);
+                mem.free(context.allocator, self.docs.items[di].text);
                 self.docs.items[di].text = text;
                 self.docs.items[di].version = version;
             } else {
@@ -1086,8 +1101,9 @@ driver_lsp :: scope {
             uri := js.getStr(td, "uri") ?? { return; };
             path := uriToPath(uri) ?? { return; };
             if di := self.findDoc(path) {
-                self.docs.swapRemove(di);
                 self.dropIndex(path);
+                mem.free(context.allocator, self.docs.items[di].text);
+                self.docs.swapRemove(di);
             }
         }
 
@@ -1099,7 +1115,8 @@ driver_lsp :: scope {
             line := js.getInt(pos, "line") ?? { return null; };
             character := js.getInt(pos, "character") ?? { return null; };
             ii := self.indexOf(path) ?? { return null; };
-            off := offsetOf(self.indexes.items[ii].text, Position{ line = line, character = character }) ?? { return null; };
+            idx : *Index = *self.indexes.items[ii];
+            off := offsetOf(idx.text, *idx.lines, Position{ line = line, character = character }) ?? { return null; };
             return Located{ path = path, offset = off };
         }
 
@@ -1373,7 +1390,7 @@ driver_lsp :: scope {
                     col : i64 = 1;
                     msg := line;
                     if l := loc {
-                        file = l.path;
+                        file = self.absolute(l.path);
                         lineNo = l.line;
                         col = l.col;
                         msg = l.message;
@@ -1446,8 +1463,13 @@ driver_lsp :: scope {
             } else if slice.equal(method, "textDocument/didClose") {
                 if p := params { self.handleDidClose(*js, p); }
             } else if idNode != null {
-                p := params ?? {
+                isPositional := slice.equal(method, "textDocument/definition") or slice.equal(method, "textDocument/hover") or slice.equal(method, "textDocument/completion") or slice.equal(method, "textDocument/documentSymbol");
+                if !isPositional {
                     sendError(id, METHOD_NOT_FOUND, concat("unsupported method: ", method));
+                    return;
+                }
+                p := params ?? {
+                    sendError(id, INVALID_PARAMS, concat("missing params of ", method));
                     return;
                 };
                 if slice.equal(method, "textDocument/definition") {
@@ -1456,12 +1478,23 @@ driver_lsp :: scope {
                     self.handleHover(*js, id, p);
                 } else if slice.equal(method, "textDocument/completion") {
                     self.handleCompletion(*js, id, p);
-                } else if slice.equal(method, "textDocument/documentSymbol") {
-                    self.handleDocumentSymbol(*js, id, p);
                 } else {
-                    sendError(id, METHOD_NOT_FOUND, concat("unsupported method: ", method));
+                    self.handleDocumentSymbol(*js, id, p);
                 }
             }
+        }
+    }
+
+    // Makes `path` the working directory, against which the compiler resolves an import spelled from the root.
+    private enterDirectory :: (path: string) -> bool {
+        z := mem.cloneZ(context.allocator, path);
+        defer mem.free(context.allocator, z);
+        inline if @host.os == .linux {
+            sysNum : i64 = 49;
+            inline if @host.arch == .x86_64 { sysNum = 80; }
+            return cimport.linuxSyscall(sysNum, @reinterpret(usize, z.ptr) as i64, 0, 0, 0, 0, 0) == 0;
+        } else {
+            return c.chdir(z) == 0;
         }
     }
 
@@ -1534,16 +1567,18 @@ driver_lsp :: scope {
 
     // One diagnostic at the 1-based `line` and byte `col` of `text`, over the word that starts there.
     private appendDiagnostic :: (buf: *List(u8), text: string, line: i64, col: i64, msg: string) {
+        lines := lineStarts(text);
+        defer lines.deinit();
         start := text.len;
-        if ls := lineStartOf(text, line - 1) {
-            start = ls + col - 1;
+        if line >= 1 and line <= lines.len {
+            start = lines.items[line - 1] + col - 1;
             if start > text.len { start = text.len; }
         }
         end := start;
         while end < text.len and isIdentChar(text[end]) { end += 1; }
         if end == start and end < text.len and text[end] != '\n' { end += utf8Len(text[end]); }
         ir_types.appendStr(buf, "{\"range\":");
-        appendRange(buf, text, start, end);
+        appendRange(buf, text, *lines, start, end);
         ir_types.appendStr(buf, ",\"severity\":1,\"source\":\"sx\",\"message\":");
         appendJsonString(buf, msg);
         buf.append('}');
@@ -1587,9 +1622,9 @@ driver_lsp :: scope {
         ir_types.appendStr(buf, ",\"range\":");
         rangeEnd := d.sigEnd;
         if be := d.bodyEnd { rangeEnd = be + 1; }
-        appendRange(buf, idx.text, d.start, rangeEnd);
+        appendRange(buf, idx.text, *idx.lines, d.start, rangeEnd);
         ir_types.appendStr(buf, ",\"selectionRange\":");
-        appendRange(buf, idx.text, d.start, d.end);
+        appendRange(buf, idx.text, *idx.lines, d.start, d.end);
         if d.bodyStart != null {
             ir_types.appendStr(buf, ",\"children\":[");
             first := true;
@@ -1628,6 +1663,7 @@ driver_lsp :: scope {
         while true {
             body := readMessage(*reader) ?? { return; };
             srv.handleMessage(body);
+            mem.free(context.allocator, body);
         }
     }
 }

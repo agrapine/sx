@@ -4,7 +4,8 @@ const corpus_paths = @import("corpus_paths");
 // The installed sx builds compiler/driver/main.sx, and an editor session runs
 // `sx-boot lsp` through its stdin and stdout. The program prints at compile
 // time: the server sends that output to its stderr, not into the messages on
-// its stdout.
+// its stdout. The server starts outside the workspace, and app/view.sx spells
+// its import from the workspace root.
 
 const main_source =
     \\@import "modules/std.sx";
@@ -30,6 +31,10 @@ const main_source =
     \\}
     \\
     \\ANNOUNCED :: @run announce();
+    \\
+    \\@import "app/view.sx";
+    \\
+    \\uses :: () -> i64 => one();
     \\
 ;
 
@@ -143,13 +148,17 @@ test "an editor session runs on sx-boot lsp from initialize to exit" {
     try cwd.createDir(io, workspace, .default_dir);
     const main_path = try std.fs.path.join(a, &.{ workspace, "main.sx" });
     try cwd.writeFile(io, .{ .sub_path = main_path, .data = main_source });
+    try cwd.createDirPath(io, try std.fs.path.join(a, &.{ workspace, "app" }));
+    try cwd.createDirPath(io, try std.fs.path.join(a, &.{ workspace, "lib" }));
+    try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ workspace, "app", "view.sx" }), .data = "@import \"lib/util.sx\";\n" });
+    try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ workspace, "lib", "util.sx" }), .data = "one :: () -> i64 {\n    return 1;\n}\n" });
     const root_uri = try std.fmt.allocPrint(a, "file://{s}", .{workspace});
     const uri = try std.fmt.allocPrint(a, "file://{s}", .{main_path});
 
     var env = std.process.Environ.Map.init(a);
     try env.put("SX_STDLIB_PATH", corpus_paths.library_dir);
     var read_buf: [4096]u8 = undefined;
-    var session = try startSession(a, io, sx_boot, workspace, &env, &read_buf);
+    var session = try startSession(a, io, sx_boot, dir, &env, &read_buf);
     errdefer session.child.kill(io);
 
     const init = try session.request(1, "initialize", try std.fmt.allocPrint(a, "{{\"rootUri\":{s},\"capabilities\":{{}}}}", .{try jsonString(a, root_uri)}));
@@ -193,6 +202,10 @@ test "an editor session runs on sx-boot lsp from initialize to exit" {
     // `print` is declared in library/modules/std.sx.
     const imported = (try session.request(5, "textDocument/definition", try position(a, uri, 14, 5))).object.get("result").?.object;
     try std.testing.expect(std.mem.endsWith(u8, imported.get("uri").?.string, "/modules/std.sx"));
+
+    // `one` is declared in lib/util.sx, under the working directory of the server.
+    const nested = (try session.request(6, "textDocument/definition", try position(a, uri, 26, 22))).object.get("result").?.object;
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "file://{s}/lib/util.sx", .{workspace}), nested.get("uri").?.string);
 
     try endSession(&session);
 
