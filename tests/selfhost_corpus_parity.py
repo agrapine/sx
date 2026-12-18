@@ -604,6 +604,17 @@ def observe(side, ex, plan, host, extra_flags=()):
     obs.exit = obs.run.exit
     obs.stdout = trim_nl(normalize_std(obs.run.stdout))
     obs.stderr = trim_nl(normalize_std(obs.run.stderr))
+    if obs.run.exit != 0 and not obs.run.timeout:
+        # `run --compile-only` of the Zig reference stops before the C sources
+        # and the link. A source that fails there is invalid, though the run
+        # reports it: a build of the program tells the two apart.
+        probe = os.path.join(side.mirror, SANDBOX, f"link_{key}")
+        try:
+            built = side.sx(["build", ex.rel, "-o", probe] + flags)
+            if built.exit != 0 and not built.timeout:
+                obs.accepted = False
+        finally:
+            remove_tree(probe)
     return obs
 
 
@@ -639,16 +650,30 @@ def expected_of(ex, plan):
 
 def stream_diffs(ex, plan, obs):
     """How `obs` differs from the expected files: (what, expected, actual) triples."""
+    if plan.mode == "apk":
+        return [] if obs.exit == 0 else [("exit", "0", str(obs.exit))]
     want_exit, exp_out, exp_err = expected_of(ex, plan)
     diffs = []
     if obs.exit != want_exit:
         diffs.append(("exit", str(want_exit), str(obs.exit)))
-    if plan.mode != "apk":
-        if not plan.no_exec and obs.stdout != exp_out:
-            diffs.append(("stdout", exp_out, obs.stdout))
-        if obs.stderr != exp_err:
-            diffs.append(("stderr", exp_err, obs.stderr))
+    if not plan.no_exec and obs.stdout != exp_out:
+        diffs.append(("stdout", exp_out, obs.stdout))
+    if obs.stderr != exp_err:
+        diffs.append(("stderr", exp_err, obs.stderr))
     return diffs
+
+
+def first_error(text):
+    for line in text.splitlines():
+        at = line.find("error:")
+        if at >= 0:
+            return line[at:].strip()
+    return None
+
+
+def signal_name(code):
+    n = code - 128
+    return signal.Signals(n).name if n in signal.Signals._value2member_map_ else None
 
 
 def classify(ex, plan, obs, ref_obs):
@@ -664,14 +689,21 @@ def classify(ex, plan, obs, ref_obs):
     elif ref_obs is not None and not ref_obs.accepted and obs.accepted:
         labels.append(("false-acceptance", "the reference rejects this source and this compiler accepts it"))
     elif not obs.accepted and diffs:
-        labels.append(("wrong-diagnostic", first_diff(diffs)))
+        want = first_error(trim_nl(normalize_std(ex.err_raw or "")))
+        got = first_error(obs.stderr)
+        if want is not None and want == got and not any(d[0] == "exit" for d in diffs):
+            labels.append(("diagnostic-format", f"the same first error, another rendering: {first_diff(diffs)}"))
+        elif want is not None and want != got:
+            labels.append(("wrong-diagnostic", f"expected {want[:160]!r}, got {(got or first_line(obs.stderr))[:160]!r}"))
+        else:
+            labels.append(("wrong-diagnostic", first_diff(diffs)))
     labels += obs.artifacts
     if obs.accepted and not labels:
         run = obs.run
         if run is not None and run.timeout:
             labels.append(("run-timeout", "the program ran past the timeout"))
-        elif run is not None and run.signal is not None and any(d[0] == "exit" for d in diffs):
-            labels.append(("run-signal", f"the program ended with {run.signal}"))
+        elif run is not None and run.exit > 128 and signal_name(run.exit) and any(d[0] == "exit" for d in diffs):
+            labels.append(("run-signal", f"the program ended with exit {run.exit} ({signal_name(run.exit)}): {first_diff(diffs)}"))
         elif any(d[0] == "exit" for d in diffs):
             labels.append(("exit-mismatch", first_diff(diffs)))
         elif diffs:
@@ -720,10 +752,11 @@ def compare_example(ex, ref, cand, host):
         return Result(ex.rel, "corpus-error", plan.corpus_error)
     if plan.excluded:
         return Result(ex.rel, "excluded", plan.excluded)
-    try:
-        expected_of(ex, plan)
-    except ValueError:
-        return Result(ex.rel, "corpus-error", f"unparseable .exit '{ex.exit_raw.strip()}'")
+    if plan.mode != "apk":
+        try:
+            expected_of(ex, plan)
+        except ValueError:
+            return Result(ex.rel, "corpus-error", f"unparseable .exit '{ex.exit_raw.strip()}'")
     ref_obs = observe(ref, ex, plan, host)
     cand_obs = observe(cand, ex, plan, host)
     res = Result(ex.rel, "pass", excluded_checks=plan.excluded_checks,
@@ -886,7 +919,9 @@ def build_candidate(ref_side, dst):
 
 def compare(args, examples_dir, filters, candidate, report=None, progress=True, out=sys.stdout):
     """Run the comparison. Returns (clean, results)."""
-    scratch = tempfile.mkdtemp(prefix="sx-corpus-parity.")
+    # The compilers print a path under the working directory relative to it,
+    # and the working directory is canonical: so is each path the tool gives.
+    scratch = os.path.realpath(tempfile.mkdtemp(prefix="sx-corpus-parity."))
     try:
         ref_bin = make_mirror(os.path.join(scratch, "reference"), args.reference)
         cand_bin = make_mirror(os.path.join(scratch, "candidate"), candidate)
@@ -931,8 +966,10 @@ def self_test(args):
     failures = []
 
     def check(cond, what):
-        print(f"{'ok  ' if cond else 'FAIL'} {what}")
-        if not cond:
+        if cond:
+            print(f"ok   {what}")
+        else:
+            print(f"FAIL {what}", file=sys.stderr)
             failures.append(what)
 
     source = read_text(CORPUS_RUNNER)
@@ -976,6 +1013,9 @@ def self_test(args):
           "a valid program that exits nonzero runs and is not a rejection")
     check(res["refuses-a-string-for-an-integer"].status == "pass" and res["refuses-a-string-for-an-integer"].candidate_phase == "rejected",
           "an invalid source is a rejection on both compilers")
+    late = res["links-two-definitions-of-one-c-symbol"]
+    check(late.status == "pass" and late.reference_phase == "rejected",
+          "a source that only the link rejects is a rejection, though the reference compiles it with run --compile-only")
     check(res["runs-on-another-host-only"].status == "excluded" and "host only" in res["runs-on-another-host-only"].reason,
           "a host-gated example is excluded with its reason")
     check("excluded (" in text and "runs-on-another-host-only" in text, "the report lists each excluded example")
@@ -999,6 +1039,13 @@ def self_test(args):
     check(not clean and labels(res["refuses-a-string-for-an-integer"]) == ["wrong-diagnostic"],
           "a different diagnostic of a rejected source is a wrong diagnostic")
 
+    clean, res, _ = run_with("reformat-diagnostic")
+    check(not clean and labels(res["refuses-a-string-for-an-integer"]) == ["diagnostic-format"],
+          "the same first error in another rendering is a diagnostic format difference")
+
+    clean, res, _ = run_with("program-signal")
+    check(not clean and labels(res["prints-a-greeting"]) == ["run-signal"], "a program that ends with a signal is a run signal")
+
     clean, res, _ = run_with("wrong-output")
     check(not clean and labels(res["prints-a-greeting"]) == ["output-mismatch"], "a different stdout is an output mismatch")
     check(labels(res["exits-with-three"]) == ["exit-mismatch"], "a different exit code is an exit mismatch")
@@ -1020,7 +1067,8 @@ def self_test(args):
     check(not clean and all(r.status in ("fail", "excluded") for r in res.values()),
           "a candidate that accepts fewer programs gets no clean verdict")
 
-    print(f"selfhost_corpus_parity self-test: {'FAIL' if failures else 'OK'} ({len(failures)} failures)")
+    print(f"selfhost_corpus_parity self-test: {'FAIL' if failures else 'OK'} ({len(failures)} failures)",
+          file=sys.stderr if failures else sys.stdout)
     return not failures
 
 

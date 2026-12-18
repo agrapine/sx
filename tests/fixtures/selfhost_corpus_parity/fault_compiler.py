@@ -35,6 +35,12 @@ if FAULT == "reject-all" and source:
 if FAULT == "reject-valid" and fixture == "prints-a-greeting":
     leave(1, err="error: injected rejection of a valid program\n")
 if FAULT == "accept-invalid" and fixture == "refuses-a-string-for-an-integer":
+    if command == "build":
+        out = args[args.index("-o") + 1]
+        with open(out, "w") as f:
+            f.write("#!/bin/sh\nexit 1\n")
+        os.chmod(out, 0o755)
+        leave(0)
     if compile_only:
         leave(0)
     with open(EXPECTED_STDERR) as f:
@@ -43,6 +49,11 @@ if FAULT == "reject-nonzero-exit" and fixture == "exits-with-three":
     leave(3, out="failing with three\n")
 if FAULT == "wrong-diagnostic" and fixture == "refuses-a-string-for-an-integer":
     leave(1, err="error: an injected diagnostic\n")
+if FAULT == "reformat-diagnostic" and fixture == "refuses-a-string-for-an-integer":
+    with open(EXPECTED_STDERR) as f:
+        leave(1, err=f"{source}:2:15: {f.readline()}")
+if FAULT == "program-signal" and command == "run" and not compile_only and fixture == "prints-a-greeting":
+    leave(139, out="hello\n")
 if FAULT == "wrong-output" and command == "run" and not compile_only:
     if fixture == "prints-a-greeting":
         leave(0, out="hello, other\n")
