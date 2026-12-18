@@ -1459,6 +1459,12 @@ for src in \
     examples/comptime/a-property-setter-at-compile-time-evaluates-its-receiver-before-its-value.sx \
     examples/comptime/a-field-store-at-compile-time-evaluates-its-value-then-its-target-once.sx \
     examples/comptime/a-property-setter-on-a-union-member-at-compile-time-can-take-its-value-from-another-member.sx \
+    examples/comptime/a-pointer-to-a-narrow-union-member-at-compile-time-reads-its-own-bytes-after-a-wider-store.sx \
+    examples/comptime/a-store-through-a-pointer-to-a-narrow-union-member-at-compile-time-keeps-the-wider-bytes.sx \
+    examples/comptime/a-pointer-into-a-union-member-at-compile-time-reads-at-its-offset-after-another-member-is-stored.sx \
+    examples/comptime/a-pointer-into-a-union-member-at-compile-time-stays-on-its-storage-when-the-whole-union-is-assigned.sx \
+    examples/comptime/a-promoted-union-member-store-at-compile-time-keeps-the-bytes-around-it.sx \
+    examples/comptime/a-union-literal-at-compile-time-can-name-two-members-of-one-anonymous-arm.sx \
     examples/types/0194-types-union-literal-init.sx \
     "$work/boot_rt_checks.sx"; do
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
@@ -1475,6 +1481,7 @@ done
 
 for d_src in \
     examples/diagnostics/1191-diagnostics-union-literal-overlap.sx \
+    examples/diagnostics/a-union-literal-at-compile-time-that-names-two-overlapping-members-is-an-error.sx \
     examples/diagnostics/a-positional-union-literal-is-an-error.sx; do
     set +e
     zig_diag="$("$SX_BIN" ir --opt 0 "$d_src" 2>&1 >/dev/null | \

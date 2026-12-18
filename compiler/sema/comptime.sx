@@ -179,6 +179,14 @@ sema_ct :: scope {
         member: i64;
     }
 
+    // The member that a pointer taken through union storage `hold.storage`
+    // reads that storage as. `outer` is the view of the union storage that
+    // holds this one.
+    UnionView :: struct {
+        hold: UnionHold;
+        outer: ?i64 = null;
+    }
+
     PropertyAccessors :: struct {
         setNode: ?ast.NodeId = null;
         getNode: ?ast.NodeId = null;
@@ -225,6 +233,10 @@ sema_ct :: scope {
         fields: List(FieldSlot) = .{};
         elems: List(i64) = .{};
         closureEnv: List(Binding) = .{};
+        // A pointer or a slice taken to a union member, or into one, reads
+        // and writes its target as the members that this entry of
+        // `Evaluator.unionViews` names.
+        unionView: ?i64 = null;
     }
 
     FlowKind :: enum u8 {
@@ -662,6 +674,7 @@ sema_ct :: scope {
         cells: List(EvalVal) = .{};
         cellGlobalOwner: List(?i64) = .{};
         unionStores: HashMap(i64, UnionStore) = .{};
+        unionViews: List(UnionView) = .{};
         provenPresent: List(?string) = .{};
         globalCells: ir_types.StrMap = .{};
         globalSlots: List(GlobalSlotRec) = .{};
@@ -712,6 +725,7 @@ sema_ct :: scope {
                 kv.valuePtr.parked.deinit();
             }
             self.unionStores.deinit();
+            self.unionViews.deinit();
             self.provenPresent.deinit();
             self.globalCells.deinit();
             self.globalSlots.deinit();
@@ -1217,13 +1231,22 @@ sema_ct :: scope {
                 storage := cur.fields.items[0].cellId;
                 src := nv.fields.items[0].cellId;
                 held := self.cells.items[src];
-                if sema_types.sameType(*self.ctx.irMod.types, self.heldMemberTy(storage), self.heldMemberTy(src)) {
+                ht := self.heldMemberTy(storage);
+                nt := self.heldMemberTy(src);
+                if sema_types.sameType(*self.ctx.irMod.types, ht, nt) {
                     self.storeIntoCell(storage, held);
                 } else {
-                    self.cells.items[storage] = held;
-                    if owner := self.cellGlobalOwner.items[storage] {
-                        self.markCellTreeOwner(storage, owner);
+                    prev := self.cells.items[storage];
+                    if pv := self.takeParkedMember(storage, nt) {
+                        self.cells.items[storage] = pv;
+                        self.storeIntoCell(storage, held);
+                    } else {
+                        self.cells.items[storage] = held;
+                        if owner := self.cellGlobalOwner.items[storage] {
+                            self.markCellTreeOwner(storage, owner);
+                        }
                     }
+                    if prev.kind == .agg_v { self.parkMember(storage, ht, prev); }
                 }
                 self.copyUnionStore(storage, src);
                 return;
@@ -2332,6 +2355,66 @@ sema_ct :: scope {
             return cid;
         }
 
+        // The cell of the member of union value `agg` that the anonymous
+        // struct arm of `pf` promotes.
+        promotedCell :: (self: *Evaluator, agg: EvalVal, pf: sema_types.PromotedUnionField, store: bool, holds: ?*List(UnionHold)) -> ?i64 {
+            arm := self.placeMemberCell(agg, pf.memberIdx as i64, store, holds) ?? return null;
+            return self.cells.items[arm].fields.items[pf.subIdx as i64].cellId;
+        }
+
+        // The view of a pointer taken through the union members of `holds`,
+        // outermost first. A pointer taken through no union member has none.
+        viewOf :: (self: *Evaluator, holds: *List(UnionHold)) -> ?i64 {
+            out : ?i64 = null;
+            i : i64 = 0;
+            while i < holds.len {
+                self.unionViews.append(UnionView{ hold = holds.items[i], outer = out });
+                out = self.unionViews.len - 1;
+                i += 1;
+            }
+            return out;
+        }
+
+        // Makes each union storage of view `view` hold the member that the
+        // view names, outermost first.
+        selectView :: (self: *Evaluator, view: ?i64, store: bool) -> bool {
+            vi := view ?? return true;
+            uv := self.unionViews.items[vi];
+            if !self.selectView(uv.outer, store) { return false; }
+            return self.holdUnionMember(uv.hold.storage, uv.hold.member, store);
+        }
+
+        // Appends the union members of view `view` to `holds`, outermost
+        // first.
+        appendViewHolds :: (self: *Evaluator, view: ?i64, holds: *List(UnionHold)) {
+            vi := view ?? return;
+            uv := self.unionViews.items[vi];
+            self.appendViewHolds(uv.outer, holds);
+            holds.append(uv.hold);
+        }
+
+        // Makes the union storages of the view of pointer `pv` hold the
+        // members it names. `holds` gets those members, since a place that
+        // goes on from the pointer's target is in the storage it names.
+        enterView :: (self: *Evaluator, pv: EvalVal, store: bool, holds: ?*List(UnionHold)) -> bool {
+            if !self.selectView(pv.unionView, store) { return false; }
+            if h := holds {
+                h.len = 0;
+                self.appendViewHolds(pv.unionView, h);
+            }
+            return true;
+        }
+
+        // The cell that pointer `pv` targets, through the members of its
+        // view.
+        ptrTargetCell :: (self: *Evaluator, pv: EvalVal, store: bool, holds: ?*List(UnionHold)) -> ?i64 {
+            if !self.enterView(pv, store, holds) { return null; }
+            if pv.boolVal and self.cells.items[pv.cellId].kind == .agg_v and pv.ptrOffset >= 0 and pv.ptrOffset < self.cells.items[pv.cellId].elems.len {
+                return self.cells.items[pv.cellId].elems.items[pv.ptrOffset];
+            }
+            return pv.cellId;
+        }
+
         stringToByteCell :: (self: *Evaluator, s: string) -> i64 {
             out := EvalVal{ kind = .agg_v, intVal = s.len + 1, isRawHeap = true, elemStride = 1 };
             i : i64 = 0;
@@ -2779,31 +2862,43 @@ sema_ct :: scope {
             return evalCastVal(self.ctx, v, dstTy);
         }
 
-        // A union literal names at most one member, and that member's value
-        // fills the storage every member shares.
+        // A union literal names one member, or members of one anonymous
+        // struct arm. Their values fill the storage every member shares.
         coerceUnionVal :: (self: *Evaluator, v: EvalVal, dstTy: u32) -> EvalVal {
             tt := *self.ctx.irMod.types;
             if vt := v.typeId {
                 if sema_types.sameType(tt, vt, dstTy) { return v; }
             }
             if v.fields.len == 0 { return self.makeZeroValForType(dstTy); }
-            tr := tt.types.items[dstTy as i64];
-            fs := v.fields.items[0];
-            mi : i64 = 0;
-            if fnm := fs.name {
-                while mi < tr.fields.len and !slice.equal(tt.getString(tr.fields.items[mi].name), fnm) { mi += 1; }
-                if mi == tr.fields.len {
-                    self.errMsg = concat("field '", concat(fnm, concat("' not found on type '", concat(tt.formatTypeName(dstTy), "'"))));
-                    self.errSite = v.braceLitSite;
-                    return self.makeZeroValForType(dstTy);
-                }
+            names := List(?string).withCapacity(v.fields.len);
+            defer names.deinit();
+            fi : i64 = 0;
+            while fi < v.fields.len {
+                names.append(v.fields.items[fi].name);
+                fi += 1;
+            }
+            if msg := sema_types.unionLiteralError(tt, dstTy, names.items) {
+                self.errMsg = msg;
+                self.errSite = v.braceLitSite;
+                return self.makeZeroValForType(dstTy);
             }
             out := self.makeRawZeroValForType(dstTy);
             storage := out.fields.items[0].cellId;
-            cv := self.evalCoerceVal(self.cloneVal(self.cells.items[fs.cellId]), tr.fields.items[mi].ty);
-            self.cells.items[storage] = cv;
-            sp := self.unionStores.getPtr(storage)?!;
-            sp.held = mi;
+            fi = 0;
+            while fi < v.fields.len {
+                fs := v.fields.items[fi];
+                fv := self.cloneVal(self.cells.items[fs.cellId]);
+                if mi := sema_types.findUnionField(tt, dstTy, fs.name?!) {
+                    self.cells.items[storage] = self.evalCoerceVal(fv, tt.types.items[dstTy as i64].fields.items[mi as i64].ty);
+                    sp := self.unionStores.getPtr(storage)?!;
+                    sp.held = mi as i64;
+                } else {
+                    pf := sema_types.findPromotedUnionField(tt, dstTy, fs.name?!)?!;
+                    sub := self.promotedCell(out, pf, true, null)?!;
+                    self.cells.items[sub] = self.evalCoerceVal(fv, pf.subTy);
+                }
+                fi += 1;
+            }
             return out;
         }
 
@@ -4206,16 +4301,12 @@ sema_ct :: scope {
                     r := self.evalNode(modId, scopeId, inner, env);
                     if r.flow != .normal { return null; }
                     if r.val.kind == .ptr_v {
-                        targetCell := r.val.cellId;
                         if r.val.boolVal {
                             if self.byteOverlayPointee(r.val) != null or self.hasStrideMismatch(r.val) {
                                 return null;
                             }
-                            bc := self.cells.items[r.val.cellId];
-                            if bc.kind == .agg_v and r.val.ptrOffset >= 0 and r.val.ptrOffset < bc.elems.len {
-                                targetCell = bc.elems.items[r.val.ptrOffset];
-                            }
                         }
+                        targetCell := self.ptrTargetCell(r.val, store, holds) ?? return null;
                         if access != .addr {
                             if !self.touchCell(targetCell, access) { return null; }
                         }
@@ -4256,6 +4347,7 @@ sema_ct :: scope {
                     }
                     resCellOpt : ?i64 = null;
                     if baseVal.kind == .ptr_v {
+                        if !self.enterView(baseVal, store, holds) { return null; }
                         if baseVal.boolVal {
                             if self.byteOverlayPointee(baseVal) != null or self.hasStrideMismatch(baseVal) {
                                 return null;
@@ -4279,6 +4371,7 @@ sema_ct :: scope {
                         }
                     }
                     if resCellOpt == null and baseVal.kind == .slice_v {
+                        if !self.enterView(baseVal, store, holds) { return null; }
                         if bc := baseVal.backingCell {
                             eff := baseVal.ptrOffset + pos;
                             if eff >= 0 and eff < self.cells.items[bc].elems.len {
@@ -4363,11 +4456,7 @@ sema_ct :: scope {
                     return null;
                 }
                 if r.val.kind == .ptr_v {
-                    if r.val.boolVal and self.cells.items[r.val.cellId].kind == .agg_v and r.val.ptrOffset >= 0 and r.val.ptrOffset < self.cells.items[r.val.cellId].elems.len {
-                        baseCell = self.cells.items[r.val.cellId].elems.items[r.val.ptrOffset];
-                    } else {
-                        baseCell = r.val.cellId;
-                    }
+                    baseCell = self.ptrTargetCell(r.val, store, holds) ?? return null;
                 } else {
                     baseCell = self.allocCell(r.val);
                 }
@@ -4375,7 +4464,7 @@ sema_ct :: scope {
             if self.needsDerefTouch(baseCell) {
                 if !self.touchCell(baseCell, .read) { return null; }
             }
-            baseCell = self.derefObjectCell(baseCell);
+            baseCell = self.derefObjectCell(baseCell, store, holds) ?? return null;
             if self.cells.items[baseCell].kind == .agg_v {
                 resCellOpt : ?i64 = null;
                 fi : i64 = 0;
@@ -4387,6 +4476,11 @@ sema_ct :: scope {
                         }
                     }
                     fi += 1;
+                }
+                if resCellOpt == null and self.isUnionVal(self.cells.items[baseCell]) {
+                    if pf := sema_types.findPromotedUnionField(*self.ctx.irMod.types, self.cells.items[baseCell].typeId?!, fa.field) {
+                        resCellOpt = self.promotedCell(self.cells.items[baseCell], pf, store, holds) ?? return null;
+                    }
                 }
                 if resCellOpt == null {
                     if idxNum := parseDecimalIndex(fa.field) {
@@ -4420,13 +4514,9 @@ sema_ct :: scope {
             return cid;
         }
 
-        derefObjectCell :: (self: *Evaluator, cid: i64) -> i64 {
+        derefObjectCell :: (self: *Evaluator, cid: i64, store: bool, holds: ?*List(UnionHold)) -> ?i64 {
             if self.cells.items[cid].kind != .ptr_v { return cid; }
-            pv := self.cells.items[cid];
-            if pv.boolVal and self.cells.items[pv.cellId].kind == .agg_v and pv.ptrOffset >= 0 and pv.ptrOffset < self.cells.items[pv.cellId].elems.len {
-                return self.cells.items[pv.cellId].elems.items[pv.ptrOffset];
-            }
-            return pv.cellId;
+            return self.ptrTargetCell(self.cells.items[cid], store, holds);
         }
 
         // The type of the value of `nid`, from the types of the cells that it
@@ -4538,7 +4628,7 @@ sema_ct :: scope {
                 if r.flow != .normal { return r; }
                 recv = self.allocCell(r.val);
             }
-            recv = self.derefObjectCell(recv);
+            recv = self.derefObjectCell(recv, store, *holds) ?? return EvalResult{ flow = .failed };
             rv := self.cells.items[recv];
             sNode := rv.structNodeId ?? {
                 self.errMsg = "@run: invalid assignment target";
@@ -4586,6 +4676,7 @@ sema_ct :: scope {
                     r := self.evalNode(modId, scopeId, inner, env);
                     if r.flow != .normal { return .flow_stop(r); }
                     if r.val.kind != .ptr_v { return .invalid; }
+                    if !self.enterView(r.val, access == .write, null) { return .flow_stop(EvalResult{ flow = .failed }); }
                     if r.val.boolVal {
                         if et := self.byteOverlayPointee(r.val) {
                             return .byte_span(ByteSpanPlace{ bufCell = r.val.cellId, byteOff = r.val.ptrOffset, pointeeTy = et });
@@ -4626,6 +4717,7 @@ sema_ct :: scope {
                         }
                     }
                     if baseVal.kind == .ptr_v {
+                        if !self.enterView(baseVal, access == .write, null) { return .flow_stop(EvalResult{ flow = .failed }); }
                         if baseVal.boolVal {
                             if et := self.byteOverlayPointee(baseVal) {
                                 pSz := self.ctx.irMod.types.sizeOf(et) as i64;
@@ -4685,7 +4777,9 @@ sema_ct :: scope {
                     ir := self.evalNode(modId, scopeId, ix.index, env);
                     if ir.flow != .normal { return ir; }
                     pos := ir.val.intVal;
-                    if bc := self.evalPlaceAccess(modId, scopeId, ix.object, env, .addr) {
+                    holds : List(UnionHold) = .{};
+                    defer holds.deinit();
+                    if bc := self.evalPlaceAccessImpl(modId, scopeId, ix.object, env, .addr, false, *holds) {
                         if self.needsDerefTouch(bc) {
                             if !self.touchCell(bc, .read) { return EvalResult{ flow = .failed }; }
                         }
@@ -4714,7 +4808,7 @@ sema_ct :: scope {
                                     pSz := self.ctx.irMod.types.sizeOf(et) as i64;
                                     if pSz > 0 { step = pSz; }
                                 }
-                                return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = bv.cellId, ptrOffset = bv.ptrOffset + pos * step, boolVal = true, typeId = bv.typeId } };
+                                return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = bv.cellId, ptrOffset = bv.ptrOffset + pos * step, boolVal = true, typeId = bv.typeId, unionView = bv.unionView } };
                             }
                         }
                         if bv.kind == .str_v {
@@ -4739,7 +4833,7 @@ sema_ct :: scope {
                                     mpTy = self.ctx.irMod.types.manyPointerTo(self.ctx.irMod.types.types.items[at as i64].elemTy, null);
                                 }
                             }
-                            return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = bc, ptrOffset = pos, boolVal = true, typeId = mpTy } };
+                            return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = bc, ptrOffset = pos, boolVal = true, typeId = mpTy, unionView = self.viewOf(*holds) } };
                         }
                     } else {
                         if self.errMsg != null { return EvalResult{ flow = .failed }; }
@@ -4836,8 +4930,10 @@ sema_ct :: scope {
                     if savedErr == null { self.ctx.errMsg = null; }
                 }
             }
-            if pl := self.evalPlaceAccess(modId, scopeId, opNode, env, .addr) {
-                return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = pl } };
+            holds : List(UnionHold) = .{};
+            defer holds.deinit();
+            if pl := self.evalPlaceAccessImpl(modId, scopeId, opNode, env, .addr, false, *holds) {
+                return EvalResult{ val = EvalVal{ kind = .ptr_v, cellId = pl, unionView = self.viewOf(*holds) } };
             }
             if self.errMsg != null { return EvalResult{ flow = .failed }; }
             r := self.evalNode(modId, scopeId, opNode, env);
@@ -9226,11 +9322,7 @@ sema_ct :: scope {
 
             derefCell := objPlace;
             if objVal.kind == .ptr_v {
-                if objVal.boolVal and self.cells.items[objVal.cellId].kind == .agg_v and objVal.ptrOffset >= 0 and objVal.ptrOffset < self.cells.items[objVal.cellId].elems.len {
-                    derefCell = self.cells.items[objVal.cellId].elems.items[objVal.ptrOffset];
-                } else {
-                    derefCell = objVal.cellId;
-                }
+                derefCell = self.ptrTargetCell(objVal, false, null) ?? return EvalResult{ flow = .failed };
                 if !self.touchCell(derefCell?!, .read) { return EvalResult{ flow = .failed }; }
                 objVal = self.cells.items[derefCell?!];
             }
@@ -9391,6 +9483,12 @@ sema_ct :: scope {
                         }
                     }
                     fi += 1;
+                }
+                if self.isUnionVal(objVal) {
+                    if pf := sema_types.findPromotedUnionField(tt, objVal.typeId?!, fa.field) {
+                        fc := self.promotedCell(objVal, pf, false, null) ?? return EvalResult{ flow = .failed };
+                        return EvalResult{ val = self.cloneVal(self.cells.items[fc]) };
+                    }
                 }
                 if idxNum := parseDecimalIndex(fa.field) {
                     if idxNum >= 0 and idxNum < objVal.fields.len {
@@ -10524,6 +10622,7 @@ sema_ct :: scope {
                     r := self.evalNode(modId, scopeId, inner, env);
                     if r.flow != .normal { return r; }
                     if r.val.kind == .ptr_v {
+                        if !self.enterView(r.val, false, null) { return EvalResult{ flow = .failed }; }
                         if r.val.boolVal {
                             if et := self.byteOverlayPointee(r.val) {
                                 if !self.touchCell(r.val.cellId, .read) { return EvalResult{ flow = .failed }; }
@@ -11045,7 +11144,7 @@ sema_ct :: scope {
                                 if self.needsDerefTouch(targetCell) and self.cells.items[targetCell].kind != .slice_v and self.cells.items[targetCell].kind != .str_v {
                                     if !self.touchCell(targetCell, .read) { return EvalResult{ flow = .failed }; }
                                 }
-                                targetCell = self.derefObjectCell(targetCell);
+                                targetCell = self.derefObjectCell(targetCell, asg.op == .assign, null) ?? return EvalResult{ flow = .failed };
                                 if self.cells.items[targetCell].kind == .str_v and (slice.equal(fa.field, "ptr") or slice.equal(fa.field, "len")) {
                                     if !self.touchCell(targetCell, .write) { return EvalResult{ flow = .failed }; }
                                     sv := self.cells.items[targetCell].strVal;
@@ -11484,6 +11583,7 @@ sema_ct :: scope {
                             itVal = ir.val;
                         }
                         if itVal.kind == .ptr_v {
+                            if !self.enterView(itVal, false, null) { return EvalResult{ flow = .failed }; }
                             if !self.touchCell(itVal.cellId, .read) { return EvalResult{ flow = .failed }; }
                             itVal = self.cells.items[itVal.cellId];
                         }
@@ -11515,10 +11615,11 @@ sema_ct :: scope {
                                 if hasSecondRange and secHasEnd and !(if secEndInc then secVal <= secEnd else secVal < secEnd) { break; }
                                 mark := env.len;
                                 if bc := itVal.backingCell {
+                                    if !self.enterView(itVal, false, null) { return EvalResult{ flow = .failed }; }
                                     ec := self.cells.items[bc].elems.items[itVal.ptrOffset + i];
                                     if !slice.equal(cap0Name, "_") {
                                         if cap0ByRef {
-                                            env.append(Binding{ name = cap0Name, cellId = self.allocCell(EvalVal{ kind = .ptr_v, cellId = ec }) });
+                                            env.append(Binding{ name = cap0Name, cellId = self.allocCell(EvalVal{ kind = .ptr_v, cellId = ec, unionView = itVal.unionView }) });
                                         } else {
                                             env.append(Binding{ name = cap0Name, cellId = self.allocCell(self.cloneVal(self.cells.items[ec])) });
                                         }
@@ -12085,6 +12186,7 @@ sema_ct :: scope {
                         }
                     }
                     if objRes.val.kind == .ptr_v and objRes.val.cellId >= 0 and objRes.val.cellId < self.cells.len {
+                        if !self.enterView(objRes.val, false, null) { return EvalResult{ flow = .failed }; }
                         if !self.touchCell(objRes.val.cellId, .read) { return EvalResult{ flow = .failed }; }
                         if pt := objRes.val.typeId {
                             tr := self.ctx.irMod.types.types.items[pt as i64];
@@ -12168,7 +12270,9 @@ sema_ct :: scope {
                         if sr.flow != .normal { return sr; }
                         lo = sr.val.intVal + (if se.start_exclusive then 1 else 0);
                     }
-                    objPlace := self.evalPlaceAccess(modId, scopeId, se.object, env, .addr);
+                    holds : List(UnionHold) = .{};
+                    defer holds.deinit();
+                    objPlace := self.evalPlaceAccessImpl(modId, scopeId, se.object, env, .addr, false, *holds);
                     if self.errMsg != null { return EvalResult{ flow = .failed }; }
                     objVal := EvalVal{};
                     if op := objPlace {
@@ -12193,6 +12297,7 @@ sema_ct :: scope {
                     }
                     outSent : ?i64 = if se.end_expr == null then srcSent else null;
                     if objVal.kind == .ptr_v {
+                        if !self.enterView(objVal, false, null) { return EvalResult{ flow = .failed }; }
                         baseOff := objVal.ptrOffset;
                         targetCell := objVal.cellId;
                         target := self.cells.items[targetCell];
@@ -12224,7 +12329,7 @@ sema_ct :: scope {
                             return EvalResult{ val = EvalVal{ kind = .str_v, strVal = target.strVal[(baseOff + lo)..(baseOff + hi)], typeId = resTy ?? ir_types.TYPE_STRING } };
                         }
                         if target.kind == .agg_v {
-                            return EvalResult{ val = EvalVal{ kind = .slice_v, backingCell = targetCell, ptrOffset = baseOff + lo, sliceLen = hi - lo, typeId = resTy } };
+                            return EvalResult{ val = EvalVal{ kind = .slice_v, backingCell = targetCell, ptrOffset = baseOff + lo, sliceLen = hi - lo, typeId = resTy, unionView = objVal.unionView } };
                         }
                         self.errMsg = "@run: cannot slice pointer";
                         return EvalResult{ flow = .failed };
@@ -12249,12 +12354,12 @@ sema_ct :: scope {
                     }
                     if objVal.kind == .slice_v {
                         resTy : ?u32 = if et := srcElemTy { tt.sliceOf(et, ir_types.TYPE_I64, outSent) } else { objVal.typeId };
-                        return EvalResult{ val = EvalVal{ kind = .slice_v, backingCell = objVal.backingCell, ptrOffset = objVal.ptrOffset + lo, sliceLen = hi - lo, typeId = resTy } };
+                        return EvalResult{ val = EvalVal{ kind = .slice_v, backingCell = objVal.backingCell, ptrOffset = objVal.ptrOffset + lo, sliceLen = hi - lo, typeId = resTy, unionView = objVal.unionView } };
                     }
                     if objVal.kind == .agg_v {
                         bc := objPlace ?? self.allocCell(objVal);
                         resTy : ?u32 = if et := srcElemTy { tt.sliceOf(et, ir_types.TYPE_I64, outSent) } else { null };
-                        return EvalResult{ val = EvalVal{ kind = .slice_v, backingCell = bc, ptrOffset = lo, sliceLen = hi - lo, typeId = resTy } };
+                        return EvalResult{ val = EvalVal{ kind = .slice_v, backingCell = bc, ptrOffset = lo, sliceLen = hi - lo, typeId = resTy, unionView = self.viewOf(*holds) } };
                     }
                     self.errMsg = "@run: cannot slice expression";
                     return EvalResult{ flow = .failed };
@@ -12450,14 +12555,7 @@ sema_ct :: scope {
                             if self.needsDerefTouch(derefCell) {
                                 if !self.touchCell(derefCell, .read) { return EvalResult{ flow = .failed }; }
                             }
-                            if self.cells.items[derefCell].kind == .ptr_v {
-                                pv := self.cells.items[derefCell];
-                                if pv.boolVal and self.cells.items[pv.cellId].kind == .agg_v and pv.ptrOffset >= 0 and pv.ptrOffset < self.cells.items[pv.cellId].elems.len {
-                                    derefCell = self.cells.items[pv.cellId].elems.items[pv.ptrOffset];
-                                } else {
-                                    derefCell = pv.cellId;
-                                }
-                            }
+                            derefCell = self.derefObjectCell(derefCell, false, null) ?? return EvalResult{ flow = .failed };
                             if self.cells.items[derefCell].kind == .opt_v and self.cells.items[derefCell].boolVal {
                                 match tree.nodes.items[fa.object as i64].data {
                                     case .identifier: |oidIdx| {
