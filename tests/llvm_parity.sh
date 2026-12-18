@@ -1495,6 +1495,7 @@ for src in \
     examples/comptime/a-property-setter-at-compile-time-evaluates-its-receiver-before-its-value.sx \
     examples/comptime/a-field-store-at-compile-time-evaluates-its-value-then-its-target-once.sx \
     examples/comptime/a-property-setter-on-a-union-member-at-compile-time-can-take-its-value-from-another-member.sx \
+    examples/comptime/a-field-an-index-or-a-slice-of-a-null-checked-optional-at-compile-time-reaches-its-payload.sx \
     "$work/boot_rt_checks.sx"; do
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/rt_zig_${rid}" >/dev/null
@@ -1507,6 +1508,66 @@ for src in \
     fi
     rt_ok=$((rt_ok + 1))
 done
+
+# A `@run` calls a C function of the process that runs the compiler.
+for src in \
+    examples/comptime/a-run-calls-a-c-function-with-three-fixed-arguments-and-a-variadic-one.sx \
+    examples/comptime/a-run-of-a-shell-command-whose-child-the-kernel-reaped-raises-nochild.sx \
+    examples/comptime/a-run-binds-a-c-string-that-a-c-function-gives-as-an-optional.sx; do
+    base="$(basename "$src" .sx)"
+    rid="$(printf '%s' "$base" | tr '/.-' '___')"
+    want_out="$(cat "examples/comptime/expected/${base}.stdout")"
+    want_err="$(cat "examples/comptime/expected/${base}.stderr")"
+    want_rc="$(cat "examples/comptime/expected/${base}.exit")"
+    for comp in zig boot; do
+        if [ "$comp" = "zig" ]; then
+            SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build --opt 0 "$src" -o "$work/host_${comp}_${rid}" >/dev/null
+        else
+            SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --no-cache --opt 0 "$src" -o "$work/host_${comp}_${rid}" >/dev/null
+        fi
+        set +e
+        got_out="$("$work/host_${comp}_${rid}" 2> "$work/host_${comp}_${rid}.err")"
+        got_rc=$?
+        set -e
+        got_err="$(cat "$work/host_${comp}_${rid}.err")"
+        if [ "$got_out" != "$want_out" ] || [ "$got_err" != "$want_err" ] || [ "$got_rc" != "$want_rc" ]; then
+            echo "FAIL host call [$src] ($comp): rc=$got_rc out=$got_out err=$got_err" >&2
+            exit 1
+        fi
+    done
+    rt_ok=$((rt_ok + 1))
+done
+for spec in \
+    "examples/comptime/a-run-that-passes-a-float-to-a-c-function-fails.sx|comptime extern call \`printf\`: argument 2 has no host form" \
+    "examples/diagnostics/2178-diagnostics-body-local-run-execution-bail.sx|symbol \`no_such_sx_comptime_sym\` not found via dlsym"; do
+    IFS='|' read -r src want <<< "$spec"
+    rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
+    if SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --no-cache "$src" -o "$work/host_bad_${rid}" 2> "$work/host_bad_${rid}.err"; then
+        echo "FAIL host call [$src]: sx-boot built it" >&2
+        exit 1
+    fi
+    if ! grep -qF "$want" "$work/host_bad_${rid}.err"; then
+        echo "FAIL host call [$src]: want \"$want\", got: $(cat "$work/host_bad_${rid}.err")" >&2
+        exit 1
+    fi
+    rt_ok=$((rt_ok + 1))
+done
+# A statically linked compiler has no dynamic loader: its `@run` finds no C function.
+if [ "$HOST_OS" = "Linux" ]; then
+    static_arch="x86_64"
+    if [ "$(uname -m)" = "aarch64" ]; then static_arch="arm64"; fi
+    SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build-native --arch "$static_arch" compiler/driver/main.sx -o "$work/sx-static"
+    src=examples/comptime/a-run-calls-a-c-function-with-three-fixed-arguments-and-a-variadic-one.sx
+    if SX_STDLIB_PATH="$ROOT/library" "$work/sx-static" build-native --arch "$static_arch" "$src" -o "$work/host_static" 2> "$work/host_static.err"; then
+        echo "FAIL host call [$src]: the static compiler built it" >&2
+        exit 1
+    fi
+    if ! grep -qF 'symbol `openat` not found via dlsym' "$work/host_static.err"; then
+        echo "FAIL host call [$src]: static compiler: $(cat "$work/host_static.err")" >&2
+        exit 1
+    fi
+    rt_ok=$((rt_ok + 1))
+fi
 
 SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll examples/memory/1710-memory-volatile-load-store.sx -o "$work/boot_volatile.ll"
 if ! grep -q 'load volatile' "$work/boot_volatile.ll" || ! grep -q 'store volatile' "$work/boot_volatile.ll"; then
@@ -1609,7 +1670,7 @@ set +e
 comptime_asm_out="$(SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll examples/platform/1654-platform-asm-global-comptime-call.sx -o "$work/place_1654.ll" 2>&1)"
 comptime_asm_rc=$?
 set -e
-if [ "$comptime_asm_rc" -eq 0 ] || [[ "$comptime_asm_out" != *"@run cannot call extern function: my_add"* ]]; then
+if [ "$comptime_asm_rc" -eq 0 ] || [[ "$comptime_asm_out" != *'comptime extern call: symbol `my_add` not found via dlsym'* ]]; then
     echo "FAIL placement/1654: sx-boot accepts a @run call of a global asm symbol: rc=$comptime_asm_rc out=$comptime_asm_out" >&2
     exit 1
 fi
