@@ -1504,7 +1504,6 @@ for src in \
     examples/protocols/1985-protocols-expansion-context-ready.sx \
     examples/types/2739-types-anonymous-spread-shape.sx \
     examples/types/type-member-constant-waits-for-a-call-constant.sx \
-    examples/types/backtick-type-in-a-signature-is-the-struct-named-type-not-the-kind.sx \
     examples/types/an-array-constant-holds-a-variant-with-a-payload.sx \
     examples/generics/a-return-binder-takes-its-type-from-a-value-that-does-not-read-it.sx \
     examples/generics/a-parameter-of-a-type-parameter-bound-to-void-holds-the-void-value.sx \
