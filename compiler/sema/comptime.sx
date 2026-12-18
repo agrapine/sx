@@ -527,6 +527,32 @@ sema_ct :: scope {
         return false;
     }
 
+    // Whether a call of `fd` inlines its body: `fd` takes a compile-time value
+    // parameter. Such a call has no frame of its own.
+    private inlinesAtCall :: (tree: *ast.Ast, fd: ast.FnDecl) -> bool {
+        pi : u32 = 0;
+        while pi < fd.params.len {
+            p := tree.params.items[(fd.params.start + pi) as i64];
+            if p.is_comptime and !p.is_pack and !p.is_variadic and !namesTypeKind(tree, p.type_expr) { return true; }
+            pi += 1;
+        }
+        return false;
+    }
+
+    private namesTypeKind :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
+        match tree.nodes.items[nid as i64].data {
+            case .type_expr: |tIdx| {
+                te := tree.typeExprs.items[tIdx as i64];
+                return te.binder == .kind_binder or (!te.is_raw and slice.equal(te.name, "Type"));
+            }
+            case .identifier: |idIdx| {
+                ident := tree.identifiers.items[idIdx as i64];
+                return !ident.is_raw and slice.equal(ident.name, "Type");
+            }
+            else: return false;
+        }
+    }
+
     private isValF32 :: (v: EvalVal) -> bool {
         if tid := v.typeId { return tid == ir_types.TYPE_F32; }
         return false;
@@ -713,6 +739,9 @@ sema_ct :: scope {
         activeTraceRing: ?TraceRingTarget = null;
         activeTraceRingPtr: ?EvalVal = null;
         traceFrames: List(TraceFrameInfo) = .{};
+        // The name of each sx function that the evaluation is in, outermost
+        // first: what `trace.printInterpreterFrames` prints.
+        callFrames: List(string) = .{};
         depth: u32 = 0;
         steps: i64 = 0;
         maxSteps: i64 = MAX_VM_STEPS;
@@ -742,6 +771,7 @@ sema_ct :: scope {
             self.currentSubst.items.deinit();
             self.ownTraceFrames.deinit();
             self.traceFrames.deinit();
+            self.callFrames.deinit();
         }
 
         resolveTraceRingLayout :: (self: *Evaluator) -> ?TraceRingLayout {
@@ -5670,9 +5700,12 @@ sema_ct :: scope {
             self.provenPresent = .{};
             self.currentErrTy = retErrTyOpt;
             self.currentFnName = fd.name;
+            ownsFrame := !inlinesAtCall(fnTree, fd);
+            if ownsFrame { self.callFrames.append(dispName); }
             self.cpuCallDepth += 1;
             res := self.evalNode(fnModId, fnScopeId, fd.body, *fnEnv);
             self.cpuCallDepth -= 1;
+            if ownsFrame { self.callFrames.len -= 1; }
             self.provenPresent.deinit();
             self.provenPresent = savedPres;
             self.currentErrTy = savedErrTy;
@@ -5773,9 +5806,17 @@ sema_ct :: scope {
             self.provenPresent = .{};
             self.currentErrTy = retErrTyOpt;
             self.currentFnName = "<lambda>";
+            bodySpan := lamTree.nodes.items[lam.body as i64].span;
+            frameBuf := List(u8).withCapacity(24);
+            ir_types.appendStr(*frameBuf, "__lambda_");
+            ir_types.appendI64(*frameBuf, bodySpan.line as i64);
+            frameBuf.append('_');
+            ir_types.appendI64(*frameBuf, bodySpan.col as i64);
+            self.callFrames.append(frameBuf.items);
             self.cpuCallDepth += 1;
             res := self.evalNode(lamVal.structModId, lamVal.structScopeId, lam.body, *fnEnv);
             self.cpuCallDepth -= 1;
+            self.callFrames.len -= 1;
             self.provenPresent.deinit();
             self.provenPresent = savedPres;
             self.currentErrTy = savedErrTy;
@@ -7477,18 +7518,23 @@ sema_ct :: scope {
             r := self.evalStdFormat(modId, scopeId, argsRange, env);
             if r.flow != .normal { return r; }
             if s := self.evalValAsString(r.val) {
-                if cap := self.captureBuf {
-                    ir_types.appendStr(cap, s);
-                } else {
-                    off : i64 = 0;
-                    while off < s.len {
-                        n := c.write(c.Fd.stdout, *s[off], s.len - off);
-                        if n <= 0 { break; }
-                        off += n as i64;
-                    }
-                }
+                self.writeBuildOutput(s);
             }
             return EvalResult{ val = EvalVal{ kind = .void_v } };
+        }
+
+        // Appends `s` to the output of the build.
+        writeBuildOutput :: (self: *Evaluator, s: string) {
+            if cap := self.captureBuf {
+                ir_types.appendStr(cap, s);
+                return;
+            }
+            off : i64 = 0;
+            while off < s.len {
+                n := c.write(c.Fd.stdout, *s[off], s.len - off);
+                if n <= 0 { break; }
+                off += n as i64;
+            }
         }
 
         buildTypeInfoVal :: (self: *Evaluator, tid: u32) -> EvalVal {
@@ -8002,6 +8048,22 @@ sema_ct :: scope {
                 vr := self.evalNode(modId, scopeId, tree.nodeIds.items[argsRange.start], env);
                 if vr.flow != .normal { return vr; }
                 return EvalResult{ val = EvalVal{ kind = .str_v, strVal = self.formatErrorName(vr.val), typeId = ir_types.TYPE_STRING } };
+            }
+            if slice.equal(nm, "__interp_print_frames") and argsRange.len == 0 {
+                n := self.callFrames.len;
+                if n > 1 {
+                    buf := List(u8).withCapacity(64);
+                    ir_types.appendStr(*buf, "comptime call frames (most recent call last):\n");
+                    fi : i64 = 0;
+                    while fi < n - 1 {
+                        ir_types.appendStr(*buf, "  at ");
+                        ir_types.appendStr(*buf, self.callFrames.items[fi]);
+                        buf.append('\n');
+                        fi += 1;
+                    }
+                    self.writeBuildOutput(buf.items);
+                }
+                return EvalResult{ val = EvalVal{ kind = .void_v } };
             }
             if slice.equal(nm, "__trace_resolve_frame") and argsRange.len == 1 {
                 rr := self.evalNode(modId, scopeId, tree.nodeIds.items[argsRange.start as i64], env);
@@ -13965,6 +14027,11 @@ sema_ct :: scope {
         if ctx.hasErr() { return; }
         ev := Evaluator{ ctx = ctx };
         defer ev.deinit();
+        rootBuf := List(u8).withCapacity(16);
+        ir_types.appendStr(*rootBuf, "__run_");
+        ir_types.appendI64(*rootBuf, ctx.topRunCount as i64);
+        ctx.topRunCount += 1;
+        ev.callFrames.append(rootBuf.items);
         env := List(Binding){};
         defer env.deinit();
         res := ev.evalNode(modId, scopeId, exprNode, *env);
