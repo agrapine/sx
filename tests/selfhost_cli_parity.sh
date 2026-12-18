@@ -1103,6 +1103,335 @@ if [ "$e1_rc" -ne 42 ] || [ "$e2_rc" -ne 42 ]; then
 fi
 echo "selfhost_cli_parity: --emit-obj + --compile-only + -L + --lflags OK"
 
+# 7f. Compare `sx-boot asm` with `sx asm`: the default `<name>.s` path, the
+#     assembly of the host target that runs, and `--cpu` / `--features` on
+#     two targets of another architecture.
+mkdir -p "$WORK/asm_checks/zig" "$WORK/asm_checks/boot"
+cp examples/atomics/1701-atomics-rmw.sx "$WORK/asm_checks/zig/rmw.sx"
+cp examples/atomics/1701-atomics-rmw.sx "$WORK/asm_checks/boot/rmw.sx"
+asm_zig_err="$(cd "$WORK/asm_checks/zig" && "$SX_BIN" asm --opt 2 rmw.sx 2>&1)"
+asm_boot_err="$(cd "$WORK/asm_checks/boot" && CLANG="$CLANG_BIN" "$WORK/sx-boot" asm --opt 2 rmw.sx 2>&1)"
+if [ "$asm_zig_err" != "emitted: rmw.s" ] || [ "$asm_boot_err" != "$asm_zig_err" ]; then
+    echo "FAIL [asm default path]: sx='$asm_zig_err' sx-boot='$asm_boot_err'" >&2
+    exit 1
+fi
+for side in zig boot; do
+    "$CLANG_BIN" "$WORK/asm_checks/$side/rmw.s" -o "$WORK/asm_checks/$side/rmw" $LLVM_LDFLAGS
+    "$WORK/asm_checks/$side/rmw" > "$WORK/asm_checks/$side/rmw.out"
+done
+if ! cmp -s "$WORK/asm_checks/boot/rmw.out" "$WORK/asm_checks/zig/rmw.out" \
+   || ! cmp -s "$WORK/asm_checks/boot/rmw.out" examples/atomics/expected/1701-atomics-rmw.stdout; then
+    echo "FAIL [asm host run]: the assembled program prints other output" >&2
+    exit 1
+fi
+cat > "$WORK/asm_checks/pop.sx" << 'EOF'
+@import "modules/std.sx";
+@import "modules/std/bits.sx";
+
+main :: () -> i32 {
+    args := cli.osArgs();
+    defer mem.free(context.allocator, args);
+    return @bitCountOnes((args.len as u64) * 0x0101_0101) as i32;
+}
+EOF
+asm_feature_case() {
+    local label="$1" target="$2" feature="$3" src="$4" insn="$5" want="$6"
+    local z="$WORK/asm_checks/z_$label.s" b="$WORK/asm_checks/b_$label.s"
+    "$SX_BIN" asm --target "$target" --opt 2 --cpu generic --features "$feature" "$src" -o "$z" 2>/dev/null
+    CLANG="$CLANG_BIN" "$WORK/sx-boot" asm --target "$target" --opt 2 --cpu generic --features "$feature" "$src" -o "$b" 2>/dev/null
+    local zn bn
+    zn="$(grep -c "$insn" "$z" || true)"
+    bn="$(grep -c "$insn" "$b" || true)"
+    if { [ "$want" = yes ] && { [ "$zn" -eq 0 ] || [ "$bn" -eq 0 ]; }; } || { [ "$want" = no ] && { [ "$zn" -ne 0 ] || [ "$bn" -ne 0 ]; }; }; then
+        echo "FAIL [asm $label]: '$insn' sx=$zn sx-boot=$bn, want $want" >&2
+        exit 1
+    fi
+    local march="x86-64"
+    if [ "$target" = aarch64-linux ]; then march="armv8.1-a"; fi
+    "$CLANG_BIN" -target "$target-gnu" -march="$march" -c "$b" -o "$b.o"
+    python3 - "$b.o" "$target" << 'PY'
+import struct, sys
+data = open(sys.argv[1], "rb").read(20)
+machine = struct.unpack_from("<H", data, 18)[0]
+want = {"aarch64-linux": 183, "x86_64-linux": 62}[sys.argv[2]]
+assert data[:4] == b"\x7fELF" and machine == want, f"{sys.argv[1]}: machine {machine}, want {want}"
+PY
+}
+asm_feature_case lse_on aarch64-linux +lse "$WORK/asm_checks/zig/rmw.sx" ldadd yes
+asm_feature_case lse_off aarch64-linux -lse "$WORK/asm_checks/zig/rmw.sx" ldadd no
+asm_feature_case popcnt_on x86_64-linux +popcnt "$WORK/asm_checks/pop.sx" popcnt yes
+asm_feature_case popcnt_off x86_64-linux -popcnt "$WORK/asm_checks/pop.sx" popcnt no
+echo "selfhost_cli_parity: asm default path + host run + --cpu/--features on aarch64 and x86_64 OK"
+
+# 7g. Compare a `--sysroot` build: the link and the `@import c` compile take
+#     the sysroot, and a sysroot that does not exist stops both builds.
+if [ "$HOST_OS" = "Darwin" ]; then
+    SYSROOT="$(/usr/bin/xcrun --sdk macosx --show-sdk-path)"
+else
+    SYSROOT="/"
+fi
+mkdir -p "$WORK/sysroot_checks"
+cp "$WORK/cimport_checks/stdio_api.h" "$WORK/cimport_checks/stdio_api.c" "$WORK/cimport_checks/stdio_use.sx" "$WORK/sysroot_checks/"
+(cd "$WORK/sysroot_checks" && "$SX_BIN" build --sysroot "$SYSROOT" stdio_use.sx -o zig_bin >/dev/null 2>&1)
+(cd "$WORK/sysroot_checks" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build --no-cache --sysroot "$SYSROOT" stdio_use.sx -o boot_bin >/dev/null 2>&1)
+sr_zig_out="$("$WORK/sysroot_checks/zig_bin")"
+sr_boot_out="$("$WORK/sysroot_checks/boot_bin")"
+if [ "$sr_zig_out" != "42:ok" ] || [ "$sr_boot_out" != "$sr_zig_out" ]; then
+    echo "FAIL [--sysroot build]: sx='$sr_zig_out' sx-boot='$sr_boot_out'" >&2
+    exit 1
+fi
+printf 'main :: () -> i32 { return 7; }\n' > "$WORK/sysroot_checks/ret7.sx"
+for side in zig boot; do
+    set +e
+    if [ "$side" = zig ]; then
+        (cd "$WORK/sysroot_checks" && "$SX_BIN" build --sysroot "$WORK/no_such_sysroot" ret7.sx -o bad_zig >/dev/null 2>&1)
+    else
+        (cd "$WORK/sysroot_checks" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build --sysroot "$WORK/no_such_sysroot" ret7.sx -o bad_boot >/dev/null 2>&1)
+    fi
+    bad_rc=$?
+    set -e
+    if [ "$bad_rc" -eq 0 ]; then
+        echo "FAIL [--sysroot missing]: $side linked with a sysroot that does not exist" >&2
+        exit 1
+    fi
+done
+set +e
+(cd "$WORK/sysroot_checks" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build --no-cache --sysroot "$WORK/no_such_sysroot" stdio_use.sx -o bad_c >/dev/null 2>&1)
+bad_c_rc=$?
+set -e
+if [ "$bad_c_rc" -eq 0 ]; then
+    echo "FAIL [--sysroot @import c]: the C source compiled against a sysroot that does not exist" >&2
+    exit 1
+fi
+echo "selfhost_cli_parity: --sysroot link + @import c [$HOST_OS sysroot $SYSROOT] OK"
+
+# 7h. Compare a freestanding image that a real linker script places, the
+#     refusal of a linker script and of a code model on a target that does
+#     not take it, and a UEFI image.
+mkdir -p "$WORK/kernel_checks"
+printf 'SECTIONS {\n  . = 0x40080000;\n  .text : { *(.text*) }\n}\n' > "$WORK/kernel_checks/kernel.ld"
+cat > "$WORK/kernel_checks/kernel.sx" << 'EOF'
+_start :: () @abi(.naked) @export("_start") {
+    asm volatile { "b ." };
+}
+EOF
+KFLAGS=(--target aarch64-none --reloc-model static --code-model small --linker-script kernel.ld --entry _start)
+(cd "$WORK/kernel_checks" && "$SX_BIN" build "${KFLAGS[@]}" kernel.sx -o kernel_zig.elf >/dev/null 2>&1)
+(cd "$WORK/kernel_checks" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build "${KFLAGS[@]}" kernel.sx -o kernel_boot.elf >/dev/null 2>&1)
+python3 - "$WORK/kernel_checks/kernel_zig.elf" "$WORK/kernel_checks/kernel_boot.elf" << 'PY'
+import struct, sys
+
+def image(path):
+    data = open(path, "rb").read()
+    assert data[:4] == b"\x7fELF", f"{path}: not ELF"
+    e_type, e_machine = struct.unpack_from("<HH", data, 16)
+    e_entry, e_phoff = struct.unpack_from("<QQ", data, 24)
+    e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+    loads = []
+    for i in range(e_phnum):
+        p_type, _, p_offset, p_vaddr, _, p_filesz = struct.unpack_from("<IIQQQQ", data, e_phoff + i * e_phentsize)
+        assert p_type not in (2, 3), f"{path}: has PT_DYNAMIC or PT_INTERP"
+        if p_type == 1:
+            loads.append((p_vaddr, data[p_offset:p_offset + p_filesz]))
+    assert e_type == 2 and e_machine == 183, f"{path}: type {e_type} machine {e_machine}"
+    assert e_entry == 0x40080000, f"{path}: entry {e_entry:#x}"
+    return e_entry, loads
+
+zig, boot = image(sys.argv[1]), image(sys.argv[2])
+assert zig == boot, f"the images differ: sx {zig} sx-boot {boot}"
+PY
+printf 'main :: () { }\n' > "$WORK/kernel_checks/hosted.sx"
+refusal_case() {
+    local label="$1" want="$2"
+    shift 2
+    local zo bo zr br
+    set +e
+    zo="$(cd "$WORK/kernel_checks" && "$SX_BIN" build "$@" 2>&1)"
+    zr=$?
+    bo="$(cd "$WORK/kernel_checks" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build "$@" 2>&1)"
+    br=$?
+    set -e
+    if [ "$zr" -eq 0 ] || [ "$br" -eq 0 ] || ! printf '%s\n' "$zo" | grep -qF -- "$want" || ! printf '%s\n' "$bo" | grep -qF -- "$want"; then
+        echo "FAIL [refusal $label]: sx=($zr,'$zo') sx-boot=($br,'$bo')" >&2
+        exit 1
+    fi
+}
+refusal_case linker-script "error: --linker-script applies to a .none or .sox target alone" hosted.sx --linker-script kernel.ld -o hosted
+refusal_case entry "error: --entry applies to a .none, .sox or .uefi target" hosted.sx --entry main -o hosted
+refusal_case code-model-kernel "error: --code-model kernel is not a code model of the target 'aarch64-unknown-none-elf'" kernel.sx --target aarch64-none --code-model kernel
+refusal_case code-model-large "error: --code-model large on the target 'aarch64-unknown-none-elf' takes --reloc-model static" kernel.sx --target aarch64-none --code-model large
+if command -v zig >/dev/null 2>&1 || command -v lld-link >/dev/null 2>&1; then
+    UEFI_EX=examples/platform/a-uefi-application-takes-the-firmware-tables-by-the-microsoft-x64-convention.sx
+    mkdir -p "$WORK/uefi_checks/zig" "$WORK/uefi_checks/boot"
+    cp "$UEFI_EX" "$WORK/uefi_checks/zig/app.sx"
+    cp "$UEFI_EX" "$WORK/uefi_checks/boot/app.sx"
+    uefi_zig_err="$(cd "$WORK/uefi_checks/zig" && "$SX_BIN" build --target x86_64-uefi --entry efi_main app.sx 2>&1)"
+    uefi_boot_err="$(cd "$WORK/uefi_checks/boot" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build --target x86_64-uefi --entry efi_main app.sx 2>&1)"
+    if [ "$uefi_zig_err" != "compiled: app.efi" ] || [ "$uefi_boot_err" != "$uefi_zig_err" ]; then
+        echo "FAIL [uefi build]: sx='$uefi_zig_err' sx-boot='$uefi_boot_err'" >&2
+        exit 1
+    fi
+    python3 - "$WORK/uefi_checks/zig/app.efi" "$WORK/uefi_checks/boot/app.efi" << 'PY'
+import struct, sys
+for path in sys.argv[1:]:
+    data = open(path, "rb").read()
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    assert data[pe:pe + 4] == b"PE\0\0", f"{path}: not PE"
+    machine = struct.unpack_from("<H", data, pe + 4)[0]
+    magic, subsystem = struct.unpack_from("<H", data, pe + 24)[0], struct.unpack_from("<H", data, pe + 24 + 68)[0]
+    assert machine == 0x8664 and magic == 0x20B and subsystem == 10, f"{path}: machine {machine:#x} magic {magic:#x} subsystem {subsystem}"
+PY
+    echo "selfhost_cli_parity: freestanding linker script + refusals + UEFI image OK"
+else
+    echo "selfhost_cli_parity: freestanding linker script + refusals OK (UEFI skipped: no zig or lld-link)"
+fi
+
+# 7i. Compare the `@BuildOptions` fields that build flags write over `@run`.
+mkdir -p "$WORK/buildopt_checks"
+cat > "$WORK/buildopt_checks/options.sx" << 'EOF'
+@import "modules/std.sx";
+@import "modules/build.sx";
+
+configure :: () {
+    opts := @buildOptions();
+    opts.outputPath = "run-out";
+    opts.bundlePath = "run.app";
+    opts.bundleId = "run.id";
+    opts.appVersion = "1.0.0";
+    opts.buildNumber = "1";
+    opts.usesNonExemptEncryption = true;
+    opts.codesignIdentity = "run-identity";
+    opts.provisioningProfile = "run.mobileprovision";
+    opts.manifestPath = "run.xml";
+    opts.keystorePath = "run.keystore";
+    opts.linkerScript = "run.ld";
+    opts.entry = "run_entry";
+}
+@run configure();
+
+build :: (opt: *@BuildOptions) -> bool {
+    print("{} {} {} {} {} {}\n", opt.outputPath, opt.bundlePath, opt.bundleId, opt.appVersion, opt.buildNumber, opt.usesNonExemptEncryption);
+    print("{} {} {} {} {} {}\n", opt.codesignIdentity, opt.provisioningProfile, opt.manifestPath, opt.keystorePath, opt.linkerScript, opt.entry);
+    print("{}\n", opt.targetFrameworkPaths.len);
+    return true;
+}
+@run @onBuild(build);
+
+main :: () { }
+EOF
+buildopt_case() {
+    local want="$1"
+    shift
+    local zo bo
+    zo="$(cd "$WORK/buildopt_checks" && "$SX_BIN" build options.sx "$@" 2>/dev/null)"
+    bo="$(cd "$WORK/buildopt_checks" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build options.sx "$@" 2>/dev/null)"
+    if [ "$zo" != "$want" ] || [ "$bo" != "$zo" ]; then
+        echo "FAIL [build flags $*]: sx='$zo' sx-boot='$bo'" >&2
+        exit 1
+    fi
+}
+buildopt_case "$(printf 'run-out run.app run.id 1.0.0 1 true\nrun-identity run.mobileprovision run.xml run.keystore run.ld run_entry\n0')"
+buildopt_case "$(printf 'cli-out cli.app cli.id 2.0.0 2 false\ncli-identity cli.mobileprovision cli.xml cli.keystore cli.ld cli_entry\n1')" \
+    -o cli-out --bundle cli.app --bundle-id cli.id --app-version 2.0.0 --build-number 2 \
+    --uses-non-exempt-encryption false --codesign-identity cli-identity --provisioning-profile cli.mobileprovision \
+    --manifest cli.xml --keystore cli.keystore --linker-script cli.ld --entry cli_entry -F "$WORK"
+buildopt_case "$(printf 'run-out cli.apk run.id 1.0.0 1 true\nrun-identity run.mobileprovision run.xml run.keystore run.ld run_entry\n0')" --apk cli.apk
+echo "selfhost_cli_parity: build flags over @BuildOptions OK"
+
+# 7j. Compare the `.app` bundle of a host macOS build. The bundle is local and
+#     signed ad hoc (`codesign -s -`).
+if [ "$HOST_OS" = "Darwin" ]; then
+    mkdir -p "$WORK/bundle_checks/zig" "$WORK/bundle_checks/boot"
+    cat > "$WORK/bundle_checks/app.sx" << 'EOF'
+@import "modules/std.sx";
+main :: () -> i32 {
+    print("hello bundle\n");
+    return 0;
+}
+EOF
+    BFLAGS=(--bundle Check.app --bundle-id co.swipelab.sxcheck --app-version 1.2.3 --build-number 42 --uses-non-exempt-encryption false)
+    (cd "$WORK/bundle_checks/zig" && "$SX_BIN" build "${BFLAGS[@]}" ../app.sx -o check >/dev/null 2>&1)
+    (cd "$WORK/bundle_checks/boot" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build "${BFLAGS[@]}" ../app.sx -o check >/dev/null 2>&1)
+    zig_files="$(cd "$WORK/bundle_checks/zig" && find Check.app -type f | sort)"
+    boot_files="$(cd "$WORK/bundle_checks/boot" && find Check.app -type f | sort)"
+    if [ "$boot_files" != "$zig_files" ] || ! printf '%s\n' "$boot_files" | grep -qx "Check.app/Contents/MacOS/check"; then
+        echo "FAIL [bundle layout]: sx='$zig_files' sx-boot='$boot_files'" >&2
+        exit 1
+    fi
+    if ! diff <(plutil -convert xml1 -o - "$WORK/bundle_checks/zig/Check.app/Contents/Info.plist") \
+              <(plutil -convert xml1 -o - "$WORK/bundle_checks/boot/Check.app/Contents/Info.plist") >/dev/null \
+       || [ "$(plutil -extract CFBundleShortVersionString raw "$WORK/bundle_checks/boot/Check.app/Contents/Info.plist")" != "1.2.3" ] \
+       || [ "$(plutil -extract CFBundleVersion raw "$WORK/bundle_checks/boot/Check.app/Contents/Info.plist")" != "42" ]; then
+        echo "FAIL [bundle Info.plist]: the Info.plist of sx-boot differs" >&2
+        exit 1
+    fi
+    codesign -v "$WORK/bundle_checks/boot/Check.app"
+    if [ "$("$WORK/bundle_checks/boot/Check.app/Contents/MacOS/check")" != "hello bundle" ]; then
+        echo "FAIL [bundle run]: the bundled binary prints other output" >&2
+        exit 1
+    fi
+    echo "selfhost_cli_parity: macOS .app bundle (ad hoc signature) OK"
+else
+    echo "selfhost_cli_parity: .app bundle skipped (needs a macOS host)"
+fi
+
+# 7k. Compare the `.apk` of an Android build: the NDK link of the
+#     shared library and the SX bundler. The APK is signed with a debug key
+#     that the bundler makes in a keystore of this run.
+ANDROID_BUILD_TOOLS=""
+if [ -n "${ANDROID_HOME:-}" ] && [ -d "$ANDROID_HOME/build-tools" ]; then ANDROID_BUILD_TOOLS="$ANDROID_HOME/build-tools"; fi
+if { [ -n "${ANDROID_NDK_HOME:-}" ] || [ -n "${ANDROID_NDK_ROOT:-}" ]; } && [ -n "$ANDROID_BUILD_TOOLS" ] && command -v javac >/dev/null 2>&1; then
+    mkdir -p "$WORK/apk_checks/zig" "$WORK/apk_checks/boot"
+    cp examples/platform/1666-platform-android-apk-smoke.sx "$WORK/apk_checks/app.sx"
+    AFLAGS=(--target android --apk smoke.apk --bundle-id co.swipelab.sxapksmoke --keystore "$WORK/apk_checks/debug.keystore")
+    (cd "$WORK/apk_checks/zig" && "$SX_BIN" build "${AFLAGS[@]}" ../app.sx -o libsmoke.so >/dev/null 2>&1)
+    (cd "$WORK/apk_checks/boot" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build "${AFLAGS[@]}" ../app.sx -o libsmoke.so >/dev/null 2>&1)
+    python3 - "$WORK/apk_checks/zig" "$WORK/apk_checks/boot" << 'PY'
+import os, struct, sys, zipfile
+entries = []
+for d in sys.argv[1:]:
+    with zipfile.ZipFile(os.path.join(d, "smoke.apk")) as z:
+        entries.append(sorted(z.namelist()))
+    data = open(os.path.join(d, "libsmoke.so"), "rb").read(20)
+    e_type, e_machine = struct.unpack_from("<HH", data, 16)
+    assert data[:4] == b"\x7fELF" and e_type == 3 and e_machine == 183, f"{d}: type {e_type} machine {e_machine}"
+assert entries[0] == entries[1], f"the APK entries differ: sx {entries[0]} sx-boot {entries[1]}"
+for want in ("AndroidManifest.xml", "classes.dex", "lib/arm64-v8a/libsmoke.so"):
+    assert want in entries[1], f"the APK has no {want}"
+PY
+    echo "selfhost_cli_parity: Android .apk (NDK shared library, debug key) OK"
+else
+    echo "selfhost_cli_parity: Android .apk skipped (needs the NDK, the SDK build tools and javac)"
+fi
+
+# 7l. Compare the default output path of a build, `--time`, and the
+#     messages of `--emit-obj` and `--compile-only`.
+mkdir -p "$WORK/output_checks/zig" "$WORK/output_checks/boot"
+printf 'main :: () -> i32 { return 7; }\n' > "$WORK/output_checks/prog.sx"
+for side in zig boot; do
+    if [ "$side" = zig ]; then exe="$SX_BIN"; else exe="$WORK/sx-boot"; fi
+    (cd "$WORK/output_checks/$side" && CLANG="$CLANG_BIN" "$exe" build ../prog.sx > out.txt 2> build.txt)
+    (cd "$WORK/output_checks/$side" && CLANG="$CLANG_BIN" "$exe" build --emit-obj ../prog.sx -o dbg/prog 2> emit.txt)
+    (cd "$WORK/output_checks/$side" && CLANG="$CLANG_BIN" "$exe" build --compile-only ../prog.sx 2> only.txt)
+    (cd "$WORK/output_checks/$side" && CLANG="$CLANG_BIN" "$exe" build --time ../prog.sx -o timed 2> time.txt)
+done
+for f in out.txt build.txt emit.txt only.txt; do
+    if ! cmp -s "$WORK/output_checks/zig/$f" "$WORK/output_checks/boot/$f"; then
+        echo "FAIL [build messages $f]: sx='$(cat "$WORK/output_checks/zig/$f")' sx-boot='$(cat "$WORK/output_checks/boot/$f")'" >&2
+        exit 1
+    fi
+done
+set +e
+"$WORK/output_checks/boot/prog"; out_rc=$?
+"$WORK/output_checks/boot/dbg/prog"; dbg_rc=$?
+set -e
+if [ "$out_rc" -ne 7 ] || [ "$dbg_rc" -ne 7 ] || [ ! -f "$WORK/output_checks/boot/dbg/prog.o" ] || [ ! -f "$WORK/output_checks/boot/prog.o" ] \
+   || ! grep -q -- "--- timing ---" "$WORK/output_checks/boot/time.txt" || ! grep -q "compiled: timed" "$WORK/output_checks/boot/time.txt"; then
+    echo "FAIL [build outputs]: rc=$out_rc/$dbg_rc time='$(cat "$WORK/output_checks/boot/time.txt")'" >&2
+    exit 1
+fi
+echo "selfhost_cli_parity: build output paths + --time + --emit-obj/--compile-only messages OK"
+
 # 8. Verify zero-libc native Linux ELF binary CLI (local on Linux, arm64 Lima VM on macOS).
 "$WORK/sx-boot" build-native --arch "$ARCH" compiler/driver/main.sx -o "$WORK/sx-boot-native"
 native_info="$(file -b "$WORK/sx-boot-native")"
