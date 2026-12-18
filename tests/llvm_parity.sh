@@ -943,6 +943,10 @@ check_reject "jni-missing-target" "jni_msg_send requires a target" "$work/neg_jn
 "$work/sir_jni_class_static_no_cache" "$work/neg_jni_class_static.sir"
 check_reject "jni-class-static-no-cache" "jni_msg_send class_static requires a cache key" "$work/neg_jni_class_static.sir" -o "$work/neg.ll"
 
+"$SX_BIN" build tests/fixtures/sir_global_asm_bad_string.sx -o "$work/sir_global_asm_bad_string" >/dev/null
+"$work/sir_global_asm_bad_string" "$work/neg_global_asm.sir"
+check_reject "global-asm-string" "global asm StringId out of bounds" "$work/neg_global_asm.sir" -o "$work/neg.ll"
+
 check_reject "empty-cpu" "--cpu requires a non-empty CPU name" --cpu "" "$sample_sir" -o "$work/neg.ll"
 check_reject "unknown-cpu" "unknown CPU 'apple-m1' for target 'x86_64-unknown-linux-gnu'" --target x86_64-linux --cpu apple-m1 "$sample_sir" -o "$work/neg.ll"
 check_reject "bad-features-sign" "invalid feature entry in --features" --features "avx2" "$sample_sir" -o "$work/neg.ll"
@@ -1468,3 +1472,108 @@ SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --target aarch64-none exa
 [ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/boot_noos.ll"
 rt_ok=$((rt_ok + 1))
 echo "llvm_parity [sx-boot runtime and emit-ll checks]: ${rt_ok}/${rt_ok} OK"
+
+# Global asm, @section and @align through Zig SIR -> sx-llvm and through sx-boot, against the Zig backend.
+placement_facts() {
+    {
+        grep -E '^module asm ' "$1" || true
+        grep -E '^@[^ ]+ = .*, section "' "$1" | grep -v '^@llvm\.used ' | grep -oE 'section "[^"]*"' | sed 's/^/global /' || true
+        grep -E '^define ' "$1" | sed -E 's/ !dbg ![0-9]+ \{$/ {/' | grep -oE '(section "[^"]*" )?(align [0-9]+ )?\{$' | grep -v '^{$' | sed 's/^/define /' || true
+        grep -E '^@llvm\.used = ' "$1" | grep -oE 'ptr @[A-Za-z0-9_.]+' | sed 's/^/used /' || true
+    } | LC_ALL=C sort
+}
+place_ok=0
+for spec in \
+    "macos|platform/1648-platform-asm-global.sx" \
+    "macos|platform/1655-platform-asm-callback-into-sx.sx" \
+    "macos|platform/1667-platform-wrapped-global-asm.sx" \
+    "x86_64-windows-gnu|concurrency/1810-concurrency-fiber-switch-win64.sx" \
+    "x86_64-linux|platform/align-and-section-place-boot-storage-and-code.sx"; do
+    IFS='|' read -r p_tgt rel <<< "$spec"
+    pid="place_$(printf '%s' "$rel" | tr '/.-' '___')"
+    "$SX_BIN" ir --opt 0 --target "$p_tgt" "examples/$rel" > "$work/${pid}.zig.ll"
+    "$SX_BIN" ir-bin --target "$p_tgt" "examples/$rel" -o "$work/${pid}.sir" >/dev/null
+    "$work/sx-llvm" --target "$p_tgt" "$work/${pid}.sir" -o "$work/${pid}.sx.ll"
+    SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --target "$p_tgt" "examples/$rel" -o "$work/${pid}.boot.ll"
+    want="$(placement_facts "$work/${pid}.zig.ll")"
+    if [ -z "$want" ]; then
+        echo "FAIL placement/$rel: the Zig backend emits no module asm, section or align" >&2
+        exit 1
+    fi
+    for side in sx boot; do
+        got="$(placement_facts "$work/${pid}.${side}.ll")"
+        if [ "$got" != "$want" ]; then
+            echo "FAIL placement/$rel: $side module asm, section, align or @llvm.used differ from the Zig backend" >&2
+            diff <(printf '%s\n' "$want") <(printf '%s\n' "$got") >&2 || true
+            exit 1
+        fi
+        p_triple="$(sed -n 's/^target triple = "\(.*\)"$/\1/p' "$work/${pid}.${side}.ll")"
+        [ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/${pid}.${side}.ll"
+        "$CLANG" -Wno-override-module -target "$p_triple" -O0 -c "$work/${pid}.${side}.ll" -o /dev/null
+        "$CLANG" -Wno-override-module -target "$p_triple" -O2 -c "$work/${pid}.${side}.ll" -o /dev/null
+    done
+    place_ok=$((place_ok + 1))
+done
+
+HOST_ARCH="$(uname -m)"
+place_runs=()
+if [ "$HOST_OS" = "Darwin" ] && [ "$HOST_ARCH" = "arm64" ]; then
+    place_runs=(platform/1648-platform-asm-global.sx platform/1655-platform-asm-callback-into-sx.sx platform/1667-platform-wrapped-global-asm.sx)
+elif [ "$HOST_OS" = "Linux" ] && [ "$HOST_ARCH" = "x86_64" ]; then
+    place_runs=(platform/align-and-section-place-boot-storage-and-code.sx)
+fi
+for rel in ${place_runs[@]+"${place_runs[@]}"}; do
+    pid="place_run_$(printf '%s' "$rel" | tr '/.-' '___')"
+    "$SX_BIN" build "examples/$rel" -o "$work/${pid}.zig" >/dev/null
+    SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --no-cache "examples/$rel" -o "$work/${pid}.boot" >/dev/null
+    set +e
+    zout="$("$work/${pid}.zig")"
+    zrc=$?
+    bout="$("$work/${pid}.boot")"
+    brc=$?
+    set -e
+    if [ "$zrc" -ne "$brc" ] || [ "$zout" != "$bout" ]; then
+        echo "FAIL placement run/$rel: zig rc=$zrc out=$zout, boot rc=$brc out=$bout" >&2
+        exit 1
+    fi
+    place_ok=$((place_ok + 1))
+done
+
+set +e
+comptime_asm_out="$(SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll examples/platform/1654-platform-asm-global-comptime-call.sx -o "$work/place_1654.ll" 2>&1)"
+comptime_asm_rc=$?
+set -e
+if [ "$comptime_asm_rc" -eq 0 ] || [[ "$comptime_asm_out" != *"@run cannot call extern function: my_add"* ]]; then
+    echo "FAIL placement/1654: sx-boot accepts a @run call of a global asm symbol: rc=$comptime_asm_rc out=$comptime_asm_out" >&2
+    exit 1
+fi
+place_ok=$((place_ok + 1))
+
+for spec in \
+    "macos|examples/diagnostics/an-apple-target-names-a-section-segment-comma-section.sx" \
+    "|examples/platform/section-item-nothing-exports-or-uses-is-dropped-with-a-warning.sx"; do
+    IFS='|' read -r d_tgt d_src <<< "$spec"
+    d_args=()
+    [ -n "$d_tgt" ] && d_args=(--target "$d_tgt")
+    set +e
+    zig_diag="$("$SX_BIN" ir --opt 0 ${d_args[@]+"${d_args[@]}"} "$d_src" 2>&1 >/dev/null | \
+        awk '/^(error|warning): /{lvl=substr($0,1,index($0,":")-1); msg=substr($0,index($0,": ")+2)} /^  --> /{print substr($0,7) ": " lvl ": " msg}')"
+    boot_diag="$(SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll ${d_args[@]+"${d_args[@]}"} "$d_src" -o "$work/place_diag.ll" 2>&1)"
+    "$SX_BIN" ir-bin ${d_args[@]+"${d_args[@]}"} "$d_src" -o "$work/place_diag.sir" >/dev/null
+    llvm_diag="$("$work/sx-llvm" ${d_args[@]+"${d_args[@]}"} "$work/place_diag.sir" -o "$work/place_diag.sx.ll" 2>&1)"
+    set -e
+    boot_diag="${boot_diag#sx-boot: }"
+    llvm_diag="${llvm_diag#sx-llvm: }"
+    if [ -z "$zig_diag" ] || [ "$boot_diag" != "$zig_diag" ]; then
+        echo "FAIL placement diagnostics ($d_src): sx-boot differs from Zig" >&2
+        diff -u <(printf '%s\n' "$zig_diag") <(printf '%s\n' "$boot_diag") >&2 || true
+        exit 1
+    fi
+    if [ "$llvm_diag" != "$(printf '%s\n' "$zig_diag" | sed -E 's/^[^ ]+: (error: |warning: )/\1/; s/^error: //')" ]; then
+        echo "FAIL placement diagnostics ($d_src): sx-llvm differs from Zig" >&2
+        diff -u <(printf '%s\n' "$zig_diag" | sed -E 's/^[^ ]+: (error: |warning: )/\1/; s/^error: //') <(printf '%s\n' "$llvm_diag") >&2 || true
+        exit 1
+    fi
+    place_ok=$((place_ok + 1))
+done
+echo "llvm_parity [global asm, @section and @align]: ${place_ok}/${place_ok} OK"
