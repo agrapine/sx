@@ -458,7 +458,8 @@ for diag_src in \
     examples/diagnostics/a-member-the-comptime-scope-does-not-declare-is-an-error.sx \
     examples/diagnostics/a-convert-call-evaluated-at-compile-time-takes-at-most-three-arguments.sx \
     examples/diagnostics/a-compile-time-argument-that-names-a-run-time-local-does-not-read-the-module-constant-of-that-name.sx \
-    examples/diagnostics/a-local-constant-that-reads-a-run-time-local-has-no-value-at-compile-time.sx; do
+    examples/diagnostics/a-local-constant-that-reads-a-run-time-local-has-no-value-at-compile-time.sx \
+    examples/diagnostics/a-write-through-a-string-member-of-a-module-constant-is-rejected.sx; do
     set +e
     zig_diag="$("$SX_BIN" ir-bin --target aarch64-apple-macos "$diag_src" -o "$work/boot_diag.sir" 2>&1 | \
         awk '/^error: /{msg=substr($0,8)} /^  --> /{print substr($0,7) ": error: " msg}')"
@@ -1673,7 +1674,18 @@ for src in \
     examples/protocols/a-compile-time-call-in-a-dispatched-method-fills-the-slot-of-another-vtable.sx \
     examples/comptime/inlined-body-names-its-own-scope.sx \
     examples/comptime/0899-comptime-method-call-boundaries.sx \
-    examples/comptime/a-variant-argument-of-a-compile-time-enum-parameter-keeps-its-run-time-payload.sx; do
+    examples/comptime/a-variant-argument-of-a-compile-time-enum-parameter-keeps-its-run-time-payload.sx \
+    examples/comptime/a-math-builtin-on-a-vector-at-compile-time-works-on-each-lane.sx \
+    examples/comptime/bit-not-of-a-bool-vector-at-compile-time-flips-each-lane.sx \
+    examples/comptime/simd-select-min-max-and-reductions-run-at-compile-time.sx \
+    examples/basic/a-byte-of-a-string-that-a-by-value-capture-holds-is-addressable.sx \
+    examples/comptime/an-argument-to-an-optional-generic-parameter-at-compile-time-is-present.sx \
+    examples/comptime/a-method-call-with-an-interface-first-parameter-borrows-the-receiver-at-compile-time.sx \
+    examples/comptime/a-tuple-literal-of-names-fills-each-position-at-compile-time.sx \
+    examples/comptime/memcmp-at-compile-time-compares-the-bytes-of-wider-elements.sx \
+    examples/comptime/comptime-malloc-gives-a-block-at-a-multiple-of-an-alignment-above-4096.sx \
+    examples/comptime/format-at-compile-time-writes-fixed-grouped-and-percent-numbers.sx \
+    examples/errors/a-try-argument-binds-a-generic-parameter-to-the-value-type-of-the-call.sx; do
     rid="stage_$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     for comp in zig boot; do
         if [ "$comp" = "zig" ]; then

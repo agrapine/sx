@@ -26,8 +26,229 @@ sema_ct :: scope {
     private MAX_VM_ALLOC : i64 : 268435456;
     private MAX_VM_DEPTH : u32 : 512;
     private MAX_VM_STEPS : i64 : 20000000;
-    private SYNTH_ADDR_STRIDE : i64 : 4096;
+    // The address of cell `k` is `(k + 1) * SYNTH_ADDR_STRIDE`. A block of
+    // at most MAX_VM_ALLOC bytes thus meets each alignment that
+    // `@comptime.malloc` accepts, and its offsets stay in its own stride.
+    private SYNTH_ADDR_STRIDE : i64 : MAX_VM_ALLOC;
     private I64_MIN_VAL : i64 : -9223372036854775807 - 1;
+
+    private bigMulSmall :: (limbs: *List(u32), mul: u64) {
+        carry : u64 = 0;
+        i : i64 = 0;
+        while i < limbs.len {
+            p := (limbs.items[i] as u64) * mul + carry;
+            limbs.items[i] = (p & 0xFFFFFFFF) as u32;
+            carry = p >> 32;
+            i += 1;
+        }
+        while carry != 0 {
+            limbs.append((carry & 0xFFFFFFFF) as u32);
+            carry = carry >> 32;
+        }
+    }
+
+    private bigAddOne :: (limbs: *List(u32)) {
+        i : i64 = 0;
+        while i < limbs.len {
+            if limbs.items[i] != 0xFFFFFFFF {
+                limbs.items[i] += 1;
+                return;
+            }
+            limbs.items[i] = 0;
+            i += 1;
+        }
+        limbs.append(1);
+    }
+
+    private bigShift :: (limbs: *List(u32), left: bool, n: i64) {
+        words := n / 32;
+        sh := (n % 32) as u64;
+        out := List(u32).withCapacity(limbs.len + words + 1);
+        defer out.deinit();
+        if left {
+            w : i64 = 0;
+            while w < words { out.append(0); w += 1; }
+            carry : u64 = 0;
+            i : i64 = 0;
+            while i < limbs.len {
+                v := ((limbs.items[i] as u64) << sh) | carry;
+                out.append((v & 0xFFFFFFFF) as u32);
+                carry = v >> 32;
+                i += 1;
+            }
+            if carry != 0 { out.append(carry as u32); }
+        } else {
+            i := words;
+            while i < limbs.len {
+                lo := (limbs.items[i] as u64) >> sh;
+                hi : u64 = 0;
+                if sh > 0 and i + 1 < limbs.len {
+                    hi = ((limbs.items[i + 1] as u64) << (32 - sh)) & 0xFFFFFFFF;
+                }
+                out.append((lo | hi) as u32);
+                i += 1;
+            }
+        }
+        limbs.clear();
+        i : i64 = 0;
+        while i < out.len { limbs.append(out.items[i]); i += 1; }
+    }
+
+    private bigBit :: (limbs: *List(u32), b: i64) -> bool {
+        if b < 0 or b / 32 >= limbs.len { return false; }
+        return ((limbs.items[b / 32] >> ((b % 32) as u32)) & 1) != 0;
+    }
+
+    private bigAnyBitBelow :: (limbs: *List(u32), b: i64) -> bool {
+        w : i64 = 0;
+        while w < b / 32 and w < limbs.len {
+            if limbs.items[w] != 0 { return true; }
+            w += 1;
+        }
+        if b / 32 >= limbs.len or b % 32 == 0 { return false; }
+        mask := ((1 as u32) << ((b % 32) as u32)) - 1;
+        return (limbs.items[b / 32] & mask) != 0;
+    }
+
+    // The decimal digits of `limbs`, with no leading zero: "" for zero.
+    private bigToDecimal :: (limbs: *List(u32)) -> string {
+        chunks := List(u32).withCapacity(limbs.len * 2);
+        defer chunks.deinit();
+        while limbs.len > 0 and limbs.items[limbs.len - 1] == 0 { limbs.len -= 1; }
+        while limbs.len > 0 {
+            rem : u64 = 0;
+            i := limbs.len - 1;
+            while i >= 0 {
+                cur := (rem << 32) | (limbs.items[i] as u64);
+                limbs.items[i] = (cur / 1000000000) as u32;
+                rem = cur % 1000000000;
+                i -= 1;
+            }
+            chunks.append(rem as u32);
+            while limbs.len > 0 and limbs.items[limbs.len - 1] == 0 { limbs.len -= 1; }
+        }
+        out := List(u8).withCapacity(chunks.len * 9);
+        ci := chunks.len - 1;
+        while ci >= 0 {
+            tmp : [12]u8 = ---;
+            ds := strconv.formatInt(tmp[0..12], chunks.items[ci] as u64, 10)?!;
+            if ci != chunks.len - 1 {
+                pad := 9 - ds.len;
+                while pad > 0 { out.append('0'); pad -= 1; }
+            }
+            ir_types.appendStr(*out, ds);
+            ci -= 1;
+        }
+        out.items[0..out.len]
+    }
+
+    // The digits of `x * 10^prec` rounded half to even, as `bigToDecimal`
+    // gives them. `x` is finite and positive.
+    private fixedDigits :: (x: f64, prec: i64) -> string {
+        bits := @reinterpret(u64, x);
+        bexp := ((bits >> 52) & 0x7FF) as i64;
+        frac := bits & 0xFFFFFFFFFFFFF;
+        m := if bexp == 0 then frac else frac | 0x10000000000000;
+        e := if bexp == 0 then -1074 else bexp - 1075;
+        limbs := List(u32).withCapacity(8);
+        defer limbs.deinit();
+        limbs.append((m & 0xFFFFFFFF) as u32);
+        limbs.append((m >> 32) as u32);
+        k : i64 = 0;
+        while k < prec {
+            step := if prec - k >= 9 then 9 else prec - k;
+            mul : u64 = 1;
+            j : i64 = 0;
+            while j < step { mul *= 10; j += 1; }
+            bigMulSmall(*limbs, mul);
+            k += step;
+        }
+        if e >= 0 {
+            bigShift(*limbs, true, e);
+        } else {
+            sh := 0 - e;
+            half := bigBit(*limbs, sh - 1);
+            below := bigAnyBitBelow(*limbs, sh - 1);
+            bigShift(*limbs, false, sh);
+            if half and (below or bigBit(*limbs, 0)) { bigAddOne(*limbs); }
+        }
+        bigToDecimal(*limbs)
+    }
+
+    private appendZeros :: (buf: *List(u8), count: i64) {
+        i : i64 = 0;
+        while i < count { buf.append('0'); i += 1; }
+    }
+
+    private appendGroupedDigits :: (buf: *List(u8), digits: string, trailZeros: i64) {
+        total := digits.len + trailZeros;
+        rem := total % 3;
+        if rem == 0 { rem = 3; }
+        pos : i64 = 0;
+        while pos < total {
+            if rem == 0 {
+                buf.append(',');
+                rem = 3;
+            }
+            buf.append(if pos < digits.len then digits[pos] else '0');
+            pos += 1;
+            rem -= 1;
+        }
+    }
+
+    // `digits` followed by `trailZeros` zeros, with the last `prec` of them
+    // after the point.
+    private appendScaledDecimal :: (buf: *List(u8), negative: bool, digits: string, trailZeros: i64, prec: i64, grouped: bool) {
+        if negative { buf.append('-'); }
+        if digits.len == 0 {
+            buf.append('0');
+            if prec > 0 {
+                buf.append('.');
+                appendZeros(buf, prec);
+            }
+            return;
+        }
+        intLen := digits.len + trailZeros - prec;
+        if intLen <= 0 {
+            buf.append('0');
+            buf.append('.');
+            appendZeros(buf, 0 - intLen);
+            ir_types.appendStr(buf, digits);
+            appendZeros(buf, trailZeros);
+            return;
+        }
+        dInt := if intLen < digits.len then intLen else digits.len;
+        if grouped {
+            appendGroupedDigits(buf, digits[0..dInt], intLen - dInt);
+        } else {
+            ir_types.appendStr(buf, digits[0..dInt]);
+            appendZeros(buf, intLen - dInt);
+        }
+        if prec > 0 {
+            buf.append('.');
+            if dInt < digits.len {
+                ir_types.appendStr(buf, digits[dInt..digits.len]);
+                appendZeros(buf, trailZeros);
+            } else {
+                appendZeros(buf, prec);
+            }
+        }
+    }
+
+    private appendFixedFloat :: (buf: *List(u8), x: f64, prec: i64, grouped: bool) {
+        if x != x {
+            ir_types.appendStr(buf, "nan");
+            return;
+        }
+        negative := (@reinterpret(u64, x) >> 63) != 0;
+        v := if negative then 0.0 - x else x;
+        if v == 1.0 / 0.0 {
+            ir_types.appendStr(buf, if negative then "-inf" else "inf");
+            return;
+        }
+        digits := if v == 0.0 then "" else fixedDigits(v, prec);
+        appendScaledDecimal(buf, negative, digits, 0, prec, grouped);
+    }
 
     decodeStringLit :: (sl: ast.StringLiteral) -> string {
         if sl.form == .quoted_str {
@@ -157,6 +378,9 @@ sema_ct :: scope {
     FieldSlot :: struct {
         name: ?string = null;
         cellId: i64 = 0;
+        // Written as a bare name (`.{a}`): when the target has no field of
+        // that name, the value takes the next position.
+        shorthand: bool = false;
     }
 
     // The storage cell that the members of a value of union type `unionTy`
@@ -3312,6 +3536,7 @@ sema_ct :: scope {
             }
             out := self.makeDefaultStructVal(dstTy);
             posIdx : i64 = 0;
+            seenNamed := false;
             fi : i64 = 0;
             while fi < v.fields.len {
                 fs := v.fields.items[fi];
@@ -3321,9 +3546,14 @@ sema_ct :: scope {
                     while k < tr.fields.len {
                         if slice.equal(tt.getString(tr.fields.items[k].name), fnm) {
                             targetIdx = k;
+                            seenNamed = true;
                             break;
                         }
                         k += 1;
+                    }
+                    if targetIdx == null and fs.shorthand and !seenNamed and posIdx < tr.fields.len {
+                        targetIdx = posIdx;
+                        posIdx += 1;
                     }
                 } else {
                     if posIdx < tr.fields.len {
@@ -5638,6 +5868,8 @@ sema_ct :: scope {
                 case .optional_type_expr: |inner| {
                     if tt.kindOf(argTy) == .optional {
                         self.bindGenericParamPattern(fnTree, inner, tt.types.items[argTy as i64].elemTy, sub);
+                    } else if argTy != ir_types.TYPE_VOID {
+                        self.bindGenericParamPattern(fnTree, inner, argTy, sub);
                     }
                 }
                 else: {}
@@ -5745,7 +5977,17 @@ sema_ct :: scope {
                         case .pointer_type_expr: |_| { p0IsPtr = true; }
                         else: {}
                     }
-                    if p0IsPtr {
+                    p0IsIface := false;
+                    if p0Ty := sema_types.resolveConcreteType(self.ctx, fnModId, fnScopeId, p0.type_expr, *calleeSub) {
+                        p0IsIface = isInterfaceType(*self.ctx.irMod.types, p0Ty);
+                    }
+                    if p0IsIface {
+                        if self.needsDerefTouch(rc) {
+                            if !self.touchCell(rc, .read) { return EvalResult{ flow = .failed }; }
+                        }
+                        rk := self.cells.items[rc].kind;
+                        boundCells.items[0] = if rk == .iface_v or rk == .ptr_v then self.allocCell(self.cells.items[rc]) else self.allocCell(EvalVal{ kind = .ptr_v, cellId = rc });
+                    } else if p0IsPtr {
                         if self.needsDerefTouch(rc) {
                             if !self.touchCell(rc, .read) { return EvalResult{ flow = .failed }; }
                         }
@@ -7617,22 +7859,147 @@ sema_ct :: scope {
                 self.errMsg = "comptime byte-memory intrinsic: null or invalid pointer";
                 return EvalResult{ flow = .failed };
             }
-            ac := self.cells.items[ar.val.cellId];
-            bc := self.cells.items[br.val.cellId];
-            if ar.val.ptrOffset < 0 or br.val.ptrOffset < 0 or ar.val.ptrOffset + n > ac.elems.len or br.val.ptrOffset + n > bc.elems.len {
-                self.errMsg = "comptime byte-memory intrinsic: the bytes run past the end of the address space";
+            aBytes := mem.alloc(context.allocator, u8, n);
+            defer mem.free(context.allocator, aBytes);
+            bBytes := mem.alloc(context.allocator, u8, n);
+            defer mem.free(context.allocator, bBytes);
+            if !self.readPtrBytes(ar.val, aBytes[0..n]) or !self.readPtrBytes(br.val, bBytes[0..n]) {
                 return EvalResult{ flow = .failed };
             }
+            order : i64 = 0;
             i : i64 = 0;
-            while i < n {
-                av := self.cells.items[ac.elems.items[ar.val.ptrOffset + i]].intVal & 0xFF;
-                bv := self.cells.items[bc.elems.items[br.val.ptrOffset + i]].intVal & 0xFF;
-                if av != bv {
-                    return EvalResult{ val = EvalVal{ kind = .int_v, intVal = av - bv, typeId = ir_types.TYPE_I32 } };
-                }
+            while i < n and order == 0 {
+                if aBytes[i] < bBytes[i] { order = -1; }
+                else if aBytes[i] > bBytes[i] { order = 1; }
                 i += 1;
             }
-            return EvalResult{ val = EvalVal{ kind = .int_v, intVal = 0, typeId = ir_types.TYPE_I32 } };
+            return EvalResult{ val = EvalVal{ kind = .int_v, intVal = order, typeId = ir_types.TYPE_I32 } };
+        }
+
+        // The `out.len` bytes at `p`: the elements of an aggregate at their
+        // stride, the bytes of a string, or those of a scalar.
+        readPtrBytes :: (self: *Evaluator, p: EvalVal, out: []u8) -> bool {
+            n := out.len;
+            if p.ptrOffset < 0 or p.cellId < 0 or p.cellId >= self.cells.len {
+                self.errMsg = "comptime byte-memory intrinsic: the bytes run past the end of the address space";
+                return false;
+            }
+            c := self.cells.items[p.cellId];
+            if c.kind == .agg_v and c.elems.len > 0 {
+                stride := self.aggElemStride(p.cellId);
+                byteOff := self.ptrAggByteOffset(p, stride);
+                if byteOff < 0 or byteOff + n > c.elems.len * stride {
+                    self.errMsg = "comptime byte-memory intrinsic: the bytes run past the end of the address space";
+                    return false;
+                }
+                if !self.readAggBytes(p.cellId, stride, byteOff, out) {
+                    self.errMsg = "comptime byte-memory intrinsic: cannot read bytes from non-scalar element";
+                    return false;
+                }
+                return true;
+            }
+            if c.kind == .str_v {
+                if p.ptrOffset + n > c.strVal.len {
+                    self.errMsg = "comptime byte-memory intrinsic: the bytes run past the end of the address space";
+                    return false;
+                }
+                i : i64 = 0;
+                while i < n {
+                    out[i] = c.strVal[p.ptrOffset + i];
+                    i += 1;
+                }
+                return true;
+            }
+            sbuf : [8]u8 = ---;
+            ty := c.typeId ?? self.inferValTypeId(c);
+            if sz := self.scalarToLeBytes(c, ty, sbuf[0..8]) {
+                if p.ptrOffset + n > sz {
+                    self.errMsg = "comptime byte-memory intrinsic: the bytes run past the end of the address space";
+                    return false;
+                }
+                i : i64 = 0;
+                while i < n {
+                    out[i] = sbuf[p.ptrOffset + i];
+                    i += 1;
+                }
+                return true;
+            }
+            self.errMsg = "comptime byte-memory intrinsic: cannot read bytes from non-scalar element";
+            false
+        }
+
+        // The numeric specifier `[,][.N][f|%]` of `format`. False when
+        // `spec` is not one.
+        formatNumberSpec :: (self: *Evaluator, buf: *List(u8), spec: string, arg: EvalVal) -> bool {
+            v := if arg.kind == .any_v then self.cells.items[arg.cellId] else arg;
+            if v.kind != .int_v and v.kind != .float_v { return false; }
+            i : i64 = 0;
+            grouped := false;
+            if i < spec.len and spec[i] == ',' {
+                grouped = true;
+                i += 1;
+            }
+            precOpt : ?i64 = null;
+            if i < spec.len and spec[i] == '.' {
+                i += 1;
+                pv : i64 = 0;
+                while i < spec.len and spec[i] >= '0' and spec[i] <= '9' {
+                    pv = pv * 10 + ((spec[i] - '0') as i64);
+                    i += 1;
+                }
+                precOpt = pv;
+            }
+            mode : u8 = 0;
+            if i < spec.len and (spec[i] == 'f' or spec[i] == '%') {
+                mode = spec[i];
+                i += 1;
+            }
+            if i != spec.len or (mode == 0 and !grouped) { return false; }
+            tt := *self.ctx.irMod.types;
+            prec := precOpt ?? 6;
+            if v.kind == .float_v {
+                if mode == 0 {
+                    text := List(u8).withCapacity(32);
+                    defer text.deinit();
+                    self.formatEvalVal(*text, v);
+                    t := text.items[0..text.len];
+                    start : i64 = if t.len > 0 and t[0] == '-' then 1 else 0;
+                    end := start;
+                    while end < t.len and t[end] >= '0' and t[end] <= '9' { end += 1; }
+                    if start > 0 { buf.append('-'); }
+                    appendGroupedDigits(buf, t[start..end], 0);
+                    ir_types.appendStr(buf, t[end..t.len]);
+                    return true;
+                }
+                appendFixedFloat(buf, if mode == '%' then v.floatVal * 100.0 else v.floatVal, prec, grouped);
+                if mode == '%' { buf.append('%'); }
+                return true;
+            }
+            negative := !isValUnsigned(tt, v) and v.intVal < 0;
+            mag := if negative then (~@reinterpret(u64, v.intVal)) + 1 else @reinterpret(u64, v.intVal);
+            tmp : [24]u8 = ---;
+            digits := if mag == 0 then "" else strconv.formatInt(tmp[0..24], mag, 10)?!;
+            if mode == '%' {
+                appendScaledDecimal(buf, negative, digits, if mag == 0 then 0 else prec + 2, prec, grouped);
+                buf.append('%');
+                return true;
+            }
+            if mode == 0 or mag == 0 {
+                if mode != 0 and mag == 0 {
+                    appendScaledDecimal(buf, false, "", 0, prec, grouped);
+                    return true;
+                }
+                if negative { buf.append('-'); }
+                if mag == 0 { buf.append('0'); } else { appendGroupedDigits(buf, digits, 0); }
+                return true;
+            }
+            if negative { buf.append('-'); }
+            if grouped { appendGroupedDigits(buf, digits, 0); } else { ir_types.appendStr(buf, digits); }
+            if prec > 0 {
+                buf.append('.');
+                appendZeros(buf, prec);
+            }
+            true
         }
 
         formatEvalVal :: (self: *Evaluator, buf: *List(u8), v: EvalVal) {
@@ -7832,7 +8199,7 @@ sema_ct :: scope {
                                     if s := strconv.formatInt(tmp[0..32], @reinterpret(u64, av.intVal), 16) {
                                         ir_types.appendStr(*buf, s);
                                     }
-                                } else {
+                                } else if !self.formatNumberSpec(*buf, spec, av) {
                                     self.formatEvalVal(*buf, av);
                                 }
                             }
@@ -9388,6 +9755,83 @@ sema_ct :: scope {
                 resTy := tt.internInt(vtr.count as u8, false);
                 return EvalResult{ val = EvalVal{ kind = .int_v, intVal = @reinterpret(i64, mask), isUnsigned = true, typeId = resTy } };
             }
+            if slice.equal(nm, "@simdSelect") and argsRange.len == 3 {
+                cr := self.evalNode(modId, scopeId, tree.nodeIds.items[argsRange.start], env);
+                if cr.flow != .normal { return cr; }
+                ar := self.evalNode(modId, scopeId, tree.nodeIds.items[argsRange.start + 1], env);
+                if ar.flow != .normal { return ar; }
+                br := self.evalNode(modId, scopeId, tree.nodeIds.items[argsRange.start + 2], env);
+                if br.flow != .normal { return br; }
+                vecTy := self.evalVectorTypeOf(ar.val) ?? {
+                    self.errMsg = "@run: @simdSelect expects @Vector values";
+                    return EvalResult{ flow = .failed };
+                };
+                bv := self.evalCoerceVal(br.val, vecTy);
+                vtr := tt.types.items[vecTy];
+                out := EvalVal{ kind = .agg_v, typeId = vecTy, elemStride = tt.sizeOf(vtr.elemTy) as i64 };
+                li : i64 = 0;
+                while li < (vtr.count as i64) {
+                    src := if self.isTruthy(self.cells.items[cr.val.elems.items[li]]) then ar.val else bv;
+                    out.elems.append(self.allocCell(self.cloneVal(self.cells.items[src.elems.items[li]])));
+                    li += 1;
+                }
+                return EvalResult{ val = out };
+            }
+            if (slice.equal(nm, "@simdMin") or slice.equal(nm, "@simdMax")) and argsRange.len == 2 {
+                ar := self.evalNode(modId, scopeId, tree.nodeIds.items[argsRange.start], env);
+                if ar.flow != .normal { return ar; }
+                br := self.evalNode(modId, scopeId, tree.nodeIds.items[argsRange.start + 1], env);
+                if br.flow != .normal { return br; }
+                vecTy := self.evalVectorTypeOf(ar.val) ?? {
+                    self.errMsg = concat("@run: ", concat(nm, " expects @Vector values"));
+                    return EvalResult{ flow = .failed };
+                };
+                bv := self.evalCoerceVal(br.val, vecTy);
+                isMin := slice.equal(nm, "@simdMin");
+                vtr := tt.types.items[vecTy];
+                out := EvalVal{ kind = .agg_v, typeId = vecTy, elemStride = tt.sizeOf(vtr.elemTy) as i64 };
+                li : i64 = 0;
+                while li < (vtr.count as i64) {
+                    la := self.evalCoerceVal(self.cells.items[ar.val.elems.items[li]], vtr.elemTy);
+                    lb := self.evalCoerceVal(self.cells.items[bv.elems.items[li]], vtr.elemTy);
+                    out.elems.append(self.allocCell(self.evalMinMaxVal(la, lb, isMin)));
+                    li += 1;
+                }
+                return EvalResult{ val = out };
+            }
+            if (slice.equal(nm, "@simdReduceAdd") or slice.equal(nm, "@simdReduceMin") or slice.equal(nm, "@simdReduceMax")) and argsRange.len == 1 {
+                vr := self.evalNode(modId, scopeId, tree.nodeIds.items[argsRange.start], env);
+                if vr.flow != .normal { return vr; }
+                vecTy := self.evalVectorTypeOf(vr.val) ?? {
+                    self.errMsg = concat("@run: ", concat(nm, " expects a @Vector value"));
+                    return EvalResult{ flow = .failed };
+                };
+                vtr := tt.types.items[vecTy];
+                elTy := vtr.elemTy;
+                if vtr.count == 0 {
+                    self.errMsg = concat("@run: ", concat(nm, " of an empty vector"));
+                    return EvalResult{ flow = .failed };
+                }
+                isAdd := slice.equal(nm, "@simdReduceAdd");
+                isMin := slice.equal(nm, "@simdReduceMin");
+                acc := self.evalCoerceVal(self.cells.items[vr.val.elems.items[0]], elTy);
+                li : i64 = 1;
+                while li < (vtr.count as i64) {
+                    lane := self.evalCoerceVal(self.cells.items[vr.val.elems.items[li]], elTy);
+                    if !isAdd {
+                        acc = self.evalMinMaxVal(acc, lane, isMin);
+                    } else if elTy == ir_types.TYPE_F32 {
+                        acc = EvalVal{ kind = .float_v, floatVal = ((acc.floatVal as f32) + (lane.floatVal as f32)) as f64, typeId = elTy };
+                    } else if elTy == ir_types.TYPE_F64 {
+                        acc = EvalVal{ kind = .float_v, floatVal = acc.floatVal + lane.floatVal, typeId = elTy };
+                    } else {
+                        sum := castIntWidth(tt, @reinterpret(i64, @reinterpret(u64, acc.intVal) + @reinterpret(u64, lane.intVal)), elTy);
+                        acc = EvalVal{ kind = .int_v, intVal = sum, isUnsigned = tt.isUnsigned(elTy), typeId = elTy };
+                    }
+                    li += 1;
+                }
+                return EvalResult{ val = acc };
+            }
 
             if nm.len >= 5 and slice.equal(nm[0..5], "@math") {
                 return self.evalMathBuiltin(nm, modId, scopeId, argsRange, env);
@@ -9550,13 +9994,88 @@ sema_ct :: scope {
             return self.evalCoerceVal(v, dstTy);
         }
 
+        evalVectorTypeOf :: (self: *Evaluator, v: EvalVal) -> ?u32 {
+            if v.kind != .agg_v { return null; }
+            ty := v.typeId ?? return null;
+            if self.ctx.irMod.types.kindOf(ty) != .vector { return null; }
+            ty
+        }
+
+        // The minNum and maxNum of IEEE 754: a NaN operand gives the other
+        // operand, and -0.0 orders below +0.0.
+        evalMinMaxVal :: (self: *Evaluator, a: EvalVal, b: EvalVal, isMin: bool) -> EvalVal {
+            if a.kind == .float_v {
+                x := a.floatVal;
+                y := b.floatVal;
+                if x != x { return b; }
+                if y != y { return a; }
+                if x == 0.0 and y == 0.0 {
+                    xNeg := (@reinterpret(u64, x) >> 63) != 0;
+                    return if xNeg == isMin then a else b;
+                }
+                takeA := if isMin then x < y else x > y;
+                return if takeA then a else b;
+            }
+            if isValUnsigned(*self.ctx.irMod.types, a) {
+                ua := @reinterpret(u64, a.intVal);
+                ub := @reinterpret(u64, b.intVal);
+                takeA := if isMin then ua < ub else ua > ub;
+                return if takeA then a else b;
+            }
+            takeA := if isMin then a.intVal < b.intVal else a.intVal > b.intVal;
+            if takeA then a else b
+        }
+
         evalMathBuiltin :: (self: *Evaluator, nm: string, modId: u32, scopeId: u32, argsRange: ast.SliceRange, env: *List(Binding)) -> EvalResult {
             tree := self.ctx.treeOf(modId);
-            tt := *self.ctx.irMod.types;
-            if argsRange.len == 1 {
-                r := self.evalNode(modId, scopeId, tree.nodeIds.items[argsRange.start as i64], env);
+            args := List(EvalVal).withCapacity(argsRange.len as i64);
+            defer args.deinit();
+            ai : i64 = 0;
+            while ai < (argsRange.len as i64) {
+                r := self.evalNode(modId, scopeId, tree.nodeIds.items[(argsRange.start as i64) + ai], env);
                 if r.flow != .normal { return r; }
-                v := r.val;
+                args.append(r.val);
+                ai += 1;
+            }
+            return self.evalMathVals(nm, args.items);
+        }
+
+        // A `@Vector` first argument applies the builtin to each lane. The
+        // overflow builtins, whose result is a pair, take scalars only.
+        evalMathVals :: (self: *Evaluator, nm: string, args: []EvalVal) -> EvalResult {
+            tt := *self.ctx.irMod.types;
+            pairResult := slice.equal(nm, "@mathAddOverflow") or slice.equal(nm, "@mathSubOverflow") or slice.equal(nm, "@mathMulOverflow");
+            if args.len > 0 and !pairResult and args[0].kind == .agg_v and args[0].typeId != null and tt.kindOf(args[0].typeId?!) == .vector {
+                vecTy := args[0].typeId?!;
+                vtr := tt.types.items[vecTy as i64];
+                cnt := vtr.count as i64;
+                vecs := List(EvalVal).withCapacity(args.len);
+                defer vecs.deinit();
+                vi : i64 = 0;
+                while vi < args.len {
+                    vecs.append(if vi == 0 then args[0] else self.evalCoerceVal(args[vi], vecTy));
+                    vi += 1;
+                }
+                out := EvalVal{ kind = .agg_v, typeId = vecTy, elemStride = tt.sizeOf(vtr.elemTy) as i64 };
+                lanes := List(EvalVal).withCapacity(args.len);
+                defer lanes.deinit();
+                li : i64 = 0;
+                while li < cnt {
+                    lanes.clear();
+                    vi = 0;
+                    while vi < vecs.len {
+                        lanes.append(self.evalCoerceVal(self.cells.items[vecs.items[vi].elems.items[li]], vtr.elemTy));
+                        vi += 1;
+                    }
+                    lr := self.evalMathVals(nm, lanes.items);
+                    if lr.flow != .normal { return lr; }
+                    out.elems.append(self.allocCell(self.evalCoerceVal(lr.val, vtr.elemTy)));
+                    li += 1;
+                }
+                return EvalResult{ val = out };
+            }
+            if args.len == 1 {
+                v := args[0];
                 if slice.equal(nm, "@mathAbs") and v.kind == .int_v {
                     av := if v.intVal < 0 then (0 - v.intVal) else v.intVal;
                     return EvalResult{ val = EvalVal{ kind = .int_v, intVal = av, typeId = v.typeId } };
@@ -9613,15 +10132,13 @@ sema_ct :: scope {
                 }
                 return EvalResult{ val = EvalVal{ kind = .float_v, floatVal = res, typeId = ir_types.TYPE_F64 } };
             }
-            if argsRange.len == 2 {
-                ar := self.evalNode(modId, scopeId, tree.nodeIds.items[argsRange.start as i64], env);
-                if ar.flow != .normal { return ar; }
-                br := self.evalNode(modId, scopeId, tree.nodeIds.items[(argsRange.start + 1) as i64], env);
-                if br.flow != .normal { return br; }
+            if args.len == 2 {
+                x0 := args[0];
+                x1 := args[1];
                 if slice.equal(nm, "@mathCopySign") or slice.equal(nm, "@mathPow") or slice.equal(nm, "@mathAtan2") {
-                    useF32 := isValF32(ar.val) or isValF32(br.val);
-                    a := if ar.val.kind == .float_v then ar.val.floatVal else (ar.val.intVal as f64);
-                    b := if br.val.kind == .float_v then br.val.floatVal else (br.val.intVal as f64);
+                    useF32 := isValF32(x0) or isValF32(x1);
+                    a := if x0.kind == .float_v then x0.floatVal else (x0.intVal as f64);
+                    b := if x1.kind == .float_v then x1.floatVal else (x1.intVal as f64);
                     if useF32 {
                         af := a as f32;
                         bf := b as f32;
@@ -9631,12 +10148,12 @@ sema_ct :: scope {
                     res := if slice.equal(nm, "@mathCopySign") then sema_math.copySignF64(a, b) else if slice.equal(nm, "@mathPow") then sema_math.powF64(a, b) else sema_math.atan2F64(a, b);
                     return EvalResult{ val = EvalVal{ kind = .float_v, floatVal = res, typeId = ir_types.TYPE_F64 } };
                 }
-                ty := self.inferValTypeId(ar.val);
+                ty := self.inferValTypeId(x0);
                 uns := tt.isUnsigned(ty);
                 w := if tt.isInt(ty) then tt.intBitWidth(ty) else 64;
                 mask := maskForWidth(w);
-                a := ar.val.intVal;
-                b := br.val.intVal;
+                a := x0.intVal;
+                b := x1.intVal;
                 wrapped : i64 = 0;
                 ovf := false;
                 if slice.equal(nm, "@mathAddOverflow") or slice.equal(nm, "@mathSaturatingAdd") {
@@ -9699,17 +10216,14 @@ sema_ct :: scope {
                 tup.elems.append(c1);
                 return EvalResult{ val = tup };
             }
-            if argsRange.len == 3 and slice.equal(nm, "@mathFma") {
-                ar := self.evalNode(modId, scopeId, tree.nodeIds.items[argsRange.start as i64], env);
-                if ar.flow != .normal { return ar; }
-                br := self.evalNode(modId, scopeId, tree.nodeIds.items[(argsRange.start + 1) as i64], env);
-                if br.flow != .normal { return br; }
-                cr := self.evalNode(modId, scopeId, tree.nodeIds.items[(argsRange.start + 2) as i64], env);
-                if cr.flow != .normal { return cr; }
-                useF32 := isValF32(ar.val) or isValF32(br.val) or isValF32(cr.val);
-                a := if ar.val.kind == .float_v then ar.val.floatVal else (ar.val.intVal as f64);
-                b := if br.val.kind == .float_v then br.val.floatVal else (br.val.intVal as f64);
-                c := if cr.val.kind == .float_v then cr.val.floatVal else (cr.val.intVal as f64);
+            if args.len == 3 and slice.equal(nm, "@mathFma") {
+                x0 := args[0];
+                x1 := args[1];
+                x2 := args[2];
+                useF32 := isValF32(x0) or isValF32(x1) or isValF32(x2);
+                a := if x0.kind == .float_v then x0.floatVal else (x0.intVal as f64);
+                b := if x1.kind == .float_v then x1.floatVal else (x1.intVal as f64);
+                c := if x2.kind == .float_v then x2.floatVal else (x2.intVal as f64);
                 if useF32 {
                     res32 := sema_math.fmaF32(a as f32, b as f32, c as f32);
                     return EvalResult{ val = EvalVal{ kind = .float_v, floatVal = res32 as f64, typeId = ir_types.TYPE_F32 } };
@@ -9760,6 +10274,9 @@ sema_ct :: scope {
                     return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = !self.isTruthy(v), typeId = ir_types.TYPE_BOOL } };
                 }
                 case .bit_not: {
+                    if v.kind == .bool_v {
+                        return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = !v.boolVal, typeId = ir_types.TYPE_BOOL } };
+                    }
                     nv := ~v.intVal;
                     if tid := v.typeId {
                         nv = castIntWidth(tt, nv, tid);
@@ -12825,7 +13342,7 @@ sema_ct :: scope {
                                 }
                                 vr := self.evalNode(modId, scopeId, fin.value, env);
                                 if vr.flow != .normal { return vr; }
-                                raw.fields.append(FieldSlot{ name = fin.name, cellId = self.allocCell(self.cloneVal(vr.val)) });
+                                raw.fields.append(FieldSlot{ name = fin.name, cellId = self.allocCell(self.cloneVal(vr.val)), shorthand = fin.was_shorthand });
                             }
                         }
                         fi += 1;
