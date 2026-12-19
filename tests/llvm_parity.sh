@@ -454,7 +454,11 @@ for diag_src in \
     examples/diagnostics/a-void-method-result-binds-no-name-in-an-instance-that-binds-void.sx \
     examples/diagnostics/try-of-a-missing-namespace-member-reports-the-member.sx \
     examples/diagnostics/an-optional-chain-reads-no-field-of-a-slice-payload.sx \
-    examples/diagnostics/force-unwrap-of-an-index-into-an-optional-variable-is-refused.sx; do
+    examples/diagnostics/force-unwrap-of-an-index-into-an-optional-variable-is-refused.sx \
+    examples/diagnostics/a-member-the-comptime-scope-does-not-declare-is-an-error.sx \
+    examples/diagnostics/a-convert-call-evaluated-at-compile-time-takes-at-most-three-arguments.sx \
+    examples/diagnostics/a-compile-time-argument-that-names-a-run-time-local-does-not-read-the-module-constant-of-that-name.sx \
+    examples/diagnostics/a-local-constant-that-reads-a-run-time-local-has-no-value-at-compile-time.sx; do
     set +e
     zig_diag="$("$SX_BIN" ir-bin --target aarch64-apple-macos "$diag_src" -o "$work/boot_diag.sir" 2>&1 | \
         awk '/^error: /{msg=substr($0,8)} /^  --> /{print substr($0,7) ": error: " msg}')"
@@ -1648,6 +1652,51 @@ for spec in \
         echo "FAIL enum refusal [$src]: want \"$want\", got: $(cat "$work/enum_bad_${rid}.err")" >&2
         exit 1
     fi
+    rt_ok=$((rt_ok + 1))
+done
+
+# The output of the build, the output of the program and its exit status match
+# the Zig compiler.
+for src in \
+    examples/comptime/0647-comptime-pointee-reflection.sx \
+    examples/comptime/an-index-through-a-pointer-to-a-string-byte-at-compile-time-reads-a-later-byte.sx \
+    examples/comptime/print-and-format-at-compile-time-write-an-f32-field-at-its-own-precision.sx \
+    examples/comptime/the-arm-of-if-comptime-active-calls-a-compile-time-only-intrinsic.sx \
+    examples/comptime/a-function-that-only-the-arm-of-if-comptime-active-calls-can-call-a-compile-time-only-intrinsic.sx \
+    examples/comptime/the-getter-of-the-comptime-scope-reads-through-a-scope-alias.sx \
+    examples/errors/1034-errors-interp-frames.sx \
+    examples/errors/a-run-constant-before-a-run-statement-takes-the-first-root-frame-number.sx \
+    examples/types/modeled-conversion-views.sx \
+    examples/closures/a-closure-of-a-function-pointer-constant-is-a-compile-time-constant.sx \
+    examples/modules/0738-modules-comptime-arg-caller-context.sx \
+    examples/comptime/a-body-reads-each-comptime-value-parameter-at-its-declared-type.sx \
+    examples/protocols/a-compile-time-call-in-a-dispatched-method-fills-the-slot-of-another-vtable.sx \
+    examples/comptime/inlined-body-names-its-own-scope.sx \
+    examples/comptime/0899-comptime-method-call-boundaries.sx \
+    examples/comptime/a-variant-argument-of-a-compile-time-enum-parameter-keeps-its-run-time-payload.sx; do
+    rid="stage_$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
+    for comp in zig boot; do
+        if [ "$comp" = "zig" ]; then
+            build_cmd=("$SX_BIN" build --opt 0)
+        else
+            build_cmd=("$work/sx-boot" build --no-cache --opt 0)
+        fi
+        if ! SX_STDLIB_PATH="$ROOT/library" "${build_cmd[@]}" "$src" -o "$work/${rid}_${comp}" > "$work/${rid}_${comp}.build" 2> "$work/${rid}_${comp}.build_err"; then
+            echo "FAIL compile-time parity [$src]: $comp build failed: $(head -n 3 "$work/${rid}_${comp}.build_err" | tr '\n' ' ')" >&2
+            exit 1
+        fi
+        set +e
+        "$work/${rid}_${comp}" > "$work/${rid}_${comp}.out" 2> "$work/${rid}_${comp}.err"
+        echo "$?" > "$work/${rid}_${comp}.rc"
+        set -e
+    done
+    for part in build out err rc; do
+        if ! cmp -s "$work/${rid}_zig.$part" "$work/${rid}_boot.$part"; then
+            echo "FAIL compile-time parity [$src]: $part differs from Zig" >&2
+            diff -u "$work/${rid}_zig.$part" "$work/${rid}_boot.$part" >&2 || true
+            exit 1
+        fi
+    done
     rt_ok=$((rt_ok + 1))
 done
 
