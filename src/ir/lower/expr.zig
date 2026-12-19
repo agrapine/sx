@@ -4246,6 +4246,8 @@ pub fn derefPointee(self: *Lowering, de: *const ast.DerefExpr, ptr: Ref) ?TypeId
         const name = self.formatTypeName(ptr_ty);
         if (!ptr_ty.isBuiltin() and self.module.types.get(ptr_ty) == .many_pointer) {
             d.addFmt(.err, de.operand.span, "cannot dereference with `.*`: '{s}' is a many-pointer — index an element instead (e.g. `p[0]`)", .{name});
+        } else if (!ptr_ty.isBuiltin() and self.module.types.get(ptr_ty) == .function) {
+            d.addFmt(.err, de.operand.span, "cannot dereference with `.*`: '{s}' is a function value, not a pointer — call it as it is", .{name});
         } else {
             d.addFmt(.err, de.operand.span, "cannot dereference with `.*`: '{s}' is not a pointer", .{name});
         }
@@ -5134,6 +5136,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 .bit_not => self.builder.emit(.{ .bit_not = .{ .operand = operand } }, self.builder.getRefType(operand)),
                 .xx => self.lowerXX(operand, uop.operand),
                 .address_of => blk2: {
+                    if (self.addressNamesFunction(uop.operand)) break :blk2 operand;
                     const inner_ty = self.inferExprType(uop.operand);
                     const ptr_ty = self.module.types.ptrTo(inner_ty);
                     break :blk2 self.builder.emit(.{ .addr_of = .{ .operand = operand } }, ptr_ty);

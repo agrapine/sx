@@ -503,6 +503,39 @@ sema_closure :: scope {
         }
     }
 
+    // The bindings a lambda body reads: an env field shadows a compile-time binding of its name.
+    private envShadowedSubst :: (ctx: *sema_ctx.SemaCtx, outer: *sema_ctx.TypeSubst, envFields: []sir.FieldRec) -> sema_ctx.TypeSubst {
+        out := sema_ctx.TypeSubst{ selfType = outer.selfType };
+        i : i64 = 0;
+        while i < outer.items.len {
+            b := outer.items.items[i];
+            shadowed := false;
+            k : i64 = 0;
+            while k < envFields.len {
+                if slice.equal(ctx.irMod.types.getString(envFields[k].name), b.name) {
+                    shadowed = true;
+                    break;
+                }
+                k += 1;
+            }
+            if !shadowed { out.items.append(b); }
+            i += 1;
+        }
+        return out;
+    }
+
+    // A lambda body sees the declarations of the body it is written in: its types,
+    // functions and aliases, not its runtime locals.
+    private bindEnclosingDecls :: (ctx: *sema_ctx.SemaCtx, outer: *sema_ctx.FnState, modId: u32) {
+        if !outer.active or outer.modId != modId { return; }
+        li : i64 = 0;
+        while li < outer.locals.len {
+            lv := outer.locals.items[li];
+            if lv.localDecl != null and lv.ptrRef == null and lv.valRef == null { ctx.addLocal(lv); }
+            li += 1;
+        }
+    }
+
     private emitLambdaRet :: (ctx: *sema_ctx.SemaCtx, retRef: u32) {
         sema_stmt.runDefersDownTo(ctx, 0);
         if !ctx.hasErr() and !ctx.builder.isDead() {
@@ -547,6 +580,40 @@ sema_closure :: scope {
                 }
             }
         }
+    }
+
+    // The body of a lambda whose return its first returned value settles: a body
+    // that hands back no value settles it as `void`.
+    private lowerPendingLambdaBody :: (ctx: *sema_ctx.SemaCtx, modId: u32, bodyNid: ast.NodeId, handsBackTail: bool) {
+        bodyTy : u32 = ir_types.TYPE_VOID;
+        bvOpt : ?sema_ctx.ExprVal = null;
+        if handsBackTail {
+            bv := sema_expr.lowerExpr(ctx, bodyNid, null) ?? return;
+            if ctx.hasErr() or ctx.builder.isDead() or bv.diverged { return; }
+            if sema_build_block.rejectReturn(ctx, modId, bodyNid, bv.ty) { return; }
+            if ctx.fnState.retTyPending and sema_decl.refuseUntypedReturn(ctx, modId, bodyNid) { return; }
+            bodyTy = bv.ty;
+            bvOpt = bv;
+        } else {
+            sema_stmt.lowerStmt(ctx, bodyNid);
+            if ctx.hasErr() or ctx.builder.isDead() { return; }
+        }
+        if ctx.fnState.retTyPending and !sema_control.settlePendingReturn(ctx, bodyTy) { return; }
+        retTy := ctx.fnState.retTy;
+        tt := *ctx.irMod.types;
+        if retTy == ir_types.TYPE_VOID {
+            sema_stmt.runDefersDownTo(ctx, 0);
+            if !ctx.hasErr() and !ctx.builder.isDead() { ctx.builder.retVoid(); }
+            return;
+        }
+        if sema_control.isPureFailableRetTy(tt, retTy) {
+            errChannel := sema_control.retErrChannelTy(tt, retTy)?!;
+            okRef := sema_control.packFailableFromSuccess(ctx, retTy, null, ctx.builder.constNull(errChannel));
+            emitLambdaRet(ctx, okRef);
+            return;
+        }
+        c := sema_coerce.coerceVal(ctx, bvOpt ?? sema_ctx.ExprVal{ ty = ir_types.TYPE_VOID }, retTy, modId, bodyNid) ?? return;
+        emitLambdaRet(ctx, c.ref);
     }
 
     envTypeOf :: (ctx: *sema_ctx.SemaCtx, ty: u32) -> ?u32 {
@@ -836,6 +903,9 @@ sema_closure :: scope {
         }
 
         rty : u32 = ir_types.TYPE_VOID;
+        retPending := false;
+        pendingEmptyChannel := false;
+        handsBackTail := false;
         if rt := la.return_type {
             rty = sema_types.resolveReturnConcreteType(ctx, modId, scopeId, rt, subst) ?? return null;
         } else {
@@ -860,15 +930,20 @@ sema_closure :: scope {
                 while k < envFields.len { allNames.append(ctx.irMod.types.getString(envFields.items[k].name)); allTys.append(envFields.items[k].ty); k += 1; }
                 vis := List(string){};
                 defer vis.deinit();
-                handsBackTail := !isBlockNode(tree, la.body) or openRetHint;
+                handsBackTail = !isBlockNode(tree, la.body) or openRetHint;
                 if inferred := sema_decl.scanReturnTypes(ctx, modId, scopeId, la.body, subst, *allNames, *allTys, *vis) {
                     rty = inferred;
-                } else if handsBackTail {
-                    if inferred2 := inferTailExprWithParams(ctx, modId, scopeId, la.body, subst, *allNames, *allTys, *vis) {
-                        rty = inferred2;
-                    }
+                } else if !handsBackTail {
+                    retPending = la.has_env;
+                } else if inferred2 := inferTailExprWithParams(ctx, modId, scopeId, la.body, subst, *allNames, *allTys, *vis) {
+                    rty = inferred2;
+                } else {
+                    retPending = la.has_env;
                 }
                 if ctx.hasErr() { return null; }
+                if retPending {
+                    if h := hintOpt { pendingEmptyChannel = h.emptyChannel; }
+                }
             }
         }
 
@@ -926,13 +1001,15 @@ sema_closure :: scope {
             retTy = rty,
             hasImplicitCtx = hasCtx,
             ctxPtrRef = if hasCtx then 0 as u32 else null,
-            subst = subst.clone(),
+            subst = envShadowedSubst(ctx, subst, envFields.items),
             declPath = savedFn.declPath,
             declNodeId = savedFn.declNodeId,
             defaultIfaceNode = savedFn.defaultIfaceNode,
             defaultIfaceModId = savedFn.defaultIfaceModId,
             defaultIfaceFnNode = savedFn.defaultIfaceFnNode,
             errShapeKey = clShapeKey,
+            retTyPending = retPending,
+            pendingRetEmptyChannel = pendingEmptyChannel,
         };
         _ = ctx.builder.enterFunction(fid);
         if lamSp.start != 0 or lamSp.len != 0 {
@@ -943,6 +1020,7 @@ sema_closure :: scope {
         entryBlk := ctx.builder.appendBlock("entry", noTys[0..0]);
         ctx.builder.switchToBlock(entryBlk);
         ctx.pushScope();
+        bindEnclosingDecls(ctx, *savedFn, modId);
 
         bindLambdaEnvLocals(ctx, hasCtx, envTy, envFields.items);
 
@@ -954,7 +1032,12 @@ sema_closure :: scope {
             ctx.addLocal(sema_ctx.LocalVar{ name = pNames.items[i], ty = pTys.items[i], ptrRef = slot });
             i += 1;
         }
-        lowerLambdaBody(ctx, modId, la.body, rty);
+        if retPending {
+            lowerPendingLambdaBody(ctx, modId, la.body, handsBackTail);
+            rty = ctx.funcs.items[fid].retTy;
+        } else {
+            lowerLambdaBody(ctx, modId, la.body, rty);
+        }
         ctx.popScope();
         ctx.fnState = savedFn;
         ctx.builder.restoreCursor(savedCur);
@@ -1160,6 +1243,10 @@ sema_closure :: scope {
         ctx.irMod.types.setStructFields(envTy, envFields.items);
 
         rty : u32 = ir_types.TYPE_VOID;
+        // No return type is written and none is typed before the body lowers: the body's first value settles it.
+        retPending := false;
+        pendingEmptyChannel := false;
+        handsBackTail := false;
         if rt := la.return_type {
             rty = sema_types.resolveReturnConcreteType(ctx, modId, scopeId, rt, *ctx.fnState.subst) ?? {
                 if !ctx.hasErr() { ctx.setErrAt(modId, rt, "unresolved lambda return type"); }
@@ -1199,7 +1286,7 @@ sema_closure :: scope {
                 while k < envFields.len { allNames.append(ctx.irMod.types.getString(envFields.items[k].name)); allTys.append(envFields.items[k].ty); k += 1; }
                 vis := List(string){};
                 defer vis.deinit();
-                handsBackTail := !isBlockNode(tree, la.body) or openRetHint;
+                handsBackTail = !isBlockNode(tree, la.body) or openRetHint;
                 if inferred := sema_decl.scanReturnTypes(ctx, modId, scopeId, la.body, *ctx.fnState.subst, *allNames, *allTys, *vis) {
                     rty = inferred;
                 } else if handsBackTail {
@@ -1212,13 +1299,19 @@ sema_closure :: scope {
                     } else if bodyHasUntypedNullReturn(tree, la.body) {
                         ctx.setErrAt(modId, nid, "cannot infer the return type of this lambda from an untyped value");
                         return null;
+                    } else {
+                        retPending = true;
                     }
                 } else if bodyHasUntypedNullReturn(tree, la.body) {
                     ctx.setErrAt(modId, nid, "cannot infer the return type of this lambda from an untyped value");
                     return null;
+                } else {
+                    retPending = true;
                 }
                 if ctx.hasErr() { return null; }
-                if h := hintOpt {
+                if retPending {
+                    if h := hintOpt { pendingEmptyChannel = h.emptyChannel; }
+                } else if h := hintOpt {
                     rk := ctx.irMod.types.kindOf(rty);
                     if h.emptyChannel and rk != .failable and rk != .error_ty and rty != ir_types.TYPE_NORETURN {
                         emptyTags : [0]u32 = .[];
@@ -1273,13 +1366,15 @@ sema_closure :: scope {
             retTy = rty,
             hasImplicitCtx = hasCtx,
             ctxPtrRef = if hasCtx then 0 as u32 else null,
-            subst = savedFn.subst.clone(),
+            subst = envShadowedSubst(ctx, *savedFn.subst, envFields.items),
             declPath = savedFn.declPath,
             declNodeId = savedFn.declNodeId,
             defaultIfaceNode = savedFn.defaultIfaceNode,
             defaultIfaceModId = savedFn.defaultIfaceModId,
             defaultIfaceFnNode = savedFn.defaultIfaceFnNode,
             errShapeKey = clShapeKey,
+            retTyPending = retPending,
+            pendingRetEmptyChannel = pendingEmptyChannel,
         };
         _ = ctx.builder.enterFunction(fid);
         if lamSp.start != 0 or lamSp.len != 0 {
@@ -1290,6 +1385,7 @@ sema_closure :: scope {
         entryBlk := ctx.builder.appendBlock("entry", noTys[0..0]);
         ctx.builder.switchToBlock(entryBlk);
         ctx.pushScope();
+        bindEnclosingDecls(ctx, *savedFn, modId);
 
         if la.has_env {
             bindLambdaEnvLocals(ctx, hasCtx, envTy, envFields.items);
@@ -1302,7 +1398,12 @@ sema_closure :: scope {
             ctx.addLocal(sema_ctx.LocalVar{ name = pNames.items[i], ty = pTys.items[i], ptrRef = slot });
             i += 1;
         }
-        lowerLambdaBody(ctx, modId, la.body, rty);
+        if retPending {
+            lowerPendingLambdaBody(ctx, modId, la.body, handsBackTail);
+            rty = ctx.funcs.items[fid].retTy;
+        } else {
+            lowerLambdaBody(ctx, modId, la.body, rty);
+        }
         ctx.popScope();
         ctx.fnState = savedFn;
         ctx.builder.restoreCursor(savedCur);
@@ -2523,9 +2624,15 @@ sema_closure :: scope {
             return sema_ctx.ExprVal{ ref = r, ty = retTy };
         }
 
-        if ck == .function {
-            tr := tt.types.items[callee.ty as i64];
-            meta := tt.meta.items[callee.ty as i64];
+        fnTy := callee.ty;
+        fnRef := callee.ref;
+        if ck == .pointer and tt.kindOf(envStructTy) == .function {
+            fnTy = envStructTy;
+            fnRef = ctx.builder.load(fnTy, callee.ref);
+        }
+        if tt.kindOf(fnTy) == .function {
+            tr := tt.types.items[fnTy as i64];
+            meta := tt.meta.items[fnTy as i64];
             retTy := tr.elemTy;
             callArgs := List(u32).withCapacity(argsRange.len as i64 + 1);
             defer callArgs.deinit();
@@ -2537,7 +2644,7 @@ sema_closure :: scope {
                 return null;
             }
             if dv := divOpt { return dv; }
-            r := ctx.builder.callIndirect(retTy, callee.ref, callArgs.items);
+            r := ctx.builder.callIndirect(retTy, fnRef, callArgs.items);
             ctx.clearAddrTakenProofs();
             return sema_ctx.ExprVal{ ref = r, ty = retTy };
         }

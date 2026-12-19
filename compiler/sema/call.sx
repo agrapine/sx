@@ -3958,17 +3958,62 @@ sema_call :: scope {
         return inferTypeOfExpr(ctx, modId, scopeId, nid, subst);
     }
 
-    // A later member of an anonymous literal retypes an earlier one of the same name in place.
-    putAnonField :: (fRecs: *List(sir.FieldRec), name: u32, ty: u32) {
-        ri : i64 = 0;
-        while ri < fRecs.len {
-            if fRecs.items[ri].name == name {
-                fRecs.items[ri].ty = ty;
+    // The type of an anonymous struct literal as its lowering lays it out: the named
+    // members first, in the order a name is first given, then the unnamed members,
+    // named by their index.
+    AnonLiteralShape :: struct {
+        named: List(sir.FieldRec) = .{};
+        unnamed: List(u32) = .{};
+
+        // A later member of an anonymous literal retypes an earlier one of the same name in place.
+        add :: (self: *AnonLiteralShape, tt: *ir_types.TypeTable, nameOpt: ?string, ty: u32) {
+            nm := nameOpt ?? {
+                self.unnamed.append(ty);
                 return;
+            };
+            id := tt.internString(nm);
+            ri : i64 = 0;
+            while ri < self.named.len {
+                if self.named.items[ri].name == id {
+                    self.named.items[ri].ty = ty;
+                    return;
+                }
+                ri += 1;
             }
-            ri += 1;
+            self.named.append(sir.FieldRec{ name = id, ty = ty, offset = 0 });
         }
-        fRecs.append(sir.FieldRec{ name = name, ty = ty, offset = 0 });
+
+        // The members a `..value` of struct type `sty` contributes: an anonymous struct's numbered members are unnamed.
+        addSpread :: (self: *AnonLiteralShape, tt: *ir_types.TypeTable, sty: u32) {
+            tr := tt.types.items[sty];
+            si : i64 = 0;
+            while si < tr.fields.len {
+                raw := tt.getString(tr.fields.items[si].name);
+                self.add(tt, if tr.isAnon then sema_expr.spreadFieldName(raw) else raw, tr.fields.items[si].ty);
+                si += 1;
+            }
+        }
+
+        intern :: (self: *AnonLiteralShape, tt: *ir_types.TypeTable) -> u32 {
+            fRecs := List(sir.FieldRec).withCapacity(self.named.len + self.unnamed.len);
+            defer fRecs.deinit();
+            ni : i64 = 0;
+            while ni < self.named.len { fRecs.append(self.named.items[ni]); ni += 1; }
+            ui : i64 = 0;
+            while ui < self.unnamed.len {
+                nb := List(u8).withCapacity(8);
+                ir_types.appendU32(*nb, (self.named.len + ui) as u32);
+                fRecs.append(sir.FieldRec{ name = tt.internString(nb.items), ty = self.unnamed.items[ui], offset = 0 });
+                nb.deinit();
+                ui += 1;
+            }
+            return tt.internAnonStruct(fRecs.items);
+        }
+
+        deinit :: (self: *AnonLiteralShape) {
+            self.named.deinit();
+            self.unnamed.deinit();
+        }
     }
 
     inferTypeOfExpr :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, subst: *sema_ctx.TypeSubst) -> ?u32 {
@@ -4024,8 +4069,9 @@ sema_call :: scope {
             case .struct_literal: |idx| {
                 sl := tree.structLiterals.items[idx as i64];
                 if sl.type_expr == null and sl.struct_name == null {
-                    fRecs := List(sir.FieldRec).withCapacity(sl.field_inits.len as i64);
-                    defer fRecs.deinit();
+                    shape := AnonLiteralShape{};
+                    defer shape.deinit();
+                    tt := *ctx.irMod.types;
                     fi : u32 = 0;
                     while fi < sl.field_inits.len {
                         fin := tree.fieldInits.items[(sl.field_inits.start + fi) as i64];
@@ -4033,14 +4079,8 @@ sema_call :: scope {
                             case .spread_expr: |inner| {
                                 if fin.name == null {
                                     sty := inferTypeOfExpr(ctx, modId, scopeId, inner, subst) ?? return null;
-                                    tt := *ctx.irMod.types;
                                     if tt.kindOf(sty) != .struct_ty { return null; }
-                                    sfs := tt.types.items[sty].fields;
-                                    si : i64 = 0;
-                                    while si < sfs.len {
-                                        putAnonField(*fRecs, sfs.items[si].name, sfs.items[si].ty);
-                                        si += 1;
-                                    }
+                                    shape.addSpread(tt, sty);
                                     fi += 1;
                                     continue;
                                 }
@@ -4048,19 +4088,10 @@ sema_call :: scope {
                             else: {}
                         }
                         fty := inferTypeOfExpr(ctx, modId, scopeId, fin.value, subst) ?? return null;
-                        fnameId : u32 = 0;
-                        if fnm := fin.name {
-                            fnameId = ctx.irMod.types.internString(fnm);
-                        } else {
-                            nb := List(u8).withCapacity(8);
-                            ir_types.appendU32(*nb, fi);
-                            fnameId = ctx.irMod.types.internString(nb.items);
-                            nb.deinit();
-                        }
-                        putAnonField(*fRecs, fnameId, fty);
+                        shape.add(tt, fin.name, fty);
                         fi += 1;
                     }
-                    return ctx.irMod.types.internAnonStruct(fRecs.items);
+                    return shape.intern(tt);
                 }
             }
             case .if_expr: |idx| {
@@ -4687,10 +4718,31 @@ sema_call :: scope {
         ai : u32 = 1;
         while ai < argsRange.len {
             aNode := tree.nodeIds.items[(argsRange.start + ai) as i64];
-            av := sema_expr.lowerExpr(ctx, aNode, null) ?? return null;
-            if av.diverged or ctx.builder.isDead() { return av; }
-            argRefs.append(av.ref);
-            argTys.append(av.ty);
+            match tree.nodes.items[aNode].data {
+                case .spread_expr: |inner| {
+                    sv := sema_expr.lowerExpr(ctx, inner, null) ?? return null;
+                    if sv.diverged or ctx.builder.isDead() { return sv; }
+                    svKind := ctx.irMod.types.kindOf(sv.ty);
+                    if !((svKind == .struct_ty and ctx.irMod.types.types.items[sv.ty as i64].isAnon) or svKind == .array) {
+                        ctx.setErrAt(modId, aNode, "spread argument expects a tuple, an array or a pack");
+                        return null;
+                    }
+                    elems := spreadElements(ctx, sv);
+                    defer elems.deinit();
+                    ei : i64 = 0;
+                    while ei < elems.len {
+                        argRefs.append(elems.items[ei].ref);
+                        argTys.append(elems.items[ei].ty);
+                        ei += 1;
+                    }
+                }
+                else: {
+                    av := sema_expr.lowerExpr(ctx, aNode, null) ?? return null;
+                    if av.diverged or ctx.builder.isDead() { return av; }
+                    argRefs.append(av.ref);
+                    argTys.append(av.ty);
+                }
+            }
             ai += 1;
         }
         return sema_fmt.emitFormatCall(ctx, isFormat, fmtStr, argRefs.items, argTys.items);
@@ -5323,6 +5375,7 @@ sema_call :: scope {
                 isCallableField := fk == .function or fk == .closure;
                 if !isCallableField {
                     fBase := if fk == .pointer then ctx.irMod.types.types.items[fty as i64].elemTy else fty;
+                    if fk == .pointer and ctx.irMod.types.kindOf(fBase) == .function { isCallableField = true; }
                     if ctx.irMod.types.kindOf(fBase) == .struct_ty {
                         if fsi := ctx.structInfoFor(fBase) {
                             if fsi.isLambdaEnv or fsi.isGenericFnVal { isCallableField = true; }
@@ -5931,11 +5984,19 @@ sema_call :: scope {
             }
             case .closure_type_expr: |ctIdx| {
                 ct := fnTree.closureTypeExprs.items[ctIdx as i64];
-                if ct.pack_name == null {
-                    h := resolveFnTypeExprHint(ctx, fnModId, fnScopeId, ct.param_types, ct.return_type, sub) ?? return null;
-                    h.emptyChannel = sema_iface.boundChannelIsBinder(fnTree, ct.return_type);
-                    return h;
+                packSb : ?sema_ctx.SubstBinding = null;
+                if pn := ct.pack_name {
+                    packSb = sub.find(pn) ?? return null;
                 }
+                h := resolveFnTypeExprHint(ctx, fnModId, fnScopeId, ct.param_types, ct.return_type, sub) ?? return null;
+                h.emptyChannel = sema_iface.boundChannelIsBinder(fnTree, ct.return_type);
+                if sb := packSb {
+                    if !sema_types.appendPackTypes(ctx, sb, ct.pack_projection, *h.paramTys) {
+                        h.paramTys.deinit();
+                        return null;
+                    }
+                }
+                return h;
             }
             case .function_type_expr: |ftIdx| {
                 ft := fnTree.fnTypeExprs.items[ftIdx as i64];
@@ -6267,6 +6328,90 @@ sema_call :: scope {
         }
     }
 
+    // A comptime parameter ahead of a pack that the call gives no argument stays unbound.
+    private packFollows :: (tree: *ast.Ast, fd: ast.FnDecl, pi: i64) -> bool {
+        k := pi + 1;
+        while k < (fd.params.len as i64) {
+            if tree.params.items[(fd.params.start as i64) + k].is_pack { return true; }
+            k += 1;
+        }
+        return false;
+    }
+
+    // The elements a `..value` argument spreads: a tuple's fields or an array's elements, in order.
+    private spreadElements :: (ctx: *sema_ctx.SemaCtx, sv: sema_ctx.ExprVal) -> List(sema_ctx.ExprVal) {
+        tt := *ctx.irMod.types;
+        tr := tt.types.items[sv.ty as i64];
+        out := List(sema_ctx.ExprVal){};
+        if tt.kindOf(sv.ty) == .array {
+            pEl := tt.pointerTo(tr.elemTy);
+            bi : i64 = 0;
+            while bi < (tr.count as i64) {
+                idxR := ctx.builder.constInt(ir_types.TYPE_I64, bi);
+                elR : u32 = 0;
+                if ba := sv.addrRef {
+                    elR = ctx.builder.load(tr.elemTy, ctx.builder.indexGep(pEl, ba, idxR));
+                } else {
+                    elR = ctx.builder.indexGet(tr.elemTy, sv.ref, idxR);
+                }
+                out.append(sema_ctx.ExprVal{ ref = elR, ty = tr.elemTy });
+                bi += 1;
+            }
+            return out;
+        }
+        fi : i64 = 0;
+        while fi < tr.fields.len {
+            fty := tr.fields.items[fi].ty;
+            out.append(sema_ctx.ExprVal{ ref = ctx.builder.structGet(fty, sv.ref, fi as u32, sv.ty), ty = fty });
+            fi += 1;
+        }
+        return out;
+    }
+
+    // The hint of a callable bound over the call's pack, `Closure(..pack.T) -> R`,
+    // from the types of the pack's arguments before they lower.
+    private resolvePackBoundHint :: (ctx: *sema_ctx.SemaCtx, fnModId: u32, fnScopeId: u32, fd: ast.FnDecl, typeExprNode: ast.NodeId, packParamIdx: i64, argsRange: ast.SliceRange, posStart: i64, callModId: u32, callScopeId: u32, sub: *sema_ctx.TypeSubst) -> ?sema_closure.LambdaHint {
+        fnTree := ctx.treeOf(fnModId);
+        callTree := ctx.treeOf(callModId);
+        packParam := fnTree.params.items[(fd.params.start as i64) + packParamIdx];
+        if !packParam.is_pack { return null; }
+        match fnTree.nodes.items[typeExprNode].data {
+            case .closure_type_expr: |ctIdx| {
+                pn := fnTree.closureTypeExprs.items[ctIdx].pack_name ?? return null;
+                if !slice.equal(pn, packParam.name) { return null; }
+            }
+            else: return null;
+        }
+        vals := List(sema_ctx.PackElemVal){};
+        posIdx := posStart;
+        ai : u32 = 0;
+        while ai < argsRange.len {
+            aNode := callTree.nodeIds.items[argsRange.start + ai];
+            match callTree.nodes.items[aNode].data {
+                case .named_arg: |_| {}
+                else: {
+                    if posIdx >= packParamIdx {
+                        if unwrapLambdaNode(callTree, aNode) != null {
+                            vals.deinit();
+                            return null;
+                        }
+                        aTy := inferTypeOfExpr(ctx, callModId, callScopeId, aNode, sub) ?? {
+                            vals.deinit();
+                            return null;
+                        };
+                        vals.append(sema_ctx.PackElemVal{ ty = aTy });
+                    }
+                    posIdx += 1;
+                }
+            }
+            ai += 1;
+        }
+        withPack := sub.clone();
+        defer withPack.items.deinit();
+        withPack.bindValPack(packParam.name, vals, sema_types.resolvePackConstraint(ctx, fnTree, fnScopeId, packParam.type_expr));
+        return resolveCallableBoundHint(ctx, fnModId, fnScopeId, typeExprNode, fd, *withPack);
+    }
+
     private prepareInvokeArgs :: (ctx: *sema_ctx.SemaCtx, fnModId: u32, fnScopeId: u32, fnNodeId: ast.NodeId, fd: ast.FnDecl, baseSubst: *sema_ctx.TypeSubst, argsRange: ast.SliceRange, recvOpt: ?sema_ctx.ExprVal, callModId: u32, callNid: ast.NodeId, prep: *InvokePrep) -> bool {
         fnTree := ctx.treeOf(fnModId);
         callTree := ctx.treeOf(callModId);
@@ -6305,6 +6450,7 @@ sema_call :: scope {
             prep.bound.items[0] = BoundArg{ present = true, val = adapted };
             posIdx = 1;
         }
+        posStart := posIdx;
 
         if fnGenNames.len > 0 {
             if !prepassGenericArgs(ctx, fnModId, fnScopeId, fd, argsRange, posIdx, prep.packParamIdx, callModId, callScopeId, *prep.sub, *fnGenNames) {
@@ -6389,13 +6535,14 @@ sema_call :: scope {
                 if sInner := spreadInnerOpt {
                     sv := sema_expr.lowerExpr(ctx, sInner, null) ?? return false;
                     if sv.diverged or ctx.builder.isDead() { prep.divergedVal = sv; return true; }
-                    if ctx.irMod.types.kindOf(sv.ty) == .struct_ty and ctx.irMod.types.types.items[sv.ty as i64].isAnon {
-                        fList := ctx.irMod.types.types.items[sv.ty as i64].fields;
+                    svKind := ctx.irMod.types.kindOf(sv.ty);
+                    if (svKind == .struct_ty and ctx.irMod.types.types.items[sv.ty as i64].isAnon) or svKind == .array {
+                        elems := spreadElements(ctx, sv);
+                        defer elems.deinit();
                         fi : i64 = 0;
-                        while fi < fList.len {
-                            fty := fList.items[fi].ty;
-                            fv := ctx.builder.structGet(fty, sv.ref, fi as u32, sv.ty);
-                            ev := sema_ctx.ExprVal{ ref = fv, ty = fty };
+                        while fi < elems.len {
+                            ev := elems.items[fi];
+                            fty := ev.ty;
                             if ppi := prep.packParamIdx {
                                 if posIdx >= ppi {
                                     prep.packVals.append(ev);
@@ -6438,7 +6585,7 @@ sema_call :: scope {
                             continue;
                         }
                     }
-                    ctx.setErrAt(callModId, aNode, "spread argument expects a tuple or pack");
+                    ctx.setErrAt(callModId, aNode, "spread argument expects a tuple, an array or a pack");
                     return false;
                 }
             }
@@ -6718,12 +6865,18 @@ sema_call :: scope {
                         usedLambdaHint := false;
                         if expParamTy == null {
                             if lr := unwrapLambdaNode(callTree, argExpr) {
-                                if hint := resolveCallableBoundHint(ctx, fnModId, fnScopeId, p.type_expr, fd, *soFarSub) {
+                                hintOpt := resolveCallableBoundHint(ctx, fnModId, fnScopeId, p.type_expr, fd, *soFarSub);
+                                if ctx.hasErr() { return false; }
+                                if hintOpt == null {
+                                    if ppi := prep.packParamIdx {
+                                        hintOpt = resolvePackBoundHint(ctx, fnModId, fnScopeId, fd, p.type_expr, ppi, argsRange, posStart, callModId, callScopeId, *soFarSub);
+                                        if ctx.hasErr() { return false; }
+                                    }
+                                }
+                                if hint := hintOpt {
                                     defer hint.paramTys.deinit();
                                     argVal = sema_closure.lowerLambdaWithHint(ctx, lr.idx, null, *hint, callModId, lr.nid) ?? return false;
                                     usedLambdaHint = true;
-                                } else if ctx.hasErr() {
-                                    return false;
                                 }
                             }
                         }
@@ -6820,7 +6973,7 @@ sema_call :: scope {
                     sema_iface.unifyParamType(ctx, fnModId, fnScopeId, p.type_expr, dv.ty, *prep.sub, *fnGenNames);
                     if ctx.hasErr() { return false; }
                     prep.bound.items[pi] = BoundArg{ present = true, val = dv };
-                } else {
+                } else if !(p.is_comptime and packFollows(fnTree, fd, pi)) {
                     ctx.setErrAt(callModId, callNid, concat("missing required argument '", concat(p.name, concat("' in call to ", fd.name))));
                     return false;
                 }
