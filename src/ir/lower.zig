@@ -4372,7 +4372,13 @@ pub const Lowering = struct {
 
     pub fn narrowedType(self: *Lowering, node: *const ast.Node, ty: TypeId) TypeId {
         if (node.data != .identifier) return ty;
-        var depth = self.provenDepth(node.data.identifier.name);
+        return self.narrowedNameType(node.data.identifier.name, ty);
+    }
+
+    /// The type the binding `name` of declared type `ty` reads as here: `ty`
+    /// with each optional layer a guard proved present peeled.
+    pub fn narrowedNameType(self: *Lowering, name: []const u8, ty: TypeId) TypeId {
+        var depth = self.provenDepth(name);
         var cur = ty;
         while (depth > 0 and !cur.isBuiltin()) : (depth -= 1) {
             const info = self.module.types.get(cur);

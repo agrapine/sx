@@ -542,7 +542,7 @@ pub fn callableLocalShadow(self: *Lowering, name: []const u8) bool {
         .binding => |b| b,
     };
     if (binding.alias_node != null and binding.alias_scope == null) return false;
-    const ty = self.bindingType(&binding);
+    const ty = self.narrowedNameType(name, self.bindingType(&binding));
     return lower_template.of(self, ty) != null or self.callableSigOf(ty) != null;
 }
 
@@ -663,10 +663,17 @@ fn calleeBeforeArgs(
                         .origin = .{ .local = binding },
                     };
                 }
-                const shape = self.callableShapeOf(binding.ty) orelse return null;
-                // A fn-pointer pack-element alias dispatches through its substitution.
-                if (shape == .fn_ptr and binding.alias_node != null) return null;
+                // A pack element or reflected member capture calls the value it aliases.
+                if (binding.alias_node) |of| {
+                    if (nb.crossed != .none) return null;
+                    break :named placeCallee(self, of, self.bindingType(&binding), id.name, .{ .local = binding }) orelse return null;
+                }
                 const scoped: lower.Scope.ScopedBinding = .{ .binding = binding, .crossed = nb.crossed, .owner = nb.owner };
+                if (nb.crossed == .none) {
+                    const payload_ty = self.narrowedType(c.callee, binding.ty);
+                    if (payload_ty != binding.ty) break :named narrowedLocalCallee(self, binding, payload_ty, c.callee, id.name) orelse return null;
+                }
+                _ = self.callableShapeOf(binding.ty) orelse return null;
                 const ref = if (scoped.constantOwner()) |owner|
                     self.constantAgain(owner, binding.ref, binding.ty) orelse return null
                 else if (nb.crossed != .none)
@@ -699,24 +706,7 @@ fn calleeBeforeArgs(
                 break :field globalCallee(self, selected.global, selected.member, c.callee, .value) orelse return null;
             }
             if (qualified != .value_receiver or !dotCallObjectIsValue(self, &fa)) return null;
-            const field_ty = self.inferExprType(c.callee);
-            const addr: ?Ref = switch (self.callableShapeOf(field_ty) orelse return null) {
-                .unique, .nominal => if (self.isLvalueExpr(c.callee)) self.lowerExprAsPtr(c.callee) else blk: {
-                    const value = self.lowerExpr(c.callee);
-                    const slot = self.builder.alloca(field_ty);
-                    self.builder.store(slot, value);
-                    break :blk slot;
-                },
-                .closure, .fn_ptr => null,
-            };
-            break :field .{
-                .ty = field_ty,
-                .ref = if (addr == null) self.lowerExpr(c.callee) else Ref.none,
-                .addr = addr,
-                .node = c.callee,
-                .name = fa.field,
-                .origin = .value,
-            };
+            break :field placeCallee(self, c.callee, self.inferExprType(c.callee), fa.field, .value) orelse return null;
         },
         .enum_literal => return null,
         else => expr: {
@@ -794,7 +784,7 @@ fn callValue(self: *Lowering, cv: CalleeValue, c: *const ast.Call, args: []Ref, 
         .fn_ptr => |fi| {
             if (cv.origin == .local) {
                 if (rejectLeftoverSpreadPlaceholder(self, "a function pointer", args, c, span)) return self.poison(.unresolved);
-                return indirectCallThroughLocal(self, cv.name orelse "", cv.ty, cv.ref, args, span);
+                return indirectCallThroughLocal(self, cv.name orelse "", cv.ty, fi, cv.ref, args, span);
             }
             if (checkCallableValueArgs(self, "function pointer", cv.name, args, fnPointerShape(fi), c, span)) return self.poison(.unresolved);
             const callee_ref = cv.ref;
@@ -830,6 +820,51 @@ fn globalCallee(self: *Lowering, gi: GlobalInfo, name: []const u8, node: *const 
         .name = name,
         .origin = origin,
     };
+}
+
+/// The callee expression `node` of type `ty`, or null when `ty` is not
+/// callable. A unique lambda or a callable nominal is called through its
+/// storage, so an lvalue keeps its place and any other value gets a slot.
+fn placeCallee(self: *Lowering, node: *const Node, ty: TypeId, name: []const u8, origin: CalleeValue.Origin) ?CalleeValue {
+    const addr: ?Ref = switch (self.callableShapeOf(ty) orelse return null) {
+        .unique, .nominal => if (self.isLvalueExpr(node)) self.lowerExprAsPtr(node) else blk: {
+            const value = self.lowerExpr(node);
+            const slot = self.builder.alloca(ty);
+            self.builder.store(slot, value);
+            break :blk slot;
+        },
+        .closure, .fn_ptr => null,
+    };
+    return .{
+        .ty = ty,
+        .ref = if (addr == null) self.lowerExpr(node) else Ref.none,
+        .addr = addr,
+        .node = node,
+        .name = name,
+        .origin = origin,
+    };
+}
+
+/// The payload of type `payload_ty` that a guard-narrowed optional local
+/// calls, or null when the payload is not callable. A local in storage is
+/// called through the address of its payload.
+fn narrowedLocalCallee(self: *Lowering, binding: lower.Binding, payload_ty: TypeId, node: *const Node, name: []const u8) ?CalleeValue {
+    _ = self.callableShapeOf(payload_ty) orelse return null;
+    if (binding.is_alloca) return .{
+        .ty = payload_ty,
+        .ref = Ref.none,
+        .addr = self.narrowedPayloadAddress(binding.ref, binding.ty, self.provenDepth(name)).ptr,
+        .node = node,
+        .name = name,
+        .origin = .{ .local = binding },
+    };
+    var ref = binding.ref;
+    var ty = binding.ty;
+    while (ty != payload_ty) {
+        ty = self.module.types.get(ty).optional.child;
+        ref = self.builder.optionalUnwrap(ref, ty);
+    }
+    return .{ .ty = payload_ty, .ref = ref, .node = node, .name = name, .origin = .{ .local = binding } };
 }
 
 /// Argument coercion for a call through a module-global function pointer. A
@@ -883,49 +918,33 @@ fn uniqueEnvAddress(self: *Lowering, ty: TypeId, ref: Ref, is_alloca: bool) ?Ref
     return if (is_alloca) self.builder.load(ref, ty) else ref;
 }
 
-/// Indirect call through `callee_ref`, of type `fn_ty`: the value of a local
-/// binding (fn-pointer local, or the trailing any-binding fallback), or the
-/// function a local `*F` names. Checks arity against the
-/// fn-pointer's signature (arg coercion min()-truncates, so a wrong-arity call
-/// would otherwise silently drop args), coerces args to the param types, and
-/// prepends the implicit ctx when the pointee signature wants it.
-fn indirectCallThroughLocal(self: *Lowering, name: []const u8, fn_ty: TypeId, callee_ref: Ref, args: []Ref, span: ast.Span) Ref {
+/// Indirect call through `callee_ref`, a local's function value of type
+/// `fn_ty` with signature `fi`. Checks arity against the signature (arg
+/// coercion min()-truncates, so a wrong-arity call would otherwise silently
+/// drop args), coerces args to the param types, and prepends the implicit ctx
+/// when the signature's convention wants it.
+fn indirectCallThroughLocal(self: *Lowering, name: []const u8, fn_ty: TypeId, fi: types.TypeInfo.FunctionInfo, callee_ref: Ref, args: []Ref, span: ast.Span) Ref {
     // Arity: the fn TYPE's params are user-visible (no __sx_ctx slot —
     // `fnPtrTypeWantsCtx` prepends it from the calling convention) and a
     // pack-variadic signature (`pack_start != null`) binds per call shape,
     // so it is exempt. A C-variadic tail takes whatever follows the fixed
     // prefix; every other signature is exact.
-    if (!fn_ty.isBuiltin()) {
-        const bti = self.module.types.get(fn_ty);
-        if (bti == .function and bti.function.pack_start == null) {
-            const want = bti.function.params.len;
-            const exact = !bti.function.is_c_variadic;
-            if (args.len < want or (exact and args.len > want)) {
-                if (self.diagnostics) |d| {
-                    const s: []const u8 = if (want == 1) "" else "s";
-                    const verb: []const u8 = if (args.len == 1) "was" else "were";
-                    const at_least: []const u8 = if (exact) "" else "at least ";
-                    d.addFmt(.err, span, "'{s}' expects {s}{d} argument{s}, but {d} {s} given", .{ name, at_least, want, s, args.len, verb });
-                }
-                return self.poison(.unresolved);
+    if (fi.pack_start == null) {
+        const want = fi.params.len;
+        const exact = !fi.is_c_variadic;
+        if (args.len < want or (exact and args.len > want)) {
+            if (self.diagnostics) |d| {
+                const s: []const u8 = if (want == 1) "" else "s";
+                const verb: []const u8 = if (args.len == 1) "was" else "were";
+                const at_least: []const u8 = if (exact) "" else "at least ";
+                d.addFmt(.err, span, "'{s}' expects {s}{d} argument{s}, but {d} {s} given", .{ name, at_least, want, s, args.len, verb });
             }
+            return self.poison(.unresolved);
         }
     }
-    const ret_ty = if (!fn_ty.isBuiltin()) blk: {
-        const bti = self.module.types.get(fn_ty);
-        break :blk if (bti == .function) bti.function.ret else .i64;
-    } else .i64;
-    // Coerce user args to the fn-pointer's param types — same as
-    // the closure-value and global-fn-pointer
-    // paths. The arg loop already applied implicit address-of
-    // for `*T` params (resolveCallParamTypes now surfaces the
-    // `.function` param types), so this completes value
-    // coercions like a `?T` wrap. Without it a concrete arg to a
-    // `?T` fn-ptr param reaches `call_indirect` unconverted.
-    if (!fn_ty.isBuiltin()) {
-        const bti = self.module.types.get(fn_ty);
-        if (bti == .function) coerceFnPointerCallArgs(self, args, bti.function);
-    }
+    // The arg loop already applied implicit address-of for `*T` params; this
+    // completes value coercions like a `?T` wrap.
+    coerceFnPointerCallArgs(self, args, fi);
     var final_args = std.ArrayList(Ref).empty;
     defer final_args.deinit(self.alloc);
     if (self.fnPtrTypeWantsCtx(fn_ty)) {
@@ -933,7 +952,7 @@ fn indirectCallThroughLocal(self: *Lowering, name: []const u8, fn_ty: TypeId, ca
     }
     final_args.appendSlice(self.alloc, args) catch unreachable;
     const owned = self.alloc.dupe(Ref, final_args.items) catch unreachable;
-    return self.builder.emit(.{ .call_indirect = .{ .callee = callee_ref, .args = owned } }, ret_ty);
+    return self.builder.emit(.{ .call_indirect = .{ .callee = callee_ref, .args = owned } }, fi.ret);
 }
 
 /// Whether the callee MAY declare a slice-variadic param (`..xs: []T`).
@@ -1820,25 +1839,17 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                     return self.builder.call(fid, final_args, ret_ty);
                 }
             }
-            // May be a variable holding a function pointer (non-closure).
-            // Function-typed bindings dispatch through the program-fn paths
-            // above; this trailing fallback covers every other
-            // binding shape.
+            // A callable local dispatched through `callee_value` above, so a
+            // local reaching here is not callable.
             if (self.scope) |scope| {
                 // A binding reachable only across a nested-fn boundary is an
-                // enclosing local — never a valid indirect-call target here
-                // (mirrors the callable-binding gate above).
+                // enclosing local (mirrors the callable-binding gate above).
                 const sb = scope.lookupBoundary(id.name);
                 if (sb.crossed != .none) {
                     return self.crossedBinding(id.name, c.callee.span, sb, .unresolved);
                 }
-                if (scope.lookup(id.name)) |binding| {
-                    // No variadic slot on any binding-typed callee — a leftover
-                    // slice/array spread placeholder must not reach the
-                    // indirect call as undef.
-                    if (rejectLeftoverSpreadPlaceholder(self, "a function pointer", args.items, c, c.callee.span)) return self.poison(.unresolved);
-                    const callee_ref = if (binding.is_alloca) self.builder.load(binding.ref, binding.ty) else binding.ref;
-                    return indirectCallThroughLocal(self, id.name, binding.ty, callee_ref, args.items, c.callee.span);
+                if (scope.lookupPtr(id.name)) |binding| {
+                    return refuseNotCallable(self, self.narrowedType(c.callee, self.bindingType(binding)), c.callee.span);
                 }
             }
             // A generic type-CONSTRUCTOR head (`List(i64)`, `ModBox(V)`)
@@ -2720,18 +2731,18 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
             // `call_closure`, fn pointers `call_indirect`.
             const cv = callee_value.?;
             if (callValue(self, cv, c, args.items, c.callee.span)) |r| return r;
-            // An unknown callee still dispatches with the fn-pointer ABI: the
-            // implicit ctx is prepended when the pointee's convention wants it.
-            var final_args = std.ArrayList(Ref).empty;
-            defer final_args.deinit(self.alloc);
-            if (self.fnPtrTypeWantsCtx(cv.ty)) {
-                final_args.append(self.alloc, self.current_ctx_ref) catch unreachable;
-            }
-            final_args.appendSlice(self.alloc, args.items) catch unreachable;
-            const owned = self.alloc.dupe(Ref, final_args.items) catch unreachable;
-            return self.builder.emit(.{ .call_indirect = .{ .callee = cv.ref, .args = owned } }, .i64);
+            return refuseNotCallable(self, cv.ty, c.callee.span);
         },
     }
+}
+
+/// Refuse a call of a value of type `ty`, which nothing calls. A `.unresolved`
+/// callee already reported its error, or awaits its fold.
+fn refuseNotCallable(self: *Lowering, ty: TypeId, span: ast.Span) Ref {
+    if (ty == .unresolved) return self.typelessRecovery();
+    if (self.diagnostics) |d|
+        d.addFmt(.err, span, "expression is not callable: {s}", .{self.formatTypeName(ty)});
+    return self.poison(.unresolved);
 }
 
 /// What an identifier argument naming local storage of `T` passes to a `*T`
@@ -6979,7 +6990,7 @@ pub fn resolveCallParamTypes(
     // precedes the function-name resolution below.
     if (self.scope) |scope| {
         if (scope.lookup(bare_name)) |binding| {
-            if (self.callableSigOf(binding.ty)) |sig| return coerceDemands(self, sig.params);
+            if (self.callableSigOf(self.narrowedType(c.callee, binding.ty))) |sig| return coerceDemands(self, sig.params);
         }
     }
     const name = bareCalleeFnName(self, bare_name);
