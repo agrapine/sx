@@ -1695,6 +1695,23 @@ pub const TypeTable = struct {
         };
     }
 
+    /// The integer layout a value of `ty` has in a register and in storage: an
+    /// integer's own, and the tag type's of a payload-free enum without a
+    /// stated layout, which is its tag word.
+    pub fn wordLayout(self: *const TypeTable, ty: TypeId) ?IntLayout {
+        if (self.integerLayout(ty)) |layout| return layout;
+        if (ty.isBuiltin()) return null;
+        return switch (self.get(ty)) {
+            .@"enum" => |e| if (!e.hasPayload() and e.layout == null) self.integerLayout(e.tag_type) else null,
+            else => null,
+        };
+    }
+
+    /// How tag `tag` of an enum with tag type `tag_type` sits in storage.
+    pub fn tagStorageWord(self: *const TypeTable, tag_type: TypeId, tag: i64) u64 {
+        return self.integerLayout(tag_type).?.storageWord(@bitCast(tag));
+    }
+
     pub fn integerLaneLayout(self: *const TypeTable, ty: TypeId) ?IntLayout {
         if (!ty.isBuiltin()) {
             const info = self.get(ty);
