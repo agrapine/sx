@@ -40,3 +40,32 @@ test "every binding is found by its own name" {
     }
     try std.testing.expect(find("write") == null);
 }
+
+test "sx-boot calls the start bindings of this table, in its order" {
+    const corpus_paths = @import("corpus_paths");
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const path = try std.fs.path.join(a, &.{ corpus_paths.build_root, "compiler/sema/decl.sx" });
+    const src = try std.Io.Dir.readFileAlloc(.cwd(), io, path, a, .limited(1 << 24));
+    const call = "emitStartBinding(ctx, ";
+    var got: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, src, '\n');
+    while (lines.next()) |line| {
+        const code = std.mem.trimStart(u8, line, " ");
+        if (std.mem.startsWith(u8, code, call)) try got.append(a, code[call.len..]);
+    }
+
+    var want: std.ArrayList([]const u8) = .empty;
+    for (entries) |e| {
+        if (!e.start) continue;
+        try std.testing.expectEqual(@as(usize, 1), e.scope.len);
+        try want.append(a, try std.fmt.allocPrint(a, "\"{s}\", \"{s}\", \"{s}\");", .{ e.module, e.scope[0], e.name }));
+    }
+    try std.testing.expectEqual(want.items.len, got.items.len);
+    for (want.items, got.items) |w, g| try std.testing.expectEqualStrings(w, g);
+}
