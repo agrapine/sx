@@ -746,9 +746,13 @@ fn calleeBeforeArgs(
             break :expr .{ .ty = self.builder.getRefType(callee_ref), .ref = callee_ref, .node = c.callee, .origin = .value };
         },
     };
-    if (!cv.ref.isNone() or self.uniqueLambdaOf(cv.ty) != null) return cv;
     var read = cv;
-    read.ref = self.builder.load(cv.addr.?, cv.ty);
+    if (read.ref.isNone() and self.uniqueLambdaOf(cv.ty) == null) read.ref = self.builder.load(cv.addr.?, cv.ty);
+    // A `*F` callee calls the function stored where it points, read before the arguments.
+    if (self.fnTypeThrough(read.ty)) |fn_ty| if (fn_ty != read.ty) {
+        read.ref = self.builder.load(read.ref, fn_ty);
+        read.ty = fn_ty;
+    };
     return read;
 }
 
@@ -790,7 +794,7 @@ fn callValue(self: *Lowering, cv: CalleeValue, c: *const ast.Call, args: []Ref, 
         .fn_ptr => |fi| {
             if (cv.origin == .local) {
                 if (rejectLeftoverSpreadPlaceholder(self, "a function pointer", args, c, span)) return self.poison(.unresolved);
-                return indirectCallThroughLocal(self, cv.name orelse "", cv.origin.local, cv.ref, args, span);
+                return indirectCallThroughLocal(self, cv.name orelse "", cv.ty, cv.ref, args, span);
             }
             if (checkCallableValueArgs(self, "function pointer", cv.name, args, fnPointerShape(fi), c, span)) return self.poison(.unresolved);
             const callee_ref = cv.ref;
@@ -879,19 +883,20 @@ fn uniqueEnvAddress(self: *Lowering, ty: TypeId, ref: Ref, is_alloca: bool) ?Ref
     return if (is_alloca) self.builder.load(ref, ty) else ref;
 }
 
-/// Indirect call through `callee_ref`, the value of a local binding (fn-pointer
-/// local, or the trailing any-binding fallback). Checks arity against the
+/// Indirect call through `callee_ref`, of type `fn_ty`: the value of a local
+/// binding (fn-pointer local, or the trailing any-binding fallback), or the
+/// function a local `*F` names. Checks arity against the
 /// fn-pointer's signature (arg coercion min()-truncates, so a wrong-arity call
 /// would otherwise silently drop args), coerces args to the param types, and
 /// prepends the implicit ctx when the pointee signature wants it.
-fn indirectCallThroughLocal(self: *Lowering, name: []const u8, binding: lower.Binding, callee_ref: Ref, args: []Ref, span: ast.Span) Ref {
+fn indirectCallThroughLocal(self: *Lowering, name: []const u8, fn_ty: TypeId, callee_ref: Ref, args: []Ref, span: ast.Span) Ref {
     // Arity: the fn TYPE's params are user-visible (no __sx_ctx slot —
     // `fnPtrTypeWantsCtx` prepends it from the calling convention) and a
     // pack-variadic signature (`pack_start != null`) binds per call shape,
     // so it is exempt. A C-variadic tail takes whatever follows the fixed
     // prefix; every other signature is exact.
-    if (!binding.ty.isBuiltin()) {
-        const bti = self.module.types.get(binding.ty);
+    if (!fn_ty.isBuiltin()) {
+        const bti = self.module.types.get(fn_ty);
         if (bti == .function and bti.function.pack_start == null) {
             const want = bti.function.params.len;
             const exact = !bti.function.is_c_variadic;
@@ -906,8 +911,8 @@ fn indirectCallThroughLocal(self: *Lowering, name: []const u8, binding: lower.Bi
             }
         }
     }
-    const ret_ty = if (!binding.ty.isBuiltin()) blk: {
-        const bti = self.module.types.get(binding.ty);
+    const ret_ty = if (!fn_ty.isBuiltin()) blk: {
+        const bti = self.module.types.get(fn_ty);
         break :blk if (bti == .function) bti.function.ret else .i64;
     } else .i64;
     // Coerce user args to the fn-pointer's param types — same as
@@ -917,13 +922,13 @@ fn indirectCallThroughLocal(self: *Lowering, name: []const u8, binding: lower.Bi
     // `.function` param types), so this completes value
     // coercions like a `?T` wrap. Without it a concrete arg to a
     // `?T` fn-ptr param reaches `call_indirect` unconverted.
-    if (!binding.ty.isBuiltin()) {
-        const bti = self.module.types.get(binding.ty);
+    if (!fn_ty.isBuiltin()) {
+        const bti = self.module.types.get(fn_ty);
         if (bti == .function) coerceFnPointerCallArgs(self, args, bti.function);
     }
     var final_args = std.ArrayList(Ref).empty;
     defer final_args.deinit(self.alloc);
-    if (self.fnPtrTypeWantsCtx(binding.ty)) {
+    if (self.fnPtrTypeWantsCtx(fn_ty)) {
         final_args.append(self.alloc, self.current_ctx_ref) catch unreachable;
     }
     final_args.appendSlice(self.alloc, args) catch unreachable;
@@ -1833,7 +1838,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                     // indirect call as undef.
                     if (rejectLeftoverSpreadPlaceholder(self, "a function pointer", args.items, c, c.callee.span)) return self.poison(.unresolved);
                     const callee_ref = if (binding.is_alloca) self.builder.load(binding.ref, binding.ty) else binding.ref;
-                    return indirectCallThroughLocal(self, id.name, binding, callee_ref, args.items, c.callee.span);
+                    return indirectCallThroughLocal(self, id.name, binding.ty, callee_ref, args.items, c.callee.span);
                 }
             }
             // A generic type-CONSTRUCTOR head (`List(i64)`, `ModBox(V)`)
