@@ -716,6 +716,7 @@ FEATURE_PARITY_SPECS=(
     "1702-atomics-cas|examples/atomics/1702-atomics-cas.sx"
     "1703-atomics-swap|examples/atomics/1703-atomics-swap.sx"
     "atomics-shared-page|examples/atomics/processes-that-share-a-page-lose-no-atomic-update-and-one-compare-exchange-wins-each-round.sx"
+    "atomics-narrow|examples/atomics/an-atomic-op-on-a-narrow-integer-acts-on-its-storage-word.sx"
     "frem-typeinfo-edges|$work/probe_frem_typeinfo.sx"
     "error-payload|$work/probe_error_payload.sx"
     "const-aggregates|$work/probe_const_aggregates.sx"
