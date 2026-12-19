@@ -1019,6 +1019,7 @@ class SweepTools:
     oracle_dir: str
     cwd: Optional[str] = None
     env: Optional[dict] = None
+    native_timeout: float = 25.0  # seconds for one build-native
 
     def cpu(self):
         return "aarch64" if self.arch == "arm64" else "x86_64"
@@ -1079,7 +1080,7 @@ def sweep_classify(tools, category, name, src, exp_dir):
     def outcome(kind, detail="", code=0, **kw):
         return SweepOutcome(kind, category, name, detail, code, **kw)
 
-    r = tools.run([tools.sx_boot, "build-native", "--arch", tools.arch, src, "-o", elf], 25)
+    r = tools.run([tools.sx_boot, "build-native", "--arch", tools.arch, src, "-o", elf], tools.native_timeout)
     if r.returncode < 0 or r.returncode >= 128 or "unexpected type kind" in r.stderr or "panic:" in r.stderr.lower():
         return outcome("crash", r.stderr.strip()[:200], r.returncode)
     why = sweep_exclusion(category, cfg, tools.cpu())
@@ -1346,8 +1347,11 @@ def self_test(args):
         boot = make_mirror(mirror, fault)
         for d in ("elf", "oracle"):
             os.makedirs(os.path.join(scratch, d))
+        # The fault compiler runs build-native as a self-contained build of the reference.
+        # With a cold cache, that build first compiles the C library of the target.
         tools = SweepTools(args.reference, boot, "arm64" if HOST_ARCH == "aarch64" else HOST_ARCH, HOST_OS,
-                           os.path.join(scratch, "elf"), os.path.join(scratch, "oracle"), cwd=mirror)
+                           os.path.join(scratch, "elf"), os.path.join(scratch, "oracle"), cwd=mirror,
+                           native_timeout=args.timeout)
 
         def sweep(mode, rel):
             category, file = rel.split("/")
