@@ -526,6 +526,16 @@ pub const TargetConfig = struct {
         return self.linker orelse "cc";
     }
 
+    /// Sets the `--sysroot`. A path that names no directory is
+    /// `error.SysrootNotDirectory`: GCC, and a clang that finds GCC beside its
+    /// own binary, take the C runtime from their install directory and link
+    /// without the sysroot.
+    pub fn setSysroot(self: *TargetConfig, io: std.Io, path: []const u8) error{SysrootNotDirectory}!void {
+        var dir = std.Io.Dir.openDir(.cwd(), io, path, .{}) catch return error.SysrootNotDirectory;
+        dir.close(io);
+        self.sysroot = path;
+    }
+
     /// True when this target is in scope for the bundled-`zig` backend:
     /// the three desktop OSes (macOS, Linux, Windows). iOS/Android/wasm keep
     /// their specialized toolchains.

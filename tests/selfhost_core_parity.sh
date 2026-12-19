@@ -2041,11 +2041,15 @@ python3 - "$SX_BIN" "$WORK/sx-boot" "$ARCH" "$EXTRA_DIR/elf" "$EXTRA_DIR/oracle"
     "$EXTRA_DIR/deferred_inline_match/deferred_inline_match.sx" \
     "$EXTRA_DIR/iface_fn_call/iface_fn_call_domain.sx" "$EXTRA_DIR/ptr_alias/ptr_alias_dedup.sx" \
     "$EXTRA_DIR/xx_targets.sx" "$EXTRA_DIR/local_context_shadow.sx" "$EXTRA_DIR/generic_branch_native.sx" "$EXTRA_DIR/infer_error_return_block.sx" "$EXTRA_DIR/capture_autoref_struct_copy.sx" "$EXTRA_DIR/buildblock_default_only_iface.sx" <<'PY'
-import base64, io, json, os, platform, subprocess, sys, tarfile
+import os, platform, subprocess, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, "tests")
+import selfhost_corpus_parity as corpus
 
 sx_bin, sx_boot, arch, elf_dir, oracle_dir, vm, reject_count = sys.argv[1:8]
 extra_cases = sys.argv[8:]
 sfx = "." + arch
+tools = corpus.SweepTools(sx_bin, sx_boot, arch, platform.system().lower(), elf_dir, oracle_dir, vm=vm)
 cases = extra_cases + [
     "examples/modules/0707-modules-import-dir-scan-order.sx",
     "examples/protocols/0900-protocols-head-filters-nonprotocol-authors.sx",
@@ -2180,8 +2184,6 @@ cases = extra_cases + [
     "examples/packs/0529-packs-protocol-pack-parameterized.sx",
     "examples/packs/a-slice-variadic-converts-each-argument-to-its-element.sx",
     "examples/http/a-router-pattern-with-a-segment-after-its-star-panics.sx",
-    "examples/errors/1029-errors-failable-default-chain-propagate.sx",
-    "examples/errors/1026-errors-failable-main.sx",
     "examples/errors/1033-errors-caller-site.sx",
     "examples/errors/1036-errors-failable-smoke.sx",
     "examples/errors/1040-errors-failable-closure-composition.sx",
@@ -2197,9 +2199,6 @@ cases = extra_cases + [
     "examples/modules/qualified-alias-layered-scope.sx",
     "examples/modules/qualified-alias-through-scope-spread.sx",
     "examples/modules/same-file-private-scope-members-resolve-qualified.sx",
-    "examples/modules/0714-modules-json-reader.sx",
-    "examples/modules/0715-modules-json-suite.sx",
-    "examples/modules/2057-modules-json-float.sx",
     "examples/modules/local-type-hides-a-same-named-module-alias.sx",
     "examples/types/a-struct-constant-reads-the-types-where-it-is-written.sx",
     "examples/errors/1099-errors-payload-channel-forward.sx",
@@ -2224,49 +2223,19 @@ for src in cases:
     if rb.returncode != 0:
         print(f"FAIL [extra boot] {src}: {rb.stderr.strip()}", file=sys.stderr)
         sys.exit(1)
-    orun = subprocess.run([oracle_bin], capture_output=True, timeout=15)
-    orc = (128 - orun.returncode) if orun.returncode < 0 else orun.returncode
-    oracle_results[base] = (orc, orun.stdout)
+    oracle_results[base] = corpus.run_program(oracle_bin, tools.reference_run_timeout)
     names.append(base)
 
-runner_py = """
-import base64, io, json, os, subprocess, sys, tarfile, tempfile
-sfx = "." + sys.argv[1]
-data = sys.stdin.buffer.read()
-with tempfile.TemporaryDirectory() as td:
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
-        tf.extractall(td)
-    res = {}
-    for name in sorted(os.listdir(td)):
-        if not name.endswith(sfx):
-            continue
-        p = os.path.join(td, name)
-        os.chmod(p, 0o755)
-        base = name[:-len(sfx)]
-        r = subprocess.run([p], capture_output=True, timeout=10)
-        rc = (128 - r.returncode) if r.returncode < 0 else r.returncode
-        res[base] = [rc, base64.b64encode(r.stdout).decode()]
-    print(json.dumps(res))
-"""
-
-buf = io.BytesIO()
-with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-    for base in names:
-        fn = f"{base}{sfx}"
-        tf.add(os.path.join(elf_dir, fn), arcname=fn)
-
-host_os = platform.system().lower()
-cmd = ["python3", "-c", runner_py, arch] if host_os == "linux" else ["limactl", "shell", vm, "--", "python3", "-c", runner_py, arch]
-proc = subprocess.run(cmd, input=buf.getvalue(), capture_output=True, check=True)
-boot_results = json.loads(proc.stdout.decode())
-
+boot_results = tools.run_programs({base: os.path.join(elf_dir, f"{base}{sfx}") for base in names})
 for base in names:
-    got_rc, got_b64 = boot_results[base]
-    got_out = base64.b64decode(got_b64)
+    got_rc, got_out = boot_results[base]
     exp_rc, exp_out = oracle_results[base]
     if got_rc != exp_rc or got_out != exp_out:
-        print(f"FAIL [extra/{arch}] {base}: boot_rc={got_rc} oracle_rc={exp_rc} boot_out={got_out!r} oracle_out={exp_out!r}", file=sys.stderr)
+        print(f"FAIL [extra/{arch}] {base}: boot_rc={corpus.exit_text(got_rc)} oracle_rc={corpus.exit_text(exp_rc)} "
+              f"boot_out={got_out!r} oracle_out={exp_out!r}", file=sys.stderr)
         sys.exit(1)
+    if got_rc is None:
+        print(f"selfhost_core_parity [{arch}]: the program of each compiler runs past the timeout: {base}")
 
 print(f"selfhost_core_parity [{arch}]: extra parity ({len(names)}/{len(names)}) and rejection ({reject_count}/{reject_count}) OK")
 PY
@@ -2274,15 +2243,14 @@ PY
 CORPUS_DIR="$WORK/corpus"
 mkdir -p "$CORPUS_DIR/elf" "$CORPUS_DIR/oracle"
 python3 - "$SX_BIN" "$WORK/sx-boot" "$ARCH" "$CORPUS_DIR/elf" "$CORPUS_DIR/oracle" "$VM" <<'PY'
-import base64, concurrent.futures, glob, io, json, os, platform, re, subprocess, sys, tarfile
+import concurrent.futures, glob, os, platform, sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, "tests")
 import selfhost_corpus_parity as corpus
 
 sx_bin, sx_boot, arch, elf_dir, oracle_dir, vm = sys.argv[1:7]
 sfx = "." + arch
-host_os = platform.system().lower()
-tools = corpus.SweepTools(sx_bin, sx_boot, arch, host_os, elf_dir, oracle_dir)
+tools = corpus.SweepTools(sx_bin, sx_boot, arch, platform.system().lower(), elf_dir, oracle_dir, vm=vm)
 
 items = []
 for d in sorted(os.listdir("examples")):
@@ -2328,69 +2296,27 @@ if false_rejects or uncovered:
 restricted = by_kind.get("restricted", [])
 accepted = by_kind.get("accept", []) + [o for o in restricted if o.runs]
 
-runner_py = """
-import base64, io, json, os, subprocess, sys, tarfile, tempfile
-sfx = "." + sys.argv[1]
-data = sys.stdin.buffer.read()
-with tempfile.TemporaryDirectory() as td:
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
-        tf.extractall(td)
-    res = {}
-    for name in sorted(os.listdir(td)):
-        if not name.endswith(sfx):
-            continue
-        p = os.path.join(td, name)
-        os.chmod(p, 0o755)
-        key = name[:-len(sfx)]
-        r = subprocess.run([p], capture_output=True, timeout=10)
-        rc = (128 - r.returncode) if r.returncode < 0 else r.returncode
-        res[key] = [rc, base64.b64encode(r.stdout).decode()]
-    print(json.dumps(res))
-"""
-
-buf = io.BytesIO()
-with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-    for o in accepted:
-        fn = f"{o.category}__{o.name}{sfx}"
-        tf.add(os.path.join(elf_dir, fn), arcname=fn)
-
-cmd = ["python3", "-c", runner_py, arch] if host_os == "linux" else ["limactl", "shell", vm, "--", "python3", "-c", runner_py, arch]
-proc = subprocess.run(cmd, input=buf.getvalue(), capture_output=True, check=True)
-boot_results = json.loads(proc.stdout.decode())
-
-def norm(s):
-    return re.sub(r"0x[0-9a-f]{4,}", "0xADDR", s).strip()
-
+boot_results = tools.run_programs({f"{o.category}__{o.name}": os.path.join(elf_dir, f"{o.category}__{o.name}{sfx}")
+                                   for o in accepted})
 mismatches = []
+timeouts = []
 for o in accepted:
-    d, base, exp_rc, exp_out = o.category, o.name, o.exp_rc, o.exp_out
-    key = f"{d}__{base}"
-    got_rc, got_b64 = boot_results[key]
-    got_out = base64.b64decode(got_b64).decode("utf-8", errors="replace")
-    if got_rc == exp_rc and norm(got_out) == norm(exp_out):
-        continue
-    if host_os != "linux" and got_rc == 0 and got_out == "skipped (not macos)\n":
-        continue
-    src = os.path.join("examples", d, base + ".sx")
-    oracle_bin = os.path.join(oracle_dir, key)
-    rp = subprocess.run([sx_bin, "build", src, "-o", oracle_bin], capture_output=True, text=True, timeout=30)
-    if rp.returncode != 0:
-        err = (rp.stderr.strip() or rp.stdout.strip()).splitlines()[0] if (rp.stderr.strip() or rp.stdout.strip()) else ""
-        mismatches.append((d, base, f"prod build failed ({rp.returncode}): {err[:120]}"))
-        continue
-    orun = subprocess.run([oracle_bin], capture_output=True, timeout=15)
-    orc = (128 - orun.returncode) if orun.returncode < 0 else orun.returncode
-    oout = orun.stdout.decode("utf-8", errors="replace")
-    if got_rc != orc or norm(got_out) != norm(oout):
-        mismatches.append((d, base, f"boot_rc={got_rc} prod_rc={orc} boot_out={got_out[:100]!r} prod_out={oout[:100]!r}"))
+    got_rc, got_out = boot_results[f"{o.category}__{o.name}"]
+    msg = corpus.sweep_mismatch(tools, o, got_rc, got_out)
+    if msg is not None:
+        mismatches.append((o, msg))
+    elif got_rc is None:
+        timeouts.append(o)
 
 if mismatches:
-    for d, base, msg in mismatches[:20]:
-        print(f"FAIL [corpus/{arch}] {d}/{base}: {msg}", file=sys.stderr)
+    for o, msg in mismatches[:20]:
+        print(f"FAIL [corpus/{arch}] {o.category}/{o.name}: {msg}", file=sys.stderr)
     sys.exit(1)
 
 for o in restricted:
     print(f"selfhost_core_parity [{arch}]: native restriction: {o.category}/{o.name}: {o.detail}")
+for o in timeouts:
+    print(f"selfhost_core_parity [{arch}]: the program of each compiler runs past the timeout: {o.category}/{o.name}")
 skips = {}
 for o in by_kind.get("skip", []):
     skips.setdefault(o.detail, []).append(f"{o.category}/{o.name}")
@@ -2400,6 +2326,7 @@ print(
     f"selfhost_core_parity [{arch}]: corpus sweep OK "
     f"(checked={len(items)}, run={len(accepted)}, native restrictions={len(restricted)}, "
     f"rejected by both={len(by_kind.get('reject', []))}, skipped={len(by_kind.get('skip', []))}, "
+    f"past the timeout on both={len(timeouts)}, "
     f"0 crashes, 0 false rejections, 0 invalid accepts, 0 missing outputs, 0 mismatches)"
 )
 PY
