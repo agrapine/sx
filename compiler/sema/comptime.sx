@@ -381,6 +381,9 @@ sema_ct :: scope {
         // Written as a bare name (`.{a}`): when the target has no field of
         // that name, the value takes the next position.
         shorthand: bool = false;
+        // The type of the field or element that a spread contributed the
+        // value from.
+        spreadTy: ?u32 = null;
     }
 
     // A later contribution to a field that a literal already names replaces
@@ -1038,6 +1041,9 @@ sema_ct :: scope {
         cycleErrModId: u32 = 0;
         cycleErrNodeId: ast.NodeId = 0;
         cpuCallDepth: u32 = 0;
+        // The evaluation folds a constant: a spread in a literal outside a
+        // function body contributes a field only by a conversion that folds.
+        foldsConstant: bool = false;
         errSite: ?sema_ctx.SourceSite = null;
         errLoc: ?ErrLoc = null;
         isPanic: bool = false;
@@ -3544,6 +3550,42 @@ sema_ct :: scope {
             return out;
         }
 
+        appendSpreadSlots :: (self: *Evaluator, raw: *EvalVal, src: EvalVal) {
+            tt := *self.ctx.irMod.types;
+            srcStruct : ?u32 = null;
+            srcElem : ?u32 = null;
+            if st := src.typeId {
+                sk := tt.kindOf(st);
+                if sk == .struct_ty { srcStruct = st; }
+                if sk == .array or sk == .vector { srcElem = tt.types.items[st].elemTy; }
+            }
+            if src.elems.len > 0 {
+                ei : i64 = 0;
+                while ei < src.elems.len {
+                    ev := self.cells.items[src.elems.items[ei]];
+                    elemTy := srcElem ?? self.inferValTypeId(ev);
+                    raw.fields.append(FieldSlot{ name = null, cellId = self.allocCell(self.cloneVal(ev)), spreadTy = elemTy });
+                    ei += 1;
+                }
+                return;
+            }
+            fi : i64 = 0;
+            while fi < src.fields.len {
+                sfs := src.fields.items[fi];
+                fv := self.cells.items[sfs.cellId];
+                fieldTy := self.inferValTypeId(fv);
+                if st := srcStruct {
+                    if nm := sfs.name {
+                        if sIdx := sema_types.findStructField(tt, st, nm) {
+                            fieldTy = tt.types.items[st].fields.items[sIdx].ty;
+                        }
+                    }
+                }
+                putFieldSlot(raw, FieldSlot{ name = sfs.name, cellId = self.allocCell(self.cloneVal(fv)), spreadTy = fieldTy });
+                fi += 1;
+            }
+        }
+
         coerceStructVal :: (self: *Evaluator, v: EvalVal, dstTy: u32) -> EvalVal {
             tt := *self.ctx.irMod.types;
             tr := tt.types.items[dstTy as i64];
@@ -3581,6 +3623,13 @@ sema_ct :: scope {
                 }
                 if ti := targetIdx {
                     fTy := tr.fields.items[ti].ty;
+                    if from := fs.spreadTy {
+                        if self.foldsConstant and self.cpuCallDepth == 0 and !sema_decl.spreadConversionFolds(tt, from, fTy) {
+                            self.errMsg = concat("cannot implicitly convert '", concat(tt.formatTypeName(from), concat("' to '", concat(tt.formatTypeName(fTy), "'"))));
+                            self.errSite = v.braceLitSite;
+                            return out;
+                        }
+                    }
                     cv := self.evalCoerceVal(self.cloneVal(self.cells.items[fs.cellId]), fTy);
                     if self.errMsg != null { return out; }
                     self.cells.items[out.fields.items[ti].cellId] = cv;
@@ -13329,20 +13378,7 @@ sema_ct :: scope {
                                 sr := self.evalNode(modId, scopeId, spInner, env);
                                 if sr.flow != .normal { return sr; }
                                 if sr.val.kind == .agg_v {
-                                    if sr.val.elems.len > 0 {
-                                        ei2 : i64 = 0;
-                                        while ei2 < sr.val.elems.len {
-                                            raw.fields.append(FieldSlot{ name = null, cellId = self.allocCell(self.cloneVal(self.cells.items[sr.val.elems.items[ei2]])) });
-                                            ei2 += 1;
-                                        }
-                                    } else {
-                                        si : i64 = 0;
-                                        while si < sr.val.fields.len {
-                                            sfs := sr.val.fields.items[si];
-                                            putFieldSlot(*raw, FieldSlot{ name = sfs.name, cellId = self.allocCell(self.cloneVal(self.cells.items[sfs.cellId])) });
-                                            si += 1;
-                                        }
-                                    }
+                                    self.appendSpreadSlots(*raw, sr.val);
                                 } else {
                                     self.errMsg = "literal spread requires a pack, struct or fixed-length array value";
                                     self.errSite = sema_ctx.SourceSite{ modId = modId, nid = fin.value };
@@ -13616,20 +13652,7 @@ sema_ct :: scope {
                                         sr := self.evalNode(modId, scopeId, spInner, env);
                                         if sr.flow != .normal { return sr; }
                                         if sr.val.kind == .agg_v {
-                                            if sr.val.elems.len > 0 {
-                                                ei2 : i64 = 0;
-                                                while ei2 < sr.val.elems.len {
-                                                    raw.fields.append(FieldSlot{ name = null, cellId = self.allocCell(self.cloneVal(self.cells.items[sr.val.elems.items[ei2]])) });
-                                                    ei2 += 1;
-                                                }
-                                            } else {
-                                                fi : i64 = 0;
-                                                while fi < sr.val.fields.len {
-                                                    sfs := sr.val.fields.items[fi];
-                                                    putFieldSlot(*raw, FieldSlot{ name = sfs.name, cellId = self.allocCell(self.cloneVal(self.cells.items[sfs.cellId])) });
-                                                    fi += 1;
-                                                }
-                                            }
+                                            self.appendSpreadSlots(*raw, sr.val);
                                         } else {
                                             self.errMsg = "literal spread requires a pack, struct or fixed-length array value";
                                             self.errSite = sema_ctx.SourceSite{ modId = modId, nid = sn };
@@ -14984,13 +15007,13 @@ sema_ct :: scope {
     }
 
     private evalRunExprImpl :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId, rejectUntypedEnumLit: bool, isGlobalInit: bool, mayDeferOpenSet: bool) -> sema_ctx.ComptimeVal {
-        return evalRunOutcome(ctx, modId, scopeId, exprNode, rejectUntypedEnumLit, isGlobalInit, mayDeferOpenSet, null).val;
+        return evalRunOutcome(ctx, modId, scopeId, exprNode, rejectUntypedEnumLit, isGlobalInit, mayDeferOpenSet, null, false).val;
     }
 
     // The argument `exprNode` of a compile-time parameter of type `paramTy`,
     // evaluated in the context of the call.
     evalComptimeArg :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId, paramTy: ?u32) -> sema_ctx.ComptimeVal {
-        return evalRunOutcome(ctx, modId, scopeId, exprNode, false, false, true, paramTy).val;
+        return evalRunOutcome(ctx, modId, scopeId, exprNode, false, false, true, paramTy, false).val;
     }
 
     // The value a `@run` gives, with the type of a scalar value its body typed.
@@ -15000,15 +15023,15 @@ sema_ct :: scope {
     }
 
     evalRunOutcomeMayDefer :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId, rejectUntyped: bool) -> RunOutcome {
-        return evalRunOutcome(ctx, modId, scopeId, exprNode, rejectUntyped, false, true, null);
+        return evalRunOutcome(ctx, modId, scopeId, exprNode, rejectUntyped, false, true, null, false);
     }
 
     evalRunOutcomeOf :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId, rejectUntyped: bool) -> RunOutcome {
-        return evalRunOutcome(ctx, modId, scopeId, exprNode, rejectUntyped, false, false, null);
+        return evalRunOutcome(ctx, modId, scopeId, exprNode, rejectUntyped, false, false, null, false);
     }
 
     // `targetTy` is the type the value converts to.
-    private evalRunOutcome :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId, rejectUntypedEnumLit: bool, isGlobalInit: bool, mayDeferOpenSet: bool, targetTy: ?u32) -> RunOutcome {
+    private evalRunOutcome :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId, rejectUntypedEnumLit: bool, isGlobalInit: bool, mayDeferOpenSet: bool, targetTy: ?u32, foldsConstant: bool) -> RunOutcome {
         if ctx.syms.hasContextStruct {
             _ = sema_types.assembleContext(ctx);
             if ctx.hasErr() { return RunOutcome{}; }
@@ -15025,7 +15048,7 @@ sema_ct :: scope {
         cacheKey : ?string = if cacheable then ck else null;
         savedAwait := ctx.openSets.awaitingLayout;
         ctx.openSets.awaitingLayout = false;
-        ev := Evaluator{ ctx = ctx, isGlobalInit = isGlobalInit };
+        ev := Evaluator{ ctx = ctx, isGlobalInit = isGlobalInit, foldsConstant = foldsConstant };
         defer ev.deinit();
         if cacheable {
             ev.callFrames.append(nextRootFrame(ctx, enclosingDeclName(ctx, modId, exprNode) ?? "__ct"));
@@ -16795,7 +16818,7 @@ sema_ct :: scope {
     }
 
     // The value of `nid`, a read of a part of `object`, when `object` is rooted
-    // at a module constant: the evaluator builds the constant, spreads and
+    // at a module constant: the evaluator folds the constant, spreads and
     // defaults included. A value the evaluator does not give is no error: the
     // read then lowers as a read of the constant's storage.
     private evalModuleConstPlace :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, object: ast.NodeId, nid: ast.NodeId) -> sema_ctx.ComptimeVal {
@@ -16804,7 +16827,10 @@ sema_ct :: scope {
         ctx.inTypeIntEval = false;
         defer { ctx.inTypeIntEval = savedInTypeInt; }
         savedErr := ctx.errMsg;
-        cv := evalRunGlobalInitMayDefer(ctx, modId, scopeId, nid, false);
+        savedActive := ctx.fnState.active;
+        ctx.fnState.active = false;
+        cv := evalRunOutcome(ctx, modId, scopeId, nid, false, true, true, null, true).val;
+        ctx.fnState.active = savedActive;
         if savedErr == null and ctx.errMsg != null {
             ctx.errMsg = null;
             return .none;
