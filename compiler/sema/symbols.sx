@@ -99,6 +99,12 @@ symbols :: scope {
         callable_only = 5;
     }
 
+    // One scope traversal: its row of `SymbolTable.visitStamps` and its epoch.
+    ScopeVisit :: struct {
+        depth: i64 = 0;
+        epoch: u64 = 0;
+    }
+
     LookupRes :: enum {
         found: DeclEntry;
         not_found;
@@ -169,6 +175,12 @@ symbols :: scope {
         modRootScope: List(u32) = .{};
         scopeViews: ir_types.StrMap = .{};
         activeScopeViews: List(u32) = .{};
+        // One row of stamps per nesting depth of the open scope traversals. The
+        // traversal at depth `d` has visited a scope when the scope's stamp in
+        // row `d` equals the traversal's epoch.
+        visitStamps: List(List(u64)) = .{};
+        visitDepth: i64 = 0;
+        visitEpoch: u64 = 0;
         impls: List(ImplEntry) = .{};
         frameworks: List(string) = .{};
         contextExtends: List(ContextExtendEntry) = .{};
@@ -1652,12 +1664,40 @@ symbols :: scope {
             return rawTarget;
         }
 
-        lookupSpreadAll :: (self: *SymbolTable, startScope: u32, name: string, requesterMod: ?u32, viewCtx: ?u32, stopOnOwn: bool, visited: *List(bool), hits: *List(DeclEntry), orderMod: ?u32, maxPos: u32) {
+        // Opens a traversal that has visited no scope, in the row after the
+        // open traversals, so a traversal nested in another keeps its caller's
+        // marks. Each `beginVisit` has its `endVisit`, in LIFO order.
+        beginVisit :: (self: *SymbolTable) -> ScopeVisit {
+            if self.visitDepth == self.visitStamps.len {
+                self.visitStamps.append(.{});
+            }
+            self.visitEpoch += 1;
+            v := ScopeVisit{ depth = self.visitDepth, epoch = self.visitEpoch };
+            self.visitDepth += 1;
+            return v;
+        }
+
+        endVisit :: (self: *SymbolTable) {
+            self.visitDepth -= 1;
+        }
+
+        isVisited :: (self: *SymbolTable, v: ScopeVisit, sid: u32) -> bool {
+            stamps : *List(u64) = *self.visitStamps.items[v.depth];
+            return (sid as i64) < stamps.len and stamps.items[sid as i64] == v.epoch;
+        }
+
+        // A scope made during the traversal has no stamp yet: its row grows on its first mark.
+        markVisited :: (self: *SymbolTable, v: ScopeVisit, sid: u32) {
+            stamps : *List(u64) = *self.visitStamps.items[v.depth];
+            while stamps.len <= (sid as i64) { stamps.append(0); }
+            stamps.items[sid as i64] = v.epoch;
+        }
+
+        lookupSpreadAll :: (self: *SymbolTable, startScope: u32, name: string, requesterMod: ?u32, viewCtx: ?u32, stopOnOwn: bool, visit: ScopeVisit, hits: *List(DeclEntry), orderMod: ?u32, maxPos: u32) {
             effStart := self.effectiveSpreadTarget(startScope, viewCtx);
-            while visited.len < self.scopes.len { visited.append(false); }
             if vEnv := self.scopes.items[effStart as i64].viewOfScope {
-                if visited.items[effStart as i64] { return; }
-                visited.items[effStart as i64] = true;
+                if self.isVisited(visit, effStart) { return; }
+                self.markVisited(visit, effStart);
                 vCtx := self.scopes.items[effStart as i64].viewContextScope ?? vEnv;
                 vPinned := self.scopes.items[effStart as i64].viewPinned;
                 envs := List(u32).withCapacity(4);
@@ -1710,14 +1750,13 @@ symbols :: scope {
                 ei = 0;
                 while ei < envs.len {
                     eid := envs.items[ei];
-                    while visited.len < self.scopes.len { visited.append(false); }
-                    if !visited.items[eid as i64] {
-                        visited.items[eid as i64] = true;
+                    if !self.isVisited(visit, eid) {
+                        self.markVisited(visit, eid);
                         sCount := self.scopes.items[eid as i64].spreadImports.len;
                         si : i64 = 0;
                         while si < sCount {
                             se := self.scopes.items[eid as i64].spreadImports.items[si];
-                            self.lookupSpreadAll(se.targetScope, name, requesterMod, realCtx, stopOnOwn, visited, hits, null, 0);
+                            self.lookupSpreadAll(se.targetScope, name, requesterMod, realCtx, stopOnOwn, visit, hits, null, 0);
                             si += 1;
                         }
                     }
@@ -1727,8 +1766,8 @@ symbols :: scope {
             }
 
             startEnv := self.envOf(effStart);
-            if visited.items[startEnv as i64] { return; }
-            visited.items[startEnv as i64] = true;
+            if self.isVisited(visit, startEnv) { return; }
+            self.markVisited(visit, startEnv);
             foundOwn := false;
             if idx := self.scopes.items[startEnv as i64].byName.get(name) {
                 e := self.scopes.items[startEnv as i64].entries.items[idx as i64];
@@ -1750,7 +1789,7 @@ symbols :: scope {
                             continue;
                         }
                     }
-                    self.lookupSpreadAll(se.targetScope, name, requesterMod, viewCtx, stopOnOwn, visited, hits, null, 0);
+                    self.lookupSpreadAll(se.targetScope, name, requesterMod, viewCtx, stopOnOwn, visit, hits, null, 0);
                     si += 1;
                 }
             }
@@ -1793,13 +1832,11 @@ symbols :: scope {
                 SymbolTable.appendUniqueScope(out, curEnv);
                 return;
             }
-            visited := List(bool).withCapacity(self.scopes.len);
-            defer visited.deinit();
-            i : i64 = 0;
-            while i < self.scopes.len { visited.append(false); i += 1; }
+            visit := self.beginVisit();
+            defer self.endVisit();
             hits := List(DeclEntry).withCapacity(4);
             defer hits.deinit();
-            self.lookupSpreadAll(curEnv, segs[segIdx], requesterMod, null, false, *visited, *hits, orderMod, maxPos);
+            self.lookupSpreadAll(curEnv, segs[segIdx], requesterMod, null, false, visit, *hits, orderMod, maxPos);
             hi : i64 = 0;
             while hi < hits.len {
                 if hits.items[hi].kind == .scope_d {
@@ -1909,13 +1946,11 @@ symbols :: scope {
                 }
             }
 
-            visited := List(bool).withCapacity(self.scopes.len);
-            defer visited.deinit();
-            vi : i64 = 0;
-            while vi < self.scopes.len { visited.append(false); vi += 1; }
+            visit := self.beginVisit();
+            defer self.endVisit();
             ei = 0;
             while ei < envs.len {
-                visited.items[envs.items[ei] as i64] = true;
+                self.markVisited(visit, envs.items[ei]);
                 ei += 1;
             }
             spreadHits := List(DeclEntry).withCapacity(4);
@@ -1933,7 +1968,7 @@ symbols :: scope {
                             continue;
                         }
                     }
-                    self.lookupSpreadAll(se.targetScope, name, requesterMod, realCtx, true, *visited, *spreadHits, null, 0);
+                    self.lookupSpreadAll(se.targetScope, name, requesterMod, realCtx, true, visit, *spreadHits, null, 0);
                     si += 1;
                 }
                 ei += 1;
@@ -1964,11 +1999,9 @@ symbols :: scope {
                     return .not_found;
                 }
             }
-            visited := List(bool).withCapacity(self.scopes.len);
-            defer visited.deinit();
-            i : i64 = 0;
-            while i < self.scopes.len { visited.append(false); i += 1; }
-            visited.items[env as i64] = true;
+            visit := self.beginVisit();
+            defer self.endVisit();
+            self.markVisited(visit, env);
             hits := List(DeclEntry).withCapacity(4);
             defer hits.deinit();
             sCount := self.scopes.items[env as i64].spreadImports.len;
@@ -1981,7 +2014,7 @@ symbols :: scope {
                         continue;
                     }
                 }
-                self.lookupSpreadAll(se.targetScope, name, requesterMod, env, true, *visited, *hits, null, 0);
+                self.lookupSpreadAll(se.targetScope, name, requesterMod, env, true, visit, *hits, null, 0);
                 si += 1;
             }
             match self.resolveHitsWithDomain(name, *hits, domain, visiting) {
@@ -2016,16 +2049,14 @@ symbols :: scope {
             while cur != null {
                 sid := cur?!;
                 envId := self.envOf(sid);
-                visited := List(bool).withCapacity(self.scopes.len);
-                i : i64 = 0;
-                while i < self.scopes.len { visited.append(false); i += 1; }
+                visit := self.beginVisit();
                 hits := List(DeclEntry).withCapacity(4);
-                self.lookupSpreadAll(envId, name, reqMod, scopeId, false, *visited, *hits, null, 0);
+                self.lookupSpreadAll(envId, name, reqMod, scopeId, false, visit, *hits, null, 0);
                 fCount := self.scopes.items[sid as i64].flatImports.len;
                 fi : i64 = 0;
                 while fi < fCount {
                     impScope := self.scopes.items[sid as i64].flatImports.items[fi];
-                    self.lookupSpreadAll(impScope, name, null, scopeId, false, *visited, *hits, null, 0);
+                    self.lookupSpreadAll(impScope, name, null, scopeId, false, visit, *hits, null, 0);
                     fi += 1;
                 }
                 hi : i64 = 0;
@@ -2043,7 +2074,7 @@ symbols :: scope {
                     hi += 1;
                 }
                 hits.deinit();
-                visited.deinit();
+                self.endVisit();
                 if out.len > 0 { return; }
                 cur = self.scopes.items[sid as i64].parentScope;
             }
@@ -2140,10 +2171,8 @@ symbols :: scope {
                         return .not_found;
                     }
                 }
-                visited := List(bool).withCapacity(self.scopes.len);
-                i : i64 = 0;
-                while i < self.scopes.len { visited.append(false); i += 1; }
-                visited.items[envId as i64] = true;
+                visit := self.beginVisit();
+                self.markVisited(visit, envId);
 
                 hits := List(DeclEntry).withCapacity(4);
                 if !isScopeBlock {
@@ -2157,7 +2186,7 @@ symbols :: scope {
                                 continue;
                             }
                         }
-                        self.lookupSpreadAll(se.targetScope, name, reqMod, scopeId, true, *visited, *hits, null, 0);
+                        self.lookupSpreadAll(se.targetScope, name, reqMod, scopeId, true, visit, *hits, null, 0);
                         si += 1;
                     }
                 }
@@ -2165,10 +2194,10 @@ symbols :: scope {
                 fi : i64 = 0;
                 while fi < fCount {
                     impScope := self.scopes.items[sid as i64].flatImports.items[fi];
-                    self.lookupSpreadAll(impScope, name, reqMod, scopeId, true, *visited, *hits, orderMod, maxPos);
+                    self.lookupSpreadAll(impScope, name, reqMod, scopeId, true, visit, *hits, orderMod, maxPos);
                     fi += 1;
                 }
-                visited.deinit();
+                self.endVisit();
                 if hits.len > 0 {
                     res := self.resolveHitsWithDomain(name, *hits, domain, visiting);
                     hits.deinit();
