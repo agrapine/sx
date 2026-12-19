@@ -472,10 +472,16 @@ pub const ExprTyper = struct {
                     switch (self.l.selectModuleConst(id.name)) {
                         .resolved => |sel| return sel.info.ty,
                         .none => return ci_global.ty,
-                        .own_opaque, .ambiguous => return .unresolved,
-                        .not_a_const => {},
+                        .ambiguous => return .unresolved,
+                        // An own const with no value of its own, such as an
+                        // alias of a function, is read as the functions below.
+                        .own_opaque, .not_a_const => {},
                     }
                 }
+                // A function named as a value is its signature. It answers
+                // before a same-named type, as lowering reads the name.
+                if (self.l.bareFnNameSignature(node)) |sig| return sig;
+                if (lower_template.valueType(self.l, id.name) orelse lower_template.ofComptimeParam(self.l, id.name)) |ty| return ty;
                 // A bare type name (alias like `Vec4`, struct name, or
                 // builtin primitive) referenced in expression position
                 // is a Type value — IR type `.type_value` (8-byte handle). A
@@ -484,9 +490,6 @@ pub const ExprTyper = struct {
                 if (id.is_raw) {
                     if (self.l.selectHeadType(id.name, true) == .resolved) return .type_value;
                 } else if (self.l.isKnownTypeName(id.name)) return .type_value;
-                // A function named as a value is its signature.
-                if (self.l.bareFnNameSignature(node)) |sig| return sig;
-                if (lower_template.valueType(self.l, id.name) orelse lower_template.ofComptimeParam(self.l, id.name)) |ty| return ty;
                 return .unresolved;
             },
             .type_expr => |te| {
