@@ -7,6 +7,7 @@
 @import "compiler/sema/cpu.sx";
 @import "compiler/sema/interface.sx";
 @import "compiler/sema/call.sx";
+@import "compiler/sema/coerce.sx";
 @import "compiler/sema/decl.sx";
 
 sema_ct :: scope {
@@ -404,6 +405,38 @@ sema_ct :: scope {
         raw.fields.append(slot);
     }
 
+    // A name that a branch of an if binds, and the type of its value.
+    private BranchBinding :: struct {
+        name: string;
+        ty: u32;
+    }
+
+    private StructSlotCursor :: struct {
+        posIdx: i64 = 0;
+        seenNamed: bool = false;
+    }
+
+    // The field of `structTy` that the next slot of a literal fills: a named
+    // slot fills its field, and an unnamed slot, or a shorthand slot before
+    // any named one that names no field, fills the next field in order.
+    private structSlotField :: (tt: *ir_types.TypeTable, structTy: u32, cur: *StructSlotCursor, name: ?string, shorthand: bool) -> ?i64 {
+        tr := tt.types.items[structTy as i64];
+        if nm := name {
+            k : i64 = 0;
+            while k < tr.fields.len {
+                if slice.equal(tt.getString(tr.fields.items[k].name), nm) {
+                    cur.seenNamed = true;
+                    return k;
+                }
+                k += 1;
+            }
+            if !shorthand or cur.seenNamed { return null; }
+        }
+        if cur.posIdx >= tr.fields.len { return null; }
+        cur.posIdx += 1;
+        return cur.posIdx - 1;
+    }
+
     // The storage cell that the members of a value of union type `unionTy`
     // share holds a value of member `held`. `bytes` hold the union's bytes,
     // except those of the held member, which its value gives. `parked` keeps
@@ -505,6 +538,20 @@ sema_ct :: scope {
     private StaticFailableShape :: struct {
         isFailable: bool = false;
         valSlots: i64 = 0;
+    }
+
+    // An integer tree whose leaves are untyped literals and constants. A
+    // `shift` tree holds a shift with an untyped left operand and a typed
+    // count: it takes the integer type of its destination (specs.md, Common type).
+    private UntypedIntTree :: enum u8 {
+        none = 0;
+        constant = 1;
+        shift = 2;
+    }
+
+    private ShiftCounts :: struct {
+        vals: List(EvalVal) = .{};
+        next: i64 = 0;
     }
 
     ByteSpanPlace :: struct {
@@ -764,6 +811,31 @@ sema_ct :: scope {
         modId: u32 = 0;
         scopeId: u32 = 0;
         nodeId: ast.NodeId = 0;
+    }
+
+    private peelOptionals :: (tt: *ir_types.TypeTable, ty: u32) -> u32 {
+        cur := ty;
+        while tt.kindOf(cur) == .optional { cur = tt.types.items[cur as i64].elemTy; }
+        return cur;
+    }
+
+    private seqElemTy :: (tt: *ir_types.TypeTable, ty: u32) -> ?u32 {
+        k := tt.kindOf(ty);
+        if k == .array or k == .vector or k == .slice { return tt.types.items[ty as i64].elemTy; }
+        return null;
+    }
+
+    // The statement that gives the value of `nid`: the last statement of a
+    // block, through nested blocks.
+    private valueTail :: (tree: *ast.Ast, nid: ast.NodeId) -> ast.NodeId {
+        match tree.nodes.items[nid as i64].data {
+            case .block: |bIdx| {
+                bk := tree.blocks.items[bIdx as i64];
+                if bk.stmts.len == 0 { return nid; }
+                return valueTail(tree, tree.nodeIds.items[(bk.stmts.start + bk.stmts.len - 1) as i64]);
+            }
+            else: return nid;
+        }
     }
 
     private isValUnsigned :: (tt: *ir_types.TypeTable, v: EvalVal) -> bool {
@@ -3596,6 +3668,50 @@ sema_ct :: scope {
             }
         }
 
+        // The type of the member of `aggTy` that the next slot of a literal
+        // fills, after the slots `prior`.
+        literalMemberTy :: (self: *Evaluator, aggTy: u32, prior: []FieldSlot, name: ?string, shorthand: bool) -> ?u32 {
+            tt := *self.ctx.irMod.types;
+            ak := tt.kindOf(aggTy);
+            if ak == .struct_ty {
+                cur := StructSlotCursor{};
+                pi : i64 = 0;
+                while pi < prior.len {
+                    _ = structSlotField(tt, aggTy, *cur, prior[pi].name, prior[pi].shorthand);
+                    pi += 1;
+                }
+                fi := structSlotField(tt, aggTy, *cur, name, shorthand) ?? return null;
+                return tt.types.items[aggTy as i64].fields.items[fi].ty;
+            }
+            if ak == .union_ty {
+                nm := name ?? return null;
+                if mi := sema_types.findUnionField(tt, aggTy, nm) { return tt.types.items[aggTy as i64].fields.items[mi as i64].ty; }
+                pf := sema_types.findPromotedUnionField(tt, aggTy, nm) ?? return null;
+                return pf.subTy;
+            }
+            if name == null { return seqElemTy(tt, aggTy); }
+            return null;
+        }
+
+        // The element type that array type `te` names, also with an inferred
+        // length. A type that does not resolve leaves no error.
+        arrayHeadElemTy :: (self: *Evaluator, modId: u32, scopeId: u32, te: ast.NodeId) -> ?u32 {
+            tree := self.ctx.treeOf(modId);
+            tt := *self.ctx.irMod.types;
+            savedErr := self.ctx.errMsg;
+            res : ?u32 = null;
+            match tree.nodes.items[te as i64].data {
+                case .array_type_expr: |idx| {
+                    res = sema_types.resolveConcreteType(self.ctx, modId, scopeId, tree.arrayTypeExprs.items[idx as i64].element_type, *self.currentSubst);
+                }
+                else: {
+                    if t := sema_types.resolveConcreteType(self.ctx, modId, scopeId, te, *self.currentSubst) { res = seqElemTy(tt, t); }
+                }
+            }
+            self.ctx.errMsg = savedErr;
+            return res;
+        }
+
         coerceStructVal :: (self: *Evaluator, v: EvalVal, dstTy: u32) -> EvalVal {
             tt := *self.ctx.irMod.types;
             tr := tt.types.items[dstTy as i64];
@@ -3605,34 +3721,13 @@ sema_ct :: scope {
                 }
             }
             out := self.makeDefaultStructVal(dstTy);
-            posIdx : i64 = 0;
-            seenNamed := false;
+            fields := tt.types.items[dstTy as i64].fields;
+            cur := StructSlotCursor{};
             fi : i64 = 0;
             while fi < v.fields.len {
                 fs := v.fields.items[fi];
-                targetIdx : ?i64 = null;
-                if fnm := fs.name {
-                    k : i64 = 0;
-                    while k < tr.fields.len {
-                        if slice.equal(tt.getString(tr.fields.items[k].name), fnm) {
-                            targetIdx = k;
-                            seenNamed = true;
-                            break;
-                        }
-                        k += 1;
-                    }
-                    if targetIdx == null and fs.shorthand and !seenNamed and posIdx < tr.fields.len {
-                        targetIdx = posIdx;
-                        posIdx += 1;
-                    }
-                } else {
-                    if posIdx < tr.fields.len {
-                        targetIdx = posIdx;
-                        posIdx += 1;
-                    }
-                }
-                if ti := targetIdx {
-                    fTy := tr.fields.items[ti].ty;
+                if ti := structSlotField(tt, dstTy, *cur, fs.name, fs.shorthand) {
+                    fTy := fields.items[ti].ty;
                     if from := fs.spreadTy {
                         if self.foldsConstant and !sema_decl.spreadConversionFolds(tt, from, fTy) {
                             self.errMsg = concat("cannot implicitly convert '", concat(tt.formatTypeName(from), concat("' to '", concat(tt.formatTypeName(fTy), "'"))));
@@ -5452,6 +5547,16 @@ sema_ct :: scope {
                     return null;
                 }
                 case .deref_expr: |inner| {
+                    if pc := self.peekPlaceCell(modId, inner, env) {
+                        pv := self.cells.items[pc];
+                        if pv.kind == .ptr_v and pv.typeId == null and !pv.boolVal {
+                            if pv.cellId < 0 or pv.cellId >= self.cells.len { return null; }
+                            if mt := self.viewMemberTy(pv.unionView, pv.cellId) { return mt; }
+                            target := self.cells.items[pv.cellId];
+                            if target.kind == .ptr_v and target.typeId == null { return null; }
+                            return self.inferValTypeId(target);
+                        }
+                    }
                     pt := self.peekValType(modId, scopeId, inner, env) ?? return null;
                     if tt.kindOf(pt) == .pointer { return tt.types.items[pt as i64].elemTy; }
                     return null;
@@ -5459,6 +5564,23 @@ sema_ct :: scope {
                 else: {}
             }
             return self.resolveStaticValType(modId, scopeId, nid, env);
+        }
+
+        // The cell of place `nid`: a local, or the target of a single-item
+        // pointer that a place holds outside a union view. Nothing in `nid` is
+        // evaluated.
+        peekPlaceCell :: (self: *Evaluator, modId: u32, nid: ast.NodeId, env: *List(Binding)) -> ?i64 {
+            tree := self.ctx.treeOf(modId);
+            match tree.nodes.items[nid as i64].data {
+                case .identifier: |idIdx| return Evaluator.lookupVar(env, tree.identifiers.items[idIdx as i64].name);
+                case .deref_expr: |inner| {
+                    pc := self.peekPlaceCell(modId, inner, env) ?? return null;
+                    pv := self.cells.items[pc];
+                    if pv.kind != .ptr_v or pv.boolVal or pv.unionView != null or pv.cellId < 0 or pv.cellId >= self.cells.len { return null; }
+                    return pv.cellId;
+                }
+                else: return null;
+            }
         }
 
         propertyAccessors :: (self: *Evaluator, sMod: u32, sNode: ast.NodeId, field: string) -> PropertyAccessors {
@@ -6207,7 +6329,9 @@ sema_ct :: scope {
                         case .pointer_type_expr: |_| { wantPtr = true; }
                         else: {}
                     }
+                    argDstTy : ?u32 = null;
                     if pTy := sema_types.resolveConcreteType(self.ctx, fnModId, fnScopeId, p.type_expr, *calleeSub) {
+                        argDstTy = pTy;
                         pk := self.ctx.irMod.types.kindOf(pTy);
                         if pk == .any_ty { wantAny = true; }
                         if isInterfaceType(*self.ctx.irMod.types, pTy) { wantIface = true; }
@@ -6264,7 +6388,7 @@ sema_ct :: scope {
                             argCell = self.allocCell(self.cloneVal(er.val));
                         }
                     } else {
-                        er := self.evalNode(callModId, callScopeId, argExpr, callerEnv);
+                        er := self.evalNodeTo(callModId, callScopeId, argExpr, callerEnv, argDstTy);
                         if er.flow != .normal { return er; }
                         argCell = self.allocCell(self.cloneVal(er.val));
                     }
@@ -6413,7 +6537,7 @@ sema_ct :: scope {
             ownsFrame := !inlinesAtCall(fnTree, fd);
             if ownsFrame { self.callFrames.append(dispName); }
             self.cpuCallDepth += 1;
-            res := self.evalNode(fnModId, fnScopeId, fd.body, *fnEnv);
+            res := self.evalNodeTo(fnModId, fnScopeId, fd.body, *fnEnv, retTyOpt);
             self.cpuCallDepth -= 1;
             if ownsFrame { self.callFrames.len -= 1; }
             self.provenPresent.deinit();
@@ -6528,7 +6652,7 @@ sema_ct :: scope {
             ir_types.appendI64(*frameBuf, bodySpan.col as i64);
             self.callFrames.append(frameBuf.items);
             self.cpuCallDepth += 1;
-            res := self.evalNode(lamVal.structModId, lamVal.structScopeId, lam.body, *fnEnv);
+            res := self.evalNodeTo(lamVal.structModId, lamVal.structScopeId, lam.body, *fnEnv, retTyOpt);
             self.cpuCallDepth -= 1;
             self.callFrames.len -= 1;
             self.provenPresent.deinit();
@@ -10388,6 +10512,233 @@ sema_ct :: scope {
             }
         }
 
+        // A binding of `env` is typed, also where it shadows an untyped constant.
+        untypedIntTree :: (self: *Evaluator, modId: u32, scopeId: u32, nid: ast.NodeId, env: *List(Binding)) -> UntypedIntTree {
+            tree := self.ctx.treeOf(modId);
+            match tree.nodes.items[nid as i64].data {
+                case .int_literal: |_| return .constant;
+                case .char_literal: |_| return .constant;
+                case .identifier: |idx| {
+                    if Evaluator.lookupVar(env, tree.identifiers.items[idx as i64].name) != null { return .none; }
+                    savedActive := self.ctx.fnState.active;
+                    self.ctx.fnState.active = false;
+                    kind := sema_coerce.untypedExprKind(self.ctx, modId, scopeId, nid);
+                    self.ctx.fnState.active = savedActive;
+                    if kind == .untyped_int { return .constant; }
+                    return .none;
+                }
+                case .unary_op: |idx| {
+                    uo := tree.unaryOps.items[idx as i64];
+                    if uo.op == .negate or uo.op == .bit_not { return self.untypedIntTree(modId, scopeId, uo.operand, env); }
+                    return .none;
+                }
+                case .binary_op: |idx| {
+                    bo := tree.binaryOps.items[idx as i64];
+                    if bo.op == .shl or bo.op == .shr {
+                        lk := self.untypedIntTree(modId, scopeId, bo.lhs, env);
+                        if lk != .constant { return lk; }
+                        if self.untypedIntTree(modId, scopeId, bo.rhs, env) == .constant { return .constant; }
+                        return .shift;
+                    }
+                    if bo.op == .add or bo.op == .sub or bo.op == .mul or bo.op == .div or bo.op == .mod or bo.op == .bit_and or bo.op == .bit_or or bo.op == .bit_xor {
+                        lk := self.untypedIntTree(modId, scopeId, bo.lhs, env);
+                        rk := self.untypedIntTree(modId, scopeId, bo.rhs, env);
+                        if lk == .none or rk == .none { return .none; }
+                        if lk == .shift or rk == .shift { return .shift; }
+                        return .constant;
+                    }
+                    return .none;
+                }
+                else: return .none;
+            }
+        }
+
+        untypedShiftDst :: (self: *Evaluator, modId: u32, scopeId: u32, nid: ast.NodeId, env: *List(Binding), dstTy: ?u32) -> ?u32 {
+            tt := *self.ctx.irMod.types;
+            dt := dstTy ?? return null;
+            cur := peelOptionals(tt, dt);
+            if !tt.isInt(cur) { return null; }
+            if self.untypedIntTree(modId, scopeId, nid, env) != .shift { return null; }
+            return cur;
+        }
+
+        shiftPeerTy :: (self: *Evaluator, op: ast.BinOp, peer: EvalVal) -> ?u32 {
+            tt := *self.ctx.irMod.types;
+            cur := peer.typeId ?? return null;
+            if op == .eq or op == .neq or op == .lt or op == .lte or op == .gt or op == .gte { cur = peelOptionals(tt, cur); }
+            if tt.isInt(cur) { return cur; }
+            if tt.kindOf(cur) == .vector {
+                el := tt.types.items[cur as i64].elemTy;
+                if tt.isInt(el) { return el; }
+            }
+            return null;
+        }
+
+        // `acc` met with the integer type of `peer`, a branch of an if or a
+        // match, when its type is known without evaluation. An `xx` branch
+        // takes `castTy`, the type of a cast that reaches the merge.
+        mergePeerTy :: (self: *Evaluator, modId: u32, scopeId: u32, peer: ast.NodeId, env: *List(Binding), castTy: ?u32, acc: ?u32) -> ?u32 {
+            tt := *self.ctx.irMod.types;
+            tree := self.ctx.treeOf(modId);
+            tail := valueTail(tree, peer);
+            pt : ?u32 = null;
+            match tree.nodes.items[tail as i64].data {
+                case .unary_op: |idx| {
+                    if tree.unaryOps.items[idx as i64].op == .xx_op { pt = castTy; }
+                }
+                else: {}
+            }
+            if pt == null {
+                if self.untypedIntTree(modId, scopeId, tail, env) != .none { return acc; }
+                pt = self.peekValType(modId, scopeId, tail, env);
+            }
+            found := pt ?? return acc;
+            cur := peelOptionals(tt, found);
+            if !tt.isInt(cur) { return acc; }
+            a := acc ?? return cur;
+            return sema_types.commonNumericType(tt, a, cur);
+        }
+
+        // The type of a typed `other` branch beside `branch`, the branch of an
+        // if that runs, for an untyped shift value of `branch` when the if has
+        // no destination or a cast's. `other` sees `otherBind` as a cell that
+        // holds only its type: the peek reads no value.
+        ifBranchPeerTy :: (self: *Evaluator, modId: u32, scopeId: u32, branch: ast.NodeId, other: ?ast.NodeId, otherBind: ?BranchBinding, env: *List(Binding), dstTy: ?u32, castDst: bool) -> ?u32 {
+            if dstTy != null and !castDst { return null; }
+            peer := other ?? return null;
+            if self.untypedIntTree(modId, scopeId, valueTail(self.ctx.treeOf(modId), branch), env) != .shift { return null; }
+            mark := env.len;
+            if ob := otherBind { env.append(Binding{ name = ob.name, cellId = self.allocCell(EvalVal{ typeId = ob.ty }) }); }
+            peerTy := self.mergePeerTy(modId, scopeId, peer, env, if castDst then dstTy else null, null);
+            while env.len > mark { _ = env.pop(); }
+            return peerTy;
+        }
+
+        // Evaluates a branch of an if or a match at the type `peerTy` of its
+        // typed peer branches, or else at `dstTy`.
+        evalBranch :: (self: *Evaluator, modId: u32, scopeId: u32, branch: ast.NodeId, env: *List(Binding), dstTy: ?u32, castDst: bool, peerTy: ?u32) -> EvalResult {
+            if t := peerTy { return self.evalNodeIn(modId, scopeId, branch, env, t, false); }
+            return self.evalNodeIn(modId, scopeId, branch, env, dstTy, castDst);
+        }
+
+        // The payload type of `val`, the optional value of `nid`.
+        optPayloadTy :: (self: *Evaluator, modId: u32, scopeId: u32, val: EvalVal, nid: ast.NodeId, env: *List(Binding)) -> ?u32 {
+            tt := *self.ctx.irMod.types;
+            optTy : ?u32 = val.typeId;
+            if optTy == null { optTy = self.peekValType(modId, scopeId, nid, env); }
+            ot := optTy ?? return null;
+            if tt.kindOf(ot) != .optional { return null; }
+            return tt.types.items[ot as i64].elemTy;
+        }
+
+        // The type of the typed arms beside arm `taken` of the match arms
+        // `arms` on `subj`, for an untyped shift value of arm `taken` when the
+        // match has no destination or a cast's. The capture of an arm is a
+        // cell that holds only its type: the peek reads no value.
+        matchArmPeerTy :: (self: *Evaluator, modId: u32, scopeId: u32, arms: ast.SliceRange, taken: u32, subj: EvalVal, env: *List(Binding), dstTy: ?u32, castDst: bool) -> ?u32 {
+            if dstTy != null and !castDst { return null; }
+            tree := self.ctx.treeOf(modId);
+            if self.untypedIntTree(modId, scopeId, valueTail(tree, tree.matchArms.items[(arms.start + taken) as i64].body), env) != .shift { return null; }
+            peerTy : ?u32 = null;
+            ai : u32 = 0;
+            while ai < arms.len {
+                if ai != taken {
+                    arm := tree.matchArms.items[(arms.start + ai) as i64];
+                    mark := env.len;
+                    if cname := arm.capture {
+                        if !slice.equal(cname, "_") {
+                            if ct := self.matchCaptureTy(modId, subj, arm.pattern) { env.append(Binding{ name = cname, cellId = self.allocCell(EvalVal{ typeId = ct }) }); }
+                        }
+                    }
+                    peerTy = self.mergePeerTy(modId, scopeId, arm.body, env, if castDst then dstTy else null, peerTy);
+                    while env.len > mark { _ = env.pop(); }
+                }
+                ai += 1;
+            }
+            return peerTy;
+        }
+
+        // The type of the capture of a match arm with pattern `pat`, or of
+        // the else arm, on `subj`, when it is known without evaluation.
+        matchCaptureTy :: (self: *Evaluator, modId: u32, subj: EvalVal, pat: ?ast.NodeId) -> ?u32 {
+            if subj.kind == .any_v or subj.kind == .err_v or subj.kind == .type_v { return null; }
+            tt := *self.ctx.irMod.types;
+            tid := subj.typeId ?? return null;
+            p := pat ?? return tid;
+            if subj.kind == .enum_v {
+                match self.ctx.treeOf(modId).nodes.items[p as i64].data {
+                    case .enum_literal: |vname| {
+                        vi := sema_types.findEnumVariant(tt, tid, vname) ?? return null;
+                        pay := tt.types.items[tid as i64].variants.items[vi as i64].payload;
+                        if pay == ir_types.TYPE_VOID { return tid; }
+                        return pay;
+                    }
+                    else: {}
+                }
+            }
+            return tid;
+        }
+
+        evalUntypedShiftTree :: (self: *Evaluator, modId: u32, scopeId: u32, nid: ast.NodeId, env: *List(Binding), ty: u32) -> EvalResult {
+            counts := ShiftCounts{};
+            defer counts.vals.deinit();
+            if stop := self.evalShiftCounts(modId, scopeId, nid, env, *counts) { return stop; }
+            return self.foldUntypedIntTree(modId, scopeId, nid, env, ty, *counts);
+        }
+
+        // Evaluates the shift counts of an untyped integer tree in source order.
+        evalShiftCounts :: (self: *Evaluator, modId: u32, scopeId: u32, nid: ast.NodeId, env: *List(Binding), counts: *ShiftCounts) -> ?EvalResult {
+            tree := self.ctx.treeOf(modId);
+            match tree.nodes.items[nid as i64].data {
+                case .unary_op: |idx| return self.evalShiftCounts(modId, scopeId, tree.unaryOps.items[idx as i64].operand, env, counts);
+                case .binary_op: |idx| {
+                    bo := tree.binaryOps.items[idx as i64];
+                    if stop := self.evalShiftCounts(modId, scopeId, bo.lhs, env, counts) { return stop; }
+                    if bo.op == .shl or bo.op == .shr {
+                        r := self.evalNode(modId, scopeId, bo.rhs, env);
+                        if r.flow != .normal { return r; }
+                        counts.vals.append(r.val);
+                        return null;
+                    }
+                    return self.evalShiftCounts(modId, scopeId, bo.rhs, env, counts);
+                }
+                else: return null;
+            }
+        }
+
+        // Folds an untyped integer tree with the counts of `evalShiftCounts`.
+        // Its literal and constant leaves take `ty`.
+        foldUntypedIntTree :: (self: *Evaluator, modId: u32, scopeId: u32, nid: ast.NodeId, env: *List(Binding), ty: ?u32, counts: *ShiftCounts) -> EvalResult {
+            tree := self.ctx.treeOf(modId);
+            match tree.nodes.items[nid as i64].data {
+                case .unary_op: |idx| {
+                    uo := tree.unaryOps.items[idx as i64];
+                    r := self.foldUntypedIntTree(modId, scopeId, uo.operand, env, ty, counts);
+                    if r.flow != .normal { return r; }
+                    return self.evalUnaryVal(uo.op, r.val);
+                }
+                case .binary_op: |idx| {
+                    bo := tree.binaryOps.items[idx as i64];
+                    lr := self.foldUntypedIntTree(modId, scopeId, bo.lhs, env, ty, counts);
+                    if lr.flow != .normal { return lr; }
+                    if bo.op == .shl or bo.op == .shr {
+                        count := counts.vals.items[counts.next];
+                        counts.next += 1;
+                        return self.evalBinaryVals(bo.op, lr.val, count);
+                    }
+                    rr := self.foldUntypedIntTree(modId, scopeId, bo.rhs, env, ty, counts);
+                    if rr.flow != .normal { return rr; }
+                    return self.evalBinaryVals(bo.op, lr.val, rr.val);
+                }
+                else: {
+                    r := self.evalNode(modId, scopeId, nid, env);
+                    if r.flow != .normal { return r; }
+                    t := ty ?? return r;
+                    return EvalResult{ val = evalCastVal(self.ctx, r.val, t) };
+                }
+            }
+        }
+
         evalBinaryVals :: (self: *Evaluator, op: ast.BinOp, lhs: EvalVal, rhs: EvalVal) -> EvalResult {
             tt := *self.ctx.irMod.types;
             lhsIsVec := lhs.kind == .agg_v and lhs.typeId != null and tt.kindOf(lhs.typeId?!) == .vector;
@@ -10467,7 +10818,7 @@ sema_ct :: scope {
                         case .sub: return EvalResult{ val = EvalVal{ kind = .float_v, floatVal = (lf32 - rf32) as f64, typeId = ir_types.TYPE_F32 } };
                         case .mul: return EvalResult{ val = EvalVal{ kind = .float_v, floatVal = (lf32 * rf32) as f64, typeId = ir_types.TYPE_F32 } };
                         case .div: return EvalResult{ val = EvalVal{ kind = .float_v, floatVal = (lf32 / rf32) as f64, typeId = ir_types.TYPE_F32 } };
-                        case .mod: return EvalResult{ val = EvalVal{ kind = .float_v, floatVal = (lf32 - sema_math.truncF32(lf32 / rf32) * rf32) as f64, typeId = ir_types.TYPE_F32 } };
+                        case .mod: return EvalResult{ val = EvalVal{ kind = .float_v, floatVal = (lf32 % rf32) as f64, typeId = ir_types.TYPE_F32 } };
                         case .lt: return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = lf32 < rf32, typeId = ir_types.TYPE_BOOL } };
                         case .lte: return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = lf32 <= rf32, typeId = ir_types.TYPE_BOOL } };
                         case .gt: return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = lf32 > rf32, typeId = ir_types.TYPE_BOOL } };
@@ -10483,7 +10834,7 @@ sema_ct :: scope {
                     case .sub: return EvalResult{ val = EvalVal{ kind = .float_v, floatVal = lf - rf, typeId = ir_types.TYPE_F64 } };
                     case .mul: return EvalResult{ val = EvalVal{ kind = .float_v, floatVal = lf * rf, typeId = ir_types.TYPE_F64 } };
                     case .div: return EvalResult{ val = EvalVal{ kind = .float_v, floatVal = lf / rf, typeId = ir_types.TYPE_F64 } };
-                    case .mod: return EvalResult{ val = EvalVal{ kind = .float_v, floatVal = lf - sema_math.truncF64(lf / rf) * rf, typeId = ir_types.TYPE_F64 } };
+                    case .mod: return EvalResult{ val = EvalVal{ kind = .float_v, floatVal = lf % rf, typeId = ir_types.TYPE_F64 } };
                     case .lt: return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = lf < rf, typeId = ir_types.TYPE_BOOL } };
                     case .lte: return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = lf <= rf, typeId = ir_types.TYPE_BOOL } };
                     case .gt: return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = lf > rf, typeId = ir_types.TYPE_BOOL } };
@@ -10497,13 +10848,16 @@ sema_ct :: scope {
 
             lu := isValUnsigned(tt, lhs);
             ru := isValUnsigned(tt, rhs);
-            useUns := lu or ru;
+            useUns := lu;
             resTy : ?u32 = lhs.typeId;
-            if resTy == null { resTy = rhs.typeId; }
-            if lhs.typeId != null and rhs.typeId != null {
-                if tt.isInt(lhs.typeId?!) and tt.isInt(rhs.typeId?!) {
-                    resTy = sema_types.commonNumericType(tt, lhs.typeId?!, rhs.typeId?!);
-                    useUns = tt.isUnsigned(resTy?!);
+            if op != .shl and op != .shr {
+                useUns = lu or ru;
+                if resTy == null { resTy = rhs.typeId; }
+                if lhs.typeId != null and rhs.typeId != null {
+                    if tt.isInt(lhs.typeId?!) and tt.isInt(rhs.typeId?!) {
+                        resTy = sema_types.commonNumericType(tt, lhs.typeId?!, rhs.typeId?!);
+                        useUns = tt.isUnsigned(resTy?!);
+                    }
                 }
             }
             lv := lhs.intVal;
@@ -11926,10 +12280,29 @@ sema_ct :: scope {
         }
 
         evalNode :: (self: *Evaluator, modId: u32, scopeId: u32, nid: ast.NodeId, env: *List(Binding)) -> EvalResult {
+            return self.evalNodeTo(modId, scopeId, nid, env, null);
+        }
+
+        // `dstTy` is the type of the place that receives the value. An untyped
+        // shift tree takes its integer type.
+        evalNodeTo :: (self: *Evaluator, modId: u32, scopeId: u32, nid: ast.NodeId, env: *List(Binding), dstTy: ?u32) -> EvalResult {
+            return self.evalNodeIn(modId, scopeId, nid, env, dstTy, false);
+        }
+
+        // With `castDst`, `dstTy` is the type of a cast whose operand holds
+        // `nid` as a block tail or a branch. It types an `xx` and a literal
+        // there, but an untyped integer value takes its default type, which
+        // the cast converts (specs.md, Type Inference).
+        evalNodeIn :: (self: *Evaluator, modId: u32, scopeId: u32, nid: ast.NodeId, env: *List(Binding), dstTy: ?u32, castDst: bool) -> EvalResult {
             self.steps += 1;
             if self.steps > self.maxSteps {
                 self.errMsg = "@run exceeded evaluation step limit";
                 return EvalResult{ flow = .failed };
+            }
+            if !castDst {
+                if intTy := self.untypedShiftDst(modId, scopeId, nid, env, dstTy) {
+                    return self.evalUntypedShiftTree(modId, scopeId, nid, env, intTy);
+                }
             }
             tree := self.ctx.treeOf(modId);
             nd := tree.nodes.items[nid as i64].data;
@@ -12340,6 +12713,11 @@ sema_ct :: scope {
                         self.cells.items[pl].intVal -= 1;
                         return EvalResult{ val = self.cells.items[pl] };
                     }
+                    if uo.op == .xx_op {
+                        if intTy := self.untypedShiftDst(modId, scopeId, uo.operand, env, dstTy) {
+                            return self.evalUntypedShiftTree(modId, scopeId, uo.operand, env, intTy);
+                        }
+                    }
                     r := self.evalNode(modId, scopeId, uo.operand, env);
                     if r.flow != .normal { return r; }
                     return self.evalUnaryVal(uo.op, r.val);
@@ -12387,8 +12765,26 @@ sema_ct :: scope {
                         match tree.nodes.items[bo.lhs as i64].data { case .null_literal: { lhsIsNull = true; } else: {} }
                         match tree.nodes.items[bo.rhs as i64].data { case .null_literal: { rhsIsNull = true; } else: {} }
                     }
+                    takesPeer := bo.op == .add or bo.op == .sub or bo.op == .mul or bo.op == .div or bo.op == .mod or bo.op == .bit_and or bo.op == .bit_or or bo.op == .bit_xor or bo.op == .eq or bo.op == .neq or bo.op == .lt or bo.op == .lte or bo.op == .gt or bo.op == .gte;
+                    if takesPeer and !rhsIsNull and self.untypedIntTree(modId, scopeId, bo.lhs, env) == .shift and self.untypedIntTree(modId, scopeId, bo.rhs, env) == .none {
+                        counts := ShiftCounts{};
+                        defer counts.vals.deinit();
+                        if stop := self.evalShiftCounts(modId, scopeId, bo.lhs, env, *counts) { return stop; }
+                        prr := self.evalNode(modId, scopeId, bo.rhs, env);
+                        if prr.flow != .normal { return prr; }
+                        plr := self.foldUntypedIntTree(modId, scopeId, bo.lhs, env, self.shiftPeerTy(bo.op, prr.val), *counts);
+                        if plr.flow != .normal { return plr; }
+                        return self.evalBinaryVals(bo.op, plr.val, prr.val);
+                    }
                     lr := if rhsIsNull then self.evalNodeForOpt(modId, scopeId, bo.lhs, env) else self.evalNode(modId, scopeId, bo.lhs, env);
                     if lr.flow != .normal { return lr; }
+                    if takesPeer and !lhsIsNull and self.untypedIntTree(modId, scopeId, bo.rhs, env) == .shift {
+                        if peerTy := self.shiftPeerTy(bo.op, lr.val) {
+                            prr := self.evalUntypedShiftTree(modId, scopeId, bo.rhs, env, peerTy);
+                            if prr.flow != .normal { return prr; }
+                            return self.evalBinaryVals(bo.op, lr.val, prr.val);
+                        }
+                    }
                     rr := if lhsIsNull then self.evalNodeForOpt(modId, scopeId, bo.rhs, env) else self.evalNode(modId, scopeId, bo.rhs, env);
                     if rr.flow != .normal { return rr; }
                     return self.evalBinaryVals(bo.op, lr.val, rr.val);
@@ -12437,7 +12833,7 @@ sema_ct :: scope {
                             }
                             else: {}
                         }
-                        r := self.evalNode(modId, scopeId, sn, env);
+                        r := self.evalNodeIn(modId, scopeId, sn, env, if si + 1 == bk.stmts.len then dstTy else null, castDst);
                         if r.flow != .normal {
                             outRes = r;
                             hasEarly = true;
@@ -12514,7 +12910,7 @@ sema_ct :: scope {
                                                         }
                                                     }
                                                 } else {
-                                                    vr := self.evalNode(modId, scopeId, fin.value, env);
+                                                    vr := self.evalNodeTo(modId, scopeId, fin.value, env, curFieldVal.typeId);
                                                     if vr.flow != .normal { return vr; }
                                                     nv := self.cloneVal(vr.val);
                                                     if ft := curFieldVal.typeId {
@@ -12605,7 +13001,7 @@ sema_ct :: scope {
                                 }
                             }
                             if !borrowed {
-                                r := self.evalNode(modId, scopeId, valNode, env);
+                                r := self.evalNodeTo(modId, scopeId, valNode, env, annTyOpt);
                                 if r.flow != .normal { return r; }
                                 v = self.cloneVal(r.val);
                             }
@@ -12812,7 +13208,11 @@ sema_ct :: scope {
                         }
                         else: {}
                     }
-                    vr := self.evalNode(modId, scopeId, asg.value, env);
+                    valDst : ?u32 = null;
+                    if asg.op != .shl_assign and asg.op != .shr_assign and self.untypedIntTree(modId, scopeId, asg.value, env) == .shift {
+                        valDst = self.peekValType(modId, scopeId, asg.target, env);
+                    }
+                    vr := self.evalNodeTo(modId, scopeId, asg.value, env, valDst);
                     if vr.flow != .normal { return vr; }
                     access : GlobalAccess = if asg.op == .assign then .write else .addr;
                     tgt : PlaceTarget = .invalid;
@@ -12992,7 +13392,7 @@ sema_ct :: scope {
                                 return EvalResult{ val = b, flow = .returned };
                             }
                         }
-                        r := self.evalNode(modId, scopeId, vn, env);
+                        r := self.evalNodeTo(modId, scopeId, vn, env, self.currentRetTy);
                         if r.flow != .normal { return r; }
                         return EvalResult{ val = r.val, flow = .returned };
                     }
@@ -13041,21 +13441,27 @@ sema_ct :: scope {
                 case .continue_expr: return EvalResult{ flow = .continued };
                 case .if_expr: |idx| {
                     ie := tree.ifExprs.items[idx as i64];
+                    branchDst := if ie.else_branch != null then dstTy else null;
                     if bname := ie.binding_name {
                         cr := self.evalNodeForOpt(modId, scopeId, ie.condition, env);
                         if cr.flow != .normal { return cr; }
                         if cr.val.kind == .opt_v and cr.val.boolVal {
+                            thenPeer := self.ifBranchPeerTy(modId, scopeId, ie.then_branch, ie.else_branch, null, env, branchDst, castDst);
                             mark := env.len;
                             if !slice.equal(bname, "_") {
                                 cid := self.allocCell(self.cloneVal(self.cells.items[cr.val.cellId]));
                                 env.append(Binding{ name = bname, cellId = cid });
                             }
-                            tr := self.evalNode(modId, scopeId, ie.then_branch, env);
+                            tr := self.evalBranch(modId, scopeId, ie.then_branch, env, branchDst, castDst, thenPeer);
                             while env.len > mark { _ = env.pop(); }
                             return tr;
                         }
                         if eb := ie.else_branch {
-                            return self.evalNode(modId, scopeId, eb, env);
+                            thenBind : ?BranchBinding = null;
+                            if !slice.equal(bname, "_") {
+                                if pt := self.optPayloadTy(modId, scopeId, cr.val, ie.condition, env) { thenBind = BranchBinding{ name = bname, ty = pt }; }
+                            }
+                            return self.evalBranch(modId, scopeId, eb, env, branchDst, castDst, self.ifBranchPeerTy(modId, scopeId, eb, ie.then_branch, thenBind, env, branchDst, castDst));
                         }
                         return EvalResult{ val = EvalVal{ kind = .void_v } };
                     }
@@ -13067,7 +13473,7 @@ sema_ct :: scope {
                     if self.isTruthy(cr.val) {
                         pi : i64 = 0;
                         while pi < proof.presentOnTrue.len { self.provenPresent.append(proof.presentOnTrue.items[pi]); pi += 1; }
-                        tr := self.evalNode(modId, scopeId, ie.then_branch, env);
+                        tr := self.evalBranch(modId, scopeId, ie.then_branch, env, branchDst, castDst, self.ifBranchPeerTy(modId, scopeId, ie.then_branch, ie.else_branch, null, env, branchDst, castDst));
                         while self.provenPresent.len > presMark { _ = self.provenPresent.pop(); }
                         if tr.flow == .normal {
                             if eb := ie.else_branch {
@@ -13082,7 +13488,7 @@ sema_ct :: scope {
                     if eb := ie.else_branch {
                         pi : i64 = 0;
                         while pi < proof.presentOnFalse.len { self.provenPresent.append(proof.presentOnFalse.items[pi]); pi += 1; }
-                        er := self.evalNode(modId, scopeId, eb, env);
+                        er := self.evalBranch(modId, scopeId, eb, env, branchDst, castDst, self.ifBranchPeerTy(modId, scopeId, eb, ie.then_branch, null, env, branchDst, castDst));
                         while self.provenPresent.len > presMark { _ = self.provenPresent.pop(); }
                         if er.flow == .normal and stmtAlwaysDiverges(tree, ie.then_branch) {
                             pi = 0;
@@ -13110,13 +13516,14 @@ sema_ct :: scope {
                         arm := tree.matchArms.items[(me.arms.start + ai) as i64];
                         if pat := arm.pattern {
                             if capVal := self.evalMatchPatternHit(modId, scopeId, subj, pat, env) {
+                                armPeer := self.matchArmPeerTy(modId, scopeId, me.arms, ai, subj, env, dstTy, castDst);
                                 mark := env.len;
                                 if cname := arm.capture {
                                     if !slice.equal(cname, "_") {
                                         env.append(Binding{ name = cname, cellId = self.allocCell(capVal) });
                                     }
                                 }
-                                br := self.evalNode(modId, scopeId, arm.body, env);
+                                br := self.evalBranch(modId, scopeId, arm.body, env, dstTy, castDst, armPeer);
                                 while env.len > mark { _ = env.pop(); }
                                 return br;
                             }
@@ -13127,13 +13534,14 @@ sema_ct :: scope {
                     }
                     if ea := elseArmIdx {
                         arm := tree.matchArms.items[(me.arms.start + ea) as i64];
+                        armPeer := self.matchArmPeerTy(modId, scopeId, me.arms, ea, subj, env, dstTy, castDst);
                         mark := env.len;
                         if cname := arm.capture {
                             if !slice.equal(cname, "_") {
                                 env.append(Binding{ name = cname, cellId = self.allocCell(self.cloneVal(subj)) });
                             }
                         }
-                        br := self.evalNode(modId, scopeId, arm.body, env);
+                        br := self.evalBranch(modId, scopeId, arm.body, env, dstTy, castDst, armPeer);
                         while env.len > mark { _ = env.pop(); }
                         return br;
                     }
@@ -13156,14 +13564,13 @@ sema_ct :: scope {
                     nc := tree.nullCoalesces.items[idx as i64];
                     lr := self.evalNodeForOpt(modId, scopeId, nc.lhs, env);
                     if lr.flow != .normal { return lr; }
-                    if lr.val.kind == .opt_v {
-                        if lr.val.boolVal {
-                            return EvalResult{ val = self.cloneVal(self.cells.items[lr.val.cellId]) };
-                        }
-                        return self.evalNode(modId, scopeId, nc.rhs, env);
+                    if lr.val.kind == .opt_v and lr.val.boolVal {
+                        return EvalResult{ val = self.cloneVal(self.cells.items[lr.val.cellId]) };
                     }
-                    if lr.val.kind == .null_v {
-                        return self.evalNode(modId, scopeId, nc.rhs, env);
+                    if lr.val.kind == .opt_v or lr.val.kind == .null_v {
+                        fallbackDst := self.optPayloadTy(modId, scopeId, lr.val, nc.lhs, env);
+                        if fallbackDst == null { fallbackDst = dstTy; }
+                        return self.evalNodeTo(modId, scopeId, nc.rhs, env, fallbackDst);
                     }
                     self.errMsg = "@run: '??' requires an optional left operand";
                     return EvalResult{ flow = .failed };
@@ -13401,6 +13808,17 @@ sema_ct :: scope {
                         }
                     }
 
+                    memberAggTy := targetTyOpt;
+                    memberElemTy : ?u32 = null;
+                    if inferredArrHead {
+                        memberElemTy = self.arrayHeadElemTy(modId, scopeId, sl.type_expr?!);
+                    } else if sl.type_expr == null and sl.struct_name == null {
+                        if d := dstTy { memberAggTy = peelOptionals(*self.ctx.irMod.types, d); }
+                    }
+                    if at := memberAggTy {
+                        if self.ctx.irMod.types.kindOf(at) == .struct_ty { _ = self.ensureStructFieldsReady(at); }
+                    }
+
                     raw := EvalVal{
                         kind = .agg_v,
                         braceLitSite = sema_ctx.SourceSite{ modId = modId, nid = nid },
@@ -13431,7 +13849,9 @@ sema_ct :: scope {
                                         raw.braceNamedLoc = ErrLoc{ modId = modId, line = nsp.line, col = nsp.col };
                                     }
                                 }
-                                vr := self.evalNode(modId, scopeId, fin.value, env);
+                                fieldDst := memberElemTy;
+                                if at := memberAggTy { fieldDst = self.literalMemberTy(at, raw.fields.items, fin.name, fin.was_shorthand); }
+                                vr := self.evalNodeTo(modId, scopeId, fin.value, env, fieldDst);
                                 if vr.flow != .normal { return vr; }
                                 putFieldSlot(*raw, FieldSlot{ name = fin.name, cellId = self.allocCell(self.cloneVal(vr.val)), shorthand = fin.was_shorthand });
                             }
@@ -13654,6 +14074,11 @@ sema_ct :: scope {
                             isArrayHead = self.ctx.irMod.types.kindOf(dt) == .array;
                         }
                     }
+                    memberElemTy : ?u32 = null;
+                    if inferredArrHead { memberElemTy = self.arrayHeadElemTy(modId, scopeId, jux.expr); }
+                    if at := targetTyOpt {
+                        if self.ctx.irMod.types.kindOf(at) == .struct_ty { _ = self.ensureStructFieldsReady(at); }
+                    }
                     match tree.nodes.items[jux.block as i64].data {
                         case .block: |bkIdx| {
                             bk := tree.blocks.items[bkIdx as i64];
@@ -13681,7 +14106,9 @@ sema_ct :: scope {
                                             }
                                             if raw.braceNamedLoc == null { raw.braceNamedLoc = loc; }
                                         }
-                                        vr := self.evalNode(modId, scopeId, asg.value, env);
+                                        fieldDst : ?u32 = null;
+                                        if at := targetTyOpt { fieldDst = self.literalMemberTy(at, raw.fields.items, fname, false); }
+                                        vr := self.evalNodeTo(modId, scopeId, asg.value, env, fieldDst);
                                         if vr.flow != .normal { return vr; }
                                         putFieldSlot(*raw, FieldSlot{ name = fname, cellId = self.allocCell(self.cloneVal(vr.val)) });
                                     }
@@ -13697,7 +14124,9 @@ sema_ct :: scope {
                                         }
                                     }
                                     else: {
-                                        vr := self.evalNode(modId, scopeId, sn, env);
+                                        elemDst := memberElemTy;
+                                        if at := targetTyOpt { elemDst = self.literalMemberTy(at, raw.fields.items, null, false); }
+                                        vr := self.evalNodeTo(modId, scopeId, sn, env, elemDst);
                                         if vr.flow != .normal { return vr; }
                                         raw.fields.append(FieldSlot{ name = null, cellId = self.allocCell(self.cloneVal(vr.val)) });
                                     }
@@ -13758,6 +14187,12 @@ sema_ct :: scope {
                 }
                 case .array_literal: |idx| {
                     al := tree.arrayLiterals.items[idx as i64];
+                    elemDst : ?u32 = null;
+                    if te := al.type_expr {
+                        elemDst = self.arrayHeadElemTy(modId, scopeId, te);
+                    } else if d := dstTy {
+                        elemDst = seqElemTy(*self.ctx.irMod.types, peelOptionals(*self.ctx.irMod.types, d));
+                    }
                     out := EvalVal{ kind = .agg_v };
                     ei : u32 = 0;
                     while ei < al.elements.len {
@@ -13793,7 +14228,7 @@ sema_ct :: scope {
                             ei += 1;
                             continue;
                         }
-                        vr := self.evalNode(modId, scopeId, en, env);
+                        vr := self.evalNodeTo(modId, scopeId, en, env, elemDst);
                         if vr.flow != .normal { return vr; }
                         out.elems.append(self.allocCell(self.cloneVal(vr.val)));
                         ei += 1;
@@ -14402,7 +14837,13 @@ sema_ct :: scope {
                             if b := self.evalBorrowingCast(modId, scopeId, ce.operand, dt, env) { return b; }
                         }
                     }
-                    r := self.evalNode(modId, scopeId, ce.operand, env);
+                    castTy : ?u32 = if ce.is_checked then null else dstTyOpt;
+                    r := EvalResult{};
+                    if shiftTy := self.untypedShiftDst(modId, scopeId, ce.operand, env, castTy) {
+                        r = self.evalUntypedShiftTree(modId, scopeId, ce.operand, env, shiftTy);
+                    } else {
+                        r = self.evalNodeIn(modId, scopeId, ce.operand, env, castTy, true);
+                    }
                     if r.flow != .normal { return r; }
                     dstTy := dstTyOpt ?? return r;
                     tt := *self.ctx.irMod.types;
@@ -17349,7 +17790,7 @@ sema_ct :: scope {
                                     case .sub: return .float_v(lf - rf);
                                     case .mul: return .float_v(lf * rf);
                                     case .div: return .float_v(lf / rf);
-                                    case .mod: return .float_v(lf - sema_math.truncF64(lf / rf) * rf);
+                                    case .mod: return .float_v(lf % rf);
                                     case .lt: return .bool_v(lf < rf);
                                     case .lte: return .bool_v(lf <= rf);
                                     case .gt: return .bool_v(lf > rf);
@@ -17364,7 +17805,7 @@ sema_ct :: scope {
                                     case .sub: return .f32_v(lf32 - rf32);
                                     case .mul: return .f32_v(lf32 * rf32);
                                     case .div: return .f32_v(lf32 / rf32);
-                                    case .mod: return .f32_v(lf32 - sema_math.truncF32(lf32 / rf32) * rf32);
+                                    case .mod: return .f32_v(lf32 % rf32);
                                     case .lt: return .bool_v(lf32 < rf32);
                                     case .lte: return .bool_v(lf32 <= rf32);
                                     case .gt: return .bool_v(lf32 > rf32);
@@ -17424,7 +17865,7 @@ sema_ct :: scope {
                                     case .sub: return .f32_v(lf32 - rf32);
                                     case .mul: return .f32_v(lf32 * rf32);
                                     case .div: return .f32_v(lf32 / rf32);
-                                    case .mod: return .f32_v(lf32 - sema_math.truncF32(lf32 / rf32) * rf32);
+                                    case .mod: return .f32_v(lf32 % rf32);
                                     case .lt: return .bool_v(lf32 < rf32);
                                     case .lte: return .bool_v(lf32 <= rf32);
                                     case .gt: return .bool_v(lf32 > rf32);
@@ -17447,7 +17888,7 @@ sema_ct :: scope {
                                 case .sub: return .float_v(lf - rf);
                                 case .mul: return .float_v(lf * rf);
                                 case .div: return .float_v(lf / rf);
-                                case .mod: return .float_v(lf - sema_math.truncF64(lf / rf) * rf);
+                                case .mod: return .float_v(lf % rf);
                                 case .lt: return .bool_v(lf < rf);
                                 case .lte: return .bool_v(lf <= rf);
                                 case .gt: return .bool_v(lf > rf);
@@ -17472,7 +17913,7 @@ sema_ct :: scope {
                                 case .sub: return .f32_v(lf32 - rf32);
                                 case .mul: return .f32_v(lf32 * rf32);
                                 case .div: return .f32_v(lf32 / rf32);
-                                case .mod: return .f32_v(lf32 - sema_math.truncF32(lf32 / rf32) * rf32);
+                                case .mod: return .f32_v(lf32 % rf32);
                                 case .lt: return .bool_v(lf32 < rf32);
                                 case .lte: return .bool_v(lf32 <= rf32);
                                 case .gt: return .bool_v(lf32 > rf32);
