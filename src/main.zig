@@ -130,7 +130,10 @@ pub fn runCommand(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]co
                 std.debug.print("error: --sysroot requires a value\n", .{});
                 std.process.exit(1);
             }
-            target_config.sysroot = args[i];
+            target_config.setSysroot(io, args[i]) catch {
+                std.debug.print("error: --sysroot '{s}' is not a directory\n", .{args[i]});
+                std.process.exit(1);
+            };
         } else if (std.mem.eql(u8, arg, "--bundle")) {
             i += 1;
             if (i >= args.len) {

@@ -202,7 +202,10 @@ pub fn run(
                 std.debug.print("error: --sysroot requires a value\n", .{});
                 return error.CompileError;
             }
-            target_config.sysroot = raw_args[i];
+            target_config.setSysroot(io, raw_args[i]) catch {
+                std.debug.print("error: --sysroot '{s}' is not a directory\n", .{raw_args[i]});
+                return error.CompileError;
+            };
         } else if (std.mem.startsWith(u8, arg, "-L")) {
             if (arg.len > 2) {
                 try lib_paths.append(allocator, arg[2..]);
