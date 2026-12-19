@@ -1102,6 +1102,10 @@ def sweep_classify(tools, category, name, src, exp_dir):
     # program of it, so no link or C source of the program takes part.
     compile_flags = target_flags({**cfg, "target": triple})
 
+    def reference_front():
+        return tools.run([tools.reference, "ir-bin", "--target", f"{tools.cpu()}-linux", src,
+                          "-o", os.path.join(tools.oracle_dir, key + ".front.sir")])
+
     restriction = None
     if r.returncode != 0:
         native_err = first_line(r.stderr)
@@ -1113,12 +1117,15 @@ def sweep_classify(tools, category, name, src, exp_dir):
             # The reference reports some errors of a source after ir-bin. Its
             # failure is the error of the example unless the expected files
             # hold a valid program, which it then does not build for Linux.
-            ref_front = tools.run([tools.reference, "ir-bin", "--target", f"{tools.cpu()}-linux", src,
-                                   "-o", os.path.join(tools.oracle_dir, key + ".front.sir")])
-            if ref_front.returncode != 0 or (exp_rc != 0 and exp_err):
+            if reference_front().returncode != 0 or (exp_rc != 0 and exp_err):
                 return outcome("reject", code=r.returncode)
         boot_front = tools.run([tools.sx_boot, "ir-bin", "--arch", tools.arch, src, "-o", elf + ".sir"])
         if boot_front.returncode != 0:
+            # `sx build` loads modules/build.sx and the modules it imports,
+            # and ir-bin does not: the reference build can accept a source
+            # that both ir-bin frontends reject.
+            if ref.returncode == 0 and reference_front().returncode != 0:
+                return outcome("reject", code=r.returncode)
             return outcome("false_reject", first_line(boot_front.stderr) or native_err, boot_front.returncode)
         if ref.returncode != 0:
             return outcome("skip", f"the reference does not build it for {triple}")
@@ -1375,6 +1382,9 @@ def self_test(args):
         check(o.kind == "reject", "the sweep counts a source that both compilers reject")
         o = sweep("reject-valid", "cimport/links-two-definitions-of-one-c-symbol.sx")
         check(o.kind == "reject", "an error that the reference reports after ir-bin is a rejection of both compilers")
+        o = sweep("native-reject", "diagnostics/reads-the-host-cpu-whole.sx")
+        check(o.kind == "reject",
+              "a source that the reference build accepts and both ir-bin frontends reject is a rejection of both compilers")
         o = sweep("native-reject", "basic/runs-on-another-host-only.sx")
         check(o.kind == "skip" and o.detail == "windows-host only", "the sweep skips a host-gated example with its reason")
         o = sweep("none", "basic/runs-on-another-host-only.sx")
