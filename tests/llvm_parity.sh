@@ -458,7 +458,8 @@ for diag_src in \
     examples/diagnostics/a-member-the-comptime-scope-does-not-declare-is-an-error.sx \
     examples/diagnostics/a-convert-call-evaluated-at-compile-time-takes-at-most-three-arguments.sx \
     examples/diagnostics/a-compile-time-argument-that-names-a-run-time-local-does-not-read-the-module-constant-of-that-name.sx \
-    examples/diagnostics/a-local-constant-that-reads-a-run-time-local-has-no-value-at-compile-time.sx; do
+    examples/diagnostics/a-local-constant-that-reads-a-run-time-local-has-no-value-at-compile-time.sx \
+    examples/diagnostics/a-write-through-a-string-member-of-a-module-constant-is-rejected.sx; do
     set +e
     zig_diag="$("$SX_BIN" ir-bin --target aarch64-apple-macos "$diag_src" -o "$work/boot_diag.sir" 2>&1 | \
         awk '/^error: /{msg=substr($0,8)} /^  --> /{print substr($0,7) ": error: " msg}')"
