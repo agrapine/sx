@@ -411,6 +411,32 @@ sema_ct :: scope {
         ty: u32;
     }
 
+    private StructSlotCursor :: struct {
+        posIdx: i64 = 0;
+        seenNamed: bool = false;
+    }
+
+    // The field of `structTy` that the next slot of a literal fills: a named
+    // slot fills its field, and an unnamed slot, or a shorthand slot before
+    // any named one that names no field, fills the next field in order.
+    private structSlotField :: (tt: *ir_types.TypeTable, structTy: u32, cur: *StructSlotCursor, name: ?string, shorthand: bool) -> ?i64 {
+        tr := tt.types.items[structTy as i64];
+        if nm := name {
+            k : i64 = 0;
+            while k < tr.fields.len {
+                if slice.equal(tt.getString(tr.fields.items[k].name), nm) {
+                    cur.seenNamed = true;
+                    return k;
+                }
+                k += 1;
+            }
+            if !shorthand or cur.seenNamed { return null; }
+        }
+        if cur.posIdx >= tr.fields.len { return null; }
+        cur.posIdx += 1;
+        return cur.posIdx - 1;
+    }
+
     // The storage cell that the members of a value of union type `unionTy`
     // share holds a value of member `held`. `bytes` hold the union's bytes,
     // except those of the held member, which its value gives. `parked` keeps
@@ -791,6 +817,12 @@ sema_ct :: scope {
         cur := ty;
         while tt.kindOf(cur) == .optional { cur = tt.types.items[cur as i64].elemTy; }
         return cur;
+    }
+
+    private seqElemTy :: (tt: *ir_types.TypeTable, ty: u32) -> ?u32 {
+        k := tt.kindOf(ty);
+        if k == .array or k == .vector or k == .slice { return tt.types.items[ty as i64].elemTy; }
+        return null;
     }
 
     // The statement that gives the value of `nid`: the last statement of a
@@ -3636,6 +3668,50 @@ sema_ct :: scope {
             }
         }
 
+        // The type of the member of `aggTy` that the next slot of a literal
+        // fills, after the slots `prior`.
+        literalMemberTy :: (self: *Evaluator, aggTy: u32, prior: []FieldSlot, name: ?string, shorthand: bool) -> ?u32 {
+            tt := *self.ctx.irMod.types;
+            ak := tt.kindOf(aggTy);
+            if ak == .struct_ty {
+                cur := StructSlotCursor{};
+                pi : i64 = 0;
+                while pi < prior.len {
+                    _ = structSlotField(tt, aggTy, *cur, prior[pi].name, prior[pi].shorthand);
+                    pi += 1;
+                }
+                fi := structSlotField(tt, aggTy, *cur, name, shorthand) ?? return null;
+                return tt.types.items[aggTy as i64].fields.items[fi].ty;
+            }
+            if ak == .union_ty {
+                nm := name ?? return null;
+                if mi := sema_types.findUnionField(tt, aggTy, nm) { return tt.types.items[aggTy as i64].fields.items[mi as i64].ty; }
+                pf := sema_types.findPromotedUnionField(tt, aggTy, nm) ?? return null;
+                return pf.subTy;
+            }
+            if name == null { return seqElemTy(tt, aggTy); }
+            return null;
+        }
+
+        // The element type that array type `te` names, also with an inferred
+        // length. A type that does not resolve leaves no error.
+        arrayHeadElemTy :: (self: *Evaluator, modId: u32, scopeId: u32, te: ast.NodeId) -> ?u32 {
+            tree := self.ctx.treeOf(modId);
+            tt := *self.ctx.irMod.types;
+            savedErr := self.ctx.errMsg;
+            res : ?u32 = null;
+            match tree.nodes.items[te as i64].data {
+                case .array_type_expr: |idx| {
+                    res = sema_types.resolveConcreteType(self.ctx, modId, scopeId, tree.arrayTypeExprs.items[idx as i64].element_type, *self.currentSubst);
+                }
+                else: {
+                    if t := sema_types.resolveConcreteType(self.ctx, modId, scopeId, te, *self.currentSubst) { res = seqElemTy(tt, t); }
+                }
+            }
+            self.ctx.errMsg = savedErr;
+            return res;
+        }
+
         coerceStructVal :: (self: *Evaluator, v: EvalVal, dstTy: u32) -> EvalVal {
             tt := *self.ctx.irMod.types;
             tr := tt.types.items[dstTy as i64];
@@ -3645,34 +3721,13 @@ sema_ct :: scope {
                 }
             }
             out := self.makeDefaultStructVal(dstTy);
-            posIdx : i64 = 0;
-            seenNamed := false;
+            fields := tt.types.items[dstTy as i64].fields;
+            cur := StructSlotCursor{};
             fi : i64 = 0;
             while fi < v.fields.len {
                 fs := v.fields.items[fi];
-                targetIdx : ?i64 = null;
-                if fnm := fs.name {
-                    k : i64 = 0;
-                    while k < tr.fields.len {
-                        if slice.equal(tt.getString(tr.fields.items[k].name), fnm) {
-                            targetIdx = k;
-                            seenNamed = true;
-                            break;
-                        }
-                        k += 1;
-                    }
-                    if targetIdx == null and fs.shorthand and !seenNamed and posIdx < tr.fields.len {
-                        targetIdx = posIdx;
-                        posIdx += 1;
-                    }
-                } else {
-                    if posIdx < tr.fields.len {
-                        targetIdx = posIdx;
-                        posIdx += 1;
-                    }
-                }
-                if ti := targetIdx {
-                    fTy := tr.fields.items[ti].ty;
+                if ti := structSlotField(tt, dstTy, *cur, fs.name, fs.shorthand) {
+                    fTy := fields.items[ti].ty;
                     if from := fs.spreadTy {
                         if self.foldsConstant and !sema_decl.spreadConversionFolds(tt, from, fTy) {
                             self.errMsg = concat("cannot implicitly convert '", concat(tt.formatTypeName(from), concat("' to '", concat(tt.formatTypeName(fTy), "'"))));
@@ -12799,7 +12854,7 @@ sema_ct :: scope {
                                                         }
                                                     }
                                                 } else {
-                                                    vr := self.evalNode(modId, scopeId, fin.value, env);
+                                                    vr := self.evalNodeTo(modId, scopeId, fin.value, env, curFieldVal.typeId);
                                                     if vr.flow != .normal { return vr; }
                                                     nv := self.cloneVal(vr.val);
                                                     if ft := curFieldVal.typeId {
@@ -13694,6 +13749,17 @@ sema_ct :: scope {
                         }
                     }
 
+                    memberAggTy := targetTyOpt;
+                    memberElemTy : ?u32 = null;
+                    if inferredArrHead {
+                        memberElemTy = self.arrayHeadElemTy(modId, scopeId, sl.type_expr?!);
+                    } else if sl.type_expr == null and sl.struct_name == null {
+                        if d := dstTy { memberAggTy = peelOptionals(*self.ctx.irMod.types, d); }
+                    }
+                    if at := memberAggTy {
+                        if self.ctx.irMod.types.kindOf(at) == .struct_ty { _ = self.ensureStructFieldsReady(at); }
+                    }
+
                     raw := EvalVal{
                         kind = .agg_v,
                         braceLitSite = sema_ctx.SourceSite{ modId = modId, nid = nid },
@@ -13724,7 +13790,9 @@ sema_ct :: scope {
                                         raw.braceNamedLoc = ErrLoc{ modId = modId, line = nsp.line, col = nsp.col };
                                     }
                                 }
-                                vr := self.evalNode(modId, scopeId, fin.value, env);
+                                fieldDst := memberElemTy;
+                                if at := memberAggTy { fieldDst = self.literalMemberTy(at, raw.fields.items, fin.name, fin.was_shorthand); }
+                                vr := self.evalNodeTo(modId, scopeId, fin.value, env, fieldDst);
                                 if vr.flow != .normal { return vr; }
                                 putFieldSlot(*raw, FieldSlot{ name = fin.name, cellId = self.allocCell(self.cloneVal(vr.val)), shorthand = fin.was_shorthand });
                             }
@@ -13947,6 +14015,11 @@ sema_ct :: scope {
                             isArrayHead = self.ctx.irMod.types.kindOf(dt) == .array;
                         }
                     }
+                    memberElemTy : ?u32 = null;
+                    if inferredArrHead { memberElemTy = self.arrayHeadElemTy(modId, scopeId, jux.expr); }
+                    if at := targetTyOpt {
+                        if self.ctx.irMod.types.kindOf(at) == .struct_ty { _ = self.ensureStructFieldsReady(at); }
+                    }
                     match tree.nodes.items[jux.block as i64].data {
                         case .block: |bkIdx| {
                             bk := tree.blocks.items[bkIdx as i64];
@@ -13974,7 +14047,9 @@ sema_ct :: scope {
                                             }
                                             if raw.braceNamedLoc == null { raw.braceNamedLoc = loc; }
                                         }
-                                        vr := self.evalNode(modId, scopeId, asg.value, env);
+                                        fieldDst : ?u32 = null;
+                                        if at := targetTyOpt { fieldDst = self.literalMemberTy(at, raw.fields.items, fname, false); }
+                                        vr := self.evalNodeTo(modId, scopeId, asg.value, env, fieldDst);
                                         if vr.flow != .normal { return vr; }
                                         putFieldSlot(*raw, FieldSlot{ name = fname, cellId = self.allocCell(self.cloneVal(vr.val)) });
                                     }
@@ -13990,7 +14065,9 @@ sema_ct :: scope {
                                         }
                                     }
                                     else: {
-                                        vr := self.evalNode(modId, scopeId, sn, env);
+                                        elemDst := memberElemTy;
+                                        if at := targetTyOpt { elemDst = self.literalMemberTy(at, raw.fields.items, null, false); }
+                                        vr := self.evalNodeTo(modId, scopeId, sn, env, elemDst);
                                         if vr.flow != .normal { return vr; }
                                         raw.fields.append(FieldSlot{ name = null, cellId = self.allocCell(self.cloneVal(vr.val)) });
                                     }
@@ -14051,6 +14128,12 @@ sema_ct :: scope {
                 }
                 case .array_literal: |idx| {
                     al := tree.arrayLiterals.items[idx as i64];
+                    elemDst : ?u32 = null;
+                    if te := al.type_expr {
+                        elemDst = self.arrayHeadElemTy(modId, scopeId, te);
+                    } else if d := dstTy {
+                        elemDst = seqElemTy(*self.ctx.irMod.types, peelOptionals(*self.ctx.irMod.types, d));
+                    }
                     out := EvalVal{ kind = .agg_v };
                     ei : u32 = 0;
                     while ei < al.elements.len {
@@ -14086,7 +14169,7 @@ sema_ct :: scope {
                             ei += 1;
                             continue;
                         }
-                        vr := self.evalNode(modId, scopeId, en, env);
+                        vr := self.evalNodeTo(modId, scopeId, en, env, elemDst);
                         if vr.flow != .normal { return vr; }
                         out.elems.append(self.allocCell(self.cloneVal(vr.val)));
                         ei += 1;
