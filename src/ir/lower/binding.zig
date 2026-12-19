@@ -26,23 +26,35 @@ pub fn runtimeBinding(self: *Lowering, name: []const u8) ?FuncId {
 }
 
 fn resolveBinding(self: *Lowering, b: runtime_bindings.Binding) ?FuncId {
-    if (self.program_index.lookup(.function, b.name)) |fd| {
+    if (b.scope.len == 0) if (self.program_index.lookup(.function, b.name)) |fd| {
         if (ownerAuthored(self, b.module, fd.body.source_file orelse self.main_file)) {
             self.lazyLowerFunction(b.name);
             return self.resolveFuncByName(b.name);
         }
-    }
-    // The bare name is another module's; the owner's declaration gets its own slot.
+    };
+    // The bare name is another module's, or a scope's; the owner's declaration gets its own slot.
     const module_decls = self.program_index.decl_table orelse return null;
     for (module_decls.environments.items) |env| {
         const path = env.source;
+        if (!sameScopePath(env.scope_path, b.scope)) continue;
         if (!ownerAuthored(self, b.module, path)) continue;
         const id = env.names.get(b.name) orelse return null;
+        // A module that only an unselected `inline if` group imports is loaded, and its declarations are never scanned.
+        const node = self.program_index.declaration(id).node orelse return null;
+        if (!self.scanned_decls.contains(node)) return null;
         const raw = module_decls.get(id).ref orelse return null;
         const fd = lower_decl.fnDeclOfRaw(raw) orelse return null;
         return self.bareAuthorFuncId(fd, b.name, path);
     }
     return null;
+}
+
+fn sameScopePath(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |left, right| {
+        if (!std.mem.eql(u8, left, right)) return false;
+    }
+    return true;
 }
 
 /// The `Frame` declared in trace.sx's `trace` scope, the type

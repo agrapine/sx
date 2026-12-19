@@ -25,6 +25,7 @@ const ErrorFlow = @import("../error_flow.zig").ErrorFlow;
 const semantic_diagnostics = @import("../semantic_diagnostics.zig");
 const source_site = @import("../../source_site.zig");
 const contracts = @import("../../contracts.zig");
+const runtime_bindings = @import("../runtime_bindings.zig");
 const cpu_features = @import("../../cpu_features.zig");
 
 const TypeId = types.TypeId;
@@ -6521,6 +6522,7 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
             self.current_ctx_ref = self.builder.emit(.{ .global_addr = dctx_gi.id }, self.module.types.ptrTo(.void));
         }
     }
+    emitStartBindings(self, fd, name);
 
     const saved_pcr = self.pending_callable_return;
     const saved_fcr = self.fixed_callable_ret;
@@ -6703,6 +6705,7 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
             self.current_ctx_ref = self.builder.emit(.{ .global_addr = dctx_gi.id }, self.module.types.ptrTo(.void));
         }
     }
+    emitStartBindings(self, fd, name);
 
     const saved_pcr = self.pending_callable_return;
     const saved_fcr = self.fixed_callable_ret;
@@ -6720,6 +6723,19 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
 
     self.builder.finalize();
     self.localBodyEnded(func_id, name);
+}
+
+/// At the top of the entry `main`, a call to each start binding of a module
+/// the program holds.
+fn emitStartBindings(self: *Lowering, fd: *const ast.FnDecl, name: []const u8) void {
+    if (!std.mem.eql(u8, name, "main") or !isExportedEntryFunc(self, fd, name)) return;
+    for (runtime_bindings.entries) |b| {
+        if (!b.start) continue;
+        const fid = self.runtimeBinding(b.name) orelse continue;
+        const callee = self.module.getFunction(fid);
+        const args: []const Ref = if (callee.has_implicit_ctx) self.alloc.dupe(Ref, &.{self.current_ctx_ref}) catch unreachable else &.{};
+        _ = self.builder.emit(.{ .call = .{ .callee = fid, .args = args } }, callee.ret);
+    }
 }
 
 /// The return-position callable binder `fd`'s body hands back a value for: a
