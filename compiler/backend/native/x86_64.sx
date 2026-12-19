@@ -403,6 +403,24 @@ x86_64 :: scope {
             }
         }
 
+        // An integer whose width is below its storage: an arithmetic result must
+        // wrap to the width before it is stored.
+        isNarrowStorage :: (self: *Emitter, ty: u32, size: i64) -> bool {
+            tr : *sir.TypeRec = *self.m.types.items[ty];
+            return (tr.kind == .signed or tr.kind == .unsigned) and tr.intWidth < size * 8;
+        }
+
+        // `op [rdi], reg` at `size` bytes (1, 2, 4 or 8): `op8` is the opcode of the
+        // byte form, `op8 + 1` the opcode of the wider forms.
+        emitRmwRdi :: (self: *Emitter, lock: bool, twoByte: bool, op8: u8, reg: u8, size: i64) {
+            if lock { self.b(0xF0); }
+            if size == 2 { self.b(0x66); }
+            if size >= 8 { self.rex(1, reg >> 3, 0, 0); }
+            if twoByte { self.b(0x0F); }
+            self.b(if size == 1 then op8 else op8 + 1);
+            self.modrm(0, reg, RDI);
+        }
+
         // Load scalar ref into `dst` (normalized to 64 bits for integers).
         loadScalarRef :: (self: *Emitter, fl: *layout.FrameLayout, dst: u8, r: u32) {
             off := -(fl.refOffs.items[r] as i32);
@@ -413,6 +431,19 @@ x86_64 :: scope {
         storeScalarRef :: (self: *Emitter, fl: *layout.FrameLayout, r: u32, src: u8) {
             off := -(fl.refOffs.items[r] as i32);
             self.storeRbp(off, src);
+        }
+
+        // Write the value of ref `r`, of type `ty` and `size` bytes, to [RDI] in the
+        // form memory holds; clobbers RAX, RCX, RSI and RDI.
+        storeRefRdi :: (self: *Emitter, fl: *layout.FrameLayout, r: u32, ty: u32, size: i64) {
+            if layout.isScalarMemSize(size) {
+                self.loadScalarRef(fl, RAX, r);
+                self.storageWordRax(ty);
+                self.storeMem(RDI, RAX, size);
+            } else {
+                self.leaRbp(RSI, -(fl.refOffs.items[r] as i32));
+                self.emitCopyBytes(size);
+            }
         }
 
         // Emit standard Linux syscall wrapper (reads args from [rbp+16..], sets errno on error).
@@ -2440,14 +2471,7 @@ x86_64 :: scope {
                 vSz := sir.typeSize(self.m, valTy);
                 if vSz > 0 {
                     self.loadScalarRef(fl, RDI, ins.a);
-                    if layout.isScalarMemSize(vSz) {
-                        self.loadScalarRef(fl, RAX, ins.b);
-                        self.storageWordRax(valTy);
-                        self.storeMem(RDI, RAX, vSz);
-                    } else {
-                        self.leaRbp(RSI, -(fl.refOffs.items[ins.b] as i32));
-                        self.emitCopyBytes(vSz);
-                    }
+                    self.storeRefRdi(fl, ins.b, valTy, vSz);
                 }
                 if op == .atomic_store {
                     self.b(0x0F); self.b(0xAE); self.b(0xF0); // mfence
@@ -2455,37 +2479,55 @@ x86_64 :: scope {
             } else if op == .atomic_rmw {
                 vTy := ins.optTy ?? ty;
                 vSz := sir.typeSize(self.m, vTy);
-                self.b(0x0F); self.b(0xAE); self.b(0xF0); // mfence
-                self.loadScalarRef(fl, RDI, ins.a);
-                self.loadMem(RAX, RDI, vSz);
-                self.normalizeScalarRax(vTy);
-                self.storeScalarRef(fl, rIdx, RAX); // result is old value
-                self.loadScalarRef(fl, RAX, ins.b);
-                self.normalizeScalarRax(vTy);
-                self.movReg(RCX, RAX);
-                self.loadScalarRef(fl, RAX, rIdx);
                 if k := ins.rmwKind {
-                    match k {
-                        case .add: { self.b(0x48); self.b(0x01); self.b(0xC8); }
-                        case .sub: { self.b(0x48); self.b(0x29); self.b(0xC8); }
-                        case .bit_and: { self.b(0x48); self.b(0x21); self.b(0xC8); }
-                        case .bit_or: { self.b(0x48); self.b(0x09); self.b(0xC8); }
-                        case .bit_xor: { self.b(0x48); self.b(0x31); self.b(0xC8); }
-                        case .min: {
-                            self.b(0x48); self.b(0x39); self.b(0xC8); // cmp rax, rcx
-                            self.b(0x48); self.b(0x0F); self.b(if sir.isSignedInt(self.m, vTy) then 0x4F else 0x47); self.b(0xC1);
+                    narrow := self.isNarrowStorage(vTy, vSz);
+                    self.loadScalarRef(fl, RDI, ins.a);
+                    self.loadScalarRef(fl, RAX, ins.b);
+                    if k == .xchg {
+                        self.storageWordRax(vTy);
+                        self.emitRmwRdi(false, false, 0x86, RAX, vSz); // xchg [rdi], rax
+                    } else if (k == .add or k == .sub) and !narrow {
+                        if k == .sub {
+                            self.b(0x48); self.b(0xF7); self.b(0xD8); // neg rax
                         }
-                        case .max: {
-                            self.b(0x48); self.b(0x39); self.b(0xC8); // cmp rax, rcx
-                            self.b(0x48); self.b(0x0F); self.b(if sir.isSignedInt(self.m, vTy) then 0x4C else 0x42); self.b(0xC1);
+                        self.emitRmwRdi(true, true, 0xC0, RAX, vSz); // lock xadd [rdi], rax
+                    } else {
+                        self.movReg(RCX, RAX);
+                        self.loadMem(RAX, RDI, vSz);
+                        // rax holds the storage word in memory, zero-extended: the comparand.
+                        loopAt := self.code.len;
+                        self.movReg(RDX, RAX);
+                        self.normalizeScalarRax(vTy);
+                        match k {
+                            case .add: { self.b(0x48); self.b(0x01); self.b(0xC8); }
+                            case .sub: { self.b(0x48); self.b(0x29); self.b(0xC8); }
+                            case .bit_and: { self.b(0x48); self.b(0x21); self.b(0xC8); }
+                            case .bit_or: { self.b(0x48); self.b(0x09); self.b(0xC8); }
+                            case .bit_xor: { self.b(0x48); self.b(0x31); self.b(0xC8); }
+                            case .min: {
+                                self.b(0x48); self.b(0x39); self.b(0xC8); // cmp rax, rcx
+                                self.b(0x48); self.b(0x0F); self.b(if sir.isSignedInt(self.m, vTy) then 0x4F else 0x47); self.b(0xC1);
+                            }
+                            case .max: {
+                                self.b(0x48); self.b(0x39); self.b(0xC8); // cmp rax, rcx
+                                self.b(0x48); self.b(0x0F); self.b(if sir.isSignedInt(self.m, vTy) then 0x4C else 0x42); self.b(0xC1);
+                            }
+                            case .xchg: {}
                         }
-                        case .xchg: self.movReg(RAX, RCX);
+                        if narrow {
+                            self.normalizeScalarRax(vTy);
+                            self.storageWordRax(vTy);
+                        }
+                        self.b(0x48); self.b(0x92); // xchg rax, rdx
+                        self.emitRmwRdi(true, true, 0xB0, RDX, vSz); // lock cmpxchg [rdi], rdx
+                        self.b(0x0F); self.b(0x85); // jne loop
+                        self.emitI32((loopAt - (self.code.len + 4)) as i32);
                     }
+                    self.normalizeScalarRax(vTy);
+                    self.storeScalarRef(fl, rIdx, RAX); // result is old value
                 } else {
                     self.setErr("missing atomic_rmw kind");
                 }
-                self.storeMem(RDI, RAX, vSz);
-                self.b(0x0F); self.b(0xAE); self.b(0xF0);
             } else if op == .atomic_cmpxchg {
                 // atomic_cmpxchg: ptr=a, cmp=b, new=c; result is ?T (null on success, old on failure)
                 vTy := ins.optTy ?? self.m.types.items[ty].elemTy;
@@ -2494,25 +2536,17 @@ x86_64 :: scope {
                 slotSz := layout.alignUpI64(if sz < 8 then 8 else sz, 8);
                 self.leaRbp(RDI, -(fl.refOffs.items[rIdx] as i32));
                 self.emitZeroBytes(slotSz);
-                self.b(0x0F); self.b(0xAE); self.b(0xF0);
-                self.loadScalarRef(fl, RSI, ins.a); // ptr
-                self.loadMem(RAX, RSI, vSz);        // old
-                self.normalizeScalarRax(vTy);
-                self.loadScalarRef(fl, RCX, ins.b); // cmp
-                if vSz < 8 {
-                    self.movReg(RDX, RAX);
-                    self.movReg(RAX, RCX);
-                    self.normalizeScalarRax(vTy);
-                    self.movReg(RCX, RAX);
-                    self.movReg(RAX, RDX);
-                }
-                self.b(0x48); self.b(0x39); self.b(0xC8); // cmp rax, rcx
+                self.loadScalarRef(fl, RAX, ins.c); // new
+                self.storageWordRax(vTy);
+                self.movReg(RDX, RAX);
+                self.loadScalarRef(fl, RAX, ins.b); // cmp
+                self.storageWordRax(vTy);
+                self.loadScalarRef(fl, RDI, ins.a); // ptr
+                self.emitRmwRdi(true, true, 0xB0, RDX, vSz); // lock cmpxchg [rdi], rdx
                 self.b(0x0F); self.b(0x85); // jne .fail
                 failPatch := self.code.len;
                 self.emitI32(0);
-                // success: store new, encode null in result slot
-                self.loadScalarRef(fl, RAX, ins.c);
-                self.storeMem(RSI, RAX, vSz);
+                // success: encode null in result slot
                 if tr.optShape == .high_bit {
                     hb : u64 = (1 as u64) << ((sz * 8 - 1) as u64);
                     self.movImm64(RAX, hb);
@@ -2523,9 +2557,10 @@ x86_64 :: scope {
                 self.b(0xE9);
                 donePatch := self.code.len;
                 self.emitI32(0);
-                // .fail: store old as present ?T
+                // .fail: rax holds the old value; store it as present ?T
                 failAt := self.code.len;
                 self.patchI32(failPatch, (failAt - (failPatch + 4)) as i32);
+                self.normalizeScalarRax(vTy);
                 if tr.optShape == .high_bit {
                     eTr : *sir.TypeRec = *self.m.types.items[tr.elemTy];
                     self.zeroExtendBitsRax(eTr.intWidth);
@@ -2538,7 +2573,6 @@ x86_64 :: scope {
                 }
                 doneAt := self.code.len;
                 self.patchI32(donePatch, (doneAt - (donePatch + 4)) as i32);
-                self.b(0x0F); self.b(0xAE); self.b(0xF0);
             } else if op == .atomic_fence {
                 self.b(0x0F); self.b(0xAE); self.b(0xF0); // mfence
             } else if op == .struct_init {
@@ -2548,12 +2582,12 @@ x86_64 :: scope {
                 fi : i64 = 0;
                 while fi < ins.refs.len {
                     fRef := ins.refs.items[fi];
-                    fSz := sir.typeSize(self.m, fl.refTypes.items[fRef]);
+                    fTy := fl.refTypes.items[fRef];
+                    fSz := sir.typeSize(self.m, fTy);
                     if fSz > 0 {
                         fOff := layout.fieldOffset(self.m, ty, fi as u32);
-                        self.leaRbp(RSI, -(fl.refOffs.items[fRef] as i32));
                         self.leaRbp(RDI, -((fl.refOffs.items[rIdx] - fOff) as i32));
-                        self.emitCopyBytes(fSz);
+                        self.storeRefRdi(fl, fRef, fTy, fSz);
                     }
                     fi += 1;
                 }
@@ -2607,12 +2641,12 @@ x86_64 :: scope {
                 self.leaRbp(RDI, -(fl.refOffs.items[rIdx] as i32));
                 self.storeMem(RDI, RAX, tagSz);
                 if pay := ins.optRef {
-                    pSz := sir.typeSize(self.m, fl.refTypes.items[pay]);
+                    pTy := fl.refTypes.items[pay];
+                    pSz := sir.typeSize(self.m, pTy);
                     if pSz > 0 {
                         pOff : i64 = if tr.kind == .error_ty then 4 else tr.auxOffset;
-                        self.leaRbp(RSI, -(fl.refOffs.items[pay] as i32));
                         self.leaRbp(RDI, -((fl.refOffs.items[rIdx] - pOff) as i32));
-                        self.emitCopyBytes(pSz);
+                        self.storeRefRdi(fl, pay, pTy, pSz);
                     }
                 }
             } else if op == .enum_tag {
@@ -3589,14 +3623,7 @@ x86_64 :: scope {
                 gSz := sir.typeSize(self.m, gTy);
                 if gSz > 0 {
                     self.emitGlobalAddr(RDI, ins.a);
-                    if layout.isScalarMemSize(gSz) {
-                        self.loadScalarRef(fl, RAX, ins.b);
-                        self.storageWordRax(gTy);
-                        self.storeMem(RDI, RAX, gSz);
-                    } else {
-                        self.leaRbp(RSI, -(fl.refOffs.items[ins.b] as i32));
-                        self.emitCopyBytes(gSz);
-                    }
+                    self.storeRefRdi(fl, ins.b, gTy, gSz);
                 }
             } else if op == .func_ref {
                 self.emitFuncAddr(RAX, ins.a);

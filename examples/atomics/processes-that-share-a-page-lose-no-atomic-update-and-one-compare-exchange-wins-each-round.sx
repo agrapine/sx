@@ -1,0 +1,136 @@
+// Worker processes share one page of atomics and update it at the same time.
+// Every read-modify-write of every width lands, a weak compare-exchange retry
+// loop counts every increment, and of the workers that race for one
+// compare-exchange per round, exactly one wins.
+@import "modules/std.sx";
+@import "modules/std/atomic.sx";
+@import "modules/std/c.sx";
+
+WORKERS :: 4;
+ADDS :: 20000;
+ROUNDS :: 20000;
+MAP_SHARED :i32: 1;
+
+inline if @host.os == .linux {
+    syscall :: (n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64 @extern(c.libc);
+    inline if @host.arch == .x86_64 { SYS_clone :: 56; SYS_wait4 :: 61; } else { SYS_clone :: 220; SYS_wait4 :: 260; }
+    SIGCHLD :: 17;
+
+    spawn :: () -> i64 { return syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0, 0); }
+
+    reap :: (pid: i64) -> i32 {
+        status : i32 = 0;
+        if syscall(SYS_wait4, pid, @reinterpret(i64, *status), 0, 0, 0, 0) != pid { return -1; }
+        return status;
+    }
+} else {
+    spawn :: () -> i64 { return c.fork() as i64; }
+
+    reap :: (pid: i64) -> i32 {
+        status : i32 = 0;
+        if c.waitpid(pid as i32, *status, 0) as i64 != pid { return -1; }
+        return status;
+    }
+}
+
+Shared :: struct {
+    ready: atomic.Atomic(i64);
+    c64: atomic.Atomic(i64);
+    down: atomic.Atomic(i64);
+    c32: atomic.Atomic(u32);
+    c16: atomic.Atomic(u16);
+    c8: atomic.Atomic(u8);
+    bits8: atomic.Atomic(u8);
+    bits64: atomic.Atomic(u64);
+    high: atomic.Atomic(i16);
+    low: atomic.Atomic(i16);
+    token: atomic.Atomic(i64);
+    taken: atomic.Atomic(i64);
+    casCount: atomic.Atomic(i64);
+    wins: atomic.Atomic(i64);
+    bad: atomic.Atomic(i64);
+    claim: [ROUNDS]atomic.Atomic(i32);
+}
+
+work :: (s: *Shared, id: i64) {
+    _ := s.ready.fetchAdd(1, .seqCst);
+    while s.ready.load(.seqCst) < WORKERS {}
+    bad : i64 = 0;
+    taken : i64 = 0;
+    bit8 : u8 = (1 as u8) << (id as u8);
+    bit64 : u64 = (1 as u64) << ((id * 8) as u64);
+    for k in 0..ADDS {
+        _ := s.c64.fetchAdd(1, .seqCst);
+        _ := s.down.fetchSub(1, .acqRel);
+        _ := s.c32.fetchAdd(1, .relaxed);
+        _ := s.c16.fetchAdd(1, .seqCst);
+        _ := s.c8.fetchAdd(1, .seqCst);
+        if (s.bits8.fetchOr(bit8, .seqCst) & bit8) != 0 { bad += 1; }
+        if (s.bits8.fetchAnd(~bit8, .seqCst) & bit8) == 0 { bad += 1; }
+        if (s.bits64.fetchXor(bit64, .relaxed) & bit64) != 0 { bad += 1; }
+        if (s.bits64.fetchXor(bit64, .relaxed) & bit64) == 0 { bad += 1; }
+        v := (id * 1000 + k % 1000 - 2000) as i16;
+        _ := s.high.fetchMax(v, .seqCst);
+        _ := s.low.fetchMin(v, .seqCst);
+        taken += s.token.swap(id * ADDS + k + 1, .seqCst);
+        cur := s.casCount.load(.relaxed);
+        while true {
+            if seen := s.casCount.compareExchangeWeak(cur, cur + 1, .seqCst, .relaxed) { cur = seen; } else { break; }
+        }
+    }
+    _ := s.ready.fetchAdd(1, .seqCst);
+    while s.ready.load(.seqCst) < WORKERS * 2 {}
+    wins : i64 = 0;
+    for r in 0..ROUNDS {
+        if got := s.claim[r].compareExchange(0, (id + 1) as i32, .acqRel, .acquire) {
+            if got < 1 or got > WORKERS { bad += 1; }
+        } else {
+            wins += 1;
+        }
+    }
+    _ := s.taken.fetchAdd(taken, .seqCst);
+    _ := s.wins.fetchAdd(wins, .seqCst);
+    _ := s.bad.fetchAdd(bad, .seqCst);
+}
+
+main :: () -> i32 {
+    p := c.mmap(null, @sizeOf(Shared), c.PROT_READ_WRITE, MAP_SHARED | c.MAP_ANON, -1, 0);
+    if @reinterpret(usize, p) == c.MAP_FAILED {
+        print("mmap failed\n");
+        return 1;
+    }
+    s := @reinterpret(*Shared, p);
+    s.down.store(WORKERS * ADDS, .seqCst);
+    pids : [WORKERS]i64 = .[0, 0, 0, 0];
+    for id in 0..WORKERS {
+        pid := spawn();
+        if pid == 0 {
+            work(s, id);
+            c.exit(0);
+        }
+        if pid < 0 {
+            print("spawn failed\n");
+            return 1;
+        }
+        pids[id] = pid;
+    }
+    failed := 0;
+    for id in 0..WORKERS {
+        if reap(pids[id]) != 0 { failed += 1; }
+    }
+    print("workers failed: {}\n", failed);
+    print("i64 add: {}, i64 sub: {}\n", s.c64.load(.seqCst), s.down.load(.seqCst));
+    print("u32 add: {}, u16 add: {}, u8 add: {}\n", s.c32.load(.seqCst), s.c16.load(.seqCst), s.c8.load(.seqCst));
+    print("u8 or/and: {}, u64 xor: {}\n", s.bits8.load(.seqCst), s.bits64.load(.seqCst));
+    print("i16 max: {}, i16 min: {}\n", s.high.load(.seqCst), s.low.load(.seqCst));
+    n := WORKERS * ADDS;
+    print("swapped tokens kept: {}\n", s.taken.load(.seqCst) + s.token.load(.seqCst) == n * (n + 1) / 2);
+    print("weak compare-exchange count: {}\n", s.casCount.load(.seqCst));
+    unclaimed := 0;
+    for r in 0..ROUNDS {
+        if s.claim[r].load(.seqCst) == 0 { unclaimed += 1; }
+    }
+    print("rounds won: {} of {}, unclaimed: {}\n", s.wins.load(.seqCst), ROUNDS, unclaimed);
+    print("wrong old values: {}\n", s.bad.load(.seqCst));
+    0
+}

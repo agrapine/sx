@@ -448,8 +448,9 @@ sema_call :: scope {
             }
             sk := tt.kindOf(srcV.ty);
             dk := tt.kindOf(dstTy);
-            useMem := sk == .struct_ty or sk == .closure or sk == .slice or sk == .array or sk == .union_ty or sk == .enum_ty or sk == .failable or sk == .optional or sk == .any_ty or sk == .interface_ty or
-                dk == .struct_ty or dk == .closure or dk == .slice or dk == .array or dk == .union_ty or dk == .enum_ty or dk == .failable or dk == .optional or dk == .any_ty or dk == .interface_ty;
+            // A bitcast from or to an error value is the tag conversion of `as T`.
+            useMem := sk == .struct_ty or sk == .closure or sk == .slice or sk == .array or sk == .union_ty or sk == .enum_ty or sk == .error_ty or sk == .failable or sk == .optional or sk == .any_ty or sk == .interface_ty or
+                dk == .struct_ty or dk == .closure or dk == .slice or dk == .array or dk == .union_ty or dk == .enum_ty or dk == .error_ty or dk == .failable or dk == .optional or dk == .any_ty or dk == .interface_ty;
             if useMem {
                 srcAl := tt.alignOf(srcV.ty);
                 dstAl := tt.alignOf(dstTy);
@@ -889,13 +890,12 @@ sema_call :: scope {
                 if !ctx.hasErr() { ctx.setErrAt(modId, nid, "unresolved type argument in @atomicCmpxchg"); }
                 return null;
             };
-            vk := ctx.irMod.types.kindOf(valTy);
-            if vk == .pointer or vk == .many_pointer {
-                ctx.setErrAt(modId, nid, concat("atomic compare-exchange requires an integer or optional pointer type, got ", ctx.irMod.types.formatTypeName(valTy)));
-                return null;
-            }
             if !isAtomicEligible(*ctx.irMod.types, valTy) {
                 ctx.setErrAt(modId, nid, concat("atomic ops require an eligible scalar type, got ", ctx.irMod.types.formatTypeName(valTy)));
+                return null;
+            }
+            if !isAtomicCasEligible(*ctx.irMod.types, valTy) {
+                ctx.setErrAt(modId, tree.nodeIds.items[argsRange.start as i64], concat("atomic compare-exchange requires an integer or an optional pointer type — '", concat(ctx.irMod.types.formatTypeName(valTy), "' is not eligible")));
                 return null;
             }
             pTy := ctx.irMod.types.pointerTo(valTy);
@@ -946,6 +946,11 @@ sema_call :: scope {
                 };
                 if !isAtomicEligible(*ctx.irMod.types, valTy) {
                     ctx.setErrAt(modId, nid, concat("atomic ops require an eligible scalar type, got ", ctx.irMod.types.formatTypeName(valTy)));
+                    return null;
+                }
+                if !isAtomicRmwEligible(*ctx.irMod.types, valTy, rmwKindOpt) {
+                    want := if rmwKindOpt == .xchg then "atomic swap requires an integer, a pointer or an optional pointer type — '" else "atomic read-modify-write requires an integer type — '";
+                    ctx.setErrAt(modId, tree.nodeIds.items[argsRange.start as i64], concat(want, concat(ctx.irMod.types.formatTypeName(valTy), "' is not eligible")));
                     return null;
                 }
                 pTy := ctx.irMod.types.pointerTo(valTy);
@@ -2676,11 +2681,26 @@ sema_call :: scope {
         k := tt.kindOf(ty);
         if tt.isInt(ty) or tt.isFloat(ty) or k == .bool or k == .pointer or k == .many_pointer { return true; }
         if k == .enum_ty and !tt.types.items[ty].hasPayload { return true; }
-        if k == .optional {
-            ck := tt.kindOf(tt.types.items[ty].elemTy);
-            return ck == .pointer or ck == .many_pointer;
-        }
-        return false;
+        return isOptionalPointer(tt, ty);
+    }
+
+    private isOptionalPointer :: (tt: *ir_types.TypeTable, ty: u32) -> bool {
+        if tt.kindOf(ty) != .optional { return false; }
+        ck := tt.kindOf(tt.types.items[ty].elemTy);
+        return ck == .pointer or ck == .many_pointer;
+    }
+
+    // The `?T` result of a compare-exchange is null on success: the `?T` of a bare
+    // pointer is one pointer word, where a failure that read null is a success.
+    private isAtomicCasEligible :: (tt: *ir_types.TypeTable, ty: u32) -> bool {
+        return tt.isInt(ty) or isOptionalPointer(tt, ty);
+    }
+
+    private isAtomicRmwEligible :: (tt: *ir_types.TypeTable, ty: u32, kind: sir.AtomicRmwKind) -> bool {
+        if tt.isInt(ty) { return true; }
+        if kind != .xchg { return false; }
+        k := tt.kindOf(ty);
+        return k == .pointer or k == .many_pointer or isOptionalPointer(tt, ty);
     }
 
     private atomicOrderRank :: (ord: sir.AtomicOrdering) -> i64 {
@@ -6794,91 +6814,12 @@ sema_call :: scope {
                     argVal : sema_ctx.ExprVal = .{};
                     wantAutoRef := false;
                     if ep := expParamTy {
-                        if sema_types.isVaListType(*ctx.irMod.types, ep) {
-                            placeRef : ?u32 = null;
-                            match callTree.nodes.items[argExpr].data {
-                                case .identifier: |idIdx| {
-                                    anm := callTree.identifiers.items[idIdx].name;
-                                    if lv := ctx.lookupLocal(anm) {
-                                        if pRef := lv.ptrRef {
-                                            if lty := lv.ty {
-                                                if sema_types.isVaListType(*ctx.irMod.types, lty) {
-                                                    placeRef = pRef;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                case .deref_expr: |inner| {
-                                    iv := sema_expr.lowerExpr(ctx, inner, null) ?? return false;
-                                    if iv.diverged or ctx.builder.isDead() { prep.divergedVal = iv; return true; }
-                                    if sema_types.isVaListPointer(*ctx.irMod.types, iv.ty) {
-                                        placeRef = iv.ref;
-                                    }
-                                }
-                                else: {}
-                            }
-                            if pr := placeRef {
-                                vaPass := ctx.builder.unOp(.va_pass, ep, pr);
-                                argVal = sema_ctx.ExprVal{ ref = vaPass, ty = ep };
+                        match lowerParamArg(ctx, callModId, argExpr, ep) ?? return false {
+                            case .lowered: |pv| {
+                                argVal = pv;
                                 wantAutoRef = true;
-                            } else {
-                                ctx.setErrAt(callModId, argExpr, "a '@VaList' argument names a live list — pass a '@VaList' local or parameter as 'ap', or a borrow's list as 'ap.*'");
-                                return false;
                             }
-                        } else if ctx.irMod.types.kindOf(ep) == .pointer {
-                            pt := ctx.irMod.types.types.items[ep].elemTy;
-                            if !sema_types.isVaListType(*ctx.irMod.types, pt) {
-                                if pl := sema_stmt.lowerPlace(ctx, argExpr) {
-                                    if pl.kind == .mem_addr {
-                                        if sema_types.sameType(*ctx.irMod.types, pl.pointeeTy, pt) {
-                                            if pl.isImmutable {
-                                                if pl.immIsMember {
-                                                    if nm := pl.immName {
-                                                        if orig := pl.immOrigin {
-                                                            ctx.setErrAt(callModId, argExpr, sema_stmt.nonstoreBindingMsg(nm, orig, .address));
-                                                            return false;
-                                                        }
-                                                    }
-                                                    argVal = sema_ctx.ExprVal{ ref = pl.addrRef, ty = ep };
-                                                    wantAutoRef = true;
-                                                }
-                                            } else {
-                                                match callTree.nodes.items[argExpr].data {
-                                                    case .identifier: |idIdx| {
-                                                        anm := callTree.identifiers.items[idIdx].name;
-                                                        ctx.markAddrTaken(anm);
-                                                        ctx.clearProvenPresent(anm);
-                                                    }
-                                                    else: {}
-                                                }
-                                                argVal = sema_ctx.ExprVal{ ref = pl.addrRef, ty = ep };
-                                                wantAutoRef = true;
-                                            }
-                                        } else {
-                                            if !sema_expr.checkPackReadPath(ctx, callTree, argExpr, callModId) { return false; }
-                                            argVal = sema_stmt.readPlace(ctx, pl) ?? return false;
-                                            match callTree.nodes.items[argExpr].data {
-                                                case .identifier: |idIdx| {
-                                                    anm := callTree.identifiers.items[idIdx].name;
-                                                    argVal = sema_expr.peelNarrowedIdent(ctx, anm, argVal, false);
-                                                }
-                                                else: {}
-                                            }
-                                            wantAutoRef = true;
-                                        }
-                                    } else if pl.kind == .pack_val {
-                                        if sema_types.sameType(*ctx.irMod.types, pl.pointeeTy, pt) {
-                                            ctx.setErrAt(callModId, argExpr, sema_stmt.packNoRuntimeValueMsg(pl.packName));
-                                            return false;
-                                        }
-                                        if !sema_expr.checkPackReadPath(ctx, callTree, argExpr, callModId) { return false; }
-                                        argVal = sema_stmt.readPlace(ctx, pl) ?? return false;
-                                        wantAutoRef = true;
-                                    }
-                                }
-                                if ctx.hasErr() { return false; }
-                            }
+                            case .value: {}
                         }
                     }
                     if !wantAutoRef {
@@ -7001,6 +6942,93 @@ sema_call :: scope {
             pi += 1;
         }
         return true;
+    }
+
+    ParamArg :: enum {
+        value;
+        lowered: sema_ctx.ExprVal;
+    }
+
+    // A `@VaList` parameter takes the place of the live list `argExpr` names,
+    // and a `*T` parameter the address of a `T` place. `.lowered` holds that
+    // argument, or the value read from a place of another type, so the place's
+    // expression runs once. `.value` leaves the argument to be lowered as a value.
+    lowerParamArg :: (ctx: *sema_ctx.SemaCtx, modId: u32, argExpr: ast.NodeId, paramTy: u32) -> ?ParamArg {
+        tt := *ctx.irMod.types;
+        tree := ctx.treeOf(modId);
+        if sema_types.isVaListType(tt, paramTy) {
+            placeRef : ?u32 = null;
+            match tree.nodes.items[argExpr].data {
+                case .identifier: |idIdx| {
+                    if lv := ctx.lookupLocal(tree.identifiers.items[idIdx].name) {
+                        if pRef := lv.ptrRef {
+                            if lty := lv.ty {
+                                if sema_types.isVaListType(tt, lty) { placeRef = pRef; }
+                            }
+                        }
+                    }
+                }
+                case .deref_expr: |inner| {
+                    iv := sema_expr.lowerExpr(ctx, inner, null) ?? return null;
+                    if iv.diverged or ctx.builder.isDead() { return .lowered(iv); }
+                    if sema_types.isVaListPointer(tt, iv.ty) { placeRef = iv.ref; }
+                }
+                else: {}
+            }
+            pr := placeRef ?? {
+                ctx.setErrAt(modId, argExpr, "a '@VaList' argument names a live list — pass a '@VaList' local or parameter as 'ap', or a borrow's list as 'ap.*'");
+                return null;
+            };
+            return .lowered(sema_ctx.ExprVal{ ref = ctx.builder.unOp(.va_pass, paramTy, pr), ty = paramTy });
+        }
+        if tt.kindOf(paramTy) != .pointer { return .value; }
+        pt := tt.types.items[paramTy].elemTy;
+        if sema_types.isVaListType(tt, pt) { return .value; }
+        pl := sema_stmt.lowerPlace(ctx, argExpr) ?? {
+            if ctx.hasErr() { return null; }
+            return .value;
+        };
+        if ctx.hasErr() { return null; }
+        // A property with no `@get` has no value to read, and the value path
+        // reports the missing field where the argument is.
+        if pl.kind == .discard or (pl.kind == .property and pl.getNodeId == null) { return .value; }
+        sameTy := sema_types.sameType(tt, pl.pointeeTy, pt);
+        if pl.kind == .mem_addr and sameTy {
+            if pl.isImmutable {
+                if !pl.immIsMember { return .value; }
+                if nm := pl.immName {
+                    if orig := pl.immOrigin {
+                        ctx.setErrAt(modId, argExpr, sema_stmt.nonstoreBindingMsg(nm, orig, .address));
+                        return null;
+                    }
+                }
+            } else {
+                match tree.nodes.items[argExpr].data {
+                    case .identifier: |idIdx| {
+                        anm := tree.identifiers.items[idIdx].name;
+                        ctx.markAddrTaken(anm);
+                        ctx.clearProvenPresent(anm);
+                    }
+                    else: {}
+                }
+            }
+            return .lowered(sema_ctx.ExprVal{ ref = pl.addrRef, ty = paramTy });
+        }
+        if pl.kind == .pack_val and sameTy {
+            ctx.setErrAt(modId, argExpr, sema_stmt.packNoRuntimeValueMsg(pl.packName));
+            return null;
+        }
+        if !sema_expr.checkPackReadPath(ctx, tree, argExpr, modId) { return null; }
+        pv := sema_stmt.readPlace(ctx, pl) ?? return null;
+        if pl.kind == .mem_addr {
+            match tree.nodes.items[argExpr].data {
+                case .identifier: |idIdx| {
+                    pv = sema_expr.peelNarrowedIdent(ctx, tree.identifiers.items[idIdx].name, pv, false);
+                }
+                else: {}
+            }
+        }
+        return .lowered(pv);
     }
 
     private coerceCallArg :: (ctx: *sema_ctx.SemaCtx, val: sema_ctx.ExprVal, paramTy: u32, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
