@@ -190,7 +190,7 @@ pub const CallResolver = struct {
     fn localCallablePlan(self: CallResolver, name: []const u8, c: *const ast.Call) ?CallPlan {
         const scope = self.l.scope orelse return null;
         const binding = scope.lookupPtr(name) orelse return null;
-        return self.callableValuePlan(self.l.bindingType(binding), .{ .named = name }, c);
+        return self.callableValuePlan(self.l.narrowedType(c.callee, self.l.bindingType(binding)), .{ .named = name }, c);
     }
 
     /// Classify a call: pick the dispatch kind / target / variant and derive
