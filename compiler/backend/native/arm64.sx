@@ -544,6 +544,30 @@ arm64 :: scope {
             }
         }
 
+        // An integer whose width is below its storage: an arithmetic result must
+        // wrap to the width before it is stored.
+        isNarrowStorage :: (self: *Emitter, ty: u32, size: i64) -> bool {
+            tr : *sir.TypeRec = *self.m.types.items[ty];
+            return (tr.kind == .signed or tr.kind == .unsigned) and tr.intWidth < size * 8;
+        }
+
+        exclusiveSizeBits :: (self: *Emitter, size: i64) -> u32 {
+            if size >= 8 { return 3 << 30; }
+            if size == 4 { return 2 << 30; }
+            if size == 2 { return 1 << 30; }
+            return 0;
+        }
+
+        // ldaxr{b,h} `dst`, [`base`]: `size` bytes, zero-extended.
+        emitLoadExclusive :: (self: *Emitter, dst: u32, base: u32, size: i64) {
+            self.insn(0x085FFC00 | self.exclusiveSizeBits(size) | (base << 5) | dst);
+        }
+
+        // stlxr{b,h} `status`, `src`, [`base`]: `status` is 0 when the store took place.
+        emitStoreExclusive :: (self: *Emitter, status: u32, src: u32, base: u32, size: i64) {
+            self.insn(0x0800FC00 | self.exclusiveSizeBits(size) | (status << 16) | (base << 5) | src);
+        }
+
         loadScalarRef :: (self: *Emitter, fl: *layout.FrameLayout, dst: u32, r: u32) {
             self.loadFp(dst, -fl.refOffs.items[r]);
         }
@@ -1585,6 +1609,7 @@ arm64 :: scope {
                 self.normalizeScalar(X0, dstTy);
             } else if op == .bitcast {
                 dstSz := sir.typeSize(self.m, dstTy);
+                self.storageWord(X0, srcTy);
                 if srcSz < dstSz {
                     self.zeroExtendBits(X0, srcSz * 8);
                 } else if sir.typeKind(self.m, srcTy) == .error_ty and sir.typeKind(self.m, dstTy) != .error_ty and srcSz > 4 {
@@ -2153,37 +2178,41 @@ arm64 :: scope {
             } else if op == .atomic_rmw {
                 vTy := ins.optTy ?? ty;
                 vSz := sir.typeSize(self.m, vTy);
-                self.insn(0xD5033BBF); // dmb ish
-                self.loadScalarRef(fl, X9, ins.a);
-                self.loadMem(X0, X9, vSz);
-                self.normalizeScalar(X0, vTy);
-                self.storeScalarRef(fl, rIdx, X0);
-                self.loadScalarRef(fl, X1, ins.b);
-                self.normalizeScalar(X1, vTy);
                 if k := ins.rmwKind {
+                    self.loadScalarRef(fl, X9, ins.a);
+                    self.loadScalarRef(fl, X1, ins.b);
+                    loopAt := self.code.len;
+                    self.emitLoadExclusive(X0, X9, vSz);
+                    self.normalizeScalar(X0, vTy);
                     match k {
-                        case .add: self.addReg(X0, X0, X1);
-                        case .sub: self.subReg(X0, X0, X1);
-                        case .bit_and: self.insn(0x8A000000 | (X1 << 16) | (X0 << 5) | X0);
-                        case .bit_or: self.insn(0xAA000000 | (X1 << 16) | (X0 << 5) | X0);
-                        case .bit_xor: self.insn(0xCA000000 | (X1 << 16) | (X0 << 5) | X0);
+                        case .add: self.addReg(X2, X0, X1);
+                        case .sub: self.subReg(X2, X0, X1);
+                        case .bit_and: self.insn(0x8A000000 | (X1 << 16) | (X0 << 5) | X2);
+                        case .bit_or: self.insn(0xAA000000 | (X1 << 16) | (X0 << 5) | X2);
+                        case .bit_xor: self.insn(0xCA000000 | (X1 << 16) | (X0 << 5) | X2);
                         case .min: {
                             self.insn(0xEB00001F | (X1 << 16) | (X0 << 5));
                             cond := if sir.isSignedInt(self.m, vTy) then COND_LT else COND_CC;
-                            self.insn(0x9A800000 | (X1 << 16) | (cond << 12) | (X0 << 5) | X0);
+                            self.insn(0x9A800000 | (X1 << 16) | (cond << 12) | (X0 << 5) | X2);
                         }
                         case .max: {
                             self.insn(0xEB00001F | (X1 << 16) | (X0 << 5));
                             cond := if sir.isSignedInt(self.m, vTy) then COND_GT else COND_HI;
-                            self.insn(0x9A800000 | (X1 << 16) | (cond << 12) | (X0 << 5) | X0);
+                            self.insn(0x9A800000 | (X1 << 16) | (cond << 12) | (X0 << 5) | X2);
                         }
-                        case .xchg: self.movReg(X0, X1);
+                        case .xchg: self.movReg(X2, X1);
                     }
+                    if self.isNarrowStorage(vTy, vSz) {
+                        self.normalizeScalar(X2, vTy);
+                        self.storageWord(X2, vTy);
+                    }
+                    self.emitStoreExclusive(X3, X2, X9, vSz);
+                    self.emitCbnzTo(loopAt, X3);
+                    self.insn(0xD5033BBF); // dmb ish
+                    self.storeScalarRef(fl, rIdx, X0);
                 } else {
                     self.setErr("missing atomic_rmw kind");
                 }
-                self.storeMem(X9, X0, vSz);
-                self.insn(0xD5033BBF);
             } else if op == .atomic_cmpxchg {
                 vTy := ins.optTy ?? self.m.types.items[ty].elemTy;
                 vSz := sir.typeSize(self.m, vTy);
@@ -2191,18 +2220,22 @@ arm64 :: scope {
                 slotSz := layout.alignUpI64(if sz < 8 then 8 else sz, 8);
                 self.leaFp(X9, -fl.refOffs.items[rIdx]);
                 self.emitZeroBytes(slotSz);
-                self.insn(0xD5033BBF);
-                self.loadScalarRef(fl, X9, ins.a);
-                self.loadMem(X0, X9, vSz);
-                self.normalizeScalar(X0, vTy);
+                // The exclusive load gives the storage word zero-extended: the
+                // comparand takes the same form.
                 self.loadScalarRef(fl, X1, ins.b);
-                self.normalizeScalar(X1, vTy);
-                self.insn(0xEB00001F | (X1 << 16) | (X0 << 5));
+                self.storageWord(X1, vTy);
+                self.zeroExtendReg(X1, vSz);
+                self.loadScalarRef(fl, X2, ins.c);
+                self.storageWord(X2, vTy);
+                self.loadScalarRef(fl, X9, ins.a);
+                loopAt := self.code.len;
+                self.emitLoadExclusive(X0, X9, vSz);
+                self.insn(0xEB00001F | (X1 << 16) | (X0 << 5)); // cmp x0, x1
                 failOff := self.code.len;
                 self.insn(0x54000000 | COND_NE);
-                // success: store new, encode null
-                self.loadScalarRef(fl, X2, ins.c);
-                self.storeMem(X9, X2, vSz);
+                self.emitStoreExclusive(X3, X2, X9, vSz);
+                self.emitCbnzTo(loopAt, X3);
+                // success: encode null
                 if tr.optShape == .high_bit {
                     hb : u64 = (1 as u64) << ((sz * 8 - 1) as u64);
                     self.movImm64(X0, hb);
@@ -2212,9 +2245,11 @@ arm64 :: scope {
                 }
                 doneOff := self.code.len;
                 self.insn(0x14000000);
-                // .fail: store old as present ?T
+                // .fail: x0 holds the old value; store it as present ?T
                 failAt := self.code.len;
                 self.patchBCond(failOff, failAt, COND_NE);
+                self.insn(0xD5033F5F); // clrex
+                self.normalizeScalar(X0, vTy);
                 if tr.optShape == .high_bit {
                     eTr : *sir.TypeRec = *self.m.types.items[tr.elemTy];
                     self.zeroExtendBits(X0, eTr.intWidth);
@@ -2227,7 +2262,7 @@ arm64 :: scope {
                 }
                 doneAt := self.code.len;
                 self.patchB(doneOff, doneAt);
-                self.insn(0xD5033BBF);
+                self.insn(0xD5033BBF); // dmb ish
             } else if op == .atomic_fence {
                 self.insn(0xD5033BBF); // dmb ish
             } else if op == .struct_init {
