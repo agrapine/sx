@@ -1164,13 +1164,29 @@ asm_feature_case popcnt_off x86_64-linux -popcnt "$WORK/asm_checks/pop.sx" popcn
 echo "selfhost_cli_parity: asm default path + host run + --cpu/--features on aarch64 and x86_64 OK"
 
 # 7g. Compare a `--sysroot` build: the link and the `@import c` compile take
-#     the sysroot, and a sysroot that does not exist stops both builds.
+#     the sysroot, a sysroot path that names no directory stops both drivers,
+#     and a sysroot without C headers stops the `@import c` compile.
+refusal_case() {
+    local label="$1" want="$2" dir="$3"
+    shift 3
+    local zo bo zr br
+    set +e
+    zo="$(cd "$dir" && "$SX_BIN" build "$@" 2>&1)"
+    zr=$?
+    bo="$(cd "$dir" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build "$@" 2>&1)"
+    br=$?
+    set -e
+    if [ "$zr" -eq 0 ] || [ "$br" -eq 0 ] || ! printf '%s\n' "$zo" | grep -qF -- "$want" || ! printf '%s\n' "$bo" | grep -qF -- "$want"; then
+        echo "FAIL [refusal $label]: sx=($zr,'$zo') sx-boot=($br,'$bo')" >&2
+        exit 1
+    fi
+}
 if [ "$HOST_OS" = "Darwin" ]; then
     SYSROOT="$(/usr/bin/xcrun --sdk macosx --show-sdk-path)"
 else
     SYSROOT="/"
 fi
-mkdir -p "$WORK/sysroot_checks"
+mkdir -p "$WORK/sysroot_checks" "$WORK/empty_sysroot"
 cp "$WORK/cimport_checks/stdio_api.h" "$WORK/cimport_checks/stdio_api.c" "$WORK/cimport_checks/stdio_use.sx" "$WORK/sysroot_checks/"
 (cd "$WORK/sysroot_checks" && "$SX_BIN" build --sysroot "$SYSROOT" stdio_use.sx -o zig_bin >/dev/null 2>&1)
 (cd "$WORK/sysroot_checks" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build --no-cache --sysroot "$SYSROOT" stdio_use.sx -o boot_bin >/dev/null 2>&1)
@@ -1181,28 +1197,10 @@ if [ "$sr_zig_out" != "42:ok" ] || [ "$sr_boot_out" != "$sr_zig_out" ]; then
     exit 1
 fi
 printf 'main :: () -> i32 { return 7; }\n' > "$WORK/sysroot_checks/ret7.sx"
-for side in zig boot; do
-    set +e
-    if [ "$side" = zig ]; then
-        (cd "$WORK/sysroot_checks" && "$SX_BIN" build --sysroot "$WORK/no_such_sysroot" ret7.sx -o bad_zig >/dev/null 2>&1)
-    else
-        (cd "$WORK/sysroot_checks" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build --sysroot "$WORK/no_such_sysroot" ret7.sx -o bad_boot >/dev/null 2>&1)
-    fi
-    bad_rc=$?
-    set -e
-    if [ "$bad_rc" -eq 0 ]; then
-        echo "FAIL [--sysroot missing]: $side linked with a sysroot that does not exist" >&2
-        exit 1
-    fi
-done
-set +e
-(cd "$WORK/sysroot_checks" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build --no-cache --sysroot "$WORK/no_such_sysroot" stdio_use.sx -o bad_c >/dev/null 2>&1)
-bad_c_rc=$?
-set -e
-if [ "$bad_c_rc" -eq 0 ]; then
-    echo "FAIL [--sysroot @import c]: the C source compiled against a sysroot that does not exist" >&2
-    exit 1
-fi
+refusal_case sysroot-missing "error: --sysroot '$WORK/no_such_sysroot' is not a directory" "$WORK/sysroot_checks" \
+    --sysroot "$WORK/no_such_sysroot" ret7.sx -o bad
+refusal_case sysroot-no-headers "'stdio.h' file not found" "$WORK/sysroot_checks" \
+    --sysroot "$WORK/empty_sysroot" stdio_use.sx -o bad_c
 echo "selfhost_cli_parity: --sysroot link + @import c [$HOST_OS sysroot $SYSROOT] OK"
 
 # 7h. Compare a freestanding image that a real linker script places, the
@@ -1241,25 +1239,10 @@ zig, boot = image(sys.argv[1]), image(sys.argv[2])
 assert zig == boot, f"the images differ: sx {zig} sx-boot {boot}"
 PY
 printf 'main :: () { }\n' > "$WORK/kernel_checks/hosted.sx"
-refusal_case() {
-    local label="$1" want="$2"
-    shift 2
-    local zo bo zr br
-    set +e
-    zo="$(cd "$WORK/kernel_checks" && "$SX_BIN" build "$@" 2>&1)"
-    zr=$?
-    bo="$(cd "$WORK/kernel_checks" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build "$@" 2>&1)"
-    br=$?
-    set -e
-    if [ "$zr" -eq 0 ] || [ "$br" -eq 0 ] || ! printf '%s\n' "$zo" | grep -qF -- "$want" || ! printf '%s\n' "$bo" | grep -qF -- "$want"; then
-        echo "FAIL [refusal $label]: sx=($zr,'$zo') sx-boot=($br,'$bo')" >&2
-        exit 1
-    fi
-}
-refusal_case linker-script "error: --linker-script applies to a .none or .sox target alone" hosted.sx --linker-script kernel.ld -o hosted
-refusal_case entry "error: --entry applies to a .none, .sox or .uefi target" hosted.sx --entry main -o hosted
-refusal_case code-model-kernel "error: --code-model kernel is not a code model of the target 'aarch64-unknown-none-elf'" kernel.sx --target aarch64-none --code-model kernel
-refusal_case code-model-large "error: --code-model large on the target 'aarch64-unknown-none-elf' takes --reloc-model static" kernel.sx --target aarch64-none --code-model large
+refusal_case linker-script "error: --linker-script applies to a .none or .sox target alone" "$WORK/kernel_checks" hosted.sx --linker-script kernel.ld -o hosted
+refusal_case entry "error: --entry applies to a .none, .sox or .uefi target" "$WORK/kernel_checks" hosted.sx --entry main -o hosted
+refusal_case code-model-kernel "error: --code-model kernel is not a code model of the target 'aarch64-unknown-none-elf'" "$WORK/kernel_checks" kernel.sx --target aarch64-none --code-model kernel
+refusal_case code-model-large "error: --code-model large on the target 'aarch64-unknown-none-elf' takes --reloc-model static" "$WORK/kernel_checks" kernel.sx --target aarch64-none --code-model large
 if command -v zig >/dev/null 2>&1 || command -v lld-link >/dev/null 2>&1; then
     UEFI_EX=examples/platform/a-uefi-application-takes-the-firmware-tables-by-the-microsoft-x64-convention.sx
     mkdir -p "$WORK/uefi_checks/zig" "$WORK/uefi_checks/boot"
