@@ -702,6 +702,8 @@ FEATURE_PARITY_SPECS=(
     "2697-optional-slice-size|examples/optionals/2697-optionals-an-optional-slice-is-the-size-of-the-slice.sx"
     "empty-slice-optional|examples/optionals/an-empty-slice-stays-present-in-an-optional.sx"
     "default-opt-slice-global|examples/optionals/default-optional-slice-global-starts-null.sx"
+    "2902-narrow-null-high-bit|examples/optionals/2902-optionals-narrow-integer-null-in-spare-high-bit.sx"
+    "2904-narrow-store-word|examples/optionals/2904-optionals-narrow-integer-store-writes-its-storage-word.sx"
     "0896-open-set-layout|examples/types/0896-types-open-set-layout.sx"
     "0898-open-set-alignment|examples/types/0898-types-open-set-alignment.sx"
     "0902-open-set-dispatch|examples/types/0902-types-open-set-dispatch.sx"
