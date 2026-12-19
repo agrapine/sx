@@ -2228,7 +2228,7 @@ pub const Vm = struct {
     }
 
     fn normalizeWord(table: *const types.TypeTable, ty: TypeId, raw: Reg) Reg {
-        return if (table.integerLayout(ty)) |layout| layout.normalize(raw) else raw;
+        return if (table.wordLayout(ty)) |layout| layout.normalize(raw) else raw;
     }
 
     fn arith(self: *Vm, tag: OpTag, ty: TypeId, l: Reg, r: Reg) Error!Reg {
@@ -4830,9 +4830,10 @@ pub const Vm = struct {
         }
         switch (kindOf(table, ty)) {
             .word => {
-                // A narrow integer's spare storage bits are clear, as in the
-                // compiled image, so a `.high_bit` optional over it reads present.
-                const word = if (table.integerLayout(ty)) |layout| layout.storageWord(val) else val;
+                // The spare storage bits of a narrow integer or tag word are
+                // clear, as in the compiled image, so a `.high_bit` optional
+                // over a narrow integer reads present.
+                const word = if (table.wordLayout(ty)) |layout| layout.storageWord(val) else val;
                 try self.machine.writeWord(addr, table.typeSizeBytes(ty), word);
             },
             .aggregate => {
