@@ -1676,12 +1676,15 @@ for src in \
     rt_ok=$((rt_ok + 1))
 done
 
-# sx-boot refuses an @int width outside 1 to 64, in a type and in compile-time
-# evaluation, with the first message and location of the Zig compiler.
+# sx-boot refuses an @int width outside 1 to 64 and a signedness other than
+# `.signed` or `.unsigned`, in a type and in compile-time evaluation, with the
+# first message and location of the Zig compiler.
 for src in \
     examples/diagnostics/a-128-bit-integer-type-is-a-compile-error.sx \
     examples/diagnostics/an-int-width-of-257-is-not-a-1-bit-integer.sx \
-    examples/diagnostics/an-int-width-out-of-range-under-run-is-a-compile-error.sx; do
+    examples/diagnostics/an-int-width-out-of-range-under-run-is-a-compile-error.sx \
+    examples/diagnostics/an-int-signedness-other-than-signed-or-unsigned-is-a-compile-error.sx \
+    examples/diagnostics/an-int-signedness-under-run-that-is-not-a-choice-is-a-compile-error.sx; do
     set +e
     zig_diag="$("$SX_BIN" ir-bin --target aarch64-apple-macos "$src" -o "$work/int_ctor_bad.sir" 2>&1 | \
         awk '/^error: /{if (msg == "") msg=substr($0,8)} /^  --> /{if (loc == "") loc=substr($0,7)} END{if (loc != "") print loc ": error: " msg}')"
