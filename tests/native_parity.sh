@@ -711,6 +711,7 @@ FEATURE_PARITY_SPECS=(
     "0909-open-set-type-switch|examples/types/0909-types-open-set-type-switch.sx"
     "aggregate-move-bytes|examples/memory/an-aggregate-store-and-load-move-exactly-its-bytes.sx"
     "aggregate-narrow-word|examples/memory/an-aggregate-literal-or-payload-writes-a-narrow-signed-integer-zero-extended.sx"
+    "narrow-enum-tag-word|examples/types/a-narrow-signed-enum-tag-is-stored-zero-extended.sx"
     "1701-atomics-rmw|examples/atomics/1701-atomics-rmw.sx"
     "1702-atomics-cas|examples/atomics/1702-atomics-cas.sx"
     "1703-atomics-swap|examples/atomics/1703-atomics-swap.sx"
