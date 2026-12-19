@@ -715,6 +715,8 @@ FEATURE_PARITY_SPECS=(
     "1702-atomics-cas|examples/atomics/1702-atomics-cas.sx"
     "1703-atomics-swap|examples/atomics/1703-atomics-swap.sx"
     "atomics-shared-page|examples/atomics/processes-that-share-a-page-lose-no-atomic-update-and-one-compare-exchange-wins-each-round.sx"
+    "thread-key-65th|examples/concurrency/the-first-and-the-65th-thread-key-hold-separate-values.sx"
+    "thread-key-limit|examples/concurrency/thread-key-creation-past-the-limit-fails-and-the-created-keys-keep-their-values.sx"
     "frem-typeinfo-edges|$work/probe_frem_typeinfo.sx"
     "error-payload|$work/probe_error_payload.sx"
     "const-aggregates|$work/probe_const_aggregates.sx"
