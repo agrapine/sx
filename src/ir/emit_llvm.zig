@@ -3849,7 +3849,7 @@ pub const LLVMEmitter = struct {
         return switch (self.ir_mod.types.get(ty)) {
             .@"struct" => |s| if (i < s.fields.len) s.fields[i].ty else null,
             .array => |a| a.element,
-            .@"enum" => |e| if (i == 0 and e.layout == null) e.tag_type else null,
+            .@"enum" => |e| if (i == 0) e.tag_type else null,
             else => null,
         };
     }
