@@ -1947,7 +1947,8 @@ main :: () -> i32 {
         sir.VariantRec{ name = src.irMod.types.internString("x"), payload = srcFail, tagValue = 1 },
         sir.VariantRec{ name = src.irMod.types.internString("y"), payload = ir_types.TYPE_VOID, tagValue = 2 },
     ];
-    srcAnonEnum := sema_types.internAnonEnum(*src, 0, rootScope, 0, "__anon", ir_types.TYPE_U8, true, srcEnumLayout, "other", srcEnumVars[0..2]);
+    emptySub := sema_ctx.TypeSubst{};
+    srcAnonEnum := sema_types.internAnonEnum(*src, 0, rootScope, 0, "__anon", ir_types.TYPE_U8, true, srcEnumLayout, "other", srcEnumVars[0..2], sema_types.anonEnumDefaultsKey(*src, 0, 0, *emptySub), *emptySub);
     dstAnonEnum := sema_lower.remapTypeId(*src, *dst, srcAnonEnum) ?? { check(false, "remap anon enum"); return 1; };
     dstAnonEnum2 := sema_lower.remapTypeId(*src, *dst, srcAnonEnum) ?? { check(false, "remap anon enum repeat"); return 1; };
     check(dstAnonEnum == dstAnonEnum2, "anon enum deduplicates in dst");
@@ -1984,7 +1985,6 @@ main :: () -> i32 {
     }
 
     idDecl := syms.lookup(rootScope, "id")?!;
-    emptySub := sema_ctx.TypeSubst{};
     srcFnValTid := sema_decl.ensureGenericFnValType(*src, idDecl.modId, idDecl.scopeId, idDecl.nodeId, *emptySub);
     clonedFnVal := sema_lower.cloneComptimeVal(*src, *dst, .fn_val_v(srcFnValTid)) ?? { check(false, "clone fn_val_v"); return 1; };
     match clonedFnVal {
