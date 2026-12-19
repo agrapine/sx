@@ -124,7 +124,8 @@ each member it declares must be its contract:
 (`modules/std/threaded.sx`) and `dispatch.makeFiberKey`
 (`modules/std/dispatch.sx`): the entry `main` calls each one of a module that
 the program holds before its body. Each makes a pthread key of std, so user
-code cannot take the last key of the process first.
+code cannot take the last key of the process first. A naked `main` calls
+neither: its body is its assembly alone.
 
 `@panic(msg: string, site: @SourceSite = @caller) -> noreturn` calls
 `context.panic(msg, site)`, a `PanicFn :: (msg: string, site: @SourceSite) ->

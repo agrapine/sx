@@ -6726,9 +6726,9 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
 }
 
 /// At the top of the entry `main`, a call to each start binding of a module
-/// the program holds.
+/// the program holds. A naked `main` is its assembly alone.
 fn emitStartBindings(self: *Lowering, fd: *const ast.FnDecl, name: []const u8) void {
-    if (!std.mem.eql(u8, name, "main") or !isExportedEntryFunc(self, fd, name)) return;
+    if (fd.abi == .naked or !std.mem.eql(u8, name, "main") or !isExportedEntryFunc(self, fd, name)) return;
     for (runtime_bindings.entries) |b| {
         if (!b.start) continue;
         const fid = self.runtimeBinding(b.name) orelse continue;
