@@ -1164,7 +1164,8 @@ asm_feature_case popcnt_off x86_64-linux -popcnt "$WORK/asm_checks/pop.sx" popcn
 echo "selfhost_cli_parity: asm default path + host run + --cpu/--features on aarch64 and x86_64 OK"
 
 # 7g. Compare a `--sysroot` build: the link and the `@import c` compile take
-#     the sysroot, and a sysroot path that names no directory stops both drivers.
+#     the sysroot, a sysroot path that names no directory stops both drivers,
+#     and a sysroot without C headers stops the `@import c` compile.
 refusal_case() {
     local label="$1" want="$2" dir="$3"
     shift 3
@@ -1185,7 +1186,7 @@ if [ "$HOST_OS" = "Darwin" ]; then
 else
     SYSROOT="/"
 fi
-mkdir -p "$WORK/sysroot_checks"
+mkdir -p "$WORK/sysroot_checks" "$WORK/empty_sysroot"
 cp "$WORK/cimport_checks/stdio_api.h" "$WORK/cimport_checks/stdio_api.c" "$WORK/cimport_checks/stdio_use.sx" "$WORK/sysroot_checks/"
 (cd "$WORK/sysroot_checks" && "$SX_BIN" build --sysroot "$SYSROOT" stdio_use.sx -o zig_bin >/dev/null 2>&1)
 (cd "$WORK/sysroot_checks" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build --no-cache --sysroot "$SYSROOT" stdio_use.sx -o boot_bin >/dev/null 2>&1)
@@ -1198,14 +1199,8 @@ fi
 printf 'main :: () -> i32 { return 7; }\n' > "$WORK/sysroot_checks/ret7.sx"
 refusal_case sysroot-missing "error: --sysroot '$WORK/no_such_sysroot' is not a directory" "$WORK/sysroot_checks" \
     --sysroot "$WORK/no_such_sysroot" ret7.sx -o bad
-set +e
-(cd "$WORK/sysroot_checks" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build --no-cache --sysroot "$WORK/no_such_sysroot" stdio_use.sx -o bad_c >/dev/null 2>&1)
-bad_c_rc=$?
-set -e
-if [ "$bad_c_rc" -eq 0 ]; then
-    echo "FAIL [--sysroot @import c]: the C source compiled against a sysroot that does not exist" >&2
-    exit 1
-fi
+refusal_case sysroot-no-headers "'stdio.h' file not found" "$WORK/sysroot_checks" \
+    --sysroot "$WORK/empty_sysroot" stdio_use.sx -o bad_c
 echo "selfhost_cli_parity: --sysroot link + @import c [$HOST_OS sysroot $SYSROOT] OK"
 
 # 7h. Compare a freestanding image that a real linker script places, the

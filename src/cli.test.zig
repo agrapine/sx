@@ -870,6 +870,35 @@ test "a --sysroot that names no directory is an error" {
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "ret7", .{}));
 }
 
+test "an @source file compiles against the C headers of the --sysroot" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dirbuf: [4096]u8 = undefined;
+    const dir = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+    try tmp.dir.createDirPath(io, "empty_sysroot");
+    try tmp.dir.writeFile(io, .{ .sub_path = "puts7.c", .data = "#include <stdio.h>\nint puts7(void) { return puts(\"7\"); }\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "use.sx",
+        .data =
+        \\lib :: @import c {
+        \\    @source "puts7.c";
+        \\};
+        \\puts7 :: () -> i32 @extern(lib);
+        \\main :: () -> i32 { return puts7(); }
+        \\
+        ,
+    });
+
+    const r = try runSxIn(a, io, dir, &.{ "build", "--sysroot", "empty_sysroot", "use.sx", "-o", "use" });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, r.term);
+    try std.testing.expect(std.mem.indexOf(u8, r.stderr, "'stdio.h' file not found") != null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "use", .{}));
+}
+
 test "--code-model kernel on an AArch64 target is an error" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
