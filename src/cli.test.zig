@@ -295,6 +295,17 @@ fn runSxTest(a: std.mem.Allocator, io: std.Io, cwd: []const u8, args: []const []
     return std.process.run(a, io, .{ .argv = argv.items, .cwd = .{ .path = cwd }, .environ_map = &env });
 }
 
+/// Runs sx in `cwd` with the host environment, which a link needs.
+fn runSxIn(a: std.mem.Allocator, io: std.Io, cwd: []const u8, args: []const []const u8) !std.process.RunResult {
+    const raw: [*:null]const ?[*:0]const u8 = @ptrCast(std.c.environ);
+    const host: std.process.Environ = .{ .block = .{ .slice = std.mem.span(raw) } };
+    var env = try host.createMap(a);
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.append(a, corpus_paths.sx_exe);
+    try argv.appendSlice(a, args);
+    return std.process.run(a, io, .{ .argv = argv.items, .cwd = .{ .path = cwd }, .environ_map = &env });
+}
+
 test "sx test exits 1 when no test matches a filter, and 0 with --allow-empty" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -839,6 +850,24 @@ test "sx build --compile-only writes the relocatable object of a sox program and
     try std.testing.expectEqual(std.elf.ET.REL, header.type);
     try std.testing.expectEqual(std.elf.EM.AARCH64, header.machine);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "app", .{}));
+}
+
+test "a --sysroot that names no directory is an error" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dirbuf: [4096]u8 = undefined;
+    const dir = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "ret7.sx", .data = "main :: () -> i32 { return 7; }\n" });
+
+    const missing = try std.fs.path.join(a, &.{ dir, "no_such_sysroot" });
+    const r = try runSxIn(a, io, dir, &.{ "build", "--sysroot", missing, "ret7.sx", "-o", "ret7" });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, r.term);
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "error: --sysroot '{s}' is not a directory\n", .{missing}), r.stderr);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "ret7", .{}));
 }
 
 test "--code-model kernel on an AArch64 target is an error" {
