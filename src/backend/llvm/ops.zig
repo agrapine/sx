@@ -407,10 +407,11 @@ pub const Ops = struct {
 
     // ── Memory ────────────────────────────────────────────
 
-    /// The storage word a narrow integer `ty` occupies, or null when `ty` is
-    /// not an integer narrower than its storage.
+    /// The storage word of `ty` when its value is an integer narrower than that
+    /// word (a narrow integer, or a payload-free enum over a narrow tag type),
+    /// else null.
     fn storageWordType(self: Ops, ty: TypeId) ?c.LLVMTypeRef {
-        const layout = self.e.ir_mod.types.integerLayout(ty) orelse return null;
+        const layout = self.e.ir_mod.types.wordLayout(ty) orelse return null;
         const bits = self.e.ir_mod.types.typeSizeBytes(ty) * 8;
         if (layout.width == bits) return null;
         return c.LLVMIntTypeInContext(self.e.context, @intCast(bits));
@@ -2897,6 +2898,17 @@ pub const Ops = struct {
     }
 
     // ── Enum ops ─────────────────────────────────────────────
+
+    /// The header word of `ty`, an enum or an error channel, that carries tag
+    /// `tag`. An enum's holds the tag's storage word, every other bit clear.
+    fn tagHeader(self: Ops, ty: TypeId, header_ty: c.LLVMTypeRef, tag: i64) c.LLVMValueRef {
+        const word: u64 = switch (self.e.ir_mod.types.get(ty)) {
+            .@"enum" => |e| self.e.ir_mod.types.tagStorageWord(e.tag_type, tag),
+            else => @bitCast(tag),
+        };
+        return c.LLVMConstInt(header_ty, word, 0);
+    }
+
     pub fn emitEnumInit(self: Ops, instruction: *const Inst, ei: EnumInit) void {
         if (ei.payload.isNone()) {
             // Simple enum (no payload) — just a tag integer
@@ -2908,12 +2920,12 @@ pub const Ops = struct {
             } else if (self.e.isMemoryResident(instruction.ty)) {
                 const slot = self.e.residentSlot(instruction.ty);
                 const header_ty = c.LLVMStructGetTypeAtIndex(ty, 0);
-                _ = c.LLVMBuildStore(self.e.builder, c.LLVMConstInt(header_ty, @bitCast(ei.tag), 0), c.LLVMBuildStructGEP2(self.e.builder, ty, slot, 0, "ei.tagp"));
+                _ = c.LLVMBuildStore(self.e.builder, self.tagHeader(instruction.ty, header_ty, ei.tag), c.LLVMBuildStructGEP2(self.e.builder, ty, slot, 0, "ei.tagp"));
                 self.e.mapRef(slot);
             } else if (ty_kind == c.LLVMStructTypeKind) {
                 // Payload enum with no payload — header field 0 holds the tag
                 const header_ty = c.LLVMStructGetTypeAtIndex(ty, 0);
-                const tag_val = c.LLVMConstInt(header_ty, @bitCast(ei.tag), 0);
+                const tag_val = self.tagHeader(instruction.ty, header_ty, ei.tag);
                 var result = c.LLVMGetUndef(ty);
                 result = c.LLVMBuildInsertValue(self.e.builder, result, tag_val, 0, "ei.tag");
                 self.e.mapRef(result);
@@ -2927,7 +2939,7 @@ pub const Ops = struct {
             const union_ty = self.e.toLLVMType(instruction.ty);
             const slot = self.e.residentSlot(instruction.ty);
             const header_ty = c.LLVMStructGetTypeAtIndex(union_ty, 0);
-            _ = c.LLVMBuildStore(self.e.builder, c.LLVMConstInt(header_ty, @bitCast(ei.tag), 0), c.LLVMBuildStructGEP2(self.e.builder, union_ty, slot, 0, "ei.tagp"));
+            _ = c.LLVMBuildStore(self.e.builder, self.tagHeader(instruction.ty, header_ty, ei.tag), c.LLVMBuildStructGEP2(self.e.builder, union_ty, slot, 0, "ei.tagp"));
             const payload_ptr = c.LLVMBuildStructGEP2(self.e.builder, union_ty, slot, 1, "ei.pp");
             if (self.e.getRefIRType(ei.payload)) |payload_ty| {
                 if (self.e.isMemoryResident(payload_ty)) {
@@ -2941,7 +2953,7 @@ pub const Ops = struct {
             // Payload enum with payload — { header, payload_bytes }
             const union_ty = self.e.toLLVMType(instruction.ty);
             const header_ty = c.LLVMStructGetTypeAtIndex(union_ty, 0);
-            const tag_val = c.LLVMConstInt(header_ty, @bitCast(ei.tag), 0);
+            const tag_val = self.tagHeader(instruction.ty, header_ty, ei.tag);
             const payload_val = self.e.resolveRef(ei.payload);
 
             // alloca union, store tag, bitcast payload area, store payload

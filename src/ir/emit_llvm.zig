@@ -1411,7 +1411,7 @@ pub const LLVMEmitter = struct {
                     .float => |v| c.LLVMConstReal(llvm_ty, v),
                     .boolean => |v| c.LLVMConstInt(llvm_ty, @intFromBool(v), 0),
                     .string => |sid| self.constStringAt(llvm_ty, self.ir_mod.types.getString(sid)),
-                    .aggregate => |agg| self.emitConstAggregate(agg, llvm_ty, false),
+                    .aggregate => |agg| self.emitConstAggregate(agg, llvm_ty, global.ty, false),
                     .vtable => c.LLVMConstNull(llvm_ty), // placeholder — initialized in initVtableGlobals after function declarations
                     .null_val => self.nullConstOf(global.ty),
                     .zeroinit => c.LLVMConstNull(llvm_ty),
@@ -1507,7 +1507,7 @@ pub const LLVMEmitter = struct {
                     // wasn't populated yet). Now they must resolve — a still-
                     // unresolved func_ref here is a loud diagnostic, never a
                     // silent null.
-                    const init_val = self.emitConstAggregate(agg, llvm_ty, true);
+                    const init_val = self.emitConstAggregate(agg, llvm_ty, global.ty, true);
                     c.LLVMSetInitializer(llvm_global, init_val);
                 },
                 .func_ref => |fid| {
@@ -1825,7 +1825,7 @@ pub const LLVMEmitter = struct {
             );
             return self.failGlobalInit(llvm_ty);
         };
-        const tag_const = c.LLVMConstInt(c.LLVMStructGetTypeAtIndex(llvm_ty, 0), @bitCast(tag.?), 1);
+        const tag_const = c.LLVMConstInt(c.LLVMStructGetTypeAtIndex(llvm_ty, 0), self.ir_mod.types.tagStorageWord(e.tag_type, tag.?), 0);
         const payload_ty = e.variants[variant].payload;
         if (payload_ty == .void) {
             var parts = [_]c.LLVMValueRef{ tag_const, c.LLVMConstNull(c.LLVMStructGetTypeAtIndex(llvm_ty, 1)) };
@@ -3842,13 +3842,26 @@ pub const LLVMEmitter = struct {
         return c.LLVMConstStructInContext(self.context, &fields, 2, 0);
     }
 
+    /// The type of element `i` of a constant aggregate of type `ty`: a struct's
+    /// field, an array's element, and the tag type of an enum's header.
+    fn constElementType(self: *LLVMEmitter, ty: TypeId, i: usize) ?TypeId {
+        if (ty.isBuiltin()) return null;
+        return switch (self.ir_mod.types.get(ty)) {
+            .@"struct" => |s| if (i < s.fields.len) s.fields[i].ty else null,
+            .array => |a| a.element,
+            .@"enum" => |e| if (i == 0) e.tag_type else null,
+            else => null,
+        };
+    }
+
     /// Serialize a constant aggregate to an LLVM constant. `require_resolved`
     /// governs the func_ref leaves: in Pass 0 (`emitGlobals`) func_map is empty,
     /// so func_refs are left as a transient null placeholder (`false`) and the
     /// whole aggregate is re-emitted by `initVtableGlobals` after Pass 1 with
     /// `true`, where any still-unresolved func_ref is a loud diagnostic — never
-    /// a silently-null function pointer.
-    fn emitConstAggregate(self: *LLVMEmitter, agg: []const ir_inst.ConstantValue, llvm_ty: c.LLVMTypeRef, require_resolved: bool) c.LLVMValueRef {
+    /// a silently-null function pointer. `ty`, the aggregate's type, gives the
+    /// types of its elements.
+    fn emitConstAggregate(self: *LLVMEmitter, agg: []const ir_inst.ConstantValue, llvm_ty: c.LLVMTypeRef, ty: ?TypeId, require_resolved: bool) c.LLVMValueRef {
         const kind = c.LLVMGetTypeKind(llvm_ty);
         const is_struct = kind == c.LLVMStructTypeKind;
         const n: c_uint = @intCast(agg.len);
@@ -3859,12 +3872,16 @@ pub const LLVMEmitter = struct {
                 c.LLVMStructGetTypeAtIndex(llvm_ty, @intCast(i))
             else
                 c.LLVMGetElementType(llvm_ty);
+            const elem_ir = if (ty) |t| self.constElementType(t, i) else null;
+            const int_layout = if (elem_ir) |t| self.ir_mod.types.integerLayout(t) else null;
             vals[i] = switch (cv) {
-                .int => |v| c.LLVMConstInt(elem_ty, @bitCast(v), 1),
+                // An integer element is its storage word, so an enum header
+                // wider than the tag type holds the tag with its spare bits clear.
+                .int => |v| if (int_layout) |layout| c.LLVMConstInt(elem_ty, layout.storageWord(@bitCast(v)), 0) else c.LLVMConstInt(elem_ty, @bitCast(v), 1),
                 .float => |v| c.LLVMConstReal(elem_ty, v),
                 .boolean => |v| c.LLVMConstInt(elem_ty, @intFromBool(v), 0),
                 .string => |sid| self.constStringAt(elem_ty, self.ir_mod.types.getString(sid)),
-                .aggregate => |inner| self.emitConstAggregate(inner, elem_ty, require_resolved),
+                .aggregate => |inner| self.emitConstAggregate(inner, elem_ty, elem_ir, require_resolved),
                 .func_ref => |fid| self.func_map.get(fid.index()) orelse blk: {
                     if (require_resolved) {
                         std.debug.print(
