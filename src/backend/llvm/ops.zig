@@ -670,30 +670,36 @@ pub const Ops = struct {
         };
     }
 
-    // An atomic access type MUST be byte-sized — LLVM rejects a sub-byte
-    // (i1) atomic load/store/rmw/cmpxchg. `bool` lowers to `i1`, so an
-    // `Atomic(bool)` op is performed in its byte-sized storage type (`i8`)
-    // and the value `trunc`/`zext`'d at the boundary. `bool` is the only
-    // sub-byte scalar in sx (atomics are integer/bool/pointer only), so the
-    // promotion is a `bool → i8` special-case rather than a general width
-    // round-up. Returns null when no promotion is needed (the type is
-    // already byte-sized) — callers then use it as-is.
-    fn atomicByteType(self: Ops, ir_ty: TypeId) ?c.LLVMTypeRef {
-        return if (ir_ty == .bool) self.e.cached_i8 else null;
+    // The strongest ordering a compare-exchange may give its failure load:
+    // LLVM refuses `release` and `acq_rel` there.
+    fn failureOrdering(o: ir_inst.AtomicOrdering) c.LLVMAtomicOrdering {
+        return switch (o) {
+            .relaxed, .release => c.LLVMAtomicOrderingMonotonic,
+            .acquire, .acqRel => c.LLVMAtomicOrderingAcquire,
+            .seqCst => c.LLVMAtomicOrderingSequentiallyConsistent,
+        };
+    }
+
+    /// The integer an atomic op on `ty` moves, when it is not `ty` itself: LLVM
+    /// refuses an atomic access whose size is not a whole number of bytes. A
+    /// narrow integer or tag word moves its storage word, every spare bit
+    /// clear, and a `bool` moves its byte.
+    fn atomicWordType(self: Ops, ty: TypeId) ?c.LLVMTypeRef {
+        if (ty == .bool) return self.e.cached_i8;
+        return self.storageWordType(ty);
     }
 
     pub fn emitAtomicLoad(self: Ops, instruction: *const Inst, a: AtomicLoad) void {
         const ptr = self.e.resolveRef(a.ptr);
         const ptr_kind = c.LLVMGetTypeKind(c.LLVMTypeOf(ptr));
         if (ptr_kind == c.LLVMPointerTypeKind and instruction.ty != .void) {
-            const promoted = self.atomicByteType(instruction.ty);
-            const llvm_ty = promoted orelse self.e.toLLVMType(instruction.ty);
-            const raw = c.LLVMBuildLoad2(self.e.builder, llvm_ty, ptr, "atomic_load");
+            const word_ty = self.atomicWordType(instruction.ty);
+            const llvm_ty = self.e.toLLVMType(instruction.ty);
+            const raw = c.LLVMBuildLoad2(self.e.builder, word_ty orelse llvm_ty, ptr, "atomic_load");
             c.LLVMSetOrdering(raw, llvmOrdering(a.ordering));
             c.LLVMSetAlignment(raw, @intCast(self.e.ir_mod.types.typeSizeBytes(instruction.ty)));
-            // Narrow the byte-sized load back to the value type (i8 → i1).
-            const result = if (promoted != null)
-                c.LLVMBuildTrunc(self.e.builder, raw, self.e.toLLVMType(instruction.ty), "atomic_load.nb")
+            const result = if (word_ty != null)
+                c.LLVMBuildTrunc(self.e.builder, raw, llvm_ty, "atomic_load.value")
             else
                 raw;
             self.e.mapRef(result);
@@ -724,15 +730,65 @@ pub const Ops = struct {
         const val = self.e.resolveRef(a.operand);
         const ptr_kind = c.LLVMGetTypeKind(c.LLVMTypeOf(ptr));
         if (ptr_kind == c.LLVMPointerTypeKind and instruction.ty != .void) {
-            // No sub-byte promotion here: `Atomic(bool)` rmw is rejected at the
-            // sx level ("requires an integer type"), so a sub-byte element can
-            // never reach this emitter (unlike load/store, which bool uses).
             const is_unsigned = self.e.ir_mod.types.isUnsignedInt(a.val_ty);
-            const result = c.LLVMBuildAtomicRMW(self.e.builder, rmwBinOp(a.kind, is_unsigned), ptr, val, llvmOrdering(a.ordering), 0);
-            self.e.mapRef(result);
+            const word_ty = self.atomicWordType(a.val_ty) orelse {
+                self.e.mapRef(c.LLVMBuildAtomicRMW(self.e.builder, rmwBinOp(a.kind, is_unsigned), ptr, val, llvmOrdering(a.ordering), 0));
+                return;
+            };
+            // On zero-extended words, a swap, a bitwise op and an unsigned
+            // min or max give a word whose spare bits are clear. An add, a sub
+            // and a signed min or max must wrap or compare at the width.
+            const on_word = switch (a.kind) {
+                .xchg, .@"and", .@"or", .xor => true,
+                .min, .max => is_unsigned,
+                .add, .sub => false,
+            };
+            const llvm_ty = self.e.toLLVMType(a.val_ty);
+            if (!on_word) return self.e.mapRef(self.emitAtomicRmwLoop(a, ptr, val, llvm_ty, word_ty));
+            const word = c.LLVMBuildZExt(self.e.builder, val, word_ty, "rmw.operand");
+            const old = c.LLVMBuildAtomicRMW(self.e.builder, rmwBinOp(a.kind, is_unsigned), ptr, word, llvmOrdering(a.ordering), 0);
+            self.e.mapRef(c.LLVMBuildTrunc(self.e.builder, old, llvm_ty, "rmw.old"));
         } else {
             self.e.mapRef(self.e.undefOf(instruction.ty));
         }
+    }
+
+    /// A read-modify-write of a narrow integer as a compare-exchange loop on
+    /// its storage word: the new value is computed at the width of the type,
+    /// and the exchange carries the op's ordering. Returns the old value.
+    fn emitAtomicRmwLoop(self: Ops, a: AtomicRmw, ptr: c.LLVMValueRef, val: c.LLVMValueRef, llvm_ty: c.LLVMTypeRef, word_ty: c.LLVMTypeRef) c.LLVMValueRef {
+        const b = self.e.builder;
+        const first = c.LLVMBuildLoad2(b, word_ty, ptr, "rmw.first");
+        c.LLVMSetOrdering(first, c.LLVMAtomicOrderingMonotonic);
+        c.LLVMSetAlignment(first, @intCast(self.e.ir_mod.types.typeSizeBytes(a.val_ty)));
+        const entry_bb = c.LLVMGetInsertBlock(b);
+        const cur_fn = c.LLVMGetBasicBlockParent(entry_bb);
+        const loop_bb = c.LLVMAppendBasicBlockInContext(self.e.context, cur_fn, "rmw.loop");
+        const done_bb = c.LLVMAppendBasicBlockInContext(self.e.context, cur_fn, "rmw.done");
+        _ = c.LLVMBuildBr(b, loop_bb);
+
+        c.LLVMPositionBuilderAtEnd(b, loop_bb);
+        const word = c.LLVMBuildPhi(b, word_ty, "rmw.word");
+        const old = c.LLVMBuildTrunc(b, word, llvm_ty, "rmw.old");
+        const new = switch (a.kind) {
+            .add => c.LLVMBuildAdd(b, old, val, "rmw.new"),
+            .sub => c.LLVMBuildSub(b, old, val, "rmw.new"),
+            .min => c.LLVMBuildSelect(b, c.LLVMBuildICmp(b, c.LLVMIntSLT, old, val, "rmw.keep"), old, val, "rmw.new"),
+            .max => c.LLVMBuildSelect(b, c.LLVMBuildICmp(b, c.LLVMIntSGT, old, val, "rmw.keep"), old, val, "rmw.new"),
+            .xchg, .@"and", .@"or", .xor => unreachable,
+        };
+        const new_word = c.LLVMBuildZExt(b, new, word_ty, "rmw.new.word");
+        const pair = c.LLVMBuildAtomicCmpXchg(b, ptr, word, new_word, llvmOrdering(a.ordering), failureOrdering(a.ordering), 0);
+        c.LLVMSetWeak(pair, 1);
+        const seen = c.LLVMBuildExtractValue(b, pair, 0, "rmw.seen");
+        const swapped = c.LLVMBuildExtractValue(b, pair, 1, "rmw.swapped");
+        var incoming_vals = [_]c.LLVMValueRef{ first, seen };
+        var incoming_bbs = [_]c.LLVMBasicBlockRef{ entry_bb, loop_bb };
+        c.LLVMAddIncoming(word, &incoming_vals, &incoming_bbs, 2);
+        _ = c.LLVMBuildCondBr(b, swapped, done_bb, loop_bb);
+
+        c.LLVMPositionBuilderAtEnd(b, done_bb);
+        return old;
     }
 
     // LLVMBuildAtomicCmpXchg returns a `{ T, i1 }` pair: field 0 = the value
@@ -747,19 +803,21 @@ pub const Ops = struct {
         const new = self.e.resolveRef(a.new);
         const ptr_kind = c.LLVMGetTypeKind(c.LLVMTypeOf(ptr));
         if (ptr_kind == c.LLVMPointerTypeKind and instruction.ty != .void) {
-            // No sub-byte promotion: `Atomic(bool)` cmpxchg is rejected at the
-            // sx level (integer-only), so a sub-byte element never reaches here.
+            const word_ty = self.atomicWordType(a.val_ty);
             const pair = c.LLVMBuildAtomicCmpXchg(
                 self.e.builder,
                 ptr,
-                cmp,
-                new,
+                if (word_ty) |w| c.LLVMBuildZExt(self.e.builder, cmp, w, "cas.cmp") else cmp,
+                if (word_ty) |w| c.LLVMBuildZExt(self.e.builder, new, w, "cas.new") else new,
                 llvmOrdering(a.success_ordering),
                 llvmOrdering(a.failure_ordering),
                 0, // singleThread = false
             );
             if (a.weak) c.LLVMSetWeak(pair, 1);
-            const actual = c.LLVMBuildExtractValue(self.e.builder, pair, 0, "cas.actual");
+            const actual = if (word_ty != null)
+                c.LLVMBuildTrunc(self.e.builder, c.LLVMBuildExtractValue(self.e.builder, pair, 0, "cas.word"), self.e.toLLVMType(a.val_ty), "cas.actual")
+            else
+                c.LLVMBuildExtractValue(self.e.builder, pair, 0, "cas.actual");
             const success = c.LLVMBuildExtractValue(self.e.builder, pair, 1, "cas.success");
             const opt_ty = self.e.toLLVMType(instruction.ty);
             if (self.optionalShape(instruction.ty) == .high_bit) {
@@ -808,10 +866,8 @@ pub const Ops = struct {
                 self.e.advanceRefCounter();
                 return;
             }
-            // Widen a sub-byte value (bool/i1) to its byte storage type so the
-            // atomic store is byte-sized (LLVM rejects an i1 atomic).
-            if (self.atomicByteType(a.val_ty)) |byte_ty| {
-                val = c.LLVMBuildZExt(self.e.builder, val, byte_ty, "atomic_store.nb");
+            if (self.atomicWordType(a.val_ty)) |word_ty| {
+                val = c.LLVMBuildZExt(self.e.builder, val, word_ty, "atomic_store.word");
             }
             const st = c.LLVMBuildStore(self.e.builder, val, ptr);
             c.LLVMSetOrdering(st, llvmOrdering(a.ordering));
