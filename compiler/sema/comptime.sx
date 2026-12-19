@@ -1041,8 +1041,11 @@ sema_ct :: scope {
         cycleErrModId: u32 = 0;
         cycleErrNodeId: ast.NodeId = 0;
         cpuCallDepth: u32 = 0;
-        // The evaluation folds a constant: a spread in a literal outside a
-        // function body contributes a field only by a conversion that folds.
+        // The evaluation folds a constant. Outside a `@run` and a function
+        // body, a function call, a read of a mutable global and a read of
+        // `context` give no value: a constant that holds one is evaluated at
+        // each use. A spread contributes a field only by a conversion that
+        // folds.
         foldsConstant: bool = false;
         errSite: ?sema_ctx.SourceSite = null;
         errLoc: ?ErrLoc = null;
@@ -3631,7 +3634,7 @@ sema_ct :: scope {
                 if ti := targetIdx {
                     fTy := tr.fields.items[ti].ty;
                     if from := fs.spreadTy {
-                        if self.foldsConstant and self.cpuCallDepth == 0 and !sema_decl.spreadConversionFolds(tt, from, fTy) {
+                        if self.foldsConstant and !sema_decl.spreadConversionFolds(tt, from, fTy) {
                             self.errMsg = concat("cannot implicitly convert '", concat(tt.formatTypeName(from), concat("' to '", concat(tt.formatTypeName(fTy), "'"))));
                             self.errSite = v.braceLitSite;
                             return out;
@@ -4434,9 +4437,11 @@ sema_ct :: scope {
                         savedSub := self.currentSubst;
                         savedPres := self.provenPresent;
                         savedCpuDepth := self.cpuCallDepth;
+                        savedFolds := self.foldsConstant;
                         self.currentSubst = hit.subst;
                         self.provenPresent = .{};
                         self.cpuCallDepth = 0;
+                        self.foldsConstant = false;
                         fnEnv := List(Binding){};
                         defer fnEnv.deinit();
                         r := EvalResult{};
@@ -4457,6 +4462,7 @@ sema_ct :: scope {
                             r = EvalResult{ flow = .failed };
                         }
                         self.cpuCallDepth = savedCpuDepth;
+                        self.foldsConstant = savedFolds;
                         self.provenPresent.deinit();
                         self.provenPresent = savedPres;
                         self.currentSubst.items.deinit();
@@ -4821,7 +4827,16 @@ sema_ct :: scope {
             return self.initGlobalSlot(ownerIdx);
         }
 
+        // Whether the fold of a constant stops at `what`, a value that is
+        // evaluated at each use.
+        foldStopsAt :: (self: *Evaluator, what: string) -> bool {
+            if !self.foldsConstant { return false; }
+            self.errMsg = concat(what, " is evaluated at each use, so a constant that holds it does not fold");
+            return true;
+        }
+
         ensureGlobalCell :: (self: *Evaluator, fd: symbols.DeclEntry, access: GlobalAccess) -> ?i64 {
+            if access == .read and self.foldStopsAt(concat("the mutable global '", concat(fd.name, "'"))) { return null; }
             slotIdx := self.ensureGlobalSlot(fd, null) ?? return null;
             cid := self.globalSlots.items[slotIdx].cellId;
             if access != .addr {
@@ -4853,6 +4868,7 @@ sema_ct :: scope {
                             savedSub := self.currentSubst;
                             savedGlobalInit := self.isGlobalInit;
                             savedCpuDepth := self.cpuCallDepth;
+                            savedFolds := self.foldsConstant;
                             self.provenPresent = .{};
                             self.currentSubst = .{};
                             self.cpuCallDepth = 0;
@@ -4860,6 +4876,7 @@ sema_ct :: scope {
                             match ftree.nodes.items[cd.value as i64].data {
                                 case .comptime_expr: |inner| {
                                     self.isGlobalInit = true;
+                                    self.foldsConstant = false;
                                     r = self.evalNode(fd.modId, fd.scopeId, inner, *emptyEnv);
                                 }
                                 else: {
@@ -4869,6 +4886,7 @@ sema_ct :: scope {
                             }
                             self.isGlobalInit = savedGlobalInit;
                             self.cpuCallDepth = savedCpuDepth;
+                            self.foldsConstant = savedFolds;
                             self.provenPresent.deinit();
                             self.provenPresent = savedPres;
                             self.currentSubst.items.deinit();
@@ -5143,7 +5161,10 @@ sema_ct :: scope {
                 case .identifier: |idx| {
                     nm := tree.identifiers.items[idx as i64].name;
                     if cid := Evaluator.lookupVar(env, nm) { return cid; }
-                    if slice.equal(nm, "context") { return self.ensureContextCell(); }
+                    if slice.equal(nm, "context") {
+                        if self.foldStopsAt("'context'") { return null; }
+                        return self.ensureContextCell();
+                    }
                     if d := sema_types.resolveDeclName(self.ctx, scopeId, nm, false) {
                         if fd := sema_types.followDeclAlias(self.ctx, d) {
                             if fd.kind == .var_d {
@@ -5998,6 +6019,10 @@ sema_ct :: scope {
                 return EvalResult{ flow = .failed };
             }
 
+            if (fd.name.len == 0 or fd.name[0] != '@') and self.foldStopsAt(concat("the call of '", concat(dispName, "'"))) {
+                return EvalResult{ flow = .failed };
+            }
+
             if self.ctx.graph.isStdlibModule(fnModId) {
                 if slice.equal(fd.name, "format") {
                     return self.evalStdFormat(callModId, callScopeId, argsRange, callerEnv);
@@ -6418,6 +6443,7 @@ sema_ct :: scope {
         }
 
         evalCallLambda :: (self: *Evaluator, lamVal: EvalVal, callModId: u32, callScopeId: u32, argsRange: ast.SliceRange, callerEnv: *List(Binding)) -> EvalResult {
+            if self.foldStopsAt("the call of a lambda") { return EvalResult{ flow = .failed }; }
             if self.depth >= MAX_VM_DEPTH {
                 self.errMsg = "@run exceeded recursion depth limit";
                 return EvalResult{ flow = .failed };
@@ -11963,11 +11989,14 @@ sema_ct :: scope {
                 case .comptime_expr: |inner| {
                     savedGlobalInit := self.isGlobalInit;
                     savedCpuDepth := self.cpuCallDepth;
+                    savedFolds := self.foldsConstant;
                     self.isGlobalInit = false;
                     self.cpuCallDepth = 0;
+                    self.foldsConstant = false;
                     r := self.evalNode(modId, scopeId, inner, env);
                     self.isGlobalInit = savedGlobalInit;
                     self.cpuCallDepth = savedCpuDepth;
+                    self.foldsConstant = savedFolds;
                     return r;
                 }
                 case .comptime_pack_ref: |pname| {
@@ -12226,6 +12255,7 @@ sema_ct :: scope {
                         return EvalResult{ val = EvalVal{ kind = .scope_v, strVal = "@host" } };
                     }
                     if slice.equal(nm, "context") {
+                        if self.foldStopsAt("'context'") { return EvalResult{ flow = .failed }; }
                         cc := self.ensureContextCell();
                         return EvalResult{ val = self.cloneVal(self.cells.items[cc]) };
                     }
@@ -16826,7 +16856,7 @@ sema_ct :: scope {
     // The value of `nid`, a read of a part of `object`, when `object` is rooted
     // at a module constant: the evaluator folds the constant, spreads and
     // defaults included. A value the evaluator does not give is no error: the
-    // read then lowers as a read of the constant's storage.
+    // read then lowers at run time.
     private evalModuleConstPlace :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, object: ast.NodeId, nid: ast.NodeId) -> sema_ctx.ComptimeVal {
         if !placeRootIsModuleConst(ctx, modId, scopeId, object) { return .none; }
         savedInTypeInt := ctx.inTypeIntEval;
