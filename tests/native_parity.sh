@@ -707,6 +707,7 @@ FEATURE_PARITY_SPECS=(
     "0902-open-set-dispatch|examples/types/0902-types-open-set-dispatch.sx"
     "0908-open-set-downcast|examples/types/0908-types-open-set-downcast.sx"
     "0909-open-set-type-switch|examples/types/0909-types-open-set-type-switch.sx"
+    "aggregate-move-bytes|examples/memory/an-aggregate-store-and-load-move-exactly-its-bytes.sx"
     "frem-typeinfo-edges|$work/probe_frem_typeinfo.sx"
     "error-payload|$work/probe_error_payload.sx"
     "const-aggregates|$work/probe_const_aggregates.sx"
