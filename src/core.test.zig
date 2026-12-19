@@ -182,8 +182,8 @@ test "debug info gives a function the lines of its own declaration and closing b
     try std.testing.expectEqualSlices(u32, &.{ 3, 3, 4, 4, 5 }, show.insts);
     const main = try debugLines(arena.allocator(), "main.sx", source, "main");
     try std.testing.expectEqual(@as(u32, 7), main.scope);
-    // The call of the start bindings, the body, and the implicit return.
-    try std.testing.expectEqualSlices(u32, &.{ 7, 8, 9, 10 }, main.insts);
+    // The calls of the two start bindings, the body, and the implicit return.
+    try std.testing.expectEqualSlices(u32, &.{ 7, 7, 8, 9, 10 }, main.insts);
 }
 
 test "debug info gives a lambda the file and line of its own body, not those of the function that holds it" {
