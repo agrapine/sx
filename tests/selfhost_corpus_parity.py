@@ -15,8 +15,11 @@ agree with the expected files on every eligible example of the whole corpus.
 """
 
 import argparse
+import base64
 import concurrent.futures
 import fnmatch
+import inspect
+import io
 import json
 import os
 import platform
@@ -25,6 +28,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 from dataclasses import dataclass, field
@@ -1007,7 +1011,42 @@ def compare(args, examples_dir, filters, candidate, report=None, progress=True, 
 
 # ---------------------------------------------------------------------------
 # The native corpus sweep of tests/selfhost_core_parity.sh: the class of the
-# native build of one example, before the Linux VM runs the programs.
+# native build of one example, the run of the programs on Linux, and the check
+# of each result.
+
+def run_program(path, timeout):
+    """The exit code and the stdout of the program at `path`. The exit code is None when the program runs past `timeout` seconds."""
+    try:
+        r = subprocess.run([path], capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        return None, e.stdout or b""
+    return (128 - r.returncode if r.returncode < 0 else r.returncode), r.stdout
+
+
+# `python3 -c SWEEP_RUNNER <suffix> <timeout>` reads a tar.gz of programs on
+# stdin, runs each file that ends in `.<suffix>` with run_program, and prints
+# {file name without the suffix: [exit code or null, base64 stdout]}.
+SWEEP_RUNNER = "import base64, io, json, os, subprocess, sys, tarfile, tempfile\n\n" + inspect.getsource(run_program) + """
+sfx = "." + sys.argv[1]
+timeout = float(sys.argv[2])
+with tempfile.TemporaryDirectory() as td:
+    with tarfile.open(fileobj=io.BytesIO(sys.stdin.buffer.read()), mode="r:gz") as tf:
+        tf.extractall(td)
+    res = {}
+    for name in sorted(os.listdir(td)):
+        if not name.endswith(sfx):
+            continue
+        p = os.path.join(td, name)
+        os.chmod(p, 0o755)
+        rc, out = run_program(p, timeout)
+        res[name[: -len(sfx)]] = [rc, base64.b64encode(out).decode()]
+    print(json.dumps(res))
+"""
+
+
+def exit_text(rc):
+    return "timeout" if rc is None else str(rc)
+
 
 @dataclass
 class SweepTools:
@@ -1020,12 +1059,29 @@ class SweepTools:
     cwd: Optional[str] = None
     env: Optional[dict] = None
     native_timeout: float = 25.0  # seconds for one build-native
+    vm: str = ""  # the Lima VM that runs the programs on a host that is not Linux
+    run_timeout: float = 10.0  # seconds for one program of sx-boot
+    reference_run_timeout: float = 15.0  # seconds for one program of the reference
 
     def cpu(self):
         return "aarch64" if self.arch == "arm64" else "x86_64"
 
     def run(self, argv, timeout=180):
         return subprocess.run(argv, cwd=self.cwd, env=self.env, capture_output=True, text=True, timeout=timeout)
+
+    def run_programs(self, programs):
+        """The result of run_program for each program of `programs` ({key: path}), on Linux: here on a Linux host, else in the VM."""
+        sfx = "." + self.arch
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for key, path in programs.items():
+                tf.add(path, arcname=key + sfx)
+        runner = ["python3", "-c", SWEEP_RUNNER, self.arch, str(self.run_timeout)]
+        cmd = runner if self.host_os == "linux" else ["limactl", "shell", self.vm, "--"] + runner
+        proc = subprocess.run(cmd, input=buf.getvalue(), capture_output=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f"the program runner exited {proc.returncode}: {proc.stderr.decode('utf-8', 'replace').strip()}")
+        return {key: (rc, base64.b64decode(out)) for key, (rc, out) in json.loads(proc.stdout).items()}
 
 
 @dataclass
@@ -1038,6 +1094,7 @@ class SweepOutcome:
     exp_rc: int = 0
     exp_out: str = ""
     runs: bool = False  # the VM runs the ELF of the example
+    src: str = ""
 
 
 def linux_target(value):
@@ -1078,7 +1135,7 @@ def sweep_classify(tools, category, name, src, exp_dir):
     compile_only = bool(cfg.get("compile_only"))
 
     def outcome(kind, detail="", code=0, **kw):
-        return SweepOutcome(kind, category, name, detail, code, **kw)
+        return SweepOutcome(kind, category, name, detail, code, src=src, **kw)
 
     r = tools.run([tools.sx_boot, "build-native", "--arch", tools.arch, src, "-o", elf], tools.native_timeout)
     if r.returncode < 0 or r.returncode >= 128 or "unexpected type kind" in r.stderr or "panic:" in r.stderr.lower():
@@ -1174,6 +1231,28 @@ def sweep_classify(tools, category, name, src, exp_dir):
     if restriction is not None:
         return outcome("restricted", restriction, exp_rc=exp_rc, exp_out=exp_out, runs=True)
     return outcome("accept", exp_rc=exp_rc, exp_out=exp_out, runs=True)
+
+
+def sweep_mismatch(tools, o, got_rc, got_out):
+    """The difference between the result of the sx-boot program of `o` and the result of the reference program,
+    or None when the result agrees with the expected files or with the program of the reference build."""
+    def norm(s):
+        return re.sub(r"0x[0-9a-f]{4,}", "0xADDR", s).strip()
+
+    got = got_out.decode("utf-8", errors="replace")
+    if got_rc == o.exp_rc and norm(got) == norm(o.exp_out):
+        return None
+    if tools.host_os != "linux" and got_rc == 0 and got == "skipped (not macos)\n":
+        return None
+    oracle_bin = os.path.join(tools.oracle_dir, f"{o.category}__{o.name}")
+    rp = tools.run([tools.reference, "build", o.src, "-o", oracle_bin], 30)
+    if rp.returncode != 0:
+        return f"prod build failed ({rp.returncode}): {first_line(rp.stderr, 120) or first_line(rp.stdout, 120)}"
+    orc, oout = run_program(oracle_bin, tools.reference_run_timeout)
+    oout = oout.decode("utf-8", errors="replace")
+    if got_rc != orc or norm(got) != norm(oout):
+        return f"boot_rc={exit_text(got_rc)} prod_rc={exit_text(orc)} boot_out={got[:100]!r} prod_out={oout[:100]!r}"
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -1400,6 +1479,29 @@ def self_test(args):
         o = sweep("native-and-llvm-reject", "basic/is-compiled-and-not-run.sx")
         check(o.kind == "uncovered_restriction",
               "the sweep fails on a native restriction of a compile_only example that the LLVM backend does not lower")
+
+        # With host_os "linux", the reference builds each program of these checks for the host, and it runs here.
+        spin = "runs-for-ever-without-safety-checks"
+        spin_key = f"basic__{spin}"
+        spin_exp = os.path.join(examples_dir, "basic", "expected", spin)
+        spin_src = os.path.relpath(os.path.join(examples_dir, "basic", spin + ".sx"), ROOT)
+        spin_exe = os.path.join(tools.elf_dir, f"{spin_key}.{tools.arch}")
+        here = SweepTools(args.reference, boot, tools.arch, "linux", tools.elf_dir, tools.oracle_dir, cwd=mirror,
+                          env=dict(os.environ, TMPDIR=os.path.join(mirror, ".tmp"), SX_STDLIB_PATH=os.path.join(mirror, "library")),
+                          run_timeout=2.0, reference_run_timeout=2.0)
+        built = here.run([args.reference, "build", spin_src, "-o", spin_exe])
+        try:
+            ran = here.run_programs({spin_key: spin_exe})
+        except RuntimeError as e:
+            ran = {spin_key: str(e)}
+        check(built.returncode == 0 and ran == {spin_key: (None, b"")},
+              "the sweep gives no exit code to a program that runs past the timeout")
+        o = SweepOutcome("accept", "basic", spin, src=spin_src, exp_rc=int(read_text(spin_exp + ".exit")),
+                         exp_out=read_text(spin_exp + ".stdout") or "", runs=True)
+        check(sweep_mismatch(here, o, None, b"") is None,
+              "a program that runs past the timeout agrees with a reference program that runs past it")
+        check((sweep_mismatch(here, o, 0, b"") or "").startswith("boot_rc=0 prod_rc=timeout"),
+              "a program that exits differs from a reference program that runs past the timeout")
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
