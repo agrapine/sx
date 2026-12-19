@@ -1656,6 +1656,49 @@ for spec in \
     rt_ok=$((rt_ok + 1))
 done
 
+# sx-boot refuses an operand type that saturating or overflow arithmetic does not
+# take, with the message of the Zig compiler at the operand that its
+# instantiation note names.
+for src in \
+    examples/diagnostics/a-saturating-add-of-a-float-is-a-compile-error.sx \
+    examples/diagnostics/an-overflow-add-of-an-integer-vector-is-a-compile-error.sx; do
+    set +e
+    zig_diag="$("$SX_BIN" ir-bin --target aarch64-apple-macos "$src" -o "$work/math_bad.sir" 2>&1 | \
+        awk '/^error: /{msg=substr($0,8)} /^  --> /{loc=substr($0,7)} END{if (loc != "") print loc ": error: " msg}')"
+    boot_diag="$(SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --target aarch64-apple-macos "$src" -o "$work/math_bad.ll" 2>&1)"
+    boot_diag_rc=$?
+    set -e
+    if [ "$boot_diag_rc" -eq 0 ] || [ -z "$zig_diag" ] || [ "sx-boot: $zig_diag" != "$boot_diag" ]; then
+        echo "FAIL math operand refusal [$src]: rc=$boot_diag_rc, differs from Zig" >&2
+        diff -u <(printf '%s\n' "sx-boot: $zig_diag") <(printf '%s\n' "$boot_diag") >&2 || true
+        exit 1
+    fi
+    rt_ok=$((rt_ok + 1))
+done
+
+# sx-boot refuses an @int width outside 1 to 64 and a signedness other than
+# `.signed` or `.unsigned`, in a type and in compile-time evaluation, with the
+# first message and location of the Zig compiler.
+for src in \
+    examples/diagnostics/a-128-bit-integer-type-is-a-compile-error.sx \
+    examples/diagnostics/an-int-width-of-257-is-not-a-1-bit-integer.sx \
+    examples/diagnostics/an-int-width-out-of-range-under-run-is-a-compile-error.sx \
+    examples/diagnostics/an-int-signedness-other-than-signed-or-unsigned-is-a-compile-error.sx \
+    examples/diagnostics/an-int-signedness-under-run-that-is-not-a-choice-is-a-compile-error.sx; do
+    set +e
+    zig_diag="$("$SX_BIN" ir-bin --target aarch64-apple-macos "$src" -o "$work/int_ctor_bad.sir" 2>&1 | \
+        awk '/^error: /{if (msg == "") msg=substr($0,8)} /^  --> /{if (loc == "") loc=substr($0,7)} END{if (loc != "") print loc ": error: " msg}')"
+    boot_diag="$(SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --target aarch64-apple-macos "$src" -o "$work/int_ctor_bad.ll" 2>&1)"
+    boot_diag_rc=$?
+    set -e
+    if [ "$boot_diag_rc" -eq 0 ] || [ -z "$zig_diag" ] || [ "sx-boot: $zig_diag" != "$boot_diag" ]; then
+        echo "FAIL @int argument refusal [$src]: rc=$boot_diag_rc, differs from Zig" >&2
+        diff -u <(printf '%s\n' "sx-boot: $zig_diag") <(printf '%s\n' "$boot_diag") >&2 || true
+        exit 1
+    fi
+    rt_ok=$((rt_ok + 1))
+done
+
 # The output of the build, the output of the program and its exit status match
 # the Zig compiler.
 for src in \

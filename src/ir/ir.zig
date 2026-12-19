@@ -18,6 +18,7 @@ pub const error_analysis = @import("error_analysis.zig");
 pub const error_flow = @import("error_flow.zig");
 pub const ffi_objc = @import("ffi_objc.zig");
 pub const semantic_diagnostics = @import("semantic_diagnostics.zig");
+pub const runtime_bindings = @import("runtime_bindings.zig");
 
 pub const TypeId = types.TypeId;
 pub const TypeInfo = types.TypeInfo;

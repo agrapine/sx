@@ -24,6 +24,18 @@ llvm_ops :: scope {
         }
     }
 
+    // The strongest ordering a compare-exchange may give its failure load:
+    // LLVM refuses `release` and `acq_rel` there.
+    failureOrderingName :: (ord: sir.AtomicOrdering) -> string {
+        match ord {
+            case .relaxed: return "monotonic";
+            case .acquire: return "acquire";
+            case .release: return "monotonic";
+            case .acq_rel: return "acquire";
+            case .seq_cst: return "seq_cst";
+        }
+    }
+
     rmwOpName :: (kind: sir.AtomicRmwKind, isUnsigned: bool) -> string {
         match kind {
             case .add: return "add";
@@ -1061,8 +1073,8 @@ llvm_ops :: scope {
             e.setErr("atomic_load missing ordering");
             return;
         };
-        promoted := ins.ty == llvm_types.TYPE_BOOL;
-        loadLt := if promoted then e.tc.ltI8 else e.tc.toLLVM(ins.ty);
+        valLt := e.tc.toLLVM(ins.ty);
+        loadLt := atomicWordType(e, ins.ty) ?? valLt;
         al := sir.typeSize(e.m, ins.ty) as u64;
         if al < 1 { al = 1; }
         res := e.nextTmp();
@@ -1078,12 +1090,16 @@ llvm_ops :: scope {
         b.puts(", align ");
         b.putU64(al);
         b.putc('\n');
-        rawVal : llvm_state.Val = .{ name = res, ty = loadLt };
-        if promoted {
-            e.mapRef(e.buildCast("trunc", rawVal, e.tc.ltI1));
-        } else {
-            e.mapRef(rawVal);
-        }
+        e.mapRef(e.buildCast("trunc", .{ name = res, ty = loadLt }, valLt));
+    }
+
+    // The integer an atomic op on `ty` moves, when it is not `ty` itself: LLVM
+    // refuses an atomic access whose size is not a whole number of bytes. A
+    // narrow integer or tag word moves its storage word, every spare bit
+    // clear, and a `bool` moves its byte.
+    atomicWordType :: (e: *llvm_state.Emitter, ty: u32) -> ?u32 {
+        if ty == llvm_types.TYPE_BOOL { return e.tc.ltI8; }
+        return e.tc.storageWordType(ty);
     }
 
     emitAtomicStore :: (e: *llvm_state.Emitter, ins: *sir.InstRec) {
@@ -1105,8 +1121,8 @@ llvm_ops :: scope {
             return;
         };
         coerced := e.coerceArg(val, e.tc.toLLVM(valTy));
-        if valTy == llvm_types.TYPE_BOOL {
-            coerced = e.buildCast("zext", coerced, e.tc.ltI8);
+        if wordLt := atomicWordType(e, valTy) {
+            coerced = e.buildCast("zext", coerced, wordLt);
         }
         al := sir.typeSize(e.m, valTy) as u64;
         if al < 1 { al = 1; }
@@ -1142,27 +1158,119 @@ llvm_ops :: scope {
         };
         valTy := ins.optTy ?? ins.ty;
         isUnsigned := sir.isUnsignedInt(e.m, valTy);
-        coerced := e.coerceArg(val, e.tc.toLLVM(ins.ty));
-        al := e.tc.get(coerced.ty).abiAlign;
+        valLt := e.tc.toLLVM(valTy);
+        coerced := e.coerceArg(val, valLt);
+        wordLt := atomicWordType(e, valTy) ?? {
+            e.mapRef(emitAtomicRmwInst(e, rmwOpName(kind, isUnsigned), ptr, coerced, ord));
+            return;
+        };
+        // On zero-extended words, a swap, a bitwise op and an unsigned min or
+        // max give a word whose spare bits are clear. An add, a sub and a
+        // signed min or max must wrap or compare at the width.
+        onWord := kind == .xchg or kind == .bit_and or kind == .bit_or or kind == .bit_xor or ((kind == .min or kind == .max) and isUnsigned);
+        if !onWord {
+            e.mapRef(emitAtomicRmwLoop(e, kind, ord, ptr, coerced, wordLt));
+            return;
+        }
+        old := emitAtomicRmwInst(e, rmwOpName(kind, isUnsigned), ptr, e.buildCast("zext", coerced, wordLt), ord);
+        e.mapRef(e.buildCast("trunc", old, valLt));
+    }
+
+    emitAtomicRmwInst :: (e: *llvm_state.Emitter, op: string, ptr: llvm_state.Val, val: llvm_state.Val, ord: sir.AtomicOrdering) -> llvm_state.Val {
+        al := e.tc.get(val.ty).abiAlign;
         if al < 1 { al = 1; }
         res := e.nextTmp();
         b := e.curBody();
         b.puts("  ");
         b.puts(res);
         b.puts(" = atomicrmw ");
-        b.puts(rmwOpName(kind, isUnsigned));
+        b.puts(op);
         b.puts(" ptr ");
         b.puts(ptr.name);
         b.puts(", ");
-        b.puts(e.tc.textOf(coerced.ty));
+        b.puts(e.tc.textOf(val.ty));
         b.putc(' ');
-        b.puts(coerced.name);
+        b.puts(val.name);
         b.putc(' ');
         b.puts(orderingName(ord));
         b.puts(", align ");
         b.putU64(al);
         b.putc('\n');
-        e.mapRef(.{ name = res, ty = coerced.ty });
+        return .{ name = res, ty = val.ty };
+    }
+
+    // A read-modify-write of a narrow integer as a compare-exchange loop on its
+    // storage word: the new value is computed at the width of the type, and the
+    // exchange carries the op's ordering. Returns the old value.
+    emitAtomicRmwLoop :: (e: *llvm_state.Emitter, kind: sir.AtomicRmwKind, ord: sir.AtomicOrdering, ptr: llvm_state.Val, val: llvm_state.Val, wordLt: u32) -> llvm_state.Val {
+        wordText := e.tc.textOf(wordLt);
+        al := e.tc.get(wordLt).abiAlign;
+        if al < 1 { al = 1; }
+        first := e.nextTmp();
+        fb := e.curBody();
+        fb.puts("  ");
+        fb.puts(first);
+        fb.puts(" = load atomic ");
+        fb.puts(wordText);
+        fb.puts(", ptr ");
+        fb.puts(ptr.name);
+        fb.puts(" monotonic, align ");
+        fb.putU64(al);
+        fb.putc('\n');
+        entryBlk := e.curBlockIdx;
+        loopBlk := e.addBlock(e.nextSubLabel("rmw.loop."));
+        doneBlk := e.addBlock(e.nextSubLabel("rmw.done."));
+        e.setTerm(.br(loopBlk));
+
+        e.curBlockIdx = loopBlk;
+        word : llvm_state.Val = .{ name = e.nextTmp(), ty = wordLt };
+        old := e.buildCast("trunc", word, val.ty);
+        nw : llvm_state.Val = .{};
+        if kind == .add {
+            nw = e.buildBinOp("add", old, val);
+        } else if kind == .sub {
+            nw = e.buildBinOp("sub", old, val);
+        } else {
+            nw = e.buildSelect(e.buildICmp(if kind == .min then "slt" else "sgt", old, val), old, val);
+        }
+        nwWord := e.buildCast("zext", nw, wordLt);
+        pairFields : List(u32) = .{};
+        pairFields.append(wordLt);
+        pairFields.append(e.tc.ltI1);
+        pairLt := e.tc.internStruct(false, *pairFields);
+        pairFields.deinit();
+        pairName := e.nextTmp();
+        lb := e.curBody();
+        lb.puts("  ");
+        lb.puts(pairName);
+        lb.puts(" = cmpxchg weak ptr ");
+        lb.puts(ptr.name);
+        lb.puts(", ");
+        lb.puts(wordText);
+        lb.putc(' ');
+        lb.puts(word.name);
+        lb.puts(", ");
+        lb.puts(wordText);
+        lb.putc(' ');
+        lb.puts(nwWord.name);
+        lb.putc(' ');
+        lb.puts(orderingName(ord));
+        lb.putc(' ');
+        lb.puts(failureOrderingName(ord));
+        lb.puts(", align ");
+        lb.putU64(al);
+        lb.putc('\n');
+        pair : llvm_state.Val = .{ name = pairName, ty = pairLt };
+        seen := e.buildExtractValue(pair, 0);
+        done := e.buildExtractValue(pair, 1);
+        incomings : List(llvm_state.PhiIncoming) = .{};
+        incomings.append(.{ valName = first, predBlock = entryBlk });
+        incomings.append(.{ valName = seen.name, predBlock = loopBlk });
+        e.blocks.items[loopBlk].phis.append(.{ resName = word.name, ty = wordLt, incomings = incomings });
+        e.setTerm(.cond_br(.{ condName = done.name, thenBlock = doneBlk, elseBlock = loopBlk }));
+
+        e.curBlockIdx = doneBlk;
+        return old;
     }
 
     emitAtomicCmpxchg :: (e: *llvm_state.Emitter, ins: *sir.InstRec) {
@@ -1177,6 +1285,12 @@ llvm_ops :: scope {
         valLt := e.tc.toLLVM(valTy);
         cmpC := e.coerceArg(cmp, valLt);
         nwC := e.coerceArg(nw, valLt);
+        casLt := valLt;
+        if wordLt := atomicWordType(e, valTy) {
+            cmpC = e.buildCast("zext", cmpC, wordLt);
+            nwC = e.buildCast("zext", nwC, wordLt);
+            casLt = wordLt;
+        }
         succOrd := ins.ordering ?? {
             e.setErr("atomic_cmpxchg missing success ordering");
             return;
@@ -1185,10 +1299,10 @@ llvm_ops :: scope {
             e.setErr("atomic_cmpxchg missing failure ordering");
             return;
         };
-        al := e.tc.get(valLt).abiAlign;
+        al := e.tc.get(casLt).abiAlign;
         if al < 1 { al = 1; }
         pairFields : List(u32) = .{};
-        pairFields.append(valLt);
+        pairFields.append(casLt);
         pairFields.append(e.tc.ltI1);
         pairLt := e.tc.internStruct(false, *pairFields);
         pairFields.deinit();
@@ -1202,11 +1316,11 @@ llvm_ops :: scope {
         b.puts("ptr ");
         b.puts(ptr.name);
         b.puts(", ");
-        b.puts(e.tc.textOf(valLt));
+        b.puts(e.tc.textOf(casLt));
         b.putc(' ');
         b.puts(cmpC.name);
         b.puts(", ");
-        b.puts(e.tc.textOf(valLt));
+        b.puts(e.tc.textOf(casLt));
         b.putc(' ');
         b.puts(nwC.name);
         b.putc(' ');
@@ -1218,7 +1332,7 @@ llvm_ops :: scope {
         b.putc('\n');
 
         pairVal : llvm_state.Val = .{ name = pairName, ty = pairLt };
-        actual := e.buildExtractValue(pairVal, 0);
+        actual := e.buildCast("trunc", e.buildExtractValue(pairVal, 0), valLt);
         success := e.buildExtractValue(pairVal, 1);
         optLt := e.tc.toLLVM(ins.ty);
         if optionalShapeOf(e.m, ins.ty) == .high_bit {
@@ -1523,7 +1637,7 @@ llvm_ops :: scope {
                 e.zeroBytes(slot.name, l.abiSize, l.abiAlign);
                 hdrLt := l.fields.items[0];
                 tagPtr := e.buildStructGep(lt, slot.name, 0);
-                e.buildStoreRaw(.{ name = llvm_irbuf.formatIntConst(e.tc.get(hdrLt).bits, ins.i64Val), ty = hdrLt, isConst = true }, tagPtr.name, false);
+                e.buildStoreRaw(.{ name = llvm_irbuf.formatIntConst(e.tc.get(hdrLt).bits, sir.tagStorageWord(e.m, ins.ty, ins.i64Val)), ty = hdrLt, isConst = true }, tagPtr.name, false);
                 payPtr := e.buildStructGep(lt, slot.name, 1);
                 if payIr := e.getRefIrType(payRef) {
                     if e.tc.isMemoryResident(payIr) {
@@ -1540,7 +1654,7 @@ llvm_ops :: scope {
             tmp := e.buildEntryAlloca(lt, 1);
             e.buildStoreRaw(e.zeroVal(lt), tmp.name, false);
             tagPtr := e.buildStructGep(lt, tmp.name, 0);
-            e.buildStoreRaw(.{ name = llvm_irbuf.formatIntConst(e.tc.get(hdrLt).bits, ins.i64Val), ty = hdrLt, isConst = true }, tagPtr.name, false);
+            e.buildStoreRaw(.{ name = llvm_irbuf.formatIntConst(e.tc.get(hdrLt).bits, sir.tagStorageWord(e.m, ins.ty, ins.i64Val)), ty = hdrLt, isConst = true }, tagPtr.name, false);
             payPtr := e.buildStructGep(lt, tmp.name, 1);
             e.buildStoreRaw(payVal, payPtr.name, false);
             e.mapRef(e.buildLoadRaw(lt, tmp.name, false));
@@ -1553,11 +1667,11 @@ llvm_ops :: scope {
             e.zeroBytes(slot.name, l.abiSize, l.abiAlign);
             hdrLt := l.fields.items[0];
             tagPtr := e.buildStructGep(lt, slot.name, 0);
-            e.buildStoreRaw(.{ name = llvm_irbuf.formatIntConst(e.tc.get(hdrLt).bits, ins.i64Val), ty = hdrLt, isConst = true }, tagPtr.name, false);
+            e.buildStoreRaw(.{ name = llvm_irbuf.formatIntConst(e.tc.get(hdrLt).bits, sir.tagStorageWord(e.m, ins.ty, ins.i64Val)), ty = hdrLt, isConst = true }, tagPtr.name, false);
             e.mapRef(slot);
         } else if l.kind == .struct_ty {
             hdrLt := l.fields.items[0];
-            tagVal : llvm_state.Val = .{ name = llvm_irbuf.formatIntConst(e.tc.get(hdrLt).bits, ins.i64Val), ty = hdrLt, isConst = true };
+            tagVal : llvm_state.Val = .{ name = llvm_irbuf.formatIntConst(e.tc.get(hdrLt).bits, sir.tagStorageWord(e.m, ins.ty, ins.i64Val)), ty = hdrLt, isConst = true };
             e.mapRef(e.buildInsertValue(e.zeroVal(lt), tagVal, 0));
         } else {
             e.setErr(concat("enum_init for unsupported LLVM type: ", l.text));
