@@ -276,7 +276,7 @@ verify_arch() {
     local triple="aarch64-linux-musl"
     if [ "$arch" = "x86_64" ]; then triple="x86_64-linux-musl"; fi
 
-    "$SX_BIN" ir-bin --target "$triple" "$ROOT/compiler/boot_lint.sx" -o "$TMP/sir/boot_lint.${arch}.sir"
+    "$SX_BIN" ir-bin --backend native --target "$triple" "$ROOT/compiler/boot_lint.sx" -o "$TMP/sir/boot_lint.${arch}.sir"
     "$TMP/ref_sx_native" --arch "$arch" "$TMP/sir/boot_lint.${arch}.sir" -o "$TMP/ref_native_${arch}.elf"
 
     local script
