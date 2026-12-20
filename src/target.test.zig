@@ -152,6 +152,12 @@ test "isNone: the none ABI of a macOS triple is not bare metal" {
     try std.testing.expect(mac.isMacOS() and !mac.isNone());
 }
 
+test "globalAlignLimit: an Apple target caps a global at the page of its arch" {
+    try std.testing.expectEqual(@as(?u32, 16384), (TargetConfig{ .triple = "arm64-apple-darwin" }).globalAlignLimit());
+    try std.testing.expectEqual(@as(?u32, 4096), (TargetConfig{ .triple = "x86_64-apple-darwin" }).globalAlignLimit());
+    try std.testing.expectEqual(@as(?u32, null), (TargetConfig{ .triple = "aarch64-unknown-linux-gnu" }).globalAlignLimit());
+}
+
 test "isNone: a UEFI triple with a none component is UEFI, not bare metal" {
     const uefi: TargetConfig = .{ .triple = "x86_64-none-uefi" };
     try std.testing.expect(uefi.isUefi() and !uefi.isNone());
