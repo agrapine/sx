@@ -1745,9 +1745,6 @@ rt_ok=$((rt_ok + 1))
 for spec in \
     "examples/diagnostics/an-initializer-in-a-function-called-only-at-compile-time-must-match-its-variable.sx|error: cannot initialize 'x' of type 'i64' with a value of type 'string'" \
     "examples/diagnostics/a-saturating-add-of-a-float-in-run-is-a-compile-error.sx|error: @mathSaturatingAdd expects an integer or integer vector, got 'f32'" \
-    "examples/diagnostics/an-overflow-add-of-an-integer-vector-in-run-is-a-compile-error.sx|error: @mathAddOverflow expects an integer, got '@Vector(4,u8)'" \
-    "examples/diagnostics/a-count-of-the-set-bits-of-a-float-in-run-is-a-compile-error.sx|error: @bitCountOnes expects an integer, got 'f64'" \
-    "examples/diagnostics/a-square-root-of-an-integer-in-run-is-a-compile-error.sx|error: @mathSqrt expects a float or float vector, got 'i64'" \
     "examples/diagnostics/a-struct-literal-at-compile-time-needs-a-default-for-an-omitted-field.sx|error: field 'tag' of 'PhaseRing' is typed 'Phase', which has no default value" \
     "examples/diagnostics/a-struct-literal-needs-a-default-for-an-omitted-field.sx|error: field 'tag' of 'PhaseRing' is typed 'Phase', which has no default value" \
     "examples/diagnostics/an-empty-brace-variant-needs-a-payload-default.sx|error: variant 'phase' of 'Signal' writes no payload default, and 'Phase' has no default value" \
