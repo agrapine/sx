@@ -814,9 +814,10 @@ print(f"selfhost_fixedpoint: sx_gen2 locked core parity {len(locked_bases)}/{len
 print(f"selfhost_fixedpoint: sx_gen2 rule + allocator checks OK ({payload['rule_pos_count']} pass, {payload['rule_neg_count']} reject)")
 PY
 
-# 5. Build sx_gen2's emitted LLVM 22 IR with clang -O2 into an optimized compiler binary
-#    and verify it compiles compiler/driver/main.sx bit-identically to sx_gen1 and runs --backend llvm.
-OPT_CMD=("$CLANG_BIN" -Wno-override-module -O2 "$WORK/driver_gen2.ll" -o "$WORK/sx_boot_opt")
+# 5. Build sx_gen2's emitted LLVM 22 IR and the error return-trace runtime with clang -O2 into an
+#    optimized compiler binary and verify it compiles compiler/driver/main.sx bit-identically to
+#    sx_gen1 and runs --backend llvm.
+OPT_CMD=("$CLANG_BIN" -Wno-override-module -O2 "$WORK/driver_gen2.ll" "$ROOT/library/vendors/sx_trace_runtime/sx_trace.c" -o "$WORK/sx_boot_opt")
 if [ -n "$CLANG_LDFLAGS" ]; then
     OPT_CMD+=($CLANG_LDFLAGS)
 fi
