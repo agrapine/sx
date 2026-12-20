@@ -2240,10 +2240,12 @@ for src in cases:
 
 boot_results = tools.run_programs({base: os.path.join(elf_dir, f"{base}{sfx}") for base in names})
 oracle_results = tools.run_programs({base: os.path.join(oracle_dir, base) for base in names}, tools.reference_run_timeout)
-for base in names:
+for src, base in zip(cases, names):
     elf, oracle_bin = os.path.join(elf_dir, f"{base}{sfx}"), os.path.join(oracle_dir, base)
+    expected_exit = corpus.read_text(os.path.join(os.path.dirname(src), "expected", base + ".exit"))
     failure, retry = corpus.parity_failure(tools, boot_results[base], oracle_results[base],
-                                           lambda: corpus.run_again(tools, elf, oracle_bin))
+                                           lambda: corpus.run_again(tools, elf, oracle_bin),
+                                           int(expected_exit) if expected_exit is not None else None)
     if retry is not None:
         print(f"selfhost_core_parity [{arch}]: {base}: {retry}")
     if failure is not None:
@@ -2358,7 +2360,7 @@ if fail("invalid_accept", "corpus invalid accept", lambda o: f"prod_rc={o.code} 
 if fail("missing_output", "corpus missing output", lambda o: o.detail, 20):
     sys.exit(1)
 false_rejects = fail("false_reject", "corpus false rejection",
-                     lambda o: f"the reference accepts it, sx-boot ir-bin exit {o.code}: {o.detail}")
+                     lambda o: f"sx-boot exit {o.code}: {o.detail}")
 uncovered = fail("uncovered_restriction", "corpus native restriction without LLVM coverage", lambda o: o.detail)
 if false_rejects or uncovered:
     print(f"selfhost_core_parity [{arch}]: {false_rejects} false rejections, {uncovered} native restrictions without LLVM coverage", file=sys.stderr)

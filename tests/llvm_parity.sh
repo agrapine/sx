@@ -1907,6 +1907,32 @@ if [ "$HOST_OS" = "Linux" ]; then
     rt_ok=$((rt_ok + 1))
 fi
 
+type_src=examples/types/a-type-name-allocates-bytes-linear-in-its-length.sx
+SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --backend llvm --no-cache --opt 0 "$type_src" -o "$work/type_name" >/dev/null
+"$work/type_name" > "$work/type_name.out"
+diff -u "examples/types/expected/$(basename "$type_src" .sx).stdout" "$work/type_name.out"
+rt_ok=$((rt_ok + 1))
+
+cat > "$work/resident_read.sx" <<'SX'
+Record :: struct { tag: i64; bytes: [128]u8; }
+update :: (p: *Record) -> i64 { p.tag = 9; p.tag }
+check :: (before: Record, after: i64) -> bool { before.tag == 4 and after == 9 }
+main :: () -> i32 {
+    item := Record{ tag = 4 };
+    _ = @volatileLoad(Record, *item);
+    if check(item, update(*item)) { return 0; }
+    return 1;
+}
+SX
+SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --opt 0 "$work/resident_read.sx" -o "$work/resident_read.ll"
+if ! grep -Eq 'call void @llvm[.]memcpy.*i1 true[)]' "$work/resident_read.ll"; then
+    echo "FAIL sx-boot emit-ll: missing discarded volatile aggregate read" >&2
+    exit 1
+fi
+SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --backend llvm --no-cache --opt 0 "$work/resident_read.sx" -o "$work/resident_read" >/dev/null
+"$work/resident_read"
+rt_ok=$((rt_ok + 1))
+
 SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll examples/memory/1710-memory-volatile-load-store.sx -o "$work/boot_volatile.ll"
 if ! grep -q 'load volatile' "$work/boot_volatile.ll" || ! grep -q 'store volatile' "$work/boot_volatile.ll"; then
     echo "FAIL sx-boot emit-ll volatile: missing load/store volatile" >&2
