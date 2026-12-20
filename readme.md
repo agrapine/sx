@@ -51,6 +51,33 @@ sx lsp                   # start language server
 -o <path>           output path
 ```
 
+## Building SX
+
+On Linux x86_64 and ARM64, start with the source bootstrap. Install
+`file`, Clang 22 and LLVM 22. Set `CLANG` if the executable is not named
+`clang-22`. Run these commands from the repository root.
+
+```sh
+bash scripts/build-selfhost.sh --output .sx-tmp/bin/sx
+export SX_STDLIB_PATH="$PWD/library"
+.sx-tmp/bin/sx --version
+```
+
+For macOS, or a faster Linux build, use a verified SX compiler for your
+host. Set `SX_SEED` to its path and `SX_SEED_SHA256` to the digest from the
+verification run. Install the Xcode command line tools on macOS.
+
+```sh
+bash scripts/build-selfhost.sh --output .sx-tmp/bin/sx \
+    --seed "$SX_SEED" --sha256 "$SX_SEED_SHA256"
+```
+
+`bash tests/run_all.sh --fast` builds SX and checks the compiler, tools and
+library. It uses the two seed variables if set. Use `--quick` to include
+the example snapshots. Set `SX_CORPUS_REPORT` to keep the JSON results.
+`--reference` runs the frozen compiler checks separately. Self-contained
+links still use the Zig toolchain.
+
 ## Standard library guides
 
 - [Compression, PNG, and ZIP](docs/compression.md)

@@ -311,9 +311,9 @@ build_competitor_images() {
 
 build_sx() {
     if [ -z "$SX" ]; then
-        log "building the sx compiler (ReleaseFast)"
-        (cd "$REPO" && zig build -Doptimize=ReleaseFast)
-        SX="$REPO/zig-out/bin/sx"
+        log "building the self-hosted SX compiler"
+        SX="$REPO/.sx-tmp/httparena/sx"
+        bash "$REPO/scripts/build-selfhost.sh" --output "$SX"
     fi
     local fw="$HTTPARENA_DIR/frameworks/sx"
     rm -rf "$fw"
@@ -328,7 +328,7 @@ build_sx() {
             || { echo "$f did not take the network edit" >&2; exit 1; }
     done
     log "building bench/httparena/sx/server.sx"
-    (cd "$REPO" && "$SX" build --target x86_64-linux-gnu --cpu x86-64-v3 --self-contained --opt 3 \
+    (cd "$REPO" && SX_STDLIB_PATH="$REPO/library" "$SX" build --target x86_64-linux-gnu --cpu x86-64-v3 --self-contained --opt 3 \
         bench/httparena/sx/server.sx -o "$fw/server")
     docker build -q -t httparena-sx "$fw" >/dev/null
     log "image httparena-sx: built"

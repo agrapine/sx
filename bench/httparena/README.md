@@ -193,8 +193,8 @@ The script does these steps:
    toolbox, and each competitor image `httparena-<name>`, when the image is
    missing or `REBUILD_IMAGES=1`. A competitor that does not build is skipped,
    and the log says why.
-4. It builds the sx compiler (`zig build -Doptimize=ReleaseFast`, or the
-   compiler that `SX` names), compiles `sx/server.sx` with
+4. It builds SX from the Linux bootstrap or uses the compiler that `SX`
+   names. It compiles `sx/server.sx` with the checkout's library and
    `--cpu x86-64-v3 --self-contained --opt 3` for `x86_64-linux-gnu`, and builds
    `httparena-sx` from `debian:bookworm-slim`.
 5. When `/proc/sys/net/ipv4/tcp_available_ulp` has no `tls`, it loads the
