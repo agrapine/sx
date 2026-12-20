@@ -193,6 +193,57 @@ test "debug info gives a function the lines of its own declaration and closing b
     try std.testing.expectEqualSlices(u32, main_lines, main.insts);
 }
 
+/// The callee of each call that `main` makes, in order, in the `-O0` IR of the
+/// program whose main file is `main.sx`.
+fn mainCallees(alloc: std.mem.Allocator, source: [:0]const u8) ![]const []const u8 {
+    var comp = core.Compilation.init(alloc, testIo(), "main.sx", source, .{ .opt_level = .none }, &.{corpus_paths.library_dir});
+    defer comp.deinit();
+    try comp.parse();
+    try comp.resolveImports();
+    try comp.generateCode();
+    const ir = comp.ir_emitter.?.dumpToString();
+    var lines = std.mem.splitScalar(u8, ir, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "define ") or std.mem.indexOf(u8, line, " @main(") == null) continue;
+        var callees: std.ArrayList([]const u8) = .empty;
+        while (lines.next()) |body_line| {
+            if (std.mem.eql(u8, body_line, "}")) break;
+            const call = std.mem.indexOf(u8, body_line, " call ") orelse continue;
+            const at = std.mem.indexOfScalarPos(u8, body_line, call, '@') orelse continue;
+            const end = std.mem.indexOfScalarPos(u8, body_line, at, '(') orelse continue;
+            try callees.append(alloc, try alloc.dupe(u8, body_line[at + 1 .. end]));
+        }
+        return callees.items;
+    }
+    return error.FunctionNotFound;
+}
+
+test "an Apple host's main moves a global aligned past the page before the call of each start binding" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\@import "modules/std.sx";
+        \\
+        \\block : [2]u64 @align(65536) = .[5, 9];
+        \\
+        \\main :: () {
+        \\    block[0] = block[1];
+        \\}
+        \\
+    ;
+    const callees = try mainCallees(arena.allocator(), source);
+    const main = try debugLines(arena.allocator(), "main.sx", source, "main");
+    // This IR is the IR of the JIT, which runs no `@llvm.global_ctors`: main
+    // makes the call, at its own line.
+    switch (builtin.os.tag) {
+        .macos, .ios => {
+            try std.testing.expectEqualStrings("__sx_aligned_globals_init", callees[0]);
+            try std.testing.expectEqual(main.scope, main.insts[0]);
+        },
+        else => for (callees) |callee| try std.testing.expect(!std.mem.eql(u8, callee, "__sx_aligned_globals_init")),
+    }
+}
+
 test "debug info gives a lambda the file and line of its own body, not those of the function that holds it" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
