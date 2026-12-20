@@ -328,7 +328,7 @@ build_sx() {
             || { echo "$f did not take the network edit" >&2; exit 1; }
     done
     log "building bench/httparena/sx/server.sx"
-    (cd "$REPO" && SX_STDLIB_PATH="$REPO/library" "$SX" build --target x86_64-linux-gnu --cpu x86-64-v3 --no-self-contained --opt 3 \
+    (cd "$REPO" && SX_STDLIB_PATH="$REPO/library" "$SX" build --target x86_64-linux-gnu --cpu x86-64-v3 --no-self-contained --lflags -static --opt 3 \
         bench/httparena/sx/server.sx -o "$fw/server")
     docker build -q -t httparena-sx "$fw" >/dev/null
     log "image httparena-sx: built"
