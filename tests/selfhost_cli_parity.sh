@@ -333,6 +333,28 @@ boot_run_matches_sx "run host cpu" "$CPU_EX"
 boot_run_matches_sx "run --cpu generic" --cpu generic "$CPU_EX"
 boot_run_matches_sx "run --features" --cpu generic --features "$CRC_FEATURE" "$CPU_EX"
 
+cat > "$WORK/host_cpu.sx" << 'EOF'
+@import "modules/std.sx";
+@import "modules/std/target.sx";
+
+main :: () {
+    print("{}\n", @host.cpu);
+}
+EOF
+boot_run_matches_sx "run --cpu native" --cpu native "$WORK/host_cpu.sx"
+boot_run_matches_sx "run --cpu native --features" --cpu native --features "-${CRC_FEATURE#+}" "$WORK/host_cpu.sx"
+if [ "$ARCH" = "arm64" ]; then FOREIGN_TARGET="x86_64-linux-gnu"; else FOREIGN_TARGET="aarch64-linux-gnu"; fi
+set +e
+want="$("$SX_BIN" ir --target "$FOREIGN_TARGET" --cpu native "$WORK/host_cpu.sx" 2>&1 >/dev/null)"
+want_rc=$?
+got="$(CLANG="$CLANG_BIN" "$WORK/sx-boot" ir --target "$FOREIGN_TARGET" --cpu native "$WORK/host_cpu.sx" 2>&1 >/dev/null)"
+got_rc=$?
+set -e
+if [ "$want_rc" -eq 0 ] || [ "$got_rc" -ne "$want_rc" ] || [ "$got" != "sx-boot: $want" ]; then
+    echo "FAIL [--cpu native for $FOREIGN_TARGET]: sx-boot rc=$got_rc err='$got' sx rc=$want_rc err='$want'" >&2
+    exit 1
+fi
+
 BUILD_CONFIG_EX=examples/platform/1604-platform-build-config.sx
 "$WORK/sx-boot" ir-bin "$BUILD_CONFIG_EX" -o "$WORK/host_ir_bin.sir"
 "$WORK/sir_print_check" "$WORK/host_ir_bin.sir" > "$WORK/host_ir_bin.txt"
