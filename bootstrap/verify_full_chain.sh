@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Full-source zero-Zig bootstrap and diverse double-compiling verification:
+# Compare the full source bootstrap with a build from the host SX seed.
 #   audit_hex0.sh -> hex0 -> hex2 -> k0 -> sx1 -> sx2 -> sx3
-#   -> sx_boot_from_sx3 -> sx_self1 == sx_self2 == sx_gen_from_zig
+#   -> sx_boot_from_sx3 -> sx_self1 == sx_self2 == sx_from_seed
 #
 # Usage:
 #   [SX_BIN=/path/to/sx] [FULL_CHAIN_ARCHS="arm64 x86_64"] bash bootstrap/verify_full_chain.sh
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SX_BIN="${SX_BIN:-${SX:-$ROOT/zig-out/bin/sx}}"
+SX_BIN="${SX_BIN:-${SX:-$ROOT/.sx-tmp/bin/sx}}"
 if [ ! -f "$SX_BIN" ] || [ ! -x "$SX_BIN" ]; then
     echo "verify_full_chain: SX_BIN is not an executable file: $SX_BIN" >&2
     exit 1
@@ -56,7 +56,6 @@ done < <(cd "$ROOT" && find compiler -name '*.sx' | sort)
 (cd "$ROOT" && "$TMP/prod_boot_lint" --boot "${COMPILER_FILES[@]}")
 echo "full_chain: boot_lint OK (stage3 --mini, std_boot + ${#COMPILER_FILES[@]} compiler/*.sx --boot)"
 
-# Build production Zig-compiled sx_gen0 oracle and smoke test oracles.
 "$SX_BIN" build "$ROOT/compiler/driver/main.sx" -o "$TMP/sx_gen0" >/dev/null
 
 SMOKE_EXAMPLES=(
@@ -150,9 +149,8 @@ verify_arch() {
     local triple="aarch64-unknown-linux-gnu"
     if [ "$arch" = "x86_64" ]; then triple="x86_64-unknown-linux-gnu"; fi
 
-    # Produce host DDC oracle and LLVM IR oracle from Zig-built sx_gen0.
-    (cd "$ROOT" && "$TMP/sx_gen0" build-native --arch "$arch" compiler/driver/main.sx -o "$TMP/sx_gen_from_zig_${arch}")
-    assert_static_elf "$TMP/sx_gen_from_zig_${arch}" "sx_gen_from_zig_${arch}"
+    (cd "$ROOT" && "$TMP/sx_gen0" build-native --arch "$arch" compiler/driver/main.sx -o "$TMP/sx_from_seed_${arch}")
+    assert_static_elf "$TMP/sx_from_seed_${arch}" "sx_from_seed_${arch}"
     (cd "$ROOT" && "$TMP/sx_gen0" emit-ll --target "$triple" compiler/boot_lint.sx -o "$TMP/ref_boot_lint_${arch}.ll")
 
     local script
@@ -183,12 +181,11 @@ verify_arch() {
     meta_line="$(head -n 1 "$TMP/res_${arch}.stream")"
     tail -n +2 "$TMP/res_${arch}.stream" | tar -xf - -C "$TMP/res_$arch"
 
-    # Diverse Double-Compiling proof: zero-Zig hex0-bootstrapped sx_self1 == Zig-built sx_gen_from_zig.
-    local h_zig h_self1
-    h_zig="$(sha256_file "$TMP/sx_gen_from_zig_${arch}")"
+    local h_seed h_self1
+    h_seed="$(sha256_file "$TMP/sx_from_seed_${arch}")"
     h_self1="$(sha256_file "$TMP/res_${arch}/sx_self1")"
-    if ! cmp -s "$TMP/sx_gen_from_zig_${arch}" "$TMP/res_${arch}/sx_self1"; then
-        echo "FAIL [$arch/DDC]: sx_self1 ($h_self1) != sx_gen_from_zig ($h_zig)" >&2
+    if ! cmp -s "$TMP/sx_from_seed_${arch}" "$TMP/res_${arch}/sx_self1"; then
+        echo "FAIL [$arch/seed]: sx_self1 ($h_self1) != sx_from_seed ($h_seed)" >&2
         return 1
     fi
 
@@ -216,9 +213,9 @@ verify_arch() {
         return 1
     fi
 
-    echo "PASS [$arch]: ZERO-ZIG FULL-SOURCE BOOTSTRAP + DDC BIT-IDENTICAL FIXED POINT"
+    echo "PASS [$arch]: source bootstrap and SX seed builds are byte-identical"
     echo "  $meta_line"
-    echo "  DDC sha256(sx_self1 == sx_self2 == sx_gen_from_zig) = $h_zig ($(wc -c < "$TMP/sx_gen_from_zig_${arch}" | tr -d ' ') B)"
+    echo "  sha256(sx_self1 == sx_self2 == sx_from_seed) = $h_seed ($(wc -c < "$TMP/sx_from_seed_${arch}" | tr -d ' ') B)"
     echo "  smoke: boot_lint (${#COMPILER_FILES[@]} files + reject), 0010-basic-basic, 0046-basic-int-formatter-extremes, emit-ll ($triple) OK"
 }
 

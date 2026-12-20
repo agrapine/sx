@@ -9,7 +9,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-SX_BIN="${SX_BIN:-${SX:-$ROOT/zig-out/bin/sx}}"
+SX_BIN="${SX_BIN:-${SX:-$ROOT/.sx-tmp/bin/sx}}"
 if [ ! -f "$SX_BIN" ] || [ ! -x "$SX_BIN" ]; then
     echo "selfhost_fixedpoint: SX_BIN is not an executable file: $SX_BIN" >&2
     exit 1
