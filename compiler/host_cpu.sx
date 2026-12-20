@@ -1,0 +1,515 @@
+// `--cpu native`: the CPU of the host as LLVM 22.1.8 gives it, the name of
+// `sys::getHostCPUName` and the features of `sys::getHostCPUFeatures`.
+
+@import "modules/std.sx";
+@import "modules/std/slice.sx";
+@import "compiler/cimport.sx";
+@import "compiler/backend/llvm/target.sx";
+
+host_cpu :: scope {
+    private HostCpu :: struct {
+        name: string;
+        features: List(llvm_target.TargetFeature);
+        // The bytes that `name` and the feature names borrow.
+        text: List(u8) = .{};
+    }
+
+    private ProbeResult :: enum {
+        ok: HostCpu;
+        err: string;
+    }
+
+    inline if @host.os == .macos {
+        private cSysctlbyname :: (name: [*:0]u8, oldp: *u32, oldlenp: *usize, newp: ?*void, newlen: usize) -> i32 @extern(c.libc, "sysctlbyname");
+    }
+
+    private hostArch :: () -> llvm_target.Arch {
+        inline if @host.arch == .x86_64 {
+            return .x86_64;
+        } else {
+            return .aarch64;
+        }
+    }
+
+    private hostArchName :: () -> string {
+        inline if @host.arch == .x86_64 {
+            return "x86_64";
+        } else {
+            return "aarch64";
+        }
+    }
+
+    // Sets the `--cpu` and `--features` of `tgt`, whose target the command
+    // names `triple`. `native` is the name and the features of the host CPU,
+    // and the `--features` list follows these features.
+    applyCpu :: (tgt: *llvm_target.TargetInfo, triple: string, rawCpu: ?string, rawFeatures: ?string, tmpSeq: *i64) -> ?string {
+        if cpu := rawCpu {
+            name := cpu;
+            if slice.equal(cpu, "native") {
+                if tgt.arch != hostArch() {
+                    return concat("error: --cpu native gives the CPU of the host (", hostArchName(), "), and the target '", triple, "' has a different architecture");
+                }
+                match probe(tmpSeq) {
+                    case .ok: |host| {
+                        name = host.name;
+                        tgt.targetFeatures = host.features;
+                        tgt.cpuText = host.text;
+                    }
+                    case .err: |msg| return msg;
+                }
+            }
+            if errMsg := llvm_target.setCpu(tgt, name) {
+                return errMsg;
+            }
+        }
+        if rf := rawFeatures {
+            match llvm_target.parseFeaturesList(rf) {
+                case .ok: |list| {
+                    i : i64 = 0;
+                    while i < list.len {
+                        tgt.targetFeatures.append(list.items[i]);
+                        i += 1;
+                    }
+                    list.deinit();
+                }
+                case .err: |msg| return msg;
+            }
+        }
+        return null;
+    }
+
+    private probe :: (tmpSeq: *i64) -> ProbeResult {
+        inline if @host.arch == .x86_64 {
+            return probeWithClang(tmpSeq);
+        } else {
+            inline if @host.os == .macos {
+                family : u32 = 0;
+                len : usize = 4;
+                if cSysctlbyname("hw.cpufamily", *family, *len, null, 0) != 0 {
+                    return .err("--cpu native cannot read the sysctl hw.cpufamily of the host");
+                }
+                return .ok(.{ name = appleCpuName(family), features = .{} });
+            } else {
+                inline if @host.os == .linux {
+                    text := fs.readFile("/proc/cpuinfo") catch {
+                        return .err("--cpu native cannot read /proc/cpuinfo");
+                    };
+                    defer mem.free(context.allocator, text);
+                    return .ok(.{ name = armCpuName(text), features = armFeatures(text) });
+                } else {
+                    return .err("--cpu native cannot read the CPU of this host");
+                }
+            }
+        }
+    }
+
+    // LLVM reads the CPUID of an x86 host, an instruction that SX-Boot does
+    // not express: clang gives LLVM's name and features for `-march=native`.
+    private probeWithClang :: (tmpSeq: *i64) -> ProbeResult {
+        clangPath := cimport.findClang() ?? return .err("--cpu native reads the CPU of an x86-64 host through clang: cannot find clang (set CLANG or install clang-22)");
+        defer mem.free(context.allocator, clangPath);
+        argv : [9]string = .[ clangPath, "-march=native", "-###", "-c", "-x", "c", "/dev/null", "-o", "/dev/null" ];
+        cap := cimport.runSubprocessCapture(clangPath, argv[0..argv.len], tmpSeq);
+        defer cap.deinit();
+        errText := cap.stderr.items;
+        match cap.status {
+            case .exited: |code| {
+                if code != 0 {
+                    return .err(concat("--cpu native: clang -march=native -### failed: ", errText));
+                }
+            }
+            else: return .err("--cpu native: clang -march=native -### did not run");
+        }
+        cpuAt := quotedAfter(errText, 0, "\"-target-cpu\" \"") ?? return .err("--cpu native: clang -march=native names no CPU");
+        features : List(llvm_target.TargetFeature) = .{};
+        at := 0;
+        while true {
+            v := quotedAfter(errText, at, "\"-target-feature\" \"") ?? break;
+            at = v.end;
+            if v.end - v.start > 1 {
+                features.append(.{ enabled = errText[v.start] == '+', name = errText[v.start + 1..v.end] });
+            }
+        }
+        host := HostCpu{ name = errText[cpuAt.start..cpuAt.end], features = features, text = cap.stderr };
+        cap.stderr = .{};
+        return .ok(host);
+    }
+
+    private Span :: struct {
+        start: i64;
+        end: i64;
+    }
+
+    // The span of the text between `key` and the next `"` at or after `from` in `s`.
+    private quotedAfter :: (s: string, from: i64, key: string) -> ?Span {
+        i := from;
+        while i + key.len <= s.len {
+            if slice.equal(s[i..i + key.len], key) {
+                start := i + key.len;
+                end := start;
+                while end < s.len and s[end] != '"' { end += 1; }
+                if end == s.len { return null; }
+                return .{ start = start, end = end };
+            }
+            i += 1;
+        }
+        return null;
+    }
+
+    // `sys::getHostCPUName` of an Apple AArch64 host: the CPU of the
+    // `hw.cpufamily` sysctl, and the newest Apple CPU of LLVM for a family it
+    // does not know.
+    private appleCpuName :: (family: u32) -> string {
+        if family == 0 { return "generic"; }
+        if family == 0xe73283ae { return "arm920t"; }
+        if family == 0x8ff620d8 { return "arm1136jf-s"; }
+        if family == 0x53b005f5 { return "xscale"; }
+        if family == 0xbd1b0ae9 { return "generic"; }
+        if family == 0x0cc90e64 { return "cortex-a8"; }
+        if family == 0x96077ef1 { return "cortex-a9"; }
+        if family == 0xa8511bca { return "cortex-a7"; }
+        if family == 0x1e2d6381 { return "swift"; }
+        if family == 0x37a09642 { return "apple-a7"; }
+        if family == 0x2c91a47e { return "apple-a8"; }
+        if family == 0x92fb37c8 { return "apple-a9"; }
+        if family == 0x67ceee93 { return "apple-a10"; }
+        if family == 0xe81e7ef6 { return "apple-a11"; }
+        if family == 0x07d34b9f { return "apple-a12"; }
+        if family == 0x462504d2 { return "apple-a13"; }
+        if family == 0x1b588bb3 { return "apple-m1"; }
+        if family == 0xda33d83d { return "apple-m2"; }
+        if family == 0x8765edea or family == 0xfa33415e or family == 0x72015832 or family == 0x5f4dea93 { return "apple-m3"; }
+        if family == 0x2876f5b5 { return "apple-a17"; }
+        return "apple-m4";
+    }
+
+    // The text of `line` after `key` and the tabs, spaces and colons that follow it.
+    private afterKey :: (line: string, key: string) -> ?string {
+        if !slice.startsWith(line, key) { return null; }
+        i := key.len;
+        while i < line.len and (line[i] == '\t' or line[i] == ' ' or line[i] == ':') { i += 1; }
+        return line[i..line.len];
+    }
+
+    // The pieces of `text` between the `sep` bytes, empty pieces included.
+    private splitAt :: (text: string, sep: u8) -> List(string) {
+        out : List(string) = .{};
+        start : i64 = 0;
+        i : i64 = 0;
+        while i < text.len {
+            if text[i] == sep {
+                out.append(text[start..i]);
+                start = i + 1;
+            }
+            i += 1;
+        }
+        out.append(text[start..text.len]);
+        return out;
+    }
+
+    private containsString :: (list: *List(string), s: string) -> bool {
+        i : i64 = 0;
+        while i < list.len {
+            if slice.equal(list.items[i], s) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    // The value of an integer of C syntax: `0x` hexadecimal, `0b` binary, a
+    // leading `0` octal, else decimal.
+    private parseCInteger :: (s: string) -> ?u64 {
+        if s.len == 0 { return null; }
+        radix : u64 = 10;
+        i : i64 = 0;
+        if s.len > 1 and s[0] == '0' {
+            if s[1] == 'x' or s[1] == 'X' {
+                radix = 16;
+                i = 2;
+            } else if s[1] == 'b' or s[1] == 'B' {
+                radix = 2;
+                i = 2;
+            } else {
+                radix = 8;
+                i = 1;
+            }
+            if i == s.len { return null; }
+        }
+        v : u64 = 0;
+        while i < s.len {
+            ch := s[i];
+            d : u64 = 0;
+            if ch >= '0' and ch <= '9' {
+                d = (ch - '0') as u64;
+            } else if ch >= 'a' and ch <= 'f' {
+                d = (ch - 'a') as u64 + 10;
+            } else if ch >= 'A' and ch <= 'F' {
+                d = (ch - 'A') as u64 + 10;
+            } else {
+                return null;
+            }
+            if d >= radix { return null; }
+            v = v * radix + d;
+            i += 1;
+        }
+        return v;
+    }
+
+    // `sys::detail::getHostCPUNameForARM` of the text of `/proc/cpuinfo`.
+    private armCpuName :: (cpuinfo: string) -> string {
+        lines := splitAt(cpuinfo, '\n');
+        defer lines.deinit();
+        implementer := "";
+        hardware := "";
+        parts : List(string) = .{};
+        defer parts.deinit();
+        part := "";
+        variant : u64 = 0;
+        li : i64 = 0;
+        while li < lines.len {
+            line := lines.items[li];
+            li += 1;
+            if v := afterKey(line, "CPU implementer") {
+                implementer = v;
+            } else if v := afterKey(line, "Hardware") {
+                hardware = v;
+            } else if v := afterKey(line, "CPU part") {
+                part = v;
+                if !containsString(*parts, v) { parts.append(v); }
+            }
+            if v := afterKey(line, "CPU variant") {
+                if n := parseCInteger(v) { variant = n; }
+            }
+        }
+        return armCpuNameOf(implementer, hardware, part, *parts, variant);
+    }
+
+    private bigLittle :: (parts: *List(string), big: string, little: string) -> bool {
+        if parts.len != 2 { return false; }
+        a := parts.items[0];
+        b := parts.items[1];
+        return (slice.equal(a, big) and slice.equal(b, little)) or (slice.equal(b, big) and slice.equal(a, little));
+    }
+
+    private armCpuNameOf :: (implementer: string, hardware: string, part: string, parts: *List(string), variant: u64) -> string {
+        if slice.equal(implementer, "0x41") {
+            if slice.endsWith(hardware, "MSM8994") or slice.endsWith(hardware, "MSM8996") { return "cortex-a53"; }
+            if bigLittle(parts, "0xd85", "0xd87") { return "cortex-x925"; }
+            return armLtdPart(part);
+        }
+        if slice.equal(implementer, "0x42") or slice.equal(implementer, "0x43") {
+            if slice.equal(part, "0x516") or slice.equal(part, "0x0516") or slice.equal(part, "0xaf") or slice.equal(part, "0x0af") { return "thunderx2t99"; }
+            if slice.equal(part, "0xa1") or slice.equal(part, "0x0a1") { return "thunderxt88"; }
+            return "generic";
+        }
+        if slice.equal(implementer, "0x46") {
+            if slice.equal(part, "0x001") { return "a64fx"; }
+            if slice.equal(part, "0x003") { return "fujitsu-monaka"; }
+            return "generic";
+        }
+        if slice.equal(implementer, "0x4e") {
+            if slice.equal(part, "0x004") { return "carmel"; }
+            if slice.equal(part, "0x10") or slice.equal(part, "0x010") { return "olympus"; }
+            return "generic";
+        }
+        if slice.equal(implementer, "0x48") {
+            if slice.equal(part, "0xd01") { return "tsv110"; }
+            return "generic";
+        }
+        if slice.equal(implementer, "0x51") {
+            if slice.equal(part, "0x06f") { return "krait"; }
+            if slice.equal(part, "0x201") or slice.equal(part, "0x205") or slice.equal(part, "0x211") { return "kryo"; }
+            if slice.equal(part, "0x800") or slice.equal(part, "0x801") { return "cortex-a73"; }
+            if slice.equal(part, "0x802") or slice.equal(part, "0x803") { return "cortex-a75"; }
+            if slice.equal(part, "0x804") or slice.equal(part, "0x805") { return "cortex-a76"; }
+            if slice.equal(part, "0xc00") { return "falkor"; }
+            if slice.equal(part, "0xc01") { return "saphira"; }
+            if slice.equal(part, "0x001") { return "oryon-1"; }
+            return "generic";
+        }
+        if slice.equal(implementer, "0x53") {
+            exynos := (variant << 12) | (parseCInteger(part) ?? 0);
+            if exynos == 0x1003 { return "exynos-m4"; }
+            return "exynos-m3";
+        }
+        if slice.equal(implementer, "0x61") {
+            if slice.equal(part, "0x020") or slice.equal(part, "0x021") or slice.equal(part, "0x022") or slice.equal(part, "0x023")
+                or slice.equal(part, "0x024") or slice.equal(part, "0x025") or slice.equal(part, "0x028") or slice.equal(part, "0x029") {
+                return "apple-m1";
+            }
+            if slice.equal(part, "0x030") or slice.equal(part, "0x031") or slice.equal(part, "0x032") or slice.equal(part, "0x033")
+                or slice.equal(part, "0x034") or slice.equal(part, "0x035") or slice.equal(part, "0x038") or slice.equal(part, "0x039") {
+                return "apple-m2";
+            }
+            if slice.equal(part, "0x049") or slice.equal(part, "0x048") { return "apple-m3"; }
+            return "generic";
+        }
+        if slice.equal(implementer, "0x63") {
+            if slice.equal(part, "0x132") { return "star-mc1"; }
+            if slice.equal(part, "0xd25") { return "star-mc3"; }
+            return "generic";
+        }
+        if slice.equal(implementer, "0x6d") {
+            if slice.equal(part, "0xd49") { return "neoverse-n2"; }
+            return "generic";
+        }
+        if slice.equal(implementer, "0xc0") {
+            if slice.equal(part, "0xac3") { return "ampere1"; }
+            if slice.equal(part, "0xac4") { return "ampere1a"; }
+            if slice.equal(part, "0xac5") { return "ampere1b"; }
+            if slice.equal(part, "0xac7") { return "ampere1c"; }
+            return "generic";
+        }
+        return "generic";
+    }
+
+    private armLtdPart :: (part: string) -> string {
+        if slice.equal(part, "0x926") { return "arm926ej-s"; }
+        if slice.equal(part, "0xb02") { return "mpcore"; }
+        if slice.equal(part, "0xb36") { return "arm1136j-s"; }
+        if slice.equal(part, "0xb56") { return "arm1156t2-s"; }
+        if slice.equal(part, "0xb76") { return "arm1176jz-s"; }
+        if slice.equal(part, "0xd8a") { return "c1-nano"; }
+        if slice.equal(part, "0xd90") { return "c1-premium"; }
+        if slice.equal(part, "0xd8b") { return "c1-pro"; }
+        if slice.equal(part, "0xd8c") { return "c1-ultra"; }
+        if slice.equal(part, "0xc05") { return "cortex-a5"; }
+        if slice.equal(part, "0xc07") { return "cortex-a7"; }
+        if slice.equal(part, "0xc08") { return "cortex-a8"; }
+        if slice.equal(part, "0xc09") { return "cortex-a9"; }
+        if slice.equal(part, "0xc0f") { return "cortex-a15"; }
+        if slice.equal(part, "0xc0e") { return "cortex-a17"; }
+        if slice.equal(part, "0xc20") { return "cortex-m0"; }
+        if slice.equal(part, "0xc23") { return "cortex-m3"; }
+        if slice.equal(part, "0xc24") { return "cortex-m4"; }
+        if slice.equal(part, "0xc27") { return "cortex-m7"; }
+        if slice.equal(part, "0xd20") { return "cortex-m23"; }
+        if slice.equal(part, "0xd21") { return "cortex-m33"; }
+        if slice.equal(part, "0xd24") { return "cortex-m52"; }
+        if slice.equal(part, "0xd22") { return "cortex-m55"; }
+        if slice.equal(part, "0xd23") { return "cortex-m85"; }
+        if slice.equal(part, "0xc18") { return "cortex-r8"; }
+        if slice.equal(part, "0xd13") { return "cortex-r52"; }
+        if slice.equal(part, "0xd16") { return "cortex-r52plus"; }
+        if slice.equal(part, "0xd15") { return "cortex-r82"; }
+        if slice.equal(part, "0xd14") { return "cortex-r82ae"; }
+        if slice.equal(part, "0xd02") { return "cortex-a34"; }
+        if slice.equal(part, "0xd04") { return "cortex-a35"; }
+        if slice.equal(part, "0xd8f") { return "cortex-a320"; }
+        if slice.equal(part, "0xd03") { return "cortex-a53"; }
+        if slice.equal(part, "0xd05") { return "cortex-a55"; }
+        if slice.equal(part, "0xd46") { return "cortex-a510"; }
+        if slice.equal(part, "0xd80") { return "cortex-a520"; }
+        if slice.equal(part, "0xd88") { return "cortex-a520ae"; }
+        if slice.equal(part, "0xd07") { return "cortex-a57"; }
+        if slice.equal(part, "0xd06") { return "cortex-a65"; }
+        if slice.equal(part, "0xd43") { return "cortex-a65ae"; }
+        if slice.equal(part, "0xd08") { return "cortex-a72"; }
+        if slice.equal(part, "0xd09") { return "cortex-a73"; }
+        if slice.equal(part, "0xd0a") { return "cortex-a75"; }
+        if slice.equal(part, "0xd0b") { return "cortex-a76"; }
+        if slice.equal(part, "0xd0e") { return "cortex-a76ae"; }
+        if slice.equal(part, "0xd0d") { return "cortex-a77"; }
+        if slice.equal(part, "0xd41") { return "cortex-a78"; }
+        if slice.equal(part, "0xd42") { return "cortex-a78ae"; }
+        if slice.equal(part, "0xd4b") { return "cortex-a78c"; }
+        if slice.equal(part, "0xd47") { return "cortex-a710"; }
+        if slice.equal(part, "0xd4d") { return "cortex-a715"; }
+        if slice.equal(part, "0xd81") { return "cortex-a720"; }
+        if slice.equal(part, "0xd89") { return "cortex-a720ae"; }
+        if slice.equal(part, "0xd87") { return "cortex-a725"; }
+        if slice.equal(part, "0xd44") { return "cortex-x1"; }
+        if slice.equal(part, "0xd4c") { return "cortex-x1c"; }
+        if slice.equal(part, "0xd48") { return "cortex-x2"; }
+        if slice.equal(part, "0xd4e") { return "cortex-x3"; }
+        if slice.equal(part, "0xd82") { return "cortex-x4"; }
+        if slice.equal(part, "0xd85") { return "cortex-x925"; }
+        if slice.equal(part, "0xd4a") { return "neoverse-e1"; }
+        if slice.equal(part, "0xd0c") { return "neoverse-n1"; }
+        if slice.equal(part, "0xd49") { return "neoverse-n2"; }
+        if slice.equal(part, "0xd8e") { return "neoverse-n3"; }
+        if slice.equal(part, "0xd40") { return "neoverse-v1"; }
+        if slice.equal(part, "0xd4f") { return "neoverse-v2"; }
+        if slice.equal(part, "0xd84") { return "neoverse-v3"; }
+        if slice.equal(part, "0xd83") { return "neoverse-v3ae"; }
+        return "generic";
+    }
+
+    private setFeature :: (features: *List(llvm_target.TargetFeature), name: string, enabled: bool) {
+        i : i64 = 0;
+        while i < features.len {
+            if slice.equal(features.items[i].name, name) {
+                features.items[i].enabled = enabled;
+                return;
+            }
+            i += 1;
+        }
+        features.append(.{ enabled = enabled, name = name });
+    }
+
+    private hasFeature :: (features: *List(llvm_target.TargetFeature), name: string) -> bool {
+        i : i64 = 0;
+        while i < features.len {
+            if slice.equal(features.items[i].name, name) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    // The LLVM feature of a token of the `Features` line of `/proc/cpuinfo`.
+    private cpuinfoFeature :: (token: string) -> ?string {
+        if slice.equal(token, "asimd") { return "neon"; }
+        if slice.equal(token, "fp") { return "fp-armv8"; }
+        if slice.equal(token, "crc32") { return "crc"; }
+        if slice.equal(token, "atomics") { return "lse"; }
+        if slice.equal(token, "rng") { return "rand"; }
+        if slice.equal(token, "sha3") { return "sha3"; }
+        if slice.equal(token, "sm4") { return "sm4"; }
+        if slice.equal(token, "sve") { return "sve"; }
+        if slice.equal(token, "sve2") { return "sve2"; }
+        if slice.equal(token, "sveaes") { return "sve-aes"; }
+        if slice.equal(token, "svesha3") { return "sve-sha3"; }
+        if slice.equal(token, "svesm4") { return "sve-sm4"; }
+        return null;
+    }
+
+    // `sys::getHostCPUFeatures` of a Linux AArch64 host, from the first
+    // `Features` line of `/proc/cpuinfo`.
+    private armFeatures :: (cpuinfo: string) -> List(llvm_target.TargetFeature) {
+        features : List(llvm_target.TargetFeature) = .{};
+        line := "";
+        lines := splitAt(cpuinfo, '\n');
+        defer lines.deinit();
+        li : i64 = 0;
+        while li < lines.len {
+            if slice.startsWith(lines.items[li], "Features") {
+                line = lines.items[li];
+                break;
+            }
+            li += 1;
+        }
+        hasAes := false;
+        hasPmull := false;
+        hasSha1 := false;
+        hasSha2 := false;
+        tokens := splitAt(line, ' ');
+        defer tokens.deinit();
+        ti : i64 = 0;
+        while ti < tokens.len {
+            tok := tokens.items[ti];
+            ti += 1;
+            if name := cpuinfoFeature(tok) {
+                setFeature(*features, name, true);
+            }
+            if slice.equal(tok, "aes") { hasAes = true; }
+            if slice.equal(tok, "pmull") { hasPmull = true; }
+            if slice.equal(tok, "sha1") { hasSha1 = true; }
+            if slice.equal(tok, "sha2") { hasSha2 = true; }
+        }
+        setFeature(*features, "aes", hasAes and hasPmull);
+        setFeature(*features, "sha2", hasSha1 and hasSha2);
+        if !hasFeature(*features, "sve") { setFeature(*features, "sve", false); }
+        if !hasFeature(*features, "rand") { setFeature(*features, "rand", false); }
+        return features;
+    }
+}
