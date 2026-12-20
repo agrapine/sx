@@ -1481,13 +1481,54 @@ main :: () -> i32 {
     return 0;
 }
 EOF
-        # The printing page of the Zig driver traps in pthread_setspecific until #5173 is done.
+        (cd "$WORK/wasm_checks/zig" && "$SX_BIN" build --target wasm ../hello.sx >/dev/null 2>&1)
         (cd "$WORK/wasm_checks/boot" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build --target wasm ../hello.sx >/dev/null 2>&1)
+        hello_zig="$(cd "$WORK/wasm_checks/zig" && node hello.js)"
         hello_boot="$(cd "$WORK/wasm_checks/boot" && node hello.js)"
-        if [ "$hello_boot" != "hello wasm" ]; then
-            echo "FAIL [wasm print]: sx-boot='$hello_boot'" >&2
+        if [ "$hello_boot" != "hello wasm" ] || [ "$hello_zig" != "$hello_boot" ]; then
+            echo "FAIL [wasm print]: sx='$hello_zig' sx-boot='$hello_boot'" >&2
             exit 1
         fi
+        CLANG="$CLANG_BIN" python3 - "$WORK" << 'PY'
+from pathlib import Path
+import subprocess, sys
+
+work = Path(sys.argv[1])
+src = Path("examples/std/a-written-file-reports-its-kind-size-and-link-count.sx").resolve()
+expected = (src.parent / "expected" / (src.stem + ".stdout")).read_bytes()
+failed = False
+for bits in (32, 64):
+    target = f"wasm{bits}-unknown-emscripten"
+    out = work / "wasm_checks" / target
+    out.mkdir()
+    if bits == 64:
+        probe = subprocess.run(["emcc", "-sMEMORY64", "-x", "c", "-", "-o", "probe.js"],
+                               input=b"int main(void) { return sizeof(void*) != 8; }",
+                               cwd=out, capture_output=True)
+        if probe.returncode or subprocess.run(["node", "probe.js"], cwd=out, capture_output=True, timeout=10).returncode:
+            print("selfhost_cli_parity: wasm64 files skipped (emcc and node need memory64)")
+            continue
+    build = subprocess.run([work / "sx-boot", "build", "--no-cache", "--target", target, src],
+                           cwd=out, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if build.returncode or b"function signature mismatch" in build.stdout:
+        print(f"FAIL [{target} file build]: {build.stdout.decode(errors='replace')}", file=sys.stderr)
+        failed = True
+        if build.returncode:
+            continue
+    try:
+        page = subprocess.run(["node", src.stem + ".js"], cwd=out, capture_output=True, timeout=10)
+    except subprocess.TimeoutExpired:
+        print(f"FAIL [{target} file]: node timed out", file=sys.stderr)
+        failed = True
+        continue
+    if page.returncode or page.stdout != expected:
+        print(f"FAIL [{target} file]: node exit {page.returncode}, expected {expected!r}, "
+              f"got {page.stdout!r} {page.stderr!r}", file=sys.stderr)
+        failed = True
+    else:
+        print(f"selfhost_cli_parity: {target} file contents and metadata OK")
+sys.exit(failed)
+PY
         for page in ret7:7 csum:42; do
             set +e
             (cd "$WORK/wasm_checks/zig" && node "${page%%:*}.js"); wz_rc=$?

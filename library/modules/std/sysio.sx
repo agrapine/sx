@@ -217,6 +217,14 @@ sysio :: scope {
             ST_MTIME :: 48;
             ST_CTIME :: 64;
             ST_SIZE  :: 96;
+        case .wasm:
+            ST_MODE  :: 4;
+            ST_NLINK :: 8;
+            inline if @host.pointerSize == 4 { ST_SIZE :: 24; } else { ST_SIZE :: 32; }
+            ST_ATIME :: ST_SIZE + 16;
+            ST_MTIME :: ST_ATIME + @sizeOf(c.Timespec);
+            ST_CTIME :: ST_MTIME + @sizeOf(c.Timespec);
+            ST_INO   :: ST_CTIME + @sizeOf(c.Timespec);
         else:
             inline if @host.arch == .x86_64 {
                 ST_MODE  :: 24;
@@ -241,7 +249,7 @@ sysio :: scope {
     }
 
     timeAt :: (b: *StatBuf, at: i64) -> Timestamp {
-        return .{ ns = load(i64, b, at) * 1_000_000_000 + load(i64, b, at + 8) };
+        return .{ ns = load(i64, b, at) * 1_000_000_000 + (load(isize, b, at + 8) as i64) };
     }
 
     kindOfMode :: (mode: u32) -> FileKind {
@@ -264,7 +272,7 @@ sysio :: scope {
             links = load(u16, b, ST_NLINK) as u64;
         } else {
             mode = load(u32, b, ST_MODE);
-            inline if @host.arch == .x86_64 { links = load(u64, b, ST_NLINK); }
+            inline if @host.arch == .x86_64 or (@host.os == .wasm and @host.pointerSize == 8) { links = load(u64, b, ST_NLINK); }
             else { links = load(u32, b, ST_NLINK) as u64; }
         }
         return .{
@@ -1013,8 +1021,17 @@ sysio :: scope {
     POLLIN  :i16: 1;
     POLLOUT :i16: 4;
 
-    sendto   :: (fd: i32, buf: [*]u8, len: i64, flags: i32, to: [*]u8, tolen: u32) -> isize @extern(c.libc);
-    recvfrom :: (fd: i32, buf: [*]u8, cap: i64, flags: i32, from: [*]u8, fromlen: *u32) -> isize @extern(c.libc);
+    // A 32-bit iovec stores its length in the word directly after the pointer.
+    inline if @host.pointerSize == 4 {
+        IoLen :: usize;
+        ioLen :: (n: i64) -> IoLen { return n as usize; }
+    } else {
+        IoLen :: i64;
+        ioLen :: (n: i64) -> IoLen { return n; }
+    }
+
+    sendto   :: (fd: i32, buf: [*]u8, len: IoLen, flags: i32, to: [*]u8, tolen: u32) -> isize @extern(c.libc);
+    recvfrom :: (fd: i32, buf: [*]u8, cap: IoLen, flags: i32, from: [*]u8, fromlen: *u32) -> isize @extern(c.libc);
     readv    :: (fd: i32, iov: *IoVec, n: i32) -> isize @extern(c.libc);
     writev   :: (fd: i32, iov: *IoVec, n: i32) -> isize @extern(c.libc);
     sendmsg  :: (fd: i32, msg: *MsgHdr, flags: i32) -> isize @extern(c.libc);
@@ -1046,7 +1063,7 @@ sysio :: scope {
 
     IoVec :: struct {
         base: [*]u8 = null;
-        len: i64 = 0;
+        len: IoLen = 0;
     }
 
     // The most slices that one `readv` or `writev` takes.
@@ -1095,7 +1112,7 @@ sysio :: scope {
         for part in data {
             if n == IOV_MAX { break; }
             if part.len == 0 { continue; }
-            iov[n] = .{ base = part.ptr, len = part.len };
+            iov[n] = .{ base = part.ptr, len = ioLen(part.len) };
             n += 1;
         }
         return n as i32;
@@ -1106,7 +1123,7 @@ sysio :: scope {
     writeVecOf :: (iov: *[IOV_MAX]IoVec, header: []u8, data: [][]u8, splat: i64) -> i32 {
         n := 0;
         if header.len > 0 {
-            iov[0] = .{ base = header.ptr, len = header.len };
+            iov[0] = .{ base = header.ptr, len = ioLen(header.len) };
             n = 1;
         }
         for i in 0..data.len {
@@ -1115,7 +1132,7 @@ sysio :: scope {
             if part.len == 0 { continue; }
             for r in 0..reps {
                 if n == IOV_MAX { break; }
-                iov[n] = .{ base = part.ptr, len = part.len };
+                iov[n] = .{ base = part.ptr, len = ioLen(part.len) };
                 n += 1;
             }
         }
@@ -1138,18 +1155,18 @@ sysio :: scope {
                 if n == 0 { return 0; }
                 return writev(fdOf(o.handle), *iov[0], n);
             }
-            case .deviceIoControl: |o| { return c.ioctl(fdOf(o.handle), o.request as usize, o.arg) as isize; }
+            case .deviceIoControl: |o| { return c.ioctl(fdOf(o.handle), o.request as c.IoctlRequest, o.arg) as isize; }
             case .netReceive: |o| {
                 if o.peek { flags |= MSG_PEEK; }
                 if from := o.from {
                     from.len = 128;
-                    return recvfrom(fdOf(o.handle), o.data.ptr, o.data.len, flags, *from.buf[0], *from.len);
+                    return recvfrom(fdOf(o.handle), o.data.ptr, ioLen(o.data.len), flags, *from.buf[0], *from.len);
                 }
-                return recvfrom(fdOf(o.handle), o.data.ptr, o.data.len, flags, null, null);
+                return recvfrom(fdOf(o.handle), o.data.ptr, ioLen(o.data.len), flags, null, null);
             }
             case .netSend: |o| {
-                if to := o.to { return sendto(fdOf(o.handle), o.data.ptr, o.data.len, flags | MSG_SEND, *to.buf[0], to.len); }
-                return sendto(fdOf(o.handle), o.data.ptr, o.data.len, flags | MSG_SEND, null, 0);
+                if to := o.to { return sendto(fdOf(o.handle), o.data.ptr, ioLen(o.data.len), flags | MSG_SEND, *to.buf[0], to.len); }
+                return sendto(fdOf(o.handle), o.data.ptr, ioLen(o.data.len), flags | MSG_SEND, null, 0);
             }
             case .netRead: |o| {
                 if !nowait {
@@ -1159,7 +1176,7 @@ sysio :: scope {
                 }
                 // A read that waits for nothing takes the first slice.
                 for part in o.data {
-                    if part.len > 0 { return recvfrom(fdOf(o.handle), part.ptr, part.len, flags, null, null); }
+                    if part.len > 0 { return recvfrom(fdOf(o.handle), part.ptr, ioLen(part.len), flags, null, null); }
                 }
                 return 0;
             }
@@ -1309,7 +1326,8 @@ sysio :: scope {
         events:  i16 = 0;
         revents: i16 = 0;
     }
-    poll :: (fds: *PollFd, nfds: i64, timeoutMs: i32) -> i32 @extern(c.libc);
+    inline if @host.os == .wasm { PollCount :: u32; } else { PollCount :: i64; }
+    poll :: (fds: *PollFd, nfds: PollCount, timeoutMs: i32) -> i32 @extern(c.libc);
     accept :: (fd: i32, addr: *socket.SockAddr, addrlen: *u32) -> i32 @extern(c.libc);
 
     // The milliseconds to the end of `timeout`, rounded up; -1 for none.
@@ -1330,7 +1348,7 @@ sysio :: scope {
     pollBatch :: (io: $I, b: *Batch, deadlineNs: ?i64) -> (i64, !BatchErr) {
         pfds : [MAX_POLL]PollFd = ---;
         at : [MAX_POLL]i64 = ---;
-        n := 0;
+        n : PollCount = 0;
         over := false;
         done := 0;
         for i in 0..b.entries.len {
