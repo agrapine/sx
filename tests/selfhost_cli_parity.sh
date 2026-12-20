@@ -82,7 +82,8 @@ echo "selfhost_cli_parity: boot_lint OK (${#COMPILER_FILES[@]} files)"
 sx_build compiler/driver/main.sx "$WORK/sx-boot"
 ver_long="$("$WORK/sx-boot" --version)"
 ver_short="$("$WORK/sx-boot" -V)"
-if [ "$ver_long" != "sx-boot 0.0.0" ] || [ "$ver_short" != "sx-boot 0.0.0" ]; then
+expected_version="sx $(awk -F'"' '/^SX_VERSION :: / { print $2 }' compiler/driver/version.sx)"
+if [ "$ver_long" != "$expected_version" ] || [ "$ver_short" != "$expected_version" ]; then
     echo "FAIL [version]: got '$ver_long' / '$ver_short'" >&2
     exit 1
 fi
@@ -699,7 +700,7 @@ for j in jobs:
     out = proc.stdout.read(int(olen))
     err = proc.stdout.read(int(elen))
     if j[0] == "--version":
-        assert kind == "exit" and code == "0" and out == b"sx-boot 0.0.0\n" and err == b""
+        assert kind == "exit" and code == "0" and out == subprocess.check_output([exe, "--version"]) and err == b""
     elif j[0] == "ir-dump" and "missing_file" not in j[1]:
         assert kind == "exit" and code == "0" and b"func @main() -> i32" in out and err == b""
     elif j[0] == "ir":
@@ -1779,6 +1780,7 @@ case "$native_info" in
     *) echo "FAIL [native ELF]: expected static ELF64, got: $native_info" >&2; exit 1 ;;
 esac
 
+printf '%s\n' "$expected_version" > "$WORK/expected-version"
 NATIVE_SCRIPT="$(cat << 'EOS'
 set -euo pipefail
 W="$(mktemp -d /tmp/sx_native_cli.XXXXXX)"
@@ -1788,8 +1790,8 @@ cd "$W"
 chmod +x ./sx-boot-native
 export SX_STDLIB_PATH="$W/library"
 
-[ "$(./sx-boot-native --version)" = "sx-boot 0.0.0" ]
-[ "$(./sx-boot-native -V)" = "sx-boot 0.0.0" ]
+[ "$(./sx-boot-native --version)" = "$(cat expected-version)" ]
+[ "$(./sx-boot-native -V)" = "$(cat expected-version)" ]
 ./sx-boot-native ir-dump examples/basic/0010-basic-basic.sx | grep "func @main() -> i32 {" >/dev/null
 ./sx-boot-native ir --opt 0 examples/basic/0010-basic-basic.sx | grep "define i32 @main()" >/dev/null
 
@@ -1880,7 +1882,7 @@ for j in jobs:
     out = proc.stdout.read(int(olen))
     err = proc.stdout.read(int(elen))
     if j[0] == "--version":
-        assert kind == "exit" and code == "0" and out == b"sx-boot 0.0.0\n"
+        assert kind == "exit" and code == "0" and out == subprocess.check_output([exe, "--version"])
     elif j[0] == "ir-dump" and "no_such" not in j[1]:
         assert kind == "exit" and code == "0" and b"func @main() -> i32" in out
     elif j[0] == "ir":
@@ -1901,11 +1903,11 @@ fi
 
 if [ "$HOST_OS" = "Linux" ]; then
     COPYFILE_DISABLE=1 tar "${TAR_OPTS[@]}" -cf - -C "$ROOT" library examples/basic/0010-basic-basic.sx \
-        -C "$WORK" sx-boot-native \
+        -C "$WORK" sx-boot-native expected-version \
         | CLANG="$CLANG_BIN" bash -c "$NATIVE_SCRIPT"
 else
     COPYFILE_DISABLE=1 tar "${TAR_OPTS[@]}" -cf - -C "$ROOT" library examples/basic/0010-basic-basic.sx \
-        -C "$WORK" sx-boot-native \
+        -C "$WORK" sx-boot-native expected-version \
         | limactl shell "$VM" bash -c "$NATIVE_SCRIPT"
 fi
 echo "selfhost_cli_parity: zero-libc native ELF [$ARCH] CLI + --batch OK"

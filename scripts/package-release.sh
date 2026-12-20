@@ -8,7 +8,7 @@ usage() {
 Usage: scripts/package-release.sh --version <ver> --out-dir <dir> [options]
 
 Options:
-  --version <ver>       Release version (leading 'v' is stripped)
+  --version <ver>       Release tag that matches the compiler version (optional v prefix)
   --out-dir <dir>       Output directory for the tarball and .sha256 file
   --platform <os-arch>  darwin-arm64 | darwin-x86_64 | linux-x86_64 | linux-arm64
   --llvm-prefix <path>  LLVM 22 prefix (default: brew --prefix llvm@22 or /usr/lib/llvm-22)
@@ -107,6 +107,11 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+FULL_VERSION=$(awk -F'"' '/^SX_VERSION :: / { print $2 }' "$ROOT_DIR/compiler/driver/version.sx")
+if ! [[ "$FULL_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+\ build\ [0-9]+$ ]] || [ "${FULL_VERSION%% *}" != "$VERSION" ]; then
+    echo "error: release tag $VERSION does not match SX $FULL_VERSION" >&2
+    exit 1
+fi
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 
@@ -123,7 +128,7 @@ if [ ! -x "$CLANG" ]; then CLANG="$LLVM_PREFIX/bin/clang-22"; fi
 if [ ! -x "$LLVM_OPT" ]; then LLVM_OPT="$LLVM_PREFIX/bin/opt-22"; fi
 DARWIN_TARGET="${PLATFORM#*-}-apple-darwin"
 
-echo "Building sx ${VERSION} for ${PLATFORM}..."
+echo "Building sx ${FULL_VERSION} for ${PLATFORM}..."
 if [ -n "$DARWIN_IR" ]; then
     [ "$(cat "$DARWIN_IR/revision")" = "$(git -C "$ROOT_DIR" rev-parse HEAD)" ] || {
         echo "error: macOS seed belongs to another revision" >&2; exit 1
@@ -150,7 +155,7 @@ else
     fi
 fi
 
-printf '%s\n' "$VERSION" > "$STAGE/VERSION"
+printf '%s\n' "$FULL_VERSION" > "$STAGE/VERSION"
 cp -R "$ROOT_DIR/library" "$STAGE/library"
 cp -L "$CLANG" "$STAGE/bin/clang"
 cp -L "$LLVM_OPT" "$STAGE/bin/opt"
@@ -554,8 +559,8 @@ EOF
 
     got_version="$(env -u SX_STDLIB_PATH -u LD_LIBRARY_PATH -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH \
         "$SMOKE/bin/sx" --version)"
-    if [ "$got_version" != "sx ${VERSION}" ]; then
-        echo "error: expected 'sx ${VERSION}', got '${got_version}'" >&2
+    if [ "$got_version" != "sx ${FULL_VERSION}" ]; then
+        echo "error: expected 'sx ${FULL_VERSION}', got '${got_version}'" >&2
         exit 1
     fi
 

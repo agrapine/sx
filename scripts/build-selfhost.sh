@@ -56,7 +56,7 @@ if [ -n "$seed" ]; then
     cp "$seed" "$work/seed"
     [ "$(sha "$work/seed")" = "$digest" ] || { echo 'SX seed SHA-256 mismatch' >&2; exit 1; }
     case "$("$work/seed" --version)" in
-        'sx-boot '*) ;;
+        'sx-boot '*|'sx '*" build "[0-9]*) ;;
         *) echo 'Expected a self-hosted SX seed' >&2; exit 1 ;;
     esac
     "$work/seed" build --backend llvm --no-cache --opt 2 "$driver" -o "$work/sx"

@@ -126,7 +126,7 @@ def smoke(work, install, report):
         require(proc.stdout == expected, f"{' '.join(cmd)} printed {proc.stdout!r}")
 
     identity = run("sx", "--version").stdout.decode().strip()
-    require(identity.startswith("sx-boot "), f"expected the self-hosted compiler, got {identity}")
+    require(re.fullmatch(r"sx [0-9]+\.[0-9]+\.[0-9]+ build [0-9]+", identity), f"unexpected SX version {identity}")
     report["identity"] = identity
     dependencies(install / "bin/sx")
     if "CLANG" in env:
