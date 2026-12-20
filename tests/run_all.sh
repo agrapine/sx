@@ -52,6 +52,9 @@ else
         "$SX_BIN" build --backend llvm --no-cache "bootstrap/stage3/sx3_$arch.sx" -o "$work/sx3-$arch"
         check "Stage 3 driver build for $arch" "$work/sx3-$arch" compiler/driver/main.sx -o "$work/bootstrap-$arch"
     done
+    for source in bootstrap/stage3/tests/[0-9][0-9]_*.sx; do
+        check "host build of ${source##*/}" "$SX_BIN" build --no-cache "$source" -o "$work/stage3-test"
+    done
     check "installed tools" bash tests/selfhost_release.sh
 fi
 
