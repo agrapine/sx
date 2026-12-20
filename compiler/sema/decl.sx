@@ -792,7 +792,10 @@ sema_decl :: scope {
                 initConst = sir.ConstVal{ tag = .zeroinit };
             } else {
                 ctx.contextWaitHit = false;
-                match buildGlobalInit(ctx, modId, scopeId, ivNode, gTy) {
+                probe := beginEscapeProbe(ctx);
+                built := buildGlobalInit(ctx, modId, scopeId, ivNode, gTy);
+                if !endEscapeProbe(ctx, probe, constBuilt(built) and (!isConst or isArrayLiteral(tree, ivNode))) { return false; }
+                match built {
                     case .ok: |scv| { initConst = scv; }
                     case .needs_opt_init: {
                         initConst = sir.ConstVal{ tag = .zeroinit };
@@ -814,7 +817,10 @@ sema_decl :: scope {
             }
         } else {
             ctx.contextWaitHit = false;
-            match tryBuildConstDefault(ctx, gTy) {
+            probe := beginEscapeProbe(ctx);
+            built := tryBuildConstDefault(ctx, gTy);
+            if !endEscapeProbe(ctx, probe, constBuilt(built)) { return false; }
+            match built {
                 case .ok: |dcv| { initConst = dcv; }
                 case .needs_opt_init: {
                     initConst = sir.ConstVal{ tag = .zeroinit };
@@ -927,7 +933,10 @@ sema_decl :: scope {
                     if deferredRun {
                         initConst = sir.ConstVal{ tag = .zeroinit };
                     } else {
-                        match buildGlobalInit(ctx, ag.modId, ag.scopeId, ivNode, gTy) {
+                        probe := beginEscapeProbe(ctx);
+                        built := buildGlobalInit(ctx, ag.modId, ag.scopeId, ivNode, gTy);
+                        if !endEscapeProbe(ctx, probe, constBuilt(built)) { return; }
+                        match built {
                             case .ok: |scv| { initConst = scv; }
                             case .needs_opt_init: {
                                 initConst = sir.ConstVal{ tag = .zeroinit };
@@ -942,7 +951,10 @@ sema_decl :: scope {
                         }
                     }
                 } else {
-                    match tryBuildConstDefault(ctx, gTy) {
+                    probe := beginEscapeProbe(ctx);
+                    built := tryBuildConstDefault(ctx, gTy);
+                    if !endEscapeProbe(ctx, probe, constBuilt(built)) { return; }
+                    match built {
                         case .ok: |dcv| { initConst = dcv; }
                         case .needs_opt_init: {
                             initConst = sir.ConstVal{ tag = .zeroinit };
@@ -1094,25 +1106,208 @@ sema_decl :: scope {
         }
     }
 
+    // Whether the layout of a `ty` value follows the pointer width: it holds
+    // a `usize` or an `isize` at some depth.
+    private typeFollowsPointerWidth :: (tt: *ir_types.TypeTable, ty: u32, visited: *List(u32)) -> bool {
+        if hasU32Visited(visited, ty) { return false; }
+        visited.append(ty);
+        tr := tt.types.items[ty];
+        match tr.kind {
+            case .usize: return true;
+            case .isize: return true;
+            case .struct_ty: {
+                fi : i64 = 0;
+                while fi < tr.fields.len {
+                    if typeFollowsPointerWidth(tt, tr.fields.items[fi].ty, visited) { return true; }
+                    fi += 1;
+                }
+                return false;
+            }
+            case .union_ty: {
+                fi : i64 = 0;
+                while fi < tr.fields.len {
+                    if typeFollowsPointerWidth(tt, tr.fields.items[fi].ty, visited) { return true; }
+                    fi += 1;
+                }
+                return false;
+            }
+            case .enum_ty: {
+                if typeFollowsPointerWidth(tt, tr.elemTy, visited) { return true; }
+                vi : i64 = 0;
+                while vi < tr.variants.len {
+                    pty := tr.variants.items[vi].payload;
+                    if pty != ir_types.TYPE_VOID and typeFollowsPointerWidth(tt, pty, visited) { return true; }
+                    vi += 1;
+                }
+                return false;
+            }
+            case .error_ty: {
+                ti : i64 = 0;
+                while ti < tt.meta.items[ty].errorTags.len {
+                    tagId := tt.meta.items[ty].errorTags.items[ti];
+                    pty := tt.errorTags.items[tagId].payloadTy;
+                    if pty != ir_types.TYPE_VOID and typeFollowsPointerWidth(tt, pty, visited) { return true; }
+                    ti += 1;
+                }
+                return false;
+            }
+            case .array: return typeFollowsPointerWidth(tt, tr.elemTy, visited);
+            case .vector: return typeFollowsPointerWidth(tt, tr.elemTy, visited);
+            case .optional: return typeFollowsPointerWidth(tt, tr.elemTy, visited);
+            case .failable: return typeFollowsPointerWidth(tt, tr.elemTy, visited) or typeFollowsPointerWidth(tt, tr.auxTy, visited);
+            else: return false;
+        }
+    }
+
+    // Whether a value of union `ty` can leave compile time. Its bytes do not
+    // say which member is live, so no member may hold an address, and for a
+    // target whose pointer width is not the compiler's, no member may be laid
+    // out by the pointer width.
+    private checkUnionEscape :: (ctx: *sema_ctx.SemaCtx, ty: u32) -> bool {
+        tt := *ctx.irMod.types;
+        tr := tt.types.items[ty];
+        widthDiffers := (tt.pointerSize as i64) != @host.pointerSize;
+        fi : i64 = 0;
+        while fi < tr.fields.len {
+            fty := tr.fields.items[fi].ty;
+            addrVis := List(u32){};
+            holds := typeHoldsAddress(tt, fty, *addrVis);
+            addrVis.deinit();
+            if holds {
+                fname := tt.getString(tr.fields.items[fi].name);
+                ctx.setErr(concat("escape: a '", concat(tt.formatTypeName(ty), concat("' value cannot leave compile time: its member '", concat(fname, "' may hold an address, and the value does not say which member is live")))));
+                return false;
+            }
+            if widthDiffers {
+                widthVis := List(u32){};
+                follows := typeFollowsPointerWidth(tt, fty, *widthVis);
+                widthVis.deinit();
+                if follows {
+                    fname := tt.getString(tr.fields.items[fi].name);
+                    ctx.setErr(concat("escape: a '", concat(tt.formatTypeName(ty), concat("' value cannot leave compile time: its member '", concat(fname, "' is laid out by the pointer width, which differs between the compiler and the target, and the value does not say which member is live")))));
+                    return false;
+                }
+            }
+            fi += 1;
+        }
+        return true;
+    }
+
+    private EscapeProbe :: struct {
+        active: bool;
+        reached: bool;
+        unions: List(u32);
+    }
+
+    // Starts the escape probe of the initializer of a global, and gives the
+    // probe of the enclosing build.
+    private beginEscapeProbe :: (ctx: *sema_ctx.SemaCtx) -> EscapeProbe {
+        outer := EscapeProbe{ active = ctx.escapeProbeActive, reached = ctx.escapeProbeReached, unions = ctx.escapeProbeUnions };
+        ctx.escapeProbeActive = true;
+        ctx.escapeProbeReached = false;
+        ctx.escapeProbeUnions = List(u32){};
+        return outer;
+    }
+
+    // Ends the probe that `beginEscapeProbe` started, and gives back `outer`.
+    // When `built` and the initializer holds a part that compile-time code
+    // builds, the value leaves compile time: each union it holds must be able
+    // to. False after an error.
+    private endEscapeProbe :: (ctx: *sema_ctx.SemaCtx, outer: EscapeProbe, built: bool) -> bool {
+        ok := true;
+        if built and ctx.escapeProbeReached and !ctx.hasErr() {
+            ui : i64 = 0;
+            while ok and ui < ctx.escapeProbeUnions.len {
+                ok = checkUnionEscape(ctx, ctx.escapeProbeUnions.items[ui]);
+                ui += 1;
+            }
+        }
+        ctx.escapeProbeUnions.deinit();
+        ctx.escapeProbeActive = outer.active;
+        ctx.escapeProbeReached = outer.reached;
+        ctx.escapeProbeUnions = outer.unions;
+        return ok;
+    }
+
+    private markCompileTimePart :: (ctx: *sema_ctx.SemaCtx) {
+        if ctx.escapeProbeActive { ctx.escapeProbeReached = true; }
+    }
+
+    private recordUnionValue :: (ctx: *sema_ctx.SemaCtx, ty: u32) {
+        if !ctx.escapeProbeActive or hasU32Visited(*ctx.escapeProbeUnions, ty) { return; }
+        ctx.escapeProbeUnions.append(ty);
+    }
+
+    // Records the unions that a zero `ty` value holds: those its struct
+    // fields and array elements hold. A zero optional holds no value.
+    private recordZeroUnions :: (ctx: *sema_ctx.SemaCtx, ty: u32) {
+        if !ctx.escapeProbeActive { return; }
+        tr := ctx.irMod.types.types.items[ty];
+        match tr.kind {
+            case .union_ty: recordUnionValue(ctx, ty);
+            case .struct_ty: {
+                if tr.isInterface { return; }
+                fi : i64 = 0;
+                while fi < tr.fields.len {
+                    recordZeroUnions(ctx, tr.fields.items[fi].ty);
+                    fi += 1;
+                }
+            }
+            case .array: recordZeroUnions(ctx, tr.elemTy);
+            else: {}
+        }
+    }
+
+    private typeHoldsUnion :: (tt: *ir_types.TypeTable, ty: u32, visited: *List(u32)) -> bool {
+        if hasU32Visited(visited, ty) { return false; }
+        visited.append(ty);
+        tr := tt.types.items[ty];
+        match tr.kind {
+            case .union_ty: return true;
+            case .struct_ty: {
+                fi : i64 = 0;
+                while fi < tr.fields.len {
+                    if typeHoldsUnion(tt, tr.fields.items[fi].ty, visited) { return true; }
+                    fi += 1;
+                }
+                return false;
+            }
+            case .enum_ty: {
+                vi : i64 = 0;
+                while vi < tr.variants.len {
+                    pty := tr.variants.items[vi].payload;
+                    if pty != ir_types.TYPE_VOID and typeHoldsUnion(tt, pty, visited) { return true; }
+                    vi += 1;
+                }
+                return false;
+            }
+            case .array: return typeHoldsUnion(tt, tr.elemTy, visited);
+            case .optional: return typeHoldsUnion(tt, tr.elemTy, visited);
+            else: return false;
+        }
+    }
+
+    private constBuilt :: (res: ConstAggRes) -> bool {
+        match res {
+            case .not_const: return false;
+            else: return true;
+        }
+    }
+
+    private isArrayLiteral :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
+        match tree.nodes.items[nid].data {
+            case .array_literal: |_| return true;
+            else: return false;
+        }
+    }
+
     private checkDefaultGlobalUnionEscape :: (ctx: *sema_ctx.SemaCtx, ty: u32, visited: *List(u32)) -> bool {
         if hasU32Visited(visited, ty) { return true; }
         visited.append(ty);
         tt := *ctx.irMod.types;
         tr := tt.types.items[ty];
         if tr.kind == .union_ty {
-            fi : i64 = 0;
-            while fi < tr.fields.len {
-                addrVis := List(u32){};
-                holds := typeHoldsAddress(tt, tr.fields.items[fi].ty, *addrVis);
-                addrVis.deinit();
-                if holds {
-                    fname := tt.getString(tr.fields.items[fi].name);
-                    ctx.setErr(concat("escape: a '", concat(tt.formatTypeName(ty), concat("' value cannot leave compile time: its member '", concat(fname, "' may hold an address, and the value does not say which member is live")))));
-                    return false;
-                }
-                fi += 1;
-            }
-            return true;
+            return checkUnionEscape(ctx, ty);
         }
         if tr.kind == .struct_ty and !tr.isInterface {
             fi : i64 = 0;
@@ -1165,9 +1360,11 @@ sema_decl :: scope {
             ok := checkDefaultGlobalUnionEscape(ctx, ty, *uVis);
             uVis.deinit();
             if !ok { return .not_const; }
+            markCompileTimePart(ctx);
             return .needs_opt_init;
         }
         if !sema_coerce.hasNonZeroDefault(ctx, ty) {
+            recordZeroUnions(ctx, ty);
             return .ok(sir.ConstVal{ tag = .zeroinit });
         }
         if k == .array {
@@ -1853,7 +2050,10 @@ sema_decl :: scope {
             }
         }
         match nd {
-            case .undef_literal: return .ok(sir.ConstVal{ tag = .zeroinit });
+            case .undef_literal: {
+                recordZeroUnions(ctx, ty);
+                return .ok(sir.ConstVal{ tag = .zeroinit });
+            }
             case .default_value: return tryBuildConstDefault(ctx, ty);
             case .null_literal: {
                 if tt.kindOf(ty) == .any_ty {
@@ -2094,6 +2294,7 @@ sema_decl :: scope {
                         vi := sema_types.findEnumVariant(tt, ty, vname) ?? return .not_const;
                         payTy := tRec.variants.items[vi].payload;
                         if payTy == ir_types.TYPE_VOID or jux.init_block != null { return .not_const; }
+                        markCompileTimePart(ctx);
                         emptyBraces := false;
                         match tree.nodes.items[jux.block].data {
                             case .block: |bkIdx| { emptyBraces = tree.blocks.items[bkIdx].stmts.len == 0; }
@@ -2163,6 +2364,8 @@ sema_decl :: scope {
                 // A union literal is built in the storage it initializes, once
                 // each value it holds folds.
                 if tr.kind == .union_ty {
+                    markCompileTimePart(ctx);
+                    recordUnionValue(ctx, ty);
                     ii : u32 = 0;
                     while ii < sl.field_inits.len {
                         fin := tree.fieldInits.items[sl.field_inits.start + ii];
@@ -6593,7 +6796,13 @@ sema_decl :: scope {
         }
         savedWait := ctx.contextWaitHit;
         ctx.contextWaitHit = false;
-        match tryBuildConstAggregate(ctx, modId, scopeId, valNodeId, tid) {
+        probe := beginEscapeProbe(ctx);
+        built := tryBuildConstAggregate(ctx, modId, scopeId, valNodeId, tid);
+        if !endEscapeProbe(ctx, probe, constBuilt(built) and isArrayLiteral(ctx.treeOf(modId), valNodeId)) {
+            ctx.contextWaitHit = savedWait;
+            return;
+        }
+        match built {
             case .ok: |_| {}
             case .needs_opt_init: {}
             case .not_const: {
@@ -6889,6 +7098,17 @@ sema_decl :: scope {
                                 }
                                 if allNull {
                                     ctx.setErrAt(modId, cd.value, "cannot infer the element type of this array literal");
+                                }
+                            } else if al.type_expr != null {
+                                if arrTy := inferNodeType(ctx, modId, scopeId, cd.value, *emptySub) {
+                                    unionVis := List(u32){};
+                                    holdsUnion := typeHoldsUnion(*ctx.irMod.types, arrTy, *unionVis);
+                                    unionVis.deinit();
+                                    if holdsUnion {
+                                        probe := beginEscapeProbe(ctx);
+                                        built := tryBuildConstAggregate(ctx, modId, scopeId, cd.value, arrTy);
+                                        if !endEscapeProbe(ctx, probe, constBuilt(built)) { return; }
+                                    }
                                 }
                             }
                         }
