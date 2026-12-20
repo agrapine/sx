@@ -82,7 +82,7 @@ echo "selfhost_cli_parity: boot_lint OK (${#COMPILER_FILES[@]} files)"
 sx_build compiler/driver/main.sx "$WORK/sx-boot"
 ver_long="$("$WORK/sx-boot" --version)"
 ver_short="$("$WORK/sx-boot" -V)"
-expected_version="sx $(awk -F'"' '/^SX_VERSION :: / { print $2 }' compiler/driver/version.sx)"
+expected_version="sx $(awk -F'"' '/^SX_VERSION / { print $2 }' compiler/driver/version.sx)"
 if [ "$ver_long" != "$expected_version" ] || [ "$ver_short" != "$expected_version" ]; then
     echo "FAIL [version]: got '$ver_long' / '$ver_short'" >&2
     exit 1

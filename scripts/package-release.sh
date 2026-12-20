@@ -107,7 +107,7 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-FULL_VERSION=$(awk -F'"' '/^SX_VERSION :: / { print $2 }' "$ROOT_DIR/compiler/driver/version.sx")
+FULL_VERSION=$(awk -F'"' '/^SX_VERSION / { print $2 }' "$ROOT_DIR/compiler/driver/version.sx")
 if ! [[ "$FULL_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+\ build\ [0-9]+$ ]] || [ "${FULL_VERSION%% *}" != "$VERSION" ]; then
     echo "error: release tag $VERSION does not match SX $FULL_VERSION" >&2
     exit 1

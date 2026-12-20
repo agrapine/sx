@@ -10,7 +10,7 @@ ln -s "$root/library" "$work/install/library"
 ln -s "$work/install/bin/sx" "$work/sx"
 cd "$work"
 unset CLANG LLVM_OPT SX_STDLIB_PATH
-version=$(awk -F'"' '/^SX_VERSION :: / { print $2 }' "$root/compiler/driver/version.sx")
+version=$(awk -F'"' '/^SX_VERSION / { print $2 }' "$root/compiler/driver/version.sx")
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+\ build\ [0-9]+$ ]]
 test "$(./sx --version)" = "sx $version"
 test "$(./sx -V)" = "sx $version"

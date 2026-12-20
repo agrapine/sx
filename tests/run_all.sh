@@ -48,6 +48,10 @@ else
     sources=()
     while IFS= read -r source; do sources+=("$source"); done < "$work/sources"
     check "compiler source lint" "$work/lint" --boot "${sources[@]}"
+    for arch in arm64 x86_64; do
+        "$SX_BIN" build --backend llvm --no-cache "bootstrap/stage3/sx3_$arch.sx" -o "$work/sx3-$arch"
+        check "Stage 3 driver build for $arch" "$work/sx3-$arch" compiler/driver/main.sx -o "$work/bootstrap-$arch"
+    done
     check "installed tools" bash tests/selfhost_release.sh
 fi
 
