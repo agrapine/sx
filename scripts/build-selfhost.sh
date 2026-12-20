@@ -59,7 +59,7 @@ if [ -n "$seed" ]; then
         'sx-boot '*|'sx '*" build "[0-9]*) ;;
         *) echo 'Expected a self-hosted SX seed' >&2; exit 1 ;;
     esac
-    "$work/seed" build --backend llvm --no-cache --opt 2 "$driver" -o "$work/sx"
+    "$work/seed" build --backend llvm --no-self-contained --no-cache --opt 2 "$driver" -o "$work/sx"
 else
     bash bootstrap/build-from-source.sh "$arch" "$work"
     echo "Source bootstrap $arch SHA-256 $(sha "$work/sx_self2")"

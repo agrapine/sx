@@ -195,7 +195,7 @@ The script does these steps:
    and the log says why.
 4. It builds SX from the Linux bootstrap or uses the compiler that `SX`
    names. It compiles `sx/server.sx` with the checkout's library and
-   `--cpu x86-64-v3 --self-contained --opt 3` for `x86_64-linux-gnu`, and builds
+   `--cpu x86-64-v3 --no-self-contained --opt 3` for `x86_64-linux-gnu`, and builds
    `httparena-sx` from `debian:bookworm-slim`.
 5. When `/proc/sys/net/ipv4/tcp_available_ulp` has no `tls`, it loads the
    kernel module that sx needs for Linux kTLS: it runs `modprobe tls` in a

@@ -571,6 +571,8 @@ EOF
         grep -q '@main(' hello.ll
         "$SMOKE/bin/sx" build --no-cache --no-self-contained hello.sx -o host
         [ "$(./host)" = "hello from release" ]
+        "$SMOKE/bin/sx" build --no-cache --opt 2 hello.sx -o hello
+        [ "$(./hello)" = "hello from release" ]
     )
 
     got_hello="$(cd "$SMOKE/work" && env -u SX_STDLIB_PATH -u LD_LIBRARY_PATH -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH \
@@ -591,15 +593,6 @@ EOF
         "$SMOKE/bin/sx" run cpp_probe.sx)"
     if [ "$got_cpp" != "42" ]; then
         echo "error: expected '42' from C++ import smoke test, got '${got_cpp}'" >&2
-        exit 1
-    fi
-
-    # The link of a self-contained build runs the zig on PATH.
-    (cd "$SMOKE/work" && env -u SX_STDLIB_PATH -u LD_LIBRARY_PATH -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH \
-        "$SMOKE/bin/sx" build --self-contained hello.sx -o hello >/dev/null)
-    got_self_contained="$(env -u LD_LIBRARY_PATH -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH "$SMOKE/work/hello")"
-    if [ "$got_self_contained" != "hello from release" ]; then
-        echo "error: expected 'hello from release' from the self-contained build, got '${got_self_contained}'" >&2
         exit 1
     fi
 

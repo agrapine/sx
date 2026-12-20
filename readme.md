@@ -75,8 +75,8 @@ bash scripts/build-selfhost.sh --output .sx-tmp/bin/sx \
 `bash tests/run_all.sh --fast` builds SX and checks the compiler, tools and
 library. It uses the two seed variables if set. Use `--quick` to include
 the example snapshots. Set `SX_CORPUS_REPORT` to keep the JSON results.
-`--reference` runs the frozen compiler checks separately. Self-contained
-links still use the Zig toolchain.
+`--reference` runs the frozen compiler checks separately. The host
+build, toolchain image and release packages use Clang and LLVM 22.
 
 ## Standard library guides
 
@@ -321,7 +321,7 @@ __stdinp  : *void @extern();
 };
 ```
 
-An `@source` compiles for the `--cpu` CPU at the `--opt` level. A `.S` source goes through the C preprocessor and then the assembler, and a `.s` source goes to the assembler. Where a build takes its libc headers from the bundled zig (a build that links through zig, such as `--self-contained`), a C++ source also takes the libc++ headers of that zig. sx adds no C++ runtime library to the link, so a C++ source uses no exceptions, no RTTI and no symbol of that library.
+An `@source` compiles for the `--cpu` CPU at the `--opt` level. A `.S` source goes through the C preprocessor and then the assembler, and a `.s` source goes to the assembler. Where a build takes its libc headers from an external Zig toolchain, a C++ source also takes its libc++ headers. SX links the C++ runtime when the build includes C++ sources.
 
 ### Inline assembly
 
@@ -811,7 +811,7 @@ sx build app.sx --self-contained
 sx build app.sx --no-self-contained
 ```
 
-`--self-contained` links with a bundled toolchain (lld, CRT, libc). Default Linux is static musl.
+`--self-contained` requires a separate Zig installation for the linker, startup files and libc. Set `SX_ZIG` to the executable or put `zig` on `PATH`. The default Linux target for this option uses static musl.
 
 ## License
 
