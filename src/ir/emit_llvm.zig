@@ -1484,6 +1484,12 @@ pub const LLVMEmitter = struct {
                             field_vals.append(self.alloc, c.LLVMConstNull(self.cached_ptr)) catch unreachable;
                             continue;
                         };
+                        // The binary holds no thunk at a slot that only
+                        // compile-time code dispatches.
+                        if (self.reach) |r| if (!r.emits(fid)) {
+                            field_vals.append(self.alloc, c.LLVMConstNull(self.cached_ptr)) catch unreachable;
+                            continue;
+                        };
                         const llvm_func = self.func_map.get(fid.index()) orelse {
                             std.debug.print(
                                 "error: vtable global '{s}' references function '{s}' which has no declaration\n",
