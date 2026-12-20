@@ -478,7 +478,7 @@ else
 fi
 
 if [ "$RUN_SMOKE" -eq 1 ]; then
-    unset CLANG LLVM_OPT SX_ZIG
+    unset CLANG LLVM_OPT SX_ZIG SDKROOT
     SMOKE="$WORK_DIR/smoke"
     mkdir -p "$SMOKE/install" "$SMOKE/bin" "$SMOKE/work"
     tar -xzf "$ARCHIVE_FILE" --strip-components=1 -C "$SMOKE/install"

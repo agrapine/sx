@@ -817,9 +817,8 @@ echo "\$*" >> "$WORK/cimport_checks/xcrun_calls.log"
 exec /usr/bin/xcrun "\$@"
 EOF
     chmod +x "$WORK/cimport_checks/xcrun_bin/xcrun"
-    macos_sdk="$(/usr/bin/xcrun --sdk macosx --show-sdk-path)"
     env -u SDKROOT PATH="$WORK/cimport_checks/xcrun_bin:$PATH" CLANG="$WORK/cimport_checks/clang_nocfg.sh" \
-        "$WORK/sx-boot" build --no-cache --lflags "-isysroot $macos_sdk" \
+        "$WORK/sx-boot" build --no-cache \
         "$WORK/cimport_checks/stdio_use.sx" -o "$WORK/cimport_checks/stdio_nocfg_bin"
     stdio_nocfg_out="$("$WORK/cimport_checks/stdio_nocfg_bin")"
     if [ "$stdio_nocfg_out" != "42:ok" ]; then
@@ -828,7 +827,7 @@ EOF
     fi
     xcrun_cnt="$(wc -l < "$WORK/cimport_checks/xcrun_calls.log" | tr -d ' ')"
     if [ "$xcrun_cnt" -ne 1 ]; then
-        echo "FAIL [cimport xcrun cache]: expected 1 xcrun call across header parse + C compile, got $xcrun_cnt" >&2
+        echo "FAIL [cimport xcrun cache]: expected 1 xcrun call across header parse + C compile + link, got $xcrun_cnt" >&2
         exit 1
     fi
     env -u SDKROOT CLANG="$WORK/cimport_checks/clang_nocfg.sh" \
