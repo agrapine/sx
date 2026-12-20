@@ -1192,6 +1192,7 @@ fn encodeInst(enc: *Encoder, tt: *const TypeTable, ins: inst.Inst) !void {
 const ConstLowerer = struct {
     alloc: Allocator,
     mod: *Module,
+    reach: *const reachability.Reachability,
     extra_globals: std.ArrayList(SyntheticGlobal) = .empty,
     object_globals: comptime_escape.ObjectTable(u32),
 
@@ -1228,7 +1229,13 @@ const ConstLowerer = struct {
             .null_val => .null_val,
             .undef => .undef,
             .zeroinit => .zeroinit,
-            .vtable => |slots| .{ .vtable = slots },
+            .vtable => |slots| blk: {
+                // The module holds no thunk at a slot that only compile-time
+                // code dispatches.
+                const out = try self.alloc.alloc(?inst.FuncId, slots.len);
+                for (slots, out) |slot, *o| o.* = if (slot) |fid| (if (self.reach.emits(fid)) fid else null) else null;
+                break :blk .{ .vtable = out };
+            },
             .func_ref => |fid| .{ .func_ref = fid },
             .global_ref => |gid| .{ .global_ref = .{ .gid = gid.index(), .offset = 0 } },
             .aggregate => |elems| blk: {
@@ -1480,9 +1487,13 @@ pub fn encodeModule(alloc: Allocator, mod: *Module, src_ctx: comptime_escape.Sou
     defer eval_arena.deinit();
     const scratch = eval_arena.allocator();
 
+    var reach = try reachability.compute(alloc, mod);
+    defer reach.deinit();
+
     var lowerer = ConstLowerer{
         .alloc = scratch,
         .mod = mod,
+        .reach = &reach,
         .object_globals = comptime_escape.ObjectTable(u32).init(scratch),
     };
 
@@ -1524,8 +1535,6 @@ pub fn encodeModule(alloc: Allocator, mod: *Module, src_ctx: comptime_escape.Sou
         tag_qual_names[ti] = mod.types.internString(qname);
     }
 
-    var reach = try reachability.compute(alloc, mod);
-    defer reach.deinit();
     const ffi_tables = try internFfiTables(scratch, mod, &reach);
 
     const global_asm = try scratch.alloc(StringId, mod.global_asm.items.len);

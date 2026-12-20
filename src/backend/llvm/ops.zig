@@ -878,7 +878,7 @@ pub const Ops = struct {
 
     // ── Globals ───────────────────────────────────────────
     pub fn emitGlobalGet(self: Ops, instruction: *const Inst, gid: GlobalId) void {
-        const llvm_global = self.e.global_map.get(gid.index()) orelse {
+        const llvm_global = self.e.globalAddress(gid.index()) orelse {
             self.e.mapRef(self.e.undefOf(instruction.ty));
             return;
         };
@@ -886,7 +886,7 @@ pub const Ops = struct {
     }
 
     pub fn emitGlobalAddr(self: Ops, gid: GlobalId) void {
-        const llvm_global = self.e.global_map.get(gid.index()) orelse {
+        const llvm_global = self.e.globalAddress(gid.index()) orelse {
             self.e.mapRef(c.LLVMGetUndef(self.e.cached_ptr));
             return;
         };
@@ -904,7 +904,7 @@ pub const Ops = struct {
     }
 
     pub fn emitGlobalSet(self: Ops, gs: GlobalSet) void {
-        const llvm_global = self.e.global_map.get(gs.global.index()) orelse {
+        const llvm_global = self.e.globalAddress(gs.global.index()) orelse {
             self.e.advanceRefCounter();
             return;
         };

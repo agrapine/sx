@@ -352,6 +352,16 @@ pub const TargetConfig = struct {
         return self.isIOS() and !self.tripleContains("simulator");
     }
 
+    /// The largest alignment that the storage of a global gets from the
+    /// linker and the loader, or null where they keep each alignment that an
+    /// object asks for. The Apple linker caps a section at the alignment of
+    /// its segment, the page of the arch, and the kernel slides an image by
+    /// pages.
+    pub fn globalAlignLimit(self: TargetConfig) ?u32 {
+        if (!self.isMacOS() and !self.isIOS()) return null;
+        return if (self.isAarch64()) 16384 else 4096;
+    }
+
     /// Check if target triple indicates Linux (NOT Android — Android uses
     /// "linux-android" too but isAndroid() must take precedence).
     pub fn isLinux(self: TargetConfig) bool {
