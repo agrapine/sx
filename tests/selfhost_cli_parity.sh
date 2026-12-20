@@ -1473,7 +1473,68 @@ main :: () -> i32 { return c_sum(3, 4); }
 EOF
     (cd "$WORK/wasm_checks/zig" && "$SX_BIN" build --target wasm ../csum.sx >/dev/null 2>&1)
     (cd "$WORK/wasm_checks/boot" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build --no-cache --target wasm ../csum.sx >/dev/null 2>&1)
-    if command -v node >/dev/null 2>&1; then
+    NODE_BIN="$(command -v "${NODE:-node}" || true)"
+    case "$NODE_BIN" in
+        "") if [ -n "${NODE:-}" ]; then echo "FAIL [wasm]: cannot find NODE=$NODE" >&2; exit 1; fi ;;
+        /*) ;;
+        *) NODE_BIN="$ROOT/$NODE_BIN" ;;
+    esac
+    CLANG="$CLANG_BIN" python3 - "$WORK" "$NODE_BIN" << 'PY'
+from pathlib import Path
+import subprocess, sys
+
+work, node = Path(sys.argv[1]), sys.argv[2]
+examples = (
+    "a-written-file-reports-its-kind-size-and-link-count",
+    "a-zero-timeout-poll-with-no-descriptors-returns-zero",
+)
+failed = False
+for bits in (32, 64):
+    target = f"wasm{bits}-unknown-emscripten"
+    out = work / "wasm_checks" / target
+    out.mkdir()
+    run = bool(node)
+    if bits == 64:
+        probe = subprocess.run(["emcc", "-sMEMORY64", "-x", "c", "-", "-o", "probe.js"],
+                               input=b"int main(void) { return sizeof(void*) != 8; }",
+                               cwd=out, capture_output=True)
+        if probe.returncode:
+            print("selfhost_cli_parity: wasm64 skipped (emcc memory64 probe failed)",
+                  probe.stderr.decode(errors="replace"), file=sys.stderr)
+            continue
+        if run:
+            check = subprocess.run([node, "probe.js"], cwd=out, capture_output=True, timeout=10)
+            if check.returncode:
+                print("selfhost_cli_parity: wasm64 build only (node memory64 probe failed)",
+                      check.stderr.decode(errors="replace"), file=sys.stderr)
+                run = False
+    for name in examples:
+        src = Path("examples/std", name + ".sx").resolve()
+        build = subprocess.run([work / "sx-boot", "build", "--no-cache", "--target", target, src],
+                               cwd=out, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if build.returncode or b"function signature mismatch" in build.stdout:
+            print(f"FAIL [{target} {name} build]: {build.stdout.decode(errors='replace')}", file=sys.stderr)
+            failed = True
+            continue
+        if not run:
+            print(f"selfhost_cli_parity: {target} {name} built (node execution skipped)")
+            continue
+        expected = (src.parent / "expected" / (name + ".stdout")).read_bytes()
+        try:
+            page = subprocess.run([node, name + ".js"], cwd=out, capture_output=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            print(f"FAIL [{target} {name}]: node timed out", file=sys.stderr)
+            failed = True
+            continue
+        if page.returncode or page.stdout != expected:
+            print(f"FAIL [{target} {name}]: node exit {page.returncode}, expected {expected!r}, "
+                  f"got {page.stdout!r} {page.stderr!r}", file=sys.stderr)
+            failed = True
+        else:
+            print(f"selfhost_cli_parity: {target} {name} OK")
+sys.exit(failed)
+PY
+    if [ -n "$NODE_BIN" ]; then
         cat > "$WORK/wasm_checks/hello.sx" << 'EOF'
 @import "modules/std.sx";
 main :: () -> i32 {
@@ -1483,56 +1544,16 @@ main :: () -> i32 {
 EOF
         (cd "$WORK/wasm_checks/zig" && "$SX_BIN" build --target wasm ../hello.sx >/dev/null 2>&1)
         (cd "$WORK/wasm_checks/boot" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build --target wasm ../hello.sx >/dev/null 2>&1)
-        hello_zig="$(cd "$WORK/wasm_checks/zig" && node hello.js)"
-        hello_boot="$(cd "$WORK/wasm_checks/boot" && node hello.js)"
+        hello_zig="$(cd "$WORK/wasm_checks/zig" && "$NODE_BIN" hello.js)"
+        hello_boot="$(cd "$WORK/wasm_checks/boot" && "$NODE_BIN" hello.js)"
         if [ "$hello_boot" != "hello wasm" ] || [ "$hello_zig" != "$hello_boot" ]; then
             echo "FAIL [wasm print]: sx='$hello_zig' sx-boot='$hello_boot'" >&2
             exit 1
         fi
-        CLANG="$CLANG_BIN" python3 - "$WORK" << 'PY'
-from pathlib import Path
-import subprocess, sys
-
-work = Path(sys.argv[1])
-src = Path("examples/std/a-written-file-reports-its-kind-size-and-link-count.sx").resolve()
-expected = (src.parent / "expected" / (src.stem + ".stdout")).read_bytes()
-failed = False
-for bits in (32, 64):
-    target = f"wasm{bits}-unknown-emscripten"
-    out = work / "wasm_checks" / target
-    out.mkdir()
-    if bits == 64:
-        probe = subprocess.run(["emcc", "-sMEMORY64", "-x", "c", "-", "-o", "probe.js"],
-                               input=b"int main(void) { return sizeof(void*) != 8; }",
-                               cwd=out, capture_output=True)
-        if probe.returncode or subprocess.run(["node", "probe.js"], cwd=out, capture_output=True, timeout=10).returncode:
-            print("selfhost_cli_parity: wasm64 files skipped (emcc and node need memory64)")
-            continue
-    build = subprocess.run([work / "sx-boot", "build", "--no-cache", "--target", target, src],
-                           cwd=out, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    if build.returncode or b"function signature mismatch" in build.stdout:
-        print(f"FAIL [{target} file build]: {build.stdout.decode(errors='replace')}", file=sys.stderr)
-        failed = True
-        if build.returncode:
-            continue
-    try:
-        page = subprocess.run(["node", src.stem + ".js"], cwd=out, capture_output=True, timeout=10)
-    except subprocess.TimeoutExpired:
-        print(f"FAIL [{target} file]: node timed out", file=sys.stderr)
-        failed = True
-        continue
-    if page.returncode or page.stdout != expected:
-        print(f"FAIL [{target} file]: node exit {page.returncode}, expected {expected!r}, "
-              f"got {page.stdout!r} {page.stderr!r}", file=sys.stderr)
-        failed = True
-    else:
-        print(f"selfhost_cli_parity: {target} file contents and metadata OK")
-sys.exit(failed)
-PY
         for page in ret7:7 csum:42; do
             set +e
-            (cd "$WORK/wasm_checks/zig" && node "${page%%:*}.js"); wz_rc=$?
-            (cd "$WORK/wasm_checks/boot" && node "${page%%:*}.js"); wb_rc=$?
+            (cd "$WORK/wasm_checks/zig" && "$NODE_BIN" "${page%%:*}.js"); wz_rc=$?
+            (cd "$WORK/wasm_checks/boot" && "$NODE_BIN" "${page%%:*}.js"); wb_rc=$?
             set -e
             if [ "$wz_rc" -ne "${page##*:}" ] || [ "$wb_rc" -ne "$wz_rc" ]; then
                 echo "FAIL [wasm run ${page%%:*}]: node exit sx=$wz_rc sx-boot=$wb_rc" >&2
@@ -1577,9 +1598,9 @@ EOF
         echo "FAIL [wasm C --linker]: compiles sx=$linker_zig sx-boot=$linker_boot" >&2
         exit 1
     fi
-    if command -v node >/dev/null 2>&1; then
+    if [ -n "$NODE_BIN" ]; then
         set +e
-        (cd "$WORK/wasm_checks/linker_boot" && node csum.js); wl_rc=$?
+        (cd "$WORK/wasm_checks/linker_boot" && "$NODE_BIN" csum.js); wl_rc=$?
         set -e
         if [ "$wl_rc" -ne 42 ]; then
             echo "FAIL [wasm C --linker run]: node exit $wl_rc" >&2
