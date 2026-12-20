@@ -315,6 +315,32 @@ if ! grep -Eq '^define internal \{ i32, i32 \} @sx\.[0-9]+\.inner\(' "$work/valu
     exit 1
 fi
 
+cat > "$work/writer.sx" <<'SX'
+@import "modules/std.sx";
+copy :: (dst: []u8, s: string) { @memcpy(dst.ptr, s.ptr, s.len); }
+pair :: (a: []u8, b: []u8, s: string, both: bool) @export() {
+    if both { copy(a, s); }
+    @memcpy(b.ptr, s.ptr, s.len);
+}
+
+Row :: struct { name: string; tags: []string; }
+main :: () {
+    args := cli.osArgs();
+    s := json.stringify(Row{ name = args[0], tags = args }) catch return;
+    print("{}\n", s);
+}
+SX
+SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" ir --target x86_64-linux-gnu --cpu x86-64-v3 --opt 3 \
+    "$work/writer.sx" > "$work/writer.ll"
+if ! grep -Eq 'store i8 34,' "$work/writer.ll" || grep -Eq 'call .*\.put\(.*@\.str\..*i64 1 \}' "$work/writer.ll"; then
+    echo "FAIL optimized JSON writer did not store literal quotes directly" >&2
+    exit 1
+fi
+if grep -Eq 'call .*\.copy\(' "$work/writer.ll"; then
+    echo "FAIL a conditional straight-line copy did not inline" >&2
+    exit 1
+fi
+
 for spec in "ios-sim|true" "ios|false"; do
     IFS='|' read -r target simulator <<< "$spec"
     SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" ir --target "$target" --opt 2 \

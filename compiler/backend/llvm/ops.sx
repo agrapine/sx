@@ -212,7 +212,7 @@ llvm_ops :: scope {
             case .vec_extract: emitVecExtract(e, ins);
             case .vec_insert: emitVecInsert(e, ins);
 
-            case .call: emitCall(e, ins);
+            case .call: emitCall(e, blk, ins);
             case .call_indirect: emitCallIndirect(e, ins);
             case .call_closure: emitCallClosure(e, ins);
             case .call_builtin: emitCallBuiltin(e, ins);
@@ -2850,7 +2850,65 @@ llvm_ops :: scope {
         emitLlvmIntrinsic(e, callee, e.m.strings.items[intrSid], *ins.refs);
     }
 
-    emitCall :: (e: *llvm_state.Emitter, ins: *sir.InstRec) {
+    private copiesSlice :: (blk: *sir.BlockRec) -> bool {
+        i : i64 = 0;
+        while i < blk.insts.len {
+            ins : *sir.InstRec = *blk.insts.items[i];
+            if ins.op == .call_builtin and ins.builtin == sir.Builtin.mem_copy and ins.refs.len == 3 {
+                len := ins.refs.items[2];
+                if len >= blk.firstRef {
+                    idx := (len - blk.firstRef) as i64;
+                    if idx < i and blk.insts.items[idx].op == .length { return true; }
+                }
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    private bypassesCall :: (f: *sir.FuncRec, blk: *sir.BlockRec, join: u32) -> bool {
+        i : i64 = 0;
+        while i < f.blocks.len {
+            pred : *sir.BlockRec = *f.blocks.items[i];
+            i += 1;
+            if pred.insts.len == 0 { continue; }
+            br : *sir.InstRec = *pred.insts.items[pred.insts.len - 1];
+            if br.op != .cond_br { continue; }
+            if *f.blocks.items[br.b] != blk and *f.blocks.items[br.c] != blk { continue; }
+            other := if *f.blocks.items[br.b] == blk then br.c else br.b;
+            if other == join { return true; }
+            arm : *sir.BlockRec = *f.blocks.items[other];
+            if arm.insts.len == 1 and arm.insts.items[0].op == .br and arm.insts.items[0].a == join { return true; }
+        }
+        return false;
+    }
+
+    // Keep a conditional buffer copy out of the append path. Otherwise LLVM
+    // can duplicate the growth loop at every constant-size append.
+    private guardedCopy :: (e: *llvm_state.Emitter, blk: *sir.BlockRec, callee: *sir.FuncRec) -> bool {
+        if callee.ret != llvm_types.TYPE_VOID or callee.isExtern { return false; }
+        next := (e.curRefCounter - blk.firstRef) as i64 + 1;
+        if next >= blk.insts.len or blk.insts.items[next].op != .br { return false; }
+        f : *sir.FuncRec = *e.m.funcs.items[e.curFuncIdx];
+        join := blk.insts.items[next].a;
+        if !copiesSlice(*f.blocks.items[join]) or !bypassesCall(f, blk, join) { return false; }
+        hasBackEdge := false;
+        hasCopy := false;
+        i : i64 = 0;
+        while i < callee.blocks.len {
+            body : *sir.BlockRec = *callee.blocks.items[i];
+            if body.insts.len > 0 {
+                term : *sir.InstRec = *body.insts.items[body.insts.len - 1];
+                if term.op == .br and term.a <= i { hasBackEdge = true; }
+            }
+            if !hasCopy { hasCopy = copiesSlice(body); }
+            if hasBackEdge and hasCopy { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    emitCall :: (e: *llvm_state.Emitter, blk: *sir.BlockRec, ins: *sir.InstRec) {
         calleeIdx := ins.a as i64;
         callee : *sir.FuncRec = *e.m.funcs.items[calleeIdx];
         if intrSid := callee.llvmIntrinsic {
@@ -2991,7 +3049,7 @@ llvm_ops :: scope {
             b.puts(av.name);
             ai += 1;
         }
-        b.puts(")\n");
+        b.puts(if guardedCopy(e, blk, callee) then ") noinline\n" else ")\n");
 
         if usesSret {
             sl := sretSlot ?? .{ name = "undef", ty = e.tc.ltPtr };
