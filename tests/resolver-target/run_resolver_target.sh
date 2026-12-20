@@ -1,23 +1,13 @@
 #!/bin/bash
 # Resolver-target xfail harness.
 #
-# NOT part of the baseline gate. The baseline gate is `zig build && zig build test
-# && bash tests/run_examples.sh` over the BASELINE-GREEN corpus only; this harness
-# is a separate, listed diagnostic so the resolver-target corpus is never silently
-# dropped.
+# A match needs reclassification into the passing corpus.
 #
-# Every case below FAILS to match its TARGET golden, because the name-selector is
-# wrong for it. This script runs each case and asserts the MISMATCH: it exits 0
-# when ALL cases xfail, and exits 1 if a case MATCHES its target — which means the
-# case is baseline-green and must be re-classified (moved to examples/expected/
-# with an active marker), not silently left here.
-#
-# Usage: bash tests/resolver-target/run_resolver_target.sh
+# SX_BIN=/path/to/sx bash tests/resolver-target/run_resolver_target.sh
 
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
-SX="$ROOT_DIR/zig-out/bin/sx"
+SX="${SX_BIN:?Set SX_BIN to a self-hosted compiler}"
 EXP_DIR="$SCRIPT_DIR/expected"
 TIMEOUT=10
 
@@ -28,7 +18,7 @@ normalize() {
 }
 
 if [[ ! -x "$SX" ]]; then
-    echo "error: $SX not built — run 'zig build' first" >&2
+    echo "error: SX_BIN is not executable: $SX" >&2
     exit 2
 fi
 

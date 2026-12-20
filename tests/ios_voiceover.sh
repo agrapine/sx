@@ -8,6 +8,7 @@
 # that its first frames say and publish nothing.
 #
 # Usage:
+#   export SX_BIN=/path/to/sx
 #   ./tests/ios_voiceover.sh          # on an iPhone simulator it makes and deletes
 #   ./tests/ios_voiceover.sh <udid>   # on that booted iPhone simulator
 #
@@ -18,7 +19,6 @@ set -uo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR" || exit 1
 
-SX="$ROOT_DIR/zig-out/bin/sx"
 EXAMPLE=examples/platform/voiceover-reads-activates-and-scrolls-what-a-fluent-uikit-app-says.sx
 BUNDLE_ID=co.swipelab.sxvoiceover
 
@@ -32,6 +32,7 @@ if [[ -z "$RUNTIME" ]]; then
     exit 0
 fi
 
+SX="${SX_BIN:?Set SX_BIN to a self-hosted compiler}"
 WORK="$(mktemp -d)"
 UDID="${1:-}"
 MADE=""

@@ -15,6 +15,7 @@
 # lists none of its nodes.
 #
 # Usage:
+#   export SX_BIN=/path/to/sx
 #   ./tests/android_talkback.sh                  # on an emulator it makes and deletes
 #   ./tests/android_talkback.sh emulator-5554    # on that booted emulator
 #
@@ -25,7 +26,6 @@ set -uo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR" || exit 1
 
-SX="$ROOT_DIR/zig-out/bin/sx"
 EXAMPLE=examples/platform/talkback-reads-activates-and-scrolls-what-a-fluent-android-app-says.sx
 PACKAGE=co.swipelab.sxtalkback
 IMAGE="system-images;android-34;google_apis;arm64-v8a"
@@ -47,6 +47,7 @@ ADB="$SDK/platform-tools/adb"
 EMULATOR="$SDK/emulator/emulator"
 AVDMANAGER="$SDK/cmdline-tools/latest/bin/avdmanager"
 
+SX="${SX_BIN:?Set SX_BIN to a self-hosted compiler}"
 WORK="$(mktemp -d)"
 SERIAL="${1:-}"
 AVD=""

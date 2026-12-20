@@ -1,81 +1,76 @@
-#!/bin/bash
-# Every check in one place — "is the baseline healthy?".
-#
-# A check not wired into a routine command rots unnoticed, so every one of them
-# runs from here: the debug-stepping smoke, the resolver-target harness, and a
-# non-Debug link.
-#
-# Usage:
-#   ./tests/run_all.sh            # everything that runs unattended
-#   ./tests/run_all.sh --quick    # skip the multi-optimize-mode rebuilds
-#
-# NOT included (need an environment this can't assume): cross_compile.sh (cross
-# toolchains) and stress-http.sh (long-running load). Run those by hand.
+#!/usr/bin/env bash
+# --fast checks the host compiler. --quick also checks the corpus.
+# The default adds device and debugger checks. --reference audits the frozen implementation.
+set -euo pipefail
 
-set -uo pipefail
+cd "$(dirname "$0")/.."
+mode=${1:---all}
+case "$mode" in
+    --fast|--quick|--all|--reference) ;;
+    *) echo "usage: tests/run_all.sh [--fast|--quick|--reference]" >&2; exit 2 ;;
+esac
+export SX_STDLIB_PATH="$PWD/library"
+work=$(mktemp -d "${TMPDIR:-/tmp}/sx-check.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+work=$(cd "$work" && pwd -P)
+export SX_BIN="$work/sx"
+if [[ $mode == --reference ]]; then
+    zig build
+    export SX_BIN="$PWD/zig-out/bin/sx"
+else
+    args=(--output "$SX_BIN")
+    if [ -n "${SX_SEED:-}" ] || [ -n "${SX_SEED_SHA256:-}" ]; then
+        args+=(--seed "${SX_SEED:?Set SX_SEED}" --sha256 "${SX_SEED_SHA256:?Set SX_SEED_SHA256}")
+    fi
+    bash scripts/build-selfhost.sh "${args[@]}"
+fi
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-cd "$ROOT_DIR" || exit 1
-
-QUICK=0
-[[ "${1:-}" == "--quick" ]] && QUICK=1
-
-PASS=0
-FAIL=0
-FAILED_NAMES=""
-
-run_check() {
-    local name="$1"; shift
+failed=()
+check() {
+    local name=$1
+    shift
     printf '\n=== %s ===\n' "$name"
-    if "$@"; then
-        PASS=$((PASS + 1)); printf '  -> ok\n'
-    else
-        FAIL=$((FAIL + 1)); FAILED_NAMES="$FAILED_NAMES $name"; printf '  -> FAILED\n'
+    if ! "$@"; then
+        printf 'FAIL %s\n' "$name" >&2
+        failed+=("$name")
     fi
 }
 
-printf '=== build ===\n'
-if ! zig build; then
-    echo "FATAL: zig build failed"
+if [[ $mode == --reference ]]; then
+    check "reference unit tests, corpus and LSP" bash tests/no_build_noise.sh
+    check "shim header rebuild" bash tests/shim_header_rebuild.sh
+    check "macOS libc headers" bash tests/macos_bundled_libc.sh
+    check "JIT symbol retention" bash tests/jit_symbols_retained.sh
+    zig build
+else
+    "$SX_BIN" build --backend llvm --no-cache compiler/boot_lint.sx -o "$work/lint"
+    find compiler -name '*.sx' | LC_ALL=C sort > "$work/sources"
+    sources=()
+    while IFS= read -r source; do sources+=("$source"); done < "$work/sources"
+    check "compiler source lint" "$work/lint" --boot "${sources[@]}"
+    check "installed tools" bash tests/selfhost_release.sh
+fi
+
+check "resolver targets" bash tests/resolver-target/run_resolver_target.sh
+check "installer checksum" bash tests/install_sh.sh
+check "test CLI" bash tests/sx_test_cli.sh
+check "library" "$SX_BIN" test --no-cache library
+
+if [[ $mode == --quick || $mode == --all ]]; then
+    report=${SX_CORPUS_REPORT:-$work/corpus.json}
+    check "example snapshots" python3 tests/selfhost_corpus_parity.py --candidate-only \
+        --candidate "$SX_BIN" --report "$report" --jobs "${SX_JOBS:-8}"
+fi
+
+if [[ $mode == --all || $mode == --reference ]]; then
+    check "debug stepping" bash tests/debug_stepping_smoke.sh
+    check "iOS rotation" bash tests/ios_rotation.sh
+    check "iOS VoiceOver" bash tests/ios_voiceover.sh
+    check "iOS web pages" bash tests/ios_web_pages.sh
+    check "Android TalkBack" bash tests/android_talkback.sh
+    check "Android cutout" bash tests/android_cutout.sh
+fi
+if (( ${#failed[@]} )); then
+    printf 'Failed check: %s\n' "${failed[@]}" >&2
     exit 1
 fi
-echo "  -> ok"
-
-# `zig build test` is the sole regression runner: unit tests + the example
-# corpus + the LSP sweep all live in it. no_build_noise.sh runs it and also
-# asserts it prints only the corpus progress on success.
-run_check "tests + corpus (only progress on success)" ./tests/no_build_noise.sh
-run_check "shim header change rebuilds"       ./tests/shim_header_rebuild.sh
-run_check "macOS build reads no SDK header"   ./tests/macos_bundled_libc.sh
-run_check "resolver-target xfail set"         ./tests/resolver-target/run_resolver_target.sh
-run_check "install.sh verifies SHA256"        ./tests/install_sh.sh
-run_check "sx test CLI & runner"              ./tests/sx_test_cli.sh
-run_check "library tests (sx test)"           ./zig-out/bin/sx test library
-
-if [[ $QUICK -eq 0 ]]; then
-    # Rebuilds in every optimize mode. Debug-only testing is how both the
-    # UBSan link break and the dead-stripped dlsym symbols stayed invisible.
-    run_check "JIT dlsym symbols retained" ./tests/jit_symbols_retained.sh
-    # The mode sweep leaves `zig-out/bin/sx` non-Debug and the lldb smoke drives
-    # that binary; this restores Debug for it, and the tree keeps it afterwards.
-    zig build >/dev/null 2>&1
-    # Skips itself cleanly when the host cannot run a debugger.
-    run_check "debug stepping (lldb)"      ./tests/debug_stepping_smoke.sh
-    # Makes, boots and deletes an iPhone simulator; skips itself cleanly
-    # when the host has no iOS simulator runtime.
-    run_check "iOS rotation (simulator)"   ./tests/ios_rotation.sh
-    run_check "iOS VoiceOver (simulator)"  ./tests/ios_voiceover.sh
-    run_check "iOS web pages (simulator)"  ./tests/ios_web_pages.sh
-    # Makes, boots and deletes an Android emulator; skips itself cleanly
-    # when the host has no Android SDK, NDK or JDK.
-    run_check "Android TalkBack (emulator)" ./tests/android_talkback.sh
-    run_check "Android cutout (emulator)"   ./tests/android_cutout.sh
-fi
-
-printf '\n========================================\n'
-printf '%d passed, %d failed\n' "$PASS" "$FAIL"
-[[ $FAIL -ne 0 ]] && printf 'failed:%s\n' "$FAILED_NAMES"
-printf '========================================\n'
-
-exit $(( FAIL != 0 ))

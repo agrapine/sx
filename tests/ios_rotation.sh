@@ -9,6 +9,7 @@
 # turn shows the app's square unstretched at the center of the screen.
 #
 # Usage:
+#   export SX_BIN=/path/to/sx
 #   ./tests/ios_rotation.sh          # on an iPhone simulator it makes and deletes
 #   ./tests/ios_rotation.sh <udid>   # on that booted iPhone simulator
 #
@@ -19,7 +20,6 @@ set -uo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR" || exit 1
 
-SX="$ROOT_DIR/zig-out/bin/sx"
 EXAMPLE=examples/platform/a-uikit-rotation-resizes-the-content-with-the-window.sx
 BUNDLE_ID=co.swipelab.sxrotation
 
@@ -39,6 +39,7 @@ for tool in ffmpeg ffprobe; do
     fi
 done
 
+SX="${SX_BIN:?Set SX_BIN to a self-hosted compiler}"
 WORK="$(mktemp -d)"
 UDID="${1:-}"
 MADE=""

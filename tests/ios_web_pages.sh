@@ -7,6 +7,7 @@
 # prints `web pages: ok` when all holds.
 #
 # Usage:
+#   export SX_BIN=/path/to/sx
 #   ./tests/ios_web_pages.sh                 # on an iPhone simulator it makes and deletes
 #   ./tests/ios_web_pages.sh <udid>          # on that booted iPhone simulator
 #   ./tests/ios_web_pages.sh <udid> <png>    # and writes a screenshot of the app to <png>
@@ -18,7 +19,6 @@ set -uo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR" || exit 1
 
-SX="$ROOT_DIR/zig-out/bin/sx"
 EXAMPLE=examples/platform/a-uikit-app-shows-web-pages-in-its-layout.sx
 BUNDLE_ID=co.swipelab.sxweb
 
@@ -32,6 +32,7 @@ if [[ -z "$RUNTIME" ]]; then
     exit 0
 fi
 
+SX="${SX_BIN:?Set SX_BIN to a self-hosted compiler}"
 WORK="$(mktemp -d)"
 UDID="${1:-}"
 SHOT="${2:-}"
