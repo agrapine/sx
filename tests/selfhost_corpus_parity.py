@@ -82,7 +82,7 @@ def read_text(path):
 
 
 # ---------------------------------------------------------------------------
-# The target tables of src/corpus_run.test.zig, read from its functions.
+# The fixture audit also checks the target rules of the frozen runner.
 
 class TableError(Exception):
     pass
@@ -131,10 +131,11 @@ def target_tables(source):
     return shorthands, os_rules, category_os
 
 
-try:
-    SHORTHANDS, TRIPLE_OS_RULES, CATEGORY_HOST_OS = target_tables(read_text(CORPUS_RUNNER) or "")
-except TableError as e:
-    raise SystemExit(f"selfhost_corpus_parity: {e}")
+with open(os.path.join(ROOT, "tests", "corpus_targets.json")) as f:
+    targets = json.load(f)
+SHORTHANDS = targets["shorthands"]
+TRIPLE_OS_RULES = [tuple(rule) for rule in targets["triple_os"]]
+CATEGORY_HOST_OS = targets["category_os"]
 
 
 # ---------------------------------------------------------------------------
@@ -1662,6 +1663,8 @@ def self_test(args):
             failures.append(what)
 
     source = read_text(CORPUS_RUNNER)
+    check(target_tables(source) == (SHORTHANDS, TRIPLE_OS_RULES, CATEGORY_HOST_OS),
+          "the corpus selects the same host and cross targets as the frozen runner")
     for struct, keys in MANIFEST_SCHEMA.items():
         fields = zig_struct_fields(source, struct)
         check(fields == keys, f"the tool applies each field of {struct} in src/corpus_run.test.zig "
