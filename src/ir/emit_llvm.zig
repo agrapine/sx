@@ -18,6 +18,7 @@ const llvm_abi = @import("../backend/llvm/abi.zig");
 const llvm_debug = @import("../backend/llvm/debug.zig");
 const llvm_reflection = @import("../backend/llvm/reflection.zig");
 const llvm_ffi_ctors = @import("../backend/llvm/ffi_ctors.zig");
+const llvm_aligned_globals = @import("../backend/llvm/aligned_globals.zig");
 const llvm_ops = @import("../backend/llvm/ops.zig");
 const ir_inst = @import("inst.zig");
 const Ref = ir_inst.Ref;
@@ -309,6 +310,11 @@ pub const LLVMEmitter = struct {
     /// of `@llvm.used`. An index, because a comptime initializer can move the
     /// global to a new LLVM value (`initializeGlobal`).
     llvm_used_globals: std.ArrayList(u32) = .empty,
+    /// The alignment of each global, by global index, that is above
+    /// `target_config.globalAlignLimit()`. Code finds such a global at the
+    /// first multiple of its alignment in its storage, and
+    /// `__sx_aligned_globals_init` moves its value there (`AlignedGlobals`).
+    startup_aligned: std.AutoHashMap(u32, u32),
 
     // Maps (func_idx, block_idx) → LLVM BasicBlock
     block_map: std.AutoHashMap(u64, c.LLVMBasicBlockRef),
@@ -556,6 +562,7 @@ pub const LLVMEmitter = struct {
             .resident_types = std.AutoHashMap(u32, bool).init(alloc),
             .func_map = std.AutoHashMap(u32, c.LLVMValueRef).init(alloc),
             .global_map = std.AutoHashMap(u32, c.LLVMValueRef).init(alloc),
+            .startup_aligned = std.AutoHashMap(u32, u32).init(alloc),
             .block_map = std.AutoHashMap(u64, c.LLVMBasicBlockRef).init(alloc),
             .term_block_map = std.AutoHashMap(u64, c.LLVMBasicBlockRef).init(alloc),
             .pending_phis = std.ArrayList(PendingPhi).empty,
@@ -596,6 +603,7 @@ pub const LLVMEmitter = struct {
         self.jni_slots.deinit();
         self.jni_class_slots.deinit(self.alloc);
         self.global_map.deinit();
+        self.startup_aligned.deinit();
         self.llvm_used.deinit(self.alloc);
         self.llvm_used_globals.deinit(self.alloc);
         self.pending_comptime_inits.deinit(self.alloc);
@@ -713,6 +721,11 @@ pub const LLVMEmitter = struct {
         // .app's Resources dir at startup so relative asset paths work when
         // Finder/`open` launches the binary with CWD=/.
         self.emitMacosBundleChdir();
+
+        // Pass 2.7: Give each global aligned past the limit of the target
+        // its storage, and the constructor that moves its value to its
+        // alignment.
+        self.alignedGlobals().emit();
 
         self.addTargetFunctionAttributes();
         self.emitLlvmUsed();
@@ -975,6 +988,22 @@ pub const LLVMEmitter = struct {
     }
 
     fn appendModuleCtor(self: *LLVMEmitter, ctor: c.LLVMValueRef, ctor_ty: c.LLVMTypeRef) void {
+        self.appendGlobalCtor(ctor);
+
+        // ORC JIT: the JIT path ignores `@llvm.global_ctors`, so the ctor
+        // also gets a direct call from main's prelude.
+        const main_z = "main";
+        const main_fn = c.LLVMGetNamedFunction(self.llvm_module, main_z);
+        if (main_fn != null) {
+            self.positionAfterInitPrelude(c.LLVMGetEntryBasicBlock(main_fn));
+            var no_args: [0]c.LLVMValueRef = .{};
+            _ = c.LLVMBuildCall2(self.builder, ctor_ty, ctor, &no_args, 0, "");
+        }
+    }
+
+    /// Add `ctor` to `@llvm.global_ctors`, which a linked image runs before
+    /// `main`.
+    pub fn appendGlobalCtor(self: *LLVMEmitter, ctor: c.LLVMValueRef) void {
         const i32_ty = self.cached_i32;
         const ptr_ty = self.cached_ptr;
         var ctor_field_types: [3]c.LLVMTypeRef = .{ i32_ty, ptr_ty, ptr_ty };
@@ -1015,16 +1044,6 @@ pub const LLVMEmitter = struct {
             const ctors_global = c.LLVMAddGlobal(self.llvm_module, ctors_arr_ty, "llvm.global_ctors");
             c.LLVMSetInitializer(ctors_global, ctors_init);
             c.LLVMSetLinkage(ctors_global, c.LLVMAppendingLinkage);
-        }
-
-        // ORC JIT: the JIT path ignores `@llvm.global_ctors`, so the ctor
-        // also gets a direct call from main's prelude.
-        const main_z = "main";
-        const main_fn = c.LLVMGetNamedFunction(self.llvm_module, main_z);
-        if (main_fn != null) {
-            self.positionAfterInitPrelude(c.LLVMGetEntryBasicBlock(main_fn));
-            var no_args: [0]c.LLVMValueRef = .{};
-            _ = c.LLVMBuildCall2(self.builder, ctor_ty, ctor, &no_args, 0, "");
         }
     }
 
@@ -1386,6 +1405,11 @@ pub const LLVMEmitter = struct {
 
             if (global.is_thread_local) {
                 c.LLVMSetThreadLocal(llvm_global, 1);
+            } else if (!global.is_export) {
+                if (self.target_config.globalAlignLimit()) |limit| {
+                    const alignment: u32 = @intCast(@max(global.alignment orelse 0, self.ir_mod.types.typeAlignBytes(global.ty)));
+                    if (alignment > limit) self.startup_aligned.put(@intCast(i), alignment) catch unreachable;
+                }
             }
 
             if (global.comptime_func != null) {
@@ -1481,6 +1505,12 @@ pub const LLVMEmitter = struct {
                     defer field_vals.deinit(self.alloc);
                     for (func_ids) |slot| {
                         const fid = slot orelse {
+                            field_vals.append(self.alloc, c.LLVMConstNull(self.cached_ptr)) catch unreachable;
+                            continue;
+                        };
+                        // The binary holds no thunk at a slot that only
+                        // compile-time code dispatches.
+                        if (self.reach) |r| if (!r.emits(fid)) {
                             field_vals.append(self.alloc, c.LLVMConstNull(self.cached_ptr)) catch unreachable;
                             continue;
                         };
@@ -3679,6 +3709,31 @@ pub const LLVMEmitter = struct {
 
     pub fn reflection(self: *LLVMEmitter) llvm_reflection.Reflection {
         return .{ .e = self };
+    }
+
+    pub fn alignedGlobals(self: *LLVMEmitter) llvm_aligned_globals.AlignedGlobals {
+        return .{ .e = self };
+    }
+
+    /// The address of global `gid` in the function that the builder builds:
+    /// the global, or for a global of `startup_aligned` the first multiple of
+    /// its alignment in its storage.
+    pub fn globalAddress(self: *LLVMEmitter, gid: u32) ?c.LLVMValueRef {
+        const global = self.global_map.get(gid) orelse return null;
+        const alignment = self.startup_aligned.get(gid) orelse return global;
+        return self.alignUp(global, alignment);
+    }
+
+    /// The first multiple of `alignment` at or after `base`, at the builder.
+    pub fn alignUp(self: *LLVMEmitter, base: c.LLVMValueRef, alignment: u32) c.LLVMValueRef {
+        var past = [_]c.LLVMValueRef{c.LLVMConstInt(self.cached_i64, alignment - 1, 0)};
+        const end = c.LLVMBuildGEP2(self.builder, self.cached_i8, base, &past, past.len, "aligned.end");
+        const name = "llvm.ptrmask";
+        var overloads = [_]c.LLVMTypeRef{ self.cached_ptr, self.cached_i64 };
+        const id = c.LLVMLookupIntrinsicID(name, name.len);
+        const decl = c.LLVMGetIntrinsicDeclaration(self.llvm_module, id, &overloads, overloads.len);
+        var args = [_]c.LLVMValueRef{ end, c.LLVMConstInt(self.cached_i64, @bitCast(-@as(i64, alignment)), 0) };
+        return c.LLVMBuildCall2(self.builder, c.LLVMIntrinsicGetType(self.context, id, &overloads, overloads.len), decl, &args, args.len, "aligned");
     }
 
     pub fn ffiCtors(self: *LLVMEmitter) llvm_ffi_ctors.FfiCtors {
