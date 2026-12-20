@@ -1489,6 +1489,7 @@ examples = (
     "std/a-zero-timeout-poll-with-no-descriptors-returns-zero",
     "types/reflected-member-slices-preserve-names-and-values",
     "types/builtin-sizes-match-their-storage-strides",
+    "platform/a-gl-shader-uses-only-the-text-in-its-source-slice",
 )
 failed = False
 for bits in (32, 64):
