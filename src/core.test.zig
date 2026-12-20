@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const core = @import("core.zig");
 const target = @import("target.zig");
 const corpus_paths = @import("corpus_paths");
@@ -182,8 +183,14 @@ test "debug info gives a function the lines of its own declaration and closing b
     try std.testing.expectEqualSlices(u32, &.{ 3, 3, 4, 4, 5 }, show.insts);
     const main = try debugLines(arena.allocator(), "main.sx", source, "main");
     try std.testing.expectEqual(@as(u32, 7), main.scope);
-    // The call of the start bindings, the body, and the implicit return.
-    try std.testing.expectEqualSlices(u32, &.{ 7, 8, 9, 10 }, main.insts);
+    // The call of each start binding, the body, and the implicit return. Only
+    // an Apple host's std imports `dispatch.sx`, whose `makeFiberKey` is the
+    // second start binding.
+    const main_lines: []const u32 = switch (builtin.os.tag) {
+        .macos, .ios => &.{ 7, 7, 8, 9, 10 },
+        else => &.{ 7, 8, 9, 10 },
+    };
+    try std.testing.expectEqualSlices(u32, main_lines, main.insts);
 }
 
 test "debug info gives a lambda the file and line of its own body, not those of the function that holds it" {
