@@ -2037,4 +2037,34 @@ for spec in \
     fi
     place_ok=$((place_ok + 1))
 done
+# The native compiler produces Linux ELF files on either host. Check the
+# diagnostics without executing a binary built for another architecture.
+cat > "$work/place_native.sx" <<'SX'
+published : u64 @section(".data.boot") @export("published") = 0x3130544f4f425853;
+table : u64 @section(".data.boot") = 0x3230544f4f425853;
+exported :: () -> u64 @section(".text.boot") @export("exported") { return table; }
+spare : u64 @section(".data.boot") = 11;
+main :: () -> i32 {
+    q : u8 = 1;
+    return xx q;
+}
+SX
+"$SX_BIN" ir --target x86_64-linux "$work/place_native.sx" >/dev/null 2> "$work/place_native_expected.err"
+for native_arch in arm64 x86_64; do
+    d_src=examples/platform/section-item-nothing-exports-or-uses-is-dropped-with-a-warning.sx
+    want_err="examples/platform/expected/$(basename "$d_src" .sx).stderr"
+    SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" run --arch "$native_arch" --compile-only "$d_src" 2> "$work/place_native.err"
+    diff -u "$want_err" "$work/place_native.err"
+    SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build-native --arch "$native_arch" "$work/place_native.sx" -o "$work/place_native" 2> "$work/place_native.err"
+    diff -u "$work/place_native_expected.err" "$work/place_native.err"
+    # Both little-endian u64 values survive, one through its export and one
+    # through the exported function that reads it.
+    for marker in SXBOOT01 SXBOOT02; do
+        if ! LC_ALL=C grep -aFq "$marker" "$work/place_native"; then
+            echo "FAIL placement/$native_arch: missing $marker in native ELF" >&2
+            exit 1
+        fi
+    done
+    place_ok=$((place_ok + 1))
+done
 echo "llvm_parity [global asm, @section and @align]: ${place_ok}/${place_ok} OK"

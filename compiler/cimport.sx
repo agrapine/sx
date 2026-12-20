@@ -3266,11 +3266,44 @@ cimport :: scope {
             asmFlags.append(value);
             i += 1;
         }
-        // The Mach-O linker needs the local symbol to pair a compact unwind
-        // record with the frame descriptor of the function at that address.
-        if tgt.os == .macos or tgt.os == .ios {
-            asmFlags.append("-Wa,-L");
+    }
+
+    // The Mach-O linker needs a symbol at the start of each unwind record.
+    // Keeping all temporary labels also splits frames at internal branches.
+    // Release the directive for one invocation, then restore the macro.
+    private MACHO_CFI : string : ".macro __sx_frame\n.macro .cfi_startproc opt:vararg\nl_sx_frame\\@:\n.purgem .cfi_startproc\n.cfi_startproc \\opt\n__sx_frame\n.endmacro\n.endmacro\n__sx_frame\n";
+
+    private compileMachOAssembly :: (clang: string, args: *List(string), src: string, tmpSeq: *i64) -> CaptureResult {
+        base := nextTempPath("frame", tmpSeq);
+        defer mem.free(context.allocator, base);
+        path := concat(base, ".s");
+        defer mem.free(context.allocator, path);
+        defer removeFile(path);
+        failure := CaptureResult{ status = .spawn_err };
+        if slice.endsWith(src, ".S") {
+            fs.writeFile(path, MACHO_CFI) catch {
+                ir_types.appendStr(*failure.stderr, "cannot write the assembly preamble");
+                return failure;
+            };
+            args.append("-include");
+            args.append(path);
+            args.append(src);
+        } else {
+            // Plain .s files must not go through the C preprocessor.
+            body := fs.readFile(src) catch {
+                ir_types.appendStr(*failure.stderr, "cannot read the assembly source");
+                return failure;
+            };
+            defer mem.free(context.allocator, body);
+            contents := concat(MACHO_CFI, body);
+            defer mem.free(context.allocator, contents);
+            fs.writeFile(path, contents) catch {
+                ir_types.appendStr(*failure.stderr, "cannot write the assembly source");
+                return failure;
+            };
+            args.append(path);
         }
+        return runSubprocessCapture(clang, args.items, tmpSeq);
     }
 
     compileSourcesForLink :: (
@@ -3468,7 +3501,10 @@ cimport :: scope {
                 if isCppSource(src) { out.hasCpp = true; }
                 baseArgv.len = commonArgc;
                 effectiveFlags.len = commonFlags;
-                if slice.endsWith(src, ".s") or slice.endsWith(src, ".S") {
+                isAsm := slice.endsWith(src, ".s") or slice.endsWith(src, ".S");
+                machOAsm := isAsm and (tgt.os == .macos or tgt.os == .ios);
+                if machOAsm { effectiveFlags.append(MACHO_CFI); }
+                if isAsm {
                     for flag in asmFlags.items {
                         baseArgv.append(flag);
                         effectiveFlags.append(flag);
@@ -3536,17 +3572,14 @@ cimport :: scope {
                     p
                 };
 
-                baseArgv.append(src);
                 baseArgv.append("-o");
                 baseArgv.append(objPath);
-                cap := runSubprocessCapture(clangPath, baseArgv.items, tmpSeq);
+                cap := if machOAsm then compileMachOAssembly(clangPath, *baseArgv, src, tmpSeq) else {
+                    baseArgv.append(src);
+                    runSubprocessCapture(clangPath, baseArgv.items, tmpSeq)
+                };
 
-                okExit := false;
-                match cap.status {
-                    case .exited: |code| { okExit = code == 0; }
-                    else: {}
-                }
-                if !okExit {
+                if !isZeroExit(cap.status) {
                     errDetail := extractClangError(cap.stderr.items);
                     cap.deinit();
                     removeFile(objPath);

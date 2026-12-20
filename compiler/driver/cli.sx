@@ -11,6 +11,7 @@ driver_cli :: scope {
     @import "modules/std.sx";
     @import "modules/std/slice.sx";
     @import "modules/std/strconv.sx";
+    @import "modules/std/sysio.sx";
     @import "compiler/frontend/ast.sx";
     @import "compiler/frontend/parser.sx";
     @import "compiler/imports.sx";
@@ -21,6 +22,7 @@ driver_cli :: scope {
     @import "compiler/sema/ctx.sx";
     @import "compiler/sema/lower.sx";
     @import "compiler/ir/sir.sx";
+    @import "compiler/backend/native/layout.sx";
     @import "compiler/backend/native/x86_64.sx";
     @import "compiler/backend/native/arm64.sx";
     @import "compiler/backend/llvm/target.sx";
@@ -334,7 +336,7 @@ driver_cli :: scope {
         writeAll(c.Fd.stderr, msg);
     }
 
-    // LLVM reports dropped sections first. Print the remaining warnings before
+    // The backend reports dropped sections first. Print the remaining warnings before
     // the command reports success or passes control to the compiled program.
     private flushWarnings :: (graph: *imports.ProgramGraph) {
         if graph.warnings.len == 0 { return; }
@@ -474,6 +476,36 @@ driver_cli :: scope {
                 case .parent: |pid| return cimport.waitChildStatus(pid);
             }
         }
+    }
+
+    // A caller waiting on `run` can distinguish a signal from an exit
+    // with the same shell status. The child may have unblocked the signal.
+    private endOnSignal :: (sig: u8) -> noreturn {
+        bit := (1 as u64) << ((sig - 1) as u64);
+        inline if @host.os == .linux {
+            SIG_UNBLOCK : i64 : 1;
+            actionNum : i64 = 134;
+            maskNum : i64 = 135;
+            killNum : i64 = 129;
+            inline if @host.arch == .x86_64 {
+                actionNum = 13;
+                maskNum = 14;
+                killNum = 62;
+            }
+            // Kernel sigaction: SIG_DFL, no flags, no restorer, an empty mask.
+            action : [4]u64 = .[ 0, 0, 0, 0 ];
+            _ = cimport.linuxSyscall(actionNum, sig, @reinterpret(usize, *action[0]) as i64, 0, @sizeOf(u64), 0, 0);
+            _ = cimport.linuxSyscall(maskNum, SIG_UNBLOCK, @reinterpret(usize, *bit) as i64, 0, @sizeOf(u64), 0, 0);
+            _ = cimport.linuxSyscall(killNum, cimport.getPid(), sig, 0, 0, 0, 0);
+        } else {
+            SIG_UNBLOCK : i32 : 2;
+            _ = c.signal(sig, process.SIG_DFL);
+            mask := sysio.SigSet{};
+            mask.bits[0] = bit;
+            _ = sysio.sigprocmask(SIG_UNBLOCK, *mask, null);
+            _ = c.kill(c.getpid(), sig);
+        }
+        fail("cannot propagate the signal that ended the compiled executable");
     }
 
     private parseArch :: (name: string) -> ?Arch {
@@ -671,10 +703,33 @@ driver_cli :: scope {
         return optimized;
     }
 
-    private compileToNativeElfChecked :: (decoded: *sir.Module, arch: Arch, dstPath: string) -> ?string {
+    private warnNativeDroppedSections :: (decoded: *sir.Module, graph: *imports.ProgramGraph, low: *sema_lower.LoweredProgram, dropped: []layout.DroppedSection) {
+        i : i64 = 0;
+        while i < dropped.len {
+            match dropped[i] {
+                case .global: |gi| {
+                    g := decoded.globals.items[gi];
+                    info := low.ctx.globals.items[gi];
+                    if section := g.section {
+                        llvm_emit.warnDroppedSection(globalSectionSite(graph, info), "global", info.sourceName ?? decoded.strings.items[g.name], decoded.strings.items[section]);
+                    }
+                }
+                case .function: |fi| {
+                    f := decoded.funcs.items[fi];
+                    info := low.ctx.funcs.items[fi];
+                    if section := f.section {
+                        llvm_emit.warnDroppedSection(funcSectionSite(graph, info), "function", info.sourceName ?? decoded.strings.items[f.name], decoded.strings.items[section]);
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    private compileToNativeElfChecked :: (decoded: *sir.Module, arch: Arch, dstPath: string, dropped: ?*List(layout.DroppedSection)) -> ?string {
         res := match arch {
-            case .x86_64: x86_64.compile(decoded);
-            case .arm64:  arm64.compile(decoded);
+            case .x86_64: x86_64.compile(decoded, dropped);
+            case .arm64:  arm64.compile(decoded, dropped);
         };
         elf := match res {
             case .elf: |b| b;
@@ -689,10 +744,14 @@ driver_cli :: scope {
         return null;
     }
 
-    private compileToNativeElf :: (decoded: *sir.Module, arch: Arch, dstPath: string) {
-        if errMsg := compileToNativeElfChecked(decoded, arch, dstPath) {
+    private compileToNativeElf :: (decoded: *sir.Module, arch: Arch, dstPath: string, graph: *imports.ProgramGraph, low: *sema_lower.LoweredProgram) {
+        dropped : List(layout.DroppedSection) = .{};
+        defer dropped.deinit();
+        if errMsg := compileToNativeElfChecked(decoded, arch, dstPath, *dropped) {
+            flushWarnings(graph);
             fail(errMsg);
         }
+        warnNativeDroppedSections(decoded, graph, low, dropped.items);
     }
 
     private ensureDirAll :: (dir: string) {
@@ -1609,6 +1668,7 @@ driver_cli :: scope {
     }
 
     private NativeBuildHooksCtx :: struct {
+        dropped: List(layout.DroppedSection) = .{};
         decoded: *sir.Module;
         arch: Arch;
         triple: string;
@@ -1621,7 +1681,9 @@ driver_cli :: scope {
         tmpBase := cimport.nextTempPath("native", hc.tmpSeq);
         objPath := concat(tmpBase, ".o");
         mem.free(context.allocator, tmpBase);
-        if errMsg := compileToNativeElfChecked(hc.decoded, hc.arch, objPath) {
+        // A post-link callback may ask for the same object more than once.
+        report : ?*List(layout.DroppedSection) = if hc.emittedObjs.len == 0 then *hc.dropped else null;
+        if errMsg := compileToNativeElfChecked(hc.decoded, hc.arch, objPath, report) {
             cimport.removeFile(objPath);
             mem.free(context.allocator, objPath);
             return .err(errMsg);
@@ -1820,18 +1882,21 @@ driver_cli :: scope {
         tmpSeq: *i64,
     ) {
         if cimport.hasSources(graph.cImportUnits.items) {
+            flushWarnings(graph);
             fail("native backend does not support linking @import c @source files. Use build --backend llvm");
         }
         shims := detectRuntimeShims(decoded, .linux);
         if shims.anyNeeded() {
+            flushWarnings(graph);
             fail("native backend does not support linking C runtime shims. Use build --backend llvm");
         }
         if linkOpts.hasAny() {
+            flushWarnings(graph);
             fail("native backend does not support linker flags, library paths, or frameworks. Use build --backend llvm");
         }
         ensureParentDir(dstPath);
         if low.ctx.postLinkCallback == null and low.ctx.getBuildOptString("bundlePath") == null {
-            compileToNativeElf(decoded, chosenArch, dstPath);
+            compileToNativeElf(decoded, chosenArch, dstPath, graph, low);
             return;
         }
         nativeCtx := NativeBuildHooksCtx{
@@ -1840,6 +1905,7 @@ driver_cli :: scope {
             triple = triple,
             tmpSeq = tmpSeq,
         };
+        defer nativeCtx.dropped.deinit();
         nativeHooks := sema_ctx.BuildHooks{
             ctx = @reinterpret(*void, *nativeCtx),
             emitObject = nativeEmitObjectHook,
@@ -1850,8 +1916,10 @@ driver_cli :: scope {
         cimport.cleanupObjects(*nativeCtx.emittedObjs);
         if errMsg := postErr {
             cimport.removeFile(dstPath);
+            flushWarnings(graph);
             fail(errMsg);
         }
+        warnNativeDroppedSections(decoded, graph, low, nativeCtx.dropped.items);
     }
 
     private appendUniqueString :: (out: *List(string), s: string) {
@@ -2143,7 +2211,7 @@ driver_cli :: scope {
                 fail("native backend does not support --emit-obj; use --backend llvm");
             }
             if t := timer { t.mark(); }
-            compileToNativeElf(decoded, chosenArch, dstPath);
+            compileToNativeElf(decoded, chosenArch, dstPath, graph, low);
             if t := timer { t.record("codegen"); }
             return;
         }
@@ -4634,7 +4702,7 @@ driver_cli :: scope {
 
         timer.mark();
         low := lowerForCli(*graph);
-        if cmd == .ir_bin or cmd == .ir_dump or cmd == .build_native {
+        if cmd == .ir_bin or cmd == .ir_dump {
             flushWarnings(*graph);
         }
 
@@ -4703,6 +4771,7 @@ driver_cli :: scope {
         if cmd == .build_native {
             dstPath := outPath ?? fail("missing -o <output> path");
             runNativeBuild(*decoded, *graph, *low, chosenArch, dstPath, impTarget.triple, *linkOpts, tmpSeq);
+            flushWarnings(*graph);
             return;
         }
 
@@ -4781,8 +4850,8 @@ driver_cli :: scope {
                 if emitObj {
                     fail("native backend does not support --emit-obj; use --backend llvm");
                 }
-                flushWarnings(*graph);
                 runNativeBuild(*decoded, *graph, *low, chosenArch, dstPath, impTarget.triple, *linkOpts, tmpSeq);
+                flushWarnings(*graph);
                 return;
             }
             ensureParentDir(dstPath);
@@ -4859,7 +4928,6 @@ driver_cli :: scope {
             return;
         }
 
-        // `run`: compile to unique temp executable, forward args, clean up unconditionally, exit with child code.
         runSetup := LinkSetup{
             linker = linkOpts.linker,
             linkerScript = linkOpts.linkerScript,
@@ -4911,7 +4979,7 @@ driver_cli :: scope {
 
         match st {
             case .exited: |code| process.exit(code);
-            case .signaled: |sig| process.exit(((128 + (sig as i32)) & 0xFF) as u8);
+            case .signaled: |sig| endOnSignal(sig);
             case .spawn_err: fail("failed to spawn compiled executable");
             case .wait_err: fail("failed waiting for compiled executable");
         }

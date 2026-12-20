@@ -619,7 +619,9 @@ def clean_rejection(proc):
 def native_restriction(stderr):
     """Only an explicit backend limitation permits an LLVM retry."""
     return re.fullmatch(
-        r"sx-boot: (?:unsupported (?:builtin|llvm intrinsic|extern function|extern global|inline_asm|global asm): .+"
+        r"sx-boot: (?:unsupported (?:builtin|llvm intrinsic|extern function|extern global|global asm): .+"
+        # The diagnostic includes the assembly template. A new diagnostic must not extend it.
+        r"|unsupported inline_asm: .+(?:\n[ \t]+[^\s:]+(?:[ \t].*)?)*"
         r"|unsupported opcode: (?:va_start|jni_msg_send)"
         r"|native backend does not support .+(?:; use|[.] Use build) --backend llvm)",
         stderr.strip(),
@@ -1747,6 +1749,10 @@ def self_test(args):
         clean, res, _ = run_with(fault_name, host_os="linux")
         check(clean and res["prints-a-greeting"].candidate_backend == "llvm",
               f"{fault_name} requires LLVM coverage")
+    asm = "sx-boot: unsupported inline_asm:     leaq 1(%rdi), %rax\n    ret\n"
+    check(native_restriction(asm), "a multiline assembly template needs LLVM coverage")
+    for extra in ("error: invalid input", "    error: invalid input", "sx-boot: failed to spawn compiled executable"):
+        check(not native_restriction(asm + extra), "a second diagnostic remains a failure")
     check(not native_restriction("sx-boot: unsupported opcode: injected"),
           "other unsupported opcodes remain failures")
     clean, res, _ = run_with("native-wrong-output", host_os="linux")

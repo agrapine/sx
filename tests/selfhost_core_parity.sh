@@ -351,7 +351,12 @@ check_reject() {
     rc=$?
     set -e
     if [[ "$out" == "error: "* ]]; then
-        out="$(awk '/^error: / {msg=$0} /^  --> / && msg != "" {print substr($0,7) ": " msg; msg=""}' <<< "$out")"
+        # Normalize locations for line/column checks, preserving errors without a source span.
+        out="$(awk '
+            /^error: / { if (msg != "") print msg; msg=$0 }
+            /^  --> / && msg != "" { print substr($0,7) ": " msg; msg="" }
+            END { if (msg != "") print msg }
+        ' <<< "$out")"
     fi
     if [ "$rc" -eq 0 ] || [[ "$out" != *"$needle"* ]]; then
         echo "FAIL [reject/$label]: rc=$rc out=$out (expected non-zero containing '$needle')" >&2
@@ -361,7 +366,7 @@ check_reject() {
 }
 
 check_reject "undef_ident"      "$NEG/undef_ident.sx"      "undefined identifier"
-check_reject "type_mismatch"    "$NEG/type_mismatch.sx"    "type mismatch"
+check_reject "type_mismatch"    "$NEG/type_mismatch.sx"    ":3:15: error: cannot initialize 'x' of type 'i32' with a value of type 'string'"
 check_reject "wrong_arity_few"  "$NEG/wrong_arity_few.sx"  "missing required argument"
 check_reject "wrong_arity_many" "$NEG/wrong_arity_many.sx" "too many arguments"
 echo "selfhost_core_parity: negative checks ($REJECT_COUNT/$REJECT_COUNT) OK"
@@ -902,7 +907,7 @@ check_reject "multi_return_name_invalid" "examples/types/0214-types-multi-return
 check_reject "optional_multi_return_list" "examples/types/optional-multi-return-takes-no-return-list.sx" "this function returns a single value, but a list of 2 was given"
 check_reject "optional_multi_return_value" "$NEG/optional_multi_return_value.sx" "bare-paren multi-return type is only valid as a function return type"
 check_reject "optional_multi_return_channel" "$NEG/optional_multi_return_channel.sx" "an optional multi-return takes no error channel"
-check_reject "unterm_array_init_many_ptr" "examples/types/unterminated-array-initializer-to-many-pointer-rejected.sx" "type mismatch"
+check_reject "unterm_array_init_many_ptr" "examples/types/unterminated-array-initializer-to-many-pointer-rejected.sx" ":5:18: error: cannot initialize 'r' of type '[*]i64' with a value of type '[4]i64'"
 check_reject "cvar_indirect_arity" "$NEG/cvar_indirect_arity.sx" "'through' expects at least 2 arguments, but 1 was given"
 check_reject "cvar_indirect_valist_escape" "$NEG/cvar_indirect_valist_escape.sx" "cannot cross a C-variadic tail as '*@VaList'"
 check_reject "cvar_indirect_slice_tail" "$NEG/cvar_indirect_slice_tail.sx" "cannot cross a C-variadic tail; use a C ABI integer, 'f64', a pointer, or an '@abi(.c)' function value"
@@ -958,7 +963,7 @@ check_reject "pack_elem_field_assign" "$NEG/pack_elem_field_assign.sx" "pack 'xs
 check_reject "defer_reassigned_proof" "$NEG/defer_reassigned_proof.sx" "type mismatch: expected 'string', got '?string'"
 check_reject "nested_opt_variant_brace" "$NEG/nested_opt_variant_brace.sx" "this expression does not take a block"
 check_reject "static_ctx_cycle" "examples/diagnostics/static-initializer-context-read-refusals.sx" "depends on itself"
-check_reject "global_default_union_addr" "examples/diagnostics/a-union-that-may-hold-an-address-stays-at-compile-time.sx" "may hold an address"
+check_reject "global_default_union_addr" "examples/diagnostics/a-union-that-may-hold-an-address-stays-at-compile-time.sx" "a 'Slot' value cannot leave compile time: its member 'target' may hold an address"
 check_reject "global_default_cycle" "examples/diagnostics/global-defaults-that-read-each-other-are-a-cycle.sx" "whose own initializer is still running"
 check_reject "buildblock_call_ends_proof" "examples/optionals/a-build-block-that-passes-a-binding-to-a-call-ends-its-proof.sx" ":23:5: error: cannot use an optional value as an operand without unwrapping it"
 check_reject "defaultless_deep" "$NEG/defaultless_deep.sx" "'S0' has no default value: an enum's default is the value its 'impl Default' sets"
@@ -984,12 +989,12 @@ check_reject "capture_catch_err" "$NEG/capture_catch_err.sx" 'cannot assign to i
 check_reject "capture_reflected_member" "$NEG/capture_reflected_member.sx" 'cannot assign through immutable capture '\''f'\'' — a reflected member is read-only; copy it into a `:=` local to mutate'
 check_reject "capture_by_ref_direct" "$NEG/capture_by_ref_direct.sx" "cannot assign to by-ref capture 'x' directly — write through it with 'x.* = ...'"
 
-root_cwd_rel="$(printf '%s' "$NEG/root_cwd_err.sx" | sed 's://*:/:g; s:^/::'):3:12:"
+root_cwd_rel="$(printf '%s' "$NEG/root_cwd_err.sx" | sed 's://*:/:g; s:^/::'):3:12"
 set +e
 root_cwd_out="$(cd / && "$WORK/sx-boot" ir-bin --arch "$ARCH" "$NEG/root_cwd_err.sx" -o "$NEG/root_cwd_err.sir" 2>&1)"
 root_cwd_rc=$?
 set -e
-if [ "$root_cwd_rc" -eq 0 ] || [[ "$root_cwd_out" != *"$root_cwd_rel"* ]] || [[ "$root_cwd_out" == *"/$root_cwd_rel"* ]]; then
+if [ "$root_cwd_rc" -ne 1 ] || ! grep -Fxq "  --> $root_cwd_rel" <<< "$root_cwd_out" || [[ "$root_cwd_out" == *"/$root_cwd_rel"* ]]; then
     echo "FAIL [root_cwd_path]: rc=$root_cwd_rc out=$root_cwd_out (expected '$root_cwd_rel' without leading slash)" >&2
     exit 1
 fi

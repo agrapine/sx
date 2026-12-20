@@ -309,7 +309,19 @@ if [ "$run_rc" -ne 42 ] || [ -n "$(ls -A "$RUN_TMP")" ]; then
     echo "FAIL [run rc42]: rc=$run_rc leftover='$(ls -A "$RUN_TMP")'" >&2
     exit 1
 fi
-echo "selfhost_cli_parity: run args + exit 0/42 + temp cleanup OK"
+cat > "$WORK/run_134.sx" << 'EOF'
+main :: () -> i32 { return 134; }
+EOF
+CLANG="$CLANG_BIN" python3 - "$WORK/sx-boot" "$WORK/run_134.sx" << 'PY'
+import signal, subprocess, sys
+
+exe, normal = sys.argv[1:]
+for src, want in [("examples/std/2305-std-assert.sx", -signal.SIGABRT), (normal, 134)]:
+    result = subprocess.run([exe, "run", src], capture_output=True)
+    if result.returncode != want:
+        sys.exit(f"FAIL [run {src}]: expected {want}, got {result.returncode}, stderr={result.stderr!r}")
+PY
+echo "selfhost_cli_parity: run args + exit 0/42/134 + SIGABRT + temp cleanup OK"
 
 # 5b. Verify that `sx-boot` matches `sx` on --cpu and --features, on the host target of `ir-bin`, and on the `@run` delimiter of `run`.
 boot_run_matches_sx() {
