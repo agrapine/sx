@@ -112,14 +112,14 @@ EOF
 
 # 1. Passing file with imported dep excluded
 out=$("$SX" test --verbose "$TMP/app.sx" 2>&1) || fail "app.sx should pass: $out"
-echo "$out" | grep -q "4 passed (2 comptime, 2 runtime)" || fail "unexpected app.sx summary: $out"
-echo "$out" | grep -q "2 skipped" || fail "expected 2 skipped: $out"
-echo "$out" | grep -q "dep test" && fail "imported dep test should not have run: $out"
+grep -q "4 passed (2 comptime, 2 runtime)" <<<"$out" || fail "unexpected app.sx summary: $out"
+grep -q "2 skipped" <<<"$out" || fail "expected 2 skipped: $out"
+grep -q "dep test" <<<"$out" && fail "imported dep test should not have run: $out"
 
 # 2. Pure comptime fast-path
 out=$("$SX" test --verbose "$TMP/app.sx" --filter "host isTest" 2>&1) || fail "comptime-only filter failed: $out"
-echo "$out" | grep -q "1 passed" || fail "expected 1 passed for comptime-only: $out"
-echo "$out" | grep -q "(comptime)" || fail "expected (comptime) tag: $out"
+grep -q "1 passed" <<<"$out" || fail "expected 1 passed for comptime-only: $out"
+grep -q "(comptime)" <<<"$out" || fail "expected (comptime) tag: $out"
 
 # 3. --list + --shallow vs recursive + multi-file main isolation
 shallow_cnt=$("$SX" test --list --shallow "$TMP" | wc -l | tr -d ' ')
@@ -132,8 +132,8 @@ out=$("$SX" test --list "$TMP/app.sx::privScope::*" 2>&1) || fail "path::pattern
 [[ "$(echo "$out" | wc -l | tr -d ' ')" == "1" ]] || fail "expected 1 match for glob: $out"
 
 out=$("$SX" test --list "$TMP/app.sx" --filter "skip" --exclude "dynamic" 2>&1) || fail "exclude failed: $out"
-echo "$out" | grep -q "static skip" || fail "expected static skip: $out"
-echo "$out" | grep -q "dynamic skip" && fail "dynamic skip should be excluded: $out"
+grep -q "static skip" <<<"$out" || fail "expected static skip: $out"
+grep -q "dynamic skip" <<<"$out" && fail "dynamic skip should be excluded: $out"
 
 out=$("$SX" test --list "$TMP/app.sx" --exact --filter "dynamic skip" 2>&1) || fail "exact failed: $out"
 [[ "$(echo "$out" | wc -l | tr -d ' ')" == "1" ]] || fail "expected 1 match for --exact: $out"
@@ -143,31 +143,31 @@ if "$SX" test "$TMP/golden.sx" >/dev/null 2>&1; then
     fail "missing golden should fail"
 fi
 out=$("$SX" test --update-goldens "$TMP/golden.sx" 2>&1) || fail "update-goldens failed: $out"
-echo "$out" | grep -q "2 goldens updated" || fail "expected 2 goldens updated: $out"
+grep -q "2 goldens updated" <<<"$out" || fail "expected 2 goldens updated: $out"
 out=$("$SX" test "$TMP/golden.sx" 2>&1) || fail "golden pass check failed: $out"
 printf 'hello\nCHANGED\n' > "$TMP/expected/hello.txt"
 out=$("$SX" test "$TMP/golden.sx" 2>&1)
 rc=$?
 [[ $rc -ne 0 ]] || fail "golden mismatch should fail"
-echo "$out" | grep -q "CHANGED" || fail "expected line diff in golden mismatch: $out"
+grep -q "CHANGED" <<<"$out" || fail "expected line diff in golden mismatch: $out"
 
 # 6. Failures: assert, leak, crash + worker respawn, timeout, comptime panic
 out=$("$SX" test --verbose --jobs 1 --timeout 1 "$TMP/bad.sx" 2>&1)
 rc=$?
 [[ $rc -ne 0 ]] || fail "bad.sx should exit non-zero"
-echo "$out" | grep -q "FAIL  \[comptime\] bad comptime panic" || fail "expected comptime panic failure: $out"
-echo "$out" | grep -q "FAIL  bad assert" || fail "expected bad assert failure: $out"
-echo "$out" | grep -q "LEAK  bad leak" || fail "expected bad leak failure: $out"
-echo "$out" | grep -q "CRASH bad crash" || fail "expected bad crash failure: $out"
-echo "$out" | grep -q "PASS  survives crash" || fail "worker should respawn and pass survives crash: $out"
-echo "$out" | grep -q "TIME  bad timeout" || fail "expected timeout failure: $out"
-echo "$out" | grep -q "1 passed · 5 failed" || fail "unexpected failure summary: $out"
+grep -q "FAIL  \[comptime\] bad comptime panic" <<<"$out" || fail "expected comptime panic failure: $out"
+grep -q "FAIL  bad assert" <<<"$out" || fail "expected bad assert failure: $out"
+grep -q "LEAK  bad leak" <<<"$out" || fail "expected bad leak failure: $out"
+grep -q "CRASH bad crash" <<<"$out" || fail "expected bad crash failure: $out"
+grep -q "PASS  survives crash" <<<"$out" || fail "worker should respawn and pass survives crash: $out"
+grep -q "TIME  bad timeout" <<<"$out" || fail "expected timeout failure: $out"
+grep -q "1 passed · 5 failed" <<<"$out" || fail "unexpected failure summary: $out"
 
 # 7. --direct and --no-run -o standalone binary
 "$SX" test --direct "$TMP/app.sx" --filter "leak opt out" >/dev/null 2>&1 || fail "--direct failed"
 "$SX" test --no-run -o "$TMP/runner_bin" "$TMP/app.sx" >/dev/null 2>&1 || fail "--no-run failed"
 out=$("$TMP/runner_bin" --filter "private scope" 2>&1) || fail "standalone runner binary failed: $out"
-echo "$out" | grep -q "1 passed" || fail "unexpected standalone output: $out"
+grep -q "1 passed" <<<"$out" || fail "unexpected standalone output: $out"
 
 # 8. Non-test build (`sx build`) prunes @test and sets @host.isTest == false
 "$SX" build --opt 0 "$TMP/app.sx" -o "$TMP/app_prod" >/dev/null 2>&1 || fail "sx build on file with @test failed"
@@ -187,8 +187,8 @@ EOF
 out=$("$SX" test --jobs 1 "$TMP/skip_order.sx" 2>&1)
 rc=$?
 [[ $rc -ne 0 ]] || fail "failing test after static skips must exit non-zero: $out"
-echo "$out" | grep -q "1 failed" || fail "expected 1 failed after static skips: $out"
-echo "$out" | grep -q "2 skipped" || fail "expected 2 skipped: $out"
+grep -q "1 failed" <<<"$out" || fail "expected 1 failed after static skips: $out"
+grep -q "2 skipped" <<<"$out" || fail "expected 2 skipped: $out"
 
 # 10. currentTestFile is optional: helper goldens resolve from the test file when set and fall back to site.file when null
 cat > "$TMP/sub/golden_helper.sx" << 'EOF'
@@ -214,7 +214,7 @@ cat > "$TMP/golden_state.sx" << 'EOF'
 }
 EOF
 out=$("$SX" test --update-goldens "$TMP/golden_state.sx" 2>&1) || fail "golden_state update failed: $out"
-echo "$out" | grep -q "2 goldens updated" || fail "expected 2 goldens updated for golden_state: $out"
+grep -q "2 goldens updated" <<<"$out" || fail "expected 2 goldens updated for golden_state: $out"
 [[ -f "$TMP/expected/helper.txt" ]] || fail "expected helper golden under test file directory"
 [[ -f "$TMP/sub/expected/site.txt" ]] || fail "expected fallback golden under helper file directory"
 out=$("$SX" test "$TMP/golden_state.sx" 2>&1) || fail "golden_state pass check failed: $out"
@@ -237,8 +237,8 @@ if env -u SX_UPDATE_PIXELS "$SX" test "$TMP/golden_png.sx" >/dev/null 2>&1; then
 fi
 out=$(SX_UPDATE_PIXELS=1 "$SX" test "$TMP/golden_png.sx" 2>&1) || fail "SX_UPDATE_PIXELS update failed: $out"
 [[ -f "$TMP/expected/patch.png" ]] || fail "SX_UPDATE_PIXELS did not write PNG"
-echo "$out" | grep -q "1 golden updated" || fail "expected '1 golden updated' under SX_UPDATE_PIXELS: $out"
+grep -q "1 golden updated" <<<"$out" || fail "expected '1 golden updated' under SX_UPDATE_PIXELS: $out"
 out=$(env -u SX_UPDATE_PIXELS "$SX" test "$TMP/golden_png.sx" 2>&1) || fail "PNG golden rerun failed: $out"
-echo "$out" | grep -q "updated" && fail "unexpected golden updated count on clean rerun: $out"
+grep -q "updated" <<<"$out" && fail "unexpected golden updated count on clean rerun: $out"
 
 echo "sx test CLI checks passed"

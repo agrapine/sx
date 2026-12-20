@@ -302,6 +302,33 @@ for spec in \
 done
 echo "llvm_parity [sx-boot emit-ll target matrix]: ${probe_ok}/${probe_ok} targets verified OK"
 
+for spec in "ios-sim|true" "ios|false"; do
+    IFS='|' read -r target simulator <<< "$spec"
+    SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" ir --target "$target" --opt 2 \
+        examples/comptime/the-whole-host-identifies-the-ios-simulator.sx > "$work/whole_host.ll"
+    if ! grep -q "store i1 $simulator," "$work/whole_host.ll"; then
+        echo "FAIL whole @host.isSimulator for $target" >&2
+        exit 1
+    fi
+done
+
+SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" ir --target aarch64-linux-gnu --opt 0 \
+    tests/fixtures/aapcs64/variadic.sx > "$work/aapcs64.ll"
+python3 - "$work/aapcs64.ll" <<'PY'
+import re, sys
+from pathlib import Path
+
+ir = Path(sys.argv[1]).read_text()
+if re.search(r"\bva_arg\s+ptr\b", ir):
+    sys.exit("FAIL AAPCS64: va_arg reads only the stack")
+cursor = re.search(r"call void @llvm\.va_start\.p0\(ptr (%[\w.]+)\)", ir)
+if not cursor:
+    sys.exit("FAIL AAPCS64: missing va_start")
+for offset in (24, 28):
+    if not re.search(rf"getelementptr inbounds i8, ptr {re.escape(cursor[1])}, i64 {offset}\b", ir):
+        sys.exit(f"FAIL AAPCS64: missing register offset at byte {offset} of va_list")
+PY
+
 # sx-boot emit-ll FFI lowering checks (JNI, extern/defined Obj-C, Android Activity, negative diagnostics).
 boot_ffi_ok=0
 for spec in \
@@ -371,8 +398,8 @@ SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --target aarch64-apple-ma
 if [ -n "$OPT" ]; then
     "$OPT" --passes=verify -disable-output "$work/boot_ffi_objc_deep_chain.ll"
 fi
-if ! awk "/^define .*SxDeepC${deep_last}\\.readRootDirect\\(/,/^}/" "$work/boot_ffi_objc_deep_chain.ll" | grep -q "getelementptr inbounds .*, i32 0, i32 1\$" || \
-   ! awk "/^define .*SxDeepC${deep_last}\\.getLeaf\\(/,/^}/" "$work/boot_ffi_objc_deep_chain.ll" | grep -q "getelementptr inbounds .*, i32 0, i32 ${deep_depth}\$"; then
+if ! awk "/^define .*SxDeepC${deep_last}\\.readRootDirect\\(/,/^}/" "$work/boot_ffi_objc_deep_chain.ll" | grep "getelementptr inbounds .*, i32 0, i32 1\$" >/dev/null || \
+   ! awk "/^define .*SxDeepC${deep_last}\\.getLeaf\\(/,/^}/" "$work/boot_ffi_objc_deep_chain.ll" | grep "getelementptr inbounds .*, i32 0, i32 ${deep_depth}\$" >/dev/null; then
     echo "FAIL sx-boot emit-ll FFI deep-chain: state layout missing root or leaf field at depth ${deep_depth}" >&2
     exit 1
 fi
@@ -443,7 +470,37 @@ for neg_spec in \
     fi
     boot_ffi_ok=$((boot_ffi_ok + 1))
 done
+check_diagnostic() {
+    local src="$1" mode="${2:-all}" zig_rc=0 boot_rc=0
+    local expected="$work/zig.err" actual="$work/boot.err"
+    if [ "$mode" = "ir" ]; then
+        "$SX_BIN" ir ${3:+--target "$3"} "$src" >/dev/null 2> "$expected" || zig_rc=$?
+        SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" ir ${3:+--target "$3"} "$src" >/dev/null 2> "$actual" || boot_rc=$?
+    elif [ "$mode" = "host" ]; then
+        "$SX_BIN" ir --opt 0 "$src" > /dev/null 2> "$expected" || zig_rc=$?
+        SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll "$src" -o "$work/diag.ll" 2> "$actual" || boot_rc=$?
+    else
+        "$SX_BIN" ir-bin --target aarch64-apple-macos "$src" -o "$work/diag.sir" 2> "$expected" || zig_rc=$?
+        SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --target aarch64-apple-macos "$src" -o "$work/diag.ll" 2> "$actual" || boot_rc=$?
+    fi
+    if [ "$mode" = "first" ]; then
+        awk '/^$/{exit} {print}' "$expected" > "$work/first.err"
+        expected="$work/first.err"
+    fi
+    if [ "$zig_rc" -ne 1 ] || [ "$boot_rc" -ne 1 ] || [ ! -s "$expected" ] || ! cmp -s "$expected" "$actual"; then
+        echo "FAIL diagnostics [$src]: zig=$zig_rc boot=$boot_rc" >&2
+        diff -u "$expected" "$actual" >&2 || true
+        exit 1
+    fi
+}
+
 for diag_src in \
+    examples/diagnostics/a-struct-literal-at-compile-time-needs-a-default-for-an-omitted-field.sx \
+    examples/diagnostics/a-struct-literal-needs-a-default-for-an-omitted-field.sx \
+    examples/diagnostics/a-named-run-float-constant-does-not-narrow-to-f32-implicitly.sx \
+    examples/diagnostics/host-has-no-endian-field.sx \
+    examples/diagnostics/host-has-no-is-debug-field.sx \
+    examples/diagnostics/reading-host-whole-needs-the-type-that-target-sx-declares.sx \
     examples/ffi-objc/objc-property-arc-ownership-refuses-non-object-types.sx \
     examples/diagnostics/a-left-enum-literal-of-a-bit-operator-has-no-destination-type.sx \
     examples/diagnostics/1230-diagnostics-slice-of-array-literal.sx \
@@ -460,17 +517,7 @@ for diag_src in \
     examples/diagnostics/a-compile-time-argument-that-names-a-run-time-local-does-not-read-the-module-constant-of-that-name.sx \
     examples/diagnostics/a-local-constant-that-reads-a-run-time-local-has-no-value-at-compile-time.sx \
     examples/diagnostics/a-write-through-a-string-member-of-a-module-constant-is-rejected.sx; do
-    set +e
-    zig_diag="$("$SX_BIN" ir-bin --target aarch64-apple-macos "$diag_src" -o "$work/boot_diag.sir" 2>&1 | \
-        awk '/^error: /{msg=substr($0,8)} /^  --> /{print substr($0,7) ": error: " msg}')"
-    boot_diag="$(SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --target aarch64-apple-macos "$diag_src" -o "$work/boot_diag.ll" 2>&1)"
-    boot_diag_rc=$?
-    set -e
-    if [ "$boot_diag_rc" -eq 0 ] || [ -z "$zig_diag" ] || [ "sx-boot: $zig_diag" != "$boot_diag" ]; then
-        echo "FAIL sx-boot emit-ll diagnostics ($diag_src): rc=$boot_diag_rc, differ from Zig" >&2
-        diff -u <(printf '%s\n' "sx-boot: $zig_diag") <(printf '%s\n' "$boot_diag") >&2 || true
-        exit 1
-    fi
+    check_diagnostic "$diag_src"
     boot_ffi_ok=$((boot_ffi_ok + 1))
 done
 if [ "$HOST_OS" = "Darwin" ]; then
@@ -1520,6 +1567,10 @@ for src in \
     examples/comptime/an-interface-or-any-that-borrows-a-union-member-at-compile-time-reads-its-own-bytes-after-another-member-is-stored.sx \
     examples/comptime/a-pointer-taken-from-a-slice-of-a-union-member-at-compile-time-writes-its-own-bytes-after-another-member-is-stored.sx \
     examples/comptime/a-pointer-to-a-union-member-at-compile-time-keeps-its-member-type-after-another-member-is-stored.sx \
+    examples/comptime/a-nested-field-of-an-any-at-compile-time-keeps-the-field-type.sx \
+    examples/comptime/the-whole-host-cpu-at-compile-time-agrees-with-its-feature-fields.sx \
+    examples/types/a-named-union-constant-initializes-a-global-and-a-struct-field.sx \
+    examples/types/a-math-intrinsic-uses-its-destination-to-type-literal-operands.sx \
     examples/comptime/a-field-of-an-any-over-a-union-at-compile-time-reads-its-member-after-another-member-is-stored.sx \
     examples/comptime/an-interface-value-from-a-pointer-to-a-union-member-at-compile-time-borrows-the-member-after-a-pointer-member-is-stored.sx \
     examples/types/0194-types-union-literal-init.sx \
@@ -1579,8 +1630,12 @@ for src in \
     examples/protocols/2004-protocols-escape-allocator-handle.sx \
     examples/protocols/2155-protocols-context-vtable-field.sx \
     examples/comptime/an-interface-declared-from-a-pointer-at-compile-time-borrows-the-pointee.sx \
+    examples/comptime/an-interface-field-at-compile-time-borrows-the-place-that-initializes-it.sx \
+    examples/comptime/a-struct-literal-at-compile-time-uses-the-defaults-of-omitted-fields.sx \
+    examples/comptime/a-reinterpretation-of-array-bytes-at-compile-time-preserves-the-value.sx \
     examples/comptime/an-optional-interface-returned-from-a-global-at-compile-time-borrows-the-global.sx \
     examples/generics/0201-generics-generic-struct.sx \
+    examples/types/narrow-operation-computes-in-its-own-type-before-it-widens.sx \
     examples/types/2319-types-enum-else-member.sx \
     examples/types/a-type-declaration-reads-no-local-where-its-value-is-made.sx \
     examples/types/a-type-function-enum-keeps-its-payload-defaults.sx \
@@ -1593,6 +1648,7 @@ for src in \
     examples/types/a-variant-literal-at-compile-time-takes-the-default-of-its-payload-type.sx \
     examples/comptime/a-union-laid-out-by-the-pointer-width-leaves-compile-time-at-the-compiler-width.sx \
     examples/comptime/a-null-optional-union-leaves-compile-time-in-a-value-built-there.sx \
+    examples/comptime/a-union-that-run-returns-leaves-compile-time-at-the-compiler-width.sx \
     "$work/boot_rt_checks.sx"; do
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/rt_zig_${rid}" >/dev/null
@@ -1607,6 +1663,36 @@ for src in \
     fi
     rt_ok=$((rt_ok + 1))
 done
+
+# The reference accepts only the inline literal as a compile-time union argument.
+cat > "$work/union_argument.sx" <<'EOF'
+@import "modules/std.sx";
+
+Inner :: struct { a: u32; b: usize; }
+Mix :: union { s: Inner; pad: [16]u8; }
+
+make :: () -> Mix {
+    m : Mix = ---;
+    m.s = .{ a = 1, b = 7 };
+    m
+}
+
+M : Mix : .{ s = .{ a = 1, b = 7 } };
+G :: @run make();
+
+second :: ($m: Mix) -> usize { m.s.b }
+
+main :: () {
+    print("{}\n", second(.{ s = .{ a = 1, b = 7 } }));
+    print("{}\n", second(M));
+    print("{}\n", second(G));
+    print("{}\n", second(make()));
+}
+EOF
+SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --no-cache "$work/union_argument.sx" -o "$work/union_argument" >/dev/null
+"$work/union_argument" > "$work/union_argument.out"
+diff -u <(printf '7\n7\n7\n7\n') "$work/union_argument.out"
+rt_ok=$((rt_ok + 1))
 
 # A warning renders as the Zig compiler renders it.
 for src in \
@@ -1627,9 +1713,11 @@ done
 for spec in \
     "examples/diagnostics/2006-diagnostics-escape-global-interior.sx|escape: the value points into a global's compile-time state, which is discarded|" \
     "examples/diagnostics/2007-diagnostics-escape-unwalkable-layout.sx|escape: a referent with no layout ('*void') cannot be materialized — carry the concrete type|" \
+    "examples/diagnostics/a-union-that-may-hold-an-address-stays-at-compile-time.sx|escape: a 'Slot' value cannot leave compile time: its member 'target' may hold an address, and the value does not say which member is live|" \
     "examples/diagnostics/a-union-literal-that-may-hold-an-address-stays-at-compile-time.sx|escape: a 'Slot' value cannot leave compile time: its member 'target' may hold an address, and the value does not say which member is live|" \
     "examples/diagnostics/a-union-laid-out-by-the-pointer-width-stays-at-compile-time-for-another-width.sx|escape: a 'Mix' value cannot leave compile time: its member 's' is laid out by the pointer width, which differs between the compiler and the target, and the value does not say which member is live|wasm32-unknown-emscripten" \
-    "examples/diagnostics/a-zero-union-in-a-value-built-at-compile-time-stays-there-for-another-width.sx|escape: a 'Mix' value cannot leave compile time: its member 's' is laid out by the pointer width, which differs between the compiler and the target, and the value does not say which member is live|wasm32-unknown-emscripten"; do
+    "examples/diagnostics/a-zero-union-in-a-value-built-at-compile-time-stays-there-for-another-width.sx|escape: a 'Mix' value cannot leave compile time: its member 's' is laid out by the pointer width, which differs between the compiler and the target, and the value does not say which member is live|wasm32-unknown-emscripten" \
+    "examples/diagnostics/a-union-that-run-returns-stays-at-compile-time-for-another-width.sx|escape: a 'Mix' value cannot leave compile time: its member 's' is laid out by the pointer width, which differs between the compiler and the target, and the value does not say which member is live|wasm32-unknown-emscripten"; do
     IFS='|' read -r src want tgt <<< "$spec"
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     if SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --no-cache ${tgt:+--target "$tgt"} "$src" -o "$work/escape_bad_${rid}" 2> "$work/escape_bad_${rid}.err"; then
@@ -1640,6 +1728,7 @@ for spec in \
         echo "FAIL escape refusal [$src]: want \"$want\", got: $(cat "$work/escape_bad_${rid}.err")" >&2
         exit 1
     fi
+    check_diagnostic "$src" ir "$tgt"
     rt_ok=$((rt_ok + 1))
 done
 
@@ -1652,8 +1741,15 @@ if ! SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --target wasm32-unkn
 fi
 rt_ok=$((rt_ok + 1))
 
-# sx-boot refuses an enum construction that names no payload it can build, with the reason.
+# A failed build names the rejected operand, initializer or enum construction.
 for spec in \
+    "examples/diagnostics/an-initializer-in-a-function-called-only-at-compile-time-must-match-its-variable.sx|error: cannot initialize 'x' of type 'i64' with a value of type 'string'" \
+    "examples/diagnostics/a-saturating-add-of-a-float-in-run-is-a-compile-error.sx|error: @mathSaturatingAdd expects an integer or integer vector, got 'f32'" \
+    "examples/diagnostics/an-overflow-add-of-an-integer-vector-in-run-is-a-compile-error.sx|error: @mathAddOverflow expects an integer, got '@Vector(4,u8)'" \
+    "examples/diagnostics/a-count-of-the-set-bits-of-a-float-in-run-is-a-compile-error.sx|error: @bitCountOnes expects an integer, got 'f64'" \
+    "examples/diagnostics/a-square-root-of-an-integer-in-run-is-a-compile-error.sx|error: @mathSqrt expects a float or float vector, got 'i64'" \
+    "examples/diagnostics/a-struct-literal-at-compile-time-needs-a-default-for-an-omitted-field.sx|error: field 'tag' of 'PhaseRing' is typed 'Phase', which has no default value" \
+    "examples/diagnostics/a-struct-literal-needs-a-default-for-an-omitted-field.sx|error: field 'tag' of 'PhaseRing' is typed 'Phase', which has no default value" \
     "examples/diagnostics/an-empty-brace-variant-needs-a-payload-default.sx|error: variant 'phase' of 'Signal' writes no payload default, and 'Phase' has no default value" \
     "examples/diagnostics/a-compile-time-empty-brace-variant-needs-a-payload-default.sx|error: variant 'phase' of 'Signal' writes no payload default, and 'Phase' has no default value" \
     "examples/diagnostics/2321-diagnostics-enum-else-member-payload.sx|error: 'else' member can only be used for integer enums" \
@@ -1661,56 +1757,40 @@ for spec in \
     IFS='|' read -r src want <<< "$spec"
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     if SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --no-cache "$src" -o "$work/enum_bad_${rid}" 2> "$work/enum_bad_${rid}.err"; then
-        echo "FAIL enum refusal [$src]: sx-boot built it" >&2
+        echo "FAIL diagnostic [$src]: sx-boot built it" >&2
         exit 1
     fi
     if ! grep -qF "$want" "$work/enum_bad_${rid}.err"; then
-        echo "FAIL enum refusal [$src]: want \"$want\", got: $(cat "$work/enum_bad_${rid}.err")" >&2
+        echo "FAIL diagnostic [$src]: want \"$want\", got: $(cat "$work/enum_bad_${rid}.err")" >&2
         exit 1
     fi
     rt_ok=$((rt_ok + 1))
 done
 
-# sx-boot refuses an operand type that saturating or overflow arithmetic does not
-# take, with the message of the Zig compiler at the operand that its
-# instantiation note names.
+# The generic call and its operand in the library both carry a source range.
 for src in \
+    examples/types/a-bit-scan-of-a-non-integer-is-a-compile-error.sx \
+    examples/types/bit-mask-of-a-vector-that-is-not-of-bool-is-a-compile-error.sx \
+    examples/std/bits-byte-swap-rejects-non-byte-widths.sx \
+    examples/std/math-sqrt-rejects-integer.sx \
+    examples/diagnostics/a-mask-of-more-than-64-boolean-lanes-is-an-error.sx \
+    examples/diagnostics/1276-diagnostics-error-directive-generic.sx \
     examples/diagnostics/a-saturating-add-of-a-float-is-a-compile-error.sx \
     examples/diagnostics/an-overflow-add-of-an-integer-vector-is-a-compile-error.sx; do
-    set +e
-    zig_diag="$("$SX_BIN" ir-bin --target aarch64-apple-macos "$src" -o "$work/math_bad.sir" 2>&1 | \
-        awk '/^error: /{msg=substr($0,8)} /^  --> /{loc=substr($0,7)} END{if (loc != "") print loc ": error: " msg}')"
-    boot_diag="$(SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --target aarch64-apple-macos "$src" -o "$work/math_bad.ll" 2>&1)"
-    boot_diag_rc=$?
-    set -e
-    if [ "$boot_diag_rc" -eq 0 ] || [ -z "$zig_diag" ] || [ "sx-boot: $zig_diag" != "$boot_diag" ]; then
-        echo "FAIL math operand refusal [$src]: rc=$boot_diag_rc, differs from Zig" >&2
-        diff -u <(printf '%s\n' "sx-boot: $zig_diag") <(printf '%s\n' "$boot_diag") >&2 || true
-        exit 1
-    fi
+    check_diagnostic "$src"
     rt_ok=$((rt_ok + 1))
 done
 
 # sx-boot refuses an @int width outside 1 to 64 and a signedness other than
 # `.signed` or `.unsigned`, in a type and in compile-time evaluation, with the
-# first message and location of the Zig compiler.
+# first diagnostic of the Zig compiler.
 for src in \
     examples/diagnostics/a-128-bit-integer-type-is-a-compile-error.sx \
     examples/diagnostics/an-int-width-of-257-is-not-a-1-bit-integer.sx \
     examples/diagnostics/an-int-width-out-of-range-under-run-is-a-compile-error.sx \
     examples/diagnostics/an-int-signedness-other-than-signed-or-unsigned-is-a-compile-error.sx \
     examples/diagnostics/an-int-signedness-under-run-that-is-not-a-choice-is-a-compile-error.sx; do
-    set +e
-    zig_diag="$("$SX_BIN" ir-bin --target aarch64-apple-macos "$src" -o "$work/int_ctor_bad.sir" 2>&1 | \
-        awk '/^error: /{if (msg == "") msg=substr($0,8)} /^  --> /{if (loc == "") loc=substr($0,7)} END{if (loc != "") print loc ": error: " msg}')"
-    boot_diag="$(SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --target aarch64-apple-macos "$src" -o "$work/int_ctor_bad.ll" 2>&1)"
-    boot_diag_rc=$?
-    set -e
-    if [ "$boot_diag_rc" -eq 0 ] || [ -z "$zig_diag" ] || [ "sx-boot: $zig_diag" != "$boot_diag" ]; then
-        echo "FAIL @int argument refusal [$src]: rc=$boot_diag_rc, differs from Zig" >&2
-        diff -u <(printf '%s\n' "sx-boot: $zig_diag") <(printf '%s\n' "$boot_diag") >&2 || true
-        exit 1
-    fi
+    check_diagnostic "$src" first
     rt_ok=$((rt_ok + 1))
 done
 
@@ -1839,20 +1919,11 @@ fi
 rt_ok=$((rt_ok + 1))
 
 for d_src in \
+    examples/diagnostics/a-field-by-index-of-a-union-has-no-addressable-struct-storage.sx \
     examples/diagnostics/1191-diagnostics-union-literal-overlap.sx \
     examples/diagnostics/a-union-literal-at-compile-time-that-names-two-overlapping-members-is-an-error.sx \
     examples/diagnostics/a-positional-union-literal-is-an-error.sx; do
-    set +e
-    zig_diag="$("$SX_BIN" ir --opt 0 "$d_src" 2>&1 >/dev/null | \
-        awk '/^error: /{msg=substr($0,8)} /^  --> /{print substr($0,7) ": error: " msg}')"
-    boot_diag="$(SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll "$d_src" -o "$work/union_diag.ll" 2>&1)"
-    boot_diag_rc=$?
-    set -e
-    if [ "$boot_diag_rc" -eq 0 ] || [ -z "$zig_diag" ] || [ "sx-boot: $zig_diag" != "$boot_diag" ]; then
-        echo "FAIL sx-boot union literal diagnostics ($d_src): rc=$boot_diag_rc, differ from Zig" >&2
-        diff -u <(printf '%s\n' "sx-boot: $zig_diag") <(printf '%s\n' "$boot_diag") >&2 || true
-        exit 1
-    fi
+    check_diagnostic "$d_src" host
     rt_ok=$((rt_ok + 1))
 done
 
@@ -1937,14 +2008,17 @@ if [ "$comptime_asm_rc" -eq 0 ] || [[ "$comptime_asm_out" != *'comptime extern c
 fi
 place_ok=$((place_ok + 1))
 
+# sx-boot prints a section error as one `path:line:col: error:` line, and a
+# section warning with the excerpt of the Zig reference.
 for spec in \
-    "macos|examples/diagnostics/an-apple-target-names-a-section-segment-comma-section.sx" \
-    "|examples/platform/section-item-nothing-exports-or-uses-is-dropped-with-a-warning.sx"; do
-    IFS='|' read -r d_tgt d_src <<< "$spec"
+    "macos|examples/diagnostics/an-apple-target-names-a-section-segment-comma-section.sx|line" \
+    "|examples/platform/section-item-nothing-exports-or-uses-is-dropped-with-a-warning.sx|excerpt"; do
+    IFS='|' read -r d_tgt d_src d_form <<< "$spec"
     d_args=()
     [ -n "$d_tgt" ] && d_args=(--target "$d_tgt")
     set +e
-    zig_diag="$("$SX_BIN" ir --opt 0 ${d_args[@]+"${d_args[@]}"} "$d_src" 2>&1 >/dev/null | \
+    zig_err="$("$SX_BIN" ir --opt 0 ${d_args[@]+"${d_args[@]}"} "$d_src" 2>&1 >/dev/null)"
+    zig_diag="$(printf '%s\n' "$zig_err" | \
         awk '/^(error|warning): /{lvl=substr($0,1,index($0,":")-1); msg=substr($0,index($0,": ")+2)} /^  --> /{print substr($0,7) ": " lvl ": " msg}')"
     boot_diag="$(SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll ${d_args[@]+"${d_args[@]}"} "$d_src" -o "$work/place_diag.ll" 2>&1)"
     "$SX_BIN" ir-bin ${d_args[@]+"${d_args[@]}"} "$d_src" -o "$work/place_diag.sir" >/dev/null
@@ -1952,9 +2026,11 @@ for spec in \
     set -e
     boot_diag="${boot_diag#sx-boot: }"
     llvm_diag="${llvm_diag#sx-llvm: }"
-    if [ -z "$zig_diag" ] || [ "$boot_diag" != "$zig_diag" ]; then
+    boot_want="$zig_diag"
+    [ "$d_form" = excerpt ] && boot_want="$zig_err"
+    if [ -z "$zig_diag" ] || [ "$boot_diag" != "$boot_want" ]; then
         echo "FAIL placement diagnostics ($d_src): sx-boot differs from Zig" >&2
-        diff -u <(printf '%s\n' "$zig_diag") <(printf '%s\n' "$boot_diag") >&2 || true
+        diff -u <(printf '%s\n' "$boot_want") <(printf '%s\n' "$boot_diag") >&2 || true
         exit 1
     fi
     if [ "$llvm_diag" != "$(printf '%s\n' "$zig_diag" | sed -E 's/^[^ ]+: (error: |warning: )/\1/; s/^error: //')" ]; then

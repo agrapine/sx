@@ -8,10 +8,12 @@ sema_ctx :: scope {
     @import "modules/std.sx";
     @import "modules/std/slice.sx";
     @import "compiler/frontend/ast.sx";
+    @import "compiler/frontend/token.sx";
     @import "compiler/ir/sir.sx";
     @import "compiler/ir/types.sx";
     @import "compiler/ir/module.sx";
     @import "compiler/imports.sx";
+    @import "compiler/diagnostic.sx";
     @import "compiler/sema/symbols.sx";
 
     private hashU32x3 :: (k0: u32, k1: u32, k2: u32) -> u64 {
@@ -210,6 +212,8 @@ sema_ctx :: scope {
         nodeId: ast.NodeId = 0;
         recursiveDepth: u32 = 0;
         parent: ?u32 = null;
+        // The call that made this instance of a generic function.
+        instantiatedAt: ?SourceSite = null;
     }
 
     PendingFnBody :: struct {
@@ -864,7 +868,7 @@ sema_ctx :: scope {
         irMod: *ir_mod.IrModule;
         builder: ir_mod.Builder;
         errMsg: ?string = null;
-        warnCount: i64 = 0;
+        warnedAt: ir_types.StrMap = .{};
 
         declToType: ir_types.StrMap = .{};
         instanceShapeMap: ir_types.StrMap = .{};
@@ -922,6 +926,8 @@ sema_ctx :: scope {
         liftedCallables: ir_types.StrMap = .{};
         nextLambdaSeq: u32 = 0;
         nextGlobalSeq: u32 = 0;
+        // The constant global that holds each union `AggConst`, by its index.
+        unionConstGlobals: ir_types.StrMap = .{};
 
         fnState: FnState = .{};
 
@@ -962,7 +968,7 @@ sema_ctx :: scope {
         // that compile-time code builds (the default of an `impl Default`, a
         // union literal or a variant literal with a payload), and the unions
         // that the built value holds.
-        escapeProbeActive: bool = false;
+        escapeProbeName: ?string = null;
         escapeProbeReached: bool = false;
         escapeProbeUnions: List(u32) = .{};
 
@@ -1029,30 +1035,45 @@ sema_ctx :: scope {
             }
         }
 
-        appendErrAtLoc :: (self: *SemaCtx, buf: *List(u8), modId: u32, line: u32, col: u32, msg: string) {
-            ir_types.appendStr(buf, self.graph.modules.items[modId].path);
-            buf.append(':');
-            ir_types.appendU32(buf, line);
-            buf.append(':');
-            ir_types.appendU32(buf, col);
-            ir_types.appendStr(buf, ": error: ");
-            ir_types.appendStr(buf, msg);
+        setGlobalInitErr :: (self: *SemaCtx, name: string, reason: string, site: ?SourceSite = null) {
+            msg := concat("comptime init of '", concat(name, concat("' failed: ", reason)));
+            if self.graph.singleLineDiagnostics {
+                if at := site {
+                    self.setErrAt(at.modId, at.nid, msg);
+                } else {
+                    self.setErr(msg);
+                }
+            } else {
+                self.setErr(concat("error: ", concat(msg, "\n")));
+            }
         }
 
-        setErrAtLoc :: (self: *SemaCtx, modId: u32, line: u32, col: u32, msg: string) {
+        setErrAtSpan :: (self: *SemaCtx, modId: u32, sp: token.Span, msg: string) {
             if self.errMsg != null { return; }
-            buf := List(u8).withCapacity(self.graph.modules.items[modId].path.len + msg.len + 32);
-            self.appendErrAtLoc(*buf, modId, line, col, msg);
+            buf := List(u8).withCapacity(self.graph.modules.items[modId].path.len + msg.len + 128);
+            self.graph.appendDiagAtSpan(*buf, modId, sp, "error", msg);
+            self.errMsg = buf.items;
+        }
+
+        setErrWithHelpAt :: (self: *SemaCtx, modId: u32, nid: ast.NodeId, msg: string, help: string) {
+            if self.errMsg != null { return; }
+            m : *imports.ParsedModule = *self.graph.modules.items[modId];
+            sp := m.tree.nodes.items[nid].span;
+            buf := List(u8).withCapacity(m.path.len + msg.len + help.len + 192);
+            self.graph.appendDiagAtSpan(*buf, modId, sp, "error", msg);
+            if !self.graph.singleLineDiagnostics {
+                buf.append('\n');
+                diagnostic.appendExcerpt(*buf, "help", help, m.path, m.source, sp.start, sp.end(), false);
+            }
             self.errMsg = buf.items;
         }
 
         setErrAt :: (self: *SemaCtx, modId: u32, nid: ast.NodeId, msg: string) {
             if self.errMsg != null { return; }
             sp := self.graph.modules.items[modId].tree.nodes.items[nid].span;
-            self.setErrAtLoc(modId, sp.line, sp.col, msg);
+            self.setErrAtSpan(modId, sp, msg);
         }
 
-        // Unlike setErrAt, also records a diagnostic after the first error: errMsg holds one line per diagnostic.
         addErrAt :: (self: *SemaCtx, modId: u32, nid: ast.NodeId, msg: string) {
             prev := self.errMsg ?? {
                 self.setErrAt(modId, nid, msg);
@@ -1062,84 +1083,35 @@ sema_ctx :: scope {
             buf := List(u8).withCapacity(prev.len + self.graph.modules.items[modId].path.len + msg.len + 33);
             ir_types.appendStr(*buf, prev);
             buf.append('\n');
-            self.appendErrAtLoc(*buf, modId, sp.line, sp.col, msg);
+            self.graph.appendDiagAtSpan(*buf, modId, sp, "error", msg);
             self.errMsg = buf.items;
         }
 
-        // A warning is a header, the location, and the source lines of the
-        // node with carets under it. Successive warnings have a blank line between.
         emitWarnAt :: (self: *SemaCtx, modId: u32, nid: ast.NodeId, msg: string) {
-            path := self.graph.modules.items[modId].path;
-            src := self.graph.modules.items[modId].source;
             sp := self.graph.modules.items[modId].tree.nodes.items[nid].span;
-            start := if (sp.start as i64) < src.len then sp.start as i64 else src.len;
-            end := if (sp.end() as i64) < src.len then sp.end() as i64 else src.len;
-            if end < start { end = start; }
-            cur := start;
-            while cur > 0 and src[cur - 1] != '\n' { cur -= 1; }
-            lastLine := sp.line;
-            i := start;
-            while i < end {
-                if src[i] == '\n' { lastLine += 1; }
-                i += 1;
-            }
-            width := SemaCtx.decimalDigits(lastLine);
-            if width < 2 { width = 2; }
-            buf := List(u8).withCapacity(path.len + msg.len + 128);
-            defer buf.deinit();
-            if self.warnCount > 0 { buf.append('\n'); }
-            self.warnCount += 1;
-            ir_types.appendStr(*buf, "warning: ");
-            ir_types.appendStr(*buf, msg);
-            ir_types.appendStr(*buf, "\n  --> ");
-            ir_types.appendStr(*buf, path);
-            buf.append(':');
-            ir_types.appendU32(*buf, sp.line);
-            buf.append(':');
-            ir_types.appendU32(*buf, (start - cur + 1) as u32);
-            buf.append('\n');
-            SemaCtx.appendRepeated(*buf, ' ', width + 1);
-            ir_types.appendStr(*buf, "|\n");
-            ln := sp.line;
-            colStart := start - cur + 1;
-            while true {
-                lineEnd := cur;
-                while lineEnd < src.len and src[lineEnd] != '\n' { lineEnd += 1; }
-                SemaCtx.appendRepeated(*buf, ' ', width - SemaCtx.decimalDigits(ln));
-                ir_types.appendU32(*buf, ln);
-                ir_types.appendStr(*buf, " | ");
-                ir_types.appendStr(*buf, src[cur..lineEnd]);
-                buf.append('\n');
-                SemaCtx.appendRepeated(*buf, ' ', width + 1);
-                ir_types.appendStr(*buf, "| ");
-                colEnd := if end <= lineEnd then end - cur + 1 else lineEnd - cur + 1;
-                SemaCtx.appendRepeated(*buf, ' ', colStart - 1);
-                SemaCtx.appendRepeated(*buf, '^', if colEnd > colStart then colEnd - colStart else 1);
-                buf.append('\n');
-                if end <= lineEnd { break; }
-                cur = lineEnd + 1;
-                ln += 1;
-                colStart = 1;
-            }
-            _ = c.write(c.Fd.stderr, buf.items.ptr as *void, buf.len);
+            self.emitWarnAtRange(modId, sp.start, sp.end(), msg);
         }
 
-        decimalDigits :: (v: u32) -> i64 {
-            n : i64 = 1;
-            r := v;
-            while r >= 10 {
-                r /= 10;
-                n += 1;
+        // Successive warnings have a blank line between. A warning prints once for one module, range and
+        // message: each instantiation of a generic function lowers its body again.
+        emitWarnAtRange :: (self: *SemaCtx, modId: u32, start: u32, end: u32, msg: string) {
+            key := List(u8).withCapacity(msg.len + 36);
+            ir_types.appendU32(*key, modId);
+            key.append(':');
+            ir_types.appendU32(*key, start);
+            key.append(':');
+            ir_types.appendU32(*key, end);
+            key.append(':');
+            ir_types.appendStr(*key, msg);
+            if self.warnedAt.get(key.items) != null {
+                key.deinit();
+                return;
             }
-            return n;
-        }
-
-        appendRepeated :: (buf: *List(u8), ch: u8, n: i64) {
-            i : i64 = 0;
-            while i < n {
-                buf.append(ch);
-                i += 1;
-            }
+            self.warnedAt.put(key.items, 1);
+            path := self.graph.modules.items[modId].path;
+            buf := *self.graph.warnings;
+            if buf.len > 0 { buf.append('\n'); }
+            diagnostic.appendExcerpt(buf, "warning", msg, path, self.graph.modules.items[modId].source, start, end);
         }
 
         treeOf :: (self: *SemaCtx, modId: u32) -> *ast.Ast {
@@ -1312,7 +1284,7 @@ sema_ctx :: scope {
             return out;
         }
 
-        enterSpecialization :: (self: *SemaCtx, modId: u32, fnNodeId: ast.NodeId, fnName: string, callModId: u32, callNid: ast.NodeId) -> ?u32 {
+        enterSpecialization :: (self: *SemaCtx, modId: u32, fnNodeId: ast.NodeId, fnName: string, call: ?SourceSite, generic: bool) -> ?u32 {
             depth : u32 = 0;
             cur := self.currentSpecNode;
             while true {
@@ -1326,7 +1298,8 @@ sema_ctx :: scope {
                         ir_types.appendStr(*msgBuf, "' exceeds the limit of ");
                         ir_types.appendU32(*msgBuf, SPEC_RECURSION_LIMIT);
                         ir_types.appendStr(*msgBuf, " nested recursive specializations");
-                        self.setErrAt(callModId, callNid, msgBuf.items);
+                        at := call ?? SourceSite{ modId = modId, nid = fnNodeId };
+                        self.setErrAt(at.modId, at.nid, msgBuf.items);
                         return null;
                     }
                     depth = e.recursiveDepth + 1;
@@ -1334,14 +1307,56 @@ sema_ctx :: scope {
                 }
                 cur = e.parent;
             }
+            instantiatedAt : ?SourceSite = null;
+            if generic { instantiatedAt = call; }
             id := self.specNodes.len as u32;
             self.specNodes.append(SpecEntry{
                 modId = modId,
                 nodeId = fnNodeId,
                 recursiveDepth = depth,
                 parent = self.currentSpecNode,
+                instantiatedAt = instantiatedAt,
             });
             return id;
+        }
+
+        // The outermost call that made a generic instance on the chain of the body being lowered.
+        instantiationSite :: (self: *SemaCtx) -> ?SourceSite {
+            site : ?SourceSite = null;
+            cur := self.currentSpecNode;
+            while true {
+                idx := cur ?? break;
+                e := self.specNodes.items[idx];
+                if at := e.instantiatedAt { site = at; }
+                cur = e.parent;
+            }
+            return site;
+        }
+
+        calleeNode :: (self: *SemaCtx, modId: u32, nid: ast.NodeId) -> ast.NodeId {
+            tree := self.treeOf(modId);
+            match tree.nodes.items[nid].data {
+                case .call: |idx| return tree.calls.items[idx].callee;
+                else: return nid;
+            }
+        }
+
+        // Report the outermost call that instantiated the generic body and
+        // point back to the failing operand inside it.
+        setIntrinsicErrAt :: (self: *SemaCtx, modId: u32, nid: ast.NodeId, msg: string, note: string = "in generic instantiation here") {
+            if self.errMsg != null { return; }
+            site := self.instantiationSite() ?? {
+                self.setErrAt(modId, nid, msg);
+                return;
+            };
+            callee := self.calleeNode(site.modId, site.nid);
+            callSp := self.treeOf(site.modId).nodes.items[callee].span;
+            sp := self.graph.modules.items[modId].tree.nodes.items[nid].span;
+            buf := List(u8).withCapacity(self.graph.modules.items[site.modId].path.len + self.graph.modules.items[modId].path.len + msg.len + 96);
+            self.graph.appendDiagAtSpan(*buf, site.modId, callSp, "error", msg);
+            buf.append('\n');
+            self.graph.appendDiagAtSpan(*buf, modId, sp, "note", note);
+            self.errMsg = buf.items;
         }
 
         structInfoFor :: (self: *SemaCtx, tid: u32) -> ?*StructTypeInfo {

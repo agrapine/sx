@@ -3829,7 +3829,7 @@ sema_control :: scope {
                 hv := imports.evalHostExpr(ctx.graph, tree, nid, ctx.graph.target);
                 match hv {
                     case .err: |m| {
-                        ctx.setErrAt(modId, nid, m);
+                        ctx.setErrAt(modId, m.nid, m.msg);
                         return .none;
                     }
                     case .bool_v: |b| return .bool_v(b);
@@ -6713,11 +6713,8 @@ sema_control :: scope {
         }
     }
 
-    // The set the bare `!` of the declaration `declNid` converges to, or null
-    // when the body escapes through a channel with no static member set.
-    inferredDeclChannel :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, declNid: ast.NodeId, body: ast.NodeId, subst: *sema_ctx.TypeSubst) -> ?u32 {
-        st := EaState{};
-        defer st.deinit();
+    // Each escape of the body of the declaration `declNid`.
+    private eaCollectDeclEscapes :: (ctx: *sema_ctx.SemaCtx, st: *EaState, modId: u32, scopeId: u32, declNid: ast.NodeId, body: ast.NodeId, subst: *sema_ctx.TypeSubst) {
         st.visitedDecls.put2(modId, declNid, 1);
         frame := EaFrame{
             modId = modId,
@@ -6727,8 +6724,16 @@ sema_control :: scope {
             useLiveLocals = false,
             scopeIdx = null,
         };
-        eaCollectErrorSites(ctx, *st, frame, body);
-        eaContributeTailCall(ctx, *st, frame, body);
+        eaCollectErrorSites(ctx, st, frame, body);
+        eaContributeTailCall(ctx, st, frame, body);
+    }
+
+    // The set the bare `!` of the declaration `declNid` converges to, or null
+    // when the body escapes through a channel with no static member set.
+    inferredDeclChannel :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, declNid: ast.NodeId, body: ast.NodeId, subst: *sema_ctx.TypeSubst) -> ?u32 {
+        st := EaState{};
+        defer st.deinit();
+        eaCollectDeclEscapes(ctx, *st, modId, scopeId, declNid, body, subst);
         if st.isDyn { return null; }
         tt := *ctx.irMod.types;
         if st.tags.len == 0 {
@@ -6736,6 +6741,123 @@ sema_control :: scope {
             return tt.internErrorSet("Infallible", empty[0..0]);
         }
         return tt.internErrorSet("", st.tags.items);
+    }
+
+    private NeverErrs :: struct {
+        modId: u32 = 0;
+        bang: ast.NodeId = 0;
+        bangStart: u32 = 0;
+        name: string = "";
+    }
+
+    // Notes the function `nid` when its whole return is a bare `!` that converges to no member.
+    private noteNeverErrs :: (ctx: *sema_ctx.SemaCtx, found: *List(NeverErrs), modId: u32, scopeId: u32, nid: ast.NodeId, name: string) {
+        if slice.equal(name, "main") { return; }
+        tree := ctx.treeOf(modId);
+        match tree.nodes.items[nid].data {
+            case .fn_decl: |fdIdx| {
+                fd := tree.fnDecls.items[fdIdx];
+                rt := fd.return_type ?? return;
+                match tree.nodes.items[rt].data {
+                    case .error_type_expr: |_| {}
+                    else: return;
+                }
+                if !writesInferredChannel(tree, rt) { return; }
+                noSubst := sema_ctx.TypeSubst{};
+                st := EaState{};
+                eaCollectDeclEscapes(ctx, *st, modId, scopeId, nid, fd.body, *noSubst);
+                neverErrs := !st.isDyn and st.tags.len == 0;
+                st.deinit();
+                if neverErrs {
+                    found.append(NeverErrs{ modId = modId, bang = rt, bangStart = tree.nodes.items[rt].span.start, name = name });
+                }
+            }
+            else: {}
+        }
+    }
+
+    // Each function and struct method of the program whose whole return is a
+    // bare `!` that converges to no member warns, in the order of the offset
+    // of its `!` and then of its name. The `!` of `main` and of an `impl`
+    // method stays.
+    warnNeverErroringFunctions :: (ctx: *sema_ctx.SemaCtx) {
+        implNames := ir_types.StrMap{};
+        defer implNames.deinit();
+        ii : i64 = 0;
+        while ii < ctx.syms.impls.len {
+            imp := ctx.syms.impls.items[ii];
+            itree := ctx.treeOf(imp.modId);
+            match itree.nodes.items[imp.nodeId].data {
+                case .impl_block: |ibIdx| {
+                    ib := itree.implBlocks.items[ibIdx];
+                    mi : u32 = 0;
+                    while mi < ib.methods.len {
+                        match itree.nodes.items[itree.nodeIds.items[ib.methods.start + mi]].data {
+                            case .fn_decl: |mfIdx| { implNames.put(concat(ib.target_type, concat(".", itree.fnDecls.items[mfIdx].name)), 1); }
+                            else: {}
+                        }
+                        mi += 1;
+                    }
+                }
+                else: {}
+            }
+            ii += 1;
+        }
+
+        found := List(NeverErrs){};
+        defer found.deinit();
+        sci : i64 = 0;
+        while sci < ctx.syms.scopes.len {
+            ei : i64 = 0;
+            while ei < ctx.syms.scopes.items[sci].entries.len {
+                ent := ctx.syms.scopes.items[sci].entries.items[ei];
+                if ent.kind == .fn_d {
+                    noteNeverErrs(ctx, *found, ent.modId, ent.scopeId, ent.nodeId, ent.name);
+                } else if ent.kind == .struct_d {
+                    tree := ctx.treeOf(ent.modId);
+                    match tree.nodes.items[ent.nodeId].data {
+                        case .struct_decl: |sdIdx| {
+                            sd := tree.structDecls.items[sdIdx];
+                            mi : u32 = 0;
+                            while mi < sd.methods.len {
+                                mNode := tree.nodeIds.items[sd.methods.start + mi];
+                                match tree.nodes.items[mNode].data {
+                                    case .fn_decl: |mfIdx| {
+                                        qualified := concat(sd.name, concat(".", tree.fnDecls.items[mfIdx].name));
+                                        if implNames.get(qualified) == null {
+                                            noteNeverErrs(ctx, *found, ent.modId, ent.scopeId, mNode, qualified);
+                                        }
+                                    }
+                                    else: {}
+                                }
+                                mi += 1;
+                            }
+                        }
+                        else: {}
+                    }
+                }
+                ei += 1;
+            }
+            sci += 1;
+        }
+
+        i : i64 = 1;
+        while i < found.len {
+            v := found.items[i];
+            j := i;
+            while j > 0 and (found.items[j - 1].bangStart > v.bangStart or (found.items[j - 1].bangStart == v.bangStart and slice.compare(found.items[j - 1].name, v.name) > 0)) {
+                found.items[j] = found.items[j - 1];
+                j -= 1;
+            }
+            found.items[j] = v;
+            i += 1;
+        }
+        fi : i64 = 0;
+        while fi < found.len {
+            f := found.items[fi];
+            ctx.emitWarnAt(f.modId, f.bang, concat("function '", concat(f.name, "' is declared `!` but never errors — drop the `!`")));
+            fi += 1;
+        }
     }
 
     private analyzeTryBoundary :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, blockNid: ast.NodeId, outTags: *List(u32), outDyn: *bool, outHasFail: *bool) {
@@ -7810,7 +7932,7 @@ sema_control :: scope {
             hostSubj : ?symbols.HostTagSubj = null;
             match hvSubj {
                 case .err: |m| {
-                    ctx.setErrAt(modId, me.subject, m);
+                    ctx.setErrAt(modId, m.nid, m.msg);
                     inErrorOnlyTail = savedErrTail;
                     errorOnlyTailFnFid = savedErrTailFid;
                     return null;

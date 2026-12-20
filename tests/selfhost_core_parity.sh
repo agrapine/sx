@@ -1,5 +1,7 @@
 #!/bin/bash
 # Usage: bash tests/selfhost_core_parity.sh
+# On a host that is not Linux, SX_ARM64_VM names the Linux ARM64 Lima VM that runs
+# the programs. The VM mounts the checkout at its physical path: a program runs in it.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -39,6 +41,7 @@ sx_build() {
 sx_build compiler/boot_lint.sx "$WORK/boot_lint"
 "$WORK/boot_lint" \
     compiler/imports.sx \
+    compiler/diagnostic.sx \
     compiler/ir/*.sx \
     compiler/sema/*.sx \
     compiler/driver/*.sx
@@ -67,7 +70,7 @@ def compile_one(base):
     ir2 = os.path.join(ir_dir, f"{base}.2.sir")
     elf = os.path.join(elf_dir, f"{base}{sfx}")
 
-    r = subprocess.run([sx_bin, "build", src, "-o", oracle_bin], capture_output=True, text=True)
+    r = subprocess.run([sx_bin, "build", src, "-o", oracle_bin, "--opt", "0"], capture_output=True, text=True)
     if r.returncode != 0:
         return (base, f"oracle build failed: {r.stderr.strip() or r.stdout.strip()}")
 
@@ -80,7 +83,7 @@ def compile_one(base):
     if open(ir1, "rb").read() != open(ir2, "rb").read():
         return (base, "SIR output differed across runs")
 
-    rb = subprocess.run([sx_boot, "build-native", "--arch", arch, src, "-o", elf], capture_output=True, text=True)
+    rb = subprocess.run([sx_boot, "build-native", "--arch", arch, src, "-o", elf, "--opt", "0"], capture_output=True, text=True)
     if rb.returncode != 0:
         return (base, f"build-native failed: {rb.stderr.strip()}")
 
@@ -347,6 +350,9 @@ check_reject() {
     out="$("$WORK/sx-boot" ir-bin --arch "$ARCH" "$src" -o "$NEG/$label.sir" 2>&1)"
     rc=$?
     set -e
+    if [[ "$out" == "error: "* ]]; then
+        out="$(awk '/^error: / {msg=$0} /^  --> / && msg != "" {print substr($0,7) ": " msg; msg=""}' <<< "$out")"
+    fi
     if [ "$rc" -eq 0 ] || [[ "$out" != *"$needle"* ]]; then
         echo "FAIL [reject/$label]: rc=$rc out=$out (expected non-zero containing '$needle')" >&2
         exit 1
@@ -1536,15 +1542,17 @@ if [ "$onbuild_boot_out" != "$onbuild_oracle_out" ] || [ "$onbuild_boot_out" != 
     exit 1
 fi
 
-cvar_oracle_bin="$EXTRA_DIR/oracle/1235-ffi-cvariadic-function-type"
-cvar_boot_bin="$EXTRA_DIR/1235-ffi-cvariadic-function-type.boot"
-sx_build examples/ffi/1235-ffi-cvariadic-function-type.sx "$cvar_oracle_bin"
-"$WORK/sx-boot" build examples/ffi/1235-ffi-cvariadic-function-type.sx -o "$cvar_boot_bin" >/dev/null
-cvar_oracle_out="$("$cvar_oracle_bin")"
-cvar_boot_out="$("$cvar_boot_bin")"
-if [ "$cvar_boot_out" != "$cvar_oracle_out" ]; then
-    echo "FAIL [1235-ffi-cvariadic-function-type]: boot='$cvar_boot_out' oracle='$cvar_oracle_out'" >&2
-    exit 1
+if [ "$(uname -s)" != Linux ] || [ "$ARCH" != arm64 ]; then
+    cvar_oracle_bin="$EXTRA_DIR/oracle/1235-ffi-cvariadic-function-type"
+    cvar_boot_bin="$EXTRA_DIR/1235-ffi-cvariadic-function-type.boot"
+    sx_build examples/ffi/1235-ffi-cvariadic-function-type.sx "$cvar_oracle_bin"
+    "$WORK/sx-boot" build examples/ffi/1235-ffi-cvariadic-function-type.sx -o "$cvar_boot_bin" >/dev/null
+    cvar_oracle_out="$("$cvar_oracle_bin")"
+    cvar_boot_out="$("$cvar_boot_bin")"
+    if [ "$cvar_boot_out" != "$cvar_oracle_out" ]; then
+        echo "FAIL [1235-ffi-cvariadic-function-type]: boot='$cvar_boot_out' oracle='$cvar_oracle_out'" >&2
+        exit 1
+    fi
 fi
 
 check_llvm_parity() {
@@ -2179,6 +2187,7 @@ cases = extra_cases + [
     "examples/optionals/optional-to-optional-conversion-copies-payload.sx",
     "examples/optionals/an-optional-destination-types-the-operands-of-an-operator-as-its-payload.sx",
     "examples/optionals/force-unwrap-after-a-build-block-passes-the-binding-to-a-call-stops-the-program.sx",
+    "examples/errors/1008-errors-match-diverging-arms.sx",
     "examples/packs/0517-packs-pack-reflection-intrinsics.sx",
     "examples/packs/0528-packs-protocol-pack-methods.sx",
     "examples/packs/0529-packs-protocol-pack-parameterized.sx",
@@ -2209,33 +2218,32 @@ cases = extra_cases + [
     "examples/generics/an-anonymous-literal-binds-a-type-parameter-to-its-own-type.sx",
 ]
 
-oracle_results = {}
 names = []
 for src in cases:
     base = os.path.splitext(os.path.basename(src))[0]
     oracle_bin = os.path.join(oracle_dir, base)
     elf = os.path.join(elf_dir, f"{base}{sfx}")
-    r = subprocess.run([sx_bin, "build", src, "-o", oracle_bin], capture_output=True, text=True)
+    r = corpus.reference_program(tools, src, f"{tools.cpu()}-linux-gnu", oracle_bin, ["--opt", "0"])
     if r.returncode != 0:
         print(f"FAIL [extra oracle] {src}: {r.stderr.strip() or r.stdout.strip()}", file=sys.stderr)
         sys.exit(1)
-    rb = subprocess.run([sx_boot, "build-native", "--arch", arch, src, "-o", elf], capture_output=True, text=True)
+    rb = subprocess.run([sx_boot, "build-native", "--arch", arch, src, "-o", elf, "--opt", "0"], capture_output=True, text=True)
     if rb.returncode != 0:
         print(f"FAIL [extra boot] {src}: {rb.stderr.strip()}", file=sys.stderr)
         sys.exit(1)
-    oracle_results[base] = corpus.run_program(oracle_bin, tools.reference_run_timeout)
     names.append(base)
 
 boot_results = tools.run_programs({base: os.path.join(elf_dir, f"{base}{sfx}") for base in names})
+oracle_results = tools.run_programs({base: os.path.join(oracle_dir, base) for base in names}, tools.reference_run_timeout)
 for base in names:
-    got_rc, got_out = boot_results[base]
-    exp_rc, exp_out = oracle_results[base]
-    if got_rc != exp_rc or got_out != exp_out:
-        print(f"FAIL [extra/{arch}] {base}: boot_rc={corpus.exit_text(got_rc)} oracle_rc={corpus.exit_text(exp_rc)} "
-              f"boot_out={got_out!r} oracle_out={exp_out!r}", file=sys.stderr)
+    elf, oracle_bin = os.path.join(elf_dir, f"{base}{sfx}"), os.path.join(oracle_dir, base)
+    failure, retry = corpus.parity_failure(tools, boot_results[base], oracle_results[base],
+                                           lambda: corpus.run_again(tools, elf, oracle_bin))
+    if retry is not None:
+        print(f"selfhost_core_parity [{arch}]: {base}: {retry}")
+    if failure is not None:
+        print(f"FAIL [extra/{arch}] {base}: {failure}", file=sys.stderr)
         sys.exit(1)
-    if got_rc is None:
-        print(f"selfhost_core_parity [{arch}]: the program of each compiler runs past the timeout: {base}")
 
 print(f"selfhost_core_parity [{arch}]: extra parity ({len(names)}/{len(names)}) and rejection ({reject_count}/{reject_count}) OK")
 PY
@@ -2251,6 +2259,64 @@ import selfhost_corpus_parity as corpus
 sx_bin, sx_boot, arch, elf_dir, oracle_dir, vm = sys.argv[1:7]
 sfx = "." + arch
 tools = corpus.SweepTools(sx_bin, sx_boot, arch, platform.system().lower(), elf_dir, oracle_dir, vm=vm)
+
+# On Linux AArch64 the reference lowers va_arg to a stack read even when
+# the argument is in a register. Keep its result visible beside the goldens.
+if arch == "arm64":
+    from pathlib import Path
+
+    sources = [
+        "examples/ffi/1233-ffi-cvariadic-bare-tail.sx",
+        "examples/ffi/1235-ffi-cvariadic-function-type.sx",
+        "examples/ffi/1236-ffi-cvariadic-valist-boundary.sx",
+        "examples/ffi/1288-ffi-cvariadic-promotion-widths.sx",
+        "examples/ffi/1290-ffi-cvariadic-abi-linux-arm.sx",
+        "examples/ffi/1295-ffi-cvariadic-generic.sx",
+        "examples/ffi-jni/a-class-method-a-jni-class-declares-is-called-on-its-alias.sx",
+        "examples/ffi-jni/a-jni-call-passes-its-arguments-through-a-c-variadic-tail.sx",
+        "examples/ffi-jni/a-jni-method-argument-converts-to-its-parameter-type.sx",
+        "examples/ffi-jni/a-jni-method-argument-takes-its-own-type-whatever-the-result-is-bound-to.sx",
+        "tests/fixtures/aapcs64/variadic.sx",
+    ]
+    programs, expected = {}, {}
+    triple = "aarch64-linux-gnu"
+    target = [] if tools.host_os == "linux" else ["--target", triple, "--self-contained"]
+    for src in sources:
+        name = Path(src).stem
+        golden = Path(src).parent / "expected" / name
+        expected[name] = (int(golden.with_suffix(".exit").read_text()),
+                          golden.with_suffix(".stdout").read_bytes().rstrip(b"\n"),
+                          golden.with_suffix(".stderr").read_bytes().rstrip(b"\n"))
+        for backend in ("llvm", "native", "reference"):
+            key = backend + "__" + name
+            binary = os.path.join(elf_dir, "aapcs64-" + backend + "-" + name)
+            if backend == "reference":
+                build = corpus.reference_program(tools, src, triple, binary, ["--opt", "0"])
+            else:
+                args = ["build", "--backend", "llvm"] + target if backend == "llvm" else ["build-native", "--arch", arch]
+                build = tools.run([sx_boot, *args, src, "-o", binary, "--opt", "0"])
+                if backend == "native" and build.returncode == 1 and corpus.native_restriction(build.stderr):
+                    print(f"selfhost_core_parity [AAPCS64] {key}: {build.stderr.strip()}")
+                    continue
+            if build.returncode != 0 or not os.path.isfile(binary):
+                sys.exit(f"FAIL [AAPCS64] {key} build: {build.stderr or 'no output file'}")
+            programs[key] = binary
+    results = tools.run_programs(programs)
+    matches = {"native": 0, "llvm": 0, "reference": 0}
+    for key in programs:
+        backend, name = key.split("__", 1)
+        run = results[key]
+        actual = run.rc, run.out.rstrip(b"\n"), run.err.rstrip(b"\n")
+        if run.signal is not None or actual != expected[name]:
+            detail = f"{key}: {corpus.run_text(run)}, stdout={run.out[:100]!r}, stderr={run.err[:100]!r}"
+            if backend != "reference" or run.rc is None:
+                sys.exit(f"FAIL [AAPCS64] {detail}")
+            print(f"selfhost_core_parity [AAPCS64] reference differs from expected: {detail}")
+        else:
+            matches[backend] += 1
+    print(f"selfhost_core_parity [AAPCS64]: exit, stdout and stderr match the snapshots for "
+          f"SX LLVM {matches['llvm']}/{len(sources)}, native {matches['native']}/{len(sources)} "
+          f"({len(sources) - matches['native']} native restrictions), reference {matches['reference']}/{len(sources)}")
 
 items = []
 for d in sorted(os.listdir("examples")):
@@ -2298,25 +2364,23 @@ accepted = by_kind.get("accept", []) + [o for o in restricted if o.runs]
 
 boot_results = tools.run_programs({f"{o.category}__{o.name}": os.path.join(elf_dir, f"{o.category}__{o.name}{sfx}")
                                    for o in accepted})
-mismatches = []
-timeouts = []
+verdicts = {"match": [], "shared": [], "mismatch": [], "signal": [], "incomplete": []}
 for o in accepted:
-    got_rc, got_out = boot_results[f"{o.category}__{o.name}"]
-    msg = corpus.sweep_mismatch(tools, o, got_rc, got_out)
-    if msg is not None:
-        mismatches.append((o, msg))
-    elif got_rc is None:
-        timeouts.append(o)
+    v = corpus.sweep_verdict(tools, o, boot_results[f"{o.category}__{o.name}"])
+    verdicts[v.kind].append((o, v))
 
-if mismatches:
-    for o, msg in mismatches[:20]:
-        print(f"FAIL [corpus/{arch}] {o.category}/{o.name}: {msg}", file=sys.stderr)
+for o, v in [ov for kind in ("match", "shared", "mismatch", "signal", "incomplete") for ov in verdicts[kind] if ov[1].retry]:
+    print(f"selfhost_core_parity [{arch}]: {v.kind} after a run past the first limit: {o.category}/{o.name}: {v.retry}")
+failed = [ov for kind in ("mismatch", "signal", "incomplete") for ov in verdicts[kind]]
+for o, v in failed[:20]:
+    print(f"FAIL [corpus/{arch}] {o.category}/{o.name}: {v.kind}: {v.text}", file=sys.stderr)
+if failed:
     sys.exit(1)
 
 for o in restricted:
     print(f"selfhost_core_parity [{arch}]: native restriction: {o.category}/{o.name}: {o.detail}")
-for o in timeouts:
-    print(f"selfhost_core_parity [{arch}]: the program of each compiler runs past the timeout: {o.category}/{o.name}")
+for o, v in sorted(verdicts["shared"], key=lambda ov: ov[1].text):
+    print(f"selfhost_core_parity [{arch}]: the program of each compiler differs from the expected files: {o.category}/{o.name}: {v.text}")
 skips = {}
 for o in by_kind.get("skip", []):
     skips.setdefault(o.detail, []).append(f"{o.category}/{o.name}")
@@ -2326,7 +2390,8 @@ print(
     f"selfhost_core_parity [{arch}]: corpus sweep OK "
     f"(checked={len(items)}, run={len(accepted)}, native restrictions={len(restricted)}, "
     f"rejected by both={len(by_kind.get('reject', []))}, skipped={len(by_kind.get('skip', []))}, "
-    f"past the timeout on both={len(timeouts)}, "
-    f"0 crashes, 0 false rejections, 0 invalid accepts, 0 missing outputs, 0 mismatches)"
+    f"agree with the expected files={len(verdicts['match'])}, differ from them on both={len(verdicts['shared'])}, "
+    f"0 compiler crashes, 0 false rejections, 0 invalid accepts, 0 missing outputs, 0 mismatches, "
+    f"0 unexpected signals, 0 runs past the retry limit)"
 )
 PY

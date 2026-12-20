@@ -871,8 +871,14 @@ sema_coerce :: scope {
         dstTy: u32 = 0;
     }
 
+    InitializerSite :: struct {
+        name: string;
+        decl: ast.NodeId;
+    }
+
     CoerceSite :: enum {
         ordinary;
+        initializer: InitializerSite;
         formation: FormationSite;
     }
 
@@ -1465,6 +1471,19 @@ sema_coerce :: scope {
                 tt.appendTypeName(*buf, val.ty);
                 buf.append('\'');
             }
+            case .initializer: |init| {
+                if fk == .f64 and tk == .f32 {
+                    ctx.setErrAt(modId, init.decl, "cannot implicitly convert 'f64' to 'f32'; use an explicit cast (`as f32`)");
+                    return null;
+                }
+                ir_types.appendStr(*buf, "cannot initialize '");
+                ir_types.appendStr(*buf, init.name);
+                ir_types.appendStr(*buf, "' of type '");
+                tt.appendTypeName(*buf, targetTy);
+                ir_types.appendStr(*buf, "' with a value of type '");
+                tt.appendTypeName(*buf, val.ty);
+                buf.append('\'');
+            }
             case .formation: |fs| {
                 buf.append('\'');
                 tt.appendTypeName(*buf, fs.srcTy);
@@ -2020,6 +2039,87 @@ sema_coerce :: scope {
         if tt.kindOf(srcChild) != .struct_ty or tt.types.items[srcChild].isInterface or sema_open_set.isOpenSet(ctx, srcChild) { return false; }
         iface := if tt.kindOf(dstChild) == .optional then tt.types.items[dstChild].elemTy else dstChild;
         return tt.kindOf(iface) == .struct_ty and tt.types.items[iface].isInterface;
+    }
+
+    private isVoidPointer :: (tt: *ir_types.TypeTable, ty: u32) -> bool {
+        return tt.kindOf(ty) == .pointer and tt.types.items[ty].elemTy == ir_types.TYPE_VOID;
+    }
+
+    private isInterfaceType :: (tt: *ir_types.TypeTable, ty: u32) -> bool {
+        return tt.kindOf(ty) == .struct_ty and tt.types.items[ty].isInterface;
+    }
+
+    // An integer of type `dst` holds each value of type `src`.
+    private intWidens :: (tt: *ir_types.TypeTable, src: u32, dst: u32) -> bool {
+        sw := tt.intBitWidth(src);
+        dw := tt.intBitWidth(dst);
+        if tt.isSigned(src) == tt.isSigned(dst) { return dw >= sw; }
+        return !tt.isSigned(src) and dw > sw;
+    }
+
+    // A value of type `src` converts to the different type `dst` with no glyph:
+    // a pointer to or from `*void`, a pointer that drops its count or its
+    // terminator, an array or a slice that becomes a many-pointer or a slice, a
+    // member of an open set, tuples of one arity, any value into an optional,
+    // and a number that widens.
+    convertsWithoutGlyph :: (ctx: *sema_ctx.SemaCtx, src: u32, dst: u32) -> bool {
+        tt := *ctx.irMod.types;
+        sk := tt.kindOf(src);
+        dk := tt.kindOf(dst);
+        sTr := tt.types.items[src];
+        dTr := tt.types.items[dst];
+        if isVoidPointer(tt, dst) and (sk == .pointer or sk == .many_pointer or sk == .function) { return true; }
+        if isVoidPointer(tt, src) and (dk == .pointer or (dk == .many_pointer and dTr.sentinel == null)) { return true; }
+        if sk == .many_pointer {
+            if dk == .pointer and sema_types.sameType(tt, sTr.elemTy, dTr.elemTy) { return true; }
+            if dk == .many_pointer and dTr.sentinel == null and sema_types.sameType(tt, sTr.elemTy, dTr.elemTy) { return true; }
+        }
+        if sk == .pointer and dk == .many_pointer and tt.kindOf(sTr.elemTy) == .array {
+            arr := tt.types.items[sTr.elemTy];
+            if sema_types.sameType(tt, arr.elemTy, dTr.elemTy) and (dTr.sentinel == null or dTr.sentinel == arr.sentinel) { return true; }
+        }
+        if dk == .many_pointer and (sk == .array or sk == .slice) {
+            if sema_types.sameType(tt, sTr.elemTy, dTr.elemTy) and sTr.sentinel != null and (dTr.sentinel == null or dTr.sentinel == sTr.sentinel) { return true; }
+        }
+        if sema_open_set.isOpenSet(ctx, dst) and sema_open_set.declaresMembership(ctx, src, dst) { return true; }
+        if sk == .struct_ty and dk == .struct_ty and sTr.isAnon and dTr.isAnon and sTr.fields.len == dTr.fields.len { return true; }
+        if sk == .array and dk == .array and sTr.sentinel != null and dTr.sentinel == null and sTr.count == dTr.count and sema_types.sameType(tt, sTr.elemTy, dTr.elemTy) { return true; }
+        if dk == .slice and (sk == .array or sk == .slice) and sema_types.sameType(tt, sTr.elemTy, dTr.elemTy) and (dTr.sentinel == null or dTr.sentinel == sTr.sentinel) {
+            if sk == .array { return true; }
+            return intWidens(tt, sTr.auxTy, dTr.auxTy);
+        }
+        if sk == .optional {
+            if dk != .optional { return false; }
+            if sema_types.sameType(tt, src, dTr.elemTy) { return true; }
+            return convertsWithoutGlyph(ctx, sTr.elemTy, dTr.elemTy);
+        }
+        if dk == .optional { return true; }
+        if tt.isInt(src) and tt.isInt(dst) { return intWidens(tt, src, dst); }
+        if tt.isInt(src) and tt.isFloat(dst) { return true; }
+        return sk == .f32 and dk == .f64;
+    }
+
+    // A dest-inferred `xx` warns when its operand already has the type `dst`,
+    // or converts to `dst` with no glyph. `natural` is the type of the operand
+    // with no expected type.
+    warnRedundantXx :: (ctx: *sema_ctx.SemaCtx, val: sema_ctx.ExprVal, natural: u32, dst: u32, modId: u32, nid: ast.NodeId) {
+        tt := *ctx.irMod.types;
+        if val.ty == ir_types.TYPE_ANY or dst == ir_types.TYPE_ANY { return; }
+        if sema_types.sameType(tt, val.ty, dst) {
+            if sema_types.sameType(tt, natural, val.ty) {
+                ctx.emitWarnAt(modId, nid, concat("redundant 'xx': the value already is '", concat(tt.formatTypeName(val.ty), "'")));
+            }
+            return;
+        }
+        if isInterfaceType(tt, dst) or sema_open_set.isOpenSet(ctx, val.ty) { return; }
+        if tt.kindOf(dst) == .optional {
+            child := tt.types.items[dst].elemTy;
+            if isInterfaceType(tt, child) and !sema_types.sameType(tt, val.ty, child) and val.ty != ir_types.TYPE_VOID and tt.kindOf(val.ty) != .optional { return; }
+        }
+        if isInterfaceType(tt, val.ty) and (tt.kindOf(dst) == .pointer or isInterfaceViewDst(tt, dst)) { return; }
+        if convertsWithoutGlyph(ctx, val.ty, dst) {
+            ctx.emitWarnAt(modId, nid, concat("redundant 'xx': the value already converts to '", concat(tt.formatTypeName(dst), "'")));
+        }
     }
 
     emitExplicitCast :: (ctx: *sema_ctx.SemaCtx, val: sema_ctx.ExprVal, targetTy: u32, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
@@ -3475,6 +3575,26 @@ sema_coerce :: scope {
                     }
                     return .ok(agg);
                 }
+                if tRec.kind == .union_ty {
+                    if !sema_types.sameType(tt, ac.ty, ty) or ac.elems.len != tt.sizeOf(ty) { return .not_const; }
+                    agg := sir.ConstVal{ tag = .aggregate };
+                    bi : i64 = 0;
+                    while bi < ac.elems.len {
+                        match comptimeValToSirConst(ctx, modId, nid, ac.elems.items[bi], ir_types.TYPE_U8) {
+                            case .ok: |bcv| { agg.elems.append(bcv); }
+                            case .not_const: {
+                                agg.elems.deinit();
+                                return .not_const;
+                            }
+                            case .err: {
+                                agg.elems.deinit();
+                                return .err;
+                            }
+                        }
+                        bi += 1;
+                    }
+                    return .ok(agg);
+                }
                 return .not_const;
             }
             case .slice_v: |aidx| {
@@ -3878,6 +3998,32 @@ sema_coerce :: scope {
                         ctx.builder.store(gep, sema_types.sentinelValue(ctx, sent, elTy), elTy);
                     }
                     return sema_ctx.ExprVal{ ref = ctx.builder.load(ty, slot), ty = ty, addrRef = slot, comptimeVal = cv };
+                }
+                if k == .union_ty {
+                    key := sema_ctx.SemaCtx.u32Key(aidx);
+                    gidOpt := ctx.unionConstGlobals.get(key);
+                    if gidOpt == null {
+                        match comptimeValToSirConst(ctx, modId, nid, cv, ty) {
+                            case .ok: |ucv| {
+                                seq := ctx.nextGlobalSeq;
+                                ctx.nextGlobalSeq += 1;
+                                gid := ctx.irMod.addGlobal(sir.GlobalRec{
+                                    name = tt.internString(concat("__ct_union_", sema_ctx.SemaCtx.u32Key(seq))),
+                                    ty = ty,
+                                    isConst = true,
+                                    initVal = ucv,
+                                });
+                                ctx.unionConstGlobals.put(key, gid);
+                                gidOpt = gid;
+                            }
+                            case .not_const: {}
+                            case .err: return null;
+                        }
+                    }
+                    if gid := gidOpt {
+                        gAddr := ctx.builder.globalAddr(tt.pointerTo(ty), gid);
+                        return sema_ctx.ExprVal{ ref = ctx.builder.load(ty, gAddr), ty = ty, comptimeVal = cv };
+                    }
                 }
                 ctx.setErrAt(modId, nid, "cannot emit unresolved compile-time value");
                 return null;

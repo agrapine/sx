@@ -115,8 +115,7 @@ driver_cli :: scope {
     }
 
     private LOWER_STACK_BYTES : u64 : 256 * 1024 * 1024;
-    private RLIMIT_STACK : i64 : 3;
-    private RLIM64_INFINITY : u64 : 0xFFFFFFFFFFFFFFFF;
+    private RLIMIT_STACK : i32 : 3;
 
     inline if @host.os != .linux {
         private cIsatty :: (fd: c.Fd) -> i32 @extern(c.libc, "isatty");
@@ -253,22 +252,46 @@ driver_cli :: scope {
         }
     }
 
-    private lowerWithSizedStack :: (graph: *imports.ProgramGraph) -> sema_lower.LowerResult {
-        inline if @host.os == .linux {
-            // prlimit64(0, RLIMIT_STACK=3, new_limit, old_limit): 261 on aarch64, 302 on x86_64.
+    private Rlimit :: struct {
+        cur: u64;
+        max: u64;
+    }
+
+    inline if @host.os == .linux {
+        private RLIMIT_NOFILE : i32 : 7;
+
+        private prlimit :: (resource: i32, newLimit: i64, oldLimit: i64) -> i64 {
             sysNum : i64 = 261;
             inline if @host.arch == .x86_64 { sysNum = 302; }
-            oldLim : [2]u64 = .[ 0, 0 ];
-            if cimport.linuxSyscall(sysNum, 0, RLIMIT_STACK, 0, @reinterpret(usize, *oldLim[0]) as i64, 0, 0) == 0 {
-                cur := oldLim[0];
-                maxLim := oldLim[1];
-                target := LOWER_STACK_BYTES;
-                if maxLim != RLIM64_INFINITY and target > maxLim { target = maxLim; }
-                if cur < target {
-                    newLim : [2]u64 = .[ target, maxLim ];
-                    _ = cimport.linuxSyscall(sysNum, 0, RLIMIT_STACK, @reinterpret(usize, *newLim[0]) as i64, 0, 0, 0);
-                }
-            }
+            return cimport.linuxSyscall(sysNum, 0, resource, newLimit, oldLimit, 0, 0);
+        }
+
+        private getLimit :: (resource: i32, limit: *Rlimit) -> i64 {
+            return prlimit(resource, 0, @reinterpret(usize, limit) as i64);
+        }
+
+        private setLimit :: (resource: i32, limit: *Rlimit) -> i64 {
+            return prlimit(resource, @reinterpret(usize, limit) as i64, 0);
+        }
+    } else {
+        private RLIMIT_NOFILE : i32 : 8;
+        private getLimit :: (resource: i32, limit: *Rlimit) -> i32 @extern(c.libc, "getrlimit");
+        private setLimit :: (resource: i32, limit: *Rlimit) -> i32 @extern(c.libc, "setrlimit");
+    }
+
+    private raiseSoftLimit :: (resource: i32, requested: u64) -> ?Rlimit {
+        old := Rlimit{};
+        if getLimit(resource, *old) != 0 { return null; }
+        target := if requested < old.max then requested else old.max;
+        if old.cur >= target { return null; }
+        raised := Rlimit{ cur = target, max = old.max };
+        if setLimit(resource, *raised) != 0 { return null; }
+        return old;
+    }
+
+    private lowerWithSizedStack :: (graph: *imports.ProgramGraph) -> sema_lower.LowerResult {
+        inline if @host.os == .linux {
+            _ = raiseSoftLimit(RLIMIT_STACK, LOWER_STACK_BYTES);
             return sema_lower.lowerProgram(graph);
         } else {
             attrBuf : [16]u64 = .[ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
@@ -309,6 +332,33 @@ driver_cli :: scope {
 
     writeStderr :: (msg: string) {
         writeAll(c.Fd.stderr, msg);
+    }
+
+    // LLVM reports dropped sections first. Print the remaining warnings before
+    // the command reports success or passes control to the compiled program.
+    private flushWarnings :: (graph: *imports.ProgramGraph) {
+        if graph.warnings.len == 0 { return; }
+        writeStderr(graph.warnings.items);
+        graph.warnings.clear();
+    }
+
+    private lowerForCli :: (graph: *imports.ProgramGraph) -> sema_lower.LoweredProgram {
+        return match lowerWithSizedStack(graph) {
+            case .ok: |lp| lp;
+            case .err: |msg| {
+                if graph.warnings.len > 0 {
+                    flushWarnings(graph);
+                    writeStderr("\n");
+                }
+                failCompilation(msg);
+            }
+        };
+    }
+
+    private failCompilation :: (msg: string) -> noreturn {
+        if !slice.startsWith(msg, "error: ") or !slice.endsWith(msg, "\n") { fail(msg); }
+        writeStderr(msg);
+        process.exit(1);
     }
 
     fail :: (msg: string) -> noreturn {
@@ -493,20 +543,17 @@ driver_cli :: scope {
         return slice.equal(optFlag, "-O0") or slice.equal(optFlag, "-O1");
     }
 
-    // `path:line:col` of the `@section` of `storage` in module `modId`.
-    private sectionSite :: (graph: *imports.ProgramGraph, modId: u32, storage: ast.StorageAttrs) -> ?string {
+    private sectionSite :: (graph: *imports.ProgramGraph, modId: u32, storage: ast.StorageAttrs) -> ?llvm_debug.SectionSite {
         sp := storage.section_span ?? return null;
-        path := graph.modules.items[modId].path;
-        buf := List(u8).withCapacity(path.len + 24);
-        ir_types.appendStr(*buf, path);
-        buf.append(':');
-        ir_types.appendU32(*buf, sp.line);
-        buf.append(':');
-        ir_types.appendU32(*buf, sp.col);
-        return buf.items;
+        return llvm_debug.SectionSite{
+            path = graph.modules.items[modId].path,
+            source = graph.modules.items[modId].source,
+            start = sp.start,
+            end = sp.end(),
+        };
     }
 
-    private funcSectionSite :: (graph: *imports.ProgramGraph, f: sema_ctx.FuncInfo) -> ?string {
+    private funcSectionSite :: (graph: *imports.ProgramGraph, f: sema_ctx.FuncInfo) -> ?llvm_debug.SectionSite {
         if f.sourceModId == null { return null; }
         tree := *graph.modules.items[f.modId].tree;
         match tree.nodes.items[f.nodeId].data {
@@ -515,7 +562,7 @@ driver_cli :: scope {
         }
     }
 
-    private globalSectionSite :: (graph: *imports.ProgramGraph, g: sema_ctx.GlobalInfo) -> ?string {
+    private globalSectionSite :: (graph: *imports.ProgramGraph, g: sema_ctx.GlobalInfo) -> ?llvm_debug.SectionSite {
         if g.sourceName == null { return null; }
         tree := *graph.modules.items[g.modId].tree;
         match tree.nodes.items[g.nodeId].data {
@@ -888,7 +935,7 @@ driver_cli :: scope {
         }
         if tgt.os == .macos and tgt.sysroot == null {
             inline if @host.os != .macos {
-                return cimport.ZigLibc{ zigPath = z, triple = zigTargetTriple(tgt, explicitTarget), layout = .darwin };
+                return cimport.ZigLibc{ zigPath = z, triple = tgt.triple, layout = .darwin };
             }
         }
         return null;
@@ -1144,6 +1191,7 @@ driver_cli :: scope {
                 ownedArgs.append(a);
                 cargs.append(a);
             }
+            if hasCpp { cargs.append("-lc++"); }
             appendLinkArgs(*cargs, *ownedArgs, "-L", libPaths, "");
             appendLinkArgs(*cargs, *ownedArgs, "-l", libraries, "");
             if tgt.os == .macos {
@@ -1155,6 +1203,14 @@ driver_cli :: scope {
                 }
             }
             appendSplitLinkFlags(*cargs, flags);
+            // zig cc opens all its input objects at once. Let the linker
+            // inherit a higher soft limit and restore it before post-link.
+            limit : u64 = 1 << 20;
+            inline if @host.os == .macos { limit = 10240; } // OPEN_MAX
+            saved := raiseSoftLimit(RLIMIT_NOFILE, limit);
+            defer {
+                if old := saved { _ = setLimit(RLIMIT_NOFILE, *old); }
+            }
             return runLinkArgv(cargs.items);
         }
 
@@ -1181,6 +1237,12 @@ driver_cli :: scope {
             if explicitTarget {
                 cargs.append("-target");
                 cargs.append(tgt.triple);
+                if tgt.os == .macos and tgt.sysroot == null {
+                    if sdk := cimport.resolveAppleSdk(.macosx, tmpSeq) {
+                        cargs.append("-isysroot");
+                        cargs.append(sdk);
+                    }
+                }
             }
             if tgt.os == .linux and !hasStaticLinkFlag(flags) {
                 cargs.append("-rdynamic");
@@ -3701,7 +3763,7 @@ driver_cli :: scope {
         graph := imports.ProgramGraph{ target = impTarget };
         match loadRes {
             case .ok: |g| { graph = g; }
-            case .err: |msg| fail(msg);
+            case .err: |msg| failCompilation(msg);
         }
         timer.record("imports");
 
@@ -3731,13 +3793,10 @@ driver_cli :: scope {
         compileStartNs := monoNowNs();
 
         timer.mark();
-        lowRes := lowerWithSizedStack(*graph);
-        low := match lowRes {
-            case .ok: |lp| lp;
-            case .err: |msg| fail(msg);
-        };
+        low := lowerForCli(*graph);
         timer.record("lower");
 
+        flushWarnings(*graph);
         if opts.listOnly {
             listed : i64 = 0;
             lineBuf := List(u8).withCapacity(128);
@@ -4246,7 +4305,10 @@ driver_cli :: scope {
             fail("usage: sx-boot <ir-bin|ir-dump|ir|emit-ll|asm|build-native|build|run|test|lsp|--batch|--version> [options]");
         }
 
-        exePath : ?string = args[0];
+        exePath := cimport.executablePath();
+        defer {
+            if path := exePath { mem.free(context.allocator, path); }
+        }
         cmdArg := args[1];
 
         if slice.equal(cmdArg, "--version") or slice.equal(cmdArg, "-V") {
@@ -4300,7 +4362,7 @@ driver_cli :: scope {
         rawTarget : ?string = null;
         rawCpu : ?string = null;
         rawFeatures : ?string = null;
-        optFlag := "-O0";
+        rawOpt : ?string = null;
         emitObj := false;
         compileOnly := false;
         useCache := true;
@@ -4361,9 +4423,9 @@ driver_cli :: scope {
             } else if slice.equal(a, "--opt") {
                 if i + 1 >= args.len { fail("--opt requires a level (0/1/2/3/none/less/default/aggressive)"); }
                 i += 1;
-                optFlag = parseOptValue(args[i]) ?? fail(concat("invalid --opt value: ", args[i]));
+                rawOpt = parseOptValue(args[i]) ?? fail(concat("invalid --opt value: ", args[i]));
             } else if slice.equal(a, "-O0") or slice.equal(a, "-O1") or slice.equal(a, "-O2") or slice.equal(a, "-O3") {
-                optFlag = a;
+                rawOpt = a;
             } else if slice.equal(a, "--emit-obj") {
                 emitObj = true;
             } else if slice.equal(a, "--compile-only") {
@@ -4493,6 +4555,8 @@ driver_cli :: scope {
         if compileOnly and cmd != .build and cmd != .run {
             fail("--compile-only is only supported for build and run");
         }
+        // With no `--opt`, `build` compiles at `-O2`, and `--emit-obj` keeps its DWARF at `-O0`.
+        optFlag := rawOpt ?? (if cmd == .build and !emitObj then "-O2" else "-O0");
 
         srcPath := inPath ?? fail("missing input .sx file");
         if cmd == .run {
@@ -4517,18 +4581,18 @@ driver_cli :: scope {
         usesLlvm := cmd == .emit_ll or cmd == .ir or cmd == .assembly or ((cmd == .build or cmd == .run) and chosenBackend == .llvm);
         chosenArch : Arch = .arm64;
         tripleStr := rawTarget ?? llvm_target.hostDefaultTriple();
-        archOnly := false;
+        namedNative := false;
         if cmd == .ir_dump or cmd == .ir_bin {
             if rawTarget == null {
                 if a := arch {
                     tripleStr = archTriple(a);
-                    archOnly = true;
+                    namedNative = true;
                 }
             }
         } else if !usesLlvm {
             chosenArch = if cmd == .build_native then arch ?? fail("build-native requires --arch <arm64|x86_64>") else arch ?? hostNativeArch();
             tripleStr = archTriple(chosenArch);
-            archOnly = true;
+            namedNative = cmd == .build_native or backend != null or arch != null;
         }
         tgt := resolveTarget(tripleStr, rawCpu, rawFeatures, tmpSeq);
         defer tgt.deinit();
@@ -4550,8 +4614,10 @@ driver_cli :: scope {
         }
         impTarget := imports.targetFromLlvm(*tgt);
         impTarget.zigLibc = zigLibcFor(linkZig, *tgt, rawTarget != null);
-        // The Linux target of the native backend, which `--arch` alone names, has no error traces.
-        if !archOnly {
+        // A native target that `build-native`, `--arch` or `--backend native` names records no
+        // error trace: the native backend links no trace runtime. A `run` that picks the native
+        // backend itself records error traces, and goes to LLVM when the program needs that runtime.
+        if !namedNative {
             impTarget.errorTraces = !llvm_target.isFreestanding(*tgt) and isDebugOpt(optFlag);
         }
         impTarget.safety = isDebugOpt(optFlag);
@@ -4562,16 +4628,15 @@ driver_cli :: scope {
         graph := imports.ProgramGraph{ target = impTarget };
         match loadRes {
             case .ok: |g| { graph = g; }
-            case .err: |msg| fail(msg);
+            case .err: |msg| failCompilation(msg);
         }
         timer.record("imports");
 
         timer.mark();
-        lowRes := lowerWithSizedStack(*graph);
-        low := match lowRes {
-            case .ok: |lp| lp;
-            case .err: |msg| fail(msg);
-        };
+        low := lowerForCli(*graph);
+        if cmd == .ir_bin or cmd == .ir_dump or cmd == .build_native {
+            flushWarnings(*graph);
+        }
 
         bytes := ir_ser.encodeModule(low.irMod);
         defer bytes.deinit();
@@ -4598,6 +4663,7 @@ driver_cli :: scope {
             dbg := buildDebugContext(*graph, *low, optFlag);
             defer dbg.deinit();
             llText := optimizeLl(compileToLl(*decoded, *tgt, *dbg), optFlag, tmpSeq);
+            flushWarnings(*graph);
             writeStdout(llText);
             return;
         }
@@ -4607,6 +4673,7 @@ driver_cli :: scope {
             dbg := buildDebugContext(*graph, *low, optFlag);
             defer dbg.deinit();
             llText := optimizeLl(compileToLl(*decoded, *tgt, *dbg), optFlag, tmpSeq);
+            flushWarnings(*graph);
             fs.writeFile(dstPath, llText) catch fail(concat("cannot write ", dstPath));
             return;
         }
@@ -4628,6 +4695,7 @@ driver_cli :: scope {
             if errMsg := compileLlToObj(*decoded, *tgt, *dbg, rawTarget != null, optFlag, asmOut, true, tmpSeq) {
                 fail(errMsg);
             }
+            flushWarnings(*graph);
             writeStderr(concat("emitted: ", concat(asmOut, "\n")));
             return;
         }
@@ -4681,6 +4749,7 @@ driver_cli :: scope {
                 }
                 timer.record("emit");
                 timer.printAll();
+                flushWarnings(*graph);
                 writeStderr(concat("compiled: ", concat(objOut, "\n")));
                 return;
             }
@@ -4707,10 +4776,12 @@ driver_cli :: scope {
                 if o := ownedOut { mem.free(context.allocator, o); }
             }
             writeBuildFlags(low.ctx, *buildFlags, *linkOpts);
+            tgt.macosBundle = tgt.os == .macos and low.ctx.getBuildOptString("bundlePath") != null;
             if chosenBackend == .native {
                 if emitObj {
                     fail("native backend does not support --emit-obj; use --backend llvm");
                 }
+                flushWarnings(*graph);
                 runNativeBuild(*decoded, *graph, *low, chosenArch, dstPath, impTarget.triple, *linkOpts, tmpSeq);
                 return;
             }
@@ -4773,6 +4844,7 @@ driver_cli :: scope {
             postErr := runPostLinkWithSizedStack(*low, dstPath, dstPath, tgt.triple, compiledC.objPaths.items, hooks, true);
             cimport.cleanupObjects(*hookCtx.emittedObjs);
             cimport.cleanupCompiledObjects(*compiledC);
+            flushWarnings(*graph);
             if errMsg := postErr {
                 cimport.removeFile(dstPath);
                 fail(errMsg);
@@ -4813,6 +4885,7 @@ driver_cli :: scope {
             null,
             tmpSeq,
         );
+        flushWarnings(*graph);
         if compileOnly {
             cimport.removeFile(tmpBin);
             mem.free(context.allocator, tmpBin);

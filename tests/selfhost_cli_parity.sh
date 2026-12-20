@@ -333,6 +333,13 @@ boot_run_matches_sx "run host cpu" "$CPU_EX"
 boot_run_matches_sx "run --cpu generic" --cpu generic "$CPU_EX"
 boot_run_matches_sx "run --features" --cpu generic --features "$CRC_FEATURE" "$CPU_EX"
 
+# Keep the C and assembly objects in the cache while the feature changes.
+c_cpu=examples/cimport/the-c-and-assembly-sources-use-the-target-cpu.sx
+if [ "$ARCH" = arm64 ]; then feature=crc; else feature=sse4.2; fi
+for sign in - + -; do
+    boot_run_matches_sx "C and assembly $sign$feature" --cpu generic --features "$sign$feature" "$c_cpu"
+done
+
 cat > "$WORK/host_cpu.sx" << 'EOF'
 @import "modules/std.sx";
 @import "modules/std/target.sx";
@@ -385,6 +392,10 @@ boot_run_matches_sx "run named-import @run" "$WORK/run_marker/named.sx"
 echo "selfhost_cli_parity: run --cpu/--features + ir-bin host target + @run delimiter OK"
 
 # 6. Verify `sx-boot test` (--list, --filter, directory walk, pass/skip, and fail).
+# Concurrent reference builds remove their empty .sx-tmp directory. Keep
+# test binaries in a private working directory until their link finishes.
+(
+cd "$WORK"
 mkdir -p "$WORK/test_suite/sub"
 cat > "$WORK/test_suite/pass_suite.sx" << 'EOF'
 @import "modules/std.sx";
@@ -451,17 +462,17 @@ if [ "$filt_cnt" -ne 2 ]; then
     exit 1
 fi
 pass_out="$(CLANG="$CLANG_BIN" "$WORK/sx-boot" test "$WORK/test_suite/pass_suite.sx" 2>&1)"
-printf '%s\n' "$pass_out" | grep -q "2 passed · 2 skipped"
+grep -q "2 passed · 2 skipped" <<<"$pass_out"
 set +e
 fail_out="$(CLANG="$CLANG_BIN" "$WORK/sx-boot" test "$WORK/test_suite/sub/fail_suite.sx" 2>&1)"
 fail_rc=$?
 set -e
-if [ "$fail_rc" -eq 0 ] || ! printf '%s\n' "$fail_out" | grep -q "1 passed · 4 failed" \
-   || ! printf '%s\n' "$fail_out" | grep -q "CRASH exits two" \
-   || ! printf '%s\n' "$fail_out" | grep -q "worker exited with code 2" \
-   || ! printf '%s\n' "$fail_out" | grep -q "CRASH exits zero" \
-   || ! printf '%s\n' "$fail_out" | grep -q "worker exited with code 0" \
-   || printf '%s\n' "$fail_out" | grep -q "SKIP"; then
+if [ "$fail_rc" -eq 0 ] || ! grep -q "1 passed · 4 failed" <<<"$fail_out" \
+   || ! grep -q "CRASH exits two" <<<"$fail_out" \
+   || ! grep -q "worker exited with code 2" <<<"$fail_out" \
+   || ! grep -q "CRASH exits zero" <<<"$fail_out" \
+   || ! grep -q "worker exited with code 0" <<<"$fail_out" \
+   || grep "SKIP" >/dev/null <<<"$fail_out"; then
     echo "FAIL [test fail_suite]: rc=$fail_rc out=$fail_out" >&2
     exit 1
 fi
@@ -470,18 +481,18 @@ if CLANG="$CLANG_BIN" "$WORK/sx-boot" test --filter "does_not_exist_xyz" "$WORK/
     exit 1
 fi
 time_out="$(CLANG="$CLANG_BIN" "$WORK/sx-boot" test --time "$WORK/test_suite/pass_suite.sx" 2>&1)"
-if ! printf '%s\n' "$time_out" | grep -q "cache: " \
-   || ! printf '%s\n' "$time_out" | grep -q "✓ Compiled " \
-   || ! printf '%s\n' "$time_out" | grep -q -- "--- timing ---" \
-   || ! printf '%s\n' "$time_out" | grep -q "total"; then
+if ! grep -q "cache: " <<<"$time_out" \
+   || ! grep -q "✓ Compiled " <<<"$time_out" \
+   || ! grep -q -- "--- timing ---" <<<"$time_out" \
+   || ! grep -q "total" <<<"$time_out"; then
     echo "FAIL [test --time]: out=$time_out" >&2
     exit 1
 fi
 help_out="$("$WORK/sx-boot" test --help 2>&1)"
-if ! printf '%s\n' "$help_out" | grep -q "Targeting & filtering:" \
-   || ! printf '%s\n' "$help_out" | grep -q -- "--emit-obj" \
-   || ! printf '%s\n' "$help_out" | grep -q -- "--time" \
-   || printf '%s\n' "$help_out" | grep -q -- "--cpu"; then
+if ! grep -q "Targeting & filtering:" <<<"$help_out" \
+   || ! grep -q -- "--emit-obj" <<<"$help_out" \
+   || ! grep -q -- "--time" <<<"$help_out" \
+   || grep -q -- "--cpu" <<<"$help_out"; then
     echo "FAIL [test --help]: out=$help_out" >&2
     exit 1
 fi
@@ -501,13 +512,14 @@ ct_trace_out="$("$WORK/sx-boot" test --verbose "$WORK/test_suite/ct_trace.sx" 2>
 ct_trace_rc=$?
 set -e
 if [ "$ct_trace_rc" -eq 0 ] \
-   || ! printf '%s\n' "$ct_trace_out" | grep -q "error return trace (most recent call last):" \
-   || ! printf '%s\n' "$ct_trace_out" | grep -q "expect at test.sx:" \
-   || ! printf '%s\n' "$ct_trace_out" | grep -q "helper at ct_trace.sx:" \
-   || ! printf '%s\n' "$ct_trace_out" | grep -q "__sx_test_body_0 at ct_trace.sx:"; then
+   || ! grep -q "error return trace (most recent call last):" <<<"$ct_trace_out" \
+   || ! grep -q "expect at test.sx:" <<<"$ct_trace_out" \
+   || ! grep -q "helper at ct_trace.sx:" <<<"$ct_trace_out" \
+   || ! grep -q "__sx_test_body_0 at ct_trace.sx:" <<<"$ct_trace_out"; then
     echo "FAIL [test comptime trace]: rc=$ct_trace_rc out=$ct_trace_out" >&2
     exit 1
 fi
+)
 mkdir -p "$WORK/pkg_suite/left" "$WORK/pkg_suite/right" "$WORK/pkg_tmp"
 cat > "$WORK/pkg_suite/left/a.sx" << 'EOF'
 @import "modules/std.sx";
@@ -524,15 +536,15 @@ pkg_all_out="$(cd "$WORK/pkg_suite" && TMPDIR="$WORK/pkg_tmp" CLANG="$CLANG_BIN"
 pkg_all_rc=$?
 set -e
 if [ "$pkg_all_rc" -eq 0 ] \
-   || ! printf '%s\n' "$pkg_all_out" | grep -q "Compiled left/a.sx" \
-   || ! printf '%s\n' "$pkg_all_out" | grep -q "Compiled right/b.sx" \
-   || ! printf '%s\n' "$pkg_all_out" | grep -q "2 packages: 3 passed · 1 failed · 1 skipped" \
+   || ! grep -q "Compiled left/a.sx" <<<"$pkg_all_out" \
+   || ! grep -q "Compiled right/b.sx" <<<"$pkg_all_out" \
+   || ! grep -q "2 packages: 3 passed · 1 failed · 1 skipped" <<<"$pkg_all_out" \
    || [ -n "$(ls -A "$WORK/pkg_tmp")" ]; then
     echo "FAIL [test packages]: rc=$pkg_all_rc tmp='$(ls -A "$WORK/pkg_tmp")' out=$pkg_all_out" >&2
     exit 1
 fi
 pkg_filt_out="$(cd "$WORK/pkg_suite" && TMPDIR="$WORK/pkg_tmp" CLANG="$CLANG_BIN" "$WORK/sx-boot" test --no-cache --filter "right passes" . 2>&1)"
-if ! printf '%s\n' "$pkg_filt_out" | grep -q "2 packages: 1 passed" \
+if ! grep -q "2 packages: 1 passed" <<<"$pkg_filt_out" \
    || [ -n "$(ls -A "$WORK/pkg_tmp")" ]; then
     echo "FAIL [test packages filter]: tmp='$(ls -A "$WORK/pkg_tmp")' out=$pkg_filt_out" >&2
     exit 1
@@ -626,7 +638,7 @@ set +e
 pkg_list_empty_out="$(cd "$WORK/pkg_suite" && "$WORK/sx-boot" test --list --filter "no_such_pkg_test" . 2>&1)"
 pkg_list_empty_rc=$?
 set -e
-if [ "$pkg_list_empty_rc" -eq 0 ] || ! printf '%s\n' "$pkg_list_empty_out" | grep -q "no test matches the filter"; then
+if [ "$pkg_list_empty_rc" -eq 0 ] || ! grep -q "no test matches the filter" <<<"$pkg_list_empty_out"; then
     echo "FAIL [test packages --list empty]: rc=$pkg_list_empty_rc out=$pkg_list_empty_out" >&2
     exit 1
 fi
@@ -640,8 +652,8 @@ pkg_broken_out="$(cd "$WORK/pkg_suite" && TMPDIR="$WORK/pkg_tmp" CLANG="$CLANG_B
 pkg_broken_rc=$?
 set -e
 if [ "$pkg_broken_rc" -eq 0 ] \
-   || ! printf '%s\n' "$pkg_broken_out" | grep -q "error: the tests of broken did not compile" \
-   || ! printf '%s\n' "$pkg_broken_out" | grep -q "not compiled" \
+   || ! grep -q "error: the tests of broken did not compile" <<<"$pkg_broken_out" \
+   || ! grep -q "not compiled" <<<"$pkg_broken_out" \
    || [ -n "$(ls -A "$WORK/pkg_tmp")" ]; then
     echo "FAIL [test packages compile error]: rc=$pkg_broken_rc tmp='$(ls -A "$WORK/pkg_tmp")' out=$pkg_broken_out" >&2
     exit 1
@@ -717,7 +729,7 @@ set +e
 dotted_err="$(CLANG="$CLANG_BIN" "$WORK/sx-boot" ir --opt 0 "$WORK/cimport_checks/dotted_cunit.sx" 2>&1)"
 dotted_rc=$?
 set -e
-if [ "$dotted_rc" -eq 0 ] || ! printf '%s\n' "$dotted_err" | grep -q "extern library 's.u' is not declared"; then
+if [ "$dotted_rc" -eq 0 ] || ! grep -q "extern library 's.u' is not declared" <<<"$dotted_err"; then
     echo "FAIL [cimport dotted target]: rc=$dotted_rc err=$dotted_err" >&2
     exit 1
 fi
@@ -894,7 +906,7 @@ f_zig_rc=$?
 f_boot_err="$("$WORK/shim_checks/failable_boot" 2>&1)"
 f_boot_rc=$?
 set -e
-if [ "$f_zig_rc" -ne 1 ] || [ "$f_boot_rc" -ne 1 ] || ! printf '%s\n' "$f_boot_err" | grep -q "error: unhandled error reached main"; then
+if [ "$f_zig_rc" -ne 1 ] || [ "$f_boot_rc" -ne 1 ] || ! grep -q "error: unhandled error reached main" <<<"$f_boot_err"; then
     echo "FAIL [failable main]: zig_rc=$f_zig_rc boot_rc=$f_boot_rc boot_err=$f_boot_err" >&2
     exit 1
 fi
@@ -1099,7 +1111,7 @@ if [ "$rco_zig_rc" -ne 0 ] || [ -n "$rco_zig_out" ] || [ "$rco_boot_rc" -ne 0 ] 
     echo "FAIL [run --compile-only]: zig=($rco_zig_rc,'$rco_zig_out') boot=($rco_boot_rc,'$rco_boot_out') tmp='$(ls -A "$WORK/flag_checks/run_co_tmp")'" >&2
     exit 1
 fi
-if [ "$re_rc" -eq 0 ] || ! printf '%s\n' "$re_out" | grep -q -- "--emit-obj"; then
+if [ "$re_rc" -eq 0 ] || ! grep -q -- "--emit-obj" <<<"$re_out"; then
     echo "FAIL [unsupported --emit-obj]: run=($re_rc,'$re_out')" >&2
     exit 1
 fi
@@ -1198,7 +1210,7 @@ refusal_case() {
     bo="$(cd "$dir" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build "$@" 2>&1)"
     br=$?
     set -e
-    if [ "$zr" -eq 0 ] || [ "$br" -eq 0 ] || ! printf '%s\n' "$zo" | grep -qF -- "$want" || ! printf '%s\n' "$bo" | grep -qF -- "$want"; then
+    if [ "$zr" -eq 0 ] || [ "$br" -eq 0 ] || ! grep -qF -- "$want" <<<"$zo" || ! grep -qF -- "$want" <<<"$bo"; then
         echo "FAIL [refusal $label]: sx=($zr,'$zo') sx-boot=($br,'$bo')" >&2
         exit 1
     fi
@@ -1359,7 +1371,7 @@ EOF
     (cd "$WORK/bundle_checks/boot" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build "${BFLAGS[@]}" ../app.sx -o check >/dev/null 2>&1)
     zig_files="$(cd "$WORK/bundle_checks/zig" && find Check.app -type f | sort)"
     boot_files="$(cd "$WORK/bundle_checks/boot" && find Check.app -type f | sort)"
-    if [ "$boot_files" != "$zig_files" ] || ! printf '%s\n' "$boot_files" | grep -qx "Check.app/Contents/MacOS/check"; then
+    if [ "$boot_files" != "$zig_files" ] || ! grep -qx "Check.app/Contents/MacOS/check" <<<"$boot_files"; then
         echo "FAIL [bundle layout]: sx='$zig_files' sx-boot='$boot_files'" >&2
         exit 1
     fi
@@ -1525,7 +1537,7 @@ EOF
     wasm_run_out="$("$WORK/sx-boot" run --target wasm "$WORK/wasm_checks/ret7.sx" 2>&1)"
     wasm_run_rc=$?
     set -e
-    if [ "$wasm_run_rc" -eq 0 ] || ! printf '%s\n' "$wasm_run_out" | grep -qF "'run' is not supported for wasm targets"; then
+    if [ "$wasm_run_rc" -eq 0 ] || ! grep -qF "'run' is not supported for wasm targets" <<<"$wasm_run_out"; then
         echo "FAIL [wasm run refusal]: rc=$wasm_run_rc out='$wasm_run_out'" >&2
         exit 1
     fi
@@ -1607,6 +1619,26 @@ EOF
             exit 1
         fi
     done
+    # At -O0 the destructor is out of line and needs zig cc's C++ runtime.
+    cat > "$WORK/self_contained/cx.h" <<'EOF'
+int cx_len(void);
+EOF
+    cat > "$WORK/self_contained/cx.cpp" <<'EOF'
+#include <string>
+extern "C" int cx_len(void) { std::string s("hello"); return (int)s.size(); }
+EOF
+    cat > "$WORK/self_contained/cx.sx" <<'EOF'
+@import c {
+    @include "cx.h";
+    @source "cx.cpp";
+};
+main :: () -> i32 { return cx_len(); }
+EOF
+    if ! (cd "$WORK/self_contained/boot" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build --opt 0 --self-contained --target linux-musl ../cx.sx -o musl-cxx > musl-cxx.log 2>&1); then
+        tail -40 "$WORK/self_contained/boot/musl-cxx.log" >&2
+        exit 1
+    fi
+    test -s "$WORK/self_contained/boot/musl-cxx"
     python3 - "$WORK/self_contained/zig" "$WORK/self_contained/boot" << 'PY'
 import os, struct, sys
 for side in sys.argv[1:]:
@@ -1625,7 +1657,7 @@ PY
     sc_bad_out="$(CLANG="$CLANG_BIN" "$WORK/sx-boot" build --self-contained --target ios-sim "$WORK/self_contained/p.sx" -o "$WORK/self_contained/ios" 2>&1)"
     sc_bad_rc=$?
     set -e
-    if [ "$sc_bad_rc" -eq 0 ] || ! printf '%s\n' "$sc_bad_out" | grep -qF -- "--self-contained supports macOS/Linux/Windows targets only"; then
+    if [ "$sc_bad_rc" -eq 0 ] || ! grep -qF -- "--self-contained supports macOS/Linux/Windows targets only" <<<"$sc_bad_out"; then
         echo "FAIL [--self-contained ios]: rc=$sc_bad_rc out='$sc_bad_out'" >&2
         exit 1
     fi
@@ -1681,8 +1713,8 @@ export SX_STDLIB_PATH="$W/library"
 
 [ "$(./sx-boot-native --version)" = "sx-boot 0.0.0" ]
 [ "$(./sx-boot-native -V)" = "sx-boot 0.0.0" ]
-./sx-boot-native ir-dump examples/basic/0010-basic-basic.sx | grep -q "func @main() -> i32 {"
-./sx-boot-native ir --opt 0 examples/basic/0010-basic-basic.sx | grep -q "define i32 @main()"
+./sx-boot-native ir-dump examples/basic/0010-basic-basic.sx | grep "func @main() -> i32 {" >/dev/null
+./sx-boot-native ir --opt 0 examples/basic/0010-basic-basic.sx | grep "define i32 @main()" >/dev/null
 
 mkdir -p "$W/rtmp"
 cat > "$W/args.sx" << 'EOF'
@@ -1730,24 +1762,24 @@ cat > "$W/ct.sx" << 'EOF'
     try test.expect(@comptime.active);
 }
 EOF
-./sx-boot-native test "$W/ct.sx" 2>&1 | grep -q "1 passed (comptime)"
+./sx-boot-native test "$W/ct.sx" 2>&1 | grep "1 passed (comptime)" >/dev/null
 if command -v clang-22 >/dev/null 2>&1 || command -v clang >/dev/null 2>&1; then
-    ./sx-boot-native test "$W/tdir/ok.sx" 2>&1 | grep -q "1 passed · 2 skipped"
+    ./sx-boot-native test "$W/tdir/ok.sx" 2>&1 | grep "1 passed · 2 skipped" >/dev/null
     set +e
     bad_out="$(./sx-boot-native test "$W/tdir/nested/bad.sx" 2>&1)"
     brc=$?
     set -e
     [ "$brc" -ne 0 ]
-    printf '%s\n' "$bad_out" | grep -q "0 passed · 2 failed"
-    printf '%s\n' "$bad_out" | grep -q "CRASH bad exit2"
+    grep -q "0 passed · 2 failed" <<<"$bad_out"
+    grep -q "CRASH bad exit2" <<<"$bad_out"
     set +e
     pkg_native_out="$(./sx-boot-native test --no-cache "$W/tdir" 2>&1)"
     pnrc=$?
     set -e
     [ "$pnrc" -ne 0 ]
-    printf '%s\n' "$pkg_native_out" | grep -q "Compiled tdir/ok.sx"
-    printf '%s\n' "$pkg_native_out" | grep -q "Compiled tdir/nested/bad.sx"
-    printf '%s\n' "$pkg_native_out" | grep -q "2 packages: 1 passed · 2 failed · 2 skipped"
+    grep -q "Compiled tdir/ok.sx" <<<"$pkg_native_out"
+    grep -q "Compiled tdir/nested/bad.sx" <<<"$pkg_native_out"
+    grep -q "2 packages: 1 passed · 2 failed · 2 skipped" <<<"$pkg_native_out"
 fi
 
 python3 - "$W/sx-boot-native" << 'PY'

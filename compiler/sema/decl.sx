@@ -537,7 +537,7 @@ sema_decl :: scope {
         if ta := typeAnnot {
             ctx.setErrAt(modId, ta, concat("'", concat(gName, "' cannot be declared 'void' — a variable holds a value")));
         } else {
-            ctx.setErrAt(modId, initExpr ?? nodeId, concat("'", concat(gName, "' cannot bind 'void' — this expression produces no value")));
+            ctx.setErrWithHelpAt(modId, initExpr ?? nodeId, concat("'", concat(gName, "' cannot bind 'void' — this expression produces no value")), "call it as a statement instead of binding its result");
         }
         return true;
     }
@@ -631,7 +631,7 @@ sema_decl :: scope {
                 }
                 if isRunInit {
                     if !canDeferType or ctx.inModuleExpansion {
-                        cv := sema_ct.evalRunGlobalInitMayDefer(ctx, modId, scopeId, runInner, false);
+                        cv := sema_ct.evalRunGlobalInitMayDefer(ctx, modId, scopeId, runInner, false, gName);
                         if ctx.hasErr() {
                             ctx.inGlobalTypeInfer = savedGlobalInfer;
                             return null;
@@ -779,7 +779,7 @@ sema_decl :: scope {
         if ivNode := initExpr {
             match tree.nodes.items[ivNode].data {
                 case .comptime_expr: |inner| {
-                    _ = sema_ct.evalRunGlobalInitMayDefer(ctx, modId, scopeId, inner, false);
+                    _ = sema_ct.evalRunGlobalInitMayDefer(ctx, modId, scopeId, inner, false, gName);
                     if ctx.hasErr() { return false; }
                     if sema_open_set.hasDeferredRun(ctx, modId, inner) {
                         deferredRun = true;
@@ -792,7 +792,7 @@ sema_decl :: scope {
                 initConst = sir.ConstVal{ tag = .zeroinit };
             } else {
                 ctx.contextWaitHit = false;
-                probe := beginEscapeProbe(ctx);
+                probe := beginEscapeProbe(ctx, gName);
                 built := buildGlobalInit(ctx, modId, scopeId, ivNode, gTy);
                 if !endEscapeProbe(ctx, probe, constBuilt(built) and (!isConst or isArrayLiteral(tree, ivNode))) { return false; }
                 match built {
@@ -817,7 +817,7 @@ sema_decl :: scope {
             }
         } else {
             ctx.contextWaitHit = false;
-            probe := beginEscapeProbe(ctx);
+            probe := beginEscapeProbe(ctx, gName);
             built := tryBuildConstDefault(ctx, gTy);
             if !endEscapeProbe(ctx, probe, constBuilt(built)) { return false; }
             match built {
@@ -875,7 +875,7 @@ sema_decl :: scope {
                 cv := sema_ctx.ComptimeVal.none;
                 match tree.nodes.items[ivNode].data {
                     case .comptime_expr: |inner| {
-                        cv = sema_ct.evalRunGlobalInitMayDefer(ctx, ag.modId, ag.scopeId, inner, false);
+                        cv = sema_ct.evalRunGlobalInitMayDefer(ctx, ag.modId, ag.scopeId, inner, false, vd.name);
                     }
                     else: {
                         cv = sema_ct.evalConstInDeclScope(ctx, ag.modId, ag.scopeId, ivNode, *emptySub);
@@ -921,7 +921,7 @@ sema_decl :: scope {
                 if ivNode := vd.value {
                     match tree.nodes.items[ivNode].data {
                         case .comptime_expr: |inner| {
-                            _ = sema_ct.evalRunGlobalInitMayDefer(ctx, ag.modId, ag.scopeId, inner, false);
+                            _ = sema_ct.evalRunGlobalInitMayDefer(ctx, ag.modId, ag.scopeId, inner, false, vd.name);
                             if ctx.hasErr() { return; }
                             if sema_open_set.hasDeferredRun(ctx, ag.modId, inner) {
                                 deferredRun = true;
@@ -933,7 +933,7 @@ sema_decl :: scope {
                     if deferredRun {
                         initConst = sir.ConstVal{ tag = .zeroinit };
                     } else {
-                        probe := beginEscapeProbe(ctx);
+                        probe := beginEscapeProbe(ctx, vd.name);
                         built := buildGlobalInit(ctx, ag.modId, ag.scopeId, ivNode, gTy);
                         if !endEscapeProbe(ctx, probe, constBuilt(built)) { return; }
                         match built {
@@ -951,7 +951,7 @@ sema_decl :: scope {
                         }
                     }
                 } else {
-                    probe := beginEscapeProbe(ctx);
+                    probe := beginEscapeProbe(ctx, vd.name);
                     built := tryBuildConstDefault(ctx, gTy);
                     if !endEscapeProbe(ctx, probe, constBuilt(built)) { return; }
                     match built {
@@ -1159,12 +1159,11 @@ sema_decl :: scope {
         }
     }
 
-    // Whether a value of union `ty` can leave compile time. Its bytes do not
-    // say which member is live, so no member may hold an address, and for a
-    // target whose pointer width is not the compiler's, no member may be laid
-    // out by the pointer width.
-    private checkUnionEscape :: (ctx: *sema_ctx.SemaCtx, ty: u32) -> bool {
-        tt := *ctx.irMod.types;
+    // Why a value of union `ty` cannot leave compile time, or null when it
+    // can. Its bytes do not say which member is live, so no member may hold
+    // an address, and for a target whose pointer width is not the compiler's,
+    // no member may be laid out by the pointer width.
+    unionEscapeReason :: (tt: *ir_types.TypeTable, ty: u32) -> ?string {
         tr := tt.types.items[ty];
         widthDiffers := (tt.pointerSize as i64) != @host.pointerSize;
         fi : i64 = 0;
@@ -1175,8 +1174,7 @@ sema_decl :: scope {
             addrVis.deinit();
             if holds {
                 fname := tt.getString(tr.fields.items[fi].name);
-                ctx.setErr(concat("escape: a '", concat(tt.formatTypeName(ty), concat("' value cannot leave compile time: its member '", concat(fname, "' may hold an address, and the value does not say which member is live")))));
-                return false;
+                return concat("escape: a '", concat(tt.formatTypeName(ty), concat("' value cannot leave compile time: its member '", concat(fname, "' may hold an address, and the value does not say which member is live"))));
             }
             if widthDiffers {
                 widthVis := List(u32){};
@@ -1184,26 +1182,37 @@ sema_decl :: scope {
                 widthVis.deinit();
                 if follows {
                     fname := tt.getString(tr.fields.items[fi].name);
-                    ctx.setErr(concat("escape: a '", concat(tt.formatTypeName(ty), concat("' value cannot leave compile time: its member '", concat(fname, "' is laid out by the pointer width, which differs between the compiler and the target, and the value does not say which member is live")))));
-                    return false;
+                    return concat("escape: a '", concat(tt.formatTypeName(ty), concat("' value cannot leave compile time: its member '", concat(fname, "' is laid out by the pointer width, which differs between the compiler and the target, and the value does not say which member is live"))));
                 }
             }
             fi += 1;
+        }
+        return null;
+    }
+
+    private checkUnionEscape :: (ctx: *sema_ctx.SemaCtx, ty: u32) -> bool {
+        if reason := unionEscapeReason(*ctx.irMod.types, ty) {
+            if name := ctx.escapeProbeName {
+                ctx.setGlobalInitErr(name, reason);
+            } else {
+                ctx.setErr(reason);
+            }
+            return false;
         }
         return true;
     }
 
     private EscapeProbe :: struct {
-        active: bool;
+        name: ?string;
         reached: bool;
         unions: List(u32);
     }
 
     // Starts the escape probe of the initializer of a global, and gives the
     // probe of the enclosing build.
-    private beginEscapeProbe :: (ctx: *sema_ctx.SemaCtx) -> EscapeProbe {
-        outer := EscapeProbe{ active = ctx.escapeProbeActive, reached = ctx.escapeProbeReached, unions = ctx.escapeProbeUnions };
-        ctx.escapeProbeActive = true;
+    private beginEscapeProbe :: (ctx: *sema_ctx.SemaCtx, name: string) -> EscapeProbe {
+        outer := EscapeProbe{ name = ctx.escapeProbeName, reached = ctx.escapeProbeReached, unions = ctx.escapeProbeUnions };
+        ctx.escapeProbeName = name;
         ctx.escapeProbeReached = false;
         ctx.escapeProbeUnions = List(u32){};
         return outer;
@@ -1223,25 +1232,25 @@ sema_decl :: scope {
             }
         }
         ctx.escapeProbeUnions.deinit();
-        ctx.escapeProbeActive = outer.active;
+        ctx.escapeProbeName = outer.name;
         ctx.escapeProbeReached = outer.reached;
         ctx.escapeProbeUnions = outer.unions;
         return ok;
     }
 
     private markCompileTimePart :: (ctx: *sema_ctx.SemaCtx) {
-        if ctx.escapeProbeActive { ctx.escapeProbeReached = true; }
+        if ctx.escapeProbeName != null { ctx.escapeProbeReached = true; }
     }
 
     private recordUnionValue :: (ctx: *sema_ctx.SemaCtx, ty: u32) {
-        if !ctx.escapeProbeActive or hasU32Visited(*ctx.escapeProbeUnions, ty) { return; }
+        if ctx.escapeProbeName == null or hasU32Visited(*ctx.escapeProbeUnions, ty) { return; }
         ctx.escapeProbeUnions.append(ty);
     }
 
     // Records the unions that a zero `ty` value holds: those its struct
     // fields and array elements hold. A zero optional holds no value.
     private recordZeroUnions :: (ctx: *sema_ctx.SemaCtx, ty: u32) {
-        if !ctx.escapeProbeActive { return; }
+        if ctx.escapeProbeName == null { return; }
         tr := ctx.irMod.types.types.items[ty];
         match tr.kind {
             case .union_ty: recordUnionValue(ctx, ty);
@@ -2110,7 +2119,7 @@ sema_decl :: scope {
                             }
                         }
                     }
-                } else if tt.kindOf(ty) == .array or tt.kindOf(ty) == .struct_ty {
+                } else if tt.kindOf(ty) == .array or tt.kindOf(ty) == .struct_ty or tt.kindOf(ty) == .union_ty {
                     nm := tree.identifiers.items[idIdx].name;
                     if d := sema_types.resolveDeclName(ctx, scopeId, nm, false) {
                         if fd := sema_types.followDeclAlias(ctx, d) {
@@ -2122,7 +2131,15 @@ sema_decl :: scope {
                                     match ftree.nodes.items[fd.nodeId].data {
                                         case .const_decl: |cdIdx| {
                                             cd := ftree.constDecls.items[cdIdx];
-                                            res = tryBuildConstAggregateWithSubst(ctx, fd.modId, fd.scopeId, cd.value, ty, *emptySub);
+                                            sameType := true;
+                                            if tt.kindOf(ty) == .union_ty {
+                                                if ta := cd.type_annotation {
+                                                    sameType = sema_types.resolveConcreteType(ctx, fd.modId, fd.scopeId, ta, *emptySub) == ty;
+                                                }
+                                            }
+                                            if sameType {
+                                                res = tryBuildConstAggregateWithSubst(ctx, fd.modId, fd.scopeId, cd.value, ty, *emptySub);
+                                            }
                                         }
                                         else: {}
                                     }
@@ -2350,7 +2367,7 @@ sema_decl :: scope {
                         fin := tree.fieldInits.items[sl.field_inits.start + ii];
                         if fin.name != null and !fin.was_shorthand {
                             if sp := fin.name_span {
-                                ctx.setErrAtLoc(modId, sp.line, sp.col, "cannot use a named field initializer in an array literal");
+                                ctx.setErrAtSpan(modId, sp, "cannot use a named field initializer in an array literal");
                             } else {
                                 ctx.setErrAt(modId, fin.value, "cannot use a named field initializer in an array literal");
                             }
@@ -3595,9 +3612,7 @@ sema_decl :: scope {
                         }
                         if slice.equal(nm, "@simdMask") and ca.args.len == 1 {
                             if lt := inferExprWithParams(ctx, modId, scopeId, tree.nodeIds.items[ca.args.start], subst, pNames, pTys, visiting) {
-                                if ctx.irMod.types.kindOf(lt) == .vector {
-                                    return ctx.irMod.types.internInt(ctx.irMod.types.types.items[lt].count as u8, false);
-                                }
+                                return sema_call.simdMaskType(ctx, modId, tree.nodeIds.items[ca.args.start], lt);
                             }
                             return null;
                         }
@@ -4370,7 +4385,7 @@ sema_decl :: scope {
 
     ensureFunction :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, fnNodeId: ast.NodeId, subst: *sema_ctx.TypeSubst, overrideName: ?string) -> ?u32 {
         noPack : [0]u32 = .[];
-        return ensureFunctionWithPack(ctx, modId, scopeId, fnNodeId, subst, noPack[0..0], overrideName, modId, fnNodeId);
+        return ensureFunctionWithPack(ctx, modId, scopeId, fnNodeId, subst, noPack[0..0], overrideName, null);
     }
 
     private DeclaredFn :: struct {
@@ -4869,7 +4884,7 @@ sema_decl :: scope {
         return DeclaredFn{ fid = fid, packStartRef = packStartRef, isMain = isMain, retTyPending = retTyPending, retIsGeneric = retIsGeneric };
     }
 
-    ensureFunctionWithPack :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, fnNodeId: ast.NodeId, subst: *sema_ctx.TypeSubst, packArgTys: []u32, overrideName: ?string, callModId: u32, callNid: ast.NodeId) -> ?u32 {
+    ensureFunctionWithPack :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, fnNodeId: ast.NodeId, subst: *sema_ctx.TypeSubst, packArgTys: []u32, overrideName: ?string, call: ?sema_ctx.SourceSite) -> ?u32 {
         key := buildSubstKey(ctx, modId, fnNodeId, subst, packArgTys);
         if existing := ctx.funcByKey.get(key) {
             return existing;
@@ -4893,7 +4908,7 @@ sema_decl :: scope {
             return ensureExternFunction(ctx, modId, scopeId, fnNodeId, fd, subst, key);
         }
 
-        specId := ctx.enterSpecialization(modId, fnNodeId, fd.name, callModId, callNid) ?? return null;
+        specId := ctx.enterSpecialization(modId, fnNodeId, fd.name, call, isGenericFnDecl(tree, fd)) ?? return null;
         savedSpec := ctx.currentSpecNode;
         ctx.currentSpecNode = specId;
         defer { ctx.currentSpecNode = savedSpec; }
@@ -6796,7 +6811,7 @@ sema_decl :: scope {
         }
         savedWait := ctx.contextWaitHit;
         ctx.contextWaitHit = false;
-        probe := beginEscapeProbe(ctx);
+        probe := beginEscapeProbe(ctx, name);
         built := tryBuildConstAggregate(ctx, modId, scopeId, valNodeId, tid);
         if !endEscapeProbe(ctx, probe, constBuilt(built) and isArrayLiteral(ctx.treeOf(modId), valNodeId)) {
             ctx.contextWaitHit = savedWait;
@@ -7105,7 +7120,7 @@ sema_decl :: scope {
                                     holdsUnion := typeHoldsUnion(*ctx.irMod.types, arrTy, *unionVis);
                                     unionVis.deinit();
                                     if holdsUnion {
-                                        probe := beginEscapeProbe(ctx);
+                                        probe := beginEscapeProbe(ctx, cd.name);
                                         built := tryBuildConstAggregate(ctx, modId, scopeId, cd.value, arrTy);
                                         if !endEscapeProbe(ctx, probe, constBuilt(built)) { return; }
                                     }
@@ -7265,7 +7280,7 @@ sema_decl :: scope {
                         case .comptime_expr: |inner| {
                             if ta := cd.type_annotation {
                                 if tid := resolveDeclTypeAnnotation(ctx, modId, scopeId, ta, cd.value, *emptySub) {
-                                    _ = sema_ct.evalRunGlobalInitMayDefer(ctx, modId, scopeId, inner, false);
+                                    _ = sema_ct.evalRunGlobalInitMayDefer(ctx, modId, scopeId, inner, false, cd.name);
                                     if ctx.hasErr() { return; }
                                     if sema_open_set.hasDeferredRun(ctx, modId, inner) {
                                         sema_open_set.setDeferredRunType(ctx, modId, inner, tid);
@@ -7275,7 +7290,7 @@ sema_decl :: scope {
                                     }
                                 }
                             } else {
-                                _ = sema_ct.evalRunGlobalInitMayDefer(ctx, modId, scopeId, inner, true);
+                                _ = sema_ct.evalRunGlobalInitMayDefer(ctx, modId, scopeId, inner, true, cd.name);
                                 if ctx.hasErr() { return; }
                             }
                         }

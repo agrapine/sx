@@ -5,6 +5,7 @@
 @import "compiler/frontend/token.sx";
 @import "compiler/frontend/ast.sx";
 @import "compiler/ir/types.sx";
+@import "compiler/cpu_features.sx";
 @import "compiler/backend/llvm/target.sx";
 
 cimport :: scope {
@@ -95,7 +96,7 @@ cimport :: scope {
     // alone, so that the headers and the link name one libc.
     ZigLibc :: struct {
         zigPath: string;
-        // The `-target` of the `zig cc` link.
+        // The clang target for this libc, including the Darwin deployment version.
         triple: string;
         layout: LibcLayout;
     }
@@ -106,6 +107,7 @@ cimport :: scope {
         // Offset of d_name in Darwin 64-bit-inode struct dirent.
         private DARWIN_DIRENT_NAME_OFF : i64 : 21;
         private cRealpath :: (path: [*:0]u8, resolved: [*]u8) -> ?[*:0]u8 @extern(c.libc, "realpath$DARWIN_EXTSN");
+        private cExecutablePath :: (buf: [*]u8, size: *u32) -> i32 @extern(c.libc, "_NSGetExecutablePath");
         inline if @host.os == .macos and @host.arch == .x86_64 {
             private cOpendir :: (path: [*:0]u8) -> ?*void @extern(c.libc, "opendir$INODE64");
             private cReaddir :: (dir: *void) -> ?[*]u8 @extern(c.libc, "readdir$INODE64");
@@ -2864,6 +2866,20 @@ cimport :: scope {
         }
     }
 
+    // A PATH lookup can leave only the command name in argv[0].
+    executablePath :: () -> ?string {
+        inline if @host.os == .linux {
+            return realPathAlloc("/proc/self/exe");
+        } else {
+            buf : [1024]u8 = ---;
+            size : u32 = buf.len as u32;
+            if cExecutablePath(*buf[0], *size) != 0 { return null; }
+            n : i64 = 0;
+            while buf[n] != 0 { n += 1; }
+            return realPathAlloc(buf[0..n]);
+        }
+    }
+
     private realPathAlloc :: (path: string) -> ?string {
         z := mem.cloneZ(context.allocator, path);
         defer mem.free(context.allocator, z);
@@ -3222,6 +3238,38 @@ cimport :: scope {
         return hs.finish();
     }
 
+    private appendTargetFlags :: (tgt: *llvm_target.TargetInfo, flags: *List(string), owned: *List(string)) {
+        cpu := cpu_features.CPU_PROFILES[tgt.cpuProfile].name;
+        option := if tgt.arch == .x86_64 then
+            concat("-march=", if slice.equal(cpu, "generic") then "x86-64" else cpu)
+        else concat("-mcpu=", cpu);
+        owned.append(option);
+        flags.append(option);
+
+        // A .S source passes through both the preprocessor and the assembler.
+        i : i64 = 0;
+        while i < tgt.targetFeatures.len {
+            feature := tgt.targetFeatures.items[i];
+            value := concat(if feature.enabled then "+" else "-", feature.name);
+            owned.append(value);
+            flags.append("-Xclang");
+            flags.append("-target-feature");
+            flags.append("-Xclang");
+            flags.append(value);
+            flags.append("-Xclangas");
+            flags.append("-target-feature");
+            flags.append("-Xclangas");
+            flags.append(value);
+            i += 1;
+        }
+        // The Mach-O linker needs the local symbol to pair a compact unwind
+        // record with the frame descriptor of the function at that address.
+        if tgt.os == .macos or tgt.os == .ios {
+            flags.append("-Xclangas");
+            flags.append("-msave-temp-labels");
+        }
+    }
+
     compileSourcesForLink :: (
         units: []CImportUnit,
         tgt: *llvm_target.TargetInfo,
@@ -3329,6 +3377,7 @@ cimport :: scope {
                 compileFlags.append("-w");
                 compileFlags.append(optFlag);
                 compileFlags.append("-fno-emulated-tls");
+                appendTargetFlags(tgt, *compileFlags, *ownedFlags);
                 llvm_target.appendCCodegenFlags(tgt, *compileFlags);
             }
             baseArgv := List(string).withCapacity(u.includes.len + u.defines.len + filteredFlags.len + compileFlags.len + libcArgs.len + 8);

@@ -16,6 +16,7 @@ sema_ct :: scope {
     @import "modules/std/strconv.sx";
     @import "compiler/frontend/lexer.sx";
     @import "compiler/frontend/ast.sx";
+    @import "compiler/frontend/token.sx";
     @import "compiler/ir/sir.sx";
     @import "compiler/ir/types.sx";
     @import "compiler/imports.sx";
@@ -475,8 +476,7 @@ sema_ct :: scope {
 
     ErrLoc :: struct {
         modId: u32;
-        line: u32;
-        col: u32;
+        span: token.Span;
     }
 
     PanicSite :: struct {
@@ -1113,6 +1113,7 @@ sema_ct :: scope {
         callerModId: u32 = 0;
         callerNodeId: ?ast.NodeId = null;
         isGlobalInit: bool = false;
+        checkRunBody: bool = false;
         checkRuntimeGlobalInit: bool = false;
         cycleErr: bool = false;
         cycleErrModId: u32 = 0;
@@ -1125,6 +1126,7 @@ sema_ct :: scope {
         // folds.
         foldsConstant: bool = false;
         errSite: ?sema_ctx.SourceSite = null;
+        errHelp: ?string = null;
         errLoc: ?ErrLoc = null;
         isPanic: bool = false;
         captureBuf: ?*List(u8) = null;
@@ -1977,6 +1979,19 @@ sema_ct :: scope {
                             ei += 1;
                         }
                         return out;
+                    }
+                    if tr.kind == .union_ty {
+                        bytes := mem.allocSlice(u8, ac.elems.len);
+                        defer mem.free(context.allocator, bytes);
+                        bi : i64 = 0;
+                        while bi < ac.elems.len {
+                            match ac.elems.items[bi] {
+                                case .int_v: |b| { bytes[bi] = b as u8; }
+                                else: return EvalVal{ kind = .void_v };
+                            }
+                            bi += 1;
+                        }
+                        return self.decodeVal(bytes, ac.ty) ?? EvalVal{ kind = .void_v };
                     }
                     return EvalVal{ kind = .void_v };
                 }
@@ -3728,13 +3743,20 @@ sema_ct :: scope {
                     return v;
                 }
             }
-            out := self.makeDefaultStructVal(dstTy);
+            literal := v.braceLitSite != null;
+            out := if literal then self.makeRawStructVal(dstTy) else self.makeDefaultStructVal(dstTy);
             fields := tt.types.items[dstTy].fields;
+            supplied := List(bool){};
+            defer supplied.deinit();
+            if literal {
+                while supplied.len < fields.len { supplied.append(false); }
+            }
             cur := StructSlotCursor{};
             fi : i64 = 0;
             while fi < v.fields.len {
                 fs := v.fields.items[fi];
                 if ti := structSlotField(tt, dstTy, *cur, fs.name, fs.shorthand) {
+                    if literal { supplied.items[ti] = true; }
                     fTy := fields.items[ti].ty;
                     if from := fs.spreadTy {
                         if self.foldsConstant and !sema_decl.spreadConversionFolds(tt, from, fTy) {
@@ -3748,6 +3770,10 @@ sema_ct :: scope {
                     self.cells.items[out.fields.items[ti].cellId] = cv;
                 }
                 fi += 1;
+            }
+            if literal {
+                cell := self.allocCell(out);
+                _ = self.initCellFieldDefaultsInPlace(cell, dstTy, supplied.items, v.braceLitSite);
             }
             return out;
         }
@@ -4145,6 +4171,23 @@ sema_ct :: scope {
                                 else: { elems.append(ecv); }
                             }
                             ei += 1;
+                        }
+                        return .agg_v(self.ctx.makeAggConst(sema_ctx.AggConst{ ty = tid, elems = elems }));
+                    }
+                    // A union value is its bytes, one `int_v` for each.
+                    if tr.kind == .union_ty {
+                        if reason := sema_decl.unionEscapeReason(tt, tid) {
+                            if self.escaping { self.escapeErr = reason; }
+                            return .none;
+                        }
+                        bytes := mem.allocSlice(u8, tt.sizeOf(tid));
+                        defer mem.free(context.allocator, bytes);
+                        if !self.encodeVal(v, tid, bytes) { return .none; }
+                        elems := List(sema_ctx.ComptimeVal).withCapacity(bytes.len);
+                        bi : i64 = 0;
+                        while bi < bytes.len {
+                            elems.append(.int_v(bytes[bi]));
+                            bi += 1;
                         }
                         return .agg_v(self.ctx.makeAggConst(sema_ctx.AggConst{ ty = tid, elems = elems }));
                     }
@@ -4595,13 +4638,14 @@ sema_ct :: scope {
 
         // Builds in `cellId` the fields of struct `ty` as `ty{}` gives them:
         // each field's written default, else the default of its type.
-        initCellFieldDefaultsInPlace :: (self: *Evaluator, cellId: i64, ty: u32) -> bool {
+        initCellFieldDefaultsInPlace :: (self: *Evaluator, cellId: i64, ty: u32, supplied: []bool = .[], site: ?sema_ctx.SourceSite = null) -> bool {
             _ = self.ensureStructFieldsReady(ty);
             tt := *self.ctx.irMod.types;
             tr := tt.types.items[ty];
             siOpt := self.ctx.structInfoFor(ty);
             fi : i64 = 0;
             while fi < tr.fields.len and fi < self.cells.items[cellId].fields.len {
+                if fi < supplied.len and supplied[fi] { fi += 1; continue; }
                 fty := tr.fields.items[fi].ty;
                 fCell := self.cells.items[cellId].fields.items[fi].cellId;
                 usedDef := false;
@@ -4623,6 +4667,14 @@ sema_ct :: scope {
                     }
                 }
                 if !usedDef {
+                    if src := site {
+                        if err := sema_iface.omittedFieldError(self.ctx, ty, fi) {
+                            self.errMsg = err.msg;
+                            self.errHelp = err.help;
+                            self.errSite = src;
+                            return false;
+                        }
+                    }
                     if !self.initCellDefaultInPlace(fCell, fty) { return false; }
                 }
                 fi += 1;
@@ -4681,36 +4733,8 @@ sema_ct :: scope {
                                     }
                                     ii += 1;
                                 }
-                                siOpt := self.ctx.structInfoFor(ty);
-                                fi = 0;
-                                while fi < nf {
-                                    if !explicitSet.items[fi] {
-                                        fty := tr.fields.items[fi].ty;
-                                        fCell := self.cells.items[cellId].fields.items[fi].cellId;
-                                        usedDef := false;
-                                        if si := siOpt {
-                                            if fi < si.fieldDefaults.len {
-                                                if defNode := si.fieldDefaults.items[fi] {
-                                                    siModId := si.modId;
-                                                    siScopeId := si.scopeId;
-                                                    savedSub := self.currentSubst;
-                                                    self.currentSubst = si.subst.clone();
-                                                    emptyEnv := List(Binding){};
-                                                    ok := self.initCellFromExprInPlace(fCell, fty, siModId, siScopeId, defNode, *emptyEnv);
-                                                    emptyEnv.deinit();
-                                                    self.currentSubst.items.deinit();
-                                                    self.currentSubst = savedSub;
-                                                    if !ok { return false; }
-                                                    usedDef = true;
-                                                }
-                                            }
-                                        }
-                                        if !usedDef {
-                                            if !self.initCellDefaultInPlace(fCell, fty) { return false; }
-                                        }
-                                    }
-                                    fi += 1;
-                                }
+                                site := sema_ctx.SourceSite{ modId = modId, nid = valNode };
+                                if !self.initCellFieldDefaultsInPlace(cellId, ty, explicitSet.items, site) { return false; }
                                 if ib := sl.init_block {
                                     mark := env.len;
                                     selfNm := sl.init_block_self ?? "self";
@@ -4806,7 +4830,7 @@ sema_ct :: scope {
             }
             savedGlobalInit := self.isGlobalInit;
             self.isGlobalInit = false;
-            vr := self.evalNode(modId, scopeId, valNode, env);
+            vr := self.evalNodeTo(modId, scopeId, valNode, env, tyOpt);
             self.isGlobalInit = savedGlobalInit;
             if (vr.flow != .normal and vr.flow != .returned) or self.errMsg != null { return false; }
             v := self.cloneVal(vr.val);
@@ -5419,6 +5443,14 @@ sema_ct :: scope {
                                     if !self.touchCell(objCell, .read) { return null; }
                                 }
                                 cv := self.cells.items[objCell];
+                                // A reflected field of an any is itself an any view. Keep the
+                                // view when the call is the receiver of another projection.
+                                if cv.kind == .any_v and !store {
+                                    payload := self.erasedCell(cv) ?? return null;
+                                    field := self.fieldValue(payload, fi, true, cv.unionView);
+                                    if field.flow != .normal { return null; }
+                                    return self.allocCell(field.val);
+                                }
                                 if cv.kind == .any_v or cv.kind == .ptr_v {
                                     if !self.enterView(cv, store, holds) { return null; }
                                     objCell = cv.cellId;
@@ -6123,6 +6155,28 @@ sema_ct :: scope {
             return self.evalCallFnArgs(fnModId, fnScopeId, fnNodeId, callModId, callScopeId, callNid, argsRange, recvCell, emptyPre[0..0], callerEnv, initSubst);
         }
 
+        // A direct call from @run needs its body checked before the
+        // evaluator executes it. Lower the call graph in a fresh queue
+        // so an enclosing function keeps its pending bodies and cursor.
+        checkRunFunction :: (self: *Evaluator, modId: u32, scopeId: u32, nid: ast.NodeId, subst: *sema_ctx.TypeSubst) -> bool {
+            ctx := self.ctx;
+            savedPending := ctx.pendingBodies;
+            savedHead := ctx.pendingBodiesHead;
+            ctx.pendingBodies = .{};
+            ctx.pendingBodiesHead = 0;
+            defer {
+                ctx.pendingBodies.deinit();
+                ctx.pendingBodies = savedPending;
+                ctx.pendingBodiesHead = savedHead;
+            }
+            ctx.comptimeArmDepth += 1;
+            fid := sema_decl.ensureFunction(ctx, modId, scopeId, nid, subst, null);
+            ctx.comptimeArmDepth -= 1;
+            if fid == null { return false; }
+            sema_decl.drainPendingBodies(ctx);
+            return !ctx.hasErr();
+        }
+
         evalCallFnArgs :: (self: *Evaluator, fnModId: u32, fnScopeId: u32, fnNodeId: ast.NodeId, callModId: u32, callScopeId: u32, callNid: ast.NodeId, argsRange: ast.SliceRange, recvCell: ?i64, preArgs: []i64, callerEnv: *List(Binding), initSubst: ?*sema_ctx.TypeSubst) -> EvalResult {
             if self.depth >= MAX_VM_DEPTH {
                 self.errMsg = "@run exceeded recursion depth limit";
@@ -6192,6 +6246,14 @@ sema_ct :: scope {
 
             calleeSub := if isub := initSubst { isub.clone() } else { sema_ctx.TypeSubst{} };
             defer calleeSub.items.deinit();
+
+            if self.checkRunBody and self.depth == 1 and recvCell == null and !sema_decl.isGenericFnDecl(fnTree, fd) {
+                // Type functions run through the type evaluator, with no runtime body.
+                entry := symbols.DeclEntry{ kind = .fn_d, modId = fnModId, scopeId = fnScopeId, nodeId = fnNodeId };
+                if !self.ctx.syms.isTypeFnDecl(entry) and !self.checkRunFunction(fnModId, fnScopeId, fnNodeId, *calleeSub) {
+                    return EvalResult{ flow = .failed };
+                }
+            }
 
             pCount := fd.params.len as i64;
             boundCells := List(?i64).withCapacity(pCount);
@@ -8834,6 +8896,53 @@ sema_ct :: scope {
             }
         }
 
+        fieldValue :: (self: *Evaluator, objCell: i64, fi: i64, isAny: bool, anyView: ?i64) -> EvalResult {
+            ov := self.cells.items[objCell];
+            // An element's any keeps its container and index in
+            // `backingCell` and `ptrOffset`, so `@rawAnyData` of it
+            // addresses the elements that follow it.
+            if ov.kind == .str_v {
+                if fi >= 0 and fi < ov.strVal.len {
+                    bc := self.allocCell(EvalVal{ kind = .int_v, intVal = ov.strVal[fi], isUnsigned = true, typeId = ir_types.TYPE_U8 });
+                    return EvalResult{ val = if isAny then EvalVal{ kind = .any_v, cellId = bc, typeId = ir_types.TYPE_U8, backingCell = objCell, ptrOffset = fi, unionView = anyView } else self.cells.items[bc] };
+                }
+            }
+            if ov.kind == .slice_v {
+                if !self.enterView(ov, false, null) { return EvalResult{ flow = .failed }; }
+                if bc := ov.backingCell {
+                    if fi >= 0 and fi < ov.sliceLen {
+                        ec := self.cells.items[bc].elems.items[ov.ptrOffset + fi];
+                        eTy := self.inferValTypeId(self.cells.items[ec]);
+                        return EvalResult{ val = if isAny then EvalVal{ kind = .any_v, cellId = ec, typeId = eTy, backingCell = bc, ptrOffset = ov.ptrOffset + fi, unionView = ov.unionView } else self.cloneVal(self.cells.items[ec]) };
+                    }
+                }
+            }
+            if ov.kind == .agg_v {
+                if ov.elems.len > 0 and fi >= 0 and fi < ov.elems.len {
+                    ec := ov.elems.items[fi];
+                    eTy := self.inferValTypeId(self.cells.items[ec]);
+                    return EvalResult{ val = if isAny then EvalVal{ kind = .any_v, cellId = ec, typeId = eTy, backingCell = objCell, ptrOffset = fi, unionView = anyView } else self.cloneVal(self.cells.items[ec]) };
+                }
+                if fi >= 0 and fi < ov.fields.len {
+                    mi := Evaluator.anonLayoutMember(ov, fi) ?? {
+                        self.errMsg = "@run: @field index out of bounds";
+                        return EvalResult{ flow = .failed };
+                    };
+                    fc := self.memberCell(ov, mi, false) ?? return EvalResult{ flow = .failed };
+                    fTy := self.inferValTypeId(self.cells.items[fc]);
+                    if !isAny { return EvalResult{ val = self.cloneVal(self.cells.items[fc]) }; }
+                    view := anyView;
+                    if self.isUnionVal(ov) {
+                        self.unionViews.append(UnionView{ hold = UnionHold{ storage = fc, member = fi }, outer = anyView });
+                        view = self.unionViews.len - 1;
+                    }
+                    return EvalResult{ val = EvalVal{ kind = .any_v, cellId = fc, typeId = fTy, unionView = view } };
+                }
+            }
+            self.errMsg = "@run: @field index out of bounds";
+            return EvalResult{ flow = .failed };
+        }
+
         evalBuiltinCall :: (self: *Evaluator, nm: string, modId: u32, scopeId: u32, argsRange: ast.SliceRange, env: *List(Binding)) -> ?EvalResult {
             tree := self.ctx.treeOf(modId);
             tt := *self.ctx.irMod.types;
@@ -9030,50 +9139,7 @@ sema_ct :: scope {
                         objCell = self.allocCell(objRes.val);
                     }
                 }
-                ov := self.cells.items[objCell];
-                // An element's any keeps its container and index in
-                // `backingCell` and `ptrOffset`, so `@rawAnyData` of it
-                // addresses the elements that follow it.
-                if ov.kind == .str_v {
-                    if fi >= 0 and fi < ov.strVal.len {
-                        bc := self.allocCell(EvalVal{ kind = .int_v, intVal = ov.strVal[fi], isUnsigned = true, typeId = ir_types.TYPE_U8 });
-                        return EvalResult{ val = if isAny then EvalVal{ kind = .any_v, cellId = bc, typeId = ir_types.TYPE_U8, backingCell = objCell, ptrOffset = fi, unionView = anyView } else self.cells.items[bc] };
-                    }
-                }
-                if ov.kind == .slice_v {
-                    if !self.enterView(ov, false, null) { return EvalResult{ flow = .failed }; }
-                    if bc := ov.backingCell {
-                        if fi >= 0 and fi < ov.sliceLen {
-                            ec := self.cells.items[bc].elems.items[ov.ptrOffset + fi];
-                            eTy := self.inferValTypeId(self.cells.items[ec]);
-                            return EvalResult{ val = if isAny then EvalVal{ kind = .any_v, cellId = ec, typeId = eTy, backingCell = bc, ptrOffset = ov.ptrOffset + fi, unionView = ov.unionView } else self.cloneVal(self.cells.items[ec]) };
-                        }
-                    }
-                }
-                if ov.kind == .agg_v {
-                    if ov.elems.len > 0 and fi >= 0 and fi < ov.elems.len {
-                        ec := ov.elems.items[fi];
-                        eTy := self.inferValTypeId(self.cells.items[ec]);
-                        return EvalResult{ val = if isAny then EvalVal{ kind = .any_v, cellId = ec, typeId = eTy, backingCell = objCell, ptrOffset = fi, unionView = anyView } else self.cloneVal(self.cells.items[ec]) };
-                    }
-                    if fi >= 0 and fi < ov.fields.len {
-                        mi := Evaluator.anonLayoutMember(ov, fi) ?? {
-                            self.errMsg = "@run: @field index out of bounds";
-                            return EvalResult{ flow = .failed };
-                        };
-                        fc := self.memberCell(ov, mi, false) ?? return EvalResult{ flow = .failed };
-                        fTy := self.inferValTypeId(self.cells.items[fc]);
-                        if !isAny { return EvalResult{ val = self.cloneVal(self.cells.items[fc]) }; }
-                        view := anyView;
-                        if self.isUnionVal(ov) {
-                            self.unionViews.append(UnionView{ hold = UnionHold{ storage = fc, member = fi }, outer = anyView });
-                            view = self.unionViews.len - 1;
-                        }
-                        return EvalResult{ val = EvalVal{ kind = .any_v, cellId = fc, typeId = fTy, unionView = view } };
-                    }
-                }
-                self.errMsg = "@run: @field index out of bounds";
-                return EvalResult{ flow = .failed };
+                return self.fieldValue(objCell, fi, isAny, anyView);
             }
             if slice.equal(nm, "@inner") and argsRange.len == 1 {
                 r := self.evalNode(modId, scopeId, tree.nodeIds.items[argsRange.start], env);
@@ -9995,20 +10061,19 @@ sema_ct :: scope {
                     self.errMsg = "@run: @simdMask expects a @Vector(N, bool) value";
                     return EvalResult{ flow = .failed };
                 };
-                if lr.val.kind != .agg_v or tt.kindOf(vecTy) != .vector {
+                resTy := sema_call.simdMaskType(self.ctx, modId, tree.nodeIds.items[argsRange.start], vecTy) ?? return EvalResult{ flow = .failed };
+                if lr.val.kind != .agg_v or lr.val.elems.len != tt.types.items[vecTy].count {
                     self.errMsg = "@run: @simdMask expects a @Vector(N, bool) value";
                     return EvalResult{ flow = .failed };
                 }
-                vtr := tt.types.items[vecTy];
                 mask : u64 = 0;
                 li : i64 = 0;
-                while li < lr.val.elems.len and li < 64 {
+                while li < lr.val.elems.len {
                     if self.isTruthy(self.cells.items[lr.val.elems.items[li]]) {
                         mask = mask | ((1 as u64) << (li as u64));
                     }
                     li += 1;
                 }
-                resTy := tt.internInt(vtr.count as u8, false);
                 return EvalResult{ val = EvalVal{ kind = .int_v, intVal = @reinterpret(i64, mask), isUnsigned = true, typeId = resTy } };
             }
             if slice.equal(nm, "@simdSelect") and argsRange.len == 3 {
@@ -10122,9 +10187,30 @@ sema_ct :: scope {
             return null;
         }
 
+        numericStorage :: (tt: *ir_types.TypeTable, ty: u32) -> bool {
+            elem := ty;
+            while tt.kindOf(elem) == .array {
+                if tt.types.items[elem].sentinel != null { return false; }
+                elem = tt.types.items[elem].elemTy;
+            }
+            return tt.isNumeric(elem);
+        }
+
         evalReinterpret :: (self: *Evaluator, dstTy: u32, given: EvalVal) -> EvalVal {
             tt := *self.ctx.irMod.types;
             dk := tt.kindOf(dstTy);
+            if srcTy := given.typeId {
+                if (dk == .array or tt.kindOf(srcTy) == .array) and Evaluator.numericStorage(tt, srcTy) and Evaluator.numericStorage(tt, dstTy) {
+                    size := tt.sizeOf(srcTy);
+                    if size > 0 and size == tt.sizeOf(dstTy) {
+                        bytes := mem.allocSlice(u8, size);
+                        defer mem.free(context.allocator, bytes);
+                        if self.encodeVal(given, srcTy, bytes) {
+                            if value := self.decodeVal(bytes, dstTy) { return value; }
+                        }
+                    }
+                }
+            }
             // The bytes of an integer hold its own bits with every bit above its width clear.
             v := given;
             if v.kind == .int_v {
@@ -10603,6 +10689,16 @@ sema_ct :: scope {
             return cur;
         }
 
+        // A flag literal takes its enum from the destination (including
+        // an optional's payload), or on the right from the left operand.
+        bitEnumTy :: (self: *Evaluator, op: ast.BinOp, dst: ?u32) -> ?u32 {
+            if op != .bit_and and op != .bit_or and op != .bit_xor { return null; }
+            tt := *self.ctx.irMod.types;
+            ty := peelOptionals(tt, dst ?? return null);
+            if tt.kindOf(ty) == .enum_ty and !tt.types.items[ty].hasPayload { return ty; }
+            return null;
+        }
+
         shiftPeerTy :: (self: *Evaluator, op: ast.BinOp, peer: EvalVal) -> ?u32 {
             tt := *self.ctx.irMod.types;
             cur := peer.typeId ?? return null;
@@ -11017,6 +11113,10 @@ sema_ct :: scope {
             if lhs.kind == .bool_v and rhs.kind == .bool_v and (op == .bit_and or op == .bit_or or op == .bit_xor) {
                 return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = outInt != 0, typeId = ir_types.TYPE_BOOL } };
             }
+            if ty := self.bitEnumTy(op, lhs.typeId) {
+                bits := castIntWidth(tt, outInt, tt.types.items[ty].elemTy);
+                return EvalResult{ val = evalCastVal(self.ctx, EvalVal{ kind = .int_v, intVal = bits }, ty) };
+            }
             return EvalResult{ val = EvalVal{ kind = .int_v, intVal = outInt, isUnsigned = useUns, typeId = resTy } };
         }
 
@@ -11313,8 +11413,13 @@ sema_ct :: scope {
             hv := imports.evalHostExpr(self.ctx.graph, tree, nid, self.ctx.graph.target);
             match hv {
                 case .err: |m| {
-                    self.errMsg = m;
+                    self.ctx.setErrAt(modId, m.nid, m.msg);
                     return EvalResult{ flow = .failed };
+                }
+                case .cpu: |arch| {
+                    cv := hostCpuAggregate(self.ctx, modId, nid, arch);
+                    if self.ctx.hasErr() { return EvalResult{ flow = .failed }; }
+                    return EvalResult{ val = self.comptimeToEvalVal(cv) };
                 }
                 case .bool_v: |b| return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = b, typeId = ir_types.TYPE_BOOL } };
                 case .int_v: |iv| return EvalResult{ val = EvalVal{ kind = .int_v, intVal = iv, typeId = ir_types.TYPE_I64 } };
@@ -12324,9 +12429,14 @@ sema_ct :: scope {
             return self.evalNodeTo(modId, scopeId, nid, env, null);
         }
 
-        // `dstTy` is the type of the place that receives the value. An untyped
-        // shift tree takes its integer type.
+        // A place stored in an interface is borrowed before a literal
+        // or assignment can copy its value. Coercion builds the handle.
         evalNodeTo :: (self: *Evaluator, modId: u32, scopeId: u32, nid: ast.NodeId, env: *List(Binding), dstTy: ?u32) -> EvalResult {
+            if ty := dstTy {
+                if b := self.evalBorrowedOperand(modId, scopeId, nid, ty, env) {
+                    return EvalResult{ val = b };
+                }
+            }
             return self.evalNodeIn(modId, scopeId, nid, env, dstTy, false);
         }
 
@@ -12666,7 +12776,9 @@ sema_ct :: scope {
                         return EvalResult{ val = EvalVal{ kind = .scope_v, boolVal = true, strVal = "@comptime" } };
                     }
                     if slice.equal(nm, "@host") {
-                        return EvalResult{ val = EvalVal{ kind = .scope_v, strVal = "@host" } };
+                        cv := hostValue(self.ctx, modId, nid);
+                        if self.ctx.hasErr() { return EvalResult{ flow = .failed }; }
+                        return EvalResult{ val = self.comptimeToEvalVal(cv) };
                     }
                     if slice.equal(nm, "context") {
                         if self.foldStopsAt("'context'") { return EvalResult{ flow = .failed }; }
@@ -12817,8 +12929,12 @@ sema_ct :: scope {
                         if plr.flow != .normal { return plr; }
                         return self.evalBinaryVals(bo.op, plr.val, prr.val);
                     }
-                    lr := if rhsIsNull then self.evalNodeForOpt(modId, scopeId, bo.lhs, env) else self.evalNode(modId, scopeId, bo.lhs, env);
+                    enumTy := self.bitEnumTy(bo.op, dstTy);
+                    lr := if rhsIsNull then self.evalNodeForOpt(modId, scopeId, bo.lhs, env) else self.evalNodeTo(modId, scopeId, bo.lhs, env, enumTy);
                     if lr.flow != .normal { return lr; }
+                    if ty := enumTy {
+                        if lr.val.kind == .enum_v and lr.val.typeId == null { lr.val = self.evalCoerceVal(lr.val, ty); }
+                    }
                     if takesPeer and !lhsIsNull and self.untypedIntTree(modId, scopeId, bo.rhs, env) == .shift {
                         if peerTy := self.shiftPeerTy(bo.op, lr.val) {
                             prr := self.evalUntypedShiftTree(modId, scopeId, bo.rhs, env, peerTy);
@@ -12826,8 +12942,12 @@ sema_ct :: scope {
                             return self.evalBinaryVals(bo.op, lr.val, prr.val);
                         }
                     }
-                    rr := if lhsIsNull then self.evalNodeForOpt(modId, scopeId, bo.rhs, env) else self.evalNode(modId, scopeId, bo.rhs, env);
+                    if enumTy == null { enumTy = self.bitEnumTy(bo.op, lr.val.typeId); }
+                    rr := if lhsIsNull then self.evalNodeForOpt(modId, scopeId, bo.rhs, env) else self.evalNodeTo(modId, scopeId, bo.rhs, env, enumTy);
                     if rr.flow != .normal { return rr; }
+                    if ty := enumTy {
+                        if rr.val.kind == .enum_v and rr.val.typeId == null { rr.val = self.evalCoerceVal(rr.val, ty); }
+                    }
                     return self.evalBinaryVals(bo.op, lr.val, rr.val);
                 }
                 case .chained_comparison: |idx| {
@@ -13250,7 +13370,7 @@ sema_ct :: scope {
                         else: {}
                     }
                     valDst : ?u32 = null;
-                    if asg.op != .shl_assign and asg.op != .shr_assign and self.untypedIntTree(modId, scopeId, asg.value, env) == .shift {
+                    if asg.op != .shl_assign and asg.op != .shr_assign {
                         valDst = self.peekValType(modId, scopeId, asg.target, env);
                     }
                     vr := self.evalNodeTo(modId, scopeId, asg.value, env, valDst);
@@ -13404,7 +13524,9 @@ sema_ct :: scope {
                                         self.storeIntoCell(pl, EvalVal{ kind = .any_v, cellId = ac, typeId = vTy });
                                     }
                                 } else {
-                                    if pt := self.cells.items[pl].typeId {
+                                    cur := self.cells.items[pl];
+                                    dst := if cur.kind == .iface_v then cur.ifaceTypeId else cur.typeId;
+                                    if pt := dst {
                                         nv = self.evalCoerceVal(nv, pt);
                                         if self.errMsg != null { return EvalResult{ flow = .failed }; }
                                     }
@@ -13428,11 +13550,6 @@ sema_ct :: scope {
                 }
                 case .return_expr: |valOpt| {
                     if vn := valOpt {
-                        if rt := self.currentRetTy {
-                            if b := self.evalBorrowedOperand(modId, scopeId, vn, rt, env) {
-                                return EvalResult{ val = b, flow = .returned };
-                            }
-                        }
                         r := self.evalNodeTo(modId, scopeId, vn, env, self.currentRetTy);
                         if r.flow != .normal { return r; }
                         return EvalResult{ val = r.val, flow = .returned };
@@ -13884,10 +14001,10 @@ sema_ct :: scope {
                             else: {
                                 if fin.name != null and !fin.was_shorthand and raw.braceNamedLoc == null {
                                     if sp := fin.name_span {
-                                        raw.braceNamedLoc = ErrLoc{ modId = modId, line = sp.line, col = sp.col };
+                                        raw.braceNamedLoc = ErrLoc{ modId = modId, span = sp };
                                     } else {
                                         nsp := tree.nodes.items[fin.value].span;
-                                        raw.braceNamedLoc = ErrLoc{ modId = modId, line = nsp.line, col = nsp.col };
+                                        raw.braceNamedLoc = ErrLoc{ modId = modId, span = nsp };
                                     }
                                 }
                                 fieldDst := memberElemTy;
@@ -14139,7 +14256,7 @@ sema_ct :: scope {
                                         }
                                         if fname != null {
                                             sp := tree.nodes.items[asg.target].span;
-                                            loc := ErrLoc{ modId = modId, line = sp.line, col = sp.col };
+                                            loc := ErrLoc{ modId = modId, span = sp };
                                             if isArrayHead {
                                                 self.errMsg = "cannot use a named field initializer in an array literal";
                                                 self.errLoc = loc;
@@ -15358,7 +15475,7 @@ sema_ct :: scope {
                 cv := sema_ctx.ComptimeVal.none;
                 match ftree.nodes.items[cd.value].data {
                     case .comptime_expr: |inner| {
-                        cv = evalRunGlobalInitMayDefer(ctx, fd.modId, fd.scopeId, inner, cd.type_annotation == null);
+                        cv = evalRunGlobalInitMayDefer(ctx, fd.modId, fd.scopeId, inner, cd.type_annotation == null, fd.name);
                     }
                     else: {
                         cv = evalConst(ctx, fd.modId, fd.scopeId, cd.value, *emptySub);
@@ -15525,10 +15642,10 @@ sema_ct :: scope {
         return evalRunExprImpl(ctx, modId, scopeId, exprNode, rejectUntyped, false, true);
     }
 
-    evalRunGlobalInitMayDefer :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId, rejectUntyped: bool) -> sema_ctx.ComptimeVal {
+    evalRunGlobalInitMayDefer :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId, rejectUntyped: bool, name: string) -> sema_ctx.ComptimeVal {
         savedActive := ctx.fnState.active;
         ctx.fnState.active = false;
-        cv := evalRunExprImpl(ctx, modId, scopeId, exprNode, rejectUntyped, true, true);
+        cv := evalRunOutcome(ctx, modId, scopeId, exprNode, rejectUntyped, true, true, null, false, name).val;
         ctx.fnState.active = savedActive;
         return cv;
     }
@@ -15558,7 +15675,7 @@ sema_ct :: scope {
     }
 
     // `targetTy` is the type the value converts to.
-    private evalRunOutcome :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId, rejectUntypedEnumLit: bool, isGlobalInit: bool, mayDeferOpenSet: bool, targetTy: ?u32, foldsConstant: bool) -> RunOutcome {
+    private evalRunOutcome :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId, rejectUntypedEnumLit: bool, isGlobalInit: bool, mayDeferOpenSet: bool, targetTy: ?u32, foldsConstant: bool, globalName: ?string = null) -> RunOutcome {
         if ctx.syms.hasContextStruct {
             _ = sema_types.assembleContext(ctx);
             if ctx.hasErr() { return RunOutcome{}; }
@@ -15575,7 +15692,7 @@ sema_ct :: scope {
         cacheKey : ?string = if cacheable then ck else null;
         savedAwait := ctx.openSets.awaitingLayout;
         ctx.openSets.awaitingLayout = false;
-        ev := Evaluator{ ctx = ctx, isGlobalInit = isGlobalInit, foldsConstant = foldsConstant };
+        ev := Evaluator{ ctx = ctx, isGlobalInit = isGlobalInit, foldsConstant = foldsConstant, checkRunBody = !foldsConstant and targetTy == null };
         defer ev.deinit();
         if cacheable {
             ev.callFrames.append(nextRootFrame(ctx, enclosingDeclName(ctx, modId, exprNode) ?? "__ct"));
@@ -15644,9 +15761,14 @@ sema_ct :: scope {
             if ev.isPanic {
                 ctx.setErr(ev.errMsg ?? "@run: comptime panic");
             } else if el := ev.errLoc {
-                ctx.setErrAtLoc(el.modId, el.line, el.col, ev.errMsg ?? "@run evaluation failed");
+                ctx.setErrAtSpan(el.modId, el.span, ev.errMsg ?? "@run evaluation failed");
             } else if es := ev.errSite {
-                ctx.setErrAt(es.modId, es.nid, ev.errMsg ?? "@run evaluation failed");
+                msg := ev.errMsg ?? "@run evaluation failed";
+                if help := ev.errHelp {
+                    ctx.setErrWithHelpAt(es.modId, es.nid, msg, help);
+                } else {
+                    ctx.setErrAt(es.modId, es.nid, msg);
+                }
             } else {
                 ctx.setErrAt(modId, exprNode, ev.errMsg ?? "@run evaluation failed");
             }
@@ -15667,6 +15789,12 @@ sema_ct :: scope {
         out := ev.evalValToComptime(res.val);
         match out {
             case .none: {
+                if reason := ev.escapeErr {
+                    if name := globalName {
+                        ctx.setGlobalInitErr(name, reason, sema_ctx.SourceSite{ modId = modId, nid = exprNode });
+                        return RunOutcome{};
+                    }
+                }
                 ctx.setErrAt(modId, exprNode, ev.escapeErr ?? "@run returned unsupported compile-time value");
                 return RunOutcome{};
             }
@@ -15734,7 +15862,7 @@ sema_ct :: scope {
         }
         _ = sema_types.typeWaitingFields(ctx);
         if ctx.hasErr() { return; }
-        ev := Evaluator{ ctx = ctx };
+        ev := Evaluator{ ctx = ctx, checkRunBody = true };
         defer ev.deinit();
         ev.callFrames.append(nextRootFrame(ctx, "__run"));
         env := List(Binding){};
@@ -15750,9 +15878,14 @@ sema_ct :: scope {
             if ev.isPanic {
                 ctx.setErr(ev.errMsg ?? "@run: comptime panic");
             } else if el := ev.errLoc {
-                ctx.setErrAtLoc(el.modId, el.line, el.col, ev.errMsg ?? "@run evaluation failed");
+                ctx.setErrAtSpan(el.modId, el.span, ev.errMsg ?? "@run evaluation failed");
             } else if es := ev.errSite {
-                ctx.setErrAt(es.modId, es.nid, ev.errMsg ?? "@run evaluation failed");
+                msg := ev.errMsg ?? "@run evaluation failed";
+                if help := ev.errHelp {
+                    ctx.setErrWithHelpAt(es.modId, es.nid, msg, help);
+                } else {
+                    ctx.setErrAt(es.modId, es.nid, msg);
+                }
             } else {
                 ctx.setErrAt(modId, exprNode, ev.errMsg ?? "@run evaluation failed");
             }
@@ -17388,6 +17521,78 @@ sema_ct :: scope {
         }
     }
 
+    private hostCpuValue :: (ctx: *sema_ctx.SemaCtx, tid: u32, arch: ?string) -> sema_ctx.ComptimeVal {
+        tt := *ctx.irMod.types;
+        tr := tt.types.items[tid];
+        elems := List(sema_ctx.ComptimeVal).withCapacity(tr.fields.len);
+        i : i64 = 0;
+        while i < tr.fields.len {
+            field := tr.fields.items[i];
+            name := tt.getString(field.name);
+            if a := arch {
+                elems.append(.bool_v(imports.hostCpuBaselineHas(ctx.graph.target, a, name)));
+            } else {
+                elems.append(hostCpuValue(ctx, field.ty, name));
+            }
+            i += 1;
+        }
+        return .agg_v(ctx.makeAggConst(sema_ctx.AggConst{ ty = tid, elems = elems }));
+    }
+
+    private hostEnumValue :: (ctx: *sema_ctx.SemaCtx, tid: u32, name: string) -> sema_ctx.ComptimeVal {
+        tt := *ctx.irMod.types;
+        vi := sema_types.findEnumVariant(tt, tid, name) ?? return .host_tag(name);
+        return .enum_v(sema_ctx.EnumConst{ ty = tid, tag = tt.types.items[tid].variants.items[vi].tagValue });
+    }
+
+    private hostType :: (ctx: *sema_ctx.SemaCtx, name: string, modId: u32, nid: ast.NodeId) -> ?u32 {
+        if tid := sema_types.findHostContractType(ctx, name) { return tid; }
+        ctx.setErrWithHelpAt(modId, nid,
+            "reading this '@host' value whole needs its type, which 'modules/std/target.sx' declares",
+            "add '@import \"modules/std/target.sx\";', or read a scalar field ('@host.os', '@host.cpu.x86.pclmul')");
+        return null;
+    }
+
+    hostCpuAggregate :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, arch: ?string) -> sema_ctx.ComptimeVal {
+        tid := hostType(ctx, "CpuFeatures", modId, nid) ?? return .none;
+        if a := arch {
+            tt := *ctx.irMod.types;
+            fi := sema_types.findStructField(tt, tid, a) ?? {
+                ctx.setErrAt(modId, nid, concat("'@host.cpu' has no field '", concat(a, "'")));
+                return .none;
+            };
+            return hostCpuValue(ctx, tt.types.items[tid].fields.items[fi].ty, a);
+        }
+        return hostCpuValue(ctx, tid, null);
+    }
+
+    hostValue :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId) -> sema_ctx.ComptimeVal {
+        tid := hostType(ctx, "@host", modId, nid) ?? return .none;
+        tt := *ctx.irMod.types;
+        tr := tt.types.items[tid];
+        elems := List(sema_ctx.ComptimeVal).withCapacity(tr.fields.len);
+        i : i64 = 0;
+        while i < tr.fields.len {
+            field := tr.fields.items[i];
+            name := tt.getString(field.name);
+            match imports.hostField(ctx.graph.target, name, nid) {
+                case .bool_v: |b| elems.append(.bool_v(b));
+                case .int_v: |v| elems.append(.int_v(v));
+                case .os_tag: |v| elems.append(hostEnumValue(ctx, field.ty, v));
+                case .arch_tag: |v| elems.append(hostEnumValue(ctx, field.ty, v));
+                case .cpu: |arch| elems.append(hostCpuValue(ctx, field.ty, arch));
+                case .unknown: return .none;
+                case .err: |err| {
+                    ctx.setErrAt(modId, err.nid, err.msg);
+                    return .none;
+                }
+                case .tag_v: |v| elems.append(.host_tag(v));
+            }
+            i += 1;
+        }
+        return .agg_v(ctx.makeAggConst(sema_ctx.AggConst{ ty = tid, elems = elems }));
+    }
+
     evalConst :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, subst: *sema_ctx.TypeSubst) -> sema_ctx.ComptimeVal {
         savedView := ctx.enterView(modId, nid);
         defer ctx.leaveView(savedView);
@@ -17457,6 +17662,7 @@ sema_ct :: scope {
             }
             case .identifier: |idx| {
                 nm := tree.identifiers.items[idx].name;
+                if slice.equal(nm, "@host") { return hostValue(ctx, modId, nid); }
                 if sb := subst.find(nm) {
                     if sb.kind == .ty_b {
                         if t := sb.ty { return .type_v(t); }
@@ -17559,7 +17765,7 @@ sema_ct :: scope {
                 hv := imports.evalHostExpr(ctx.graph, tree, nid, ctx.graph.target);
                 match hv {
                     case .err: |m| {
-                        ctx.setErrAt(modId, nid, m);
+                        ctx.setErrAt(modId, m.nid, m.msg);
                         return .none;
                     }
                     case .bool_v: |b| return .bool_v(b);
@@ -17567,22 +17773,17 @@ sema_ct :: scope {
                     case .tag_v: |tv| return .host_tag(tv);
                     case .os_tag: |tv| {
                         if ety := sema_types.findHostContractType(ctx, "OperatingSystem") {
-                            if vi := sema_types.findEnumVariant(*ctx.irMod.types, ety, tv) {
-                                tagVal := ctx.irMod.types.types.items[ety].variants.items[vi].tagValue;
-                                return .enum_v(sema_ctx.EnumConst{ ty = ety, tag = tagVal });
-                            }
+                            return hostEnumValue(ctx, ety, tv);
                         }
                         return .host_tag(tv);
                     }
                     case .arch_tag: |tv| {
                         if ety := sema_types.findHostContractType(ctx, "Architecture") {
-                            if vi := sema_types.findEnumVariant(*ctx.irMod.types, ety, tv) {
-                                tagVal := ctx.irMod.types.types.items[ety].variants.items[vi].tagValue;
-                                return .enum_v(sema_ctx.EnumConst{ ty = ety, tag = tagVal });
-                            }
+                            return hostEnumValue(ctx, ety, tv);
                         }
                         return .host_tag(tv);
                     }
+                    case .cpu: |arch| return hostCpuAggregate(ctx, modId, nid, arch);
                     case .unknown: {}
                 }
                 if slice.equal(fa.field, "min") or slice.equal(fa.field, "max") or slice.equal(fa.field, "inf") or slice.equal(fa.field, "nan") or slice.equal(fa.field, "minPositive") or slice.equal(fa.field, "trueMin") or slice.equal(fa.field, "epsilon") {
@@ -17742,7 +17943,7 @@ sema_ct :: scope {
                 hv := imports.evalHostExpr(ctx.graph, tree, nid, ctx.graph.target);
                 match hv {
                     case .err: |m| {
-                        ctx.setErrAt(modId, nid, m);
+                        ctx.setErrAt(modId, m.nid, m.msg);
                         return .none;
                     }
                     case .bool_v: |b| return .bool_v(b);

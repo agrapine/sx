@@ -6,6 +6,7 @@ imports :: scope {
     @import "modules/std.sx";
     @import "modules/std/slice.sx";
     @import "compiler/frontend/token.sx";
+    @import "compiler/diagnostic.sx";
     @import "compiler/frontend/ast.sx";
     @import "compiler/frontend/parser.sx";
     @import "compiler/cpu_features.sx";
@@ -220,6 +221,11 @@ imports :: scope {
         return out;
     }
 
+    HostError :: struct {
+        nid: ast.NodeId;
+        msg: string;
+    }
+
     HostVal :: enum {
         unknown;
         bool_v: bool;
@@ -227,7 +233,8 @@ imports :: scope {
         tag_v: string;
         os_tag: string;
         arch_tag: string;
-        err: string;
+        cpu: ?string;
+        err: HostError;
     }
 
     isValidHostCpuFeature :: (arch: string, feat: string) -> bool {
@@ -282,6 +289,18 @@ imports :: scope {
         }
     }
 
+    hostField :: (target: TargetInfo, name: string, nid: ast.NodeId) -> HostVal {
+        if slice.equal(name, "os") { return .os_tag(llvm_target.osName(target.os)); }
+        if slice.equal(name, "arch") { return .arch_tag(llvm_target.archName(target.arch)); }
+        if slice.equal(name, "pointerSize") { return .int_v(target.pointerSize); }
+        if slice.equal(name, "isTest") { return .bool_v(target.isTest); }
+        if slice.equal(name, "isSimulator") { return .bool_v(target.isSimulator); }
+        if slice.equal(name, "errorTraces") { return .bool_v(target.errorTraces); }
+        if slice.equal(name, "safety") { return .bool_v(target.safety); }
+        if slice.equal(name, "cpu") { return .cpu(null); }
+        return .err(HostError{ nid = nid, msg = concat("'@host' has no field '", concat(name, "'")) });
+    }
+
     evalHostExpr :: (graph: ?*ProgramGraph, tree: *ast.Ast, nid: ast.NodeId, target: TargetInfo) -> HostVal {
         nd := tree.nodes.items[nid].data;
         match nd {
@@ -295,17 +314,7 @@ imports :: scope {
                     case .identifier: |idIdx| {
                         idn := tree.identifiers.items[idIdx].name;
                         if slice.equal(idn, "@host") {
-                            if slice.equal(fa.field, "os") { return .os_tag(llvm_target.osName(target.os)); }
-                            if slice.equal(fa.field, "arch") { return .arch_tag(llvm_target.archName(target.arch)); }
-                            if slice.equal(fa.field, "pointerSize") { return .int_v(target.pointerSize); }
-                            if slice.equal(fa.field, "endian") { return .tag_v("little"); }
-                            if slice.equal(fa.field, "isDebug") { return .bool_v(false); }
-                            if slice.equal(fa.field, "isTest") { return .bool_v(target.isTest); }
-                            if slice.equal(fa.field, "isSimulator") { return .bool_v(target.isSimulator); }
-                            if slice.equal(fa.field, "errorTraces") { return .bool_v(target.errorTraces); }
-                            if slice.equal(fa.field, "safety") { return .bool_v(target.safety); }
-                            if slice.equal(fa.field, "cpu") { return .unknown; }
-                            return .err(concat("'@host' has no field '", concat(fa.field, "'")));
+                            return hostField(target, fa.field, nid);
                         }
                     }
                     case .field_access: |innerIdx| {
@@ -315,9 +324,9 @@ imports :: scope {
                             case .identifier: |idIdx| {
                                 if slice.equal(tree.identifiers.items[idIdx].name, "@host") and slice.equal(inner.field, "cpu") {
                                     if cpu_features.archFromName(fa.field) == null {
-                                        return .err(concat("'@host.cpu' has no field '", concat(fa.field, "'")));
+                                        return .err(HostError{ nid = nid, msg = concat("'@host.cpu' has no field '", concat(fa.field, "'")) });
                                     }
-                                    return .unknown;
+                                    return .cpu(fa.field);
                                 }
                             }
                             case .field_access: |rIdx| {
@@ -327,10 +336,10 @@ imports :: scope {
                                     case .identifier: |idIdx| {
                                         if slice.equal(tree.identifiers.items[idIdx].name, "@host") and slice.equal(rfa.field, "cpu") {
                                             if cpu_features.archFromName(inner.field) == null {
-                                                return .err(concat("'@host.cpu' has no field '", concat(inner.field, "'")));
+                                                return .err(HostError{ nid = fa.object, msg = concat("'@host.cpu' has no field '", concat(inner.field, "'")) });
                                             }
                                             if !isValidHostCpuFeature(inner.field, fa.field) {
-                                                return .err(concat("'@host.cpu.", concat(inner.field, concat("' has no field '", concat(fa.field, "'")))));
+                                                return .err(HostError{ nid = nid, msg = concat("'@host.cpu.", concat(inner.field, concat("' has no field '", concat(fa.field, "'")))) });
                                             }
                                             return .bool_v(hostCpuBaselineHas(target, inner.field, fa.field));
                                         }
@@ -563,6 +572,7 @@ imports :: scope {
     }
 
     ProgramGraph :: struct {
+        singleLineDiagnostics: bool = false;
         target: TargetInfo;
         cwd: ?string = null;
         stdlibPaths: List(string) = .{};
@@ -571,6 +581,7 @@ imports :: scope {
         cImportUnits: List(cimport.CImportUnit) = .{};
         autoBuildModId: ?u32 = null;
         testTargetFiles: List(string) = .{};
+        warnings: List(u8) = .{};
         tmpSeq: i64 = 0;
         errMsg: ?string = null;
 
@@ -585,6 +596,22 @@ imports :: scope {
                 i += 1;
             }
             return false;
+        }
+
+        appendDiagAtSpan :: (self: *ProgramGraph, buf: *List(u8), modId: u32, sp: token.Span, level: string, msg: string) {
+            m : *ParsedModule = *self.modules.items[modId];
+            if self.singleLineDiagnostics {
+                diagnostic.appendLine(buf, level, msg, m.path, m.source, sp.start);
+            } else {
+                diagnostic.appendExcerpt(buf, level, msg, m.path, m.source, sp.start, sp.end());
+            }
+        }
+
+        errorAt :: (self: *ProgramGraph, modId: u32, nid: ast.NodeId, msg: string) -> string {
+            sp := self.modules.items[modId].tree.nodes.items[nid].span;
+            buf := List(u8).withCapacity(self.modules.items[modId].path.len + msg.len + 128);
+            self.appendDiagAtSpan(*buf, modId, sp, "error", msg);
+            return buf.items;
         }
 
         setErr :: (self: *ProgramGraph, msg: string) {
@@ -903,7 +930,7 @@ imports :: scope {
                         hv := evalHostExpr(self, *self.modules.items[modId].tree, ie.condition, self.target);
                         match hv {
                             case .err: |m| {
-                                self.setErr(concat(self.modules.items[modId].path, concat(": error: ", m)));
+                                self.setErr(self.errorAt(modId, m.nid, m.msg));
                             }
                             case .bool_v: |b| {
                                 if b {
@@ -922,7 +949,7 @@ imports :: scope {
                         subj := evalHostExpr(self, *self.modules.items[modId].tree, me.subject, self.target);
                         match subj {
                             case .err: |m| {
-                                self.setErr(concat(self.modules.items[modId].path, concat(": error: ", m)));
+                                self.setErr(self.errorAt(modId, m.nid, m.msg));
                                 return;
                             }
                             case .unknown: { return; }
@@ -956,7 +983,7 @@ imports :: scope {
                     _ = self.ensureCImportUnit(modId, nid, idx);
                 }
                 case .error_directive: |msg| {
-                    self.setErr(concat(self.modules.items[modId].path, concat(": error: ", msg)));
+                    self.setErr(self.errorAt(modId, nid, msg));
                 }
                 else: {}
             }
@@ -976,13 +1003,11 @@ imports :: scope {
                 }
                 case .err: |d| {
                     buf := List(u8).withCapacity(128);
-                    ir_types.appendStr(*buf, virtualPath);
-                    buf.append(':');
-                    ir_types.appendU32(*buf, d.line);
-                    buf.append(':');
-                    ir_types.appendU32(*buf, d.col);
-                    ir_types.appendStr(*buf, ": error: ");
-                    ir_types.appendStr(*buf, d.msg);
+                    if self.singleLineDiagnostics {
+                        diagnostic.appendLine(*buf, "error", d.msg, virtualPath, source, d.span.start);
+                    } else {
+                        diagnostic.appendExcerpt(*buf, "error", d.msg, virtualPath, source, d.span.start, d.span.end());
+                    }
                     self.setErr(buf.items);
                     return null;
                 }
@@ -1115,9 +1140,10 @@ imports :: scope {
         return .ok(g);
     }
 
-    loadFromSource :: (virtualPath: string, source: string, target: TargetInfo, exePath: ?string, testTargets: []string) -> LoadResult {
+    loadFromSource :: (virtualPath: string, source: string, target: TargetInfo, exePath: ?string, testTargets: []string, singleLineDiagnostics: bool = false) -> LoadResult {
         cwd := getCwd();
         g := ProgramGraph{
+            singleLineDiagnostics = singleLineDiagnostics,
             target = target,
             cwd = cwd,
             stdlibPaths = discoverStdlibPaths(exePath, cwd),

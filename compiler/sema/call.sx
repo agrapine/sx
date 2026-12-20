@@ -150,6 +150,58 @@ sema_call :: scope {
         return b.conv(.narrow, euclid, ir_types.TYPE_U64, ty);
     }
 
+    simdMaskType :: (ctx: *sema_ctx.SemaCtx, modId: u32, arg: ast.NodeId, tid: u32) -> ?u32 {
+        tt := *ctx.irMod.types;
+        vec := tt.types.items[tid];
+        if vec.kind != .vector or vec.elemTy != ir_types.TYPE_BOOL or vec.count < 1 or vec.count > 64 {
+            ctx.setIntrinsicErrAt(modId, arg, concat("@simdMask expects a '@Vector(N, bool)' of 1 to 64 lanes, got '", concat(tt.formatTypeName(tid), "'")));
+            return null;
+        }
+        return tt.internInt(vec.count as u8, false);
+    }
+
+    private MathOperand :: enum { overflow; saturating; absolute; scalarFloat; floatOrVector; }
+
+    private acceptsMathOperand :: (tt: *ir_types.TypeTable, group: MathOperand, tid: u32) -> bool {
+        lane := if tt.kindOf(tid) == .vector then tt.types.items[tid].elemTy else tid;
+        match group {
+            case .overflow: return tt.isInt(tid);
+            case .saturating: return tt.isInt(lane);
+            case .absolute: return tt.isSigned(lane) or tt.isFloat(lane);
+            case .scalarFloat: return tt.isFloat(tid);
+            case .floatOrVector: return tt.isFloat(lane);
+        }
+    }
+
+    // Only a compatible destination constrains the first operand's literal
+    // type. An overflow result has the operand as the first field of a pair.
+    private lowerMathOperand :: (ctx: *sema_ctx.SemaCtx, name: string, arg: ast.NodeId, expectedTy: ?u32, group: MathOperand, modId: u32) -> ?sema_ctx.ExprVal {
+        tt := *ctx.irMod.types;
+        hint : ?u32 = null;
+        if target := expectedTy {
+            if group == .overflow {
+                tr := tt.types.items[target];
+                if tr.kind == .struct_ty and tr.fields.len == 2 and tr.fields.items[1].ty == ir_types.TYPE_BOOL and tt.isInt(tr.fields.items[0].ty) {
+                    hint = tr.fields.items[0].ty;
+                }
+            } else if acceptsMathOperand(tt, group, target) {
+                hint = target;
+            }
+        }
+        value := sema_expr.lowerExpr(ctx, arg, hint) ?? return null;
+        if value.diverged or ctx.builder.isDead() or acceptsMathOperand(tt, group, value.ty) { return value; }
+        expected := match group {
+            case .overflow: "an integer";
+            case .saturating: "an integer or integer vector";
+            case .absolute: "a float, signed integer, or numeric vector";
+            case .scalarFloat: "a float (f32 or f64)";
+            case .floatOrVector: "a float or float vector";
+        };
+        msg := concat(name, concat(" expects ", expected));
+        ctx.setIntrinsicErrAt(modId, arg, concat(msg, concat(", got '", concat(tt.formatTypeName(value.ty), "'"))));
+        return null;
+    }
+
     private lowerBuiltinCall :: (ctx: *sema_ctx.SemaCtx, name: string, argsRange: ast.SliceRange, expectedTy: ?u32, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
         scopeId := ctx.fnState.scopeId;
         tree := ctx.treeOf(modId);
@@ -480,7 +532,7 @@ sema_call :: scope {
             cntV := sema_expr.lowerExpr(ctx, tree.nodeIds.items[argsRange.start + 2], ir_types.TYPE_I64) ?? return null;
             if cntV.diverged or ctx.builder.isDead() { return cntV; }
             if !ctx.irMod.types.isInt(cntV.ty) {
-                ctx.setErrAt(modId, nid, concat(name, " needs an integer length"));
+                ctx.setIntrinsicErrAt(modId, tree.nodeIds.items[argsRange.start + 2], concat(name, concat(" needs an integer length — '", concat(ctx.irMod.types.formatTypeName(cntV.ty), "' is not an integer type"))));
                 return null;
             }
             cnt := sema_coerce.emitExplicitCast(ctx, cntV, ir_types.TYPE_I64, modId, nid) ?? return null;
@@ -500,7 +552,7 @@ sema_call :: scope {
             cntV := sema_expr.lowerExpr(ctx, tree.nodeIds.items[argsRange.start + 2], ir_types.TYPE_I64) ?? return null;
             if cntV.diverged or ctx.builder.isDead() { return cntV; }
             if !ctx.irMod.types.isInt(cntV.ty) {
-                ctx.setErrAt(modId, nid, "@memset needs an integer length");
+                ctx.setIntrinsicErrAt(modId, tree.nodeIds.items[argsRange.start + 2], concat(name, concat(" needs an integer length — '", concat(ctx.irMod.types.formatTypeName(cntV.ty), "' is not an integer type"))));
                 return null;
             }
             cnt := sema_coerce.emitExplicitCast(ctx, cntV, ir_types.TYPE_I64, modId, nid) ?? return null;
@@ -519,7 +571,7 @@ sema_call :: scope {
             cntV := sema_expr.lowerExpr(ctx, tree.nodeIds.items[argsRange.start + 2], ir_types.TYPE_I64) ?? return null;
             if cntV.diverged or ctx.builder.isDead() { return cntV; }
             if !ctx.irMod.types.isInt(cntV.ty) {
-                ctx.setErrAt(modId, nid, "@memcmp needs an integer length");
+                ctx.setIntrinsicErrAt(modId, tree.nodeIds.items[argsRange.start + 2], concat(name, concat(" needs an integer length — '", concat(ctx.irMod.types.formatTypeName(cntV.ty), "' is not an integer type"))));
                 return null;
             }
             cnt := sema_coerce.emitExplicitCast(ctx, cntV, ir_types.TYPE_I64, modId, nid) ?? return null;
@@ -590,7 +642,7 @@ sema_call :: scope {
                     else: {}
                 }
             }
-            ctx.setErrAt(modId, nid, msg);
+            ctx.setIntrinsicErrAt(modId, nid, msg, "raised by '@error' here");
             return null;
         }
         if slice.equal(name, "@simdSplat") and argsRange.len == 2 {
@@ -599,7 +651,7 @@ sema_call :: scope {
                 return null;
             };
             if ctx.irMod.types.kindOf(vecTy) != .vector {
-                ctx.setErrAt(modId, nid, "@simdSplat expects a @Vector(N, T) type");
+                ctx.setIntrinsicErrAt(modId, tree.nodeIds.items[argsRange.start as i64], concat("@simdSplat expects a '@Vector(N, T)' type, got '", concat(ctx.irMod.types.formatTypeName(vecTy), "'")));
                 return null;
             }
             elTy := ctx.irMod.types.types.items[vecTy as i64].elemTy;
@@ -612,12 +664,7 @@ sema_call :: scope {
         if slice.equal(name, "@simdMask") and argsRange.len == 1 {
             lv := sema_expr.lowerExpr(ctx, tree.nodeIds.items[argsRange.start as i64], null) ?? return null;
             if lv.diverged or ctx.builder.isDead() { return lv; }
-            if ctx.irMod.types.kindOf(lv.ty) != .vector or ctx.irMod.types.types.items[lv.ty as i64].elemTy != ir_types.TYPE_BOOL {
-                ctx.setErrAt(modId, nid, "@simdMask expects a @Vector(N, bool) value");
-                return null;
-            }
-            cnt := ctx.irMod.types.types.items[lv.ty as i64].count;
-            resTy := ctx.irMod.types.internInt(cnt as u8, false);
+            resTy := simdMaskType(ctx, modId, tree.nodeIds.items[argsRange.start], lv.ty) ?? return null;
             args : [1]u32 = .[ lv.ref ];
             r := ctx.builder.callBuiltin(resTy, .simd_mask, args[0..1]);
             return sema_ctx.ExprVal{ ref = r, ty = resTy };
@@ -649,7 +696,7 @@ sema_call :: scope {
             vv := sema_expr.lowerExpr(ctx, tree.nodeIds.items[argsRange.start as i64], null) ?? return null;
             if vv.diverged or ctx.builder.isDead() { return vv; }
             if ctx.irMod.types.kindOf(vv.ty) != .vector {
-                ctx.setErrAt(modId, nid, concat(name, " expects a @Vector value"));
+                ctx.setIntrinsicErrAt(modId, tree.nodeIds.items[argsRange.start as i64], concat(name, " expects a @Vector value"));
                 return null;
             }
             elTy := ctx.irMod.types.types.items[vv.ty as i64].elemTy;
@@ -662,7 +709,7 @@ sema_call :: scope {
             xv := sema_expr.lowerExpr(ctx, tree.nodeIds.items[argsRange.start as i64], null) ?? return null;
             if xv.diverged or ctx.builder.isDead() { return xv; }
             if !ctx.irMod.types.isInt(xv.ty) {
-                ctx.setErrAt(modId, nid, concat(name, concat(" expects an integer, got '", concat(ctx.irMod.types.formatTypeName(xv.ty), "'"))));
+                ctx.setIntrinsicErrAt(modId, tree.nodeIds.items[argsRange.start as i64], concat(name, concat(" expects an integer, got '", concat(ctx.irMod.types.formatTypeName(xv.ty), "'"))));
                 return null;
             }
             bid := if slice.equal(name, "@bitLeadingZeros") then sir.Builtin.bit_leading_zeros else if slice.equal(name, "@bitTrailingZeros") then sir.Builtin.bit_trailing_zeros else sir.Builtin.bit_count_ones;
@@ -674,13 +721,13 @@ sema_call :: scope {
             xv := sema_expr.lowerExpr(ctx, tree.nodeIds.items[argsRange.start as i64], null) ?? return null;
             if xv.diverged or ctx.builder.isDead() { return xv; }
             if !ctx.irMod.types.isInt(xv.ty) {
-                ctx.setErrAt(modId, nid, concat(name, concat(" expects an integer, got '", concat(ctx.irMod.types.formatTypeName(xv.ty), "'"))));
+                ctx.setIntrinsicErrAt(modId, tree.nodeIds.items[argsRange.start as i64], concat(name, concat(" expects an integer, got '", concat(ctx.irMod.types.formatTypeName(xv.ty), "'"))));
                 return null;
             }
             if slice.equal(name, "@bitByteSwap") {
                 w := ctx.irMod.types.intBitWidth(xv.ty);
                 if w != 8 and w != 16 and w != 32 and w != 64 {
-                    ctx.setErrAt(modId, nid, concat("@bitByteSwap expects an 8, 16, 32, or 64-bit integer, got '", concat(ctx.irMod.types.formatTypeName(xv.ty), "'")));
+                    ctx.setIntrinsicErrAt(modId, tree.nodeIds.items[argsRange.start as i64], concat("@bitByteSwap expects an 8, 16, 32, or 64-bit integer, got '", concat(ctx.irMod.types.formatTypeName(xv.ty), "'")));
                     return null;
                 }
             }
@@ -693,13 +740,13 @@ sema_call :: scope {
             xv := sema_expr.lowerExpr(ctx, tree.nodeIds.items[argsRange.start as i64], null) ?? return null;
             if xv.diverged or ctx.builder.isDead() { return xv; }
             if !ctx.irMod.types.isInt(xv.ty) {
-                ctx.setErrAt(modId, nid, concat(name, concat(" expects an integer, got '", concat(ctx.irMod.types.formatTypeName(xv.ty), "'"))));
+                ctx.setIntrinsicErrAt(modId, tree.nodeIds.items[argsRange.start as i64], concat(name, concat(" expects an integer, got '", concat(ctx.irMod.types.formatTypeName(xv.ty), "'"))));
                 return null;
             }
             cv := sema_expr.lowerExpr(ctx, tree.nodeIds.items[argsRange.start + 1], null) ?? return null;
             if cv.diverged or ctx.builder.isDead() { return cv; }
             if !ctx.irMod.types.isInt(cv.ty) {
-                ctx.setErrAt(modId, nid, concat(name, concat(" expects an integer shift count, got '", concat(ctx.irMod.types.formatTypeName(cv.ty), "'"))));
+                ctx.setIntrinsicErrAt(modId, tree.nodeIds.items[argsRange.start + 1], concat(name, concat(" expects an integer count, got '", concat(ctx.irMod.types.formatTypeName(cv.ty), "'"))));
                 return null;
             }
             bid := if slice.equal(name, "@bitRotateLeft") then sir.Builtin.bit_rotate_left else sir.Builtin.bit_rotate_right;
@@ -708,12 +755,8 @@ sema_call :: scope {
             return sema_ctx.ExprVal{ ref = r, ty = xv.ty };
         }
         if (slice.equal(name, "@mathAddOverflow") or slice.equal(name, "@mathSubOverflow") or slice.equal(name, "@mathMulOverflow")) and argsRange.len == 2 {
-            av := sema_expr.lowerExpr(ctx, tree.nodeIds.items[argsRange.start as i64], null) ?? return null;
+            av := lowerMathOperand(ctx, name, tree.nodeIds.items[argsRange.start], expectedTy, .overflow, modId) ?? return null;
             if av.diverged or ctx.builder.isDead() { return av; }
-            if !ctx.irMod.types.isInt(av.ty) {
-                ctx.setErrAt(modId, tree.nodeIds.items[argsRange.start as i64], concat(name, concat(" expects an integer, got '", concat(ctx.irMod.types.formatTypeName(av.ty), "'"))));
-                return null;
-            }
             bv := sema_expr.lowerExpr(ctx, tree.nodeIds.items[argsRange.start + 1], av.ty) ?? return null;
             if bv.diverged or ctx.builder.isDead() { return bv; }
             bc := sema_coerce.coerceVal(ctx, bv, av.ty, modId, nid) ?? return null;
@@ -728,13 +771,8 @@ sema_call :: scope {
             return sema_ctx.ExprVal{ ref = r, ty = resTy };
         }
         if (slice.equal(name, "@mathSaturatingAdd") or slice.equal(name, "@mathSaturatingSub")) and argsRange.len == 2 {
-            av := sema_expr.lowerExpr(ctx, tree.nodeIds.items[argsRange.start as i64], null) ?? return null;
+            av := lowerMathOperand(ctx, name, tree.nodeIds.items[argsRange.start], expectedTy, .saturating, modId) ?? return null;
             if av.diverged or ctx.builder.isDead() { return av; }
-            laneTy := if ctx.irMod.types.kindOf(av.ty) == .vector then ctx.irMod.types.types.items[av.ty as i64].elemTy else av.ty;
-            if !ctx.irMod.types.isInt(laneTy) {
-                ctx.setErrAt(modId, tree.nodeIds.items[argsRange.start as i64], concat(name, concat(" expects an integer or integer vector, got '", concat(ctx.irMod.types.formatTypeName(av.ty), "'"))));
-                return null;
-            }
             bv := sema_expr.lowerExpr(ctx, tree.nodeIds.items[argsRange.start + 1], av.ty) ?? return null;
             if bv.diverged or ctx.builder.isDead() { return bv; }
             bc := sema_coerce.coerceVal(ctx, bv, av.ty, modId, nid) ?? return null;
@@ -745,27 +783,20 @@ sema_call :: scope {
         }
         if unaryMath := parseUnaryMathBuiltin(name) {
             if argsRange.len == 1 {
-                xv := sema_expr.lowerExpr(ctx, tree.nodeIds.items[argsRange.start as i64], null) ?? return null;
+                group := if unaryMath == .math_abs then MathOperand.absolute
+                    else if unaryMath == .math_tan or unaryMath == .math_asin or unaryMath == .math_acos or unaryMath == .math_atan then MathOperand.scalarFloat
+                    else MathOperand.floatOrVector;
+                xv := lowerMathOperand(ctx, name, tree.nodeIds.items[argsRange.start], expectedTy, group, modId) ?? return null;
                 if xv.diverged or ctx.builder.isDead() { return xv; }
-                laneTy := if ctx.irMod.types.kindOf(xv.ty) == .vector then ctx.irMod.types.types.items[xv.ty as i64].elemTy else xv.ty;
-                okTy := if unaryMath == .math_abs then (ctx.irMod.types.isFloat(laneTy) or ctx.irMod.types.isSigned(laneTy)) else ctx.irMod.types.isFloat(laneTy);
-                if !okTy {
-                    ctx.setErrAt(modId, nid, concat(name, concat(" does not accept type '", concat(ctx.irMod.types.formatTypeName(xv.ty), "'"))));
-                    return null;
-                }
                 args : [1]u32 = .[ xv.ref ];
                 r := ctx.builder.callBuiltin(xv.ty, unaryMath, args[0..1]);
                 return sema_ctx.ExprVal{ ref = r, ty = xv.ty };
             }
         }
         if (slice.equal(name, "@mathCopySign") or slice.equal(name, "@mathAtan2") or slice.equal(name, "@mathPow")) and argsRange.len == 2 {
-            av := sema_expr.lowerExpr(ctx, tree.nodeIds.items[argsRange.start as i64], null) ?? return null;
+            group := if slice.equal(name, "@mathAtan2") then MathOperand.scalarFloat else MathOperand.floatOrVector;
+            av := lowerMathOperand(ctx, name, tree.nodeIds.items[argsRange.start], expectedTy, group, modId) ?? return null;
             if av.diverged or ctx.builder.isDead() { return av; }
-            laneTy := if ctx.irMod.types.kindOf(av.ty) == .vector then ctx.irMod.types.types.items[av.ty as i64].elemTy else av.ty;
-            if !ctx.irMod.types.isFloat(laneTy) {
-                ctx.setErrAt(modId, nid, concat(name, concat(" expects a float or float vector, got '", concat(ctx.irMod.types.formatTypeName(av.ty), "'"))));
-                return null;
-            }
             bv := sema_expr.lowerExpr(ctx, tree.nodeIds.items[argsRange.start + 1], av.ty) ?? return null;
             if bv.diverged or ctx.builder.isDead() { return bv; }
             bc := sema_coerce.coerceVal(ctx, bv, av.ty, modId, nid) ?? return null;
@@ -775,13 +806,8 @@ sema_call :: scope {
             return sema_ctx.ExprVal{ ref = r, ty = av.ty };
         }
         if slice.equal(name, "@mathFma") and argsRange.len == 3 {
-            av := sema_expr.lowerExpr(ctx, tree.nodeIds.items[argsRange.start as i64], null) ?? return null;
+            av := lowerMathOperand(ctx, name, tree.nodeIds.items[argsRange.start], expectedTy, .floatOrVector, modId) ?? return null;
             if av.diverged or ctx.builder.isDead() { return av; }
-            laneTy := if ctx.irMod.types.kindOf(av.ty) == .vector then ctx.irMod.types.types.items[av.ty as i64].elemTy else av.ty;
-            if !ctx.irMod.types.isFloat(laneTy) {
-                ctx.setErrAt(modId, nid, concat(name, concat(" expects a float or float vector, got '", concat(ctx.irMod.types.formatTypeName(av.ty), "'"))));
-                return null;
-            }
             bv := sema_expr.lowerExpr(ctx, tree.nodeIds.items[argsRange.start + 1], av.ty) ?? return null;
             if bv.diverged or ctx.builder.isDead() { return bv; }
             bc := sema_coerce.coerceVal(ctx, bv, av.ty, modId, nid) ?? return null;
@@ -799,7 +825,7 @@ sema_call :: scope {
             isLoad := slice.equal(name, "@volatileLoad");
             wantArity : u32 = if isLoad then 2 else 3;
             if argsRange.len != wantArity {
-                ctx.setErrAt(modId, nid, if isLoad then "@volatileLoad expects 2 arguments" else "@volatileStore expects 3 arguments");
+                ctx.setIntrinsicErrAt(modId, nid, if isLoad then "@volatileLoad expects 2 arguments" else "@volatileStore expects 3 arguments");
                 return null;
             }
             tt := *ctx.irMod.types;
@@ -811,7 +837,7 @@ sema_call :: scope {
             ek := tt.kindOf(elemTy);
             hasStorage := ek != .void and ek != .noreturn and ek != .type_value and ek != .unresolved and !sema_coerce.isConstraintType(ctx, elemTy);
             if !hasStorage or tt.sizeOf(elemTy) == 0 {
-                ctx.setErrAt(modId, arg0, concat("volatile access requires a type with storage — '", concat(tt.formatTypeName(elemTy), "' is not eligible")));
+                ctx.setIntrinsicErrAt(modId, arg0, concat("volatile access requires a type with storage — '", concat(tt.formatTypeName(elemTy), "' is not eligible")));
                 return null;
             }
             ptrVal := sema_expr.lowerExpr(ctx, tree.nodeIds.items[argsRange.start + 1], null) ?? return null;
@@ -845,7 +871,7 @@ sema_call :: scope {
                 return null;
             };
             if ord == .release or ord == .acq_rel {
-                ctx.setErrAt(modId, nid, "atomic load ordering cannot be .release or .acqRel");
+                ctx.setErrAt(modId, tree.nodeIds.items[argsRange.start + 2], "atomic load ordering cannot be .release or .acqRel (use .relaxed / .acquire / .seqCst)");
                 return null;
             }
             r := ctx.builder.emitInst(sir.InstRec{ op = .atomic_load, ty = valTy, a = pc.ref, ordering = ord });
@@ -872,7 +898,7 @@ sema_call :: scope {
                 return null;
             };
             if ord == .acquire or ord == .acq_rel {
-                ctx.setErrAt(modId, nid, "atomic store ordering cannot be .acquire or .acqRel");
+                ctx.setErrAt(modId, tree.nodeIds.items[argsRange.start + 3], "atomic store ordering cannot be .acquire or .acqRel (use .relaxed / .release / .seqCst)");
                 return null;
             }
             ctx.builder.emitVoid(sir.InstRec{ op = .atomic_store, ty = ir_types.TYPE_VOID, a = pc.ref, b = vc.ref, optTy = valTy, ordering = ord });
@@ -910,11 +936,13 @@ sema_call :: scope {
                 return null;
             };
             if fOrd == .release or fOrd == .acq_rel {
-                ctx.setErrAt(modId, nid, "atomic compare-exchange failure ordering cannot be .release or .acqRel");
+                ctx.setErrAt(modId, tree.nodeIds.items[argsRange.start + 5], "atomic compare-exchange failure ordering cannot be .release or .acqRel (use .relaxed / .acquire / .seqCst)");
                 return null;
             }
             if atomicOrderRank(fOrd) > atomicOrderRank(sOrd) {
-                ctx.setErrAt(modId, nid, "atomic compare-exchange failure ordering cannot be stronger than success ordering");
+                msg := concat("atomic compare-exchange failure ordering ('.", sir.orderingName(fOrd));
+                msg = concat(msg, "') cannot be stronger than the success ordering ('.");
+                ctx.setErrAt(modId, tree.nodeIds.items[argsRange.start + 5], concat(msg, concat(sir.orderingName(sOrd), "')")));
                 return null;
             }
             optTy := ctx.irMod.types.optionalOf(valTy);
@@ -975,7 +1003,7 @@ sema_call :: scope {
                 return null;
             };
             if ord == .relaxed {
-                ctx.setErrAt(modId, nid, "fence ordering cannot be .relaxed");
+                ctx.setErrAt(modId, tree.nodeIds.items[argsRange.start], "fence ordering cannot be .relaxed (use .acquire / .release / .acqRel / .seqCst)");
                 return null;
             }
             ctx.builder.emitVoid(sir.InstRec{ op = .atomic_fence, ty = ir_types.TYPE_VOID, ordering = ord });
@@ -2476,7 +2504,7 @@ sema_call :: scope {
             return null;
         }
         if argsRange.len < 2 or argsRange.len > 3 {
-            ctx.setErrAt(modId, nid, concat("@convert takes 2 or 3 arguments, got ", sema_ctx.SemaCtx.u32Key(argsRange.len)));
+            ctx.setErrAt(modId, ctx.calleeNode(modId, nid), concat("@convert takes 2 or 3 arguments, got ", sema_ctx.SemaCtx.u32Key(argsRange.len)));
             return null;
         }
         typeNode := typeNodeOpt ?? {
@@ -3652,7 +3680,7 @@ sema_call :: scope {
             if sub.find(fnGenNames.items[gi]) == null { return null; }
             gi += 1;
         }
-        fid := sema_decl.ensureFunctionWithPack(ctx, fnModId, fnScopeId, fnNodeId, *sub, packTys.items, null, callModId, callNid) ?? return null;
+        fid := sema_decl.ensureFunctionWithPack(ctx, fnModId, fnScopeId, fnNodeId, *sub, packTys.items, null, sema_ctx.SourceSite{ modId = callModId, nid = callNid }) ?? return null;
         if ctx.fnState.active and ctx.fnState.fid == fid and ctx.fnState.retTyPending { return null; }
         return ctx.funcs.items[fid].retTy;
     }
@@ -3760,9 +3788,7 @@ sema_call :: scope {
                 }
                 if slice.equal(nm, "@simdMask") and ca.args.len == 1 {
                     if lt := inferTypeOfExpr(ctx, modId, scopeId, tree.nodeIds.items[ca.args.start], subst) {
-                        if ctx.irMod.types.kindOf(lt) == .vector {
-                            return ctx.irMod.types.internInt(ctx.irMod.types.types.items[lt].count as u8, false);
-                        }
+                        return simdMaskType(ctx, modId, tree.nodeIds.items[ca.args.start], lt);
                     }
                     return null;
                 }
@@ -4468,15 +4494,7 @@ sema_call :: scope {
             case .closure_type_expr: |_| {}
             else: return null;
         }
-        lhsTid := sema_types.resolveConcreteType(ctx, modId, scopeId, lhsNode, *ctx.fnState.subst) ?? return null;
-        if ctx.irMod.types.isInt(lhsTid) {
-            w := ctx.irMod.types.intBitWidth(lhsTid);
-            if w < 1 or w > 64 {
-                ctx.setErrAt(modId, lhsNode, "@int width is out of range");
-                return null;
-            }
-        }
-        return lhsTid;
+        return sema_types.resolveConcreteType(ctx, modId, scopeId, lhsNode, *ctx.fnState.subst);
     }
 
     private emitRuntimeIsAnswer :: (ctx: *sema_ctx.SemaCtx, tagRef: u32, modId: u32, scopeId: u32, rhsNode: ast.NodeId, lhsNode: ast.NodeId, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
@@ -5087,7 +5105,7 @@ sema_call :: scope {
                     if od := sema_types.resolveDeclName(ctx, scopeId, objPath, false) {
                         if fod := sema_types.followDeclAlias(ctx, od) {
                             if fod.kind == .scope_d or fod.kind == .namespace_d {
-                                ctx.setErrAt(modId, fa.object, concat("namespace '", concat(objPath, concat("' has no member '", concat(fa.field, "'")))));
+                                ctx.setErrAt(modId, calleeNid, concat("namespace '", concat(objPath, concat("' has no member '", concat(fa.field, "'")))));
                                 return null;
                             }
                         }
@@ -7219,7 +7237,7 @@ sema_call :: scope {
             return null;
         }
 
-        fid := sema_decl.ensureFunctionWithPack(ctx, fnModId, fnScopeId, fnNodeId, *prep.sub, prep.packTys.items, null, callModId, callNid) ?? return null;
+        fid := sema_decl.ensureFunctionWithPack(ctx, fnModId, fnScopeId, fnNodeId, *prep.sub, prep.packTys.items, null, sema_ctx.SourceSite{ modId = callModId, nid = callNid }) ?? return null;
         return emitInvokeCall(ctx, fnModId, fnScopeId, fd, fid, *prep, callModId, callNid);
     }
 
