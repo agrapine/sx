@@ -1488,6 +1488,7 @@ examples = (
     "std/a-written-file-reports-its-kind-size-and-link-count",
     "std/a-zero-timeout-poll-with-no-descriptors-returns-zero",
     "types/reflected-member-slices-preserve-names-and-values",
+    "types/builtin-sizes-match-their-storage-strides",
 )
 failed = False
 for bits in (32, 64):
