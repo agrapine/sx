@@ -1591,6 +1591,8 @@ for src in \
     examples/types/a-variant-literal-builds-its-payload-in-the-slot.sx \
     examples/types/a-variant-literal-at-compile-time-takes-its-payload-default-in-empty-braces.sx \
     examples/types/a-variant-literal-at-compile-time-takes-the-default-of-its-payload-type.sx \
+    examples/comptime/a-union-laid-out-by-the-pointer-width-leaves-compile-time-at-the-compiler-width.sx \
+    examples/comptime/a-null-optional-union-leaves-compile-time-in-a-value-built-there.sx \
     "$work/boot_rt_checks.sx"; do
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/rt_zig_${rid}" >/dev/null
@@ -1620,13 +1622,17 @@ for src in \
     rt_ok=$((rt_ok + 1))
 done
 
-# sx-boot refuses a compile-time result that cannot leave compile time, with the reason.
+# sx-boot refuses a compile-time result that cannot leave compile time for the
+# target, with the reason.
 for spec in \
-    "examples/diagnostics/2006-diagnostics-escape-global-interior.sx|escape: the value points into a global's compile-time state, which is discarded" \
-    "examples/diagnostics/2007-diagnostics-escape-unwalkable-layout.sx|escape: a referent with no layout ('*void') cannot be materialized — carry the concrete type"; do
-    IFS='|' read -r src want <<< "$spec"
+    "examples/diagnostics/2006-diagnostics-escape-global-interior.sx|escape: the value points into a global's compile-time state, which is discarded|" \
+    "examples/diagnostics/2007-diagnostics-escape-unwalkable-layout.sx|escape: a referent with no layout ('*void') cannot be materialized — carry the concrete type|" \
+    "examples/diagnostics/a-union-literal-that-may-hold-an-address-stays-at-compile-time.sx|escape: a 'Slot' value cannot leave compile time: its member 'target' may hold an address, and the value does not say which member is live|" \
+    "examples/diagnostics/a-union-laid-out-by-the-pointer-width-stays-at-compile-time-for-another-width.sx|escape: a 'Mix' value cannot leave compile time: its member 's' is laid out by the pointer width, which differs between the compiler and the target, and the value does not say which member is live|wasm32-unknown-emscripten" \
+    "examples/diagnostics/a-zero-union-in-a-value-built-at-compile-time-stays-there-for-another-width.sx|escape: a 'Mix' value cannot leave compile time: its member 's' is laid out by the pointer width, which differs between the compiler and the target, and the value does not say which member is live|wasm32-unknown-emscripten"; do
+    IFS='|' read -r src want tgt <<< "$spec"
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
-    if SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --no-cache "$src" -o "$work/escape_bad_${rid}" 2> "$work/escape_bad_${rid}.err"; then
+    if SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --no-cache ${tgt:+--target "$tgt"} "$src" -o "$work/escape_bad_${rid}" 2> "$work/escape_bad_${rid}.err"; then
         echo "FAIL escape refusal [$src]: sx-boot built it" >&2
         exit 1
     fi
@@ -1636,6 +1642,15 @@ for spec in \
     fi
     rt_ok=$((rt_ok + 1))
 done
+
+# sx-boot keeps a zero union of a global that no compile-time code builds for a
+# target of another pointer width.
+src=examples/comptime/a-zero-union-leaves-compile-time-for-another-width-when-no-code-builds-it.sx
+if ! SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --target wasm32-unknown-emscripten "$src" -o "$work/escape_ok.ll" 2> "$work/escape_ok.err"; then
+    echo "FAIL escape acceptance [$src]: $(cat "$work/escape_ok.err")" >&2
+    exit 1
+fi
+rt_ok=$((rt_ok + 1))
 
 # sx-boot refuses an enum construction that names no payload it can build, with the reason.
 for spec in \
