@@ -302,6 +302,19 @@ for spec in \
 done
 echo "llvm_parity [sx-boot emit-ll target matrix]: ${probe_ok}/${probe_ok} targets verified OK"
 
+SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll examples/errors/1004-errors-try.sx -o "$work/tag.ll"
+SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll examples/errors/1026-errors-failable-main.sx -o "$work/value_tag.ll"
+for fn in inner outer; do
+    if ! grep -Eq "^define internal i32 @sx\.[0-9]+\.$fn\(" "$work/tag.ll"; then
+        echo "FAIL error-only return in $fn must use the scalar tag" >&2
+        exit 1
+    fi
+done
+if ! grep -Eq '^define internal \{ i32, i32 \} @sx\.[0-9]+\.inner\(' "$work/value_tag.ll"; then
+    echo "FAIL failable return lost its success value" >&2
+    exit 1
+fi
+
 for spec in "ios-sim|true" "ios|false"; do
     IFS='|' read -r target simulator <<< "$spec"
     SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" ir --target "$target" --opt 2 \
