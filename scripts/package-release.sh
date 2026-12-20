@@ -12,9 +12,9 @@ Options:
   --out-dir <dir>       Output directory for the tarball and .sha256 file
   --platform <os-arch>  darwin-arm64 | darwin-x86_64 | linux-x86_64 | linux-arm64
   --llvm-prefix <path>  LLVM 22 prefix (default: brew --prefix llvm@22 or /usr/lib/llvm-22)
-  --target <triple>     Optional Zig -Dtarget value
-  --cpu <name>          Zig -Dcpu value (default: baseline)
-  --optimize <mode>     Zig -Doptimize mode (default: ReleaseFast)
+  --emit-darwin-ir DIR  On Linux, also write the macOS seed IR for this CPU
+  --darwin-ir DIR       On macOS, read the matching Linux build's seed IR
+  --macos-min VERSION   Minimum macOS version of the installed compiler
   --no-smoke            Skip extracting and running the archive smoke test
 EOF
     exit 1
@@ -24,9 +24,9 @@ VERSION=""
 OUT_DIR=""
 PLATFORM=""
 LLVM_PREFIX=""
-ZIG_TARGET=""
-ZIG_CPU="baseline"
-OPTIMIZE="ReleaseFast"
+EMIT_DARWIN_IR=""
+DARWIN_IR=""
+MACOS_MIN=""
 RUN_SMOKE=1
 
 while [ $# -gt 0 ]; do
@@ -39,12 +39,12 @@ while [ $# -gt 0 ]; do
             PLATFORM="${2:-}"; shift 2 ;;
         --llvm-prefix)
             LLVM_PREFIX="${2:-}"; shift 2 ;;
-        --target)
-            ZIG_TARGET="${2:-}"; shift 2 ;;
-        --cpu)
-            ZIG_CPU="${2:-}"; shift 2 ;;
-        --optimize)
-            OPTIMIZE="${2:-}"; shift 2 ;;
+        --emit-darwin-ir)
+            EMIT_DARWIN_IR="${2:-}"; shift 2 ;;
+        --darwin-ir)
+            DARWIN_IR="${2:-}"; shift 2 ;;
+        --macos-min)
+            MACOS_MIN="${2:-}"; shift 2 ;;
         --no-smoke)
             RUN_SMOKE=0; shift ;;
         -h|--help)
@@ -59,6 +59,7 @@ done
 [ -n "$OUT_DIR" ] || { echo "error: --out-dir is required" >&2; usage; }
 
 VERSION="${VERSION#v}"
+[[ "$VERSION" =~ ^[0-9a-zA-Z][0-9a-zA-Z.+_-]*$ ]] || { echo "error: invalid release version" >&2; exit 1; }
 
 detect_platform() {
     local os arch
@@ -81,11 +82,10 @@ if [ -z "$PLATFORM" ]; then
     PLATFORM="$(detect_platform)"
 fi
 
+[ "$PLATFORM" = "$(detect_platform)" ] || { echo "error: build on the release platform" >&2; exit 1; }
 case "$PLATFORM" in
-    darwin-arm64|darwin-x86_64|linux-x86_64|linux-arm64) ;;
-    *)
-        echo "error: unsupported platform '$PLATFORM'" >&2
-        exit 1 ;;
+    darwin-*) [ -n "$DARWIN_IR" ] && [ -n "$MACOS_MIN" ] && [ -z "$EMIT_DARWIN_IR" ] || usage ;;
+    linux-*) [ -z "$DARWIN_IR" ] && [ -z "$MACOS_MIN" ] || usage ;;
 esac
 
 if [ -z "$LLVM_PREFIX" ]; then
@@ -116,22 +116,46 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 ARCHIVE_STEM="sx-${VERSION}-${PLATFORM}"
 STAGE_PARENT="$WORK_DIR/stage"
 STAGE="$STAGE_PARENT/$ARCHIVE_STEM"
-mkdir -p "$STAGE/lib"
-
-BUILD_ARGS=(
-    "-Doptimize=${OPTIMIZE}"
-    "-Dcpu=${ZIG_CPU}"
-    "-Dversion=${VERSION}"
-    "-Dllvm-prefix=${LLVM_PREFIX}"
-    "--prefix" "$STAGE"
-)
-if [ -n "$ZIG_TARGET" ]; then
-    BUILD_ARGS+=("-Dtarget=${ZIG_TARGET}")
-fi
+mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/licenses"
+export CLANG="$LLVM_PREFIX/bin/clang"
+export LLVM_OPT="$LLVM_PREFIX/bin/opt"
+if [ ! -x "$CLANG" ]; then CLANG="$LLVM_PREFIX/bin/clang-22"; fi
+if [ ! -x "$LLVM_OPT" ]; then LLVM_OPT="$LLVM_PREFIX/bin/opt-22"; fi
+DARWIN_TARGET="${PLATFORM#*-}-apple-darwin"
 
 echo "Building sx ${VERSION} for ${PLATFORM}..."
-(cd "$ROOT_DIR" && zig build "${BUILD_ARGS[@]}")
+if [ -n "$DARWIN_IR" ]; then
+    [ "$(cat "$DARWIN_IR/revision")" = "$(git -C "$ROOT_DIR" rev-parse HEAD)" ] || {
+        echo "error: macOS seed belongs to another revision" >&2; exit 1
+    }
+    (cd "$DARWIN_IR" && shasum -a 256 -c driver.ll.sha256)
+    grep -Fxq "target triple = \"$DARWIN_TARGET\"" "$DARWIN_IR/driver.ll" || {
+        echo "error: expected $DARWIN_TARGET seed IR" >&2; exit 1
+    }
+    export MACOSX_DEPLOYMENT_TARGET="$MACOS_MIN"
+    "$CLANG" -Wno-override-module -O2 "$DARWIN_IR/driver.ll" \
+        "$ROOT_DIR/library/vendors/sx_trace_runtime/sx_trace.c" -o "$WORK_DIR/seed"
+    (cd "$ROOT_DIR" && SX_STDLIB_PATH="$ROOT_DIR/library" "$WORK_DIR/seed" build \
+        --backend llvm --no-cache --no-self-contained --opt 2 --lflags "-Wl,-rpath,@loader_path/../lib" \
+        compiler/driver/main.sx -o "$STAGE/bin/sx")
+else
+    bash "$ROOT_DIR/scripts/build-selfhost.sh" --output "$STAGE/bin/sx"
+    if [ -n "$EMIT_DARWIN_IR" ]; then
+        mkdir -p "$EMIT_DARWIN_IR"
+        EMIT_DARWIN_IR="$(cd "$EMIT_DARWIN_IR" && pwd)"
+        (cd "$ROOT_DIR" && SX_STDLIB_PATH="$ROOT_DIR/library" "$STAGE/bin/sx" emit-ll \
+            --target "$DARWIN_TARGET" compiler/driver/main.sx -o "$EMIT_DARWIN_IR/driver.ll")
+        git -C "$ROOT_DIR" rev-parse HEAD > "$EMIT_DARWIN_IR/revision"
+        (cd "$EMIT_DARWIN_IR" && sha256sum driver.ll > driver.ll.sha256)
+    fi
+fi
 
+printf '%s\n' "$VERSION" > "$STAGE/VERSION"
+cp -R "$ROOT_DIR/library" "$STAGE/library"
+cp -L "$CLANG" "$STAGE/bin/clang"
+cp -L "$LLVM_OPT" "$STAGE/bin/opt"
+EXECUTABLES=("$STAGE/bin/sx" "$STAGE/bin/clang" "$STAGE/bin/opt")
+chmod u+w "${EXECUTABLES[@]}"
 [ -x "$STAGE/bin/sx" ] || { echo "error: missing $STAGE/bin/sx" >&2; exit 1; }
 [ -f "$STAGE/library/modules/std.sx" ] || { echo "error: missing $STAGE/library/modules/std.sx" >&2; exit 1; }
 
@@ -156,18 +180,6 @@ normalize_macos_version() {
     fi
 }
 
-expected_macos_minos() {
-    local triple="$1"
-    case "$triple" in
-        *macos.*)
-            local rest="${triple#*macos.}"
-            rest="${rest%%...*}"
-            rest="${rest%%-*}"
-            normalize_macos_version "$rest"
-            ;;
-    esac
-}
-
 resolve_macos_dep() {
     local dep="$1"
     local origin_dir="$2"
@@ -188,9 +200,46 @@ resolve_macos_dep() {
     return 1
 }
 
+macos_notices() {
+    local prefix="$1" file dest
+    if [ -d "$prefix/conda-meta" ]; then
+        # The Intel build collects licenses from the extracted Conda packages.
+        if [ ! -d "$STAGE/licenses/conda" ]; then
+            cp -R "$prefix/licenses" "$STAGE/licenses/conda"
+        fi
+        return
+    fi
+    dest="$STAGE/licenses/$(basename "$prefix")"
+    if [ -d "$dest" ]; then return; fi
+    for file in "$prefix"/LICENSE* "$prefix"/COPYING* "$prefix"/NOTICE*; do
+        [ -f "$file" ] || continue
+        mkdir -p "$dest"
+        cp "$file" "$dest/"
+    done
+    [ -d "$dest" ] || { echo "error: no license in $prefix" >&2; exit 1; }
+}
+
+macos_rpaths() {
+    otool -l "$1" | awk '$1 == "cmd" && $2 == "LC_RPATH" {found=1; next} found && $1 == "path" {print $2; found=0}'
+}
+
 bundle_macos_libs() {
-    local -a queue=("$STAGE/bin/sx")
-    local -a origin_dirs=("$LLVM_PREFIX/lib")
+    local -a queue=("${EXECUTABLES[@]}")
+    # Clang passes libLTO to the linker without loading it as a dependency.
+    if [ -f "$LLVM_PREFIX/lib/libLTO.dylib" ]; then
+        cp -L "$LLVM_PREFIX/lib/libLTO.dylib" "$STAGE/lib/"
+        chmod u+w "$STAGE/lib/libLTO.dylib"
+        queue+=("$STAGE/lib/libLTO.dylib")
+    fi
+    local -a origin_dirs=()
+    local file
+    for file in "${queue[@]}"; do origin_dirs+=("$LLVM_PREFIX/lib"); done
+    macos_notices "$LLVM_PREFIX"
+    local runtime="$LLVM_PREFIX/lib/clang/22/lib/darwin/libclang_rt.osx.a"
+    if [ -f "$runtime" ]; then
+        mkdir -p "$STAGE/lib/clang/22/lib/darwin"
+        cp "$runtime" "$STAGE/lib/clang/22/lib/darwin/"
+    fi
     local idx=0
 
     while [ $idx -lt ${#queue[@]} ]; do
@@ -217,6 +266,7 @@ bundle_macos_libs() {
                     echo "error: cannot resolve macOS library '$dep' (referenced by $current)" >&2
                     exit 1
                 }
+                macos_notices "$(dirname "$(dirname "$resolved")")"
                 cp -L "$resolved" "$STAGE/lib/$base"
                 chmod u+w "$STAGE/lib/$base"
                 queue+=("$STAGE/lib/$base")
@@ -225,73 +275,44 @@ bundle_macos_libs() {
         done < <(otool -L "$current" | tail -n +2 | awk '{print $1}')
     done
 
-    local bin="$STAGE/bin/sx"
-    chmod u+w "$bin"
-    while IFS= read -r dep; do
-        [ -n "$dep" ] || continue
-        case "$dep" in
-            /usr/lib/*|/System/Library/*|@rpath/*) continue ;;
-        esac
-        install_name_tool -change "$dep" "@rpath/$(basename "$dep")" "$bin"
-    done < <(otool -L "$bin" | tail -n +2 | awk '{print $1}')
-
-    for lib in "$STAGE/lib"/*.dylib; do
-        [ -f "$lib" ] || continue
-        local base
-        base="$(basename "$lib")"
-        local self_id
-        self_id="$(otool -D "$lib" | sed -n '2p' | awk '{print $1}')"
-        install_name_tool -id "@rpath/$base" "$lib"
+    local target rpath needed self_id
+    for target in "${queue[@]}"; do
+        self_id=""
+        needed='@loader_path/../lib'
+        if [[ "$target" == *.dylib ]]; then
+            self_id="$(otool -D "$target" | sed -n '2p' | awk '{print $1}')"
+            needed='@loader_path'
+        fi
         while IFS= read -r dep; do
-            [ -n "$dep" ] || continue
-            [ "$dep" != "$self_id" ] || continue
-            [ "$dep" != "@rpath/$base" ] || continue
+            [ -n "$dep" ] && [ "$dep" != "$self_id" ] || continue
             case "$dep" in
                 /usr/lib/*|/System/Library/*|@rpath/*) continue ;;
             esac
-            install_name_tool -change "$dep" "@rpath/$(basename "$dep")" "$lib"
-        done < <(otool -L "$lib" | tail -n +2 | awk '{print $1}')
-
-        local has_loader_path=0
+            install_name_tool -change "$dep" "@rpath/$(basename "$dep")" "$target"
+        done < <(otool -L "$target" | tail -n +2 | awk '{print $1}')
+        if [ -n "$self_id" ]; then
+            install_name_tool -id "@rpath/$(basename "$target")" "$target"
+        fi
+        local kept=0
         while IFS= read -r rpath; do
-            [ -n "$rpath" ] || continue
-            case "$rpath" in
-                @loader_path)
-                    if [ "$has_loader_path" -eq 0 ]; then
-                        has_loader_path=1
-                    else
-                        install_name_tool -delete_rpath "$rpath" "$lib"
-                    fi
-                    ;;
-                @loader_path/../lib)
-                    if [ "$has_loader_path" -eq 0 ]; then
-                        install_name_tool -rpath "$rpath" "@loader_path" "$lib"
-                        has_loader_path=1
-                    else
-                        install_name_tool -delete_rpath "$rpath" "$lib"
-                    fi
-                    ;;
-                *)
-                    install_name_tool -delete_rpath "$rpath" "$lib" ;;
-            esac
-        done < <(otool -l "$lib" | awk '$1 == "cmd" && $2 == "LC_RPATH" {found=1; next} found && $1 == "path" {print $2; found=0}')
+            if [ "$rpath" = "$needed" ] && [ "$kept" -eq 0 ]; then
+                kept=1
+            else
+                install_name_tool -delete_rpath "$rpath" "$target"
+            fi
+        done < <(macos_rpaths "$target")
+        if [ "$kept" -eq 0 ]; then
+            install_name_tool -add_rpath "$needed" "$target"
+        fi
+        codesign --force --sign - "$target" >/dev/null 2>&1
+        [ "$(macos_rpaths "$target")" = "$needed" ] || {
+            echo "error: $target must use LC_RPATH $needed" >&2; exit 1
+        }
     done
 
-    for lib in "$STAGE/lib"/*.dylib; do
-        [ -f "$lib" ] || continue
-        codesign --force --sign - "$lib" >/dev/null 2>&1
-    done
-    codesign --force --sign - "$bin" >/dev/null 2>&1
-
-    # Verify LC_RPATH, deployment floor, and that every @rpath target is bundled.
-    otool -l "$bin" | awk '$1 == "cmd" && $2 == "LC_RPATH" {found=1; next} found && $1 == "path" {print $2; found=0}' \
-        | grep -qx '@loader_path/../lib' || {
-        echo "error: $bin is missing LC_RPATH @loader_path/../lib" >&2
-        exit 1
-    }
-
+    local bin="$STAGE/bin/sx"
     local want_minos
-    want_minos="$(expected_macos_minos "$ZIG_TARGET")"
+    want_minos="$(normalize_macos_version "$MACOS_MIN")"
     if [ -n "$want_minos" ]; then
         local actual_minos
         actual_minos="$(otool -l "$bin" | awk '
@@ -306,7 +327,7 @@ bundle_macos_libs() {
         fi
     fi
 
-    for target in "$bin" "$STAGE/lib"/*.dylib; do
+    for target in "${queue[@]}"; do
         [ -f "$target" ] || continue
         local skip_first=2
         [[ "$target" == *.dylib ]] && skip_first=3
@@ -339,6 +360,15 @@ is_linux_base_lib() {
     esac
 }
 
+linux_notice() {
+    local path pkg
+    path="$(readlink -f "$1")"
+    pkg="$(dpkg-query -S "$path" 2>/dev/null || dpkg-query -S "${path#/usr}")"
+    pkg="${pkg%%:*}"
+    mkdir -p "$STAGE/licenses/$pkg"
+    cp -L "/usr/share/doc/$pkg/copyright" "$STAGE/licenses/$pkg/"
+}
+
 bundle_linux_libs() {
     for tool in readelf ldd patchelf; do
         command -v "$tool" >/dev/null 2>&1 || {
@@ -347,7 +377,11 @@ bundle_linux_libs() {
         }
     done
 
-    local -a queue=("$STAGE/bin/sx")
+    local -a queue=("${EXECUTABLES[@]}")
+    linux_notice "$CLANG"
+    linux_notice "$LLVM_OPT"
+    linux_notice "$CLANG_INCLUDE_SRC/stddef.h"
+    cp -R /usr/share/common-licenses "$STAGE/licenses/"
     local idx=0
 
     while [ $idx -lt ${#queue[@]} ]; do
@@ -377,13 +411,17 @@ bundle_linux_libs() {
                 exit 1
             }
 
+            linux_notice "$resolved"
             cp -L "$resolved" "$STAGE/lib/$soname"
             chmod u+w "$STAGE/lib/$soname"
             queue+=("$STAGE/lib/$soname")
         done < <(readelf -d "$current" | sed -n 's/.*(NEEDED).*Shared library: \[\(.*\)\].*/\1/p')
     done
 
-    patchelf --force-rpath --set-rpath '$ORIGIN/../lib' "$STAGE/bin/sx"
+    local exe
+    for exe in "${EXECUTABLES[@]}"; do
+        patchelf --force-rpath --set-rpath '$ORIGIN/../lib' "$exe"
+    done
     for lib in "$STAGE/lib"/*.so*; do
         [ -f "$lib" ] || continue
         patchelf --force-rpath --set-rpath '$ORIGIN' "$lib"
@@ -392,30 +430,32 @@ bundle_linux_libs() {
     # Verify with an empty LD_LIBRARY_PATH that every non-base library loads from $STAGE/lib.
     local stage_real verify_out
     stage_real="$(cd "$STAGE" && pwd -P)"
-    verify_out="$(LD_LIBRARY_PATH="" ldd "$STAGE/bin/sx")"
-    if printf '%s\n' "$verify_out" | grep -q 'not found'; then
-        echo "error: unresolved shared library in packaged bin/sx:" >&2
-        printf '%s\n' "$verify_out" >&2
-        exit 1
-    fi
-    while IFS= read -r line; do
-        local soname resolved
-        soname="$(printf '%s\n' "$line" | awk '{print $1}')"
-        resolved="$(printf '%s\n' "$line" | awk '$2 == "=>" {print $3}')"
-        [ -n "$resolved" ] || continue
-        if is_linux_base_lib "$soname"; then
-            continue
+    for exe in "${EXECUTABLES[@]}"; do
+        verify_out="$(LD_LIBRARY_PATH="" ldd "$exe")"
+        if printf '%s\n' "$verify_out" | grep -q 'not found'; then
+            echo "error: unresolved shared library in $exe:" >&2
+            printf '%s\n' "$verify_out" >&2
+            exit 1
         fi
-        local resolved_real
-        resolved_real="$(readlink -f "$resolved")"
-        case "$resolved_real" in
-            "$stage_real/lib/"*) ;;
-            *)
-                echo "error: non-base library '$soname' resolved outside bundle: $resolved ($resolved_real)" >&2
-                exit 1
-                ;;
-        esac
-    done <<< "$verify_out"
+        while IFS= read -r line; do
+            local soname resolved
+            soname="$(printf '%s\n' "$line" | awk '{print $1}')"
+            resolved="$(printf '%s\n' "$line" | awk '$2 == "=>" {print $3}')"
+            [ -n "$resolved" ] || continue
+            if is_linux_base_lib "$soname"; then
+                continue
+            fi
+            local resolved_real
+            resolved_real="$(readlink -f "$resolved")"
+            case "$resolved_real" in
+                "$stage_real/lib/"*) ;;
+                *)
+                    echo "error: non-base library '$soname' resolved outside bundle: $resolved ($resolved_real)" >&2
+                    exit 1
+                    ;;
+            esac
+        done <<< "$verify_out"
+    done
 }
 
 case "$PLATFORM" in
@@ -438,6 +478,7 @@ else
 fi
 
 if [ "$RUN_SMOKE" -eq 1 ]; then
+    unset CLANG LLVM_OPT SX_ZIG
     SMOKE="$WORK_DIR/smoke"
     mkdir -p "$SMOKE/install" "$SMOKE/bin" "$SMOKE/work"
     tar -xzf "$ARCHIVE_FILE" --strip-components=1 -C "$SMOKE/install"
@@ -517,6 +558,15 @@ EOF
         echo "error: expected 'sx ${VERSION}', got '${got_version}'" >&2
         exit 1
     fi
+
+    (
+        cd "$SMOKE/work"
+        unset SX_STDLIB_PATH LD_LIBRARY_PATH DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH
+        "$SMOKE/bin/sx" ir --opt 2 hello.sx > hello.ll
+        grep -q '@main(' hello.ll
+        "$SMOKE/bin/sx" build --no-cache --no-self-contained hello.sx -o host
+        [ "$(./host)" = "hello from release" ]
+    )
 
     got_hello="$(cd "$SMOKE/work" && env -u SX_STDLIB_PATH -u LD_LIBRARY_PATH -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH \
         "$SMOKE/bin/sx" run hello.sx)"
