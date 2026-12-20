@@ -475,6 +475,17 @@ llvm_emit :: scope {
                     e.setErr("global references unavailable global target");
                     return .{ lt = llvmTy, text = "null" };
                 };
+                if e.startupAligned.items[cv.idVal] != null and (lt.kind == .ptr_ty or lt.kind == .int_ty) {
+                    isInt := lt.kind == .int_ty;
+                    e.alignedFixups.append(.{
+                        holder = e.constHolder,
+                        offset = e.constAt,
+                        target = cv.idVal,
+                        addend = cv.intVal,
+                        intLt = if isInt then llvmTy else null,
+                    });
+                    return .{ lt = llvmTy, text = if isInt then "0" else "null" };
+                }
                 ptrExpr := gsym;
                 if cv.intVal != 0 {
                     gtb : llvm_irbuf.TextBuf = .{};
@@ -566,9 +577,12 @@ llvm_emit :: scope {
                     nv := llvm_types.failableValueSlotCount(e.m, cIr);
                     fIr = if i < nv then llvm_types.failableValueSlotType(e.m, cIr, i) else tr.auxTy;
                 }
+                base := e.constAt;
+                e.constAt = base + constFieldOffset(e, tr, llvmTy, i);
                 r := if fLt == e.tc.ltZeroBytes
                     then ConstRendered{ lt = fLt, text = "zeroinitializer" }
                     else renderConstVal(e, fIr, fLt, *cv.elems.items[i]);
+                e.constAt = base;
                 if r.lt != fLt { exact = false; }
                 rendered.append(r);
                 i += 1;
@@ -595,8 +609,12 @@ llvm_emit :: scope {
             defer rendered.deinit();
             exact := true;
             i : i64 = 0;
+            elemSz := e.tc.get(lt.elem).abiSize;
             while i < cv.elems.len {
+                base := e.constAt;
+                e.constAt = base + (i as u64) * elemSz;
                 r := renderConstVal(e, elemIr, lt.elem, *cv.elems.items[i]);
+                e.constAt = base;
                 if r.lt != lt.elem { exact = false; }
                 rendered.append(r);
                 i += 1;
@@ -629,9 +647,13 @@ llvm_emit :: scope {
             tb : llvm_irbuf.TextBuf = .{};
             tb.putc('<');
             i : i64 = 0;
+            elemSz := e.tc.get(lt.elem).abiSize;
             while i < cv.elems.len {
                 if i > 0 { tb.puts(", "); }
+                base := e.constAt;
+                e.constAt = base + (i as u64) * elemSz;
                 r := renderConstVal(e, elemIr, lt.elem, *cv.elems.items[i]);
+                e.constAt = base;
                 tb.puts(e.tc.textOf(lt.elem));
                 tb.putc(' ');
                 tb.puts(r.text);
@@ -644,6 +666,12 @@ llvm_emit :: scope {
         return .{ lt = llvmTy, text = "undef" };
     }
 
+    // The offset of element `i` of a constant of `tr` that renders as `llvmTy`.
+    constFieldOffset :: (e: *llvm_state.Emitter, tr: *sir.TypeRec, llvmTy: u32, i: i64) -> u64 {
+        if tr.kind == .struct_ty and i < tr.fields.len { return tr.fields.items[i].offset as u64; }
+        return e.tc.structFieldOffset(llvmTy, i);
+    }
+
     packRenderedStruct :: (e: *llvm_state.Emitter, cIr: u32, llvmTy: u32, rendered: *List(ConstRendered)) -> ConstRendered {
         tr : *sir.TypeRec = *e.m.types.items[cIr];
         totalSz := e.tc.get(llvmTy).abiSize;
@@ -654,10 +682,7 @@ llvm_emit :: scope {
         at : u64 = 0;
         i : i64 = 0;
         while i < rendered.len {
-            off := e.tc.structFieldOffset(llvmTy, i);
-            if tr.kind == .struct_ty and i < tr.fields.len {
-                off = tr.fields.items[i].offset;
-            }
+            off := constFieldOffset(e, tr, llvmTy, i);
             if off > at {
                 padLt := e.tc.internArray(e.tc.ltI8, off - at);
                 pFields.append(padLt);
@@ -780,7 +805,10 @@ llvm_emit :: scope {
                 return .{ lt = llvmTy, text = tb.asString() };
             }
             payLt := e.tc.toLLVM(payIr);
+            base := e.constAt;
+            e.constAt = base + payOff;
             payR := renderConstVal(e, payIr, payLt, *cv.elems.items[1]);
+            e.constAt = base;
             pFields : List(u32) = .{};
             pVals : List(string) = .{};
             defer pFields.deinit();
@@ -838,7 +866,10 @@ llvm_emit :: scope {
                 return .{ lt = llvmTy, text = tb.asString() };
             }
             payLt := e.tc.toLLVM(payIr);
+            base := e.constAt;
+            e.constAt = base + 4;
             payR := renderConstVal(e, payIr, payLt, *cv.elems.items[1]);
+            e.constAt = base;
             pFields : List(u32) = .{};
             pVals : List(string) = .{};
             defer pFields.deinit();
@@ -1108,6 +1139,12 @@ llvm_emit :: scope {
                 then llvm_irbuf.formatGlobalSym(name)
                 else llvm_irbuf.formatGlobalSym(llvm_irbuf.formatSanitized("sx.g.", gi, name));
             e.globalSyms.items[gi] = sym;
+            if limit := llvm_target.globalAlignLimit(e.tgt) {
+                if !g.isExtern and !g.isExport and !g.isThreadLocal {
+                    al := globalAlign(e, g, e.tc.toLLVM(g.ty));
+                    if al > limit { e.startupAligned.items[gi] = al; }
+                }
+            }
             gi += 1;
         }
 
@@ -1125,13 +1162,7 @@ llvm_emit :: scope {
             llvmTy := e.tc.toLLVM(g.ty);
             if e.hasErr() { return; }
 
-            al := e.tc.get(llvmTy).abiAlign;
-            trAl := e.m.types.items[llvm_types.canonicalType(e.m, g.ty)].align as u64;
-            if trAl > al { al = trAl; }
-            if ga := g.align {
-                if (ga as u64) > al { al = ga as u64; }
-            }
-            if al < 1 { al = 1; }
+            al := globalAlign(e, g, llvmTy);
 
             if g.isExtern {
                 if emittedExternGlobals.get(sym) == null {
@@ -1151,24 +1182,48 @@ llvm_emit :: scope {
 
             isVtable := false;
             initR : ConstRendered = .{ lt = llvmTy, text = e.zeroConstText(llvmTy) };
+            fixupsBefore := e.alignedFixups.len;
             if iv := g.initVal {
                 if iv.tag == .vtable { isVtable = true; }
+                e.constHolder = gi as u32;
+                e.constAt = 0;
                 initR = renderConstVal(e, g.ty, llvmTy, *iv);
                 if e.hasErr() { return; }
             }
+            holdsFixup := e.alignedFixups.len > fixupsBefore;
 
             e.globalsBuf.puts(sym);
             e.globalsBuf.puts(" = ");
             if !g.isExport { e.globalsBuf.puts("internal "); }
             if g.isThreadLocal { e.globalsBuf.puts("thread_local "); }
-            if g.isConst or isVtable {
+            if (g.isConst or isVtable) and !holdsFixup and e.startupAligned.items[gi] == null {
                 e.globalsBuf.puts("constant ");
             } else {
                 e.globalsBuf.puts("global ");
             }
-            e.globalsBuf.puts(e.tc.textOf(initR.lt));
-            e.globalsBuf.putc(' ');
-            e.globalsBuf.puts(initR.text);
+            if alignment := e.startupAligned.items[gi] {
+                limit := llvm_target.globalAlignLimit(e.tgt)?!;
+                pad : llvm_irbuf.TextBuf = .{};
+                pad.putc('[');
+                pad.putU64(alignment - limit);
+                pad.puts(" x i8]");
+                e.globalsBuf.puts("<{ ");
+                e.globalsBuf.puts(e.tc.textOf(initR.lt));
+                e.globalsBuf.puts(", ");
+                e.globalsBuf.puts(pad.asString());
+                e.globalsBuf.puts(" }> <{ ");
+                e.globalsBuf.puts(e.tc.textOf(initR.lt));
+                e.globalsBuf.putc(' ');
+                e.globalsBuf.puts(initR.text);
+                e.globalsBuf.puts(", ");
+                e.globalsBuf.puts(pad.asString());
+                e.globalsBuf.puts(" zeroinitializer }>");
+                al = limit;
+            } else {
+                e.globalsBuf.puts(e.tc.textOf(initR.lt));
+                e.globalsBuf.putc(' ');
+                e.globalsBuf.puts(initR.text);
+            }
             if sec := g.section {
                 e.globalsBuf.puts(", ");
                 putSection(e, *e.globalsBuf, sec, e.dbg.globalSectionSite(gi as u32));
@@ -1178,6 +1233,122 @@ llvm_emit :: scope {
             e.globalsBuf.putc('\n');
             gi += 1;
         }
+    }
+
+    // The alignment of the storage of global `g`, which renders as `llvmTy`.
+    globalAlign :: (e: *llvm_state.Emitter, g: *sir.GlobalRec, llvmTy: u32) -> u64 {
+        al := e.tc.get(llvmTy).abiAlign;
+        trAl := e.m.types.items[llvm_types.canonicalType(e.m, g.ty)].align as u64;
+        if trAl > al { al = trAl; }
+        if ga := g.align {
+            if (ga as u64) > al { al = ga as u64; }
+        }
+        if al < 1 { al = 1; }
+        return al;
+    }
+
+    // Defines `__sx_aligned_globals_init`, the constructor that moves the
+    // value of each global of `startupAligned` from the start of its storage
+    // to the first multiple of its alignment, and writes each address of such
+    // a global that a static initializer holds: a relocation cannot round an
+    // address up.
+    emitAlignedGlobalsInit :: (e: *llvm_state.Emitter) {
+        limit := llvm_target.globalAlignLimit(e.tgt) ?? return;
+        addresses : List(?string) = .{};
+        defer addresses.deinit();
+        out := *e.funcsBuf;
+        body : llvm_irbuf.TextBuf = .{};
+        placed := false;
+        gi : i64 = 0;
+        while gi < e.m.globals.len {
+            addr : ?string = null;
+            if alignment := e.startupAligned.items[gi] {
+                addr = e.alignUpInto(*body, e.globalSyms.items[gi]?!, alignment);
+                placed = true;
+            }
+            addresses.append(addr);
+            gi += 1;
+        }
+        if !placed { return; }
+        sizeT := e.tc.textOf(e.tc.ltSizeT);
+        gi = 0;
+        while gi < e.m.globals.len {
+            if alignment := e.startupAligned.items[gi] {
+                g : *sir.GlobalRec = *e.m.globals.items[gi];
+                if iv := g.initVal {
+                    if iv.tag != .zeroinit and iv.tag != .undef {
+                        moveSym := e.ensureMemMoveDecl();
+                        body.puts("  call void ");
+                        body.puts(moveSym);
+                        body.puts("(ptr align ");
+                        body.putU64(alignment);
+                        body.putc(' ');
+                        body.puts(addresses.items[gi]?!);
+                        body.puts(", ptr align ");
+                        body.putU64(limit);
+                        body.putc(' ');
+                        body.puts(e.globalSyms.items[gi]?!);
+                        body.puts(", ");
+                        body.puts(sizeT);
+                        body.putc(' ');
+                        body.putU64(e.tc.get(e.tc.toLLVM(g.ty)).abiSize);
+                        body.puts(", i1 false)\n");
+                    }
+                }
+            }
+            gi += 1;
+        }
+        fi : i64 = 0;
+        while fi < e.alignedFixups.len {
+            f := e.alignedFixups.items[fi];
+            slot := e.nextTmp();
+            body.puts("  ");
+            body.puts(slot);
+            body.puts(" = getelementptr inbounds i8, ptr ");
+            body.puts(addresses.items[f.holder] ?? e.globalSyms.items[f.holder]?!);
+            body.puts(", i64 ");
+            body.putU64(f.offset);
+            body.putc('\n');
+            value := addresses.items[f.target]?!;
+            if f.addend != 0 {
+                part := e.nextTmp();
+                body.puts("  ");
+                body.puts(part);
+                body.puts(" = getelementptr inbounds i8, ptr ");
+                body.puts(value);
+                body.puts(", i64 ");
+                body.putI64(f.addend);
+                body.putc('\n');
+                value = part;
+            }
+            valueTy := "ptr";
+            if intLt := f.intLt {
+                word := e.nextTmp();
+                valueTy = e.tc.textOf(intLt);
+                body.puts("  ");
+                body.puts(word);
+                body.puts(" = ptrtoint ptr ");
+                body.puts(value);
+                body.puts(" to ");
+                body.puts(valueTy);
+                body.putc('\n');
+                value = word;
+            }
+            body.puts("  store ");
+            body.puts(valueTy);
+            body.putc(' ');
+            body.puts(value);
+            body.puts(", ptr ");
+            body.puts(slot);
+            body.puts(", align 1\n");
+            fi += 1;
+        }
+        out.puts("define internal void @__sx_aligned_globals_init() nounwind");
+        e.putFuncTargetAttrs(out, null);
+        out.puts(" {\nentry:\n");
+        out.puts(body.asString());
+        out.puts("  ret void\n}\n\n");
+        e.globalCtors.append("@__sx_aligned_globals_init");
     }
 
     hasIncomingToBlock0 :: (f: *sir.FuncRec, reach: *List(bool)) -> bool {
@@ -1932,6 +2103,7 @@ llvm_emit :: scope {
         llvm_ffi_ctors.emitObjcSelectorInit(*e);
         llvm_ffi_ctors.emitObjcDefinedClassInit(*e);
         llvm_ffi_ctors.emitObjcClassInit(*e);
+        emitAlignedGlobalsInit(*e);
         llvm_ffi_ctors.emitGlobalCtors(*e);
         if e.hasErr() {
             return .err(e.err ?? "FFI constructor emission failed");
