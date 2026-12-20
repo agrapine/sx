@@ -1485,8 +1485,9 @@ import subprocess, sys
 
 work, node = Path(sys.argv[1]), sys.argv[2]
 examples = (
-    "a-written-file-reports-its-kind-size-and-link-count",
-    "a-zero-timeout-poll-with-no-descriptors-returns-zero",
+    "std/a-written-file-reports-its-kind-size-and-link-count",
+    "std/a-zero-timeout-poll-with-no-descriptors-returns-zero",
+    "types/reflected-member-slices-preserve-names-and-values",
 )
 failed = False
 for bits in (32, 64):
@@ -1508,8 +1509,9 @@ for bits in (32, 64):
                 print("selfhost_cli_parity: wasm64 build only (node memory64 probe failed)",
                       check.stderr.decode(errors="replace"), file=sys.stderr)
                 run = False
-    for name in examples:
-        src = Path("examples/std", name + ".sx").resolve()
+    for example in examples:
+        src = Path("examples", example + ".sx").resolve()
+        name = src.stem
         build = subprocess.run([work / "sx-boot", "build", "--no-cache", "--target", target, src],
                                cwd=out, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if build.returncode or b"function signature mismatch" in build.stdout:
