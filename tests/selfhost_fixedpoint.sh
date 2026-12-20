@@ -154,7 +154,7 @@ with open(os.path.join(work, "oracle_results.json")) as f:
     oracle_results = json.load(f)
 
 runner_py = r"""
-import base64, concurrent.futures, hashlib, io, json, os, subprocess, sys, tarfile, tempfile
+import base64, concurrent.futures, hashlib, io, json, os, subprocess, sys, tarfile, tempfile, time
 
 arch, host_triple = sys.argv[1:3]
 data = sys.stdin.buffer.read()
@@ -732,12 +732,15 @@ with tempfile.TemporaryDirectory(prefix="sx-fp-") as td:
         ),
     }
 
+    runaway_secs = {}
     for name, (src_text, needle) in runaway_cases.items():
         sp = os.path.join(rule_dir, f"{name}.sx")
         op = os.path.join(rule_dir, name)
         with open(sp, "w") as f:
             f.write(src_text)
+        started = time.monotonic()
         rb = subprocess.run([gen2, "build-native", "--arch", arch, sp, "-o", op], cwd=td, env=env, capture_output=True, text=True, timeout=60)
+        runaway_secs[name] = time.monotonic() - started
         combined = rb.stderr + rb.stdout
         if rb.returncode == 0 or needle not in combined:
             sys.stderr.write(f"FAIL [gen2 {name}]: rc={rb.returncode} out={combined!r} (expected non-zero containing {needle!r})\n")
@@ -754,6 +757,7 @@ with tempfile.TemporaryDirectory(prefix="sx-fp-") as td:
         "locked_res": locked_res,
         "rule_pos_count": len(positive_cases),
         "rule_neg_count": len(runaway_cases),
+        "runaway_secs": runaway_secs,
     }))
 """
 
@@ -812,6 +816,7 @@ if failed:
     sys.exit(1)
 print(f"selfhost_fixedpoint: sx_gen2 locked core parity {len(locked_bases)}/{len(locked_bases)} exact pass vs production oracle")
 print(f"selfhost_fixedpoint: sx_gen2 rule + allocator checks OK ({payload['rule_pos_count']} pass, {payload['rule_neg_count']} reject)")
+print("selfhost_fixedpoint: sx_gen2 runaway rejection times: " + ", ".join(f"{name} {secs:.2f} s" for name, secs in payload["runaway_secs"].items()))
 PY
 
 # 5. Build sx_gen2's emitted LLVM 22 IR and the error return-trace runtime with clang -O2 into an
