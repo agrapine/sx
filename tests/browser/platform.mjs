@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {createRequire} from "node:module";
-import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from "node:fs";
+import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join, resolve} from "node:path";
 import {fileURLToPath, pathToFileURL} from "node:url";
@@ -11,9 +11,11 @@ const {build} = await import(pathToFileURL(resolve(library, "modules/platform/br
 const sx = process.argv[2] ?? process.env.SX ?? "sx";
 const main = fileURLToPath(new URL("platform.sx", import.meta.url));
 const highmem = fileURLToPath(new URL("highmem.sx", import.meta.url));
+const audioClient = fileURLToPath(new URL("audio.sx", import.meta.url));
 const work = mkdtempSync(join(tmpdir(), "sx-browser-check-"));
 const out = join(work, "site");
 const highOut = join(work, "highmem");
+const audioOut = join(work, "audio");
 const assets = join(work, "assets");
 
 async function check(browser) {
@@ -147,16 +149,134 @@ async function checkHighMemory(browser) {
     await page.close();
 }
 
+async function checkAudio(browser) {
+    const imports = JSON.parse(readFileSync(join(audioOut, "imports.json"), "utf8"));
+    for (const name of ["sx_audio_open", "sx_audio_pause", "sx_audio_resume", "sx_audio_close"]) {
+        assert.ok(imports.includes(name), "missing audio import " + name);
+    }
+    const page = await browser.newPage({viewport: {width: 320, height: 240}, deviceScaleFactor: 1});
+    const output = [], errors = [];
+    page.on("pageerror", e => errors.push(e.message));
+    page.on("console", event => {
+        if (event.type() === "error") errors.push(event.text());
+        if (event.type() === "log") output.push(event.text());
+    });
+    await page.route("http://sx.test/**", route => {
+        const name = new URL(route.request().url()).pathname;
+        if (name === "/") {
+            return route.fulfill({contentType: "text/html", body: `
+                <style>body,canvas {margin:0; width:100vw; height:100vh; display:block}</style>
+                <canvas></canvas>
+                <script type="module">
+                    import {start} from "./host.js";
+                    const NativeAudioContext = window.AudioContext;
+                    window.audioLog = {contexts: [], blocks: []};
+                    window.AudioContext = class extends NativeAudioContext {
+                        constructor(...args) {
+                            super(...args);
+                            window.audioLog.contexts.push(this);
+                        }
+                        createBufferSource() {
+                            const node = super.createBufferSource();
+                            const origStart = node.start.bind(node);
+                            node.start = (when, ...rest) => {
+                                const buf = node.buffer;
+                                if (buf) {
+                                    window.audioLog.blocks.push({
+                                        rate: buf.sampleRate,
+                                        length: buf.length,
+                                        channels: buf.numberOfChannels,
+                                        left: buf.getChannelData(0)[0],
+                                        right: buf.getChannelData(1)[0],
+                                        when,
+                                    });
+                                }
+                                return origStart(when, ...rest);
+                            };
+                            return node;
+                        }
+                    };
+                    window.app = await start(document.querySelector("canvas"));
+                </script>`});
+        }
+        return route.fulfill({path: join(audioOut, name)});
+    });
+    async function expect(line) {
+        if (!output.includes(line)) {
+            await page.waitForEvent("console", {predicate: e => e.text() === line, timeout: 5000})
+                .catch(() => assert.fail(JSON.stringify({expected: line, errors, output})));
+        }
+    }
+    await page.goto("http://sx.test/");
+    await expect("audio ready");
+    assert.equal(await page.evaluate(() => typeof window.app.exports.sx_audio_render), "function");
+    assert.equal(await page.evaluate(() => window.audioLog.blocks.length), 0);
+
+    await page.mouse.click(40, 40);
+    await page.waitForFunction(() => window.audioLog.blocks.length >= 3, {timeout: 5000});
+    await expect("clock ok");
+    const initial = await page.evaluate(() => window.audioLog.blocks.slice(0, 3));
+    for (const b of initial) {
+        assert.equal(b.rate, 48000);
+        assert.equal(b.length, 512);
+        assert.equal(b.channels, 2);
+        assert.ok(Math.abs(b.left - 0.25) < 1e-4, JSON.stringify(b));
+        assert.ok(Math.abs(b.right + 0.5) < 1e-4, JSON.stringify(b));
+    }
+
+    await page.keyboard.press("ArrowLeft");
+    await expect("audio paused");
+    await page.waitForFunction(() => window.audioLog.contexts[0].state === "suspended", {timeout: 5000});
+    const pausedAt = await page.evaluate(() => window.audioLog.blocks.length);
+    await page.waitForTimeout(80);
+    assert.equal(await page.evaluate(() => window.audioLog.blocks.length), pausedAt);
+
+    await page.keyboard.press("ArrowRight");
+    await expect("audio resumed");
+    await page.waitForFunction(n => window.audioLog.contexts[0].state === "running" && window.audioLog.blocks.length > n, pausedAt, {timeout: 5000});
+    const resumed = await page.evaluate(() => window.audioLog.blocks.at(-1));
+    assert.ok(Math.abs(resumed.left - 0.25) < 1e-4);
+    assert.ok(Math.abs(resumed.right + 0.5) < 1e-4);
+
+    await page.keyboard.press("Escape");
+    await expect("audio closed 0");
+    await page.waitForFunction(() => window.audioLog.contexts[0].state === "closed", {timeout: 5000});
+    const closedAt = await page.evaluate(() => window.audioLog.blocks.length);
+    await page.waitForTimeout(80);
+    assert.equal(await page.evaluate(() => window.audioLog.blocks.length), closedAt);
+
+    await page.keyboard.press("Enter");
+    await expect("custom opened");
+    await page.waitForFunction(n => window.audioLog.blocks.length >= n + 2, closedAt, {timeout: 5000});
+    const custom = await page.evaluate(() => window.audioLog.blocks.at(-1));
+    assert.equal(custom.rate, 48000);
+    assert.equal(custom.length, 256);
+    assert.equal(custom.channels, 2);
+    assert.ok(Math.abs(custom.left + 0.25) < 1e-4);
+    assert.ok(Math.abs(custom.right - 0.5) < 1e-4);
+
+    await page.keyboard.press("Tab");
+    await expect("custom closed true 0");
+    await page.waitForFunction(() => window.audioLog.contexts[1].state === "closed", {timeout: 5000});
+
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide", {persisted: false})));
+    await expect("audio bye 0");
+    assert.deepEqual(errors, []);
+    await page.close();
+}
+
 try {
     mkdirSync(assets);
     writeFileSync(join(assets, "text"), "bundle");
     writeFileSync(join(assets, "source"), "omit");
     build({sx, main, out, assets, exclude: ["assets/source"]});
     build({sx, main: highmem, out: highOut, assets, exclude: ["assets/source"]});
+    build({sx, main: audioClient, out: audioOut, assets, exclude: ["assets/source"]});
     const browser = await chromium.launch({executablePath: process.env.CHROMIUM, args: ["--enable-unsafe-swiftshader"]});
     try {
         await check(browser);
         await checkHighMemory(browser);
+        await checkAudio(browser);
         console.log("Chromium", browser.version(), "passed the SX browser platform checks");
     } finally {
         await browser.close();

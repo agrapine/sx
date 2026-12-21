@@ -826,7 +826,13 @@ const {build} = await import(pathToFileURL(process.env.SX_STDLIB_PATH + "/module
 build({sx: process.env.SX || "sx", main: "main.sx", out: "site", assets: "assets", exclude: ["assets/source"]});
 ```
 
-Serve `site` over HTTP. Allocate the [BrowserPlatform](library/modules/platform/browser.sx) for the lifetime of the app. Set its `onShutdown` callback before calling `runFrameLoop`. The loop returns immediately and invokes the frame closure on animation frames. Use WebGL 2 with ES shaders. The browser runs on one thread. Use the mixer's `pump` method to refill audio streams.
+Serve `site` over HTTP. Allocate the [BrowserPlatform](library/modules/platform/browser.sx) for the lifetime of the app. Set its `onShutdown` callback before calling `runFrameLoop`. The loop returns immediately and invokes the frame closure on animation frames. Use WebGL 2 with ES shaders. The browser runs on one thread.
+
+Import [browser_audio.sx](library/modules/platform/browser_audio.sx) for Web Audio output. Call `BrowserAudio.openMixer(mixer, blockFrames)` to drive a `mixer.Mixer` at `mixer.rate` Hz (default `blockFrames` is 1024), or call `BrowserAudio.open(rate, blockFrames, fill)` with a `BrowserAudioFill` callback. Only one browser audio output can be open at a time. Call `pause`, `resume`, and `close` to control playback. Keep the mixer or closure environment alive until `close` returns, and call `mixer.pump()` in the frame loop to refill stream slots.
+
+`browser_audio.sx` declares `sx_audio_open`, `sx_audio_pause`, `sx_audio_resume`, and `sx_audio_close`, and exports `sx_audio_render(delaySeconds: f64) -> ?[*]f32`. The host starts Web Audio on the first user gesture, suspends playback while paused or hidden, and closes the context on shutdown. For each scheduled block of `blockFrames` frames, the host passes `delaySeconds`, the delay until the first frame reaches the speakers. `BrowserAudio` adds that delay to `time.monoNs()` to compute `playTimeNs` for `mixIntoF32` and `fill`, so the mixer needs no `setOutputLatency`.
+
+`sx_audio_render` writes `blockFrames * 2` interleaved stereo `f32` samples (left then right) into the module's block buffer. It returns a pointer to that buffer, or null when audio is closed. The host reads the pointer as an unsigned 32-bit offset in current Wasm memory and copies the samples immediately into an `AudioBuffer`. `BrowserAudio` owns the buffer, reuses it on the next render call, and frees it in `close`.
 
 `assets.read` returns an owned copy. Import `modules/std/web.sx` to call `web.localStorage.get(key, byteLimit)` and `web.localStorage.set(key, text, byteLimit)`. The limit counts UTF-8 bytes. Free a returned string with the context allocator. If storage is unavailable or the value exceeds the limit, reads return null and writes return false.
 
