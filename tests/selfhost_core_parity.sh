@@ -949,7 +949,7 @@ check_reject "init_bound_unformed" "examples/diagnostics/2034-diagnostics-init-b
 check_reject "init_from_protocol_refused" "examples/fluent/2107-fluent-init-from-protocol-refused.sx" "'Boxed' cannot form an initializer for 'Round': a handle names its conformer, not the conformer"
 check_reject "init_target_binder_unpinnable" "examples/fluent/init-target-binder-is-the-callees-own.sx" "cannot infer generic type parameter 'U' for 'store' from this call's arguments"
 check_reject "init_formation_mismatch" "$NEG/init_formation_mismatch.sx" "'Plain' cannot form an initializer for 'Box': no conversion applies"
-check_reject "init_formation_nested_anon_mismatch" "$NEG/init_formation_nested_anon_mismatch.sx" "type mismatch: expected 'i64', got 'string'"
+check_reject "init_formation_nested_anon_mismatch" "$NEG/init_formation_nested_anon_mismatch.sx" "cannot coerce a value of type 'string' to 'i64': no implicit conversion applies"
 check_reject "field_default_no_type" "examples/types/a-field-whose-default-has-no-type-asks-for-its-type.sx" "field 'next' has no type: its default has none of its own"
 check_reject "field_default_mutual_cycle" "examples/types/name-value-fields-that-read-each-other-have-no-type.sx" "field 'peer' has no type: its default has none of its own"
 check_reject "field_default_sizeof_deferred" "examples/types/a-size-folded-before-a-name-value-field-has-its-type-is-refused.sx" "the layout of 'Container' is not final here: its field 'allocator' has no type yet"
@@ -960,7 +960,7 @@ check_reject "field_default_sizeof_before_global" "$NEG/field_default_sizeof_bef
 check_reject "pack_elem_field_read" "$NEG/pack_elem_field_read.sx" "'v' is not part of 'Show' — a pack element exposes only the methods of that constraint or interface"
 check_reject "pack_capture_field_read" "$NEG/pack_capture_field_read.sx" "'v' is not part of 'Show' — a pack element exposes only the methods of that constraint or interface"
 check_reject "pack_elem_field_assign" "$NEG/pack_elem_field_assign.sx" "pack 'xs' has no runtime value — a pack is comptime-only and can't be used as a value here"
-check_reject "defer_reassigned_proof" "$NEG/defer_reassigned_proof.sx" "type mismatch: expected 'string', got '?string'"
+check_reject "defer_reassigned_proof" "$NEG/defer_reassigned_proof.sx" "cannot use a value of type '?string' where 'string' is expected: an optional does not implicitly unwrap"
 check_reject "nested_opt_variant_brace" "$NEG/nested_opt_variant_brace.sx" "this expression does not take a block"
 check_reject "static_ctx_cycle" "examples/diagnostics/static-initializer-context-read-refusals.sx" "depends on itself"
 check_reject "global_default_union_addr" "examples/diagnostics/a-union-that-may-hold-an-address-stays-at-compile-time.sx" "a 'Slot' value cannot leave compile time: its member 'target' may hold an address"
@@ -979,7 +979,7 @@ check_reject "capture_range_idx" "$NEG/capture_range_idx.sx" 'cannot assign to i
 check_reject "capture_ptr_field_autoderef" "$NEG/capture_ptr_field_autoderef.sx" 'cannot assign through immutable capture '\''h'\'' — it is a by-value copy of the element; capture by reference with '\''*h'\'' to write into the container, or copy it into a `:=` local to mutate'
 check_reject "capture_addr_member" "$NEG/capture_addr_member.sx" 'cannot take the address through immutable capture '\''e'\'' — it is a by-value copy of the element; capture by reference with '\''*e'\'' to write into the container, or copy it into a `:=` local to mutate'
 check_reject "capture_autoref_member" "$NEG/capture_autoref_member.sx" 'cannot take the address through immutable capture '\''e'\'' — it is a by-value copy of the element; capture by reference with '\''*e'\'' to write into the container, or copy it into a `:=` local to mutate'
-check_reject "capture_autoref_scalar" "$NEG/capture_autoref_scalar.sx" "type mismatch: expected '*i64', got 'i64'"
+check_reject "capture_autoref_scalar" "$NEG/capture_autoref_scalar.sx" "cannot coerce a value of type 'i64' to '*i64': no implicit conversion applies"
 check_reject "capture_pack_member" "$NEG/capture_pack_member.sx" 'cannot assign through immutable capture '\''x'\'' — a pack-element alias is read-only; copy it into a `:=` local to mutate'
 check_reject "capture_pack_compound" "$NEG/capture_pack_compound.sx" 'cannot assign through immutable capture '\''x'\'' — a pack-element alias is read-only; copy it into a `:=` local to mutate'
 check_reject "capture_pack_addr" "$NEG/capture_pack_addr.sx" 'cannot take the address through immutable capture '\''x'\'' — a pack-element alias is read-only; copy it into a `:=` local to mutate'
