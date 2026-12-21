@@ -35,6 +35,44 @@ bundleTest :: scope {
         end := slice.indexOf(rest, '>' as u8) ?? return null;
         rest[..end + 1]
     }
+
+    // Whether the host builds an APK: it has an Android SDK, and a JDK's
+    // keytool and the java apksigner runs on.
+    buildsApks :: () -> bool {
+        if discoverAndroidSdk().len == 0 { return false; }
+        r := process.run("command -v keytool && command -v java") catch { return false; };
+        r.exitCode == 0
+    }
+
+    // The path of `tool` in the build-tools the bundler takes.
+    buildTool :: (tool: string) -> string => pathJoin(findHighestSubdir(pathJoin(discoverAndroidSdk(), "build-tools")), tool);
+
+    // The DN of the one certificate that `apksigner verify --print-certs`
+    // printed, or null when it printed none or more than one. The label
+    // before `certificate DN: ` changes with the apksigner version.
+    signerDn :: (printed: string) -> ?string {
+        marker :: "certificate DN: ";
+        dn : ?string = null;
+        lines := slice.splitScalar(printed, '\n' as u8);
+        while line := lines.next() {
+            at := slice.indexOfSlice(line, marker) ?? continue;
+            if dn != null { return null; }
+            dn = line[at + marker.len ..];
+        }
+        dn
+    }
+
+    // `opts` bundled over a stand-in library into `<dir>/app.apk`, signed by
+    // a debug keystore in `dir` unless `opts` names its own keystore.
+    buildApk :: (opts: *@BuildOptions, dir: string) -> ?string {
+        library := pathJoin(dir, "libsxapk.so");
+        made := process.run(concat("head -c 5000 /dev/zero > \"", library, "\"")) catch { return null; };
+        if made.exitCode != 0 { return null; }
+        if opts.keystorePath.len == 0 { opts.keystorePath = pathJoin(dir, "debug.keystore"); }
+        apk := pathJoin(dir, "app.apk");
+        if !androidBundleMain(opts, library, apk, "co.example.apk") { return null; }
+        apk
+    }
 }
 
 @test("Android launcher icon scales to each mipmap density") {
@@ -64,6 +102,117 @@ bundleTest :: scope {
         opts.buildNumber = "37";
         manifest := buildAndroidManifest(opts, "co.example.versions", "sxversions");
         try test.expectGolden(manifest, "expected/apk_version_manifest.xml");
+    }
+}
+
+@test("Android manifest takes the app's label, theme and API levels") {
+    arena := mem.Arena.init(64 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        opts : @BuildOptions = @default;
+        opts.jniClassRuntimePaths.append("co/example/label/SxApp");
+        opts.jniClassSuperclasses.append("android.app.Activity");
+        opts.jniMainRuntimePaths.append("co/example/label/SxApp");
+        opts.androidLabel = "Label & Co";
+        opts.androidTheme = "@android:style/Theme.DeviceDefault.Light.NoActionBar";
+        opts.androidMinSdk = 26;
+        opts.androidTargetSdk = 35;
+        manifest := buildAndroidManifest(opts, "co.example.label", "sxlabel");
+        try test.expectGolden(manifest, "expected/android_manifest_label_theme_sdk.xml");
+    }
+}
+
+@test("APK stores its native library uncompressed, at a 16 KB page") {
+    tmp := try test.tmpDir();
+    defer tmp.deinit();
+    arena := mem.Arena.init(256 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        if !bundleTest.buildsApks() { try test.skip("an APK build needs the Android SDK and a JDK"); }
+        opts : @BuildOptions = @default;
+        apk := try test.expectNonNull(bundleTest.buildApk(opts, tmp.path));
+        methods := try process.run(concat("unzip -v \"", apk, "\" 'lib/*' | awk '/lib\\// { print $2, $8 }'"));
+        try test.expectEqual(methods.stdout, "Stored lib/arm64-v8a/libsxapk.so\n");
+        aligned := try process.run(concat("\"", bundleTest.buildTool("zipalign"), "\" -c -v -P 16 4 \"", apk, "\" | sed -n 's/^ *[0-9]* \\(lib\\/.*\\)$/\\1/p'"));
+        try test.expectEqual(aligned.stdout, "lib/arm64-v8a/libsxapk.so (OK)\n");
+    }
+}
+
+@test("APK signs with the key the app names, its alias and passwords quoted for the shell") {
+    tmp := try test.tmpDir();
+    defer tmp.deinit();
+    arena := mem.Arena.init(256 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        if !bundleTest.buildsApks() { try test.skip("an APK build needs the Android SDK and a JDK"); }
+        keystore := pathJoin(tmp.path, "release.jks");
+        storePassword := "it's $tore";
+        keyPassword := "k\"ey pass";
+        aliases : [2]string = .["upload", "other"];
+        for alias in aliases {
+            made := try process.run(concat("keytool -genkeypair -storetype JKS -keystore \"", keystore, "\" -storepass ", shellQuote(storePassword), " -keypass ", shellQuote(keyPassword), " -alias ", alias, " -dname CN=sx", alias, " -keyalg RSA -keysize 2048 -validity 1 2>&1"));
+            try test.expectEqual(made.exitCode, 0);
+        }
+        opts : @BuildOptions = @default;
+        opts.keystorePath = keystore;
+        opts.androidSigningKey = .{ alias = "upload", storePassword = concat("pass:", storePassword), keyPassword = concat("pass:", keyPassword) };
+        apk := try test.expectNonNull(bundleTest.buildApk(opts, tmp.path));
+        verified := try process.run(concat("\"", bundleTest.buildTool("apksigner"), "\" verify --print-certs \"", apk, "\""));
+        try test.expectEqual(verified.exitCode, 0);
+        try test.expectEqual(try test.expectNonNull(bundleTest.signerDn(verified.stdout)), "CN=sxupload");
+    }
+}
+
+@test("apksigner's signer DN reads past the label of each version, from one signer only") {
+    try test.expectEqual(try test.expectNonNull(bundleTest.signerDn(@string APKSIGNER35
+Signer #1 certificate DN: CN=sxupload
+Signer #1 certificate SHA-256 digest: 52bd127ba0908d9a32246634810518a33ed22994211e36212f733570d2befb9c
+Signer #1 certificate SHA-1 digest: d6c0b01498cd35fae1240817552dc5dbaf605a0c
+Signer #1 certificate MD5 digest: 362832e0f3738dc5813de11c3e0d6ce5
+APKSIGNER35)), "CN=sxupload");
+    try test.expectEqual(try test.expectNonNull(bundleTest.signerDn(@string APKSIGNER37
+V3.0 Signer: certificate DN: CN=sxupload
+V3.0 Signer: certificate SHA-256 digest: 52bd127ba0908d9a32246634810518a33ed22994211e36212f733570d2befb9c
+V3.0 Signer: certificate SHA-1 digest: d6c0b01498cd35fae1240817552dc5dbaf605a0c
+V3.0 Signer: certificate MD5 digest: 362832e0f3738dc5813de11c3e0d6ce5
+APKSIGNER37)), "CN=sxupload");
+    try test.expectNull(bundleTest.signerDn(@string TWO_SIGNERS
+V2 Signer #1: certificate DN: CN=sxupload
+V2 Signer #1: certificate SHA-256 digest: 52bd127ba0908d9a32246634810518a33ed22994211e36212f733570d2befb9c
+V2 Signer #1: certificate SHA-1 digest: d6c0b01498cd35fae1240817552dc5dbaf605a0c
+V2 Signer #1: certificate MD5 digest: 362832e0f3738dc5813de11c3e0d6ce5
+V2 Signer #2: certificate DN: CN=sxother
+V2 Signer #2: certificate SHA-256 digest: d14919d119f969ebdf6fbe003fd035633cd26e558be0195f7e6f0953ce3148a3
+V2 Signer #2: certificate SHA-1 digest: fd06ce25c71c3b57a0ba587d874254ddd879eb57
+V2 Signer #2: certificate MD5 digest: c4008bd735ce9e39d86c895197672661
+TWO_SIGNERS));
+    try test.expectNull(bundleTest.signerDn(""));
+}
+
+@test("APK of a supplied manifest takes the app's version and build number") {
+    tmp := try test.tmpDir();
+    defer tmp.deinit();
+    arena := mem.Arena.init(256 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        if !bundleTest.buildsApks() { try test.skip("an APK build needs the Android SDK and a JDK"); }
+        manifest := pathJoin(tmp.path, "AndroidManifest.xml");
+        try fs.writeFile(manifest, @string MANIFEST
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="co.example.apk"
+    android:versionCode="1"
+    android:versionName="1.0">
+    <application android:label="Supplied" android:hasCode="false" />
+</manifest>
+MANIFEST);
+        opts : @BuildOptions = @default;
+        opts.manifestPath = manifest;
+        opts.appVersion = "3.2.1";
+        opts.buildNumber = "42";
+        apk := try test.expectNonNull(bundleTest.buildApk(opts, tmp.path));
+        badging := try process.run(concat("\"", bundleTest.buildTool("aapt2"), "\" dump badging \"", apk, "\" | grep -o \"versionCode='[0-9]*' versionName='[^']*'\""));
+        try test.expectEqual(badging.stdout, "versionCode='42' versionName='3.2.1'\n");
     }
 }
 
@@ -241,6 +390,22 @@ bundleTest :: scope {
     }
 }
 
+@test("Android manifest of an app that dictates claims the microphone and queries the speech recognition service") {
+    arena := mem.Arena.init(64 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        opts : @BuildOptions = @default;
+        opts.jniClassRuntimePaths.append("co/example/dictation/SxApp");
+        opts.jniClassSuperclasses.append("android.app.Activity");
+        opts.jniMainRuntimePaths.append("co/example/dictation/SxApp");
+        opts.microphoneUsage = "The composer hears what you say to write it.";
+        opts.speechRecognitionUsage = "The composer turns what you say into text.";
+        opts.addAndroidPermission("android.permission.RECORD_AUDIO");
+        manifest := buildAndroidManifest(opts, "co.example.dictation", "sxdictation");
+        try test.expectGolden(manifest, "expected/android_manifest_dictation.xml");
+    }
+}
+
 @test("bundle declares URL schemes, verified link domains, and background fetch across iOS, macOS, and Android") {
     arena := mem.Arena.init(128 * 1024);
     defer arena.deinit();
@@ -280,6 +445,7 @@ bundleTest :: scope {
         opts.jniClassRuntimePaths.append("co/example/pushes/SxPushReceiver");
         opts.jniClassSuperclasses.append("android.content.BroadcastReceiver");
         opts.jniMainRuntimePaths.append("co/example/pushes/SxApp");
+        opts.addAndroidPermission("android.permission.POST_NOTIFICATIONS");
         opts.addAndroidPermission("android.permission.INTERNET");
         opts.addAndroidReceiver(.{
             path = "co/example/pushes/SxPushReceiver",

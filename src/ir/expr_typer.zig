@@ -1,4 +1,5 @@
 const std = @import("std");
+const lower_template = @import("lower/template.zig");
 const ast = @import("../ast.zig");
 const types = @import("types.zig");
 const program_index_mod = @import("program_index.zig");
@@ -167,6 +168,7 @@ pub const ExprTyper = struct {
                 .xx => self.l.target_type orelse .unresolved,
                 .address_of => blk: {
                     const inner = self.l.inferExprType(uop.operand);
+                    if (self.l.addressNamesFunction(uop.operand)) break :blk inner;
                     if (uop.operand.data == .index_expr) break :blk self.l.module.types.manyPtrTo(inner);
                     break :blk self.l.module.types.ptrTo(inner);
                 },
@@ -201,9 +203,14 @@ pub const ExprTyper = struct {
             // resolve — even though `lowerForceUnwrap` produces a correctly
             // typed value. Mirrors lowerForceUnwrap's resolveOptionalInner.
             .force_unwrap => |fu| blk: {
-                const opt_ty = self.l.inferExprType(fu.operand);
+                const raw_ty = self.l.inferExprType(fu.operand);
+                const opt_ty = self.l.narrowedType(fu.operand, raw_ty);
                 if (!opt_ty.isBuiltin()) {
                     const info = self.l.module.types.get(opt_ty);
+                    if (info == .optional) break :blk info.optional.child;
+                }
+                if (!raw_ty.isBuiltin()) {
+                    const info = self.l.module.types.get(raw_ty);
                     if (info == .optional) break :blk info.optional.child;
                 }
                 break :blk .unresolved;
@@ -221,7 +228,8 @@ pub const ExprTyper = struct {
                     return if (outcome) self.l.thenBranchType(&ie, .bool) else self.l.inferExprType(ie.else_branch.?);
                 };
                 if (ie.else_branch) |eb| {
-                    const then_ty = self.l.thenBranchType(&ie, self.l.inferExprType(ie.condition));
+                    const cond_ty = self.l.narrowedOptionalType(ie.condition, self.l.inferExprType(ie.condition));
+                    const then_ty = self.l.thenBranchType(&ie, cond_ty);
                     if (then_ty == .noreturn) return self.l.inferExprType(eb);
                     const else_ty = self.l.inferExprType(eb);
                     if (else_ty == .noreturn) return then_ty;
@@ -331,11 +339,11 @@ pub const ExprTyper = struct {
                 // child for PLAIN access — mirrors the lowerFieldAccess
                 // narrowing unwrap (two-resolver lockstep).
                 // `?.` keeps the optional (the chain arm below).
-                if (!fa.is_optional and !obj_ty.isBuiltin() and fa.object.data == .identifier) {
-                    const nrw_info = self.l.module.types.get(obj_ty);
-                    if (nrw_info == .optional and self.l.provenPresent(fa.object.data.identifier.name)) {
-                        obj_ty = nrw_info.optional.child;
-                    }
+                if (!obj_ty.isBuiltin() and fa.object.data == .identifier) {
+                    obj_ty = if (fa.is_optional)
+                        self.l.narrowedOptionalType(fa.object, obj_ty)
+                    else
+                        self.l.narrowedType(fa.object, obj_ty);
                 }
                 if (self.memberType(obj_ty, fa.field, fa.is_optional)) |ty| return ty;
                 if (self.l.qualifiedErrorSet(fa.object)) |set_ty| return set_ty;
@@ -364,10 +372,14 @@ pub const ExprTyper = struct {
                     if (!self.l.identifierBindsVisibleValue(root)) {
                         switch (self.l.qualifiedMemberVerdict(path)) {
                             .selected => |sel| {
-                                if (self.l.atScopedFunction(sel)) |fd| {
-                                    if (self.l.atScopedGetter(fd)) |entry| return entry.ret.?;
-                                    const fid = self.l.stubFuncId(fd) orelse return .unresolved;
-                                    return self.l.functionSignatureType(fid) orelse .unresolved;
+                                if (self.l.callableAuthorFn(sel.author)) |sf| {
+                                    const fd = sf.decl;
+                                    if (self.l.isAtScopedFunction(fd)) {
+                                        if (self.l.atScopedGetter(fd)) |entry| return entry.ret.?;
+                                        const fid = self.l.stubFuncId(fd) orelse return .unresolved;
+                                        return self.l.functionSignatureType(fid) orelse .unresolved;
+                                    }
+                                    if (lower_template.selectedType(self.l, sf)) |ty| return ty;
                                 }
                                 const synth = Node{ .span = node.span, .data = .{ .identifier = .{ .name = fa.field, .is_raw = fa.field_is_raw } } };
                                 const saved_src = self.l.lexicalContext();
@@ -460,10 +472,16 @@ pub const ExprTyper = struct {
                     switch (self.l.selectModuleConst(id.name)) {
                         .resolved => |sel| return sel.info.ty,
                         .none => return ci_global.ty,
-                        .own_opaque, .ambiguous => return .unresolved,
-                        .not_a_const => {},
+                        .ambiguous => return .unresolved,
+                        // An own const with no value of its own, such as an
+                        // alias of a function, is read as the functions below.
+                        .own_opaque, .not_a_const => {},
                     }
                 }
+                // A function named as a value is its signature. It answers
+                // before a same-named type, as lowering reads the name.
+                if (self.l.bareFnNameSignature(node)) |sig| return sig;
+                if (lower_template.valueType(self.l, id.name) orelse lower_template.ofComptimeParam(self.l, id.name)) |ty| return ty;
                 // A bare type name (alias like `Vec4`, struct name, or
                 // builtin primitive) referenced in expression position
                 // is a Type value — IR type `.type_value` (8-byte handle). A
@@ -472,8 +490,6 @@ pub const ExprTyper = struct {
                 if (id.is_raw) {
                     if (self.l.selectHeadType(id.name, true) == .resolved) return .type_value;
                 } else if (self.l.isKnownTypeName(id.name)) return .type_value;
-                // A function named as a value is its signature.
-                if (self.l.bareFnNameSignature(node)) |sig| return sig;
                 return .unresolved;
             },
             .type_expr => |te| {
@@ -535,6 +551,8 @@ pub const ExprTyper = struct {
                     // A `.X{ … }` head names a variant, never a type — what it
                     // builds is the contextual target's, settled below.
                     if (te.data != .enum_literal) {
+                        if (te.data == .array_type_expr and te.data.array_type_expr.length == null)
+                            return self.l.resolveInferredArrayFromStructLiteral(te, &sl, false) orelse .unresolved;
                         const ty = self.l.resolveTypeWithBindings(te);
                         if (ty != .unresolved) return ty;
                     }
@@ -639,13 +657,7 @@ pub const ExprTyper = struct {
             },
             .chained_comparison => |cc| self.comparisonType(cc.operands),
             .null_coalesce => |nc| blk: {
-                // `opt ?? default` — result is the inner type when lhs is
-                // optional (the unwrap path's value), else falls back to
-                // the rhs's type. Without this arm pack-fn callers
-                // misinferred float-optional coalesces as i64 and the
-                // pack mono mangled the arg as int — the actual f64 value
-                // got truncated through Any boxing.
-                const lhs_ty = self.l.inferExprType(nc.lhs);
+                const lhs_ty = self.l.narrowedOptionalType(nc.lhs, self.l.inferExprType(nc.lhs));
                 if (!lhs_ty.isBuiltin()) {
                     const info = self.l.module.types.get(lhs_ty);
                     if (info == .optional) break :blk info.optional.child;

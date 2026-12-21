@@ -1,4 +1,5 @@
 const std = @import("std");
+const lower_template = @import("template.zig");
 const lower_cpu = @import("cpu.zig");
 const literal_fields = @import("../../literal_fields.zig");
 const Allocator = std.mem.Allocator;
@@ -23,6 +24,7 @@ const Function = inst_mod.Function;
 
 const lower = @import("../lower.zig");
 const lower_bound = @import("bound.zig");
+const lower_generic = @import("generic.zig");
 const lower_context_ext = @import("context_ext.zig");
 const lower_decl = @import("decl.zig");
 const lower_open_set = @import("open_set.zig");
@@ -47,12 +49,62 @@ pub fn constArrayLiteral(self: *Lowering, elements: []const *const Node, array_t
     return constArrayLiteralInner(self, elements, array_ty, null);
 }
 
+fn appendConstSpreadElements(
+    self: *Lowering,
+    vals: *std.ArrayList(inst_mod.ConstantValue),
+    operand: *const Node,
+    dst_elem: TypeId,
+    frame: ?*const ConstFoldFrame,
+) bool {
+    const saved_target = self.target_type;
+    self.target_type = null;
+    const op_ty = self.inferExprType(operand);
+    self.target_type = saved_target;
+    if (op_ty == .unresolved or op_ty.isBuiltin()) return false;
+    switch (self.module.types.get(op_ty)) {
+        .array => |arr| {
+            const value = constNaturalValue(self, operand, op_ty, frame) orelse return false;
+            for (0..arr.length) |i| {
+                const element: inst_mod.ConstantValue = switch (value) {
+                    .aggregate => |items| if (i < items.len) items[i] else return false,
+                    .zeroinit => self.defaultConstant(arr.element) orelse .zeroinit,
+                    .string => |sid| blk: {
+                        const bytes = self.module.types.getString(sid);
+                        break :blk if (i < bytes.len) .{ .int = bytes[i] } else .{ .int = 0 };
+                    },
+                    else => return false,
+                };
+                const converted = self.coerceConstant(element, arr.element, dst_elem) orelse return false;
+                vals.append(self.alloc, converted) catch return false;
+            }
+            return true;
+        },
+        .@"struct" => {
+            const fields = self.literalSpreadTypes(operand) orelse return false;
+            defer self.alloc.free(fields);
+            const value = constNaturalValue(self, operand, op_ty, frame) orelse return false;
+            for (fields, 0..) |field, i| {
+                const element: inst_mod.ConstantValue = switch (value) {
+                    .aggregate => |items| if (i < items.len) items[i] else return false,
+                    .zeroinit => self.defaultConstant(field.ty) orelse .zeroinit,
+                    else => return false,
+                };
+                const converted = self.coerceConstant(element, field.ty, dst_elem) orelse return false;
+                vals.append(self.alloc, converted) catch return false;
+            }
+            return true;
+        },
+        else => return false,
+    }
+}
+
 fn constArrayLiteralInner(self: *Lowering, elements: []const *const Node, array_ty: TypeId, frame: ?*const ConstFoldFrame) ?inst_mod.ConstantValue {
     if (self.module.types.sliceInfoOf(array_ty)) |s| {
         if (s.sentinel != null) return null;
+        const expanded_len = self.expandedElementCount(elements, false) orelse return null;
         const fields = self.alloc.alloc(inst_mod.ConstantValue, 2) catch return null;
         fields[0] = .{ .global_ref = constArrayGlobalInner(self, elements, s.element, frame) orelse return null };
-        fields[1] = .{ .int = @intCast(elements.len) };
+        fields[1] = .{ .int = @intCast(expanded_len) };
         return .{ .aggregate = fields };
     }
     if (array_ty.isBuiltin()) return null;
@@ -60,12 +112,19 @@ fn constArrayLiteralInner(self: *Lowering, elements: []const *const Node, array_
         .array => |a| a,
         else => return null,
     };
-    const vals = self.alloc.alloc(inst_mod.ConstantValue, elements.len + @intFromBool(info.sentinel != null)) catch return null;
-    for (elements, 0..) |elem, i| {
-        vals[i] = constExprValueInner(self, elem, info.element, frame) orelse return null;
+    var vals = std.ArrayList(inst_mod.ConstantValue).empty;
+    defer vals.deinit(self.alloc);
+    for (elements) |elem| {
+        if (elem.data == .spread_expr) {
+            if (!appendConstSpreadElements(self, &vals, elem.data.spread_expr.operand, info.element, frame)) return null;
+        } else {
+            const v = constExprValueInner(self, elem, info.element, frame) orelse return null;
+            vals.append(self.alloc, v) catch return null;
+        }
     }
-    if (info.sentinel) |x| vals[elements.len] = sentinelConstant(x, info.element);
-    return .{ .aggregate = vals };
+    if (vals.items.len != info.length) return null;
+    if (info.sentinel) |x| vals.append(self.alloc, sentinelConstant(x, info.element)) catch return null;
+    return .{ .aggregate = vals.toOwnedSlice(self.alloc) catch return null };
 }
 
 /// An array constant by its type and value.
@@ -100,8 +159,9 @@ pub fn constArrayGlobal(self: *Lowering, elements: []const *const Node, element:
 }
 
 fn constArrayGlobalInner(self: *Lowering, elements: []const *const Node, element: TypeId, frame: ?*const ConstFoldFrame) ?inst_mod.GlobalId {
-    const ty = self.module.types.arrayOf(element, @intCast(elements.len));
-    const value: inst_mod.ConstantValue = if (elements.len == 0)
+    const expanded_len = self.expandedElementCount(elements, false) orelse return null;
+    const ty = self.module.types.arrayOf(element, expanded_len);
+    const value: inst_mod.ConstantValue = if (expanded_len == 0)
         .zeroinit
     else
         constArrayLiteralInner(self, elements, ty, frame) orelse return null;
@@ -350,8 +410,8 @@ pub fn constExprValue(self: *Lowering, expr: *const Node, expected_ty: TypeId) ?
 /// The present `?child` constant holding `payload`.
 pub fn someConstant(self: *Lowering, child: TypeId, payload: inst_mod.ConstantValue) inst_mod.ConstantValue {
     switch (self.module.types.optionalShape(child)) {
-        // A pointer-word optional reuses the payload's own null representation.
-        .pointer_word => return payload,
+        // A pointer-word or slice optional is the payload's own bytes.
+        .pointer_word, .slice => return payload,
         .high_bit => return switch (payload) {
             .int => |v| .{ .int = @bitCast(self.module.types.integerLayout(child).?.storageWord(@bitCast(v))) },
             else => payload,
@@ -377,6 +437,12 @@ pub fn constantPayload(self: *Lowering, value: inst_mod.ConstantValue, opt_ty: T
                 .{ .int = @bitCast(self.module.types.integerLayout(child).?.normalize(@bitCast(word))) },
             else => .{ .int = 0 },
         },
+        .slice => switch (value) {
+            .null_val => null,
+            .aggregate => |fields| if (fields[0] == .null_val and fields[1] == .int and
+                @as(u64, @bitCast(fields[1].int)) == self.module.types.optionalNullLen(child)) null else value,
+            else => value,
+        },
         .flag => switch (value) {
             .aggregate => |fields| if (fields[1] == .boolean and fields[1].boolean) fields[0] else null,
             else => null,
@@ -385,12 +451,20 @@ pub fn constantPayload(self: *Lowering, value: inst_mod.ConstantValue, opt_ty: T
 }
 
 /// The null constant of `opt_ty`. A `.null_val` emits as zeroed storage, which
-/// a high-bit optional reads as a present 0.
+/// a high-bit optional reads as a present 0 and a slice optional as a present
+/// empty slice.
 pub fn nullConstant(self: *Lowering, opt_ty: TypeId) inst_mod.ConstantValue {
     const child = self.module.types.get(opt_ty).optional.child;
-    if (self.module.types.optionalShape(child) == .high_bit)
-        return .{ .int = @bitCast(self.module.types.optionalNullWord(child)) };
-    return .null_val;
+    switch (self.module.types.optionalShape(child)) {
+        .high_bit => return .{ .int = @bitCast(self.module.types.optionalNullWord(child)) },
+        .slice => {
+            const fields = self.alloc.alloc(inst_mod.ConstantValue, 2) catch @panic("out of memory");
+            fields[0] = .null_val;
+            fields[1] = .{ .int = @bitCast(self.module.types.optionalNullLen(child)) };
+            return .{ .aggregate = fields };
+        },
+        .flag, .pointer_word => return .null_val,
+    }
 }
 
 /// A string literal's constant at `dst`: the literal takes the shape `dst`
@@ -459,10 +533,10 @@ fn constExprValueInner(self: *Lowering, expr: *const Node, expected_ty: TypeId, 
         },
         .bool_literal => |bl| .{ .boolean = bl.value },
         .float_literal => |fl| constFloatLeaf(self, fl.value, expected_ty, expr.span),
-        // A `null` in a pointer (or optional-pointer) field is a
-        // compile-time constant: the zero pointer. Without this arm the
-        // aggregate is wrongly rejected as non-constant.
-        .null_literal => if (expected_ty == .any) nullAnyConstant(self) else .null_val,
+        // A `null` in a pointer or optional field is a compile-time
+        // constant: the zero pointer, or the optional's null. Without this arm
+        // the aggregate is wrongly rejected as non-constant.
+        .null_literal => if (expected_ty == .any) nullAnyConstant(self) else if (isOptional(self, expected_ty)) nullConstant(self, expected_ty) else .null_val,
         .unary_op => |uo| switch (uo.op) {
             .negate => switch (uo.operand.data) {
                 .float_literal => |fl| constFloatLeaf(self, -fl.value, expected_ty, expr.span),
@@ -598,6 +672,7 @@ pub fn foldFieldInt(self: *Lowering, node: *const Node, frame: ?*const ConstFold
 }
 
 fn constSelectedValue(self: *Lowering, name: []const u8, sel: SelectedConst, expected_ty: TypeId, frame: ?*const ConstFoldFrame) ?inst_mod.ConstantValue {
+    if (sel.info.poisoned) return null;
     if (constFoldFrameContains(frame, name, sel.environment)) return null;
     const f = ConstFoldFrame{ .name = name, .environment = sel.environment, .parent = frame };
     const pin = self.pinConstValue(sel.info.value, sel.environment);
@@ -747,8 +822,8 @@ pub fn unfoldablePart(self: *Lowering, ty: TypeId) ?inst_mod.ConstantValue {
 /// Try to convert a struct literal into a compile-time ConstantValue.aggregate of the
 /// struct's fields in declaration order, filling missing fields from the struct's
 /// field defaults. Returns null if any value is not constant-foldable.
-pub fn constStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId, span: ast.Span, contextual: bool) ?inst_mod.ConstantValue {
-    return constStructLiteralInner(self, sl, ty, span, null, null, contextual);
+pub fn constStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId, span: ast.Span, frame: ?*const ConstFoldFrame, contextual: bool) ?inst_mod.ConstantValue {
+    return constStructLiteralInner(self, sl, ty, span, frame, null, contextual);
 }
 
 fn constStructLiteralInner(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId, span: ast.Span, frame: ?*const ConstFoldFrame, field_index: ?u32, contextual: bool) ?inst_mod.ConstantValue {
@@ -759,6 +834,32 @@ fn constStructLiteralInner(self: *Lowering, sl: *const ast.StructLiteral, ty: Ty
     }
     if (ty.isBuiltin()) return null;
     const ti = self.module.types.get(ty);
+    if (ti == .array) {
+        if (field_index != null) return null;
+        if (sl.field_inits.len == 0) return null;
+        const info = ti.array;
+        var vals = std.ArrayList(inst_mod.ConstantValue).empty;
+        defer vals.deinit(self.alloc);
+        for (sl.field_inits) |fi| {
+            if (fi.value.data == .spread_expr) {
+                if (!appendConstSpreadElements(self, &vals, fi.value.data.spread_expr.operand, info.element, frame)) return null;
+            } else if (fi.name != null and !fi.was_shorthand) {
+                if (self.diagnostics) |d|
+                    d.add(.err, "cannot use a named field initializer in an array literal", fi.name_span orelse fi.value.span);
+                return null;
+            } else {
+                const v = constExprValueInner(self, fi.value, info.element, frame) orelse return null;
+                vals.append(self.alloc, v) catch return null;
+            }
+        }
+        if (vals.items.len != info.length) {
+            if (self.diagnostics) |d|
+                d.addFmt(.err, span, "array literal has {d} elements, expected {d}", .{ vals.items.len, info.length });
+            return null;
+        }
+        if (info.sentinel) |x| vals.append(self.alloc, sentinelConstant(x, info.element)) catch return null;
+        return .{ .aggregate = vals.toOwnedSlice(self.alloc) catch return null };
+    }
     if (ti != .@"struct") return null;
     if (!self.checkPlainInitializerNames(sl, ty)) return null;
     const struct_fields = ti.@"struct".fields;
@@ -1040,12 +1141,14 @@ fn evalComptimeConditionDepth(self: *Lowering, node: *const Node, depth: u32) ?b
         // Only a bool-shaped fold counts; anything else stays runtime.
         .identifier => |id| switch (self.selectModuleConst(id.name)) {
             .resolved => |sel| {
+                if (sel.info.poisoned) return null;
                 const restore = self.pinConstValue(sel.info.value, sel.environment);
                 defer restore.unpin();
                 return evalComptimeConditionDepth(self, sel.info.value, depth + 1);
             },
             .none => {
                 const info = self.program_index.lookup(.module_const, id.name) orelse return null;
+                if (info.poisoned) return null;
                 return evalComptimeConditionDepth(self, info.value, depth + 1);
             },
             .own_opaque, .not_a_const, .ambiguous => return null,
@@ -1111,8 +1214,66 @@ pub fn compareComptimeValue(self: *Lowering, cv: Lowering.ComptimeValue, bo: *co
 /// expressed statically).
 pub const InlineMatchSel = union(enum) {
     body: *const Node,
+    /// The arm of a callable pattern, which lowers with `bindings` in force.
+    bound: BoundArm,
     none_matched,
+    /// An arm's pattern is refused, and the refusal is reported.
+    refused,
 };
+
+/// An arm whose pattern writes binders, and the type bindings it lowers under:
+/// the ones in force, with each binder the pattern writes. The selection owns
+/// `bindings`.
+pub const BoundArm = struct {
+    body: *const Node,
+    bindings: std.StringHashMap(TypeId),
+
+    /// Put `bindings` in force for one visit of `body`.
+    pub fn enter(arm: BoundArm, self: *Lowering) ArmBindings {
+        const outer = self.type_bindings;
+        self.type_bindings = arm.bindings;
+        return .{ .l = self, .outer = outer };
+    }
+};
+
+/// The bindings a `BoundArm` put in force, and the ones it put them over.
+pub const ArmBindings = struct {
+    l: *Lowering,
+    outer: ?std.StringHashMap(TypeId),
+
+    /// Free the arm's bindings and put back the ones they were put over.
+    pub fn leave(scope: ArmBindings) void {
+        scope.l.type_bindings.?.deinit();
+        scope.l.type_bindings = scope.outer;
+    }
+};
+
+/// Whether `me` selects its arm at lower time: an `inline match`, or a match
+/// on a binder of the return of the body being lowered, which the body binds
+/// from its answer.
+pub fn isStaticMatch(self: *Lowering, me: *const ast.MatchExpr) bool {
+    if (me.is_comptime) return true;
+    const fd = self.return_binder_decl orelse return false;
+    return lower_decl.bodyBindsReturnBinder(self, fd, subjectName(me) orelse return false);
+}
+
+/// The name a match subject spells when it is a bare name.
+pub fn subjectName(me: *const ast.MatchExpr) ?[]const u8 {
+    return switch (me.subject.data) {
+        .identifier => |id| id.name,
+        .type_expr => |te| te.name,
+        else => null,
+    };
+}
+
+/// The arm an `inline match` selects at lower time: by the folded value of its
+/// subject, else by the bound type its subject names. Null when neither folds,
+/// and the match is a runtime one. Lowering and return inference both select
+/// through here, so a body's inferred return is the selected arm's.
+pub fn selectInlineMatch(self: *Lowering, me: *const ast.MatchExpr) ?InlineMatchSel {
+    if (evalComptimeMatch(self, me)) |arm_body| return .{ .body = arm_body };
+    return evalStaticTypeMatch(self, me);
+}
 
 /// Fold an `inline match T { case <category|Type>: … }` whose SUBJECT is a
 /// statically-BOUND generic type param: classify the bound type against
@@ -1125,18 +1286,38 @@ pub const InlineMatchSel = union(enum) {
 /// Null → not foldable here (subject isn't a bound type param) — the
 /// caller keeps the runtime tag-switch lowering.
 pub fn evalStaticTypeMatch(self: *Lowering, me: *const ast.MatchExpr) ?InlineMatchSel {
-    const sname = switch (me.subject.data) {
-        .identifier => |id| id.name,
-        .type_expr => |te| te.name,
-        else => return null,
-    };
+    const sname = subjectName(me) orelse return null;
     const tb = self.type_bindings orelse return null;
     const subject_tid = tb.get(sname) orelse return null;
     for (me.arms) |arm| {
         const pat = arm.pattern orelse continue; // else: handled below
+        if (boundedBinder(pat)) |binder| {
+            if (self.diagnostics) |d|
+                d.addFmt(.err, binder.span, "a binder in a type pattern takes no bound: '${s}' captures what the subject holds at its place", .{binder.data.type_expr.name});
+            return .refused;
+        }
         const pname: ?[]const u8 = switch (pat.data) {
             .identifier => |id| if (id.is_raw) null else id.name,
-            .type_expr => |te| if (te.is_raw) null else te.name,
+            .type_expr => |te| if (te.is_generic) {
+                var bindings = if (self.type_bindings) |in_force| in_force.clone() catch @panic("out of memory") else std.StringHashMap(TypeId).init(self.alloc);
+                bindings.put(te.name, subject_tid) catch @panic("out of memory");
+                return .{ .bound = .{ .body = arm.body, .bindings = bindings } };
+            } else if (te.is_raw) null else te.name,
+            .function_type_expr, .slice_type_expr, .array_type_expr, .optional_type_expr, .pointer_type_expr, .many_pointer_type_expr, .tuple_type_expr, .return_type_expr, .parameterized_type_expr, .closure_type_expr => if (ast.writesBinder(pat)) {
+                const names = writtenBinders(self, pat);
+                defer self.alloc.free(names);
+                const bindings = bindPattern(self, pat, names, subject_tid) orelse continue;
+                return .{ .bound = .{ .body = arm.body, .bindings = bindings } };
+            } else if (pat.data == .function_type_expr) null else blk: {
+                if (!type_bridge.isTypeShapedAstNode(pat, &self.module.types)) return null;
+                break :blk null;
+            },
+            .error_type_expr, .spread_expr => {
+                if (!ast.writesBinder(pat)) return .none_matched;
+                if (self.diagnostics) |d|
+                    d.addFmt(.err, pat.span, "a type pattern captures through a slice, an array, an optional, a pointer, a result list or a callable; this pattern captures through none of them", .{});
+                return .refused;
+            },
             else => blk: {
                 // A composite type expression (`case ?i64:`, `case [:0]u8:`)
                 // names one type; any other pattern is a value pattern.
@@ -1145,13 +1326,325 @@ pub fn evalStaticTypeMatch(self: *Lowering, me: *const ast.MatchExpr) ?InlineMat
             },
         };
         if (pname) |name| {
+            // A bound type binder names the type it is bound to.
+            if (tb.get(name)) |bound| {
+                if (self.module.types.sameType(bound, subject_tid)) return .{ .body = arm.body };
+                continue;
+            }
+            if (unboundAlternativeName(self, name)) continue;
             if (self.staticTypeMatchesCategory(subject_tid, name)) return .{ .body = arm.body };
-        } else if (self.module.types.sameType(self.resolveTypeArg(pat), subject_tid)) return .{ .body = arm.body };
+        } else {
+            if (namesUnboundAlternativeBinder(self, pat, tb)) continue;
+            if (self.module.types.sameType(self.resolveTypeArg(pat), subject_tid)) return .{ .body = arm.body };
+        }
     }
     for (me.arms) |arm| {
         if (arm.pattern == null) return .{ .body = arm.body };
     }
     return .none_matched;
+}
+
+/// The alternatives of the bound on the return binder that the static match
+/// `me` is on, and that no arm of `me` selects for each type of. Null when the
+/// subject is no return binder whose bound lists alternatives, or when an arm
+/// is refused or does not fold, which the selection reports or lowers at run
+/// time.
+pub fn uncoveredReturnAlternatives(self: *Lowering, me: *const ast.MatchExpr) ?[]const *const Node {
+    const fd = self.return_binder_decl orelse return null;
+    const subject = subjectName(me) orelse return null;
+    if (!lower_decl.bodyBindsReturnBinder(self, fd, subject)) return null;
+    const alts = binderAlternatives(fd.return_type.?, subject) orelse return null;
+    for (me.arms) |arm| if (arm.pattern == null) return &.{};
+    const names = lower_bound.alternativeNames(self, alts);
+    defer self.alloc.free(names);
+    var missing = std.ArrayList(*const Node).empty;
+    for (alts.alternatives) |alt| {
+        const covered = if (lower_bound.alternativeRank(alt, names) == .concrete)
+            armSelectsFor(self, me, subject, alt, names) orelse {
+                missing.deinit(self.alloc);
+                return null;
+            }
+        else for (me.arms) |arm| {
+            if (patternCoversShape(self, arm.pattern.?, alt, names, subject)) break true;
+        } else false;
+        if (!covered) missing.append(self.alloc, alt) catch @panic("out of memory");
+    }
+    return missing.toOwnedSlice(self.alloc) catch @panic("out of memory");
+}
+
+/// The alternatives the bound of the binder `name` lists, where the type
+/// expression `node` writes that binder.
+fn binderAlternatives(node: *const Node, name: []const u8) ?ast.BoundAlternatives {
+    return switch (node.data) {
+        .type_expr => |te| if (!te.is_generic or !std.mem.eql(u8, te.name, name)) null else for (te.protocol_constraints) |c| {
+            if (c.data == .bound_alternatives) break c.data.bound_alternatives;
+        } else null,
+        .slice_type_expr => |st| binderAlternatives(st.element_type, name),
+        .array_type_expr => |at| binderAlternatives(at.element_type, name),
+        .optional_type_expr => |ot| binderAlternatives(ot.inner_type, name),
+        .pointer_type_expr => |pt| binderAlternatives(pt.pointee_type, name),
+        .many_pointer_type_expr => |mp| binderAlternatives(mp.element_type, name),
+        .parameterized_type_expr => |pt| binderAlternativesOf(pt.args, name),
+        .tuple_type_expr => |tt| binderAlternativesOf(tt.field_types, name),
+        .return_type_expr => |rt| binderAlternativesOf(rt.field_types, name),
+        .function_type_expr => |ft| binderAlternativesOf(ft.param_types, name) orelse
+            if (ft.return_type) |rt| binderAlternatives(rt, name) else null,
+        else => null,
+    };
+}
+
+fn binderAlternativesOf(nodes: []const *Node, name: []const u8) ?ast.BoundAlternatives {
+    for (nodes) |n| if (binderAlternatives(n, name)) |alts| return alts;
+    return null;
+}
+
+/// Whether an arm of `me` selects for the type the concrete alternative `alt`
+/// names, with `subject` bound to that type and none of `names` bound, as in
+/// the specialization that selects `alt`. Null when an arm is refused or does
+/// not fold.
+fn armSelectsFor(self: *Lowering, me: *const ast.MatchExpr, subject: []const u8, alt: *const Node, names: []const []const u8) ?bool {
+    const outer = self.type_bindings;
+    var probe = outer.?.clone() catch @panic("out of memory");
+    for (names) |n| _ = probe.remove(n);
+    probe.put(subject, self.resolveTypeWithBindings(alt)) catch @panic("out of memory");
+    self.type_bindings = probe;
+    defer {
+        self.type_bindings.?.deinit();
+        self.type_bindings = outer;
+    }
+    return switch (evalStaticTypeMatch(self, me) orelse return null) {
+        .body => true,
+        .bound => |arm| {
+            var bindings = arm.bindings;
+            bindings.deinit();
+            return true;
+        },
+        .none_matched => false,
+        .refused => null,
+    };
+}
+
+/// Whether the arm pattern `pat` selects for each type the alternative `alt`
+/// admits, where `alt` holds names of `names`. The subject's own name takes
+/// every type, a category takes each shape of its kind, and any other pattern
+/// takes `alt` when it takes each of its places.
+fn patternCoversShape(self: *Lowering, pat: *const Node, alt: *const Node, names: []const []const u8, subject: []const u8) bool {
+    if (spelledName(pat)) |name| {
+        if (std.mem.eql(u8, name, subject)) return true;
+        if (shapeCategory(alt)) |category| if (std.mem.eql(u8, name, category)) return true;
+    }
+    return placeCovers(self, pat, alt, names);
+}
+
+/// The category each type of the shape `alt` belongs to.
+fn shapeCategory(alt: *const Node) ?[]const u8 {
+    return switch (alt.data) {
+        .slice_type_expr => "slice",
+        .array_type_expr => "array",
+        .optional_type_expr => "optional",
+        .pointer_type_expr, .many_pointer_type_expr => "pointer",
+        else => null,
+    };
+}
+
+/// Whether the place `pat` of a pattern takes each type the place `alt` of an
+/// alternative holds. A binder takes any type, and a name of `names` that
+/// `alt` holds is taken by the same name. A place that holds no such name is
+/// taken by a pattern that names its type. A shape is taken by the same shape
+/// whose places take its places. A function type holds every callable of its
+/// signature, so only a callable pattern, which writes a binder, takes it.
+fn placeCovers(self: *Lowering, pat: *const Node, alt: *const Node, names: []const []const u8) bool {
+    switch (pat.data) {
+        .type_expr => |te| if (te.is_generic) return true,
+        .error_type_expr => |ete| if (ete.binder) return alt.data == .error_type_expr,
+        else => {},
+    }
+    if (heldName(alt, names)) |held| {
+        if ((pat.data == .error_type_expr) != (alt.data == .error_type_expr)) return false;
+        return std.mem.eql(u8, spelledName(pat) orelse return false, held);
+    }
+    if (alt.data == .error_type_expr or pat.data == .error_type_expr) return sameChannelSpelling(pat, alt);
+    if (!holdsAny(alt, names) and !ast.writesBinder(pat)) {
+        if (holdsAny(pat, names)) return false;
+        return self.module.types.sameType(self.resolveTypeWithBindings(pat), self.resolveTypeWithBindings(alt));
+    }
+    return switch (alt.data) {
+        .slice_type_expr => |a| pat.data == .slice_type_expr and pat.data.slice_type_expr.sentinel == a.sentinel and
+            placeCovers(self, pat.data.slice_type_expr.element_type, a.element_type, names),
+        .array_type_expr => |a| pat.data == .array_type_expr and pat.data.array_type_expr.sentinel == a.sentinel and
+            sameLength(self, pat.data.array_type_expr.length, a.length) and
+            placeCovers(self, pat.data.array_type_expr.element_type, a.element_type, names),
+        .optional_type_expr => |a| pat.data == .optional_type_expr and
+            placeCovers(self, pat.data.optional_type_expr.inner_type, a.inner_type, names),
+        .pointer_type_expr => |a| pat.data == .pointer_type_expr and
+            placeCovers(self, pat.data.pointer_type_expr.pointee_type, a.pointee_type, names),
+        .many_pointer_type_expr => |a| pat.data == .many_pointer_type_expr and pat.data.many_pointer_type_expr.sentinel == a.sentinel and
+            placeCovers(self, pat.data.many_pointer_type_expr.element_type, a.element_type, names),
+        .tuple_type_expr => |a| pat.data == .tuple_type_expr and placesCover(self, pat.data.tuple_type_expr.field_types, a.field_types, names),
+        .return_type_expr => |a| pat.data == .return_type_expr and placesCover(self, pat.data.return_type_expr.field_types, a.field_types, names),
+        .parameterized_type_expr => |a| pat.data == .parameterized_type_expr and std.mem.eql(u8, pat.data.parameterized_type_expr.name, a.name) and
+            placesCover(self, pat.data.parameterized_type_expr.args, a.args, names),
+        .function_type_expr => |a| blk: {
+            if (pat.data != .function_type_expr or !ast.writesBinder(pat)) break :blk false;
+            const p = pat.data.function_type_expr;
+            if (!placesCover(self, p.param_types, a.param_types, names)) break :blk false;
+            const pr = p.return_type orelse break :blk a.return_type == null;
+            break :blk placeCovers(self, pr, a.return_type orelse break :blk false, names);
+        },
+        else => false,
+    };
+}
+
+fn placesCover(self: *Lowering, pats: []const *Node, alts: []const *Node, names: []const []const u8) bool {
+    if (pats.len != alts.len) return false;
+    for (pats, alts) |p, a| if (!placeCovers(self, p, a, names)) return false;
+    return true;
+}
+
+/// The name of `names` that the place `alt` holds whole: `R` or `$R`, and
+/// `!E` or `!$E`.
+fn heldName(alt: *const Node, names: []const []const u8) ?[]const u8 {
+    const name = switch (alt.data) {
+        .type_expr => |te| te.name,
+        .identifier => |id| id.name,
+        .error_type_expr => |ete| if (ete.operands.len == 1) ete.operands[0] else return null,
+        else => return null,
+    };
+    for (names) |n| if (std.mem.eql(u8, n, name)) return n;
+    return null;
+}
+
+fn holdsAny(node: *const Node, names: []const []const u8) bool {
+    for (names) |n| if (lower_generic.matchTypeParamStatic(node, n)) return true;
+    return false;
+}
+
+/// The bare name a type place spells: `T`, or the one set of `!T`.
+fn spelledName(node: *const Node) ?[]const u8 {
+    return switch (node.data) {
+        .type_expr => |te| if (te.is_generic or te.is_raw) null else te.name,
+        .identifier => |id| if (id.is_raw) null else id.name,
+        .error_type_expr => |ete| if (!ete.binder and ete.operands.len == 1) ete.operands[0] else null,
+        else => null,
+    };
+}
+
+/// Whether two error channels that write no binder are spelled alike.
+fn sameChannelSpelling(a: *const Node, b: *const Node) bool {
+    if (a.data != .error_type_expr or b.data != .error_type_expr) return false;
+    const x = a.data.error_type_expr;
+    const y = b.data.error_type_expr;
+    if (x.empty_set != y.empty_set or x.operands.len != y.operands.len) return false;
+    for (x.operands, y.operands) |p, q| if (!std.mem.eql(u8, p, q)) return false;
+    return true;
+}
+
+fn sameLength(self: *Lowering, a: ?*const Node, b: ?*const Node) bool {
+    const la = a orelse return b == null;
+    const lb = b orelse return false;
+    return (evalComptimeInt(self, la) orelse return false) == (evalComptimeInt(self, lb) orelse return false);
+}
+
+/// Whether the type pattern `pat` names a binder that an alternative of a
+/// bound in force introduces and `tb` leaves unbound.
+fn namesUnboundAlternativeBinder(self: *Lowering, pat: *const Node, tb: std.StringHashMap(TypeId)) bool {
+    const name = switch (pat.data) {
+        .identifier => |id| id.name,
+        .type_expr => |te| if (te.is_generic) return false else te.name,
+        .slice_type_expr => |st| return namesUnboundAlternativeBinder(self, st.element_type, tb),
+        .array_type_expr => |at| return namesUnboundAlternativeBinder(self, at.element_type, tb),
+        .optional_type_expr => |ot| return namesUnboundAlternativeBinder(self, ot.inner_type, tb),
+        .pointer_type_expr => |pt| return namesUnboundAlternativeBinder(self, pt.pointee_type, tb),
+        .many_pointer_type_expr => |mp| return namesUnboundAlternativeBinder(self, mp.element_type, tb),
+        .parameterized_type_expr => |pt| {
+            for (pt.args) |a| if (namesUnboundAlternativeBinder(self, a, tb)) return true;
+            return false;
+        },
+        .tuple_type_expr => |tt| {
+            for (tt.field_types) |f| if (namesUnboundAlternativeBinder(self, f, tb)) return true;
+            return false;
+        },
+        .function_type_expr => |ft| {
+            for (ft.param_types) |p| if (namesUnboundAlternativeBinder(self, p, tb)) return true;
+            return if (ft.return_type) |rt| namesUnboundAlternativeBinder(self, rt, tb) else false;
+        },
+        else => return false,
+    };
+    return !tb.contains(name) and unboundAlternativeName(self, name);
+}
+
+fn unboundAlternativeName(self: *Lowering, name: []const u8) bool {
+    if (self.return_binder_decl) |fd| if (lower_decl.returnWritesBinder(fd, name)) return true;
+    if (self.current_fn_decl) |fd| if (generics_mod.GenericResolver.introducedByAlternative(fd, name)) return true;
+    return false;
+}
+
+/// The first binder in the type pattern `pat` that carries a bound.
+fn boundedBinder(pat: *const Node) ?*const Node {
+    return switch (pat.data) {
+        .type_expr => |te| if (te.is_generic and te.protocol_constraints.len > 0) pat else null,
+        .slice_type_expr => |st| boundedBinder(st.element_type),
+        .array_type_expr => |at| boundedBinder(at.element_type),
+        .optional_type_expr => |ot| boundedBinder(ot.inner_type),
+        .pointer_type_expr => |pt| boundedBinder(pt.pointee_type),
+        .many_pointer_type_expr => |mp| boundedBinder(mp.element_type),
+        .parameterized_type_expr => |pt| boundedBinderOf(pt.args),
+        .tuple_type_expr => |tt| boundedBinderOf(tt.field_types),
+        .return_type_expr => |rt| boundedBinderOf(rt.field_types),
+        .function_type_expr => |ft| boundedBinderOf(ft.param_types) orelse if (ft.return_type) |rt| boundedBinder(rt) else null,
+        .closure_type_expr => |ct| boundedBinderOf(ct.param_types) orelse if (ct.return_type) |rt| boundedBinder(rt) else null,
+        else => null,
+    };
+}
+
+fn boundedBinderOf(nodes: []const *Node) ?*const Node {
+    for (nodes) |n| if (boundedBinder(n)) |b| return b;
+    return null;
+}
+
+/// The binders `pat` writes, in written order.
+pub fn writtenBinders(self: *Lowering, pat: *const Node) []const []const u8 {
+    var names = std.ArrayList([]const u8).empty;
+    _ = ast.eachBinder(pat, NameCollector{ .alloc = self.alloc, .names = &names });
+    return names.toOwnedSlice(self.alloc) catch @panic("out of memory");
+}
+
+const NameCollector = struct {
+    alloc: std.mem.Allocator,
+    names: *std.ArrayList([]const u8),
+
+    pub fn binder(c: NameCollector, name: []const u8) bool {
+        for (c.names.items) |n| if (std.mem.eql(u8, n, name)) return true;
+        c.names.append(c.alloc, name) catch @panic("out of memory");
+        return true;
+    }
+};
+
+/// The bindings a structural type pattern (`case []$E:`, `case () -> $U:`)
+/// selects with when `subject` has the shape it spells: the bindings in
+/// force, with each of `names` bound to the type the pattern takes it from
+/// `subject`. A callable pattern asks the rule of the callable bound
+/// `$F/() -> $U`; any other pattern, with its names bound, must be `subject`
+/// itself, so a name written twice binds one type. Null when a name takes no
+/// type from `subject` or the shape differs; the bindings in force are left
+/// as they were.
+pub fn bindPattern(self: *Lowering, pat: *const Node, names: []const []const u8, subject: TypeId) ?std.StringHashMap(TypeId) {
+    if (pat.data == .function_type_expr and self.callableSigOf(subject) == null) return null;
+    const outer = self.type_bindings;
+    defer self.type_bindings = outer;
+    self.type_bindings = if (outer) |tb| tb.clone() catch @panic("out of memory") else std.StringHashMap(TypeId).init(self.alloc);
+    const bindings = &self.type_bindings.?;
+    const matched = for (names) |name| {
+        const ty = self.extractTypeParam(pat, subject, name) orelse break false;
+        if (ty == .unresolved) break false;
+        bindings.put(name, ty) catch @panic("out of memory");
+    } else if (pat.data == .function_type_expr)
+        lower_bound.callableMismatch(self, pat.data.function_type_expr, subject) == null
+    else
+        self.module.types.sameType(self.resolveTypeWithBindings(pat), subject);
+    if (matched) return bindings.*;
+    bindings.deinit();
+    return null;
 }
 
 /// The interface-kind membership answer: is `tid` a directly-reified interface
@@ -1916,6 +2409,14 @@ pub fn lowerComptimeCall(self: *Lowering, fd: *const ast.FnDecl, call_node: *con
     return lowerComptimeCallWithReceiver(self, fd, call_node, order, false);
 }
 
+pub fn lowerLocalTemplateCall(self: *Lowering, fd: *const ast.FnDecl, c: *const ast.Call, order: ?[]const usize, env: *lower_template.Local) Ref {
+    var own = self.genericResolver().buildTypeBindings(fd, c.args);
+    defer own.deinit();
+    env.bind(&own);
+    const bindings = BodyBindings{ .types = .{ .own = own }, .values = env.instance.values, .local = env };
+    return lowerComptimeCallArgsMode(self, fd, c.args, order, .{ .declaring = &env.scope }, false, bindings, c.callee.span);
+}
+
 pub fn lowerComptimeUfcsCall(self: *Lowering, fd: *const ast.FnDecl, call_node: *const ast.Call, order: ?[]const usize) Ref {
     return lowerComptimeCallWithReceiver(self, fd, call_node, order, true);
 }
@@ -1997,6 +2498,7 @@ const CalleeScope = union(enum) {
 /// The substitution an inlined comptime body lowers under.
 const BodyBindings = struct {
     types: Types,
+    local: ?*lower_template.Local = null,
     /// The compile-time integers in force where the callee is declared: the
     /// integer parameters of the generic instance a method belongs to, or those
     /// of the body that declares a body-local function or struct. A
@@ -2447,6 +2949,9 @@ fn noCompileTimeValue(self: *Lowering, at: *const Node, name: []const u8) error{
 /// have no value at compile time: the parameter's bound value still reads it at
 /// run time.
 fn argumentValue(self: *Lowering, node: *const Node, ty: TypeId, param_name: []const u8, leaf: bool) ArgumentValue {
+    // A template is its declaration: the body names it by its alias.
+    const template: ?TypeId = if (lower_template.of(self, ty) != null) ty else lower_template.ofNode(self, node);
+    if (template) |t| return .{ .literal = lower_template.aliasNode(self, t, node.span) };
     if (isLiteralTree(node)) {
         if (node.data == .struct_literal) if (builtStruct(self, node, ty)) |built| return .{ .literal = built };
         return .{ .literal = node };
@@ -2882,6 +3387,10 @@ fn lowerComptimeCallArgsMode(
         .own => |own| generics_mod.installTypeBindings(self, own),
     };
     defer if (own_bindings) |*b| b.exit();
+    if (body_bindings.local) |env| {
+        self.enterTypeView(env.types);
+        if (env.call) |call| bindComptimeConstants(self, call.fd, env.nodes, &callee_scope);
+    }
     bindComptimeConstants(self, fd, cpn, &callee_scope);
 
     // An inlined comptime body is still a function boundary for cleanup. Its
@@ -2917,7 +3426,11 @@ fn lowerComptimeCallArgsMode(
     // answered by them.
     const saved_pcr = self.pending_callable_return;
     const saved_fcr = self.fixed_callable_ret;
-    lower_decl.installReturnBinder(self, fd, ret_ty);
+    const saved_forming = self.forming_instance;
+    defer self.forming_instance = saved_forming;
+    self.forming_instance = lower_returns.formingInstance(self, fd);
+    var return_binders = lower_decl.installReturnBinder(self, fd, ret_ty);
+    defer return_binders.exit();
     defer {
         self.pending_callable_return = saved_pcr;
         self.fixed_callable_ret = saved_fcr;
@@ -2953,10 +3466,7 @@ fn lowerComptimeCallArgsMode(
     defer self.scope = saved_body_scope;
     self.bindNamedReturnSlots(fd, ret_ty, &named_return_scope);
 
-    const saved_forming = self.forming_instance;
-    self.forming_instance = lower_returns.formingInstance(self, fd);
     self.lowerFunctionBody(fd.body, ret_ty, lower_returns.valueAnswersReturn(self, fd));
-    self.forming_instance = saved_forming;
     if (!self.expansion.awaiting()) self.refuseUntypedReturn(fd, fd.name, ret_ty);
 
     // The call's value is formed at the destination and nowhere else.
@@ -2987,7 +3497,7 @@ fn lowerComptimeCallArgsMode(
 /// Bind in `scope` each comptime value parameter of `fd` that `cpn` gives a
 /// value, as a constant of the parameter's declared type. An enum parameter is
 /// left to its own binder.
-fn bindComptimeConstants(self: *Lowering, fd: *const ast.FnDecl, cpn: std.StringHashMap(ComptimeArgument), scope: *Scope) void {
+pub fn bindComptimeConstants(self: *Lowering, fd: *const ast.FnDecl, cpn: std.StringHashMap(ComptimeArgument), scope: *Scope) void {
     for (fd.params) |*param| {
         if (!param.is_comptime or param.is_variadic) continue;
         const node = switch (cpn.get(param.name) orelse continue) {
@@ -3012,9 +3522,9 @@ pub fn comptimeConstant(self: *Lowering, name: []const u8, node: *const Node, de
     self.target_type = saved_target;
     const value_ty = self.builder.getRefType(value);
     const ty = if (declared == .unresolved) value_ty else declared;
-    const saved_span = self.builder.current_span;
-    defer self.builder.current_span = saved_span;
-    self.builder.current_span = .{ .start = node.span.start, .end = node.span.end };
+    const saved_span = self.builder.cursor.span;
+    defer self.builder.cursor.span = saved_span;
+    self.builder.cursor.span = .{ .start = node.span.start, .end = node.span.end };
     const bound = bound: {
         if (value_ty == ty) break :bound value;
         if (!self.checkAssignable(value_ty, ty, node.span, "initialize", name)) break :bound self.poison(ty);
@@ -3375,9 +3885,9 @@ fn buildComptimeWrapper(self: *Lowering, prefix: []const u8, phase: ComptimePhas
     if (ret == .void) {
         self.builder.retVoid();
     } else if (!ret.isBuiltin() and self.module.types.get(ret) == .failable) {
-        const saved_span = self.builder.current_span;
-        defer self.builder.current_span = saved_span;
-        self.builder.current_span = .{ .start = expr.span.start, .end = expr.span.end };
+        const saved_span = self.builder.cursor.span;
+        defer self.builder.cursor.span = saved_span;
+        self.builder.cursor.span = .{ .start = expr.span.start, .end = expr.span.end };
         self.lowerFailableSuccessReturn(result, ret, expr.span);
     } else if (ret_ty == .unresolved and ret != .unresolved) {
         self.builder.ret(convertComptimeResult(self, result, expr, ret), ret);
@@ -3425,9 +3935,9 @@ fn lowerComptimeResult(self: *Lowering, expr: *const Node, ret_ty: TypeId) Ref {
 fn convertComptimeResult(self: *Lowering, value: Ref, expr: *const Node, ret_ty: TypeId) Ref {
     const value_ty = self.builder.getRefType(value);
     if (value_ty == ret_ty or value_ty == .void) return value;
-    const saved_span = self.builder.current_span;
-    defer self.builder.current_span = saved_span;
-    self.builder.current_span = .{ .start = expr.span.start, .end = expr.span.end };
+    const saved_span = self.builder.cursor.span;
+    defer self.builder.cursor.span = saved_span;
+    self.builder.cursor.span = .{ .start = expr.span.start, .end = expr.span.end };
     return self.coerceToType(value, value_ty, ret_ty);
 }
 
@@ -3460,7 +3970,7 @@ pub fn comptimeIntNamed(self: *Lowering, name: []const u8) ?i128 {
             return self.intConstantValue(self.foldedInt(binding.ref) orelse return null, binding.ty);
         }
     }
-    return self.foldSourceConstInt(name, null);
+    return self.foldSourceConstInt(name, self.module_const_frame);
 }
 
 /// Lowering-time accessor for the full materialized value of a NON-scalar
@@ -3565,6 +4075,7 @@ pub fn foldQualifiedConstFloat(self: *Lowering, ns: []const u8, field: []const u
 /// division exactly as a bare `K / 3` is.
 pub fn qualifiedConstIsFloatTyped(self: *Lowering, ns: []const u8, field: []const u8, frame: ?*const ConstFoldFrame) bool {
     const sel = self.selectQualifiedConst(ns, field) orelse return false;
+    if (sel.info.poisoned) return false;
     if (constFoldFrameContains(frame, field, sel.environment)) return false;
     if (program_index_mod.isFloatConstType(sel.info.ty)) return true;
     var f = ConstFoldFrame{ .name = field, .environment = sel.environment, .parent = frame };
@@ -3648,6 +4159,7 @@ pub fn foldSourceConstFloat(self: *Lowering, name: []const u8, frame: ?*const Co
 pub fn sourceConstIsFloatTyped(self: *Lowering, name: []const u8, frame: ?*const ConstFoldFrame) bool {
     return switch (self.selectModuleConst(name)) {
         .resolved => |sel| {
+            if (sel.info.poisoned) return false;
             if (constFoldFrameContains(frame, name, sel.environment)) return false;
             if (program_index_mod.isFloatConstType(sel.info.ty)) return true;
             var f = ConstFoldFrame{ .name = name, .environment = sel.environment, .parent = frame };
@@ -3739,7 +4251,12 @@ pub fn selectModuleConst(self: *Lowering, name: []const u8) ConstAuthor {
 /// while the alias folds fine in scalar positions. Returns the terminal
 /// author, so the caller pins the right source. A chain that leaves the const
 /// domain, or one that loops, yields null.
-fn selectShapedConst(self: *Lowering, name: []const u8) ?SelectedConst {
+const ShapedConst = struct {
+    name: []const u8,
+    selected: SelectedConst,
+};
+
+fn selectShapedConst(self: *Lowering, name: []const u8, frame: ?*const ConstFoldFrame) ?ShapedConst {
     // Each hop resolves from the PREVIOUS hop's author, so a chain whose middle
     // link is visible only inside its own module still follows. The pin is
     // restored on every exit path, including the terminal return.
@@ -3753,7 +4270,9 @@ fn selectShapedConst(self: *Lowering, name: []const u8) ?SelectedConst {
             .resolved => |s| s,
             .own_opaque, .not_a_const, .ambiguous, .none => return null,
         };
-        if (sel.info.value.data != .identifier) return sel;
+        if (sel.info.poisoned) return null;
+        if (constFoldFrameContains(frame, current, sel.environment)) return null;
+        if (sel.info.value.data != .identifier) return .{ .name = current, .selected = sel };
         const id = sel.info.value.data.identifier;
         if (id.is_raw) return null;
         if (sel.environment) |env| self.setCurrentEnvironment(env);
@@ -3763,17 +4282,34 @@ fn selectShapedConst(self: *Lowering, name: []const u8) ?SelectedConst {
     return null;
 }
 
-pub fn foldConstAggLen(self: *Lowering, name: []const u8) ?i64 {
-    const sel = selectShapedConst(self, name) orelse return null;
-    if (sel.info.value.data != .array_literal) return null;
-    return @intCast(sel.info.value.data.array_literal.elements.len);
+fn constAlreadyMaterialized(self: *Lowering, name: []const u8, environment: ?@import("../../imports.zig").EnvironmentId) bool {
+    const g = self.program_index.lookupInEnvironment(.global, environment, name) orelse return false;
+    return !g.poisoned;
+}
+
+pub fn foldConstAggLen(self: *Lowering, name: []const u8, frame: ?*const ConstFoldFrame, require_value: bool) ?i64 {
+    const shaped = selectShapedConst(self, name, frame) orelse return null;
+    const sel = shaped.selected;
+    const len: i64 = if (!sel.info.ty.isBuiltin() and self.module.types.get(sel.info.ty) == .array)
+        @intCast(self.module.types.get(sel.info.ty).array.length)
+    else if (sel.info.value.data == .array_literal)
+        @intCast(sel.info.value.data.array_literal.elements.len)
+    else
+        return null;
+    if (require_value and !constAlreadyMaterialized(self, shaped.name, sel.environment)) {
+        const mute = Lowering.Mute.enter(self);
+        defer mute.restore();
+        if (constSelectedValue(self, shaped.name, sel, sel.info.ty, frame) == null) return null;
+    }
+    return len;
 }
 
 /// `K[<const idx>]` over an ARRAY const: the element's compile-time integer
 /// value, folded in the AUTHOR's context. Out-of-range diagnoses loudly —
 /// never a wrap or a silent null-into-runtime.
 pub fn foldConstArrayElem(self: *Lowering, name: []const u8, idx: i64, span: ?ast.Span, frame: ?*const ConstFoldFrame) ?i128 {
-    const sel = selectShapedConst(self, name) orelse return null;
+    const shaped = selectShapedConst(self, name, frame) orelse return null;
+    const sel = shaped.selected;
     if (sel.info.value.data != .array_literal) return null;
     const elems = sel.info.value.data.array_literal.elements;
     if (idx < 0 or idx >= elems.len) {
@@ -3781,8 +4317,7 @@ pub fn foldConstArrayElem(self: *Lowering, name: []const u8, idx: i64, span: ?as
             d.addFmt(.err, span, "index {d} is out of bounds for constant '{s}' ({d} elements)", .{ idx, name, elems.len });
         return null;
     }
-    if (constFoldFrameContains(frame, name, sel.environment)) return null;
-    var f = ConstFoldFrame{ .name = name, .environment = sel.environment, .parent = frame };
+    var f = ConstFoldFrame{ .name = shaped.name, .environment = sel.environment, .parent = frame };
     const restore = self.pinConstValue(sel.info.value, sel.environment);
     defer restore.unpin();
     return program_index_mod.evalConstIntExpr(elems[@intCast(idx)], SourceConstCtx{ .lowering = self, .frame = &f });
@@ -3804,7 +4339,8 @@ pub fn foldComptimeStructField(self: *Lowering, name: []const u8, field: []const
 /// `<struct const>.field` as a compile-time integer — the field's value in
 /// the selected author's literal, folded in the author's context.
 pub fn foldConstStructField(self: *Lowering, name: []const u8, field: []const u8, span: ?ast.Span, frame: ?*const ConstFoldFrame) ?i128 {
-    const sel = selectShapedConst(self, name) orelse return null;
+    const shaped = selectShapedConst(self, name, frame) orelse return null;
+    const sel = shaped.selected;
     if (sel.info.value.data != .struct_literal) return null;
     const sl = &sel.info.value.data.struct_literal;
     // `selectShapedConst` restores the READER's source on every exit path, and
@@ -3821,8 +4357,7 @@ pub fn foldConstStructField(self: *Lowering, name: []const u8, field: []const u8
     };
     const field_ty = self.getStructFields(sel.info.ty)[index].ty;
     if (!program_index_mod.isCountableConstType(&self.module.types, field_ty)) return null;
-    if (constFoldFrameContains(frame, name, sel.environment)) return null;
-    const f = ConstFoldFrame{ .name = name, .environment = sel.environment, .parent = frame };
+    const f = ConstFoldFrame{ .name = shaped.name, .environment = sel.environment, .parent = frame };
     const restore = self.pinConstValue(sel.info.value, sel.environment);
     defer restore.unpin();
     const value = constStructLiteralInner(self, sl, sel.info.ty, sel.info.value.span, &f, index, sel.info.declared_type != null) orelse return null;
@@ -3924,8 +4459,10 @@ pub fn authorGlobal(self: *Lowering, author: resolver_mod.RawAuthor) ?program_in
 pub fn selectedGlobalType(self: *Lowering, author: resolver_mod.RawAuthor, gi: program_index_mod.GlobalInfo) TypeId {
     if (author.raw == .var_decl) {
         if (author.raw.var_decl.type_annotation) |annotation| {
-            const exact_ty = self.resolveTypeInEnvironment(self.program_index.declaration(author.id).environment, annotation);
-            if (exact_ty != .unresolved) return exact_ty;
+            if (annotation.data != .array_type_expr or annotation.data.array_type_expr.length != null) {
+                const exact_ty = self.resolveTypeInEnvironment(self.program_index.declaration(author.id).environment, annotation);
+                if (exact_ty != .unresolved) return exact_ty;
+            }
         }
     }
     return gi.ty;

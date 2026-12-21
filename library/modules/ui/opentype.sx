@@ -1,0 +1,763 @@
+// The tables of a font file that the glyph cache reads itself: the table
+// directory, and the tables that give an instance of a variable font of
+// TrueType outlines. `fvar` and `avar` normalize the axis values of the
+// instance, `gvar` varies the points of each glyph's `glyf` outline, and
+// `HVAR`, or else the phantom points of `gvar`, varies its advance.
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+
+beU16 :: (data: string, at: i64) -> u16 => (data[at] as u16 << 8) | data[at + 1] as u16;
+beI16 :: (data: string, at: i64) -> i16 => beU16(data, at) as i16;
+beU32 :: (data: string, at: i64) -> u32 => (beU16(data, at) as u32 << 16) | beU16(data, at + 2) as u32;
+
+private f2dot14 :: (data: string, at: i64) -> f64 => beI16(data, at) / 16384.0;
+private fixed :: (data: string, at: i64) -> f64 => beU32(data, at) as i32 / 65536.0;
+
+// `v` to the nearest F2DOT14 value.
+private toF2dot14 :: (v: f64) -> f64 => math.floor(v * 16384.0 + 0.5) / 16384.0;
+
+// `v` to the nearest integer, a half up.
+private nearest :: (v: f64) -> i32 => math.floor(v + 0.5) as i32;
+
+// Where the table directory of the first font of `data`, a font file or a
+// collection, starts.
+firstFontStart :: (data: string) -> i64 {
+    if data.len >= 16 and data[0..4] == "ttcf" { return beU32(data, 12); }
+    0
+}
+
+// The bytes of the table `tag` of the font whose table directory starts at
+// `start` of `data`; null where the font holds no such table.
+fontTable :: (data: string, start: i64, tag: string) -> ?string {
+    if start + 12 > data.len { return null; }
+    count : i64 = beU16(data, start + 4);
+    i : i64 = 0;
+    while i < count {
+        record := start + 12 + i * 16;
+        if record + 16 > data.len { return null; }
+        if data[record..record + 4] == tag {
+            at : i64 = beU32(data, record + 8);
+            len : i64 = beU32(data, record + 12);
+            if at + len > data.len { return null; }
+            return data[at..at + len];
+        }
+        i += 1;
+    }
+    null
+}
+
+// A value of an axis of a variable font, in the user units of the axis:
+// `tag` is the four letters of the axis, such as "wght".
+FontAxis :: struct {
+    tag: string;
+    value: f32;
+}
+
+// A point of a glyph outline, in font units.
+OutlinePoint :: struct {
+    x: i32;
+    y: i32;
+    onCurve: bool;
+}
+
+// The outline of a glyph: its points, and the end of each contour, the index
+// past its last point.
+GlyphOutline :: struct {
+    points: List(OutlinePoint) = .{};
+    ends: List(i64) = .{};
+
+    deinit :: (self: *GlyphOutline) {
+        self.points.deinit();
+        self.ends.deinit();
+    }
+}
+
+// A component of a composite glyph: the glyph it places, its flags, its two
+// arguments, and the matrix `a b c d` that maps a point of the glyph to
+// `(a x + c y, b x + d y)`.
+private Component :: struct {
+    glyph: i64;
+    flags: i64;
+    arg1: i32;
+    arg2: i32;
+    a: f64 = 1.0;
+    b: f64 = 0.0;
+    c: f64 = 0.0;
+    d: f64 = 1.0;
+}
+
+private ARG_1_AND_2_ARE_WORDS :: 0x0001;
+private ARGS_ARE_XY_VALUES :: 0x0002;
+private WE_HAVE_A_SCALE :: 0x0008;
+private MORE_COMPONENTS :: 0x0020;
+private WE_HAVE_AN_X_AND_Y_SCALE :: 0x0040;
+private WE_HAVE_A_TWO_BY_TWO :: 0x0080;
+private SCALED_COMPONENT_OFFSET :: 0x0800;
+private UNSCALED_COMPONENT_OFFSET :: 0x1000;
+
+// The points of a glyph that a variation of `gvar` gives deltas for.
+private PointNumbers :: struct {
+    // It gives a delta for every point of the glyph.
+    all: bool = false;
+    numbers: List(i64) = .{};
+}
+
+// An instance of a variable font of TrueType outlines.
+FontInstance :: struct {
+    // The coordinate of the instance on each axis of the font's `fvar`, in
+    // its order: -1 at the axis's minimum, 0 at its default and 1 at its
+    // maximum, as `avar` maps it.
+    coords: []f64;
+    glyf: string;
+    loca: string;
+    // `loca` holds offsets of 32 bits, not halves of offsets of 16 bits.
+    longLoca: bool;
+    gvar: ?string = null;
+    hvar: ?string = null;
+    // The scalar at `coords` of each region of the item variation store of
+    // `hvar`.
+    regions: []f64 = .[];
+
+    // Appends the outline of `glyph` at the instance to `into`.
+    outline :: (self: *FontInstance, glyph: i64, into: *GlyphOutline) {
+        bytes := self.glyphBytes(glyph);
+        if bytes.len < 10 { return; }
+        contours : i64 = beI16(bytes, 0);
+        if contours >= 0 {
+            self.simpleOutline(glyph, bytes, contours, into);
+        } else {
+            self.compositeOutline(glyph, bytes, into);
+        }
+    }
+
+    // The advance of `glyph` at the instance less its advance at the
+    // default, in font units: from `HVAR`, or where the font has no `HVAR`
+    // from the phantom points of the glyph in `gvar`.
+    advanceDelta :: (self: *FontInstance, glyph: i64) -> i32 {
+        if hvar := self.hvar { return nearest(self.hvarDelta(hvar, glyph)); }
+        gvar := self.gvar ?? return 0;
+        data := self.variationsOf(gvar, glyph) ?? return 0;
+        bytes := self.glyphBytes(glyph);
+        count : i64 = 0;
+        if bytes.len >= 10 {
+            contours : i64 = beI16(bytes, 0);
+            if contours > 0 {
+                count = beU16(bytes, 10 + (contours - 1) * 2) as i64 + 1;
+            } else if contours < 0 {
+                components := List(Component){};
+                readComponents(bytes, *components);
+                count = components.len;
+                components.deinit();
+            }
+        }
+        dx := zeros(count + 4);
+        dy := zeros(count + 4);
+        // IUP infers no delta of a phantom point.
+        none := GlyphOutline{};
+        self.addDeltas(gvar, data, *none, dx, dy);
+        delta := nearest(dx[count + 1] - dx[count]);
+        context.allocator.free(dx);
+        context.allocator.free(dy);
+        delta
+    }
+
+    // The bytes of `glyph` in `glyf`, none for a glyph of no outline.
+    glyphBytes :: (self: *FontInstance, glyph: i64) -> string {
+        from : i64 = 0;
+        to : i64 = 0;
+        if self.longLoca {
+            if glyph * 4 + 8 > self.loca.len { return ""; }
+            from = beU32(self.loca, glyph * 4);
+            to = beU32(self.loca, glyph * 4 + 4);
+        } else {
+            if glyph * 2 + 4 > self.loca.len { return ""; }
+            from = beU16(self.loca, glyph * 2) as i64 * 2;
+            to = beU16(self.loca, glyph * 2 + 2) as i64 * 2;
+        }
+        if to <= from or to > self.glyf.len { return ""; }
+        self.glyf[from..to]
+    }
+
+    // Appends the outline of the simple glyph `glyph`, of `contours`
+    // contours in `bytes`, to `into`: each point moved by its delta, rounded
+    // to a whole font unit.
+    simpleOutline :: (self: *FontInstance, glyph: i64, bytes: string, contours: i64, into: *GlyphOutline) {
+        own := GlyphOutline{};
+        readSimple(bytes, contours, *own);
+        count := own.points.len;
+        dx := zeros(count + 4);
+        dy := zeros(count + 4);
+        if gvar := self.gvar {
+            if data := self.variationsOf(gvar, glyph) { self.addDeltas(gvar, data, *own, dx, dy); }
+        }
+        base := into.points.len;
+        for p, i in own.points.items, 0.. {
+            into.points.append(OutlinePoint{ x = p.x + nearest(dx[i]), y = p.y + nearest(dy[i]), onCurve = p.onCurve });
+        }
+        for end in own.ends.items { into.ends.append(base + end); }
+        context.allocator.free(dx);
+        context.allocator.free(dy);
+        own.deinit();
+    }
+
+    // Appends the outline of the composite glyph `glyph` in `bytes` to
+    // `into`: the outline of each component at the instance, mapped by its
+    // matrix and moved by its offset. An offset of x and y values moves by
+    // its delta, rounded to a whole font unit, and is mapped by the matrix
+    // where the component's flags scale it. An offset of two point numbers
+    // puts the component's point on the point of the glyph so far.
+    compositeOutline :: (self: *FontInstance, glyph: i64, bytes: string, into: *GlyphOutline) {
+        components := List(Component){};
+        readComponents(bytes, *components);
+        count := components.len;
+        dx := zeros(count + 4);
+        dy := zeros(count + 4);
+        if gvar := self.gvar {
+            if data := self.variationsOf(gvar, glyph) {
+                none := GlyphOutline{};
+                self.addDeltas(gvar, data, *none, dx, dy);
+            }
+        }
+        start := into.points.len;
+        for c, k in components.items, 0.. {
+            part := GlyphOutline{};
+            self.outline(c.glyph, *part);
+            mapped := c.flags & (WE_HAVE_A_SCALE | WE_HAVE_AN_X_AND_Y_SCALE | WE_HAVE_A_TWO_BY_TWO) != 0;
+            if mapped {
+                for *p in part.points.items {
+                    x := p.x;
+                    y := p.y;
+                    p.x = nearest(c.a * x + c.c * y);
+                    p.y = nearest(c.b * x + c.d * y);
+                }
+            }
+            ox : i32 = 0;
+            oy : i32 = 0;
+            if c.flags & ARGS_ARE_XY_VALUES != 0 {
+                ox = c.arg1 + nearest(dx[k]);
+                oy = c.arg2 + nearest(dy[k]);
+                if mapped and c.flags & SCALED_COMPONENT_OFFSET != 0 and c.flags & UNSCALED_COMPONENT_OFFSET == 0 {
+                    x := ox;
+                    y := oy;
+                    ox = nearest(c.a * x + c.c * y);
+                    oy = nearest(c.b * x + c.d * y);
+                }
+            } else {
+                to := into.points.items[start + c.arg1];
+                from := part.points.items[c.arg2];
+                ox = to.x - from.x;
+                oy = to.y - from.y;
+            }
+            base := into.points.len;
+            for p in part.points.items {
+                into.points.append(OutlinePoint{ x = p.x + ox, y = p.y + oy, onCurve = p.onCurve });
+            }
+            for end in part.ends.items { into.ends.append(base + end); }
+            part.deinit();
+        }
+        context.allocator.free(dx);
+        context.allocator.free(dy);
+        components.deinit();
+    }
+
+    // The variation data of `glyph` in `gvar`; null where `gvar` varies the
+    // glyph by none.
+    variationsOf :: (self: *FontInstance, gvar: string, glyph: i64) -> ?string {
+        if glyph >= beU16(gvar, 12) { return null; }
+        array : i64 = beU32(gvar, 16);
+        from : i64 = 0;
+        to : i64 = 0;
+        if beU16(gvar, 14) & 1 != 0 {
+            from = beU32(gvar, 20 + glyph * 4);
+            to = beU32(gvar, 24 + glyph * 4);
+        } else {
+            from = beU16(gvar, 20 + glyph * 2) as i64 * 2;
+            to = beU16(gvar, 22 + glyph * 2) as i64 * 2;
+        }
+        if to <= from { return null; }
+        gvar[array + from..array + to]
+    }
+
+    // Adds to `dx` and `dy` the deltas at the instance of the points of a
+    // glyph, the phantom points included, whose variation data in `gvar` is
+    // `data`. Each variation adds its deltas times its scalar at `coords`.
+    // A variation that gives deltas for some of the points of a simple
+    // glyph, whose points at the default `outline` holds, gives the others
+    // the deltas IUP infers. A point of a composite glyph, which `outline`
+    // holds none of, takes no delta from a variation that gives it none.
+    addDeltas :: (self: *FontInstance, gvar: string, data: string, outline: *GlyphOutline, dx: []f64, dy: []f64) {
+        count := dx.len;
+        axisCount := self.coords.len;
+        tuples : i64 = beU16(data, 0) & 0x0FFF;
+        header : i64 = 4;
+        at : i64 = beU16(data, 2);
+        shared := PointNumbers{};
+        if beU16(data, 0) & 0x8000 != 0 { at = readPoints(data, at, *shared); }
+        own := PointNumbers{};
+        xs := List(f64){};
+        ys := List(f64){};
+        touched := context.allocator.alloc(bool, count);
+        tx := zeros(count);
+        ty := zeros(count);
+        for t in 0..tuples {
+            size : i64 = beU16(data, header);
+            index : i64 = beU16(data, header + 2);
+            header += 4;
+            peaks := "";
+            if index & 0x8000 != 0 {
+                peaks = data[header..header + axisCount * 2];
+                header += axisCount * 2;
+            } else {
+                sharedAt : i64 = beU32(gvar, 8) as i64 + (index & 0x0FFF) * axisCount * 2;
+                peaks = gvar[sharedAt..sharedAt + axisCount * 2];
+            }
+            intermediate := index & 0x4000 != 0;
+            starts := "";
+            ends := "";
+            if intermediate {
+                starts = data[header..header + axisCount * 2];
+                ends = data[header + axisCount * 2..header + axisCount * 4];
+                header += axisCount * 4;
+            }
+            body := data[at..at + size];
+            at += size;
+            scalar := 1.0;
+            for a in 0..axisCount {
+                peak := f2dot14(peaks, a * 2);
+                start := if intermediate then f2dot14(starts, a * 2) else math.min(peak, 0.0);
+                end := if intermediate then f2dot14(ends, a * 2) else math.max(peak, 0.0);
+                scalar *= axisScalar(self.coords[a], start, peak, end);
+            }
+            if scalar == 0.0 { continue; }
+            points := *shared;
+            cursor : i64 = 0;
+            if index & 0x2000 != 0 {
+                cursor = readPoints(body, 0, *own);
+                points = *own;
+            }
+            n := if points.all then count else points.numbers.len;
+            cursor = readDeltas(body, cursor, n, *xs);
+            readDeltas(body, cursor, n, *ys);
+            if points.all {
+                for i in 0..count {
+                    dx[i] += scalar * xs.items[i];
+                    dy[i] += scalar * ys.items[i];
+                }
+                continue;
+            }
+            if outline.points.len == 0 {
+                for p, k in points.numbers.items, 0.. {
+                    if p >= count { continue; }
+                    dx[p] += scalar * xs.items[k];
+                    dy[p] += scalar * ys.items[k];
+                }
+                continue;
+            }
+            for i in 0..count {
+                touched[i] = false;
+                tx[i] = 0.0;
+                ty[i] = 0.0;
+            }
+            for p, k in points.numbers.items, 0.. {
+                if p >= count { continue; }
+                touched[p] = true;
+                tx[p] = xs.items[k];
+                ty[p] = ys.items[k];
+            }
+            inferDeltas(outline, touched, tx, ty);
+            for i in 0..count {
+                dx[i] += scalar * tx[i];
+                dy[i] += scalar * ty[i];
+            }
+        }
+        context.allocator.free(touched);
+        context.allocator.free(tx);
+        context.allocator.free(ty);
+        xs.deinit();
+        ys.deinit();
+        own.numbers.deinit();
+        shared.numbers.deinit();
+    }
+
+    // The delta of the advance of `glyph` that `hvar` gives, unrounded.
+    hvarDelta :: (self: *FontInstance, hvar: string, glyph: i64) -> f64 {
+        store := hvar[beU32(hvar, 4)..];
+        mapAt : i64 = beU32(hvar, 8);
+        outer : i64 = 0;
+        inner : i64 = glyph;
+        if mapAt != 0 {
+            m := hvar[mapAt..];
+            entryFormat : i64 = m[1];
+            count : i64 = 0;
+            first : i64 = 0;
+            if m[0] == 0 {
+                count = beU16(m, 2);
+                first = 4;
+            } else {
+                count = beU32(m, 2);
+                first = 6;
+            }
+            size := ((entryFormat >> 4) & 3) + 1;
+            entryAt := first + math.min(glyph, count - 1) * size;
+            entry : i64 = 0;
+            for b in 0..size { entry = (entry << 8) | m[entryAt + b] as i64; }
+            bits := (entryFormat & 0x0F) + 1;
+            outer = entry >> bits;
+            inner = entry & ((1 << bits) - 1);
+        }
+        itemDelta(store, outer, inner, self.regions)
+    }
+}
+
+// The instance at `axes` of the font whose table directory starts at `start`
+// of `data`, its coordinates and tables from context.allocator. A value is
+// held to the range of its axis, and an axis `axes` does not name is at its
+// default. Null where the font has no `fvar`, or no `glyf` outlines.
+instanceOf :: (data: string, start: i64, axes: []FontAxis) -> ?FontInstance {
+    fvar := fontTable(data, start, "fvar") ?? return null;
+    head := fontTable(data, start, "head") ?? return null;
+    glyf := fontTable(data, start, "glyf") ?? return null;
+    loca := fontTable(data, start, "loca") ?? return null;
+    instance := FontInstance{
+        coords = normalize(fvar, fontTable(data, start, "avar"), axes),
+        glyf = glyf,
+        loca = loca,
+        longLoca = beI16(head, 50) != 0,
+        gvar = fontTable(data, start, "gvar"),
+        hvar = fontTable(data, start, "HVAR"),
+    };
+    if hvar := instance.hvar {
+        instance.regions = regionScalars(hvar[beU32(hvar, 4)..], instance.coords);
+    }
+    instance
+}
+
+// The coordinates of `axes` on the axes of `fvar`, from -1 to 1, each to the
+// nearest F2DOT14 value before and after the segment map of `avar` maps it.
+private normalize :: (fvar: string, avar: ?string, axes: []FontAxis) -> []f64 {
+    first : i64 = beU16(fvar, 4);
+    count : i64 = beU16(fvar, 8);
+    size : i64 = beU16(fvar, 10);
+    coords := context.allocator.alloc(f64, count);
+    for i in 0..count {
+        record := first + i * size;
+        low := fixed(fvar, record + 4);
+        base := fixed(fvar, record + 8);
+        high := fixed(fvar, record + 12);
+        value := base;
+        for axis in axes {
+            if axis.tag == fvar[record..record + 4] { value = math.clamp(axis.value as f64, low, high); }
+        }
+        n := 0.0;
+        if value < base { n = (value - base) / (base - low); }
+        if value > base { n = (value - base) / (high - base); }
+        coords[i] = toF2dot14(n);
+    }
+    if map := avar {
+        at : i64 = 8;
+        mapped := math.min(count, beU16(map, 6) as i64);
+        for i in 0..mapped {
+            pairs : i64 = beU16(map, at);
+            coords[i] = toF2dot14(segmentMap(map[at + 2..at + 2 + pairs * 4], coords[i]));
+            at += 2 + pairs * 4;
+        }
+    }
+    coords
+}
+
+// `v` mapped by the pairs of an `avar` segment map: linearly between the two
+// pairs around it, and beyond the first or the last pair moved as that pair
+// moves its own coordinate.
+private segmentMap :: (pairs: string, v: f64) -> f64 {
+    n := pairs.len / 4;
+    if n == 0 { return v; }
+    for k in 0..n {
+        from := f2dot14(pairs, k * 4);
+        to := f2dot14(pairs, k * 4 + 2);
+        if v == from { return to; }
+        if v < from {
+            if k == 0 { return v + to - from; }
+            lastFrom := f2dot14(pairs, k * 4 - 4);
+            lastTo := f2dot14(pairs, k * 4 - 2);
+            return lastTo + (to - lastTo) * (v - lastFrom) / (from - lastFrom);
+        }
+    }
+    v + f2dot14(pairs, n * 4 - 2) - f2dot14(pairs, n * 4 - 4)
+}
+
+// The factor of a region of the design space at the coordinate `v` of one
+// axis: the region rises from 0 at `start` to 1 at `peak` and falls to 0 at
+// `end`. An axis whose peak is 0, or whose start, peak and end are out of
+// order or span 0, does not bound the region.
+private axisScalar :: (v: f64, start: f64, peak: f64, end: f64) -> f64 {
+    if peak == 0.0 or v == peak { return 1.0; }
+    if start > peak or peak > end or (start < 0.0 and end > 0.0) { return 1.0; }
+    if v <= start or v >= end { return 0.0; }
+    if v < peak { return (v - start) / (peak - start); }
+    (end - v) / (end - peak)
+}
+
+// The scalar at `coords` of each region of the item variation store `store`,
+// from context.allocator.
+private regionScalars :: (store: string, coords: []f64) -> []f64 {
+    list := store[beU32(store, 2)..];
+    axisCount : i64 = beU16(list, 0);
+    count : i64 = beU16(list, 2);
+    scalars := context.allocator.alloc(f64, count);
+    for r in 0..count {
+        s := 1.0;
+        for a in 0..axisCount {
+            at := 4 + (r * axisCount + a) * 6;
+            v := if a < coords.len then coords[a] else 0.0;
+            s *= axisScalar(v, f2dot14(list, at), f2dot14(list, at + 2), f2dot14(list, at + 4));
+        }
+        scalars[r] = s;
+    }
+    scalars
+}
+
+// The delta of the item `inner` of the item variation data `outer` of the
+// item variation store `store`, whose regions have the scalars `regions`.
+// The store varies an item it does not hold by none.
+private itemDelta :: (store: string, outer: i64, inner: i64, regions: []f64) -> f64 {
+    if outer >= beU16(store, 6) { return 0.0; }
+    d := store[beU32(store, 8 + outer * 4)..];
+    if inner >= beU16(d, 0) { return 0.0; }
+    wordField : i64 = beU16(d, 2);
+    long := wordField & 0x8000 != 0;
+    words := wordField & 0x7FFF;
+    regionCount : i64 = beU16(d, 4);
+    rowSize := if long then words * 4 + (regionCount - words) * 2 else words * 2 + (regionCount - words);
+    at := 6 + regionCount * 2 + inner * rowSize;
+    sum := 0.0;
+    for r in 0..regionCount {
+        delta := 0.0;
+        if r < words and long {
+            delta = beU32(d, at) as i32;
+            at += 4;
+        } else if r < words or long {
+            delta = beI16(d, at);
+            at += 2;
+        } else {
+            delta = d[at] as i8;
+            at += 1;
+        }
+        sum += regions[beU16(d, 6 + r * 2)] * delta;
+    }
+    sum
+}
+
+// `n` zeros from context.allocator.
+private zeros :: (n: i64) -> []f64 {
+    out := context.allocator.alloc(f64, n);
+    for i in 0..n { out[i] = 0.0; }
+    out
+}
+
+// Reads the points at the default of the simple glyph of `contours`
+// contours in `bytes` into `into`.
+private readSimple :: (bytes: string, contours: i64, into: *GlyphOutline) {
+    if contours == 0 { return; }
+    for c in 0..contours { into.ends.append(beU16(bytes, 10 + c * 2) as i64 + 1); }
+    count := into.ends.items[contours - 1];
+    at := 10 + contours * 2;
+    at += 2 + beU16(bytes, at) as i64;
+    flags := List(u8){};
+    while flags.len < count {
+        f := bytes[at];
+        at += 1;
+        flags.append(f);
+        if f & 8 != 0 {
+            repeat := bytes[at];
+            at += 1;
+            for k in 0..repeat { flags.append(f); }
+        }
+    }
+    x : i32 = 0;
+    for i in 0..count {
+        f := flags.items[i];
+        if f & 2 != 0 {
+            d : i32 = bytes[at];
+            at += 1;
+            x += if f & 16 != 0 then d else -d;
+        } else if f & 16 == 0 {
+            x += beI16(bytes, at);
+            at += 2;
+        }
+        into.points.append(OutlinePoint{ x = x, y = 0, onCurve = f & 1 != 0 });
+    }
+    y : i32 = 0;
+    for i in 0..count {
+        f := flags.items[i];
+        if f & 4 != 0 {
+            d : i32 = bytes[at];
+            at += 1;
+            y += if f & 32 != 0 then d else -d;
+        } else if f & 32 == 0 {
+            y += beI16(bytes, at);
+            at += 2;
+        }
+        into.points.items[i].y = y;
+    }
+    flags.deinit();
+}
+
+// Reads the components of the composite glyph in `bytes` into `into`.
+private readComponents :: (bytes: string, into: *List(Component)) {
+    at : i64 = 10;
+    more := true;
+    while more {
+        flags : i64 = beU16(bytes, at);
+        c := Component{ glyph = beU16(bytes, at + 2), flags = flags, arg1 = 0, arg2 = 0 };
+        at += 4;
+        xy := flags & ARGS_ARE_XY_VALUES != 0;
+        if flags & ARG_1_AND_2_ARE_WORDS != 0 {
+            if xy {
+                c.arg1 = beI16(bytes, at);
+                c.arg2 = beI16(bytes, at + 2);
+            } else {
+                c.arg1 = beU16(bytes, at);
+                c.arg2 = beU16(bytes, at + 2);
+            }
+            at += 4;
+        } else {
+            if xy {
+                c.arg1 = bytes[at] as i8;
+                c.arg2 = bytes[at + 1] as i8;
+            } else {
+                c.arg1 = bytes[at];
+                c.arg2 = bytes[at + 1];
+            }
+            at += 2;
+        }
+        if flags & WE_HAVE_A_SCALE != 0 {
+            c.a = f2dot14(bytes, at);
+            c.d = c.a;
+            at += 2;
+        } else if flags & WE_HAVE_AN_X_AND_Y_SCALE != 0 {
+            c.a = f2dot14(bytes, at);
+            c.d = f2dot14(bytes, at + 2);
+            at += 4;
+        } else if flags & WE_HAVE_A_TWO_BY_TWO != 0 {
+            c.a = f2dot14(bytes, at);
+            c.b = f2dot14(bytes, at + 2);
+            c.c = f2dot14(bytes, at + 4);
+            c.d = f2dot14(bytes, at + 6);
+            at += 8;
+        }
+        into.append(c);
+        more = flags & MORE_COMPONENTS != 0;
+    }
+}
+
+// Reads the packed point numbers at `at` of `data` into `into`, and gives
+// the byte past them.
+private readPoints :: (data: string, at: i64, into: *PointNumbers) -> i64 {
+    into.numbers.clear();
+    cursor := at;
+    count : i64 = data[cursor];
+    cursor += 1;
+    into.all = count == 0;
+    if count & 0x80 != 0 {
+        count = ((count & 0x7F) << 8) | data[cursor] as i64;
+        cursor += 1;
+    }
+    point : i64 = 0;
+    while into.numbers.len < count {
+        control : i64 = data[cursor];
+        cursor += 1;
+        for k in 0..((control & 0x7F) + 1) {
+            if control & 0x80 != 0 {
+                point += beU16(data, cursor);
+                cursor += 2;
+            } else {
+                point += data[cursor];
+                cursor += 1;
+            }
+            into.numbers.append(point);
+        }
+    }
+    cursor
+}
+
+// Reads `count` packed deltas at `at` of `data` into `into`, and gives the
+// byte past them.
+private readDeltas :: (data: string, at: i64, count: i64, into: *List(f64)) -> i64 {
+    into.clear();
+    cursor := at;
+    while into.len < count {
+        control : i64 = data[cursor];
+        cursor += 1;
+        kind := control & 0xC0;
+        for k in 0..((control & 0x3F) + 1) {
+            if kind == 0x80 {
+                into.append(0.0);
+            } else if kind == 0x40 {
+                into.append(beI16(data, cursor));
+                cursor += 2;
+            } else if kind == 0xC0 {
+                into.append(beU32(data, cursor) as i32);
+                cursor += 4;
+            } else {
+                into.append(data[cursor] as i8);
+                cursor += 1;
+            }
+        }
+    }
+    cursor
+}
+
+// Gives each point of `outline` that `touched` does not mark the deltas IUP
+// infers, contour by contour, from the marked points before and after it on
+// its contour. A contour with no marked point takes no delta.
+private inferDeltas :: (outline: *GlyphOutline, touched: []bool, dx: []f64, dy: []f64) {
+    points := outline.points.items;
+    start : i64 = 0;
+    for end in outline.ends.items {
+        n := end - start;
+        first : ?i64 = null;
+        for i in start..end {
+            if touched[i] {
+                first = i;
+                break;
+            }
+        }
+        if f := first {
+            last := f;
+            for step in 1..(n + 1) {
+                p := start + (f - start + step) % n;
+                if !touched[p] { continue; }
+                i := start + (last - start + 1) % n;
+                while i != p {
+                    dx[i] = inferred(points[i].x, points[last].x, points[p].x, dx[last], dx[p]);
+                    dy[i] = inferred(points[i].y, points[last].y, points[p].y, dy[last], dy[p]);
+                    i = start + (i - start + 1) % n;
+                }
+                last = p;
+            }
+        }
+        start = end;
+    }
+}
+
+// The delta IUP infers for a coordinate `v` from the two marked points
+// around it, at `v1` and `v2` with the deltas `d1` and `d2`: between them it
+// interpolates, and beyond them it is the delta of the nearer one. Two marked
+// points at one coordinate give their delta where it is one delta, and none
+// where they differ.
+private inferred :: (v: f64, v1: f64, v2: f64, d1: f64, d2: f64) -> f64 {
+    if v1 == v2 { return if d1 == d2 then d1 else 0.0; }
+    lo := v1;
+    hi := v2;
+    dlo := d1;
+    dhi := d2;
+    if v1 > v2 {
+        lo = v2;
+        hi = v1;
+        dlo = d2;
+        dhi = d1;
+    }
+    if v <= lo { return dlo; }
+    if v >= hi { return dhi; }
+    dlo + (v - lo) * (dhi - dlo) / (hi - lo)
+}

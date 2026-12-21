@@ -1,0 +1,1492 @@
+; Stage 1 compiler frontend & driver (`sx-1`) written in `sx-0`.
+; Compiles SX-Tiny (curly-brace SX subset) from stdin into a static zero-libc
+; Linux ELF64 executable on stdout. Concatenate with emit_x86_64.sx0 or
+; emit_arm64.sx0 and compile with Stage 0 k0.
+
+; =============================================================================
+; Global buffers and state tables (.bss, zero-initialized by OS)
+; =============================================================================
+
+(global src_buf 2097152)
+(global src_end 8)
+(global imp_hashes 2048)
+(global imp_cnt 8)
+(global path_tmp 512)
+
+(global tok_kind 1048576)
+(global tok_val 1048576)
+(global tok_cnt 8)
+(global tok_pos 8)
+
+(global code_buf 2097152)
+(global code_pos 8)
+(global str_buf 262144)
+(global str_pos 8)
+(global bss_pos 8)
+
+; Tables:
+;   const_tab:  4096 * 16B {hash, val}
+;   struct_tab:  512 * 32B {hash, size, align, fstart_fcnt}
+;   field_tab:  4096 * 24B {hash, off, ty}
+;   glob_tab:   2048 * 32B {hash, vaddr, ty, arr_len}
+;   fn_tab:     2048 * 32B {hash, code_off, ret_ty, n_params}
+;   patch_tab: 16384 * 16B {fn_hash, patch_off}
+;   loc_tab:    1024 * 32B {hash, fp_off, ty, arr_len}
+;   param_buf:   256 * 16B {hash, ty}
+(global const_tab 65536)
+(global const_cnt 8)
+(global enum_tab 4096)
+(global enum_cnt 8)
+(global struct_tab 16384)
+(global struct_cnt 8)
+(global field_tab 98304)
+(global field_cnt 8)
+(global glob_tab 65536)
+(global glob_cnt 8)
+(global fn_tab 65536)
+(global fn_cnt 8)
+(global patch_tab 262144)
+(global patch_cnt 8)
+(global loc_tab 32768)
+(global loc_cnt 8)
+(global param_buf 4096)
+
+(global frame_bytes 8)
+(global last_is_lval 8)
+(global last_arr_len 8)
+(global loop_top_stk 512)
+(global loop_brk_start 512)
+(global loop_depth 8)
+(global brk_patches 8192)
+(global brk_cnt 8)
+
+; Keyword & intrinsic hashes (populated in init_kws)
+(global kw_tab 512)
+
+; =============================================================================
+; Low-level utilities, hashing, and output emission
+; =============================================================================
+
+(fn fail (code)
+  (sys_exit code))
+
+(fn align_up (v a)
+  (if (le a 1) (ret v))
+  (let m (sub a 1))
+  (and (add v m) (xor m -1)))
+
+(fn emit_u8 (b)
+  (let p (load64 code_pos))
+  (if (ge p 2097152) (call fail 91))
+  (store8 (add code_buf p) b)
+  (store64 code_pos (add p 1)))
+
+(fn emit_u32 (w)
+  (let p (load64 code_pos))
+  (if (ge (add p 4) 2097152) (call fail 91))
+  (store8 (add code_buf p) (and w 0xFF))
+  (store8 (add code_buf (add p 1)) (and (shr w 8) 0xFF))
+  (store8 (add code_buf (add p 2)) (and (shr w 16) 0xFF))
+  (store8 (add code_buf (add p 3)) (and (shr w 24) 0xFF))
+  (store64 code_pos (add p 4)))
+
+(fn emit_u64 (v)
+  (call emit_u32 v)
+  (call emit_u32 (shr v 32)))
+
+(fn write_u32_at (off w)
+  (store8 (add code_buf off) (and w 0xFF))
+  (store8 (add code_buf (add off 1)) (and (shr w 8) 0xFF))
+  (store8 (add code_buf (add off 2)) (and (shr w 16) 0xFF))
+  (store8 (add code_buf (add off 3)) (and (shr w 24) 0xFF)))
+
+(fn write_u64_at (off v)
+  (store64 (add code_buf off) v))
+
+(fn write_all (ptr len)
+  (let off 0)
+  (while (lt off len)
+    (let n (sys_write 1 (add ptr off) (sub len off)))
+    (if (le n 0) (call fail 90))
+    (set off (add off n))))
+
+(fn hash_bytes (ptr len)
+  (let h 0xCBF29CE484222325)
+  (let i 0)
+  (while (lt i len)
+    (set h (mul (xor h (load8 (add ptr i))) 0x100000001B3))
+    (set i (add i 1)))
+  h)
+
+(fn hash_cstr (p)
+  (let h 0xCBF29CE484222325)
+  (let i 0)
+  (let c (load8 p))
+  (while (ne c 0)
+    (set h (mul (xor h c) 0x100000001B3))
+    (set i (add i 1))
+    (set c (load8 (add p i))))
+  h)
+
+(fn combine_hash (h1 h2)
+  (xor (mul (xor h1 0x9E3779B97F4A7C15) 0x100000001B3) h2))
+
+(fn set_kw (idx s)
+  (store64 (add kw_tab (mul idx 8)) (call hash_cstr s)))
+
+(fn kw (idx)
+  (load64 (add kw_tab (mul idx 8))))
+
+(fn init_kws ()
+  (call set_kw 0 "if")
+  (call set_kw 1 "else")
+  (call set_kw 2 "while")
+  (call set_kw 3 "return")
+  (call set_kw 4 "break")
+  (call set_kw 5 "continue")
+  (call set_kw 6 "struct")
+  (call set_kw 7 "enum")
+  (call set_kw 8 "true")
+  (call set_kw 9 "false")
+  (call set_kw 10 "and")
+  (call set_kw 11 "or")
+  (call set_kw 12 "as")
+  (call set_kw 13 "i64")
+  (call set_kw 14 "u64")
+  (call set_kw 15 "u8")
+  (call set_kw 16 "bool")
+  (call set_kw 17 "void")
+  (call set_kw 18 "string")
+  (call set_kw 19 "main")
+  (call set_kw 20 "rt_read")
+  (call set_kw 21 "rt_write")
+  (call set_kw 22 "rt_open")
+  (call set_kw 23 "rt_close")
+  (call set_kw 24 "rt_alloc")
+  (call set_kw 25 "rt_exit")
+  (call set_kw 26 "ptr")
+  (call set_kw 27 "len")
+  (call set_kw 28 "_")
+  (call set_kw 29 "import"))
+
+; =============================================================================
+; Type helpers
+; =============================================================================
+; 0=void, 1=i64, 2=u64, 3=u8, 4=bool, 5=string, 100+sid=struct
+; 0x1000|elem = ptr/many-ptr, 0x2000|elem = array
+
+(fn ty_is_ptr (ty) (ne (and ty 0x1000) 0))
+(fn ty_is_arr (ty) (ne (and ty 0x2000) 0))
+(fn ty_elem (ty) (and ty 0xFFF))
+(fn ty_is_struct (ty) (if (ge ty 100) (lt ty 0x1000) 0))
+(fn ty_is_unsigned (ty) (or (eq ty 2) (eq ty 3)))
+
+(fn ty_size (ty)
+  (if (eq ty 0) (ret 0))
+  (if (or (eq ty 3) (eq ty 4)) (ret 1))
+  (if (call ty_is_struct ty)
+    (ret (load64 (add struct_tab (add (mul (sub ty 100) 32) 8)))))
+  8)
+
+(fn ty_align (ty)
+  (if (or (eq ty 0) (or (eq ty 3) (eq ty 4))) (ret 1))
+  (if (call ty_is_struct ty)
+    (ret (load64 (add struct_tab (add (mul (sub ty 100) 32) 16)))))
+  8)
+
+; =============================================================================
+; Symbol tables
+; =============================================================================
+
+(fn add_const (h v)
+  (let n (load64 const_cnt))
+  (let p (add const_tab (mul n 16)))
+  (store64 p h)
+  (store64 (add p 8) v)
+  (store64 const_cnt (add n 1)))
+
+(fn find_const (h)
+  ; returns index >= 0 or -1
+  (let n (load64 const_cnt))
+  (let i 0)
+  (while (lt i n)
+    (if (eq (load64 (add const_tab (mul i 16))) h) (ret i))
+    (set i (add i 1)))
+  -1)
+
+(fn const_val_at (idx)
+  (load64 (add const_tab (add (mul idx 16) 8))))
+
+(fn add_enum (h)
+  (let n (load64 enum_cnt))
+  (store64 (add enum_tab (mul n 8)) h)
+  (store64 enum_cnt (add n 1)))
+
+(fn find_enum (h)
+  (let n (load64 enum_cnt))
+  (let i 0)
+  (while (lt i n)
+    (if (eq (load64 (add enum_tab (mul i 8))) h) (ret 1))
+    (set i (add i 1)))
+  0)
+
+(fn find_struct (h)
+  (let n (load64 struct_cnt))
+  (let i 0)
+  (while (lt i n)
+    (if (eq (load64 (add struct_tab (mul i 32))) h) (ret i))
+    (set i (add i 1)))
+  -1)
+
+(fn find_field (sid fh)
+  (let rec (add struct_tab (mul sid 32)))
+  (let packed (load64 (add rec 24)))
+  (let fstart (and packed 0xFFFFFFFF))
+  (let fcnt (shr packed 32))
+  (let i 0)
+  (while (lt i fcnt)
+    (let fp (add field_tab (mul (add fstart i) 24)))
+    (if (eq (load64 fp) fh) (ret (add fstart i)))
+    (set i (add i 1)))
+  -1)
+
+(fn add_global (h vaddr ty arr_len)
+  (let n (load64 glob_cnt))
+  (let p (add glob_tab (mul n 32)))
+  (store64 p h)
+  (store64 (add p 8) vaddr)
+  (store64 (add p 16) ty)
+  (store64 (add p 24) arr_len)
+  (store64 glob_cnt (add n 1)))
+
+(fn find_global (h)
+  (let n (load64 glob_cnt))
+  (let i 0)
+  (while (lt i n)
+    (if (eq (load64 (add glob_tab (mul i 32))) h) (ret i))
+    (set i (add i 1)))
+  -1)
+
+(fn add_fn_decl (h ret_ty n_params)
+  (let n (load64 fn_cnt))
+  (let p (add fn_tab (mul n 32)))
+  (store64 p h)
+  (store64 (add p 8) 0)
+  (store64 (add p 16) ret_ty)
+  (store64 (add p 24) n_params)
+  (store64 fn_cnt (add n 1)))
+
+(fn find_fn (h)
+  (let n (load64 fn_cnt))
+  (let i 0)
+  (while (lt i n)
+    (if (eq (load64 (add fn_tab (mul i 32))) h) (ret i))
+    (set i (add i 1)))
+  -1)
+
+(fn add_call_patch (fn_hash poff)
+  (let n (load64 patch_cnt))
+  (let p (add patch_tab (mul n 16)))
+  (store64 p fn_hash)
+  (store64 (add p 8) poff)
+  (store64 patch_cnt (add n 1)))
+
+(fn add_local (h fp_off ty arr_len)
+  (let n (load64 loc_cnt))
+  (let p (add loc_tab (mul n 32)))
+  (store64 p h)
+  (store64 (add p 8) fp_off)
+  (store64 (add p 16) ty)
+  (store64 (add p 24) arr_len)
+  (store64 loc_cnt (add n 1)))
+
+(fn find_local (h)
+  (let i (sub (load64 loc_cnt) 1))
+  (while (ge i 0)
+    (if (eq (load64 (add loc_tab (mul i 32))) h) (ret i))
+    (set i (sub i 1)))
+  -1)
+
+; =============================================================================
+; Lexer (with @import deduplication and string descriptor emission)
+; =============================================================================
+
+(fn push_tok (k v)
+  (let n (load64 tok_cnt))
+  (if (ge n 131072) (call fail 92))
+  (store64 (add tok_kind (mul n 8)) k)
+  (store64 (add tok_val (mul n 8)) v)
+  (store64 tok_cnt (add n 1)))
+
+(fn is_ident_start (c)
+  (if (eq c 95) (ret 1)) ; '_'
+  (if (ge c 97) (if (le c 122) (ret 1))) ; a..z
+  (if (ge c 65) (if (le c 90) (ret 1))) ; A..Z
+  0)
+
+(fn is_digit (c)
+  (if (ge c 48) (le c 57) 0))
+
+(fn is_ident_cont (c)
+  (if (call is_ident_start c) (ret 1))
+  (call is_digit c))
+
+(fn hex_val (c)
+  (if (ge c 48) (if (le c 57) (ret (sub c 48))))
+  (if (ge c 65) (if (le c 70) (ret (add (sub c 65) 10))))
+  (if (ge c 97) (if (le c 102) (ret (add (sub c 97) 10))))
+  -1)
+
+(fn decode_escape (c)
+  (if (eq c 110) (ret 10)) ; \n
+  (if (eq c 116) (ret 9))  ; \t
+  (if (eq c 114) (ret 13)) ; \r
+  (if (eq c 48) (ret 0))   ; \0
+  c)
+
+(fn is_rt_sx_path (ptr len)
+  (if (lt len 5) (ret 0))
+  (let base (add ptr (sub len 5)))
+  (if (gt len 5)
+    (if (ne (load8 (sub base 1)) 47) (ret 0))) ; /
+  (if (ne (load8 base) 114) (ret 0))       ; r
+  (if (ne (load8 (add base 1)) 116) (ret 0)) ; t
+  (if (ne (load8 (add base 2)) 46) (ret 0))  ; .
+  (if (ne (load8 (add base 3)) 115) (ret 0)) ; s
+  (if (ne (load8 (add base 4)) 120) (ret 0)) ; x
+  1)
+
+(fn has_imported (h)
+  (let n (load64 imp_cnt))
+  (let i 0)
+  (while (lt i n)
+    (if (eq (load64 (add imp_hashes (mul i 8))) h) (ret 1))
+    (set i (add i 1)))
+  0)
+
+(fn do_import (path_ptr path_len)
+  (if (call is_rt_sx_path path_ptr path_len) (ret 0))
+  (let ph (call hash_bytes path_ptr path_len))
+  (if (call has_imported ph) (ret 0))
+  (let ic (load64 imp_cnt))
+  (store64 (add imp_hashes (mul ic 8)) ph)
+  (store64 imp_cnt (add ic 1))
+  ; Copy NUL-terminated path into path_tmp
+  (let i 0)
+  (while (lt i path_len)
+    (store8 (add path_tmp i) (load8 (add path_ptr i)))
+    (set i (add i 1)))
+  (store8 (add path_tmp path_len) 0)
+  (let fd (sys_open path_tmp 0 0))
+  (if (lt fd 0) (call fail 20))
+  (let fstart (load64 src_end))
+  (let fend fstart)
+  (let rdone 0)
+  (while (eq rdone 0)
+    (if (ge (add fend 4096) 2097152) (call fail 94))
+    (let nr (sys_read fd (add src_buf fend) 4096))
+    (if (le nr 0)
+      (set rdone 1)
+      (set fend (add fend nr))))
+  (sys_close fd)
+  (store64 src_end fend)
+  (call lex_range fstart fend))
+
+(fn lex_range (pos end)
+  (while (lt pos end)
+    (let c (load8 (add src_buf pos)))
+    (let nxt (if (lt (add pos 1) end) (load8 (add src_buf (add pos 1))) 0))
+    ; Whitespace
+    (if (le c 32)
+      (set pos (add pos 1))
+    (if (and (eq c 47) (eq nxt 47))
+      ; // line comment
+      (do
+        (set pos (add pos 2))
+        (let cdone 0)
+        (while (eq cdone 0)
+          (if (ge pos end) (set cdone 1)
+          (if (eq (load8 (add src_buf pos)) 10)
+            (do (set pos (add pos 1)) (set cdone 1))
+            (set pos (add pos 1))))))
+    (if (and (eq c 47) (eq nxt 42))
+      ; /* block comment */
+      (do
+        (set pos (add pos 2))
+        (let bdone 0)
+        (while (eq bdone 0)
+          (if (ge (add pos 1) end) (set bdone 1)
+          (if (and (eq (load8 (add src_buf pos)) 42) (eq (load8 (add src_buf (add pos 1))) 47))
+            (do (set pos (add pos 2)) (set bdone 1))
+            (set pos (add pos 1))))))
+    (if (eq c 64)
+      ; @import "file.sx";
+      (do
+        (set pos (add pos 1))
+        (let istart pos)
+        (while (if (lt pos end) (call is_ident_cont (load8 (add src_buf pos))) 0)
+          (set pos (add pos 1)))
+        (let ih (call hash_bytes (add src_buf istart) (sub pos istart)))
+        (if (ne ih (call kw 29)) (call fail 21))
+        (while (if (lt pos end) (le (load8 (add src_buf pos)) 32) 0)
+          (set pos (add pos 1)))
+        (if (ne (load8 (add src_buf pos)) 34) (call fail 22))
+        (set pos (add pos 1))
+        (let pstart pos)
+        (while (if (lt pos end) (ne (load8 (add src_buf pos)) 34) 0)
+          (set pos (add pos 1)))
+        (let plen (sub pos pstart))
+        (set pos (add pos 1)) ; closing '"'
+        (while (if (lt pos end) (le (load8 (add src_buf pos)) 32) 0)
+          (set pos (add pos 1)))
+        (if (if (lt pos end) (eq (load8 (add src_buf pos)) 59) 0)
+          (set pos (add pos 1)))
+        (call do_import (add src_buf pstart) plen))
+    (if (eq c 34)
+      ; String literal -> 16B {ptr, len} header + NUL-terminated bytes in str_buf
+      (do
+        (set pos (add pos 1))
+        (let sp (call align_up (load64 str_pos) 8))
+        (let desc_vaddr (add 0x800000 sp))
+        (let bpos (add sp 16))
+        (let slen 0)
+        (let sdone 0)
+        (while (eq sdone 0)
+          (if (ge pos end) (set sdone 1)
+            (do
+              (let ch (load8 (add src_buf pos)))
+              (set pos (add pos 1))
+              (if (eq ch 34)
+                (set sdone 1)
+                (do
+                  (if (eq ch 92)
+                    (if (lt pos end)
+                      (do
+                        (set ch (call decode_escape (load8 (add src_buf pos))))
+                        (set pos (add pos 1)))))
+                  (if (ge (add bpos (add slen 2)) 262144) (call fail 93))
+                  (store8 (add str_buf (add bpos slen)) ch)
+                  (set slen (add slen 1)))))))
+        (store8 (add str_buf (add bpos slen)) 0)
+        (store64 (add str_buf sp) (add desc_vaddr 16))
+        (store64 (add str_buf (add sp 8)) slen)
+        (store64 str_pos (add bpos (add slen 1)))
+        (call push_tok 2 desc_vaddr))
+    (if (eq c 39)
+      ; Char literal 'x'
+      (do
+        (set pos (add pos 1))
+        (let ch (load8 (add src_buf pos)))
+        (set pos (add pos 1))
+        (if (eq ch 92)
+          (do
+            (set ch (call decode_escape (load8 (add src_buf pos))))
+            (set pos (add pos 1))))
+        (if (ne (load8 (add src_buf pos)) 39) (call fail 23))
+        (set pos (add pos 1))
+        (call push_tok 1 ch))
+    (if (call is_digit c)
+      ; Integer literal (decimal or 0x hex)
+      (do
+        (let val 0)
+        (if (and (eq c 48) (or (eq nxt 120) (eq nxt 88)))
+          (do
+            (set pos (add pos 2))
+            (let hdone 0)
+            (while (eq hdone 0)
+              (if (ge pos end) (set hdone 1)
+                (do
+                  (let hv (call hex_val (load8 (add src_buf pos))))
+                  (if (lt hv 0) (set hdone 1)
+                    (do
+                      (set val (or (shl val 4) hv))
+                      (set pos (add pos 1))))))))
+          (do
+            (while (if (lt pos end) (call is_digit (load8 (add src_buf pos))) 0)
+              (set val (add (mul val 10) (sub (load8 (add src_buf pos)) 48)))
+              (set pos (add pos 1)))))
+        (call push_tok 1 val))
+    (if (call is_ident_start c)
+      (do
+        (let istart pos)
+        (while (if (lt pos end) (call is_ident_cont (load8 (add src_buf pos))) 0)
+          (set pos (add pos 1)))
+        (call push_tok 3 (call hash_bytes (add src_buf istart) (sub pos istart))))
+      ; Two-char and single-char punctuation
+      (do
+        (let matched 0)
+        (if (and (eq c 58) (eq nxt 58)) (do (call push_tok 20 0) (set pos (add pos 2)) (set matched 1))) ; ::
+        (if (and (eq matched 0) (and (eq c 58) (eq nxt 61))) (do (call push_tok 21 0) (set pos (add pos 2)) (set matched 1))) ; :=
+        (if (and (eq matched 0) (and (eq c 45) (eq nxt 62))) (do (call push_tok 22 0) (set pos (add pos 2)) (set matched 1))) ; ->
+        (if (and (eq matched 0) (and (eq c 43) (eq nxt 61))) (do (call push_tok 24 0) (set pos (add pos 2)) (set matched 1))) ; +=
+        (if (and (eq matched 0) (and (eq c 45) (eq nxt 61))) (do (call push_tok 25 0) (set pos (add pos 2)) (set matched 1))) ; -=
+        (if (and (eq matched 0) (and (eq c 60) (eq nxt 60))) (do (call push_tok 36 0) (set pos (add pos 2)) (set matched 1))) ; <<
+        (if (and (eq matched 0) (and (eq c 62) (eq nxt 62))) (do (call push_tok 37 0) (set pos (add pos 2)) (set matched 1))) ; >>
+        (if (and (eq matched 0) (and (eq c 61) (eq nxt 61))) (do (call push_tok 38 0) (set pos (add pos 2)) (set matched 1))) ; ==
+        (if (and (eq matched 0) (and (eq c 33) (eq nxt 61))) (do (call push_tok 39 0) (set pos (add pos 2)) (set matched 1))) ; !=
+        (if (and (eq matched 0) (and (eq c 60) (eq nxt 61))) (do (call push_tok 41 0) (set pos (add pos 2)) (set matched 1))) ; <=
+        (if (and (eq matched 0) (and (eq c 62) (eq nxt 61))) (do (call push_tok 43 0) (set pos (add pos 2)) (set matched 1))) ; >=
+        (if (and (eq matched 0) (and (eq c 46) (eq nxt 42))) (do (call push_tok 44 0) (set pos (add pos 2)) (set matched 1))) ; .*
+        (if (and (eq matched 0) (and (eq c 46) (eq nxt 123))) (do (call push_tok 45 0) (set pos (add pos 2)) (set matched 1))) ; .{
+        (if (eq matched 0)
+          (do
+            (set pos (add pos 1))
+            (if (eq c 40) (call push_tok 10 0)       ; (
+            (if (eq c 41) (call push_tok 11 0)       ; )
+            (if (eq c 123) (call push_tok 12 0)      ; {
+            (if (eq c 125) (call push_tok 13 0)      ; }
+            (if (eq c 91) (call push_tok 14 0)       ; [
+            (if (eq c 93) (call push_tok 15 0)       ; ]
+            (if (eq c 59) (call push_tok 16 0)       ; ;
+            (if (eq c 44) (call push_tok 17 0)       ; ,
+            (if (eq c 46) (call push_tok 18 0)       ; .
+            (if (eq c 58) (call push_tok 19 0)       ; :
+            (if (eq c 61) (call push_tok 23 0)       ; =
+            (if (eq c 43) (call push_tok 26 0)       ; +
+            (if (eq c 45) (call push_tok 27 0)       ; -
+            (if (eq c 42) (call push_tok 28 0)       ; *
+            (if (eq c 47) (call push_tok 29 0)       ; /
+            (if (eq c 37) (call push_tok 30 0)       ; %
+            (if (eq c 38) (call push_tok 31 0)       ; &
+            (if (eq c 124) (call push_tok 32 0)      ; |
+            (if (eq c 94) (call push_tok 33 0)       ; ^
+            (if (eq c 126) (call push_tok 34 0)      ; ~
+            (if (eq c 33) (call push_tok 35 0)       ; !
+            (if (eq c 60) (call push_tok 40 0)       ; <
+            (if (eq c 62) (call push_tok 42 0)       ; >
+              (call fail 24)))))))))))))))))))))))))))))))))))))
+
+; =============================================================================
+; Token stream accessors
+; =============================================================================
+
+(fn pk (delta)
+  (let idx (add (load64 tok_pos) delta))
+  (if (ge idx (load64 tok_cnt)) (ret 0))
+  (load64 (add tok_kind (mul idx 8))))
+
+(fn pv (delta)
+  (let idx (add (load64 tok_pos) delta))
+  (if (ge idx (load64 tok_cnt)) (ret 0))
+  (load64 (add tok_val (mul idx 8))))
+
+(fn adv ()
+  (store64 tok_pos (add (load64 tok_pos) 1)))
+
+(fn expect (k)
+  (if (ne (call pk 0) k) (call fail (add 30 k)))
+  (let v (call pv 0))
+  (call adv)
+  v)
+
+(fn is_kw (delta kw_idx)
+  (if (eq (call pk delta) 3)
+    (eq (call pv delta) (call kw kw_idx))
+    0))
+
+; =============================================================================
+; Constant expression evaluator (for const decls, enum values, array lengths)
+; =============================================================================
+
+(fn eval_const_atom ()
+  (let k (call pk 0))
+  (if (eq k 27) (do (call adv) (ret (sub 0 (call eval_const_atom))))) ; unary -
+  (if (eq k 34) (do (call adv) (ret (xor (call eval_const_atom) -1)))) ; unary ~
+  (if (eq k 10)
+    (do
+      (call adv)
+      (let v (call eval_const_expr))
+      (call expect 11)
+      (ret v)))
+  (if (eq k 1) (do (let v (call pv 0)) (call adv) (ret v)))
+  (if (eq k 3)
+    (do
+      (let h (call pv 0))
+      (call adv)
+      (if (eq h (call kw 8)) (ret 1))
+      (if (eq h (call kw 9)) (ret 0))
+      (if (eq (call pk 0) 18)
+        (do
+          (call adv)
+          (let h2 (call expect 3))
+          (set h (call combine_hash h h2))))
+      (let ci (call find_const h))
+      (if (lt ci 0) (call fail 40))
+      (ret (call const_val_at ci))))
+  (call fail 41))
+
+(fn eval_const_mul ()
+  (let v (call eval_const_atom))
+  (let done 0)
+  (while (eq done 0)
+    (let k (call pk 0))
+    (if (eq k 28) (do (call adv) (set v (mul v (call eval_const_atom))))
+    (if (eq k 29) (do (call adv) (set v (div v (call eval_const_atom))))
+    (if (eq k 30) (do (call adv) (set v (mod v (call eval_const_atom))))
+      (set done 1)))))
+  v)
+
+(fn eval_const_expr ()
+  (let v (call eval_const_mul))
+  (let done 0)
+  (while (eq done 0)
+    (let k (call pk 0))
+    (if (eq k 26) (do (call adv) (set v (add v (call eval_const_mul))))
+    (if (eq k 27) (do (call adv) (set v (sub v (call eval_const_mul))))
+    (if (eq k 36) (do (call adv) (set v (shl v (call eval_const_mul))))
+    (if (eq k 37) (do (call adv) (set v (shr v (call eval_const_mul))))
+    (if (eq k 32) (do (call adv) (set v (or v (call eval_const_mul))))
+    (if (eq k 31) (do (call adv) (set v (and v (call eval_const_mul))))
+    (if (eq k 33) (do (call adv) (set v (xor v (call eval_const_mul))))
+      (set done 1)))))))))
+  v)
+
+; =============================================================================
+; Type parser (sets last_arr_len when parsing `[N]T`)
+; =============================================================================
+
+(fn parse_type ()
+  (store64 last_arr_len 0)
+  (let k (call pk 0))
+  ; Pointer: *T
+  (if (eq k 28)
+    (do
+      (call adv)
+      (ret (or 0x1000 (call parse_type)))))
+  ; Many-pointer [*]T or Array [N]T
+  (if (eq k 14)
+    (do
+      (call adv)
+      (if (eq (call pk 0) 28)
+        (do
+          (call adv)
+          (call expect 15)
+          (ret (or 0x1000 (call parse_type)))))
+      (let alen (call eval_const_expr))
+      (call expect 15)
+      (let ety (call parse_type))
+      (store64 last_arr_len alen)
+      (ret (or 0x2000 ety))))
+  ; Named type
+  (let h (call expect 3))
+  (if (eq h (call kw 13)) (ret 1)) ; i64
+  (if (eq h (call kw 14)) (ret 2)) ; u64
+  (if (eq h (call kw 15)) (ret 3)) ; u8
+  (if (eq h (call kw 16)) (ret 4)) ; bool
+  (if (eq h (call kw 17)) (ret 0)) ; void
+  (if (eq h (call kw 18)) (ret 5)) ; string
+  (let sid (call find_struct h))
+  (if (ge sid 0) (ret (add 100 sid)))
+  (if (call find_enum h) (ret 1))
+  (call fail 42))
+
+; Skip a balanced `{ ... }` block (current token must be `{`)
+(fn skip_braces ()
+  (call expect 12)
+  (let depth 1)
+  (while (gt depth 0)
+    (let k (call pk 0))
+    (if (eq k 0) (call fail 45))
+    (if (or (eq k 12) (eq k 45)) (set depth (add depth 1)))
+    (if (eq k 13) (set depth (sub depth 1)))
+    (call adv)))
+
+; =============================================================================
+; Pass 1: Register constants, enums, structs, globals, and function signatures
+; =============================================================================
+
+(fn pass1_decls ()
+  (store64 tok_pos 0)
+  (while (ne (call pk 0) 0)
+    (let name_h (call expect 3))
+    (let k (call pk 0))
+    (if (eq k 20)
+      ; name :: (fn | struct | enum)
+      (do
+        (call adv)
+        (if (call is_kw 0 6)
+          ; struct
+          (do
+            (call adv)
+            (call expect 12) ; {
+            (let sid (load64 struct_cnt))
+            (let fstart (load64 field_cnt))
+            (let fcnt 0)
+            (let off 0)
+            (let max_al 1)
+            (while (ne (call pk 0) 13)
+              (let fh (call expect 3))
+              (call expect 19) ; :
+              (let fty (call parse_type))
+              (if (eq fty 5) (call fail 46)) ; string inside struct unsupported
+              (if (eq (call pk 0) 23)
+                (do
+                  (call adv)
+                  (if (ne (call eval_const_expr) 0) (call fail 47))))
+              (call expect 16) ; ;
+              (let fsz (call ty_size fty))
+              (let fal (call ty_align fty))
+              (if (gt fal max_al) (set max_al fal))
+              (set off (call align_up off fal))
+              (let fp (add field_tab (mul (add fstart fcnt) 24)))
+              (store64 fp fh)
+              (store64 (add fp 8) off)
+              (store64 (add fp 16) fty)
+              (set off (add off fsz))
+              (set fcnt (add fcnt 1)))
+            (call expect 13) ; }
+            (let ssz (call align_up off max_al))
+            (let sp (add struct_tab (mul sid 32)))
+            (store64 sp name_h)
+            (store64 (add sp 8) ssz)
+            (store64 (add sp 16) max_al)
+            (store64 (add sp 24) (or fstart (shl fcnt 32)))
+            (store64 struct_cnt (add sid 1))
+            (store64 field_cnt (add fstart fcnt)))
+        (if (call is_kw 0 7)
+          ; enum [base_type] { v1 [= n]; ... }
+          (do
+            (call adv)
+            (call add_enum name_h)
+            (if (ne (call pk 0) 12) (call adv)) ; optional base type
+            (call expect 12)
+            (let next_v 0)
+            (while (ne (call pk 0) 13)
+              (let vh (call expect 3))
+              (if (eq (call pk 0) 23)
+                (do (call adv) (set next_v (call eval_const_expr))))
+              (call add_const (call combine_hash name_h vh) next_v)
+              (set next_v (add next_v 1))
+              (if (or (eq (call pk 0) 16) (eq (call pk 0) 17)) (call adv)))
+            (call expect 13))
+          ; fn: name :: (params) [-> ret_ty] { ... }
+          (do
+            (call expect 10)
+            (let n_params 0)
+            (while (ne (call pk 0) 11)
+              (call expect 3)
+              (call expect 19)
+              (let pty (call parse_type))
+              (if (or (call ty_is_struct pty) (call ty_is_arr pty)) (call fail 48))
+              (set n_params (add n_params 1))
+              (if (eq (call pk 0) 17) (call adv)))
+            (call expect 11)
+            (let rty 0)
+            (if (eq (call pk 0) 22)
+              (do
+                (call adv)
+                (set rty (call parse_type))
+                (if (or (call ty_is_struct rty) (call ty_is_arr rty)) (call fail 48))))
+            (call add_fn_decl name_h rty n_params)
+            (call skip_braces)))))
+      ; name : Type (: const_expr | = init_expr | ;)
+      (do
+        (call expect 19)
+        (let ty (call parse_type))
+        (let alen (load64 last_arr_len))
+        (if (eq (call pk 0) 19)
+          ; compile-time constant
+          (do
+            (call adv)
+            (let cv (call eval_const_expr))
+            (call expect 16)
+            (call add_const name_h cv))
+          ; global variable or global array
+          (do
+            (let init_v 0)
+            (if (eq (call pk 0) 23)
+              (do
+                (call adv)
+                (set init_v (call eval_const_expr))))
+            (call expect 16)
+            (if (ne init_v 0) (call fail 47)) ; non-zero global init unsupported in .bss
+            (let bp (call align_up (load64 bss_pos) 8))
+            (let gsz (if (call ty_is_arr ty)
+              (mul alen (call ty_size (call ty_elem ty)))
+              (call ty_size ty)))
+            (if (lt gsz 8) (set gsz 8))
+            (call add_global name_h (add 0x840000 bp) ty alen)
+            (store64 bss_pos (add bp gsz))))))))
+
+; =============================================================================
+; Expression compiler (returns SX-Tiny type tag)
+; =============================================================================
+
+(fn find_rt_syscall (h)
+  (if (eq h (call kw 20)) (ret 1)) ; rt_read
+  (if (eq h (call kw 21)) (ret 2)) ; rt_write
+  (if (eq h (call kw 22)) (ret 3)) ; rt_open
+  (if (eq h (call kw 23)) (ret 4)) ; rt_close
+  (if (eq h (call kw 24)) (ret 5)) ; rt_alloc
+  (if (eq h (call kw 25)) (ret 6)) ; rt_exit
+  0)
+
+(fn compile_call (fn_h)
+  (call expect 10) ; (
+  (let sys_id (call find_rt_syscall fn_h))
+  (if (ne sys_id 0)
+    (do
+      (let argc 0)
+      (while (ne (call pk 0) 11)
+        (if (gt argc 0) (call t_emit_push))
+        (call compile_expr)
+        (set argc (add argc 1))
+        (if (eq (call pk 0) 17) (call adv)))
+      (call expect 11)
+      (let want_argc (if (le sys_id 3) 3 1))
+      (if (ne argc want_argc) (call fail 59))
+      (call t_emit_syscall sys_id)
+      (if (eq sys_id 5) (ret (or 0x1000 3))) ; [*]u8
+      (if (eq sys_id 6) (ret 0))
+      (ret 1)))
+  (let fi (call find_fn fn_h))
+  (if (lt fi 0) (call fail 50))
+  (let argc 0)
+  (while (ne (call pk 0) 11)
+    (call compile_expr)
+    (call t_emit_push)
+    (set argc (add argc 1))
+    (if (eq (call pk 0) 17) (call adv)))
+  (call expect 11)
+  (if (ne argc (load64 (add fn_tab (add (mul fi 32) 24)))) (call fail 59))
+  (call t_emit_call fn_h argc)
+  (load64 (add fn_tab (add (mul fi 32) 16))))
+
+(fn compile_primary ()
+  (let k (call pk 0))
+  (store64 last_is_lval 0)
+  ; Integer literal
+  (if (eq k 1)
+    (do
+      (call t_emit_imm (call pv 0))
+      (call adv)
+      (ret 1)))
+  ; String literal
+  (if (eq k 2)
+    (do
+      (call t_emit_imm (call pv 0))
+      (call adv)
+      (ret 5)))
+  ; Parenthesized expression
+  (if (eq k 10)
+    (do
+      (call adv)
+      (let ty (call compile_expr))
+      (call expect 11)
+      (store64 last_is_lval 0)
+      (ret ty)))
+  ; Identifier: true, false, call, enum constant, local, global, constant
+  (if (eq k 3)
+    (do
+      (let h (call pv 0))
+      (call adv)
+      (if (eq h (call kw 8)) (do (call t_emit_imm 1) (ret 4)))
+      (if (eq h (call kw 9)) (do (call t_emit_imm 0) (ret 4)))
+      (if (eq (call pk 0) 10) (ret (call compile_call h)))
+      ; Check enum constant: Name.variant
+      (if (eq (call pk 0) 18)
+        (if (eq (call pk 1) 3)
+          (do
+            (let eh (call combine_hash h (call pv 1)))
+            (let eci (call find_const eh))
+            (if (ge eci 0)
+              (do
+                (call adv)
+                (call adv)
+                (call t_emit_imm (call const_val_at eci))
+                (ret 1))))))
+      ; Local variable / param
+      (let li (call find_local h))
+      (if (ge li 0)
+        (do
+          (let lp (add loc_tab (mul li 32)))
+          (call t_emit_fp_addr (load64 (add lp 8)))
+          (store64 last_is_lval 1)
+          (ret (load64 (add lp 16)))))
+      ; Global variable / array
+      (let gi (call find_global h))
+      (if (ge gi 0)
+        (do
+          (let gp (add glob_tab (mul gi 32)))
+          (call t_emit_imm (load64 (add gp 8)))
+          (store64 last_is_lval 1)
+          (ret (load64 (add gp 16)))))
+      ; Constant
+      (let ci (call find_const h))
+      (if (ge ci 0)
+        (do
+          (call t_emit_imm (call const_val_at ci))
+          (ret 1)))
+      (call fail 51)))
+  (call fail 52))
+
+(fn compile_postfix (want_lval)
+  (let ty (call compile_primary))
+  (let is_lv (load64 last_is_lval))
+  (let done 0)
+  (while (eq done 0)
+    (let k (call pk 0))
+    (if (eq k 14)
+      ; Indexing: base[idx]
+      (do
+        (call adv)
+        (let ety 0)
+        (if (eq ty 5)
+          (do
+            ; string[idx]: load descriptor ptr word
+            (if is_lv (call t_emit_load 8))
+            (call t_emit_load 8)
+            (set ety 3))
+        (if (call ty_is_arr ty)
+          (set ety (call ty_elem ty))
+        (if (call ty_is_ptr ty)
+          (do
+            (if is_lv (call t_emit_load 8))
+            (set ety (call ty_elem ty)))
+          (call fail 53))))
+        (call t_emit_push)
+        (call compile_expr)
+        (call expect 15) ; ]
+        (let esz (call ty_size ety))
+        (if (ne esz 1)
+          (do
+            (call t_emit_push)
+            (call t_emit_imm esz)
+            (call t_emit_pop_rhs)
+            (call t_emit_binop 3 0))) ; idx * esz
+        (call t_emit_pop_rhs)
+        (call t_emit_binop 1 0) ; base + idx*esz
+        (set ty ety)
+        (set is_lv 1))
+    (if (eq k 18)
+      ; Field access: x.field
+      (do
+        (call adv)
+        (let fh (call expect 3))
+        (if (eq ty 5)
+          (do
+            (if is_lv (call t_emit_load 8))
+            (if (eq fh (call kw 26))
+              (do (call t_emit_load 8) (set ty (or 0x1000 3)) (set is_lv 0))
+            (if (eq fh (call kw 27))
+              (do (call t_emit_add_imm 8) (call t_emit_load 8) (set ty 1) (set is_lv 0))
+              (call fail 54))))
+          (do
+            (if (call ty_is_ptr ty)
+              (do
+                (if is_lv (call t_emit_load 8))
+                (set ty (call ty_elem ty))
+                (set is_lv 1)))
+            (if (eq (call ty_is_struct ty) 0) (call fail 55))
+            (let fi (call find_field (sub ty 100) fh))
+            (if (lt fi 0) (call fail 56))
+            (let fp (add field_tab (mul fi 24)))
+            (call t_emit_add_imm (load64 (add fp 8)))
+            (set ty (load64 (add fp 16)))
+            (set is_lv 1))))
+    (if (eq k 44)
+      ; Pointer dereference: p.*
+      (do
+        (call adv)
+        (if (eq (call ty_is_ptr ty) 0) (call fail 57))
+        (if is_lv (call t_emit_load 8))
+        (set ty (call ty_elem ty))
+        (set is_lv 1))
+      (set done 1)))))
+  (if (eq want_lval 0)
+    (if is_lv
+      (if (eq (call ty_is_arr ty) 0)
+        (if (eq (call ty_is_struct ty) 0)
+          (do
+            (call t_emit_load (call ty_size ty))
+            (set is_lv 0))))))
+  (store64 last_is_lval is_lv)
+  ty)
+
+(fn compile_unary ()
+  (let k (call pk 0))
+  (if (eq k 27) (do (call adv) (let ty (call compile_unary)) (call t_emit_neg) (ret ty))) ; -
+  (if (eq k 34) (do (call adv) (let ty (call compile_unary)) (call t_emit_bitnot) (ret ty))) ; ~
+  (if (eq k 35) (do (call adv) (call compile_unary) (call t_emit_lognot) (ret 4))) ; !
+  (if (eq k 28)
+    ; *expr -> address-of
+    (do
+      (call adv)
+      (let ty (call compile_postfix 1))
+      (if (eq (load64 last_is_lval) 0) (call fail 58))
+      (store64 last_is_lval 0)
+      (ret (or 0x1000 ty))))
+  (let ty (call compile_postfix 0))
+  ; Handle `as Type` cast
+  (while (call is_kw 0 12)
+    (call adv)
+    (let dst_ty (call parse_type))
+    (if (eq dst_ty 3) (call t_emit_mask_u8))
+    (if (eq dst_ty 4) (call t_emit_bool_norm))
+    (set ty dst_ty))
+  ty)
+
+(fn compile_mul ()
+  (let ty (call compile_unary))
+  (let done 0)
+  (while (eq done 0)
+    (let k (call pk 0))
+    (if (or (eq k 28) (or (eq k 29) (eq k 30)))
+      (do
+        (call adv)
+        (call t_emit_push)
+        (let rty (call compile_unary))
+        (call t_emit_pop_rhs)
+        (let is_u (or (call ty_is_unsigned ty) (call ty_is_unsigned rty)))
+        (let op (if (eq k 28) 3 (if (eq k 29) 4 5)))
+        (call t_emit_binop op is_u)
+        (if (eq rty 2) (set ty 2)))
+      (set done 1)))
+  ty)
+
+(fn compile_add ()
+  (let ty (call compile_mul))
+  (let done 0)
+  (while (eq done 0)
+    (let k (call pk 0))
+    (if (or (eq k 26) (eq k 27))
+      (do
+        (call adv)
+        (call t_emit_push)
+        (let rty (call compile_mul))
+        (call t_emit_pop_rhs)
+        (call t_emit_binop (if (eq k 26) 1 2) 0)
+        (if (eq rty 2) (set ty 2)))
+      (set done 1)))
+  ty)
+
+(fn compile_shift ()
+  (let ty (call compile_add))
+  (let done 0)
+  (while (eq done 0)
+    (let k (call pk 0))
+    (if (or (eq k 36) (eq k 37))
+      (do
+        (call adv)
+        (call t_emit_push)
+        (call compile_add)
+        (call t_emit_pop_rhs)
+        (call t_emit_binop (if (eq k 36) 9 10) (call ty_is_unsigned ty)))
+      (set done 1)))
+  ty)
+
+(fn compile_bitand ()
+  (let ty (call compile_shift))
+  (while (eq (call pk 0) 31)
+    (call adv)
+    (call t_emit_push)
+    (call compile_shift)
+    (call t_emit_pop_rhs)
+    (call t_emit_binop 6 0))
+  ty)
+
+(fn compile_bitxor ()
+  (let ty (call compile_bitand))
+  (while (eq (call pk 0) 33)
+    (call adv)
+    (call t_emit_push)
+    (call compile_bitand)
+    (call t_emit_pop_rhs)
+    (call t_emit_binop 8 0))
+  ty)
+
+(fn compile_bitor ()
+  (let ty (call compile_bitxor))
+  (while (eq (call pk 0) 32)
+    (call adv)
+    (call t_emit_push)
+    (call compile_bitxor)
+    (call t_emit_pop_rhs)
+    (call t_emit_binop 7 0))
+  ty)
+
+(fn compile_cmp ()
+  (let ty (call compile_bitor))
+  (let k (call pk 0))
+  (if (and (ge k 38) (le k 43))
+    (do
+      (call adv)
+      (call t_emit_push)
+      (let rty (call compile_bitor))
+      (call t_emit_pop_rhs)
+      (let is_u (or (call ty_is_unsigned ty) (call ty_is_unsigned rty)))
+      (let op (add 11 (sub k 38))) ; 38..43 -> 11..16
+      (call t_emit_binop op is_u)
+      (ret 4)))
+  ty)
+
+(fn compile_and ()
+  (let ty (call compile_cmp))
+  (while (call is_kw 0 10)
+    (call adv)
+    (let j_false (call t_emit_jz))
+    (call compile_cmp)
+    (call t_emit_bool_norm)
+    (let j_end (call t_emit_jmp))
+    (call t_patch_jz j_false (load64 code_pos))
+    (call t_emit_imm 0)
+    (call t_patch_jmp j_end (load64 code_pos))
+    (set ty 4))
+  ty)
+
+(fn compile_expr ()
+  (let ty (call compile_and))
+  (while (call is_kw 0 11)
+    (call adv)
+    (let j_true (call t_emit_jnz))
+    (call compile_and)
+    (call t_emit_bool_norm)
+    (let j_end (call t_emit_jmp))
+    (call t_patch_jnz j_true (load64 code_pos))
+    (call t_emit_imm 1)
+    (call t_patch_jmp j_end (load64 code_pos))
+    (set ty 4))
+  ty)
+
+; =============================================================================
+; Statement compiler
+; =============================================================================
+
+; Scan ahead from tok_pos to check if statement contains `=`, `+=`, `-=` at depth 0 before `;`
+(fn stmt_assign_op ()
+  (let d 0)
+  (let pdepth 0)
+  (let done 0)
+  (let res 0)
+  (while (eq done 0)
+    (let k (call pk d))
+    (if (or (eq k 0) (or (eq k 16) (eq k 12))) (set done 1)
+    (if (or (eq k 10) (eq k 14)) (set pdepth (add pdepth 1))
+    (if (or (eq k 11) (eq k 15)) (set pdepth (sub pdepth 1))
+    (if (eq pdepth 0)
+      (if (or (eq k 23) (or (eq k 24) (eq k 25)))
+        (do (set res k) (set done 1)))))))
+    (set d (add d 1)))
+  res)
+
+(fn alloc_local_slot (h ty alen)
+  (let sz (if (call ty_is_arr ty)
+    (mul alen (call ty_size (call ty_elem ty)))
+    (call ty_size ty)))
+  (let slot_sz (call align_up (if (lt sz 8) 8 sz) 8))
+  (let fb (add (load64 frame_bytes) slot_sz))
+  (store64 frame_bytes fb)
+  (let fp_off (sub 0 fb))
+  (call add_local h fp_off ty alen)
+  fp_off)
+
+(fn compile_block ()
+  (call expect 12) ; {
+  (let saved_loc (load64 loc_cnt))
+  (while (ne (call pk 0) 13)
+    (call compile_stmt))
+  (call expect 13) ; }
+  (store64 loc_cnt saved_loc))
+
+(fn compile_if ()
+  (call adv) ; if
+  (call compile_expr)
+  (let j_else (call t_emit_jz))
+  (call compile_block)
+  (if (call is_kw 0 1)
+    (do
+      (let j_end (call t_emit_jmp))
+      (call t_patch_jz j_else (load64 code_pos))
+      (call adv) ; else
+      (if (call is_kw 0 0)
+        (call compile_if)
+        (call compile_block))
+      (call t_patch_jmp j_end (load64 code_pos)))
+    (call t_patch_jz j_else (load64 code_pos))))
+
+(fn compile_while ()
+  (call adv) ; while
+  (let ld (load64 loop_depth))
+  (let ltop (load64 code_pos))
+  (store64 (add loop_top_stk (mul ld 8)) ltop)
+  (store64 (add loop_brk_start (mul ld 8)) (load64 brk_cnt))
+  (store64 loop_depth (add ld 1))
+  (call compile_expr)
+  (let j_done (call t_emit_jz))
+  (call compile_block)
+  (let j_back (call t_emit_jmp))
+  (call t_patch_jmp j_back ltop)
+  (let after (load64 code_pos))
+  (call t_patch_jz j_done after)
+  ; Patch all breaks belonging to this loop
+  (let bstart (load64 (add loop_brk_start (mul ld 8))))
+  (let bend (load64 brk_cnt))
+  (let bi bstart)
+  (while (lt bi bend)
+    (call t_patch_jmp (load64 (add brk_patches (mul bi 8))) after)
+    (set bi (add bi 1)))
+  (store64 brk_cnt bstart)
+  (store64 loop_depth ld))
+
+(fn compile_stmt ()
+  (let k (call pk 0))
+  ; Nested block
+  (if (eq k 12) (ret (call compile_block)))
+  ; if
+  (if (call is_kw 0 0) (ret (call compile_if)))
+  ; while
+  (if (call is_kw 0 2) (ret (call compile_while)))
+  ; break;
+  (if (call is_kw 0 4)
+    (do
+      (call adv)
+      (call expect 16)
+      (if (eq (load64 loop_depth) 0) (call fail 61))
+      (let bc (load64 brk_cnt))
+      (store64 (add brk_patches (mul bc 8)) (call t_emit_jmp))
+      (store64 brk_cnt (add bc 1))
+      (ret 0)))
+  ; continue;
+  (if (call is_kw 0 5)
+    (do
+      (call adv)
+      (call expect 16)
+      (if (eq (load64 loop_depth) 0) (call fail 61))
+      (let ld (sub (load64 loop_depth) 1))
+      (let j (call t_emit_jmp))
+      (call t_patch_jmp j (load64 (add loop_top_stk (mul ld 8))))
+      (ret 0)))
+  ; return [expr];
+  (if (call is_kw 0 3)
+    (do
+      (call adv)
+      (if (eq (call pk 0) 16)
+        (do (call adv) (call t_emit_imm 0))
+        (do (call compile_expr) (call expect 16)))
+      (call t_emit_epilogue)
+      (ret 0)))
+  ; Discard assignment `_ = expr;`
+  (if (and (call is_kw 0 28) (eq (call pk 1) 23))
+    (do
+      (call adv)
+      (call adv)
+      (call compile_expr)
+      (call expect 16)
+      (ret 0)))
+  ; Inferred local decl `name := expr;`
+  (if (and (eq k 3) (eq (call pk 1) 21))
+    (do
+      (let h (call pv 0))
+      (call adv)
+      (call adv)
+      (let fb (add (load64 frame_bytes) 8))
+      (store64 frame_bytes fb)
+      (let fp_off (sub 0 fb))
+      (call t_emit_fp_addr fp_off)
+      (call t_emit_push)
+      (let ty (call compile_expr))
+      (call expect 16)
+      (if (call ty_is_struct ty) (call fail 59))
+      (call add_local h fp_off ty 0)
+      (call t_emit_store (call ty_size ty))
+      (ret 0)))
+  ; Typed local decl `name : Type (= expr | = .{} | ;)`
+  (if (and (eq k 3) (eq (call pk 1) 19))
+    (do
+      (let h (call pv 0))
+      (call adv)
+      (call adv)
+      (let ty (call parse_type))
+      (let alen (load64 last_arr_len))
+      (let fp_off (call alloc_local_slot h ty alen))
+      (if (eq (call pk 0) 16)
+        (do
+          (call adv)
+          (let zsz (if (call ty_is_arr ty)
+            (mul alen (call ty_size (call ty_elem ty)))
+            (call ty_size ty)))
+          (call t_emit_fp_addr fp_off)
+          (call t_emit_zero_mem zsz)
+          (ret 0)))
+      (call expect 23) ; =
+      (if (eq (call pk 0) 45)
+        (do
+          ; `.{}` zero-initializer
+          (call adv)
+          (call expect 13)
+          (call expect 16)
+          (call t_emit_fp_addr fp_off)
+          (call t_emit_zero_mem (call ty_size ty))
+          (ret 0)))
+      (call t_emit_fp_addr fp_off)
+      (call t_emit_push)
+      (call compile_expr)
+      (call expect 16)
+      (if (call ty_is_struct ty)
+        (call t_emit_copy_mem (call ty_size ty))
+        (call t_emit_store (call ty_size ty)))
+      (ret 0)))
+  ; Assignment `lhs (=|+=|-=) rhs;`
+  (let aop (call stmt_assign_op))
+  (if (ne aop 0)
+    (do
+      (let lty (call compile_postfix 1))
+      (if (eq (load64 last_is_lval) 0) (call fail 60))
+      (let lsz (call ty_size lty))
+      (call adv) ; consume = / += / -=
+      (call t_emit_push) ; push lhs addr
+      (if (eq aop 23)
+        (do
+          (call compile_expr)
+          (call expect 16)
+          (if (call ty_is_struct lty)
+            (call t_emit_copy_mem lsz)
+            (call t_emit_store lsz)))
+        (do
+          (call t_emit_dup_load lsz)
+          (call t_emit_push)
+          (call compile_expr)
+          (call expect 16)
+          (call t_emit_pop_rhs)
+          (call t_emit_binop (if (eq aop 24) 1 2) 0)
+          (call t_emit_store lsz)))
+      (ret 0)))
+  ; Expression statement
+  (call compile_expr)
+  (call expect 16))
+
+; =============================================================================
+; Pass 2: Compile function bodies
+; =============================================================================
+
+(fn pass2_compile_fns ()
+  (store64 tok_pos 0)
+  (while (ne (call pk 0) 0)
+    (let name_h (call expect 3))
+    (let k (call pk 0))
+    (if (eq k 20)
+      (do
+        (call adv)
+        (if (or (call is_kw 0 6) (call is_kw 0 7))
+          ; Skip struct or enum
+          (do
+            (call adv)
+            (if (ne (call pk 0) 12) (call adv))
+            (call skip_braces))
+          ; Compile function
+          (do
+            (let fi (call find_fn name_h))
+            (if (lt fi 0) (call fail 70))
+            (store64 (add fn_tab (add (mul fi 32) 8)) (load64 code_pos))
+            (store64 loc_cnt 0)
+            (store64 frame_bytes 0)
+            (store64 loop_depth 0)
+            (store64 brk_cnt 0)
+            ; Parse params into param_buf
+            (call expect 10)
+            (let np 0)
+            (while (ne (call pk 0) 11)
+              (let ph (call expect 3))
+              (call expect 19)
+              (let pty (call parse_type))
+              (let pp (add param_buf (mul np 16)))
+              (store64 pp ph)
+              (store64 (add pp 8) pty)
+              (set np (add np 1))
+              (if (eq (call pk 0) 17) (call adv)))
+            (call expect 11)
+            (if (eq (call pk 0) 22) (do (call adv) (call parse_type)))
+            ; Bind params in loc_tab: fp_off = 16 + stride*(np - 1 - i)
+            (let stride (call t_param_stride))
+            (let pi 0)
+            (while (lt pi np)
+              (let pp (add param_buf (mul pi 16)))
+              (let fp_off (add 16 (mul stride (sub (sub np 1) pi))))
+              (call add_local (load64 pp) fp_off (load64 (add pp 8)) 0)
+              (set pi (add pi 1)))
+            (let fpoff (call t_emit_prologue))
+            (call compile_block)
+            (call t_emit_imm 0)
+            (call t_emit_epilogue)
+            (let fsz (call align_up (load64 frame_bytes) 16))
+            (call t_patch_frame fpoff fsz))))
+      ; Skip const / global declaration until `;`
+      (do
+        (while (ne (call pk 0) 16)
+          (if (eq (call pk 0) 0) (call fail 45))
+          (call adv))
+        (call expect 16)))))
+
+; =============================================================================
+; Backpatching and ELF64 output writer
+; =============================================================================
+
+(fn patch_all_calls ()
+  (let n (load64 patch_cnt))
+  (let i 0)
+  (while (lt i n)
+    (let p (add patch_tab (mul i 16)))
+    (let fi (call find_fn (load64 p)))
+    (if (lt fi 0) (call fail 75))
+    (let target (load64 (add fn_tab (add (mul fi 32) 8))))
+    (call t_patch_call (load64 (add p 8)) target)
+    (set i (add i 1))))
+
+(fn write_elf_header (code_end seg1_off)
+  (call write_u64_at 0 0x00010102464C457F)
+  (call write_u64_at 8 0)
+  (call write_u64_at 16 (or 0x0000000100000002 (shl (call t_machine) 16)))
+  (call write_u64_at 24 0x4000B0)
+  (call write_u64_at 32 64)
+  (call write_u64_at 40 0)
+  (call write_u64_at 48 0x0038004000000000)
+  (call write_u64_at 56 2)
+  ; PHDR 0: RX segment at 0x400000
+  (call write_u64_at 64 0x0000000500000001)
+  (call write_u64_at 72 0)
+  (call write_u64_at 80 0x400000)
+  (call write_u64_at 88 0x400000)
+  (call write_u64_at 96 code_end)
+  (call write_u64_at 104 code_end)
+  (call write_u64_at 112 0x1000)
+  ; PHDR 1: RW segment at 0x800000 (strings + .bss globals at 0x840000)
+  (call write_u64_at 120 0x0000000600000001)
+  (call write_u64_at 128 seg1_off)
+  (call write_u64_at 136 0x800000)
+  (call write_u64_at 144 0x800000)
+  (call write_u64_at 152 (load64 str_pos))
+  (call write_u64_at 160 (add 0x40000 (load64 bss_pos)))
+  (call write_u64_at 168 0x1000))
+
+(fn main ()
+  (call init_kws)
+  ; Read entire stdin into src_buf
+  (let slen 0)
+  (let rdone 0)
+  (while (eq rdone 0)
+    (if (ge (add slen 4096) 2097152) (call fail 94))
+    (let nr (sys_read 0 (add src_buf slen) 4096))
+    (if (le nr 0)
+      (set rdone 1)
+      (set slen (add slen nr))))
+  (store64 src_end slen)
+  (store64 str_pos 8)
+  (store64 code_pos 0xB0)
+
+  ; Lex source (and any @imported files)
+  (call lex_range 0 slen)
+  (call push_tok 0 0)
+
+  ; Pass 1: register decls; Pass 2: emit _start and functions
+  (call pass1_decls)
+  (call t_emit_start (call kw 19))
+  (call pass2_compile_fns)
+  (call patch_all_calls)
+
+  ; Emit ELF64 to stdout
+  (let code_end (load64 code_pos))
+  (let seg1_off (call align_up code_end 0x1000))
+  (call write_elf_header code_end seg1_off)
+  (call write_all code_buf seg1_off)
+  (call write_all str_buf (load64 str_pos))
+  0)

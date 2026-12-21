@@ -1,0 +1,586 @@
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/atomic.sx";
+@import "modules/std/test.sx";
+@import "modules/std/slice.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/render.sx";
+@import "modules/ui/media.sx";
+@import "modules/platform/types.sx";
+@import "modules/platform/android.sx";
+@import "modules/platform/android_app.sx";
+@import "modules/platform/testdata/android_stubs.sx";
+
+// A fake JNI that answers what the media players of an AndroidPlatform ask
+// of android.media.MediaPlayer, MediaExtractor and the AssetManager, and a
+// fake AImageReader. It prints what the UI thread and the probe do with each
+// MediaPlayer. A MediaExtractor finds an audio track and a video track that
+// turns 90 degrees. The setDataSource of a MediaExtractor throws an
+// IOException for an asset of a .wmv or a .bin file, and the one of a
+// MediaPlayer for an asset of a .bin file.
+mediaTest :: scope {
+    Fake :: struct {
+        kind: string;
+        text: string = "";
+        number: i64 = 0;
+        // What a MediaPlayer says: its position in milliseconds and the size
+        // of its picture.
+        at: i32 = 0;
+        width: i32 = 0;
+        height: i32 = 0;
+        held: ?*Fake = null;
+    }
+
+    gContext := Fake{ kind = "context" };
+    gListener := Fake{ kind = "listener" };
+    gSurfaceView := Fake{ kind = "surface view" };
+    gPlayers : List(*Fake) = .{};
+    gReaders : i64 = 0;
+    // The image that the reader gives next, and whether the probe may run.
+    gImage : ?*FakeImage = null;
+    gProbeGo : atomic.Atomic(i32) = .{ value = 0 };
+    // The exception that a call threw and that no caller took yet.
+    gThrown : ?*void = null;
+    // The AssetFileDescriptors that openFd gave and that are not closed.
+    gOpenAssets : i64 = 0;
+
+    gTable : [229]*void = ---;
+    gTablePtr : *void = null;
+    gVmTable : [8]*void = ---;
+    gVmPtr : *void = null;
+    gOut : *test.Golden = null;
+
+    PlayerMethod :: (*void, *void, *void) -> void @abi(.c);
+    AnswerMethod :: (*void, *void, *void, i32, i32) -> u8 @abi(.c);
+    SizeMethod :: (*void, *void, *void, i32, i32) -> void @abi(.c);
+    gPrepared : *void = null;
+    gCompleted : *void = null;
+    gFailed : *void = null;
+    gSought : *void = null;
+    gInfo : *void = null;
+    gSized : *void = null;
+
+    env :: () -> *void => (*gTablePtr) as *void;
+    keep :: (value: Fake) -> *Fake { mem.make(context.allocator, value) }
+    str :: (text: string) -> *Fake { keep(Fake{ kind = "string", text = text }) }
+
+    fakeFindClass :: (env: *void, name: [*:0]u8) -> *void @abi(.c) { androidStubs.internClass(name) }
+    fakeObjectClass :: (env: *void, obj: *void) -> *void @abi(.c) { androidStubs.intern("class", (obj as *Fake).kind) }
+    fakeRef :: (env: *void, ref: *void) -> *void @abi(.c) { ref }
+    fakeDropRef :: (env: *void, ref: *void) @abi(.c) { }
+    fakeIsSame :: (env: *void, a: *void, b: *void) -> u8 @abi(.c) { if a == b then 1 else 0 }
+    fakePushFrame :: (env: *void, capacity: i32) -> i32 @abi(.c) { 0 }
+    fakePopFrame :: (env: *void, result: *void) -> *void @abi(.c) { null }
+    fakeExceptionCheck :: (env: *void) -> u8 @abi(.c) { if gThrown != null then 1 else 0 }
+    fakeExceptionOccurred :: (env: *void) -> ?*void @abi(.c) { gThrown }
+    fakeExceptionClear :: (env: *void) @abi(.c) { gThrown = null; }
+    fakeMethodId :: (env: *void, cls: *void, name: [*:0]u8, sig: [*:0]u8) -> *void @abi(.c) { androidStubs.internMethod(name, sig) }
+    fakeFieldId :: (env: *void, cls: *void, name: [*:0]u8, sig: [*:0]u8) -> *void @abi(.c) { androidStubs.internField(name, sig) }
+    // Build.VERSION.SDK_INT.
+    fakeStaticIntField :: (env: *void, cls: *void, field: *void) -> i32 @abi(.c) { 34 }
+
+    fakeNewString :: (env: *void, units: [*]u16, len: i32) -> *void @abi(.c) {
+        text := context.allocator.alloc(u8, len);
+        for i in 0..len { text[i] = units[i] as u8; }
+        str(text)
+    }
+
+    fakeGetStringLength :: (env: *void, s: *void) -> i32 @abi(.c) { (s as *Fake).text.len as i32 }
+
+    fakeGetStringRegion :: (env: *void, s: *void, start: i32, len: i32, buf: [*]u16) @abi(.c) {
+        text := (s as *Fake).text;
+        for i in 0..len { buf[i] = text[start + i]; }
+    }
+
+    fakeGetJavaVm :: (env: *void, vm: **void) -> i32 @abi(.c) {
+        vm.* = (*gVmPtr) as *void;
+        0
+    }
+
+    // The probe attaches once the test lets it run, so that what it prints
+    // follows what the UI thread printed.
+    fakeAttach :: (vm: *void, out: **void, args: *void) -> i32 @abi(.c) {
+        while gProbeGo.load(.acquire) == 0 { c.usleep(1000); }
+        out.* = env();
+        0
+    }
+
+    fakeDetach :: (vm: *void) -> i32 @abi(.c) { 0 }
+
+    fakeNewObject :: (env: *void, cls: *void, mid: *void, ...) -> *void @abi(.c) {
+        name := androidStubs.handleName(cls);
+        if name == "android/media/MediaPlayer" {
+            player := keep(Fake{ kind = "player", number = gPlayers.len + 1 });
+            gPlayers.append(player);
+            gOut.print("  player {} is made\n", player.number);
+            return player;
+        }
+        if name == "android/media/MediaExtractor" { return keep(Fake{ kind = "extractor" }); }
+        keep(Fake{ kind = name })
+    }
+
+    fakeCallObjectMethod :: (env: *void, obj: *void, mid: *void, ...) -> ?*void @abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        name := androidStubs.handleName(mid);
+        self := obj as *Fake;
+        if name == "getContext" { return *gContext; }
+        if name == "getAssets" { return keep(Fake{ kind = "assets" }); }
+        if name == "openFd" {
+            gOpenAssets += 1;
+            return keep(Fake{ kind = "asset", text = @vaArg(*Fake, *ap).text });
+        }
+        if name == "getFileDescriptor" { return keep(Fake{ kind = "fd", text = self.text }); }
+        if name == "getTrackFormat" {
+            k := @vaArg(i32, *ap);
+            return keep(Fake{ kind = "format", text = if k == 0 then "audio/mp4a-latm" else "video/avc" });
+        }
+        if name == "getString" { return str(self.text); }
+        obj
+    }
+
+    fakeCallBooleanMethod :: (env: *void, obj: *void, mid: *void, ...) -> u8 @abi(.c) {
+        self := obj as *Fake;
+        if androidStubs.handleName(mid) == "containsKey" and self.text == "video/avc" { return 1; }
+        0
+    }
+
+    fakeCallIntMethod :: (env: *void, obj: *void, mid: *void, ...) -> i32 @abi(.c) {
+        name := androidStubs.handleName(mid);
+        self := obj as *Fake;
+        if name == "getCurrentPosition" {
+            gOut.print("  player {} is at {} ms\n", self.number, self.at);
+            return self.at;
+        }
+        if name == "getDuration" { return 2050; }
+        if name == "getVideoWidth" { return self.width; }
+        if name == "getVideoHeight" { return self.height; }
+        if name == "getTrackCount" { return 2; }
+        if name == "getInteger" { return 90; }
+        0
+    }
+
+    fakeCallLongMethod :: (env: *void, obj: *void, mid: *void, ...) -> i64 @abi(.c) {
+        name := androidStubs.handleName(mid);
+        if name == "getStartOffset" { return 4096; }
+        if name == "getLength" { return 9084; }
+        0
+    }
+
+    fakeCallVoidMethod :: (env: *void, obj: *void, mid: *void, ...) @abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        name := androidStubs.handleName(mid);
+        self := obj as *Fake;
+        if self.kind == "extractor" {
+            if name == "setDataSource" {
+                source := @vaArg(*Fake, *ap);
+                if source.kind == "fd" and (slice.endsWith(source.text, ".wmv") or slice.endsWith(source.text, ".bin")) {
+                    gOut.print("  the probe cannot read the asset {}\n", source.text);
+                    gThrown = keep(Fake{ kind = "java/io/IOException" });
+                } else if source.kind == "fd" {
+                    offset := @vaArg(i64, *ap);
+                    gOut.print("  the probe reads the asset {} at {}, {} bytes\n", source.text, offset, @vaArg(i64, *ap));
+                } else {
+                    gOut.print("  the probe reads {}\n", source.text);
+                }
+            } else if name == "release" {
+                gOut.print("  the probe lets go of its extractor\n");
+            }
+            return;
+        }
+        if self.kind == "asset" {
+            gOpenAssets -= 1;
+            gOut.print("  the asset {} closes\n", self.text);
+            return;
+        }
+        if self.kind != "player" { return; }
+        if slice.startsWith(name, "setOn") {
+            gOut.print("  player {}: {} to the {}\n", self.number, name, @vaArg(*Fake, *ap).kind);
+        } else if name == "setDataSource" {
+            source := @vaArg(*Fake, *ap);
+            if source.kind == "fd" and slice.endsWith(source.text, ".bin") {
+                gOut.print("  player {} cannot read the asset {}\n", self.number, source.text);
+                gThrown = keep(Fake{ kind = "java/io/IOException" });
+            } else if source.kind == "fd" {
+                offset := @vaArg(i64, *ap);
+                gOut.print("  player {} reads the asset {} at {}, {} bytes\n", self.number, source.text, offset, @vaArg(i64, *ap));
+            } else {
+                gOut.print("  player {} reads {}\n", self.number, source.text);
+            }
+        } else if name == "setSurface" {
+            gOut.print("  player {} renders into the {}\n", self.number, @vaArg(*Fake, *ap).text);
+        } else if name == "seekTo" {
+            ms := @vaArg(i64, *ap);
+            self.at = ms as i32;
+            gOut.print("  player {} seeks to {} ms, mode {}\n", self.number, ms, @vaArg(i32, *ap));
+        } else if name == "setVolume" {
+            left := @vaArg(f64, *ap);
+            gOut.print("  player {} sets its volume to {} and {}\n", self.number, left, @vaArg(f64, *ap));
+        } else {
+            gOut.print("  player {}: {}\n", self.number, name);
+        }
+    }
+
+    // An image of the reader: planes of YUV 4:2:0, `width` by `height`
+    // pixels, with chroma `step` bytes apart.
+    FakeImage :: struct {
+        width: i32;
+        height: i32;
+        step: i32;
+        y: [*]u8;
+        u: [*]u8;
+        v: [*]u8;
+    }
+
+    fakeReaderNew :: (width: i32, height: i32, format: i32, maxImages: i32, reader: **void) -> i32 @abi(.c) {
+        gReaders += 1;
+        reader.* = keep(Fake{ kind = "reader", number = gReaders });
+        0
+    }
+
+    fakeReaderWindow :: (reader: *void, window: **void) -> i32 @abi(.c) {
+        window.* = keep(Fake{ kind = "window", held = reader as *Fake });
+        0
+    }
+
+    fakeReaderLatest :: (reader: *void, image: **void) -> i32 @abi(.c) {
+        next := gImage ?? return -30001;
+        gImage = null;
+        image.* = next;
+        0
+    }
+
+    fakeReaderDelete :: (reader: *void) @abi(.c) { gOut.print("  reader {} is deleted\n", (reader as *Fake).number); }
+    fakeImageDelete :: (image: *void) @abi(.c) { }
+    fakeImageWidth :: (image: *void, width: *i32) -> i32 @abi(.c) { width.* = (image as *FakeImage).width; 0 }
+    fakeImageHeight :: (image: *void, height: *i32) -> i32 @abi(.c) { height.* = (image as *FakeImage).height; 0 }
+    fakeImageCrop :: (image: *void, rect: *AndroidImageCrop) -> i32 @abi(.c) {
+        rect.* = AndroidImageCrop{ left = 0, top = 0, right = 0, bottom = 0 };
+        0
+    }
+
+    fakeRowStride :: (image: *void, plane: i32, stride: *i32) -> i32 @abi(.c) {
+        i := image as *FakeImage;
+        stride.* = if plane == 0 then i.width else i.width / 2 * i.step;
+        0
+    }
+
+    fakePixelStride :: (image: *void, plane: i32, stride: *i32) -> i32 @abi(.c) {
+        stride.* = if plane == 0 then 1 else (image as *FakeImage).step;
+        0
+    }
+
+    fakePlaneData :: (image: *void, plane: i32, data: *[*]u8, length: *i32) -> i32 @abi(.c) {
+        i := image as *FakeImage;
+        data.* = if plane == 0 then i.y else if plane == 1 then i.u else i.v;
+        length.* = 0;
+        0
+    }
+
+    fakeToSurface :: (env: *void, window: *void) -> *void @abi(.c) {
+        keep(Fake{ kind = "surface", text = format("surface of reader {}", (window as *Fake).held?!.number) })
+    }
+
+    install :: () -> *void {
+        gTable[6] = @reinterpret(*void, fakeFindClass);
+        gTable[15] = @reinterpret(*void, fakeExceptionOccurred);
+        gTable[17] = @reinterpret(*void, fakeExceptionClear);
+        gTable[19] = @reinterpret(*void, fakePushFrame);
+        gTable[20] = @reinterpret(*void, fakePopFrame);
+        gTable[21] = @reinterpret(*void, fakeRef);
+        gTable[22] = @reinterpret(*void, fakeDropRef);
+        gTable[23] = @reinterpret(*void, fakeDropRef);
+        gTable[24] = @reinterpret(*void, fakeIsSame);
+        gTable[28] = @reinterpret(*void, fakeNewObject);
+        gTable[31] = @reinterpret(*void, fakeObjectClass);
+        gTable[33] = @reinterpret(*void, fakeMethodId);
+        gTable[34] = @reinterpret(*void, fakeCallObjectMethod);
+        gTable[37] = @reinterpret(*void, fakeCallBooleanMethod);
+        gTable[49] = @reinterpret(*void, fakeCallIntMethod);
+        gTable[52] = @reinterpret(*void, fakeCallLongMethod);
+        gTable[61] = @reinterpret(*void, fakeCallVoidMethod);
+        gTable[144] = @reinterpret(*void, fakeFieldId);
+        gTable[150] = @reinterpret(*void, fakeStaticIntField);
+        gTable[163] = @reinterpret(*void, fakeNewString);
+        gTable[164] = @reinterpret(*void, fakeGetStringLength);
+        gTable[219] = @reinterpret(*void, fakeGetJavaVm);
+        gTable[220] = @reinterpret(*void, fakeGetStringRegion);
+        gTable[228] = @reinterpret(*void, fakeExceptionCheck);
+        gTablePtr = (*gTable[0]) as *void;
+        gVmTable[4] = @reinterpret(*void, fakeAttach);
+        gVmTable[5] = @reinterpret(*void, fakeDetach);
+        gVmPtr = (*gVmTable[0]) as *void;
+
+        program := c.dlopen(null, c.RTLD_NOW)?!;
+        gPrepared = c.dlsym(program, "Java_co_swipelab_sx_SxMediaListener_sx_1onPrepared")?!;
+        gCompleted = c.dlsym(program, "Java_co_swipelab_sx_SxMediaListener_sx_1onCompletion")?!;
+        gFailed = c.dlsym(program, "Java_co_swipelab_sx_SxMediaListener_sx_1onError")?!;
+        gSought = c.dlsym(program, "Java_co_swipelab_sx_SxMediaListener_sx_1onSeekComplete")?!;
+        gInfo = c.dlsym(program, "Java_co_swipelab_sx_SxMediaListener_sx_1onInfo")?!;
+        gSized = c.dlsym(program, "Java_co_swipelab_sx_SxMediaListener_sx_1onVideoSizeChanged")?!;
+        env()
+    }
+
+    // Sends what the fakes print to `out`, and gives `plat` the listener and
+    // the reader of the fakes. Answers the JNIEnv of the fakes.
+    start :: (out: *test.Golden, plat: *AndroidPlatform) -> *void {
+        androidStubs.reset();
+        gOut = out;
+        gPlayers = .{};
+        gReaders = 0;
+        gImage = null;
+        gThrown = null;
+        gOpenAssets = 0;
+        gProbeGo.store(0, .release);
+        e := install();
+        plat.wakeFd = androidStubs.WAKE_FD;
+        plat.mediaListener = *gListener;
+        plat.mediaNdkTried = true;
+        plat.mediaNdk = AndroidMediaNdk{
+            readerNew = fakeReaderNew,
+            readerWindow = fakeReaderWindow,
+            readerLatest = fakeReaderLatest,
+            readerDelete = fakeReaderDelete,
+            imageDelete = fakeImageDelete,
+            imageWidth = fakeImageWidth,
+            imageHeight = fakeImageHeight,
+            imageCrop = fakeImageCrop,
+            planeRowStride = fakeRowStride,
+            planePixelStride = fakePixelStride,
+            planeData = fakePlaneData,
+            windowToSurface = fakeToSurface,
+        };
+        gAndroidPlat = plat;
+        e
+    }
+
+    stop :: () {
+        gOut = null;
+        gAndroidPlat = null;
+        androidStubs.reset();
+    }
+
+    // The UI thread at a wake: it runs what the render thread asked.
+    serve :: (plat: *AndroidPlatform, what: string) {
+        gOut.print("{}:\n", what);
+        push .{ jni = env() } { sxAndroidServeMedia(plat, (*gSurfaceView) as *void as *JView); }
+    }
+
+    // Lets the probe of `p` run, and waits until it ends.
+    probe :: (plat: *AndroidPlatform, p: *AndroidMediaPlayer) {
+        gOut.print("the probe of the player runs:\n");
+        gProbeGo.store(1, .release);
+        while true {
+            c.pthread_mutex_lock(*plat.mediaMutex);
+            probing := p.probing;
+            c.pthread_mutex_unlock(*plat.mediaMutex);
+            if !probing { break; }
+            c.usleep(1000);
+        }
+        gProbeGo.store(0, .release);
+    }
+
+    said :: (p: *AndroidMediaPlayer) {
+        s := (p as MediaPlayer).mediaState();
+        duration := "no duration";
+        if d := s.duration { duration = format("{} s long", d); }
+        size := "no picture";
+        if v := s.videoSize { size = format("{} by {}", v.width, v.height); }
+        gOut.print("the player says: {}, at {} hundredths of a second, {}, {}{}{}{}, {}\n", s.phase, (s.time * 100.0 + 0.5) as i64, duration,
+            if s.playing then "plays" else "pauses", if s.waiting then ", waits" else "", if s.ended then ", ended" else "", if s.muted then ", muted" else "", size);
+    }
+
+    // Android calls the listener of the shell with the player `mp`.
+    prepared :: (mp: *Fake) {
+        gOut.print("player {} is prepared\n", mp.number);
+        (gPrepared as PlayerMethod)(env(), *gListener, mp);
+    }
+
+    sought :: (mp: *Fake) {
+        gOut.print("a seek of player {} is done\n", mp.number);
+        (gSought as PlayerMethod)(env(), *gListener, mp);
+    }
+
+    sized :: (mp: *Fake, width: i32, height: i32) {
+        gOut.print("player {} shows its picture at {} by {}\n", mp.number, width, height);
+        (gSized as SizeMethod)(env(), *gListener, mp, width, height);
+    }
+
+    completed :: (mp: *Fake) {
+        gOut.print("player {} played to its end\n", mp.number);
+        (gCompleted as PlayerMethod)(env(), *gListener, mp);
+    }
+
+    info :: (mp: *Fake, what: i32) {
+        gOut.print("player {} says info {}\n", mp.number, what);
+        (gInfo as AnswerMethod)(env(), *gListener, mp, what, 0);
+    }
+
+    failed :: (mp: *Fake) {
+        gOut.print("player {} fails\n", mp.number);
+        handled := (gFailed as AnswerMethod)(env(), *gListener, mp, 1, -1004);
+        gOut.print("  the listener {} the error\n", if handled != 0 then "handles" else "does not handle");
+    }
+
+    // The RGBA pixels of `b`, a row on each line.
+    picture :: (b: *Bitmap) {
+        gOut.print("the picture is {} by {} pixels:\n", b.width, b.height);
+        for y in 0..b.height {
+            gOut.print(" ");
+            for x in 0..b.width {
+                at := (y * b.width + x) * 4;
+                gOut.print(" {},{},{}", b.pixels[at], b.pixels[at + 1], b.pixels[at + 2]);
+            }
+            gOut.print("\n");
+        }
+    }
+}
+
+@test("an Android media player prepares, seeks, plays, gives turned frames, ends and closes") {
+    arena := mem.Arena.init(8 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        g := test.Golden.init();
+        defer g.deinit();
+        plat := AndroidPlatform{};
+        mediaTest.start(*g, *plat);
+        defer mediaTest.stop();
+
+        clip := AndroidMediaPlayer.open(*plat, "assets/clip.mp4")?!;
+        try test.expect(AndroidMediaPlayer.open(*plat, "") == null);
+        mediaTest.said(clip);
+        (clip as MediaPlayer).seek(1.25);
+        (clip as MediaPlayer).play();
+        g.print("the app seeks to 1.25 s and plays before the player is ready\n");
+        mediaTest.serve(*plat, "the UI thread makes the player");
+        mediaTest.probe(*plat, clip);
+        mp := mediaTest.gPlayers.items[0];
+        mp.width = 48;
+        mp.height = 64;
+        mediaTest.prepared(mp);
+        mediaTest.said(clip);
+
+        (clip as MediaPlayer).seek(0.5);
+        (clip as MediaPlayer).seek(1.0);
+        mediaTest.serve(*plat, "the app seeks to 0.5 s and then to 1 s while the first seek runs");
+        mediaTest.sought(mp);
+        mediaTest.said(clip);
+        mediaTest.sought(mp);
+        mediaTest.said(clip);
+
+        mediaTest.info(mp, ANDROID_MEDIA_INFO_BUFFERING_START);
+        mediaTest.said(clip);
+        mediaTest.info(mp, ANDROID_MEDIA_INFO_BUFFERING_END);
+        mp.at = 1400;
+        mediaTest.serve(*plat, "a state that the render thread read asks the UI thread for the position");
+
+        // A frame of 4 by 2 pixels in planes of YUV 4:2:0 with one chroma
+        // sample for each half: red on the left and blue on the right, the
+        // studio range of BT.601. The track turns it 90 degrees clockwise.
+        ys : [8]u8 = .[81, 81, 41, 41, 81, 81, 41, 41];
+        us : [2]u8 = .[90, 240];
+        vs : [2]u8 = .[240, 110];
+        image := mediaTest.FakeImage{ width = 4, height = 2, step = 1, y = ys.ptr, u = us.ptr, v = vs.ptr };
+        mediaTest.gImage = *image;
+        mediaTest.picture((clip as MediaPlayer).videoFrame()?!);
+        first := clip.frame?!.id;
+        try test.expect((clip as MediaPlayer).videoFrame()?!.id == first);
+
+        // The same frame with the chroma samples of each plane two bytes
+        // apart, as a semi-planar buffer gives them.
+        uv : [4]u8 = .[90, 240, 240, 110];
+        shared := mediaTest.FakeImage{ width = 4, height = 2, step = 2, y = ys.ptr, u = uv.ptr, v = *uv[1] };
+        mediaTest.gImage = *shared;
+        mediaTest.picture((clip as MediaPlayer).videoFrame()?!);
+        try test.expect(clip.frame?!.id != first);
+
+        mediaTest.sized(mp, 96, 128);
+        mediaTest.completed(mp);
+        mediaTest.said(clip);
+        (clip as MediaPlayer).play();
+        (clip as MediaPlayer).setMuted(true);
+        mediaTest.serve(*plat, "the app plays the ended player again, muted");
+        mediaTest.sought(mp);
+        mediaTest.said(clip);
+        mediaTest.failed(mp);
+        mediaTest.said(clip);
+
+        clip.close();
+        mediaTest.serve(*plat, "the app closes the player");
+        try test.expectEqual(plat.mediaPlayers.len, 0);
+        try g.expect("expected/android_media_players.txt");
+    }
+}
+
+@test("an Android media player reads a URL as it is") {
+    arena := mem.Arena.init(8 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        g := test.Golden.init();
+        defer g.deinit();
+        plat := AndroidPlatform{};
+        mediaTest.start(*g, *plat);
+        defer mediaTest.stop();
+        tone := AndroidMediaPlayer.open(*plat, "https://example.com/note.ogg")?!;
+        mediaTest.serve(*plat, "the UI thread makes the player of a URL");
+        mediaTest.probe(*plat, tone);
+        mp := mediaTest.gPlayers.items[0];
+        mediaTest.prepared(mp);
+        mediaTest.said(tone);
+        tone.close();
+        mediaTest.serve(*plat, "the app closes the player");
+        try g.expect("expected/android_media_player_of_a_url.txt");
+    }
+}
+
+// A frame of 4 by 4 pixels in four blocks of 2 by 2, which each hold one
+// chroma sample: red at the top left, blue at the top right, green at the
+// bottom left and white at the bottom right, the studio range of BT.601.
+@test("an Android media frame turns by each count of quarter turns clockwise") {
+    arena := mem.Arena.init(1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        g := test.Golden.init();
+        defer g.deinit();
+        plat := AndroidPlatform{};
+        mediaTest.start(*g, *plat);
+        defer mediaTest.stop();
+        ys : [16]u8 = .[81, 81, 41, 41, 81, 81, 41, 41, 145, 145, 235, 235, 145, 145, 235, 235];
+        us : [4]u8 = .[90, 240, 54, 128];
+        vs : [4]u8 = .[240, 110, 34, 128];
+        image := mediaTest.FakeImage{ width = 4, height = 4, step = 1, y = ys.ptr, u = us.ptr, v = vs.ptr };
+        p := AndroidMediaPlayer{ plat = *plat, source = .path(""), alloc = context.allocator, asks = .{} };
+        for turns in 0..4 {
+            p.take(plat.mediaNdk?!, *image, turns);
+            g.print("{} quarter turns: ", turns);
+            mediaTest.picture(p.frame?!);
+        }
+        try g.expect("expected/android_media_frame_turns.txt");
+    }
+}
+
+@test("an Android media player closes an asset that it or its probe cannot read") {
+    arena := mem.Arena.init(8 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        g := test.Golden.init();
+        defer g.deinit();
+        plat := AndroidPlatform{};
+        mediaTest.start(*g, *plat);
+        defer mediaTest.stop();
+        noise := AndroidMediaPlayer.open(*plat, "assets/noise.wmv")?!;
+        mediaTest.serve(*plat, "the UI thread makes the player of an asset that the probe cannot read");
+        mediaTest.probe(*plat, noise);
+        junk := AndroidMediaPlayer.open(*plat, "assets/junk.bin")?!;
+        mediaTest.serve(*plat, "the UI thread makes the player of an asset that it cannot read");
+        mediaTest.said(junk);
+        try test.expectEqual(mediaTest.gOpenAssets, 0);
+        noise.close();
+        junk.close();
+        mediaTest.serve(*plat, "the app closes the players");
+        try g.expect("expected/android_media_unreadable_assets.txt");
+    }
+}

@@ -1,0 +1,864 @@
+// A Redis client over RESP3 and RESP2, on the sockets of `context.io`.
+// Under `io.Evented` a wait for the server parks the fiber of the caller,
+// and under `io.Threaded` it blocks its thread.
+//
+//     db := try redis.Pool.connect(.{ url = "redis://127.0.0.1:6379" });
+//     try db.set("item:7", text, 1000);       // a TTL of 1000 ms
+//     if v := try db.get("item:7") { ... }    // a copy in context.allocator
+//     n := try db.del("item:7");              // the count of keys removed
+//
+//     p := try db.pipeline();                 // the commands go in one write
+//     p.get("a");
+//     p.set("b", "2", null);
+//     while r := p.next() { ... }             // the replies, in order
+//     if e := p.err { ... }
+//     p.close();
+//
+// A connection opens with `HELLO 3` (with `AUTH` for a password of the
+// URL) and speaks RESP3. Where the server refuses HELLO, the connection
+// speaks RESP2 and sends AUTH for the password. A database of the URL other
+// than 0 goes in a SELECT. The reader decodes each type of RESP2 and RESP3,
+// and skips attributes and out-of-band pushes. The text of a reply is a
+// view of the read buffer of its connection, with no copy: it is valid
+// until the next value of that connection is read.
+//
+// The pool has one shard for each worker of the `.pinned` core of the
+// caller of `connect` (one where there is none). A shard holds at most its
+// part of `maxConns` connections, and a task takes a connection of the
+// shard of its own worker. On a `.pinned` core the pool is thus used only
+// from its workers, and each shard by one worker, with no lock. A task that
+// finds every connection of its shard in use waits for one. A connection
+// opens on its first use, with the `context.allocator` that was current at
+// `connect`.
+redis :: scope {
+    @import "modules/std/core.sx";
+    @import "modules/std/mem.sx";
+    @import "modules/std/list.sx";
+    @import "modules/std/c.sx";
+    @import "modules/std/posix.sx";
+    @import "modules/std/socket.sx";
+    @import "modules/std/io.sx";
+    @import "modules/std/strconv.sx";
+    @import "modules/std/encoding.sx";
+    @import "modules/std/time.sx";
+    private evm :: @import "modules/std/evented.sx";
+
+    Error :: error {
+        // The URL does not parse.
+        Url;
+        // The host has no address, no address of it took the connection, or
+        // the connect timed out.
+        Connect;
+        // The server refused the user or the password.
+        Auth;
+        // The connection closed or failed.
+        Closed;
+        // The server sent bytes that are not RESP, or a reply of a type that
+        // the command does not give.
+        Protocol;
+        // The server answered the command with an error reply.
+        Server;
+        Canceled;
+    }
+
+    // One RESP value. The text of a value is a view of the read buffer of
+    // the connection.
+    Reply :: enum {
+        // A null of RESP3, or a null bulk string or null array of RESP2.
+        nil;
+        simple: string;
+        // A simple or a blob error, such as "ERR unknown command".
+        err: string;
+        integer: i64;
+        bulk: string;
+        // The text of a verbatim string, after its format ("txt:").
+        verbatim: string;
+        double: f64;
+        boolean: bool;
+        // The decimal text of a big number.
+        big: string;
+        // An aggregate, and the count of its elements, which come after it.
+        array: i64;
+        set: i64;
+        // A map, and the count of its entries: a key and a value for each.
+        map: i64;
+    }
+
+    Config :: struct {
+        // redis://[[user]:password@]host[:port][/db]
+        url: string;
+        maxConns: i64 = 16;
+        connectTimeoutMs: i64 = 10000;
+    }
+
+    Conn :: struct {
+        fd: i32;
+        shard: *Shard;
+        alloc: Allocator;
+        rbuf: []u8;
+        rpos: i64 = 0;
+        rend: i64 = 0;
+        wbuf: List(u8) = .{};
+
+        // Closes the socket and frees the buffers.
+        deinit :: (self: *Conn) {
+            c.close(self.fd);
+            mem.free(self.alloc, self.rbuf);
+            self.wbuf.deinit();
+        }
+    }
+
+    // The connections of one worker. Where one worker has the shard, it
+    // takes no lock: its fibers switch only where one parks, and a waiter
+    // parks on `word`. Where several threads share it, `mu` guards it.
+    Shard :: struct {
+        locked: bool = true;
+        mu: io.Mutex = .{};
+        word: u32 = 0;
+        waiters: i64 = 0;
+        idle: List(*Conn) = .{};
+        open: i64 = 0;
+        cap: i64 = 1;
+
+        enter :: (self: *Shard) { if self.locked { self.mu.lockUncancelable(); } }
+
+        leave :: (self: *Shard) { if self.locked { self.mu.unlock(); } }
+
+        // Waits in the shard for a `wake`. False where the task was canceled.
+        wait :: (self: *Shard) -> bool {
+            w := @atomicLoad(u32, *self.word, .acquire);
+            self.waiters += 1;
+            self.leave();
+            r := context.io.futexWait(*self.word, w, .none);
+            self.enter();
+            self.waiters -= 1;
+            r catch {
+                self.wake();
+                return false;
+            };
+            true
+        }
+
+        // Wakes a waiter: a connection came back or closed.
+        wake :: (self: *Shard) {
+            if self.waiters == 0 { return; }
+            _ = @atomicFetchAdd(u32, *self.word, 1, .release);
+            context.io.futexWake(*self.word, 1);
+        }
+    }
+
+    Pool :: struct {
+        host: string = "";
+        port: i64 = 6379;
+        user: ?string = null;
+        password: ?string = null;
+        db: i64 = 0;
+        connectTimeoutMs: i64 = 10000;
+        // The addresses of `host`, which `connect` resolves.
+        addrs: []socket.Addr = .[];
+        alloc: Allocator;
+        shards: []Shard = .[];
+
+        // A pool of at most `cfg.maxConns` connections to the server of
+        // `cfg.url`. It resolves the host, and opens no connection.
+        connect :: (cfg: Config) -> (*Pool, !Error) {
+            a := context.allocator;
+            p := mem.create(a, Pool);
+            p.* = Pool{ alloc = a, connectTimeoutMs = cfg.connectTimeoutMs };
+            if !parseUrl(p, cfg.url) {
+                freeText(p);
+                mem.free(a, p);
+                raise .Url;
+            }
+            found, re := socket.resolve(p.host, p.port);
+            if re {
+                freeText(p);
+                mem.free(a, p);
+                raise .Connect;
+            }
+            p.addrs = mem.clone(a, found);
+            mem.free(context.allocator, found);
+            n : i64 = 1;
+            locked := true;
+            if core := evm.evented.activeCore() {
+                n = core.workerCount;
+                locked = false;
+            }
+            total := if cfg.maxConns < 1 then 1 else cfg.maxConns;
+            if n > total {
+                n = total;
+                locked = true;
+            }
+            p.shards = mem.alloc(a, Shard, n);
+            for i in 0..n {
+                part := total / n;
+                if i < total % n { part += 1; }
+                p.shards[i] = Shard{ cap = part, locked = locked };
+                p.shards[i].idle = List(*Conn){ allocator = a };
+            }
+            p
+        }
+
+        // Closes the idle connections and frees the pool. No connection
+        // may be in use.
+        close :: (self: *Pool) {
+            for *sh in self.shards {
+                for cn in sh.idle.items { closeConn(cn); }
+                sh.idle.deinit();
+            }
+            a := self.alloc;
+            mem.free(a, self.shards);
+            mem.free(a, self.addrs);
+            freeText(self);
+            mem.free(a, self);
+        }
+
+        // The value of `key`, copied to `context.allocator`, or null where
+        // the server has no such key.
+        get :: (self: *Pool, key: string) -> (?string, !Error) {
+            cn := try acquire(self);
+            putCommand(*cn.wbuf, .["GET", key]);
+            r := try exchange(self, cn);
+            out : ?string = null;
+            match r {
+                case .bulk: |v| { out = mem.clone(context.allocator, v); }
+                case .nil: {}
+                case .err: {
+                    release(self, cn, false);
+                    raise .Server;
+                }
+                else: {
+                    release(self, cn, true);
+                    raise .Protocol;
+                }
+            }
+            release(self, cn, false);
+            out
+        }
+
+        // Sets `key` to `value`, which expires after `ttlMs` where it is not
+        // null.
+        set :: (self: *Pool, key: string, value: []u8, ttlMs: ?i64) -> !Error {
+            cn := try acquire(self);
+            putSet(*cn.wbuf, key, value, ttlMs);
+            r := try exchange(self, cn);
+            match r {
+                case .simple: {}
+                case .err: {
+                    release(self, cn, false);
+                    raise .Server;
+                }
+                else: {
+                    release(self, cn, true);
+                    raise .Protocol;
+                }
+            }
+            release(self, cn, false);
+        }
+
+        // Removes `key`, and gives the count of the keys that the server
+        // removed.
+        del :: (self: *Pool, key: string) -> (i64, !Error) {
+            cn := try acquire(self);
+            putCommand(*cn.wbuf, .["DEL", key]);
+            r := try exchange(self, cn);
+            n : i64 = 0;
+            match r {
+                case .integer: |v| { n = v; }
+                case .err: {
+                    release(self, cn, false);
+                    raise .Server;
+                }
+                else: {
+                    release(self, cn, true);
+                    raise .Protocol;
+                }
+            }
+            release(self, cn, false);
+            n
+        }
+
+        // A pipeline on one connection: its commands go out in one write,
+        // and their replies come back in order.
+        pipeline :: (self: *Pool) -> (Pipeline, !Error) {
+            cn := try acquire(self);
+            cn.wbuf.clear();
+            Pipeline{ pool = self, conn = cn }
+        }
+    }
+
+    // The commands of `Pool.pipeline`. Add each command, then take the reply
+    // of each with `next`, in the order of the calls, and `close`. The
+    // elements of an aggregate reply come from `item`, depth first.
+    Pipeline :: struct {
+        pool: *Pool;
+        conn: ?*Conn = null;
+        // The failure that ended the replies.
+        err: ?Error = null;
+        queued: i64 = 0;
+        taken: i64 = 0;
+        // The count of the elements of the aggregate replies that the caller
+        // did not read.
+        pending: i64 = 0;
+        sent: bool = false;
+
+        command :: (self: *Pipeline, args: []string) {
+            cn := self.conn ?? { return; };
+            putCommand(*cn.wbuf, args);
+            self.queued += 1;
+        }
+
+        get :: (self: *Pipeline, key: string) { self.command(.["GET", key]); }
+
+        set :: (self: *Pipeline, key: string, value: []u8, ttlMs: ?i64) {
+            cn := self.conn ?? { return; };
+            putSet(*cn.wbuf, key, value, ttlMs);
+            self.queued += 1;
+        }
+
+        del :: (self: *Pipeline, key: string) { self.command(.["DEL", key]); }
+
+        // The reply of the next command, or null after the last one or where
+        // the connection failed: `err` tells it. It skips the elements of the
+        // reply before it that the caller did not read.
+        next :: (self: *Pipeline) -> ?Reply {
+            cn := self.conn ?? { return null; };
+            if !self.sent {
+                self.sent = true;
+                if !writeAll(cn) {
+                    stop(self, .Closed);
+                    return null;
+                }
+            }
+            if self.taken == self.queued { return null; }
+            if self.pending > 0 {
+                skip(cn, self.pending) catch |e| {
+                    stop(self, e);
+                    return null;
+                };
+                self.pending = 0;
+            }
+            r, e := readReply(cn);
+            if e {
+                stop(self, e);
+                return null;
+            }
+            self.taken += 1;
+            self.pending = width(r);
+            r
+        }
+
+        // The next element of the aggregate replies that `next` gave, or null
+        // where none is left or where the connection failed.
+        item :: (self: *Pipeline) -> ?Reply {
+            cn := self.conn ?? { return null; };
+            if self.pending == 0 { return null; }
+            r, e := readValue(cn, false);
+            if e {
+                stop(self, e);
+                return null;
+            }
+            self.pending += width(r) - 1;
+            r
+        }
+
+        // Reads the replies that the caller did not read, and gives the
+        // connection back.
+        close :: (self: *Pipeline) {
+            if !self.sent {
+                if cn := self.conn {
+                    cn.wbuf.clear();
+                    release(self.pool, cn, false);
+                    self.conn = null;
+                }
+                return;
+            }
+            while self.conn != null and self.taken < self.queued { _ = self.next(); }
+            cn := self.conn ?? { return; };
+            if self.pending > 0 {
+                skip(cn, self.pending) catch |e| {
+                    stop(self, e);
+                    return;
+                };
+                self.pending = 0;
+            }
+            release(self.pool, cn, false);
+            self.conn = null;
+        }
+    }
+
+    // Ends the replies of `p` with `e`, and closes its connection.
+    private stop :: (p: *Pipeline, e: Error) {
+        p.err = e;
+        if cn := p.conn {
+            release(p.pool, cn, true);
+            p.conn = null;
+        }
+    }
+
+    // The count of the elements that come after the reply `r`.
+    width :: (r: Reply) -> i64 {
+        return match r {
+            case .array: |n| n;
+            case .set: |n| n;
+            case .map: |n| 2 * n;
+            else: 0;
+        };
+    }
+
+    // Writes the commands of the write buffer of `cn` and reads one reply.
+    // A failure closes the connection.
+    private exchange :: (p: *Pool, cn: *Conn) -> (Reply, !Error) {
+        if !writeAll(cn) {
+            release(p, cn, true);
+            raise .Closed;
+        }
+        r, e := readReply(cn);
+        if e {
+            release(p, cn, true);
+            raise e;
+        }
+        r
+    }
+
+    private shardOf :: (p: *Pool) -> *Shard {
+        i : i64 = 0;
+        if w := evm.evented.currentWorkerIndex() { i = w % p.shards.len; }
+        *p.shards[i]
+    }
+
+    private acquire :: (p: *Pool) -> (*Conn, !Error) {
+        sh := shardOf(p);
+        sh.enter();
+        while true {
+            if cn := sh.idle.pop() {
+                sh.leave();
+                cn.wbuf.clear();
+                return cn;
+            }
+            if sh.open < sh.cap {
+                sh.open += 1;
+                sh.leave();
+                cn, e := openConn(p, sh);
+                if e {
+                    sh.enter();
+                    sh.open -= 1;
+                    sh.wake();
+                    sh.leave();
+                    raise e;
+                }
+                return cn;
+            }
+            if !sh.wait() {
+                sh.leave();
+                raise .Canceled;
+            }
+        }
+        raise .Closed;
+    }
+
+    private release :: (p: *Pool, cn: *Conn, broken: bool) {
+        sh := cn.shard;
+        sh.enter();
+        if broken {
+            sh.open -= 1;
+        } else {
+            sh.idle.append(cn);
+        }
+        sh.wake();
+        sh.leave();
+        if broken { closeConn(cn); }
+    }
+
+    private closeConn :: (cn: *Conn) {
+        cn.deinit();
+        mem.free(cn.alloc, cn);
+    }
+
+    private openConn :: (p: *Pool, sh: *Shard) -> (*Conn, !Error) {
+        a := p.alloc;
+        end : ?i64 = null;
+        if p.connectTimeoutMs > 0 { end = time.monoNs() + p.connectTimeoutMs * 1000000; }
+        connected : ?i32 = null;
+        for *ad in p.addrs {
+            if connected == null {
+                s, e := context.io.netConnectIp(ad, .{ timeout = io.untilNs(end) });
+                if !e { connected = s.handle as i32; }
+            }
+        }
+        fd := connected ?? { raise .Connect; };
+        if !socket.setNoSigpipe(fd) or !socket.setNonblocking(fd) or !socket.setNoDelay(fd) {
+            c.close(fd);
+            raise .Connect;
+        }
+        cn := mem.create(a, Conn);
+        cn.* = Conn{ fd = fd, shard = sh, alloc = a, rbuf = mem.alloc(a, u8, 16384) };
+        cn.wbuf = List(u8){ allocator = a };
+        hello(p, cn) catch |e| {
+            closeConn(cn);
+            raise e;
+        };
+        cn
+    }
+
+    // HELLO 3, then AUTH where the server refused HELLO, then SELECT.
+    hello :: (p: *Pool, cn: *Conn) -> !Error {
+        b := *cn.wbuf;
+        b.clear();
+        if pw := p.password {
+            putCommand(b, .["HELLO", "3", "AUTH", p.user ?? "default", pw]);
+        } else {
+            putCommand(b, .["HELLO", "3"]);
+        }
+        if !writeAll(cn) { raise .Closed; }
+        r := try readReply(cn);
+        match r {
+            case .map: |n| { try skip(cn, 2 * n); }
+            case .err: |text| {
+                if !startsWith(text, "ERR unknown command") and !startsWith(text, "NOPROTO") { raise .Auth; }
+                if pw := p.password {
+                    if u := p.user {
+                        putCommand(b, .["AUTH", u, pw]);
+                    } else {
+                        putCommand(b, .["AUTH", pw]);
+                    }
+                    if !writeAll(cn) { raise .Closed; }
+                    a := try readReply(cn);
+                    match a {
+                        case .simple: {}
+                        case .err: raise .Auth;
+                        else: raise .Protocol;
+                    }
+                }
+            }
+            else: raise .Protocol;
+        }
+        if p.db != 0 {
+            digits : [24]u8 = ---;
+            putCommand(b, .["SELECT", strconv.formatInt(digits[..], p.db)?!]);
+            if !writeAll(cn) { raise .Closed; }
+            s := try readReply(cn);
+            match s {
+                case .simple: {}
+                case .err: raise .Server;
+                else: raise .Protocol;
+            }
+        }
+    }
+
+    private startsWith :: (s: []u8, prefix: string) -> bool => s.len >= prefix.len and s[0 .. prefix.len] == prefix;
+
+    // A command as a RESP array of bulk strings.
+    putCommand :: (b: *List(u8), args: []string) {
+        putHead(b, '*', args.len);
+        for a in args { putBulk(b, a); }
+    }
+
+    // SET key value, and PX ttlMs where `ttlMs` is not null.
+    putSet :: (b: *List(u8), key: string, value: []u8, ttlMs: ?i64) {
+        if ms := ttlMs {
+            digits : [24]u8 = ---;
+            putHead(b, '*', 5);
+            putBulk(b, "SET");
+            putBulk(b, key);
+            putBulk(b, value);
+            putBulk(b, "PX");
+            putBulk(b, strconv.formatInt(digits[..], ms)?!);
+        } else {
+            putHead(b, '*', 3);
+            putBulk(b, "SET");
+            putBulk(b, key);
+            putBulk(b, value);
+        }
+    }
+
+    private putHead :: (b: *List(u8), t: u8, n: i64) {
+        digits : [24]u8 = ---;
+        b.append(t);
+        putBytes(b, strconv.formatInt(digits[..], n)?!);
+        b.append('\r');
+        b.append('\n');
+    }
+
+    private putBulk :: (b: *List(u8), s: []u8) {
+        putHead(b, '$', s.len);
+        putBytes(b, s);
+        b.append('\r');
+        b.append('\n');
+    }
+
+    private putBytes :: (b: *List(u8), s: []u8) {
+        if s.len == 0 { return; }
+        at := b.len;
+        b.ensureCapacity(at + s.len);
+        b.len = at + s.len;
+        @memcpy(*b.items[at], s.ptr, s.len);
+    }
+
+    // The reply to a command: the next value of `cn`, after the pushes
+    // before it.
+    readReply :: (cn: *Conn) -> (Reply, !Error) {
+        r := try readValue(cn, true);
+        r
+    }
+
+    // The next value of `cn`, after the attributes before it. A push before
+    // it is skipped where `top`, and is a protocol error inside an
+    // aggregate.
+    readValue :: (cn: *Conn, top: bool) -> (Reply, !Error) {
+        while true {
+            line := try readLine(cn);
+            if line.len == 0 { raise .Protocol; }
+            t := line[0];
+            v := line[1 ..];
+            if t == '+' { return .simple(v); }
+            if t == '-' { return .err(v); }
+            if t == ':' {
+                n := try intOf(v);
+                return .integer(n);
+            }
+            if t == '_' {
+                if v.len != 0 { raise .Protocol; }
+                return .nil;
+            }
+            if t == '#' {
+                if v == "t" { return .boolean(true); }
+                if v == "f" { return .boolean(false); }
+                raise .Protocol;
+            }
+            if t == ',' {
+                d := try doubleOf(v);
+                return .double(d);
+            }
+            if t == '(' { return .big(v); }
+            if t == '$' or t == '!' or t == '=' {
+                n := try intOf(v);
+                if n == -1 and t == '$' { return .nil; }
+                if n < 0 { raise .Protocol; }
+                body := try readBody(cn, n);
+                if t == '$' { return .bulk(body); }
+                if t == '!' { return .err(body); }
+                if body.len < 4 or body[3] != ':' { raise .Protocol; }
+                return .verbatim(body[4 ..]);
+            }
+            if t == '*' or t == '~' or t == '%' or t == '|' or t == '>' {
+                n := try intOf(v);
+                if n == -1 and t == '*' { return .nil; }
+                if n < 0 { raise .Protocol; }
+                if t == '*' { return .array(n); }
+                if t == '~' { return .set(n); }
+                if t == '%' { return .map(n); }
+                if t == '|' {
+                    try skip(cn, 2 * n);
+                } else {
+                    if !top { raise .Protocol; }
+                    try skip(cn, n);
+                }
+            } else {
+                raise .Protocol;
+            }
+        }
+        raise .Protocol;
+    }
+
+    // Reads `n` values of `cn`, and the elements of each aggregate of them.
+    skip :: (cn: *Conn, n: i64) -> !Error {
+        left := n;
+        while left > 0 {
+            r := try readValue(cn, false);
+            left += width(r) - 1;
+        }
+    }
+
+    private intOf :: (v: []u8) -> (i64, !Error) {
+        n := strconv.parseInt(i64, v) catch { raise .Protocol; };
+        n
+    }
+
+    private doubleOf :: (v: []u8) -> (f64, !Error) {
+        if v == "inf" { return 1.0 / 0.0; }
+        if v == "-inf" { return -1.0 / 0.0; }
+        if v == "nan" { return 0.0 / 0.0; }
+        d := strconv.parseFloat(f64, v) catch { raise .Protocol; };
+        d
+    }
+
+    // The next line of `cn`, without its CRLF: a view of the read buffer.
+    private readLine :: (cn: *Conn) -> ([]u8, !Error) {
+        scanned : i64 = 0;
+        while true {
+            i := cn.rpos + scanned;
+            while i + 1 < cn.rend {
+                if cn.rbuf[i] == '\r' and cn.rbuf[i + 1] == '\n' {
+                    line := cn.rbuf[cn.rpos .. i];
+                    cn.rpos = i + 2;
+                    return line;
+                }
+                i += 1;
+            }
+            scanned = i - cn.rpos;
+            if cn.rend == cn.rbuf.len {
+                if cn.rpos > 0 {
+                    compact(cn);
+                } else {
+                    grow(cn, cn.rbuf.len * 2);
+                }
+            }
+            try fill(cn);
+        }
+        raise .Closed;
+    }
+
+    // The `n` bytes of a blob and the CRLF after them: a view of the read
+    // buffer, without the CRLF.
+    private readBody :: (cn: *Conn, n: i64) -> ([]u8, !Error) {
+        need := n + 2;
+        while cn.rend - cn.rpos < need {
+            if cn.rpos + need > cn.rbuf.len {
+                if need > cn.rbuf.len {
+                    grow(cn, need + 4096);
+                } else {
+                    compact(cn);
+                }
+            }
+            try fill(cn);
+        }
+        if cn.rbuf[cn.rpos + n] != '\r' or cn.rbuf[cn.rpos + n + 1] != '\n' { raise .Protocol; }
+        body := cn.rbuf[cn.rpos .. cn.rpos + n];
+        cn.rpos += need;
+        body
+    }
+
+    // Moves the unread bytes of `cn` to the start of its read buffer.
+    private compact :: (cn: *Conn) {
+        avail := cn.rend - cn.rpos;
+        if avail > 0 and cn.rpos > 0 { @memmove(*cn.rbuf[0], *cn.rbuf[cn.rpos], avail); }
+        cn.rpos = 0;
+        cn.rend = avail;
+    }
+
+    // A read buffer of `size` bytes for `cn`, with its unread bytes.
+    private grow :: (cn: *Conn, size: i64) {
+        compact(cn);
+        grown := mem.alloc(cn.alloc, u8, size);
+        if cn.rend > 0 { @memcpy(*grown[0], *cn.rbuf[0], cn.rend); }
+        mem.free(cn.alloc, cn.rbuf);
+        cn.rbuf = grown;
+    }
+
+    // Reads more bytes after `rend`. Where less than a quarter of the
+    // buffer is free after `rend`, it first moves the unread bytes to the
+    // start.
+    private fill :: (cn: *Conn) -> !Error {
+        if cn.rpos == cn.rend or (cn.rpos > 0 and cn.rbuf.len - cn.rend < cn.rbuf.len / 4) { compact(cn); }
+        while true {
+            n := c.read(cn.fd, *cn.rbuf[cn.rend], cn.rbuf.len - cn.rend);
+            if n > 0 {
+                cn.rend += n;
+                return;
+            }
+            if n == 0 { raise .Closed; }
+            e := socket.errno();
+            if socket.isWouldblock(e) {
+                _ = socket.awaitReady(cn.fd, .read, null) catch { raise .Canceled; };
+            } else if e != posix.EINTR {
+                raise .Closed;
+            }
+        }
+    }
+
+    // Writes the write buffer, and gives false where the connection failed.
+    private writeAll :: (cn: *Conn) -> bool {
+        off : i64 = 0;
+        len := cn.wbuf.len;
+        while off < len {
+            n := socket.sendNoSigpipe(cn.fd, *cn.wbuf.items[off], len - off) as i64;
+            if n > 0 {
+                off += n;
+            } else {
+                e := socket.errno();
+                if socket.isWouldblock(e) {
+                    _ = socket.awaitReady(cn.fd, .write, null) catch { return false; };
+                } else if e != posix.EINTR {
+                    return false;
+                }
+            }
+        }
+        cn.wbuf.clear();
+        true
+    }
+
+    private freeText :: (p: *Pool) {
+        a := p.alloc;
+        if p.host.len > 0 { mem.free(a, p.host); }
+        if u := p.user { mem.free(a, u); }
+        if pw := p.password { mem.free(a, pw); }
+    }
+
+    // redis://[[user]:password@]host[:port][/db]. An empty user is no user.
+    private parseUrl :: (p: *Pool, url: string) -> bool {
+        rest := url;
+        if rest.len < 8 or rest[0 .. 8] != "redis://" { return false; }
+        rest = rest[8 ..];
+        slash := 0;
+        while slash < rest.len and rest[slash] != '/' { slash += 1; }
+        authority := rest[0 .. slash];
+        if slash < rest.len {
+            path := rest[slash + 1 ..];
+            q := 0;
+            while q < path.len and path[q] != '?' { q += 1; }
+            if q > 0 { p.db = strconv.parseInt(i64, path[0 .. q]) catch { return false; }; }
+            if p.db < 0 { return false; }
+        }
+        lastAt : ?i64 = null;
+        for i in 0..authority.len { if authority[i] == '@' { lastAt = i; } }
+        hostport := authority;
+        if at := lastAt {
+            info := authority[0 .. at];
+            hostport = authority[at + 1 ..];
+            colon : ?i64 = null;
+            for i in 0..info.len { if colon == null and info[i] == ':' { colon = i; } }
+            if k := colon {
+                if k > 0 { p.user = percentDecode(p.alloc, info[0 .. k]); }
+                p.password = percentDecode(p.alloc, info[k + 1 ..]);
+            } else {
+                p.password = percentDecode(p.alloc, info);
+            }
+        }
+        host := hostport;
+        lastColon : ?i64 = null;
+        for i in 0..hostport.len { if hostport[i] == ':' { lastColon = i; } }
+        if k := lastColon {
+            if hostport[hostport.len - 1] != ']' {
+                host = hostport[0 .. k];
+                p.port = strconv.parseInt(i64, hostport[k + 1 ..]) catch { return false; };
+            }
+        }
+        if host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']' { host = host[1 .. host.len - 1]; }
+        if host.len == 0 { host = "localhost"; }
+        p.host = percentDecode(p.alloc, host);
+        true
+    }
+
+    private percentDecode :: (a: Allocator, s: string) -> string {
+        out := List(u8){ allocator = a };
+        i := 0;
+        while i < s.len {
+            if s[i] == '%' and i + 2 < s.len {
+                hi := encoding.hexValue(s[i + 1]);
+                lo := encoding.hexValue(s[i + 2]);
+                if h := hi {
+                    if l := lo {
+                        out.append((h * 16 + l) as u8);
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+            out.append(s[i]);
+            i += 1;
+        }
+        out.append(0);
+        out.items[0 .. out.len - 1]
+    }
+}

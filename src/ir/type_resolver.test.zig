@@ -29,6 +29,7 @@ const PrimInner = struct {
             else => null,
         };
     }
+    pub fn refuseInferredArrayLength(_: PrimInner, _: ast.Span) void {}
 };
 
 test "TypeResolver.resolvePrimitive maps builtin keywords, null otherwise" {

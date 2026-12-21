@@ -1,5 +1,6 @@
 const std = @import("std");
 const lower_cpu = @import("cpu.zig");
+const lower_generic = @import("generic.zig");
 const instances = @import("../instances.zig");
 const ast = @import("../../ast.zig");
 const Node = ast.Node;
@@ -9,6 +10,7 @@ const generics_mod = @import("../generics.zig");
 const lower_bound = @import("bound.zig");
 const lower_init_plan = @import("init_plan.zig");
 const lower_comptime = @import("comptime.zig");
+const lower_template = @import("template.zig");
 
 const TypeId = types.TypeId;
 const Ref = inst_mod.Ref;
@@ -559,9 +561,9 @@ pub fn packVariadicCallArgs(self: *Lowering, fd: *const ast.FnDecl, c: *const as
             // stays well-typed.
             const src_ty = self.builder.getRefType(val);
             if (src_ty != elem_ty) {
-                const saved_span = self.builder.current_span;
-                defer self.builder.current_span = saved_span;
-                if (src_node) |n| self.builder.current_span = .{ .start = n.span.start, .end = n.span.end };
+                const saved_span = self.builder.cursor.span;
+                defer self.builder.cursor.span = saved_span;
+                if (src_node) |n| self.builder.cursor.span = .{ .start = n.span.start, .end = n.span.end };
                 const checked = self.coerceChecked(val, src_ty, elem_ty);
                 val = if (checked.refused) self.builder.constUndef(elem_ty) else checked.ref;
             }
@@ -1025,14 +1027,16 @@ pub fn lowerPackFnCallNamed(
     var pack_refs = std.ArrayList(Ref).empty;
     defer pack_refs.deinit(self.alloc);
     for (call_node.args[pack_start..]) |a| {
-        const r = self.lowerExpr(a);
-        pack_refs.append(self.alloc, r) catch return self.builder.constInt(0, .void);
-        if (pack_is_comptime) {
-            const it = self.inferExprType(a);
-            pack_arg_types.append(self.alloc, if (it == .unresolved) self.builder.getRefType(r) else it) catch return self.builder.constInt(0, .void);
-        } else {
-            pack_arg_types.append(self.alloc, self.builder.getRefType(r)) catch return self.builder.constInt(0, .void);
+        var r = self.lowerExpr(a);
+        var ty = if (pack_is_comptime) self.inferExprType(a) else .unresolved;
+        if (ty == .unresolved) ty = self.builder.getRefType(r);
+        // The pack's elements are boxed as `any` in the body.
+        if (lower_template.refuseConversion(self, ty, .any, a.span)) {
+            r = self.nullAny();
+            ty = .any;
         }
+        pack_refs.append(self.alloc, r) catch return self.builder.constInt(0, .void);
+        pack_arg_types.append(self.alloc, ty) catch return self.builder.constInt(0, .void);
     }
     self.target_type = saved_pack_tt;
     self.force_block_value = saved_pack_fbv;
@@ -1165,7 +1169,7 @@ pub fn lowerPackFnCallNamed(
     }
     const mangled = name_buf.items;
 
-    const fid = self.monomorphizePackFn(fd, mangled, pack_arg_types.items, call_node, &tparam_bindings) orelse return Ref.none;
+    const fid = self.monomorphizePackFn(fd, mangled, pack_arg_types.items, call_node, &tparam_bindings) orelse return self.poison(.unresolved);
     const func = &self.module.functions.items[@intFromEnum(fid)];
     const ret_ty = func.ret;
     const params = func.params;
@@ -1444,6 +1448,8 @@ pub fn monomorphizePackFn(
     defer arguments.deinit(self.alloc);
     const key = instanceKey(self, fd, call_node.args, type_bindings, arg_types, &arguments);
     if (self.pack_instances.get(key)) |fid| return fid;
+    if (!lower_generic.Specialization.enter(self, fd, key.declaration, type_bindings)) return null;
+    defer _ = self.specializations.pop();
     const owned_name = self.instanceName(mangled_name);
 
     // Flow narrowing is per-function: this monomorphized pack body

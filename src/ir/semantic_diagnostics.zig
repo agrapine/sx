@@ -18,6 +18,17 @@ const TypeResolver = type_resolver.TypeResolver;
 /// The `$T: Type` constraint every synthesized type-param binding carries.
 var type_param_constraint: ast.Node = .{ .span = .{ .start = 0, .end = 0 }, .data = .{ .type_expr = .{ .name = "Type" } } };
 
+/// Puts each binder it is given in scope as a type parameter.
+const TypeParamScope = struct {
+    alloc: std.mem.Allocator,
+    in_scope: *std.ArrayList(ast.StructTypeParam),
+
+    pub fn binder(s: TypeParamScope, name: []const u8) bool {
+        s.in_scope.append(s.alloc, .{ .name = name, .constraint = &type_param_constraint }) catch @panic("out of memory");
+        return true;
+    }
+};
+
 /// Declaration-name / type-position diagnostic pass. Two checks, before
 /// lowering:
 ///
@@ -579,6 +590,7 @@ pub const UnknownTypeChecker = struct {
             .cpu_has,
             .framework_decl,
             .function_type_expr,
+            .bound_alternatives,
             .closure_type_expr,
             .tuple_type_expr,
             .return_type_expr,
@@ -820,6 +832,9 @@ pub const UnknownTypeChecker = struct {
         for (params) |p| if (p.default_expr) |default| self.walkBodyTypes(default, declared, in_scope, type_vals);
         for (params) |p| self.local_values.append(self.alloc, p.name) catch {};
         if (return_type) |rt| self.checkTypeNodeForUnknown(rt, declared, in_scope.items, type_vals.items, false);
+        // A binder the return writes, in its bounds too (`-> $F/$R | () -> R`),
+        // names a type in the body.
+        if (return_type) |rt| _ = ast.eachBinder(rt, TypeParamScope{ .alloc = self.alloc, .in_scope = in_scope });
         self.walkBodyTypes(body, declared, in_scope, type_vals);
     }
 
@@ -927,7 +942,16 @@ pub const UnknownTypeChecker = struct {
                         }
                     }
                 }
-                for (me.arms) |arm| self.walkBodyTypes(arm.body, declared, in_scope, type_vals);
+                for (me.arms) |arm| {
+                    // A binder a type pattern writes (`case []$E:`) names a
+                    // type in that arm.
+                    const save_s = in_scope.items.len;
+                    defer in_scope.shrinkRetainingCapacity(save_s);
+                    if (me.is_comptime) if (arm.pattern) |pat| {
+                        _ = ast.eachBinder(pat, TypeParamScope{ .alloc = self.alloc, .in_scope = in_scope });
+                    };
+                    self.walkBodyTypes(arm.body, declared, in_scope, type_vals);
+                }
             },
             .push_stmt => |ps| {
                 self.walkBodyTypes(ps.context_expr, declared, in_scope, type_vals);
@@ -1185,7 +1209,7 @@ pub const UnknownTypeChecker = struct {
             .slice_type_expr => |st| self.checkTypeNodeForUnknown(st.element_type, declared, in_scope, type_vals, struct_field),
             .optional_type_expr => |ot| self.checkTypeNodeForUnknown(ot.inner_type, declared, in_scope, type_vals, struct_field),
             .array_type_expr => |at| {
-                self.checkValueTypes(at.length, declared, in_scope, type_vals);
+                if (at.length) |len| self.checkValueTypes(len, declared, in_scope, type_vals);
                 self.checkTypeNodeForUnknown(at.element_type, declared, in_scope, type_vals, struct_field);
             },
             .tuple_type_expr => |tt| for (tt.field_types) |ft| self.checkTypeNodeForUnknown(ft, declared, in_scope, type_vals, struct_field),

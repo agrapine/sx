@@ -1,0 +1,298 @@
+// The files of the `system` partition of an Android system image, the
+// `system.img` of an emulator image of the Android SDK: a GPT disk whose
+// `super` partition holds the logical partitions of its dynamic partition
+// metadata, of which `system` is an ext4 file system. It reads files alone.
+@import "modules/std.sx";
+
+private leU16 :: (b: string, at: i64) -> i64 => b[at] as i64 | (b[at + 1] as i64 << 8);
+private leU32 :: (b: string, at: i64) -> i64 => leU16(b, at) | (leU16(b, at + 2) << 16);
+private leU64 :: (b: string, at: i64) -> i64 => leU32(b, at) | (leU32(b, at + 4) << 32);
+
+private SECTOR :: 512;
+private LP_GEOMETRY_MAGIC :: 0x616c4467;
+private LP_HEADER_MAGIC :: 0x414c5030;
+private LP_TARGET_LINEAR :: 0;
+private EXT4_MAGIC :: 0xEF53;
+private EXT4_INCOMPAT_64BIT :: 0x80;
+private EXT4_EXTENTS_FL :: 0x80000;
+private EXT4_INLINE_DATA_FL :: 0x10000000;
+private EXT4_EXTENT_MAGIC :: 0xF30A;
+private EXT4_ROOT_INODE :: 2;
+private MODE_TYPE :: 0xF000;
+private MODE_REGULAR :: 0x8000;
+private MODE_DIRECTORY :: 0x4000;
+
+AndroidImage :: struct {
+    file: fs.File = .{};
+    // The byte of the file at which the ext4 file system of `system` starts.
+    base: i64 = 0;
+    blockSize: i64 = 0;
+    inodesPerGroup: i64 = 0;
+    inodeSize: i64 = 0;
+    descriptorSize: i64 = 0;
+    firstDataBlock: i64 = 0;
+
+    // Opens the system image at `path`; null where the file is no image of
+    // a `super` partition whose `system` is one extent of ext4.
+    open :: (path: string) -> ?AndroidImage {
+        file, err := fs.openFile(path, .read);
+        if err { return null; }
+        image := AndroidImage{ file = file };
+        if !image.findSystem() {
+            image.close();
+            return null;
+        }
+        image
+    }
+
+    close :: (self: *AndroidImage) {
+        self.file.close();
+    }
+
+    // `len` bytes of the image from `at`, from context.allocator; null where
+    // the image ends before them.
+    bytes :: (self: *AndroidImage, at: i64, len: i64) -> ?string {
+        out := context.allocator.alloc(u8, len);
+        got := 0;
+        while got < len {
+            n := self.file.readAt(out[got..len], at + got) catch 0;
+            if n == 0 {
+                context.allocator.free(out);
+                return null;
+            }
+            got += n;
+        }
+        out
+    }
+
+    // Finds `system` in the metadata of `super` and reads its superblock.
+    findSystem :: (self: *AndroidImage) -> bool {
+        superStart := self.gptPartition("super") ?? return false;
+        geometry := self.bytes(superStart + 4096, 52) ?? return false;
+        defer context.allocator.free(geometry);
+        if leU32(geometry, 0) != LP_GEOMETRY_MAGIC { return false; }
+        metadataMax := leU32(geometry, 40);
+        // The primary metadata follows the geometry and its backup.
+        metadata := self.bytes(superStart + 4096 * 3, metadataMax) ?? return false;
+        defer context.allocator.free(metadata);
+        if leU32(metadata, 0) != LP_HEADER_MAGIC { return false; }
+        tables := leU32(metadata, 8);
+        // The descriptors of the partition and the extent tables follow the
+        // magic, the version, the header size, its checksum, the table size
+        // and its checksum.
+        descriptors := 4 + 2 + 2 + 4 + 32 + 4 + 32;
+        partitionsAt := tables + leU32(metadata, descriptors);
+        partitionCount := leU32(metadata, descriptors + 4);
+        partitionSize := leU32(metadata, descriptors + 8);
+        extentsAt := tables + leU32(metadata, descriptors + 12);
+        extentSize := leU32(metadata, descriptors + 20);
+        i := 0;
+        while i < partitionCount {
+            p := partitionsAt + i * partitionSize;
+            i += 1;
+            name := metadata[p..p + 36];
+            end := 0;
+            while end < 36 and name[end] != 0 { end += 1; }
+            if name[0..end] != "system" { continue; }
+            if leU32(metadata, p + 44) != 1 { return false; }
+            e := extentsAt + leU32(metadata, p + 40) * extentSize;
+            if leU32(metadata, e + 8) != LP_TARGET_LINEAR { return false; }
+            self.base = superStart + leU64(metadata, e + 12) * SECTOR;
+            return self.readSuperblock();
+        }
+        false
+    }
+
+    // The byte at which the GPT partition `name` starts.
+    gptPartition :: (self: *AndroidImage, name: string) -> ?i64 {
+        header := self.bytes(SECTOR, 92) ?? return null;
+        defer context.allocator.free(header);
+        if header[0..8] != "EFI PART" { return null; }
+        entriesAt := leU64(header, 72) * SECTOR;
+        count := leU32(header, 80);
+        entrySize := leU32(header, 84);
+        entries := self.bytes(entriesAt, count * entrySize) ?? return null;
+        defer context.allocator.free(entries);
+        i := 0;
+        while i < count {
+            e := i * entrySize;
+            i += 1;
+            first := leU64(entries, e + 32);
+            if first == 0 { continue; }
+            // The name is UTF-16LE: ASCII here, a byte and a zero a letter.
+            k := 0;
+            same := true;
+            while k < name.len and same {
+                same = entries[e + 56 + k * 2] == name[k] and entries[e + 57 + k * 2] == 0;
+                k += 1;
+            }
+            if same and leU16(entries, e + 56 + name.len * 2) == 0 { return first * SECTOR; }
+        }
+        null
+    }
+
+    readSuperblock :: (self: *AndroidImage) -> bool {
+        sb := self.bytes(self.base + 1024, 1024) ?? return false;
+        defer context.allocator.free(sb);
+        if leU16(sb, 56) != EXT4_MAGIC { return false; }
+        self.blockSize = 1024 << leU32(sb, 24);
+        self.firstDataBlock = leU32(sb, 20);
+        self.inodesPerGroup = leU32(sb, 40);
+        self.inodeSize = leU16(sb, 88);
+        self.descriptorSize = if leU32(sb, 96) & EXT4_INCOMPAT_64BIT != 0 then leU16(sb, 254) else 32;
+        true
+    }
+
+    // The inode `n`, from context.allocator.
+    inode :: (self: *AndroidImage, n: i64) -> ?string {
+        group := (n - 1) / self.inodesPerGroup;
+        index := (n - 1) % self.inodesPerGroup;
+        descriptor := self.bytes(self.base + (self.firstDataBlock + 1) * self.blockSize + group * self.descriptorSize, self.descriptorSize) ?? return null;
+        defer context.allocator.free(descriptor);
+        table := leU32(descriptor, 8);
+        if self.descriptorSize >= 64 { table |= leU32(descriptor, 0x28) << 32; }
+        self.bytes(self.base + table * self.blockSize + index * self.inodeSize, self.inodeSize)
+    }
+
+    // Appends the extents of the extent tree node `node` to `into`.
+    extents :: (self: *AndroidImage, node: string, into: *List(Extent)) -> bool {
+        if leU16(node, 0) != EXT4_EXTENT_MAGIC { return false; }
+        count := leU16(node, 2);
+        depth := leU16(node, 6);
+        i := 0;
+        while i < count {
+            e := 12 + i * 12;
+            i += 1;
+            if depth == 0 {
+                len := leU16(node, e + 4);
+                // A length past 32768 marks an unwritten extent, which reads
+                // as zeros.
+                into.append(Extent{
+                    first = leU32(node, e),
+                    count = if len > 32768 then len - 32768 else len,
+                    block = (leU16(node, e + 6) << 32) | leU32(node, e + 8),
+                    zero = len > 32768,
+                });
+            } else {
+                child := self.bytes(self.base + ((leU16(node, e + 8) << 32) | leU32(node, e + 4)) * self.blockSize, self.blockSize) ?? return false;
+                ok := self.extents(child, into);
+                context.allocator.free(child);
+                if !ok { return false; }
+            }
+        }
+        true
+    }
+
+    // The bytes `from` to `from + len` of the file of `inode`, from
+    // context.allocator.
+    content :: (self: *AndroidImage, inode: string, from: i64, len: i64) -> ?string {
+        flags := leU32(inode, 32);
+        if flags & EXT4_INLINE_DATA_FL != 0 {
+            if from + len > 60 { return null; }
+            return context.allocator.clone(inode[40 + from..40 + from + len]);
+        }
+        if flags & EXT4_EXTENTS_FL == 0 { return null; }
+        list := List(Extent){};
+        defer list.deinit();
+        if !self.extents(inode[40..100], *list) { return null; }
+        out := context.allocator.alloc(u8, len);
+        @memset(out.ptr, 0, len);
+        for x in list {
+            if x.zero { continue; }
+            start := x.first * self.blockSize;
+            end := start + x.count * self.blockSize;
+            lo := if start > from then start else from;
+            hi := if end < from + len then end else from + len;
+            if lo >= hi { continue; }
+            got := 0;
+            while got < hi - lo {
+                n := self.file.readAt(out[lo - from + got..hi - from], self.base + x.block * self.blockSize + lo - start + got) catch 0;
+                if n == 0 {
+                    context.allocator.free(out);
+                    return null;
+                }
+                got += n;
+            }
+        }
+        out
+    }
+
+    // The inode of the path `path` from the root; null where no file or
+    // directory is there.
+    lookup :: (self: *AndroidImage, path: string) -> ?string {
+        current := self.inode(EXT4_ROOT_INODE) ?? return null;
+        start := 0;
+        while start < path.len {
+            if path[start] == '/' {
+                start += 1;
+                continue;
+            }
+            end := start;
+            while end < path.len and path[end] != '/' { end += 1; }
+            next := self.entry(current, path[start..end]);
+            context.allocator.free(current);
+            current = next ?? return null;
+            start = end;
+        }
+        current
+    }
+
+    // The inode the directory of inode `dir` names `name`.
+    entry :: (self: *AndroidImage, dir: string, name: string) -> ?string {
+        if leU16(dir, 0) & MODE_TYPE != MODE_DIRECTORY { return null; }
+        data := self.content(dir, 0, fileSize(dir)) ?? return null;
+        defer context.allocator.free(data);
+        // An indexed directory keeps its entries in order too: its root
+        // block's `..` entry spans the index.
+        at := 0;
+        while at + 8 <= data.len {
+            n := leU32(data, at);
+            recordLen := leU16(data, at + 4);
+            nameLen := data[at + 6] as i64;
+            if recordLen == 0 { break; }
+            if n != 0 and nameLen == name.len and data[at + 8..at + 8 + nameLen] == name {
+                return self.inode(n);
+            }
+            at += recordLen;
+        }
+        null
+    }
+
+    // The length of the regular file at `path`; null where there is none.
+    length :: (self: *AndroidImage, path: string) -> ?i64 {
+        inode := self.lookup(path) ?? return null;
+        defer context.allocator.free(inode);
+        if leU16(inode, 0) & MODE_TYPE != MODE_REGULAR { return null; }
+        fileSize(inode)
+    }
+
+    // The bytes `from` to `from + len` of the regular file at `path`, from
+    // context.allocator; null where there is no such file, or it ends
+    // before them.
+    readRange :: (self: *AndroidImage, path: string, from: i64, len: i64) -> ?string {
+        inode := self.lookup(path) ?? return null;
+        defer context.allocator.free(inode);
+        if leU16(inode, 0) & MODE_TYPE != MODE_REGULAR or from + len > fileSize(inode) { return null; }
+        self.content(inode, from, len)
+    }
+
+    // The bytes of the regular file at `path`, from context.allocator.
+    read :: (self: *AndroidImage, path: string) -> ?string {
+        inode := self.lookup(path) ?? return null;
+        defer context.allocator.free(inode);
+        if leU16(inode, 0) & MODE_TYPE != MODE_REGULAR { return null; }
+        self.content(inode, 0, fileSize(inode))
+    }
+}
+
+// The blocks `first` to `first + count` of a file at the block `block` of
+// the file system; an unwritten extent reads as zeros.
+private Extent :: struct {
+    first: i64;
+    count: i64;
+    block: i64;
+    zero: bool;
+}
+
+// The length of the file of `inode`.
+private fileSize :: (inode: string) -> i64 => leU32(inode, 4) | (leU32(inode, 108) << 32);

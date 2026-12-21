@@ -1078,6 +1078,7 @@ pub fn registerStructDecl(self: *Lowering, sd: *const ast.StructDecl, source_fil
 
     // Generic structs: store as owned template, don't resolve fields yet
     if (sd.type_params.len > 0) {
+        for (sd.field_types) |ft| if (ft) |ftn| self.checkTypeNodeNoInferredArray(ftn);
         // A generic open-set member keeps its set's layout open: the template has
         // no layout, and every instantiation the program spells is another member.
         if (sd.open_variant_of) |head| self.noteOpenSetGenericMember(sd, head, source_file);

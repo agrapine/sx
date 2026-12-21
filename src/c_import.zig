@@ -1150,16 +1150,12 @@ fn compileCObjects(
 
         // Build clang args: -I dirs, -D defines, raw flags
         var args_list = std.ArrayList([*c]const u8).empty;
-        // Cross-compile target: forward -target / -isysroot when set. A zig
-        // libc header set names its link target instead — it owns the libc
-        // below, and `target_config.triple` is null for a native build.
+        // Cross-compile target: forward -target when set. A zig libc header
+        // set names its link target instead — it owns the libc below, and
+        // `target_config.triple` is null for a native build.
         if (selection.clang_triple) |triple| {
             try args_list.append(allocator, "-target");
             try args_list.append(allocator, (try allocator.dupeZ(u8, triple)).ptr);
-        }
-        if (target_config.sysroot) |sr| {
-            try args_list.append(allocator, "-isysroot");
-            try args_list.append(allocator, (try allocator.dupeZ(u8, sr)).ptr);
         }
         // Android: route through the NDK sysroot so bionic headers resolve.
         // The embedded clang library doesn't know how to be an Android cross-
@@ -1172,6 +1168,11 @@ fn compileCObjects(
                 try args_list.append(allocator, "--sysroot");
                 try args_list.append(allocator, sysroot.ptr);
             }
+        } else if (target_config.sysroot) |sr| {
+            // The GNU toolchain of clang takes the system headers from
+            // `--sysroot` alone; `-isysroot` is the SDK of an Apple target.
+            try args_list.append(allocator, if (target_config.isMacOS() or target_config.isIOS()) "-isysroot" else "--sysroot");
+            try args_list.append(allocator, (try allocator.dupeZ(u8, sr)).ptr);
         }
         for (libc_args.items) |arg| try args_list.append(allocator, arg.ptr);
         try args_list.append(allocator, opt_flag.ptr);

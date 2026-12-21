@@ -2,6 +2,7 @@
 @import "modules/build.sx";
 @import "modules/ffi/opengl.sx";
 @import "modules/std/math.sx";
+@import "modules/std/slice.sx";
 @import "modules/gpu/types.sx";
 @import "modules/gpu/api.sx";
 @import "modules/ui/types.sx";
@@ -32,7 +33,8 @@ private SHADOW_REACH :f32: 3.0;
 
 // `params.x` of the quads a backdrop blur draws, each reading the texture
 // at slot 0 around `uv`. A shrink quad averages the square of texels
-// `params.y` a side, SHRINK_STEP at most. A blur quad blurs along x by a
+// `params.y` a side, SHRINK_STEP at most, and reads none past the texel
+// centres from `color.rg` to `color.ba`. A blur quad blurs along x by a
 // Gaussian of deviation `params.y` texels and reads no texel past the
 // first `params.zw` of the texture. A backdrop quad blurs along y
 // likewise, inside the first `color.xy` texels, and covers the box of size
@@ -42,14 +44,17 @@ private SHRINK_MODE :f32: -6.0;
 private BLUR_MODE :f32: -7.0;
 private BACKDROP_MODE :f32: -8.0;
 
-// `params.x` of the quad a mask's pop draws: the texture at slot 0 read
-// at `uv` as opaque, multiplied by the alpha the paint of `color` leaves
-// out.
+// `params.x` of the quad a mask's pop draws: the texture at slot 0, of
+// premultiplied colour, read at `uv` times the alpha of the paint of
+// `color`.
 private MASK_MODE :f32: -9.0;
 
 // `params.x` of a quad that draws the texture at slot 0 read at `uv`,
-// times `color`.
+// times `color`. The clips cut the alpha of what it draws, and all four
+// channels when its `params.y` is PREMULTIPLIED_TEXELS: the texture then
+// holds premultiplied colour.
 private IMAGE_MODE :f32: -2.0;
+private PREMULTIPLIED_TEXELS :f32: 1.0;
 
 // A texture the renderer made of a bitmap, and the frame it was last drawn in.
 private BitmapTexture :: struct {
@@ -71,6 +76,105 @@ private SHRINK_STEP :f32: 8.0;
 // reads to a side, and one more the pixels on the box's edge read between.
 private BLUR_MARGIN :f32: 11.0;
 
+// The taps of a blur's Gaussian, as the blur stage reads them at
+// fragment-constant slot 2: a vector a tap. Tap 0 weighs the texel the
+// blur is centred on; tap i reads texels 2i - 1 and 2i to each side as one
+// linear read between them, at their weight together and the offset that
+// splits it.
+private BLUR_TAPS :i64: 6;
+private BLUR_TAPS_BYTES :i64: BLUR_TAPS * 16;
+
+// The taps of a Gaussian of deviation `sigma` texels, their weights summed
+// over both sides 1. A deviation of 0 weighs the centre alone.
+blurTaps :: (sigma: f32) -> [BLUR_TAPS * 4]f32 {
+    t : [BLUR_TAPS * 4]f32 = @default;
+    t[0] = 1.0;
+    total : f32 = 1.0;
+    if sigma > 0.0 {
+        k := 0.5 / (sigma * sigma);
+        for i in 1..BLUR_TAPS {
+            a := (2 * i - 1) as f32;
+            wa := math.exp(0.0 - a * a * k);
+            wb := math.exp(0.0 - (a + 1.0) * (a + 1.0) * k);
+            w := wa + wb;
+            t[i * 4] = w;
+            t[i * 4 + 1] = if w > 0.0 then a + wb / w else a;
+            total += 2.0 * w;
+        }
+    }
+    for i in 0..BLUR_TAPS { t[i * 4] /= total; }
+    t
+}
+
+// The fragment-constant slot of a water node's look, which the water
+// stages declare as WATER_TABLE_FLOATS floats as `sendWater` lays them out.
+WATER_SLOT :u32: 4;
+private WATER_RIPPLES_AT :i64: 8;
+private WATER_AMPLITUDES_AT :i64: WATER_RIPPLES_AT + WATER_RIPPLES * 4;
+WATER_TABLE_FLOATS :i64: WATER_AMPLITUDES_AT + WATER_RIPPLES;
+private WATER_TABLE_BYTES :i64: WATER_TABLE_FLOATS * 4;
+
+// The fragment stage a 2D batch draws in, each a shader of its own.
+UiStage :: enum {
+    // Rects, images, text, paths and the mask's pop.
+    core;
+    // Outer and inset shadows.
+    shadow;
+    // The shrink, blur and backdrop quads of a backdrop blur.
+    blur;
+    // A water node while no clip in force rounds a corner, which cuts no
+    // pixel, and while one does.
+    water;
+    clippedWater;
+}
+
+// The GPU's shader of each stage.
+UiShaders :: struct {
+    core: ShaderHandle = 0;
+    shadow: ShaderHandle = 0;
+    blur: ShaderHandle = 0;
+    water: ShaderHandle = 0;
+    clippedWater: ShaderHandle = 0;
+
+    of :: (self: UiShaders, stage: UiStage) -> ShaderHandle {
+        match stage {
+            case .core: self.core;
+            case .shadow: self.shadow;
+            case .blur: self.blur;
+            case .water: self.water;
+            case .clippedWater: self.clippedWater;
+        }
+    }
+
+    // Whether the GPU made each of them.
+    made :: (self: UiShaders) -> bool =>
+        self.core != 0 and self.shadow != 0 and self.blur != 0 and self.water != 0 and self.clippedWater != 0;
+}
+
+// A GL program of a stage, and where its projection goes.
+private GlProgram :: struct {
+    program: u32 = 0;
+    projLoc: i32 = -1;
+}
+
+// `src`, a GLSL ES 3.00 source, as GLSL 3.30 core: its version line
+// swapped. GLSL 3.30 takes the precision qualifiers and gives them no
+// meaning. Owned, from context.allocator.
+private desktopGlsl :: (src: string) -> string {
+    at := slice.indexOf(src, '\n' as u8)?!;
+    fmt.concat("#version 330 core", src[at as i64..])
+}
+
+// The uv of the centres of the first and last of the `w` × `h` texels at
+// `x`, `y` of a texture `tw` × `th`: low u, low v, high u, high v. Rows
+// count from the texture's top, which v = 1 samples where `flip`.
+private texelBounds :: (x: f32, y: f32, w: f32, h: f32, tw: f32, th: f32, flip: bool) -> Ink {
+    v0 := (y + 0.5) / th;
+    v1 := (y + h - 0.5) / th;
+    if flip { return Ink{ r = (x + 0.5) / tw, g = 1.0 - v1, b = (x + w - 0.5) / tw, a = 1.0 - v0 }; }
+    Ink{ r = (x + 0.5) / tw, g = v0, b = (x + w - 0.5) / tw, a = v1 }
+}
+
 // A texture a pass draws into, and the pass's target: GL names where the
 // renderer draws through GL, GPU handles otherwise.
 private PassTarget :: struct {
@@ -88,29 +192,80 @@ private PixelRect :: struct {
     h: i32;
 }
 
-// What the frame held under a mask when it was pushed: the pixels `at`,
-// drawn over the first of `target`'s.
-private Kept :: struct {
+// What is drawn inside a mask, in premultiplied colour: the frame's pixels
+// `at`, drawn over the first of `target`'s. The top row of `at` is the one
+// v = 0 samples, or v = 1 where rowsRunUp.
+private Layer :: struct {
     at: PixelRect;
     target: PassTarget;
 }
 
-// A mask in force. `kept` is null when the frame holds none of its box,
-// or the GPU makes no target to keep it in.
+// A mask in force. `layer` is null when what is drawn inside the mask goes
+// into the target around it: the frame holds none of its box, or the GPU
+// makes no target or opens no pass on it.
 private Mask :: struct {
     fill: NodePaint = .color(COLOR_TRANSPARENT);
-    kept: ?Kept = null;
+    layer: ?Layer = null;
 }
 
-// The gradients a batch draws in, as the fragment stage reads them: three
-// vectors a gradient — the two rows of its space with its shape after the
-// first, then its first stop and stop count — and two a stop: its colour
-// with the alpha multiplied in, then its place. A node's fill and stroke
-// both fit the stops. The fragment stages declare the table at these sizes.
-private BATCH_GRADIENTS :i64: 16;
-private BATCH_STOPS :i64: GRADIENT_STOPS * 2;
-private GRADIENT_TABLE_FLOATS :i64: (BATCH_GRADIENTS * 3 + BATCH_STOPS * 2) * 4;
+// The gradients a batch draws in, as the fragment stage reads them: two
+// vectors a gradient, the two rows of its space, the first with its kind
+// after it and the second with its run of stops; then a vector a stop, its
+// colour with the alpha multiplied in; then the stops' places, four to a
+// vector. A gradient's kind is 1 for a radial one, plus 2 for one read at
+// the box's uv; its run is its first stop times STOP_RUN plus its stop
+// count. A node's fill and stroke both fit the stops. The fragment stages
+// declare the table at these sizes, which keep it within the 4096 bytes
+// Metal takes inline.
+private BATCH_GRADIENTS :i64: 48;
+private BATCH_STOPS :i64: GRADIENT_STOPS * 3;
+private STOP_RUN :i64: 64;
+private STOP_COLORS_AT :i64: BATCH_GRADIENTS * 2 * 4;
+private STOP_PLACES_AT :i64: STOP_COLORS_AT + BATCH_STOPS * 4;
+private GRADIENT_TABLE_FLOATS :i64: STOP_PLACES_AT + BATCH_STOPS;
 private GRADIENT_TABLE_BYTES :i64: GRADIENT_TABLE_FLOATS * 4;
+
+// A gradient of the table, as `ink` placed it.
+private TableGradient :: struct {
+    space: Affine = .{};
+    shape: RampShape = .linear;
+    // The space takes a point of the box's uv, not of the scene.
+    onBox: bool = false;
+    firstStop: i64 = 0;
+    stopCount: i64 = 0;
+}
+
+// A node's paint as the table holds it, which `UIRenderer.lookUp` gave: a
+// colour, or a gradient as the node's vertices read it with its stops, where
+// the table holds it and where it holds a run of those stops, each null
+// where the table holds none.
+private Lookup :: struct {
+    gradient: bool = false;
+    want: TableGradient = .{};
+    stops: []GradientStop = .[];
+    held: ?@int(63, .signed) = null;
+    stopsAt: ?@int(63, .signed) = null;
+}
+
+// What the vertices of a node painted in a fill and a stroke carry.
+private NodeInks :: struct {
+    fill: Ink;
+    stroke: Ink;
+}
+
+// The most that the ramp parameters of two gradients sharing a place of the
+// table differ by, at any point either is read at.
+private GRADIENT_MATCH :f32: 0.0001;
+
+// `g` as the table holds it for the vertices of the quad over `box`, whose
+// uv runs over [0, 1]² across it, or of anything else at a null box.
+private tableGradient :: (g: SceneGradient, box: ?Frame) -> TableGradient {
+    if b := box {
+        toScene := Affine{ a = b.size.width, d = b.size.height, tx = b.origin.x, ty = b.origin.y };
+        return .{ space = toScene.then(g.space), shape = g.shape, onBox = true, stopCount = g.stopCount };
+    }
+    .{ space = g.space, shape = g.shape, stopCount = g.stopCount }
+}
 
 // The red of a vertex colour painted in the table's gradient 0; gradient `i`
 // is `i` past it and the colour's alpha scales what the gradient gives.
@@ -118,9 +273,10 @@ private GRADIENT_PAINT :f32: 2.0;
 
 // The clips in force with a radius, as the fragment stages read them at
 // fragment-constant slot 1: a vector of how many they are, the pixels a unit
-// of the scene is across and the frame's height in pixels, then two vectors
-// a clip, the centre and half size of its box and then its radius. The
-// fragment stages declare the table at this size.
+// of the scene is across, and the frame's pixel where the fragment
+// coordinates of the target drawn into start; then two vectors a clip, the
+// centre and half size of its box and then its radius. The fragment stages
+// declare the table at this size.
 private CLIP_TABLE_FLOATS :i64: (1 + CLIP_STACK * 2) * 4;
 private CLIP_TABLE_BYTES :i64: CLIP_TABLE_FLOATS * 4;
 
@@ -155,12 +311,53 @@ private Pipeline :: enum {
     skinned;
 }
 
+// The language the GPU takes shaders in.
+private ShaderLanguage :: enum {
+    glsl;
+    msl;
+}
+
+// The shaders of a 3D pass: its fragment stage with the cut of the
+// rounded clips in force, and without it. The one without discards no
+// pixel, so a GPU keeps its early depth test for it.
+MeshShaders :: struct {
+    clipped: ShaderHandle;
+    open: ShaderHandle;
+
+    of :: (self: MeshShaders, clipped: bool) -> ShaderHandle => if clipped then self.clipped else self.open;
+}
+
+// The sources of a 3D pass's shaders: the GLSL ES vertex and fragment
+// stages, and the MSL of both.
+private MeshSources :: struct {
+    vert: string;
+    frag: string;
+    msl: string;
+}
+
+// The fragment-constant slot of the skinned pass's material table, which
+// its shaders declare as MESH_MATERIALS colours of four floats, with
+// straight alpha.
+private MATERIAL_SLOT :u32: 3;
+private MATERIAL_TABLE_BYTES :i64: MESH_MATERIALS * 16;
+
+// `src` with `lines` after its first line, which in GLSL has to stay the
+// version line. Owned, from context.allocator.
+private withLines :: (src: string, lines: string) -> string {
+    at := slice.indexOf(src, '\n' as u8)?! as i64 + 1;
+    fmt.concat(src[..at], lines, src[at..])
+}
+
+// The line that makes a shader the one that cuts the rounded clips in force.
+private CLIPPED_LINE :: "#define CLIPPED\n";
+
 // Whether a node of `type` draws in the UI pipeline. A mesh node binds its
-// own, and clips and opacity markers draw nothing.
+// own, and clips, opacity markers and bone palettes draw nothing.
 private drawsIn2d :: (type: RenderNodeType) -> bool {
     match type {
         case .mesh: false;
         case .skinnedMesh: false;
+        case .bonePalette: false;
         case .clipPush: false;
         case .clipPop: false;
         case .opacityPush: false;
@@ -169,22 +366,40 @@ private drawsIn2d :: (type: RenderNodeType) -> bool {
     }
 }
 
+// What an image or quad node's texels are multiplied by: its opacity, on
+// each channel of a render target's premultiplied colour.
+private imageInk :: (node: RenderNode) -> Ink {
+    if node.target != null { return Ink{ r = node.opacity, g = node.opacity, b = node.opacity, a = node.opacity }; }
+    Ink{ r = 1.0, g = 1.0, b = 1.0, a = node.opacity }
+}
+
+// The `params.y` of an image or quad node's vertices.
+private imageTexels :: (node: RenderNode) -> f32 => if node.target != null then PREMULTIPLIED_TEXELS else 0.0;
+
 UIRenderer :: struct {
     // GL-side handles. Used when `gpu == null`.
     vao: u32;
     vbo: u32;
-    shader: u32;
-    projLoc: i32;
-    texLoc: i32;
+    glCore: GlProgram = .{};
+    glShadow: GlProgram = .{};
+    glBlur: GlProgram = .{};
+    glWater: GlProgram = .{};
+    glClippedWater: GlProgram = .{};
 
     // The textures made of the bitmaps image nodes draw, and the frame each
     // was last drawn in. One not drawn for a frame goes.
     bitmaps: List(BitmapTexture) = .{};
     frameIndex: i64 = 0;
 
-    // CPU-side vertex scratch buffer — same for both backends.
+    // Where the queued batch's vertices go, `vertexCount` of them so far
+    // and room for `vertexRoom`: the slice of `mtlVbuf` past
+    // `mtlBufOffset` where the CPU writes the vertex buffer in place, and
+    // `scratch` otherwise.
     vertices: [*]f32;
     vertexCount: i64;
+    vertexRoom: i64 = MAX_UI_VERTICES;
+    // The vertices of a batch that `flush` uploads.
+    scratch: [*]f32;
     screenWidth: f32;
     screenHeight: f32;
     dpiScale: f32;
@@ -196,24 +411,29 @@ UIRenderer :: struct {
     // texture / draw calls through `gpu` instead of raw GL. The chess game
     // sets this on iOS to a boxed `*MetalGPU`.
     gpu: ?GPU = null;
-    mtlShader: ShaderHandle = 0;
+    shaders: UiShaders = .{};
     // The vertex buffer the frame's batches go in, which `begin` takes.
     mtlVbuf:   BufferHandle = 0;
-    // Per-frame byte offset into the Metal vertex buffer. Each flush writes
-    // to a fresh slice so concurrent in-flight draws don't trample each
-    // other's data — Metal's shared-storage buffer is read at GPU execution
-    // time, not at draw-call submission, so re-using offset 0 across flushes
-    // would let the last writer win and earlier batches would render as
-    // whatever was uploaded last. Reset to 0 in `begin()`.
+    // The bytes of `mtlVbuf`, where the CPU writes them in place. Null
+    // where each batch is uploaded.
+    mapped: ?[]u8 = null;
+    // Where the next batch starts in `mtlVbuf`. Each batch takes a fresh
+    // slice: the GPU reads a buffer when it runs the draw, not when the draw
+    // is issued, so a batch written over an earlier one's slice would draw
+    // in its place. `start` sets it to 0.
     mtlBufOffset: i64 = 0;
     mtlBufCapacity: i64 = 0;
     // The vertex buffers `begin` takes from: one more than the most frames
     // that were in flight at once.
     vertexBuffers: List(VertexBuffer) = .{};
 
+    // The language makeGles3Shaders or makeMetalShaders made the stages'
+    // shaders in, which the 3D passes' shaders are made in.
+    language: ?ShaderLanguage = null;
+
     // 3D mesh pass. One mesh is resident at a time (setMesh); render nodes
     // address triangle ranges of it. Requires `gpu`.
-    meshShader: ShaderHandle = 0;
+    meshShaders: ?MeshShaders = null;
     meshVbuf:   BufferHandle = 0;
     meshIbuf:   IndexHandle = 0;
     meshIndexCount: i32 = 0;
@@ -221,8 +441,10 @@ UIRenderer :: struct {
     // Skinned 3D pass. Held apart from the rigid mesh because SkinnedVertex
     // is a 64-byte stride against MeshVertex's 32, so one buffer pair cannot
     // serve both. One skinned mesh is resident at a time (setSkinnedMesh);
-    // `.skinnedMesh` render nodes address triangle ranges of it.
-    skinShader: ShaderHandle = 0;
+    // `.skinnedMesh` render nodes address triangle ranges of it. The nodes
+    // that tint by material draw with `skinMaterialShaders`.
+    skinShaders: ?MeshShaders = null;
+    skinMaterialShaders: ?MeshShaders = null;
     skinVbuf:   BufferHandle = 0;
     skinIbuf:   IndexHandle = 0;
     skinIndexCount: i32 = 0;
@@ -231,6 +453,26 @@ UIRenderer :: struct {
     // pass stays bound until a node draws in 2D or `process` returns; the 2D
     // batch is empty while it is bound.
     pipeline: Pipeline = .ui;
+    // The 3D shader bound since the 3D pass was, the cull mode the GPU
+    // holds, and the material table the frame or layer holds: none after
+    // `start` or `resume`. A pass of `beginPass` draws no mesh node.
+    meshShader: ?ShaderHandle = null;
+    cull: CullMode = .none;
+    materials: ?[MESH_MATERIALS]Color = null;
+    // The mode the queued batch blends by.
+    blend: BlendMode = .alpha;
+    // The stage the queued batch draws in.
+    stage: UiStage = .core;
+    // The target renderToTarget draws into, which holds premultiplied
+    // colour and no frame to read.
+    baked: ?RenderTargetHandle = null;
+    // GL side: the framebuffer the frame draws into.
+    glFrame: u32 = 0;
+    // Whether a pass `beginPass` opened is open.
+    passOpen: bool = false;
+    // Whether the last `resume` opened no pass on what the draws go into:
+    // the draws go nowhere until a `resume` opens one.
+    lost: bool = false;
     // The projection of the 2D batches, bound with the UI pipeline.
     uiProj: math.Mat4 = .{};
 
@@ -244,6 +486,9 @@ UIRenderer :: struct {
     gradientCount: i64 = 0;
     gradientStopCount: i64 = 0;
     gradientsChanged: bool = false;
+    // What the table holds, to find a gradient or a run of stops in it.
+    tableGradients: [BATCH_GRADIENTS]TableGradient = @default;
+    tableStops: [BATCH_STOPS]GradientStop = @default;
     // GL side: the buffer behind the fragment stage's `uFrag0`.
     gradientUbo: u32 = 0;
 
@@ -254,29 +499,47 @@ UIRenderer :: struct {
     clipsChanged: bool = false;
     // GL side: the buffer behind the fragment stage's `uFrag1`.
     clipUbo: u32 = 0;
+    // GL side: the buffer behind the blur stage's `uFrag2`, and the one
+    // behind the water stages' `uFrag4`.
+    tapsUbo: u32 = 0;
+    waterUbo: u32 = 0;
 
-    // The masks in force, innermost last. `maskTargets[i]` is what mask
-    // `i` keeps the frame in, and grows to the largest kept.
+    // The masks in force, innermost last. `maskTargets[i]` is what the
+    // layer of mask `i` draws into, and grows to the largest drawn.
     masks: [CLIP_STACK]Mask = @default;
     maskCount: i64 = 0;
     maskTargets: [CLIP_STACK]?PassTarget = @default;
+    // The layer the draws go into: that of the innermost mask with one.
+    // Null where they go into the frame or the target renderToTarget draws
+    // into.
+    layer: ?Layer = null;
 
     // What a backdrop blur's passes draw into: the frame around the box
     // shrunk, then that blurred along x. Each grows to the largest drawn.
+    // Inside a layer, the blur first draws the frame around the box with
+    // the layers laid over it into `blurBackdrop`.
     blurShrunk: ?PassTarget = null;
     blurAcross: ?PassTarget = null;
+    blurBackdrop: ?PassTarget = null;
     // GL side: the copy of the frame a pass reads, the frame's size.
     frameCopy: ?PassTarget = null;
 
+    // The allocator current at init, which the renderer's memory comes from
+    // and goes back to.
+    allocator: Allocator = ---;
+
     init :: (self: *UIRenderer) {
-        // Allocate vertex scratch (CPU side) — same for both backends.
+        self.allocator = context.allocator;
+        self.bitmaps = .{ allocator = self.allocator };
         bufSize := MAX_UI_VERTICES * UI_VERTEX_BYTES;
-        self.vertices = context.allocator.allocBytes(bufSize, @alignOf(f32)) as [*]f32;
-        @memset(self.vertices, 0, bufSize);
+        self.scratch = self.allocator.allocBytes(bufSize, @alignOf(f32)) as [*]f32;
+        @memset(self.scratch, 0, bufSize);
+        self.vertices = self.scratch;
         self.vertexCount = 0;
+        self.vertexRoom = MAX_UI_VERTICES;
         self.dpiScale = 1.0;
         self.paths = Tessellator.init();
-        self.gradientTable = context.allocator.alloc(f32, GRADIENT_TABLE_FLOATS);
+        self.gradientTable = self.allocator.alloc(f32, GRADIENT_TABLE_FLOATS);
         @memset(self.gradientTable.ptr, 0, GRADIENT_TABLE_BYTES);
 
         if self.gpu != null {
@@ -284,39 +547,43 @@ UIRenderer :: struct {
             // A frame's vertex buffer has room for several batches, each
             // in its own slice; `flush` grows it for a frame that needs more.
             self.mtlBufCapacity = bufSize * 4;
-            self.vertexBuffers = .{};
-            // Backend-specific shader sources: Metal takes a combined MSL
-            // library with `vmain` + `fmain` entry points; GLES3 takes a
-            // separate vertex / fragment pair. Caller selects via OS gate.
+            self.vertexBuffers = .{ allocator = self.allocator };
             inline if @host.os == .android {
-                self.mtlShader = self.gpu.createShader(UI_VERT_SRC_ES, UI_FRAG_SRC_ES);
+                self.makeGles3Shaders();
             }
             inline if @host.os == .ios or @host.os == .macos {
-                self.mtlShader = self.gpu.createShader(UI_MSL_SRC, "");
+                self.makeMetalShaders();
             }
             whitePx : [4]u8 = .[255, 255, 255, 255];
             self.whiteTexture = self.gpu.createTexture(1, 1, .rgba8, *whitePx[0]);
         } else {
             // ── GL backend ─────────────────────────────────────────────
-            // Create shader (ES for WASM/WebGL2 + iOS GLES3, Core for desktop GL 3.3)
-            inline if @host.os == .wasm or @host.os == .ios {
-                self.shader = createProgram(UI_VERT_SRC_ES, UI_FRAG_SRC_ES);
-            } else {
-                self.shader = createProgram(UI_VERT_SRC_CORE, UI_FRAG_SRC_CORE);
-            }
-            self.projLoc = glGetUniformLocation(self.shader, "uProj");
-            self.texLoc = glGetUniformLocation(self.shader, "uTex");
-            glUniformBlockBinding(self.shader, glGetUniformBlockIndex(self.shader, "uFrag0"), 0);
+            self.glCore = glProgram(UI_CORE_FRAG_SRC_ES);
+            self.glShadow = glProgram(UI_SHADOW_FRAG_SRC_ES);
+            self.glBlur = glProgram(UI_BLUR_FRAG_SRC_ES);
+            self.glWater = glProgram(UI_WATER_FRAG_SRC_ES);
+            clippedWater := withLines(UI_WATER_FRAG_SRC_ES, CLIPPED_LINE);
+            self.glClippedWater = glProgram(clippedWater);
+            context.allocator.free(clippedWater);
             glGenBuffers(1, *self.gradientUbo);
-            glUniformBlockBinding(self.shader, glGetUniformBlockIndex(self.shader, "uFrag1"), 1);
             glGenBuffers(1, *self.clipUbo);
+            glGenBuffers(1, *self.tapsUbo);
+            glGenBuffers(1, *self.waterUbo);
+            // A draw reads its stage's blocks whether or not a table was
+            // handed over, and a frame with no gradient hands over none.
+            glBindBuffer(GL_UNIFORM_BUFFER, self.gradientUbo);
+            glBufferData(GL_UNIFORM_BUFFER, GRADIENT_TABLE_BYTES, self.gradientTable.ptr, GL_DYNAMIC_DRAW);
+            glBindBufferBase(GL_UNIFORM_BUFFER, 0, self.gradientUbo);
+            glBindBuffer(GL_UNIFORM_BUFFER, self.clipUbo);
+            glBufferData(GL_UNIFORM_BUFFER, CLIP_TABLE_BYTES, null, GL_DYNAMIC_DRAW);
+            glBindBufferBase(GL_UNIFORM_BUFFER, 1, self.clipUbo);
 
             // Create VAO/VBO
             glGenVertexArrays(1, *self.vao);
             glGenBuffers(1, *self.vbo);
             glBindVertexArray(self.vao);
             glBindBuffer(GL_ARRAY_BUFFER, self.vbo);
-            glBufferData(GL_ARRAY_BUFFER, bufSize, null, GL_DYNAMIC_DRAW);
+            glBufferData(GL_ARRAY_BUFFER, bufSize as isize, null, GL_DYNAMIC_DRAW);
 
             // pos (2 floats)
             glVertexAttribPointer(0, 2, GL_FLOAT, 0, UI_VERTEX_BYTES, null);
@@ -341,6 +608,135 @@ UIRenderer :: struct {
         }
     }
 
+    // Releases what init and the frames made: the vertex memory, the
+    // gradient table and the tessellator, and through `gpu` or GL the
+    // shaders, the buffers, the textures and the targets. The target
+    // renderToTarget draws into, and the glyph cache's atlases, are the
+    // caller's. Call it while the GPU, or the GL context, still holds what
+    // it releases. The renderer is then as a new one on the same `gpu`.
+    deinit :: (self: *UIRenderer) {
+        for t in self.bitmaps.items { self.releaseTexture(t.texture); }
+        self.releaseTexture(self.whiteTexture);
+        for t in self.maskTargets { if held := t { self.releasePassTarget(held); } }
+        for t in .[self.blurShrunk, self.blurAcross, self.blurBackdrop, self.frameCopy] {
+            if held := t { self.releasePassTarget(held); }
+        }
+        if self.gpu != null {
+            for b in self.vertexBuffers.items { self.gpu.destroyBuffer(b.handle); }
+            for stage in .[UiStage.core, .shadow, .blur, .water, .clippedWater] {
+                self.gpu.destroyShader(self.shaders.of(stage));
+            }
+            for set in .[self.meshShaders, self.skinShaders, self.skinMaterialShaders] {
+                if shaders := set {
+                    self.gpu.destroyShader(shaders.clipped);
+                    self.gpu.destroyShader(shaders.open);
+                }
+            }
+            self.gpu.destroyBuffer(self.meshVbuf);
+            self.gpu.destroyIndexBuffer(self.meshIbuf);
+            self.gpu.destroyBuffer(self.skinVbuf);
+            self.gpu.destroyIndexBuffer(self.skinIbuf);
+        } else {
+            for stage in .[UiStage.core, .shadow, .blur, .water, .clippedWater] {
+                glDeleteProgram(self.glProgramOf(stage).program);
+            }
+            glDeleteVertexArrays(1, *self.vao);
+            glDeleteBuffers(1, *self.vbo);
+            glDeleteBuffers(1, *self.gradientUbo);
+            glDeleteBuffers(1, *self.clipUbo);
+            glDeleteBuffers(1, *self.tapsUbo);
+            glDeleteBuffers(1, *self.waterUbo);
+        }
+        self.bitmaps.deinit();
+        self.vertexBuffers.deinit();
+        self.paths.deinit();
+        self.allocator.free(self.gradientTable);
+        self.allocator.deallocBytes(self.scratch);
+        gpu := self.gpu;
+        self.* = .{ gpu = gpu };
+    }
+
+    // Releases a texture the renderer made.
+    releaseTexture :: (self: *UIRenderer, tex: u32) {
+        if self.gpu != null {
+            self.gpu.destroyTexture(tex);
+        } else {
+            name := tex;
+            glDeleteTextures(1, *name);
+        }
+    }
+
+    // Releases a target `passTarget` made.
+    releasePassTarget :: (self: *UIRenderer, t: PassTarget) {
+        if self.gpu != null {
+            self.gpu.destroyRenderTarget(t.target);
+            return;
+        }
+        held := t;
+        glDeleteFramebuffers(1, *held.target);
+        glDeleteTextures(1, *held.texture);
+    }
+
+    // Makes the shaders of the stages from the GLSL ES sources, as GLES3
+    // takes them. False when the GPU does not make one of them.
+    makeGles3Shaders :: (self: *UIRenderer) -> bool {
+        self.language = .glsl;
+        clippedWater := withLines(UI_WATER_FRAG_SRC_ES, CLIPPED_LINE);
+        defer context.allocator.free(clippedWater);
+        self.shaders = .{
+            core = self.gpu.createShader(UI_VERT_SRC_ES, UI_CORE_FRAG_SRC_ES),
+            shadow = self.gpu.createShader(UI_VERT_SRC_ES, UI_SHADOW_FRAG_SRC_ES),
+            blur = self.gpu.createShader(UI_VERT_SRC_ES, UI_BLUR_FRAG_SRC_ES),
+            water = self.gpu.createShader(UI_VERT_SRC_ES, UI_WATER_FRAG_SRC_ES),
+            clippedWater = self.gpu.createShader(UI_VERT_SRC_ES, clippedWater),
+        };
+        self.shaders.made()
+    }
+
+    // Makes the shaders of the stages from the MSL sources. False when the
+    // GPU does not make one of them.
+    makeMetalShaders :: (self: *UIRenderer) -> bool {
+        self.language = .msl;
+        clippedWater := withLines(UI_WATER_MSL_SRC, CLIPPED_LINE);
+        defer context.allocator.free(clippedWater);
+        self.shaders = .{
+            core = self.gpu.createShader(UI_CORE_MSL_SRC, ""),
+            shadow = self.gpu.createShader(UI_SHADOW_MSL_SRC, ""),
+            blur = self.gpu.createShader(UI_BLUR_MSL_SRC, ""),
+            water = self.gpu.createShader(UI_WATER_MSL_SRC, ""),
+            clippedWater = self.gpu.createShader(clippedWater, ""),
+        };
+        self.shaders.made()
+    }
+
+    // GL side: the program of a stage.
+    glProgramOf :: (self: *UIRenderer, stage: UiStage) -> GlProgram {
+        match stage {
+            case .core: self.glCore;
+            case .shadow: self.glShadow;
+            case .blur: self.glBlur;
+            case .water: self.glWater;
+            case .clippedWater: self.glClippedWater;
+        }
+    }
+
+    // Makes the draws queued from here draw in `stage`, after drawing the
+    // batch queued in another. The frame's projection goes with it: GL
+    // holds one a program.
+    useStage :: (self: *UIRenderer, stage: UiStage) {
+        if stage == self.stage { return; }
+        self.flush();
+        self.stage = stage;
+        if self.gpu != null {
+            self.gpu.setShader(self.shaders.of(stage));
+            self.gpu.setVertexConstants(1, *self.uiProj.data[0], 64);
+        } else {
+            prog := self.glProgramOf(stage);
+            glUseProgram(prog.program);
+            glUniformMatrix4fv(prog.projLoc, 1, 0, *self.uiProj.data[0]);
+        }
+    }
+
     // Make `vertices` / `indices` the mesh that `.mesh` render nodes address,
     // replacing any earlier one. Indices are absolute into `vertices`, so a
     // node's range is `drawIndexed(indexFirst, indexCount)` verbatim.
@@ -349,14 +745,8 @@ UIRenderer :: struct {
         if self.gpu == null { return false; }
         if vertices.len == 0 or indices.len == 0 { return false; }
 
-        if self.meshShader == 0 {
-            inline if @host.os == .android {
-                self.meshShader = self.gpu.createShader(MESH_VERT_SRC_ES, MESH_FRAG_SRC_ES);
-            }
-            inline if @host.os == .ios or @host.os == .macos {
-                self.meshShader = self.gpu.createShader(MESH_MSL_SRC, "");
-            }
-            if self.meshShader == 0 { return false; }
+        if self.meshShaders == null {
+            self.meshShaders = self.makeMeshShaders(MESH_SOURCES, "") ?? return false;
         }
 
         self.gpu.destroyBuffer(self.meshVbuf);
@@ -383,14 +773,11 @@ UIRenderer :: struct {
         if self.gpu == null { return false; }
         if vertices.len == 0 or indices.len == 0 { return false; }
 
-        if self.skinShader == 0 {
-            inline if @host.os == .android {
-                self.skinShader = self.gpu.createShader(SKINNED_VERT_SRC_ES, SKINNED_FRAG_SRC_ES);
-            }
-            inline if @host.os == .ios or @host.os == .macos {
-                self.skinShader = self.gpu.createShader(SKINNED_MSL_SRC, "");
-            }
-            if self.skinShader == 0 { return false; }
+        if self.skinShaders == null {
+            self.skinShaders = self.makeMeshShaders(SKINNED_SOURCES, "") ?? return false;
+        }
+        if self.skinMaterialShaders == null {
+            self.skinMaterialShaders = self.makeMeshShaders(SKINNED_SOURCES, "#define MATERIALS\n") ?? return false;
         }
 
         self.gpu.destroyBuffer(self.skinVbuf);
@@ -407,6 +794,43 @@ UIRenderer :: struct {
         self.gpu.updateIndexBuffer(self.skinIbuf, *indices[0], ibytes);
         self.skinIndexCount = indices.len as i32;
         true
+    }
+
+    // The clipped and open shaders of `sources`, each with the lines
+    // `defines`, in the stages' language. Null when the GPU does not make
+    // both.
+    makeMeshShaders :: (self: *UIRenderer, sources: MeshSources, defines: string) -> ?MeshShaders {
+        clippedLines := fmt.concat(defines, CLIPPED_LINE);
+        defer context.allocator.free(clippedLines);
+        clipped := self.makeMeshShader(sources, clippedLines) ?? return null;
+        if open := self.makeMeshShader(sources, defines) {
+            return MeshShaders{ clipped = clipped, open = open };
+        }
+        self.gpu.destroyShader(clipped);
+        null
+    }
+
+    // The shader of `sources` with `lines` after the first line of each
+    // stage, in the stages' language. Null with no language, or when the
+    // GPU does not make it.
+    makeMeshShader :: (self: *UIRenderer, sources: MeshSources, lines: string) -> ?ShaderHandle {
+        language := self.language ?? return null;
+        shader := match language {
+            case .glsl: {
+                vert := withLines(sources.vert, lines);
+                defer context.allocator.free(vert);
+                frag := withLines(sources.frag, lines);
+                defer context.allocator.free(frag);
+                self.gpu.createShader(vert, frag)
+            }
+            case .msl: {
+                msl := withLines(sources.msl, lines);
+                defer context.allocator.free(msl);
+                self.gpu.createShader(msl, "")
+            }
+        };
+        if shader == 0 { return null; }
+        shader
     }
 
     // The palette every later `.skinnedMesh` range skins against. Sticky in
@@ -449,11 +873,7 @@ UIRenderer :: struct {
         while i < self.bitmaps.len {
             t := self.bitmaps.items[i];
             if t.frame < self.frameIndex - 1 {
-                if self.gpu != null {
-                    self.gpu.destroyTexture(t.texture);
-                } else {
-                    glDeleteTextures(1, *t.texture);
-                }
+                self.releaseTexture(t.texture);
                 self.bitmaps.items[i] = self.bitmaps.items[self.bitmaps.len - 1];
                 self.bitmaps.items.len -= 1;
                 continue;
@@ -465,23 +885,60 @@ UIRenderer :: struct {
     begin :: (self: *UIRenderer, width: f32, height: f32, fontTexture: u32) {
         self.frameIndex += 1;
         self.dropBitmaps();
+        self.start(width, height, fontTexture);
+    }
+
+    // Draws `tree` into the colour of the render target `rt`, cleared to
+    // `clear` first: a scene `w` × `h` points, `dpiScale` pixels a point,
+    // that fills the target. The target then holds premultiplied colour,
+    // which RenderContext.addRenderTargetImage draws upright. It draws
+    // outside the renderer's frame, before `begin` or after the frame's
+    // last `flush`, and counts no frame, so the bitmaps' textures stay. A
+    // backdrop blur in `tree` draws nothing: a target holds no frame for it
+    // to read. False without a GPU backend, when `rt` holds no colour, or
+    // when the GPU opens no pass on `rt`.
+    renderToTarget :: (self: *UIRenderer, rt: RenderTargetHandle, w: f32, h: f32, dpiScale: f32, tree: *RenderTree, clear: ClearColor = ClearColor.transparent()) -> bool {
+        if self.gpu == null { return false; }
+        if self.gpu.renderTargetColor(rt) == null { return false; }
+        if !self.gpu.beginPass(rt, clear) { return false; }
+        frameScale := self.dpiScale;
+        self.dpiScale = dpiScale;
+        self.baked = rt;
+        self.start(w, h, self.whiteTexture);
+        self.process(tree);
+        if gFont != null { gFont.uploadAtlasToGpu(); }
+        self.flush();
+        self.gpu.endPass();
+        self.baked = null;
+        self.dpiScale = frameScale;
+        true
+    }
+
+    // Readies the batches of a scene `width` × `height` points, drawn into
+    // the frame or pass the GPU has open, `texture` bound.
+    start :: (self: *UIRenderer, width: f32, height: f32, texture: u32) {
         self.screenWidth = width;
         self.screenHeight = height;
         self.vertexCount = 0;
-        self.currentTexture = fontTexture;
+        self.currentTexture = texture;
         self.drawCalls = 0;
         self.gradientCount = 0;
         self.gradientStopCount = 0;
-        // The fragment stage reads the table in every batch, so each frame
-        // hands it over with its first.
-        self.gradientsChanged = true;
         self.clipCount = 0;
         self.clipsChanged = true;
         self.maskCount = 0;
+        self.layer = null;
+        self.lost = false;
+        self.glFrame = self.boundFramebuffer();
 
-        proj := math.Mat4.ortho(0.0, width, height, 0.0, -1.0, 1.0);
+        proj := self.projection();
         self.uiProj = proj;
         self.pipeline = .ui;
+        self.meshShader = null;
+        self.cull = .none;
+        self.materials = null;
+        self.blend = self.drawBlend();
+        self.stage = .core;
 
         if self.gpu != null {
             self.takeVertexBuffer();
@@ -489,20 +946,19 @@ UIRenderer :: struct {
             // before the UI leaves its own behind. `.disabled` neither tests
             // nor writes depth, so UI quads and the mesh nodes drawn after
             // them keep paint order.
-            self.gpu.setBlendMode(.alpha);
+            self.gpu.setBlendMode(self.blend);
             self.gpu.setCullMode(.none);
             self.gpu.setDepthMode(.disabled);
-            self.gpu.setShader(self.mtlShader);
+            self.gpu.setShader(self.shaders.core);
             self.gpu.setVertexBuffer(self.mtlVbuf);
             self.gpu.setVertexConstants(1, *proj.data[0], 64);
-            self.gpu.setTexture(0, fontTexture);
+            self.gpu.setTexture(0, texture);
         } else {
             // GL: bind everything for the frame.
-            glUseProgram(self.shader);
-            glUniformMatrix4fv(self.projLoc, 1, 0, *proj.data[0]);
-            glUniform1i(self.texLoc, 0);
+            glUseProgram(self.glCore.program);
+            glUniformMatrix4fv(self.glCore.projLoc, 1, 0, *proj.data[0]);
             glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D, fontTexture);
+            glBindTexture(GL_TEXTURE_2D, texture);
             glBindVertexArray(self.vao);
             glBindBuffer(GL_ARRAY_BUFFER, self.vbo);
             glEnable(GL_BLEND);
@@ -510,6 +966,7 @@ UIRenderer :: struct {
             glDisable(GL_CULL_FACE);
             glDisable(GL_DEPTH_TEST);
         }
+        self.aimVertices();
     }
 
     bindTexture :: (self: *UIRenderer, tex: u32) {
@@ -519,11 +976,67 @@ UIRenderer :: struct {
         }
     }
 
+    // The mode the renderer's own draws blend by: `.over` into a target or
+    // a layer, which keep their colour premultiplied, and `.alpha` into a
+    // frame.
+    drawBlend :: (self: *UIRenderer) -> BlendMode => if self.baked != null or self.layer != null then .over else .alpha;
+
+    // Makes the draws queued from here blend by `mode`, after drawing the
+    // batch queued in another.
+    blendBy :: (self: *UIRenderer, mode: BlendMode) {
+        if mode == self.blend { return; }
+        self.flush();
+        self.blend = mode;
+        if self.gpu != null {
+            self.gpu.setBlendMode(mode);
+        } else {
+            glBlend(mode);
+        }
+    }
+
+    // The mode `node` blends by. A node that covers each of its pixels
+    // whole in an opaque colour draws the same pixels by `.opaque` as by
+    // the draw blend: it joins a batch queued in the draw blend, and takes
+    // `.opaque` where the batch queued is empty or has to be drawn first.
+    nodeBlend :: (self: *UIRenderer, node: RenderNode) -> BlendMode {
+        if node.target != null { return .premultiplied; }
+        draw := self.drawBlend();
+        if !self.coversOpaque(node) { return draw; }
+        if self.blend == draw and self.vertexCount > 0 { return draw; }
+        .opaque
+    }
+
+    // Whether `node` is a rect with no rounded corner and no stroke, in a
+    // colour of full alpha, and no clip in force rounds a corner: it
+    // covers each pixel it draws whole and opaque.
+    coversOpaque :: (self: *UIRenderer, node: RenderNode) -> bool {
+        if node.type == .roundedRect {
+            if node.cornerRadius != 0.0 or node.strokeWidth != 0.0 { return false; }
+        } else if node.type != .rect {
+            return false;
+        }
+        if node.fill != .color or node.fill.color.af() * node.opacity < 1.0 { return false; }
+        for i in 0..self.clipCount {
+            if self.clips[i].radius > 0.0 { return false; }
+        }
+        true
+    }
+
+    // The texture an image or quad node reads: a render target's colour,
+    // the texture made of its bitmap, or its own. Null for a target that
+    // holds no colour, and for any target without a GPU backend.
+    textureOf :: (self: *UIRenderer, node: RenderNode) -> ?u32 {
+        if rt := node.target {
+            if self.gpu == null { return null; }
+            return self.gpu.renderTargetColor(rt);
+        }
+        if b := node.bitmap { return self.bitmapTexture(b); }
+        node.textureId
+    }
+
     // Emit a quad (2 triangles = 6 vertices)
     pushQuad :: (self: *UIRenderer, frame: Frame, color: Ink, stroke: Ink, radius: f32, borderW: f32) {
-        if self.vertexCount + 6 > MAX_UI_VERTICES {
-            self.flush();
-        }
+        self.roomFor(6);
 
         x0 := frame.origin.x;
         y0 := frame.origin.y;
@@ -544,9 +1057,7 @@ UIRenderer :: struct {
 
     // Emit a quad with custom UV coordinates (for sprite sheet sub-textures)
     pushQuadUv :: (self: *UIRenderer, frame: Frame, color: Ink, stroke: Ink, radius: f32, borderW: f32, uvMin: Point, uvMax: Point) {
-        if self.vertexCount + 6 > MAX_UI_VERTICES {
-            self.flush();
-        }
+        self.roomFor(6);
 
         x0 := frame.origin.x;
         y0 := frame.origin.y;
@@ -567,6 +1078,19 @@ UIRenderer :: struct {
         self.writeVertex(x1, y0, uMax, vMin, color, stroke, radius, borderW, w, h);
         self.writeVertex(x1, y1, uMax, vMax, color, stroke, radius, borderW, w, h);
         self.writeVertex(x0, y1, uMin, vMax, color, stroke, radius, borderW, w, h);
+    }
+
+    // The two triangles of `quad`, split along the line from its second
+    // corner to its fourth, reading the bound texture times `color`, the
+    // IMAGE_MODE `params.y` of its vertices `texels`.
+    pushTexturedQuad :: (self: *UIRenderer, quad: TexturedQuad, color: Ink, texels: f32) {
+        self.roomFor(6);
+        corners : [6]i64 = .[0, 1, 3, 1, 2, 3];
+        for i in corners {
+            p := quad.corners[i];
+            uv := quad.uvs[i];
+            self.writeVertex(p.x, p.y, uv.x, uv.y, color, NO_INK, IMAGE_MODE, texels, 0.0, 0.0);
+        }
     }
 
     writeVertex :: (self: *UIRenderer, x: f32, y: f32, u: f32, v: f32, color: Ink, stroke: Ink, cr: f32, bw: f32, rw: f32, rh: f32) {
@@ -590,66 +1114,155 @@ UIRenderer :: struct {
         self.vertexCount += 1;
     }
 
-    // Room in the table for the gradients among `fill` and `stroke`, which
-    // the paints of one node are; a table too full for them starts over
-    // after the batch that reads it.
-    reserveGradients :: (self: *UIRenderer, tree: *RenderTree, fill: NodePaint, stroke: NodePaint) {
+    // What the vertices of a node painted in `fill` and `stroke` carry,
+    // `alpha` scaling each paint's own, on the quad over `box` or, at a null
+    // box, on anything else. A gradient takes the table's gradient that
+    // reads as it does, or the table's next place. A table too full for the
+    // node's gradients starts over after the batch that reads it, so the
+    // node's vertices read both from one table.
+    inks :: (self: *UIRenderer, tree: *RenderTree, fill: NodePaint, stroke: NodePaint, alpha: f32, box: ?Frame) -> NodeInks {
+        f := self.lookUp(tree, fill, box);
+        s := self.lookUp(tree, stroke, box);
         gradients := 0;
         stops := 0;
-        if fill == .gradient {
+        if f.gradient and f.held == null {
             gradients += 1;
-            stops += tree.gradients.items[fill.gradient].stopCount;
+            if f.stopsAt == null { stops += f.stops.len; }
         }
-        if stroke == .gradient {
+        if s.gradient and s.held == null {
             gradients += 1;
-            stops += tree.gradients.items[stroke.gradient].stopCount;
+            if s.stopsAt == null { stops += s.stops.len; }
         }
-        if self.gradientCount + gradients <= BATCH_GRADIENTS and self.gradientStopCount + stops <= BATCH_STOPS { return; }
-        self.flush();
-        self.gradientCount = 0;
-        self.gradientStopCount = 0;
+        if self.gradientCount + gradients > BATCH_GRADIENTS or self.gradientStopCount + stops > BATCH_STOPS {
+            self.flush();
+            self.gradientCount = 0;
+            self.gradientStopCount = 0;
+            f.held = null;
+            f.stopsAt = null;
+            s.held = null;
+            s.stopsAt = null;
+        }
+        fillInk := self.place(f, fill, alpha);
+        // The place the fill took may read as the stroke does.
+        if f.gradient and f.held == null and s.gradient and s.held == null { s = self.lookUp(tree, stroke, box); }
+        NodeInks{ fill = fillInk, stroke = self.place(s, stroke, alpha) }
     }
 
-    // What a vertex painted in `paint` carries, `alpha` scaling the paint's
-    // own. A gradient takes the table's next place, which `reserveGradients`
-    // made room for.
-    ink :: (self: *UIRenderer, tree: *RenderTree, paint: NodePaint, alpha: f32) -> Ink {
+    // What a vertex painted in `paint` alone carries, as `inks` gives it.
+    ink :: (self: *UIRenderer, tree: *RenderTree, paint: NodePaint, alpha: f32, box: ?Frame) -> Ink =>
+        self.inks(tree, paint, .color(COLOR_TRANSPARENT), alpha, box).fill;
+
+    // `paint` as the table holds it for the quad over `box` or, at a null
+    // box, for anything else.
+    lookUp :: (self: *UIRenderer, tree: *RenderTree, paint: NodePaint, box: ?Frame) -> Lookup {
+        match paint {
+            case .color: Lookup{};
+            case .gradient: |index| {
+                g := tree.gradients.items[index];
+                l := Lookup{ gradient = true, want = tableGradient(g, box), stops = tree.stopsOf(g) };
+                l.held = self.findGradient(l.want, l.stops);
+                if l.held == null { l.stopsAt = self.findStops(l.stops); }
+                l
+            }
+        }
+    }
+
+    // What a vertex painted in `paint`, which `l` looked up, carries, `alpha`
+    // scaling the paint's own. A gradient the table does not hold takes its
+    // next place.
+    place :: (self: *UIRenderer, l: Lookup, paint: NodePaint, alpha: f32) -> Ink {
         match paint {
             case .color: |col| Ink{ r = col.rf(), g = col.gf(), b = col.bf(), a = col.af() * alpha };
             case .gradient: |index| {
-                g := tree.gradients.items[index];
-                at := self.gradientCount * 12;
-                t := self.gradientTable;
-                t[at + 0] = g.space.a;
-                t[at + 1] = g.space.c;
-                t[at + 2] = g.space.tx;
-                t[at + 3] = if g.shape == .radial then 1.0 else 0.0;
-                t[at + 4] = g.space.b;
-                t[at + 5] = g.space.d;
-                t[at + 6] = g.space.ty;
-                t[at + 7] = 0.0;
-                t[at + 8] = self.gradientStopCount as f32;
-                t[at + 9] = g.stopCount as f32;
-                t[at + 10] = 0.0;
-                t[at + 11] = 0.0;
-                for stop in tree.stopsOf(g) {
-                    so := (BATCH_GRADIENTS * 3 + self.gradientStopCount * 2) * 4;
-                    sa := stop.color.af();
-                    t[so + 0] = stop.color.rf() * sa;
-                    t[so + 1] = stop.color.gf() * sa;
-                    t[so + 2] = stop.color.bf() * sa;
-                    t[so + 3] = sa;
-                    t[so + 4] = stop.at;
-                    t[so + 5] = 0.0;
-                    t[so + 6] = 0.0;
-                    t[so + 7] = 0.0;
-                    self.gradientStopCount += 1;
-                }
-                self.gradientCount += 1;
-                self.gradientsChanged = true;
-                Ink{ r = GRADIENT_PAINT + (self.gradientCount - 1) as f32, g = 0.0, b = 0.0, a = alpha }
+                slot : i64 = 0;
+                if held := l.held { slot = held; } else { slot = self.addGradient(l.want, l.stops, l.stopsAt); }
+                Ink{ r = GRADIENT_PAINT + slot as f32, g = 0.0, b = 0.0, a = alpha }
             }
         }
+    }
+
+    // The table's gradient that reads as `want` does with `stops`, or null.
+    // A space on a box is read over its uv's [0, 1]², one on the scene over
+    // the screen.
+    findGradient :: (self: *UIRenderer, want: TableGradient, stops: []GradientStop) -> ?@int(63, .signed) {
+        w : f32 = if want.onBox then 1.0 else self.screenWidth;
+        h : f32 = if want.onBox then 1.0 else self.screenHeight;
+        for i in 0..self.gradientCount {
+            have := self.tableGradients[i];
+            if have.shape != want.shape or have.onBox != want.onBox or have.stopCount != want.stopCount { continue; }
+            a := have.space;
+            b := want.space;
+            drift := math.abs(a.a - b.a) * w + math.abs(a.c - b.c) * h + math.abs(a.tx - b.tx);
+            if want.shape == .radial {
+                drift += math.abs(a.b - b.b) * w + math.abs(a.d - b.d) * h + math.abs(a.ty - b.ty);
+            }
+            if drift <= GRADIENT_MATCH and self.holdsStops(have.firstStop, stops) { return i as @int(63, .signed); }
+        }
+        null
+    }
+
+    // Where the table's stops hold `stops` as a run, or null.
+    findStops :: (self: *UIRenderer, stops: []GradientStop) -> ?@int(63, .signed) {
+        at : i64 = 0;
+        while at + stops.len <= self.gradientStopCount {
+            if self.holdsStops(at, stops) { return at as @int(63, .signed); }
+            at += 1;
+        }
+        null
+    }
+
+    // Whether the table's stops from `at` on are `stops`.
+    holdsStops :: (self: *UIRenderer, at: i64, stops: []GradientStop) -> bool {
+        for i in 0..stops.len {
+            have := self.tableStops[at + i];
+            if have.at != stops[i].at or have.color != stops[i].color { return false; }
+        }
+        true
+    }
+
+    // Puts `want` in the table's next place, with `stops` as the run the
+    // table holds at `stopsAt`, or at a null `stopsAt` in its next places
+    // for stops.
+    addGradient :: (self: *UIRenderer, want: TableGradient, stops: []GradientStop, stopsAt: ?@int(63, .signed)) -> i64 {
+        g := want;
+        if held := stopsAt { g.firstStop = held; } else { g.firstStop = self.addStops(stops); }
+        kind : f32 = 0.0;
+        if g.shape == .radial { kind += 1.0; }
+        if g.onBox { kind += 2.0; }
+        i := self.gradientCount;
+        self.tableGradients[i] = g;
+        t := self.gradientTable;
+        at := i * 8;
+        t[at + 0] = g.space.a;
+        t[at + 1] = g.space.c;
+        t[at + 2] = g.space.tx;
+        t[at + 3] = kind;
+        t[at + 4] = g.space.b;
+        t[at + 5] = g.space.d;
+        t[at + 6] = g.space.ty;
+        t[at + 7] = (g.firstStop * STOP_RUN + g.stopCount) as f32;
+        self.gradientCount += 1;
+        self.gradientsChanged = true;
+        i
+    }
+
+    // Puts `stops` in the table's next places for stops, and gives the first.
+    addStops :: (self: *UIRenderer, stops: []GradientStop) -> i64 {
+        first := self.gradientStopCount;
+        t := self.gradientTable;
+        for stop in stops {
+            s := self.gradientStopCount;
+            self.tableStops[s] = stop;
+            so := STOP_COLORS_AT + s * 4;
+            sa := stop.color.af();
+            t[so + 0] = stop.color.rf() * sa;
+            t[so + 1] = stop.color.gf() * sa;
+            t[so + 2] = stop.color.bf() * sa;
+            t[so + 3] = sa;
+            t[STOP_PLACES_AT + s] = stop.at;
+            self.gradientStopCount += 1;
+        }
+        first
     }
 
     // Walk the render tree and emit quads
@@ -657,40 +1270,66 @@ UIRenderer :: struct {
         i := 0;
         while i < tree.nodes.len {
             node := tree.nodes.items[i];
-            if drawsIn2d(node.type) { self.usePipeline(.ui); }
+            if drawsIn2d(node.type) {
+                self.usePipeline(.ui);
+                match node.type {
+                    case .shadow: self.useStage(.shadow);
+                    case .insetShadow: self.useStage(.shadow);
+                    // drawBackdropBlur takes the blur stage once it draws,
+                    // and drawWater a water stage.
+                    case .backdropBlur: {}
+                    case .water: {}
+                    else: self.useStage(.core);
+                }
+                self.blendBy(self.nodeBlend(node));
+            }
             match node.type {
                 case .rect: {
-                    self.reserveGradients(tree, node.fill, node.stroke);
-                    self.pushQuad(node.frame, self.ink(tree, node.fill, 1.0), NO_INK, 0.0, 0.0);
+                    self.pushQuad(node.frame, self.ink(tree, node.fill, node.opacity, node.frame), NO_INK, 0.0, 0.0);
                 }
                 case .roundedRect: {
-                    self.reserveGradients(tree, node.fill, node.stroke);
-                    fill := self.ink(tree, node.fill, 1.0);
-                    stroke := self.ink(tree, node.stroke, 1.0);
-                    self.pushQuad(node.frame, fill, stroke, node.cornerRadius, node.strokeWidth);
+                    paints := self.inks(tree, node.fill, node.stroke, node.opacity, node.frame);
+                    self.pushQuad(node.frame, paints.fill, paints.stroke, node.cornerRadius, node.strokeWidth);
                 }
                 case .text: {
                     if face := node.face {
-                        self.reserveGradients(tree, node.fill, node.stroke);
-                        self.renderText(node, face, self.ink(tree, node.fill, 1.0));
+                        self.renderText(node, face, self.ink(tree, node.fill, node.opacity, null));
                     }
                 }
                 case .image: {
-                    tex := node.textureId;
-                    if b := node.bitmap { tex = self.bitmapTexture(b); }
-                    self.bindTexture(tex);
-                    self.pushQuadUv(node.frame, Ink{ r = 1.0, g = 1.0, b = 1.0, a = node.opacity }, NO_INK, IMAGE_MODE, 0.0, node.uvMin, node.uvMax);
+                    if tex := self.textureOf(node) {
+                        self.bindTexture(tex);
+                        uvMin := node.uvMin;
+                        uvMax := node.uvMax;
+                        if node.target != null and self.rowsRunUp() {
+                            uvMin.y = 1.0 - uvMin.y;
+                            uvMax.y = 1.0 - uvMax.y;
+                        }
+                        self.pushQuadUv(node.frame, imageInk(node), NO_INK, IMAGE_MODE, imageTexels(node), uvMin, uvMax);
+                    }
+                }
+                case .quad: {
+                    if tex := self.textureOf(node) {
+                        self.bindTexture(tex);
+                        quad := tree.quads.items[node.quad];
+                        if node.target != null and self.rowsRunUp() {
+                            for k in 0..4 { quad.uvs[k].y = 1.0 - quad.uvs[k].y; }
+                        }
+                        self.pushTexturedQuad(quad, imageInk(node), imageTexels(node));
+                    }
                 }
                 case .mesh: {
-                    self.drawMesh(node, .mesh);
+                    self.drawMesh(tree, node, .mesh);
                 }
                 case .skinnedMesh: {
-                    self.drawMesh(node, .skinned);
+                    self.drawMesh(tree, node, .skinned);
+                }
+                case .bonePalette: {
+                    self.setBonePalette(tree.bonesOf(node.boneFirst, node.boneCount));
                 }
                 case .fillPath: {
                     self.paths.fill(tree.verbsOf(node.path), tree.pointsOf(node.path), node.fillRule, self.dpiScale);
-                    self.reserveGradients(tree, node.fill, node.stroke);
-                    self.drawPath(self.ink(tree, node.fill, node.opacity * self.paths.alpha));
+                    self.drawPath(self.paths.triangles.items, self.paths.reach, self.dpiScale, Point.zero(), self.ink(tree, node.fill, node.opacity * self.paths.alpha, null));
                 }
                 case .strokePath: {
                     self.paths.stroke(tree.verbsOf(node.path), tree.pointsOf(node.path), StrokeStyle{
@@ -701,8 +1340,14 @@ UIRenderer :: struct {
                         dash = tree.dashesOf(node.path),
                         dashPhase = node.dashPhase,
                     }, self.dpiScale);
-                    self.reserveGradients(tree, node.fill, node.stroke);
-                    self.drawPath(self.ink(tree, node.stroke, node.opacity * self.paths.alpha));
+                    self.drawPath(self.paths.triangles.items, self.paths.reach, self.dpiScale, Point.zero(), self.ink(tree, node.stroke, node.opacity * self.paths.alpha, null));
+                }
+                case .bakedPath: {
+                    baked := node.baked?!;
+                    self.drawPath(baked.triangles, baked.reach, math.max(self.dpiScale, baked.scale), node.pathOffset, self.ink(tree, node.fill, node.opacity * baked.alpha, null));
+                }
+                case .water: {
+                    self.drawWater(tree, node);
                 }
                 case .shadow: {
                     self.pushShadow(tree, node);
@@ -720,7 +1365,7 @@ UIRenderer :: struct {
                 }
                 case .clipPop: {
                     self.flush();
-                    self.clipCount -= 1;
+                    self.popClip();
                     self.applyClips();
                 }
                 case .maskPush: {
@@ -746,62 +1391,81 @@ UIRenderer :: struct {
             frame = frame,
             radius = math.min(radius, math.min(frame.size.width, frame.size.height) * 0.5),
         };
+        if self.clips[self.clipCount].radius > 0.0 { self.clipsChanged = true; }
         self.clipCount += 1;
     }
 
-    // Puts a mask node in force: a clip to its box, and the frame's pixels
-    // of the box kept as they are before anything is drawn inside it.
+    // Ends the innermost clip. The fragment stage reads the clips with a
+    // radius alone, so ending one without leaves what it reads as it is.
+    popClip :: (self: *UIRenderer) {
+        self.clipCount -= 1;
+        if self.clips[self.clipCount].radius > 0.0 { self.clipsChanged = true; }
+    }
+
+    // Puts a mask node in force: a clip to its box, and a layer of the
+    // box's pixels, clear, that what is drawn inside the mask goes into. A
+    // mesh node drawn into the layer depth-tests against the mesh nodes
+    // drawn into it since a pass last opened on it, not against the frame's.
     pushMask :: (self: *UIRenderer, node: RenderNode) {
         self.flush();
         self.pushClip(node.frame, 0.0);
-        self.masks[self.maskCount] = .{ fill = node.fill, kept = self.keepFrame(self.maskCount, self.clips[self.clipCount - 1].box) };
+        self.masks[self.maskCount] = .{ fill = node.fill, layer = self.openLayer(self.maskCount, self.clips[self.clipCount - 1].box) };
         self.maskCount += 1;
         self.applyClips();
     }
 
-    // Ends the innermost mask. The frame holds what was drawn inside it
-    // over what it held before, so drawing what was kept back over it at
-    // the alpha the mask's paint leaves out shows the drawn through the
-    // paint's alpha. The clips in force have cut the drawn already, so
-    // their corners do not cut what was kept; it goes back as opaque,
-    // which keeps an opaque frame opaque.
+    // Ends the innermost mask. Its layer, which the clips in force have cut
+    // already, draws once over what the draws go into around it, through
+    // the alpha of the mask's paint, and the clips' corners do not cut it
+    // again. The layer draws nothing when the GPU opens no pass on what is
+    // around it.
     popMask :: (self: *UIRenderer, tree: *RenderTree) {
         self.flush();
         self.maskCount -= 1;
         mask := self.masks[self.maskCount];
-        if kept := mask.kept {
-            k := self.dpiScale;
-            clipCount := self.clipCount;
-            self.clipCount = 0;
-            self.clipsChanged = true;
-            prevTexture := self.currentTexture;
-            self.currentTexture = kept.target.texture;
-            self.reserveGradients(tree, mask.fill, .color(COLOR_TRANSPARENT));
-            self.pushQuadUv(
-                Frame.make(kept.at.x as f32 / k, kept.at.y as f32 / k, kept.at.w as f32 / k, kept.at.h as f32 / k),
-                self.ink(tree, mask.fill, 1.0), NO_INK, MASK_MODE, 0.0,
-                .{ x = 0.0, y = 0.0 },
-                .{ x = kept.at.w as f32 / kept.target.w as f32, y = kept.at.h as f32 / kept.target.h as f32 });
-            if self.gpu != null {
-                self.gpu.setBlendMode(.premultiplied);
-                self.flush();
-                self.gpu.setBlendMode(.alpha);
-            } else {
-                glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-                self.flush();
-                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        if layer := mask.layer {
+            self.leave();
+            self.layer = self.innermostLayer();
+            if self.resume(false) {
+                k := self.dpiScale;
+                clipCount := self.clipCount;
+                self.clipCount = 0;
+                self.clipsChanged = true;
+                prevTexture := self.currentTexture;
+                self.currentTexture = layer.target.texture;
+                uvMin := Point{ x = 0.0, y = 0.0 };
+                uvMax := Point{ x = layer.at.w as f32 / layer.target.w as f32, y = layer.at.h as f32 / layer.target.h as f32 };
+                if self.rowsRunUp() {
+                    uvMin.y = 1.0;
+                    uvMax.y = 1.0 - uvMax.y;
+                }
+                self.pushQuadUv(
+                    Frame.make(layer.at.x as f32 / k, layer.at.y as f32 / k, layer.at.w as f32 / k, layer.at.h as f32 / k),
+                    self.ink(tree, mask.fill, 1.0, null), NO_INK, MASK_MODE, 0.0, uvMin, uvMax);
+                if self.gpu != null {
+                    self.gpu.setBlendMode(.premultiplied);
+                    self.flush();
+                    self.gpu.setBlendMode(self.blend);
+                } else {
+                    glBlend(.premultiplied);
+                    self.flush();
+                    glBlend(self.blend);
+                }
+                self.currentTexture = prevTexture;
+                self.clipCount = clipCount;
+                self.clipsChanged = true;
             }
-            self.currentTexture = prevTexture;
-            self.clipCount = clipCount;
         }
-        self.clipCount -= 1;
+        self.popClip();
         self.applyClips();
     }
 
-    // Draws the frame's pixels a scissor to `box` leaves into the target
-    // of the mask at `depth`. Null when the frame holds none of them, or
-    // the GPU makes no target.
-    keepFrame :: (self: *UIRenderer, depth: i64, box: Frame) -> ?Kept {
+    // Makes a layer of the frame's pixels a scissor to `box` leaves, in
+    // the target of the mask at `depth`, the one the draws go into, clear.
+    // Null when the frame holds none of the pixels, or when the GPU makes
+    // no target or opens no pass on it: the draws go on into what they went
+    // into, or nowhere when the GPU opens no pass on that again.
+    openLayer :: (self: *UIRenderer, depth: i64, box: Frame) -> ?Layer {
         fw := self.frameWidth();
         fh := self.frameHeight();
         cut := self.pixelsOf(box);
@@ -809,41 +1473,117 @@ UIRenderer :: struct {
         y0 := math.max(cut.y, 0);
         at := PixelRect{ x = x0, y = y0, w = math.min(cut.x + cut.w, fw) - x0, h = math.min(cut.y + cut.h, fh) - y0 };
         if at.w <= 0 or at.h <= 0 { return null; }
-
-        glFrame := self.boundFramebuffer();
         self.maskTargets[depth] = self.passTarget(self.maskTargets[depth], at.w, at.h);
-        target : PassTarget = ---;
-        if t := self.maskTargets[depth] { target = t; } else { return null; }
-        source : u32 = ---;
-        if t := self.framePixels(glFrame, at) { source = t; } else { return null; }
-
-        // The pass draws past the frame's clips.
-        clipCount := self.clipCount;
-        self.clipCount = 0;
-        self.clipsChanged = true;
-
-        // Where `source` holds the pixels' corners; its rows run down the
-        // frame on Metal and up it on GL.
-        uvMin := Point{ x = at.x as f32 / fw as f32, y = at.y as f32 / fh as f32 };
-        uvMax := Point{ x = (at.x + at.w) as f32 / fw as f32, y = (at.y + at.h) as f32 / fh as f32 };
-        if self.rowsRunUp() {
-            uvMin.y = 1.0 - uvMin.y;
-            uvMax.y = 1.0 - uvMax.y;
-        }
-        prevTexture := self.currentTexture;
-        self.beginPass(target);
-        self.currentTexture = source;
-        self.pushQuadUv(Frame.make(0.0, 0.0, at.w as f32, at.h as f32), WHITE_INK, NO_INK, IMAGE_MODE, 0.0, uvMin, uvMax);
-        self.flush();
-        self.endPass();
-        self.resumeFrame(glFrame);
-        self.currentTexture = prevTexture;
-        self.clipCount = clipCount;
-        Kept{ at = at, target = target }
+        target := self.maskTargets[depth] ?? return null;
+        under := self.layer;
+        self.leave();
+        self.layer = Layer{ at = at, target = target };
+        if self.resume(true) { return self.layer; }
+        self.layer = under;
+        _ = self.resume(false);
+        null
     }
 
-    // Cuts the draws that follow to the clips in force: the scissor to the
-    // innermost box, and the fragment stage to each clip with a radius.
+    // The layer of the innermost mask in force that has one.
+    innermostLayer :: (self: *UIRenderer) -> ?Layer {
+        i := self.maskCount;
+        while i > 0 {
+            i -= 1;
+            if l := self.masks[i].layer { return l; }
+        }
+        null
+    }
+
+    // Ends the pass the draws go into before a pass on another target: a
+    // layer's, or the target renderToTarget draws into. A pass suspends
+    // the frame itself.
+    leave :: (self: *UIRenderer) {
+        if self.gpu == null or self.lost { return; }
+        if self.layer != null or self.baked != null { self.gpu.endPass(); }
+    }
+
+    // Takes up the draws again after a pass, in what they go into: opens a
+    // pass that keeps what a layer or the target renderToTarget draws into
+    // holds, or that clears a layer at `clear`, and sets the state a pass
+    // leaves unset. False when the GPU opens no pass.
+    resume :: (self: *UIRenderer, clear: bool) -> bool {
+        if l := self.layer {
+            if self.gpu != null {
+                wipe : ?ClearColor = null;
+                if clear { wipe = ClearColor.transparent(); }
+                if !self.gpu.beginPass(l.target.target, wipe) {
+                    self.lost = true;
+                    return false;
+                }
+            } else {
+                glBindFramebuffer(GL_FRAMEBUFFER, l.target.target);
+                glViewport(0, 0, l.target.w, l.target.h);
+                if clear {
+                    glDisable(GL_SCISSOR_TEST);
+                    glClearColor(0.0, 0.0, 0.0, 0.0);
+                    glClear(GL_COLOR_BUFFER_BIT);
+                }
+            }
+        } else if rt := self.baked {
+            if !self.gpu.beginPass(rt, null) {
+                self.lost = true;
+                return false;
+            }
+        } else if self.gpu == null {
+            glBindFramebuffer(GL_FRAMEBUFFER, self.glFrame);
+            glViewport(0, 0, self.frameWidth(), self.frameHeight());
+        }
+        self.uiProj = self.projection();
+        self.clipsChanged = true;
+        if self.gpu != null {
+            self.gpu.setBlendMode(self.blend);
+            self.gpu.setShader(self.shaders.of(self.stage));
+            self.gpu.setVertexBuffer(self.mtlVbuf);
+            self.gpu.setVertexConstants(1, *self.uiProj.data[0], 64);
+            self.gradientsChanged = true;
+            self.materials = null;
+        } else {
+            prog := self.glProgramOf(self.stage);
+            glUseProgram(prog.program);
+            glBlend(self.blend);
+            glUniformMatrix4fv(prog.projLoc, 1, 0, *self.uiProj.data[0]);
+        }
+        self.lost = false;
+        self.applyClips();
+        true
+    }
+
+    // The projection of the scene onto what the draws go into, the scene's
+    // top at its top: the frame or the target renderToTarget draws into,
+    // whole, or the frame's pixels a layer holds.
+    projection :: (self: *UIRenderer) -> math.Mat4 {
+        if l := self.layer {
+            k := self.dpiScale;
+            x0 := l.at.x as f32 / k;
+            y0 := l.at.y as f32 / k;
+            return math.Mat4.ortho(x0, x0 + l.target.w as f32 / k, y0 + l.target.h as f32 / k, y0, -1.0, 1.0);
+        }
+        math.Mat4.ortho(0.0, self.screenWidth, self.screenHeight, 0.0, -1.0, 1.0)
+    }
+
+    // Maps the clip space of the frame onto that of `l`, the scene's top at
+    // the top of both.
+    layerSpace :: (self: *UIRenderer, l: Layer) -> math.Mat4 {
+        w := self.screenWidth * self.dpiScale;
+        h := self.screenHeight * self.dpiScale;
+        tw := l.target.w as f32;
+        th := l.target.h as f32;
+        m := math.Mat4.identity();
+        m.data[0] = w / tw;
+        m.data[5] = h / th;
+        m.data[12] = w / tw - 2.0 * l.at.x as f32 / tw - 1.0;
+        m.data[13] = 1.0 - h / th + 2.0 * l.at.y as f32 / th;
+        m
+    }
+
+    // Cuts the draws that follow to the innermost box of the clips in force
+    // by the scissor. The fragment stage cuts them to each clip with a
+    // radius once `sendClips` hands it the clips.
     applyClips :: (self: *UIRenderer) {
         if self.clipCount > 0 {
             self.scissor(self.clips[self.clipCount - 1].box);
@@ -852,7 +1592,6 @@ UIRenderer :: struct {
         } else {
             glDisable(GL_SCISSOR_TEST);
         }
-        self.clipsChanged = true;
     }
 
     // Hands the fragment stage the clips in force once they have changed.
@@ -876,7 +1615,12 @@ UIRenderer :: struct {
         }
         t[0] = rounded as f32;
         t[1] = self.dpiScale;
-        t[2] = self.screenHeight * self.dpiScale;
+        if l := self.layer {
+            t[2] = l.at.x as f32;
+            t[3] = (if self.rowsRunUp() then l.at.y + l.target.h else l.at.y) as f32;
+        } else if self.rowsRunUp() {
+            t[3] = self.screenHeight * self.dpiScale;
+        }
 
         if self.gpu != null {
             self.gpu.setFragmentConstants(1, *t[0], CLIP_TABLE_BYTES);
@@ -896,35 +1640,51 @@ UIRenderer :: struct {
         (self.screenHeight * self.dpiScale + 0.5) as i32
     }
 
-    // The pixels a scissor to `frame` leaves, unbounded by the frame's.
+    // The pixels a scissor to `frame` leaves, unbounded by the frame's: its
+    // edges rounded to the nearest pixel edge.
     pixelsOf :: (self: *UIRenderer, frame: Frame) -> PixelRect {
         k := self.dpiScale;
-        PixelRect{
-            x = (frame.origin.x * k) as i32,
-            y = (frame.origin.y * k) as i32,
-            w = (frame.size.width * k) as i32,
-            h = (frame.size.height * k) as i32,
-        }
+        x0 := math.round(frame.origin.x * k) as i32;
+        y0 := math.round(frame.origin.y * k) as i32;
+        x1 := math.round(frame.maxX() * k) as i32;
+        y1 := math.round(frame.maxY() * k) as i32;
+        PixelRect{ x = x0, y = y0, w = x1 - x0, h = y1 - y0 }
     }
 
-    // Cuts the draws that follow to `frame`.
+    // Cuts the draws that follow to `frame`, in the pixels of what they go
+    // into.
     scissor :: (self: *UIRenderer, frame: Frame) {
         cut := self.pixelsOf(frame);
+        h := self.frameHeight();
+        if l := self.layer {
+            cut.x -= l.at.x;
+            cut.y -= l.at.y;
+            h = l.target.h;
+        }
         if self.gpu != null {
             self.gpu.setScissor(cut.x, cut.y, cut.w, cut.h);
         } else {
-            // GL counts rows up from the bottom of the frame.
+            // GL counts rows up from the bottom of the target.
             glEnable(GL_SCISSOR_TEST);
-            glScissor(cut.x, self.frameHeight() - (cut.y + cut.h), cut.w, cut.h);
+            glScissor(cut.x, h - (cut.y + cut.h), cut.w, cut.h);
         }
     }
 
     flush :: (self: *UIRenderer) {
         if self.vertexCount == 0 { return; }
+        if self.lost {
+            self.vertexCount = 0;
+            self.aimVertices();
+            return;
+        }
+        // The batch may sample glyphs rasterized since the atlas took rows.
+        if gFont != null { gFont.flush(); }
 
         uploadSize : i64 = self.vertexCount * UI_VERTEX_BYTES;
 
-        if self.gradientsChanged {
+        // The core stage alone reads the gradient table, at a vertex painted
+        // in a gradient, which no vertex of the renderer's own passes is.
+        if self.gradientsChanged and self.gradientCount > 0 and self.stage == .core and !self.passOpen {
             if self.gpu != null {
                 self.gpu.setFragmentConstants(0, self.gradientTable.ptr, GRADIENT_TABLE_BYTES);
             } else {
@@ -934,65 +1694,92 @@ UIRenderer :: struct {
             }
             self.gradientsChanged = false;
         }
-        self.sendClips();
+        // The shrink and blur passes of a backdrop blur read no clip.
+        if !(self.passOpen and self.stage == .blur) { self.sendClips(); }
 
         if self.gpu != null {
             // Mirror the GL path: bind current texture before drawing.
             // currentTexture may have changed since the last flush.
             self.gpu.setTexture(0, self.currentTexture);
 
-            // Write this batch to a fresh slice of the GPU buffer and draw
-            // it from there. Re-using offset 0 would race against earlier
-            // still-in-flight draws (see `mtlBufOffset` comment in the
-            // struct).
-            if self.mtlBufOffset + uploadSize > self.mtlBufCapacity {
+            if self.mtlVbuf != 0 and self.mapped == null and self.mtlBufOffset + uploadSize > self.mtlBufCapacity {
                 self.growVertexBuffer(self.mtlBufOffset + uploadSize);
             }
-            byteOff := self.mtlBufOffset;
-            self.gpu.updateBufferAt(self.mtlVbuf, self.vertices, uploadSize, byteOff);
-            vertexOff : i32 = (byteOff / UI_VERTEX_BYTES) as i32;
-            self.gpu.drawTriangles(vertexOff, self.vertexCount as i32);
-            // Each batch starts on a vertex boundary so `vertexOff =
-            // byteOff / UI_VERTEX_BYTES` lands on a whole vertex (otherwise
-            // the shader reads partway through the previous vertex and the
-            // text quads end up reading garbled UVs/colors). uploadSize is
-            // already vertexCount × UI_VERTEX_BYTES so the running offset
-            // stays vertex-aligned without an extra `% UI_VERTEX_BYTES` pad.
-            self.mtlBufOffset = byteOff + uploadSize;
+            if self.mtlVbuf != 0 {
+                byteOff := self.mtlBufOffset;
+                if self.mapped == null { self.gpu.updateBufferAt(self.mtlVbuf, self.vertices, uploadSize, byteOff); }
+                // A slice is whole vertices, so each batch starts on one.
+                vertexOff : i32 = (byteOff / UI_VERTEX_BYTES) as i32;
+                self.gpu.drawTriangles(vertexOff, self.vertexCount as i32);
+                self.mtlBufOffset = byteOff + uploadSize;
+            }
         } else {
             // Only re-bind the current texture (program, projection, VAO
             // already bound in begin()). glBufferData orphans the old buffer
             // to avoid GPU sync stalls.
             glBindTexture(GL_TEXTURE_2D, self.currentTexture);
-            glBufferData(GL_ARRAY_BUFFER, uploadSize, self.vertices, GL_DYNAMIC_DRAW);
+            glBufferData(GL_ARRAY_BUFFER, uploadSize as isize, self.vertices, GL_DYNAMIC_DRAW);
             glDrawArrays(GL_TRIANGLES, 0, self.vertexCount as i32);
         }
 
         self.vertexCount = 0;
         self.drawCalls += 1;
+        self.aimVertices();
+    }
+
+    // Makes room in the batch for `n` more vertices: draws the queued batch
+    // when they do not fit, and moves to a larger vertex buffer when the
+    // rest of the one the CPU writes in place still holds fewer.
+    roomFor :: (self: *UIRenderer, n: i64) {
+        if self.vertexCount + n <= self.vertexRoom { return; }
+        self.flush();
+        if n <= self.vertexRoom { return; }
+        self.growVertexBuffer(self.mtlBufOffset + n * UI_VERTEX_BYTES);
+        self.aimVertices();
+    }
+
+    // Points `vertices` at where the next batch goes: past the batches in
+    // the vertex buffer where the CPU writes it in place, and at `scratch`
+    // otherwise.
+    aimVertices :: (self: *UIRenderer) {
+        if bytes := self.mapped {
+            self.vertices = (bytes[self.mtlBufOffset..].ptr as *void) as [*]f32;
+            self.vertexRoom = (bytes.len - self.mtlBufOffset) / UI_VERTEX_BYTES;
+            return;
+        }
+        self.vertices = self.scratch;
+        self.vertexRoom = MAX_UI_VERTICES;
     }
 
     // Makes `mtlVbuf` a buffer no frame in flight draws from, so that the
     // frame's batches leave the vertices of the frames before it alone: one
     // of `vertexBuffers`, or a new one as large as the last taken when each
-    // of them is in flight.
+    // of them is in flight. When the GPU makes no buffer, `mtlVbuf` is 0 and
+    // the frame draws no batch.
     takeVertexBuffer :: (self: *UIRenderer) {
         self.mtlBufOffset = 0;
+        self.mtlVbuf = 0;
         for b in self.vertexBuffers.items {
             if !self.gpu.bufferInFlight(b.handle) {
                 self.mtlVbuf = b.handle;
                 self.mtlBufCapacity = b.capacity;
-                return;
+                break;
             }
         }
-        self.mtlVbuf = self.gpu.createBuffer(self.mtlBufCapacity);
-        self.vertexBuffers.append(.{ handle = self.mtlVbuf, capacity = self.mtlBufCapacity });
+        if self.mtlVbuf == 0 {
+            self.mtlVbuf = self.gpu.createBuffer(self.mtlBufCapacity);
+            if self.mtlVbuf != 0 {
+                self.vertexBuffers.append(.{ handle = self.mtlVbuf, capacity = self.mtlBufCapacity });
+            }
+        }
+        self.mapped = self.gpu.bufferContents(self.mtlVbuf);
     }
 
     // Moves the rest of the frame to a buffer doubled until it holds `needed`,
     // the batches in the current buffer and the next, which takes the place
     // of the current one in `vertexBuffers`. The backend keeps the buffer it
-    // leaves until the GPU has drawn the batches in it.
+    // leaves until the GPU has drawn the batches in it. When the GPU makes no
+    // buffer, `mtlVbuf` is 0 and the rest of the frame draws no batch.
     growVertexBuffer :: (self: *UIRenderer, needed: i64) {
         capacity := self.mtlBufCapacity;
         while capacity < needed { capacity *= 2; }
@@ -1000,19 +1787,27 @@ UIRenderer :: struct {
         while self.vertexBuffers.items[at].handle != self.mtlVbuf { at += 1; }
         self.gpu.destroyBuffer(self.mtlVbuf);
         self.mtlVbuf = self.gpu.createBuffer(capacity);
+        self.mapped = null;
+        if self.mtlVbuf == 0 {
+            self.vertexBuffers.remove(at);
+            return;
+        }
         self.mtlBufCapacity = capacity;
         self.mtlBufOffset = 0;
         self.vertexBuffers.items[at] = .{ handle = self.mtlVbuf, capacity = capacity };
+        self.mapped = self.gpu.bufferContents(self.mtlVbuf);
         self.gpu.setVertexBuffer(self.mtlVbuf);
     }
 
-    // Draws the triangle range of a mesh node in the 3D pass of `pipeline`,
-    // `.mesh` or `.skinned`.
-    drawMesh :: (self: *UIRenderer, node: RenderNode, pipeline: Pipeline) {
-        if self.gpu == null { return; }
-        shader := if pipeline == .mesh then self.meshShader else self.skinShader;
+    // Draws the triangle range of a mesh node of `tree` in the 3D pass of
+    // `pipeline`, `.mesh` or `.skinned`. Its fragment stage cuts the
+    // rounded clips in force, and is the one with no cut while none is.
+    drawMesh :: (self: *UIRenderer, tree: *RenderTree, node: RenderNode, pipeline: Pipeline) {
+        if self.gpu == null or self.lost { return; }
+        shaders := (if pipeline == .mesh then self.meshShaders
+            else if node.meshMaterials != null then self.skinMaterialShaders
+            else self.skinShaders) ?? return;
         held := if pipeline == .mesh then self.meshIndexCount else self.skinIndexCount;
-        if shader == 0 { return; }
         if node.meshIndexCount <= 0 { return; }
         if node.meshIndexFirst < 0 { return; }
         if node.meshIndexFirst + node.meshIndexCount > held { return; }
@@ -1020,12 +1815,22 @@ UIRenderer :: struct {
         // The pending 2D batch belongs under the mesh in paint order, and
         // would otherwise draw in the 3D pass.
         self.flush();
-        self.sendClips();
+        self.blendBy(self.drawBlend());
         self.usePipeline(pipeline);
+        clipped := self.roundedClips();
+        if clipped { self.sendClips(); }
+        shader := shaders.of(clipped);
+        if self.meshShader != shader {
+            self.gpu.setShader(shader);
+            self.meshShader = shader;
+        }
+        self.cullBy(node.meshCull);
+        if run := node.meshMaterials { self.sendMaterials(tree.tintsOf(run)); }
 
         col := node.meshTint;
         tint : [4]f32 = .[col.rf(), col.gf(), col.bf(), col.af() * node.opacity];
         mvp := node.meshTransform;
+        if l := self.layer { mvp = self.layerSpace(l).mul(mvp); }
         self.gpu.setVertexConstants(1, *mvp.data[0], 64);
         self.gpu.setVertexConstants(2, *tint[0], 16);
         if pipeline == .mesh {
@@ -1037,47 +1842,79 @@ UIRenderer :: struct {
     }
 
     // Makes the GPU draw in `pipeline`, binding its state only when the GPU
-    // draws in another. Both 3D passes test depth by `.less`.
+    // draws in another. Both 3D passes test depth by `.less`, and a mesh
+    // node binds its shader. The 2D batches draw with no face culled.
     usePipeline :: (self: *UIRenderer, pipeline: Pipeline) {
         if self.pipeline == pipeline { return; }
         match pipeline {
             case .ui: {
                 self.gpu.setDepthMode(.disabled);
-                self.gpu.setShader(self.mtlShader);
+                self.cullBy(.none);
+                self.gpu.setShader(self.shaders.of(self.stage));
                 self.gpu.setVertexBuffer(self.mtlVbuf);
                 self.gpu.setVertexConstants(1, *self.uiProj.data[0], 64);
             }
             case .mesh: {
                 if self.pipeline == .ui { self.gpu.setDepthMode(.less); }
-                self.gpu.setShader(self.meshShader);
                 self.gpu.setVertexBuffer(self.meshVbuf);
                 self.gpu.setIndexBuffer(self.meshIbuf);
             }
             case .skinned: {
                 if self.pipeline == .ui { self.gpu.setDepthMode(.less); }
-                self.gpu.setShader(self.skinShader);
                 self.gpu.setVertexBuffer(self.skinVbuf);
                 self.gpu.setIndexBuffer(self.skinIbuf);
             }
         }
         self.pipeline = pipeline;
+        self.meshShader = null;
     }
 
-    // The triangles `paths` holds, batched with the rest of the 2D pass.
-    drawPath :: (self: *UIRenderer, ink: Ink) {
-        reach := self.paths.reach;
-        k := self.dpiScale;
-        tri := self.paths.triangles.items;
+    // Whether a clip in force rounds its corners.
+    roundedClips :: (self: *UIRenderer) -> bool {
+        for i in 0..self.clipCount {
+            if self.clips[i].radius > 0.0 { return true; }
+        }
+        false
+    }
+
+    // Makes the GPU cull the faces `mode` names, when it culls others.
+    cullBy :: (self: *UIRenderer, mode: CullMode) {
+        if mode == self.cull { return; }
+        self.gpu.setCullMode(mode);
+        self.cull = mode;
+    }
+
+    // Hands the skinned pass's fragment stage `tints` as its material
+    // table, white past them, when the frame or pass holds another.
+    sendMaterials :: (self: *UIRenderer, tints: []Color) {
+        table : [MESH_MATERIALS]Color = ---;
+        for i in 0..MESH_MATERIALS {
+            table[i] = if i < tints.len then tints[i] else COLOR_WHITE;
+        }
+        if self.materials == table { return; }
+        t : [MESH_MATERIALS * 4]f32 = ---;
+        for c, i in table, 0.. {
+            t[i * 4 + 0] = c.rf();
+            t[i * 4 + 1] = c.gf();
+            t[i * 4 + 2] = c.bf();
+            t[i * 4 + 3] = c.af();
+        }
+        self.gpu.setFragmentConstants(MATERIAL_SLOT, *t[0], MATERIAL_TABLE_BYTES);
+        self.materials = table;
+    }
+
+    // The path triangles `tri`, moved by `offset`, batched with the rest of
+    // the 2D pass. Their coverage reaches `reach` from `dist` at `k` pixels a
+    // point.
+    drawPath :: (self: *UIRenderer, tri: []PathVertex, reach: f32, k: f32, offset: Point, ink: Ink) {
         i : i64 = 0;
         while i < tri.len {
-            if self.vertexCount + 3 > MAX_UI_VERTICES {
-                self.flush();
-            }
+            self.roomFor(3);
             for j in i..i + 3 {
                 v := tri[j];
                 off := self.vertexCount * UI_VERTEX_FLOATS;
-                self.vertices[off + 0] = v.pos.x;
-                self.vertices[off + 1] = v.pos.y;
+                self.vertices[off + 0] = v.pos.x + offset.x;
+                self.vertices[off + 1] = v.pos.y + offset.y;
                 self.vertices[off + 2] = v.dist.x;
                 self.vertices[off + 3] = v.dist.y;
                 self.vertices[off + 4] = ink.r;
@@ -1098,6 +1935,92 @@ UIRenderer :: struct {
         }
     }
 
+    // Draws a water node of `tree` in a batch of its own, which reads its
+    // look, in the water stage the clips in force select. A frame of no
+    // area draws nothing. Each vertex carries the frame as its stroke, and
+    // in its params whether the texture holds premultiplied colour, then the
+    // uv a point across and a point down the frame moves by.
+    drawWater :: (self: *UIRenderer, tree: *RenderTree, node: RenderNode) {
+        if self.lost { return; }
+        w := node.frame.size.width;
+        h := node.frame.size.height;
+        if w <= 0.0 or h <= 0.0 { return; }
+        tex := self.textureOf(node) ?? return;
+        look := tree.waters.items[node.water];
+        self.useStage(if self.roundedClips() then .clippedWater else .water);
+        self.bindTexture(tex);
+        self.flush();
+        self.sendWater(tree, look);
+
+        uvMin := node.uvMin;
+        uvMax := node.uvMax;
+        if node.target != null and self.rowsRunUp() {
+            uvMin.y = 1.0 - uvMin.y;
+            uvMax.y = 1.0 - uvMax.y;
+        }
+        top := uvMin.y;
+        bottom := uvMax.y;
+        if look.reflection != null {
+            top = uvMax.y;
+            bottom = uvMin.y;
+        }
+        x0 := node.frame.origin.x;
+        y0 := node.frame.origin.y;
+        x1 := node.frame.maxX();
+        y1 := node.frame.maxY();
+        ink := imageInk(node);
+        box := Ink{ r = x0, g = y0, b = w, a = h };
+        texels := imageTexels(node);
+        across := (uvMax.x - uvMin.x) / w;
+        down := (bottom - top) / h;
+        self.roomFor(6);
+        self.writeVertex(x0, y0, uvMin.x, top, ink, box, texels, 0.0, across, down);
+        self.writeVertex(x1, y0, uvMax.x, top, ink, box, texels, 0.0, across, down);
+        self.writeVertex(x0, y1, uvMin.x, bottom, ink, box, texels, 0.0, across, down);
+        self.writeVertex(x1, y0, uvMax.x, top, ink, box, texels, 0.0, across, down);
+        self.writeVertex(x1, y1, uvMax.x, bottom, ink, box, texels, 0.0, across, down);
+        self.writeVertex(x0, y1, uvMin.x, bottom, ink, box, texels, 0.0, across, down);
+        self.flush();
+    }
+
+    // Hands the water stages `look`, a look of `tree`, at WATER_SLOT: its
+    // flow's amplitude, wavenumber and phase, then the count of ripples;
+    // the alpha at the top and at the bottom of the frame, 1 for a surface;
+    // a vector a ripple, of its centre, radius and width; and the ripples'
+    // amplitudes. A ripple of no width is left out.
+    sendWater :: (self: *UIRenderer, tree: *RenderTree, look: WaterLook) {
+        t : [WATER_TABLE_FLOATS]f32 = @default;
+        flow := look.flow;
+        if flow.wavelength > 0.0 {
+            cycles := flow.speed * flow.time / flow.wavelength;
+            t[0] = flow.amplitude;
+            t[1] = math.TAU / flow.wavelength;
+            t[2] = (cycles - math.floor(cycles)) * math.TAU;
+        }
+        fade := look.reflection ?? WaterFade{ near = 1.0, far = 1.0 };
+        t[4] = fade.near;
+        t[5] = fade.far;
+        count := 0;
+        for r in tree.ripplesOf(look) {
+            if r.width <= 0.0 { continue; }
+            at := WATER_RIPPLES_AT + count * 4;
+            t[at + 0] = r.center.x;
+            t[at + 1] = r.center.y;
+            t[at + 2] = r.radius;
+            t[at + 3] = r.width;
+            t[WATER_AMPLITUDES_AT + count] = r.amplitude;
+            count += 1;
+        }
+        t[3] = count as f32;
+        if self.gpu != null {
+            self.gpu.setFragmentConstants(WATER_SLOT, *t[0], WATER_TABLE_BYTES);
+        } else {
+            glBindBuffer(GL_UNIFORM_BUFFER, self.waterUbo);
+            glBufferData(GL_UNIFORM_BUFFER, WATER_TABLE_BYTES, *t[0], GL_DYNAMIC_DRAW);
+            glBindBufferBase(GL_UNIFORM_BUFFER, WATER_SLOT, self.waterUbo);
+        }
+    }
+
     // The quad a shadow node covers: its box for an inset one, and for an
     // outer one as far as the blur of its shape reaches. A blur is drawn no
     // narrower than a pixel, so a shape with none has a smooth edge.
@@ -1112,11 +2035,9 @@ UIRenderer :: struct {
             mode = SHADOW_MODE;
             quad = cast.expand(SHADOW_REACH * sigma);
         }
-        if self.vertexCount + 6 > MAX_UI_VERTICES {
-            self.flush();
-        }
+        self.roomFor(6);
 
-        ink := self.ink(tree, node.fill, node.opacity);
+        ink := self.ink(tree, node.fill, node.opacity, null);
         cx := node.frame.midX();
         cy := node.frame.midY();
         x0 := quad.origin.x;
@@ -1154,8 +2075,10 @@ UIRenderer :: struct {
     // deviation is at most BLUR_MAX_SIGMA of them: passes shrink the frame
     // by up to SHRINK_STEP each, the last into `blurShrunk`. One more
     // blurs the squares along x into `blurAcross`, and the box draws that
-    // blurred along y.
+    // blurred along y. The box draws nothing in a target, which holds no
+    // frame to blur, or when the GPU opens no pass.
     drawBackdropBlur :: (self: *UIRenderer, node: RenderNode) {
+        if self.baked != null or self.lost { return; }
         seen := node.frame.intersection(Frame.make(0.0, 0.0, self.screenWidth, self.screenHeight));
         if self.clipCount > 0 { seen = seen.intersection(self.clips[self.clipCount - 1].box); }
         if seen.size.width <= 0.0 or seen.size.height <= 0.0 { return; }
@@ -1181,9 +2104,10 @@ UIRenderer :: struct {
         // of a square together, which the passes leave out.
         spread := sigma;
         if shrink > 1.0 { spread = math.sqrt(sigma * sigma / (shrink * shrink) - 0.25); }
+        taps := blurTaps(spread);
 
+        self.useStage(.blur);
         self.flush();
-        glFrame := self.boundFramebuffer();
 
         // Both targets hold the squares of the first shrink pass, the
         // finest.
@@ -1201,7 +2125,12 @@ UIRenderer :: struct {
         pw := math.min((x1 * shrink) as i32, fw) - px;
         ph := math.min((y1 * shrink) as i32, fh) - py;
         source : u32 = ---;
-        if t := self.framePixels(glFrame, .{ x = px, y = py, w = pw, h = ph }) { source = t; } else { return; }
+        if t := self.framePixels(.{ x = px, y = py, w = pw, h = ph }) { source = t; } else { return; }
+        backdrop : ?PassTarget = null;
+        if self.layer != null {
+            self.blurBackdrop = self.passTarget(self.blurBackdrop, pw, ph);
+            backdrop = self.blurBackdrop ?? return;
+        }
 
         prevTexture := self.currentTexture;
 
@@ -1218,6 +2147,18 @@ UIRenderer :: struct {
             uvMin.y = 1.0 - uvMin.y;
             uvMax.y = 1.0 - uvMax.y;
         }
+        // The texels of `source` the pass before wrote: first the frame's
+        // pixels under the squares.
+        bounds := texelBounds(px as f32, py as f32, pw as f32, ph as f32, fw as f32, fh as f32, self.rowsRunUp());
+        self.leave();
+        opened := true;
+        if b := backdrop {
+            opened = self.layBackdrop(b, source, .{ x = px, y = py, w = pw, h = ph });
+            source = b.texture;
+            uvMin = .{ x = 0.0, y = 0.0 };
+            uvMax = .{ x = (x1 * shrink - px as f32) / b.w as f32, y = (y1 * shrink - py as f32) / b.h as f32 };
+            bounds = texelBounds(0.0, 0.0, pw as f32, ph as f32, b.w as f32, b.h as f32, false);
+        }
         passes := 1;
         left := shrink;
         while left > SHRINK_STEP {
@@ -1226,35 +2167,45 @@ UIRenderer :: struct {
         }
         left = shrink;
         for i in 0..passes {
+            if !opened { break; }
             step := math.min(left, SHRINK_STEP);
             left /= step;
             into := if (passes - 1 - i) % 2 == 0 then shrunk else across;
             held := Frame.make(0.0, 0.0, tw * left, th * left);
-            self.beginPass(into);
+            opened = self.beginPass(into);
+            if !opened { break; }
             self.currentTexture = source;
-            self.pushQuadUv(held, NO_INK, NO_INK, SHRINK_MODE, step, uvMin, uvMax);
+            self.sendTaps(taps);
+            self.pushQuadUv(held, bounds, NO_INK, SHRINK_MODE, step, uvMin, uvMax);
             self.flush();
             self.endPass();
             source = into.texture;
             uvMin = .{ x = 0.0, y = 0.0 };
             uvMax = .{ x = held.size.width / into.w as f32, y = held.size.height / into.h as f32 };
+            bounds = texelBounds(0.0, 0.0, held.size.width, held.size.height, into.w as f32, into.h as f32, false);
+        }
+        if opened { opened = self.beginPass(across); }
+        if opened {
+            self.currentTexture = shrunk.texture;
+            self.sendTaps(taps);
+            self.pushQuadUv(Frame.make(0.0, 0.0, tw, th), NO_INK, NO_INK, BLUR_MODE, spread, uvMin, uvMax);
+            self.flush();
+            self.endPass();
         }
 
-        self.beginPass(across);
-        self.currentTexture = shrunk.texture;
-        self.pushQuadUv(Frame.make(0.0, 0.0, tw, th), NO_INK, NO_INK, BLUR_MODE, spread, uvMin, uvMax);
-        self.flush();
-        self.endPass();
-
-        self.resumeFrame(glFrame);
         self.clipCount = clipCount;
-        self.applyClips();
+        resumed := self.resume(false);
+        if !resumed or !opened {
+            self.currentTexture = prevTexture;
+            return;
+        }
 
         // The box's corners in `across`, a square `shrink / k` points wide.
         box := node.frame;
         perW := k / (shrink * across.w as f32);
         perH := k / (shrink * across.h as f32);
         self.currentTexture = across.texture;
+        self.sendTaps(taps);
         self.pushQuadUv(box,
             Ink{ r = tw, g = th, b = 0.0, a = 0.0 },
             Ink{ r = node.cornerRadius, g = box.midX(), b = box.midY(), a = node.opacity },
@@ -1265,8 +2216,67 @@ UIRenderer :: struct {
         self.currentTexture = prevTexture;
     }
 
-    // GL side: the framebuffer the frame draws into, which making a target
-    // unbinds.
+    // Draws into `into` the frame's pixels `at`, which `frame` holds at the
+    // frame's own coordinates, with the layers of the masks in force laid
+    // over them as the frame would hold them with no mask: what a backdrop
+    // blur inside a layer reads. False when the GPU opens no pass.
+    layBackdrop :: (self: *UIRenderer, into: PassTarget, frame: u32, at: PixelRect) -> bool {
+        fw := self.frameWidth() as f32;
+        fh := self.frameHeight() as f32;
+        stage := self.stage;
+        self.stage = .core;
+        opened := self.beginPass(into);
+        if opened {
+            uvMin := Point{ x = at.x as f32 / fw, y = at.y as f32 / fh };
+            uvMax := Point{ x = (at.x + at.w) as f32 / fw, y = (at.y + at.h) as f32 / fh };
+            if self.rowsRunUp() {
+                uvMin.y = 1.0 - uvMin.y;
+                uvMax.y = 1.0 - uvMax.y;
+            }
+            self.currentTexture = frame;
+            self.pushQuadUv(Frame.make(0.0, 0.0, at.w as f32, at.h as f32), WHITE_INK, NO_INK, IMAGE_MODE, 0.0, uvMin, uvMax);
+            self.flush();
+            if self.gpu != null { self.gpu.setBlendMode(.premultiplied); } else { glBlend(.premultiplied); }
+            for i in 0..self.maskCount {
+                l := self.masks[i].layer ?? continue;
+                x0 := math.max(at.x, l.at.x);
+                y0 := math.max(at.y, l.at.y);
+                x1 := math.min(at.x + at.w, l.at.x + l.at.w);
+                y1 := math.min(at.y + at.h, l.at.y + l.at.h);
+                if x1 <= x0 or y1 <= y0 { continue; }
+                tw := l.target.w as f32;
+                th := l.target.h as f32;
+                lMin := Point{ x = (x0 - l.at.x) as f32 / tw, y = (y0 - l.at.y) as f32 / th };
+                lMax := Point{ x = (x1 - l.at.x) as f32 / tw, y = (y1 - l.at.y) as f32 / th };
+                if self.rowsRunUp() {
+                    lMin.y = 1.0 - lMin.y;
+                    lMax.y = 1.0 - lMax.y;
+                }
+                self.currentTexture = l.target.texture;
+                self.pushQuadUv(Frame.make((x0 - at.x) as f32, (y0 - at.y) as f32, (x1 - x0) as f32, (y1 - y0) as f32),
+                    WHITE_INK, NO_INK, IMAGE_MODE, PREMULTIPLIED_TEXELS, lMin, lMax);
+                self.flush();
+            }
+            self.endPass();
+        }
+        self.stage = stage;
+        opened
+    }
+
+    // Hands the blur stage `taps`, which `blurTaps` gave, for the draws
+    // of the pass or frame open.
+    sendTaps :: (self: *UIRenderer, taps: [BLUR_TAPS * 4]f32) {
+        t := taps;
+        if self.gpu != null {
+            self.gpu.setFragmentConstants(2, *t[0], BLUR_TAPS_BYTES);
+        } else {
+            glBindBuffer(GL_UNIFORM_BUFFER, self.tapsUbo);
+            glBufferData(GL_UNIFORM_BUFFER, BLUR_TAPS_BYTES, *t[0], GL_DYNAMIC_DRAW);
+            glBindBufferBase(GL_UNIFORM_BUFFER, 2, self.tapsUbo);
+        }
+    }
+
+    // GL side: the framebuffer bound, which making a target unbinds.
     boundFramebuffer :: (self: *UIRenderer) -> u32 {
         bound : i32 = 0;
         if self.gpu == null { glGetIntegerv(GL_FRAMEBUFFER_BINDING, *bound); }
@@ -1274,44 +2284,25 @@ UIRenderer :: struct {
     }
 
     // The frame's pixels `at` as a texture the frame's size, for a pass to
-    // read at the frame's own coordinates before the frame draws again;
-    // `glFrame` is what `boundFramebuffer` gave. Null when the GPU hands
-    // none.
-    framePixels :: (self: *UIRenderer, glFrame: u32, at: PixelRect) -> ?u32 {
+    // read at the frame's own coordinates before the frame draws again.
+    // Null when the GPU hands none.
+    framePixels :: (self: *UIRenderer, at: PixelRect) -> ?u32 {
         if self.gpu != null { return self.gpu.frameColor(at.x, at.y, at.w, at.h); }
         fh := self.frameHeight();
         copy := self.glFrameCopy(self.frameWidth(), fh);
         // A blit is cut by the scissor.
         glDisable(GL_SCISSOR_TEST);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, glFrame);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, self.glFrame);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, copy.target);
         glBlitFramebuffer(at.x, fh - (at.y + at.h), at.x + at.w, fh - at.y, at.x, fh - (at.y + at.h), at.x + at.w, fh - at.y, GL_COLOR_BUFFER_BIT, GL_NEAREST);
         copy.texture
-    }
-
-    // Takes the frame up again after passes, as `begin` left it but for
-    // its clips; `glFrame` is what `boundFramebuffer` gave.
-    resumeFrame :: (self: *UIRenderer, glFrame: u32) {
-        if self.gpu != null {
-            self.gpu.setBlendMode(.alpha);
-            self.gpu.setShader(self.mtlShader);
-            self.gpu.setVertexBuffer(self.mtlVbuf);
-            self.gpu.setVertexConstants(1, *self.uiProj.data[0], 64);
-            self.gradientsChanged = true;
-        } else {
-            glBindFramebuffer(GL_FRAMEBUFFER, glFrame);
-            glViewport(0, 0, self.frameWidth(), self.frameHeight());
-            glEnable(GL_BLEND);
-            glUniformMatrix4fv(self.projLoc, 1, 0, *self.uiProj.data[0]);
-        }
     }
 
     // Whether row 0 of a texture a pass drew is its bottom row, as GL has
     // it; on Metal it is the top row.
     rowsRunUp :: (self: *UIRenderer) -> bool {
         if self.gpu == null { return true; }
-        inline if @host.os == .android { return true; }
-        false
+        self.gpu.rowsRunUp()
     }
 
     // A target of at least w × h: `held`, or a new one in its place that
@@ -1324,7 +2315,7 @@ UIRenderer :: struct {
             if t.w >= w and t.h >= h { return t; }
             tw = math.max(w, t.w);
             th = math.max(h, t.h);
-            self.gpu.destroyRenderTarget(t.target);
+            self.releasePassTarget(t);
         }
         if rt := self.gpu.createRenderTarget(tw, th, .rgba8, .none) {
             if color := self.gpu.renderTargetColor(rt) {
@@ -1342,9 +2333,7 @@ UIRenderer :: struct {
             if old.w >= w and old.h >= h { return old; }
             t.w = math.max(w, old.w);
             t.h = math.max(h, old.h);
-            stale := old;
-            glDeleteFramebuffers(1, *stale.target);
-            glDeleteTextures(1, *stale.texture);
+            self.releasePassTarget(old);
         }
         glGenTextures(1, *t.texture);
         glBindTexture(GL_TEXTURE_2D, t.texture);
@@ -1364,40 +2353,44 @@ UIRenderer :: struct {
     glFrameCopy :: (self: *UIRenderer, w: i32, h: i32) -> PassTarget {
         if held := self.frameCopy {
             if held.w == w and held.h == h { return held; }
-            stale := held;
-            glDeleteFramebuffers(1, *stale.target);
-            glDeleteTextures(1, *stale.texture);
+            self.releasePassTarget(held);
         }
         copy := self.glTarget(null, w, h);
         self.frameCopy = copy;
         copy
     }
 
-    // Opens a pass that draws over `target` unblended, a unit of the scene
-    // a texel, row 0 the row that v = 0 samples. On the GPU it suspends
-    // the frame.
-    beginPass :: (self: *UIRenderer, target: PassTarget) {
+    // Opens a pass that draws over `target` unblended in the stage of the
+    // batch, a unit of the scene a texel, row 0 the row that v = 0 samples.
+    // False when the GPU opens no pass. The draws go on into what they went
+    // into once `resume` opens it again.
+    beginPass :: (self: *UIRenderer, target: PassTarget) -> bool {
         w := target.w as f32;
         h := target.h as f32;
         proj := if self.rowsRunUp() then math.Mat4.ortho(0.0, w, 0.0, h, -1.0, 1.0) else math.Mat4.ortho(0.0, w, h, 0.0, -1.0, 1.0);
         if self.gpu != null {
-            self.gpu.beginPass(target.target, ClearColor.black());
+            if !self.gpu.beginPass(target.target, ClearColor.black()) { return false; }
             self.gpu.setBlendMode(.opaque);
-            self.gpu.setShader(self.mtlShader);
+            self.gpu.setShader(self.shaders.of(self.stage));
             self.gpu.setVertexBuffer(self.mtlVbuf);
             self.gpu.setVertexConstants(1, *proj.data[0], 64);
             self.gradientsChanged = true;
             self.clipsChanged = true;
         } else {
+            prog := self.glProgramOf(self.stage);
             glBindFramebuffer(GL_FRAMEBUFFER, target.target);
             glViewport(0, 0, target.w, target.h);
             glDisable(GL_BLEND);
-            glUniformMatrix4fv(self.projLoc, 1, 0, *proj.data[0]);
+            glUseProgram(prog.program);
+            glUniformMatrix4fv(prog.projLoc, 1, 0, *proj.data[0]);
         }
+        self.passOpen = true;
+        true
     }
 
     endPass :: (self: *UIRenderer) {
         if self.gpu != null { self.gpu.endPass(); }
+        self.passOpen = false;
     }
 
     renderText :: (self: *UIRenderer, node: RenderNode, face: *Face, tc: Ink) {
@@ -1431,9 +2424,7 @@ UIRenderer :: struct {
             vMax := cached.uvY + cached.uvH;
 
             self.bindTexture(font.textureOf(cached.color));
-            if self.vertexCount + 6 > MAX_UI_VERTICES {
-                self.flush();
-            }
+            self.roomFor(6);
 
             // cornerRadius = -1.0 signals "text mode" to the fragment shader
             ink := if cached.color then tint else tc;
@@ -1445,10 +2436,48 @@ UIRenderer :: struct {
             self.writeVertex(gx1 + lean1, gy1, uMax, vMax, ink, NO_INK, mode, 0.0, 0.0, 0.0);
             self.writeVertex(gx0 + lean1, gy1, uMin, vMax, ink, NO_INK, mode, 0.0, 0.0, 0.0);
         }
-
-        // Flush any glyphs rasterized during this text draw
-        font.flush();
+        // bindTexture drew each batch on an atlas texture a glyph grew past.
+        font.releaseRetired();
     }
+}
+
+// GL side: makes draws blend by `mode`: `.opaque`, `.premultiplied`,
+// `.over`, or `.alpha` for any other.
+private glBlend :: (mode: BlendMode) {
+    if mode == .opaque {
+        glDisable(GL_BLEND);
+        return;
+    }
+    glEnable(GL_BLEND);
+    if mode == .over {
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        return;
+    }
+    glBlendFunc(if mode == .premultiplied then GL_ONE else GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+}
+
+// GL side: the program of the GLSL ES vertex source and `frag`, the
+// fragment source of a stage, as GLSL 3.30 core on a desktop. Its uTex
+// samples unit 0, and its uniform blocks take the binding of their slot.
+private glProgram :: (frag: string) -> GlProgram {
+    prog : u32 = 0;
+    inline if @host.os == .wasm or @host.os == .ios {
+        prog = createProgram(UI_VERT_SRC_ES, frag);
+    } else {
+        vert := desktopGlsl(UI_VERT_SRC_ES);
+        fragCore := desktopGlsl(frag);
+        prog = createProgram(vert, fragCore);
+        context.allocator.free(vert);
+        context.allocator.free(fragCore);
+    }
+    glUseProgram(prog);
+    glUniform1i(glGetUniformLocation(prog, "uTex"), 0);
+    blocks : [5][*:0]u8 = .["uFrag0", "uFrag1", "uFrag2", "uFrag3", "uFrag4"];
+    for i in 0..5 {
+        block := glGetUniformBlockIndex(prog, blocks[i]);
+        if block != GL_INVALID_INDEX { glUniformBlockBinding(prog, block, i as u32); }
+    }
+    GlProgram{ program = prog, projLoc = glGetUniformLocation(prog, "uProj") }
 }
 
 createWhiteTexture :: () -> u32 {
@@ -1463,264 +2492,22 @@ createWhiteTexture :: () -> u32 {
 }
 
 // --- UI Shaders ---
-
-// --- Desktop (Core Profile 3.3) shaders ---
-
-UI_VERT_SRC_CORE :: @string GLSL
-#version 330 core
-layout(location = 0) in vec2 aPos;
-layout(location = 1) in vec2 aUV;
-layout(location = 2) in vec4 aColor;
-layout(location = 3) in vec4 aParams;
-layout(location = 4) in vec4 aStroke;
-
-uniform mat4 uProj;
-
-out vec2 vUV;
-out vec4 vColor;
-out vec4 vParams;
-out vec4 vStroke;
-out vec2 vPos;
-
-void main() {
-    gl_Position = uProj * vec4(aPos, 0.0, 1.0);
-    vUV = aUV;
-    vColor = aColor;
-    vParams = aParams;
-    vStroke = aStroke;
-    vPos = aPos;
-}
-GLSL;
-
-UI_FRAG_SRC_CORE :: @string GLSL
-#version 330 core
-in vec2 vUV;
-in vec4 vColor;
-in vec4 vParams;
-in vec4 vStroke;
-in vec2 vPos;
-
-uniform sampler2D uTex;
-
-layout(std140) uniform uFrag0 {
-    vec4 uGradients[48];
-    vec4 uStops[128];
-};
-
-layout(std140) uniform uFrag1 {
-    vec4 uClip;
-    vec4 uClips[32];
-};
-
-out vec4 FragColor;
-
-// The colour a vertex colour stands for here: itself, or the gradient it
-// names read at vPos.
-vec4 paint(vec4 c) {
-    if (c.r < 1.5) { return c; }
-    int g = int(c.r - 1.5) * 3;
-    vec4 row = uGradients[g];
-    float t = dot(row.xy, vPos) + row.z;
-    if (row.w > 0.5) {
-        vec4 across = uGradients[g + 1];
-        t = length(vec2(t, dot(across.xy, vPos) + across.z));
-    }
-    vec4 run = uGradients[g + 2];
-    int s = int(run.x + 0.5) * 2;
-    int n = int(run.y + 0.5);
-    vec4 col = uStops[s];
-    float at = uStops[s + 1].x;
-    for (int i = 1; i < n; i++) {
-        float next = uStops[s + i * 2 + 1].x;
-        col = mix(col, uStops[s + i * 2], clamp((t - at) / max(next - at, 0.000001), 0.0, 1.0));
-        at = next;
-    }
-    return vec4(col.rgb / max(col.a, 0.0001), col.a * c.a);
-}
-
-float roundedBoxSDF(vec2 center, vec2 half_size, float radius) {
-    vec2 q = abs(center) - half_size + vec2(radius);
-    return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
-}
-
-// How much of the pixel at vPos the clips in force leave. They are uClip.x
-// many: clip i is the box of centre and half size uClips[2i], its corners
-// rounded by uClips[2i + 1].x. A unit of vPos is uClip.y pixels across.
-float clipCover() {
-    float cover = 1.0;
-    int n = int(uClip.x + 0.5);
-    for (int i = 0; i < n; i++) {
-        vec4 box = uClips[i * 2];
-        float dist = roundedBoxSDF(vPos - box.xy, box.zw, uClips[i * 2 + 1].x);
-        cover = min(cover, clamp(0.5 - dist * uClip.y, 0.0, 1.0));
-    }
-    return cover;
-}
-
-// The radius of a corner of radius `r` once its box has grown by `by` on
-// every side, shrunk for a negative `by`. A corner rounder than the growth
-// keeps its centre; a sharper one stays nearer sharp, and a sharp one sharp.
-float grownRadius(float r, float by) {
-    if (by <= 0.0 || r >= by) { return max(r + by, 0.0); }
-    float k = r / by - 1.0;
-    return r + by * (1.0 + k * k * k);
-}
-
-// The error function, within 0.0005.
-vec2 erf2(vec2 x) {
-    vec2 s = sign(x);
-    vec2 a = min(abs(x), vec2(4.0));
-    vec2 d = 1.0 + (0.278393 + (0.230389 + 0.078108 * (a * a)) * a) * a;
-    d *= d;
-    return s - s / (d * d);
-}
-
-// The box of `half_size` around the origin, its corners rounded by `radius`,
-// blurred by a Gaussian of deviation `sigma` and read at `p`. A row's blur
-// along x is exact; down y, four rows stand for the ones within three
-// deviations of `p`.
-float blurredBox(vec2 p, vec2 half_size, float radius, float sigma) {
-    float low = p.y - half_size.y;
-    float high = p.y + half_size.y;
-    float start = clamp(-3.0 * sigma, low, high);
-    float end = clamp(3.0 * sigma, low, high);
-    float stride = (end - start) / 4.0;
-    float y = start + stride * 0.5;
-    float sum = 0.0;
-    for (int i = 0; i < 4; i++) {
-        float inward = min(half_size.y - radius - abs(p.y - y), 0.0);
-        float reach = half_size.x - radius + sqrt(max(radius * radius - inward * inward, 0.0));
-        vec2 edges = 0.5 + 0.5 * erf2((p.x + vec2(-reach, reach)) * (0.70710678 / sigma));
-        sum += (edges.y - edges.x) * exp(-(y * y) / (2.0 * sigma * sigma)) * stride;
-        y += stride;
-    }
-    return sum / (2.50662827 * sigma);
-}
-
-// uTex around `uv` blurred along `texel`, one texel that way, by a Gaussian
-// of deviation `sigma` texels. It reads ten texels to each side, two at a
-// time from between their centres, and none outside `bounds`.
-vec4 blurredAlong(vec2 uv, vec2 texel, float sigma, vec4 bounds) {
-    float k = 0.5 / (sigma * sigma);
-    vec4 sum = textureLod(uTex, clamp(uv, bounds.xy, bounds.zw), 0.0);
-    float total = 1.0;
-    for (int i = 1; i < 10; i += 2) {
-        float a = float(i);
-        float wa = exp(-a * a * k);
-        float wb = exp(-(a + 1.0) * (a + 1.0) * k);
-        float w = wa + wb;
-        vec2 off = texel * (a + (w > 0.0 ? wb / w : 0.0));
-        sum += w * (textureLod(uTex, clamp(uv + off, bounds.xy, bounds.zw), 0.0)
-            + textureLod(uTex, clamp(uv - off, bounds.xy, bounds.zw), 0.0));
-        total += 2.0 * w;
-    }
-    return sum / total;
-}
-
-void main() {
-    float mode = vParams.x;
-    float border = vParams.y;
-    vec2 rectSize = vParams.zw;
-
-    if (mode < -5.5) {
-        vec2 texel = 1.0 / vec2(textureSize(uTex, 0));
-        if (mode < -8.5) {
-            // Mask mode (mode == -9.0): uTex as opaque, multiplied by the
-            // alpha the paint of vColor leaves out.
-            FragColor = vec4(texture(uTex, vUV).rgb, 1.0) * (1.0 - paint(vColor).a);
-        } else if (mode < -7.5) {
-            // Backdrop mode (mode == -8.0): uTex blurred down vParams.y
-            // texels inside its first vColor.xy texels, over the box of
-            // size vParams.zw around vStroke.yz, its corners rounded by
-            // vStroke.x, at the opacity vStroke.w.
-            vec4 bounds = vec4(0.5 * texel, (vColor.xy - 0.5) * texel);
-            vec4 under = blurredAlong(vUV, vec2(0.0, texel.y), border, bounds);
-            float dist = roundedBoxSDF(vPos - vStroke.yz, rectSize * 0.5, vStroke.x);
-            float aa = fwidth(dist);
-            FragColor = vec4(under.rgb, vStroke.w * (1.0 - smoothstep(-aa, aa, dist)));
-        } else if (mode < -6.5) {
-            // Blur mode (mode == -7.0): uTex blurred across vParams.y
-            // texels inside its first vParams.zw texels.
-            vec4 bounds = vec4(0.5 * texel, (rectSize - 0.5) * texel);
-            FragColor = blurredAlong(vUV, vec2(texel.x, 0.0), border, bounds);
-        } else {
-            // Shrink mode (mode == -6.0): the mean of the square of uTex
-            // vParams.y texels a side, 8 at most, from taps between four
-            // texels each.
-            int n = int(clamp(border * 0.5, 1.0, 4.0));
-            vec4 sum = vec4(0.0);
-            for (int j = 0; j < n; j++) {
-                for (int i = 0; i < n; i++) {
-                    vec2 at = vUV + ((vec2(float(i), float(j)) + 0.5) / float(n) - 0.5) * border * texel;
-                    sum += textureLod(uTex, clamp(at, 0.5 * texel, 1.0 - 0.5 * texel), 0.0);
-                }
-            }
-            FragColor = sum / float(n * n);
-        }
-    } else if (mode < -3.5) {
-        // Shadow mode (mode == -4.0, inset -5.0): vUV is the pixel from the
-        // centre of the box, vParams.y the blur's deviation and vParams.zw
-        // the box's half size; vStroke holds the box's corner radius, then
-        // the shadow's offset and its spread.
-        bool inset = mode < -4.5;
-        float radius = vStroke.x;
-        float grow = inset ? -vStroke.w : vStroke.w;
-        vec2 cast_half = max(vParams.zw + vec2(grow), vec2(0.0));
-        float blurred = blurredBox(vUV - vStroke.yz, cast_half, grownRadius(radius, grow), vParams.y);
-        float dist = roundedBoxSDF(vUV, vParams.zw, radius);
-        float aa = fwidth(dist);
-        float outside = smoothstep(-aa, aa, dist);
-        float cover = inset ? (1.0 - blurred) * (1.0 - outside) : blurred * outside;
-        FragColor = vec4(vColor.rgb, vColor.a * cover);
-    } else if (mode < -2.5) {
-        // Path mode (mode == -3.0): coverage from the distances in vUV and
-        // vParams.w, vParams.y the reach and vParams.z pixels per unit.
-        float k = vParams.z;
-        float cover = clamp((border - length(vUV)) * k + 0.5, 0.0, 1.0)
-            * clamp(vParams.w * k + 0.5, 0.0, 1.0);
-        vec4 ink = paint(vColor);
-        FragColor = vec4(ink.rgb, ink.a * cover);
-    } else if (mode < -1.5) {
-        // Image mode (mode == -2.0): sample texture
-        FragColor = texture(uTex, vUV) * vColor;
-    } else if (mode < 0.0) {
-        // Text mode (mode == -1.0): sample glyph atlas .r as alpha
-        float alpha = texture(uTex, vUV).r;
-        float ew = fwidth(alpha) * 0.7;
-        alpha = smoothstep(0.5 - ew, 0.5 + ew, alpha);
-        vec4 ink = paint(vColor);
-        FragColor = vec4(ink.rgb, ink.a * pow(alpha, 0.9));
-    } else if (mode > 0.0 || border > 0.0) {
-        // Rounded rect: SDF alpha over its paints (no texture sample)
-        vec2 half_size = rectSize * 0.5;
-        vec2 center = (vUV - vec2(0.5)) * rectSize;
-        float dist = roundedBoxSDF(center, half_size, mode);
-        float aa = fwidth(dist);
-        float alpha = 1.0 - smoothstep(-aa, aa, dist);
-
-        vec4 body = paint(vColor);
-        if (border > 0.0) {
-            // Stroke ring composited OVER the fill, source-over in straight
-            // alpha so a transparent fill leaves no dark halo at the seam.
-            float inner = roundedBoxSDF(center, half_size - vec2(border), max(mode - border, 0.0));
-            float ring = clamp(smoothstep(-aa, aa, inner), 0.0, 1.0);
-            vec4 edge = paint(vStroke);
-            float sa = edge.a * ring;
-            float fa = body.a * (1.0 - sa);
-            float oa = sa + fa;
-            body = vec4((edge.rgb * sa + body.rgb * fa) / max(oa, 0.0001), oa);
-        }
-
-        FragColor = vec4(body.rgb, body.a * alpha);
-    } else {
-        // Plain rect: its paint only (no texture sample)
-        FragColor = paint(vColor);
-    }
-    FragColor.a *= clipCover();
-}
-GLSL;
-
-// --- WASM (ES 3.0 / WebGL2) shaders ---
+//
+// The 2D batches draw in five fragment stages, each a shader of its own:
+// the core stage (rects, images, text, paths and the mask's pop), the
+// shadow stage, the blur stage, and the water stages of one source made
+// with CLIPPED defined and without it. Every stage but the water one
+// without CLIPPED reads the clips at fragment-constant slot 1. The
+// antialiased edge of a box reaches either side of the edge as far as a
+// pixel, 1 / uClip.y units a side, spans across the edge (`pixelSpan`).
+// Colour and alpha math is mediump (half on Metal); positions and
+// distances stay highp. A vertex's colour, params and stroke are the same
+// at each vertex of a triangle and go to the fragment stage flat, but for
+// a path's cap distance, which goes interpolated as vEdge.
+//
+// GLES3, WebGL2 and desktop GL take the GLSL ES sources; desktop GL takes
+// them as GLSL 3.30 core, its version line swapped (`desktopGlsl`), which
+// keeps their precision qualifiers and gives them no meaning.
 
 UI_VERT_SRC_ES :: @string GLSL
 #version 300 es
@@ -1734,35 +2521,39 @@ layout(location = 4) in highp vec4 aStroke;
 uniform mat4 uProj;
 
 out highp vec2 vUV;
-out highp vec4 vColor;
-out highp vec4 vParams;
-out highp vec4 vStroke;
 out highp vec2 vPos;
+out highp float vEdge;
+flat out highp vec4 vColor;
+flat out highp vec4 vParams;
+flat out highp vec4 vStroke;
 
 void main() {
     gl_Position = uProj * vec4(aPos, 0.0, 1.0);
     vUV = aUV;
+    vPos = aPos;
+    vEdge = aParams.w;
     vColor = aColor;
     vParams = aParams;
     vStroke = aStroke;
-    vPos = aPos;
 }
 GLSL;
 
-UI_FRAG_SRC_ES :: @string GLSL
+UI_CORE_FRAG_SRC_ES :: @string GLSL
 #version 300 es
 precision mediump float;
 in highp vec2 vUV;
-in highp vec4 vColor;
-in highp vec4 vParams;
-in highp vec4 vStroke;
 in highp vec2 vPos;
+in highp float vEdge;
+flat in vec4 vColor;
+flat in highp vec4 vParams;
+flat in vec4 vStroke;
 
 uniform sampler2D uTex;
 
 layout(std140) uniform uFrag0 {
-    highp vec4 uGradients[48];
-    highp vec4 uStops[128];
+    highp vec4 uGradients[96];
+    highp vec4 uStops[96];
+    highp vec4 uPlaces[24];
 };
 
 layout(std140) uniform uFrag1 {
@@ -1773,24 +2564,27 @@ layout(std140) uniform uFrag1 {
 out vec4 FragColor;
 
 // The colour a vertex colour stands for here: itself, or the gradient it
-// names read at vPos.
+// names read at vPos, or at vUV for a gradient on a box.
 vec4 paint(vec4 c) {
     if (c.r < 1.5) { return c; }
-    int g = int(c.r - 1.5) * 3;
+    int g = int(c.r - 1.5) * 2;
     highp vec4 row = uGradients[g];
-    highp float t = dot(row.xy, vPos) + row.z;
-    if (row.w > 0.5) {
-        highp vec4 across = uGradients[g + 1];
-        t = length(vec2(t, dot(across.xy, vPos) + across.z));
+    highp vec4 across = uGradients[g + 1];
+    int kind = int(row.w + 0.5);
+    highp vec2 p = (kind & 2) != 0 ? vUV : vPos;
+    highp float t = dot(row.xy, p) + row.z;
+    if ((kind & 1) != 0) {
+        t = length(vec2(t, dot(across.xy, p) + across.z));
     }
-    vec4 run = uGradients[g + 2];
-    int s = int(run.x + 0.5) * 2;
-    int n = int(run.y + 0.5);
+    highp int run = int(across.w + 0.5);
+    highp int s = run / 64;
+    highp int n = run - s * 64;
     highp vec4 col = uStops[s];
-    highp float at = uStops[s + 1].x;
+    highp float at = uPlaces[s / 4][s % 4];
     for (int i = 1; i < n; i++) {
-        highp float next = uStops[s + i * 2 + 1].x;
-        col = mix(col, uStops[s + i * 2], clamp((t - at) / max(next - at, 0.000001), 0.0, 1.0));
+        highp int k = s + i;
+        highp float next = uPlaces[k / 4][k % 4];
+        col = mix(col, uStops[k], clamp((t - at) / max(next - at, 0.000001), 0.0, 1.0));
         at = next;
     }
     return vec4(col.rgb / max(col.a, 0.0001), col.a * c.a);
@@ -1801,11 +2595,123 @@ highp float roundedBoxSDF(highp vec2 center, highp vec2 half_size, highp float r
     return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
 }
 
+// The width of a pixel across the edge of the box that roundedBoxSDF reads
+// at `center`, in pixels: 1 where the edge runs straight, up to sqrt(2)
+// where a rounded corner turns it diagonal.
+highp float pixelSpan(highp vec2 center, highp vec2 half_size, highp float radius) {
+    highp vec2 q = max(abs(center) - half_size + vec2(radius), vec2(0.0));
+    highp float len = length(q);
+    return len > 0.0 ? (q.x + q.y) / len : 1.0;
+}
+
 // How much of the pixel at vPos the clips in force leave. They are uClip.x
 // many: clip i is the box of centre and half size uClips[2i], its corners
 // rounded by uClips[2i + 1].x. A unit of vPos is uClip.y pixels across.
-highp float clipCover() {
-    highp float cover = 1.0;
+float clipCover() {
+    float cover = 1.0;
+    int n = int(uClip.x + 0.5);
+    for (int i = 0; i < n; i++) {
+        highp vec4 box = uClips[i * 2];
+        highp float dist = roundedBoxSDF(vPos - box.xy, box.zw, uClips[i * 2 + 1].x);
+        cover = min(cover, clamp(0.5 - dist * uClip.y, 0.0, 1.0));
+    }
+    return cover;
+}
+
+void main() {
+    highp float mode = vParams.x;
+    highp float border = vParams.y;
+    highp vec2 rectSize = vParams.zw;
+    vec4 color;
+    if (mode < -8.5) {
+        // Mask mode (mode == -9.0): uTex, premultiplied, times the alpha
+        // of the paint of vColor.
+        color = texture(uTex, vUV) * paint(vColor).a;
+    } else if (mode < -2.5) {
+        // Path mode (mode == -3.0): coverage from the distances in vUV and
+        // vEdge, vParams.y the reach and vParams.z pixels per unit.
+        highp float k = vParams.z;
+        float cover = clamp((border - length(vUV)) * k + 0.5, 0.0, 1.0)
+            * clamp(vEdge * k + 0.5, 0.0, 1.0);
+        vec4 ink = paint(vColor);
+        color = vec4(ink.rgb, ink.a * cover);
+    } else if (mode < -1.5) {
+        // Image mode (mode == -2.0): sample texture
+        color = texture(uTex, vUV) * vColor;
+    } else if (mode < 0.0) {
+        // Text mode (mode == -1.0): the glyph atlas stores R8 alpha coverage.
+        float alpha = texture(uTex, vUV).r;
+        vec4 ink = paint(vColor);
+        color = vec4(ink.rgb, ink.a * alpha);
+    } else if (mode > 0.0 || border > 0.0) {
+        // Rounded rect: SDF alpha over its paints
+        highp vec2 half_size = rectSize * 0.5;
+        highp vec2 center = (vUV - vec2(0.5)) * rectSize;
+        highp float aa = pixelSpan(center, half_size, mode) / uClip.y;
+        float alpha = 1.0 - smoothstep(-aa, aa, roundedBoxSDF(center, half_size, mode));
+        vec4 body = paint(vColor);
+        if (border > 0.0) {
+            // Stroke ring composited OVER the fill, source-over in straight
+            // alpha so a transparent fill leaves no dark halo at the seam.
+            highp float inner = roundedBoxSDF(center, half_size - vec2(border), max(mode - border, 0.0));
+            float ring = clamp(smoothstep(-aa, aa, inner), 0.0, 1.0);
+            vec4 edge = paint(vStroke);
+            float sa = edge.a * ring;
+            float fa = body.a * (1.0 - sa);
+            float oa = sa + fa;
+            body = vec4((edge.rgb * sa + body.rgb * fa) / max(oa, 0.0001), oa);
+        }
+        color = vec4(body.rgb, body.a * alpha);
+    } else {
+        // Plain rect: its paint only
+        color = paint(vColor);
+    }
+    // An image of premultiplied colour (vParams.y 1.0) is cut on every
+    // channel.
+    float cover = clipCover();
+    if (mode < -1.5 && mode > -2.5 && border > 0.5) {
+        color *= cover;
+    } else {
+        color.a *= cover;
+    }
+    FragColor = color;
+}
+GLSL;
+
+UI_SHADOW_FRAG_SRC_ES :: @string GLSL
+#version 300 es
+precision mediump float;
+in highp vec2 vUV;
+in highp vec2 vPos;
+flat in vec4 vColor;
+flat in highp vec4 vParams;
+flat in highp vec4 vStroke;
+
+layout(std140) uniform uFrag1 {
+    highp vec4 uClip;
+    highp vec4 uClips[32];
+};
+
+out vec4 FragColor;
+
+highp float roundedBoxSDF(highp vec2 center, highp vec2 half_size, highp float radius) {
+    highp vec2 q = abs(center) - half_size + vec2(radius);
+    return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+}
+
+// The width of a pixel across the edge of the box that roundedBoxSDF reads
+// at `center`, in pixels: 1 where the edge runs straight, up to sqrt(2)
+// where a rounded corner turns it diagonal.
+highp float pixelSpan(highp vec2 center, highp vec2 half_size, highp float radius) {
+    highp vec2 q = max(abs(center) - half_size + vec2(radius), vec2(0.0));
+    highp float len = length(q);
+    return len > 0.0 ? (q.x + q.y) / len : 1.0;
+}
+
+// How much of the pixel at vPos the clips in force leave, as the core
+// stage reads them.
+float clipCover() {
+    float cover = 1.0;
     int n = int(uClip.x + 0.5);
     for (int i = 0; i < n; i++) {
         highp vec4 box = uClips[i * 2];
@@ -1855,130 +2761,213 @@ highp float blurredBox(highp vec2 p, highp vec2 half_size, highp float radius, h
     return sum / (2.50662827 * sigma);
 }
 
-// uTex around `uv` blurred along `texel`, one texel that way, by a Gaussian
-// of deviation `sigma` texels. It reads ten texels to each side, two at a
-// time from between their centres, and none outside `bounds`.
-highp vec4 blurredAlong(highp vec2 uv, highp vec2 texel, highp float sigma, highp vec4 bounds) {
-    highp float k = 0.5 / (sigma * sigma);
-    highp vec4 sum = textureLod(uTex, clamp(uv, bounds.xy, bounds.zw), 0.0);
-    highp float total = 1.0;
-    for (int i = 1; i < 10; i += 2) {
-        highp float a = float(i);
-        highp float wa = exp(-a * a * k);
-        highp float wb = exp(-(a + 1.0) * (a + 1.0) * k);
-        highp float w = wa + wb;
-        highp vec2 off = texel * (a + (w > 0.0 ? wb / w : 0.0));
-        sum += w * (textureLod(uTex, clamp(uv + off, bounds.xy, bounds.zw), 0.0)
-            + textureLod(uTex, clamp(uv - off, bounds.xy, bounds.zw), 0.0));
-        total += 2.0 * w;
-    }
-    return sum / total;
-}
-
+// A shadow (vParams.x -4.0, inset -5.0): vUV is the pixel from the centre
+// of the box, vParams.y the blur's deviation and vParams.zw the box's half
+// size; vStroke holds the box's corner radius, then the shadow's offset
+// and its spread. The box hides an outer shadow inside it and an inset
+// one outside it, where the blur is not read.
 void main() {
-    float mode = vParams.x;
-    float border = vParams.y;
-    vec2 rectSize = vParams.zw;
-
-    if (mode < -5.5) {
-        highp vec2 texel = 1.0 / vec2(textureSize(uTex, 0));
-        if (mode < -8.5) {
-            // Mask mode (mode == -9.0): uTex as opaque, multiplied by the
-            // alpha the paint of vColor leaves out.
-            FragColor = vec4(texture(uTex, vUV).rgb, 1.0) * (1.0 - paint(vColor).a);
-        } else if (mode < -7.5) {
-            // Backdrop mode (mode == -8.0): uTex blurred down vParams.y
-            // texels inside its first vColor.xy texels, over the box of
-            // size vParams.zw around vStroke.yz, its corners rounded by
-            // vStroke.x, at the opacity vStroke.w.
-            highp vec4 bounds = vec4(0.5 * texel, (vColor.xy - 0.5) * texel);
-            highp vec4 under = blurredAlong(vUV, vec2(0.0, texel.y), vParams.y, bounds);
-            highp float dist = roundedBoxSDF(vPos - vStroke.yz, vParams.zw * 0.5, vStroke.x);
-            highp float aa = fwidth(dist);
-            FragColor = vec4(under.rgb, vStroke.w * (1.0 - smoothstep(-aa, aa, dist)));
-        } else if (mode < -6.5) {
-            // Blur mode (mode == -7.0): uTex blurred across vParams.y
-            // texels inside its first vParams.zw texels.
-            highp vec4 bounds = vec4(0.5 * texel, (vParams.zw - 0.5) * texel);
-            FragColor = blurredAlong(vUV, vec2(texel.x, 0.0), vParams.y, bounds);
-        } else {
-            // Shrink mode (mode == -6.0): the mean of the square of uTex
-            // vParams.y texels a side, 8 at most, from taps between four
-            // texels each.
-            int n = int(clamp(vParams.y * 0.5, 1.0, 4.0));
-            highp vec4 sum = vec4(0.0);
-            for (int j = 0; j < n; j++) {
-                for (int i = 0; i < n; i++) {
-                    highp vec2 at = vUV + ((vec2(float(i), float(j)) + 0.5) / float(n) - 0.5) * vParams.y * texel;
-                    sum += textureLod(uTex, clamp(at, 0.5 * texel, 1.0 - 0.5 * texel), 0.0);
-                }
-            }
-            FragColor = sum / float(n * n);
-        }
-    } else if (mode < -3.5) {
-        // Shadow mode (mode == -4.0, inset -5.0): vUV is the pixel from the
-        // centre of the box, vParams.y the blur's deviation and vParams.zw
-        // the box's half size; vStroke holds the box's corner radius, then
-        // the shadow's offset and its spread.
-        bool inset = mode < -4.5;
-        highp float radius = vStroke.x;
-        highp float grow = inset ? -vStroke.w : vStroke.w;
-        highp vec2 cast_half = max(vParams.zw + vec2(grow), vec2(0.0));
-        highp float blurred = blurredBox(vUV - vStroke.yz, cast_half, grownRadius(radius, grow), vParams.y);
-        highp float dist = roundedBoxSDF(vUV, vParams.zw, radius);
-        highp float aa = fwidth(dist);
-        float outside = smoothstep(-aa, aa, dist);
-        float cover = inset ? (1.0 - blurred) * (1.0 - outside) : blurred * outside;
-        FragColor = vec4(vColor.rgb, vColor.a * cover);
-    } else if (mode < -2.5) {
-        // Path mode (mode == -3.0): coverage from the distances in vUV and
-        // vParams.w, vParams.y the reach and vParams.z pixels per unit.
-        float k = vParams.z;
-        float cover = clamp((border - length(vUV)) * k + 0.5, 0.0, 1.0)
-            * clamp(vParams.w * k + 0.5, 0.0, 1.0);
-        vec4 ink = paint(vColor);
-        FragColor = vec4(ink.rgb, ink.a * cover);
-    } else if (mode < -1.5) {
-        // Image mode (mode == -2.0): sample texture
-        FragColor = texture(uTex, vUV) * vColor;
-    } else if (mode < 0.0) {
-        // Text mode (mode == -1.0): sample glyph atlas .r as alpha
-        float alpha = texture(uTex, vUV).r;
-        float ew = fwidth(alpha) * 0.7;
-        alpha = smoothstep(0.5 - ew, 0.5 + ew, alpha);
-        vec4 ink = paint(vColor);
-        FragColor = vec4(ink.rgb, ink.a * pow(alpha, 0.9));
-    } else if (mode > 0.0 || border > 0.0) {
-        // Rounded rect: SDF alpha over its paints
-        vec2 half_size = rectSize * 0.5;
-        vec2 center = (vUV - vec2(0.5)) * rectSize;
-        float dist = roundedBoxSDF(center, half_size, mode);
-        float aa = fwidth(dist);
-        float alpha = 1.0 - smoothstep(-aa, aa, dist);
-
-        vec4 body = paint(vColor);
-        if (border > 0.0) {
-            // Stroke ring composited OVER the fill, source-over in straight
-            // alpha so a transparent fill leaves no dark halo at the seam.
-            float inner = roundedBoxSDF(center, half_size - vec2(border), max(mode - border, 0.0));
-            float ring = clamp(smoothstep(-aa, aa, inner), 0.0, 1.0);
-            vec4 edge = paint(vStroke);
-            float sa = edge.a * ring;
-            float fa = body.a * (1.0 - sa);
-            float oa = sa + fa;
-            body = vec4((edge.rgb * sa + body.rgb * fa) / max(oa, 0.0001), oa);
-        }
-
-        FragColor = vec4(body.rgb, body.a * alpha);
-    } else {
-        // Plain rect: its paint only
-        FragColor = paint(vColor);
+    bool inset = vParams.x < -4.5;
+    highp float radius = vStroke.x;
+    highp float aa = pixelSpan(vUV, vParams.zw, radius) / uClip.y;
+    float outside = smoothstep(-aa, aa, roundedBoxSDF(vUV, vParams.zw, radius));
+    if (inset ? outside >= 1.0 : outside <= 0.0) {
+        FragColor = vec4(vColor.rgb, 0.0);
+        return;
     }
-    FragColor.a *= clipCover();
+    highp float grow = inset ? -vStroke.w : vStroke.w;
+    highp vec2 cast_half = max(vParams.zw + vec2(grow), vec2(0.0));
+    highp float blurred = blurredBox(vUV - vStroke.yz, cast_half, grownRadius(radius, grow), vParams.y);
+    float cover = inset ? (1.0 - blurred) * (1.0 - outside) : blurred * outside;
+    FragColor = vec4(vColor.rgb, vColor.a * cover * clipCover());
 }
 GLSL;
 
-// --- Metal (MSL) — single library with vmain/fmain entry points ---
+UI_BLUR_FRAG_SRC_ES :: @string GLSL
+#version 300 es
+precision mediump float;
+in highp vec2 vUV;
+in highp vec2 vPos;
+flat in highp vec4 vColor;
+flat in highp vec4 vParams;
+flat in highp vec4 vStroke;
+
+uniform sampler2D uTex;
+
+layout(std140) uniform uFrag1 {
+    highp vec4 uClip;
+    highp vec4 uClips[32];
+};
+
+// The taps of the blur, as `blurTaps` lays them out.
+layout(std140) uniform uFrag2 {
+    highp vec4 uTaps[6];
+};
+
+out vec4 FragColor;
+
+highp float roundedBoxSDF(highp vec2 center, highp vec2 half_size, highp float radius) {
+    highp vec2 q = abs(center) - half_size + vec2(radius);
+    return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+}
+
+// The width of a pixel across the edge of the box that roundedBoxSDF reads
+// at `center`, in pixels: 1 where the edge runs straight, up to sqrt(2)
+// where a rounded corner turns it diagonal.
+highp float pixelSpan(highp vec2 center, highp vec2 half_size, highp float radius) {
+    highp vec2 q = max(abs(center) - half_size + vec2(radius), vec2(0.0));
+    highp float len = length(q);
+    return len > 0.0 ? (q.x + q.y) / len : 1.0;
+}
+
+// How much of the pixel at vPos the clips in force leave, as the core
+// stage reads them. The backdrop mode alone reads them: the shrink and blur
+// passes draw with none handed over.
+float clipCover() {
+    float cover = 1.0;
+    int n = int(uClip.x + 0.5);
+    for (int i = 0; i < n; i++) {
+        highp vec4 box = uClips[i * 2];
+        highp float dist = roundedBoxSDF(vPos - box.xy, box.zw, uClips[i * 2 + 1].x);
+        cover = min(cover, clamp(0.5 - dist * uClip.y, 0.0, 1.0));
+    }
+    return cover;
+}
+
+// uTex around `uv` blurred along `texel`, one texel that way, by uTaps:
+// the texel at `uv` weighs uTaps[0].x, and tap i reads uTaps[i].y texels
+// to each side at the weight uTaps[i].x. It reads none outside `bounds`.
+vec4 blurredAlong(highp vec2 uv, highp vec2 texel, highp vec4 bounds) {
+    vec4 sum = uTaps[0].x * textureLod(uTex, clamp(uv, bounds.xy, bounds.zw), 0.0);
+    for (int i = 1; i < 6; i++) {
+        highp vec2 off = texel * uTaps[i].y;
+        sum += uTaps[i].x * (textureLod(uTex, clamp(uv + off, bounds.xy, bounds.zw), 0.0)
+            + textureLod(uTex, clamp(uv - off, bounds.xy, bounds.zw), 0.0));
+    }
+    return sum;
+}
+
+void main() {
+    highp float mode = vParams.x;
+    highp vec2 texel = 1.0 / vec2(textureSize(uTex, 0));
+    vec4 color;
+    if (mode < -7.5) {
+        // Backdrop mode (mode == -8.0): uTex blurred down inside its first
+        // vColor.xy texels, over the box of size vParams.zw around
+        // vStroke.yz, its corners rounded by vStroke.x, at the opacity
+        // vStroke.w.
+        highp vec4 bounds = vec4(0.5 * texel, (vColor.xy - 0.5) * texel);
+        vec4 under = blurredAlong(vUV, vec2(0.0, texel.y), bounds);
+        highp float aa = pixelSpan(vPos - vStroke.yz, vParams.zw * 0.5, vStroke.x) / uClip.y;
+        highp float dist = roundedBoxSDF(vPos - vStroke.yz, vParams.zw * 0.5, vStroke.x);
+        color = vec4(under.rgb, vStroke.w * (1.0 - smoothstep(-aa, aa, dist)) * clipCover());
+    } else if (mode < -6.5) {
+        // Blur mode (mode == -7.0): uTex blurred across inside its first
+        // vParams.zw texels.
+        highp vec4 bounds = vec4(0.5 * texel, (vParams.zw - 0.5) * texel);
+        color = blurredAlong(vUV, vec2(texel.x, 0.0), bounds);
+    } else {
+        // Shrink mode (mode == -6.0): the mean of the square of uTex
+        // vParams.y texels a side, 8 at most, from taps between four
+        // texels each, none outside the texel centres from vColor.xy
+        // to vColor.zw.
+        int n = int(clamp(vParams.y * 0.5, 1.0, 4.0));
+        vec4 sum = vec4(0.0);
+        for (int j = 0; j < n; j++) {
+            for (int i = 0; i < n; i++) {
+                highp vec2 at = vUV + ((vec2(float(i), float(j)) + 0.5) / float(n) - 0.5) * vParams.y * texel;
+                sum += textureLod(uTex, clamp(at, vColor.xy, vColor.zw), 0.0);
+            }
+        }
+        color = sum / float(n * n);
+    }
+    FragColor = color;
+}
+GLSL;
+
+// A water quad: vStroke is its frame, and its uv moves by vParams.zw a
+// point across and a point down the frame. The flow moves what a pixel
+// shows across, and each ripple away from its centre; the pixel reads no
+// texel past the frame's uv. Its alpha is uFade.x at the top of the frame
+// and uFade.y at the bottom. A texture of premultiplied colour (vParams.x
+// 1.0) is faded and cut on every channel.
+UI_WATER_FRAG_SRC_ES :: @string GLSL
+#version 300 es
+precision mediump float;
+in highp vec2 vUV;
+in highp vec2 vPos;
+flat in vec4 vColor;
+flat in highp vec4 vParams;
+flat in highp vec4 vStroke;
+
+uniform sampler2D uTex;
+
+// The look of the node, as `sendWater` lays it out.
+layout(std140) uniform uFrag4 {
+    highp vec4 uFlow;
+    highp vec4 uFade;
+    highp vec4 uRipples[8];
+    highp vec4 uAmplitudes[2];
+};
+
+#ifdef CLIPPED
+layout(std140) uniform uFrag1 {
+    highp vec4 uClip;
+    highp vec4 uClips[32];
+};
+
+highp float roundedBoxSDF(highp vec2 center, highp vec2 half_size, highp float radius) {
+    highp vec2 q = abs(center) - half_size + vec2(radius);
+    return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+}
+
+// How much of the pixel at vPos the clips in force leave, as the core
+// stage reads them.
+float clipCover() {
+    float cover = 1.0;
+    int n = int(uClip.x + 0.5);
+    for (int i = 0; i < n; i++) {
+        highp vec4 box = uClips[i * 2];
+        highp float dist = roundedBoxSDF(vPos - box.xy, box.zw, uClips[i * 2 + 1].x);
+        cover = min(cover, clamp(0.5 - dist * uClip.y, 0.0, 1.0));
+    }
+    return cover;
+}
+#endif
+
+out vec4 FragColor;
+
+void main() {
+    highp vec2 local = vPos - vStroke.xy;
+    highp vec2 shift = vec2(uFlow.x * sin(local.y * uFlow.y - uFlow.z), 0.0);
+    int n = int(uFlow.w + 0.5);
+    for (int i = 0; i < n; i++) {
+        highp vec4 ring = uRipples[i];
+        highp vec2 away = vPos - ring.xy;
+        highp float r = length(away);
+        highp float across = 2.0 * (r - ring.z) / ring.w;
+        if (r > 0.0 && abs(across) < 1.0) {
+            shift += away / r * uAmplitudes[i / 4][i % 4] * (0.5 + 0.5 * cos(3.14159265 * across));
+        }
+    }
+    highp vec2 start = vUV - local * vParams.zw;
+    highp vec2 end = start + vStroke.zw * vParams.zw;
+    highp vec2 uv = clamp(vUV - shift * vParams.zw, min(start, end), max(start, end));
+    vec4 color = texture(uTex, uv) * vColor;
+    float keep = mix(uFade.x, uFade.y, clamp(local.y / vStroke.w, 0.0, 1.0));
+#ifdef CLIPPED
+    keep *= clipCover();
+#endif
+    if (vParams.x > 0.5) {
+        color *= keep;
+    } else {
+        color.a *= keep;
+    }
+    FragColor = color;
+}
+GLSL;
+
+// --- Metal (MSL): one library a stage, each with vmain/fmain entry points ---
 //
 // `packed_float2 / packed_float4` keep the 16-float interleaved vertex
 // layout (pos2 / uv2 / color4 / params4 / stroke4 = 64 bytes) without
@@ -1989,10 +2978,10 @@ GLSL;
 // Uniform passing: GL uses `glUniformMatrix4fv("uProj", proj)`; Metal
 // receives the projection via `setVertexBytes:length:atIndex:1` (slot 0
 // is the vertex buffer). Texture binding goes through
-// `setFragmentTexture:atIndex:0`, and the gradient table GL reads as the
-// block `uFrag0` through `setFragmentBytes:length:atIndex:0`.
+// `setFragmentTexture:atIndex:0`, and the fragment constants GL reads as
+// the block `uFrag<k>` through `setFragmentBytes:length:atIndex:` k.
 
-UI_MSL_SRC :: @string MSL
+UI_CORE_MSL_SRC :: @string MSL
 #include <metal_stdlib>
 using namespace metal;
 
@@ -2007,15 +2996,17 @@ struct UIVertex {
 struct VOut {
     float4 position [[position]];
     float2 uv;
-    float4 color;
-    float4 params;
-    float4 stroke;
     float2 scene;
+    float edge;
+    half4 color [[flat]];
+    float4 params [[flat]];
+    half4 stroke [[flat]];
 };
 
 struct GradientTable {
-    float4 gradients[48];
-    float4 stops[128];
+    float4 gradients[96];
+    float4 stops[96];
+    float4 places[24];
 };
 
 struct ClipTable {
@@ -2030,35 +3021,39 @@ vertex VOut vmain(uint vid [[vertex_id]],
     VOut o;
     o.position = proj * float4(v.pos, 0.0, 1.0);
     o.uv = float2(v.uv);
-    o.color = float4(v.color);
-    o.params = float4(v.params);
-    o.stroke = float4(v.stroke);
     o.scene = float2(v.pos);
+    o.params = float4(v.params);
+    o.edge = o.params.w;
+    o.color = half4(float4(v.color));
+    o.stroke = half4(float4(v.stroke));
     return o;
 }
 
-// The colour a vertex colour stands for at `p`: itself, or the gradient it
-// names read there.
-static float4 paint(float4 c, float2 p, constant GradientTable& table) {
-    if (c.r < 1.5) { return c; }
-    int g = int(c.r - 1.5) * 3;
+// The colour a vertex colour stands for: itself, or the gradient it names
+// read at `scene`, or at `uv` for a gradient on a box.
+static half4 paint(half4 c, float2 uv, float2 scene, constant GradientTable& table) {
+    if (c.r < 1.5h) { return c; }
+    int g = int(c.r - 1.5h) * 2;
     float4 row = table.gradients[g];
+    float4 across = table.gradients[g + 1];
+    int kind = int(row.w + 0.5);
+    float2 p = (kind & 2) != 0 ? uv : scene;
     float t = dot(row.xy, p) + row.z;
-    if (row.w > 0.5) {
-        float4 across = table.gradients[g + 1];
+    if ((kind & 1) != 0) {
         t = length(float2(t, dot(across.xy, p) + across.z));
     }
-    float4 run = table.gradients[g + 2];
-    int s = int(run.x + 0.5) * 2;
-    int n = int(run.y + 0.5);
+    int run = int(across.w + 0.5);
+    int s = run / 64;
+    int n = run - s * 64;
     float4 col = table.stops[s];
-    float at = table.stops[s + 1].x;
+    float at = table.places[s / 4][s % 4];
     for (int i = 1; i < n; i++) {
-        float next = table.stops[s + i * 2 + 1].x;
-        col = mix(col, table.stops[s + i * 2], clamp((t - at) / max(next - at, 0.000001), 0.0, 1.0));
+        int k = s + i;
+        float next = table.places[k / 4][k % 4];
+        col = mix(col, table.stops[k], clamp((t - at) / max(next - at, 0.000001), 0.0, 1.0));
         at = next;
     }
-    return float4(col.rgb / max(col.a, 0.0001), col.a * c.a);
+    return half4(half3(col.rgb / max(col.a, 0.0001)), half(col.a) * c.a);
 }
 
 static float roundedBoxSDF(float2 center, float2 half_size, float radius) {
@@ -2066,11 +3061,20 @@ static float roundedBoxSDF(float2 center, float2 half_size, float radius) {
     return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
 }
 
+// The width of a pixel across the edge of the box that roundedBoxSDF reads
+// at `center`, in pixels: 1 where the edge runs straight, up to sqrt(2)
+// where a rounded corner turns it diagonal.
+static float pixelSpan(float2 center, float2 half_size, float radius) {
+    float2 q = max(abs(center) - half_size + float2(radius), float2(0.0));
+    float len = length(q);
+    return len > 0.0 ? (q.x + q.y) / len : 1.0;
+}
+
 // How much of the pixel at the scene point `p` the clips in force leave.
 // They are head.x many: clip i is the box of centre and half size
 // clips[2i], its corners rounded by clips[2i + 1].x. A unit of `p` is head.y
 // pixels across.
-static float clipCover(float2 p, constant ClipTable& table) {
+static half clipCover(float2 p, constant ClipTable& table) {
     float cover = 1.0;
     int n = int(table.head.x + 0.5);
     for (int i = 0; i < n; i++) {
@@ -2078,7 +3082,144 @@ static float clipCover(float2 p, constant ClipTable& table) {
         float dist = roundedBoxSDF(p - box.xy, box.zw, table.clips[i * 2 + 1].x);
         cover = min(cover, clamp(0.5 - dist * table.head.y, 0.0, 1.0));
     }
-    return cover;
+    return half(cover);
+}
+
+// What the vertex modes draw at a fragment, before the clips cut it. A
+// pixel is `px` units a side.
+static half4 shade(VOut in, texture2d<half> tex, constant GradientTable& table, float px) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
+
+    float mode = in.params.x;
+    float border = in.params.y;
+    float2 rectSize = in.params.zw;
+
+    if (mode < -8.5) {
+        // Mask mode (mode == -9.0): tex, premultiplied, times the alpha of
+        // the paint of color.
+        return tex.sample(s, in.uv) * paint(in.color, in.uv, in.scene, table).a;
+    } else if (mode < -2.5) {
+        // Path mode (mode == -3.0): coverage from the distances in uv and
+        // edge, params.y the reach and params.z pixels per unit.
+        float k = in.params.z;
+        half cover = half(clamp((border - length(in.uv)) * k + 0.5, 0.0, 1.0)
+            * clamp(in.edge * k + 0.5, 0.0, 1.0));
+        half4 ink = paint(in.color, in.uv, in.scene, table);
+        return half4(ink.rgb, ink.a * cover);
+    } else if (mode < -1.5) {
+        // Image mode (mode == -2.0): sample texture
+        return tex.sample(s, in.uv) * in.color;
+    } else if (mode < 0.0) {
+        // Text mode (mode == -1.0): the glyph atlas stores R8 alpha coverage.
+        half alpha = tex.sample(s, in.uv).r;
+        half4 ink = paint(in.color, in.uv, in.scene, table);
+        return half4(ink.rgb, ink.a * alpha);
+    } else if (mode > 0.0 || border > 0.0) {
+        // Rounded rect: SDF alpha over its paints
+        float2 half_size = rectSize * 0.5;
+        float2 center = (in.uv - float2(0.5)) * rectSize;
+        float aa = pixelSpan(center, half_size, mode) * px;
+        half alpha = 1.0h - half(smoothstep(-aa, aa, roundedBoxSDF(center, half_size, mode)));
+        half4 body = paint(in.color, in.uv, in.scene, table);
+        if (border > 0.0) {
+            // Stroke ring composited OVER the fill, source-over in straight
+            // alpha so a transparent fill leaves no dark halo at the seam.
+            float inner = roundedBoxSDF(center, half_size - float2(border), max(mode - border, 0.0));
+            half ring = half(clamp(smoothstep(-aa, aa, inner), 0.0, 1.0));
+            half4 edge = paint(in.stroke, in.uv, in.scene, table);
+            half sa = edge.a * ring;
+            half fa = body.a * (1.0h - sa);
+            half oa = sa + fa;
+            body = half4((edge.rgb * sa + body.rgb * fa) / max(oa, 0.0001h), oa);
+        }
+        return half4(body.rgb, body.a * alpha);
+    } else {
+        // Plain rect: its paint only
+        return paint(in.color, in.uv, in.scene, table);
+    }
+}
+
+fragment half4 fmain(VOut in [[stage_in]],
+                     texture2d<half> tex [[texture(0)]],
+                     constant GradientTable& table [[buffer(0)]],
+                     constant ClipTable& clips [[buffer(1)]]) {
+    half4 color = shade(in, tex, table, 1.0 / clips.head.y);
+    // An image of premultiplied colour (params.y 1.0) is cut on every
+    // channel.
+    half cover = clipCover(in.scene, clips);
+    if (in.params.x < -1.5 && in.params.x > -2.5 && in.params.y > 0.5) {
+        return color * cover;
+    }
+    color.a *= cover;
+    return color;
+}
+MSL;
+
+UI_SHADOW_MSL_SRC :: @string MSL
+#include <metal_stdlib>
+using namespace metal;
+
+struct UIVertex {
+    packed_float2 pos;
+    packed_float2 uv;
+    packed_float4 color;
+    packed_float4 params;
+    packed_float4 stroke;
+};
+
+struct VOut {
+    float4 position [[position]];
+    float2 uv;
+    float2 scene;
+    half4 color [[flat]];
+    float4 params [[flat]];
+    float4 stroke [[flat]];
+};
+
+struct ClipTable {
+    float4 head;
+    float4 clips[32];
+};
+
+vertex VOut vmain(uint vid [[vertex_id]],
+                  constant UIVertex* verts [[buffer(0)]],
+                  constant float4x4& proj [[buffer(1)]]) {
+    UIVertex v = verts[vid];
+    VOut o;
+    o.position = proj * float4(v.pos, 0.0, 1.0);
+    o.uv = float2(v.uv);
+    o.scene = float2(v.pos);
+    o.color = half4(float4(v.color));
+    o.params = float4(v.params);
+    o.stroke = float4(v.stroke);
+    return o;
+}
+
+static float roundedBoxSDF(float2 center, float2 half_size, float radius) {
+    float2 q = abs(center) - half_size + float2(radius);
+    return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+}
+
+// The width of a pixel across the edge of the box that roundedBoxSDF reads
+// at `center`, in pixels: 1 where the edge runs straight, up to sqrt(2)
+// where a rounded corner turns it diagonal.
+static float pixelSpan(float2 center, float2 half_size, float radius) {
+    float2 q = max(abs(center) - half_size + float2(radius), float2(0.0));
+    float len = length(q);
+    return len > 0.0 ? (q.x + q.y) / len : 1.0;
+}
+
+// How much of the pixel at the scene point `p` the clips in force leave, as
+// the core stage reads them.
+static half clipCover(float2 p, constant ClipTable& table) {
+    float cover = 1.0;
+    int n = int(table.head.x + 0.5);
+    for (int i = 0; i < n; i++) {
+        float4 box = table.clips[i * 2];
+        float dist = roundedBoxSDF(p - box.xy, box.zw, table.clips[i * 2 + 1].x);
+        cover = min(cover, clamp(0.5 - dist * table.head.y, 0.0, 1.0));
+    }
+    return half(cover);
 }
 
 // The radius of a corner of radius `r` once its box has grown by `by` on
@@ -2121,132 +3262,259 @@ static float blurredBox(float2 p, float2 half_size, float radius, float sigma) {
     return sum / (2.50662827 * sigma);
 }
 
-// `tex` around `uv` blurred along `texel`, one texel that way, by a Gaussian
-// of deviation `sigma` texels. It reads ten texels to each side, two at a
-// time from between their centres, and none outside `bounds`.
-static float4 blurredAlong(texture2d<float> tex, sampler s, float2 uv, float2 texel, float sigma, float4 bounds) {
-    float k = 0.5 / (sigma * sigma);
-    float4 sum = tex.sample(s, clamp(uv, bounds.xy, bounds.zw), level(0.0));
-    float total = 1.0;
-    for (int i = 1; i < 10; i += 2) {
-        float a = float(i);
-        float wa = exp(-a * a * k);
-        float wb = exp(-(a + 1.0) * (a + 1.0) * k);
-        float w = wa + wb;
-        float2 off = texel * (a + (w > 0.0 ? wb / w : 0.0));
-        sum += w * (tex.sample(s, clamp(uv + off, bounds.xy, bounds.zw), level(0.0))
-            + tex.sample(s, clamp(uv - off, bounds.xy, bounds.zw), level(0.0)));
-        total += 2.0 * w;
+// A shadow (params.x -4.0, inset -5.0): uv is the pixel from the centre of
+// the box, params.y the blur's deviation and params.zw the box's half size;
+// stroke holds the box's corner radius, then the shadow's offset and its
+// spread. The box hides an outer shadow inside it and an inset one outside
+// it, where the blur is not read.
+fragment half4 fmain(VOut in [[stage_in]],
+                     constant ClipTable& clips [[buffer(1)]]) {
+    bool inset = in.params.x < -4.5;
+    float radius = in.stroke.x;
+    float aa = pixelSpan(in.uv, in.params.zw, radius) / clips.head.y;
+    float outside = smoothstep(-aa, aa, roundedBoxSDF(in.uv, in.params.zw, radius));
+    if (inset ? outside >= 1.0 : outside <= 0.0) {
+        return half4(in.color.rgb, 0.0h);
     }
-    return sum / total;
+    float grow = inset ? -in.stroke.w : in.stroke.w;
+    float2 cast_half = max(in.params.zw + float2(grow), float2(0.0));
+    float blurred = blurredBox(in.uv - in.stroke.yz, cast_half, grownRadius(radius, grow), in.params.y);
+    half cover = half(inset ? (1.0 - blurred) * (1.0 - outside) : blurred * outside);
+    return half4(in.color.rgb, in.color.a * cover * clipCover(in.scene, clips));
+}
+MSL;
+
+UI_BLUR_MSL_SRC :: @string MSL
+#include <metal_stdlib>
+using namespace metal;
+
+struct UIVertex {
+    packed_float2 pos;
+    packed_float2 uv;
+    packed_float4 color;
+    packed_float4 params;
+    packed_float4 stroke;
+};
+
+struct VOut {
+    float4 position [[position]];
+    float2 uv;
+    float2 scene;
+    float4 color [[flat]];
+    float4 params [[flat]];
+    float4 stroke [[flat]];
+};
+
+struct ClipTable {
+    float4 head;
+    float4 clips[32];
+};
+
+// The taps of the blur, as `blurTaps` lays them out.
+struct BlurTaps {
+    float4 taps[6];
+};
+
+vertex VOut vmain(uint vid [[vertex_id]],
+                  constant UIVertex* verts [[buffer(0)]],
+                  constant float4x4& proj [[buffer(1)]]) {
+    UIVertex v = verts[vid];
+    VOut o;
+    o.position = proj * float4(v.pos, 0.0, 1.0);
+    o.uv = float2(v.uv);
+    o.scene = float2(v.pos);
+    o.color = float4(v.color);
+    o.params = float4(v.params);
+    o.stroke = float4(v.stroke);
+    return o;
 }
 
-// What the vertex modes draw at a fragment, before the clips cut it.
-static float4 shade(VOut in, texture2d<float> tex, constant GradientTable& table) {
-    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+static float roundedBoxSDF(float2 center, float2 half_size, float radius) {
+    float2 q = abs(center) - half_size + float2(radius);
+    return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+}
+
+// The width of a pixel across the edge of the box that roundedBoxSDF reads
+// at `center`, in pixels: 1 where the edge runs straight, up to sqrt(2)
+// where a rounded corner turns it diagonal.
+static float pixelSpan(float2 center, float2 half_size, float radius) {
+    float2 q = max(abs(center) - half_size + float2(radius), float2(0.0));
+    float len = length(q);
+    return len > 0.0 ? (q.x + q.y) / len : 1.0;
+}
+
+// How much of the pixel at the scene point `p` the clips in force leave, as
+// the core stage reads them. The backdrop mode alone reads them: the shrink
+// and blur passes draw with none handed over.
+static half clipCover(float2 p, constant ClipTable& table) {
+    float cover = 1.0;
+    int n = int(table.head.x + 0.5);
+    for (int i = 0; i < n; i++) {
+        float4 box = table.clips[i * 2];
+        float dist = roundedBoxSDF(p - box.xy, box.zw, table.clips[i * 2 + 1].x);
+        cover = min(cover, clamp(0.5 - dist * table.head.y, 0.0, 1.0));
+    }
+    return half(cover);
+}
+
+// `tex` around `uv` blurred along `texel`, one texel that way, by `blur`:
+// the texel at `uv` weighs taps[0].x, and tap i reads taps[i].y texels to
+// each side at the weight taps[i].x. It reads none outside `bounds`.
+static half4 blurredAlong(texture2d<half> tex, sampler s, float2 uv, float2 texel, float4 bounds, constant BlurTaps& blur) {
+    half4 sum = half(blur.taps[0].x) * tex.sample(s, clamp(uv, bounds.xy, bounds.zw), level(0.0));
+    for (int i = 1; i < 6; i++) {
+        float2 off = texel * blur.taps[i].y;
+        sum += half(blur.taps[i].x) * (tex.sample(s, clamp(uv + off, bounds.xy, bounds.zw), level(0.0))
+            + tex.sample(s, clamp(uv - off, bounds.xy, bounds.zw), level(0.0)));
+    }
+    return sum;
+}
+
+fragment half4 fmain(VOut in [[stage_in]],
+                     texture2d<half> tex [[texture(0)]],
+                     constant ClipTable& clips [[buffer(1)]],
+                     constant BlurTaps& blur [[buffer(2)]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
 
     float mode = in.params.x;
-    float border = in.params.y;
-    float2 rectSize = in.params.zw;
-
-    if (mode < -5.5) {
-        float2 texel = 1.0 / float2(tex.get_width(), tex.get_height());
-        if (mode < -8.5) {
-            // Mask mode (mode == -9.0): tex as opaque, multiplied by the
-            // alpha the paint of color leaves out.
-            return float4(tex.sample(s, in.uv).rgb, 1.0) * (1.0 - paint(in.color, in.scene, table).a);
-        } else if (mode < -7.5) {
-            // Backdrop mode (mode == -8.0): tex blurred down params.y
-            // texels inside its first color.xy texels, over the box of
-            // size params.zw around stroke.yz, its corners rounded by
-            // stroke.x, at the opacity stroke.w.
-            float4 bounds = float4(0.5 * texel, (in.color.xy - 0.5) * texel);
-            float4 under = blurredAlong(tex, s, in.uv, float2(0.0, texel.y), border, bounds);
-            float dist = roundedBoxSDF(in.scene - in.stroke.yz, rectSize * 0.5, in.stroke.x);
-            float aa = fwidth(dist);
-            return float4(under.rgb, in.stroke.w * (1.0 - smoothstep(-aa, aa, dist)));
-        } else if (mode < -6.5) {
-            // Blur mode (mode == -7.0): tex blurred across params.y texels
-            // inside its first params.zw texels.
-            float4 bounds = float4(0.5 * texel, (rectSize - 0.5) * texel);
-            return blurredAlong(tex, s, in.uv, float2(texel.x, 0.0), border, bounds);
-        } else {
-            // Shrink mode (mode == -6.0): the mean of the square of tex
-            // params.y texels a side, 8 at most, from taps between four
-            // texels each.
-            int n = int(clamp(border * 0.5, 1.0, 4.0));
-            float4 sum = float4(0.0);
-            for (int j = 0; j < n; j++) {
-                for (int i = 0; i < n; i++) {
-                    float2 at = in.uv + ((float2(float(i), float(j)) + 0.5) / float(n) - 0.5) * border * texel;
-                    sum += tex.sample(s, clamp(at, 0.5 * texel, 1.0 - 0.5 * texel), level(0.0));
-                }
-            }
-            return sum / float(n * n);
-        }
-    } else if (mode < -3.5) {
-        // Shadow mode (mode == -4.0, inset -5.0): uv is the pixel from the
-        // centre of the box, params.y the blur's deviation and params.zw the
-        // box's half size; stroke holds the box's corner radius, then the
-        // shadow's offset and its spread.
-        bool inset = mode < -4.5;
-        float radius = in.stroke.x;
-        float grow = inset ? -in.stroke.w : in.stroke.w;
-        float2 cast_half = max(in.params.zw + float2(grow), float2(0.0));
-        float blurred = blurredBox(in.uv - in.stroke.yz, cast_half, grownRadius(radius, grow), in.params.y);
-        float dist = roundedBoxSDF(in.uv, in.params.zw, radius);
-        float aa = fwidth(dist);
-        float outside = smoothstep(-aa, aa, dist);
-        float cover = inset ? (1.0 - blurred) * (1.0 - outside) : blurred * outside;
-        return float4(in.color.rgb, in.color.a * cover);
-    } else if (mode < -2.5) {
-        // Path mode (mode == -3.0): coverage from the distances in uv and
-        // params.w, params.y the reach and params.z pixels per unit.
-        float k = in.params.z;
-        float cover = clamp((border - length(in.uv)) * k + 0.5, 0.0, 1.0)
-            * clamp(in.params.w * k + 0.5, 0.0, 1.0);
-        float4 ink = paint(in.color, in.scene, table);
-        return float4(ink.rgb, ink.a * cover);
-    } else if (mode < -1.5) {
-        // Image mode (mode == -2.0): sample texture
-        return tex.sample(s, in.uv) * in.color;
-    } else if (mode < 0.0) {
-        // Text mode (mode == -1.0): the glyph atlas stores R8 alpha coverage.
-        float alpha = tex.sample(s, in.uv).r;
-        float4 ink = paint(in.color, in.scene, table);
-        return float4(ink.rgb, ink.a * alpha);
-    } else if (mode > 0.0 || border > 0.0) {
-        // Rounded rect: SDF alpha over its paints
-        float2 half_size = rectSize * 0.5;
-        float2 center = (in.uv - float2(0.5)) * rectSize;
-        float dist = roundedBoxSDF(center, half_size, mode);
-        float aa = fwidth(dist);
-        float alpha = 1.0 - smoothstep(-aa, aa, dist);
-        float4 body = paint(in.color, in.scene, table);
-        if (border > 0.0) {
-            // Stroke ring composited OVER the fill, source-over in straight
-            // alpha so a transparent fill leaves no dark halo at the seam.
-            float inner = roundedBoxSDF(center, half_size - float2(border), max(mode - border, 0.0));
-            float ring = clamp(smoothstep(-aa, aa, inner), 0.0, 1.0);
-            float4 edge = paint(in.stroke, in.scene, table);
-            float sa = edge.a * ring;
-            float fa = body.a * (1.0 - sa);
-            float oa = sa + fa;
-            body = float4((edge.rgb * sa + body.rgb * fa) / max(oa, 0.0001), oa);
-        }
-        return float4(body.rgb, body.a * alpha);
+    float2 texel = 1.0 / float2(tex.get_width(), tex.get_height());
+    half4 color;
+    if (mode < -7.5) {
+        // Backdrop mode (mode == -8.0): tex blurred down inside its first
+        // color.xy texels, over the box of size params.zw around
+        // stroke.yz, its corners rounded by stroke.x, at the opacity
+        // stroke.w.
+        float4 bounds = float4(0.5 * texel, (in.color.xy - 0.5) * texel);
+        half4 under = blurredAlong(tex, s, in.uv, float2(0.0, texel.y), bounds, blur);
+        float aa = pixelSpan(in.scene - in.stroke.yz, in.params.zw * 0.5, in.stroke.x) / clips.head.y;
+        float dist = roundedBoxSDF(in.scene - in.stroke.yz, in.params.zw * 0.5, in.stroke.x);
+        color = half4(under.rgb, half(in.stroke.w * (1.0 - smoothstep(-aa, aa, dist))) * clipCover(in.scene, clips));
+    } else if (mode < -6.5) {
+        // Blur mode (mode == -7.0): tex blurred across inside its first
+        // params.zw texels.
+        float4 bounds = float4(0.5 * texel, (in.params.zw - 0.5) * texel);
+        color = blurredAlong(tex, s, in.uv, float2(texel.x, 0.0), bounds, blur);
     } else {
-        // Plain rect: its paint only
-        return paint(in.color, in.scene, table);
+        // Shrink mode (mode == -6.0): the mean of the square of tex
+        // params.y texels a side, 8 at most, from taps between four
+        // texels each, none outside the texel centres from color.xy
+        // to color.zw.
+        float border = in.params.y;
+        int n = int(clamp(border * 0.5, 1.0, 4.0));
+        half4 sum = half4(0.0h);
+        for (int j = 0; j < n; j++) {
+            for (int i = 0; i < n; i++) {
+                float2 at = in.uv + ((float2(float(i), float(j)) + 0.5) / float(n) - 0.5) * border * texel;
+                sum += tex.sample(s, clamp(at, in.color.xy, in.color.zw), level(0.0));
+            }
+        }
+        color = sum / half(n * n);
     }
+    return color;
+}
+MSL;
+
+// A water quad, as the GLSL ES water stage draws it.
+UI_WATER_MSL_SRC :: @string MSL
+#include <metal_stdlib>
+using namespace metal;
+
+struct UIVertex {
+    packed_float2 pos;
+    packed_float2 uv;
+    packed_float4 color;
+    packed_float4 params;
+    packed_float4 stroke;
+};
+
+struct VOut {
+    float4 position [[position]];
+    float2 uv;
+    float2 scene;
+    half4 color [[flat]];
+    float4 params [[flat]];
+    float4 stroke [[flat]];
+};
+
+// The look of the node, as `sendWater` lays it out.
+struct WaterTable {
+    float4 flow;
+    float4 fade;
+    float4 ripples[8];
+    float4 amplitudes[2];
+};
+
+#ifdef CLIPPED
+struct ClipTable {
+    float4 head;
+    float4 clips[32];
+};
+
+static float roundedBoxSDF(float2 center, float2 half_size, float radius) {
+    float2 q = abs(center) - half_size + float2(radius);
+    return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
 }
 
-fragment float4 fmain(VOut in [[stage_in]],
-                      texture2d<float> tex [[texture(0)]],
-                      constant GradientTable& table [[buffer(0)]],
-                      constant ClipTable& clips [[buffer(1)]]) {
-    float4 color = shade(in, tex, table);
-    color.a *= clipCover(in.scene, clips);
+// How much of the pixel at the scene point `p` the clips in force leave, as
+// the core stage reads them.
+static half clipCover(float2 p, constant ClipTable& table) {
+    float cover = 1.0;
+    int n = int(table.head.x + 0.5);
+    for (int i = 0; i < n; i++) {
+        float4 box = table.clips[i * 2];
+        float dist = roundedBoxSDF(p - box.xy, box.zw, table.clips[i * 2 + 1].x);
+        cover = min(cover, clamp(0.5 - dist * table.head.y, 0.0, 1.0));
+    }
+    return half(cover);
+}
+#endif
+
+vertex VOut vmain(uint vid [[vertex_id]],
+                  constant UIVertex* verts [[buffer(0)]],
+                  constant float4x4& proj [[buffer(1)]]) {
+    UIVertex v = verts[vid];
+    VOut o;
+    o.position = proj * float4(v.pos, 0.0, 1.0);
+    o.uv = float2(v.uv);
+    o.scene = float2(v.pos);
+    o.color = half4(float4(v.color));
+    o.params = float4(v.params);
+    o.stroke = float4(v.stroke);
+    return o;
+}
+
+fragment half4 fmain(VOut in [[stage_in]],
+                     texture2d<half> tex [[texture(0)]],
+                     constant WaterTable& water [[buffer(4)]]
+#ifdef CLIPPED
+                     , constant ClipTable& clips [[buffer(1)]]
+#endif
+                     ) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
+    float2 local = in.scene - in.stroke.xy;
+    float2 shift = float2(water.flow.x * sin(local.y * water.flow.y - water.flow.z), 0.0);
+    int n = int(water.flow.w + 0.5);
+    for (int i = 0; i < n; i++) {
+        float4 ring = water.ripples[i];
+        float2 away = in.scene - ring.xy;
+        float r = length(away);
+        float across = 2.0 * (r - ring.z) / ring.w;
+        if (r > 0.0 && abs(across) < 1.0) {
+            shift += away / r * water.amplitudes[i / 4][i % 4] * (0.5 + 0.5 * cos(M_PI_F * across));
+        }
+    }
+    float2 start = in.uv - local * in.params.zw;
+    float2 end = start + in.stroke.zw * in.params.zw;
+    float2 uv = clamp(in.uv - shift * in.params.zw, min(start, end), max(start, end));
+    half4 color = tex.sample(s, uv) * in.color;
+    half keep = half(mix(water.fade.x, water.fade.y, clamp(local.y / in.stroke.w, 0.0, 1.0)));
+#ifdef CLIPPED
+    keep *= clipCover(in.scene, clips);
+#endif
+    if (in.params.x > 0.5) {
+        return color * keep;
+    }
+    color.a *= keep;
     return color;
 }
 MSL;
@@ -2256,7 +3524,11 @@ MSL;
 // Vertex data is MeshVertex (position / normal / uv, 32 bytes). Slot 1 is
 // the model-to-clip matrix and slot 2 the tint, matching the constant slots
 // both GPU backends route. Lighting is a fixed two-lamp studio rig in mesh
-// space, so the tint alone distinguishes parts.
+// space, so the tint alone distinguishes parts. A shader made with CLIPPED
+// defined cuts its pixels by the rounded clips the fragment stage reads at
+// slot 1; one made without it discards no pixel.
+
+MESH_SOURCES :: MeshSources{ vert = MESH_VERT_SRC_ES, frag = MESH_FRAG_SRC_ES, msl = MESH_MSL_SRC };
 
 MESH_VERT_SRC_ES :: @string GLSL
 #version 300 es
@@ -2268,7 +3540,7 @@ layout(location = 2) in vec2 aUV;
 uniform mat4 uProj;
 uniform vec4 uTint;
 
-out vec3 vNormal;
+out highp vec3 vNormal;
 out vec4 vColor;
 
 void main() {
@@ -2281,15 +3553,16 @@ GLSL;
 MESH_FRAG_SRC_ES :: @string GLSL
 #version 300 es
 precision mediump float;
-in vec3 vNormal;
+in highp vec3 vNormal;
 in vec4 vColor;
 
+out vec4 FragColor;
+
+#ifdef CLIPPED
 layout(std140) uniform uFrag1 {
     highp vec4 uClip;
     highp vec4 uClips[32];
 };
-
-out vec4 FragColor;
 
 highp float roundedBoxSDF(highp vec2 center, highp vec2 half_size, highp float radius) {
     highp vec2 q = abs(center) - half_size + vec2(radius);
@@ -2297,9 +3570,9 @@ highp float roundedBoxSDF(highp vec2 center, highp vec2 half_size, highp float r
 }
 
 // How much of this pixel the clips in force leave, as the UI fragment stage
-// reads them. The frame is uClip.z pixels high and its rows run up.
+// reads them. The target's rows run up from the frame's pixel uClip.zw.
 highp float clipCover() {
-    highp vec2 p = vec2(gl_FragCoord.x, uClip.z - gl_FragCoord.y) / uClip.y;
+    highp vec2 p = vec2(uClip.z + gl_FragCoord.x, uClip.w - gl_FragCoord.y) / uClip.y;
     highp float cover = 1.0;
     int n = int(uClip.x + 0.5);
     for (int i = 0; i < n; i++) {
@@ -2309,15 +3582,21 @@ highp float clipCover() {
     }
     return cover;
 }
+#endif
 
 void main() {
-    vec3 n = normalize(vNormal);
+    // A zero normal takes the ambient light alone.
+    highp float len = length(vNormal);
+    vec3 n = len > 0.0 ? vNormal / len : vec3(0.0);
     float key = max(dot(n, normalize(vec3(0.42, 0.55, 0.72))), 0.0);
     float fill = max(dot(n, normalize(vec3(-0.65, 0.25, 0.45))), 0.0);
     float lum = 0.30 + 0.60 * key + 0.20 * fill;
+    highp float cover = 1.0;
+#ifdef CLIPPED
     // A pixel the clips cut whole keeps the depth it had.
-    highp float cover = clipCover();
+    cover = clipCover();
     if (cover <= 0.0) { discard; }
+#endif
     FragColor = vec4(vColor.rgb * lum, vColor.a * cover);
 }
 GLSL;
@@ -2338,6 +3617,7 @@ struct VOut {
     float4 color;
 };
 
+#ifdef CLIPPED
 struct ClipTable {
     float4 head;
     float4 clips[32];
@@ -2348,10 +3628,11 @@ static float roundedBoxSDF(float2 center, float2 half_size, float radius) {
     return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
 }
 
-// How much of the pixel `pixel` the clips in force leave, as the UI fragment
-// stage reads them.
+// How much of the pixel `pixel` of the target the clips in force leave, as
+// the UI fragment stage reads them. The target's rows run down from the
+// frame's pixel head.zw.
 static float clipCover(float2 pixel, constant ClipTable& table) {
-    float2 p = pixel / table.head.y;
+    float2 p = (table.head.zw + pixel) / table.head.y;
     float cover = 1.0;
     int n = int(table.head.x + 0.5);
     for (int i = 0; i < n; i++) {
@@ -2361,6 +3642,7 @@ static float clipCover(float2 pixel, constant ClipTable& table) {
     }
     return cover;
 }
+#endif
 
 vertex VOut vmain(uint vid [[vertex_id]],
                   device const MeshVertex* verts [[buffer(0)]],
@@ -2373,15 +3655,23 @@ vertex VOut vmain(uint vid [[vertex_id]],
     return o;
 }
 
-fragment float4 fmain(VOut in [[stage_in]],
-                      constant ClipTable& clips [[buffer(1)]]) {
-    float3 n = normalize(in.normal);
+fragment float4 fmain(VOut in [[stage_in]]
+#ifdef CLIPPED
+                      , constant ClipTable& clips [[buffer(1)]]
+#endif
+                      ) {
+    // A zero normal takes the ambient light alone.
+    float len = length(in.normal);
+    float3 n = len > 0.0 ? in.normal / len : float3(0.0);
     float key = max(dot(n, normalize(float3(0.42, 0.55, 0.72))), 0.0);
     float fill = max(dot(n, normalize(float3(-0.65, 0.25, 0.45))), 0.0);
     float lum = 0.30 + 0.60 * key + 0.20 * fill;
+    float cover = 1.0;
+#ifdef CLIPPED
     // A pixel the clips cut whole keeps the depth it had.
-    float cover = clipCover(in.position.xy, clips);
+    cover = clipCover(in.position.xy, clips);
     if (cover <= 0.0) { discard_fragment(); }
+#endif
     return float4(in.color.rgb * lum, in.color.a * cover);
 }
 MSL;
@@ -2390,10 +3680,19 @@ MSL;
 //
 // Vertex data is SkinnedVertex (position / normal / uv / joints / weights,
 // 64 bytes); slots 1 and 2 carry the same matrix and tint the rigid mesh
-// pass uses. Bone `i` of the palette is the three rows `i*3+0..2` of a
-// row-major affine transform: position dots each row against
-// `vec4(position, 1.0)`, the normal against the row's xyz alone so the
-// translation does not reach it.
+// pass uses, and CLIPPED cuts the pixels as it does there. Bone `i` of the
+// palette is the three rows `i*3+0..2` of a row-major affine transform. A
+// vertex takes the rows of its bones blended by its weights: its position
+// dots each blended row against `vec4(position, 1.0)`. Its normal takes
+// the inverse transpose of the blend's 3 × 3 part, so the translation does
+// not reach it and a bone that scales unevenly keeps it perpendicular to
+// the surface. That is the blend's cofactors, negated where the blend
+// mirrors: the fragment stage normalizes it. A shader made with MATERIALS
+// defined multiplies the tint by the colour of the vertex's material: its
+// `uv.x` rounded into the table of MESH_MATERIALS colours the fragment
+// stage reads at MATERIAL_SLOT.
+
+SKINNED_SOURCES :: MeshSources{ vert = SKINNED_VERT_SRC_ES, frag = SKINNED_FRAG_SRC_ES, msl = SKINNED_MSL_SRC };
 
 SKINNED_VERT_SRC_ES :: @string GLSL
 #version 300 es
@@ -2408,42 +3707,59 @@ uniform mat4 uProj;
 uniform vec4 uTint;
 uniform vec4 uBones[240];
 
-out vec3 vNormal;
+out highp vec3 vNormal;
 out vec4 vColor;
+#ifdef MATERIALS
+flat out highp int vMaterial;
+#endif
 
 void main() {
     vec4 p = vec4(aPos, 1.0);
-    vec3 pos = vec3(0.0);
-    vec3 nrm = vec3(0.0);
+    highp vec4 r0 = vec4(0.0);
+    highp vec4 r1 = vec4(0.0);
+    highp vec4 r2 = vec4(0.0);
     for (int k = 0; k < 4; ++k) {
         float w = aWeights[k];
         if (w == 0.0) { continue; }
         int b = int(aJoints[k]) * 3;
-        pos += w * vec3(dot(uBones[b + 0], p),
-                        dot(uBones[b + 1], p),
-                        dot(uBones[b + 2], p));
-        nrm += w * vec3(dot(uBones[b + 0].xyz, aNormal),
-                        dot(uBones[b + 1].xyz, aNormal),
-                        dot(uBones[b + 2].xyz, aNormal));
+        r0 += w * uBones[b + 0];
+        r1 += w * uBones[b + 1];
+        r2 += w * uBones[b + 2];
     }
-    gl_Position = uProj * vec4(pos, 1.0);
-    vNormal = nrm;
+    highp vec3 c0 = cross(r1.xyz, r2.xyz);
+    highp vec3 c1 = cross(r2.xyz, r0.xyz);
+    highp vec3 c2 = cross(r0.xyz, r1.xyz);
+    highp vec3 nrm = vec3(dot(c0, aNormal), dot(c1, aNormal), dot(c2, aNormal));
+    gl_Position = uProj * vec4(dot(r0, p), dot(r1, p), dot(r2, p), 1.0);
+    vNormal = dot(r0.xyz, c0) < 0.0 ? -nrm : nrm;
     vColor = uTint;
+#ifdef MATERIALS
+    vMaterial = clamp(int(aUV.x + 0.5), 0, 15);
+#endif
 }
 GLSL;
 
 SKINNED_FRAG_SRC_ES :: @string GLSL
 #version 300 es
 precision mediump float;
-in vec3 vNormal;
+in highp vec3 vNormal;
 in vec4 vColor;
 
+out vec4 FragColor;
+
+#ifdef MATERIALS
+flat in highp int vMaterial;
+
+layout(std140) uniform uFrag3 {
+    vec4 uMaterials[16];
+};
+#endif
+
+#ifdef CLIPPED
 layout(std140) uniform uFrag1 {
     highp vec4 uClip;
     highp vec4 uClips[32];
 };
-
-out vec4 FragColor;
 
 highp float roundedBoxSDF(highp vec2 center, highp vec2 half_size, highp float radius) {
     highp vec2 q = abs(center) - half_size + vec2(radius);
@@ -2451,9 +3767,9 @@ highp float roundedBoxSDF(highp vec2 center, highp vec2 half_size, highp float r
 }
 
 // How much of this pixel the clips in force leave, as the UI fragment stage
-// reads them. The frame is uClip.z pixels high and its rows run up.
+// reads them. The target's rows run up from the frame's pixel uClip.zw.
 highp float clipCover() {
-    highp vec2 p = vec2(gl_FragCoord.x, uClip.z - gl_FragCoord.y) / uClip.y;
+    highp vec2 p = vec2(uClip.z + gl_FragCoord.x, uClip.w - gl_FragCoord.y) / uClip.y;
     highp float cover = 1.0;
     int n = int(uClip.x + 0.5);
     for (int i = 0; i < n; i++) {
@@ -2463,16 +3779,26 @@ highp float clipCover() {
     }
     return cover;
 }
+#endif
 
 void main() {
-    vec3 n = normalize(vNormal);
+    // A zero normal takes the ambient light alone.
+    highp float len = length(vNormal);
+    vec3 n = len > 0.0 ? vNormal / len : vec3(0.0);
     float key = max(dot(n, normalize(vec3(0.42, 0.55, 0.72))), 0.0);
     float fill = max(dot(n, normalize(vec3(-0.65, 0.25, 0.45))), 0.0);
     float lum = 0.30 + 0.60 * key + 0.20 * fill;
+    vec4 color = vColor;
+#ifdef MATERIALS
+    color *= uMaterials[vMaterial];
+#endif
+    highp float cover = 1.0;
+#ifdef CLIPPED
     // A pixel the clips cut whole keeps the depth it had.
-    highp float cover = clipCover();
+    cover = clipCover();
     if (cover <= 0.0) { discard; }
-    FragColor = vec4(vColor.rgb * lum, vColor.a * cover);
+#endif
+    FragColor = vec4(color.rgb * lum, color.a * cover);
 }
 GLSL;
 
@@ -2492,8 +3818,18 @@ struct VOut {
     float4 position [[position]];
     float3 normal;
     float4 color;
+#ifdef MATERIALS
+    uint material [[flat]];
+#endif
 };
 
+#ifdef MATERIALS
+struct MaterialTable {
+    float4 tints[16];
+};
+#endif
+
+#ifdef CLIPPED
 struct ClipTable {
     float4 head;
     float4 clips[32];
@@ -2504,10 +3840,11 @@ static float roundedBoxSDF(float2 center, float2 half_size, float radius) {
     return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
 }
 
-// How much of the pixel `pixel` the clips in force leave, as the UI fragment
-// stage reads them.
+// How much of the pixel `pixel` of the target the clips in force leave, as
+// the UI fragment stage reads them. The target's rows run down from the
+// frame's pixel head.zw.
 static float clipCover(float2 pixel, constant ClipTable& table) {
-    float2 p = pixel / table.head.y;
+    float2 p = (table.head.zw + pixel) / table.head.y;
     float cover = 1.0;
     int n = int(table.head.x + 0.5);
     for (int i = 0; i < n; i++) {
@@ -2517,6 +3854,7 @@ static float clipCover(float2 pixel, constant ClipTable& table) {
     }
     return cover;
 }
+#endif
 
 vertex VOut vmain(uint vid [[vertex_id]],
                   device const SkinnedVertex* verts [[buffer(0)]],
@@ -2528,35 +3866,55 @@ vertex VOut vmain(uint vid [[vertex_id]],
     float4 j = float4(verts[vid].joints);
     float4 w = float4(verts[vid].weights);
 
-    float3 pos = float3(0.0);
-    float3 nrm = float3(0.0);
+    float4 r0 = float4(0.0);
+    float4 r1 = float4(0.0);
+    float4 r2 = float4(0.0);
     for (uint k = 0; k < 4; ++k) {
         if (w[k] == 0.0) { continue; }
         uint b = uint(j[k]) * 3;
-        pos += w[k] * float3(dot(bones[b + 0], p),
-                             dot(bones[b + 1], p),
-                             dot(bones[b + 2], p));
-        nrm += w[k] * float3(dot(bones[b + 0].xyz, n),
-                             dot(bones[b + 1].xyz, n),
-                             dot(bones[b + 2].xyz, n));
+        r0 += w[k] * bones[b + 0];
+        r1 += w[k] * bones[b + 1];
+        r2 += w[k] * bones[b + 2];
     }
+    float3 c0 = cross(r1.xyz, r2.xyz);
+    float3 c1 = cross(r2.xyz, r0.xyz);
+    float3 c2 = cross(r0.xyz, r1.xyz);
+    float3 nrm = float3(dot(c0, n), dot(c1, n), dot(c2, n));
 
     VOut o;
-    o.position = mvp * float4(pos, 1.0);
-    o.normal = nrm;
+    o.position = mvp * float4(dot(r0, p), dot(r1, p), dot(r2, p), 1.0);
+    o.normal = dot(r0.xyz, c0) < 0.0 ? -nrm : nrm;
     o.color = tint;
+#ifdef MATERIALS
+    o.material = uint(clamp(int(float2(verts[vid].uv).x + 0.5), 0, 15));
+#endif
     return o;
 }
 
-fragment float4 fmain(VOut in [[stage_in]],
-                      constant ClipTable& clips [[buffer(1)]]) {
-    float3 n = normalize(in.normal);
+fragment float4 fmain(VOut in [[stage_in]]
+#ifdef CLIPPED
+                      , constant ClipTable& clips [[buffer(1)]]
+#endif
+#ifdef MATERIALS
+                      , constant MaterialTable& materials [[buffer(3)]]
+#endif
+                      ) {
+    // A zero normal takes the ambient light alone.
+    float len = length(in.normal);
+    float3 n = len > 0.0 ? in.normal / len : float3(0.0);
     float key = max(dot(n, normalize(float3(0.42, 0.55, 0.72))), 0.0);
     float fill = max(dot(n, normalize(float3(-0.65, 0.25, 0.45))), 0.0);
     float lum = 0.30 + 0.60 * key + 0.20 * fill;
+    float4 color = in.color;
+#ifdef MATERIALS
+    color *= materials.tints[in.material];
+#endif
+    float cover = 1.0;
+#ifdef CLIPPED
     // A pixel the clips cut whole keeps the depth it had.
-    float cover = clipCover(in.position.xy, clips);
+    cover = clipCover(in.position.xy, clips);
     if (cover <= 0.0) { discard_fragment(); }
-    return float4(in.color.rgb * lum, in.color.a * cover);
+#endif
+    return float4(color.rgb * lum, color.a * cover);
 }
 MSL;

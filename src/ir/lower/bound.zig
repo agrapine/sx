@@ -34,6 +34,8 @@ const contracts = @import("../../contracts.zig");
 const types = @import("../types.zig");
 const lower_protocol = @import("protocol.zig");
 const lower_closure = @import("closure.zig");
+const lower_comptime = @import("comptime.zig");
+const lower_generic = @import("generic.zig");
 
 const Node = ast.Node;
 const TypeId = types.TypeId;
@@ -208,6 +210,14 @@ pub fn checkBinder(
 ) void {
     if (bound_ty == .unresolved) return;
     for (bounds) |bound| {
+        if (bound.data == .bound_alternatives) {
+            var selected = selectAlternative(self, bound.data.bound_alternatives, bound_ty) orelse {
+                reportNoAlternative(self, bound, param, bound_ty);
+                continue;
+            };
+            selected.deinit();
+            continue;
+        }
         switch (resolveHead(self, bound, source, in_scope)) {
             .formed => |name| checkFormed(self, bound, name, param, bound_ty),
             // The named parameter may be bound by this very
@@ -230,6 +240,73 @@ pub fn checkBinder(
             .protocol => |p| checkOne(self, bound, p, param, bound_ty),
         }
     }
+}
+
+/// How specific an alternative of a bound is: a concrete type before a
+/// structural capture, and a capture before a bare binder.
+pub const AlternativeRank = enum { concrete, structural, binder };
+
+pub fn alternativeRank(alt: *const Node, names: []const []const u8) AlternativeRank {
+    if (alt.data == .type_expr) for (names) |n| if (std.mem.eql(u8, alt.data.type_expr.name, n)) return .binder;
+    for (names) |n| if (lower_generic.matchTypeParamStatic(alt, n)) return .structural;
+    return .concrete;
+}
+
+/// The names a group of alternatives introduces: each `$` binder written in
+/// any of them.
+pub fn alternativeNames(self: *Lowering, alts: ast.BoundAlternatives) []const []const u8 {
+    var names = std.ArrayList([]const u8).empty;
+    for (alts.alternatives) |alt| {
+        const written = lower_comptime.writtenBinders(self, alt);
+        defer self.alloc.free(written);
+        for (written) |name| {
+            for (names.items) |n| {
+                if (std.mem.eql(u8, n, name)) break;
+            } else names.append(self.alloc, name) catch @panic("out of memory");
+        }
+    }
+    return names.toOwnedSlice(self.alloc) catch @panic("out of memory");
+}
+
+/// The bindings the alternative of `alts` that `ty` satisfies selects with:
+/// the bindings in force, with each name of the group the alternative holds
+/// bound from `ty`. A concrete alternative is tried before a structural
+/// capture, and a capture before a bare binder; alternatives of one rank are
+/// tried in written order. Null when none matches. The bindings in force are
+/// left as they were.
+pub fn selectAlternative(self: *Lowering, alts: ast.BoundAlternatives, ty: TypeId) ?std.StringHashMap(TypeId) {
+    const names = alternativeNames(self, alts);
+    defer self.alloc.free(names);
+    inline for (.{ AlternativeRank.concrete, AlternativeRank.structural, AlternativeRank.binder }) |rank| {
+        for (alts.alternatives) |alt| {
+            if (alternativeRank(alt, names) != rank) continue;
+            switch (rank) {
+                .concrete => if (self.module.types.sameType(self.resolveTypeWithBindings(alt), ty)) return inForce(self),
+                .structural => {
+                    var held = std.ArrayList([]const u8).empty;
+                    defer held.deinit(self.alloc);
+                    for (names) |n| if (lower_generic.matchTypeParamStatic(alt, n)) held.append(self.alloc, n) catch @panic("out of memory");
+                    if (lower_comptime.bindPattern(self, alt, held.items, ty)) |bindings| return bindings;
+                },
+                .binder => {
+                    var bindings = inForce(self);
+                    bindings.put(alt.data.type_expr.name, ty) catch @panic("out of memory");
+                    return bindings;
+                },
+            }
+        }
+    }
+    return null;
+}
+
+fn inForce(self: *Lowering) std.StringHashMap(TypeId) {
+    return if (self.type_bindings) |tb| tb.clone() catch @panic("out of memory") else std.StringHashMap(TypeId).init(self.alloc);
+}
+
+fn reportNoAlternative(self: *Lowering, bound: *const Node, param: []const u8, ty: TypeId) void {
+    const d = self.diagnostics orelse return;
+    const id = d.addFmtId(.err, bound.span, "'{s}' matches no alternative of the bound on '${s}'", .{ self.formatTypeName(ty), param });
+    d.addHelpFmt(id, bound.span, null, "an alternative is a type, a shape that captures binders, or a bare binder", .{});
 }
 
 /// The head as it would be WRITTEN in an impl — `Into(i32)`, not `Into` — so the
@@ -298,20 +375,24 @@ fn checkMember(
     }
 }
 
-/// A FUNCTION-TYPE bound: the binding must be CALLABLE at the signature the
-/// head spells. A unique lambda, a `Closure`, and a function pointer each carry
-/// their own signature; a nominal carries the signature its `impl (sig) for T`
-/// declares. Anything else is not a callable at all.
-pub fn checkCallable(
-    self: *Lowering,
-    bound: *const Node,
-    param: []const u8,
-    bound_ty: TypeId,
-) void {
-    const fte = bound.data.function_type_expr;
-    const spelled = self.formatTypeName(self.resolveTypeWithBindings(bound));
-    const sig = self.callableSigOf(bound_ty) orelse
-        return reportUncallable(self, bound, spelled, param, bound_ty, "a unique lambda, a 'Closure', a function pointer, or a nominal with a function-type impl answers this bound", .{});
+/// Why a type is not callable at a function-type signature.
+pub const CallableMismatch = union(enum) {
+    not_callable,
+    /// The callable takes `got` arguments, and the signature passes `want`.
+    arity: struct { got: usize, want: usize },
+    /// Argument `index` (from 1) is `got`, and the signature passes `want`.
+    param: struct { index: usize, got: TypeId, want: TypeId },
+    returns: struct { got: TypeId, want: TypeId },
+};
+
+/// Why `ty` is not CALLABLE at the signature `fte` spells, with the binders in
+/// force resolved; null when it is. A unique lambda, a `Closure`, and a
+/// function pointer each carry their own signature; a nominal carries the
+/// signature its `impl (sig) for T` declares. Anything else is not a callable
+/// at all.
+pub fn callableMismatch(self: *Lowering, fte: ast.FunctionTypeExpr, ty: TypeId) ?CallableMismatch {
+    const sig = self.callableSigOf(ty) orelse return .not_callable;
+    const arity: CallableMismatch = .{ .arity = .{ .got = sig.params.len, .want = fte.param_types.len } };
     var got_i: usize = 0;
     for (fte.param_types) |want_node| {
         if (want_node.data == .spread_expr) {
@@ -319,40 +400,48 @@ pub fn checkCallable(
             if (want != .unresolved and !want.isBuiltin() and self.module.types.get(want) == .pack) {
                 const rest = sig.params[got_i..];
                 const elems = self.module.types.get(want).pack.elements;
-                if (elems.len != rest.len) {
-                    return reportUncallable(self, bound, spelled, param, bound_ty, "it takes {d} argument{s}, and the bound calls it with {d}", .{
-                        sig.params.len, if (sig.params.len == 1) "" else "s", fte.param_types.len,
-                    });
-                }
+                if (elems.len != rest.len) return arity;
                 for (elems, rest, 0..) |w, g, j| {
                     if (w == .unresolved or w == g) continue;
-                    return reportUncallable(self, bound, spelled, param, bound_ty, "argument {d} is '{s}', and the bound passes '{s}'", .{ got_i + j + 1, self.formatTypeName(g), self.formatTypeName(w) });
+                    return .{ .param = .{ .index = got_i + j + 1, .got = g, .want = w } };
                 }
             }
             got_i = sig.params.len;
             continue;
         }
-        if (got_i >= sig.params.len) {
-            return reportUncallable(self, bound, spelled, param, bound_ty, "it takes {d} argument{s}, and the bound calls it with {d}", .{
-                sig.params.len, if (sig.params.len == 1) "" else "s", fte.param_types.len,
-            });
-        }
+        if (got_i >= sig.params.len) return arity;
         const want = self.resolveTypeWithBindings(want_node);
         const got = sig.params[got_i];
         got_i += 1;
         if (want == .unresolved or self.module.types.sameType(want, got)) continue;
-        return reportUncallable(self, bound, spelled, param, bound_ty, "argument {d} is '{s}', and the bound passes '{s}'", .{ got_i, self.formatTypeName(got), self.formatTypeName(want) });
+        return .{ .param = .{ .index = got_i, .got = got, .want = want } };
     }
-    if (got_i != sig.params.len) {
-        return reportUncallable(self, bound, spelled, param, bound_ty, "it takes {d} argument{s}, and the bound calls it with {d}", .{
-            sig.params.len, if (sig.params.len == 1) "" else "s", fte.param_types.len,
-        });
-    }
+    if (got_i != sig.params.len) return arity;
     const want_ret = if (fte.return_type) |rt| self.resolveTypeWithBindings(rt) else TypeId.void;
-    if (want_ret == .unresolved or self.module.types.sameType(want_ret, sig.ret)) return;
-    if (channelOpenMatch(self, want_ret, sig.ret)) return;
-    if (boundChannelIsBinder(fte.return_type) and convergedChannelMatch(self, want_ret, sig.params, sig.ret)) return;
-    reportUncallable(self, bound, spelled, param, bound_ty, "it returns '{s}', and the bound asks for '{s}'", .{ self.formatTypeName(sig.ret), self.formatTypeName(want_ret) });
+    if (want_ret == .unresolved or self.module.types.sameType(want_ret, sig.ret)) return null;
+    if (channelOpenMatch(self, want_ret, sig.ret)) return null;
+    if (boundChannelIsBinder(fte.return_type) and convergedChannelMatch(self, want_ret, sig.params, sig.ret)) return null;
+    return .{ .returns = .{ .got = sig.ret, .want = want_ret } };
+}
+
+/// A FUNCTION-TYPE bound: the binding must be CALLABLE at the signature the
+/// head spells (`callableMismatch`).
+pub fn checkCallable(
+    self: *Lowering,
+    bound: *const Node,
+    param: []const u8,
+    bound_ty: TypeId,
+) void {
+    const mismatch = callableMismatch(self, bound.data.function_type_expr, bound_ty) orelse return;
+    const spelled = self.formatTypeName(self.resolveTypeWithBindings(bound));
+    switch (mismatch) {
+        .not_callable => reportUncallable(self, bound, spelled, param, bound_ty, "a unique lambda, a 'Closure', a function pointer, or a nominal with a function-type impl answers this bound", .{}),
+        .arity => |a| reportUncallable(self, bound, spelled, param, bound_ty, "it takes {d} argument{s}, and the bound calls it with {d}", .{
+            a.got, if (a.got == 1) "" else "s", a.want,
+        }),
+        .param => |p| reportUncallable(self, bound, spelled, param, bound_ty, "argument {d} is '{s}', and the bound passes '{s}'", .{ p.index, self.formatTypeName(p.got), self.formatTypeName(p.want) }),
+        .returns => |r| reportUncallable(self, bound, spelled, param, bound_ty, "it returns '{s}', and the bound asks for '{s}'", .{ self.formatTypeName(r.got), self.formatTypeName(r.want) }),
+    }
 }
 
 /// A bare-`!` channel on the bound's return is a callability question, not a

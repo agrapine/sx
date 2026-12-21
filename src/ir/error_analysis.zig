@@ -414,6 +414,7 @@ pub const ErrorAnalysis = struct {
             .library_decl,
             .framework_decl,
             .function_type_expr,
+            .bound_alternatives,
             .closure_type_expr,
             .tuple_type_expr,
             .return_type_expr,
@@ -609,6 +610,7 @@ pub const ErrorAnalysis = struct {
             .library_decl,
             .framework_decl,
             .function_type_expr,
+            .bound_alternatives,
             .closure_type_expr,
             .tuple_type_expr,
             .return_type_expr,
@@ -796,7 +798,14 @@ pub const ErrorAnalysis = struct {
                     else => continue,
                 };
                 if (!std.mem.eql(u8, binding.name, name)) continue;
-                if (binding.annotation) |annotation| return .{ .typed = self.l.resolveType(annotation) };
+                if (binding.annotation) |annotation| {
+                    if (annotation.data == .array_type_expr and annotation.data.array_type_expr.length == null) {
+                        const mute = Lowering.Mute.enter(self.l);
+                        defer mute.restore();
+                        return .{ .typed = self.l.resolveDeclTypeAnnotation(annotation, binding.value) };
+                    }
+                    return .{ .typed = self.l.resolveType(annotation) };
+                }
                 const value = binding.value orelse return .{ .typed = .unresolved };
                 return .{ .value = .{ .node = value, .scope = preceding } };
             }
@@ -1166,6 +1175,7 @@ pub const ErrorAnalysis = struct {
             .error_type_expr,
             .pack_index_type_expr,
             .function_type_expr,
+            .bound_alternatives,
             .closure_type_expr,
             .tuple_type_expr,
             .return_type_expr,
@@ -1277,6 +1287,7 @@ pub const ErrorAnalysis = struct {
             .library_decl,
             .framework_decl,
             .function_type_expr,
+            .bound_alternatives,
             .closure_type_expr,
             .tuple_type_expr,
             .return_type_expr,
@@ -1616,6 +1627,7 @@ pub const ErrorAnalysis = struct {
             .error_type_expr,
             .pack_index_type_expr,
             .function_type_expr,
+            .bound_alternatives,
             .closure_type_expr,
             .tuple_type_expr,
             .return_type_expr,

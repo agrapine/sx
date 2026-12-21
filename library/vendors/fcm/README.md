@@ -18,7 +18,8 @@ The project values are the app's `google-services.json`'s:
 `project_info.project_id`, `project_info.project_number`, the client's
 `client_info.mobilesdk_app_id` and its `api_key[0].current_key`.
 
-The import claims the `INTERNET` permission and the receiver pushes arrive
+The import claims the `INTERNET` permission, the `POST_NOTIFICATIONS`
+permission a push's notification shows under, and the receiver pushes arrive
 through (`@BuildOptions.addAndroidPermission`, `addAndroidReceiver`). The
 platform never imports the module: `AndroidPlatform.pushRegistrar` is the
 seam.

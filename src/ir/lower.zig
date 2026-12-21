@@ -40,6 +40,7 @@ const contracts = @import("../contracts.zig");
 const intrinsics = @import("intrinsics.zig");
 const lower_error = @import("lower/error.zig");
 const lower_comptime = @import("lower/comptime.zig");
+const lower_template = @import("lower/template.zig");
 const lower_stmt = @import("lower/stmt.zig");
 const lower_control_flow = @import("lower/control_flow.zig");
 const lower_decl = @import("lower/decl.zig");
@@ -318,7 +319,7 @@ pub const SourceConstCtx = struct {
         return self.lowering.sourceConstIsFloatTyped(name, self.frame);
     }
     pub fn lookupConstAggLen(self: SourceConstCtx, name: []const u8) ?i64 {
-        return self.lowering.foldConstAggLen(name);
+        return self.lowering.foldConstAggLen(name, self.frame, true);
     }
     pub fn lookupConstArrayElem(self: SourceConstCtx, name: []const u8, idx: i64, span: ?ast.Span) ?i128 {
         return self.lowering.foldConstArrayElem(name, idx, span, self.frame);
@@ -429,8 +430,12 @@ pub const BindingId = enum(u64) { _ };
 /// lowerings of one call site never share it.
 pub const CallArgument = struct { call: u32, index: u32 };
 
-/// A binding proven present, with the call arguments the proof was made in.
-pub const Narrowing = struct { binding: BindingId, within: []const CallArgument };
+/// A binding proven present at one or more optional layers, with the call
+/// arguments each layer's proof was made in.
+pub const Narrowing = struct { binding: BindingId, proofs: []const []const CallArgument };
+
+/// A deferred cleanup body with the narrowing proofs standing where it was registered.
+pub const DeferEntry = struct { expr: *const ast.Node, narrowed: []const Narrowing };
 
 /// A call being lowered; `receiver` is the dot-call object it passes as its
 /// first argument.
@@ -1137,6 +1142,13 @@ pub const Lowering = struct {
     /// so the two authors intern to DISTINCT TypeIds. `nominal_name_authors`
     /// records each name's first author to make that decision.
     nominal_name_authors: std.AutoHashMap(types.StringId, NominalAuthor),
+    /// Each generic function named as a value, by its template type, by its
+    /// declaration, and by the alias a comptime argument carries
+    /// (`lower/template.zig`).
+    templates: std.AutoHashMap(TypeId, lower_template.Template),
+    template_types: std.AutoHashMap(*const ast.FnDecl, TypeId),
+    local_templates: std.StringHashMapUnmanaged(*lower_template.Local) = .empty,
+    template_aliases: std.StringHashMap(TypeId),
     next_nominal_id: u32 = 0,
     /// Printable declaration-name disambiguators.
     decl_identity_first: std.StringHashMap(*const anyopaque),
@@ -1147,6 +1159,7 @@ pub const Lowering = struct {
     /// A type-function instance's key, by the TypeId it mints under its instance
     /// name; an aliased or structural (`return T`) result is absent.
     type_function_mints: std.AutoHashMap(TypeId, instances.Key),
+    specializations: std.ArrayList(lower_generic.Specialization) = .empty,
     function_instances: instances.Cache(FuncId),
     pack_instances: instances.Cache(FuncId),
     protocol_instances: instances.Cache(TypeId),
@@ -1271,6 +1284,19 @@ pub const Lowering = struct {
     current_runtime_class: ?*const ast.RuntimeClassDecl = null, // set while lowering a `main = true` (or any sx-defined `@JniClass`) bodied method — `super.method(args)` dispatch resolves the parent class against this fcd's `extends =`
     current_runtime_method: ?ast.RuntimeMethodDecl = null, // the specific method whose body is being lowered; `super.<same_name>(...)` reuses its signature
     current_fn_decl: ?*const ast.FnDecl = null, // the declaration whose body is being lowered; `@vaStart` reads its `...` tail from it
+    /// The declaration whose return binders name types in the body being
+    /// lowered: a `match` on one of them selects its arm at lower time.
+    return_binder_decl: ?*const ast.FnDecl = null,
+    /// The binders of `return_binder_decl`'s return that the body's bindings
+    /// bind from its answer: they stay open to the return routine.
+    return_binder_names: []const []const u8 = &.{},
+    /// The declaration whose return the body walk is inferring: a type
+    /// position in it that names an open binder of that return has no type
+    /// until the return is answered.
+    inferring_decl: ?*const ast.FnDecl = null,
+    /// The first such position the walk met: the report when no value the
+    /// body hands back types the return.
+    open_binder_use: ?*const ast.Node = null,
     /// A RETURN-position callable binder (`-> $F/(i64) -> i64`) no call binds,
     /// while its body lowers: each value the body hands back types under the
     /// bound's signature.
@@ -1295,7 +1321,7 @@ pub const Lowering = struct {
     /// payload of a null optional.
     /// A call's arguments evaluate in an unspecified order, so a proof made
     /// inside one argument does not reach that call's other arguments.
-    narrowed: std.AutoHashMap(BindingId, []const CallArgument) = undefined,
+    narrowed: std.AutoHashMap(BindingId, []const []const CallArgument) = undefined,
     /// Optional bindings whose address has been taken. A write through that
     /// address can clear one, so its proof ends at every call, every store to
     /// anything but a bare name, and every loop header.
@@ -1330,7 +1356,7 @@ pub const Lowering = struct {
     /// The SSA `Ref`s produced by lowering a narrowed identifier — the bridge
     /// from name-keyed narrowing to the Ref-keyed `coerceMode` unwrap gate.
     /// Cleared per function body (the `Ref` space is per-function).
-    narrowed_refs: std.AutoHashMap(Ref, void) = undefined,
+    narrowed_refs: std.AutoHashMap(Ref, usize) = undefined,
     /// The `Ref`s loaded from a `:=` local bound to a literal, for the `::`
     /// fix-it where one reaches a terminated destination. Per function body.
     literal_local_refs: std.AutoHashMap(Ref, LiteralLocal) = undefined,
@@ -1350,7 +1376,7 @@ pub const Lowering = struct {
     // and exempt from the must-set rule.
     named_return_defaults: ?[]const ?*const ast.Node = null,
     in_lambda_body: bool = false, // true while lowering a closure-literal body; sharpens the `raise`-not-failable diagnostic (tell the user to annotate `-> (T, !)`)
-    defer_stack: std.ArrayList(*const ast.Node) = std.ArrayList(*const ast.Node).empty, // block-scoped `defer` bodies, in declaration order
+    defer_stack: std.ArrayList(DeferEntry) = std.ArrayList(DeferEntry).empty, // block-scoped `defer` bodies, in declaration order
     func_defer_base: usize = 0, // defer stack base for current function (lowerReturn drains to this)
     deferred_type_fns: std.ArrayList([]const u8) = std.ArrayList([]const u8).empty, // functions deferred until all types registered
     processing_deferred: bool = false, // true when processing deferred functions (prevents re-deferral)
@@ -1855,10 +1881,10 @@ pub const Lowering = struct {
         inline_return_target: ?InlineExit,
         inline_arg_frame: ?*const lower_comptime.InlineArgFrame,
         error_boundary: ?ErrorBoundary,
-        narrowed: std.AutoHashMap(BindingId, []const CallArgument),
+        narrowed: std.AutoHashMap(BindingId, []const []const CallArgument),
         open_calls: std.ArrayList(OpenCall),
         argument_path: std.ArrayList(CallArgument),
-        narrowed_refs: std.AutoHashMap(Ref, void),
+        narrowed_refs: std.AutoHashMap(Ref, usize),
         literal_local_refs: std.AutoHashMap(Ref, LiteralLocal),
         break_target: ?BlockId,
         continue_target: ?BlockId,
@@ -1913,10 +1939,10 @@ pub const Lowering = struct {
                 .inline_call = l.inline_call,
                 .comptime_param_nodes = l.comptime_param_nodes,
             };
-            l.narrowed = std.AutoHashMap(BindingId, []const CallArgument).init(l.alloc);
+            l.narrowed = std.AutoHashMap(BindingId, []const []const CallArgument).init(l.alloc);
             l.open_calls = .empty;
             l.argument_path = .empty;
-            l.narrowed_refs = std.AutoHashMap(Ref, void).init(l.alloc);
+            l.narrowed_refs = std.AutoHashMap(Ref, usize).init(l.alloc);
             l.literal_local_refs = std.AutoHashMap(Ref, LiteralLocal).init(l.alloc);
             l.break_target = null;
             l.continue_target = null;
@@ -2035,10 +2061,10 @@ pub const Lowering = struct {
     ///   `inline_arg_frame` names a scope of the enclosing function the same way.
     pub const NestedBodyGuard = struct {
         l: *Lowering,
-        narrowed: std.AutoHashMap(BindingId, []const CallArgument),
+        narrowed: std.AutoHashMap(BindingId, []const []const CallArgument),
         open_calls: std.ArrayList(OpenCall),
         argument_path: std.ArrayList(CallArgument),
-        narrowed_refs: std.AutoHashMap(Ref, void),
+        narrowed_refs: std.AutoHashMap(Ref, usize),
         literal_local_refs: std.AutoHashMap(Ref, LiteralLocal),
         break_target: ?BlockId,
         continue_target: ?BlockId,
@@ -2048,6 +2074,8 @@ pub const Lowering = struct {
         inline_arg_frame: ?*const lower_comptime.InlineArgFrame,
         error_boundary: ?ErrorBoundary,
         current_fn_decl: ?*const ast.FnDecl,
+        return_binder_decl: ?*const ast.FnDecl,
+        return_binder_names: []const []const u8,
         pending_callable_return: ?*const ast.Node,
         fixed_callable_ret: ?TypeId,
         lambda_sig_target: ?lower_closure.CallableSig,
@@ -2089,6 +2117,8 @@ pub const Lowering = struct {
                 .inline_arg_frame = l.inline_arg_frame,
                 .error_boundary = l.error_boundary,
                 .current_fn_decl = l.current_fn_decl,
+                .return_binder_decl = l.return_binder_decl,
+                .return_binder_names = l.return_binder_names,
                 .cast_operand = l.cast_operand,
                 .static_literal = l.static_literal,
                 .static_initializer = l.static_initializer,
@@ -2096,10 +2126,10 @@ pub const Lowering = struct {
                 .inline_call = l.inline_call,
                 .comptime_param_nodes = l.comptime_param_nodes,
             };
-            l.narrowed = std.AutoHashMap(BindingId, []const CallArgument).init(l.alloc);
+            l.narrowed = std.AutoHashMap(BindingId, []const []const CallArgument).init(l.alloc);
             l.open_calls = .empty;
             l.argument_path = .empty;
-            l.narrowed_refs = std.AutoHashMap(Ref, void).init(l.alloc);
+            l.narrowed_refs = std.AutoHashMap(Ref, usize).init(l.alloc);
             l.literal_local_refs = std.AutoHashMap(Ref, LiteralLocal).init(l.alloc);
             l.break_target = null;
             l.continue_target = null;
@@ -2109,6 +2139,8 @@ pub const Lowering = struct {
             l.inline_arg_frame = null;
             l.error_boundary = null;
             l.current_fn_decl = null;
+            l.return_binder_decl = null;
+            l.return_binder_names = &.{};
             l.pending_callable_return = null;
             l.fixed_callable_ret = null;
             l.lambda_sig_target = null;
@@ -2159,6 +2191,8 @@ pub const Lowering = struct {
             g.l.inline_arg_frame = g.inline_arg_frame;
             g.l.error_boundary = g.error_boundary;
             g.l.current_fn_decl = g.current_fn_decl;
+            g.l.return_binder_decl = g.return_binder_decl;
+            g.l.return_binder_names = g.return_binder_names;
             g.l.pending_callable_return = g.pending_callable_return;
             g.l.fixed_callable_ret = g.fixed_callable_ret;
             g.l.lambda_sig_target = g.lambda_sig_target;
@@ -2359,6 +2393,9 @@ pub const Lowering = struct {
             .lowered_fids = std.AutoHashMap(FuncId, void).init(module.alloc),
             .speculative_signatures = std.AutoHashMap(FuncId, *const ast.FnDecl).init(module.alloc),
             .nominal_name_authors = std.AutoHashMap(types.StringId, NominalAuthor).init(module.alloc),
+            .templates = std.AutoHashMap(TypeId, lower_template.Template).init(module.alloc),
+            .template_types = std.AutoHashMap(*const ast.FnDecl, TypeId).init(module.alloc),
+            .template_aliases = std.StringHashMap(TypeId).init(module.alloc),
             .struct_instances = instances.Cache(TypeId).init(module.alloc),
             .type_function_instances = instances.Cache(TypeId).init(module.alloc),
             .type_function_mints = std.AutoHashMap(TypeId, instances.Key).init(module.alloc),
@@ -2444,7 +2481,7 @@ pub const Lowering = struct {
             .comptime_constants = std.StringHashMap(ComptimeValue).init(module.alloc),
             .comptime_type_lists = std.StringHashMap([]const TypeId).init(module.alloc),
             .comptime_type_list_aliases = std.StringHashMap([]const u8).init(module.alloc),
-            .narrowed = std.AutoHashMap(BindingId, []const CallArgument).init(module.alloc),
+            .narrowed = std.AutoHashMap(BindingId, []const []const CallArgument).init(module.alloc),
             .diag_enclosing_seen = std.StringHashMap(void).init(module.alloc),
             .lambda_env_types = std.AutoHashMap(LambdaKey, TypeId).init(module.alloc),
             .init_recipe_owners = std.AutoHashMap(FuncId, LambdaOwner).init(module.alloc),
@@ -2456,7 +2493,7 @@ pub const Lowering = struct {
             .resolving_type_aliases = std.AutoHashMap(imports_mod.DeclId, void).init(module.alloc),
             .comptime_global_names = std.StringHashMap(void).init(module.alloc),
             .lowering_comptime_globals = std.AutoHashMap(imports_mod.DeclId, void).init(module.alloc),
-            .narrowed_refs = std.AutoHashMap(Ref, void).init(module.alloc),
+            .narrowed_refs = std.AutoHashMap(Ref, usize).init(module.alloc),
             .literal_local_refs = std.AutoHashMap(Ref, LiteralLocal).init(module.alloc),
             .convert_reentrancy = std.AutoHashMap(u64, void).init(module.alloc),
             .inferred_error_sets = std.AutoHashMap(imports_mod.DeclId, []const u32).init(module.alloc),
@@ -2800,6 +2837,39 @@ pub const Lowering = struct {
         return self.module.types.internString(self.current_source_file orelse "");
     }
 
+    pub fn refuseInferredArrayLength(self: *Lowering, span: ast.Span) void {
+        if (self.diagnostics) |d|
+            d.add(.err, "inferred array length '[_]' needs an array literal or an initialized binding", span);
+    }
+
+    pub fn checkTypeNodeNoInferredArray(self: *Lowering, node: *const Node) void {
+        switch (node.data) {
+            .array_type_expr => |at| {
+                if (at.length == null) {
+                    self.refuseInferredArrayLength(node.span);
+                    return;
+                }
+                self.checkTypeNodeNoInferredArray(at.element_type);
+            },
+            .pointer_type_expr => |pt| self.checkTypeNodeNoInferredArray(pt.pointee_type),
+            .optional_type_expr => |ot| self.checkTypeNodeNoInferredArray(ot.inner_type),
+            .many_pointer_type_expr => |mp| self.checkTypeNodeNoInferredArray(mp.element_type),
+            .slice_type_expr => |st| self.checkTypeNodeNoInferredArray(st.element_type),
+            .tuple_type_expr => |tt| for (tt.field_types) |ft| self.checkTypeNodeNoInferredArray(ft),
+            .return_type_expr => |rt| for (rt.field_types) |ft| self.checkTypeNodeNoInferredArray(ft),
+            .function_type_expr => |ft| {
+                for (ft.param_types) |pt| self.checkTypeNodeNoInferredArray(pt);
+                if (ft.return_type) |rt| self.checkTypeNodeNoInferredArray(rt);
+            },
+            .closure_type_expr => |ct| {
+                for (ct.param_types) |pt| self.checkTypeNodeNoInferredArray(pt);
+                if (ct.return_type) |rt| self.checkTypeNodeNoInferredArray(rt);
+            },
+            .parameterized_type_expr => |pt| for (pt.args) |a| self.checkTypeNodeNoInferredArray(a),
+            else => {},
+        }
+    }
+
     /// Fixed-array dimension hook for `TypeResolver.resolveCompound`. A literal
     /// `[16]T` and a named-const `N :: 16; [N]T` must resolve to the SAME length:
     /// the dimension folds to a compile-time integer (looked up in the comptime /
@@ -3060,7 +3130,7 @@ pub const Lowering = struct {
                 return null;
             }
         }
-        return self.foldSourceConstFloat(name, null);
+        return self.foldSourceConstFloat(name, self.module_const_frame);
     }
 
     pub fn nameIsFloatTyped(self: *Lowering, name: []const u8) bool {
@@ -3069,39 +3139,39 @@ pub const Lowering = struct {
             if (scoped.crossed != .none and scoped.constantOwner() == null) return false;
             if (scoped.binding) |binding| return isFloat(binding.ty);
         }
-        return self.sourceConstIsFloatTyped(name, null);
+        return self.sourceConstIsFloatTyped(name, self.module_const_frame);
     }
 
     pub fn lookupConstAggLen(self: *Lowering, name: []const u8) ?i64 {
-        return self.foldConstAggLen(name);
+        return self.foldConstAggLen(name, self.module_const_frame, self.module_const_frame != null);
     }
     pub fn lookupConstArrayElem(self: *Lowering, name: []const u8, idx: i64, span: ?ast.Span) ?i128 {
-        return self.foldConstArrayElem(name, idx, span, null);
+        return self.foldConstArrayElem(name, idx, span, self.module_const_frame);
     }
     pub fn lookupConstStructField(self: *Lowering, name: []const u8, field: []const u8, span: ?ast.Span) ?i128 {
         if (self.foldComptimeStructField(name, field)) |v| return v;
-        return self.foldConstStructField(name, field, span, null);
+        return self.foldConstStructField(name, field, span, self.module_const_frame);
     }
     /// Qualified-import-member const leaf (`m.CAP`) for the shared
     /// dimension evaluator — resolves the namespace alias `ns` to its target
     /// module and folds its `field` const there.
     pub fn lookupQualifiedConst(self: *Lowering, ns: []const u8, field: []const u8) ?i128 {
-        return self.foldQualifiedConstInt(ns, field, null);
+        return self.foldQualifiedConstInt(ns, field, self.module_const_frame);
     }
     pub fn lookupQualifiedConstFloat(self: *Lowering, ns: []const u8, field: []const u8) ?f64 {
-        return self.foldQualifiedConstFloat(ns, field, null);
+        return self.foldQualifiedConstFloat(ns, field, self.module_const_frame);
     }
     pub fn qualifiedNameIsFloatTyped(self: *Lowering, ns: []const u8, field: []const u8) bool {
-        return self.qualifiedConstIsFloatTyped(ns, field, null);
+        return self.qualifiedConstIsFloatTyped(ns, field, self.module_const_frame);
     }
     pub fn lookupQualifiedConstNode(self: *Lowering, node: *const Node) ?i128 {
-        return self.foldQualifiedConstNodeInt(node, null);
+        return self.foldQualifiedConstNodeInt(node, self.module_const_frame);
     }
     pub fn lookupQualifiedConstNodeFloat(self: *Lowering, node: *const Node) ?f64 {
-        return self.foldQualifiedConstNodeFloat(node, null);
+        return self.foldQualifiedConstNodeFloat(node, self.module_const_frame);
     }
     pub fn qualifiedNodeIsFloatTyped(self: *Lowering, node: *const Node) bool {
-        return self.qualifiedConstNodeIsFloatTyped(node, null);
+        return self.qualifiedConstNodeIsFloatTyped(node, self.module_const_frame);
     }
 
     /// The type a proved namespace selection names, selected in the TARGET
@@ -3206,7 +3276,7 @@ pub const Lowering = struct {
     /// integer element's range, or an element type with no numeric values at
     /// all. The type is still interned, so lowering continues and surfaces
     /// further errors.
-    fn checkTerminatorFits(self: *Lowering, node: *const Node, ty: TypeId) void {
+    pub fn checkTerminatorFits(self: *Lowering, node: *const Node, ty: TypeId) void {
         if (ty.isBuiltin()) return;
         const elem: TypeId, const x: i64 = switch (self.module.types.get(ty)) {
             .array => |a| .{ a.element, a.sentinel orelse return },
@@ -3294,6 +3364,7 @@ pub const Lowering = struct {
             if (inner == .unresolved) return .unresolved;
             return self.module.types.ptrTo(inner);
         }
+        if (self.inferring_decl != null and lower_returns.namesOpenBinder(self, node)) return .unresolved;
         // Pack-index in a type position: `$<pack>[<lit>]` resolves to the
         // i-th element type of the active pack binding — what parametric
         // trampoline bodies (`(*void, $args[0]) -> $args[1]`) in stdlib's
@@ -3890,12 +3961,8 @@ pub const Lowering = struct {
         return path;
     }
 
-    /// The function a qualified member selects when an `@`-rooted scope
-    /// declares it. Its member name is not its name, so a lookup of that name
-    /// finds another function (`@comptime.malloc` is not libc `malloc`).
-    pub fn atScopedFunction(self: *Lowering, member: QualifiedMember) ?*const ast.FnDecl {
-        const fd = self.selectedFunction(member) orelse return null;
-        return if (self.atScopePath(fd) != null) fd else null;
+    pub fn isAtScopedFunction(self: *Lowering, fd: *const ast.FnDecl) bool {
+        return self.atScopePath(fd) != null;
     }
 
     /// The intrinsic a getter of an `@`-rooted scope reads
@@ -4203,6 +4270,17 @@ pub const Lowering = struct {
         }
     }
 
+    /// Whether `*operand` is the function `operand` names rather than an
+    /// address: an identifier of a function type that is no binding and no
+    /// global.
+    pub fn addressNamesFunction(self: *Lowering, operand: *const Node) bool {
+        if (operand.data != .identifier) return false;
+        if (self.exprHasAddressableStorage(operand)) return false;
+        if (self.scope) |scope| if (scope.lookupBoundary(operand.data.identifier.name).binding != null) return false;
+        const ty = self.inferExprType(operand);
+        return !ty.isBuiltin() and self.module.types.get(ty) == .function;
+    }
+
     /// Get the element type for a slice/array/vector/many-pointer type. A
     /// non-collection type has no element type — return `.unresolved` (asking
     /// for it is a bug) rather than a plausible `.i64`.
@@ -4278,12 +4356,93 @@ pub const Lowering = struct {
         return if (self.module.types.sliceInfoOf(pointee)) |ps| ps.element else null;
     }
 
+    pub fn provenDepth(self: *Lowering, name: []const u8) usize {
+        if (self.narrowed.count() == 0) return 0;
+        const scope = self.scope orelse return 0;
+        const id = scope.bindingId(name) orelse return 0;
+        const proofs = self.narrowed.get(id) orelse return 0;
+        var depth: usize = 0;
+        while (depth < proofs.len and self.proofReaches(proofs[depth])) : (depth += 1) {}
+        return depth;
+    }
+
     pub fn provenPresent(self: *Lowering, name: []const u8) bool {
-        if (self.narrowed.count() == 0) return false;
-        const scope = self.scope orelse return false;
-        const id = scope.bindingId(name) orelse return false;
-        const within = self.narrowed.get(id) orelse return false;
-        return self.proofReaches(within);
+        return self.provenDepth(name) > 0;
+    }
+
+    pub fn narrowedType(self: *Lowering, node: *const ast.Node, ty: TypeId) TypeId {
+        if (node.data != .identifier) return ty;
+        return self.narrowedNameType(node.data.identifier.name, ty);
+    }
+
+    /// The type the binding `name` of declared type `ty` reads as here: `ty`
+    /// with each optional layer a guard proved present peeled.
+    pub fn narrowedNameType(self: *Lowering, name: []const u8, ty: TypeId) TypeId {
+        var depth = self.provenDepth(name);
+        var cur = ty;
+        while (depth > 0 and !cur.isBuiltin()) : (depth -= 1) {
+            const info = self.module.types.get(cur);
+            if (info != .optional) break;
+            cur = info.optional.child;
+        }
+        return cur;
+    }
+
+    pub fn narrowedOptionalType(self: *Lowering, node: *const ast.Node, ty: TypeId) TypeId {
+        if (node.data != .identifier) return ty;
+        var depth = self.provenDepth(node.data.identifier.name);
+        var cur = ty;
+        while (depth > 0 and !cur.isBuiltin()) : (depth -= 1) {
+            const info = self.module.types.get(cur);
+            if (info != .optional) break;
+            const child = info.optional.child;
+            if (child.isBuiltin() or self.module.types.get(child) != .optional) break;
+            cur = child;
+        }
+        return cur;
+    }
+
+    pub const NarrowedRef = struct { ref: Ref, ty: TypeId };
+
+    pub fn unwrapNarrowedRef(self: *Lowering, ref: Ref, ty: TypeId) NarrowedRef {
+        var depth = self.narrowed_refs.get(ref) orelse return .{ .ref = ref, .ty = ty };
+        var cur_ref = ref;
+        var cur_ty = ty;
+        while (depth > 0 and !cur_ty.isBuiltin()) : (depth -= 1) {
+            const info = self.module.types.get(cur_ty);
+            if (info != .optional) break;
+            cur_ty = info.optional.child;
+            cur_ref = self.builder.optionalUnwrap(cur_ref, cur_ty);
+        }
+        return .{ .ref = cur_ref, .ty = cur_ty };
+    }
+
+    pub fn unwrapNarrowedOptionalRef(self: *Lowering, ref: Ref, ty: TypeId) NarrowedRef {
+        var depth = self.narrowed_refs.get(ref) orelse return .{ .ref = ref, .ty = ty };
+        var cur_ref = ref;
+        var cur_ty = ty;
+        while (depth > 0 and !cur_ty.isBuiltin()) : (depth -= 1) {
+            const info = self.module.types.get(cur_ty);
+            if (info != .optional) break;
+            const child = info.optional.child;
+            if (child.isBuiltin() or self.module.types.get(child) != .optional) break;
+            cur_ty = child;
+            cur_ref = self.builder.optionalUnwrap(cur_ref, cur_ty);
+        }
+        return .{ .ref = cur_ref, .ty = cur_ty };
+    }
+
+    pub fn narrowedPayloadAddress(self: *Lowering, slot: Ref, opt_ty: TypeId, depth: usize) struct { ptr: Ref, ty: TypeId } {
+        var cur_ptr = slot;
+        var cur_ty = opt_ty;
+        var left = depth;
+        while (left > 0 and !cur_ty.isBuiltin()) : (left -= 1) {
+            const info = self.module.types.get(cur_ty);
+            if (info != .optional) break;
+            cur_ptr = self.optionalPayloadAddress(cur_ptr, cur_ty);
+            cur_ty = info.optional.child;
+        }
+        return .{ .ptr = cur_ptr, .ty = cur_ty };
     }
 
     pub fn killNarrowing(self: *Lowering, name: []const u8) void {
@@ -4302,18 +4461,16 @@ pub const Lowering = struct {
         if (node.data != .identifier) return null;
         if (!self.provenPresent(node.data.identifier.name)) return null;
         const ty = self.inferExprType(node);
-        if (ty.isBuiltin()) return null;
-        const info = self.module.types.get(ty);
-        if (info != .optional) return null;
-        const child = info.optional.child;
+        const child = self.narrowedType(node, ty);
+        if (child == ty) return null;
         const elem = self.ptrToArrayElem(child) orelse self.ptrToSliceElem(child) orelse self.getElementType(child);
         return if (elem == .unresolved) null else child;
     }
 
     /// The payload VALUE of a guard-narrowed container local.
-    pub fn lowerNarrowedContainer(self: *Lowering, node: *const ast.Node, child: TypeId) Ref {
+    pub fn lowerNarrowedContainer(self: *Lowering, node: *const ast.Node) Ref {
         const opt = self.lowerExpr(node);
-        return self.builder.emit(.{ .optional_unwrap = .{ .operand = opt } }, child);
+        return self.unwrapNarrowedRef(opt, self.inferExprType(node)).ref;
     }
 
     /// The payload STORAGE of a guard-narrowed container local — the optional's
@@ -4321,7 +4478,8 @@ pub const Lowering = struct {
     /// the local itself rather than an unwrapped copy.
     pub fn narrowedContainerPtr(self: *Lowering, node: *const ast.Node) Ref {
         const slot = self.getExprAlloca(node) orelse self.lowerExprAsPtr(node);
-        return self.optionalPayloadAddress(slot, self.inferExprType(node));
+        const depth = if (node.data == .identifier) self.provenDepth(node.data.identifier.name) else 1;
+        return self.narrowedPayloadAddress(slot, self.inferExprType(node), depth).ptr;
     }
 
     /// The address of the payload of the `opt_ty` optional stored at `slot`.
@@ -4341,7 +4499,7 @@ pub const Lowering = struct {
     /// value itself.
     pub fn indexBase(self: *Lowering, node: *const ast.Node, obj_ty: TypeId, narrowed_child: ?TypeId) Ref {
         if (!obj_ty.isBuiltin() and self.module.types.get(obj_ty) == .array) return self.containerStorage(node, narrowed_child);
-        if (narrowed_child) |child| return self.derefPtrToSliceIndexBase(self.lowerNarrowedContainer(node, child), obj_ty);
+        if (narrowed_child != null) return self.derefPtrToSliceIndexBase(self.lowerNarrowedContainer(node), obj_ty);
         return self.derefPtrToSliceIndexBase(self.lowerExpr(node), obj_ty);
     }
 
@@ -4924,7 +5082,7 @@ pub const Lowering = struct {
         const entry = self.poisons_before_error.getOrPut(self.alloc, self.builder.cursor.func.?) catch @panic("out of memory");
         if (entry.found_existing) {
             entry.value_ptr.count += 1;
-        } else entry.value_ptr.* = .{ .count = 1, .span = self.builder.current_span, .source_file = self.current_source_file };
+        } else entry.value_ptr.* = .{ .count = 1, .span = self.builder.currentSpan(), .source_file = self.current_source_file };
     }
 
     /// The value of a site the current fold awaits.
@@ -5511,9 +5669,13 @@ pub const Lowering = struct {
     /// The type an operand carries into an op: an optional shows the payload,
     /// which is what lowering unwraps it to.
     pub fn operandType(self: *Lowering, ty: TypeId) TypeId {
-        if (ty.isBuiltin()) return ty;
-        const info = self.module.types.get(ty);
-        return if (info == .optional) info.optional.child else ty;
+        var cur = ty;
+        while (!cur.isBuiltin()) {
+            const info = self.module.types.get(cur);
+            if (info != .optional) break;
+            cur = info.optional.child;
+        }
+        return cur;
     }
 
     /// Reject a scalar op whose operands are incompatible with it (e.g.
@@ -5669,6 +5831,8 @@ pub const Lowering = struct {
     pub const selectComptimeArm = lower_comptime.selectComptimeArm;
     pub const compareComptimeValue = lower_comptime.compareComptimeValue;
     pub const evalStaticTypeMatch = lower_comptime.evalStaticTypeMatch;
+    pub const selectInlineMatch = lower_comptime.selectInlineMatch;
+    pub const isStaticMatch = lower_comptime.isStaticMatch;
     pub const staticTypeMatchesCategory = lower_comptime.staticTypeMatchesCategory;
     pub const isErasedProtocolType = lower_comptime.isErasedProtocolType;
     pub const evalComptimeInt = lower_comptime.evalComptimeInt;
@@ -5837,10 +6001,12 @@ pub const Lowering = struct {
     pub const exposeAddressOf = lower_control_flow.exposeAddressOf;
     pub const endExposedProofs = lower_control_flow.endExposedProofs;
     pub const endLoopProofs = lower_control_flow.endLoopProofs;
+    pub const endCleanupProofs = lower_control_flow.endCleanupProofs;
     pub const endBuildBlockProofs = lower_control_flow.endBuildBlockProofs;
     pub const narrowSnapshot = lower_control_flow.narrowSnapshot;
     pub const narrowSet = lower_control_flow.narrowSet;
     pub const narrowRestore = lower_control_flow.narrowRestore;
+    pub const narrowMergeSideBranch = lower_control_flow.narrowMergeSideBranch;
     pub const applyNarrowing = lower_control_flow.applyNarrowing;
     pub const proofReaches = lower_control_flow.proofReaches;
     pub const openCall = lower_control_flow.openCall;
@@ -6418,6 +6584,11 @@ pub const Lowering = struct {
     pub const arrayLiteralType = lower_expr.arrayLiteralType;
     pub const builtArrayLiteralType = lower_expr.builtArrayLiteralType;
     pub const resolveArrayLiteralType = lower_expr.resolveArrayLiteralType;
+    pub const resolveDeclTypeAnnotation = lower_expr.resolveDeclTypeAnnotation;
+    pub const resolveDeclTypeAnnotationQuiet = lower_expr.resolveDeclTypeAnnotationQuiet;
+    pub const resolveInferredArrayFromStructLiteral = lower_expr.resolveInferredArrayFromStructLiteral;
+    pub const expandedElementCount = lower_expr.expandedElementCount;
+    pub const expandedFieldInitCount = lower_expr.expandedFieldInitCount;
     pub const lowerIndexExpr = lower_expr.lowerIndexExpr;
     pub const lowerIndexOperand = lower_expr.lowerIndexOperand;
     pub const indexLoweredValue = lower_expr.indexLoweredValue;
@@ -6462,6 +6633,7 @@ pub const Lowering = struct {
     pub const uniqueLambdaThrough = lower_closure.uniqueLambdaThrough;
     pub const callableSigOf = lower_closure.callableSigOf;
     pub const callableShapeOf = lower_closure.callableShapeOf;
+    pub const fnTypeThrough = lower_closure.fnTypeThrough;
     pub const callableNominalThrough = lower_closure.callableNominalThrough;
 
     // --- lower/init_plan.zig (`@Init(T)`) ---

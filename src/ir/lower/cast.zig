@@ -264,7 +264,11 @@ fn lowerStatic(self: *Lowering, c: *const ast.CastExpr, node: *const Node) Ref {
     const recv_ty = self.inferExprType(c.operand);
     const dst = target(self, c) orelse return self.typelessRecovery();
     if (isOptional(self, recv_ty)) {
-        if (isOptional(self, dst)) return optionalToOptional(self, c, recv_ty, dst, node);
+        if (isOptional(self, dst)) {
+            if (self.coercionResolver().classify(recv_ty, dst) == .optional_wrap)
+                return self.coerceExplicit(self.lowerExpr(c.operand), recv_ty, dst);
+            return optionalToOptional(self, c, recv_ty, dst, node);
+        }
         if (dst != .any)
             return fail(self, node.span, "this value is optional ('{s}') — convert it to an optional ('as ?{s}') or unwrap it first", .{ self.formatTypeName(recv_ty), self.formatTypeName(dst) });
     }

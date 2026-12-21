@@ -120,7 +120,12 @@ each member it declares must be its contract:
 ```
 `@panic` is ordinary sx: a body written in the owning module, which calls
 `context.panic`. So is `castPanic`, which `(x as? T)?!` calls on a miss
-(§Casts), owned by `modules/std/core.sx`.
+(§Casts), owned by `modules/std/core.sx`. So are `threaded.makeThreadKey`
+(`modules/std/threaded.sx`) and `dispatch.makeFiberKey`
+(`modules/std/dispatch.sx`): the entry `main` calls each one of a module that
+the program holds before its body. Each makes a pthread key of std, so user
+code cannot take the last key of the process first. A naked `main` calls
+neither: its body is its assembly alone.
 
 `@panic(msg: string, site: @SourceSite = @caller) -> noreturn` calls
 `context.panic(msg, site)`, a `PanicFn :: (msg: string, site: @SourceSite) ->
@@ -1938,6 +1943,9 @@ stats  :: (a: i32, b: i32) -> (sum: i32, big: bool) { return sum = a + b, big = 
   access (`c := stats(…); c.sum`). For a failable multi-return the error rides
   the separate `!` channel — a bound value (`c := f() catch … `) holds only the
   value slots, never the error.
+- **Optional.** `-> ?(A, B)` returns null or the tuple of the value slots
+  (`return null`, `return .{ a, b }`). It returns one value, the optional, so
+  it takes no `!` slot and no bare comma list `return a, b`.
 - **Named returns as locals.** Named slots are in-scope assignable locals;
   assigning them all *is* the implicit return (no explicit `return` needed). A
   slot may carry a default (`(sum: i32 = 0, good: bool)`), which seeds the local
@@ -2218,6 +2226,22 @@ dereference, or a force-unwrapped optional place (§Force Unwrap). A value
 that names no storage, such as a call's result, has no address: taking it
 is a compile error, and binding the value to a variable first gives it one.
 
+The name of a function names code, not storage. `*next` is the function
+value itself, of the function type `F`, and a call through it calls the
+function. A variable or a field that holds a function is storage: `*fp` is
+a `*F`, the address of the slot. A call through a `*F` reads the function
+that the slot holds when the call runs, and calls it with the signature, the
+convention and the context of `F`. `p.*` reads that function as a value. A
+function value is not a pointer, so `.*` of it is a compile error.
+```sx
+next :: (n: i32) -> i32 { n + 1 }
+g := *next;            // (i32) -> i32, the function
+fp : (i32) -> i32 = next;
+p := *fp;              // *(i32) -> i32, the slot
+p(1);                  // 2: calls the function fp holds now
+g.*;                   // error: a function value is not a pointer
+```
+
 An indexed-element address `*buf[i]` has type `[*]T`. Addressing the
 whole array retains `*[N]T`; addressing a single object retains `*T`.
 
@@ -2267,6 +2291,7 @@ val := mp[2];             // 30
 - `[]T` → `[*]T` (slice decays to many-pointer, extracts `.ptr`)
 - `T` → `*T` at call sites (implicit address-of)
 - `*T` / `[*]T` → `*void`
+- a function value → `*void`
 - `*void` → `*T` or unterminated `[*]T`
 - `[*:X]T` → `[*]T` (drop the terminator guarantee)
 - An ObjC or JNI class pointer → a pointer to a class, interface, or protocol
@@ -2296,8 +2321,8 @@ the chain leaves the checked zone.
 `[:0]u8` is the `{ptr, i64}` slice whose bytes end in a terminator. `.len`
 counts the bytes before it, indexing, iteration and content `==` are the
 slice's own (§Slice Types, §Array Types), and `?[:0]u8` is the slice's 16
-bytes with a null `ptr` meaning absent. A fixed buffer is `[N:0]u8`
-(§Array Types).
+bytes, as every optional slice is (§Optional Types). A fixed buffer is
+`[N:0]u8` (§Array Types).
 
 C's `char *` is `[*:0]u8`: ONE pointer to a null-terminated u8 buffer,
 carrying no length (`p[0..]` walks to the terminator, O(n)) and
@@ -2336,20 +2361,27 @@ y: ?i32 = null;      // optional i32, no value
 Any type `T` can be made optional: `?i32`, `?string`, `?Point`, `?*T`, `?[]T`.
 
 #### LLVM Representation
-An optional takes one of four shapes:
+An optional takes one of five shapes:
 - `{ T, i1 }` — payload plus a presence flag, for a `T` with no spare null state (`?i32`, `?Point`).
 - One pointer word, null when absent (`?*T`, `?[*:X]T`, `?((i64) -> i64)`).
-- The child's own bytes, whose LEADING pointer word is null when absent (`?[]T`, `?string`, `?[:X]T`, `?Closure`, `?I`). `@sizeOf(?[]T)` is `@sizeOf([]T)`, so an optional slice costs nothing beside the slice.
+- The child's own bytes, whose LEADING pointer word is null when absent (`?Closure`, `?I`).
+- The slice's own bytes (`?[]T`, `?string`, `?[:X]T`, `?@Slice(T, Len)`). Absent is a null pointer with a length whose high bit alone is set, and presence tests the pointer and that bit. No slice holds that state, as a slice with no storage has length 0. So an empty slice with a null pointer is present, and zeroed storage reads as a present empty slice. `@sizeOf(?[]T)` is `@sizeOf([]T)`, so an optional slice costs nothing beside the slice.
 - The storage word of an integer narrower than that word, signed or unsigned (`?u63` / `?@int(63, .unsigned)`, `?@int(7, .signed)`). A present word holds the payload's own bits with every spare bit clear, null is the word with its high bit alone set, and presence tests that bit alone. `@sizeOf(?@int(63, .signed))` is 8 and `@sizeOf(?u7)` is 1.
 
 #### Implicit Wrapping
-A value of type `T` implicitly converts to `?T`:
+A value of type `T` converts implicitly to a present `?T`, even when `T` is
+itself optional. A bare `null` makes the destination absent.
+
 ```sx
-wrap :: (n: i32) -> ?i32 {
-    if n > 0 { return n; }    // i32 → ?i32 (wraps)
-    return null;               // null → ?i32
-}
+item: ?i64 = null;
+entry: ?(?i64) = item;   // present, with a null payload
+miss: ?(?i64) = null;    // absent
 ```
+
+This rule takes precedence when the source type matches the destination's
+payload type exactly. Other conversions between optionals preserve absence
+and convert only a present payload. For example, widening a null `?i32` to
+`?i64` gives null.
 
 An arithmetic, bitwise or shift operator computes a `T` that a `?T`
 destination wraps, so the destination types the operator's operands as `T`:
@@ -2475,7 +2507,9 @@ a := x?.x ?? 0;       // 1
 b := y?.x ?? 0;       // 0
 ```
 
-Result type of `x?.field` is always `?FieldType`.
+If the field has an optional type, `x?.field` keeps that type. Otherwise
+the result has type `?FieldType`. For a field `age: ?i64`, `user?.age`
+gives a null `?i64` if either the user or the age is absent.
 
 #### Flow-Sensitive Narrowing
 The compiler narrows `?T` to `T` in control flow branches:
@@ -2619,6 +2653,22 @@ SxFoo     :: @ObjcClass("SxFoo")    @export() { counter: i32; bump :: (self: *Se
 - An `@extern` imports no symbol that the program exports, except that an
   `@extern` function with the signature of an `@export` function names that
   function. Any other such pair is a compile error.
+- An `@ObjcClass` has the class methods and the instance methods that it or
+  an ancestor on its `extends =` chain declares. `Sub.alloc()` sends `alloc`
+  to the class `Sub`, and `Self` in the signature of `alloc` is `Sub`. A
+  `@JniClass` takes only the instance methods of its ancestors.
+- The Java class of a `@JniClass` that the program defines gives each method with a body
+  `@Override`. A method with `@JniMethod(annotation = "pkg.Name")` after its
+  return type carries `@pkg.Name` in its place and is a method of its own:
+  `postMessage :: (self: *Self, m: *JString) @JniMethod(annotation = "android.webkit.JavascriptInterface") { … }`.
+  A method with `@JniMethod(descriptor = "(…)R")` takes its Java parameter
+  and return types from the descriptor, so it overrides a method that takes
+  an array: `onBufferReceived :: (self: *Self, b: *JObject) @JniMethod(descriptor = "([B)V") { … }`
+  is `void onBufferReceived(byte[] b)`. The descriptor names, for each
+  parameter and for the result, the Java type that the sx type passes as: the
+  primitive of an sx primitive (`I` for `i32`), an object or an array for a
+  pointer, and `V` for a method that gives no result. A descriptor that does
+  not is a compile error.
 
 ### Alignment and Sections
 
@@ -2865,7 +2915,23 @@ sum :: (a: $T, b: T) -> T {
   Each binder must satisfy its bounds. A nested binder no value binds — the body hands
   back none, or one the return type cannot match — is refused at the return type, and so
   is any return binder on an `@extern`, which has no body.
-- Each unique set of concrete types produces a **separate specialized function** (monomorphization)
+- A binder the return writes names a type in the body once the return is
+  answered: `twice :: (x: i64) -> $R { print("{}", @typeName(R)); return x * 2; }`
+  prints `i64`. The body may also read it to type a value it hands back, when another
+  value it hands back types `R` without reading it: in
+  `pick :: (n: i64) -> $R { if n > 5 { return n; } x : R = n + 1; return x; }`,
+  `return n` makes `R` `i64`, and `x` is checked against it. When each value the body
+  hands back reads `R` for its type, as in `x : R = n; return x;`, no value types `R`,
+  and the function is an error.
+- Each distinct set of concrete types produces a **separate specialized
+  function** (monomorphization). A recursive call can reuse an existing
+  specialization, even while the compiler checks its body.
+  The compiler permits up to 1024 nested recursive specializations per
+  declaration: each new specialization counts toward its declaration's
+  depth on the active chain. Unrelated nested recursions do not share a
+  limit, while unbounded direct or mutual recursion reaches it as each
+  cycle enters the same declaration again. A call such as `loop(*x)` that
+  adds another pointer at each step eventually exceeds it.
 - Multiple type parameters are supported: `(a: $T, b: $U) -> T`
 - A type parameter declared as a parameter, `$T: Type`, takes the type argument written at
   its position. It may carry a default, `$T: Type = D`. A call whose argument at that
@@ -2879,6 +2945,45 @@ sum :: (a: $T, b: T) -> T {
   ```
 - A binder written under `*` takes a `[*]U` argument as the `*U` it converts to: `p: *$T`
   given `*xs[i]` binds `T` to the element type.
+
+#### A generic function as a value
+
+A generic function named as a value, `f := id`, is its declaration and the
+environment it is declared in, at compile time. Its type is a type of its own,
+and it takes no storage. A declaration at module level has one such type in
+every scope and module that names it. A local `:=` binding, an alias
+(`same :: id;`), a comptime argument (`pass(id)` with
+`pass :: ($f) -> $R { return f; }`), a returned value and a forwarded one keep
+the declaration, and each call through them specializes it at the call's own
+types:
+
+```sx
+id    :: (x: $T) -> T { x }
+pass  :: ($f) -> $R { return f; }
+apply :: ($f, x: $T) -> $R { return f(x); }
+
+f := id;
+g := pass(f);
+print("{} {} {}\n", f(42), g("hi"), apply(g, true));   // 42 hi true
+```
+
+A generic function declared in a function body has one such type for each
+specialization of that body. Its calls read the types and comptime values of
+that specialization, also after the body returns it:
+
+```sx
+nameOf :: (x: $S) -> $F {
+    name :: (v: $T) -> string { @typeName(S) }
+    return name;
+}
+
+print("{} {}\n", apply(nameOf(1), 0), apply(nameOf(true), 0));   // i64 bool
+```
+
+A use that needs a runtime value of one is an error, at the value: a slot of
+another type, `any`, a pack argument, an array element, an address (`*f`), or
+a runtime choice between two of them (`if c then id else twice`).
+A function that is not generic keeps its function-pointer value.
 
 #### Generic bounds
 
@@ -2908,6 +3013,48 @@ takes its type arguments in the bound — `$B/@BuildBlock(View)`,
 introduce a binder of its own, with its own bounds: `$I/@Init($V/Drawable)`.
 
 `is` is not bound-head grammar: a bound is written with `/`.
+
+**Alternatives.** A bound may list alternatives with `|`:
+`$F/void | $R | () -> R | (R, !$E)`. An alternative is a type, a shape that
+captures binders, or a bare binder, and the binder satisfies the bound when its
+type matches one of them. The alternatives constrain one specialization: a
+concrete alternative is tried before a structural capture, and a capture before
+a bare binder; alternatives of one rank are tried in written order. A name
+introduced in any alternative may be written bare in another (`R` in
+`() -> R`), and the selected alternative binds each name it holds from its
+place in the binder's type: `() -> R` binds `R` to the result of a callable. A
+name written twice binds one type, and a failed alternative binds nothing. A
+type that matches no alternative is an error at the bound. A name that only an
+alternative which was not selected binds names no type, and a use of it on the
+path the body lowers is an error. In a parameter (`x: $T/i64 | []$E`) no
+argument binds `E`: the selected alternative does. A match on a binder of the
+function's own return selects its arm at compile time:
+
+```sx
+shape :: (x: $T) -> $F/void | $R | () -> R | (R, !$E) {
+    s := match F {
+        case void: "void";
+        case R: @typeName(R);
+        case () -> R: @typeName(R);
+        else: @typeName(E);
+    };
+    return x;
+}
+shape(42);     // F = i64: `$R` binds R = i64, and `case R:` is selected
+shape(seven);  // F = () -> i64: `() -> R` binds R = i64
+```
+
+Such a match that gives a value (an initializer, a returned value, an
+argument) has an arm for each alternative, also where the call selects another
+alternative. An arm covers an alternative when it selects each type of that
+alternative: `case R:` covers `$R` but not `void`, which binds no `R`, and the
+exact `case (bool, !Oops):` covers only that type, not `(R, !$E)`. An
+alternative that no arm covers is a compile error at the subject,
+`non-exhaustive match on 'F'`, which names each missing alternative. A
+statement match has no such error: where no arm matches, it does nothing.
+
+`|` after a bound opens an alternative except in a closure literal's
+parameter list, where it closes the list.
 
 **A function-type head is `/` plus a function type.** The `->` belongs to the
 head, so `$F/(i64)` is an error naming `$F/(i64) -> void`, and no extra
@@ -3584,9 +3731,9 @@ interface value, it gives `*void` (the raw ctx), `@Interface`
 (`{ctx, typeId}`) and `any` (a handle boxes as its referent). From an open
 set value, it gives `any`. Each converts to an optional as it converts to
 the payload: to its own type (`s as ?Speaker`) or to one of these targets
-(`s as ?*void`). An optional receiver converts to an optional (`o as ?B`
-maps the conversion, under these rules, over a present payload) or to
-`any`. Every other target of an erased value is a compile error that names
+(`s as ?*void`). An optional receiver converts to `any` or to an optional
+under the [wrapping rule](#implicit-wrapping). Every other target of an
+erased value is a compile error that names
 the `as?` of the payload (`av as ?i64` names `as? i64`).
 
 **The queries.** `as?` takes only an erased receiver; a concrete receiver
@@ -5108,6 +5255,9 @@ call) takes no part in the meet. An `if` or a `match` whose every path leaves
 is `noreturn`. A `match` with no `else:` arm has one more path, for a subject
 value that no arm names, unless its arms name both values of a `bool` or an
 optional, every variant of an enum, or every member of a closed error channel.
+A statement `match` does nothing on that path. A `match` that must give a
+value has no value on that path, so it is a compile error, which names the
+variants or members that no arm covers.
 
 `then` is an optional delimiter between the condition and the result. It is
 **required** where the result's first token can continue the condition — `(`,
@@ -5247,14 +5397,55 @@ free :: ufcs (a: Allocator, x: $T) {
 
 Arms select in order (a specific type — a name or a composite type expression,
 `case ?i64:` — may precede its category);
-`else:` matches when nothing else does; with no match and no `else:` the
-match lowers to nothing (the runtime form's skip-to-merge, statically). A
+`else:` matches when nothing else does; with no match and no `else:` a
+statement match lowers to nothing (the runtime form's skip-to-merge,
+statically), and a match that gives a value is a compile error,
+`non-exhaustive match on 'T'`, which names the type no arm matches. A
 `@error(…)` arm fires only when SELECTED — the un-selected case is
 the target-match discipline. The static classifier mirrors the runtime tag
 switch arm for arm, and `case interface:` claims the interface types.
-A constraint matches no arm of either classifier. The selected arm lowers in
-statement position, so value-producing arms use explicit `return`. A
-NON-inline type match keeps its runtime tag-switch semantics.
+A constraint matches no arm of either classifier. An `inline match` is also
+an expression: `s := inline match T { case i64: "int"; else: "other"; };`
+takes the value of the selected arm, and only that arm types the match. A
+NON-inline type match keeps its runtime tag-switch semantics, except a match
+on a binder of the function's own return (see Generic Functions), which
+selects its arm as `inline match` does.
+
+A type pattern that writes a binder is a **structural pattern**: it selects
+when `T` has the shape it spells, and each binder captures what `T` holds at
+its place. `case []$E:` takes a slice and binds its element, `case [3]$E:` an
+array of three, `case ?$O:` an optional and its payload, `case *$P:` a pointer
+and its pointee, `case Box($B):` an instance of `Box` and its type argument,
+`case (R, !$E):` a result list and its error set, and `case $S:` any type. A
+capture names a type only in the body of its arm. A name written twice binds
+one type: `case ($A) -> A:` takes a callable whose result is its argument's
+type. A failed pattern binds nothing, and the next arm is tried. A binder in a pattern takes no bound (`case []$E/Ord:` is an error),
+and a pattern that captures through no shape (`case !$E:`) is an error.
+
+A function-type pattern that writes a binder is a **callable pattern**.
+`case () -> $U:` selects when `T` satisfies the callable bound
+`$F/() -> $U`: `T` is a named function, a lambda (capturing or not), a
+`Closure`, or a nominal with a function-type impl. It takes as many arguments
+as the pattern passes, each of the type the pattern passes. Each binder takes
+its type from `T` as it does from a call argument, so a failable result binds
+whole with its channel: `() -> (i64, !E)` binds `U` to `(i64, !E)`, and
+`() -> ($U, !$Err)` binds `U` to `i64` and `Err` to `E`. A callable of another
+arity or other parameter types does not match. A function-type pattern that
+writes no binder (`case () -> i64:`) names one type.
+
+A function whose return is inferred (`-> $R`) takes it from the arm the match
+selects. A `return` in an arm that is not selected has no effect on the type:
+
+```sx
+resolve :: (x: $T) -> $R {
+    inline match T {
+        case () -> $U: return x();
+        else: return x;
+    }
+}
+resolve(42);       // 42
+resolve(|| "hi");  // "hi": R is string, not the lambda
+```
 
 ### While Loop
 ```sx
@@ -6202,6 +6393,7 @@ error: 'intern' runs only at compile time — it cannot be called from the
 - `@sizeOf($T: Type) -> i64` — size of type `T` in bytes
 - `@alignOf($T: Type) -> i64` — alignment of type `T` in bytes
 - `@volatileLoad($T: Type, address: *T) -> T` / `@volatileStore($T: Type, address: *T, value: T)` — compiler-maintained volatile intrinsics declared by `modules/std/mem.sx` (wrapped by `mem.volatileLoad(ptr: *$T) -> T`, `mem.volatileStore(ptr: *$T, value: T)`, and `mem.Volatile($T)`). One typed access emitted exactly as written: the optimizer may not elide it, duplicate it, fuse it with a neighbour, or move it across another volatile access. For storage whose reads and writes are themselves observable — a memory-mapped device register, a buffer a signal handler touches, memory another process maps. **Volatile is not atomic**: the access carries no memory ordering, orders nothing between threads, and is not guaranteed indivisible; sharing data between threads is `atomic.Atomic($T)`'s job (`modules/std/atomic.sx`). `T` is any type with storage — integer, float, bool, pointer, enum, vector, or an aggregate, which moves as a whole rather than field by field. A valueless `T` is a compile error.
+- `@atomicLoad`, `@atomicStore`, `@atomicFetchAdd` / `Sub` / `And` / `Or` / `Xor` / `Min` / `Max`, `@atomicSwap`, `@atomicCmpxchg` / `@atomicCmpxchgWeak` and `@atomicFence` — the atomic intrinsics declared by `modules/std/atomic.sx` and wrapped by `atomic.Atomic($T)`. Each op is indivisible and carries the ordering it names, a constant `atomic.Ordering`. `T` is an integer, a float, `bool`, a pointer, an optional pointer, an enum or a vector of 1, 2, 4, 8 or 16 bytes. A read-modify-write takes an integer, a swap also a pointer or an optional pointer, and a compare-exchange an integer or an optional pointer. An integer narrower than its storage, such as `@int(7, .unsigned)`, is valid: the op acts on its whole storage word, a new value wraps to the width of `T` as the arithmetic of `T` does, and every spare bit of the word stays clear. `fetchAdd(1, .seqCst)` on a 7-bit 127 gives back 127 and leaves 0.
 
 - `@trap() -> noreturn` — stops the program with the target's trap instruction (`llvm.trap`). A `@run` that reaches it is a compile-time error.
 - `@memcpy(dst: *void, src: *void, len: $T)` / `@memmove(dst: *void, src: *void, len: $T)` / `@memset(dst: *void, val: u8, len: $T)` / `@memcmp(a: *void, b: *void, len: $T) -> i32` — copy, fill and compare `len` bytes, declared by `modules/std/core.sx`. `len` is an integer of any type, and a call makes no monomorph. The compiler widens `len` to the target's `size_t`: a signed one sign-extends, an unsigned one zero-extends. `@memcpy` needs two ranges that do not overlap. `@memmove` permits overlap. `@memcmp` compares unsigned bytes: its result is less than 0, 0, or more than 0. The copy and fill forms are `llvm.memcpy`, `llvm.memmove` and `llvm.memset` with no test of `len`, so a constant length folds to plain loads and stores. `@memcmp` is a libc `memcmp` call: a constant `len` of 0 is the result 0 with no call, and any other `len` that is not a positive constant gets a `len == 0` test first. A `len` of 0 reads and writes no byte, so its pointers can be null. All five run under `@run`, where a negative `len`, or bytes that run past the end of the address space, is a compile-time error.
@@ -6505,7 +6697,9 @@ compiles for every target). The condition folds for comparisons, an `is`
 over a static type, `and` / `or`, `not`, bool literals, module consts with a
 bool-literal value (`ENABLED :: false`), and a field read of a comptime
 struct; an unfoldable condition falls back to a runtime `if`, where both
-branches are checked as usual.
+branches are checked as usual. Each `else if` of an `inline if` is an `inline
+if` too, so `inline if A { … } else if B { … } else { @error("…"); }` lowers
+the one arm its host selects.
 
 ### Target CPU features — `@host.cpu`, `@cpu.has`, `@cpu.enable`, `@intrinsic`
 
@@ -6957,6 +7151,11 @@ allocator, and its first growth is undefined. A `List(string)` the compiler
 instantiates (a list of `@BuildOptions`, the result of a build query) holds
 the field's default as a static initializer reads it.
 
+`HashMap(K, V)` and `IndexMap(K, V)` hash a key to agree with `==`, so two
+equal keys have one hash. A slice or array key hashes its elements, a struct
+its fields, an optional its presence and payload, and an enum its tag and the
+payload of its live variant. A float hashes `-0.0` as `0.0`.
+
 `json` reads and writes JSON, either through the `json.Value` tree or
 straight between text and a typed value:
 
@@ -7235,8 +7434,8 @@ last registration wins, and a `false` return fails the build. The CLI bundle
 flags (`--bundle <path>` / `--apk <path>`, `--bundle-id`, `--app-version`,
 `--build-number`, `--uses-non-exempt-encryption <true|false>`,
 `--codesign-identity`, `--provisioning-profile`, `--manifest`, `--keystore`)
-fill the matching field when the `@run` configuration left it `""` or null, so
-the bundler reads one state whichever way it was set.
+set the matching `@BuildOptions` field, so the bundler reads one state whichever
+way it was set.
 
 ### @BuildOptions surface
 
@@ -7247,8 +7446,11 @@ the evaluation that asks, the build callback receives it as its argument, and
 what an evaluation wrote is what the next one reads. The compiler reads and
 writes fields by name (the linker takes `linkFlags`; the compiler fills
 `mainDir` before the first `@buildOptions()`, and the driver fills
-`binaryPath`, `targetTriple`, the target lists and the CLI fallbacks before the
-callback runs); the field order is the `@BuildOptions` contract.
+`binaryPath`, `targetTriple` and the target lists before the callback runs);
+the field order is the `@BuildOptions` contract. Before the callback runs, a
+build flag (`-o`, `--bundle`, `--keystore`, `--linker-script`, …) sets its field
+over the value that `@run` wrote; a field whose flag is not given keeps the
+`@run` value.
 
 The callback itself is an ordinary sx function — default ABI, implicit Context —
 registered with `@onBuild`. Nothing marks it compile-time: it stays out of the
@@ -7265,13 +7467,16 @@ binary because no runtime root reaches it.
 | `mainDir: string` | compiler | the directory that holds the main file, spelled as the compiler opens that file: from the working directory of `sx`, or absolute when the main file is outside it. The `file` of a source site outside the library is relative to it, so `pathJoin(mainDir, site.file)` is a path `fs` opens |
 | `binaryPath: string` | compiler | path of the freshly-linked binary |
 | `bundlePath: string`, `bundleId: string` | `@run` or CLI | `.app` / `.apk` output; iOS `CFBundleIdentifier` / Android package |
-| `appVersion: ?string`, `buildNumber: ?string` | `@run` or CLI | the app's version and build number: `CFBundleShortVersionString` and `CFBundleVersion` on macOS and iOS (`0.1` and `1` when null), `android:versionName` and `android:versionCode` in a synthesized manifest (`1.0` and `1`), where the build number is an integer |
+| `appVersion: ?string`, `buildNumber: ?string` | `@run` or CLI | the app's version and build number: `CFBundleShortVersionString` and `CFBundleVersion` on macOS and iOS (`0.1` and `1` when null), `android:versionName` and `android:versionCode` (`1.0` and `1` in a synthesized manifest), which a supplied manifest's own give way to, where the build number is an integer |
 | `usesNonExemptEncryption: ?bool` | `@run` or CLI | `ITSAppUsesNonExemptEncryption` in a macOS and an iOS `Info.plist`, which App Store Connect otherwise asks of each build it takes; `null` writes no key |
 | `icon: ?string` | `@run` | the app's icon: a square image `sips` reads (a PNG, an SVG), which the bundler scales to what the target takes, on a host that has `sips`; `null` bundles none |
 | `codesignIdentity: string`, `provisioningProfile: string` | `@run` or CLI | Apple signing identity (`-` = ad-hoc); iOS device `.mobileprovision` |
 | `targetTriple: string` | compiler | canonicalized target triple |
 | `targetFrameworks`, `targetFrameworkPaths: List(string)` | compiler | linker `-framework` names and `-F` search paths (for `Frameworks/` embed) |
 | `manifestPath: string`, `keystorePath: string` | `@run` or CLI | Android AndroidManifest.xml and keystore overrides |
+| `androidSigningKey: ?AndroidSigningKey` | `@run` | Android: the key in the keystore that signs the APK, `.{ alias, storePassword, keyPassword }`. Each password is a source apksigner reads, `pass:<password>`, `env:<variable>` or `file:<path>`; a null `alias` takes the keystore's one key, and a null `keyPassword` the keystore's password. Null signs with the debug key |
+| `androidLabel: ?string`, `androidTheme: ?string` | `@run` | Android: the app's name, `android:label` in a synthesized manifest (the library's name when null), and the style resource of its main class's Activity (`@android:style/Theme.DeviceDefault.NoActionBar` when null) |
+| `androidMinSdk: ?i64`, `androidTargetSdk: ?i64` | `@run` | Android: the API levels of a synthesized manifest's `<uses-sdk>` (`21` and `34` when null) |
 | `urlSchemes`, `linkDomains: List(string)` | `addUrlScheme(scheme)`, `addLinkDomain(domain)` | the URL schemes the app opens, and the domains whose https links it opens |
 | `backgroundFetch: bool` | `@run` | iOS: the app runs a background fetch, whose task identifier is the bundle identifier with `BACKGROUND_FETCH_TASK_SUFFIX` (`.backgroundFetch`) |
 | `pushNotifications: bool` | `@run` | iOS: the app registers for pushes, so it claims the `aps-environment` entitlement |
@@ -7399,14 +7604,14 @@ The Android branch:
 3. **Stage `<apk>.stage/lib/arm64-v8a/<libfoo.so>`** — `fs.copyFile` from the linked output.
 4. **Manifest** — user-supplied via `opts.manifestPath`, or synthesized:
    - `NativeActivity` shape when no `main = true` is declared.
-   - `main = true` Activity shape with `android:name="<runtime_path_with_dots>"` + `android:hasCode="true"` otherwise. The Activity is `singleTask`, so a link reaches the running instance through `onNewIntent`; a `VIEW` intent filter opens the `urlSchemes`, and an `autoVerify` one the https links of the `linkDomains`. Each class whose superclass is `android.app.job.JobService` is a `<service>` bound by `BIND_JOB_SERVICE`, with the `RECEIVE_BOOT_COMPLETED` and `INTERNET` permissions, and each whose superclass is `android.content.BroadcastReceiver` a `<receiver>`: one `androidReceivers` claims (`addAndroidReceiver`) is exported to the senders holding its `permission` and filters its `action`, any other is unexported. The app takes the `POST_NOTIFICATIONS` permission and each one `androidPermissions` claims (`addAndroidPermission`).
-   - Either shape names the app's `icon` on its `<application>`, `android:icon="@mipmap/ic_launcher"`.
+   - `main = true` Activity shape with `android:name="<runtime_path_with_dots>"` + `android:hasCode="true"` otherwise. The Activity is `singleTask`, so a link reaches the running instance through `onNewIntent`; a `VIEW` intent filter opens the `urlSchemes`, and an `autoVerify` one the https links of the `linkDomains`. Each class whose superclass is `android.app.job.JobService` is a `<service>` bound by `BIND_JOB_SERVICE`, with the `RECEIVE_BOOT_COMPLETED` and `INTERNET` permissions, and each whose superclass is `android.content.BroadcastReceiver` a `<receiver>`: one `androidReceivers` claims (`addAndroidReceiver`) is exported to the senders holding its `permission` and filters its `action`, any other is unexported. The app takes each permission `androidPermissions` claims (`addAndroidPermission`): an app that notifies claims `POST_NOTIFICATIONS`, which `vendors/fcm` claims. The `<application>` opts in to `enableOnBackInvokedCallback`, and the Activity takes `androidTheme`.
+   - Either shape takes `androidLabel`, `androidMinSdk` and `androidTargetSdk`, names the app's `icon` on its `<application>`, `android:icon="@mipmap/ic_launcher"`, and sets `android:extractNativeLibs="false"`, so from API 23 the library maps from the APK.
 5. **Compile the sx-defined classes' Java sources** — each loads the app's library in its static initializer, since the system can start a service in a process no Activity ran in. Write each entry's `javaSource` to `<stage>/java/<pkg>/<Cls>.java`, run `javac --release 11 -classpath <android.jar>` to `<stage>/classes/`, run `d8 --release --lib <android.jar> --output <stage>` to produce `<stage>/classes.dex`. `javac` discovered via `$JAVA_HOME/bin/javac` then `command -v javac`.
-6. **`aapt2 link -I <android.jar> --manifest <m> -o <unaligned>`**. With an `icon`, `sips` scales it to `<stage>/res/mipmap-<density>/ic_launcher.png` (48, 72, 96, 144 and 192 pixels from `mdpi` to `xxxhdpi`), `aapt2 compile --dir <stage>/res -o <stage>/res.zip` compiles them, and the link takes `res.zip`.
-7. **Append archives** — `zip -q -r <unaligned> lib/`, then `zip -q <unaligned> classes.dex` (if dex was produced), then `zip` each registered asset dir at `assets/<dest>`.
-8. **`zipalign -f 4 <unaligned> <aligned>`**.
-9. **Debug keystore** — `keytool -genkeypair -keystore <path>` on first use; defaults match Android Studio (`androiddebugkey` alias, password `android`).
-10. **`apksigner sign --ks <ks> --ks-pass pass:android --key-pass pass:android --ks-key-alias androiddebugkey --out <apk> <aligned>`**.
+6. **`aapt2 link -I <android.jar> --manifest <m> -o <unaligned>`**. With an `icon`, `sips` scales it to `<stage>/res/mipmap-<density>/ic_launcher.png` (48, 72, 96, 144 and 192 pixels from `mdpi` to `xxxhdpi`), `aapt2 compile --dir <stage>/res -o <stage>/res.zip` compiles them, and the link takes `res.zip`. With a supplied manifest, the link takes `--version-name <appVersion> --version-code <buildNumber> --replace-version` for those that are set.
+7. **Append archives** — `zip -q -r -0 <unaligned> lib/`, which stores the library uncompressed, then `zip -q <unaligned> classes.dex` (if dex was produced), then `zip` each registered asset dir at `assets/<dest>`.
+8. **`zipalign -P 16 -f 4 <unaligned> <aligned>`**, which puts the stored library at a 16 KB page (build-tools 35 on). The NDK link gives the library's segments 16 KB alignment (`-Wl,-z,max-page-size=16384`), so a device with 16 KB pages (Android 15 on) loads it.
+9. **Debug keystore** — without `androidSigningKey`, `keytool -genkeypair -keystore <path>` on first use; defaults match Android Studio (`androiddebugkey` alias, password `android`).
+10. **`apksigner sign --ks <ks> --ks-pass <storePassword> [--key-pass <keyPassword>] [--ks-key-alias <alias>] --out <apk> <aligned>`**, with `androidSigningKey`, else with the debug key (`pass:android` for both passwords, alias `androiddebugkey`). Each value is single-quoted for `/bin/sh`.
 11. Clean intermediates (keep `<apk>.stage/` for inspection if it lasts the build).
 
 ---
@@ -8052,7 +8257,7 @@ abi_attr        = '@abi' '(' '.' ('c' | 'win64' | 'naked') ')'
 extern_attr     = '@extern' '(' (lib_ref (',' STRING)? | STRING)? ')'
 export_attr     = '@export' '(' STRING? ')'
 lib_ref         = IDENT ('.' IDENT)*
-ret_type        = type      // the multi-return signature `(A, B)` is a return type only
+ret_type        = type      // the multi-return signature `(A, B)`, alone or under `?`, is a return type only
 chan            = set_ref
                 | '(' set_ref ('|' set_ref)+ ')'   // a composition is parenthesized under `!`
                 | 'error' '{' '}'                  // the empty set

@@ -1,0 +1,717 @@
+// Target triple, data layout, and ABI predicates for LLVM textual IR emission.
+
+@import "compiler/cpu_features.sx";
+
+llvm_target :: scope {
+    @import "modules/std.sx";
+    @import "modules/std/slice.sx";
+    @import "modules/std/target.sx";
+
+    Arch :: enum u8 {
+        aarch64 = 0;
+        x86_64 = 1;
+        wasm32 = 2;
+        wasm64 = 3;
+    }
+
+    Os :: enum u8 {
+        linux = 0;
+        macos = 1;
+        windows = 2;
+        wasm = 3;
+        android = 4;
+        ios = 5;
+        none = 6;
+        sox = 7;
+        uefi = 8;
+    }
+
+    TargetFeature :: struct {
+        enabled: bool;
+        name: string;
+    }
+
+    FeaturesParseResult :: enum {
+        ok: List(TargetFeature);
+        err: string;
+    }
+
+    CodeModel :: enum u8 {
+        default = 0;
+        tiny = 1;
+        small = 2;
+        kernel = 3;
+        large = 4;
+    }
+
+    RelocModel :: enum u8 {
+        static = 0;
+        pic = 1;
+    }
+
+    TargetInfo :: struct {
+        triple: string;
+        datalayout: string;
+        arch: Arch;
+        os: Os;
+        pointerSize: u8;
+        isSimulator: bool;
+        isEmscripten: bool;
+        noBuiltins: bool = false;
+        macosBundle: bool = false;
+        codeModel: CodeModel = .default;
+        relocModel: RelocModel = .pic;
+        // The `--sysroot` of the build. On Android it is the root of the NDK.
+        sysroot: ?string = null;
+        cpuProfile: u32;
+        targetCpu: ?string = null;
+        targetFeatures: List(TargetFeature) = .{};
+        // The bytes that `targetCpu` and the names of `targetFeatures` borrow
+        // when `--cpu native` read them from the output of clang.
+        cpuText: List(u8) = .{};
+
+        deinit :: (self: *TargetInfo) {
+            self.targetFeatures.deinit();
+            self.cpuText.deinit();
+        }
+    }
+
+    codeModelName :: (m: CodeModel) -> string {
+        match m {
+            case .default: return "default";
+            case .tiny: return "tiny";
+            case .small: return "small";
+            case .kernel: return "kernel";
+            case .large: return "large";
+        }
+    }
+
+    parseCodeModel :: (name: string) -> ?CodeModel {
+        if slice.equal(name, "default") { return .default; }
+        if slice.equal(name, "tiny") { return .tiny; }
+        if slice.equal(name, "small") { return .small; }
+        if slice.equal(name, "kernel") { return .kernel; }
+        if slice.equal(name, "large") { return .large; }
+        return null;
+    }
+
+    parseRelocModel :: (name: string) -> ?RelocModel {
+        if slice.equal(name, "static") { return .static; }
+        if slice.equal(name, "pic") { return .pic; }
+        return null;
+    }
+
+    // True when LLVM compiles the target with `codeModel` and `relocModel`.
+    // AArch64 has no kernel model and has the tiny model on ELF alone, and
+    // its large model on ELF needs the static relocation model. x86-64 has no
+    // tiny model.
+    takesCodeModel :: (os: Os, arch: Arch, codeModel: CodeModel, relocModel: RelocModel) -> bool {
+        if arch == .aarch64 {
+            elf := os != .macos and os != .ios and os != .windows and os != .uefi;
+            match codeModel {
+                case .kernel: return false;
+                case .tiny: return elf;
+                case .large: return !elf or relocModel == .static;
+                else: return true;
+            }
+        }
+        if arch == .x86_64 { return codeModel != .tiny; }
+        return true;
+    }
+
+    // The clang flags that give an object of the target the codegen of the
+    // sx code: the relocation model, the code model and `--no-builtins`.
+    appendCodegenFlags :: (t: *TargetInfo, out: *List(string)) {
+        elf := t.os == .linux or t.os == .android or t.os == .none or t.os == .sox;
+        if t.relocModel == .static {
+            out.append("-fno-pic");
+        } else if elf {
+            out.append("-fPIC");
+        }
+        if t.codeModel != .default {
+            out.append(concat("-mcmodel=", codeModelName(t.codeModel)));
+        }
+        if t.noBuiltins { out.append("-fno-builtin"); }
+    }
+
+    // The clang flags that give `@import c` sources the codegen of the sx
+    // code: the static relocation model, the code model, `--no-builtins`, no
+    // red zone on an x86-64 `.none` kernel, and no stack probe on a UEFI
+    // target, whose image has no `__chkstk` to call.
+    appendCCodegenFlags :: (t: *TargetInfo, out: *List(string)) {
+        if t.relocModel == .static { out.append("-fno-pic"); }
+        if t.codeModel != .default {
+            out.append(concat("-mcmodel=", codeModelName(t.codeModel)));
+        }
+        if t.noBuiltins { out.append("-fno-builtin"); }
+        if hasNoRedZone(t) { out.append("-mno-red-zone"); }
+        if isUefi(t) { out.append("-mno-stack-arg-probe"); }
+    }
+
+    osName :: (os: Os) -> string {
+        match os {
+            case .linux: return "linux";
+            case .macos: return "macos";
+            case .windows: return "windows";
+            case .wasm: return "wasm";
+            case .android: return "android";
+            case .ios: return "ios";
+            case .none: return "none";
+            case .sox: return "sox";
+            case .uefi: return "uefi";
+        }
+    }
+
+    archName :: (arch: Arch) -> string {
+        match arch {
+            case .aarch64: return "aarch64";
+            case .x86_64: return "x86_64";
+            case .wasm32: return "wasm32";
+            case .wasm64: return "wasm64";
+        }
+    }
+
+    hostDefaultTriple :: () -> string {
+        inline if @host.os == .macos {
+            inline if @host.arch == .aarch64 {
+                return "arm64-apple-darwin";
+            } else {
+                return "x86_64-apple-darwin";
+            }
+        }
+        inline if @host.os == .linux {
+            inline if @host.arch == .aarch64 {
+                return "aarch64-unknown-linux-gnu";
+            } else {
+                return "x86_64-unknown-linux-gnu";
+            }
+        }
+        inline if @host.os == .windows {
+            inline if @host.arch == .aarch64 {
+                return "aarch64-unknown-windows-msvc";
+            } else {
+                return "x86_64-unknown-windows-msvc";
+            }
+        }
+        return "x86_64-unknown-linux-gnu";
+    }
+
+    private TripleParts :: struct {
+        parts: [8]string;
+        count: i64;
+        restStart: i64;
+        normalizedArchPrefix: bool;
+    }
+
+    private expandShorthand :: (raw: string) -> string {
+        // Off Darwin, clang defaults a versionless target to macOS 10.4,
+        // which has no TLS. Darwin 20 is the first macOS on arm64.
+        if slice.equal(raw, "macos") or slice.equal(raw, "macos-arm") {
+            inline if @host.os == .macos { return "arm64-apple-darwin"; }
+            return "arm64-apple-darwin20.0.0";
+        }
+        if slice.equal(raw, "macos-x86") {
+            inline if @host.os == .macos { return "x86_64-apple-darwin"; }
+            return "x86_64-apple-darwin20.0.0";
+        }
+        if slice.equal(raw, "wasm") or slice.equal(raw, "wasm32") or slice.equal(raw, "emscripten") {
+            return "wasm32-unknown-emscripten";
+        }
+        if slice.equal(raw, "wasm64") { return "wasm64-unknown-emscripten"; }
+        if slice.equal(raw, "linux") or slice.equal(raw, "linux-x86") { return "x86_64-unknown-linux-gnu"; }
+        if slice.equal(raw, "linux-arm") { return "aarch64-unknown-linux-gnu"; }
+        if slice.equal(raw, "linux-musl") { return "x86_64-unknown-linux-musl"; }
+        if slice.equal(raw, "linux-musl-arm") { return "aarch64-unknown-linux-musl"; }
+        if slice.equal(raw, "windows") { return "x86_64-unknown-windows-msvc"; }
+        if slice.equal(raw, "windows-gnu") { return "x86_64-unknown-windows-gnu"; }
+        if slice.equal(raw, "ios") or slice.equal(raw, "ios-arm") { return "arm64-apple-ios15.0"; }
+        if slice.equal(raw, "ios-sim") or slice.equal(raw, "ios-sim-arm") { return "arm64-apple-ios15.0-simulator"; }
+        if slice.equal(raw, "ios-sim-x86") { return "x86_64-apple-ios15.0-simulator"; }
+        if slice.equal(raw, "android") or slice.equal(raw, "android-arm64") { return "aarch64-unknown-linux-android21"; }
+        if slice.equal(raw, "android-x86_64") { return "x86_64-unknown-linux-android21"; }
+        if slice.equal(raw, "aarch64-none") or slice.equal(raw, "aarch64-sox") { return "aarch64-unknown-none-elf"; }
+        if slice.equal(raw, "x86_64-none") or slice.equal(raw, "x86_64-sox") { return "x86_64-unknown-none-elf"; }
+        if slice.equal(raw, "x86_64-uefi") { return "x86_64-unknown-uefi"; }
+        if slice.equal(raw, "aarch64-uefi") { return "aarch64-unknown-uefi"; }
+        return raw;
+    }
+
+    private splitTriple :: (s: string) -> ?TripleParts {
+        if s.len == 0 { return null; }
+        tp : TripleParts = .{
+            parts = .[ "", "", "", "", "", "", "", "" ],
+            count = 0,
+            restStart = 0,
+            normalizedArchPrefix = false,
+        };
+        i : i64 = 0;
+        if slice.startsWith(s, "x86-64-") {
+            tp.parts[0] = "x86_64";
+            tp.count = 1;
+            tp.restStart = 7;
+            tp.normalizedArchPrefix = true;
+            i = 7;
+        }
+        start := i;
+        while i <= s.len {
+            if i == s.len or s[i] == '-' {
+                if i == start { return null; }
+                if tp.count >= 8 { return null; }
+                tp.parts[tp.count] = s[start..i];
+                if tp.count == 0 {
+                    tp.restStart = if i < s.len then i + 1 else s.len;
+                }
+                tp.count += 1;
+                start = i + 1;
+            }
+            i += 1;
+        }
+        return tp;
+    }
+
+    private hasPart :: (tp: *TripleParts, startIdx: i64, name: string) -> bool {
+        i := startIdx;
+        while i < tp.count {
+            if slice.equal(tp.parts[i], name) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    private hasPartPrefix :: (tp: *TripleParts, startIdx: i64, prefix: string) -> bool {
+        i := startIdx;
+        while i < tp.count {
+            if slice.startsWith(tp.parts[i], prefix) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    private parseArchPart :: (part: string) -> ?Arch {
+        if slice.equal(part, "aarch64") or slice.equal(part, "arm64") { return .aarch64; }
+        if slice.equal(part, "x86_64") or slice.equal(part, "amd64") { return .x86_64; }
+        if slice.equal(part, "wasm32") { return .wasm32; }
+        if slice.equal(part, "wasm64") { return .wasm64; }
+        return null;
+    }
+
+    private datalayoutFor :: (arch: Arch, os: Os, isEmscripten: bool) -> string {
+        match arch {
+            case .wasm32: {
+                if isEmscripten {
+                    return "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-f128:64-n32:64-S128-ni:1:10:20";
+                }
+                return "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20";
+            }
+            case .wasm64: {
+                if isEmscripten {
+                    return "e-m:e-p:64:64-p10:8:8-p20:8:8-i64:64-i128:128-f128:64-n32:64-S128-ni:1:10:20";
+                }
+                return "e-m:e-p:64:64-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20";
+            }
+            case .aarch64: {
+                if os == .macos or os == .ios {
+                    return "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32";
+                }
+                if os == .windows or os == .uefi {
+                    return "e-m:w-p270:32:32-p271:32:32-p272:64:64-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32";
+                }
+                return "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32";
+            }
+            case .x86_64: {
+                if os == .macos or os == .ios {
+                    return "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128";
+                }
+                if os == .windows or os == .uefi {
+                    return "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128";
+                }
+                return "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128";
+            }
+        }
+    }
+
+    resolve :: (rawTriple: string) -> ?TargetInfo {
+        isSox := slice.equal(rawTriple, "aarch64-sox") or slice.equal(rawTriple, "x86_64-sox");
+        expanded := expandShorthand(rawTriple);
+        tp := splitTriple(expanded) ?? return null;
+        if tp.count < 2 { return null; }
+
+        arch := parseArchPart(tp.parts[0]) ?? return null;
+        canonArch := archName(arch);
+        rest := expanded[tp.restStart..expanded.len];
+        baseTriple := if tp.normalizedArchPrefix or slice.equal(tp.parts[0], "amd64") then concat(canonArch, concat("-", rest)) else expanded;
+
+        if arch == .wasm32 or arch == .wasm64 {
+            i : i64 = 1;
+            while i < tp.count {
+                p := tp.parts[i];
+                ok := slice.equal(p, "unknown") or
+                      slice.equal(p, "emscripten") or
+                      slice.equal(p, "freestanding") or
+                      slice.equal(p, "none") or
+                      slice.startsWith(p, "wasi");
+                if !ok { return null; }
+                i += 1;
+            }
+            isEm := hasPart(*tp, 1, "emscripten");
+            triple := baseTriple;
+            if tp.count == 2 {
+                if slice.equal(tp.parts[1], "emscripten") {
+                    triple = concat(canonArch, "-unknown-emscripten");
+                } else if slice.startsWith(tp.parts[1], "wasi") {
+                    triple = concat(canonArch, concat("-unknown-", tp.parts[1]));
+                } else if slice.equal(tp.parts[1], "none") {
+                    triple = concat(canonArch, "-unknown-unknown");
+                }
+            }
+            pSz : u8 = if arch == .wasm32 then 4 else 8;
+            return .{
+                triple = triple,
+                datalayout = datalayoutFor(arch, .wasm, isEm),
+                arch = arch,
+                os = .wasm,
+                pointerSize = pSz,
+                isSimulator = false,
+                isEmscripten = isEm,
+                cpuProfile = defaultCpuProfile(arch, .wasm),
+            };
+        }
+
+        if hasPart(*tp, 1, "uefi") {
+            triple := baseTriple;
+            if tp.count == 2 or (tp.count == 3 and slice.equal(tp.parts[1], "none")) {
+                triple = concat(canonArch, "-unknown-uefi");
+            }
+            return .{
+                triple = triple,
+                datalayout = datalayoutFor(arch, .uefi, false),
+                arch = arch,
+                os = .uefi,
+                pointerSize = 8,
+                isSimulator = false,
+                isEmscripten = false,
+                cpuProfile = defaultCpuProfile(arch, .uefi),
+            };
+        }
+
+        if hasPart(*tp, 1, "windows") or hasPart(*tp, 1, "win32") {
+            triple := baseTriple;
+            if slice.equal(tp.parts[1], "windows") or slice.equal(tp.parts[1], "win32") {
+                if tp.count == 2 {
+                    triple = concat(canonArch, "-unknown-windows-msvc");
+                } else {
+                    triple = concat(canonArch, concat("-unknown-", rest));
+                }
+            }
+            return .{
+                triple = triple,
+                datalayout = datalayoutFor(arch, .windows, false),
+                arch = arch,
+                os = .windows,
+                pointerSize = 8,
+                isSimulator = false,
+                isEmscripten = false,
+                cpuProfile = defaultCpuProfile(arch, .windows),
+            };
+        }
+
+        if hasPartPrefix(*tp, 1, "android") {
+            triple := baseTriple;
+            if slice.equal(tp.parts[1], "linux") {
+                triple = concat(canonArch, concat("-unknown-", rest));
+            } else if slice.startsWith(tp.parts[1], "android") {
+                triple = concat(canonArch, concat("-unknown-linux-", rest));
+            }
+            return .{
+                triple = triple,
+                datalayout = datalayoutFor(arch, .android, false),
+                arch = arch,
+                os = .android,
+                pointerSize = 8,
+                isSimulator = false,
+                isEmscripten = false,
+                cpuProfile = defaultCpuProfile(arch, .android),
+            };
+        }
+
+        if hasPart(*tp, 1, "linux") {
+            triple := baseTriple;
+            if slice.equal(tp.parts[1], "linux") {
+                if tp.count == 2 {
+                    triple = concat(canonArch, "-unknown-linux-gnu");
+                } else {
+                    triple = concat(canonArch, concat("-unknown-", rest));
+                }
+            }
+            return .{
+                triple = triple,
+                datalayout = datalayoutFor(arch, .linux, false),
+                arch = arch,
+                os = .linux,
+                pointerSize = 8,
+                isSimulator = false,
+                isEmscripten = false,
+                cpuProfile = defaultCpuProfile(arch, .linux),
+            };
+        }
+
+        if hasPartPrefix(*tp, 1, "ios") {
+            isSim := hasPart(*tp, 1, "simulator");
+            triple := baseTriple;
+            if slice.startsWith(tp.parts[1], "ios") {
+                appleArch := if arch == .aarch64 then "arm64" else "x86_64";
+                triple = concat(appleArch, concat("-apple-", rest));
+            }
+            return .{
+                triple = triple,
+                datalayout = datalayoutFor(arch, .ios, false),
+                arch = arch,
+                os = .ios,
+                pointerSize = 8,
+                isSimulator = isSim,
+                isEmscripten = false,
+                cpuProfile = defaultCpuProfile(arch, .ios),
+            };
+        }
+
+        if hasPartPrefix(*tp, 1, "darwin") or hasPartPrefix(*tp, 1, "macos") {
+            triple := baseTriple;
+            appleArch := if arch == .aarch64 then "arm64" else "x86_64";
+            if slice.equal(tp.parts[1], "macos") and (tp.count == 2 or (tp.count == 3 and slice.equal(tp.parts[2], "none"))) {
+                triple = concat(appleArch, "-apple-darwin");
+            } else if slice.startsWith(tp.parts[1], "darwin") or slice.startsWith(tp.parts[1], "macos") {
+                triple = concat(appleArch, concat("-apple-", rest));
+            }
+            return .{
+                triple = triple,
+                datalayout = datalayoutFor(arch, .macos, false),
+                arch = arch,
+                os = .macos,
+                pointerSize = 8,
+                isSimulator = false,
+                isEmscripten = false,
+                cpuProfile = defaultCpuProfile(arch, .macos),
+            };
+        }
+
+        if isSox or hasPart(*tp, 1, "none") or hasPart(*tp, 1, "freestanding") {
+            os : Os = if isSox then .sox else .none;
+            triple := baseTriple;
+            if tp.count == 2 or slice.equal(tp.parts[1], "none") or slice.equal(tp.parts[1], "freestanding") {
+                triple = concat(canonArch, "-unknown-none-elf");
+            } else if tp.count == 3 and slice.equal(tp.parts[2], "none") {
+                triple = concat(canonArch, "-unknown-none-elf");
+            }
+            return .{
+                triple = triple,
+                datalayout = datalayoutFor(arch, os, false),
+                arch = arch,
+                os = os,
+                pointerSize = 8,
+                isSimulator = false,
+                isEmscripten = false,
+                cpuProfile = defaultCpuProfile(arch, os),
+            };
+        }
+
+        return null;
+    }
+
+    isAarch64 :: (t: *TargetInfo) -> bool => t.arch == .aarch64;
+    isX86_64 :: (t: *TargetInfo) -> bool => t.arch == .x86_64;
+    isWasm :: (t: *TargetInfo) -> bool => t.arch == .wasm32 or t.arch == .wasm64;
+    isWasm32 :: (t: *TargetInfo) -> bool => t.arch == .wasm32;
+    isWasm64 :: (t: *TargetInfo) -> bool => t.arch == .wasm64;
+    isMacOS :: (t: *TargetInfo) -> bool => t.os == .macos;
+    isIOS :: (t: *TargetInfo) -> bool => t.os == .ios;
+    isIOSSimulator :: (t: *TargetInfo) -> bool => t.os == .ios and t.isSimulator;
+    isLinux :: (t: *TargetInfo) -> bool => t.os == .linux;
+    isAndroid :: (t: *TargetInfo) -> bool => t.os == .android;
+    isWindows :: (t: *TargetInfo) -> bool => t.os == .windows;
+    isUefi :: (t: *TargetInfo) -> bool => t.os == .uefi;
+    isNone :: (t: *TargetInfo) -> bool => t.os == .none;
+    isSox :: (t: *TargetInfo) -> bool => t.os == .sox;
+    isFreestanding :: (t: *TargetInfo) -> bool => t.os == .none or t.os == .sox or t.os == .uefi;
+    isEmscripten :: (t: *TargetInfo) -> bool => t.isEmscripten;
+    isWin64 :: (t: *TargetInfo) -> bool => t.arch == .x86_64 and (t.os == .windows or t.os == .uefi);
+    hasNoRedZone :: (t: *TargetInfo) -> bool => t.arch == .x86_64 and t.os == .none;
+
+    targetFuncAttrs :: (t: *TargetInfo) -> string {
+        if hasNoRedZone(t) {
+            return if t.noBuiltins then " noredzone \"no-builtins\"" else " noredzone";
+        }
+        if isUefi(t) {
+            return if t.noBuiltins then " \"no-stack-arg-probe\" \"no-builtins\"" else " \"no-stack-arg-probe\"";
+        }
+        return if t.noBuiltins then " \"no-builtins\"" else "";
+    }
+
+    // The largest alignment that the storage of a global gets from the
+    // linker and the loader, or null where they keep each alignment that an
+    // object asks for. The Apple linker caps a section at the alignment of
+    // its segment, the page of the arch, and the kernel slides an image by
+    // pages.
+    globalAlignLimit :: (t: *TargetInfo) -> ?u64 {
+        if t.os != .macos and t.os != .ios { return null; }
+        return if t.arch == .aarch64 then 16384 else 4096;
+    }
+
+    vaListWords :: (t: *TargetInfo) -> u8 {
+        if t.os == .windows or t.os == .uefi { return 1; }
+        if t.arch == .x86_64 { return 3; }
+        if t.arch == .aarch64 and t.os != .macos and t.os != .ios { return 4; }
+        return 1;
+    }
+
+    private defaultCpuProfile :: (arch: Arch, os: Os) -> u32 {
+        match arch {
+            case .x86_64: return cpu_features.CPU_X86_GENERIC;
+            case .aarch64: return if os == .macos then cpu_features.CPU_AARCH64_APPLE_M1 else cpu_features.CPU_AARCH64_GENERIC;
+            case .wasm32: return cpu_features.CPU_WASM_GENERIC;
+            case .wasm64: return cpu_features.CPU_WASM_GENERIC;
+        }
+    }
+
+    setCpu :: (t: *TargetInfo, cpu: string) -> ?string {
+        idx := cpu_features.lookupCpu(cpuArch(t), cpu) ?? return concat("unknown CPU '", cpu, "' for target '", t.triple, "'");
+        t.targetCpu = cpu;
+        t.cpuProfile = idx;
+        return null;
+    }
+
+    parseFeaturesList :: (raw: string) -> FeaturesParseResult {
+        out : List(TargetFeature) = .{};
+        i : i64 = 0;
+        start : i64 = 0;
+        while i <= raw.len {
+            if i == raw.len or raw[i] == ',' {
+                if i > start {
+                    tok := raw[start..i];
+                    if tok.len < 2 or (tok[0] != '+' and tok[0] != '-') {
+                        out.deinit();
+                        return .err("invalid feature entry in --features (expected +name or -name)");
+                    }
+                    ti : i64 = 1;
+                    while ti < tok.len {
+                        c := tok[ti];
+                        if c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == '"' {
+                            out.deinit();
+                            return .err("invalid character in --features entry");
+                        }
+                        ti += 1;
+                    }
+                    out.append(.{ enabled = tok[0] == '+', name = tok[1..tok.len] });
+                }
+                start = i + 1;
+            }
+            i += 1;
+        }
+        return .ok(out);
+    }
+
+    cpuArch :: (t: *TargetInfo) -> cpu_features.Arch => featureArch(t.arch);
+
+    featureArch :: (arch: Arch) -> cpu_features.Arch {
+        match arch {
+            case .x86_64: return .x86;
+            case .aarch64: return .aarch64;
+            case .wasm32: return .wasm;
+            case .wasm64: return .wasm;
+        }
+    }
+
+    private enableWithImplications :: (enabled: *List(bool), idx: u32) {
+        work : List(u16) = .{};
+        defer work.deinit();
+        enabled.items[idx] = true;
+        work.append(idx as u16);
+        wi : i64 = 0;
+        while wi < work.len {
+            cur := work.items[wi];
+            wi += 1;
+            ei : i64 = 0;
+            while ei < cpu_features.IMPLICATIONS.len {
+                imp := cpu_features.IMPLICATIONS[ei];
+                if imp.feature == cur and !enabled.items[imp.implied] {
+                    enabled.items[imp.implied] = true;
+                    work.append(imp.implied);
+                }
+                ei += 1;
+            }
+        }
+    }
+
+    private disableWithImplications :: (enabled: *List(bool), idx: u32) {
+        work : List(u16) = .{};
+        defer work.deinit();
+        enabled.items[idx] = false;
+        work.append(idx as u16);
+        wi : i64 = 0;
+        while wi < work.len {
+            cur := work.items[wi];
+            wi += 1;
+            ei : i64 = 0;
+            while ei < cpu_features.IMPLICATIONS.len {
+                imp := cpu_features.IMPLICATIONS[ei];
+                if imp.implied == cur and enabled.items[imp.feature] {
+                    enabled.items[imp.feature] = false;
+                    work.append(imp.feature);
+                }
+                ei += 1;
+            }
+        }
+    }
+
+    private applyTargetFeatures :: (enabled: *List(bool), arch: cpu_features.Arch, features: []TargetFeature) {
+        i : i64 = 0;
+        while i < features.len {
+            feat := features[i];
+            if fi := cpu_features.lookupLlvmIndex(arch, feat.name) {
+                if feat.enabled {
+                    enableWithImplications(enabled, fi);
+                } else {
+                    disableWithImplications(enabled, fi);
+                }
+            }
+            i += 1;
+        }
+    }
+
+    // True when the CPU `cpuProfile` of `arch`, with `features` applied after it, has the feature `idx`.
+    baselineHasFeatureIndex :: (arch: Arch, cpuProfile: u32, features: []TargetFeature, idx: u16) -> bool {
+        f := cpu_features.FEATURES[idx];
+        fArch := featureArch(arch);
+        if fArch != f.arch { return false; }
+        if features.len == 0 {
+            return cpu_features.cpuHasIndex(cpuProfile, idx);
+        }
+        enabled := List(bool).withCapacity(cpu_features.FEATURES.len);
+        defer enabled.deinit();
+        fi : i64 = 0;
+        while fi < cpu_features.FEATURES.len {
+            enabled.append(false);
+            fi += 1;
+        }
+        p := cpu_features.CPU_PROFILES[cpuProfile];
+        pi := p.start as i64;
+        pend := pi + p.len;
+        while pi < pend {
+            enabled.items[cpu_features.CPU_PROFILE_FEATURES[pi]] = true;
+            pi += 1;
+        }
+        applyTargetFeatures(*enabled, fArch, features);
+        return enabled.items[idx];
+    }
+
+    baselineHasLlvmName :: (t: *TargetInfo, arch: cpu_features.Arch, llvmName: string) -> bool {
+        idx := cpu_features.lookupLlvmIndex(arch, llvmName) ?? return false;
+        return baselineHasFeatureIndex(t.arch, t.cpuProfile, t.targetFeatures.items, idx as u16);
+    }
+
+    baselineVectorBytes :: (t: *TargetInfo) -> ?u64 {
+        if t.arch != .x86_64 { return null; }
+        if baselineHasLlvmName(t, .x86, "avx512f") { return 64; }
+        if baselineHasLlvmName(t, .x86, "avx") { return 32; }
+        return 16;
+    }
+}

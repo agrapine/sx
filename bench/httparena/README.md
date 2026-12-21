@@ -14,6 +14,10 @@ sx-lang.org.
   emits from it.
 - `sx/meta.json` and `sx/Dockerfile`: the HttpArena entry. The script builds the
   `server` binary on the host and copies it next to the Dockerfile.
+- `sx/fortunes.sx`: the template of `GET /fortunes`.
+- `sx/compose.gateway.yml` and `sx/compose.gateway-h3.yml`: the stacks of
+  `gateway-64` and `gateway-h3`.
+- `sx/compose.production-stack.yml`: the four services of `production-stack`.
 - `toolbox.Dockerfile`: the container that runs the HttpArena scripts.
 - `run-httparena-flow.sh`: the flow script.
 - `report.py`: writes the report from HttpArena's result files.
@@ -37,7 +41,7 @@ with `SO_REUSEPORT`, which takes datagrams in batches with `recvmmsg` and
 
 | Port | Protocol | Routes |
 |---|---|---|
-| 8080 | HTTP/1.1, WebSocket, gRPC over h2c | `GET`/`POST /baseline11`, `GET /pipeline`, `GET /delay/{ms}`, `GET /json/{count}?m=`, `GET /ws`, `POST /benchmark.BenchmarkService/{method}` |
+| 8080 | HTTP/1.1, WebSocket, gRPC over h2c | `GET`/`POST /baseline11`, `GET /pipeline`, `GET /delay/{ms}`, `GET /json/{count}?m=`, `GET /ws`, `GET /async-db?min=&max=&limit=`, `GET /fortunes`, `POST /benchmark.BenchmarkService/{method}` |
 | 8081 | HTTP/1.1 over TLS, ALPN `http/1.1` | `GET`/`POST /baseline11`, `GET /json/{count}?m=`, `POST /echo`, `GET /static/{name}` |
 | 8082 | HTTP/2 over h2c | `GET /baseline2`, `GET /json/{count}?m=` |
 | 8443 | HTTP/2 over TLS, ALPN `h2` | `GET /baseline2`, `GET /static/{name}`, `POST /benchmark.BenchmarkService/{method}` |
@@ -70,12 +74,82 @@ by one `grpc.Server` of `std/grpc` with no port, which
 `registerBenchmarkService` of `sx/benchmark.pb.sx` fills. The routers of 8080 and 8443 hand it the calls
 of `/benchmark.BenchmarkService/{method}`.
 
+### PostgreSQL and the gateway stacks
+
+`/async-db` and `/fortunes` query the PostgreSQL of `DATABASE_URL` through
+`std/pg`, with a pool of `DATABASE_MAX_CONN` connections (256 where it is not
+set). The pool has a shard of connections for each worker, and opens a
+connection on its first query. Each connection prepares a statement once, and
+the rows come in the binary format. `/async-db` gives `{"items":[],"count":0}`
+where the query fails or `DATABASE_URL` is not set. `/fortunes` adds the row
+`Additional fortune added at request time.` to the 200 rows of `fortune`,
+sorts them by the bytes of their message, and renders `sx/fortunes.sx` with
+`html.Template`, which escapes each message.
+
+The gateway stacks run the server twice. The `server` service runs
+`--backend 8080`: HTTP/1.1 on 8080 with `/baseline2`, `/json/{count}` and
+`/async-db`, and `/baseline11`, which `benchmark.sh` probes on 8080 before it
+measures a stack. The `proxy` service runs `--edge http://127.0.0.1:8080`: HTTP/2
+over TLS on TCP 8443 and HTTP/3 on UDP 8443, `/static` from `/data/static`,
+and the other routes through a `proxy.Upstream` of `std/http/proxy`, which
+keeps HTTP/1.1 connections to 8080 for each worker. The proxy gets the CPUs
+0 to 3 and the server 4 to 7 (`PROXY_CPUSET`, `SERVER_CPUSET`).
+
+### production-stack
+
+`compose.production-stack.yml` has four services on `SERVER_CPUS` (0-7),
+the CPU budget of the profile:
+
+| Service | CPUs | What it runs |
+|---|---|---|
+| `edge` | 0-5 | the server with `--edge http://127.0.0.1:8080 --auth http://127.0.0.1:9090`: HTTP/2 over TLS on 8443, `/static` from `/data/static`, `/public/*` to the server, and `/api/*` through `authsvc` |
+| `authsvc` | 6 | the JWT verifier of HttpArena (`frameworks/_shared/authsvc`), as it is, on 9090 |
+| `server` | 7 | the server with `--backend 8080`, `REDIS_URL=redis://127.0.0.1:6379` and `REDIS_MAX_CONN=6` |
+| `cache` | 7 | `redis:7-alpine` with the seed entrypoint of HttpArena, on 6379 |
+
+`EDGE_CPUSET`, `AUTHSVC_CPUSET`, `SERVER_CPUSET` and `CACHE_CPUSET` change the
+CPUs. Under load the edge takes about 5 of its 6 CPUs, `authsvc` 0.85 CPU,
+the server 0.5 and Redis 0.05. The server waits for a healthy `cache`, and
+the edge for a healthy `authsvc`.
+
+The seed entrypoint starts Redis with 4 I/O threads, which Redis runs while 8
+or more of its clients wait for a reply. In the cache container on 1 or 2
+CPUs of zen, `redis-benchmark` then gets under 3,000 GET/s, and with 7
+clients about 115,000. The server thus keeps 6 connections to Redis
+(`REDIS_MAX_CONN`). With 64, the stack gives about 8,000 requests per
+second, and Redis takes its whole CPU.
+
+For each `/api/*` request the edge sends `GET /_auth` with the
+`Authorization` of the request to `authsvc`, through `Upstream.send` of
+`std/http/proxy`. Where `authsvc` does not give 200, the edge answers 401
+with `{"error":"unauthorized"}`. Else it forwards the request to the server
+through `Upstream.forwardWith`, with the `X-User-Id` of `authsvc` in place of
+an `X-User-Id` of the client.
+
+The server serves `/public/baseline` and `/public/json/{count}` as
+`/baseline11` and `/json/{count}`. `GET /api/items/{id}` and `GET /api/me`
+(the user of `X-User-Id`) are cache-aside, with the key `item:{id}` or
+`user:{id}`:
+
+1. A `cache.Local` of `std/cache` for the items (1 s) and one for the users
+   (30 s). Each worker has its own map.
+2. The Redis of `REDIS_URL` through `std/redis`, with the same TTL.
+3. PostgreSQL. The JSON of the row goes in Redis and in the `cache.Local`.
+
+The response has `X-Cache: MISS` where its JSON came from PostgreSQL, and
+`X-Cache: HIT` else. `POST /api/items/{id}` updates the name, price and
+quantity of the item in PostgreSQL, removes `item:{id}` from Redis, then
+drops it from the `cache.Local`, and answers 204. The drop moves the epoch of
+the key, which every worker reads, so the entry of each worker becomes a
+miss.
+
 ## Profiles
 
 `sx/meta.json` subscribes to each profile that passes `./scripts/validate.sh sx`:
 `baseline`, `pipelined`, `limited-conn`, `async`, `latency-10k`, `latency-1m`,
 `json-comp`, `json-tls`, `8gbit`, `static-tls`, `baseline-h2`, `static-h2`,
-`baseline-h3`, `static-h3`, `baseline-h2c`, `json-h2c`, `unary-grpc`,
+`baseline-h3`, `static-h3`, `async-db`, `fortunes`, `gateway-64`,
+`gateway-h3`, `production-stack`, `baseline-h2c`, `json-h2c`, `unary-grpc`,
 `unary-grpc-tls`, `echo-ws`,
 `echo-ws-pipeline`, `echo-ws-limited`, `connections-1m` and
 `connections-1m-tls`.
@@ -106,7 +180,6 @@ These profiles are not subscribed:
 | Profile | Blocker |
 |---|---|
 | `connections-5m` | Reference-only in HttpArena: it runs only for the entries of its allowlist. |
-| `async-db`, `fortunes`, `gateway-64`, `gateway-h3`, `production-stack` | They need a Postgres client, templates and the compose stacks of HttpArena. |
 
 ## run-httparena-flow.sh
 
@@ -120,10 +193,11 @@ The script does these steps:
    toolbox, and each competitor image `httparena-<name>`, when the image is
    missing or `REBUILD_IMAGES=1`. A competitor that does not build is skipped,
    and the log says why.
-4. It builds the sx compiler (`zig build -Doptimize=ReleaseFast`, or the
-   compiler that `SX` names), compiles `sx/server.sx` with
-   `--cpu x86-64-v3 --self-contained --opt 3` for `x86_64-linux-gnu`, and builds
-   `httparena-sx` from `debian:bookworm-slim`.
+4. It builds SX from the Linux bootstrap or uses the compiler that `SX`
+   names. It compiles `sx/server.sx` with the checkout's library and
+   `--cpu x86-64-v3 --no-self-contained --lflags -static --opt 3` for
+   `x86_64-linux-gnu`. The static link lets `httparena-sx` run on
+   `debian:bookworm-slim` when the host uses a newer glibc.
 5. When `/proc/sys/net/ipv4/tcp_available_ulp` has no `tls`, it loads the
    kernel module that sx needs for Linux kTLS: it runs `modprobe tls` in a
    privileged container of the pinned `alpine` image `MODPROBE_IMAGE`.
@@ -175,6 +249,8 @@ takes the competitor rows from the result files of the last full run in
 | `SERVER_CPUS` | `0-7` | The cpuset of the server: 4 P-cores, 8 threads. |
 | `LOADGEN_CPUS` | `8-15` | The cpuset of the load generators (`GCANNON_CPUS`): 4 P-cores, 8 threads. |
 | `THREADS` | `8` | The load generator threads (`THREADS`, `H2THREADS`, `ASYNC_THREADS`). |
+| `DB_SERVER_CPUS`, `DB_LOADGEN_CPUS`, `DB_POSTGRES_CPUS` | `0-5`, `6-11`, `12-17` | The cpusets of the server, the load generator and Postgres in `async-db` and `fortunes`. |
+| `DB_THREADS` | `6` | The load generator threads of `async-db` and `fortunes`. |
 | `RUNS`, `DURATION` | `3`, `5s` | Each measurement keeps the best of `RUNS` runs of `DURATION`. |
 | `PROFILES` | the core profiles | A comma-separated list of the profiles to run. |
 | `HELD` | `0` | With `1`, the core profiles include `connections-1m-tls` and `connections-1m`. |
@@ -193,7 +269,7 @@ takes the competitor rows from the result files of the last full run in
 The core profiles are `baseline`, `limited-conn`, `json-comp`, `json-tls`,
 `8gbit`, `latency-10k`, `latency-1m`, `baseline-h2`, `static-h2`, `baseline-h2c`,
 `json-h2c`, `baseline-h3`, `static-h3`, `unary-grpc`, `unary-grpc-tls`, `echo-ws`, `echo-ws-pipeline`,
-`echo-ws-limited` and `async`. An entry runs only the profiles that its
+`echo-ws-limited`, `async-db`, `fortunes`, `gateway-64`, `gateway-h3`, `production-stack` and `async`. An entry runs only the profiles that its
 `meta.json` subscribes to.
 
 The competitors are `proa`, `cinatra`, `dusty-tuned`, `genhttp-ioxide`,
@@ -234,6 +310,12 @@ Without `sx-commit` the script stops before step 1.
   `validate.sh` publishes no port. The HttpArena scripts run in the toolbox
   (`docker exec`), so their probes reach the server on `localhost`. The
   toolbox reads the cgroup files of the host for the CPU time of each container.
+  The compose files of the gateway stacks and of the production-stack say
+  `network_mode: host`, and the script copies them into `frameworks/sx/` with
+  `network_mode: "container:sx-arena-net"`.
+- `scripts/lib/profiles.sh` gives the database profiles the CPUs 0 to 127.
+  The script gives `DB_SERVER_CPUS`, `DB_LOADGEN_CPUS`, `DB_POSTGRES_CPUS`
+  and `DB_THREADS` to the HttpArena scripts.
 - `benchmark.sh` starts its Postgres sidecar only when the run has a profile
   that needs it. The unedited script starts one for each entry that subscribes
   to `async-db` or `fortunes`, whatever profiles run. That start fails on zen,

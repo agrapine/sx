@@ -12,6 +12,7 @@ const Function = inst_mod.Function;
 const Module = mod_mod.Module;
 
 const lower = @import("../lower.zig");
+const ffi_objc = @import("../ffi_objc.zig");
 const lower_ffi = @import("ffi.zig");
 const Lowering = lower.Lowering;
 
@@ -68,19 +69,27 @@ pub fn findRuntimeMethodInChain(self: *Lowering, fcd: *const ast.RuntimeClassDec
 }
 
 /// The class method `Alias.method` names: one the runtime class the head
-/// `Alias` resolves to declares without `self: *Self`. A head that binds a
-/// value names no class.
+/// `Alias` resolves to declares without `self: *Self`, or one an `extends =`
+/// ancestor of an Obj-C class declares. `fcd` is the head's class, the class
+/// the call goes to and the one `Self` in the method's signature names. A
+/// Java constructor is not inherited, so a JNI class has only its own class
+/// methods. A head that binds a value names no class.
 pub fn findRuntimeClassMethod(self: *Lowering, head: *const Node, method_name: []const u8) ?struct { fcd: *const ast.RuntimeClassDecl, method: ast.RuntimeMethodDecl } {
     if (self.callResolver().objectIsValue(head)) return null;
     const fcd = switch (self.staticStructHead(head)) {
         .resolved => |ty| self.program_index.runtimeClassOf(ty) orelse return null,
         .ambiguous, .not_visible, .none => return null,
     };
-    for (fcd.members) |m| switch (m) {
-        .method => |md| if (md.is_static and std.mem.eql(u8, md.name, method_name)) return .{ .fcd = fcd, .method = md },
-        else => {},
-    };
-    return null;
+    var current = fcd;
+    while (true) {
+        for (current.members) |m| switch (m) {
+            .method => |md| if (md.is_static and std.mem.eql(u8, md.name, method_name)) return .{ .fcd = fcd, .method = md },
+            else => {},
+        };
+        if (fcd.runtime != .objc_class) return null;
+        const parent = lower_ffi.extendsAlias(current.members) orelse return null;
+        current = self.program_index.lookup(.runtime_class, parent) orelse return null;
+    }
 }
 
 /// Walk the `extends =` chain looking for a `@ObjcProperty` field by
@@ -356,14 +365,10 @@ pub fn emitObjcDefinedClassPropertyImps(self: *Lowering, fcd: *const ast.Runtime
     }
     const fidx = field_idx orelse return;
     const field_ty = self.resolveType(field.field_type);
-
-    // Validate modifiers + resolve ARC kind. Side-effect: emits diagnostics
-    // for typos, weak-on-non-object, ambiguous *void, etc. The setter/getter
-    // emit bare load/store; the kind is not wired to ARC ops.
-    _ = self.objc().objcPropertyKind(field);
+    const kind = self.objc().objcPropertyKind(field) orelse return;
 
     // (1) Getter: __<Cls>_<field>_imp
-    self.emitObjcDefinedPropertyGetter(fcd, field, state_ty, fidx, field_ty);
+    self.emitObjcDefinedPropertyGetter(fcd, field, state_ty, fidx, field_ty, kind);
 
     // (2) Setter — skipped for `readonly`.
     var is_readonly = false;
@@ -374,7 +379,7 @@ pub fn emitObjcDefinedClassPropertyImps(self: *Lowering, fcd: *const ast.Runtime
         }
     }
     if (!is_readonly) {
-        self.emitObjcDefinedPropertySetter(fcd, field, state_ty, fidx, field_ty);
+        self.emitObjcDefinedPropertySetter(fcd, field, state_ty, fidx, field_ty, kind);
     }
 
     // (3) Register in the cache's methods slice. Both IMPs use the
@@ -383,7 +388,7 @@ pub fn emitObjcDefinedClassPropertyImps(self: *Lowering, fcd: *const ast.Runtime
     self.registerObjcDefinedPropertyMethodEntries(fcd, field, field_ty, is_readonly);
 }
 
-pub fn emitObjcDefinedPropertyGetter(self: *Lowering, fcd: *const ast.RuntimeClassDecl, field: ast.RuntimeFieldDecl, state_ty: TypeId, fidx: u32, field_ty: TypeId) void {
+pub fn emitObjcDefinedPropertyGetter(self: *Lowering, fcd: *const ast.RuntimeClassDecl, field: ast.RuntimeFieldDecl, state_ty: TypeId, fidx: u32, field_ty: TypeId, kind: ffi_objc.ObjcPropertyKind) void {
     const saved_cursor = self.builder.cursor;
     defer {
         self.builder.restoreCursor(saved_cursor);
@@ -426,7 +431,6 @@ pub fn emitObjcDefinedPropertyGetter(self: *Lowering, fcd: *const ast.RuntimeCla
     // Weak fields go through objc_loadWeakRetained + objc_autorelease for
     // race-safe reads. The bare-load path (strong/copy/assign) is the common
     // case and reads the slot directly.
-    const kind = self.objc().objcPropertyKind(field);
     if (kind == .weak) {
         self.ensureArcRuntimeDecls();
         const load_weak_fid = self.ensureCRuntimeDecl("objc_loadWeakRetained", &.{ptr_void}, ptr_void);
@@ -458,7 +462,7 @@ pub fn emitObjcDefinedPropertyGetter(self: *Lowering, fcd: *const ast.RuntimeCla
     self.builder.finalize();
 }
 
-pub fn emitObjcDefinedPropertySetter(self: *Lowering, fcd: *const ast.RuntimeClassDecl, field: ast.RuntimeFieldDecl, state_ty: TypeId, fidx: u32, field_ty: TypeId) void {
+pub fn emitObjcDefinedPropertySetter(self: *Lowering, fcd: *const ast.RuntimeClassDecl, field: ast.RuntimeFieldDecl, state_ty: TypeId, fidx: u32, field_ty: TypeId, kind: ffi_objc.ObjcPropertyKind) void {
     const saved_cursor = self.builder.cursor;
     defer {
         self.builder.restoreCursor(saved_cursor);
@@ -508,7 +512,6 @@ pub fn emitObjcDefinedPropertySetter(self: *Lowering, fcd: *const ast.RuntimeCla
     const field_addr = self.builder.emit(.{ .struct_gep = .{ .base = state_ptr, .field_index = fidx, .base_type = state_ty } }, self.module.types.ptrTo(field_ty));
 
     // The ARC ops emitted follow the property's modifier kind.
-    const kind = self.objc().objcPropertyKind(field);
     switch (kind) {
         .assign => {
             // Primitives or explicit assign: bare store, no ARC.
@@ -563,7 +566,7 @@ pub fn emitObjcDefinedPropertySetter(self: *Lowering, fcd: *const ast.RuntimeCla
                 .recv = val_ref,
                 .sel = sel_copy,
                 .args = copy_args,
-            } }, ptr_void);
+            } }, field_ty);
 
             const old_val = self.builder.load(field_addr, field_ty);
             self.builder.store(field_addr, copied);
@@ -828,7 +831,7 @@ fn dispatchAllocator(
     const saved = self.current_ctx_ref;
     defer self.current_ctx_ref = saved;
     self.current_ctx_ref = ctx_addr;
-    const cs = self.builder.current_span;
+    const cs = self.builder.currentSpan();
     const out = self.emitProtocolDispatch(allocator, alloc_ty, pd, method, args, .{ .start = cs.start, .end = cs.end });
     return if (out == Ref.none) null else out;
 }
@@ -1134,7 +1137,7 @@ pub fn emitObjcDefinedClassDeallocImp(self: *Lowering, fcd: *const ast.RuntimeCl
                 }
                 const fidx = pfidx orelse continue;
                 const field_ty = self.resolveType(f.field_type);
-                const kind = self.objc().objcPropertyKind(f);
+                const kind = self.objc().objcPropertyKind(f) orelse continue;
 
                 switch (kind) {
                     .assign => {}, // no ARC ops

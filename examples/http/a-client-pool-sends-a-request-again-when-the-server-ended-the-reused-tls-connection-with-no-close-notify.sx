@@ -1,0 +1,137 @@
+// An `http.ClientPool` sends a request again on a new connection when the
+// keep-alive TLS connection that it reused ends with no close_notify before
+// any byte of the response. The server serves a GET, then ends that
+// connection with a FIN of its socket and no close_notify. The POST that the
+// pool sends on the reused connection reads the end of the stream, and the
+// pool sends the POST again on a new connection.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+tls :: @import "modules/std/http/tls.sx";
+
+CERT :: "library/modules/std/http/testdata/tls-transport/cert.pem";
+KEY  :: "library/modules/std/http/testdata/tls-transport/key.pem";
+
+Shared :: struct {
+    acceptor: *tls.Server;
+    lfd: i32;
+    // The client read the response to the GET.
+    read: i64 = 0;
+    // The server ended the connection of the GET.
+    ended: i64 = 0;
+    // The connections the server accepted.
+    accepted: i64 = 0;
+}
+
+// A connection that the server accepted, after its TLS handshake.
+Peer :: struct {
+    fd: i32;
+    session: http.TlsConn;
+}
+
+acceptPeer :: (s: *Shared) -> ?Peer {
+    fd := socket.accept(s.lfd) catch { return null; };
+    _ := @atomicFetchAdd(i64, *s.accepted, 1, .acqRel);
+    if !socket.setNoSigpipe(fd) or !socket.setIoTimeout(fd, 5000) { c.close(fd); return null; }
+    session := s.acceptor.accept(fd) ?? { c.close(fd); return null; };
+    if session.handshake() != http.TlsStep.Done {
+        session.close();
+        c.close(fd);
+        return null;
+    }
+    return Peer{ fd = fd, session = session };
+}
+
+endPeer :: (p: Peer) {
+    p.session.close();
+    c.close(p.fd);
+}
+
+// Reads from `p` until the bytes read end with `tail`.
+readUntil :: (p: Peer, tail: string) -> bool {
+    buf : [2048]u8 = ---;
+    n : i64 = 0;
+    while n < 2048 {
+        got, step := p.session.read(*buf[n], 2048 - n);
+        if step != http.TlsStep.Done { return false; }
+        n += got;
+        if n >= tail.len {
+            last := string{ ptr = *buf[n - tail.len], len = tail.len };
+            if last == tail { return true; }
+        }
+    }
+    return false;
+}
+
+writeAll :: (p: Peer, s: string) -> bool {
+    at : i64 = 0;
+    while at < s.len {
+        n, step := p.session.write(*s.ptr[at], s.len - at);
+        if step != http.TlsStep.Done { return false; }
+        at += n;
+    }
+    return true;
+}
+
+serve :: (arg: *void) -> *void @abi(.c) {
+    s : *Shared = arg;
+    first := acceptPeer(s) ?? { return null; };
+    defer endPeer(first);
+    if !readUntil(first, "\r\n\r\n") or !writeAll(first, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}") { return null; }
+    while @atomicLoad(i64, *s.read, .acquire) == 0 { c.usleep(1000); }
+    // The socket stays open: the close_notify of `endPeer` finds its sending
+    // side shut, and the peer reads no reset.
+    socket.shutdown(first.fd, socket.SHUT_WR);
+    @atomicStore(i64, *s.ended, 1, .release);
+    second := acceptPeer(s) ?? { return null; };
+    if readUntil(second, "\r\n\r\n{}") {
+        writeAll(second, "HTTP/1.1 201 Created\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+    }
+    endPeer(second);
+    return null;
+}
+
+// Opens and closes a connection to the server when it waits to accept a
+// connection that the pool did not make, so that its thread returns.
+release :: (s: *Shared, addr: *socket.SockAddr) {
+    if @atomicLoad(i64, *s.accepted, .acquire) >= 2 { return; }
+    poke := socket.connect(addr) catch { return; };
+    c.close(poke);
+}
+
+main :: () -> i32 {
+    acceptor := tls.Server.fromFiles(CERT, KEY) catch |e| { print("server setup: {}\n", e); return 1; };
+    defer acceptor.deinit();
+    client := tls.Client.init(.caFile{CERT}) catch |e| { print("client setup: {}\n", e); return 1; };
+    defer client.deinit();
+
+    lfd := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+    defer c.close(lfd);
+    addr := socket.sockaddrIn(0, 0x0100007F);
+    if socket.bind(lfd, *addr, @sizeOf(socket.SockAddr) as u32) != 0 or socket.listen(lfd, 4) != 0 { print("no listener\n"); return 1; }
+    port := socket.localPort(lfd) ?? { print("no port\n"); return 1; };
+    addr = socket.sockaddrIn(port, 0x0100007F);
+    shared : Shared = .{ acceptor = acceptor, lfd = lfd };
+    server := thread.Thread.spawn(serve, *shared) catch { print("no server thread\n"); return 1; };
+    defer server.join();
+
+    opts : http.ClientOpts = .{ connectTimeoutMs = 5000, ioTimeoutMs = 5000, tlsHost = "client-transport.test" };
+    opts.tls = client;
+    pool := http.ClientPool.init(opts);
+    defer pool.close();
+    url := format("https://127.0.0.1:{}/x", port);
+    defer mem.free(context.allocator, url);
+    defer release(*shared, *addr);
+
+    g, ge := pool.fetch("GET", url, "", .bytes{""});
+    @atomicStore(i64, *shared.read, 1, .release);
+    if ge { print("GET: {}\n", ge); return 0; }
+    print("GET: {}\n", g.status);
+    g.deinit();
+    while @atomicLoad(i64, *shared.ended, .acquire) == 0 { c.usleep(1000); }
+    p, pe := pool.fetch("POST", url, "", .bytes{"{}"});
+    if pe { print("POST: {}\n", pe); return 0; }
+    print("POST: {}\n", p.status);
+    p.deinit();
+    print("connections: {}\n", @atomicLoad(i64, *shared.accepted, .acquire));
+    0
+}

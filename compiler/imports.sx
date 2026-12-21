@@ -1,0 +1,1164 @@
+// Self-hosted import path resolver and cycle-safe AST module graph loader.
+
+@import "compiler/cimport.sx";
+
+imports :: scope {
+    @import "modules/std.sx";
+    @import "modules/std/slice.sx";
+    @import "compiler/frontend/token.sx";
+    @import "compiler/diagnostic.sx";
+    @import "compiler/frontend/ast.sx";
+    @import "compiler/frontend/parser.sx";
+    @import "compiler/cpu_features.sx";
+    @import "compiler/ir/types.sx";
+    @import "compiler/backend/llvm/target.sx";
+
+    TargetInfo :: struct {
+        os: llvm_target.Os;
+        arch: llvm_target.Arch;
+        pointerSize: u8;
+        isSimulator: bool = false;
+        isTest: bool = false;
+        errorTraces: bool = false;
+        safety: bool = false;
+        triple: string;
+        cpuProfile: u32;
+        cpuFeatures: []llvm_target.TargetFeature = .[];
+        sysroot: ?string = null;
+        zigLibc: ?cimport.ZigLibc = null;
+    }
+
+    // The result borrows the feature list of `tgt`.
+    targetFromLlvm :: (tgt: *llvm_target.TargetInfo) -> TargetInfo {
+        return TargetInfo{
+            os = tgt.os,
+            arch = tgt.arch,
+            pointerSize = tgt.pointerSize,
+            isSimulator = tgt.isSimulator,
+            triple = tgt.triple,
+            cpuProfile = tgt.cpuProfile,
+            cpuFeatures = tgt.targetFeatures.items,
+            sysroot = tgt.sysroot,
+        };
+    }
+
+    private DARWIN_DIRENT_NAME_OFF : i64 : 21;
+
+    inline if @host.os != .linux {
+        inline if @host.os == .macos and @host.arch == .x86_64 {
+            private cOpendir :: (path: [*:0]u8) -> ?*void @extern(c.libc, "opendir$INODE64");
+            private cReaddir :: (dir: *void) -> ?[*]u8 @extern(c.libc, "readdir$INODE64");
+        } else {
+            private cOpendir :: (path: [*:0]u8) -> ?*void @extern(c.libc, "opendir");
+            private cReaddir :: (dir: *void) -> ?[*]u8 @extern(c.libc, "readdir");
+        }
+        private cClosedir :: (dir: *void) -> i32 @extern(c.libc, "closedir");
+        private cGetcwd :: (buf: [*]u8, size: usize) -> ?[*]u8 @extern(c.libc, "getcwd");
+    }
+
+    dirName :: (path: string) -> string {
+        return cimport.dirName(path);
+    }
+
+    joinPath :: (a: string, b: string) -> string {
+        return cimport.joinPath(a, b);
+    }
+
+    lexicalNormalize :: (path: string) -> string {
+        return cimport.lexicalNormalize(path);
+    }
+
+    private strLess :: (a: string, b: string) -> bool {
+        n := if a.len < b.len then a.len else b.len;
+        i : i64 = 0;
+        while i < n {
+            if a[i] != b[i] { return a[i] < b[i]; }
+            i += 1;
+        }
+        return a.len < b.len;
+    }
+
+    private sortStrings :: (items: []string) {
+        i : i64 = 1;
+        while i < items.len {
+            key := items[i];
+            j := i;
+            while j > 0 and strLess(key, items[j - 1]) {
+                items[j] = items[j - 1];
+                j -= 1;
+            }
+            items[j] = key;
+            i += 1;
+        }
+    }
+
+    getCwd :: () -> ?string {
+        buf := mem.alloc(context.allocator, u8, 4096);
+        defer mem.free(context.allocator, buf);
+        inline if @host.os == .linux {
+            cwdNum : i64 = 17;
+            inline if @host.arch == .x86_64 { cwdNum = 79; }
+            rc := cimport.linuxSyscall(cwdNum, @reinterpret(usize, buf.ptr) as i64, 4096, 0, 0, 0, 0);
+            if rc <= 0 { return null; }
+        } else {
+            _ = cGetcwd(buf.ptr, 4096) ?? return null;
+        }
+        n : i64 = 0;
+        while n < 4096 and buf[n] != 0 { n += 1; }
+        if n == 0 { return null; }
+        return lexicalNormalize(buf[0..n]);
+    }
+
+    canonicalizePath :: (path: string, cwd: ?string) -> string {
+        norm := lexicalNormalize(path);
+        if norm.len > 0 and norm[0] == '/' {
+            if normCwd := cwd {
+                if slice.equal(norm, normCwd) {
+                    return ".";
+                }
+                if slice.equal(normCwd, "/") {
+                    if norm.len > 1 {
+                        return mem.clone(context.allocator, norm[1..norm.len]);
+                    }
+                } else if normCwd.len > 0 and norm.len > normCwd.len and slice.equal(norm[0..normCwd.len], normCwd) and norm[normCwd.len] == '/' {
+                    return mem.clone(context.allocator, norm[normCwd.len + 1..norm.len]);
+                }
+            }
+        }
+        return norm;
+    }
+
+    isDir :: (path: string) -> bool {
+        if path.len == 0 { return false; }
+        z := mem.cloneZ(context.allocator, path);
+        defer mem.free(context.allocator, z);
+        inline if @host.os == .linux {
+            openNum : i64 = 56;
+            oDir : i64 = 0x4000;
+            inline if @host.arch == .x86_64 {
+                openNum = 257;
+                oDir = 0x10000;
+            }
+            fd := cimport.linuxSyscall(openNum, cimport.AT_FDCWD, @reinterpret(usize, z.ptr) as i64, oDir, 0, 0, 0);
+            if fd < 0 { return false; }
+            cimport.closeRawFd(fd as i32);
+            return true;
+        } else {
+            dp := cOpendir(z) ?? return false;
+            _ = cClosedir(dp);
+            return true;
+        }
+    }
+
+    isRegularFile :: (path: string) -> bool {
+        if path.len == 0 { return false; }
+        return !isDir(path) and cimport.fileExists(path);
+    }
+
+    private listDirSxFiles :: (dirPath: string, cwd: ?string) -> ?List(string) {
+        z := mem.cloneZ(context.allocator, dirPath);
+        defer mem.free(context.allocator, z);
+        out := List(string).withCapacity(16);
+        inline if @host.os == .linux {
+            openNum : i64 = 56;
+            dentsNum : i64 = 61;
+            oDir : i64 = 0x4000;
+            inline if @host.arch == .x86_64 {
+                openNum = 257;
+                dentsNum = 217;
+                oDir = 0x10000;
+            }
+            fd := cimport.linuxSyscall(openNum, cimport.AT_FDCWD, @reinterpret(usize, z.ptr) as i64, oDir, 0, 0, 0);
+            if fd < 0 {
+                out.deinit();
+                return null;
+            }
+            defer cimport.closeRawFd(fd as i32);
+
+            buf := mem.alloc(context.allocator, u8, 8192);
+            defer mem.free(context.allocator, buf);
+            while true {
+                nread := cimport.linuxSyscall(dentsNum, fd, @reinterpret(usize, buf.ptr) as i64, 8192, 0, 0, 0);
+                if nread <= 0 { break; }
+                pos : i64 = 0;
+                while pos + 19 < nread {
+                    recLen := (buf[pos + 16] as i64) | ((buf[pos + 17] as i64) << 8);
+                    if recLen <= 0 or pos + recLen > nread { break; }
+                    nameStart := pos + 19;
+                    nameEnd := nameStart;
+                    while nameEnd < pos + recLen and buf[nameEnd] != 0 { nameEnd += 1; }
+                    nm := buf[nameStart..nameEnd];
+                    if nm.len > 3 and slice.equal(nm[nm.len - 3..nm.len], ".sx") {
+                        child := canonicalizePath(joinPath(dirPath, nm), cwd);
+                        if isRegularFile(child) {
+                            out.append(child);
+                        }
+                    }
+                    pos += recLen;
+                }
+            }
+        } else {
+            dp := cOpendir(z) ?? {
+                out.deinit();
+                return null;
+            };
+            defer { _ = cClosedir(dp); }
+            while true {
+                ent := cReaddir(dp) ?? break;
+                namePtr := *ent[DARWIN_DIRENT_NAME_OFF];
+                nlen : i64 = 0;
+                while namePtr[nlen] != 0 { nlen += 1; }
+                nm := string{ ptr = namePtr, len = nlen };
+                if nm.len > 3 and slice.equal(nm[nm.len - 3..nm.len], ".sx") {
+                    child := canonicalizePath(joinPath(dirPath, nm), cwd);
+                    if isRegularFile(child) {
+                        out.append(child);
+                    }
+                }
+            }
+        }
+        sortStrings(out.items);
+        return out;
+    }
+
+    HostError :: struct {
+        nid: ast.NodeId;
+        msg: string;
+    }
+
+    HostVal :: enum {
+        unknown;
+        bool_v: bool;
+        int_v: i64;
+        tag_v: string;
+        os_tag: string;
+        arch_tag: string;
+        cpu: ?string;
+        err: HostError;
+    }
+
+    isValidHostCpuFeature :: (arch: string, feat: string) -> bool {
+        return cpu_features.isValidHostFeature(arch, feat);
+    }
+
+    hostCpuBaselineHas :: (target: TargetInfo, arch: string, feat: string) -> bool {
+        featArch := cpu_features.archFromName(arch) ?? return false;
+        idx := cpu_features.lookupIndex(featArch, feat) ?? return false;
+        return llvm_target.baselineHasFeatureIndex(target.arch, target.cpuProfile, target.cpuFeatures, idx as u16);
+    }
+
+    HostEnumDecl :: struct {
+        modId: u32;
+        nodeId: ast.NodeId;
+    }
+
+    isTargetEnumVariant :: (graph: ?*ProgramGraph, enumName: string, variant: string) -> bool {
+        if g := graph {
+            if has := g.hostEnumHasVariant(enumName, variant) {
+                return has;
+            }
+        }
+        return true;
+    }
+
+    extractTargetArmTag :: (tree: *ast.Ast, nid: ast.NodeId, wantEnum: string) -> ?string {
+        nd := tree.nodes.items[nid].data;
+        match nd {
+            case .enum_literal: |name| return name;
+            case .field_access: |idx| {
+                fa := tree.fieldAccesses.items[idx];
+                match tree.nodes.items[fa.object].data {
+                    case .field_access: |iIdx| {
+                        ifa := tree.fieldAccesses.items[iIdx];
+                        if slice.equal(ifa.field, wantEnum) {
+                            match tree.nodes.items[ifa.object].data {
+                                case .identifier: |rid| {
+                                    if slice.equal(tree.identifiers.items[rid].name, "target") {
+                                        return fa.field;
+                                    }
+                                }
+                                else: {}
+                            }
+                        }
+                    }
+                    else: {}
+                }
+                return null;
+            }
+            else: return null;
+        }
+    }
+
+    hostField :: (target: TargetInfo, name: string, nid: ast.NodeId) -> HostVal {
+        if slice.equal(name, "os") { return .os_tag(llvm_target.osName(target.os)); }
+        if slice.equal(name, "arch") { return .arch_tag(llvm_target.archName(target.arch)); }
+        if slice.equal(name, "pointerSize") { return .int_v(target.pointerSize); }
+        if slice.equal(name, "isTest") { return .bool_v(target.isTest); }
+        if slice.equal(name, "isSimulator") { return .bool_v(target.isSimulator); }
+        if slice.equal(name, "errorTraces") { return .bool_v(target.errorTraces); }
+        if slice.equal(name, "safety") { return .bool_v(target.safety); }
+        if slice.equal(name, "cpu") { return .cpu(null); }
+        return .err(HostError{ nid = nid, msg = concat("'@host' has no field '", concat(name, "'")) });
+    }
+
+    evalHostExpr :: (graph: ?*ProgramGraph, tree: *ast.Ast, nid: ast.NodeId, target: TargetInfo) -> HostVal {
+        nd := tree.nodes.items[nid].data;
+        match nd {
+            case .bool_literal: |b| return .bool_v(b);
+            case .int_literal: |idx| return .int_v(tree.intLiterals.items[idx].value as i64);
+            case .enum_literal: |name| return .tag_v(name);
+            case .field_access: |idx| {
+                fa := tree.fieldAccesses.items[idx];
+                objNd := tree.nodes.items[fa.object].data;
+                match objNd {
+                    case .identifier: |idIdx| {
+                        idn := tree.identifiers.items[idIdx].name;
+                        if slice.equal(idn, "@host") {
+                            return hostField(target, fa.field, nid);
+                        }
+                    }
+                    case .field_access: |innerIdx| {
+                        inner := tree.fieldAccesses.items[innerIdx];
+                        rootNd := tree.nodes.items[inner.object].data;
+                        match rootNd {
+                            case .identifier: |idIdx| {
+                                if slice.equal(tree.identifiers.items[idIdx].name, "@host") and slice.equal(inner.field, "cpu") {
+                                    if cpu_features.archFromName(fa.field) == null {
+                                        return .err(HostError{ nid = nid, msg = concat("'@host.cpu' has no field '", concat(fa.field, "'")) });
+                                    }
+                                    return .cpu(fa.field);
+                                }
+                            }
+                            case .field_access: |rIdx| {
+                                rfa := tree.fieldAccesses.items[rIdx];
+                                rObj := tree.nodes.items[rfa.object].data;
+                                match rObj {
+                                    case .identifier: |idIdx| {
+                                        if slice.equal(tree.identifiers.items[idIdx].name, "@host") and slice.equal(rfa.field, "cpu") {
+                                            if cpu_features.archFromName(inner.field) == null {
+                                                return .err(HostError{ nid = fa.object, msg = concat("'@host.cpu' has no field '", concat(inner.field, "'")) });
+                                            }
+                                            if !isValidHostCpuFeature(inner.field, fa.field) {
+                                                return .err(HostError{ nid = nid, msg = concat("'@host.cpu.", concat(inner.field, concat("' has no field '", concat(fa.field, "'")))) });
+                                            }
+                                            return .bool_v(hostCpuBaselineHas(target, inner.field, fa.field));
+                                        }
+                                    }
+                                    else: {}
+                                }
+                            }
+                            else: {}
+                        }
+                    }
+                    else: {}
+                }
+                return .unknown;
+            }
+            case .unary_op: |idx| {
+                uo := tree.unaryOps.items[idx];
+                if uo.op == .not_op {
+                    v := evalHostExpr(graph, tree, uo.operand, target);
+                    match v {
+                        case .err: |m| return .err(m);
+                        case .bool_v: |b| return .bool_v(!b);
+                        else: return .unknown;
+                    }
+                }
+                return .unknown;
+            }
+            case .binary_op: |idx| {
+                bo := tree.binaryOps.items[idx];
+                lv := evalHostExpr(graph, tree, bo.lhs, target);
+                rv := evalHostExpr(graph, tree, bo.rhs, target);
+                match lv {
+                    case .err: |m| return .err(m);
+                    else: {}
+                }
+                match rv {
+                    case .err: |m| return .err(m);
+                    else: {}
+                }
+                if bo.op == .and_op {
+                    match lv {
+                        case .bool_v: |lb| {
+                            if !lb { return .bool_v(false); }
+                            match rv {
+                                case .bool_v: |rb| return .bool_v(rb);
+                                else: return .unknown;
+                            }
+                        }
+                        else: return .unknown;
+                    }
+                }
+                if bo.op == .or_op {
+                    match lv {
+                        case .bool_v: |lb| {
+                            if lb { return .bool_v(true); }
+                            match rv {
+                                case .bool_v: |rb| return .bool_v(rb);
+                                else: return .unknown;
+                            }
+                        }
+                        else: return .unknown;
+                    }
+                }
+                if bo.op == .eq or bo.op == .neq {
+                    match lv {
+                        case .os_tag: |ls| {
+                            if rs := extractTargetArmTag(tree, bo.rhs, "OperatingSystem") {
+                                if !isTargetEnumVariant(graph, "OperatingSystem", rs) {
+                                    return .unknown;
+                                }
+                                eq := slice.equal(ls, rs);
+                                return .bool_v(if bo.op == .eq then eq else !eq);
+                            }
+                        }
+                        case .arch_tag: |ls| {
+                            if rs := extractTargetArmTag(tree, bo.rhs, "Architecture") {
+                                if !isTargetEnumVariant(graph, "Architecture", rs) {
+                                    return .unknown;
+                                }
+                                eq := slice.equal(ls, rs);
+                                return .bool_v(if bo.op == .eq then eq else !eq);
+                            }
+                        }
+                        else: {}
+                    }
+                    match rv {
+                        case .os_tag: |rs| {
+                            if ls := extractTargetArmTag(tree, bo.lhs, "OperatingSystem") {
+                                if !isTargetEnumVariant(graph, "OperatingSystem", ls) {
+                                    return .unknown;
+                                }
+                                eq := slice.equal(ls, rs);
+                                return .bool_v(if bo.op == .eq then eq else !eq);
+                            }
+                        }
+                        case .arch_tag: |rs| {
+                            if ls := extractTargetArmTag(tree, bo.lhs, "Architecture") {
+                                if !isTargetEnumVariant(graph, "Architecture", ls) {
+                                    return .unknown;
+                                }
+                                eq := slice.equal(ls, rs);
+                                return .bool_v(if bo.op == .eq then eq else !eq);
+                            }
+                        }
+                        else: {}
+                    }
+                    eqRes : ?bool = null;
+                    match lv {
+                        case .os_tag: |ls| {
+                            match rv {
+                                case .os_tag: |rs| { eqRes = slice.equal(ls, rs); }
+                                else: {}
+                            }
+                        }
+                        case .arch_tag: |ls| {
+                            match rv {
+                                case .arch_tag: |rs| { eqRes = slice.equal(ls, rs); }
+                                else: {}
+                            }
+                        }
+                        case .tag_v: |ls| {
+                            match rv {
+                                case .tag_v: |rs| { eqRes = slice.equal(ls, rs); }
+                                else: {}
+                            }
+                        }
+                        case .int_v: |li| {
+                            match rv {
+                                case .int_v: |ri| { eqRes = li == ri; }
+                                else: {}
+                            }
+                        }
+                        case .bool_v: |lb| {
+                            match rv {
+                                case .bool_v: |rb| { eqRes = lb == rb; }
+                                else: {}
+                            }
+                        }
+                        else: {}
+                    }
+                    if eq := eqRes {
+                        return .bool_v(if bo.op == .eq then eq else !eq);
+                    }
+                }
+                return .unknown;
+            }
+            else: return .unknown;
+        }
+    }
+
+    validateHostMatchPattern :: (graph: ?*ProgramGraph, tree: *ast.Ast, subj: HostVal, patId: ast.NodeId) -> ?string {
+        match subj {
+            case .os_tag: |_| {
+                if rs := extractTargetArmTag(tree, patId, "OperatingSystem") {
+                    if isTargetEnumVariant(graph, "OperatingSystem", rs) {
+                        return null;
+                    }
+                }
+                return "this arm names no variant of 'target.OperatingSystem'";
+            }
+            case .arch_tag: |_| {
+                if rs := extractTargetArmTag(tree, patId, "Architecture") {
+                    if isTargetEnumVariant(graph, "Architecture", rs) {
+                        return null;
+                    }
+                }
+                return "this arm names no variant of 'target.Architecture'";
+            }
+            else: return null;
+        }
+    }
+
+    hostMatchHit :: (graph: ?*ProgramGraph, tree: *ast.Ast, subj: HostVal, patId: ast.NodeId, target: TargetInfo) -> bool {
+        match subj {
+            case .os_tag: |s| {
+                if p := extractTargetArmTag(tree, patId, "OperatingSystem") {
+                    return isTargetEnumVariant(graph, "OperatingSystem", p) and slice.equal(s, p);
+                }
+                return false;
+            }
+            case .arch_tag: |s| {
+                if p := extractTargetArmTag(tree, patId, "Architecture") {
+                    return isTargetEnumVariant(graph, "Architecture", p) and slice.equal(s, p);
+                }
+                return false;
+            }
+            case .tag_v: |s| {
+                pVal := evalHostExpr(graph, tree, patId, target);
+                match pVal {
+                    case .tag_v: |p| return slice.equal(s, p);
+                    else: return false;
+                }
+            }
+            case .int_v: |s| {
+                pVal := evalHostExpr(graph, tree, patId, target);
+                match pVal {
+                    case .int_v: |p| return s == p;
+                    else: return false;
+                }
+            }
+            case .bool_v: |s| {
+                pVal := evalHostExpr(graph, tree, patId, target);
+                match pVal {
+                    case .bool_v: |p| return s == p;
+                    else: return false;
+                }
+            }
+            else: return false;
+        }
+    }
+
+    ParsedModule :: struct {
+        id: u32 = 0;
+        path: string = "";
+        source: string = "";
+        tree: ast.Ast = .{};
+        root: ast.NodeId = 0;
+        // Parallel to `tree.importDecls`: resolved target module lists and resolved flags.
+        importTargetLists: List(List(u32)) = .{};
+        importResolved: List(bool) = .{};
+        // Parallel to `tree.cImportDecls`: index into `ProgramGraph.cImportUnits`.
+        cImportUnits: List(?u32) = .{};
+    }
+
+    fileExists :: (path: string) -> bool {
+        return cimport.fileExists(path);
+    }
+
+    readEnv :: (name: string) -> ?string {
+        return cimport.readEnv(name);
+    }
+
+    ProgramGraph :: struct {
+        singleLineDiagnostics: bool = false;
+        target: TargetInfo;
+        cwd: ?string = null;
+        stdlibPaths: List(string) = .{};
+        modules: List(ParsedModule) = .{};
+        pathToId: ir_types.StrMap = .{};
+        cImportUnits: List(cimport.CImportUnit) = .{};
+        autoBuildModId: ?u32 = null;
+        testTargetFiles: List(string) = .{};
+        warnings: List(u8) = .{};
+        tmpSeq: i64 = 0;
+        errMsg: ?string = null;
+
+        isTestTargetFile :: (self: *ProgramGraph, path: string) -> bool {
+            if self.testTargetFiles.len == 0 { return true; }
+            norm := canonicalizePath(path, self.cwd);
+            i : i64 = 0;
+            while i < self.testTargetFiles.len {
+                if slice.equal(norm, self.testTargetFiles.items[i]) {
+                    return true;
+                }
+                i += 1;
+            }
+            return false;
+        }
+
+        appendDiagAtSpan :: (self: *ProgramGraph, buf: *List(u8), modId: u32, sp: token.Span, level: string, msg: string) {
+            m : *ParsedModule = *self.modules.items[modId];
+            if self.singleLineDiagnostics {
+                diagnostic.appendLine(buf, level, msg, m.path, m.source, sp.start);
+            } else {
+                diagnostic.appendExcerpt(buf, level, msg, m.path, m.source, sp.start, sp.end());
+            }
+        }
+
+        errorAt :: (self: *ProgramGraph, modId: u32, nid: ast.NodeId, msg: string) -> string {
+            sp := self.modules.items[modId].tree.nodes.items[nid].span;
+            buf := List(u8).withCapacity(self.modules.items[modId].path.len + msg.len + 128);
+            self.appendDiagAtSpan(*buf, modId, sp, "error", msg);
+            return buf.items;
+        }
+
+        setErr :: (self: *ProgramGraph, msg: string) {
+            if self.errMsg == null {
+                self.errMsg = msg;
+            }
+        }
+
+        ensureCImportUnit :: (self: *ProgramGraph, modId: u32, nid: ast.NodeId, cImportIdx: u32) -> ?u32 {
+            if existing := self.modules.items[modId].cImportUnits.items[cImportIdx] {
+                return existing;
+            }
+            mod : *ParsedModule = *self.modules.items[modId];
+            ci := mod.tree.cImportDecls.items[cImportIdx];
+            sp := mod.tree.nodes.items[nid].span;
+            baseDir := dirName(mod.path);
+
+            includes := List(string).withCapacity(ci.includes.len as i64);
+            ii : u32 = 0;
+            while ii < ci.includes.len {
+                raw := mod.tree.strings.items[ci.includes.start + ii];
+                resolved := self.resolvePath(baseDir, raw) ?? mem.clone(context.allocator, raw);
+                includes.append(resolved);
+                ii += 1;
+            }
+
+            sources := List(string).withCapacity(ci.sources.len as i64);
+            si : u32 = 0;
+            while si < ci.sources.len {
+                raw := mod.tree.strings.items[ci.sources.start + si];
+                resolved := self.resolvePath(baseDir, raw) ?? mem.clone(context.allocator, raw);
+                sources.append(resolved);
+                si += 1;
+            }
+
+            defines := List(string).withCapacity(ci.defines.len as i64);
+            di : u32 = 0;
+            while di < ci.defines.len {
+                defines.append(mod.tree.strings.items[ci.defines.start + di]);
+                di += 1;
+            }
+
+            flags := List(string).withCapacity(ci.flags.len as i64);
+            fi : u32 = 0;
+            while fi < ci.flags.len {
+                flags.append(mod.tree.strings.items[ci.flags.start + fi]);
+                fi += 1;
+            }
+
+            hres := cimport.processHeaders(
+                *mod.tree,
+                sp,
+                includes.items,
+                defines.items,
+                flags.items,
+                self.target.triple,
+                self.target.sysroot,
+                self.target.zigLibc,
+                *self.tmpSeq,
+            );
+            fnDecls : List(ast.NodeId) = .{};
+            match hres {
+                case .ok: |fns| { fnDecls = fns; }
+                case .err: |msg| {
+                    buf := List(u8).withCapacity(mod.path.len + msg.len + 32);
+                    ir_types.appendStr(*buf, mod.path);
+                    buf.append(':');
+                    ir_types.appendU32(*buf, sp.line);
+                    buf.append(':');
+                    ir_types.appendU32(*buf, sp.col);
+                    ir_types.appendStr(*buf, ": error: ");
+                    ir_types.appendStr(*buf, msg);
+                    self.setErr(buf.items);
+                    includes.deinit();
+                    sources.deinit();
+                    defines.deinit();
+                    flags.deinit();
+                    return null;
+                }
+            }
+
+            unitIdx := self.cImportUnits.len as u32;
+            self.cImportUnits.append(cimport.CImportUnit{
+                includes = includes,
+                sources = sources,
+                defines = defines,
+                flags = flags,
+                fnDecls = fnDecls,
+            });
+            self.modules.items[modId].cImportUnits.items[cImportIdx] = unitIdx;
+            return unitIdx;
+        }
+
+        isStdlibModule :: (self: *ProgramGraph, modId: u32) -> bool {
+            p := self.modules.items[modId].path;
+            si : i64 = 0;
+            while si < self.stdlibPaths.len {
+                root := self.stdlibPaths.items[si];
+                end := root.len;
+                while end > 0 and root[end - 1] == '/' { end -= 1; }
+                if end > 0 and p.len > end and slice.equal(p[0..end], root[0..end]) and p[end] == '/' {
+                    return true;
+                }
+                si += 1;
+            }
+            return false;
+        }
+
+        isStdModulePath :: (self: *ProgramGraph, modId: u32, rel: string) -> bool {
+            p := self.modules.items[modId].path;
+            si : i64 = 0;
+            while si < self.stdlibPaths.len {
+                root := self.stdlibPaths.items[si];
+                if slice.equal(root, ".") {
+                    if slice.equal(p, rel) { return true; }
+                    si += 1;
+                    continue;
+                }
+                end := root.len;
+                while end > 0 and root[end - 1] == '/' { end -= 1; }
+                if end > 0 and p.len == end + 1 + rel.len and slice.equal(p[0..end], root[0..end]) and p[end] == '/' and slice.equal(p[end + 1 .. p.len], rel) {
+                    return true;
+                }
+                si += 1;
+            }
+            return false;
+        }
+
+        findHostEnumDecl :: (self: *ProgramGraph, enumName: string) -> ?HostEnumDecl {
+            mi : i64 = 0;
+            while mi < self.modules.len {
+                if self.isStdModulePath(mi as u32, "modules/std/target.sx") {
+                    tree := *self.modules.items[mi].tree;
+                    rootId := self.modules.items[mi].root;
+                    match tree.nodes.items[rootId].data {
+                        case .root: |r| {
+                            ri : u32 = 0;
+                            while ri < r.len {
+                                snid := tree.nodeIds.items[r.start + ri];
+                                match tree.nodes.items[snid].data {
+                                    case .scope_decl: |sIdx| {
+                                        sd := tree.scopeDecls.items[sIdx];
+                                        if slice.equal(sd.name, "target") {
+                                            di : u32 = 0;
+                                            while di < sd.decls.len {
+                                                dnid := tree.nodeIds.items[sd.decls.start + di];
+                                                match tree.nodes.items[dnid].data {
+                                                    case .enum_decl: |eIdx| {
+                                                        ed := tree.enumDecls.items[eIdx];
+                                                        if slice.equal(ed.name, enumName) {
+                                                            return HostEnumDecl{ modId = mi as u32, nodeId = dnid };
+                                                        }
+                                                    }
+                                                    else: {}
+                                                }
+                                                di += 1;
+                                            }
+                                        }
+                                    }
+                                    else: {}
+                                }
+                                ri += 1;
+                            }
+                        }
+                        else: {}
+                    }
+                    return null;
+                }
+                mi += 1;
+            }
+            return null;
+        }
+
+        hostEnumHasVariant :: (self: *ProgramGraph, enumName: string, variant: string) -> ?bool {
+            hd := self.findHostEnumDecl(enumName) ?? return null;
+            tree := *self.modules.items[hd.modId].tree;
+            match tree.nodes.items[hd.nodeId].data {
+                case .enum_decl: |eIdx| {
+                    ed := tree.enumDecls.items[eIdx];
+                    vi : u32 = 0;
+                    while vi < ed.variant_names.len {
+                        vnm := tree.strings.items[ed.variant_names.start + vi];
+                        if slice.equal(vnm, variant) { return true; }
+                        vi += 1;
+                    }
+                    return false;
+                }
+                else: return null;
+            }
+        }
+
+        resolvePath :: (self: *ProgramGraph, baseDir: string, spelling: string) -> ?string {
+            if baseDir.len > 0 and !slice.equal(baseDir, ".") {
+                c1 := canonicalizePath(joinPath(baseDir, spelling), self.cwd);
+                if fileExists(c1) { return c1; }
+            }
+            c2 := canonicalizePath(spelling, self.cwd);
+            if fileExists(c2) { return c2; }
+            si : i64 = 0;
+            while si < self.stdlibPaths.len {
+                cand := canonicalizePath(joinPath(self.stdlibPaths.items[si], spelling), self.cwd);
+                if fileExists(cand) { return cand; }
+                si += 1;
+            }
+            return null;
+        }
+
+        resolveImportDecl :: (self: *ProgramGraph, modId: u32, idx: u32) -> bool {
+            if self.modules.items[modId].importResolved.items[idx] {
+                return true;
+            }
+            spelling := self.modules.items[modId].tree.importDecls.items[idx].path;
+            curPath := self.modules.items[modId].path;
+            baseDir := dirName(curPath);
+            resolved := self.resolvePath(baseDir, spelling) ?? {
+                buf := List(u8).withCapacity(128);
+                ir_types.appendStr(*buf, curPath);
+                ir_types.appendStr(*buf, ": error: cannot resolve import \"");
+                ir_types.appendStr(*buf, spelling);
+                ir_types.appendStr(*buf, "\"");
+                self.setErr(buf.items);
+                return false;
+            };
+            loaded := List(u32).withCapacity(4);
+            if isDir(resolved) {
+                sibling := canonicalizePath(concat(resolved, ".sx"), self.cwd);
+                if isRegularFile(sibling) and !slice.equal(sibling, canonicalizePath(curPath, self.cwd)) {
+                    buf := List(u8).withCapacity(256);
+                    ir_types.appendStr(*buf, curPath);
+                    ir_types.appendStr(*buf, ": error: ambiguous import '");
+                    ir_types.appendStr(*buf, spelling);
+                    ir_types.appendStr(*buf, "': both a file '");
+                    ir_types.appendStr(*buf, spelling);
+                    ir_types.appendStr(*buf, ".sx' and a directory '");
+                    ir_types.appendStr(*buf, spelling);
+                    ir_types.appendStr(*buf, "' exist — write \"");
+                    ir_types.appendStr(*buf, spelling);
+                    ir_types.appendStr(*buf, ".sx\" to import the file");
+                    self.setErr(buf.items);
+                    loaded.deinit();
+                    return false;
+                }
+                files := listDirSxFiles(resolved, self.cwd) ?? {
+                    buf := List(u8).withCapacity(128);
+                    ir_types.appendStr(*buf, "cannot read directory: ");
+                    ir_types.appendStr(*buf, resolved);
+                    self.setErr(buf.items);
+                    loaded.deinit();
+                    return false;
+                };
+                fi : i64 = 0;
+                while fi < files.len {
+                    tid := self.loadModule(files.items[fi]) ?? {
+                        loaded.deinit();
+                        files.deinit();
+                        return false;
+                    };
+                    loaded.append(tid);
+                    fi += 1;
+                }
+                files.deinit();
+            } else {
+                targetId := self.loadModule(resolved) ?? {
+                    loaded.deinit();
+                    return false;
+                };
+                loaded.append(targetId);
+            }
+            self.modules.items[modId].importTargetLists.items[idx] = loaded;
+            self.modules.items[modId].importResolved.items[idx] = true;
+            return true;
+        }
+
+        scanDeclList :: (self: *ProgramGraph, modId: u32, r: ast.SliceRange) {
+            i : u32 = 0;
+            while i < r.len {
+                nid := self.modules.items[modId].tree.nodeIds.items[r.start + i];
+                self.scanNode(modId, nid);
+                if self.errMsg != null { return; }
+                i += 1;
+            }
+        }
+
+        scanNode :: (self: *ProgramGraph, modId: u32, nid: ast.NodeId) {
+            if self.errMsg != null { return; }
+            nd := self.modules.items[modId].tree.nodes.items[nid].data;
+            match nd {
+                case .root: |r| {
+                    self.scanDeclList(modId, r);
+                }
+                case .block: |idx| {
+                    r := self.modules.items[modId].tree.blocks.items[idx].stmts;
+                    self.scanDeclList(modId, r);
+                }
+                case .scope_decl: |idx| {
+                    r := self.modules.items[modId].tree.scopeDecls.items[idx].decls;
+                    self.scanDeclList(modId, r);
+                }
+                case .spread_decl: |inner| {
+                    inNd := self.modules.items[modId].tree.nodes.items[inner].data;
+                    match inNd {
+                        case .c_import_decl: |idx| {
+                            _ = self.ensureCImportUnit(modId, inner, idx);
+                        }
+                        else: {
+                            self.scanNode(modId, inner);
+                        }
+                    }
+                }
+                case .import_decl: |idx| {
+                    _ = self.resolveImportDecl(modId, idx);
+                }
+                case .if_expr: |idx| {
+                    ie := self.modules.items[modId].tree.ifExprs.items[idx];
+                    if ie.is_comptime {
+                        hv := evalHostExpr(self, *self.modules.items[modId].tree, ie.condition, self.target);
+                        match hv {
+                            case .err: |m| {
+                                self.setErr(self.errorAt(modId, m.nid, m.msg));
+                            }
+                            case .bool_v: |b| {
+                                if b {
+                                    self.scanNode(modId, ie.then_branch);
+                                } else if eb := ie.else_branch {
+                                    self.scanNode(modId, eb);
+                                }
+                            }
+                            else: {}
+                        }
+                    }
+                }
+                case .match_expr: |idx| {
+                    me := self.modules.items[modId].tree.matchExprs.items[idx];
+                    if me.is_comptime {
+                        subj := evalHostExpr(self, *self.modules.items[modId].tree, me.subject, self.target);
+                        match subj {
+                            case .err: |m| {
+                                self.setErr(self.errorAt(modId, m.nid, m.msg));
+                                return;
+                            }
+                            case .unknown: { return; }
+                            else: {}
+                        }
+                        chosen : ?ast.NodeId = null;
+                        elseBody : ?ast.NodeId = null;
+                        ai : u32 = 0;
+                        while ai < me.arms.len {
+                            arm := self.modules.items[modId].tree.matchArms.items[me.arms.start + ai];
+                            if pat := arm.pattern {
+                                if validateHostMatchPattern(self, *self.modules.items[modId].tree, subj, pat) != null {
+                                    return;
+                                }
+                                if chosen == null and hostMatchHit(self, *self.modules.items[modId].tree, subj, pat, self.target) {
+                                    chosen = arm.body;
+                                }
+                            } else {
+                                elseBody = arm.body;
+                            }
+                            ai += 1;
+                        }
+                        if b := chosen {
+                            self.scanNode(modId, b);
+                        } else if eb := elseBody {
+                            self.scanNode(modId, eb);
+                        }
+                    }
+                }
+                case .c_import_decl: |idx| {
+                    _ = self.ensureCImportUnit(modId, nid, idx);
+                }
+                case .error_directive: |msg| {
+                    self.setErr(self.errorAt(modId, nid, msg));
+                }
+                else: {}
+            }
+        }
+
+        loadModuleFromSource :: (self: *ProgramGraph, virtualPath: string, source: string) -> ?u32 {
+            if existing := self.pathToId.get(virtualPath) {
+                return existing;
+            }
+            res := parser.parse(source);
+            parsedTree : ast.Ast = .{};
+            parsedRoot : ast.NodeId = 0;
+            match res {
+                case .ok: |p| {
+                    parsedTree = p.tree;
+                    parsedRoot = p.root;
+                }
+                case .err: |d| {
+                    buf := List(u8).withCapacity(128);
+                    if self.singleLineDiagnostics {
+                        diagnostic.appendLine(*buf, "error", d.msg, virtualPath, source, d.span.start);
+                    } else {
+                        diagnostic.appendExcerpt(*buf, "error", d.msg, virtualPath, source, d.span.start, d.span.end());
+                    }
+                    self.setErr(buf.items);
+                    return null;
+                }
+            }
+
+            modId := self.modules.len as u32;
+            impCount := parsedTree.importDecls.len;
+            targetLists := List(List(u32)).withCapacity(impCount);
+            resolvedFlags := List(bool).withCapacity(impCount);
+            ti : i64 = 0;
+            while ti < impCount {
+                targetLists.append(List(u32){});
+                resolvedFlags.append(false);
+                ti += 1;
+            }
+            ciCount := parsedTree.cImportDecls.len;
+            ciUnits := List(?u32).withCapacity(ciCount);
+            ci : i64 = 0;
+            while ci < ciCount {
+                ciUnits.append(null);
+                ci += 1;
+            }
+
+            self.modules.append(ParsedModule{
+                id = modId,
+                path = virtualPath,
+                source = source,
+                tree = parsedTree,
+                root = parsedRoot,
+                importTargetLists = targetLists,
+                importResolved = resolvedFlags,
+                cImportUnits = ciUnits,
+            });
+            self.pathToId.put(virtualPath, modId);
+
+            self.scanNode(modId, parsedRoot);
+            if self.errMsg != null { return null; }
+            return modId;
+        }
+
+        loadModule :: (self: *ProgramGraph, canonicalPath: string) -> ?u32 {
+            if existing := self.pathToId.get(canonicalPath) {
+                return existing;
+            }
+            ok := true;
+            source := fs.readFile(canonicalPath) catch {
+                ok = false;
+                ""
+            };
+            if !ok {
+                buf := List(u8).withCapacity(128);
+                ir_types.appendStr(*buf, "cannot read file: ");
+                ir_types.appendStr(*buf, canonicalPath);
+                self.setErr(buf.items);
+                return null;
+            }
+            return self.loadModuleFromSource(canonicalPath, source);
+        }
+
+        // Put `modules/std/core.sx` into the program when no import brought
+        // it. The `@` names resolve program-wide, so every program carries
+        // their declaring module. No import edge is recorded, so its other
+        // names stay out of bare lookup. With no stdlib on the search paths,
+        // the program has no core module.
+        loadCoreModule :: (self: *ProgramGraph) -> bool {
+            path := self.resolvePath(".", "modules/std/core.sx") ?? return true;
+            return self.loadModule(path) != null;
+        }
+    }
+
+    LoadResult :: enum {
+        ok: ProgramGraph;
+        err: string;
+    }
+
+    discoverStdlibPaths :: (exePath: ?string, cwd: ?string) -> List(string) {
+        paths := List(string).withCapacity(8);
+        if envPath := readEnv("SX_STDLIB_PATH") {
+            if envPath.len > 0 {
+                paths.append(canonicalizePath(envPath, cwd));
+            }
+        }
+        paths.append("library");
+        if ep := exePath {
+            ed := dirName(ep);
+            paths.append(canonicalizePath(joinPath(ed, "../../library"), cwd));
+            paths.append(canonicalizePath(joinPath(ed, "../library"), cwd));
+            paths.append(canonicalizePath(joinPath(ed, "library"), cwd));
+        }
+        return paths;
+    }
+
+    load :: (entryPath: string, target: TargetInfo, exePath: ?string) -> LoadResult {
+        cwd := getCwd();
+        g := ProgramGraph{
+            target = target,
+            cwd = cwd,
+            stdlibPaths = discoverStdlibPaths(exePath, cwd),
+        };
+        normEntry := canonicalizePath(entryPath, g.cwd);
+        _ = g.loadModule(normEntry) ?? {
+            return .err(g.errMsg ?? "failed to load entry module");
+        };
+        if !g.loadCoreModule() {
+            return .err(g.errMsg ?? "failed to load the core module");
+        }
+        return .ok(g);
+    }
+
+    loadForBuild :: (entryPath: string, target: TargetInfo, exePath: ?string) -> LoadResult {
+        cwd := getCwd();
+        g := ProgramGraph{
+            target = target,
+            cwd = cwd,
+            stdlibPaths = discoverStdlibPaths(exePath, cwd),
+        };
+        normEntry := canonicalizePath(entryPath, g.cwd);
+        _ = g.loadModule(normEntry) ?? {
+            return .err(g.errMsg ?? "failed to load entry module");
+        };
+        if !g.loadCoreModule() {
+            return .err(g.errMsg ?? "failed to load the core module");
+        }
+        if resolved := g.resolvePath(".", "modules/build.sx") {
+            bm := g.loadModule(resolved) ?? {
+                return .err(g.errMsg ?? "failed to load build driver");
+            };
+            g.autoBuildModId = bm;
+        }
+        return .ok(g);
+    }
+
+    loadFromSource :: (virtualPath: string, source: string, target: TargetInfo, exePath: ?string, testTargets: []string, singleLineDiagnostics: bool = false) -> LoadResult {
+        cwd := getCwd();
+        g := ProgramGraph{
+            singleLineDiagnostics = singleLineDiagnostics,
+            target = target,
+            cwd = cwd,
+            stdlibPaths = discoverStdlibPaths(exePath, cwd),
+        };
+        ti : i64 = 0;
+        while ti < testTargets.len {
+            g.testTargetFiles.append(canonicalizePath(testTargets[ti], g.cwd));
+            ti += 1;
+        }
+        _ = g.loadModuleFromSource(virtualPath, source) ?? {
+            return .err(g.errMsg ?? "failed to load entry module");
+        };
+        if !g.loadCoreModule() {
+            return .err(g.errMsg ?? "failed to load the core module");
+        }
+        return .ok(g);
+    }
+}

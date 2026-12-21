@@ -65,30 +65,46 @@ pub const Recovered = struct {
     type: TypeId,
 };
 
-/// One inference in progress, linked to the one it runs inside. A call that
-/// reaches a body already on the chain (a self-call, mutual recursion) types as
-/// nothing while that body is being inferred, and every inference running
-/// inside that body leans on its unfinished answer.
+/// A local template's type identifies its captured environment. Its call
+/// arguments can change during recursion without changing that environment.
 pub const Frame = struct {
     body: *const Node,
+    template_type: ?TypeId,
+    types_at_entry: usize,
     outer: ?*Frame,
     leans: bool = false,
+
+    /// A caller can generate a different template at each recursive step.
+    /// A repeated call that builds its own callee is still a cycle.
+    fn formedBy(self: *const Frame) ?*const Node {
+        const ty = self.template_type orelse return null;
+        const caller = self.outer orelse return null;
+        return if (ty.index() >= caller.types_at_entry) caller.body else null;
+    }
 };
 
 /// The return of `body` typed under `root`. `tail_value` holds where the
 /// signature demands a value — an arrow body, a bare `-> $R` binder — so with
-/// no `return` value the body's tail is the value. Null while `body` is
-/// already being inferred. Under `key`, an answer that leans on no unfinished
-/// one is kept once the declared returns are being settled.
-pub fn infer(self: *Lowering, body: *const Node, tail_value: bool, root: *Scope, key: ?instances.Key, sig: ?lower_closure.CallableSig) ?Inferred {
+/// no `return` value the body's tail is the value. Null for a recursive
+/// call. Under `key`, an answer that leans on no unfinished one is kept
+/// once the declared returns are being settled.
+pub fn infer(self: *Lowering, body: *const Node, tail_value: bool, root: *Scope, key: ?instances.Key, sig: ?lower_closure.CallableSig, template_type: ?TypeId) ?Inferred {
+    var frame = Frame{
+        .body = body,
+        .template_type = template_type,
+        .types_at_entry = self.module.types.infos.items.len,
+        .outer = self.inferring_returns,
+    };
     var at = self.inferring_returns;
-    while (at) |frame| : (at = frame.outer) {
-        if (frame.body == body) {
-            leanOn(self, frame);
-            return null;
+    while (at) |other| : (at = other.outer) {
+        if (other.body != body) continue;
+        if (other.template_type != template_type) {
+            const caller = frame.formedBy() orelse continue;
+            if (other.formedBy() != caller) continue;
         }
+        leanOn(self, other);
+        return null;
     }
-    var frame = Frame{ .body = body, .outer = self.inferring_returns };
     self.inferring_returns = &frame;
     defer self.inferring_returns = frame.outer;
 
@@ -224,6 +240,9 @@ fn valueArgument(self: *Lowering, literal: *const Node) ?instances.Argument {
     if (literal.data == .string_literal)
         return .{ .string = self.alloc.dupe(u8, self.stringLiteralBytes(literal.data.string_literal)) catch @panic("out of memory") };
     if (instances.Argument.literal(literal)) |argument| return argument;
+    // A template keys as its alias, one per declaration.
+    if (literal.data == .identifier) if (self.template_aliases.contains(literal.data.identifier.name))
+        return .{ .tree = self.alloc.dupe(u8, literal.data.identifier.name) catch @panic("out of memory") };
     var text = std.ArrayList(u8).empty;
     if (!renderLiteral(self, literal, &text)) {
         text.deinit(self.alloc);
@@ -329,7 +348,8 @@ pub fn instanceOwner(self: *Lowering, key: instances.Key) u32 {
 /// The instance `fd`'s body forms its literals under: its declaration and,
 /// for a generic or body-local one, the type bindings in force, and for an
 /// inline call the comptime arguments it takes. Null for a declaration the
-/// index does not hold.
+/// index does not hold. Only call inputs identify the instance. Its inferred
+/// return can itself be a literal of this instance.
 pub fn formingInstance(self: *Lowering, fd: *const ast.FnDecl) ?u32 {
     const declaration = self.declIdOf(.{ .fn_decl = fd }) orelse return null;
     var arguments = std.ArrayList(instances.Argument).empty;
@@ -395,6 +415,15 @@ const Walk = struct {
             },
             .match_expr => |*me| {
                 w.visit(me.subject);
+                if (w.l.isStaticMatch(me)) if (w.l.selectInlineMatch(me)) |sel| switch (sel) {
+                    .body => |arm_body| return w.visit(arm_body),
+                    .bound => |arm| {
+                        const bindings = arm.enter(w.l);
+                        defer bindings.leave();
+                        return w.visit(arm.body);
+                    },
+                    .none_matched, .refused => return,
+                };
                 const subject_ty = lower_generic.matchSubjectType(w.l, me);
                 for (me.arms) |arm| {
                     var locals = Locals.open(w.l);
@@ -571,6 +600,18 @@ pub const Locals = struct {
     /// `of` read at `annotation` when one is written.
     fn annotated(self: *Locals, span: ast.Span, of: ?*Node, annotation: ?*Node) ?*Node {
         const t = annotation orelse return of;
+        if (t.data == .array_type_expr and t.data.array_type_expr.length == null) {
+            const mute = Lowering.Mute.enter(self.l);
+            defer mute.restore();
+            const ty = self.l.resolveDeclTypeAnnotation(t, of);
+            if (!ty.isBuiltin() and self.l.module.types.get(ty) == .array) {
+                const at = t.data.array_type_expr;
+                const len_node = self.node(t.span, .{ .int_literal = .{ .value = self.l.module.types.get(ty).array.length } });
+                const concrete = self.node(t.span, .{ .array_type_expr = .{ .length = len_node, .element_type = at.element_type, .sentinel = at.sentinel } });
+                return self.node(span, .{ .cast_expr = .{ .operand = of orelse concrete, .type_expr = concrete, .is_checked = false } });
+            }
+            return null;
+        }
         return self.node(span, .{ .cast_expr = .{ .operand = of orelse t, .type_expr = t, .is_checked = false } });
     }
 
@@ -580,7 +621,10 @@ pub const Locals = struct {
             .fn_decl => |*fd| self.bindFn(fd.name, fd),
             .struct_decl, .enum_decl, .union_decl, .error_set_decl => self.bindType(stmt.data.declName().?, stmt),
             .var_decl => |vd| {
-                const of = self.annotated(stmt.span, vd.value, vd.type_annotation) orelse return;
+                const of = self.annotated(stmt.span, vd.value, vd.type_annotation) orelse {
+                    if (vd.type_annotation != null) self.push().put(vd.name, .{ .ref = Ref.none, .ty = .unresolved, .is_alloca = false });
+                    return;
+                };
                 self.alias(vd.name, of, .{});
             },
             .const_decl => |cd| {
@@ -590,7 +634,11 @@ pub const Locals = struct {
                     else => {},
                 }
                 const untyped = if (cd.type_annotation == null) program_index_mod.untypedConst(cd.value, self.l) else null;
-                self.alias(cd.name, self.annotated(stmt.span, cd.value, cd.type_annotation).?, .{ .origin = .local_const, .untyped = untyped });
+                const of = self.annotated(stmt.span, cd.value, cd.type_annotation) orelse {
+                    self.push().put(cd.name, .{ .ref = Ref.none, .ty = .unresolved, .is_alloca = false, .origin = .local_const });
+                    return;
+                };
+                self.alias(cd.name, of, .{ .origin = .local_const, .untyped = untyped });
             },
             .destructure_decl => |dd| {
                 const declared_in = self.l.scope;
@@ -641,7 +689,11 @@ pub const Locals = struct {
             }
             const zero = self.node(it.expr.span, .{ .int_literal = .{ .value = 0 } });
             const element = self.node(it.expr.span, .{ .index_expr = .{ .object = it.expr, .index = zero } });
-            self.alias(cap.name, self.annotated(it.expr.span, element, cap.type_annotation).?, .{ .by_ref = cap.by_ref, .origin = .for_element });
+            const of = self.annotated(it.expr.span, element, cap.type_annotation) orelse {
+                self.push().put(cap.name, .{ .ref = Ref.none, .ty = .unresolved, .is_alloca = false, .origin = .for_element });
+                continue;
+            };
+            self.alias(cap.name, of, .{ .by_ref = cap.by_ref, .origin = .for_element });
         }
     }
 
@@ -720,6 +772,13 @@ fn declarationParent(self: *Lowering, fd: *const ast.FnDecl) ?*Scope {
     return self.scope;
 }
 
+fn localTemplateType(self: *Lowering, fd: *const ast.FnDecl, parent: ?*Scope) ?TypeId {
+    const scope = parent orelse return null;
+    const name = scope.fn_names.get(fd.name) orelse return null;
+    const env = self.local_templates.get(name) orelse return null;
+    return env.ty;
+}
+
 /// `fd`'s inferred return, typed under its own root: each value parameter at
 /// its declared type, a comptime value parameter at its annotation, a
 /// synthesized protocol default's receiver at the conformer registered for it.
@@ -740,6 +799,15 @@ fn ofBody(self: *Lowering, fd: *const ast.FnDecl) ?Inferred {
     defer arguments.deinit(self.alloc);
     const key = declarationKey(self, fd, &arguments);
     if (key) |k| if (self.inferred_returns.get(k)) |answer| return answer;
+    const saved_decl = self.inferring_decl;
+    const saved_use = self.open_binder_use;
+    const open = openReturn(self, fd) != null;
+    self.inferring_decl = if (open) fd else null;
+    self.open_binder_use = null;
+    defer {
+        self.inferring_decl = saved_decl;
+        self.open_binder_use = saved_use;
+    }
     const saved_context = self.lexicalContext();
     defer self.restoreLexicalContext(saved_context);
     self.setFunctionContext(fd);
@@ -765,11 +833,52 @@ fn ofBody(self: *Lowering, fd: *const ast.FnDecl) ?Inferred {
         self.pack_arg_types = saved_pat;
     }
     const saved_forming = self.forming_instance;
-    self.forming_instance = formingInstance(self, fd);
+    self.forming_instance = if (fd.type_params.len > 0 and key != null)
+        instanceOwner(self, key.?)
+    else
+        formingInstance(self, fd);
     defer self.forming_instance = saved_forming;
     const binder = lower_decl.callableReturnBinder(self, fd);
     const sig = if (binder) |b| self.boundCallableSig(b) else null;
-    return infer(self, fd.body, fd.is_arrow or binder != null or openReturn(self, fd) != null, &root, key, sig);
+    const answer = infer(self, fd.body, fd.is_arrow or binder != null or open, &root, key, sig, localTemplateType(self, fd, parent));
+    if (answer) |a| if (a == .untyped) if (self.open_binder_use) |use| refuseCircularBinder(self, fd, use);
+    return answer;
+}
+
+/// Whether the type position `node` names an open binder of the return being
+/// inferred. The binder takes its type from the values the body hands back,
+/// so a value typed through it types nothing while they are inferred; the
+/// first such position is kept for the report when no other value types the
+/// return.
+pub fn namesOpenBinder(self: *Lowering, node: *const Node) bool {
+    const fd = self.inferring_decl.?;
+    const name = switch (node.data) {
+        .type_expr => |te| te.name,
+        .identifier => |id| id.name,
+        else => return false,
+    };
+    const rtn = openReturn(self, fd) orelse return false;
+    const binder = if (rtn.data == .type_expr) rtn else blk: {
+        var binders = std.ArrayList(*const Node).empty;
+        defer binders.deinit(self.alloc);
+        _ = openBinder(self, fd, rtn, &binders);
+        for (binders.items) |b| if (std.mem.eql(u8, b.data.type_expr.name, name)) break :blk b;
+        return false;
+    };
+    if (binder == node or !std.mem.eql(u8, binder.data.type_expr.name, name)) return false;
+    if (self.open_binder_use == null) self.open_binder_use = node;
+    return true;
+}
+
+fn refuseCircularBinder(self: *Lowering, fd: *const ast.FnDecl, use: *const Node) void {
+    const d = self.diagnostics orelse return;
+    const name = switch (use.data) {
+        .type_expr => |te| te.name,
+        .identifier => |id| id.name,
+        else => unreachable,
+    };
+    const id = d.addFmtId(.err, use.span, "'{s}' is the return type of '{s}', which takes its type from the values the body hands back, and each of them reads '{s}' for its type", .{ name, fd.name, name });
+    d.addHelpFmt(id, use.span, null, "hand back a value whose type does not name '{s}', or write the return type", .{name});
 }
 
 /// The inline call whose comptime parameters `fd`'s body reads: a call to
@@ -800,7 +909,8 @@ fn openBinder(self: *Lowering, fd: *const ast.FnDecl, node: *const Node, all: ?*
         .type_expr => |te| {
             if (!te.is_generic) return null;
             for (fd.type_params) |tp| if (std.mem.eql(u8, tp.name, te.name)) return null;
-            if (self.type_bindings) |bindings| if (bindings.get(te.name)) |ty| if (ty != .unresolved) return null;
+            if (!lower_decl.bodyBindsReturnBinder(self, fd, te.name))
+                if (self.type_bindings) |bindings| if (bindings.get(te.name)) |ty| if (ty != .unresolved) return null;
             if (self.comptime_value_bindings) |values| if (values.contains(te.name)) return null;
             if (all) |list| list.append(self.alloc, node) catch @panic("out of memory");
             return node;
@@ -842,11 +952,11 @@ fn openBinderOfSignature(self: *Lowering, fd: *const ast.FnDecl, params: []const
 /// recovered. An extern has no body, so nothing binds its binders.
 pub fn shapeAnswer(self: *Lowering, fd: *const ast.FnDecl, raw: Inferred) Answer {
     const rtn = openReturn(self, fd) orelse return .of(raw);
+    if (rtn.data == .type_expr and fd.extern_export != .extern_) return .of(raw);
     var binders = std.ArrayList(*const Node).empty;
     defer binders.deinit(self.alloc);
     const first = openBinder(self, fd, rtn, &binders).?;
     if (fd.extern_export == .extern_) return .{ .unbound = .{ .binder = first.data.type_expr.name, .value = .void } };
-    if (rtn.data == .type_expr) return .of(raw);
     const value = switch (raw) {
         .type => |ty| ty,
         .untyped => |span| return .{ .untyped = span },
@@ -873,6 +983,7 @@ pub fn shapeAnswer(self: *Lowering, fd: *const ast.FnDecl, raw: Inferred) Answer
 pub fn checkReturnBinderBounds(self: *Lowering, fd: *const ast.FnDecl, ret_ty: TypeId) void {
     if (self.diagnostics == null) return;
     const rtn = openReturn(self, fd) orelse return;
+    if (rtn.data == .type_expr and rtn.data.type_expr.protocol_constraints.len == 0) return;
     var binders = std.ArrayList(*const Node).empty;
     defer binders.deinit(self.alloc);
     _ = openBinder(self, fd, rtn, &binders);
@@ -955,7 +1066,7 @@ pub fn ofPackInstance(self: *Lowering, fd: *const ast.FnDecl, key: instances.Key
     for (element_names, element_types, 0..) |name, ty, i| {
         root.put(name, .{ .ref = Ref.fromIndex(@intCast(i)), .ty = ty, .is_alloca = false });
     }
-    return infer(self, fd.body, tail_value, &root, key, null);
+    return infer(self, fd.body, tail_value, &root, key, null, null);
 }
 
 /// A lambda's inferred return: its parameters and the fields of its env
@@ -977,7 +1088,7 @@ pub fn ofLambda(self: *Lowering, lam: *const ast.Lambda, params: []const TypeId,
         }
     }
     for (lam.params, params) |p, ty| root.put(p.name, .{ .ref = Ref.fromIndex(0), .ty = ty, .is_alloca = false });
-    return infer(self, lam.body, tail_value, &root, null, null);
+    return infer(self, lam.body, tail_value, &root, null, null, null);
 }
 
 /// Refuse what types no return for `fd` once its body has lowered with

@@ -217,8 +217,13 @@ static int sx_bio_read(BIO *bio, char *out, int len)
     do {
         n = recv(fd, out, (size_t) len, 0);
     } while (n < 0 && errno == EINTR);
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-        BIO_set_retry_read(bio);
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            BIO_set_retry_read(bio);
+        } else {
+            /* sx_awslc_step finds a reset by the errno on the queue. */
+            ERR_put_error(ERR_LIB_SYS, 0, errno, __FILE__, __LINE__);
+        }
     }
     return (int) n;
 }
@@ -308,23 +313,34 @@ const uint8_t *sx_awslc_peer_cert(const SSL *ssl, size_t i, size_t *len)
 
 /* What the call on `ssl` that gave `ret` needs: 1 the socket readable, 2 the
  * socket writable, 3 the peer closed the session (a close_notify, or the end
- * of the stream), 4 the session failed. */
+ * of the stream in the handshake), 4 the session failed, 5 the peer reset the
+ * connection, or ended its stream with no close_notify after the handshake. */
 int sx_awslc_step(SSL *ssl, int ret)
 {
     int err = SSL_get_error(ssl, ret);
+    uint32_t e = ERR_peek_error();
+    int step = 4;
     switch (err) {
         case SSL_ERROR_WANT_READ: return 1;
         case SSL_ERROR_WANT_WRITE: return 2;
         case SSL_ERROR_ZERO_RETURN: return 3;
+        case SSL_ERROR_SSL:
+            if (ERR_GET_LIB(e) == ERR_LIB_SSL && ERR_GET_REASON(e) == SSL_R_UNEXPECTED_EOF_WHILE_READING) {
+                step = 5;
+            }
+            break;
         case SSL_ERROR_SYSCALL:
-            if (ret == 0 && ERR_peek_error() == 0) {
+            if (ret == 0 && e == 0) {
                 return 3;
+            }
+            if (ERR_GET_LIB(e) == ERR_LIB_SYS && ERR_GET_REASON(e) == ECONNRESET) {
+                step = 5;
             }
             break;
         default: break;
     }
     ERR_clear_error();
-    return 4;
+    return step;
 }
 
 /* The server_name of the ClientHello of the server session `ssl`, or NULL. */

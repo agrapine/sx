@@ -715,6 +715,10 @@ pub const Vm = struct {
     live_slots: std.ArrayList(Slot) = .empty,
     /// The slots of returned frames, by type, for later frames to copy into.
     spare_slots: std.AutoHashMapUnmanaged(TypeId, std.ArrayList(Addr)) = .empty,
+    /// Per-evaluation POSIX thread-specific storage slots so comptime calls to
+    /// `pthread_key_*` never register VM function ids with host libc.
+    pthread_keys: std.AutoHashMapUnmanaged(u64, Addr) = .empty,
+    next_pthread_key: u64 = 1,
 
     const Slot = struct { addr: Addr, ty: TypeId };
 
@@ -760,6 +764,7 @@ pub const Vm = struct {
         var spare = self.spare_slots.valueIterator();
         while (spare.next()) |slots| slots.deinit(self.gpa);
         self.spare_slots.deinit(self.gpa);
+        self.pthread_keys.deinit(self.gpa);
         self.machine.deinit();
     }
 
@@ -826,7 +831,8 @@ pub const Vm = struct {
             .float => |v| try self.writeField(table, addr, ty, @bitCast(v)),
             .func_ref => |fid| try self.writeField(table, addr, ty, funcRefWord(fid)),
             .global_ref => |gid| try self.writeField(table, addr, ty, try self.evalGlobalAddress(gid)),
-            .null_val, .zeroinit, .undef => {}, // destination already zeroed
+            .null_val => if (sliceChild(table, ty)) |child| try self.writeSliceNull(table, child, addr),
+            .zeroinit, .undef => {}, // destination already zeroed
             .aggregate => |fields| {
                 if (ty == .any) {
                     try self.layoutConst(table, fields[0], .u64, addr);
@@ -852,7 +858,11 @@ pub const Vm = struct {
                     .vector => |v| for (fields, 0..) |fv, i| {
                         try self.layoutConst(table, fv, v.element, addr + @as(Addr, @intCast(i)) * @as(Addr, @intCast(table.typeSizeBytes(v.element))));
                     },
-                    .optional => |o| {
+                    // A slice optional's constant is the slice's own fields.
+                    .optional => |o| if (table.optionalShape(o.child) == .slice) {
+                        try self.layoutConst(table, fields[0], .usize, addr);
+                        try self.layoutConst(table, fields[1], table.lenTypeOf(o.child), addr + table.lenWordOf(o.child).?.offset);
+                    } else {
                         if (fields.len > 0) try self.layoutConst(table, fields[0], o.child, addr);
                         if (fields.len > 1) try self.layoutConst(table, fields[1], .bool, addr + table.typeSizeBytes(o.child));
                     },
@@ -1184,6 +1194,11 @@ pub const Vm = struct {
             .const_float => |v| return .{ .value = @bitCast(v) },
             .const_null => {
                 const table = try self.requireTable();
+                if (sliceChild(table, ins.ty)) |child| {
+                    const addr = self.machine.allocBytes(table.typeSizeBytes(ins.ty), table.typeAlignBytes(ins.ty));
+                    try self.writeSliceNull(table, child, addr);
+                    return .{ .value = addr };
+                }
                 return .{ .value = if (highBitChild(table, ins.ty)) |child| table.optionalNullWord(child) else null_addr };
             },
             .const_undef => return .{ .value = null_addr },
@@ -1750,6 +1765,9 @@ pub const Vm = struct {
                 const val = frame.get(u.operand.index());
                 switch (table.optionalShape(child)) {
                     .pointer_word => return .{ .value = val },
+                    // A zeroed slice can be a bare `null_addr`, which a slice
+                    // optional reads as absent: it gets zeroed storage.
+                    .slice => return .{ .value = if (val == null_addr) self.machine.allocBytes(table.typeSizeBytes(child), table.typeAlignBytes(child)) else val },
                     .high_bit => return .{ .value = table.integerLayout(child).?.storageWord(val) },
                     .flag => {},
                 }
@@ -2210,7 +2228,7 @@ pub const Vm = struct {
     }
 
     fn normalizeWord(table: *const types.TypeTable, ty: TypeId, raw: Reg) Reg {
-        return if (table.integerLayout(ty)) |layout| layout.normalize(raw) else raw;
+        return if (table.wordLayout(ty)) |layout| layout.normalize(raw) else raw;
     }
 
     fn arith(self: *Vm, tag: OpTag, ty: TypeId, l: Reg, r: Reg) Error!Reg {
@@ -2373,7 +2391,7 @@ pub const Vm = struct {
             // A curated set of libc MEMORY builtins is modeled natively on comptime
             // memory (sandboxed, target-aware) — comptime malloc/free/memcpy/…
             // never reach the host heap or dlsym.
-            if (try self.callMemBuiltin(name, args, frame)) |r| return r;
+            if (try self.callMemBuiltin(name, args, frame, ref_types)) |r| return r;
             // An `evaluate`-mode intrinsic: the comptime compiler-API, serviced
             // natively on comptime memory. The REGISTRY is the safety boundary —
             // dispatch only for an entry whose mode says the VM owns it, under
@@ -2647,7 +2665,7 @@ pub const Vm = struct {
     /// not one of them (the caller then bails). libc `malloc` returns
     /// 16-byte-aligned storage; we match that. Only the backing memory differs
     /// from a real libc call (comptime arena vs host heap), which the result can't see.
-    fn callMemBuiltin(self: *Vm, name: []const u8, args: []const Ref, frame: *Frame) Error!?Reg {
+    fn callMemBuiltin(self: *Vm, name: []const u8, args: []const Ref, frame: *Frame, ref_types: []const TypeId) Error!?Reg {
         // Error return-trace runtime (sx_trace.c, linked into the compiler). A
         // comptime failable that raises emits `sx_trace_push(trace_frame())` as it
         // unwinds; service it natively so the trace buffer the host reads is
@@ -2761,6 +2779,41 @@ pub const Vm = struct {
                     }
                 }
             }
+            return @as(Reg, 0);
+        }
+        if (std.mem.eql(u8, name, "pthread_key_create")) {
+            if (args.len < 2) return self.failMsg("comptime pthread_key_create: missing args");
+            const table = try self.requireTable();
+            const key_ptr = frame.get(args[0].index());
+            const ptr_ty = try self.refTy(ref_types, args[0]);
+            const key_size: usize = if (!ptr_ty.isBuiltin() and table.get(ptr_ty) == .pointer)
+                table.typeSizeBytes(table.get(ptr_ty).pointer.pointee)
+            else
+                @sizeOf(usize);
+            if (key_size == 0 or key_size > 8) return self.failMsg("comptime pthread_key_create: invalid key pointer type");
+            try self.touch(key_ptr, key_size, .write);
+            const key = self.next_pthread_key;
+            self.next_pthread_key += 1;
+            self.pthread_keys.put(self.gpa, key, null_addr) catch @panic("comptime VM: out of memory (pthread key)");
+            try self.machine.writeWord(key_ptr, key_size, key);
+            return @as(Reg, 0);
+        }
+        if (std.mem.eql(u8, name, "pthread_key_delete")) {
+            if (args.len < 1) return self.failMsg("comptime pthread_key_delete: missing key arg");
+            const key = frame.get(args[0].index());
+            return if (self.pthread_keys.remove(key)) @as(Reg, 0) else @as(Reg, @intFromEnum(std.c.E.INVAL));
+        }
+        if (std.mem.eql(u8, name, "pthread_getspecific")) {
+            if (args.len < 1) return self.failMsg("comptime pthread_getspecific: missing key arg");
+            const key = frame.get(args[0].index());
+            return self.pthread_keys.get(key) orelse null_addr;
+        }
+        if (std.mem.eql(u8, name, "pthread_setspecific")) {
+            if (args.len < 2) return self.failMsg("comptime pthread_setspecific: missing args");
+            const key = frame.get(args[0].index());
+            const val = frame.get(args[1].index());
+            const slot = self.pthread_keys.getPtr(key) orelse return @as(Reg, @intFromEnum(std.c.E.INVAL));
+            slot.* = val;
             return @as(Reg, 0);
         }
         return null; // not a modeled builtin → caller bails
@@ -2903,7 +2956,7 @@ pub const Vm = struct {
                 const child = table.get(slot_ty).optional.child;
                 try self.writeField(table, slot, child, v);
                 if (table.optionalShape(child) == .flag) try self.machine.writeWord(slot + table.typeSizeBytes(child), 1, 1);
-            },
+            } else try self.writeOptionalNulls(table, slot_ty, slot),
             else => @compileError("comptime fs: no value slot for this type"),
         }
         return addr;
@@ -4209,6 +4262,10 @@ pub const Vm = struct {
                     if (optChildIsPtr(table, child))
                         return self.failMsg("reg→value: pointer optional reached the aggregate arm");
                     if (reg == null_addr) return .null_val;
+                    if (table.optionalShape(child) == .slice) {
+                        if (!try self.slicePresent(table, child, reg)) return .null_val;
+                        return self.bridgeValue(alloc, table, reg, child, mode);
+                    }
                     if (optChildIsWide(table, child)) {
                         if ((try self.machine.readWord(reg, table.pointer_size)) == null_addr) return .null_val;
                         return self.bridgeValue(alloc, table, reg, child, mode);
@@ -4576,11 +4633,56 @@ pub const Vm = struct {
         return table.optionalShape(child) == .pointer_word and table.typeSizeBytes(child) == table.pointer_size;
     }
 
-    /// A sentinel `?T` WIDER than a pointer word — a slice, a closure, a
-    /// protocol handle. Its leading pointer word is the null state, so there is
+    /// A sentinel `?T` WIDER than a pointer word — a closure, a protocol
+    /// handle. Its leading pointer word is the null state, so there is
     /// no flag byte to write and the value passes through wrap/unwrap unchanged.
     fn optChildIsWide(table: *const types.TypeTable, child: TypeId) bool {
         return table.optionalShape(child) == .pointer_word and table.typeSizeBytes(child) > table.pointer_size;
+    }
+
+    /// The child of `ty` when `ty` is a `.slice` optional.
+    fn sliceChild(table: *const types.TypeTable, ty: TypeId) ?TypeId {
+        if (ty.isBuiltin()) return null;
+        const info = table.get(ty);
+        if (info != .optional or table.optionalShape(info.optional.child) != .slice) return null;
+        return info.optional.child;
+    }
+
+    /// Whether the `.slice` optional over `child` at `addr` is present: its
+    /// pointer is non-null, or its length has its high bit clear.
+    fn slicePresent(self: *Vm, table: *const types.TypeTable, child: TypeId, addr: Addr) Error!bool {
+        if ((try self.machine.readWord(addr, table.pointer_size)) != null_addr) return true;
+        const lw = table.lenWordOf(child).?;
+        return (try self.machine.readWord(addr + lw.offset, lw.byteWidth())) & table.optionalNullLen(child) == 0;
+    }
+
+    /// Write the null of the `.slice` optional over `child` at `addr`.
+    fn writeSliceNull(self: *Vm, table: *const types.TypeTable, child: TypeId, addr: Addr) Error!void {
+        try self.machine.writeWord(addr, table.pointer_size, null_addr);
+        const lw = table.lenWordOf(child).?;
+        try self.machine.writeWord(addr + lw.offset, lw.byteWidth(), table.optionalNullLen(child));
+    }
+
+    /// Write the null of each `.slice` and `.high_bit` optional in the zeroed
+    /// `ty` storage at `addr`, at any depth of fields and elements, which
+    /// makes it the default value of `ty` as far as presence goes.
+    fn writeOptionalNulls(self: *Vm, table: *const types.TypeTable, ty: TypeId, addr: Addr) Error!void {
+        if (!table.defaultIsNonZero(ty) or ty.isBuiltin()) return;
+        switch (table.get(ty)) {
+            .optional => |o| switch (table.optionalShape(o.child)) {
+                .slice => try self.writeSliceNull(table, o.child, addr),
+                .high_bit => try self.machine.writeWord(addr, table.typeSizeBytes(ty), table.optionalNullWord(o.child)),
+                .flag, .pointer_word => {},
+            },
+            .@"struct" => |st| for (st.fields, 0..) |f, i| {
+                try self.writeOptionalNulls(table, f.ty, addr + fieldOffset(table, ty, @intCast(i)));
+            },
+            .array => |a| {
+                const stride: Addr = @intCast(table.typeSizeBytes(a.element));
+                for (0..a.length) |i| try self.writeOptionalNulls(table, a.element, addr + @as(Addr, @intCast(i)) * stride);
+            },
+            else => {},
+        }
     }
 
     /// The child of `ty` when `ty` is a `.high_bit` optional.
@@ -4601,6 +4703,7 @@ pub const Vm = struct {
         if (optChildIsPtr(table, child)) return v != null_addr;
         if (table.optionalShape(child) == .high_bit) return v & table.optionalNullWord(child) == 0;
         if (v == null_addr) return false;
+        if (table.optionalShape(child) == .slice) return self.slicePresent(table, child, v);
         if (optChildIsWide(table, child)) return (try self.machine.readWord(v, table.pointer_size)) != null_addr;
         return (try self.machine.readWord(v + table.typeSizeBytes(child), 1)) != 0;
     }
@@ -4608,7 +4711,7 @@ pub const Vm = struct {
     /// The payload of a present optional `v` over `child`.
     fn optPayload(self: *Vm, table: *const types.TypeTable, child: TypeId, v: Reg) Error!Reg {
         return switch (table.optionalShape(child)) {
-            .pointer_word => v,
+            .pointer_word, .slice => v,
             .high_bit => normalizeWord(table, child, v),
             .flag => self.readField(table, v, child),
         };
@@ -4727,9 +4830,10 @@ pub const Vm = struct {
         }
         switch (kindOf(table, ty)) {
             .word => {
-                // A narrow integer's spare storage bits are clear, as in the
-                // compiled image, so a `.high_bit` optional over it reads present.
-                const word = if (table.integerLayout(ty)) |layout| layout.storageWord(val) else val;
+                // The spare storage bits of a narrow integer or tag word are
+                // clear, as in the compiled image, so a `.high_bit` optional
+                // over a narrow integer reads present.
+                const word = if (table.wordLayout(ty)) |layout| layout.storageWord(val) else val;
                 try self.machine.writeWord(addr, table.typeSizeBytes(ty), word);
             },
             .aggregate => {
@@ -4737,6 +4841,7 @@ pub const Vm = struct {
                 if (n == 0) return;
                 if (val == null_addr) {
                     @memset(try self.machine.bytes(addr, n), 0);
+                    if (sliceChild(table, ty)) |child| try self.writeSliceNull(table, child, addr);
                 } else {
                     @memcpy(try self.machine.bytes(addr, n), try self.machine.bytes(val, n));
                 }
@@ -4930,7 +5035,11 @@ pub const Vm = struct {
                 else => self.failFmt("materialize: a '{s}' word cannot carry that value", .{table.typeName(ty)}),
             },
             .aggregate => {
-                if (value == .undef) return self.machine.allocBytes(table.typeSizeBytes(ty), 8);
+                if (value == .undef) {
+                    const addr = self.machine.allocBytes(table.typeSizeBytes(ty), 8);
+                    try self.writeOptionalNulls(table, ty, addr);
+                    return addr;
+                }
                 if (ty == .string) {
                     if (value != .string) return self.failMsg("materialize: a string field expects a string value");
                     return self.makeStringValue(table, value.string);
@@ -4941,8 +5050,12 @@ pub const Vm = struct {
                     // `.null_val`, a wide sentinel's child value, or the
                     // `{ payload, true }` of a flagged one.
                     const child = info.optional.child;
-                    if (value == .null_val) return self.machine.allocBytes(table.typeSizeBytes(ty), 8);
-                    if (optChildIsWide(table, child)) return self.materializeValue(table, child, value);
+                    if (value == .null_val) {
+                        const addr = self.machine.allocBytes(table.typeSizeBytes(ty), 8);
+                        try self.writeOptionalNulls(table, ty, addr);
+                        return addr;
+                    }
+                    if (optChildIsWide(table, child) or table.optionalShape(child) == .slice) return self.materializeValue(table, child, value);
                     if (value != .aggregate or value.aggregate.len != 2)
                         return self.failFmt("materialize: a '{s}' expects null or a payload and its flag", .{table.typeName(ty)});
                     const addr = self.machine.allocBytes(table.typeSizeBytes(ty), 8);

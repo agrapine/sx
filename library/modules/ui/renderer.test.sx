@@ -4,14 +4,18 @@
 @import "modules/std/test.sx";
 @import "modules/gpu/types.sx";
 @import "modules/gpu/api.sx";
+@import "modules/gpu/offscreen_gles3.sx";
 inline if @host.os == .macos {
     @import "modules/ffi/objc.sx";
+    @import "modules/ffi/quartzcore.sx";
     @import "modules/gpu/metal.sx";
 }
 @import "modules/ui/types.sx";
 @import "modules/ui/path.sx";
+@import "modules/ui/tessellator.sx";
 @import "modules/ui/render.sx";
 @import "modules/ui/glyph_cache.sx";
+@import "modules/ui/paragraph.sx";
 @import "modules/ui/font.sx";
 @import "modules/ui/renderer.sx";
 @import "modules/ui/fluent.sx";
@@ -87,6 +91,17 @@ rendererTest :: scope {
         ],
     };
 
+    GRAD_GEM :: RadialGradient{
+        center = Point{ x = 0.35, y = 0.3 },
+        radius = Size{ width = 0.8, height = 0.7 },
+        stops = .[
+            GradientStop{ at = 0.0, color = COLOR_WHITE },
+            GradientStop{ at = 0.3, color = YELLOW },
+            GradientStop{ at = 0.7, color = RED },
+            GradientStop{ at = 1.0, color = Color{ r = 0, g = 0, b = 80, a = 200 } },
+        ],
+    };
+
     expectNear :: (got: u8, want: i64, tol: i64 = 2) -> ! {
         g := got as i64;
         try test.expect(g >= want - tol and g <= want + tol);
@@ -150,7 +165,7 @@ rendererTest :: scope {
     swatch :: (ctx: *RenderContext, i: i64, y: f32, count: i64) {
         stops := mem.alloc(context.allocator, GradientStop, count);
         for k in 0..count {
-            stops[k] = .{ at = k as f32 / (count - 1) as f32, color = Color.rgb((5 * i) as u8, (255 - 5 * i) as u8, 0) };
+            stops[k] = .{ at = k as f32 / math.max(count - 1, 1) as f32, color = Color.rgb((5 * i) as u8, (255 - 5 * i) as u8, 0) };
         }
         ctx.addRect(Frame.make(3.0 * i as f32, y, 2.0, 6.0), LinearGradient{ stops = stops });
     }
@@ -164,6 +179,27 @@ rendererTest :: scope {
         ctx.addStroke(p, color, .{ width = 4.0 });
     }
 
+    // A closed contour of a cubic and a quad, a square across it, and an
+    // open quad below them.
+    bakedShape :: (p: *Path) {
+        p.moveTo(10.0, 8.0);
+        p.cubicTo(30.0, -4.0, 52.0, 20.0, 44.0, 34.0);
+        p.quadTo(30.0, 48.0, 12.0, 30.0);
+        p.close();
+        p.addRect(Frame.make(20.0, 14.0, 18.0, 16.0));
+        p.moveTo(4.0, 50.0);
+        p.quadTo(30.0, 70.0, 56.0, 50.0);
+    }
+
+    // The vertex floats the renderer hands `gpu` for a frame of `tree`.
+    drawnFloats :: (gpu: *RecordingGpu, renderer: *UIRenderer, tree: *RenderTree) -> []f32 {
+        gpu.uploaded.len = 0;
+        renderer.begin(96.0, 96.0, 0);
+        renderer.process(tree);
+        renderer.flush();
+        mem.clone(context.allocator, gpu.uploaded.items)
+    }
+
     clipTriangle :: (x: f32) -> [3]MeshVertex {
         .[
             .{ position = .[x - 0.4, -0.9, 0.5], normal = .[0.0, 0.0, 1.0], uv = .[0.0, 0.0] },
@@ -172,19 +208,281 @@ rendererTest :: scope {
         ]
     }
 
-    // A GPU that draws nothing and counts the state it is given.
+    // A vertex of a skinned mesh at `x`, `y`, on bone 0 alone, its
+    // material `material`.
+    skinVertex :: (x: f32, y: f32, material: f32) -> SkinnedVertex {
+        .{ position = .[x, y, 0.5], normal = .[0.0, 0.0, 1.0], uv = .[material, 0.0], joints = .[0.0, 0.0, 0.0, 0.0], weights = .[1.0, 0.0, 0.0, 0.0] }
+    }
+
+    // Gives `renderer` a rigid mesh of a quad over the whole frame, and a
+    // skinned mesh of four triangles side by side across it on a palette
+    // of one bone that moves none: the first two wound counter-clockwise,
+    // of materials 0 and 1, and the last two clockwise.
+    holdMeshes :: (renderer: *UIRenderer) -> ! {
+        quad : [4]MeshVertex = .[
+            .{ position = .[-1.0, -1.0, 0.5], normal = .[0.0, 0.0, 1.0], uv = .[0.0, 0.0] },
+            .{ position = .[1.0, -1.0, 0.5], normal = .[0.0, 0.0, 1.0], uv = .[1.0, 0.0] },
+            .{ position = .[1.0, 1.0, 0.5], normal = .[0.0, 0.0, 1.0], uv = .[1.0, 1.0] },
+            .{ position = .[-1.0, 1.0, 0.5], normal = .[0.0, 0.0, 1.0], uv = .[0.0, 1.0] },
+        ];
+        quadIdx : [6]u32 = .[0, 1, 2, 0, 2, 3];
+        try test.expect(renderer.setMesh(quad[..], quadIdx[..]));
+        skin : [12]SkinnedVertex = .[
+            skinVertex(-0.9, -0.6, 0.0), skinVertex(-0.5, -0.6, 0.0), skinVertex(-0.7, 0.6, 0.0),
+            skinVertex(-0.4, -0.6, 1.0), skinVertex(0.0, -0.6, 1.0), skinVertex(-0.2, 0.6, 1.0),
+            skinVertex(0.1, -0.6, 0.0), skinVertex(0.3, 0.6, 0.0), skinVertex(0.5, -0.6, 0.0),
+            skinVertex(0.55, -0.6, 0.0), skinVertex(0.75, 0.6, 0.0), skinVertex(0.95, -0.6, 0.0),
+        ];
+        skinIdx : [12]u32 = .[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+        try test.expect(renderer.setSkinnedMesh(skin[..], skinIdx[..]));
+        still : [1]BoneMatrix = .[
+            .{ rows = .[ .[1.0, 0.0, 0.0, 0.0], .[0.0, 1.0, 0.0, 0.0], .[0.0, 0.0, 1.0, 0.0] ] },
+        ];
+        renderer.setBonePalette(still[..]);
+    }
+
+    // The skinned mesh of holdMeshes over a black 64 × 32 frame: its first
+    // two triangles in one node of the materials green and red, the third
+    // in a blue node that culls back faces, and the fourth in a blue node
+    // that culls none; then a yellow rect along the frame's bottom.
+    addMaterialScene :: (tree: *RenderTree) {
+        ctx := RenderContext.init(tree);
+        tints : [2]Color = .[GREEN, RED];
+        ctx.addSkinnedMesh(0, 6, math.Mat4.identity(), COLOR_WHITE, materials = tints[..]);
+        ctx.addSkinnedMesh(6, 3, math.Mat4.identity(), BLUE);
+        ctx.addSkinnedMesh(9, 3, math.Mat4.identity(), BLUE, cull = .none);
+        ctx.addRect(Frame.make(0.0, 28.0, 64.0, 4.0), YELLOW);
+    }
+
+    // What addMaterialScene draws, a face lit at 214 of 255.
+    expectMaterialScene :: (px: []u8) -> ! {
+        try expectRgb(px, 64, 10, 16, 0, 214, 0, 1);
+        try expectRgb(px, 64, 25, 16, 214, 0, 0, 1);
+        try expectRgb(px, 64, 41, 16, 0, 0, 0);
+        try expectRgb(px, 64, 56, 16, 0, 0, 214, 1);
+        try expectRgb(px, 64, 32, 30, 255, 255, 0);
+    }
+
+    // The rigid mesh of holdMeshes in green over a 64 × 32 frame, inside a
+    // clip to the frame with corners rounded by 12 points.
+    addRoundedMeshScene :: (tree: *RenderTree) {
+        ctx := RenderContext.init(tree);
+        ctx.pushClip(Frame.make(0.0, 0.0, 64.0, 32.0), 12.0);
+        ctx.addMesh(0, 6, math.Mat4.identity(), GREEN);
+        ctx.popClip();
+    }
+
+    // What addRoundedMeshScene draws: the corners cut.
+    expectRoundedMeshScene :: (px: []u8) -> ! {
+        try expectRgb(px, 64, 1, 1, 0, 0, 0);
+        try expectRgb(px, 64, 62, 30, 0, 0, 0);
+        try expectRgb(px, 64, 32, 16, 0, 214, 0, 1);
+    }
+
+    ARIAL_PATH :: "/System/Library/Fonts/Supplemental/Arial.ttf";
+
+    // Opens `host` on the ANGLE libEGL at `eglPath`, `renderer` on it with
+    // the GLES3 shaders whatever the host, and `font` on it with the faces
+    // of the SDK's Android system image as the global font. False when
+    // ANGLE or the image does not load.
+    openGles3 :: (host: *Gles3Offscreen, renderer: *UIRenderer, font: *GlyphCache, eglPath: string, w: i32, h: i32) -> bool {
+        if !host.open(eglPath, w, h) { return false; }
+        renderer.gpu = host.gpu as GPU;
+        renderer.init();
+        if !renderer.makeGles3Shaders() { return false; }
+        if !host.openFaces(font) { return false; }
+        setGlobalFont(font);
+        true
+    }
+
+    // The frame `tree` draws on GLES3, top-down RGBA.
+    drawGles3 :: (host: *Gles3Offscreen, renderer: *UIRenderer, font: *GlyphCache, tree: *RenderTree, w: f32, h: f32) -> ?[]u8 {
+        if !host.gpu.beginFrame(ClearColor.black()) { return null; }
+        renderer.begin(w, h, font.textureId());
+        renderer.process(tree);
+        font.uploadAtlasToGpu();
+        renderer.flush();
+        host.gpu.endFrame(0.0);
+        host.gpu.readOffscreen()
+    }
+
+    MIP_SIDE :: 64;
+
+    // A MIP_SIDE × MIP_SIDE opaque black texture with a 2 × 2 white block
+    // at the centre of each 16 × 16 cell. Drawn into 4 × 4 pixels, each
+    // pixel centre falls between the four texels of a block in level 0, and
+    // on the texel of a cell in level 4, the cell's mean: 4 of 255.
+    mipTexels :: () -> []u8 {
+        texels := mem.alloc(context.allocator, u8, MIP_SIDE * MIP_SIDE * 4);
+        for y in 0..MIP_SIDE {
+            for x in 0..MIP_SIDE {
+                lit := (x % 16 == 7 or x % 16 == 8) and (y % 16 == 7 or y % 16 == 8);
+                v : u8 = if lit then 255 else 0;
+                o := (y * MIP_SIDE + x) * 4;
+                texels[o] = v;
+                texels[o + 1] = v;
+                texels[o + 2] = v;
+                texels[o + 3] = 255;
+            }
+        }
+        texels
+    }
+
+    // Draws `mipmapped` into the 4 × 4 pixels at the origin of a 16 × 4
+    // frame, and `single` into the 4 × 4 pixels at x 8.
+    addMipImages :: (tree: *RenderTree, mipmapped: TextureHandle, single: TextureHandle) {
+        ctx := RenderContext.init(tree);
+        ctx.addImage(Frame.make(0.0, 0.0, 4.0, 4.0), mipmapped);
+        ctx.addImage(Frame.make(8.0, 0.0, 4.0, 4.0), single);
+    }
+
+    // The mipmapped image at the mean of its cells, the other white.
+    expectMipSamples :: (px: []u8) -> ! {
+        for y in 0..4 {
+            for x in 0..4 {
+                try expectRgb(px, 16, x, y, 4, 4, 4, 3);
+                try expectRgb(px, 16, x + 8, y, 255, 255, 255, 2);
+            }
+        }
+    }
+
+    // Whether a pixel of the columns [x0, x1) carries ink.
+    inkedColumns :: (px: []u8, w: i64, h: i64, x0: i64, x1: i64) -> bool {
+        for y in 0..h {
+            for x in x0..x1 {
+                if px[(y * w + x) * 4] > 128 { return true; }
+            }
+        }
+        false
+    }
+
+    // A GPU that draws nothing and counts the state it is given. It makes
+    // no buffer for the next `bufferFailures` createBuffer calls. It makes
+    // render targets and copies of the frame while `makesTargets`, and
+    // opens a pass on them while `opensPasses`, but none from its beginPass
+    // call `refusesFrom` on, counted from 1. While `shares`, the bytes of
+    // the buffers it makes are the CPU's to write, as bufferContents hands
+    // them.
     RecordingGpu :: struct {
         handles: u32 = 0;
+        bufferFailures: i64 = 0;
+        shares: bool = false;
+        shared: List(SharedBuffer) = .{};
+        // The vertex buffer bound, the updateBufferAt calls, and the first
+        // vertex of each triangle draw.
+        vertexBuffer: BufferHandle = 0;
+        uploads: i64 = 0;
+        drawnFrom: List(i32) = .{};
+        // The setFragmentConstants calls at slots 0 and 1, and those of them
+        // in a pass.
+        fragmentSends: [2]i64 = .[0, 0];
+        passSends: i64 = 0;
+        triangleDraws: i64 = 0;
         shader: ShaderHandle = 0;
         shaderBinds: i64 = 0;
         depthMode: DepthMode = .disabled;
         depthModeSets: i64 = 0;
-        skinnedDraws: i64 = 0;
+        cullMode: CullMode = .none;
+        cullModeSets: i64 = 0;
+        makesTargets: bool = false;
+        blendMode: BlendMode = .alpha;
+        // Whether a pass beginPass opened is open, and the draws in one.
+        inPass: bool = false;
+        passDraws: i64 = 0;
+        // The shader of each triangle draw, and the taps the last
+        // setFragmentConstants at slot 2 handed over.
+        drawnShaders: List(ShaderHandle) = .{};
+        taps: [24]f32 = @default;
+        texture: TextureHandle = 0;
+        destroyed: List(TextureHandle) = .{};
+        // The draws that sample a texture destroyTexture destroyed.
+        destroyedTextureDraws: i64 = 0;
+        scissor: PixelBox = .{};
+        opensPasses: bool = false;
+        refusesFrom: ?i64 = null;
+        // Whether setShader came since the last beginPass or endPass, which
+        // leave no shader bound, and the draws that came with none.
+        shaderSet: bool = false;
+        unboundDraws: i64 = 0;
+        // The colour of each shrink quad's vertices, its bounds in uv.
+        shrinkBounds: List([4]f32) = .{};
+        // The x offset of the last bone of the palette held, and the
+        // skinned and rigid mesh draws.
+        boneShift: f32 = 0.0;
+        skinned: List(MeshDraw) = .{};
+        meshes: List(MeshDraw) = .{};
+        // The setFragmentConstants calls at the material slot, and the
+        // table the last handed over.
+        materialSends: i64 = 0;
+        materials: [64]f32 = @default;
+        // What rowsRunUp gives.
+        rowsUp: bool = false;
+        // Every vertex float updateBufferAt was handed, and the blend and
+        // cull modes of each triangle draw.
+        uploaded: List(f32) = .{};
+        blends: List(BlendMode) = .{};
+        culls: List(CullMode) = .{};
+        // The target of each beginPass and its clear, the endPass calls, and
+        // the frameColor calls.
+        passes: List(RenderTargetHandle) = .{};
+        passClears: List(?ClearColor) = .{};
+        endedPasses: i64 = 0;
+        frameReads: i64 = 0;
+        // The targets made with no colour.
+        colorless: List(RenderTargetHandle) = .{};
+        // Each table handed over at WATER_SLOT, and the depth mode, vertex
+        // buffer and texture of each triangle draw.
+        waters: List([WATER_TABLE_FLOATS]f32) = .{};
+        depths: List(DepthMode) = .{};
+        drawnBuffers: List(BufferHandle) = .{};
+        drawnTextures: List(TextureHandle) = .{};
 
         nextHandle :: (self: *RecordingGpu) -> u32 {
             self.handles += 1;
             self.handles
         }
+
+        sampled :: (self: *RecordingGpu) {
+            if !self.shaderSet { self.unboundDraws += 1; }
+            if self.inPass { self.passDraws += 1; }
+            for t in self.destroyed {
+                if t == self.texture { self.destroyedTextureDraws += 1; }
+            }
+        }
+
+        meshDraw :: (self: *RecordingGpu) -> MeshDraw {
+            if !self.shaderSet { self.unboundDraws += 1; }
+            MeshDraw{ boneShift = self.boneShift, triangleDraws = self.triangleDraws, shaderBinds = self.shaderBinds, shader = self.shader, cull = self.cullMode, depth = self.depthMode }
+        }
+    }
+
+    PixelBox :: struct {
+        x, y, w, h: i32;
+    }
+
+    // The beginPass call, counted from 1, from which on a RecordingGpu
+    // opens no pass, and what it then counts: the beginPass and endPass
+    // calls, the triangle draws, those in a pass, and the mesh draws.
+    RefusedPasses :: struct {
+        from, passes, ended, draws, passDraws, meshes: i64;
+    }
+
+    // A buffer of a RecordingGpu that shares its bytes.
+    SharedBuffer :: struct {
+        handle: BufferHandle;
+        bytes: []u8;
+    }
+
+    // A mesh draw: the bone shift it skins against, the triangle draws and
+    // shader binds before it, and the shader, cull mode and depth mode it
+    // draws with.
+    MeshDraw :: struct {
+        boneShift: f32;
+        triangleDraws: i64;
+        shaderBinds: i64;
+        shader: ShaderHandle;
+        cull: CullMode;
+        depth: DepthMode;
     }
 
     impl GPU for RecordingGpu {
@@ -194,51 +492,495 @@ rendererTest :: scope {
         beginFrame :: (self: *RecordingGpu, clear: ClearColor) -> bool => true;
         endFrame :: (self: *RecordingGpu, targetTime: f64) {}
         createShader :: (self: *RecordingGpu, vsrc: string, fsrc: string) -> ShaderHandle => self.nextHandle();
-        createBuffer :: (self: *RecordingGpu, sizeBytes: i64) -> BufferHandle => self.nextHandle();
+        createBuffer :: (self: *RecordingGpu, sizeBytes: i64) -> BufferHandle {
+            if self.bufferFailures > 0 {
+                self.bufferFailures -= 1;
+                return 0;
+            }
+            handle := self.nextHandle();
+            if self.shares { self.shared.append(.{ handle = handle, bytes = mem.alloc(context.allocator, u8, sizeBytes) }); }
+            handle
+        }
         createIndexBuffer :: (self: *RecordingGpu, sizeBytes: i64) -> IndexHandle => self.nextHandle();
         updateIndexBuffer :: (self: *RecordingGpu, buf: IndexHandle, data: *void, sizeBytes: i64) {}
         updateBuffer :: (self: *RecordingGpu, buf: BufferHandle, data: *void, sizeBytes: i64) {}
-        updateBufferAt :: (self: *RecordingGpu, buf: BufferHandle, data: *void, sizeBytes: i64, byteOffset: i64) {}
+        updateBufferAt :: (self: *RecordingGpu, buf: BufferHandle, data: *void, sizeBytes: i64, byteOffset: i64) {
+            self.uploads += 1;
+            v := data as [*]f32;
+            for i in 0..sizeBytes / UI_VERTEX_BYTES {
+                at := i * UI_VERTEX_FLOATS;
+                if v[at + 8] == -6.0 { self.shrinkBounds.append(.[v[at + 4], v[at + 5], v[at + 6], v[at + 7]]); }
+            }
+            for i in 0..sizeBytes / 4 { self.uploaded.append(v[i]); }
+        }
+        bufferContents :: (self: *RecordingGpu, buf: BufferHandle) -> ?[]u8 {
+            for b in self.shared.items {
+                if b.handle == buf { return b.bytes; }
+            }
+            null
+        }
         bufferInFlight :: (self: *RecordingGpu, buf: BufferHandle) -> bool => false;
         createTexture :: (self: *RecordingGpu, w: i32, h: i32, format: TextureFormat, pixels: *void) -> TextureHandle => self.nextHandle();
         createTextureMipmapped :: (self: *RecordingGpu, w: i32, h: i32, format: TextureFormat, pixels: *void) -> ?TextureHandle => self.nextHandle();
         updateTextureRegion :: (self: *RecordingGpu, tex: TextureHandle, x: i32, y: i32, w: i32, h: i32, pixels: *void) {}
-        createRenderTarget :: (self: *RecordingGpu, w: i32, h: i32, color: RenderTargetColor, depth: RenderTargetDepth) -> ?RenderTargetHandle => null;
-        renderTargetColor :: (self: *RecordingGpu, rt: RenderTargetHandle) -> ?TextureHandle => null;
+        updatesInDrawOrder :: (self: *RecordingGpu) -> bool => false;
+        createRenderTarget :: (self: *RecordingGpu, w: i32, h: i32, color: RenderTargetColor, depth: RenderTargetDepth) -> ?RenderTargetHandle {
+            if !self.makesTargets { return null; }
+            rt := self.nextHandle();
+            if color == .none { self.colorless.append(rt); }
+            rt
+        }
+        renderTargetColor :: (self: *RecordingGpu, rt: RenderTargetHandle) -> ?TextureHandle {
+            if !self.makesTargets { return null; }
+            for t in self.colorless.items {
+                if t == rt { return null; }
+            }
+            rt
+        }
         renderTargetDepth :: (self: *RecordingGpu, rt: RenderTargetHandle) -> ?TextureHandle => null;
+        rowsRunUp :: (self: *RecordingGpu) -> bool => self.rowsUp;
         destroyShader :: (self: *RecordingGpu, sh: ShaderHandle) {}
         destroyBuffer :: (self: *RecordingGpu, buf: BufferHandle) {}
         destroyIndexBuffer :: (self: *RecordingGpu, buf: IndexHandle) {}
-        destroyTexture :: (self: *RecordingGpu, tex: TextureHandle) {}
+        destroyTexture :: (self: *RecordingGpu, tex: TextureHandle) {
+            self.destroyed.append(tex);
+        }
         destroyRenderTarget :: (self: *RecordingGpu, rt: RenderTargetHandle) {}
-        beginPass :: (self: *RecordingGpu, rt: RenderTargetHandle, clear: ClearColor) -> bool => false;
-        endPass :: (self: *RecordingGpu) {}
-        frameColor :: (self: *RecordingGpu, x: i32, y: i32, w: i32, h: i32) -> ?TextureHandle => null;
+        beginPass :: (self: *RecordingGpu, rt: RenderTargetHandle, clear: ?ClearColor) -> bool {
+            self.passes.append(rt);
+            self.passClears.append(clear);
+            opens := self.opensPasses;
+            if n := self.refusesFrom {
+                if self.passes.len >= n { opens = false; }
+            }
+            self.inPass = opens;
+            self.shaderSet = false;
+            opens
+        }
+        endPass :: (self: *RecordingGpu) {
+            self.endedPasses += 1;
+            self.inPass = false;
+            self.shaderSet = false;
+        }
+        frameColor :: (self: *RecordingGpu, x: i32, y: i32, w: i32, h: i32) -> ?TextureHandle {
+            self.frameReads += 1;
+            if !self.makesTargets { return null; }
+            self.nextHandle()
+        }
         setShader :: (self: *RecordingGpu, sh: ShaderHandle) {
             self.shader = sh;
             self.shaderBinds += 1;
+            self.shaderSet = true;
         }
-        setVertexBuffer :: (self: *RecordingGpu, buf: BufferHandle) {}
+        setVertexBuffer :: (self: *RecordingGpu, buf: BufferHandle) {
+            self.vertexBuffer = buf;
+        }
         setIndexBuffer :: (self: *RecordingGpu, buf: IndexHandle) {}
         setInstanceBuffer :: (self: *RecordingGpu, buf: BufferHandle) {}
-        setTexture :: (self: *RecordingGpu, slot: u32, tex: TextureHandle) {}
+        setTexture :: (self: *RecordingGpu, slot: u32, tex: TextureHandle) {
+            if slot == 0 { self.texture = tex; }
+        }
         setTextureAddress :: (self: *RecordingGpu, slot: u32, mode: TextureAddress) {}
         setVertexConstants :: (self: *RecordingGpu, slot: u32, data: *void, sizeBytes: i64) {}
-        setFragmentConstants :: (self: *RecordingGpu, slot: u32, data: *void, sizeBytes: i64) {}
-        setScissor :: (self: *RecordingGpu, x: i32, y: i32, w: i32, h: i32) {}
+        setFragmentConstants :: (self: *RecordingGpu, slot: u32, data: *void, sizeBytes: i64) {
+            if slot < 2 {
+                self.fragmentSends[slot] += 1;
+                if self.inPass { self.passSends += 1; }
+                return;
+            }
+            v := data as [*]f32;
+            if slot == WATER_SLOT {
+                table : [WATER_TABLE_FLOATS]f32 = @default;
+                for i in 0..sizeBytes / 4 { table[i] = v[i]; }
+                self.waters.append(table);
+                return;
+            }
+            if slot == 3 {
+                self.materialSends += 1;
+                for i in 0..sizeBytes / 4 { self.materials[i] = v[i]; }
+                return;
+            }
+            for i in 0..sizeBytes / 4 { self.taps[i] = v[i]; }
+        }
+        setScissor :: (self: *RecordingGpu, x: i32, y: i32, w: i32, h: i32) {
+            self.scissor = .{ x = x, y = y, w = w, h = h };
+        }
         disableScissor :: (self: *RecordingGpu) {}
         setDepthMode :: (self: *RecordingGpu, mode: DepthMode) {
             self.depthMode = mode;
             self.depthModeSets += 1;
         }
-        setBlendMode :: (self: *RecordingGpu, mode: BlendMode) {}
-        setCullMode :: (self: *RecordingGpu, mode: CullMode) {}
-        setBonePalette :: (self: *RecordingGpu, data: *void, count: i32) {}
-        drawTriangles :: (self: *RecordingGpu, vertexOffset: i32, vertexCount: i32) {}
-        drawIndexed :: (self: *RecordingGpu, indexOffset: i32, indexCount: i32) {}
+        setBlendMode :: (self: *RecordingGpu, mode: BlendMode) {
+            self.blendMode = mode;
+        }
+        setCullMode :: (self: *RecordingGpu, mode: CullMode) {
+            self.cullMode = mode;
+            self.cullModeSets += 1;
+        }
+        setBonePalette :: (self: *RecordingGpu, data: *void, count: i32) {
+            bones := data as [*]BoneMatrix;
+            self.boneShift = bones[count - 1].rows[0][3];
+        }
+        drawTriangles :: (self: *RecordingGpu, vertexOffset: i32, vertexCount: i32) {
+            self.triangleDraws += 1;
+            self.drawnFrom.append(vertexOffset);
+            if bytes := self.bufferContents(self.vertexBuffer) {
+                v := (bytes[vertexOffset as i64 * UI_VERTEX_BYTES..].ptr as *void) as [*]f32;
+                for i in 0..vertexCount as i64 * UI_VERTEX_FLOATS { self.uploaded.append(v[i]); }
+            }
+            self.blends.append(self.blendMode);
+            self.culls.append(self.cullMode);
+            self.depths.append(self.depthMode);
+            self.drawnBuffers.append(self.vertexBuffer);
+            self.drawnTextures.append(self.texture);
+            self.drawnShaders.append(self.shader);
+            self.sampled();
+        }
+        drawIndexed :: (self: *RecordingGpu, indexOffset: i32, indexCount: i32) {
+            self.meshes.append(self.meshDraw());
+        }
         drawIndexedInstanced :: (self: *RecordingGpu, indexOffset: i32, indexCount: i32, instanceCount: i32) {}
         drawSkinned :: (self: *RecordingGpu, indexOffset: i32, indexCount: i32) {
-            self.skinnedDraws += 1;
+            self.skinned.append(self.meshDraw());
+        }
+    }
+
+    // Vertex `i` of the vertices `gpu` was handed.
+    vertexAt :: (gpu: *RecordingGpu, i: i64) -> []f32 => gpu.uploaded.items[i * UI_VERTEX_FLOATS..(i + 1) * UI_VERTEX_FLOATS];
+
+    // A 32 × 32 scene: red over its top left quarter, green over its bottom
+    // left, white at half its alpha over its bottom right, and nothing
+    // over its top right.
+    addBakedScene :: (tree: *RenderTree) {
+        ctx := RenderContext.init(tree);
+        ctx.addRect(Frame.make(0.0, 0.0, 16.0, 16.0), RED);
+        ctx.addRect(Frame.make(0.0, 16.0, 16.0, 16.0), GREEN);
+        ctx.addRect(Frame.make(16.0, 16.0, 16.0, 16.0), Color{ r = 255, g = 255, b = 255, a = 128 });
+    }
+
+    // A blue 64 × 32 frame that shows the render target `rt` over its left
+    // half, and over its right half as a quad whose top lies 4 points right
+    // of its bottom.
+    addBakeShown :: (tree: *RenderTree, rt: RenderTargetHandle) {
+        ctx := RenderContext.init(tree);
+        ctx.addRect(Frame.make(0.0, 0.0, 64.0, 32.0), BLUE);
+        ctx.addRenderTargetImage(Frame.make(0.0, 0.0, 32.0, 32.0), rt);
+        ctx.addRenderTargetQuad(
+            .[.{ x = 36.0, y = 0.0 }, .{ x = 64.0, y = 0.0 }, .{ x = 60.0, y = 32.0 }, .{ x = 32.0, y = 32.0 }],
+            rt,
+            .[.{ x = 0.0, y = 0.0 }, .{ x = 1.0, y = 0.0 }, .{ x = 1.0, y = 1.0 }, .{ x = 0.0, y = 1.0 }]);
+    }
+
+    // The scene of addBakedScene upright in both places addBakeShown shows
+    // it, its white over the blue as the white drawn into the frame shows.
+    expectBakeShown :: (px: []u8) -> ! {
+        try expectRgb(px, 64, 8, 8, 255, 0, 0, 1);
+        try expectRgb(px, 64, 24, 8, 0, 0, 255, 1);
+        try expectRgb(px, 64, 8, 24, 0, 255, 0, 1);
+        try expectRgb(px, 64, 24, 24, 128, 128, 255, 2);
+        try expectRgb(px, 64, 42, 8, 255, 0, 0, 1);
+        try expectRgb(px, 64, 56, 8, 0, 0, 255, 1);
+        try expectRgb(px, 64, 42, 24, 0, 255, 0, 1);
+        try expectRgb(px, 64, 56, 24, 128, 128, 255, 2);
+        // The quad leaves the top of the column at x 33 and covers its
+        // bottom.
+        try expectRgb(px, 64, 33, 2, 0, 0, 255, 1);
+        try expectRgb(px, 64, 33, 30, 0, 255, 0, 1);
+    }
+
+    // A blue 64 × 32 frame, its left half the render target `rt` and its
+    // right half a red rect, each inside a clip to its half with corners
+    // rounded by 12 points.
+    addClippedBake :: (tree: *RenderTree, rt: RenderTargetHandle) {
+        ctx := RenderContext.init(tree);
+        ctx.addRect(Frame.make(0.0, 0.0, 64.0, 32.0), BLUE);
+        ctx.pushClip(Frame.make(0.0, 0.0, 32.0, 32.0), 12.0);
+        ctx.addRenderTargetImage(Frame.make(0.0, 0.0, 32.0, 32.0), rt);
+        ctx.popClip();
+        ctx.pushClip(Frame.make(32.0, 0.0, 32.0, 32.0), 12.0);
+        ctx.addRect(Frame.make(32.0, 0.0, 32.0, 32.0), RED);
+        ctx.popClip();
+    }
+
+    // The scenes of masks, each 200 × 200 pixels.
+    MaskScene :: enum {
+        // Green over red inside a mask that fades down its box, on blue,
+        // then white at half alpha after the pop.
+        fade;
+        // Inside a mask that fades down the frame, red, and white inside a
+        // mask at half alpha over the right half.
+        nested;
+        // White inside a clear mask inside a clip with rounded corners, on
+        // blue.
+        clipped;
+        // On blue, at half a group's opacity inside a mask that fades down
+        // the middle half across, red over the left and green over the
+        // right, the green over the red where they overlap.
+        opacity;
+        // Red over the left half and blue over the right; inside a mask at
+        // half alpha over the middle half across, green over its top left,
+        // then a backdrop blur over the middle.
+        blur;
+        // Inside a mask at half alpha over all but the left quarter, a
+        // green mesh over the frame inside a clip to the frame with
+        // corners rounded by 40 points.
+        mesh;
+        // At 2 pixels a point, white inside a mask that fades down a box
+        // past the frame's top left.
+        hidpi;
+    }
+
+    // The blur last, the one that reads the frame.
+    MASK_SCENES : [7]MaskScene : .[.fade, .nested, .clipped, .opacity, .mesh, .hidpi, .blur];
+
+    // The pixels a point of `scene`.
+    maskSceneScale :: (scene: MaskScene) -> f32 => if scene == .hidpi then 2.0 else 1.0;
+
+    // Puts `scene` in `tree`. The mesh scene draws the quad of holdMeshes.
+    addMaskScene :: (tree: *RenderTree, scene: MaskScene) {
+        all := Frame.make(0.0, 0.0, 200.0, 200.0);
+        half := Color{ r = 0, g = 0, b = 0, a = 128 };
+        ctx := RenderContext.init(tree);
+        match scene {
+            case .fade: {
+                ctx.addRect(all, BLUE);
+                ctx.pushMask(Frame.make(50.0, 50.0, 100.0, 100.0), FADE_MASK);
+                ctx.addRect(all, RED);
+                ctx.addRect(all, GREEN);
+                ctx.popMask();
+                ctx.addRect(Frame.make(0.0, 0.0, 20.0, 20.0), Color{ r = 255, g = 255, b = 255, a = 128 });
+            }
+            case .nested: {
+                ctx.pushMask(all, FADE_MASK);
+                ctx.addRect(all, RED);
+                ctx.pushMask(Frame.make(100.0, 0.0, 100.0, 200.0), half);
+                ctx.addRect(all, COLOR_WHITE);
+                ctx.popMask();
+                ctx.popMask();
+            }
+            case .clipped: {
+                ctx.addRect(all, BLUE);
+                ctx.pushClip(Frame.make(20.0, 20.0, 100.0, 100.0), 40.0);
+                ctx.pushMask(Frame.make(20.0, 20.0, 100.0, 100.0), COLOR_TRANSPARENT);
+                ctx.addRect(all, COLOR_WHITE);
+                ctx.popMask();
+                ctx.popClip();
+            }
+            case .opacity: {
+                ctx.addRect(all, BLUE);
+                ctx.pushOpacity(0.5);
+                ctx.pushMask(Frame.make(50.0, 0.0, 100.0, 200.0), FADE_MASK);
+                ctx.addRect(Frame.make(0.0, 0.0, 125.0, 200.0), RED);
+                ctx.addRect(Frame.make(75.0, 0.0, 125.0, 200.0), GREEN);
+                ctx.popMask();
+                ctx.popOpacity(1.0);
+            }
+            case .blur: {
+                ctx.addRect(Frame.make(0.0, 0.0, 100.0, 200.0), RED);
+                ctx.addRect(Frame.make(100.0, 0.0, 100.0, 200.0), BLUE);
+                ctx.pushMask(Frame.make(50.0, 0.0, 100.0, 200.0), half);
+                ctx.addRect(Frame.make(50.0, 0.0, 50.0, 50.0), GREEN);
+                ctx.addBackdropBlur(Frame.make(50.0, 25.0, 100.0, 100.0), 0.0, 4.0);
+                ctx.popMask();
+            }
+            case .mesh: {
+                ctx.pushMask(Frame.make(50.0, 0.0, 150.0, 200.0), half);
+                ctx.pushClip(all, 40.0);
+                ctx.addMesh(0, 6, math.Mat4.identity(), GREEN);
+                ctx.popClip();
+                ctx.popMask();
+            }
+            case .hidpi: {
+                ctx.pushMask(Frame.make(-25.0, -25.0, 75.0, 75.0), FADE_MASK);
+                ctx.addRect(Frame.make(0.0, 0.0, 100.0, 100.0), COLOR_WHITE);
+                ctx.popMask();
+            }
+        }
+    }
+
+    // What `scene` draws over a black frame.
+    expectMaskScene :: (px: []u8, scene: MaskScene) -> ! {
+        match scene {
+            case .fade: {
+                try expectRgb(px, 200, 100, 100, 0, 126, 129, 2);
+                try expectRgb(px, 200, 160, 100, 0, 0, 255);
+                try expectRgb(px, 200, 10, 10, 128, 128, 255, 2);
+            }
+            case .nested: {
+                try expectRgb(px, 200, 150, 100, 127, 64, 64, 2);
+                try expectRgb(px, 200, 50, 100, 127, 0, 0, 2);
+            }
+            case .clipped: {
+                // The clip's top right corner is an arc of 40 about 80, 60,
+                // which covers 39% of the pixel at 103, 27.
+                try expectRgb(px, 200, 103, 27, 0, 0, 255);
+            }
+            case .opacity: {
+                try expectRgb(px, 200, 60, 100, 64, 0, 192, 2);
+                try expectRgb(px, 200, 100, 100, 32, 64, 160, 2);
+                try expectRgb(px, 200, 25, 100, 0, 0, 255);
+                try expectRgb(px, 200, 175, 100, 0, 0, 255);
+            }
+            case .blur: {
+                try expectRgb(px, 200, 99, 75, 198, 0, 57, 2);
+                try expectRgb(px, 200, 100, 75, 57, 0, 198, 2);
+                try expectRgb(px, 200, 60, 48, 178, 77, 0, 2);
+                try expectRgb(px, 200, 75, 10, 127, 128, 0, 2);
+                try expectRgb(px, 200, 120, 150, 0, 0, 255);
+            }
+            case .mesh: {
+                try expectRgb(px, 200, 198, 2, 0, 0, 0);
+                try expectRgb(px, 200, 160, 4, 0, 107, 0, 1);
+                try expectRgb(px, 200, 100, 100, 0, 107, 0, 1);
+                try expectRgb(px, 200, 25, 100, 0, 0, 0);
+            }
+            case .hidpi: {
+                try expectRgb(px, 200, 50, 49, 86, 86, 86, 2);
+            }
+        }
+    }
+
+    // A 64 × 64 bitmap whose texel at column i and row j is red 4i + 2 and
+    // green 4j + 2: a pixel's red and green tell the texel it shows.
+    rampBitmap :: () -> Bitmap {
+        px := mem.alloc(context.allocator, u8, 64 * 64 * 4);
+        for j in 0..64 {
+            for i in 0..64 {
+                o := (j * 64 + i) * 4;
+                px[o] = (4 * i + 2) as u8;
+                px[o + 1] = (4 * j + 2) as u8;
+                px[o + 2] = 0;
+                px[o + 3] = 255;
+            }
+        }
+        Bitmap{ id = nextBitmapId(), width = 64, height = 64, pixels = string{ ptr = *px[0], len = px.len } }
+    }
+
+    // The scenes of water over the ramp bitmap, each 192 × 64 points: a
+    // left, a middle and a right part, each 64 points wide.
+    WaterScene :: enum {
+        // Over the left part from 7.5 points down, a flow of amplitude 4
+        // and wavelength 32 that runs 8 points a second, at 1 second; over
+        // the middle part, the same at 3 seconds.
+        flow;
+        // Rings of width 8 and amplitude 3: of radius 12 about the point
+        // 40.5, 32.5 of the left part, and of radius 20 about 104.5, 32.5
+        // of the middle. Over the right part, rings of radii 10 and 22
+        // about 168.5, 32.5, of width 6 and amplitude 2.
+        ripples;
+        // Over the left part, a reflection that fades from 1 to 0. Over a
+        // blue middle part, a surface inside a clip with corners rounded by
+        // 16 points. Over the right part, a surface at half opacity.
+        cut;
+        // A red left part, a surface over the middle, the first skinned
+        // triangle of holdMeshes over the red, a surface over the right,
+        // and a green rect over the top right corner of that surface.
+        state;
+    }
+
+    WATER_SCENES : [4]WaterScene : .[.flow, .ripples, .cut, .state];
+
+    // Puts `scene` in `tree`, its water showing `ramp`.
+    addWaterScene :: (tree: *RenderTree, scene: WaterScene, ramp: *Bitmap) {
+        ctx := RenderContext.init(tree);
+        source : WaterSource = .bitmap(ramp);
+        left := Frame.make(0.0, 0.0, 64.0, 64.0);
+        middle := Frame.make(64.0, 0.0, 64.0, 64.0);
+        right := Frame.make(128.0, 0.0, 64.0, 64.0);
+        match scene {
+            case .flow: {
+                flow := WaterFlow{ amplitude = 4.0, wavelength = 32.0, speed = 8.0, time = 1.0 };
+                ctx.addWaterSurface(Frame.make(0.0, 7.5, 64.0, 64.0), source, .{ flow = flow });
+                flow.time = 3.0;
+                ctx.addWaterSurface(Frame.make(64.0, 7.5, 64.0, 64.0), source, .{ flow = flow });
+            }
+            case .ripples: {
+                one : [1]WaterRipple = .[.{ center = .{ x = 40.5, y = 32.5 }, radius = 12.0, width = 8.0, amplitude = 3.0 }];
+                ctx.addWaterSurface(left, source, .{ ripples = one[..] });
+                wider : [1]WaterRipple = .[.{ center = .{ x = 104.5, y = 32.5 }, radius = 20.0, width = 8.0, amplitude = 3.0 }];
+                ctx.addWaterSurface(middle, source, .{ ripples = wider[..] });
+                two : [2]WaterRipple = .[
+                    .{ center = .{ x = 168.5, y = 32.5 }, radius = 10.0, width = 6.0, amplitude = 2.0 },
+                    .{ center = .{ x = 168.5, y = 32.5 }, radius = 22.0, width = 6.0, amplitude = 2.0 },
+                ];
+                ctx.addWaterSurface(right, source, .{ ripples = two[..] });
+            }
+            case .cut: {
+                ctx.addWaterReflection(left, source, .{}, .{ near = 1.0, far = 0.0 });
+                ctx.addRect(middle, BLUE);
+                ctx.pushClip(middle, 16.0);
+                ctx.addWaterSurface(middle, source, .{});
+                ctx.popClip();
+                ctx.pushOpacity(0.5);
+                ctx.addWaterSurface(right, source, .{});
+                ctx.popOpacity(1.0);
+            }
+            case .state: {
+                ctx.addRect(left, RED);
+                ctx.addWaterSurface(middle, source, .{});
+                ctx.addSkinnedMesh(0, 3, math.Mat4.identity(), COLOR_WHITE);
+                ctx.addWaterSurface(right, source, .{});
+                ctx.addRect(Frame.make(176.0, 0.0, 16.0, 16.0), GREEN);
+            }
+        }
+    }
+
+    // What `scene` draws over a black frame.
+    expectWaterScene :: (px: []u8, scene: WaterScene) -> ! {
+        match scene {
+            case .flow: {
+                // At 1 second the crest 16 points down the frame moves the
+                // texture 4 points right, and the trough 32 points down 4
+                // points left; at 3 seconds, the other way.
+                try expectRgb(px, 192, 20, 23, 66, 64, 0, 2);
+                try expectRgb(px, 192, 20, 31, 82, 96, 0, 2);
+                try expectRgb(px, 192, 20, 39, 98, 128, 0, 2);
+                try expectRgb(px, 192, 84, 23, 98, 64, 0, 2);
+                try expectRgb(px, 192, 84, 39, 66, 128, 0, 2);
+            }
+            case .ripples: {
+                // Each ring moves the texture 3 points away from its centre
+                // at its middle, and nothing inside or outside it.
+                try expectRgb(px, 192, 52, 32, 198, 130, 0, 2);
+                try expectRgb(px, 192, 28, 32, 126, 130, 0, 2);
+                try expectRgb(px, 192, 40, 20, 162, 94, 0, 2);
+                try expectRgb(px, 192, 44, 32, 178, 130, 0, 2);
+                try expectRgb(px, 192, 60, 32, 242, 130, 0, 2);
+                try expectRgb(px, 192, 124, 32, 230, 130, 0, 2);
+                try expectRgb(px, 192, 116, 32, 210, 130, 0, 2);
+                try expectRgb(px, 192, 178, 32, 194, 130, 0, 2);
+                try expectRgb(px, 192, 190, 32, 242, 130, 0, 2);
+                try expectRgb(px, 192, 184, 32, 226, 130, 0, 2);
+            }
+            case .cut: {
+                // The reflection's top row shows the texture's bottom row,
+                // and its middle row the row above the texture's middle at
+                // 32.5 / 64 less alpha.
+                try expectRgb(px, 192, 10, 0, 42, 252, 0, 2);
+                try expectRgb(px, 192, 10, 32, 21, 62, 0, 2);
+                try expectRgb(px, 192, 65, 1, 0, 0, 255, 2);
+                try expectRgb(px, 192, 96, 32, 130, 130, 0, 2);
+                try expectRgb(px, 192, 138, 32, 21, 65, 0, 2);
+            }
+            case .state: {
+                try expectRgb(px, 192, 4, 60, 255, 0, 0);
+                try expectRgb(px, 192, 28, 32, 214, 214, 214, 1);
+                try expectRgb(px, 192, 74, 20, 42, 82, 0, 2);
+                try expectRgb(px, 192, 168, 50, 162, 202, 0, 2);
+                try expectRgb(px, 192, 180, 4, 0, 255, 0);
+            }
+        }
+    }
+
+    // A target of opaque red in addClippedBake shows as the red rect does,
+    // the blue left outside the rounded corners.
+    expectClippedBake :: (px: []u8) -> ! {
+        try expectRgb(px, 64, 1, 1, 0, 0, 255);
+        for y in 0..32 {
+            for x in 0..32 {
+                o := (y * 64 + x + 32) * 4;
+                try expectRgb(px, 64, x, y, px[o] as i64, px[o + 1] as i64, px[o + 2] as i64, 1);
+            }
         }
     }
 }
@@ -741,7 +1483,7 @@ rendererTest :: scope {
         defer arena.deinit();
         push .{ allocator = arena } {
             gpu : MetalGPU = .{};
-            try test.expect(gpu.initOffscreen(128, 32));
+            try test.expect(gpu.initOffscreen(160, 32));
             renderer : UIRenderer = .{};
             renderer.gpu = gpu as GPU;
             renderer.init();
@@ -749,7 +1491,7 @@ rendererTest :: scope {
             tree := RenderTree.init();
             ctx := RenderContext.init(*tree);
             for i in 0..4 { rendererTest.swatch(*ctx, i, 0.0, 30); }
-            for i in 0..40 { rendererTest.swatch(*ctx, i, 8.0, 2); }
+            for i in 0..50 { rendererTest.swatch(*ctx, i, 8.0, 1); }
             p := Path.init();
             p.moveTo(4.5, 24.0);
             for i in 1..4000 {
@@ -757,14 +1499,48 @@ rendererTest :: scope {
             }
             ctx.addStroke(*p, rendererTest.GRAD_ALONG, .{ width = 4.0 });
 
-            px := mem.alloc(context.allocator, u8, 128 * 32 * 4);
-            try test.expect(rendererTest.drawTree(*gpu, *renderer, *tree, 128.0, 32.0, px));
-            try rendererTest.expectRgb(px, 128, 6, 3, 10, 245, 0);
-            try rendererTest.expectRgb(px, 128, 48, 11, 80, 175, 0);
-            try rendererTest.expectRgb(px, 128, 100, 24, 51, 0, 204);
+            px := mem.alloc(context.allocator, u8, 160 * 32 * 4);
+            try test.expect(rendererTest.drawTree(*gpu, *renderer, *tree, 160.0, 32.0, px));
+            try rendererTest.expectRgb(px, 160, 6, 3, 10, 245, 0);
+            try rendererTest.expectRgb(px, 160, 48, 11, 80, 175, 0);
+            try rendererTest.expectRgb(px, 160, 148, 11, 245, 10, 0);
+            try rendererTest.expectRgb(px, 160, 100, 24, 51, 0, 204);
         }
     } else {
         try test.skip("Metal UI renderer tests run on macOS");
+    }
+}
+
+@test("ui renderer gives one gradient on boxes at different places one table entry, and gradients of the same stops one run of them") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{};
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        for i in 0..64 {
+            box := Frame.make(4.0 + (i % 8) as f32 * 30.0, 4.0 + (i / 8) as f32 * 30.0, 24.0, 20.0);
+            if i % 2 == 0 { ctx.addRect(box, rendererTest.GRAD_GEM); } else { ctx.addRoundedRect(box, rendererTest.GRAD_GEM, 6.0); }
+        }
+
+        renderer.begin(256.0, 256.0, 0);
+        renderer.process(*tree);
+        renderer.flush();
+        try test.expectEqual(renderer.gradientCount, 1);
+        try test.expectEqual(renderer.gradientStopCount, 4);
+        try test.expectEqual(gpu.triangleDraws, 1);
+
+        aside := rendererTest.GRAD_GEM;
+        aside.center = Point{ x = 0.6, y = 0.5 };
+        ctx.addRect(Frame.make(4.0, 4.0, 24.0, 20.0), aside);
+        renderer.begin(256.0, 256.0, 0);
+        renderer.process(*tree);
+        renderer.flush();
+        try test.expectEqual(renderer.gradientCount, 2);
+        try test.expectEqual(renderer.gradientStopCount, 4);
     }
 }
 
@@ -834,6 +1610,77 @@ rendererTest :: scope {
     }
 }
 
+@test("ui renderer draws a baked fill and stroke as the vertices of addFill and addStroke, moved by the offset, with the gradient moved along and the edges of the finer of the two scales") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{};
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        renderer.dpiScale = 3.0;
+        p := Path.init();
+        rendererTest.bakedShape(*p);
+        transform := Affine.rotation(0.3).then(Affine.scaling(1.25, 1.25)).then(Affine.translation(6.0, 4.0));
+        style := StrokeStyle{ width = 2.5, cap = .round, join = .round, dash = .[7.0, 3.0], dashPhase = 2.0 };
+        fill := BakedPath.fill(*p, .evenOdd, 3.0, transform);
+        stroke := BakedPath.stroke(*p, style, 3.0, transform);
+
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.addFill(*p, rendererTest.RED, .evenOdd, transform);
+        ctx.addStroke(*p, rendererTest.BLUE, style, transform);
+        drawn := rendererTest.drawnFloats(*gpu, *renderer, *tree);
+        try test.expect(drawn.len > 0);
+
+        tree.clear();
+        ctx = RenderContext.init(*tree);
+        ctx.addBakedPath(*fill, rendererTest.RED);
+        ctx.addBakedPath(*stroke, rendererTest.BLUE);
+        baked := rendererTest.drawnFloats(*gpu, *renderer, *tree);
+        try test.expectEqual(baked.len, drawn.len);
+        for i in 0..drawn.len { try test.expectEqual(baked[i], drawn[i]); }
+
+        offset := Point{ x = 7.5, y = -3.25 };
+        tree.clear();
+        ctx = RenderContext.init(*tree);
+        ctx.addBakedPath(*fill, rendererTest.RED, offset);
+        ctx.addBakedPath(*stroke, rendererTest.BLUE, offset);
+        moved := rendererTest.drawnFloats(*gpu, *renderer, *tree);
+        try test.expectEqual(moved.len, drawn.len);
+        for i in 0..drawn.len {
+            want := drawn[i];
+            if i % UI_VERTEX_FLOATS == 0 { want += offset.x; }
+            if i % UI_VERTEX_FLOATS == 1 { want += offset.y; }
+            try test.expectEqual(moved[i], want);
+        }
+
+        tree.clear();
+        ctx = RenderContext.init(*tree);
+        ctx.addFill(*p, rendererTest.GRAD_ALONG, .evenOdd, transform.then(Affine.translation(offset.x, offset.y)));
+        ctx.addBakedPath(*fill, rendererTest.GRAD_ALONG, offset);
+        try test.expectEqual(tree.gradients.len, 2);
+        for q in .[Point{ x = 0.0, y = 0.0 }, Point{ x = 50.0, y = 10.0 }, Point{ x = 20.0, y = 60.0 }] {
+            a := tree.gradients.items[0].space.apply(q);
+            b := tree.gradients.items[1].space.apply(q);
+            try test.expect(math.abs(a.x - b.x) < 0.0001 and math.abs(a.y - b.y) < 0.0001);
+        }
+
+        tree.clear();
+        ctx = RenderContext.init(*tree);
+        ctx.addBakedPath(*fill, rendererTest.RED);
+        renderer.dpiScale = 2.0;
+        coarser := rendererTest.drawnFloats(*gpu, *renderer, *tree);
+        try test.expectEqual(coarser[10], 3.0);
+        renderer.dpiScale = 4.0;
+        finer := rendererTest.drawnFloats(*gpu, *renderer, *tree);
+        try test.expectEqual(finer[10], 4.0);
+
+        fill.deinit();
+        stroke.deinit();
+    }
+}
+
 @test("ui renderer preserves in-flight vertices and mesh while GPU waits behind an uncommitted command buffer") {
     inline if @host.os == .macos {
         arena := mem.Arena.init(4 * 1024 * 1024);
@@ -896,7 +1743,7 @@ rendererTest :: scope {
     }
 }
 
-@test("ui renderer composites masked subtrees, nested masks, clipped masks, and negative-origin HiDPI masks") {
+@test("ui renderer on Metal draws what is inside a mask through its paint: nested masks, a mask in a rounded clip, a group's opacity, a backdrop blur and a mesh inside a mask, and a HiDPI mask past the frame's edge") {
     inline if @host.os == .macos {
         arena := mem.Arena.init(4 * 1024 * 1024);
         defer arena.deinit();
@@ -906,53 +1753,182 @@ rendererTest :: scope {
             renderer : UIRenderer = .{};
             renderer.gpu = gpu as GPU;
             renderer.init();
+            try rendererTest.holdMeshes(*renderer);
             px := mem.alloc(context.allocator, u8, 200 * 200 * 4);
-            all := Frame.make(0.0, 0.0, 200.0, 200.0);
+            tree := RenderTree.init();
+            for scene in rendererTest.MASK_SCENES {
+                tree.clear();
+                rendererTest.addMaskScene(*tree, scene);
+                k := rendererTest.maskSceneScale(scene);
+                renderer.dpiScale = k;
+                try test.expect(rendererTest.drawTree(*gpu, *renderer, *tree, 200.0 / k, 200.0 / k, px));
+                try rendererTest.expectMaskScene(px, scene);
+            }
+        }
+    } else {
+        try test.skip("Metal UI renderer tests run on macOS");
+    }
+}
 
+@test("ui renderer on GLES3 draws what is inside a mask through its paint: nested masks, a mask in a rounded clip, a group's opacity, a backdrop blur and a mesh inside a mask, and a HiDPI mask past the frame's edge") {
+    eglOpt := angleEglPath();
+    if eglOpt == null { try test.skip("no ANGLE libEGL under an Android SDK"); return; }
+    eglPath := eglOpt;
+    defer mem.free(context.allocator, eglPath);
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        host : Gles3Offscreen = .{};
+        if !host.open(eglPath, 200, 200) {
+            try test.skip("no GLES3 context");
+            return;
+        }
+        renderer : UIRenderer = .{};
+        renderer.gpu = host.gpu as GPU;
+        renderer.init();
+        try test.expect(renderer.makeGles3Shaders());
+        try rendererTest.holdMeshes(*renderer);
+        tree := RenderTree.init();
+        for scene in rendererTest.MASK_SCENES {
+            tree.clear();
+            rendererTest.addMaskScene(*tree, scene);
+            k := rendererTest.maskSceneScale(scene);
+            renderer.dpiScale = k;
+            try test.expect(host.gpu.beginFrame(ClearColor.black()));
+            renderer.begin(200.0 / k, 200.0 / k, 0);
+            renderer.process(*tree);
+            renderer.flush();
+            host.gpu.endFrame(0.0);
+            px := host.gpu.readOffscreen() ?? {
+                try test.fail("GLES3 reads no frame");
+                return;
+            };
+            try rendererTest.expectMaskScene(px, scene);
+            // No scene before the backdrop blur copies the frame.
+            if scene != .blur { try test.expect(host.gpu.frameCopy == null); }
+        }
+    }
+}
+
+@test("ui renderer draws a mask into a layer of its box cleared to transparent and the layer over the frame, a nested mask into a layer of its own drawn over the outer one kept, and reads no frame") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{ makesTargets = true, opensPasses = true };
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.pushMask(Frame.make(8.0, 8.0, 32.0, 32.0), rendererTest.FADE_MASK);
+        ctx.addRect(Frame.make(0.0, 0.0, 64.0, 64.0), rendererTest.RED);
+        ctx.pushMask(Frame.make(16.0, 16.0, 8.0, 8.0), Color{ r = 0, g = 0, b = 0, a = 128 });
+        ctx.addRect(Frame.make(0.0, 0.0, 64.0, 64.0), rendererTest.GREEN);
+        ctx.popMask();
+        ctx.popMask();
+
+        renderer.begin(64.0, 64.0, 0);
+        renderer.process(*tree);
+        renderer.flush();
+        try test.expectEqual(gpu.frameReads, 0);
+        try test.expectEqual(gpu.passes.len, 3);
+        outer := gpu.passes.items[0];
+        try test.expectEqual(gpu.passClears.items[0]?!.a, 0.0);
+        try test.expect(gpu.passes.items[1] != outer);
+        try test.expectEqual(gpu.passClears.items[1]?!.a, 0.0);
+        try test.expectEqual(gpu.passes.items[2], outer);
+        try test.expect(gpu.passClears.items[2] == null);
+        try test.expectEqual(gpu.endedPasses, 3);
+        // The red and green rects draw into the layers, each layer by
+        // `.premultiplied` over what is around it, the outer one over the
+        // frame.
+        try test.expectEqual(gpu.triangleDraws, 4);
+        try test.expectEqual(gpu.passDraws, 3);
+        try test.expect(gpu.blends.items[0] == .opaque);
+        try test.expect(gpu.blends.items[1] == .opaque);
+        try test.expect(gpu.blends.items[2] == .premultiplied);
+        try test.expect(gpu.blends.items[3] == .premultiplied);
+        try test.expectEqual(gpu.texture, outer);
+    }
+}
+
+@test("ui renderer draws nothing into a mask's layer once the GPU opens no pass on it, until a pass opens on what is around the mask") {
+    // The GPU opens no pass from one of three on: the inner layer's, the
+    // outer layer's after the inner layer's, and the outer layer's after
+    // the backdrop blur's passes.
+    refused : [3]rendererTest.RefusedPasses = .[
+        .{ from = 2, passes = 3, ended = 1, draws = 2, passDraws = 1, meshes = 0 },
+        .{ from = 3, passes = 3, ended = 2, draws = 3, passDraws = 2, meshes = 0 },
+        .{ from = 7, passes = 7, ended = 6, draws = 9, passDraws = 8, meshes = 1 },
+    ];
+    for r in refused {
+        arena := mem.Arena.init(4 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            gpu : rendererTest.RecordingGpu = .{ makesTargets = true, opensPasses = true, refusesFrom = r.from };
+            renderer : UIRenderer = .{};
+            renderer.gpu = gpu as GPU;
+            renderer.init();
+            try test.expect(renderer.makeGles3Shaders());
+            try rendererTest.holdMeshes(*renderer);
             tree := RenderTree.init();
             ctx := RenderContext.init(*tree);
-            ctx.addRect(all, rendererTest.BLUE);
-            ctx.pushMask(Frame.make(50.0, 50.0, 100.0, 100.0), rendererTest.FADE_MASK);
-            ctx.addRect(all, rendererTest.RED);
-            ctx.addRect(all, rendererTest.GREEN);
+            ctx.pushMask(Frame.make(8.0, 8.0, 32.0, 32.0), rendererTest.FADE_MASK);
+            ctx.addRect(Frame.make(0.0, 0.0, 64.0, 64.0), rendererTest.RED);
+            ctx.pushMask(Frame.make(16.0, 16.0, 8.0, 8.0), Color{ r = 0, g = 0, b = 0, a = 128 });
+            ctx.addRect(Frame.make(0.0, 0.0, 64.0, 64.0), rendererTest.GREEN);
             ctx.popMask();
-            ctx.addRect(Frame.make(0.0, 0.0, 20.0, 20.0), Color{ r = 255, g = 255, b = 255, a = 128 });
-            try test.expect(rendererTest.drawTree(*gpu, *renderer, *tree, 200.0, 200.0, px));
-            try rendererTest.expectRgb(px, 200, 100, 100, 0, 126, 129, 2);
-            try rendererTest.expectRgb(px, 200, 160, 100, 0, 0, 255);
-            try rendererTest.expectRgb(px, 200, 10, 10, 128, 128, 255, 2);
+            ctx.addRect(Frame.make(0.0, 0.0, 64.0, 64.0), rendererTest.BLUE);
+            ctx.addMesh(0, 6, math.Mat4.identity(), rendererTest.YELLOW);
+            ctx.addBackdropBlur(Frame.make(16.0, 16.0, 16.0, 16.0), 0.0, 2.0);
+            ctx.popMask();
 
-            tree.clear();
-            ctx = RenderContext.init(*tree);
-            ctx.pushMask(all, rendererTest.FADE_MASK);
-            ctx.addRect(all, rendererTest.RED);
-            ctx.pushMask(Frame.make(100.0, 0.0, 100.0, 200.0), Color{ r = 0, g = 0, b = 0, a = 128 });
-            ctx.addRect(all, COLOR_WHITE);
-            ctx.popMask();
-            ctx.popMask();
-            try test.expect(rendererTest.drawTree(*gpu, *renderer, *tree, 200.0, 200.0, px));
-            try rendererTest.expectRgb(px, 200, 150, 100, 127, 64, 64, 2);
-            try rendererTest.expectRgb(px, 200, 50, 100, 127, 0, 0, 2);
+            renderer.begin(64.0, 64.0, 0);
+            renderer.process(*tree);
+            renderer.flush();
+            try test.expectEqual(gpu.passes.len, r.passes);
+            try test.expectEqual(gpu.endedPasses, r.ended);
+            try test.expectEqual(gpu.triangleDraws, r.draws);
+            try test.expectEqual(gpu.passDraws, r.passDraws);
+            try test.expectEqual(gpu.meshes.len, r.meshes);
+            try test.expectEqual(gpu.unboundDraws, 0);
+            // The last draw is the outer layer over the frame.
+            try test.expectEqual(gpu.texture, gpu.passes.items[0]);
+            try test.expect(gpu.blends.items[gpu.blends.len - 1] == .premultiplied);
+        }
+    }
+}
 
-            tree.clear();
-            ctx = RenderContext.init(*tree);
-            ctx.addRect(all, rendererTest.BLUE);
-            ctx.pushClip(Frame.make(20.0, 20.0, 100.0, 100.0), 40.0);
-            ctx.pushMask(Frame.make(20.0, 20.0, 100.0, 100.0), COLOR_TRANSPARENT);
-            ctx.addRect(all, COLOR_WHITE);
+@test("ui renderer on a Metal layer draws a mask with the layer's drawables left framebuffer-only") {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(4 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            layer := CAMetalLayer.alloc().init();
+            defer layer.release();
+            gpu : MetalGPU = .{};
+            try test.expect(gpu.init(layer, 64, 64));
+            renderer : UIRenderer = .{};
+            renderer.gpu = gpu as GPU;
+            renderer.init();
+            tree := RenderTree.init();
+            ctx := RenderContext.init(*tree);
+            ctx.addRect(Frame.make(0.0, 0.0, 64.0, 64.0), rendererTest.BLUE);
+            ctx.pushMask(Frame.make(8.0, 8.0, 32.0, 32.0), rendererTest.FADE_MASK);
+            ctx.addRect(Frame.make(0.0, 0.0, 64.0, 64.0), rendererTest.RED);
             ctx.popMask();
-            ctx.popClip();
-            try test.expect(rendererTest.drawTree(*gpu, *renderer, *tree, 200.0, 200.0, px));
-            try rendererTest.expectRgb(px, 200, 103, 27, 0, 0, 255);
-
-            renderer.dpiScale = 2.0;
-            tree.clear();
-            ctx = RenderContext.init(*tree);
-            ctx.pushMask(Frame.make(-25.0, -25.0, 75.0, 75.0), rendererTest.FADE_MASK);
-            ctx.addRect(Frame.make(0.0, 0.0, 100.0, 100.0), COLOR_WHITE);
-            ctx.popMask();
-            try test.expect(rendererTest.drawTree(*gpu, *renderer, *tree, 100.0, 100.0, px));
-            try rendererTest.expectRgb(px, 200, 50, 49, 86, 86, 86, 2);
+            for 0..2 {
+                pool := objc_autoreleasePoolPush();
+                try test.expect(gpu.beginFrame(ClearColor.black()));
+                renderer.begin(64.0, 64.0, 0);
+                renderer.process(*tree);
+                renderer.flush();
+                gpu.endFrame(0.0);
+                objc_autoreleasePoolPop(pool);
+            }
+            try test.expect(gpu.framebufferOnly);
+            try test.expectEqual(layer.framebufferOnly(), 1);
+            try test.expect(gpu.frameColorSlot == null);
         }
     } else {
         try test.skip("Metal UI renderer tests run on macOS");
@@ -1135,45 +2111,284 @@ rendererTest :: scope {
 }
 
 @test("ui renderer binds the skinned pipeline once for a run of skinnedMesh nodes and the UI pipeline once after it") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{};
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        try test.expect(renderer.makeGles3Shaders());
+
+        vertex : SkinnedVertex = .{ position = .[0.0, 0.0, 0.5], normal = .[0.0, 0.0, 1.0], uv = .[0.0, 0.0], joints = .[0.0, 0.0, 0.0, 0.0], weights = .[1.0, 0.0, 0.0, 0.0] };
+        verts : [3]SkinnedVertex = .[vertex, vertex, vertex];
+        idx : [3]u32 = .[0, 1, 2];
+        try test.expect(renderer.setSkinnedMesh(verts[..], idx[..]));
+
+        // Eight models of five sub-meshes each, a clip around the last four.
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.addRect(Frame.make(0.0, 0.0, 16.0, 16.0), rendererTest.RED);
+        for model in 0..8 {
+            if model == 4 { ctx.pushClip(Frame.make(0.0, 0.0, 32.0, 32.0)); }
+            for part in 0..5 {
+                ctx.addSkinnedMesh(0, 3, math.Mat4.identity(), rendererTest.GREEN);
+            }
+        }
+        ctx.popClip();
+        ctx.addRect(Frame.make(16.0, 16.0, 16.0, 16.0), rendererTest.BLUE);
+
+        renderer.begin(64.0, 64.0, 0);
+        gpu.shaderBinds = 0;
+        gpu.depthModeSets = 0;
+        renderer.process(*tree);
+        try test.expectEqual(gpu.skinned.len, 40);
+        try test.expectEqual(gpu.shaderBinds, 2);
+        try test.expectEqual(gpu.depthModeSets, 2);
+        try test.expectEqual(gpu.shader, renderer.shaders.core);
+        try test.expect(gpu.depthMode == .disabled);
+    }
+}
+
+@test("ui renderer skins each skinnedMesh node against the bone palette before it in the tree, and a palette node ends no 2D batch and binds no pipeline") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{};
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        try test.expect(renderer.makeGles3Shaders());
+
+        vertex : SkinnedVertex = .{ position = .[0.0, 0.0, 0.5], normal = .[0.0, 0.0, 1.0], uv = .[0.0, 0.0], joints = .[1.0, 0.0, 0.0, 0.0], weights = .[1.0, 0.0, 0.0, 0.0] };
+        verts : [3]SkinnedVertex = .[vertex, vertex, vertex];
+        idx : [3]u32 = .[0, 1, 2];
+        try test.expect(renderer.setSkinnedMesh(verts[..], idx[..]));
+        rest : [2]BoneMatrix = .[
+            .{ rows = .[ .[1.0, 0.0, 0.0, 0.0], .[0.0, 1.0, 0.0, 0.0], .[0.0, 0.0, 1.0, 0.0] ] },
+            .{ rows = .[ .[1.0, 0.0, 0.0, 0.0], .[0.0, 1.0, 0.0, 0.0], .[0.0, 0.0, 1.0, 0.0] ] },
+        ];
+        moved : [2]BoneMatrix = .[
+            .{ rows = .[ .[1.0, 0.0, 0.0, 0.0], .[0.0, 1.0, 0.0, 0.0], .[0.0, 0.0, 1.0, 0.0] ] },
+            .{ rows = .[ .[1.0, 0.0, 0.0, 0.6], .[0.0, 1.0, 0.0, 0.0], .[0.0, 0.0, 1.0, 0.0] ] },
+        ];
+
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.addRect(Frame.make(0.0, 0.0, 16.0, 16.0), rendererTest.RED);
+        ctx.setBonePalette(rest[..]);
+        ctx.addRect(Frame.make(16.0, 16.0, 16.0, 16.0), rendererTest.BLUE);
+        ctx.addSkinnedMesh(0, 3, math.Mat4.identity(), rendererTest.GREEN);
+        ctx.setBonePalette(moved[..]);
+        ctx.addSkinnedMesh(0, 3, math.Mat4.identity(), rendererTest.GREEN);
+
+        renderer.begin(64.0, 64.0, 0);
+        gpu.shaderBinds = 0;
+        renderer.process(*tree);
+        try test.expectEqual(gpu.skinned.len, 2);
+        first := gpu.skinned.items[0];
+        second := gpu.skinned.items[1];
+        try test.expect(first.boneShift == 0.0);
+        try test.expect(second.boneShift == 0.6);
+        try test.expectEqual(first.triangleDraws, 1);
+        try test.expectEqual(second.triangleDraws, 1);
+        try test.expectEqual(first.shaderBinds, 1);
+        try test.expectEqual(second.shaderBinds, 1);
+    }
+}
+
+@test("ui renderer draws a mesh node with the fragment stage that cuts no pixel while no clip in force rounds a corner") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{};
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        try test.expect(renderer.makeGles3Shaders());
+        try rendererTest.holdMeshes(*renderer);
+
+        tints : [2]Color = .[rendererTest.GREEN, rendererTest.RED];
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.addMesh(0, 3, math.Mat4.identity(), rendererTest.GREEN);
+        ctx.pushClip(Frame.make(0.0, 0.0, 32.0, 32.0));
+        ctx.addMesh(0, 3, math.Mat4.identity(), rendererTest.GREEN);
+        ctx.pushClip(Frame.make(4.0, 4.0, 24.0, 24.0), 6.0);
+        ctx.addMesh(0, 3, math.Mat4.identity(), rendererTest.GREEN);
+        ctx.addSkinnedMesh(0, 3, math.Mat4.identity(), rendererTest.GREEN);
+        ctx.addSkinnedMesh(0, 3, math.Mat4.identity(), COLOR_WHITE, materials = tints[..]);
+        ctx.popClip();
+        ctx.addSkinnedMesh(0, 3, math.Mat4.identity(), COLOR_WHITE, materials = tints[..]);
+        ctx.popClip();
+
+        renderer.begin(64.0, 64.0, 0);
+        renderer.process(*tree);
+        mesh := renderer.meshShaders?!;
+        skin := renderer.skinShaders?!;
+        skinMaterial := renderer.skinMaterialShaders?!;
+        try test.expectEqual(gpu.meshes.len, 3);
+        try test.expectEqual(gpu.meshes.items[0].shader, mesh.open);
+        try test.expectEqual(gpu.meshes.items[1].shader, mesh.open);
+        try test.expectEqual(gpu.meshes.items[2].shader, mesh.clipped);
+        try test.expectEqual(gpu.skinned.len, 3);
+        try test.expectEqual(gpu.skinned.items[0].shader, skin.clipped);
+        try test.expectEqual(gpu.skinned.items[1].shader, skinMaterial.clipped);
+        try test.expectEqual(gpu.skinned.items[2].shader, skinMaterial.open);
+    }
+}
+
+@test("ui renderer culls the faces each mesh node names, sets the cull mode only when it changes, and draws the 2D batches with no face culled") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{};
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        try test.expect(renderer.makeGles3Shaders());
+        try rendererTest.holdMeshes(*renderer);
+
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.addRect(Frame.make(0.0, 0.0, 16.0, 16.0), rendererTest.RED);
+        ctx.addMesh(0, 3, math.Mat4.identity(), rendererTest.GREEN);
+        ctx.addMesh(0, 3, math.Mat4.identity(), rendererTest.GREEN);
+        ctx.addMesh(0, 3, math.Mat4.identity(), rendererTest.GREEN, cull = .none);
+        ctx.addSkinnedMesh(0, 3, math.Mat4.identity(), rendererTest.GREEN, cull = .front);
+        ctx.addRect(Frame.make(16.0, 16.0, 16.0, 16.0), rendererTest.BLUE);
+
+        // Culling left on by a 3D pass drawn before the UI.
+        gpu.setCullMode(.back);
+        renderer.begin(64.0, 64.0, 0);
+        try test.expect(gpu.cullMode == .none);
+        gpu.cullModeSets = 0;
+        renderer.process(*tree);
+        renderer.flush();
+        try test.expect(gpu.meshes.items[0].cull == .back);
+        try test.expect(gpu.meshes.items[1].cull == .back);
+        try test.expect(gpu.meshes.items[2].cull == .none);
+        try test.expect(gpu.skinned.items[0].cull == .front);
+        try test.expectEqual(gpu.culls.len, 2);
+        for c in gpu.culls { try test.expect(c == .none); }
+        try test.expectEqual(gpu.cullModeSets, 4);
+    }
+}
+
+@test("ui renderer hands a skinned mesh node's material colours to its fragment stage, white past them, when the frame or pass holds no such table") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{};
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        try test.expect(renderer.makeGles3Shaders());
+        try rendererTest.holdMeshes(*renderer);
+
+        tints : [3]Color = .[rendererTest.RED, rendererTest.GREEN, rendererTest.BLUE];
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.addSkinnedMesh(0, 6, math.Mat4.identity(), COLOR_WHITE, materials = tints[..]);
+        ctx.addSkinnedMesh(0, 6, math.Mat4.identity(), COLOR_WHITE, materials = tints[..]);
+        ctx.addSkinnedMesh(0, 6, math.Mat4.identity(), rendererTest.GREEN);
+
+        renderer.begin(64.0, 64.0, 0);
+        renderer.process(*tree);
+        try test.expectEqual(gpu.skinned.len, 3);
+        try test.expectEqual(gpu.skinned.items[2].shader, renderer.skinShaders?!.open);
+        try test.expectEqual(gpu.materialSends, 1);
+        want : [16]f32 = .[1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        for w, i in want, 0.. { try test.expectEqual(gpu.materials[i], w); }
+        for i in 16..64 { try test.expectEqual(gpu.materials[i], 1.0); }
+
+        tree.clear();
+        ctx = RenderContext.init(*tree);
+        many : [20]Color = @default;
+        for i in 0..20 { many[i] = rendererTest.YELLOW; }
+        ctx.addSkinnedMesh(0, 6, math.Mat4.identity(), COLOR_WHITE, materials = many[..]);
+        try test.expectEqual(tree.materialTints.len, MESH_MATERIALS);
+        renderer.begin(64.0, 64.0, 0);
+        renderer.process(*tree);
+        try test.expectEqual(gpu.materialSends, 2);
+        try test.expectEqual(gpu.materials[0], 1.0);
+        try test.expectEqual(gpu.materials[2], 0.0);
+        try test.expectEqual(gpu.materials[62], 0.0);
+        renderer.begin(64.0, 64.0, 0);
+        renderer.process(*tree);
+        try test.expectEqual(gpu.materialSends, 3);
+    }
+}
+
+@test("ui renderer hands a skinned mesh node's material table to its fragment stage again in a mask's layer, and in the frame after the layer's pass") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{ makesTargets = true, opensPasses = true };
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        try test.expect(renderer.makeGles3Shaders());
+        try rendererTest.holdMeshes(*renderer);
+
+        tints : [2]Color = .[rendererTest.GREEN, rendererTest.RED];
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.addSkinnedMesh(0, 6, math.Mat4.identity(), COLOR_WHITE, materials = tints[..]);
+        ctx.pushMask(Frame.make(0.0, 0.0, 32.0, 32.0), rendererTest.FADE_MASK);
+        ctx.addSkinnedMesh(0, 6, math.Mat4.identity(), COLOR_WHITE, materials = tints[..]);
+        ctx.popMask();
+        ctx.addSkinnedMesh(0, 6, math.Mat4.identity(), COLOR_WHITE, materials = tints[..]);
+
+        renderer.begin(64.0, 64.0, 0);
+        renderer.process(*tree);
+        try test.expectEqual(gpu.passes.len, 1);
+        try test.expectEqual(gpu.skinned.len, 3);
+        try test.expectEqual(gpu.materialSends, 3);
+    }
+}
+
+@test("ui renderer moves the skinnedMesh node after a bone palette node on Metal, and not the one before it") {
     inline if @host.os == .macos {
         arena := mem.Arena.init(4 * 1024 * 1024);
         defer arena.deinit();
         push .{ allocator = arena } {
-            gpu : rendererTest.RecordingGpu = .{};
+            gpu : MetalGPU = .{};
+            try test.expect(gpu.initOffscreen(64, 64));
             renderer : UIRenderer = .{};
             renderer.gpu = gpu as GPU;
             renderer.init();
 
-            vertex : SkinnedVertex = .{ position = .[0.0, 0.0, 0.5], normal = .[0.0, 0.0, 1.0], uv = .[0.0, 0.0], joints = .[0.0, 0.0, 0.0, 0.0], weights = .[1.0, 0.0, 0.0, 0.0] };
-            verts : [3]SkinnedVertex = .[vertex, vertex, vertex];
+            verts : [3]SkinnedVertex = .[
+                .{ position = .[-0.85, -0.25, 0.5], normal = .[0.0, 0.0, 1.0], uv = .[0.0, 0.0], joints = .[1.0, 0.0, 0.0, 0.0], weights = .[1.0, 0.0, 0.0, 0.0] },
+                .{ position = .[-0.35, -0.25, 0.5], normal = .[0.0, 0.0, 1.0], uv = .[1.0, 0.0], joints = .[1.0, 0.0, 0.0, 0.0], weights = .[1.0, 0.0, 0.0, 0.0] },
+                .{ position = .[-0.60, 0.25, 0.5], normal = .[0.0, 0.0, 1.0], uv = .[0.5, 1.0], joints = .[1.0, 0.0, 0.0, 0.0], weights = .[1.0, 0.0, 0.0, 0.0] },
+            ];
             idx : [3]u32 = .[0, 1, 2];
             try test.expect(renderer.setSkinnedMesh(verts[..], idx[..]));
+            rest : [2]BoneMatrix = .[
+                .{ rows = .[ .[1.0, 0.0, 0.0, 0.0], .[0.0, 1.0, 0.0, 0.0], .[0.0, 0.0, 1.0, 0.0] ] },
+                .{ rows = .[ .[1.0, 0.0, 0.0, 0.0], .[0.0, 1.0, 0.0, 0.0], .[0.0, 0.0, 1.0, 0.0] ] },
+            ];
+            moved : [2]BoneMatrix = .[
+                .{ rows = .[ .[1.0, 0.0, 0.0, 0.0], .[0.0, 1.0, 0.0, 0.0], .[0.0, 0.0, 1.0, 0.0] ] },
+                .{ rows = .[ .[1.0, 0.0, 0.0, 0.6], .[0.0, 1.0, 0.0, 0.0], .[0.0, 0.0, 1.0, 0.0] ] },
+            ];
 
-            // Eight models of five sub-meshes each, a clip around the last four.
             tree := RenderTree.init();
             ctx := RenderContext.init(*tree);
-            ctx.addRect(Frame.make(0.0, 0.0, 16.0, 16.0), rendererTest.RED);
-            for model in 0..8 {
-                if model == 4 { ctx.pushClip(Frame.make(0.0, 0.0, 32.0, 32.0)); }
-                for part in 0..5 {
-                    ctx.addSkinnedMesh(0, 3, math.Mat4.identity(), rendererTest.GREEN);
-                }
-            }
-            ctx.popClip();
-            ctx.addRect(Frame.make(16.0, 16.0, 16.0, 16.0), rendererTest.BLUE);
+            ctx.setBonePalette(rest[..]);
+            ctx.addSkinnedMesh(0, 3, math.Mat4.identity(), rendererTest.GREEN);
+            ctx.setBonePalette(moved[..]);
+            ctx.addSkinnedMesh(0, 3, math.Mat4.identity(), rendererTest.RED);
 
-            renderer.begin(64.0, 64.0, 0);
-            gpu.shaderBinds = 0;
-            gpu.depthModeSets = 0;
-            renderer.process(*tree);
-            try test.expectEqual(gpu.skinnedDraws, 40);
-            try test.expectEqual(gpu.shaderBinds, 2);
-            try test.expectEqual(gpu.depthModeSets, 2);
-            try test.expectEqual(gpu.shader, renderer.mtlShader);
-            try test.expect(gpu.depthMode == .disabled);
+            px := mem.alloc(context.allocator, u8, 64 * 64 * 4);
+            try test.expect(rendererTest.drawTree(*gpu, *renderer, *tree, 64.0, 64.0, px));
+            try test.expectEqual(rendererTest.sampleSkin(px, (32 * 64 + 13) * 4), "green");
+            try test.expectEqual(rendererTest.sampleSkin(px, (32 * 64 + 32) * 4), "red");
         }
     } else {
-        try test.skip("the UI renderer makes its skinned shader on Android, iOS and macOS");
+        try test.skip("Metal UI renderer tests run on macOS");
     }
 }
 
@@ -1223,6 +2438,81 @@ rendererTest :: scope {
     }
 }
 
+@test("ui renderer tints a skinned mesh node by its materials, culls the faces a node names, and cuts a mesh by a rounded clip on Metal") {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(4 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            gpu : MetalGPU = .{};
+            try test.expect(gpu.initOffscreen(64, 32));
+            renderer : UIRenderer = .{};
+            renderer.gpu = gpu as GPU;
+            renderer.init();
+            try rendererTest.holdMeshes(*renderer);
+
+            px := mem.alloc(context.allocator, u8, 64 * 32 * 4);
+            tree := RenderTree.init();
+            rendererTest.addMaterialScene(*tree);
+            try test.expect(rendererTest.drawTree(*gpu, *renderer, *tree, 64.0, 32.0, px));
+            try rendererTest.expectMaterialScene(px);
+
+            tree.clear();
+            rendererTest.addRoundedMeshScene(*tree);
+            try test.expect(rendererTest.drawTree(*gpu, *renderer, *tree, 64.0, 32.0, px));
+            try rendererTest.expectRoundedMeshScene(px);
+        }
+    } else {
+        try test.skip("Metal UI renderer tests run on macOS");
+    }
+}
+
+@test("ui renderer on GLES3 tints a skinned mesh node by its materials, culls the faces a node names, and cuts a mesh by a rounded clip") {
+    eglOpt := angleEglPath();
+    if eglOpt == null { try test.skip("no ANGLE libEGL under an Android SDK"); return; }
+    eglPath := eglOpt;
+    defer mem.free(context.allocator, eglPath);
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        host : Gles3Offscreen = .{};
+        if !host.open(eglPath, 64, 32) {
+            try test.skip("no GLES3 context");
+            return;
+        }
+        renderer : UIRenderer = .{};
+        renderer.gpu = host.gpu as GPU;
+        renderer.init();
+        try test.expect(renderer.makeGles3Shaders());
+        try rendererTest.holdMeshes(*renderer);
+
+        tree := RenderTree.init();
+        rendererTest.addMaterialScene(*tree);
+        try test.expect(host.gpu.beginFrame(ClearColor.black()));
+        renderer.begin(64.0, 32.0, 0);
+        renderer.process(*tree);
+        renderer.flush();
+        host.gpu.endFrame(0.0);
+        px := host.gpu.readOffscreen() ?? {
+            try test.fail("GLES3 reads no frame");
+            return;
+        };
+        try rendererTest.expectMaterialScene(px);
+
+        tree.clear();
+        rendererTest.addRoundedMeshScene(*tree);
+        try test.expect(host.gpu.beginFrame(ClearColor.black()));
+        renderer.begin(64.0, 32.0, 0);
+        renderer.process(*tree);
+        renderer.flush();
+        host.gpu.endFrame(0.0);
+        px = host.gpu.readOffscreen() ?? {
+            try test.fail("GLES3 reads no frame");
+            return;
+        };
+        try rendererTest.expectRoundedMeshScene(px);
+    }
+}
+
 @test("ui renderer fades an image by its opacity in the batch of the images around it, with no mask pass") {
     inline if @host.os == .macos {
         arena := mem.Arena.init(4 * 1024 * 1024);
@@ -1254,4 +2544,1377 @@ rendererTest :: scope {
     } else {
         try test.skip("Metal UI renderer tests run on macOS");
     }
+}
+
+@test("ui renderer samples a mipmapped image drawn smaller than its texels from its mip levels, and an image of one level from that level") {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(4 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            gpu : MetalGPU = .{};
+            try test.expect(gpu.initOffscreen(16, 4));
+            renderer : UIRenderer = .{};
+            renderer.gpu = gpu as GPU;
+            renderer.init();
+
+            texels := rendererTest.mipTexels();
+            mipmapped := gpu.createTextureMipmapped(rendererTest.MIP_SIDE, rendererTest.MIP_SIDE, .rgba8, texels.ptr) ?? {
+                try test.fail("Metal makes no mipmapped texture");
+                return;
+            };
+            single := gpu.createTexture(rendererTest.MIP_SIDE, rendererTest.MIP_SIDE, .rgba8, texels.ptr);
+            tree := RenderTree.init();
+            rendererTest.addMipImages(*tree, mipmapped, single);
+
+            px := mem.alloc(context.allocator, u8, 16 * 4 * 4);
+            try test.expect(rendererTest.drawTree(*gpu, *renderer, *tree, 16.0, 4.0, px));
+            try rendererTest.expectMipSamples(px);
+        }
+    } else {
+        try test.skip("Metal UI renderer tests run on macOS");
+    }
+}
+
+@test("ui renderer on GLES3 samples a mipmapped image drawn smaller than its texels from its mip levels, and an image of one level from that level") {
+    eglOpt := angleEglPath();
+    if eglOpt == null { try test.skip("no ANGLE libEGL under an Android SDK"); return; }
+    eglPath := eglOpt;
+    defer mem.free(context.allocator, eglPath);
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        host : Gles3Offscreen = .{};
+        if !host.open(eglPath, 16, 4) {
+            try test.skip("no GLES3 context");
+            return;
+        }
+        renderer : UIRenderer = .{};
+        renderer.gpu = host.gpu as GPU;
+        renderer.init();
+        try test.expect(renderer.makeGles3Shaders());
+
+        texels := rendererTest.mipTexels();
+        mipmapped := host.gpu.createTextureMipmapped(rendererTest.MIP_SIDE, rendererTest.MIP_SIDE, .rgba8, texels.ptr) ?? {
+            try test.fail("GLES3 makes no mipmapped texture");
+            return;
+        };
+        single := host.gpu.createTexture(rendererTest.MIP_SIDE, rendererTest.MIP_SIDE, .rgba8, texels.ptr);
+        tree := RenderTree.init();
+        rendererTest.addMipImages(*tree, mipmapped, single);
+
+        try test.expect(host.gpu.beginFrame(ClearColor.black()));
+        renderer.begin(16.0, 4.0, 0);
+        renderer.process(*tree);
+        renderer.flush();
+        host.gpu.endFrame(0.0);
+        px := host.gpu.readOffscreen() ?? {
+            try test.fail("GLES3 reads no frame");
+            return;
+        };
+        try rendererTest.expectMipSamples(px);
+    }
+}
+
+@test("ui renderer draws no batch of a frame the GPU makes no vertex buffer for, and takes one the next frame") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{};
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.addRect(Frame.make(0.0, 0.0, 16.0, 16.0), rendererTest.RED);
+
+        gpu.bufferFailures = 1;
+        renderer.begin(64.0, 64.0, 0);
+        renderer.process(*tree);
+        renderer.flush();
+        try test.expectEqual(gpu.triangleDraws, 0);
+        try test.expectEqual(renderer.vertexBuffers.len, 0);
+
+        renderer.begin(64.0, 64.0, 0);
+        renderer.process(*tree);
+        renderer.flush();
+        try test.expectEqual(gpu.triangleDraws, 1);
+        try test.expectEqual(renderer.vertexBuffers.len, 1);
+    }
+}
+
+@test("ui renderer fades rects, stroked rounded rects and text by the opacity around them") {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(4 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            defer setGlobalFont(null);
+            gpu : MetalGPU = .{};
+            try test.expect(gpu.initOffscreen(128, 32));
+            renderer : UIRenderer = .{};
+            renderer.gpu = gpu as GPU;
+            renderer.init();
+            font : GlyphCache = ---;
+            font.gpu = gpu as GPU;
+            font.init();
+            try test.expect(font.addSystemFaces());
+            setGlobalFont(*font);
+
+            tree := RenderTree.init();
+            ctx := RenderContext.init(*tree);
+            ctx.pushOpacity(0.5);
+            ctx.addRect(Frame.make(0.0, 0.0, 32.0, 32.0), COLOR_WHITE);
+            ctx.addStrokedRect(Frame.make(32.0, 0.0, 32.0, 32.0), COLOR_WHITE, rendererTest.RED, 4.0, 8.0);
+            ctx.popOpacity(1.0);
+            ctx.pushOpacity(0.0);
+            ctx.addText(Frame.make(68.0, 0.0, 28.0, 32.0), "M", 24.0, COLOR_WHITE);
+            ctx.popOpacity(1.0);
+            ctx.addText(Frame.make(100.0, 0.0, 28.0, 32.0), "M", 24.0, COLOR_WHITE);
+
+            px := mem.alloc(context.allocator, u8, 128 * 32 * 4);
+            try test.expect(rendererTest.drawTreeWithFont(*gpu, *renderer, *font, *tree, 128.0, 32.0, px));
+            try rendererTest.expectRgb(px, 128, 16, 16, 128, 128, 128, 1);
+            try rendererTest.expectRgb(px, 128, 48, 16, 128, 128, 128, 1);
+            // The ring at half its alpha over the fill at half its alpha.
+            try rendererTest.expectRgb(px, 128, 34, 16, 191, 64, 64, 1);
+            try test.expect(!rendererTest.inkedColumns(px, 128, 32, 64, 96));
+            try test.expect(rendererTest.inkedColumns(px, 128, 32, 96, 128));
+            try test.expectGoldenPng(px, 128, 32, "expected/pixels/rects-and-text-in-a-fading-container-fade-with-it.png");
+        }
+    } else {
+        try test.skip("Metal UI renderer tests run on macOS");
+    }
+}
+
+@test("ui renderer on GLES3 draws each pixel of a glyph at the coverage its atlas holds") {
+    eglOpt := angleEglPath();
+    if eglOpt == null { try test.skip("no ANGLE libEGL under an Android SDK"); return; }
+    eglPath := eglOpt;
+    defer mem.free(context.allocator, eglPath);
+    arena := mem.Arena.init(8 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        defer setGlobalFont(null);
+        host : Gles3Offscreen = .{};
+        renderer : UIRenderer = .{};
+        font : GlyphCache = ---;
+        if !rendererTest.openGles3(*host, *renderer, *font, eglPath, 48, 32) {
+            try test.skip("no GLES3 context or no Android system image");
+            return;
+        }
+        face := font.faceFor(SYSTEM_UI, WEIGHT_REGULAR) ?? {
+            try test.fail("the image gives no sans-serif face");
+            return;
+        };
+        shaped := List(ShapedGlyph){};
+        font.shapeInto(face, "a", 13.0, @default, false, *shaped);
+        glyphs : [1]PositionedGlyph = .[.{ glyphIndex = shaped.items[0].glyphIndex, face = face, byteOffset = 0, byteEnd = 1, x = 0.0, y = 20.0, advance = shaped.items[0].advance, rtl = false }];
+        tree := RenderTree.init();
+        tree.add(.{ type = .text, frame = Frame.make(8.0, 4.0, 32.0, 24.0), glyphs = glyphs[..], face = face, fontSize = 13.0, fill = .color(COLOR_WHITE), opacity = 1.0 });
+
+        px := rendererTest.drawGles3(*host, *renderer, *font, *tree, 48.0, 32.0) ?? {
+            try test.fail("GLES3 draws no frame");
+            return;
+        };
+        // The glyph's quad lies on whole pixels, each sampling the centre
+        // of its texel.
+        cached := font.getOrRasterize(face, glyphs[0].glyphIndex, 13.0);
+        atlas := *font.glyphs;
+        ax := (cached.uvX * atlas.width as f32 + 0.5) as i64;
+        ay := (cached.uvY * atlas.height as f32 + 0.5) as i64;
+        x0 := 8 + cached.offsetX as i64;
+        y0 := 24 + cached.offsetY as i64;
+        try test.expect(cached.width > 0.0);
+        for j in 0..cached.height as i64 {
+            for i in 0..cached.width as i64 {
+                coverage := atlas.bitmap[(ay + j) * atlas.width + ax + i];
+                try rendererTest.expectNear(px[((y0 + j) * 48 + x0 + i) * 4], coverage as i64, 1);
+            }
+        }
+        try test.expectGoldenPng(px, 48, 32, "expected/pixels/a-glyph-on-gles3-draws-the-coverage-of-its-atlas.png");
+    }
+}
+
+@test("ui renderer on GLES3 draws text in the frame that rasterizes its glyphs when a clip flushes its batch") {
+    eglOpt := angleEglPath();
+    if eglOpt == null { try test.skip("no ANGLE libEGL under an Android SDK"); return; }
+    eglPath := eglOpt;
+    defer mem.free(context.allocator, eglPath);
+    arena := mem.Arena.init(8 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        defer setGlobalFont(null);
+        host : Gles3Offscreen = .{};
+        renderer : UIRenderer = .{};
+        font : GlyphCache = ---;
+        if !rendererTest.openGles3(*host, *renderer, *font, eglPath, 64, 32) {
+            try test.skip("no GLES3 context or no Android system image");
+            return;
+        }
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.addText(Frame.make(4.0, 4.0, 56.0, 24.0), "Gems", 16.0, COLOR_WHITE);
+        ctx.pushClip(Frame.make(0.0, 0.0, 64.0, 32.0));
+        ctx.popClip();
+
+        px := rendererTest.drawGles3(*host, *renderer, *font, *tree, 64.0, 32.0) ?? {
+            try test.fail("GLES3 draws no frame");
+            return;
+        };
+        try test.expect(rendererTest.inkedColumns(px, 64, 32, 0, 64));
+        try test.expectGoldenPng(px, 64, 32, "expected/pixels/text-on-gles3-shows-in-the-frame-that-rasterizes-its-glyphs.png");
+    }
+}
+
+@test("ui renderer on GLES3 sets text in the faces of the Android system image, an ideograph in a fallback face and an emoji in colour") {
+    eglOpt := angleEglPath();
+    if eglOpt == null { try test.skip("no ANGLE libEGL under an Android SDK"); return; }
+    eglPath := eglOpt;
+    defer mem.free(context.allocator, eglPath);
+    arena := mem.Arena.init(32 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        defer setGlobalFont(null);
+        host : Gles3Offscreen = .{};
+        renderer : UIRenderer = .{};
+        font : GlyphCache = ---;
+        if !rendererTest.openGles3(*host, *renderer, *font, eglPath, 160, 48) {
+            try test.skip("no GLES3 context or no Android system image");
+            return;
+        }
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        // "Hello 世界 👋 ∑", and "Hello" at the weight 700 of Roboto's `wght`.
+        ctx.addText(Frame.make(4.0, 2.0, 152.0, 22.0), "Hello \xe4\xb8\x96\xe7\x95\x8c \xf0\x9f\x91\x8b \xe2\x88\x91", 16.0, COLOR_WHITE);
+        ctx.addText(Frame.make(4.0, 24.0, 152.0, 22.0), "Hello", 16.0, COLOR_WHITE, .{ weight = 700 });
+
+        px := rendererTest.drawGles3(*host, *renderer, *font, *tree, 160.0, 48.0) ?? {
+            try test.fail("GLES3 draws no frame");
+            return;
+        };
+        // The emoji is the one glyph of the text whose pixels are not grey.
+        coloured := 0;
+        for i in 0..160 * 48 {
+            r := px[i * 4] as i64;
+            g := px[i * 4 + 1] as i64;
+            b := px[i * 4 + 2] as i64;
+            if math.max(math.max(r, g), b) - math.min(math.min(r, g), b) > 64 { coloured += 1; }
+        }
+        try test.expect(coloured > 40);
+        try test.expectGoldenPng(px, 160, 48, "expected/pixels/text-on-gles3-falls-back-through-the-fonts-of-the-android-system-image.png");
+    }
+}
+
+@test("ui renderer draws the glyphs it queued before the glyph atlas grows in the middle of a text") {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(16 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            defer setGlobalFont(null);
+            gpu : MetalGPU = .{};
+            try test.expect(gpu.initOffscreen(64, 32));
+            renderer : UIRenderer = .{};
+            renderer.gpu = gpu as GPU;
+            renderer.init();
+            font : GlyphCache = ---;
+            font.gpu = gpu as GPU;
+            font.init();
+            try test.expect(font.addSystemFaces());
+            setGlobalFont(*font);
+
+            // The last shelf of the atlas has room for the "A" alone.
+            atlas := *font.glyphs;
+            atlas.shelfY = atlas.height - 40;
+            atlas.shelfHeight = 40;
+            atlas.cursorX = atlas.width - 30;
+
+            tree := RenderTree.init();
+            ctx := RenderContext.init(*tree);
+            ctx.addText(Frame.make(0.0, 0.0, 64.0, 32.0), "A  B", 24.0, COLOR_WHITE);
+            px := mem.alloc(context.allocator, u8, 64 * 32 * 4);
+            try test.expect(rendererTest.drawTreeWithFont(*gpu, *renderer, *font, *tree, 64.0, 32.0, px));
+            try test.expectEqual(atlas.width, GLYPH_ATLAS_W * 2);
+            try test.expect(rendererTest.inkedColumns(px, 64, 32, 0, 16));
+            try test.expect(rendererTest.inkedColumns(px, 64, 32, 28, 48));
+            try test.expectGoldenPng(px, 64, 32, "expected/pixels/glyphs-queued-before-the-atlas-grows-mid-text-still-draw.png");
+        }
+    } else {
+        try test.skip("Metal UI renderer tests run on macOS");
+    }
+}
+
+@test("the glyph cache keeps the atlas texture it grows past until the renderer has drawn the batch that samples it") {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(16 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            defer setGlobalFont(null);
+            gpu : rendererTest.RecordingGpu = .{};
+            renderer : UIRenderer = .{};
+            renderer.gpu = gpu as GPU;
+            renderer.init();
+            font : GlyphCache = ---;
+            font.gpu = gpu as GPU;
+            font.init();
+            try test.expect(font.addFace(rendererTest.ARIAL_PATH, "Arial"));
+            setGlobalFont(*font);
+
+            atlas := *font.glyphs;
+            atlas.shelfY = atlas.height - 40;
+            atlas.shelfHeight = 40;
+            atlas.cursorX = atlas.width - 30;
+            first := font.textureId();
+
+            tree := RenderTree.init();
+            ctx := RenderContext.init(*tree);
+            ctx.addText(Frame.make(0.0, 0.0, 64.0, 32.0), "A  B", 24.0, COLOR_WHITE);
+            renderer.begin(64.0, 64.0, font.textureId());
+            renderer.process(*tree);
+            font.uploadAtlasToGpu();
+            renderer.flush();
+            try test.expect(font.textureId() != first);
+            try test.expectEqual(gpu.triangleDraws, 2);
+            try test.expectEqual(gpu.destroyedTextureDraws, 0);
+            try test.expectEqual(gpu.destroyed.len, 1);
+            try test.expectEqual(gpu.destroyed.items[0], first);
+        }
+    } else {
+        try test.skip("Arial loads on macOS");
+    }
+}
+
+@test("ui renderer draws what is inside a mask into the frame, cut to its box, and blurs no backdrop when the GPU opens no pass") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{ makesTargets = true };
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.pushMask(Frame.make(0.0, 0.0, 32.0, 32.0), rendererTest.FADE_MASK);
+        ctx.addRect(Frame.make(0.0, 0.0, 16.0, 16.0), rendererTest.RED);
+        ctx.popMask();
+        ctx.addBackdropBlur(Frame.make(16.0, 16.0, 32.0, 32.0), 4.0, 2.0);
+
+        renderer.begin(64.0, 64.0, 0);
+        renderer.process(*tree);
+        renderer.flush();
+        try test.expectEqual(gpu.passDraws, 0);
+        try test.expectEqual(gpu.triangleDraws, 1);
+    }
+}
+
+@test("ui renderer rounds the edges of a clip to the nearest pixel edges for its scissor") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{};
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        renderer.dpiScale = 2.0;
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.pushClip(Frame.make(5.3, 0.2, 10.3, 5.1));
+        ctx.addRect(Frame.make(0.0, 0.0, 32.0, 32.0), rendererTest.RED);
+        ctx.popClip();
+
+        renderer.begin(32.0, 32.0, 0);
+        renderer.process(*tree);
+        try test.expectEqual(gpu.scissor.x, 11);
+        try test.expectEqual(gpu.scissor.y, 0);
+        try test.expectEqual(gpu.scissor.w, 20);
+        try test.expectEqual(gpu.scissor.h, 11);
+    }
+}
+
+@test("a backdrop blur's shrink pass reads no texel outside the frame's pixels it copied") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{ makesTargets = true, opensPasses = true };
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.addBackdropBlur(Frame.make(16.0, 16.0, 32.0, 32.0), 0.0, 2.0);
+
+        renderer.begin(64.0, 64.0, 0);
+        renderer.process(*tree);
+        renderer.flush();
+        // The squares the pass reads, the blur's box and BLUR_MARGIN around
+        // it, are the frame's pixels 5 to 58 across and down.
+        try test.expectEqual(gpu.shrinkBounds.len, 6);
+        for b in gpu.shrinkBounds {
+            try test.expectEqual(b[0], 5.5 / 64.0);
+            try test.expectEqual(b[1], 5.5 / 64.0);
+            try test.expectEqual(b[2], 58.5 / 64.0);
+            try test.expectEqual(b[3], 58.5 / 64.0);
+        }
+    }
+}
+
+@test("ui renderer lights a mesh pixel of zero normal by the ambient light alone") {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(4 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            gpu : MetalGPU = .{};
+            try test.expect(gpu.initOffscreen(32, 32));
+            renderer : UIRenderer = .{};
+            renderer.gpu = gpu as GPU;
+            renderer.init();
+            verts : [3]MeshVertex = .[
+                .{ position = .[-0.8, -0.8, 0.5], normal = .[0.0, 0.0, 0.0], uv = .[0.0, 0.0] },
+                .{ position = .[0.8, -0.8, 0.5], normal = .[0.0, 0.0, 0.0], uv = .[1.0, 0.0] },
+                .{ position = .[0.0, 0.8, 0.5], normal = .[0.0, 0.0, 0.0], uv = .[0.5, 1.0] },
+            ];
+            idx : [3]u32 = .[0, 1, 2];
+            try test.expect(renderer.setMesh(verts[..], idx[..]));
+            tree := RenderTree.init();
+            ctx := RenderContext.init(*tree);
+            ctx.addMesh(0, 3, math.Mat4.identity(), rendererTest.GREEN);
+
+            px := mem.alloc(context.allocator, u8, 32 * 32 * 4);
+            try test.expect(rendererTest.drawTree(*gpu, *renderer, *tree, 32.0, 32.0, px));
+            try rendererTest.expectRgb(px, 32, 16, 16, 0, 77, 0, 1);
+        }
+    } else {
+        try test.skip("Metal UI renderer tests run on macOS");
+    }
+}
+
+@test("ui renderer lights a skinned normal by the inverse transpose of a bone that scales unevenly") {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(4 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            gpu : MetalGPU = .{};
+            try test.expect(gpu.initOffscreen(32, 32));
+            renderer : UIRenderer = .{};
+            renderer.gpu = gpu as GPU;
+            renderer.init();
+            // A normal halfway between x and z, on a bone that scales x by
+            // 4: the surface it stands on leans toward z.
+            n : f32 = 0.70710678;
+            verts : [3]SkinnedVertex = .[
+                .{ position = .[-0.2, -0.8, 0.5], normal = .[n, 0.0, n], uv = .[0.0, 0.0], joints = .[0.0, 0.0, 0.0, 0.0], weights = .[1.0, 0.0, 0.0, 0.0] },
+                .{ position = .[0.2, -0.8, 0.5], normal = .[n, 0.0, n], uv = .[1.0, 0.0], joints = .[0.0, 0.0, 0.0, 0.0], weights = .[1.0, 0.0, 0.0, 0.0] },
+                .{ position = .[0.0, 0.8, 0.5], normal = .[n, 0.0, n], uv = .[0.5, 1.0], joints = .[0.0, 0.0, 0.0, 0.0], weights = .[1.0, 0.0, 0.0, 0.0] },
+            ];
+            idx : [3]u32 = .[0, 1, 2];
+            try test.expect(renderer.setSkinnedMesh(verts[..], idx[..]));
+            wide : [1]BoneMatrix = .[
+                .{ rows = .[ .[4.0, 0.0, 0.0, 0.0], .[0.0, 1.0, 0.0, 0.0], .[0.0, 0.0, 1.0, 0.0] ] },
+            ];
+            renderer.setBonePalette(wide[..]);
+            tree := RenderTree.init();
+            ctx := RenderContext.init(*tree);
+            ctx.addSkinnedMesh(0, 3, math.Mat4.identity(), rendererTest.GREEN);
+
+            px := mem.alloc(context.allocator, u8, 32 * 32 * 4);
+            try test.expect(rendererTest.drawTree(*gpu, *renderer, *tree, 32.0, 32.0, px));
+            try rendererTest.expectRgb(px, 32, 16, 16, 0, 216, 0, 1);
+            try test.expectGoldenPng(px, 32, 32, "expected/pixels/a-skinned-normal-stays-perpendicular-under-an-uneven-bone-scale.png");
+        }
+    } else {
+        try test.skip("Metal UI renderer tests run on macOS");
+    }
+}
+
+@test("ui renderer draws a quad of free corners as two triangles split from its second corner to its fourth, at the opacity and inside the clip around it") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{};
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        corners : [4]Point = .[.{ x = 10.0, y = 10.0 }, .{ x = 50.0, y = 14.0 }, .{ x = 54.0, y = 40.0 }, .{ x = 14.0, y = 36.0 }];
+        uvs : [4]Point = .[.{ x = 0.25, y = 0.0 }, .{ x = 0.75, y = 0.0 }, .{ x = 0.75, y = 1.0 }, .{ x = 0.25, y = 1.0 }];
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.pushClip(Frame.make(8.0, 8.0, 40.0, 40.0));
+        ctx.pushOpacity(0.5);
+        ctx.addQuadUv(corners, 9, uvs);
+        ctx.popOpacity(1.0);
+        ctx.popClip();
+        quad := tree.nodes.items[2];
+        try test.expect(quad.type == .quad);
+        try test.expectEqual(quad.frame.origin.x, 10.0);
+        try test.expectEqual(quad.frame.origin.y, 10.0);
+        try test.expectEqual(quad.frame.size.width, 44.0);
+        try test.expectEqual(quad.frame.size.height, 30.0);
+
+        renderer.begin(64.0, 64.0, 0);
+        renderer.process(*tree);
+        renderer.flush();
+        try test.expectEqual(gpu.triangleDraws, 1);
+        try test.expectEqual(gpu.texture, 9);
+        try test.expectEqual(gpu.scissor.x, 8);
+        try test.expectEqual(gpu.scissor.y, 8);
+        try test.expectEqual(gpu.scissor.w, 40);
+        try test.expectEqual(gpu.scissor.h, 40);
+        try test.expectEqual(gpu.uploaded.len, 6 * UI_VERTEX_FLOATS);
+        order : [6]i64 = .[0, 1, 3, 1, 2, 3];
+        for i in 0..6 {
+            v := rendererTest.vertexAt(*gpu, i);
+            k := order[i];
+            try test.expectEqual(v[0], corners[k].x);
+            try test.expectEqual(v[1], corners[k].y);
+            try test.expectEqual(v[2], uvs[k].x);
+            try test.expectEqual(v[3], uvs[k].y);
+            try test.expectEqual(v[4], 1.0);
+            try test.expectEqual(v[7], 0.5);
+            try test.expectEqual(v[8], -2.0);
+            try test.expectEqual(v[9], 0.0);
+        }
+    }
+}
+
+@test("ui renderer draws a render target's colour as premultiplied in a batch of its own, its rows turned over where the GPU's rows run up") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{ makesTargets = true };
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        rt := gpu.createRenderTarget(32, 32, .rgba8, .none) ?? 0;
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.addRect(Frame.make(0.0, 0.0, 8.0, 8.0), rendererTest.RED);
+        ctx.pushOpacity(0.5);
+        ctx.addRenderTargetImage(Frame.make(0.0, 0.0, 32.0, 32.0), rt, .{ x = 0.0, y = 0.25 }, .{ x = 1.0, y = 0.75 });
+        ctx.addRenderTargetQuad(
+            .[.{ x = 4.0, y = 0.0 }, .{ x = 32.0, y = 0.0 }, .{ x = 28.0, y = 32.0 }, .{ x = 0.0, y = 32.0 }],
+            rt,
+            .[.{ x = 0.0, y = 0.125 }, .{ x = 1.0, y = 0.125 }, .{ x = 1.0, y = 0.875 }, .{ x = 0.0, y = 0.875 }]);
+        ctx.popOpacity(1.0);
+        ctx.addRect(Frame.make(8.0, 8.0, 8.0, 8.0), rendererTest.RED);
+
+        ups : [2]bool = .[false, true];
+        for up in ups {
+            gpu.rowsUp = up;
+            gpu.uploaded.len = 0;
+            gpu.blends.len = 0;
+            renderer.begin(64.0, 64.0, 0);
+            renderer.process(*tree);
+            renderer.flush();
+            try test.expectEqual(gpu.blends.len, 3);
+            try test.expect(gpu.blends.items[0] == .opaque);
+            try test.expect(gpu.blends.items[1] == .premultiplied);
+            try test.expect(gpu.blends.items[2] == .opaque);
+            // The image's top left vertex, then the quad's first.
+            image := rendererTest.vertexAt(*gpu, 6);
+            try test.expectEqual(image[3], if up then 0.75 else 0.25);
+            for c in 4..8 { try test.expectEqual(image[c], 0.5); }
+            try test.expectEqual(image[9], 1.0);
+            quad := rendererTest.vertexAt(*gpu, 12);
+            try test.expectEqual(quad[3], if up then 0.875 else 0.125);
+            for c in 4..8 { try test.expectEqual(quad[c], 0.5); }
+            try test.expectEqual(quad[9], 1.0);
+        }
+    }
+}
+
+@test("ui renderer draws a tree into a render target in a pass of its own, counting no frame and keeping the bitmaps' textures") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{ makesTargets = true, opensPasses = true };
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        red := Bitmap{ id = nextBitmapId(), width = 1, height = 1, pixels = "\xff\x00\x00\xff" };
+        shown := RenderTree.init();
+        sctx := RenderContext.init(*shown);
+        sctx.addBitmap(Frame.make(0.0, 0.0, 8.0, 8.0), *red);
+        renderer.begin(64.0, 64.0, 0);
+        renderer.process(*shown);
+        renderer.flush();
+
+        rt := gpu.createRenderTarget(32, 32, .rgba8, .none) ?? 0;
+        baked := RenderTree.init();
+        bctx := RenderContext.init(*baked);
+        bctx.pushMask(Frame.make(0.0, 0.0, 16.0, 16.0), rendererTest.FADE_MASK);
+        bctx.addRect(Frame.make(0.0, 0.0, 16.0, 16.0), rendererTest.GREEN);
+        bctx.popMask();
+        bctx.addBackdropBlur(Frame.make(0.0, 0.0, 16.0, 16.0), 0.0, 2.0);
+        bctx.pushClip(Frame.make(1.0, 1.0, 4.0, 4.0));
+        bctx.addRect(Frame.make(0.0, 0.0, 16.0, 16.0), Color{ r = 255, g = 0, b = 0, a = 128 });
+        bctx.popClip();
+        draws := gpu.triangleDraws;
+        try test.expect(renderer.renderToTarget(rt, 16.0, 16.0, 2.0, *baked));
+        // The mask draws into a layer cleared to transparent, then over the
+        // target, kept. The blur reads no frame and opens no pass.
+        try test.expectEqual(gpu.passes.len, 3);
+        try test.expectEqual(gpu.passes.items[0], rt);
+        try test.expectEqual(gpu.passClears.items[0]?!.a, 0.0);
+        try test.expect(gpu.passes.items[1] != rt);
+        try test.expectEqual(gpu.passClears.items[1]?!.a, 0.0);
+        try test.expectEqual(gpu.passes.items[2], rt);
+        try test.expect(gpu.passClears.items[2] == null);
+        try test.expectEqual(gpu.endedPasses, 3);
+        try test.expectEqual(gpu.frameReads, 0);
+        // The opaque green rect draws by `.opaque`, the layer by
+        // `.premultiplied`, the translucent red rect by `.over`.
+        try test.expectEqual(gpu.triangleDraws, draws + 3);
+        try test.expect(gpu.blends.items[draws] == .opaque);
+        try test.expect(gpu.blends.items[draws + 1] == .premultiplied);
+        try test.expect(gpu.blends.items[draws + 2] == .over);
+        // The clip cuts at 2 pixels a point.
+        try test.expectEqual(gpu.scissor.x, 2);
+        try test.expectEqual(gpu.scissor.w, 8);
+        try test.expectEqual(renderer.frameIndex, 1);
+        try test.expectEqual(renderer.dpiScale, 1.0);
+
+        renderer.begin(64.0, 64.0, 0);
+        renderer.process(*shown);
+        renderer.flush();
+        try test.expectEqual(renderer.frameIndex, 2);
+        try test.expectEqual(renderer.bitmaps.len, 1);
+        try test.expectEqual(gpu.destroyed.len, 0);
+        try test.expect(gpu.blends.items[gpu.blends.len - 1] == .alpha);
+
+        gpu.opensPasses = false;
+        draws = gpu.triangleDraws;
+        try test.expect(!renderer.renderToTarget(rt, 16.0, 16.0, 2.0, *baked));
+        try test.expectEqual(gpu.triangleDraws, draws);
+    }
+}
+
+@test("ui renderer on Metal bakes a tree into a render target that a frame draws upright, as an image and as a sheared quad") {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(4 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            gpu : MetalGPU = .{};
+            try test.expect(gpu.initOffscreen(64, 32));
+            renderer : UIRenderer = .{};
+            renderer.gpu = gpu as GPU;
+            renderer.init();
+            rt := gpu.createRenderTarget(32, 32, .rgba8, .none) ?? {
+                try test.fail("Metal makes no render target");
+                return;
+            };
+            baked := RenderTree.init();
+            rendererTest.addBakedScene(*baked);
+            try test.expect(renderer.renderToTarget(rt, 32.0, 32.0, 1.0, *baked));
+
+            shown := RenderTree.init();
+            rendererTest.addBakeShown(*shown, rt);
+            px := mem.alloc(context.allocator, u8, 64 * 32 * 4);
+            try test.expect(rendererTest.drawTree(*gpu, *renderer, *shown, 64.0, 32.0, px));
+            try rendererTest.expectBakeShown(px);
+        }
+    } else {
+        try test.skip("Metal UI renderer tests run on macOS");
+    }
+}
+
+@test("ui renderer on GLES3 bakes a tree into a render target that a frame draws upright, as an image and as a sheared quad") {
+    eglOpt := angleEglPath();
+    if eglOpt == null { try test.skip("no ANGLE libEGL under an Android SDK"); return; }
+    eglPath := eglOpt;
+    defer mem.free(context.allocator, eglPath);
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        host : Gles3Offscreen = .{};
+        if !host.open(eglPath, 64, 32) {
+            try test.skip("no GLES3 context");
+            return;
+        }
+        renderer : UIRenderer = .{};
+        renderer.gpu = host.gpu as GPU;
+        renderer.init();
+        try test.expect(renderer.makeGles3Shaders());
+        rt := host.gpu.createRenderTarget(32, 32, .rgba8, .none) ?? {
+            try test.fail("GLES3 makes no render target");
+            return;
+        };
+        baked := RenderTree.init();
+        rendererTest.addBakedScene(*baked);
+        try test.expect(renderer.renderToTarget(rt, 32.0, 32.0, 1.0, *baked));
+
+        shown := RenderTree.init();
+        rendererTest.addBakeShown(*shown, rt);
+        try test.expect(host.gpu.beginFrame(ClearColor.black()));
+        renderer.begin(64.0, 32.0, 0);
+        renderer.process(*shown);
+        renderer.flush();
+        host.gpu.endFrame(0.0);
+        px := host.gpu.readOffscreen() ?? {
+            try test.fail("GLES3 reads no frame");
+            return;
+        };
+        try rendererTest.expectBakeShown(px);
+    }
+}
+
+@test("ui renderer opens no pass on a render target that holds no colour") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{ makesTargets = true, opensPasses = true };
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        rt := gpu.createRenderTarget(32, 32, .none, .depth32f) ?? 0;
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.addRect(Frame.make(0.0, 0.0, 32.0, 32.0), rendererTest.RED);
+        try test.expect(!renderer.renderToTarget(rt, 32.0, 32.0, 1.0, *tree));
+        try test.expectEqual(gpu.passes.len, 0);
+        try test.expectEqual(gpu.triangleDraws, 0);
+    }
+}
+
+@test("ui renderer on Metal cuts a render target's colour to the rounded corners of a clip") {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(4 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            gpu : MetalGPU = .{};
+            try test.expect(gpu.initOffscreen(64, 32));
+            renderer : UIRenderer = .{};
+            renderer.gpu = gpu as GPU;
+            renderer.init();
+            rt := gpu.createRenderTarget(32, 32, .rgba8, .none) ?? {
+                try test.fail("Metal makes no render target");
+                return;
+            };
+            baked := RenderTree.init();
+            bctx := RenderContext.init(*baked);
+            bctx.addRect(Frame.make(0.0, 0.0, 32.0, 32.0), rendererTest.RED);
+            try test.expect(renderer.renderToTarget(rt, 32.0, 32.0, 1.0, *baked));
+
+            shown := RenderTree.init();
+            rendererTest.addClippedBake(*shown, rt);
+            px := mem.alloc(context.allocator, u8, 64 * 32 * 4);
+            try test.expect(rendererTest.drawTree(*gpu, *renderer, *shown, 64.0, 32.0, px));
+            try rendererTest.expectClippedBake(px);
+        }
+    } else {
+        try test.skip("Metal UI renderer tests run on macOS");
+    }
+}
+
+@test("ui renderer on GLES3 cuts a render target's colour to the rounded corners of a clip") {
+    eglOpt := angleEglPath();
+    if eglOpt == null { try test.skip("no ANGLE libEGL under an Android SDK"); return; }
+    eglPath := eglOpt;
+    defer mem.free(context.allocator, eglPath);
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        host : Gles3Offscreen = .{};
+        if !host.open(eglPath, 64, 32) {
+            try test.skip("no GLES3 context");
+            return;
+        }
+        renderer : UIRenderer = .{};
+        renderer.gpu = host.gpu as GPU;
+        renderer.init();
+        try test.expect(renderer.makeGles3Shaders());
+        rt := host.gpu.createRenderTarget(32, 32, .rgba8, .none) ?? {
+            try test.fail("GLES3 makes no render target");
+            return;
+        };
+        baked := RenderTree.init();
+        bctx := RenderContext.init(*baked);
+        bctx.addRect(Frame.make(0.0, 0.0, 32.0, 32.0), rendererTest.RED);
+        try test.expect(renderer.renderToTarget(rt, 32.0, 32.0, 1.0, *baked));
+
+        shown := RenderTree.init();
+        rendererTest.addClippedBake(*shown, rt);
+        try test.expect(host.gpu.beginFrame(ClearColor.black()));
+        renderer.begin(64.0, 32.0, 0);
+        renderer.process(*shown);
+        renderer.flush();
+        host.gpu.endFrame(0.0);
+        px := host.gpu.readOffscreen() ?? {
+            try test.fail("GLES3 reads no frame");
+            return;
+        };
+        try rendererTest.expectClippedBake(px);
+    }
+}
+
+@test("ui renderer draws an opaque plain rect by the opaque blend mode into an empty batch, by the alpha blend mode into a batch queued in it or inside a rounded clip, and a rounded rect by the alpha blend mode") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{};
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.addRect(Frame.make(0.0, 0.0, 64.0, 64.0), rendererTest.RED);
+        ctx.addRect(Frame.make(0.0, 0.0, 8.0, 8.0), rendererTest.GREEN);
+        ctx.addRect(Frame.make(8.0, 8.0, 8.0, 8.0), Color{ r = 0, g = 0, b = 255, a = 128 });
+        ctx.addRect(Frame.make(16.0, 16.0, 8.0, 8.0), rendererTest.RED);
+        ctx.pushClip(Frame.make(0.0, 0.0, 32.0, 32.0), 6.0);
+        ctx.addRect(Frame.make(0.0, 0.0, 32.0, 32.0), rendererTest.GREEN);
+        ctx.popClip();
+        ctx.addRoundedRect(Frame.make(32.0, 32.0, 16.0, 16.0), rendererTest.RED, 4.0);
+
+        renderer.begin(64.0, 64.0, 0);
+        renderer.process(*tree);
+        renderer.flush();
+        try test.expectEqual(gpu.blends.len, 4);
+        try test.expect(gpu.blends.items[0] == .opaque);
+        try test.expect(gpu.blends.items[1] == .alpha);
+        try test.expect(gpu.blends.items[2] == .alpha);
+        try test.expect(gpu.blends.items[3] == .alpha);
+        // The first batch holds the red and green rects, the second the
+        // translucent blue one and the red one after it.
+        try test.expectEqual(gpu.uploaded.len, 4 * 6 * UI_VERTEX_FLOATS + 6 * UI_VERTEX_FLOATS * 2);
+    }
+}
+
+@test("ui renderer draws shadows in the shadow stage, the passes and box of a backdrop blur in the blur stage, and the rest in the core stage") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{ makesTargets = true, opensPasses = true };
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        try test.expect(renderer.makeGles3Shaders());
+        half := Color{ r = 255, g = 0, b = 0, a = 128 };
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.addRect(Frame.make(0.0, 0.0, 8.0, 8.0), half);
+        ctx.addShadow(Frame.make(8.0, 8.0, 16.0, 16.0), 4.0, .{ blur = 4.0, color = COLOR_BLACK });
+        ctx.addInsetShadow(Frame.make(8.0, 8.0, 16.0, 16.0), 4.0, .{ blur = 4.0, color = COLOR_BLACK });
+        ctx.addRect(Frame.make(8.0, 8.0, 8.0, 8.0), half);
+        // A blur outside the frame draws nothing, and ends no batch.
+        ctx.addBackdropBlur(Frame.make(100.0, 100.0, 8.0, 8.0), 0.0, 2.0);
+        ctx.addRect(Frame.make(16.0, 16.0, 8.0, 8.0), half);
+        ctx.addBackdropBlur(Frame.make(16.0, 16.0, 32.0, 32.0), 0.0, 2.0);
+        ctx.addRect(Frame.make(24.0, 24.0, 8.0, 8.0), half);
+
+        renderer.begin(64.0, 64.0, 0);
+        renderer.process(*tree);
+        renderer.flush();
+        // The rects, the shadows, the rects either side of the blur that
+        // draws nothing, then its shrink and blur passes and its box, and
+        // the last rect.
+        core := renderer.shaders.core;
+        shadow := renderer.shaders.shadow;
+        blur := renderer.shaders.blur;
+        want : [7]ShaderHandle = .[core, shadow, core, blur, blur, blur, core];
+        try test.expectEqual(gpu.drawnShaders.len, 7);
+        for i in 0..7 { try test.expectEqual(gpu.drawnShaders.items[i], want[i]); }
+        try test.expect(core != shadow and shadow != blur and blur != core);
+        taps := blurTaps(2.0);
+        for i in 0..24 { try test.expectEqual(gpu.taps[i], taps[i]); }
+    }
+}
+
+@test("the taps of a blur weigh each texel of its Gaussian once, and a blur of no deviation weighs its centre alone") {
+    taps := blurTaps(2.0);
+    // The Gaussian of deviation 2 at texels 0, 1 and 2, as a share of its
+    // sum over texels -10 to 10.
+    total : f32 = 1.0;
+    for i in 1..11 { total += 2.0 * math.exp(0.0 - (i * i) as f32 / 8.0); }
+    w1 := math.exp(0.0 - 1.0 / 8.0) / total;
+    w2 := math.exp(0.0 - 4.0 / 8.0) / total;
+    try test.expect(math.abs(taps[0] - 1.0 / total) < 0.000001);
+    try test.expect(math.abs(taps[4] - (w1 + w2)) < 0.000001);
+    try test.expect(math.abs(taps[5] - (1.0 + w2 / (w1 + w2))) < 0.00001);
+    sum := taps[0];
+    for i in 1..6 { sum += 2.0 * taps[i * 4]; }
+    try test.expect(math.abs(sum - 1.0) < 0.000001);
+
+    centre := blurTaps(0.0);
+    try test.expectEqual(centre[0], 1.0);
+    for i in 1..6 { try test.expectEqual(centre[i * 4], 0.0); }
+}
+
+@test("ui renderer on GLES3 blurs outer and inset shadows with offset, spread, corners, and opacity") {
+    eglOpt := angleEglPath();
+    if eglOpt == null { try test.skip("no ANGLE libEGL under an Android SDK"); return; }
+    eglPath := eglOpt;
+    defer mem.free(context.allocator, eglPath);
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        host : Gles3Offscreen = .{};
+        if !host.open(eglPath, 200, 200) {
+            try test.skip("no GLES3 context");
+            return;
+        }
+        renderer : UIRenderer = .{};
+        renderer.gpu = host.gpu as GPU;
+        renderer.init();
+        try test.expect(renderer.makeGles3Shaders());
+
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.addShadow(Frame.make(20.5, 20.5, 40.0, 40.0), 0.0, .{ blur = 8.0, color = COLOR_WHITE });
+        ctx.addShadow(Frame.make(100.5, 20.5, 40.0, 40.0), 0.0, .{ offset = .{ x = 0.0, y = 8.0 }, blur = 8.0, color = COLOR_WHITE });
+        ctx.addShadow(Frame.make(20.5, 100.5, 40.0, 20.0), 10.0, .{ spread = 6.0, color = COLOR_WHITE });
+        ctx.addShadow(Frame.make(100.5, 100.5, 40.0, 20.0), 0.0, .{ spread = 6.0, color = COLOR_WHITE });
+        ctx.addInsetShadow(Frame.make(20.5, 140.5, 40.0, 40.0), 0.0, .{ blur = 8.0, color = COLOR_WHITE });
+        ctx.addInsetShadow(Frame.make(80.5, 140.5, 40.0, 40.0), 0.0, .{ offset = .{ x = 0.0, y = 4.0 }, color = COLOR_WHITE });
+        ctx.addInsetShadow(Frame.make(140.5, 140.5, 40.0, 40.0), 10.0, .{ spread = 4.0, color = COLOR_WHITE });
+        ctx.pushOpacity(0.5);
+        ctx.addShadow(Frame.make(170.5, 20.5, 10.0, 10.0), 0.0, .{ spread = 6.0, color = COLOR_WHITE });
+        ctx.popOpacity(1.0);
+
+        if !host.gpu.beginFrame(ClearColor.black()) { try test.fail("GLES3 opens no frame"); return; }
+        renderer.begin(200.0, 200.0, renderer.whiteTexture);
+        renderer.process(*tree);
+        renderer.flush();
+        host.gpu.endFrame(0.0);
+        px := host.gpu.readOffscreen() ?? {
+            try test.fail("GLES3 reads no frame");
+            return;
+        };
+
+        atR := |x: i64, y: i64|_{ px } -> u8 { px[(y * 200 + x) * 4] };
+        try rendererTest.expectNear(atR(65, 40), 27);
+        try rendererTest.expectNear(atR(40, 40), 0, 0);
+        try rendererTest.expectNear(atR(120, 68), 127, 1);
+        try rendererTest.expectNear(atR(120, 73), 26);
+        try rendererTest.expectNear(atR(16, 96), 0, 0);
+        try rendererTest.expectNear(atR(17, 110), 255, 0);
+        try rendererTest.expectNear(atR(96, 96), 255, 0);
+        try rendererTest.expectNear(atR(25, 160), 27);
+        try rendererTest.expectNear(atR(40, 160), 0, 0);
+        try rendererTest.expectNear(atR(100, 142), 255, 0);
+        try rendererTest.expectNear(atR(100, 146), 0, 0);
+        try rendererTest.expectNear(atR(142, 160), 255, 0);
+        try rendererTest.expectNear(atR(146, 160), 0, 0);
+        try rendererTest.expectNear(atR(141, 141), 0, 0);
+        try rendererTest.expectNear(atR(168, 25), 127, 1);
+    }
+}
+
+@test("ui renderer on GLES3 antialiases the edge of a rounded box as wide as a pixel spans across it, in the core, shadow and blur stages") {
+    eglOpt := angleEglPath();
+    if eglOpt == null { try test.skip("no ANGLE libEGL under an Android SDK"); return; }
+    eglPath := eglOpt;
+    defer mem.free(context.allocator, eglPath);
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        host : Gles3Offscreen = .{};
+        if !host.open(eglPath, 160, 120) {
+            try test.skip("no GLES3 context");
+            return;
+        }
+        renderer : UIRenderer = .{};
+        renderer.gpu = host.gpu as GPU;
+        renderer.init();
+        try test.expect(renderer.makeGles3Shaders());
+        renderer.dpiScale = 2.0;
+
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.addRoundedRect(Frame.make(4.0, 4.0, 22.0, 22.0), COLOR_WHITE, 11.0);
+        ctx.addStrokedRect(Frame.make(30.0, 4.0, 22.0, 22.0), rendererTest.BLUE, COLOR_WHITE, 3.0, 11.0);
+        ctx.addShadow(Frame.make(58.0, 6.0, 18.0, 18.0), 9.0, .{ blur = 2.0, color = COLOR_WHITE });
+        ctx.addInsetShadow(Frame.make(4.0, 32.0, 22.0, 22.0), 11.0, .{ blur = 2.0, spread = 3.0, color = COLOR_WHITE });
+        // Stripes a point wide that the blur evens out inside its box.
+        for i in 0..23 {
+            ctx.addRect(Frame.make(30.0 + i as f32 * 2.0, 30.0, 1.0, 26.0), COLOR_WHITE);
+        }
+        ctx.addBackdropBlur(Frame.make(32.0, 32.0, 40.0, 22.0), 11.0, 3.0);
+
+        if !host.gpu.beginFrame(ClearColor.black()) { try test.fail("GLES3 opens no frame"); return; }
+        renderer.begin(80.0, 60.0, renderer.whiteTexture);
+        renderer.process(*tree);
+        renderer.flush();
+        host.gpu.endFrame(0.0);
+        px := host.gpu.readOffscreen() ?? {
+            try test.fail("GLES3 reads no frame");
+            return;
+        };
+        try test.expectGoldenPng(px, 160, 120,
+            "expected/pixels/rounded-edges-on-gles3-antialias-as-wide-as-a-pixel-spans-across-them.png");
+    }
+}
+
+@test("ui renderer writes each batch into its own slice of a vertex buffer the CPU and the GPU share, and uploads none") {
+    arena := mem.Arena.init(16 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{ shares = true };
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.addRect(Frame.make(2.0, 4.0, 8.0, 8.0), rendererTest.RED);
+        ctx.addImage(Frame.make(20.0, 4.0, 8.0, 8.0), 77);
+        ctx.addRect(Frame.make(40.0, 4.0, 8.0, 8.0), rendererTest.GREEN);
+
+        renderer.begin(64.0, 16.0, 0);
+        renderer.process(*tree);
+        renderer.flush();
+        // The opaque rect, then the image and the rect that joins its batch.
+        try test.expectEqual(gpu.uploads, 0);
+        try test.expectEqual(gpu.triangleDraws, 2);
+        try test.expectEqual(gpu.drawnFrom.items[0], 0);
+        try test.expectEqual(gpu.drawnFrom.items[1], 6);
+        try test.expectEqual(rendererTest.vertexAt(*gpu, 0)[0], 2.0);
+        try test.expectEqual(rendererTest.vertexAt(*gpu, 6)[0], 20.0);
+        try test.expectEqual(rendererTest.vertexAt(*gpu, 12)[0], 40.0);
+        try test.expectEqual(rendererTest.vertexAt(*gpu, 13)[0], 48.0);
+        try test.expectEqual(rendererTest.vertexAt(*gpu, 12)[5], 1.0);
+
+        // A frame past the room the buffer holds moves to a larger one, and
+        // the batches before keep their slices.
+        many := RenderTree.init();
+        more := RenderContext.init(*many);
+        for i in 0..12000 { more.addRect(Frame.make((i % 60) as f32, (i / 60) as f32, 1.0, 1.0), if i % 2 == 0 then rendererTest.RED else rendererTest.BLUE); }
+        gpu.uploaded.len = 0;
+        gpu.drawnFrom.len = 0;
+        renderer.begin(64.0, 256.0, 0);
+        renderer.process(*many);
+        renderer.flush();
+        try test.expectEqual(gpu.uploads, 0);
+        try test.expectEqual(gpu.uploaded.len, 12000 * 6 * UI_VERTEX_FLOATS);
+        try test.expectEqual(rendererTest.vertexAt(*gpu, 11999 * 6)[0], (11999 % 60) as f32);
+        try test.expectEqual(rendererTest.vertexAt(*gpu, 11999 * 6)[1], (11999 / 60) as f32);
+    }
+}
+
+@test("ui renderer hands the gradient table over only with a gradient in it, and the clips again only when a clip with a radius comes or goes") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{};
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.addRect(Frame.make(0.0, 0.0, 8.0, 8.0), rendererTest.RED);
+        ctx.pushClip(Frame.make(0.0, 0.0, 32.0, 32.0));
+        ctx.addRect(Frame.make(8.0, 8.0, 8.0, 8.0), rendererTest.GREEN);
+        ctx.popClip();
+        ctx.addRect(Frame.make(16.0, 16.0, 8.0, 8.0), rendererTest.BLUE);
+
+        renderer.begin(64.0, 64.0, 0);
+        renderer.process(*tree);
+        renderer.flush();
+        try test.expectEqual(gpu.triangleDraws, 3);
+        try test.expectEqual(gpu.fragmentSends[0], 0);
+        try test.expectEqual(gpu.fragmentSends[1], 1);
+
+        ctx.pushClip(Frame.make(0.0, 0.0, 32.0, 32.0), 6.0);
+        ctx.addRect(Frame.make(8.0, 8.0, 8.0, 8.0), rendererTest.GRAD_ACROSS);
+        ctx.popClip();
+        ctx.addRect(Frame.make(16.0, 16.0, 8.0, 8.0), rendererTest.BLUE);
+        gpu.fragmentSends = .[0, 0];
+        renderer.begin(64.0, 64.0, 0);
+        renderer.process(*tree);
+        renderer.flush();
+        try test.expectEqual(gpu.triangleDraws, 3 + 5);
+        try test.expectEqual(gpu.fragmentSends[0], 1);
+        try test.expectEqual(gpu.fragmentSends[1], 3);
+    }
+}
+
+@test("ui renderer hands the shrink and blur passes of a backdrop blur neither table") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{ makesTargets = true, opensPasses = true };
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.addRect(Frame.make(0.0, 0.0, 64.0, 64.0), rendererTest.GRAD_ACROSS);
+        ctx.pushClip(Frame.make(4.0, 4.0, 56.0, 56.0), 8.0);
+        ctx.addBackdropBlur(Frame.make(16.0, 16.0, 32.0, 32.0), 0.0, 24.0);
+        ctx.popClip();
+
+        renderer.begin(64.0, 64.0, 0);
+        renderer.process(*tree);
+        renderer.flush();
+        try test.expect(gpu.endedPasses >= 2);
+        try test.expectEqual(gpu.passSends, 0);
+        // The rect, then the box of the blur over the frame with its clip.
+        try test.expectEqual(gpu.fragmentSends[0], 1);
+        try test.expectEqual(gpu.fragmentSends[1], 2);
+    }
+}
+
+@test("ui renderer on GLES3 draws water moved by its flow at its time and by its ripples, a reflection fading down its frame, water cut by a rounded clip and its opacity, and the 2D and skinned draws around water") {
+    eglOpt := angleEglPath();
+    if eglOpt == null { try test.skip("no ANGLE libEGL under an Android SDK"); return; }
+    eglPath := eglOpt;
+    defer mem.free(context.allocator, eglPath);
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        host : Gles3Offscreen = .{};
+        if !host.open(eglPath, 192, 64) {
+            try test.skip("no GLES3 context");
+            return;
+        }
+        renderer : UIRenderer = .{};
+        renderer.gpu = host.gpu as GPU;
+        renderer.init();
+        try test.expect(renderer.makeGles3Shaders());
+        try rendererTest.holdMeshes(*renderer);
+        ramp := rendererTest.rampBitmap();
+        for scene in rendererTest.WATER_SCENES {
+            tree := RenderTree.init();
+            rendererTest.addWaterScene(*tree, scene, *ramp);
+            try test.expect(host.gpu.beginFrame(ClearColor.black()));
+            renderer.begin(192.0, 64.0, 0);
+            renderer.process(*tree);
+            renderer.flush();
+            host.gpu.endFrame(0.0);
+            px := host.gpu.readOffscreen() ?? {
+                try test.fail("GLES3 reads no frame");
+                return;
+            };
+            try rendererTest.expectWaterScene(px, scene);
+        }
+    }
+}
+
+@test("ui renderer on Metal draws water moved by its flow at its time and by its ripples, a reflection fading down its frame, water cut by a rounded clip and its opacity, and the 2D and skinned draws around water") {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(4 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            gpu : MetalGPU = .{};
+            try test.expect(gpu.initOffscreen(192, 64));
+            renderer : UIRenderer = .{};
+            renderer.gpu = gpu as GPU;
+            renderer.init();
+            try test.expect(renderer.shaders.made());
+            try rendererTest.holdMeshes(*renderer);
+            ramp := rendererTest.rampBitmap();
+            px := mem.alloc(context.allocator, u8, 192 * 64 * 4);
+            for scene in rendererTest.WATER_SCENES {
+                tree := RenderTree.init();
+                rendererTest.addWaterScene(*tree, scene, *ramp);
+                try test.expect(rendererTest.drawTree(*gpu, *renderer, *tree, 192.0, 64.0, px));
+                try rendererTest.expectWaterScene(px, scene);
+            }
+        }
+    } else {
+        try test.skip("Metal UI renderer tests run on macOS");
+    }
+}
+
+@test("ui renderer draws each water node in a batch of its own with its look, a reflection upside down, and copies the first WATER_RIPPLES ripples into the tree") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{};
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        try test.expect(renderer.makeGles3Shaders());
+        ripples : [10]WaterRipple = @default;
+        for i in 0..10 {
+            ripples[i] = .{ center = .{ x = i as f32, y = 1.0 }, radius = 2.0 + i as f32, width = 4.0, amplitude = 0.5 * i as f32 };
+        }
+        ripples[1].width = 0.0;
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.addRect(Frame.make(0.0, 0.0, 8.0, 8.0), rendererTest.RED);
+        ctx.addWaterSurface(Frame.make(10.0, 20.0, 40.0, 30.0), .texture(77),
+            .{ flow = .{ amplitude = 3.0, wavelength = 20.0, speed = 10.0, time = 3.0 }, ripples = ripples[..] },
+            .{ x = 0.25, y = 0.5 }, .{ x = 0.75, y = 1.0 });
+        ctx.addWaterReflection(Frame.make(10.0, 60.0, 40.0, 20.0), .texture(78), .{}, .{ near = 0.8, far = 0.2 });
+        ctx.addRect(Frame.make(0.0, 0.0, 8.0, 8.0), rendererTest.RED);
+        try test.expectEqual(tree.ripples.len, WATER_RIPPLES);
+
+        renderer.begin(96.0, 96.0, 0);
+        renderer.process(*tree);
+        renderer.flush();
+        core := renderer.shaders.core;
+        water := renderer.shaders.water;
+        want : [4]ShaderHandle = .[core, water, water, core];
+        try test.expectEqual(gpu.drawnShaders.len, 4);
+        for i in 0..4 { try test.expectEqual(gpu.drawnShaders.items[i], want[i]); }
+        try test.expectEqual(gpu.drawnTextures.items[1], 77);
+        try test.expectEqual(gpu.drawnTextures.items[2], 78);
+
+        // The surface's flow has run 1.5 wavelengths: half a turn. Its
+        // ripple of no width is left out.
+        try test.expectEqual(gpu.waters.len, 2);
+        surface := gpu.waters.items[0];
+        try test.expectEqual(surface[0], 3.0);
+        try test.expect(math.abs(surface[1] - math.TAU / 20.0) < 0.00001);
+        try test.expect(math.abs(surface[2] - math.PI) < 0.00001);
+        try test.expectEqual(surface[3], 7.0);
+        try test.expectEqual(surface[4], 1.0);
+        try test.expectEqual(surface[5], 1.0);
+        try test.expectEqual(surface[8], 0.0);
+        try test.expectEqual(surface[12], 2.0);
+        try test.expectEqual(surface[14], 4.0);
+        try test.expectEqual(surface[15], 4.0);
+        try test.expectEqual(surface[8 + 6 * 4], 7.0);
+        try test.expectEqual(surface[40], 0.0);
+        try test.expectEqual(surface[41], 1.0);
+        try test.expectEqual(surface[46], 3.5);
+        reflection := gpu.waters.items[1];
+        try test.expectEqual(reflection[0], 0.0);
+        try test.expectEqual(reflection[3], 0.0);
+        try test.expectEqual(reflection[4], 0.8);
+        try test.expectEqual(reflection[5], 0.2);
+
+        // Each vertex carries the frame, and the uv a point moves by. The
+        // reflection's top reads the bottom of its texture.
+        top := rendererTest.vertexAt(*gpu, 6);
+        try test.expectEqual(top[0], 10.0);
+        try test.expectEqual(top[1], 20.0);
+        try test.expectEqual(top[2], 0.25);
+        try test.expectEqual(top[3], 0.5);
+        try test.expectEqual(top[8], 0.0);
+        try test.expectEqual(top[10], 0.5 / 40.0);
+        try test.expectEqual(top[11], 0.5 / 30.0);
+        try test.expectEqual(top[12], 10.0);
+        try test.expectEqual(top[13], 20.0);
+        try test.expectEqual(top[14], 40.0);
+        try test.expectEqual(top[15], 30.0);
+        flipped := rendererTest.vertexAt(*gpu, 12);
+        try test.expectEqual(flipped[1], 60.0);
+        try test.expectEqual(flipped[3], 1.0);
+        try test.expectEqual(flipped[11], -1.0 / 20.0);
+        try test.expectEqual(rendererTest.vertexAt(*gpu, 14)[3], 0.0);
+    }
+}
+
+@test("ui renderer draws water in the stage that cuts the rounded clips only while a clip with a radius is in force, and a render target's colour premultiplied") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{ makesTargets = true, rowsUp = true };
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        try test.expect(renderer.makeGles3Shaders());
+        rt := gpu.createRenderTarget(8, 8, .rgba8, .none) ?? {
+            try test.fail("the recording GPU makes no render target");
+            return;
+        };
+        box := Frame.make(0.0, 0.0, 32.0, 32.0);
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.addWaterSurface(box, .texture(77), .{});
+        ctx.pushClip(box);
+        ctx.addWaterSurface(box, .texture(77), .{});
+        ctx.pushClip(box, 6.0);
+        ctx.addWaterSurface(box, .texture(77), .{});
+        ctx.popClip();
+        ctx.popClip();
+        ctx.pushOpacity(0.5);
+        ctx.addWaterReflection(box, .target(rt), .{});
+        ctx.popOpacity(1.0);
+
+        renderer.begin(64.0, 64.0, 0);
+        renderer.process(*tree);
+        renderer.flush();
+        water := renderer.shaders.water;
+        want : [4]ShaderHandle = .[water, water, renderer.shaders.clippedWater, water];
+        try test.expectEqual(gpu.drawnShaders.len, 4);
+        for i in 0..4 { try test.expectEqual(gpu.drawnShaders.items[i], want[i]); }
+        try test.expect(renderer.shaders.clippedWater != water);
+
+        // The target's rows run up, and the reflection reads them upside
+        // down: its top reads v 0.
+        try test.expect(gpu.blends.items[3] == .premultiplied);
+        try test.expectEqual(gpu.drawnTextures.items[3], rt);
+        reflection := rendererTest.vertexAt(*gpu, 18);
+        try test.expectEqual(reflection[3], 0.0);
+        try test.expectEqual(reflection[4], 0.5);
+        try test.expectEqual(reflection[7], 0.5);
+        try test.expectEqual(reflection[8], 1.0);
+    }
+}
+
+@test("ui renderer draws water in the 2D pipeline between skinned mesh draws, 2D draws keeping their stage before and after it") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        gpu : rendererTest.RecordingGpu = .{};
+        renderer : UIRenderer = .{};
+        renderer.gpu = gpu as GPU;
+        renderer.init();
+        try test.expect(renderer.makeGles3Shaders());
+        try rendererTest.holdMeshes(*renderer);
+        tree := RenderTree.init();
+        ctx := RenderContext.init(*tree);
+        ctx.addRect(Frame.make(0.0, 0.0, 8.0, 8.0), rendererTest.RED);
+        ctx.addWaterSurface(Frame.make(0.0, 0.0, 32.0, 32.0), .texture(77), .{});
+        ctx.addSkinnedMesh(0, 3, math.Mat4.identity(), COLOR_WHITE, cull = .front);
+        ctx.addWaterSurface(Frame.make(0.0, 0.0, 32.0, 32.0), .texture(78), .{});
+        ctx.addShadow(Frame.make(8.0, 8.0, 16.0, 16.0), 4.0, .{ blur = 4.0, color = COLOR_BLACK });
+        ctx.addRect(Frame.make(0.0, 0.0, 8.0, 8.0), rendererTest.RED);
+
+        renderer.begin(64.0, 64.0, 0);
+        renderer.process(*tree);
+        renderer.flush();
+        core := renderer.shaders.core;
+        water := renderer.shaders.water;
+        want : [5]ShaderHandle = .[core, water, water, renderer.shaders.shadow, core];
+        try test.expectEqual(gpu.drawnShaders.len, 5);
+        for i in 0..5 {
+            try test.expectEqual(gpu.drawnShaders.items[i], want[i]);
+            try test.expect(gpu.depths.items[i] == .disabled);
+            try test.expect(gpu.culls.items[i] == .none);
+            try test.expectEqual(gpu.drawnBuffers.items[i], renderer.mtlVbuf);
+        }
+        try test.expectEqual(gpu.waters.len, 2);
+        try test.expectEqual(gpu.skinned.len, 1);
+        skin := gpu.skinned.items[0];
+        try test.expectEqual(skin.triangleDraws, 2);
+        try test.expectEqual(skin.shader, renderer.skinShaders?!.open);
+        try test.expect(skin.cull == .front);
+        try test.expect(skin.depth == .less);
+    }
+}
+
+@test("a GLES3 session releases its renderer, its glyph cache and its GPU, the GPU holding no resource for them and the session no allocation") {
+    eglOpt := angleEglPath();
+    if eglOpt == null { try test.skip("no ANGLE libEGL under an Android SDK"); return; }
+    eglPath := eglOpt;
+    defer mem.free(context.allocator, eglPath);
+    tracker := mem.TrackingAllocator.init();
+    push .{ allocator = tracker } {
+        defer setGlobalFont(null);
+        host : Gles3Offscreen = .{};
+        renderer : UIRenderer = .{};
+        font : GlyphCache = ---;
+        if !rendererTest.openGles3(*host, *renderer, *font, eglPath, 64, 32) {
+            try test.skip("no GLES3 context or no Android system image");
+            return;
+        }
+        frame := mem.Arena.init(1024 * 1024);
+        push .{ allocator = frame } {
+            tree := RenderTree.init();
+            ctx := RenderContext.init(*tree);
+            ctx.addRect(Frame.make(0.0, 0.0, 64.0, 32.0), COLOR_WHITE);
+            ctx.addText(Frame.make(2.0, 2.0, 60.0, 28.0), "Hi \xf0\x9f\x98\x80", 14.0, COLOR_BLACK);
+            ctx.addBackdropBlur(Frame.make(8.0, 8.0, 32.0, 16.0), 4.0, 2.0);
+            px := rendererTest.drawGles3(*host, *renderer, *font, *tree, 64.0, 32.0);
+            try test.expect(px != null);
+        }
+        frame.deinit();
+        renderer.deinit();
+        font.deinit();
+        gpu := *host.gpu;
+        frameCopy : i64 = if gpu.frameCopy != null then 1 else 0;
+        try test.expectEqual(gpu.shaders.live + gpu.buffers.live + gpu.indices.live + gpu.textures.live - frameCopy + gpu.targets.live, 0);
+        host.close();
+    }
+    try test.expectEqual(tracker.leakCount(), 0);
 }

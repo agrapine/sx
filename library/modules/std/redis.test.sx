@@ -1,0 +1,296 @@
+@import "modules/std.sx";
+@import "modules/std/redis.sx";
+@import "modules/std/socket.sx";
+@import "modules/std/strconv.sx";
+@import "modules/std/thread.sx";
+@import "modules/std/test.sx";
+
+// The kind and the text or number of `r`, and a space, appended to `out`.
+private describe :: (r: redis.Reply, out: *List(u8)) {
+    match r {
+        case .nil: add(out, "nil");
+        case .simple: |v| { add(out, "simple:"); add(out, v); }
+        case .err: |v| { add(out, "err:"); add(out, v); }
+        case .integer: |v| { add(out, "integer:"); appendInt(out, v); }
+        case .bulk: |v| { add(out, "bulk:"); add(out, v); }
+        case .verbatim: |v| { add(out, "verbatim:"); add(out, v); }
+        case .double: |v| { add(out, if v == 3.5 then "double:3.5" else "double:other"); }
+        case .boolean: |v| { add(out, if v then "boolean:t" else "boolean:f"); }
+        case .big: |v| { add(out, "big:"); add(out, v); }
+        case .array: |v| { add(out, "array:"); appendInt(out, v); }
+        case .set: |v| { add(out, "set:"); appendInt(out, v); }
+        case .map: |v| { add(out, "map:"); appendInt(out, v); }
+    }
+    out.append(' ');
+}
+
+private add :: (out: *List(u8), s: []u8) { for ch in s { out.append(ch); } }
+
+private appendInt :: (out: *List(u8), v: i64) {
+    digits : [24]u8 = ---;
+    add(out, strconv.formatInt(digits[..], v) ?? "");
+}
+
+@test("a command goes out as a RESP array of bulk strings, and a SET with a TTL as SET key value PX ms") {
+    b : List(u8) = .{};
+    defer b.deinit();
+    redis.putCommand(*b, .["GET", "item:7"]);
+    try test.expectEqual(b.items, "*2\r\n$3\r\nGET\r\n$6\r\nitem:7\r\n");
+    b.clear();
+    redis.putSet(*b, "k", "", 1000);
+    try test.expectEqual(b.items, "*5\r\n$3\r\nSET\r\n$1\r\nk\r\n$0\r\n\r\n$2\r\nPX\r\n$4\r\n1000\r\n");
+    b.clear();
+    redis.putSet(*b, "k", "v", null);
+    try test.expectEqual(b.items, "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n");
+}
+
+@test("the reader decodes each RESP2 and RESP3 type, and skips attributes and pushes, through a read buffer that grows") {
+    fds : [2]i32 = ---;
+    try test.expectEqual(socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *fds[0]), 0);
+    defer c.close(fds[0]);
+    wire := "+OK\r\n-ERR no\r\n:-42\r\n$5\r\nhello\r\n$-1\r\n_\r\n#t\r\n,3.5\r\n(12345678901234567890\r\n=8\r\ntxt:abcd\r\n!3\r\nbad\r\n|1\r\n+key\r\n+val\r\n*2\r\n:1\r\n%1\r\n+a\r\n:2\r\n>2\r\n+message\r\n+x\r\n~1\r\n$0\r\n\r\n*-1\r\n";
+    try test.expectEqual(c.write(fds[0], wire.ptr, wire.len), wire.len);
+    sh : redis.Shard = .{};
+    cn := redis.Conn{ fd = fds[1], shard = *sh, alloc = context.allocator, rbuf = mem.alloc(context.allocator, u8, 8) };
+    defer cn.deinit();
+    seen : List(u8) = .{};
+    defer seen.deinit();
+    for i in 0..12 {
+        r := try redis.readReply(*cn);
+        describe(r, *seen);
+    }
+    for i in 0..4 {
+        r := try redis.readValue(*cn, false);
+        describe(r, *seen);
+    }
+    for i in 0..3 {
+        r := try redis.readReply(*cn);
+        describe(r, *seen);
+    }
+    try test.expectEqual(seen.items, "simple:OK err:ERR no integer:-42 bulk:hello nil nil boolean:t double:3.5 big:12345678901234567890 verbatim:abcd err:bad array:2 integer:1 map:1 simple:a integer:2 set:1 bulk: nil ");
+}
+
+@test("a double reads inf, -inf and nan as RESP3 spells them") {
+    fds : [2]i32 = ---;
+    try test.expectEqual(socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *fds[0]), 0);
+    defer c.close(fds[0]);
+    wire := ",inf\r\n,-inf\r\n,nan\r\n,-1.5e3\r\n";
+    try test.expectEqual(c.write(fds[0], wire.ptr, wire.len), wire.len);
+    sh : redis.Shard = .{};
+    cn := redis.Conn{ fd = fds[1], shard = *sh, alloc = context.allocator, rbuf = mem.alloc(context.allocator, u8, 64) };
+    defer cn.deinit();
+    got : [4]f64 = ---;
+    for i in 0..4 {
+        r := try redis.readReply(*cn);
+        match r {
+            case .double: |v| { got[i] = v; }
+            else: return test.expect(false, "a reply that is not a double");
+        }
+    }
+    try test.expect(got[0] > 1.0e308 and got[1] < -1.0e308, "inf and -inf");
+    try test.expect(got[2] != got[2], "nan");
+    try test.expect(got[3] == -1500.0, "-1.5e3");
+}
+
+@test("a push inside an aggregate, and a type byte that is not RESP, are protocol errors") {
+    fds : [2]i32 = ---;
+    try test.expectEqual(socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *fds[0]), 0);
+    defer c.close(fds[0]);
+    wire := "?\r\n>1\r\n+x\r\n";
+    try test.expectEqual(c.write(fds[0], wire.ptr, wire.len), wire.len);
+    sh : redis.Shard = .{};
+    cn := redis.Conn{ fd = fds[1], shard = *sh, alloc = context.allocator, rbuf = mem.alloc(context.allocator, u8, 64) };
+    defer cn.deinit();
+    _, e := redis.readReply(*cn);
+    try test.expect(e == .Protocol, "a line of the type byte ?");
+    _, e2 := redis.readValue(*cn, false);
+    try test.expect(e2 == .Protocol, "a push where an element is read");
+}
+
+// One exchange of a fake server: it reads `commands` commands, then sends
+// `reply`.
+Turn :: struct {
+    commands: i64;
+    reply: string;
+}
+
+// A Redis server of one connection. It answers its turns, and keeps each
+// command of the client as its arguments, separated by spaces, with a `|`
+// after each command.
+FakeServer :: struct {
+    turns: []Turn;
+    listener: i32 = 0;
+    thread: thread.Thread = .{};
+    seen: List(u8) = .{};
+}
+
+// Serves `fake` on a thread, on a free port of 127.0.0.1, and gives a pool
+// of one connection to it with the user info and the path `rest` of the URL
+// ("pw@" and "/2" give "redis://pw@127.0.0.1:<port>/2").
+private serve :: (fake: *FakeServer, info: string, path: string) -> (*redis.Pool, !test.TestError) {
+    lfd := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+    try test.expect(lfd >= 0, "listener socket");
+    fake.listener = lfd;
+    addr := socket.sockaddrIn(0, 0x0100007F);
+    try test.expectEqual(socket.bind(lfd, *addr, 16), 0);
+    try test.expectEqual(socket.listen(lfd, 4), 0);
+    port := try test.expectNonNull(socket.localPort(lfd));
+    t, te := thread.Thread.spawn(fakeEntry, fake);
+    try test.expect(!te, "the server thread starts");
+    fake.thread = t;
+    digits := intToString(port);
+    url := concat("redis://", info, "127.0.0.1:", digits, path);
+    mem.free(context.allocator, digits);
+    defer mem.free(context.allocator, url);
+    pool, pe := redis.Pool.connect(.{ url = url, maxConns = 1 });
+    try test.expect(!pe, "the URL parses and resolves");
+    pool
+}
+
+private readByte :: (fd: i32) -> ?u8 {
+    one : [1]u8 = ---;
+    if c.read(fd, *one[0], 1) != 1 { return null; }
+    one[0]
+}
+
+// A line of the client into `out`, without its CRLF.
+private readLine :: (fd: i32, out: *List(u8)) -> bool {
+    out.clear();
+    while true {
+        b := readByte(fd) ?? { return false; };
+        if b == '\n' {
+            if out.len == 0 or out.items[out.len - 1] != '\r' { return false; }
+            out.len -= 1;
+            return true;
+        }
+        out.append(b);
+    }
+    false
+}
+
+// A command of the client, into `seen`.
+private readCommand :: (fd: i32, seen: *List(u8)) -> bool {
+    line : List(u8) = .{};
+    defer line.deinit();
+    if !readLine(fd, *line) or line.len < 2 or line.items[0] != '*' { return false; }
+    n := strconv.parseInt(i64, line.items[1 ..]) catch { return false; };
+    for i in 0..n {
+        if !readLine(fd, *line) or line.len < 2 or line.items[0] != '$' { return false; }
+        k := strconv.parseInt(i64, line.items[1 ..]) catch { return false; };
+        if i > 0 { seen.append(' '); }
+        for j in 0..k + 2 {
+            b := readByte(fd) ?? { return false; };
+            if j < k { seen.append(b); }
+        }
+    }
+    seen.append('|');
+    true
+}
+
+fakeEntry :: (arg: *void) -> *void @abi(.c) {
+    s : *FakeServer = arg;
+    fd := socket.accept(s.listener) catch { return null; };
+    defer c.close(fd);
+    for t in s.turns {
+        for i in 0..t.commands {
+            if !readCommand(fd, *s.seen) { return null; }
+        }
+        at : i64 = 0;
+        while at < t.reply.len {
+            k := c.write(fd, *t.reply[at], t.reply.len - at);
+            if k <= 0 { return null; }
+            at += k;
+        }
+    }
+    return null;
+}
+
+private finish :: (fake: *FakeServer, pool: *redis.Pool) {
+    fake.thread.join();
+    c.close(fake.listener);
+    pool.close();
+}
+
+@test("a pool speaks RESP3 after HELLO 3, and gets, sets with a TTL and removes keys") {
+    fake := FakeServer{ turns = .[
+        .{ commands = 1, reply = "%2\r\n+server\r\n+redis\r\n+proto\r\n:3\r\n" },
+        .{ commands = 1, reply = "$4\r\nitem\r\n" },
+        .{ commands = 1, reply = "+OK\r\n" },
+        .{ commands = 1, reply = "_\r\n" },
+        .{ commands = 1, reply = ":1\r\n" },
+    ] };
+    defer fake.seen.deinit();
+    pool := try serve(*fake, "", "");
+    v := try pool.get("item:7");
+    got := try test.expectNonNull(v);
+    try test.expectEqual(got, "item");
+    mem.free(context.allocator, got);
+    try pool.set("item:7", "{}", 1000);
+    missing := try pool.get("item:8");
+    try test.expect(missing == null, "a key that the server does not have");
+    n := try pool.del("item:7");
+    try test.expectEqual(n, 1);
+    finish(*fake, pool);
+    try test.expectEqual(fake.seen.items, "HELLO 3|GET item:7|SET item:7 {} PX 1000|GET item:8|DEL item:7|");
+}
+
+@test("a pool falls back to RESP2 and AUTH where the server refuses HELLO, and selects the database of the URL") {
+    fake := FakeServer{ turns = .[
+        .{ commands = 1, reply = "-ERR unknown command 'HELLO'\r\n" },
+        .{ commands = 1, reply = "+OK\r\n" },
+        .{ commands = 1, reply = "+OK\r\n" },
+        .{ commands = 1, reply = "$-1\r\n" },
+    ] };
+    defer fake.seen.deinit();
+    pool := try serve(*fake, "s%33cret@", "/2");
+    v := try pool.get("k");
+    try test.expect(v == null, "a null bulk string of RESP2");
+    finish(*fake, pool);
+    try test.expectEqual(fake.seen.items, "HELLO 3 AUTH default s3cret|AUTH s3cret|SELECT 2|GET k|");
+}
+
+@test("a password that the server refuses fails the command with Auth") {
+    fake := FakeServer{ turns = .[
+        .{ commands = 1, reply = "-WRONGPASS invalid username-password pair\r\n" },
+    ] };
+    defer fake.seen.deinit();
+    pool := try serve(*fake, "app:nope@", "");
+    _, e := pool.get("k");
+    try test.expect(e == .Auth, "the HELLO with AUTH is refused");
+    finish(*fake, pool);
+    try test.expectEqual(fake.seen.items, "HELLO 3 AUTH app nope|");
+}
+
+@test("a pipeline sends its commands before it reads, gives the replies in order, and skips the elements that the caller did not read") {
+    fake := FakeServer{ turns = .[
+        .{ commands = 1, reply = "%0\r\n" },
+        .{ commands = 3, reply = "*2\r\n$1\r\nx\r\n$1\r\ny\r\n-ERR wrong type\r\n:0\r\n" },
+        .{ commands = 2, reply = "*2\r\n:1\r\n*1\r\n$1\r\nz\r\n+OK\r\n" },
+    ] };
+    defer fake.seen.deinit();
+    pool := try serve(*fake, "", "");
+    p := try pool.pipeline();
+    p.command(.["MGET", "a", "b"]);
+    p.set("b", "2", null);
+    p.del("c");
+    seen : List(u8) = .{};
+    defer seen.deinit();
+    while r := p.next() { describe(r, *seen); }
+    try test.expect(p.err == null, "the replies end with no failure");
+    p.close();
+    try test.expectEqual(seen.items, "array:2 err:ERR wrong type integer:0 ");
+
+    seen.clear();
+    q := try pool.pipeline();
+    q.command(.["LRANGE", "l", "0", "-1"]);
+    q.get("a");
+    first := try test.expectNonNull(q.next());
+    describe(first, *seen);
+    while r := q.item() { describe(r, *seen); }
+    second := try test.expectNonNull(q.next());
+    describe(second, *seen);
+    q.close();
+    try test.expectEqual(seen.items, "array:2 integer:1 array:1 bulk:z simple:OK ");
+    finish(*fake, pool);
+    try test.expectEqual(fake.seen.items, "HELLO 3|MGET a b|SET b 2|DEL c|LRANGE l 0 -1|GET a|");
+}

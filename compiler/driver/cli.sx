@@ -1,0 +1,4998 @@
+// CLI command dispatch, process execution, test discovery, and batch worker for `sx-boot`.
+
+@import "compiler/cimport.sx";
+@import "compiler/host_cpu.sx";
+@import "compiler/sema/comptime_fs.sx";
+@import "compiler/sema/comptime.sx";
+@import "compiler/backend/llvm/debug.sx";
+@import "compiler/driver/lsp.sx";
+@import "compiler/driver/version.sx";
+
+driver_cli :: scope {
+    @import "modules/std.sx";
+    @import "modules/std/slice.sx";
+    @import "modules/std/strconv.sx";
+    @import "modules/std/sysio.sx";
+    @import "compiler/frontend/ast.sx";
+    @import "compiler/frontend/parser.sx";
+    @import "compiler/imports.sx";
+    @import "compiler/ir/types.sx";
+    @import "compiler/ir/module.sx";
+    @import "compiler/ir/serialize.sx";
+    @import "compiler/ir/print.sx";
+    @import "compiler/sema/ctx.sx";
+    @import "compiler/sema/lower.sx";
+    @import "compiler/ir/sir.sx";
+    @import "compiler/backend/native/layout.sx";
+    @import "compiler/backend/native/x86_64.sx";
+    @import "compiler/backend/native/arm64.sx";
+    @import "compiler/backend/llvm/target.sx";
+    @import "compiler/backend/llvm/validate.sx";
+    @import "compiler/backend/llvm/emit.sx";
+
+    Command :: enum u8 {
+        ir_bin = 0;
+        ir_dump = 1;
+        ir = 2;
+        emit_ll = 3;
+        build_native = 4;
+        build = 5;
+        run = 6;
+        assembly = 7;
+    }
+
+    Backend :: enum u8 {
+        native = 0;
+        llvm = 1;
+    }
+
+    Arch :: enum u8 {
+        arm64 = 0;
+        x86_64 = 1;
+    }
+
+    private SelfContained :: enum u8 {
+        auto = 0;
+        on = 1;
+        off = 2;
+    }
+
+    private LinkOpts :: struct {
+        libPaths: List(string) = .{};
+        frameworks: List(string) = .{};
+        frameworkPaths: List(string) = .{};
+        linkFlags: List(string) = .{};
+        linker: ?string = null;
+        sysroot: ?string = null;
+        linkerScript: ?string = null;
+        entry: ?string = null;
+        selfContained: SelfContained = .auto;
+
+        deinit :: (self: *LinkOpts) {
+            self.libPaths.deinit();
+            self.frameworks.deinit();
+            self.frameworkPaths.deinit();
+            self.linkFlags.deinit();
+        }
+
+        hasAny :: (self: *LinkOpts) -> bool {
+            return self.libPaths.len > 0 or self.frameworks.len > 0 or self.frameworkPaths.len > 0 or self.linkFlags.len > 0 or
+                self.linker != null or self.sysroot != null or self.linkerScript != null or self.entry != null or self.selfContained == .on;
+        }
+    }
+
+    // The flags that `writeBuildFlags` writes over the `@BuildOptions` fields of `@run`.
+    private BuildFlagOpts :: struct {
+        bundlePath: ?string = null;
+        apkPath: ?string = null;
+        bundleId: ?string = null;
+        appVersion: ?string = null;
+        buildNumber: ?string = null;
+        usesNonExemptEncryption: ?bool = null;
+        codesignIdentity: ?string = null;
+        provisioningProfile: ?string = null;
+        manifestPath: ?string = null;
+        keystorePath: ?string = null;
+    }
+
+    private RuntimeShims :: struct {
+        jniEnvTl: bool = false;
+        trace: bool = false;
+        fiber: bool = false;
+
+        anyNeeded :: (self: *RuntimeShims) -> bool {
+            return self.jniEnvTl or self.trace or self.fiber;
+        }
+    }
+
+    NulRead :: enum {
+        ok: string;
+        eof;
+        err: string;
+    }
+
+    StdinReader :: struct {
+        buf: []u8;
+        pos: i64 = 0;
+        len: i64 = 0;
+    }
+
+    private LOWER_STACK_BYTES : u64 : 256 * 1024 * 1024;
+    private RLIMIT_STACK : i32 : 3;
+
+    inline if @host.os != .linux {
+        private cIsatty :: (fd: c.Fd) -> i32 @extern(c.libc, "isatty");
+        private cPthreadAttrInit :: (attr: *void) -> i32 @extern(c.libc, "pthread_attr_init");
+        private cPthreadAttrSetStackSize :: (attr: *void, size: usize) -> i32 @extern(c.libc, "pthread_attr_setstacksize");
+        private cPthreadAttrDestroy :: (attr: *void) -> i32 @extern(c.libc, "pthread_attr_destroy");
+
+        private LowerThreadJob :: struct {
+            ctx: Context;
+            graph: *imports.ProgramGraph;
+            res: sema_lower.LowerResult;
+        }
+
+        private PostLinkThreadJob :: struct {
+            ctx: Context;
+            low: *sema_lower.LoweredProgram;
+            binaryPath: string;
+            outputPath: string;
+            targetTriple: string;
+            cObjPaths: []string;
+            hooks: sema_ctx.BuildHooks;
+            runDefaultWhenUnset: bool;
+            errMsg: ?string;
+        }
+
+        private ComptimeTestThreadJob :: struct {
+            ctx: Context;
+            semaCtx: *sema_ctx.SemaCtx;
+            ct: *sema_ctx.CompiledTest;
+            testIdx: i64;
+            res: sema_ct.ComptimeTestResult;
+        }
+
+        private lowerThreadEntry :: (raw: *void) -> *void @abi(.c) {
+            job := @reinterpret(*LowerThreadJob, raw);
+            push job.ctx {
+                job.res = sema_lower.lowerProgram(job.graph);
+            }
+            return @reinterpret(*void, 0 as usize);
+        }
+
+        private postLinkThreadEntry :: (raw: *void) -> *void @abi(.c) {
+            job := @reinterpret(*PostLinkThreadJob, raw);
+            push job.ctx {
+                job.errMsg = sema_lower.runPostLink(
+                    job.low,
+                    job.binaryPath,
+                    job.outputPath,
+                    job.targetTriple,
+                    job.cObjPaths,
+                    job.hooks,
+                    job.runDefaultWhenUnset,
+                );
+            }
+            return @reinterpret(*void, 0 as usize);
+        }
+
+        private comptimeTestThreadEntry :: (raw: *void) -> *void @abi(.c) {
+            job := @reinterpret(*ComptimeTestThreadJob, raw);
+            push job.ctx {
+                job.res = sema_ct.evalComptimeTest(job.semaCtx, job.ct, job.testIdx);
+            }
+            return @reinterpret(*void, 0 as usize);
+        }
+    }
+
+    private runPostLinkWithSizedStack :: (
+        low: *sema_lower.LoweredProgram,
+        binaryPath: string,
+        outputPath: string,
+        targetTriple: string,
+        cObjPaths: []string,
+        hooks: sema_ctx.BuildHooks,
+        runDefaultWhenUnset: bool,
+    ) -> ?string {
+        inline if @host.os == .linux {
+            return sema_lower.runPostLink(low, binaryPath, outputPath, targetTriple, cObjPaths, hooks, runDefaultWhenUnset);
+        } else {
+            attrBuf : [16]u64 = .[ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
+            attrPtr := @reinterpret(*void, *attrBuf[0]);
+            if cPthreadAttrInit(attrPtr) != 0 {
+                return "cannot initialize post-link thread attributes";
+            }
+            defer { _ = cPthreadAttrDestroy(attrPtr); }
+            if cPthreadAttrSetStackSize(attrPtr, LOWER_STACK_BYTES) != 0 {
+                return "cannot size post-link thread stack";
+            }
+            job := PostLinkThreadJob{
+                ctx = context,
+                low = low,
+                binaryPath = binaryPath,
+                outputPath = outputPath,
+                targetTriple = targetTriple,
+                cObjPaths = cObjPaths,
+                hooks = hooks,
+                runDefaultWhenUnset = runDefaultWhenUnset,
+                errMsg = null,
+            };
+            tid : usize = 0;
+            if c.pthread_create(*tid, attrPtr, postLinkThreadEntry, @reinterpret(*void, *job)) != 0 {
+                return "cannot start the post-link thread";
+            }
+            _ = c.pthread_join(tid, null);
+            return job.errMsg;
+        }
+    }
+
+    private evalComptimeTestWithSizedStack :: (semaCtx: *sema_ctx.SemaCtx, ct: *sema_ctx.CompiledTest, testIdx: i64) -> sema_ct.ComptimeTestResult {
+        inline if @host.os == .linux {
+            return sema_ct.evalComptimeTest(semaCtx, ct, testIdx);
+        } else {
+            attrBuf : [16]u64 = .[ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
+            attrPtr := @reinterpret(*void, *attrBuf[0]);
+            if cPthreadAttrInit(attrPtr) != 0 {
+                return sema_ct.ComptimeTestResult{ status = .failed, detail = mem.clone(context.allocator, "cannot initialize comptime test thread attributes") };
+            }
+            defer { _ = cPthreadAttrDestroy(attrPtr); }
+            if cPthreadAttrSetStackSize(attrPtr, LOWER_STACK_BYTES) != 0 {
+                return sema_ct.ComptimeTestResult{ status = .failed, detail = mem.clone(context.allocator, "cannot size comptime test thread stack") };
+            }
+            job := ComptimeTestThreadJob{
+                ctx = context,
+                semaCtx = semaCtx,
+                ct = ct,
+                testIdx = testIdx,
+                res = sema_ct.ComptimeTestResult{ status = .failed, detail = "" },
+            };
+            tid : usize = 0;
+            if c.pthread_create(*tid, attrPtr, comptimeTestThreadEntry, @reinterpret(*void, *job)) != 0 {
+                return sema_ct.ComptimeTestResult{ status = .failed, detail = mem.clone(context.allocator, "cannot start comptime test thread") };
+            }
+            _ = c.pthread_join(tid, null);
+            return job.res;
+        }
+    }
+
+    private Rlimit :: struct {
+        cur: u64;
+        max: u64;
+    }
+
+    inline if @host.os == .linux {
+        private RLIMIT_NOFILE : i32 : 7;
+
+        private prlimit :: (resource: i32, newLimit: i64, oldLimit: i64) -> i64 {
+            sysNum : i64 = 261;
+            inline if @host.arch == .x86_64 { sysNum = 302; }
+            return cimport.linuxSyscall(sysNum, 0, resource, newLimit, oldLimit, 0, 0);
+        }
+
+        private getLimit :: (resource: i32, limit: *Rlimit) -> i64 {
+            return prlimit(resource, 0, @reinterpret(usize, limit) as i64);
+        }
+
+        private setLimit :: (resource: i32, limit: *Rlimit) -> i64 {
+            return prlimit(resource, @reinterpret(usize, limit) as i64, 0);
+        }
+    } else {
+        private RLIMIT_NOFILE : i32 : 8;
+        private getLimit :: (resource: i32, limit: *Rlimit) -> i32 @extern(c.libc, "getrlimit");
+        private setLimit :: (resource: i32, limit: *Rlimit) -> i32 @extern(c.libc, "setrlimit");
+    }
+
+    private raiseSoftLimit :: (resource: i32, requested: u64) -> ?Rlimit {
+        old := Rlimit{};
+        if getLimit(resource, *old) != 0 { return null; }
+        target := if requested < old.max then requested else old.max;
+        if old.cur >= target { return null; }
+        raised := Rlimit{ cur = target, max = old.max };
+        if setLimit(resource, *raised) != 0 { return null; }
+        return old;
+    }
+
+    private lowerWithSizedStack :: (graph: *imports.ProgramGraph) -> sema_lower.LowerResult {
+        inline if @host.os == .linux {
+            _ = raiseSoftLimit(RLIMIT_STACK, LOWER_STACK_BYTES);
+            return sema_lower.lowerProgram(graph);
+        } else {
+            attrBuf : [16]u64 = .[ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
+            attrPtr := @reinterpret(*void, *attrBuf[0]);
+            if cPthreadAttrInit(attrPtr) != 0 {
+                return .err("cannot initialize lowering thread attributes");
+            }
+            defer { _ = cPthreadAttrDestroy(attrPtr); }
+            if cPthreadAttrSetStackSize(attrPtr, LOWER_STACK_BYTES) != 0 {
+                return .err("cannot size lowering thread stack");
+            }
+            job := LowerThreadJob{
+                ctx = context,
+                graph = graph,
+                res = .err("lowering thread did not complete"),
+            };
+            tid : usize = 0;
+            if c.pthread_create(*tid, attrPtr, lowerThreadEntry, @reinterpret(*void, *job)) != 0 {
+                return .err("cannot start the lowering thread");
+            }
+            _ = c.pthread_join(tid, null);
+            return job.res;
+        }
+    }
+
+    private writeAll :: (fd: c.Fd, data: string) {
+        off : i64 = 0;
+        while off < data.len {
+            n := c.write(fd, *data[off], data.len - off);
+            if n <= 0 { return; }
+            off += n;
+        }
+    }
+
+    writeStdout :: (msg: string) {
+        writeAll(c.Fd.stdout, msg);
+    }
+
+    writeStderr :: (msg: string) {
+        writeAll(c.Fd.stderr, msg);
+    }
+
+    // The backend reports dropped sections first. Print the remaining warnings before
+    // the command reports success or passes control to the compiled program.
+    private flushWarnings :: (graph: *imports.ProgramGraph) {
+        if graph.warnings.len == 0 { return; }
+        writeStderr(graph.warnings.items);
+        graph.warnings.clear();
+    }
+
+    private lowerForCli :: (graph: *imports.ProgramGraph) -> sema_lower.LoweredProgram {
+        return match lowerWithSizedStack(graph) {
+            case .ok: |lp| lp;
+            case .err: |msg| {
+                if graph.warnings.len > 0 {
+                    flushWarnings(graph);
+                    writeStderr("\n");
+                }
+                failCompilation(msg);
+            }
+        };
+    }
+
+    private failCompilation :: (msg: string) -> noreturn {
+        if !slice.startsWith(msg, "error: ") or !slice.endsWith(msg, "\n") { fail(msg); }
+        writeStderr(msg);
+        process.exit(1);
+    }
+
+    fail :: (msg: string) -> noreturn {
+        writeStderr("sx-boot: ");
+        writeStderr(msg);
+        writeStderr("\n");
+        process.exit(1);
+    }
+
+    private containsSubstring :: (haystack: string, needle: string) -> bool {
+        if needle.len == 0 { return true; }
+        if needle.len > haystack.len { return false; }
+        limit := haystack.len - needle.len;
+        i : i64 = 0;
+        while i <= limit {
+            if slice.equal(haystack[i..i + needle.len], needle) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    private runSubprocessStatus :: (exe: string, argv: []string) -> cimport.ChildStatus {
+        zArgs := List([:0]u8).withCapacity(argv.len);
+        cArgv := List(?[*:0]u8).withCapacity(argv.len + 1);
+        defer {
+            zi : i64 = 0;
+            while zi < zArgs.len {
+                mem.free(context.allocator, zArgs.items[zi]);
+                zi += 1;
+            }
+            zArgs.deinit();
+            cArgv.deinit();
+        }
+        ai : i64 = 0;
+        while ai < argv.len {
+            zs := mem.cloneZ(context.allocator, argv[ai]);
+            zArgs.append(zs);
+            cArgv.append(zs);
+            ai += 1;
+        }
+        cArgv.append(null);
+
+        exeZ := mem.cloneZ(context.allocator, exe);
+        defer mem.free(context.allocator, exeZ);
+
+        inline if @host.os == .linux {
+            envEntries := List([:0]u8).withCapacity(16);
+            cEnvp := List(?[*:0]u8).withCapacity(17);
+            defer {
+                ei : i64 = 0;
+                while ei < envEntries.len {
+                    mem.free(context.allocator, envEntries.items[ei]);
+                    ei += 1;
+                }
+                envEntries.deinit();
+                cEnvp.deinit();
+            }
+            efd := c.open("/proc/self/environ", 0, 0);
+            if efd >= 0 {
+                blob := List(u8).withCapacity(4096);
+                chunk : [4096]u8 = ---;
+                while true {
+                    rn := c.read(efd, *chunk[0], 4096);
+                    if rn <= 0 { break; }
+                    ci : i64 = 0;
+                    while ci < rn {
+                        blob.append(chunk[ci]);
+                        ci += 1;
+                    }
+                }
+                _ = c.close(efd);
+                ep : i64 = 0;
+                while ep < blob.len {
+                    ee := ep;
+                    while ee < blob.len and blob.items[ee] != 0 { ee += 1; }
+                    if ee > ep {
+                        ez := mem.cloneZ(context.allocator, blob.items[ep..ee]);
+                        envEntries.append(ez);
+                        cEnvp.append(ez);
+                    }
+                    ep = ee + 1;
+                }
+                blob.deinit();
+            }
+            cEnvp.append(null);
+
+            execNum : i64 = 221;
+            inline if @host.arch == .x86_64 { execNum = 59; }
+
+            match cimport.forkProcess() {
+                case .failed: return .spawn_err;
+                case .child: {
+                    _ = cimport.linuxSyscall(
+                        execNum,
+                        @reinterpret(usize, exeZ.ptr) as i64,
+                        @reinterpret(usize, cArgv.items.ptr) as i64,
+                        @reinterpret(usize, cEnvp.items.ptr) as i64,
+                        0,
+                        0,
+                        0,
+                    );
+                    cimport.exitImmediate(127);
+                }
+                case .parent: |pid| return cimport.waitChildStatus(pid);
+            }
+        } else {
+            match cimport.forkProcess() {
+                case .failed: return .spawn_err;
+                case .child: {
+                    _ = c.execvp(exeZ, cArgv.items.ptr);
+                    cimport.exitImmediate(127);
+                }
+                case .parent: |pid| return cimport.waitChildStatus(pid);
+            }
+        }
+    }
+
+    // A caller waiting on `run` can distinguish a signal from an exit
+    // with the same shell status. The child may have unblocked the signal.
+    private endOnSignal :: (sig: u8) -> noreturn {
+        bit := (1 as u64) << ((sig - 1) as u64);
+        inline if @host.os == .linux {
+            SIG_UNBLOCK : i64 : 1;
+            actionNum : i64 = 134;
+            maskNum : i64 = 135;
+            killNum : i64 = 129;
+            inline if @host.arch == .x86_64 {
+                actionNum = 13;
+                maskNum = 14;
+                killNum = 62;
+            }
+            // Kernel sigaction: SIG_DFL, no flags, no restorer, an empty mask.
+            action : [4]u64 = .[ 0, 0, 0, 0 ];
+            _ = cimport.linuxSyscall(actionNum, sig, @reinterpret(usize, *action[0]) as i64, 0, @sizeOf(u64), 0, 0);
+            _ = cimport.linuxSyscall(maskNum, SIG_UNBLOCK, @reinterpret(usize, *bit) as i64, 0, @sizeOf(u64), 0, 0);
+            _ = cimport.linuxSyscall(killNum, cimport.getPid(), sig, 0, 0, 0, 0);
+        } else {
+            SIG_UNBLOCK : i32 : 2;
+            _ = c.signal(sig, process.SIG_DFL);
+            mask := sysio.SigSet{};
+            mask.bits[0] = bit;
+            _ = sysio.sigprocmask(SIG_UNBLOCK, *mask, null);
+            _ = c.kill(c.getpid(), sig);
+        }
+        fail("cannot propagate the signal that ended the compiled executable");
+    }
+
+    private parseArch :: (name: string) -> ?Arch {
+        if slice.equal(name, "arm64") or slice.equal(name, "aarch64") {
+            return .arm64;
+        }
+        if slice.equal(name, "x86_64") or slice.equal(name, "amd64") {
+            return .x86_64;
+        }
+        return null;
+    }
+
+    private parseOptValue :: (val: string) -> ?string {
+        if slice.equal(val, "0") or slice.equal(val, "none") { return "-O0"; }
+        if slice.equal(val, "1") or slice.equal(val, "less") { return "-O1"; }
+        if slice.equal(val, "2") or slice.equal(val, "default") { return "-O2"; }
+        if slice.equal(val, "3") or slice.equal(val, "aggressive") { return "-O3"; }
+        return null;
+    }
+
+    private hostNativeArch :: () -> Arch {
+        inline if @host.arch == .x86_64 {
+            return .x86_64;
+        } else {
+            return .arm64;
+        }
+    }
+
+    private archTriple :: (arch: Arch) -> string {
+        match arch {
+            case .arm64: return "aarch64-unknown-linux-gnu";
+            case .x86_64: return "x86_64-unknown-linux-gnu";
+        }
+    }
+
+    private resolveTarget :: (triple: string, rawCpu: ?string, rawFeatures: ?string, tmpSeq: *i64) -> llvm_target.TargetInfo {
+        tgt := llvm_target.resolve(triple) ?? fail(concat("unsupported target triple: ", triple));
+        if errMsg := host_cpu.applyCpu(*tgt, triple, rawCpu, rawFeatures, tmpSeq) {
+            fail(errMsg);
+        }
+        return tgt;
+    }
+
+    private deriveOutputName :: (srcPath: string) -> string {
+        baseStart : i64 = 0;
+        i : i64 = 0;
+        while i < srcPath.len {
+            if srcPath[i] == '/' { baseStart = i + 1; }
+            i += 1;
+        }
+        base := srcPath[baseStart..srcPath.len];
+        if slice.endsWith(base, ".sx") and base.len > 3 {
+            return mem.clone(context.allocator, base[0 .. base.len - 3]);
+        }
+        return mem.clone(context.allocator, base);
+    }
+
+    private decodeEncodedIr :: (bytes: []u8) -> sir.Module {
+        decodedRes := sir.decodeChecked(bytes);
+        return match decodedRes {
+            case .ok: |m| m;
+            case .err: |msg| fail(concat("internal error: encoded SIR failed sir.decodeChecked: ", msg));
+        };
+    }
+
+    private isDebugOpt :: (optFlag: string) -> bool {
+        return slice.equal(optFlag, "-O0") or slice.equal(optFlag, "-O1");
+    }
+
+    private sectionSite :: (graph: *imports.ProgramGraph, modId: u32, storage: ast.StorageAttrs) -> ?llvm_debug.SectionSite {
+        sp := storage.section_span ?? return null;
+        return llvm_debug.SectionSite{
+            path = graph.modules.items[modId].path,
+            source = graph.modules.items[modId].source,
+            start = sp.start,
+            end = sp.end(),
+        };
+    }
+
+    private funcSectionSite :: (graph: *imports.ProgramGraph, f: sema_ctx.FuncInfo) -> ?llvm_debug.SectionSite {
+        if f.sourceModId == null { return null; }
+        tree := *graph.modules.items[f.modId].tree;
+        match tree.nodes.items[f.nodeId].data {
+            case .fn_decl: |fdIdx| return sectionSite(graph, f.modId, tree.fnDecls.items[fdIdx].storage);
+            else: return null;
+        }
+    }
+
+    private globalSectionSite :: (graph: *imports.ProgramGraph, g: sema_ctx.GlobalInfo) -> ?llvm_debug.SectionSite {
+        if g.sourceName == null { return null; }
+        tree := *graph.modules.items[g.modId].tree;
+        match tree.nodes.items[g.nodeId].data {
+            case .var_decl: |vdIdx| return sectionSite(graph, g.modId, tree.varDecls.items[vdIdx].storage);
+            case .const_decl: |cdIdx| return sectionSite(graph, g.modId, tree.constDecls.items[cdIdx].storage);
+            else: return null;
+        }
+    }
+
+    private buildDebugContext :: (graph: *imports.ProgramGraph, low: *sema_lower.LoweredProgram, optFlag: string) -> llvm_debug.DebugContext {
+        dbg := llvm_debug.DebugContext{
+            mainModId = 0,
+            emitDebugInfo = isDebugOpt(optFlag),
+        };
+        mi : i64 = 0;
+        while mi < graph.modules.len {
+            m := graph.modules.items[mi];
+            dbg.modules.append(.{ path = m.path, source = m.source });
+            mi += 1;
+        }
+        fi : i64 = 0;
+        while fi < low.ctx.funcs.len {
+            f := low.ctx.funcs.items[fi];
+            dbg.funcs.append(.{
+                modId = f.sourceModId,
+                displayName = f.sourceName,
+                declSpanStart = f.declSpanStart,
+                sectionSite = funcSectionSite(graph, f),
+            });
+            fi += 1;
+        }
+        gi : i64 = 0;
+        while gi < low.ctx.globals.len {
+            g := low.ctx.globals.items[gi];
+            dbg.globals.append(.{
+                displayName = g.sourceName,
+                sectionSite = globalSectionSite(graph, g),
+            });
+            gi += 1;
+        }
+        return dbg;
+    }
+
+    private compileToLl :: (decoded: *sir.Module, tgt: *llvm_target.TargetInfo, dbg: ?*llvm_debug.DebugContext) -> string {
+        if errMsg := llvm_validate.validateModule(decoded) {
+            fail(concat("internal error: lowered SIR failed llvm_validate: ", errMsg));
+        }
+        res := llvm_emit.compileWithDebug(decoded, tgt, dbg);
+        return match res {
+            case .ir: |s| s;
+            case .err: |msg| fail(msg);
+        };
+    }
+
+    private optimizeLl :: (llText: string, optFlag: string, tmpSeq: *i64) -> string {
+        if slice.equal(optFlag, "-O0") {
+            return llText;
+        }
+        optPath := cimport.findOpt() ?? fail("cannot find opt (set LLVM_OPT or install opt-22)");
+        defer mem.free(context.allocator, optPath);
+
+        tmpInBase := cimport.nextTempPath("ir-in", tmpSeq);
+        tmpInLl := concat(tmpInBase, ".ll");
+        mem.free(context.allocator, tmpInBase);
+
+        tmpOutBase := cimport.nextTempPath("ir-out", tmpSeq);
+        tmpOutLl := concat(tmpOutBase, ".ll");
+        mem.free(context.allocator, tmpOutBase);
+
+        fs.writeFile(tmpInLl, llText) catch {
+            cimport.removeFile(tmpInLl);
+            fail(concat("cannot write ", tmpInLl));
+        };
+
+        oargs : [6]string = .[ optPath, "-S", optFlag, tmpInLl, "-o", tmpOutLl ];
+        st := runSubprocessStatus(optPath, oargs[0..6]);
+        cimport.removeFile(tmpInLl);
+        mem.free(context.allocator, tmpInLl);
+        match st {
+            case .exited: |code| {
+                if code != 0 {
+                    cimport.removeFile(tmpOutLl);
+                    fail("opt failed to optimize LLVM IR");
+                }
+            }
+            case .signaled: |_| {
+                cimport.removeFile(tmpOutLl);
+                fail("opt terminated by signal");
+            }
+            case .spawn_err: {
+                cimport.removeFile(tmpOutLl);
+                fail("failed to spawn opt");
+            }
+            case .wait_err: {
+                cimport.removeFile(tmpOutLl);
+                fail("failed waiting for opt");
+            }
+        }
+
+        optimized := fs.readFile(tmpOutLl) catch {
+            cimport.removeFile(tmpOutLl);
+            fail(concat("cannot read ", tmpOutLl));
+        };
+        cimport.removeFile(tmpOutLl);
+        mem.free(context.allocator, tmpOutLl);
+        return optimized;
+    }
+
+    private warnNativeDroppedSections :: (decoded: *sir.Module, graph: *imports.ProgramGraph, low: *sema_lower.LoweredProgram, dropped: []layout.DroppedSection) {
+        i : i64 = 0;
+        while i < dropped.len {
+            match dropped[i] {
+                case .global: |gi| {
+                    g := decoded.globals.items[gi];
+                    info := low.ctx.globals.items[gi];
+                    if section := g.section {
+                        llvm_emit.warnDroppedSection(globalSectionSite(graph, info), "global", info.sourceName ?? decoded.strings.items[g.name], decoded.strings.items[section]);
+                    }
+                }
+                case .function: |fi| {
+                    f := decoded.funcs.items[fi];
+                    info := low.ctx.funcs.items[fi];
+                    if section := f.section {
+                        llvm_emit.warnDroppedSection(funcSectionSite(graph, info), "function", info.sourceName ?? decoded.strings.items[f.name], decoded.strings.items[section]);
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    private compileToNativeElfChecked :: (decoded: *sir.Module, arch: Arch, dstPath: string, dropped: ?*List(layout.DroppedSection)) -> ?string {
+        res := match arch {
+            case .x86_64: x86_64.compile(decoded, dropped);
+            case .arm64:  arm64.compile(decoded, dropped);
+        };
+        elf := match res {
+            case .elf: |b| b;
+            case .err: |msg| return msg;
+        };
+        defer elf.deinit();
+
+        fs.writeFile(dstPath, elf.items) catch return concat("cannot write ", dstPath);
+        z := mem.cloneZ(context.allocator, dstPath);
+        defer mem.free(context.allocator, z);
+        _ = c.chmod(z, 0o755);
+        return null;
+    }
+
+    private compileToNativeElf :: (decoded: *sir.Module, arch: Arch, dstPath: string, graph: *imports.ProgramGraph, low: *sema_lower.LoweredProgram) {
+        dropped : List(layout.DroppedSection) = .{};
+        defer dropped.deinit();
+        if errMsg := compileToNativeElfChecked(decoded, arch, dstPath, *dropped) {
+            flushWarnings(graph);
+            fail(errMsg);
+        }
+        warnNativeDroppedSections(decoded, graph, low, dropped.items);
+    }
+
+    private ensureDirAll :: (dir: string) {
+        if dir.len == 0 or slice.equal(dir, ".") or slice.equal(dir, "/") { return; }
+        parent := cimport.dirName(dir);
+        if parent.len > 0 and !slice.equal(parent, ".") and !slice.equal(parent, "/") and !slice.equal(parent, dir) {
+            ensureDirAll(parent);
+        }
+        _ = sema_ct_fs.createDir(dir, 0o755);
+    }
+
+    // A test binary runs at a path relative to the working directory, so the
+    // path that the program reads of itself holds no symlink of `$TMPDIR`.
+    private testScratchPath :: (prefix: string, tmpSeq: *i64) -> string {
+        tmpSeq.* += 1;
+        ensureDirAll(".sx-tmp");
+        buf := List(u8).withCapacity(prefix.len + 48);
+        ir_types.appendStr(*buf, ".sx-tmp/sx-");
+        ir_types.appendStr(*buf, prefix);
+        buf.append('-');
+        ir_types.appendI64(*buf, cimport.getPid());
+        buf.append('-');
+        ir_types.appendI64(*buf, tmpSeq.*);
+        return buf.items;
+    }
+
+    private ensureParentDir :: (path: string) {
+        dir := cimport.dirName(path);
+        if dir.len > 0 and !slice.equal(dir, ".") and !slice.equal(dir, "/") {
+            ensureDirAll(dir);
+        }
+    }
+
+    private hasStaticLinkFlag :: (flags: []string) -> bool {
+        fi : i64 = 0;
+        while fi < flags.len {
+            f := flags[fi];
+            pos : i64 = 0;
+            while pos < f.len {
+                while pos < f.len and f[pos] == ' ' { pos += 1; }
+                start := pos;
+                while pos < f.len and f[pos] != ' ' { pos += 1; }
+                if pos > start and slice.equal(f[start..pos], "-static") {
+                    return true;
+                }
+            }
+            fi += 1;
+        }
+        return false;
+    }
+
+    private appendSplitLinkFlags :: (cargs: *List(string), flags: []string) {
+        fi : i64 = 0;
+        while fi < flags.len {
+            f := flags[fi];
+            pos : i64 = 0;
+            while pos < f.len {
+                while pos < f.len and f[pos] == ' ' { pos += 1; }
+                start := pos;
+                while pos < f.len and f[pos] != ' ' { pos += 1; }
+                if pos > start {
+                    cargs.append(f[start..pos]);
+                }
+            }
+            fi += 1;
+        }
+    }
+
+    private compileLlToObj :: (
+        decoded: *sir.Module,
+        tgt: *llvm_target.TargetInfo,
+        dbg: ?*llvm_debug.DebugContext,
+        explicitTarget: bool,
+        optFlag: string,
+        objPath: string,
+        emitAsm: bool,
+        tmpSeq: *i64,
+    ) -> ?string {
+        if errMsg := llvm_validate.validateModule(decoded) {
+            return concat("internal error: lowered SIR failed llvm_validate: ", errMsg);
+        }
+        llText := match llvm_emit.compileWithDebug(decoded, tgt, dbg) {
+            case .ir: |s| s;
+            case .err: |msg| return msg;
+        };
+
+        tmpBase := cimport.nextTempPath("mod", tmpSeq);
+        tmpLl := concat(tmpBase, ".ll");
+        mem.free(context.allocator, tmpBase);
+        defer {
+            cimport.removeFile(tmpLl);
+            mem.free(context.allocator, tmpLl);
+        }
+
+        fs.writeFile(tmpLl, llText) catch return concat("cannot write ", tmpLl);
+
+        clangPath := cimport.findClang() ?? return "cannot find clang (set CLANG or install clang-22)";
+        defer mem.free(context.allocator, clangPath);
+
+        cargs := List(string).withCapacity(12);
+        defer cargs.deinit();
+        cargs.append(clangPath);
+        cargs.append("-Wno-override-module");
+        cargs.append(if emitAsm then "-S" else "-c");
+        cargs.append(optFlag);
+        llvm_target.appendCodegenFlags(tgt, *cargs);
+        if explicitTarget or tgt.os == .ios {
+            cargs.append("-target");
+            cargs.append(tgt.triple);
+        }
+        cargs.append(tmpLl);
+        cargs.append("-o");
+        cargs.append(objPath);
+
+        st := runSubprocessStatus(clangPath, cargs.items);
+        match st {
+            case .exited: |code| {
+                if code != 0 {
+                    cimport.removeFile(objPath);
+                    return if emitAsm then "clang failed to compile LLVM IR to assembly" else "clang failed to compile LLVM IR to object file";
+                }
+            }
+            case .signaled: |_| {
+                cimport.removeFile(objPath);
+                return "clang terminated by signal";
+            }
+            case .spawn_err: {
+                cimport.removeFile(objPath);
+                return "failed to spawn clang";
+            }
+            case .wait_err: {
+                cimport.removeFile(objPath);
+                return "failed waiting for clang";
+            }
+        }
+        return null;
+    }
+
+    private ZigFound :: struct {
+        path: string;
+        bundled: bool;
+    }
+
+    // The `zig` of the link: `$SX_ZIG`, the `zig` of an install or of a
+    // vendored checkout beside the driver, else `zig` on the PATH.
+    private discoverZig :: (exePath: ?string) -> ?ZigFound {
+        if env := cimport.readEnv("SX_ZIG") {
+            if cimport.fileExists(env) { return ZigFound{ path = env, bundled = true }; }
+        }
+        if exe := exePath {
+            if slice.startsWith(exe, "/") {
+                dir := cimport.dirName(exe);
+                cand := cimport.joinPath(dir, "../libexec/zig/zig");
+                if cimport.fileExists(cand) { return ZigFound{ path = cand, bundled = true }; }
+                cand = cimport.joinPath(dir, "../../zig-bundle/zig");
+                if cimport.fileExists(cand) { return ZigFound{ path = cand, bundled = true }; }
+            }
+        }
+        if p := cimport.findInPath("zig") {
+            return ZigFound{ path = p, bundled = false };
+        }
+        return null;
+    }
+
+    private zigBackendInScope :: (tgt: *llvm_target.TargetInfo) -> bool {
+        return tgt.os == .macos or tgt.os == .linux or tgt.os == .windows;
+    }
+
+    // The `zig` of the link: on a `.none`, `.sox` or `.uefi` target the
+    // `zig` whose linker links the image, and on another target the `zig`
+    // that links a self-contained build. Null leaves the link to the linker of
+    // the target.
+    private selectZigLinker :: (linkOpts: *LinkOpts, tgt: *llvm_target.TargetInfo, exePath: ?string) -> ?string {
+        if llvm_target.isFreestanding(tgt) {
+            if linkOpts.linker != null { return null; }
+            found := discoverZig(exePath) ?? return null;
+            return found.path;
+        }
+        match linkOpts.selfContained {
+            case .off: return null;
+            case .on: {
+                if !zigBackendInScope(tgt) {
+                    fail("error: --self-contained supports macOS/Linux/Windows targets only");
+                }
+                found := discoverZig(exePath) ?? fail("error: --self-contained requested but no usable `zig` was found (set $SX_ZIG or put zig on PATH)");
+                return found.path;
+            }
+            case .auto: {
+                if !zigBackendInScope(tgt) or linkOpts.linker != null { return null; }
+                found := discoverZig(exePath) ?? return null;
+                if !found.bundled { return null; }
+                return found.path;
+            }
+        }
+    }
+
+    // The `-target` of `zig cc`: the triple of the target without its
+    // vendor, or the host's architecture and OS with musl on Linux.
+    private zigTargetTriple :: (tgt: *llvm_target.TargetInfo, explicitTarget: bool) -> string {
+        archPart := if tgt.arch == .aarch64 then "aarch64" else "x86_64";
+        if tgt.os == .macos { return concat(archPart, "-macos"); }
+        if !explicitTarget {
+            inline if @host.os == .macos {
+                return concat(archPart, "-macos-none");
+            } else {
+                inline if @host.os == .windows {
+                    return concat(archPart, "-windows-gnu");
+                } else {
+                    return concat(archPart, "-linux-musl");
+                }
+            }
+        }
+        t := tgt.triple;
+        dash : i64 = 0;
+        while dash < t.len and t[dash] != '-' { dash += 1; }
+        rest := if dash < t.len then t[dash + 1..t.len] else "";
+        if slice.startsWith(rest, "unknown-") { rest = rest[8..rest.len]; }
+        return concat(archPart, concat("-", rest));
+    }
+
+    // The libc of a build that the `zig` at `zigPath` links, or null when zig
+    // carries no libc headers for the target, or when the SDK serves them:
+    // macOS on a Mac host or with a `--sysroot`.
+    private zigLibcFor :: (zigPath: ?string, tgt: *llvm_target.TargetInfo, explicitTarget: bool) -> ?cimport.ZigLibc {
+        z := zigPath ?? return null;
+        if tgt.os == .linux {
+            triple := zigTargetTriple(tgt, explicitTarget);
+            aarch64 := tgt.arch == .aarch64;
+            gnu := containsSubstring(triple, "gnu");
+            return cimport.ZigLibc{
+                zigPath = z,
+                triple = triple,
+                layout = .linux(cimport.LinuxLibcLayout{
+                    fullArch = if aarch64 then "aarch64" else "x86_64",
+                    familyArch = if aarch64 then "aarch64" else "x86",
+                    abi = if gnu then "gnu" else "musl",
+                    generic = if gnu then "generic-glibc" else "generic-musl",
+                }),
+            };
+        }
+        if tgt.os == .macos and tgt.sysroot == null {
+            inline if @host.os != .macos {
+                return cimport.ZigLibc{ zigPath = z, triple = tgt.triple, layout = .darwin };
+            }
+        }
+        return null;
+    }
+
+    private appendLinkArgs :: (cargs: *List(string), owned: *List(string), prefix: string, items: []string, suffix: string) {
+        i : i64 = 0;
+        while i < items.len {
+            a := concat(prefix, concat(items[i], suffix));
+            owned.append(a);
+            cargs.append(a);
+            i += 1;
+        }
+    }
+
+    private LinkSetup :: struct {
+        linker: ?string = null;
+        linkerScript: ?string = null;
+        entry: ?string = null;
+        zigPath: ?string = null;
+        // An Android library whose Java `main` class starts the app takes no
+        // NativeActivity glue.
+        hasJniMain: bool = false;
+        // The HTML shell of an Emscripten page: the `wasmShell` of
+        // `@BuildOptions`, else the shell of the library.
+        wasmShell: ?string = null;
+    }
+
+    // The NDK `clang` link of an Android library: its segments align to
+    // 16 KiB pages, which a device of 4 KiB pages maps too. Without a Java
+    // `main` class the NativeActivity glue of the NDK starts the app. An
+    // Android link takes the libraries of the Android runtime, and of the
+    // program's libraries only those that `--lflags` names.
+    private runAndroidLink :: (
+        objects: []string,
+        output: string,
+        libPaths: []string,
+        flags: []string,
+        tgt: *llvm_target.TargetInfo,
+        setup: *LinkSetup,
+        tmpSeq: *i64,
+    ) -> ?string {
+        ndkRoot := tgt.sysroot ?? cimport.resolveAndroidNdkRoot() ?? return "error: cannot locate the Android NDK (set $ANDROID_NDK_HOME)";
+        clang := cimport.androidNdkClang(ndkRoot);
+        gluePath : ?string = null;
+        defer {
+            if g := gluePath {
+                cimport.removeFile(g);
+                mem.free(context.allocator, g);
+            }
+        }
+        if !setup.hasJniMain {
+            glueBase := cimport.nextTempPath("android-glue", tmpSeq);
+            g := concat(glueBase, ".o");
+            mem.free(context.allocator, glueBase);
+            gluePath = g;
+            glueSrc := cimport.joinPath(ndkRoot, "sources/android/native_app_glue/android_native_app_glue.c");
+            gargs : [8]string = .[ clang, "-c", "-fPIC", "-target", tgt.triple, glueSrc, "-o", g ];
+            if errMsg := runLinkArgv(gargs[0..8]) {
+                return errMsg;
+            }
+        }
+        ownedArgs := List(string).withCapacity(libPaths.len);
+        defer {
+            oi : i64 = 0;
+            while oi < ownedArgs.len {
+                mem.free(context.allocator, ownedArgs.items[oi]);
+                oi += 1;
+            }
+            ownedArgs.deinit();
+        }
+        cargs := List(string).withCapacity(24 + objects.len + libPaths.len + flags.len);
+        defer cargs.deinit();
+        cargs.append(clang);
+        cargs.append("-target");
+        cargs.append(tgt.triple);
+        cargs.append("-shared");
+        cargs.append("-fPIC");
+        cargs.append("-Wl,-z,max-page-size=16384");
+        if gluePath != null {
+            cargs.append("-u");
+            cargs.append("ANativeActivity_onCreate");
+        }
+        cargs.append(objects[0]);
+        if g := gluePath { cargs.append(g); }
+        oi : i64 = 1;
+        while oi < objects.len {
+            cargs.append(objects[oi]);
+            oi += 1;
+        }
+        cargs.append("-o");
+        cargs.append(output);
+        appendLinkArgs(*cargs, *ownedArgs, "-L", libPaths, "");
+        cargs.append("-llog");
+        cargs.append("-landroid");
+        cargs.append("-lEGL");
+        cargs.append("-lGLESv3");
+        cargs.append("-lm");
+        cargs.append("-ldl");
+        appendSplitLinkFlags(*cargs, flags);
+        return runLinkArgv(cargs.items);
+    }
+
+    private runLink :: (
+        objects: []string,
+        output: string,
+        libPaths: []string,
+        libraries: []string,
+        frameworks: []string,
+        frameworkPaths: []string,
+        flags: []string,
+        tgt: *llvm_target.TargetInfo,
+        explicitTarget: bool,
+        hasCpp: bool,
+        setup: *LinkSetup,
+        tmpSeq: *i64,
+    ) -> ?string {
+        if objects.len == 0 {
+            return "comptime link: no object files given";
+        }
+        bareMetal := tgt.os == .none or tgt.os == .sox;
+        uefi := tgt.os == .uefi;
+        msvcLink := uefi or (!bareMetal and setup.zigPath == null and tgt.os == .windows);
+        if setup.linkerScript != null and !bareMetal {
+            return "error: --linker-script applies to a .none or .sox target alone";
+        }
+        if setup.entry != null and !bareMetal and !msvcLink {
+            return "error: --entry applies to a .none, .sox or .uefi target, and to a Windows link through link.exe or lld-link";
+        }
+
+        ownedArgs := List(string).withCapacity(libPaths.len + libraries.len + 4);
+        defer {
+            oi : i64 = 0;
+            while oi < ownedArgs.len {
+                mem.free(context.allocator, ownedArgs.items[oi]);
+                oi += 1;
+            }
+            ownedArgs.deinit();
+        }
+        cargs := List(string).withCapacity(20 + objects.len + libPaths.len + libraries.len + frameworks.len * 2 + frameworkPaths.len * 2 + flags.len);
+        defer cargs.deinit();
+
+        if bareMetal or uefi {
+            if l := setup.linker {
+                cargs.append(cimport.resolveTool(l));
+            } else if z := setup.zigPath {
+                cargs.append(z);
+                cargs.append(if uefi then "lld-link" else "ld.lld");
+            } else {
+                cargs.append(cimport.resolveTool(if uefi then "lld-link" else "ld.lld"));
+            }
+            if uefi {
+                cargs.append("/subsystem:efi_application");
+                cargs.append("/nodefaultlib");
+                if e := setup.entry {
+                    a := concat("/entry:", e);
+                    ownedArgs.append(a);
+                    cargs.append(a);
+                }
+                a := concat("/out:", output);
+                ownedArgs.append(a);
+                cargs.append(a);
+                oi : i64 = 0;
+                while oi < objects.len {
+                    cargs.append(objects[oi]);
+                    oi += 1;
+                }
+                appendLinkArgs(*cargs, *ownedArgs, "/libpath:", libPaths, "");
+                appendLinkArgs(*cargs, *ownedArgs, "", libraries, ".lib");
+            } else {
+                cargs.append("-static");
+                cargs.append("--nostdlib");
+                cargs.append("-z");
+                cargs.append("max-page-size=4096");
+                if ls := setup.linkerScript {
+                    cargs.append("-T");
+                    cargs.append(ls);
+                }
+                if e := setup.entry {
+                    cargs.append("-e");
+                    cargs.append(e);
+                }
+                oi : i64 = 0;
+                while oi < objects.len {
+                    cargs.append(objects[oi]);
+                    oi += 1;
+                }
+                cargs.append("-o");
+                cargs.append(output);
+                appendLinkArgs(*cargs, *ownedArgs, "-L", libPaths, "");
+                appendLinkArgs(*cargs, *ownedArgs, "-l", libraries, "");
+            }
+            appendSplitLinkFlags(*cargs, flags);
+            return runLinkArgv(cargs.items);
+        }
+
+        if tgt.os == .android {
+            return runAndroidLink(objects, output, libPaths, flags, tgt, setup, tmpSeq);
+        }
+
+        if tgt.isEmscripten {
+            if l := setup.linker {
+                cargs.append(cimport.resolveTool(l));
+            } else {
+                cargs.append(cimport.resolveTool("emcc"));
+            }
+            cargs.append(objects[0]);
+            cargs.append("-o");
+            cargs.append(output);
+            oi : i64 = 1;
+            while oi < objects.len {
+                cargs.append(objects[oi]);
+                oi += 1;
+            }
+            if sr := tgt.sysroot {
+                a := concat("--sysroot=", sr);
+                ownedArgs.append(a);
+                cargs.append(a);
+            }
+            appendLinkArgs(*cargs, *ownedArgs, "-L", libPaths, "");
+            if tgt.arch == .wasm64 { cargs.append("-sMEMORY64"); }
+            if slice.endsWith(output, ".html") {
+                cargs.append("--shell-file");
+                cargs.append(setup.wasmShell ?? return "error: cannot locate modules/platform/wasm_shell.html in the stdlib");
+            }
+            appendSplitLinkFlags(*cargs, flags);
+            return runLinkArgv(cargs.items);
+        }
+
+        if z := setup.zigPath {
+            cargs.append(z);
+            cargs.append("cc");
+            zt := zigTargetTriple(tgt, explicitTarget);
+            ownedArgs.append(zt);
+            cargs.append("-target");
+            cargs.append(zt);
+            if tgt.os != .macos {
+                if containsSubstring(zt, "musl") {
+                    cargs.append("-static");
+                } else if tgt.os == .linux and !hasStaticLinkFlag(flags) {
+                    cargs.append("-rdynamic");
+                }
+            }
+            oi : i64 = 0;
+            while oi < objects.len {
+                cargs.append(objects[oi]);
+                oi += 1;
+            }
+            cargs.append("-o");
+            cargs.append(output);
+            if sr := tgt.sysroot {
+                a := concat("--sysroot=", sr);
+                ownedArgs.append(a);
+                cargs.append(a);
+            }
+            if hasCpp { cargs.append("-lc++"); }
+            appendLinkArgs(*cargs, *ownedArgs, "-L", libPaths, "");
+            appendLinkArgs(*cargs, *ownedArgs, "-l", libraries, "");
+            if tgt.os == .macos {
+                fi : i64 = 0;
+                while fi < frameworks.len {
+                    cargs.append("-framework");
+                    cargs.append(frameworks[fi]);
+                    fi += 1;
+                }
+            }
+            appendSplitLinkFlags(*cargs, flags);
+            // zig cc opens all its input objects at once. Let the linker
+            // inherit a higher soft limit and restore it before post-link.
+            limit : u64 = 1 << 20;
+            inline if @host.os == .macos { limit = 10240; } // OPEN_MAX
+            saved := raiseSoftLimit(RLIMIT_NOFILE, limit);
+            defer {
+                if old := saved { _ = setLimit(RLIMIT_NOFILE, *old); }
+            }
+            return runLinkArgv(cargs.items);
+        }
+
+        clangPath := cimport.findClang() ?? return "cannot find clang (set CLANG or install clang-22)";
+        defer mem.free(context.allocator, clangPath);
+        if l := setup.linker {
+            cargs.append(cimport.resolveTool(l));
+        } else {
+            cargs.append(clangPath);
+        }
+
+        if tgt.os == .ios {
+            sdkPath := tgt.sysroot ?? {
+                sdkKind : cimport.AppleSdkKind = if tgt.isSimulator then .iphonesimulator else .iphoneos;
+                cimport.resolveAppleSdk(sdkKind, tmpSeq) ?? return "comptime link: xcrun --show-sdk-path failed for iOS SDK"
+            };
+            cargs.append("-target");
+            cargs.append(tgt.triple);
+            cargs.append("-isysroot");
+            cargs.append(sdkPath);
+            cargs.append(if tgt.isSimulator then "-mios-simulator-version-min=15.0" else "-mios-version-min=15.0");
+            cargs.append("-Wl,-rpath,@executable_path/Frameworks");
+        } else {
+            if explicitTarget {
+                cargs.append("-target");
+                cargs.append(tgt.triple);
+            }
+            if tgt.os == .macos and tgt.sysroot == null {
+                if sdk := cimport.resolveAppleSdk(.macosx, tmpSeq) {
+                    cargs.append("-isysroot");
+                    cargs.append(sdk);
+                }
+            }
+            if tgt.os == .linux and !hasStaticLinkFlag(flags) {
+                cargs.append("-rdynamic");
+            }
+        }
+
+        oi : i64 = 0;
+        while oi < objects.len {
+            cargs.append(objects[oi]);
+            oi += 1;
+        }
+        cargs.append("-o");
+        cargs.append(output);
+
+        if tgt.os != .ios {
+            if sr := tgt.sysroot {
+                a := concat("--sysroot=", sr);
+                ownedArgs.append(a);
+                cargs.append(a);
+            }
+        }
+
+        if hasCpp {
+            if tgt.os == .macos or tgt.os == .ios {
+                cargs.append("-lc++");
+            } else {
+                cargs.append("-lstdc++");
+            }
+        }
+
+        appendLinkArgs(*cargs, *ownedArgs, "-L", libPaths, "");
+
+        if libraries.len > 0 and !explicitTarget and tgt.os != .ios {
+            inline if @host.os == .macos {
+                inline if @host.arch == .aarch64 {
+                    cargs.append("-L/opt/homebrew/lib");
+                }
+                cargs.append("-L/usr/local/lib");
+            } else {
+                inline if @host.os == .linux {
+                    cargs.append("-L/usr/local/lib");
+                    cargs.append("-L/usr/lib");
+                }
+            }
+        }
+
+        appendLinkArgs(*cargs, *ownedArgs, "-l", libraries, "");
+
+        if tgt.os == .linux {
+            cargs.append("-lm");
+        }
+
+        if tgt.os == .macos or tgt.os == .ios {
+            fpi : i64 = 0;
+            while fpi < frameworkPaths.len {
+                cargs.append("-F");
+                cargs.append(frameworkPaths[fpi]);
+                fpi += 1;
+            }
+            fi : i64 = 0;
+            while fi < frameworks.len {
+                cargs.append("-framework");
+                cargs.append(frameworks[fi]);
+                fi += 1;
+            }
+        }
+
+        if msvcLink {
+            if e := setup.entry {
+                a := concat("-Wl,/entry:", e);
+                ownedArgs.append(a);
+                cargs.append(a);
+            }
+        }
+
+        appendSplitLinkFlags(*cargs, flags);
+        return runLinkArgv(cargs.items);
+    }
+
+    private WYHASH_S0 : u64 : 0xa0761d6478bd642f;
+    private WYHASH_S1 : u64 : 0xe7037ed1a0b428db;
+    private WYHASH_S2 : u64 : 0x8ebc6af09c88c6e3;
+    private WYHASH_S3 : u64 : 0x589965cc75374cc3;
+
+    private Mum :: struct {
+        lo: u64;
+        hi: u64;
+    }
+
+    // The 128-bit product of `a` and `b`, from four 32-bit products.
+    private wyMum :: (a: u64, b: u64) -> Mum {
+        aL := a & 0xFFFFFFFF;
+        aH := a >> 32;
+        bL := b & 0xFFFFFFFF;
+        bH := b >> 32;
+        ll := aL * bL;
+        lh := aL * bH;
+        hl := aH * bL;
+        hh := aH * bH;
+        mid := (ll >> 32) + (lh & 0xFFFFFFFF) + (hl & 0xFFFFFFFF);
+        return Mum{ lo = (ll & 0xFFFFFFFF) | (mid << 32), hi = hh + (lh >> 32) + (hl >> 32) + (mid >> 32) };
+    }
+
+    private wyMix :: (a: u64, b: u64) -> u64 {
+        m := wyMum(a, b);
+        return m.lo ^ m.hi;
+    }
+
+    private wyRead :: (data: string, at: i64, bytes: i64) -> u64 {
+        v : u64 = 0;
+        k : i64 = 0;
+        while k < bytes {
+            v = v | ((data[at + k] as u64) << ((k * 8) as u64));
+            k += 1;
+        }
+        return v;
+    }
+
+    // `std.hash.Wyhash.hash` of the Zig standard library.
+    private wyhash :: (seed: u64, input: string) -> u64 {
+        s0 := seed ^ wyMix(seed ^ WYHASH_S0, WYHASH_S1);
+        s1 := s0;
+        s2 := s0;
+        a : u64 = 0;
+        b : u64 = 0;
+        n := input.len;
+        if n <= 16 {
+            if n >= 4 {
+                quarter := (n >> 3) << 2;
+                a = (wyRead(input, 0, 4) << 32) | wyRead(input, quarter, 4);
+                b = (wyRead(input, n - 4, 4) << 32) | wyRead(input, n - 4 - quarter, 4);
+            } else if n > 0 {
+                a = ((input[0] as u64) << 16) | ((input[n >> 1] as u64) << 8) | (input[n - 1] as u64);
+            }
+        } else {
+            i : i64 = 0;
+            if n >= 48 {
+                while i + 48 < n {
+                    s0 = wyMix(wyRead(input, i, 8) ^ WYHASH_S1, wyRead(input, i + 8, 8) ^ s0);
+                    s1 = wyMix(wyRead(input, i + 16, 8) ^ WYHASH_S2, wyRead(input, i + 24, 8) ^ s1);
+                    s2 = wyMix(wyRead(input, i + 32, 8) ^ WYHASH_S3, wyRead(input, i + 40, 8) ^ s2);
+                    i += 48;
+                }
+                s0 = s0 ^ s1 ^ s2;
+            }
+            j := i;
+            while j + 16 < n {
+                s0 = wyMix(wyRead(input, j, 8) ^ WYHASH_S1, wyRead(input, j + 8, 8) ^ s0);
+                j += 16;
+            }
+            a = wyRead(input, n - 16, 8);
+            b = wyRead(input, n - 8, 8);
+        }
+        a = a ^ WYHASH_S1;
+        b = b ^ s0;
+        m := wyMum(a, b);
+        return wyMix(m.lo ^ WYHASH_S0 ^ (n as u64), m.hi ^ WYHASH_S1);
+    }
+
+    private indexOfFrom :: (haystack: string, from: i64, needle: string) -> ?i64 {
+        i := from;
+        while i + needle.len <= haystack.len {
+            if slice.equal(haystack[i..i + needle.len], needle) { return i; }
+            i += 1;
+        }
+        return null;
+    }
+
+    // After `emcc` writes `<base>.html`, appends `?v=<hash>` to the `.js`
+    // script sources and makes `Module.locateFile` append it to the files the
+    // script loads, so that a browser fetches each build again. The hash is
+    // that of `<base>.js`, `<base>.wasm` and `<base>.data`.
+    private postProcessWasmHtml :: (htmlPath: string) {
+        if !slice.endsWith(htmlPath, ".html") { return; }
+        base := htmlPath[0..htmlPath.len - 5];
+        hash : u64 = 0;
+        exts : [3]string = .[ ".js", ".wasm", ".data" ];
+        ei : i64 = 0;
+        while ei < 3 {
+            p := concat(base, exts[ei]);
+            readOk := true;
+            data := fs.readFile(p) catch {
+                readOk = false;
+                ""
+            };
+            if readOk {
+                hash = wyhash(hash, data);
+                mem.free(context.allocator, data);
+            }
+            mem.free(context.allocator, p);
+            ei += 1;
+        }
+        hex := List(u8).withCapacity(8);
+        defer hex.deinit();
+        digits := "0123456789abcdef";
+        sh : i64 = 28;
+        while sh >= 0 {
+            hex.append(digits[((hash >> (sh as u64)) & 0xF) as i64]);
+            sh -= 4;
+        }
+        html := fs.readFile(htmlPath) catch return;
+        defer mem.free(context.allocator, html);
+        out := List(u8).withCapacity(html.len + 128);
+        defer out.deinit();
+        pos : i64 = 0;
+        search : i64 = 0;
+        injected := false;
+        while true {
+            srcStart := indexOfFrom(html, search, "src=\"") ?? break;
+            valStart := srcStart + 5;
+            valEnd := indexOfFrom(html, valStart, "\"") ?? break;
+            if !slice.endsWith(html[valStart..valEnd], ".js") {
+                search = valEnd + 1;
+                continue;
+            }
+            tagStart := srcStart;
+            k := srcStart;
+            while k > pos {
+                k -= 1;
+                if html[k] == '<' {
+                    tagStart = k;
+                    break;
+                }
+            }
+            ir_types.appendStr(*out, html[pos..tagStart]);
+            if !injected {
+                ir_types.appendStr(*out, "<script>Module.locateFile=function(p){return p+'?v=");
+                ir_types.appendStr(*out, hex.items);
+                ir_types.appendStr(*out, "'}</script>\n");
+                injected = true;
+            }
+            ir_types.appendStr(*out, html[tagStart..valEnd]);
+            ir_types.appendStr(*out, "?v=");
+            ir_types.appendStr(*out, hex.items);
+            pos = valEnd;
+            search = valEnd;
+        }
+        ir_types.appendStr(*out, html[pos..html.len]);
+        fs.writeFile(htmlPath, out.items) catch {};
+    }
+
+    private runLinkArgv :: (argv: []string) -> ?string {
+        if v := cimport.readEnv("SX_DEBUG_LINK") {
+            mem.free(context.allocator, v);
+            line := List(u8).withCapacity(256);
+            defer line.deinit();
+            ir_types.appendStr(*line, "[sx] link argv:");
+            i : i64 = 0;
+            while i < argv.len {
+                line.append(' ');
+                ir_types.appendStr(*line, argv[i]);
+                i += 1;
+            }
+            line.append('\n');
+            writeStderr(line.items);
+        }
+        match runSubprocessStatus(argv[0], argv) {
+            case .exited: |code| {
+                if code != 0 { return concat("comptime link: ", concat(argv[0], " failed to link")); }
+            }
+            case .signaled: |_| return concat("comptime link: ", concat(argv[0], " terminated by signal"));
+            case .spawn_err: return concat("comptime link: failed to spawn ", argv[0]);
+            case .wait_err: return concat("comptime link: failed waiting for ", argv[0]);
+        }
+        return null;
+    }
+
+    private LlvmBuildHooksCtx :: struct {
+        decoded: *sir.Module;
+        tgt: llvm_target.TargetInfo;
+        dbg: ?*llvm_debug.DebugContext = null;
+        explicitTarget: bool;
+        optFlag: string;
+        linkOpts: *LinkOpts;
+        hasCpp: bool;
+        emitObjPath: ?string = null;
+        setup: *LinkSetup;
+        semaCtx: *sema_ctx.SemaCtx;
+        tmpSeq: *i64;
+        emittedObjs: List(string) = .{};
+    }
+
+    private llvmEmitObjectHook :: (raw: *void) -> sema_ctx.BuildEmitResult {
+        hc := @reinterpret(*LlvmBuildHooksCtx, raw);
+        if keepPath := hc.emitObjPath {
+            if errMsg := compileLlToObj(hc.decoded, *hc.tgt, hc.dbg, hc.explicitTarget, hc.optFlag, keepPath, false, hc.tmpSeq) {
+                return .err(errMsg);
+            }
+            return .ok(keepPath);
+        }
+        tmpBase := cimport.nextTempPath("obj", hc.tmpSeq);
+        objPath := concat(tmpBase, ".o");
+        mem.free(context.allocator, tmpBase);
+        if errMsg := compileLlToObj(hc.decoded, *hc.tgt, hc.dbg, hc.explicitTarget, hc.optFlag, objPath, false, hc.tmpSeq) {
+            mem.free(context.allocator, objPath);
+            return .err(errMsg);
+        }
+        hc.emittedObjs.append(objPath);
+        return .ok(objPath);
+    }
+
+    private llvmLinkHook :: (raw: *void, req: *sema_ctx.BuildLinkRequest) -> ?string {
+        hc := @reinterpret(*LlvmBuildHooksCtx, raw);
+        linkTgt := hc.tgt;
+        useExplicitTarget := hc.explicitTarget;
+        if req.target.len > 0 and !slice.equal(req.target, hc.tgt.triple) {
+            linkTgt = llvm_target.resolve(req.target) ?? return concat("comptime link: unsupported target triple: ", req.target);
+            linkTgt.sysroot = hc.tgt.sysroot;
+            useExplicitTarget = true;
+        }
+        libraries := List(string).withCapacity(req.libraries.len + 1);
+        defer libraries.deinit();
+        frameworks := List(string).withCapacity(req.frameworks.len + 4);
+        defer frameworks.deinit();
+        frameworkPaths := List(string).withCapacity(hc.linkOpts.frameworkPaths.len);
+        defer frameworkPaths.deinit();
+        collectLinkInputs(
+            hc.decoded,
+            hc.linkOpts,
+            *linkTgt,
+            req.libraries,
+            req.frameworks,
+            *libraries,
+            *frameworks,
+            *frameworkPaths,
+        );
+        hc.setup.hasJniMain = hc.semaCtx.postLinkState.jniMainRuntimePaths.len > 0;
+        mergedFlags := List(string).withCapacity(hc.linkOpts.linkFlags.len + req.flags.len);
+        defer mergedFlags.deinit();
+        fi : i64 = 0;
+        while fi < hc.linkOpts.linkFlags.len {
+            mergedFlags.append(hc.linkOpts.linkFlags.items[fi]);
+            fi += 1;
+        }
+        fi = 0;
+        while fi < req.flags.len {
+            mergedFlags.append(req.flags[fi]);
+            fi += 1;
+        }
+        return runLink(
+            req.objects,
+            req.output,
+            hc.linkOpts.libPaths.items,
+            libraries.items,
+            frameworks.items,
+            frameworkPaths.items,
+            mergedFlags.items,
+            *linkTgt,
+            useExplicitTarget,
+            hc.hasCpp,
+            hc.setup,
+            hc.tmpSeq,
+        );
+    }
+
+    private copyExecutableFile :: (srcPath: string, dstPath: string) -> ?string {
+        data := fs.readFile(srcPath) catch return concat("cannot read ", srcPath);
+        defer mem.free(context.allocator, data);
+        fs.writeFile(dstPath, data) catch return concat("cannot write ", dstPath);
+        z := mem.cloneZ(context.allocator, dstPath);
+        defer mem.free(context.allocator, z);
+        _ = c.chmod(z, 0o755);
+        return null;
+    }
+
+    private NativeBuildHooksCtx :: struct {
+        dropped: List(layout.DroppedSection) = .{};
+        decoded: *sir.Module;
+        arch: Arch;
+        triple: string;
+        tmpSeq: *i64;
+        emittedObjs: List(string) = .{};
+    }
+
+    private nativeEmitObjectHook :: (raw: *void) -> sema_ctx.BuildEmitResult {
+        hc := @reinterpret(*NativeBuildHooksCtx, raw);
+        tmpBase := cimport.nextTempPath("native", hc.tmpSeq);
+        objPath := concat(tmpBase, ".o");
+        mem.free(context.allocator, tmpBase);
+        // A post-link callback may ask for the same object more than once.
+        report : ?*List(layout.DroppedSection) = if hc.emittedObjs.len == 0 then *hc.dropped else null;
+        if errMsg := compileToNativeElfChecked(hc.decoded, hc.arch, objPath, report) {
+            cimport.removeFile(objPath);
+            mem.free(context.allocator, objPath);
+            return .err(errMsg);
+        }
+        hc.emittedObjs.append(objPath);
+        return .ok(objPath);
+    }
+
+    private isEmittedNativeObj :: (hc: *NativeBuildHooksCtx, path: string) -> bool {
+        i : i64 = 0;
+        while i < hc.emittedObjs.len {
+            if slice.equal(hc.emittedObjs.items[i], path) {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    private nativeLinkHook :: (raw: *void, req: *sema_ctx.BuildLinkRequest) -> ?string {
+        hc := @reinterpret(*NativeBuildHooksCtx, raw);
+        if req.objects.len == 0 {
+            return "comptime link: no object files given";
+        }
+        if req.objects.len != 1 or !isEmittedNativeObj(hc, req.objects[0]) {
+            return "native backend links only the emitted module object. Use build --backend llvm";
+        }
+        if req.flags.len > 0 or req.frameworks.len > 0 {
+            return "native backend does not support linker flags or frameworks. Use build --backend llvm";
+        }
+        if req.target.len > 0 and !slice.equal(req.target, hc.triple) {
+            return "native backend cannot link for another target. Use build --backend llvm";
+        }
+        li : i64 = 0;
+        while li < req.libraries.len {
+            if !slice.equal(req.libraries[li], "c") {
+                return "native backend does not support external libraries. Use build --backend llvm";
+            }
+            li += 1;
+        }
+        return copyExecutableFile(req.objects[0], req.output);
+    }
+
+    private canonicalSirType :: (m: *sir.Module, ty: u32) -> u32 {
+        cur := ty;
+        steps : i64 = 0;
+        while steps < 16 and (cur as i64) < m.types.len {
+            next := m.types.items[cur].canonicalTy;
+            if next == cur or (next as i64) >= m.types.len { return cur; }
+            cur = next;
+            steps += 1;
+        }
+        return cur;
+    }
+
+    private isFailableReturnType :: (m: *sir.Module, ty: u32) -> bool {
+        c := canonicalSirType(m, ty);
+        if (c as i64) >= m.types.len { return false; }
+        tr : *sir.TypeRec = *m.types.items[c];
+        if tr.kind == .error_ty or tr.kind == .failable { return true; }
+        if tr.kind == .struct_ty and tr.fields.len > 0 {
+            lastTy := canonicalSirType(m, tr.fields.items[tr.fields.len - 1].ty);
+            if (lastTy as i64) < m.types.len and m.types.items[lastTy as i64].kind == .error_ty {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private isFreestandingOs :: (os: llvm_target.Os) -> bool {
+        return os == .none or os == .sox or os == .uefi;
+    }
+
+    private detectRuntimeShims :: (m: *sir.Module, targetOs: llvm_target.Os) -> RuntimeShims {
+        out := RuntimeShims{};
+        if m.funcs.len == 0 { return out; }
+
+        usedGlobals, usedFuncs := llvm_emit.collectUsed(m);
+        defer usedGlobals.deinit();
+        defer usedFuncs.deinit();
+
+        i : i64 = 0;
+        while i < m.funcs.len {
+            f : *sir.FuncRec = *m.funcs.items[i];
+            nm := if (f.name as i64) < m.strings.len then m.strings.items[f.name as i64] else "";
+            if f.isExtern {
+                if usedFuncs.items[i] {
+                    if slice.startsWith(nm, "sx_jni_env_tl_") { out.jniEnvTl = true; }
+                    if slice.startsWith(nm, "sx_trace_") { out.trace = true; }
+                    if slice.startsWith(nm, "sx_fiber_") { out.fiber = true; }
+                }
+            } else if f.emittedBody {
+                if slice.equal(nm, "main") and !isFreestandingOs(targetOs) and isFailableReturnType(m, f.ret) {
+                    out.trace = true;
+                }
+                if !out.trace and f.blocks.len > 0 {
+                    liveBlks := sir.compiledBlocks(f);
+                    bi : i64 = 0;
+                    while bi < f.blocks.len and !out.trace {
+                        if !liveBlks.items[bi] {
+                            bi += 1;
+                            continue;
+                        }
+                        blk : *sir.BlockRec = *f.blocks.items[bi];
+                        ii : i64 = 0;
+                        while ii < blk.insts.len {
+                            if blk.insts.items[ii].op == .trace_frame {
+                                out.trace = true;
+                                break;
+                            }
+                            ii += 1;
+                        }
+                        bi += 1;
+                    }
+                    liveBlks.deinit();
+                }
+            }
+            i += 1;
+        }
+        return out;
+    }
+
+    private resolveStdlibFile :: (graph: *imports.ProgramGraph, relPath: string) -> ?string {
+        si : i64 = 0;
+        while si < graph.stdlibPaths.len {
+            joined := imports.joinPath(graph.stdlibPaths.items[si], relPath);
+            cand := imports.canonicalizePath(joined, graph.cwd);
+            mem.free(context.allocator, joined);
+            if imports.isRegularFile(cand) { return cand; }
+            mem.free(context.allocator, cand);
+            si += 1;
+        }
+        return null;
+    }
+
+    private appendRuntimeShimUnit :: (
+        graph: *imports.ProgramGraph,
+        relPath: string,
+        outUnits: *List(cimport.CImportUnit),
+        outOwnedPaths: *List(string),
+    ) {
+        resolved := resolveStdlibFile(graph, relPath) ?? fail(concat("cannot locate runtime C shim in stdlib: ", relPath));
+        outOwnedPaths.append(resolved);
+        srcs := List(string).withCapacity(1);
+        srcs.append(resolved);
+        outUnits.append(cimport.CImportUnit{ sources = srcs });
+    }
+
+    private buildCompileUnits :: (
+        graph: *imports.ProgramGraph,
+        decoded: *sir.Module,
+        targetOs: llvm_target.Os,
+        outUnits: *List(cimport.CImportUnit),
+        outOwnedPaths: *List(string),
+    ) {
+        ui : i64 = 0;
+        while ui < graph.cImportUnits.len {
+            outUnits.append(graph.cImportUnits.items[ui]);
+            ui += 1;
+        }
+        shims := detectRuntimeShims(decoded, targetOs);
+        if shims.jniEnvTl {
+            appendRuntimeShimUnit(graph, "vendors/sx_jni_runtime/sx_jni_env_tl.c", outUnits, outOwnedPaths);
+        }
+        if shims.trace {
+            appendRuntimeShimUnit(graph, "vendors/sx_trace_runtime/sx_trace.c", outUnits, outOwnedPaths);
+        }
+        if shims.fiber {
+            appendRuntimeShimUnit(graph, "vendors/sx_fiber_runtime/sx_fiber.c", outUnits, outOwnedPaths);
+        }
+    }
+
+    private freeShimCompileUnits :: (baseCount: i64, units: *List(cimport.CImportUnit), ownedPaths: *List(string)) {
+        i := baseCount;
+        while i < units.len {
+            units.items[i].sources.deinit();
+            i += 1;
+        }
+        units.deinit();
+        pi : i64 = 0;
+        while pi < ownedPaths.len {
+            mem.free(context.allocator, ownedPaths.items[pi]);
+            pi += 1;
+        }
+        ownedPaths.deinit();
+    }
+
+    private runNativeBuild :: (
+        decoded: *sir.Module,
+        graph: *imports.ProgramGraph,
+        low: *sema_lower.LoweredProgram,
+        chosenArch: Arch,
+        dstPath: string,
+        triple: string,
+        linkOpts: *LinkOpts,
+        tmpSeq: *i64,
+    ) {
+        if cimport.hasSources(graph.cImportUnits.items) {
+            flushWarnings(graph);
+            fail("native backend does not support linking @import c @source files. Use build --backend llvm");
+        }
+        shims := detectRuntimeShims(decoded, .linux);
+        if shims.anyNeeded() {
+            flushWarnings(graph);
+            fail("native backend does not support linking C runtime shims. Use build --backend llvm");
+        }
+        if linkOpts.hasAny() {
+            flushWarnings(graph);
+            fail("native backend does not support linker flags, library paths, or frameworks. Use build --backend llvm");
+        }
+        ensureParentDir(dstPath);
+        if low.ctx.postLinkCallback == null and low.ctx.getBuildOptString("bundlePath") == null {
+            compileToNativeElf(decoded, chosenArch, dstPath, graph, low);
+            return;
+        }
+        nativeCtx := NativeBuildHooksCtx{
+            decoded = decoded,
+            arch = chosenArch,
+            triple = triple,
+            tmpSeq = tmpSeq,
+        };
+        defer nativeCtx.dropped.deinit();
+        nativeHooks := sema_ctx.BuildHooks{
+            ctx = @reinterpret(*void, *nativeCtx),
+            emitObject = nativeEmitObjectHook,
+            link = nativeLinkHook,
+        };
+        emptyObjs : [0]string = .[];
+        postErr := runPostLinkWithSizedStack(low, dstPath, dstPath, triple, emptyObjs[0..0], nativeHooks, false);
+        cimport.cleanupObjects(*nativeCtx.emittedObjs);
+        if errMsg := postErr {
+            cimport.removeFile(dstPath);
+            flushWarnings(graph);
+            fail(errMsg);
+        }
+        warnNativeDroppedSections(decoded, graph, low, nativeCtx.dropped.items);
+    }
+
+    private appendUniqueString :: (out: *List(string), s: string) {
+        if s.len == 0 { return; }
+        i : i64 = 0;
+        while i < out.len {
+            if slice.equal(out.items[i], s) { return; }
+            i += 1;
+        }
+        out.append(s);
+    }
+
+    private collectLinkInputs :: (
+        decoded: *sir.Module,
+        linkOpts: *LinkOpts,
+        tgt: *llvm_target.TargetInfo,
+        baseLibraries: []string,
+        baseFrameworks: []string,
+        outLibraries: *List(string),
+        outFrameworks: *List(string),
+        outFrameworkPaths: *List(string),
+    ) {
+        li : i64 = 0;
+        while li < baseLibraries.len {
+            appendUniqueString(outLibraries, baseLibraries[li]);
+            li += 1;
+        }
+        if tgt.os == .macos or tgt.os == .ios {
+            fi : i64 = 0;
+            while fi < baseFrameworks.len {
+                appendUniqueString(outFrameworks, baseFrameworks[fi]);
+                fi += 1;
+            }
+            cfi : i64 = 0;
+            while cfi < linkOpts.frameworks.len {
+                appendUniqueString(outFrameworks, linkOpts.frameworks.items[cfi]);
+                cfi += 1;
+            }
+            fpi : i64 = 0;
+            while fpi < linkOpts.frameworkPaths.len {
+                appendUniqueString(outFrameworkPaths, linkOpts.frameworkPaths.items[fpi]);
+                fpi += 1;
+            }
+            if decoded.usesObjc {
+                appendUniqueString(outLibraries, "objc");
+            }
+        }
+    }
+
+    private TimingEntry :: struct {
+        name: string = "";
+        durNs: i64 = 0;
+    }
+
+    private Timing :: struct {
+        enabled: bool = false;
+        entries: List(TimingEntry) = .{};
+        lastNs: i64 = 0;
+
+        init :: (enabled: bool) -> Timing {
+            return Timing{
+                enabled = enabled,
+                entries = List(TimingEntry).withCapacity(if enabled then 16 else 0),
+                lastNs = if enabled then monoNowNs() else 0,
+            };
+        }
+
+        deinit :: (self: *Timing) {
+            self.entries.deinit();
+        }
+
+        mark :: (self: *Timing) {
+            if self.enabled {
+                self.lastNs = monoNowNs();
+            }
+        }
+
+        record :: (self: *Timing, name: string) {
+            if !self.enabled { return; }
+            now := monoNowNs();
+            elapsed := now - self.lastNs;
+            if elapsed < 0 { elapsed = 0; }
+            self.entries.append(TimingEntry{ name = name, durNs = elapsed });
+            self.lastNs = now;
+        }
+
+        printAll :: (self: *Timing) {
+            if !self.enabled or self.entries.len == 0 { return; }
+            totalNs : i64 = 0;
+            i : i64 = 0;
+            while i < self.entries.len {
+                totalNs += self.entries.items[i].durNs;
+                i += 1;
+            }
+            out := List(u8).withCapacity(256);
+            defer out.deinit();
+            ir_types.appendStr(*out, "\n--- timing ---\n");
+            i = 0;
+            while i < self.entries.len {
+                appendTimingRow(*out, self.entries.items[i].name, self.entries.items[i].durNs);
+                i += 1;
+            }
+            appendTimingRow(*out, "total", totalNs);
+            writeStderr(out.items);
+        }
+    }
+
+    private appendTimingRow :: (out: *List(u8), name: string, durNs: i64) {
+        ir_types.appendStr(out, "  ");
+        ir_types.appendStr(out, name);
+        pad := 10 - name.len;
+        while pad > 0 {
+            out.append(' ');
+            pad -= 1;
+        }
+        out.append(' ');
+        ns := if durNs < 0 then 0 else durNs;
+        tenths := (ns + 50_000) / 100_000;
+        whole := tenths / 10;
+        frac := tenths % 10;
+        numBuf := List(u8).withCapacity(16);
+        defer numBuf.deinit();
+        ir_types.appendI64(*numBuf, whole);
+        numBuf.append('.');
+        ir_types.appendI64(*numBuf, frac);
+        numPad := 7 - numBuf.len;
+        while numPad > 0 {
+            out.append(' ');
+            numPad -= 1;
+        }
+        ir_types.appendStr(out, numBuf.items);
+        ir_types.appendStr(out, " ms\n");
+    }
+
+    private linkLlvmToExe :: (
+        decoded: *sir.Module,
+        graph: *imports.ProgramGraph,
+        low: *sema_lower.LoweredProgram,
+        tgt: *llvm_target.TargetInfo,
+        explicitTarget: bool,
+        optFlag: string,
+        useCache: bool,
+        emitObj: bool,
+        linkOpts: *LinkOpts,
+        setup: *LinkSetup,
+        dstPath: string,
+        timer: ?*Timing,
+        tmpSeq: *i64,
+    ) {
+        if t := timer { t.mark(); }
+        allUnits := List(cimport.CImportUnit).withCapacity(graph.cImportUnits.len + 3);
+        ownedShimPaths := List(string).withCapacity(3);
+        buildCompileUnits(graph, decoded, tgt.os, *allUnits, *ownedShimPaths);
+        cRes := cimport.compileSourcesForLink(allUnits.items, tgt, explicitTarget, graph.target.zigLibc, linkOpts.linker, optFlag, useCache, tmpSeq);
+        freeShimCompileUnits(graph.cImportUnits.len, *allUnits, *ownedShimPaths);
+        if t := timer { t.record("c-import"); }
+
+        compiledC := cimport.CompiledObjects{};
+        match cRes {
+            case .ok: |objs| { compiledC = objs; }
+            case .err: |msg| { fail(msg); }
+        }
+        defer cimport.cleanupCompiledObjects(*compiledC);
+
+        objPath := if emitObj {
+            concat(dstPath, ".o")
+        } else {
+            tmpBase := cimport.nextTempPath("obj", tmpSeq);
+            p := concat(tmpBase, ".o");
+            mem.free(context.allocator, tmpBase);
+            p
+        };
+        defer {
+            if !emitObj {
+                cimport.removeFile(objPath);
+            }
+            mem.free(context.allocator, objPath);
+        }
+
+        if t := timer { t.mark(); }
+        dbg := buildDebugContext(graph, low, optFlag);
+        defer dbg.deinit();
+        if errMsg := compileLlToObj(decoded, tgt, *dbg, explicitTarget, optFlag, objPath, false, tmpSeq) {
+            fail(errMsg);
+        }
+        if t := timer { t.record("codegen"); }
+
+        allObjs := List(string).withCapacity(compiledC.objPaths.len + 1);
+        defer allObjs.deinit();
+        oi : i64 = 0;
+        while oi < compiledC.objPaths.len {
+            allObjs.append(compiledC.objPaths.items[oi]);
+            oi += 1;
+        }
+        allObjs.append(objPath);
+
+        baseLibraries := sema_lower.collectLinkLibraries(low);
+        defer baseLibraries.deinit();
+        baseFrameworks := sema_lower.collectTargetFrameworks(low);
+        defer baseFrameworks.deinit();
+        buildFlags := low.ctx.getBuildOptStrings("linkFlags");
+        defer buildFlags.deinit();
+
+        libraries := List(string).withCapacity(baseLibraries.len + 1);
+        defer libraries.deinit();
+        frameworks := List(string).withCapacity(baseFrameworks.len + linkOpts.frameworks.len);
+        defer frameworks.deinit();
+        frameworkPaths := List(string).withCapacity(linkOpts.frameworkPaths.len);
+        defer frameworkPaths.deinit();
+        collectLinkInputs(
+            decoded,
+            linkOpts,
+            tgt,
+            baseLibraries.items,
+            baseFrameworks.items,
+            *libraries,
+            *frameworks,
+            *frameworkPaths,
+        );
+
+        mergedFlags := List(string).withCapacity(linkOpts.linkFlags.len + buildFlags.len);
+        defer mergedFlags.deinit();
+        fi : i64 = 0;
+        while fi < linkOpts.linkFlags.len {
+            mergedFlags.append(linkOpts.linkFlags.items[fi]);
+            fi += 1;
+        }
+        fi = 0;
+        while fi < buildFlags.len {
+            mergedFlags.append(buildFlags.items[fi]);
+            fi += 1;
+        }
+
+        if t := timer { t.mark(); }
+        if errMsg := runLink(
+            allObjs.items,
+            dstPath,
+            linkOpts.libPaths.items,
+            libraries.items,
+            frameworks.items,
+            frameworkPaths.items,
+            mergedFlags.items,
+            tgt,
+            explicitTarget,
+            compiledC.hasCpp,
+            setup,
+            tmpSeq,
+        ) {
+            fail(errMsg);
+        }
+        if t := timer { t.record("link"); }
+    }
+
+    private emitExecutable :: (
+        decoded: *sir.Module,
+        graph: *imports.ProgramGraph,
+        low: *sema_lower.LoweredProgram,
+        chosenBackend: Backend,
+        explicitNative: bool,
+        chosenArch: Arch,
+        tgt: *llvm_target.TargetInfo,
+        explicitTarget: bool,
+        optFlag: string,
+        useCache: bool,
+        emitObj: bool,
+        linkOpts: *LinkOpts,
+        setup: *LinkSetup,
+        dstPath: string,
+        timer: ?*Timing,
+        tmpSeq: *i64,
+    ) {
+        if chosenBackend == .native {
+            hasC := cimport.hasSources(graph.cImportUnits.items);
+            shims := detectRuntimeShims(decoded, .linux);
+            if hasC or shims.anyNeeded() or linkOpts.hasAny() {
+                if explicitNative {
+                    if hasC {
+                        fail("native backend does not support linking @import c @source files; use --backend llvm");
+                    }
+                    if shims.anyNeeded() {
+                        fail("native backend does not support linking C runtime shims; use --backend llvm");
+                    }
+                    fail("native backend does not support linker flags, library paths, or frameworks; use --backend llvm");
+                }
+                linkLlvmToExe(decoded, graph, low, tgt, false, optFlag, useCache, emitObj, linkOpts, setup, dstPath, timer, tmpSeq);
+                return;
+            }
+            if emitObj {
+                fail("native backend does not support --emit-obj; use --backend llvm");
+            }
+            if t := timer { t.mark(); }
+            compileToNativeElf(decoded, chosenArch, dstPath, graph, low);
+            if t := timer { t.record("codegen"); }
+            return;
+        }
+        linkLlvmToExe(decoded, graph, low, tgt, explicitTarget, optFlag, useCache, emitObj, linkOpts, setup, dstPath, timer, tmpSeq);
+    }
+
+    private chooseBackend :: (cmd: Command, backend: ?Backend, arch: ?Arch, rawTarget: ?string) -> Backend {
+        if b := backend { return b; }
+        if arch != null and rawTarget == null { return .native; }
+        if cmd == .build {
+            return .llvm;
+        }
+        inline if @host.os == .linux {
+            return if rawTarget != null then .llvm else .native;
+        } else {
+            return .llvm;
+        }
+    }
+
+    private TestOpts :: struct {
+        shallow: bool = false;
+        filters: List(string) = .{};
+        excludes: List(string) = .{};
+        exact: bool = false;
+        listOnly: bool = false;
+        allowEmpty: bool = false;
+        jobs: ?string = null;
+        timeout: ?string = null;
+        progressIntervalS: i64 = 30;
+        failFast: bool = false;
+        slowest: ?string = null;
+        updateGoldens: bool = false;
+        verbose: bool = false;
+        nocapture: bool = false;
+        direct: bool = false;
+        noRun: bool = false;
+        useCache: bool = true;
+        showTiming: bool = false;
+        emitObj: bool = false;
+        outPath: ?string = null;
+        extraArgs: List(string) = .{};
+        packageResult: ?string = null;
+        packageFlags: List(string) = .{};
+
+        deinit :: (self: *TestOpts) {
+            self.filters.deinit();
+            self.excludes.deinit();
+            self.extraArgs.deinit();
+            self.packageFlags.deinit();
+        }
+    }
+
+    private monoNowNs :: () -> i64 {
+        ts := c.Timespec{ sec = 0, nsec = 0 };
+        clkId : i32 = 1;
+        inline if @host.os == .macos or @host.os == .ios { clkId = 6; }
+        _ = c.clock_gettime(clkId, *ts);
+        return ts.sec * 1_000_000_000 + ts.nsec;
+    }
+
+    private stderrIsTty :: () -> bool {
+        inline if @host.os == .linux {
+            buf : [64]u8 = ---;
+            ioctlNum : i64 = 29;
+            inline if @host.arch == .x86_64 { ioctlNum = 16; }
+            return cimport.linuxSyscall(ioctlNum, 2, 0x5401, @reinterpret(usize, *buf[0]) as i64, 0, 0, 0) == 0;
+        } else {
+            return cIsatty(c.Fd.stderr) == 1;
+        }
+    }
+
+    private useStderrColor :: () -> bool {
+        if !stderrIsTty() { return false; }
+        if v := cimport.readEnv("NO_COLOR") {
+            nonEmpty := v.len > 0;
+            mem.free(context.allocator, v);
+            if nonEmpty { return false; }
+        }
+        return true;
+    }
+
+    private parsePositiveInt :: (text: string) -> ?i64 {
+        v := strconv.parseInt(i64, text, 10) catch return null;
+        return if v > 0 then v else null;
+    }
+
+    private indexOfDoubleColon :: (s: string) -> ?i64 {
+        i : i64 = 0;
+        while i + 1 < s.len {
+            if s[i] == ':' and s[i + 1] == ':' { return i; }
+            i += 1;
+        }
+        return null;
+    }
+
+    private hasGlobChars :: (pat: string) -> bool {
+        i : i64 = 0;
+        while i < pat.len {
+            if pat[i] == '*' or pat[i] == '?' { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    private globMatch :: (pat: string, text: string) -> bool {
+        pi : i64 = 0;
+        ti : i64 = 0;
+        starPi : ?i64 = null;
+        starTi : i64 = 0;
+        while ti < text.len {
+            if pi < pat.len and (pat[pi] == '?' or pat[pi] == text[ti]) {
+                pi += 1;
+                ti += 1;
+            } else if pi < pat.len and pat[pi] == '*' {
+                starPi = pi;
+                starTi = ti;
+                pi += 1;
+            } else if sp := starPi {
+                pi = sp + 1;
+                starTi += 1;
+                ti = starTi;
+            } else {
+                return false;
+            }
+        }
+        while pi < pat.len and pat[pi] == '*' { pi += 1; }
+        return pi == pat.len;
+    }
+
+    private matchPattern :: (pat: string, text: string, exact: bool) -> bool {
+        if exact { return slice.equal(pat, text); }
+        if hasGlobChars(pat) { return globMatch(pat, text); }
+        return containsSubstring(text, pat);
+    }
+
+    private appendDisplayName :: (out: *List(u8), ct: *sema_ctx.CompiledTest) {
+        if ct.scopePath.len > 0 {
+            ir_types.appendStr(out, ct.scopePath);
+            ir_types.appendStr(out, "::");
+        }
+        ir_types.appendStr(out, ct.name);
+    }
+
+    private compiledTestMatchesPattern :: (ct: *sema_ctx.CompiledTest, pat: string, exact: bool) -> bool {
+        if matchPattern(pat, ct.name, exact) { return true; }
+        if ct.scopePath.len > 0 {
+            dn := List(u8).withCapacity(ct.scopePath.len + ct.name.len + 2);
+            defer dn.deinit();
+            appendDisplayName(*dn, ct);
+            if matchPattern(pat, dn.items, exact) { return true; }
+        }
+        fl := List(u8).withCapacity(ct.file.len + ct.scopePath.len + ct.name.len + 4);
+        defer fl.deinit();
+        ir_types.appendStr(*fl, ct.file);
+        ir_types.appendStr(*fl, "::");
+        appendDisplayName(*fl, ct);
+        return matchPattern(pat, fl.items, exact);
+    }
+
+    private compiledTestSelected :: (ct: *sema_ctx.CompiledTest, opts: *TestOpts) -> bool {
+        if opts.filters.len > 0 {
+            matched := false;
+            fi : i64 = 0;
+            while fi < opts.filters.len {
+                if compiledTestMatchesPattern(ct, opts.filters.items[fi], opts.exact) {
+                    matched = true;
+                    break;
+                }
+                fi += 1;
+            }
+            if !matched { return false; }
+        }
+        ei : i64 = 0;
+        while ei < opts.excludes.len {
+            if compiledTestMatchesPattern(ct, opts.excludes.items[ei], opts.exact) {
+                return false;
+            }
+            ei += 1;
+        }
+        return true;
+    }
+
+    private hasTestDeclHint :: (bytes: string) -> bool {
+        lineStart : i64 = 0;
+        i : i64 = 0;
+        while i <= bytes.len {
+            if i == bytes.len or bytes[i] == '\n' {
+                line := bytes[lineStart..i];
+                codeEnd := line.len;
+                ci : i64 = 0;
+                while ci + 1 < line.len {
+                    if line[ci] == '/' and line[ci + 1] == '/' {
+                        codeEnd = ci;
+                        break;
+                    }
+                    ci += 1;
+                }
+                code := line[0..codeEnd];
+                pos : i64 = 0;
+                while pos + 5 <= code.len {
+                    if slice.equal(code[pos .. pos + 5], "@test") {
+                        k := pos + 5;
+                        while k < code.len and (code[k] == ' ' or code[k] == '\t') { k += 1; }
+                        if k < code.len and code[k] == '(' { return true; }
+                        pos += 5;
+                    } else {
+                        pos += 1;
+                    }
+                }
+                lineStart = i + 1;
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    private shouldSkipTestDir :: (name: string) -> bool {
+        if name.len == 0 or name[0] == '.' { return true; }
+        if slice.equal(name, "zig-out") { return true; }
+        if slice.equal(name, "node_modules") { return true; }
+        return false;
+    }
+
+    private collectTestFilesFromDir :: (dirPath: string, shallow: bool, out: *List(string)) {
+        entries := cimport.listDirNames(dirPath) ?? return;
+        defer {
+            ei : i64 = 0;
+            while ei < entries.len {
+                mem.free(context.allocator, entries.items[ei]);
+                ei += 1;
+            }
+            entries.deinit();
+        }
+        i : i64 = 0;
+        while i < entries.len {
+            name := entries.items[i];
+            if name.len > 0 {
+                child := imports.joinPath(dirPath, name);
+                norm := imports.lexicalNormalize(child);
+                mem.free(context.allocator, child);
+                if imports.isDir(norm) {
+                    if !shallow and !shouldSkipTestDir(name) {
+                        collectTestFilesFromDir(norm, shallow, out);
+                    }
+                    mem.free(context.allocator, norm);
+                } else if name[0] != '.' and slice.endsWith(name, ".sx") {
+                    out.append(norm);
+                } else {
+                    mem.free(context.allocator, norm);
+                }
+            }
+            i += 1;
+        }
+    }
+
+    private synthesizeTestRoot :: (files: []string) -> string {
+        buf := List(u8).withCapacity(128 + files.len * 64);
+        ir_types.appendStr(*buf, "@import \"modules/test_runner.sx\";\n");
+        ir_types.appendStr(*buf, "@import \"modules/build.sx\";\n");
+        fi : i64 = 0;
+        while fi < files.len {
+            ir_types.appendStr(*buf, "__sx_test_file_");
+            ir_types.appendI64(*buf, fi);
+            ir_types.appendStr(*buf, " :: @import \"");
+            file := files[fi];
+            ci : i64 = 0;
+            while ci < file.len {
+                ch := file[ci];
+                if ch == '\\' or ch == '"' { buf.append('\\'); }
+                buf.append(ch);
+                ci += 1;
+            }
+            ir_types.appendStr(*buf, "\";\n");
+            fi += 1;
+        }
+        return buf.items;
+    }
+
+    private appendDur :: (out: *List(u8), durNs: i64) {
+        ns := if durNs < 0 then 0 else durNs;
+        if ns < 1_000_000 {
+            ir_types.appendI64(out, ns / 1_000);
+            ir_types.appendStr(out, "us");
+        } else if ns < 1_000_000_000 {
+            ms := ns / 1_000_000;
+            tenths := (ns % 1_000_000) / 100_000;
+            ir_types.appendI64(out, ms);
+            out.append('.');
+            ir_types.appendI64(out, tenths);
+            ir_types.appendStr(out, "ms");
+        } else {
+            secs := ns / 1_000_000_000;
+            hundredths := (ns % 1_000_000_000) / 10_000_000;
+            ir_types.appendI64(out, secs);
+            out.append('.');
+            if hundredths < 10 { out.append('0'); }
+            ir_types.appendI64(out, hundredths);
+            out.append('s');
+        }
+    }
+
+    private printNoTestMatches :: (filters: []string) {
+        buf := List(u8).withCapacity(128);
+        defer buf.deinit();
+        ir_types.appendStr(*buf, "error: no test matches the filter");
+        fi : i64 = 0;
+        while fi < filters.len {
+            ir_types.appendStr(*buf, " '");
+            ir_types.appendStr(*buf, filters[fi]);
+            buf.append('\'');
+            fi += 1;
+        }
+        ir_types.appendStr(*buf, " (--allow-empty accepts a run of no test)\n");
+        writeStderr(buf.items);
+    }
+
+    private printTestingHeader :: (comptimeCount: i64, runtimeCount: i64, fileCount: i64) {
+        total := comptimeCount + runtimeCount;
+        color := useStderrColor();
+        cReset := if color then "\x1b[0m" else "";
+        cBold := if color then "\x1b[1m" else "";
+        cDim := if color then "\x1b[2m" else "";
+        cCyan := if color then "\x1b[1;36m" else "";
+        buf := List(u8).withCapacity(128);
+        defer buf.deinit();
+        ir_types.appendStr(*buf, "  ");
+        ir_types.appendStr(*buf, cCyan);
+        ir_types.appendStr(*buf, "▶ Testing  ");
+        ir_types.appendStr(*buf, cReset);
+        ir_types.appendStr(*buf, cBold);
+        ir_types.appendI64(*buf, total);
+        ir_types.appendStr(*buf, if total == 1 then " test" else " tests");
+        ir_types.appendStr(*buf, cReset);
+        ir_types.appendStr(*buf, " ");
+        ir_types.appendStr(*buf, cDim);
+        if comptimeCount > 0 and runtimeCount > 0 {
+            buf.append('(');
+            ir_types.appendI64(*buf, comptimeCount);
+            ir_types.appendStr(*buf, " comptime, ");
+            ir_types.appendI64(*buf, runtimeCount);
+            ir_types.appendStr(*buf, " runtime across ");
+            ir_types.appendI64(*buf, fileCount);
+            ir_types.appendStr(*buf, if fileCount == 1 then " file)" else " files)");
+        } else if comptimeCount > 0 {
+            ir_types.appendStr(*buf, "(comptime)");
+        } else {
+            buf.append('(');
+            ir_types.appendI64(*buf, fileCount);
+            ir_types.appendStr(*buf, if fileCount == 1 then " file)" else " files)");
+        }
+        ir_types.appendStr(*buf, cReset);
+        buf.append('\n');
+        writeStderr(buf.items);
+    }
+
+    private printComptimeOutcome :: (
+        ct: *sema_ctx.CompiledTest,
+        status: sema_ct.ComptimeTestStatus,
+        durNs: i64,
+        detail: string,
+        captured: string,
+    ) {
+        color := useStderrColor();
+        cReset := if color then "\x1b[0m" else "";
+        cBold := if color then "\x1b[1m" else "";
+        cDim := if color then "\x1b[2m" else "";
+        cGreen := if color then "\x1b[1;32m" else "";
+        cRed := if color then "\x1b[1;31m" else "";
+        cYellow := if color then "\x1b[1;33m" else "";
+        cCyan := if color then "\x1b[36m" else "";
+
+        badge := if status == .passed then "  ✓ PASS  " else if status == .skipped then "  ○ SKIP  " else "  ✗ FAIL  ";
+        badgeColor := if status == .passed then cGreen else if status == .skipped then cYellow else cRed;
+
+        line := List(u8).withCapacity(160 + captured.len);
+        defer line.deinit();
+        ir_types.appendStr(*line, badgeColor);
+        ir_types.appendStr(*line, badge);
+        ir_types.appendStr(*line, cReset);
+        ir_types.appendStr(*line, cCyan);
+        ir_types.appendStr(*line, "[comptime] ");
+        ir_types.appendStr(*line, cReset);
+        if status == .failed { ir_types.appendStr(*line, cBold); }
+        appendDisplayName(*line, ct);
+        if status == .failed { ir_types.appendStr(*line, cReset); }
+        ir_types.appendStr(*line, "  ");
+        ir_types.appendStr(*line, cDim);
+        line.append('(');
+        ir_types.appendStr(*line, ct.file);
+        line.append(':');
+        ir_types.appendI64(*line, ct.line);
+        line.append(')');
+        ir_types.appendStr(*line, cReset);
+
+        if status != .skipped {
+            ir_types.appendStr(*line, "  ");
+            ir_types.appendStr(*line, cDim);
+            appendDur(*line, durNs);
+            ir_types.appendStr(*line, cReset);
+        }
+        if detail.len > 0 {
+            detColor := if status == .failed then cRed else cDim;
+            ir_types.appendStr(*line, "  ");
+            ir_types.appendStr(*line, detColor);
+            ir_types.appendStr(*line, "— ");
+            ir_types.appendStr(*line, detail);
+            ir_types.appendStr(*line, cReset);
+        }
+        line.append('\n');
+
+        if captured.len > 0 {
+            start : i64 = 0;
+            ci : i64 = 0;
+            while ci < captured.len {
+                if captured[ci] == '\n' {
+                    ir_types.appendStr(*line, "    ");
+                    ir_types.appendStr(*line, cDim);
+                    ir_types.appendStr(*line, "│ ");
+                    ir_types.appendStr(*line, cReset);
+                    ir_types.appendStr(*line, captured[start..ci]);
+                    line.append('\n');
+                    start = ci + 1;
+                }
+                ci += 1;
+            }
+            if start < captured.len {
+                ir_types.appendStr(*line, "    ");
+                ir_types.appendStr(*line, cDim);
+                ir_types.appendStr(*line, "│ ");
+                ir_types.appendStr(*line, cReset);
+                ir_types.appendStr(*line, captured[start..captured.len]);
+                line.append('\n');
+            }
+        }
+        writeStderr(line.items);
+    }
+
+    private printComptimeSummary :: (passed: i64, failed: i64, skipped: i64, durNs: i64) {
+        color := useStderrColor();
+        cReset := if color then "\x1b[0m" else "";
+        cDim := if color then "\x1b[2m" else "";
+        cGreen := if color then "\x1b[1;32m" else "";
+        cRed := if color then "\x1b[1;31m" else "";
+        cYellow := if color then "\x1b[33m" else "";
+        cCyan := if color then "\x1b[36m" else "";
+
+        out := List(u8).withCapacity(192);
+        defer out.deinit();
+        ir_types.appendStr(*out, cDim);
+        ir_types.appendStr(*out, "────────────────────────────────────────────────────────\n");
+        ir_types.appendStr(*out, cReset);
+        if failed > 0 {
+            ir_types.appendStr(*out, cRed);
+            ir_types.appendStr(*out, "  ✗  ");
+            ir_types.appendStr(*out, cReset);
+        } else {
+            ir_types.appendStr(*out, cGreen);
+            ir_types.appendStr(*out, "  ✓  ");
+            ir_types.appendStr(*out, cReset);
+        }
+        ir_types.appendStr(*out, if passed > 0 then cGreen else cDim);
+        ir_types.appendI64(*out, passed);
+        ir_types.appendStr(*out, " passed");
+        ir_types.appendStr(*out, cReset);
+        if failed > 0 {
+            ir_types.appendStr(*out, " · ");
+            ir_types.appendStr(*out, cRed);
+            ir_types.appendI64(*out, failed);
+            ir_types.appendStr(*out, " failed");
+            ir_types.appendStr(*out, cReset);
+        }
+        if skipped > 0 {
+            ir_types.appendStr(*out, " · ");
+            ir_types.appendStr(*out, cYellow);
+            ir_types.appendI64(*out, skipped);
+            ir_types.appendStr(*out, " skipped");
+            ir_types.appendStr(*out, cReset);
+        }
+        ir_types.appendStr(*out, " ");
+        ir_types.appendStr(*out, cCyan);
+        ir_types.appendStr(*out, "(comptime)");
+        ir_types.appendStr(*out, cReset);
+        ir_types.appendStr(*out, "  ");
+        ir_types.appendStr(*out, cDim);
+        out.append('(');
+        appendDur(*out, durNs);
+        out.append(')');
+        ir_types.appendStr(*out, cReset);
+        out.append('\n');
+        writeStderr(out.items);
+    }
+
+    private pathBaseName :: (path: string) -> string {
+        start : i64 = 0;
+        i : i64 = 0;
+        while i < path.len {
+            if path[i] == '/' { start = i + 1; }
+            i += 1;
+        }
+        return path[start..path.len];
+    }
+
+    private formatTargetSummary :: (files: []string) -> string {
+        if files.len == 1 {
+            return mem.clone(context.allocator, files[0]);
+        }
+        out := List(u8).withCapacity(64);
+        ir_types.appendI64(*out, files.len);
+        ir_types.appendStr(*out, " files (");
+        show := if files.len < 3 then files.len else 3;
+        i : i64 = 0;
+        while i < show {
+            if i > 0 { ir_types.appendStr(*out, ", "); }
+            ir_types.appendStr(*out, pathBaseName(files[i]));
+            i += 1;
+        }
+        if files.len > show {
+            ir_types.appendStr(*out, ", +");
+            ir_types.appendI64(*out, files.len - show);
+            ir_types.appendStr(*out, " more");
+        }
+        out.append(')');
+        return out.items;
+    }
+
+    private printCompiledHeader :: (targetSummary: string, durNs: i64, note: ?string) {
+        color := useStderrColor();
+        cReset := if color then "\x1b[0m" else "";
+        cBold := if color then "\x1b[1m" else "";
+        cDim := if color then "\x1b[2m" else "";
+        cGreen := if color then "\x1b[1;32m" else "";
+        out := List(u8).withCapacity(128 + targetSummary.len);
+        defer out.deinit();
+        ir_types.appendStr(*out, cGreen);
+        ir_types.appendStr(*out, "  ✓ Compiled ");
+        ir_types.appendStr(*out, cReset);
+        ir_types.appendStr(*out, cBold);
+        ir_types.appendStr(*out, targetSummary);
+        ir_types.appendStr(*out, cReset);
+        ir_types.appendStr(*out, "  ");
+        ir_types.appendStr(*out, cDim);
+        out.append('(');
+        appendDur(*out, durNs);
+        if n := note {
+            ir_types.appendStr(*out, ", ");
+            ir_types.appendStr(*out, n);
+        }
+        out.append(')');
+        ir_types.appendStr(*out, cReset);
+        out.append('\n');
+        writeStderr(out.items);
+    }
+
+    private printPackagesSummary :: (totals: []i64, notCompiled: i64, packageCount: i64, durNs: i64, failed: bool) {
+        color := useStderrColor();
+        cReset := if color then "\x1b[0m" else "";
+        cBold := if color then "\x1b[1m" else "";
+        cDim := if color then "\x1b[2m" else "";
+        cGreen := if color then "\x1b[1;32m" else "";
+        cRed := if color then "\x1b[1;31m" else "";
+        cYellow := if color then "\x1b[33m" else "";
+        cCyan := if color then "\x1b[36m" else "";
+
+        out := List(u8).withCapacity(256);
+        defer out.deinit();
+        ir_types.appendStr(*out, cDim);
+        ir_types.appendStr(*out, "════════════════════════════════════════════════════════\n");
+        ir_types.appendStr(*out, cReset);
+        ir_types.appendStr(*out, if failed then cRed else cGreen);
+        ir_types.appendStr(*out, if failed then "  ✗  " else "  ✓  ");
+        ir_types.appendStr(*out, cReset);
+        ir_types.appendStr(*out, cBold);
+        ir_types.appendI64(*out, packageCount);
+        ir_types.appendStr(*out, " packages:");
+        ir_types.appendStr(*out, cReset);
+        out.append(' ');
+        ir_types.appendStr(*out, if totals[0] > 0 then cGreen else cDim);
+        ir_types.appendI64(*out, totals[0]);
+        ir_types.appendStr(*out, " passed");
+        ir_types.appendStr(*out, cReset);
+        if totals[1] > 0 {
+            ir_types.appendStr(*out, " · ");
+            ir_types.appendStr(*out, cRed);
+            ir_types.appendI64(*out, totals[1]);
+            ir_types.appendStr(*out, " failed");
+            ir_types.appendStr(*out, cReset);
+        }
+        if notCompiled > 0 {
+            ir_types.appendStr(*out, " · ");
+            ir_types.appendStr(*out, cRed);
+            ir_types.appendI64(*out, notCompiled);
+            ir_types.appendStr(*out, " not compiled");
+            ir_types.appendStr(*out, cReset);
+        }
+        if totals[2] > 0 {
+            ir_types.appendStr(*out, " · ");
+            ir_types.appendStr(*out, cYellow);
+            ir_types.appendI64(*out, totals[2]);
+            ir_types.appendStr(*out, " skipped");
+            ir_types.appendStr(*out, cReset);
+        }
+        if totals[3] > 0 {
+            ir_types.appendStr(*out, " · ");
+            ir_types.appendStr(*out, cCyan);
+            ir_types.appendI64(*out, totals[3]);
+            ir_types.appendStr(*out, if totals[3] != 1 then " goldens updated" else " golden updated");
+            ir_types.appendStr(*out, cReset);
+        }
+        ir_types.appendStr(*out, "  ");
+        ir_types.appendStr(*out, cDim);
+        out.append('(');
+        appendDur(*out, durNs);
+        out.append(')');
+        ir_types.appendStr(*out, cReset);
+        out.append('\n');
+        writeStderr(out.items);
+    }
+
+    private hostCpuCount :: () -> i64 {
+        inline if @host.os == .linux {
+            mask : [16]u64 = .[ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
+            sysNum : i64 = 123;
+            inline if @host.arch == .x86_64 { sysNum = 204; }
+            rc := cimport.linuxSyscall(sysNum, 0, @sizeOf([16]u64), @reinterpret(usize, *mask[0]) as i64, 0, 0, 0);
+            if rc > 0 {
+                words := rc / @sizeOf(u64);
+                if words > mask.len { words = mask.len; }
+                n : i64 = 0;
+                wi : i64 = 0;
+                while wi < words {
+                    v := mask[wi];
+                    while v != 0 {
+                        v = v & (v - 1);
+                        n += 1;
+                    }
+                    wi += 1;
+                }
+                if n > 0 { return n; }
+            }
+            return 1;
+        } else {
+            n := c.sysconf(58);
+            return if n > 0 then n else 1;
+        }
+    }
+
+    private signalTagName :: (sig: u8) -> string {
+        if sig == 1 { return "HUP"; }
+        if sig == 2 { return "INT"; }
+        if sig == 3 { return "QUIT"; }
+        if sig == 4 { return "ILL"; }
+        if sig == 5 { return "TRAP"; }
+        if sig == 6 { return "ABRT"; }
+        if sig == 8 { return "FPE"; }
+        if sig == 9 { return "KILL"; }
+        if sig == 11 { return "SEGV"; }
+        if sig == 13 { return "PIPE"; }
+        if sig == 14 { return "ALRM"; }
+        if sig == 15 { return "TERM"; }
+        inline if @host.os == .linux {
+            if sig == 7 { return "BUS"; }
+            if sig == 10 { return "USR1"; }
+            if sig == 12 { return "USR2"; }
+            if sig == 31 { return "SYS"; }
+        } else {
+            if sig == 10 { return "BUS"; }
+            if sig == 12 { return "SYS"; }
+            if sig == 30 { return "USR1"; }
+            if sig == 31 { return "USR2"; }
+        }
+        return "unknown";
+    }
+
+    private removeDirTree :: (dirPath: string) {
+        if entries := cimport.listDirNames(dirPath) {
+            ei : i64 = 0;
+            while ei < entries.len {
+                child := imports.joinPath(dirPath, entries.items[ei]);
+                if imports.isDir(child) {
+                    removeDirTree(child);
+                } else {
+                    cimport.removeFile(child);
+                }
+                mem.free(context.allocator, child);
+                mem.free(context.allocator, entries.items[ei]);
+                ei += 1;
+            }
+            entries.deinit();
+        }
+        _ = sema_ct_fs.deleteDir(dirPath);
+    }
+
+    private TestPackage :: struct {
+        dir: string = "";
+        files: List(string) = .{};
+
+        deinit :: (self: *TestPackage) {
+            self.files.deinit();
+        }
+    }
+
+    private groupPackages :: (files: []string) -> List(TestPackage) {
+        byDir := ir_types.StrMap{};
+        defer byDir.deinit();
+        pkgs := List(TestPackage).withCapacity(4);
+        fi : i64 = 0;
+        while fi < files.len {
+            file := files[fi];
+            dir := cimport.dirName(file);
+            if idx := byDir.get(dir) {
+                pkgs.items[idx].files.append(file);
+            } else {
+                idx := pkgs.len as u32;
+                pkg := TestPackage{ dir = dir, files = List(string).withCapacity(4) };
+                pkg.files.append(file);
+                pkgs.append(pkg);
+                byDir.put(dir, idx);
+            }
+            fi += 1;
+        }
+        i : i64 = 1;
+        while i < pkgs.len {
+            key := pkgs.items[i];
+            j := i;
+            while j > 0 and cimport.strLess(key.dir, pkgs.items[j - 1].dir) {
+                pkgs.items[j] = pkgs.items[j - 1];
+                j -= 1;
+            }
+            pkgs.items[j] = key;
+            i += 1;
+        }
+        return pkgs;
+    }
+
+    private PackageBinary :: struct {
+        path: string = "";
+        temporary: bool = false;
+        args: List(string) = .{};
+
+        deinit :: (self: *PackageBinary) {
+            if self.path.len > 0 { mem.free(context.allocator, self.path); }
+            i : i64 = 0;
+            while i < self.args.len {
+                mem.free(context.allocator, self.args.items[i]);
+                i += 1;
+            }
+            self.args.deinit();
+        }
+    }
+
+    private PackageComptimeCounts :: struct {
+        passed: i64 = 0;
+        failed: i64 = 0;
+        skipped: i64 = 0;
+    }
+
+    private PackageResult :: enum {
+        binary: PackageBinary;
+        comptime_counts: PackageComptimeCounts;
+        listed: i64;
+    }
+
+    private parseSpaceI64s :: (text: string, out: []i64) -> i64 {
+        count : i64 = 0;
+        pos : i64 = 0;
+        while pos < text.len and count < out.len {
+            while pos < text.len and (text[pos] == ' ' or text[pos] == '\t' or text[pos] == '\r' or text[pos] == '\n') {
+                pos += 1;
+            }
+            if pos >= text.len { break; }
+            start := pos;
+            while pos < text.len and text[pos] != ' ' and text[pos] != '\t' and text[pos] != '\r' and text[pos] != '\n' {
+                pos += 1;
+            }
+            val := strconv.parseInt(i64, text[start..pos], 10) catch break;
+            out[count] = val;
+            count += 1;
+        }
+        return count;
+    }
+
+    private writePackageResultBinary :: (path: string, binPath: string, temporary: bool, extraArgs: []string) {
+        buf := List(u8).withCapacity(64 + binPath.len + extraArgs.len * 16);
+        defer buf.deinit();
+        ir_types.appendStr(*buf, "binary\n");
+        ir_types.appendStr(*buf, binPath);
+        buf.append('\n');
+        ir_types.appendStr(*buf, if temporary then "temporary\n" else "kept\n");
+        ai : i64 = 0;
+        while ai < extraArgs.len {
+            ir_types.appendStr(*buf, extraArgs[ai]);
+            buf.append('\n');
+            ai += 1;
+        }
+        fs.writeFile(path, buf.items) catch fail(concat("cannot write ", path));
+    }
+
+    private writePackageResultComptime :: (path: string, passed: i64, failed: i64, skipped: i64) {
+        buf := List(u8).withCapacity(64);
+        defer buf.deinit();
+        ir_types.appendStr(*buf, "comptime\n");
+        ir_types.appendI64(*buf, passed);
+        buf.append(' ');
+        ir_types.appendI64(*buf, failed);
+        buf.append(' ');
+        ir_types.appendI64(*buf, skipped);
+        buf.append('\n');
+        fs.writeFile(path, buf.items) catch fail(concat("cannot write ", path));
+    }
+
+    private writePackageResultListed :: (path: string, count: i64) {
+        buf := List(u8).withCapacity(32);
+        defer buf.deinit();
+        ir_types.appendStr(*buf, "listed\n");
+        ir_types.appendI64(*buf, count);
+        buf.append('\n');
+        fs.writeFile(path, buf.items) catch fail(concat("cannot write ", path));
+    }
+
+    private readPackageResult :: (path: string) -> ?PackageResult {
+        text := fs.readFile(path) catch return null;
+        defer mem.free(context.allocator, text);
+        end := text.len;
+        while end > 0 and text[end - 1] == '\n' { end -= 1; }
+        trimmed := text[0..end];
+        if trimmed.len == 0 { return null; }
+
+        lines := List(string).withCapacity(8);
+        defer lines.deinit();
+        start : i64 = 0;
+        ci : i64 = 0;
+        while ci <= trimmed.len {
+            if ci == trimmed.len or trimmed[ci] == '\n' {
+                lines.append(trimmed[start..ci]);
+                start = ci + 1;
+            }
+            ci += 1;
+        }
+        if lines.len == 0 { return null; }
+        kind := lines.items[0];
+        if slice.equal(kind, "comptime") {
+            if lines.len < 2 { return null; }
+            counts : [3]i64 = .[ 0, 0, 0 ];
+            if parseSpaceI64s(lines.items[1], counts[0..counts.len]) != counts.len { return null; }
+            return .comptime_counts(PackageComptimeCounts{
+                passed = counts[0],
+                failed = counts[1],
+                skipped = counts[2],
+            });
+        }
+        if slice.equal(kind, "listed") {
+            if lines.len < 2 { return null; }
+            counts : [1]i64 = .[ 0 ];
+            if parseSpaceI64s(lines.items[1], counts[0..counts.len]) != counts.len { return null; }
+            return .listed(counts[0]);
+        }
+        if !slice.equal(kind, "binary") or lines.len < 3 { return null; }
+        binPath := mem.clone(context.allocator, lines.items[1]);
+        temporary := slice.equal(lines.items[2], "temporary");
+        pargs := List(string).withCapacity(if lines.len > 3 then lines.len - 3 else 0);
+        li : i64 = 3;
+        while li < lines.len {
+            pargs.append(mem.clone(context.allocator, lines.items[li]));
+            li += 1;
+        }
+        return .binary(PackageBinary{ path = binPath, temporary = temporary, args = pargs });
+    }
+
+    private PackageProcState :: enum u8 {
+        pending = 0;
+        running = 1;
+        done = 2;
+    }
+
+    private PackageProc :: struct {
+        pid: ?i64 = null;
+        state: PackageProcState = .pending;
+        term: ?cimport.ChildStatus = null;
+        taken: bool = false;
+    }
+
+    private packageScratchPath :: (scratch: string, idx: i64, ext: string) -> string {
+        buf := List(u8).withCapacity(scratch.len + ext.len + 24);
+        ir_types.appendStr(*buf, scratch);
+        buf.append('/');
+        ir_types.appendI64(*buf, idx);
+        buf.append('.');
+        ir_types.appendStr(*buf, ext);
+        return buf.items;
+    }
+
+    private appendRuntimeArgs :: (argv: *List(string), ownedArgs: *List(string), opts: *TestOpts) {
+        fi : i64 = 0;
+        while fi < opts.filters.len {
+            argv.append("--filter");
+            argv.append(opts.filters.items[fi]);
+            fi += 1;
+        }
+        ei : i64 = 0;
+        while ei < opts.excludes.len {
+            argv.append("--exclude");
+            argv.append(opts.excludes.items[ei]);
+            ei += 1;
+        }
+        if opts.exact { argv.append("--exact"); }
+        if opts.listOnly { argv.append("--list"); }
+        if j := opts.jobs {
+            argv.append("--jobs");
+            argv.append(j);
+        }
+        if t := opts.timeout {
+            argv.append("--timeout");
+            argv.append(t);
+        }
+        if opts.failFast { argv.append("--fail-fast"); }
+        if opts.updateGoldens { argv.append("--update-goldens"); }
+        if opts.verbose { argv.append("--verbose"); }
+        if opts.nocapture { argv.append("--nocapture"); }
+        if opts.direct { argv.append("--direct"); }
+        if opts.allowEmpty { argv.append("--allow-empty"); }
+        if sl := opts.slowest {
+            argv.append("--slowest");
+            argv.append(sl);
+        }
+        piBuf := List(u8).withCapacity(16);
+        ir_types.appendI64(*piBuf, opts.progressIntervalS);
+        ownedArgs.append(piBuf.items);
+        argv.append("--progress-interval");
+        argv.append(piBuf.items);
+    }
+
+    private launchPackageCompile :: (
+        scratch: string,
+        idx: i64,
+        pkg: *TestPackage,
+        opts: *TestOpts,
+        exePath: ?string,
+        proc: *PackageProc,
+        running: *i64,
+    ) {
+        resultPath := packageScratchPath(scratch, idx, "result");
+        defer mem.free(context.allocator, resultPath);
+        buildPath := packageScratchPath(scratch, idx, "build");
+        defer mem.free(context.allocator, buildPath);
+        outPath := packageScratchPath(scratch, idx, "out");
+        defer mem.free(context.allocator, outPath);
+
+        buildFd := cimport.createOutputFile(buildPath) ?? {
+            proc.state = .done;
+            proc.term = .spawn_err;
+            return;
+        };
+        outFd := cimport.createOutputFile(outPath) ?? {
+            cimport.closeRawFd(buildFd);
+            proc.state = .done;
+            proc.term = .spawn_err;
+            return;
+        };
+
+        progName := exePath ?? "sx-boot";
+        childArgs := List(string).withCapacity(5 + opts.packageFlags.len + pkg.files.len);
+        defer childArgs.deinit();
+        childArgs.append(progName);
+        childArgs.append("test");
+        childArgs.append("--package-result");
+        childArgs.append(resultPath);
+        childArgs.append("--allow-empty");
+        fi : i64 = 0;
+        while fi < opts.packageFlags.len {
+            childArgs.append(opts.packageFlags.items[fi]);
+            fi += 1;
+        }
+        pi : i64 = 0;
+        while pi < pkg.files.len {
+            childArgs.append(pkg.files.items[pi]);
+            pi += 1;
+        }
+
+        match cimport.forkProcess() {
+            case .failed: {
+                cimport.closeRawFd(outFd);
+                cimport.closeRawFd(buildFd);
+                proc.state = .done;
+                proc.term = .spawn_err;
+            }
+            case .child: {
+                nullFd := cimport.openDevNullRead() ?? cimport.exitImmediate(1);
+                if !cimport.dupToStdFd(nullFd, 0) or !cimport.dupToStdFd(outFd, 1) or !cimport.dupToStdFd(buildFd, 2) {
+                    cimport.exitImmediate(1);
+                }
+                if nullFd > 2 { cimport.closeRawFd(nullFd); }
+                if outFd > 2 { cimport.closeRawFd(outFd); }
+                if buildFd > 2 { cimport.closeRawFd(buildFd); }
+                childSeq : i64 = 0;
+                runTestCommand(childArgs.items, exePath, *childSeq);
+                cimport.exitImmediate(0);
+            }
+            case .parent: |pid| {
+                cimport.closeRawFd(outFd);
+                cimport.closeRawFd(buildFd);
+                proc.pid = pid;
+                proc.state = .running;
+                running.* += 1;
+            }
+        }
+    }
+
+    private reapPackageChildren :: (procs: []PackageProc, running: *i64, blocking: bool) -> bool {
+        reapedAny := false;
+        wantBlock := blocking;
+        while running.* > 0 {
+            w := cimport.waitAnyChild(wantBlock and !reapedAny);
+            match w {
+                case .reaped: |ent| {
+                    pi : i64 = 0;
+                    while pi < procs.len {
+                        if p := procs[pi].pid {
+                            if p == ent.pid {
+                                procs[pi].pid = null;
+                                procs[pi].term = ent.status;
+                                procs[pi].state = .done;
+                                running.* -= 1;
+                                reapedAny = true;
+                                break;
+                            }
+                        }
+                        pi += 1;
+                    }
+                }
+                case .none: return reapedAny;
+                case .err: return reapedAny;
+            }
+            if wantBlock and reapedAny {
+                wantBlock = false;
+            }
+        }
+        return reapedAny;
+    }
+
+    private findReadyPackage :: (procs: []PackageProc) -> ?i64 {
+        i : i64 = 0;
+        while i < procs.len {
+            if procs[i].state == .done and !procs[i].taken {
+                return i;
+            }
+            i += 1;
+        }
+        return null;
+    }
+
+    private runPackages :: (
+        packages: []TestPackage,
+        opts: *TestOpts,
+        timer: *Timing,
+        exePath: ?string,
+        tmpSeq: *i64,
+    ) -> bool {
+        scratch := testScratchPath("test-packages", tmpSeq);
+        defer mem.free(context.allocator, scratch);
+        ensureDirAll(scratch);
+
+        procs := List(PackageProc).withCapacity(packages.len);
+        defer procs.deinit();
+        pi : i64 = 0;
+        while pi < packages.len {
+            procs.append(PackageProc{});
+            pi += 1;
+        }
+
+        cpus := hostCpuCount();
+        maxJobs := if packages.len < cpus then packages.len else cpus;
+        if maxJobs < 1 { maxJobs = 1; }
+
+        startNs := monoNowNs();
+        timer.mark();
+
+        nextToLaunch : i64 = 0;
+        running : i64 = 0;
+        stopLaunching := false;
+
+        totals : [5]i64 = .[ 0, 0, 0, 0, 0 ];
+        notCompiled : i64 = 0;
+        anyFailed := false;
+
+        processed : i64 = 0;
+        while processed < packages.len {
+            if opts.failFast and anyFailed {
+                stopLaunching = true;
+                break;
+            }
+            while !stopLaunching and running < maxJobs and nextToLaunch < packages.len {
+                launchPackageCompile(scratch, nextToLaunch, *packages[nextToLaunch], opts, exePath, *procs.items[nextToLaunch], *running);
+                nextToLaunch += 1;
+            }
+            _ = reapPackageChildren(procs.items, *running, false);
+            readyIdx := findReadyPackage(procs.items);
+            while readyIdx == null {
+                if running <= 0 { break; }
+                if !reapPackageChildren(procs.items, *running, true) { break; }
+                readyIdx = findReadyPackage(procs.items);
+            }
+            idx := readyIdx ?? break;
+            procs.items[idx].taken = true;
+            processed += 1;
+
+            if !(opts.failFast and anyFailed) {
+                while !stopLaunching and running < maxJobs and nextToLaunch < packages.len {
+                    launchPackageCompile(scratch, nextToLaunch, *packages[nextToLaunch], opts, exePath, *procs.items[nextToLaunch], *running);
+                    nextToLaunch += 1;
+                }
+            }
+
+            pkgDir := packages[idx].dir;
+            buildPath := packageScratchPath(scratch, idx, "build");
+            buildReadOk := true;
+            buildText := fs.readFile(buildPath) catch {
+                buildReadOk = false;
+                ""
+            };
+            if buildReadOk {
+                if buildText.len > 0 { writeStderr(buildText); }
+                mem.free(context.allocator, buildText);
+            }
+            mem.free(context.allocator, buildPath);
+
+            outPath := packageScratchPath(scratch, idx, "out");
+            outReadOk := true;
+            outText := fs.readFile(outPath) catch {
+                outReadOk = false;
+                ""
+            };
+            if outReadOk {
+                if outText.len > 0 { writeStdout(outText); }
+                mem.free(context.allocator, outText);
+            }
+            mem.free(context.allocator, outPath);
+
+            compiled := false;
+            if term := procs.items[idx].term {
+                match term {
+                    case .exited: |code| { compiled = code == 0; }
+                    else: {}
+                }
+            }
+            resultOpt : ?PackageResult = null;
+            if compiled {
+                resultPath := packageScratchPath(scratch, idx, "result");
+                resultOpt = readPackageResult(resultPath);
+                mem.free(context.allocator, resultPath);
+            }
+
+            res := resultOpt ?? {
+                errBuf := List(u8).withCapacity(64 + pkgDir.len);
+                defer errBuf.deinit();
+                ir_types.appendStr(*errBuf, "error: the tests of ");
+                ir_types.appendStr(*errBuf, pkgDir);
+                ir_types.appendStr(*errBuf, " did not compile\n");
+                writeStderr(errBuf.items);
+                notCompiled += 1;
+                anyFailed = true;
+                continue;
+            };
+
+            match res {
+                case .comptime_counts: |counts| {
+                    totals[0] += counts.passed;
+                    totals[1] += counts.failed;
+                    totals[2] += counts.skipped;
+                    if counts.failed > 0 { anyFailed = true; }
+                }
+                case .listed: |count| {
+                    totals[4] += count;
+                }
+                case .binary: |rawBin| {
+                    bin := rawBin;
+                    summaryPath := packageScratchPath(scratch, idx, "summary");
+                    argv := List(string).withCapacity(28 + opts.filters.len * 2 + opts.excludes.len * 2 + bin.args.len + opts.extraArgs.len);
+                    ownedArgs := List(string).withCapacity(4);
+                    argv.append(bin.path);
+                    appendRuntimeArgs(*argv, *ownedArgs, opts);
+                    bi : i64 = 0;
+                    while bi < bin.args.len {
+                        argv.append(bin.args.items[bi]);
+                        bi += 1;
+                    }
+                    argv.append("--allow-empty");
+                    argv.append("--summary-file");
+                    argv.append(summaryPath);
+                    if opts.extraArgs.len > 0 {
+                        argv.append("--");
+                        xi : i64 = 0;
+                        while xi < opts.extraArgs.len {
+                            argv.append(opts.extraArgs.items[xi]);
+                            xi += 1;
+                        }
+                    }
+
+                    st := runSubprocessStatus(bin.path, argv.items);
+                    oi : i64 = 0;
+                    while oi < ownedArgs.len {
+                        mem.free(context.allocator, ownedArgs.items[oi]);
+                        oi += 1;
+                    }
+                    ownedArgs.deinit();
+                    argv.deinit();
+
+                    match st {
+                        case .exited: |code| {
+                            if code != 0 { anyFailed = true; }
+                        }
+                        case .signaled: |sig| {
+                            anyFailed = true;
+                            msgBuf := List(u8).withCapacity(96 + pkgDir.len);
+                            defer msgBuf.deinit();
+                            ir_types.appendStr(*msgBuf, "error: the test binary of ");
+                            ir_types.appendStr(*msgBuf, pkgDir);
+                            ir_types.appendStr(*msgBuf, " ended on signal ");
+                            ir_types.appendStr(*msgBuf, signalTagName(sig));
+                            ir_types.appendStr(*msgBuf, " (");
+                            ir_types.appendI64(*msgBuf, sig);
+                            ir_types.appendStr(*msgBuf, ")\n");
+                            writeStderr(msgBuf.items);
+                        }
+                        case .spawn_err: {
+                            anyFailed = true;
+                            msgBuf := List(u8).withCapacity(64 + bin.path.len);
+                            defer msgBuf.deinit();
+                            ir_types.appendStr(*msgBuf, "error: failed to launch test binary '");
+                            ir_types.appendStr(*msgBuf, bin.path);
+                            ir_types.appendStr(*msgBuf, "'\n");
+                            writeStderr(msgBuf.items);
+                        }
+                        case .wait_err: {
+                            anyFailed = true;
+                            writeStderr("error: test binary execution failed\n");
+                        }
+                    }
+
+                    if bin.temporary {
+                        cimport.removeFile(bin.path);
+                    }
+                    bin.deinit();
+
+                    sumReadOk := true;
+                    sumText := fs.readFile(summaryPath) catch {
+                        sumReadOk = false;
+                        ""
+                    };
+                    mem.free(context.allocator, summaryPath);
+                    if sumReadOk {
+                        if sumText.len > 0 {
+                            parsed : [5]i64 = .[ 0, 0, 0, 0, 0 ];
+                            nParsed := parseSpaceI64s(sumText, parsed[0..parsed.len]);
+                            si : i64 = 0;
+                            while si < nParsed {
+                                totals[si] += parsed[si];
+                                si += 1;
+                            }
+                        }
+                        mem.free(context.allocator, sumText);
+                    }
+                }
+            }
+        }
+        timer.record("packages");
+
+        matched := if opts.listOnly then totals[4] else totals[0] + totals[1] + totals[2];
+        noneMatched := !anyFailed and opts.filters.len > 0 and !opts.allowEmpty and matched == 0;
+        if noneMatched { anyFailed = true; }
+        if !opts.listOnly {
+            durNs := monoNowNs() - startNs;
+            if durNs < 0 { durNs = 0; }
+            printPackagesSummary(totals[0..4], notCompiled, packages.len, durNs, anyFailed);
+        }
+        if noneMatched { printNoTestMatches(opts.filters.items); }
+        timer.printAll();
+
+        while running > 0 {
+            if !reapPackageChildren(procs.items, *running, true) { break; }
+        }
+        removeDirTree(scratch);
+        return anyFailed;
+    }
+
+    private printTestUsage :: () {
+        writeStderr("Usage: sx test [options] [paths...]\n\n");
+        writeStderr("Discover and run `@test` blocks in the given files or directories\n");
+        writeStderr("(defaults to `.`, recursing into subdirectories).\n\n");
+        writeStderr("Targeting & filtering:\n");
+        writeStderr("  path.sx::pattern     Target file and add filter pattern\n");
+        writeStderr("  --shallow            Do not recurse into subdirectories\n");
+        writeStderr("  --filter <pattern>   Include tests matching substring or glob (*, ?) (repeatable)\n");
+        writeStderr("  --exclude <pattern>  Exclude tests matching pattern (repeatable)\n");
+        writeStderr("  --exact              Match filter/exclude patterns against exact test names\n");
+        writeStderr("  --list               List matching tests without running them\n");
+        writeStderr("  --allow-empty        Exit 0 when no test matches --filter\n\n");
+        writeStderr("Execution:\n");
+        writeStderr("  --jobs <N>           Parallel worker processes (default: CPU count, capped at 16)\n");
+        writeStderr("  --timeout <secs>     Per-test timeout in seconds (default: 60)\n");
+        writeStderr("  --fail-fast          Stop scheduling new tests after the first failure\n");
+        writeStderr("  --update-goldens     Update/create golden files instead of failing on diff\n");
+        writeStderr("  --verbose            Show passing and skipped tests plus captured output\n");
+        writeStderr("  --nocapture          Stream test stdout/stderr directly to the terminal\n");
+        writeStderr("  --direct             Run tests directly in-process (for lldb/gdb debugging),\n");
+        writeStderr("                       naming each test before it runs\n");
+        writeStderr("  --slowest [N]        List the N slowest runtime tests after the run (default: 10)\n\n");
+        writeStderr("Build:\n");
+        writeStderr("  --opt <level>        Optimization: none/0 (default), less/1, default/2, aggressive/3\n");
+        writeStderr("  -O0, -O1, -O2, -O3   Shorthand optimization level\n");
+        writeStderr("  --no-run             Build the test binary without executing it\n");
+        writeStderr("  -o <path>            Write the test binary to <path>\n");
+        writeStderr("  --emit-obj           Keep debug object (DWARF) for lldb/gdb\n");
+        writeStderr("  --no-cache           Bypass the cache\n");
+        writeStderr("  --cache              Enable the cache (default)\n");
+        writeStderr("  --backend <name>     Backend: llvm (default) or native\n");
+        writeStderr("  --arch <arch>        Native backend architecture: arm64 or x86_64\n");
+        writeStderr("  --target <target>    Cross-compile target\n");
+        writeStderr("  -L <path>            Library search path (repeatable)\n");
+        writeStderr("  -F <path>            Framework search path (repeatable)\n");
+        writeStderr("  -framework <name>    Link macOS/iOS framework (repeatable)\n");
+        writeStderr("  --lflags <flag>      Extra linker flag (repeatable)\n");
+        writeStderr("  --time               Show compilation and execution timing breakdown and the\n");
+        writeStderr("                       cache decision\n");
+        writeStderr("  --progress-interval <secs>\n");
+        writeStderr("                       Seconds between test progress lines when stderr is not\n");
+        writeStderr("                       a terminal (default: 30)\n");
+        writeStderr("  -h, --help           Show this help message\n");
+    }
+
+    private runTestCommand :: (args: []string, exePath: ?string, tmpSeq: *i64) {
+        opts : TestOpts = .{};
+        defer opts.deinit();
+        backend : ?Backend = null;
+        arch : ?Arch = null;
+        rawTarget : ?string = null;
+        optFlag := "-O0";
+        inputPaths := List(string).withCapacity(4);
+        defer inputPaths.deinit();
+        linkOpts : LinkOpts = .{};
+        defer linkOpts.deinit();
+        linkSetup : LinkSetup = .{};
+
+        afterDashDash := false;
+        i : i64 = 2;
+        while i < args.len {
+            a := args[i];
+            flagStart := i;
+            if afterDashDash {
+                opts.extraArgs.append(a);
+                i += 1;
+                continue;
+            }
+            if slice.equal(a, "--") {
+                afterDashDash = true;
+                i += 1;
+                continue;
+            }
+            if slice.equal(a, "--package-result") {
+                if i + 1 >= args.len { fail("--package-result requires a path"); }
+                i += 1;
+                opts.packageResult = args[i];
+                i += 1;
+                continue;
+            }
+            if slice.equal(a, "--shallow") {
+                opts.shallow = true;
+            } else if slice.equal(a, "--filter") {
+                if i + 1 >= args.len { fail("--filter requires a pattern"); }
+                i += 1;
+                opts.filters.append(args[i]);
+            } else if slice.equal(a, "--exclude") {
+                if i + 1 >= args.len { fail("--exclude requires a pattern"); }
+                i += 1;
+                opts.excludes.append(args[i]);
+            } else if slice.equal(a, "--exact") {
+                opts.exact = true;
+            } else if slice.equal(a, "--list") {
+                opts.listOnly = true;
+            } else if slice.equal(a, "--allow-empty") {
+                opts.allowEmpty = true;
+            } else if slice.equal(a, "--jobs") {
+                if i + 1 >= args.len { fail("--jobs requires a positive integer"); }
+                i += 1;
+                _ = parsePositiveInt(args[i]) ?? fail(concat("--jobs requires a positive integer, got '", concat(args[i], "'")));
+                opts.jobs = args[i];
+            } else if slice.equal(a, "--timeout") {
+                if i + 1 >= args.len { fail("--timeout requires a positive integer (seconds)"); }
+                i += 1;
+                _ = parsePositiveInt(args[i]) ?? fail(concat("--timeout requires a positive integer (seconds), got '", concat(args[i], "'")));
+                opts.timeout = args[i];
+            } else if slice.equal(a, "--progress-interval") {
+                if i + 1 >= args.len { fail("--progress-interval requires a positive integer (seconds)"); }
+                i += 1;
+                iv := parsePositiveInt(args[i]) ?? fail(concat("--progress-interval requires a positive integer (seconds), got '", concat(args[i], "'")));
+                opts.progressIntervalS = iv;
+            } else if slice.equal(a, "--fail-fast") {
+                opts.failFast = true;
+            } else if slice.equal(a, "--slowest") {
+                opts.slowest = "10";
+                if i + 1 < args.len {
+                    parsedOk := true;
+                    cnt := strconv.parseInt(i64, args[i + 1], 10) catch {
+                        parsedOk = false;
+                        0
+                    };
+                    if parsedOk {
+                        if cnt <= 0 {
+                            fail(concat("--slowest requires a positive integer, got '", concat(args[i + 1], "'")));
+                        }
+                        i += 1;
+                        opts.slowest = args[i];
+                    }
+                }
+            } else if slice.equal(a, "--update-goldens") {
+                opts.updateGoldens = true;
+            } else if slice.equal(a, "--verbose") {
+                opts.verbose = true;
+            } else if slice.equal(a, "--nocapture") {
+                opts.nocapture = true;
+            } else if slice.equal(a, "--direct") {
+                opts.direct = true;
+            } else if slice.equal(a, "--no-run") {
+                opts.noRun = true;
+            } else if slice.equal(a, "--no-cache") {
+                opts.useCache = false;
+            } else if slice.equal(a, "--cache") {
+                opts.useCache = true;
+            } else if slice.equal(a, "--time") {
+                opts.showTiming = true;
+            } else if slice.equal(a, "--emit-obj") {
+                opts.emitObj = true;
+            } else if slice.equal(a, "-o") {
+                if i + 1 >= args.len { fail("-o requires a value"); }
+                i += 1;
+                opts.outPath = args[i];
+            } else if slice.equal(a, "--backend") {
+                if i + 1 >= args.len { fail("--backend requires native or llvm"); }
+                i += 1;
+                if slice.equal(args[i], "native") { backend = .native; }
+                else if slice.equal(args[i], "llvm") { backend = .llvm; }
+                else { fail(concat("unknown backend: ", args[i])); }
+            } else if slice.equal(a, "--arch") {
+                if i + 1 >= args.len { fail("--arch requires arm64 or x86_64"); }
+                i += 1;
+                arch = parseArch(args[i]) ?? fail(concat("unknown arch: ", args[i]));
+            } else if slice.equal(a, "--target") {
+                if i + 1 >= args.len { fail("--target requires a value"); }
+                i += 1;
+                rawTarget = args[i];
+            } else if slice.equal(a, "--opt") {
+                if i + 1 >= args.len { fail("--opt requires a value"); }
+                i += 1;
+                optFlag = parseOptValue(args[i]) ?? fail(concat("invalid --opt value '", concat(args[i], "' (expected: none/0, less/1, default/2, aggressive/3)")));
+            } else if slice.equal(a, "-O0") or slice.equal(a, "-O1") or slice.equal(a, "-O2") or slice.equal(a, "-O3") {
+                optFlag = a;
+            } else if slice.equal(a, "-L") {
+                if i + 1 >= args.len { fail("-L requires a value"); }
+                i += 1;
+                linkOpts.libPaths.append(args[i]);
+            } else if a.len > 2 and a[0] == '-' and a[1] == 'L' {
+                linkOpts.libPaths.append(a[2..a.len]);
+            } else if slice.equal(a, "-F") {
+                if i + 1 >= args.len { fail("-F requires a value"); }
+                i += 1;
+                linkOpts.frameworkPaths.append(args[i]);
+            } else if a.len > 2 and a[0] == '-' and a[1] == 'F' {
+                linkOpts.frameworkPaths.append(a[2..a.len]);
+            } else if slice.equal(a, "-framework") {
+                if i + 1 >= args.len { fail("-framework requires a framework name"); }
+                i += 1;
+                linkOpts.frameworks.append(args[i]);
+            } else if slice.equal(a, "--lflags") {
+                if i + 1 >= args.len { fail("--lflags requires a value"); }
+                i += 1;
+                linkOpts.linkFlags.append(args[i]);
+            } else if slice.equal(a, "-h") or slice.equal(a, "--help") {
+                printTestUsage();
+                return;
+            } else if a.len > 0 and a[0] == '-' {
+                fail(concat("unknown flag '", concat(a, "'")));
+            } else {
+                if sep := indexOfDoubleColon(a) {
+                    lhs := a[0..sep];
+                    rhs := a[sep + 2 .. a.len];
+                    if lhs.len > 0 and rhs.len > 0 {
+                        inputPaths.append(lhs);
+                        opts.filters.append(rhs);
+                        opts.packageFlags.append("--filter");
+                        opts.packageFlags.append(rhs);
+                        i += 1;
+                        continue;
+                    }
+                }
+                inputPaths.append(a);
+                i += 1;
+                continue;
+            }
+            fi := flagStart;
+            while fi <= i {
+                opts.packageFlags.append(args[fi]);
+                fi += 1;
+            }
+            i += 1;
+        }
+
+        if inputPaths.len == 0 {
+            inputPaths.append(".");
+        }
+
+        chosenBackend := chooseBackend(.build, backend, arch, rawTarget);
+        chosenArch := arch ?? hostNativeArch();
+        tripleStr := if chosenBackend == .llvm then rawTarget ?? llvm_target.hostDefaultTriple() else archTriple(chosenArch);
+        tgt := resolveTarget(tripleStr, null, null, tmpSeq);
+        impTarget := imports.targetFromLlvm(*tgt);
+        if chosenBackend == .llvm {
+            impTarget.errorTraces = !llvm_target.isFreestanding(*tgt) and isDebugOpt(optFlag);
+        }
+        impTarget.safety = isDebugOpt(optFlag);
+        impTarget.isTest = true;
+
+        timer := Timing.init(opts.showTiming);
+        defer timer.deinit();
+        timer.mark();
+
+        candidates := List(string).withCapacity(16);
+        defer {
+            ci : i64 = 0;
+            while ci < candidates.len {
+                mem.free(context.allocator, candidates.items[ci]);
+                ci += 1;
+            }
+            candidates.deinit();
+        }
+        pi : i64 = 0;
+        while pi < inputPaths.len {
+            rawTargetPath := inputPaths.items[pi];
+            if imports.isDir(rawTargetPath) {
+                collectTestFilesFromDir(rawTargetPath, opts.shallow, *candidates);
+            } else {
+                probe := fs.readFile(rawTargetPath) catch fail(concat("cannot read '", concat(rawTargetPath, "'")));
+                mem.free(context.allocator, probe);
+                candidates.append(mem.clone(context.allocator, rawTargetPath));
+            }
+            pi += 1;
+        }
+
+        cwd := imports.getCwd();
+        seen := ir_types.StrMap{};
+        defer seen.deinit();
+        discoveredFiles := List(string).withCapacity(candidates.len);
+        defer discoveredFiles.deinit();
+
+        hasComptimeStage := false;
+        ci : i64 = 0;
+        while ci < candidates.len {
+            canon := imports.canonicalizePath(candidates.items[ci], cwd);
+            if seen.get(canon) == null {
+                seen.put(canon, 1);
+                readOk := true;
+                bytes := fs.readFile(canon) catch {
+                    readOk = false;
+                    ""
+                };
+                if readOk {
+                    hasHint := hasTestDeclHint(bytes);
+                    if hasHint and !hasComptimeStage {
+                        if containsSubstring(bytes, ".comptime") or containsSubstring(bytes, ".both") {
+                            hasComptimeStage = true;
+                        }
+                    }
+                    mem.free(context.allocator, bytes);
+                    if hasHint {
+                        discoveredFiles.append(canon);
+                    }
+                }
+            }
+            ci += 1;
+        }
+        cimport.sortStrings(discoveredFiles.items);
+        timer.record("discover");
+
+        if discoveredFiles.len == 0 {
+            if opts.filters.len > 0 and !opts.allowEmpty {
+                printNoTestMatches(opts.filters.items);
+                process.exit(1);
+            }
+            if !opts.listOnly {
+                writeStderr("0 passed (0.0ms)\n");
+            }
+            timer.printAll();
+            return;
+        }
+
+        if opts.packageResult == null and opts.outPath == null and !opts.emitObj and !opts.noRun {
+            packages := groupPackages(discoveredFiles.items);
+            defer {
+                pki : i64 = 0;
+                while pki < packages.len {
+                    packages.items[pki].deinit();
+                    pki += 1;
+                }
+                packages.deinit();
+            }
+            if packages.len > 1 {
+                if runPackages(packages.items, *opts, *timer, exePath, tmpSeq) {
+                    process.exit(1);
+                }
+                return;
+            }
+        }
+
+        synthSrc := synthesizeTestRoot(discoveredFiles.items);
+        defer mem.free(context.allocator, synthSrc);
+
+        timer.mark();
+        loadRes := imports.loadFromSource(".sx-test-root.sx", synthSrc, impTarget, exePath, discoveredFiles.items);
+        graph := imports.ProgramGraph{ target = impTarget };
+        match loadRes {
+            case .ok: |g| { graph = g; }
+            case .err: |msg| failCompilation(msg);
+        }
+        timer.record("imports");
+
+        if opts.showTiming {
+            lookup := if !opts.useCache {
+                "off (--no-cache)"
+            } else if opts.outPath != null {
+                "off (-o names the binary)"
+            } else if opts.emitObj {
+                "off (--emit-obj)"
+            } else if opts.noRun {
+                "off (--no-run)"
+            } else {
+                "off (no test binary cache)"
+            };
+            cbuf := List(u8).withCapacity(64);
+            defer cbuf.deinit();
+            ir_types.appendStr(*cbuf, "cache: ");
+            ir_types.appendStr(*cbuf, lookup);
+            cbuf.append('\n');
+            writeStderr(cbuf.items);
+        }
+
+        targetSummary := formatTargetSummary(discoveredFiles.items);
+        defer mem.free(context.allocator, targetSummary);
+        showStatus := !opts.listOnly and !opts.noRun;
+        compileStartNs := monoNowNs();
+
+        timer.mark();
+        low := lowerForCli(*graph);
+        timer.record("lower");
+
+        flushWarnings(*graph);
+        if opts.listOnly {
+            listed : i64 = 0;
+            lineBuf := List(u8).withCapacity(128);
+            defer lineBuf.deinit();
+            ti : i64 = 0;
+            while ti < low.ctx.compiledTests.len {
+                ct : *sema_ctx.CompiledTest = *low.ctx.compiledTests.items[ti];
+                if compiledTestSelected(ct, *opts) {
+                    listed += 1;
+                    lineBuf.clear();
+                    ir_types.appendStr(*lineBuf, ct.file);
+                    lineBuf.append(':');
+                    ir_types.appendI64(*lineBuf, ct.line);
+                    ir_types.appendStr(*lineBuf, "  ");
+                    if ct.stage == .comptime_stage {
+                        ir_types.appendStr(*lineBuf, "[comptime] ");
+                    } else if ct.stage == .both_stage {
+                        ir_types.appendStr(*lineBuf, "[both] ");
+                    }
+                    appendDisplayName(*lineBuf, ct);
+                    if reason := ct.skip {
+                        if reason.len > 0 {
+                            ir_types.appendStr(*lineBuf, "  [skip: ");
+                            ir_types.appendStr(*lineBuf, reason);
+                            lineBuf.append(']');
+                        } else {
+                            ir_types.appendStr(*lineBuf, "  [skip]");
+                        }
+                    }
+                    lineBuf.append('\n');
+                    writeStdout(lineBuf.items);
+                }
+                ti += 1;
+            }
+            if prPath := opts.packageResult {
+                timer.printAll();
+                writePackageResultListed(prPath, listed);
+                return;
+            }
+            if opts.filters.len > 0 and !opts.allowEmpty and listed == 0 {
+                printNoTestMatches(opts.filters.items);
+                process.exit(1);
+            }
+            timer.printAll();
+            return;
+        }
+
+        comptimeSelected : i64 = 0;
+        runtimeSelected : i64 = 0;
+        if hasComptimeStage and !opts.noRun {
+            ti : i64 = 0;
+            while ti < low.ctx.compiledTests.len {
+                ct : *sema_ctx.CompiledTest = *low.ctx.compiledTests.items[ti];
+                if compiledTestSelected(ct, *opts) {
+                    if ct.stage != .runtime_stage { comptimeSelected += 1; }
+                    if ct.stage != .comptime_stage { runtimeSelected += 1; }
+                }
+                ti += 1;
+            }
+            if comptimeSelected + runtimeSelected == 0 and opts.filters.len > 0 and !opts.allowEmpty {
+                printNoTestMatches(opts.filters.items);
+                process.exit(1);
+            }
+        }
+
+        needRuntimeBinary := opts.noRun or !hasComptimeStage or runtimeSelected > 0;
+        binPathOpt : ?string = null;
+        cleanupTmpBin : ?string = null;
+        defer {
+            if tb := cleanupTmpBin {
+                cimport.removeFile(tb);
+                if opts.emitObj {
+                    tmpObj := concat(tb, ".o");
+                    cimport.removeFile(tmpObj);
+                    mem.free(context.allocator, tmpObj);
+                }
+                mem.free(context.allocator, tb);
+            }
+        }
+
+        if needRuntimeBinary {
+            bytes := ir_ser.encodeModule(low.irMod);
+            defer bytes.deinit();
+            decoded := decodeEncodedIr(bytes.items);
+
+            dstPath := "";
+            if out := opts.outPath {
+                dstPath = out;
+                ensureParentDir(dstPath);
+            } else if opts.noRun {
+                dstPath = "sx_test_bin";
+            } else if prPath := opts.packageResult {
+                tmpBin := concat(prPath, ".bin");
+                cleanupTmpBin = tmpBin;
+                dstPath = tmpBin;
+            } else {
+                tmpBin := testScratchPath("test", tmpSeq);
+                cleanupTmpBin = tmpBin;
+                dstPath = tmpBin;
+            }
+
+            emitExecutable(
+                *decoded,
+                *graph,
+                *low,
+                chosenBackend,
+                backend != null or arch != null,
+                chosenArch,
+                *tgt,
+                rawTarget != null,
+                optFlag,
+                opts.useCache,
+                opts.emitObj,
+                *linkOpts,
+                *linkSetup,
+                dstPath,
+                *timer,
+                tmpSeq,
+            );
+            binPathOpt = dstPath;
+            if showStatus {
+                printCompiledHeader(targetSummary, monoNowNs() - compileStartNs, null);
+            }
+        } else if showStatus {
+            printCompiledHeader(targetSummary, monoNowNs() - compileStartNs, "comptime only");
+        }
+
+        if opts.noRun {
+            timer.printAll();
+            return;
+        }
+
+        comptimePassed : i64 = 0;
+        comptimeFailed : i64 = 0;
+        comptimeSkipped : i64 = 0;
+        comptimeDurNs : i64 = 0;
+        comptimeFailedIdx := List(i64).withCapacity(4);
+        defer comptimeFailedIdx.deinit();
+        headerPrinted := false;
+
+        if hasComptimeStage {
+            if showStatus {
+                printTestingHeader(comptimeSelected, runtimeSelected, discoveredFiles.len);
+                headerPrinted = true;
+            }
+            timer.mark();
+            ctStartNs := monoNowNs();
+            ti : i64 = 0;
+            while ti < low.ctx.compiledTests.len {
+                ct : *sema_ctx.CompiledTest = *low.ctx.compiledTests.items[ti];
+                if !compiledTestSelected(ct, *opts) or ct.stage == .runtime_stage {
+                    ti += 1;
+                    continue;
+                }
+                if opts.failFast and comptimeFailed > 0 { break; }
+                if reason := ct.skip {
+                    comptimeSkipped += 1;
+                    if opts.verbose {
+                        printComptimeOutcome(ct, .skipped, 0, reason, "");
+                    }
+                    ti += 1;
+                    continue;
+                }
+                t0 := monoNowNs();
+                ctRes := evalComptimeTestWithSizedStack(low.ctx, ct, ti);
+                durNs := monoNowNs() - t0;
+                if ctRes.status == .passed {
+                    comptimePassed += 1;
+                    if opts.verbose {
+                        printComptimeOutcome(ct, .passed, durNs, "", ctRes.captured);
+                    }
+                } else if ctRes.status == .skipped {
+                    comptimeSkipped += 1;
+                    if opts.verbose {
+                        printComptimeOutcome(ct, .skipped, durNs, ctRes.detail, ctRes.captured);
+                    }
+                } else {
+                    comptimeFailed += 1;
+                    comptimeFailedIdx.append(ti);
+                    printComptimeOutcome(ct, .failed, durNs, ctRes.detail, ctRes.captured);
+                }
+                if ctRes.detail.len > 0 { mem.free(context.allocator, ctRes.detail); }
+                if ctRes.captured.len > 0 { mem.free(context.allocator, ctRes.captured); }
+                ti += 1;
+            }
+            comptimeDurNs = monoNowNs() - ctStartNs;
+            timer.record("comptime");
+            if runtimeSelected == 0 {
+                printComptimeSummary(comptimePassed, comptimeFailed, comptimeSkipped, comptimeDurNs);
+                timer.printAll();
+                if prPath := opts.packageResult {
+                    writePackageResultComptime(prPath, comptimePassed, comptimeFailed, comptimeSkipped);
+                    return;
+                }
+                if comptimeFailed > 0 { process.exit(1); }
+                return;
+            }
+        }
+
+        binPath := binPathOpt ?? fail("test binary was not built");
+        packageArgs := List(string).withCapacity(4 + comptimeFailedIdx.len * 2);
+        ownedArgs := List(string).withCapacity(8 + comptimeFailedIdx.len);
+        defer {
+            oi : i64 = 0;
+            while oi < ownedArgs.len {
+                mem.free(context.allocator, ownedArgs.items[oi]);
+                oi += 1;
+            }
+            ownedArgs.deinit();
+            packageArgs.deinit();
+        }
+
+        if headerPrinted { packageArgs.append("--header-printed"); }
+        if comptimePassed > 0 or comptimeFailed > 0 or comptimeSkipped > 0 {
+            csBuf := List(u8).withCapacity(32);
+            ir_types.appendI64(*csBuf, comptimePassed);
+            csBuf.append(':');
+            ir_types.appendI64(*csBuf, comptimeFailed);
+            csBuf.append(':');
+            ir_types.appendI64(*csBuf, comptimeSkipped);
+            ownedArgs.append(csBuf.items);
+            packageArgs.append("--comptime-summary");
+            packageArgs.append(csBuf.items);
+        }
+        cfi : i64 = 0;
+        while cfi < comptimeFailedIdx.len {
+            idxBuf := List(u8).withCapacity(16);
+            ir_types.appendI64(*idxBuf, comptimeFailedIdx.items[cfi]);
+            ownedArgs.append(idxBuf.items);
+            packageArgs.append("--comptime-failed");
+            packageArgs.append(idxBuf.items);
+            cfi += 1;
+        }
+        if prPath := opts.packageResult {
+            temporary := false;
+            if tb := cleanupTmpBin {
+                if slice.equal(tb, binPath) {
+                    temporary = true;
+                    cleanupTmpBin = null;
+                }
+            }
+            timer.printAll();
+            writePackageResultBinary(prPath, binPath, temporary, packageArgs.items);
+            return;
+        }
+
+        argv := List(string).withCapacity(24 + opts.filters.len * 2 + opts.excludes.len * 2 + packageArgs.len + opts.extraArgs.len);
+        defer argv.deinit();
+
+        argv.append(binPath);
+        appendRuntimeArgs(*argv, *ownedArgs, *opts);
+        pai : i64 = 0;
+        while pai < packageArgs.len {
+            argv.append(packageArgs.items[pai]);
+            pai += 1;
+        }
+        if opts.extraArgs.len > 0 {
+            argv.append("--");
+            xi : i64 = 0;
+            while xi < opts.extraArgs.len {
+                argv.append(opts.extraArgs.items[xi]);
+                xi += 1;
+            }
+        }
+
+        timer.mark();
+        st := runSubprocessStatus(binPath, argv.items);
+        timer.record("exec");
+        if tb := cleanupTmpBin {
+            cimport.removeFile(tb);
+            if opts.emitObj {
+                tmpObj := concat(tb, ".o");
+                cimport.removeFile(tmpObj);
+                mem.free(context.allocator, tmpObj);
+            }
+            mem.free(context.allocator, tb);
+            cleanupTmpBin = null;
+        }
+        timer.printAll();
+        match st {
+            case .exited: |code| {
+                if code != 0 { process.exit(code); }
+            }
+            case .signaled: |sig| {
+                msgBuf := List(u8).withCapacity(64);
+                defer msgBuf.deinit();
+                ir_types.appendStr(*msgBuf, "error: the test binary ended on signal ");
+                ir_types.appendStr(*msgBuf, signalTagName(sig));
+                ir_types.appendStr(*msgBuf, " (");
+                ir_types.appendI64(*msgBuf, sig);
+                ir_types.appendStr(*msgBuf, ")\n");
+                writeStderr(msgBuf.items);
+                process.exit(1);
+            }
+            case .spawn_err: fail(concat("failed to launch test binary '", concat(binPath, "'")));
+            case .wait_err: fail("test binary execution failed");
+        }
+    }
+
+    private readNulField :: (r: *StdinReader) -> NulRead {
+        out := List(u8).withCapacity(64);
+        gotAny := false;
+        while true {
+            if r.pos >= r.len {
+                n := c.read(c.Fd.stdin, r.buf.ptr, r.buf.len) as i64;
+                if n < 0 {
+                    out.deinit();
+                    return .err("failed reading batch job from stdin");
+                }
+                if n == 0 {
+                    out.deinit();
+                    if !gotAny { return .eof; }
+                    return .err("unexpected EOF inside batch job record");
+                }
+                r.pos = 0;
+                r.len = n;
+            }
+            b := r.buf[r.pos];
+            r.pos += 1;
+            gotAny = true;
+            if b == 0 {
+                return .ok(out.items);
+            }
+            out.append(b);
+        }
+        return .eof;
+    }
+
+    private runBatch :: (exePath: ?string, tmpSeq: *i64) {
+        outFd := cimport.createCaptureFile(tmpSeq) ?? fail("batch: cannot create stdout capture file");
+        defer cimport.closeRawFd(outFd);
+        errFd := cimport.createCaptureFile(tmpSeq) ?? fail("batch: cannot create stderr capture file");
+        defer cimport.closeRawFd(errFd);
+
+        inBuf := mem.alloc(context.allocator, u8, 65536);
+        defer mem.free(context.allocator, inBuf);
+        reader := StdinReader{ buf = inBuf, pos = 0, len = 0 };
+        progName := exePath ?? "sx-boot";
+
+        while true {
+            cntField := readNulField(*reader);
+            cntStr := match cntField {
+                case .ok: |s| s;
+                case .eof: return;
+                case .err: |msg| fail(msg);
+            };
+            count := strconv.parseInt(i64, cntStr, 10) catch {
+                mem.free(context.allocator, cntStr);
+                fail("batch: invalid argument count");
+            };
+            mem.free(context.allocator, cntStr);
+            if count < 0 {
+                fail("batch: invalid argument count");
+            }
+
+            jobArgs := List(string).withCapacity(count + 1);
+            jobArgs.append(progName);
+            ai : i64 = 0;
+            while ai < count {
+                argField := readNulField(*reader);
+                argStr := match argField {
+                    case .ok: |s| s;
+                    case .eof: fail("batch: unexpected EOF reading job argument");
+                    case .err: |msg| fail(msg);
+                };
+                jobArgs.append(argStr);
+                ai += 1;
+            }
+
+            if !cimport.truncateAndRewind(outFd) or !cimport.truncateAndRewind(errFd) {
+                fail("batch: cannot reset capture files");
+            }
+
+            status : cimport.ChildStatus = .exited(1);
+            match cimport.forkProcess() {
+                case .failed: {
+                    writeStderr("sx-boot: batch: fork failed\n");
+                    status = .exited(1);
+                }
+                case .child: {
+                    nullFd := cimport.openDevNullRead() ?? cimport.exitImmediate(1);
+                    if !cimport.dupToStdFd(nullFd, 0) or !cimport.dupToStdFd(outFd, 1) or !cimport.dupToStdFd(errFd, 2) {
+                        cimport.exitImmediate(1);
+                    }
+                    if nullFd > 2 { cimport.closeRawFd(nullFd); }
+                    if outFd > 2 { cimport.closeRawFd(outFd); }
+                    if errFd > 2 { cimport.closeRawFd(errFd); }
+                    dispatchCommand(jobArgs.items, true, tmpSeq);
+                    cimport.exitImmediate(0);
+                }
+                case .parent: |pid| {
+                    status = cimport.waitChildStatus(pid);
+                }
+            }
+
+            ai = 1;
+            while ai < jobArgs.len {
+                mem.free(context.allocator, jobArgs.items[ai]);
+                ai += 1;
+            }
+            jobArgs.deinit();
+
+            outData := cimport.readWholeFd(outFd) ?? fail("batch: cannot read captured stdout");
+            errData := cimport.readWholeFd(errFd) ?? fail("batch: cannot read captured stderr");
+
+            hdr := List(u8).withCapacity(64);
+            match status {
+                case .exited: |code| {
+                    ir_types.appendStr(*hdr, "exit ");
+                    ir_types.appendU32(*hdr, code);
+                }
+                case .signaled: |sig| {
+                    ir_types.appendStr(*hdr, "signal ");
+                    ir_types.appendU32(*hdr, sig);
+                }
+                case .spawn_err: {
+                    ir_types.appendStr(*hdr, "exit 1");
+                }
+                case .wait_err: {
+                    ir_types.appendStr(*hdr, "exit 1");
+                }
+            }
+            hdr.append(' ');
+            ir_types.appendI64(*hdr, outData.len);
+            hdr.append(' ');
+            ir_types.appendI64(*hdr, errData.len);
+            hdr.append('\n');
+
+            writeStdout(hdr.items);
+            if outData.len > 0 { writeStdout(outData.items); }
+            if errData.len > 0 { writeStdout(errData.items); }
+
+            hdr.deinit();
+            outData.deinit();
+            errData.deinit();
+        }
+    }
+
+    private setOptionalStringField :: (ctx: *sema_ctx.SemaCtx, name: string, v: string) {
+        optTy := ctx.irMod.types.optionalOf(ir_types.TYPE_STRING);
+        ctx.setBuildOptField(name, .opt_v(ctx.makeOptConst(optTy, true, .str_v(v))));
+    }
+
+    private setStringsField :: (ctx: *sema_ctx.SemaCtx, name: string, items: []string) {
+        elems := List(sema_ctx.ComptimeVal).withCapacity(items.len);
+        i : i64 = 0;
+        while i < items.len {
+            elems.append(.str_v(items[i]));
+            i += 1;
+        }
+        sliceTy := ctx.irMod.types.sliceOf(ir_types.TYPE_STRING, ir_types.TYPE_I64, null);
+        ctx.setBuildOptField(name, .slice_v(ctx.makeAggConst(sema_ctx.AggConst{ ty = sliceTy, elems = elems })));
+    }
+
+    // The value of a `?string` field of `@BuildOptions`, or null when it holds none.
+    private getBuildOptOptionalString :: (ctx: *sema_ctx.SemaCtx, name: string) -> ?string {
+        i : i64 = 0;
+        while i < ctx.buildOptSnapshot.len {
+            if slice.equal(ctx.buildOptSnapshot.items[i].name, name) {
+                match ctx.buildOptSnapshot.items[i].val {
+                    case .str_v: |s| return s;
+                    case .opt_v: |oidx| {
+                        oc := ctx.optConsts.items[oidx];
+                        if !oc.hasValue { return null; }
+                        match oc.payload {
+                            case .str_v: |s| return s;
+                            else: return null;
+                        }
+                    }
+                    else: return null;
+                }
+            }
+            i += 1;
+        }
+        return null;
+    }
+
+    // Writes each `@BuildOptions` field that a build flag gives over the value
+    // `@run` set. A field whose flag is absent keeps the `@run` value.
+    private writeBuildFlags :: (ctx: *sema_ctx.SemaCtx, bf: *BuildFlagOpts, linkOpts: *LinkOpts) {
+        if v := bf.bundlePath {
+            ctx.setBuildOptField("bundlePath", .str_v(v));
+        } else if v := bf.apkPath {
+            ctx.setBuildOptField("bundlePath", .str_v(v));
+        }
+        if v := bf.bundleId { ctx.setBuildOptField("bundleId", .str_v(v)); }
+        if v := bf.appVersion { setOptionalStringField(ctx, "appVersion", v); }
+        if v := bf.buildNumber { setOptionalStringField(ctx, "buildNumber", v); }
+        if v := bf.usesNonExemptEncryption {
+            optTy := ctx.irMod.types.optionalOf(ir_types.TYPE_BOOL);
+            ctx.setBuildOptField("usesNonExemptEncryption", .opt_v(ctx.makeOptConst(optTy, true, .bool_v(v))));
+        }
+        if v := bf.codesignIdentity { ctx.setBuildOptField("codesignIdentity", .str_v(v)); }
+        if v := bf.provisioningProfile { ctx.setBuildOptField("provisioningProfile", .str_v(v)); }
+        if v := bf.manifestPath { ctx.setBuildOptField("manifestPath", .str_v(v)); }
+        if v := bf.keystorePath { ctx.setBuildOptField("keystorePath", .str_v(v)); }
+        if v := linkOpts.linkerScript { setOptionalStringField(ctx, "linkerScript", v); }
+        if v := linkOpts.entry { setOptionalStringField(ctx, "entry", v); }
+        if linkOpts.frameworkPaths.len > 0 {
+            setStringsField(ctx, "targetFrameworkPaths", linkOpts.frameworkPaths.items);
+        }
+    }
+
+    dispatchCommand :: (args: []string, inBatch: bool, tmpSeq: *i64) {
+        if args.len < 2 {
+            fail("usage: sx-boot <ir-bin|ir-dump|ir|emit-ll|asm|build-native|build|run|test|lsp|--batch|--version> [options]");
+        }
+
+        exePath := cimport.executablePath();
+        defer {
+            if path := exePath { mem.free(context.allocator, path); }
+        }
+        cmdArg := args[1];
+
+        if slice.equal(cmdArg, "--version") or slice.equal(cmdArg, "-V") {
+            writeStdout("sx ");
+            writeStdout(SX_VERSION);
+            writeStdout("\n");
+            return;
+        }
+
+        if slice.equal(cmdArg, "--batch") {
+            if inBatch { fail("nested --batch is not allowed"); }
+            if args.len != 2 { fail("--batch takes no other arguments"); }
+            runBatch(exePath, tmpSeq);
+            return;
+        }
+
+        if slice.equal(cmdArg, "test") {
+            runTestCommand(args, exePath, tmpSeq);
+            return;
+        }
+
+        if slice.equal(cmdArg, "lsp") {
+            if inBatch { fail("lsp is not a batch job"); }
+            if args.len != 2 { fail("lsp takes no other arguments"); }
+            tgt := resolveTarget(llvm_target.hostDefaultTriple(), null, null, tmpSeq);
+            driver_lsp.serve(exePath, imports.targetFromLlvm(*tgt), lowerWithSizedStack);
+            return;
+        }
+
+        cmd : Command = .ir_bin;
+        if slice.equal(cmdArg, "ir-bin") {
+            cmd = .ir_bin;
+        } else if slice.equal(cmdArg, "ir-dump") {
+            cmd = .ir_dump;
+        } else if slice.equal(cmdArg, "ir") {
+            cmd = .ir;
+        } else if slice.equal(cmdArg, "emit-ll") {
+            cmd = .emit_ll;
+        } else if slice.equal(cmdArg, "build-native") {
+            cmd = .build_native;
+        } else if slice.equal(cmdArg, "build") {
+            cmd = .build;
+        } else if slice.equal(cmdArg, "run") {
+            cmd = .run;
+        } else if slice.equal(cmdArg, "asm") {
+            cmd = .assembly;
+        } else {
+            fail(concat("unknown command: ", cmdArg));
+        }
+
+        backend : ?Backend = null;
+        arch : ?Arch = null;
+        rawTarget : ?string = null;
+        rawCpu : ?string = null;
+        rawFeatures : ?string = null;
+        rawOpt : ?string = null;
+        emitObj := false;
+        compileOnly := false;
+        useCache := true;
+        inPath : ?string = null;
+        outPath : ?string = null;
+        runArgs := List(string).withCapacity(4);
+        defer runArgs.deinit();
+        linkOpts : LinkOpts = .{};
+        defer linkOpts.deinit();
+        buildFlags : BuildFlagOpts = .{};
+        showTiming := false;
+        noBuiltins := false;
+        codeModel : llvm_target.CodeModel = .default;
+        relocModel : llvm_target.RelocModel = .pic;
+
+        afterDashDash := false;
+        i : i64 = 2;
+        while i < args.len {
+            a := args[i];
+            if afterDashDash {
+                runArgs.append(a);
+                i += 1;
+                continue;
+            }
+            if cmd == .run and slice.equal(a, "--") {
+                afterDashDash = true;
+                i += 1;
+                continue;
+            }
+            if slice.equal(a, "--backend") {
+                if i + 1 >= args.len { fail("--backend requires native or llvm"); }
+                i += 1;
+                if slice.equal(args[i], "native") {
+                    backend = .native;
+                } else if slice.equal(args[i], "llvm") {
+                    backend = .llvm;
+                } else {
+                    fail(concat("unknown backend: ", args[i]));
+                }
+            } else if slice.equal(a, "--arch") {
+                if i + 1 >= args.len { fail("--arch requires arm64 or x86_64"); }
+                i += 1;
+                parsed := parseArch(args[i]) ?? fail(concat("unknown arch: ", args[i]));
+                arch = parsed;
+            } else if slice.equal(a, "--target") {
+                if i + 1 >= args.len { fail("--target requires a target triple"); }
+                i += 1;
+                rawTarget = args[i];
+            } else if slice.equal(a, "--cpu") {
+                if i + 1 >= args.len { fail("--cpu requires a CPU name"); }
+                i += 1;
+                if args[i].len == 0 { fail("--cpu requires a non-empty CPU name"); }
+                rawCpu = args[i];
+            } else if slice.equal(a, "--features") {
+                if i + 1 >= args.len { fail("--features requires a feature list"); }
+                i += 1;
+                rawFeatures = args[i];
+            } else if slice.equal(a, "--opt") {
+                if i + 1 >= args.len { fail("--opt requires a level (0/1/2/3/none/less/default/aggressive)"); }
+                i += 1;
+                rawOpt = parseOptValue(args[i]) ?? fail(concat("invalid --opt value: ", args[i]));
+            } else if slice.equal(a, "-O0") or slice.equal(a, "-O1") or slice.equal(a, "-O2") or slice.equal(a, "-O3") {
+                rawOpt = a;
+            } else if slice.equal(a, "--emit-obj") {
+                emitObj = true;
+            } else if slice.equal(a, "--compile-only") {
+                compileOnly = true;
+            } else if slice.equal(a, "--no-cache") {
+                useCache = false;
+            } else if slice.equal(a, "--cache") {
+                useCache = true;
+            } else if slice.equal(a, "-L") {
+                if i + 1 >= args.len { fail("-L requires a library search path"); }
+                i += 1;
+                linkOpts.libPaths.append(args[i]);
+            } else if a.len > 2 and a[0] == '-' and a[1] == 'L' {
+                linkOpts.libPaths.append(a[2..a.len]);
+            } else if slice.equal(a, "--lflags") {
+                if i + 1 >= args.len { fail("--lflags requires a value"); }
+                i += 1;
+                linkOpts.linkFlags.append(args[i]);
+            } else if slice.equal(a, "-framework") {
+                if i + 1 >= args.len { fail("-framework requires a framework name"); }
+                i += 1;
+                linkOpts.frameworks.append(args[i]);
+            } else if slice.equal(a, "-F") {
+                if i + 1 >= args.len { fail("-F requires a framework search path"); }
+                i += 1;
+                linkOpts.frameworkPaths.append(args[i]);
+            } else if a.len > 2 and a[0] == '-' and a[1] == 'F' {
+                linkOpts.frameworkPaths.append(a[2..a.len]);
+            } else if slice.equal(a, "-o") {
+                if i + 1 >= args.len { fail("-o requires an output path"); }
+                i += 1;
+                outPath = args[i];
+            } else if slice.equal(a, "--time") {
+                showTiming = true;
+            } else if slice.equal(a, "--no-builtins") {
+                noBuiltins = true;
+            } else if slice.equal(a, "--code-model") {
+                if i + 1 >= args.len { fail("--code-model requires a value"); }
+                i += 1;
+                codeModel = llvm_target.parseCodeModel(args[i]) ?? fail(concat("invalid --code-model value '", concat(args[i], "' (expected: default, tiny, small, kernel, large)")));
+            } else if slice.equal(a, "--reloc-model") {
+                if i + 1 >= args.len { fail("--reloc-model requires a value"); }
+                i += 1;
+                relocModel = llvm_target.parseRelocModel(args[i]) ?? fail(concat("invalid --reloc-model value '", concat(args[i], "' (expected: static, pic)")));
+            } else if slice.equal(a, "--linker") {
+                if i + 1 >= args.len { fail("--linker requires a value"); }
+                i += 1;
+                linkOpts.linker = args[i];
+            } else if slice.equal(a, "--self-contained") {
+                linkOpts.selfContained = .on;
+            } else if slice.equal(a, "--no-self-contained") {
+                linkOpts.selfContained = .off;
+            } else if slice.equal(a, "--sysroot") {
+                if i + 1 >= args.len { fail("--sysroot requires a value"); }
+                i += 1;
+                if !imports.isDir(args[i]) { fail(concat("error: --sysroot '", concat(args[i], "' is not a directory"))); }
+                linkOpts.sysroot = args[i];
+            } else if slice.equal(a, "--linker-script") {
+                if i + 1 >= args.len { fail("--linker-script requires a path"); }
+                i += 1;
+                linkOpts.linkerScript = args[i];
+            } else if slice.equal(a, "--entry") {
+                if i + 1 >= args.len { fail("--entry requires a symbol"); }
+                i += 1;
+                linkOpts.entry = args[i];
+            } else if slice.equal(a, "--bundle") {
+                if i + 1 >= args.len { fail("--bundle requires a path (e.g. MyApp.app)"); }
+                i += 1;
+                buildFlags.bundlePath = args[i];
+            } else if slice.equal(a, "--apk") {
+                if i + 1 >= args.len { fail("--apk requires a path (e.g. out.apk)"); }
+                i += 1;
+                buildFlags.apkPath = args[i];
+            } else if slice.equal(a, "--manifest") {
+                if i + 1 >= args.len { fail("--manifest requires a path"); }
+                i += 1;
+                buildFlags.manifestPath = args[i];
+            } else if slice.equal(a, "--keystore") {
+                if i + 1 >= args.len { fail("--keystore requires a path"); }
+                i += 1;
+                buildFlags.keystorePath = args[i];
+            } else if slice.equal(a, "--bundle-id") {
+                if i + 1 >= args.len { fail("--bundle-id requires a value (e.g. co.swipelab.myapp)"); }
+                i += 1;
+                buildFlags.bundleId = args[i];
+            } else if slice.equal(a, "--app-version") {
+                if i + 1 >= args.len { fail("--app-version requires a value (e.g. 1.2.0)"); }
+                i += 1;
+                buildFlags.appVersion = args[i];
+            } else if slice.equal(a, "--build-number") {
+                if i + 1 >= args.len { fail("--build-number requires a value (e.g. 42)"); }
+                i += 1;
+                buildFlags.buildNumber = args[i];
+            } else if slice.equal(a, "--uses-non-exempt-encryption") {
+                i += 1;
+                if i < args.len and slice.equal(args[i], "true") {
+                    buildFlags.usesNonExemptEncryption = true;
+                } else if i < args.len and slice.equal(args[i], "false") {
+                    buildFlags.usesNonExemptEncryption = false;
+                } else {
+                    fail("--uses-non-exempt-encryption requires true or false");
+                }
+            } else if slice.equal(a, "--codesign-identity") {
+                if i + 1 >= args.len { fail("--codesign-identity requires a value"); }
+                i += 1;
+                buildFlags.codesignIdentity = args[i];
+            } else if slice.equal(a, "--provisioning-profile") {
+                if i + 1 >= args.len { fail("--provisioning-profile requires a path"); }
+                i += 1;
+                buildFlags.provisioningProfile = args[i];
+            } else if slice.equal(a, "--entitlements") {
+                // The bundler takes the entitlements of the provisioning profile.
+                if i + 1 >= args.len { fail("--entitlements requires a path"); }
+                i += 1;
+            } else if a.len > 0 and a[0] == '-' {
+                fail(concat("unknown option: ", a));
+            } else {
+                if inPath != null { fail("multiple input files are not supported"); }
+                inPath = a;
+            }
+            i += 1;
+        }
+
+        if emitObj and cmd != .build {
+            fail("--emit-obj is only supported for build and test");
+        }
+        if compileOnly and cmd != .build and cmd != .run {
+            fail("--compile-only is only supported for build and run");
+        }
+        // With no `--opt`, `build` compiles at `-O2`, and `--emit-obj` keeps its DWARF at `-O0`.
+        optFlag := rawOpt ?? (if cmd == .build and !emitObj then "-O2" else "-O0");
+
+        srcPath := inPath ?? fail("missing input .sx file");
+        if cmd == .run {
+            if rt := rawTarget {
+                if runTgt := llvm_target.resolve(rt) {
+                    if runTgt.arch == .wasm32 or runTgt.arch == .wasm64 {
+                        fail("error: 'run' is not supported for wasm targets. Use 'build' instead.");
+                    }
+                }
+            }
+        }
+
+        chosenBackend : Backend = .native;
+        if cmd == .emit_ll or cmd == .ir or cmd == .assembly {
+            chosenBackend = .llvm;
+        } else if cmd == .build_native {
+            chosenBackend = .native;
+        } else if cmd == .build or cmd == .run {
+            chosenBackend = chooseBackend(cmd, backend, arch, rawTarget);
+        }
+
+        usesLlvm := cmd == .emit_ll or cmd == .ir or cmd == .assembly or ((cmd == .build or cmd == .run) and chosenBackend == .llvm);
+        chosenArch : Arch = .arm64;
+        tripleStr := rawTarget ?? llvm_target.hostDefaultTriple();
+        namedNative := false;
+        if cmd == .ir_dump or cmd == .ir_bin {
+            if b := backend { namedNative = b == .native; }
+            if rawTarget == null {
+                if a := arch {
+                    tripleStr = archTriple(a);
+                    namedNative = true;
+                }
+            }
+        } else if !usesLlvm {
+            chosenArch = if cmd == .build_native then arch ?? fail("build-native requires --arch <arm64|x86_64>") else arch ?? hostNativeArch();
+            tripleStr = archTriple(chosenArch);
+            namedNative = cmd == .build_native or backend != null or arch != null;
+        }
+        tgt := resolveTarget(tripleStr, rawCpu, rawFeatures, tmpSeq);
+        defer tgt.deinit();
+        tgt.noBuiltins = noBuiltins;
+        tgt.codeModel = codeModel;
+        tgt.relocModel = relocModel;
+        tgt.sysroot = linkOpts.sysroot;
+        if !llvm_target.takesCodeModel(tgt.os, tgt.arch, codeModel, relocModel) {
+            if llvm_target.takesCodeModel(tgt.os, tgt.arch, codeModel, .static) {
+                fail(concat("error: --code-model ", concat(llvm_target.codeModelName(codeModel), concat(" on the target '", concat(tgt.triple, "' takes --reloc-model static")))));
+            }
+            fail(concat("error: --code-model ", concat(llvm_target.codeModelName(codeModel), concat(" is not a code model of the target '", concat(tgt.triple, "'")))));
+        }
+        // The `zig` that links the program, chosen before the imports load: the
+        // `@import c` headers parse against the libc of that link.
+        linkZig : ?string = null;
+        if (cmd == .build and chosenBackend == .llvm and !compileOnly) or cmd == .run {
+            linkZig = selectZigLinker(*linkOpts, *tgt, exePath);
+        }
+        impTarget := imports.targetFromLlvm(*tgt);
+        impTarget.zigLibc = zigLibcFor(linkZig, *tgt, rawTarget != null);
+        // A native target that `build-native`, `--arch` or `--backend native` names records no
+        // error trace: the native backend links no trace runtime. A `run` that picks the native
+        // backend itself records error traces, and goes to LLVM when the program needs that runtime.
+        if !namedNative {
+            impTarget.errorTraces = !llvm_target.isFreestanding(*tgt) and isDebugOpt(optFlag);
+        }
+        impTarget.safety = isDebugOpt(optFlag);
+
+        timer := Timing.init(showTiming and cmd == .build);
+        defer timer.deinit();
+        loadRes := if cmd == .build and chosenBackend == .llvm and !compileOnly then imports.loadForBuild(srcPath, impTarget, exePath) else imports.load(srcPath, impTarget, exePath);
+        graph := imports.ProgramGraph{ target = impTarget };
+        match loadRes {
+            case .ok: |g| { graph = g; }
+            case .err: |msg| failCompilation(msg);
+        }
+        timer.record("imports");
+
+        timer.mark();
+        low := lowerForCli(*graph);
+        if cmd == .ir_bin or cmd == .ir_dump {
+            flushWarnings(*graph);
+        }
+
+        bytes := ir_ser.encodeModule(low.irMod);
+        defer bytes.deinit();
+        decoded := decodeEncodedIr(bytes.items);
+        timer.record("lower");
+
+        if cmd == .ir_bin {
+            if dst := outPath {
+                fs.writeFile(dst, bytes.items) catch fail(concat("cannot write ", dst));
+            } else {
+                writeStdout(bytes.items);
+            }
+            return;
+        }
+
+        if cmd == .ir_dump {
+            txt := ir_print.printModule(*decoded);
+            defer mem.free(context.allocator, txt);
+            writeStdout(txt);
+            return;
+        }
+
+        if cmd == .ir {
+            dbg := buildDebugContext(*graph, *low, optFlag);
+            defer dbg.deinit();
+            llText := optimizeLl(compileToLl(*decoded, *tgt, *dbg), optFlag, tmpSeq);
+            flushWarnings(*graph);
+            writeStdout(llText);
+            return;
+        }
+
+        if cmd == .emit_ll {
+            dstPath := outPath ?? fail("missing -o <output> path");
+            dbg := buildDebugContext(*graph, *low, optFlag);
+            defer dbg.deinit();
+            llText := optimizeLl(compileToLl(*decoded, *tgt, *dbg), optFlag, tmpSeq);
+            flushWarnings(*graph);
+            fs.writeFile(dstPath, llText) catch fail(concat("cannot write ", dstPath));
+            return;
+        }
+
+        if cmd == .assembly {
+            ownedAsmOut : ?string = null;
+            asmOut := outPath ?? {
+                base := deriveOutputName(srcPath);
+                d := concat(base, ".s");
+                mem.free(context.allocator, base);
+                ownedAsmOut = d;
+                d
+            };
+            defer {
+                if o := ownedAsmOut { mem.free(context.allocator, o); }
+            }
+            dbg := buildDebugContext(*graph, *low, optFlag);
+            defer dbg.deinit();
+            if errMsg := compileLlToObj(*decoded, *tgt, *dbg, rawTarget != null, optFlag, asmOut, true, tmpSeq) {
+                fail(errMsg);
+            }
+            flushWarnings(*graph);
+            writeStderr(concat("emitted: ", concat(asmOut, "\n")));
+            return;
+        }
+
+        if cmd == .build_native {
+            dstPath := outPath ?? fail("missing -o <output> path");
+            runNativeBuild(*decoded, *graph, *low, chosenArch, dstPath, impTarget.triple, *linkOpts, tmpSeq);
+            flushWarnings(*graph);
+            return;
+        }
+
+        if cmd == .build {
+            if compileOnly {
+                if chosenBackend == .native {
+                    fail("native backend does not support --compile-only; use --backend llvm");
+                }
+                allUnits := List(cimport.CImportUnit).withCapacity(graph.cImportUnits.len + 3);
+                ownedShimPaths := List(string).withCapacity(3);
+                buildCompileUnits(*graph, *decoded, tgt.os, *allUnits, *ownedShimPaths);
+                firstCSrc : ?string = null;
+                ui : i64 = 0;
+                while ui < allUnits.len {
+                    if allUnits.items[ui].sources.len > 0 {
+                        firstCSrc = mem.clone(context.allocator, allUnits.items[ui].sources.items[0]);
+                        break;
+                    }
+                    ui += 1;
+                }
+                freeShimCompileUnits(graph.cImportUnits.len, *allUnits, *ownedShimPaths);
+                if csrc := firstCSrc {
+                    msg := concat("--compile-only writes the object of the sx code alone, and the program compiles the C source '", concat(csrc, "'"));
+                    mem.free(context.allocator, csrc);
+                    fail(msg);
+                }
+                ownedObjOut : ?string = null;
+                objOut := outPath ?? {
+                    base := deriveOutputName(srcPath);
+                    d := concat(base, ".o");
+                    mem.free(context.allocator, base);
+                    ownedObjOut = d;
+                    d
+                };
+                defer {
+                    if o := ownedObjOut { mem.free(context.allocator, o); }
+                }
+                ensureParentDir(objOut);
+                dbg := buildDebugContext(*graph, *low, optFlag);
+                defer dbg.deinit();
+                timer.mark();
+                if errMsg := compileLlToObj(*decoded, *tgt, *dbg, rawTarget != null, optFlag, objOut, false, tmpSeq) {
+                    fail(errMsg);
+                }
+                timer.record("emit");
+                timer.printAll();
+                flushWarnings(*graph);
+                writeStderr(concat("compiled: ", concat(objOut, "\n")));
+                return;
+            }
+
+            ownedOut : ?string = null;
+            dstPath := outPath ?? {
+                if boOut := low.ctx.getBuildOptString("outputPath") {
+                    boOut
+                } else {
+                    base := deriveOutputName(srcPath);
+                    d := base;
+                    if tgt.isEmscripten {
+                        d = concat(base, ".html");
+                        mem.free(context.allocator, base);
+                    } else if tgt.os == .uefi {
+                        d = concat(base, ".efi");
+                        mem.free(context.allocator, base);
+                    }
+                    ownedOut = d;
+                    d
+                }
+            };
+            defer {
+                if o := ownedOut { mem.free(context.allocator, o); }
+            }
+            writeBuildFlags(low.ctx, *buildFlags, *linkOpts);
+            tgt.macosBundle = tgt.os == .macos and low.ctx.getBuildOptString("bundlePath") != null;
+            if chosenBackend == .native {
+                if emitObj {
+                    fail("native backend does not support --emit-obj; use --backend llvm");
+                }
+                runNativeBuild(*decoded, *graph, *low, chosenArch, dstPath, impTarget.triple, *linkOpts, tmpSeq);
+                flushWarnings(*graph);
+                return;
+            }
+            ensureParentDir(dstPath);
+
+            setup := LinkSetup{
+                linker = linkOpts.linker,
+                linkerScript = getBuildOptOptionalString(low.ctx, "linkerScript"),
+                entry = getBuildOptOptionalString(low.ctx, "entry"),
+                zigPath = linkZig,
+            };
+            if shell := low.ctx.getBuildOptString("wasmShell") {
+                setup.wasmShell = shell;
+            } else {
+                setup.wasmShell = resolveStdlibFile(*graph, "modules/platform/wasm_shell.html");
+            }
+
+            timer.mark();
+            allUnits := List(cimport.CImportUnit).withCapacity(graph.cImportUnits.len + 3);
+            ownedShimPaths := List(string).withCapacity(3);
+            buildCompileUnits(*graph, *decoded, tgt.os, *allUnits, *ownedShimPaths);
+            cRes := cimport.compileSourcesForLink(allUnits.items, *tgt, rawTarget != null, graph.target.zigLibc, linkOpts.linker, optFlag, useCache, tmpSeq);
+            freeShimCompileUnits(graph.cImportUnits.len, *allUnits, *ownedShimPaths);
+            timer.record("c-import");
+
+            compiledC := cimport.CompiledObjects{};
+            match cRes {
+                case .ok: |objs| { compiledC = objs; }
+                case .err: |msg| { fail(msg); }
+            }
+
+            keepObjPath : ?string = if emitObj then concat(dstPath, ".o") else null;
+            defer {
+                if kp := keepObjPath { mem.free(context.allocator, kp); }
+            }
+
+            dbg := buildDebugContext(*graph, *low, optFlag);
+            defer dbg.deinit();
+
+            hookCtx := LlvmBuildHooksCtx{
+                decoded = *decoded,
+                tgt = tgt,
+                dbg = *dbg,
+                explicitTarget = rawTarget != null,
+                optFlag = optFlag,
+                linkOpts = *linkOpts,
+                hasCpp = compiledC.hasCpp,
+                emitObjPath = keepObjPath,
+                setup = *setup,
+                semaCtx = low.ctx,
+                tmpSeq = tmpSeq,
+            };
+
+            hooks := sema_ctx.BuildHooks{
+                ctx = @reinterpret(*void, *hookCtx),
+                emitObject = llvmEmitObjectHook,
+                link = llvmLinkHook,
+            };
+            timer.mark();
+            postErr := runPostLinkWithSizedStack(*low, dstPath, dstPath, tgt.triple, compiledC.objPaths.items, hooks, true);
+            cimport.cleanupObjects(*hookCtx.emittedObjs);
+            cimport.cleanupCompiledObjects(*compiledC);
+            flushWarnings(*graph);
+            if errMsg := postErr {
+                cimport.removeFile(dstPath);
+                fail(errMsg);
+            }
+            timer.record("link");
+            if tgt.isEmscripten { postProcessWasmHtml(dstPath); }
+            timer.printAll();
+            writeStderr(concat("compiled: ", concat(dstPath, "\n")));
+            if kp := keepObjPath {
+                writeStderr(concat("debug object kept: ", concat(kp, " (DWARF; run lldb/gdb from the project root)\n")));
+            }
+            return;
+        }
+
+        runSetup := LinkSetup{
+            linker = linkOpts.linker,
+            linkerScript = linkOpts.linkerScript,
+            entry = linkOpts.entry,
+            zigPath = linkZig,
+        };
+        tmpBin := cimport.nextTempPath("run", tmpSeq);
+        emitExecutable(
+            *decoded,
+            *graph,
+            *low,
+            chosenBackend,
+            backend != null or arch != null,
+            chosenArch,
+            *tgt,
+            rawTarget != null,
+            optFlag,
+            useCache,
+            false,
+            *linkOpts,
+            *runSetup,
+            tmpBin,
+            null,
+            tmpSeq,
+        );
+        flushWarnings(*graph);
+        if compileOnly {
+            cimport.removeFile(tmpBin);
+            mem.free(context.allocator, tmpBin);
+            return;
+        }
+        // On stdout, the stream of the `@run` output that the compile printed.
+        if low.syms.entryHasTopLevelRun() {
+            writeStdout("--- build done ---\n");
+        }
+
+        childArgv := List(string).withCapacity(runArgs.len + 1);
+        childArgv.append(tmpBin);
+        ri : i64 = 0;
+        while ri < runArgs.len {
+            childArgv.append(runArgs.items[ri]);
+            ri += 1;
+        }
+
+        st := runSubprocessStatus(tmpBin, childArgv.items);
+        childArgv.deinit();
+        cimport.removeFile(tmpBin);
+        mem.free(context.allocator, tmpBin);
+
+        match st {
+            case .exited: |code| process.exit(code);
+            case .signaled: |sig| endOnSignal(sig);
+            case .spawn_err: fail("failed to spawn compiled executable");
+            case .wait_err: fail("failed waiting for compiled executable");
+        }
+    }
+
+    runMain :: () {
+        args := cli.osArgs();
+        defer mem.free(context.allocator, args);
+        tmpSeq : i64 = 0;
+        dispatchCommand(args, false, *tmpSeq);
+    }
+}

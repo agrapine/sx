@@ -158,7 +158,7 @@ pub const TypeLowering = struct {
                 break :blk c.LLVMStructTypeInContext(self.e.context, &field_types, 2, 0);
             },
             .optional => |opt| switch (self.e.ir_mod.types.optionalShape(opt.child)) {
-                .pointer_word => self.toLLVMType(opt.child),
+                .pointer_word, .slice => self.toLLVMType(opt.child),
                 .high_bit => self.intLLVMType(@intCast(self.e.ir_mod.types.typeSizeBytes(opt.child) * 8)),
                 .flag => blk: {
                     var field_types: [2]c.LLVMTypeRef = .{

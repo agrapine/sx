@@ -130,7 +130,10 @@ pub fn runCommand(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]co
                 std.debug.print("error: --sysroot requires a value\n", .{});
                 std.process.exit(1);
             }
-            target_config.sysroot = args[i];
+            target_config.setSysroot(io, args[i]) catch {
+                std.debug.print("error: --sysroot '{s}' is not a directory\n", .{args[i]});
+                std.process.exit(1);
+            };
         } else if (std.mem.eql(u8, arg, "--bundle")) {
             i += 1;
             if (i >= args.len) {
@@ -325,7 +328,9 @@ pub fn runCommand(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]co
     } else if (std.mem.eql(u8, command, "ir")) {
         emitIR(allocator, io, path, target_config, stdlib_paths) catch std.process.exit(1);
     } else if (std.mem.eql(u8, command, "ir-dump")) {
-        dumpSxIR(allocator, io, path, target_config, stdlib_paths) catch std.process.exit(1);
+        dumpSir(allocator, io, path, target_config, stdlib_paths) catch std.process.exit(1);
+    } else if (std.mem.eql(u8, command, "ir-bin")) {
+        dumpSirBin(allocator, io, path, target_config, stdlib_paths) catch std.process.exit(1);
     } else if (std.mem.eql(u8, command, "asm")) {
         emitAsm(allocator, io, path, target_config, stdlib_paths) catch std.process.exit(1);
     } else if (std.mem.eql(u8, command, "run")) {
@@ -740,7 +745,7 @@ fn compilePipeline(allocator: std.mem.Allocator, io: std.Io, input_path: []const
     return comp;
 }
 
-fn dumpSxIR(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, target_config: sx.target.TargetConfig, stdlib_paths: []const []const u8) !void {
+fn dumpSir(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, target_config: sx.target.TargetConfig, stdlib_paths: []const []const u8) !void {
     const source = try readSource(allocator, io, input_path);
     var comp = sx.core.Compilation.init(allocator, io, input_path, source, target_config, stdlib_paths);
     defer comp.deinit();
@@ -768,6 +773,47 @@ fn dumpSxIR(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, ta
     // Emit to stdout (fd 1), not stderr: `ir-dump` is a data-emitting command
     // meant to be piped/redirected. Matches `sx ir`'s stdout routing.
     _ = std.c.write(1, result.items.ptr, result.items.len);
+}
+
+fn dumpSirBin(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, target_config: sx.target.TargetConfig, stdlib_paths: []const []const u8) !void {
+    const source = try readSource(allocator, io, input_path);
+    var comp = sx.core.Compilation.init(allocator, io, input_path, source, target_config, stdlib_paths);
+    defer comp.deinit();
+
+    comp.parse() catch {
+        comp.renderDiagnostics();
+        return error.CompileError;
+    };
+    comp.resolveImports() catch {
+        comp.renderDiagnostics();
+        return error.CompileError;
+    };
+
+    var ir_module = comp.lowerToIR() catch {
+        comp.renderDiagnostics();
+        return error.CompileError;
+    };
+    defer ir_module.deinit();
+    comp.renderDiagnostics();
+
+    const bytes = sx.ir.serialize.encodeModule(allocator, &ir_module, .{
+        .import_sources = &comp.import_sources,
+        .main_file = input_path,
+    }) catch return error.CompileError;
+    defer allocator.free(bytes);
+
+    if (target_config.output_path) |out_path| {
+        const out_file = try std.Io.Dir.createFile(.cwd(), io, out_path, .{});
+        defer out_file.close(io);
+        try out_file.writeStreamingAll(io, bytes);
+    } else {
+        var written: usize = 0;
+        while (written < bytes.len) {
+            const rc = std.c.write(1, bytes[written..].ptr, bytes.len - written);
+            if (rc <= 0) return error.CompileError;
+            written += @intCast(rc);
+        }
+    }
 }
 
 fn emitIR(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, target_config: sx.target.TargetConfig, stdlib_paths: []const []const u8) !void {
@@ -925,6 +971,22 @@ fn compileWithTimer(allocator: std.mem.Allocator, io: std.Io, input_path: []cons
     _ = try emitAndLinkCompilation(allocator, io, &comp, output_path, target_config, timer, false);
 }
 
+/// Write each `@BuildOptions` field that a build flag gives over the value
+/// `@run` set. A field whose flag is absent keeps the `@run` value.
+fn writeBuildFlags(allocator: std.mem.Allocator, bc: *sx.ir.compiler_hooks.BuildConfig, table: *const sx.ir.TypeTable, cfg: sx.target.TargetConfig) !void {
+    if (cfg.bundle_path orelse cfg.apk_path) |v| try bc.setString(allocator, table, "bundlePath", v);
+    if (cfg.bundle_id) |v| try bc.setString(allocator, table, "bundleId", v);
+    if (cfg.app_version) |v| try bc.setString(allocator, table, "appVersion", v);
+    if (cfg.build_number) |v| try bc.setString(allocator, table, "buildNumber", v);
+    if (cfg.uses_non_exempt_encryption) |v| try bc.setOptionalBool(allocator, table, "usesNonExemptEncryption", v);
+    if (cfg.codesign_identity) |v| try bc.setString(allocator, table, "codesignIdentity", v);
+    if (cfg.provisioning_profile) |v| try bc.setString(allocator, table, "provisioningProfile", v);
+    if (cfg.manifest_path) |v| try bc.setString(allocator, table, "manifestPath", v);
+    if (cfg.keystore_path) |v| try bc.setString(allocator, table, "keystorePath", v);
+    if (cfg.linker_script) |v| try bc.setString(allocator, table, "linkerScript", v);
+    if (cfg.entry) |v| try bc.setString(allocator, table, "entry", v);
+}
+
 /// Emit object(s), compile C imports, and invoke the sx build driver
 /// (`defaultPipeline` or `@onBuild`) to link a codegen'd `Compilation` into
 /// `output_path`. Returns the resolved final output path.
@@ -993,15 +1055,9 @@ pub fn emitAndLinkCompilation(
         merged_config.wasm_shell_path = shell;
     }
 
-    // `--linker-script` and `--entry` fill the `@BuildOptions` fields that
-    // `@run` left null. The link takes the fields, else the flags when the
-    // program has no `@BuildOptions`.
-    if (comp.ir_module) |mod| {
-        try mod.build_config.setOptionalStringIfNull(allocator, &mod.types, "linkerScript", target_config.linker_script);
-        try mod.build_config.setOptionalStringIfNull(allocator, &mod.types, "entry", target_config.entry);
-    }
-    merged_config.linker_script = comp.getBuildOptionalString("linkerScript") orelse target_config.linker_script;
-    merged_config.entry = comp.getBuildOptionalString("entry") orelse target_config.entry;
+    if (comp.ir_module) |mod| try writeBuildFlags(allocator, &mod.build_config, &mod.types, target_config);
+    merged_config.linker_script = target_config.linker_script orelse comp.getBuildOptionalString("linkerScript");
+    merged_config.entry = target_config.entry orelse comp.getBuildOptionalString("entry");
 
     // Ensure output directory exists
     if (std.mem.lastIndexOfScalar(u8, final_output, '/')) |sep| {
@@ -1037,22 +1093,14 @@ pub fn emitAndLinkCompilation(
         .link = BuildHooksCtx.link,
     };
 
-    // The `@BuildOptions` snapshot the post-link callback reads: the linked
-    // binary's path, the target facts, and the CLI bundle flags (which fill a
-    // field the `@run` configuration left unset), so the sx bundler has one
-    // state to read.
+    // The `@BuildOptions` snapshot the post-link callback reads: the build
+    // flags, the linked binary's path and the target facts, so the sx bundler
+    // has one state to read.
     if (comp.ir_module) |mod| {
         const table = &mod.types;
         const bc = &mod.build_config;
         try bc.setString(allocator, table, "binaryPath", final_output);
         bc.build_hooks = &build_hooks;
-        try bc.setStringIfUnset(allocator, table, "bundlePath", merged_config.bundle_path orelse merged_config.apk_path);
-        try bc.setStringIfUnset(allocator, table, "bundleId", merged_config.bundle_id);
-        try bc.setOptionalStringIfNull(allocator, table, "appVersion", merged_config.app_version);
-        try bc.setOptionalStringIfNull(allocator, table, "buildNumber", merged_config.build_number);
-        try bc.setOptionalBoolIfNull(allocator, table, "usesNonExemptEncryption", merged_config.uses_non_exempt_encryption);
-        try bc.setStringIfUnset(allocator, table, "codesignIdentity", merged_config.codesign_identity);
-        try bc.setStringIfUnset(allocator, table, "provisioningProfile", merged_config.provisioning_profile);
         // Target triple + framework lists drive the sx bundler's per-platform
         // branching (iOS device vs simulator vs macOS) and `Frameworks/`
         // embedding. A host build (no `--target`) exposes the HOST triple so the
@@ -1069,8 +1117,6 @@ pub fn emitAndLinkCompilation(
         bc.link_libraries = try linkLibraries(allocator, libs, comp.ir_module.?);
         try bc.setString(allocator, table, "outputPath", final_output);
         bc.merged_link_flags = merged_config.extra_link_flags;
-        try bc.setStringIfUnset(allocator, table, "manifestPath", merged_config.manifest_path);
-        try bc.setStringIfUnset(allocator, table, "keystorePath", merged_config.keystore_path);
         // sx-defined `@JniClass` decls flow from the compiler's lowering
         // pass — pre-rendered Java sources + the runtime_path for each.
         const jni_decls = comp.getJniClassEmissions();

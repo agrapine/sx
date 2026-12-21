@@ -36,13 +36,8 @@ const ObjcEncodingStack = struct {
     }
 };
 
-/// `assign` is the default for primitives (direct store, no ARC ops);
-/// `strong` is the default for pointer-to-object types (retain on
-/// assign, release on dealloc); `weak` and `copy` are explicit. The
-/// helper rejects ambiguous combinations loudly per the silent-error
-/// budget — `*void` requires explicit modifier, `weak` requires an
-/// object-pointer slot.
-const ObjcPropertyKind = enum {
+/// ARC ownership semantics for a `@ObjcProperty` field.
+pub const ObjcPropertyKind = enum {
     assign, // primitives or explicitly opted-out object slots
     strong, // default for *<ObjC-class> — retain on assign, release on dealloc
     weak, // objc_storeWeak / objc_loadWeakRetained — auto-nilling
@@ -349,95 +344,74 @@ pub const ObjcLowering = struct {
         return fcd.runtime == .objc_class or fcd.runtime == .objc_protocol;
     }
 
-    /// Resolve a `@ObjcProperty(...)` field's ARC kind. Loud at compile time
-    /// for known footguns:
-    ///   - unknown modifier name (typo) → diagnostic
-    ///   - `weak` on a non-object field type → diagnostic
-    ///   - `strong` (explicit or defaulted) on `*void` (ambiguous: Obj-C
-    ///     object vs raw memory) → require explicit modifier
-    pub fn objcPropertyKind(self: ObjcLowering, field: ast.RuntimeFieldDecl) ObjcPropertyKind {
-        // Survey the modifier list.
+    /// Resolve a `@ObjcProperty(...)` field's ARC kind, or return `null` after
+    /// recording a diagnostic when the modifier set or type is invalid.
+    pub fn objcPropertyKind(self: ObjcLowering, field: ast.RuntimeFieldDecl) ?ObjcPropertyKind {
+        const span = field.field_type.span;
         var has_strong = false;
         var has_weak = false;
         var has_copy = false;
         var has_assign = false;
+        var invalid = false;
         for (field.property_modifiers) |mod| {
-            if (std.mem.eql(u8, mod, "strong")) has_strong = true else if (std.mem.eql(u8, mod, "weak")) has_weak = true else if (std.mem.eql(u8, mod, "copy")) has_copy = true else if (std.mem.eql(u8, mod, "assign")) has_assign = true else if (std.mem.eql(u8, mod, "readonly")) {
-                // Orthogonal to ARC kind — no-op here.
+            if (std.mem.eql(u8, mod, "strong")) has_strong = true else if (std.mem.eql(u8, mod, "weak")) has_weak = true else if (std.mem.eql(u8, mod, "copy")) has_copy = true else if (std.mem.eql(u8, mod, "assign")) has_assign = true else if (std.mem.eql(u8, mod, "readonly") or std.mem.eql(u8, mod, "readwrite")) {
+                // Orthogonal to ARC kind.
             } else if (std.mem.eql(u8, mod, "nonatomic") or std.mem.eql(u8, mod, "atomic")) {
-                // Atomicity — recorded for the property attribute string;
-                // doesn't affect the ARC kind.
-            } else if (std.mem.startsWith(u8, mod, "getter(") or std.mem.startsWith(u8, mod, "setter(")) {
-                // Selector overrides — handled elsewhere.
+                // Atomicity does not affect ARC kind.
+            } else if (std.mem.eql(u8, mod, "getter") or std.mem.eql(u8, mod, "setter")) {
+                // Selector overrides do not affect ARC kind.
             } else {
+                invalid = true;
                 if (self.l.diagnostics) |d| {
-                    const span = ast.Span{ .start = 0, .end = 0 };
-                    d.addFmt(.err, span, "unknown @ObjcProperty modifier '{s}' on field '{s}' — expected one of: strong, weak, copy, assign, readonly, nonatomic, atomic, getter(\"...\"), setter(\"...\")", .{ mod, field.name });
+                    d.addFmt(.err, span, "unknown @ObjcProperty modifier '{s}' on field '{s}' — expected one of: strong, weak, copy, assign, readonly, readwrite, nonatomic, atomic, getter, setter", .{ mod, field.name });
                 }
             }
         }
 
-        // Mutually-exclusive ARC modifiers — at most one.
         const explicit_count: u32 =
             (@as(u32, if (has_strong) 1 else 0)) +
             (@as(u32, if (has_weak) 1 else 0)) +
             (@as(u32, if (has_copy) 1 else 0)) +
             (@as(u32, if (has_assign) 1 else 0));
         if (explicit_count > 1) {
+            invalid = true;
             if (self.l.diagnostics) |d| {
-                const span = ast.Span{ .start = 0, .end = 0 };
-                d.addFmt(.err, span, "conflicting @ObjcProperty modifiers on field '{s}' — strong/weak/copy/assign are mutually exclusive", .{field.name});
+                d.addFmt(.err, span, "conflicting @ObjcProperty modifiers on field '{s}' — strong, weak, copy, and assign are mutually exclusive", .{field.name});
             }
         }
+        if (invalid) return null;
 
-        // Resolve the field's type to decide defaults + validate.
         const field_ty = self.l.resolveType(field.field_type);
+        if (field_ty == .unresolved) return null;
+
         const is_pointer = !field_ty.isBuiltin() and self.l.module.types.get(field_ty) == .pointer;
-        const is_object_ptr = is_pointer and blk: {
+        const is_void_ptr = is_pointer and self.l.module.types.get(field_ty).pointer.pointee == .void;
+        const is_object_ptr = is_pointer and !is_void_ptr and blk: {
             const pointee = self.l.module.types.get(field_ty).pointer.pointee;
-            // `*void` is NOT considered an object pointer — ambiguous.
-            if (pointee == .void) break :blk false;
-            // `*T` where T is a runtime-class struct (Obj-C class).
             const fcd = self.l.program_index.runtimeClassOf(pointee) orelse break :blk false;
             break :blk fcd.runtime == .objc_class or fcd.runtime == .objc_protocol;
         };
+        const allows_arc = is_object_ptr or is_void_ptr;
 
-        // `weak` requires an object pointer — `weak i32` is meaningless and
-        // would invoke objc_storeWeak on a non-object slot.
-        if (has_weak and !is_object_ptr) {
+        if ((has_weak or has_copy or has_strong) and !allows_arc) {
             if (self.l.diagnostics) |d| {
-                const span = ast.Span{ .start = 0, .end = 0 };
-                d.addFmt(.err, span, "@ObjcProperty(weak) on field '{s}' requires a pointer-to-Obj-C-class type; got '{s}'", .{ field.name, self.l.formatTypeName(field_ty) });
+                const mod_name = if (has_weak) "weak" else if (has_copy) "copy" else "strong";
+                d.addFmt(.err, span, "@ObjcProperty ownership '{s}' on field '{s}' requires an Obj-C object pointer type, got '{s}'", .{ mod_name, field.name, self.l.formatTypeName(field_ty) });
             }
+            return null;
         }
 
-        // `copy` requires an object pointer — `copy i32` makes no sense.
-        if (has_copy and !is_object_ptr) {
+        if (is_void_ptr and explicit_count == 0) {
             if (self.l.diagnostics) |d| {
-                const span = ast.Span{ .start = 0, .end = 0 };
-                d.addFmt(.err, span, "@ObjcProperty(copy) on field '{s}' requires a pointer-to-Obj-C-class type (typically NSString or NSArray)", .{field.name});
+                d.addFmt(.err, span, "@ObjcProperty on field '{s}' of type '*void' is ambiguous — specify ownership = strong, weak, copy, or assign explicitly", .{field.name});
             }
+            return null;
         }
 
-        // `*void` is ambiguous (Obj-C object vs raw memory): require explicit
-        // modifier so the user opts into ARC semantics consciously.
-        if (is_pointer) {
-            const pointee = self.l.module.types.get(field_ty).pointer.pointee;
-            if (pointee == .void and explicit_count == 0) {
-                if (self.l.diagnostics) |d| {
-                    const span = ast.Span{ .start = 0, .end = 0 };
-                    d.addFmt(.err, span, "@ObjcProperty on field '{s}' of type '*void' is ambiguous — specify `@ObjcProperty(strong|weak|copy|assign)` explicitly (Obj-C object vs raw memory)", .{field.name});
-                }
-                return .assign; // assume safe default to keep compilation going
-            }
-        }
-
-        // Apply explicit modifier or default.
         if (has_weak) return .weak;
         if (has_copy) return .copy;
         if (has_strong) return .strong;
         if (has_assign) return .assign;
-        // Default: object pointers → strong; everything else → assign.
         return if (is_object_ptr) .strong else .assign;
     }
 };

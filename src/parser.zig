@@ -103,6 +103,9 @@ pub const Parser = struct {
     /// False while parsing the target type of `as` / `as?`: there a `/` after
     /// a `$T` binder is division, not a bound list (`x as $T / 2`).
     allow_type_bounds: bool = true,
+    /// A `|` after a bound opens its next alternative; false where `|` closes
+    /// a closure literal's parameter list.
+    allow_bound_alternatives: bool = true,
 
     /// Lexes `source` and owns the resulting list from `allocator`.
     pub fn init(allocator: std.mem.Allocator, source: [:0]const u8) error{OutOfMemory}!Parser {
@@ -220,7 +223,7 @@ pub const Parser = struct {
             if (self.peekNext() == .kw_if) {
                 self.advance(); // skip 'inline'
                 const expr = try self.parseIfExpr(.bit_or, .module);
-                expr.data.if_expr.is_comptime = true;
+                markComptimeIfChain(expr);
                 return expr;
             }
             if (self.peekNext() == .kw_match) {
@@ -870,7 +873,7 @@ pub const Parser = struct {
             return try self.createNode(start, .{ .pointer_type_expr = .{ .pointee_type = pointee_type } });
         }
 
-        // `[N]T`, `[]T`, `[*]T` and each one's `:X`-terminated form.
+        // `[N]T`, `[_]T`, `[]T`, `[*]T` and each one's `:X`-terminated form.
         if (self.tokens.tag(self.tok) == .l_bracket) {
             self.advance(); // skip '['
             if (self.tokens.tag(self.tok) == .colon) {
@@ -890,6 +893,17 @@ pub const Parser = struct {
                 try self.expect(.r_bracket);
                 const elem_type = try self.parseTypeExpr();
                 return try self.createNode(start, .{ .many_pointer_type_expr = .{ .element_type = elem_type, .sentinel = sentinel } });
+            }
+            if (self.tokens.tag(self.tok) == .identifier and
+                !self.tokens.flagsOf(self.tok).is_raw and
+                std.mem.eql(u8, self.tokens.slice(self.tok), "_") and
+                (self.peekNext() == .r_bracket or self.peekNext() == .colon))
+            {
+                self.advance(); // skip '_'
+                const sentinel = if (self.tokens.tag(self.tok) == .colon) try self.parseTypeSentinel() else null;
+                try self.expect(.r_bracket);
+                const elem_type = try self.parseTypeExpr();
+                return try self.createNode(start, .{ .array_type_expr = .{ .length = null, .element_type = elem_type, .sentinel = sentinel } });
             }
             const len_node = try self.parseExpr();
             const sentinel = if (self.tokens.tag(self.tok) == .colon) try self.parseTypeSentinel() else null;
@@ -1223,9 +1237,32 @@ pub const Parser = struct {
         var bounds = std.ArrayList(*Node).empty;
         while (self.tokens.tag(self.tok) == .slash) {
             self.advance(); // skip '/'
-            try bounds.append(self.allocator, try self.parseBoundExpr());
+            try bounds.append(self.allocator, try self.parseBoundAlternatives());
         }
         return try bounds.toOwnedSlice(self.allocator);
+    }
+
+    /// One bound, or `Alt ('|' Alt)+`: alternatives the binder satisfies one
+    /// of. An alternative is a bound head or any type expression, so it may
+    /// introduce a binder (`$R`) or be a result list (`(R, !$E)`).
+    fn parseBoundAlternatives(self: *Parser) anyerror!*Node {
+        const start = self.tokens.start(self.tok);
+        if (!self.allow_bound_alternatives) return self.parseBoundExpr();
+        const tag = self.tokens.tag(self.tok);
+        const opens_type = tag == .dollar or tag == .l_bracket or tag == .question or tag == .star or
+            (tag == .l_paren and self.tagAfterParenGroup() == .pipe);
+        const first = if (opens_type) try self.parseTypeExpr() else try self.parseBoundExpr();
+        if (self.tokens.tag(self.tok) != .pipe) {
+            if (opens_type) return self.failAt(first.span, "a bound alternative is followed by '|' and another alternative");
+            return first;
+        }
+        var alternatives = std.ArrayList(*Node).empty;
+        try alternatives.append(self.allocator, first);
+        while (self.tokens.tag(self.tok) == .pipe) {
+            self.advance(); // skip '|'
+            try alternatives.append(self.allocator, try self.parseTypeExpr());
+        }
+        return try self.createNode(start, .{ .bound_alternatives = .{ .alternatives = try alternatives.toOwnedSlice(self.allocator) } });
     }
 
     /// One generic bound (specs: Generic bounds):
@@ -2262,22 +2299,29 @@ pub const Parser = struct {
         return sel;
     }
 
-    fn parseJniMethodNote(self: *Parser) ![]const u8 {
+    const JniMethodNote = struct {
+        descriptor: ?[]const u8 = null,
+        annotation: ?[]const u8 = null,
+    };
+
+    fn parseJniMethodNote(self: *Parser) !JniMethodNote {
         self.advance(); // skip @JniMethod
         try self.expect(.l_paren);
-        if (self.tokens.tag(self.tok) != .identifier or !std.mem.eql(u8, self.tokens.slice(self.tok), "descriptor")) {
-            return self.fail("expected 'descriptor =' after '@JniMethod('");
+        const key = if (self.tokens.tag(self.tok) == .identifier) self.tokens.slice(self.tok) else "";
+        const is_descriptor = std.mem.eql(u8, key, "descriptor");
+        if (!is_descriptor and !std.mem.eql(u8, key, "annotation")) {
+            return self.fail("expected 'descriptor =' or 'annotation =' after '@JniMethod('");
         }
         self.advance();
         try self.expect(.equal);
         if (self.tokens.tag(self.tok) != .string_literal) {
-            return self.fail("expected string literal after 'descriptor ='");
+            return self.fail(if (is_descriptor) "expected string literal after 'descriptor ='" else "expected string literal after 'annotation ='");
         }
         const raw = self.tokens.slice(self.tok);
-        const desc = raw[1 .. raw.len - 1];
+        const text = raw[1 .. raw.len - 1];
         self.advance();
         try self.expect(.r_paren);
-        return desc;
+        return if (is_descriptor) .{ .descriptor = text } else .{ .annotation = text };
     }
 
     fn peekTag(self: *Parser, offset: usize) Tag {
@@ -2511,14 +2555,14 @@ pub const Parser = struct {
                 return_type = try self.parseFnReturnType();
             }
 
-            var desc_override: ?[]const u8 = null;
+            var jni_note: JniMethodNote = .{};
             var sel_override: ?[]const u8 = null;
             if (self.tokens.tag(self.tok) == .at_identifier) {
                 const note = self.tokens.slice(self.tok);
                 if (std.mem.eql(u8, note, contracts.objc_method_head)) {
                     sel_override = try self.parseObjcMethodNote();
                 } else if (std.mem.eql(u8, note, contracts.jni_method_head)) {
-                    desc_override = try self.parseJniMethodNote();
+                    jni_note = try self.parseJniMethodNote();
                 }
             }
 
@@ -2553,7 +2597,8 @@ pub const Parser = struct {
                 .param_name_is_raw = try param_name_is_raw.toOwnedSlice(self.allocator),
                 .return_type = return_type,
                 .is_static = is_static,
-                .jni_descriptor_override = desc_override,
+                .jni_descriptor_override = jni_note.descriptor,
+                .jni_annotation = jni_note.annotation,
                 .selector_override = sel_override,
                 .body = body_node,
             } });
@@ -2807,6 +2852,9 @@ pub const Parser = struct {
     /// The parameter list itself, with its opener already consumed and `close`
     /// as its closer: `)` for a signature, `|` for a closure literal.
     fn parseParamsUntil(self: *Parser, close: Tag) anyerror!ParamList {
+        const saved_alternatives = self.allow_bound_alternatives;
+        defer self.allow_bound_alternatives = saved_alternatives;
+        if (close == .pipe) self.allow_bound_alternatives = false;
         var params = std.ArrayList(ast.Param).empty;
         var is_c_variadic = false;
         var tail_span: ast.Span = .{ .start = 0, .end = 0 };
@@ -3008,6 +3056,7 @@ pub const Parser = struct {
                 for (list.items) |n| if (std.mem.eql(u8, n, ete.operands[0])) return;
                 list.append(allocator, ete.operands[0]) catch {};
             },
+            .bound_alternatives => |ba| for (ba.alternatives) |alt| collectGenericNames(alt, list, allocator, variadic, false),
             else => {},
         }
     }
@@ -3642,7 +3691,7 @@ pub const Parser = struct {
             if (self.peekNext() == .kw_if) {
                 self.advance(); // skip 'inline'
                 const expr = try self.parseIfExpr(.bit_or, .local);
-                expr.data.if_expr.is_comptime = true;
+                markComptimeIfChain(expr);
                 try self.endExprStatement(expr);
                 return expr;
             }
@@ -4132,8 +4181,15 @@ pub const Parser = struct {
                             try self.expect(.comma);
                             if (self.tokens.tag(self.tok) == .r_bracket) break;
                         }
-                        const elem = try self.parseExpr();
-                        try elements.append(self.allocator, elem);
+                        if (self.tokens.tag(self.tok) == .dot_dot) {
+                            const sp_start = self.tokens.start(self.tok);
+                            self.advance();
+                            const operand = try self.parseExpr();
+                            try elements.append(self.allocator, try self.createNode(sp_start, .{ .spread_expr = .{ .operand = operand } }));
+                        } else {
+                            const elem = try self.parseExpr();
+                            try elements.append(self.allocator, elem);
+                        }
                     }
                     try self.expect(.r_bracket);
                     expr = try self.createNode(expr.span.start, .{ .array_literal = .{
@@ -4543,8 +4599,15 @@ pub const Parser = struct {
                             try self.expect(.comma);
                             if (self.tokens.tag(self.tok) == .r_bracket) break;
                         }
-                        const elem = try self.parseExpr();
-                        try elements.append(self.allocator, elem);
+                        if (self.tokens.tag(self.tok) == .dot_dot) {
+                            const sp_start = self.tokens.start(self.tok);
+                            self.advance();
+                            const operand = try self.parseExpr();
+                            try elements.append(self.allocator, try self.createNode(sp_start, .{ .spread_expr = .{ .operand = operand } }));
+                        } else {
+                            const elem = try self.parseExpr();
+                            try elements.append(self.allocator, elem);
+                        }
                     }
                     try self.expect(.r_bracket);
                     return try self.createNode(start, .{ .array_literal = .{ .elements = try elements.toOwnedSlice(self.allocator) } });
@@ -4618,6 +4681,13 @@ pub const Parser = struct {
             .kw_match => {
                 return self.parseMatchExpr(.local);
             },
+            .kw_inline => {
+                if (self.peekNext() != .kw_match) return self.fail("unexpected token in expression");
+                self.advance(); // skip 'inline'
+                const expr = try self.parseMatchExpr(.local);
+                expr.data.match_expr.is_comptime = true;
+                return expr;
+            },
             .kw_while => {
                 return self.parseWhileExpr();
             },
@@ -4683,6 +4753,18 @@ pub const Parser = struct {
             .return_type = ret_type,
             .args = try args.toOwnedSlice(self.allocator),
         } });
+    }
+
+    /// An `inline if` selects each `else if` of its chain at compile time as
+    /// well: the arms it does not select are never lowered.
+    fn markComptimeIfChain(expr: *Node) void {
+        var node = expr;
+        while (true) {
+            node.data.if_expr.is_comptime = true;
+            const next = node.data.if_expr.else_branch orelse return;
+            if (next.data != .if_expr) return;
+            node = next;
+        }
     }
 
     fn parseIfExpr(self: *Parser, pipe: PipeRole, placement: Placement) anyerror!*Node {
@@ -4950,6 +5032,13 @@ pub const Parser = struct {
                 // (`case Buffer(f32):`, nested `case Buffer(Buffer(f32)):`).
                 // A name followed by `(` can only be a parameterized type
                 // here — the arm value grammar has no call form.
+                try self.parseTypeExpr()
+            else if (self.tokens.tag(self.tok) == .dollar or (self.tokens.tag(self.tok) == .star and self.peekNext() == .dollar))
+                // A pattern that captures the subject (`case $S:`) or a
+                // pointer's pointee (`case *$P:`).
+                try self.parseTypeExpr()
+            else if (self.tokens.tag(self.tok) == .l_paren and self.tagAfterParenGroup() == .colon)
+                // A result list (`case (R, !$E):`).
                 try self.parseTypeExpr()
             else
                 try self.parsePrimary(.bit_or); // .variant
@@ -5971,7 +6060,7 @@ pub const Parser = struct {
         return switch (expr.data) {
             // Enum/variant heads (`.key{…}`, `Ev.key{…}`) share the compact
             // aggregate body; contextual `.{…}` still starts with a leading dot alone.
-            .identifier, .field_access, .parameterized_type_expr, .call, .type_expr, .tuple_type_expr, .enum_literal => true,
+            .identifier, .field_access, .parameterized_type_expr, .call, .type_expr, .tuple_type_expr, .array_type_expr, .enum_literal => true,
             else => false,
         };
     }
@@ -6636,9 +6725,59 @@ test "parse array type with identifier length" {
     const param_type = decl.data.fn_decl.params[0].type_expr;
     try std.testing.expect(param_type.data == .array_type_expr);
     // length is an identifier "N", not an int literal
-    try std.testing.expect(param_type.data.array_type_expr.length.data == .identifier);
-    try std.testing.expectEqualStrings("N", param_type.data.array_type_expr.length.data.identifier.name);
+    try std.testing.expect(param_type.data.array_type_expr.length != null);
+    try std.testing.expect(param_type.data.array_type_expr.length.?.data == .identifier);
+    try std.testing.expectEqualStrings("N", param_type.data.array_type_expr.length.?.data.identifier.name);
     try std.testing.expect(param_type.data.array_type_expr.element_type.data == .type_expr);
+}
+
+test "parse inferred array length types and literals" {
+    const source =
+        \\main :: () {
+        \\    a := [_]i32.[1, 2, 3];
+        \\    b := [_:0]u8.['a', 'b'];
+        \\    c := [_]Point{ .{ x = 1 }, .{ x = 2 } };
+        \\    d := [_][3]i32.[ .[1, 2, 3], .[4, 5, 6] ];
+        \\    e : [_]i32 = .[ ..a, 4 ];
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var parser = try Parser.init(arena.allocator(), source);
+    const root = try parser.parse();
+    const stmts = root.data.root.decls[0].data.fn_decl.body.data.block.stmts;
+    try std.testing.expectEqual(@as(usize, 5), stmts.len);
+
+    const a_lit = stmts[0].data.var_decl.value.?.data.array_literal;
+    try std.testing.expect(a_lit.type_expr != null);
+    try std.testing.expect(a_lit.type_expr.?.data == .array_type_expr);
+    try std.testing.expect(a_lit.type_expr.?.data.array_type_expr.length == null);
+    try std.testing.expect(a_lit.type_expr.?.data.array_type_expr.sentinel == null);
+    try std.testing.expectEqual(@as(usize, 3), a_lit.elements.len);
+
+    const b_lit = stmts[1].data.var_decl.value.?.data.array_literal;
+    const b_arr = b_lit.type_expr.?.data.array_type_expr;
+    try std.testing.expect(b_arr.length == null);
+    try std.testing.expectEqual(@as(?i64, 0), b_arr.sentinel);
+
+    const c_jux = stmts[2].data.var_decl.value.?.data.juxtaposition;
+    try std.testing.expect(c_jux.expr.data == .array_type_expr);
+    try std.testing.expect(c_jux.expr.data.array_type_expr.length == null);
+    try std.testing.expectEqual(@as(usize, 2), c_jux.block.data.block.stmts.len);
+
+    const d_lit = stmts[3].data.var_decl.value.?.data.array_literal;
+    const d_outer = d_lit.type_expr.?.data.array_type_expr;
+    try std.testing.expect(d_outer.length == null);
+    try std.testing.expect(d_outer.element_type.data == .array_type_expr);
+    try std.testing.expect(d_outer.element_type.data.array_type_expr.length != null);
+
+    const e_decl = stmts[4].data.var_decl;
+    try std.testing.expect(e_decl.type_annotation != null);
+    try std.testing.expect(e_decl.type_annotation.?.data == .array_type_expr);
+    try std.testing.expect(e_decl.type_annotation.?.data.array_type_expr.length == null);
+    const e_lit = e_decl.value.?.data.array_literal;
+    try std.testing.expectEqual(@as(usize, 2), e_lit.elements.len);
+    try std.testing.expect(e_lit.elements[0].data == .spread_expr);
 }
 
 test "parse fn decl with generic params" {

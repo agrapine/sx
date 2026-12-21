@@ -1,0 +1,245 @@
+// On Linux io_uring, a multishot receive completion with `more == true` whose
+// `recvKeep` fails on OOM while `takeWait` is active closes the slot (running
+// `Upgrade.drop`, which may park and allow the slot to drain and be reused)
+// and returns after recycling the buffer without dispatching the reused slot.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+@import "modules/std/atomic.sx";
+
+READ_CAP :: 2049;
+GROW_FAIL :: 4098;
+
+FailAlloc :: struct {
+    inner: Allocator;
+    armed: atomic.Atomic(bool) = .{ value = true };
+    hit: atomic.Atomic(bool) = .{ value = false };
+}
+
+impl Allocator for FailAlloc {
+    allocBytes :: (self: *FailAlloc, size: i64, align: i64) -> *void {
+        if size == GROW_FAIL and self.armed.load(.acquire) {
+            self.armed.store(false, .release);
+            self.hit.store(true, .release);
+            return null;
+        }
+        return self.inner.allocBytes(size, align);
+    }
+
+    deallocBytes :: (self: *FailAlloc, ptr: *void) {
+        self.inner.deallocBytes(ptr);
+    }
+}
+
+Flags :: struct {
+    dropEntered: atomic.Atomic(bool) = .{ value = false };
+    dropDone: atomic.Atomic(bool) = .{ value = false };
+    resCalls: atomic.Atomic(i64) = .{ value = 0 };
+}
+
+ResCtx :: struct {
+    host: *http.ResidentHost;
+    f: *Flags;
+}
+
+resOpen :: (state: *void, host: *http.ResidentHost, ctx: *void) {
+    rc : *ResCtx = ctx;
+    rc.host = host;
+    rc.f = state;
+}
+
+resBytes :: (ctx: *void, data: []u8) -> i64 {
+    rc : *ResCtx = ctx;
+    _ = rc.f.resCalls.fetchAdd(1, .acqRel);
+    // Keep bytes buffered so a spurious dispatchReady re-delivers them.
+    return 0;
+}
+
+resKick :: (ctx: *void) { _ := ctx; }
+resTimeout :: (ctx: *void) { _ := ctx; }
+resStop :: (ctx: *void) {
+    rc : *ResCtx = ctx;
+    rc.host.closeNow();
+}
+resClose :: (ctx: *void, why: http.ResidentClose) {
+    _ := ctx;
+    _ := why;
+}
+
+RES : http.Resident = .{
+    ctxSize = @sizeOf(ResCtx),
+    onOpen = resOpen,
+    onBytes = resBytes,
+    onKick = resKick,
+    onTimeout = resTimeout,
+    onStop = resStop,
+    onClose = resClose,
+};
+
+take :: (state: *void, link: http.Link) {
+    _ := state;
+    socks : [1]i64 = .[link.fd as i64];
+    context.io.netClose(socks[0 .. 1]);
+}
+
+drop :: (state: *void) {
+    f : *Flags = state;
+    f.dropEntered.store(true, .release);
+    io.sleep(io.ms(150)) catch {};
+    f.dropDone.store(true, .release);
+}
+
+route :: (f: *Flags, req: *http.Request, resp: *http.Response) {
+    if req.path == "/up" {
+        resp.status = 101;
+        resp.addHeader("Upgrade", "probe");
+        resp.addHeader("Connection", "Upgrade");
+        resp.upgrade = .{ take = take, drop = drop, state = f };
+        return;
+    }
+    if req.path == "/res" {
+        resp.status = 101;
+        resp.addHeader("Upgrade", "probe");
+        resp.addHeader("Connection", "Upgrade");
+        resp.upgrade = .{ take = take, drop = drop, state = f, resident = *RES };
+        return;
+    }
+    resp.body = "ok";
+}
+
+readHead :: (handle: i64) -> bool {
+    buf : [512]u8 = ---;
+    got : i64 = 0;
+    while got < 512 {
+        parts : [1][]u8 = .[buf[got .. 512]];
+        n := io.operateTimeout(.netRead(.{ handle = handle, data = parts[0 .. 1] }), io.ms(2000)) catch { return false; };
+        if n <= 0 { return false; }
+        got += n;
+        i : i64 = 0;
+        while i + 3 < got {
+            if buf[i] == '\r' and buf[i + 1] == '\n' and buf[i + 2] == '\r' and buf[i + 3] == '\n' {
+                return true;
+            }
+            i += 1;
+        }
+    }
+    return false;
+}
+
+runCase :: (buf: []u8, uringActive: bool) -> i64 {
+    flags : Flags = .{};
+    fa : FailAlloc = .{ inner = context.allocator };
+    srv : http.Server = ---;
+    se : ?http.HttpErr = null;
+    push .{ allocator = *fa } {
+        s, e := http.Server.init(.{
+            port = 0,
+            bindAddr = "127.0.0.1",
+            maxConn = 1,
+            backlog = 262144,
+            readBufCap = READ_CAP,
+            timeoutRequestMs = 2000,
+            shutdownTimeoutMs = 200,
+        }, |req: *http.Request, resp: *http.Response|_{ f = *flags } route(f, req, resp));
+        if e { se = e; } else { srv = s; }
+    }
+    if se != null { return 1; }
+    ps := *srv;
+    g : io.Group = .{};
+    g.async(||_{ ps } { ps.run(); });
+
+    to, ok := socket.parseAddr("127.0.0.1", srv.cfg.port);
+    if !ok { return 1; }
+    c1 := context.io.netConnectIp(*to, .{}) catch { return 1; };
+    _ = context.io.operate(.netSend(.{ handle = c1.handle, data = buf })) catch { return 1; };
+
+    if uringActive {
+        waits := 0;
+        while !flags.dropEntered.load(.acquire) and waits < 500 {
+            io.sleep(io.ms(2)) catch {};
+            waits += 1;
+        }
+    } else {
+        _ = readHead(c1.handle);
+    }
+    socks1 : [1]i64 = .[c1.handle];
+    context.io.netClose(socks1[0 .. 1]);
+
+    if uringActive {
+        io.sleep(io.ms(20)) catch {};
+    }
+
+    c2 := context.io.netConnectIp(*to, .{}) catch { return 1; };
+    req2 := "GET /res HTTP/1.1\r\nHost: t\r\nUpgrade: probe\r\nConnection: Upgrade\r\n\r\n";
+    _ = context.io.operate(.netSend(.{ handle = c2.handle, data = req2[0 .. req2.len] })) catch { return 1; };
+    if !readHead(c2.handle) { return 1; }
+    msg := "hi";
+    _ = context.io.operate(.netSend(.{ handle = c2.handle, data = msg[0 .. msg.len] })) catch { return 1; };
+
+    rwaits := 0;
+    while flags.resCalls.load(.acquire) == 0 and rwaits < 500 {
+        io.sleep(io.ms(2)) catch {};
+        rwaits += 1;
+    }
+
+    if flags.dropEntered.load(.acquire) {
+        dwaits := 0;
+        while !flags.dropDone.load(.acquire) and dwaits < 500 {
+            io.sleep(io.ms(2)) catch {};
+            dwaits += 1;
+        }
+        io.sleep(io.ms(20)) catch {};
+    }
+
+    calls := flags.resCalls.load(.acquire);
+    socks2 : [1]i64 = .[c2.handle];
+    context.io.netClose(socks2[0 .. 1]);
+    srv.stop();
+    g.await() catch {};
+    srv.close();
+
+    if uringActive and (!fa.hit.load(.acquire) or !flags.dropEntered.load(.acquire)) {
+        print("takeWait OOM path not reached\n");
+        return 1;
+    }
+    print("resident calls: {}\n", calls);
+    return 0;
+}
+
+main :: () -> i64 {
+    // A 2047-byte upgrade request followed by 1 + 3*2048 bytes of post-upgrade
+    // payload fills four 2048-byte io_uring ring buffers in one burst: CQE 1
+    // finishes GET /up with 1 byte left over, sends 101 inline, and enters
+    // takeWait while CQEs 2..4 are queued with IORING_CQE_F_MORE.
+    TOTAL :: 2048 * 4;
+    raw := context.allocator.allocBytes(TOTAL, 1);
+    defer context.allocator.deallocBytes(raw);
+    buf := raw as [*]u8;
+    head := "GET /up HTTP/1.1\r\nHost: t\r\nUpgrade: probe\r\nConnection: Upgrade\r\nX-Pad: ";
+    tail := "\r\n\r\n";
+    p : i64 = 0;
+    while p < head.len { buf[p] = head[p]; p += 1; }
+    while p < 2047 - tail.len { buf[p] = 'a'; p += 1; }
+    t : i64 = 0;
+    while t < tail.len { buf[p] = tail[t]; p += 1; t += 1; }
+    while p < TOTAL { buf[p] = 'B'; p += 1; }
+
+    ur : io.Uring = .{ threadLimit = 0, mode = .pinned };
+    uringOk := true;
+    ur.setup() catch { uringOk = false; };
+    if uringOk {
+        defer ur.deinit();
+        rc : i64 = 0;
+        push .{ io = *ur } {
+            rc = runCase(buf[0 .. TOTAL], true);
+        }
+        return rc;
+    }
+    ev : io.Evented = .{ threadLimit = 0, mode = .pinned };
+    ev.setup() catch { return 1; };
+    defer ev.deinit();
+    rc : i64 = 0;
+    push .{ io = *ev } {
+        rc = runCase(buf[0 .. TOTAL], false);
+    }
+    return rc;
+}

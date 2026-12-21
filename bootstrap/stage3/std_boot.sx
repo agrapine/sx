@@ -1,0 +1,1570 @@
+// Zero-libc SX-Boot runtime library for Stage 3 (sx-3).
+// Provides memory, allocator, List, HashMap, slice, fs, cli, process, c, and print helpers
+// using Linux syscalls via sx-3 runtime intrinsics.
+
+@import "sx3_float.sx";
+
+// =============================================================================
+// Low-level memory and print runtime routines
+// =============================================================================
+
+__sx3_memcpy :: (dst: [*]u8, src: [*]u8, n: i64) {
+    i : i64 = 0;
+    while i < n {
+        dst[i] = src[i];
+        i += 1;
+    }
+}
+
+__sx3_memmove :: (dst: [*]u8, src: [*]u8, n: i64) {
+    da := @reinterpret(u64, dst);
+    sa := @reinterpret(u64, src);
+    if da < sa {
+        i : i64 = 0;
+        while i < n {
+            dst[i] = src[i];
+            i += 1;
+        }
+    } else if da > sa {
+        i := n;
+        while i > 0 {
+            i -= 1;
+            dst[i] = src[i];
+        }
+    }
+}
+
+__sx3_memset :: (dst: [*]u8, val: u8, n: i64) {
+    i : i64 = 0;
+    while i < n {
+        dst[i] = val;
+        i += 1;
+    }
+}
+
+__sx3_memcmp :: (a: [*]u8, b: [*]u8, n: i64) -> i32 {
+    i : i64 = 0;
+    while i < n {
+        if a[i] != b[i] {
+            if a[i] < b[i] { return -1; }
+            return 1;
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+__sx3_print_bytes :: (ptr: [*]u8, len: i64) {
+    off : i64 = 0;
+    while off < len {
+        n := rt_write(1, *ptr[off], len - off);
+        if n <= 0 { return; }
+        off += n;
+    }
+}
+
+__sx3_print_u64 :: (v: u64) {
+    buf : [32]u8;
+    pos : i64 = 32;
+    x := v;
+    if x == 0 {
+        pos -= 1;
+        buf[pos] = '0';
+    } else {
+        while x > 0 {
+            pos -= 1;
+            buf[pos] = ('0' + ((x % 10) as u8));
+            x = x / 10;
+        }
+    }
+    __sx3_print_bytes(*buf[pos], 32 - pos);
+}
+
+__sx3_print_i64 :: (v: i64) {
+    if v < 0 {
+        dash := "-";
+        __sx3_print_bytes(dash.ptr, 1);
+        u : u64 = (0 as u64) - (v as u64);
+        __sx3_print_u64(u);
+        return;
+    }
+    __sx3_print_u64(v as u64);
+}
+
+__sx3_print_bool :: (v: bool) {
+    if v {
+        s := "true";
+        __sx3_print_bytes(s.ptr, 4);
+    } else {
+        s := "false";
+        __sx3_print_bytes(s.ptr, 5);
+    }
+}
+
+__sx3_fmod_bits :: (ux_in: u64, uy_in: u64, is32: bool) -> u64 {
+    ux := ux_in;
+    uy := uy_in;
+    signMask : u64 = 0x8000000000000000 as u64;
+    absMask  : u64 = 0x7FFFFFFFFFFFFFFF as u64;
+    infBits  : u64 = 0x7FF0000000000000 as u64;
+    qnanBits : u64 = 0x7FF8000000000000 as u64;
+    expMax   : u64 = 0x7FF;
+    mantBits : u64 = 52;
+    impBit   : u64 = 0x0010000000000000 as u64;
+    fracMask : u64 = 0x000FFFFFFFFFFFFF as u64;
+    if is32 {
+        ux = ux & (0xFFFFFFFF as u64);
+        uy = uy & (0xFFFFFFFF as u64);
+        signMask = 0x80000000 as u64;
+        absMask  = 0x7FFFFFFF as u64;
+        infBits  = 0x7F800000 as u64;
+        qnanBits = 0x7FC00000 as u64;
+        expMax   = 0xFF;
+        mantBits = 23;
+        impBit   = 0x00800000 as u64;
+        fracMask = 0x007FFFFF as u64;
+    }
+
+    sx := ux & signMask;
+    ax := ux & absMask;
+    ay := uy & absMask;
+    ex := (ax >> mantBits) as i64;
+    ey := (ay >> mantBits) as i64;
+
+    if ay == 0 or (ex as u64) == expMax or ay > infBits {
+        return qnanBits;
+    }
+    if ax < ay { return ux; }
+    if ax == ay { return sx; }
+
+    if ex == 0 {
+        ex = 1;
+        while (ax & impBit) == 0 {
+            ax = ax << (1 as u64);
+            ex -= 1;
+        }
+    } else {
+        ax = (ax & fracMask) | impBit;
+    }
+    if ey == 0 {
+        ey = 1;
+        while (ay & impBit) == 0 {
+            ay = ay << (1 as u64);
+            ey -= 1;
+        }
+    } else {
+        ay = (ay & fracMask) | impBit;
+    }
+
+    while ex > ey {
+        if ax >= ay {
+            ax -= ay;
+            if ax == 0 { return sx; }
+        }
+        ax = ax << (1 as u64);
+        ex -= 1;
+    }
+    if ax >= ay {
+        ax -= ay;
+        if ax == 0 { return sx; }
+    }
+
+    while (ax & impBit) == 0 {
+        ax = ax << (1 as u64);
+        ey -= 1;
+    }
+    if ey > 0 {
+        return sx | ((ey as u64) << mantBits) | (ax & fracMask);
+    }
+    sh := (1 - ey) as u64;
+    if sh >= 64 { return sx; }
+    return sx | (ax >> sh);
+}
+
+__sx3_fmod32 :: (a: u64, b: u64) -> u64 {
+    return __sx3_fmod_bits(a, b, true);
+}
+
+__sx3_fmod64 :: (a: u64, b: u64) -> u64 {
+    return __sx3_fmod_bits(a, b, false);
+}
+
+// =============================================================================
+// Zero-libc size-classed / mmap allocator and Context
+// =============================================================================
+
+__sx3_raw_syscall :: (n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64 @extern("syscall");
+
+__sx3_munmap :: (addr: u64, len: i64) {
+    if addr == 0 or len <= 0 { return; }
+    sysNum : i64 = 215;
+    inline if @host.arch == .x86_64 { sysNum = 11; }
+    _ = __sx3_raw_syscall(sysNum, addr as i64, len, 0, 0, 0, 0);
+}
+
+__SX3_FREE_CLASSES    : i64 : 14;
+__SX3_MIN_CLASS_BYTES : i64 : 32;
+__SX3_MAX_CLASS_BYTES : i64 : __SX3_MIN_CLASS_BYTES << (__SX3_FREE_CLASSES - 1);
+__SX3_HEAP_HDR_BYTES  : i64 : 16;
+
+__sx3_heap_ptr   : [*]u8 = null;
+__sx3_heap_rem   : i64 = 0;
+__sx3_free_heads : [__SX3_FREE_CLASSES]u64;
+
+__sx3_align_up :: (v: i64, a: i64) -> i64 {
+    al := a;
+    if al < 16 { al = 16; }
+    m := al - 1;
+    return (v + m) & (~m);
+}
+
+__sx3_heap_alloc :: (size: i64, align: i64) -> [*]u8 {
+    req := size;
+    if req <= 0 { req = 16; }
+    al := align;
+    if al < 16 { al = 16; }
+
+    if al <= __SX3_HEAP_HDR_BYTES and req + __SX3_HEAP_HDR_BYTES <= __SX3_MAX_CLASS_BYTES {
+        cls : i64 = 0;
+        blk_sz := __SX3_MIN_CLASS_BYTES;
+        need := req + __SX3_HEAP_HDR_BYTES;
+        while blk_sz < need {
+            blk_sz = blk_sz * 2;
+            cls += 1;
+        }
+        blk : u64 = 0;
+        if __sx3_free_heads[cls] != 0 {
+            blk = __sx3_free_heads[cls];
+            __sx3_free_heads[cls] = (@reinterpret(*u64, blk)).*;
+        } else {
+            if __sx3_heap_ptr == null or blk_sz > __sx3_heap_rem {
+                chunk_sz : i64 = 4194304;
+                __sx3_heap_ptr = rt_alloc(chunk_sz);
+                __sx3_heap_rem = chunk_sz;
+            }
+            blk = @reinterpret(u64, __sx3_heap_ptr);
+            __sx3_heap_ptr = @reinterpret([*]u8, blk + (blk_sz as u64));
+            __sx3_heap_rem -= blk_sz;
+        }
+        (@reinterpret(*u64, blk)).* = cls as u64;
+        (@reinterpret(*u64, blk + 8)).* = blk;
+        return @reinterpret([*]u8, blk + (__SX3_HEAP_HDR_BYTES as u64));
+    }
+
+    pages := __sx3_align_up(req + al + __SX3_HEAP_HDR_BYTES, 4096);
+    raw := rt_alloc(pages);
+    base := @reinterpret(u64, raw);
+    data_addr := __sx3_align_up((base as i64) + __SX3_HEAP_HDR_BYTES, al) as u64;
+    hdr := data_addr - (__SX3_HEAP_HDR_BYTES as u64);
+    (@reinterpret(*u64, hdr)).* = pages as u64;
+    (@reinterpret(*u64, hdr + 8)).* = base;
+    return @reinterpret([*]u8, data_addr);
+}
+
+__sx3_heap_free :: (ptr: [*]u8) {
+    if ptr == null { return; }
+    hdr := @reinterpret(u64, ptr) - (__SX3_HEAP_HDR_BYTES as u64);
+    tag := (@reinterpret(*u64, hdr)).*;
+    base := (@reinterpret(*u64, hdr + 8)).*;
+    if tag < (__SX3_FREE_CLASSES as u64) {
+        cls := tag as i64;
+        (@reinterpret(*u64, base)).* = __sx3_free_heads[cls];
+        __sx3_free_heads[cls] = base;
+        return;
+    }
+    __sx3_munmap(base, tag as i64);
+}
+
+__Sx3ArenaChunk :: struct {
+    next: ?*__Sx3ArenaChunk = null;
+    data: [*]u8 = null;
+    cap: i64 = 0;
+    pos: i64 = 0;
+}
+
+__Sx3ArenaState :: struct {
+    head: ?*__Sx3ArenaChunk = null;
+    firstSize: i64 = 0;
+}
+
+Allocator :: struct {
+    arena: ?*__Sx3ArenaState = null;
+
+    init :: (size: i64) -> Allocator {
+        sz := size;
+        if sz < 4096 { sz = 4096; }
+        sz = __sx3_align_up(sz, 4096);
+        st_raw := __sx3_heap_alloc(@sizeOf(__Sx3ArenaState), @alignOf(__Sx3ArenaState));
+        st := @reinterpret(*__Sx3ArenaState, st_raw);
+        st.head = null;
+        st.firstSize = sz;
+        return .{ arena = st };
+    }
+
+    reset :: (self: *Allocator) {
+        if st := self.arena {
+            if ch := st.head {
+                cur := ch.next;
+                while c := cur {
+                    nxt := c.next;
+                    __sx3_munmap(@reinterpret(u64, c.data), c.cap);
+                    __sx3_heap_free(@reinterpret([*]u8, c));
+                    cur = nxt;
+                }
+                ch.next = null;
+                ch.pos = 0;
+            }
+        }
+    }
+
+    deinit :: (self: *Allocator) {
+        if st := self.arena {
+            cur := st.head;
+            while c := cur {
+                nxt := c.next;
+                __sx3_munmap(@reinterpret(u64, c.data), c.cap);
+                __sx3_heap_free(@reinterpret([*]u8, c));
+                cur = nxt;
+            }
+            st.head = null;
+            __sx3_heap_free(@reinterpret([*]u8, st));
+            self.arena = null;
+        }
+    }
+
+    allocBytes :: (self: *Allocator, size: i64, align: i64) -> [*]u8 {
+        if st := self.arena {
+            req := size;
+            if req <= 0 { req = 16; }
+            al := align;
+            if al < 16 { al = 16; }
+            if ch := st.head {
+                cur_addr := @reinterpret(i64, ch.data) + ch.pos;
+                aligned_addr := __sx3_align_up(cur_addr, al);
+                new_pos := aligned_addr - @reinterpret(i64, ch.data) + req;
+                if new_pos <= ch.cap {
+                    ch.pos = new_pos;
+                    return @reinterpret([*]u8, aligned_addr);
+                }
+            }
+            chunk_sz := st.firstSize;
+            if chunk_sz < 65536 { chunk_sz = 65536; }
+            need := __sx3_align_up(req + al, 4096);
+            if need > chunk_sz { chunk_sz = need; }
+            mem_raw := rt_alloc(chunk_sz);
+            ch_raw := __sx3_heap_alloc(@sizeOf(__Sx3ArenaChunk), @alignOf(__Sx3ArenaChunk));
+            nch := @reinterpret(*__Sx3ArenaChunk, ch_raw);
+            nch.next = st.head;
+            nch.data = mem_raw;
+            nch.cap = chunk_sz;
+            cur_addr := @reinterpret(i64, mem_raw);
+            aligned_addr := __sx3_align_up(cur_addr, al);
+            nch.pos = aligned_addr - cur_addr + req;
+            st.head = nch;
+            return @reinterpret([*]u8, aligned_addr);
+        }
+        return __sx3_heap_alloc(size, align);
+    }
+
+    deallocBytes :: (self: *Allocator, ptr: [*]u8) {
+        if self.arena != null { return; }
+        __sx3_heap_free(ptr);
+    }
+}
+
+Context :: struct {
+    allocator: Allocator = .{};
+}
+
+context : Context = .{};
+
+// =============================================================================
+// mem scope
+// =============================================================================
+
+mem :: scope {
+    LocalArena :: Allocator;
+
+    create :: (a: Allocator, $T: Type) -> *T {
+        if @sizeOf(T) == 0 { return null; }
+        raw := a.allocBytes(@sizeOf(T), @alignOf(T));
+        return @reinterpret(*T, raw);
+    }
+
+    alloc :: (a: Allocator, $T: Type, count: i64) -> []T {
+        n := count;
+        if n <= 0 { return .{ ptr = null, len = 0 }; }
+        raw := a.allocBytes(n * @sizeOf(T), @alignOf(T));
+        return .{ ptr = @reinterpret([*]T, raw), len = n };
+    }
+
+    allocSlice :: ($T: Type, count: i64) -> []T {
+        n := count;
+        if n <= 0 { return .{ ptr = null, len = 0 }; }
+        bytes := n * @sizeOf(T);
+        raw := context.allocator.allocBytes(bytes, @alignOf(T));
+        @memset(raw, 0, bytes);
+        return .{ ptr = @reinterpret([*]T, raw), len = n };
+    }
+
+    free :: (a: Allocator, x: $T) {
+        inline match T {
+            case slice: a.deallocBytes(@reinterpret([*]u8, x.ptr));
+            case pointer: a.deallocBytes(@reinterpret([*]u8, x));
+            else: { _ = a; _ = x; }
+        }
+    }
+
+    clone :: (a: Allocator, src: []$T) -> []T {
+        if src.len <= 0 { return .{ ptr = null, len = 0 }; }
+        bytes := src.len * @sizeOf(T);
+        raw := a.allocBytes(bytes, @alignOf(T));
+        @memcpy(raw, @reinterpret([*]u8, src.ptr), bytes);
+        return .{ ptr = @reinterpret([*]T, raw), len = src.len };
+    }
+
+    cloneZ :: (a: Allocator, src: []$T) -> [:0]T {
+        bytes := (src.len + 1) * @sizeOf(T);
+        raw := a.allocBytes(bytes, @alignOf(T));
+        if src.len > 0 {
+            @memcpy(raw, @reinterpret([*]u8, src.ptr), src.len * @sizeOf(T));
+        }
+        p := @reinterpret([*]T, raw);
+        p[src.len] = 0;
+        return .{ ptr = p, len = src.len };
+    }
+
+    equal :: (a: []$T, b: []T) -> bool {
+        if a.len != b.len { return false; }
+        i : i64 = 0;
+        while i < a.len {
+            if a[i] != b[i] { return false; }
+            i += 1;
+        }
+        return true;
+    }
+}
+
+// =============================================================================
+// slice scope
+// =============================================================================
+
+slice :: scope {
+    equal :: (a: []$T, b: []T) -> bool {
+        return mem.equal(a, b);
+    }
+
+    compare :: (a: []$T, b: []T) -> i32 {
+        minLen := if a.len < b.len then a.len else b.len;
+        i : i64 = 0;
+        while i < minLen {
+            if a[i] < b[i] { return -1; }
+            if b[i] < a[i] { return 1; }
+            i += 1;
+        }
+        if a.len < b.len { return -1; }
+        if a.len > b.len { return 1; }
+        return 0;
+    }
+
+    startsWith :: (s: []$T, prefix: []T) -> bool {
+        if prefix.len > s.len { return false; }
+        return mem.equal(s[0..prefix.len], prefix);
+    }
+
+    endsWith :: (s: []$T, suffix: []T) -> bool {
+        if suffix.len > s.len { return false; }
+        return mem.equal(s[s.len - suffix.len..s.len], suffix);
+    }
+
+    contains :: (s: []$T, needle: T) -> bool {
+        i : i64 = 0;
+        while i < s.len {
+            if s[i] == needle { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    indexOf :: (s: []$T, needle: T) -> ?i64 {
+        i : i64 = 0;
+        while i < s.len {
+            if s[i] == needle { return i; }
+            i += 1;
+        }
+        return null;
+    }
+
+    lastIndexOf :: (s: []$T, needle: T) -> ?i64 {
+        i := s.len;
+        while i > 0 {
+            i -= 1;
+            if s[i] == needle { return i; }
+        }
+        return null;
+    }
+
+    indexOfSlice :: (s: []$T, needle: []T) -> ?i64 {
+        if needle.len == 0 { return 0; }
+        if needle.len > s.len { return null; }
+        limit := s.len - needle.len;
+        i : i64 = 0;
+        while i <= limit {
+            if mem.equal(s[i..i + needle.len], needle) { return i; }
+            i += 1;
+        }
+        return null;
+    }
+}
+
+// =============================================================================
+// List($T)
+// =============================================================================
+
+List :: struct ($T: Type) {
+    items: []T = .[];
+    cap: i64 = 0;
+    allocator: Allocator = context.allocator;
+
+    len :: (self: *List(T)) -> i64 @get => self.items.len;
+    len :: (self: *List(T), v: i64) @set {
+        if v < 0 or v > self.cap { @panic("List len out of range"); }
+        self.items.len = v;
+    }
+
+    withCapacity :: (n: i64) -> List(T) {
+        list : List(T) = .{};
+        if n > 0 {
+            list.growTo(n);
+        }
+        return list;
+    }
+
+    growTo :: (self: *List(T), n: i64) {
+        if self.cap >= n { return; }
+        newCap : i64 = 8;
+        if self.cap > 0 { newCap = self.cap; }
+        while newCap < n {
+            newCap = newCap * 2;
+        }
+        elem := @sizeOf(T);
+        if elem == 0 {
+            self.cap = newCap;
+            return;
+        }
+        raw := self.allocator.allocBytes(newCap * elem, @alignOf(T));
+        if self.items.len > 0 {
+            @memcpy(raw, @reinterpret([*]u8, self.items.ptr), self.items.len * elem);
+        }
+        if self.cap > 0 {
+            self.allocator.deallocBytes(@reinterpret([*]u8, self.items.ptr));
+        }
+        self.items.ptr = @reinterpret([*]T, raw);
+        self.cap = newCap;
+    }
+
+    append :: (self: *List(T), item: T) {
+        self.growTo(self.items.len + 1);
+        self.items.ptr[self.items.len] = item;
+        self.items.len += 1;
+    }
+
+    pop :: (self: *List(T)) -> ?T {
+        if self.items.len == 0 { return null; }
+        self.items.len -= 1;
+        return self.items.ptr[self.items.len];
+    }
+
+    clear :: (self: *List(T)) {
+        self.items.len = 0;
+    }
+
+    ensureCapacity :: (self: *List(T), n: i64) {
+        self.growTo(n);
+    }
+
+    insert :: (self: *List(T), idx: i64, item: T) {
+        if idx < 0 or idx > self.items.len { @panic("List insert index out of range"); }
+        self.growTo(self.items.len + 1);
+        n := (self.items.len - idx) * @sizeOf(T);
+        if n > 0 {
+            @memmove(*self.items.ptr[idx + 1], *self.items.ptr[idx], n);
+        }
+        self.items.ptr[idx] = item;
+        self.items.len += 1;
+    }
+
+    remove :: (self: *List(T), idx: i64) -> T {
+        if idx < 0 or idx >= self.items.len { @panic("List remove index out of range"); }
+        item := self.items.ptr[idx];
+        n := (self.items.len - idx - 1) * @sizeOf(T);
+        if n > 0 {
+            @memmove(*self.items.ptr[idx], *self.items.ptr[idx + 1], n);
+        }
+        self.items.len -= 1;
+        return item;
+    }
+
+    swapRemove :: (self: *List(T), idx: i64) {
+        if idx < 0 or idx >= self.items.len { @panic("List swapRemove index out of range"); }
+        self.items.ptr[idx] = self.items.ptr[self.items.len - 1];
+        self.items.len -= 1;
+    }
+
+    detach :: (self: *List(T)) {
+        self.items.ptr = null;
+        self.items.len = 0;
+        self.cap = 0;
+    }
+
+    deinit :: (self: *List(T)) {
+        if @sizeOf(T) > 0 and self.cap > 0 {
+            self.allocator.deallocBytes(@reinterpret([*]u8, self.items.ptr));
+        }
+        self.detach();
+    }
+}
+
+// =============================================================================
+// HashMap($K, $V)
+// =============================================================================
+
+__SX3_META_FREE      : u8 : 0x00;
+__SX3_META_TOMBSTONE : u8 : 0x01;
+__SX3_META_USED_BIT  : u8 : 0x80;
+
+__sx3_fnv1a :: (ptr: [*]u8, len: i64) -> u64 {
+    h : u64 = 0xCBF29CE484222325;
+    prime : u64 = 0x100000001B3;
+    i : i64 = 0;
+    while i < len {
+        h = (h ^ (ptr[i] as u64)) * prime;
+        i += 1;
+    }
+    return h;
+}
+
+__sx3_map_hash :: (key: $K) -> u64 {
+    inline match K {
+        case string: return __sx3_fnv1a(key.ptr, key.len);
+        case slice: return __sx3_fnv1a(@reinterpret([*]u8, key.ptr), key.len);
+        else: return __sx3_fnv1a(@reinterpret([*]u8, *key), @sizeOf(K));
+    }
+}
+
+__sx3_map_fp :: (h: u64) -> u8 {
+    return ((h >> (57 as u64)) & 0x7F) as u8;
+}
+
+__sx3_map_cap_for :: (n: i64) -> i64 {
+    need := n * 100 / 80 + 1;
+    cap : i64 = 8;
+    while cap < need { cap = cap * 2; }
+    return cap;
+}
+
+HashMap :: struct ($K: Type, $V: Type) {
+    metadata: [*]u8 = null;
+    keys: [*]K = null;
+    values: [*]V = null;
+    cap: i64 = 0;
+    count: i64 = 0;
+    tombstones: i64 = 0;
+    allocator: Allocator = context.allocator;
+
+    len :: (self: *HashMap(K, V)) -> i64 @get => self.count;
+
+    insertAssumeCapacity :: (self: *HashMap(K, V), key: K, val: V) {
+        h := __sx3_map_hash(key);
+        fp := __sx3_map_fp(h);
+        mask := self.cap - 1;
+        idx := (h as i64) & mask;
+        while self.metadata[idx] != __SX3_META_FREE {
+            idx = (idx + 1) & mask;
+        }
+        self.metadata[idx] = __SX3_META_USED_BIT | fp;
+        self.keys[idx] = key;
+        self.values[idx] = val;
+        self.count += 1;
+    }
+
+    grow :: (self: *HashMap(K, V), newCap: i64) {
+        oldMeta := self.metadata;
+        oldKeys := self.keys;
+        oldVals := self.values;
+        oldCap := self.cap;
+
+        nm := mem.alloc(self.allocator, u8, newCap).ptr;
+        nk := mem.alloc(self.allocator, K, newCap).ptr;
+        nv := mem.alloc(self.allocator, V, newCap).ptr;
+        @memset(nm, 0, newCap);
+
+        self.metadata = nm;
+        self.keys = nk;
+        self.values = nv;
+        self.cap = newCap;
+        self.count = 0;
+        self.tombstones = 0;
+
+        if oldCap > 0 {
+            j : i64 = 0;
+            while j < oldCap {
+                if (oldMeta[j] & __SX3_META_USED_BIT) != 0 {
+                    self.insertAssumeCapacity(oldKeys[j], oldVals[j]);
+                }
+                j += 1;
+            }
+            self.allocator.deallocBytes(oldMeta);
+            self.allocator.deallocBytes(@reinterpret([*]u8, oldKeys));
+            self.allocator.deallocBytes(@reinterpret([*]u8, oldVals));
+        }
+    }
+
+    findIndex :: (self: *HashMap(K, V), key: K) -> ?i64 {
+        if self.count == 0 { return null; }
+        h := __sx3_map_hash(key);
+        fp := __sx3_map_fp(h);
+        usedByte := __SX3_META_USED_BIT | fp;
+        mask := self.cap - 1;
+        idx := (h as i64) & mask;
+        limit := self.cap;
+        while limit > 0 {
+            m := self.metadata[idx];
+            if m == __SX3_META_FREE { return null; }
+            if m == usedByte {
+                if self.keys[idx] == key { return idx; }
+            }
+            limit -= 1;
+            idx = (idx + 1) & mask;
+        }
+        return null;
+    }
+
+    put :: (self: *HashMap(K, V), key: K, val: V) {
+        if self.cap == 0 {
+            self.grow(8);
+        } else if (self.count + self.tombstones + 1) * 100 > self.cap * 80 {
+            self.grow(__sx3_map_cap_for(self.count + 1));
+        }
+        h := __sx3_map_hash(key);
+        fp := __sx3_map_fp(h);
+        usedByte := __SX3_META_USED_BIT | fp;
+        mask := self.cap - 1;
+        idx := (h as i64) & mask;
+        firstTomb : ?i64 = null;
+        limit := self.cap;
+        while limit > 0 {
+            m := self.metadata[idx];
+            if m == __SX3_META_FREE {
+                dst := firstTomb ?? idx;
+                if firstTomb != null { self.tombstones -= 1; }
+                self.metadata[dst] = usedByte;
+                self.keys[dst] = key;
+                self.values[dst] = val;
+                self.count += 1;
+                return;
+            }
+            if m == __SX3_META_TOMBSTONE {
+                if firstTomb == null { firstTomb = idx; }
+            } else if m == usedByte {
+                if self.keys[idx] == key {
+                    self.values[idx] = val;
+                    return;
+                }
+            }
+            limit -= 1;
+            idx = (idx + 1) & mask;
+        }
+        if t := firstTomb {
+            self.metadata[t] = usedByte;
+            self.keys[t] = key;
+            self.values[t] = val;
+            self.count += 1;
+            self.tombstones -= 1;
+        }
+    }
+
+    get :: (self: *HashMap(K, V), key: K) -> ?V {
+        if i := self.findIndex(key) { return self.values[i]; }
+        return null;
+    }
+
+    getPtr :: (self: *HashMap(K, V), key: K) -> ?*V {
+        if i := self.findIndex(key) { return *self.values[i]; }
+        return null;
+    }
+
+    contains :: (self: *HashMap(K, V), key: K) -> bool {
+        return self.findIndex(key) != null;
+    }
+
+    remove :: (self: *HashMap(K, V), key: K) -> bool {
+        if i := self.findIndex(key) {
+            self.metadata[i] = __SX3_META_TOMBSTONE;
+            self.count -= 1;
+            self.tombstones += 1;
+            return true;
+        }
+        return false;
+    }
+
+    clear :: (self: *HashMap(K, V)) {
+        if self.cap > 0 {
+            @memset(self.metadata, 0, self.cap);
+        }
+        self.count = 0;
+        self.tombstones = 0;
+    }
+
+    deinit :: (self: *HashMap(K, V)) {
+        if self.cap > 0 {
+            self.allocator.deallocBytes(self.metadata);
+            self.allocator.deallocBytes(@reinterpret([*]u8, self.keys));
+            self.allocator.deallocBytes(@reinterpret([*]u8, self.values));
+        }
+        self.metadata = null;
+        self.keys = null;
+        self.values = null;
+        self.cap = 0;
+        self.count = 0;
+        self.tombstones = 0;
+    }
+
+    nextUsed :: (self: *HashMap(K, V), from: i64) -> ?i64 {
+        i := from;
+        while i < self.cap {
+            if (self.metadata[i] & __SX3_META_USED_BIT) != 0 { return i; }
+            i += 1;
+        }
+        return null;
+    }
+
+    iterator :: (self: *HashMap(K, V)) -> HashIter(K, V) {
+        return HashIter(K, V){ map = self, pos = 0 };
+    }
+}
+
+HashKV :: struct ($K: Type, $V: Type) {
+    keyPtr: *K;
+    valuePtr: *V;
+}
+
+HashIter :: struct ($K: Type, $V: Type) {
+    map: *HashMap(K, V);
+    pos: i64 = 0;
+
+    next :: (self: *HashIter(K, V)) -> ?HashKV(K, V) {
+        if i := self.map.nextUsed(self.pos) {
+            self.pos = i + 1;
+            return HashKV(K, V){ keyPtr = *self.map.keys[i], valuePtr = *self.map.values[i] };
+        }
+        return null;
+    }
+}
+
+// =============================================================================
+// Error set, fs, cli, process, c, and string helpers
+// =============================================================================
+
+OpErr :: error {
+    FileNotFound;
+    PermissionDenied;
+    IoError;
+    InvalidPath;
+}
+
+fs :: scope {
+    readFile :: (path: string) -> (string, !OpErr) {
+        if path.len == 0 { raise .InvalidPath; }
+        z := mem.cloneZ(context.allocator, path);
+        defer mem.free(context.allocator, z);
+        fd := rt_open(z.ptr, 0, 0);
+        if fd < 0 { raise .FileNotFound; }
+        defer _ = rt_close(fd);
+
+        cap : i64 = 4096;
+        buf := context.allocator.allocBytes(cap + 1, 1);
+        at : i64 = 0;
+        while true {
+            if at >= cap {
+                newCap := cap * 2;
+                nbuf := context.allocator.allocBytes(newCap + 1, 1);
+                @memcpy(nbuf, buf, at);
+                context.allocator.deallocBytes(buf);
+                buf = nbuf;
+                cap = newCap;
+            }
+            n := rt_read(fd, *buf[at], cap - at);
+            if n < 0 { raise .IoError; }
+            if n == 0 { break; }
+            at += n;
+        }
+        buf[at] = 0;
+        return string{ ptr = buf, len = at };
+    }
+
+    writeFile :: (path: string, data: string) -> !OpErr {
+        if path.len == 0 { raise .InvalidPath; }
+        z := mem.cloneZ(context.allocator, path);
+        defer mem.free(context.allocator, z);
+        // O_WRONLY (1) | O_CREAT (0x40) | O_TRUNC (0x200) = 0x241, mode 0644 = 420
+        fd := rt_open(z.ptr, 0x241, 420);
+        if fd < 0 { raise .IoError; }
+        defer _ = rt_close(fd);
+
+        off : i64 = 0;
+        while off < data.len {
+            n := rt_write(fd, *data.ptr[off], data.len - off);
+            if n <= 0 { raise .IoError; }
+            off += n;
+        }
+    }
+}
+
+cli :: scope {
+    osArgc :: () -> i64 {
+        return rt_argc();
+    }
+
+    osArgs :: () -> []string {
+        argc := rt_argc();
+        args := mem.alloc(context.allocator, string, argc);
+        i : i64 = 0;
+        while i < argc {
+            p := rt_argv(i);
+            n : i64 = 0;
+            while p[n] != 0 { n += 1; }
+            args[i] = string{ ptr = p, len = n };
+            i += 1;
+        }
+        return args;
+    }
+}
+
+process :: scope {
+    exit :: (code: u8) -> noreturn {
+        rt_exit(code as i64);
+    }
+}
+
+__sx3_errno : i32 = 0;
+
+__sx3_fix_errno :: (rc: i64) -> i64 {
+    if (rc as u64) >= (0xFFFFFFFFFFFFF001 as u64) {
+        __sx3_errno = (0 - rc) as i32;
+        return -1;
+    }
+    return rc;
+}
+
+c :: scope {
+    Fd :: enum i32 {
+        stdin = 0;
+        stdout = 1;
+        stderr = 2;
+    }
+
+    Timespec :: struct {
+        sec: i64;
+        nsec: i64;
+    }
+
+    errnoLocation :: () -> *i32 {
+        return *__sx3_errno;
+    }
+
+    read :: (fd: Fd, buf: [*]u8, len: i64) -> i64 {
+        return __sx3_fix_errno(rt_read(fd as i64, buf, len));
+    }
+
+    write :: (fd: Fd, buf: [*]u8, len: i64) -> i64 {
+        return __sx3_fix_errno(rt_write(fd as i64, buf, len));
+    }
+
+    open :: (path: [:0]u8, flags: i32, mode: i32) -> Fd {
+        return __sx3_fix_errno(rt_open(path.ptr, flags as i64, mode as i64)) as Fd;
+    }
+
+    close :: (fd: Fd) -> i32 {
+        return __sx3_fix_errno(rt_close(fd as i64)) as i32;
+    }
+
+    chmod :: (path: [:0]u8, mode: u32) -> i32 {
+        return __sx3_fix_errno(rt_chmod(path.ptr, mode as i64)) as i32;
+    }
+
+    clock_gettime :: (clockId: i32, ts: *Timespec) -> i32 {
+        sysNum : i64 = 113;
+        inline if @host.arch == .x86_64 { sysNum = 228; }
+        return __sx3_raw_syscall(sysNum, clockId as i64, @reinterpret(i64, ts), 0, 0, 0, 0) as i32;
+    }
+
+    // A static executable has no dynamic symbol to find.
+    dlsym :: (handle: ?*void, name: [:0]u8) -> ?*void {
+        return null;
+    }
+}
+
+// =============================================================================
+// decimal scope
+// =============================================================================
+
+decimal :: scope {
+    Decimal :: struct {
+        mant: i64;
+        exp10: i64;
+    }
+
+    // Round-to-odd of `x * 2^q * 10^(-k)` using exact multi-limb arithmetic.
+    private scaleToOddExact :: (x: i64, q: i64, k: i64) -> i64 {
+        num : __sx3_Nat;
+        den : __sx3_Nat;
+        __sx3_nat_set(*num, x);
+        __sx3_nat_set(*den, 1);
+        p2 := q - k;
+        if p2 > 0 { __sx3_nat_shl(*num, p2); }
+        else if p2 < 0 { __sx3_nat_shl(*den, 0 - p2); }
+        if k < 0 { __sx3_nat_mul_pow5(*num, 0 - k); }
+        else if k > 0 { __sx3_nat_mul_pow5(*den, k); }
+        quot := __sx3_nat_div(*num, *den);
+        if num.n != 0 { return quot | 1; }
+        return quot;
+    }
+
+    // Shortest exact decimal for `c * 2^q` with trailing zeros stripped from `mant`.
+    private shortestOf :: (c: i64, q: i64, narrowBelow: bool) -> Decimal {
+        k := if narrowBelow then (q * 1262611 - 524031) >> 22 else (q * 1262611) >> 22;
+        lo_x := if narrowBelow then (4 * c - 1) else (4 * c - 2);
+        lower := scaleToOddExact(lo_x, q, k);
+        value := scaleToOddExact(4 * c, q, k);
+        upper := scaleToOddExact(4 * c + 2, q, k);
+        if (c & 1) != 0 {
+            lower += 1;
+            upper -= 1;
+        }
+
+        s := value >> 2;
+        if s >= 10 {
+            t := s / 10;
+            below := lower <= t * 40;
+            above := t * 40 + 40 <= upper;
+            if below != above {
+                mant := if above then t + 1 else t;
+                exp10 := k + 1;
+                while mant % 10 == 0 {
+                    mant = mant / 10;
+                    exp10 += 1;
+                }
+                return Decimal{ mant = mant, exp10 = exp10 };
+            }
+        }
+        below := lower <= s * 4;
+        above := s * 4 + 4 <= upper;
+        half := s * 4 + 2;
+        up := if below != above then above else (value > half or (value == half and (s & 1) != 0));
+        m := if up then s + 1 else s;
+        if m == 10 { return Decimal{ mant = 1, exp10 = k + 1 }; }
+        return Decimal{ mant = m, exp10 = k };
+    }
+
+    // Shortest exact decimal for finite strictly positive `f64`.
+    shortest :: (f: f64) -> Decimal {
+        bits := @reinterpret(u64, f);
+        ebits := ((bits >> (52 as u64)) & 0x7FF) as i64;
+        frac := bits & (0xFFFFFFFFFFFFF as u64);
+        if ebits == 0 { return shortestOf(frac as i64, -1074, false); }
+        c := (frac + ((1 as u64) << (52 as u64))) as i64;
+        return shortestOf(c, ebits - 1075, frac == 0 and ebits > 1);
+    }
+
+    // Shortest exact decimal for finite strictly positive `f32`.
+    shortest32 :: (f: f32) -> Decimal {
+        bits := @reinterpret(u32, f) as u64;
+        ebits := ((bits >> (23 as u64)) & 0xFF) as i64;
+        frac := bits & (0x7FFFFF as u64);
+        if ebits == 0 { return shortestOf(frac as i64, -149, false); }
+        c := (frac + ((1 as u64) << (23 as u64))) as i64;
+        return shortestOf(c, ebits - 150, frac == 0 and ebits > 1);
+    }
+}
+
+// =============================================================================
+// strconv scope
+// =============================================================================
+
+strconv :: scope {
+    ParseError :: error {
+        Empty;
+        InvalidSyntax;
+        Overflow;
+        InvalidBase;
+    }
+
+    private digitVal :: (b: u8, radix: i64) -> ?i64 {
+        d : i64 = 0;
+        if b >= '0' and b <= '9' {
+            d = (b - '0') as i64;
+        } else if b >= 'a' and b <= 'z' {
+            d = ((b - 'a') as i64) + 10;
+        } else if b >= 'A' and b <= 'Z' {
+            d = ((b - 'A') as i64) + 10;
+        } else {
+            return null;
+        }
+        if d >= radix { return null; }
+        return d;
+    }
+
+    private toLowerByte :: (b: u8) -> u8 {
+        if b >= 'A' and b <= 'Z' { return b + 32; }
+        return b;
+    }
+
+    private eqAsciiFold :: (s: string, lit: string) -> bool {
+        if s.len != lit.len { return false; }
+        i : i64 = 0;
+        while i < s.len {
+            if toLowerByte(s[i]) != lit[i] { return false; }
+            i += 1;
+        }
+        return true;
+    }
+
+    formatInt :: (buf: []u8, value: $T, base: i64 = 10) -> ?string {
+        if base < 2 or base > 36 { return null; }
+        neg := false;
+        mag : u64 = 0;
+        inline match T {
+            case signed: {
+                v := value as i64;
+                if v < 0 {
+                    neg = true;
+                    mag = (0 as u64) - (v as u64);
+                } else {
+                    mag = v as u64;
+                }
+            }
+            case unsigned: {
+                mag = value as u64;
+            }
+            else: return null;
+        }
+        digits := "0123456789abcdefghijklmnopqrstuvwxyz";
+        tmp : [66]u8 = ---;
+        pos : i64 = 66;
+        radix := base as u64;
+        if mag == 0 {
+            pos -= 1;
+            tmp[pos] = '0';
+        } else {
+            while mag > 0 {
+                pos -= 1;
+                tmp[pos] = digits[(mag % radix) as i64];
+                mag = mag / radix;
+            }
+        }
+        if neg {
+            pos -= 1;
+            tmp[pos] = '-';
+        }
+        need := 66 - pos;
+        if need > buf.len { return null; }
+        @memcpy(buf.ptr, *tmp[pos], need);
+        return string{ ptr = buf.ptr, len = need };
+    }
+
+    parseInt :: ($T: Type, s: string, base: i64 = 10) -> (T, !ParseError) {
+        if base != 0 and (base < 2 or base > 36) { raise .InvalidBase; }
+        if s.len == 0 { raise .Empty; }
+        i : i64 = 0;
+        neg := false;
+        if s[0] == '-' {
+            neg = true;
+            i = 1;
+        } else if s[0] == '+' {
+            i = 1;
+        }
+        if i >= s.len { raise .InvalidSyntax; }
+        inline match T {
+            case unsigned: {
+                if neg { raise .InvalidSyntax; }
+            }
+            else: {}
+        }
+        radix := base;
+        if radix == 0 {
+            radix = 10;
+            if s[i] == '0' and i + 2 < s.len {
+                p := s[i + 1];
+                if p == 'x' or p == 'X' { radix = 16; i += 2; }
+                else if p == 'b' or p == 'B' { radix = 2; i += 2; }
+                else if p == 'o' or p == 'O' { radix = 8; i += 2; }
+            }
+        }
+        maxU : u64 = 0xFFFFFFFFFFFFFFFF as u64;
+        inline match T {
+            case u8:  maxU = 0xFF as u64;
+            case u16: maxU = 0xFFFF as u64;
+            case u32: maxU = 0xFFFFFFFF as u64;
+            case u64: maxU = 0xFFFFFFFFFFFFFFFF as u64;
+            case usize: maxU = 0xFFFFFFFFFFFFFFFF as u64;
+            case i8:  maxU = if neg then (128 as u64) else (127 as u64);
+            case i16: maxU = if neg then (32768 as u64) else (32767 as u64);
+            case i32: maxU = if neg then (2147483648 as u64) else (2147483647 as u64);
+            case i64: maxU = if neg then (0x8000000000000000 as u64) else (0x7FFFFFFFFFFFFFFF as u64);
+            case isize: maxU = if neg then (0x8000000000000000 as u64) else (0x7FFFFFFFFFFFFFFF as u64);
+            else: {}
+        }
+        radixU := radix as u64;
+        acc : u64 = 0;
+        start := i;
+        while i < s.len {
+            d := digitVal(s[i], radix) ?? raise .InvalidSyntax;
+            du := d as u64;
+            if acc > (maxU - du) / radixU { raise .Overflow; }
+            acc = acc * radixU + du;
+            i += 1;
+        }
+        if i == start { raise .InvalidSyntax; }
+        inline match T {
+            case signed: {
+                if neg {
+                    res := (0 as u64) - acc;
+                    return res as T;
+                }
+                return acc as T;
+            }
+            else: {
+                return acc as T;
+            }
+        }
+    }
+
+    private packHexBits :: (mant: u64, exp2: i64, sticky: bool, is_f32: bool) -> u64 {
+        if mant == 0 { return 0; }
+        msb : i64 = -1;
+        tmp := mant;
+        while tmp != 0 {
+            msb += 1;
+            tmp = tmp >> (1 as u64);
+        }
+        prec : i64 = 53;
+        min_e : i64 = -1074;
+        max_e : i64 = 971;
+        bias : i64 = 1075;
+        inf_bits : u64 = 0x7FF0000000000000 as u64;
+        if is_f32 {
+            prec = 24;
+            min_e = -149;
+            max_e = 104;
+            bias = 150;
+            inf_bits = 0x7F800000 as u64;
+        }
+        e := exp2 + (msb + 1 - prec);
+        if e < min_e { e = min_e; }
+        rshift := e - exp2;
+        q : u64 = 0;
+        if rshift <= 0 {
+            lshift := 0 - rshift;
+            if lshift >= 64 { return inf_bits; }
+            q = mant << (lshift as u64);
+        } else if rshift > 60 {
+            return 0;
+        } else {
+            q = mant >> (rshift as u64);
+            half := ((mant >> ((rshift - 1) as u64)) & 1) != 0;
+            rem := false;
+            if rshift > 1 {
+                rem = (mant & (((1 as u64) << ((rshift - 1) as u64)) - 1)) != 0;
+            }
+            if half and (rem or sticky or ((q & 1) == 1)) { q += 1; }
+            if q >= ((1 as u64) << (prec as u64)) {
+                q = q >> (1 as u64);
+                e += 1;
+            }
+        }
+        if e > max_e { return inf_bits; }
+        p_lo := (1 as u64) << ((prec - 1) as u64);
+        if q < p_lo { return q; }
+        return (((e + bias) as u64) << ((prec - 1) as u64)) | (q - p_lo);
+    }
+
+    private parseFloatBits :: (s: string, is_f32: bool) -> (u64, !ParseError) {
+        if s.len == 0 { raise .Empty; }
+        i : i64 = 0;
+        neg := false;
+        if s[0] == '-' { neg = true; i = 1; }
+        else if s[0] == '+' { i = 1; }
+        if i >= s.len { raise .InvalidSyntax; }
+
+        sign : u64 = 0;
+        if neg {
+            if is_f32 { sign = 0x80000000 as u64; }
+            else { sign = 0x8000000000000000 as u64; }
+        }
+
+        rest := s[i..s.len];
+        if eqAsciiFold(rest, "inf") or eqAsciiFold(rest, "infinity") {
+            if is_f32 { return sign | (0x7F800000 as u64); }
+            return sign | (0x7FF0000000000000 as u64);
+        }
+        if eqAsciiFold(rest, "nan") {
+            if is_f32 { return sign | (0x7FC00000 as u64); }
+            return sign | (0x7FF8000000000000 as u64);
+        }
+
+        if i + 2 <= s.len and s[i] == '0' and (s[i + 1] == 'x' or s[i + 1] == 'X') {
+            i += 2;
+            mant : u64 = 0;
+            exp2 : i64 = 0;
+            ndig : i64 = 0;
+            sig_nibbles : i64 = 0;
+            sticky := false;
+            seen_dot := false;
+            while i < s.len {
+                c := s[i];
+                if c == '.' {
+                    if seen_dot { raise .InvalidSyntax; }
+                    seen_dot = true;
+                    i += 1;
+                    continue;
+                }
+                if c == 'p' or c == 'P' { break; }
+                hd := digitVal(c, 16) ?? raise .InvalidSyntax;
+                ndig += 1;
+                if mant == 0 and hd == 0 {
+                    if seen_dot and exp2 > 0 - SX3_EXP_CLAMP { exp2 -= 4; }
+                } else if sig_nibbles < 15 {
+                    mant = (mant << (4 as u64)) | (hd as u64);
+                    sig_nibbles += 1;
+                    if seen_dot and exp2 > 0 - SX3_EXP_CLAMP { exp2 -= 4; }
+                } else {
+                    if !seen_dot and exp2 < SX3_EXP_CLAMP { exp2 += 4; }
+                    if hd != 0 { sticky = true; }
+                }
+                i += 1;
+            }
+            if ndig == 0 { raise .InvalidSyntax; }
+            if i >= s.len or (s[i] != 'p' and s[i] != 'P') { raise .InvalidSyntax; }
+            i += 1;
+            eneg := false;
+            if i < s.len and (s[i] == '+' or s[i] == '-') {
+                if s[i] == '-' { eneg = true; }
+                i += 1;
+            }
+            edig : i64 = 0;
+            ev : i64 = 0;
+            while i < s.len {
+                d := digitVal(s[i], 10) ?? raise .InvalidSyntax;
+                if ev < SX3_EXP_CLAMP { ev = ev * 10 + d; }
+                edig += 1;
+                i += 1;
+            }
+            if edig == 0 { raise .InvalidSyntax; }
+            if eneg { exp2 -= ev; } else { exp2 += ev; }
+            return sign | packHexBits(mant, exp2, sticky, is_f32);
+        }
+
+        dec_start := i;
+        ndig : i64 = 0;
+        seen_dot := false;
+        while i < s.len {
+            c := s[i];
+            if c == '.' {
+                if seen_dot { raise .InvalidSyntax; }
+                seen_dot = true;
+                i += 1;
+                continue;
+            }
+            if c == 'e' or c == 'E' { break; }
+            _ = digitVal(c, 10) ?? raise .InvalidSyntax;
+            ndig += 1;
+            i += 1;
+        }
+        if ndig == 0 { raise .InvalidSyntax; }
+        if i < s.len and (s[i] == 'e' or s[i] == 'E') {
+            i += 1;
+            if i < s.len and (s[i] == '+' or s[i] == '-') { i += 1; }
+            edig : i64 = 0;
+            while i < s.len {
+                _ = digitVal(s[i], 10) ?? raise .InvalidSyntax;
+                edig += 1;
+                i += 1;
+            }
+            if edig == 0 { raise .InvalidSyntax; }
+        }
+        if i != s.len { raise .InvalidSyntax; }
+        return sign | __sx3_parse_dec_float_bits(*s[dec_start], s.len - dec_start, false, is_f32);
+    }
+
+    parseFloat :: ($T: Type, s: string) -> (T, !ParseError) {
+        inline match T {
+            case f32: {
+                bits := try parseFloatBits(s, true);
+                return @reinterpret(f32, bits as u32);
+            }
+            case f64: {
+                bits := try parseFloatBits(s, false);
+                return @reinterpret(f64, bits);
+            }
+            else: raise .InvalidSyntax;
+        }
+    }
+
+    private copyLit :: (buf: []u8, s: string) -> ?string {
+        if s.len > buf.len { return null; }
+        @memcpy(buf.ptr, s.ptr, s.len);
+        return string{ ptr = buf.ptr, len = s.len };
+    }
+
+    private formatDecimal :: (buf: []u8, neg: bool, d: decimal.Decimal) -> ?string {
+        digs : [20]u8 = ---;
+        dpos : i64 = 20;
+        mv := d.mant;
+        while mv > 0 {
+            dpos -= 1;
+            digs[dpos] = ('0' + ((mv % 10) as u8));
+            mv = mv / 10;
+        }
+        p := 20 - dpos;
+        point := d.exp10 + p - 1;
+
+        out : [32]u8 = ---;
+        n : i64 = 0;
+        if neg {
+            out[n] = '-';
+            n += 1;
+        }
+        if d.exp10 >= 0 and p + d.exp10 + 1 <= 18 {
+            @memcpy(*out[n], *digs[dpos], p);
+            n += p;
+            zi : i64 = 0;
+            while zi < d.exp10 {
+                out[n] = '0';
+                n += 1;
+                zi += 1;
+            }
+            out[n] = '.';
+            out[n + 1] = '0';
+            n += 2;
+        } else if point >= 0 and point <= p - 2 {
+            int_len := point + 1;
+            @memcpy(*out[n], *digs[dpos], int_len);
+            n += int_len;
+            out[n] = '.';
+            n += 1;
+            frac_len := p - int_len;
+            @memcpy(*out[n], *digs[dpos + int_len], frac_len);
+            n += frac_len;
+        } else if point < 0 and point >= -6 {
+            out[n] = '0';
+            out[n + 1] = '.';
+            n += 2;
+            nz := (0 - 1) - point;
+            zi : i64 = 0;
+            while zi < nz {
+                out[n] = '0';
+                n += 1;
+                zi += 1;
+            }
+            @memcpy(*out[n], *digs[dpos], p);
+            n += p;
+        } else {
+            out[n] = digs[dpos];
+            n += 1;
+            if p > 1 {
+                out[n] = '.';
+                n += 1;
+                @memcpy(*out[n], *digs[dpos + 1], p - 1);
+                n += p - 1;
+            }
+            out[n] = 'e';
+            n += 1;
+            e := point;
+            if e < 0 {
+                out[n] = '-';
+                n += 1;
+                e = 0 - e;
+            }
+            if e >= 100 {
+                out[n] = ('0' + ((e / 100) as u8));
+                e = e % 100;
+                out[n + 1] = ('0' + ((e / 10) as u8));
+                out[n + 2] = ('0' + ((e % 10) as u8));
+                n += 3;
+            } else if e >= 10 {
+                out[n] = ('0' + ((e / 10) as u8));
+                out[n + 1] = ('0' + ((e % 10) as u8));
+                n += 2;
+            } else {
+                out[n] = ('0' + (e as u8));
+                n += 1;
+            }
+        }
+        if n > buf.len { return null; }
+        @memcpy(buf.ptr, *out[0], n);
+        return string{ ptr = buf.ptr, len = n };
+    }
+
+    formatFloat :: (buf: []u8, value: $T) -> ?string {
+        inline match T {
+            case f32: {
+                bits := @reinterpret(u32, value) as u64;
+                neg := (bits >> (31 as u64)) != 0;
+                ebits := ((bits >> (23 as u64)) & 0xFF) as i64;
+                frac := bits & (0x7FFFFF as u64);
+                if ebits == 0xFF {
+                    if frac != 0 { return copyLit(buf, "nan"); }
+                    if neg { return copyLit(buf, "-inf"); }
+                    return copyLit(buf, "inf");
+                }
+                if ebits == 0 and frac == 0 {
+                    if neg { return copyLit(buf, "-0.0"); }
+                    return copyLit(buf, "0.0");
+                }
+                abs_f := @reinterpret(f32, (bits & (0x7FFFFFFF as u64)) as u32);
+                return formatDecimal(buf, neg, decimal.shortest32(abs_f));
+            }
+            case f64: {
+                bits := @reinterpret(u64, value);
+                neg := (bits >> (63 as u64)) != 0;
+                ebits := ((bits >> (52 as u64)) & 0x7FF) as i64;
+                frac := bits & (0xFFFFFFFFFFFFF as u64);
+                if ebits == 0x7FF {
+                    if frac != 0 { return copyLit(buf, "nan"); }
+                    if neg { return copyLit(buf, "-inf"); }
+                    return copyLit(buf, "inf");
+                }
+                if ebits == 0 and frac == 0 {
+                    if neg { return copyLit(buf, "-0.0"); }
+                    return copyLit(buf, "0.0");
+                }
+                abs_f := @reinterpret(f64, bits & (0x7FFFFFFFFFFFFFFF as u64));
+                return formatDecimal(buf, neg, decimal.shortest(abs_f));
+            }
+            else: @error("strconv.formatFloat expects 'f32' or 'f64'");
+        }
+    }
+}
+
+concat :: (..parts: []string) -> string {
+    total : i64 = 0;
+    i : i64 = 0;
+    while i < parts.len {
+        total += parts[i].len;
+        i += 1;
+    }
+    buf := context.allocator.allocBytes(total + 1, 1);
+    at : i64 = 0;
+    i = 0;
+    while i < parts.len {
+        p := parts[i];
+        if p.len > 0 {
+            @memcpy(*buf[at], p.ptr, p.len);
+            at += p.len;
+        }
+        i += 1;
+    }
+    buf[total] = 0;
+    return string{ ptr = buf, len = total };
+}

@@ -101,16 +101,18 @@ fn isRoot(m: *const Module, f: *const Function, name: []const u8) bool {
     return false;
 }
 
-/// Collect every function a global's initializer names. Protocol vtables and the
-/// process-wide default `Context` put function addresses in DATA, not in any
-/// call — a search that only walks function bodies would conclude every vtable
-/// method is dead and drop it.
+/// Collect every function a global's initializer names. The process-wide
+/// default `Context` and an `inline` protocol value put function addresses in
+/// DATA, not in any call — a search that only walks function bodies would
+/// conclude such a function is dead and drop it.
 ///
 /// The switch is exhaustive on purpose: a new `ConstantValue` arm that can carry
 /// a function must decide here, rather than silently hide one.
 fn collectConstFuncs(cv: inst.ConstantValue, out: *std.ArrayList(FuncId), alloc: std.mem.Allocator) !void {
     switch (cv) {
-        .vtable => |ids| for (ids) |slot| if (slot) |id| try out.append(alloc, id),
+        // A vtable's thunks are reached by the dispatches that read their
+        // slots (`Vtables`).
+        .vtable => {},
         .func_ref => |id| try out.append(alloc, id),
         .aggregate => |elems| for (elems) |e| try collectConstFuncs(e, out, alloc),
         // Carry no function reference.
@@ -209,10 +211,40 @@ const Escapes = struct {
     }
 };
 
+/// The vtable globals of each protocol vtable type. A protocol dispatch reads
+/// one slot: a `struct_gep` whose `base_type` is the vtable type and whose
+/// field is the slot. The binary holds the thunk at a slot only when binary
+/// code reads that slot, so a slot that only compile-time code dispatches (a
+/// build callback, a `@run` body) keeps its thunk, and what the thunk calls,
+/// out of the binary.
+const Vtables = struct {
+    by_type: std.AutoHashMapUnmanaged(types_mod.TypeId, std.ArrayList([]const ?FuncId)) = .empty,
+
+    fn init(alloc: std.mem.Allocator, m: *const Module) !Vtables {
+        var self: Vtables = .{};
+        errdefer self.deinit(alloc);
+        for (m.globals.items) |g| {
+            const iv = g.init_val orelse continue;
+            if (iv != .vtable) continue;
+            const entry = try self.by_type.getOrPut(alloc, g.ty);
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            try entry.value_ptr.append(alloc, iv.vtable);
+        }
+        return self;
+    }
+
+    fn deinit(self: *Vtables, alloc: std.mem.Allocator) void {
+        var it = self.by_type.valueIterator();
+        while (it.next()) |list| list.deinit(alloc);
+        self.by_type.deinit(alloc);
+    }
+};
+
 /// Compute the runtime-reachable set: a BFS from the roots over direct calls,
 /// plus every function whose address is taken (a `func_ref` or a closure
 /// trampoline can be called through a pointer we cannot follow statically, so
-/// treat it as reachable rather than risk dropping a live function).
+/// treat it as reachable rather than risk dropping a live function), plus the
+/// thunk at each vtable slot a reached function dispatches.
 pub fn compute(alloc: std.mem.Allocator, m: *const Module) !Reachability {
     const n = m.functions.items.len;
     var r = Reachability{
@@ -237,9 +269,8 @@ pub fn compute(alloc: std.mem.Allocator, m: *const Module) !Reachability {
         }
     }
 
-    // Functions named by global DATA (vtables, the default Context's allocator
-    // fns) are roots too: the code that calls them goes through the pointer, so
-    // no call edge leads there.
+    // Functions named by global DATA outside a vtable are roots too: the code
+    // that calls them goes through the pointer, so no call edge leads there.
     var from_data: std.ArrayList(FuncId) = .empty;
     defer from_data.deinit(alloc);
     for (m.globals.items) |g| {
@@ -258,8 +289,11 @@ pub fn compute(alloc: std.mem.Allocator, m: *const Module) !Reachability {
         try queue.append(alloc, id);
     }
 
+    var vtables = try Vtables.init(alloc, m);
+    defer vtables.deinit(alloc);
+
     r.has_roots = queue.items.len > 0;
-    try bfs(alloc, m, .{ .runtime = &escapes }, r.runtime, r.via, &queue);
+    try bfs(alloc, m, .{ .runtime = .{ .escapes = &escapes, .vtables = &vtables } }, r.runtime, r.via, &queue);
 
     // The compile-time graph: every function a `@run` wrapper, a type builder, or
     // a registered build callback can reach. Same traversal, different roots and
@@ -279,8 +313,9 @@ pub fn compute(alloc: std.mem.Allocator, m: *const Module) !Reachability {
 const Graph = union(enum) {
     /// A runtime body's call of a `@run` wrapper folds to the value the
     /// wrapper evaluates to: the binary never makes the call, and holds the
-    /// functions that value carries.
-    runtime: *Escapes,
+    /// functions that value carries. A runtime body's dispatch reaches the
+    /// thunk at the slot it reads.
+    runtime: struct { escapes: *Escapes, vtables: *const Vtables },
     compiler,
 };
 
@@ -311,6 +346,14 @@ fn bfs(
                     // An address-taken function may be called through a pointer.
                     .func_ref => |fid| fid,
                     .closure_create => |cc| cc.func,
+                    .struct_gep => |gep| {
+                        if (graph != .runtime) continue;
+                        const base = gep.base_type orelse continue;
+                        const tables = graph.runtime.vtables.by_type.get(base) orelse continue;
+                        for (tables.items) |slots| if (slots[gep.field_index]) |thunk|
+                            try visit(alloc, seen, via, queue, cur, thunk);
+                        continue;
+                    },
                     else => null,
                 };
                 const cid = callee orelse continue;
@@ -318,7 +361,7 @@ fn bfs(
                 const named = &m.functions.items[cid.index()];
                 if (graph == .runtime and ins.op == .call and !f.isComptimeOnly() and named.comptime_role == .run_wrapper) {
                     carried.clearRetainingCapacity();
-                    try graph.runtime.collect(cid, named.ret, &carried);
+                    try graph.runtime.escapes.collect(cid, named.ret, &carried);
                     for (carried.items) |id| try visit(alloc, seen, via, queue, cur, id);
                     continue;
                 }

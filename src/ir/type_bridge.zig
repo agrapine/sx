@@ -77,6 +77,7 @@ const StatelessInner = struct {
             else => null,
         };
     }
+    pub fn refuseInferredArrayLength(_: StatelessInner, _: ast.Span) void {}
     /// Leaf-name lookup for the shared dimension evaluator: a name that resolves
     /// to a module-global integer constant → its value. Shares
     /// `program_index.moduleConstInt` with the stateful body-lowering resolver so

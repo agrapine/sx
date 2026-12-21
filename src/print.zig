@@ -79,6 +79,7 @@ fn level(node: *const Node) u8 {
         .comptime_expr,
         .insert_expr,
         .function_type_expr,
+        .bound_alternatives,
         .closure_type_expr,
         .if_expr,
         .match_expr,
@@ -364,7 +365,11 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
             try writer.writeAll("?!");
         },
         .juxtaposition => |jx| {
-            try emitObject(jx.expr, false, writer);
+            if (jx.expr.data == .array_type_expr) {
+                try emitBare(jx.expr, writer);
+            } else {
+                try emitObject(jx.expr, false, writer);
+            }
             try writer.writeAll(" {");
             if (jx.has_header) {
                 try writer.writeAll(" |");
@@ -514,32 +519,7 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
             try printBlockStatements(node, writer);
             try writer.writeAll(" }");
         },
-        .if_expr => |ie| {
-            if (ie.is_comptime) try writer.writeAll("inline ");
-            try writer.writeAll("if ");
-            if (ie.binding_name) |name| {
-                try writeName(name, ie.binding_is_raw, writer);
-                try writer.writeAll(" := ");
-                try printHeader(ie.condition, Level.open, writer);
-            } else {
-                try printHeader(ie.condition, Level.logical_or, writer);
-            }
-            if (ie.is_inline) {
-                try writer.writeAll(" then ");
-                try emit(ie.then_branch, Level.logical_or, writer);
-                if (ie.else_branch) |eb| {
-                    try writer.writeAll(" else ");
-                    try emit(eb, Level.open, writer);
-                }
-            } else {
-                try writer.writeByte(' ');
-                try emitBare(ie.then_branch, writer);
-                if (ie.else_branch) |eb| {
-                    try writer.writeAll(" else ");
-                    try emitBare(eb, writer);
-                }
-            }
-        },
+        .if_expr => |*ie| try printIf(ie, ie.is_comptime, writer),
         .match_expr => |m| {
             if (m.is_comptime) try writer.writeAll("inline ");
             try writer.writeAll("match ");
@@ -549,7 +529,12 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
                 try writer.writeByte(' ');
                 if (arm.pattern) |pat| {
                     try writer.writeAll("case ");
-                    try emit(pat, Level.postfix, writer);
+                    // A type pattern parses as a type where the arm starts.
+                    const at: u8 = switch (pat.data) {
+                        .pointer_type_expr, .many_pointer_type_expr, .slice_type_expr, .array_type_expr, .optional_type_expr => Level.open,
+                        else => Level.postfix,
+                    };
+                    try emit(pat, at, writer);
                     try writer.writeByte(':');
                 } else {
                     try writer.writeAll("else:");
@@ -802,7 +787,7 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
         },
         .array_type_expr => |a| {
             try writer.writeByte('[');
-            try emit(a.length, Level.open, writer);
+            if (a.length) |len| try emit(len, Level.open, writer) else try writer.writeByte('_');
             try printSentinel(a.sentinel, writer);
             try writer.writeByte(']');
             try emit(a.element_type, Level.open, writer);
@@ -827,6 +812,10 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
             try writer.writeAll(") -> ");
             if (f.return_type) |rt| try emit(rt, Level.open, writer) else try writer.writeAll("void");
             try printAbi(f.abi, writer);
+        },
+        .bound_alternatives => |ba| for (ba.alternatives, 0..) |alt, i| {
+            if (i > 0) try writer.writeAll(" | ");
+            try emit(alt, Level.open, writer);
         },
         .closure_type_expr => |c| {
             try writer.writeAll("Closure");
@@ -1006,6 +995,37 @@ fn emitObject(node: *const Node, dot_led: bool, writer: Writer) anyerror!void {
         return;
     }
     try emit(node, Level.postfix, writer);
+}
+
+/// An `if`, `inline` before it where `inline_prefix`. Each `else if` of an
+/// `inline if` is selected at compile time as the head is, and takes no
+/// `inline` of its own.
+fn printIf(ie: *const ast.IfExpr, inline_prefix: bool, writer: Writer) anyerror!void {
+    if (inline_prefix) try writer.writeAll("inline ");
+    try writer.writeAll("if ");
+    if (ie.binding_name) |name| {
+        try writeName(name, ie.binding_is_raw, writer);
+        try writer.writeAll(" := ");
+        try printHeader(ie.condition, Level.open, writer);
+    } else {
+        try printHeader(ie.condition, Level.logical_or, writer);
+    }
+    if (ie.is_inline) {
+        try writer.writeAll(" then ");
+        try emit(ie.then_branch, Level.logical_or, writer);
+    } else {
+        try writer.writeByte(' ');
+        try emitBare(ie.then_branch, writer);
+    }
+    const eb = ie.else_branch orelse return;
+    try writer.writeAll(" else ");
+    if (ie.is_comptime and eb.data == .if_expr) {
+        try printIf(&eb.data.if_expr, false, writer);
+    } else if (ie.is_inline) {
+        try emit(eb, Level.open, writer);
+    } else {
+        try emitBare(eb, writer);
+    }
 }
 
 /// Print a statement header's expression (`if`, `while`, `for`, `match`,
@@ -1526,6 +1546,7 @@ fn printRuntimeClass(rc: *const ast.RuntimeClassDecl, writer: Writer) anyerror!v
             }
             if (m.selector_override) |sel| try writer.print(" {s}(selector = \"{s}\")", .{ contracts.objc_method_head, sel });
             if (m.jni_descriptor_override) |desc| try writer.print(" {s}(descriptor = \"{s}\")", .{ contracts.jni_method_head, desc });
+            if (m.jni_annotation) |ann| try writer.print(" {s}(annotation = \"{s}\")", .{ contracts.jni_method_head, ann });
             if (m.body) |body| {
                 try writer.writeByte(' ');
                 try emitBare(body, writer);

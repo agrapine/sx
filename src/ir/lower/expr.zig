@@ -27,6 +27,7 @@ const lower = @import("../lower.zig");
 const CoerceMode = @import("coerce.zig").CoerceMode;
 const lower_error = @import("error.zig");
 const lower_cast = @import("cast.zig");
+const lower_template = @import("template.zig");
 const Lowering = lower.Lowering;
 const Scope = lower.Scope;
 const binOpSymbol = Lowering.binOpSymbol;
@@ -418,9 +419,9 @@ fn fieldSlot(self: *Lowering, storage: Ref, struct_ty: TypeId, index: usize) Ref
 }
 
 fn coerceStructInitializer(self: *Lowering, value: Ref, field: types.TypeInfo.StructInfo.Field, index: usize, node: *const Node, span: ast.Span) Ref {
-    const saved_span = self.builder.current_span;
-    self.builder.current_span = .{ .start = span.start, .end = span.end };
-    defer self.builder.current_span = saved_span;
+    const saved_span = self.builder.cursor.span;
+    self.builder.cursor.span = .{ .start = span.start, .end = span.end };
+    defer self.builder.cursor.span = saved_span;
     const src_ty = self.builder.getRefType(value);
     if (refuseVoidElement(self, src_ty, field.ty, field.name, index, node.span)) return self.zeroValue(field.ty);
     return self.coerceOrErase(value, src_ty, field.ty, node);
@@ -630,8 +631,11 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
         // diagnostic + poison.
         structLiteralHeadType(self, name, sl.struct_name_is_raw, span)
     else if (sl.type_expr) |te|
-        // Generic struct literal: Pair(i32){ ... } — resolve type from type_expr
-        self.resolveTypeWithBindings(te)
+        if (te.data == .array_type_expr and te.data.array_type_expr.length == null)
+            resolveInferredArrayFromStructLiteral(self, te, sl, true) orelse .unresolved
+        else
+            // Generic struct literal: Pair(i32){ ... } — resolve type from type_expr
+            self.resolveTypeWithBindings(te)
     else
         self.target_type orelse .unresolved;
 
@@ -818,6 +822,10 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
         return self.zeroValue(ty);
     }
 
+    if (!ty.isBuiltin() and self.module.types.get(ty) == .array) {
+        return lowerArrayBraceLiteral(self, sl, ty, dest, span);
+    }
+
     // Get struct field types for coercion and ordering
     const struct_fields = self.getStructFields(ty);
 
@@ -975,6 +983,83 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
     // The self-trailing block writes into the value just built.
     if (sl.init_block) |ib| return self.lowerInitBlock(result, ty, ib, sl.init_block_self.?);
 
+    return result;
+}
+
+fn lowerArrayBraceLiteral(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId, dest: ?Lowering.TargetSlot, span: ast.Span) Ref {
+    const arr = self.module.types.get(ty).array;
+    const elem_ty = arr.element;
+    const sentinel = arr.sentinel;
+    const in_storage = self.buildRunsImpl(elem_ty);
+    const into: ?Ref = if (in_storage) self.slotFor(dest, ty) else null;
+    const storage: ?Ref = if (!in_storage) null else into orelse self.builder.alloca(ty);
+
+    var elems = std.ArrayList(Ref).empty;
+    defer elems.deinit(self.alloc);
+    var out_idx: usize = 0;
+
+    for (sl.field_inits) |fi| {
+        if (fi.value.data == .spread_expr) {
+            const contributions = lowerLiteralSpread(self, fi.value) orelse return self.zeroValue(ty);
+            defer self.alloc.free(contributions);
+            for (contributions) |c| {
+                var val = c.value;
+                if (elem_ty != .unresolved) {
+                    const val_ty = self.builder.getRefType(val);
+                    if (refuseVoidElement(self, val_ty, elem_ty, null, out_idx, fi.value.span)) {
+                        val = self.zeroValue(elem_ty);
+                    } else if (val_ty != elem_ty) {
+                        val = self.coerceToType(val, val_ty, elem_ty);
+                    }
+                }
+                if (storage) |at| self.builder.store(elementSlot(self, at, elem_ty, out_idx), val) else elems.append(self.alloc, val) catch unreachable;
+                out_idx += 1;
+            }
+            continue;
+        }
+        if (fi.name != null and !fi.was_shorthand) {
+            if (self.diagnostics) |d|
+                d.add(.err, "cannot use a named field initializer in an array literal", fi.name_span orelse fi.value.span);
+            return self.zeroValue(ty);
+        }
+        const saved_tt = self.target_type;
+        self.target_type = elem_ty;
+        const elem_at: ?Ref = if (storage) |at| elementSlot(self, at, elem_ty, out_idx) else null;
+        if (elem_at) |at| {
+            if (Lowering.initializesInPlace(fi.value)) self.target_slot = .{ .ptr = at, .ty = elem_ty };
+        }
+        var val = self.foldComptimeFloatInit(fi.value, elem_ty) orelse self.lowerExpr(fi.value);
+        self.target_slot = null;
+        self.target_type = saved_tt;
+        if (elem_ty != .unresolved) {
+            const val_ty = self.builder.getRefType(val);
+            if (refuseVoidElement(self, val_ty, elem_ty, null, out_idx, fi.value.span)) {
+                val = self.zeroValue(elem_ty);
+            } else if (val_ty != elem_ty) {
+                val = self.coerceToType(val, val_ty, elem_ty);
+            }
+        }
+        if (elem_at) |at| self.builder.store(at, val) else elems.append(self.alloc, val) catch unreachable;
+        out_idx += 1;
+    }
+
+    if (out_idx != arr.length) {
+        if (self.diagnostics) |d|
+            d.addFmt(.err, span, "array literal has {d} elements, expected {d}", .{ out_idx, arr.length });
+        return self.zeroValue(ty);
+    }
+
+    const at = storage orelse {
+        if (sentinel) |x| elems.append(self.alloc, self.sentinelValue(x, elem_ty)) catch unreachable;
+        const result = self.builder.structInit(elems.items, ty);
+        if (sl.init_block) |ib| return self.lowerInitBlock(result, ty, ib, sl.init_block_self.?);
+        return result;
+    };
+    if (sentinel) |x| self.builder.store(elementSlot(self, at, elem_ty, out_idx), self.sentinelValue(x, elem_ty));
+    if (sl.init_block) |ib| runInitBlock(self, at, ty, ib, sl.init_block_self.?);
+    const result = self.builder.load(at, ty);
+    if (into == null)
+        self.literal_storage = .{ .func = self.builder.cursor.func, .value = result, .ptr = at };
     return result;
 }
 
@@ -1553,9 +1638,15 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
         if (!self.identifierBindsVisibleValue(root)) {
             switch (self.qualifiedMemberVerdict(full_path)) {
                 .selected => |sel| {
-                    if (self.atScopedFunction(sel)) |fd| {
-                        if (self.atScopedGetter(fd)) |entry| return readAtScopedGetter(self, entry);
-                        return atScopedFunctionValue(self, fd, span);
+                    if (self.callableAuthorFn(sel.author)) |sf| {
+                        const fd = sf.decl;
+                        if (self.isAtScopedFunction(fd)) {
+                            if (self.atScopedGetter(fd)) |entry| return readAtScopedGetter(self, entry);
+                            return atScopedFunctionValue(self, fd, span);
+                        }
+                        if (self.target_type != .type_value) {
+                            if (lower_template.selectedType(self, sf)) |ty| return self.builder.constUndef(ty);
+                        }
                     }
                     const synth = self.alloc.create(Node) catch null;
                     if (synth) |n| {
@@ -1608,6 +1699,7 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
                         self.restoreLexicalContext(saved_global_src);
                     }
                     if (global_info) |gi| {
+                        if (gi.poisoned) return self.poison(.unresolved);
                         var obj_ty = self.selectedGlobalType(sel.author, gi);
                         var obj = self.builder.emit(.{ .global_get = gi.id }, obj_ty);
                         if (!obj_ty.isBuiltin() and self.module.types.get(obj_ty) == .pointer) {
@@ -1834,18 +1926,13 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
     var obj = self.lowerExpr(fa.object);
     var obj_ty = self.inferExprType(fa.object);
 
-    // A guard-narrowed optional local reads through implicitly: the
-    // guard proved presence, so plain field access unwraps exactly as
-    // the coercion sites do (narrowing parity for member
-    // access), BEFORE the pointer auto-deref so a `?*T` takes the
-    // ordinary load-through route. `?.` below keeps the optional;
-    // explicit spellings stay.
-    if (!fa.is_optional and !obj_ty.isBuiltin()) {
-        const nrw_info = self.module.types.get(obj_ty);
-        if (nrw_info == .optional and self.narrowed_refs.contains(obj)) {
-            obj_ty = nrw_info.optional.child;
-            obj = self.builder.emit(.{ .optional_unwrap = .{ .operand = obj } }, obj_ty);
-        }
+    if (!obj_ty.isBuiltin() and self.narrowed_refs.contains(obj)) {
+        const unwrapped = if (fa.is_optional)
+            self.unwrapNarrowedOptionalRef(obj, obj_ty)
+        else
+            self.unwrapNarrowedRef(obj, obj_ty);
+        obj = unwrapped.ref;
+        obj_ty = unwrapped.ty;
     }
 
     // Auto-deref: if the object is a pointer to a struct, load through it
@@ -2159,7 +2246,8 @@ pub fn lowerStructConstant(self: *Lowering, info: StructConstInfo, head: []const
 /// Produces ?FieldType: some(unwrap(p).field) if p has value, else null
 /// If FieldType is already optional (?U), flattens to ?U (no double wrapping)
 pub fn lowerOptionalChain(self: *Lowering, obj: Ref, fa: *const ast.FieldAccess, span: ast.Span) Ref {
-    const obj_ty = self.inferExprType(fa.object);
+    const ref_ty = self.builder.getRefType(obj);
+    const obj_ty = if (ref_ty != .unresolved) ref_ty else self.inferExprType(fa.object);
     // Get the inner (non-optional) type
     const inner_ty = if (!obj_ty.isBuiltin()) blk: {
         const info = self.module.types.get(obj_ty);
@@ -2666,7 +2754,7 @@ pub fn lowerEnumLiteral(self: *Lowering, node: *const Node) Ref {
         target = info.optional.child;
     }
 
-    const cs = self.builder.current_span;
+    const cs = self.builder.currentSpan();
     const span = ast.Span{ .start = cs.start, .end = cs.end };
 
     // An error-set destination types `.Name` as that set's member, membership
@@ -3091,6 +3179,179 @@ pub fn resolveVariantIndex(self: *Lowering, ty: TypeId, variant_name: []const u8
     return 0;
 }
 
+fn literalSpreadCount(self: *Lowering, spread: *const Node, diagnose: bool) ?u32 {
+    const fields = literalSpreadTypes(self, spread.data.spread_expr.operand) orelse {
+        if (diagnose) {
+            if (self.diagnostics) |d|
+                d.add(.err, "literal spread requires a pack, struct or fixed-length array value", spread.span);
+        }
+        return null;
+    };
+    defer self.alloc.free(fields);
+    return std.math.cast(u32, fields.len) orelse {
+        if (diagnose) {
+            if (self.diagnostics) |d|
+                d.add(.err, "array dimension does not fit in u32", spread.span);
+        }
+        return null;
+    };
+}
+
+pub fn expandedElementCount(self: *Lowering, elements: []const *const Node, diagnose: bool) ?u32 {
+    var total: u64 = 0;
+    for (elements) |elem| {
+        if (elem.data == .spread_expr) {
+            const count = literalSpreadCount(self, elem, diagnose) orelse return null;
+            total += count;
+        } else {
+            total += 1;
+        }
+        if (total > std.math.maxInt(u32)) {
+            if (diagnose) {
+                if (self.diagnostics) |d|
+                    d.add(.err, "array dimension does not fit in u32", elem.span);
+            }
+            return null;
+        }
+    }
+    return @intCast(total);
+}
+
+pub fn expandedFieldInitCount(self: *Lowering, inits: []const ast.StructFieldInit, diagnose: bool) ?u32 {
+    var total: u64 = 0;
+    for (inits) |fi| {
+        if (fi.value.data == .spread_expr) {
+            const count = literalSpreadCount(self, fi.value, diagnose) orelse return null;
+            total += count;
+        } else {
+            total += 1;
+        }
+        if (total > std.math.maxInt(u32)) {
+            if (diagnose) {
+                if (self.diagnostics) |d|
+                    d.add(.err, "array dimension does not fit in u32", fi.value.span);
+            }
+            return null;
+        }
+    }
+    return @intCast(total);
+}
+
+pub fn resolveInferredArrayFromStructLiteral(self: *Lowering, te: *const Node, sl: *const ast.StructLiteral, diagnose: bool) ?TypeId {
+    const mute = if (!diagnose) Lowering.Mute.enter(self) else null;
+    defer if (mute) |m| m.restore();
+    const at = te.data.array_type_expr;
+    const elem = self.resolveTypeWithBindings(at.element_type);
+    if (elem == .unresolved) return null;
+    const count = expandedFieldInitCount(self, sl.field_inits, diagnose) orelse return null;
+    const ty = self.module.types.arrayOfSentinel(elem, count, at.sentinel);
+    if (diagnose) self.checkTerminatorFits(te, ty);
+    return ty;
+}
+
+pub fn resolveDeclTypeAnnotation(self: *Lowering, ta: *const Node, init: ?*const Node) TypeId {
+    return resolveDeclTypeAnnotationInner(self, ta, init, true);
+}
+
+pub fn resolveDeclTypeAnnotationQuiet(self: *Lowering, ta: *const Node, init: ?*const Node) TypeId {
+    const mute = Lowering.Mute.enter(self);
+    defer mute.restore();
+    return resolveDeclTypeAnnotationInner(self, ta, init, false);
+}
+
+fn resolveDeclTypeAnnotationInner(self: *Lowering, ta: *const Node, init: ?*const Node, diagnose: bool) TypeId {
+    if (ta.data != .array_type_expr or ta.data.array_type_expr.length != null) {
+        return self.resolveType(ta);
+    }
+    const at = ta.data.array_type_expr;
+    const val = init orelse {
+        if (diagnose) self.refuseInferredArrayLength(ta.span);
+        return .unresolved;
+    };
+    const elem = self.resolveTypeWithBindings(at.element_type);
+    if (elem == .unresolved) return .unresolved;
+
+    switch (val.data) {
+        .array_literal => |al| {
+            const count = expandedElementCount(self, al.elements, diagnose) orelse return .unresolved;
+            const ty = self.module.types.arrayOfSentinel(elem, count, at.sentinel);
+            if (diagnose) self.checkTerminatorFits(ta, ty);
+            return ty;
+        },
+        .struct_literal => |sl| {
+            const is_anon = sl.struct_name == null and sl.type_expr == null;
+            const is_array_head = sl.type_expr != null and sl.type_expr.?.data == .array_type_expr;
+            if (is_anon or is_array_head) {
+                const count = expandedFieldInitCount(self, sl.field_inits, diagnose) orelse return .unresolved;
+                const ty = self.module.types.arrayOfSentinel(elem, count, at.sentinel);
+                if (diagnose) self.checkTerminatorFits(ta, ty);
+                return ty;
+            }
+        },
+        .undef_literal, .default_value => {
+            if (diagnose) {
+                if (self.diagnostics) |d|
+                    d.add(.err, "cannot infer array length for '[_]' from this initializer", val.span);
+            }
+            return .unresolved;
+        },
+        else => {},
+    }
+
+    if (self.untypedString(val)) |lit| {
+        if (elem != .u8) {
+            if (diagnose) {
+                if (self.diagnostics) |d|
+                    d.add(.err, "cannot infer array length for '[_]' from a string when the element type is not 'u8'", val.span);
+            }
+            return .unresolved;
+        }
+        if (at.sentinel) |s| {
+            if (s != 0) {
+                if (diagnose) {
+                    if (self.diagnostics) |d|
+                        d.add(.err, "cannot infer array length for '[_]' from a string with a non-zero sentinel", ta.span);
+                }
+                return .unresolved;
+            }
+        }
+        const bytes = self.stringLiteralBytes(lit);
+        const count = std.math.cast(u32, bytes.len) orelse {
+            if (diagnose) {
+                if (self.diagnostics) |d|
+                    d.add(.err, "array dimension does not fit in u32", val.span);
+            }
+            return .unresolved;
+        };
+        const ty = self.module.types.arrayOfSentinel(.u8, count, at.sentinel);
+        if (diagnose) self.checkTerminatorFits(ta, ty);
+        return ty;
+    }
+
+    const saved_target = self.target_type;
+    self.target_type = null;
+    const init_ty = switch (val.data) {
+        .comptime_expr => |ce| self.runGlobalType(self.inferExprType(ce.expr)),
+        else => self.inferExprType(val),
+    };
+    self.target_type = saved_target;
+
+    if (!init_ty.isBuiltin() and self.module.types.get(init_ty) == .array) {
+        const arr_len = self.module.types.get(init_ty).array.length;
+        const ty = self.module.types.arrayOfSentinel(elem, arr_len, at.sentinel);
+        if (diagnose) self.checkTerminatorFits(ta, ty);
+        return ty;
+    }
+
+    if (diagnose) {
+        if (self.diagnostics) |d| {
+            if (init_ty != .unresolved or !d.hasErrors())
+                d.add(.err, "cannot infer array length for '[_]' from this initializer", val.span);
+        }
+    }
+    return .unresolved;
+}
+
 pub fn lowerArrayLiteral(self: *Lowering, al: *const ast.ArrayLiteral, span: ast.Span) Ref {
     const dest = self.takeTargetSlot();
     var elems = std.ArrayList(Ref).empty;
@@ -3109,11 +3370,30 @@ pub fn lowerArrayLiteral(self: *Lowering, al: *const ast.ArrayLiteral, span: ast
     const in_storage = self.module.types.get(result_ty) == .array and self.buildRunsImpl(elem_ty);
     const into: ?Ref = if (in_storage) self.slotFor(dest, result_ty) else null;
     const storage: ?Ref = if (!in_storage) null else into orelse self.builder.alloca(result_ty);
+    var out_idx: usize = 0;
 
-    for (al.elements, 0..) |elem, i| {
+    for (al.elements) |elem| {
+        if (elem.data == .spread_expr) {
+            const contributions = lowerLiteralSpread(self, elem) orelse return self.typelessRecovery();
+            defer self.alloc.free(contributions);
+            for (contributions) |c| {
+                var val = c.value;
+                if (elem_ty != .unresolved) {
+                    const val_ty = self.builder.getRefType(val);
+                    if (refuseVoidElement(self, val_ty, elem_ty, null, out_idx, elem.span)) {
+                        val = self.zeroValue(elem_ty);
+                    } else if (val_ty != elem_ty) {
+                        val = self.coerceToType(val, val_ty, elem_ty);
+                    }
+                }
+                if (storage) |at| self.builder.store(elementSlot(self, at, elem_ty, out_idx), val) else elems.append(self.alloc, val) catch unreachable;
+                out_idx += 1;
+            }
+            continue;
+        }
         const old_tt = self.target_type;
         self.target_type = elem_ty;
-        const elem_at: ?Ref = if (storage) |at| elementSlot(self, at, elem_ty, i) else null;
+        const elem_at: ?Ref = if (storage) |at| elementSlot(self, at, elem_ty, out_idx) else null;
         if (elem_at) |at| {
             if (Lowering.initializesInPlace(elem)) self.target_slot = .{ .ptr = at, .ty = elem_ty };
         }
@@ -3133,20 +3413,21 @@ pub fn lowerArrayLiteral(self: *Lowering, al: *const ast.ArrayLiteral, span: ast
         // at `elem_ty` (the common `[N]i64`/`[N]Struct` case).
         if (elem_ty != .unresolved) {
             const val_ty = self.builder.getRefType(val);
-            if (refuseVoidElement(self, val_ty, elem_ty, null, elems.items.len, elem.span)) {
+            if (refuseVoidElement(self, val_ty, elem_ty, null, out_idx, elem.span)) {
                 val = self.zeroValue(elem_ty);
             } else if (val_ty != elem_ty) {
                 val = self.coerceToType(val, val_ty, elem_ty);
             }
         }
         if (elem_at) |at| self.builder.store(at, val) else elems.append(self.alloc, val) catch unreachable;
+        out_idx += 1;
     }
 
     const at = storage orelse {
         if (sentinel) |x| elems.append(self.alloc, self.sentinelValue(x, elem_ty)) catch unreachable;
         return self.builder.structInit(elems.items, result_ty);
     };
-    if (sentinel) |x| self.builder.store(elementSlot(self, at, elem_ty, al.elements.len), self.sentinelValue(x, elem_ty));
+    if (sentinel) |x| self.builder.store(elementSlot(self, at, elem_ty, out_idx), self.sentinelValue(x, elem_ty));
     const result = self.builder.load(at, result_ty);
     if (into == null)
         self.literal_storage = .{ .func = self.builder.cursor.func, .value = result, .ptr = at };
@@ -3161,7 +3442,8 @@ fn staticSliceArray(self: *Lowering, al: *const ast.ArrayLiteral, ty: TypeId) ?R
     var target = self.target_type orelse return null;
     while (!target.isBuiltin() and self.module.types.get(target) == .optional) target = self.module.types.get(target).optional.child;
     const slice = self.module.types.sliceInfoOf(target) orelse return null;
-    if (slice.sentinel != null or ty != self.module.types.arrayOf(slice.element, @intCast(al.elements.len))) return null;
+    const expanded_len = expandedElementCount(self, al.elements, false) orelse return null;
+    if (slice.sentinel != null or ty != self.module.types.arrayOf(slice.element, expanded_len)) return null;
     const errors_before = if (self.diagnostics) |d| d.errorCount() else 0;
     const global = self.constArrayGlobal(al.elements, slice.element) orelse {
         const errors_after = if (self.diagnostics) |d| d.errorCount() else 0;
@@ -3179,14 +3461,31 @@ fn elementSlot(self: *Lowering, storage: Ref, elem_ty: TypeId, index: usize) Ref
 /// slice is diagnosed here. A literal nothing types is diagnosed only where it
 /// is built, because a caller asking its type may still give it a target.
 pub fn arrayLiteralType(self: *Lowering, al: *const ast.ArrayLiteral) error{ NotAggregatePrefix, NoElementType }!TypeId {
-    const length: u32 = @intCast(al.elements.len);
+    return arrayLiteralTypeInner(self, al, false);
+}
+
+fn arrayLiteralTypeInner(self: *Lowering, al: *const ast.ArrayLiteral, diagnose: bool) error{ NotAggregatePrefix, NoElementType }!TypeId {
+    const mute = if (!diagnose) Lowering.Mute.enter(self) else null;
+    defer if (mute) |m| m.restore();
+    if (al.type_expr) |te| {
+        if (te.data == .array_type_expr and te.data.array_type_expr.length == null) {
+            const at = te.data.array_type_expr;
+            const elem = self.resolveTypeWithBindings(at.element_type);
+            if (elem == .unresolved) return error.NotAggregatePrefix;
+            const length = expandedElementCount(self, al.elements, diagnose) orelse return error.NotAggregatePrefix;
+            const ty = self.module.types.arrayOfSentinel(elem, length, at.sentinel);
+            if (diagnose) self.checkTerminatorFits(te, ty);
+            return ty;
+        }
+    }
+    const length = expandedElementCount(self, al.elements, diagnose) orelse return error.NotAggregatePrefix;
     if (al.type_expr) |te| {
         const resolved = self.resolveArrayLiteralType(te);
         if (resolved != .unresolved) {
             if (literalAggregate(self, resolved, length)) |ty| return ty;
             if (self.diagnostics) |d| {
                 const name = self.formatTypeName(resolved);
-                d.addFmt(.err, te.span, "a '.[ ]' literal's type prefix names the aggregate type, not the element type — '{s}' is not an array/vector/slice; annotate the binding instead: `x : [{d}]{s} = .[ … ]`", .{ name, al.elements.len, name });
+                d.addFmt(.err, te.span, "a '.[ ]' literal's type prefix names the aggregate type, not the element type — '{s}' is not an array/vector/slice; annotate the binding instead: `x : [{d}]{s} = .[ … ]`", .{ name, length, name });
             }
             return error.NotAggregatePrefix;
         }
@@ -3200,11 +3499,13 @@ pub fn arrayLiteralType(self: *Lowering, al: *const ast.ArrayLiteral) error{ Not
 /// The type of a `.[…]` literal built at `span`, where a literal nothing
 /// types is diagnosed.
 pub fn builtArrayLiteralType(self: *Lowering, al: *const ast.ArrayLiteral, span: ast.Span) ?TypeId {
-    return self.arrayLiteralType(al) catch |err| {
+    const ty = arrayLiteralTypeInner(self, al, true) catch |err| {
         if (err == error.NoElementType) if (self.diagnostics) |d|
             d.add(.err, "cannot infer the element type of this array literal — annotate it", span);
         return null;
     };
+    if (lower_template.refuseElement(self, ty, al, span)) return null;
+    return ty;
 }
 
 /// The array or vector a `.[…]` of `length` elements builds for the
@@ -3405,7 +3706,7 @@ pub fn lowerIndexExpr(self: *Lowering, ie: *const ast.IndexExpr) Ref {
     // A guard-narrowed container local indexes its PAYLOAD: the guard proved
     // presence, so `o[i]` is the element, not an optional chain.
     if (self.narrowedContainerChild(ie.object)) |child| {
-        const payload = self.lowerNarrowedContainer(ie.object, child);
+        const payload = self.lowerNarrowedContainer(ie.object);
         const idx = self.lowerIndexOperand(ie.index);
         return self.indexLoweredValue(payload, child, idx, ie.object.span);
     }
@@ -3526,8 +3827,8 @@ pub fn lowerSliceExpr(self: *Lowering, se: *const ast.SliceExpr) Ref {
     // A guard-narrowed container local slices its PAYLOAD; the view is over
     // the payload's storage.
     const narrowed_child = self.narrowedContainerChild(se.object);
-    const obj = if (narrowed_child) |child|
-        self.lowerNarrowedContainer(se.object, child)
+    const obj = if (narrowed_child != null)
+        self.lowerNarrowedContainer(se.object)
     else
         self.lowerExpr(se.object);
     const obj_ty = narrowed_child orelse self.inferExprType(se.object);
@@ -3945,6 +4246,8 @@ pub fn derefPointee(self: *Lowering, de: *const ast.DerefExpr, ptr: Ref) ?TypeId
         const name = self.formatTypeName(ptr_ty);
         if (!ptr_ty.isBuiltin() and self.module.types.get(ptr_ty) == .many_pointer) {
             d.addFmt(.err, de.operand.span, "cannot dereference with `.*`: '{s}' is a many-pointer — index an element instead (e.g. `p[0]`)", .{name});
+        } else if (!ptr_ty.isBuiltin() and self.module.types.get(ptr_ty) == .function) {
+            d.addFmt(.err, de.operand.span, "cannot dereference with `.*`: '{s}' is a function value, not a pointer — call it as it is", .{name});
         } else {
             d.addFmt(.err, de.operand.span, "cannot dereference with `.*`: '{s}' is not a pointer", .{name});
         }
@@ -3965,17 +4268,27 @@ pub fn diagOptionalOperand(self: *Lowering, opt_ty: TypeId, span: ast.Span) void
 /// optional. An operand not guard-narrowed is diagnosed and still unwrapped.
 pub fn unwrapOptionalOperand(self: *Lowering, operand: Ref, ty: TypeId, span: ast.Span) ?Ref {
     if (ty.isBuiltin()) return null;
-    const info = self.module.types.get(ty);
-    if (info != .optional) return null;
-    if (!self.narrowed_refs.contains(operand)) self.diagOptionalOperand(ty, span);
-    return self.builder.emit(.{ .optional_unwrap = .{ .operand = operand } }, info.optional.child);
+    if (self.module.types.get(ty) != .optional) return null;
+    const unwrapped = self.unwrapNarrowedRef(operand, ty);
+    var cur_ref = unwrapped.ref;
+    var cur_ty = unwrapped.ty;
+    if (!cur_ty.isBuiltin() and self.module.types.get(cur_ty) == .optional) {
+        self.diagOptionalOperand(cur_ty, span);
+        while (!cur_ty.isBuiltin() and self.module.types.get(cur_ty) == .optional) {
+            cur_ty = self.module.types.get(cur_ty).optional.child;
+            cur_ref = self.builder.emit(.{ .optional_unwrap = .{ .operand = cur_ref } }, cur_ty);
+        }
+    }
+    return cur_ref;
 }
 
 /// Reports `node`, a `?!`, at `level` when its operand is a binding narrowing
-/// proves present; true when it does.
+/// proves present at its innermost optional layer; true when it does.
 pub fn diagProvenUnwrap(self: *Lowering, node: *const Node, level: errors.Level) bool {
     const operand = node.data.force_unwrap.operand;
     if (operand.data != .identifier or !self.provenPresent(operand.data.identifier.name)) return false;
+    const narrowed_ty = self.narrowedType(operand, self.inferExprType(operand));
+    if (!narrowed_ty.isBuiltin() and self.module.types.get(narrowed_ty) == .optional) return false;
     const name = operand.data.identifier.name;
     if (self.diagnostics) |d| d.addFmt(level, node.span, "'{s}' is already proven present here; write '{s}' without '?!'", .{ name, name });
     return true;
@@ -3990,10 +4303,14 @@ pub fn lowerForceUnwrap(self: *Lowering, node: *const Node) Ref {
     // holds.
     if (fu.operand.data == .cast_expr and fu.operand.data.cast_expr.is_checked)
         return lower_cast.lowerChecked(self, &fu.operand.data.cast_expr, node, .assert);
-    const inner_ty = self.resolveOptionalInner(self.inferExprType(fu.operand));
+    const raw_ty = self.inferExprType(fu.operand);
+    const narrowed_ty = self.narrowedType(fu.operand, raw_ty);
+    const opt_ty = if (!narrowed_ty.isBuiltin() and self.module.types.get(narrowed_ty) == .optional) narrowed_ty else raw_ty;
+    const inner_ty = self.resolveOptionalInner(opt_ty);
     if (self.exprHasAddressableStorage(node)) return self.builder.load(forceUnwrapPlace(self, node), inner_ty);
-    _ = self.diagProvenUnwrap(node, .err);
-    const val = self.lowerExpr(fu.operand);
+    const refused = self.diagProvenUnwrap(node, .err);
+    const raw_val = self.lowerExpr(fu.operand);
+    const val = if (!refused and opt_ty != raw_ty) self.unwrapNarrowedRef(raw_val, raw_ty).ref else raw_val;
     stopUnlessPresent(self, val);
     return self.builder.optionalUnwrap(val, inner_ty);
 }
@@ -4002,11 +4319,15 @@ pub fn lowerForceUnwrap(self: *Lowering, node: *const Node) Ref {
 /// place, past the same stop on null.
 pub fn forceUnwrapPlace(self: *Lowering, node: *const Node) Ref {
     const fu = &node.data.force_unwrap;
-    _ = self.diagProvenUnwrap(node, .err);
-    const opt_ty = self.inferExprType(fu.operand);
-    const slot = self.lowerExprAsPtr(fu.operand);
-    stopUnlessPresent(self, self.builder.load(slot, opt_ty));
-    return self.optionalPayloadAddress(slot, opt_ty);
+    const refused = self.diagProvenUnwrap(node, .err);
+    const raw_ty = self.inferExprType(fu.operand);
+    const narrowed_ty = self.narrowedType(fu.operand, raw_ty);
+    const peel = !refused and narrowed_ty != raw_ty and !narrowed_ty.isBuiltin() and self.module.types.get(narrowed_ty) == .optional;
+    const base_slot = self.lowerExprAsPtr(fu.operand);
+    const peel_depth: usize = if (peel) self.provenDepth(fu.operand.data.identifier.name) else 0;
+    const peeled = self.narrowedPayloadAddress(base_slot, raw_ty, peel_depth);
+    stopUnlessPresent(self, self.builder.load(peeled.ptr, peeled.ty));
+    return self.optionalPayloadAddress(peeled.ptr, peeled.ty);
 }
 
 /// Stops the program unless the optional `val` is present; the present path
@@ -4016,7 +4337,7 @@ fn stopUnlessPresent(self: *Lowering, val: Ref) void {
     const null_bb = self.freshBlock("unwrap.null");
     self.builder.condBr(self.builder.optionalHasValue(val), present_bb, &.{}, null_bb, &.{});
     self.builder.switchToBlock(null_bb);
-    const cs = self.builder.current_span;
+    const cs = self.builder.currentSpan();
     const span = ast.Span{ .start = cs.start, .end = cs.end };
     const callee = self.synthNode(.{ .identifier = .{ .name = "@panic" } }, span, self.current_source_file);
     const msg = self.synthNode(.{ .string_literal = .{ .raw = "force-unwrap of a null optional" } }, span, self.current_source_file);
@@ -4026,16 +4347,20 @@ fn stopUnlessPresent(self: *Lowering, val: Ref) void {
 }
 
 pub fn lowerNullCoalesce(self: *Lowering, nc: *const ast.NullCoalesce) Ref {
-    const lhs = self.lowerExpr(nc.lhs);
-    const lhs_ty = self.inferExprType(nc.lhs);
-    if (self.isTypelessRecovery(lhs)) {
+    const raw_lhs = self.lowerExpr(nc.lhs);
+    const raw_lhs_ty = self.inferExprType(nc.lhs);
+    if (self.isTypelessRecovery(raw_lhs)) {
+        const lhs_ty = self.narrowedOptionalType(nc.lhs, raw_lhs_ty);
         const payload_ty = if (!lhs_ty.isBuiltin() and self.module.types.get(lhs_ty) == .optional) self.module.types.get(lhs_ty).optional.child else .unresolved;
         const saved_target = self.target_type;
         self.target_type = payload_ty;
         _ = self.lowerExpr(nc.rhs);
         self.target_type = saved_target;
-        return self.recoveryAt(lhs, payload_ty);
+        return self.recoveryAt(raw_lhs, payload_ty);
     }
+    const narrowed = self.unwrapNarrowedOptionalRef(raw_lhs, raw_lhs_ty);
+    const lhs = narrowed.ref;
+    const lhs_ty = narrowed.ty;
 
     // `??` requires an optional left operand. A resolved non-optional lhs is
     // malformed user input: diagnose it here instead of letting the
@@ -4072,6 +4397,7 @@ pub fn lowerNullCoalesce(self: *Lowering, nc: *const ast.NullCoalesce) Ref {
     self.builder.br(merge_bb, &.{unwrapped});
 
     // RHS block: evaluate fallback and branch to merge
+    var entry_snap = self.narrowSnapshot();
     self.builder.switchToBlock(rhs_bb);
     // Thread the optional's child type as the expected/target type so an
     // untyped struct literal default (`?? .{ ... }`) resolves to `T` rather
@@ -4084,6 +4410,7 @@ pub fn lowerNullCoalesce(self: *Lowering, nc: *const ast.NullCoalesce) Ref {
     var rhs = self.lowerExpr(nc.rhs);
     self.target_type = saved_tt;
     if (self.expressionDiverged(rhs)) {
+        self.narrowMergeSideBranch(&entry_snap, true);
         self.builder.switchToBlock(merge_bb);
         return self.builder.blockParam(merge_bb, 0, inner_ty);
     }
@@ -4109,6 +4436,7 @@ pub fn lowerNullCoalesce(self: *Lowering, nc: *const ast.NullCoalesce) Ref {
         rhs = self.builder.constNull(inner_ty); // typed placeholder — keeps the PHI well-formed
     }
     self.builder.br(merge_bb, &.{rhs});
+    self.narrowMergeSideBranch(&entry_snap, false);
 
     // Continue at merge
     self.builder.switchToBlock(merge_bb);
@@ -4182,9 +4510,9 @@ pub fn lowerExpr(self: *Lowering, node: *const Node) Ref {
     // restore so a parent's later emits keep the parent's span after a
     // child lowers. Skip the empty default so synthetic nodes don't reset
     // a meaningful enclosing span to offset 0.
-    const saved_span = self.builder.current_span;
-    defer self.builder.current_span = saved_span;
-    if (node.span.start != 0 or node.span.end != 0) self.builder.current_span = .{ .start = node.span.start, .end = node.span.end };
+    const saved_span = self.builder.cursor.span;
+    defer self.builder.cursor.span = saved_span;
+    if (node.span.start != 0 or node.span.end != 0) self.builder.cursor.span = .{ .start = node.span.start, .end = node.span.end };
     // Resolve this node's bare names in the module that wrote it, overriding
     // the body's defining-module pin for the whole recursive lowering.
     const author = Lowering.AuthorScope.enter(self, node);
@@ -4378,11 +4706,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                     // `inline for x in xs` element capture — lower the
                     // synthesized `xs[<i>]` it aliases.
                     if (binding.alias_node) |elem| break :blk self.lowerExpr(elem);
-                    // Flow narrowing: a name proven present by a
-                    // `!= null` guard tags its loaded value so the implicit
-                    // `?T → concrete` unwrap in `coerceMode` is permitted (an
-                    // un-narrowed unwrap is rejected, not silently zeroed).
-                    const is_narrowed = self.provenPresent(id.name);
+                    const narrowed_depth = self.provenDepth(id.name);
                     // Reading a cursor's storage as a value would copy a
                     // position the ABI owns; `*name` is the only way to reach
                     // it, and it never lowers the name as a value.
@@ -4390,11 +4714,11 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                         break :blk self.builder.constUndef(binding.ty);
                     if (binding.is_alloca) {
                         const loaded = self.builder.load(binding.ref, binding.ty);
-                        if (is_narrowed) self.narrowed_refs.put(loaded, {}) catch {};
+                        if (narrowed_depth > 0) self.narrowed_refs.put(loaded, narrowed_depth) catch {};
                         if (binding.literal_init) |init| self.literal_local_refs.put(loaded, .{ .binding = binding.id.?, .name = id.name, .init = init }) catch {};
                         break :blk loaded;
                     }
-                    if (is_narrowed) self.narrowed_refs.put(binding.ref, {}) catch {};
+                    if (narrowed_depth > 0) self.narrowed_refs.put(binding.ref, narrowed_depth) catch {};
                     break :blk binding.ref;
                 }
             }
@@ -4435,7 +4759,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
             // same-named one.
             if (self.lookupGlobal(id.name)) |gi| {
                 switch (self.selectGlobalAuthor(id.name)) {
-                    .resolved => |g| break :blk self.builder.emit(.{ .global_get = g.id }, g.ty),
+                    .resolved => |g| break :blk if (g.poisoned) self.poison(.unresolved) else self.builder.emit(.{ .global_get = g.id }, g.ty),
                     .not_a_global => {},
                     .ambiguous => {
                         if (self.diagnostics) |d|
@@ -4446,7 +4770,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                         if (self.bareNameMissWaits(id.name)) break :blk self.awaiting(.unresolved);
                         break :blk self.emitNotVisible(id.name, node.span);
                     },
-                    .untracked => break :blk self.builder.emit(.{ .global_get = gi.id }, gi.ty),
+                    .untracked => break :blk if (gi.poisoned) self.poison(.unresolved) else self.builder.emit(.{ .global_get = gi.id }, gi.ty),
                 }
             }
             // Check module-level value constants (e.g. AF_INET :i32: 2)
@@ -4475,6 +4799,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                     .none => break :blk self.emitModuleConst(id.name, ci_global, null),
                 }
             }
+            if (self.template_aliases.get(id.name)) |ty| break :blk self.builder.constUndef(ty);
             // Check if it's a function name — produce function pointer reference
             // Resolve mangled name for block-local functions
             const eff_fn_name = if (self.scope) |scope| scope.lookupFn(id.name) orelse id.name else id.name;
@@ -4486,7 +4811,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 std.mem.eql(u8, eff_fn_name, id.name) and
                 (if (self.scope) |scope| scope.lookup(id.name) == null else true) and
                 self.current_source_file != null and
-                self.selectCallableAuthor(id.name, self.environmentForSource(self.current_source_file.?).?, .non_generic) == .func;
+                self.selectCallableAuthor(id.name, self.environmentForSource(self.current_source_file.?).?, .all) == .func;
             if (self.program_index.contains(.function, eff_fn_name) or fn_author_only) {
                 // Visibility check only for user-typed bare names (id.name
                 // == eff_fn_name) without a UFCS alias. Mangled local-
@@ -4511,7 +4836,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                             else => break :fd_blk null,
                         }
                     };
-                    if (fd_any) |fd| break :blk functionTypeValue(self, fd);
+                    if (fd_any) |fd| if (!lower_template.isTemplate(fd)) break :blk functionTypeValue(self, fd);
                 }
                 // taking a bare same-name fn as a VALUE
                 // (func_ref, fn-ptr / closure coercion) must capture the
@@ -4526,8 +4851,9 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                         (if (self.scope) |scope| scope.lookup(id.name) == null else true))
                     {
                         if (self.current_source_file) |caller_file| {
-                            switch (self.selectCallableAuthor(id.name, self.environmentForSource(caller_file).?, .non_generic)) {
+                            switch (self.selectCallableAuthor(id.name, self.environmentForSource(caller_file).?, .all)) {
                                 .func => |sf| {
+                                    if (lower_template.selectedType(self, sf)) |ty| break :blk self.builder.constUndef(ty);
                                     var selected = sf;
                                     break :blk_fv self.selectedFuncId(&selected);
                                 },
@@ -4549,6 +4875,8 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                     break :blk_fv self.resolveFuncByName(eff_fn_name);
                 };
                 if (value_fid) |fid| break :blk functionPointerValue(self, fid, eff_fn_name, node.span);
+                // A generic function named as a value is its template.
+                if (lower_template.valueType(self, id.name)) |ty| break :blk self.builder.constUndef(ty);
             }
             // Type-as-value: a name that resolves to a TypeId
             // (primitive, alias, registered struct/enum/union,
@@ -4604,7 +4932,10 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 }
                 break :blk self.diagPackAsValue(pname, node.span, .generic);
             }
-            if (uop.op == .address_of) self.noteStorageWrite(uop.operand);
+            if (uop.op == .address_of) {
+                if (lower_template.refuseAddress(self, uop.operand)) break :blk self.poison(.unresolved);
+                self.noteStorageWrite(uop.operand);
+            }
             // address_of(index_expr) → emit index_gep (pointer to element) instead of index_get + addr_of
             if (uop.op == .address_of and uop.operand.data == .index_expr) {
                 const ie = &uop.operand.data.index_expr;
@@ -4677,6 +5008,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 }
                 // address_of(global) → emit global_addr (pointer to global, not load)
                 if (self.resolveGlobalRef(id_name, node.span)) |gi| {
+                    if (gi.poisoned) break :blk self.poison(.unresolved);
                     const ptr_ty = self.module.types.ptrTo(gi.ty);
                     break :blk self.builder.emit(.{ .global_addr = gi.id }, ptr_ty);
                 }
@@ -4684,15 +5016,19 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 // not a storage-backed array/struct const — those resolve above).
                 // Same defect as the local case: without storage, `@FORTY` would
                 // become `inttoptr (i64 <value> to ptr)`. Diagnose.
-                if (self.program_index.lookup(.module_const, id_name) != null) {
-                    switch (self.selectModuleConst(id_name)) {
-                        .resolved, .ambiguous, .none => {
-                            if (self.diagnostics) |d|
-                                d.addFmt(.err, node.span, "cannot take the address of constant '{s}' — a scalar '::' constant has no storage (use a '=' variable or a local copy for mutable data)", .{id_name});
-                            const const_ty = self.inferExprType(uop.operand);
-                            break :blk self.poison(if (const_ty == .unresolved) .unresolved else self.module.types.ptrTo(const_ty));
-                        },
-                        .own_opaque, .not_a_const => {},
+                if (self.program_index.lookup(.module_const, id_name)) |ci_global| {
+                    const poisoned: ?bool = switch (self.selectModuleConst(id_name)) {
+                        .resolved => |sel| sel.info.poisoned,
+                        .ambiguous => false,
+                        .none => ci_global.poisoned,
+                        .own_opaque, .not_a_const => null,
+                    };
+                    if (poisoned) |is_poisoned| {
+                        if (is_poisoned) break :blk self.poison(.unresolved);
+                        if (self.diagnostics) |d|
+                            d.addFmt(.err, node.span, "cannot take the address of constant '{s}' — a scalar '::' constant has no storage (use a '=' variable or a local copy for mutable data)", .{id_name});
+                        const const_ty = self.inferExprType(uop.operand);
+                        break :blk self.poison(if (const_ty == .unresolved) .unresolved else self.module.types.ptrTo(const_ty));
                     }
                 }
             }
@@ -4800,6 +5136,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 .bit_not => self.builder.emit(.{ .bit_not = .{ .operand = operand } }, self.builder.getRefType(operand)),
                 .xx => self.lowerXX(operand, uop.operand),
                 .address_of => blk2: {
+                    if (self.addressNamesFunction(uop.operand)) break :blk2 operand;
                     const inner_ty = self.inferExprType(uop.operand);
                     const ptr_ty = self.module.types.ptrTo(inner_ty);
                     break :blk2 self.builder.emit(.{ .addr_of = .{ .operand = operand } }, ptr_ty);
@@ -4949,6 +5286,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 };
             }
             if (self.lookupGlobal(te.name)) |gi| {
+                if (gi.poisoned) break :blk self.poison(.unresolved);
                 break :blk self.builder.emit(.{ .global_get = gi.id }, gi.ty);
             }
             // Type literal in expression position → first-class
@@ -5315,22 +5653,24 @@ pub fn checkConditionType(self: *Lowering, ty: TypeId, span: ast.Span) bool {
 /// type error via `checkConditionType`; on rejection a placeholder `false` is
 /// returned so lowering can continue to surface the diagnostic.
 pub fn lowerBoolCondition(self: *Lowering, node: *const Node) Ref {
-    const ty = self.inferExprType(node);
-    if (!self.checkConditionType(ty, node.span)) {
-        _ = self.lowerExpr(node); // still lower for side effects / further diagnostics
-        return self.builder.constBool(false);
+    const raw_v = self.lowerRead(node);
+    if (raw_v == .dead) return .dead;
+    const raw_ty = self.builder.getRefType(raw_v);
+    const narrowed = self.unwrapNarrowedOptionalRef(raw_v, raw_ty);
+    const v = narrowed.ref;
+    const ty = narrowed.ty;
+    if (ty == .unresolved) {
+        return if (self.isRecovery(v)) self.recoveryAt(v, .bool) else if (self.expansion.awaiting()) self.awaiting(.bool) else self.poison(.bool);
     }
-    const v = self.lowerRead(node);
-    if (ty == .unresolved) return v;
-    const v_ty = self.builder.getRefType(v);
+    if (!self.checkConditionType(ty, node.span)) return self.builder.constBool(false);
     return switch (self.module.types.get(ty)) {
         .signed, .unsigned, .usize, .isize, .@"enum", .@"error" => self.builder.emit(.{ .cmp_ne = .{
             .lhs = v,
-            .rhs = self.builder.constInt(0, v_ty),
+            .rhs = self.builder.constInt(0, ty),
         } }, .bool),
         .pointer, .many_pointer => self.builder.emit(.{ .cmp_ne = .{
             .lhs = v,
-            .rhs = self.builder.constNull(v_ty),
+            .rhs = self.builder.constNull(ty),
         } }, .bool),
         .optional => self.builder.emit(.{ .optional_has_value = .{ .operand = v } }, .bool),
         else => v,
@@ -5552,7 +5892,8 @@ pub fn lowerBinaryOp(self: *Lowering, node: *const Node) Ref {
         const rhs_is_null = bop.rhs.data == .null_literal;
         if (lhs_is_null or rhs_is_null) {
             const opt_node = if (rhs_is_null) bop.lhs else bop.rhs;
-            const opt_ty = self.inferExprType(opt_node);
+            const raw_ty = self.inferExprType(opt_node);
+            const opt_ty = self.narrowedOptionalType(opt_node, raw_ty);
             // An `any` is null when it views no value: its type is `void`.
             if (opt_ty == .any) {
                 const tag = self.builder.structGet(self.lowerExpr(opt_node), 1, .i64);
@@ -5563,7 +5904,8 @@ pub fn lowerBinaryOp(self: *Lowering, node: *const Node) Ref {
             if (!opt_ty.isBuiltin()) {
                 const info = self.module.types.get(opt_ty);
                 if (info == .optional) {
-                    const opt_val = self.lowerExpr(opt_node);
+                    const raw_val = self.lowerExpr(opt_node);
+                    const opt_val = self.unwrapNarrowedOptionalRef(raw_val, raw_ty).ref;
                     const has = self.builder.emit(.{ .optional_has_value = .{ .operand = opt_val } }, .bool);
                     // == null → !has_value, != null → has_value
                     return if (bop.op == .eq) self.builder.emit(.{ .bool_not = .{ .operand = has } }, .bool) else has;
@@ -5587,14 +5929,18 @@ pub fn lowerBinaryOp(self: *Lowering, node: *const Node) Ref {
         const null_on_rhs = bop.rhs.data == .null_literal;
         const null_on_lhs = bop.lhs.data == .null_literal;
         if (null_on_rhs or null_on_lhs) {
-            var other_ty = if (null_on_rhs) self.inferExprType(bop.lhs) else self.inferExprType(bop.rhs);
+            const other_node = if (null_on_rhs) bop.lhs else bop.rhs;
+            const raw_other_ty = self.inferExprType(other_node);
+            var other_ty = self.narrowedOptionalType(other_node, raw_other_ty);
             // Lower the non-null side first when its type isn't statically
             // inferable, and take the null's type from the lowered value —
             // never a guess.
             var pre_lowered: ?Ref = null;
             if (other_ty == .unresolved) {
-                pre_lowered = self.lowerExpr(if (null_on_rhs) bop.lhs else bop.rhs);
+                pre_lowered = self.lowerExpr(other_node);
                 other_ty = self.builder.getRefType(pre_lowered.?);
+            } else if (other_ty != raw_other_ty) {
+                pre_lowered = self.unwrapNarrowedOptionalRef(self.lowerExpr(other_node), raw_other_ty).ref;
             }
             if (other_ty != .void and other_ty != .unresolved) {
                 const saved_tt = self.target_type;
@@ -5715,9 +6061,9 @@ fn isRefusedOperand(self: *Lowering, ref: Ref) bool {
 /// A guard-narrowed optional operand's payload: it compares as its payload.
 fn narrowedPayload(self: *Lowering, operand: Ref, ty: TypeId) ?struct { ref: Ref, ty: TypeId } {
     if (ty.isBuiltin() or !self.narrowed_refs.contains(operand)) return null;
-    const info = self.module.types.get(ty);
-    if (info != .optional) return null;
-    return .{ .ref = self.builder.emit(.{ .optional_unwrap = .{ .operand = operand } }, info.optional.child), .ty = info.optional.child };
+    const unwrapped = self.unwrapNarrowedRef(operand, ty);
+    if (unwrapped.ty == ty) return null;
+    return .{ .ref = unwrapped.ref, .ty = unwrapped.ty };
 }
 
 /// The type a refused `op` yields: `bool` for a comparison, else `operands`.

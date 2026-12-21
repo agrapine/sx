@@ -115,6 +115,8 @@ pub const Node = struct {
         library_decl: LibraryDecl,
         framework_decl: FrameworkDecl,
         function_type_expr: FunctionTypeExpr,
+        /// `A | B | C` in a bound: the binder satisfies one alternative.
+        bound_alternatives: BoundAlternatives,
         closure_type_expr: ClosureTypeExpr,
         tuple_type_expr: TupleTypeExpr,
         return_type_expr: ReturnTypeExpr,
@@ -919,7 +921,7 @@ pub const ImportDecl = struct {
 };
 
 pub const ArrayTypeExpr = struct {
-    length: *Node, // int_literal for the size
+    length: ?*Node, // null for inferred-length `[_]T`
     element_type: *Node, // type_expr for the element type
     /// The `:X` terminator of `[N:X]T`. Storage is `length + 1` elements, the
     /// last holding `X`; `length` stays the written N.
@@ -1194,6 +1196,11 @@ pub const FunctionTypeExpr = struct {
     is_c_variadic: bool = false,
 };
 
+/// The alternatives of one bound (`$F/void | $R | () -> R`), in written order.
+pub const BoundAlternatives = struct {
+    alternatives: []const *Node,
+};
+
 pub const ClosureTypeExpr = struct {
     param_types: []const *Node,
     param_names: ?[]const ?[]const u8 = null, // optional documentation names
@@ -1329,6 +1336,10 @@ pub const RuntimeMethodDecl = struct {
     return_type: ?*Node, // null = void
     is_static: bool = false, // true for `static name :: ...`
     jni_descriptor_override: ?[]const u8 = null, // `@JniMethod("(Sig)Ret")` — JNI runtime only
+    /// `@JniMethod(annotation = "pkg.Name")`: the Java method of a defined
+    /// class carries this annotation in place of `@Override`, and declares a
+    /// method of its own. JNI runtime only.
+    jni_annotation: ?[]const u8 = null,
     selector_override: ?[]const u8 = null, // `@ObjcMethod("explicit:string")` — Obj-C runtime only
     body: ?*Node = null, // sx-side implementation (defined-class only). null = `;`-terminated decl referencing inherited / external method.
 };
@@ -1438,6 +1449,49 @@ pub fn bareName(node: *const Node) ?[]const u8 {
         .type_expr => |te| te.name,
         else => null,
     };
+}
+
+/// Call `visitor.binder(name)` for each `$` binder the type expression `node`
+/// writes, in the order written, and stop at the first call that answers
+/// false. False when a call answered false.
+pub fn eachBinder(node: *const Node, visitor: anytype) bool {
+    switch (node.data) {
+        .type_expr => |te| {
+            if (te.is_generic and !visitor.binder(te.name)) return false;
+            return eachBinderOf(te.protocol_constraints, visitor);
+        },
+        .bound_alternatives => |ba| return eachBinderOf(ba.alternatives, visitor),
+        .error_type_expr => |ete| return !ete.binder or visitor.binder(ete.operands[0]),
+        .function_type_expr => |ft| {
+            for (ft.param_types) |p| if (!eachBinder(p, visitor)) return false;
+            return if (ft.return_type) |rt| eachBinder(rt, visitor) else true;
+        },
+        .tuple_type_expr => |tt| return eachBinderOf(tt.field_types, visitor),
+        .return_type_expr => |rt| return eachBinderOf(rt.field_types, visitor),
+        .parameterized_type_expr => |pt| return eachBinderOf(pt.args, visitor),
+        .spread_expr => |se| return eachBinder(se.operand, visitor),
+        .optional_type_expr => |ot| return eachBinder(ot.inner_type, visitor),
+        .pointer_type_expr => |pt| return eachBinder(pt.pointee_type, visitor),
+        .many_pointer_type_expr => |mp| return eachBinder(mp.element_type, visitor),
+        .slice_type_expr => |st| return eachBinder(st.element_type, visitor),
+        .array_type_expr => |at| return eachBinder(at.element_type, visitor),
+        else => return true,
+    }
+}
+
+fn eachBinderOf(nodes: []const *Node, visitor: anytype) bool {
+    for (nodes) |n| if (!eachBinder(n, visitor)) return false;
+    return true;
+}
+
+/// Whether the type expression `node` writes a `$` binder.
+pub fn writesBinder(node: *const Node) bool {
+    const Any = struct {
+        fn binder(_: @This(), _: []const u8) bool {
+            return false;
+        }
+    };
+    return !eachBinder(node, Any{});
 }
 
 /// Whether the bare name `node` denotes was written with the backtick raw escape.

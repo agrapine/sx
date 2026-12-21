@@ -1,0 +1,1870 @@
+// Shared semantic analysis and lowering context, scopes, type metadata, and per-function state.
+
+@import "compiler/sema/cpu.sx";
+@import "compiler/sema/init_plan.sx";
+@import "compiler/sema/build_block.sx";
+
+sema_ctx :: scope {
+    @import "modules/std.sx";
+    @import "modules/std/slice.sx";
+    @import "compiler/frontend/ast.sx";
+    @import "compiler/frontend/token.sx";
+    @import "compiler/ir/sir.sx";
+    @import "compiler/ir/types.sx";
+    @import "compiler/ir/module.sx";
+    @import "compiler/imports.sx";
+    @import "compiler/diagnostic.sx";
+    @import "compiler/sema/symbols.sx";
+
+    private hashU32x3 :: (k0: u32, k1: u32, k2: u32) -> u64 {
+        h : u64 = 14695981039346656037;
+        h = (h ^ k0) * 1099511628211;
+        h = (h ^ k1) * 1099511628211;
+        h = (h ^ k2) * 1099511628211;
+        return h ^ (h >> (32 as u64));
+    }
+
+    U32KeySlot :: struct {
+        occupied: bool = false;
+        k0: u32 = 0;
+        k1: u32 = 0;
+        k2: u32 = 0;
+        val: u32 = 0;
+    }
+
+    U32KeyMap :: struct {
+        slots: List(U32KeySlot) = .{};
+        len: i64 = 0;
+
+        deinit :: (self: *U32KeyMap) {
+            self.slots.deinit();
+            self.len = 0;
+        }
+
+        grow :: (self: *U32KeyMap, newCap: i64) {
+            next := List(U32KeySlot).withCapacity(newCap);
+            i : i64 = 0;
+            while i < newCap {
+                next.append(U32KeySlot{});
+                i += 1;
+            }
+            mask := (newCap - 1) as u64;
+            i = 0;
+            while i < self.slots.len {
+                sl := self.slots.items[i];
+                if sl.occupied {
+                    idx := (hashU32x3(sl.k0, sl.k1, sl.k2) & mask) as i64;
+                    while next.items[idx].occupied {
+                        idx = (idx + 1) & (newCap - 1);
+                    }
+                    next.items[idx] = sl;
+                }
+                i += 1;
+            }
+            self.slots.deinit();
+            self.slots = next;
+        }
+
+        get3 :: (self: *U32KeyMap, k0: u32, k1: u32, k2: u32) -> ?u32 {
+            if self.slots.len == 0 { return null; }
+            h := hashU32x3(k0, k1, k2);
+            mask := (self.slots.len - 1) as u64;
+            idx := (h & mask) as i64;
+            while true {
+                sl := self.slots.items[idx];
+                if !sl.occupied { return null; }
+                if sl.k0 == k0 and sl.k1 == k1 and sl.k2 == k2 {
+                    return sl.val;
+                }
+                idx = (idx + 1) & (self.slots.len - 1);
+            }
+            return null;
+        }
+
+        put3 :: (self: *U32KeyMap, k0: u32, k1: u32, k2: u32, val: u32) {
+            if self.slots.len == 0 {
+                self.grow(16);
+            } else if (self.len + 1) * 10 >= self.slots.len * 7 {
+                self.grow(self.slots.len * 2);
+            }
+            h := hashU32x3(k0, k1, k2);
+            mask := (self.slots.len - 1) as u64;
+            idx := (h & mask) as i64;
+            while true {
+                if !self.slots.items[idx].occupied {
+                    self.slots.items[idx] = U32KeySlot{ occupied = true, k0 = k0, k1 = k1, k2 = k2, val = val };
+                    self.len += 1;
+                    return;
+                }
+                if self.slots.items[idx].k0 == k0 and self.slots.items[idx].k1 == k1 and self.slots.items[idx].k2 == k2 {
+                    self.slots.items[idx].val = val;
+                    return;
+                }
+                idx = (idx + 1) & (self.slots.len - 1);
+            }
+        }
+
+        get2 :: (self: *U32KeyMap, k0: u32, k1: u32) -> ?u32 {
+            return self.get3(k0, k1, 0);
+        }
+
+        put2 :: (self: *U32KeyMap, k0: u32, k1: u32, val: u32) {
+            self.put3(k0, k1, 0, val);
+        }
+    }
+
+    EnumConst :: struct {
+        ty: u32 = 0;
+        tag: i64 = 0;
+    }
+
+    ComptimeVal :: enum {
+        none;
+        int_v: i64;
+        uint_v: u64;
+        f32_v: f32;
+        float_v: f64;
+        bool_v: bool;
+        str_v: string;
+        type_v: u32;
+        enum_v: EnumConst;
+        host_tag: string;
+        null_v;
+        void_v;
+        opt_v: u32;
+        fn_val_v: u32;
+        agg_v: u32;
+        slice_v: u32;
+        global_ptr_v: u32;
+        err_v: u32;
+        fn_ref_v: u32;
+        iface_v: u32;
+        obj_ptr_v: u32;
+    }
+
+    OptConst :: struct {
+        ty: u32 = 0;
+        hasValue: bool = false;
+        payload: ComptimeVal = .none;
+    }
+
+    AggConst :: struct {
+        ty: u32 = 0;
+        isEnumPayload: bool = false;
+        enumTag: i64 = 0;
+        elems: List(ComptimeVal) = .{};
+    }
+
+    GlobalRefConst :: struct {
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+    }
+
+    FnRefConst :: struct {
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+        ty: u32 = ir_types.TYPE_VOID;
+        name: string = "";
+    }
+
+    // An interface handle that leaves compile time. `referent` is the
+    // `global_ptr_v` or `obj_ptr_v` the handle borrows, and `concreteTy` the
+    // type it carries.
+    IfaceConst :: struct {
+        ty: u32 = 0;
+        concreteTy: u32 = 0;
+        referent: ComptimeVal = .none;
+    }
+
+    // A compile-time temporary that a value leaving compile time points to.
+    // Every pointer to it becomes the address of one anonymous global, which
+    // holds `val`.
+    CtObject :: struct {
+        ty: u32 = 0;
+        val: ComptimeVal = .none;
+        gid: ?u32 = null;
+    }
+
+    ErrConst :: struct {
+        ty: u32 = 0;
+        tagId: u32 = 0;
+        name: string = "";
+        hasPayload: bool = false;
+        payload: ComptimeVal = .none;
+    }
+
+    CSymSig :: struct {
+        fid: ?u32 = null;
+        paramTys: List(u32) = .{};
+        retTy: u32 = ir_types.TYPE_VOID;
+        isCVariadic: bool = false;
+    }
+
+    BuildOptField :: struct {
+        name: string = "";
+        val: ComptimeVal = .none;
+    }
+
+    SpecEntry :: struct {
+        modId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+        recursiveDepth: u32 = 0;
+        parent: ?u32 = null;
+        // The call that made this instance of a generic function.
+        instantiatedAt: ?SourceSite = null;
+    }
+
+    PendingFnBody :: struct {
+        fid: u32 = 0;
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        fnNodeId: ast.NodeId = 0;
+        subst: TypeSubst = .{};
+        packStartRef: u32 = 0;
+        packArgTys: List(u32) = .{};
+        inheritedLocals: List(LocalVar) = .{};
+        isMain: bool = false;
+        retTyPending: bool = false;
+        retIsGeneric: bool = false;
+        specNode: ?u32 = null;
+        defaultIfaceNode: ?ast.NodeId = null;
+    }
+
+    SPEC_RECURSION_LIMIT : u32 : 1024;
+
+    PackElemVal :: struct {
+        ref: u32 = 0;
+        ty: u32 = 0;
+    }
+
+    PackConstraint :: struct {
+        name: string = "";
+        modId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+    }
+
+    SubstKind :: enum u8 {
+        ty_b = 0;
+        val_b = 1;
+        type_pack_b = 2;
+        val_pack_b = 3;
+        // A compile-time parameter that an argument binds at run time: an
+        // enum variant whose payload has no value at compile time.
+        rt_b = 4;
+    }
+
+    SubstBinding :: struct {
+        name: string = "";
+        kind: SubstKind = .ty_b;
+        ty: ?u32 = null;
+        val: ComptimeVal = .none;
+        typePack: List(u32) = .{};
+        valPack: List(PackElemVal) = .{};
+        packConstraint: ?PackConstraint = null;
+    }
+
+    TypeSubst :: struct {
+        items: List(SubstBinding) = .{};
+        selfType: ?u32 = null;
+
+        clone :: (self: *TypeSubst) -> TypeSubst {
+            out := TypeSubst{ selfType = self.selfType };
+            i : i64 = 0;
+            while i < self.items.len {
+                out.items.append(self.items.items[i]);
+                i += 1;
+            }
+            return out;
+        }
+
+        find :: (self: *TypeSubst, name: string) -> ?SubstBinding {
+            i := self.items.len;
+            while i > 0 {
+                i -= 1;
+                if slice.equal(self.items.items[i].name, name) {
+                    return self.items.items[i];
+                }
+            }
+            return null;
+        }
+
+        bindType :: (self: *TypeSubst, name: string, tid: u32) {
+            self.items.append(SubstBinding{ name = name, kind = .ty_b, ty = tid });
+        }
+
+        // Rebinds the nearest type binding of `name` in place.
+        setType :: (self: *TypeSubst, name: string, tid: u32) {
+            i := self.items.len;
+            while i > 0 {
+                i -= 1;
+                if slice.equal(self.items.items[i].name, name) {
+                    self.items.items[i].ty = tid;
+                    return;
+                }
+            }
+        }
+
+        bindVal :: (self: *TypeSubst, name: string, v: ComptimeVal) {
+            self.items.append(SubstBinding{ name = name, kind = .val_b, val = v });
+        }
+
+        bindTypedVal :: (self: *TypeSubst, name: string, tid: ?u32, v: ComptimeVal) {
+            self.items.append(SubstBinding{ name = name, kind = .val_b, ty = tid, val = v });
+        }
+
+        bindRuntime :: (self: *TypeSubst, name: string, tid: u32) {
+            self.items.append(SubstBinding{ name = name, kind = .rt_b, ty = tid });
+        }
+
+        // Whether `name` is a compile-time parameter that an argument binds at
+        // run time.
+        bindsRuntime :: (self: *TypeSubst, name: string) -> bool {
+            if sb := self.find(name) { return sb.kind == .rt_b; }
+            return false;
+        }
+
+        bindValPack :: (self: *TypeSubst, name: string, vals: List(PackElemVal), pcon: ?PackConstraint) {
+            self.items.append(SubstBinding{ name = name, kind = .val_pack_b, valPack = vals, packConstraint = pcon });
+        }
+    }
+
+    StructTypeInfo :: struct {
+        tid: u32 = 0;
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+        subst: TypeSubst = .{};
+        fieldDefaults: List(?ast.NodeId) = .{};
+        fieldIsPrivate: List(bool) = .{};
+        hasPrivateFields: bool = false;
+        fieldsReady: bool = false;
+        isBodyLocal: bool = false;
+        inheritedLocals: List(LocalVar) = .{};
+        declFid: ?u32 = null;
+        isLambdaEnv: bool = false;
+        isGenericFnVal: bool = false;
+        lambdaNodeId: ast.NodeId = 0;
+        lambdaTrampolineFid: ?u32 = null;
+        lambdaClosureTy: ?u32 = null;
+        lambdaParamTys: List(u32) = .{};
+        lambdaRetTy: ?u32 = null;
+    }
+
+    EnumTypeInfo :: struct {
+        tid: u32 = 0;
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+        elseName: ?string = null;
+        variantsReady: bool = false;
+        isAnon: bool = false;
+        subst: TypeSubst = .{};
+        isBodyLocal: bool = false;
+        inheritedLocals: List(LocalVar) = .{};
+        declFid: ?u32 = null;
+    }
+
+    UnionTypeInfo :: struct {
+        tid: u32 = 0;
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+        fieldsReady: bool = false;
+        isAnon: bool = false;
+    }
+
+    ErrorSetTypeInfo :: struct {
+        tid: u32 = 0;
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+        ownerId: ?u32 = null;
+        tagNames: List(string) = .{};
+        tagIds: List(u32) = .{};
+        tagPayloads: List(u32) = .{};
+    }
+
+    IfaceMethodSig :: struct {
+        name: string = "";
+        paramTys: List(u32) = .{};
+        retTy: u32 = ir_types.TYPE_VOID;
+        fnPtrTy: u32 = ir_types.TYPE_VOID;
+        receiverIsPtr: bool = true;
+    }
+
+    GenericArg :: enum {
+        ty: u32;
+        int_v: i64;
+    }
+
+    InterfaceTypeInfo :: struct {
+        tid: u32 = 0;
+        vtableTy: u32 = 0;
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+        name: string = "";
+        genericArgs: List(GenericArg) = .{};
+        methods: List(IfaceMethodSig) = .{};
+        methodsReady: bool = false;
+    }
+
+    SourceSite :: struct {
+        modId: u32;
+        nid: ast.NodeId;
+    }
+
+    VtableInstance :: struct {
+        ifaceTy: u32 = 0;
+        concreteTy: u32 = 0;
+        gid: u32 = 0;
+        impModId: u32 = 0;
+        impScopeId: u32 = 0;
+        impNodeId: ast.NodeId = 0;
+        erasureSite: ?SourceSite = null;
+    }
+
+    DeferredVtableRetCheck :: struct {
+        fid: u32;
+        ifaceTy: u32;
+        concreteTy: u32;
+        methodName: string;
+        wantRet: u32;
+        errSite: SourceSite;
+    }
+
+    InheritedParamDefault :: struct {
+        defModId: u32 = 0;
+        defScopeId: u32 = 0;
+        defDeclName: string = "";
+        defExpr: ast.NodeId = 0;
+    }
+
+    GlobalInfo :: struct {
+        gid: u32 = 0;
+        ty: u32 = ir_types.TYPE_VOID;
+        isConst: bool = false;
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+        sourceName: ?string = null;
+        initDone: bool = false;
+        staticInitDone: bool = false;
+    }
+
+    FuncInfo :: struct {
+        fid: u32 = 0;
+        name: string = "";
+        retTy: u32 = ir_types.TYPE_VOID;
+        paramNames: List(string) = .{};
+        paramTys: List(u32) = .{};
+        paramDefaults: List(?ast.NodeId) = .{};
+        hasImplicitCtx: bool = false;
+        isExtern: bool = false;
+        isCVariadic: bool = false;
+        bodyLowered: bool = false;
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+        sourceModId: ?u32 = null;
+        sourceName: ?string = null;
+        declSpanStart: ?u32 = null;
+        subst: TypeSubst = .{};
+        raisedErrTags: List(u32) = .{};
+        tryCalleeFids: List(u32) = .{};
+        hasDynamicErr: bool = false;
+        // Set when only code that runs at compile time named the function
+        // first: its body is lowered as an arm of `if @comptime.active` is.
+        comptimeOnly: bool = false;
+        // The first call in the body, outside an arm of `if @comptime.active`,
+        // of an intrinsic with no run-time form.
+        comptimeOnlyCall: ?ComptimeOnlyCall = null;
+    }
+
+    ComptimeOnlyCall :: struct {
+        modId: u32 = 0;
+        nid: ast.NodeId = 0;
+        name: string = "";
+    }
+
+    BindingOrigin :: enum u8 {
+        mutable_local = 0;
+        local_const = 1;
+        comptime_param = 2;
+        for_element = 3;
+        range_index = 4;
+        match_payload = 5;
+        catch_err = 6;
+        pack_elem_alias = 7;
+        reflected_member_alias = 8;
+        by_ref_capture = 9;
+    }
+
+    LocalVar :: struct {
+        name: string = "";
+        ty: ?u32 = null;
+        ptrRef: ?u32 = null;
+        valRef: ?u32 = null;
+        isConst: bool = false;
+        isUntypedString: bool = false;
+        isUntypedFloat: bool = false;
+        isByRef: bool = false;
+        isImmutableCapture: bool = false;
+        origin: BindingOrigin = .mutable_local;
+        guardedByErr: ?string = null;
+        errCalleeFid: ?u32 = null;
+        errCalleeGroup: ?u32 = null;
+        comptimeVal: ComptimeVal = .none;
+        localDecl: ?symbols.DeclEntry = null;
+        // The declaration whose code declares this local. Code written
+        // outside it does not see the local.
+        writtenIn: ?SourceRegion = null;
+        localSubst: TypeSubst = .{};
+        packConstraint: ?PackConstraint = null;
+        // The initializer of a `::` local constant that has no compile-time
+        // value of its own: a `@run` evaluates it again.
+        constInit: ?LocalConstInit = null;
+    }
+
+    SourceRegion :: struct {
+        modId: u32 = 0;
+        start: u32 = 0;
+        end: u32 = 0;
+    }
+
+    LocalConstInit :: struct {
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+    }
+
+    DeferEntry :: struct {
+        nodeId: ast.NodeId = 0;
+        scopeDepth: i64 = 0;
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        provenPresent: List(?string) = .{};
+    }
+
+    LoopFrame :: struct {
+        breakBlk: u32 = 0;
+        continueBlk: u32 = 0;
+        deferDepth: i64 = 0;
+    }
+
+    CallerSite :: struct {
+        modId: u32;
+        nodeId: ast.NodeId;
+        declPath: ?string = null;
+        declNodeId: ?ast.NodeId = null;
+    }
+
+    RetCallableSource :: enum u8 {
+        fn_ptr = 0;
+        lambda_lit = 1;
+    }
+
+    RhsEndedEntry :: struct {
+        nodeId: ast.NodeId = 0;
+        name: string = "";
+    }
+
+    TargetSlot :: struct {
+        ptr: u32 = 0;
+        ty: u32 = ir_types.TYPE_VOID;
+    }
+
+    LiteralStorage :: struct {
+        fid: u32 = 0;
+        valRef: u32 = 0;
+        ptrRef: u32 = 0;
+    }
+
+    PostLinkCallback :: struct {
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+        isLambda: bool = false;
+    }
+
+    BuildEmitResult :: enum {
+        ok: string;
+        err: string;
+    }
+
+    BuildLinkRequest :: struct {
+        objects: []string;
+        output: string;
+        libraries: []string;
+        frameworks: []string;
+        flags: []string;
+        target: string;
+    }
+
+    BuildHooks :: struct {
+        ctx: *void;
+        emitObject: (*void) -> BuildEmitResult;
+        link: (*void, *BuildLinkRequest) -> ?string;
+    }
+
+    PostLinkBuildState :: struct {
+        active: bool = false;
+        binaryPath: string = "";
+        outputPath: string = "";
+        targetTriple: string = "";
+        cObjectPaths: List(string) = .{};
+        linkLibraries: List(string) = .{};
+        buildFlags: List(string) = .{};
+        targetFrameworks: List(string) = .{};
+        jniClassRuntimePaths: List(string) = .{};
+        jniClassJavaSources: List(string) = .{};
+        jniClassSuperclasses: List(string) = .{};
+        jniMainRuntimePaths: List(string) = .{};
+        hooks: ?BuildHooks = null;
+    }
+
+    CompiledTest :: struct {
+        name: string = "";
+        scopePath: string = "";
+        file: string = "";
+        line: i32 = 0;
+        stage: ast.TestStage = .runtime_stage;
+        skip: ?string = null;
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+        bodyNodeId: ast.NodeId = 0;
+    }
+
+    FnState :: struct {
+        active: bool = false;
+        fid: u32 = 0;
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        retTy: u32 = ir_types.TYPE_VOID;
+        retTyPending: bool = false;
+        // The pending return settles as the value type under `!error {}`.
+        pendingRetEmptyChannel: bool = false;
+        retIsGeneric: bool = false;
+        returnBinderNode: ?ast.NodeId = null;
+        writesInferredChannel: bool = false;
+        hasNamedReturns: bool = false;
+        retCallableSrc: ?RetCallableSource = null;
+        retCallableNode: ?ast.NodeId = null;
+        hasImplicitCtx: bool = false;
+        ctxPtrRef: ?u32 = null;
+        subst: TypeSubst = .{};
+        locals: List(LocalVar) = .{};
+        scopeMarks: List(i64) = .{};
+        defers: List(DeferEntry) = .{};
+        loops: List(LoopFrame) = .{};
+        nextBlockSeq: u32 = 0;
+        envPtrRef: ?u32 = null;
+        envStructTy: ?u32 = null;
+        inStaticInit: bool = false;
+        declPath: ?string = null;
+        declNodeId: ?ast.NodeId = null;
+        defaultIfaceNode: ?ast.NodeId = null;
+        defaultIfaceModId: u32 = 0;
+        defaultIfaceFnNode: ast.NodeId = 0;
+        callerSite: ?CallerSite = null;
+        provenNoErr: List(string) = .{};
+        provenPresent: List(?string) = .{};
+        addrTaken: List(string) = .{};
+        rhsEnded: List(RhsEndedEntry) = .{};
+        errShapeKey: ?string = null;
+        targetSlot: ?TargetSlot = null;
+        literalStorage: ?LiteralStorage = null;
+        buildScopes: List(sema_build_block.BuildScope) = .{};
+        jniEnvStack: List(u32) = .{};
+        currentRuntimeClass: ?u32 = null;
+        currentRuntimeMethodMod: u32 = 0;
+        currentRuntimeMethodIdx: ?u32 = null;
+        // The node that a type or constant lookup resolves: a local reads as
+        // a name only for code written inside the local's `writtenIn`.
+        view: ?SourceRegion = null;
+    }
+
+    ExprVal :: struct {
+        ref: u32 = 0;
+        ty: u32 = ir_types.TYPE_VOID;
+        diverged: bool = false;
+        addrRef: ?u32 = null;
+        comptimeVal: ComptimeVal = .none;
+        isUntypedInt: bool = false;
+        isUntypedFloat: bool = false;
+        isImmutable: bool = false;
+        immName: ?string = null;
+        immOrigin: ?BindingOrigin = null;
+        immIsMember: bool = false;
+        calleeFid: ?u32 = null;
+        calleeGroup: ?u32 = null;
+    }
+
+    OpenSetInfo :: struct {
+        tid: u32 = 0;
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+        declIdx: u32 = 0;
+        name: string = "";
+        maxBytes: u32 = 0;
+        alignment: u32 = 8;
+        members: List(u32) = .{};
+        typeIdTableGid: ?u32 = null;
+        hasGenericMember: bool = false;
+    }
+
+    OpenSetDependent :: struct {
+        targetSetTid: u32 = 0;
+        memberTid: u32 = 0;
+        memberModId: u32 = 0;
+        memberNodeId: ast.NodeId = 0;
+        ownerSetIdx: u32 = 0;
+    }
+
+    OpenSetPendingGeneric :: struct {
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+        name: string = "";
+        head: string = "";
+    }
+
+    OpenSetDispatchJob :: struct {
+        setIdx: u32 = 0;
+        setTid: u32 = 0;
+        methodIdx: u32 = 0;
+        methodName: string = "";
+        fid: u32 = 0;
+        retTy: u32 = ir_types.TYPE_VOID;
+        siteModId: u32 = 0;
+        siteNodeId: ast.NodeId = 0;
+    }
+
+    OpenSetDeferredRun :: struct {
+        gids: List(u32) = .{};
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        exprNode: ast.NodeId = 0;
+        ty: u32 = ir_types.TYPE_VOID;
+        rejectUntypedEnumLit: bool = false;
+        isGlobalInit: bool = false;
+        hasFnEnv: bool = false;
+        fnSubst: TypeSubst = .{};
+        fnLocals: List(LocalVar) = .{};
+    }
+
+    OpenSetState :: struct {
+        sets: List(OpenSetInfo) = .{};
+        byDecl: ir_types.StrMap = .{};
+        byType: ir_types.StrMap = .{};
+        memberToSet: ir_types.StrMap = .{};
+        dependents: List(OpenSetDependent) = .{};
+        relayoutActive: List(u32) = .{};
+        pendingGeneric: List(OpenSetPendingGeneric) = .{};
+        dispatchByKey: U32KeyMap = .{};
+        pendingDispatch: List(OpenSetDispatchJob) = .{};
+        armsByKey: U32KeyMap = .{};
+        deferredRuns: List(OpenSetDeferredRun) = .{};
+        deferredRunByKey: ir_types.StrMap = .{};
+        epoch: u32 = 0;
+        declsAdmitted: bool = false;
+        final: bool = false;
+        awaitingLayout: bool = false;
+    }
+
+    RuntimeMethodEntry :: struct {
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        methodIdx: u32 = 0;
+    }
+
+    RuntimeFieldEntry :: struct {
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        fieldIdx: u32 = 0;
+    }
+
+    RuntimeClassInfo :: struct {
+        tid: u32 = 0;
+        name: string = "";
+        runtimePath: string = "";
+        runtime: ast.RuntimeKind = .jni_class;
+        isExtern: bool = false;
+        isMain: bool = false;
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+        extendsAlias: ?string = null;
+        extendsScopeId: u32 = 0;
+        implementsAliases: List(string) = .{};
+        methods: List(RuntimeMethodEntry) = .{};
+        fields: List(RuntimeFieldEntry) = .{};
+        stateStructTy: ?u32 = null;
+        stateIvarGid: ?u32 = null;
+        classSlotGid: ?u32 = null;
+        objcDefinedLowered: bool = false;
+    }
+
+    FfiState :: struct {
+        classes: List(RuntimeClassInfo) = .{};
+        classByName: ir_types.StrMap = .{};
+        classByType: ir_types.StrMap = .{};
+        selRegisterNameFid: ?u32 = null;
+        objectGetClassFid: ?u32 = null;
+        objcSuperStructTy: ?u32 = null;
+    }
+
+    UntypedFieldStruct :: struct {
+        tid: u32 = 0;
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+        subst: TypeSubst = .{};
+        fieldMembers: List(?u32) = .{};
+        untyped: i64 = 0;
+        typing: bool = false;
+        isAnon: bool = false;
+    }
+
+    AwaitingGlobal :: struct {
+        gid: u32 = 0;
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+    }
+
+    SavedLocalEnv :: struct {
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        subst: TypeSubst = .{};
+        declPath: ?string = null;
+        declNodeId: ?ast.NodeId = null;
+        locals: List(LocalVar) = .{};
+        scopeMarks: List(i64) = .{};
+        envPtrRef: ?u32 = null;
+        envStructTy: ?u32 = null;
+        provenPresent: List(?string) = .{};
+        provenNoErr: List(string) = .{};
+        view: ?SourceRegion = null;
+    }
+
+    DeferredConstCheck :: struct {
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+        valNodeId: ast.NodeId = 0;
+        tid: ?u32 = null;
+        name: string = "";
+        hasStorage: bool = false;
+    }
+
+    SemaCtx :: struct {
+        graph: *imports.ProgramGraph;
+        syms: *symbols.SymbolTable;
+        irMod: *ir_mod.IrModule;
+        builder: ir_mod.Builder;
+        errMsg: ?string = null;
+        warnedAt: ir_types.StrMap = .{};
+
+        declToType: ir_types.StrMap = .{};
+        instanceShapeMap: ir_types.StrMap = .{};
+        anonUnionMap: ir_types.StrMap = .{};
+        anonEnumMap: ir_types.StrMap = .{};
+        structInfos: List(StructTypeInfo) = .{};
+        typeToStruct: ir_types.StrMap = .{};
+        enumInfos: List(EnumTypeInfo) = .{};
+        typeToEnum: ir_types.StrMap = .{};
+        unionInfos: List(UnionTypeInfo) = .{};
+        typeToUnion: ir_types.StrMap = .{};
+        errorInfos: List(ErrorSetTypeInfo) = .{};
+        typeToError: ir_types.StrMap = .{};
+        interfaceInfos: List(InterfaceTypeInfo) = .{};
+        typeToInterface: ir_types.StrMap = .{};
+        vtableGlobals: ir_types.StrMap = .{};
+        conformanceGlobals: ir_types.StrMap = .{};
+        defaultConformanceGlobal: ?u32 = null;
+        vtableInstances: List(VtableInstance) = .{};
+        deferredVtableRetChecks: List(DeferredVtableRetCheck) = .{};
+        demandedIfaceMethods: ir_types.StrMap = .{};
+        defaultMethodFns: U32KeyMap = .{};
+        defaultMethodIfaces: U32KeyMap = .{};
+        inheritedParamDefaults: List(InheritedParamDefault) = .{};
+        inheritedParamDefaultIndex: U32KeyMap = .{};
+        openSets: OpenSetState = .{};
+        ffi: FfiState = .{};
+
+        contextTy: ?u32 = null;
+        contextAssembled: bool = false;
+        contextAssembling: bool = false;
+        contextSettled: bool = false;
+        contextWaitHit: bool = false;
+        fieldTypesSettled: bool = false;
+        inFieldDefaultInfer: bool = false;
+        inGlobalTypeInfer: bool = false;
+        untypedFieldStructs: List(UntypedFieldStruct) = .{};
+        untypedFieldStructByTid: ir_types.StrMap = .{};
+        awaitingGlobals: List(AwaitingGlobal) = .{};
+        deferredConstChecks: List(DeferredConstCheck) = .{};
+        sourceSiteTy: ?u32 = null;
+        buildShapeTy: ?u32 = null;
+        testEntryTy: ?u32 = null;
+        testEntriesSliceGid: ?u32 = null;
+        testEntriesSliceTy: ?u32 = null;
+        compiledTests: List(CompiledTest) = .{};
+
+        globalByDecl: ir_types.StrMap = .{};
+        externGlobalBySym: ir_types.StrMap = .{};
+        exportSymSet: ir_types.StrMap = .{};
+        globals: List(GlobalInfo) = .{};
+        funcByKey: ir_types.StrMap = .{};
+        funcs: List(FuncInfo) = .{};
+        fnWrapCache: ir_types.StrMap = .{};
+        liftedCallables: ir_types.StrMap = .{};
+        nextLambdaSeq: u32 = 0;
+        nextGlobalSeq: u32 = 0;
+        // The constant global that holds each union `AggConst`, by its index.
+        unionConstGlobals: ir_types.StrMap = .{};
+
+        fnState: FnState = .{};
+
+        writeExternFid: ?u32 = null;
+        mallocExternFid: ?u32 = null;
+        freeExternFid: ?u32 = null;
+        abortExternFid: ?u32 = null;
+        tracePushFid: ?u32 = null;
+        traceClearFid: ?u32 = null;
+        traceReportFid: ?u32 = null;
+        printStrFid: ?u32 = null;
+        printI64Fid: ?u32 = null;
+        printU64Fid: ?u32 = null;
+        printF64Fid: ?u32 = null;
+        printF32Fid: ?u32 = null;
+        decimalTextFid: ?u32 = null;
+        decimalFloatTextTy: ?u32 = null;
+        decimalTextResolved: bool = false;
+        castPanicFid: ?u32 = null;
+        castPanicResolved: bool = false;
+        typeInfoTid: ?u32 = null;
+        typeInfoResolved: bool = false;
+        fieldInfoTid: ?u32 = null;
+        variantInfoTid: ?u32 = null;
+        armInfoTid: ?u32 = null;
+        memberInfoTid: ?u32 = null;
+        printHexFid: ?u32 = null;
+        bufAppendStrFid: ?u32 = null;
+        bufAppendI64Fid: ?u32 = null;
+        bufAppendU64Fid: ?u32 = null;
+        bufFinishFid: ?u32 = null;
+        fmtBufTy: ?u32 = null;
+
+        runtimeInitGlobals: List(u32) = .{};
+        initGlobalsFid: ?u32 = null;
+
+        // While the initializer of a global is built: whether it holds a part
+        // that compile-time code builds (the default of an `impl Default`, a
+        // union literal or a variant literal with a payload), and the unions
+        // that the built value holds.
+        escapeProbeName: ?string = null;
+        escapeProbeReached: bool = false;
+        escapeProbeUnions: List(u32) = .{};
+
+        constVisiting: List(string) = .{};
+        constTypeVisiting: List(string) = .{};
+        optConsts: List(OptConst) = .{};
+        aggConsts: List(AggConst) = .{};
+        globalRefConsts: List(GlobalRefConst) = .{};
+        fnRefConsts: List(FnRefConst) = .{};
+        errConsts: List(ErrConst) = .{};
+        ifaceConsts: List(IfaceConst) = .{};
+        ctObjects: List(CtObject) = .{};
+        metaDeclaredSlots: ir_types.StrMap = .{};
+        metaDefinedTypes: ir_types.StrMap = .{};
+        metaForwardByName: ir_types.StrMap = .{};
+        metaDefinedNames: ir_types.StrMap = .{};
+        runCacheMap: ir_types.StrMap = .{};
+        runCacheVals: List(ComptimeVal) = .{};
+        runCacheTys: List(?u32) = .{};
+        executedTopRuns: ir_types.StrMap = .{};
+        // The compile-time roots evaluated so far: each top-level `@run`
+        // statement, and each first evaluation of a `@run` outside a function
+        // body. The number in the name of the root frame of the next one.
+        comptimeRootCount: u32 = 0;
+        // The number of arms of `if @comptime.active` that the lowering of the
+        // current function body is in.
+        comptimeArmDepth: u32 = 0;
+        cSymByName: ir_types.StrMap = .{};
+        cSymSigs: List(CSymSig) = .{};
+        buildOptSnapshot: List(BuildOptField) = .{};
+        postLinkCallback: ?PostLinkCallback = null;
+        postLinkState: PostLinkBuildState = .{};
+        inModuleExpansion: bool = false;
+        inStaticContextFold: bool = false;
+        inTypeIntEval: bool = false;
+        genericFnValTypes: ir_types.StrMap = .{};
+        specNodes: List(SpecEntry) = .{};
+        currentSpecNode: ?u32 = null;
+        pendingBodies: List(PendingFnBody) = .{};
+        pendingBodiesHead: i64 = 0;
+        inferredErrShapeKeys: List(string) = .{};
+        inferredErrShapeTags: List(u32) = .{};
+        errCalleeGroups: List(List(u32)) = .{};
+        cpuState: sema_cpu.CpuState = .{};
+        initPlans: sema_init_plan.InitPlanState = .{};
+        buildBlocks: sema_build_block.BuildBlockState = .{};
+
+        init :: (g: *imports.ProgramGraph, s: *symbols.SymbolTable, m: *ir_mod.IrModule) -> SemaCtx {
+            return SemaCtx{
+                graph = g,
+                syms = s,
+                irMod = m,
+                builder = ir_mod.Builder.init(m),
+            };
+        }
+
+        hasErr :: (self: *SemaCtx) -> bool {
+            return self.errMsg != null;
+        }
+
+        setErr :: (self: *SemaCtx, msg: string) {
+            if self.errMsg == null {
+                self.errMsg = msg;
+            }
+        }
+
+        setGlobalInitErr :: (self: *SemaCtx, name: string, reason: string, site: ?SourceSite = null) {
+            msg := concat("comptime init of '", concat(name, concat("' failed: ", reason)));
+            if self.graph.singleLineDiagnostics {
+                if at := site {
+                    self.setErrAt(at.modId, at.nid, msg);
+                } else {
+                    self.setErr(msg);
+                }
+            } else {
+                self.setErr(concat("error: ", concat(msg, "\n")));
+            }
+        }
+
+        setErrAtSpan :: (self: *SemaCtx, modId: u32, sp: token.Span, msg: string) {
+            if self.errMsg != null { return; }
+            buf := List(u8).withCapacity(self.graph.modules.items[modId].path.len + msg.len + 128);
+            self.graph.appendDiagAtSpan(*buf, modId, sp, "error", msg);
+            self.errMsg = buf.items;
+        }
+
+        setErrWithHelpAt :: (self: *SemaCtx, modId: u32, nid: ast.NodeId, msg: string, help: string) {
+            if self.errMsg != null { return; }
+            m : *imports.ParsedModule = *self.graph.modules.items[modId];
+            sp := m.tree.nodes.items[nid].span;
+            buf := List(u8).withCapacity(m.path.len + msg.len + help.len + 192);
+            self.graph.appendDiagAtSpan(*buf, modId, sp, "error", msg);
+            if !self.graph.singleLineDiagnostics {
+                buf.append('\n');
+                diagnostic.appendExcerpt(*buf, "help", help, m.path, m.source, sp.start, sp.end(), false);
+            }
+            self.errMsg = buf.items;
+        }
+
+        setErrAt :: (self: *SemaCtx, modId: u32, nid: ast.NodeId, msg: string) {
+            if self.errMsg != null { return; }
+            sp := self.graph.modules.items[modId].tree.nodes.items[nid].span;
+            self.setErrAtSpan(modId, sp, msg);
+        }
+
+        addErrAt :: (self: *SemaCtx, modId: u32, nid: ast.NodeId, msg: string) {
+            prev := self.errMsg ?? {
+                self.setErrAt(modId, nid, msg);
+                return;
+            };
+            sp := self.graph.modules.items[modId].tree.nodes.items[nid].span;
+            buf := List(u8).withCapacity(prev.len + self.graph.modules.items[modId].path.len + msg.len + 33);
+            ir_types.appendStr(*buf, prev);
+            buf.append('\n');
+            self.graph.appendDiagAtSpan(*buf, modId, sp, "error", msg);
+            self.errMsg = buf.items;
+        }
+
+        emitWarnAt :: (self: *SemaCtx, modId: u32, nid: ast.NodeId, msg: string) {
+            sp := self.graph.modules.items[modId].tree.nodes.items[nid].span;
+            self.emitWarnAtRange(modId, sp.start, sp.end(), msg);
+        }
+
+        // Successive warnings have a blank line between. A warning prints once for one module, range and
+        // message: each instantiation of a generic function lowers its body again.
+        emitWarnAtRange :: (self: *SemaCtx, modId: u32, start: u32, end: u32, msg: string) {
+            key := List(u8).withCapacity(msg.len + 36);
+            ir_types.appendU32(*key, modId);
+            key.append(':');
+            ir_types.appendU32(*key, start);
+            key.append(':');
+            ir_types.appendU32(*key, end);
+            key.append(':');
+            ir_types.appendStr(*key, msg);
+            if self.warnedAt.get(key.items) != null {
+                key.deinit();
+                return;
+            }
+            self.warnedAt.put(key.items, 1);
+            path := self.graph.modules.items[modId].path;
+            buf := *self.graph.warnings;
+            if buf.len > 0 { buf.append('\n'); }
+            diagnostic.appendExcerpt(buf, "warning", msg, path, self.graph.modules.items[modId].source, start, end);
+        }
+
+        treeOf :: (self: *SemaCtx, modId: u32) -> *ast.Ast {
+            p : *ast.Ast = *self.graph.modules.items[modId].tree;
+            return p;
+        }
+
+        isStdModulePath :: (self: *SemaCtx, modId: u32, rel: string) -> bool {
+            return self.graph.isStdModulePath(modId, rel);
+        }
+
+        declKey :: (modId: u32, nid: ast.NodeId) -> string {
+            buf := List(u8).withCapacity(24);
+            ir_types.appendU32(*buf, modId);
+            buf.append(':');
+            ir_types.appendU32(*buf, nid);
+            return buf.items;
+        }
+
+        u32Key :: (v: u32) -> string {
+            buf := List(u8).withCapacity(12);
+            ir_types.appendU32(*buf, v);
+            return buf.items;
+        }
+
+        formatArrayCountMismatch :: (actual: i64, expected: u32) -> string {
+            buf := List(u8).withCapacity(48);
+            ir_types.appendStr(*buf, "array literal has ");
+            ir_types.appendI64(*buf, actual);
+            ir_types.appendStr(*buf, " elements, expected ");
+            ir_types.appendU32(*buf, expected);
+            return buf.items;
+        }
+
+        hasVisitingKey :: (list: *List(string), key: string) -> bool {
+            i : i64 = 0;
+            while i < list.len {
+                if slice.equal(list.items[i], key) { return true; }
+                i += 1;
+            }
+            return false;
+        }
+
+        enterConstVisiting :: (self: *SemaCtx, modId: u32, nodeId: ast.NodeId, name: string) -> bool {
+            k := SemaCtx.declKey(modId, nodeId);
+            if SemaCtx.hasVisitingKey(*self.constVisiting, k) {
+                self.setErrAt(modId, nodeId, concat("constant cycle involving '", concat(name, "'")));
+                return false;
+            }
+            self.constVisiting.append(k);
+            return true;
+        }
+
+        leaveConstVisiting :: (self: *SemaCtx, mark: i64) {
+            while self.constVisiting.len > mark {
+                _ = self.constVisiting.pop();
+            }
+        }
+
+        enterConstTypeVisiting :: (self: *SemaCtx, modId: u32, nodeId: ast.NodeId, name: string) -> bool {
+            k := SemaCtx.declKey(modId, nodeId);
+            if SemaCtx.hasVisitingKey(*self.constTypeVisiting, k) {
+                self.setErrAt(modId, nodeId, concat("constant cycle involving '", concat(name, "'")));
+                return false;
+            }
+            self.constTypeVisiting.append(k);
+            return true;
+        }
+
+        leaveConstTypeVisiting :: (self: *SemaCtx, mark: i64) {
+            while self.constTypeVisiting.len > mark {
+                _ = self.constTypeVisiting.pop();
+            }
+        }
+
+        makeOptConst :: (self: *SemaCtx, ty: u32, hasVal: bool, pay: ComptimeVal) -> u32 {
+            id := self.optConsts.len as u32;
+            self.optConsts.append(OptConst{ ty = ty, hasValue = hasVal, payload = pay });
+            return id;
+        }
+
+        makeAggConst :: (self: *SemaCtx, ac: AggConst) -> u32 {
+            id := self.aggConsts.len as u32;
+            self.aggConsts.append(ac);
+            return id;
+        }
+
+        makeGlobalRefConst :: (self: *SemaCtx, gr: GlobalRefConst) -> u32 {
+            id := self.globalRefConsts.len as u32;
+            self.globalRefConsts.append(gr);
+            return id;
+        }
+
+        makeFnRefConst :: (self: *SemaCtx, fr: FnRefConst) -> u32 {
+            id := self.fnRefConsts.len as u32;
+            self.fnRefConsts.append(fr);
+            return id;
+        }
+
+        makeErrConst :: (self: *SemaCtx, ec: ErrConst) -> u32 {
+            id := self.errConsts.len as u32;
+            self.errConsts.append(ec);
+            return id;
+        }
+
+        makeIfaceConst :: (self: *SemaCtx, ic: IfaceConst) -> u32 {
+            id := self.ifaceConsts.len as u32;
+            self.ifaceConsts.append(ic);
+            return id;
+        }
+
+        makeCtObject :: (self: *SemaCtx, ty: u32) -> u32 {
+            id := self.ctObjects.len as u32;
+            self.ctObjects.append(CtObject{ ty = ty });
+            return id;
+        }
+
+        setBuildOptField :: (self: *SemaCtx, name: string, val: ComptimeVal) {
+            i : i64 = 0;
+            while i < self.buildOptSnapshot.len {
+                if slice.equal(self.buildOptSnapshot.items[i].name, name) {
+                    self.buildOptSnapshot.items[i].val = val;
+                    return;
+                }
+                i += 1;
+            }
+            self.buildOptSnapshot.append(BuildOptField{ name = name, val = val });
+        }
+
+        getBuildOptString :: (self: *SemaCtx, name: string) -> ?string {
+            i : i64 = 0;
+            while i < self.buildOptSnapshot.len {
+                if slice.equal(self.buildOptSnapshot.items[i].name, name) {
+                    match self.buildOptSnapshot.items[i].val {
+                        case .str_v: |s| {
+                            if s.len > 0 { return s; }
+                            return null;
+                        }
+                        else: return null;
+                    }
+                }
+                i += 1;
+            }
+            return null;
+        }
+
+        getBuildOptStrings :: (self: *SemaCtx, name: string) -> List(string) {
+            out := List(string){};
+            i : i64 = 0;
+            while i < self.buildOptSnapshot.len {
+                if slice.equal(self.buildOptSnapshot.items[i].name, name) {
+                    match self.buildOptSnapshot.items[i].val {
+                        case .slice_v: |aidx| {
+                            ac := self.aggConsts.items[aidx];
+                            ei : i64 = 0;
+                            while ei < ac.elems.len {
+                                match ac.elems.items[ei] {
+                                    case .str_v: |s| { out.append(s); }
+                                    else: {}
+                                }
+                                ei += 1;
+                            }
+                        }
+                        else: {}
+                    }
+                    return out;
+                }
+                i += 1;
+            }
+            return out;
+        }
+
+        enterSpecialization :: (self: *SemaCtx, modId: u32, fnNodeId: ast.NodeId, fnName: string, call: ?SourceSite, generic: bool) -> ?u32 {
+            depth : u32 = 0;
+            cur := self.currentSpecNode;
+            while true {
+                idx := cur ?? break;
+                e := self.specNodes.items[idx];
+                if e.modId == modId and e.nodeId == fnNodeId {
+                    if e.recursiveDepth == SPEC_RECURSION_LIMIT {
+                        msgBuf := List(u8).withCapacity(fnName.len + 64);
+                        ir_types.appendStr(*msgBuf, "call to '");
+                        ir_types.appendStr(*msgBuf, fnName);
+                        ir_types.appendStr(*msgBuf, "' exceeds the limit of ");
+                        ir_types.appendU32(*msgBuf, SPEC_RECURSION_LIMIT);
+                        ir_types.appendStr(*msgBuf, " nested recursive specializations");
+                        at := call ?? SourceSite{ modId = modId, nid = fnNodeId };
+                        self.setErrAt(at.modId, at.nid, msgBuf.items);
+                        return null;
+                    }
+                    depth = e.recursiveDepth + 1;
+                    break;
+                }
+                cur = e.parent;
+            }
+            instantiatedAt : ?SourceSite = null;
+            if generic { instantiatedAt = call; }
+            id := self.specNodes.len as u32;
+            self.specNodes.append(SpecEntry{
+                modId = modId,
+                nodeId = fnNodeId,
+                recursiveDepth = depth,
+                parent = self.currentSpecNode,
+                instantiatedAt = instantiatedAt,
+            });
+            return id;
+        }
+
+        // The outermost call that made a generic instance on the chain of the body being lowered.
+        instantiationSite :: (self: *SemaCtx) -> ?SourceSite {
+            site : ?SourceSite = null;
+            cur := self.currentSpecNode;
+            while true {
+                idx := cur ?? break;
+                e := self.specNodes.items[idx];
+                if at := e.instantiatedAt { site = at; }
+                cur = e.parent;
+            }
+            return site;
+        }
+
+        calleeNode :: (self: *SemaCtx, modId: u32, nid: ast.NodeId) -> ast.NodeId {
+            tree := self.treeOf(modId);
+            match tree.nodes.items[nid].data {
+                case .call: |idx| return tree.calls.items[idx].callee;
+                else: return nid;
+            }
+        }
+
+        // Report the outermost call that instantiated the generic body and
+        // point back to the failing operand inside it.
+        setIntrinsicErrAt :: (self: *SemaCtx, modId: u32, nid: ast.NodeId, msg: string, note: string = "in generic instantiation here") {
+            if self.errMsg != null { return; }
+            site := self.instantiationSite() ?? {
+                self.setErrAt(modId, nid, msg);
+                return;
+            };
+            callee := self.calleeNode(site.modId, site.nid);
+            callSp := self.treeOf(site.modId).nodes.items[callee].span;
+            sp := self.graph.modules.items[modId].tree.nodes.items[nid].span;
+            buf := List(u8).withCapacity(self.graph.modules.items[site.modId].path.len + self.graph.modules.items[modId].path.len + msg.len + 96);
+            self.graph.appendDiagAtSpan(*buf, site.modId, callSp, "error", msg);
+            buf.append('\n');
+            self.graph.appendDiagAtSpan(*buf, modId, sp, "note", note);
+            self.errMsg = buf.items;
+        }
+
+        structInfoFor :: (self: *SemaCtx, tid: u32) -> ?*StructTypeInfo {
+            if idx := self.typeToStruct.get(SemaCtx.u32Key(tid)) {
+                p : *StructTypeInfo = *self.structInfos.items[idx];
+                return p;
+            }
+            return null;
+        }
+
+        enumInfoFor :: (self: *SemaCtx, tid: u32) -> ?*EnumTypeInfo {
+            if idx := self.typeToEnum.get(SemaCtx.u32Key(tid)) {
+                p : *EnumTypeInfo = *self.enumInfos.items[idx];
+                return p;
+            }
+            return null;
+        }
+
+        unionInfoFor :: (self: *SemaCtx, tid: u32) -> ?*UnionTypeInfo {
+            if idx := self.typeToUnion.get(SemaCtx.u32Key(tid)) {
+                p : *UnionTypeInfo = *self.unionInfos.items[idx];
+                return p;
+            }
+            return null;
+        }
+
+        errorInfoFor :: (self: *SemaCtx, tid: u32) -> ?*ErrorSetTypeInfo {
+            if idx := self.typeToError.get(SemaCtx.u32Key(tid)) {
+                p : *ErrorSetTypeInfo = *self.errorInfos.items[idx];
+                return p;
+            }
+            return null;
+        }
+
+        interfaceInfoFor :: (self: *SemaCtx, tid: u32) -> ?*InterfaceTypeInfo {
+            if idx := self.typeToInterface.get(SemaCtx.u32Key(tid)) {
+                p : *InterfaceTypeInfo = *self.interfaceInfos.items[idx];
+                return p;
+            }
+            return null;
+        }
+
+        putInheritedParamDefault :: (self: *SemaCtx, fnModId: u32, fnNodeId: ast.NodeId, paramIdx: u32, defModId: u32, defScopeId: u32, defDeclName: string, defExpr: ast.NodeId) {
+            idx := self.inheritedParamDefaults.len as u32;
+            self.inheritedParamDefaults.append(InheritedParamDefault{
+                defModId = defModId,
+                defScopeId = defScopeId,
+                defDeclName = defDeclName,
+                defExpr = defExpr,
+            });
+            self.inheritedParamDefaultIndex.put3(fnModId, fnNodeId, paramIdx, idx);
+        }
+
+        getInheritedParamDefault :: (self: *SemaCtx, fnModId: u32, fnNodeId: ast.NodeId, paramIdx: u32) -> ?InheritedParamDefault {
+            if idx := self.inheritedParamDefaultIndex.get3(fnModId, fnNodeId, paramIdx) {
+                return self.inheritedParamDefaults.items[idx];
+            }
+            return null;
+        }
+
+        takeTargetSlot :: (self: *SemaCtx) -> ?TargetSlot {
+            d := self.fnState.targetSlot;
+            self.fnState.targetSlot = null;
+            return d;
+        }
+
+        takeLiteralStorage :: (self: *SemaCtx, valRef: u32) -> ?u32 {
+            if built := self.fnState.literalStorage {
+                self.fnState.literalStorage = null;
+                if built.fid == self.fnState.fid and built.valRef == valRef {
+                    return built.ptrRef;
+                }
+            }
+            return null;
+        }
+
+        pushScope :: (self: *SemaCtx) {
+            self.fnState.scopeMarks.append(self.fnState.locals.len);
+        }
+
+        popScope :: (self: *SemaCtx) {
+            if mark := self.fnState.scopeMarks.pop() {
+                while self.fnState.locals.len > mark {
+                    _ = self.fnState.locals.pop();
+                }
+            }
+        }
+
+        scopeDepth :: (self: *SemaCtx) -> i64 {
+            return self.fnState.scopeMarks.len;
+        }
+
+        addLocal :: (self: *SemaCtx, lv: LocalVar) {
+            self.clearProvenPresent(lv.name);
+            self.fnState.locals.append(lv);
+        }
+
+        lookupLocal :: (self: *SemaCtx, name: string) -> ?*LocalVar {
+            i := self.fnState.locals.len;
+            while i > 0 {
+                i -= 1;
+                if slice.equal(self.fnState.locals.items[i].name, name) {
+                    p : *LocalVar = *self.fnState.locals.items[i];
+                    if !self.localInView(p) { continue; }
+                    return p;
+                }
+            }
+            return null;
+        }
+
+        localInView :: (self: *SemaCtx, lv: *LocalVar) -> bool {
+            w := lv.writtenIn ?? return true;
+            v := self.fnState.view ?? return true;
+            if v.modId != w.modId { return true; }
+            return v.start >= w.start and v.end <= w.end;
+        }
+
+        // The region of the declaration whose code the function state lowers.
+        writerRegion :: (self: *SemaCtx) -> ?SourceRegion {
+            dn := self.fnState.declNodeId ?? return null;
+            sp := self.treeOf(self.fnState.modId).nodes.items[dn].span;
+            if sp.len == 0 { return null; }
+            return SourceRegion{ modId = self.fnState.modId, start = sp.start, end = sp.end() };
+        }
+
+        // Makes `nid` the node that local lookups resolve for. Answers the
+        // view to give back to `leaveView`.
+        enterView :: (self: *SemaCtx, modId: u32, nid: ast.NodeId) -> ?SourceRegion {
+            saved := self.fnState.view;
+            if !self.fnState.active { return saved; }
+            sp := self.treeOf(modId).nodes.items[nid].span;
+            if sp.len == 0 { return saved; }
+            self.fnState.view = SourceRegion{ modId = modId, start = sp.start, end = sp.end() };
+            return saved;
+        }
+
+        leaveView :: (self: *SemaCtx, saved: ?SourceRegion) {
+            self.fnState.view = saved;
+        }
+
+        nextBlockName :: (self: *SemaCtx, prefix: string) -> string {
+            n := self.fnState.nextBlockSeq;
+            self.fnState.nextBlockSeq += 1;
+            buf := List(u8).withCapacity(prefix.len + 12);
+            ir_types.appendStr(*buf, prefix);
+            buf.append('.');
+            ir_types.appendU32(*buf, n);
+            return buf.items;
+        }
+
+        ensureWriteExtern :: (self: *SemaCtx) -> u32 {
+            if fid := self.writeExternFid { return fid; }
+            if existing := self.irMod.externByName.get("write") {
+                self.writeExternFid = existing;
+                return existing;
+            }
+            pVoid := self.irMod.types.pointerTo(ir_types.TYPE_VOID);
+            params : [3]sir.ParamRec = .[
+                sir.ParamRec{ name = self.irMod.types.internString("fd"), ty = ir_types.TYPE_I32 },
+                sir.ParamRec{ name = self.irMod.types.internString("buf"), ty = pVoid },
+                sir.ParamRec{ name = self.irMod.types.internString("len"), ty = ir_types.TYPE_I64 },
+            ];
+            fid := self.irMod.declareExtern("write", params[0..3], ir_types.TYPE_ISIZE, .c_cc, false);
+            self.syncFuncInfo(fid, "write", params[0..3], ir_types.TYPE_ISIZE, false, true, false);
+            self.writeExternFid = fid;
+            return fid;
+        }
+
+        ensureMallocExtern :: (self: *SemaCtx) -> u32 {
+            if fid := self.mallocExternFid { return fid; }
+            if existing := self.irMod.externByName.get("malloc") {
+                self.mallocExternFid = existing;
+                return existing;
+            }
+            pVoid := self.irMod.types.pointerTo(ir_types.TYPE_VOID);
+            params : [1]sir.ParamRec = .[
+                sir.ParamRec{ name = self.irMod.types.internString("size"), ty = ir_types.TYPE_I64 },
+            ];
+            fid := self.irMod.declareExtern("malloc", params[0..1], pVoid, .c_cc, false);
+            self.syncFuncInfo(fid, "malloc", params[0..1], pVoid, false, true, false);
+            self.mallocExternFid = fid;
+            return fid;
+        }
+
+        ensureFreeExtern :: (self: *SemaCtx) -> u32 {
+            if fid := self.freeExternFid { return fid; }
+            if existing := self.irMod.externByName.get("free") {
+                self.freeExternFid = existing;
+                return existing;
+            }
+            pVoid := self.irMod.types.pointerTo(ir_types.TYPE_VOID);
+            params : [1]sir.ParamRec = .[
+                sir.ParamRec{ name = self.irMod.types.internString("ptr"), ty = pVoid },
+            ];
+            fid := self.irMod.declareExtern("free", params[0..1], ir_types.TYPE_VOID, .c_cc, false);
+            self.syncFuncInfo(fid, "free", params[0..1], ir_types.TYPE_VOID, false, true, false);
+            self.freeExternFid = fid;
+            return fid;
+        }
+
+        ensureAbortExtern :: (self: *SemaCtx) -> u32 {
+            if fid := self.abortExternFid { return fid; }
+            if existing := self.irMod.externByName.get("abort") {
+                self.abortExternFid = existing;
+                return existing;
+            }
+            params : [0]sir.ParamRec = .[];
+            fid := self.irMod.declareExtern("abort", params[0..0], ir_types.TYPE_NORETURN, .c_cc, false);
+            self.syncFuncInfo(fid, "abort", params[0..0], ir_types.TYPE_NORETURN, false, true, false);
+            self.abortExternFid = fid;
+            return fid;
+        }
+
+        tracesEnabled :: (self: *SemaCtx) -> bool {
+            return self.graph.target.errorTraces;
+        }
+
+        isCurrentFuncMod :: (self: *SemaCtx, modId: u32) -> bool {
+            if !self.fnState.active { return true; }
+            fid := self.fnState.fid as i64;
+            if fid >= 0 and fid < self.funcs.len {
+                if sm := self.funcs.items[fid].sourceModId {
+                    return sm == modId;
+                }
+            }
+            return true;
+        }
+
+        ensureTracePushExtern :: (self: *SemaCtx) -> u32 {
+            if fid := self.tracePushFid { return fid; }
+            if existing := self.irMod.externByName.get("sx_trace_push") {
+                self.tracePushFid = existing;
+                return existing;
+            }
+            params : [1]sir.ParamRec = .[
+                sir.ParamRec{ name = self.irMod.types.internString("frame"), ty = ir_types.TYPE_U64 },
+            ];
+            fid := self.irMod.declareExtern("sx_trace_push", params[0..1], ir_types.TYPE_VOID, .c_cc, false);
+            self.syncFuncInfo(fid, "sx_trace_push", params[0..1], ir_types.TYPE_VOID, false, true, false);
+            self.tracePushFid = fid;
+            return fid;
+        }
+
+        ensureTraceClearExtern :: (self: *SemaCtx) -> u32 {
+            if fid := self.traceClearFid { return fid; }
+            if existing := self.irMod.externByName.get("sx_trace_clear") {
+                self.traceClearFid = existing;
+                return existing;
+            }
+            params : [0]sir.ParamRec = .[];
+            fid := self.irMod.declareExtern("sx_trace_clear", params[0..0], ir_types.TYPE_VOID, .c_cc, false);
+            self.syncFuncInfo(fid, "sx_trace_clear", params[0..0], ir_types.TYPE_VOID, false, true, false);
+            self.traceClearFid = fid;
+            return fid;
+        }
+
+        ensureTraceReportExtern :: (self: *SemaCtx) -> u32 {
+            if fid := self.traceReportFid { return fid; }
+            if existing := self.irMod.externByName.get("sx_trace_report_unhandled") {
+                self.traceReportFid = existing;
+                return existing;
+            }
+            pU8 := self.irMod.types.manyPointerTo(ir_types.TYPE_U8, null);
+            params : [3]sir.ParamRec = .[
+                sir.ParamRec{ name = self.irMod.types.internString("tag"), ty = ir_types.TYPE_U32 },
+                sir.ParamRec{ name = self.irMod.types.internString("name"), ty = pU8 },
+                sir.ParamRec{ name = self.irMod.types.internString("len"), ty = ir_types.TYPE_I64 },
+            ];
+            fid := self.irMod.declareExtern("sx_trace_report_unhandled", params[0..3], ir_types.TYPE_VOID, .c_cc, false);
+            self.syncFuncInfo(fid, "sx_trace_report_unhandled", params[0..3], ir_types.TYPE_VOID, false, true, false);
+            self.traceReportFid = fid;
+            return fid;
+        }
+
+        emitTracePush :: (self: *SemaCtx) {
+            if !self.tracesEnabled() { return; }
+            pushFid := self.ensureTracePushExtern();
+            frameRef := self.builder.emitInst(sir.InstRec{ op = .trace_frame, ty = ir_types.TYPE_U64 });
+            args : [1]u32 = .[ frameRef ];
+            _ = self.builder.call(ir_types.TYPE_VOID, pushFid, args[0..1]);
+        }
+
+        emitTraceClear :: (self: *SemaCtx) {
+            if !self.tracesEnabled() { return; }
+            clearFid := self.ensureTraceClearExtern();
+            noArgs : [0]u32 = .[];
+            _ = self.builder.call(ir_types.TYPE_VOID, clearFid, noArgs[0..0]);
+        }
+
+        // Whether the code lowered now runs only at compile time: an arm of
+        // `if @comptime.active`, or the body of a function that only such
+        // code named first.
+        lowersComptimeOnly :: (self: *SemaCtx) -> bool {
+            if self.comptimeArmDepth > 0 { return true; }
+            if !self.fnState.active or (self.fnState.fid as i64) >= self.funcs.len { return false; }
+            return self.funcs.items[self.fnState.fid].comptimeOnly;
+        }
+
+        syncFuncInfo :: (self: *SemaCtx, fid: u32, name: string, params: []sir.ParamRec, retTy: u32, hasCtx: bool, isExt: bool, isCVar: bool) {
+            while self.funcs.len <= fid {
+                self.funcs.append(FuncInfo{ fid = self.funcs.len as u32 });
+            }
+            fi : *FuncInfo = *self.funcs.items[fid];
+            fi.fid = fid;
+            fi.name = name;
+            fi.retTy = retTy;
+            fi.hasImplicitCtx = hasCtx;
+            fi.isExtern = isExt;
+            fi.isCVariadic = isCVar;
+            fi.paramNames.clear();
+            fi.paramTys.clear();
+            fi.paramDefaults.clear();
+            i : i64 = 0;
+            while i < params.len {
+                fi.paramNames.append(self.irMod.types.getString(params[i].name));
+                fi.paramTys.append(params[i].ty);
+                fi.paramDefaults.append(null);
+                i += 1;
+            }
+        }
+
+        isProvenNoErr :: (self: *SemaCtx, name: string) -> bool {
+            i : i64 = 0;
+            while i < self.fnState.provenNoErr.len {
+                if slice.equal(self.fnState.provenNoErr.items[i], name) { return true; }
+                i += 1;
+            }
+            return false;
+        }
+
+        provenPresentCount :: (self: *SemaCtx, name: string) -> i64 {
+            cnt : i64 = 0;
+            i : i64 = 0;
+            while i < self.fnState.provenPresent.len {
+                if pn := self.fnState.provenPresent.items[i] {
+                    if slice.equal(pn, name) { cnt += 1; }
+                }
+                i += 1;
+            }
+            return cnt;
+        }
+
+        isProvenPresent :: (self: *SemaCtx, name: string) -> bool {
+            return self.provenPresentCount(name) > 0;
+        }
+
+        cloneProvenPresent :: (self: *SemaCtx) -> List(?string) {
+            out := List(?string).withCapacity(self.fnState.provenPresent.len);
+            i : i64 = 0;
+            while i < self.fnState.provenPresent.len {
+                out.append(self.fnState.provenPresent.items[i]);
+                i += 1;
+            }
+            return out;
+        }
+
+        clearProvenPresent :: (self: *SemaCtx, name: string) {
+            i : i64 = 0;
+            while i < self.fnState.provenPresent.len {
+                if pn := self.fnState.provenPresent.items[i] {
+                    if slice.equal(pn, name) {
+                        self.fnState.provenPresent.items[i] = null;
+                    }
+                }
+                i += 1;
+            }
+        }
+
+        markAddrTaken :: (self: *SemaCtx, name: string) {
+            i : i64 = 0;
+            while i < self.fnState.addrTaken.len {
+                if slice.equal(self.fnState.addrTaken.items[i], name) { return; }
+                i += 1;
+            }
+            self.fnState.addrTaken.append(name);
+        }
+
+        clearAddrTakenProofs :: (self: *SemaCtx) {
+            i : i64 = 0;
+            while i < self.fnState.addrTaken.len {
+                self.clearProvenPresent(self.fnState.addrTaken.items[i]);
+                i += 1;
+            }
+        }
+
+        recordRhsEnded :: (self: *SemaCtx, nid: ast.NodeId, name: string) {
+            i : i64 = 0;
+            while i < self.fnState.rhsEnded.len {
+                e := self.fnState.rhsEnded.items[i];
+                if e.nodeId == nid and slice.equal(e.name, name) { return; }
+                i += 1;
+            }
+            self.fnState.rhsEnded.append(RhsEndedEntry{ nodeId = nid, name = name });
+        }
+
+        isRhsEnded :: (self: *SemaCtx, nid: ast.NodeId, name: string) -> bool {
+            i : i64 = 0;
+            while i < self.fnState.rhsEnded.len {
+                e := self.fnState.rhsEnded.items[i];
+                if e.nodeId == nid and slice.equal(e.name, name) { return true; }
+                i += 1;
+            }
+            return false;
+        }
+
+        recordInferredErrTag :: (self: *SemaCtx, key: string, tagId: u32) {
+            i : i64 = 0;
+            while i < self.inferredErrShapeKeys.len {
+                if slice.equal(self.inferredErrShapeKeys.items[i], key) and self.inferredErrShapeTags.items[i] == tagId {
+                    return;
+                }
+                i += 1;
+            }
+            self.inferredErrShapeKeys.append(key);
+            self.inferredErrShapeTags.append(tagId);
+        }
+
+        // The locals a field or payload default of a type declared in a
+        // function body reads: every local in scope where the default lowers
+        // in the function `declFid` that declares the type, else the locals
+        // with no runtime value that the body held at the declaration.
+        bodyDefaultLocals :: (self: *SemaCtx, isBodyLocal: bool, declFid: ?u32, inherited: *List(LocalVar)) -> ?*List(LocalVar) {
+            if !isBodyLocal { return null; }
+            if f := declFid {
+                if self.fnState.active and self.fnState.fid == f {
+                    p : *List(LocalVar) = *self.fnState.locals;
+                    return p;
+                }
+            }
+            return inherited;
+        }
+
+        snapshotNonValueLocals :: (self: *SemaCtx) -> List(LocalVar) {
+            out := List(LocalVar){};
+            i : i64 = 0;
+            while i < self.fnState.locals.len {
+                lv := self.fnState.locals.items[i];
+                if lv.ptrRef == null and lv.valRef == null {
+                    out.append(lv);
+                }
+                i += 1;
+            }
+            return out;
+        }
+
+        enterDeclEnv :: (
+            self: *SemaCtx,
+            modId: u32,
+            scopeId: u32,
+            subst: TypeSubst,
+            declPath: ?string,
+            declNodeId: ?ast.NodeId,
+            inherited: ?*List(LocalVar),
+        ) -> SavedLocalEnv {
+            saved := SavedLocalEnv{
+                modId = self.fnState.modId,
+                scopeId = self.fnState.scopeId,
+                subst = self.fnState.subst,
+                declPath = self.fnState.declPath,
+                declNodeId = self.fnState.declNodeId,
+                locals = self.fnState.locals,
+                scopeMarks = self.fnState.scopeMarks,
+                envPtrRef = self.fnState.envPtrRef,
+                envStructTy = self.fnState.envStructTy,
+                provenPresent = self.fnState.provenPresent,
+                provenNoErr = self.fnState.provenNoErr,
+                view = self.fnState.view,
+            };
+            freshLocals := List(LocalVar){};
+            if inh := inherited {
+                i : i64 = 0;
+                while i < inh.len {
+                    freshLocals.append(inh.items[i]);
+                    i += 1;
+                }
+            }
+            self.fnState.modId = modId;
+            self.fnState.scopeId = scopeId;
+            self.fnState.subst = subst;
+            self.fnState.declPath = declPath;
+            self.fnState.declNodeId = declNodeId;
+            self.fnState.locals = freshLocals;
+            self.fnState.scopeMarks = List(i64){};
+            self.fnState.envPtrRef = null;
+            self.fnState.envStructTy = null;
+            self.fnState.provenPresent = List(?string){};
+            self.fnState.provenNoErr = List(string){};
+            self.fnState.view = null;
+            return saved;
+        }
+
+        leaveDeclEnv :: (self: *SemaCtx, saved: *SavedLocalEnv) {
+            self.fnState.locals.deinit();
+            self.fnState.scopeMarks.deinit();
+            self.fnState.provenPresent.deinit();
+            self.fnState.provenNoErr.deinit();
+            self.fnState.modId = saved.modId;
+            self.fnState.scopeId = saved.scopeId;
+            self.fnState.subst = saved.subst;
+            self.fnState.declPath = saved.declPath;
+            self.fnState.declNodeId = saved.declNodeId;
+            self.fnState.locals = saved.locals;
+            self.fnState.scopeMarks = saved.scopeMarks;
+            self.fnState.envPtrRef = saved.envPtrRef;
+            self.fnState.envStructTy = saved.envStructTy;
+            self.fnState.provenPresent = saved.provenPresent;
+            self.fnState.provenNoErr = saved.provenNoErr;
+            self.fnState.view = saved.view;
+        }
+    }
+}

@@ -6,6 +6,7 @@ const types = @import("../types.zig");
 const inst_mod = @import("../inst.zig");
 const errors = @import("../../errors.zig");
 const contracts = @import("../../contracts.zig");
+const print = @import("../../print.zig");
 const type_bridge = @import("../type_bridge.zig");
 
 const TypeId = types.TypeId;
@@ -16,6 +17,7 @@ const lower = @import("../lower.zig");
 const lower_stmt = @import("stmt.zig");
 const lower_expr = @import("expr.zig");
 const lower_error = @import("error.zig");
+const lower_comptime = @import("comptime.zig");
 const lower_juxtaposition = @import("juxtaposition.zig");
 const Lowering = lower.Lowering;
 const Scope = lower.Scope;
@@ -42,8 +44,9 @@ pub fn narrowableLocal(self: *Lowering, node: *const Node) ?BindingId {
     if (node.data != .identifier) return null;
     const scope = self.scope orelse return null;
     const b = scope.lookup(node.data.identifier.name) orelse return null;
-    if (b.ty.isBuiltin()) return null;
-    if (self.module.types.get(b.ty) != .optional) return null;
+    const ty = self.narrowedType(node, b.ty);
+    if (ty.isBuiltin()) return null;
+    if (self.module.types.get(ty) != .optional) return null;
     return b.id;
 }
 
@@ -392,6 +395,7 @@ fn collectWrites(self: *Lowering, node: *const Node, out: *Writes) void {
         .optional_type_expr,
         .error_type_expr,
         .function_type_expr,
+        .bound_alternatives,
         .closure_type_expr,
         .tuple_type_expr,
         .return_type_expr,
@@ -482,6 +486,15 @@ pub fn endLoopProofs(self: *Lowering, parts: []const *const Node) void {
     self.endExposedProofs();
 }
 
+/// Running a deferred cleanup body: end every proof it may invalidate.
+pub fn endCleanupProofs(self: *Lowering, body: *const Node) void {
+    var writes = Writes{};
+    defer writes.deinit(self.alloc);
+    collectWrites(self, body, &writes);
+    endWrites(self, &writes);
+    self.endExposedProofs();
+}
+
 /// Forming the build block `l`: its body runs on the forming frame's locals
 /// within the call that receives it.
 pub fn endBuildBlockProofs(self: *Lowering, l: *const ast.Lambda) void {
@@ -502,9 +515,15 @@ pub fn lowerShortCircuitRhs(self: *Lowering, node: *const Node) Ref {
     if (present.items.len == 0) return self.lowerBoolCondition(bop.rhs);
     var saved = self.narrowSnapshot();
     self.applyNarrowing(present.items);
+    var after_apply = self.narrowSnapshot();
+    defer after_apply.deinit(self.alloc);
     const rhs = self.lowerBoolCondition(bop.rhs);
     var ended = std.ArrayList(BindingId).empty;
-    for (present.items) |b| if (!self.narrowed.contains(b)) ended.append(self.alloc, b) catch unreachable;
+    for (present.items) |b| {
+        const want = if (proofOf(after_apply.items, b)) |p| p.len else 0;
+        const got = if (self.narrowed.get(b)) |p| p.len else 0;
+        if (got < want) ended.append(self.alloc, b) catch unreachable;
+    }
     self.rhs_ended.put(self.alloc, node, ended.toOwnedSlice(self.alloc) catch unreachable) catch unreachable;
     self.narrowRestore(&saved);
     return rhs;
@@ -515,18 +534,18 @@ pub fn lowerShortCircuitRhs(self: *Lowering, node: *const Node) Ref {
 pub fn narrowSnapshot(self: *Lowering) std.ArrayList(Narrowing) {
     var list = std.ArrayList(Narrowing).empty;
     var it = self.narrowed.iterator();
-    while (it.next()) |e| list.append(self.alloc, .{ .binding = e.key_ptr.*, .within = e.value_ptr.* }) catch {};
+    while (it.next()) |e| list.append(self.alloc, .{ .binding = e.key_ptr.*, .proofs = e.value_ptr.* }) catch {};
     return list;
 }
 
 /// Replace the narrowed set with exactly `facts`.
 pub fn narrowSet(self: *Lowering, facts: []const Narrowing) void {
     self.narrowed.clearRetainingCapacity();
-    for (facts) |f| self.narrowed.put(f.binding, f.within) catch {};
+    for (facts) |f| self.narrowed.put(f.binding, f.proofs) catch {};
 }
 
-fn proofOf(facts: []const Narrowing, binding: BindingId) ?[]const CallArgument {
-    for (facts) |f| if (f.binding == binding) return f.within;
+fn proofOf(facts: []const Narrowing, binding: BindingId) ?[]const []const CallArgument {
+    for (facts) |f| if (f.binding == binding) return f.proofs;
     return null;
 }
 
@@ -537,13 +556,37 @@ fn proofOf(facts: []const Narrowing, binding: BindingId) ?[]const CallArgument {
 pub fn narrowRestore(self: *Lowering, saved: *std.ArrayList(Narrowing)) void {
     var i: usize = 0;
     while (i < saved.items.len) {
-        if (self.narrowed.get(saved.items[i].binding)) |within| {
-            saved.items[i].within = within;
+        if (self.narrowed.get(saved.items[i].binding)) |current| {
+            const keep = @min(saved.items[i].proofs.len, current.len);
+            if (keep == 0) {
+                _ = saved.swapRemove(i);
+                continue;
+            }
+            saved.items[i].proofs = current[0..keep];
             i += 1;
         } else _ = saved.swapRemove(i);
     }
     self.narrowSet(saved.items);
     saved.deinit(self.alloc);
+}
+
+/// Merge a side branch (`catch` handler, `??` fallback) with the narrowing
+/// facts `entry` that held before it: a diverging branch leaves `entry`
+/// standing; a branch reaching the merge intersects with `entry`. Consumes
+/// `entry`.
+pub fn narrowMergeSideBranch(self: *Lowering, entry: *std.ArrayList(Narrowing), diverged: bool) void {
+    if (diverged) {
+        self.narrowSet(entry.items);
+        entry.deinit(self.alloc);
+        return;
+    }
+    var merged: ?std.ArrayList(Narrowing) = entry.*;
+    entry.* = .empty;
+    joinNarrowEdge(self, &merged, self.narrowSnapshot());
+    if (merged) |*m| {
+        self.narrowSet(m.items);
+        m.deinit(self.alloc);
+    }
 }
 
 /// Fold one edge arriving at a merge into the facts that hold there: the first
@@ -559,7 +602,19 @@ fn joinNarrowEdge(self: *Lowering, merged: *?std.ArrayList(Narrowing), edge: std
                 _ = m.swapRemove(i);
                 continue;
             };
-            if (other.ptr != fact.within.ptr) fact.within = std.mem.concat(self.alloc, CallArgument, &.{ fact.within, other }) catch unreachable;
+            const keep = @min(fact.proofs.len, other.len);
+            if (keep == 0) {
+                _ = m.swapRemove(i);
+                continue;
+            }
+            const joined = self.alloc.alloc([]const CallArgument, keep) catch unreachable;
+            for (0..keep) |k| {
+                joined[k] = if (other[k].ptr != fact.proofs[k].ptr)
+                    std.mem.concat(self.alloc, CallArgument, &.{ fact.proofs[k], other[k] }) catch unreachable
+                else
+                    fact.proofs[k];
+            }
+            fact.proofs = joined;
             i += 1;
         }
         incoming.deinit(self.alloc);
@@ -568,13 +623,25 @@ fn joinNarrowEdge(self: *Lowering, merged: *?std.ArrayList(Narrowing), edge: std
     }
 }
 
-/// Mark every binding in `bindings` as narrowed (proven present) in the
-/// current set. A proof that already reaches here stands.
+/// Mark every binding in `bindings` as narrowed one optional layer deeper in
+/// the current set.
 pub fn applyNarrowing(self: *Lowering, bindings: []const BindingId) void {
+    if (bindings.len == 0) return;
+    const within = self.alloc.dupe(CallArgument, self.argument_path.items) catch unreachable;
     for (bindings) |b| {
         const entry = self.narrowed.getOrPut(b) catch unreachable;
-        if (entry.found_existing and self.proofReaches(entry.value_ptr.*)) continue;
-        entry.value_ptr.* = self.alloc.dupe(CallArgument, self.argument_path.items) catch unreachable;
+        if (entry.found_existing) {
+            var reachable: usize = 0;
+            while (reachable < entry.value_ptr.*.len and self.proofReaches(entry.value_ptr.*[reachable])) : (reachable += 1) {}
+            const next = self.alloc.alloc([]const CallArgument, reachable + 1) catch unreachable;
+            @memcpy(next[0..reachable], entry.value_ptr.*[0..reachable]);
+            next[reachable] = within;
+            entry.value_ptr.* = next;
+        } else {
+            const next = self.alloc.alloc([]const CallArgument, 1) catch unreachable;
+            next[0] = within;
+            entry.value_ptr.* = next;
+        }
     }
 }
 
@@ -607,8 +674,12 @@ pub fn enterArgument(self: *Lowering, node: *const Node) ArgumentEntry {
     var proofs = std.ArrayList(Narrowing).empty;
     if (self.argument_path.items.len > depth) {
         var it = self.narrowed.iterator();
-        while (it.next()) |e| if (self.proofReaches(e.value_ptr.*))
-            proofs.append(self.alloc, .{ .binding = e.key_ptr.*, .within = e.value_ptr.* }) catch unreachable;
+        while (it.next()) |e| {
+            var reachable: usize = 0;
+            while (reachable < e.value_ptr.*.len and self.proofReaches(e.value_ptr.*[reachable])) : (reachable += 1) {}
+            if (reachable > 0)
+                proofs.append(self.alloc, .{ .binding = e.key_ptr.*, .proofs = e.value_ptr.*[0..reachable] }) catch unreachable;
+        }
     }
     return .{ .depth = depth, .proofs = proofs };
 }
@@ -618,7 +689,16 @@ pub fn enterArgument(self: *Lowering, node: *const Node) ArgumentEntry {
 pub fn leaveArgument(self: *Lowering, entry: ArgumentEntry) void {
     var proofs = entry.proofs;
     for (proofs.items) |proof| {
-        if (self.narrowed.getPtr(proof.binding)) |within| within.* = proof.within;
+        if (self.narrowed.getPtr(proof.binding)) |cur| {
+            if (cur.*.len > proof.proofs.len) {
+                const kept = self.alloc.alloc([]const CallArgument, cur.*.len) catch unreachable;
+                @memcpy(kept[0..proof.proofs.len], proof.proofs);
+                @memcpy(kept[proof.proofs.len..], cur.*[proof.proofs.len..]);
+                cur.* = kept;
+            } else {
+                cur.* = proof.proofs[0..cur.*.len];
+            }
+        }
     }
     proofs.deinit(self.alloc);
     self.argument_path.shrinkRetainingCapacity(entry.depth);
@@ -753,6 +833,17 @@ fn lowerArmBody(self: *Lowering, node: *const Node, demand: lower_stmt.TailDeman
     _ = self.lowerDemandedBody(node, if (demand == .error_only) demand else .none);
 }
 
+/// The arm a static match selects, lowered as the match: a value position
+/// takes the value of its tail.
+fn lowerSelectedArm(self: *Lowering, node: *const Node, demand: lower_stmt.TailDemand) Ref {
+    if (demand != .value or node.data != .block) return lowerSelectedBranch(self, node, demand);
+    return switch (lower_stmt.lowerDemandedBody(self, node, .value)) {
+        .value => |v| v,
+        .terminated => .none,
+        else => if (self.currentBlockHasTerminator()) .none else self.builder.constInt(0, .void),
+    };
+}
+
 /// One `inline if` / const-folded branch, selected at compile time: the whole
 /// construct collapses to it, so it inherits the demand the construct carried.
 fn lowerSelectedBranch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDemand) Ref {
@@ -781,8 +872,10 @@ fn lowerCondition(self: *Lowering, node: *const Node, has_binding: bool) Lowered
     self.target_type = null;
     defer self.target_type = saved_target;
 
-    const value = self.lowerRead(node);
-    const ty = self.inferExprType(node);
+    const raw_value = self.lowerRead(node);
+    const narrowed = self.unwrapNarrowedOptionalRef(raw_value, self.builder.getRefType(raw_value));
+    const value = narrowed.ref;
+    const ty = narrowed.ty;
     const is_optional = !ty.isBuiltin() and self.module.types.get(ty) == .optional;
     const test_bit = if (is_optional)
         self.builder.emit(.{ .optional_has_value = .{ .operand = value } }, .bool)
@@ -1500,11 +1593,10 @@ pub fn lowerFor(self: *Lowering, fe: *const ast.ForExpr) Ref {
             preps.append(self.alloc, .{ .is_range = true, .slot = slot }) catch unreachable;
         } else {
             // A guard-narrowed binding iterates its payload.
-            const narrowed_child = if (it.expr.data == .identifier and self.provenPresent(it.expr.data.identifier.name))
-                self.resolveOptionalInner(self.inferExprType(it.expr))
-            else
-                null;
-            var data = if (narrowed_child) |child| self.lowerNarrowedContainer(it.expr, child) else self.lowerExpr(it.expr);
+            const raw_ty = self.inferExprType(it.expr);
+            const peeled_ty = self.narrowedType(it.expr, raw_ty);
+            const narrowed_child: ?TypeId = if (peeled_ty != raw_ty) peeled_ty else null;
+            var data = if (narrowed_child != null) self.lowerNarrowedContainer(it.expr) else self.lowerExpr(it.expr);
             const typeless = self.isTypelessRecovery(data);
             var data_ty = narrowed_child orelse self.inferExprType(it.expr);
 
@@ -1912,28 +2004,39 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
     const me = &node.data.match_expr;
     const valueless = yieldsNothing(demand);
     // inline if match: evaluate at compile time, only lower the matching arm
-    if (me.is_comptime) {
-        if (self.evalComptimeMatch(me)) |arm_body| {
-            return lowerSelectedBranch(self, arm_body, demand);
-        }
-        // `inline match T { case <category|Type>: … }` over a BOUND generic
-        // type param: select the arm by T's kind at lower time, siblings
-        // dropped whole (each kind arm only type-checks for its own kind).
-        if (self.evalStaticTypeMatch(me)) |sel| {
+    if (self.isStaticMatch(me)) {
+        // The siblings of the selected arm are dropped whole: each kind arm
+        // only type-checks for its own kind.
+        if (self.selectInlineMatch(me)) |sel| {
+            // A value needs an arm for each alternative the subject's bound
+            // lists, also where this specialization selects a covered one.
+            const refused = !valueless and sel != .refused and refuseUncoveredAlternatives(self, me);
             switch (sel) {
-                .body => |arm_body| return lowerSelectedBranch(self, arm_body, demand),
-                // No arm matched, no `else:` — the runtime form's
-                // skip-to-merge, statically: nothing to lower.
-                .none_matched => return self.builder.constInt(0, .void),
+                .body => |arm_body| return lowerSelectedArm(self, arm_body, demand),
+                .bound => |arm| {
+                    const bindings = arm.enter(self);
+                    defer bindings.leave();
+                    return lowerSelectedArm(self, arm.body, demand);
+                },
+                // No arm matched, no `else:`: a statement lowers nothing, as
+                // the runtime form skips to its merge, and a value has none.
+                .none_matched => {
+                    if (valueless) return self.builder.constInt(0, .void);
+                    if (!refused) refuseUnmatchedSubject(self, me);
+                    return self.poison(.unresolved);
+                },
+                .refused => return if (valueless) self.builder.constInt(0, .void) else self.poison(.unresolved),
             }
         }
         // Couldn't evaluate — fall through to runtime
     }
 
     var is_type_match = isTypeCategoryMatch(me);
-    var subject = self.lowerRead(me.subject);
-    if (subject == .dead) return .dead;
-    var subject_ty = self.inferExprType(me.subject);
+    const raw_subject = self.lowerRead(me.subject);
+    if (raw_subject == .dead) return .dead;
+    const narrowed_subject = self.unwrapNarrowedRef(raw_subject, self.inferExprType(me.subject));
+    var subject = narrowed_subject.ref;
+    var subject_ty = narrowed_subject.ty;
     // A pointer subject (e.g. a `for *x in xs` element capture) matches
     // through the deref (specs §for, by-reference capture): deref to the
     // pointed-to enum so tag/payload extraction works, and to
@@ -2188,6 +2291,9 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
     defer arm_verdicts.deinit(self.alloc);
     for (me.arms) |_| arm_verdicts.append(self.alloc, null) catch unreachable;
 
+    // An arm whose pattern is refused names no value, so the coverage of the
+    // arms is not known.
+    const pattern_errors_before = if (self.diagnostics) |d| d.errorCount() else 0;
     // The arm naming the enum's `else` member: it is the default arm, and its
     // capture binds the subject word in the backing integer.
     var else_arm: ?usize = null;
@@ -2478,6 +2584,8 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
             }
         }
     }
+
+    const patterns_refused = if (self.diagnostics) |d| d.errorCount() > pattern_errors_before else false;
 
     // A set is OPEN: a member declared anywhere in the program — or in a module
     // this one has not seen — carries a tag no arm here names, so the arms are
@@ -2790,6 +2898,9 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
             };
             if (is_exhaustive) {
                 self.builder.emitUnreachable();
+            } else if (is_value and result_type != .void and !patterns_refused and !restDiagnosed(self, subject_ty, set_subject_ty)) {
+                rejectValuelessRest(self, me, subject_ty, &claimed, is_type_match, is_optional_match, is_error_set_match);
+                self.builder.emitUnreachable();
             } else {
                 if (has_value_merge) {
                     self.builder.br(merge_bb, &.{self.builder.constUndef(result_type)});
@@ -2870,6 +2981,92 @@ pub fn currentBlockHasTerminator(self: *Lowering) bool {
 pub fn ensureTerminator(self: *Lowering, ret_ty: TypeId) void {
     if (self.currentBlockHasTerminator()) return;
     self.emitBodyExit(null, ret_ty, .fallthrough);
+}
+
+/// Whether a match with no `else:` arm was already refused for its subject: an
+/// open set, or an enum with an else member.
+fn restDiagnosed(self: *Lowering, subject_ty: TypeId, set_subject_ty: ?TypeId) bool {
+    if (set_subject_ty != null) return true;
+    if (subject_ty.isBuiltin()) return false;
+    const info = self.module.types.get(subject_ty);
+    return info == .@"enum" and info.@"enum".else_member != null;
+}
+
+/// Refuse a value `match` whose subject can hold a value that no arm names:
+/// that path reaches the merge with no value. The values no arm names are
+/// listed when the subject's values are a closed set.
+fn rejectValuelessRest(
+    self: *Lowering,
+    me: *const ast.MatchExpr,
+    subject_ty: TypeId,
+    claimed: *const std.AutoHashMap(u64, ast.Span),
+    is_type_match: bool,
+    is_optional_match: bool,
+    is_error_set_match: bool,
+) void {
+    const d = self.diagnostics orelse return;
+    var missing = std.ArrayList(u8).empty;
+    defer missing.deinit(self.alloc);
+    if (!is_type_match) {
+        if (subject_ty == .bool or is_optional_match) {
+            const names: [2][]const u8 = if (is_optional_match) .{ ".none", ".some" } else .{ "false", "true" };
+            for (names, 0..) |name, value| {
+                if (claimed.contains(value)) continue;
+                if (missing.items.len > 0) missing.appendSlice(self.alloc, ", ") catch unreachable;
+                missing.appendSlice(self.alloc, name) catch unreachable;
+            }
+        } else if (is_error_set_match) {
+            if (lower_error.uncoveredChannelMembers(self, subject_ty, claimed)) |list| {
+                defer self.alloc.free(list);
+                missing.appendSlice(self.alloc, list) catch unreachable;
+            }
+        } else if (!subject_ty.isBuiltin() and self.module.types.get(subject_ty) == .@"enum") {
+            const e = self.module.types.get(subject_ty).@"enum";
+            for (e.variants, 0..) |v, vi| {
+                const value: u64 = if (e.values) |vals| (if (vi < vals.len) @bitCast(vals[vi]) else vi) else vi;
+                if (claimed.contains(value)) continue;
+                if (missing.items.len > 0) missing.appendSlice(self.alloc, ", ") catch unreachable;
+                missing.append(self.alloc, '.') catch unreachable;
+                missing.appendSlice(self.alloc, self.module.types.strings.get(v.name)) catch unreachable;
+            }
+        }
+    }
+    const ty_name = self.formatTypeName(subject_ty);
+    if (missing.items.len > 0) {
+        const id = d.addFmtId(.err, me.subject.span, "this `match` must give a value, but no arm covers {s} of '{s}'", .{ missing.items, ty_name });
+        d.addHelpFmt(id, null, null, "add an arm for each value that is not covered, or add an 'else:' arm", .{});
+    } else {
+        const id = d.addFmtId(.err, me.subject.span, "this `match` must give a value, but its arms do not cover each value of '{s}'", .{ty_name});
+        d.addHelpFmt(id, null, null, "add an 'else:' arm", .{});
+    }
+}
+
+/// Refuse a static `match` that must give a value when an alternative that the
+/// bound on its subject lists has no arm. True when it refused.
+fn refuseUncoveredAlternatives(self: *Lowering, me: *const ast.MatchExpr) bool {
+    const missing = lower_comptime.uncoveredReturnAlternatives(self, me) orelse return false;
+    defer self.alloc.free(missing);
+    if (missing.len == 0) return false;
+    const d = self.diagnostics orelse return true;
+    const id = d.addFmtId(.err, me.subject.span, "non-exhaustive match on '{s}'", .{lower_comptime.subjectName(me).?});
+    for (missing) |alt| {
+        var spelling = std.Io.Writer.Allocating.init(self.alloc);
+        defer spelling.deinit();
+        print.printNode(alt, &spelling.writer) catch @panic("out of memory");
+        d.addNoteFmt(id, alt.span, "missing alternative: {s}", .{spelling.written()});
+    }
+    d.addHelpFmt(id, null, null, "add an arm for each missing alternative, or add an 'else:' arm", .{});
+    return true;
+}
+
+/// Refuse a static `match` that must give a value when no arm selects for the
+/// type its subject is bound to.
+fn refuseUnmatchedSubject(self: *Lowering, me: *const ast.MatchExpr) void {
+    const d = self.diagnostics orelse return;
+    const name = lower_comptime.subjectName(me).?;
+    const id = d.addFmtId(.err, me.subject.span, "non-exhaustive match on '{s}'", .{name});
+    d.addNoteFmt(id, null, "missing alternative: {s}", .{self.formatTypeName(self.type_bindings.?.get(name).?)});
+    d.addHelpFmt(id, null, null, "add an arm for each missing alternative, or add an 'else:' arm", .{});
 }
 
 /// The else member an arm names — `.rest` or `E.rest` over an else-member

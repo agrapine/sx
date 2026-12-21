@@ -18,6 +18,7 @@ pub const error_analysis = @import("error_analysis.zig");
 pub const error_flow = @import("error_flow.zig");
 pub const ffi_objc = @import("ffi_objc.zig");
 pub const semantic_diagnostics = @import("semantic_diagnostics.zig");
+pub const runtime_bindings = @import("runtime_bindings.zig");
 
 pub const TypeId = types.TypeId;
 pub const TypeInfo = types.TypeInfo;
@@ -66,7 +67,9 @@ pub const compiler_hooks = @import("compiler_hooks.zig");
 pub const compiler_lib = @import("compiler_lib.zig");
 pub const reachability = @import("reachability.zig");
 pub const comptime_async = @import("comptime_async.zig");
+pub const comptime_escape = @import("comptime_escape.zig");
 pub const comptime_vm = @import("comptime_vm.zig");
+pub const serialize = @import("serialize.zig");
 pub const emit_llvm = @import("emit_llvm.zig");
 pub const LLVMEmitter = emit_llvm.LLVMEmitter;
 

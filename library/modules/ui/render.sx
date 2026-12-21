@@ -1,5 +1,6 @@
 @import "modules/std.sx";
 @import "modules/std/math.sx";
+@import "modules/gpu/types.sx";
 @import "modules/ui/types.sx";
 @import "modules/ui/input.sx";
 @import "modules/ui/glyph_cache.sx";
@@ -7,6 +8,7 @@
 @import "modules/ui/paragraph.sx";
 @import "modules/ui/bidi.sx";
 @import "modules/ui/path.sx";
+@import "modules/ui/tessellator.sx";
 @import "modules/ui/web.sx";
 
 RenderNodeType :: enum {
@@ -14,10 +16,14 @@ RenderNodeType :: enum {
     roundedRect;
     text;
     image;
+    quad;
     mesh;
     skinnedMesh;
+    bonePalette;
     fillPath;
     strokePath;
+    bakedPath;
+    water;
     shadow;
     insetShadow;
     backdropBlur;
@@ -46,6 +52,72 @@ SceneGradient :: struct {
 
 // The most stops a gradient holds.
 GRADIENT_STOPS :: 32;
+
+// The most materials a skinned mesh node tints.
+MESH_MATERIALS :: 16;
+
+// The material colours of a skinned mesh node: `count` of a tree's
+// `materialTints` from `first`.
+MaterialRun :: struct {
+    first: i64;
+    count: i64;
+}
+
+// The most ripples a water node draws.
+WATER_RIPPLES :: 8;
+
+// A ring spreading on water from the scene point `center`: its middle lies
+// `radius` from the centre, and it is `width` across. At its middle it
+// moves what the water shows `amplitude` points away from the centre, less
+// toward its edges, and nothing past them. A ring of no width moves
+// nothing.
+WaterRipple :: struct {
+    center: Point;
+    radius: f32;
+    width: f32;
+    amplitude: f32;
+}
+
+// A wave that moves what water shows across, `amplitude` points at its
+// crests. The crests lie `wavelength` points apart down the frame and run
+// down it at `speed` points a second: at `time` seconds they ran
+// `speed * time` points. A flow of no wavelength moves nothing.
+WaterFlow :: struct {
+    amplitude: f32 = 0.0;
+    wavelength: f32 = 48.0;
+    speed: f32 = 0.0;
+    time: f32 = 0.0;
+}
+
+// How water moves what it shows: by its flow, then by its ripples.
+Water :: struct {
+    flow: WaterFlow = .{};
+    ripples: []WaterRipple = .[];
+}
+
+// The alpha of a reflection: `near` at the waterline, the top of its frame,
+// and `far` at the bottom of the frame, in proportion between them.
+WaterFade :: struct {
+    near: f32 = 1.0;
+    far: f32 = 0.0;
+}
+
+// What water shows: a texture, the texture the renderer makes of a bitmap,
+// or the colour of a render target.
+WaterSource :: enum {
+    texture: u32;
+    bitmap: *Bitmap;
+    target: RenderTargetHandle;
+}
+
+// A water node's look as its tree keeps it: its ripples are `rippleCount`
+// of the tree's from `firstRipple`, and a reflection fades by `reflection`.
+WaterLook :: struct {
+    flow: WaterFlow;
+    reflection: ?WaterFade;
+    firstRipple: i64;
+    rippleCount: i64;
+}
 
 // How far italic text set in an upright face leans: about 12 degrees.
 SYNTHETIC_SLANT :f32: 0.21;
@@ -76,20 +148,35 @@ RenderNode :: struct {
     // between two steps finds its bitmaps cached.
     scaling: bool = false;
 
-    // Image: the texture `textureId`, or the one the renderer makes of
-    // `bitmap`, read from `uvMin` to `uvMax`.
+    // Image and quad: the texture `textureId`, the one the renderer makes
+    // of `bitmap`, or the colour of the render target `target`. An image
+    // reads it from `uvMin` to `uvMax`, and a quad as the tree's quad
+    // `quad` lays it. A target's colour is premultiplied, and v = 0 reads
+    // the top of what its pass drew on every backend.
     textureId: u32;
     uvMin: Point;
     uvMax: Point;
     bitmap: ?*Bitmap = null;
+    target: ?RenderTargetHandle = null;
+    quad: i64 = 0;
 
     // Mesh: a triangle range of the renderer's current mesh — rigid or
     // skinned, per node type — transformed by `meshTransform` into clip
-    // space and tinted with `meshTint`.
+    // space and tinted with `meshTint`, its faces of `meshCull` not drawn.
+    // A skinned node with `meshMaterials` tints each vertex by the tint
+    // times its material's colour, of that run of the tree's
+    // `materialTints`.
     meshIndexFirst: i32;
     meshIndexCount: i32;
     meshTransform: math.Mat4;
     meshTint: Color;
+    meshCull: CullMode = .back;
+    meshMaterials: ?MaterialRun = null;
+
+    // Bone palette: a run of the tree's palette list, the palette every
+    // later `.skinnedMesh` node skins against.
+    boneFirst: i64 = 0;
+    boneCount: i64 = 0;
 
     // Path: runs of the tree's path lists. A fill is drawn under `fillRule`;
     // a stroke is `strokeWidth` wide with the rest of its style here.
@@ -99,6 +186,15 @@ RenderNode :: struct {
     lineJoin: LineJoin = .miter;
     miterLimit: f32;
     dashPhase: f32;
+
+    // Baked path: the triangles of `baked`, moved by `pathOffset`, drawn in
+    // `fill`.
+    baked: ?*BakedPath = null;
+    pathOffset: Point;
+
+    // Water: an image's texture from `uvMin` to `uvMax`, over `frame`,
+    // moved by the tree's look `water`.
+    water: i64 = 0;
 
     // Shadow: `frame` and `cornerRadius` are the box that casts it and
     // `fill` its colour. The shape cast is the box grown by `shadowSpread`,
@@ -138,6 +234,24 @@ private gBitmapIds : u64 = 0;
 
 nextBitmapId :: () -> u64 => @atomicFetchAdd(u64, *gBitmapIds, 1, .acqRel) + 1;
 
+// A texture laid over a quad: its corners in order around it, and the
+// point of the texture each corner shows.
+TexturedQuad :: struct {
+    corners: [4]Point;
+    uvs: [4]Point;
+
+    // The least frame that holds the corners.
+    bounds :: (self: TexturedQuad) -> Frame {
+        lo := self.corners[0];
+        hi := self.corners[0];
+        for p in self.corners {
+            lo = .{ x = math.min(lo.x, p.x), y = math.min(lo.y, p.y) };
+            hi = .{ x = math.max(hi.x, p.x), y = math.max(hi.y, p.y) };
+        }
+        Frame.make(lo.x, lo.y, hi.x - lo.x, hi.y - lo.y)
+    }
+}
+
 // Where a path node's verbs, points and dash lengths sit in its tree's lists.
 PathRange :: struct {
     firstVerb: i64 = 0;
@@ -158,6 +272,15 @@ RenderTree :: struct {
     // What the nodes painted in a gradient draw in.
     gradients: List(SceneGradient) = .{};
     gradientStops: List(GradientStop) = .{};
+    // What the bone palette nodes give the GPU.
+    bonePalettes: List(BoneMatrix) = .{};
+    // The material colours of the skinned mesh nodes.
+    materialTints: List(Color) = .{};
+    // What the quad nodes draw, in scene coordinates.
+    quads: List(TexturedQuad) = .{};
+    // The looks of the water nodes, and their ripples.
+    waters: List(WaterLook) = .{};
+    ripples: List(WaterRipple) = .{};
 
     init :: () -> RenderTree {
         RenderTree{ generation = 0 }
@@ -170,6 +293,11 @@ RenderTree :: struct {
         self.pathDashes.len = 0;
         self.gradients.len = 0;
         self.gradientStops.len = 0;
+        self.bonePalettes.len = 0;
+        self.materialTints.len = 0;
+        self.quads.len = 0;
+        self.waters.len = 0;
+        self.ripples.len = 0;
         self.generation += 1;
     }
 
@@ -224,6 +352,9 @@ RenderTree :: struct {
     verbsOf :: (self: *RenderTree, r: PathRange) -> []PathVerb => self.pathVerbs.items[r.firstVerb..r.firstVerb + r.verbCount];
     pointsOf :: (self: *RenderTree, r: PathRange) -> []Point => self.pathPoints.items[r.firstPoint..r.firstPoint + r.pointCount];
     dashesOf :: (self: *RenderTree, r: PathRange) -> []f32 => self.pathDashes.items[r.firstDash..r.firstDash + r.dashCount];
+    bonesOf :: (self: *RenderTree, first: i64, count: i64) -> []BoneMatrix => self.bonePalettes.items[first..first + count];
+    tintsOf :: (self: *RenderTree, r: MaterialRun) -> []Color => self.materialTints.items[r.first..r.first + r.count];
+    ripplesOf :: (self: *RenderTree, look: WaterLook) -> []WaterRipple => self.ripples.items[look.firstRipple..look.firstRipple + look.rippleCount];
 
     // Drops the lists without freeing them, for storage an arena reclaims;
     // the next fill grows them from `next`.
@@ -234,6 +365,11 @@ RenderTree :: struct {
         self.pathDashes = .{ allocator = next };
         self.gradients = .{ allocator = next };
         self.gradientStops = .{ allocator = next };
+        self.bonePalettes = .{ allocator = next };
+        self.materialTints = .{ allocator = next };
+        self.quads = .{ allocator = next };
+        self.waters = .{ allocator = next };
+        self.ripples = .{ allocator = next };
     }
 
     deinit :: (self: *RenderTree) {
@@ -243,6 +379,11 @@ RenderTree :: struct {
         self.pathDashes.deinit();
         self.gradients.deinit();
         self.gradientStops.deinit();
+        self.bonePalettes.deinit();
+        self.materialTints.deinit();
+        self.quads.deinit();
+        self.waters.deinit();
+        self.ripples.deinit();
     }
 }
 
@@ -484,8 +625,9 @@ SelectableText :: struct {
 
 // What a selection area hands the texts it holds while they render: its id,
 // its selection, if it holds one, and the tint of the selected text. The
-// texts count themselves and write back where the selection's ends draw and
-// the box that holds the tint where it shows, in the frame's points.
+// texts count themselves and write back where the selection's ends draw,
+// whether the cluster each end's caret draws by runs right to left, and the
+// box that holds the tint where it shows, in the frame's points.
 SelectionScope :: struct {
     area: u64;
     ends: ?SelectionEnds = null;
@@ -493,6 +635,8 @@ SelectionScope :: struct {
     count: i64 = 0;
     anchorCaret: ?Frame = null;
     focusCaret: ?Frame = null;
+    anchorRtl: bool = false;
+    focusRtl: bool = false;
     bounds: ?Frame = null;
 }
 
@@ -694,8 +838,14 @@ RenderContext :: struct {
             self.selectables.append(.{ area = sel.area, frame = frame, text = text, runs = runs, direction = direction });
         }
         ends := sel.ends ?? return;
-        if ends.anchor.text == k { sel.anchorCaret = caretIn(frame, para, ends.anchor.byte); }
-        if ends.focus.text == k { sel.focusCaret = caretIn(frame, para, ends.focus.byte); }
+        if ends.anchor.text == k {
+            sel.anchorCaret = caretIn(frame, para, ends.anchor.byte);
+            sel.anchorRtl = para.rtlBeside(math.min(ends.anchor.byte, para.text.len));
+        }
+        if ends.focus.text == k {
+            sel.focusCaret = caretIn(frame, para, ends.focus.byte);
+            sel.focusRtl = para.rtlBeside(math.min(ends.focus.byte, para.text.len));
+        }
         start := ends.start();
         end := ends.end();
         if k < start.text or k > end.text { return; }
@@ -919,17 +1069,100 @@ RenderContext :: struct {
         self.depth += 1;
     }
 
+    // The colour of the render target `target` from `uvMin` to `uvMax`,
+    // stretched over `frame`. uv (0, 0) is the top left of what the pass
+    // drew into it, on every backend.
+    addRenderTargetImage :: (self: *RenderContext, frame: Frame, target: RenderTargetHandle, uvMin: Point = Point.zero(), uvMax: Point = Point{ x = 1.0, y = 1.0 }) {
+        self.tree.add(.{
+            type = .image,
+            frame = frame,
+            target = target,
+            uvMin = uvMin,
+            uvMax = uvMax,
+            opacity = self.opacity,
+            depth = self.depth,
+        });
+        self.depth += 1;
+    }
+
+    // The texture `textureId` over the quad whose corners run from
+    // `corners[0]` to `corners[3]` around it, corner `i` showing the point
+    // `uvs[i]` of the texture. The quad draws as two triangles, split along
+    // the line from its second corner to its fourth: across a quad that is
+    // not a parallelogram, the texture bends along that line.
+    addQuadUv :: (self: *RenderContext, corners: [4]Point, textureId: u32, uvs: [4]Point) {
+        self.addQuad(.{ corners = corners, uvs = uvs }, textureId, null);
+    }
+
+    // `addQuadUv` of the colour of the render target `target`, uv (0, 0)
+    // the top left of what the pass drew into it on every backend.
+    addRenderTargetQuad :: (self: *RenderContext, corners: [4]Point, target: RenderTargetHandle, uvs: [4]Point) {
+        self.addQuad(.{ corners = corners, uvs = uvs }, 0, target);
+    }
+
+    addQuad :: (self: *RenderContext, quad: TexturedQuad, textureId: u32, target: ?RenderTargetHandle) {
+        self.tree.quads.append(quad);
+        self.tree.add(.{
+            type = .quad,
+            frame = quad.bounds(),
+            textureId = textureId,
+            target = target,
+            quad = self.tree.quads.len - 1,
+            opacity = self.opacity,
+            depth = self.depth,
+        });
+        self.depth += 1;
+    }
+
+    // The part of `source` from `uvMin` to `uvMax` over `frame`, moved by
+    // `water`, of whose ripples the first WATER_RIPPLES are copied into the
+    // tree. A bitmap lives until the frame after next commits.
+    addWaterSurface :: (self: *RenderContext, frame: Frame, source: WaterSource, water: Water, uvMin: Point = Point.zero(), uvMax: Point = Point{ x = 1.0, y = 1.0 }) {
+        self.addWater(frame, source, water, null, uvMin, uvMax);
+    }
+
+    // `addWaterSurface` of `source` upside down: the top of `frame`, the
+    // waterline, shows the bottom of the part from `uvMin` to `uvMax`, and
+    // the alpha fades down the frame as `fade` gives.
+    addWaterReflection :: (self: *RenderContext, frame: Frame, source: WaterSource, water: Water, fade: WaterFade = .{}, uvMin: Point = Point.zero(), uvMax: Point = Point{ x = 1.0, y = 1.0 }) {
+        self.addWater(frame, source, water, fade, uvMin, uvMax);
+    }
+
+    addWater :: (self: *RenderContext, frame: Frame, source: WaterSource, water: Water, reflection: ?WaterFade, uvMin: Point, uvMax: Point) {
+        count := math.min(water.ripples.len, WATER_RIPPLES);
+        first := self.tree.ripples.len;
+        for r in water.ripples[0..count] { self.tree.ripples.append(r); }
+        self.tree.waters.append(.{ flow = water.flow, reflection = reflection, firstRipple = first, rippleCount = count });
+        node : RenderNode = .{
+            type = .water,
+            frame = frame,
+            uvMin = uvMin,
+            uvMax = uvMax,
+            water = self.tree.waters.len - 1,
+            opacity = self.opacity,
+            depth = self.depth,
+        };
+        match source {
+            case .texture: |id| { node.textureId = id; }
+            case .bitmap: |b| { node.bitmap = b; }
+            case .target: |rt| { node.target = rt; }
+        }
+        self.tree.add(node);
+        self.depth += 1;
+    }
+
     // Draw a triangle range of the mesh the renderer holds (UIRenderer.setMesh).
     // `transform` takes mesh positions all the way to clip space, so the node
     // carries no frame; depth testing is on for the range and off again after
-    // it.
-    addMesh :: (self: *RenderContext, indexFirst: i32, indexCount: i32, transform: math.Mat4, tint: Color) {
+    // it. The faces `cull` names are not drawn.
+    addMesh :: (self: *RenderContext, indexFirst: i32, indexCount: i32, transform: math.Mat4, tint: Color, cull: CullMode = .back) {
         self.tree.add(.{
             type = .mesh,
             meshIndexFirst = indexFirst,
             meshIndexCount = indexCount,
             meshTransform = transform,
             meshTint = tint,
+            meshCull = cull,
             opacity = self.opacity,
             depth = self.depth,
         });
@@ -937,20 +1170,47 @@ RenderContext :: struct {
     }
 
     // Draw a triangle range of the skinned mesh the renderer holds
-    // (UIRenderer.setSkinnedMesh), skinned against the palette last given
-    // to UIRenderer.setBonePalette. `transform` takes skinned positions to
-    // clip space; depth testing is on for the range and off again after it.
-    addSkinnedMesh :: (self: *RenderContext, indexFirst: i32, indexCount: i32, transform: math.Mat4, tint: Color) {
+    // (UIRenderer.setSkinnedMesh), skinned against the palette last given,
+    // by `setBonePalette` earlier in the tree or by UIRenderer.setBonePalette.
+    // `transform` takes skinned positions to clip space; depth testing is on
+    // for the range and off again after it. The faces `cull` names are not
+    // drawn. With `materials`, of which the first MESH_MATERIALS are copied
+    // into the tree, each vertex takes `tint` times the colour of its
+    // material: its `uv.x` rounded into [0, MESH_MATERIALS), white past the
+    // colours given.
+    addSkinnedMesh :: (self: *RenderContext, indexFirst: i32, indexCount: i32, transform: math.Mat4, tint: Color, materials: ?[]Color = null, cull: CullMode = .back) {
+        run : ?MaterialRun = null;
+        if tints := materials {
+            count := math.min(tints.len, MESH_MATERIALS);
+            run = MaterialRun{ first = self.tree.materialTints.len, count = count };
+            for t in tints[0..count] { self.tree.materialTints.append(t); }
+        }
         self.tree.add(.{
             type = .skinnedMesh,
             meshIndexFirst = indexFirst,
             meshIndexCount = indexCount,
             meshTransform = transform,
             meshTint = tint,
+            meshCull = cull,
+            meshMaterials = run,
             opacity = self.opacity,
             depth = self.depth,
         });
         self.depth += 1;
+    }
+
+    // The palette the `.skinnedMesh` nodes after this one skin against: the
+    // first GPU_MAX_BONES of `bones`, copied into the tree.
+    setBonePalette :: (self: *RenderContext, bones: []BoneMatrix) {
+        count := math.min(bones.len, GPU_MAX_BONES);
+        first := self.tree.bonePalettes.len;
+        for b in bones[0..count] { self.tree.bonePalettes.append(b); }
+        self.tree.add(.{
+            type = .bonePalette,
+            boneFirst = first,
+            boneCount = count,
+            depth = self.depth,
+        });
     }
 
     // Fills `path` under `rule`, its points taken through `transform`. The
@@ -982,6 +1242,27 @@ RenderContext :: struct {
             lineJoin = style.join,
             miterLimit = style.miterLimit,
             dashPhase = style.dashPhase * s,
+            opacity = self.opacity,
+            depth = self.depth,
+        });
+        self.depth += 1;
+    }
+
+    // Draws the triangles of `baked` moved by `offset`, with no tessellation.
+    // A gradient moves with them. `baked` lives until the frame after next
+    // commits. Drawn at more pixels a point than `baked` was baked at, its
+    // edges are as sharp as those pixels allow; at fewer, they stay as sharp
+    // as at its own scale.
+    addBakedPath :: (self: *RenderContext, baked: *BakedPath, paint: Paint, offset: Point = Point.zero()) {
+        fill : NodePaint = .color(COLOR_TRANSPARENT);
+        if toPath := baked.toPath {
+            fill = self.tree.keepPaint(paint, baked.bounds, Affine.translation(-offset.x, -offset.y).then(toPath));
+        }
+        self.tree.add(.{
+            type = .bakedPath,
+            baked = baked,
+            pathOffset = offset,
+            fill = fill,
             opacity = self.opacity,
             depth = self.depth,
         });

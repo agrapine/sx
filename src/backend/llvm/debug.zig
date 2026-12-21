@@ -100,13 +100,7 @@ pub const DebugInfo = struct {
         const di_file = self.diFileFor(self.e.current_func_file);
         const subroutine_ty = c.LLVMDIBuilderCreateSubroutineType(self.e.di_builder, di_file, null, 0, c.LLVMDIFlagZero);
 
-        // Line = the first instruction's line (the function body's start),
-        // else 1 when the body is empty / span-less.
-        var line: c_uint = 1;
-        if (func.blocks.items.len > 0 and func.blocks.items[0].insts.items.len > 0) {
-            const sp = func.blocks.items[0].insts.items[0].span;
-            line = self.e.currentFuncLines().locate(sp.start).line;
-        }
+        const line: c_uint = self.e.currentFuncLines().locate(func.decl_span.?.start).line;
 
         const is_local: c.LLVMBool = if (func.linkage == .external) 0 else 1;
         var symbol_len: usize = 0;

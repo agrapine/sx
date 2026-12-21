@@ -22,6 +22,7 @@ const instances = @import("../instances.zig");
 const Lowering = lower.Lowering;
 const Scope = lower.Scope;
 const Binding = lower.Binding;
+const Narrowing = lower.Narrowing;
 
 /// What a position DEMANDS of the value under it. A block's tail flows to
 /// whatever demands it and is discarded when nothing does; `;` decides nothing.
@@ -292,6 +293,13 @@ fn bodyTailSpan(body: *const Node) ast.Span {
     return body.span;
 }
 
+/// The `}` that ends a block body: the exit of a body that falls off its end
+/// carries it. Null for an arrow body and for a block with no source text.
+fn closingBraceSpan(body: *const Node) ?inst_mod.Span {
+    if (body.data != .block or body.span.end <= body.span.start) return null;
+    return .{ .start = body.span.end - 1, .end = body.span.end };
+}
+
 /// What a value handed back answers to. A return-position callable binder has
 /// no type yet, so it demands the SIGNATURE its bound spells and never a
 /// `Closure` shape: the callable the body hands back keeps its own.
@@ -345,6 +353,9 @@ pub fn lowerFunctionBody(self: *Lowering, body: *const Node, ret_ty_in: TypeId, 
     const demand = self.bodyDemand(ret_ty);
     const tail = lowerDemandedBody(self, body, demand);
     if (self.currentBlockHasTerminator()) return;
+    const body_span = self.builder.cursor.span;
+    defer self.builder.cursor.span = body_span;
+    if (closingBraceSpan(body)) |brace| self.builder.cursor.span = brace;
     switch (tail) {
         // The error leaf already took this function's exit.
         .error_channel => return,
@@ -357,9 +368,9 @@ pub fn lowerFunctionBody(self: *Lowering, body: *const Node, ret_ty_in: TypeId, 
             const val_ty = self.builder.getRefType(val);
             if (val_ty != .void) {
                 const span = bodyTailSpan(body);
-                const saved_span = self.builder.current_span;
-                self.builder.current_span = .{ .start = span.start, .end = span.end };
-                defer self.builder.current_span = saved_span;
+                const saved_span = self.builder.cursor.span;
+                self.builder.cursor.span = .{ .start = span.start, .end = span.end };
+                defer self.builder.cursor.span = saved_span;
                 if (self.rejectBlockReturn(val_ty, span)) {
                     self.ensureTerminator(ret_ty);
                     return;
@@ -679,9 +690,9 @@ pub fn tryLowerAsExpr(self: *Lowering, node: *const Node) ?Ref {
 pub fn lowerStmt(self: *Lowering, node: *const Node) void {
     // Stamp this statement's span onto its instructions; see
     // `lowerExpr`.
-    const saved_span = self.builder.current_span;
-    defer self.builder.current_span = saved_span;
-    if (node.span.start != 0 or node.span.end != 0) self.builder.current_span = .{ .start = node.span.start, .end = node.span.end };
+    const saved_span = self.builder.cursor.span;
+    defer self.builder.cursor.span = saved_span;
+    if (node.span.start != 0 or node.span.end != 0) self.builder.cursor.span = .{ .start = node.span.start, .end = node.span.end };
     // Settle this statement's juxtapositions first: every local type declared
     // above it is registered by now, and the arms below read the settled shape.
     self.settleStatementJuxtapositions(node);
@@ -775,7 +786,11 @@ pub fn lowerVarDecl(self: *Lowering, vd: *const ast.VarDecl) void {
     if (vd.type_annotation) |ta| {
         // Explicit type annotation — resolve type first, then lower value
         _ = self.rejectMultiReturnValueType(ta, "variable");
-        const ty = self.resolveType(ta);
+        const ty = self.resolveDeclTypeAnnotation(ta, vd.value);
+        if (ty == .unresolved and ta.data == .array_type_expr and ta.data.array_type_expr.length == null) {
+            if (self.scope) |scope| scope.put(vd.name, .{ .ref = self.poison(.unresolved), .ty = .unresolved, .is_alloca = false });
+            return;
+        }
         if (vd.value) |val| if (ty == .void and bindVoidAnnotated(self, ta, vd.name, val, .void_local)) return;
         if (rejectVoidAnnotation(self, ta, vd.name, ty, "a variable holds a value")) return;
         _ = self.refuseCursorSignature(ty, ta.span);
@@ -827,22 +842,10 @@ pub fn lowerVarDecl(self: *Lowering, vd: *const ast.VarDecl) void {
             if (bindRecovery(self, vd.name, ref, ty)) return;
             if (self.rejectBlockBinding(val, vd.name, self.builder.getRefType(ref))) return;
             if (rejectVoidInitializer(self, val, vd.name, self.builder.getRefType(ref), errs_before)) return;
-            // If target is optional and value isn't null, wrap with optional_wrap
-            // — UNLESS the value is already that optional (e.g. a `?T`-returning
-            // call, or a struct literal that lowered straight to `?T`); wrapping
-            // again would build a `??`-shaped value typed `?T` and corrupt it /
-            // fail LLVM verification.
             if (!ty.isBuiltin()) {
                 const ty_info = self.module.types.get(ty);
-                // Is the initializer value ITSELF an optional (`?A`)? If so the
-                // target `?B` is a presence-PRESERVING coercion (`.optional_to_optional`),
-                // NOT a wrap-present. The manual unwrap-to-child + `optionalWrap(present)`
-                // below classifies `?A → child_B` as an unconditional unwrap (→ 0 for a
-                // null source) then wraps it as always-present, so a null `?A` becomes a
-                // present `?B` carrying zero. Route an optional source through
-                // the trailing general `coerceToType(?A → ?B)` instead, which dispatches to
-                // the presence-preserving arm. The wrap-present path below stays correct for
-                // a non-optional source `T → ?T`.
+                // The general coercion below decides whether an optional
+                // source wraps as a payload or converts its own payload.
                 const ref_ty0 = self.builder.getRefType(ref);
                 const src_is_optional = !ref_ty0.isBuiltin() and self.module.types.get(ref_ty0) == .optional;
                 if (ty_info == .optional and val.data != .null_literal and ref_ty0 != ty and !src_is_optional) {
@@ -883,7 +886,7 @@ pub fn lowerVarDecl(self: *Lowering, vd: *const ast.VarDecl) void {
                     if (post_rt != child and post_rt != .void and child != .void) {
                         if (self.diagnostics) |d| {
                             if (d.errorCount() == payload_errors_before) {
-                                const cs = self.builder.current_span;
+                                const cs = self.builder.currentSpan();
                                 // Only mention the `(T)`-is-a-1-tuple gotcha when the
                                 // payload actually IS a tuple (the `?(?T)` typo).
                                 d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "cannot assign a value of type '{s}' to optional '{s}': its payload type is '{s}'", .{ self.formatTypeName(post_rt), self.formatTypeName(ty), self.formatTypeName(child) });
@@ -1026,7 +1029,7 @@ pub fn lowerVarDecl(self: *Lowering, vd: *const ast.VarDecl) void {
         self.target_type = saved_target;
         if (bindDivergingInitializer(self, vd.name, ref)) return;
         if (bindRecovery(self, vd.name, ref, self.builder.getRefType(ref))) return;
-        if (narrowed) ref = self.builder.optionalUnwrap(ref, self.resolveOptionalInner(self.builder.getRefType(ref)));
+        if (narrowed) ref = self.unwrapNarrowedRef(ref, self.builder.getRefType(ref)).ref;
         const ty = self.builder.getRefType(ref);
         // Asked on the LOWERED type, so every shape a block can arrive through
         // is covered — a bare name, an `if` that yields one, anything.
@@ -1420,7 +1423,20 @@ pub fn declareBodyLocalFn(self: *Lowering, name: []const u8, fd: *const ast.FnDe
     };
     var bindings = std.ArrayList(instances.Argument).empty;
     defer bindings.deinit(self.alloc);
-    if (self.type_bindings) |*in_force| instances.appendBindings(self.alloc, &bindings, in_force);
+    if (self.type_bindings) |*in_force| {
+        instances.appendBindings(self.alloc, &bindings, in_force);
+        // A body can return this function. Its inferred result is not part
+        // of the identity of the declaration that determines that result.
+        if (self.return_binder_decl) |owner| {
+            var n: usize = 0;
+            for (bindings.items) |arg| {
+                if (lower_decl.bodyBindsReturnBinder(self, owner, arg.binding.name)) continue;
+                bindings.items[n] = arg;
+                n += 1;
+            }
+            bindings.items.len = n;
+        }
+    }
     const declared = self.local_fn_names.getOrPut(.{ .decl = fd, .owner = lower_closure.lambdaOwner(self), .bindings = bindings.items }) catch @panic("out of memory");
     if (!declared.found_existing) {
         declared.key_ptr.bindings = instances.ownArguments(self.alloc, bindings.items);
@@ -1469,7 +1485,13 @@ pub fn lowerConstDecl(self: *Lowering, cd: *const ast.ConstDecl) void {
     defer self.comptime_const_name = saved_ct_name;
 
     const errs_before: usize = if (self.diagnostics) |d| d.errorCount() else 0;
-    const annotated: ?TypeId = if (cd.type_annotation) |ta| self.resolveType(ta) else null;
+    const annotated: ?TypeId = if (cd.type_annotation) |ta| self.resolveDeclTypeAnnotation(ta, cd.value) else null;
+    if (cd.type_annotation) |ta| {
+        if (annotated == .unresolved and ta.data == .array_type_expr and ta.data.array_type_expr.length == null) {
+            if (self.scope) |scope| scope.put(cd.name, .{ .ref = self.poison(.unresolved), .ty = .unresolved, .is_alloca = false, .origin = .local_const });
+            return;
+        }
+    }
     if (annotated == .void and bindVoidAnnotated(self, cd.type_annotation.?, cd.name, cd.value, .local_const)) return;
     if (annotated == null) {
         if (untypedIntegerValue(self, cd.value)) |v| {
@@ -3359,12 +3381,12 @@ fn fieldObject(self: *Lowering, obj: *const Node) FieldLvalue {
     if (ty.isBuiltin()) return .{ .ptr = ptr, .ty = ty };
     const info = self.module.types.get(ty);
     if (info == .optional and obj.data == .identifier and self.provenPresent(obj.data.identifier.name)) {
-        const child = info.optional.child;
-        if (!child.isBuiltin() and self.module.types.get(child) == .pointer) {
-            const unwrapped = self.builder.emit(.{ .optional_unwrap = .{ .operand = self.builder.load(ptr, ty) } }, child);
-            return .{ .ptr = unwrapped, .ty = self.module.types.get(child).pointer.pointee };
+        const peeled = self.narrowedPayloadAddress(ptr, ty, self.provenDepth(obj.data.identifier.name));
+        if (!peeled.ty.isBuiltin() and self.module.types.get(peeled.ty) == .pointer) {
+            const loaded = self.builder.load(peeled.ptr, peeled.ty);
+            return .{ .ptr = loaded, .ty = self.module.types.get(peeled.ty).pointer.pointee };
         }
-        return .{ .ptr = self.optionalPayloadAddress(ptr, ty), .ty = child };
+        return .{ .ptr = peeled.ptr, .ty = peeled.ty };
     }
     if (info != .pointer) return .{ .ptr = ptr, .ty = ty };
     // `lowerExprAsPtr` already loaded a pointer-typed namespace-qualified global
@@ -3957,7 +3979,8 @@ fn refusedOperation(self: *Lowering, ty: TypeId) Ref {
 
 pub fn emitCompoundOp(self: *Lowering, lhs: Ref, rhs: Ref, op: ast.Assignment.Op, ty: TypeId) Ref {
     const rhs_ty = self.builder.getRefType(rhs);
-    const span = ast.Span{ .start = self.builder.current_span.start, .end = self.builder.current_span.end };
+    const cs = self.builder.currentSpan();
+    const span = ast.Span{ .start = cs.start, .end = cs.end };
     if (op != .assign and self.diagOperandTypes(compoundAssignToBinaryOp(op), ty, self.operandType(rhs_ty), span))
         return refusedOperation(self, ty);
     const rhs_c = if (self.isVectorType(ty) and !self.isVectorType(rhs_ty))
@@ -3984,8 +4007,20 @@ pub fn emitCompoundOp(self: *Lowering, lhs: Ref, rhs: Ref, op: ast.Assignment.Op
 // ── Defer / cleanup ─────────────────────────────────────────────
 
 pub fn lowerDefer(self: *Lowering, ds: *const ast.DeferStmt) void {
-    // Push deferred expression onto the stack — emitted at every block exit, LIFO.
-    self.defer_stack.append(self.alloc, ds.expr) catch {};
+    var snap = self.narrowSnapshot();
+    var i: usize = 0;
+    while (i < snap.items.len) {
+        var reachable: usize = 0;
+        while (reachable < snap.items[i].proofs.len and self.proofReaches(snap.items[i].proofs[reachable])) : (reachable += 1) {}
+        if (reachable == 0) {
+            _ = snap.swapRemove(i);
+        } else {
+            snap.items[i].proofs = snap.items[i].proofs[0..reachable];
+            i += 1;
+        }
+    }
+    const narrowed = snap.toOwnedSlice(self.alloc) catch &.{};
+    self.defer_stack.append(self.alloc, .{ .expr = ds.expr, .narrowed = narrowed }) catch {};
 }
 
 /// Emit cleanups from `base`..current in reverse (LIFO) order. Does NOT
@@ -3993,11 +4028,18 @@ pub fn lowerDefer(self: *Lowering, ds: *const ast.DeferStmt) void {
 /// sibling/success edges lowered afterward still own every cleanup registered
 /// before the branch.
 pub fn emitDefers(self: *Lowering, base: usize) void {
-    const stack = self.defer_stack.items;
-    var i = stack.len;
+    var i = self.defer_stack.items.len;
     while (i > base) {
         i -= 1;
-        self.lowerCleanupBody(stack[i]);
+        const entry = self.defer_stack.items[i];
+        var saved = self.narrowSnapshot();
+        defer saved.deinit(self.alloc);
+        var at_defer = std.ArrayList(Narrowing).empty;
+        at_defer.appendSlice(self.alloc, entry.narrowed) catch {};
+        self.narrowRestore(&at_defer);
+        self.lowerCleanupBody(entry.expr);
+        self.narrowSet(saved.items);
+        self.endCleanupProofs(entry.expr);
     }
 }
 

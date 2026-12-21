@@ -150,6 +150,10 @@ pub const TypeResolver = struct {
             .slice_type_expr => |st| table.sliceOfSentinel(inner.resolveInner(st.element_type), st.sentinel),
             .optional_type_expr => |ot| table.optionalOf(inner.resolveInner(ot.inner_type)),
             .array_type_expr => |at| blk: {
+                const len_node = at.length orelse {
+                    inner.refuseInferredArrayLength(node.span);
+                    break :blk TypeId.unresolved;
+                };
                 const elem = inner.resolveInner(at.element_type);
                 // The dimension is delegated to `inner` exactly like the element
                 // type: a literal `[16]T` and a named-const `N :: 16; [N]T` must
@@ -160,7 +164,7 @@ pub const TypeResolver = struct {
                 // instead, so the failure halts the build (the stateful resolver
                 // also emits a diagnostic; the registration-time caller surfaces
                 // the unresolved alias) rather than silently miscompiling.
-                const len = inner.resolveArrayLen(at.length) orelse break :blk TypeId.unresolved;
+                const len = inner.resolveArrayLen(len_node) orelse break :blk TypeId.unresolved;
                 break :blk table.arrayOfSentinel(elem, len, at.sentinel);
             },
             .function_type_expr => |ft| blk: {

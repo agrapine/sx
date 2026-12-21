@@ -152,6 +152,12 @@ test "isNone: the none ABI of a macOS triple is not bare metal" {
     try std.testing.expect(mac.isMacOS() and !mac.isNone());
 }
 
+test "globalAlignLimit: an Apple target caps a global at the page of its arch" {
+    try std.testing.expectEqual(@as(?u32, 16384), (TargetConfig{ .triple = "arm64-apple-darwin" }).globalAlignLimit());
+    try std.testing.expectEqual(@as(?u32, 4096), (TargetConfig{ .triple = "x86_64-apple-darwin" }).globalAlignLimit());
+    try std.testing.expectEqual(@as(?u32, null), (TargetConfig{ .triple = "aarch64-unknown-linux-gnu" }).globalAlignLimit());
+}
+
 test "isNone: a UEFI triple with a none component is UEFI, not bare metal" {
     const uefi: TargetConfig = .{ .triple = "x86_64-none-uefi" };
     try std.testing.expect(uefi.isUefi() and !uefi.isNone());
@@ -342,6 +348,28 @@ test "uefiLinkArgv: an EFI application with no C library and the entry" {
         "zig",              "lld-link", "/subsystem:efi_application", "/nodefaultlib", "/entry:efi_main",
         "/out:BOOTX64.EFI", "main.o",   "boot.o",                     "/libpath:lib",  "k.lib",
         "/debug",
+    };
+    try std.testing.expectEqual(want.len, argv.items.len);
+    for (want, argv.items) |w, got| try std.testing.expectEqualStrings(w, got);
+}
+
+test "androidLinkArgv: a shared library on 16 KiB pages, keeping the NativeActivity glue's entry" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var argv = std.ArrayList([]const u8).empty;
+    const tc: TargetConfig = .{
+        .triple = "aarch64-linux-android26",
+        .lib_paths = &.{"lib"},
+        .extra_link_flags = &.{"-lc++_shared"},
+    };
+    try target.androidLinkArgv(&argv, a, "clang", "main.o", "glue.o", &.{"c.o"}, "libapp.so", tc);
+    const want = [_][]const u8{
+        "clang",                      "-target", "aarch64-linux-android26",  "-shared", "-fPIC",
+        "-Wl,-z,max-page-size=16384", "-u",      "ANativeActivity_onCreate", "main.o",  "glue.o",
+        "c.o",                        "-o",      "libapp.so",                "-Llib",   "-llog",
+        "-landroid",                  "-lEGL",   "-lGLESv3",                 "-lm",     "-ldl",
+        "-lc++_shared",
     };
     try std.testing.expectEqual(want.len, argv.items.len);
     for (want, argv.items) |w, got| try std.testing.expectEqualStrings(w, got);

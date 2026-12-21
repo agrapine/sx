@@ -1,4 +1,6 @@
 const std = @import("std");
+const lower_template = @import("template.zig");
+const lower_comptime = @import("comptime.zig");
 const lower_cpu = @import("cpu.zig");
 const Allocator = std.mem.Allocator;
 const ast = @import("../../ast.zig");
@@ -56,9 +58,62 @@ fn appendIntegerBindings(alloc: Allocator, arguments: *std.ArrayList(instances.A
     for (names.items) |name| arguments.append(alloc, .{ .integer_binding = .{ .name = name, .value = values.get(name).?.value } }) catch @panic("out of memory");
 }
 
+/// Only cache misses enter this path. A recursive call can reuse an
+/// existing instance at any depth.
+pub const Specialization = struct {
+    declaration: imports.DeclId,
+    bindings: *const std.StringHashMap(TypeId),
+    recursive_depth: usize,
+
+    const limit = 1024;
+
+    pub fn enter(self: *Lowering, fd: *const ast.FnDecl, declaration: imports.DeclId, bindings: *const std.StringHashMap(TypeId)) bool {
+        var depth: usize = 0;
+        var i = self.specializations.items.len;
+        while (i > 0) {
+            i -= 1;
+            const active = self.specializations.items[i];
+            if (active.declaration != declaration) continue;
+            if (active.recursive_depth == limit) {
+                diagnose(self, fd, declaration);
+                return false;
+            }
+            depth = active.recursive_depth + 1;
+            break;
+        }
+        self.specializations.append(self.alloc, .{ .declaration = declaration, .bindings = bindings, .recursive_depth = depth }) catch @panic("out of memory");
+        return true;
+    }
+
+    fn diagnose(self: *Lowering, fd: *const ast.FnDecl, declaration: imports.DeclId) void {
+        const d = self.diagnostics orelse return;
+        const span = self.builder.currentSpan();
+        const id = d.addFmtId(.err, .{ .start = span.start, .end = span.end }, "call to '{s}' exceeds the limit of {d} nested recursive specializations", .{ fd.name, limit });
+        for (fd.type_params) |tp| {
+            var sample: [3]TypeId = undefined;
+            var count: usize = 0;
+            for (self.specializations.items) |active| {
+                if (active.declaration != declaration) continue;
+                sample[count] = active.bindings.get(tp.name) orelse break;
+                count += 1;
+                if (count == sample.len) break;
+            }
+            if (count < sample.len or (sample[0] == sample[1] and sample[1] == sample[2])) continue;
+            d.addNoteFmt(id, null, "the first three specializations bind '{s}' to '{s}', '{s}', then '{s}'", .{ tp.name, self.formatTypeName(sample[0]), self.formatTypeName(sample[1]), self.formatTypeName(sample[2]) });
+            return;
+        }
+        if (self.body_local_fns.contains(fd))
+            d.addNoteFmt(id, null, "each enclosing specialization creates a distinct local function '{s}'", .{fd.name});
+    }
+};
+
 /// Lower `fd` under `bindings`. A method of a generic struct instance also
 /// reads the instance's integer parameters, `values`.
 pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name: []const u8, bindings: *const std.StringHashMap(TypeId), values: ?*const std.StringHashMap(lower.BoundInteger)) ?FuncId {
+    return monomorphize(self, fd, mangled_name, bindings, values, null);
+}
+
+pub fn monomorphize(self: *Lowering, fd: *const ast.FnDecl, mangled_name: []const u8, bindings: *const std.StringHashMap(TypeId), values: ?*const std.StringHashMap(lower.BoundInteger), local: ?*lower_template.Local) ?FuncId {
     var arguments = std.ArrayList(instances.Argument).empty;
     defer arguments.deinit(self.alloc);
     instances.appendBindings(self.alloc, &arguments, bindings);
@@ -67,12 +122,16 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
     // instances read the comptime parameters of the inline call that body is
     // lowered for, and each such call makes its own.
     const body_local = self.body_local_fns.contains(fd);
-    if (body_local) if (self.inline_call) |call| arguments.appendSlice(self.alloc, call.arguments) catch @panic("out of memory");
+    if (local) |env| {
+        arguments.append(self.alloc, .{ .type_id = env.ty }) catch @panic("out of memory");
+    } else if (body_local) if (self.inline_call) |call| arguments.appendSlice(self.alloc, call.arguments) catch @panic("out of memory");
     const key: instances.Key = .{
         .declaration = self.declId(.{ .fn_decl = fd }, fd.body.source_file),
         .arguments = arguments.items,
     };
     if (self.function_instances.get(key)) |fid| return fid;
+    if (!Specialization.enter(self, fd, key.declaration, bindings)) return null;
+    defer _ = self.specializations.pop();
     const owned_name = self.instanceName(mangled_name);
 
     // Flow narrowing is per-function: this monomorphized body has
@@ -80,7 +139,11 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
     // caller's `narrowed`/`narrowed_refs` to avoid a false-positive unwrap gate.
     var nested_guard = Lowering.NestedBodyGuard.enterCached(self);
     defer nested_guard.restore();
-    if (body_local) {
+    if (local) |env| {
+        self.comptime_param_nodes = env.nodes;
+        self.inline_call = env.call;
+        self.comptime_value_bindings = env.instance.values;
+    } else if (body_local) {
         self.comptime_param_nodes = nested_guard.comptime_param_nodes;
         self.inline_call = nested_guard.inline_call;
     }
@@ -130,6 +193,10 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
     const saved_source_mono = self.lexicalContext();
     defer self.restoreLexicalContext(saved_source_mono);
     self.setFunctionContext(fd);
+    if (local) |env| {
+        self.scope = &env.scope;
+        self.enterTypeView(env.types);
+    }
 
     // The bounds this instance's bindings have to satisfy. Asked here rather
     // than at the call site because this is where the concrete binding for each
@@ -190,9 +257,12 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
     if (wants_ctx) self.current_ctx_ref = Ref.fromIndex(0);
 
     // Create scope and bind params
-    var scope = Scope.init(self.alloc, null, &self.next_binding_id);
+    var scope = Scope.init(self.alloc, if (local) |env| &env.scope else null, &self.next_binding_id);
+    if (local != null) scope.boundary = .nested_fn;
     defer scope.deinit();
     self.scope = &scope;
+    if (local) |env| if (env.call) |call|
+        lower_comptime.bindComptimeConstants(self, call.fd, env.nodes, &scope);
 
     // `@abi(.naked)` (naked): no frame — params arrive in registers, read by the
     // asm body, never spilled to allocas (the LLVM verifier rejects a naked
@@ -268,10 +338,11 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
             self.pending_callable_return = saved_pcr;
             self.fixed_callable_ret = saved_fcr;
         }
-        lower_decl.installReturnBinder(self, fd, ret_ty);
         const saved_forming = self.forming_instance;
         defer self.forming_instance = saved_forming;
         self.forming_instance = lower_returns.formingInstance(self, fd);
+        var return_binders = lower_decl.installReturnBinder(self, fd, ret_ty);
+        defer return_binders.exit();
         // Delegate to the shared body owner so the generic-instantiation path
         // can't drift from the decl path: it decides the demand from `ret_ty`
         // and owns every implicit exit.
@@ -579,6 +650,7 @@ pub fn resolveTypeArg(self: *Lowering, node: *const Node) TypeId {
         if (inner == .unresolved) return .unresolved;
         return self.module.types.ptrTo(inner);
     }
+    if (self.inferring_decl != null and lower_returns.namesOpenBinder(self, node)) return .unresolved;
     // A bare-paren `(A, B)` is a MULTI-RETURN signature — valid only as a
     // function/closure return type, never as a generic type argument.
     if (self.rejectMultiReturnValueType(node, "generic type argument")) return .unresolved;
@@ -646,7 +718,10 @@ pub fn resolveTypeArg(self: *Lowering, node: *const Node) TypeId {
             if (self.module.types.findByName(name_id)) |t| return t;
             if (self.bareNameMissWaits(id.name)) return .unresolved;
             if (self.diagnostics) |diags| {
-                diags.addFmt(.err, node.span, "unresolved type: '{s}'", .{id.name});
+                if (unselectedReturnBinder(self, id.name)) |fd|
+                    diags.addFmt(.err, node.span, "'{s}' names no type here: the alternative the return of '{s}' selects does not bind it", .{ id.name, fd.name })
+                else
+                    diags.addFmt(.err, node.span, "unresolved type: '{s}'", .{id.name});
             }
             return .unresolved;
         },
@@ -1334,7 +1409,7 @@ pub fn matchCaptureType(self: *Lowering, subject_ty: TypeId, pattern: ?*const No
 /// a pointer to a payload enum read as the enum (`lowerMatch` auto-derefs
 /// it).
 pub fn matchSubjectType(self: *Lowering, me: *const ast.MatchExpr) TypeId {
-    const subject_ty = self.inferExprType(me.subject);
+    const subject_ty = self.narrowedType(me.subject, self.inferExprType(me.subject));
     if (!subject_ty.isBuiltin()) {
         const sinfo = self.module.types.get(subject_ty);
         if (sinfo == .pointer and !sinfo.pointer.pointee.isBuiltin()) {
@@ -1345,7 +1420,33 @@ pub fn matchSubjectType(self: *Lowering, me: *const ast.MatchExpr) TypeId {
     return subject_ty;
 }
 
+/// The declaration whose return writes the binder `name` that the bindings in
+/// force leave unbound: an alternative the return's bound did not select.
+fn unselectedReturnBinder(self: *Lowering, name: []const u8) ?*const ast.FnDecl {
+    const fd = self.return_binder_decl orelse return null;
+    if (!lower_decl.returnWritesBinder(fd, name)) return null;
+    return fd;
+}
+
+fn selectedArmType(self: *Lowering, body: *const Node) TypeId {
+    if (body.data == .block) {
+        const stmts = body.data.block.stmts;
+        return if (stmts.len > 0) lower_returns.tailType(self, stmts) else .void;
+    }
+    return self.inferExprType(body);
+}
+
 pub fn inferMatchResultType(self: *Lowering, me: *const ast.MatchExpr) TypeId {
+    // A match that selects its arm at lower time is typed by that arm alone.
+    if (self.isStaticMatch(me)) if (self.selectInlineMatch(me)) |sel| switch (sel) {
+        .body => |arm_body| return selectedArmType(self, arm_body),
+        .bound => |arm| {
+            const bindings = arm.enter(self);
+            defer bindings.leave();
+            return selectedArmType(self, arm.body);
+        },
+        .none_matched, .refused => return .void,
+    };
     const subject_ty = matchSubjectType(self, me);
     // Unify the result type across ALL value-producing arms.
     // `null` arms contribute optionality (?T), diverging (`noreturn`) and

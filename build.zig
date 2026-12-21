@@ -270,6 +270,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     mod.addImport("build_options", build_opts_mod);
+    mod.addAnonymousImport("wasm_shell.html", .{ .root_source_file = b.path("library/modules/platform/wasm_shell.html") });
 
     // The JIT resolves these C runtime entry points via dlsym, and AOT output
     // picks them up via an auto-injected c_import. Pin them on every binary
@@ -473,6 +474,42 @@ pub fn build(b: *std.Build) void {
     const corpus_step = b.step("test-corpus", "Run every example and compare it with its snapshots");
     corpus_step.dependOn(&run_corpus.step);
 
+    const stage3_tests = b.addTest(.{
+        .name = "stage3-driver",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/stage3_driver.test.zig"),
+            .target = b.graph.host,
+            .link_libc = true,
+            .imports = &.{.{ .name = "corpus_paths", .module = corpus_paths_mod }},
+        }),
+    });
+    const run_stage3_tests = b.addRunArtifact(stage3_tests);
+    // The tests read bootstrap/, compiler/ and library/, and the build cache
+    // does not track them: the run must not be a cache hit.
+    run_stage3_tests.has_side_effects = true;
+    run_stage3_tests.setEnvironmentVariable("SX_STDLIB_PATH", library_dir);
+    run_stage3_tests.step.dependOn(b.getInstallStep());
+    const stage3_step = b.step("test-stage3", "Build compiler/driver/main.sx with the arm64 and the x86_64 Stage 3 compiler");
+    stage3_step.dependOn(&run_stage3_tests.step);
+
+    const selfhost_lsp_tests = b.addTest(.{
+        .name = "selfhost-lsp",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/selfhost_lsp.test.zig"),
+            .target = b.graph.host,
+            .link_libc = true,
+            .imports = &.{.{ .name = "corpus_paths", .module = corpus_paths_mod }},
+        }),
+    });
+    const run_selfhost_lsp_tests = b.addRunArtifact(selfhost_lsp_tests);
+    // The test builds compiler/ and library/, and the build cache does not
+    // track them: the run must not be a cache hit.
+    run_selfhost_lsp_tests.has_side_effects = true;
+    run_selfhost_lsp_tests.setEnvironmentVariable("SX_STDLIB_PATH", library_dir);
+    run_selfhost_lsp_tests.step.dependOn(b.getInstallStep());
+    const selfhost_lsp_step = b.step("test-selfhost-lsp", "Build compiler/driver/main.sx and run an editor session on its lsp command");
+    selfhost_lsp_step.dependOn(&run_selfhost_lsp_tests.step);
+
     // The path layer reaches for the OS stat structs, which zig defines per
     // target — `std.c.Stat` and `std.posix.Stat` are `void` on linux, so a
     // host-target build alone cannot tell whether that code still compiles
@@ -515,14 +552,26 @@ pub fn build(b: *std.Build) void {
         async_step.dependOn(&b.addRunArtifact(async_substrate_tests).step);
     }
 
+    // The self-test runs the corpus comparison on its fixtures with candidates
+    // that inject each fault, and checks that the comparison applies each
+    // `.build` directive that src/corpus_run.test.zig reads.
+    const run_corpus_parity = b.addSystemCommand(&.{"python3"});
+    run_corpus_parity.addFileArg(b.path("tests/selfhost_corpus_parity.py"));
+    run_corpus_parity.addArgs(&.{ "--self-test", "--reference", b.getInstallPath(.bin, "sx") });
+    run_corpus_parity.has_side_effects = true;
+    run_corpus_parity.expectExitCode(0);
+    run_corpus_parity.step.dependOn(b.getInstallStep());
+    const corpus_parity_step = b.step("test-corpus-parity", "Run the self-test of tests/selfhost_corpus_parity.py");
+    corpus_parity_step.dependOn(&run_corpus_parity.step);
+
     const run_library_tests = b.addSystemCommand(&.{ b.getInstallPath(.bin, "sx"), "test", library_dir });
     run_library_tests.setEnvironmentVariable("SX_STDLIB_PATH", library_dir);
     run_library_tests.step.dependOn(b.getInstallStep());
     const lib_step = b.step("test-lib", "Run `sx test library` with the installed sx");
     lib_step.dependOn(&run_library_tests.step);
 
-    const test_step = b.step("test", "Run test-unit, test-lsp, test-corpus, test-cross, test-async and test-fmt");
-    for ([_]*std.Build.Step{ unit_step, lsp_step, corpus_step, cross_step, async_step, fmt_step }) |step| {
+    const test_step = b.step("test", "Run test-unit, test-lsp, test-corpus, test-corpus-parity, test-stage3, test-selfhost-lsp, test-cross, test-async and test-fmt");
+    for ([_]*std.Build.Step{ unit_step, lsp_step, corpus_step, corpus_parity_step, stage3_step, selfhost_lsp_step, cross_step, async_step, fmt_step }) |step| {
         test_step.dependOn(step);
     }
 }

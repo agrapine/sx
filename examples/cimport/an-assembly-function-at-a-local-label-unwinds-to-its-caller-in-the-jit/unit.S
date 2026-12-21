@@ -17,6 +17,8 @@ Lasm_saves:
         .cfi_rel_offset x19, 0
         .cfi_rel_offset x30, 8
         mov x0, x30
+        b Lcall
+Lcall:
         bl _unwinds_to
         ldp x19, x30, [sp], #16
         .cfi_adjust_cfa_offset -16
@@ -57,6 +59,8 @@ Lasm_saves:
         .cfi_adjust_cfa_offset 8
         .cfi_rel_offset %rbx, 0
         movq 8(%rsp), %rdi
+        jmp Lcall
+Lcall:
         callq _unwinds_to
         popq %rbx
         .cfi_adjust_cfa_offset -8

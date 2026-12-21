@@ -265,7 +265,7 @@ pub const Selection = struct {
             .many_pointer_type_expr => |t| t.sentinel == y.data.many_pointer_type_expr.sentinel and sameExpression(a, t.element_type, b, y.data.many_pointer_type_expr.element_type, visiting, scratch),
             .slice_type_expr => |t| t.sentinel == y.data.slice_type_expr.sentinel and sameExpression(a, t.element_type, b, y.data.slice_type_expr.element_type, visiting, scratch),
             .optional_type_expr => |t| sameExpression(a, t.inner_type, b, y.data.optional_type_expr.inner_type, visiting, scratch),
-            .array_type_expr => |t| t.sentinel == y.data.array_type_expr.sentinel and sameExpression(a, t.length, b, y.data.array_type_expr.length, visiting, scratch) and sameExpression(a, t.element_type, b, y.data.array_type_expr.element_type, visiting, scratch),
+            .array_type_expr => |t| t.sentinel == y.data.array_type_expr.sentinel and sameOptionalExpression(a, t.length, b, y.data.array_type_expr.length, visiting, scratch) and sameExpression(a, t.element_type, b, y.data.array_type_expr.element_type, visiting, scratch),
             .call => |c| sameExpression(a, c.callee, b, y.data.call.callee, visiting, scratch) and sameExpressions(a, c.args, b, y.data.call.args, visiting, scratch),
             .int_literal => |v| v.value == y.data.int_literal.value,
             else => x == y,

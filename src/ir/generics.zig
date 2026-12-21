@@ -1,5 +1,7 @@
 const std = @import("std");
 const ast = @import("../ast.zig");
+const lower_template = @import("lower/template.zig");
+const lower_bound = @import("lower/bound.zig");
 const types = @import("types.zig");
 const type_bridge = @import("type_bridge.zig");
 const lower = @import("lower.zig");
@@ -589,7 +591,29 @@ pub const GenericResolver = struct {
             }
             if (self.typeParamDefault(fd, tp.name, &bindings)) |ty| bindings.put(tp.name, ty) catch {};
         };
+        bindAlternativeCaptures(self.l, fd, &bindings);
         return bindings;
+    }
+
+    /// Whether `name` is introduced only inside the alternatives of a bound
+    /// of `fd`'s parameters (`$T/i64 | []$E`): the selected alternative binds
+    /// it, so no argument needs to.
+    pub fn introducedByAlternative(fd: *const ast.FnDecl, name: []const u8) bool {
+        for (fd.type_params) |tp| for (tp.protocol_constraints) |c| {
+            if (c.data != .bound_alternatives) continue;
+            for (c.data.bound_alternatives.alternatives) |alt| if (!noBinderNamed(alt, name)) return true;
+        };
+        return false;
+    }
+
+    fn noBinderNamed(node: *const Node, name: []const u8) bool {
+        const Find = struct {
+            name: []const u8,
+            pub fn binder(f: @This(), n: []const u8) bool {
+                return !std.mem.eql(u8, f.name, n);
+            }
+        };
+        return ast.eachBinder(node, Find{ .name = name });
     }
 
     /// The type a `$T: Type = D` parameter's default `D` names, read where `fd`
@@ -673,6 +697,16 @@ pub const GenericResolver = struct {
         var bound: ?TypeId = null;
         for ([2]bool{ false, true }) |literal_round| {
             for (elements) |elem| {
+                if (elem.data == .spread_expr) {
+                    if (literal_round) continue;
+                    const fields = self.l.literalSpreadTypes(elem.data.spread_expr.operand) orelse continue;
+                    defer self.l.alloc.free(fields);
+                    for (fields) |field| {
+                        if (field.ty == .void or field.ty == .unresolved or field.ty == .noreturn) continue;
+                        bound = widerBinding(self.l, bound, field.ty);
+                    }
+                    continue;
+                }
                 if (isContextualArgument(self.l, elem) != literal_round) continue;
                 if (literal_round and bound != null and contextualArgumentFits(self.l, elem, bound.?)) continue;
                 const ty = self.l.inferExprType(elem);
@@ -692,6 +726,10 @@ pub const GenericResolver = struct {
 
     /// Infer the return type of a generic function call by resolving type bindings.
     pub fn inferGenericReturnType(self: GenericResolver, fd: *const ast.FnDecl, c: *const ast.Call) TypeId {
+        return self.inferReturn(fd, c, null);
+    }
+
+    pub fn inferReturn(self: GenericResolver, fd: *const ast.FnDecl, c: *const ast.Call, local: ?*lower_template.Local) TypeId {
         if (Lowering.isPackFn(fd)) if (lower_pack.packCallReturn(self.l, fd, c)) |ty| return ty;
         // ONE binding builder: the same `buildTypeBindings` the lowering /
         // monomorphization path uses, so plan-side return typing can't
@@ -701,6 +739,7 @@ pub const GenericResolver = struct {
         // is the `T` stub and print's Any boxing mis-tags the value.
         var tmp_bindings = self.buildTypeBindings(fd, c.args);
         defer tmp_bindings.deinit();
+        if (local) |env| env.bind(&tmp_bindings);
         // An inline call's comptime arguments tell the instances the routine
         // answers apart.
         const saved_inline_call = self.l.inline_call;
@@ -744,6 +783,21 @@ pub const GenericResolver = struct {
         const saved_src = self.l.lexicalContext();
         defer self.l.restoreLexicalContext(saved_src);
         self.l.setFunctionContext(fd);
+        const saved_scope = self.l.scope;
+        const saved_values = self.l.comptime_value_bindings;
+        const saved_nodes = self.l.comptime_param_nodes;
+        defer if (local != null) {
+            self.l.scope = saved_scope;
+            self.l.comptime_value_bindings = saved_values;
+            self.l.comptime_param_nodes = saved_nodes;
+        };
+        if (local) |env| {
+            self.l.scope = &env.scope;
+            self.l.enterTypeView(env.types);
+            self.l.comptime_value_bindings = env.instance.values;
+            self.l.comptime_param_nodes = env.nodes;
+            if (inline_call == null) self.l.inline_call = env.call;
+        }
         if (lower_returns.answersReturn(self.l, fd)) return self.l.resolveReturnType(fd);
         return self.l.resolveTypeWithBindings(fd.return_type.?);
     }
@@ -816,6 +870,23 @@ pub const TypeBindingScope = struct {
         if (self.packs) |*p| p.deinit();
     }
 };
+
+/// Add to `bindings` the captures of the alternative each bound binder of
+/// `fd` selects (`$T/i64 | []$E` binds `E` when `T` is a slice). A binder that
+/// matches no alternative adds none; its bound check reports it.
+fn bindAlternativeCaptures(l: *Lowering, fd: *const ast.FnDecl, bindings: *std.StringHashMap(TypeId)) void {
+    for (fd.type_params) |tp| for (tp.protocol_constraints) |c| {
+        if (c.data != .bound_alternatives) continue;
+        const ty = bindings.get(tp.name) orelse continue;
+        const saved = l.type_bindings;
+        l.type_bindings = bindings.*;
+        defer l.type_bindings = saved;
+        var selected = lower_bound.selectAlternative(l, c.data.bound_alternatives, ty) orelse continue;
+        defer selected.deinit();
+        var it = selected.iterator();
+        while (it.next()) |e| if (!bindings.contains(e.key_ptr.*)) bindings.put(e.key_ptr.*, e.value_ptr.*) catch @panic("out of memory");
+    };
+}
 
 /// Install `bindings` as the substitution in force, pack expansion included,
 /// until the returned scope exits.

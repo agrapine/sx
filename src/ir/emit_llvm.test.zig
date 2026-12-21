@@ -1584,7 +1584,7 @@ test "emit: DWARF debug info (compile unit + subprogram + per-inst location)" {
     const entry = b.appendBlock(str(&module, "entry"), &.{});
     b.switchToBlock(entry);
     // "a\nb\nXYZ" — byte offset 4 ('X') is line 3, col 1.
-    b.current_span = .{ .start = 4, .end = 5 };
+    b.cursor.span = .{ .start = 4, .end = 5 };
     const c42 = b.constInt(42, .i64);
     b.ret(c42, .i64);
     b.finalize();

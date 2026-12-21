@@ -27532,7 +27532,9 @@ KBTS_EXPORT kbts_load_font_error kbts_LoadFont(kbts_font *Font, kbts_load_font_s
 
           void *TableBase = KBTS__POINTER_OFFSET(void, FontData, TableOffset);
           char *TableEnd = (char *)TableBase + TableLength;
-          if(((char *)TableBase >= (char *)(Tables + DirectoryTableCount)) && (TableEnd <= FileEnd))
+          // A font of a collection shares tables with the fonts before it,
+          // which can lie before its table directory.
+          if(TableEnd <= FileEnd)
           {
             kbts_blob_table_id TableId = 0;
 
