@@ -49,6 +49,7 @@ evented :: scope {
         @import "modules/std/socket.sx";
     }
     fib :: @import "modules/std/fiber.sx";
+    @import "modules/std/fiber_fault.sx";
 
     MAX_STEAL :: 4;
     MAXEV :: 512;
@@ -283,6 +284,7 @@ evented :: scope {
         // The trace ring of the loop of the thread, active while no fiber
         // runs, so that the loop writes no frame to the ring of a fiber.
         idleRing: trace.Ring = .{};
+        faults: stackFault.Watch = .{};
         // The fiber that runs the loop of the thread (`idleLoop`), and the
         // fiber that takes the loop where a completion handler parks the
         // reactor fiber (`detachReactor`). The worker holds a standby
@@ -411,6 +413,8 @@ evented :: scope {
         // A page under each fiber stack that faults on an overflow. Each
         // guard is one more mapping of the process.
         guardPages: bool = true;
+        // Bytes per fiber, excluding the guard. Set before setup.
+        stackBytes: i64 = fib.fiber.STACK;
         // Null: io_uring on Linux, and epoll where the kernel refuses
         // io_uring; kqueue on Apple targets. A backend that the target does
         // not have fails `setup`.
@@ -467,6 +471,7 @@ evented :: scope {
         // The blocks of the slabs of fiber stacks, the first slot of the
         // newest slab and its next unused slot, and the stacks that fibers
         // gave back, under `stackLock`.
+        slotBytes: i64 = 0;
         stackLock: park.Lock = .{};
         slabs: List(*void) = .{};
         slabBase: [*]u8 = null;
@@ -484,6 +489,8 @@ evented :: scope {
 
         // Makes the calling code the first fiber of the core, on thread 0.
         setup :: (self: *Core) -> !IoErr.Failed {
+            if !fib.fiber.validStack(self.stackBytes, SLAB_STACKS) { raise .Failed; }
+            self.slotBytes = self.stackBytes + (if self.guardPages then fib.fiber.GUARD else 0);
             self.front = self;
             if l := self.threadLimit { if l < 0 { raise .Failed; } }
             if l := self.stallLimitMs { if l <= 0 or l > MAX_STALL_MS { raise .Failed; } }
@@ -524,6 +531,7 @@ evented :: scope {
                 w.tickStale = true;
                 w.dateNextNs = 0;
                 w.current = null;
+                inline if stackFault.enabled { w.faults = .{ allocator = self.allocator }; }
                 w.cancels = .{ value = null };
                 w.ends = .{ value = null };
                 w.holds = null;
@@ -609,6 +617,12 @@ evented :: scope {
             main.owner = w0;
             main.state.store(RUNNING, .relaxed);
             main.cs = *main.cancel;
+            inline if stackFault.enabled {
+                if self.guardPages {
+                    stackFault.retain();
+                    w0.faults.start(self.stackBytes);
+                }
+            }
             self.outerRing = trace.swap(*main.ring);
             self.first = main;
             self.outsideStarts.store(0, .relaxed);
@@ -2005,6 +2019,12 @@ evented :: scope {
                     park.returnShard(sh);
                 }
             }
+            inline if stackFault.enabled {
+                if self.guardPages {
+                    workerAt(self, 0).faults.stop();
+                    stackFault.release();
+                }
+            }
             freeSlabs(self);
             // The ring of the first fiber goes back to the ring of the caller
             // before the fiber is freed.
@@ -2992,6 +3012,7 @@ evented :: scope {
             to = *n.ctx;
             ring = *n.ring;
         }
+        inline if stackFault.enabled { watchStack(w, n); }
         trace.swap(ring);
         fib.fiber.swapContext(*f.ctx, to);
         if pinned { settlePrev(w); } else { settlePrev(currentWorker()); }
@@ -3016,6 +3037,7 @@ evented :: scope {
             to = *n.ctx;
             ring = *n.ring;
         }
+        inline if stackFault.enabled { watchStack(w, n); }
         trace.swap(ring);
         fib.fiber.swapContext(*f.ctx, to);
         if w.prev != null { settlePrev(w); }
@@ -3177,6 +3199,7 @@ evented :: scope {
         setCurrent(w, f);
         beat(w);
         f.state.store(RUNNING, .relaxed);
+        inline if stackFault.enabled { watchStack(w, f); }
         trace.swap(*f.ring);
         fib.fiber.swapContext(*w.idleCtx, *f.ctx);
         setCurrent(w, null);
@@ -3690,6 +3713,11 @@ evented :: scope {
         return true;
     }
 
+    watchStack :: (w: *Worker, f: *Fiber) {
+        next := if f != null then f else w.reactorFiber;
+        w.faults.guard.store(@reinterpret(usize, next.stack.guard), .release);
+    }
+
     setCurrent :: (w: *Worker, f: *Fiber) {
         @atomicStore(*Fiber, *w.current, f, .relaxed);
     }
@@ -3881,9 +3909,16 @@ evented :: scope {
             }
         }
         setWorker(w);
+        inline if stackFault.enabled {
+            if w.core.guardPages {
+                w.faults.start(w.core.slotBytes - fib.fiber.GUARD);
+                watchStack(w, null);
+            }
+        }
         trace.swap(*w.idleRing);
         bootContext(*w.idleCtx, w.reactorFiber.stack.top, @reinterpret(u64, reactorEntry), @reinterpret(usize, w));
         fib.fiber.swapContext(*w.exitCtx, *w.idleCtx);
+        inline if stackFault.enabled { if w.core.guardPages { w.faults.stop(); } }
         inline if @host.os == .linux {
             dropBufRing(w);
             w.loop.stop();
@@ -4662,7 +4697,7 @@ evented :: scope {
 
     // The stacks of a core come from slabs of `SLAB_STACKS` slots, each slab
     // one block of the allocator of the core. A slot is a guard of GUARD
-    // bytes at its low end where the core has guard pages, then STACK bytes;
+    // bytes at its low end where the core has guard pages, then stackBytes bytes;
     // the first slot of a guarded slab starts at a multiple of GUARD. A slot
     // gets its guard when a fiber takes it first, and keeps it: a stack that
     // a fiber gives back goes on `stackFree`, with no mprotect and no free,
@@ -4674,14 +4709,10 @@ evented :: scope {
         next: ?*StackLink = null;
     }
 
-    slotLen :: (core: *Core) -> i64 {
-        return (if core.guardPages then fib.fiber.GUARD else 0) + fib.fiber.STACK;
-    }
-
     // A slot, and whether no fiber had it before; null where the
     // allocator of the core gives no slab.
     takeSlot :: (core: *Core) -> (?[*]u8, bool) {
-        len := slotLen(core);
+        len := core.slotBytes;
         core.stackLock.lock();
         if l := core.stackFree {
             core.stackFree = l.next;
@@ -4727,7 +4758,7 @@ evented :: scope {
             block := core.slabs.items[i];
             if core.guardPages {
                 base : *void = @reinterpret(*void, mem.alignUp(@reinterpret(usize, block), fib.fiber.GUARD as usize));
-                if c.mprotect(base, SLAB_STACKS * slotLen(core), fib.fiber.PROT_RW) != 0 {
+                if c.mprotect(base, SLAB_STACKS * core.slotBytes, fib.fiber.PROT_RW) != 0 {
                     print("evented: mprotect(PROT_RW) failed to disarm the guard pages of a slab of fiber stacks\n");
                     c.abort();
                 }
@@ -4750,7 +4781,7 @@ evented :: scope {
     // (aarch64) or `(k % 16) * 64` bytes (x86-64) under the top of its
     // block: 8 or 16 consecutive colors differ within one 4 KiB page.
     newStack :: (core: *Core, color: u32) -> Stack {
-        len := slotLen(core);
+        len := core.slotBytes;
         slot, fresh := takeSlot(core);
         p := slot ?? { return .{ block = .{ ptr = null, len = 0 } }; };
         block : []u8 = .{ ptr = p, len = len };
