@@ -11,7 +11,7 @@ export function gl(host) {
     const objects = new Map([[0, null]]);
     const uniforms = new Map();
     let next = 1;
-    let buffer, bytes, words, floats;
+    let buffer, bytes, words, uwords, floats;
 
     // memory.grow detaches every view of the previous buffer.
     function refresh() {
@@ -19,12 +19,14 @@ export function gl(host) {
         buffer = host.memory.buffer;
         bytes = new Uint8Array(buffer);
         words = new Int32Array(buffer);
+        uwords = new Uint32Array(buffer);
         floats = new Float32Array(buffer);
     }
 
     function string(ptr, length) {
-        const end = length >= 0 ? ptr + length : bytes.indexOf(0, ptr);
-        return decode.decode(bytes.subarray(ptr, end));
+        const start = ptr >>> 0;
+        const end = length >= 0 ? start + length : bytes.indexOf(0, start);
+        return decode.decode(bytes.subarray(start, end));
     }
 
     function add(object) {
@@ -45,27 +47,29 @@ export function gl(host) {
     function infoLog(log, capacity, length, out) {
         refresh();
         let size = 0;
+        const dst = out >>> 0;
         if (capacity > 0) {
-            size = encode.encodeInto(log, bytes.subarray(out, out + capacity - 1)).written;
-            bytes[out + size] = 0;
+            size = encode.encodeInto(log ?? "", bytes.subarray(dst, dst + capacity - 1)).written;
+            bytes[dst + size] = 0;
         }
         if (length) words[length >>> 2] = size;
     }
 
     function pixels(type, ptr) {
         refresh();
+        const start = ptr >>> 0;
         switch (type) {
-            case ctx.UNSIGNED_BYTE: return bytes.subarray(ptr);
-            case ctx.BYTE: return new Int8Array(buffer, ptr);
-            case ctx.FLOAT: return floats.subarray(ptr >>> 2);
-            case ctx.INT: return words.subarray(ptr >>> 2);
-            case ctx.SHORT: return new Int16Array(buffer, ptr);
+            case ctx.UNSIGNED_BYTE: return bytes.subarray(start);
+            case ctx.BYTE: return new Int8Array(buffer, start);
+            case ctx.FLOAT: return floats.subarray(start >>> 2);
+            case ctx.INT: return words.subarray(start >>> 2);
+            case ctx.SHORT: return new Int16Array(buffer, start);
             case ctx.HALF_FLOAT:
             case ctx.UNSIGNED_SHORT:
             case ctx.UNSIGNED_SHORT_5_6_5:
             case ctx.UNSIGNED_SHORT_4_4_4_4:
-            case ctx.UNSIGNED_SHORT_5_5_5_1: return new Uint16Array(buffer, ptr);
-            default: return new Uint32Array(buffer, ptr);
+            case ctx.UNSIGNED_SHORT_5_5_5_1: return new Uint16Array(buffer, start);
+            default: return uwords.subarray(start >>> 2);
         }
     }
 
@@ -74,8 +78,10 @@ export function gl(host) {
         glShaderSource(id, count, strings, lengths) {
             refresh();
             let source = "";
+            const strBase = strings >>> 2;
+            const lenBase = lengths >>> 2;
             for (let i = 0; i < count; ++i) {
-                source += string(words[(strings >>> 2) + i], lengths ? words[(lengths >>> 2) + i] : undefined);
+                source += string(uwords[strBase + i], lengths ? words[lenBase + i] : undefined);
             }
             ctx.shaderSource(objects.get(id), source);
         },
@@ -147,12 +153,22 @@ export function gl(host) {
             ctx.uniformBlockBinding(objects.get(program), index, binding),
         glBufferData(target, size, ptr, usage) {
             refresh();
-            ctx.bufferData(target, ptr ? bytes.subarray(ptr, ptr + size) : size, usage);
+            const start = ptr >>> 0;
+            const len = size >>> 0;
+            ctx.bufferData(target, start ? bytes.subarray(start, start + len) : len, usage);
         },
         glBufferSubData(target, offset, size, ptr) {
             refresh();
-            ctx.bufferSubData(target, offset, bytes.subarray(ptr, ptr + size));
+            const start = ptr >>> 0;
+            const len = size >>> 0;
+            ctx.bufferSubData(target, offset >>> 0, bytes.subarray(start, start + len));
         },
+        glVertexAttribPointer: (index, size, type, normalized, stride, offset) =>
+            ctx.vertexAttribPointer(index, size, type, !!normalized, stride, offset >>> 0),
+        glDrawElements: (mode, count, type, offset) =>
+            ctx.drawElements(mode, count, type, offset >>> 0),
+        glDrawElementsInstanced: (mode, count, type, offset, instances) =>
+            ctx.drawElementsInstanced(mode, count, type, offset >>> 0, instances),
         glBindBufferBase: (target, index, id) => ctx.bindBufferBase(target, index, objects.get(id)),
         glBindVertexArray: id => ctx.bindVertexArray(objects.get(id)),
         glTexImage2D: (target, level, format, w, h, border, source, type, ptr) =>
@@ -177,7 +193,7 @@ export function gl(host) {
         },
         glInvalidateFramebuffer(target, count, ptr) {
             refresh();
-            ctx.invalidateFramebuffer(target, words.subarray(ptr >>> 2, (ptr >>> 2) + count));
+            ctx.invalidateFramebuffer(target, uwords.subarray(ptr >>> 2, (ptr >>> 2) + count));
         },
         glFenceSync: (condition, flags) => add(ctx.fenceSync(condition, flags)),
         glClientWaitSync: (id, flags, timeout) => ctx.clientWaitSync(objects.get(id), flags, Number(timeout)),
@@ -190,12 +206,12 @@ export function gl(host) {
     for (const kind of ["Buffer", "Texture", "Framebuffer", "Renderbuffer", "Sampler", "VertexArray"]) {
         imports["glGen" + kind + "s"] = (count, ptr) => {
             refresh();
-            for (let i = 0; i < count; ++i) words[(ptr >>> 2) + i] = add(ctx["create" + kind]());
+            for (let i = 0; i < count; ++i) uwords[(ptr >>> 2) + i] = add(ctx["create" + kind]());
         };
         imports["glDelete" + kind + "s"] = (count, ptr) => {
             refresh();
             for (let i = 0; i < count; ++i) {
-                const id = words[(ptr >>> 2) + i];
+                const id = uwords[(ptr >>> 2) + i];
                 if (!id || !objects.has(id)) continue;
                 ctx["delete" + kind](objects.get(id));
                 objects.delete(id);
@@ -207,8 +223,8 @@ export function gl(host) {
     }
     for (const name of [
         "clearColor", "clear", "enable", "disable", "viewport", "flush", "finish", "drawArrays", "lineWidth",
-        "vertexAttribPointer", "enableVertexAttribArray", "depthFunc", "scissor", "texParameteri", "blendFunc",
-        "blendFuncSeparate", "cullFace", "activeTexture", "pixelStorei", "drawElements", "drawElementsInstanced",
+        "enableVertexAttribArray", "depthFunc", "scissor", "texParameteri", "blendFunc",
+        "blendFuncSeparate", "cullFace", "activeTexture", "pixelStorei",
         "vertexAttribDivisor", "depthMask", "checkFramebufferStatus", "blitFramebuffer", "getError", "generateMipmap",
         "renderbufferStorage",
     ]) {

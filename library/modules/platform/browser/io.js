@@ -4,7 +4,7 @@ const encode = new TextEncoder();
 export function io(host) {
     // All views are local to one call. memory.grow can detach them between calls.
     function text(ptr, n) {
-        return decode.decode(new Uint8Array(host.memory.buffer, ptr >>> 0, n));
+        return decode.decode(new Uint8Array(host.memory.buffer, ptr >>> 0, n >>> 0));
     }
     function writeSize(ptr, size) {
         new DataView(host.memory.buffer).setUint32(ptr >>> 0, size, true);

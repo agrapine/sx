@@ -150,7 +150,7 @@ export function platform(host) {
     return {
         sx_browser_init(ptr, len) {
             if (!webglContext(canvas)) return false;
-            document.title = decode.decode(new Uint8Array(host.memory.buffer, ptr, len));
+            document.title = decode.decode(new Uint8Array(host.memory.buffer, ptr >>> 0, len >>> 0));
             canvas.tabIndex = 0;
             canvas.style.touchAction = "none";
             return true;
@@ -165,13 +165,13 @@ export function platform(host) {
             if (canvas.width !== pw) canvas.width = pw;
             if (canvas.height !== ph) canvas.height = ph;
             const data = new DataView(host.memory.buffer);
-            data.setFloat32(width, w, true);
-            data.setFloat32(height, h, true);
-            data.setInt32(pixelW, Math.max(1, Math.round(w * devicePixelRatio)), true);
-            data.setInt32(pixelH, Math.max(1, Math.round(h * devicePixelRatio)), true);
+            data.setFloat32(width >>> 0, w, true);
+            data.setFloat32(height >>> 0, h, true);
+            data.setInt32(pixelW >>> 0, Math.max(1, Math.round(w * devicePixelRatio)), true);
+            data.setInt32(pixelH >>> 0, Math.max(1, Math.round(h * devicePixelRatio)), true);
         },
         sx_browser_copy(ptr) {
-            new Uint8Array(host.memory.buffer, ptr, transfer.length).set(transfer);
+            new Uint8Array(host.memory.buffer, ptr >>> 0, transfer.length).set(transfer);
         },
         sx_browser_start: start,
         sx_browser_dispose: dispose,
@@ -193,7 +193,7 @@ export function platform(host) {
             promise?.catch(() => {});
         },
         sx_browser_open_url(ptr) {
-            const bytes = new Uint8Array(host.memory.buffer, ptr);
+            const bytes = new Uint8Array(host.memory.buffer, ptr >>> 0);
             window.open(decode.decode(bytes.subarray(0, bytes.indexOf(0))), "_blank", "noopener,noreferrer");
         },
     };

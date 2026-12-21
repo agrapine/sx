@@ -10,8 +10,10 @@ const library = process.env.SX_STDLIB_PATH ?? fileURLToPath(new URL("../../libra
 const {build} = await import(pathToFileURL(resolve(library, "modules/platform/browser/build.mjs")));
 const sx = process.argv[2] ?? process.env.SX ?? "sx";
 const main = fileURLToPath(new URL("platform.sx", import.meta.url));
+const highmem = fileURLToPath(new URL("highmem.sx", import.meta.url));
 const work = mkdtempSync(join(tmpdir(), "sx-browser-check-"));
 const out = join(work, "site");
+const highOut = join(work, "highmem");
 const assets = join(work, "assets");
 
 async function check(browser) {
@@ -94,7 +96,55 @@ async function check(browser) {
     await transition("pagehide", false);
     await expect("bye 893");
     assert.deepEqual(errors, []);
-    console.log("Chromium", browser.version(), "passed the SX browser platform checks");
+    await page.close();
+}
+
+async function checkHighMemory(browser) {
+    const page = await browser.newPage({viewport: {width: 320, height: 240}, deviceScaleFactor: 1});
+    const output = [], errors = [];
+    page.on("pageerror", e => errors.push(e.message));
+    page.on("console", event => {
+        if (event.type() === "error") errors.push(event.text());
+        if (event.type() === "log") output.push(event.text());
+    });
+    await page.route("http://sx.test/**", route => {
+        const name = new URL(route.request().url()).pathname;
+        if (name === "/") {
+            return route.fulfill({contentType: "text/html", body: `
+                <style>body,canvas {margin:0; width:100vw; height:100vh; display:block}</style>
+                <canvas></canvas>
+                <script type="module">
+                    import {start} from "./host.js";
+                    window.opened = [];
+                    window.open = url => { window.opened.push(url); return null; };
+                    window.app = await start(document.querySelector("canvas"));
+                </script>`});
+        }
+        return route.fulfill({path: join(highOut, name)});
+    });
+    async function expect(line) {
+        if (!output.includes(line)) {
+            await page.waitForEvent("console", {predicate: e => e.text() === line, timeout: 5000})
+                .catch(() => assert.fail(JSON.stringify({expected: line, errors, output})));
+        }
+    }
+    await page.goto("http://sx.test/");
+    await expect("high log true");
+    await expect("high paint 320 240 68 170 204 0");
+    assert.equal(await page.title(), "HighMem");
+    assert.deepEqual(await page.evaluate(() => window.opened), ["https://example.test/high"]);
+    assert.ok(await page.evaluate(() => window.app.memory.buffer.byteLength > 0x80000000));
+
+    await page.keyboard.press("Enter");
+    await expect("high key .enter");
+    await page.keyboard.insertText("high-copy");
+    await expect("high text high-copy");
+
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide", {persisted: false})));
+    await expect("high bye");
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], /missing_symbol/);
+    await page.close();
 }
 
 try {
@@ -102,9 +152,12 @@ try {
     writeFileSync(join(assets, "text"), "bundle");
     writeFileSync(join(assets, "source"), "omit");
     build({sx, main, out, assets, exclude: ["assets/source"]});
+    build({sx, main: highmem, out: highOut, assets, exclude: ["assets/source"]});
     const browser = await chromium.launch({executablePath: process.env.CHROMIUM, args: ["--enable-unsafe-swiftshader"]});
     try {
         await check(browser);
+        await checkHighMemory(browser);
+        console.log("Chromium", browser.version(), "passed the SX browser platform checks");
     } finally {
         await browser.close();
     }
