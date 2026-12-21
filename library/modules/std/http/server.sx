@@ -1246,7 +1246,10 @@ private h2SlotEnded :: (ctx: usize, slot: i64, gen: i64) {
     conn: *Conn = srv.slotAt(slot);
     if conn.gen != gen or conn.state != CONN_H2 { return; }
     x := conn.ext?!;
-    if h := x.h2 { h.release(); }
+    if h := x.h2 {
+        srv.dropLocalH2(h);
+        h.release();
+    }
     x.h2 = null;
     conn.on(.h2Ended);
     conn.off(.writeArmed);
@@ -1283,6 +1286,22 @@ private h2Kick :: (ctx: usize, h: *H2ServerConn) {
 private h2KickHook :: (ctx: *void) {
     srv : *WorkerServer = ctx;
     srv.takeH2Kicks();
+}
+
+// On the thread of the loop: queues `h` on the thread-local flush list and
+// hooks the loop before its next wait, with no atomic or refcount change.
+private h2KickLocal :: (ctx: usize, h: *H2ServerConn) {
+    srv : *WorkerServer = @reinterpret(*WorkerServer, ctx);
+    if h.localFlushQueued { return; }
+    h.localFlushQueued = true;
+    h.localFlushNext = srv.localH2Head;
+    srv.localH2Head = h;
+    w := srv.worker;
+    if w != null and !srv.srv.stopping.load(.relaxed) {
+        evm.evented.hookLocal(w, *srv.h2Hook);
+        return;
+    }
+    io.wakeWord(*srv.loopWord);
 }
 
 // A ring buffer that a resident protocol reads in place (`resRecv`). Where
@@ -2695,6 +2714,8 @@ WorkerServer :: struct {
     h2EndedN: i64 = 0;
     // The HTTP/2 connections that wait for a turn of the loop.
     h2Kicks: atomic.Atomic(?*H2ServerConn) = .{ value = null };
+    // HTTP/2 connections queued for a flush on this worker's thread.
+    localH2Head: ?*H2ServerConn = null;
     // The resident connections that a kick from another thread names.
     resKicks: atomic.Atomic(?*ResState) = .{ value = null };
     // A shard with no listener: the accepted connections that the shard of
@@ -3872,6 +3893,7 @@ WorkerServer :: struct {
         if x := conn.ext {
             if h := x.h2 {
                 x.h2 = null;
+                self.dropLocalH2(h);
                 h.shut();
             }
         }
@@ -4109,7 +4131,7 @@ WorkerServer :: struct {
             serverName = self.srv.cfg.serverName, altSvc = self.srv.altSvc,
             ended = h2SlotEnded, endedCtx = @reinterpret(usize, self),
             slot = slot, gen = c.gen,
-            kick = h2Kick, kickCtx = @reinterpret(usize, self),
+            kick = h2Kick, kickLocal = h2KickLocal, kickCtx = @reinterpret(usize, self),
             tasks = *self.fiberTasks, core = self.core?!, worker = evm.evented.currentWorkerIndex()?!,
             live = *self.h2Live, liveWord = *self.loopWord,
         };
@@ -4172,8 +4194,41 @@ WorkerServer :: struct {
         }
     }
 
+    // Removes `h` from `localH2Head` before its ref is released.
+    dropLocalH2 :: (self: *WorkerServer, h: *H2ServerConn) {
+        if !h.localFlushQueued { return; }
+        h.localFlushQueued = false;
+        at := *self.localH2Head;
+        while cur := at.* {
+            if cur == h {
+                at.* = cur.localFlushNext;
+                break;
+            }
+            at = *cur.localFlushNext;
+        }
+        h.localFlushNext = null;
+    }
+
+    // Writes the output of `h` queued by local handlers, falling back to a
+    // full `h2Turn` where other work waits.
+    h2FlushLocal :: (self: *WorkerServer, slot: i64, h: *H2ServerConn) {
+        if ok := h.flushLocal() {
+            if !ok { return; }
+            c : *Conn = self.slotAt(slot);
+            if h.writeBlocked or h.tlsRdWantWrite or c.has(.writeArmed) or c.deadline == null { self.h2After(slot, h); }
+            return;
+        }
+        self.h2Turn(slot, h, false);
+    }
+
     // The turn of each HTTP/2 connection that a kick gave the loop.
     takeH2Kicks :: (self: *WorkerServer) {
+        while h := self.localH2Head {
+            self.localH2Head = h.localFlushNext;
+            h.localFlushNext = null;
+            h.localFlushQueued = false;
+            if !h.dead.load(.relaxed) { self.h2FlushLocal(h.opts.slot, h); }
+        }
         if self.h2Kicks.load(.relaxed) == null { return; }
         next := self.h2Kicks.swap(null, .acqRel);
         while h := next {
@@ -4595,7 +4650,7 @@ WorkerServer :: struct {
     // evictions, the body and stream pumps that a task woke, and the
     // handler tasks that ended.
     driveWorker :: (self: *WorkerServer, maxWaitMs: i64) {
-        if self.fiberDoneN == 0 and self.h2EndedN == 0 and self.redriveHead == null and self.h2Kicks.load(.relaxed) == null and self.resKicks.load(.relaxed) == null and !self.handed() and (!self.srv.stopping.load(.acquire) or self.stopBegun) {
+        if self.fiberDoneN == 0 and self.h2EndedN == 0 and self.redriveHead == null and self.localH2Head == null and self.h2Kicks.load(.relaxed) == null and self.resKicks.load(.relaxed) == null and !self.handed() and (!self.srv.stopping.load(.acquire) or self.stopBegun) {
             waitMs := maxWaitMs;
             if at := self.wheelFirst() {
                 left := event.remainingMs(at);
