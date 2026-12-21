@@ -4,6 +4,7 @@ import os
 import shlex
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -113,7 +114,12 @@ main :: () { inline if @host.os == .linux { x: i64 = "bad"; } }
             expected.extend(f"exit {status} {len(result.stdout)} {len(result.stderr)}\n".encode())
             expected.extend(result.stdout)
             expected.extend(result.stderr)
-        batch = self.invoke("/bin/sh", "-c", 'trap "" CHLD; exec "$0" --batch', SX, data=records)
+        # Some shells restore SIGCHLD when they exec the command.
+        launch = """import os, signal, sys
+signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+os.execv(sys.argv[1], sys.argv[1:])
+"""
+        batch = self.invoke(sys.executable, "-c", launch, SX, "--batch", data=records)
         self.assertEqual(batch.stdout, expected)
 
     def test_rerun_command_selects_only_the_failing_test(self):
