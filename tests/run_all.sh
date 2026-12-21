@@ -59,7 +59,7 @@ check "library" "$SX_BIN" test --no-cache library
 if [[ $mode == --quick || $mode == --all ]]; then
     check "editor examples" python3 tests/selfhost_lsp.py Corpus
     report=${SX_CORPUS_REPORT:-$work/corpus.json}
-    check "example snapshots" python3 tests/selfhost_corpus_parity.py --candidate-only \
+    check "example snapshots" python3 tests/selfhost_corpus_parity.py \
         --candidate "$SX_BIN" --report "$report" --jobs "${SX_JOBS:-8}"
 fi
 

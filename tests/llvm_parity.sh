@@ -1082,9 +1082,9 @@ sir_cpu_ok=0
 "$work/sx-llvm" --target x86_64-linux "$work/seed_x86_intr.sir" -o "$work/seed_x86_intr.ll"
 if ! grep -q '^define internal <2 x i64> @__sx_intrinsic\.llvm\.x86\.pclmulqdq\.2_1(<2 x i64> %p0, <2 x i64> %p1) nounwind "target-features"="+pclmul" {' "$work/seed_x86_intr.ll" || \
    ! grep -q 'call <2 x i64> @llvm\.x86\.pclmulqdq(<2 x i64> %p0, <2 x i64> %p1, i8 1)' "$work/seed_x86_intr.ll" || \
-   ! grep -q '^define internal i64 @sx\.[0-9]*\.clmul(.*) nounwind "frame-pointer"="all" "target-features"="+pclmul" {' "$work/seed_x86_intr.ll" || \
+   ! grep -q '^define internal i64 @sx\.[0-9]*\.clmul__[0-9][0-9]*(.*) nounwind "frame-pointer"="all" "target-features"="+pclmul" {' "$work/seed_x86_intr.ll" || \
    ! grep -q '^define internal i32 @__sx_intrinsic\.llvm\.x86\.sse42\.crc32\.32\.8(i32 %p0, i8 %p1) nounwind "target-features"="+crc32" {' "$work/seed_x86_intr.ll" || \
-   ! grep -q '^define internal \[4 x i64\] @sx\.[0-9]*\.crc32c(.*) nounwind "frame-pointer"="all" "target-features"="+crc32" {' "$work/seed_x86_intr.ll"; then
+   ! grep -q '^define internal \[4 x i64\] @sx\.[0-9]*\.crc32c__[0-9][0-9]*(.*) nounwind "frame-pointer"="all" "target-features"="+crc32" {' "$work/seed_x86_intr.ll"; then
     echo "FAIL sir-bits/x86-intr: missing @intrinsic wrapper or @cpu.enable target-features" >&2
     exit 1
 fi
@@ -1097,7 +1097,7 @@ sir_cpu_ok=$((sir_cpu_ok + 1))
 "$work/sx-llvm" --target aarch64-linux "$work/seed_a64_intr.sir" -o "$work/seed_a64_intr.ll"
 if ! grep -q '^define internal i32 @__sx_intrinsic\.llvm\.aarch64\.crc32b(i32 %p0, i32 %p1) nounwind "target-features"="+crc" {' "$work/seed_a64_intr.ll" || \
    ! grep -q '^define internal <16 x i8> @__sx_intrinsic\.llvm\.aarch64\.neon\.pmull64(i64 %p0, i64 %p1) nounwind "target-features"="+aes" {' "$work/seed_a64_intr.ll" || \
-   ! grep -q '^define internal i8 @sx\.[0-9]*\.pmullLow(.*) nounwind "frame-pointer"="all" "target-features"="+aes" {' "$work/seed_a64_intr.ll"; then
+   ! grep -q '^define internal i8 @sx\.[0-9]*\.pmullLow__[0-9][0-9]*(.*) nounwind "frame-pointer"="all" "target-features"="+aes" {' "$work/seed_a64_intr.ll"; then
     echo "FAIL sir-bits/aarch64-intr: missing @intrinsic wrapper or @cpu.enable target-features" >&2
     exit 1
 fi
@@ -1108,8 +1108,8 @@ sir_cpu_ok=$((sir_cpu_ok + 1))
 
 wide_vec_sir="$work/x86_64_linux_vectors_a_wide_vector_crosses_a_call_into_a_cpu_enable_function_sx.sir"
 "$work/sx-llvm" --target x86_64-linux "$wide_vec_sir" -o "$work/seed_wide_vec.ll"
-if ! grep -q '^define internal void @sx\.[0-9]*\.sum(ptr sret(<8 x i32>) %sret, .*) nounwind "frame-pointer"="all" "target-features"="+avx2" {' "$work/seed_wide_vec.ll" || \
-   ! grep -q '^define internal void @sx\.[0-9]*\.twice(ptr sret({ <8 x i32>, i64 }) %sret, .*) nounwind "frame-pointer"="all" "target-features"="+avx2" {' "$work/seed_wide_vec.ll"; then
+if ! grep -q '^define internal void @sx\.[0-9]*\.sum__[0-9][0-9]*(ptr sret(<8 x i32>) %sret, .*) nounwind "frame-pointer"="all" "target-features"="+avx2" {' "$work/seed_wide_vec.ll" || \
+   ! grep -q '^define internal void @sx\.[0-9]*\.twice__[0-9][0-9]*(ptr sret({ <8 x i32>, i64 }) %sret, .*) nounwind "frame-pointer"="all" "target-features"="+avx2" {' "$work/seed_wide_vec.ll"; then
     echo "FAIL sir-bits/wide-vec: missing @cpu.enable +avx2 on baseline x86_64" >&2
     exit 1
 fi
@@ -1122,8 +1122,8 @@ cpu_feat_ok=0
 "$work/sx-llvm" --target x86_64-linux --cpu x86-64-v3 --features "+avx,+pclmul" "$work/seed_x86_intr.sir" -o "$work/cpu_feat_merge.ll"
 check_define_attrs "cpu+features" "$work/cpu_feat_merge.ll" '"target-cpu"="x86-64-v3","target-features"="+avx,+pclmul' ""
 if ! grep -q '^define internal <2 x i64> @__sx_intrinsic\.llvm\.x86\.pclmulqdq\.2_1(.*) nounwind "target-cpu"="x86-64-v3" "target-features"="+avx,+pclmul" {' "$work/cpu_feat_merge.ll" || \
-   ! grep -q '^define internal i64 @sx\.[0-9]*\.clmul(.*) nounwind "frame-pointer"="all" "target-cpu"="x86-64-v3" "target-features"="+avx,+pclmul" {' "$work/cpu_feat_merge.ll" || \
-   ! grep -q '^define internal \[4 x i64\] @sx\.[0-9]*\.crc32c(.*) nounwind "frame-pointer"="all" "target-cpu"="x86-64-v3" "target-features"="+avx,+pclmul,+crc32" {' "$work/cpu_feat_merge.ll"; then
+   ! grep -q '^define internal i64 @sx\.[0-9]*\.clmul__[0-9][0-9]*(.*) nounwind "frame-pointer"="all" "target-cpu"="x86-64-v3" "target-features"="+avx,+pclmul" {' "$work/cpu_feat_merge.ll" || \
+   ! grep -q '^define internal \[4 x i64\] @sx\.[0-9]*\.crc32c__[0-9][0-9]*(.*) nounwind "frame-pointer"="all" "target-cpu"="x86-64-v3" "target-features"="+avx,+pclmul,+crc32" {' "$work/cpu_feat_merge.ll"; then
     echo "FAIL cpu-features/merge: unexpected merged target-cpu/target-features attributes" >&2
     exit 1
 fi
@@ -1135,7 +1135,7 @@ cpu_feat_ok=$((cpu_feat_ok + 1))
 "$work/sx-llvm" --target x86_64-linux --features "+avx,-pclmul" "$work/seed_x86_intr.sir" -o "$work/cpu_feat_override.ll"
 if grep -q '"target-cpu"' "$work/cpu_feat_override.ll" || \
    ! grep -q '^define i32 @main() nounwind "frame-pointer"="all" "target-features"="+avx,-pclmul" {' "$work/cpu_feat_override.ll" || \
-   ! grep -q '^define internal i64 @sx\.[0-9]*\.clmul(.*) nounwind "frame-pointer"="all" "target-features"="+avx,-pclmul,+pclmul" {' "$work/cpu_feat_override.ll"; then
+   ! grep -q '^define internal i64 @sx\.[0-9]*\.clmul__[0-9][0-9]*(.*) nounwind "frame-pointer"="all" "target-features"="+avx,-pclmul,+pclmul" {' "$work/cpu_feat_override.ll"; then
     echo "FAIL cpu-features/override: expected target-features=\"+avx,-pclmul,+pclmul\" on clmul" >&2
     exit 1
 fi
@@ -1145,7 +1145,7 @@ fi
 cpu_feat_ok=$((cpu_feat_ok + 1))
 
 "$work/sx-llvm" --target x86_64-linux --cpu x86-64-v3 "$wide_vec_sir" -o "$work/wide_vec_v3.ll"
-if ! grep -q '^define internal <8 x i32> @sx\.[0-9]*\.sum(ptr %p0, <8 x i32> %p1, <8 x i32> %p2) nounwind "frame-pointer"="all" "target-cpu"="x86-64-v3" "target-features"="+avx2" {' "$work/wide_vec_v3.ll"; then
+if ! grep -q '^define internal <8 x i32> @sx\.[0-9]*\.sum__[0-9][0-9]*(ptr %p0, <8 x i32> %p1, <8 x i32> %p2) nounwind "frame-pointer"="all" "target-cpu"="x86-64-v3" "target-features"="+avx2" {' "$work/wide_vec_v3.ll"; then
     echo "FAIL cpu-features/wide-vec-v3: expected direct YMM passing and target-cpu=x86-64-v3" >&2
     exit 1
 fi
@@ -1155,7 +1155,7 @@ fi
 cpu_feat_ok=$((cpu_feat_ok + 1))
 
 "$work/sx-llvm" --target x86_64-linux --cpu haswell "$wide_vec_sir" -o "$work/wide_vec_haswell.ll"
-if ! grep -q '^define internal <8 x i32> @sx\.[0-9]*\.sum(ptr %p0, <8 x i32> %p1, <8 x i32> %p2) nounwind "frame-pointer"="all" "target-cpu"="haswell" "target-features"="+avx2" {' "$work/wide_vec_haswell.ll"; then
+if ! grep -q '^define internal <8 x i32> @sx\.[0-9]*\.sum__[0-9][0-9]*(ptr %p0, <8 x i32> %p1, <8 x i32> %p2) nounwind "frame-pointer"="all" "target-cpu"="haswell" "target-features"="+avx2" {' "$work/wide_vec_haswell.ll"; then
     echo "FAIL cpu-features/wide-vec-haswell: expected direct YMM passing and target-cpu=haswell" >&2
     exit 1
 fi
@@ -1165,7 +1165,7 @@ fi
 cpu_feat_ok=$((cpu_feat_ok + 1))
 
 "$work/sx-llvm" --target x86_64-linux --cpu x86-64-v2 --features "+avx2,-avx" "$wide_vec_sir" -o "$work/wide_vec_reorder.ll"
-if ! grep -q '^define internal void @sx\.[0-9]*\.sum(ptr sret(<8 x i32>) %sret, .*) nounwind "frame-pointer"="all" "target-cpu"="x86-64-v2" "target-features"="-avx,+avx2" {' "$work/wide_vec_reorder.ll"; then
+if ! grep -q '^define internal void @sx\.[0-9]*\.sum__[0-9][0-9]*(ptr sret(<8 x i32>) %sret, .*) nounwind "frame-pointer"="all" "target-cpu"="x86-64-v2" "target-features"="-avx,+avx2" {' "$work/wide_vec_reorder.ll"; then
     echo "FAIL cpu-features/wide-vec-reorder: expected target-features=\"-avx,+avx2\" on sum" >&2
     exit 1
 fi
@@ -1176,7 +1176,7 @@ cpu_feat_ok=$((cpu_feat_ok + 1))
 
 "$work/sx-llvm" --target x86_64-linux --cpu x86-64-v2 --features "+avx2,-avx,+avx" "$wide_vec_sir" -o "$work/wide_vec_dep_disable.ll"
 if ! grep -q '^define i32 @main() nounwind "frame-pointer"="all" "target-cpu"="x86-64-v2" "target-features"="+avx2,-avx,+avx" {' "$work/wide_vec_dep_disable.ll" || \
-   ! grep -q '^define internal <8 x i32> @sx\.[0-9]*\.sum(ptr %p0, <8 x i32> %p1, <8 x i32> %p2) nounwind "frame-pointer"="all" "target-cpu"="x86-64-v2" "target-features"="-avx,+avx,+avx2" {' "$work/wide_vec_dep_disable.ll"; then
+   ! grep -q '^define internal <8 x i32> @sx\.[0-9]*\.sum__[0-9][0-9]*(ptr %p0, <8 x i32> %p1, <8 x i32> %p2) nounwind "frame-pointer"="all" "target-cpu"="x86-64-v2" "target-features"="-avx,+avx,+avx2" {' "$work/wide_vec_dep_disable.ll"; then
     echo "FAIL cpu-features/wide-vec-dep-disable: expected +avx2,-avx,+avx on main and -avx,+avx,+avx2 on sum" >&2
     exit 1
 fi
@@ -1187,7 +1187,7 @@ cpu_feat_ok=$((cpu_feat_ok + 1))
 
 "$work/sx-llvm" --target x86_64-linux --cpu haswell --features "-sse2" "$wide_vec_sir" -o "$work/wide_vec_no_sse2.ll"
 awk '/^define i32 @main\(/,/^\}/' "$work/wide_vec_no_sse2.ll" > "$work/wide_vec_no_sse2_main.ll"
-if ! grep -q '^define internal void @sx\.[0-9]*\.sum(ptr sret(<8 x i32>) %sret, .*) nounwind "frame-pointer"="all" "target-cpu"="haswell" "target-features"="-sse2,+avx2" {' "$work/wide_vec_no_sse2.ll" || \
+if ! grep -q '^define internal void @sx\.[0-9]*\.sum__[0-9][0-9]*(ptr sret(<8 x i32>) %sret, .*) nounwind "frame-pointer"="all" "target-cpu"="haswell" "target-features"="-sse2,+avx2" {' "$work/wide_vec_no_sse2.ll" || \
    grep -q 'br i1 true' "$work/wide_vec_no_sse2_main.ll" || \
    ! grep -q 'call i64 @__sx_cpu_probe()' "$work/wide_vec_no_sse2_main.ll"; then
     echo "FAIL cpu-features/wide-vec-no-sse2: expected sret(<8 x i32>) on sum and runtime probe without br i1 true in main" >&2

@@ -4,7 +4,7 @@
 Usage:
   python3 tests/selfhost_corpus_parity.py [--candidate SX]
       [--examples DIR] [--jobs N] [--timeout SECONDS] [--filter PATTERN]...
-      [--report FILE] [--keep-scratch]
+      [--report FILE | --preview DIR] [--keep-scratch]
   python3 tests/selfhost_corpus_parity.py --self-test
 
 Exit 1 with a compiler diagnostic denotes a rejected program. An unhandled error at
@@ -2002,7 +2002,6 @@ def self_test(args):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--candidate-only", action="store_true", help="require an explicit --candidate path")
     ap.add_argument("--candidate", help="self-hosted SX executable (default: $SX_BIN, else bin/sx)")
     ap.add_argument("--examples", default=os.path.join(ROOT, "examples"), help="the corpus root (default: examples/)")
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) - 2))
@@ -2019,8 +2018,6 @@ def main():
         ap.error("--preview needs a new directory and --filter, and excludes --report and --self-test")
     if args.preview and os.path.lexists(args.preview):
         ap.error("--preview needs a directory that does not exist")
-    if args.candidate_only and (not args.candidate or args.self_test):
-        ap.error("--candidate-only requires --candidate and excludes --self-test")
     if args.self_test:
         return 0 if self_test(args) else 1
     candidate = os.path.abspath(args.candidate or os.environ.get("SX_BIN") or os.path.join(ROOT, "bin", "sx"))
