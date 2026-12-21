@@ -18,11 +18,10 @@ them, so they are not baseline-green and do not belong in the baseline corpus.
 ## Layout
 
 ```
-manifest.md                 enumerated list of all 6 cases (class / current / target / note)
+manifest.md                 enumerated list of all 5 cases (class / current / target / note)
 expected/<name>.exit        target exit
-expected/<name>.stdout      target stdout (08xx only)
-expected/<name>.stderr      target stderr (08xx only)
-expected/e6br5-*.target.md  the nested-pack case's target, stated as a spec
+expected/<name>.stdout      target stdout
+expected/<name>.stderr      target stderr
 cases/<name>.sx + dir/      each case's reproducer
 run_resolver_target.sh      xfail runner (NOT part of the baseline gate)
 ```
@@ -37,4 +36,4 @@ zig build                                 # build the compiler first
 bash tests/resolver-target/run_resolver_target.sh
 ```
 
-All 6 cases print `xfail`, `0 leaked`, exit 0.
+All 5 cases print `xfail`, `0 leaked`, exit 0.
