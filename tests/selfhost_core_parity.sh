@@ -365,7 +365,7 @@ check_reject() {
     REJECT_COUNT=$((REJECT_COUNT + 1))
 }
 
-check_reject "undef_ident"      "$NEG/undef_ident.sx"      "undefined identifier"
+check_reject "undef_ident"      "$NEG/undef_ident.sx"      "unresolved 'doesNotExist' (in $NEG/undef_ident.sx fn main)"
 check_reject "type_mismatch"    "$NEG/type_mismatch.sx"    ":3:15: error: cannot initialize 'x' of type 'i32' with a value of type 'string'"
 check_reject "wrong_arity_few"  "$NEG/wrong_arity_few.sx"  "missing required argument"
 check_reject "wrong_arity_many" "$NEG/wrong_arity_many.sx" "too many arguments"
