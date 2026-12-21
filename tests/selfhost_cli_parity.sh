@@ -363,17 +363,22 @@ main :: () {
 EOF
 boot_run_matches_sx "run --cpu native" --cpu native "$WORK/host_cpu.sx"
 boot_run_matches_sx "run --cpu native --features" --cpu native --features "-${CRC_FEATURE#+}" "$WORK/host_cpu.sx"
-if [ "$ARCH" = "arm64" ]; then FOREIGN_TARGET="x86_64-linux-gnu"; else FOREIGN_TARGET="aarch64-linux-gnu"; fi
-set +e
-want="$("$SX_BIN" ir --target "$FOREIGN_TARGET" --cpu native "$WORK/host_cpu.sx" 2>&1 >/dev/null)"
-want_rc=$?
-got="$(CLANG="$CLANG_BIN" "$WORK/sx-boot" ir --target "$FOREIGN_TARGET" --cpu native "$WORK/host_cpu.sx" 2>&1 >/dev/null)"
-got_rc=$?
-set -e
-if [ "$want_rc" -eq 0 ] || [ "$got_rc" -ne "$want_rc" ] || [ "$got" != "sx-boot: $want" ]; then
-    echo "FAIL [--cpu native for $FOREIGN_TARGET]: sx-boot rc=$got_rc err='$got' sx rc=$want_rc err='$want'" >&2
-    exit 1
+if [ "$ARCH" = "arm64" ]; then
+    host_arch=aarch64
+    FOREIGN_TARGET=x86_64-linux-gnu
+else
+    host_arch=x86_64
+    FOREIGN_TARGET=aarch64-linux-gnu
 fi
+expected_cpu_error="sx-boot: error: --cpu native gives the CPU of the host ($host_arch), and the target '$FOREIGN_TARGET' has a different architecture"
+for compiler in "$SX_BIN" "$WORK/sx-boot"; do
+    rc=0
+    got="$(CLANG="$CLANG_BIN" "$compiler" ir --target "$FOREIGN_TARGET" --cpu native "$WORK/host_cpu.sx" 2>&1 >/dev/null)" || rc=$?
+    if [ "$rc" -ne 1 ] || [ "$got" != "$expected_cpu_error" ]; then
+        echo "FAIL [--cpu native for $FOREIGN_TARGET] $compiler rc=$rc err='$got'" >&2
+        exit 1
+    fi
+done
 
 BUILD_CONFIG_EX=examples/platform/1604-platform-build-config.sx
 "$WORK/sx-boot" ir-bin "$BUILD_CONFIG_EX" -o "$WORK/host_ir_bin.sir"
