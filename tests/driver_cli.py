@@ -1,0 +1,133 @@
+"""Exercise the SX command line in isolated project directories."""
+
+import os
+import shlex
+import struct
+import subprocess
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SX = Path(os.environ.get("SX_BIN", ROOT / "bin/sx")).resolve()
+LIBRARY = Path(os.environ.get("SX_STDLIB_PATH", ROOT / "library")).resolve()
+
+
+class Driver(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory(prefix="sx-driver-")
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name).resolve()
+        self.env = dict(os.environ, SX_STDLIB_PATH=str(LIBRARY), TMPDIR=str(self.root))
+
+    def invoke(self, *args, status=0, data=None):
+        result = subprocess.run(args, cwd=self.root, env=self.env, input=data, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, status, f"{args}\n{result.stderr.decode()}")
+        return result
+
+    def test_no_arguments_prints_usage_and_succeeds(self):
+        result = self.invoke(SX)
+        self.assertTrue(result.stderr.startswith(b"Usage: sx "), result.stderr)
+
+    def test_unknown_command_prints_usage_and_fails(self):
+        result = self.invoke(SX, "biuld", "cli-error.sx", status=1)
+        self.assertTrue(result.stderr.startswith(b"Usage: sx "), result.stderr)
+
+    def test_imported_c_source_and_include_directory_changes(self):
+        (self.root / "value.sx").write_text('''@import "modules/std.sx";
+inline if true { @import "unit.sx"; }
+@test("value") { try test.expectEqual(repro_value(), 1); }
+''')
+        (self.root / "unit.sx").write_text('''lib :: @import c {
+    @include "inc/anchor.h";
+    @source "value.c";
+};
+repro_value :: () -> i32 @extern(lib);
+''')
+        (self.root / "inc").mkdir()
+        (self.root / "inc/anchor.h").write_text("int repro_value(void);\n")
+        offset = self.root / "inc/offset.h"
+        offset.write_text("#define OFFSET 0\n")
+        source = self.root / "value.c"
+        source.write_text('#include <offset.h>\nint repro_value(void) { return 1 + OFFSET; }\n')
+        args = (SX, "test", "value.sx")
+        self.invoke(*args)
+        source.write_text('#include <offset.h>\nint repro_value(void) { return 2 + OFFSET; }\n')
+        self.assertIn(b"actual: 2", self.invoke(*args, status=1).stderr)
+        offset.write_text("#define OFFSET 1\n")
+        self.assertIn(b"actual: 3", self.invoke(*args, status=1).stderr)
+
+    def test_cached_run_checks_the_current_c_signature(self):
+        (self.root / "main.sx").write_text(r'''@import "modules/std.sx";
+lib :: @import c { @include "scale.h"; @source "scale.c"; };
+main :: () { print("{}\n", lib.repro_scale(21)); }
+''')
+        header = self.root / "scale.h"
+        source = self.root / "scale.c"
+        header.write_text("int repro_scale(int x);\n")
+        source.write_text('#include "scale.h"\nint repro_scale(int x) { return x * 2; }\n')
+        args = (SX, "run", "--cache", "main.sx")
+        self.assertEqual(self.invoke(*args).stdout, b"42\n")
+        header.write_text("int repro_scale(int x, int y);\n")
+        source.write_text('#include "scale.h"\nint repro_scale(int x, int y) { return x * y; }\n')
+        error = self.invoke(*args, status=1).stderr
+        self.assertIn(b"missing required argument 'y' in call to repro_scale", error)
+
+    def test_concurrent_builds_link_their_own_programs(self):
+        def build(name, value):
+            source = name + ".sx"
+            (self.root / source).write_text(f"main :: () -> i32 {{ return {value}; }}\n")
+            self.invoke(SX, "build", source, "-o", name)
+
+        programs = {"first": 1, "second": 2}
+        with ThreadPoolExecutor(max_workers=len(programs)) as workers:
+            builds = [workers.submit(build, name, value) for name, value in programs.items()]
+            for job in builds:
+                job.result()
+        for name, value in programs.items():
+            self.invoke(self.root / name, status=value)
+
+    def test_sox_compile_only_writes_a_relocatable_object(self):
+        (self.root / "app.sx").write_text('start :: () -> i64 @abi(.c) @export("_start") { return 7; }\n')
+        self.invoke(SX, "build", "app.sx", "--target", "aarch64-sox", "--compile-only", "--opt", "2")
+        header = (self.root / "app.o").read_bytes()
+        self.assertEqual(header[:6], b"\x7fELF\x02\x01")
+        et_rel, em_aarch64 = 1, 183
+        self.assertEqual(struct.unpack_from("<HH", header, 16), (et_rel, em_aarch64))
+        self.assertFalse((self.root / "app").exists())
+
+    def test_batch_with_ignored_sigchld_keeps_target_diagnostics_separate(self):
+        (self.root / "target.sx").write_text('''@import "modules/build.sx";
+main :: () { inline if @host.os == .linux { x: i64 = "bad"; } }
+''')
+        records = bytearray()
+        expected = bytearray()
+        for target, status in [("macos", 0), ("x86_64-linux", 1), ("macos", 0)]:
+            job = ["ir-dump", "--target", target, "target.sx"]
+            result = self.invoke(SX, *job, status=status)
+            if status:
+                self.assertIn(b"cannot initialize 'x' of type 'i64'", result.stderr)
+            records.extend(("\0".join([str(len(job)), *job]) + "\0").encode())
+            expected.extend(f"exit {status} {len(result.stdout)} {len(result.stderr)}\n".encode())
+            expected.extend(result.stdout)
+            expected.extend(result.stderr)
+        batch = self.invoke("/bin/sh", "-c", 'trap "" CHLD; exec "$0" --batch', SX, data=records)
+        self.assertEqual(batch.stdout, expected)
+
+    def test_rerun_command_selects_only_the_failing_test(self):
+        (self.root / "suite.sx").write_text('''@import "modules/std.sx";
+@test("it's wrong") { try test.expectEqual(1, 2); }
+@test("it's right") { try test.expectEqual(1, 1); }
+''')
+        first = self.invoke(SX, "test", "suite.sx", status=1)
+        command = first.stderr.decode().split("run it again: ", 1)[1].splitlines()[0]
+        args = shlex.split(command)
+        self.assertEqual(args, ["sx", "test", "suite.sx::it's wrong", "--exact"])
+        again = self.invoke(SX, *args[1:], status=1)
+        self.assertIn("0 passed · 1 failed", again.stderr.decode())
+
+
+if __name__ == "__main__":
+    unittest.main()

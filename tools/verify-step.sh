@@ -1,25 +1,33 @@
 #!/bin/bash
-# Single-command verification gate: ~/projects/game must stay buildable and
-# runnable on all 3 platforms (macOS host, iOS sim, Android device).
+# Set SX_SEED and SX_SEED_SHA256 for the macOS fast gate. Set SX_GAME to
+# override the sibling game checkout or SX_BIN to select the game compiler.
 #
 # Exits 0 if all gates pass; non-zero on any failure.
 # Screenshots saved to /tmp/sx-game-{macos,iossim,android}.png.
 
 set -e
 
-ROOT="/Users/agra/projects/sx"
-GAME="/Users/agra/projects/game"
-SX="$ROOT/zig-out/bin/sx"
-
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+GAME=$(cd "${SX_GAME:-"$ROOT/../game"}" && pwd)
+export SX_STDLIB_PATH="$ROOT/library"
 cd "$ROOT"
 
-echo "── 1/5 zig build ─────────────────────────────────────"
-zig build
+echo "── 1/4 prepare the host compiler ─────────────────────"
+if [ -n "${SX_BIN:-}" ]; then
+    SX=$(command -v "$SX_BIN")
+    case "$SX" in /*) ;; *) SX="$PWD/$SX" ;; esac
+else
+    SX="$ROOT/bin/sx"
+    args=(--output "$SX")
+    if [ -n "${SX_SEED:-}" ] || [ -n "${SX_SEED_SHA256:-}" ]; then
+        args+=(--seed "${SX_SEED:?Set SX_SEED}" --sha256 "${SX_SEED_SHA256:?Set SX_SEED_SHA256}")
+    fi
+    bash scripts/build-selfhost.sh "${args[@]}"
+fi
+"$SX" --version
 
-echo "── 2/4 zig build test ────────────────────────────────"
-# Runs the unit tests AND the full example regression corpus
-# (src/corpus_run.test.zig) — a failing example fails the build.
-zig build test
+echo "── 2/4 check SX ──────────────────────────────────────"
+bash tests/run_all.sh --fast
 
 echo "── 3/4 chess: cross-build for all 3 platforms ────────"
 # Builds must be serial — sx writes to .sx-tmp/ which would race in parallel.
@@ -42,8 +50,8 @@ PID=$!
 sleep 5
 if ps -p $PID > /dev/null; then
     screencapture -x /tmp/sx-game-macos.png
-    kill $PID 2>/dev/null
-    wait $PID 2>/dev/null
+    kill "$PID" 2>/dev/null
+    wait "$PID" 2>/dev/null || true
     echo "  macOS    screenshot saved: /tmp/sx-game-macos.png"
 else
     echo "  macOS    process exited early; log:"

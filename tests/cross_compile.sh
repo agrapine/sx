@@ -17,7 +17,7 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-SX="$ROOT_DIR/zig-out/bin/sx"
+SX="${SX_BIN:-$ROOT_DIR/bin/sx}"
 TMP_DIR="${TMPDIR:-/tmp}/sx-cross-compile"
 mkdir -p "$TMP_DIR"
 
@@ -61,7 +61,7 @@ toolchain_available() {
             xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1
             ;;
         android|android-arm64)
-            # discoverAndroidNdk in target.zig accepts $ANDROID_NDK_HOME,
+            # Android NDK discovery accepts $ANDROID_NDK_HOME,
             # $ANDROID_NDK_ROOT, or a scan of $HOME/Library/Android/sdk/ndk.
             [[ -n "${ANDROID_NDK_HOME:-}" || -n "${ANDROID_NDK_ROOT:-}" ]] \
                 || [[ -d "$HOME/Library/Android/sdk/ndk" ]]

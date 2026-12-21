@@ -7,7 +7,7 @@
 #   3. The grpc-go client of tests/grpc-interop/goclient against the sx
 #      server.
 # Each client exits with 1 where a check fails, and the run stops there. It
-# is not part of `zig build test`: it needs go, protoc and openssl on PATH,
+# is not part of the corpus sweep: it needs go, protoc and openssl on PATH,
 # and the Go modules, which the first run downloads.
 #
 # Usage: bash tests/grpc_interop.sh
@@ -17,7 +17,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 ROOT=${GRPC_INTEROP_ROOT:-$HOME/.cache/sx-grpc-interop}
-SX=${SX:-zig-out/bin/sx}
+SX="${SX_BIN:-${SX:-$PWD/bin/sx}}"
 PROTOC_GEN_GO_VERSION=v1.36.12
 PROTOC_GEN_GO_GRPC_VERSION=v1.6.2
 export GOBIN=$ROOT/bin GOFLAGS=-buildvcs=false GOTOOLCHAIN=${GOTOOLCHAIN:-auto}

@@ -29,7 +29,7 @@ else
     arch_mode="both"
 fi
 
-SX_BIN="${SX_BIN:-${SX:-$ROOT/zig-out/bin/sx}}"
+SX_BIN="${SX_BIN:-${SX:-$ROOT/bin/sx}}"
 arm64_vm="${SX_ARM64_VM:-sx-bench-mac}"
 x86_vm="${SX_X86_VM:-sx-x86}"
 
@@ -734,7 +734,7 @@ FEATURE_PARITY_SPECS=(
 for spec in "${FEATURE_PARITY_SPECS[@]}"; do
     name="${spec%%|*}"
     src="${spec#*|}"
-    "$SX_BIN" build "$src" -o "$work/feature_ref/$name.oracle" >/dev/null
+    "$SX_BIN" build --backend llvm "$src" -o "$work/feature_ref/$name.oracle" >/dev/null
     set +e
     "$work/feature_ref/$name.oracle" > "$work/feature_ref/$name.out" 2>/dev/null
     echo "$?" > "$work/feature_ref/$name.rc"

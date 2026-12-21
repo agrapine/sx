@@ -7,7 +7,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-SX_BIN="${SX_BIN:-${SX:-$ROOT/zig-out/bin/sx}}"
+SX_BIN="${SX_BIN:-${SX:-$ROOT/bin/sx}}"
 if [ ! -f "$SX_BIN" ] || [ ! -x "$SX_BIN" ]; then
     echo "selfhost_core_parity: SX_BIN is not an executable file: $SX_BIN" >&2
     exit 1
@@ -70,7 +70,7 @@ def compile_one(base):
     ir2 = os.path.join(ir_dir, f"{base}.2.sir")
     elf = os.path.join(elf_dir, f"{base}{sfx}")
 
-    r = subprocess.run([sx_bin, "build", src, "-o", oracle_bin, "--opt", "0"], capture_output=True, text=True)
+    r = subprocess.run([sx_bin, "build", "--backend", "llvm", src, "-o", oracle_bin, "--opt", "0"], capture_output=True, text=True)
     if r.returncode != 0:
         return (base, f"oracle build failed: {r.stderr.strip() or r.stdout.strip()}")
 
@@ -2228,7 +2228,7 @@ for src in cases:
     base = os.path.splitext(os.path.basename(src))[0]
     oracle_bin = os.path.join(oracle_dir, base)
     elf = os.path.join(elf_dir, f"{base}{sfx}")
-    r = corpus.reference_program(tools, src, f"{tools.cpu()}-linux-gnu", oracle_bin, ["--opt", "0"])
+    r = corpus.llvm_program(tools, src, f"{tools.cpu()}-linux-gnu", oracle_bin, ["--opt", "0"])
     if r.returncode != 0:
         print(f"FAIL [extra oracle] {src}: {r.stderr.strip() or r.stdout.strip()}", file=sys.stderr)
         sys.exit(1)
@@ -2239,7 +2239,7 @@ for src in cases:
     names.append(base)
 
 boot_results = tools.run_programs({base: os.path.join(elf_dir, f"{base}{sfx}") for base in names})
-oracle_results = tools.run_programs({base: os.path.join(oracle_dir, base) for base in names}, tools.reference_run_timeout)
+oracle_results = tools.run_programs({base: os.path.join(oracle_dir, base) for base in names}, tools.llvm_run_timeout)
 for src, base in zip(cases, names):
     elf, oracle_bin = os.path.join(elf_dir, f"{base}{sfx}"), os.path.join(oracle_dir, base)
     expected_exit = corpus.read_text(os.path.join(os.path.dirname(src), "expected", base + ".exit"))
@@ -2267,8 +2267,7 @@ sx_bin, sx_boot, arch, elf_dir, oracle_dir, vm = sys.argv[1:7]
 sfx = "." + arch
 tools = corpus.SweepTools(sx_bin, sx_boot, arch, platform.system().lower(), elf_dir, oracle_dir, vm=vm)
 
-# On Linux AArch64 the reference lowers va_arg to a stack read even when
-# the argument is in a register. Keep its result visible beside the goldens.
+# Check native and LLVM execution against the AAPCS64 goldens.
 if arch == "arm64":
     from pathlib import Path
 
@@ -2294,36 +2293,31 @@ if arch == "arm64":
         expected[name] = (int(golden.with_suffix(".exit").read_text()),
                           golden.with_suffix(".stdout").read_bytes().rstrip(b"\n"),
                           golden.with_suffix(".stderr").read_bytes().rstrip(b"\n"))
-        for backend in ("llvm", "native", "reference"):
+        for backend in ("llvm", "native"):
             key = backend + "__" + name
             binary = os.path.join(elf_dir, "aapcs64-" + backend + "-" + name)
-            if backend == "reference":
-                build = corpus.reference_program(tools, src, triple, binary, ["--opt", "0"])
-            else:
-                args = ["build", "--backend", "llvm"] + target if backend == "llvm" else ["build-native", "--arch", arch]
-                build = tools.run([sx_boot, *args, src, "-o", binary, "--opt", "0"])
-                if backend == "native" and build.returncode == 1 and corpus.native_restriction(build.stderr):
-                    print(f"selfhost_core_parity [AAPCS64] {key}: {build.stderr.strip()}")
-                    continue
+            args = ["build", "--backend", "llvm"] + target if backend == "llvm" else ["build-native", "--arch", arch]
+            build = tools.run([sx_boot, *args, src, "-o", binary, "--opt", "0"])
+            if backend == "native" and build.returncode == 1 and corpus.native_restriction(build.stderr):
+                print(f"selfhost_core_parity [AAPCS64] {key}: {build.stderr.strip()}")
+                continue
             if build.returncode != 0 or not os.path.isfile(binary):
                 sys.exit(f"FAIL [AAPCS64] {key} build: {build.stderr or 'no output file'}")
             programs[key] = binary
     results = tools.run_programs(programs)
-    matches = {"native": 0, "llvm": 0, "reference": 0}
+    matches = {"native": 0, "llvm": 0}
     for key in programs:
         backend, name = key.split("__", 1)
         run = results[key]
         actual = run.rc, run.out.rstrip(b"\n"), run.err.rstrip(b"\n")
         if run.signal is not None or actual != expected[name]:
             detail = f"{key}: {corpus.run_text(run)}, stdout={run.out[:100]!r}, stderr={run.err[:100]!r}"
-            if backend != "reference" or run.rc is None:
-                sys.exit(f"FAIL [AAPCS64] {detail}")
-            print(f"selfhost_core_parity [AAPCS64] reference differs from expected: {detail}")
+            sys.exit(f"FAIL [AAPCS64] {detail}")
         else:
             matches[backend] += 1
     print(f"selfhost_core_parity [AAPCS64]: exit, stdout and stderr match the snapshots for "
           f"SX LLVM {matches['llvm']}/{len(sources)}, native {matches['native']}/{len(sources)} "
-          f"({len(sources) - matches['native']} native restrictions), reference {matches['reference']}/{len(sources)}")
+          f"({len(sources) - matches['native']} native restrictions)")
 
 items = []
 for d in sorted(os.listdir("examples")):
@@ -2378,7 +2372,7 @@ for o in accepted:
 
 for o, v in [ov for kind in ("match", "shared", "mismatch", "signal", "incomplete") for ov in verdicts[kind] if ov[1].retry]:
     print(f"selfhost_core_parity [{arch}]: {v.kind} after a run past the first limit: {o.category}/{o.name}: {v.retry}")
-failed = [ov for kind in ("mismatch", "signal", "incomplete") for ov in verdicts[kind]]
+failed = [ov for kind in ("mismatch", "shared", "signal", "incomplete") for ov in verdicts[kind]]
 for o, v in failed[:20]:
     print(f"FAIL [corpus/{arch}] {o.category}/{o.name}: {v.kind}: {v.text}", file=sys.stderr)
 if failed:
@@ -2386,8 +2380,6 @@ if failed:
 
 for o in restricted:
     print(f"selfhost_core_parity [{arch}]: native restriction: {o.category}/{o.name}: {o.detail}")
-for o, v in sorted(verdicts["shared"], key=lambda ov: ov[1].text):
-    print(f"selfhost_core_parity [{arch}]: the program of each compiler differs from the expected files: {o.category}/{o.name}: {v.text}")
 skips = {}
 for o in by_kind.get("skip", []):
     skips.setdefault(o.detail, []).append(f"{o.category}/{o.name}")
@@ -2397,7 +2389,7 @@ print(
     f"selfhost_core_parity [{arch}]: corpus sweep OK "
     f"(checked={len(items)}, run={len(accepted)}, native restrictions={len(restricted)}, "
     f"rejected by both={len(by_kind.get('reject', []))}, skipped={len(by_kind.get('skip', []))}, "
-    f"agree with the expected files={len(verdicts['match'])}, differ from them on both={len(verdicts['shared'])}, "
+    f"agree with the expected files={len(verdicts['match'])}, "
     f"0 compiler crashes, 0 false rejections, 0 invalid accepts, 0 missing outputs, 0 mismatches, "
     f"0 unexpected signals, 0 runs past the retry limit)"
 )

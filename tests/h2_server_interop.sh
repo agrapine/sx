@@ -3,14 +3,14 @@
 # tests/h2-server-interop/server.sx, and the HTTP/2 client of Go's net/http
 # from tests/h2-server-interop/client against it, over cleartext HTTP/2 and
 # over TLS. The client exits with 1 where a check fails. It is not part of
-# `zig build test`: it needs go on PATH.
+# the corpus sweep: it needs go on PATH.
 #
 # Usage: bash tests/h2_server_interop.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 ROOT=${H2_INTEROP_ROOT:-$HOME/.cache/sx-h2-server-interop}
-SX=${SX:-zig-out/bin/sx}
+SX="${SX_BIN:-${SX:-$PWD/bin/sx}}"
 export GOFLAGS=-buildvcs=false GOTOOLCHAIN=${GOTOOLCHAIN:-auto}
 mkdir -p "$ROOT"
 
