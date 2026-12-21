@@ -2470,12 +2470,16 @@ sema_control :: scope {
             }
             return sema_ctx.ExprVal{ ref = 0, ty = ir_types.TYPE_VOID };
         }
+        poisonMark := ctx.fnState.poisoned.len;
+        defer { ctx.fnState.poisoned.len = poisonMark; }
         si : u32 = 0;
         while si + 1 < n {
             sn := tree.nodeIds.items[bk.stmts.start + si];
             recordDeclShadows(ctx, tree, sn, localsMark, *shadows);
+            mark := markStmt(ctx);
             lowerBlockStmt(ctx, tree, sn, modId);
-            if ctx.hasErr() or ctx.builder.isDead() { break; }
+            if ctx.hasErr() and !keepStmtErr(ctx, tree, sn, modId, mark) { break; }
+            if ctx.builder.isDead() { break; }
             si += 1;
         }
         res := sema_ctx.ExprVal{ ref = 0, ty = ir_types.TYPE_VOID };
@@ -2505,7 +2509,9 @@ sema_control :: scope {
                         return null;
                     }
                 } else {
+                    mark := markStmt(ctx);
                     lowerBlockStmt(ctx, tree, lastNode, modId);
+                    if ctx.hasErr() { _ = keepStmtErr(ctx, tree, lastNode, modId, mark); }
                 }
             }
         }
@@ -2525,6 +2531,86 @@ sema_control :: scope {
             return sema_ctx.ExprVal{ ref = ctx.builder.constNull(ctx.fnState.retTy), ty = ctx.fnState.retTy };
         }
         return res;
+    }
+
+    // The lengths of the stacks of the function before a statement of a block.
+    private StmtMark :: struct {
+        locals: i64;
+        scopes: i64;
+        defers: i64;
+        loops: i64;
+        buildScopes: i64;
+        jniEnvs: i64;
+    }
+
+    private markStmt :: (ctx: *sema_ctx.SemaCtx) -> StmtMark {
+        fs := *ctx.fnState;
+        return StmtMark{
+            locals = fs.locals.len,
+            scopes = fs.scopeMarks.len,
+            defers = fs.defers.len,
+            loops = fs.loops.len,
+            buildScopes = fs.buildScopes.len,
+            jniEnvs = fs.jniEnvStack.len,
+        };
+    }
+
+    // Keeps the error of the failed statement `sn` of the body the keeping drain lowers, and
+    // gives the next statement the stacks the statement started with. A declaration that
+    // failed binds its name with its written type, or poisons it when it has none. False when
+    // lowering stops at the error.
+    private keepStmtErr :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, sn: ast.NodeId, modId: u32, mark: StmtMark) -> bool {
+        kf := ctx.keepGoingFid ?? return false;
+        if kf != ctx.fnState.fid or !ctx.fnState.active { return false; }
+        if ctx.fnState.poisonHit {
+            ctx.errMsg = null;
+            ctx.fnState.poisonHit = false;
+        } else {
+            ctx.keepErr();
+        }
+        ctx.fnState.keptStmtErrs += 1;
+        fs := *ctx.fnState;
+        fs.locals.len = mark.locals;
+        fs.scopeMarks.len = mark.scopes;
+        fs.defers.len = mark.defers;
+        fs.loops.len = mark.loops;
+        fs.buildScopes.len = mark.buildScopes;
+        fs.jniEnvStack.len = mark.jniEnvs;
+        fs.targetSlot = null;
+        fs.literalStorage = null;
+        if ctx.builder.isDead() {
+            noTys : [0]u32 = .[];
+            ctx.builder.switchToBlock(ctx.builder.appendBlock("recover", noTys[0..0]));
+        }
+        name : ?string = null;
+        typeNode : ?ast.NodeId = null;
+        match tree.nodes.items[sn].data {
+            case .var_decl: |i| {
+                name = tree.varDecls.items[i].name;
+                typeNode = tree.varDecls.items[i].type_annotation;
+            }
+            case .const_decl: |i| {
+                name = tree.constDecls.items[i].name;
+                typeNode = tree.constDecls.items[i].type_annotation;
+            }
+            else: {}
+        }
+        nm := name ?? return true;
+        if slice.equal(nm, "_") { return true; }
+        if ta := typeNode {
+            match sema_types.resolveTypeExpr(ctx, modId, ctx.fnState.scopeId, ta, *ctx.fnState.subst) {
+                case .ok: |tid| {
+                    if !ctx.hasErr() and tid != ir_types.TYPE_VOID {
+                        ctx.addLocal(sema_ctx.LocalVar{ name = nm, ty = tid, ptrRef = ctx.builder.alloca(tid) });
+                        return true;
+                    }
+                }
+                else: {}
+            }
+            ctx.errMsg = null;
+        }
+        ctx.fnState.poisoned.append(nm);
+        return true;
     }
 
     CondProof :: struct {
