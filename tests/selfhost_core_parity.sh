@@ -965,7 +965,7 @@ check_reject "nested_opt_variant_brace" "$NEG/nested_opt_variant_brace.sx" "this
 check_reject "static_ctx_cycle" "examples/diagnostics/static-initializer-context-read-refusals.sx" "depends on itself"
 check_reject "global_default_union_addr" "examples/diagnostics/a-union-that-may-hold-an-address-stays-at-compile-time.sx" "a 'Slot' value cannot leave compile time: its member 'target' may hold an address"
 check_reject "global_default_cycle" "examples/diagnostics/global-defaults-that-read-each-other-are-a-cycle.sx" "whose own initializer is still running"
-check_reject "buildblock_call_ends_proof" "examples/optionals/a-build-block-that-passes-a-binding-to-a-call-ends-its-proof.sx" ":23:5: error: cannot use an optional value as an operand without unwrapping it"
+check_reject "buildblock_call_ends_proof" "examples/optionals/a-build-block-that-passes-a-binding-to-a-call-ends-its-proof.sx" ":23:5: error: cannot use a value of type '?i64' as an operand: an optional does not implicitly unwrap"
 check_reject "defaultless_deep" "$NEG/defaultless_deep.sx" "'S0' has no default value: an enum's default is the value its 'impl Default' sets"
 check_reject "defaultless_openset" "$NEG/defaultless_openset.sx" "'Event' has no default value: a set value always carries a member"
 check_reject "defaultless_cursor_bound" "$NEG/defaultless_cursor_bound.sx" "'@VaList' has no default value: it has no value form"
