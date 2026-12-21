@@ -20,6 +20,7 @@
 @import "compiler/sema/open_set.sx";
 @import "compiler/sema/cpu.sx";
 @import "compiler/sema/build_block.sx";
+@import "compiler/sema/init_plan.sx";
 @import "compiler/sema/ffi.sx";
 @import "compiler/sema/objc_class.sx";
 
@@ -338,6 +339,7 @@ sema_decl :: scope {
         modId: u32,
         scopeId: u32,
         nodeId: ast.NodeId,
+        typeAnnot: ?ast.NodeId,
         key: string,
         gName: string,
         gTy: u32,
@@ -357,7 +359,7 @@ sema_decl :: scope {
             symName = extName ?? gName;
             if existingGid := ctx.externGlobalBySym.get(symName) {
                 if !sema_types.sameType(*ctx.irMod.types, ctx.globals.items[existingGid].ty, gTy) {
-                    ctx.setErrAt(modId, nodeId, concat("extern symbol '", concat(symName, "' is already bound with a different type")));
+                    ctx.setErrAt(modId, typeAnnot ?? nodeId, concat("extern symbol '", concat(symName, "' is already bound with a different type")));
                     return null;
                 }
                 ctx.globalByDecl.put(key, existingGid);
@@ -666,6 +668,7 @@ sema_decl :: scope {
                     modId,
                     scopeId,
                     nodeId,
+                    typeAnnot,
                     key,
                     gName,
                     sir.TYPE_UNRESOLVED,
@@ -696,6 +699,7 @@ sema_decl :: scope {
             modId,
             scopeId,
             nodeId,
+            typeAnnot,
             key,
             gName,
             gTy,
@@ -2013,7 +2017,7 @@ sema_decl :: scope {
         return .ok(agg);
     }
 
-    tryBuildConstAggregateWithSubst :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, ty: u32, subst: *sema_ctx.TypeSubst) -> ConstAggRes {
+    tryBuildConstAggregateWithSubst :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, ty: u32, subst: *sema_ctx.TypeSubst, constName: ?string = null) -> ConstAggRes {
         tree := ctx.treeOf(modId);
         nd := tree.nodes.items[nid].data;
         emptySub := sema_ctx.TypeSubst{};
@@ -2560,7 +2564,16 @@ sema_decl :: scope {
             else: {
                 cv := sema_ct.evalConstInDeclScope(ctx, modId, scopeId, nid, subst);
                 if ctx.hasErr() { return .not_const; }
-                return sirConstToAggRes(sema_coerce.comptimeValToSirConst(ctx, modId, nid, cv, ty));
+                built := sirConstToAggRes(sema_coerce.comptimeValToSirConst(ctx, modId, nid, cv, ty));
+                if name := constName {
+                    if !constBuilt(built) and ty == ir_types.TYPE_BOOL {
+                        match cv {
+                            case .int_v: |_| ctx.setErrAt(modId, nid, concat("type mismatch: constant '", concat(name, "' is declared 'bool' but its initializer is an integer expression")));
+                            else: {}
+                        }
+                    }
+                }
+                return built;
             }
         }
     }
@@ -4129,6 +4142,10 @@ sema_decl :: scope {
         return buf.items;
     }
 
+    private reportSignatureConflict :: (ctx: *sema_ctx.SemaCtx, modId: u32, fd: ast.FnDecl, name: string) {
+        ctx.setErrAt(modId, fd.body, concat("extern symbol '", concat(name, "' is already bound with a different signature; two views of one C symbol must declare identical types")));
+    }
+
     private sameCSymSig :: (ctx: *sema_ctx.SemaCtx, cs: *sema_ctx.CSymSig, params: []sir.ParamRec, retTy: u32, isCVariadic: bool, checkRet: bool) -> bool {
         if cs.isCVariadic != isCVariadic { return false; }
         if cs.paramTys.len != params.len { return false; }
@@ -4345,7 +4362,7 @@ sema_decl :: scope {
         if csIdx := ctx.cSymByName.get(symName) {
             cs : *sema_ctx.CSymSig = *ctx.cSymSigs.items[csIdx];
             if !sameCSymSig(ctx, cs, params.items, rty, hasVar, true) {
-                ctx.setErrAt(modId, fnNodeId, concat("extern symbol '", concat(symName, "' is already bound with a different signature")));
+                reportSignatureConflict(ctx, modId, fd, symName);
                 params.deinit();
                 return null;
             }
@@ -4450,6 +4467,22 @@ sema_decl :: scope {
         }
     }
 
+    private reportParameterType :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, tree: *ast.Ast, fd: ast.FnDecl, nid: ast.NodeId, subst: *sema_ctx.TypeSubst) {
+        if ctx.hasErr() { return; }
+        if spec := ctx.currentSpecNode {
+            if at := ctx.specNodes.items[spec].instantiatedAt {
+                names := List(string){};
+                defer names.deinit();
+                collectFnGenericNames(tree, fd, *names);
+                if name := sema_init_plan.firstUnboundBinder(tree, nid, subst, *names, true) {
+                    ctx.reportUnboundType(at.modId, at.nid, fd.name, name);
+                    return;
+                }
+            }
+        }
+        sema_types.reportUnresolvedType(ctx, modId, scopeId, nid, subst, concat("unresolved parameter type in function ", fd.name));
+    }
+
     private declareSpecializedFunction :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, fnNodeId: ast.NodeId, fd: ast.FnDecl, subst: *sema_ctx.TypeSubst, packArgTys: []u32, overrideName: ?string, key: string) -> ?DeclaredFn {
         if fd.abi == .win64_abi and ctx.graph.target.arch != .x86_64 {
             ctx.setErrAt(modId, fnNodeId, "'@abi(.win64)' is the Microsoft x64 convention, and the target is not x86-64");
@@ -4531,7 +4564,7 @@ sema_decl :: scope {
             } else if (p.is_comptime and !subst.bindsRuntime(p.name)) or isTypeKindParam(tree, p) {
             } else {
                 pty := sema_types.resolveConcreteType(ctx, modId, scopeId, p.type_expr, *paramSub) ?? {
-                    ctx.setErrAt(modId, p.type_expr, concat("unresolved parameter type in function ", fd.name));
+                    reportParameterType(ctx, modId, scopeId, tree, fd, p.type_expr, *paramSub);
                     irParams.deinit();
                     return null;
                 };
@@ -4572,7 +4605,7 @@ sema_decl :: scope {
                 case .inferred: {
                     if inf := inferBodyReturn(ctx, modId, scopeId, fnNodeId, subst) {
                         rty = shapeOpenReturn(ctx, modId, scopeId, rt, inf, *retSub) ?? {
-                            ctx.setErrAt(modId, rt, concat("unresolved return type in function ", fd.name));
+                            sema_types.reportUnresolvedType(ctx, modId, scopeId, rt, *retSub, concat("unresolved return type in function ", fd.name));
                             irParams.deinit();
                             return null;
                         };
@@ -4590,7 +4623,7 @@ sema_decl :: scope {
                     if retIsGeneric {
                         if inf := inferBodyReturn(ctx, modId, scopeId, fnNodeId, subst) {
                             rty = shapeOpenReturn(ctx, modId, scopeId, rt, inf, *retSub) ?? {
-                                ctx.setErrAt(modId, rt, concat("unresolved return type in function ", fd.name));
+                                sema_types.reportUnresolvedType(ctx, modId, scopeId, rt, *retSub, concat("unresolved return type in function ", fd.name));
                                 irParams.deinit();
                                 return null;
                             };
@@ -4604,7 +4637,7 @@ sema_decl :: scope {
                             retTyPending = true;
                         }
                     } else {
-                        ctx.setErrAt(modId, rt, concat("unresolved return type in function ", fd.name));
+                        sema_types.reportUnresolvedType(ctx, modId, scopeId, rt, *retSub, concat("unresolved return type in function ", fd.name));
                         irParams.deinit();
                         return null;
                     }
@@ -4798,7 +4831,7 @@ sema_decl :: scope {
             if csIdx := ctx.cSymByName.get(irName) {
                 cs : *sema_ctx.CSymSig = *ctx.cSymSigs.items[csIdx];
                 if !sameCSymSig(ctx, cs, irParams.items, rty, fd.is_c_variadic, !retTyPending) {
-                    ctx.setErrAt(modId, fnNodeId, concat("extern symbol '", concat(irName, "' is already bound with a different signature")));
+                    reportSignatureConflict(ctx, modId, fd, irName);
                     irParams.deinit();
                     return null;
                 }
@@ -6161,7 +6194,7 @@ sema_decl :: scope {
             if csIdx := ctx.cSymByName.get(symName) {
                 cs : *sema_ctx.CSymSig = *ctx.cSymSigs.items[csIdx];
                 if !sema_types.sameType(*ctx.irMod.types, cs.retTy, settledRet) {
-                    ctx.setErrAt(modId, fnNodeId, concat("extern symbol '", concat(symName, "' is already bound with a different signature")));
+                    reportSignatureConflict(ctx, modId, fd, symName);
                 }
             } else {
                 fParams := ctx.irMod.funcs.items[fid].params.items;
@@ -6426,7 +6459,7 @@ sema_decl :: scope {
             else: return;
         }
         fd := tree.fnDecls.items[fdIdx];
-        if !sema_types.checkBindingName(ctx, modId, fnNodeId, fd.name, fd.is_raw) { return; }
+        if !sema_types.checkBindingNameAt(ctx, modId, fd.name_span, fd.name, fd.is_raw) { return; }
         if fd.abi == .win64_abi and ctx.graph.target.arch != .x86_64 {
             ctx.setErrAt(modId, fnNodeId, "'@abi(.win64)' is the Microsoft x64 convention, and the target is not x86-64");
             return;
@@ -6495,7 +6528,7 @@ sema_decl :: scope {
                     if csIdx := ctx.cSymByName.get(sym) {
                         cs : *sema_ctx.CSymSig = *ctx.cSymSigs.items[csIdx];
                         if !sameCSymSig(ctx, cs, extParams.items, extRty, extHasVar, true) {
-                            ctx.setErrAt(modId, fnNodeId, concat("extern symbol '", concat(sym, "' is already bound with a different signature")));
+                            reportSignatureConflict(ctx, modId, fd, sym);
                             extParams.deinit();
                             return;
                         }
@@ -6883,10 +6916,14 @@ sema_decl :: scope {
             });
             return;
         }
+        mark := ctx.constVisiting.len;
+        if !ctx.enterConstVisiting(modId, nodeId, name) { return; }
+        defer ctx.leaveConstVisiting(mark);
         savedWait := ctx.contextWaitHit;
         ctx.contextWaitHit = false;
         probe := beginEscapeProbe(ctx, name);
-        built := tryBuildConstAggregate(ctx, modId, scopeId, valNodeId, tid);
+        empty := sema_ctx.TypeSubst{};
+        built := tryBuildConstAggregateWithSubst(ctx, modId, scopeId, valNodeId, tid, *empty, name);
         if !endEscapeProbe(ctx, probe, constBuilt(built) and isArrayLiteral(ctx.treeOf(modId), valNodeId)) {
             ctx.contextWaitHit = savedWait;
             return;
@@ -6917,7 +6954,7 @@ sema_decl :: scope {
                     return;
                 }
                 if !ctx.hasErr() {
-                    ctx.setErrAt(modId, valNodeId, concat("constant '", concat(name, "' must be initialized by a compile-time constant matching its declared type")));
+                    ctx.setErrAt(modId, valNodeId, concat("constant '", concat(name, "' must be initialized by a compile-time constant")));
                 }
                 return;
             }
@@ -6962,7 +6999,7 @@ sema_decl :: scope {
                     match tree.nodes.items[cNode].data {
                         case .const_decl: |cdIdx| {
                             cd := tree.constDecls.items[cdIdx];
-                            if !sema_types.checkBindingName(ctx, modId, cNode, cd.name, cd.is_raw) { return; }
+                            if !sema_types.checkBindingNameAt(ctx, modId, cd.name_span, cd.name, cd.is_raw) { return; }
                         }
                         else: {}
                     }
@@ -7019,7 +7056,7 @@ sema_decl :: scope {
             }
             case .const_decl: |cdIdx| {
                 cd := tree.constDecls.items[cdIdx];
-                if !sema_types.checkBindingName(ctx, modId, stmtN, cd.name, cd.is_raw) { return; }
+                if !sema_types.checkBindingNameAt(ctx, modId, cd.name_span, cd.name, cd.is_raw) { return; }
                 validateStorageAttrs(ctx, modId, scopeId, stmtN, cd.storage);
                 if ctx.hasErr() { return; }
                 if ta := cd.type_annotation {

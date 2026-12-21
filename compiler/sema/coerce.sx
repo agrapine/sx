@@ -116,7 +116,7 @@ sema_coerce :: scope {
         }
     }
 
-    toBool :: (ctx: *sema_ctx.SemaCtx, val: sema_ctx.ExprVal) -> ?u32 {
+    toBool :: (ctx: *sema_ctx.SemaCtx, val: sema_ctx.ExprVal, condition: ?sema_ctx.SourceSite = null) -> ?u32 {
         if val.diverged or ctx.builder.isDead() { return null; }
         tt := *ctx.irMod.types;
         k := tt.kindOf(val.ty);
@@ -152,7 +152,11 @@ sema_coerce :: scope {
             z := ctx.builder.constInt(ir_types.TYPE_U32, 0);
             return ctx.builder.binOp(.cmp_ne, ir_types.TYPE_BOOL, tagVal, z);
         }
-        ctx.setErr(concat("cannot convert value to bool: ", tt.formatTypeName(val.ty)));
+        if at := condition {
+            ctx.setErrAt(at.modId, at.nid, concat("condition must be a bool, integer, pointer, or optional, but has type '", concat(tt.formatTypeName(val.ty), "'")));
+        } else {
+            ctx.setErr(concat("cannot convert value to bool: ", tt.formatTypeName(val.ty)));
+        }
         return null;
     }
 
@@ -878,6 +882,7 @@ sema_coerce :: scope {
 
     CoerceSite :: enum {
         ordinary;
+        explicit_cast;
         initializer: InitializerSite;
         formation: FormationSite;
     }
@@ -1582,7 +1587,25 @@ sema_coerce :: scope {
         defer buf.deinit();
         match site {
             case .ordinary: appendRefusal(tt, *buf, val.ty, targetTy);
+            case .explicit_cast: {
+                ir_types.appendStr(*buf, "no conversion from '");
+                tt.appendTypeName(*buf, val.ty);
+                ir_types.appendStr(*buf, "' to '");
+                tt.appendTypeName(*buf, targetTy);
+                buf.append('\'');
+            }
             case .initializer: |init| {
+                if val.isUntypedInt and tt.isInt(targetTy) {
+                    match val.comptimeVal {
+                        case .int_v: |v| {
+                            if !intFitsTarget(tt, v, targetTy) {
+                                ctx.setErrAt(modId, nid, intRangeMsg(tt, v < 0, magnitude(v), targetTy));
+                                return null;
+                            }
+                        }
+                        else: {}
+                    }
+                }
                 if appendValueRefusal(tt, *buf, val.ty, targetTy) {
                     ctx.setErrAt(modId, init.decl, buf.items);
                     return null;
@@ -2409,10 +2432,10 @@ sema_coerce :: scope {
         }
         if (fk == .pointer or fk == .many_pointer or fk == .function) and (tk == .pointer or tk == .many_pointer or tk == .function or tt.isInt(targetTy)) {
             if fk == .function and tk == .function {
-                return coerceVal(ctx, val, targetTy, modId, nid);
+                return coerceValAt(ctx, val, targetTy, modId, nid, .explicit_cast);
             }
             if tk == .function and tt.meta.items[targetTy].callConv == .default_cc {
-                return coerceVal(ctx, val, targetTy, modId, nid);
+                return coerceValAt(ctx, val, targetTy, modId, nid, .explicit_cast);
             }
             if tk == .many_pointer and tt.meta.items[targetTy].sentinel != null {
                 if fk == .pointer and tt.types.items[val.ty].elemTy == ir_types.TYPE_VOID {
@@ -2424,11 +2447,11 @@ sema_coerce :: scope {
         }
         if tt.isInt(val.ty) and (tk == .pointer or tk == .many_pointer or tk == .function) {
             if tk == .function and tt.meta.items[targetTy].callConv == .default_cc {
-                return coerceVal(ctx, val, targetTy, modId, nid);
+                return coerceValAt(ctx, val, targetTy, modId, nid, .explicit_cast);
             }
             return sema_ctx.ExprVal{ ref = ctx.builder.conv(.bitcast, val.ref, val.ty, targetTy), ty = targetTy };
         }
-        return coerceVal(ctx, val, targetTy, modId, nid);
+        return coerceValAt(ctx, val, targetTy, modId, nid, .explicit_cast);
     }
 
     FORCE_UNWRAP_NULL_MSG : string : "force-unwrap of a null optional";
@@ -2871,12 +2894,18 @@ sema_coerce :: scope {
         return ctx.builder.constNull(ty);
     }
 
-    private comparisonOperand :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, left: bool) -> ast.NodeId {
+    private comparisonOperand :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, left: bool, chainIndex: ?u32 = null) -> ast.NodeId {
         tree := ctx.treeOf(modId);
         match tree.nodes.items[nid].data {
             case .binary_op: |idx| {
                 op := tree.binaryOps.items[idx];
                 return if left then op.lhs else op.rhs;
+            }
+            case .chained_comparison: |idx| {
+                op := chainIndex ?? return nid;
+                chain := tree.chainedComparisons.items[idx];
+                offset : u32 = if left then op else op + 1;
+                return tree.nodeIds.items[chain.operands.start + offset];
             }
             else: return nid;
         }
@@ -3000,7 +3029,7 @@ sema_coerce :: scope {
         return null;
     }
 
-    emitBinaryOp :: (ctx: *sema_ctx.SemaCtx, op: ast.BinOp, lhs: sema_ctx.ExprVal, rhs: sema_ctx.ExprVal, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
+    emitBinaryOp :: (ctx: *sema_ctx.SemaCtx, op: ast.BinOp, lhs: sema_ctx.ExprVal, rhs: sema_ctx.ExprVal, modId: u32, nid: ast.NodeId, chainIndex: ?u32 = null) -> ?sema_ctx.ExprVal {
         if lhs.diverged { return lhs; }
         if rhs.diverged { return rhs; }
         tt := *ctx.irMod.types;
@@ -3150,8 +3179,10 @@ sema_coerce :: scope {
         }
 
         if tt.kindOf(lhs.ty) == .optional or tt.kindOf(rhs.ty) == .optional {
-            optTy := if tt.kindOf(lhs.ty) == .optional then lhs.ty else rhs.ty;
-            ctx.setErrAt(modId, nid, concat("cannot use a value of type '", concat(tt.formatTypeName(optTy), "' as an operand: an optional does not implicitly unwrap; force-unwrap with '?!', supply a fallback with '?? <default>', or guard with '!= null'")));
+            left := tt.kindOf(lhs.ty) == .optional;
+            ty := if left then lhs.ty else rhs.ty;
+            at := comparisonOperand(ctx, modId, nid, left, chainIndex);
+            ctx.setErrAt(modId, at, concat("cannot use a value of type '", concat(tt.formatTypeName(ty), "' as an operand: an optional does not implicitly unwrap; force-unwrap with '?!', supply a fallback with '?? <default>', or guard with '!= null'")));
             return null;
         }
 
@@ -3547,7 +3578,11 @@ sema_coerce :: scope {
             case .int_v: |iv| {
                 if tt.isInt(ty) {
                     if !intFitsTarget(tt, iv, ty) {
-                        ctx.setErrAt(modId, nid, intRangeMsg(tt, iv < 0, magnitude(iv), ty));
+                        tree := ctx.treeOf(modId);
+                        match tree.nodes.items[nid].data {
+                            case .char_literal: |idx| ctx.setErrAt(modId, nid, charRangeMsg(tt, tree.charLiterals.items[idx].raw, iv, ty));
+                            else: ctx.setErrAt(modId, nid, intRangeMsg(tt, iv < 0, magnitude(iv), ty));
+                        }
                         return .err;
                     }
                     return .ok(sir.ConstVal{ tag = .int, intVal = iv });

@@ -52,7 +52,7 @@ sema_expr :: scope {
         }
     }
 
-    private truncateIntToTarget :: (tt: *ir_types.TypeTable, v: i64, ty: u32) -> i64 {
+    truncateIntToTarget :: (tt: *ir_types.TypeTable, v: i64, ty: u32) -> i64 {
         w := tt.intBitWidth(ty);
         if w >= 64 { return v; }
         shift := (64 - w) as u64;
@@ -199,7 +199,7 @@ sema_expr :: scope {
             return sema_coerce.emitCheckedCast(ctx, ce, modId, scopeId, nid, false);
         }
         dstTy := sema_types.resolveConcreteType(ctx, modId, scopeId, ce.type_expr, *ctx.fnState.subst) ?? {
-            if !ctx.hasErr() { ctx.setErrAt(modId, ce.type_expr, sema_types.unresolvedTypeNameMsg(ctx, modId, scopeId, ce.type_expr, *ctx.fnState.subst) ?? "unresolved cast target type"); }
+            sema_types.reportUnresolvedType(ctx, modId, scopeId, ce.type_expr, *ctx.fnState.subst, "unresolved cast target type");
             return null;
         };
         match tree.nodes.items[ce.operand].data {
@@ -826,7 +826,8 @@ sema_expr :: scope {
                 ctx.setErrAt(modId, nid, concat("pack reference '$", concat(pname, "' used outside an active pack binding")));
                 return null;
             }
-            case .type_expr: |_| {
+            case .type_expr: |idx| {
+                if readsPoisoned(ctx, modId, nid, tree.typeExprs.items[idx].name) { return null; }
                 tid := sema_types.resolveConcreteType(ctx, modId, scopeId, nid, *ctx.fnState.subst) ?? {
                     if !ctx.hasErr() { ctx.setErrAt(modId, nid, "unresolved type expression"); }
                     return null;
@@ -1157,7 +1158,11 @@ sema_expr :: scope {
             }
             return null;
         }
-        ctx.setErrAt(modId, nid, unresolvedNameMsg(ctx, modId, name));
+        if msg := sema_types.hiddenName(ctx, modId, name, .any_d) {
+            ctx.setErrAt(modId, nid, msg);
+        } else {
+            ctx.setErrAt(modId, nid, unresolvedNameMsg(ctx, modId, name));
+        }
         return null;
     }
 
@@ -1168,7 +1173,7 @@ sema_expr :: scope {
     // Whether `name` reads a declaration whose statement failed. The read then fails, and its
     // statement keeps no error.
     readsPoisoned :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, name: string) -> bool {
-        if ctx.lookupLocal(name) != null { return false; }
+        if ctx.fnState.poisoned.len == 0 or ctx.lookupLocal(name) != null { return false; }
         i : i64 = 0;
         while i < ctx.fnState.poisoned.len {
             if slice.equal(ctx.fnState.poisoned.items[i], name) {
@@ -1182,8 +1187,11 @@ sema_expr :: scope {
     }
 
     // `unresolved 'name' (in <file> fn <function>)`: the file and the function of the lookup.
-    unresolvedNameMsg :: (ctx: *sema_ctx.SemaCtx, modId: u32, name: string) -> string {
-        fnName := if ctx.fnState.active then ctx.irMod.types.getString(ctx.irMod.funcs.items[ctx.fnState.fid].name) else "<top-level>";
+    unresolvedNameMsg :: (ctx: *sema_ctx.SemaCtx, modId: u32, name: string, isCall: bool = false) -> string {
+        if ctx.graph.singleLineDiagnostics {
+            return concat(if isCall then "undefined function: " else "undefined identifier: ", name);
+        }
+        fnName := if ctx.fnState.active then (ctx.funcs.items[ctx.fnState.fid].sourceName ?? ctx.irMod.types.getString(ctx.irMod.funcs.items[ctx.fnState.fid].name)) else "<top-level>";
         return concat("unresolved '", concat(name, concat("' (in ", concat(ctx.graph.modules.items[modId].path, concat(" fn ", concat(fnName, ")"))))));
     }
 
@@ -1212,7 +1220,7 @@ sema_expr :: scope {
             return null;
         };
         if fd.kind == .const_d and ctx.syms.isAliasBlockedByOrder(fd) {
-            ctx.setErrAt(modId, nid, concat("unresolved '", concat(d.name, "'")));
+            ctx.setErrAt(modId, nid, unresolvedNameMsg(ctx, modId, d.name));
             return null;
         }
         match fd.kind {
@@ -2230,7 +2238,7 @@ sema_expr :: scope {
         oi : u32 = 0;
         while oi < cc.ops.len {
             op := tree.binOps.items[cc.ops.start + oi];
-            cmp := sema_coerce.emitBinaryOp(ctx, op, vals.items[oi], vals.items[oi + 1], modId, nid) ?? return null;
+            cmp := sema_coerce.emitBinaryOp(ctx, op, vals.items[oi], vals.items[oi + 1], modId, nid, oi) ?? return null;
             if a := acc {
                 if !sema_types.sameType(tt, a.ty, cmp.ty) {
                     ctx.setErrAt(modId, tree.nodeIds.items[cc.operands.start + oi + 1], concat("cannot chain a comparison of type '", concat(tt.formatTypeName(a.ty), concat("' with one of type '", concat(tt.formatTypeName(cmp.ty), "'")))));
@@ -2473,6 +2481,7 @@ sema_expr :: scope {
                 if d := sema_types.resolveDeclName(ctx, scopeId, path, false) {
                     return lowerDeclValue(ctx, d, expectedTy, modId, nid);
                 }
+                sema_types.reportMissingMember(ctx, scopeId, path, modId, nid);
                 if ctx.hasErr() { return null; }
                 if msg := sema_types.missingMemberMsg(ctx, modId, scopeId, path) {
                     ctx.setErrAt(modId, nid, msg);
@@ -2513,7 +2522,7 @@ sema_expr :: scope {
             chTy := ctx.irMod.types.types.items[ov.ty].elemTy;
             derefTy := if ctx.irMod.types.kindOf(chTy) == .pointer then ctx.irMod.types.types.items[chTy].elemTy else chTy;
             if ctx.irMod.types.kindOf(derefTy) != .struct_ty and ctx.irMod.types.kindOf(derefTy) != .union_ty {
-                ctx.setErrAt(modId, nid, concat("field '", concat(fa.field, concat("' not found on type '", concat(ctx.irMod.types.formatTypeName(derefTy), "'")))));
+                ctx.setErrAt(modId, nid, sema_types.missingField(fa.field, sema_types.diagnosticTypeName(ctx, derefTy)));
                 return null;
             }
             has := ctx.builder.optionalHasValue(ov.ref);
@@ -2946,7 +2955,7 @@ sema_expr :: scope {
             }
         }
 
-        ctx.setErrAt(modId, nid, concat("field '", concat(fa.field, concat("' not found on type '", concat(ctx.irMod.types.formatTypeName(objTy), "'")))));
+        ctx.setErrAt(modId, nid, sema_types.missingField(fa.field, sema_types.diagnosticTypeName(ctx, objTy)));
         return null;
     }
 
@@ -3303,7 +3312,7 @@ sema_expr :: scope {
             if fnm := it.name {
                 seenNamed.* = true;
                 dstIdx := sema_types.findStructField(tt, targetTy, fnm) ?? {
-                    ctx.setErrAt(modId, baseNode, concat("field '", concat(fnm, concat("' not found on type '", concat(tt.formatTypeName(targetTy), "'")))));
+                    ctx.setErrAt(modId, baseNode, sema_types.missingField(fnm, sema_types.diagnosticTypeName(ctx, targetTy)));
                     return false;
                 };
                 if sema_types.diagPrivateFieldName(ctx, targetTy, dstIdx, modId, baseNode) { return false; }
@@ -3830,7 +3839,7 @@ sema_expr :: scope {
                     dstIdx = posIdx;
                     posIdx += 1;
                 } else {
-                    ctx.setErrAt(modId, nid, concat("unknown struct field: ", fnm));
+                    ctx.setErrAt(modId, fin.value, sema_types.missingField(fnm, sema_types.diagnosticTypeName(ctx, targetTy)));
                     return null;
                 }
             } else {
@@ -3972,7 +3981,7 @@ sema_expr :: scope {
                         if fnm := it.name {
                             seenNamed = true;
                             dstIdx = findDeclFieldIdx(sTree, sd, fnm) ?? {
-                                ctx.setErrAt(modId, spreadBase, concat("field '", concat(fnm, concat("' not found on type '", concat(sd.name, "'")))));
+                                ctx.setErrAt(modId, spreadBase, sema_types.missingField(fnm, sd.name));
                                 return null;
                             };
                         } else {
@@ -4015,7 +4024,7 @@ sema_expr :: scope {
                     dstIdx = posIdx;
                     posIdx += 1;
                 } else {
-                    ctx.setErrAt(modId, fin.value, concat("unknown struct field: ", fnm));
+                    ctx.setErrAt(modId, fin.value, sema_types.missingField(fnm, sd.name));
                     return null;
                 }
             } else {
@@ -5699,7 +5708,7 @@ sema_expr :: scope {
                 case .slice_type_expr: |stIdx| {
                     st := tree.sliceTypeExprs.items[stIdx];
                     el := sema_types.resolveConcreteType(ctx, modId, scopeId, st.element_type, *ctx.fnState.subst) ?? {
-                        if !ctx.hasErr() { ctx.setErrAt(modId, te, "unresolved array literal element type"); }
+                        sema_types.reportUnresolvedType(ctx, modId, scopeId, te, *ctx.fnState.subst, "unresolved array literal element type");
                         return null;
                     };
                     slicePrefixEl = el;
@@ -5712,7 +5721,7 @@ sema_expr :: scope {
                     at := tree.arrayTypeExprs.items[atIdx];
                     if at.length == null {
                         el := sema_types.resolveConcreteType(ctx, modId, scopeId, at.element_type, *ctx.fnState.subst) ?? {
-                            if !ctx.hasErr() { ctx.setErrAt(modId, te, "unresolved array literal element type"); }
+                            sema_types.reportUnresolvedType(ctx, modId, scopeId, te, *ctx.fnState.subst, "unresolved array literal element type");
                             return null;
                         };
                         if !sema_types.validateTerminator(ctx, modId, te, el, at.sentinel) { return null; }
@@ -5723,7 +5732,7 @@ sema_expr :: scope {
                         }
                     } else {
                         resolved := sema_types.resolveConcreteType(ctx, modId, scopeId, te, *ctx.fnState.subst) ?? {
-                            if !ctx.hasErr() { ctx.setErrAt(modId, te, "unresolved array literal type"); }
+                            sema_types.reportUnresolvedType(ctx, modId, scopeId, te, *ctx.fnState.subst, "unresolved array literal type");
                             return null;
                         };
                         targetTyOpt = resolved;
@@ -5731,7 +5740,7 @@ sema_expr :: scope {
                 }
                 else: {
                     resolved := sema_types.resolveConcreteType(ctx, modId, scopeId, te, *ctx.fnState.subst) ?? {
-                        if !ctx.hasErr() { ctx.setErrAt(modId, te, "unresolved array literal type"); }
+                        sema_types.reportUnresolvedType(ctx, modId, scopeId, te, *ctx.fnState.subst, "unresolved array literal type");
                         return null;
                     };
                     rk := ctx.irMod.types.kindOf(resolved);

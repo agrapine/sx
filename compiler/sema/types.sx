@@ -578,7 +578,7 @@ sema_types :: scope {
         if dp := dotPos {
             head := name[0..dp];
             tail := name[dp + 1 .. name.len];
-            baseOpt := resolveDeclNameWithDomain(ctx, scopeId, head, checkLocals, .any_d);
+            baseOpt := resolveDeclNameWithDomain(ctx, scopeId, head, checkLocals, .any_d, site);
             if ctx.hasErr() { return null; }
             base := baseOpt ?? return null;
             requesterMod := ctx.syms.scopes.items[scopeId].modId;
@@ -882,6 +882,16 @@ sema_types :: scope {
                 ctx.setErrAt(start.modId, start.nodeId, concat("alias target is ambiguous: ", start.name));
                 return null;
             }
+        }
+    }
+
+    reportMissingMember :: (ctx: *sema_ctx.SemaCtx, scopeId: u32, path: string, modId: u32, nid: ast.NodeId) {
+        if ctx.hasErr() { return; }
+        dot := slice.lastIndexOf(path, '.') ?? return;
+        d := resolveDeclName(ctx, scopeId, path[0..dot], false) ?? return;
+        target := followDeclAlias(ctx, d) ?? return;
+        if target.kind == .scope_d or target.kind == .namespace_d {
+            ctx.setErrAt(modId, nid, concat("namespace '", concat(d.name, concat("' has no member '", concat(path[dot + 1..path.len], "'")))));
         }
     }
 
@@ -2538,13 +2548,7 @@ sema_types :: scope {
             return true;
         }
         spreadTy := resolveConcreteType(ctx, modId, scopeId, op, subst) ?? {
-            if !ctx.hasErr() {
-                if msg := unresolvedTypeNameMsg(ctx, modId, scopeId, op, subst) {
-                    ctx.setErrAt(modId, op, msg);
-                } else {
-                    ctx.setErrAt(modId, spreadNid, "struct member spread requires a pack or struct type");
-                }
-            }
+            reportUnresolvedType(ctx, modId, scopeId, op, subst, "struct member spread requires a pack or struct type");
             return false;
         };
         if ctx.irMod.types.kindOf(spreadTy) != .struct_ty or ctx.irMod.types.types.items[spreadTy].isInterface {
@@ -2860,7 +2864,7 @@ sema_types :: scope {
                     if !isSpread {
                         ftyOpt = resolveConcreteType(ctx, modId, scopeId, ftNode, *sub);
                         if ftyOpt == null {
-                            if !ctx.hasErr() { ctx.setErrAt(modId, ftNode, unresolvedTypeNameMsg(ctx, modId, scopeId, ftNode, *sub) ?? concat("unknown field type in struct ", sd.name)); }
+                            reportFieldType(ctx, modId, scopeId, ftNode, *sub, sd.name);
                             fields.deinit();
                             defaults.deinit();
                             privs.deinit();
@@ -3222,7 +3226,11 @@ sema_types :: scope {
                 pi += 1;
             }
             if carriesPayload or layoutTy != null or !ctx.irMod.types.isInt(tagTy) {
-                ctx.setErrAt(modId, nodeId, "'else' member can only be used for integer enums");
+                sp := tree.nodes.items[nodeId].span;
+                if start := ed.else_name_start {
+                    sp = token.Span{ start = start, len = ed.else_name?!.len as u32 };
+                }
+                ctx.setErrAtSpan(modId, sp, "'else' member can only be used for integer enums");
                 return null;
             }
         }
@@ -3252,11 +3260,9 @@ sema_types :: scope {
         }
 
         variants := List(sir.VariantRec).withCapacity(ed.variant_names.len as i64);
-        usedTags := List(u64).withCapacity(ed.variant_names.len as i64);
+        usedTags := List(i64).withCapacity(ed.variant_names.len as i64);
         defer usedTags.deinit();
         tagIsInt := ctx.irMod.types.isInt(tagTy);
-        tagBits : u8 = if tagIsInt then ctx.irMod.types.intBitWidth(tagTy) else 64;
-        tagMask : u64 = if tagBits >= 64 then 0xFFFFFFFFFFFFFFFF else ((1 as u64) << tagBits) - 1;
         nextTag : i64 = if ed.is_flags then 1 else 0;
         vi : u32 = 0;
         while vi < ed.variant_names.len {
@@ -3303,18 +3309,22 @@ sema_types :: scope {
                 }
             }
             if tagIsInt {
-                wordVal := @reinterpret(u64, tagVal) & tagMask;
+                wordVal := sema_expr.truncateIntToTarget(*ctx.irMod.types, tagVal, tagTy);
                 ui : i64 = 0;
                 while ui < usedTags.len {
                     if usedTags.items[ui] == wordVal {
-                        tagMsg := List(u8).withCapacity(40);
-                        ir_types.appendStr(*tagMsg, "tag ");
-                        sema_coerce.appendU64(*tagMsg, wordVal);
-                        ir_types.appendStr(*tagMsg, " already used");
-                        heldName := tree.strings.items[ed.variant_names.start + ui];
-                        nameAt := tree.u32s.items[ed.variant_name_starts.start + vi];
-                        heldAt := tree.u32s.items[ed.variant_name_starts.start + ui];
-                        ctx.setErrWithNoteAtSpans(modId, token.Span{ start = nameAt, len = vname.len as u32 }, tagMsg.items, modId, token.Span{ start = heldAt, len = heldName.len as u32 }, concat("by '", concat(heldName, "'")));
+                        if !ctx.hasErr() {
+                            msg := List(u8).withCapacity(48);
+                            defer msg.deinit();
+                            ir_types.appendStr(*msg, "tag ");
+                            ir_types.appendI64(*msg, wordVal);
+                            ir_types.appendStr(*msg, " already used");
+                            first := tree.strings.items[ed.variant_names.start + ui as u32];
+                            at := token.Span{ start = tree.u32s.items[ed.variant_name_starts.start + vi], len = vname.len as u32 };
+                            prior := token.Span{ start = tree.u32s.items[ed.variant_name_starts.start + ui as u32], len = first.len as u32 };
+                            note := concat("by '", concat(first, "'"));
+                            ctx.errMsg = ctx.graph.errorWithNote(modId, at, msg.items, modId, prior, note);
+                        }
                         variants.deinit();
                         return null;
                     }
@@ -4789,7 +4799,7 @@ sema_types :: scope {
                     if !isSpread {
                         ftyOpt = resolveConcreteType(ctx, modId, scopeId, ftNode, *sub);
                         if ftyOpt == null {
-                            if !ctx.hasErr() { ctx.setErrAt(modId, ftNode, unresolvedTypeNameMsg(ctx, modId, scopeId, ftNode, *sub) ?? concat("unknown field type in struct ", mangledName)); }
+                            reportFieldType(ctx, modId, scopeId, ftNode, *sub, mangledName);
                             fields.deinit();
                             defaults.deinit();
                             privs.deinit();
@@ -5303,11 +5313,12 @@ sema_types :: scope {
                 return .not_found;
             }
             if cnt > 4294967295 {
-                laneMsg := List(u8).withCapacity(48);
-                ir_types.appendStr(*laneMsg, "@Vector lane count ");
-                ir_types.appendI64(*laneMsg, cnt);
-                ir_types.appendStr(*laneMsg, " does not fit in u32");
-                ctx.setErrAt(modId, cntNode, laneMsg.items);
+                msg := List(u8).withCapacity(64);
+                defer msg.deinit();
+                ir_types.appendStr(*msg, "@Vector lane count ");
+                ir_types.appendI64(*msg, cnt);
+                ir_types.appendStr(*msg, " does not fit in u32");
+                ctx.setErrAt(modId, cntNode, msg.items);
                 return .not_found;
             }
             el := resolveConcreteType(ctx, modId, scopeId, tree.nodeIds.items[args.start + 1], subst) ?? return .not_found;
@@ -5502,6 +5513,147 @@ sema_types :: scope {
         return bt;
     }
 
+    otherModuleDecl :: (ctx: *sema_ctx.SemaCtx, modId: u32, name: string, domain: symbols.LookupDomain) -> ?symbols.DeclEntry {
+        i : i64 = 0;
+        while i < ctx.syms.modRootScope.len {
+            if i != modId as i64 {
+                root : *symbols.ScopeRec = *ctx.syms.scopes.items[ctx.syms.modRootScope.items[i]];
+                if idx := root.byName.get(name) {
+                    decl := root.entries.items[idx];
+                    if !decl.isPrivate {
+                        visiting := List(symbols.DeclEntry){};
+                        defer visiting.deinit();
+                        if ctx.syms.matchesDomain(decl, domain, *visiting) { return decl; }
+                    }
+                }
+            }
+            i += 1;
+        }
+        return null;
+    }
+
+    hiddenName :: (ctx: *sema_ctx.SemaCtx, modId: u32, name: string, domain: symbols.LookupDomain) -> ?string {
+        decl := otherModuleDecl(ctx, modId, name, domain) ?? return null;
+        if decl.kind == .namespace_d or decl.kind == .scope_d {
+            return concat("namespace '", concat(name, "' is not visible; @import the module that declares it"));
+        }
+        visiting := List(symbols.DeclEntry){};
+        defer visiting.deinit();
+        if ctx.syms.matchesDomain(decl, .type_or_fn_only, *visiting) {
+            return concat("type '", concat(name, "' is not visible; @import the module that declares it"));
+        }
+        return concat("'", concat(name, "' is not visible; @import the module that declares it"));
+    }
+
+    private reportFieldType :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, subst: *sema_ctx.TypeSubst, owner: string) {
+        if ctx.hasErr() { return; }
+        tree := ctx.treeOf(modId);
+        match tree.nodes.items[nid].data {
+            case .type_expr: |idx| {
+                te := tree.typeExprs.items[idx];
+                if te.is_generic and subst.find(te.name) == null {
+                    msg := List(u8).withCapacity(144 + te.name.len * 3);
+                    defer msg.deinit();
+                    ir_types.appendStr(*msg, "'$");
+                    ir_types.appendStr(*msg, te.name);
+                    ir_types.appendStr(*msg, "' cannot introduce a type parameter in a struct field; declare it in the struct header with `struct ($");
+                    ir_types.appendStr(*msg, te.name);
+                    ir_types.appendStr(*msg, ": Type) { ... }` and reference it as `");
+                    ir_types.appendStr(*msg, te.name);
+                    msg.append('`');
+                    ctx.setErrAt(modId, nid, msg.items);
+                    return;
+                }
+            }
+            else: {}
+        }
+        reportUnresolvedType(ctx, modId, scopeId, nid, subst, concat("unknown field type in struct ", owner));
+    }
+
+    // A type probe can fail during overload selection. Only a caller that
+    // requires the type can diagnose the missing name.
+    private valueParameter :: (ctx: *sema_ctx.SemaCtx, modId: u32, name: string) -> bool {
+        if !ctx.fnState.active or ctx.fnState.modId != modId { return false; }
+        fnNode := ctx.fnState.declNodeId ?? return false;
+        tree := ctx.treeOf(modId);
+        match tree.nodes.items[fnNode].data {
+            case .fn_decl: |idx| {
+                fd := tree.fnDecls.items[idx];
+                i : u32 = 0;
+                while i < fd.params.len {
+                    p := tree.params.items[fd.params.start + i];
+                    if slice.equal(p.name, name) { return !sema_decl.isTypeKindParam(tree, p); }
+                    i += 1;
+                }
+            }
+            else: {}
+        }
+        return false;
+    }
+
+    reportUnresolvedType :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, subst: *sema_ctx.TypeSubst, message: string) {
+        if ctx.hasErr() { return; }
+        tree := ctx.treeOf(modId);
+        leaf := nid;
+        while true {
+            match tree.nodes.items[leaf].data {
+                case .optional_type_expr: |inner| leaf = inner;
+                case .pointer_type_expr: |inner| leaf = inner;
+                case .many_pointer_type_expr: |idx| leaf = tree.manyPointerTypeExprs.items[idx].element_type;
+                case .slice_type_expr: |idx| leaf = tree.sliceTypeExprs.items[idx].element_type;
+                case .array_type_expr: |idx| leaf = tree.arrayTypeExprs.items[idx].element_type;
+                else: break;
+            }
+        }
+        name := match tree.nodes.items[leaf].data {
+            case .parameterized_type_expr: |idx| tree.paramTypeExprs.items[idx].name;
+            else: extractDotPath(tree, leaf) ?? {
+                ctx.setErrAt(modId, nid, message);
+                return;
+            };
+        };
+        binding := subst.find(name);
+        isValue := valueParameter(ctx, modId, name);
+        if b := binding { isValue = b.kind == .val_b or b.kind == .rt_b; }
+        if isValue {
+            ctx.setErrAt(modId, leaf, concat("'", concat(name, "' is a value parameter, not a type")));
+            return;
+        }
+        if binding != null {
+            ctx.setErrAt(modId, nid, message);
+            return;
+        }
+        if isTypeConstructorBuiltin(name) or ir_types.lookupBuiltinType(name) != null {
+            ctx.setErrAt(modId, nid, message);
+            return;
+        }
+        declOpt := resolveDeclName(ctx, scopeId, name, true);
+        if ctx.hasErr() { return; }
+        if decl := declOpt {
+            if decl.kind == .const_d and !ctx.syms.isConstTypeCandidate(decl) {
+                ctx.setErrAt(modId, leaf, concat("'", concat(decl.name, "' is not a type")));
+                return;
+            }
+            if decl.kind != .fn_d {
+                ctx.setErrAt(modId, nid, message);
+                return;
+            }
+        }
+        if msg := missingMemberMsg(ctx, modId, scopeId, name) {
+            ctx.setErrAt(modId, leaf, msg);
+            return;
+        }
+        if msg := hiddenName(ctx, modId, name, .type_only) {
+            ctx.setErrAt(modId, leaf, msg);
+            return;
+        }
+        if declOpt != null {
+            ctx.setErrAt(modId, leaf, concat("'", concat(name, "' is not a type")));
+            return;
+        }
+        ctx.setErrAt(modId, leaf, concat("unknown type '", concat(name, "'")));
+    }
+
     private resolveTypeExprInner :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, subst: *sema_ctx.TypeSubst) -> TypeRes {
         tree := ctx.treeOf(modId);
         nd := tree.nodes.items[nid].data;
@@ -5637,7 +5789,7 @@ sema_types :: scope {
                         if !fa.field_is_raw {
                             if bt := qualifiedBuiltinLeaf(ctx, scopeId, path) { return .ok(bt); }
                         }
-                        if d := resolveDeclNameWithDomain(ctx, scopeId, path, true, .type_only) {
+                        if d := resolveDeclNameWithDomain(ctx, scopeId, path, true, .type_only, AmbiguitySite{ modId = modId, nid = nid, form = .type_ref }) {
                             emptyArgs : [0]u32 = .[];
                             if tid := resolveDeclAsType(ctx, d, emptyArgs[0..0], subst) {
                                 return .ok(tid);
@@ -5773,7 +5925,7 @@ sema_types :: scope {
                 }
                 if path := calleePath {
                     if !isPathShadowedByLocalValue(ctx, scopeId, path) {
-                        if d := resolveDeclNameWithDomain(ctx, scopeId, path, true, .type_or_fn_only) {
+                        if d := resolveDeclNameWithDomain(ctx, scopeId, path, true, .type_or_fn_only, AmbiguitySite{ modId = modId, nid = ca.callee, form = .type_ref }) {
                             if fd := followDeclAlias(ctx, d) {
                                 if fd.kind == .fn_d and fnReturnsTypeValue(ctx, fd) {
                                     if tid := instantiateTypeFunction(ctx, fd, modId, scopeId, ca.args, subst) {
@@ -6328,6 +6480,24 @@ sema_types :: scope {
         return a;
     }
 
+    diagnosticTypeName :: (ctx: *sema_ctx.SemaCtx, ty: u32) -> string {
+        name := ctx.irMod.types.formatTypeName(ty);
+        origin : ?u32 = null;
+        if si := ctx.structInfoFor(ty) { origin = si.modId; }
+        else if ei := ctx.enumInfoFor(ty) { origin = ei.modId; }
+        else if ui := ctx.unionInfoFor(ty) { origin = ui.modId; }
+        if modId := origin {
+            if otherModuleDecl(ctx, modId, name, .type_only) != null {
+                return concat(name, concat(" (", concat(ctx.graph.modules.items[modId].path, ")")));
+            }
+        }
+        return name;
+    }
+
+    missingField :: (name: string, typeName: string) -> string {
+        return concat("field '", concat(name, concat("' not found on type '", concat(typeName, "'"))));
+    }
+
     findStructField :: (tt: *ir_types.TypeTable, structTy: u32, name: string) -> ?u32 {
         tr : *sir.TypeRec = *tt.types.items[structTy];
         if tr.kind != .struct_ty { return null; }
@@ -6400,7 +6570,7 @@ sema_types :: scope {
                 cur = pf.memberIdx;
                 curPromoted = true;
             } else {
-                return concat("field '", concat(nm, concat("' not found on type '", concat(tt.formatTypeName(unionTy), "'"))));
+                return missingField(nm, tt.formatTypeName(unionTy));
             }
             if a := arm {
                 if !armPromoted or !curPromoted or a != cur {
