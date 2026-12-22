@@ -37,6 +37,14 @@ sema_call :: scope {
             case .enum_literal: |mname| {
                 return lowerDotShorthandCall(ctx, mname, ca.args, expectedTy, modId, nid);
             }
+            case .field_access: |_| {
+                if p := sema_types.extractDotPath(tree, ca.callee) {
+                    if slice.equal(p, "@comptime.active") {
+                        ctx.setErrAt(modId, ca.callee, "'@comptime.active' is a getter, not a function — read it without '()'");
+                        return null;
+                    }
+                }
+            }
             else: {}
         }
 
@@ -2543,7 +2551,7 @@ sema_call :: scope {
         }
 
         if hasSpread and allocNodeOpt == null {
-            ctx.setErrAt(modId, nid, "@convert got no allocator: write it as the third argument, '@convert(T, v, alloc)'");
+            ctx.setErrAt(modId, ctx.calleeNode(modId, nid), "@convert got no allocator: write it as the third argument, '@convert(T, v, alloc)'");
             return null;
         }
         if argsRange.len < 2 or argsRange.len > 3 {
@@ -2709,7 +2717,7 @@ sema_call :: scope {
                 }
             }
             if !haveCtxAlloc {
-                ctx.setErrAt(modId, nid, "@convert got no allocator: write it as the third argument, '@convert(T, v, alloc)'");
+                ctx.setErrAt(modId, ctx.calleeNode(modId, nid), "@convert got no allocator: write it as the third argument, '@convert(T, v, alloc)'");
                 return null;
             }
         }
@@ -6547,7 +6555,7 @@ sema_call :: scope {
         return lifted;
     }
 
-    private emitInvokeVariadicSlice :: (ctx: *sema_ctx.SemaCtx, slTy: u32, variadicSpread: ?sema_ctx.ExprVal, packVals: *List(sema_ctx.ExprVal), callModId: u32, callNid: ast.NodeId) -> ?u32 {
+    private emitInvokeVariadicSlice :: (ctx: *sema_ctx.SemaCtx, slTy: u32, variadicSpread: ?sema_ctx.ExprVal, packVals: *List(sema_ctx.ExprVal), packArgNodes: *List(ast.NodeId), callModId: u32, callNid: ast.NodeId) -> ?u32 {
         elTy := ctx.irMod.types.types.items[slTy].elemTy;
         if spv := variadicSpread {
             c := sema_coerce.coerceVal(ctx, spv, slTy, callModId, callNid) ?? return null;
@@ -6563,7 +6571,8 @@ sema_call :: scope {
         pEl := ctx.irMod.types.pointerTo(elTy);
         ki : i64 = 0;
         while ki < packVals.len {
-            c := sema_coerce.coerceVal(ctx, packVals.items[ki], elTy, callModId, callNid) ?? return null;
+            argNid := if ki < packArgNodes.len then packArgNodes.items[ki] else callNid;
+            c := sema_coerce.coerceVal(ctx, packVals.items[ki], elTy, callModId, argNid) ?? return null;
             gep := ctx.builder.indexGep(pEl, slot, ctx.builder.constInt(ir_types.TYPE_I64, ki));
             ctx.builder.store(gep, c.ref, elTy);
             ki += 1;
@@ -7366,7 +7375,15 @@ sema_call :: scope {
                 }
             }
         }
-        return sema_coerce.coerceVal(ctx, val, paramTy, modId, nid);
+        errNid := nid;
+        if an := argNode {
+            tt := *ctx.irMod.types;
+            effTarget := if tt.kindOf(paramTy) == .optional then tt.types.items[paramTy].elemTy else paramTy;
+            if tt.kindOf(effTarget) == .struct_ty and tt.types.items[effTarget].isInterface and val.addrRef == null and tt.kindOf(val.ty) != .pointer {
+                errNid = an;
+            }
+        }
+        return sema_coerce.coerceVal(ctx, val, paramTy, modId, errNid);
     }
 
     private emitInvokeCall :: (ctx: *sema_ctx.SemaCtx, fnModId: u32, fnScopeId: u32, fd: ast.FnDecl, fid: u32, prep: *InvokePrep, callModId: u32, callNid: ast.NodeId) -> ?sema_ctx.ExprVal {
@@ -7393,7 +7410,7 @@ sema_call :: scope {
             } else if p.is_variadic {
                 if !fi.isExtern and irIdx < fi.paramTys.len {
                     slTy := fi.paramTys.items[irIdx];
-                    svRef := emitInvokeVariadicSlice(ctx, slTy, prep.variadicSpread, *prep.packVals, callModId, callNid) ?? return null;
+                    svRef := emitInvokeVariadicSlice(ctx, slTy, prep.variadicSpread, *prep.packVals, *prep.packArgNodes, callModId, callNid) ?? return null;
                     callArgs.append(svRef);
                     irIdx += 1;
                 }
@@ -7557,14 +7574,6 @@ sema_call :: scope {
             pt := tt.types.items[paramTy].elemTy;
             if sema_types.sameType(tt, val.ty, pt) or pt == ir_types.TYPE_VOID {
                 if val.isImmutable {
-                    if val.immIsMember {
-                        if nm := val.immName {
-                            if orig := val.immOrigin {
-                                ctx.setErrAt(modId, nid, sema_stmt.nonstoreBindingMsg(nm, orig, .address));
-                                return val;
-                            }
-                        }
-                    }
                     recvErrNid := nid;
                     match ctx.treeOf(modId).nodes.items[nid].data {
                         case .call: |cIdx| {
@@ -7575,6 +7584,14 @@ sema_call :: scope {
                             }
                         }
                         else: {}
+                    }
+                    if val.immIsMember {
+                        if nm := val.immName {
+                            if orig := val.immOrigin {
+                                ctx.setErrAt(modId, recvErrNid, sema_stmt.nonstoreBindingMsg(nm, orig, .address));
+                                return val;
+                            }
+                        }
                     }
                     if root := constantReceiverRoot(ctx, modId, nid) {
                         ctx.setErrAt(modId, recvErrNid, concat("cannot take the address of constant '", concat(root, "' for a '*T' receiver — constants are immutable (use a '=' variable or a local copy for mutable data)")));

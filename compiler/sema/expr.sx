@@ -268,7 +268,12 @@ sema_expr :: scope {
         }
         ov := lowerExpr(ctx, ce.operand, opExp) ?? return null;
         if ov.diverged or ctx.builder.isDead() { return ov; }
-        return sema_coerce.emitExplicitCast(ctx, ov, dstTy, modId, nid);
+        castErrNid := nid;
+        effDst := if ctx.irMod.types.kindOf(dstTy) == .optional then ctx.irMod.types.types.items[dstTy].elemTy else dstTy;
+        if ctx.irMod.types.kindOf(effDst) == .struct_ty and ctx.irMod.types.types.items[effDst].isInterface and ov.addrRef == null and ctx.irMod.types.kindOf(ov.ty) != .pointer {
+            castErrNid = ce.operand;
+        }
+        return sema_coerce.emitExplicitCast(ctx, ov, dstTy, modId, castErrNid);
     }
 
     // The name of `?!`'s operand when narrowing proves its innermost optional layer present.
@@ -1677,9 +1682,17 @@ sema_expr :: scope {
                 return null;
             }
             if pl.kind == .pack_val {
-                    ctx.setErrAt(modId, nid, sema_stmt.packNoRuntimeValueMsg(pl.packName));
-                    return null;
+                packErrNid := uo.operand;
+                while true {
+                    match tree.nodes.items[packErrNid].data {
+                        case .index_expr: |ix| { packErrNid = tree.indexExprs.items[ix].object; }
+                        case .field_access: |fa| { packErrNid = tree.fieldAccesses.items[fa].object; }
+                        else: break;
+                    }
                 }
+                ctx.setErrWithHelpAt(modId, packErrNid, sema_stmt.packNoRuntimeValueMsg(pl.packName), "to store runtime values, use a tuple or slice instead of a pack");
+                return null;
+            }
                 if pl.isImmutable {
                     if nm := pl.immName {
                         if orig := pl.immOrigin {
@@ -3964,6 +3977,7 @@ sema_expr :: scope {
         dest: ?sema_ctx.TargetSlot,
         modId: u32,
         nid: ast.NodeId,
+        ownerName: ?string = null,
     ) -> ?sema_ctx.ExprVal {
         tt := *ctx.irMod.types;
         nf := tt.types.items[targetTy].fields.len;
@@ -4011,7 +4025,7 @@ sema_expr :: scope {
                                 ctx.builder.store(fSlot, ctx.builder.constNull(fty), fty);
                             }
                         } else {
-                            if sema_iface.refuseOmittedField(ctx, modId, nid, targetTy, i) { return null; }
+                            if sema_iface.refuseOmittedField(ctx, modId, nid, targetTy, i, ownerName) { return null; }
                             if !sema_coerce.emitDefaultInto(ctx, fSlot, fty) { return null; }
                         }
                     }
@@ -4076,7 +4090,7 @@ sema_expr :: scope {
                             finalRefs.append(ctx.builder.constNull(fty));
                         }
                     } else {
-                        if sema_iface.refuseOmittedField(ctx, modId, nid, targetTy, i) { return null; }
+                        if sema_iface.refuseOmittedField(ctx, modId, nid, targetTy, i, ownerName) { return null; }
                         d := sema_coerce.emitDefaultValue(ctx, fty) ?? return null;
                         finalRefs.append(d);
                     }
@@ -4097,6 +4111,7 @@ sema_expr :: scope {
         dest: ?sema_ctx.TargetSlot,
         modId: u32,
         nid: ast.NodeId,
+        ownerName: ?string = null,
     ) -> ?sema_ctx.ExprVal {
         if sema_types.cursorReach(ctx, targetTy) == .owned {
             _ = sema_types.refuseCursorEscape(ctx, modId, nid, targetTy, "construct");
@@ -4216,7 +4231,7 @@ sema_expr :: scope {
             fRefs.items[dstIdx] = c.ref;
             fi += 1;
         }
-        return finishStructInit(ctx, targetTy, *fRefs, initBlock, initSelf, storage, into, null, modId, nid);
+        return finishStructInit(ctx, targetTy, *fRefs, initBlock, initSelf, storage, into, null, modId, nid, ownerName);
     }
 
     private findDeclFieldIdx :: (sTree: *ast.Ast, sd: ast.StructDecl, name: string) -> ?i64 {
@@ -4265,7 +4280,7 @@ sema_expr :: scope {
         while tpi < sd.type_params.len {
             tp := sTree.typeParams.items[sd.type_params.start + tpi];
             if tp.is_variadic or !isTypeKindBoundNode(sTree, tp.bound_type) {
-                ctx.setErrAt(modId, nid, concat("'", concat(sd.name, concat("' takes value parameter '$", concat(tp.name, "', which cannot be inferred from fields")))));
+                ctx.setErrAt(modId, nid, concat("'", concat(sd.name, concat("' takes the value parameter '$", concat(tp.name, "', which no field can infer — write the type arguments")))));
                 return null;
             }
             tpNames.append(tp.name);
@@ -5870,7 +5885,8 @@ sema_expr :: scope {
                         inits := List(ast.StructFieldInit).withCapacity(vBk.stmts.len as i64);
                         defer inits.deinit();
                         blockStmtsToFieldInits(tree, vBk, *inits);
-                        pc = lowerConcreteStructFromInits(ctx, vr.payload, inits.items, null, null, payDest, modId, nid) ?? return null;
+                        vOwner : ?string = if ctx.irMod.types.types.items[vr.payload].isAnon then concat(ctx.irMod.types.formatTypeName(vot), concat(".", vnm)) else null;
+                        pc = lowerConcreteStructFromInits(ctx, vr.payload, inits.items, null, null, payDest, modId, nid, vOwner) ?? return null;
                         if pc.diverged or ctx.builder.isDead() { return pc; }
                     } else {
                         if vBk.stmts.len != 1 {
@@ -5904,7 +5920,8 @@ sema_expr :: scope {
                         inits := List(ast.StructFieldInit).withCapacity(vBk.stmts.len as i64);
                         defer inits.deinit();
                         blockStmtsToFieldInits(tree, vBk, *inits);
-                        pv := lowerConcreteStructFromInits(ctx, vr.payload, inits.items, null, null, null, modId, nid) ?? return null;
+                        vOwner : ?string = if ctx.irMod.types.types.items[vr.payload].isAnon then concat(ctx.irMod.types.formatTypeName(vot), concat(".", vnm)) else null;
+                        pv := lowerConcreteStructFromInits(ctx, vr.payload, inits.items, null, null, null, modId, nid, vOwner) ?? return null;
                         if pv.diverged or ctx.builder.isDead() { return pv; }
                         payRef = pv.ref;
                     } else {
