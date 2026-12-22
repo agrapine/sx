@@ -1742,9 +1742,15 @@ sema_lower :: scope {
                 match cv {
                     case .bool_v: |b| {
                         if b {
+                            if eb := ie.else_branch {
+                                ctx.syms.recordUntakenBranch(pe.modId, pe.scopeId, ie.condition, "this `inline if`", eb);
+                            }
                             ctx.syms.collectNode(pe.modId, pe.scopeId, ie.then_branch);
-                        } else if eb := ie.else_branch {
-                            ctx.syms.collectNode(pe.modId, pe.scopeId, eb);
+                        } else {
+                            ctx.syms.recordUntakenBranch(pe.modId, pe.scopeId, ie.condition, "this `inline if`", ie.then_branch);
+                            if eb := ie.else_branch {
+                                ctx.syms.collectNode(pe.modId, pe.scopeId, eb);
+                            }
                         }
                         if msg := ctx.syms.errMsg {
                             ctx.setErr(msg);
@@ -1772,6 +1778,7 @@ sema_lower :: scope {
                     case .none: return .deferred;
                     else: {}
                 }
+                chosenArm : ?ast.NodeId = null;
                 ai : u32 = 0;
                 while ai < me.arms.len {
                     arm := tree.matchArms.items[me.arms.start + ai];
@@ -1784,23 +1791,32 @@ sema_lower :: scope {
                         }
                         if eq := sema_ct.comptimeValsEqual(ctx, subjVal, patVal) {
                             if eq {
-                                ctx.syms.collectNode(pe.modId, pe.scopeId, arm.body);
-                                if msg := ctx.syms.errMsg {
-                                    ctx.setErr(msg);
-                                    return .hard_err;
-                                }
-                                return .expanded;
+                                chosenArm = arm.body;
+                                break;
                             }
                         }
                     } else {
-                        ctx.syms.collectNode(pe.modId, pe.scopeId, arm.body);
-                        if msg := ctx.syms.errMsg {
-                            ctx.setErr(msg);
-                            return .hard_err;
-                        }
-                        return .expanded;
+                        chosenArm = arm.body;
+                        break;
                     }
                     ai += 1;
+                }
+                uai : u32 = 0;
+                while uai < me.arms.len {
+                    ub := tree.matchArms.items[me.arms.start + uai].body;
+                    isTaken := false;
+                    if tb := chosenArm { isTaken = tb == ub; }
+                    if !isTaken {
+                        ctx.syms.recordUntakenBranch(pe.modId, pe.scopeId, pe.nodeId, "this `inline match`", ub);
+                    }
+                    uai += 1;
+                }
+                if b := chosenArm {
+                    ctx.syms.collectNode(pe.modId, pe.scopeId, b);
+                    if msg := ctx.syms.errMsg {
+                        ctx.setErr(msg);
+                        return .hard_err;
+                    }
                 }
                 return .expanded;
             }
@@ -2466,7 +2482,9 @@ sema_lower :: scope {
                 }
                 case .deferred: {
                     if msg := ctx.errorText() {
-                        if savedErr.* == null { savedErr.* = msg; }
+                        if !slice.startsWith(msg, "error: cannot evaluate checked interface cast during module-scope expansion") and !slice.startsWith(msg, "cannot evaluate checked interface cast during module-scope expansion") {
+                            if savedErr.* == null { savedErr.* = msg; }
+                        }
                         ctx.errMsg = null;
                         ctxDirty.* = true;
                     }
@@ -2610,7 +2628,8 @@ sema_lower :: scope {
                 }
                 openImplKeys.slots.deinit();
                 if msg := savedErr {
-                    return msg;
+                    committed.setBareErr(msg);
+                    committed.keepErr();
                 }
                 pe := syms.pendingExpansions.items[0];
                 peTree := expCtx.treeOf(pe.modId);
@@ -2627,21 +2646,30 @@ sema_lower :: scope {
                     else: {}
                 }
                 if hasPendingImpl or hasPendingCtxExt or isNameDeadlock {
-                    expCtx.setErrAt(pe.modId, pe.nodeId, "expansion deadlock: pending module-scope expansion depends on unresolved declarations");
+                    if savedErr == null {
+                        committed.setErrAt(pe.modId, pe.nodeId, "expansion deadlock: pending module-scope expansion depends on unresolved declarations");
+                        committed.keepErr();
+                    }
                 } else {
                     match peTree.nodes.items[pe.nodeId].data {
                         case .if_expr: |idx| {
-                            expCtx.setErrAt(pe.modId, peTree.ifExprs.items[idx].condition, "cannot evaluate this module-scope `inline if` condition; it must fold to a compile-time constant");
+                            committed.setErrAt(pe.modId, peTree.ifExprs.items[idx].condition, "cannot evaluate this module-scope `inline if` condition; it must fold to a compile-time constant");
+                            committed.keepErr();
                         }
                         case .match_expr: |idx| {
-                            expCtx.setErrAt(pe.modId, peTree.matchExprs.items[idx].subject, "cannot evaluate this module-scope `inline match` subject; it must fold to an integer, bool, enum constant or `@host` fact");
+                            committed.setErrAt(pe.modId, peTree.matchExprs.items[idx].subject, "cannot evaluate this module-scope `inline match` subject; it must fold to an integer, bool, enum constant or `@host` fact");
+                            committed.keepErr();
                         }
                         else: {
-                            expCtx.setErrAt(pe.modId, pe.nodeId, "unresolved compile-time condition in module-scope inline expansion");
+                            if savedErr == null {
+                                committed.setErrAt(pe.modId, pe.nodeId, "unresolved compile-time condition in module-scope inline expansion");
+                                committed.keepErr();
+                            }
                         }
                     }
                 }
-                return expCtx.errorText();
+                syms.pendingExpansions.clear();
+                return null;
             }
             openImplKeys.slots.deinit();
             if msg := savedErr {
@@ -2752,13 +2780,14 @@ sema_lower :: scope {
         ctx.* = sema_ctx.SemaCtx.init(g, syms, irMod);
         ski : i64 = 0;
         while ski < syms.keptErrs.len {
-            ctx.keptErrs.append(sema_ctx.KeptErr{ text = syms.keptErrs.items[ski] });
+            ctx.keptErrs.append(sema_ctx.KeptErr{ order = ctx.takeErrOrder(), text = syms.keptErrs.items[ski] });
             ski += 1;
         }
         if syms.keptErrs.len > 0 { ctx.keptOtherError = true; }
         cki : i64 = 0;
         while cki < committedCtx.keptErrs.len {
-            ctx.keptErrs.append(committedCtx.keptErrs.items[cki]);
+            ke := committedCtx.keptErrs.items[cki];
+            ctx.keptErrs.append(sema_ctx.KeptErr{ order = ctx.takeErrOrder(), text = ke.text, bare = ke.bare });
             cki += 1;
         }
         if committedCtx.keptOtherError { ctx.keptOtherError = true; }
@@ -2812,6 +2841,67 @@ sema_lower :: scope {
 
         sema_ffi.registerAllRuntimeClasses(ctx);
         ctx.keepErr();
+
+        imi : i64 = 0;
+        while imi < syms.impls.len {
+            imp := syms.impls.items[imi];
+            if !g.isStdlibModule(imp.modId) and imp.headName.len > 0 and imp.headName[0] != '@' {
+                if hd := sema_types.resolveDeclName(ctx, imp.scopeId, imp.headName, true) {
+                    if pFd := sema_types.followDeclAlias(ctx, hd) {
+                        if pFd.kind == .interface_d {
+                            pTree := ctx.treeOf(pFd.modId);
+                            match pTree.nodes.items[pFd.nodeId].data {
+                                case .interface_decl: |pdIdx| {
+                                    pd := pTree.interfaceDecls.items[pdIdx];
+                                    if pd.type_params.len == 0 {
+                                        impTree := ctx.treeOf(imp.modId);
+                                        match impTree.nodes.items[imp.nodeId].data {
+                                            case .impl_block: |ibIdx| {
+                                                ib := impTree.implBlocks.items[ibIdx];
+                                                mi : u32 = 0;
+                                                while mi < ib.methods.len {
+                                                    mNode := impTree.nodeIds.items[ib.methods.start + mi];
+                                                    match impTree.nodes.items[mNode].data {
+                                                        case .fn_decl: |fIdx| {
+                                                            mfd := impTree.fnDecls.items[fIdx];
+                                                            rmi : u32 = 0;
+                                                            while rmi < pd.methods.len {
+                                                                rm := pTree.requiredMethods.items[pd.methods.start + rmi];
+                                                                if slice.equal(rm.name, mfd.name) {
+                                                                    if rm.param_defaults.len > 0 {
+                                                                        pi : u32 = 1;
+                                                                        while pi < mfd.params.len {
+                                                                            mp := impTree.params.items[mfd.params.start + pi];
+                                                                            if mp.default_expr != null {
+                                                                                ctx.setErrAtSpan(imp.modId, mp.name_span, concat("a parameter default belongs to the declaration of '", concat(mfd.name, "', not to an impl")));
+                                                                                ctx.keepErr();
+                                                                            }
+                                                                            pi += 1;
+                                                                        }
+                                                                    }
+                                                                    break;
+                                                                }
+                                                                rmi += 1;
+                                                            }
+                                                        }
+                                                        else: {}
+                                                    }
+                                                    mi += 1;
+                                                }
+                                            }
+                                            else: {}
+                                        }
+                                    }
+                                }
+                                else: {}
+                            }
+                        }
+                    }
+                }
+                ctx.errMsg = null;
+            }
+            imi += 1;
+        }
 
         sci = 0;
         while sci < syms.scopes.len {

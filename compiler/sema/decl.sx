@@ -4493,9 +4493,9 @@ sema_decl :: scope {
         return fid;
     }
 
-    ensureFunction :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, fnNodeId: ast.NodeId, subst: *sema_ctx.TypeSubst, overrideName: ?string) -> ?u32 {
+    ensureFunction :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, fnNodeId: ast.NodeId, subst: *sema_ctx.TypeSubst, overrideName: ?string, diagNameOverride: ?string = null) -> ?u32 {
         noPack : [0]u32 = .[];
-        return ensureFunctionWithPack(ctx, modId, scopeId, fnNodeId, subst, noPack[0..0], overrideName, null);
+        return ensureFunctionWithPack(ctx, modId, scopeId, fnNodeId, subst, noPack[0..0], overrideName, null, diagNameOverride);
     }
 
     private DeclaredFn :: struct {
@@ -5115,7 +5115,7 @@ sema_decl :: scope {
         return DeclaredFn{ fid = fid, packStartRef = packStartRef, isMain = isMain, retTyPending = retTyPending, retIsGeneric = retIsGeneric };
     }
 
-    ensureFunctionWithPack :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, fnNodeId: ast.NodeId, subst: *sema_ctx.TypeSubst, packArgTys: []u32, overrideName: ?string, call: ?sema_ctx.SourceSite) -> ?u32 {
+    ensureFunctionWithPack :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, fnNodeId: ast.NodeId, subst: *sema_ctx.TypeSubst, packArgTys: []u32, overrideName: ?string, call: ?sema_ctx.SourceSite, diagNameOverride: ?string = null) -> ?u32 {
         key := buildSubstKey(ctx, modId, fnNodeId, subst, packArgTys);
         if existing := ctx.funcByKey.get(key) {
             return existing;
@@ -5157,6 +5157,9 @@ sema_decl :: scope {
 
         comptimeOnly := ctx.lowersComptimeOnly();
         decl := declareSpecializedFunction(ctx, modId, scopeId, fnNodeId, fd, subst, packArgTys, overrideName, key) ?? return null;
+        if dn := diagNameOverride {
+            ctx.funcs.items[decl.fid].diagName = dn;
+        }
         ctx.funcs.items[decl.fid].comptimeOnly = comptimeOnly;
         if ctx.fnState.active and subst.selfType != null and packArgTys.len == 0 {
             hasCtVal := false;
@@ -7833,17 +7836,35 @@ sema_decl :: scope {
                         }
                         case .struct_literal: |slIdx| {
                             sl := tree.structLiterals.items[slIdx];
+                            slTyOpt : ?u32 = null;
                             if te := sl.type_expr {
-                                match tree.nodes.items[te].data {
-                                    case .field_access: |faIdx| {
-                                        _ = sema_types.resolveConcreteType(ctx, modId, scopeId, tree.fieldAccesses.items[faIdx].object, *emptySub);
-                                    }
-                                    else: {
-                                        _ = sema_types.resolveConcreteType(ctx, modId, scopeId, te, *emptySub);
+                                slTyOpt = sema_types.resolveConcreteType(ctx, modId, scopeId, te, *emptySub);
+                                if slTyOpt == null and !ctx.hasErr() {
+                                    match tree.nodes.items[te].data {
+                                        case .field_access: |faIdx| {
+                                            _ = sema_types.resolveConcreteType(ctx, modId, scopeId, tree.fieldAccesses.items[faIdx].object, *emptySub);
+                                        }
+                                        else: {}
                                     }
                                 }
                             } else if sn := sl.struct_name {
                                 _ = sema_types.resolveDeclName(ctx, scopeId, sn, true);
+                            }
+                            if slTy := slTyOpt {
+                                if ctx.irMod.types.kindOf(slTy) == .struct_ty {
+                                    ii : u32 = 0;
+                                    while ii < sl.field_inits.len {
+                                        fin := tree.fieldInits.items[sl.field_inits.start + ii];
+                                        if fnm := fin.name {
+                                            if fIdx := sema_types.findStructField(*ctx.irMod.types, slTy, fnm) {
+                                                if sema_types.diagPrivateFieldName(ctx, slTy, fIdx, modId, fin.value) {
+                                                    ctx.keepErr();
+                                                }
+                                            }
+                                        }
+                                        ii += 1;
+                                    }
+                                }
                             }
                         }
                         case .juxtaposition: |jIdx| {
@@ -7856,12 +7877,47 @@ sema_decl :: scope {
                                     else: {}
                                 }
                             } else {
-                                match tree.nodes.items[jux.expr].data {
-                                    case .field_access: |faIdx| {
-                                        _ = sema_types.resolveConcreteType(ctx, modId, scopeId, tree.fieldAccesses.items[faIdx].object, *emptySub);
+                                jTyOpt := sema_types.resolveConcreteType(ctx, modId, scopeId, jux.expr, *emptySub);
+                                if jTyOpt == null and !ctx.hasErr() {
+                                    match tree.nodes.items[jux.expr].data {
+                                        case .field_access: |faIdx| {
+                                            _ = sema_types.resolveConcreteType(ctx, modId, scopeId, tree.fieldAccesses.items[faIdx].object, *emptySub);
+                                        }
+                                        else: {}
                                     }
-                                    else: {
-                                        _ = sema_types.resolveConcreteType(ctx, modId, scopeId, jux.expr, *emptySub);
+                                }
+                                if jTy := jTyOpt {
+                                    if ctx.irMod.types.kindOf(jTy) == .struct_ty {
+                                        match tree.nodes.items[jux.block].data {
+                                            case .block: |bIdx| {
+                                                bk := tree.blocks.items[bIdx];
+                                                si : u32 = 0;
+                                                while si < bk.stmts.len {
+                                                    sn := tree.nodeIds.items[bk.stmts.start + si];
+                                                    match tree.nodes.items[sn].data {
+                                                        case .assignment: |aIdx| {
+                                                            asg := tree.assignments.items[aIdx];
+                                                            if asg.op == .assign {
+                                                                match tree.nodes.items[asg.target].data {
+                                                                    case .identifier: |idIdx| {
+                                                                        fnm := tree.identifiers.items[idIdx].name;
+                                                                        if fIdx := sema_types.findStructField(*ctx.irMod.types, jTy, fnm) {
+                                                                            if sema_types.diagPrivateFieldName(ctx, jTy, fIdx, modId, asg.value) {
+                                                                                ctx.keepErr();
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    else: {}
+                                                                }
+                                                            }
+                                                        }
+                                                        else: {}
+                                                    }
+                                                    si += 1;
+                                                }
+                                            }
+                                            else: {}
+                                        }
                                     }
                                 }
                             }

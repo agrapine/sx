@@ -107,6 +107,9 @@ sema_call :: scope {
                     ctx.setErrAt(modId, ca.callee, concat("a nested function cannot reference the enclosing local '", concat(nm, concat("' — only a closure reaches it, by naming it in its env (`|…|_{ ", concat(nm, concat(" = ", concat(nm, " } ...`)")))))));
                     return null;
                 }
+                if sema_types.diagnoseUntakenBranch(ctx, modId, scopeId, ca.callee, nm, false) {
+                    return null;
+                }
                 match sema_types.outOfView(ctx, modId, nm, true) {
                     case .declared_c: ctx.setErrAt(modId, ca.callee, concat("C function '", concat(nm, "' not visible; add @import for the module that declares it")));
                     case .declared: ctx.setErrAt(modId, ca.callee, concat("'", concat(nm, "' is not visible; @import the module that declares it")));
@@ -4851,7 +4854,7 @@ sema_call :: scope {
         }
     }
 
-    private lowerPrintOrFormat :: (ctx: *sema_ctx.SemaCtx, isFormat: bool, argsRange: ast.SliceRange, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
+    private lowerPrintOrFormat :: (ctx: *sema_ctx.SemaCtx, isFormat: bool, argsRange: ast.SliceRange, modId: u32, nid: ast.NodeId, fmtFallbackOut: ?*bool = null) -> ?sema_ctx.ExprVal {
         scopeId := ctx.fnState.scopeId;
         tree := ctx.treeOf(modId);
         if argsRange.len == 0 {
@@ -4872,35 +4875,56 @@ sema_call :: scope {
         argTys := List(u32).withCapacity((argsRange.len as i64) - 1);
         defer argRefs.deinit();
         defer argTys.deinit();
+        anyArgErr := false;
         ai : u32 = 1;
         while ai < argsRange.len {
             aNode := tree.nodeIds.items[argsRange.start + ai];
             match tree.nodes.items[aNode].data {
                 case .spread_expr: |inner| {
-                    sv := sema_expr.lowerExpr(ctx, inner, null) ?? return null;
-                    if sv.diverged or ctx.builder.isDead() { return sv; }
-                    svKind := ctx.irMod.types.kindOf(sv.ty);
-                    if svKind != .struct_ty and svKind != .array {
-                        ctx.setErrAt(modId, aNode, "spread argument expects a struct, an array or a pack");
-                        return null;
-                    }
-                    elems := spreadElements(ctx, sv);
-                    defer elems.deinit();
-                    ei : i64 = 0;
-                    while ei < elems.len {
-                        argRefs.append(elems.items[ei].ref);
-                        argTys.append(elems.items[ei].ty);
-                        ei += 1;
+                    if sv := sema_expr.lowerExpr(ctx, inner, null) {
+                        if sv.diverged or ctx.builder.isDead() { return sv; }
+                        svKind := ctx.irMod.types.kindOf(sv.ty);
+                        if svKind != .struct_ty and svKind != .array {
+                            ctx.setErrAt(modId, aNode, "spread argument expects a struct, an array or a pack");
+                            if !ctx.keepingBody() { return null; }
+                            ctx.keepErr();
+                            anyArgErr = true;
+                        } else {
+                            elems := spreadElements(ctx, sv);
+                            defer elems.deinit();
+                            ei : i64 = 0;
+                            while ei < elems.len {
+                                argRefs.append(elems.items[ei].ref);
+                                argTys.append(elems.items[ei].ty);
+                                ei += 1;
+                            }
+                        }
+                    } else {
+                        if !ctx.keepingBody() { return null; }
+                        if ctx.fnState.poisonHit { ctx.errMsg = null; ctx.fnState.poisonHit = false; } else { ctx.keepErr(); }
+                        anyArgErr = true;
                     }
                 }
                 else: {
-                    av := sema_expr.lowerExpr(ctx, aNode, null) ?? return null;
-                    if av.diverged or ctx.builder.isDead() { return av; }
-                    argRefs.append(av.ref);
-                    argTys.append(av.ty);
+                    if av := sema_expr.lowerExpr(ctx, aNode, null) {
+                        if av.diverged or ctx.builder.isDead() { return av; }
+                        argRefs.append(av.ref);
+                        argTys.append(av.ty);
+                    } else {
+                        if !ctx.keepingBody() { return null; }
+                        if ctx.fnState.poisonHit { ctx.errMsg = null; ctx.fnState.poisonHit = false; } else { ctx.keepErr(); }
+                        anyArgErr = true;
+                    }
                 }
             }
             ai += 1;
+        }
+        if anyArgErr { return null; }
+        if fb := fmtFallbackOut {
+            if sema_fmt.hasFormatError(ctx, fmtStr, argTys.items) {
+                fb.* = true;
+                return null;
+            }
         }
         return sema_fmt.emitFormatCall(ctx, isFormat, fmtStr, argRefs.items, argTys.items);
     }
@@ -5609,6 +5633,7 @@ sema_call :: scope {
                     }
                 }
                 if isCallableField {
+                    if sema_types.diagPrivateFieldName(ctx, baseTy, fIdx as u32, modId, calleeNid) { return null; }
                     recvAddr : ?u32 = if ctx.irMod.types.kindOf(recvVal.ty) == .pointer then recvVal.ref else recvVal.addrRef;
                     if a := recvAddr {
                         pF := ctx.irMod.types.pointerTo(fty);
@@ -5656,6 +5681,9 @@ sema_call :: scope {
                     return null;
                 }
             }
+        }
+        if sema_types.diagnoseUntakenBranch(ctx, modId, scopeId, calleeNid, fa.field, true) {
+            return null;
         }
         ctx.setErrAt(modId, calleeNid, sema_expr.unresolvedNameMsg(ctx, modId, fa.field));
         return null;
@@ -5788,8 +5816,18 @@ sema_call :: scope {
             }
             fModPath := ctx.graph.modules.items[fd.modId].path;
             if slice.endsWith(fModPath, "/fmt.sx") {
-                if slice.equal(fd.name, "print") { return lowerPrintOrFormat(ctx, false, argsRange, modId, nid); }
-                if slice.equal(fd.name, "format") { return lowerPrintOrFormat(ctx, true, argsRange, modId, nid); }
+                if slice.equal(fd.name, "print") {
+                    wantFallback := false;
+                    if res := lowerPrintOrFormat(ctx, false, argsRange, modId, nid, *wantFallback) { return res; }
+                    if !wantFallback { return null; }
+                    return invokeAstFn(ctx, fd.modId, fd.scopeId, fd.nodeId, baseSubst, argsRange, recvOpt, modId, nid);
+                }
+                if slice.equal(fd.name, "format") {
+                    wantFallback := false;
+                    if res := lowerPrintOrFormat(ctx, true, argsRange, modId, nid, *wantFallback) { return res; }
+                    if !wantFallback { return null; }
+                    return invokeAstFn(ctx, fd.modId, fd.scopeId, fd.nodeId, baseSubst, argsRange, recvOpt, modId, nid);
+                }
             }
             if ctx.isStdModulePath(fd.modId, "modules/std/mem.sx") and slice.equal(fd.name, "closure") and recvOpt == null {
                 return sema_closure.lowerMemClosure(ctx, argsRange, modId, nid);

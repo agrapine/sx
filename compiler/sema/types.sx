@@ -932,7 +932,7 @@ sema_types :: scope {
         si : i64 = 0;
         while si < ctx.syms.scopes.len {
             sc : *symbols.ScopeRec = *ctx.syms.scopes.items[si];
-            if sc.parentScope == null and sc.modId != modId and !ctx.graph.isLibraryModule(sc.modId) {
+            if !ctx.graph.isLibraryModule(sc.modId) and (sc.modId != modId or (fnOnly and sc.parentScope != null)) and (sc.parentScope == null or fnOnly) {
                 if idx := sc.byName.get(name) {
                     e := sc.entries.items[idx];
                     k := e.kind;
@@ -1569,6 +1569,7 @@ sema_types :: scope {
                             if fIdx := findStructField(*ctx.irMod.types, stid, fa.field) {
                                 if isStructFieldPrivate(ctx, stid, fIdx, modId) {
                                     ctx.setErrAt(modId, nid, concat("field '", concat(fa.field, "' is private to its declaring file")));
+                                    ctx.lastErrWasPrivateField = true;
                                     return null;
                                 }
                             }
@@ -1604,6 +1605,7 @@ sema_types :: scope {
                             if fIdx := findStructField(*ctx.irMod.types, stid, fa.field) {
                                 if isStructFieldPrivate(ctx, stid, fIdx, modId) {
                                     ctx.setErrAt(modId, nid, concat("field '", concat(fa.field, "' is private to its declaring file")));
+                                    ctx.lastErrWasPrivateField = true;
                                     return null;
                                 }
                             }
@@ -6358,7 +6360,14 @@ sema_types :: scope {
                 };
                 el := resolveConcreteType(ctx, modId, scopeId, at.element_type, subst) ?? return .not_found;
                 if !validateTerminator(ctx, modId, nid, el, at.sentinel) { return .not_found; }
+                ctx.lastErrWasPrivateField = false;
                 lenVal := evalTypeInt(ctx, modId, scopeId, lenNode, subst) ?? {
+                    if ctx.lastErrWasPrivateField {
+                        ctx.lastErrWasPrivateField = false;
+                        ctx.keepErr();
+                        ctx.setErrAt(modId, lenNode, "array dimension must be a compile-time integer constant");
+                        return .not_found;
+                    }
                     if !ctx.hasErr() {
                         fcv := sema_ct.evalConst(ctx, modId, scopeId, lenNode, subst);
                         match fcv {
@@ -7103,6 +7112,10 @@ sema_types :: scope {
     }
 
     appendDiagnosticTypeName :: (ctx: *sema_ctx.SemaCtx, buf: *List(u8), tid: u32) {
+        if dn := ctx.getDiagTypeName(tid) {
+            ir_types.appendStr(buf, dn);
+            return;
+        }
         tt := *ctx.irMod.types;
         if name := ir_types.builtinTypeName(tid) {
             ir_types.appendStr(buf, name);
@@ -7468,6 +7481,90 @@ sema_types :: scope {
             i += 1;
         }
         return null;
+    }
+
+    countErrorTagMatches :: (ctx: *sema_ctx.SemaCtx, errTy: u32, name: string) -> i64 {
+        meta : *ir_types.TypeMeta = *ctx.irMod.types.meta.items[errTy];
+        cnt : i64 = 0;
+        i : i64 = 0;
+        while i < meta.errorTags.len {
+            tagId := meta.errorTags.items[i];
+            if slice.equal(ctx.irMod.types.errorTags.items[tagId].name, name) {
+                cnt += 1;
+            }
+            i += 1;
+        }
+        return cnt;
+    }
+
+    private findDeclInUntakenBody :: (tree: *ast.Ast, bodyNid: ast.NodeId, name: string, dotCallOnly: bool) -> ?ast.NodeId {
+        match tree.nodes.items[bodyNid].data {
+            case .block: |bIdx| {
+                bk := tree.blocks.items[bIdx];
+                si : u32 = 0;
+                while si < bk.stmts.len {
+                    if hit := findDeclInUntakenBody(tree, tree.nodeIds.items[bk.stmts.start + si], name, dotCallOnly) {
+                        return hit;
+                    }
+                    si += 1;
+                }
+                return null;
+            }
+            case .fn_decl: |fIdx| {
+                fd := tree.fnDecls.items[fIdx];
+                if slice.equal(fd.name, name) and (!dotCallOnly or fd.is_ufcs) {
+                    return bodyNid;
+                }
+                return null;
+            }
+            case .const_decl: |cIdx| {
+                if !dotCallOnly and slice.equal(tree.constDecls.items[cIdx].name, name) { return bodyNid; }
+                return null;
+            }
+            case .var_decl: |vIdx| {
+                if !dotCallOnly and slice.equal(tree.varDecls.items[vIdx].name, name) { return bodyNid; }
+                return null;
+            }
+            case .struct_decl: |sIdx| {
+                if !dotCallOnly and slice.equal(tree.structDecls.items[sIdx].name, name) { return bodyNid; }
+                return null;
+            }
+            case .enum_decl: |eIdx| {
+                if !dotCallOnly and slice.equal(tree.enumDecls.items[eIdx].name, name) { return bodyNid; }
+                return null;
+            }
+            case .union_decl: |uIdx| {
+                if !dotCallOnly and slice.equal(tree.unionDecls.items[uIdx].name, name) { return bodyNid; }
+                return null;
+            }
+            case .error_set_decl: |esIdx| {
+                if !dotCallOnly and slice.equal(tree.errorSetDecls.items[esIdx].name, name) { return bodyNid; }
+                return null;
+            }
+            case .interface_decl: |iIdx| {
+                if !dotCallOnly and slice.equal(tree.interfaceDecls.items[iIdx].name, name) { return bodyNid; }
+                return null;
+            }
+            else: return null;
+        }
+    }
+
+    diagnoseUntakenBranch :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, name: string, dotCallOnly: bool) -> bool {
+        bi : i64 = 0;
+        while bi < ctx.syms.untakenBranches.len {
+            ub := ctx.syms.untakenBranches.items[bi];
+            if ub.modId == modId or ub.scopeId == scopeId {
+                uTree := ctx.treeOf(ub.modId);
+                if dNode := findDeclInUntakenBody(uTree, ub.bodyNode, name, dotCallOnly) {
+                    ctx.setErrAt(modId, nid, concat("'", concat(name, "' is declared only in a branch that is not taken")));
+                    ctx.appendNoteAt(ub.modId, ub.spanNode, concat(ub.what, " does not take that branch"));
+                    ctx.appendNoteAt(ub.modId, dNode, concat("'", concat(name, "' is declared here")));
+                    return true;
+                }
+            }
+            bi += 1;
+        }
+        return false;
     }
 
     findErrorTag :: (ctx: *sema_ctx.SemaCtx, errTy: u32, name: string) -> ?u32 {
