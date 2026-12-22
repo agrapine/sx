@@ -1161,7 +1161,18 @@ sema_coerce :: scope {
             if sema_open_set.declaresMembership(ctx, val.ty, targetTy) {
                 return sema_open_set.coerceMemberToSet(ctx, val.ref, val.ty, targetTy);
             }
-            sema_open_set.refuseNonMember(ctx, val.ty, targetTy, modId, nid);
+            match site {
+                case .initializer: |init| {
+                    if !ctx.keptOtherError {
+                        sema_open_set.refuseVarInitNonMember(ctx, init.name, val.ty, targetTy, modId, nid);
+                    } else {
+                        sema_open_set.refuseNonMember(ctx, val.ty, targetTy, modId, init.decl);
+                    }
+                }
+                else: {
+                    sema_open_set.refuseNonMember(ctx, val.ty, targetTy, modId, nid);
+                }
+            }
             return null;
         }
         if sema_open_set.isOpenSet(ctx, val.ty) and !(tk == .struct_ty and tt.types.items[targetTy].isInterface) {
@@ -1201,7 +1212,12 @@ sema_coerce :: scope {
                     return null;
                 }
                 if canErase {
-                    if res := emitInterfaceHandle(ctx, targetTy, concreteTy, ctxPtr, modId, nid) {
+                    errNid := nid;
+                    match site {
+                        case .initializer: |init| { errNid = init.decl; }
+                        else: {}
+                    }
+                    if res := emitInterfaceHandle(ctx, targetTy, concreteTy, ctxPtr, modId, errNid) {
                         return sema_ctx.ExprVal{ ref = res, ty = targetTy };
                     }
                     if ctx.hasErr() { return null; }
@@ -1234,7 +1250,14 @@ sema_coerce :: scope {
                         } else if a := val.addrRef {
                             ctxPtr = ctx.builder.conv(.bitcast, a, tt.pointerTo(val.ty), pVoid);
                         } else {
-                            ctx.setErrAt(modId, nid, concat("cannot borrow a temporary into a '", concat(tt.formatTypeName(targetTy), "' view")));
+                            match site {
+                                case .initializer: |init| {
+                                    ctx.setErrAt(modId, nid, concat("cannot initialize '", concat(init.name, concat("' of type '", concat(sema_types.diagnosticTypeName(ctx, targetTy), concat("' from a '", concat(sema_types.diagnosticTypeName(ctx, val.ty), concat("' rvalue — an rvalue has no durable storage to borrow; bind it to a local first, or erase to an owned '", concat(sema_types.diagnosticTypeName(ctx, ifaceTy), "' value")))))))));
+                                }
+                                else: {
+                                    ctx.setErrAt(modId, nid, concat("cannot pass a '", concat(sema_types.diagnosticTypeName(ctx, val.ty), concat("' value where '", concat(sema_types.diagnosticTypeName(ctx, targetTy), "' is expected — a value has no durable storage to borrow; pass an addressable lvalue (or a pointer to one)")))));
+                                }
+                            }
                             return null;
                         }
                         if canView {
@@ -2085,6 +2108,29 @@ sema_coerce :: scope {
             ctx.setErrAt(modId, nid, concat("'as?' asks an erased value ('any', an interface value or an open set value), and '", concat(tt.formatTypeName(ov.ty), "' is not one — convert it with 'as'")));
             return null;
         }
+        if recvIsOpenSet {
+            tree := ctx.treeOf(modId);
+            match tree.nodes.items[ce.type_expr].data {
+                case .type_expr: |teIdx| {
+                    tnm := tree.typeExprs.items[teIdx].name;
+                    if !slice.contains(tnm, '.') {
+                        match ctx.syms.lookupResDomain(scopeId, tnm, .type_only) {
+                            case .ambiguous: |_| {
+                                ctx.setErrWithHelpAt(
+                                    modId,
+                                    ce.type_expr,
+                                    concat("'", concat(tnm, "' is declared by more than one module here")),
+                                    concat("name the one this asks about through the module that declares it ('pkg.", concat(tnm, "')")),
+                                );
+                                return null;
+                            }
+                            else: {}
+                        }
+                    }
+                }
+                else: {}
+            }
+        }
         dstTy := sema_types.resolveConcreteType(ctx, modId, scopeId, ce.type_expr, *ctx.fnState.subst) ?? {
             if !ctx.hasErr() { ctx.setErrAt(modId, ce.type_expr, sema_types.unresolvedTypeNameMsg(ctx, modId, scopeId, ce.type_expr, *ctx.fnState.subst) ?? "unresolved cast target type"); }
             return null;
@@ -2097,7 +2143,7 @@ sema_coerce :: scope {
 
         if fk == .any_ty {
             if tk == .struct_ty and tt.types.items[dstTy].isInterface {
-                ctx.setErrAt(modId, nid, concat("an 'any' value's type tag is always a concrete type — it never holds an erased '", concat(tt.formatTypeName(dstTy), "'")));
+                ctx.setErrAt(modId, nid, concat("an 'any' value's type tag is always a concrete type — it never holds an erased '", concat(sema_types.diagnosticTypeName(ctx, dstTy), "', so this assertion can never succeed; ask for the concrete type instead ('av as? T') or switch on the tag ('match av { case T: … }')")));
                 return null;
             }
             if sema_open_set.isOpenSet(ctx, dstTy) {
@@ -2259,7 +2305,7 @@ sema_coerce :: scope {
         }
     }
 
-    emitExplicitCast :: (ctx: *sema_ctx.SemaCtx, val: sema_ctx.ExprVal, targetTy: u32, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
+    emitExplicitCast :: (ctx: *sema_ctx.SemaCtx, val: sema_ctx.ExprVal, targetTy: u32, modId: u32, nid: ast.NodeId, isXx: bool = false, throughOptional: bool = false) -> ?sema_ctx.ExprVal {
         if val.diverged { return val; }
         tt := *ctx.irMod.types;
         if sema_types.sameType(tt, val.ty, targetTy) {
@@ -2292,7 +2338,7 @@ sema_coerce :: scope {
                         unw.addrRef = ctx.builder.conv(.bitcast, a, tt.pointerTo(val.ty), tt.pointerTo(srcChild));
                     }
                 }
-                coercedInner := emitExplicitCast(ctx, unw, childTy, modId, nid) ?? return null;
+                coercedInner := emitExplicitCast(ctx, unw, childTy, modId, nid, isXx, true) ?? return null;
                 wrapped := ctx.builder.optionalWrap(targetTy, coercedInner.ref);
                 pArgs : [1]u32 = .[ wrapped ];
                 ctx.builder.br(mergeBlk, pArgs[0..1]);
@@ -2305,7 +2351,7 @@ sema_coerce :: scope {
                 ctx.builder.switchToBlock(mergeBlk);
                 return sema_ctx.ExprVal{ ref = ctx.builder.blockParam(targetTy, mergeBlk, 0), ty = targetTy };
             }
-            inner := emitExplicitCast(ctx, val, childTy, modId, nid) ?? return null;
+            inner := emitExplicitCast(ctx, val, childTy, modId, nid, isXx, true) ?? return null;
             wrapped := ctx.builder.optionalWrap(targetTy, inner.ref);
             return sema_ctx.ExprVal{ ref = wrapped, ty = targetTy };
         }
@@ -2318,7 +2364,14 @@ sema_coerce :: scope {
                 fs : [2]u32 = .[ dataRef, tidRef ];
                 return sema_ctx.ExprVal{ ref = ctx.builder.structInit(targetTy, fs[0..2]), ty = targetTy };
             }
-            ctx.setErrAt(modId, nid, concat("'as' does not read an 'any' — ask it with 'as? ", concat(tt.formatTypeName(targetTy), "'")));
+            dstName := sema_types.diagnosticTypeName(ctx, targetTy);
+            if isXx {
+                ctx.setErrAt(modId, nid, concat("'xx' does not read a boxed value: 'av as? ", concat(dstName, concat("' asks it, '@unbox(", concat(dstName, ", av)' reads it unchecked")))));
+            } else if throughOptional {
+                ctx.setErrAt(modId, nid, concat("'as' does not read an 'any' — unwrap it and ask it with 'as? ", concat(dstName, "'")));
+            } else {
+                ctx.setErrAt(modId, nid, concat("'as' does not read an 'any' — ask it with 'as? ", concat(dstName, "'")));
+            }
             return null;
         }
         if fk == .struct_ty and tt.types.items[val.ty].isInterface {
@@ -2336,11 +2389,24 @@ sema_coerce :: scope {
                 fs : [2]u32 = .[ ctxPtr, tidRef ];
                 return sema_ctx.ExprVal{ ref = ctx.builder.structInit(targetTy, fs[0..2]), ty = targetTy };
             }
+            dstName := sema_types.diagnosticTypeName(ctx, targetTy);
             if tk == .struct_ty and tt.types.items[targetTy].isInterface {
-                ctx.setErrAt(modId, nid, concat("an interface value re-erases through a run-time lookup — ask it with 'as? ", concat(tt.formatTypeName(targetTy), "'")));
+                if isXx {
+                    ctx.setErrAt(modId, nid, concat("an interface value re-erases only through the query 'p as? ", concat(dstName, "'")));
+                } else if throughOptional {
+                    ctx.setErrAt(modId, nid, concat("an interface value re-erases through a run-time lookup — unwrap it and ask it with 'as? ", concat(dstName, "'")));
+                } else {
+                    ctx.setErrAt(modId, nid, concat("an interface value re-erases through a run-time lookup — ask it with 'as? ", concat(dstName, "'")));
+                }
                 return null;
             }
-            ctx.setErrAt(modId, nid, concat("'as' cannot check which concrete type an interface value holds — ask it with 'as? ", concat(tt.formatTypeName(targetTy), "'")));
+            if isXx {
+                ctx.setErrAt(modId, nid, concat("'xx' cannot check which concrete type an interface value holds — ask it with 'as? ", concat(dstName, "', or take the raw ctx with 'as *void'")));
+            } else if throughOptional {
+                ctx.setErrAt(modId, nid, concat("'as' cannot check which concrete type an interface value holds — unwrap it and ask it with 'as? ", concat(dstName, "'")));
+            } else {
+                ctx.setErrAt(modId, nid, concat("'as' cannot check which concrete type an interface value holds — ask it with 'as? ", concat(dstName, "'")));
+            }
             return null;
         }
         if sema_open_set.isOpenSet(ctx, targetTy) {
@@ -2359,6 +2425,10 @@ sema_coerce :: scope {
                 return sema_open_set.openSetAnyView(ctx, val);
             }
             if sema_open_set.declaresMembership(ctx, targetTy, val.ty) {
+                if throughOptional and !isXx {
+                    ctx.setErrAt(modId, nid, concat("'as' cannot check which member an open set value carries — unwrap it and ask it with 'as? ", concat(sema_types.diagnosticTypeName(ctx, targetTy), "'")));
+                    return null;
+                }
                 sema_open_set.refuseUntemperedDowncast(ctx, val.ty, targetTy, modId, nid);
                 return null;
             }

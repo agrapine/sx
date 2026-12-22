@@ -658,7 +658,8 @@ sema_expr :: scope {
                     tt := *ctx.irMod.types;
                     ek := tt.kindOf(et);
                     if et != ir_types.TYPE_VOID and ek != .any_ty and ek != .optional and ek != .pointer and ek != .many_pointer and ek != .function {
-                        ctx.setErrAt(modId, nid, concat("cannot assign 'null' to '", concat(tt.formatTypeName(et), "'")));
+                        tname := sema_types.diagnosticTypeName(ctx, et);
+                        ctx.setErrWithHelpAt(modId, nid, concat("cannot assign 'null' to '", concat(tname, "'")), concat("'null' is the absence of '?", concat(tname, "'")));
                         return null;
                     }
                     return sema_ctx.ExprVal{ ref = ctx.builder.constNull(et), ty = et, comptimeVal = .null_v };
@@ -1703,7 +1704,7 @@ sema_expr :: scope {
                                 }
                                 cv := if elTy == ir_types.TYPE_ANY or elIsIface or sema_types.canImplicitConvert(*ctx.irMod.types, pe.ty, elTy)
                                     then (sema_coerce.coerceVal(ctx, pv, elTy, modId, nid) ?? return null)
-                                    else (sema_coerce.emitExplicitCast(ctx, pv, elTy, modId, nid) ?? return null);
+                                    else (sema_coerce.emitExplicitCast(ctx, pv, elTy, modId, nid, true) ?? return null);
                                 gep := ctx.builder.indexGep(pEl, slot, ctx.builder.constInt(ir_types.TYPE_I64, ki));
                                 ctx.builder.store(gep, cv.ref, elTy);
                                 ki += 1;
@@ -1727,7 +1728,7 @@ sema_expr :: scope {
             if ov.diverged or ctx.builder.isDead() { return ov; }
             if et := expectedTy {
                 sema_coerce.warnRedundantXx(ctx, ov, if opExp != null or ov.isUntypedInt then ir_types.TYPE_I64 else ov.ty, et, modId, nid);
-                return sema_coerce.emitExplicitCast(ctx, ov, et, modId, nid);
+                return sema_coerce.emitExplicitCast(ctx, ov, et, modId, nid, true);
             }
             return ov;
         }
@@ -3418,7 +3419,7 @@ sema_expr :: scope {
         envSub: ?*sema_ctx.TypeSubst = null;
     }
 
-    private resolveBareGenericStructByName :: (ctx: *sema_ctx.SemaCtx, scopeId: u32, name: string, isRaw: bool, isBareIdent: bool) -> ?BareGenericStruct {
+    private resolveBareGenericStructByName :: (ctx: *sema_ctx.SemaCtx, scopeId: u32, name: string, isRaw: bool, isBareIdent: bool, site: ?sema_types.AmbiguitySite = null) -> ?BareGenericStruct {
         if slice.equal(name, "Self") { return null; }
         if ctx.fnState.subst.find(name) != null { return null; }
         if isBareIdent {
@@ -3434,7 +3435,7 @@ sema_expr :: scope {
             }
         }
         if !isRaw and ir_types.lookupBuiltinType(name) != null { return null; }
-        d := sema_types.resolveDeclName(ctx, scopeId, name, true) ?? return null;
+        d := sema_types.resolveDeclName(ctx, scopeId, name, true, site) ?? return null;
         fd := sema_types.followDeclAlias(ctx, d) ?? return null;
         if fd.kind != .struct_d { return null; }
         sTree := ctx.treeOf(fd.modId);
@@ -3450,17 +3451,18 @@ sema_expr :: scope {
         return null;
     }
 
-    private resolveBareGenericStruct :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, headNode: ast.NodeId) -> ?BareGenericStruct {
+    private resolveBareGenericStruct :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, headNode: ast.NodeId, errNid: ?ast.NodeId = null) -> ?BareGenericStruct {
         tree := ctx.treeOf(modId);
+        site := sema_types.AmbiguitySite{ modId = modId, nid = errNid ?? headNode, form = .type_ref };
         match tree.nodes.items[headNode].data {
             case .identifier: |idIdx| {
                 id := tree.identifiers.items[idIdx];
-                return resolveBareGenericStructByName(ctx, scopeId, id.name, id.is_raw, true);
+                return resolveBareGenericStructByName(ctx, scopeId, id.name, id.is_raw, true, site);
             }
             case .type_expr: |teIdx| {
                 te := tree.typeExprs.items[teIdx];
                 if te.is_this { return null; }
-                return resolveBareGenericStructByName(ctx, scopeId, te.name, te.is_raw, true);
+                return resolveBareGenericStructByName(ctx, scopeId, te.name, te.is_raw, true, site);
             }
             case .field_access: |_| {
                 if rn := sema_stmt.dotPathRootName(tree, headNode) {
@@ -3469,7 +3471,7 @@ sema_expr :: scope {
                     }
                 }
                 if path := sema_types.extractDotPath(tree, headNode) {
-                    return resolveBareGenericStructByName(ctx, scopeId, path, false, false);
+                    return resolveBareGenericStructByName(ctx, scopeId, path, false, false, site);
                 }
             }
             else: {}
@@ -3946,7 +3948,7 @@ sema_expr :: scope {
             ctx.fnState.targetSlot = null;
             fv := fvOpt ?? return null;
             if fv.diverged or ctx.builder.isDead() { return fv; }
-            c := sema_coerce.coerceVal(ctx, fv, fty, modId, fin.value) ?? return null;
+            c := sema_coerce.coerceVal(ctx, fv, fty, modId, if sema_open_set.isOpenSet(ctx, fty) then nid else fin.value) ?? return null;
             fRefs.items[dstIdx] = c.ref;
             fi += 1;
         }
@@ -4269,7 +4271,7 @@ sema_expr :: scope {
         sl := tree.structLiterals.items[idx];
 
         if te := sl.type_expr {
-            if bgs := resolveBareGenericStruct(ctx, modId, scopeId, te) {
+            if bgs := resolveBareGenericStruct(ctx, modId, scopeId, te, nid) {
                 inits := List(ast.StructFieldInit).withCapacity(sl.field_inits.len as i64);
                 defer inits.deinit();
                 fi : u32 = 0;
@@ -4279,8 +4281,9 @@ sema_expr :: scope {
                 }
                 return lowerGenericStructConstruction(ctx, bgs, inits.items, sl.init_block, sl.init_block_self, expectedTy, dest, modId, nid);
             }
+            if ctx.hasErr() { return null; }
         } else if sn := sl.struct_name {
-            if bgs := resolveBareGenericStructByName(ctx, scopeId, sn, sl.struct_name_is_raw, true) {
+            if bgs := resolveBareGenericStructByName(ctx, scopeId, sn, sl.struct_name_is_raw, true, sema_types.AmbiguitySite{ modId = modId, nid = nid, form = .type_ref }) {
                 inits := List(ast.StructFieldInit).withCapacity(sl.field_inits.len as i64);
                 defer inits.deinit();
                 fi : u32 = 0;
@@ -4290,6 +4293,7 @@ sema_expr :: scope {
                 }
                 return lowerGenericStructConstruction(ctx, bgs, inits.items, sl.init_block, sl.init_block_self, expectedTy, dest, modId, nid);
             }
+            if ctx.hasErr() { return null; }
         }
 
         targetTyOpt : ?u32 = null;
@@ -4577,10 +4581,26 @@ sema_expr :: scope {
         }
 
         if sema_open_set.isOpenSet(ctx, targetTy) {
-            ctx.setErrAt(modId, nid, concat("cannot form an open set value ('", concat(ctx.irMod.types.formatTypeName(targetTy), "') from a contextual literal — name the member type")));
+            tname := sema_types.diagnosticTypeName(ctx, targetTy);
+            ctx.setErrWithHelpAt(
+                modId,
+                nid,
+                concat("a contextual literal cannot form a '", concat(tname, "' value: it names no member")),
+                concat("a set value is formed FROM a member — name it ('YourMember{ … }'), and the expected '", concat(tname, "' lifts it into the slot")),
+            );
             return null;
         }
         if tk != .struct_ty or ctx.irMod.types.types.items[targetTy].isInterface {
+            if sl.field_inits.len == 0 and tk == .struct_ty and ctx.irMod.types.types.items[targetTy].isInterface {
+                tname := sema_types.diagnosticTypeName(ctx, targetTy);
+                isOptExp := false;
+                if et := expectedTy { isOptExp = ctx.irMod.types.kindOf(et) == .optional; }
+                help := if isOptExp
+                    then concat("absence of '?", concat(tname, "' is spelled 'null'"))
+                    else "bind a named value, or write it through 'mem.make'";
+                ctx.setErrWithHelpAt(modId, nid, concat("'.{ }' is a struct literal, not a '", concat(tname, "' handle")), help);
+                return null;
+            }
             ctx.setErrAt(modId, nid, concat("struct literal target is not a struct: ", ctx.irMod.types.formatTypeName(targetTy)));
             return null;
         }
@@ -5508,7 +5528,7 @@ sema_expr :: scope {
             }
         }
 
-        if bgs := resolveBareGenericStruct(ctx, modId, scopeId, jux.expr) {
+        if bgs := resolveBareGenericStruct(ctx, modId, scopeId, jux.expr, nid) {
             if jux.has_header {
                 ctx.setErrAt(modId, nid, "a type construction takes no parameter header");
                 return null;
@@ -5527,6 +5547,7 @@ sema_expr :: scope {
             blockStmtsToFieldInits(tree, bk, *inits);
             return lowerGenericStructConstruction(ctx, bgs, inits.items, jux.init_block, jux.init_block_self, expectedTy, dest, modId, nid);
         }
+        if ctx.hasErr() { return null; }
 
         targetTyOpt : ?u32 = null;
         if sema_decl.isInferredArrayTypeNode(tree, jux.expr) {
@@ -5751,7 +5772,13 @@ sema_expr :: scope {
         }
 
         if sema_open_set.isOpenSet(ctx, targetTy) {
-            ctx.setErrAt(modId, nid, concat("cannot form an open set value ('", concat(ctx.irMod.types.formatTypeName(targetTy), "') from a contextual literal — name the member type")));
+            tname := sema_types.diagnosticTypeName(ctx, targetTy);
+            ctx.setErrWithHelpAt(
+                modId,
+                nid,
+                concat("a contextual literal cannot form a '", concat(tname, "' value: it names no member")),
+                concat("a set value is formed FROM a member — name it ('YourMember{ … }'), and the expected '", concat(tname, "' lifts it into the slot")),
+            );
             return null;
         }
         if tk != .struct_ty or ctx.irMod.types.types.items[targetTy].isInterface {

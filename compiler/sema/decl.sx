@@ -4620,6 +4620,11 @@ sema_decl :: scope {
                             return null;
                         }
                     } else if retIsBare and !fd.is_arrow and !bodyHasValueReturn(tree, fd.body) and bodyTailIsVoid(ctx, modId, scopeId, fd.body, subst) {
+                        if cname := callableReturnBinderName(tree, rt) {
+                            ctx.setErrAt(modId, bodyTailNode(tree, fd.body), concat("'$", concat(cname, "' is the callable this body hands back, and this body hands back none")));
+                            irParams.deinit();
+                            return null;
+                        }
                         rty = ir_types.TYPE_VOID;
                     } else {
                         retTyPending = true;
@@ -4638,6 +4643,11 @@ sema_decl :: scope {
                                 return null;
                             }
                         } else if retIsBare and !fd.is_arrow and !bodyHasValueReturn(tree, fd.body) and bodyTailIsVoid(ctx, modId, scopeId, fd.body, subst) {
+                            if cname := callableReturnBinderName(tree, rt) {
+                                ctx.setErrAt(modId, bodyTailNode(tree, fd.body), concat("'$", concat(cname, "' is the callable this body hands back, and this body hands back none")));
+                                irParams.deinit();
+                                return null;
+                            }
                             rty = ir_types.TYPE_VOID;
                         } else {
                             retTyPending = true;
@@ -5021,6 +5031,7 @@ sema_decl :: scope {
             specNode = specId,
             defaultIfaceNode = defIfaceNode,
             errOrder = ctx.takeErrOrder(),
+            hadExternalErr = ctx.keptOtherError,
         });
         return decl.fid;
     }
@@ -6036,6 +6047,38 @@ sema_decl :: scope {
         }
     }
 
+    private bodyTailNode :: (tree: *ast.Ast, body: ast.NodeId) -> ast.NodeId {
+        match tree.nodes.items[body].data {
+            case .block: |bkIdx| {
+                bk := tree.blocks.items[bkIdx];
+                if bk.stmts.len > 0 {
+                    return tree.nodeIds.items[bk.stmts.start + bk.stmts.len - 1];
+                }
+            }
+            else: {}
+        }
+        return body;
+    }
+
+    private callableReturnBinderName :: (tree: *ast.Ast, retNode: ast.NodeId) -> ?string {
+        match tree.nodes.items[retNode].data {
+            case .type_expr: |tIdx| {
+                te := tree.typeExprs.items[tIdx];
+                if !te.is_generic { return null; }
+                bi : u32 = 0;
+                while bi < te.type_bounds.len {
+                    match tree.nodes.items[tree.nodeIds.items[te.type_bounds.start + bi]].data {
+                        case .function_type_expr: |_| return te.name;
+                        else: {}
+                    }
+                    bi += 1;
+                }
+            }
+            else: {}
+        }
+        return null;
+    }
+
     private lowerFunctionBody :: (ctx: *sema_ctx.SemaCtx, fid: u32, modId: u32, scopeId: u32, fnNodeId: ast.NodeId, subst: *sema_ctx.TypeSubst, packStartRef: u32, packArgTys: []u32, inheritedLocals: ?*List(sema_ctx.LocalVar), isMain: bool, retTyPending: bool, retIsGeneric: bool, defaultIfaceNode: ?ast.NodeId) {
         if ctx.funcs.items[fid].bodyLowered { return; }
         ctx.funcs.items[fid].bodyLowered = true;
@@ -6090,10 +6133,18 @@ sema_decl :: scope {
                 ctx.builder.emitUnreachable();
             }
         } else if ctx.fnState.retTyPending {
+            retErrNid := if fd.is_arrow then bodyTailNode(tree, fd.body) else fd.body;
             if bodyVal := sema_expr.lowerExpr(ctx, fd.body, null) {
                 if !ctx.hasErr() and !ctx.builder.isDead() and !bodyVal.diverged and ctx.fnState.keptStmtErrs == 0 {
-                    if !sema_build_block.rejectReturn(ctx, modId, fd.body, bodyVal.ty) {
-                        if ctx.fnState.retTyPending and !refuseUntypedReturn(ctx, modId, fd.body) {
+                    if !sema_build_block.rejectReturn(ctx, modId, retErrNid, bodyVal.ty) {
+                        if ctx.fnState.retTyPending and bodyVal.ty == ir_types.TYPE_VOID {
+                            if rbn := ctx.fnState.returnBinderNode {
+                                if cname := callableReturnBinderName(tree, rbn) {
+                                    ctx.setErrAt(modId, bodyTailNode(tree, fd.body), concat("'$", concat(cname, "' is the callable this body hands back, and this body hands back none")));
+                                }
+                            }
+                        }
+                        if !ctx.hasErr() and ctx.fnState.retTyPending and !refuseUntypedReturn(ctx, modId, retErrNid) {
                             if settled := settleOpenReturn(ctx, bodyVal.ty) {
                                 ctx.fnState.retTy = settled;
                                 ctx.fnState.retTyPending = false;
@@ -6106,7 +6157,7 @@ sema_decl :: scope {
                         } else if curRet == ir_types.TYPE_VOID {
                             sema_stmt.runDefersDownTo(ctx, 0);
                             if !ctx.builder.isDead() { ctx.builder.retVoid(); }
-                        } else if coerced := sema_coerce.coerceVal(ctx, bodyVal, curRet, modId, fd.body) {
+                        } else if coerced := sema_coerce.coerceVal(ctx, bodyVal, curRet, modId, retErrNid) {
                             sema_stmt.runDefersDownTo(ctx, 0);
                             if !ctx.builder.isDead() { ctx.builder.ret(coerced.ref); }
                         }
@@ -6184,10 +6235,11 @@ sema_decl :: scope {
                             }
                         }
                     } else {
+                        retErrNid := if fd.is_arrow then bodyTailNode(tree, fd.body) else fd.body;
                         retRefOpt : ?u32 = null;
                         if ctx.irMod.types.kindOf(retTy) == .failable and ctx.irMod.types.kindOf(bodyVal.ty) == .failable {
-                            retRefOpt = sema_control.forwardFailableReturn(ctx, bodyVal, retTy, modId, fd.body);
-                        } else if coerced := sema_coerce.coerceVal(ctx, bodyVal, retTy, modId, fd.body) {
+                            retRefOpt = sema_control.forwardFailableReturn(ctx, bodyVal, retTy, modId, retErrNid);
+                        } else if coerced := sema_coerce.coerceVal(ctx, bodyVal, retTy, modId, retErrNid) {
                             retRefOpt = coerced.ref;
                         }
                         if r := retRefOpt {
@@ -6257,10 +6309,12 @@ sema_decl :: scope {
             savedKeepFid := ctx.keepGoingFid;
             savedOrder := ctx.errOrder;
             savedPos := ctx.nextErrPos;
+            savedKeptOther := ctx.keptOtherError;
             ctx.keepGoingFid = if keepGoing then item.fid else null;
             if keepGoing {
                 ctx.errOrder = item.errOrder;
                 ctx.nextErrPos = 0;
+                ctx.keptOtherError = item.hadExternalErr;
             }
             ctx.currentSpecNode = item.specNode;
             lowerFunctionBody(
@@ -6287,6 +6341,7 @@ sema_decl :: scope {
                 ctx.inFieldDefaultInfer = savedFieldInfer;
                 ctx.inGlobalTypeInfer = savedGlobalInfer;
             }
+            ctx.keptOtherError = savedKeptOther or ctx.keptOtherError;
             ctx.keepGoingFid = savedKeepFid;
             ctx.errOrder = savedOrder;
             ctx.nextErrPos = savedPos;
