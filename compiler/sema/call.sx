@@ -370,6 +370,7 @@ sema_call :: scope {
                 return sema_ctx.ExprVal{ ref = ctx.builder.constInt(ir_types.TYPE_I64, val), ty = ir_types.TYPE_I64, comptimeVal = .int_v(val) };
             }
             if ctx.hasErr() { return null; }
+            if reportHiddenTypeArg(ctx, modId, scopeId, argN) { return null; }
             ev := lowerRuntimeTypeArg(ctx, name, modId, argN) ?? return null;
             if ev.diverged or ctx.builder.isDead() { return ev; }
             bid := if isSize then sir.Builtin.rt_size_of else sir.Builtin.rt_align_of;
@@ -2366,7 +2367,7 @@ sema_call :: scope {
     findConvertImpl :: (ctx: *sema_ctx.SemaCtx, modId: u32, dstTy: u32, srcTy: u32, valNode: ast.NodeId, nid: ast.NodeId) -> ?ConvertMatch {
         tt := *ctx.irMod.types;
         intoDecl := findIntoDecl(ctx) ?? {
-            ctx.setErrAt(modId, nid, concat("no 'impl Into(", concat(tt.formatTypeName(dstTy), concat(") for ", concat(tt.formatTypeName(srcTy), "'")))));
+            ctx.setErrAt(modId, ctx.calleeNode(modId, nid), concat("no 'impl Into(", concat(tt.formatTypeName(dstTy), concat(") for ", concat(tt.formatTypeName(srcTy), "'")))));
             return null;
         };
 
@@ -2470,7 +2471,7 @@ sema_call :: scope {
             if allCount > 0 {
                 ctx.setErrAt(modId, valNode, concat("@convert has no visible 'impl Into(", concat(tt.formatTypeName(dstTy), concat(") for ", concat(tt.formatTypeName(srcTy), "' — impl exists in another module but is not imported")))));
             } else {
-                ctx.setErrAt(modId, nid, concat("no 'impl Into(", concat(tt.formatTypeName(dstTy), concat(") for ", concat(tt.formatTypeName(srcTy), "'")))));
+                ctx.setErrAt(modId, ctx.calleeNode(modId, nid), concat("no 'impl Into(", concat(tt.formatTypeName(dstTy), concat(") for ", concat(tt.formatTypeName(srcTy), "'")))));
             }
             return null;
         }
@@ -2890,6 +2891,51 @@ sema_call :: scope {
             else: {}
         }
         return true;
+    }
+
+    private reportHiddenTypeArg :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, argN: ast.NodeId) -> bool {
+        tree := ctx.treeOf(modId);
+        match tree.nodes.items[argN].data {
+            case .identifier: |idIdx| {
+                nm := tree.identifiers.items[idIdx].name;
+                if ctx.lookupLocal(nm) == null {
+                    if d := sema_types.resolveDeclName(ctx, scopeId, nm, false) {
+                        if d.modId == modId and ctx.syms.hasFlatImportedType(scopeId, nm) {
+                            ctx.setErrAt(modId, argN, concat("'", concat(nm, "' names this module's own declaration, which is not a type")));
+                            return true;
+                        }
+                    }
+                }
+            }
+            case .type_expr: |teIdx| {
+                nm := tree.typeExprs.items[teIdx].name;
+                if ctx.lookupLocal(nm) == null {
+                    if d := sema_types.resolveDeclName(ctx, scopeId, nm, false) {
+                        if d.modId == modId and ctx.syms.hasFlatImportedType(scopeId, nm) {
+                            ctx.setErrAt(modId, argN, concat("'", concat(nm, "' names this module's own declaration, which is not a type")));
+                            return true;
+                        }
+                    }
+                }
+            }
+            case .call: |cIdx| {
+                ca := tree.calls.items[cIdx];
+                match tree.nodes.items[ca.callee].data {
+                    case .identifier: |idIdx| {
+                        cnm := tree.identifiers.items[idIdx].name;
+                        if ctx.lookupLocal(cnm) == null and sema_types.resolveDeclNameWithDomain(ctx, scopeId, cnm, false, .type_or_fn_only) == null {
+                            if ctx.syms.hasOutOfViewTypeFn(modId, cnm) {
+                                ctx.setErrAt(modId, ca.callee, concat("type '", concat(cnm, "' is not visible; @import the module that declares it")));
+                                return true;
+                            }
+                        }
+                    }
+                    else: {}
+                }
+            }
+            else: {}
+        }
+        return false;
     }
 
     private lowerRuntimeTypeArg :: (ctx: *sema_ctx.SemaCtx, builtinName: string, modId: u32, argN: ast.NodeId) -> ?sema_ctx.ExprVal {
@@ -5193,6 +5239,18 @@ sema_call :: scope {
                 }
             }
         }
+        match tree.nodes.items[fa.object].data {
+            case .identifier: |idIdx| {
+                onm := tree.identifiers.items[idIdx].name;
+                if ctx.lookupLocal(onm) == null and sema_types.resolveDeclName(ctx, scopeId, onm, false) == null {
+                    if ctx.syms.hasPrivateNamespaceOutOfView(modId, onm) {
+                        ctx.setErrAt(modId, fa.object, concat("type '", concat(onm, "' is not visible; @import the module that declares it")));
+                        return null;
+                    }
+                }
+            }
+            else: {}
+        }
 
         if slice.equal(fa.field, sema_init_plan.WRITE_METHOD) or slice.equal(fa.field, sema_init_plan.SITE_METHOD) {
             if infRecv := inferTypeOfExpr(ctx, modId, scopeId, fa.object, *ctx.fnState.subst) {
@@ -5572,7 +5630,20 @@ sema_call :: scope {
             case .not_found: {}
         }
 
-        ctx.setErrAt(modId, nid, concat("no method or UFCS function '", concat(fa.field, concat("' for type ", ctx.irMod.types.formatTypeName(recvVal.ty)))));
+        if d := sema_types.resolveDeclNameWithDomain(ctx, scopeId, fa.field, true, .callable_only) {
+            if fd := sema_types.followDeclAlias(ctx, d) {
+                if fd.kind == .fn_d and !fd.isUfcs {
+                    ctx.setErrWithHelpAt(
+                        modId,
+                        calleeNid,
+                        concat("'", concat(fa.field, "' is not a ufcs function — a plain function does not dispatch via dot-call")),
+                        concat("call it directly (`", concat(fa.field, concat("(receiver, ...)`) or declare it `", concat(fa.field, " :: ufcs (...) { ... }`")))),
+                    );
+                    return null;
+                }
+            }
+        }
+        ctx.setErrAt(modId, calleeNid, sema_expr.unresolvedNameMsg(ctx, modId, fa.field));
         return null;
     }
 
@@ -5737,7 +5808,24 @@ sema_call :: scope {
             }
             if ctx.hasErr() { return null; }
         }
-        ctx.setErrAt(modId, nid, concat("declaration is not callable: ", fd.name));
+        calleeN := ctx.calleeNode(modId, nid);
+        ctree := ctx.treeOf(modId);
+        match ctree.nodes.items[calleeN].data {
+            case .field_access: |faIdx| {
+                fa := ctree.fieldAccesses.items[faIdx];
+                cSp := ctree.nodes.items[calleeN].span;
+                flen := fa.field.len as u32;
+                fSp := cSp;
+                if cSp.len >= flen {
+                    fSp.start = cSp.end() - flen;
+                    fSp.len = flen;
+                }
+                ctx.setErrAtSpan(modId, fSp, concat("cannot call '", concat(fa.field, "' — this namespace member is not callable")));
+                return null;
+            }
+            else: {}
+        }
+        ctx.setErrAt(modId, calleeN, sema_expr.unresolvedNameMsg(ctx, modId, fd.name));
         return null;
     }
 

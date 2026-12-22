@@ -722,6 +722,10 @@ sema_types :: scope {
             case .found: |e| return e;
             case .ambiguous: |nm| {
                 if at := site {
+                    if ctx.syms.isAmbiguousNamespace(scopeId, name) {
+                        ctx.setErrAt(at.modId, at.nid, concat("namespace '", concat(nm, "' is ambiguous: aliases from multiple flat-imported modules point at different targets; declare the alias locally")));
+                        return null;
+                    }
                     form := at.form;
                     if form == .value_ref {
                         match ctx.syms.lookupResDomain(scopeId, name, .type_only) {
@@ -781,15 +785,60 @@ sema_types :: scope {
             if msg := missingMemberMsg(ctx, modId, scopeId, name) { return msg; }
         }
         if d := resolveDeclName(ctx, scopeId, name, true) {
-            if namesValue(ctx, d) { return concat("'", concat(d.name, "' is not a type")); }
+            if namesValue(ctx, d) {
+                if dot == null and d.modId == modId and ctx.syms.hasFlatImportedType(scopeId, name) {
+                    return concat("'", concat(name, "' names this module's own declaration, which is not a type"));
+                }
+                return concat("'", concat(d.name, "' is not a type"));
+            }
             return null;
         }
         if dot != null { return null; }
         if ctx.hasErr() { return null; }
-        if declaredOutOfView(ctx, modId, name) {
-            return concat("type '", concat(name, "' is not visible; @import the module that declares it"));
+        match outOfView(ctx, modId, name, false) {
+            case .declared_private: return concat("type '", concat(name, "' is private to its declaring module"));
+            case .declared: return concat("type '", concat(name, "' is not visible; @import the module that declares it"));
+            case .declared_c: return concat("type '", concat(name, "' is not visible; @import the module that declares it"));
+            case .not_declared: {}
         }
         return concat("unknown type '", concat(name, "'"));
+    }
+
+    missingMemberNode :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId) -> ?ast.NodeId {
+        tree := ctx.treeOf(modId);
+        nodes := List(ast.NodeId).withCapacity(4);
+        defer nodes.deinit();
+        segs := List(string).withCapacity(4);
+        defer segs.deinit();
+        curN := nid;
+        rootName := "";
+        while true {
+            match tree.nodes.items[curN].data {
+                case .field_access: |faIdx| {
+                    fa := tree.fieldAccesses.items[faIdx];
+                    nodes.append(curN);
+                    segs.append(fa.field);
+                    curN = fa.object;
+                }
+                case .identifier: |idIdx| {
+                    rootName = tree.identifiers.items[idIdx].name;
+                    break;
+                }
+                else: return null;
+            }
+        }
+        if rootName.len == 0 or nodes.len == 0 { return null; }
+        cur := resolveDeclName(ctx, scopeId, rootName, true) ?? return null;
+        i := nodes.len - 1;
+        while i >= 0 {
+            if cur.kind != .namespace_d and cur.kind != .scope_d { return null; }
+            match ctx.syms.lookupMemberRes(cur.targetScopeId, segs.items[i], modId) {
+                case .found: |e| { cur = e; }
+                else: return nodes.items[i];
+            }
+            i -= 1;
+        }
+        return null;
     }
 
     // The first member of the dotted name `path` that a namespace or scope does not hold. Null when
@@ -819,15 +868,23 @@ sema_types :: scope {
     private namesValue :: (ctx: *sema_ctx.SemaCtx, d: symbols.DeclEntry) -> bool {
         if d.kind == .var_d or d.kind == .fn_d { return true; }
         if d.kind != .const_d { return false; }
+        if fd := followDeclAlias(ctx, d) {
+            if fd.kind == .var_d or fd.kind == .fn_d { return true; }
+        }
         tree := ctx.treeOf(d.modId);
         match tree.nodes.items[d.nodeId].data {
             case .const_decl: |cIdx| {
-                match tree.nodes.items[tree.constDecls.items[cIdx].value].data {
+                cd := tree.constDecls.items[cIdx];
+                if cd.type_annotation != null { return true; }
+                match tree.nodes.items[cd.value].data {
                     case .int_literal: |_| return true;
                     case .float_literal: |_| return true;
                     case .bool_literal: |_| return true;
                     case .string_literal: |_| return true;
                     case .char_literal: |_| return true;
+                    case .unary_op: |_| return true;
+                    case .binary_op: |_| return true;
+                    case .call: |_| return true;
                     else: return false;
                 }
             }
@@ -1081,7 +1138,13 @@ sema_types :: scope {
                 return null;
             }
             case .ambiguous: {
-                ctx.setErrAt(start.modId, start.nodeId, concat("alias target is ambiguous: ", start.name));
+                errNid := start.nodeId;
+                stree := ctx.treeOf(start.modId);
+                match stree.nodes.items[start.nodeId].data {
+                    case .const_decl: |cIdx| { errNid = stree.constDecls.items[cIdx].value; }
+                    else: {}
+                }
+                ctx.setErrAt(start.modId, errNid, "alias target is ambiguous");
                 return null;
             }
         }
@@ -5932,7 +5995,17 @@ sema_types :: scope {
             if ctx.failedDecls.get(sema_ctx.SemaCtx.declKey(decl.modId, decl.nodeId)) != null {
                 return;
             }
-            if decl.kind == .const_d and !ctx.syms.isConstTypeCandidate(decl) {
+            if namesValue(ctx, decl) {
+                if decl.modId == modId and !slice.contains(name, '.') and ctx.syms.hasFlatImportedType(scopeId, name) {
+                    ctx.setErrAt(modId, leaf, concat("'", concat(name, "' names this module's own declaration, which is not a type")));
+                    return;
+                }
+                if decl.modId != modId and !slice.contains(name, '.') {
+                    if msg := hiddenName(ctx, modId, name, .type_only) {
+                        ctx.setErrAt(modId, leaf, msg);
+                        return;
+                    }
+                }
                 ctx.setErrAt(modId, leaf, concat("'", concat(decl.name, "' is not a type")));
                 return;
             }
@@ -5948,6 +6021,12 @@ sema_types :: scope {
         if msg := hiddenName(ctx, modId, name, .type_only) {
             ctx.setErrAt(modId, leaf, msg);
             return;
+        }
+        if !slice.contains(name, '.') {
+            if outOfView(ctx, modId, name, false) == .declared_private {
+                ctx.setErrAt(modId, leaf, concat("type '", concat(name, "' is private to its declaring module")));
+                return;
+            }
         }
         if declOpt != null {
             ctx.setErrAt(modId, leaf, concat("'", concat(name, "' is not a type")));
