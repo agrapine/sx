@@ -4332,11 +4332,12 @@ sema_iface :: scope {
         return buf.items;
     }
 
-    private validateFnTypeImpl :: (ctx: *sema_ctx.SemaCtx, imp: symbols.ImplEntry, ib: ast.ImplBlock, headFn: ast.NodeId, seenFnImpls: *ir_types.StrMap) -> bool {
+    private validateFnTypeImpl :: (ctx: *sema_ctx.SemaCtx, impIdx: i64, imp: symbols.ImplEntry, ib: ast.ImplBlock, headFn: ast.NodeId, seenFnImpls: *ir_types.StrMap, deferredBadTargets: *List(i64)) -> bool {
         impTree := ctx.treeOf(imp.modId);
         tt := *ctx.irMod.types;
+        targetErrNid := ib.target_type_expr ?? imp.nodeId;
         if ib.target_type_params.len > 0 {
-            ctx.setErrAt(imp.modId, imp.nodeId, concat("'", concat(ib.target_type, "' cannot carry a function-type impl")));
+            ctx.setErrAt(imp.modId, targetErrNid, concat("'", concat(ib.target_type, "' cannot carry a function-type impl")));
             return false;
         }
         if tte := ib.target_type_expr {
@@ -4344,7 +4345,13 @@ sema_iface :: scope {
                 case .type_expr: |tIdx| {
                     te := impTree.typeExprs.items[tIdx];
                     if te.is_generic {
-                        ctx.setErrAt(imp.modId, tte, concat("'$", concat(te.name, "' cannot carry a function-type impl")));
+                        ctx.setErrWithHelpAt(
+                            imp.modId,
+                            tte,
+                            concat("'$", concat(te.name, "' cannot carry a function-type impl")),
+                            "a conformer is one named type — a struct, a union, or an enum",
+                        );
+                        deferredBadTargets.append(impIdx);
                         return false;
                     }
                 }
@@ -4355,22 +4362,53 @@ sema_iface :: scope {
         if ctx.hasErr() { return false; }
         targetTid := targetTidOpt ?? return true;
         if !isDeclaredDefaultConformer(tt, targetTid) {
-            ctx.setErrAt(imp.modId, imp.nodeId, concat("'", concat(tt.formatTypeName(targetTid), "' cannot carry a function-type impl")));
+            help := if tt.kindOf(targetTid) == .struct_ty and tt.types.items[targetTid].isInterface
+                then "an interface handle is not a concrete conformer"
+                else "a conformer is a struct, a union, or an enum";
+            ctx.setErrWithHelpAt(imp.modId, targetErrNid, concat("'", concat(tt.formatTypeName(targetTid), "' cannot carry a function-type impl")), help);
             return false;
         }
         tk := sema_ctx.SemaCtx.u32Key(targetTid);
-        if seenFnImpls.get(tk) != null {
-            ctx.setErrAt(imp.modId, imp.nodeId, concat("'", concat(tt.formatTypeName(targetTid), "' already carries a function-type impl")));
+        if prevRaw := seenFnImpls.get(tk) {
+            prevImp := ctx.syms.impls.items[(prevRaw - 1) as i64];
+            prevNid := prevImp.nodeId;
+            prevTree := ctx.treeOf(prevImp.modId);
+            match prevTree.nodes.items[prevImp.nodeId].data {
+                case .impl_block: |pIdx| {
+                    if ptte := prevTree.implBlocks.items[pIdx].target_type_expr { prevNid = ptte; }
+                }
+                else: {}
+            }
+            ctx.setErrAt(prevImp.modId, prevNid, concat("'", concat(tt.formatTypeName(targetTid), "' already carries a function-type impl")));
+            ctx.appendNoteAt(imp.modId, targetErrNid, "also implemented here");
             return false;
         }
-        seenFnImpls.put(tk, 1);
+        seenFnImpls.put(tk, (impIdx + 1) as u32);
 
         blockCallOpt := findMethodInImplBlock(impTree, ib, "call");
         inherentCallOpt := findStructMethod(ctx, targetTid, "call", false, false);
         hasCallField := tt.kindOf(targetTid) == .struct_ty and sema_types.findStructField(tt, targetTid, "call") != null;
         if bn := blockCallOpt {
             if inherentCallOpt != null or hasCallField {
-                ctx.setErrAt(imp.modId, bn, concat("'call' collides with an existing member of '", concat(tt.formatTypeName(targetTid), "'")));
+                callSpan := impTree.nodes.items[bn].span;
+                match impTree.nodes.items[bn].data {
+                    case .fn_decl: |fIdx| { callSpan = impTree.fnDecls.items[fIdx].name_span; }
+                    else: {}
+                }
+                ctx.setErrAtSpan(imp.modId, callSpan, concat("'call' collides with an existing member of '", concat(tt.formatTypeName(targetTid), "'")));
+                if inhNode := inherentCallOpt {
+                    if si := ctx.structInfoFor(targetTid) {
+                        siTree := ctx.treeOf(si.modId);
+                        inhSpan := siTree.nodes.items[inhNode].span;
+                        match siTree.nodes.items[inhNode].data {
+                            case .fn_decl: |fIdx| { inhSpan = siTree.fnDecls.items[fIdx].name_span; }
+                            else: {}
+                        }
+                        ctx.appendNoteAtSpan(si.modId, inhSpan, "declared here");
+                    }
+                } else if hasCallField {
+                    ctx.appendHelpAtSpan(imp.modId, callSpan, concat("'", concat(tt.formatTypeName(targetTid), "' declares a field named 'call'")));
+                }
                 return false;
             }
         }
@@ -4391,7 +4429,12 @@ sema_iface :: scope {
             }
         }
         callNode := callNodeOpt ?? {
-            ctx.setErrAt(imp.modId, imp.nodeId, concat("a function-type impl for '", concat(tt.formatTypeName(targetTid), "' declares no 'call'")));
+            ctx.setErrWithHelpAt(
+                imp.modId,
+                targetErrNid,
+                concat("a function-type impl for '", concat(tt.formatTypeName(targetTid), "' declares no 'call'")),
+                "'call' is the method the conformer is called through",
+            );
             return false;
         };
 
@@ -4412,7 +4455,8 @@ sema_iface :: scope {
             if ctx.hasErr() { return false; }
         }
         if !recvOk {
-            ctx.setErrAt(callMod, callNode, "'call' takes the conformer as its receiver");
+            ctx.setErrAtSpan(callMod, mfd.name_span, "'call' takes the conformer as its receiver");
+            ctx.appendHelpAtSpan(callMod, mfd.name_span, concat("write 'call :: (self: *", concat(tt.formatTypeName(targetTid), ", …)'")));
             return false;
         }
 
@@ -4483,7 +4527,8 @@ sema_iface :: scope {
                     ir_types.appendStr(*msg, "', and the impl head is '");
                     ir_types.appendStr(*msg, formatFnSig(tt, headParams.items, headRetOpt));
                     msg.append('\'');
-                    ctx.setErrAt(callMod, callNode, msg.items);
+                    ctx.setErrAtSpan(callMod, mfd.name_span, msg.items);
+                    ctx.appendHelpAtSpan(callMod, mfd.name_span, "the head is the signature the conformer is callable at, so 'call' carries it past its receiver");
                     return false;
                 }
             }
@@ -4574,6 +4619,8 @@ sema_iface :: scope {
         defer seenImpls.slots.deinit();
         seenFnImpls := ir_types.StrMap{};
         defer seenFnImpls.slots.deinit();
+        deferredBadFnTargets := List(i64){};
+        defer deferredBadFnTargets.deinit();
         emptyArgs : [0]u32 = .[];
         emptySub := sema_ctx.TypeSubst{};
 
@@ -4601,7 +4648,7 @@ sema_iface :: scope {
             }
 
             if headFn := ib.head_fn_type {
-                _ = validateFnTypeImpl(ctx, imp, ib, headFn, *seenFnImpls);
+                _ = validateFnTypeImpl(ctx, i, imp, ib, headFn, *seenFnImpls, *deferredBadFnTargets);
                 ctx.keepErr();
                 i += 1;
                 continue;
@@ -4780,6 +4827,35 @@ sema_iface :: scope {
                 }
             }
             i += 1;
+        }
+        di : i64 = 0;
+        while di < deferredBadFnTargets.len {
+            dimp := ctx.syms.impls.items[deferredBadFnTargets.items[di]];
+            dtree := ctx.treeOf(dimp.modId);
+            match dtree.nodes.items[dimp.nodeId].data {
+                case .impl_block: |dIdx| {
+                    dib := dtree.implBlocks.items[dIdx];
+                    if bn := findMethodInImplBlock(dtree, dib, "call") {
+                        match dtree.nodes.items[bn].data {
+                            case .fn_decl: |fIdx| {
+                                mfd := dtree.fnDecls.items[fIdx];
+                                pi : u32 = 0;
+                                while pi < mfd.params.len {
+                                    mp := dtree.params.items[mfd.params.start + pi];
+                                    if sema_types.resolveConcreteType(ctx, dimp.modId, dimp.scopeId, mp.type_expr, *emptySub) == null {
+                                        sema_types.reportUnresolvedType(ctx, dimp.modId, dimp.scopeId, mp.type_expr, *emptySub, "unknown type");
+                                        ctx.keepErr();
+                                    }
+                                    pi += 1;
+                                }
+                            }
+                            else: {}
+                        }
+                    }
+                }
+                else: {}
+            }
+            di += 1;
         }
     }
 }

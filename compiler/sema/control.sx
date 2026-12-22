@@ -156,7 +156,71 @@ sema_control :: scope {
         err_reported;
     }
 
-    private inspectRaisedMember :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, inner: ast.NodeId, dstErrTy: u32) -> RaisedTagInfo {
+    private emitAmbiguousErrMember :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, setTy: u32, ename: string) {
+        tt := *ctx.irMod.types;
+        tags := tt.meta.items[setTy].errorTags;
+        buf := List(u8).withCapacity(64);
+        defer buf.deinit();
+        cnt : i64 = 0;
+        i : i64 = 0;
+        while i < tags.len {
+            et := tt.errorTags.items[tags.items[i]];
+            if slice.equal(et.name, ename) {
+                if cnt > 0 { ir_types.appendStr(*buf, ", "); }
+                if et.owner != 0 and (et.owner as i64) < tt.errorOwners.len {
+                    onmSid := tt.errorOwners.items[et.owner].name;
+                    if onmSid != 0 {
+                        onm := tt.getString(onmSid);
+                        if onm.len > 0 {
+                            ir_types.appendStr(*buf, onm);
+                            buf.append('.');
+                        }
+                    }
+                }
+                ir_types.appendStr(*buf, et.name);
+                cnt += 1;
+            }
+            i += 1;
+        }
+        ctx.setErrWithHelpAt(
+            modId,
+            nid,
+            concat("'", concat(ename, concat("' names more than one member: ", buf.items))),
+            "write the set that declares the one you mean",
+        );
+    }
+
+    private emitMemberNotInChannel :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, chanTy: u32, prefix: string, leaf: string) {
+        tt := *ctx.irMod.types;
+        msg := concat("the error channel '", concat(tt.formatTypeName(chanTy), concat("' does not carry '", concat(prefix, concat(".", concat(leaf, "' — this arm can never match"))))));
+        tags := tt.meta.items[chanTy].errorTags;
+        if tags.len == 0 {
+            ctx.setErrAt(modId, nid, msg);
+            return;
+        }
+        buf := List(u8).withCapacity(64);
+        defer buf.deinit();
+        i : i64 = 0;
+        while i < tags.len {
+            if i > 0 { ir_types.appendStr(*buf, ", "); }
+            et := tt.errorTags.items[tags.items[i]];
+            if et.owner != 0 and (et.owner as i64) < tt.errorOwners.len {
+                onmSid := tt.errorOwners.items[et.owner].name;
+                if onmSid != 0 {
+                    onm := tt.getString(onmSid);
+                    if onm.len > 0 {
+                        ir_types.appendStr(*buf, onm);
+                        buf.append('.');
+                    }
+                }
+            }
+            ir_types.appendStr(*buf, et.name);
+            i += 1;
+        }
+        ctx.setErrWithHelpAt(modId, nid, msg, concat("it carries: ", buf.items));
+    }
+
+    private inspectRaisedMember :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, inner: ast.NodeId, dstErrTy: u32, raiseNid: ast.NodeId) -> RaisedTagInfo {
         tree := ctx.treeOf(modId);
         tt := *ctx.irMod.types;
         head := inner;
@@ -172,13 +236,13 @@ sema_control :: scope {
         match tree.nodes.items[head].data {
             case .enum_literal: |ename| {
                 if isOpenErrorChannel(tt, dstErrTy) or ctx.fnState.writesInferredChannel or currentBoundary(ctx) != null {
-                    ctx.setErrAt(modId, inner, concat("'.", concat(ename, concat("' needs an error channel in hand, and the enclosing '!' is inferred; qualify the member ('Set.", concat(ename, "')")))));
+                    ctx.setErrAt(modId, raiseNid, concat("`.", concat(ename, concat("` needs an error channel in hand, and the enclosing `!` is inferred — qualify the member (`Set.", concat(ename, "`)")))));
                     return .err_reported;
                 }
                 match lookupErrorTagUnique(ctx, dstErrTy, ename) {
                     case .one: |tid| return .single(tid);
                     case .ambiguous: {
-                        ctx.setErrAt(modId, inner, concat("ambiguous error member '", concat(ename, concat("' in '", concat(tt.formatTypeName(dstErrTy), "': qualify it with its error set")))));
+                        emitAmbiguousErrMember(ctx, modId, inner, dstErrTy, ename);
                         return .err_reported;
                     }
                     case .none: return .dynamic;
@@ -237,6 +301,10 @@ sema_control :: scope {
         lv := sema_expr.lowerExprForOpt(ctx, nc.lhs, null) ?? return null;
         if lv.diverged or ctx.builder.isDead() { return lv; }
         if ctx.irMod.types.kindOf(lv.ty) != .optional {
+            if ctx.irMod.types.kindOf(lv.ty) == .failable {
+                ctx.setErrAt(modId, nc.lhs, sema_stmt.FAILABLE_MARKER_MSG);
+                ctx.keepErr();
+            }
             ctx.setErrAt(modId, nc.lhs, concat("left operand of '??' must be an optional, but has type '", concat(ctx.irMod.types.formatTypeName(lv.ty), "'")));
             return null;
         }
@@ -269,6 +337,13 @@ sema_control :: scope {
         }
         rv := rvOpt;
         if !ctx.builder.isDead() and !rv.diverged and rv.ty != ir_types.TYPE_NORETURN {
+            tt := *ctx.irMod.types;
+            if tt.kindOf(chTy) == .struct_ty and tt.types.items[chTy].isAnon and !sema_types.sameType(tt, rv.ty, chTy) and !sema_types.canImplicitConvert(tt, rv.ty, chTy) {
+                ctx.setErrAt(modId, nc.rhs, concat("'??' default has type '", concat(sema_types.diagnosticTypeName(ctx, rv.ty), concat("', but the optional's payload is '", concat(sema_types.diagnosticTypeName(ctx, chTy), "'")))));
+                replaceProvenPresent(ctx, *beforePres);
+                replaceStringList(*ctx.fnState.provenNoErr, *beforeNoErr);
+                return null;
+            }
             c := sema_coerce.coerceVal(ctx, rv, chTy, modId, nc.rhs) ?? {
                 replaceProvenPresent(ctx, *beforePres);
                 replaceStringList(*ctx.fnState.provenNoErr, *beforeNoErr);
@@ -315,7 +390,7 @@ sema_control :: scope {
         hasFailSite := false;
         analyzeTryBoundary(ctx, modId, ctx.fnState.scopeId, blockNid, *tags, *isDyn, *hasFailSite);
         if !hasFailSite or (!isDyn and tags.len == 0) {
-            ctx.setErrAt(modId, tryNid, "'try' on a block needs a body that can fail; this one has no 'try' or 'raise'");
+            ctx.setErrAt(modId, tryNid, "`try` on a block needs a body that can fail; this one has no `try` or `raise`");
             return null;
         }
 
@@ -526,6 +601,7 @@ sema_control :: scope {
                         callerErrTags := tt.meta.items[callerErrTy].errorTags;
                         if cShape := closureCallShapeKey(ctx, modId, inner) {
                             handledNamedClosure = true;
+                            anyMissing := false;
                             ki : i64 = 0;
                             while ki < ctx.inferredErrShapeKeys.len {
                                 if slice.equal(ctx.inferredErrShapeKeys.items[ki], cShape) {
@@ -537,14 +613,16 @@ sema_control :: scope {
                                         ti += 1;
                                     }
                                     if !okTag {
-                                        ctx.setErrAt(modId, nid, concat("error member from closure call is not in caller's error set '", concat(tt.formatTypeName(callerErrTy), "'")));
-                                        return null;
+                                        ctx.setErrAt(modId, nid, concat("error member '", concat(tt.errorTags.items[rtag].name, concat("' is not in caller's error set '", concat(tt.formatTypeName(callerErrTy), "'")))));
+                                        ctx.keepErr();
+                                        anyMissing = true;
                                     }
                                 }
                                 ki += 1;
                             }
+                            if anyMissing { return null; }
                         } else {
-                            ctx.setErrAt(modId, nid, concat("cannot forward a bare-'!' result through the named error set '", concat(tt.formatTypeName(callerErrTy), "': the source channel has no static member set")));
+                            ctx.setErrAt(modId, nid, concat("cannot forward a bare-`!` result through the named error set '", concat(tt.formatTypeName(callerErrTy), "' — the source channel has no static member set")));
                             return null;
                         }
                     }
@@ -619,7 +697,7 @@ sema_control :: scope {
         if fv.diverged or ctx.builder.isDead() { return fv; }
         fk := tt.kindOf(fv.ty);
         if fk != .failable and fk != .error_ty {
-            ctx.setErrAt(modId, ce.operand, concat("`catch` requires a failable expression; operand has type '", concat(tt.formatTypeName(fv.ty), "'")));
+            ctx.setErrAt(modId, nid, concat("`catch` requires a failable expression; operand has type '", concat(tt.formatTypeName(fv.ty), "'")));
             return null;
         }
         valTy : u32 = ir_types.TYPE_VOID;
@@ -788,7 +866,7 @@ sema_control :: scope {
                     memberName := if tagRec.owner != 0 and (tagRec.owner as i64) < tt.errorOwners.len
                         then concat(tt.getString(tt.errorOwners.items[tagRec.owner].name), concat(".", tagRec.name))
                         else tagRec.name;
-                    ctx.setErrAt(modId, nid, concat("error member '", concat(memberName, concat("' is not in caller's error set '", concat(sema_types.diagnosticTypeName(ctx, dstErrTy), "'")))));
+                    ctx.setErrAt(modId, nid, concat("error member '", concat(memberName, concat("' is not in caller's error set '", concat(tt.formatTypeName(dstErrTy), "'")))));
                     return null;
                 }
                 if sema_types.sameType(tt, errVal.ty, dstErrTy) {
@@ -874,11 +952,15 @@ sema_control :: scope {
         } else if ct := retErrChannelTy(tt, ctx.fnState.retTy) {
             errTy = ct;
         } else {
-            ctx.setErrAt(modId, nid, "`raise` is only valid inside a failable function (a return type with `!` or `!Named`)");
+            if ctx.fnState.isLambda {
+                ctx.setErrAt(modId, nid, "lambda body raises; declare its return type explicitly with `-> (T, !)` or `-> (T, !Named)`");
+            } else {
+                ctx.setErrAt(modId, nid, "`raise` is only valid inside a failable function (a return type with `!` or `!Named`)");
+            }
             return null;
         }
         knownTag : ?u32 = null;
-        match inspectRaisedMember(ctx, modId, ctx.fnState.scopeId, inner, errTy) {
+        match inspectRaisedMember(ctx, modId, ctx.fnState.scopeId, inner, errTy, nid) {
             case .err_reported: return null;
             case .single: |tid| { knownTag = tid; }
             case .dynamic: {}
@@ -889,7 +971,7 @@ sema_control :: scope {
             recordOpenTagsToShapeKey(ctx, modId, ev, inner);
             if !recordExprErrCallees(ctx, ctx.fnState.fid, ev) {
                 if !isOpenErrorChannel(tt, errTy) {
-                    ctx.setErrAt(modId, nid, concat("cannot forward a bare-'!' result through the named error set '", concat(tt.formatTypeName(errTy), "': the source channel has no static member set")));
+                    ctx.setErrAt(modId, nid, concat("cannot forward a bare-`!` result through the named error set '", concat(tt.formatTypeName(errTy), "' — the source channel has no static member set")));
                     return null;
                 }
                 ctx.funcs.items[ctx.fnState.fid].hasDynamicErr = true;
@@ -1030,13 +1112,33 @@ sema_control :: scope {
         return false;
     }
 
+    funcInferredChannel :: (ctx: *sema_ctx.SemaCtx, fid: u32) -> ?u32 {
+        fi := ctx.funcs.items[fid];
+        ftree := ctx.treeOf(fi.modId);
+        match ftree.nodes.items[fi.nodeId].data {
+            case .fn_decl: |fIdx| {
+                fd := ftree.fnDecls.items[fIdx];
+                return inferredDeclChannel(ctx, fi.modId, fi.scopeId, fi.nodeId, fd.body, *fi.subst);
+            }
+            else: return null;
+        }
+    }
+
     private recordForwardedErrChannel :: (ctx: *sema_ctx.SemaCtx, ev: sema_ctx.ExprVal, srcErrTy: u32, dstErrTy: u32, modId: u32, vn: ast.NodeId) -> bool {
         tt := *ctx.irMod.types;
         if isOpenErrorChannel(tt, srcErrTy) {
             recordOpenTagsToShapeKey(ctx, modId, ev, vn);
+            if !isOpenErrorChannel(tt, dstErrTy) {
+                if cfid := ev.calleeFid {
+                    if funcInferredChannel(ctx, cfid) == null {
+                        ctx.setErrAt(modId, vn, concat("cannot forward a bare-`!` result through the named error set '", concat(tt.formatTypeName(dstErrTy), "' — the source channel has no static member set")));
+                        return false;
+                    }
+                }
+            }
             if !recordExprErrCallees(ctx, ctx.fnState.fid, ev) {
                 if !isOpenErrorChannel(tt, dstErrTy) {
-                    ctx.setErrAt(modId, vn, concat("cannot forward a bare-'!' result through the named error set '", concat(tt.formatTypeName(dstErrTy), "': the source channel has no static member set")));
+                    ctx.setErrAt(modId, vn, concat("cannot forward a bare-`!` result through the named error set '", concat(tt.formatTypeName(dstErrTy), "' — the source channel has no static member set")));
                     return false;
                 }
                 ctx.funcs.items[ctx.fnState.fid].hasDynamicErr = true;
@@ -1091,7 +1193,7 @@ sema_control :: scope {
             if errTy := retErrChannelTy(tt, f.retTy) {
                 if !isOpenErrorChannel(tt, errTy) {
                     if f.hasDynamicErr {
-                        ctx.setErrAt(f.modId, f.nodeId, concat("cannot forward a bare-'!' result through the named error set '", concat(tt.formatTypeName(errTy), "': the source channel has no static member set")));
+                        ctx.setErrAt(f.modId, f.nodeId, concat("cannot forward a bare-`!` result through the named error set '", concat(tt.formatTypeName(errTy), "' — the source channel has no static member set")));
                         return;
                     }
                     ti : i64 = 0;
@@ -1401,7 +1503,7 @@ sema_control :: scope {
                             }
                             errNode := tree.tupleElements.items[tl.elements.start + (nVals as u32)].value;
                             knownTag : ?u32 = null;
-                            match inspectRaisedMember(ctx, modId, ctx.fnState.scopeId, errNode, errTy) {
+                            match inspectRaisedMember(ctx, modId, ctx.fnState.scopeId, errNode, errTy, errNode) {
                                 case .err_reported: return null;
                                 case .single: |tid| { knownTag = tid; }
                                 case .dynamic: {}
@@ -1412,7 +1514,7 @@ sema_control :: scope {
                                 recordOpenTagsToShapeKey(ctx, modId, evErr, errNode);
                                 if !recordExprErrCallees(ctx, ctx.fnState.fid, evErr) {
                                     if !isOpenErrorChannel(tt, errTy) {
-                                        ctx.setErrAt(modId, errNode, concat("cannot forward a bare-'!' result through the named error set '", concat(tt.formatTypeName(errTy), "': the source channel has no static member set")));
+                                        ctx.setErrAt(modId, errNode, concat("cannot forward a bare-`!` result through the named error set '", concat(tt.formatTypeName(errTy), "' — the source channel has no static member set")));
                                         return null;
                                     }
                                     ctx.funcs.items[ctx.fnState.fid].hasDynamicErr = true;
@@ -2538,7 +2640,11 @@ sema_control :: scope {
             recordDeclShadows(ctx, tree, sn, localsMark, *shadows);
             mark := markStmt(ctx);
             lowerBlockStmt(ctx, tree, sn, modId);
-            if ctx.hasErr() and !keepStmtErr(ctx, tree, sn, modId, mark) { break; }
+            if ctx.hasErr() {
+                if !keepStmtErr(ctx, tree, sn, modId, mark) { break; }
+            } else if ctx.keptErrs.len > mark.keptErrs and ctx.fnState.locals.len == mark.locals {
+                poisonFailedDecl(ctx, tree, sn, modId);
+            }
             if ctx.builder.isDead() { break; }
             si += 1;
         }
@@ -2604,6 +2710,7 @@ sema_control :: scope {
         loops: i64;
         buildScopes: i64;
         jniEnvs: i64;
+        keptErrs: i64;
     }
 
     private markStmt :: (ctx: *sema_ctx.SemaCtx) -> StmtMark {
@@ -2615,6 +2722,7 @@ sema_control :: scope {
             loops = fs.loops.len,
             buildScopes = fs.buildScopes.len,
             jniEnvs = fs.jniEnvStack.len,
+            keptErrs = ctx.keptErrs.len,
         };
     }
 
@@ -2645,6 +2753,11 @@ sema_control :: scope {
             noTys : [0]u32 = .[];
             ctx.builder.switchToBlock(ctx.builder.appendBlock("recover", noTys[0..0]));
         }
+        poisonFailedDecl(ctx, tree, sn, modId);
+        return true;
+    }
+
+    private poisonFailedDecl :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, sn: ast.NodeId, modId: u32) {
         name : ?string = null;
         typeNode : ?ast.NodeId = null;
         match tree.nodes.items[sn].data {
@@ -2658,14 +2771,14 @@ sema_control :: scope {
             }
             else: {}
         }
-        nm := name ?? return true;
-        if slice.equal(nm, "_") { return true; }
+        nm := name ?? return;
+        if slice.equal(nm, "_") { return; }
         if ta := typeNode {
             match sema_types.resolveTypeExpr(ctx, modId, ctx.fnState.scopeId, ta, *ctx.fnState.subst) {
                 case .ok: |tid| {
                     if !ctx.hasErr() and tid != ir_types.TYPE_VOID {
                         ctx.addLocal(sema_ctx.LocalVar{ name = nm, ty = tid, ptrRef = ctx.builder.alloca(tid) });
-                        return true;
+                        return;
                     }
                 }
                 else: {}
@@ -2673,7 +2786,6 @@ sema_control :: scope {
             ctx.errMsg = null;
         }
         ctx.fnState.poisoned.append(nm);
-        return true;
     }
 
     CondProof :: struct {
@@ -7138,7 +7250,7 @@ sema_control :: scope {
                     case .one: |tid| return tid;
                     case .ambiguous: {
                         if emitErr {
-                            ctx.setErrAt(modId, pat, concat("ambiguous error member '", concat(ename, concat("' in '", concat(tt.formatTypeName(subjTy), "': qualify it with its error set")))));
+                            emitAmbiguousErrMember(ctx, modId, pat, subjTy, ename);
                         }
                         return null;
                     }
@@ -7159,7 +7271,7 @@ sema_control :: scope {
                             }
                         }
                         if emitErr {
-                            ctx.setErrAt(modId, pat, concat("error set '", concat(tt.formatTypeName(subjTy), concat("' has no member '", concat(ename, "'")))));
+                            emitMemberNotInChannel(ctx, modId, pat, subjTy, "", ename);
                         }
                         return null;
                     }
@@ -7171,13 +7283,13 @@ sema_control :: scope {
                     case .one: |tid| return tid;
                     case .ambiguous: {
                         if emitErr {
-                            ctx.setErrAt(modId, pat, concat("ambiguous error member '", concat(ename, concat("' in '", concat(tt.formatTypeName(subjTy), "': qualify it with its error set")))));
+                            emitAmbiguousErrMember(ctx, modId, pat, subjTy, ename);
                         }
                         return null;
                     }
                     case .none: {
                         if emitErr {
-                            ctx.setErrAt(modId, pat, concat("error set '", concat(tt.formatTypeName(subjTy), concat("' has no member '", concat(ename, "'")))));
+                            emitMemberNotInChannel(ctx, modId, pat, subjTy, "", ename);
                         }
                         return null;
                     }
@@ -7191,12 +7303,27 @@ sema_control :: scope {
                     }
                     return null;
                 }
+                prefixSpell := sema_types.extractDotPath(tree, fa.object) ?? "";
                 objTy := sema_types.resolveConcreteType(ctx, modId, scopeId, fa.object, *ctx.fnState.subst) ?? {
-                    if emitErr { ctx.setErrAt(modId, pat, "error match pattern qualifier must name an error set"); }
+                    if emitErr {
+                        ctx.setErrWithHelpAt(
+                            modId,
+                            pat,
+                            concat("'", concat(prefixSpell, "' names no error set")),
+                            concat("a qualified arm names the set that declares the member — write `Set.", concat(fa.field, concat("`, or `.", concat(fa.field, "` where the channel already carries it")))),
+                        );
+                    }
                     return null;
                 };
                 if tt.kindOf(objTy) != .error_ty {
-                    if emitErr { ctx.setErrAt(modId, pat, "error match pattern qualifier must name an error set"); }
+                    if emitErr {
+                        ctx.setErrWithHelpAt(
+                            modId,
+                            pat,
+                            concat("'", concat(prefixSpell, "' names no error set")),
+                            concat("a qualified arm names the set that declares the member — write `Set.", concat(fa.field, concat("`, or `.", concat(fa.field, "` where the channel already carries it")))),
+                        );
+                    }
                     return null;
                 }
                 tid : u32 = 0;
@@ -7204,18 +7331,20 @@ sema_control :: scope {
                     case .one: |t| { tid = t; }
                     case .ambiguous: {
                         if emitErr {
-                            ctx.setErrAt(modId, pat, concat("ambiguous error member '", concat(fa.field, concat("' in '", concat(tt.formatTypeName(objTy), "'")))));
+                            emitAmbiguousErrMember(ctx, modId, pat, objTy, fa.field);
                         }
                         return null;
                     }
                     case .none: {
-                        if emitErr { ctx.setErrAt(modId, pat, concat("unknown error member: ", fa.field)); }
+                        if emitErr {
+                            ctx.setErrAt(modId, pat, concat("error set '", concat(prefixSpell, concat("' has no member '", concat(fa.field, "'")))));
+                        }
                         return null;
                     }
                 }
                 if !isOpenErrorChannel(tt, subjTy) and !isErrorTagInSet(tt, subjTy, tid) {
                     if emitErr {
-                        ctx.setErrAt(modId, pat, concat("error member '", concat(fa.field, concat("' is not in matched error set '", concat(tt.formatTypeName(subjTy), "'")))));
+                        emitMemberNotInChannel(ctx, modId, pat, subjTy, prefixSpell, fa.field);
                     }
                     return null;
                 }
@@ -8551,6 +8680,9 @@ sema_control :: scope {
             } else if sk == .optional {
                 discRef = ctx.builder.optionalHasValue(subjVal.ref);
             }
+            casePats := List(ast.NodeId).withCapacity(me.arms.len as i64);
+            defer casePats.deinit();
+            anyArmErr := false;
             ai = 0;
             while ai < me.arms.len {
                 arm := tree.matchArms.items[me.arms.start + ai];
@@ -8565,7 +8697,10 @@ sema_control :: scope {
                             armErrTags.items[ai] = tid;
                             cvOpt = tid;
                         } else {
-                            return null;
+                            ctx.keepErr();
+                            anyArmErr = true;
+                            ai += 1;
+                            continue;
                         }
                     } else {
                         cvOpt = resolveMatchCaseValue(ctx, modId, scopeId, subjVal.ty, pat);
@@ -8575,20 +8710,32 @@ sema_control :: scope {
                             tyName := sema_types.diagnosticTypeName(ctx, subjVal.ty);
                             ctx.setErrAt(modId, pat, concat("this match arm does not name a value of type '", concat(tyName, "'")));
                         }
-                        return null;
+                        ctx.keepErr();
+                        anyArmErr = true;
+                        ai += 1;
+                        continue;
                     };
                     ci : i64 = 0;
+                    dupFound := false;
                     while ci < cases.len {
                         if cases.items[ci].value == cv {
                             ctx.setErrAt(modId, pat, "duplicate match arm: an earlier arm already matches this value");
-                            return null;
+                            ctx.appendNoteAt(modId, casePats.items[ci], "first matched here");
+                            ctx.keepErr();
+                            anyArmErr = true;
+                            dupFound = true;
+                            break;
                         }
                         ci += 1;
                     }
-                    cases.append(sir.SwitchCase{ value = cv, target = armBlks.items[ai] });
+                    if !dupFound {
+                        cases.append(sir.SwitchCase{ value = cv, target = armBlks.items[ai] });
+                        casePats.append(pat);
+                    }
                 }
                 ai += 1;
             }
+            if anyArmErr { return null; }
             numCases = cases.len;
             ctx.builder.switchBr(discRef, fallbackBlk, noArgs[0..0], cases.items);
         }
@@ -8966,7 +9113,14 @@ sema_control :: scope {
                 };
                 if !sema_types.sameType(*ctx.irMod.types, prefTy, enumTy) {
                     if emitErr {
-                        ctx.setErrAt(modId, pat, concat("'", concat(ctx.irMod.types.formatTypeName(prefTy), concat("' does not match subject enum '", concat(ctx.irMod.types.formatTypeName(enumTy), "'")))));
+                        prefName := ctx.irMod.types.formatTypeName(prefTy);
+                        enumName := ctx.irMod.types.formatTypeName(enumTy);
+                        ctx.setErrWithHelpAt(
+                            modId,
+                            pat,
+                            concat("'", concat(prefName, concat("' is not '", concat(enumName, "' — a qualified arm names a variant of the subject's own type")))),
+                            concat("write `.", concat(fa.field, concat("` to name a variant of '", concat(enumName, "'")))),
+                        );
                     }
                     return null;
                 }

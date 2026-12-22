@@ -17,6 +17,7 @@
 @import "compiler/sema/closure.sx";
 @import "compiler/sema/decl.sx";
 @import "compiler/sema/expr.sx";
+@import "compiler/sema/control.sx";
 @import "compiler/sema/open_set.sx";
 @import "compiler/sema/cpu.sx";
 @import "compiler/sema/ffi.sx";
@@ -991,13 +992,13 @@ sema_coerce :: scope {
             return true;
         }
         if dstSent := tt.meta.items[dstTy].sentinel {
-            if (sk == .slice or sk == .array) and tt.meta.items[srcTy].sentinel == null and sema_types.sameType(tt, tt.types.items[srcTy].elemTy, tt.types.items[dstTy].elemTy) {
+            if (sk == .slice or sk == .array or sk == .many_pointer) and tt.meta.items[srcTy].sentinel == null and sema_types.sameType(tt, tt.types.items[srcTy].elemTy, tt.types.items[dstTy].elemTy) {
                 ir_types.appendStr(buf, "a value of type '");
                 sema_types.appendDiagnosticTypeName(ctx, buf, srcTy);
                 ir_types.appendStr(buf, "' does not coerce to '");
                 sema_types.appendDiagnosticTypeName(ctx, buf, dstTy);
                 ir_types.appendStr(buf, "': no conversion adds a terminator");
-                if srcTy == ir_types.TYPE_STRING and dstSent == 0 {
+                if srcTy == ir_types.TYPE_STRING and dstSent == 0 and tt.kindOf(dstTy) != .array {
                     ir_types.appendStr(buf, " — materialize one with mem.cloneZ(context.allocator, s)");
                 }
                 return true;
@@ -1006,10 +1007,11 @@ sema_coerce :: scope {
         return false;
     }
 
-    private errChannelPhrase :: (ctx: *sema_ctx.SemaCtx, errOpt: ?u32) -> string {
+    private errChannelPhrase :: (ctx: *sema_ctx.SemaCtx, errOpt: ?u32, isDyn: bool = false) -> string {
+        if isDyn { return "a dynamic error channel"; }
         eTy := errOpt ?? return "no error channel";
         tt := *ctx.irMod.types;
-        if tt.kindOf(eTy) == .error_ty and ir_types.isOpenErrorName(tt.getString(tt.types.items[eTy].name)) {
+        if tt.kindOf(eTy) == .error_ty and tt.meta.items[eTy].errorTags.len == 0 and ir_types.isOpenErrorName(tt.getString(tt.types.items[eTy].name)) {
             return "an inferred error channel";
         }
         return concat("the error channel '", concat(sema_types.diagnosticTypeName(ctx, eTy), "'"));
@@ -1060,10 +1062,18 @@ sema_coerce :: scope {
                     if errDiff {
                         msg := concat("a callable with ", concat(errChannelPhrase(ctx, sErr), concat(" does not fill a slot with ", concat(errChannelPhrase(ctx, dErr), " — a `Closure` or function-pointer slot takes exactly its own channel"))));
                         ctx.setAssignErrAt(modId, nid, msg);
-                        return true;
+                        if fk == .closure and tk == .function {
+                            ctx.keepErr();
+                        } else {
+                            return true;
+                        }
                     }
                 }
             }
+        }
+        if fk == .closure and tk == .function {
+            ctx.setAssignErrAt(modId, nid, "a closure value cannot be passed as a bare function-pointer `(...) -> ...` — its environment can't be carried across the bare ABI; pass the closure literal directly at the call site, or declare the parameter type as `Closure(...)`");
+            return true;
         }
         errNid := nid;
         match site {
@@ -1150,7 +1160,7 @@ sema_coerce :: scope {
             errTy := fTr.auxTy;
             if fk == .failable {
                 sTr := tt.types.items[val.ty];
-                if sema_types.sameType(tt, sTr.elemTy, valTy) {
+                if sema_types.sameType(tt, sTr.elemTy, valTy) and errorTagsSubset(tt, sTr.auxTy, errTy) {
                     sValTr := tt.types.items[sTr.elemTy];
                     if sValTr.kind == .void {
                         sErr := ctx.builder.structGet(sTr.auxTy, val.ref, 1, val.ty);
@@ -1371,11 +1381,23 @@ sema_coerce :: scope {
                 if si := ctx.structInfoFor(val.ty) {
                     if si.isLambdaEnv {
                         if !sema_closure.closureSigMatches(tt, si.lambdaParamTys.items, si.lambdaRetTy ?? ir_types.TYPE_VOID, targetTy) {
+                            if clTy := si.lambdaClosureTy {
+                                if reportCallableMismatch(ctx, clTy, targetTy, modId, nid, site) { return null; }
+                            }
                             ctx.setErrAt(modId, nid, concat("cannot convert lambda to '", concat(tt.formatTypeName(targetTy), "': signatures differ")));
                             return null;
                         }
                         if tt.types.items[val.ty].fields.len > 0 {
-                            ctx.setErrAt(modId, nid, concat("a capturing lambda does not erase to '", concat(tt.formatTypeName(targetTy), "': allocate with mem.closure")));
+                            errNid := match site {
+                                case .initializer: |init| init.decl;
+                                else: nid;
+                            };
+                            ctx.setErrWithHelpAt(
+                                modId,
+                                errNid,
+                                concat("a capturing lambda does not erase to '", concat(tt.formatTypeName(targetTy), "' — its environment has no home here")),
+                                "persist it with 'mem.closure(f)', or 'mem.closure(f, alloc)' to choose the allocator; a pointer to it ('*f') erases by borrowing",
+                            );
                             return null;
                         }
                         if tfid := si.lambdaTrampolineFid {
@@ -1390,8 +1412,27 @@ sema_coerce :: scope {
                     fi := ctx.funcs.items[fid];
                     uStart : i64 = if fi.hasImplicitCtx then 1 else 0;
                     userParams := fi.paramTys.items[uStart .. fi.paramTys.len];
-                    if fi.isCVariadic or !sema_closure.closureSigMatches(tt, userParams, fi.retTy, targetTy) {
+                    effRet := fi.retTy;
+                    srcIsDyn := false;
+                    if srcErr := sema_control.retErrChannelTy(tt, fi.retTy) {
+                        if ir_types.isOpenErrorName(tt.getString(tt.types.items[srcErr].name)) {
+                            if infCh := sema_control.funcInferredChannel(ctx, fid) {
+                                effRet = tt.failableOf(tt.types.items[fi.retTy].elemTy, infCh);
+                            } else {
+                                srcIsDyn = true;
+                            }
+                        }
+                    }
+                    if fi.isCVariadic or srcIsDyn or !sema_closure.closureSigMatches(tt, userParams, effRet, targetTy) {
                         if ctx.keptOtherError { return sema_ctx.ExprVal{ ref = ctx.builder.constUndef(targetTy), ty = targetTy }; }
+                        tTr := tt.types.items[targetTy];
+                        dErr := sema_control.retErrChannelTy(tt, tTr.elemTy);
+                        if srcIsDyn or !sema_types.sameType(tt, effRet, fi.retTy) {
+                            sErr := sema_control.retErrChannelTy(tt, effRet);
+                            msg := concat("a callable with ", concat(errChannelPhrase(ctx, sErr, srcIsDyn), concat(" does not fill a slot with ", concat(errChannelPhrase(ctx, dErr), " — a `Closure` or function-pointer slot takes exactly its own channel"))));
+                            ctx.setAssignErrAt(modId, nid, msg);
+                            return null;
+                        }
                         if reportCallableMismatch(ctx, val.ty, targetTy, modId, nid, .ordinary) { return null; }
                         ctx.setAssignErrAt(modId, nid, concat("cannot convert '", concat(sema_types.diagnosticTypeName(ctx, val.ty), concat("' to '", concat(sema_types.diagnosticTypeName(ctx, targetTy), "': function signatures differ")))));
                         return null;
@@ -1681,15 +1722,42 @@ sema_coerce :: scope {
 
         if fk == .error_ty and tk == .error_ty {
             if !errorTagsSubset(tt, val.ty, targetTy) {
-                ctx.setErrAt(modId, nid, concat("error member is not in target error set '", concat(tt.formatTypeName(targetTy), "'")));
+                errNid := match site {
+                    case .initializer: |init| init.decl;
+                    else: nid;
+                };
+                srcName := sema_types.diagnosticTypeName(ctx, val.ty);
+                dstName := sema_types.diagnosticTypeName(ctx, targetTy);
+                srcTags := tt.meta.items[val.ty].errorTags;
+                dstTags := tt.meta.items[targetTy].errorTags;
+                emitted := false;
+                si : i64 = 0;
+                while si < srcTags.len {
+                    rtag := srcTags.items[si];
+                    inDst := false;
+                    di : i64 = 0;
+                    while di < dstTags.len {
+                        if dstTags.items[di] == rtag { inDst = true; break; }
+                        di += 1;
+                    }
+                    if !inDst {
+                        ctx.setErrAt(modId, errNid, concat("cannot coerce error set '", concat(srcName, concat("' to '", concat(dstName, concat("': '", concat(tt.errorTags.items[rtag].name, concat("' is not a member of '", concat(dstName, "'")))))))));
+                        ctx.keepErr();
+                        emitted = true;
+                    }
+                    si += 1;
+                }
+                if !emitted {
+                    ctx.setErrAt(modId, errNid, concat("error member is not in target error set '", concat(dstName, "'")));
+                }
                 return null;
             }
             res := ctx.builder.conv(.bitcast, val.ref, val.ty, targetTy);
             return sema_ctx.ExprVal{ ref = res, ty = targetTy };
         }
 
-        if ctx.keptOtherError { return sema_ctx.ExprVal{ ref = ctx.builder.constUndef(targetTy), ty = targetTy }; }
         if reportCallableMismatch(ctx, val.ty, targetTy, modId, nid, site) { return null; }
+        if ctx.keptOtherError { return sema_ctx.ExprVal{ ref = ctx.builder.constUndef(targetTy), ty = targetTy }; }
         buf := List(u8).withCapacity(96);
         defer buf.deinit();
         match site {
@@ -3449,7 +3517,8 @@ sema_coerce :: scope {
                 return null;
             }
             if !errorTagsSubset(tt, lhs.ty, rhs.ty) and !errorTagsSubset(tt, rhs.ty, lhs.ty) {
-                ctx.setErrAt(modId, nid, concat("error channels '", concat(tt.formatTypeName(lhs.ty), concat("' and '", concat(tt.formatTypeName(rhs.ty), "' do not compare — one channel must hold the other's members")))));
+                at := comparisonOperand(ctx, modId, nid, true, chainIndex);
+                ctx.setErrAt(modId, at, concat("error channels '", concat(tt.formatTypeName(lhs.ty), concat("' and '", concat(tt.formatTypeName(rhs.ty), "' do not compare — one channel must hold the other's members")))));
                 return null;
             }
             tagOnly := isBareTagRef(ctx, lhs.ref) or isBareTagRef(ctx, rhs.ref);
