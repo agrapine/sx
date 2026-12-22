@@ -4835,6 +4835,9 @@ sema_types :: scope {
     }
 
     private resolveConstTypeAlias :: (ctx: *sema_ctx.SemaCtx, fd: symbols.DeclEntry) -> ?u32 {
+        if ctx.failedDecls.get(sema_ctx.SemaCtx.declKey(fd.modId, fd.nodeId)) != null {
+            return null;
+        }
         cacheKey := concat("ca:", sema_ctx.SemaCtx.declKey(fd.modId, fd.nodeId));
         if existing := ctx.declToType.get(cacheKey) {
             return existing;
@@ -6149,6 +6152,10 @@ sema_types :: scope {
                         return;
                     }
                 }
+                ctx.setErrAt(modId, leaf, concat("'", concat(decl.name, "' is not a type")));
+                return;
+            }
+            if decl.kind == .const_d {
                 ctx.setErrAt(modId, leaf, concat("'", concat(decl.name, "' is not a type")));
                 return;
             }
@@ -7565,6 +7572,133 @@ sema_types :: scope {
             bi += 1;
         }
         return false;
+    }
+
+    genericFnValName :: (ctx: *sema_ctx.SemaCtx, ty: u32) -> ?string {
+        if ctx.irMod.types.kindOf(ty) != .struct_ty { return null; }
+        si := ctx.structInfoFor(ty) ?? return null;
+        if !si.isGenericFnVal { return null; }
+        tree := ctx.treeOf(si.modId);
+        match tree.nodes.items[si.nodeId].data {
+            case .fn_decl: |idx| return tree.fnDecls.items[idx].name;
+            else: return null;
+        }
+    }
+
+    refuseGenericFnValConversion :: (ctx: *sema_ctx.SemaCtx, fromTy: u32, toTy: u32, modId: u32, nid: ast.NodeId) -> bool {
+        fnName := genericFnValName(ctx, fromTy) ?? return false;
+        if fromTy == toTy or toTy == sir.TYPE_UNRESOLVED { return false; }
+        ctx.setErrWithHelpAt(
+            modId,
+            nid,
+            concat("the generic function '", concat(fnName, concat("' has no runtime value, so it cannot become '", concat(diagnosticTypeName(ctx, toTy), "'")))),
+            "call it, bind it with ':=', or pass it where a compile-time value is taken",
+        );
+        if pe := ctx.errMsg {
+            ctx.errMsg = sema_ctx.PendingErr{ text = pe.text, assignability = true, bare = pe.bare };
+        }
+        return true;
+    }
+
+    refuseGenericFnValStorage :: (ctx: *sema_ctx.SemaCtx, ty: u32, modId: u32, nid: ast.NodeId, what: string) -> bool {
+        fnName := genericFnValName(ctx, ty) ?? return false;
+        ctx.setErrWithHelpAt(
+            modId,
+            nid,
+            concat("the generic function '", concat(fnName, concat("' has no runtime value, so it cannot be ", what))),
+            "call it, bind it with ':=', or pass it where a compile-time value is taken",
+        );
+        return true;
+    }
+
+    private hasBoundName :: (bound: *List(string), nm: string) -> bool {
+        i : i64 = 0;
+        while i < bound.len {
+            if slice.equal(bound.items[i], nm) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    private checkInlineStructTypeForBinder :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, bound: *List(string)) {
+        tree := ctx.treeOf(modId);
+        match tree.nodes.items[nid].data {
+            case .type_expr: |idx| {
+                te := tree.typeExprs.items[idx];
+                if te.is_generic and !hasBoundName(bound, te.name) {
+                    msg := List(u8).withCapacity(144 + te.name.len * 3);
+                    defer msg.deinit();
+                    ir_types.appendStr(*msg, "'$");
+                    ir_types.appendStr(*msg, te.name);
+                    ir_types.appendStr(*msg, "' cannot introduce a type parameter in a struct field; declare it in the struct header with `struct ($");
+                    ir_types.appendStr(*msg, te.name);
+                    ir_types.appendStr(*msg, ": Type) { ... }` and reference it as `");
+                    ir_types.appendStr(*msg, te.name);
+                    msg.append('`');
+                    ctx.setErrAt(modId, nid, msg.items);
+                    ctx.keepErr();
+                }
+            }
+            case .pointer_type_expr: |inner| checkInlineStructTypeForBinder(ctx, modId, inner, bound);
+            case .optional_type_expr: |inner| checkInlineStructTypeForBinder(ctx, modId, inner, bound);
+            case .slice_type_expr: |idx| checkInlineStructTypeForBinder(ctx, modId, tree.sliceTypeExprs.items[idx].element_type, bound);
+            case .many_pointer_type_expr: |idx| checkInlineStructTypeForBinder(ctx, modId, tree.manyPointerTypeExprs.items[idx].element_type, bound);
+            case .array_type_expr: |idx| checkInlineStructTypeForBinder(ctx, modId, tree.arrayTypeExprs.items[idx].element_type, bound);
+            case .parameterized_type_expr: |idx| {
+                pt := tree.paramTypeExprs.items[idx];
+                ai : u32 = 0;
+                while ai < pt.args.len {
+                    checkInlineStructTypeForBinder(ctx, modId, tree.nodeIds.items[pt.args.start + ai], bound);
+                    ai += 1;
+                }
+            }
+            else: {}
+        }
+    }
+
+    checkInlineStructFieldBinders :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, bound: *List(string)) {
+        tree := ctx.treeOf(modId);
+        match tree.nodes.items[nid].data {
+            case .block: |bIdx| {
+                bk := tree.blocks.items[bIdx];
+                si : u32 = 0;
+                while si < bk.stmts.len {
+                    checkInlineStructFieldBinders(ctx, modId, tree.nodeIds.items[bk.stmts.start + si], bound);
+                    si += 1;
+                }
+            }
+            case .var_decl: |vIdx| {
+                vd := tree.varDecls.items[vIdx];
+                if ta := vd.type_annotation { checkInlineStructFieldBinders(ctx, modId, ta, bound); }
+                if val := vd.value { checkInlineStructFieldBinders(ctx, modId, val, bound); }
+            }
+            case .const_decl: |cIdx| {
+                cd := tree.constDecls.items[cIdx];
+                if ta := cd.type_annotation { checkInlineStructFieldBinders(ctx, modId, ta, bound); }
+                checkInlineStructFieldBinders(ctx, modId, cd.value, bound);
+            }
+            case .lambda: |lIdx| {
+                la := tree.lambdas.items[lIdx];
+                pi : u32 = 0;
+                while pi < la.params.len {
+                    checkInlineStructFieldBinders(ctx, modId, tree.params.items[la.params.start + pi].type_expr, bound);
+                    pi += 1;
+                }
+                if rt := la.return_type { checkInlineStructFieldBinders(ctx, modId, rt, bound); }
+                checkInlineStructFieldBinders(ctx, modId, la.body, bound);
+            }
+            case .struct_decl: |sIdx| {
+                sd := tree.structDecls.items[sIdx];
+                if sd.type_params.len == 0 {
+                    fi : u32 = 0;
+                    while fi < sd.field_types.len {
+                        checkInlineStructTypeForBinder(ctx, modId, tree.nodeIds.items[sd.field_types.start + fi], bound);
+                        fi += 1;
+                    }
+                }
+            }
+            else: {}
+        }
     }
 
     findErrorTag :: (ctx: *sema_ctx.SemaCtx, errTy: u32, name: string) -> ?u32 {

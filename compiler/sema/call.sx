@@ -4908,8 +4908,14 @@ sema_call :: scope {
                 else: {
                     if av := sema_expr.lowerExpr(ctx, aNode, null) {
                         if av.diverged or ctx.builder.isDead() { return av; }
-                        argRefs.append(av.ref);
-                        argTys.append(av.ty);
+                        if sema_types.refuseGenericFnValConversion(ctx, av.ty, ir_types.TYPE_ANY, modId, aNode) {
+                            if !ctx.keepingBody() { return null; }
+                            ctx.keepErr();
+                            anyArgErr = true;
+                        } else {
+                            argRefs.append(av.ref);
+                            argTys.append(av.ty);
+                        }
                     } else {
                         if !ctx.keepingBody() { return null; }
                         if ctx.fnState.poisonHit { ctx.errMsg = null; ctx.fnState.poisonHit = false; } else { ctx.keepErr(); }
@@ -6111,6 +6117,65 @@ sema_call :: scope {
         return true;
     }
 
+    private callCalleeDisplayName :: (tree: *ast.Ast, callNid: ast.NodeId, fallback: string) -> string {
+        match tree.nodes.items[callNid].data {
+            case .call: |cIdx| {
+                cn := tree.calls.items[cIdx].callee;
+                match tree.nodes.items[cn].data {
+                    case .identifier: |idIdx| return tree.identifiers.items[idIdx].name;
+                    case .field_access: |faIdx| return tree.fieldAccesses.items[faIdx].field;
+                    else: {}
+                }
+            }
+            else: {}
+        }
+        return fallback;
+    }
+
+    private checkComptimeValFitsParam :: (ctx: *sema_ctx.SemaCtx, paramName: string, cv: sema_ctx.ComptimeVal, targetTy: u32, modId: u32, argNode: ast.NodeId) -> bool {
+        tt := *ctx.irMod.types;
+        tk := tt.kindOf(targetTy);
+        srcTyOpt : ?u32 = null;
+        match cv {
+            case .str_v: |_| {
+                if targetTy == ir_types.TYPE_STRING or targetTy == ir_types.TYPE_STRING_Z { return true; }
+                if tk == .array and tt.types.items[targetTy].elemTy == ir_types.TYPE_U8 { return true; }
+                if tk == .many_pointer and tt.types.items[targetTy].elemTy == ir_types.TYPE_U8 { return true; }
+                if tk == .optional {
+                    el := tt.types.items[targetTy].elemTy;
+                    if el == ir_types.TYPE_STRING or el == ir_types.TYPE_STRING_Z { return true; }
+                }
+                srcTyOpt = ir_types.TYPE_STRING;
+            }
+            case .bool_v: |_| {
+                if targetTy == ir_types.TYPE_BOOL { return true; }
+                if tk == .optional and tt.types.items[targetTy].elemTy == ir_types.TYPE_BOOL { return true; }
+                srcTyOpt = ir_types.TYPE_BOOL;
+            }
+            case .int_v: |_| {
+                if tt.isNumeric(targetTy) { return true; }
+                if tk == .optional and tt.isNumeric(tt.types.items[targetTy].elemTy) { return true; }
+                srcTyOpt = ir_types.TYPE_I64;
+            }
+            case .uint_v: |_| {
+                if tt.isNumeric(targetTy) { return true; }
+                if tk == .optional and tt.isNumeric(tt.types.items[targetTy].elemTy) { return true; }
+                srcTyOpt = ir_types.TYPE_U64;
+            }
+            case .float_v: |_| {
+                if tt.isNumeric(targetTy) { return true; }
+                if tk == .optional and tt.isNumeric(tt.types.items[targetTy].elemTy) { return true; }
+                srcTyOpt = ir_types.TYPE_F64;
+            }
+            else: return true;
+        }
+        if srcTy := srcTyOpt {
+            ctx.setErrAt(modId, argNode, concat("cannot initialize '", concat(paramName, concat("' of type '", concat(sema_types.diagnosticTypeName(ctx, targetTy), concat("' with a value of type '", concat(sema_types.diagnosticTypeName(ctx, srcTy), "'")))))));
+            return false;
+        }
+        return true;
+    }
+
     private prepassGenericArgs :: (ctx: *sema_ctx.SemaCtx, fnModId: u32, fnScopeId: u32, fd: ast.FnDecl, argsRange: ast.SliceRange, posStart: i64, packParamIdx: ?i64, callModId: u32, callScopeId: u32, sub: *sema_ctx.TypeSubst, fnGenNames: *List(string)) -> bool {
         if !prepassGenericArgsRound(ctx, fnModId, fnScopeId, fd, argsRange, posStart, packParamIdx, callModId, callScopeId, sub, fnGenNames, false, false) {
             return false;
@@ -6816,6 +6881,9 @@ sema_call :: scope {
             }
         }
 
+        seenNamed := false;
+        namedErr := false;
+        calleeDispName := callCalleeDisplayName(callTree, callNid, fd.name);
         ai : u32 = 0;
         while ai < argsRange.len {
             aNode := callTree.nodeIds.items[argsRange.start + ai];
@@ -6827,6 +6895,7 @@ sema_call :: scope {
                     na := callTree.namedArgs.items[naIdx];
                     argExpr = na.value;
                     isNamed = true;
+                    seenNamed = true;
                     found : ?i64 = null;
                     k : i64 = 0;
                     while k < pCount {
@@ -6835,13 +6904,53 @@ sema_call :: scope {
                         k += 1;
                     }
                     if fk := found {
+                        fp := fnTree.params.items[(fd.params.start as i64) + fk];
+                        if fp.is_variadic or fp.is_pack {
+                            ctx.setErrAt(callModId, aNode, concat("variadic parameter '", concat(fp.name, "' cannot be bound by name — a variadic tail is positional-only")));
+                            return false;
+                        }
+                        if fp.is_comptime {
+                            ctx.setErrAt(callModId, aNode, concat("comptime parameter '$", concat(fp.name, "' cannot be bound by name — comptime `$` parameters bind through the type/value argument machinery")));
+                            return false;
+                        }
+                        if fk < posStart {
+                            ctx.setErrAt(callModId, aNode, concat("parameter '", concat(fp.name, "' is already bound by the receiver of this call")));
+                            return false;
+                        }
+                        if prep.bound.items[fk].present or fk < posIdx {
+                            ctx.setErrAt(callModId, aNode, concat("parameter '", concat(fp.name, "' is bound more than once")));
+                            return false;
+                        }
                         targetIdx = fk;
                     } else {
-                        ctx.setErrAt(callModId, aNode, concat("unknown named argument: ", na.name));
+                        best : ?string = null;
+                        limit := na.name.len / 3;
+                        if limit < 1 { limit = 1; }
+                        bestDist := limit + 1;
+                        k = posStart;
+                        while k < pCount {
+                            p := fnTree.params.items[(fd.params.start as i64) + k];
+                            dist := editDistance(p.name, na.name);
+                            if dist < bestDist {
+                                bestDist = dist;
+                                best = p.name;
+                            }
+                            k += 1;
+                        }
+                        if b := best {
+                            ctx.setErrAt(callModId, aNode, concat("'", concat(calleeDispName, concat("' has no parameter named '", concat(na.name, concat("' — did you mean '", concat(b, "'?")))))));
+                        } else {
+                            ctx.setErrAt(callModId, aNode, concat("'", concat(calleeDispName, concat("' has no parameter named '", concat(na.name, "'")))));
+                        }
                         return false;
                     }
                 }
-                else: {}
+                else: {
+                    if seenNamed {
+                        ctx.setErrAt(callModId, aNode, "positional argument after a named argument — name it or move it before the named arguments");
+                        return false;
+                    }
+                }
             }
 
             if !isNamed {
@@ -7107,6 +7216,11 @@ sema_call :: scope {
                         soFarSub.bindRuntime(p.name, rt);
                         prep.bound.items[targetIdx] = BoundArg{ present = true, val = av };
                     } else {
+                        if pt := pTypeTyOpt {
+                            if !checkComptimeValFitsParam(ctx, p.name, cv, pt, callModId, argExpr) {
+                                return false;
+                            }
+                        }
                         valTyOpt : ?u32 = null;
                         if pt := pTypeTyOpt {
                             if ctx.irMod.types.isInt(pt) or ctx.irMod.types.isFloat(pt) or pt == ir_types.TYPE_BOOL or pt == ir_types.TYPE_STRING or ctx.irMod.types.kindOf(pt) == .enum_ty {
@@ -7262,6 +7376,26 @@ sema_call :: scope {
                     if ctx.hasErr() { return false; }
                     prep.bound.items[pi] = BoundArg{ present = true, val = dv };
                 } else if !(p.is_comptime and packFollows(fnTree, fd, pi)) {
+                    if seenNamed and !namedErr {
+                        missingBuf := List(u8).withCapacity(64);
+                        defer missingBuf.deinit();
+                        mCnt : i64 = 0;
+                        mi := pi;
+                        while mi < pCount {
+                            mp := fnTree.params.items[(fd.params.start as i64) + mi];
+                            if !mp.is_pack and !mp.is_variadic and !prep.bound.items[mi].present and mp.default_expr == null and ctx.getInheritedParamDefault(fnModId, fnNodeId, mi as u32) == null {
+                                if mCnt > 0 { ir_types.appendStr(*missingBuf, ", "); }
+                                missingBuf.append('\'');
+                                ir_types.appendStr(*missingBuf, mp.name);
+                                missingBuf.append('\'');
+                                mCnt += 1;
+                            }
+                            mi += 1;
+                        }
+                        plural := if mCnt == 1 then "" else "s";
+                        ctx.setErrAt(callModId, ctx.calleeNode(callModId, callNid), concat("call to '", concat(calleeDispName, concat("' is missing required parameter", concat(plural, concat(" ", missingBuf.items))))));
+                        return false;
+                    }
                     expCnt := pCount - (if recvOpt != null then 1 else 0);
                     reportCallArity(ctx, fnModId, fnNodeId, fd, baseSubst.selfType, expCnt, argsRange.len as i64, callModId, callNid);
                     return false;
