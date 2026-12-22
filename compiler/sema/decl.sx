@@ -1069,6 +1069,10 @@ sema_decl :: scope {
             if ctx.hasErr() { return; }
         }
         ctx.contextSettled = true;
+        if ctx.syms.hasContextStruct {
+            sema_ct.settleContextDefaults(ctx);
+            ctx.keepErr();
+        }
 
         typed := true;
         while typed and !ctx.hasErr() {
@@ -2214,6 +2218,52 @@ sema_decl :: scope {
                                 if ctx.failedDecls.get(sema_ctx.SemaCtx.declKey(fd.modId, fd.nodeId)) != null {
                                     return .ok(sir.ConstVal{ tag = .zeroinit });
                                 }
+                                ftree0 := ctx.treeOf(fd.modId);
+                                match ftree0.nodes.items[fd.nodeId].data {
+                                    case .const_decl: |cdIdx0| {
+                                        cd0 := ftree0.constDecls.items[cdIdx0];
+                                        if cd0.type_annotation != null and tt.isInt(ty) {
+                                            mark0 := ctx.constVisiting.len;
+                                            if ctx.enterConstVisiting(fd.modId, fd.nodeId, fd.name) {
+                                                match sema_coerce.evalConstInt128(ctx, fd.modId, fd.scopeId, cd0.value, *emptySub) {
+                                                    case .ok: |iv| {
+                                                        ctx.leaveConstVisiting(mark0);
+                                                        if !sema_coerce.i128FitsTarget(tt, iv, ty) {
+                                                            ctx.setErrAt(fd.modId, cd0.value, sema_coerce.i128RangeMsg(tt, iv, ty));
+                                                            return .not_const;
+                                                        }
+                                                        return .ok(sir.ConstVal{ tag = .int, intVal = @reinterpret(i64, iv.lo) });
+                                                    }
+                                                    case .overflow: {
+                                                        ctx.leaveConstVisiting(mark0);
+                                                        ctx.setErrAt(fd.modId, cd0.value, "integer constant overflows 128 bits");
+                                                        return .not_const;
+                                                    }
+                                                    case .div_zero: {
+                                                        ctx.leaveConstVisiting(mark0);
+                                                        ctx.setErrAt(fd.modId, cd0.value, "integer constant divides by zero");
+                                                        return .not_const;
+                                                    }
+                                                    case .not_const: {}
+                                                }
+                                                cv0 := sema_ct.evalConstInDeclScope(ctx, fd.modId, fd.scopeId, cd0.value, *emptySub);
+                                                ctx.leaveConstVisiting(mark0);
+                                                if !ctx.hasErr() {
+                                                    match cv0 {
+                                                        case .float_v: |_| {
+                                                            return sirConstToAggRes(sema_coerce.comptimeValToSirConst(ctx, fd.modId, cd0.value, cv0, ty));
+                                                        }
+                                                        case .f32_v: |_| {
+                                                            return sirConstToAggRes(sema_coerce.comptimeValToSirConst(ctx, fd.modId, cd0.value, cv0, ty));
+                                                        }
+                                                        else: {}
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    else: {}
+                                }
                                 if tt.kindOf(ty) == .array or tt.kindOf(ty) == .struct_ty or tt.kindOf(ty) == .union_ty {
                                     mark := ctx.constVisiting.len;
                                     if ctx.enterConstVisiting(fd.modId, fd.nodeId, fd.name) {
@@ -2222,8 +2272,16 @@ sema_decl :: scope {
                                         match ftree.nodes.items[fd.nodeId].data {
                                             case .const_decl: |cdIdx| {
                                                 cd := ftree.constDecls.items[cdIdx];
-                                                sameType := true;
-                                                if tt.kindOf(ty) == .union_ty {
+                                                isScalarLit := false;
+                                                match ftree.nodes.items[cd.value].data {
+                                                    case .int_literal: |_| { isScalarLit = true; }
+                                                    case .float_literal: |_| { isScalarLit = true; }
+                                                    case .bool_literal: |_| { isScalarLit = true; }
+                                                    case .char_literal: |_| { isScalarLit = true; }
+                                                    else: {}
+                                                }
+                                                sameType := !isScalarLit;
+                                                if sameType and tt.kindOf(ty) == .union_ty {
                                                     if ta := cd.type_annotation {
                                                         sameType = sema_types.resolveConcreteType(ctx, fd.modId, fd.scopeId, ta, *emptySub) == ty;
                                                     }
@@ -5380,13 +5438,17 @@ sema_decl :: scope {
 
     initDefaultContextInMain :: (ctx: *sema_ctx.SemaCtx) -> ?u32 {
         ctxTy := sema_types.ensureContextType(ctx) ?? return null;
-        order := sema_ct.computeContextInitOrder(ctx) ?? return null;
-        defer order.deinit();
-
         ctxSlot := ctx.builder.alloca(ctxTy);
         z := ctx.builder.constNull(ctxTy);
         ctx.builder.store(ctxSlot, z, ctxTy);
         ctx.fnState.ctxPtrRef = ctxSlot;
+
+        orderOpt := sema_ct.computeContextInitOrder(ctx);
+        order := orderOpt ?? {
+            if ctx.hasErr() { return null; }
+            return ctxSlot;
+        };
+        defer order.deinit();
 
         savedStaticFold := ctx.inStaticContextFold;
         ctx.inStaticContextFold = true;
@@ -7793,6 +7855,49 @@ sema_decl :: scope {
         if ctx.failedDecls.get(sema_ctx.SemaCtx.declKey(modId, nodeId)) != null {
             return;
         }
+        if !hasStorage {
+            cTree := ctx.treeOf(modId);
+            isRunVal := false;
+            isEnumLitVal := false;
+            match cTree.nodes.items[valNodeId].data {
+                case .comptime_expr: |_| { isRunVal = true; }
+                case .enum_literal: |_| { isEnumLitVal = true; }
+                else: {}
+            }
+            if !isRunVal {
+                tt := *ctx.irMod.types;
+                if tt.isInt(tid) {
+                    match sema_coerce.evalConstInt128(ctx, modId, scopeId, valNodeId, *empty) {
+                        case .ok: |_| {
+                            ctx.contextWaitHit = savedWait;
+                            return;
+                        }
+                        else: {}
+                    }
+                    cvF := sema_ct.evalConstInDeclScope(ctx, modId, scopeId, valNodeId, *empty);
+                    if !ctx.hasErr() {
+                        match cvF {
+                            case .float_v: |fv| {
+                                if sema_coerce.isIntegralFloat(fv) {
+                                    ctx.contextWaitHit = savedWait;
+                                    return;
+                                }
+                            }
+                            case .f32_v: |fv| {
+                                if sema_coerce.isIntegralFloat(fv as f64) {
+                                    ctx.contextWaitHit = savedWait;
+                                    return;
+                                }
+                            }
+                            else: {}
+                        }
+                    }
+                } else if tt.kindOf(tid) == .enum_ty and tt.types.items[tid].hasPayload and isEnumLitVal {
+                    ctx.contextWaitHit = savedWait;
+                    return;
+                }
+            }
+        }
         beforeKept := ctx.keptErrs.len;
         built := tryBuildConstAggregateWithSubst(ctx, modId, scopeId, valNodeId, tid, *empty, name);
         if !endEscapeProbe(ctx, probe, constBuilt(built) and isArrayLiteral(ctx.treeOf(modId), valNodeId)) {
@@ -7803,8 +7908,9 @@ sema_decl :: scope {
             case .ok: |_| {}
             case .needs_opt_init: {}
             case .not_const: {
+                waitWasHit := ctx.contextWaitHit;
                 ctx.contextWaitHit = savedWait;
-                if canDefer and !ctx.hasErr() and ctx.keptErrs.len == beforeKept {
+                if canDefer and waitWasHit and !ctx.hasErr() and ctx.keptErrs.len == beforeKept {
                     ctx.deferredConstChecks.append(sema_ctx.DeferredConstCheck{
                         modId = modId,
                         scopeId = scopeId,
@@ -8017,7 +8123,7 @@ sema_decl :: scope {
                                 case .comptime_expr: |_| { isRunConst = true; }
                                 else: {}
                             }
-                            if !isRunConst {
+                            if !isRunConst and !constHasStorage(cd) {
                                 checkTypedConstInit(
                                     ctx,
                                     modId,
@@ -8026,7 +8132,7 @@ sema_decl :: scope {
                                     cd.value,
                                     tid,
                                     cd.name,
-                                    constHasStorage(cd),
+                                    false,
                                     !ctx.contextSettled and !ctx.inModuleExpansion,
                                 );
                             }
@@ -8041,7 +8147,7 @@ sema_decl :: scope {
                                     case .comptime_expr: |_| { isRunConst = true; }
                                     else: {}
                                 }
-                                if !isRunConst {
+                                if !isRunConst and !constHasStorage(cd) {
                                     checkTypedConstInit(
                                         ctx,
                                         modId,
@@ -8050,7 +8156,7 @@ sema_decl :: scope {
                                         cd.value,
                                         tid,
                                         cd.name,
-                                        constHasStorage(cd),
+                                        false,
                                         !ctx.contextSettled and !ctx.inModuleExpansion,
                                     );
                                 }

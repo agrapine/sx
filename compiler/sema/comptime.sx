@@ -6214,10 +6214,16 @@ sema_ct :: scope {
                 ctx.pendingBodiesHead = savedHead;
             }
             ctx.comptimeArmDepth += 1;
+            savedCheckRun := ctx.inCheckRunFunction;
+            ctx.inCheckRunFunction = true;
             fid := sema_decl.ensureFunction(ctx, modId, scopeId, nid, subst, null);
             ctx.comptimeArmDepth -= 1;
-            if fid == null { return false; }
+            if fid == null {
+                ctx.inCheckRunFunction = savedCheckRun;
+                return false;
+            }
             sema_decl.drainPendingBodies(ctx);
+            ctx.inCheckRunFunction = savedCheckRun;
             return !ctx.hasErr();
         }
 
@@ -15888,6 +15894,9 @@ sema_ct :: scope {
         declName : ?string = if gn := globalName { gn } else { enclosingDeclName(ctx, modId, exprNode) };
         if res.flow == .raised {
             ctx.openSets.awaitingLayout = savedAwait;
+            if ctx.inCheckRunFunction {
+                return RunOutcome{ val = .int_v(0) };
+            }
             tagNm := if res.val.strVal.len > 0 then res.val.strVal else "<error>";
             label := if dn := declName { dn } else { nextRootFrame(ctx, "__ct") };
             if ctx.graph.singleLineDiagnostics {
@@ -17228,7 +17237,7 @@ sema_ct :: scope {
         }
     }
 
-    private dfsContextInitOrder :: (ctx: *sema_ctx.SemaCtx, ci: i64, allDeps: *List(List(i64)), state: *List(u8), order: *List(i64)) -> bool {
+    private dfsContextInitOrder :: (ctx: *sema_ctx.SemaCtx, ci: i64, allDeps: *List(List(i64)), state: *List(u8), order: *List(i64), reportCycle: bool) -> bool {
         state.items[ci] = 1;
         deps := allDeps.items[ci];
         di : i64 = 0;
@@ -17236,25 +17245,117 @@ sema_ct :: scope {
             dep := deps.items[di];
             if state.items[dep] == 1 {
                 depCe := ctx.syms.contextExtends.items[dep];
-                errNid := depCe.nodeId;
-                depTree := ctx.treeOf(depCe.modId);
-                match depTree.nodes.items[depCe.nodeId].data {
-                    case .context_extend_decl: |ceIdx| {
-                        if dn := depTree.contextExtends.items[ceIdx].default_expr { errNid = dn; }
+                ctx.failedContextFields.put(depCe.fieldName, 1);
+                ctx.failedContextFields.put(ctx.syms.contextExtends.items[ci].fieldName, 1);
+                if reportCycle {
+                    errNid := depCe.nodeId;
+                    depTree := ctx.treeOf(depCe.modId);
+                    match depTree.nodes.items[depCe.nodeId].data {
+                        case .context_extend_decl: |ceIdx| {
+                            if dn := depTree.contextExtends.items[ceIdx].default_expr { errNid = dn; }
+                        }
+                        else: {}
                     }
-                    else: {}
+                    ctx.setErrAt(depCe.modId, errNid, concat("the default of context field '", concat(depCe.fieldName, "' depends on itself")));
                 }
-                ctx.setErrAt(depCe.modId, errNid, concat("the default of context field '", concat(depCe.fieldName, "' depends on itself")));
                 return false;
             }
             if state.items[dep] == 0 {
-                if !dfsContextInitOrder(ctx, dep, allDeps, state, order) { return false; }
+                if !dfsContextInitOrder(ctx, dep, allDeps, state, order, reportCycle) {
+                    ctx.failedContextFields.put(ctx.syms.contextExtends.items[ci].fieldName, 1);
+                    return false;
+                }
             }
             di += 1;
         }
         state.items[ci] = 2;
         order.append(ci);
         return true;
+    }
+
+    settleContextDefaults :: (ctx: *sema_ctx.SemaCtx) {
+        n := ctx.syms.contextExtends.len;
+        if n == 0 { return; }
+        ctxTyOpt := sema_types.ensureContextType(ctx);
+        allDeps := List(List(i64)).withCapacity(n);
+        ci : i64 = 0;
+        while ci < n {
+            deps := List(i64){};
+            visitedConsts := List(string){};
+            visitedTypes := List(u32){};
+            ce := ctx.syms.contextExtends.items[ci];
+            ftyOpt : ?u32 = null;
+            if cty := ctxTyOpt {
+                if ci < ctx.irMod.types.types.items[cty].fields.len {
+                    ftyOpt = ctx.irMod.types.types.items[cty].fields.items[ci].ty;
+                }
+            }
+            etree := ctx.treeOf(ce.modId);
+            match etree.nodes.items[ce.nodeId].data {
+                case .context_extend_decl: |ceIdx| {
+                    if defN := etree.contextExtends.items[ceIdx].default_expr {
+                        collectContextDepsInNode(ctx, ce.modId, ce.scopeId, defN, ftyOpt, *deps, *visitedConsts, *visitedTypes);
+                    } else if fty := ftyOpt {
+                        collectContextDepsFromDefaultType(ctx, fty, *deps, *visitedConsts, *visitedTypes);
+                    }
+                }
+                else: {}
+            }
+            visitedConsts.deinit();
+            visitedTypes.deinit();
+            allDeps.append(deps);
+            ci += 1;
+        }
+        state := List(u8).withCapacity(n);
+        order := List(i64).withCapacity(n);
+        ci = 0;
+        while ci < n { state.append(0); ci += 1; }
+        ci = 0;
+        while ci < n {
+            if state.items[ci] == 0 {
+                if !dfsContextInitOrder(ctx, ci, *allDeps, *state, *order, true) {
+                    ctx.keepErr();
+                    break;
+                }
+            }
+            ci += 1;
+        }
+        ci = 0;
+        while ci < allDeps.len { allDeps.items[ci].deinit(); ci += 1; }
+        allDeps.deinit();
+        state.deinit();
+        order.deinit();
+    }
+
+    appendRegisteredContextFieldsNote :: (ctx: *sema_ctx.SemaCtx) {
+        n := ctx.syms.contextExtends.len;
+        if n == 0 { return; }
+        buf := List(u8).withCapacity(256);
+        ir_types.appendStr(*buf, "registered context fields:");
+        ci : i64 = 0;
+        while ci < n {
+            ce := ctx.syms.contextExtends.items[ci];
+            mod := ctx.graph.modules.items[ce.modId];
+            tySpell := "?";
+            match mod.tree.nodes.items[ce.nodeId].data {
+                case .context_extend_decl: |ceIdx| {
+                    te := mod.tree.contextExtends.items[ceIdx].type_expr;
+                    sp := mod.tree.nodes.items[te].span;
+                    if sp.start <= sp.end() and (sp.end() as i64) <= mod.source.len {
+                        tySpell = mod.source[(sp.start as i64)..(sp.end() as i64)];
+                    }
+                }
+                else: {}
+            }
+            ir_types.appendStr(*buf, "\n    ");
+            ir_types.appendStr(*buf, ce.fieldName);
+            ir_types.appendStr(*buf, ": ");
+            ir_types.appendStr(*buf, tySpell);
+            ir_types.appendStr(*buf, "   — ");
+            ir_types.appendStr(*buf, mod.path);
+            ci += 1;
+        }
+        ctx.appendPlainNote(buf.items);
     }
 
     computeContextInitOrder :: (ctx: *sema_ctx.SemaCtx) -> ?List(i64) {
@@ -17301,7 +17402,7 @@ sema_ct :: scope {
         ci = 0;
         while ci < n {
             if state.items[ci] == 0 {
-                if !dfsContextInitOrder(ctx, ci, *allDeps, *state, *order) {
+                if !dfsContextInitOrder(ctx, ci, *allDeps, *state, *order, ctx.failedContextFields.get(ctx.syms.contextExtends.items[ci].fieldName) == null) {
                     ok = false;
                     break;
                 }
@@ -17402,9 +17503,13 @@ sema_ct :: scope {
         f0Node := stepNodes.items[steps.len - 1];
         ci := findContextExtendIdx(ctx, f0) ?? {
             ctx.setErrAt(modId, f0Node, concat("field '", concat(f0, "' not found on type 'Context'")));
+            appendRegisteredContextFieldsNote(ctx);
             return .err;
         };
         ce := ctx.syms.contextExtends.items[ci];
+        if ctx.failedContextFields.get(ce.fieldName) != null {
+            return .err;
+        }
         curTy := tt.types.items[ctxTy].fields.items[ci].ty;
         defOpt : ?ast.NodeId = null;
         etree := ctx.treeOf(ce.modId);
@@ -17514,9 +17619,14 @@ sema_ct :: scope {
                                 nextCi := findContextExtendIdx(ctx, fname) ?? {
                                     curSubst.items.deinit();
                                     ctx.setErrAt(modId, fNode, concat("field '", concat(fname, "' not found on type 'Context'")));
+                                    appendRegisteredContextFieldsNote(ctx);
                                     return .err;
                                 };
                                 nextCe := ctx.syms.contextExtends.items[nextCi];
+                                if ctx.failedContextFields.get(nextCe.fieldName) != null {
+                                    curSubst.items.deinit();
+                                    return .err;
+                                }
                                 nextDefOpt : ?ast.NodeId = null;
                                 nextTree := ctx.treeOf(nextCe.modId);
                                 match nextTree.nodes.items[nextCe.nodeId].data {
