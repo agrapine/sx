@@ -794,6 +794,16 @@ sema_types :: scope {
             return null;
         }
         if dot != null { return null; }
+        if ctx.fnState.active and ctx.fnState.modId == modId {
+            if lv := ctx.lookupLocal(name) {
+                if lv.localDecl == null {
+                    match lv.comptimeVal {
+                        case .type_v: |_| {}
+                        else: return concat("'", concat(name, "' is not a type"));
+                    }
+                }
+            }
+        }
         if ctx.hasErr() { return null; }
         match outOfView(ctx, modId, name, false) {
             case .declared_private: return concat("type '", concat(name, "' is private to its declaring module"));
@@ -1635,7 +1645,7 @@ sema_types :: scope {
         return null;
     }
 
-    evalTypeInt :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, subst: *sema_ctx.TypeSubst) -> ?i64 {
+    evalTypeInt :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, subst: *sema_ctx.TypeSubst, paramName: ?string = null) -> ?i64 {
         savedView := ctx.enterView(modId, nid);
         defer ctx.leaveView(savedView);
         savedShallow := shallowTypeRefDepth;
@@ -1647,7 +1657,11 @@ sema_types :: scope {
             case .int_literal: |idx| {
                 rawU := tree.intLiterals.items[idx].value;
                 if rawU > (0x7FFFFFFFFFFFFFFF as u64) {
-                    ctx.setErrAt(modId, nid, "integer value exceeds i64.max");
+                    if pn := paramName {
+                        ctx.setErrAt(modId, nid, concat("value ", concat(sema_ctx.SemaCtx.u64Key(rawU), concat(" does not fit in parameter ", concat(pn, ": a generic value parameter holds an i64")))));
+                    } else {
+                        ctx.setErrAt(modId, nid, "integer value exceeds i64.max");
+                    }
                     return null;
                 }
                 return @reinterpret(i64, rawU);
@@ -1694,7 +1708,11 @@ sema_types :: scope {
                     case .int_v: |iv| return iv;
                     case .uint_v: |uv| {
                         if uv > (0x7FFFFFFFFFFFFFFF as u64) {
-                            ctx.setErrAt(modId, nid, "integer value exceeds i64.max");
+                            if pn := paramName {
+                                ctx.setErrAt(modId, nid, concat("value ", concat(sema_ctx.SemaCtx.u64Key(uv), concat(" does not fit in parameter ", concat(pn, ": a generic value parameter holds an i64")))));
+                            } else {
+                                ctx.setErrAt(modId, nid, "integer value exceeds i64.max");
+                            }
                             return null;
                         }
                         return @reinterpret(i64, uv);
@@ -4033,6 +4051,54 @@ sema_types :: scope {
         vtFields := List(sir.FieldRec).withCapacity(pd.methods.len as i64);
         methods := List(sema_ctx.IfaceMethodSig).withCapacity(pd.methods.len as i64);
 
+        typeMentionsSelf :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
+        match tree.nodes.items[nid].data {
+            case .type_expr: |idx| {
+                te := tree.typeExprs.items[idx];
+                return te.is_this or slice.equal(te.name, "Self");
+            }
+            case .identifier: |idx| return slice.equal(tree.identifiers.items[idx].name, "Self");
+            case .pointer_type_expr: |inner| return typeMentionsSelf(tree, inner);
+            case .optional_type_expr: |inner| return typeMentionsSelf(tree, inner);
+            case .slice_type_expr: |idx| return typeMentionsSelf(tree, tree.sliceTypeExprs.items[idx].element_type);
+            case .many_pointer_type_expr: |idx| return typeMentionsSelf(tree, tree.manyPointerTypeExprs.items[idx].element_type);
+            case .array_type_expr: |idx| return typeMentionsSelf(tree, tree.arrayTypeExprs.items[idx].element_type);
+            case .parameterized_type_expr: |idx| {
+                pt := tree.paramTypeExprs.items[idx];
+                if slice.equal(pt.name, "Self") { return true; }
+                i : u32 = 0;
+                while i < pt.args.len {
+                    if typeMentionsSelf(tree, tree.nodeIds.items[pt.args.start + i]) { return true; }
+                    i += 1;
+                }
+                return false;
+            }
+            case .tuple_type_expr: |idx| {
+                tte := tree.tupleTypeExprs.items[idx];
+                i : u32 = 0;
+                while i < tte.field_types.len {
+                    if typeMentionsSelf(tree, tree.nodeIds.items[tte.field_types.start + i]) { return true; }
+                    i += 1;
+                }
+                return false;
+            }
+            case .return_type_expr: |idx| {
+                rte := tree.returnTypeExprs.items[idx];
+                i : u32 = 0;
+                while i < rte.field_types.len {
+                    if typeMentionsSelf(tree, tree.nodeIds.items[rte.field_types.start + i]) { return true; }
+                    i += 1;
+                }
+                return false;
+            }
+            else: return false;
+        }
+    }
+
+        interfaceSelfPastReceiverMsg :: (methodName: string, ifaceName: string) -> string {
+        return concat("'", concat(methodName, concat("' mentions 'Self' past the receiver, so an interface cannot carry it — declare '", concat(ifaceName, concat("' as a constraint and bind through it ('$T/", concat(ifaceName, "')"))))));
+    }
+
         mi : u32 = 0;
         while mi < pd.methods.len {
             pm := tree.requiredMethods.items[pd.methods.start + mi];
@@ -4044,6 +4110,14 @@ sema_types :: scope {
             pi : u32 = 0;
             while pi < pm.params.len {
                 pNode := tree.nodeIds.items[pm.params.start + pi];
+                if pd.kind == .erased_kind and typeMentionsSelf(tree, pNode) {
+                    ctx.setErrAt(modId, pNode, interfaceSelfPastReceiverMsg(pm.name, pd.name));
+                    sigParams.deinit();
+                    fnParams.deinit();
+                    vtFields.deinit();
+                    methods.deinit();
+                    return null;
+                }
                 pty := resolveConcreteType(ctx, modId, scopeId, pNode, *sub) ?? {
                     ctx.setErrAt(modId, pNode, concat("unresolved parameter type in interface ", pd.name));
                     sigParams.deinit();
@@ -4058,6 +4132,14 @@ sema_types :: scope {
             }
             rty : u32 = ir_types.TYPE_VOID;
             if rt := pm.return_type {
+                if pd.kind == .erased_kind and typeMentionsSelf(tree, rt) {
+                    ctx.setErrAt(modId, rt, interfaceSelfPastReceiverMsg(pm.name, pd.name));
+                    sigParams.deinit();
+                    fnParams.deinit();
+                    vtFields.deinit();
+                    methods.deinit();
+                    return null;
+                }
                 rty = resolveReturnConcreteType(ctx, modId, scopeId, rt, *sub) ?? {
                     ctx.setErrAt(modId, rt, concat("unresolved return type in interface ", pd.name));
                     sigParams.deinit();
@@ -5742,7 +5824,22 @@ sema_types :: scope {
         return null;
     }
 
-    collectGenericArgs :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, rawArgs: ast.SliceRange, subst: *sema_ctx.TypeSubst, out: *List(sema_ctx.GenericArg)) -> bool {
+    private declTypeParamNameAt :: (ctx: *sema_ctx.SemaCtx, declOpt: ?symbols.DeclEntry, idx: i64) -> ?string {
+        d := declOpt ?? return null;
+        fd := followDeclAlias(ctx, d) ?? d;
+        dt := ctx.treeOf(fd.modId);
+        tps : ?ast.SliceRange = null;
+        match dt.nodes.items[fd.nodeId].data {
+            case .struct_decl: |sIdx| { tps = dt.structDecls.items[sIdx].type_params; }
+            case .interface_decl: |pIdx| { tps = dt.interfaceDecls.items[pIdx].type_params; }
+            else: {}
+        }
+        r := tps ?? return null;
+        if idx < 0 or idx >= (r.len as i64) { return null; }
+        return dt.typeParams.items[r.start + (idx as u32)].name;
+    }
+
+    collectGenericArgs :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, rawArgs: ast.SliceRange, subst: *sema_ctx.TypeSubst, out: *List(sema_ctx.GenericArg), targetDecl: ?symbols.DeclEntry = null) -> bool {
         tree := ctx.treeOf(modId);
         ai : u32 = 0;
         while ai < rawArgs.len {
@@ -5789,7 +5886,7 @@ sema_types :: scope {
                     }
                     if aTy := resolveConcreteType(ctx, modId, scopeId, aNode, subst) {
                         out.append(.ty(aTy));
-                    } else if iv := evalTypeInt(ctx, modId, scopeId, aNode, subst) {
+                    } else if iv := evalTypeInt(ctx, modId, scopeId, aNode, subst, declTypeParamNameAt(ctx, targetDecl, out.len)) {
                         out.append(.int_v(iv));
                     } else {
                         return false;
@@ -6264,7 +6361,7 @@ sema_types :: scope {
                     }
                     args := List(sema_ctx.GenericArg).withCapacity(pt.args.len as i64);
                     defer args.deinit();
-                    if !collectGenericArgs(ctx, modId, scopeId, pt.args, subst, *args) {
+                    if !collectGenericArgs(ctx, modId, scopeId, pt.args, subst, *args, d) {
                         return .not_found;
                     }
                     envSub := lookupLocalDeclEnv(ctx, scopeId, pt.name);
@@ -6336,7 +6433,7 @@ sema_types :: scope {
                                 if fd.kind == .struct_d or fd.kind == .enum_d or fd.kind == .union_d or fd.kind == .error_set_d or fd.kind == .interface_d or fd.kind == .open_set_d or fd.kind == .runtime_class_d {
                                     args := List(sema_ctx.GenericArg).withCapacity(ca.args.len as i64);
                                     defer args.deinit();
-                                    if !collectGenericArgs(ctx, modId, scopeId, ca.args, subst, *args) {
+                                    if !collectGenericArgs(ctx, modId, scopeId, ca.args, subst, *args, fd) {
                                         return .not_found;
                                     }
                                     envSub := if isBareIdent then lookupLocalDeclEnv(ctx, scopeId, path) else null;

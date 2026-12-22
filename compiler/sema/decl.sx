@@ -335,6 +335,32 @@ sema_decl :: scope {
         return null;
     }
 
+    private claimExportSymbol :: (ctx: *sema_ctx.SemaCtx, modId: u32, nameSpan: token.Span, declName: string, sym: string) -> bool {
+        if sym.len >= 5 and slice.equal(sym[0..5], "llvm.") {
+            ctx.setErrAtSpan(modId, nameSpan, concat("'", concat(declName, concat("' exports the symbol '", concat(sym, "', and LLVM reserves the symbols that start with 'llvm.'")))));
+            return false;
+        }
+        if ownerIdx := ctx.exportSymSet.get(sym) {
+            owner := ctx.exportSymOwners.items[ownerIdx as i64];
+            ctx.setErrAtSpan(modId, nameSpan, concat("'", concat(declName, concat("' exports the symbol '", concat(sym, concat("', which '", concat(owner, "' exports")))))));
+            return false;
+        }
+        idx := ctx.exportSymOwners.len as u32;
+        ctx.exportSymOwners.append(declName);
+        ctx.exportSymSet.put(sym, idx);
+        return true;
+    }
+
+    private declNameSpan :: (ctx: *sema_ctx.SemaCtx, modId: u32, nodeId: ast.NodeId) -> token.Span {
+        tree := ctx.treeOf(modId);
+        match tree.nodes.items[nodeId].data {
+            case .var_decl: |idx| return tree.varDecls.items[idx].name_span;
+            case .const_decl: |idx| return tree.constDecls.items[idx].name_span;
+            case .fn_decl: |idx| return tree.fnDecls.items[idx].name_span;
+            else: return tree.nodes.items[nodeId].span;
+        }
+    }
+
     private registerGlobal :: (
         ctx: *sema_ctx.SemaCtx,
         modId: u32,
@@ -368,17 +394,12 @@ sema_decl :: scope {
             }
         } else if isExp {
             symName = expName ?? gName;
-            if symName.len >= 5 and slice.equal(symName[0..5], "llvm.") {
-                ctx.setErrAt(modId, nodeId, concat("export symbol '", concat(symName, "' cannot start with reserved prefix 'llvm.'")));
-                return null;
-            }
-            // validateScopeDeclNode claims the export symbol of a constant.
+            sp := declNameSpan(ctx, modId, nodeId);
             if !isConst {
-                if ctx.exportSymSet.get(symName) != null {
-                    ctx.setErrAt(modId, nodeId, concat("duplicate export symbol '", concat(symName, "'")));
-                    return null;
-                }
-                ctx.exportSymSet.put(symName, 1);
+                if !claimExportSymbol(ctx, modId, sp, gName, symName) { return null; }
+            } else if symName.len >= 5 and slice.equal(symName[0..5], "llvm.") {
+                _ = claimExportSymbol(ctx, modId, sp, gName, symName);
+                return null;
             }
         } else {
             seq := ctx.nextGlobalSeq;
@@ -1820,6 +1841,7 @@ sema_decl :: scope {
         elemNodes: []ast.NodeId,
         subst: *sema_ctx.TypeSubst,
         isBraceLiteral: bool,
+        constName: ?string = null,
     ) -> ConstAggRes {
         tt := *ctx.irMod.types;
         tr := tt.types.items[ty];
@@ -1855,6 +1877,8 @@ sema_decl :: scope {
         if agg.elems.len != tr.count {
             msg := if isBraceLiteral {
                 sema_ctx.SemaCtx.formatArrayCountMismatch(agg.elems.len, tr.count)
+            } else if cn := constName {
+                concat("constant '", concat(cn, concat("' declares [", concat(sema_ctx.SemaCtx.u32Key(tr.count), concat("] elements but its initializer has ", sema_ctx.SemaCtx.i64Key(agg.elems.len))))))
             } else {
                 "array initializer length does not match declared array dimension"
             };
@@ -2597,7 +2621,7 @@ sema_decl :: scope {
                 if tr.kind != .array and tr.kind != .vector { return .not_const; }
                 start := al.elements.start as i64;
                 end := start + al.elements.len;
-                return tryBuildConstArrayElems(ctx, modId, scopeId, nid, ty, tree.nodeIds.items[start..end], subst, false);
+                return tryBuildConstArrayElems(ctx, modId, scopeId, nid, ty, tree.nodeIds.items[start..end], subst, false, constName);
             }
             else: {
                 cv := sema_ct.evalConstInDeclScope(ctx, modId, scopeId, nid, subst);
@@ -4953,7 +4977,12 @@ sema_decl :: scope {
                         irParams.deinit();
                         return DeclaredFn{ fid = existingFid, packStartRef = packStartRef, isMain = isMain, retTyPending = retTyPending, retIsGeneric = retIsGeneric };
                     }
-                    ctx.setErrAt(modId, fnNodeId, concat("duplicate export symbol '", concat(irName, "'")));
+                    if ownerIdx := ctx.exportSymSet.get(irName) {
+                        owner := ctx.exportSymOwners.items[ownerIdx as i64];
+                        ctx.setErrAtSpan(modId, fd.name_span, concat("'", concat(fd.name, concat("' exports the symbol '", concat(irName, concat("', which '", concat(owner, "' exports")))))));
+                    } else {
+                        ctx.setErrAtSpan(modId, fd.name_span, concat("duplicate export symbol '", concat(irName, "'")));
+                    }
                     irParams.deinit();
                     return null;
                 }
@@ -5204,7 +5233,7 @@ sema_decl :: scope {
                                     case .needs_opt_init: {}
                                     case .not_const: {
                                         if !ctx.hasErr() {
-                                            ctx.setErrAt(ce.modId, defNode, concat("@context.extend default for '", concat(decl.name, "' must be a compile-time constant")));
+                                            ctx.setErrAt(ce.modId, defNode, concat("global '", concat(decl.name, "' must be initialized by a compile-time constant")));
                                         }
                                         return null;
                                     }
@@ -6263,7 +6292,13 @@ sema_decl :: scope {
                 ctx.builder.retVoid();
             }
         } else if ctx.irMod.types.kindOf(retTy) == .failable and ctx.irMod.types.types.items[retTy].elemTy == ir_types.TYPE_VOID {
+            savedEp := ctx.fnState.errorPathNode;
+            savedPo := ctx.fnState.errorPathPureOnly;
+            ctx.fnState.errorPathNode = fd.body;
+            ctx.fnState.errorPathPureOnly = false;
             sema_stmt.lowerStmt(ctx, fd.body);
+            ctx.fnState.errorPathNode = savedEp;
+            ctx.fnState.errorPathPureOnly = savedPo;
             if !ctx.builder.isDead() {
                 sema_stmt.runDefersDownTo(ctx, 0);
                 errTy := ctx.irMod.types.types.items[retTy].auxTy;
@@ -6381,17 +6416,94 @@ sema_decl :: scope {
     // function that only compile-time code named first, once the binary holds
     // that function.
     reportReachedComptimeOnlyCalls :: (ctx: *sema_ctx.SemaCtx) {
-        reach := ctx.irMod.runtimeReachable();
-        defer reach.deinit();
-        fi : i64 = 0;
-        while fi < ctx.funcs.len {
-            if reach.items[fi] {
-                if site := ctx.funcs.items[fi].comptimeOnlyCall {
-                    ctx.setErrAt(site.modId, site.nid, concat("unsupported builtin call: ", site.name));
+        fc := ctx.irMod.funcs.len;
+        if fc == 0 { return; }
+        seen := List(bool).withCapacity(fc);
+        parent := List(?u32).withCapacity(fc);
+        work := List(u32).withCapacity(fc);
+        defer seen.deinit();
+        defer parent.deinit();
+        defer work.deinit();
+        i : i64 = 0;
+        while i < fc {
+            seen.append(false);
+            parent.append(null);
+            i += 1;
+        }
+        i = 0;
+        while i < fc {
+            f : *sir.FuncRec = *ctx.irMod.funcs.items[i];
+            if !f.isExtern and f.emittedBody {
+                nm := ctx.irMod.types.getString(f.name);
+                if slice.equal(nm, "main") or f.linkage == .external {
+                    seen.items[i] = true;
+                    work.append(i as u32);
+                }
+            }
+            i += 1;
+        }
+        wi : i64 = 0;
+        while wi < work.len {
+            fid := work.items[wi];
+            wi += 1;
+            if (fid as i64) < ctx.funcs.len {
+                if site := ctx.funcs.items[fid as i64].comptimeOnlyCall {
+                    chain := List(u32).withCapacity(8);
+                    defer chain.deinit();
+                    cur : ?u32 = fid;
+                    while c := cur {
+                        chain.append(c);
+                        cur = parent.items[c as i64];
+                    }
+                    buf := List(u8).withCapacity(192);
+                    ir_types.appendStr(*buf, "error: '");
+                    ir_types.appendStr(*buf, site.name);
+                    ir_types.appendStr(*buf, "' runs only at compile time — it cannot be called from the runtime call graph (use it inside @run or a comptime '::')\n  reached from the runtime graph:\n");
+                    ci := chain.len - 1;
+                    first := true;
+                    while ci >= 0 {
+                        cfid := chain.items[ci];
+                        fnm := ctx.funcs.items[cfid as i64].sourceName ?? ctx.irMod.types.getString(ctx.irMod.funcs.items[cfid as i64].name);
+                        if first {
+                            ir_types.appendStr(*buf, "    ");
+                            first = false;
+                        } else {
+                            ir_types.appendStr(*buf, "    -> ");
+                        }
+                        ir_types.appendStr(*buf, fnm);
+                        buf.append('\n');
+                        ci -= 1;
+                    }
+                    ir_types.appendStr(*buf, "    -> ");
+                    ir_types.appendStr(*buf, site.name);
+                    ir_types.appendStr(*buf, "   (compile-time only)\n");
+                    ctx.setBareErr(buf.items);
                     return;
                 }
             }
-            fi += 1;
+            f : *sir.FuncRec = *ctx.irMod.funcs.items[fid as i64];
+            if !f.emittedBody { continue; }
+            live := sir.compiledBlocks(f);
+            bi : i64 = 0;
+            while bi < f.blocks.len {
+                if !live.items[bi] { bi += 1; continue; }
+                blk : *sir.BlockRec = *f.blocks.items[bi];
+                ii : i64 = 0;
+                while ii < blk.insts.len {
+                    ins : *sir.InstRec = *blk.insts.items[ii];
+                    if ins.op == .call or ins.op == .func_ref or ins.op == .closure_create or ins.op == .call_llvm_intrinsic {
+                        callee := ins.a;
+                        if (callee as i64) < fc and !seen.items[callee as i64] {
+                            seen.items[callee as i64] = true;
+                            parent.items[callee as i64] = fid;
+                            work.append(callee);
+                        }
+                    }
+                    ii += 1;
+                }
+                bi += 1;
+            }
+            live.deinit();
         }
     }
 
@@ -6888,15 +7000,13 @@ sema_decl :: scope {
         }
         if checkExports and fd.linkage == .export_link {
             sym := fd.extern_name ?? fd.name;
-            if sym.len >= 5 and slice.equal(sym[0..5], "llvm.") {
-                ctx.setErrAt(modId, fnNodeId, concat("export symbol '", concat(sym, "' cannot start with reserved prefix 'llvm.'")));
-                return;
+            if !claimExportSymbol(ctx, modId, fd.name_span, fd.name, sym) { return; }
+        } else if checkExports and modId == 0 and slice.equal(fd.name, "main") and fd.linkage != .extern_link {
+            if ctx.exportSymSet.get("main") == null {
+                idx := ctx.exportSymOwners.len as u32;
+                ctx.exportSymOwners.append("main");
+                ctx.exportSymSet.put("main", idx);
             }
-            if ctx.exportSymSet.get(sym) != null {
-                ctx.setErrAt(modId, fnNodeId, concat("duplicate export symbol '", concat(sym, "'")));
-                return;
-            }
-            ctx.exportSymSet.put(sym, 1);
         }
         if checkExports {
             sym := fd.extern_name ?? fd.name;
@@ -7277,6 +7387,23 @@ sema_decl :: scope {
         ctx.contextWaitHit = false;
         probe := beginEscapeProbe(ctx, name);
         empty := sema_ctx.TypeSubst{};
+        if ctx.irMod.types.kindOf(tid) == .array and isArrayLiteral(ctx.treeOf(modId), valNodeId) {
+            dim := ctx.irMod.types.types.items[tid].count;
+            alIdx : u32 = 0;
+            match ctx.treeOf(modId).nodes.items[valNodeId].data {
+                case .array_literal: |ai| { alIdx = ai; }
+                else: {}
+            }
+            al := ctx.treeOf(modId).arrayLiterals.items[alIdx];
+            if expLen := expandedNodeRangeCount(ctx, modId, scopeId, al.elements, *empty, true) {
+                if expLen != dim {
+                    ctx.setErrAt(modId, valNodeId, concat("constant '", concat(name, concat("' declares [", concat(sema_ctx.SemaCtx.u32Key(dim), concat("] elements but its initializer has ", sema_ctx.SemaCtx.u32Key(expLen)))))));
+                    ctx.failedDecls.put(sema_ctx.SemaCtx.declKey(modId, nodeId), 2);
+                    ctx.contextWaitHit = savedWait;
+                    return;
+                }
+            }
+        }
         built := tryBuildConstAggregateWithSubst(ctx, modId, scopeId, valNodeId, tid, *empty, name);
         if !endEscapeProbe(ctx, probe, constBuilt(built) and isArrayLiteral(ctx.treeOf(modId), valNodeId)) {
             ctx.contextWaitHit = savedWait;
@@ -7456,15 +7583,7 @@ sema_decl :: scope {
                 if !checkTypeExprWin64(ctx, modId, cd.value) { return; }
                 if cd.is_export {
                     sym := cd.export_name ?? cd.name;
-                    if sym.len >= 5 and slice.equal(sym[0..5], "llvm.") {
-                        ctx.setErrAt(modId, stmtN, concat("export symbol '", concat(sym, "' cannot start with reserved prefix 'llvm.'")));
-                        return;
-                    }
-                    if ctx.exportSymSet.get(sym) != null {
-                        ctx.setErrAt(modId, stmtN, concat("duplicate export symbol '", concat(sym, "'")));
-                        return;
-                    }
-                    ctx.exportSymSet.put(sym, 1);
+                    if !claimExportSymbol(ctx, modId, cd.name_span, cd.name, sym) { return; }
                 }
                 if ta := cd.type_annotation {
                     if isInferredArrayTypeNode(tree, ta) {

@@ -264,6 +264,136 @@ sema_coerce :: scope {
         return false;
     }
 
+    lenWordMax :: (tt: *ir_types.TypeTable, lenTy: u32) -> u64 {
+        w := tt.intBitWidth(lenTy);
+        if tt.isUnsigned(lenTy) {
+            if w >= 64 { return 0xFFFFFFFFFFFFFFFF as u64; }
+            return ((1 as u64) << (w as u64)) - 1;
+        }
+        if w >= 64 { return 0x7FFFFFFFFFFFFFFF as u64; }
+        if w <= 1 { return 0; }
+        return ((1 as u64) << ((w - 1) as u64)) - 1;
+    }
+
+    private lenWordContains :: (tt: *ir_types.TypeTable, dstLen: u32, srcLen: u32) -> bool {
+        return lenWordMax(tt, dstLen) >= lenWordMax(tt, srcLen);
+    }
+
+    checkIntFitsType :: (ctx: *sema_ctx.SemaCtx, v: i64, targetTy: u32, modId: u32, nid: ast.NodeId) -> bool {
+        tt := *ctx.irMod.types;
+        if !tt.isInt(targetTy) { return true; }
+        if !intFitsTarget(tt, v, targetTy) {
+            ctx.setErrAt(modId, nid, intRangeMsg(tt, v < 0, magnitude(v), targetTy));
+            return false;
+        }
+        return true;
+    }
+
+    private stmtModifiesLocal :: (tree: *ast.Ast, nid: ast.NodeId, name: string) -> bool {
+        match tree.nodes.items[nid].data {
+            case .assignment: |idx| {
+                return exprRootNames(tree, tree.assignments.items[idx].target, name);
+            }
+            case .multi_assign: |idx| {
+                ma := tree.multiAssigns.items[idx];
+                i : u32 = 0;
+                while i < ma.targets.len {
+                    if exprRootNames(tree, tree.nodeIds.items[ma.targets.start + i], name) { return true; }
+                    i += 1;
+                }
+                return false;
+            }
+            case .unary_op: |idx| {
+                uo := tree.unaryOps.items[idx];
+                if uo.op == .address_of {
+                    if exprRootNames(tree, uo.operand, name) { return true; }
+                }
+                return stmtModifiesLocal(tree, uo.operand, name);
+            }
+            case .block: |idx| {
+                bk := tree.blocks.items[idx];
+                i : u32 = 0;
+                while i < bk.stmts.len {
+                    if stmtModifiesLocal(tree, tree.nodeIds.items[bk.stmts.start + i], name) { return true; }
+                    i += 1;
+                }
+                return false;
+            }
+            case .if_expr: |idx| {
+                ie := tree.ifExprs.items[idx];
+                if stmtModifiesLocal(tree, ie.condition, name) { return true; }
+                if stmtModifiesLocal(tree, ie.then_branch, name) { return true; }
+                if eb := ie.else_branch { return stmtModifiesLocal(tree, eb, name); }
+                return false;
+            }
+            case .while_expr: |idx| {
+                we := tree.whileExprs.items[idx];
+                return stmtModifiesLocal(tree, we.condition, name) or stmtModifiesLocal(tree, we.body, name);
+            }
+            case .for_expr: |idx| {
+                fe := tree.forExprs.items[idx];
+                return stmtModifiesLocal(tree, fe.body, name);
+            }
+            case .match_expr: |idx| {
+                me := tree.matchExprs.items[idx];
+                i : u32 = 0;
+                while i < me.arms.len {
+                    if stmtModifiesLocal(tree, tree.matchArms.items[me.arms.start + i].body, name) { return true; }
+                    i += 1;
+                }
+                return false;
+            }
+            case .var_decl: |idx| {
+                if v := tree.varDecls.items[idx].value { return stmtModifiesLocal(tree, v, name); }
+                return false;
+            }
+            case .call: |idx| {
+                ca := tree.calls.items[idx];
+                if stmtModifiesLocal(tree, ca.callee, name) { return true; }
+                i : u32 = 0;
+                while i < ca.args.len {
+                    if stmtModifiesLocal(tree, tree.nodeIds.items[ca.args.start + i], name) { return true; }
+                    i += 1;
+                }
+                return false;
+            }
+            else: return false;
+        }
+    }
+
+    private exprRootNames :: (tree: *ast.Ast, nid: ast.NodeId, name: string) -> bool {
+        match tree.nodes.items[nid].data {
+            case .identifier: |idx| return slice.equal(tree.identifiers.items[idx].name, name);
+            case .field_access: |idx| return exprRootNames(tree, tree.fieldAccesses.items[idx].object, name);
+            case .index_expr: |idx| return exprRootNames(tree, tree.indexExprs.items[idx].object, name);
+            else: return false;
+        }
+    }
+
+    private maybeAppendLiteralVarTerminatorHelp :: (ctx: *sema_ctx.SemaCtx, val: sema_ctx.ExprVal, targetTy: u32, modId: u32) {
+        tt := *ctx.irMod.types;
+        if val.ty != ir_types.TYPE_STRING { return; }
+        sent := tt.meta.items[targetTy].sentinel ?? return;
+        if sent != 0 or tt.kindOf(targetTy) == .array { return; }
+        localName := val.sourceLocalName ?? return;
+        lv := ctx.lookupLocal(localName) ?? return;
+        if lv.isConst { return; }
+        litNid := lv.stringLitInitNode ?? return;
+        declNid := ctx.fnState.declNodeId ?? return;
+        if ctx.fnState.modId != modId { return; }
+        tree := ctx.treeOf(modId);
+        bodyNid : ?ast.NodeId = null;
+        match tree.nodes.items[declNid].data {
+            case .fn_decl: |fIdx| { bodyNid = tree.fnDecls.items[fIdx].body; }
+            else: {}
+        }
+        if bn := bodyNid {
+            if !stmtModifiesLocal(tree, bn, localName) {
+                ctx.appendHelpAt(modId, litNid, concat("declare '", concat(localName, "' with '::': a constant keeps the literal's terminator")));
+            }
+        }
+    }
+
     private sliceLenAsI64 :: (ctx: *sema_ctx.SemaCtx, slVal: sema_ctx.ExprVal) -> u32 {
         tt := *ctx.irMod.types;
         lenTy := tt.types.items[slVal.ty].auxTy;
@@ -1665,6 +1795,16 @@ sema_coerce :: scope {
 
         if fk == .array and tk == .slice {
             if sema_types.canImplicitConvert(tt, val.ty, targetTy) {
+                arrLen := tt.types.items[val.ty].count as u64;
+                dstLenTy := tt.types.items[targetTy].auxTy;
+                if arrLen > lenWordMax(tt, dstLenTy) {
+                    errNid := match site {
+                        case .initializer: |init| init.decl;
+                        else: nid;
+                    };
+                    ctx.setErrAt(modId, errNid, concat("array length ", concat(sema_ctx.SemaCtx.u64Key(arrLen), concat(" does not fit the ", concat(tt.formatTypeName(dstLenTy), concat(" length word of '", concat(tt.formatTypeName(targetTy), "'")))))));
+                    return null;
+                }
                 if addr := val.addrRef {
                     sl := emitPtrArrayToSlice(ctx, targetTy, addr, val.ty);
                     return sema_ctx.ExprVal{ ref = sl, ty = targetTy };
@@ -1688,11 +1828,26 @@ sema_coerce :: scope {
                 }
             }
             if sema_types.canImplicitConvert(tt, val.ty, targetTy) {
+                srcLenTy := tt.types.items[val.ty].auxTy;
+                dstLenTy := tt.types.items[targetTy].auxTy;
+                if !sema_types.sameType(tt, srcLenTy, dstLenTy) {
+                    if fl := val.sliceConstLen {
+                        if fl > lenWordMax(tt, dstLenTy) {
+                            ctx.setErrAt(modId, nid, concat("length ", concat(sema_ctx.SemaCtx.u64Key(fl), concat(" does not fit the ", concat(tt.formatTypeName(dstLenTy), concat(" length word of '", concat(tt.formatTypeName(targetTy), "'")))))));
+                            return null;
+                        }
+                    } else if !lenWordContains(tt, dstLenTy, srcLenTy) {
+                        errNid := match site {
+                            case .initializer: |init| init.decl;
+                            else: nid;
+                        };
+                        ctx.setErrAt(modId, errNid, concat("cannot implicitly convert '", concat(tt.formatTypeName(val.ty), concat("' to '", concat(tt.formatTypeName(targetTy), "': a non-constant length does not fit a narrower length word")))));
+                        return null;
+                    }
+                }
                 el := tt.types.items[targetTy].elemTy;
                 mp := tt.manyPointerTo(el, tt.meta.items[targetTy].sentinel);
                 p := ctx.builder.dataPtr(mp, val.ref);
-                srcLenTy := tt.types.items[val.ty].auxTy;
-                dstLenTy := tt.types.items[targetTy].auxTy;
                 rawLen := ctx.builder.length(srcLenTy, val.ref);
                 lenRef := rawLen;
                 if !sema_types.sameType(tt, srcLenTy, dstLenTy) {
@@ -1898,6 +2053,7 @@ sema_coerce :: scope {
             }
         }
         ctx.setAssignErrAt(modId, nid, buf.items);
+        maybeAppendLiteralVarTerminatorHelp(ctx, val, targetTy, modId);
         return null;
     }
 
@@ -2703,13 +2859,13 @@ sema_coerce :: scope {
             match val.comptimeVal {
                 case .float_v: |fv| {
                     if !sema_ct.floatFitsInt(tt, fv, targetTy) {
-                        ctx.setErrAt(modId, nid, concat("float constant is out of range for ", tt.formatTypeName(targetTy)));
+                        ctx.setErrAt(modId, nid, concat(sema_ct.formatDiagFloatOf(fv), concat(" is out of range for '", concat(tt.formatTypeName(targetTy), "'"))));
                         return null;
                     }
                 }
                 case .f32_v: |fv| {
                     if !sema_ct.floatFitsInt(tt, fv as f64, targetTy) {
-                        ctx.setErrAt(modId, nid, concat("float constant is out of range for ", tt.formatTypeName(targetTy)));
+                        ctx.setErrAt(modId, nid, concat(sema_ct.formatDiagFloatOf(fv as f64), concat(" is out of range for '", concat(tt.formatTypeName(targetTy), "'"))));
                         return null;
                     }
                 }
@@ -3641,6 +3797,11 @@ sema_coerce :: scope {
         rhsV := rhs;
         isCmp := op == .eq or op == .neq or op == .lt or op == .lte or op == .gt or op == .gte;
         if isCmp {
+            if (lhsV.ty == ir_types.TYPE_BOOL and tt.isNumeric(rhsV.ty)) or (rhsV.ty == ir_types.TYPE_BOOL and tt.isNumeric(lhsV.ty)) {
+                numTy := if lhsV.ty == ir_types.TYPE_BOOL then rhsV.ty else lhsV.ty;
+                ctx.setErrAt(modId, nid, concat("cannot compare values of type '", concat(tt.formatTypeName(lhsV.ty), concat("' and '", concat(tt.formatTypeName(rhsV.ty), concat("'; use an explicit cast (`as ", concat(tt.formatTypeName(numTy), "`)")))))));
+                return null;
+            }
             if (tt.kindOf(lhsV.ty) == .pointer or tt.kindOf(lhsV.ty) == .many_pointer or tt.kindOf(lhsV.ty) == .function) and
                 (tt.kindOf(rhsV.ty) != .pointer and tt.kindOf(rhsV.ty) != .many_pointer and tt.kindOf(rhsV.ty) != .function)
             {
@@ -3721,16 +3882,24 @@ sema_coerce :: scope {
             }
             if !lhsV.isUntypedInt {
                 w := tt.intBitWidth(lhsV.ty) as i64;
+                rhsErrNid := nid;
+                match ctx.treeOf(modId).nodes.items[nid].data {
+                    case .binary_op: |bIdx| { rhsErrNid = ctx.treeOf(modId).binaryOps.items[bIdx].rhs; }
+                    case .assignment: |aIdx| { rhsErrNid = ctx.treeOf(modId).assignments.items[aIdx].value; }
+                    else: {}
+                }
                 match rhsV.comptimeVal {
                     case .int_v: |sv| {
                         if sv < 0 or sv >= w {
-                            ctx.setErrAt(modId, nid, concat("shift amount is out of range for ", tt.formatTypeName(lhsV.ty)));
+                            help := if sv < 0 then "a shift amount is never negative" else concat("widen the operand to at least ", concat(sema_ctx.SemaCtx.i64Key(sv + 1), " bits before shifting"));
+                            ctx.setErrWithHelpAt(modId, rhsErrNid, concat("shift amount ", concat(sema_ctx.SemaCtx.i64Key(sv), concat(" is out of range for '", concat(tt.formatTypeName(lhsV.ty), concat("': valid amounts are 0 to ", sema_ctx.SemaCtx.i64Key(w - 1)))))), help);
                             return null;
                         }
                     }
                     case .uint_v: |sv| {
                         if sv >= (w as u64) {
-                            ctx.setErrAt(modId, nid, concat("shift amount is out of range for ", tt.formatTypeName(lhsV.ty)));
+                            help := concat("widen the operand to at least ", concat(sema_ctx.SemaCtx.u64Key(sv + 1), " bits before shifting"));
+                            ctx.setErrWithHelpAt(modId, rhsErrNid, concat("shift amount ", concat(sema_ctx.SemaCtx.u64Key(sv), concat(" is out of range for '", concat(tt.formatTypeName(lhsV.ty), concat("': valid amounts are 0 to ", sema_ctx.SemaCtx.i64Key(w - 1)))))), help);
                             return null;
                         }
                     }
@@ -3790,6 +3959,13 @@ sema_coerce :: scope {
 
         if op != .eq and op != .neq and (!tt.isNumeric(lhsV.ty) or !tt.isNumeric(rhsV.ty)) {
             at := comparisonOperand(ctx, modId, nid, true, chainIndex);
+            if (op == .bit_and or op == .bit_or or op == .bit_xor) and
+                ((lhsV.ty == ir_types.TYPE_BOOL and tt.isInt(rhsV.ty)) or (rhsV.ty == ir_types.TYPE_BOOL and tt.isInt(lhsV.ty)))
+            {
+                intTy := if lhsV.ty == ir_types.TYPE_BOOL then rhsV.ty else lhsV.ty;
+                ctx.setErrAt(modId, at, concat("cannot apply '", concat(binOpSymbol(op), concat("' to operands of type '", concat(sema_types.diagnosticTypeName(ctx, lhsV.ty), concat("' and '", concat(sema_types.diagnosticTypeName(ctx, rhsV.ty), concat("'; use an explicit cast (`as ", concat(tt.formatTypeName(intTy), "`)")))))))));
+                return null;
+            }
             ctx.setErrAt(modId, at, concat("cannot apply '", concat(binOpSymbol(op), concat("' to operands of type '", concat(sema_types.diagnosticTypeName(ctx, lhsV.ty), concat("' and '", concat(sema_types.diagnosticTypeName(ctx, rhsV.ty), "'")))))));
             return null;
         }
