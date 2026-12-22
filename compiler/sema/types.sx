@@ -6520,18 +6520,281 @@ sema_types :: scope {
         return a;
     }
 
-    diagnosticTypeName :: (ctx: *sema_ctx.SemaCtx, ty: u32) -> string {
-        name := ctx.irMod.types.formatTypeName(ty);
-        origin : ?u32 = null;
-        if si := ctx.structInfoFor(ty) { origin = si.modId; }
-        else if ei := ctx.enumInfoFor(ty) { origin = ei.modId; }
-        else if ui := ctx.unionInfoFor(ty) { origin = ui.modId; }
-        if modId := origin {
-            if otherModuleDecl(ctx, modId, name, .type_only) != null {
-                return concat(name, concat(" (", concat(ctx.graph.modules.items[modId].path, ")")));
+    private declAuthorsType :: (ctx: *sema_ctx.SemaCtx, decl: symbols.DeclEntry) -> bool {
+        if decl.kind == .struct_d or decl.kind == .enum_d or decl.kind == .union_d or
+            decl.kind == .error_set_d or decl.kind == .interface_d or
+            decl.kind == .open_set_d or decl.kind == .runtime_class_d {
+            return true;
+        }
+        if decl.kind == .fn_d {
+            ft := ctx.treeOf(decl.modId);
+            match ft.nodes.items[decl.nodeId].data {
+                case .fn_decl: |fi| {
+                    fd := ft.fnDecls.items[fi];
+                    if fd.type_params.len > 0 {
+                        if rt := fd.return_type {
+                            match ft.nodes.items[rt].data {
+                                case .type_expr: |ti| {
+                                    return slice.equal(ft.typeExprs.items[ti].name, "Type");
+                                }
+                                else: {}
+                            }
+                        }
+                    }
+                }
+                else: {}
             }
         }
-        return name;
+        return false;
+    }
+
+    hasTypeRival :: (ctx: *sema_ctx.SemaCtx, declModId: u32, declNodeId: ast.NodeId, baseName: string) -> bool {
+        if baseName.len == 0 { return false; }
+        siteModId : u32 = if ctx.fnState.active then ctx.fnState.modId else 0;
+        i : i64 = 0;
+        while i < ctx.syms.scopes.len {
+            sc : *symbols.ScopeRec = *ctx.syms.scopes.items[i];
+            if sc.viewOfScope == null and sc.envScope == null {
+                if idx := sc.byName.get(baseName) {
+                    decl := sc.entries.items[idx];
+                    if (decl.modId != declModId or decl.nodeId != declNodeId) and declAuthorsType(ctx, decl) {
+                        if !decl.isPrivate or decl.modId == siteModId {
+                            return true;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    private appendNominalTypeName :: (ctx: *sema_ctx.SemaCtx, buf: *List(u8), spelled: string, declModId: ?u32, declNodeId: ast.NodeId, baseName: string) {
+        ir_types.appendStr(buf, spelled);
+        if modId := declModId {
+            if hasTypeRival(ctx, modId, declNodeId, baseName) {
+                ir_types.appendStr(buf, " (");
+                ir_types.appendStr(buf, ctx.graph.modules.items[modId].path);
+                buf.append(')');
+            }
+        }
+    }
+
+    appendDiagnosticTypeName :: (ctx: *sema_ctx.SemaCtx, buf: *List(u8), tid: u32) {
+        tt := *ctx.irMod.types;
+        if name := ir_types.builtinTypeName(tid) {
+            ir_types.appendStr(buf, name);
+            return;
+        }
+        tr := tt.types.items[tid];
+        match tr.kind {
+            case .signed: {
+                ir_types.appendStr(buf, "@int(");
+                ir_types.appendU32(buf, tr.intWidth);
+                ir_types.appendStr(buf, ", .signed)");
+            }
+            case .unsigned: {
+                ir_types.appendStr(buf, "@int(");
+                ir_types.appendU32(buf, tr.intWidth);
+                ir_types.appendStr(buf, ", .unsigned)");
+            }
+            case .pointer: {
+                buf.append('*');
+                appendDiagnosticTypeName(ctx, buf, tr.elemTy);
+            }
+            case .many_pointer: {
+                if s := tt.meta.items[tid].sentinel {
+                    ir_types.appendStr(buf, "[*:");
+                    ir_types.appendI64(buf, s);
+                    buf.append(']');
+                } else {
+                    ir_types.appendStr(buf, "[*]");
+                }
+                appendDiagnosticTypeName(ctx, buf, tr.elemTy);
+            }
+            case .slice: {
+                if tr.auxTy != ir_types.TYPE_I64 {
+                    ir_types.appendStr(buf, "@Slice(");
+                    appendDiagnosticTypeName(ctx, buf, tr.elemTy);
+                    buf.append(',');
+                    appendDiagnosticTypeName(ctx, buf, tr.auxTy);
+                    buf.append(')');
+                } else {
+                    if s := tt.meta.items[tid].sentinel {
+                        ir_types.appendStr(buf, "[:");
+                        ir_types.appendI64(buf, s);
+                        buf.append(']');
+                    } else {
+                        ir_types.appendStr(buf, "[]");
+                    }
+                    appendDiagnosticTypeName(ctx, buf, tr.elemTy);
+                }
+            }
+            case .array: {
+                buf.append('[');
+                ir_types.appendU32(buf, tr.count);
+                if s := tt.meta.items[tid].sentinel {
+                    buf.append(':');
+                    ir_types.appendI64(buf, s);
+                }
+                buf.append(']');
+                appendDiagnosticTypeName(ctx, buf, tr.elemTy);
+            }
+            case .optional: {
+                buf.append('?');
+                appendDiagnosticTypeName(ctx, buf, tr.elemTy);
+            }
+            case .struct_ty: {
+                spelled := if tr.name != 0 then tt.getString(tr.name) else "struct";
+                base := if lp := slice.indexOf(spelled, '(') { spelled[0..lp] } else { spelled };
+                if osIdx := ctx.openSets.byType.get(sema_ctx.SemaCtx.u32Key(tid)) {
+                    os := ctx.openSets.sets.items[osIdx];
+                    appendNominalTypeName(ctx, buf, spelled, os.modId, os.nodeId, os.name);
+                } else if pi := ctx.interfaceInfoFor(tid) {
+                    appendNominalTypeName(ctx, buf, spelled, pi.modId, pi.nodeId, pi.name);
+                } else if si := ctx.structInfoFor(tid) {
+                    appendNominalTypeName(ctx, buf, spelled, si.modId, si.nodeId, base);
+                } else {
+                    ir_types.appendStr(buf, spelled);
+                }
+            }
+            case .enum_ty: {
+                spelled := tt.getString(tr.name);
+                base := if lp := slice.indexOf(spelled, '(') { spelled[0..lp] } else { spelled };
+                if ei := ctx.enumInfoFor(tid) {
+                    appendNominalTypeName(ctx, buf, spelled, ei.modId, ei.nodeId, base);
+                } else {
+                    ir_types.appendStr(buf, spelled);
+                }
+            }
+            case .union_ty: {
+                spelled := tt.getString(tr.name);
+                base := if lp := slice.indexOf(spelled, '(') { spelled[0..lp] } else { spelled };
+                if ui := ctx.unionInfoFor(tid) {
+                    appendNominalTypeName(ctx, buf, spelled, ui.modId, ui.nodeId, base);
+                } else {
+                    ir_types.appendStr(buf, spelled);
+                }
+            }
+            case .error_ty: {
+                nm := if tr.name != 0 then tt.getString(tr.name) else "";
+                if tt.meta.items[tid].errorTags.len == 0 and !ir_types.isOpenErrorName(nm) {
+                    ir_types.appendStr(buf, "error {}");
+                } else if tr.name != 0 {
+                    if ei := ctx.errorInfoFor(tid) {
+                        appendNominalTypeName(ctx, buf, nm, ei.modId, ei.nodeId, nm);
+                    } else {
+                        ir_types.appendStr(buf, nm);
+                    }
+                } else {
+                    buf.append('!');
+                }
+            }
+            case .function: {
+                buf.append('(');
+                i : i64 = 0;
+                while i < tr.params.len {
+                    if i > 0 { ir_types.appendStr(buf, ", "); }
+                    appendDiagnosticTypeName(ctx, buf, tr.params.items[i]);
+                    i += 1;
+                }
+                if tr.isCVariadic {
+                    if tr.params.len > 0 { ir_types.appendStr(buf, ", "); }
+                    ir_types.appendStr(buf, "...");
+                }
+                buf.append(')');
+                if tr.elemTy != ir_types.TYPE_VOID {
+                    ir_types.appendStr(buf, " -> ");
+                    appendDiagnosticTypeName(ctx, buf, tr.elemTy);
+                }
+                match tt.meta.items[tid].callConv {
+                    case .c_cc: ir_types.appendStr(buf, " @abi(.c)");
+                    case .win64: ir_types.appendStr(buf, " @abi(.win64)");
+                    else: {}
+                }
+            }
+            case .closure: {
+                if it := tt.meta.items[tid].initTarget {
+                    ir_types.appendStr(buf, "@Init(");
+                    appendDiagnosticTypeName(ctx, buf, it);
+                    buf.append(')');
+                } else if bi := tt.meta.items[tid].buildIface {
+                    ir_types.appendStr(buf, "@BuildBlock(");
+                    appendDiagnosticTypeName(ctx, buf, bi);
+                    buf.append(')');
+                } else {
+                    ir_types.appendStr(buf, "Closure(");
+                    i : i64 = 0;
+                    while i < tr.params.len {
+                        if i > 0 { ir_types.appendStr(buf, ", "); }
+                        appendDiagnosticTypeName(ctx, buf, tr.params.items[i]);
+                        i += 1;
+                    }
+                    buf.append(')');
+                    if tr.elemTy != ir_types.TYPE_VOID {
+                        ir_types.appendStr(buf, " -> ");
+                        appendDiagnosticTypeName(ctx, buf, tr.elemTy);
+                    }
+                }
+            }
+            case .vector: {
+                ir_types.appendStr(buf, "@Vector(");
+                ir_types.appendU32(buf, tr.count);
+                buf.append(',');
+                appendDiagnosticTypeName(ctx, buf, tr.elemTy);
+                buf.append(')');
+            }
+            case .failable: {
+                if tr.elemTy == ir_types.TYPE_VOID {
+                    appendDiagnosticTypeName(ctx, buf, tr.auxTy);
+                } else {
+                    buf.append('(');
+                    valTr := tt.types.items[tr.elemTy];
+                    if valTr.kind == .struct_ty and valTr.isAnon {
+                        fi : i64 = 0;
+                        while fi < valTr.fields.len {
+                            if fi > 0 { ir_types.appendStr(buf, ", "); }
+                            appendDiagnosticTypeName(ctx, buf, valTr.fields.items[fi].ty);
+                            fi += 1;
+                        }
+                        if valTr.fields.len > 0 { ir_types.appendStr(buf, ", "); }
+                    } else {
+                        appendDiagnosticTypeName(ctx, buf, tr.elemTy);
+                        ir_types.appendStr(buf, ", ");
+                    }
+                    en := diagnosticTypeName(ctx, tr.auxTy);
+                    if en.len > 0 and en[0] == '!' {
+                        ir_types.appendStr(buf, en);
+                    } else if slice.contains(en, '|') {
+                        ir_types.appendStr(buf, "!(");
+                        ir_types.appendStr(buf, en);
+                        buf.append(')');
+                    } else {
+                        buf.append('!');
+                        ir_types.appendStr(buf, en);
+                    }
+                    buf.append(')');
+                }
+            }
+            case .interface_ty: {
+                spelled := tt.getString(tr.name);
+                if pi := ctx.interfaceInfoFor(tid) {
+                    appendNominalTypeName(ctx, buf, spelled, pi.modId, pi.nodeId, pi.name);
+                } else {
+                    ir_types.appendStr(buf, spelled);
+                }
+            }
+            else: {
+                tt.appendTypeName(buf, tid);
+            }
+        }
+    }
+
+    diagnosticTypeName :: (ctx: *sema_ctx.SemaCtx, ty: u32) -> string {
+        if name := ir_types.builtinTypeName(ty) { return name; }
+        buf := List(u8).withCapacity(32);
+        appendDiagnosticTypeName(ctx, *buf, ty);
+        return buf.items;
     }
 
     missingField :: (name: string, typeName: string) -> string {
@@ -6648,12 +6911,13 @@ sema_types :: scope {
     }
 
     // `'name' is not a variant of 'E' (variants are: a, b)`.
-    notAVariantMsg :: (tt: *ir_types.TypeTable, enumTy: u32, name: string) -> string {
+    notAVariantMsg :: (ctx: *sema_ctx.SemaCtx, enumTy: u32, name: string) -> string {
+        tt := *ctx.irMod.types;
         buf := List(u8).withCapacity(64);
         buf.append('\'');
         ir_types.appendStr(*buf, name);
         ir_types.appendStr(*buf, "' is not a variant of '");
-        tt.appendTypeName(*buf, enumTy);
+        appendDiagnosticTypeName(ctx, *buf, enumTy);
         ir_types.appendStr(*buf, "' (variants are: ");
         tr : *sir.TypeRec = *tt.types.items[enumTy];
         i : i64 = 0;
