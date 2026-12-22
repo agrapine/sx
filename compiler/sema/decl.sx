@@ -798,7 +798,7 @@ sema_decl :: scope {
             } else {
                 ctx.contextWaitHit = false;
                 probe := beginEscapeProbe(ctx, gName);
-                built := buildGlobalInit(ctx, modId, scopeId, ivNode, gTy);
+                built := buildGlobalInit(ctx, modId, scopeId, ivNode, gTy, gName);
                 if !endEscapeProbe(ctx, probe, constBuilt(built) and (!isConst or isArrayLiteral(tree, ivNode))) { return false; }
                 match built {
                     case .ok: |scv| { initConst = scv; }
@@ -1844,9 +1844,10 @@ sema_decl :: scope {
 
     // The constant a global's initializer `nid` gives: a bare read of a field
     // of an aggregate constant is not one (`g : i32 = K.x`), a cast of it is.
-    private buildGlobalInit :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, ty: u32) -> ConstAggRes {
+    private buildGlobalInit :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, ty: u32, globalName: ?string = null) -> ConstAggRes {
         if readsAggregateConstField(ctx, modId, scopeId, nid) { return .not_const; }
-        return tryBuildConstAggregate(ctx, modId, scopeId, nid, ty);
+        emptySub := sema_ctx.TypeSubst{};
+        return tryBuildConstAggregateWithSubst(ctx, modId, scopeId, nid, ty, *emptySub, null, globalName);
     }
 
     // Whether `nid` reads a field of a module constant that holds an aggregate
@@ -2018,7 +2019,7 @@ sema_decl :: scope {
         return .ok(agg);
     }
 
-    tryBuildConstAggregateWithSubst :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, ty: u32, subst: *sema_ctx.TypeSubst, constName: ?string = null) -> ConstAggRes {
+    tryBuildConstAggregateWithSubst :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, ty: u32, subst: *sema_ctx.TypeSubst, constName: ?string = null, globalName: ?string = null) -> ConstAggRes {
         tree := ctx.treeOf(modId);
         nd := tree.nodes.items[nid].data;
         emptySub := sema_ctx.TypeSubst{};
@@ -2241,7 +2242,15 @@ sema_decl :: scope {
             else: {}
         }
         tRec := tt.types.items[ty];
-        if tRec.kind == .struct_ty and tRec.isInterface { return .not_const; }
+        if tRec.kind == .struct_ty and tRec.isInterface {
+            if gn := globalName {
+                tn := sema_types.diagnosticTypeName(ctx, ty);
+                ctx.setErrAt(modId, nid, concat("'", concat(gn, concat("' is a '", concat(tn, concat("' value, which borrows its receiver — its initializer must NAME a global instance to borrow ('", concat(gn, concat(" : ", concat(tn, " = the_instance;'), and this expression has no address to point at")))))))));
+                return .not_const;
+            }
+            ctx.setErrWithHelpAt(modId, nid, concat("a static '", concat(sema_types.diagnosticTypeName(ctx, ty), "' position takes a module-scope global, and this operand is not one")), "the handle borrows the global's own symbol, which is what the image can hold; a path rooted at a global VALUE ('g.field') is refused for the same reason");
+            return .not_const;
+        }
         if tRec.kind == .optional {
             cv := sema_ct.evalConstInDeclScope(ctx, modId, scopeId, nid, subst);
             if ctx.hasErr() { return .not_const; }
@@ -2285,7 +2294,10 @@ sema_decl :: scope {
         if tRec.kind == .enum_ty {
             match nd {
                 case .enum_literal: |vname| {
-                    vi := sema_types.findEnumVariant(tt, ty, vname) ?? return .not_const;
+                    vi := sema_types.findEnumVariant(tt, ty, vname) ?? {
+                        ctx.setErrAt(modId, nid, concat("'.", concat(vname, concat("' is not a variant of enum '", concat(tt.formatTypeName(ty), "'")))));
+                        return .not_const;
+                    };
                     if tRec.variants.items[vi].payload != ir_types.TYPE_VOID {
                         ctx.setErrWithHelpAt(modId, nid, concat("'", concat(vname, concat("' carries a payload of type '", concat(sema_types.diagnosticTypeName(ctx, tRec.variants.items[vi].payload), "', and this names it bare")))), concat("construct it — '.", concat(vname, "{ … }'")));
                         return .not_const;
@@ -2571,11 +2583,40 @@ sema_decl :: scope {
                 cv := sema_ct.evalConstInDeclScope(ctx, modId, scopeId, nid, subst);
                 if ctx.hasErr() { return .not_const; }
                 built := sirConstToAggRes(sema_coerce.comptimeValToSirConst(ctx, modId, nid, cv, ty));
-                if name := constName {
-                    if !constBuilt(built) and ty == ir_types.TYPE_BOOL {
-                        match cv {
-                            case .int_v: |_| ctx.setErrAt(modId, nid, concat("type mismatch: constant '", concat(name, "' is declared 'bool' but its initializer is an integer expression")));
-                            else: {}
+                if !constBuilt(built) and !ctx.hasErr() {
+                    if name := constName {
+                        if ty == ir_types.TYPE_BOOL {
+                            match cv {
+                                case .int_v: |_| ctx.setErrAt(modId, nid, concat("type mismatch: constant '", concat(name, "' is declared 'bool' but its initializer is an integer expression")));
+                                else: {}
+                            }
+                        } else if ty == ir_types.TYPE_STRING {
+                            match cv {
+                                case .int_v: |_| ctx.setErrAt(modId, nid, concat("type mismatch: constant '", concat(name, "' is declared 'string' but its initializer is an integer literal")));
+                                else: {}
+                            }
+                        } else if tt.isNumeric(ty) {
+                            match cv {
+                                case .str_v: |_| ctx.setErrAt(modId, nid, concat("type mismatch: constant '", concat(name, concat("' is declared '", concat(tt.formatTypeName(ty), "' but its initializer is a string literal")))));
+                                else: {}
+                            }
+                        }
+                    } else if gn := globalName {
+                        if ty == ir_types.TYPE_STRING {
+                            match cv {
+                                case .int_v: |_| ctx.setErrAt(modId, nid, concat("cannot initialize '", concat(gn, "' of type 'string' with a value of type 'i64'")));
+                                else: {}
+                            }
+                        } else if ty == ir_types.TYPE_BOOL {
+                            match cv {
+                                case .int_v: |_| ctx.setErrAt(modId, nid, "cannot implicitly convert 'i64' to 'bool'; use an explicit cast (`as bool`)");
+                                else: {}
+                            }
+                        } else if tt.isNumeric(ty) {
+                            match cv {
+                                case .str_v: |_| ctx.setErrAt(modId, nid, concat("cannot coerce a value of type 'string' to '", concat(sema_types.diagnosticTypeName(ctx, ty), "': no implicit conversion applies")));
+                                else: {}
+                            }
                         }
                     }
                 }
@@ -5102,7 +5143,8 @@ sema_decl :: scope {
                                     if ctx.hasErr() { return null; }
                                 }
                                 if !validBorrow {
-                                    ctx.setErrAt(ce.modId, defNode, "interface-typed @context.extend default must name a global instance to borrow");
+                                    tn := sema_types.diagnosticTypeName(ctx, fty);
+                                    ctx.setErrAt(ce.modId, defNode, concat("'", concat(decl.name, concat("' is a '", concat(tn, concat("' value, which borrows its receiver — its initializer must NAME a global instance to borrow ('", concat(decl.name, concat(" : ", concat(tn, " = the_instance;'), and this expression has no address to point at")))))))));
                                     return null;
                                 }
                             } else {
@@ -6376,7 +6418,11 @@ sema_decl :: scope {
                 return;
             };
             if av < 1 or av > 2147483648 or (av & (av - 1)) != 0 {
-                ctx.setErrAt(modId, alNode, "@align must be a power of two from 1 to 2147483648");
+                abuf := List(u8).withCapacity(64);
+                ir_types.appendStr(*abuf, "'@align(");
+                ir_types.appendI64(*abuf, av);
+                ir_types.appendStr(*abuf, ")' is not a power of two from 1 to 2147483648");
+                ctx.setErrAt(modId, alNode, abuf.items);
                 return;
             }
         }
@@ -7207,7 +7253,11 @@ sema_decl :: scope {
                     return;
                 }
                 if !ctx.hasErr() {
-                    ctx.setErrAt(modId, valNodeId, concat("constant '", concat(name, "' must be initialized by a compile-time constant")));
+                    if isArrayLiteral(ctx.treeOf(modId), valNodeId) {
+                        ctx.setErrAt(modId, valNodeId, concat("constant '", concat(name, "' must be initialized by compile-time constant elements")));
+                    } else {
+                        ctx.setErrAt(modId, valNodeId, concat("constant '", concat(name, "' must be initialized by a compile-time constant")));
+                    }
                 }
                 ctx.failedDecls.put(sema_ctx.SemaCtx.declKey(modId, nodeId), 1);
                 return;
