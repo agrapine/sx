@@ -638,6 +638,9 @@ sema_types :: scope {
         if refuseCursorEscape(ctx, modId, fdef, fty, "declare a field of type") {
             return .err;
         }
+        if refuseCursorSignature(ctx, modId, fdef, fty) {
+            return .err;
+        }
         return .ok(fty);
     }
 
@@ -2284,7 +2287,7 @@ sema_types :: scope {
         if ctx.declToType.get("@VaList") == null { return false; }
         if isVaListType(tt, tid) {
             if isC { return false; }
-            ctx.setErrAt(modId, nid, "'@VaList' is the C boundary parameter — declare this signature '@abi(.c)', '@extern(...)', or '@export(...)', or take the sx-internal borrow '*@VaList'");
+            ctx.setErrAt(modId, nid, "'@VaList' is the C boundary parameter — declare this signature '@abi(.c)', '@extern(…)', or '@export(…)', or take the sx-internal borrow '*@VaList'");
             return true;
         }
         if isVaListPointer(tt, tid) {
@@ -2315,6 +2318,89 @@ sema_types :: scope {
             ctx.setErrAt(modId, nid, concat("'", concat(tt.formatTypeName(tid), "' holds a '@VaList', whose storage is the target's — it has no published layout")));
         }
         return true;
+    }
+
+    refuseCursorMember :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, tid: u32) -> bool {
+        tt := *ctx.irMod.types;
+        sel := if isVaListPointer(tt, tid) then tt.types.items[tid].elemTy else tid;
+        if !isVaListType(tt, sel) { return false; }
+        return refuseCursorInspection(ctx, modId, nid, sel);
+    }
+
+    private refuseCursorSignatureInner :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, tid: u32, visited: *List(u32)) -> bool {
+        if tid < ir_types.FIRST_USER_TYPE { return false; }
+        vi : i64 = 0;
+        while vi < visited.len {
+            if visited.items[vi] == tid { return false; }
+            vi += 1;
+        }
+        visited.append(tid);
+        tt := *ctx.irMod.types;
+        tr := tt.types.items[tid];
+        match tr.kind {
+            case .function: {
+                isC := tt.meta.items[tid].callConv == .c_cc;
+                pi : i64 = 0;
+                while pi < tr.params.len {
+                    pt := tr.params.items[pi];
+                    if refuseCursorParam(ctx, modId, nid, pt, isC) { return true; }
+                    if refuseCursorSignatureInner(ctx, modId, nid, pt, visited) { return true; }
+                    pi += 1;
+                }
+                if refuseCursorEscape(ctx, modId, nid, tr.elemTy, "return") { return true; }
+                return refuseCursorSignatureInner(ctx, modId, nid, tr.elemTy, visited);
+            }
+            case .closure: {
+                pi : i64 = 0;
+                while pi < tr.params.len {
+                    pt := tr.params.items[pi];
+                    if refuseCursorClosureParam(ctx, modId, nid, pt) { return true; }
+                    if refuseCursorSignatureInner(ctx, modId, nid, pt, visited) { return true; }
+                    pi += 1;
+                }
+                if refuseCursorEscape(ctx, modId, nid, tr.elemTy, "return") { return true; }
+                return refuseCursorSignatureInner(ctx, modId, nid, tr.elemTy, visited);
+            }
+            case .struct_ty: {
+                fi : i64 = 0;
+                while fi < tr.fields.len {
+                    if refuseCursorSignatureInner(ctx, modId, nid, tr.fields.items[fi].ty, visited) { return true; }
+                    fi += 1;
+                }
+                return false;
+            }
+            case .union_ty: {
+                fi : i64 = 0;
+                while fi < tr.fields.len {
+                    if refuseCursorSignatureInner(ctx, modId, nid, tr.fields.items[fi].ty, visited) { return true; }
+                    fi += 1;
+                }
+                return false;
+            }
+            case .enum_ty: {
+                ei : i64 = 0;
+                while ei < tr.variants.len {
+                    pt := tr.variants.items[ei].payload;
+                    if pt != ir_types.TYPE_VOID and refuseCursorSignatureInner(ctx, modId, nid, pt, visited) { return true; }
+                    ei += 1;
+                }
+                return false;
+            }
+            case .array: return refuseCursorSignatureInner(ctx, modId, nid, tr.elemTy, visited);
+            case .vector: return refuseCursorSignatureInner(ctx, modId, nid, tr.elemTy, visited);
+            case .optional: return refuseCursorSignatureInner(ctx, modId, nid, tr.elemTy, visited);
+            case .pointer: return refuseCursorSignatureInner(ctx, modId, nid, tr.elemTy, visited);
+            case .many_pointer: return refuseCursorSignatureInner(ctx, modId, nid, tr.elemTy, visited);
+            case .slice: return refuseCursorSignatureInner(ctx, modId, nid, tr.elemTy, visited);
+            else: return false;
+        }
+    }
+
+    refuseCursorSignature :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, tid: u32) -> bool {
+        if tid < ir_types.FIRST_USER_TYPE or ctx.declToType.get("@VaList") == null { return false; }
+        visited := List(u32){};
+        defer visited.deinit();
+        return refuseCursorSignatureInner(ctx, modId, nid, tid, *visited);
     }
 
     ensureStructType :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nodeId: ast.NodeId, typeArgs: []u32) -> ?u32 {
@@ -3240,6 +3326,8 @@ sema_types :: scope {
                             }
                         }
                         if refuseCursorEscape(ctx, modId, ftNode, ftyOpt, "declare a field of type") {
+                            ctx.keepErr();
+                        } else if refuseCursorSignature(ctx, modId, ftNode, ftyOpt) {
                             ctx.keepErr();
                         }
                         if sd.type_params.len == 0 and fname.len > 0 {
@@ -4388,12 +4476,6 @@ sema_types :: scope {
                         ftyOpt = resolveConcreteType(ctx, modId, scopeId, ftNode, subst);
                         if ftyOpt == null {
                             reportUnresolvedType(ctx, modId, scopeId, ftNode, subst, concat("unknown field type in anonymous struct: ", fname));
-                            fields.deinit();
-                            defaults.deinit();
-                            fieldMembers.deinit();
-                            return null;
-                        }
-                        if refuseCursorEscape(ctx, modId, ftNode, ftyOpt, "declare a field of type") {
                             fields.deinit();
                             defaults.deinit();
                             fieldMembers.deinit();
@@ -6688,7 +6770,6 @@ sema_types :: scope {
                     }
                     cc = .win64;
                 }
-                isC := ft.abi == .c_abi;
                 params := List(u32).withCapacity(ft.param_types.len as i64);
                 defer params.deinit();
                 pi : u32 = 0;
@@ -6703,7 +6784,6 @@ sema_types :: scope {
                     }
                     if !expanded {
                         pTy := resolveConcreteType(ctx, modId, scopeId, pNode, subst) ?? return .not_found;
-                        if refuseCursorParam(ctx, modId, pNode, pTy, isC) { return .not_found; }
                         params.append(pTy);
                     }
                     pi += 1;
@@ -6711,7 +6791,6 @@ sema_types :: scope {
                 rty : u32 = ir_types.TYPE_VOID;
                 if rt := ft.return_type {
                     rty = resolveReturnConcreteType(ctx, modId, scopeId, rt, subst) ?? return .not_found;
-                    if refuseCursorEscape(ctx, modId, rt, rty, "return") { return .not_found; }
                 }
                 return .ok(canonicalizeCompositeType(*ctx.irMod.types, ctx.irMod.types.functionType(params.items, rty, cc, ft.is_c_variadic)));
             }
@@ -6733,7 +6812,6 @@ sema_types :: scope {
                     }
                     if !expanded {
                         pTy := resolveConcreteType(ctx, modId, scopeId, pNode, subst) ?? return .not_found;
-                        if refuseCursorClosureParam(ctx, modId, pNode, pTy) { return .not_found; }
                         params.append(pTy);
                     }
                     pi += 1;
@@ -6746,7 +6824,6 @@ sema_types :: scope {
                 rty : u32 = ir_types.TYPE_VOID;
                 if rt := ct.return_type {
                     rty = resolveReturnConcreteType(ctx, modId, scopeId, rt, subst) ?? return .not_found;
-                    if refuseCursorEscape(ctx, modId, rt, rty, "return") { return .not_found; }
                 }
                 return .ok(canonicalizeCompositeType(*ctx.irMod.types, ctx.irMod.types.closureType(params.items, rty)));
             }
