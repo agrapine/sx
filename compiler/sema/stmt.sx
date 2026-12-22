@@ -461,11 +461,44 @@ sema_stmt :: scope {
         }
     }
 
+    PackValueKind :: enum u8 {
+        storage = 0;
+        return_value = 1;
+        runtime_iter = 2;
+        generic = 3;
+    }
+
     packNoRuntimeValueMsg :: (packName: ?string) -> string {
         if nm := packName {
             return concat("pack '", concat(nm, "' has no runtime value — a pack is comptime-only and can't be used as a value here"));
         }
         return "pack has no runtime value — a pack is comptime-only and can't be used as a value here";
+    }
+
+    diagPackAsValue :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, packName: ?string, kind: PackValueKind) {
+        msg := packNoRuntimeValueMsg(packName);
+        nm := packName ?? "xs";
+        help := match kind {
+            case .storage: concat("to store it, materialize a tuple: `(..", concat(nm, ")`"));
+            case .return_value: concat("to return it, return a tuple `(..", concat(nm, ")` and make the return type that tuple"));
+            case .runtime_iter: concat("to iterate at comptime use `inline for x in ", concat(nm, concat("` (or `inline for i in 0..", concat(nm, concat(".len` for the index); for a runtime loop declare it as `..", concat(nm, ": []P` (an interface slice) instead of a pack"))))));
+            case .generic: "to store runtime values, use a tuple or slice instead of a pack";
+        };
+        ctx.setErrWithHelpAt(modId, nid, msg, help);
+    }
+
+    barePackIdentName :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId) -> ?string {
+        tree := ctx.treeOf(modId);
+        match tree.nodes.items[nid].data {
+            case .identifier: |idIdx| {
+                nm := tree.identifiers.items[idIdx].name;
+                if sb := ctx.fnState.subst.find(nm) {
+                    if sb.kind == .val_pack_b or sb.kind == .type_pack_b { return nm; }
+                }
+            }
+            else: {}
+        }
+        return null;
     }
 
     runDefersDownTo :: (ctx: *sema_ctx.SemaCtx, targetDepth: i64) {
@@ -1179,7 +1212,7 @@ sema_stmt :: scope {
                                     return null;
                                 };
                                 if iv < 0 or iv >= sb.valPack.len {
-                                    ctx.setErrAt(modId, nid, concat("pack index out of bounds for '", concat(pnm, "'")));
+                                    ctx.setErrAt(modId, ix.index, sema_types.packIndexOobMsg(pnm, iv, sb.valPack.len));
                                     return null;
                                 }
                                 pe := sb.valPack.items[iv];
@@ -1690,6 +1723,10 @@ sema_stmt :: scope {
                             else: {}
                         }
                     }
+                    if pnm := barePackIdentName(ctx, modId, initN) {
+                        diagPackAsValue(ctx, modId, initN, pnm, .storage);
+                        return;
+                    }
                     evOpt := sema_expr.lowerExpr(ctx, initN, declTy);
                     ctx.fnState.targetSlot = null;
                     ev := evOpt ?? return;
@@ -1703,7 +1740,12 @@ sema_stmt :: scope {
                     finalTy := declTy ?? ev.ty;
                     if finalTy == ir_types.TYPE_VOID and !voidOfTypeParam(ctx, tree, modId, initN) {
                         match tree.nodes.items[initN].data {
-                            case .catch_expr: |_| ctx.setErrAt(modId, initN, concat("'", concat(vd.name, "' has nothing to bind — `catch` on a pure failable ('!E') produces no value")));
+                            case .catch_expr: |_| ctx.setErrWithHelpAt(
+                                modId,
+                                initN,
+                                concat("'", concat(vd.name, "' has nothing to bind — `catch` on a pure failable ('!E') produces no value")),
+                                "handle it as a statement (`f() catch |e| { ... };`), or give the callee a value channel (`-> (T, !E)`)",
+                            );
                             else: ctx.setErrWithHelpAt(modId, initN, concat("'", concat(vd.name, "' cannot bind 'void' — this expression produces no value")), "call it as a statement instead of binding its result");
                         }
                         return;
@@ -2035,7 +2077,7 @@ sema_stmt :: scope {
                         if rhs.diverged or ctx.builder.isDead() { return; }
                         pl := lowerStorePlace(ctx, modId, asg.target) ?? return;
                         ctx.clearAddrTakenProofs();
-                        writePlace(ctx, pl, rhs, modId, asg.value);
+                        writePlace(ctx, pl, rhs, modId, if pl.kind == .objc_property then nid else asg.value);
                         return;
                     }
                     pl := lowerStorePlace(ctx, modId, asg.target) ?? return;
@@ -2071,7 +2113,7 @@ sema_stmt :: scope {
                         case .identifier: |idIdx| { ctx.clearProvenPresent(tree.identifiers.items[idIdx].name); }
                         else: { ctx.clearAddrTakenProofs(); }
                     }
-                    writePlace(ctx, pl, rhs, modId, asg.value);
+                    writePlace(ctx, pl, rhs, modId, if pl.kind == .objc_property then nid else asg.value);
                 } else {
                     rhsExp : ?u32 = null;
                     if tgtTy := sema_decl.inferNodeType(ctx, modId, scopeId, asg.target, *ctx.fnState.subst) {
@@ -2620,6 +2662,10 @@ sema_stmt :: scope {
                     });
                 }
             } else {
+                if pnm := barePackIdentName(ctx, modId, it.expr) {
+                    diagPackAsValue(ctx, modId, it.expr, pnm, .runtime_iter);
+                    return;
+                }
                 collVal : sema_ctx.ExprVal = .{};
                 haveColl := false;
                 narrowedColl := false;
@@ -2778,11 +2824,14 @@ sema_stmt :: scope {
             if ta := cap.type_annotation {
                 match sema_types.resolveTypeExpr(ctx, modId, scopeId, ta, *ctx.fnState.subst) {
                     case .ok: |annTy| {
-                        if !sema_types.sameType(*ctx.irMod.types, annTy, st.elemTy) {
-                            if !sema_types.canImplicitConvert(*ctx.irMod.types, st.elemTy, annTy) {
-                                ctx.setErrAt(modId, ta, "for capture type annotation does not match element type");
+                        if st.kind == .range_it or st.kind == .open_range_it {
+                            if !sema_types.sameType(*ctx.irMod.types, annTy, ir_types.TYPE_I64) {
+                                ctx.setErrAt(modId, ta, concat("a range cursor is 'i64' — capture '", concat(cap.name, concat("' is annotated '", concat(sema_types.diagnosticTypeName(ctx, annTy), "'")))));
                                 return;
                             }
+                        } else if !sema_types.sameType(*ctx.irMod.types, annTy, st.elemTy) {
+                            ctx.setErrAt(modId, ta, concat("capture '", concat(cap.name, concat("' is annotated '", concat(sema_types.diagnosticTypeName(ctx, annTy), concat("' but the element type is '", concat(sema_types.diagnosticTypeName(ctx, st.elemTy), "'")))))));
+                            return;
                         }
                     }
                     case .inferred: {}
@@ -2967,7 +3016,23 @@ sema_stmt :: scope {
         return tid;
     }
 
-    private tryArrayLiteralIter :: (ctx: *sema_ctx.SemaCtx, arrModId: u32, arrScopeId: u32, elems: ast.SliceRange, subst: *sema_ctx.TypeSubst, exprNode: ast.NodeId) -> InlineIter {
+    private isValueLiteralNode :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
+        match tree.nodes.items[nid].data {
+            case .int_literal: |_| return true;
+            case .float_literal: |_| return true;
+            case .string_literal: |_| return true;
+            case .bool_literal: |_| return true;
+            case .char_literal: |_| return true;
+            case .null_literal: return true;
+            case .enum_literal: |_| return true;
+            case .struct_literal: |_| return true;
+            case .array_literal: |_| return true;
+            case .tuple_literal: |_| return true;
+            else: return false;
+        }
+    }
+
+    private tryArrayLiteralIter :: (ctx: *sema_ctx.SemaCtx, arrModId: u32, arrScopeId: u32, elems: ast.SliceRange, subst: *sema_ctx.TypeSubst, exprNode: ast.NodeId) -> ?InlineIter {
         arrTree := ctx.treeOf(arrModId);
         if elems.len > 0 {
             tList := List(u32).withCapacity(elems.len as i64);
@@ -2978,6 +3043,11 @@ sema_stmt :: scope {
                 if tid := sema_types.resolveConcreteType(ctx, arrModId, arrScopeId, en, subst) {
                     tList.append(tid);
                 } else {
+                    if tList.len > 0 and !ctx.hasErr() and isValueLiteralNode(arrTree, en) {
+                        tList.deinit();
+                        ctx.setErrAt(arrModId, en, "a type list holds types — this element is a value");
+                        return null;
+                    }
                     allTypes = false;
                     break;
                 }
@@ -3072,7 +3142,17 @@ sema_stmt :: scope {
                         kindFa := tree.fieldAccesses.items[kindFaIdx];
                         if isTypeInfoCallNode(tree, kindFa.object) {
                             tid := sema_types.extractTypeInfoTarget(ctx, modId, scopeId, kindFa.object, *ctx.fnState.subst) ?? {
-                                if !ctx.hasErr() { ctx.setErrAt(modId, it.expr, "reflected members are read off a type; this argument names none"); }
+                                if !ctx.hasErr() {
+                                    errNid := it.expr;
+                                    match tree.nodes.items[kindFa.object].data {
+                                        case .call: |cIdx| {
+                                            ca := tree.calls.items[cIdx];
+                                            if ca.args.len > 0 { errNid = tree.nodeIds.items[ca.args.start]; }
+                                        }
+                                        else: {}
+                                    }
+                                    ctx.setErrAt(modId, errNid, "reflected members are read off a type; this argument names none");
+                                }
                                 return null;
                             };
                             tt := *ctx.irMod.types;
@@ -3194,7 +3274,7 @@ sema_stmt :: scope {
             else: {}
         }
 
-        ctx.setErrAt(modId, it.expr, "unsupported inline for iterable");
+        ctx.setErrAt(modId, it.expr, "inline for: each iterable must be a comptime range, a pack, a type list, or a reflected member list — `inline for i in 0..N { }` / `inline for x in xs { }` / `inline for T in TYPES { }` / `inline for f in @typeInfo(T).struct.fields { }`");
         return null;
     }
 
@@ -3378,7 +3458,20 @@ sema_stmt :: scope {
         ii = 1;
         while ii < nIter {
             if iters.items[ii].hasLen and iters.items[ii].len < count {
-                ctx.setErrAt(modId, iters.items[ii].exprNode, "inline for iterable has fewer elements than the primary iterable");
+                it := iters.items[ii];
+                if it.kind == .val_pack_it or it.kind == .type_pack_it {
+                    buf := List(u8).withCapacity(80);
+                    ir_types.appendStr(*buf, "inline for: pack '");
+                    ir_types.appendStr(*buf, it.packName);
+                    ir_types.appendStr(*buf, "' has ");
+                    ir_types.appendI64(*buf, it.len);
+                    ir_types.appendStr(*buf, if it.len == 1 then " element but the unroll is " else " elements but the unroll is ");
+                    ir_types.appendI64(*buf, count);
+                    ir_types.appendStr(*buf, if count == 1 then " iteration" else " iterations");
+                    ctx.setErrAt(modId, it.exprNode, buf.items);
+                } else {
+                    ctx.setErrAt(modId, it.exprNode, "inline for iterable has fewer elements than the primary iterable");
+                }
                 return;
             }
             ii += 1;
@@ -3389,7 +3482,15 @@ sema_stmt :: scope {
             cap := tree.forCaptures.items[fe.captures.start + ci];
             it := iters.items[ci];
             if cap.by_ref and it.kind != .range_it {
-                ctx.setErrAt(modId, it.exprNode, "inline for element cannot be captured by reference");
+                if it.kind == .val_pack_it or it.kind == .type_pack_it {
+                    if sp := cap.span {
+                        ctx.setErrAtSpan(modId, sp, "a pack element cannot be captured by reference");
+                    } else {
+                        ctx.setErrAt(modId, it.exprNode, "a pack element cannot be captured by reference");
+                    }
+                } else {
+                    ctx.setErrAt(modId, it.exprNode, "inline for element cannot be captured by reference");
+                }
                 return;
             }
             if ta := cap.type_annotation {

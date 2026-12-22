@@ -301,7 +301,82 @@ sema_types :: scope {
         ctx.untypedFieldStructByTid.put(tkey, idx);
     }
 
-    private typeUntypedFields :: (ctx: *sema_ctx.SemaCtx, index: i64, refuse: bool) -> bool {
+    private UnexplainedField :: struct {
+        modId: u32 = 0;
+        span: token.Span = .{};
+        name: string = "";
+    }
+
+    private inferredFieldSpan :: (tree: *ast.Ast, sd: ast.StructDecl, fi: u32, fallback: ast.NodeId) -> token.Span {
+        if fi < sd.field_name_starts.len and fi < sd.field_defaults.len {
+            if fdef := tree.optNodeIds.items[sd.field_defaults.start + fi] {
+                start := tree.u32s.items[sd.field_name_starts.start + fi];
+                end := tree.nodes.items[fdef].span.end();
+                if end >= start {
+                    return token.Span{ start = start, len = end - start };
+                }
+            }
+        }
+        return tree.nodes.items[fallback].span;
+    }
+
+    private refuseTypelessField :: (ctx: *sema_ctx.SemaCtx, modId: u32, sp: token.Span, fname: string) {
+        ctx.setErrAtSpan(modId, sp, concat("field '", concat(fname, "' has no type: its default has none of its own")));
+        ctx.appendHelpAtSpan(modId, sp, concat("write the field's type: '", concat(fname, ": Type = …'")));
+    }
+
+    private explainUntypedField :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, sd: ast.StructDecl, fi: u32, fallback: ast.NodeId, subst: *sema_ctx.TypeSubst) -> bool {
+        tree := ctx.treeOf(modId);
+        fname := tree.strings.items[sd.field_names.start + fi];
+        sp := inferredFieldSpan(tree, sd, fi, fallback);
+        fdef := tree.optNodeIds.items[sd.field_defaults.start + fi] ?? {
+            refuseTypelessField(ctx, modId, sp, fname);
+            ctx.keepErr();
+            return true;
+        };
+        match tree.nodes.items[fdef].data {
+            case .null_literal: { refuseTypelessField(ctx, modId, sp, fname); ctx.keepErr(); return true; }
+            case .undef_literal: { refuseTypelessField(ctx, modId, sp, fname); ctx.keepErr(); return true; }
+            case .default_value: { refuseTypelessField(ctx, modId, sp, fname); ctx.keepErr(); return true; }
+            case .enum_literal: |_| { refuseTypelessField(ctx, modId, sp, fname); ctx.keepErr(); return true; }
+            else: {}
+        }
+        beforeKept := ctx.keptErrs.len;
+        beforeHas := ctx.hasErr();
+        tt := *ctx.irMod.types;
+        fnName := concat(fname, "_0");
+        f := sir.FuncRec{
+            name = tt.internString(fnName),
+            ret = ir_types.TYPE_VOID,
+            hasImplicitCtx = false,
+            isCVariadic = false,
+            isNaked = false,
+            callConv = .default_cc,
+            linkage = .internal,
+        };
+        fid := ctx.irMod.addFunc(f);
+        emptyParams : [0]sir.ParamRec = .[];
+        ctx.syncFuncInfo(fid, fnName, emptyParams[0..0], ir_types.TYPE_VOID, false, false, false);
+        savedState := ctx.fnState;
+        savedCur := ctx.builder.enterFunction(fid);
+        ctx.fnState = sema_ctx.FnState{
+            active = true,
+            fid = fid,
+            modId = modId,
+            scopeId = scopeId,
+            retTy = ir_types.TYPE_VOID,
+            subst = subst.clone(),
+        };
+        _ = sema_expr.lowerExpr(ctx, fdef, null);
+        explained := ctx.keptErrs.len > beforeKept or (!beforeHas and ctx.hasErr());
+        ctx.keepErr();
+        ctx.fnState.subst.items.deinit();
+        ctx.fnState = savedState;
+        ctx.builder.restoreCursor(savedCur);
+        return explained;
+    }
+
+    private typeUntypedFields :: (ctx: *sema_ctx.SemaCtx, index: i64, refuse: bool, unexplained: ?*List(UnexplainedField) = null) -> bool {
         w := ctx.untypedFieldStructs.items[index];
         if w.untyped == 0 or w.typing { return false; }
         ctx.untypedFieldStructs.items[index].typing = true;
@@ -346,13 +421,12 @@ sema_types :: scope {
                 continue;
             };
             fname := tree.strings.items[sd.field_names.start + fi];
+            sp := inferredFieldSpan(tree, sd, fi, w.nodeId);
             fdefOpt := if fi < sd.field_defaults.len then tree.optNodeIds.items[sd.field_defaults.start + fi] else null;
             fdef := fdefOpt ?? {
                 if refuse {
-                    ctx.setErrAt(w.modId, w.nodeId, concat("field '", concat(fname, "' has no type: its default has none of its own")));
-                    ctx.untypedFieldStructs.items[index].typing = false;
-                    newFields.deinit();
-                    return false;
+                    refuseTypelessField(ctx, w.modId, sp, fname);
+                    ctx.keepErr();
                 }
                 waiting += 1;
                 ki += 1;
@@ -365,23 +439,25 @@ sema_types :: scope {
                 }
                 case .waiting: {
                     if refuse {
-                        ctx.setErrAt(w.modId, w.nodeId, concat("field '", concat(fname, "' has no type: its default has none of its own")));
-                        ctx.untypedFieldStructs.items[index].typing = false;
-                        newFields.deinit();
-                        return false;
+                        if !explainUntypedField(ctx, w.modId, w.scopeId, sd, fi, w.nodeId, *sub) {
+                            if ulist := unexplained {
+                                ulist.append(UnexplainedField{ modId = w.modId, span = sp, name = fname });
+                            } else {
+                                refuseTypelessField(ctx, w.modId, sp, fname);
+                                ctx.keepErr();
+                            }
+                        }
                     }
                     waiting += 1;
                 }
                 case .typeless: {
-                    ctx.setErrAt(w.modId, w.nodeId, concat("field '", concat(fname, "' has no type: its default has none of its own")));
-                    ctx.untypedFieldStructs.items[index].typing = false;
-                    newFields.deinit();
-                    return false;
+                    refuseTypelessField(ctx, w.modId, sp, fname);
+                    ctx.keepErr();
+                    waiting += 1;
                 }
                 case .err: {
-                    ctx.untypedFieldStructs.items[index].typing = false;
-                    newFields.deinit();
-                    return false;
+                    ctx.keepErr();
+                    waiting += 1;
                 }
             }
             ki += 1;
@@ -440,13 +516,43 @@ sema_types :: scope {
     settleFieldTypes :: (ctx: *sema_ctx.SemaCtx) {
         ctx.fieldTypesSettled = true;
         if ctx.untypedFieldStructs.len == 0 { return; }
-        typedAny := false;
+        order := List(i64).withCapacity(ctx.untypedFieldStructs.len);
+        defer order.deinit();
         i : i64 = 0;
-        while i < ctx.untypedFieldStructs.len and !ctx.hasErr() {
-            if typeUntypedFields(ctx, i, true) {
+        while i < ctx.untypedFieldStructs.len {
+            wi := ctx.untypedFieldStructs.items[i];
+            wiStart := ctx.treeOf(wi.modId).nodes.items[wi.nodeId].span.start;
+            j := order.len;
+            order.append(i);
+            while j > 0 {
+                prev := ctx.untypedFieldStructs.items[order.items[j - 1]];
+                prevStart := ctx.treeOf(prev.modId).nodes.items[prev.nodeId].span.start;
+                before := wi.modId < prev.modId or (wi.modId == prev.modId and wiStart < prevStart);
+                if !before { break; }
+                order.items[j] = order.items[j - 1];
+                j -= 1;
+            }
+            order.items[j] = i;
+            i += 1;
+        }
+        unexplained := List(UnexplainedField).withCapacity(4);
+        defer unexplained.deinit();
+        typedAny := false;
+        i = 0;
+        while i < order.len {
+            if typeUntypedFields(ctx, order.items[i], true, *unexplained) {
                 typedAny = true;
             }
             i += 1;
+        }
+        if unexplained.len > 0 and !ctx.hasErr() and ctx.keptErrs.len == 0 {
+            ui : i64 = 0;
+            while ui < unexplained.len {
+                uf := unexplained.items[ui];
+                refuseTypelessField(ctx, uf.modId, uf.span, uf.name);
+                ctx.keepErr();
+                ui += 1;
+            }
         }
         if typedAny and !ctx.hasErr() {
             ctx.irMod.types.recomputeCompositeLayouts();
@@ -734,12 +840,13 @@ sema_types :: scope {
         return outOfView(ctx, modId, name, false) != .not_declared;
     }
 
-    OutOfView :: enum { not_declared; declared; declared_private; }
+    OutOfView :: enum { not_declared; declared; declared_c; declared_private; }
 
     // How the modules other than `modId`, outside the library, declare `name` at their top: as a
     // function when `fnOnly`, else as a type or constant.
     outOfView :: (ctx: *sema_ctx.SemaCtx, modId: u32, name: string, fnOnly: bool) -> OutOfView {
         anyPublic := false;
+        anyPublicC := false;
         anyPrivate := false;
         si : i64 = 0;
         while si < ctx.syms.scopes.len {
@@ -750,12 +857,29 @@ sema_types :: scope {
                     k := e.kind;
                     wanted := if fnOnly then k == .fn_d else k == .struct_d or k == .enum_d or k == .union_d or k == .const_d or k == .error_set_d or k == .interface_d;
                     if wanted {
-                        if e.isPrivate { anyPrivate = true; } else { anyPublic = true; }
+                        if e.isPrivate {
+                            anyPrivate = true;
+                        } else {
+                            anyPublic = true;
+                            if fnOnly and k == .fn_d {
+                                et := ctx.treeOf(e.modId);
+                                match et.nodes.items[e.nodeId].data {
+                                    case .fn_decl: |fIdx| {
+                                        fd := et.fnDecls.items[fIdx];
+                                        if fd.linkage == .extern_link and fd.extern_lib == null {
+                                            anyPublicC = true;
+                                        }
+                                    }
+                                    else: {}
+                                }
+                            }
+                        }
                     }
                 }
             }
             si += 1;
         }
+        if anyPublicC { return .declared_c; }
         if anyPublic { return .declared; }
         if anyPrivate { return .declared_private; }
         return .not_declared;
@@ -2961,6 +3085,13 @@ sema_types :: scope {
                         }
                     }
                     if !isSpread {
+                        if rejectMultiReturnValueType(ctx, modId, ftNode, "field") {
+                            fields.deinit();
+                            defaults.deinit();
+                            privs.deinit();
+                            fieldMembers.deinit();
+                            return false;
+                        }
                         ftyOpt = resolveConcreteType(ctx, modId, scopeId, ftNode, *sub);
                         if ftyOpt == null {
                             reportFieldType(ctx, modId, scopeId, ftNode, *sub, sd.name);
@@ -3007,7 +3138,8 @@ sema_types :: scope {
                 }
             }
             ftyFinal := ftyOpt ?? {
-                ctx.setErrAt(modId, nodeId, concat("field '", concat(fname, "' has no type: its default has none of its own")));
+                sp := inferredFieldSpan(tree, sd, fi, nodeId);
+                refuseTypelessField(ctx, modId, sp, fname);
                 ctx.keepErr();
                 untypedCount += 1;
                 sir.TYPE_UNRESOLVED
@@ -4082,7 +4214,8 @@ sema_types :: scope {
                 }
             }
             if ftyOpt == null {
-                ctx.setErrAt(modId, nodeId, concat("field '", concat(fname, "' has no type: its default has none of its own")));
+                sp := inferredFieldSpan(tree, sd, fi, nodeId);
+                refuseTypelessField(ctx, modId, sp, fname);
                 fields.deinit();
                 defaults.deinit();
                 fieldMembers.deinit();
@@ -4900,6 +5033,13 @@ sema_types :: scope {
                         }
                     }
                     if !isSpread {
+                        if rejectMultiReturnValueType(ctx, modId, ftNode, "field") {
+                            fields.deinit();
+                            defaults.deinit();
+                            privs.deinit();
+                            fieldMembers.deinit();
+                            return null;
+                        }
                         ftyOpt = resolveConcreteType(ctx, modId, scopeId, ftNode, *sub);
                         if ftyOpt == null {
                             reportFieldType(ctx, modId, scopeId, ftNode, *sub, mangledName);
@@ -4945,7 +5085,8 @@ sema_types :: scope {
                 }
             }
             if ftyOpt == null {
-                ctx.setErrAt(modId, structNodeId, concat("field '", concat(fname, "' has no type: its default has none of its own")));
+                sp := inferredFieldSpan(tree, sd, fi, structNodeId);
+                refuseTypelessField(ctx, modId, sp, fname);
                 fields.deinit();
                 defaults.deinit();
                 privs.deinit();
@@ -5579,6 +5720,9 @@ sema_types :: scope {
                     else: {}
                 }
                 if !packRefDone {
+                    if rejectMultiReturnValueType(ctx, modId, aNode, "generic type argument") {
+                        return false;
+                    }
                     if aTy := resolveConcreteType(ctx, modId, scopeId, aNode, subst) {
                         out.append(.ty(aTy));
                     } else if iv := evalTypeInt(ctx, modId, scopeId, aNode, subst) {
@@ -5674,6 +5818,29 @@ sema_types :: scope {
             return concat("type '", concat(name, "' is not visible; @import the module that declares it"));
         }
         return concat("'", concat(name, "' is not visible; @import the module that declares it"));
+    }
+
+    packIndexOobMsg :: (packName: string, idx: i64, len: i64) -> string {
+        buf := List(u8).withCapacity(64);
+        ir_types.appendStr(*buf, "pack index ");
+        ir_types.appendI64(*buf, idx);
+        ir_types.appendStr(*buf, " out of bounds: '");
+        ir_types.appendStr(*buf, packName);
+        ir_types.appendStr(*buf, "' has ");
+        ir_types.appendI64(*buf, len);
+        ir_types.appendStr(*buf, if len == 1 then " element" else " elements");
+        return buf.items;
+    }
+
+    rejectMultiReturnValueType :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, what: string) -> bool {
+        tree := ctx.treeOf(modId);
+        match tree.nodes.items[nid].data {
+            case .return_type_expr: |_| {
+                ctx.setErrAt(modId, nid, concat("a bare-paren `(A, B)` is a multi-return signature, valid only as a return type; a ", concat(what, " uses a named struct or a positional `.{ … }`")));
+                return true;
+            }
+            else: return false;
+        }
     }
 
     private reportFieldType :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, subst: *sema_ctx.TypeSubst, owner: string) {
@@ -6195,14 +6362,14 @@ sema_types :: scope {
                         if iv >= 0 and iv < sb.valPack.len {
                             return .ok(sb.valPack.items[iv].ty);
                         }
-                        ctx.setErrAt(modId, nid, concat("pack index out of bounds for '", concat(pi.pack_name, "'")));
+                        ctx.setErrAt(modId, nid, packIndexOobMsg(pi.pack_name, iv, sb.valPack.len));
                         return .not_found;
                     }
                     if sb.kind == .type_pack_b {
                         if iv >= 0 and iv < sb.typePack.len {
                             return .ok(sb.typePack.items[iv]);
                         }
-                        ctx.setErrAt(modId, nid, concat("pack index out of bounds for '", concat(pi.pack_name, "'")));
+                        ctx.setErrAt(modId, nid, packIndexOobMsg(pi.pack_name, iv, sb.typePack.len));
                         return .not_found;
                     }
                 }
@@ -6224,14 +6391,14 @@ sema_types :: scope {
                                 if iv >= 0 and iv < sb.valPack.len {
                                     return .ok(sb.valPack.items[iv].ty);
                                 }
-                                ctx.setErrAt(modId, nid, concat("pack index out of bounds for '", concat(pn, "'")));
+                                ctx.setErrAt(modId, ix.index, packIndexOobMsg(pn, iv, sb.valPack.len));
                                 return .not_found;
                             }
                             if sb.kind == .type_pack_b {
                                 if iv >= 0 and iv < sb.typePack.len {
                                     return .ok(sb.typePack.items[iv]);
                                 }
-                                ctx.setErrAt(modId, nid, concat("pack index out of bounds for '", concat(pn, "'")));
+                                ctx.setErrAt(modId, ix.index, packIndexOobMsg(pn, iv, sb.typePack.len));
                                 return .not_found;
                             }
                         }

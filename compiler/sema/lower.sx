@@ -1629,7 +1629,7 @@ sema_lower :: scope {
         }
     }
 
-    private resolveTypeListIterable :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNid: ast.NodeId, depth: u32, outNames: *List(string), outRaw: *List(bool)) -> IterableRes {
+    private resolveTypeListIterable :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNid: ast.NodeId, depth: u32, outNames: *List(string), outRaw: *List(bool), outSites: *List(sema_ctx.SourceSite)) -> IterableRes {
         if depth > 8 {
             ctx.setErrAt(modId, exprNid, "cyclic type-list alias in module-scope inline for");
             return .hard_err;
@@ -1648,6 +1648,7 @@ sema_lower :: scope {
                     };
                     outNames.append(nm);
                     outRaw.append(isRaw);
+                    outSites.append(sema_ctx.SourceSite{ modId = modId, nid = en });
                     ei += 1;
                 }
                 return .ok;
@@ -1661,7 +1662,7 @@ sema_lower :: scope {
                 }
                 dt := ctx.treeOf(d.modId);
                 match dt.nodes.items[d.nodeId].data {
-                    case .const_decl: |ci| return resolveTypeListIterable(ctx, d.modId, d.scopeId, dt.constDecls.items[ci].value, depth + 1, outNames, outRaw);
+                    case .const_decl: |ci| return resolveTypeListIterable(ctx, d.modId, d.scopeId, dt.constDecls.items[ci].value, depth + 1, outNames, outRaw, outSites);
                     else: return .hard_err;
                 }
             }
@@ -1677,7 +1678,7 @@ sema_lower :: scope {
                 }
                 dt := ctx.treeOf(d.modId);
                 match dt.nodes.items[d.nodeId].data {
-                    case .const_decl: |ci| return resolveTypeListIterable(ctx, d.modId, d.scopeId, dt.constDecls.items[ci].value, depth + 1, outNames, outRaw);
+                    case .const_decl: |ci| return resolveTypeListIterable(ctx, d.modId, d.scopeId, dt.constDecls.items[ci].value, depth + 1, outNames, outRaw, outSites);
                     else: return .hard_err;
                 }
             }
@@ -1701,6 +1702,7 @@ sema_lower :: scope {
                         case .type_v: |tid| {
                             outNames.append(ctx.irMod.types.formatTypeName(tid));
                             outRaw.append(false);
+                            outSites.append(sema_ctx.SourceSite{ modId = modId, nid = exprNid });
                         }
                         else: {
                             ctx.setErrAt(modId, exprNid, "a type-list element must be a Type");
@@ -1835,7 +1837,9 @@ sema_lower :: scope {
                 defer elemNames.deinit();
                 elemRaw := List(bool).withCapacity(4);
                 defer elemRaw.deinit();
-                match resolveTypeListIterable(ctx, pe.modId, pe.scopeId, iterExpr, 0, *elemNames, *elemRaw) {
+                elemSites := List(sema_ctx.SourceSite).withCapacity(4);
+                defer elemSites.deinit();
+                match resolveTypeListIterable(ctx, pe.modId, pe.scopeId, iterExpr, 0, *elemNames, *elemRaw, *elemSites) {
                     case .ok: {}
                     case .deferred: return .deferred;
                     case .hard_err: return .hard_err;
@@ -1845,7 +1849,11 @@ sema_lower :: scope {
                     ej : i64 = 0;
                     while ej < ei {
                         if slice.equal(elemNames.items[ei], elemNames.items[ej]) and elemRaw.items[ei] == elemRaw.items[ej] {
-                            ctx.setErrAt(pe.modId, pe.nodeId, concat("type list repeats '", concat(elemNames.items[ei], "'")));
+                            firstSite := elemSites.items[ej];
+                            againSite := elemSites.items[ei];
+                            ctx.setErrAt(againSite.modId, againSite.nid, concat("type list repeats '", concat(elemNames.items[ei], "' — each element expands its own declaration group")));
+                            ctx.appendNoteAt(firstSite.modId, firstSite.nid, concat("first at element ", sema_ctx.SemaCtx.u32Key(ej as u32)));
+                            ctx.appendNoteAt(againSite.modId, againSite.nid, concat("again at element ", sema_ctx.SemaCtx.u32Key(ei as u32)));
                             return .hard_err;
                         }
                         ej += 1;
@@ -1857,6 +1865,11 @@ sema_lower :: scope {
                     c1 := tree.forCaptures.items[fe.captures.start + 1];
                     if c1.name.len > 0 { idxVarName = c1.name; }
                 }
+                seenDeclNames := List(string).withCapacity(4);
+                defer seenDeclNames.deinit();
+                seenDeclCursor := List(string).withCapacity(4);
+                defer seenDeclCursor.deinit();
+                targetScope := ctx.syms.envOf(pe.scopeId);
                 ei = 0;
                 while ei < elemNames.len {
                     sub := CloneSubst{
@@ -1868,10 +1881,44 @@ sema_lower :: scope {
                     };
                     mTree : *ast.Ast = *ctx.graph.modules.items[pe.modId].tree;
                     clonedBody := cloneNodeWithSubst(ctx, mTree, pe.scopeId, fe.body, sub);
+                    beforeEntries := ctx.syms.scopes.items[targetScope].entries.len;
+                    ctx.syms.dupName = null;
                     ctx.syms.collectNode(pe.modId, pe.scopeId, clonedBody);
                     if msg := ctx.syms.errMsg {
+                        if dn := ctx.syms.dupName {
+                            firstCur : ?string = null;
+                            si : i64 = 0;
+                            while si < seenDeclNames.len {
+                                if slice.equal(seenDeclNames.items[si], dn) {
+                                    firstCur = seenDeclCursor.items[si];
+                                    break;
+                                }
+                                si += 1;
+                            }
+                            if fc := firstCur {
+                                dMod := ctx.syms.dupModId;
+                                dNid := ctx.syms.dupNodeId;
+                                ctx.syms.errMsg = null;
+                                ctx.syms.dupName = null;
+                                ctx.setErrAt(dMod, dNid, concat("`inline for` expansion declares '", concat(dn, "' more than once — a declaration group flattens into module scope")));
+                                ctx.appendNoteAt(dMod, dNid, concat("first at ", concat(cap0.name, concat(" = ", fc))));
+                                ctx.appendNoteAt(dMod, dNid, concat("again at ", concat(cap0.name, concat(" = ", elemNames.items[ei]))));
+                                ctx.appendHelpAt(dMod, dNid, "parameterize the declaration instead of re-declaring it per iteration");
+                                return .hard_err;
+                            }
+                        }
                         ctx.setErr(msg);
                         return .hard_err;
+                    }
+                    afterEntries := ctx.syms.scopes.items[targetScope].entries.len;
+                    ni := beforeEntries;
+                    while ni < afterEntries {
+                        enm := ctx.syms.scopes.items[targetScope].entries.items[ni].name;
+                        if enm.len > 0 {
+                            seenDeclNames.append(enm);
+                            seenDeclCursor.append(elemNames.items[ei]);
+                        }
+                        ni += 1;
                     }
                     ei += 1;
                 }
