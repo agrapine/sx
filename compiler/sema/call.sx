@@ -3986,7 +3986,13 @@ sema_call :: scope {
                         }
                     }
                 }
-                if d := sema_types.resolveDeclNameWithDomain(ctx, scopeId, nm, false, .any_d, sema_types.AmbiguitySite{ modId = modId, nid = ca.callee, form = .value_ref }) {
+                declOpt := sema_types.resolveDeclNameWithDomain(ctx, scopeId, nm, false, .callable_only, sema_types.AmbiguitySite{ modId = modId, nid = ca.callee, form = .call_ref });
+                if ctx.hasErr() { return null; }
+                if declOpt == null {
+                    declOpt = sema_types.resolveDeclNameWithDomain(ctx, scopeId, nm, false, .type_only, sema_types.AmbiguitySite{ modId = modId, nid = ca.callee, form = .type_ref });
+                    if ctx.hasErr() { return null; }
+                }
+                if d := declOpt {
                     if fd := sema_types.followDeclAlias(ctx, d) {
                         if fd.kind == .fn_d {
                             emptySub := sema_ctx.TypeSubst{};
@@ -5866,7 +5872,7 @@ sema_call :: scope {
             }
             if recvOpt == null and sema_types.fnReturnsTypeValue(ctx, fd) {
                 if !argsHaveDynamicTypeOf(ctx, modId, ctx.fnState.scopeId, argsRange) {
-                    if tid := sema_types.instantiateTypeFunction(ctx, fd, modId, ctx.fnState.scopeId, argsRange, *ctx.fnState.subst) {
+                    if tid := sema_types.instantiateTypeFunction(ctx, fd, modId, ctx.fnState.scopeId, argsRange, *ctx.fnState.subst, true) {
                         return sema_ctx.ExprVal{ ref = ctx.builder.constType(tid), ty = ir_types.TYPE_TYPE_VALUE, comptimeVal = .type_v(tid) };
                     }
                     if ctx.hasErr() { return null; }
@@ -7095,6 +7101,54 @@ sema_call :: scope {
         ctx.setErrAt(callModId, ctx.calleeNode(callModId, callNid), buf.items);
     }
 
+    private recordArgProofDelta :: (ctx: *sema_ctx.SemaCtx, argStartPres: *List(?string), argKillMark: i64, argKilled: *List(string), argAdded: *List(string)) {
+        ki := argKillMark;
+        while ki < ctx.fnState.proofKillLog.len {
+            argKilled.append(ctx.fnState.proofKillLog.items[ki]);
+            ki += 1;
+        }
+        pi2 : i64 = 0;
+        while pi2 < ctx.fnState.provenPresent.len {
+            if pn := ctx.fnState.provenPresent.items[pi2] {
+                beforeCnt : i64 = 0;
+                bi : i64 = 0;
+                while bi < argStartPres.len {
+                    if bn := argStartPres.items[bi] {
+                        if slice.equal(bn, pn) { beforeCnt += 1; }
+                    }
+                    bi += 1;
+                }
+                if ctx.provenPresentCount(pn) > beforeCnt {
+                    argAdded.append(pn);
+                }
+            }
+            pi2 += 1;
+        }
+    }
+
+    private finishCallArgProofs :: (ctx: *sema_ctx.SemaCtx, argEntryPres: *List(?string), argKilled: *List(string), argAdded: *List(string)) {
+        ctx.restoreProvenPresent(argEntryPres);
+        ki : i64 = 0;
+        while ki < argKilled.len {
+            ctx.clearProvenPresent(argKilled.items[ki]);
+            ki += 1;
+        }
+        ai : i64 = 0;
+        while ai < argAdded.len {
+            anm := argAdded.items[ai];
+            wasKilled := false;
+            ki2 : i64 = 0;
+            while ki2 < argKilled.len {
+                if slice.equal(argKilled.items[ki2], anm) { wasKilled = true; break; }
+                ki2 += 1;
+            }
+            if !wasKilled {
+                ctx.fnState.provenPresent.append(anm);
+            }
+            ai += 1;
+        }
+    }
+
     private prepareInvokeArgs :: (ctx: *sema_ctx.SemaCtx, fnModId: u32, fnScopeId: u32, fnNodeId: ast.NodeId, fd: ast.FnDecl, baseSubst: *sema_ctx.TypeSubst, argsRange: ast.SliceRange, recvOpt: ?sema_ctx.ExprVal, callModId: u32, callNid: ast.NodeId, prep: *InvokePrep) -> bool {
         fnTree := ctx.treeOf(fnModId);
         callTree := ctx.treeOf(callModId);
@@ -7144,14 +7198,46 @@ sema_call :: scope {
         seenNamed := false;
         namedErr := false;
         calleeDispName := callCalleeDisplayName(callTree, callNid, fd.name);
-        argEntryPres := ctx.cloneProvenPresent();
+        isolateArgs := argsRange.len > 1;
+        argEntryPres := if isolateArgs then ctx.cloneProvenPresent() else List(?string){};
+        argKilled := List(string){};
+        argAdded := List(string){};
+        argStartPres := List(?string){};
+        argKillMark : i64 = ctx.fnState.proofKillLog.len;
+        hasOpenArg := false;
         defer {
-            ctx.restoreProvenPresent(*argEntryPres);
+            if isolateArgs {
+                if hasOpenArg {
+                    recordArgProofDelta(ctx, *argStartPres, argKillMark, *argKilled, *argAdded);
+                }
+                finishCallArgProofs(ctx, *argEntryPres, *argKilled, *argAdded);
+            }
             argEntryPres.deinit();
+            argKilled.deinit();
+            argAdded.deinit();
+            argStartPres.deinit();
         }
         ai : u32 = 0;
         while ai < argsRange.len {
-            if ai > 0 { ctx.restoreProvenPresent(*argEntryPres); }
+            if isolateArgs {
+                if hasOpenArg {
+                    recordArgProofDelta(ctx, *argStartPres, argKillMark, *argKilled, *argAdded);
+                    ctx.restoreProvenPresent(*argEntryPres);
+                    ki2 : i64 = 0;
+                    while ki2 < argKilled.len {
+                        ctx.clearProvenPresent(argKilled.items[ki2]);
+                        ki2 += 1;
+                    }
+                }
+                argStartPres.clear();
+                si2 : i64 = 0;
+                while si2 < ctx.fnState.provenPresent.len {
+                    argStartPres.append(ctx.fnState.provenPresent.items[si2]);
+                    si2 += 1;
+                }
+                argKillMark = ctx.fnState.proofKillLog.len;
+                hasOpenArg = true;
+            }
             aNode := callTree.nodeIds.items[argsRange.start + ai];
             argExpr := aNode;
             targetIdx : i64 = posIdx;
