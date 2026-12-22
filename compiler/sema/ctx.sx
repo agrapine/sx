@@ -214,6 +214,8 @@ sema_ctx :: scope {
         parent: ?u32 = null;
         // The call that made this instance of a generic function.
         instantiatedAt: ?SourceSite = null;
+        subst: TypeSubst = .{};
+        isBodyLocal: bool = false;
     }
 
     PendingFnBody :: struct {
@@ -1164,6 +1166,66 @@ sema_ctx :: scope {
             self.errMsg = PendingErr{ text = buf.items };
         }
 
+        appendHelpAtSpan :: (self: *SemaCtx, modId: u32, sp: token.Span, help: string) {
+            err := self.errMsg ?? return;
+            if self.graph.singleLineDiagnostics { return; }
+            m : *imports.ParsedModule = *self.graph.modules.items[modId];
+            buf := List(u8).withCapacity(err.text.len + help.len + 128);
+            ir_types.appendStr(*buf, err.text);
+            buf.append('\n');
+            diagnostic.appendExcerpt(*buf, "help", help, m.path, m.source, sp.start, sp.end(), false);
+            self.errMsg = PendingErr{ text = buf.items, assignability = err.assignability };
+        }
+
+        appendHelpAt :: (self: *SemaCtx, modId: u32, nid: ast.NodeId, help: string) {
+            sp := self.graph.modules.items[modId].tree.nodes.items[nid].span;
+            self.appendHelpAtSpan(modId, sp, help);
+        }
+
+        appendPlainHelp :: (self: *SemaCtx, help: string) {
+            err := self.errMsg ?? return;
+            if self.graph.singleLineDiagnostics { return; }
+            buf := List(u8).withCapacity(err.text.len + help.len + 12);
+            ir_types.appendStr(*buf, err.text);
+            ir_types.appendStr(*buf, "\nhelp: ");
+            ir_types.appendStr(*buf, help);
+            buf.append('\n');
+            self.errMsg = PendingErr{ text = buf.items, assignability = err.assignability };
+        }
+
+        appendNoteAtSpan :: (self: *SemaCtx, modId: u32, sp: token.Span, note: string) {
+            err := self.errMsg ?? return;
+            buf := List(u8).withCapacity(err.text.len + self.graph.modules.items[modId].path.len + note.len + 128);
+            ir_types.appendStr(*buf, err.text);
+            buf.append('\n');
+            self.graph.appendDiagAtSpan(*buf, modId, sp, "note", note);
+            self.errMsg = PendingErr{ text = buf.items, assignability = err.assignability };
+        }
+
+        appendNoteAt :: (self: *SemaCtx, modId: u32, nid: ast.NodeId, note: string) {
+            sp := self.graph.modules.items[modId].tree.nodes.items[nid].span;
+            self.appendNoteAtSpan(modId, sp, note);
+        }
+
+        appendPlainNote :: (self: *SemaCtx, note: string) {
+            err := self.errMsg ?? return;
+            if self.graph.singleLineDiagnostics { return; }
+            buf := List(u8).withCapacity(err.text.len + note.len + 12);
+            ir_types.appendStr(*buf, err.text);
+            ir_types.appendStr(*buf, "\nnote: ");
+            ir_types.appendStr(*buf, note);
+            buf.append('\n');
+            self.errMsg = PendingErr{ text = buf.items, assignability = err.assignability };
+        }
+
+        setErrWithInstantiationNoteAt :: (self: *SemaCtx, modId: u32, nid: ast.NodeId, msg: string) {
+            if self.errMsg != null { return; }
+            self.setErrAt(modId, nid, msg);
+            if site := self.instantiationSite() {
+                self.appendNoteAt(site.modId, self.calleeNode(site.modId, site.nid), "instantiated from here");
+            }
+        }
+
         setErrAt :: (self: *SemaCtx, modId: u32, nid: ast.NodeId, msg: string) {
             if self.errMsg != null { return; }
             sp := self.graph.modules.items[modId].tree.nodes.items[nid].span;
@@ -1413,7 +1475,7 @@ sema_ctx :: scope {
             return out;
         }
 
-        enterSpecialization :: (self: *SemaCtx, modId: u32, fnNodeId: ast.NodeId, fnName: string, call: ?SourceSite, generic: bool) -> ?u32 {
+        enterSpecialization :: (self: *SemaCtx, modId: u32, fnNodeId: ast.NodeId, fnName: string, call: ?SourceSite, generic: bool, subst: *TypeSubst, isBodyLocal: bool) -> ?u32 {
             depth : u32 = 0;
             cur := self.currentSpecNode;
             while true {
@@ -1429,6 +1491,7 @@ sema_ctx :: scope {
                         ir_types.appendStr(*msgBuf, " nested recursive specializations");
                         at := call ?? SourceSite{ modId = modId, nid = fnNodeId };
                         self.setErrAt(at.modId, at.nid, msgBuf.items);
+                        self.appendSpecializationLimitNote(modId, fnNodeId, fnName, isBodyLocal);
                         return null;
                     }
                     depth = e.recursiveDepth + 1;
@@ -1445,8 +1508,74 @@ sema_ctx :: scope {
                 recursiveDepth = depth,
                 parent = self.currentSpecNode,
                 instantiatedAt = instantiatedAt,
+                subst = subst.clone(),
+                isBodyLocal = isBodyLocal,
             });
             return id;
+        }
+
+        appendSpecializationLimitNote :: (self: *SemaCtx, modId: u32, fnNodeId: ast.NodeId, fnName: string, isBodyLocal: bool) {
+            tree := self.treeOf(modId);
+            matches := List(u32).withCapacity(16);
+            defer matches.deinit();
+            cur := self.currentSpecNode;
+            while true {
+                idx := cur ?? break;
+                e := self.specNodes.items[idx];
+                if e.modId == modId and e.nodeId == fnNodeId {
+                    matches.append(idx);
+                }
+                cur = e.parent;
+            }
+            match tree.nodes.items[fnNodeId].data {
+                case .fn_decl: |fdIdx| {
+                    fd := tree.fnDecls.items[fdIdx];
+                    if matches.len >= 3 {
+                        tpi : u32 = 0;
+                        while tpi < fd.type_params.len {
+                            tp := tree.typeParams.items[fd.type_params.start + tpi];
+                            s0 : ?u32 = null;
+                            s1 : ?u32 = null;
+                            s2 : ?u32 = null;
+                            if sb0 := self.specNodes.items[matches.items[matches.len - 1]].subst.find(tp.name) {
+                                if sb0.kind == .ty_b { s0 = sb0.ty; }
+                            }
+                            if sb1 := self.specNodes.items[matches.items[matches.len - 2]].subst.find(tp.name) {
+                                if sb1.kind == .ty_b { s1 = sb1.ty; }
+                            }
+                            if sb2 := self.specNodes.items[matches.items[matches.len - 3]].subst.find(tp.name) {
+                                if sb2.kind == .ty_b { s2 = sb2.ty; }
+                            }
+                            if t0 := s0 {
+                                if t1 := s1 {
+                                    if t2 := s2 {
+                                        if !(t0 == t1 and t1 == t2) {
+                                            tt := *self.irMod.types;
+                                            nb := List(u8).withCapacity(96);
+                                            ir_types.appendStr(*nb, "the first three specializations bind '");
+                                            ir_types.appendStr(*nb, tp.name);
+                                            ir_types.appendStr(*nb, "' to '");
+                                            tt.appendTypeName(*nb, t0);
+                                            ir_types.appendStr(*nb, "', '");
+                                            tt.appendTypeName(*nb, t1);
+                                            ir_types.appendStr(*nb, "', then '");
+                                            tt.appendTypeName(*nb, t2);
+                                            nb.append('\'');
+                                            self.appendPlainNote(nb.items);
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                            tpi += 1;
+                        }
+                    }
+                }
+                else: {}
+            }
+            if isBodyLocal {
+                self.appendPlainNote(concat("each enclosing specialization creates a distinct local function '", concat(fnName, "'")));
+            }
         }
 
         // The outermost call that made a generic instance on the chain of the body being lowered.

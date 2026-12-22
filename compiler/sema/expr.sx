@@ -669,12 +669,14 @@ sema_expr :: scope {
                 dest := ctx.takeTargetSlot();
                 ty := expectedTy ?? {
                     ctx.setErrAt(modId, nid, "'@default' has no destination type to take the default of");
+                    ctx.appendPlainHelp("annotate the binding: `x : T = @default`");
                     return null;
                 };
                 if sema_types.cursorReach(ctx, ty) == .owned {
                     _ = sema_types.refuseCursorEscape(ctx, modId, nid, ty, "default-initialize");
                     return null;
                 }
+                if sema_iface.refuseDefaultless(ctx, modId, nid, ty) { return null; }
                 if into := sema_coerce.slotFor(ctx, dest, ty) {
                     if sema_coerce.defaultRunsImpl(ctx, ty) {
                         if !sema_coerce.emitDefaultInto(ctx, into, ty) { return null; }
@@ -1790,6 +1792,12 @@ sema_expr :: scope {
                 return sema_ctx.ExprVal{ ref = ctx.builder.unOp(.neg, ov.ty, ov.ref), ty = ov.ty, isUntypedInt = ov.isUntypedInt };
             }
             case .not_op: {
+                tt := *ctx.irMod.types;
+                okNot := ov.ty == ir_types.TYPE_BOOL or tt.isInt(ov.ty) or tt.kindOf(ov.ty) == .error_ty;
+                if !okNot {
+                    ctx.setErrAt(modId, nid, concat("'!' needs a bool, integer, or error operand; got '", concat(tt.formatTypeName(ov.ty), "'")));
+                    return null;
+                }
                 b := sema_coerce.toBool(ctx, ov) ?? return null;
                 return sema_ctx.ExprVal{ ref = ctx.builder.unOp(.bool_not, ir_types.TYPE_BOOL, b), ty = ir_types.TYPE_BOOL };
             }
@@ -1950,7 +1958,11 @@ sema_expr :: scope {
         if bo.op == .and_op or bo.op == .or_op {
             lv := lowerExpr(ctx, bo.lhs, null) ?? return null;
             if lv.diverged or ctx.builder.isDead() { return lv; }
-            lBool := sema_coerce.toBool(ctx, lv) ?? return null;
+            if ctx.irMod.types.kindOf(lv.ty) == .failable {
+                ctx.setErrAt(modId, bo.lhs, sema_stmt.FAILABLE_MARKER_MSG);
+                ctx.keepErr();
+            }
+            lBool := sema_coerce.toBool(ctx, lv, sema_ctx.SourceSite{ modId = modId, nid = bo.lhs }) ?? return null;
 
             rhsBlk := ctx.builder.appendBlock(ctx.nextBlockName("log_rhs"), .[ ]);
             bTys : [1]u32 = .[ ir_types.TYPE_BOOL ];
@@ -2008,7 +2020,11 @@ sema_expr :: scope {
                 sema_control.restoreProvenPresent(ctx, *savedBeforeRhs);
                 rv := rvOpt ?? return null;
                 if !ctx.builder.isDead() and !rv.diverged {
-                    rBool := sema_coerce.toBool(ctx, rv) ?? return null;
+                    if ctx.irMod.types.kindOf(rv.ty) == .failable {
+                        ctx.setErrAt(modId, bo.rhs, sema_stmt.FAILABLE_MARKER_MSG);
+                        ctx.keepErr();
+                    }
+                    rBool := sema_coerce.toBool(ctx, rv, sema_ctx.SourceSite{ modId = modId, nid = bo.rhs }) ?? return null;
                     rArgs : [1]u32 = .[ rBool ];
                     ctx.builder.br(mergeBlk, rArgs[0..1]);
                 }
@@ -2478,7 +2494,7 @@ sema_expr :: scope {
         }
         if !rootIsLocal {
             if path := sema_types.extractDotPath(tree, nid) {
-                if d := sema_types.resolveDeclName(ctx, scopeId, path, false) {
+                if d := sema_types.resolveDeclName(ctx, scopeId, path, false, sema_types.AmbiguitySite{ modId = modId, nid = nid, form = .value_ref }) {
                     return lowerDeclValue(ctx, d, expectedTy, modId, nid);
                 }
                 sema_types.reportMissingMember(ctx, scopeId, path, modId, nid);
@@ -3122,12 +3138,14 @@ sema_expr :: scope {
         sb := tree.selfBlocks.items[idx];
         if resolveBareGenericStruct(ctx, modId, ctx.fnState.scopeId, sb.operand) != null {
             ctx.setErrAt(modId, sb.operand, "a self-trailing block writes into a value; this operand is a type");
+            ctx.appendPlainHelp("construct the value first: `T{ … }.{ … }`");
             return null;
         }
         v := lowerExpr(ctx, sb.operand, null) ?? return null;
         if v.diverged or ctx.builder.isDead() { return v; }
         if v.ty == ir_types.TYPE_TYPE_VALUE {
             ctx.setErrAt(modId, sb.operand, "a self-trailing block writes into a value; this operand is a type");
+            ctx.appendPlainHelp("construct the value first: `T{ … }.{ … }`");
             return null;
         }
         return lowerInitBlock(ctx, v, sb.block, sb.binder, modId, nid);
@@ -4250,7 +4268,7 @@ sema_expr :: scope {
             if targetTyOpt == null {
                 if bt := ir_types.lookupBuiltinType(sn) {
                     targetTyOpt = bt;
-                } else if d := sema_types.resolveDeclName(ctx, scopeId, sn, true) {
+                } else if d := sema_types.resolveDeclName(ctx, scopeId, sn, true, sema_types.AmbiguitySite{ modId = modId, nid = nid, form = .type_ref }) {
                     emptyArgs : [0]sema_ctx.GenericArg = .[];
                     envSub := sema_types.lookupLocalDeclEnv(ctx, scopeId, sn);
                     targetTyOpt = sema_types.resolveDeclAsTypeGenericWithEnv(ctx, d, emptyArgs[0..0], *ctx.fnState.subst, envSub) ?? {
@@ -4332,7 +4350,7 @@ sema_expr :: scope {
 
         tk := ctx.irMod.types.kindOf(targetTy);
         if tk == .slice and sl.field_inits.len == 0 {
-            ctx.setErrAt(modId, nid, concat("'.{ }' is a struct literal, and '", concat(ctx.irMod.types.formatTypeName(targetTy), "' is not a struct")));
+            ctx.setErrWithHelpAt(modId, nid, concat("'.{ }' is a struct literal, and '", concat(ctx.irMod.types.formatTypeName(targetTy), "' is not a struct")), sema_iface.emptyBraceHelp(ctx, targetTy));
             return null;
         }
         if tk == .slice and sl.struct_name == null and sl.type_expr == null and sl.init_block == null and !isSliceHeaderLiteral(tree, sl) {
@@ -4544,7 +4562,7 @@ sema_expr :: scope {
         elTy := tr.elemTy;
         cnt := tr.count as i64;
         if inits.len == 0 {
-            ctx.setErrAt(modId, nid, concat("'.{ }' is a struct literal, and '", concat(ctx.irMod.types.formatTypeName(targetTy), "' is not a struct")));
+            ctx.setErrWithHelpAt(modId, nid, concat("'.{ }' is a struct literal, and '", concat(ctx.irMod.types.formatTypeName(targetTy), "' is not a struct")), sema_iface.emptyBraceHelp(ctx, targetTy));
             return null;
         }
         into := sema_coerce.slotFor(ctx, dest, targetTy);
@@ -4680,10 +4698,10 @@ sema_expr :: scope {
                 if lv := ctx.lookupLocal(nm) {
                     if lv.localDecl == null { return false; }
                 }
-                return namesTypeHead(ctx, scopeId, nm);
+                return namesTypeHead(ctx, scopeId, nm, sema_types.AmbiguitySite{ modId = modId, nid = ca.callee, form = .type_ref });
             }
             case .type_expr: |teIdx| {
-                return namesTypeHead(ctx, scopeId, tree.typeExprs.items[teIdx].name);
+                return namesTypeHead(ctx, scopeId, tree.typeExprs.items[teIdx].name, sema_types.AmbiguitySite{ modId = modId, nid = ca.callee, form = .type_ref });
             }
             case .field_access: |_| {
                 if rn := sema_stmt.dotPathRootName(tree, ca.callee) {
@@ -4692,7 +4710,7 @@ sema_expr :: scope {
                     }
                 }
                 if path := sema_types.extractDotPath(tree, ca.callee) {
-                    return namesTypeHead(ctx, scopeId, path);
+                    return namesTypeHead(ctx, scopeId, path, sema_types.AmbiguitySite{ modId = modId, nid = ca.callee, form = .type_ref });
                 }
                 return false;
             }
@@ -4702,8 +4720,8 @@ sema_expr :: scope {
 
     // A `-> Type` function head constructs the type it returns. The `meta`
     // minting functions mint a fresh type on every call and stay calls.
-    private namesTypeHead :: (ctx: *sema_ctx.SemaCtx, scopeId: u32, name: string) -> bool {
-        d := sema_types.resolveDeclNameWithDomain(ctx, scopeId, name, true, .type_or_fn_only) ?? return false;
+    private namesTypeHead :: (ctx: *sema_ctx.SemaCtx, scopeId: u32, name: string, site: ?sema_types.AmbiguitySite = null) -> bool {
+        d := sema_types.resolveDeclNameWithDomain(ctx, scopeId, name, true, .type_or_fn_only, site) ?? return false;
         fd := sema_types.followDeclAlias(ctx, d) ?? return false;
         if fd.kind == .fn_d {
             return ctx.syms.isTypeFnDecl(fd) and !sema_ct.isMetaMintingFn(ctx, fd);
@@ -5054,11 +5072,23 @@ sema_expr :: scope {
         }
         ftIdx := boundFtIdx ?? {
             ptyName := "?";
+            isClosure := false;
             if pty := sema_types.resolveConcreteType(ctx, tc.fnModId, tc.fnScopeId, lastParam.type_expr, *tc.baseSubst) {
-                ptyName = ctx.irMod.types.formatTypeName(pty);
+                tt := *ctx.irMod.types;
+                ptyName = tt.formatTypeName(pty);
+                k := tt.kindOf(pty);
+                if k == .closure {
+                    isClosure = true;
+                } else if k == .optional {
+                    isClosure = tt.kindOf(tt.types.items[pty].elemTy) == .closure;
+                }
             }
             if !ctx.hasErr() {
-                ctx.setErrAt(modId, jux.block, concat("'", concat(fd.name, concat("' cannot take a trailing block — its last parameter '", concat(lastParam.name, concat("' is '", concat(ptyName, "', which is neither `$F/(…) -> R` nor `@BuildBlock(P)`")))))));
+                help := if isClosure then
+                    concat("erasing a block is an allocation, so it is written where it is paid: `", concat(fd.name, "(mem.closure(|…| …))`"))
+                else
+                    concat("declare '", concat(lastParam.name, "' as `$F/(…) -> R` to receive the block as a closure, or as `@BuildBlock(P)` to receive it as a build block"));
+                ctx.setErrWithHelpAt(modId, jux.block, concat("'", concat(fd.name, concat("' cannot take a trailing block — its last parameter '", concat(lastParam.name, concat("' is '", concat(ptyName, "', which is neither `$F/(…) -> R` nor `@BuildBlock(P)`")))))), help);
             }
             return null;
         };
@@ -5340,7 +5370,7 @@ sema_expr :: scope {
                 };
                 vr := ctx.irMod.types.types.items[vot].variants.items[vi];
                 if vr.payload == ir_types.TYPE_VOID {
-                    ctx.setErrAt(modId, nid, concat("'", concat(vnm, "' carries no payload, and a brace group holds one")));
+                    ctx.setErrWithHelpAt(modId, nid, concat("'", concat(vnm, "' carries no payload, and a brace group holds one")), concat("write '.", concat(vnm, "'")));
                     return null;
                 }
                 isStructPayload := ctx.irMod.types.kindOf(vr.payload) == .struct_ty and !ctx.irMod.types.types.items[vr.payload].isInterface;
