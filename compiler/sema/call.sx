@@ -3321,8 +3321,23 @@ sema_call :: scope {
                 }
                 match payCv {
                     case .none: {
-                        payCv = sema_control.evalInlineConst(ctx, callModId, callScopeId, payArg, callSubst);
-                        if ctx.hasErr() { return .none; }
+                        isLitPay := false;
+                        match callTree.nodes.items[payArg].data {
+                            case .int_literal: |_| { isLitPay = true; }
+                            case .float_literal: |_| { isLitPay = true; }
+                            case .string_literal: |_| { isLitPay = true; }
+                            case .bool_literal: |_| { isLitPay = true; }
+                            case .char_literal: |_| { isLitPay = true; }
+                            case .enum_literal: |_| { isLitPay = true; }
+                            case .null_literal: { isLitPay = true; }
+                            else: {}
+                        }
+                        if isLitPay {
+                            payCv = sema_control.evalInlineConst(ctx, callModId, callScopeId, payArg, callSubst);
+                            if ctx.hasErr() { return .none; }
+                        } else {
+                            payCv = sema_ct.evalComptimeArgQuiet(ctx, callModId, callScopeId, payArg, vr.payload);
+                        }
                     }
                     else: {}
                 }
@@ -4965,6 +4980,20 @@ sema_call :: scope {
                 fb.* = true;
                 return null;
             }
+        }
+        fkBuf := List(u8).withCapacity(fmtStr.len + 16 + argTys.len * 8);
+        fkBuf.append(if isFormat then 'f' else 'p');
+        fkBuf.append(':');
+        ir_types.appendStr(*fkBuf, fmtStr);
+        fki : i64 = 0;
+        while fki < argTys.len {
+            fkBuf.append(',');
+            ir_types.appendI64(*fkBuf, argTys.items[fki]);
+            fki += 1;
+        }
+        if ctx.fmtRootSpecs.get(fkBuf.items) == null {
+            ctx.fmtRootSpecs.put(fkBuf.items, 1);
+            ctx.comptimeRootCount += 1;
         }
         return sema_fmt.emitFormatCall(ctx, isFormat, fmtStr, argRefs.items, argTys.items);
     }
@@ -6968,6 +6997,7 @@ sema_call :: scope {
         packParamIdx: ?i64 = null;
         divergedVal: ?sema_ctx.ExprVal = null;
         hasFailedArg: bool = false;
+        failedComptimeArg: bool = false;
     }
 
     private isBareBinderType :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
@@ -7601,22 +7631,43 @@ sema_call :: scope {
                                 cv = .fn_val_v(fnValTid);
                             } else if pt := runtimePayloadVariantType(ctx, callModId, argExpr, pTypeTyOpt) {
                                 runtimeTy = pt;
-                            } else if !(if pt := pTypeTyOpt { ctx.irMod.types.kindOf(pt) == .struct_ty and ctx.irMod.types.types.items[pt].isInterface } else { false }) {
+                            } else if pt := pTypeTyOpt {
+                                if ctx.irMod.types.kindOf(pt) == .enum_ty and ctx.irMod.types.types.items[pt].hasPayload {
+                                    ctx.setErrAt(callModId, argExpr, concat("comptime enum value parameter '", concat(p.name, concat("' must be a constant variant literal of '", concat(ctx.irMod.types.formatTypeName(pt), "' (e.g. `.variant` or `.variant(payload)`)")))));
+                                    prep.failedComptimeArg = true;
+                                    return false;
+                                }
+                                if !(ctx.irMod.types.kindOf(pt) == .struct_ty and ctx.irMod.types.types.items[pt].isInterface) {
+                                    cv = sema_ct.evalComptimeArg(ctx, callModId, callScopeId, argExpr, pTypeTyOpt);
+                                    if ctx.hasErr() or ctx.fnState.poisonHit {
+                                        prep.failedComptimeArg = true;
+                                        return false;
+                                    }
+                                }
+                            } else {
                                 cv = sema_ct.evalComptimeArg(ctx, callModId, callScopeId, argExpr, pTypeTyOpt);
-                                if ctx.hasErr() { return false; }
+                                if ctx.hasErr() or ctx.fnState.poisonHit {
+                                    prep.failedComptimeArg = true;
+                                    return false;
+                                }
                             }
                         }
                         else: {}
                     }
                     if rt := runtimeTy {
-                        av := sema_expr.lowerExpr(ctx, argExpr, rt) ?? return false;
+                        av := sema_expr.lowerExpr(ctx, argExpr, rt) ?? {
+                            prep.failedComptimeArg = true;
+                            return false;
+                        };
                         if av.diverged or ctx.builder.isDead() { prep.divergedVal = av; return true; }
-                        prep.sub.bindRuntime(p.name, rt);
-                        soFarSub.bindRuntime(p.name, rt);
+                        rtSite := sema_ctx.SourceSite{ modId = callModId, nid = argExpr };
+                        prep.sub.bindRuntime(p.name, rt, rtSite);
+                        soFarSub.bindRuntime(p.name, rt, rtSite);
                         prep.bound.items[targetIdx] = BoundArg{ present = true, val = av };
                     } else {
                         if pt := pTypeTyOpt {
                             if !checkComptimeValFitsParam(ctx, p.name, cv, pt, callModId, argExpr) {
+                                prep.failedComptimeArg = true;
                                 return false;
                             }
                         }
@@ -8146,6 +8197,24 @@ sema_call :: scope {
         defer prep.packTys.deinit();
         defer prep.packArgNodes.deinit();
         if !prepareInvokeArgs(ctx, fnModId, fnScopeId, fnNodeId, fd, baseSubst, argsRange, recvOpt, callModId, callNid, *prep) {
+            if prep.failedComptimeArg and ctx.keepingBody() {
+                if rt := fd.return_type {
+                    wasPoison := ctx.fnState.poisonHit;
+                    if wasPoison {
+                        ctx.errMsg = null;
+                        ctx.fnState.poisonHit = false;
+                    } else if ctx.hasErr() {
+                        ctx.keepErr();
+                    }
+                    if retTy := sema_types.resolveReturnConcreteType(ctx, fnModId, fnScopeId, rt, *prep.sub) {
+                        if retTy != ir_types.TYPE_VOID and retTy != sir.TYPE_UNRESOLVED and !ctx.hasErr() {
+                            return sema_ctx.ExprVal{ ref = ctx.builder.constUndef(retTy), ty = retTy };
+                        }
+                    }
+                    ctx.errMsg = null;
+                    if wasPoison { ctx.fnState.poisonHit = true; }
+                }
+            }
             return null;
         }
         if dv := prep.divergedVal { return dv; }

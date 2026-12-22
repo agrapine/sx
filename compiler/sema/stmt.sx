@@ -618,7 +618,7 @@ sema_stmt :: scope {
                 if ot := sema_call.inferTypeOfExpr(ctx, modId, scopeId, fa.object, *ctx.fnState.subst) {
                     rt := if tt.kindOf(ot) == .pointer then tt.types.items[ot].elemTy else ot;
                     rk := tt.kindOf(rt);
-                    if rk == .vector or rk == .array or rk == .slice {
+                    if (rk == .vector or rk == .array or rk == .slice) and rt != ir_types.TYPE_STRING {
                         match sema_coerce.parseSwizzle(fa.field) {
                             case .ok: |sw| { if sw.len > 1 { return false; } }
                             else: {}
@@ -1218,7 +1218,7 @@ sema_stmt :: scope {
                         return Place{ kind = .mem_addr, addrRef = gep, pointeeTy = mpTy, isImmutable = objImm, immReason = objImmReason, immName = objImmName, immOrigin = objImmOrigin, immIsMember = objImm };
                     }
                 }
-                if ok == .vector or ok == .array or ok == .slice {
+                if (ok == .vector or ok == .array or ok == .slice) and objTy != ir_types.TYPE_STRING {
                     parsed := sema_coerce.parseSwizzle(fa.field);
                     match parsed {
                         case .none: {}
@@ -1832,6 +1832,42 @@ sema_stmt :: scope {
         return slot;
     }
 
+    private findRuntimeComptimeParam :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, nid: ast.NodeId) -> ?sema_ctx.SubstBinding {
+        match tree.nodes.items[nid].data {
+            case .identifier: |idIdx| {
+                nm := tree.identifiers.items[idIdx].name;
+                if sb := ctx.fnState.subst.find(nm) {
+                    if sb.kind == .rt_b { return sb; }
+                }
+                return null;
+            }
+            case .call: |cIdx| {
+                ca := tree.calls.items[cIdx];
+                if sb := findRuntimeComptimeParam(ctx, tree, ca.callee) { return sb; }
+                ai : u32 = 0;
+                while ai < ca.args.len {
+                    if sb := findRuntimeComptimeParam(ctx, tree, tree.nodeIds.items[ca.args.start + ai]) { return sb; }
+                    ai += 1;
+                }
+                return null;
+            }
+            case .binary_op: |bIdx| {
+                bo := tree.binaryOps.items[bIdx];
+                if sb := findRuntimeComptimeParam(ctx, tree, bo.lhs) { return sb; }
+                return findRuntimeComptimeParam(ctx, tree, bo.rhs);
+            }
+            case .unary_op: |uIdx| return findRuntimeComptimeParam(ctx, tree, tree.unaryOps.items[uIdx].operand);
+            case .field_access: |faIdx| return findRuntimeComptimeParam(ctx, tree, tree.fieldAccesses.items[faIdx].object);
+            case .index_expr: |ixIdx| {
+                ix := tree.indexExprs.items[ixIdx];
+                if sb := findRuntimeComptimeParam(ctx, tree, ix.object) { return sb; }
+                return findRuntimeComptimeParam(ctx, tree, ix.index);
+            }
+            case .cast_expr: |ceIdx| return findRuntimeComptimeParam(ctx, tree, tree.castExprs.items[ceIdx].operand);
+            else: return null;
+        }
+    }
+
     lowerStmt :: (ctx: *sema_ctx.SemaCtx, nid: ast.NodeId) {
         if ctx.hasErr() or ctx.builder.isDead() { return; }
         modId := ctx.fnState.modId;
@@ -1852,7 +1888,7 @@ sema_stmt :: scope {
         match nd {
             case .var_decl: |idx| {
                 vd := tree.varDecls.items[idx];
-                if !sema_types.checkBindingNameAt(ctx, modId, vd.name_span, vd.name, vd.is_raw) { return; }
+                if !sema_types.checkBindingNameAt(ctx, modId, vd.name_span, vd.name, vd.is_raw) { ctx.keepErr(); }
                 declTy : ?u32 = null;
                 if ta := vd.type_annotation {
                     if sema_decl.isInferredArrayTypeNode(tree, ta) {
@@ -2069,7 +2105,7 @@ sema_stmt :: scope {
             }
             case .const_decl: |idx| {
                 cd := tree.constDecls.items[idx];
-                if !sema_types.checkBindingNameAt(ctx, modId, cd.name_span, cd.name, cd.is_raw) { return; }
+                if !sema_types.checkBindingNameAt(ctx, modId, cd.name_span, cd.name, cd.is_raw) { ctx.keepErr(); }
                 if cd.storage.alignment != null or cd.storage.section != null or cd.is_export {
                     ctx.setErrAtSpan(modId, cd.name_span, concat("the local constant '", concat(cd.name, "' has no storage: '@align', '@section' and '@export' place a module-scope binding or a local variable")));
                     ctx.keepErr();
@@ -2148,7 +2184,12 @@ sema_stmt :: scope {
                 } else {
                     cv = sema_ct.evalConst(ctx, modId, scopeId, cd.value, *ctx.fnState.subst);
                 }
-                if ctx.hasErr() { return; }
+                if ctx.hasErr() {
+                    if ctx.keepingBody() and !slice.equal(cd.name, "_") {
+                        ctx.fnState.poisoned.append(cd.name);
+                    }
+                    return;
+                }
                 if declTy == null {
                     match cv {
                         case .type_v: |tv| {
@@ -2826,6 +2867,12 @@ sema_stmt :: scope {
                 }
             }
             case .insert_expr: |inner| {
+                if sb := findRuntimeComptimeParam(ctx, tree, inner) {
+                    if rs := sb.runtimeSite {
+                        ctx.setErrAt(rs.modId, rs.nid, concat("this argument has no value at compile time, so comptime parameter '", concat(sb.name, "' has none")));
+                        return;
+                    }
+                }
                 cv := sema_ct.evalRunExpr(ctx, modId, scopeId, inner);
                 if ctx.hasErr() { return; }
                 codeStrOpt : ?string = null;

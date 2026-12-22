@@ -488,6 +488,7 @@ sema_ct :: scope {
     Binding :: struct {
         name: string = "";
         cellId: i64 = 0;
+        isConst: bool = false;
     }
 
     EvalVal :: struct {
@@ -1153,6 +1154,8 @@ sema_ct :: scope {
         // Whether the evaluation read a run-time local of the enclosing
         // function.
         readRuntimeLocal: bool = false;
+        rootFrameName: ?string = null;
+        isComptimeArg: bool = false;
         depth: u32 = 0;
         steps: i64 = 0;
         maxSteps: i64 = MAX_VM_STEPS;
@@ -4332,6 +4335,17 @@ sema_ct :: scope {
             return null;
         }
 
+        lookupBinding :: (env: *List(Binding), name: string) -> ?Binding {
+            i := env.len;
+            while i > 0 {
+                i -= 1;
+                if slice.equal(env.items[i].name, name) {
+                    return env.items[i];
+                }
+            }
+            return null;
+        }
+
         ensureContextCell :: (self: *Evaluator) -> i64 {
             if self.contextStack.len > 0 {
                 return self.contextStack.items[self.contextStack.len - 1];
@@ -4982,6 +4996,7 @@ sema_ct :: scope {
         foldStopsAt :: (self: *Evaluator, what: string) -> bool {
             if !self.foldsConstant { return false; }
             self.errMsg = concat(what, " is evaluated at each use, so a constant that holds it does not fold");
+            self.readRuntimeLocal = true;
             return true;
         }
 
@@ -8725,10 +8740,13 @@ sema_ct :: scope {
                 if !isConstantInit(self.ctx.treeOf(ci.modId), ci.nodeId) { return self.failRuntimeLocal(nm, modId, nid); }
                 self.enclosingLocals.items[li].constInit = null;
                 savedRead := self.readRuntimeLocal;
+                savedFolds := self.foldsConstant;
                 self.readRuntimeLocal = false;
+                self.foldsConstant = true;
                 r := self.evalNode(ci.modId, ci.scopeId, ci.nodeId, env);
                 readRuntime := self.readRuntimeLocal;
                 self.readRuntimeLocal = savedRead;
+                self.foldsConstant = savedFolds;
                 self.enclosingLocals.items[li].constInit = ci;
                 if r.flow != .normal {
                     if readRuntime { return self.failRuntimeLocal(nm, modId, nid); }
@@ -12705,7 +12723,15 @@ sema_ct :: scope {
                     self.errMsg = concat("@run: unresolved pack reference: $", pname);
                     return EvalResult{ flow = .failed };
                 }
-                case .type_expr: |_| {
+                case .type_expr: |teIdx| {
+                    te := tree.typeExprs.items[teIdx];
+                    if !te.is_generic {
+                        if re := self.rootEnv {
+                            if re == env {
+                                if er := self.evalEnclosingConst(te.name, modId, nid, env) { return er; }
+                            }
+                        }
+                    }
                     if tid := sema_types.resolveConcreteType(self.ctx, modId, scopeId, nid, *self.currentSubst) {
                         return EvalResult{ val = self.makeTypeVal(tid) };
                     }
@@ -12912,6 +12938,13 @@ sema_ct :: scope {
                                 else: return EvalResult{ val = self.comptimeToEvalVal(sb.val) };
                             }
                         }
+                        if sb.kind == .rt_b {
+                            if rs := sb.runtimeSite {
+                                self.errMsg = concat("this argument has no value at compile time, so comptime parameter '", concat(nm, "' has none"));
+                                self.errSite = rs;
+                                return EvalResult{ flow = .failed };
+                            }
+                        }
                     }
                     if slice.equal(nm, "@comptime") {
                         return EvalResult{ val = EvalVal{ kind = .scope_v, boolVal = true, strVal = "@comptime" } };
@@ -12931,13 +12964,21 @@ sema_ct :: scope {
                             return EvalResult{ val = self.makeTypeVal(st) };
                         }
                     }
-                    if bt := ir_types.lookupBuiltinType(nm) {
-                        return EvalResult{ val = self.makeTypeVal(bt) };
-                    }
                     if re := self.rootEnv {
                         if re == env {
+                            pi : i64 = 0;
+                            while pi < self.ctx.fnState.poisoned.len {
+                                if slice.equal(self.ctx.fnState.poisoned.items[pi], nm) {
+                                    self.ctx.fnState.poisonHit = true;
+                                    return EvalResult{ flow = .failed };
+                                }
+                                pi += 1;
+                            }
                             if er := self.evalEnclosingConst(nm, modId, nid, env) { return er; }
                         }
+                    }
+                    if bt := ir_types.lookupBuiltinType(nm) {
+                        return EvalResult{ val = self.makeTypeVal(bt) };
                     }
                     if d := sema_types.resolveDeclName(self.ctx, scopeId, nm, false) {
                         if fd := sema_types.followDeclAlias(self.ctx, d) {
@@ -12958,6 +12999,13 @@ sema_ct :: scope {
                     }
                     if ftid := self.ctx.metaForwardByName.get(nm) {
                         return EvalResult{ val = self.makeTypeVal(ftid) };
+                    }
+                    if self.isComptimeArg {
+                        if rf := self.rootFrameName {
+                            self.errMsg = concat("unresolved '", concat(nm, concat("' (in ", concat(self.ctx.graph.modules.items[modId].path, concat(" fn ", concat(rf, ")"))))));
+                            self.errSite = sema_ctx.SourceSite{ modId = modId, nid = nid };
+                            return EvalResult{ flow = .failed };
+                        }
                     }
                     self.errMsg = concat("@run: unresolved identifier: ", nm);
                     return EvalResult{ flow = .failed };
@@ -13492,6 +13540,13 @@ sema_ct :: scope {
                                 r := self.evalNode(modId, scopeId, asg.value, env);
                                 if r.flow != .normal { return r; }
                                 return EvalResult{ val = EvalVal{ kind = .void_v } };
+                            }
+                            if b := Evaluator.lookupBinding(env, tnm) {
+                                if b.isConst {
+                                    self.errMsg = concat("cannot assign to constant '", concat(tnm, "' — a '::' declaration is immutable; use ':=' to declare a mutable local"));
+                                    self.errSite = sema_ctx.SourceSite{ modId = modId, nid = nid };
+                                    return EvalResult{ flow = .failed };
+                                }
                             }
                             if !self.checkRuntimeGlobalInit and Evaluator.lookupVar(env, tnm) == null and !slice.equal(tnm, "context") {
                                 if d := sema_types.resolveDeclName(self.ctx, scopeId, tnm, false) {
@@ -15839,7 +15894,22 @@ sema_ct :: scope {
     // The argument `exprNode` of a compile-time parameter of type `paramTy`,
     // evaluated in the context of the call.
     evalComptimeArg :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId, paramTy: ?u32) -> sema_ctx.ComptimeVal {
-        return evalRunOutcome(ctx, modId, scopeId, exprNode, false, false, true, paramTy, false).val;
+        return evalRunOutcome(ctx, modId, scopeId, exprNode, false, false, true, paramTy, false, null, true).val;
+    }
+
+    evalComptimeArgQuiet :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId, paramTy: ?u32) -> sema_ctx.ComptimeVal {
+        savedErr := ctx.errMsg;
+        savedKeptLen := ctx.keptErrs.len;
+        savedPoison := ctx.fnState.poisonHit;
+        savedKeepFid := ctx.keepGoingFid;
+        ctx.errMsg = null;
+        ctx.keepGoingFid = null;
+        out := evalRunOutcome(ctx, modId, scopeId, exprNode, false, false, true, paramTy, false, null, true).val;
+        ctx.errMsg = savedErr;
+        while ctx.keptErrs.len > savedKeptLen { _ = ctx.keptErrs.pop(); }
+        ctx.fnState.poisonHit = savedPoison;
+        ctx.keepGoingFid = savedKeepFid;
+        return out;
     }
 
     // The value a `@run` gives, with the type of a scalar value its body typed.
@@ -15857,7 +15927,7 @@ sema_ct :: scope {
     }
 
     // `targetTy` is the type the value converts to.
-    private evalRunOutcome :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId, rejectUntypedEnumLit: bool, isGlobalInit: bool, mayDeferOpenSet: bool, targetTy: ?u32, foldsConstant: bool, globalName: ?string = null) -> RunOutcome {
+    private evalRunOutcome :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, exprNode: ast.NodeId, rejectUntypedEnumLit: bool, isGlobalInit: bool, mayDeferOpenSet: bool, targetTy: ?u32, foldsConstant: bool, globalName: ?string = null, isComptimeArg: bool = false) -> RunOutcome {
         if ctx.syms.hasContextStruct {
             _ = sema_types.assembleContext(ctx);
             if ctx.hasErr() { return RunOutcome{}; }
@@ -15874,10 +15944,16 @@ sema_ct :: scope {
         cacheKey : ?string = if cacheable then ck else null;
         savedAwait := ctx.openSets.awaitingLayout;
         ctx.openSets.awaitingLayout = false;
-        ev := Evaluator{ ctx = ctx, isGlobalInit = isGlobalInit, foldsConstant = foldsConstant, checkRunBody = !foldsConstant };
-        defer ev.deinit();
+        rootFrame : ?string = null;
         if cacheable {
-            ev.callFrames.append(nextRootFrame(ctx, enclosingDeclName(ctx, modId, exprNode) ?? "__ct"));
+            rootFrame = nextRootFrame(ctx, enclosingDeclName(ctx, modId, exprNode) ?? "__ct");
+        } else if !foldsConstant {
+            rootFrame = nextRootFrame(ctx, "__ct");
+        }
+        ev := Evaluator{ ctx = ctx, isGlobalInit = isGlobalInit, foldsConstant = foldsConstant, checkRunBody = !foldsConstant, rootFrameName = rootFrame, isComptimeArg = isComptimeArg };
+        defer ev.deinit();
+        if rf := rootFrame {
+            ev.callFrames.append(rf);
         }
         env := List(Binding){};
         defer env.deinit();
@@ -15918,7 +15994,7 @@ sema_ct :: scope {
                                 evVal = evalCastVal(ctx, evVal, lt);
                             }
                         }
-                        env.append(Binding{ name = lv.name, cellId = ev.allocCell(evVal) });
+                        env.append(Binding{ name = lv.name, cellId = ev.allocCell(evVal), isConst = lv.isConst });
                     }
                 }
                 li += 1;
@@ -15935,7 +16011,7 @@ sema_ct :: scope {
                 return RunOutcome{ val = .int_v(0) };
             }
             tagNm := if res.val.strVal.len > 0 then res.val.strVal else "<error>";
-            label := if dn := declName { dn } else { nextRootFrame(ctx, "__ct") };
+            label := if dn := declName { dn } else if rf := rootFrame { rf } else { nextRootFrame(ctx, "__ct") };
             if ctx.graph.singleLineDiagnostics {
                 ctx.setErrAt(modId, exprNode, concat("comptime `@run` (", concat(label, concat(") raised an unhandled error: ", tagNm))));
             } else {
@@ -15970,7 +16046,7 @@ sema_ct :: scope {
             return RunOutcome{};
         }
         if res.flow != .normal and res.flow != .returned {
-            if ctx.hasErr() or ctx.keptErrs.len > beforeKept {
+            if ctx.hasErr() or ctx.keptErrs.len > beforeKept or ctx.fnState.poisonHit {
                 ctx.openSets.awaitingLayout = savedAwait;
                 return RunOutcome{};
             }
