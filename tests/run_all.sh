@@ -42,6 +42,7 @@ if [[ $mode == --reference ]]; then
     check "macOS libc headers" bash tests/macos_bundled_libc.sh
     check "JIT symbol retention" bash tests/jit_symbols_retained.sh
     zig build
+    check "self-hosted driver build" "$SX_BIN" build compiler/driver/main.sx -o "$work/sx-boot"
 else
     "$SX_BIN" build --backend llvm --no-cache compiler/boot_lint.sx -o "$work/lint"
     find compiler -name '*.sx' | LC_ALL=C sort > "$work/sources"
