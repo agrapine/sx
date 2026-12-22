@@ -393,6 +393,10 @@ H2ServerStream :: struct {
     // The handler's: the bytes of its last `reserve` where they wrap in
     // `outRing`.
     stage: List(u8);
+    // Tier 1: `conn.out` offset of an active `directReserved` frame, and its
+    // backing buffer once `detachDirectReserve` moved `conn.out` away.
+    directAt: i64 = 0;
+    directBuf: List(u8);
     // The next stream of `conn.attention`, and 1 while the stream is on it.
     attnNext: ?*H2ServerStream = null;
     attnQueued: atomic.Atomic(u32);
@@ -760,6 +764,24 @@ H2ServerConn :: struct {
         s.directInNext = null;
     }
 
+    // Moves `out` onto the stream holding an uncommitted `directReserve` so
+    // its reserved slice stays valid, and gives `out` a fresh buffer with
+    // only the committed bytes.
+    detachDirectReserve :: (self: *H2ServerConn) {
+        s := self.directReserve ?? { return; };
+        self.directReserve = null;
+        pending := self.pending();
+        fresh : List(u8) = .{ allocator = self.a };
+        if pending > 0 {
+            fresh.ensureCapacity(pending);
+            @memcpy(fresh.items.ptr, *self.out.items.ptr[self.outAt], pending);
+            fresh.items.len = pending;
+        }
+        s.directBuf = self.out;
+        self.out = fresh;
+        self.outAt = 0;
+    }
+
     // `inbuf` and `out` go back to the allocator where they hold no byte.
     shed :: (self: *H2ServerConn) {
         if self.inAt == self.inbuf.len and self.inbuf.cap > 0 {
@@ -837,10 +859,7 @@ H2ServerConn :: struct {
     // Tier 1: the handler of `s` returned off the reactor fiber, on the
     // worker of the connection.
     offReactorDone :: (self: *H2ServerConn, s: *H2ServerStream) {
-        if s.directReserved != null {
-            s.directReserved = null;
-            if self.directReserve == s { self.directReserve = null; }
-        }
+        s.dropDirectReserve();
         if s.directInListed { self.dropDirectIn(s); } else { s.directIn = .[]; }
         s.fiber = null;
         s.local = false;
@@ -862,7 +881,7 @@ H2ServerConn :: struct {
     // the connection holds one.
     shedDue :: (self: *H2ServerConn) -> ?i64 {
         inIdle := self.inbuf.cap > 0 and self.inAt == self.inbuf.len;
-        outIdle := self.out.cap > 0 and self.pending() == 0 and self.tlsPending == null;
+        outIdle := self.out.cap > 0 and self.pending() == 0 and self.tlsPending == null and self.directReserve == null;
         if !inIdle and !outIdle { return null; }
         self.lastActiveNs + H2S_SHED_NS
     }
@@ -1214,6 +1233,7 @@ H2ServerConn :: struct {
         if self.dead.load(.relaxed) { return false; }
         wrote := false;
         fresh := self.outIdle and self.pending() > 0;
+        if self.tls != null and self.pending() > 0 and self.directReserve != null { self.detachDirectReserve(); }
         while self.pending() > 0 {
             len := self.tlsPending ?? self.pending();
             src := *self.out.items.ptr[self.outAt];
@@ -1549,6 +1569,7 @@ H2ServerConn :: struct {
                 meta = .{ allocator = self.a }, head = H2Fields.init(self.a),
                 arena = mem.Arena.init(H2S_ARENA, self.a),
                 inbox = .{ allocator = self.a }, stage = .{ allocator = self.a },
+                directBuf = .{ allocator = self.a },
                 inRing = .{ a = self.a }, outRing = .{ a = self.a },
                 inConsumed = atomic.Atomic(i64).init(0), windowUnacked = atomic.Atomic(i64).init(0),
                 attnQueued = atomic.Atomic(u32).init(0),
@@ -1569,6 +1590,7 @@ H2ServerConn :: struct {
         s.directInNext = null;
         s.directInListed = false;
         s.directReserved = null;
+        s.directAt = 0;
         s.group = .{};
         s.fiber = null;
         s.local = false;
@@ -1620,6 +1642,12 @@ H2ServerConn :: struct {
         }
         keepBuf(*s.inbox, self.a);
         keepBuf(*s.stage, self.a);
+        if s.directBuf.cap > 0 {
+            s.directBuf.deinit();
+            s.directBuf = .{ allocator = self.a };
+        }
+        s.directReserved = null;
+        s.directAt = 0;
         s.inRing.reset(H2S_BUF_KEEP);
         s.outRing.reset(H2S_BUF_KEEP);
         if s.head.text.cap > 16384 or s.head.views.cap > 256 {
@@ -1676,10 +1704,7 @@ H2ServerConn :: struct {
         if s.blocked { dropFrom(*self.blockedStreams, 0, s); }
         s.blocked = false;
         if s.directInListed { self.dropDirectIn(s); } else { s.directIn = .[]; }
-        if s.directReserved != null {
-            s.directReserved = null;
-            if self.directReserve == s { self.directReserve = null; }
-        }
+        if self.directReserve == s { self.detachDirectReserve(); }
     }
 
     find :: (self: *H2ServerConn, id: i64) -> ?*H2ServerStream {
@@ -1912,6 +1937,7 @@ H2ServerConn :: struct {
             if dataLeft > 0 {
                 n := h2Min(one.len + two.len, room);
                 last := s.final and !s.trailersDue and n == left;
+                if self.directReserve != null { self.detachDirectReserve(); }
                 self.out.ensureCapacity(self.out.len + 9 + n);
                 o := *self.out.items.ptr[self.out.len];
                 o[0] = (n >> 16) as u8;
@@ -2005,6 +2031,7 @@ H2ServerConn :: struct {
     // Starts a header block in `out`, after room for the head of its HEADERS
     // frame. Gives where the frame starts.
     beginHead :: (self: *H2ServerConn) -> i64 {
+        if self.directReserve != null { self.detachDirectReserve(); }
         at := self.out.len;
         self.out.ensureCapacity(at + 9);
         self.out.items.len = at + 9;
@@ -2043,6 +2070,7 @@ H2ServerConn :: struct {
     }
 
     queueFrame :: (self: *H2ServerConn, kind: i64, flags: i64, stream: i64, payload: []u8) {
+        if self.directReserve != null { self.detachDirectReserve(); }
         head := h2FrameHead(payload.len, kind, flags, stream);
         h2Put(*self.out, head[..]);
         h2Put(*self.out, payload);
@@ -2139,10 +2167,9 @@ H2ServerConn :: struct {
         self.encoder.deinit();
         if self.directInHead != null { self.spillDirectIn(); }
         self.inbuf.deinit();
-        if self.directReserve == null {
-            self.out.deinit();
-            self.out = .{ allocator = self.a };
-        }
+        if self.directReserve != null { self.detachDirectReserve(); }
+        self.out.deinit();
+        self.out = .{ allocator = self.a };
         self.block.deinit();
         self.fragments.deinit();
         self.streams.deinit();
@@ -2181,6 +2208,7 @@ private freeStream :: (s: *H2ServerStream) {
     s.head.deinit();
     s.inbox.deinit();
     s.stage.deinit();
+    s.directBuf.deinit();
     s.inRing.deinit();
     s.outRing.deinit();
     a.deallocBytes(s);
@@ -2326,11 +2354,8 @@ impl BodyStream for H2ServerStream {
 
     // A HEAD request gives the head and drops the bytes.
     write :: (self: *H2ServerStream, resp: *Response, bytes: []u8) -> !BodyErr {
+        self.dropDirectReserve();
         try self.check();
-        if self.directReserved != null {
-            self.directReserved = null;
-            if self.conn.directReserve == self { self.conn.directReserve = null; }
-        }
         if self.method == "HEAD" {
             try self.drop(resp, bytes.len);
             return;
@@ -2343,11 +2368,8 @@ impl BodyStream for H2ServerStream {
     // header where they fit. Otherwise they are in `outRing` where they fit
     // in one piece of it, and else, or for a HEAD request, in `stage`.
     reserve :: (self: *H2ServerStream, resp: *Response, n: i64) -> ([]u8, !BodyErr) {
+        self.dropDirectReserve();
         try self.check();
-        if self.directReserved != null {
-            self.directReserved = null;
-            if self.conn.directReserve == self { self.conn.directReserve = null; }
-        }
         if n <= 0 {
             self.reserved = null;
             self.stage.clear();
@@ -2356,11 +2378,17 @@ impl BodyStream for H2ServerStream {
         if self.method != "HEAD" {
             if self.directOpen() {
                 conn := self.conn;
-                need := conn.out.len + 9 + n;
-                if self.headSent and need - conn.outAt <= H2S_OUT_HIGH and conn.flow.room(*self.window, conn.peerMaxFrame) >= n {
+                if self.headSent and conn.tlsPending == null and conn.pending() + 9 + n <= H2S_OUT_HIGH and conn.flow.room(*self.window, conn.peerMaxFrame) >= n {
+                    if conn.directReserve != null { conn.detachDirectReserve(); }
+                    if conn.outAt == conn.out.len and conn.out.len > 0 {
+                        conn.out.items.len = 0;
+                        conn.outAt = 0;
+                    }
+                    need := conn.out.len + 9 + n;
                     if need > conn.out.cap { conn.out.ensureCapacity(need); }
                     self.reserved = null;
                     self.directReserved = n;
+                    self.directAt = conn.out.len;
                     conn.directReserve = self;
                     return string{ ptr = *conn.out.items.ptr[conn.out.len + 9], len = n };
                 }
@@ -2378,25 +2406,36 @@ impl BodyStream for H2ServerStream {
 
     // A HEAD request gives the head and drops the bytes.
     commit :: (self: *H2ServerStream, resp: *Response) -> !BodyErr {
-        try self.check();
+        self.check() catch |e| {
+            self.dropDirectReserve();
+            raise e;
+        };
         if n := self.directReserved {
             self.directReserved = null;
             conn := self.conn;
-            if conn.directReserve == self { conn.directReserve = null; }
-            sid := self.id;
-            o := *conn.out.items.ptr[conn.out.len];
-            o[0] = (n >> 16) as u8;
-            o[1] = (n >> 8) as u8;
-            o[2] = n as u8;
-            o[3] = H2_DATA as u8;
-            o[4] = 0;
-            o[5] = (sid >> 24) as u8;
-            o[6] = (sid >> 16) as u8;
-            o[7] = (sid >> 8) as u8;
-            o[8] = sid as u8;
-            conn.out.items.len += 9 + n;
-            conn.flow.spend(*self.window, n);
-            conn.kickLocal();
+            if conn.directReserve == self {
+                conn.directReserve = null;
+                sid := self.id;
+                o := *conn.out.items.ptr[conn.out.len];
+                o[0] = (n >> 16) as u8;
+                o[1] = (n >> 8) as u8;
+                o[2] = n as u8;
+                o[3] = H2_DATA as u8;
+                o[4] = 0;
+                o[5] = (sid >> 24) as u8;
+                o[6] = (sid >> 16) as u8;
+                o[7] = (sid >> 8) as u8;
+                o[8] = sid as u8;
+                conn.out.items.len += 9 + n;
+                conn.flow.spend(*self.window, n);
+                conn.kickLocal();
+                return;
+            }
+            buf := self.directBuf;
+            self.directBuf = .{ allocator = conn.a };
+            defer buf.deinit();
+            bytes := string{ ptr = *buf.items.ptr[self.directAt + 9], len = n };
+            try self.give(resp, bytes, null);
             return;
         }
         if self.method == "HEAD" {
@@ -2464,7 +2503,7 @@ private drain :: ufcs (self: *H2ServerStream) -> i64 {
 private ask :: ufcs (self: *H2ServerStream) {
     if self.took == 0 or self.recvEnded.load(.relaxed) { return; }
     if self.took + self.windowUnacked.load(.relaxed) < H2S_WINDOW / 2 { return; }
-    if self.local and self.conn.directReserve == null {
+    if self.local {
         n := self.took;
         self.took = 0;
         self.conn.handBack(self, n);
@@ -2516,11 +2555,29 @@ private wakeRecv :: ufcs (self: *H2ServerStream) {
     }
 }
 
+// Releases an uncommitted `directReserved` span and any detached buffer.
+private dropDirectReserve :: ufcs (self: *H2ServerStream) {
+    if self.directReserved == null { return; }
+    self.directReserved = null;
+    conn := self.conn;
+    if conn.directReserve == self {
+        conn.directReserve = null;
+        if conn.outAt == conn.out.len {
+            conn.out.items.len = 0;
+            conn.outAt = 0;
+        }
+    }
+    if self.directBuf.cap > 0 {
+        self.directBuf.deinit();
+        self.directBuf = .{ allocator = conn.a };
+    }
+}
+
 // The handler of a `local` stream: no byte of the stream waits in
 // `outRing` or for a window, so its next bytes can go straight to
 // `conn.out`.
 private directOpen :: ufcs (self: *H2ServerStream) -> bool {
-    self.local and !self.blocked and self.conn.directReserve == null and self.outRing.w.load(.relaxed) == self.outRing.r.load(.relaxed)
+    self.local and !self.blocked and self.outRing.w.load(.relaxed) == self.outRing.r.load(.relaxed)
 }
 
 // The handler of a `local` stream: queues `bytes` in one DATA frame in
@@ -2533,6 +2590,7 @@ private sendDirect :: ufcs (self: *H2ServerStream, resp: *Response, bytes: []u8)
     if n == 0 or !self.directOpen() { return false; }
     conn := self.conn;
     if conn.pending() + 9 + n > H2S_OUT_HIGH or conn.flow.room(*self.window, conn.peerMaxFrame) < n { return false; }
+    if conn.directReserve != null { conn.detachDirectReserve(); }
     if !self.headSent {
         conn.sendHead(self, resp.status, resp.contentType, resp.h2Headers.items, resp.extraHeaders, null, false);
     }

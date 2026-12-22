@@ -1562,4 +1562,214 @@ h2ResetRaces :: scope {
         close(*rig);
         try test.expectEqual(ends, 1);
     }
+
+    // All frames flushed from the server socket, as "TYPE(stream) payload ...".
+    allFrames :: (rig: *Rig) -> (string, !) {
+        try test.expect(rig.h.write());
+        try test.expect(socket.setNonblocking(rig.peer));
+        buf : [16384]u8 = ---;
+        got := 0;
+        while got < buf.len {
+            n, e := socket.readNb(rig.peer, *buf[got], buf.len - got);
+            if e or n <= 0 { break; }
+            got += n;
+        }
+        out := StringBuilder.init();
+        at := 0;
+        while at + 9 <= got {
+            len := (buf[at] as i64 << 16) | (buf[at + 1] as i64 << 8) | buf[at + 2] as i64;
+            try test.expect(at + 9 + len <= got, "partial frame flushed");
+            kind := buf[at + 3];
+            flags := buf[at + 4];
+            id := ((buf[at + 5] & 0x7f) as i64 << 24) | (buf[at + 6] as i64 << 16) | (buf[at + 7] as i64 << 8) | buf[at + 8] as i64;
+            payload := buf[at + 9 .. at + 9 + len];
+            if out.bytes.len > 0 { out.write(" | "); }
+            if kind == 0 {
+                out.write(format("DATA({}):{}", id, payload));
+            } else if kind == 1 {
+                out.write(format("HEADERS({})", id));
+            } else if kind == 4 and flags & 1 != 0 {
+                out.write("SETTINGS_ACK");
+            } else if kind == 6 and flags & 1 != 0 {
+                out.write(format("PING_ACK:{}", payload));
+            } else if kind == 8 {
+                inc := ((payload[0] & 0x7f) as i64 << 24) | (payload[1] as i64 << 16) | (payload[2] as i64 << 8) | payload[3] as i64;
+                out.write(format("WINDOW_UPDATE({}):{}", id, inc));
+            } else {
+                out.write(format("F{}({})", kind, id));
+            }
+            if flags & 1 != 0 and (kind == 0 or kind == 1) { out.write(" end"); }
+            at += 9 + len;
+        }
+        try test.expectEqual(at, got);
+        out.finish()
+    }
+
+    // Opens a local streaming handler on `stream` with its head already sent.
+    openLocal :: (rig: *Rig, stream: i64) -> (*h2s.H2ServerStream, !) {
+        try open(rig, stream, false);
+        started := dispatch(rig);
+        defer started.deinit();
+        rig.h.toStart.clear();
+        rig.h.toStartAt = 0;
+        s := started.items[0];
+        s.local = true;
+        push .{ allocator = s.arena } {
+            s.resp = http.Response{ status = 200, stream = s };
+        }
+        try s.write(*s.resp, "init:");
+        s
+    }
+
+    @test("a paused local reserve survives an intervening WINDOW_UPDATE and another stream frame") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try begin(*rig, true);
+        s1 := try openLocal(*rig, 1);
+        arena := mem.Arena.init(16384);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            _ = try allFrames(*rig);
+            p := try s1.reserve(*s1.resp, 16);
+            @memcpy(p.ptr, "FIRST_01".ptr, 8);
+
+            rig.h.handBack(s1, 600000);
+            try open(*rig, 3, true);
+            st3 := dispatch(*rig);
+            defer st3.deinit();
+            rig.h.toStart.clear();
+            rig.h.toStartAt = 0;
+            returns(*rig, st3.items[0]);
+            rig.h.takeWork();
+
+            try test.expectEqual(try allFrames(*rig), "WINDOW_UPDATE(1):600000 | HEADERS(3) | DATA(3):ok end");
+
+            @memcpy(*p.ptr[8], "SECOND23".ptr, 8);
+            try s1.commit(*s1.resp);
+            try test.expectEqual(try allFrames(*rig), "DATA(1):FIRST_01SECOND23");
+        }
+        rig.h.offReactorDone(s1);
+        rig.h.takeWork();
+        close(*rig);
+    }
+
+    @test("a shorter replacement reserve after a paused local reserve commits only the new bytes") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try begin(*rig, true);
+        s1 := try openLocal(*rig, 1);
+        arena := mem.Arena.init(16384);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            _ = try allFrames(*rig);
+            p := try s1.reserve(*s1.resp, 32);
+            @memcpy(p.ptr, "ABANDONED_BYTES_0123456789abcdef".ptr, 32);
+
+            try frame(*rig, 6, 0, 0, "PING1234");
+            try turn(*rig);
+            try test.expectEqual(try allFrames(*rig), "PING_ACK:PING1234");
+
+            q := try s1.reserve(*s1.resp, 5);
+            @memcpy(q.ptr, "short".ptr, 5);
+            try s1.commit(*s1.resp);
+            try test.expectEqual(try allFrames(*rig), "DATA(1):short");
+        }
+        rig.h.offReactorDone(s1);
+        rig.h.takeWork();
+        close(*rig);
+    }
+
+    @test("a canceled paused local reserve keeps its slice valid until commit raises Canceled") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try begin(*rig, true);
+        s1 := try openLocal(*rig, 1);
+        arena := mem.Arena.init(16384);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            _ = try allFrames(*rig);
+            p := try s1.reserve(*s1.resp, 24);
+            @memcpy(p.ptr, "CANCELED_FIRST__".ptr, 16);
+
+            try reset(*rig, 1);
+            try open(*rig, 3, true);
+            st3 := dispatch(*rig);
+            defer st3.deinit();
+            rig.h.toStart.clear();
+            rig.h.toStartAt = 0;
+            returns(*rig, st3.items[0]);
+            rig.h.takeWork();
+            try test.expectEqual(try allFrames(*rig), "HEADERS(3) | DATA(3):ok end");
+            rig.h.shed();
+            try test.expectEqual(p[..16], "CANCELED_FIRST__");
+
+            // Handler writes after peer reset and shed before commit raises Canceled.
+            @memcpy(*p.ptr[16], "AFTER___".ptr, 8);
+            raised := false;
+            s1.commit(*s1.resp) catch |e| {
+                raised = e == http.BodyErr.Canceled;
+            };
+            try test.expect(raised);
+            try test.expectEqual(try allFrames(*rig), "");
+        }
+        rig.h.offReactorDone(s1);
+        rig.h.takeWork();
+        close(*rig);
+    }
+
+    @test("a paused local reserve respects a shrunk peer window on commit") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try begin(*rig, true);
+        s1 := try openLocal(*rig, 1);
+        arena := mem.Arena.init(16384);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            _ = try allFrames(*rig);
+            // Peer sets INITIAL_WINDOW_SIZE = 13 (5 already spent by "init:", leaving 8).
+            p := try s1.reserve(*s1.resp, 20);
+            @memcpy(p.ptr, "0123456789abcdefghij".ptr, 20);
+
+            settings : [6]u8 = .[0, 4, 0, 0, 0, 13];
+            try frame(*rig, 4, 0, 0, settings[..]);
+            try turn(*rig);
+            try test.expectEqual(try allFrames(*rig), "SETTINGS_ACK");
+
+            try s1.commit(*s1.resp);
+            rig.h.takeWork();
+            try test.expectEqual(try allFrames(*rig), "DATA(1):01234567");
+
+            wu : [4]u8 = .[0, 0, 0, 20];
+            try frame(*rig, 8, 0, 1, wu[..]);
+            try turn(*rig);
+            try test.expectEqual(try allFrames(*rig), "DATA(1):89abcdefghij");
+        }
+        rig.h.offReactorDone(s1);
+        rig.h.takeWork();
+        close(*rig);
+    }
+
+    @test("repeated abandoned local reserves keep conn.out bounded") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try begin(*rig, true);
+        s1 := try openLocal(*rig, 1);
+        arena := mem.Arena.init(16384);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            _ = try allFrames(*rig);
+            for _ in 0..200 {
+                try s1.write(*s1.resp, "a");
+                p := try s1.reserve(*s1.resp, 1024);
+                p[0] = 'z';
+                _ = try allFrames(*rig);
+                try s1.write(*s1.resp, "b");
+            }
+            _ = try allFrames(*rig);
+            try test.expect(rig.h.out.cap <= 4096);
+        }
+        rig.h.offReactorDone(s1);
+        rig.h.takeWork();
+        close(*rig);
+    }
 }
