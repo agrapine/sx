@@ -726,6 +726,11 @@ sema_decl :: scope {
         if sema_types.refuseCursorEscape(ctx, modId, typeAnnot ?? nodeId, gTy, "declare a global of type") {
             return null;
         }
+        validateStorageAttrsForType(ctx, modId, scopeId, nodeId, storageAttrs, gTy);
+        ctx.keepErr();
+        secKind := if isConst then sema_ctx.SectionKind.constant else sema_ctx.SectionKind.variable;
+        claimSection(ctx, modId, storageAttrs, secKind, gName);
+        ctx.keepErr();
         return registerGlobal(
             ctx,
             modId,
@@ -813,6 +818,9 @@ sema_decl :: scope {
         deferredInner : ast.NodeId = 0;
 
         if ivNode := initExpr {
+            if !isConst and refuseProtocolGlobalInit(ctx, modId, scopeId, ivNode, gTy, gName) {
+                return false;
+            }
             match tree.nodes.items[ivNode].data {
                 case .comptime_expr: |inner| {
                     _ = sema_ct.evalRunGlobalInitMayDefer(ctx, modId, scopeId, inner, false, gName);
@@ -828,6 +836,7 @@ sema_decl :: scope {
                 initConst = sir.ConstVal{ tag = .zeroinit };
             } else {
                 ctx.contextWaitHit = false;
+                beforeKept := ctx.keptErrs.len;
                 probe := beginEscapeProbe(ctx, gName);
                 built := buildGlobalInit(ctx, modId, scopeId, ivNode, gTy, gName);
                 if !endEscapeProbe(ctx, probe, constBuilt(built) and (!isConst or isArrayLiteral(tree, ivNode))) { return false; }
@@ -838,16 +847,21 @@ sema_decl :: scope {
                         needsRuntimeInit = true;
                     }
                     case .not_const: {
-                        if canDeferForContext and ctx.contextWaitHit and !ctx.hasErr() {
+                        if canDeferForContext and ctx.contextWaitHit and !ctx.hasErr() and ctx.keptErrs.len == beforeKept {
                             ctx.irMod.globals.items[gid].initVal = sir.ConstVal{ tag = .zeroinit };
                             ctx.globals.items[gid].initDone = true;
                             ctx.awaitingGlobals.append(sema_ctx.AwaitingGlobal{ gid = gid, modId = modId, scopeId = scopeId, nodeId = nodeId });
                             return true;
                         }
-                        if !ctx.hasErr() {
-                            if !reportHiddenGlobalInitIdent(ctx, modId, scopeId, ivNode) {
+                        if !ctx.hasErr() and ctx.keptErrs.len == beforeKept {
+                            if isConst {
+                                ctx.setErrAt(modId, ivNode, concat("constant '", concat(gName, "' declares storage, so its value must be a compile-time constant")));
+                                ctx.failedDecls.put(sema_ctx.SemaCtx.declKey(modId, nodeId), 1);
+                            } else if !reportHiddenGlobalInitIdent(ctx, modId, scopeId, ivNode) {
                                 ctx.setErrAt(modId, ivNode, concat("global '", concat(gName, "' must be initialized by a compile-time constant")));
                             }
+                        } else if isConst {
+                            ctx.failedDecls.put(sema_ctx.SemaCtx.declKey(modId, nodeId), 1);
                         }
                         return false;
                     }
@@ -981,6 +995,9 @@ sema_decl :: scope {
                 deferredRun := false;
                 deferredInner : ast.NodeId = 0;
                 if ivNode := vd.value {
+                    if refuseProtocolGlobalInit(ctx, ag.modId, ag.scopeId, ivNode, gTy, vd.name) {
+                        return;
+                    }
                     match tree.nodes.items[ivNode].data {
                         case .comptime_expr: |inner| {
                             _ = sema_ct.evalRunGlobalInitMayDefer(ctx, ag.modId, ag.scopeId, inner, false, vd.name);
@@ -995,8 +1012,9 @@ sema_decl :: scope {
                     if deferredRun {
                         initConst = sir.ConstVal{ tag = .zeroinit };
                     } else {
+                        beforeKept := ctx.keptErrs.len;
                         probe := beginEscapeProbe(ctx, vd.name);
-                        built := buildGlobalInit(ctx, ag.modId, ag.scopeId, ivNode, gTy);
+                        built := buildGlobalInit(ctx, ag.modId, ag.scopeId, ivNode, gTy, vd.name);
                         if !endEscapeProbe(ctx, probe, constBuilt(built)) { return; }
                         match built {
                             case .ok: |scv| { initConst = scv; }
@@ -1005,7 +1023,7 @@ sema_decl :: scope {
                                 needsRuntimeInit = true;
                             }
                             case .not_const: {
-                                if !ctx.hasErr() {
+                                if !ctx.hasErr() and ctx.keptErrs.len == beforeKept {
                                     if !reportHiddenGlobalInitIdent(ctx, ag.modId, ag.scopeId, ivNode) {
                                         ctx.setErrAt(ag.modId, ivNode, concat("global '", concat(vd.name, "' must be initialized by a compile-time constant")));
                                     }
@@ -1076,15 +1094,15 @@ sema_decl :: scope {
         if ctx.hasErr() { return; }
 
         ai : i64 = 0;
-        while ai < ctx.awaitingGlobals.len and !ctx.hasErr() {
+        while ai < ctx.awaitingGlobals.len {
             finalizeAwaitingGlobal(ctx, ctx.awaitingGlobals.items[ai]);
+            ctx.keepErr();
             ai += 1;
         }
         ctx.awaitingGlobals.clear();
-        if ctx.hasErr() { return; }
 
         ci : i64 = 0;
-        while ci < ctx.deferredConstChecks.len and !ctx.hasErr() {
+        while ci < ctx.deferredConstChecks.len {
             dc := ctx.deferredConstChecks.items[ci];
             if t := dc.tid {
                 checkTypedConstInit(ctx, dc.modId, dc.scopeId, dc.nodeId, dc.valNodeId, t, dc.name, dc.hasStorage, false);
@@ -1100,6 +1118,7 @@ sema_decl :: scope {
                     else: {}
                 }
             }
+            ctx.keepErr();
             ci += 1;
         }
         ctx.deferredConstChecks.clear();
@@ -2304,7 +2323,34 @@ sema_decl :: scope {
             else: {}
         }
         tRec := tt.types.items[ty];
-        if tRec.kind == .struct_ty and tRec.isInterface { return .not_const; }
+        if tRec.kind == .struct_ty and tRec.isInterface {
+            if globalName == null and !ctx.hasErr() {
+                shown := sema_types.diagnosticTypeName(ctx, ty);
+                isEmptyLit := false;
+                match nd {
+                    case .struct_literal: |slIdx| {
+                        isEmptyLit = tree.structLiterals.items[slIdx].field_inits.len == 0;
+                    }
+                    else: {}
+                }
+                if isEmptyLit {
+                    ctx.setErrWithHelpAt(
+                        modId,
+                        nid,
+                        concat("'.{ }' is a struct literal, not a '", concat(shown, "' handle")),
+                        concat("a static '", concat(shown, "' position names a module-scope global of a conforming type")),
+                    );
+                } else {
+                    ctx.setErrWithHelpAt(
+                        modId,
+                        nid,
+                        concat("a static '", concat(shown, "' position takes a module-scope global, and this operand is not one")),
+                        "the handle borrows the global's own symbol, which is what the image can hold; a path rooted at a global VALUE ('g.field') is refused for the same reason",
+                    );
+                }
+            }
+            return .not_const;
+        }
         if tRec.kind == .optional {
             cv := sema_ct.evalConstInDeclScope(ctx, modId, scopeId, nid, subst);
             if ctx.hasErr() { return .not_const; }
@@ -2324,10 +2370,42 @@ sema_decl :: scope {
                 }
                 else: {}
             }
+            match cv {
+                case .str_v: |sv| {
+                    if gn := globalName {
+                        fitsElem := tRec.elemTy == ir_types.TYPE_STRING or tRec.elemTy == ir_types.TYPE_STRING_Z or
+                            (tt.kindOf(tRec.elemTy) == .many_pointer and (tt.types.items[tRec.elemTy].elemTy == ir_types.TYPE_U8 or tt.types.items[tRec.elemTy].elemTy == ir_types.TYPE_I8)) or
+                            (tt.kindOf(tRec.elemTy) == .array and tt.types.items[tRec.elemTy].elemTy == ir_types.TYPE_U8 and sv.len == tt.types.items[tRec.elemTy].count);
+                        if !fitsElem {
+                            srcTy := if tt.kindOf(tRec.elemTy) == .array and tt.types.items[tRec.elemTy].elemTy == ir_types.TYPE_U8
+                                then tt.arrayOf(ir_types.TYPE_U8, sv.len as u32, 0)
+                                else ir_types.TYPE_STRING;
+                            ctx.setAssignErrAt(modId, nid, concat("cannot initialize '", concat(gn, concat("' of type '", concat(sema_types.diagnosticTypeName(ctx, ty), concat("' with a value of type '", concat(sema_types.diagnosticTypeName(ctx, srcTy), "'")))))));
+                            return .not_const;
+                        }
+                    }
+                }
+                else: {}
+            }
             match tryBuildConstAggregateWithSubst(ctx, modId, scopeId, nid, tRec.elemTy, subst) {
                 case .ok: |pcv| return .ok(sema_coerce.presentOptionalSirConst(tt, ty, pcv));
                 case .needs_opt_init: return .needs_opt_init;
-                case .not_const: return .not_const;
+                case .not_const: {
+                    if !ctx.hasErr() {
+                        match cv {
+                            case .str_v: |sv| {
+                                if gn := globalName {
+                                    srcTy := if tt.kindOf(tRec.elemTy) == .array and tt.types.items[tRec.elemTy].elemTy == ir_types.TYPE_U8
+                                        then tt.arrayOf(ir_types.TYPE_U8, sv.len as u32, 0)
+                                        else ir_types.TYPE_STRING;
+                                    ctx.setAssignErrAt(modId, nid, concat("cannot initialize '", concat(gn, concat("' of type '", concat(sema_types.diagnosticTypeName(ctx, ty), concat("' with a value of type '", concat(sema_types.diagnosticTypeName(ctx, srcTy), "'")))))));
+                                }
+                            }
+                            else: {}
+                        }
+                    }
+                    return .not_const;
+                }
             }
         }
         if tRec.kind == .function {
@@ -2485,6 +2563,7 @@ sema_decl :: scope {
                 }
                 ii : u32 = 0;
                 posIdx : i64 = 0;
+                hadFieldErr := false;
                 while ii < sl.field_inits.len {
                     fin := tree.fieldInits.items[sl.field_inits.start + ii];
                     if fin.name == null {
@@ -2513,10 +2592,18 @@ sema_decl :: scope {
                     match tryBuildConstAggregateWithSubst(ctx, modId, scopeId, fin.value, tr.fields.items[idx].ty, subst) {
                         case .ok: |fcv| { agg.elems.items[idx] = fcv; }
                         case .needs_opt_init: { needsOpt = true; }
-                        case .not_const: return .not_const;
+                        case .not_const: {
+                            if ctx.hasErr() {
+                                ctx.keepErr();
+                                hadFieldErr = true;
+                            } else {
+                                return .not_const;
+                            }
+                        }
                     }
                     ii += 1;
                 }
+                if hadFieldErr { return .not_const; }
                 fi = 0;
                 while fi < nf {
                     if !explicitSet.items[fi] {
@@ -2636,40 +2723,81 @@ sema_decl :: scope {
             else: {
                 cv := sema_ct.evalConstInDeclScope(ctx, modId, scopeId, nid, subst);
                 if ctx.hasErr() { return .not_const; }
+                isUntyped := sema_coerce.untypedExprKind(ctx, modId, scopeId, nid) != .none;
+                if !isUntyped and (tt.isNumeric(ty) or ty == ir_types.TYPE_BOOL) {
+                    inferredOpt := inferNodeType(ctx, modId, scopeId, nid, subst);
+                    if srcTy0 := inferredOpt {
+                        srcTy := srcTy0;
+                        match nd {
+                            case .comptime_expr: |_| {
+                                if tt.kindOf(srcTy) == .failable { srcTy = tt.types.items[srcTy].elemTy; }
+                            }
+                            else: {}
+                        }
+                        if !sema_types.sameType(tt, srcTy, ty) and (tt.isNumeric(srcTy) or srcTy == ir_types.TYPE_BOOL) {
+                            if !sema_types.canImplicitConvert(tt, srcTy, ty) {
+                                isIntegralFlt := false;
+                                if tt.isFloat(srcTy) and tt.isInt(ty) {
+                                    match cv {
+                                        case .float_v: |_| { isIntegralFlt = true; }
+                                        case .f32_v: |_| { isIntegralFlt = true; }
+                                        else: {}
+                                    }
+                                }
+                                isBoolConst := (srcTy == ir_types.TYPE_BOOL or ty == ir_types.TYPE_BOOL) and constName != null;
+                                if !isIntegralFlt and !isBoolConst {
+                                    errNid := nid;
+                                    match nd {
+                                        case .comptime_expr: |inner| { errNid = inner; }
+                                        else: {}
+                                    }
+                                    tn := tt.formatTypeName(ty);
+                                    ctx.setAssignErrAt(modId, errNid, concat("cannot implicitly convert '", concat(tt.formatTypeName(srcTy), concat("' to '", concat(tn, concat("'; use an explicit cast (`as ", concat(tn, "`)")))))));
+                                    return .not_const;
+                                }
+                            }
+                        }
+                    }
+                }
+                if name := constName {
+                    if ty != ir_types.TYPE_BOOL {
+                        match cv {
+                            case .bool_v: |_| {
+                                ctx.setErrAt(modId, nid, concat("type mismatch: constant '", concat(name, concat("' is declared '", concat(tt.formatTypeName(ty), concat("' but its initializer is ", initializerDescription(ctx, modId, scopeId, nid, subst)))))));
+                                return .not_const;
+                            }
+                            else: {}
+                        }
+                    }
+                }
                 built := sirConstToAggRes(sema_coerce.comptimeValToSirConst(ctx, modId, nid, cv, ty));
                 if !constBuilt(built) and !ctx.hasErr() {
                     if name := constName {
-                        if ty == ir_types.TYPE_BOOL {
-                            match cv {
-                                case .int_v: |_| ctx.setErrAt(modId, nid, concat("type mismatch: constant '", concat(name, "' is declared 'bool' but its initializer is an integer expression")));
-                                else: {}
-                            }
-                        } else if ty == ir_types.TYPE_STRING {
-                            match cv {
-                                case .int_v: |_| ctx.setErrAt(modId, nid, concat("type mismatch: constant '", concat(name, "' is declared 'string' but its initializer is an integer literal")));
-                                else: {}
-                            }
-                        } else if tt.isNumeric(ty) {
-                            match cv {
-                                case .str_v: |_| ctx.setErrAt(modId, nid, concat("type mismatch: constant '", concat(name, concat("' is declared '", concat(tt.formatTypeName(ty), "' but its initializer is a string literal")))));
-                                else: {}
-                            }
+                        match cv {
+                            case .int_v: |_| ctx.setErrAt(modId, nid, concat("type mismatch: constant '", concat(name, concat("' is declared '", concat(tt.formatTypeName(ty), concat("' but its initializer is ", initializerDescription(ctx, modId, scopeId, nid, subst)))))));
+                            case .uint_v: |_| ctx.setErrAt(modId, nid, concat("type mismatch: constant '", concat(name, concat("' is declared '", concat(tt.formatTypeName(ty), concat("' but its initializer is ", initializerDescription(ctx, modId, scopeId, nid, subst)))))));
+                            case .str_v: |_| ctx.setErrAt(modId, nid, concat("type mismatch: constant '", concat(name, concat("' is declared '", concat(tt.formatTypeName(ty), concat("' but its initializer is ", initializerDescription(ctx, modId, scopeId, nid, subst)))))));
+                            case .bool_v: |_| ctx.setErrAt(modId, nid, concat("type mismatch: constant '", concat(name, concat("' is declared '", concat(tt.formatTypeName(ty), concat("' but its initializer is ", initializerDescription(ctx, modId, scopeId, nid, subst)))))));
+                            else: {}
                         }
                     } else if gn := globalName {
-                        if ty == ir_types.TYPE_STRING {
-                            match cv {
-                                case .int_v: |_| ctx.setErrAt(modId, nid, concat("cannot initialize '", concat(gn, "' of type 'string' with a value of type 'i64'")));
-                                else: {}
+                        srcTyOpt := constLeafSrcType(tt, cv, ty);
+                        if srcTy := srcTyOpt {
+                            if (ty == ir_types.TYPE_BOOL and tt.isNumeric(srcTy)) or (srcTy == ir_types.TYPE_BOOL and tt.isNumeric(ty)) {
+                                tn := tt.formatTypeName(ty);
+                                ctx.setAssignErrAt(modId, nid, concat("cannot implicitly convert '", concat(tt.formatTypeName(srcTy), concat("' to '", concat(tn, concat("'; use an explicit cast (`as ", concat(tn, "`)")))))));
+                            } else {
+                                ctx.setAssignErrAt(modId, nid, concat("cannot initialize '", concat(gn, concat("' of type '", concat(sema_types.diagnosticTypeName(ctx, ty), concat("' with a value of type '", concat(sema_types.diagnosticTypeName(ctx, srcTy), "'")))))));
                             }
-                        } else if ty == ir_types.TYPE_BOOL {
-                            match cv {
-                                case .int_v: |_| ctx.setErrAt(modId, nid, "cannot implicitly convert 'i64' to 'bool'; use an explicit cast (`as bool`)");
-                                else: {}
-                            }
-                        } else if tt.isNumeric(ty) {
-                            match cv {
-                                case .str_v: |_| ctx.setErrAt(modId, nid, concat("cannot coerce a value of type 'string' to '", concat(sema_types.diagnosticTypeName(ctx, ty), "': no implicit conversion applies")));
-                                else: {}
+                        }
+                    } else {
+                        srcTyOpt := constLeafSrcType(tt, cv, ty);
+                        if srcTy := srcTyOpt {
+                            if (ty == ir_types.TYPE_BOOL and tt.isNumeric(srcTy)) or (srcTy == ir_types.TYPE_BOOL and tt.isNumeric(ty)) {
+                                tn := tt.formatTypeName(ty);
+                                ctx.setAssignErrAt(modId, nid, concat("cannot implicitly convert '", concat(tt.formatTypeName(srcTy), concat("' to '", concat(tn, concat("'; use an explicit cast (`as ", concat(tn, "`)")))))));
+                            } else {
+                                ctx.setAssignErrAt(modId, nid, concat("cannot coerce a value of type '", concat(sema_types.diagnosticTypeName(ctx, srcTy), concat("' to '", concat(sema_types.diagnosticTypeName(ctx, ty), "': no implicit conversion applies")))));
                             }
                         }
                     }
@@ -5317,7 +5445,16 @@ sema_decl :: scope {
                                 }
                                 if !validBorrow {
                                     tn := sema_types.diagnosticTypeName(ctx, fty);
-                                    ctx.setErrAt(ce.modId, defNode, concat("'", concat(decl.name, concat("' is a '", concat(tn, concat("' value, which borrows its receiver — its initializer must NAME a global instance to borrow ('", concat(decl.name, concat(" : ", concat(tn, " = the_instance;'), and this expression has no address to point at")))))))));
+                                    isFieldPath := false;
+                                    match tree.nodes.items[innerN].data {
+                                        case .field_access: |_| { isFieldPath = true; }
+                                        else: {}
+                                    }
+                                    if isFieldPath {
+                                        ctx.setErrAt(ce.modId, defNode, concat("'", concat(decl.name, concat("' is a '", concat(tn, "' value, which borrows a global's own symbol — this path is rooted at a global VALUE ('g.field'), which has no symbol of its own")))));
+                                    } else {
+                                        ctx.setErrAt(ce.modId, defNode, concat("'", concat(decl.name, concat("' is a '", concat(tn, concat("' value, which borrows its receiver — its initializer must NAME a global instance to borrow ('", concat(decl.name, concat(" : ", concat(tn, " = the_instance;'), and this expression has no address to point at")))))))));
+                                    }
                                     return null;
                                 }
                             } else {
@@ -6689,7 +6826,35 @@ sema_decl :: scope {
         return null;
     }
 
-    private validateStorageAttrs :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, sa: ast.StorageAttrs) {
+    private sectionKindNoun :: (kind: sema_ctx.SectionKind) -> string {
+        match kind {
+            case .code: return "code";
+            case .constant: return "constant data";
+            case .variable: return "mutable data";
+        }
+    }
+
+    private claimSection :: (ctx: *sema_ctx.SemaCtx, modId: u32, sa: ast.StorageAttrs, kind: sema_ctx.SectionKind, owner: string) {
+        sec := sa.section ?? return;
+        if sec.len == 0 { return; }
+        if existingIdx := ctx.sectionClaimMap.get(sec) {
+            existing := ctx.sectionClaims.items[existingIdx];
+            if existing.kind != kind {
+                msg := concat("section '", concat(sec, concat("' holds the ", concat(sectionKindNoun(existing.kind), concat(" '", concat(existing.owner, concat("', so it cannot hold the ", concat(sectionKindNoun(kind), concat(" '", concat(owner, "'"))))))))));
+                if sp := sa.section_span {
+                    ctx.setErrAtSpan(modId, sp, msg);
+                } else {
+                    ctx.setErr(msg);
+                }
+            }
+            return;
+        }
+        idx := ctx.sectionClaims.len as u32;
+        ctx.sectionClaims.append(sema_ctx.SectionClaim{ kind = kind, owner = owner });
+        ctx.sectionClaimMap.put(sec, idx);
+    }
+
+    private validateStorageAttrsForType :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, sa: ast.StorageAttrs, storageTy: ?u32) {
         if alNode := sa.alignment {
             emptySub := sema_ctx.TypeSubst{};
             av := sema_types.evalTypeInt(ctx, modId, scopeId, alNode, *emptySub) ?? {
@@ -6704,6 +6869,21 @@ sema_decl :: scope {
                 ctx.setErrAt(modId, alNode, abuf.items);
                 return;
             }
+            if sty := storageTy {
+                natural := ctx.irMod.types.alignOf(sty) as i64;
+                if av < natural {
+                    abuf := List(u8).withCapacity(80);
+                    ir_types.appendStr(*abuf, "'@align(");
+                    ir_types.appendI64(*abuf, av);
+                    ir_types.appendStr(*abuf, ")' is below the alignment ");
+                    ir_types.appendI64(*abuf, natural);
+                    ir_types.appendStr(*abuf, " of type '");
+                    ir_types.appendStr(*abuf, ctx.irMod.types.formatTypeName(sty));
+                    abuf.append('\'');
+                    ctx.setErrAt(modId, alNode, abuf.items);
+                    return;
+                }
+            }
         }
         if sec := sa.section {
             if sec.len == 0 {
@@ -6711,6 +6891,97 @@ sema_decl :: scope {
                 return;
             }
         }
+    }
+
+    private validateStorageAttrs :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, sa: ast.StorageAttrs) {
+        validateStorageAttrsForType(ctx, modId, scopeId, nid, sa, null);
+    }
+
+    private initializerDescription :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, subst: *sema_ctx.TypeSubst) -> string {
+        tree := ctx.treeOf(modId);
+        match tree.nodes.items[nid].data {
+            case .int_literal: |_| return "an integer literal";
+            case .float_literal: |_| return "a float literal";
+            case .bool_literal: |_| return "a boolean literal";
+            case .string_literal: |_| return "a string literal";
+            case .char_literal: |_| return "a char literal";
+            case .null_literal: return "null";
+            case .undef_literal: return "'---'";
+            else: {
+                if ty := inferNodeType(ctx, modId, scopeId, nid, subst) {
+                    tt := *ctx.irMod.types;
+                    if tt.isInt(ty) { return "an integer expression"; }
+                    if tt.isFloat(ty) { return "a floating-point expression"; }
+                    if ty == ir_types.TYPE_BOOL { return "a boolean expression"; }
+                    if ty == ir_types.TYPE_STRING or ty == ir_types.TYPE_STRING_Z { return "a string expression"; }
+                }
+                return "an expression of an incompatible type";
+            }
+        }
+    }
+
+    private constLeafSrcType :: (tt: *ir_types.TypeTable, cv: sema_ctx.ComptimeVal, dstTy: u32) -> ?u32 {
+        match cv {
+            case .int_v: |_| return ir_types.TYPE_I64;
+            case .uint_v: |_| return ir_types.TYPE_U64;
+            case .bool_v: |_| return ir_types.TYPE_BOOL;
+            case .float_v: |_| return ir_types.TYPE_F64;
+            case .f32_v: |_| return ir_types.TYPE_F32;
+            case .str_v: |sv| {
+                effDst := if tt.kindOf(dstTy) == .optional then tt.types.items[dstTy].elemTy else dstTy;
+                if tt.kindOf(effDst) == .array and tt.types.items[effDst].elemTy == ir_types.TYPE_U8 {
+                    return tt.arrayOf(ir_types.TYPE_U8, sv.len as u32, 0);
+                }
+                return ir_types.TYPE_STRING;
+            }
+            else: return null;
+        }
+    }
+
+    private refuseProtocolGlobalInit :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, ivNode: ast.NodeId, gTy: u32, gName: string) -> bool {
+        tt := *ctx.irMod.types;
+        if tt.kindOf(gTy) != .struct_ty or !tt.types.items[gTy].isInterface { return false; }
+        tree := ctx.treeOf(modId);
+        match tree.nodes.items[ivNode].data {
+            case .undef_literal: return false;
+            case .null_literal: return false;
+            case .default_value: return false;
+            else: {}
+        }
+        innerN := ivNode;
+        match tree.nodes.items[ivNode].data {
+            case .unary_op: |uIdx| {
+                uo := tree.unaryOps.items[uIdx];
+                if uo.op == .address_of or uo.op == .xx_op { innerN = uo.operand; }
+            }
+            else: {}
+        }
+        isNameOrPath := false;
+        isFieldPath := false;
+        match tree.nodes.items[innerN].data {
+            case .identifier: |_| { isNameOrPath = true; }
+            case .field_access: |_| { isNameOrPath = true; isFieldPath = true; }
+            else: {}
+        }
+        if !isNameOrPath {
+            tn := sema_types.diagnosticTypeName(ctx, gTy);
+            ctx.setErrAt(modId, ivNode, concat("'", concat(gName, concat("' is a '", concat(tn, concat("' value, which borrows its receiver — its initializer must NAME a global instance to borrow ('", concat(gName, concat(" : ", concat(tn, " = the_instance;'), and this expression has no address to point at")))))))));
+            return true;
+        }
+        if path := sema_types.extractDotPath(tree, innerN) {
+            if slice.startsWith(path, "context.") or slice.equal(path, "context") { return false; }
+            if d := sema_types.resolveDeclName(ctx, scopeId, path, false) {
+                if fd := sema_types.followDeclAlias(ctx, d) {
+                    if fd.kind == .var_d { return false; }
+                }
+            }
+        }
+        if isFieldPath {
+            tn := sema_types.diagnosticTypeName(ctx, gTy);
+            ctx.setErrAt(modId, ivNode, concat("'", concat(gName, concat("' is a '", concat(tn, "' value, which borrows a global's own symbol — this path is rooted at a global VALUE ('g.field'), which has no symbol of its own")))));
+            return true;
+        }
+        return false;
     }
 
     private isNamedCImportDecl :: (ctx: *sema_ctx.SemaCtx, e: symbols.DeclEntry) -> bool {
@@ -7041,6 +7312,8 @@ sema_decl :: scope {
             ctx.keepErr();
         }
         validateStorageAttrs(ctx, modId, scopeId, fnNodeId, fd.storage);
+        ctx.keepErr();
+        claimSection(ctx, modId, fd.storage, .code, fd.name);
         ctx.keepErr();
         if fd.linkage == .extern_link {
             sym := fd.extern_name ?? fd.name;
@@ -7517,6 +7790,10 @@ sema_decl :: scope {
                 }
             }
         }
+        if ctx.failedDecls.get(sema_ctx.SemaCtx.declKey(modId, nodeId)) != null {
+            return;
+        }
+        beforeKept := ctx.keptErrs.len;
         built := tryBuildConstAggregateWithSubst(ctx, modId, scopeId, valNodeId, tid, *empty, name);
         if !endEscapeProbe(ctx, probe, constBuilt(built) and isArrayLiteral(ctx.treeOf(modId), valNodeId)) {
             ctx.contextWaitHit = savedWait;
@@ -7527,7 +7804,7 @@ sema_decl :: scope {
             case .needs_opt_init: {}
             case .not_const: {
                 ctx.contextWaitHit = savedWait;
-                if canDefer and !ctx.hasErr() {
+                if canDefer and !ctx.hasErr() and ctx.keptErrs.len == beforeKept {
                     ctx.deferredConstChecks.append(sema_ctx.DeferredConstCheck{
                         modId = modId,
                         scopeId = scopeId,
@@ -7539,7 +7816,7 @@ sema_decl :: scope {
                     });
                     return;
                 }
-                if ctx.hasErr() {
+                if ctx.hasErr() or ctx.keptErrs.len > beforeKept {
                     ctx.failedDecls.put(sema_ctx.SemaCtx.declKey(modId, nodeId), 1);
                     return;
                 }
@@ -7554,6 +7831,8 @@ sema_decl :: scope {
                 if !ctx.hasErr() {
                     if isArrayLiteral(ctx.treeOf(modId), valNodeId) {
                         ctx.setErrAt(modId, valNodeId, concat("constant '", concat(name, "' must be initialized by compile-time constant elements")));
+                        ctx.failedDecls.put(sema_ctx.SemaCtx.declKey(modId, nodeId), 2);
+                        return;
                     } else {
                         ctx.setErrAt(modId, valNodeId, concat("constant '", concat(name, "' must be initialized by a compile-time constant")));
                     }
@@ -7712,12 +7991,20 @@ sema_decl :: scope {
                     return;
                 }
                 if !sema_types.checkBindingNameAt(ctx, modId, cd.name_span, cd.name, cd.is_raw) { return; }
-                validateStorageAttrs(ctx, modId, scopeId, stmtN, cd.storage);
-                if ctx.hasErr() { return; }
-                if ta := cd.type_annotation {
-                    if !checkTypeExprWin64(ctx, modId, ta) { return; }
+                if !constHasStorage(cd) {
+                    validateStorageAttrs(ctx, modId, scopeId, stmtN, cd.storage);
+                    if ctx.hasErr() { return; }
                 }
-                if !checkTypeExprWin64(ctx, modId, cd.value) { return; }
+                if ta := cd.type_annotation {
+                    if !checkTypeExprWin64(ctx, modId, ta) {
+                        ctx.failedDecls.put(sema_ctx.SemaCtx.declKey(modId, stmtN), 1);
+                        return;
+                    }
+                }
+                if !checkTypeExprWin64(ctx, modId, cd.value) {
+                    ctx.failedDecls.put(sema_ctx.SemaCtx.declKey(modId, stmtN), 1);
+                    return;
+                }
                 if cd.is_export {
                     sym := cd.export_name ?? cd.name;
                     if !claimExportSymbol(ctx, modId, cd.name_span, cd.name, sym) { return; }
@@ -8080,8 +8367,6 @@ sema_decl :: scope {
             match tree.nodes.items[stmtN].data {
                 case .var_decl: |vdIdx| {
                     vd := tree.varDecls.items[vdIdx];
-                    validateStorageAttrs(ctx, modId, scopeId, stmtN, vd.storage);
-                    ctx.keepErr();
                     if ta := vd.type_annotation {
                         _ = checkTypeExprWin64(ctx, modId, ta);
                         ctx.keepErr();
