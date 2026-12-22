@@ -15,8 +15,8 @@
 // puts its stream on a lock-free list of the connection for that fiber to
 // see. A handler on the thread of the connection, of a `.pinned` core,
 // queues its DATA frames in the output of the connection itself, and the
-// connection wakes it by its fiber when bytes come. A RST_STREAM from the
-// peer cancels the handler of the stream.
+// connection hands off directly to its fiber when bytes come. A RST_STREAM
+// from the peer cancels the handler of the stream.
 // The frames, HPACK and flow control are those of h2.sx.
 @import "modules/std/core.sx";
 @import "modules/std/list.sx";
@@ -504,6 +504,11 @@ H2ServerConn :: struct {
     directInPending: i64 = 0;
     // Tier 1: the stream that holds a `directReserved` span at `out.len`.
     directReserve: ?*H2ServerStream = null;
+    // Tier 1: worker running `process` on the reactor fiber while direct
+    // local handoff is eligible, and true while `runDirect` is active inside
+    // `react` so `kickLocal` skips queueing a redundant flush hook.
+    directWorker: ?*evm.evented.Worker = null;
+    inReact: bool = false;
     // The streams whose output waits for a window or for room in `out`.
     blockedStreams: List(*H2ServerStream);
     pumping: List(*H2ServerStream);
@@ -620,7 +625,7 @@ H2ServerConn :: struct {
     // Tier 1, on the thread of the connection: puts `self` on the local
     // flush list of its worker loop with no atomic or refcount change.
     kickLocal :: (self: *H2ServerConn) {
-        if self.localFlushQueued { return; }
+        if self.inReact or self.localFlushQueued { return; }
         if k := self.opts.kickLocal {
             k(self.opts.kickCtx, self);
             return;
@@ -1277,6 +1282,19 @@ H2ServerConn :: struct {
         true
     }
 
+    // Tier 1: switches directly from the reactor fiber through local stream
+    // fibers queued during `process`, so their responses queue in `out`
+    // before `react` calls `write`.
+    runDirect :: (self: *H2ServerConn, w: *evm.evented.Worker) {
+        if w.directHead == null { return; }
+        saved := self.directWorker;
+        self.directWorker = null;
+        self.inReact = true;
+        evm.evented.runDirect(w);
+        self.inReact = false;
+        self.directWorker = saved;
+    }
+
     // Takes each whole frame in `inbuf`. On the reactor fiber of Tier 1 the
     // handler of a stream starts once the frame that made it ready is
     // taken, so a request that ends in the read is answered before the next
@@ -1295,6 +1313,13 @@ H2ServerConn :: struct {
         }
         w := evm.evented.currentWorker();
         onReactor := self.opts.kick != null and w != null and w.reactorFiber != null and w.current == w.reactorFiber;
+        if onReactor and w.local and w.directReturn == null { self.directWorker = w; }
+        defer {
+            if dw := self.directWorker {
+                self.directWorker = null;
+                if dw.directHead != null { evm.evented.flushDirectToFifo(dw); }
+            }
+        }
         while self.inbuf.len - self.inAt >= 9 {
             head := self.inbuf.items[self.inAt ..];
             length := h2Length(head);
@@ -1302,13 +1327,19 @@ H2ServerConn :: struct {
                 self.errorCode = H2_FRAME_SIZE_ERROR;
                 raise .Protocol;
             }
-            if head.len < 9 + length { return true; }
+            if head.len < 9 + length { break; }
             frame := h2Frame(head, length);
             self.inAt += 9 + length;
             try self.frame(frame);
             if onReactor and self.toStartAt < self.toStart.len {
+                if dw := self.directWorker {
+                    if dw.directHead != null { self.runDirect(dw); }
+                }
                 if !self.dispatch() { return false; }
             }
+        }
+        if dw := self.directWorker {
+            if dw.directHead != null { self.runDirect(dw); }
         }
         true
     }
@@ -1395,6 +1426,11 @@ H2ServerConn :: struct {
         }
         if s.started {
             if bytes.len > 0 {
+                if s.local and s.directIn.len > 0 {
+                    if dw := self.directWorker {
+                        if dw.directHead != null { self.runDirect(dw); }
+                    }
+                }
                 if s.local and s.directIn.len == 0 and s.inAt == s.inbox.len and s.inRing.w.load(.relaxed) == s.inRing.r.load(.relaxed) {
                     s.directIn = bytes;
                     self.directInPending += 1;
@@ -2534,6 +2570,10 @@ private attend :: ufcs (self: *H2ServerStream) {
 private bump :: ufcs (self: *H2ServerStream) {
     if self.parked {
         self.parked = false;
+        if dw := self.conn.directWorker {
+            _ = evm.evented.claimDirect(dw, self.fiber?!);
+            return;
+        }
         evm.evented.wakeBare(self.fiber?!);
         return;
     }

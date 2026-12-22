@@ -1773,3 +1773,359 @@ h2ResetRaces :: scope {
         close(*rig);
     }
 }
+
+h2DirectHandoff :: scope {
+    evm :: @import "modules/std/evented.sx";
+    ev  :: @import "modules/std/event.sx";
+    h2s :: @import "modules/std/http/h2_server.sx";
+
+    Trace :: struct {
+        buf: [16]u8 = ---;
+        len: i64 = 0;
+
+        push :: (self: *Trace, ch: u8) {
+            self.buf[self.len] = ch;
+            self.len += 1;
+        }
+
+        text :: (self: *Trace) -> string => string{ ptr = *self.buf[0], len = self.len };
+    }
+
+    @test("directSwitch runs a parked fiber ahead of the worker FIFO and keeps timeout and cancel") {
+        e : io.Evented = .{ threadLimit = 0 };
+        e.setup() catch { return test.expect(false, "io.Evented setup failed"); };
+        defer e.deinit();
+        push .{ io = *e } {
+            core := evm.evented.activeCore()?!;
+            w := evm.evented.currentWorker();
+            tr : Trace = .{};
+            ptr := *tr;
+
+            // Direct handoff runs ahead of a queued FIFO fiber.
+            fTarget : ?*evm.evented.Fiber = null;
+            pTarget := *fTarget;
+            sawDirect := false;
+            pSawDirect := *sawDirect;
+            g : io.Group = .{};
+            g.async(||_{ core, ptr, pTarget, pSawDirect } {
+                f := evm.evented.currentFiber(core)?!;
+                pTarget.* = f;
+                woken := evm.evented.parkBare(f, null) catch { return; };
+                if woken and evm.evented.currentWorker().directReturn != null { pSawDirect.* = true; }
+                ptr.push('D');
+                // Yielding mid-handoff returns control to directReturn cleanly.
+                io.sleep(.duration(.{ ns = 0 })) catch {};
+                ptr.push('Y');
+            });
+            while fTarget == null or fTarget?!.state.load(.relaxed) != evm.evented.PARKED_C {
+                io.sleep(.duration(.{ ns = 0 })) catch {};
+            }
+            g.async(||_{ ptr } { ptr.push('F'); });
+            try test.expect(w.runHead != null);
+            try test.expect(evm.evented.directSwitch(w, fTarget?!));
+            ptr.push('R');
+            g.await() catch {};
+            try test.expect(sawDirect);
+            try test.expectEqual(tr.text(), "DRFY");
+
+            // Deadline timeout wakes parkBare with woken == false.
+            timedOut := false;
+            pTimedOut := *timedOut;
+            g2 : io.Group = .{};
+            g2.async(||_{ core, pTimedOut } {
+                f := evm.evented.currentFiber(core)?!;
+                woken := evm.evented.parkBare(f, time.monoNs() + 15_000_000) catch { return; };
+                pTimedOut.* = !woken;
+            });
+            g2.await() catch {};
+            try test.expect(timedOut);
+
+            // Cancel raises Canceled while parked and after claimDirect before runDirect.
+            c1 := false;
+            pc1 := *c1;
+            f1 : ?*evm.evented.Fiber = null;
+            pf1 := *f1;
+            c2 := false;
+            pc2 := *c2;
+            f2 : ?*evm.evented.Fiber = null;
+            pf2 := *f2;
+            g3 : io.Group = .{};
+            g3.async(||_{ core, pc1, pf1 } {
+                f := evm.evented.currentFiber(core)?!;
+                pf1.* = f;
+                _ = evm.evented.parkBare(f, null) catch { pc1.* = true; return; };
+            });
+            g3.async(||_{ core, pc2, pf2 } {
+                f := evm.evented.currentFiber(core)?!;
+                pf2.* = f;
+                _ = evm.evented.parkBare(f, null) catch { pc2.* = true; return; };
+            });
+            while f1 == null or f1?!.state.load(.relaxed) != evm.evented.PARKED_C
+               or f2 == null or f2?!.state.load(.relaxed) != evm.evented.PARKED_C {
+                io.sleep(.duration(.{ ns = 0 })) catch {};
+            }
+            core.requestCancel(f1?!);
+            try test.expect(!evm.evented.claimDirect(w, f1?!));
+            try test.expect(evm.evented.claimDirect(w, f2?!));
+            core.requestCancel(f2?!);
+            evm.evented.runDirect(w);
+            g3.await() catch {};
+            try test.expect(c1);
+            try test.expect(c2);
+        }
+    }
+
+    ConnCtx :: struct {
+        h: *h2s.H2ServerConn = null;
+        w: *evm.evented.Worker = null;
+        hook: evm.evented.LoopHook = .{ fn = onHook };
+        op: ev.event.RingOp = .{};
+        tasks: io.Group = .{};
+        live: i64 = 0;
+        liveWord: u32 = 0;
+        directWakes: i64 = 0;
+        fifoWakes: i64 = 0;
+        deadlineHit: bool = false;
+        rstHit: bool = false;
+        dataThenRstHit: bool = false;
+    }
+
+    onReady :: (op: *ev.event.RingOp, res: i32, flags: u32) {
+        _ := res;
+        _ := flags;
+        cx : *ConnCtx = op.waiter;
+        if cx.h != null and !cx.h.dead.load(.relaxed) {
+            _ = cx.h.react(true);
+        }
+    }
+
+    onHook :: (ctx: *void) {
+        cx : *ConnCtx = ctx;
+        if cx.h != null and !cx.h.dead.load(.relaxed) {
+            _ = cx.h.write();
+        }
+    }
+
+    kick :: (ctx: usize, h: *h2s.H2ServerConn) {
+        _ := h;
+        cx : *ConnCtx = @reinterpret(*ConnCtx, ctx);
+        if cx.w != null { evm.evented.hookLocal(cx.w, *cx.hook); }
+    }
+
+    ended :: (ctx: usize, slot: i64, gen: i64) {
+        _ := ctx;
+        _ := slot;
+        _ := gen;
+    }
+
+    appendFrame :: (out: *List(u8), kind: i64, flags: i64, stream: i64, payload: []u8) {
+        head : [9]u8 = .[
+            (payload.len >> 16) as u8, (payload.len >> 8) as u8, payload.len as u8, kind as u8, flags as u8,
+            (stream >> 24) as u8, (stream >> 16) as u8, (stream >> 8) as u8, stream as u8,
+        ];
+        for b in head { out.append(b); }
+        for b in payload { out.append(b); }
+    }
+
+    writeAll :: (fd: i32, data: []u8) -> bool {
+        at := 0;
+        while at < data.len {
+            n := c.write(fd, *data.ptr[at], data.len - at);
+            if n <= 0 { return false; }
+            at += n;
+        }
+        true
+    }
+
+    readDataFrames :: (fd: i32, wantCount: i64) -> (string, !) {
+        out := StringBuilder.init();
+        seen := 0;
+        head : [9]u8 = ---;
+        while seen < wantCount {
+            at := 0;
+            while at < 9 {
+                n := c.read(fd, *head[at], 9 - at);
+                try test.expect(n > 0);
+                at += n;
+            }
+            len := (head[0] as i64 << 16) | (head[1] as i64 << 8) | head[2] as i64;
+            kind := head[3];
+            id := ((head[5] & 0x7f) as i64 << 24) | (head[6] as i64 << 16) | (head[7] as i64 << 8) | head[8] as i64;
+            payload := mem.alloc(context.allocator, u8, len);
+            defer mem.free(context.allocator, payload);
+            at = 0;
+            while at < len {
+                n := c.read(fd, *payload.ptr[at], len - at);
+                try test.expect(n > 0);
+                at += n;
+            }
+            if kind == 0 and len > 0 {
+                if out.bytes.len > 0 { out.write("|"); }
+                out.write(format("{}:{}", id, payload));
+                seen += 1;
+            }
+        }
+        out.finish()
+    }
+
+    @test("a local h2 stream hands off directly from the reactor and keeps timeout and cancel") {
+        pair : [2]i32 = .[0, 0];
+        try test.expectEqual(socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *pair[0]), 0);
+        peer := pair[0];
+        server := pair[1];
+        try test.expect(socket.setNonblocking(server));
+        try test.expect(socket.setIoTimeout(peer, 3000));
+
+        e : io.Evented = .{ threadLimit = 0 };
+        e.setup() catch { return test.expect(false, "io.Evented setup failed"); };
+        defer e.deinit();
+        push .{ io = *e } {
+            core := evm.evented.activeCore()?!;
+            cx : ConnCtx = .{};
+            pcx := *cx;
+            cx.w = evm.evented.currentWorker();
+            cx.hook.ctx = pcx;
+            handler := |req: *http.Request, resp: *http.Response|_{ pcx } {
+                s := req.stream?!;
+                if req.path == "/echo" {
+                    s.write(resp, "ok") catch { return; };
+                    while true {
+                        s.waitData() catch { return; };
+                        w := evm.evented.currentWorker();
+                        if w.directReturn == w.reactorFiber { pcx.directWakes += 1; } else { pcx.fifoWakes += 1; }
+                        bytes, ended := s.peek() catch { return; };
+                        if bytes.len > 0 {
+                            p := s.reserve(resp, bytes.len) catch { return; };
+                            @memcpy(p.ptr, bytes.ptr, bytes.len);
+                            s.consume(bytes.len);
+                            s.commit(resp) catch { return; };
+                        }
+                        if ended { return; }
+                    }
+                }
+                if req.path == "/timeout" {
+                    s.write(resp, "ok") catch { return; };
+                    s.setDeadline(time.monoNs() + 20_000_000);
+                    s.waitData() catch |err| {
+                        if err == .Deadline { pcx.deadlineHit = true; }
+                        return;
+                    };
+                }
+                if req.path == "/rst" {
+                    s.write(resp, "ok") catch { return; };
+                    s.waitData() catch |err| {
+                        if err == .Canceled { pcx.rstHit = true; }
+                        return;
+                    };
+                }
+                if req.path == "/data-rst" {
+                    s.write(resp, "ok") catch { return; };
+                    s.waitData() catch |err| {
+                        if err == .Canceled { pcx.dataThenRstHit = true; }
+                        return;
+                    };
+                }
+            };
+            hClosure := mem.closure(handler, context.allocator);
+            defer mem.free(context.allocator, hClosure);
+            opts : h2s.H2ServeOpts = .{
+                handler = hClosure, maxStreams = 16, idleTimeoutMs = null, writeTimeoutMs = null,
+                streamBody = true, maxBody = 65536, maxHeaderBlock = 65536, serverName = "t",
+                ended = ended, endedCtx = 0, slot = 0, gen = 0,
+                kick = kick, kickLocal = kick, kickCtx = @reinterpret(usize, pcx),
+                tasks = *cx.tasks, core = core, worker = 0,
+                live = *cx.live, liveWord = *cx.liveWord,
+            };
+            cx.h = h2s.H2ServerConn.open(context.allocator, server, null, opts, .[]);
+            cx.h.begin();
+            cx.op.waiter = pcx;
+            cx.op.handler = onReady;
+            try test.expect(evm.evented.watchReady(core, server, *cx.op));
+
+            PeerArg :: struct {
+                fd: i32;
+                done: u32 = 0;
+                result: string = "";
+                ok: bool = false;
+            }
+            peerFn :: (arg: *void) -> *void @abi(.c) {
+                pa : *PeerArg = arg;
+                defer {
+                    @atomicStore(u32, *pa.done, 1, .release);
+                    io.wakeWord(*pa.done);
+                }
+                buf : List(u8) = .{};
+                defer buf.deinit();
+                pre := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+                for b in pre { buf.append(b); }
+                appendFrame(*buf, 4, 0, 0, .[]);
+                openPath :: (out: *List(u8), id: i64, path: string) {
+                    blk := http.hpackEncode(.[
+                        .{ name = ":method", value = "POST" },
+                        .{ name = ":scheme", value = "http" },
+                        .{ name = ":path", value = path },
+                        .{ name = ":authority", value = "t" },
+                    ]);
+                    defer context.allocator.free(blk);
+                    appendFrame(out, 1, 4, id, blk);
+                }
+                openPath(*buf, 1, "/echo");
+                openPath(*buf, 3, "/echo");
+                openPath(*buf, 5, "/timeout");
+                openPath(*buf, 7, "/rst");
+                openPath(*buf, 9, "/data-rst");
+                if !writeAll(pa.fd, buf.items) { return null; }
+
+                // Wait for initial "ok" from all 5 streams so every handler is parked in parkBare.
+                _ = readDataFrames(pa.fd, 5) catch { return null; };
+
+                // Send DATA for stream 1, stream 3, and a second DATA for stream 1 in one write.
+                buf.clear();
+                appendFrame(*buf, 0, 0, 1, "one");
+                appendFrame(*buf, 0, 1, 3, "two");
+                appendFrame(*buf, 0, 1, 1, "three");
+                if !writeAll(pa.fd, buf.items) { return null; }
+                got := readDataFrames(pa.fd, 3) catch { return null; };
+
+                // Cancel stream 7 with RST_STREAM alone, and stream 9 with DATA + RST_STREAM in one write.
+                buf.clear();
+                rst : [4]u8 = .[0, 0, 0, 8];
+                appendFrame(*buf, 3, 0, 7, rst[..]);
+                appendFrame(*buf, 0, 0, 9, "drop");
+                appendFrame(*buf, 3, 0, 9, rst[..]);
+                if !writeAll(pa.fd, buf.items) { return null; }
+
+                pa.result = got;
+                pa.ok = true;
+                null
+            }
+            pa : PeerArg = .{ fd = peer };
+            th := try thread.Thread.spawn(peerFn, *pa);
+            while @atomicLoad(u32, *pa.done, .acquire) == 0 {
+                _ = context.io.futexWait(*pa.done, 0, .none) catch {};
+            }
+            th.join();
+            // Wait until the 20ms timeout stream and canceled streams finish.
+            deadline := time.monoNs() + 2_000_000_000;
+            while cx.live > 0 and time.monoNs() < deadline {
+                io.sleep(io.ms(5)) catch {};
+            }
+            _ = evm.evented.unwatchReady(core, server, *cx.op);
+            evm.evented.unhookLocal(cx.w, *cx.hook);
+            cx.h.stopping.store(true, .release);
+            cx.h.end();
+            cx.tasks.cancel();
+            cx.h.release();
+            c.close(peer);
+            c.close(server);
+
+            try test.expect(pa.ok);
+            try test.expectEqual(pa.result, "1:one|3:two|1:three");
+            try test.expectEqual(cx.directWakes, 3);
+            try test.expectEqual(cx.fifoWakes, 0);
+            try test.expect(cx.deadlineHit);
+            try test.expect(cx.rstHit);
+            try test.expect(cx.dataThenRstHit);
+        }
+    }
+}
