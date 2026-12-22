@@ -59,6 +59,7 @@ sema_stmt :: scope {
         swizzleLen: u8 = 0;
         swizzleField: string = "";
         isImmutable: bool = false;
+        isTemporary: bool = false;
         immReason: ?string = null;
         immName: ?string = null;
         immOrigin: ?sema_ctx.BindingOrigin = null;
@@ -560,6 +561,35 @@ sema_stmt :: scope {
     // Whether `nid` names storage: a variable, a dereference, or a field, an
     // index, a `@field` or a `?!` of storage. A local constant, a capture, a
     // call result and a swizzle of several lanes are values.
+    private exprNamesSliceStorage :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId) -> bool {
+        tree := ctx.treeOf(modId);
+        match tree.nodes.items[nid].data {
+            case .identifier: |idIdx| {
+                nm := tree.identifiers.items[idIdx].name;
+                if lv := ctx.lookupLocal(nm) {
+                    return !lv.isTemporary and lv.origin != .match_payload;
+                }
+                return true;
+            }
+            case .deref_expr: |_| return true;
+            case .field_access: |faIdx| {
+                fa := tree.fieldAccesses.items[faIdx];
+                if objTy := sema_call.inferTypeOfExpr(ctx, modId, scopeId, fa.object, *ctx.fnState.subst) {
+                    if ctx.irMod.types.kindOf(objTy) == .pointer { return true; }
+                }
+                return exprNamesSliceStorage(ctx, modId, scopeId, fa.object);
+            }
+            case .index_expr: |ixIdx| {
+                ix := tree.indexExprs.items[ixIdx];
+                if objTy := sema_call.inferTypeOfExpr(ctx, modId, scopeId, ix.object, *ctx.fnState.subst) {
+                    if ctx.irMod.types.kindOf(objTy) != .array { return true; }
+                }
+                return exprNamesSliceStorage(ctx, modId, scopeId, ix.object);
+            }
+            else: return false;
+        }
+    }
+
     private hasStorage :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, modId: u32, nid: ast.NodeId) -> bool {
         scopeId := ctx.fnState.scopeId;
         match tree.nodes.items[nid].data {
@@ -764,11 +794,12 @@ sema_stmt :: scope {
                             return Place{ kind = .mem_addr, addrRef = p, pointeeTy = lt, isImmutable = true, immName = nm, immOrigin = .by_ref_capture };
                         }
                         isImm := lv.isConst or lv.isImmutableCapture;
+                        isTemp := lv.isTemporary or lv.origin == .match_payload;
                         if isImm {
                             orig := if lv.origin != .mutable_local then lv.origin else if lv.isConst then sema_ctx.BindingOrigin.local_const else sema_ctx.BindingOrigin.for_element;
-                            return Place{ kind = .mem_addr, addrRef = p, pointeeTy = lt, isImmutable = true, immName = nm, immOrigin = orig };
+                            return Place{ kind = .mem_addr, addrRef = p, pointeeTy = lt, isImmutable = true, isTemporary = isTemp, immName = nm, immOrigin = orig };
                         }
-                        return Place{ kind = .mem_addr, addrRef = p, pointeeTy = lt };
+                        return Place{ kind = .mem_addr, addrRef = p, pointeeTy = lt, isTemporary = isTemp };
                     }
                     if lv.valRef != null and (lv.isConst or lv.isImmutableCapture) {
                         orig := if lv.origin != .mutable_local then lv.origin else if lv.isConst then sema_ctx.BindingOrigin.local_const else sema_ctx.BindingOrigin.for_element;
@@ -1310,6 +1341,7 @@ sema_stmt :: scope {
                 baseTy : u32 = ir_types.TYPE_VOID;
                 haveBase := false;
                 idxImm := false;
+                idxTemp := false;
                 idxImmReason : ?string = null;
                 idxImmName : ?string = null;
                 idxImmOrigin : ?sema_ctx.BindingOrigin = null;
@@ -1342,6 +1374,7 @@ sema_stmt :: scope {
                             baseRef = pPl.addrRef;
                             baseTy = ctx.irMod.types.pointerTo(pPl.pointeeTy);
                             idxImm = pPl.isImmutable;
+                            idxTemp = pPl.isTemporary;
                             idxImmReason = pPl.immReason;
                             idxImmName = pPl.immName;
                             idxImmOrigin = pPl.immOrigin;
@@ -1428,7 +1461,32 @@ sema_stmt :: scope {
                         immIsMember = idxImm,
                     };
                 }
-                idxVal := sema_expr.lowerExpr(ctx, ix.index, null) ?? return null;
+                idxVal := sema_expr.lowerExpr(ctx, ix.index, null) ?? {
+                    if ctx.keepingBody() and !forStore {
+                        bk2 := ctx.irMod.types.kindOf(baseTy);
+                        elTy2 : ?u32 = null;
+                        if bk2 == .slice or bk2 == .array or bk2 == .many_pointer {
+                            elTy2 = ctx.irMod.types.types.items[baseTy].elemTy;
+                        } else if bk2 == .pointer {
+                            pt2 := ctx.irMod.types.types.items[baseTy].elemTy;
+                            pk2 := ctx.irMod.types.kindOf(pt2);
+                            if pk2 == .array or pk2 == .slice {
+                                elTy2 = ctx.irMod.types.types.items[pt2].elemTy;
+                            }
+                        }
+                        if et2 := elTy2 {
+                            if ctx.fnState.poisonHit {
+                                ctx.errMsg = null;
+                                ctx.fnState.poisonHit = false;
+                            } else {
+                                ctx.keepErr();
+                            }
+                            pEl2 := ctx.irMod.types.pointerTo(et2);
+                            return Place{ kind = .mem_addr, addrRef = ctx.builder.constNull(pEl2), pointeeTy = et2, isImmutable = idxImm, isTemporary = idxTemp or ovIsTempArray, immReason = idxImmReason, immName = idxImmName, immOrigin = idxImmOrigin, immIsMember = idxImm };
+                        }
+                    }
+                    return null;
+                };
                 if idxVal.diverged { return null; }
                 idxCoerced := sema_coerce.emitExplicitCast(ctx, idxVal, ir_types.TYPE_I64, modId, ix.index) ?? return null;
 
@@ -1458,7 +1516,7 @@ sema_stmt :: scope {
                         return Place{ kind = .pack_val, valRef = ev, pointeeTy = elTy, packName = pnm };
                     }
                 }
-                return Place{ kind = .mem_addr, addrRef = gep, pointeeTy = elTy, isImmutable = idxImm, immReason = idxImmReason, immName = idxImmName, immOrigin = idxImmOrigin, immIsMember = idxImm };
+                return Place{ kind = .mem_addr, addrRef = gep, pointeeTy = elTy, isImmutable = idxImm, isTemporary = idxTemp or ovIsTempArray, immReason = idxImmReason, immName = idxImmName, immOrigin = idxImmOrigin, immIsMember = idxImm };
             }
             case .call: |idx| {
                 ca := tree.calls.items[idx];
@@ -2166,7 +2224,8 @@ sema_stmt :: scope {
                         else: {}
                     }
                 }
-                ctx.addLocal(sema_ctx.LocalVar{ name = cd.name, ty = finalTy, ptrRef = slot, isConst = true, isUntypedString = isUntypedStr, isUntypedFloat = isUntypedFlt, origin = .local_const, errCalleeFid = ev.calleeFid, errCalleeGroup = ev.calleeGroup, comptimeVal = storedCv, constInit = constInit, writtenIn = ctx.writerRegion() });
+                constIsTemp := !exprNamesSliceStorage(ctx, modId, scopeId, cd.value);
+                ctx.addLocal(sema_ctx.LocalVar{ name = cd.name, ty = finalTy, ptrRef = slot, isConst = true, isTemporary = constIsTemp, isUntypedString = isUntypedStr, isUntypedFloat = isUntypedFlt, origin = .local_const, errCalleeFid = ev.calleeFid, errCalleeGroup = ev.calleeGroup, comptimeVal = storedCv, constInit = constInit, writtenIn = ctx.writerRegion() });
             }
             case .fn_decl: |idx| {
                 fd := tree.fnDecls.items[idx];
@@ -2346,7 +2405,14 @@ sema_stmt :: scope {
                     if tgtTy := tgtTyOpt {
                         rhs := sema_expr.lowerExpr(ctx, asg.value, tgtTy) ?? return;
                         if rhs.diverged or ctx.builder.isDead() { return; }
-                        pl := lowerStorePlace(ctx, modId, asg.target) ?? return;
+                        pl := lowerStorePlace(ctx, modId, asg.target) ?? {
+                        if ctx.fnState.poisonHit and ctx.keepingBody() {
+                            ctx.errMsg = null;
+                            ctx.fnState.poisonHit = false;
+                            _ = sema_expr.lowerExpr(ctx, asg.value, null);
+                        }
+                        return;
+                    };
                         ctx.clearAddrTakenProofs();
                         asgErrNid := asg.value;
                     if pl.kind == .objc_property {
@@ -2361,7 +2427,14 @@ sema_stmt :: scope {
                     writePlace(ctx, pl, rhs, modId, asgErrNid, assignSiteForTarget(tree, asg.target, false), asg.target);
                         return;
                     }
-                    pl := lowerStorePlace(ctx, modId, asg.target) ?? return;
+                    pl := lowerStorePlace(ctx, modId, asg.target) ?? {
+                        if ctx.fnState.poisonHit and ctx.keepingBody() {
+                            ctx.errMsg = null;
+                            ctx.fnState.poisonHit = false;
+                            _ = sema_expr.lowerExpr(ctx, asg.value, null);
+                        }
+                        return;
+                    };
                     if pl.kind == .discard {
                         ev := sema_expr.lowerExpr(ctx, asg.value, null) ?? return;
                         if ctx.irMod.types.kindOf(ev.ty) == .failable {
@@ -2956,6 +3029,7 @@ sema_stmt :: scope {
             baseRef: u32 = 0;
             elemTy: u32 = ir_types.TYPE_I64;
             lenRef: u32 = 0;
+            isTempColl: bool = false;
         }
 
         iters := List(IterState).withCapacity(nIter);
@@ -3004,12 +3078,15 @@ sema_stmt :: scope {
                     case .identifier: |idIdx| { narrowedColl = ctx.isProvenPresent(tree.identifiers.items[idIdx].name); }
                     else: {}
                 }
+                wrappedStructTy : ?u32 = null;
+                collIsTemp := false;
                 if narrowedColl {
                     collVal = sema_expr.lowerExpr(ctx, it.expr, null) ?? return;
                     if collVal.diverged or ctx.builder.isDead() { return; }
                     nk := ctx.irMod.types.kindOf(collVal.ty);
                     if a := collVal.addrRef {
                         if (nk == .array or nk == .struct_ty) and !collVal.isImmutable {
+                            if nk == .struct_ty { wrappedStructTy = collVal.ty; }
                             collVal = sema_ctx.ExprVal{ ref = a, ty = ctx.irMod.types.pointerTo(collVal.ty), addrRef = a };
                         }
                     }
@@ -3017,7 +3094,9 @@ sema_stmt :: scope {
                 } else if pl := lowerReadPlace(ctx, it.expr) {
                     if pl.kind == .mem_addr {
                         pk := ctx.irMod.types.kindOf(pl.pointeeTy);
+                        collIsTemp = pl.isTemporary;
                         if (pk == .array or pk == .struct_ty) and !pl.isImmutable {
+                            if pk == .struct_ty { wrappedStructTy = pl.pointeeTy; }
                             collVal = sema_ctx.ExprVal{ ref = pl.addrRef, ty = ctx.irMod.types.pointerTo(pl.pointeeTy), addrRef = pl.addrRef };
                         } else {
                             collVal = readPlace(ctx, pl) ?? return;
@@ -3032,6 +3111,7 @@ sema_stmt :: scope {
                     if ctx.hasErr() { return; }
                     collVal = sema_expr.lowerExpr(ctx, it.expr, null) ?? return;
                     if collVal.diverged or ctx.builder.isDead() { return; }
+                    collIsTemp = !exprNamesSliceStorage(ctx, modId, scopeId, it.expr);
                 }
 
                 cTy := collVal.ty;
@@ -3081,6 +3161,7 @@ sema_stmt :: scope {
                         baseRef = cRef,
                         elemTy = elTy,
                         lenRef = lenR,
+                        isTempColl = collIsTemp,
                     });
                 } else if ck == .array {
                     elTy := ctx.irMod.types.types.items[cTy].elemTy;
@@ -3094,9 +3175,11 @@ sema_stmt :: scope {
                         baseRef = slot,
                         elemTy = elTy,
                         lenRef = lenR,
+                        isTempColl = collIsTemp or !exprNamesSliceStorage(ctx, modId, scopeId, it.expr),
                     });
                 } else {
-                    ctx.setErrAt(modId, it.expr, concat("cannot iterate a value of type '", concat(ctx.irMod.types.formatTypeName(cTy), "'")));
+                    diagTy := wrappedStructTy ?? cTy;
+                    ctx.setErrAt(modId, it.expr, concat("cannot iterate a value of type '", concat(ctx.irMod.types.formatTypeName(diagTy), "'")));
                     return;
                 }
             }
@@ -3193,7 +3276,7 @@ sema_stmt :: scope {
                     ev := ctx.builder.load(st.elemTy, gep);
                     slot := ctx.builder.alloca(st.elemTy);
                     ctx.builder.store(slot, ev, st.elemTy);
-                    ctx.addLocal(sema_ctx.LocalVar{ name = cap.name, ty = st.elemTy, ptrRef = slot, isImmutableCapture = true, origin = .for_element });
+                    ctx.addLocal(sema_ctx.LocalVar{ name = cap.name, ty = st.elemTy, ptrRef = slot, isImmutableCapture = true, isTemporary = st.isTempColl, origin = .for_element });
                 }
             }
             ci += 1;
