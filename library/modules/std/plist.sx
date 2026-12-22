@@ -1,0 +1,684 @@
+// =====================================================================
+// plist.sx — Apple property lists, reader + writer, over std/xml.sx.
+//
+// The surface is json.sx's. Two ways in and out of a document:
+//
+//   * The VALUE MODEL, `plist.Value`: `plist.parse(src)` builds one,
+//     `plist.stringify(v)` and `Writer.write(v)` emit one.
+//   * TYPED: `plist.stringify(v)` streams any sx value straight to text, and
+//     `plist.parse(T, src)` streams text straight into a `T`.
+//
+//     info := try plist.parse(src);
+//     name := info.dict.string("CFBundleName");
+//
+//     Info :: struct { CFBundleName: string; UIDeviceFamily: []i64; }
+//     typed := try plist.parse(Info, src);
+//
+// A dictionary keeps the order of its keys, as a json.Object does. An
+// integer is an i64, a date a `plist.Date`, data a `plist.Data`.
+//
+// TYPED VALUES map by their type:
+//
+//     bool                 <true/> / <false/>
+//     integers, floats     <integer>, <real>
+//     string, [:0]u8       <string>
+//     ?U                   the U; a null struct field is left out
+//     [N]U, []U, List(U)   <array>
+//     struct               a <dict> of its fields, in declaration order
+//     enum                 a payload-free variant's name, as a <string>
+//     plist.Date           <date>
+//     plist.Data           <data>; a bare []u8 is a string
+//     Value, Dict          the tree
+//
+// A type that conforms to `plist.ToPlist` or `plist.FromPlist` writes or
+// reads itself instead. `plist.parse(T, src)` starts from `@default`, so a
+// field the document leaves out keeps its default; a key no field names is
+// skipped, or raises `UnknownField` under `.{ unknownFields = .fail }`.
+//
+// It reads and writes the XML format. A binary property list raises
+// `ParseError.Binary`.
+// =====================================================================
+@import "modules/std.sx";
+
+plist :: scope {
+    @import "modules/std.sx";
+    private core :: @import "modules/std/core.sx";
+    @import "modules/std/strconv.sx";
+    private decimal :: @import "modules/std/internal/decimal.sx";
+
+    // The writer's failures: xml's, a date outside the years 0 to 9999, and
+    // a value with no form here, an enum tag no variant names or a null
+    // outside a struct.
+    Error :: xml.Error | error { BadDate; Unrepresentable };
+
+    UnknownFieldPolicy :: enum { ignore; fail; }
+
+    // How a typed read treats the document.
+    Options :: struct {
+        unknownFields: UnknownFieldPolicy = .ignore;
+    }
+
+    ToPlist :: constraint {
+        toPlist :: (self: *Self, w: *Writer) -> !Error;
+    }
+
+    // `tag` is the start tag of the value, already read; the conformer reads
+    // through its end. `self` is uninitialized where the parser makes the
+    // value.
+    FromPlist :: constraint {
+        fromPlist :: (self: *Self, p: *Parser, tag: xml.Tag, opt: Options) -> !ParseError;
+    }
+
+    // ── Value model ──────────────────────────────────────────────────────
+
+    // An instant, in whole seconds since 1970 UTC.
+    Date :: struct { secs: i64; }
+
+    Data :: struct { bytes: []u8; }
+
+    Value :: enum {
+        bool: bool;
+        int: i64;
+        float: f64;
+        str: string;
+        date: Date;
+        data: Data;
+        array: List(Value);
+        dict: Dict;
+    }
+
+    Member :: struct {
+        key: string;
+        val: Value;
+    }
+
+    // (key, value) pairs in insertion order.
+    Dict :: struct {
+        items: List(Member) = .{};
+
+        len :: (self: *Dict) -> i64 @get => self.items.len;
+
+        // Appends a pair; a repeated key is kept twice, as json's `put` does.
+        put :: (self: *Dict, key: string, v: Value) {
+            self.items.append(Member{ key = key, val = v });
+        }
+
+        // Replaces the first value of `key`, or appends the pair.
+        set :: (self: *Dict, key: string, v: Value) {
+            for i in 0..self.items.len {
+                if self.items.items[i].key == key {
+                    self.items.items[i].val = v;
+                    return;
+                }
+            }
+            self.put(key, v);
+        }
+
+        // The first value of `key`.
+        get :: (self: *Dict, key: string) -> ?Value {
+            for m in self.items.items { if m.key == key { return m.val; } }
+            null
+        }
+
+        // The value of `key` when it is of the kind named.
+        string :: (self: *Dict, key: string) -> ?string {
+            v := self.get(key) ?? { return null; };
+            match v { case .str: |s| { return s; } else: { return null; } }
+        }
+
+        array :: (self: *Dict, key: string) -> ?List(Value) {
+            v := self.get(key) ?? { return null; };
+            match v { case .array: |a| { return a; } else: { return null; } }
+        }
+
+        dict :: (self: *Dict, key: string) -> ?Dict {
+            v := self.get(key) ?? { return null; };
+            match v { case .dict: |d| { return d; } else: { return null; } }
+        }
+    }
+
+    // ── Writer ───────────────────────────────────────────────────────────
+
+    // One property list, emitted into a caller's `core.Writer`, indented by
+    // four spaces.
+    Writer :: struct {
+        out: xml.Writer;
+
+        init :: (out: core.Writer) -> Writer => .{ out = xml.Writer.init(out, "    ") };
+
+        deinit :: (self: *Writer) { self.out.deinit(); }
+
+        // `v` as a complete document.
+        write :: (self: *Writer, v: $T) -> !Error {
+            self.out.declaration();
+            self.out.documentType("plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"");
+            // Outside the xml writer, which keeps the root value unindented.
+            self.out.out.write("<plist version=\"1.0\">\n");
+            try self.value(v);
+            self.out.out.write("</plist>\n");
+            self.out.out.flush();
+            return;
+        }
+
+        value :: (self: *Writer, v: $T) -> !Error {
+            // The tree goes by its type, not through a conformance, which the
+            // compile-time evaluator does not call.
+            inline if @typeEq(T, Value) {
+                try self.tree(v);
+            } else if @typeEq(T, Dict) {
+                try self.dict(v);
+            } else if T is ToPlist {
+                conformer := v;
+                try conformer.toPlist(self);
+            } else {
+                inline match T {
+                    case bool: {
+                        try self.out.start(if v then "true" else "false");
+                        self.out.end();
+                    }
+                    case int: {
+                        buf : [24]u8 = ---;
+                        try self.out.leaf("integer", strconv.formatInt(buf[..], v) ?? { raise .Unrepresentable; });
+                    }
+                    case float: {
+                        t : decimal.FloatText = ---;
+                        decimal.text(*t, v as f64, false);
+                        try self.out.leaf("real", t.bytes[..t.len]);
+                    }
+                    case string: try self.out.leaf("string", v);
+                    case [:0]u8: try self.out.leaf("string", v);
+                    case optional: {
+                        if present := v { try self.value(present); } else { raise .Unrepresentable; }
+                    }
+                    case array:  try self.elements(v[..]);
+                    case slice:  try self.elements(v);
+                    case struct: try self.fields(v);
+                    case enum:   try self.variant(v);
+                    else:        @error("plist: this type has no property list form; implement plist.ToPlist for it");
+                }
+            }
+            return;
+        }
+
+        tree :: (self: *Writer, v: Value) -> !Error {
+            match v {
+                case .bool:  |b| try self.value(b);
+                case .int:   |n| try self.value(n);
+                case .float: |f| try self.value(f);
+                case .str:   |s| try self.value(s);
+                case .date:  |d| try self.date(d);
+                case .data:  |d| try self.data(d);
+                case .array: |a| try self.elements(a.items);
+                case .dict:  |d| try self.dict(d);
+            }
+            return;
+        }
+
+        data :: (self: *Writer, d: Data) -> !Error {
+            coded := encoding.encodeBase64(d.bytes);
+            defer mem.free(context.allocator, coded);
+            try self.out.leaf("data", coded);
+            return;
+        }
+
+        date :: (self: *Writer, d: Date) -> !Error {
+            buf : [DATE_LEN]u8 = ---;
+            try self.out.leaf("date", dateText(d, buf[..]) ?? { raise .BadDate; });
+            return;
+        }
+
+        elements :: (self: *Writer, items: []$U) -> !Error {
+            try self.out.start("array");
+            for item in items { try self.value(item); }
+            self.out.end();
+            return;
+        }
+
+        fields :: (self: *Writer, v: $T) -> !Error {
+            try self.out.start("dict");
+            inline for f in @typeInfo(T).struct.fields {
+                inline if f.type is optional {
+                    if present := @field(v, f.index) {
+                        try self.out.leaf("key", f.name);
+                        try self.value(present);
+                    }
+                } else {
+                    try self.out.leaf("key", f.name);
+                    try self.value(@field(v, f.index));
+                }
+            }
+            self.out.end();
+            return;
+        }
+
+        variant :: (self: *Writer, v: $T) -> !Error {
+            inline if @isFlags(T) { @error("plist: a flags enum has no property list form; implement plist.ToPlist for it"); }
+            inline for f in @typeInfo(T).enum.fields {
+                inline if !@typeEq(f.payload, void) { @error("plist: an enum with a payload has no property list form; implement plist.ToPlist for it"); }
+                if @tag(v) as i64 == f.value {
+                    try self.out.leaf("string", f.name);
+                    return;
+                }
+            }
+            raise .Unrepresentable;
+        }
+
+        dict :: (self: *Writer, d: Dict) -> !Error {
+            try self.out.start("dict");
+            for m in d.items.items {
+                try self.out.leaf("key", m.key);
+                try self.value(m.val);
+            }
+            self.out.end();
+            return;
+        }
+    }
+
+    // `v` as a property list, owned, from context.allocator.
+    stringify :: (v: $T) -> (string, !Error) {
+        sb := StringBuilder.init();
+        w := Writer.init(sb);
+        defer w.deinit();
+        w.write(v) catch |e| {
+            mem.free(sb.alloc, sb.finish());
+            raise e;
+        };
+        return sb.finish();
+    }
+
+    // ── Reader ───────────────────────────────────────────────────────────
+    //
+    // Every malformed input raises. A string with nothing to decode is a
+    // SLICE of `src`; everything else is owned by the `context.allocator`
+    // current at the call, as with `json.parse`: parse under an Arena.
+
+    ParseError :: xml.ParseError | error {
+        Binary;
+        BadNumber;
+        BadDate;
+        BadData;
+        UnknownField;
+        TypeMismatch;
+        NumberOutOfRange;
+        LengthMismatch;
+        UnknownVariant;
+    };
+
+    Parser :: struct {
+        xml: xml.Parser;
+
+        // The next value's start tag, or null at the end of the element
+        // around it.
+        nextTag :: (self: *Parser) -> (?xml.Tag, !ParseError) {
+            match try self.xml.nextTag() {
+                case .start: |t| { return t; }
+                case .end: { return null; }
+                else: { raise .UnexpectedToken; }
+            }
+        }
+
+        // A dictionary's next key, or null at its end.
+        key :: (self: *Parser) -> (?string, !ParseError) {
+            tag := try self.nextTag() ?? { return null; };
+            if tag.name != "key" { raise .UnexpectedToken; }
+            return try self.leaf();
+        }
+
+        // The start tag of the value a key names.
+        member :: (self: *Parser) -> (xml.Tag, !ParseError) {
+            return try self.nextTag() ?? { raise .UnexpectedToken; };
+        }
+
+        // The text of the element just started, past its end.
+        leaf :: (self: *Parser) -> (string, !ParseError) {
+            match try self.xml.next() {
+                case .end: { return ""; }
+                case .text: |s| {
+                    match try self.xml.next() {
+                        case .end: { return s; }
+                        else: { raise .UnexpectedToken; }
+                    }
+                }
+                else: { raise .UnexpectedToken; }
+            }
+        }
+
+        // The integer the element just started spells, as a `T`: decimal, or
+        // hexadecimal after `0x`.
+        integer :: (self: *Parser, $T: Type) -> (T, !ParseError) {
+            said := trimmed(try self.leaf());
+            neg := said.len > 0 and said[0] == '-';
+            digits := if neg or (said.len > 0 and said[0] == '+') then said[1..] else said;
+            hex := digits.len > 2 and digits[0] == '0' and (digits[1] | 32) == 'x';
+            if hex { digits = digits[2..]; }
+            if digits.len == 0 { raise .BadNumber; }
+            mag : u64 = 0;
+            base : u64 = if hex then 16 else 10;
+            for ch in digits {
+                d := (encoding.hexValue(ch) ?? { raise .BadNumber; }) as u64;
+                if d >= base { raise .BadNumber; }
+                if mag > (u64.max - d) / base { raise .NumberOutOfRange; }
+                mag = mag * base + d;
+            }
+            limit := T.max as u64;
+            if !neg {
+                if mag > limit { raise .NumberOutOfRange; }
+                return mag as T;
+            }
+            inline if T is unsigned {
+                if mag != 0 { raise .NumberOutOfRange; }
+                return 0;
+            } else {
+                if mag > limit + 1 { raise .NumberOutOfRange; }
+                if mag == limit + 1 { return T.min; }
+                return (0 - mag as i64) as T;
+            }
+        }
+
+        real :: (self: *Parser) -> (f64, !ParseError) {
+            return strconv.parseFloat(f64, trimmed(try self.leaf())) catch { raise .BadNumber; };
+        }
+
+        date :: (self: *Parser) -> (Date, !ParseError) {
+            return dateOf(trimmed(try self.leaf())) ?? { raise .BadDate; };
+        }
+
+        data :: (self: *Parser) -> (Data, !ParseError) {
+            said := try self.leaf();
+            packed := StringBuilder.init();
+            for ch, i in said, 0.. { if !xml.isSpace(ch) { packed.write(said[i..i + 1]); } }
+            coded := packed.finish();
+            defer mem.free(packed.alloc, coded);
+            return Data{ bytes = encoding.decodeBase64(coded) ?? { raise .BadData; } };
+        }
+
+        // Past the end of the value `tag` starts.
+        skip :: (self: *Parser, tag: xml.Tag) -> !ParseError {
+            _ = try self.value(tag);
+            return;
+        }
+
+        // The value `tag` starts.
+        value :: (self: *Parser, tag: xml.Tag) -> (Value, !ParseError) {
+            if tag.name == "dict" { return .dict(try self.dict()); }
+            if tag.name == "array" {
+                items : List(Value) = .{};
+                while t := try self.nextTag() { items.append(try self.value(t)); }
+                return .array(items);
+            }
+            if tag.name == "string" { return .str(try self.leaf()); }
+            if tag.name == "integer" { return .int(try self.integer(i64)); }
+            if tag.name == "real" { return .float(try self.real()); }
+            if tag.name == "date" { return .date(try self.date()); }
+            if tag.name == "data" { return .data(try self.data()); }
+            if tag.name == "true" or tag.name == "false" { return .bool(try self.truth(tag)); }
+            raise .UnexpectedToken;
+        }
+
+        truth :: (self: *Parser, tag: xml.Tag) -> (bool, !ParseError) {
+            if try self.nextTag() != null { raise .UnexpectedToken; }
+            return tag.name == "true";
+        }
+
+        // The members of the dictionary just started, past its end.
+        dict :: (self: *Parser) -> (Dict, !ParseError) {
+            d : Dict = .{};
+            while k := try self.key() { d.put(k, try self.value(try self.member())); }
+            return d;
+        }
+
+        // A `U` made as `parse` makes its result.
+        readNew :: (self: *Parser, $U: Type, tag: xml.Tag, opt: Options) -> (U, !ParseError) {
+            made : U = ---;
+            seedRead(*made);
+            try self.readInto(*made, tag, opt);
+            return made;
+        }
+
+        // Reads the value `tag` starts into `out`, by `T` as the module header
+        // maps it.
+        readInto :: (self: *Parser, out: *$T, tag: xml.Tag, opt: Options = .{}) -> !ParseError {
+            inline if @typeEq(T, Value) {
+                out.* = try self.value(tag);
+            } else if @typeEq(T, Dict) {
+                try expect(tag, "dict");
+                out.* = try self.dict();
+            } else if T is FromPlist {
+                try out.fromPlist(self, tag, opt);
+            } else {
+                inline match T {
+                    case bool: {
+                        if tag.name != "true" and tag.name != "false" { raise .TypeMismatch; }
+                        out.* = try self.truth(tag);
+                    }
+                    case int: {
+                        try expect(tag, "integer");
+                        out.* = try self.integer(T);
+                    }
+                    case float: {
+                        if tag.name != "integer" { try expect(tag, "real"); }
+                        out.* = try self.real() as T;
+                    }
+                    case string: {
+                        try expect(tag, "string");
+                        out.* = try self.leaf();
+                    }
+                    case [:0]u8: {
+                        try expect(tag, "string");
+                        out.* = mem.cloneZ(context.allocator, try self.leaf());
+                    }
+                    case optional: try self.readOptional(out, tag, opt);
+                    case array: {
+                        try expect(tag, "array");
+                        n := 0;
+                        while t := try self.nextTag() {
+                            if n == out.len { raise .LengthMismatch; }
+                            try self.readInto(*out.*[n], t, opt);
+                            n += 1;
+                        }
+                        if n != out.len { raise .LengthMismatch; }
+                    }
+                    case slice: try self.readSlice(out, tag, opt);
+                    case struct: {
+                        try expect(tag, "dict");
+                        while k := try self.key() {
+                            t := try self.member();
+                            known := false;
+                            inline for f in @typeInfo(T).struct.fields {
+                                if !known and k == f.name {
+                                    known = true;
+                                    try self.readInto(*@field(out.*, f.index), t, opt);
+                                }
+                            }
+                            if !known {
+                                if opt.unknownFields == .fail { raise .UnknownField; }
+                                try self.skip(t);
+                            }
+                        }
+                    }
+                    case enum: {
+                        inline if @isFlags(T) { @error("plist: a flags enum has no property list reading; implement plist.FromPlist for it"); }
+                        try expect(tag, "string");
+                        name := try self.leaf();
+                        known := false;
+                        inline for f, i in @typeInfo(T).enum.fields, 0.. {
+                            inline if !@typeEq(f.payload, void) { @error("plist: an enum with a payload has no property list reading; implement plist.FromPlist for it"); }
+                            if name == f.name {
+                                out.* = @variant(T, i, {});
+                                known = true;
+                            }
+                        }
+                        if !known { raise .UnknownVariant; }
+                    }
+                    else: @error("plist: this type has no property list reading; implement plist.FromPlist for it");
+                }
+            }
+            return;
+        }
+
+        readOptional :: (self: *Parser, out: *?$U, tag: xml.Tag, opt: Options) -> !ParseError {
+            out.* = try self.readNew(U, tag, opt);
+            return;
+        }
+
+        readSlice :: (self: *Parser, out: *[]$U, tag: xml.Tag, opt: Options) -> !ParseError {
+            list : List(U) = .{};
+            try list.fromPlist(self, tag, opt);
+            out.* = list.items;
+            return;
+        }
+    }
+
+    impl ToPlist for Date {
+        toPlist :: (self: *Date, w: *Writer) -> !Error {
+            try w.date(self.*);
+            return;
+        }
+    }
+
+    impl FromPlist for Date {
+        fromPlist :: (self: *Date, p: *Parser, tag: xml.Tag, opt: Options) -> !ParseError {
+            try expect(tag, "date");
+            self.* = try p.date();
+            return;
+        }
+    }
+
+    impl ToPlist for Data {
+        toPlist :: (self: *Data, w: *Writer) -> !Error {
+            try w.data(self.*);
+            return;
+        }
+    }
+
+    impl FromPlist for Data {
+        fromPlist :: (self: *Data, p: *Parser, tag: xml.Tag, opt: Options) -> !ParseError {
+            try expect(tag, "data");
+            self.* = try p.data();
+            return;
+        }
+    }
+
+    impl ToPlist for List($U) {
+        toPlist :: (self: *List(U), w: *Writer) -> !Error {
+            try w.elements(self.items);
+            return;
+        }
+    }
+
+    impl FromPlist for List($U) {
+        fromPlist :: (self: *List(U), p: *Parser, tag: xml.Tag, opt: Options) -> !ParseError {
+            self.* = .{};
+            try expect(tag, "array");
+            while t := try p.nextTag() { self.append(try p.readNew(U, t, opt)); }
+            return;
+        }
+    }
+
+    // What a read fills in, as json's `seedRead` gives it.
+    private seedRead :: (out: *$T) {
+        inline if T is array {
+            for i in 0..out.len { seedRead(*out.*[i]); }
+        } else if !(T is FromPlist or T is enum) {
+            out.* = @default;
+        }
+    }
+
+    private expect :: (tag: xml.Tag, name: string) -> !ParseError {
+        if tag.name != name { raise .TypeMismatch; }
+        return;
+    }
+
+    // The property list `src` as a `T`, the value model when `T` is left out.
+    parse :: ($T: Type = Value, src: string, opt: Options = .{}) -> (T, !ParseError) {
+        if src.len >= 6 and src[..6] == "bplist" { raise .Binary; }
+        p := Parser{ xml = xml.Parser{ src = src } };
+        defer p.xml.deinit();
+        root := try p.member();
+        if root.name != "plist" { raise .UnexpectedToken; }
+        out := try p.readNew(T, try p.member(), opt);
+        if try p.nextTag() != null { raise .UnexpectedToken; }
+        match try p.xml.next() {
+            case .done: {}
+            else: { raise .TrailingGarbage; }
+        }
+        return out;
+    }
+
+    private trimmed :: (s: string) -> string {
+        from := 0;
+        end := s.len;
+        while from < end and xml.isSpace(s[from]) { from += 1; }
+        while end > from and xml.isSpace(s[end - 1]) { end -= 1; }
+        s[from..end]
+    }
+
+    // ── Dates ────────────────────────────────────────────────────────────
+
+    // `2026-12-22T08:00:00Z`
+    private DATE_LEN :: 20;
+    private DAY :: 86400;
+
+    // The number `s` spells in decimal digits alone.
+    private digitsOf :: (s: string) -> ?i64 {
+        n := 0;
+        for ch in s {
+            if ch < '0' or ch > '9' { return null; }
+            n = n * 10 + (ch - '0');
+        }
+        n
+    }
+
+    private dateOf :: (s: string) -> ?Date {
+        if s.len != DATE_LEN or s[4] != '-' or s[7] != '-' or s[10] != 'T' or s[13] != ':' or s[16] != ':' or s[19] != 'Z' { return null; }
+        year := digitsOf(s[0..4]) ?? { return null; };
+        month := digitsOf(s[5..7]) ?? { return null; };
+        day := digitsOf(s[8..10]) ?? { return null; };
+        hour := digitsOf(s[11..13]) ?? { return null; };
+        minute := digitsOf(s[14..16]) ?? { return null; };
+        second := digitsOf(s[17..19]) ?? { return null; };
+        if month < 1 or month > 12 or day < 1 or day > daysIn(year, month) or hour > 23 or minute > 59 or second > 59 { return null; }
+        Date{ secs = daysTo(year, month, day) * DAY + hour * 3600 + minute * 60 + second }
+    }
+
+    private dateText :: (d: Date, dst: []u8) -> ?string {
+        if d.secs < daysTo(0, 1, 1) * DAY or d.secs >= daysTo(10000, 1, 1) * DAY { return null; }
+        since := d.secs - daysTo(0, 1, 1) * DAY;
+        days := since / DAY;
+        rest := since % DAY;
+        year := days / 366;
+        while days >= daysTo(year + 1, 1, 1) - daysTo(0, 1, 1) { year += 1; }
+        days -= daysTo(year, 1, 1) - daysTo(0, 1, 1);
+        month := 1;
+        while days >= daysIn(year, month) { days -= daysIn(year, month); month += 1; }
+        @memcpy(dst.ptr, "0000-00-00T00:00:00Z".ptr, DATE_LEN);
+        two(dst, 0, year / 100);
+        two(dst, 2, year % 100);
+        two(dst, 5, month);
+        two(dst, 8, days + 1);
+        two(dst, 11, rest / 3600);
+        two(dst, 14, rest % 3600 / 60);
+        two(dst, 17, rest % 60);
+        dst[..DATE_LEN]
+    }
+
+    private two :: (dst: []u8, at: i64, n: i64) {
+        dst[at] = ('0' + n / 10) as u8;
+        dst[at + 1] = ('0' + n % 10) as u8;
+    }
+
+    private leap :: (year: i64) -> bool => year % 4 == 0 and (year % 100 != 0 or year % 400 == 0);
+
+    private daysIn :: (year: i64, month: i64) -> i64 {
+        if month == 2 { return if leap(year) then 29 else 28; }
+        if month == 4 or month == 6 or month == 9 or month == 11 then 30 else 31
+    }
+
+    // Days from 1970-01-01 to the date, of the Gregorian calendar.
+    private daysTo :: (year: i64, month: i64, day: i64) -> i64 {
+        // Years and days from March 1st, 400 years on so that none is negative.
+        y := year + 400 - (if month <= 2 then 1 else 0);
+        m := (month + 9) % 12;
+        y * 365 + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + day - 1 - 865565
+    }
+}
