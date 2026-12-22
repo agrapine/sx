@@ -1590,7 +1590,7 @@ sema_control :: scope {
                         }
                     }
                 }
-                c := sema_coerce.coerceVal(ctx, ev, retTy, modId, vn) ?? return null;
+                c := sema_coerce.coerceValAt(ctx, ev, retTy, modId, vn, .ret) ?? return null;
                 retRef = c.ref;
             }
             sema_stmt.runDefersDownTo(ctx, 0);
@@ -2656,6 +2656,14 @@ sema_control :: scope {
                 _ = lowerErrorOnlyTailNode(ctx, tree, lastNode, modId);
             } else {
                 wantsValue := bk.produces_value and !isDeclOrVoidStmt(tree, lastNode);
+                if wantsValue and isFnBody {
+                    match tree.nodes.items[lastNode].data {
+                        case .if_expr: |ieIdx| {
+                            if tree.ifExprs.items[ieIdx].else_branch == null { wantsValue = false; }
+                        }
+                        else: {}
+                    }
+                }
                 if et := expectedTy {
                     if et == ir_types.TYPE_VOID { wantsValue = false; }
                 }
@@ -4228,7 +4236,7 @@ sema_control :: scope {
         if ie.else_branch == null {
             if et := expectedTy {
                 if et != ir_types.TYPE_VOID and et != ir_types.TYPE_NORETURN {
-                    ctx.setErrAt(modId, ie.condition, "an 'if' used as a value must have an 'else' branch");
+                    ctx.setErrAt(modId, ie.condition, "an `if` used as a value must have an `else` branch");
                     return null;
                 }
             }
@@ -8327,7 +8335,20 @@ sema_control :: scope {
                 } else if eb := pick.elseBody {
                     res = lowerSelectedInlineArm(ctx, tree, eb, expectedTy, modId, isErrTail, isFwdTail);
                 } else if !isInlineMatchVoidPos(expectedTy) {
-                    ctx.setErrAt(modId, nid, "non-exhaustive inline match: no arm matches and there is no 'else:' arm");
+                    match subj {
+                        case .type_v: |tid| {
+                            subjSpell := match tree.nodes.items[me.subject].data {
+                                case .identifier: |idIdx| tree.identifiers.items[idIdx].name;
+                                else: ctx.irMod.types.formatTypeName(tid);
+                            };
+                            ctx.setErrAt(modId, me.subject, concat("non-exhaustive match on '", concat(subjSpell, "'")));
+                            ctx.appendPlainNote(concat("missing alternative: ", sema_types.diagnosticTypeName(ctx, tid)));
+                            ctx.appendPlainHelp("add an arm for each missing alternative, or add an 'else:' arm");
+                        }
+                        else: {
+                            ctx.setErrAt(modId, nid, "non-exhaustive inline match: no arm matches and there is no 'else:' arm");
+                        }
+                    }
                 } else {
                     res = sema_ctx.ExprVal{ ref = 0, ty = ir_types.TYPE_VOID };
                 }
@@ -8385,10 +8406,10 @@ sema_control :: scope {
 
         isAnySwitch := sk == .any_ty;
         isTypeMatch := isAnySwitch or sk == .type_value;
-        isStringMatch := sk == .slice and tt.types.items[subjVal.ty].elemTy == ir_types.TYPE_U8;
+        isStringMatch := false;
 
-        if !isTypeMatch and !isStringMatch and sk != .enum_ty and sk != .error_ty and sk != .optional and sk != .bool and !tt.isInt(subjVal.ty) {
-            ctx.setErrAt(modId, me.subject, concat("unsupported runtime match subject type: ", tt.formatTypeName(subjVal.ty)));
+        if !isTypeMatch and sk != .enum_ty and sk != .error_ty and sk != .optional and sk != .bool and !tt.isInt(subjVal.ty) {
+            ctx.setErrAt(modId, me.subject, concat("cannot match on '", concat(sema_types.diagnosticTypeName(ctx, subjVal.ty), "' — match subjects must be enums, error sets, optionals, integers, bools, or Type values")));
             return null;
         }
 
@@ -8401,6 +8422,7 @@ sema_control :: scope {
             acc : u32 = ir_types.TYPE_NORETURN;
             accUntyped := sema_coerce.UntypedKind.none;
             anyVoid := false;
+            firstVoidArm : ?ast.NodeId = null;
             anyNull := false;
             ai : u32 = 0;
             while ai < me.arms.len {
@@ -8418,7 +8440,10 @@ sema_control :: scope {
                 replaceProvenPresent(ctx, *savedPres);
                 savedPres.deinit();
                 if at := atOpt {
-                    if at == ir_types.TYPE_VOID { anyVoid = true; }
+                    if at == ir_types.TYPE_VOID {
+                        anyVoid = true;
+                        if firstVoidArm == null { firstVoidArm = arm.body; }
+                    }
                     else if at != ir_types.TYPE_NORETURN {
                         au := untypedBranchKind(ctx, modId, scopeId, arm.body);
                         if acc == ir_types.TYPE_NORETURN {
@@ -8433,6 +8458,10 @@ sema_control :: scope {
                 }
                 if ctx.hasErr() { return null; }
                 ai += 1;
+            }
+            if anyVoid and acc != ir_types.TYPE_NORETURN and acc != ir_types.TYPE_VOID {
+                ctx.setErrAt(modId, firstVoidArm ?? nid, "this `match` arm is used as a value but yields no value — every arm of a value `match` must produce a value");
+                return null;
             }
             if anyNull {
                 if anyVoid {
@@ -8594,7 +8623,16 @@ sema_control :: scope {
                     }
                     if !isCatArm {
                         if !isTypePatternNode(tree, pat) {
-                            ctx.setErrAt(modId, pat, "a type match arm names a type or a category — value patterns do not apply here");
+                            msg := if isAnySwitch
+                                then "a type switch arm names a type or a category — value patterns don't apply to an `any` subject"
+                                else "a type-category match arm names a type or a category — value patterns don't apply to a 'Type' subject";
+                            ctx.setErrAt(modId, pat, msg);
+                            if ctx.keepingBody() {
+                                ctx.keepErr();
+                                anyArmErr = true;
+                                ai += 1;
+                                continue;
+                            }
                             return null;
                         }
                         cty := sema_types.resolveConcreteType(ctx, modId, scopeId, pat, *ctx.fnState.subst) ?? {
@@ -8756,7 +8794,34 @@ sema_control :: scope {
             }
         }
         if wantsVal and !isExhaustive {
-            ctx.setErrAt(modId, nid, concat("this match must give a value, but its arms do not cover every value of '", concat(tt.formatTypeName(subjVal.ty), "'")));
+            if sk == .enum_ty {
+                vars := tt.types.items[subjVal.ty].variants;
+                mbuf := List(u8).withCapacity(64);
+                defer mbuf.deinit();
+                mcnt : i64 = 0;
+                vi : i64 = 0;
+                while vi < vars.len {
+                    vr := vars.items[vi];
+                    covered := false;
+                    ci : i64 = 0;
+                    while ci < cases.len {
+                        if cases.items[ci].value == vr.tagValue { covered = true; break; }
+                        ci += 1;
+                    }
+                    if !covered {
+                        if mcnt > 0 { ir_types.appendStr(*mbuf, ", "); }
+                        mbuf.append('.');
+                        ir_types.appendStr(*mbuf, tt.getString(vr.name));
+                        mcnt += 1;
+                    }
+                    vi += 1;
+                }
+                ctx.setErrAt(modId, me.subject, concat("this `match` must give a value, but no arm covers ", concat(mbuf.items, concat(" of '", concat(tt.formatTypeName(subjVal.ty), "'")))));
+                ctx.appendPlainHelp("add an arm for each value that is not covered, or add an 'else:' arm");
+            } else {
+                ctx.setErrAt(modId, me.subject, concat("this `match` must give a value, but its arms do not cover each value of '", concat(tt.formatTypeName(subjVal.ty), "'")));
+                ctx.appendPlainHelp("add an 'else:' arm");
+            }
             return null;
         }
 
@@ -8831,7 +8896,8 @@ sema_control :: scope {
                         };
                         pty := tt.types.items[subjVal.ty].variants.items[vIdx].payload;
                         if pty == ir_types.TYPE_VOID {
-                            ctx.setErrAt(modId, pat, "enum variant carries no payload to bind");
+                            vName := tt.getString(tt.types.items[subjVal.ty].variants.items[vIdx].name);
+                            ctx.setErrAt(modId, pat, concat("'", concat(vName, "' carries no payload to bind")));
                             ctx.popScope();
                             return null;
                         }
@@ -8932,7 +8998,8 @@ sema_control :: scope {
                 anyAlive = true;
                 if rs := resSlot {
                     vt := valTyOpt?!;
-                    c := sema_coerce.coerceVal(ctx, av, vt, modId, arm.body) ?? return null;
+                    armSite := if expectedTy == null then sema_coerce.CoerceSite.match_arm else sema_coerce.CoerceSite.ordinary;
+                    c := sema_coerce.coerceValAt(ctx, av, vt, modId, arm.body, armSite) ?? return null;
                     ctx.builder.store(rs, c.ref, vt);
                 }
                 ctx.builder.br(mergeBlk, noArgs[0..0]);

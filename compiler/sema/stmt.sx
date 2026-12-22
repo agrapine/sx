@@ -1546,7 +1546,28 @@ sema_stmt :: scope {
         }
     }
 
-    writePlace :: (ctx: *sema_ctx.SemaCtx, pl: Place, val: sema_ctx.ExprVal, modId: u32, nid: ast.NodeId) {
+    private assignSiteForTarget :: (tree: *ast.Ast, targetNid: ast.NodeId, isMulti: bool) -> sema_coerce.CoerceSite {
+        match tree.nodes.items[targetNid].data {
+            case .identifier: |idIdx| {
+                return .assign(.{
+                    verb = if isMulti then "assign" else "reassign",
+                    name = tree.identifiers.items[idIdx].name,
+                });
+            }
+            case .field_access: |faIdx| {
+                return .assign(.{ verb = "assign", name = tree.fieldAccesses.items[faIdx].field });
+            }
+            case .index_expr: |_| {
+                return .assign(.{ verb = "assign", name = "element" });
+            }
+            case .deref_expr: |_| {
+                return .assign(.{ verb = "assign", name = "target" });
+            }
+            else: return .assign(.{ verb = "assign", name = "target" });
+        }
+    }
+
+    writePlace :: (ctx: *sema_ctx.SemaCtx, pl: Place, val: sema_ctx.ExprVal, modId: u32, nid: ast.NodeId, site: sema_coerce.CoerceSite = .ordinary, targetNid: ?ast.NodeId = null) {
         if val.diverged or ctx.builder.isDead() { return; }
         if pl.isEnumVariantPayload {
             ctx.setErrAt(modId, nid, "cannot assign directly to enum variant payload; construct the variant instead");
@@ -1561,12 +1582,12 @@ sema_stmt :: scope {
                 ctx.setErrAt(modId, nid, packNoRuntimeValueMsg(pl.packName));
             }
             case .mem_addr: {
-                c := sema_coerce.coerceVal(ctx, val, pl.pointeeTy, modId, nid) ?? return;
+                c := sema_coerce.coerceValAt(ctx, val, pl.pointeeTy, modId, nid, site) ?? return;
                 ctx.builder.store(pl.addrRef, c.ref, pl.pointeeTy);
             }
             case .vec_lane: {
                 vecTy := pl.recvTy?!;
-                c := sema_coerce.coerceVal(ctx, val, pl.pointeeTy, modId, nid) ?? return;
+                c := sema_coerce.coerceValAt(ctx, val, pl.pointeeTy, modId, nid, site) ?? return;
                 cur := ctx.builder.load(vecTy, pl.addrRef);
                 upd := ctx.builder.emitInst(sir.InstRec{ op = .vec_insert, ty = vecTy, a = cur, b = pl.laneIdxRef, c = c.ref });
                 ctx.builder.store(pl.addrRef, upd, vecTy);
@@ -1605,7 +1626,7 @@ sema_stmt :: scope {
             }
             case .property: {
                 sn := pl.setNodeId ?? {
-                    ctx.setErrAt(modId, nid, concat("property has no @set accessor: ", pl.propName));
+                    ctx.setErrAt(modId, targetNid ?? nid, concat("property '", concat(pl.propName, "' is read-only (no '@set')")));
                     return;
                 };
                 si := ctx.structInfoFor(pl.recvTy?!) ?? return;
@@ -1631,6 +1652,30 @@ sema_stmt :: scope {
                 ctx.setErrAt(modId, nid, "cannot assign to non-assignable expression");
             }
         }
+    }
+
+    private reportVoidValueExpr :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, modId: u32, exprNid: ast.NodeId) -> bool {
+        match tree.nodes.items[exprNid].data {
+            case .if_expr: |ieIdx| {
+                ie := tree.ifExprs.items[ieIdx];
+                if ie.else_branch == null {
+                    ctx.setErrAt(modId, ie.condition, "an `if` used as a value must have an `else` branch");
+                    return true;
+                }
+            }
+            case .block: |bIdx| {
+                bk := tree.blocks.items[bIdx];
+                if bk.stmts.len > 0 {
+                    lastStmt := tree.nodeIds.items[bk.stmts.start + bk.stmts.len - 1];
+                    if !bk.produces_value or sema_control.isDeclOrVoidStmt(tree, lastStmt) {
+                        ctx.setErrAt(modId, lastStmt, "this block is used as a value but produces none — end it with a trailing expression");
+                        return true;
+                    }
+                }
+            }
+            else: {}
+        }
+        return false;
     }
 
     private allocLocalSlot :: (
@@ -1784,7 +1829,9 @@ sema_stmt :: scope {
                         }
                     }
                     if finalTy == ir_types.TYPE_VOID and !voidOfTypeParam(ctx, tree, modId, initN) {
-                        ctx.setErrWithHelpAt(modId, initN, concat("'", concat(vd.name, "' cannot bind 'void' — this expression produces no value")), "call it as a statement instead of binding its result");
+                        if !reportVoidValueExpr(ctx, tree, modId, initN) {
+                            ctx.setErrWithHelpAt(modId, initN, concat("'", concat(vd.name, "' cannot bind 'void' — this expression produces no value")), "call it as a statement instead of binding its result");
+                        }
                         return;
                     }
                     if declTy == null and ctx.irMod.types.kindOf(finalTy) == .failable {
@@ -1954,7 +2001,9 @@ sema_stmt :: scope {
                     }
                 }
                 if finalTy == ir_types.TYPE_VOID and !voidOfTypeParam(ctx, tree, modId, cd.value) {
-                    ctx.setErrWithHelpAt(modId, cd.value, concat("'", concat(cd.name, "' cannot bind 'void' — this expression produces no value")), "call it as a statement instead of binding its result");
+                    if !reportVoidValueExpr(ctx, tree, modId, cd.value) {
+                        ctx.setErrWithHelpAt(modId, cd.value, concat("'", concat(cd.name, "' cannot bind 'void' — this expression produces no value")), "call it as a statement instead of binding its result");
+                    }
                     return;
                 }
                 if declTy == null and ctx.irMod.types.kindOf(finalTy) == .failable {
@@ -2153,7 +2202,7 @@ sema_stmt :: scope {
                         if rhs.diverged or ctx.builder.isDead() { return; }
                         pl := lowerStorePlace(ctx, modId, asg.target) ?? return;
                         ctx.clearAddrTakenProofs();
-                        writePlace(ctx, pl, rhs, modId, if pl.kind == .objc_property then nid else asg.value);
+                        writePlace(ctx, pl, rhs, modId, if pl.kind == .objc_property then nid else asg.value, assignSiteForTarget(tree, asg.target, false), asg.target);
                         return;
                     }
                     pl := lowerStorePlace(ctx, modId, asg.target) ?? return;
@@ -2189,7 +2238,7 @@ sema_stmt :: scope {
                         case .identifier: |idIdx| { ctx.clearProvenPresent(tree.identifiers.items[idIdx].name); }
                         else: { ctx.clearAddrTakenProofs(); }
                     }
-                    writePlace(ctx, pl, rhs, modId, if pl.kind == .objc_property then nid else asg.value);
+                    writePlace(ctx, pl, rhs, modId, if pl.kind == .objc_property then nid else asg.value, assignSiteForTarget(tree, asg.target, false), asg.target);
                 } else {
                     rhsExp : ?u32 = null;
                     if tgtTy := sema_decl.inferNodeType(ctx, modId, scopeId, asg.target, *ctx.fnState.subst) {
@@ -2323,7 +2372,9 @@ sema_stmt :: scope {
                 } else {
                     i : i64 = 0;
                     while i < places.len and i < vals.len {
-                        writePlace(ctx, places.items[i], vals.items[i], modId, nid);
+                        tNode := tree.nodeIds.items[ma.targets.start + (i as u32)];
+                        vNode := tree.nodeIds.items[ma.values.start + (i as u32)];
+                        writePlace(ctx, places.items[i], vals.items[i], modId, vNode, assignSiteForTarget(tree, tNode, true), tNode);
                         if ctx.hasErr() { return; }
                         i += 1;
                     }

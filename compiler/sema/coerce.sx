@@ -881,11 +881,19 @@ sema_coerce :: scope {
         decl: ast.NodeId;
     }
 
+    AssignSite :: struct {
+        verb: string;
+        name: string;
+    }
+
     CoerceSite :: enum {
         ordinary;
         explicit_cast;
         initializer: InitializerSite;
         formation: FormationSite;
+        assign: AssignSite;
+        ret;
+        match_arm;
     }
 
     // `integer literal V does not fit in T (range MIN..MAX) — use an explicit `as T` to truncate`, for
@@ -981,6 +989,30 @@ sema_coerce :: scope {
     private appendValueRefusal :: (ctx: *sema_ctx.SemaCtx, buf: *List(u8), srcTy: u32, dstTy: u32) -> bool {
         tt := *ctx.irMod.types;
         sk := tt.kindOf(srcTy);
+        tk := tt.kindOf(dstTy);
+        if sk == .any_ty and tk != .any_ty and !isAnyViewDst(tt, dstTy) {
+            dstName := sema_types.diagnosticTypeName(ctx, dstTy);
+            ir_types.appendStr(buf, "an 'any' does not implicitly unbox to '");
+            ir_types.appendStr(buf, dstName);
+            ir_types.appendStr(buf, "': the boxed type is not checked, so a wrong target reinterprets the payload (a wrong scalar silently yields garbage; an aggregate dereferences it and crashes). Dispatch on the value's type with `match`, or ask for the boxed type with `as? ");
+            ir_types.appendStr(buf, dstName);
+            ir_types.appendStr(buf, "`.");
+            return true;
+        }
+        if sk == .many_pointer and tk == .slice {
+            sSent := tt.meta.items[srcTy].sentinel;
+            dSent := tt.meta.items[dstTy].sentinel;
+            if sSent != null and dSent != null and sSent == dSent and sema_types.sameType(tt, tt.types.items[srcTy].elemTy, tt.types.items[dstTy].elemTy) {
+                ir_types.appendStr(buf, "a '");
+                sema_types.appendDiagnosticTypeName(ctx, buf, srcTy);
+                ir_types.appendStr(buf, "' does not coerce to '");
+                sema_types.appendDiagnosticTypeName(ctx, buf, dstTy);
+                ir_types.appendStr(buf, "' implicitly (it carries no length) — scan it to its terminator: p[0..]");
+                return true;
+            }
+            ir_types.appendStr(buf, "a many-pointer '[*]T' does not coerce to a slice '[]T' implicitly (it carries no length) — slice it with a length: ptr[0..len]");
+            return true;
+        }
         if tt.isNumeric(srcTy) and tt.isNumeric(dstTy) {
             ir_types.appendStr(buf, "cannot implicitly convert '");
             sema_types.appendDiagnosticTypeName(ctx, buf, srcTy);
@@ -1017,7 +1049,15 @@ sema_coerce :: scope {
         return concat("the error channel '", concat(sema_types.diagnosticTypeName(ctx, eTy), "'"));
     }
 
-    private reportCallableMismatch :: (ctx: *sema_ctx.SemaCtx, srcTy: u32, dstTy: u32, modId: u32, nid: ast.NodeId, site: CoerceSite) -> bool {
+    private callConvLabel :: (cc: sir.CallConv) -> string {
+        match cc {
+            case .default_cc: return "default sx convention";
+            case .c_cc: return "@abi(.c)";
+            case .win64: return "@abi(.win64)";
+        }
+    }
+
+    private reportCallableMismatch :: (ctx: *sema_ctx.SemaCtx, srcTy: u32, dstTy: u32, modId: u32, nid: ast.NodeId, site: CoerceSite, srcRef: ?u32 = null) -> bool {
         tt := *ctx.irMod.types;
         fk := tt.kindOf(srcTy);
         tk := tt.kindOf(dstTy);
@@ -1036,6 +1076,20 @@ sema_coerce :: scope {
                 pi += 1;
             }
             if paramsSame {
+                if fk == .function and tk == .function and sema_types.sameType(tt, fTr.elemTy, tTr.elemTy) {
+                    sCC := tt.meta.items[srcTy].callConv;
+                    dCC := tt.meta.items[dstTy].callConv;
+                    if sCC != dCC {
+                        fnName := "function";
+                        if sr := srcRef {
+                            if fid := sema_closure.findFuncRefOf(ctx, sr) {
+                                fnName = ctx.funcs.items[fid].sourceName ?? tt.getString(ctx.irMod.funcs.items[fid].name);
+                            }
+                        }
+                        ctx.setAssignErrAt(modId, nid, concat("call-convention mismatch: '", concat(fnName, concat("' is declared with ", concat(callConvLabel(sCC), concat(" but the target type expects ", callConvLabel(dCC)))))));
+                        return true;
+                    }
+                }
                 sRet := fTr.elemTy;
                 sErr : ?u32 = null;
                 if tt.kindOf(sRet) == .failable {
@@ -1756,7 +1810,7 @@ sema_coerce :: scope {
             return sema_ctx.ExprVal{ ref = res, ty = targetTy };
         }
 
-        if reportCallableMismatch(ctx, val.ty, targetTy, modId, nid, site) { return null; }
+        if reportCallableMismatch(ctx, val.ty, targetTy, modId, nid, site, val.ref) { return null; }
         if ctx.keptOtherError { return sema_ctx.ExprVal{ ref = ctx.builder.constUndef(targetTy), ty = targetTy }; }
         buf := List(u8).withCapacity(96);
         defer buf.deinit();
@@ -1790,6 +1844,48 @@ sema_coerce :: scope {
                 ir_types.appendStr(*buf, "' of type '");
                 sema_types.appendDiagnosticTypeName(ctx, *buf, targetTy);
                 ir_types.appendStr(*buf, "' with a value of type '");
+                sema_types.appendDiagnosticTypeName(ctx, *buf, val.ty);
+                buf.append('\'');
+            }
+            case .assign: |asg| {
+                if appendValueRefusal(ctx, *buf, val.ty, targetTy) {
+                    ctx.setAssignErrAt(modId, nid, buf.items);
+                    return null;
+                }
+                ir_types.appendStr(*buf, "cannot ");
+                ir_types.appendStr(*buf, asg.verb);
+                ir_types.appendStr(*buf, " '");
+                ir_types.appendStr(*buf, asg.name);
+                ir_types.appendStr(*buf, "' of type '");
+                sema_types.appendDiagnosticTypeName(ctx, *buf, targetTy);
+                ir_types.appendStr(*buf, "' with a value of type '");
+                sema_types.appendDiagnosticTypeName(ctx, *buf, val.ty);
+                buf.append('\'');
+            }
+            case .ret: {
+                if tt.kindOf(val.ty) == .optional and tt.kindOf(targetTy) != .optional and sema_types.sameType(tt, tt.types.items[val.ty].elemTy, targetTy) {
+                    appendRefusal(ctx, *buf, val.ty, targetTy);
+                    ctx.setAssignErrAt(modId, nid, buf.items);
+                    return null;
+                }
+                if appendValueRefusal(ctx, *buf, val.ty, targetTy) {
+                    ctx.setAssignErrAt(modId, nid, buf.items);
+                    return null;
+                }
+                ir_types.appendStr(*buf, "cannot return a value of type '");
+                sema_types.appendDiagnosticTypeName(ctx, *buf, val.ty);
+                ir_types.appendStr(*buf, "' where '");
+                sema_types.appendDiagnosticTypeName(ctx, *buf, targetTy);
+                ir_types.appendStr(*buf, "' is expected");
+            }
+            case .match_arm: {
+                if appendValueRefusal(ctx, *buf, val.ty, targetTy) {
+                    ctx.setAssignErrAt(modId, nid, buf.items);
+                    return null;
+                }
+                ir_types.appendStr(*buf, "match arms have incompatible types: '");
+                sema_types.appendDiagnosticTypeName(ctx, *buf, targetTy);
+                ir_types.appendStr(*buf, "' vs '");
                 sema_types.appendDiagnosticTypeName(ctx, *buf, val.ty);
                 buf.append('\'');
             }
@@ -2454,7 +2550,7 @@ sema_coerce :: scope {
         }
     }
 
-    emitExplicitCast :: (ctx: *sema_ctx.SemaCtx, val: sema_ctx.ExprVal, targetTy: u32, modId: u32, nid: ast.NodeId, isXx: bool = false, throughOptional: bool = false) -> ?sema_ctx.ExprVal {
+    emitExplicitCast :: (ctx: *sema_ctx.SemaCtx, val: sema_ctx.ExprVal, targetTy: u32, modId: u32, nid: ast.NodeId, isXx: bool = false, throughOptional: bool = false, toOptional: bool = false) -> ?sema_ctx.ExprVal {
         if val.diverged { return val; }
         tt := *ctx.irMod.types;
         if sema_types.sameType(tt, val.ty, targetTy) {
@@ -2500,7 +2596,7 @@ sema_coerce :: scope {
                 ctx.builder.switchToBlock(mergeBlk);
                 return sema_ctx.ExprVal{ ref = ctx.builder.blockParam(targetTy, mergeBlk, 0), ty = targetTy };
             }
-            inner := emitExplicitCast(ctx, val, childTy, modId, nid, isXx, true) ?? return null;
+            inner := emitExplicitCast(ctx, val, childTy, modId, nid, isXx, false, true) ?? return null;
             wrapped := ctx.builder.optionalWrap(targetTy, inner.ref);
             return sema_ctx.ExprVal{ ref = wrapped, ty = targetTy };
         }
@@ -2574,8 +2670,8 @@ sema_coerce :: scope {
                 return sema_open_set.openSetAnyView(ctx, val);
             }
             if sema_open_set.declaresMembership(ctx, targetTy, val.ty) {
-                if throughOptional and !isXx {
-                    ctx.setErrAt(modId, nid, concat("'as' cannot check which member an open set value carries — unwrap it and ask it with 'as? ", concat(sema_types.diagnosticTypeName(ctx, targetTy), "'")));
+                if (throughOptional or toOptional) and !isXx {
+                    ctx.setErrAt(modId, nid, concat("'as' cannot check which member an open set value carries — ", concat(if throughOptional then "unwrap it and " else "", concat("ask it with 'as? ", concat(sema_types.diagnosticTypeName(ctx, targetTy), "'")))));
                     return null;
                 }
                 sema_open_set.refuseUntemperedDowncast(ctx, val.ty, targetTy, modId, nid);
@@ -3366,7 +3462,12 @@ sema_coerce :: scope {
                     return sema_ctx.ExprVal{ ref = ctx.builder.binOp(cmpOp, ir_types.TYPE_BOOL, gotTy, voidTy), ty = ir_types.TYPE_BOOL };
                 }
             }
-            ctx.setErrAt(modId, nid, "cannot apply binary operator to 'any' value");
+            if op == .eq or op == .neq {
+                opStr := if op == .eq then "==" else "!=";
+                ctx.setErrAt(modId, nid, concat("cannot compare an 'any' value with '", concat(opStr, "': an 'any' is a type-erased borrow, so only its view address could be compared — unbox it first (checked 'av as? T' or unchecked '@unbox(T, av)'), or compare '@typeOf(av)' against a type")));
+            } else {
+                ctx.setErrAt(modId, nid, "cannot apply binary operator to 'any' value");
+            }
             return null;
         }
 
