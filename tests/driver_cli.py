@@ -74,7 +74,7 @@ main :: () { print("{}\n", lib.repro_scale(21)); }
         header.write_text("int repro_scale(int x, int y);\n")
         source.write_text('#include "scale.h"\nint repro_scale(int x, int y) { return x * y; }\n')
         error = self.invoke(*args, status=1).stderr
-        self.assertIn(b"missing required argument 'y' in call to repro_scale", error)
+        self.assertIn(b"'repro_scale' expects 2 arguments, but 1 was given", error)
 
     def test_concurrent_builds_link_their_own_programs(self):
         def build(name, value):

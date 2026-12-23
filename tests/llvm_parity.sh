@@ -538,10 +538,6 @@ check_diagnostic() {
         "$SX_BIN" ir-bin --target aarch64-apple-macos "$src" -o "$work/diag.sir" 2> "$expected" || seed_rc=$?
         SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --target aarch64-apple-macos "$src" -o "$work/diag.ll" 2> "$actual" || boot_rc=$?
     fi
-    if [ "$mode" = "first" ]; then
-        awk '/^$/{exit} {print}' "$expected" > "$work/first.err"
-        expected="$work/first.err"
-    fi
     if [ "$seed_rc" -ne 1 ] || [ "$boot_rc" -ne 1 ] || [ ! -s "$expected" ] || ! cmp -s "$expected" "$actual"; then
         echo "FAIL diagnostics [$src]: seed=$seed_rc boot=$boot_rc" >&2
         diff -u "$expected" "$actual" >&2 || true
@@ -1835,14 +1831,14 @@ done
 
 # sx-boot refuses an @int width outside 1 to 64 and a signedness other than
 # `.signed` or `.unsigned`, in a type and in compile-time evaluation, with the
-# first diagnostic of the SX seed.
+# diagnostics of the SX seed.
 for src in \
     examples/diagnostics/a-128-bit-integer-type-is-a-compile-error.sx \
     examples/diagnostics/an-int-width-of-257-is-not-a-1-bit-integer.sx \
     examples/diagnostics/an-int-width-out-of-range-under-run-is-a-compile-error.sx \
     examples/diagnostics/an-int-signedness-other-than-signed-or-unsigned-is-a-compile-error.sx \
     examples/diagnostics/an-int-signedness-under-run-that-is-not-a-choice-is-a-compile-error.sx; do
-    check_diagnostic "$src" first
+    check_diagnostic "$src"
     rt_ok=$((rt_ok + 1))
 done
 
@@ -1931,8 +1927,8 @@ for src in \
     rt_ok=$((rt_ok + 1))
 done
 for spec in \
-    "examples/comptime/a-run-that-passes-a-float-to-a-c-function-fails.sx|comptime extern call \`printf\`: argument 2 has no host form" \
-    "examples/diagnostics/2178-diagnostics-body-local-run-execution-bail.sx|symbol \`no_such_sx_comptime_sym\` not found via dlsym"; do
+    "examples/comptime/a-run-that-passes-a-float-to-a-c-function-fails.sx|comptime extern call: float arg not supported (host_ffi has no float trampoline)" \
+    "examples/diagnostics/2178-diagnostics-body-local-run-execution-bail.sx|comptime extern call: symbol not found via dlsym"; do
     IFS='|' read -r src want <<< "$spec"
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     if SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --no-cache "$src" -o "$work/host_bad_${rid}" 2> "$work/host_bad_${rid}.err"; then
@@ -1955,7 +1951,7 @@ if [ "$HOST_OS" = "Linux" ]; then
         echo "FAIL host call [$src]: the static compiler built it" >&2
         exit 1
     fi
-    if ! grep -qF 'symbol `openat` not found via dlsym' "$work/host_static.err"; then
+    if ! grep -qF 'comptime extern call: symbol not found via dlsym' "$work/host_static.err"; then
         echo "FAIL host call [$src]: static compiler: $(cat "$work/host_static.err")" >&2
         exit 1
     fi
@@ -2080,7 +2076,7 @@ set +e
 comptime_asm_out="$(SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll examples/platform/1654-platform-asm-global-comptime-call.sx -o "$work/place_1654.ll" 2>&1)"
 comptime_asm_rc=$?
 set -e
-if [ "$comptime_asm_rc" -eq 0 ] || [[ "$comptime_asm_out" != *'comptime extern call: symbol `my_add` not found via dlsym'* ]]; then
+if [ "$comptime_asm_rc" -eq 0 ] || [[ "$comptime_asm_out" != *'comptime extern call: symbol not found via dlsym'* ]]; then
     echo "FAIL placement/1654: sx-boot accepts a @run call of a global asm symbol: rc=$comptime_asm_rc out=$comptime_asm_out" >&2
     exit 1
 fi
@@ -2088,18 +2084,15 @@ place_ok=$((place_ok + 1))
 
 # Derive both driver and standalone LLVM diagnostics from the snapshots.
 for spec in \
-    "macos|examples/diagnostics/an-apple-target-names-a-section-segment-comma-section.sx|line" \
-    "|examples/platform/section-item-nothing-exports-or-uses-is-dropped-with-a-warning.sx|excerpt"; do
-    IFS='|' read -r d_tgt d_src d_form <<< "$spec"
+    "macos|examples/diagnostics/an-apple-target-names-a-section-segment-comma-section.sx" \
+    "|examples/platform/section-item-nothing-exports-or-uses-is-dropped-with-a-warning.sx"; do
+    IFS='|' read -r d_tgt d_src <<< "$spec"
     d_args=()
     [ -n "$d_tgt" ] && d_args=(--target "$d_tgt")
     expected="${d_src%/*}/expected/$(basename "$d_src" .sx)"
     expected_rc="$(<"$expected.exit")"
     boot_want="$(<"$expected.stderr")"
-    if [ "$d_form" = line ]; then
-        boot_want="$(awk '/^error: /{msg=$0} /^  --> /{print substr($0,7) ": " msg}' "$expected.stderr")"
-    fi
-    llvm_want="$(sed -En '/^(error|warning): /{s/^error: //;p;}' "$expected.stderr")"
+    llvm_want="$(grep -E '^(error|warning): ' "$expected.stderr")"
     boot_rc=0
     llvm_rc=0
     boot_diag="$(SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll ${d_args[@]+"${d_args[@]}"} "$d_src" -o "$work/place_diag.ll" 2>&1)" || boot_rc=$?

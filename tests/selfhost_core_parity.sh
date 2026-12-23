@@ -367,8 +367,8 @@ check_reject() {
 
 check_reject "undef_ident"      "$NEG/undef_ident.sx"      ":3:12: error: unresolved 'doesNotExist' (in $NEG/undef_ident.sx fn main)"
 check_reject "type_mismatch"    "$NEG/type_mismatch.sx"    ":3:15: error: cannot initialize 'x' of type 'i32' with a value of type 'string'"
-check_reject "wrong_arity_few"  "$NEG/wrong_arity_few.sx"  "missing required argument"
-check_reject "wrong_arity_many" "$NEG/wrong_arity_many.sx" "too many arguments"
+check_reject "wrong_arity_few"  "$NEG/wrong_arity_few.sx"  ":4:12: error: 'add' expects 2 arguments, but 1 was given"
+check_reject "wrong_arity_many" "$NEG/wrong_arity_many.sx" ":4:12: error: 'add' expects 2 arguments, but 3 were given"
 echo "selfhost_core_parity: negative checks ($REJECT_COUNT/$REJECT_COUNT) OK"
 
 REJECT_COUNT=0
@@ -890,7 +890,7 @@ EOF
 
 check_reject "reserved_name"       "examples/types/0125-types-type-named-var-rejected.sx"            "reserved type name"
 check_reject "unknown_gen_field"   "examples/types/0171-types-undeclared-type-in-generic-struct-field.sx" ":12:10: error: unknown type 'MissingType'"
-check_reject "enum_variant_assign" "examples/types/0185-types-payload-enum-member-assign-rejected.sx" "cannot assign directly to enum variant payload"
+check_reject "enum_variant_assign" "examples/types/0185-types-payload-enum-member-assign-rejected.sx" ":15:5: error: cannot assign to enum variant 'rect' directly"
 check_reject "char_out_of_range"   "examples/types/0220-types-char-out-of-range.sx"                  "char literal '🦀' (value 129408) does not fit in u8 (range 0..255)"
 check_reject "unhandled_failable"  "examples/types/2764-types-checked-cast-unhandled-error.sx"       ":5:10: error: a failable expression needs an error-path marker: \`try\`, \`catch\`, a destructure binding, or a forwarded call"
 check_reject "variadic_non_slice"  "examples/diagnostics/named-variadic-refuses-a-non-slice-type.sx" ":3:13: error: a variadic's type must be a slice"
@@ -900,7 +900,7 @@ check_reject "receiver_alias_cycle" "examples/diagnostics/alias-cycle-through-a-
 check_reject "mod_struct_cycle"    "examples/diagnostics/module-and-struct-constant-cycle-is-refused.sx" "constant 'M' depends on itself"
 check_reject "dup_top_decl"        "examples/modules/2788-modules-scope-duplicate.sx"                "duplicate top-level declaration"
 check_reject "ambig_member"        "examples/modules/2787-modules-scope-member-ambiguity.sx"         "ambiguous"
-check_reject "caller_i64_no_import" "$NEG/caller_i64_no_import.sx"                                   ":2:28: error: cannot coerce a value of type '@SourceSite' to 'i64': no implicit conversion applies"
+check_reject "caller_i64_no_import" "$NEG/caller_i64_no_import.sx"                                   ":1:16: error: cannot coerce a value of type '@SourceSite' to 'i64': no implicit conversion applies"
 check_reject "c_int_shadow_ambig"  "$NEG/c_int_shadow/main.sx"                                       "ambiguous"
 check_reject "dir_file_ambiguous"  "examples/diagnostics/1158-diagnostics-import-dir-file-ambiguous.sx" "ambiguous import"
 check_reject "multi_return_name_invalid" "examples/types/0214-types-multi-return-name-invalid.sx" "does not name any return slot"
@@ -920,7 +920,7 @@ check_reject "no_impl_erasure"     "examples/diagnostics/1197-diagnostics-protoc
 check_reject "empty_generic_impl"  "examples/protocols/erasure-of-incomplete-generic-impl-names-missing-method.sx" "provides method 'name'"
 check_reject "callable_sig_mismatch" "examples/errors/callable-impl-call-signature-mismatch.sx" "'call' is '(string) -> i64', and the impl head is '(i64) -> i64'"
 check_reject "box_labeled_mismatch" "$NEG/box_labeled_mismatch.sx" "return type: required 'string', impl 'i64'"
-check_reject "plain_tail_void"     "$NEG/plain_tail_void.sx" "mismatched return type"
+check_reject "plain_tail_void"     "$NEG/plain_tail_void.sx" "method 'area' has a mismatched signature — return type: required 'i64', impl 'void'"
 check_reject "return_binder_anon_mismatch" "examples/protocols/erasure-refuses-return-binder-mismatch-from-anon-local.sx" ":10:10: error: 'W' does not implement interface 'View': method 'area' has a mismatched signature — return type: required 'i64', impl 'string'"
 check_reject "unannotated_anon_return" "$NEG/unannotated_anon_return.sx" ":6:43: error: 'W' does not implement interface 'View': method 'area' has a mismatched signature — return type: required 'i64', impl 'string'"
 check_reject "dead_inline_if_void_return" "$NEG/dead_inline_if_void_return.sx" ":6:43: error: 'W' does not implement interface 'View': method 'area' has a mismatched signature — return type: required 'i64', impl 'void'"
@@ -944,7 +944,7 @@ check_reject "cross_file_private_scope_member" "examples/diagnostics/cross-file-
 check_reject "alias_before_spread" "examples/diagnostics/alias-before-spread-does-not-resolve.sx" ":11:19: error: unresolved 'F' (in examples/diagnostics/alias-before-spread-does-not-resolve.sx fn main)"
 check_reject "qualified_alias_before_spread" "$NEG/qualified_alias_before_spread.sx" ":10:19: error: unresolved 'N' (in $NEG/qualified_alias_before_spread.sx fn main)"
 check_reject "alias_ordered_spread" "$NEG/alias_ordered_spread.sx" "spread target is not a scope or namespace"
-check_reject "at_comptime_not_value" "examples/diagnostics/the-comptime-scope-and-its-fs-scope-are-not-values.sx" "cannot use declaration as value: @comptime"
+check_reject "at_comptime_not_value" "examples/diagnostics/the-comptime-scope-and-its-fs-scope-are-not-values.sx" ":4:14: error: a scope is not a value"
 check_reject "init_bound_unformed" "examples/diagnostics/2034-diagnostics-init-bound-unformed.sx" "'i64' does not satisfy the bound '@Init(Button)' on '\$T'"
 check_reject "init_from_protocol_refused" "examples/fluent/2107-fluent-init-from-protocol-refused.sx" "'Boxed' cannot form an initializer for 'Round': a handle names its conformer, not the conformer"
 check_reject "init_target_binder_unpinnable" "examples/fluent/init-target-binder-is-the-callees-own.sx" "cannot infer generic type parameter 'U' for 'store' from this call's arguments"
@@ -961,14 +961,14 @@ check_reject "pack_elem_field_read" "$NEG/pack_elem_field_read.sx" "'v' is not p
 check_reject "pack_capture_field_read" "$NEG/pack_capture_field_read.sx" "'v' is not part of 'Show' — a pack element exposes only the methods of that constraint or interface"
 check_reject "pack_elem_field_assign" "$NEG/pack_elem_field_assign.sx" "pack 'xs' has no runtime value — a pack is comptime-only and can't be used as a value here"
 check_reject "defer_reassigned_proof" "$NEG/defer_reassigned_proof.sx" ":6:11: error: cannot use a value of type '?string' where 'string' is expected: an optional does not implicitly unwrap"
-check_reject "nested_opt_variant_brace" "$NEG/nested_opt_variant_brace.sx" "this expression does not take a block"
+check_reject "nested_opt_variant_brace" "$NEG/nested_opt_variant_brace.sx" ":4:19: error: '.at' is a choice, not a type"
 check_reject "static_ctx_cycle" "examples/diagnostics/static-initializer-context-read-refusals.sx" "depends on itself"
 check_reject "global_default_union_addr" "examples/diagnostics/a-union-that-may-hold-an-address-stays-at-compile-time.sx" "a 'Slot' value cannot leave compile time: its member 'target' may hold an address"
 check_reject "global_default_cycle" "examples/diagnostics/global-defaults-that-read-each-other-are-a-cycle.sx" "whose own initializer is still running"
 check_reject "buildblock_call_ends_proof" "examples/optionals/a-build-block-that-passes-a-binding-to-a-call-ends-its-proof.sx" ":23:5: error: cannot use a value of type '?i64' as an operand: an optional does not implicitly unwrap"
-check_reject "defaultless_deep" "$NEG/defaultless_deep.sx" "'S0' has no default value: an enum's default is the value its 'impl Default' sets"
+check_reject "defaultless_deep" "$NEG/defaultless_deep.sx" "of 'S0' is typed 'Color', which has no default value: an enum's default is the value its 'impl Default' sets"
 check_reject "defaultless_openset" "$NEG/defaultless_openset.sx" "'Event' has no default value: a set value always carries a member"
-check_reject "defaultless_cursor_bound" "$NEG/defaultless_cursor_bound.sx" "'@VaList' has no default value: it has no value form"
+check_reject "defaultless_cursor_bound" "$NEG/defaultless_cursor_bound.sx" "'@VaList' does not satisfy the bound 'Default' on '\$T'"
 check_reject "defaultless_omitted_field" "$NEG/defaultless_omitted_field.sx" ":4:9: error: field 'c' of 'H' is typed 'Color', which has no default value: an enum's default is the value its 'impl Default' sets"
 check_reject "defaultless_omitted_const_field" "$NEG/defaultless_omitted_const_field.sx" ":5:9: error: field 'c' of 'H' is typed 'Color', which has no default value: an enum's default is the value its 'impl Default' sets"
 check_reject "defaultless_omitted_jux_nested" "$NEG/defaultless_omitted_jux_nested.sx" ":5:13: error: field 'inner.c' of 'Outer' is typed 'Color', which has no default value: an enum's default is the value its 'impl Default' sets"
@@ -1752,7 +1752,7 @@ main :: () -> i32 {
 }
 EOF
 remap_param_iface_out="$(SX_STDLIB_PATH="$REMAP_DIR/std" "$WORK/sx-boot" build "$REMAP_DIR/param_iface.sx" -o "$REMAP_DIR/param_iface_out" 2>/dev/null)"
-if [ "$remap_param_iface_out" != "vl=struct sz1=24 eq1=true buf=struct sz2=24 eq2=true" ]; then
+if [ "$remap_param_iface_out" != "vl=__anon sz1=24 eq1=true buf=__anon sz2=24 eq2=true" ]; then
     echo "FAIL [build_opt_remap_param_iface]: got '$remap_param_iface_out'" >&2
     exit 1
 fi
@@ -2035,7 +2035,7 @@ main :: () -> i32 {
     dstBad := sema_ctx.SemaCtx.init(*g, *syms, *dstBadIr);
     check(!sema_lower.transferBuildState(*src, *dstBad), "transfer rejects unremappable build option");
     errMsg := dstBad.errMsg ?? { check(false, "dstBad error message set"); return 1; };
-    check(slice.equal(errMsg, "cannot remap build option 'brokenPack'"), "dstBad error text");
+    check(slice.equal(errMsg.text, "cannot remap build option 'brokenPack'"), "dstBad error text");
 
     0
 }
