@@ -33,6 +33,7 @@ symbols :: scope {
         targetScopeId: u32 = 0;
         isPrivate: bool = false;
         isUfcs: bool = false;
+        fromExpansion: bool = false;
     }
 
     ImplEntry :: struct {
@@ -81,6 +82,7 @@ symbols :: scope {
         flatImports: List(u32) = .{};
         spreadImports: List(SpreadEdge) = .{};
         collectedStmts: List(ast.NodeId) = .{};
+        preExpandStmts: i64 = 0;
         // Non-null on lexical scope-block scopes: points to the merged scope environment.
         envScope: ?u32 = null;
         // Non-null on interned scope-view scopes: points to the target scope environment.
@@ -129,6 +131,14 @@ symbols :: scope {
         scopeId: u32 = 0;
         nodeId: ast.NodeId = 0;
         innerNode: ast.NodeId = 0;
+    }
+
+    UntakenBranch :: struct {
+        modId: u32 = 0;
+        scopeId: u32 = 0;
+        spanNode: ast.NodeId = 0;
+        what: string = "";
+        bodyNode: ast.NodeId = 0;
     }
 
     AliasTargetRes :: enum {
@@ -185,14 +195,20 @@ symbols :: scope {
         frameworks: List(string) = .{};
         contextExtends: List(ContextExtendEntry) = .{};
         testDecls: List(TestDeclEntry) = .{};
+        expandingDirectives: bool = false;
         testDeclSeen: ir_types.StrMap = .{};
         globalAsms: List(GlobalAsmEntry) = .{};
         pendingExpansions: List(PendingExpansion) = .{};
         pendingSpreads: List(PendingSpread) = .{};
+        untakenBranches: List(UntakenBranch) = .{};
         hasContextStruct: bool = false;
         contextDecl: ?DeclEntry = null;
         sourceSiteDecl: ?DeclEntry = null;
         errMsg: ?string = null;
+        keptErrs: List(string) = .{};
+        dupName: ?string = null;
+        dupModId: u32 = 0;
+        dupNodeId: ast.NodeId = 0;
 
         // True when a top-level `@run` is in the entry module, or in a module that it imports flat or by a spread, directly or through such modules.
         entryHasTopLevelRun :: (self: *SymbolTable) -> bool {
@@ -248,6 +264,108 @@ symbols :: scope {
         setErrAt :: (self: *SymbolTable, modId: u32, nid: ast.NodeId, msg: string) {
             if self.errMsg != null { return; }
             self.errMsg = self.graph.errorAt(modId, nid, msg);
+        }
+
+        keepErrAt :: (self: *SymbolTable, modId: u32, nid: ast.NodeId, msg: string) {
+            self.keptErrs.append(self.graph.errorAt(modId, nid, msg));
+        }
+
+        isAmbiguousNamespace :: (self: *SymbolTable, scopeId: u32, name: string) -> bool {
+            reqMod := self.scopes.items[scopeId].modId;
+            cur : ?u32 = scopeId;
+            while cur != null {
+                sid := cur?!;
+                envId := self.envOf(sid);
+                if self.scopes.items[envId].byName.get(name) != null { return false; }
+                visit := self.beginVisit();
+                self.markVisited(visit, envId);
+                hits := List(DeclEntry).withCapacity(4);
+                defer hits.deinit();
+                fCount := self.scopes.items[sid].flatImports.len;
+                fi : i64 = 0;
+                while fi < fCount {
+                    impScope := self.scopes.items[sid].flatImports.items[fi];
+                    self.lookupSpreadAll(impScope, name, reqMod, scopeId, true, visit, *hits, null, 0);
+                    fi += 1;
+                }
+                self.endVisit();
+                if hits.len > 1 {
+                    allNs := true;
+                    hi : i64 = 0;
+                    while hi < hits.len {
+                        if hits.items[hi].kind != .namespace_d { allNs = false; break; }
+                        hi += 1;
+                    }
+                    return allNs;
+                }
+                cur = self.scopes.items[sid].parentScope;
+            }
+            return false;
+        }
+
+        hasFlatImportedType :: (self: *SymbolTable, scopeId: u32, name: string) -> bool {
+            reqMod := self.scopes.items[scopeId].modId;
+            cur : ?u32 = scopeId;
+            while cur != null {
+                sid := cur?!;
+                envId := self.envOf(sid);
+                visit := self.beginVisit();
+                self.markVisited(visit, envId);
+                hits := List(DeclEntry).withCapacity(4);
+                defer hits.deinit();
+                fCount := self.scopes.items[sid].flatImports.len;
+                fi : i64 = 0;
+                while fi < fCount {
+                    impScope := self.scopes.items[sid].flatImports.items[fi];
+                    self.lookupSpreadAll(impScope, name, reqMod, scopeId, true, visit, *hits, null, 0);
+                    fi += 1;
+                }
+                self.endVisit();
+                visiting : List(DeclEntry) = .{};
+                defer visiting.deinit();
+                hi : i64 = 0;
+                while hi < hits.len {
+                    if self.matchesDomain(hits.items[hi], .type_only, *visiting) { return true; }
+                    hi += 1;
+                }
+                cur = self.scopes.items[sid].parentScope;
+            }
+            return false;
+        }
+
+        hasOutOfViewTypeFn :: (self: *SymbolTable, modId: u32, name: string) -> bool {
+            visiting : List(DeclEntry) = .{};
+            defer visiting.deinit();
+            i : i64 = 0;
+            while i < self.modRootScope.len {
+                if i != modId as i64 and !self.graph.isLibraryModule(i as u32) {
+                    root : *ScopeRec = *self.scopes.items[self.modRootScope.items[i]];
+                    if idx := root.byName.get(name) {
+                        decl := root.entries.items[idx];
+                        if !decl.isPrivate {
+                            resolved := if decl.kind == .const_d then (self.resolveAliasTarget(decl, *visiting) ?? decl) else decl;
+                            if resolved.kind == .fn_d and self.isTypeFnDecl(resolved) { return true; }
+                        }
+                    }
+                }
+                i += 1;
+            }
+            return false;
+        }
+
+        hasPrivateNamespaceOutOfView :: (self: *SymbolTable, modId: u32, name: string) -> bool {
+            i : i64 = 0;
+            while i < self.modRootScope.len {
+                if i != modId as i64 and !self.graph.isLibraryModule(i as u32) {
+                    root : *ScopeRec = *self.scopes.items[self.modRootScope.items[i]];
+                    if idx := root.byName.get(name) {
+                        decl := root.entries.items[idx];
+                        if decl.isPrivate and (decl.kind == .namespace_d or decl.kind == .scope_d) { return true; }
+                    }
+                }
+                i += 1;
+            }
+            return false;
         }
 
         build :: (g: *imports.ProgramGraph) -> SymbolTable {
@@ -342,7 +460,14 @@ symbols :: scope {
                 while cj < self.contextExtends.len {
                     if slice.equal(self.contextExtends.items[ci].fieldName, self.contextExtends.items[cj].fieldName) {
                         dup := self.contextExtends.items[cj];
-                        self.setErrAt(dup.modId, dup.nodeId, concat("duplicate context field '", concat(dup.fieldName, "'")));
+                        if self.errMsg != null { return; }
+                        first := self.contextExtends.items[ci];
+                        origin : *imports.ParsedModule = *self.graph.modules.items[first.modId];
+                        at := self.graph.modules.items[dup.modId].tree.nodes.items[dup.nodeId].span;
+                        previous := origin.tree.nodes.items[first.nodeId].span;
+                        msg := concat("duplicate context field '", concat(dup.fieldName, "': the Context namespace is program-global and flat — every field name must be declared exactly once"));
+                        note := concat("'", concat(first.fieldName, concat("' first declared here, by ", origin.path)));
+                        self.errMsg = self.graph.errorWithNote(dup.modId, at, msg, first.modId, previous, note);
                         return;
                     }
                     cj += 1;
@@ -446,10 +571,6 @@ symbols :: scope {
 
         addEntry :: (self: *SymbolTable, scopeId: u32, e: DeclEntry) {
             if self.errMsg != null { return; }
-            if e.name.len > 0 and e.name[0] == '@' and !self.graph.isStdlibModule(e.modId) {
-                self.setErrAt(e.modId, e.nodeId, concat("'", concat(e.name, "' is a compiler-reserved '@' declaration name")));
-                return;
-            }
             target := self.envOf(scopeId);
             sc : *ScopeRec = *self.scopes.items[target];
             if e.name.len > 0 {
@@ -461,12 +582,17 @@ symbols :: scope {
                     if ex.kind == .runtime_class_d and e.kind == .runtime_class_d {
                         return;
                     }
+                    self.dupName = e.name;
+                    self.dupModId = e.modId;
+                    self.dupNodeId = e.nodeId;
                     self.setErrAt(e.modId, e.nodeId, concat("duplicate top-level declaration '", concat(e.name, "'")));
                     return;
                 }
             }
             idx := sc.entries.len as u32;
-            sc.entries.append(e);
+            entry := e;
+            if self.expandingDirectives { entry.fromExpansion = true; }
+            sc.entries.append(entry);
             if e.name.len > 0 {
                 sc.byName.put(e.name, idx);
             }
@@ -611,8 +737,7 @@ symbols :: scope {
                 case .scope_decl: |idx| {
                     sc := self.graph.modules.items[modId].tree.scopeDecls.items[idx];
                     if sc.name.len > 0 and sc.name[0] == '@' and !self.graph.isStdlibModule(modId) {
-                        self.setErrAt(modId, nid, concat("'", concat(sc.name, "' is a compiler-reserved '@' scope name")));
-                        return;
+                        self.scopes.items[scopeId].collectedStmts.append(nid);
                     }
                     parentEnv := self.envOf(scopeId);
                     targetEnv : ?u32 = null;
@@ -703,7 +828,7 @@ symbols :: scope {
                             }
                         }
                         case .c_import_decl: |idx| {
-                            if unitIdx := self.ensureCImportUnit(modId, inner, idx) {
+                            if unitIdx := self.ensureCImportUnit(modId, nid, idx) {
                                 childId := self.scopes.len as u32;
                                 self.scopes.append(ScopeRec{
                                     id = childId,
@@ -785,7 +910,7 @@ symbols :: scope {
                 case .context_extend_decl: |idx| {
                     ce := self.graph.modules.items[modId].tree.contextExtends.items[idx];
                     if ce.default_expr == null {
-                        self.setErrAt(modId, nid, concat("@context.extend '", concat(ce.name, "' has no default value")));
+                        self.setErrAt(modId, nid, concat("@context.extend '", concat(ce.name, "' has no default value — the default context must be constructible before `main` runs")));
                         return;
                     }
                     self.contextExtends.append(ContextExtendEntry{
@@ -797,7 +922,7 @@ symbols :: scope {
                     });
                 }
                 case .error_directive: |msg| {
-                    self.setErrAt(modId, nid, msg);
+                    self.keepErrAt(modId, nid, msg);
                 }
                 case .c_import_decl: |idx| {
                     ci := self.graph.modules.items[modId].tree.cImportDecls.items[idx];
@@ -911,9 +1036,15 @@ symbols :: scope {
                             }
                             case .bool_v: |b| {
                                 if b {
+                                    if eb := ie.else_branch {
+                                        self.recordUntakenBranch(modId, scopeId, ie.condition, "this `inline if`", eb);
+                                    }
                                     self.collectNode(modId, scopeId, ie.then_branch);
-                                } else if eb := ie.else_branch {
-                                    self.collectNode(modId, scopeId, eb);
+                                } else {
+                                    self.recordUntakenBranch(modId, scopeId, ie.condition, "this `inline if`", ie.then_branch);
+                                    if eb := ie.else_branch {
+                                        self.collectNode(modId, scopeId, eb);
+                                    }
                                 }
                                 return;
                             }
@@ -986,6 +1117,18 @@ symbols :: scope {
                             }
                             ai += 1;
                         }
+                        takenBody : ?ast.NodeId = chosen;
+                        if takenBody == null { takenBody = elseBody; }
+                        uai : u32 = 0;
+                        while uai < me.arms.len {
+                            ub := tree.matchArms.items[me.arms.start + uai].body;
+                            isTaken := false;
+                            if tb := takenBody { isTaken = tb == ub; }
+                            if !isTaken {
+                                self.recordUntakenBranch(modId, scopeId, nid, "this `inline match`", ub);
+                            }
+                            uai += 1;
+                        }
                         if b := chosen {
                             self.collectNode(modId, scopeId, b);
                         } else if eb := elseBody {
@@ -995,6 +1138,16 @@ symbols :: scope {
                 }
                 else: {}
             }
+        }
+
+        recordUntakenBranch :: (self: *SymbolTable, modId: u32, scopeId: u32, spanNode: ast.NodeId, what: string, bodyNode: ast.NodeId) {
+            self.untakenBranches.append(UntakenBranch{
+                modId = modId,
+                scopeId = scopeId,
+                spanNode = spanNode,
+                what = what,
+                bodyNode = bodyNode,
+            });
         }
 
         sameDecl :: (a: DeclEntry, b: DeclEntry) -> bool {
@@ -1359,6 +1512,7 @@ symbols :: scope {
             vi : i64 = 0;
             while vi < visiting.len {
                 if visiting.items[vi].modId == entry.modId and visiting.items[vi].nodeId == entry.nodeId {
+                    visiting.append(entry);
                     return .cycle;
                 }
                 vi += 1;
@@ -1428,7 +1582,6 @@ symbols :: scope {
                             return .ambiguous;
                         }
                         case .cycle: {
-                            while visiting.len > mark { _ = visiting.pop(); }
                             return .cycle;
                         }
                     }
@@ -1462,10 +1615,16 @@ symbols :: scope {
                 pos = if nextDot < path.len then nextDot + 1 else path.len;
             }
             out := self.resolveAliasTargetWithOrder(cur, visiting, orderMod, maxPos);
-            while visiting.len > mark { _ = visiting.pop(); }
             match out {
-                case .resolved: |resolved| return .resolved(self.pinScopeEntry(resolved, entry.scopeId));
-                else: return out;
+                case .cycle: return .cycle;
+                case .resolved: |resolved| {
+                    while visiting.len > mark { _ = visiting.pop(); }
+                    return .resolved(self.pinScopeEntry(resolved, entry.scopeId));
+                }
+                else: {
+                    while visiting.len > mark { _ = visiting.pop(); }
+                    return out;
+                }
             }
         }
 
@@ -2297,7 +2456,7 @@ symbols :: scope {
                 return true;
             }
             prevCount := self.graph.modules.len;
-            if !self.graph.resolveImportDecl(modId, importIdx) {
+            if !self.graph.resolveImportDecl(modId, nid, importIdx) {
                 if m := self.graph.errMsg {
                     self.errMsg = m;
                 } else {
@@ -2335,6 +2494,14 @@ symbols :: scope {
                 return null;
             };
             return unitIdx;
+        }
+
+        enumDeclName :: (self: *SymbolTable, enumModId: u32, enumNodeId: ast.NodeId) -> string {
+            tree := *self.graph.modules.items[enumModId].tree;
+            match tree.nodes.items[enumNodeId].data {
+                case .enum_decl: |edIdx| return tree.enumDecls.items[edIdx].name;
+                else: return "enum";
+            }
         }
 
         enumHasVariant :: (self: *SymbolTable, enumModId: u32, enumNodeId: ast.NodeId, variant: string) -> bool {
@@ -2678,7 +2845,8 @@ symbols :: scope {
                         case .bare_tag: |rs| return .bool_v(slice.equal(ls, rs));
                         case .enum_tag: |re| {
                             if !self.enumHasVariant(re.modId, re.nodeId, ls) {
-                                return .err(concat("'", concat(ls, "' is not a variant of this enum")));
+                                eName := self.enumDeclName(re.modId, re.nodeId);
+                                return .err(concat("this arm names no variant of '", concat(eName, "'")));
                             }
                             return .bool_v(slice.equal(ls, re.variant));
                         }
@@ -2707,7 +2875,8 @@ symbols :: scope {
                         }
                         case .bare_tag: |rs| {
                             if !self.enumHasVariant(le.modId, le.nodeId, rs) {
-                                return .err(concat("'", concat(rs, "' is not a variant of this enum")));
+                                eName := self.enumDeclName(le.modId, le.nodeId);
+                                return .err(concat("this arm names no variant of '", concat(eName, "'")));
                             }
                             return .bool_v(slice.equal(le.variant, rs));
                         }
@@ -2875,10 +3044,10 @@ symbols :: scope {
                             still.append(ps);
                         }
                         case .ambiguous: {
-                            self.setErrAt(ps.modId, ps.nodeId, "spread target is ambiguous");
+                            self.keepErrAt(ps.modId, ps.nodeId, "spread target is ambiguous");
                         }
                         case .not_namespace: {
-                            self.setErrAt(ps.modId, ps.nodeId, "spread target is not a scope or namespace");
+                            self.keepErrAt(ps.modId, ps.nodeId, "spread target is not a scope or namespace");
                         }
                     }
                     wi += 1;
@@ -2922,9 +3091,15 @@ symbols :: scope {
                                 case .bool_v: |b| {
                                     madeProgress = true;
                                     if b {
+                                        if eb := ie.else_branch {
+                                            self.recordUntakenBranch(pe.modId, pe.scopeId, ie.condition, "this `inline if`", eb);
+                                        }
                                         self.collectNode(pe.modId, pe.scopeId, ie.then_branch);
-                                    } else if eb := ie.else_branch {
-                                        self.collectNode(pe.modId, pe.scopeId, eb);
+                                    } else {
+                                        self.recordUntakenBranch(pe.modId, pe.scopeId, ie.condition, "this `inline if`", ie.then_branch);
+                                        if eb := ie.else_branch {
+                                            self.collectNode(pe.modId, pe.scopeId, eb);
+                                        }
                                     }
                                 }
                                 else: {
@@ -2998,6 +3173,18 @@ symbols :: scope {
                                         still.append(pe);
                                     } else {
                                         madeProgress = true;
+                                        takenBody : ?ast.NodeId = chosen;
+                                        if takenBody == null { takenBody = elseBody; }
+                                        uai : u32 = 0;
+                                        while uai < me.arms.len {
+                                            ub := tree.matchArms.items[me.arms.start + uai].body;
+                                            isTaken := false;
+                                            if tb := takenBody { isTaken = tb == ub; }
+                                            if !isTaken {
+                                                self.recordUntakenBranch(pe.modId, pe.scopeId, pe.nodeId, "this `inline match`", ub);
+                                            }
+                                            uai += 1;
+                                        }
                                         if b := chosen {
                                             self.collectNode(pe.modId, pe.scopeId, b);
                                         } else if eb := elseBody {

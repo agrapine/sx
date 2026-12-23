@@ -45,33 +45,12 @@ for exit_file in "$EXP_DIR"/*.exit; do
     actual_err=$(normalize < "$TMP_ERR")
 
     target_exit=$(cat "$exit_file")
-    if [[ -f "$EXP_DIR/${name}.stdout" ]]; then
-        target_out=$(normalize < "$EXP_DIR/${name}.stdout")
-        target_err=$(normalize < "$EXP_DIR/${name}.stderr")
-        if [[ "$actual_exit" == "$target_exit" && "$actual_out" == "$target_out" && "$actual_err" == "$target_err" ]]; then
-            matches=1
-        else
-            matches=0
-        fi
+    target_out=$(normalize < "$EXP_DIR/${name}.stdout")
+    target_err=$(normalize < "$EXP_DIR/${name}.stderr")
+    if [[ "$actual_exit" == "$target_exit" && "$actual_out" == "$target_out" && "$actual_err" == "$target_err" ]]; then
+        matches=1
     else
-        # A spec-only target (e6br5) has no exact bytes to diff — its target is
-        # prose in `<name>.target.md`. Exit alone is far too weak a match: this
-        # case exits 1 for its diagnosed form AND for any unrelated compile
-        # error, so a bit-rotted source scored LEAKED while never reaching the
-        # behaviour under test. Require the spec's signature in stderr too;
-        # `<name>.target.grep` holds that substring.
         matches=0
-        if [[ "$actual_exit" == "$target_exit" ]]; then
-            grep_file="$EXP_DIR/${name}.target.grep"
-            if [[ -f "$grep_file" ]]; then
-                pat=$(cat "$grep_file")
-                if printf '%s' "$actual_err" | grep -qF "$pat"; then matches=1; fi
-            else
-                printf '  %-55s SPEC-NO-GREP (add %s.target.grep)\n' "$name" "$name"
-                MISSING=$((MISSING + 1))
-                continue
-            fi
-        fi
     fi
 
     if [[ $matches -eq 1 ]]; then
