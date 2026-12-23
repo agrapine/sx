@@ -645,7 +645,7 @@ def module_platform(triple):
         return "android"
     if "uefi" in triple:
         return "uefi"
-    if "none" in triple or "sox" in triple:
+    if "none" in triple or "sox" in triple or triple == "wasm32-unknown-unknown":
         return "none"
     if is_simulator_target(triple):
         return "ios-simulator"
@@ -1677,6 +1677,9 @@ def self_test(args):
           and not same_target("aarch64-unknown-linux-gnu", expand_target("android"))
           and not same_target("x86_64-unknown-linux-android21", expand_target("android"))
           and not same_target("arm64-apple-ios15.0", expand_target("ios-sim"))
+          and same_target("wasm32-unknown-unknown", "wasm32-none")
+          and not same_target("wasm32-unknown-emscripten", "wasm32-none")
+          and not same_target("wasm32-unknown-wasi", "wasm32-none")
           and not same_target("x86_64-unknown-none-elf", expand_target("x86_64-uefi"))
           and same_target("x86_64-unknown-none-elf", expand_target("x86_64-sox")),
           "a module triple names the target of a shorthand and the CPU of a full target")
