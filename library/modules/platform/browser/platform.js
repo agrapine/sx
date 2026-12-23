@@ -10,6 +10,7 @@ function modifiers(e) {
 export function platform(host) {
     const {canvas} = host;
     let input, listeners, request, transfer, visible;
+    let handed = 0, over = false;
     const contacts = new Map();
     const keys = new Map();
 
@@ -87,6 +88,65 @@ export function platform(host) {
             -e.deltaX * scale, -e.deltaY * scale, e.deltaMode === WheelEvent.DOM_DELTA_PIXEL);
     }
 
+    // Hands the app the bytes of `files`, each at a path of its own. A file that
+    // the browser cannot read, such as a folder, is left out.
+    async function handOver(files, end) {
+        const {signal} = listeners;
+        const read = await Promise.all(files.map(file => file.arrayBuffer().catch(() => null)));
+        if (signal.aborted) return;
+        files.forEach((file, i) => {
+            if (!read[i]) return;
+            const path = "/items/" + ++handed + "/" + file.name;
+            host.files.set(path, {bytes: new Uint8Array(read[i]), changed: file.lastModified});
+            const [p, n, t] = [path, file.name, file.type].map(s => encode.encode(s));
+            send(encode.encode(path + file.name + file.type), () => host.exports.sx_browser_file(p.length, n.length, t.length));
+        });
+        end();
+    }
+
+    function pick(accept, multiple) {
+        const picker = document.createElement("input");
+        picker.type = "file";
+        picker.multiple = multiple;
+        // `accept` has no name for every file.
+        picker.accept = accept.split(",").includes("*/*") ? "" : accept;
+        picker.style.display = "none";
+        const end = () => {
+            picker.remove();
+            handOver([...picker.files], () => host.exports.sx_browser_picked());
+        };
+        picker.addEventListener("change", end);
+        picker.addEventListener("cancel", end);
+        // iOS drops a picker that is not in the page before the user is done.
+        document.body.append(picker);
+        picker.click();
+    }
+
+    function drag(e) {
+        const {types} = e.dataTransfer;
+        if (!types.includes("Files") && !types.includes("text/plain")) return;
+        e.preventDefault();
+        const rect = canvas.getBoundingClientRect();
+        const x = e.clientX - rect.left, y = e.clientY - rect.top;
+        over = e.type === "dragover";
+        if (over) {
+            e.dataTransfer.dropEffect = "copy";
+            host.exports.sx_browser_drag(true, x, y);
+            return;
+        }
+        const files = [...e.dataTransfer.files];
+        const text = files.length ? "" : e.dataTransfer.getData("text/plain");
+        handOver(files, () => {
+            if (text) send(encode.encode(text), length => host.exports.sx_browser_drop_text(length));
+            host.exports.sx_browser_dropped(x, y);
+        });
+    }
+
+    function dragLeave() {
+        if (over) host.exports.sx_browser_drag(false, 0, 0);
+        over = false;
+    }
+
     function dispose() {
         cancelAnimationFrame(request);
         listeners?.abort();
@@ -133,6 +193,9 @@ export function platform(host) {
         }
         canvas.addEventListener("lostpointercapture", e => pointer(e, "pointercancel"), {signal});
         canvas.addEventListener("wheel", wheel, {signal, passive: false});
+        canvas.addEventListener("dragover", drag, {signal});
+        canvas.addEventListener("dragleave", dragLeave, {signal});
+        canvas.addEventListener("drop", drag, {signal});
         canvas.addEventListener("contextmenu", e => e.preventDefault(), {signal});
         window.addEventListener("keydown", key, {signal});
         window.addEventListener("keyup", key, {signal});
@@ -180,6 +243,9 @@ export function platform(host) {
             } else {
                 input.blur();
             }
+        },
+        sx_browser_pick(ptr, len, multiple) {
+            pick(decode.decode(new Uint8Array(host.memory.buffer, ptr >>> 0, len >>> 0)), !!multiple);
         },
         sx_browser_keyboard_height: () => document.activeElement === input && window.visualViewport
             ? Math.max(0, innerHeight - visualViewport.height - visualViewport.offsetTop) : 0,

@@ -41,7 +41,7 @@ export async function start(canvas) {
         load("app.wasm").then(r => r.arrayBuffer()).then(bytes => WebAssembly.compile(bytes)),
         loadAssets(),
     ]);
-    const host = {canvas, assets};
+    const host = {canvas, assets, files: new Map()};
     const env = bindings(host);
     checkImports(module, env);
     const instance = await WebAssembly.instantiate(module, {env});

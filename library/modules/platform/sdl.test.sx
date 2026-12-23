@@ -6,6 +6,7 @@
 @import "modules/platform/types.sx";
 @import "modules/platform/sdl_web.sx";
 @import "modules/platform/sdl3.sx";
+@import "modules/platform/sdl_files.sx";
 inline if @host.os == .macos {
     @import "modules/platform/sdl_macos.sx";
 }
@@ -236,7 +237,7 @@ inline if @host.os == .macos {
     try test.expect(pinch.take(*ev9) == null);
 }
 
-@test("SDL dropFile on window 0 opens URLs but ignores file paths and windowed drops") {
+@test("SDL dropFile on window 0 opens a URL and is no event for a file path") {
     e1 : SDL_Event = .dropFile(.{ timestamp = 1, windowId = 0, x = 0.0, y = 0.0, source = null, data = "sxlinks://open/42" });
     pe1 := translateSdlEvent(*e1);
     try test.expect(pe1 != null);
@@ -249,9 +250,6 @@ inline if @host.os == .macos {
 
     e2 : SDL_Event = .dropFile(.{ timestamp = 1, windowId = 0, x = 0.0, y = 0.0, source = null, data = "/tmp/notes.txt" });
     try test.expect(translateSdlEvent(*e2) == null);
-
-    e3 : SDL_Event = .dropFile(.{ timestamp = 1, windowId = 1, x = 0.0, y = 0.0, source = null, data = "https://example.com" });
-    try test.expect(translateSdlEvent(*e3) == null);
 }
 
 // SDL as one window on a display of 1600 by 1000 usable points, at twice as
@@ -330,6 +328,32 @@ fakeSdl :: scope {
         }
         false
     }
+    // The types of the events that the platform registered, and whether SDL
+    // still queues them.
+    HANDOVER : u32 : 0x8000;
+    gQuit := false;
+    gPicker : ?*void = null;
+    fakeRegisterEvents :: (count: i32) -> u32 @export("SDL_RegisterEvents") { HANDOVER }
+    fakePushEvent :: (event: *SDL_Event) -> bool @export("SDL_PushEvent") {
+        if gQuit { return false; }
+        gQueued = event.*;
+        true
+    }
+    fakePeepEvents :: (events: *SDL_Event, count: i32, action: SDL_EventAction, minType: u32, maxType: u32) -> i32 @export("SDL_PeepEvents") {
+        event := gQueued ?? return 0;
+        events.* = event;
+        gQueued = null;
+        1
+    }
+    fakeCreateThread :: (fn: (*void) -> i32 @abi(.c), name: [*:0]u8, data: *void, begin: ?*void, end: ?*void) -> ?*void @export("SDL_CreateThreadRuntime") {
+        _ = fn(data);
+        (*gWindow) as *void
+    }
+    fakeDetachThread :: (thread: *void) @export("SDL_DetachThread") {}
+    fakeOpenFileDialog :: (callback: (data: *void, files: ?[*]?[*:0]u8, filter: i32) -> void @abi(.c), data: *void, window: ?*void, filters: ?*SDL_DialogFileFilter, filterCount: i32, location: ?[*:0]u8, many: bool) @export("SDL_ShowOpenFileDialog") {
+        gPicker = data;
+    }
+
     fakeWindowSize :: (window: *void, w: *i32, h: *i32) -> bool @export("SDL_GetWindowSize") {
         w.* = gWindow.width;
         h.* = gWindow.height;
@@ -562,4 +586,77 @@ tellEvents :: (says: string, batch: []PlatformEvent) {
     fakeSdl.report("the window shown", .windowShown(window));
 
     try g.expect("expected/sdl_background_and_foreground.txt");
+}
+
+// What a platform picks and drops as it shuts down: a pick that no poll took, a
+// drop that has not ended, and a dialog that closes only after SDL quit.
+shutDownWithFiles :: () -> ! {
+    defer { fakeSdl.gQuit = false; }
+    plat := fakeSdl.platform();
+    temp := process.tempDir();
+    defer context.allocator.free(temp);
+    source := format("{}/sx-sdl-pick.pdf\0", temp);
+    defer context.allocator.free(source);
+    try fs.writeFile(source[..source.len - 1], "%PDF");
+    defer { fs.deleteFile(source[..source.len - 1]) catch {}; }
+    paths : [2]?[*:0]u8 = .[source.ptr as [*:0]u8, null];
+    chosen : [*]?[*:0]u8 = *paths[0];
+    plat.pickFiles(.["*/*"], true);
+    sdlPicked(fakeSdl.gPicker?!, chosen, 0);
+    copy := "";
+    match plat.handedOver(*fakeSdl.gQueued?!)?!.items.items[0] {
+        case .file: |f| { copy = context.allocator.clone(f.path); }
+        else: {}
+    }
+    defer context.allocator.free(copy);
+    try test.expect(fs.exists(copy) catch false);
+    dropping : SDL_Event = .dropFile(.{ timestamp = 1, windowId = 1, x = 0.0, y = 0.0, source = null, data = paths[0] });
+    plat.takeDrag(*dropping);
+    plat.pickFiles(.["image/*"], false);
+    plat.shutdown();
+    try test.expect(fakeSdl.gQueued == null);
+    try test.expect(!(fs.exists(copy) catch true));
+    try test.expect(fs.exists(source[..source.len - 1]) catch false);
+
+    fakeSdl.gQuit = true;
+    sdlPicked(fakeSdl.gPicker?!, chosen, 0);
+    try test.expect(fakeSdl.gQueued == null);
+}
+
+inline if @host.os == .macos {
+    MallocStatistics :: struct { blocks: u32; size: usize; maxSize: usize; reserved: usize; }
+    malloc_zone_statistics :: (zone: ?*void, stats: *MallocStatistics) @extern();
+}
+
+@test("SDL shutdown leaves no memory or copy of a pick, of a drop, or of a dialog that closes after it") {
+    inline if @host.os != .macos {
+        try test.skip("the count of malloc blocks is macOS's");
+    } else {
+        g := test.Golden.init();
+        defer g.deinit();
+        fakeSdl.gOut = *g;
+        try shutDownWithFiles();
+        before : MallocStatistics = ---;
+        after : MallocStatistics = ---;
+        malloc_zone_statistics(null, *before);
+        for 0..10 { try shutDownWithFiles(); }
+        malloc_zone_statistics(null, *after);
+        try test.expectEqual(after.blocks, before.blocks);
+    }
+}
+
+@test("The SDL file dialog lists the extensions of each type, and every file where a type has none known") {
+    cases : []struct { types: []string; pattern: ?string; } : .[
+        .{ types = .["application/pdf"], pattern = if @host.os == .linux then "pdf;PDF" else "pdf" },
+        .{ types = .["application/pdf", "*/*"], pattern = null },
+        .{ types = .["application/pdf", "application/x-unheard-of"], pattern = null },
+    ];
+    for it in cases {
+        pattern := sdlFilterPattern(it.types);
+        try test.expect((pattern == null) == (it.pattern == null));
+        if text := pattern {
+            try test.expect(text == it.pattern?!);
+            context.allocator.free(text);
+        }
+    }
 }

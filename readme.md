@@ -771,9 +771,27 @@ fluent.dropTarget(fluent.place(fluent.Label{ text = "Done" }, fluent.Mod{ bg = f
 
 A mouse drags a draggable view once it leaves the slop, before a list or a pan region takes the pointer. A touch or a pen lifts it once it holds still for `fluent.LONG_PRESS_NS`, where no context menu opens, and a touch that moves first scrolls the list as before. While a pointer carries the view, a copy of it follows the pointer over the tree, `fluent.isDragged(id)` holds for the source, and `fluent.isDropTargeted(id)` for the top drop target under the pointer. The release hands the target the items the source declares in the frame of the release. A release on no target, or a cancel, drops nothing. A drag from another app reaches the same targets through the root: the app hands `PlatformEvent.dropOver`, `dropExit` and `drop` to `root.dropOver(at)`, `root.dropExit()` and `root.drop(d)`.
 
-**File and photo pickers, and drops from other apps** — on a `UIKitPlatform`. `pickFiles(types, multiple)` shows the file picker for the Uniform Type Identifiers given (`.["public.item"]` for any file), and `pickPhotos(multiple)` the photo picker, which needs no leave to read the library and gives each photo in its first image type, JPEG for a HEIC photo. What the user picks arrives as `PlatformEvent.picked`, a `[]FileItem` with the `path` of a copy the app owns, the `name` the user saw and the `type`; a picker the user closed picks no file. On iPad the view takes a drop from another app: `dropOver(at)` follows the drag, `dropExit` ends one that leaves the view or ends over it without a drop, and `drop` brings the items once the host loaded them, a link or a text as itself and anything else as a copy of its file in the temporary directory.
+**File pickers, and drops from other apps** — on a `Platform`. `pickFiles(types, multiple)` shows the system's file picker for the MIME types given: a type, a family such as `image/*`, and `*/*` for any file. What the user picks arrives as `PlatformEvent.picked`, a `[]FileItem` with the `path` of a copy the app owns, the `name` the user saw and the MIME `type`, `application/octet-stream` where the host knows none. A picker the user closed, or that the system cannot show, picks no file. A drag from another app over the view or the window gives `dropOver(at)` as it moves, `dropExit` as it leaves or ends without a drop, and `drop` with its `DropItem`s once the host copied the files.
 
-On an `AndroidPlatform`, `pickFiles(types, multiple)` shows the system file picker (`ACTION_OPEN_DOCUMENT`) for the MIME types given (`.["*/*"]` for any file), and `pickPhotos(multiple)` the photo picker: the system's from API 33, which needs no leave to read the photos, and below it an app that gets content of an image type. The app's Activity hands `onActivityResult` to `sxAndroidActivityResult`. A thread of the host reads each `content://` URI the picker gives through the `ContentResolver` and copies its bytes into a directory of its own under the app's cache directory, and `picked` brings the copies once all are copied, with the name the provider gives and the MIME type as `type`; a picker the user closed, or one no app shows, picks no file. In split screen and in a free-form window the view takes a drag from another app, such as a file from Files: `dropOver(at)` follows it, `dropExit` ends one that leaves the view or ends over it without a drop, and `drop` brings the items once the host copied the files, a content URI as a copy of its file, any other URI as `url` and a text as `text`. From API 24 the drop gets the permissions to read the URIs of the other app, which go once the files are copied. The SDL hosts have no pickers and take no drop.
+```sx
+plat.pickFiles(.["image/*", "application/pdf"], true);
+
+for e in plat.pollEvents() {
+    match e {
+        case .picked: |files| { for f in files { note.attach(f.path, f.name, f.type); } }
+        case .dropOver: |at| { root.dropOver(at); }
+        case .dropExit: { root.dropExit(); }
+        case .drop: |d| { root.drop(d); }
+        else: {}
+    }
+}
+```
+
+An `SdlPlatform` shows SDL's file dialog, which on Linux is the desktop portal's or Zenity's. The dialog lists files by the extensions that `mime.EXTENSIONS` (`modules/std/mime.sx`) has for the types, and every file where it has none for one of them. A thread copies each file into a new directory of the temporary directory. A folder is left out. A dropped text is one `text`, and SDL gives a dropped link as a text.
+
+On a `UIKitPlatform`, `pickPhotos(multiple)` shows the photo picker, which needs no leave to read the library and gives each photo in its first image type, JPEG for a HEIC photo, as `picked` too. The view takes a drop from another app on iPad: a link or a text as itself, and anything else as a copy of its file in the temporary directory.
+
+On an `AndroidPlatform`, the file picker is `ACTION_OPEN_DOCUMENT`, and `pickPhotos(multiple)` shows the photo picker: the system's from API 33, which needs no leave to read the photos, and below it an app that gets content of an image type. The app's Activity hands `onActivityResult` to `sxAndroidActivityResult`. A thread of the host reads each `content://` URI the picker gives through the `ContentResolver` and copies its bytes into a directory of its own under the app's cache directory, with the name and the MIME type the provider gives. The view takes a drag from another app, such as a file from Files, in split screen and in a free-form window: a content URI as a copy of its file, any other URI as `url` and a text as `text`. From API 24 the drop gets the permissions to read the URIs of the other app, which go once the files are copied.
 
 **Dictation** — on a `UIKitPlatform` and an `AndroidPlatform`. `dictate(session)` dictates what the user says into the `TextInputSession` of a text field or an editor, through the system speech recognition and the microphone:
 
@@ -894,6 +912,8 @@ Import [browser_audio.sx](library/modules/platform/browser_audio.sx) for Web Aud
 `browser_audio.sx` declares `sx_audio_open`, `sx_audio_pause`, `sx_audio_resume`, and `sx_audio_close`, and exports `sx_audio_render(delaySeconds: f64) -> ?[*]f32`. The host starts Web Audio on the first user gesture, suspends playback while paused or hidden, and closes the context on shutdown. For each scheduled block of `blockFrames` frames, the host passes `delaySeconds`, the delay until the first frame reaches the speakers. `BrowserAudio` adds that delay to `time.monoNs()` to compute `playTimeNs` for `mixIntoF32` and `fill`, so the mixer needs no `setOutputLatency`.
 
 `sx_audio_render` writes `blockFrames * 2` interleaved stereo `f32` samples (left then right) into the module's block buffer. It returns a pointer to that buffer, or null when audio is closed. The host reads the pointer as an unsigned 32-bit offset in current Wasm memory and copies the samples immediately into an `AudioBuffer`. `BrowserAudio` owns the buffer, reuses it on the next render call, and frees it in `close`.
+
+The browser shows a file picker only soon after the user pressed a key or touched the page, so call `pickFiles` from the frame that reads the event. The page holds the picked and the dropped files in memory. `fs` opens, reads, moves and deletes them by the `path` of their `FileItem`, and has no other file. Delete a file once the app is done with it.
 
 `assets.read` returns an owned copy. Import `modules/std/web.sx` to call `web.localStorage.get(key, byteLimit)` and `web.localStorage.set(key, text, byteLimit)`. The limit counts UTF-8 bytes. Free a returned string with the context allocator. If storage is unavailable or the value exceeds the limit, reads return null and writes return false.
 
