@@ -368,54 +368,6 @@ main :: () {
 }
 EOF
 
-cat > "$work/probe_failable_main_ok.sx" << 'EOF'
-E :: error { Fail };
-step :: (ok: bool) -> (i32, !E) {
-    if !ok { raise .Fail; }
-    return 42;
-}
-main :: () -> (i32, !E) {
-    v := try step(true);
-    return v;
-}
-EOF
-
-cat > "$work/probe_failable_main_err.sx" << 'EOF'
-E :: error { Fail };
-step :: (ok: bool) -> (i32, !E) {
-    if !ok { raise .Fail; }
-    return 42;
-}
-main :: () -> (i32, !E) {
-    v := try step(false);
-    return v;
-}
-EOF
-
-cat > "$work/probe_failable_main_sret_ok.sx" << 'EOF'
-BigErr :: error { Big: struct { a: i64; b: i64 } };
-step :: (ok: bool) -> (i32, !BigErr) {
-    if !ok { raise BigErr.Big{ a = 1, b = 2 }; }
-    return 37;
-}
-main :: () -> (i32, !BigErr) {
-    v := try step(true);
-    return v;
-}
-EOF
-
-cat > "$work/probe_failable_main_sret_err.sx" << 'EOF'
-BigErr :: error { Big: struct { a: i64; b: i64 } };
-step :: (ok: bool) -> !BigErr {
-    if !ok { raise BigErr.Big{ a = 10, b = 20 }; }
-    return;
-}
-main :: () -> !BigErr {
-    try step(false);
-    return;
-}
-EOF
-
 cat > "$work/probe_type_eq_branch.sx" << 'EOF'
 @import "modules/std.sx";
 
@@ -722,10 +674,6 @@ FEATURE_PARITY_SPECS=(
     "frem-typeinfo-edges|$work/probe_frem_typeinfo.sx"
     "error-payload|$work/probe_error_payload.sx"
     "const-aggregates|$work/probe_const_aggregates.sx"
-    "failable-main-ok|$work/probe_failable_main_ok.sx"
-    "failable-main-err|$work/probe_failable_main_err.sx"
-    "failable-main-sret-ok|$work/probe_failable_main_sret_ok.sx"
-    "failable-main-sret-err|$work/probe_failable_main_sret_err.sx"
     "type-eq-branch|$work/probe_type_eq_branch.sx"
     "narrow-slices|$work/probe_narrow_slices.sx"
     "conformance-lookup|$work/probe_conformance.sx"
@@ -748,7 +696,7 @@ run_arch() {
     local count=0
     while IFS= read -r base; do
         [ -z "$base" ] && continue
-        "$SX_BIN" ir-bin --target "$triple" "examples/basic/$base.sx" -o "$stage/$base.sir"
+        "$SX_BIN" ir-bin --backend native --target "$triple" "examples/basic/$base.sx" -o "$stage/$base.sir"
         "$work/sx-native" --arch "$arch" "$stage/$base.sir" -o "$stage/$base.$arch"
         count=$((count + 1))
     done < tests/native_parity_locked.txt
@@ -824,10 +772,10 @@ run_selfhost_checks() {
     local stage="$work/selfhost_$arch"
     mkdir -p "$stage"
 
-    "$SX_BIN" ir-bin --target "$triple" compiler/boot_lint.sx -o "$stage/boot_lint.sir"
-    "$SX_BIN" ir-bin --target "$triple" compiler/frontend/main.sx -o "$stage/sx_parse.sir"
-    "$SX_BIN" ir-bin --target "$triple" compiler/backend/native/main.sx -o "$stage/sx_native.sir"
-    "$SX_BIN" ir-bin --target "$triple" compiler/backend/llvm/main.sx -o "$stage/sx_llvm.sir"
+    "$SX_BIN" ir-bin --backend native --target "$triple" compiler/boot_lint.sx -o "$stage/boot_lint.sir"
+    "$SX_BIN" ir-bin --backend native --target "$triple" compiler/frontend/main.sx -o "$stage/sx_parse.sir"
+    "$SX_BIN" ir-bin --backend native --target "$triple" compiler/backend/native/main.sx -o "$stage/sx_native.sir"
+    "$SX_BIN" ir-bin --backend native --target "$triple" compiler/backend/llvm/main.sx -o "$stage/sx_llvm.sir"
 
     "$work/sx-native" --arch "$arch" "$stage/boot_lint.sir" -o "$stage/boot_lint.$arch"
     "$work/sx-native" --arch "$arch" "$stage/sx_parse.sir" -o "$stage/sx_parse.$arch"
@@ -960,7 +908,7 @@ check_reject() {
     local arch="$1" triple="$2" label="$3" src="$4" needle="$5"
     local sir="$work/reject_${arch}_${label}.sir"
     local out_bin="$work/reject_${arch}_${label}.elf"
-    "$SX_BIN" ir-bin --target "$triple" "$src" -o "$sir"
+    "$SX_BIN" ir-bin --backend native --target "$triple" "$src" -o "$sir"
     local out=""
     local rc=0
     set +e
@@ -980,6 +928,10 @@ run_reject_checks() {
 main :: () {
     print("{}\n", c.access("/nonexistent-sx-probe", 0));
 }
+EOF
+    cat > "$work/probe_failable_main.sx" << 'EOF'
+E :: error { Fail };
+main :: () -> !E { raise .Fail; }
 EOF
     cat > "$work/probe_builtin.sx" << 'EOF'
 @import "modules/std.sx";
@@ -1039,6 +991,7 @@ main :: () -> i32 {
 EOF
     fi
     check_reject "$arch" "$triple" "extern" "$work/probe_extern.sx" "unsupported extern function: access"
+    check_reject "$arch" "$triple" "failable_main" "$work/probe_failable_main.sx" "unsupported extern function: sx_trace_report_unhandled"
     check_reject "$arch" "$triple" "extern_global" "$work/probe_extern_global.sx" "unsupported extern global: sx_probe_ext_global"
     check_reject "$arch" "$triple" "builtin" "$work/probe_builtin.sx" "unsupported builtin: math_sin"
     check_reject "$arch" "$triple" "opcode" "$work/probe_va_start.sx" "unsupported opcode: va_start"
@@ -1051,7 +1004,7 @@ run_cpu_probe_check() {
     local arch="$1" triple="$2" vm="$3"
     local stage="$work/cpu_$arch"
     mkdir -p "$stage"
-    "$SX_BIN" ir-bin --target "$triple" "$work/probe_cpu_has.sx" -o "$stage/cpu_has.sir" >/dev/null
+    "$SX_BIN" ir-bin --backend native --target "$triple" "$work/probe_cpu_has.sx" -o "$stage/cpu_has.sir" >/dev/null
     "$work/sx-native" --arch "$arch" "$stage/cpu_has.sir" -o "$stage/cpu_has.$arch"
 
     python3 - "$arch" "$stage/cpu_has.$arch" "$vm" <<'PY'
@@ -1158,7 +1111,7 @@ run_feature_parity_checks() {
     for spec in "${FEATURE_PARITY_SPECS[@]}"; do
         local name="${spec%%|*}"
         local src="${spec#*|}"
-        "$SX_BIN" ir-bin --target "$triple" "$src" -o "$stage/$name.sir" >/dev/null
+        "$SX_BIN" ir-bin --backend native --target "$triple" "$src" -o "$stage/$name.sir" >/dev/null
         "$work/sx-native" --arch "$arch" "$stage/$name.sir" -o "$stage/$name.$arch"
     done
 
