@@ -1,0 +1,163 @@
+// The handler of a local HTTP/2 stream waits on a word that is not its
+// stream while DATA frames come. The bytes that it peeked before the wait
+// stay the same, and a `waitData` after the wait returns at once for the
+// bytes that came during it.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+
+heldGo : u32 = 0;
+lateGo : u32 = 0;
+
+writeAll :: (fd: i32, bytes: []u8) -> bool {
+    at := 0;
+    while at < bytes.len {
+        n := c.write(fd, *bytes.ptr[at], bytes.len - at);
+        if n <= 0 { return false; }
+        at += n;
+    }
+    true
+}
+
+readExact :: (fd: i32, dst: []u8) -> bool {
+    at := 0;
+    while at < dst.len {
+        n := c.read(fd, *dst.ptr[at], dst.len - at);
+        if n <= 0 { return false; }
+        at += n;
+    }
+    true
+}
+
+sendFrame :: (fd: i32, kind: i64, flags: i64, stream: i64, payload: []u8) -> bool {
+    head : [9]u8 = .[
+        (payload.len >> 16) as u8, (payload.len >> 8) as u8, payload.len as u8,
+        kind as u8, flags as u8,
+        (stream >> 24) as u8, (stream >> 16) as u8, (stream >> 8) as u8, stream as u8,
+    ];
+    if !writeAll(fd, head[..]) { return false; }
+    writeAll(fd, payload)
+}
+
+openStream :: (fd: i32, stream: i64, path: string) -> bool {
+    block := http.hpackEncode(.[
+        .{ name = ":method", value = "POST" },
+        .{ name = ":scheme", value = "http" },
+        .{ name = ":path", value = path },
+        .{ name = ":authority", value = "t" },
+    ]);
+    defer context.allocator.free(block);
+    sendFrame(fd, 1, 4, stream, block)
+}
+
+// Adds the DATA of `stream` to `body` until `body` holds `want` bytes, or
+// until a PING ACK where `want` is null. False where the read timed out.
+take :: (fd: i32, stream: i64, body: *StringBuilder, want: ?i64) -> bool {
+    while true {
+        if n := want { if body.bytes.len >= n { return true; } }
+        head : [9]u8 = ---;
+        if !readExact(fd, head[..]) { return false; }
+        len := (head[0] as i64 << 16) | (head[1] as i64 << 8) | head[2] as i64;
+        payload := mem.alloc(context.allocator, u8, len);
+        defer mem.free(context.allocator, payload);
+        if !readExact(fd, payload) { return false; }
+        if head[3] == 0 and head[8] as i64 == stream { body.write(payload); }
+        if head[3] == 6 and want == null { return true; }
+    }
+    false
+}
+
+wake :: (word: *u32) {
+    @atomicStore(u32, word, 1, .release);
+    io.wakeWord(word);
+}
+
+waitFor :: (word: *u32) {
+    while @atomicLoad(u32, word, .acquire) == 0 {
+        context.io.futexWait(word, 0, .none) catch { return; };
+    }
+}
+
+route :: (req: *http.Request, resp: *http.Response) {
+    stream := req.stream?!;
+    stream.write(resp, "init:") catch { return; };
+    if req.path == "/held" {
+        stream.waitData() catch { return; };
+        bytes, _ := stream.peek() catch { return; };
+        stream.write(resp, "held:") catch { return; };
+        waitFor(*heldGo);
+        stream.write(resp, bytes) catch { return; };
+        stream.consume(bytes.len);
+    } else {
+        waitFor(*lateGo);
+    }
+    stream.waitData() catch { return; };
+    late, _ := stream.peek() catch { return; };
+    stream.write(resp, late) catch { return; };
+    stream.consume(late.len);
+}
+
+ClientArg :: struct {
+    port: i64;
+    done: u32 = 0;
+}
+
+runClient :: (arg: *void) -> *void @abi(.c) {
+    ca : *ClientArg = arg;
+    defer wake(*ca.done);
+    addr := socket.sockaddrIn(ca.port, 0x0100007F);
+    fd := socket.connect(*addr) catch { return null; };
+    defer c.close(fd);
+    _ = socket.setIoTimeout(fd, 2000);
+    _ = writeAll(fd, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    _ = sendFrame(fd, 4, 0, 0, .[]);
+
+    // The answer to a PING comes after the server took the DATA before it.
+    held := StringBuilder.init();
+    _ = openStream(fd, 1, "/held");
+    _ = take(fd, 1, *held, 5);
+    _ = sendFrame(fd, 0, 0, 1, "AAAAAAAA");
+    _ = take(fd, 1, *held, 10);
+    _ = sendFrame(fd, 0, 0, 1, "BBBBBBBB");
+    _ = sendFrame(fd, 6, 0, 0, "PING0001");
+    _ = take(fd, 1, *held, null);
+    wake(*heldGo);
+    _ = take(fd, 1, *held, 26);
+    print("held: {}\n", held.finish());
+
+    late := StringBuilder.init();
+    _ = openStream(fd, 3, "/late");
+    _ = take(fd, 3, *late, 5);
+    _ = sendFrame(fd, 0, 0, 3, "go");
+    _ = sendFrame(fd, 6, 0, 0, "PING0002");
+    _ = take(fd, 3, *late, null);
+    wake(*lateGo);
+    _ = take(fd, 3, *late, 7);
+    print("late: {}\n", late.finish());
+    null
+}
+
+main :: () -> i64 {
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { return 1; };
+    push .{ io = *ev } {
+        srv, e := http.Server.init(.{
+            port = 0, bindAddr = "127.0.0.1", maxConn = 4, streamRequestBody = true,
+        }, route);
+        if e { return 1; }
+        ps := *srv;
+        ca : ClientArg = .{ port = srv.cfg.port };
+        pca := *ca;
+        th := thread.Thread.spawn(runClient, pca) catch { return 1; };
+        g : io.Group = .{};
+        g.async(||_{ ps } { ps.run(); });
+        g.async(||_{ ps, pca } {
+            waitFor(*pca.done);
+            ps.stop();
+        });
+        g.await() catch {};
+        th.join();
+        srv.close();
+    }
+    ev.deinit();
+    0
+}

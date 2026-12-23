@@ -1,0 +1,288 @@
+// A local HTTP/2 stream on a worker loop reserves a DATA span, writes the
+// first half, and parks while a WINDOW_UPDATE, a PING ACK, and another
+// stream's response flush on the same connection. Normal commit, a shorter
+// replacement reserve, and cancellation by RST_STREAM each leave all frames
+// intact and never stall control frames.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+
+PRE_FILL :: 520000;
+TRIGGER_FILL :: 8000;
+
+Frame :: struct {
+    kind: u8 = 0;
+    flags: u8 = 0;
+    stream: i64 = 0;
+    payload: []u8 = .[];
+}
+
+writeAll :: (fd: i32, bytes: []u8) -> bool {
+    at := 0;
+    while at < bytes.len {
+        n := c.write(fd, *bytes.ptr[at], bytes.len - at);
+        if n <= 0 { return false; }
+        at += n;
+    }
+    true
+}
+
+readExact :: (fd: i32, dst: []u8) -> bool {
+    at := 0;
+    while at < dst.len {
+        n := c.read(fd, *dst.ptr[at], dst.len - at);
+        if n <= 0 { return false; }
+        at += n;
+    }
+    true
+}
+
+sendFrame :: (fd: i32, kind: i64, flags: i64, stream: i64, payload: []u8) -> bool {
+    head : [9]u8 = .[
+        (payload.len >> 16) as u8, (payload.len >> 8) as u8, payload.len as u8,
+        kind as u8, flags as u8,
+        (stream >> 24) as u8, (stream >> 16) as u8, (stream >> 8) as u8, stream as u8,
+    ];
+    if !writeAll(fd, head[..]) { return false; }
+    if payload.len > 0 { return writeAll(fd, payload); }
+    true
+}
+
+readFrame :: (fd: i32) -> ?Frame {
+    head : [9]u8 = ---;
+    if !readExact(fd, head[..]) { return null; }
+    len := (head[0] as i64 << 16) | (head[1] as i64 << 8) | head[2] as i64;
+    stream := ((head[5] & 0x7f) as i64 << 24) | (head[6] as i64 << 16) | (head[7] as i64 << 8) | head[8] as i64;
+    payload : []u8 = .[];
+    if len > 0 {
+        payload = mem.alloc(context.allocator, u8, len);
+        if !readExact(fd, payload) { return null; }
+    }
+    Frame{ kind = head[3], flags = head[4], stream = stream, payload = payload }
+}
+
+openStream :: (fd: i32, stream: i64, path: string, end: bool) -> bool {
+    block := http.hpackEncode(.[
+        .{ name = ":method", value = "POST" },
+        .{ name = ":scheme", value = "http" },
+        .{ name = ":path", value = path },
+        .{ name = ":authority", value = "t" },
+    ]);
+    defer context.allocator.free(block);
+    sendFrame(fd, 1, if end then 5 else 4, stream, block)
+}
+
+readPart :: (stream: http.BodyStream, want: i64) -> bool {
+    got := 0;
+    while got < want {
+        bytes, ended := stream.peek() catch { return false; };
+        if bytes.len > 0 {
+            take := if bytes.len < want - got then bytes.len else want - got;
+            stream.consume(take);
+            got += take;
+            continue;
+        }
+        if ended { return false; }
+        stream.waitData() catch { return false; };
+    }
+    true
+}
+
+cancelCommitRaised := false;
+
+route :: (req: *http.Request, resp: *http.Response) {
+    if req.path == "/other" {
+        resp.body = "other";
+        return;
+    }
+    stream := req.stream?!;
+    if req.path == "/normal" {
+        if !readPart(stream, PRE_FILL) { return; }
+        stream.write(resp, "init:") catch { return; };
+        p := stream.reserve(resp, 32) catch { return; };
+        @memcpy(p.ptr, "FIRST_HALF_12345".ptr, 16);
+        // Consumes past H2S_WINDOW / 2 so WINDOW_UPDATE queues while p is open,
+        // then parks waiting for the final "go" bytes.
+        if !readPart(stream, TRIGGER_FILL + 2) { return; }
+        @memcpy(*p.ptr[16], "SECOND_HALF_6789".ptr, 16);
+        stream.commit(resp) catch { return; };
+        return;
+    }
+    if req.path == "/short" {
+        stream.write(resp, "init:") catch { return; };
+        p := stream.reserve(resp, 64) catch { return; };
+        @memcpy(p.ptr, "ABANDONED_PAYLOAD_THAT_MUST_NEVER_BE_SENT".ptr, 41);
+        if !readPart(stream, 2) { return; }
+        q := stream.reserve(resp, 5) catch { return; };
+        @memcpy(q.ptr, "short".ptr, 5);
+        stream.commit(resp) catch { return; };
+        return;
+    }
+    if req.path == "/cancel" {
+        stream.write(resp, "init:") catch { return; };
+        p := stream.reserve(resp, 32) catch { return; };
+        @memcpy(p.ptr, "CANCELED_FIRST__".ptr, 16);
+        stream.waitData() catch {};
+        @memcpy(*p.ptr[16], "CANCELED_SECOND_".ptr, 16);
+        stream.commit(resp) catch {
+            cancelCommitRaised = true;
+            return;
+        };
+    }
+}
+
+ClientArg :: struct {
+    port: i64;
+    done: u32 = 0;
+}
+
+runClient :: (arg: *void) -> *void @abi(.c) {
+    ca : *ClientArg = arg;
+    defer {
+        @atomicStore(u32, *ca.done, 1, .release);
+        io.wakeWord(*ca.done);
+    }
+    addr := socket.sockaddrIn(ca.port, 0x0100007F);
+    fd := socket.connect(*addr) catch { return null; };
+    defer c.close(fd);
+    _ = socket.setIoTimeout(fd, 5000);
+
+    _ = writeAll(fd, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    _ = sendFrame(fd, 4, 0, 0, .[]);
+
+    _ = openStream(fd, 1, "/normal", false);
+    chunk := mem.alloc(context.allocator, u8, 16384);
+    for i in 0..16384 { chunk[i] = 'a'; }
+    total := PRE_FILL + TRIGGER_FILL;
+    sent := 0;
+    while sent < total {
+        n := if total - sent < 16384 then total - sent else 16384;
+        _ = sendFrame(fd, 0, 0, 1, chunk[..n]);
+        sent += n;
+    }
+    _ = sendFrame(fd, 6, 0, 0, "PING1234");
+    _ = openStream(fd, 3, "/other", true);
+
+    gotInit := false;
+    gotWin := false;
+    gotPing := false;
+    other1 := StringBuilder.init();
+    gotOther1 := false;
+    s1 := StringBuilder.init();
+    s1Done := false;
+    while !gotInit or !gotWin or !gotPing or !gotOther1 {
+        f := readFrame(fd) ?? { break; };
+        if f.kind == 4 and f.flags & 1 == 0 {
+            _ = sendFrame(fd, 4, 1, 0, .[]);
+            continue;
+        }
+        if f.kind == 8 and f.stream == 1 { gotWin = true; continue; }
+        if f.kind == 6 and f.flags & 1 != 0 { gotPing = true; continue; }
+        if f.stream == 3 {
+            if f.kind == 0 { other1.write(f.payload); }
+            if f.flags & 1 != 0 { gotOther1 = true; }
+            continue;
+        }
+        if f.stream == 1 and f.kind == 0 {
+            s1.write(f.payload);
+            if s1.bytes.len >= 5 { gotInit = true; }
+            if f.flags & 1 != 0 { s1Done = true; }
+        }
+    }
+    _ = sendFrame(fd, 0, 1, 1, "go");
+    while !s1Done {
+        f := readFrame(fd) ?? { break; };
+        if f.stream == 1 {
+            if f.kind == 0 { s1.write(f.payload); }
+            if f.flags & 1 != 0 { s1Done = true; }
+        }
+    }
+    print("normal: win={} ping={} other={} body={}\n", gotWin, gotPing, other1.finish(), s1.finish());
+
+    _ = openStream(fd, 5, "/short", false);
+    _ = sendFrame(fd, 6, 0, 0, "PING5678");
+    _ = openStream(fd, 7, "/other", true);
+    gotInit2 := false;
+    gotPing2 := false;
+    other2 := StringBuilder.init();
+    gotOther2 := false;
+    s5 := StringBuilder.init();
+    s5Done := false;
+    while !gotInit2 or !gotPing2 or !gotOther2 {
+        f := readFrame(fd) ?? { break; };
+        if f.kind == 6 and f.flags & 1 != 0 { gotPing2 = true; continue; }
+        if f.stream == 7 {
+            if f.kind == 0 { other2.write(f.payload); }
+            if f.flags & 1 != 0 { gotOther2 = true; }
+            continue;
+        }
+        if f.stream == 5 and f.kind == 0 {
+            s5.write(f.payload);
+            if s5.bytes.len >= 5 { gotInit2 = true; }
+            if f.flags & 1 != 0 { s5Done = true; }
+        }
+    }
+    _ = sendFrame(fd, 0, 1, 5, "go");
+    while !s5Done {
+        f := readFrame(fd) ?? { break; };
+        if f.stream == 5 {
+            if f.kind == 0 { s5.write(f.payload); }
+            if f.flags & 1 != 0 { s5Done = true; }
+        }
+    }
+    print("short: ping={} other={} body={}\n", gotPing2, other2.finish(), s5.finish());
+
+    _ = openStream(fd, 9, "/cancel", false);
+    s9Init := false;
+    while !s9Init {
+        f := readFrame(fd) ?? { break; };
+        if f.stream == 9 and f.kind == 0 and f.payload == "init:" { s9Init = true; }
+    }
+    rst : [4]u8 = .[0, 0, 0, 8];
+    _ = sendFrame(fd, 3, 0, 9, rst[..]);
+    _ = openStream(fd, 11, "/other", true);
+    _ = sendFrame(fd, 6, 0, 0, "PING9012");
+    s9Extra := 0;
+    gotPing3 := false;
+    other3 := StringBuilder.init();
+    gotOther3 := false;
+    while !gotPing3 or !gotOther3 {
+        f := readFrame(fd) ?? { break; };
+        if f.kind == 6 and f.flags & 1 != 0 { gotPing3 = true; continue; }
+        if f.stream == 11 {
+            if f.kind == 0 { other3.write(f.payload); }
+            if f.flags & 1 != 0 { gotOther3 = true; }
+            continue;
+        }
+        if f.stream == 9 and f.kind == 0 { s9Extra += f.payload.len; }
+    }
+    print("cancel: ping={} other={} extra={} raised={}\n", gotPing3, other3.finish(), s9Extra, cancelCommitRaised);
+    null
+}
+
+main :: () -> i64 {
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { return 1; };
+    push .{ io = *ev } {
+        srv, e := http.Server.init(.{
+            port = 0, bindAddr = "127.0.0.1", maxConn = 4, streamRequestBody = true,
+        }, route);
+        if e { return 1; }
+        ps := *srv;
+        ca : ClientArg = .{ port = srv.cfg.port };
+        pca := *ca;
+        th := thread.Thread.spawn(runClient, pca) catch { return 1; };
+        g : io.Group = .{};
+        g.async(||_{ ps } { ps.run(); });
+        g.async(||_{ ps, pca } {
+            while @atomicLoad(u32, *pca.done, .acquire) == 0 {
+                _ = context.io.futexWait(*pca.done, 0, .none) catch {};
+            }
+            ps.stop();
+        });
+        g.await() catch {};
+        th.join();
+        srv.close();
+    }
+    ev.deinit();
+    0
+}

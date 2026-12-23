@@ -1,0 +1,250 @@
+// A local HTTP/2 stream on a worker loop wakes directly from the reactor
+// fiber without going through the worker FIFO. Multi-stream batches and
+// back-to-back DATA frames on one stream run directly, and stream deadlines,
+// peer RST_STREAM cancellations, and handlers that sleep mid-handoff keep
+// their semantics.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+evm :: @import "modules/std/evented.sx";
+
+Frame :: struct {
+    kind: u8 = 0;
+    flags: u8 = 0;
+    stream: i64 = 0;
+    payload: []u8 = .[];
+}
+
+writeAll :: (fd: i32, bytes: []u8) -> bool {
+    at := 0;
+    while at < bytes.len {
+        n := c.write(fd, *bytes.ptr[at], bytes.len - at);
+        if n <= 0 { return false; }
+        at += n;
+    }
+    true
+}
+
+readExact :: (fd: i32, dst: []u8) -> bool {
+    at := 0;
+    while at < dst.len {
+        n := c.read(fd, *dst.ptr[at], dst.len - at);
+        if n <= 0 { return false; }
+        at += n;
+    }
+    true
+}
+
+appendFrame :: (out: *List(u8), kind: i64, flags: i64, stream: i64, payload: []u8) {
+    head : [9]u8 = .[
+        (payload.len >> 16) as u8, (payload.len >> 8) as u8, payload.len as u8,
+        kind as u8, flags as u8,
+        (stream >> 24) as u8, (stream >> 16) as u8, (stream >> 8) as u8, stream as u8,
+    ];
+    for b in head { out.append(b); }
+    for b in payload { out.append(b); }
+}
+
+appendOpen :: (out: *List(u8), stream: i64, path: string) {
+    block := http.hpackEncode(.[
+        .{ name = ":method", value = "POST" },
+        .{ name = ":scheme", value = "http" },
+        .{ name = ":path", value = path },
+        .{ name = ":authority", value = "t" },
+    ]);
+    defer context.allocator.free(block);
+    appendFrame(out, 1, 4, stream, block);
+}
+
+readFrame :: (fd: i32) -> ?Frame {
+    head : [9]u8 = ---;
+    if !readExact(fd, head[..]) { return null; }
+    len := (head[0] as i64 << 16) | (head[1] as i64 << 8) | head[2] as i64;
+    stream := ((head[5] & 0x7f) as i64 << 24) | (head[6] as i64 << 16) | (head[7] as i64 << 8) | head[8] as i64;
+    payload : []u8 = .[];
+    if len > 0 {
+        payload = mem.alloc(context.allocator, u8, len);
+        if !readExact(fd, payload) { return null; }
+    }
+    Frame{ kind = head[3], flags = head[4], stream = stream, payload = payload }
+}
+
+directWakes : i64 = 0;
+fifoWakes : i64 = 0;
+deadlineRaised := false;
+rstRaised := false;
+dataRstRaised := false;
+
+route :: (req: *http.Request, resp: *http.Response) {
+    s := req.stream?!;
+    if req.path == "/echo" {
+        s.write(resp, "ready") catch { return; };
+        while true {
+            s.waitData() catch { return; };
+            w := evm.evented.currentWorker();
+            if w.directReturn == w.reactorFiber { directWakes += 1; } else { fifoWakes += 1; }
+            bytes, ended := s.peek() catch { return; };
+            if bytes.len > 0 {
+                p := s.reserve(resp, bytes.len) catch { return; };
+                @memcpy(p.ptr, bytes.ptr, bytes.len);
+                s.consume(bytes.len);
+                s.commit(resp) catch { return; };
+            }
+            if ended { return; }
+        }
+    }
+    if req.path == "/sleep-echo" {
+        s.write(resp, "ready") catch { return; };
+        s.waitData() catch { return; };
+        w := evm.evented.currentWorker();
+        if w.directReturn == w.reactorFiber { directWakes += 1; } else { fifoWakes += 1; }
+        bytes, _ := s.peek() catch { return; };
+        copy := mem.clone(context.allocator, bytes);
+        s.consume(bytes.len);
+        io.sleep(io.ms(15)) catch { return; };
+        s.write(resp, copy) catch { return; };
+        return;
+    }
+    if req.path == "/timeout" {
+        s.write(resp, "ready") catch { return; };
+        s.setDeadline(time.monoNs() + 25_000_000);
+        s.waitData() catch |err| {
+            if err == .Deadline { deadlineRaised = true; }
+            return;
+        };
+    }
+    if req.path == "/rst" {
+        s.write(resp, "ready") catch { return; };
+        s.waitData() catch |err| {
+            if err == .Canceled { rstRaised = true; }
+            return;
+        };
+    }
+    if req.path == "/data-rst" {
+        s.write(resp, "ready") catch { return; };
+        s.waitData() catch |err| {
+            if err == .Canceled { dataRstRaised = true; }
+            return;
+        };
+    }
+}
+
+ClientArg :: struct {
+    port: i64;
+    done: u32 = 0;
+}
+
+runClient :: (arg: *void) -> *void @abi(.c) {
+    ca : *ClientArg = arg;
+    defer {
+        @atomicStore(u32, *ca.done, 1, .release);
+        io.wakeWord(*ca.done);
+    }
+    addr := socket.sockaddrIn(ca.port, 0x0100007F);
+    fd := socket.connect(*addr) catch { return null; };
+    defer c.close(fd);
+    _ = socket.setIoTimeout(fd, 5000);
+
+    buf : List(u8) = .{};
+    defer buf.deinit();
+    pre := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    for b in pre { buf.append(b); }
+    appendFrame(*buf, 4, 0, 0, .[]);
+    appendOpen(*buf, 1, "/echo");
+    appendOpen(*buf, 3, "/echo");
+    appendOpen(*buf, 5, "/timeout");
+    appendOpen(*buf, 7, "/rst");
+    appendOpen(*buf, 9, "/data-rst");
+    appendOpen(*buf, 11, "/sleep-echo");
+    appendOpen(*buf, 13, "/echo");
+    _ = writeAll(fd, buf.items);
+
+    ready := 0;
+    while ready < 7 {
+        f := readFrame(fd) ?? { break; };
+        if f.kind == 4 and f.flags & 1 == 0 {
+            ack : List(u8) = .{};
+            defer ack.deinit();
+            appendFrame(*ack, 4, 1, 0, .[]);
+            _ = writeAll(fd, ack.items);
+            continue;
+        }
+        if f.kind == 0 and f.payload == "ready" { ready += 1; }
+    }
+
+    // Multi-stream batch plus back-to-back DATA on stream 1 in one write.
+    buf.clear();
+    appendFrame(*buf, 0, 0, 1, "one");
+    appendFrame(*buf, 0, 1, 3, "two");
+    appendFrame(*buf, 0, 1, 1, "three");
+    _ = writeAll(fd, buf.items);
+
+    batch := StringBuilder.init();
+    got := 0;
+    while got < 3 {
+        f := readFrame(fd) ?? { break; };
+        if f.kind == 0 and f.payload.len > 0 {
+            if batch.bytes.len > 0 { batch.write("|"); }
+            batch.write(format("{}:{}", f.stream, f.payload));
+            got += 1;
+        }
+    }
+
+    // Stream 11 sleeps during handoff while stream 13 answers directly.
+    buf.clear();
+    appendFrame(*buf, 0, 1, 11, "slow");
+    appendFrame(*buf, 0, 1, 13, "fast");
+    rst : [4]u8 = .[0, 0, 0, 8];
+    appendFrame(*buf, 3, 0, 7, rst[..]);
+    appendFrame(*buf, 0, 0, 9, "drop");
+    appendFrame(*buf, 3, 0, 9, rst[..]);
+    _ = writeAll(fd, buf.items);
+
+    sleepOrder := StringBuilder.init();
+    got = 0;
+    while got < 2 {
+        f := readFrame(fd) ?? { break; };
+        if f.kind == 0 and f.payload.len > 0 {
+            if sleepOrder.bytes.len > 0 { sleepOrder.write("|"); }
+            sleepOrder.write(format("{}:{}", f.stream, f.payload));
+            got += 1;
+        }
+    }
+
+    // Wait for stream 5's 25 ms deadline before closing.
+    while true {
+        f := readFrame(fd) ?? { break; };
+        if f.stream == 5 and (f.kind == 3 or f.flags & 1 != 0) { break; }
+    }
+
+    print("batch={} order={}\n", batch.finish(), sleepOrder.finish());
+    null
+}
+
+main :: () -> i64 {
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { return 1; };
+    push .{ io = *ev } {
+        srv, e := http.Server.init(.{
+            port = 0, bindAddr = "127.0.0.1", maxConn = 4, streamRequestBody = true,
+        }, route);
+        if e { return 1; }
+        ps := *srv;
+        ca : ClientArg = .{ port = srv.cfg.port };
+        pca := *ca;
+        th := thread.Thread.spawn(runClient, pca) catch { return 1; };
+        g : io.Group = .{};
+        g.async(||_{ ps } { ps.run(); });
+        g.async(||_{ ps, pca } {
+            while @atomicLoad(u32, *pca.done, .acquire) == 0 {
+                _ = context.io.futexWait(*pca.done, 0, .none) catch {};
+            }
+            ps.stop();
+        });
+        g.await() catch {};
+        th.join();
+        srv.close();
+    }
+    ev.deinit();
+    print("direct={} fifo={} deadline={} rst={} data_rst={}\n", directWakes, fifoWakes, deadlineRaised, rstRaised, dataRstRaised);
+    0
+}

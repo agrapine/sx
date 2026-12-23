@@ -1562,4 +1562,689 @@ h2ResetRaces :: scope {
         close(*rig);
         try test.expectEqual(ends, 1);
     }
+
+    // All frames flushed from the server socket, as "TYPE(stream) payload ...".
+    allFrames :: (rig: *Rig) -> (string, !) {
+        try test.expect(rig.h.write());
+        try test.expect(socket.setNonblocking(rig.peer));
+        buf : [16384]u8 = ---;
+        got := 0;
+        while got < buf.len {
+            n, e := socket.readNb(rig.peer, *buf[got], buf.len - got);
+            if e or n <= 0 { break; }
+            got += n;
+        }
+        out := StringBuilder.init();
+        at := 0;
+        while at + 9 <= got {
+            len := (buf[at] as i64 << 16) | (buf[at + 1] as i64 << 8) | buf[at + 2] as i64;
+            try test.expect(at + 9 + len <= got, "partial frame flushed");
+            kind := buf[at + 3];
+            flags := buf[at + 4];
+            id := ((buf[at + 5] & 0x7f) as i64 << 24) | (buf[at + 6] as i64 << 16) | (buf[at + 7] as i64 << 8) | buf[at + 8] as i64;
+            payload := buf[at + 9 .. at + 9 + len];
+            if out.bytes.len > 0 { out.write(" | "); }
+            if kind == 0 {
+                out.write(format("DATA({}):{}", id, payload));
+            } else if kind == 1 {
+                out.write(format("HEADERS({})", id));
+            } else if kind == 4 and flags & 1 != 0 {
+                out.write("SETTINGS_ACK");
+            } else if kind == 6 and flags & 1 != 0 {
+                out.write(format("PING_ACK:{}", payload));
+            } else if kind == 8 {
+                inc := ((payload[0] & 0x7f) as i64 << 24) | (payload[1] as i64 << 16) | (payload[2] as i64 << 8) | payload[3] as i64;
+                out.write(format("WINDOW_UPDATE({}):{}", id, inc));
+            } else {
+                out.write(format("F{}({})", kind, id));
+            }
+            if flags & 1 != 0 and (kind == 0 or kind == 1) { out.write(" end"); }
+            at += 9 + len;
+        }
+        try test.expectEqual(at, got);
+        out.finish()
+    }
+
+    // Opens a local streaming handler on `stream` with its head already sent.
+    openLocal :: (rig: *Rig, stream: i64) -> (*h2s.H2ServerStream, !) {
+        try open(rig, stream, false);
+        started := dispatch(rig);
+        defer started.deinit();
+        rig.h.toStart.clear();
+        rig.h.toStartAt = 0;
+        s := started.items[0];
+        s.local = true;
+        push .{ allocator = s.arena } {
+            s.resp = http.Response{ status = 200, stream = s };
+        }
+        try s.write(*s.resp, "init:");
+        s
+    }
+
+    @test("a paused local reserve survives an intervening WINDOW_UPDATE and another stream frame") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try begin(*rig, true);
+        s1 := try openLocal(*rig, 1);
+        arena := mem.Arena.init(16384);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            _ = try allFrames(*rig);
+            p := try s1.reserve(*s1.resp, 16);
+            @memcpy(p.ptr, "FIRST_01".ptr, 8);
+
+            rig.h.handBack(s1, 600000);
+            try open(*rig, 3, true);
+            st3 := dispatch(*rig);
+            defer st3.deinit();
+            rig.h.toStart.clear();
+            rig.h.toStartAt = 0;
+            returns(*rig, st3.items[0]);
+            rig.h.takeWork();
+
+            try test.expectEqual(try allFrames(*rig), "WINDOW_UPDATE(1):600000 | HEADERS(3) | DATA(3):ok end");
+
+            @memcpy(*p.ptr[8], "SECOND23".ptr, 8);
+            try s1.commit(*s1.resp);
+            try test.expectEqual(try allFrames(*rig), "DATA(1):FIRST_01SECOND23");
+        }
+        rig.h.offReactorDone(s1);
+        rig.h.takeWork();
+        close(*rig);
+    }
+
+    @test("a shorter replacement reserve after a paused local reserve commits only the new bytes") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try begin(*rig, true);
+        s1 := try openLocal(*rig, 1);
+        arena := mem.Arena.init(16384);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            _ = try allFrames(*rig);
+            p := try s1.reserve(*s1.resp, 32);
+            @memcpy(p.ptr, "ABANDONED_BYTES_0123456789abcdef".ptr, 32);
+
+            try frame(*rig, 6, 0, 0, "PING1234");
+            try turn(*rig);
+            try test.expectEqual(try allFrames(*rig), "PING_ACK:PING1234");
+
+            q := try s1.reserve(*s1.resp, 5);
+            @memcpy(q.ptr, "short".ptr, 5);
+            try s1.commit(*s1.resp);
+            try test.expectEqual(try allFrames(*rig), "DATA(1):short");
+        }
+        rig.h.offReactorDone(s1);
+        rig.h.takeWork();
+        close(*rig);
+    }
+
+    @test("a canceled paused local reserve keeps its slice valid until commit raises Canceled") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try begin(*rig, true);
+        s1 := try openLocal(*rig, 1);
+        arena := mem.Arena.init(16384);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            _ = try allFrames(*rig);
+            p := try s1.reserve(*s1.resp, 24);
+            @memcpy(p.ptr, "CANCELED_FIRST__".ptr, 16);
+
+            try reset(*rig, 1);
+            try open(*rig, 3, true);
+            st3 := dispatch(*rig);
+            defer st3.deinit();
+            rig.h.toStart.clear();
+            rig.h.toStartAt = 0;
+            returns(*rig, st3.items[0]);
+            rig.h.takeWork();
+            try test.expectEqual(try allFrames(*rig), "HEADERS(3) | DATA(3):ok end");
+            rig.h.shed();
+            try test.expectEqual(p[..16], "CANCELED_FIRST__");
+
+            // Handler writes after peer reset and shed before commit raises Canceled.
+            @memcpy(*p.ptr[16], "AFTER___".ptr, 8);
+            raised := false;
+            s1.commit(*s1.resp) catch |e| {
+                raised = e == http.BodyErr.Canceled;
+            };
+            try test.expect(raised);
+            try test.expectEqual(try allFrames(*rig), "");
+        }
+        rig.h.offReactorDone(s1);
+        rig.h.takeWork();
+        close(*rig);
+    }
+
+    @test("a paused local reserve respects a shrunk peer window on commit") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try begin(*rig, true);
+        s1 := try openLocal(*rig, 1);
+        arena := mem.Arena.init(16384);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            _ = try allFrames(*rig);
+            // Peer sets INITIAL_WINDOW_SIZE = 13 (5 already spent by "init:", leaving 8).
+            p := try s1.reserve(*s1.resp, 20);
+            @memcpy(p.ptr, "0123456789abcdefghij".ptr, 20);
+
+            settings : [6]u8 = .[0, 4, 0, 0, 0, 13];
+            try frame(*rig, 4, 0, 0, settings[..]);
+            try turn(*rig);
+            try test.expectEqual(try allFrames(*rig), "SETTINGS_ACK");
+
+            try s1.commit(*s1.resp);
+            rig.h.takeWork();
+            try test.expectEqual(try allFrames(*rig), "DATA(1):01234567");
+
+            wu : [4]u8 = .[0, 0, 0, 20];
+            try frame(*rig, 8, 0, 1, wu[..]);
+            try turn(*rig);
+            try test.expectEqual(try allFrames(*rig), "DATA(1):89abcdefghij");
+        }
+        rig.h.offReactorDone(s1);
+        rig.h.takeWork();
+        close(*rig);
+    }
+
+    @test("repeated abandoned local reserves keep conn.out bounded") {
+        rig : Rig = ---;
+        rig = .{ h = ---, peer = 0, server = 0 };
+        try begin(*rig, true);
+        s1 := try openLocal(*rig, 1);
+        arena := mem.Arena.init(16384);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            _ = try allFrames(*rig);
+            for step in 0..200 {
+                try s1.write(*s1.resp, "a");
+                p := try s1.reserve(*s1.resp, 1024);
+                p[0] = 'z';
+                try test.expectEqual(try allFrames(*rig), if step == 0 then "DATA(1):a" else "DATA(1):b | DATA(1):a");
+                try s1.write(*s1.resp, "b");
+            }
+            try test.expectEqual(try allFrames(*rig), "DATA(1):b");
+            try test.expect(rig.h.out.cap <= 4096);
+        }
+        rig.h.offReactorDone(s1);
+        rig.h.takeWork();
+        close(*rig);
+    }
+
+    @test("the bytes that peek gives on a local stream stay in place until its handler consumes them") {
+        gpa := mem.TrackingAllocator.initPoisoned();
+        push .{ allocator = gpa } {
+            rig : Rig = ---;
+            rig = .{ h = ---, peer = 0, server = 0 };
+            try begin(*rig, true);
+            s1 := try openLocal(*rig, 1);
+            s3 := try openLocal(*rig, 3);
+            // One read buffer holds the bytes of both streams.
+            try frame(*rig, 0, 0, 1, "AAAAAAAA");
+            try frame(*rig, 0, 0, 3, "CCCCCCCC");
+            try turn(*rig);
+            one, _ := try s1.peek();
+            three, _ := try s3.peek();
+            // A second frame of the read moves the unread bytes of stream 3
+            // to its ring.
+            rig.h.frame(.{ kind = 0, flags = 0, stream = 3, payload = "EEEE" }) catch { return test.expect(false); };
+
+            fill := "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+            try frame(*rig, 0, 0, 1, fill);
+            try turn(*rig);
+            try test.expectEqual(one, "AAAAAAAA");
+            try test.expectEqual(three, "CCCCCCCC");
+            s1.consume(8);
+            try frame(*rig, 0, 0, 1, fill);
+            try turn(*rig);
+            try test.expectEqual(three, "CCCCCCCC");
+            s3.consume(8);
+
+            dst : [128]u8 = ---;
+            n := try s3.read(dst[..]);
+            try test.expectEqual(dst[..n], "EEEE");
+            n = try s1.read(dst[..]);
+            try test.expectEqual(n, 2 * fill.len);
+            try test.expectEqual(dst[..fill.len], fill);
+            try test.expectEqual(dst[fill.len..n], fill);
+            rig.h.offReactorDone(s1);
+            rig.h.offReactorDone(s3);
+            rig.h.takeWork();
+            close(*rig);
+        }
+        try test.expectEqual(gpa.leakCount(), 0);
+    }
+
+    @test("the bytes that peek gives on a local stream outlive its timeout, a shed and the end of the connection") {
+        gpa := mem.TrackingAllocator.initPoisoned();
+        push .{ allocator = gpa } {
+            rig : Rig = ---;
+            rig = .{ h = ---, peer = 0, server = 0 };
+            try begin(*rig, true);
+            s1 := try openLocal(*rig, 1);
+            s3 := try openLocal(*rig, 3);
+            s5 := try openLocal(*rig, 5);
+            try frame(*rig, 0, 0, 1, "AAAAAAAA");
+            try turn(*rig);
+            one, _ := try s1.peek();
+            overdue(*rig, s1);
+            try test.expect(rig.h.timer(time.monoNs()));
+
+            try frame(*rig, 0, 0, 3, "CCCCCCCC");
+            try turn(*rig);
+            three, _ := try s3.peek();
+            rig.h.shed();
+
+            try frame(*rig, 0, 0, 5, "EEEEEEEE");
+            try turn(*rig);
+            five, _ := try s5.peek();
+            rig.h.stopping.store(true, .release);
+            rig.h.end();
+
+            try test.expectEqual(one, "AAAAAAAA");
+            try test.expectEqual(three, "CCCCCCCC");
+            try test.expectEqual(five, "EEEEEEEE");
+            rig.h.offReactorDone(s1);
+            rig.h.offReactorDone(s3);
+            rig.h.offReactorDone(s5);
+            rig.h.release();
+            c.close(rig.peer);
+            c.close(rig.server);
+        }
+        try test.expectEqual(gpa.leakCount(), 0);
+    }
+}
+
+h2DirectHandoff :: scope {
+    evm :: @import "modules/std/evented.sx";
+    ev  :: @import "modules/std/event.sx";
+    h2s :: @import "modules/std/http/h2_server.sx";
+
+    Trace :: struct {
+        buf: [16]u8 = ---;
+        len: i64 = 0;
+
+        push :: (self: *Trace, ch: u8) {
+            self.buf[self.len] = ch;
+            self.len += 1;
+        }
+
+        text :: (self: *Trace) -> string => string{ ptr = *self.buf[0], len = self.len };
+    }
+
+    @test("directSwitch runs a parked fiber ahead of the worker FIFO and keeps timeout and cancel") {
+        e : io.Evented = .{ threadLimit = 0 };
+        e.setup() catch { return test.expect(false, "io.Evented setup failed"); };
+        defer e.deinit();
+        push .{ io = *e } {
+            core := evm.evented.activeCore()?!;
+            w := evm.evented.currentWorker();
+            tr : Trace = .{};
+            ptr := *tr;
+
+            // Direct handoff runs ahead of a queued FIFO fiber.
+            fTarget : ?*evm.evented.Fiber = null;
+            pTarget := *fTarget;
+            sawDirect := false;
+            pSawDirect := *sawDirect;
+            g : io.Group = .{};
+            g.async(||_{ core, ptr, pTarget, pSawDirect } {
+                f := evm.evented.currentFiber(core)?!;
+                pTarget.* = f;
+                woken := evm.evented.parkBare(f, null) catch { return; };
+                if woken and evm.evented.currentWorker().directReturn != null { pSawDirect.* = true; }
+                ptr.push('D');
+                // Yielding mid-handoff returns control to directReturn cleanly.
+                io.sleep(.duration(.{ ns = 0 })) catch {};
+                ptr.push('Y');
+            });
+            while fTarget == null or fTarget.state.load(.relaxed) != evm.evented.PARKED_C {
+                io.sleep(.duration(.{ ns = 0 })) catch {};
+            }
+            g.async(||_{ ptr } { ptr.push('F'); });
+            try test.expect(w.runHead != null);
+            try test.expect(evm.evented.directSwitch(w, fTarget?!));
+            ptr.push('R');
+            g.await() catch {};
+            try test.expect(sawDirect);
+            try test.expectEqual(tr.text(), "DRFY");
+
+            // Deadline timeout wakes parkBare with woken == false.
+            timedOut := false;
+            pTimedOut := *timedOut;
+            g2 : io.Group = .{};
+            g2.async(||_{ core, pTimedOut } {
+                f := evm.evented.currentFiber(core)?!;
+                woken := evm.evented.parkBare(f, time.monoNs() + 15_000_000) catch { return; };
+                pTimedOut.* = !woken;
+            });
+            g2.await() catch {};
+            try test.expect(timedOut);
+
+            // Cancel raises Canceled while parked and after claimDirect before runDirect.
+            c1 := false;
+            pc1 := *c1;
+            f1 : ?*evm.evented.Fiber = null;
+            pf1 := *f1;
+            c2 := false;
+            pc2 := *c2;
+            f2 : ?*evm.evented.Fiber = null;
+            pf2 := *f2;
+            g3 : io.Group = .{};
+            g3.async(||_{ core, pc1, pf1 } {
+                f := evm.evented.currentFiber(core)?!;
+                pf1.* = f;
+                _ = evm.evented.parkBare(f, null) catch { pc1.* = true; return; };
+            });
+            g3.async(||_{ core, pc2, pf2 } {
+                f := evm.evented.currentFiber(core)?!;
+                pf2.* = f;
+                _ = evm.evented.parkBare(f, null) catch { pc2.* = true; return; };
+            });
+            while f1 == null or f1.state.load(.relaxed) != evm.evented.PARKED_C
+               or f2 == null or f2.state.load(.relaxed) != evm.evented.PARKED_C {
+                io.sleep(.duration(.{ ns = 0 })) catch {};
+            }
+            core.requestCancel(f1?!);
+            try test.expect(!evm.evented.claimDirect(w, f1?!));
+            try test.expect(evm.evented.claimDirect(w, f2?!));
+            core.requestCancel(f2?!);
+            evm.evented.runDirect(w);
+            g3.await() catch {};
+            try test.expect(c1);
+            try test.expect(c2);
+        }
+    }
+
+    @test("the stack fault watch holds the guard of the fiber that a direct switch runs") {
+        e : io.Evented = .{ threadLimit = 0 };
+        e.setup() catch { return test.expect(false, "io.Evented setup failed"); };
+        defer e.deinit();
+        push .{ io = *e } {
+            core := evm.evented.activeCore()?!;
+            w := evm.evented.currentWorker();
+            target : ?*evm.evented.Fiber = null;
+            pt := *target;
+            entered := false;
+            pEntered := *entered;
+            returned := false;
+            pReturned := *returned;
+            g : io.Group = .{};
+            g.async(||_{ core, w, pt, pEntered } {
+                f := evm.evented.currentFiber(core)?!;
+                pt.* = f;
+                _ = evm.evented.parkBare(f, null) catch { return; };
+                pEntered.* = w.faults.guard.load(.relaxed) == @reinterpret(usize, f.stack.guard);
+            });
+            while target == null or target.state.load(.relaxed) != evm.evented.PARKED_C {
+                io.sleep(.duration(.{ ns = 0 })) catch {};
+            }
+            g.async(||_{ core, w, pt, pReturned } {
+                f := evm.evented.currentFiber(core)?!;
+                _ = evm.evented.directSwitch(w, pt.*?!);
+                pReturned.* = w.faults.guard.load(.relaxed) == @reinterpret(usize, f.stack.guard);
+            });
+            g.await() catch {};
+            inline if @host.safety {
+                try test.expect(entered);
+                try test.expect(returned);
+            }
+        }
+    }
+
+    ConnCtx :: struct {
+        h: *h2s.H2ServerConn = null;
+        w: *evm.evented.Worker = null;
+        hook: evm.evented.LoopHook = .{ fn = onHook };
+        op: ev.event.RingOp = .{};
+        tasks: io.Group = .{};
+        live: i64 = 0;
+        liveWord: u32 = 0;
+        directWakes: i64 = 0;
+        fifoWakes: i64 = 0;
+        deadlineHit: bool = false;
+        rstHit: bool = false;
+        dataThenRstHit: bool = false;
+    }
+
+    onReady :: (op: *ev.event.RingOp, res: i32, flags: u32) {
+        _ := res;
+        _ := flags;
+        cx : *ConnCtx = op.waiter;
+        if cx.h != null and !cx.h.dead.load(.relaxed) {
+            _ = cx.h.react(true);
+        }
+    }
+
+    onHook :: (ctx: *void) {
+        cx : *ConnCtx = ctx;
+        if cx.h != null and !cx.h.dead.load(.relaxed) {
+            _ = cx.h.write();
+        }
+    }
+
+    kick :: (ctx: usize, h: *h2s.H2ServerConn) {
+        _ := h;
+        cx : *ConnCtx = @reinterpret(*ConnCtx, ctx);
+        if cx.w != null { evm.evented.hookLocal(cx.w, *cx.hook); }
+    }
+
+    ended :: (ctx: usize, slot: i64, gen: i64) {
+        _ := ctx;
+        _ := slot;
+        _ := gen;
+    }
+
+    appendFrame :: (out: *List(u8), kind: i64, flags: i64, stream: i64, payload: []u8) {
+        head : [9]u8 = .[
+            (payload.len >> 16) as u8, (payload.len >> 8) as u8, payload.len as u8, kind as u8, flags as u8,
+            (stream >> 24) as u8, (stream >> 16) as u8, (stream >> 8) as u8, stream as u8,
+        ];
+        for b in head { out.append(b); }
+        for b in payload { out.append(b); }
+    }
+
+    writeAll :: (fd: i32, data: []u8) -> bool {
+        at := 0;
+        while at < data.len {
+            n := c.write(fd, *data.ptr[at], data.len - at);
+            if n <= 0 { return false; }
+            at += n;
+        }
+        true
+    }
+
+    readDataFrames :: (fd: i32, wantCount: i64) -> (string, !) {
+        out := StringBuilder.init();
+        seen := 0;
+        head : [9]u8 = ---;
+        while seen < wantCount {
+            at := 0;
+            while at < 9 {
+                n := c.read(fd, *head[at], 9 - at);
+                try test.expect(n > 0);
+                at += n;
+            }
+            len := (head[0] as i64 << 16) | (head[1] as i64 << 8) | head[2] as i64;
+            kind := head[3];
+            id := ((head[5] & 0x7f) as i64 << 24) | (head[6] as i64 << 16) | (head[7] as i64 << 8) | head[8] as i64;
+            payload := mem.alloc(context.allocator, u8, len);
+            defer mem.free(context.allocator, payload);
+            at = 0;
+            while at < len {
+                n := c.read(fd, *payload.ptr[at], len - at);
+                try test.expect(n > 0);
+                at += n;
+            }
+            if kind == 0 and len > 0 {
+                if out.bytes.len > 0 { out.write("|"); }
+                out.write(format("{}:{}", id, payload));
+                seen += 1;
+            }
+        }
+        out.finish()
+    }
+
+    @test("a local h2 stream hands off directly from the reactor and keeps timeout and cancel") {
+        pair : [2]i32 = .[0, 0];
+        try test.expectEqual(socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *pair[0]), 0);
+        peer := pair[0];
+        server := pair[1];
+        try test.expect(socket.setNonblocking(server));
+        try test.expect(socket.setIoTimeout(peer, 3000));
+
+        e : io.Evented = .{ threadLimit = 0 };
+        e.setup() catch { return test.expect(false, "io.Evented setup failed"); };
+        defer e.deinit();
+        push .{ io = *e } {
+            core := evm.evented.activeCore()?!;
+            cx : ConnCtx = .{};
+            pcx := *cx;
+            cx.w = evm.evented.currentWorker();
+            cx.hook.ctx = pcx;
+            handler := |req: *http.Request, resp: *http.Response|_{ pcx } {
+                s := req.stream?!;
+                if req.path == "/echo" {
+                    s.write(resp, "ok") catch { return; };
+                    while true {
+                        s.waitData() catch { return; };
+                        w := evm.evented.currentWorker();
+                        if w.directReturn == w.reactorFiber { pcx.directWakes += 1; } else { pcx.fifoWakes += 1; }
+                        bytes, ended := s.peek() catch { return; };
+                        if bytes.len > 0 {
+                            p := s.reserve(resp, bytes.len) catch { return; };
+                            @memcpy(p.ptr, bytes.ptr, bytes.len);
+                            s.consume(bytes.len);
+                            s.commit(resp) catch { return; };
+                        }
+                        if ended { return; }
+                    }
+                }
+                if req.path == "/timeout" {
+                    s.write(resp, "ok") catch { return; };
+                    s.setDeadline(time.monoNs() + 20_000_000);
+                    s.waitData() catch |err| {
+                        if err == .Deadline { pcx.deadlineHit = true; }
+                        return;
+                    };
+                }
+                if req.path == "/rst" {
+                    s.write(resp, "ok") catch { return; };
+                    s.waitData() catch |err| {
+                        if err == .Canceled { pcx.rstHit = true; }
+                        return;
+                    };
+                }
+                if req.path == "/data-rst" {
+                    s.write(resp, "ok") catch { return; };
+                    s.waitData() catch |err| {
+                        if err == .Canceled { pcx.dataThenRstHit = true; }
+                        return;
+                    };
+                }
+            };
+            hClosure := mem.closure(handler, context.allocator);
+            defer mem.free(context.allocator, hClosure);
+            opts : h2s.H2ServeOpts = .{
+                handler = hClosure, maxStreams = 16, idleTimeoutMs = null, writeTimeoutMs = null,
+                streamBody = true, maxBody = 65536, maxHeaderBlock = 65536, serverName = "t",
+                ended = ended, endedCtx = 0, slot = 0, gen = 0,
+                kick = kick, kickLocal = kick, kickCtx = @reinterpret(usize, pcx),
+                tasks = *cx.tasks, core = core, worker = 0,
+                live = *cx.live, liveWord = *cx.liveWord,
+            };
+            cx.h = h2s.H2ServerConn.open(context.allocator, server, null, opts, .[]);
+            cx.h.begin();
+            cx.op.waiter = pcx;
+            cx.op.handler = onReady;
+            try test.expect(evm.evented.watchReady(core, server, *cx.op));
+
+            PeerArg :: struct {
+                fd: i32;
+                done: u32 = 0;
+                result: string = "";
+                ok: bool = false;
+            }
+            peerFn :: (arg: *void) -> *void @abi(.c) {
+                pa : *PeerArg = arg;
+                defer {
+                    @atomicStore(u32, *pa.done, 1, .release);
+                    io.wakeWord(*pa.done);
+                }
+                buf : List(u8) = .{};
+                defer buf.deinit();
+                pre := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+                for b in pre { buf.append(b); }
+                appendFrame(*buf, 4, 0, 0, .[]);
+                openPath :: (out: *List(u8), id: i64, path: string) {
+                    blk := http.hpackEncode(.[
+                        .{ name = ":method", value = "POST" },
+                        .{ name = ":scheme", value = "http" },
+                        .{ name = ":path", value = path },
+                        .{ name = ":authority", value = "t" },
+                    ]);
+                    defer context.allocator.free(blk);
+                    appendFrame(out, 1, 4, id, blk);
+                }
+                openPath(*buf, 1, "/echo");
+                openPath(*buf, 3, "/echo");
+                openPath(*buf, 5, "/timeout");
+                openPath(*buf, 7, "/rst");
+                openPath(*buf, 9, "/data-rst");
+                if !writeAll(pa.fd, buf.items) { return null; }
+
+                // Wait for initial "ok" from all 5 streams so every handler is parked in parkBare.
+                _ = readDataFrames(pa.fd, 5) catch { return null; };
+
+                // Send DATA for stream 1, stream 3, and a second DATA for stream 1 in one write.
+                buf.clear();
+                appendFrame(*buf, 0, 0, 1, "one");
+                appendFrame(*buf, 0, 1, 3, "two");
+                appendFrame(*buf, 0, 1, 1, "three");
+                if !writeAll(pa.fd, buf.items) { return null; }
+                got := readDataFrames(pa.fd, 3) catch { return null; };
+
+                // Cancel stream 7 with RST_STREAM alone, and stream 9 with DATA + RST_STREAM in one write.
+                buf.clear();
+                rst : [4]u8 = .[0, 0, 0, 8];
+                appendFrame(*buf, 3, 0, 7, rst[..]);
+                appendFrame(*buf, 0, 0, 9, "drop");
+                appendFrame(*buf, 3, 0, 9, rst[..]);
+                if !writeAll(pa.fd, buf.items) { return null; }
+
+                pa.result = got;
+                pa.ok = true;
+                null
+            }
+            pa : PeerArg = .{ fd = peer };
+            th := try thread.Thread.spawn(peerFn, *pa);
+            while @atomicLoad(u32, *pa.done, .acquire) == 0 {
+                _ = context.io.futexWait(*pa.done, 0, .none) catch {};
+            }
+            th.join();
+            // Wait until the 20ms timeout stream and canceled streams finish.
+            deadline := time.monoNs() + 2_000_000_000;
+            while cx.live > 0 and time.monoNs() < deadline {
+                io.sleep(io.ms(5)) catch {};
+            }
+            _ = evm.evented.unwatchReady(core, server, *cx.op);
+            evm.evented.unhookLocal(cx.w, *cx.hook);
+            cx.h.stopping.store(true, .release);
+            cx.h.end();
+            cx.tasks.cancel();
+            cx.h.release();
+            c.close(peer);
+            c.close(server);
+
+            try test.expect(pa.ok);
+            try test.expectEqual(pa.result, "1:one|3:two|1:three");
+            try test.expectEqual(cx.directWakes, 3);
+            try test.expectEqual(cx.fifoWakes, 0);
+            try test.expect(cx.deadlineHit);
+            try test.expect(cx.rstHit);
+            try test.expect(cx.dataThenRstHit);
+        }
+    }
 }

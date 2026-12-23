@@ -239,6 +239,17 @@ evented :: scope {
     GROUP_COUNT   : u32 : 0x7fffffff;
     GROUP_WAITERS : u32 : 0x80000000;
 
+    // A call that the loop of a worker makes on its reactor fiber, as it
+    // calls a completion handler, once no fiber of the worker is ready and
+    // before the loop waits (`hookLocal`). `queued` is true while the hook
+    // is on the list of the worker.
+    LoopHook :: struct {
+        fn: ?((*void) -> void) = null;
+        ctx: *void = null;
+        next: *LoopHook = null;
+        queued: bool = false;
+    }
+
     // The fields that other threads write come first. A gap of one cache
     // line keeps them off the lines of the fields of the thread, and off the
     // lines of the next worker.
@@ -314,6 +325,9 @@ evented :: scope {
         // The watches held on the loop of this worker (`holdWatch`). Only
         // its thread touches the list while the core runs.
         holds: *WatchHold = null;
+        // The hooks that the loop calls before its next wait, newest first.
+        // Only the thread of the worker touches the list.
+        hooks: *LoopHook = null;
         // The registers of the thread of a worker past 0 while its reactor
         // fiber runs.
         exitCtx: fib.fiber.FiberCtx = ---;
@@ -345,6 +359,12 @@ evented :: scope {
         // touches it.
         runHead: *Fiber = null;
         runTail: *Fiber = null;
+        // Active caller saved by `runDirect`, and the remaining fibers of the
+        // direct-switch batch, linked through `Fiber.next`. Only the thread of
+        // the worker touches them.
+        directReturn: *Fiber = null;
+        directHead: *Fiber = null;
+        directTail: *Fiber = null;
         // The fibers of the FIFO list. Only the thread of the worker writes
         // it; other workers read it to choose whom to ask.
         runCount: atomic.Atomic(i64) = .{ value = 0 };
@@ -535,9 +555,13 @@ evented :: scope {
                 w.cancels = .{ value = null };
                 w.ends = .{ value = null };
                 w.holds = null;
+                w.hooks = null;
                 w.prev = null;
                 w.runHead = null;
                 w.runTail = null;
+                w.directReturn = null;
+                w.directHead = null;
+                w.directTail = null;
                 w.runCount = .{ value = 0 };
                 w.yieldHead = null;
                 w.yieldTail = null;
@@ -981,7 +1005,7 @@ evented :: scope {
                 // With no other fiber for the worker, the fiber goes on. The
                 // turn counts, so that the loop still polls at its rate.
                 w := workerOf(f);
-                if w.runHead == null and w.yieldHead == null and w.wakes.load(.relaxed) == null and !inboxPending(w) {
+                if w.runHead == null and w.yieldHead == null and w.hooks == null and w.directReturn == null and w.wakes.load(.relaxed) == null and !inboxPending(w) {
                     if self.mode == .pinned or w.ready.load(.relaxed) == null {
                         w.turns += 1;
                         if w.turns < POLL_EVERY { return; }
@@ -2986,7 +3010,7 @@ evented :: scope {
 
     // Saves the fiber and switches off its stack: straight to the next
     // fiber of the FIFO list of the worker, then in `.pinned` to the oldest
-    // fiber of the yield list where no wake waits in the inbox, else to the
+    // fiber of the yield list where no hook or wake waits, else to the
     // loop of the thread. The loop runs after `POLL_EVERY` fibers since its
     // last poll. Returns when a thread runs the fiber again: in `.pinned`
     // the thread of `w`. A fiber with nothing pending, as after a local
@@ -2997,10 +3021,14 @@ evented :: scope {
         pinned := w.core.mode == .pinned;
         if !pinned and w.wanted.load(.relaxed) != null { share(w); }
         if f.pending != .none { w.prev = f; }
+        if pinned and w.directReturn != null {
+            switchOutLocal(w, f);
+            return;
+        }
         n : *Fiber = null;
         if w.turns < POLL_EVERY {
             n = popLocal(w);
-            if n == null and pinned and w.wakes.load(.relaxed) == null and !inboxPending(w) { n = takeYielded(w); }
+            if n == null and pinned and w.hooks == null and w.wakes.load(.relaxed) == null and !inboxPending(w) { n = takeYielded(w); }
         }
         to := *w.idleCtx;
         ring := *w.idleRing;
@@ -3022,13 +3050,21 @@ evented :: scope {
     // which leaves nothing to settle.
     switchOutLocal :: (w: *Worker, f: *Fiber) {
         if f == w.reactorFiber { detachReactor(w, f); }
-        n : *Fiber = null;
-        if w.turns < POLL_EVERY {
-            n = popLocal(w);
-            if n == null and w.wakes.load(.relaxed) == null and !inboxPending(w) { n = takeYielded(w); }
-        }
         to := *w.idleCtx;
         ring := *w.idleRing;
+        ret := w.directReturn;
+        n : *Fiber = null;
+        if ret != null {
+            n = w.directHead;
+            if n != null {
+                w.directHead = n.next;
+                if w.directHead == null { w.directTail = null; }
+                n.next = null;
+            }
+        } else if w.turns < POLL_EVERY {
+            n = popPinned(w);
+            if n == null and w.hooks == null and w.wakes.load(.relaxed) == null and !inboxPending(w) { n = takeYielded(w); }
+        }
         if n != null {
             w.turns += 1;
             setCurrent(w, n);
@@ -3036,8 +3072,14 @@ evented :: scope {
             n.state.store(RUNNING, .relaxed);
             to = *n.ctx;
             ring = *n.ring;
+        } else if ret != null {
+            w.directReturn = null;
+            setCurrent(w, ret);
+            beat(w);
+            to = *ret.ctx;
+            if ret != w.reactorFiber { ring = *ret.ring; }
         }
-        inline if stackFault.enabled { watchStack(w, n); }
+        inline if stackFault.enabled { watchStack(w, if n != null then n else ret); }
         trace.swap(ring);
         fib.fiber.swapContext(*f.ctx, to);
         if w.prev != null { settlePrev(w); }
@@ -3334,10 +3376,11 @@ evented :: scope {
     }
 
     // The loop of a thread, on `me`, the reactor fiber of `w`: takes the
-    // events of the last wait, runs ready fibers, then waits in the loop of
-    // the thread for a wake, a descriptor or a timer. Returns where the
-    // loop of a worker past 0 stops, and where a handler parked `me`: then
-    // `me` goes on as a fiber, and the standby reactor runs the loop.
+    // events of the last wait, runs ready fibers, then calls the hooks of
+    // `hookLocal`, then waits in the loop of the thread for a wake, a
+    // descriptor or a timer. Returns where the loop of a worker past 0
+    // stops, and where a handler or a hook parked `me`: then `me` goes on as
+    // a fiber, and the standby reactor runs the loop.
     idleLoop :: (w: *Worker, me: *Fiber) {
         core := w.core;
         while true {
@@ -3354,6 +3397,10 @@ evented :: scope {
                 if f == null { break; }
                 w.turns += 1;
                 run(w, f);
+            }
+            if w.hooks != null and w.turns < POLL_EVERY {
+                if !runHooks(w, me) { return; }
+                continue;
             }
             if w.index != 0 and core.stopping.load(.acquire) == 1 { return; }
             busy := w.turns >= POLL_EVERY;
@@ -3422,12 +3469,72 @@ evented :: scope {
             if ev.user { continue; }
             takeFdEvent(w, ev);
         }
+        if w.directHead != null {
+            if w.standbyReactor != null { setCurrent(w, me); }
+            runDirect(w);
+            if w.reactorFiber != me { return false; }
+            setCurrent(w, null);
+        }
         return true;
+    }
+
+    // Calls each hook of `w` on `me`, the reactor fiber, as `takeEvents`
+    // calls a completion handler. Each call counts as a turn. False where a
+    // hook parked `me`: `me` went on as a fiber.
+    runHooks :: (w: *Worker, me: *Fiber) -> bool {
+        while w.turns < POLL_EVERY {
+            h := w.hooks;
+            if h == null { break; }
+            w.hooks = h.next;
+            h.next = null;
+            h.queued = false;
+            w.turns += 1;
+            if w.standbyReactor != null { setCurrent(w, me); }
+            beat(w);
+            fn := h.fn?!;
+            fn(h.ctx);
+            if w.reactorFiber != me { return false; }
+            w.inlineDetachFn = null;
+            w.inlineDetachCtx = null;
+            w.activeReqArena = null;
+            setCurrent(w, null);
+        }
+        if w.directHead != null {
+            if w.standbyReactor != null { setCurrent(w, me); }
+            runDirect(w);
+            if w.reactorFiber != me { return false; }
+            setCurrent(w, null);
+        }
+        return true;
+    }
+
+    // The thread of `w`: the loop of `w` calls `h` before its next wait. A
+    // hook that is on the list stays there once.
+    hookLocal :: (w: *Worker, h: *LoopHook) {
+        if h.queued { return; }
+        h.queued = true;
+        h.next = w.hooks;
+        w.hooks = h;
+    }
+
+    // The thread of `w`: takes `h` off the list of `w`.
+    unhookLocal :: (w: *Worker, h: *LoopHook) {
+        if !h.queued { return; }
+        h.queued = false;
+        at := *w.hooks;
+        while at.* != null {
+            if at.* == h {
+                at.* = h.next;
+                break;
+            }
+            at = *at.*.next;
+        }
+        h.next = null;
     }
 
     // In `.pinned` no thread writes `ready`, `home` or the inject queue.
     hasWork :: (w: *Worker) -> bool {
-        if w.runHead != null or w.yieldHead != null { return true; }
+        if w.runHead != null or w.yieldHead != null or w.hooks != null { return true; }
         // Only the other workers leave their loop at `stopping`.
         if w.index != 0 and w.core.stopping.load(.acquire) == 1 { return true; }
         if w.core.mode == .pinned {
@@ -3520,6 +3627,21 @@ evented :: scope {
         }
     }
 
+    popPinned :: (w: *Worker) -> *Fiber {
+        f := w.runHead;
+        if f == null { return null; }
+        w.runHead = f.next;
+        if w.runHead == null { w.runTail = null; }
+        f.next = null;
+        return f;
+    }
+
+    pushPinned :: (w: *Worker, f: *Fiber) {
+        f.next = null;
+        if w.runTail == null { w.runHead = f; } else { w.runTail.next = f; }
+        w.runTail = f;
+    }
+
     popLocal :: (w: *Worker) -> *Fiber {
         f := w.runHead;
         if f == null { return null; }
@@ -3536,16 +3658,16 @@ evented :: scope {
     // inject queue or `home`.
     findReady :: (w: *Worker) -> *Fiber {
         if w.core.mode == .pinned {
-            f := popLocal(w);
+            f := popPinned(w);
             if f != null { return f; }
             if w.wakes.load(.relaxed) != null {
                 takeWakes(w);
-                f = popLocal(w);
+                f = popPinned(w);
                 if f != null { return f; }
             }
             if inboxPending(w) {
                 drainInbox(w);
-                f = popLocal(w);
+                f = popPinned(w);
                 if f != null { return f; }
             }
             return takeYielded(w);
@@ -3605,8 +3727,9 @@ evented :: scope {
     }
 
     // Moves the fibers of a zero sleep to the FIFO list, and takes the
-    // oldest.
+    // oldest. Gives null while a loop hook waits.
     takeYielded :: (w: *Worker) -> *Fiber {
+        if w.hooks != null { return null; }
         h := w.yieldHead;
         if h == null { return null; }
         w.runHead = h;
@@ -4077,6 +4200,95 @@ evented :: scope {
         holdLocal(w, f, deadlineNs, cancelable);
         switchOutLocal(w, f);
         return f.woken;
+    }
+
+    // Parks `f`, the current fiber of a worker that holds an inbox, with no
+    // address: `wakeBare` of `f` on the thread of the worker, `deadlineNs`,
+    // or a cancel request where the protection of `f` is unblocked ends
+    // the park. Gives `Canceled` as `waitCancelable` does, and true where
+    // `wakeBare` ended the park.
+    parkBare :: (f: *Fiber, deadlineNs: ?i64) -> (bool, !IoErr.Canceled) {
+        if takeRequest(f) { raise .Canceled; }
+        w := f.owner;
+        f.woken = false;
+        holdLocal(w, f, deadlineNs, f.protection == .unblocked);
+        switchOutLocal(w, f);
+        if takeRequest(f) { raise .Canceled; }
+        return f.woken;
+    }
+
+    // The thread of the worker of `f`: ends the park of `f` in `parkBare`.
+    // A park that the timeout or a cancel request ended stays ended.
+    wakeBare :: (f: *Fiber) {
+        st := f.state.load(.relaxed);
+        if st != PARKED and st != PARKED_C { return; }
+        w := f.owner;
+        if f.timerAt != null { removeTimer(w, f); }
+        f.home = null;
+        f.woken = true;
+        f.state.store(READY, .relaxed);
+        pushPinned(w, f);
+    }
+
+    // The thread of `w`: claims a fiber parked in `parkBare` onto the
+    // direct-switch batch of `w`, removing its timer so neither a timer nor
+    // a cancel schedules it a second time.
+    claimDirect :: (w: *Worker, f: *Fiber) -> bool {
+        st := f.state.load(.relaxed);
+        if st != PARKED and st != PARKED_C { return false; }
+        if f.timerAt != null { removeTimer(w, f); }
+        f.home = null;
+        f.woken = true;
+        f.state.store(READY, .relaxed);
+        f.next = null;
+        if w.directTail == null { w.directHead = f; } else { w.directTail.next = f; }
+        w.directTail = f;
+        return true;
+    }
+
+    // The thread of `w`: moves every fiber queued by `claimDirect` onto the
+    // FIFO list of `w`.
+    flushDirectToFifo :: (w: *Worker) {
+        f := w.directHead;
+        w.directHead = null;
+        w.directTail = null;
+        while f != null {
+            nxt := f.next;
+            pushPinned(w, f);
+            f = nxt;
+        }
+    }
+
+    // The thread of `w`: switches directly from `w.current` through every
+    // fiber queued by `claimDirect` and back, bypassing the worker FIFO.
+    runDirect :: (w: *Worker) {
+        first := w.directHead;
+        if first == null { return; }
+        caller := w.current;
+        if caller == null or w.directReturn != null {
+            flushDirectToFifo(w);
+            return;
+        }
+        w.directHead = first.next;
+        if w.directHead == null { w.directTail = null; }
+        first.next = null;
+        w.directReturn = caller;
+        w.turns += 1;
+        setCurrent(w, first);
+        beat(w);
+        first.state.store(RUNNING, .relaxed);
+        inline if stackFault.enabled { watchStack(w, first); }
+        trace.swap(*first.ring);
+        fib.fiber.swapContext(*caller.ctx, *first.ctx);
+        if w.prev != null { settlePrev(w); }
+    }
+
+    // The thread of `w`: wakes one fiber parked in `parkBare` and switches
+    // directly to it and back.
+    directSwitch :: (w: *Worker, f: *Fiber) -> bool {
+        if !claimDirect(w, f) { return false; }
+        runDirect(w);
+        return true;
     }
 
     // `i` is the slot of `addr`.
