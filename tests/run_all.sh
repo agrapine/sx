@@ -44,6 +44,15 @@ done
 for source in bootstrap/stage3/tests/[0-9][0-9]_*.sx; do
     check "host build of ${source##*/}" "$SX_BIN" build --no-cache "$source" -o "$work/stage3-test"
 done
+native_generations() {
+    "$SX_BIN" build-native --arch "$1" compiler/driver/main.sx -o "$work/native-1" &&
+        "$work/native-1" build-native --arch "$1" compiler/driver/main.sx -o "$work/native-2" &&
+        cmp "$work/native-1" "$work/native-2"
+}
+case "$(uname -s)/$(uname -m)" in
+    Linux/x86_64) check "native compiler generations" native_generations x86_64 ;;
+    Linux/aarch64) check "native compiler generations" native_generations arm64 ;;
+esac
 check "installed tools" bash tests/selfhost_release.sh
 check "driver CLI" python3 tests/driver_cli.py
 check "benchmark report" python3 bench/test_report.py
