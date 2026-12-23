@@ -766,6 +766,9 @@ def first_line(text, limit=200):
     return ""
 
 
+COMPILER_PANIC = re.compile(r"^(thread \d+ )?panic[:(]", re.M)
+
+
 def compiler_crash(proc):
     if proc is None:
         return None
@@ -773,7 +776,7 @@ def compiler_crash(proc):
         return "compiler-timeout"
     if proc.signal is not None:
         return "compiler-signal"
-    if re.search(r"(^|\n)(thread \d+ )?panic[:(]", proc.stderr):
+    if COMPILER_PANIC.search(proc.stderr):
         return "compiler-panic"
     return None
 
@@ -1304,7 +1307,7 @@ def sweep_classify(tools, category, name, src, exp_dir):
         return SweepOutcome(kind, category, name, detail, code, src=src, **kw)
 
     r = tools.run([tools.sx_boot, "build-native", "--arch", tools.arch, src, "-o", elf] + flags, tools.native_timeout)
-    if r.returncode < 0 or r.returncode >= 128 or "unexpected type kind" in r.stderr or "panic:" in r.stderr.lower():
+    if r.returncode < 0 or r.returncode >= 128 or "unexpected type kind" in r.stderr or COMPILER_PANIC.search(r.stderr):
         return outcome("crash", r.stderr.strip()[:200], r.returncode)
     why = sweep_exclusion(category, cfg, tools.cpu())
     if why is not None:
@@ -1804,6 +1807,14 @@ def self_test(args):
     spin = "runs-for-ever-without-safety-checks"
     failed = sweep_classify(FailedBuild(), "basic", spin, spin + ".sx", os.path.join(examples_dir, "basic", "expected"))
     check(failed.kind == "false_reject", "a build failure is not an expected runtime panic")
+
+    class RefusedSource(ScriptedTools):
+        def run(self, argv, timeout=180):
+            return subprocess.CompletedProcess(argv, 1, "", self.script[0])
+
+    for stderr, crash in (("panic: injected\n", True), ("error: no such field\nnote: fields:\n    panic: PanicFn\n", False)):
+        refused = sweep_classify(RefusedSource(stderr), "basic", spin, spin + ".sx", os.path.join(examples_dir, "basic", "expected"))
+        check((refused.kind == "crash") == crash, "a compiler panic starts a line of stderr")
 
     ok = ProgramRun(0, b"ok\n", 0.1)
     other = ProgramRun(0, b"other\n", 0.1)
