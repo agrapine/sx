@@ -3,11 +3,12 @@
 set -euo pipefail
 
 usage() {
-    echo 'usage: bash scripts/build-selfhost.sh --output FILE [--seed FILE --sha256 HEX]' >&2
+    echo 'usage: bash scripts/build-selfhost.sh [--output FILE] [--seed FILE --sha256 HEX]' >&2
     exit 2
 }
 
-out= seed= digest=
+out="$(dirname "$0")/../bin/sx"
+seed= digest=
 while [ "$#" -gt 0 ]; do
     [ "$#" -ge 2 ] || usage
     case "$1" in

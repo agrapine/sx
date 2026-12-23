@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
-"""Check sx-boot against the example snapshots, with an optional reference comparison.
+"""Check the self-hosted SX compiler against the example snapshots.
 
 Usage:
-  python3 tests/selfhost_corpus_parity.py [--reference SX | --candidate-only] [--candidate SX_BOOT]
+  python3 tests/selfhost_corpus_parity.py [--candidate SX]
       [--examples DIR] [--jobs N] [--timeout SECONDS] [--filter PATTERN]...
-      [--report FILE] [--keep-scratch]
-  python3 tests/selfhost_corpus_parity.py --self-test [--reference SX]
+      [--report FILE | --preview DIR] [--keep-scratch]
+  python3 tests/selfhost_corpus_parity.py --self-test
 
-In comparison mode the reference builds compiler/driver/main.sx unless you give
---candidate. In --candidate-only mode only the supplied compiler runs. Exit 1
-with a compiler diagnostic denotes a rejected program. An unhandled error at
+Exit 1 with a compiler diagnostic denotes a rejected program. An unhandled error at
 main is a runtime result. Diagnostic and normalized IR differences fail the check.
 Exit status 0 requires a match on every eligible example in the selection.
 """
@@ -37,12 +35,11 @@ from dataclasses import dataclass, field
 from typing import NamedTuple, Optional
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CORPUS_RUNNER = os.path.join(ROOT, "src", "corpus_run.test.zig")
 SANDBOX = ".sx-tmp"
 # Checkout entries a compiler mirror does not link: each mirror owns its own.
-MIRROR_PRIVATE = {".git", ".zig-cache", "zig-out", ".sx-cache", SANDBOX}
+MIRROR_PRIVATE = {".git", ".sx-cache", SANDBOX}
 
-# The `.build` directives this tool applies, per struct of src/corpus_run.test.zig.
+# The `.build` directives this tool applies, including nested fields.
 MANIFEST_SCHEMA = {
     "BuildConfig": {
         "aot", "target", "cpu", "opt", "bundle", "apk", "host_os", "host_arch",
@@ -54,8 +51,6 @@ MANIFEST_SCHEMA = {
     "ApkCheck": {"bundle_id", "expect"},
 }
 
-IR_SNAPSHOT_EXCLUSION = "exact reference snapshot: the .ir file holds the LLVM text of the Zig reference, and zig build test checks it"
-IR_EXPECT_EXCLUSION = "exact reference text: ir_expect holds names of the LLVM text of the Zig reference, and the tool applies it to the reference only"
 LLVM_AS_EXCLUSION = "LLVM module verification: no llvm-as of LLVM 22 on this host"
 NATIVE_RESTRICTION = "the native backend of sx-boot rejects the source, and the LLVM backend of sx-boot agrees with the expected files"
 
@@ -82,54 +77,7 @@ def read_text(path):
 
 
 # ---------------------------------------------------------------------------
-# The fixture audit also checks the target rules of the frozen runner.
-
-class TableError(Exception):
-    pass
-
-
-def zig_if_chain(source, name, test, fallback):
-    """The rules of the Zig function `name`, in order: ([key, ...], value) pairs.
-
-    Each rule is a line `if (<test> or <test> ...) return "<value>";`, where `test`
-    is the text of one test with `{}` in place of its string literal. The only
-    other lines are `const` aliases and a last `return <fallback>;`.
-    """
-    m = re.search(r"^fn " + re.escape(name) + r"\([^\n]*\{\n(.*?)^\}", source, re.S | re.M)
-    if m is None:
-        raise TableError(f"src/corpus_run.test.zig has no function {name}")
-    rules = []
-    ended = False
-    for raw in m.group(1).splitlines():
-        line = raw.split("//", 1)[0].strip()
-        if not line or re.fullmatch(r"const \w+ = [\w.]+(\(\w+\))?;", line):
-            continue
-        rule = re.fullmatch(r'if \((.*)\) return "([^"\\]*)";', line)
-        if not ended and line == f"return {fallback};":
-            ended = True
-            continue
-        keys = re.findall(r'"([^"\\]*)"', rule.group(1)) if rule else []
-        if ended or not keys or rule.group(1) != " or ".join(test.format(f'"{k}"') for k in keys):
-            raise TableError(f"{name} of src/corpus_run.test.zig has a line that this tool cannot read: {line!r}")
-        rules.append((keys, rule.group(2)))
-    if not ended:
-        raise TableError(f"{name} of src/corpus_run.test.zig does not end with 'return {fallback};'")
-    return rules
-
-
-def target_tables(source):
-    """The target shorthands, the OS rules of a triple, and the host OS of each category."""
-    shorthands = {}
-    for keys, triple in zig_if_chain(source, "expandTargetShorthand", "eql(u8, raw, {})", "raw"):
-        for k in keys:
-            shorthands.setdefault(k, triple)
-    os_rules = zig_if_chain(source, "tripleOsName", "has(u8, triple, {}) != null", "null")
-    category_os = {}
-    for keys, os_name in zig_if_chain(source, "categoryHostOs", "std.mem.eql(u8, base, {})", "null"):
-        for k in keys:
-            category_os.setdefault(k, os_name)
-    return shorthands, os_rules, category_os
-
+# Target aliases, platform rules and host-specific examples.
 
 with open(os.path.join(ROOT, "tests", "corpus_targets.json")) as f:
     targets = json.load(f)
@@ -139,7 +87,7 @@ CATEGORY_HOST_OS = targets["category_os"]
 
 
 # ---------------------------------------------------------------------------
-# Expected-file semantics of src/corpus_run.test.zig.
+# Expected-file normalization and target selection.
 
 def normalize_std(text):
     """`normalizeStd`: an address after a non-alphanumeric character becomes 0xADDR."""
@@ -286,14 +234,6 @@ def manifest_error(cfg):
     return None
 
 
-def zig_struct_fields(source, struct):
-    """The field names of `const <struct> = struct { ... };` in Zig source."""
-    m = re.search(r"^const " + re.escape(struct) + r" = struct \{\n(.*?)^\};", source, re.S | re.M)
-    if m is None:
-        return None
-    return set(re.findall(r"^    ([a-z_]+): ", m.group(1), re.M))
-
-
 # ---------------------------------------------------------------------------
 # Corpus discovery.
 
@@ -360,12 +300,11 @@ class Plan:
     no_exec: bool = False
     simulator_bundle: bool = False
     cross_self_contained: bool = False
-    candidate_only: bool = False
     excluded_checks: list = field(default_factory=list)  # (reason, detail or None)
 
 
-def make_plan(ex, host, candidate_only=False):
-    plan = Plan(candidate_only=candidate_only)
+def make_plan(ex, host, preview=False):
+    plan = Plan()
     cfg = ex.cfg
     if ex.cfg_error:
         plan.corpus_error = f"invalid .build manifest: {ex.cfg_error}"
@@ -378,7 +317,7 @@ def make_plan(ex, host, candidate_only=False):
     if checks_ir and ex.has_ir:
         plan.corpus_error = "an example with ir_expect or ir_forbid keeps an .ir snapshot"
         return plan
-    if ex.exit_raw is None:
+    if ex.exit_raw is None and not preview:
         plan.corpus_error = "no .exit snapshot"
         return plan
     if bundle is not None and host.os != "macos":
@@ -416,7 +355,7 @@ def make_plan(ex, host, candidate_only=False):
     if cfg.get("apk") is not None:
         plan.mode = "apk"
     elif ir_only:
-        if not ex.has_ir and not cfg.get("compile_only") and not checks_ir:
+        if not preview and not ex.has_ir and not cfg.get("compile_only") and not checks_ir:
             plan.corpus_error = f"cross-target example (target={target}) needs an .ir snapshot, ir_expect or ir_forbid, or compile_only"
             return plan
         if ex.has_ir and cfg.get("compile_only"):
@@ -427,8 +366,6 @@ def make_plan(ex, host, candidate_only=False):
         plan.mode = "aot"
     else:
         plan.mode = "run"
-    if ex.has_ir and not candidate_only:
-        plan.excluded_checks.append((IR_SNAPSHOT_EXCLUSION, None))
     if checks_ir_module(ex, plan) and not host.llvm_as():
         plan.excluded_checks.append((LLVM_AS_EXCLUSION, None))
     if (cfg.get("absent_symbols") or cfg.get("expect_symbols")) and not host.nm():
@@ -437,14 +374,14 @@ def make_plan(ex, host, candidate_only=False):
 
 
 def checks_ir_module(ex, plan):
-    """Whether each compiler's LLVM module of the example gets the structural checks."""
+    """Whether the LLVM module of the example gets the structural checks."""
     cfg = ex.cfg
-    return (plan.mode == "ir" or (plan.candidate_only and ex.has_ir)
+    return (plan.mode == "ir" or ex.has_ir
             or (plan.mode in ("run", "aot") and (cfg.get("ir_expect") is not None or cfg.get("ir_forbid") is not None)))
 
 
 def normalize_ir(text):
-    """`normalizeIr` of src/corpus_run.test.zig."""
+    """Normalize machine-specific LLVM module fields for the snapshot check."""
     out = []
     for line in text.split("\n"):
         if line.startswith(("; ModuleID =", "source_filename =", "target datalayout =", "target triple =", "!")) \
@@ -505,19 +442,17 @@ class Observation:
     run: Optional[Proc] = None
     probe: Optional[Proc] = None  # the build after a run that exits nonzero
     rejection: Optional[Proc] = None  # the process whose diagnostic rejects the source
-    ir_expect_lacks: list = field(default_factory=list)
     exit: int = 0
     stdout: str = ""
     stderr: str = ""
+    ir: Optional[str] = None
     artifacts: list = field(default_factory=list)  # (label, detail)
-    backend: Optional[str] = None
 
 
 class Side:
     """One compiler with its private mirror of the checkout."""
 
-    def __init__(self, label, compiler, mirror, timeout):
-        self.label = label
+    def __init__(self, compiler, mirror, timeout):
         self.compiler = compiler
         self.mirror = mirror
         self.timeout = timeout
@@ -542,8 +477,7 @@ def make_mirror(path, compiler_src):
     for d in (".bin", ".tmp", SANDBOX):
         os.makedirs(os.path.join(path, d))
     dst = os.path.join(path, ".bin", "sx")
-    if compiler_src is not None:
-        shutil.copy2(compiler_src, dst)
+    shutil.copy2(compiler_src, dst)
     return dst
 
 
@@ -669,14 +603,11 @@ def same_target(triple, want):
     return all(abi not in want or abi in triple for abi in ("-musl", "-gnu", "-msvc"))
 
 
-def ir_module_failures(side, ex, host, proc, exact):
-    """The structural defects of the LLVM module that `proc` printed, and the ir_expect strings that it lacks.
-
-    With `exact`, a lacking ir_expect string is a defect too.
-    """
+def ir_module_failures(side, ex, host, proc):
+    """Check the target, syntax and required or forbidden LLVM module text."""
     text = proc.stdout
     if not text.strip():
-        return [("missing-artifact", "sx ir exited 0 and printed no LLVM module")], []
+        return [("missing-artifact", "sx ir exited 0 and printed no LLVM module")]
     found = []
     triple = re.search(r'^target triple = "([^"]*)"', text, re.M)
     want = expand_target(ex.cfg["target"]) if ex.cfg.get("target") is not None else None
@@ -701,14 +632,13 @@ def ir_module_failures(side, ex, host, proc, exact):
     for bad in ex.cfg.get("ir_forbid") or []:
         if bad in ir:
             found.append(("ir-forbid", f"the LLVM module holds '{bad}', which ir_forbid excludes"))
-    lacks = [w for w in ex.cfg.get("ir_expect") or [] if w not in ir]
-    if exact:
-        found += [("ir-expect", f"the LLVM module lacks '{w}'") for w in lacks]
-    return found, lacks
+    for w in ex.cfg.get("ir_expect") or []:
+        if w not in ir:
+            found.append(("ir-expect", f"the LLVM module lacks '{w}'"))
+    return found
 
 
-def observe(side, ex, plan, host, extra_flags=(), exact=False):
-    """What `side` does with the example. `exact` applies the exact reference text of the manifest."""
+def observe(side, ex, plan, host, extra_flags=(), *, preview=False):
     obs = observe_program(side, ex, plan, host, extra_flags)
     if not obs.accepted or not checks_ir_module(ex, plan):
         return obs
@@ -716,14 +646,15 @@ def observe(side, ex, plan, host, extra_flags=(), exact=False):
     if proc.exit != 0 or compiler_crash(proc):
         obs.artifacts.append(("missing-artifact", f"sx ir exited {proc.exit}: {first_line(proc.stderr)}"))
         return obs
-    found, obs.ir_expect_lacks = ir_module_failures(side, ex, host, proc, exact or plan.candidate_only)
-    obs.artifacts += found
-    if plan.candidate_only and ex.has_ir:
-        expected = read_text(os.path.join(ex.exp_dir, ex.name + ".ir"))
+    obs.artifacts += ir_module_failures(side, ex, host, proc)
+    if ex.has_ir or (preview and plan.mode == "ir" and not ex.cfg.get("compile_only")
+                     and "ir_expect" not in ex.cfg and "ir_forbid" not in ex.cfg):
         actual = proc.stdout if plan.mode == "ir" else proc.stdout + proc.stderr
-        want, got = trim_nl(normalize_ir(expected)), trim_nl(normalize_ir(actual))
-        if want != got:
-            obs.artifacts.append(("ir-mismatch", first_diff([("IR", want, got)])))
+        obs.ir = trim_nl(normalize_ir(actual))
+        if not preview:
+            want = trim_nl(normalize_ir(read_text(os.path.join(ex.exp_dir, ex.name + ".ir"))))
+            if want != obs.ir:
+                obs.artifacts.append(("ir-mismatch", first_diff([("IR", want, obs.ir)])))
     return obs
 
 
@@ -810,7 +741,7 @@ def observe_program(side, ex, plan, host, extra_flags):
     obs.stdout = trim_nl(normalize_std(obs.run.stdout))
     obs.stderr = trim_nl(normalize_std(obs.run.stderr))
     if obs.run.exit != 0 and not obs.run.timeout:
-        # `run --compile-only` of the Zig reference stops before the C sources
+        # `run --compile-only` can stop before the C sources
         # and the link. A source that fails there is invalid, though the run
         # reports it: a build of the program tells the two apart. A run that
         # ends with a signal is a program that ran.
@@ -835,6 +766,9 @@ def first_line(text, limit=200):
     return ""
 
 
+COMPILER_PANIC = re.compile(r"^(thread \d+ )?panic[:(]", re.M)
+
+
 def compiler_crash(proc):
     if proc is None:
         return None
@@ -842,7 +776,7 @@ def compiler_crash(proc):
         return "compiler-timeout"
     if proc.signal is not None:
         return "compiler-signal"
-    if re.search(r"(^|\n)(thread \d+ )?panic[:(]", proc.stderr):
+    if COMPILER_PANIC.search(proc.stderr):
         return "compiler-panic"
     return None
 
@@ -897,7 +831,7 @@ def snapshot_accepts(ex, plan):
     return re.search(r"^(?:error:|.+\.sx:\d+:)", err, re.M) is None
 
 
-def classify(ex, plan, obs, ref_obs):
+def classify(ex, plan, obs):
     """Check the observed phase and streams against the selected expectations."""
     diffs = stream_diffs(ex, plan, obs)
     crash = compiler_crash(obs.compile)
@@ -905,15 +839,11 @@ def classify(ex, plan, obs, ref_obs):
     if crash == "compiler-timeout" or (crash and (diffs or obs.artifacts)):
         return [(crash, f"{obs.compile.signal or ''} {first_line(obs.compile.stderr)}".strip())]
     labels = []
-    accepted = ref_obs.accepted if ref_obs is not None else None
-    if plan.candidate_only:
-        accepted = snapshot_accepts(ex, plan)
+    accepted = snapshot_accepts(ex, plan)
     if accepted is True and not obs.accepted:
         labels.append(("false-rejection", first_line(obs.compile.stderr) or f"exit {obs.compile.exit}"))
     elif accepted is False and obs.accepted:
-        detail = ("the snapshot requires a compiler diagnostic" if plan.candidate_only else
-                  "the reference rejects this source and this compiler accepts it")
-        labels.append(("false-acceptance", detail))
+        labels.append(("false-acceptance", "the snapshot requires a compiler diagnostic"))
     elif not obs.accepted and diffs:
         expected_err = trim_nl(normalize_std(ex.err_raw or ""))
         want = first_error(expected_err) or first_line(expected_err, None)
@@ -929,8 +859,6 @@ def classify(ex, plan, obs, ref_obs):
         run = obs.run
         if run is not None and run.timeout:
             labels.append(("run-timeout", "the program ran past the timeout"))
-        elif run is not None and ref_obs is not None and ref_obs.run is not None and run.signal != ref_obs.run.signal:
-            labels.append(("run-signal", f"termination differs: {run.signal or 'normal exit'} vs {ref_obs.run.signal or 'normal exit'}"))
         elif run is not None and run.exit > 128 and signal_name(run.exit) and any(d[0] == "exit" for d in diffs):
             labels.append(("run-signal", f"the program ended with exit {run.exit} ({signal_name(run.exit)}): {first_diff(diffs)}"))
         elif any(d[0] == "exit" for d in diffs):
@@ -966,12 +894,10 @@ def first_diff(diffs):
 @dataclass
 class Result:
     rel: str
-    status: str  # "pass", "fail", "reference-failure", "corpus-error", "excluded"
+    status: str  # "pass", "fail", "corpus-error", "excluded"
     reason: str = ""
     labels: list = field(default_factory=list)
-    reference_labels: list = field(default_factory=list)
     excluded_checks: list = field(default_factory=list)
-    reference_phase: Optional[str] = None
     candidate_phase: Optional[str] = None
     candidate_backend: Optional[str] = None
 
@@ -982,8 +908,8 @@ def phase(obs):
     return "rejected"
 
 
-def compare_example(ex, ref, cand, host):
-    plan = make_plan(ex, host, candidate_only=ref is None)
+def compare_example(ex, cand, host):
+    plan = make_plan(ex, host)
     if plan.corpus_error:
         return Result(ex.rel, "corpus-error", plan.corpus_error)
     if plan.excluded:
@@ -993,17 +919,9 @@ def compare_example(ex, ref, cand, host):
             expected_of(ex, plan)
         except ValueError:
             return Result(ex.rel, "corpus-error", f"unparseable .exit '{ex.exit_raw.strip()}'")
-    ref_obs = observe(ref, ex, plan, host, exact=True) if ref is not None else None
     cand_obs = observe(cand, ex, plan, host)
     res = Result(ex.rel, "pass", excluded_checks=list(plan.excluded_checks), candidate_phase=phase(cand_obs))
-    if ref_obs is not None:
-        res.reference_phase = phase(ref_obs)
-        res.reference_labels = classify(ex, plan, ref_obs, None)
-        if ex.cfg.get("ir_expect") and checks_ir_module(ex, plan) and cand_obs.accepted:
-            lacks = cand_obs.ir_expect_lacks
-            res.excluded_checks.append((IR_EXPECT_EXCLUSION, "sx-boot holds each string" if not lacks else
-                                        f"sx-boot lacks {len(lacks)} of {len(ex.cfg['ir_expect'])}: " + ", ".join(repr(w) for w in lacks)))
-    res.labels = classify(ex, plan, cand_obs, ref_obs)
+    res.labels = classify(ex, plan, cand_obs)
     # Linux host programs use the native backend. Only an explicit backend
     # limitation on a valid program permits a retry with LLVM.
     native = host.os == "linux" and plan.mode == "run" and ex.cfg.get("target") is None
@@ -1019,7 +937,7 @@ def compare_example(ex, ref, cand, host):
     if native_error is not None and native_restriction(native_error):
         native_detail = first_line(native_error)
         llvm_obs = observe(cand, ex, plan, host, ["--backend", "llvm"])
-        llvm_labels = classify(ex, plan, llvm_obs, ref_obs)
+        llvm_labels = classify(ex, plan, llvm_obs)
         if llvm_labels:
             res.labels = [("false-rejection", f"{native_detail}; the LLVM backend does not cover it: "
                                               f"{llvm_labels[0][0]}: {llvm_labels[0][1]}")]
@@ -1028,9 +946,7 @@ def compare_example(ex, ref, cand, host):
             res.candidate_phase = phase(llvm_obs)
             res.excluded_checks.append((NATIVE_RESTRICTION, native_detail))
             res.labels = []
-    if res.reference_labels:
-        res.status = "reference-failure"
-    elif res.labels:
+    if res.labels:
         res.status = "fail"
     return res
 
@@ -1042,7 +958,7 @@ def http_slots():
     return max(1, min(8, (os.cpu_count() or 4) // 3))
 
 
-def run_corpus(examples, ref, cand, jobs, host, progress=True):
+def run_corpus(examples, cand, jobs, host, progress=True):
     results = [None] * len(examples)
     http = threading.Semaphore(http_slots())
     done = [0]
@@ -1053,9 +969,9 @@ def run_corpus(examples, ref, cand, jobs, host, progress=True):
         try:
             if ex.category == "http":
                 with http:
-                    results[i] = compare_example(ex, ref, cand, host)
+                    results[i] = compare_example(ex, cand, host)
             else:
-                results[i] = compare_example(ex, ref, cand, host)
+                results[i] = compare_example(ex, cand, host)
         except Exception as e:  # noqa: BLE001 - one example's tool error must not hide the others
             results[i] = Result(ex.rel, "corpus-error", f"internal tool error: {type(e).__name__}: {e}")
         with lock:
@@ -1072,13 +988,12 @@ def run_corpus(examples, ref, cand, jobs, host, progress=True):
     return results
 
 
-def summarize(results, filtered, host, out=sys.stdout, candidate_only=False):
+def summarize(results, filtered, host, out=sys.stdout):
     """Print the report. Returns True for a clean verdict."""
     by_status = {}
     for r in results:
         by_status.setdefault(r.status, []).append(r)
     fails = by_status.get("fail", [])
-    ref_fails = by_status.get("reference-failure", [])
     corpus_errors = by_status.get("corpus-error", [])
     excluded = by_status.get("excluded", [])
     passed = by_status.get("pass", [])
@@ -1094,16 +1009,8 @@ def summarize(results, filtered, host, out=sys.stdout, candidate_only=False):
     if fails:
         p(f"== sx-boot disagrees with the expected files: {len(fails)} examples ==")
         for r in fails:
-            ref = "" if candidate_only else f"reference {r.reference_phase}, "
-            p(f"FAIL {r.rel}: {ref}sx-boot {r.candidate_phase}")
+            p(f"FAIL {r.rel}: sx-boot {r.candidate_phase}")
             for label, detail in r.labels:
-                p(f"    {label}: {detail}")
-    if ref_fails:
-        p(f"== the reference disagrees with the expected files: {len(ref_fails)} examples ==")
-        for r in ref_fails:
-            agree = "sx-boot agrees with the expected files" if not r.labels else "sx-boot: " + ", ".join(l for l, _ in r.labels)
-            p(f"REFERENCE {r.rel}: {agree}")
-            for label, detail in r.reference_labels:
                 p(f"    {label}: {detail}")
     if corpus_errors:
         p(f"== corpus errors: {len(corpus_errors)} examples ==")
@@ -1131,19 +1038,17 @@ def summarize(results, filtered, host, out=sys.stdout, candidate_only=False):
 
     phases = {}
     for r in passed + fails:
-        key = r.candidate_phase if candidate_only else f"{r.reference_phase}/{r.candidate_phase}"
+        key = r.candidate_phase
         phases[key] = phases.get(key, 0) + 1
     p()
     p(f"selfhost_corpus_parity: host {host.os}-{host.arch}")
-    ref = "" if candidate_only else f"reference failures: {len(ref_fails)}  "
-    p(f"  examples: {len(results)}  compared: {len(passed) + len(fails) + len(ref_fails)}  "
-      f"pass: {len(passed)}  sx-boot failures: {len(fails)}  {ref}"
+    p(f"  examples: {len(results)}  compared: {len(passed) + len(fails)}  "
+      f"pass: {len(passed)}  sx-boot failures: {len(fails)}  "
       f"corpus errors: {len(corpus_errors)}  excluded: {len(excluded)}")
     if label_counts:
         p("  sx-boot failure labels: " + ", ".join(f"{k}={label_counts[k]}" for k in sorted(label_counts)))
-    title = "sx-boot" if candidate_only else "reference/sx-boot"
-    p(f"  {title} phases: " + ", ".join(f"{k}={phases[k]}" for k in sorted(phases)))
-    clean = not fails and not ref_fails and not corpus_errors and (len(passed) > 0)
+    p("  sx-boot phases: " + ", ".join(f"{k}={phases[k]}" for k in sorted(phases)))
+    clean = not fails and not corpus_errors and (len(passed) > 0)
     if filtered:
         p(f"verdict: {'subset agrees' if clean else 'FAIL'} (a filtered run gives no corpus verdict)")
     else:
@@ -1158,11 +1063,9 @@ def write_report(path, results, meta):
             "example": r.rel,
             "status": r.status,
             "reason": r.reason or None,
-            "reference_phase": r.reference_phase,
             "candidate_phase": r.candidate_phase,
             "candidate_backend": r.candidate_backend,
             "labels": [{"label": l, "detail": d} for l, d in r.labels],
-            "reference_labels": [{"label": l, "detail": d} for l, d in r.reference_labels],
             "excluded_checks": [{"check": c, "detail": d} for c, d in r.excluded_checks],
         }
         for r in results
@@ -1172,40 +1075,54 @@ def write_report(path, results, meta):
         f.write("\n")
 
 
-def build_candidate(ref_side, dst):
-    r = ref_side.sx(["build", "compiler/driver/main.sx", "-o", dst])
-    if r.exit != 0 or r.timeout or not os.path.exists(dst):
-        sys.stderr.write(r.stdout + r.stderr)
-        raise SystemExit(f"selfhost_corpus_parity: the reference did not build sx-boot from compiler/driver/main.sx (exit {r.exit})")
+def preview_snapshots(examples, cand, host, output):
+    if not examples:
+        raise SystemExit("No example matches the filter")
+    os.makedirs(output)
+    for ex in examples:
+        plan = make_plan(ex, host, preview=True)
+        if plan.corpus_error or plan.excluded:
+            raise SystemExit(f"{ex.rel}: {plan.corpus_error or plan.excluded}")
+        obs = observe(cand, ex, plan, host, preview=True)
+        problem = compiler_crash(obs.compile) or compiler_crash(obs.probe)
+        if problem or obs.artifacts or (obs.run and obs.run.timeout):
+            raise SystemExit(f"{ex.rel}: {problem or obs.artifacts or 'run timeout'}")
+        files = {"stderr": obs.stderr}
+        if not plan.no_exec:
+            files["stdout"] = obs.stdout
+        if not plan.no_exec or obs.exit or obs.stderr or ex.exit_raw is None:
+            files["exit"] = str(obs.exit)
+        if obs.ir is not None:
+            files["ir"] = obs.ir
+        directory = os.path.join(output, ex.category, "expected")
+        os.makedirs(directory, exist_ok=True)
+        for ext, text in files.items():
+            path = os.path.join(directory, ex.name + "." + ext)
+            with open(path, "xb") as f:
+                f.write((text + "\n").encode("utf-8", "surrogateescape"))
+            print(path)
 
 
 def compare(args, examples_dir, filters, candidate, report=None, progress=True, out=sys.stdout, host=None):
     """Run the comparison. Returns (clean, results)."""
-    # The compilers print a path under the working directory relative to it,
-    # and the working directory is canonical: so is each path the tool gives.
+    # Keep compiler diagnostics relative to the checkout by using canonical paths.
     scratch = os.path.realpath(tempfile.mkdtemp(prefix="sx-corpus-parity."))
     try:
-        ref = None
-        if args.reference is not None:
-            ref_bin = make_mirror(os.path.join(scratch, "reference"), args.reference)
-            ref = Side("reference", ref_bin, os.path.dirname(os.path.dirname(ref_bin)), args.timeout)
-        cand_bin = make_mirror(os.path.join(scratch, "candidate"), candidate)
-        cand = Side("sx-boot", cand_bin, os.path.dirname(os.path.dirname(cand_bin)), args.timeout)
-        if candidate is None:
-            build_candidate(ref, cand_bin)
-            if progress:
-                print("selfhost_corpus_parity: built sx-boot from compiler/driver/main.sx", file=sys.stderr, flush=True)
+        mirror = os.path.join(scratch, "candidate")
+        cand = Side(make_mirror(mirror, candidate), mirror, args.timeout)
         examples = discover(examples_dir, filters)
+        host = host or HostTools()
+        if args.preview:
+            preview_snapshots(examples, cand, host, args.preview)
+            return True, []
         if progress:
             print(f"selfhost_corpus_parity: {len(examples)} examples, {args.jobs} jobs", file=sys.stderr, flush=True)
-        host = host or HostTools()
-        results = run_corpus(examples, ref, cand, args.jobs, host, progress)
-        clean = summarize(results, bool(filters), host, out, candidate_only=ref is None)
+        results = run_corpus(examples, cand, args.jobs, host, progress)
+        clean = summarize(results, bool(filters), host, out)
         if report:
             write_report(report, results, {
                 "host": f"{host.os}-{host.arch}",
-                "reference": args.reference,
-                "candidate": candidate or "sx-boot built from compiler/driver/main.sx",
+                "candidate": candidate,
                 "examples_dir": os.path.relpath(examples_dir, ROOT),
                 "filters": filters,
                 "verdict": ("clean" if clean else "fail") if not filters else ("subset agrees" if clean else "fail"),
@@ -1278,7 +1195,7 @@ def run_text(run):
 
 @dataclass
 class SweepTools:
-    reference: str
+    seed: str
     sx_boot: str
     arch: str  # the --arch of sx-boot build-native: "arm64" or "x86_64"
     host_os: str  # "linux" builds the programs for the host, another host cross-builds them
@@ -1289,7 +1206,7 @@ class SweepTools:
     native_timeout: float = 25.0  # seconds for one build-native
     vm: str = ""  # the Lima VM that runs the programs on a host that is not Linux
     run_timeout: float = 15.0  # seconds for one program of sx-boot
-    reference_run_timeout: float = 15.0  # seconds for one program of the reference
+    llvm_run_timeout: float = 15.0  # seconds for one program of the SX seed
     retry_timeout: float = 120.0  # seconds for each program of both compilers when one ran past its first limit
 
     def cpu(self):
@@ -1332,6 +1249,16 @@ class SweepOutcome:
     src: str = ""
     triple: Optional[str] = None  # the target of the program of each compiler, for an outcome that runs
     flags: list = field(default_factory=list)  # the program_flags of the build of each compiler
+    build: Optional[tuple] = None  # the build_streams of the sx-boot build, or None for an aot example, whose expected files hold the program alone
+
+
+# `sx run` prints this line between the build and the program when the source has a top-level @run.
+BUILD_DONE = "--- build done ---\n"
+
+
+def build_streams(proc, out):
+    """The stdout and stderr of the build of `out`, without the line that names the output file."""
+    return proc.stdout, proc.stderr.removesuffix(f"compiled: {out}\n")
 
 
 def program_flags(cfg):
@@ -1390,7 +1317,7 @@ def sweep_classify(tools, category, name, src, exp_dir):
         return SweepOutcome(kind, category, name, detail, code, src=src, **kw)
 
     r = tools.run([tools.sx_boot, "build-native", "--arch", tools.arch, src, "-o", elf] + flags, tools.native_timeout)
-    if r.returncode < 0 or r.returncode >= 128 or "unexpected type kind" in r.stderr or "panic:" in r.stderr.lower():
+    if r.returncode < 0 or r.returncode >= 128 or "unexpected type kind" in r.stderr or COMPILER_PANIC.search(r.stderr):
         return outcome("crash", r.stderr.strip()[:200], r.returncode)
     why = sweep_exclusion(category, cfg, tools.cpu())
     if why is not None:
@@ -1405,8 +1332,8 @@ def sweep_classify(tools, category, name, src, exp_dir):
     # program of it, so no link or C source of the program takes part.
     compile_flags = target_flags({**cfg, "target": triple})
 
-    def reference_front():
-        return tools.run([tools.reference, "ir-bin", "--target", f"{tools.cpu()}-linux", src,
+    def seed_front():
+        return tools.run([tools.seed, "ir-bin", "--target", f"{tools.cpu()}-linux", src,
                           "-o", os.path.join(tools.oracle_dir, key + ".front.sir")])
 
     def llvm_build():
@@ -1426,23 +1353,23 @@ def sweep_classify(tools, category, name, src, exp_dir):
     if r.returncode != 0:
         native_err = first_line(r.stderr)
         if compile_only:
-            ref = tools.run([tools.reference, "ir", src, "--opt", "0"] + compile_flags)
+            ref = tools.run([tools.seed, "ir", src, "--opt", "0"] + compile_flags)
         else:
-            ref = reference_program(tools, src, triple, os.path.join(tools.oracle_dir, key + ".linux"), flags)
+            ref = llvm_program(tools, src, triple, os.path.join(tools.oracle_dir, key + ".linux"), flags)
         # A nonzero .exit and stderr can describe a program that runs and panics.
-        # The reference reports some source errors only at link time or in run.
+        # The SX seed reports some source errors only at link time or in run.
         rejected = expected_rejection(ref)
         if not rejected and ref.returncode == 1 and exp_rc == 1 and exp_err:
-            rejected = expected_rejection(reference_front())
+            rejected = expected_rejection(seed_front())
             if not rejected and not compile_only and not cfg.get("aot"):
-                rejected = expected_rejection(tools.run([tools.reference, "run", "--compile-only", src] + compile_flags))
+                rejected = expected_rejection(tools.run([tools.seed, "run", "--backend", "llvm", "--compile-only", src] + compile_flags))
         boot_front = tools.run([tools.sx_boot, "ir-bin", "--arch", tools.arch, src, "-o", elf + ".sir"])
         if boot_front.returncode != 0:
             # `sx build` loads modules/build.sx and the modules it imports,
-            # and ir-bin does not: the reference build can accept a source
+            # and ir-bin does not: the SX seed build can accept a source
             # that both ir-bin frontends reject.
             if ref.returncode == 0:
-                rejected = expected_rejection(reference_front())
+                rejected = expected_rejection(seed_front())
             if rejected and r.returncode == 1 and native_err and boot_front.returncode == 1 and boot_front.stderr.strip():
                 return outcome("reject", code=r.returncode)
             return outcome("false_reject", f"ir-bin: {first_line(boot_front.stderr) or native_err}", boot_front.returncode)
@@ -1453,7 +1380,7 @@ def sweep_classify(tools, category, name, src, exp_dir):
         if r.returncode != 1 or not native_restriction(diagnostic):
             return outcome("false_reject", f"build-native: {native_err or 'no diagnostic'}", r.returncode)
         if ref.returncode != 0 and not rejected:
-            return outcome("skip", f"the reference does not build it for {triple}: {first_line(ref.stderr)}")
+            return outcome("skip", f"the SX seed does not build it for {triple}: {first_line(ref.stderr)}")
         cover = llvm_build()
         if rejected:
             if expected_rejection(cover):
@@ -1469,9 +1396,10 @@ def sweep_classify(tools, category, name, src, exp_dir):
             return outcome("uncovered_restriction",
                            f"native: {native_err} | llvm: {first_line(cover.stderr) or 'no output file'}", cover.returncode)
         restriction = f"{native_err} | the LLVM backend builds it for {triple}, and the VM runs it"
+        r = cover
     if compile_only:
         if exp_rc != 0 or exp_err:
-            rp = tools.run([tools.reference, "ir", src, "--opt", "0"] + compile_flags)
+            rp = tools.run([tools.seed, "ir", src, "--opt", "0"] + compile_flags)
             if rp.returncode != 0:
                 return outcome("invalid_accept", first_line(rp.stderr or rp.stdout), rp.returncode)
         return outcome("skip", "compile_only: the corpus does not run it")
@@ -1479,39 +1407,39 @@ def sweep_classify(tools, category, name, src, exp_dir):
     oracle_bin = os.path.join(tools.oracle_dir, key)
     if exp_rc != 0 or exp_err:
         if tools.host_os == "linux":
-            rp = tools.run([tools.reference, "build", src, "-o", oracle_bin] + flags, 30)
+            rp = tools.run([tools.seed, "build", "--backend", "llvm", src, "-o", oracle_bin] + flags, 30)
             oracle_built = True
         else:
-            rp = tools.run([tools.reference, "ir-bin", "--target", f"{tools.cpu()}-linux", src, "-o", oracle_bin + ".sir"], 30)
+            rp = tools.run([tools.seed, "ir-bin", "--target", f"{tools.cpu()}-linux", src, "-o", oracle_bin + ".sir"], 30)
         if rp.returncode != 0:
             return outcome("invalid_accept", first_line(rp.stderr or rp.stdout), rp.returncode)
     if not os.path.exists(elf):
         if not oracle_built:
-            rp = tools.run([tools.reference, "build", src, "-o", oracle_bin] + flags, 30)
+            rp = tools.run([tools.seed, "build", "--backend", "llvm", src, "-o", oracle_bin] + flags, 30)
             if rp.returncode != 0:
                 if tools.host_os != "linux":
-                    rp_lin = tools.run([tools.reference, "ir-bin", "--target", f"{tools.cpu()}-linux", src, "-o", oracle_bin + ".sir"], 30)
+                    rp_lin = tools.run([tools.seed, "ir-bin", "--target", f"{tools.cpu()}-linux", src, "-o", oracle_bin + ".sir"], 30)
                     if rp_lin.returncode == 0:
-                        return outcome("skip", "the reference builds it for Linux only, and build-native wrote no file")
+                        return outcome("skip", "the SX seed builds it for Linux only, and build-native wrote no file")
                 return outcome("invalid_accept", first_line(rp.stderr or rp.stdout), rp.returncode)
         if os.path.exists(oracle_bin):
             return outcome("missing_output", "sx-boot exited 0 with no output file while sx wrote one")
         return outcome("skip", "neither compiler writes an output file")
     return outcome("restricted" if restriction is not None else "accept", restriction or "",
-                   exp_rc=exp_rc, exp_out=exp_out, exp_err=exp_err, runs=True, triple=triple, flags=flags)
+                   exp_rc=exp_rc, exp_out=exp_out, exp_err=exp_err, runs=True, triple=triple, flags=flags,
+                   build=None if cfg.get("aot") else build_streams(r, elf))
 
 
-def reference_program(tools, src, triple, out, flags):
-    """Build the reference program of `src` at `out` with `flags`: for the host on a Linux host, else self-contained
-    for `triple`."""
-    cmd = [tools.reference, "build", src, "-o", out] + flags
+def llvm_program(tools, src, triple, out, flags):
+    """Use the SX seed with the LLVM backend as an independent check of native execution."""
+    cmd = [tools.seed, "build", "--backend", "llvm", src, "-o", out] + flags
     if tools.host_os != "linux":
         cmd[2:2] = ["--target", triple, "--self-contained"]
     return tools.run(cmd)
 
 
 def run_again(tools, boot_elf, oracle_bin):
-    """The ProgramRun of the sx-boot program and of the reference program, run one after the other with the limit
+    """The ProgramRun of the sx-boot program and of the SX seed program, run one after the other with the limit
     tools.retry_timeout."""
     again = tools.run_programs({"boot": boot_elf, "prod": oracle_bin}, tools.retry_timeout)
     return again["boot"], again["prod"]
@@ -1529,14 +1457,14 @@ def same_run(a, b, norm=lambda out: out):
 
 def retry_text(tools, first_boot, first_prod, boot, prod):
     return (f"first pass: boot_rc={run_text(first_boot)} with a limit of {tools.run_timeout:g} s, "
-            f"prod_rc={run_text(first_prod)} with a limit of {tools.reference_run_timeout:g} s | "
+            f"prod_rc={run_text(first_prod)} with a limit of {tools.llvm_run_timeout:g} s | "
             f"run again with a limit of {tools.retry_timeout:g} s: "
             f"boot_rc={run_text(boot)} in {boot.seconds:.1f} s, prod_rc={run_text(prod)} in {prod.seconds:.1f} s")
 
 
 def retry_change(first_boot, first_prod, boot, prod, norm=lambda out: out):
     """The text of the first program that ended in the first pass and gives another result in the retry, or None."""
-    for who, first, last in (("sx-boot", first_boot, boot), ("reference", first_prod, prod)):
+    for who, first, last in (("sx-boot", first_boot, boot), ("SX seed", first_prod, prod)):
         if first.rc is not None and not same_run(first, last, norm):
             return (f"the {who} program gives another result in the retry: first pass {run_text(first)} "
                     f"{first.out[:100]!r} stderr={first.err[:100]!r}, retry {run_text(last)} "
@@ -1546,7 +1474,7 @@ def retry_change(first_boot, first_prod, boot, prod, norm=lambda out: out):
 
 def parity_failure(tools, got, ref, rerun, expected_exit=None):
     """The failure text of an extra parity case, or None, and the retry text, or None. `got` and `ref` are the
-    first-pass ProgramRuns of the sx-boot program and of the reference program. When one of them ran past its first
+    first-pass ProgramRuns of the sx-boot program and of the SX seed program. When one of them ran past its first
     limit, `rerun()` gives the ProgramRuns of both programs run again with the limit tools.retry_timeout. The case
     fails when a program runs past the retry limit, when a program that ended in the first pass gives another result
     in the retry, or when the two programs do not give the same result."""
@@ -1578,21 +1506,24 @@ class SweepVerdict:
 def sweep_verdict(tools, o, got):
     """The verdict on `got`, the ProgramRun of the sx-boot program of `o`:
     - match: the result agrees with the expected files.
-    - shared: the reference program gives the same result, and the result ends with no signal or with the expected one.
+    - shared: the SX seed program gives the same result, and the result ends with no signal or with the expected one.
     - signal: a signal that the expected files do not hold ends the program of each compiler, or ends one of the two
       programs in a first pass that a retry follows.
     - mismatch: the two programs do not give the same result, a program that ended in the first pass gives another
-      result in the retry, or the reference does not build its program.
+      result in the retry, or the SX seed does not build its program.
     - incomplete: a program runs past tools.retry_timeout.
     When one of the two programs runs past its first limit, both run again with the limit tools.retry_timeout. A
-    retry is a match only when the retry results of both programs agree with the expected files. The reference builds
+    retry is a match only when the retry results of both programs agree with the expected files. The SX seed builds
     its program for the target of the sx-boot program, and the program runs where that one runs."""
     def text(run):
         return run.out.decode("utf-8", errors="surrogateescape")
 
-    def agrees(run):
-        if (run.rc == o.exp_rc and normalized_stream(run.out) == trim_nl(normalize_std(o.exp_out))
-                and normalized_stream(run.err) == trim_nl(normalize_std(o.exp_err))):
+    def agrees(run, build):
+        out, err = build or ("", "")
+        if build is not None and BUILD_DONE in o.exp_out:
+            out += BUILD_DONE
+        if (run.rc == o.exp_rc and trim_nl(normalize_std(out + text(run))) == trim_nl(normalize_std(o.exp_out))
+                and trim_nl(normalize_std(err + run.err.decode("utf-8", "surrogateescape"))) == trim_nl(normalize_std(o.exp_err))):
             return True
         return (tools.host_os != "linux" and run.rc == 0 and run.out == b"skipped (not macos)\n"
                 and not run.err)
@@ -1601,8 +1532,8 @@ def sweep_verdict(tools, o, got):
         return run.signal is not None and run.rc != o.exp_rc
 
     # A .exit value alone cannot distinguish exit(134) from SIGABRT.
-    # For such codes also compare the status of the direct reference child.
-    if agrees(got) and not signal_name(got.rc):
+    # For such codes also compare the status of the direct LLVM child.
+    if agrees(got, o.build) and not signal_name(got.rc):
         return SweepVerdict("match")
 
     def expected(run):
@@ -1614,17 +1545,17 @@ def sweep_verdict(tools, o, got):
 
     key = f"{o.category}__{o.name}"
     oracle_bin = os.path.join(tools.oracle_dir, key)
-    rp = reference_program(tools, o.src, o.triple, oracle_bin, o.flags)
+    rp = llvm_program(tools, o.src, o.triple, oracle_bin, o.flags)
     if rp.returncode != 0:
         return SweepVerdict("mismatch", f"prod build failed ({rp.returncode}): "
                                         f"{first_line(rp.stderr, 120) or first_line(rp.stdout, 120)} | {expected(got)}")
-    ref = tools.run_programs({key: oracle_bin}, tools.reference_run_timeout)[key]
+    ref = tools.run_programs({key: oracle_bin}, tools.llvm_run_timeout)[key]
     retry = None
     if got.rc is None or ref.rc is None:
         first_got, first_ref = got, ref
         got, ref = run_again(tools, os.path.join(tools.elf_dir, f"{key}.{tools.arch}"), oracle_bin)
         retry = retry_text(tools, first_got, first_ref, got, ref)
-        for who, first in (("sx-boot", first_got), ("reference", first_ref)):
+        for who, first in (("sx-boot", first_got), ("SX seed", first_ref)):
             if unexpected_signal(first):
                 return SweepVerdict("signal", f"signal {first.signal} ends the {who} program in the first pass | "
                                               f"{both(got, ref)}", retry)
@@ -1633,7 +1564,8 @@ def sweep_verdict(tools, o, got):
         change = retry_change(first_got, first_ref, got, ref, normalized_stream)
         if change is not None:
             return SweepVerdict("mismatch", f"{change} | {expected(got)}", retry)
-    if agrees(got) and agrees(ref) and got.signal == ref.signal:
+    ref_build = None if o.build is None else build_streams(rp, oracle_bin)
+    if agrees(got, o.build) and agrees(ref, ref_build) and got.signal == ref.signal:
         return SweepVerdict("match", retry=retry)
     if not same_run(got, ref, normalized_stream):
         return SweepVerdict("mismatch", f"boot_rc={run_text(got)} prod_rc={run_text(ref)} "
@@ -1651,8 +1583,6 @@ FIXTURES = os.path.join(ROOT, "tests", "fixtures", "selfhost_corpus_parity")
 
 
 def self_test(args):
-    import io
-
     failures = []
 
     def check(cond, what):
@@ -1662,14 +1592,12 @@ def self_test(args):
             print(f"FAIL {what}", file=sys.stderr)
             failures.append(what)
 
-    source = read_text(CORPUS_RUNNER)
-    check(target_tables(source) == (SHORTHANDS, TRIPLE_OS_RULES, CATEGORY_HOST_OS),
-          "the corpus selects the same host and cross targets as the frozen runner")
-    for struct, keys in MANIFEST_SCHEMA.items():
-        fields = zig_struct_fields(source, struct)
-        check(fields == keys, f"the tool applies each field of {struct} in src/corpus_run.test.zig "
-                              f"(tool only: {sorted(keys - (fields or set()))}, runner only: {sorted((fields or set()) - keys)})")
-
+    check(expand_target("linux-arm") == "aarch64-linux-gnu" and triple_os("arm64-apple-darwin") == "macos"
+          and category_host_os("ffi-objc") == "macos", "host and cross targets follow the corpus metadata")
+    check(manifest_error({"target": "linux", "expect_symbols": ["main"]}) is None
+          and manifest_error({"unknown": True}) == "unknown directive 'unknown'"
+          and manifest_error({"bundle": {"holds": [{"bad": ""}]}}) == "unknown field 'bundle.holds.bad'",
+          "manifest validation covers top-level and nested fields")
     check(normalize_std("at 0xdeadbeef and @0x1f") == "at 0xADDR and @0xADDR", "an address becomes 0xADDR")
     check(normalize_std("1080x2400 0x1f") == "1080x2400 0x1f", "a number next to an x and a short hex value stay")
     check(same_target("aarch64-unknown-linux-android21", expand_target("android"))
@@ -1687,44 +1615,14 @@ def self_test(args):
     fault = os.path.join(FIXTURES, "fault_compiler.py")
     examples_dir = os.path.join(FIXTURES, "examples")
 
-    synthetic = (
-        "fn expandTargetShorthand(raw: []const u8) []const u8 {\n"
-        "    const eql = std.mem.eql;\n"
-        '    if (eql(u8, raw, "linux-arm") or eql(u8, raw, "arm-linux")) return "aarch64-linux-gnu";\n'
-        "    return raw;\n"
-        "}\n"
-        "fn tripleOsName(triple: []const u8) ?[]const u8 {\n"
-        "    const has = std.mem.indexOf;\n"
-        '    if (has(u8, triple, "linux") != null) return "linux"; // a comment\n'
-        "    return null;\n"
-        "}\n"
-        "fn categoryHostOs(rel_prefix: []const u8) ?[]const u8 {\n"
-        "    const base = std.fs.path.basename(rel_prefix);\n"
-        '    if (std.mem.eql(u8, base, "ffi-win")) return "windows";\n'
-        "    return null;\n"
-        "}\n"
-    )
-    check(target_tables(synthetic) == ({"linux-arm": "aarch64-linux-gnu", "arm-linux": "aarch64-linux-gnu"},
-                                       [(["linux"], "linux")], {"ffi-win": "windows"}),
-          "the target tables come from the functions of src/corpus_run.test.zig")
-    try:
-        target_tables(synthetic.replace('    if (has(u8, triple, "linux")', '    if (std.mem.endsWith(u8, triple, "-elf")) return "freestanding";\n    if (has(u8, triple, "linux")'))
-        check(False, "a function line of another shape stops the tool")
-    except TableError as e:
-        check("tripleOsName" in str(e), "a function line of another shape stops the tool")
-
-    def run_with(mode, timeout=None, host_os=None, candidate_only=None):
+    def run_with(mode, *filters, timeout=None, host_os=None):
         env_before = os.environ.get("SX_FAULT")
         os.environ["SX_FAULT"] = mode
-        os.environ["SX_FAULT_REFERENCE"] = os.path.abspath(args.reference)
         opts = argparse.Namespace(**vars(args))
-        if candidate_only:
-            opts.reference = None
         if timeout is not None:
             opts.timeout = timeout
         try:
             buf = io.StringIO()
-            filters = [candidate_only] if candidate_only else []
             clean, results = compare(opts, examples_dir, filters, fault, progress=False, out=buf, host=HostTools(host_os))
             return clean, {os.path.basename(r.rel)[: -len(".sx")]: r for r in results}, buf.getvalue()
         finally:
@@ -1736,82 +1634,77 @@ def self_test(args):
     def labels(r):
         return [l for l, _ in r.labels]
 
-    for mode, name, label in [
-        ("accept-invalid", "refuses-a-string-for-an-integer", "false-acceptance"),
-        ("reject-nonzero-exit", "exits-with-three", "false-rejection"),
-        ("wrong-diagnostic", "refuses-a-string-for-an-integer", "wrong-diagnostic"),
-        ("ir-lacks-expected", "lowers-for-another-target", "ir-expect"),
-    ]:
-        clean, res, _ = run_with(mode, candidate_only=name)
-        check(not clean and res[name].reference_phase is None and labels(res[name]) == [label],
-              f"candidate-only mode detects {label} from the snapshots")
-    clean, res, _ = run_with("native-reject", host_os="linux", candidate_only="prints-a-greeting")
-    check(clean and res["prints-a-greeting"].candidate_backend == "llvm",
-          "candidate-only mode verifies a native limitation with LLVM")
     with tempfile.TemporaryDirectory() as expected:
         ex = discover(examples_dir, ["lowers-for-another-target"])[0]
         ex = dataclasses.replace(ex, exp_dir=expected, has_ir=True, cfg={"target": ex.cfg["target"]})
         with open(os.path.join(expected, ex.name + ".ir"), "w") as f:
             f.write("stale IR")
         mirror = os.path.join(expected, "candidate")
-        side = Side("sx-boot", make_mirror(mirror, args.reference), mirror, args.timeout)
-        result = compare_example(ex, None, side, HostTools())
-        check(labels(result) == ["ir-mismatch"], "candidate-only mode checks a normalized .ir snapshot")
+        side = Side(make_mirror(mirror, fault), mirror, args.timeout)
+        result = compare_example(ex, side, HostTools())
+        check(labels(result) == ["ir-mismatch"], "a normalized .ir snapshot mismatch fails the check")
+        preview = os.path.join(expected, "preview")
+        fresh = dataclasses.replace(ex, exit_raw=None, has_ir=False)
+        preview_snapshots([fresh], side, HostTools(), preview)
+        prefix = os.path.join(preview, fresh.category, "expected", fresh.name)
+        check(read_text(prefix + ".exit") == "0\n" and read_text(prefix + ".ir")
+              and read_text(os.path.join(expected, ex.name + ".ir")) == "stale IR"
+              and make_plan(fresh, HostTools()).corpus_error == "no .exit snapshot",
+              "preview writes new cross-target snapshots separately and leaves comparison strict")
 
     clean, res, text = run_with("none")
-    check(clean, "a candidate that is the reference gives a clean verdict")
-    check(res["prints-a-greeting"].status == "pass" and res["prints-a-greeting"].reference_phase == "ran",
-          "a valid program runs on both compilers")
+    check(clean, "a candidate matching the snapshots gives a clean verdict")
+    check(res["prints-a-greeting"].status == "pass" and res["prints-a-greeting"].candidate_phase == "ran",
+          "a valid program runs")
     check(res["exits-with-three"].status == "pass" and res["exits-with-three"].candidate_phase == "ran",
           "a valid program that exits nonzero runs and is not a rejection")
     check(res["refuses-a-string-for-an-integer"].status == "pass" and res["refuses-a-string-for-an-integer"].candidate_phase == "rejected",
-          "an invalid source is a rejection on both compilers")
+          "an invalid source is rejected")
     late = res["links-two-definitions-of-one-c-symbol"]
-    check(late.status == "pass" and late.reference_phase == "rejected",
-          "a source that only the link rejects is a rejection, though the reference compiles it with run --compile-only")
+    check(late.status == "pass" and late.candidate_phase == "rejected",
+          "a source that only the link rejects is a rejection, though run --compile-only succeeds")
     check(res["runs-on-another-host-only"].status == "excluded" and "host only" in res["runs-on-another-host-only"].reason,
           "a host-gated example is excluded with its reason")
     check("excluded (" in text and "runs-on-another-host-only" in text, "the report lists each excluded example")
     lowered = res["lowers-for-another-target"]
-    check(lowered.status == "pass" and lowered.candidate_phase == "accepted"
-          and (IR_EXPECT_EXCLUSION, "sx-boot holds each string") in lowered.excluded_checks,
-          "a valid LLVM module of another target passes, and the report gives the ir_expect strings of the candidate")
+    check(lowered.status == "pass" and lowered.candidate_phase == "accepted",
+          "a valid LLVM module of another target passes ir_expect")
 
-    clean, res, text = run_with("reject-valid")
+    clean, res, text = run_with("reject-valid", "prints-a-greeting")
     check(not clean, "a false rejection fails the verdict")
     check(labels(res["prints-a-greeting"]) == ["false-rejection"], "a rejected valid program is a false rejection")
     check("FAIL tests/fixtures/selfhost_corpus_parity/examples/basic/prints-a-greeting.sx" in text and "injected rejection" in text,
           "the report names the example and the diagnostic of the false rejection")
 
-    clean, res, _ = run_with("accept-invalid")
+    clean, res, _ = run_with("accept-invalid", "refuses-a-string-for-an-integer")
     check(not clean, "a false acceptance fails the verdict")
     check(labels(res["refuses-a-string-for-an-integer"]) == ["false-acceptance"],
           "an accepted invalid source is a false acceptance, though its streams copy the diagnostic")
 
-    clean, res, _ = run_with("reject-nonzero-exit")
+    clean, res, _ = run_with("reject-nonzero-exit", "exits-with-three")
     check(not clean and labels(res["exits-with-three"]) == ["false-rejection"],
           "a rejection that copies the streams of a valid program that exits nonzero is a false rejection")
 
-    clean, res, _ = run_with("wrong-diagnostic")
+    clean, res, _ = run_with("wrong-diagnostic", "refuses-a-string-for-an-integer")
     check(not clean and labels(res["refuses-a-string-for-an-integer"]) == ["wrong-diagnostic"],
           "a different diagnostic of a rejected source is a wrong diagnostic")
 
-    clean, res, _ = run_with("reformat-diagnostic")
+    clean, res, _ = run_with("reformat-diagnostic", "refuses-a-string-for-an-integer")
     check(not clean and labels(res["refuses-a-string-for-an-integer"]) == ["diagnostic-format"],
           "the same first error in another rendering is a diagnostic format difference")
 
-    clean, res, _ = run_with("program-signal")
+    clean, res, _ = run_with("program-signal", "prints-a-greeting")
     check(not clean and labels(res["prints-a-greeting"]) == ["run-signal"], "a program that ends with a signal is a run signal")
 
-    clean, res, _ = run_with("wrong-output")
+    clean, res, _ = run_with("wrong-output", "prints-a-greeting", "exits-with-three")
     check(not clean and labels(res["prints-a-greeting"]) == ["output-mismatch"], "a different stdout is an output mismatch")
     check(labels(res["exits-with-three"]) == ["exit-mismatch"], "a different exit code is an exit mismatch")
 
-    clean, res, _ = run_with("no-output-file")
+    clean, res, _ = run_with("no-output-file", "builds-an-executable")
     check(not clean and labels(res["builds-an-executable"]) == ["missing-artifact"],
           "a build that exits 0 and writes no file is a missing artifact")
 
-    clean, res, _ = run_with("unstartable-output")
+    clean, res, _ = run_with("unstartable-output", "builds-an-executable")
     check(not clean and labels(res["builds-an-executable"]) == ["missing-artifact"]
           and "does not start" in res["builds-an-executable"].labels[0][1],
           "a build that writes a file that does not start as a program is a missing artifact")
@@ -1828,13 +1721,13 @@ def self_test(args):
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
-    clean, res, _ = run_with("crash")
+    clean, res, _ = run_with("crash", "prints-a-greeting")
     check(not clean and labels(res["prints-a-greeting"]) == ["compiler-signal"], "a compiler that ends with a signal is a crash")
 
-    clean, res, _ = run_with("panic")
+    clean, res, _ = run_with("panic", "prints-a-greeting")
     check(not clean and labels(res["prints-a-greeting"]) == ["compiler-panic"], "a compiler panic is a crash")
 
-    clean, res, _ = run_with("hang", timeout=5)
+    clean, res, _ = run_with("hang", "prints-a-greeting", timeout=1)
     check(not clean and labels(res["prints-a-greeting"]) == ["compiler-timeout"], "a compiler past the timeout is a timeout")
 
     clean, res, _ = run_with("reject-all")
@@ -1842,14 +1735,14 @@ def self_test(args):
           "a candidate that accepts fewer programs gets no clean verdict")
 
     # On a Linux host, `sx-boot run` uses the native backend.
-    clean, res, text = run_with("native-reject", host_os="linux")
+    clean, res, text = run_with("native-reject", "prints-a-greeting", host_os="linux")
     greeting = res["prints-a-greeting"]
     check(clean and greeting.candidate_backend == "llvm"
           and any(c == NATIVE_RESTRICTION and "injected feature" in d for c, d in greeting.excluded_checks)
           and NATIVE_RESTRICTION in text,
-          "a native-only rejection of a source that the reference accepts is an excluded check that the LLVM backend covers")
+          "a native-only rejection of a valid source requires LLVM coverage")
     for fault_name in ("native-va-start", "native-jni-msg-send"):
-        clean, res, _ = run_with(fault_name, host_os="linux")
+        clean, res, _ = run_with(fault_name, "prints-a-greeting", host_os="linux")
         check(clean and res["prints-a-greeting"].candidate_backend == "llvm",
               f"{fault_name} requires LLVM coverage")
     asm = "sx-boot: unsupported inline_asm:     leaq 1(%rdi), %rax\n    ret\n"
@@ -1858,46 +1751,45 @@ def self_test(args):
         check(not native_restriction(asm + extra), "a second diagnostic remains a failure")
     check(not native_restriction("sx-boot: unsupported opcode: injected"),
           "other unsupported opcodes remain failures")
-    clean, res, _ = run_with("native-wrong-output", host_os="linux")
+    clean, res, _ = run_with("native-wrong-output", "prints-a-greeting", host_os="linux")
     check(not clean and labels(res["prints-a-greeting"]) == ["output-mismatch"] and not res["prints-a-greeting"].excluded_checks,
           "a wrong output of the native backend stays a failure, though the LLVM backend agrees")
     for fault_name in ("reject-valid", "native-error", "native-silent", "native-spawn-error", "native-bad-run"):
-        clean, res, _ = run_with(fault_name, host_os="linux")
+        clean, res, _ = run_with(fault_name, "prints-a-greeting", host_os="linux")
         greeting = res["prints-a-greeting"]
         check(not clean and labels(greeting) == ["false-rejection"] and not greeting.excluded_checks,
               f"{fault_name} stays a failure even if an explicit LLVM build succeeds")
-    clean, res, _ = run_with("native-and-llvm-reject", host_os="linux")
+    clean, res, _ = run_with("native-and-llvm-reject", "prints-a-greeting", host_os="linux")
     check(not clean and labels(res["prints-a-greeting"]) == ["false-rejection"]
           and "the LLVM backend does not cover it" in res["prints-a-greeting"].labels[0][1],
           "an explicit native limitation still requires a successful LLVM check")
-    clean, res, _ = run_with("native-signal-build-rejects", host_os="linux")
+    clean, res, _ = run_with("native-signal-build-rejects", "prints-a-greeting", host_os="linux")
     greeting = res["prints-a-greeting"]
     check(not clean and labels(greeting) == ["run-signal", "build-rejection"] and not greeting.excluded_checks,
           "a native run that ends with a signal is a failure, though the build then rejects the source and the LLVM backend agrees")
 
-    clean, res, _ = run_with("build-hang", timeout=5)
+    clean, res, _ = run_with("build-hang", "exits-with-three", timeout=1)
     check(not clean and labels(res["exits-with-three"]) == ["compiler-timeout"],
           "a build past the timeout after a run that exits nonzero is a timeout")
 
-    clean, res, _ = run_with("ir-empty")
+    clean, res, _ = run_with("ir-empty", "lowers-for-another-target")
     check(not clean and labels(res["lowers-for-another-target"]) == ["missing-artifact"],
           "an sx ir that exits 0 and prints no module is a missing artifact")
-    clean, res, _ = run_with("ir-forbidden-only")
+    clean, res, _ = run_with("ir-forbidden-only", "lowers-for-another-target")
     lowered = labels(res["lowers-for-another-target"])
     check(not clean and "invalid-module" in lowered and "ir-forbid" in lowered,
           "an sx ir that prints only the text that ir_forbid excludes is an invalid module that holds it")
     if HostTools().llvm_as():
-        clean, res, _ = run_with("ir-invalid")
+        clean, res, _ = run_with("ir-invalid", "lowers-for-another-target")
         lowered = res["lowers-for-another-target"]
         check(not clean and labels(lowered) == ["invalid-module"] and "llvm-as" in lowered.labels[0][1],
               "a module that llvm-as rejects is an invalid module")
     else:
         check(any(c == LLVM_AS_EXCLUSION for c, _ in res["lowers-for-another-target"].excluded_checks),
               "without llvm-as, the report gives the module verification as an excluded check")
-    clean, res, _ = run_with("ir-lacks-expected")
+    clean, res, _ = run_with("ir-lacks-expected", "lowers-for-another-target")
     lowered = res["lowers-for-another-target"]
-    check(clean and any(c == IR_EXPECT_EXCLUSION and d.startswith("sx-boot lacks 1 of 1") for c, d in lowered.excluded_checks),
-          "an ir_expect string that the candidate lacks is an excluded check of exact reference text")
+    check(not clean and labels(lowered) == ["ir-expect"], "a missing ir_expect string fails the check")
 
     class ScriptedTools(SweepTools):
         """Each build succeeds, and each call of run_programs gives the next tuple of ProgramRuns of `script`."""
@@ -1930,6 +1822,14 @@ def self_test(args):
     failed = sweep_classify(FailedBuild(), "basic", spin, spin + ".sx", os.path.join(examples_dir, "basic", "expected"))
     check(failed.kind == "false_reject", "a build failure is not an expected runtime panic")
 
+    class RefusedSource(ScriptedTools):
+        def run(self, argv, timeout=180):
+            return subprocess.CompletedProcess(argv, 1, "", self.script[0])
+
+    for stderr, crash in (("panic: injected\n", True), ("error: no such field\nnote: fields:\n    panic: PanicFn\n", False)):
+        refused = sweep_classify(RefusedSource(stderr), "basic", spin, spin + ".sx", os.path.join(examples_dir, "basic", "expected"))
+        check((refused.kind == "crash") == crash, "a compiler panic starts a line of stderr")
+
     ok = ProgramRun(0, b"ok\n", 0.1)
     other = ProgramRun(0, b"other\n", 0.1)
     late = ProgramRun(None, b"", 10.0)
@@ -1946,14 +1846,23 @@ def self_test(args):
     v = sweep_verdict(ScriptedTools((ok._replace(out=b"0xdead\n"),)), short_hex, ok._replace(out=b"0xbeef\n"))
     check(v.kind == "mismatch", "short hexadecimal numbers in the output keep their values")
     noisy = ok._replace(err=b"unexpected failure\n")
+    for build, exp_out, exp_err, kind in (
+            (("compile\n", ""), "compile\n--- build done ---\nok\n", "", "match"),
+            (("compile\n", ""), "compile\nok\n", "", "match"),
+            (("", "warning: w\n"), "ok\n", "warning: w\n", "match"),
+            (("other\n", ""), "compile\n--- build done ---\nok\n", "", "shared"),
+            (("", ""), "ok\n", "warning: w\n", "shared")):
+        o = dataclasses.replace(prints_ok, exp_out=exp_out, exp_err=exp_err, build=build)
+        check(sweep_verdict(ScriptedTools((ok,)), o, ok).kind == kind,
+              "the expected files hold the output of the build and then that of the program")
     check(verdict(noisy, ok).kind == "mismatch", "unexpected stderr from only one program fails the sweep")
     check(verdict(noisy, noisy).kind == "shared", "an identical extra diagnostic is a shared difference")
 
     v = verdict(late, late, (ok, ok))
     check(v.kind == "match" and v.retry is not None, "both programs run past the first limit and agree with the expected files in the retry")
     v = verdict(late, ok, (ok, segv))
-    check(v.kind == "mismatch" and "the reference program gives another result in the retry" in v.text,
-          "a retry is no match when the reference program, which agreed in the first pass, ends by a signal in the retry")
+    check(v.kind == "mismatch" and "the SX seed program gives another result in the retry" in v.text,
+          "a retry is no match when the SX seed program, which agreed in the first pass, ends by a signal in the retry")
     v = verdict(late, late, (ok, other))
     check(v.kind == "mismatch" and "prod_out='other\\n'" in v.text,
           "a retry is no match when only the sx-boot program agrees with the expected files")
@@ -1971,7 +1880,7 @@ def self_test(args):
         return parity_failure(ScriptedTools(), got, ref, lambda: again)
 
     failure, retry = parity(ok, late, (ok, ok))
-    check(failure is None and retry is not None, "an extra parity case agrees when the reference program alone runs past its first limit and both agree in the retry")
+    check(failure is None and retry is not None, "an extra parity case agrees when the SX seed program alone runs past its first limit and both agree in the retry")
     failure, _ = parity(exits_like_segv, segv)
     check(failure is not None, "an extra parity case fails when one program exits with 128 + a signal number and the other ends by the signal")
     failure, _ = parity(segv, late, (ok, ok))
@@ -1993,23 +1902,21 @@ def self_test(args):
         boot = make_mirror(mirror, fault)
         for d in ("elf", "oracle"):
             os.makedirs(os.path.join(scratch, d))
-        # The fault compiler runs build-native as a self-contained build of the reference.
-        # With a cold cache, that build first compiles the C library of the target.
-        tools = SweepTools(args.reference, boot, "arm64" if HOST_ARCH == "aarch64" else HOST_ARCH, HOST_OS,
+        tools = SweepTools(fault, boot, "arm64" if HOST_ARCH == "aarch64" else HOST_ARCH, HOST_OS,
                            os.path.join(scratch, "elf"), os.path.join(scratch, "oracle"), cwd=mirror,
                            native_timeout=args.timeout)
 
         def sweep(mode, rel):
             category, file = rel.split("/")
             name = file[: -len(".sx")]
-            tools.env = dict(os.environ, SX_FAULT=mode, SX_FAULT_REFERENCE=args.reference, SX_FAULT_FIXTURE=name,
+            tools.env = dict(os.environ, SX_FAULT=mode, SX_FAULT_FIXTURE=name,
                              TMPDIR=os.path.join(mirror, ".tmp"), SX_STDLIB_PATH=os.path.join(mirror, "library"))
             src = os.path.relpath(os.path.join(examples_dir, category, file), ROOT)
             return sweep_classify(tools, category, name, src, os.path.join(examples_dir, category, "expected"))
 
         o = sweep("none", "basic/prints-a-greeting.sx")
         check(o.kind == "accept" and o.runs and o.flags == ["--opt", "0"],
-              "the sweep runs a program that the native backend builds, and both compilers build it at the opt of sx run")
+              "the sweep runs a program that the native backend builds at the opt of sx run")
         o = sweep("none", "basic/builds-an-executable.sx")
         check(o.flags == ["--opt", "default"], "both compilers build the program of an aot example at the opt of sx build")
         o = sweep("native-reject", "basic/prints-a-greeting.sx")
@@ -2017,7 +1924,7 @@ def self_test(args):
               "the sweep runs a program that only the native backend rejects with the LLVM backend")
         o = sweep("reject-valid", "basic/prints-a-greeting.sx")
         check(o.kind == "false_reject" and "injected rejection" in o.detail,
-              "the sweep fails on a program that sx-boot ir-bin rejects and the reference accepts")
+              "the sweep fails on a program that sx-boot ir-bin rejects and the SX seed accepts")
         for fault_name in ("native-silent", "native-error", "native-spawn-error"):
             o = sweep(fault_name, "basic/prints-a-greeting.sx")
             check(o.kind == "false_reject", f"the native sweep cannot retry {fault_name} as an LLVM restriction")
@@ -2028,14 +1935,14 @@ def self_test(args):
         o = sweep("none", "cimport/links-two-definitions-of-one-c-symbol.sx")
         check(o.kind == "reject", "both compilers report the expected error after ir-bin")
         o = sweep("reject-valid", "cimport/links-two-definitions-of-one-c-symbol.sx")
-        check(o.kind == "reject", "the reference can report a source error at a later stage than sx-boot")
+        check(o.kind == "reject", "the SX seed can report a source error at a later stage than sx-boot")
         o = sweep("native-spawn-error", "cimport/links-two-definitions-of-one-c-symbol.sx")
         check(o.kind == "false_reject", "a driver failure does not establish a late rejection")
         o = sweep("native-reject", "cimport/links-two-definitions-of-one-c-symbol.sx")
         check(o.kind == "reject", "the LLVM retry must confirm the expected link error")
         o = sweep("native-reject", "diagnostics/reads-the-host-cpu-whole.sx")
         check(o.kind == "reject",
-              "a source that the reference build accepts and both ir-bin frontends reject is a rejection of both compilers")
+              "a source that the SX seed build accepts and both ir-bin frontends reject is a rejection of both compilers")
         o = sweep("native-reject", "basic/runs-on-another-host-only.sx")
         check(o.kind == "skip" and o.detail == "windows-host only", "the sweep skips a host-gated example with its reason")
         o = sweep("none", "basic/runs-on-another-host-only.sx")
@@ -2052,18 +1959,18 @@ def self_test(args):
         check(o.kind == "uncovered_restriction",
               "the sweep fails on a native restriction of a compile_only example that the LLVM backend does not lower")
 
-        # With host_os "linux", the reference builds each program of these checks for the host, and it runs here.
+        # With host_os "linux", the SX seed builds each program of these checks for the host, and it runs here.
         spin = "runs-for-ever-without-safety-checks"
         spin_key = f"basic__{spin}"
         spin_exp = os.path.join(examples_dir, "basic", "expected", spin)
         spin_src = os.path.relpath(os.path.join(examples_dir, "basic", spin + ".sx"), ROOT)
         spin_exe = os.path.join(tools.elf_dir, f"{spin_key}.{tools.arch}")
-        here = SweepTools(args.reference, boot, tools.arch, "linux", tools.elf_dir, tools.oracle_dir, cwd=mirror,
+        here = SweepTools(fault, boot, tools.arch, "linux", tools.elf_dir, tools.oracle_dir, cwd=mirror,
                           env=dict(os.environ, TMPDIR=os.path.join(mirror, ".tmp"), SX_STDLIB_PATH=os.path.join(mirror, "library")),
-                          run_timeout=30.0, reference_run_timeout=30.0, retry_timeout=30.0)
-        hasty = dataclasses.replace(here, run_timeout=1.0, reference_run_timeout=1.0, retry_timeout=1.0)
+                          run_timeout=30.0, llvm_run_timeout=30.0, retry_timeout=30.0)
+        hasty = dataclasses.replace(here, run_timeout=1.0, llvm_run_timeout=1.0, retry_timeout=1.0)
         patient = dataclasses.replace(hasty, retry_timeout=30.0)
-        built = here.run([args.reference, "build", spin_src, "-o", spin_exe])
+        built = here.run([fault, "build", spin_src, "-o", spin_exe])
         try:
             ran = hasty.run_programs({spin_key: spin_exe})
         except RuntimeError as e:
@@ -2075,18 +1982,18 @@ def self_test(args):
         v = sweep_verdict(hasty, o, ran[spin_key])
         check(v.kind == "incomplete" and "run again with a limit of 1 s: boot_rc=timeout" in (v.retry or "")
               and "prod_rc=timeout" in v.retry,
-              "a program that runs past the retry limit, as the reference program does, is an incomplete check")
+              "a program that runs past the retry limit, as the SX seed program does, is an incomplete check")
         v = sweep_verdict(hasty, dataclasses.replace(o, flags=program_flags({})), ran[spin_key])
         check(v.kind == "incomplete" and o.exp_rc == 128 + signal.SIGABRT
               and f"prod_rc=signal {signal.SIGABRT} in " in (v.retry or ""),
-              "a program that runs past the retry limit is an incomplete check, though the reference program "
+              "a program that runs past the retry limit is an incomplete check, though the SX seed program "
               "that the flags of the example build ends by the expected signal")
 
         def fixture(name, exp_rc, exp_out):
             src = os.path.relpath(os.path.join(FIXTURES, name + ".sx"), ROOT)
             exe = os.path.join(tools.elf_dir, f"fixture__{name}.{tools.arch}")
-            built = here.run([args.reference, "build", src, "-o", exe])
-            check(built.returncode == 0, f"the reference builds the fixture {name}")
+            built = here.run([fault, "build", src, "-o", exe])
+            check(built.returncode == 0, f"the SX seed builds the fixture {name}")
             return SweepOutcome("accept", "fixture", name, src=src, exp_rc=exp_rc, exp_out=exp_out, runs=True), exe
 
         slow, slow_exe = fixture("ends-after-three-seconds", 0, "ended after three seconds\n")
@@ -2099,7 +2006,7 @@ def self_test(args):
 
         reader = "reads-a-file-of-the-checkout"
         reader_exe = os.path.join(tools.elf_dir, f"{reader}.{tools.arch}")
-        built = here.run([args.reference, "build", os.path.relpath(os.path.join(FIXTURES, reader + ".sx"), ROOT), "-o", reader_exe])
+        built = here.run([fault, "build", os.path.relpath(os.path.join(FIXTURES, reader + ".sx"), ROOT), "-o", reader_exe])
         ran = here.run_programs({reader: reader_exe})
         check(built.returncode == 0 and (ran[reader].rc, ran[reader].out) == (0, b"read a file of the checkout\n"),
               "the sweep runs each program in the checkout, where it reads a file by its path from the checkout root")
@@ -2108,7 +2015,7 @@ def self_test(args):
         v = sweep_verdict(patient, slow, ran[reader])
         check(v.kind == "mismatch" and (v.retry or "").startswith("first pass: boot_rc=0 with a limit of 1 s, prod_rc=timeout")
               and v.text.startswith("boot_rc=0 prod_rc=0 boot_out='read a file of the checkout\\n' prod_out='ended after three seconds\\n'"),
-              "when the reference program alone runs past its first limit, both programs run again and their results differ")
+              "when the SX seed program alone runs past its first limit, both programs run again and their results differ")
 
         abort, abort_exe = fixture("ends-by-the-abort-signal", 0, "")
         got = here.run_programs({"abort": abort_exe})["abort"]
@@ -2116,7 +2023,7 @@ def self_test(args):
         check(got.signal == signal.SIGABRT and v.kind == "signal" and v.text.startswith(f"signal {signal.SIGABRT} ends"),
               "a signal that ends the program of each compiler and that the expected files do not hold is a signal verdict")
         v = sweep_verdict(here, dataclasses.replace(abort, exp_rc=128 + signal.SIGABRT), got)
-        check(v.kind == "match", "a signal that the expected files and the reference hold is a match")
+        check(v.kind == "match", "a signal that the expected files and the SX seed hold is a match")
         exited = got._replace(signal=None)
         v = sweep_verdict(here, dataclasses.replace(abort, exp_rc=exited.rc), exited)
         check(v.kind == "mismatch", "a normal exit with the same numeric status as a signal is a mismatch")
@@ -2130,35 +2037,27 @@ def self_test(args):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    mode = ap.add_mutually_exclusive_group()
-    mode.add_argument("--reference", help="the Zig reference compiler (default: $SX_BIN, else zig-out/bin/sx)")
-    mode.add_argument("--candidate-only", action="store_true",
-                      help="require --candidate and check it directly against all eligible snapshots, including .ir and ir_expect")
-    ap.add_argument("--candidate", help="the sx-boot to check (default: build compiler/driver/main.sx with the reference)")
+    ap.add_argument("--candidate", help="self-hosted SX executable (default: $SX_BIN, else bin/sx)")
     ap.add_argument("--examples", default=os.path.join(ROOT, "examples"), help="the corpus root (default: examples/)")
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) - 2))
     ap.add_argument("--timeout", type=float, default=180.0, help="seconds per compile and per program run")
     ap.add_argument("--filter", action="append", default=[],
                     help="a glob or substring of the repo-relative example path (repeatable): the run gives no corpus verdict")
     ap.add_argument("--report", help="write the result of each example to this JSON file")
+    ap.add_argument("--preview", metavar="DIR", help="write filtered snapshots to a new directory without a verdict")
     ap.add_argument("--keep-scratch", action="store_true")
     ap.add_argument("--self-test", action="store_true", help="check the tool on the fixtures in tests/fixtures/selfhost_corpus_parity")
     args = ap.parse_args()
 
-    if args.candidate_only:
-        if not args.candidate or args.self_test:
-            ap.error("--candidate-only requires --candidate and excludes --self-test")
-        if not (os.path.isfile(args.candidate) and os.access(args.candidate, os.X_OK)):
-            ap.error(f"the candidate is not an executable file: {args.candidate}")
-    else:
-        if args.reference is None:
-            args.reference = os.environ.get("SX_BIN") or os.path.join(ROOT, "zig-out", "bin", "sx")
-        if not (os.path.isfile(args.reference) and os.access(args.reference, os.X_OK)):
-            raise SystemExit(f"selfhost_corpus_parity: the reference is not an executable file: {args.reference}")
-        args.reference = os.path.abspath(args.reference)
+    if args.preview is not None and (not args.preview or not args.filter or args.report or args.self_test):
+        ap.error("--preview needs a new directory and --filter, and excludes --report and --self-test")
+    if args.preview and os.path.lexists(args.preview):
+        ap.error("--preview needs a directory that does not exist")
     if args.self_test:
         return 0 if self_test(args) else 1
-    candidate = os.path.abspath(args.candidate) if args.candidate else None
+    candidate = os.path.abspath(args.candidate or os.environ.get("SX_BIN") or os.path.join(ROOT, "bin", "sx"))
+    if not (os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
+        ap.error(f"the candidate is not an executable file: {candidate}")
     examples_dir = os.path.abspath(args.examples)
     if os.path.relpath(examples_dir, ROOT).startswith(".."):
         raise SystemExit("selfhost_corpus_parity: --examples must be inside the checkout")

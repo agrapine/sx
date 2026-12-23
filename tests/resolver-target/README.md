@@ -8,7 +8,7 @@ them, so they are not baseline-green and do not belong in the baseline corpus.
 - **Why separate:** the assert-only mirror proves `resolver == name-selector` over
   the baseline-green corpus. Asserting that over these cases would require the
   resolver to reproduce the selector's bug. They live here, outside `examples/`,
-  so `zig build test`'s corpus runner does not run them.
+  so the example corpus runner does not run them.
 - **Never silently dropped:** every case is enumerated in `manifest.md`, its target
   golden is recorded in `expected/`, and `run_resolver_target.sh` asserts each case
   currently FAILS to match its target (xfail). A case that MATCHES is flagged
@@ -23,7 +23,7 @@ expected/<name>.exit        target exit
 expected/<name>.stdout      target stdout
 expected/<name>.stderr      target stderr
 cases/<name>.sx + dir/      each case's reproducer
-run_resolver_target.sh      xfail runner (NOT part of the baseline gate)
+run_resolver_target.sh      xfail runner used by the fast gate
 ```
 
 `modules/std.sx` resolves for a reproducer under `cases/` via the `library/`
@@ -32,7 +32,8 @@ search path.
 ## Run
 
 ```
-zig build                                 # build the compiler first
+export SX_BIN="${SX_BIN:-$PWD/bin/sx}"
+export SX_STDLIB_PATH="$PWD/library"
 bash tests/resolver-target/run_resolver_target.sh
 ```
 

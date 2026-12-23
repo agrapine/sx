@@ -1,7 +1,7 @@
 # Resolver-target corpus — enumerated manifest
 
-**Status:** xfail. **Not part of the baseline gate** — `zig build test`'s corpus
-runner does not run these, because they live outside `examples/`.
+**Status:** xfail. The fast gate verifies the expected failures separately from
+the example corpus, since these cases live outside `examples/`.
 `run_resolver_target.sh` asserts every case below FAILS to match its target, so the
 set is never silently dropped.
 

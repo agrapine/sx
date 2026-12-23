@@ -5,14 +5,18 @@ concurrency 50, 1,000-request warmup, loopback). Three sx scenarios
 (inline plain-close, inline keep-alive, pool(4) keep-alive) plus the
 naive `bench/http-server.zig` baseline (ReleaseFast, thread-per-conn
 blocking). Numbers are requests/second (mean) — comparable ONLY within
-one host/session; re-baseline before drawing deltas. **Never bench
-while another compiler build runs on the machine** — a concurrent
-`zig build` depresses a reading by up to 30%.
+one host/session. Re-baseline before drawing deltas. **Keep the host idle
+during measurements.** A concurrent compiler build reduced a reading by
+up to 30%.
+
+Build the [self-hosted compiler](../readme.md#building-sx) first. Set
+`SX_BIN` to select a compiler outside `bin/sx`. The script uses
+Zig only for the independent comparison server when it is available.
 
 ## Board
 
 ```sh
-./zig-out/bin/sx build bench/report.sx -o .sx-tmp/report
+SX_STDLIB_PATH="$PWD/library" "${SX_BIN:-bin/sx}" build bench/report.sx -o .sx-tmp/report
 .sx-tmp/report --board http bench/results/httpz.jsonl
 ```
 

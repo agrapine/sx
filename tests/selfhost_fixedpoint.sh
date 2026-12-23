@@ -9,7 +9,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-SX_BIN="${SX_BIN:-${SX:-$ROOT/.sx-tmp/bin/sx}}"
+SX_BIN="${SX_BIN:-${SX:-$ROOT/bin/sx}}"
 if [ ! -f "$SX_BIN" ] || [ ! -x "$SX_BIN" ]; then
     echo "selfhost_fixedpoint: SX_BIN is not an executable file: $SX_BIN" >&2
     exit 1
@@ -118,7 +118,7 @@ with open("tests/selfhost_core_locked.txt") as f:
 def run_one(base):
     src = f"examples/basic/{base}.sx"
     bin_path = os.path.join(oracle_dir, base)
-    rb = subprocess.run([sx_bin, "build", src, "-o", bin_path], capture_output=True, text=True)
+    rb = subprocess.run([sx_bin, "build", "--backend", "llvm", src, "-o", bin_path], capture_output=True, text=True)
     if rb.returncode != 0:
         return (base, f"oracle build failed: {rb.stderr.strip() or rb.stdout.strip()}")
     er = subprocess.run([bin_path], capture_output=True, timeout=15)
@@ -134,7 +134,7 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
 
 with open(out_json, "w") as f:
     json.dump(results, f)
-print(f"selfhost_fixedpoint: production oracle captured {len(bases)}/{len(bases)} locked examples")
+print(f"selfhost_fixedpoint: SX LLVM captured {len(bases)}/{len(bases)} locked examples")
 PY
 
 # 4. Run zero-libc gen1 -> gen2 -> gen3 fixed point and sx_gen2 self-compile checks
@@ -185,7 +185,7 @@ with tempfile.TemporaryDirectory(prefix="sx-fp-") as td:
     env = dict(os.environ)
     env["SX_STDLIB_PATH"] = os.path.join(td, "library")
 
-    # gen1 -> gen2 -> gen3 bit-identical fixed point (zero Zig, zero libc).
+    # gen1 -> gen2 -> gen3 bit-identical fixed point (zero libc).
     gen2 = os.path.join(td, "sx_gen2")
     gen3 = os.path.join(td, "sx_gen3")
 
@@ -788,7 +788,7 @@ payload = json.loads(proc.stdout.decode())
 print(f"selfhost_fixedpoint: sx_gen1 sha256={payload['gen1_sha256']}")
 print(f"selfhost_fixedpoint: sx_gen2 sha256={payload['gen2_sha256']} ({payload['gen2_size']} B)")
 print(f"selfhost_fixedpoint: sx_gen3 sha256={payload['gen3_sha256']}")
-print("selfhost_fixedpoint: BIT-IDENTICAL FIXED POINT (gen1 == gen2 == gen3, zero Zig, zero libc)")
+print("selfhost_fixedpoint: BIT-IDENTICAL FIXED POINT (gen1 == gen2 == gen3, zero libc)")
 
 got_ast = base64.b64decode(payload["ast_b64"])
 if got_ast != prod_ast_bytes:

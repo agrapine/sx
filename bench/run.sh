@@ -47,7 +47,7 @@ echo "load:    ${REQUESTS} requests @ concurrency ${CONCURRENCY} (warmup ${WARMU
 echo ""
 
 echo -e "${BOLD}Building sx server...${RESET}"
-./zig-out/bin/sx build bench/sx-server.sx -o .sx-tmp/sx-server
+SX_STDLIB_PATH="$PWD/library" "${SX_BIN:-bin/sx}" build bench/sx-server.sx -o .sx-tmp/sx-server
 HAVE_ZIG=0
 if zig build-exe bench/http-server.zig -O ReleaseFast -femit-bin=.sx-tmp/zig-server 2>/dev/null; then HAVE_ZIG=1; else echo "(zig baseline did not build — skipping comparison)"; fi
 HAVE_GO=0

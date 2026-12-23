@@ -1,30 +1,6 @@
-// Error return-trace buffer.
-//
-// A fixed-cap ring of trace frames. A `raise` pushes one frame at the raise
-// site; a `try` pushes one on its failure path; absorbing sites (`catch` /
-// `or value` / destructure) clear it. The frame is an opaque `uint64_t` — the
-// formatter dispatches on build context: at runtime a frame is a
-// pointer to an interned `SxFrame`, at comptime it is a packed
-// `(func_id, ir_offset)` (resolved via the interpreter's IR tables). The buffer
-// neither knows nor cares which; it just stores u64s.
-//
-// Each OS thread owns one ring, and every operation acts on the thread's
-// ACTIVE ring: its own, or the ring `sx_trace_swap` made active. A fiber
-// scheduler makes a fiber's own ring active while the fiber runs, so a fiber
-// keeps its trace when another fiber runs, and takes it to the thread that
-// resumes it.
-//
-// Lives in a separately-linked C helper (NOT an emitted `thread_local` IR
-// global) for the same reason as `sx_jni_env_tl.c`: LLVM ORC JIT's default
-// platform support doesn't initialise TLS for objects added via
-// `LLVMOrcLLJITAddObjectFile`. The host (sx-the-compiler) links this .c so the
-// JIT's process-symbol generator resolves these functions via dlsym; AOT
-// targets pick up the same .c as an auto-injected `@source` (see core.zig,
-// gated on `Lowering.needs_trace_runtime`).
-//
-// Overflow policy (Zig-style): the newest frames survive — once the ring is
-// full, the oldest frame is overwritten and `truncated` latches true, so the
-// formatter can note "N frames omitted" at the top.
+// Each OS thread has a default ring. A fiber scheduler makes the ring of
+// the running fiber active with sx_trace_swap so the trace follows the
+// fiber when it resumes on another thread.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -35,8 +11,7 @@
 // `count` is the logical length (saturating at CAP); `head` is the index of
 // the next write. When count == CAP the ring has wrapped and `frame_at(0)` is
 // the oldest *surviving* frame (at `head`), not slot 0. The layout MUST match
-// `Ring` in library/modules/std/trace.sx and `SxTraceRing` in
-// src/ir/comptime_vm.zig.
+// `Ring` in library/modules/std/trace.sx.
 typedef struct {
     uint64_t frames[SX_TRACE_CAP];
     uint32_t count;
@@ -105,10 +80,8 @@ uint64_t sx_trace_frame_at(uint32_t i) {
     return r->frames[(base + i) % SX_TRACE_CAP];
 }
 
-// A compiled trace frame (ERR E3.0 slice 3a) is a pointer to an interned
-// `Frame { string file; i32 line; i32 col; string func; }`, where an sx
-// `string` is `{ const char* ptr; int64_t len; }`. This mirror MUST stay in
-// lockstep with `getFrameStructType` in emit_llvm.zig and `Frame` in trace.sx.
+// Keep the layout in sync with emitTraceFrame in compiler/backend/llvm/ops.sx
+// and Frame in library/modules/std/trace.sx.
 typedef struct { const char *ptr; int64_t len; } SxStr;
 typedef struct { SxStr file; int32_t line; int32_t col; SxStr func; SxStr line_text; } SxFrame;
 

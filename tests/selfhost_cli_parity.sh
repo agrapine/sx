@@ -9,7 +9,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-SX_BIN="${SX_BIN:-${SX:-$ROOT/zig-out/bin/sx}}"
+SX_BIN="${SX_BIN:-${SX:-$ROOT/bin/sx}}"
 if [ ! -f "$SX_BIN" ] || [ ! -x "$SX_BIN" ]; then
     echo "selfhost_cli_parity: SX_BIN is not an executable file: $SX_BIN" >&2
     exit 1
@@ -363,17 +363,22 @@ main :: () {
 EOF
 boot_run_matches_sx "run --cpu native" --cpu native "$WORK/host_cpu.sx"
 boot_run_matches_sx "run --cpu native --features" --cpu native --features "-${CRC_FEATURE#+}" "$WORK/host_cpu.sx"
-if [ "$ARCH" = "arm64" ]; then FOREIGN_TARGET="x86_64-linux-gnu"; else FOREIGN_TARGET="aarch64-linux-gnu"; fi
-set +e
-want="$("$SX_BIN" ir --target "$FOREIGN_TARGET" --cpu native "$WORK/host_cpu.sx" 2>&1 >/dev/null)"
-want_rc=$?
-got="$(CLANG="$CLANG_BIN" "$WORK/sx-boot" ir --target "$FOREIGN_TARGET" --cpu native "$WORK/host_cpu.sx" 2>&1 >/dev/null)"
-got_rc=$?
-set -e
-if [ "$want_rc" -eq 0 ] || [ "$got_rc" -ne "$want_rc" ] || [ "$got" != "sx-boot: $want" ]; then
-    echo "FAIL [--cpu native for $FOREIGN_TARGET]: sx-boot rc=$got_rc err='$got' sx rc=$want_rc err='$want'" >&2
-    exit 1
+if [ "$ARCH" = "arm64" ]; then
+    host_arch=aarch64
+    FOREIGN_TARGET=x86_64-linux-gnu
+else
+    host_arch=x86_64
+    FOREIGN_TARGET=aarch64-linux-gnu
 fi
+expected_cpu_error="sx-boot: error: --cpu native gives the CPU of the host ($host_arch), and the target '$FOREIGN_TARGET' has a different architecture"
+for compiler in "$SX_BIN" "$WORK/sx-boot"; do
+    rc=0
+    got="$(CLANG="$CLANG_BIN" "$compiler" ir --target "$FOREIGN_TARGET" --cpu native "$WORK/host_cpu.sx" 2>&1 >/dev/null)" || rc=$?
+    if [ "$rc" -ne 1 ] || [ "$got" != "$expected_cpu_error" ]; then
+        echo "FAIL [--cpu native for $FOREIGN_TARGET] $compiler rc=$rc err='$got'" >&2
+        exit 1
+    fi
+done
 
 BUILD_CONFIG_EX=examples/platform/1604-platform-build-config.sx
 "$WORK/sx-boot" ir-bin "$BUILD_CONFIG_EX" -o "$WORK/host_ir_bin.sir"
@@ -405,7 +410,7 @@ boot_run_matches_sx "run named-import @run" "$WORK/run_marker/named.sx"
 echo "selfhost_cli_parity: run --cpu/--features + ir-bin host target + @run delimiter OK"
 
 # 6. Verify `sx-boot test` (--list, --filter, directory walk, pass/skip, and fail).
-# Concurrent reference builds remove their empty .sx-tmp directory. Keep
+# Concurrent builds remove their empty .sx-tmp directory. Keep
 # test binaries in a private working directory until their link finishes.
 (
 cd "$WORK"
@@ -713,7 +718,7 @@ for j in jobs:
 assert proc.wait() == 0
 PY
 
-SX_PARITY_CATEGORIES=basic bash tests/ir_parity.sh "$WORK/sx-boot" "$ROOT/library" "$WORK/sx-boot" "$ROOT/library"
+SX_PARITY_CATEGORIES=basic bash tests/ir_parity.sh "$SX_BIN" "$ROOT/library" "$WORK/sx-boot" "$ROOT/library"
 echo "selfhost_cli_parity: --batch wire protocol + tests/ir_parity.sh OK"
 
 # 7b. Verify `@import c` dotted extern target rejection and `-verify` flag filtering.
@@ -898,11 +903,11 @@ main :: () -> i32 {
     return 0;
 }
 EOF
-sx_build "$WORK/shim_checks/trace_ring.sx" "$WORK/shim_checks/trace_ring_zig"
-"$WORK/shim_checks/trace_ring_zig" > "$WORK/shim_checks/trace_ring_zig.out"
+sx_build "$WORK/shim_checks/trace_ring.sx" "$WORK/shim_checks/trace_ring_seed"
+"$WORK/shim_checks/trace_ring_seed" > "$WORK/shim_checks/trace_ring_seed.out"
 (cd "$WORK/shim_checks" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build trace_ring.sx -o trace_ring_boot)
 "$WORK/shim_checks/trace_ring_boot" > "$WORK/shim_checks/trace_ring_boot.out"
-cmp -s "$WORK/shim_checks/trace_ring_boot.out" "$WORK/shim_checks/trace_ring_zig.out"
+cmp -s "$WORK/shim_checks/trace_ring_boot.out" "$WORK/shim_checks/trace_ring_seed.out"
 
 cat > "$WORK/shim_checks/failable_main_err.sx" << 'EOF'
 AppErr :: error { Boom };
@@ -910,16 +915,16 @@ main :: () -> !AppErr {
     raise .Boom;
 }
 EOF
-sx_build "$WORK/shim_checks/failable_main_err.sx" "$WORK/shim_checks/failable_zig"
+sx_build "$WORK/shim_checks/failable_main_err.sx" "$WORK/shim_checks/failable_seed"
 (cd "$WORK/shim_checks" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build failable_main_err.sx -o failable_boot)
 set +e
-f_zig_err="$("$WORK/shim_checks/failable_zig" 2>&1)"
-f_zig_rc=$?
+f_seed_err="$("$WORK/shim_checks/failable_seed" 2>&1)"
+f_seed_rc=$?
 f_boot_err="$("$WORK/shim_checks/failable_boot" 2>&1)"
 f_boot_rc=$?
 set -e
-if [ "$f_zig_rc" -ne 1 ] || [ "$f_boot_rc" -ne 1 ] || ! grep -q "error: unhandled error reached main" <<<"$f_boot_err"; then
-    echo "FAIL [failable main]: zig_rc=$f_zig_rc boot_rc=$f_boot_rc boot_err=$f_boot_err" >&2
+if [ "$f_seed_rc" -ne 1 ] || [ "$f_boot_rc" -ne 1 ] || ! grep -q "error: unhandled error reached main" <<<"$f_boot_err"; then
+    echo "FAIL [failable main]: seed_rc=$f_seed_rc boot_rc=$f_boot_rc boot_err=$f_boot_err" >&2
     exit 1
 fi
 
@@ -947,8 +952,8 @@ main :: () -> i32 {
     return 0;
 }
 EOF
-sx_build "$WORK/shim_checks/const_branch_fiber.sx" "$WORK/shim_checks/const_branch_fiber_zig"
-"$WORK/shim_checks/const_branch_fiber_zig"
+sx_build "$WORK/shim_checks/const_branch_fiber.sx" "$WORK/shim_checks/const_branch_fiber_seed"
+"$WORK/shim_checks/const_branch_fiber_seed"
 (cd "$WORK/shim_checks" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build const_branch_fiber.sx -o const_branch_fiber_boot)
 "$WORK/shim_checks/const_branch_fiber_boot"
 
@@ -1112,15 +1117,15 @@ main :: () -> i32 {
 }
 EOF
 set +e
-rco_zig_out="$("$SX_BIN" run --compile-only "$WORK/flag_checks/run_co.sx" 2>&1)"
-rco_zig_rc=$?
+rco_seed_out="$("$SX_BIN" run --compile-only "$WORK/flag_checks/run_co.sx" 2>&1)"
+rco_seed_rc=$?
 rco_boot_out="$(TMPDIR="$WORK/flag_checks/run_co_tmp" CLANG="$CLANG_BIN" "$WORK/sx-boot" run --compile-only "$WORK/flag_checks/run_co.sx" 2>&1)"
 rco_boot_rc=$?
 re_out="$("$WORK/sx-boot" run --emit-obj "$WORK/flag_checks/run_co.sx" 2>&1)"
 re_rc=$?
 set -e
-if [ "$rco_zig_rc" -ne 0 ] || [ -n "$rco_zig_out" ] || [ "$rco_boot_rc" -ne 0 ] || [ -n "$rco_boot_out" ] || [ -n "$(ls -A "$WORK/flag_checks/run_co_tmp")" ]; then
-    echo "FAIL [run --compile-only]: zig=($rco_zig_rc,'$rco_zig_out') boot=($rco_boot_rc,'$rco_boot_out') tmp='$(ls -A "$WORK/flag_checks/run_co_tmp")'" >&2
+if [ "$rco_seed_rc" -ne 0 ] || [ -n "$rco_seed_out" ] || [ "$rco_boot_rc" -ne 0 ] || [ -n "$rco_boot_out" ] || [ -n "$(ls -A "$WORK/flag_checks/run_co_tmp")" ]; then
+    echo "FAIL [run --compile-only]: seed=($rco_seed_rc,'$rco_seed_out') boot=($rco_boot_rc,'$rco_boot_out') tmp='$(ls -A "$WORK/flag_checks/run_co_tmp")'" >&2
     exit 1
 fi
 if [ "$re_rc" -eq 0 ] || ! grep -q -- "--emit-obj" <<<"$re_out"; then
@@ -1152,20 +1157,20 @@ echo "selfhost_cli_parity: --emit-obj + --compile-only + -L + --lflags OK"
 # 7f. Compare `sx-boot asm` with `sx asm`: the default `<name>.s` path, the
 #     assembly of the host target that runs, and `--cpu` / `--features` on
 #     two targets of another architecture.
-mkdir -p "$WORK/asm_checks/zig" "$WORK/asm_checks/boot"
-cp examples/atomics/1701-atomics-rmw.sx "$WORK/asm_checks/zig/rmw.sx"
+mkdir -p "$WORK/asm_checks/seed" "$WORK/asm_checks/boot"
+cp examples/atomics/1701-atomics-rmw.sx "$WORK/asm_checks/seed/rmw.sx"
 cp examples/atomics/1701-atomics-rmw.sx "$WORK/asm_checks/boot/rmw.sx"
-asm_zig_err="$(cd "$WORK/asm_checks/zig" && "$SX_BIN" asm --opt 2 rmw.sx 2>&1)"
+asm_seed_err="$(cd "$WORK/asm_checks/seed" && "$SX_BIN" asm --opt 2 rmw.sx 2>&1)"
 asm_boot_err="$(cd "$WORK/asm_checks/boot" && CLANG="$CLANG_BIN" "$WORK/sx-boot" asm --opt 2 rmw.sx 2>&1)"
-if [ "$asm_zig_err" != "emitted: rmw.s" ] || [ "$asm_boot_err" != "$asm_zig_err" ]; then
-    echo "FAIL [asm default path]: sx='$asm_zig_err' sx-boot='$asm_boot_err'" >&2
+if [ "$asm_seed_err" != "emitted: rmw.s" ] || [ "$asm_boot_err" != "$asm_seed_err" ]; then
+    echo "FAIL [asm default path]: sx='$asm_seed_err' sx-boot='$asm_boot_err'" >&2
     exit 1
 fi
-for side in zig boot; do
+for side in seed boot; do
     "$CLANG_BIN" "$WORK/asm_checks/$side/rmw.s" -o "$WORK/asm_checks/$side/rmw" $LLVM_LDFLAGS
     "$WORK/asm_checks/$side/rmw" > "$WORK/asm_checks/$side/rmw.out"
 done
-if ! cmp -s "$WORK/asm_checks/boot/rmw.out" "$WORK/asm_checks/zig/rmw.out" \
+if ! cmp -s "$WORK/asm_checks/boot/rmw.out" "$WORK/asm_checks/seed/rmw.out" \
    || ! cmp -s "$WORK/asm_checks/boot/rmw.out" examples/atomics/expected/1701-atomics-rmw.stdout; then
     echo "FAIL [asm host run]: the assembled program prints other output" >&2
     exit 1
@@ -1203,8 +1208,8 @@ want = {"aarch64-linux": 183, "x86_64-linux": 62}[sys.argv[2]]
 assert data[:4] == b"\x7fELF" and machine == want, f"{sys.argv[1]}: machine {machine}, want {want}"
 PY
 }
-asm_feature_case lse_on aarch64-linux +lse "$WORK/asm_checks/zig/rmw.sx" ldadd yes
-asm_feature_case lse_off aarch64-linux -lse "$WORK/asm_checks/zig/rmw.sx" ldadd no
+asm_feature_case lse_on aarch64-linux +lse "$WORK/asm_checks/seed/rmw.sx" ldadd yes
+asm_feature_case lse_off aarch64-linux -lse "$WORK/asm_checks/seed/rmw.sx" ldadd no
 asm_feature_case popcnt_on x86_64-linux +popcnt "$WORK/asm_checks/pop.sx" popcnt yes
 asm_feature_case popcnt_off x86_64-linux -popcnt "$WORK/asm_checks/pop.sx" popcnt no
 echo "selfhost_cli_parity: asm default path + host run + --cpu/--features on aarch64 and x86_64 OK"
@@ -1234,12 +1239,12 @@ else
 fi
 mkdir -p "$WORK/sysroot_checks" "$WORK/empty_sysroot"
 cp "$WORK/cimport_checks/stdio_api.h" "$WORK/cimport_checks/stdio_api.c" "$WORK/cimport_checks/stdio_use.sx" "$WORK/sysroot_checks/"
-(cd "$WORK/sysroot_checks" && "$SX_BIN" build --sysroot "$SYSROOT" stdio_use.sx -o zig_bin >/dev/null 2>&1)
+(cd "$WORK/sysroot_checks" && "$SX_BIN" build --sysroot "$SYSROOT" stdio_use.sx -o seed_bin >/dev/null 2>&1)
 (cd "$WORK/sysroot_checks" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build --no-cache --sysroot "$SYSROOT" stdio_use.sx -o boot_bin >/dev/null 2>&1)
-sr_zig_out="$("$WORK/sysroot_checks/zig_bin")"
+sr_seed_out="$("$WORK/sysroot_checks/seed_bin")"
 sr_boot_out="$("$WORK/sysroot_checks/boot_bin")"
-if [ "$sr_zig_out" != "42:ok" ] || [ "$sr_boot_out" != "$sr_zig_out" ]; then
-    echo "FAIL [--sysroot build]: sx='$sr_zig_out' sx-boot='$sr_boot_out'" >&2
+if [ "$sr_seed_out" != "42:ok" ] || [ "$sr_boot_out" != "$sr_seed_out" ]; then
+    echo "FAIL [--sysroot build]: sx='$sr_seed_out' sx-boot='$sr_boot_out'" >&2
     exit 1
 fi
 printf 'main :: () -> i32 { return 7; }\n' > "$WORK/sysroot_checks/ret7.sx"
@@ -1260,9 +1265,9 @@ _start :: () @abi(.naked) @export("_start") {
 }
 EOF
 KFLAGS=(--target aarch64-none --reloc-model static --code-model small --linker-script kernel.ld --entry _start)
-(cd "$WORK/kernel_checks" && "$SX_BIN" build "${KFLAGS[@]}" kernel.sx -o kernel_zig.elf >/dev/null 2>&1)
+(cd "$WORK/kernel_checks" && "$SX_BIN" build "${KFLAGS[@]}" kernel.sx -o kernel_seed.elf >/dev/null 2>&1)
 (cd "$WORK/kernel_checks" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build "${KFLAGS[@]}" kernel.sx -o kernel_boot.elf >/dev/null 2>&1)
-python3 - "$WORK/kernel_checks/kernel_zig.elf" "$WORK/kernel_checks/kernel_boot.elf" << 'PY'
+python3 - "$WORK/kernel_checks/kernel_seed.elf" "$WORK/kernel_checks/kernel_boot.elf" << 'PY'
 import struct, sys
 
 def image(path):
@@ -1281,8 +1286,8 @@ def image(path):
     assert e_entry == 0x40080000, f"{path}: entry {e_entry:#x}"
     return e_entry, loads
 
-zig, boot = image(sys.argv[1]), image(sys.argv[2])
-assert zig == boot, f"the images differ: sx {zig} sx-boot {boot}"
+seed, boot = image(sys.argv[1]), image(sys.argv[2])
+assert seed == boot, f"the images differ: sx {seed} sx-boot {boot}"
 PY
 printf 'main :: () { }\n' > "$WORK/kernel_checks/hosted.sx"
 refusal_case linker-script "error: --linker-script applies to a .none or .sox target alone" "$WORK/kernel_checks" hosted.sx --linker-script kernel.ld -o hosted
@@ -1291,16 +1296,16 @@ refusal_case code-model-kernel "error: --code-model kernel is not a code model o
 refusal_case code-model-large "error: --code-model large on the target 'aarch64-unknown-none-elf' takes --reloc-model static" "$WORK/kernel_checks" kernel.sx --target aarch64-none --code-model large
 if command -v zig >/dev/null 2>&1 || command -v lld-link >/dev/null 2>&1; then
     UEFI_EX=examples/platform/a-uefi-application-takes-the-firmware-tables-by-the-microsoft-x64-convention.sx
-    mkdir -p "$WORK/uefi_checks/zig" "$WORK/uefi_checks/boot"
-    cp "$UEFI_EX" "$WORK/uefi_checks/zig/app.sx"
+    mkdir -p "$WORK/uefi_checks/seed" "$WORK/uefi_checks/boot"
+    cp "$UEFI_EX" "$WORK/uefi_checks/seed/app.sx"
     cp "$UEFI_EX" "$WORK/uefi_checks/boot/app.sx"
-    uefi_zig_err="$(cd "$WORK/uefi_checks/zig" && "$SX_BIN" build --target x86_64-uefi --entry efi_main app.sx 2>&1)"
+    uefi_seed_err="$(cd "$WORK/uefi_checks/seed" && "$SX_BIN" build --target x86_64-uefi --entry efi_main app.sx 2>&1)"
     uefi_boot_err="$(cd "$WORK/uefi_checks/boot" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build --target x86_64-uefi --entry efi_main app.sx 2>&1)"
-    if [ "$uefi_zig_err" != "compiled: app.efi" ] || [ "$uefi_boot_err" != "$uefi_zig_err" ]; then
-        echo "FAIL [uefi build]: sx='$uefi_zig_err' sx-boot='$uefi_boot_err'" >&2
+    if [ "$uefi_seed_err" != "compiled: app.efi" ] || [ "$uefi_boot_err" != "$uefi_seed_err" ]; then
+        echo "FAIL [uefi build]: sx='$uefi_seed_err' sx-boot='$uefi_boot_err'" >&2
         exit 1
     fi
-    python3 - "$WORK/uefi_checks/zig/app.efi" "$WORK/uefi_checks/boot/app.efi" << 'PY'
+    python3 - "$WORK/uefi_checks/seed/app.efi" "$WORK/uefi_checks/boot/app.efi" << 'PY'
 import struct, sys
 for path in sys.argv[1:]:
     data = open(path, "rb").read()
@@ -1370,7 +1375,7 @@ echo "selfhost_cli_parity: build flags over @BuildOptions OK"
 # 7j. Compare the `.app` bundle of a host macOS build. The bundle is local and
 #     signed ad hoc (`codesign -s -`).
 if [ "$HOST_OS" = "Darwin" ]; then
-    mkdir -p "$WORK/bundle_checks/zig" "$WORK/bundle_checks/boot"
+    mkdir -p "$WORK/bundle_checks/seed" "$WORK/bundle_checks/boot"
     cat > "$WORK/bundle_checks/app.sx" << 'EOF'
 @import "modules/std.sx";
 main :: () -> i32 {
@@ -1379,15 +1384,15 @@ main :: () -> i32 {
 }
 EOF
     BFLAGS=(--bundle Check.app --bundle-id co.swipelab.sxcheck --app-version 1.2.3 --build-number 42 --uses-non-exempt-encryption false)
-    (cd "$WORK/bundle_checks/zig" && "$SX_BIN" build "${BFLAGS[@]}" ../app.sx -o check >/dev/null 2>&1)
+    (cd "$WORK/bundle_checks/seed" && "$SX_BIN" build "${BFLAGS[@]}" ../app.sx -o check >/dev/null 2>&1)
     (cd "$WORK/bundle_checks/boot" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build "${BFLAGS[@]}" ../app.sx -o check >/dev/null 2>&1)
-    zig_files="$(cd "$WORK/bundle_checks/zig" && find Check.app -type f | sort)"
+    seed_files="$(cd "$WORK/bundle_checks/seed" && find Check.app -type f | sort)"
     boot_files="$(cd "$WORK/bundle_checks/boot" && find Check.app -type f | sort)"
-    if [ "$boot_files" != "$zig_files" ] || ! grep -qx "Check.app/Contents/MacOS/check" <<<"$boot_files"; then
-        echo "FAIL [bundle layout]: sx='$zig_files' sx-boot='$boot_files'" >&2
+    if [ "$boot_files" != "$seed_files" ] || ! grep -qx "Check.app/Contents/MacOS/check" <<<"$boot_files"; then
+        echo "FAIL [bundle layout]: sx='$seed_files' sx-boot='$boot_files'" >&2
         exit 1
     fi
-    if ! diff <(plutil -convert xml1 -o - "$WORK/bundle_checks/zig/Check.app/Contents/Info.plist") \
+    if ! diff <(plutil -convert xml1 -o - "$WORK/bundle_checks/seed/Check.app/Contents/Info.plist") \
               <(plutil -convert xml1 -o - "$WORK/bundle_checks/boot/Check.app/Contents/Info.plist") >/dev/null \
        || [ "$(plutil -extract CFBundleShortVersionString raw "$WORK/bundle_checks/boot/Check.app/Contents/Info.plist")" != "1.2.3" ] \
        || [ "$(plutil -extract CFBundleVersion raw "$WORK/bundle_checks/boot/Check.app/Contents/Info.plist")" != "42" ]; then
@@ -1410,12 +1415,12 @@ fi
 ANDROID_BUILD_TOOLS=""
 if [ -n "${ANDROID_HOME:-}" ] && [ -d "$ANDROID_HOME/build-tools" ]; then ANDROID_BUILD_TOOLS="$ANDROID_HOME/build-tools"; fi
 if { [ -n "${ANDROID_NDK_HOME:-}" ] || [ -n "${ANDROID_NDK_ROOT:-}" ]; } && [ -n "$ANDROID_BUILD_TOOLS" ] && command -v javac >/dev/null 2>&1; then
-    mkdir -p "$WORK/apk_checks/zig" "$WORK/apk_checks/boot"
+    mkdir -p "$WORK/apk_checks/seed" "$WORK/apk_checks/boot"
     cp examples/platform/1666-platform-android-apk-smoke.sx "$WORK/apk_checks/app.sx"
     AFLAGS=(--target android --apk smoke.apk --bundle-id co.swipelab.sxapksmoke --keystore "$WORK/apk_checks/debug.keystore")
-    (cd "$WORK/apk_checks/zig" && "$SX_BIN" build "${AFLAGS[@]}" ../app.sx -o libsmoke.so >/dev/null 2>&1)
+    (cd "$WORK/apk_checks/seed" && "$SX_BIN" build "${AFLAGS[@]}" ../app.sx -o libsmoke.so >/dev/null 2>&1)
     (cd "$WORK/apk_checks/boot" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build "${AFLAGS[@]}" ../app.sx -o libsmoke.so >/dev/null 2>&1)
-    python3 - "$WORK/apk_checks/zig" "$WORK/apk_checks/boot" << 'PY'
+    python3 - "$WORK/apk_checks/seed" "$WORK/apk_checks/boot" << 'PY'
 import os, struct, sys, zipfile
 entries = []
 for d in sys.argv[1:]:
@@ -1437,12 +1442,12 @@ fi
 #     library, the cache-busting hash in the page, the `emcc` compile of an
 #     `@import c` source, and the output and exit of each page's script.
 if command -v emcc >/dev/null 2>&1; then
-    mkdir -p "$WORK/wasm_checks/zig" "$WORK/wasm_checks/boot"
+    mkdir -p "$WORK/wasm_checks/seed" "$WORK/wasm_checks/boot"
     printf 'main :: () -> i32 { return 7; }\n' > "$WORK/wasm_checks/ret7.sx"
-    wasm_zig_err="$(cd "$WORK/wasm_checks/zig" && "$SX_BIN" build --target wasm ../ret7.sx 2>&1)"
+    wasm_seed_err="$(cd "$WORK/wasm_checks/seed" && "$SX_BIN" build --target wasm ../ret7.sx 2>&1)"
     wasm_boot_err="$(cd "$WORK/wasm_checks/boot" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build --target wasm ../ret7.sx 2>&1)"
-    if [ "$wasm_zig_err" != "compiled: ret7.html" ] || [ "$wasm_boot_err" != "$wasm_zig_err" ]; then
-        echo "FAIL [wasm build]: sx='$wasm_zig_err' sx-boot='$wasm_boot_err'" >&2
+    if [ "$wasm_seed_err" != "compiled: ret7.html" ] || [ "$wasm_boot_err" != "$wasm_seed_err" ]; then
+        echo "FAIL [wasm build]: sx='$wasm_seed_err' sx-boot='$wasm_boot_err'" >&2
         exit 1
     fi
     for f in ret7.js ret7.wasm; do
@@ -1452,7 +1457,7 @@ if command -v emcc >/dev/null 2>&1; then
         fi
     done
     if ! grep -q "Module.locateFile=function(p){return p+'?v=[0-9a-f]\{8\}'}" "$WORK/wasm_checks/boot/ret7.html" \
-       || ! diff <(sed 's/v=[0-9a-f]\{8\}/v=HASH/g' "$WORK/wasm_checks/zig/ret7.html") <(sed 's/v=[0-9a-f]\{8\}/v=HASH/g' "$WORK/wasm_checks/boot/ret7.html") >/dev/null; then
+       || ! diff <(sed 's/v=[0-9a-f]\{8\}/v=HASH/g' "$WORK/wasm_checks/seed/ret7.html") <(sed 's/v=[0-9a-f]\{8\}/v=HASH/g' "$WORK/wasm_checks/boot/ret7.html") >/dev/null; then
         echo "FAIL [wasm page]: the page of sx-boot differs from the page of sx" >&2
         exit 1
     fi
@@ -1471,7 +1476,7 @@ EOF
 };
 main :: () -> i32 { return c_sum(3, 4); }
 EOF
-    (cd "$WORK/wasm_checks/zig" && "$SX_BIN" build --target wasm ../csum.sx >/dev/null 2>&1)
+    (cd "$WORK/wasm_checks/seed" && "$SX_BIN" build --target wasm ../csum.sx >/dev/null 2>&1)
     (cd "$WORK/wasm_checks/boot" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build --no-cache --target wasm ../csum.sx >/dev/null 2>&1)
     NODE_BIN="$(command -v "${NODE:-node}" || true)"
     case "$NODE_BIN" in
@@ -1546,17 +1551,17 @@ main :: () -> i32 {
     return 0;
 }
 EOF
-        (cd "$WORK/wasm_checks/zig" && "$SX_BIN" build --target wasm ../hello.sx >/dev/null 2>&1)
+        (cd "$WORK/wasm_checks/seed" && "$SX_BIN" build --target wasm ../hello.sx >/dev/null 2>&1)
         (cd "$WORK/wasm_checks/boot" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build --target wasm ../hello.sx >/dev/null 2>&1)
-        hello_zig="$(cd "$WORK/wasm_checks/zig" && "$NODE_BIN" hello.js)"
+        hello_seed="$(cd "$WORK/wasm_checks/seed" && "$NODE_BIN" hello.js)"
         hello_boot="$(cd "$WORK/wasm_checks/boot" && "$NODE_BIN" hello.js)"
-        if [ "$hello_boot" != "hello wasm" ] || [ "$hello_zig" != "$hello_boot" ]; then
-            echo "FAIL [wasm print]: sx='$hello_zig' sx-boot='$hello_boot'" >&2
+        if [ "$hello_boot" != "hello wasm" ] || [ "$hello_seed" != "$hello_boot" ]; then
+            echo "FAIL [wasm print]: sx='$hello_seed' sx-boot='$hello_boot'" >&2
             exit 1
         fi
         for page in ret7:7 csum:42; do
             set +e
-            (cd "$WORK/wasm_checks/zig" && "$NODE_BIN" "${page%%:*}.js"); wz_rc=$?
+            (cd "$WORK/wasm_checks/seed" && "$NODE_BIN" "${page%%:*}.js"); wz_rc=$?
             (cd "$WORK/wasm_checks/boot" && "$NODE_BIN" "${page%%:*}.js"); wb_rc=$?
             set -e
             if [ "$wz_rc" -ne "${page##*:}" ] || [ "$wb_rc" -ne "$wz_rc" ]; then
@@ -1578,8 +1583,8 @@ exec "$(command -v emcc)" "\$@"
 EOF
         chmod +x "$WASM_TOOLS/$tool"
     done
-    for side in zig boot; do
-        if [ "$side" = zig ]; then exe="$SX_BIN"; else exe="$WORK/sx-boot"; fi
+    for side in seed boot; do
+        if [ "$side" = seed ]; then exe="$SX_BIN"; else exe="$WORK/sx-boot"; fi
         mkdir -p "$WORK/wasm_checks/cpu_$side" "$WORK/wasm_checks/linker_$side"
         for cpu in generic bleeding-edge generic; do
             (cd "$WORK/wasm_checks/cpu_$side" && WASM_TOOL_LOG="$WORK/wasm_checks/cpu_$side.log" PATH="$WASM_TOOLS/path:$PATH" \
@@ -1590,16 +1595,16 @@ EOF
                 CLANG="$CLANG_BIN" "$exe" build --target wasm --linker "$WASM_TOOLS/wasm-cc" ../csum.sx >/dev/null 2>&1)
         done
     done
-    cpu_zig="$(grep -- ' -c ' "$WORK/wasm_checks/cpu_zig.log" | grep -o -- '-mcpu=[a-z-]*' | tr '\n' ' ' || true)"
+    cpu_seed="$(grep -- ' -c ' "$WORK/wasm_checks/cpu_seed.log" | grep -o -- '-mcpu=[a-z-]*' | tr '\n' ' ' || true)"
     cpu_boot="$(grep -- ' -c ' "$WORK/wasm_checks/cpu_boot.log" | grep -o -- '-mcpu=[a-z-]*' | tr '\n' ' ' || true)"
-    if [ "$cpu_zig" != "-mcpu=generic -mcpu=bleeding-edge " ] || [ "$cpu_boot" != "$cpu_zig" ]; then
-        echo "FAIL [wasm C cache --cpu]: emcc -c sx='$cpu_zig' sx-boot='$cpu_boot'" >&2
+    if [ "$cpu_seed" != "-mcpu=generic -mcpu=bleeding-edge " ] || [ "$cpu_boot" != "$cpu_seed" ]; then
+        echo "FAIL [wasm C cache --cpu]: emcc -c sx='$cpu_seed' sx-boot='$cpu_boot'" >&2
         exit 1
     fi
-    linker_zig="$(grep -c -- ' -c ' "$WORK/wasm_checks/linker_zig.log" || true)"
+    linker_seed="$(grep -c -- ' -c ' "$WORK/wasm_checks/linker_seed.log" || true)"
     linker_boot="$(grep -c -- ' -c ' "$WORK/wasm_checks/linker_boot.log" || true)"
-    if [ "$linker_zig" -ne 2 ] || [ "$linker_boot" -ne "$linker_zig" ] || [ ! -s "$WORK/wasm_checks/linker_boot/csum.wasm" ]; then
-        echo "FAIL [wasm C --linker]: compiles sx=$linker_zig sx-boot=$linker_boot" >&2
+    if [ "$linker_seed" -ne 2 ] || [ "$linker_boot" -ne "$linker_seed" ] || [ ! -s "$WORK/wasm_checks/linker_boot/csum.wasm" ]; then
+        echo "FAIL [wasm C --linker]: compiles sx=$linker_seed sx-boot=$linker_boot" >&2
         exit 1
     fi
     if [ -n "$NODE_BIN" ]; then
@@ -1628,7 +1633,7 @@ fi
 #     program that runs, a static x86-64 musl executable, and an `@import c`
 #     source that compiles against the libc headers of that zig.
 if command -v zig >/dev/null 2>&1; then
-    mkdir -p "$WORK/self_contained/zig" "$WORK/self_contained/boot"
+    mkdir -p "$WORK/self_contained/seed" "$WORK/self_contained/boot"
     cat > "$WORK/self_contained/p.sx" << 'EOF'
 @import "modules/std.sx";
 main :: () -> i32 {
@@ -1636,20 +1641,20 @@ main :: () -> i32 {
     return 7;
 }
 EOF
-    for side in zig boot; do
-        if [ "$side" = zig ]; then exe="$SX_BIN"; else exe="$WORK/sx-boot"; fi
+    for side in seed boot; do
+        if [ "$side" = seed ]; then exe="$SX_BIN"; else exe="$WORK/sx-boot"; fi
         (cd "$WORK/self_contained/$side" && CLANG="$CLANG_BIN" "$exe" build --self-contained ../p.sx -o host >/dev/null 2>&1)
         (cd "$WORK/self_contained/$side" && CLANG="$CLANG_BIN" "$exe" build --self-contained --target linux-musl ../p.sx -o musl >/dev/null 2>&1)
     done
     set +e
-    sc_zig_out="$("$WORK/self_contained/zig/host")"; sc_zig_rc=$?
+    sc_seed_out="$("$WORK/self_contained/seed/host")"; sc_seed_rc=$?
     sc_boot_out="$("$WORK/self_contained/boot/host")"; sc_boot_rc=$?
     set -e
-    if [ "$sc_zig_out" != "self-contained" ] || [ "$sc_boot_out" != "$sc_zig_out" ] || [ "$sc_zig_rc" -ne 7 ] || [ "$sc_boot_rc" -ne 7 ]; then
-        echo "FAIL [--self-contained host]: sx=($sc_zig_rc,'$sc_zig_out') sx-boot=($sc_boot_rc,'$sc_boot_out')" >&2
+    if [ "$sc_seed_out" != "self-contained" ] || [ "$sc_boot_out" != "$sc_seed_out" ] || [ "$sc_seed_rc" -ne 7 ] || [ "$sc_boot_rc" -ne 7 ]; then
+        echo "FAIL [--self-contained host]: sx=($sc_seed_rc,'$sc_seed_out') sx-boot=($sc_boot_rc,'$sc_boot_out')" >&2
         exit 1
     fi
-    python3 - "$WORK/self_contained/zig/musl" "$WORK/self_contained/boot/musl" << 'PY'
+    python3 - "$WORK/self_contained/seed/musl" "$WORK/self_contained/boot/musl" << 'PY'
 import struct, sys
 for path in sys.argv[1:]:
     data = open(path, "rb").read()
@@ -1686,8 +1691,8 @@ main :: () -> i32 {
     return 0;
 }
 EOF
-    for side in zig boot; do
-        if [ "$side" = zig ]; then exe="$SX_BIN"; else exe="$WORK/sx-boot"; fi
+    for side in seed boot; do
+        if [ "$side" = seed ]; then exe="$SX_BIN"; else exe="$WORK/sx-boot"; fi
         if ! (cd "$WORK/self_contained/$side" && CLANG="$CLANG_BIN" "$exe" build --self-contained --target linux-musl ../cstdio.sx -o musl-c > musl-c.log 2>&1); then
             echo "FAIL [--self-contained musl @import c]: $side: $(cat "$WORK/self_contained/$side/musl-c.log")" >&2
             exit 1
@@ -1717,7 +1722,7 @@ EOF
         exit 1
     fi
     test -s "$WORK/self_contained/boot/musl-cxx"
-    python3 - "$WORK/self_contained/zig" "$WORK/self_contained/boot" << 'PY'
+    python3 - "$WORK/self_contained/seed" "$WORK/self_contained/boot" << 'PY'
 import os, struct, sys
 for side in sys.argv[1:]:
     for name, mark, interp in (("musl-c", b"sx-libc-musl", False), ("gnu-c", b"sx-libc-glibc", True)):
@@ -1746,18 +1751,18 @@ fi
 
 # 7m. Compare the default output path of a build, `--time`, and the
 #     messages of `--emit-obj` and `--compile-only`.
-mkdir -p "$WORK/output_checks/zig" "$WORK/output_checks/boot"
+mkdir -p "$WORK/output_checks/seed" "$WORK/output_checks/boot"
 printf 'main :: () -> i32 { return 7; }\n' > "$WORK/output_checks/prog.sx"
-for side in zig boot; do
-    if [ "$side" = zig ]; then exe="$SX_BIN"; else exe="$WORK/sx-boot"; fi
+for side in seed boot; do
+    if [ "$side" = seed ]; then exe="$SX_BIN"; else exe="$WORK/sx-boot"; fi
     (cd "$WORK/output_checks/$side" && CLANG="$CLANG_BIN" "$exe" build ../prog.sx > out.txt 2> build.txt)
     (cd "$WORK/output_checks/$side" && CLANG="$CLANG_BIN" "$exe" build --emit-obj ../prog.sx -o dbg/prog 2> emit.txt)
     (cd "$WORK/output_checks/$side" && CLANG="$CLANG_BIN" "$exe" build --compile-only ../prog.sx 2> only.txt)
     (cd "$WORK/output_checks/$side" && CLANG="$CLANG_BIN" "$exe" build --time ../prog.sx -o timed 2> time.txt)
 done
 for f in out.txt build.txt emit.txt only.txt; do
-    if ! cmp -s "$WORK/output_checks/zig/$f" "$WORK/output_checks/boot/$f"; then
-        echo "FAIL [build messages $f]: sx='$(cat "$WORK/output_checks/zig/$f")' sx-boot='$(cat "$WORK/output_checks/boot/$f")'" >&2
+    if ! cmp -s "$WORK/output_checks/seed/$f" "$WORK/output_checks/boot/$f"; then
+        echo "FAIL [build messages $f]: sx='$(cat "$WORK/output_checks/seed/$f")' sx-boot='$(cat "$WORK/output_checks/boot/$f")'" >&2
         exit 1
     fi
 done

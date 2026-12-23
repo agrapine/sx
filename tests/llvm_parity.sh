@@ -2,9 +2,9 @@
 # Lockstep parity gate for the self-hosted LLVM 22 textual IR backend
 # (`compiler/backend/llvm/`).
 #
-# The locked set lowers SIR that the Zig reference writes (`sx ir-bin`), so it
-# checks the backend alone. tests/selfhost_corpus_parity.py compares the two
-# compilers end to end.
+# The locked set checks the standalone backend using SIR from the SX seed.
+# Check exit and stdout against the snapshots as well as the seed executable.
+# tests/selfhost_corpus_parity.py checks the full compiler against the snapshots.
 #
 # Usage:
 #   [SX_BIN=/path/to/sx] [JOBS=8] bash tests/llvm_parity.sh
@@ -29,7 +29,8 @@ run_worker() {
     fi
 
     local err=""
-    if ! err="$("$sx" build "$ex" -o "$dir/oracle" 2>&1)"; then
+    # Match the safety and trace settings of sx run before varying clang optimization.
+    if ! err="$("$sx" build --opt 0 "$ex" -o "$dir/oracle" 2>&1)"; then
         printf 'FAIL %s :: oracle build failed: %s\n' "$rel" "$(printf '%s' "$err" | head -n 3 | tr '\n' ' ')" > "$status_file"
         return 0
     fi
@@ -40,7 +41,22 @@ run_worker() {
     oec=$?
     set -e
 
-    if ! err="$("$sx" ir-bin "$ex" -o "$dir/mod.sir" 2>&1)"; then
+    local name="${ex##*/}" expected
+    expected="${ex%/*}/expected/${name%.sx}"
+    if [ ! -f "$expected.exit" ] || [ ! -f "$expected.stdout" ]; then
+        printf 'FAIL %s :: missing exit or stdout snapshot\n' "$rel" > "$status_file"
+        return 0
+    fi
+    # sx run includes compile-time output before this marker. The linked binary prints only the rest.
+    local want_out
+    want_out="$(<"$expected.stdout")"
+    want_out="${want_out#*--- build done ---$'\n'}"
+    if [ "$oec" != "$(<"$expected.exit")" ] || [ "$(<"$dir/oracle.stdout")" != "$want_out" ]; then
+        printf 'FAIL %s :: SX seed exit or stdout differs from snapshots\n' "$rel" > "$status_file"
+        return 0
+    fi
+
+    if ! err="$("$sx" ir-bin --opt 0 "$ex" -o "$dir/mod.sir" 2>&1)"; then
         printf 'FAIL %s :: ir-bin failed: %s\n' "$rel" "$(printf '%s' "$err" | head -n 3 | tr '\n' ' ')" > "$status_file"
         return 0
     fi
@@ -115,7 +131,7 @@ if [ "${1:-}" = "--worker" ]; then
     exit 0
 fi
 
-SX_BIN="${SX_BIN:-$ROOT/zig-out/bin/sx}"
+SX_BIN="${SX_BIN:-$ROOT/bin/sx}"
 if [ ! -x "$SX_BIN" ]; then
     echo "llvm_parity: SX_BIN not executable: $SX_BIN" >&2
     exit 1
@@ -208,7 +224,7 @@ while IFS= read -r rel; do
     esac
 done < tests/llvm_parity_locked.txt
 
-echo "llvm_parity [host=$HOST_OS -O0/-O2 + determinism, backend only: SIR of the Zig reference]: ${passed}/${locked_count} exact pass"
+echo "llvm_parity [host=$HOST_OS -O0/-O2 + determinism, backend only: SIR from the SX seed]: ${passed}/${locked_count} exact pass"
 if [ "$failed" -ne 0 ]; then
     exit 1
 fi
@@ -510,24 +526,20 @@ for neg_spec in \
     boot_ffi_ok=$((boot_ffi_ok + 1))
 done
 check_diagnostic() {
-    local src="$1" mode="${2:-all}" zig_rc=0 boot_rc=0
-    local expected="$work/zig.err" actual="$work/boot.err"
+    local src="$1" mode="${2:-all}" seed_rc=0 boot_rc=0
+    local expected="$work/seed.err" actual="$work/boot.err"
     if [ "$mode" = "ir" ]; then
-        "$SX_BIN" ir ${3:+--target "$3"} "$src" >/dev/null 2> "$expected" || zig_rc=$?
+        "$SX_BIN" ir ${3:+--target "$3"} "$src" >/dev/null 2> "$expected" || seed_rc=$?
         SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" ir ${3:+--target "$3"} "$src" >/dev/null 2> "$actual" || boot_rc=$?
     elif [ "$mode" = "host" ]; then
-        "$SX_BIN" ir --opt 0 "$src" > /dev/null 2> "$expected" || zig_rc=$?
+        "$SX_BIN" ir --opt 0 "$src" > /dev/null 2> "$expected" || seed_rc=$?
         SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll "$src" -o "$work/diag.ll" 2> "$actual" || boot_rc=$?
     else
-        "$SX_BIN" ir-bin --target aarch64-apple-macos "$src" -o "$work/diag.sir" 2> "$expected" || zig_rc=$?
+        "$SX_BIN" ir-bin --target aarch64-apple-macos "$src" -o "$work/diag.sir" 2> "$expected" || seed_rc=$?
         SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --target aarch64-apple-macos "$src" -o "$work/diag.ll" 2> "$actual" || boot_rc=$?
     fi
-    if [ "$mode" = "first" ]; then
-        awk '/^$/{exit} {print}' "$expected" > "$work/first.err"
-        expected="$work/first.err"
-    fi
-    if [ "$zig_rc" -ne 1 ] || [ "$boot_rc" -ne 1 ] || [ ! -s "$expected" ] || ! cmp -s "$expected" "$actual"; then
-        echo "FAIL diagnostics [$src]: zig=$zig_rc boot=$boot_rc" >&2
+    if [ "$seed_rc" -ne 1 ] || [ "$boot_rc" -ne 1 ] || [ ! -s "$expected" ] || ! cmp -s "$expected" "$actual"; then
+        echo "FAIL diagnostics [$src]: seed=$seed_rc boot=$boot_rc" >&2
         diff -u "$expected" "$actual" >&2 || true
         exit 1
     fi
@@ -568,12 +580,12 @@ if [ "$HOST_OS" = "Darwin" ]; then
         "examples/ffi-objc/objc-property-copy-object.sx"; do
         rid="$(printf '%s' "$rel" | tr '/.-' '___')"
         SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build "$rel" -o "$work/boot_run_${rid}" >/dev/null
-        "$SX_BIN" build "$rel" -o "$work/zig_run_${rid}" >/dev/null
+        "$SX_BIN" build "$rel" -o "$work/seed_run_${rid}" >/dev/null
         "$work/boot_run_${rid}" > "$work/boot_run_${rid}.out"
-        "$work/zig_run_${rid}" > "$work/zig_run_${rid}.out"
-        if ! cmp -s "$work/zig_run_${rid}.out" "$work/boot_run_${rid}.out"; then
-            echo "FAIL sx-boot Darwin Obj-C run ($rel): stdout mismatch vs Zig" >&2
-            diff -u "$work/zig_run_${rid}.out" "$work/boot_run_${rid}.out" >&2 || true
+        "$work/seed_run_${rid}" > "$work/seed_run_${rid}.out"
+        if ! cmp -s "$work/seed_run_${rid}.out" "$work/boot_run_${rid}.out"; then
+            echo "FAIL sx-boot Darwin Obj-C run ($rel): stdout mismatch vs SX seed" >&2
+            diff -u "$work/seed_run_${rid}.out" "$work/boot_run_${rid}.out" >&2 || true
             exit 1
         fi
         boot_ffi_ok=$((boot_ffi_ok + 1))
@@ -631,7 +643,7 @@ for spec in \
 done
 echo "llvm_parity [cross-target sx-llvm matrix -O0/-O2]: ${matrix_ok}/${matrix_ok} IR codegen OK"
 
-# sx-llvm emits the JNI slots and the Obj-C selector constructor that the Zig backend emits.
+# sx-llvm emits the JNI slots and the Obj-C selector constructor that the SX seed backend emits.
 ffi_facts() {
     grep -oE '@SX_JNI_[A-Za-z0-9_]+|getelementptr inbounds ptr, ptr %[^,]+, i32 [0-9]+|ptr @__sx_objc_selector_init|^define internal void @__sx_objc_selector_init\(\)|call void @__sx_objc_selector_init\(\)|call ptr @sel_registerName' "$1" |
         sed -E 's/ptr %[^,]+,/ptr,/' | LC_ALL=C sort
@@ -641,17 +653,17 @@ for rel in ffi-jni/1408-ffi-jni-call-09-static.sx ffi-objc/1328-ffi-objc-call-02
     cid="ffi_$(printf '%s' "$rel" | tr '/.-' '___')"
     "$SX_BIN" ir-bin --target aarch64-apple-macos "examples/$rel" -o "$work/${cid}.sir" >/dev/null
     "$work/sx-llvm" --target aarch64-apple-macos "$work/${cid}.sir" -o "$work/${cid}.sx.ll"
-    "$SX_BIN" ir --opt 0 --target aarch64-apple-macos "examples/$rel" > "$work/${cid}.zig.ll"
-    want="$(ffi_facts "$work/${cid}.zig.ll")"
+    "$SX_BIN" ir --opt 0 --target aarch64-apple-macos "examples/$rel" > "$work/${cid}.seed.ll"
+    want="$(ffi_facts "$work/${cid}.seed.ll")"
     got="$(ffi_facts "$work/${cid}.sx.ll")"
     if [ -z "$want" ] || [ "$got" != "$want" ]; then
-        echo "FAIL ffi/$rel: sx-llvm FFI emission differs from the Zig backend" >&2
+        echo "FAIL ffi/$rel: sx-llvm FFI emission differs from the SX seed backend" >&2
         diff <(printf '%s\n' "$want") <(printf '%s\n' "$got") >&2 || true
         exit 1
     fi
     ffi_ok=$((ffi_ok + 1))
 done
-echo "llvm_parity [Obj-C/JNI emission vs Zig backend]: ${ffi_ok}/${ffi_ok} OK"
+echo "llvm_parity [Obj-C/JNI emission vs SX seed backend]: ${ffi_ok}/${ffi_ok} OK"
 
 # Freestanding failable main returns 1 without the trace runtime.
 cat > "$work/freestanding_fail_main.sx" << 'EOF'
@@ -1060,54 +1072,54 @@ check_reject "bad-features-sign" "invalid feature entry in --features" --feature
 
 echo "llvm_parity [negative rejection]: ${reject_ok}/${reject_ok} checks OK"
 
-# Zig SIR FuncRec bits 5 and 6 (@intrinsic and @cpu.enable) through sx ir-bin -> sx-llvm.
+# SX seed SIR FuncRec bits 5 and 6 (@intrinsic and @cpu.enable) through sx ir-bin -> sx-llvm.
 sir_cpu_ok=0
-"$SX_BIN" ir-bin --target x86_64-linux examples/std/every-x86-intrinsic-of-std-arch-compiles-and-agrees-with-software.sx -o "$work/zig_x86_intr.sir" >/dev/null
-"$work/sx-llvm" --target x86_64-linux "$work/zig_x86_intr.sir" -o "$work/zig_x86_intr.ll"
-if ! grep -q '^define internal <2 x i64> @__sx_intrinsic\.llvm\.x86\.pclmulqdq\.2_1(<2 x i64> %p0, <2 x i64> %p1) nounwind "target-features"="+pclmul" {' "$work/zig_x86_intr.ll" || \
-   ! grep -q 'call <2 x i64> @llvm\.x86\.pclmulqdq(<2 x i64> %p0, <2 x i64> %p1, i8 1)' "$work/zig_x86_intr.ll" || \
-   ! grep -q '^define internal i64 @sx\.[0-9]*\.clmul(.*) nounwind "frame-pointer"="all" "target-features"="+pclmul" {' "$work/zig_x86_intr.ll" || \
-   ! grep -q '^define internal i32 @__sx_intrinsic\.llvm\.x86\.sse42\.crc32\.32\.8(i32 %p0, i8 %p1) nounwind "target-features"="+crc32" {' "$work/zig_x86_intr.ll" || \
-   ! grep -q '^define internal \[4 x i64\] @sx\.[0-9]*\.crc32c(.*) nounwind "frame-pointer"="all" "target-features"="+crc32" {' "$work/zig_x86_intr.ll"; then
+"$SX_BIN" ir-bin --target x86_64-linux examples/std/every-x86-intrinsic-of-std-arch-compiles-and-agrees-with-software.sx -o "$work/seed_x86_intr.sir" >/dev/null
+"$work/sx-llvm" --target x86_64-linux "$work/seed_x86_intr.sir" -o "$work/seed_x86_intr.ll"
+if ! grep -q '^define internal <2 x i64> @__sx_intrinsic\.llvm\.x86\.pclmulqdq\.2_1(<2 x i64> %p0, <2 x i64> %p1) nounwind "target-features"="+pclmul" {' "$work/seed_x86_intr.ll" || \
+   ! grep -q 'call <2 x i64> @llvm\.x86\.pclmulqdq(<2 x i64> %p0, <2 x i64> %p1, i8 1)' "$work/seed_x86_intr.ll" || \
+   ! grep -q '^define internal i64 @sx\.[0-9]*\.clmul__[0-9][0-9]*(.*) nounwind "frame-pointer"="all" "target-features"="+pclmul" {' "$work/seed_x86_intr.ll" || \
+   ! grep -q '^define internal i32 @__sx_intrinsic\.llvm\.x86\.sse42\.crc32\.32\.8(i32 %p0, i8 %p1) nounwind "target-features"="+crc32" {' "$work/seed_x86_intr.ll" || \
+   ! grep -q '^define internal \[4 x i64\] @sx\.[0-9]*\.crc32c__[0-9][0-9]*(.*) nounwind "frame-pointer"="all" "target-features"="+crc32" {' "$work/seed_x86_intr.ll"; then
     echo "FAIL sir-bits/x86-intr: missing @intrinsic wrapper or @cpu.enable target-features" >&2
     exit 1
 fi
-[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/zig_x86_intr.ll"
-"$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O0 -c "$work/zig_x86_intr.ll" -o /dev/null
-"$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O2 -c "$work/zig_x86_intr.ll" -o /dev/null
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/seed_x86_intr.ll"
+"$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O0 -c "$work/seed_x86_intr.ll" -o /dev/null
+"$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O2 -c "$work/seed_x86_intr.ll" -o /dev/null
 sir_cpu_ok=$((sir_cpu_ok + 1))
 
-"$SX_BIN" ir-bin --target aarch64-linux examples/std/every-aarch64-intrinsic-of-std-arch-compiles-and-agrees-with-software.sx -o "$work/zig_a64_intr.sir" >/dev/null
-"$work/sx-llvm" --target aarch64-linux "$work/zig_a64_intr.sir" -o "$work/zig_a64_intr.ll"
-if ! grep -q '^define internal i32 @__sx_intrinsic\.llvm\.aarch64\.crc32b(i32 %p0, i32 %p1) nounwind "target-features"="+crc" {' "$work/zig_a64_intr.ll" || \
-   ! grep -q '^define internal <16 x i8> @__sx_intrinsic\.llvm\.aarch64\.neon\.pmull64(i64 %p0, i64 %p1) nounwind "target-features"="+aes" {' "$work/zig_a64_intr.ll" || \
-   ! grep -q '^define internal i8 @sx\.[0-9]*\.pmullLow(.*) nounwind "frame-pointer"="all" "target-features"="+aes" {' "$work/zig_a64_intr.ll"; then
+"$SX_BIN" ir-bin --target aarch64-linux examples/std/every-aarch64-intrinsic-of-std-arch-compiles-and-agrees-with-software.sx -o "$work/seed_a64_intr.sir" >/dev/null
+"$work/sx-llvm" --target aarch64-linux "$work/seed_a64_intr.sir" -o "$work/seed_a64_intr.ll"
+if ! grep -q '^define internal i32 @__sx_intrinsic\.llvm\.aarch64\.crc32b(i32 %p0, i32 %p1) nounwind "target-features"="+crc" {' "$work/seed_a64_intr.ll" || \
+   ! grep -q '^define internal <16 x i8> @__sx_intrinsic\.llvm\.aarch64\.neon\.pmull64(i64 %p0, i64 %p1) nounwind "target-features"="+aes" {' "$work/seed_a64_intr.ll" || \
+   ! grep -q '^define internal i8 @sx\.[0-9]*\.pmullLow__[0-9][0-9]*(.*) nounwind "frame-pointer"="all" "target-features"="+aes" {' "$work/seed_a64_intr.ll"; then
     echo "FAIL sir-bits/aarch64-intr: missing @intrinsic wrapper or @cpu.enable target-features" >&2
     exit 1
 fi
-[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/zig_a64_intr.ll"
-"$CLANG" -Wno-override-module -target aarch64-unknown-linux-gnu -O0 -c "$work/zig_a64_intr.ll" -o /dev/null
-"$CLANG" -Wno-override-module -target aarch64-unknown-linux-gnu -O2 -c "$work/zig_a64_intr.ll" -o /dev/null
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/seed_a64_intr.ll"
+"$CLANG" -Wno-override-module -target aarch64-unknown-linux-gnu -O0 -c "$work/seed_a64_intr.ll" -o /dev/null
+"$CLANG" -Wno-override-module -target aarch64-unknown-linux-gnu -O2 -c "$work/seed_a64_intr.ll" -o /dev/null
 sir_cpu_ok=$((sir_cpu_ok + 1))
 
 wide_vec_sir="$work/x86_64_linux_vectors_a_wide_vector_crosses_a_call_into_a_cpu_enable_function_sx.sir"
-"$work/sx-llvm" --target x86_64-linux "$wide_vec_sir" -o "$work/zig_wide_vec.ll"
-if ! grep -q '^define internal void @sx\.[0-9]*\.sum(ptr sret(<8 x i32>) %sret, .*) nounwind "frame-pointer"="all" "target-features"="+avx2" {' "$work/zig_wide_vec.ll" || \
-   ! grep -q '^define internal void @sx\.[0-9]*\.twice(ptr sret({ <8 x i32>, i64 }) %sret, .*) nounwind "frame-pointer"="all" "target-features"="+avx2" {' "$work/zig_wide_vec.ll"; then
+"$work/sx-llvm" --target x86_64-linux "$wide_vec_sir" -o "$work/seed_wide_vec.ll"
+if ! grep -q '^define internal void @sx\.[0-9]*\.sum__[0-9][0-9]*(ptr sret(<8 x i32>) %sret, .*) nounwind "frame-pointer"="all" "target-features"="+avx2" {' "$work/seed_wide_vec.ll" || \
+   ! grep -q '^define internal void @sx\.[0-9]*\.twice__[0-9][0-9]*(ptr sret({ <8 x i32>, i64 }) %sret, .*) nounwind "frame-pointer"="all" "target-features"="+avx2" {' "$work/seed_wide_vec.ll"; then
     echo "FAIL sir-bits/wide-vec: missing @cpu.enable +avx2 on baseline x86_64" >&2
     exit 1
 fi
-[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/zig_wide_vec.ll"
+[ -n "$OPT" ] && "$OPT" --passes=verify -disable-output "$work/seed_wide_vec.ll"
 sir_cpu_ok=$((sir_cpu_ok + 1))
-echo "llvm_parity [Zig SIR FuncRec bits 5 & 6]: ${sir_cpu_ok}/${sir_cpu_ok} OK"
+echo "llvm_parity [SX seed SIR FuncRec bits 5 & 6]: ${sir_cpu_ok}/${sir_cpu_ok} OK"
 
 # --cpu and --features attribute formatting and deduplicated target-features merging.
 cpu_feat_ok=0
-"$work/sx-llvm" --target x86_64-linux --cpu x86-64-v3 --features "+avx,+pclmul" "$work/zig_x86_intr.sir" -o "$work/cpu_feat_merge.ll"
+"$work/sx-llvm" --target x86_64-linux --cpu x86-64-v3 --features "+avx,+pclmul" "$work/seed_x86_intr.sir" -o "$work/cpu_feat_merge.ll"
 check_define_attrs "cpu+features" "$work/cpu_feat_merge.ll" '"target-cpu"="x86-64-v3","target-features"="+avx,+pclmul' ""
 if ! grep -q '^define internal <2 x i64> @__sx_intrinsic\.llvm\.x86\.pclmulqdq\.2_1(.*) nounwind "target-cpu"="x86-64-v3" "target-features"="+avx,+pclmul" {' "$work/cpu_feat_merge.ll" || \
-   ! grep -q '^define internal i64 @sx\.[0-9]*\.clmul(.*) nounwind "frame-pointer"="all" "target-cpu"="x86-64-v3" "target-features"="+avx,+pclmul" {' "$work/cpu_feat_merge.ll" || \
-   ! grep -q '^define internal \[4 x i64\] @sx\.[0-9]*\.crc32c(.*) nounwind "frame-pointer"="all" "target-cpu"="x86-64-v3" "target-features"="+avx,+pclmul,+crc32" {' "$work/cpu_feat_merge.ll"; then
+   ! grep -q '^define internal i64 @sx\.[0-9]*\.clmul__[0-9][0-9]*(.*) nounwind "frame-pointer"="all" "target-cpu"="x86-64-v3" "target-features"="+avx,+pclmul" {' "$work/cpu_feat_merge.ll" || \
+   ! grep -q '^define internal \[4 x i64\] @sx\.[0-9]*\.crc32c__[0-9][0-9]*(.*) nounwind "frame-pointer"="all" "target-cpu"="x86-64-v3" "target-features"="+avx,+pclmul,+crc32" {' "$work/cpu_feat_merge.ll"; then
     echo "FAIL cpu-features/merge: unexpected merged target-cpu/target-features attributes" >&2
     exit 1
 fi
@@ -1116,10 +1128,10 @@ fi
 "$CLANG" -Wno-override-module -target x86_64-unknown-linux-gnu -O2 -c "$work/cpu_feat_merge.ll" -o /dev/null
 cpu_feat_ok=$((cpu_feat_ok + 1))
 
-"$work/sx-llvm" --target x86_64-linux --features "+avx,-pclmul" "$work/zig_x86_intr.sir" -o "$work/cpu_feat_override.ll"
+"$work/sx-llvm" --target x86_64-linux --features "+avx,-pclmul" "$work/seed_x86_intr.sir" -o "$work/cpu_feat_override.ll"
 if grep -q '"target-cpu"' "$work/cpu_feat_override.ll" || \
    ! grep -q '^define i32 @main() nounwind "frame-pointer"="all" "target-features"="+avx,-pclmul" {' "$work/cpu_feat_override.ll" || \
-   ! grep -q '^define internal i64 @sx\.[0-9]*\.clmul(.*) nounwind "frame-pointer"="all" "target-features"="+avx,-pclmul,+pclmul" {' "$work/cpu_feat_override.ll"; then
+   ! grep -q '^define internal i64 @sx\.[0-9]*\.clmul__[0-9][0-9]*(.*) nounwind "frame-pointer"="all" "target-features"="+avx,-pclmul,+pclmul" {' "$work/cpu_feat_override.ll"; then
     echo "FAIL cpu-features/override: expected target-features=\"+avx,-pclmul,+pclmul\" on clmul" >&2
     exit 1
 fi
@@ -1129,7 +1141,7 @@ fi
 cpu_feat_ok=$((cpu_feat_ok + 1))
 
 "$work/sx-llvm" --target x86_64-linux --cpu x86-64-v3 "$wide_vec_sir" -o "$work/wide_vec_v3.ll"
-if ! grep -q '^define internal <8 x i32> @sx\.[0-9]*\.sum(ptr %p0, <8 x i32> %p1, <8 x i32> %p2) nounwind "frame-pointer"="all" "target-cpu"="x86-64-v3" "target-features"="+avx2" {' "$work/wide_vec_v3.ll"; then
+if ! grep -q '^define internal <8 x i32> @sx\.[0-9]*\.sum__[0-9][0-9]*(ptr %p0, <8 x i32> %p1, <8 x i32> %p2) nounwind "frame-pointer"="all" "target-cpu"="x86-64-v3" "target-features"="+avx2" {' "$work/wide_vec_v3.ll"; then
     echo "FAIL cpu-features/wide-vec-v3: expected direct YMM passing and target-cpu=x86-64-v3" >&2
     exit 1
 fi
@@ -1139,7 +1151,7 @@ fi
 cpu_feat_ok=$((cpu_feat_ok + 1))
 
 "$work/sx-llvm" --target x86_64-linux --cpu haswell "$wide_vec_sir" -o "$work/wide_vec_haswell.ll"
-if ! grep -q '^define internal <8 x i32> @sx\.[0-9]*\.sum(ptr %p0, <8 x i32> %p1, <8 x i32> %p2) nounwind "frame-pointer"="all" "target-cpu"="haswell" "target-features"="+avx2" {' "$work/wide_vec_haswell.ll"; then
+if ! grep -q '^define internal <8 x i32> @sx\.[0-9]*\.sum__[0-9][0-9]*(ptr %p0, <8 x i32> %p1, <8 x i32> %p2) nounwind "frame-pointer"="all" "target-cpu"="haswell" "target-features"="+avx2" {' "$work/wide_vec_haswell.ll"; then
     echo "FAIL cpu-features/wide-vec-haswell: expected direct YMM passing and target-cpu=haswell" >&2
     exit 1
 fi
@@ -1149,7 +1161,7 @@ fi
 cpu_feat_ok=$((cpu_feat_ok + 1))
 
 "$work/sx-llvm" --target x86_64-linux --cpu x86-64-v2 --features "+avx2,-avx" "$wide_vec_sir" -o "$work/wide_vec_reorder.ll"
-if ! grep -q '^define internal void @sx\.[0-9]*\.sum(ptr sret(<8 x i32>) %sret, .*) nounwind "frame-pointer"="all" "target-cpu"="x86-64-v2" "target-features"="-avx,+avx2" {' "$work/wide_vec_reorder.ll"; then
+if ! grep -q '^define internal void @sx\.[0-9]*\.sum__[0-9][0-9]*(ptr sret(<8 x i32>) %sret, .*) nounwind "frame-pointer"="all" "target-cpu"="x86-64-v2" "target-features"="-avx,+avx2" {' "$work/wide_vec_reorder.ll"; then
     echo "FAIL cpu-features/wide-vec-reorder: expected target-features=\"-avx,+avx2\" on sum" >&2
     exit 1
 fi
@@ -1160,7 +1172,7 @@ cpu_feat_ok=$((cpu_feat_ok + 1))
 
 "$work/sx-llvm" --target x86_64-linux --cpu x86-64-v2 --features "+avx2,-avx,+avx" "$wide_vec_sir" -o "$work/wide_vec_dep_disable.ll"
 if ! grep -q '^define i32 @main() nounwind "frame-pointer"="all" "target-cpu"="x86-64-v2" "target-features"="+avx2,-avx,+avx" {' "$work/wide_vec_dep_disable.ll" || \
-   ! grep -q '^define internal <8 x i32> @sx\.[0-9]*\.sum(ptr %p0, <8 x i32> %p1, <8 x i32> %p2) nounwind "frame-pointer"="all" "target-cpu"="x86-64-v2" "target-features"="-avx,+avx,+avx2" {' "$work/wide_vec_dep_disable.ll"; then
+   ! grep -q '^define internal <8 x i32> @sx\.[0-9]*\.sum__[0-9][0-9]*(ptr %p0, <8 x i32> %p1, <8 x i32> %p2) nounwind "frame-pointer"="all" "target-cpu"="x86-64-v2" "target-features"="-avx,+avx,+avx2" {' "$work/wide_vec_dep_disable.ll"; then
     echo "FAIL cpu-features/wide-vec-dep-disable: expected +avx2,-avx,+avx on main and -avx,+avx,+avx2 on sum" >&2
     exit 1
 fi
@@ -1171,7 +1183,7 @@ cpu_feat_ok=$((cpu_feat_ok + 1))
 
 "$work/sx-llvm" --target x86_64-linux --cpu haswell --features "-sse2" "$wide_vec_sir" -o "$work/wide_vec_no_sse2.ll"
 awk '/^define i32 @main\(/,/^\}/' "$work/wide_vec_no_sse2.ll" > "$work/wide_vec_no_sse2_main.ll"
-if ! grep -q '^define internal void @sx\.[0-9]*\.sum(ptr sret(<8 x i32>) %sret, .*) nounwind "frame-pointer"="all" "target-cpu"="haswell" "target-features"="-sse2,+avx2" {' "$work/wide_vec_no_sse2.ll" || \
+if ! grep -q '^define internal void @sx\.[0-9]*\.sum__[0-9][0-9]*(ptr sret(<8 x i32>) %sret, .*) nounwind "frame-pointer"="all" "target-cpu"="haswell" "target-features"="-sse2,+avx2" {' "$work/wide_vec_no_sse2.ll" || \
    grep -q 'br i1 true' "$work/wide_vec_no_sse2_main.ll" || \
    ! grep -q 'call i64 @__sx_cpu_probe()' "$work/wide_vec_no_sse2_main.ll"; then
     echo "FAIL cpu-features/wide-vec-no-sse2: expected sret(<8 x i32>) on sum and runtime probe without br i1 true in main" >&2
@@ -1346,17 +1358,17 @@ for rel in \
     exp_base="$(basename "$rel" .sx)"
     exp_exit="$(tr -d '[:space:]' < "$exp_dir/${exp_base}.exit")"
     set +e
-    "$SX_BIN" run "examples/$rel" > "$work/tr_zig_${tid}.out" 2> "$work/tr_zig_${tid}.err"
+    "$SX_BIN" run "examples/$rel" > "$work/tr_seed_${tid}.out" 2> "$work/tr_seed_${tid}.err"
     zrc=$?
     CLANG="$CLANG" SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" run --backend llvm "examples/$rel" > "$work/tr_boot_${tid}.out" 2> "$work/tr_boot_${tid}.err"
     brc=$?
     set -e
     if [ "$zrc" -ne "$brc" ] || [ "$brc" -ne "$exp_exit" ] || \
-       ! cmp -s "$work/tr_zig_${tid}.out" "$work/tr_boot_${tid}.out" || \
-       ! cmp -s "$work/tr_zig_${tid}.err" "$work/tr_boot_${tid}.err" || \
+       ! cmp -s "$work/tr_seed_${tid}.out" "$work/tr_boot_${tid}.out" || \
+       ! cmp -s "$work/tr_seed_${tid}.err" "$work/tr_boot_${tid}.err" || \
        [ "$(cat "$work/tr_boot_${tid}.out")" != "$(cat "$exp_dir/${exp_base}.stdout")" ] || \
        [ "$(cat "$work/tr_boot_${tid}.err")" != "$(cat "$exp_dir/${exp_base}.stderr")" ]; then
-        echo "FAIL dwarf/trace-parity/$rel: rc zig=$zrc boot=$brc expected=$exp_exit" >&2
+        echo "FAIL dwarf/trace-parity/$rel: rc seed=$zrc boot=$brc expected=$exp_exit" >&2
         diff -u "$exp_dir/${exp_base}.stdout" "$work/tr_boot_${tid}.out" >&2 || true
         diff -u "$exp_dir/${exp_base}.stderr" "$work/tr_boot_${tid}.err" >&2 || true
         exit 1
@@ -1392,16 +1404,16 @@ main :: () -> i64 {
 }
 EOF
 set +e
-"$SX_BIN" run "$work/comptime_trace_swap_probe.sx" > "$work/ct_swap_zig.out" 2> "$work/ct_swap_zig.err"
+"$SX_BIN" run "$work/comptime_trace_swap_probe.sx" > "$work/ct_swap_seed.out" 2> "$work/ct_swap_seed.err"
 ct_zrc=$?
 CLANG="$CLANG" SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" run --backend llvm "$work/comptime_trace_swap_probe.sx" > "$work/ct_swap_boot.out" 2> "$work/ct_swap_boot.err"
 ct_brc=$?
 set -e
 if [ "$ct_zrc" -ne 0 ] || [ "$ct_brc" -ne 0 ] || \
    [ "$(cat "$work/ct_swap_boot.out")" != "42" ] || \
-   ! cmp -s "$work/ct_swap_zig.out" "$work/ct_swap_boot.out" || \
-   ! cmp -s "$work/ct_swap_zig.err" "$work/ct_swap_boot.err"; then
-    echo "FAIL dwarf/comptime-trace-swap: rc zig=$ct_zrc boot=$ct_brc" >&2
+   ! cmp -s "$work/ct_swap_seed.out" "$work/ct_swap_boot.out" || \
+   ! cmp -s "$work/ct_swap_seed.err" "$work/ct_swap_boot.err"; then
+    echo "FAIL dwarf/comptime-trace-swap: rc seed=$ct_zrc boot=$ct_brc" >&2
     cat "$work/ct_swap_boot.out" "$work/ct_swap_boot.err" >&2 || true
     exit 1
 fi
@@ -1690,20 +1702,20 @@ for src in \
     examples/comptime/a-union-that-run-returns-leaves-compile-time-at-the-compiler-width.sx \
     "$work/boot_rt_checks.sx"; do
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
-    SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/rt_zig_${rid}" >/dev/null
+    SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/rt_seed_${rid}" >/dev/null
     SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --no-cache "$src" -o "$work/rt_boot_${rid}" >/dev/null
     zrc=0
-    zout="$("$work/rt_zig_${rid}")" || zrc=$?
+    zout="$("$work/rt_seed_${rid}")" || zrc=$?
     brc=0
     bout="$("$work/rt_boot_${rid}")" || brc=$?
     if [ "$zout" != "$bout" ] || [ "$zrc" != "$brc" ]; then
-        echo "FAIL sx-boot runtime parity [$src]: zig=$zout (exit $zrc) boot=$bout (exit $brc)" >&2
+        echo "FAIL sx-boot runtime parity [$src]: seed=$zout (exit $zrc) boot=$bout (exit $brc)" >&2
         exit 1
     fi
     rt_ok=$((rt_ok + 1))
 done
 
-# The reference accepts only the inline literal as a compile-time union argument.
+# Check every form of the compile-time union argument against its expected result.
 cat > "$work/union_argument.sx" <<'EOF'
 @import "modules/std.sx";
 
@@ -1733,15 +1745,15 @@ SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --no-cache "$work/union_arg
 diff -u <(printf '7\n7\n7\n7\n') "$work/union_argument.out"
 rt_ok=$((rt_ok + 1))
 
-# A warning renders as the Zig compiler renders it.
+# Compare warning output across SX generations.
 for src in \
     examples/errors/receiver-channel-of-a-narrowed-copy-comes-from-the-payload.sx \
     examples/optionals/force-unwrap-of-a-narrowed-binding-initializing-an-inferred-declaration-warns.sx; do
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
-    SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/warn_zig_${rid}" 2> "$work/warn_zig_${rid}.err" >/dev/null
+    SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build "$src" -o "$work/warn_seed_${rid}" 2> "$work/warn_seed_${rid}.err" >/dev/null
     SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --no-cache "$src" -o "$work/warn_boot_${rid}" 2> "$work/warn_boot_${rid}.err" >/dev/null
-    if ! diff -u <(grep -v '^compiled: ' "$work/warn_zig_${rid}.err") <(grep -v '^compiled: ' "$work/warn_boot_${rid}.err") >&2; then
-        echo "FAIL sx-boot warning parity [$src]: stderr differs from Zig" >&2
+    if ! diff -u <(grep -v '^compiled: ' "$work/warn_seed_${rid}.err") <(grep -v '^compiled: ' "$work/warn_boot_${rid}.err") >&2; then
+        echo "FAIL sx-boot warning parity [$src]: stderr differs from SX seed" >&2
         exit 1
     fi
     rt_ok=$((rt_ok + 1))
@@ -1819,19 +1831,19 @@ done
 
 # sx-boot refuses an @int width outside 1 to 64 and a signedness other than
 # `.signed` or `.unsigned`, in a type and in compile-time evaluation, with the
-# first diagnostic of the Zig compiler.
+# diagnostics of the SX seed.
 for src in \
     examples/diagnostics/a-128-bit-integer-type-is-a-compile-error.sx \
     examples/diagnostics/an-int-width-of-257-is-not-a-1-bit-integer.sx \
     examples/diagnostics/an-int-width-out-of-range-under-run-is-a-compile-error.sx \
     examples/diagnostics/an-int-signedness-other-than-signed-or-unsigned-is-a-compile-error.sx \
     examples/diagnostics/an-int-signedness-under-run-that-is-not-a-choice-is-a-compile-error.sx; do
-    check_diagnostic "$src" first
+    check_diagnostic "$src"
     rt_ok=$((rt_ok + 1))
 done
 
 # The output of the build, the output of the program and its exit status match
-# the Zig compiler.
+# the SX seed.
 for src in \
     examples/comptime/0647-comptime-pointee-reflection.sx \
     examples/comptime/an-index-through-a-pointer-to-a-string-byte-at-compile-time-reads-a-later-byte.sx \
@@ -1861,8 +1873,8 @@ for src in \
     examples/comptime/format-at-compile-time-writes-fixed-grouped-and-percent-numbers.sx \
     examples/errors/a-try-argument-binds-a-generic-parameter-to-the-value-type-of-the-call.sx; do
     rid="stage_$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
-    for comp in zig boot; do
-        if [ "$comp" = "zig" ]; then
+    for comp in seed boot; do
+        if [ "$comp" = "seed" ]; then
             build_cmd=("$SX_BIN" build --opt 0)
         else
             build_cmd=("$work/sx-boot" build --no-cache --opt 0)
@@ -1877,9 +1889,9 @@ for src in \
         set -e
     done
     for part in build out err rc; do
-        if ! cmp -s "$work/${rid}_zig.$part" "$work/${rid}_boot.$part"; then
-            echo "FAIL compile-time parity [$src]: $part differs from Zig" >&2
-            diff -u "$work/${rid}_zig.$part" "$work/${rid}_boot.$part" >&2 || true
+        if ! cmp -s "$work/${rid}_seed.$part" "$work/${rid}_boot.$part"; then
+            echo "FAIL compile-time parity [$src]: $part differs from SX seed" >&2
+            diff -u "$work/${rid}_seed.$part" "$work/${rid}_boot.$part" >&2 || true
             exit 1
         fi
     done
@@ -1896,8 +1908,8 @@ for src in \
     want_out="$(cat "examples/comptime/expected/${base}.stdout")"
     want_err="$(cat "examples/comptime/expected/${base}.stderr")"
     want_rc="$(cat "examples/comptime/expected/${base}.exit")"
-    for comp in zig boot; do
-        if [ "$comp" = "zig" ]; then
+    for comp in seed boot; do
+        if [ "$comp" = "seed" ]; then
             SX_STDLIB_PATH="$ROOT/library" "$SX_BIN" build --opt 0 "$src" -o "$work/host_${comp}_${rid}" >/dev/null
         else
             SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --no-cache --opt 0 "$src" -o "$work/host_${comp}_${rid}" >/dev/null
@@ -1915,8 +1927,8 @@ for src in \
     rt_ok=$((rt_ok + 1))
 done
 for spec in \
-    "examples/comptime/a-run-that-passes-a-float-to-a-c-function-fails.sx|comptime extern call \`printf\`: argument 2 has no host form" \
-    "examples/diagnostics/2178-diagnostics-body-local-run-execution-bail.sx|symbol \`no_such_sx_comptime_sym\` not found via dlsym"; do
+    "examples/comptime/a-run-that-passes-a-float-to-a-c-function-fails.sx|comptime extern call: float arg not supported (host_ffi has no float trampoline)" \
+    "examples/diagnostics/2178-diagnostics-body-local-run-execution-bail.sx|comptime extern call: symbol not found via dlsym"; do
     IFS='|' read -r src want <<< "$spec"
     rid="$(printf '%s' "$(basename "$src" .sx)" | tr '/.-' '___')"
     if SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --no-cache "$src" -o "$work/host_bad_${rid}" 2> "$work/host_bad_${rid}.err"; then
@@ -1939,7 +1951,7 @@ if [ "$HOST_OS" = "Linux" ]; then
         echo "FAIL host call [$src]: the static compiler built it" >&2
         exit 1
     fi
-    if ! grep -qF 'symbol `openat` not found via dlsym' "$work/host_static.err"; then
+    if ! grep -qF 'comptime extern call: symbol not found via dlsym' "$work/host_static.err"; then
         echo "FAIL host call [$src]: static compiler: $(cat "$work/host_static.err")" >&2
         exit 1
     fi
@@ -1994,7 +2006,7 @@ SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --target aarch64-none exa
 rt_ok=$((rt_ok + 1))
 echo "llvm_parity [sx-boot runtime and emit-ll checks]: ${rt_ok}/${rt_ok} OK"
 
-# Global asm, @section and @align through Zig SIR -> sx-llvm and through sx-boot, against the Zig backend.
+# Global asm, @section and @align through SX seed SIR -> sx-llvm and through sx-boot, against the SX seed backend.
 placement_facts() {
     {
         grep -E '^module asm ' "$1" || true
@@ -2012,19 +2024,19 @@ for spec in \
     "x86_64-linux|platform/align-and-section-place-boot-storage-and-code.sx"; do
     IFS='|' read -r p_tgt rel <<< "$spec"
     pid="place_$(printf '%s' "$rel" | tr '/.-' '___')"
-    "$SX_BIN" ir --opt 0 --target "$p_tgt" "examples/$rel" > "$work/${pid}.zig.ll"
+    "$SX_BIN" ir --opt 0 --target "$p_tgt" "examples/$rel" > "$work/${pid}.seed.ll"
     "$SX_BIN" ir-bin --target "$p_tgt" "examples/$rel" -o "$work/${pid}.sir" >/dev/null
     "$work/sx-llvm" --target "$p_tgt" "$work/${pid}.sir" -o "$work/${pid}.sx.ll"
     SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll --target "$p_tgt" "examples/$rel" -o "$work/${pid}.boot.ll"
-    want="$(placement_facts "$work/${pid}.zig.ll")"
+    want="$(placement_facts "$work/${pid}.seed.ll")"
     if [ -z "$want" ]; then
-        echo "FAIL placement/$rel: the Zig backend emits no module asm, section or align" >&2
+        echo "FAIL placement/$rel: the SX seed backend emits no module asm, section or align" >&2
         exit 1
     fi
     for side in sx boot; do
         got="$(placement_facts "$work/${pid}.${side}.ll")"
         if [ "$got" != "$want" ]; then
-            echo "FAIL placement/$rel: $side module asm, section, align or @llvm.used differ from the Zig backend" >&2
+            echo "FAIL placement/$rel: $side module asm, section, align or @llvm.used differ from the SX seed backend" >&2
             diff <(printf '%s\n' "$want") <(printf '%s\n' "$got") >&2 || true
             exit 1
         fi
@@ -2045,16 +2057,16 @@ elif [ "$HOST_OS" = "Linux" ] && [ "$HOST_ARCH" = "x86_64" ]; then
 fi
 for rel in ${place_runs[@]+"${place_runs[@]}"}; do
     pid="place_run_$(printf '%s' "$rel" | tr '/.-' '___')"
-    "$SX_BIN" build "examples/$rel" -o "$work/${pid}.zig" >/dev/null
+    "$SX_BIN" build "examples/$rel" -o "$work/${pid}.seed" >/dev/null
     SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" build --no-cache "examples/$rel" -o "$work/${pid}.boot" >/dev/null
     set +e
-    zout="$("$work/${pid}.zig")"
+    zout="$("$work/${pid}.seed")"
     zrc=$?
     bout="$("$work/${pid}.boot")"
     brc=$?
     set -e
     if [ "$zrc" -ne "$brc" ] || [ "$zout" != "$bout" ]; then
-        echo "FAIL placement run/$rel: zig rc=$zrc out=$zout, boot rc=$brc out=$bout" >&2
+        echo "FAIL placement run/$rel: seed rc=$zrc out=$zout, boot rc=$brc out=$bout" >&2
         exit 1
     fi
     place_ok=$((place_ok + 1))
@@ -2064,40 +2076,39 @@ set +e
 comptime_asm_out="$(SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll examples/platform/1654-platform-asm-global-comptime-call.sx -o "$work/place_1654.ll" 2>&1)"
 comptime_asm_rc=$?
 set -e
-if [ "$comptime_asm_rc" -eq 0 ] || [[ "$comptime_asm_out" != *'comptime extern call: symbol `my_add` not found via dlsym'* ]]; then
+if [ "$comptime_asm_rc" -eq 0 ] || [[ "$comptime_asm_out" != *'comptime extern call: symbol not found via dlsym'* ]]; then
     echo "FAIL placement/1654: sx-boot accepts a @run call of a global asm symbol: rc=$comptime_asm_rc out=$comptime_asm_out" >&2
     exit 1
 fi
 place_ok=$((place_ok + 1))
 
-# sx-boot prints a section error as one `path:line:col: error:` line, and a
-# section warning with the excerpt of the Zig reference.
+# Derive both driver and standalone LLVM diagnostics from the snapshots.
 for spec in \
-    "macos|examples/diagnostics/an-apple-target-names-a-section-segment-comma-section.sx|line" \
-    "|examples/platform/section-item-nothing-exports-or-uses-is-dropped-with-a-warning.sx|excerpt"; do
-    IFS='|' read -r d_tgt d_src d_form <<< "$spec"
+    "macos|examples/diagnostics/an-apple-target-names-a-section-segment-comma-section.sx" \
+    "|examples/platform/section-item-nothing-exports-or-uses-is-dropped-with-a-warning.sx"; do
+    IFS='|' read -r d_tgt d_src <<< "$spec"
     d_args=()
     [ -n "$d_tgt" ] && d_args=(--target "$d_tgt")
-    set +e
-    zig_err="$("$SX_BIN" ir --opt 0 ${d_args[@]+"${d_args[@]}"} "$d_src" 2>&1 >/dev/null)"
-    zig_diag="$(printf '%s\n' "$zig_err" | \
-        awk '/^(error|warning): /{lvl=substr($0,1,index($0,":")-1); msg=substr($0,index($0,": ")+2)} /^  --> /{print substr($0,7) ": " lvl ": " msg}')"
-    boot_diag="$(SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll ${d_args[@]+"${d_args[@]}"} "$d_src" -o "$work/place_diag.ll" 2>&1)"
+    expected="${d_src%/*}/expected/$(basename "$d_src" .sx)"
+    expected_rc="$(<"$expected.exit")"
+    boot_want="$(<"$expected.stderr")"
+    llvm_want="$(grep -E '^(error|warning): ' "$expected.stderr")"
+    boot_rc=0
+    llvm_rc=0
+    boot_diag="$(SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" emit-ll ${d_args[@]+"${d_args[@]}"} "$d_src" -o "$work/place_diag.ll" 2>&1)" || boot_rc=$?
     "$SX_BIN" ir-bin ${d_args[@]+"${d_args[@]}"} "$d_src" -o "$work/place_diag.sir" >/dev/null
-    llvm_diag="$("$work/sx-llvm" ${d_args[@]+"${d_args[@]}"} "$work/place_diag.sir" -o "$work/place_diag.sx.ll" 2>&1)"
-    set -e
+    llvm_diag="$("$work/sx-llvm" ${d_args[@]+"${d_args[@]}"} "$work/place_diag.sir" -o "$work/place_diag.sx.ll" 2>&1)" || llvm_rc=$?
     boot_diag="${boot_diag#sx-boot: }"
-    llvm_diag="${llvm_diag#sx-llvm: }"
-    boot_want="$zig_diag"
-    [ "$d_form" = excerpt ] && boot_want="$zig_err"
-    if [ -z "$zig_diag" ] || [ "$boot_diag" != "$boot_want" ]; then
-        echo "FAIL placement diagnostics ($d_src): sx-boot differs from Zig" >&2
+    # Serialized SIR names the global and function by their internal symbols.
+    llvm_diag="$(printf '%s\n' "${llvm_diag#sx-llvm: }" | sed -E "s/global '__g_([[:alnum:]_]+)_[0-9]+'/global '\1'/; s/function '([[:alnum:]_]+)__[0-9]+'/function '\1'/")"
+    if [ "$boot_rc" != "$expected_rc" ] || [ "$boot_diag" != "$boot_want" ]; then
+        echo "FAIL placement diagnostics ($d_src): sx-boot rc=$boot_rc expected=$expected_rc" >&2
         diff -u <(printf '%s\n' "$boot_want") <(printf '%s\n' "$boot_diag") >&2 || true
         exit 1
     fi
-    if [ "$llvm_diag" != "$(printf '%s\n' "$zig_diag" | sed -E 's/^[^ ]+: (error: |warning: )/\1/; s/^error: //')" ]; then
-        echo "FAIL placement diagnostics ($d_src): sx-llvm differs from Zig" >&2
-        diff -u <(printf '%s\n' "$zig_diag" | sed -E 's/^[^ ]+: (error: |warning: )/\1/; s/^error: //') <(printf '%s\n' "$llvm_diag") >&2 || true
+    if [ "$llvm_rc" != "$expected_rc" ] || [ "$llvm_diag" != "$llvm_want" ]; then
+        echo "FAIL placement diagnostics ($d_src): sx-llvm rc=$llvm_rc expected=$expected_rc" >&2
+        diff -u <(printf '%s\n' "$llvm_want") <(printf '%s\n' "$llvm_diag") >&2 || true
         exit 1
     fi
     place_ok=$((place_ok + 1))

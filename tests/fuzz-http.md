@@ -30,7 +30,7 @@ It is **deterministic** (fixed `SEED`, no time/`Math.random`) and **bounded**
 Run it directly:
 
 ```sh
-./zig-out/bin/sx test --filter "fuzzSmoke::" library/modules/std/http/wire.test.sx
+"${SX_BIN:-bin/sx}" test --filter "fuzzSmoke::" library/modules/std/http/wire.test.sx
 ```
 
 ## Longer fuzz, outside the suite

@@ -7,6 +7,10 @@ to the call numbers. The harness is in `bench/grpc/`. The numbers below
 are from 2026-11-20, and their raw results are in `bench/grpc/results/`.
 [The bar](#the-bar) says whether sx is faster than each of them.
 
+Build the [self-hosted compiler](../readme.md#building-sx) first. The
+commands below use the compiler at `bin/sx` and the library in
+this checkout. Set `SX_BIN` to select another self-hosted compiler.
+
 ## The bar
 
 The bar of sx is speed above every C, C++, Rust and Go implementation of this
@@ -22,7 +26,7 @@ commit a33a8adf. A ratio above 1.00 means that sx is faster:
   has no client of gRPC C++ or of grpc-go.
 
 ```sh
-./zig-out/bin/sx build bench/report.sx -o .sx-tmp/report
+SX_STDLIB_PATH="$PWD/library" "${SX_BIN:-bin/sx}" build bench/report.sx -o .sx-tmp/report
 .sx-tmp/report --bar bench/grpc/results/codec-x86-64.jsonl \
     bench/grpc/results/call-x86-64.jsonl bench/grpc/results/call-clients-x86-64.jsonl
 ```
@@ -154,11 +158,12 @@ it. No run in `results/call.jsonl` saw more than 3 cores of other load.
 
 ## Run it again
 
-On a macOS host with Apple silicon, from the root of the repository:
+On a macOS host with Apple silicon, install an external Zig linker for
+the `--self-contained` cross-links. Put `zig` on `PATH` or set `SX_ZIG`
+to its path. Run these commands from the root of the repository.
 
 ```sh
-zig build
-./zig-out/bin/sx build bench/report.sx -o .sx-tmp/report
+SX_STDLIB_PATH="$PWD/library" "${SX_BIN:-bin/sx}" build bench/report.sx -o .sx-tmp/report
 bash bench/grpc/codec/sx/build.sh
 bash bench/grpc/call/sx/build.sh
 limactl start --name=grpc-bench --mount-only "$PWD:w" bench/grpc/machine.yaml
@@ -169,10 +174,9 @@ limactl shell --workdir "$PWD" grpc-bench -- bash bench/grpc/run-call.sh
 .sx-tmp/report bench/grpc/results/codec.jsonl bench/grpc/results/call.jsonl
 ```
 
-The benchmark machine has no sx compiler. `bench/grpc/codec/sx/build.sh`
-and `bench/grpc/call/sx/build.sh` build the sx codec driver and the sx
-client on the host, with the compiler that `zig build` makes, and
-`build.sh` copies them into `~/grpc-bench/bin`.
+The macOS host builds the SX codec driver, client and server for
+`aarch64-linux-gnu`. In the VM, `bench/grpc/build.sh` copies these
+executables into `~/grpc-bench/bin`.
 
 Start `bash bench/grpc/hostload.sh > hostload.log &` on the host before
 the run scripts. After `run-call.sh`, run
@@ -181,7 +185,9 @@ Run again each pass in which it names a run, for example with
 `PASSES=time REPS=3 bash bench/grpc/run-call.sh <file>`, and put the new
 lines in place of the lines of that pass.
 
-On a Linux aarch64 machine, run the four scripts directly. `setup.sh`
+On Linux aarch64, run the codec and call build scripts first. Then run
+the four commands from the VM directly on the host. A native Linux
+build links against the host's glibc with `--no-self-contained`. `setup.sh`
 installs the toolchains and builds protobuf and gRPC C++ under
 `~/grpc-bench` (about 10 minutes on the 8 vCPUs). `build.sh` builds the
 drivers, the servers and the load generator into `~/grpc-bench/bin`.
@@ -202,8 +208,8 @@ the repository:
 docker build -t grpc-bench -f bench/grpc/machine-x86-64.Dockerfile bench/grpc
 docker run -d --name grpc-bench --security-opt seccomp=unconfined -v "$PWD:$PWD" -w "$PWD" \
     grpc-bench sleep infinity
-docker exec grpc-bench zig build -Doptimize=ReleaseFast -Dllvm-prefix=/usr/lib/llvm-22
-docker exec grpc-bench ./zig-out/bin/sx build bench/report.sx -o .sx-tmp/report
+docker exec grpc-bench bash scripts/build-selfhost.sh
+docker exec -e SX_STDLIB_PATH="$PWD/library" grpc-bench bin/sx build bench/report.sx -o .sx-tmp/report
 docker exec -e TARGET=x86_64-linux-gnu grpc-bench bash bench/grpc/codec/sx/build.sh
 docker exec -e TARGET=x86_64-linux-gnu grpc-bench bash bench/grpc/call/sx/build.sh
 docker exec grpc-bench bash bench/grpc/setup.sh
@@ -272,7 +278,7 @@ is valid UTF-8. The code that vtprotobuf generates copies the bytes of a
 string without a check.
 
 ```sh
-./zig-out/bin/sx build bench/report.sx -o .sx-tmp/report
+SX_STDLIB_PATH="$PWD/library" "${SX_BIN:-bin/sx}" build bench/report.sx -o .sx-tmp/report
 .sx-tmp/report --board codec bench/grpc/results/codec.jsonl
 ```
 
@@ -443,7 +449,7 @@ a second. The spread is the difference between the fastest and the
 slowest of the three runs, divided by the median.
 
 ```sh
-./zig-out/bin/sx build bench/report.sx -o .sx-tmp/report
+SX_STDLIB_PATH="$PWD/library" "${SX_BIN:-bin/sx}" build bench/report.sx -o .sx-tmp/report
 .sx-tmp/report --board calls bench/grpc/results/call.jsonl
 ```
 
@@ -654,7 +660,7 @@ generator, and `sx`. A results file that `run-call.sh` takes is relative to
 ```sh
 limactl shell --workdir "$PWD" grpc-bench -- env LOADS=pingpong KINDS=unary CLIENTS="loadgen sx" \
     bash bench/grpc/run-call.sh results/call-clients.jsonl
-./zig-out/bin/sx build bench/report.sx -o .sx-tmp/report
+SX_STDLIB_PATH="$PWD/library" "${SX_BIN:-bin/sx}" build bench/report.sx -o .sx-tmp/report
 .sx-tmp/report --board client bench/grpc/results/call-clients.jsonl
 .sx-tmp/report --clients bench/grpc/results/call-clients.jsonl
 ```
@@ -772,7 +778,7 @@ limactl shell --workdir "$PWD" grpc-bench -- env IMPLS="tonic go" CORES=1 LOADS=
     CLIENTS="loadgen sx" bash bench/grpc/run-call.sh results/call-streams.jsonl
 limactl shell --workdir "$PWD" grpc-bench -- env IMPLS="tonic go" CORES=1 LOADS=saturated KINDS="unary stream" \
     CLIENTS="loadgen sx" bash bench/grpc/run-call.sh results/call-streams.jsonl
-./zig-out/bin/sx build bench/report.sx -o .sx-tmp/report
+SX_STDLIB_PATH="$PWD/library" "${SX_BIN:-bin/sx}" build bench/report.sx -o .sx-tmp/report
 .sx-tmp/report --board client-streams bench/grpc/results/call-streams.jsonl
 .sx-tmp/report --clients bench/grpc/results/call-streams.jsonl
 ```
