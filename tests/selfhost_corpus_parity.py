@@ -1249,6 +1249,16 @@ class SweepOutcome:
     src: str = ""
     triple: Optional[str] = None  # the target of the program of each compiler, for an outcome that runs
     flags: list = field(default_factory=list)  # the program_flags of the build of each compiler
+    build: Optional[tuple] = None  # the build_streams of the sx-boot build, or None for an aot example, whose expected files hold the program alone
+
+
+# `sx run` prints this line between the build and the program when the source has a top-level @run.
+BUILD_DONE = "--- build done ---\n"
+
+
+def build_streams(proc, out):
+    """The stdout and stderr of the build of `out`, without the line that names the output file."""
+    return proc.stdout, proc.stderr.removesuffix(f"compiled: {out}\n")
 
 
 def program_flags(cfg):
@@ -1386,6 +1396,7 @@ def sweep_classify(tools, category, name, src, exp_dir):
             return outcome("uncovered_restriction",
                            f"native: {native_err} | llvm: {first_line(cover.stderr) or 'no output file'}", cover.returncode)
         restriction = f"{native_err} | the LLVM backend builds it for {triple}, and the VM runs it"
+        r = cover
     if compile_only:
         if exp_rc != 0 or exp_err:
             rp = tools.run([tools.seed, "ir", src, "--opt", "0"] + compile_flags)
@@ -1415,7 +1426,8 @@ def sweep_classify(tools, category, name, src, exp_dir):
             return outcome("missing_output", "sx-boot exited 0 with no output file while sx wrote one")
         return outcome("skip", "neither compiler writes an output file")
     return outcome("restricted" if restriction is not None else "accept", restriction or "",
-                   exp_rc=exp_rc, exp_out=exp_out, exp_err=exp_err, runs=True, triple=triple, flags=flags)
+                   exp_rc=exp_rc, exp_out=exp_out, exp_err=exp_err, runs=True, triple=triple, flags=flags,
+                   build=None if cfg.get("aot") else build_streams(r, elf))
 
 
 def llvm_program(tools, src, triple, out, flags):
@@ -1506,11 +1518,12 @@ def sweep_verdict(tools, o, got):
     def text(run):
         return run.out.decode("utf-8", errors="surrogateescape")
 
-    def agrees(run):
-        # A standalone executable starts after the compile-time output of sx run.
-        runtime = o.exp_out.split("--- build done ---\n", 1)[-1]
-        if (run.rc == o.exp_rc and normalized_stream(run.out) == trim_nl(normalize_std(runtime))
-                and normalized_stream(run.err) == trim_nl(normalize_std(o.exp_err))):
+    def agrees(run, build):
+        out, err = build or ("", "")
+        if build is not None and BUILD_DONE in o.exp_out:
+            out += BUILD_DONE
+        if (run.rc == o.exp_rc and trim_nl(normalize_std(out + text(run))) == trim_nl(normalize_std(o.exp_out))
+                and trim_nl(normalize_std(err + run.err.decode("utf-8", "surrogateescape"))) == trim_nl(normalize_std(o.exp_err))):
             return True
         return (tools.host_os != "linux" and run.rc == 0 and run.out == b"skipped (not macos)\n"
                 and not run.err)
@@ -1520,7 +1533,7 @@ def sweep_verdict(tools, o, got):
 
     # A .exit value alone cannot distinguish exit(134) from SIGABRT.
     # For such codes also compare the status of the direct LLVM child.
-    if agrees(got) and not signal_name(got.rc):
+    if agrees(got, o.build) and not signal_name(got.rc):
         return SweepVerdict("match")
 
     def expected(run):
@@ -1551,7 +1564,8 @@ def sweep_verdict(tools, o, got):
         change = retry_change(first_got, first_ref, got, ref, normalized_stream)
         if change is not None:
             return SweepVerdict("mismatch", f"{change} | {expected(got)}", retry)
-    if agrees(got) and agrees(ref) and got.signal == ref.signal:
+    ref_build = None if o.build is None else build_streams(rp, oracle_bin)
+    if agrees(got, o.build) and agrees(ref, ref_build) and got.signal == ref.signal:
         return SweepVerdict("match", retry=retry)
     if not same_run(got, ref, normalized_stream):
         return SweepVerdict("mismatch", f"boot_rc={run_text(got)} prod_rc={run_text(ref)} "
@@ -1832,8 +1846,15 @@ def self_test(args):
     v = sweep_verdict(ScriptedTools((ok._replace(out=b"0xdead\n"),)), short_hex, ok._replace(out=b"0xbeef\n"))
     check(v.kind == "mismatch", "short hexadecimal numbers in the output keep their values")
     noisy = ok._replace(err=b"unexpected failure\n")
-    mixed = dataclasses.replace(prints_ok, exp_out="compile\n--- build done ---\nok\n")
-    check(sweep_verdict(ScriptedTools(), mixed, ok).kind == "match", "an executable emits only the runtime output")
+    for build, exp_out, exp_err, kind in (
+            (("compile\n", ""), "compile\n--- build done ---\nok\n", "", "match"),
+            (("compile\n", ""), "compile\nok\n", "", "match"),
+            (("", "warning: w\n"), "ok\n", "warning: w\n", "match"),
+            (("other\n", ""), "compile\n--- build done ---\nok\n", "", "shared"),
+            (("", ""), "ok\n", "warning: w\n", "shared")):
+        o = dataclasses.replace(prints_ok, exp_out=exp_out, exp_err=exp_err, build=build)
+        check(sweep_verdict(ScriptedTools((ok,)), o, ok).kind == kind,
+              "the expected files hold the output of the build and then that of the program")
     check(verdict(noisy, ok).kind == "mismatch", "unexpected stderr from only one program fails the sweep")
     check(verdict(noisy, noisy).kind == "shared", "an identical extra diagnostic is a shared difference")
 
