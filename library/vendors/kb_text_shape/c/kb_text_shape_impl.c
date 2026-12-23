@@ -1,3 +1,11 @@
+#if defined(__wasm32__) && !__STDC_HOSTED__
+#include <assert.h>
+#include <stdlib.h>
+#define KB_TEXT_SHAPE_NO_CRT
+#define KBTS_MALLOC(data, size) malloc(size)
+#define KBTS_FREE(data, ptr) free(ptr)
+#define KBTS_ASSERT(cond) assert(cond)
+#endif
 #define KB_TEXT_SHAPE_IMPLEMENTATION
 #include "kb/kb_text_shape.h"
 

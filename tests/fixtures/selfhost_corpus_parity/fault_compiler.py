@@ -1,25 +1,19 @@
 #!/usr/bin/env python3
-"""A candidate compiler for the self-test of tests/selfhost_corpus_parity.py.
+"""Stand-in for SX in the corpus harness self-test.
 
-It runs the compiler at $SX_FAULT_REFERENCE with the same arguments, except
-where the fault that $SX_FAULT names changes the result for one fixture. A
-native fault changes the fixture that $SX_FAULT_FIXTURE names.
-
-The reference has no backend choice: `--backend llvm` is dropped, and
-`build-native` and `ir-bin --arch` become a build and an ir-bin for Linux.
+The copy installed as sx in the test mirror injects SX_FAULT. The original
+script supplies the expected behavior for native versus LLVM sweep checks.
 """
 
 import os
+import platform
 import signal
-import subprocess
 import sys
 import time
+from pathlib import Path
 
-FAULT = os.environ.get("SX_FAULT", "none")
-REFERENCE = os.environ["SX_FAULT_REFERENCE"]
+FAULT = os.environ.get("SX_FAULT", "none") if Path(__file__).name == "sx" else "none"
 TARGET = os.environ.get("SX_FAULT_FIXTURE", "prints-a-greeting")
-# The working directory is the root of a checkout mirror.
-EXPECTED_STDERR = "tests/fixtures/selfhost_corpus_parity/examples/diagnostics/expected/refuses-a-string-for-an-integer.stderr"
 
 args = sys.argv[1:]
 command = args[0] if args else ""
@@ -27,9 +21,7 @@ compile_only = "--compile-only" in args
 source = next((a for a in args if a.endswith(".sx")), "")
 fixture = os.path.basename(source)[: -len(".sx")]
 llvm = "--backend" in args
-if llvm:
-    at = args.index("--backend")
-    del args[at : at + 2]
+expected = Path(source).parent / "expected" / (fixture + ".stderr")
 # Like sx-boot on a Linux host: `run` without a target uses the native backend.
 native = command == "build-native" or (command == "run" and not llvm and "--target" not in args)
 
@@ -55,14 +47,14 @@ if FAULT == "accept-invalid" and fixture == "refuses-a-string-for-an-integer":
         leave(0)
     if compile_only:
         leave(0)
-    with open(EXPECTED_STDERR) as f:
+    with open(expected) as f:
         leave(1, err=f.read())
 if FAULT == "reject-nonzero-exit" and fixture == "exits-with-three":
     leave(3, out="failing with three\n")
 if FAULT == "wrong-diagnostic" and fixture == "refuses-a-string-for-an-integer":
     leave(1, err="error: an injected diagnostic\n")
 if FAULT == "reformat-diagnostic" and fixture == "refuses-a-string-for-an-integer":
-    with open(EXPECTED_STDERR) as f:
+    with open(expected) as f:
         leave(1, err=f"{source}:2:15: {f.readline()}")
 if FAULT == "program-signal" and command == "run" and not compile_only and fixture == "prints-a-greeting":
     leave(139, out="hello\n")
@@ -114,25 +106,49 @@ if FAULT == "native-signal-build-rejects" and fixture == TARGET:
         leave(1, err="sx-boot: native backend does not support an injected feature; use --backend llvm\n")
 if FAULT == "build-hang" and fixture == "exits-with-three" and command == "build":
     time.sleep(3600)
-if fixture == "lowers-for-another-target" and command == "ir":
+if command == "ir":
     if FAULT == "ir-empty":
         leave(0)
     if FAULT == "ir-forbidden-only":
         leave(0, out="@injected.forbidden\n")
+    target = args[args.index("--target") + 1] if "--target" in args else f"{platform.machine()}-unknown-{sys.platform}"
+    name = "entry" if FAULT == "ir-lacks-expected" else "main"
+    module = f'target triple = "{target}"\ndefine i32 @{name}() {{ ret i32 0 }}\n'
     if FAULT == "ir-invalid":
-        ref = subprocess.run([REFERENCE] + args, capture_output=True, text=True)
-        leave(ref.returncode, out=ref.stdout + "this line is not LLVM\n", err=ref.stderr)
-    if FAULT == "ir-lacks-expected":
-        ref = subprocess.run([REFERENCE] + args, capture_output=True, text=True)
-        leave(ref.returncode, out=ref.stdout.replace("define i32 @main(", "define i32 @entry("), err=ref.stderr)
+        module += "this line is not LLVM\n"
+    leave(0, out=module)
 
-if command in ("build-native", "ir-bin") and "--arch" in args:
-    at = args.index("--arch")
-    cpu = "aarch64" if args[at + 1] == "arm64" else args[at + 1]
-    del args[at : at + 2]
-    if command == "build-native":
-        args = ["build", "--target", f"{cpu}-linux-gnu", "--self-contained"] + args[1:]
-    else:
-        args = ["ir-bin", "--target", f"{cpu}-linux"] + args[1:]
+if (fixture == "refuses-a-string-for-an-integer"
+        or (fixture == "reads-the-host-cpu-whole" and command != "build")
+        or (fixture == "links-two-definitions-of-one-c-symbol" and not compile_only and command != "ir-bin")):
+    leave(1, err=expected.read_text())
+if compile_only or command == "ir-bin":
+    leave(0)
 
-os.execv(REFERENCE, [REFERENCE] + args)
+if command == "run":
+    if fixture == "prints-a-greeting":
+        leave(0, out="hello\n")
+    if fixture == "exits-with-three":
+        leave(3, out="failing with three\n")
+    if fixture == "runs-for-ever-without-safety-checks":
+        leave(128 + signal.SIGABRT, err=expected.read_text())
+    raise ValueError(f"unhandled run fixture: {fixture}")
+
+if command in ("build", "build-native"):
+    program = "exit 0"
+    if fixture == "builds-an-executable":
+        program = "echo built ahead of time"
+    elif fixture == "runs-for-ever-without-safety-checks":
+        program = "kill -ABRT $$" if "--opt" in args and args[args.index("--opt") + 1] == "0" else "exec sleep 60"
+    elif fixture == "ends-after-three-seconds":
+        program = "sleep 3\necho ended after three seconds"
+    elif fixture == "ends-by-the-abort-signal":
+        program = "kill -ABRT $$"
+    elif fixture == "reads-a-file-of-the-checkout":
+        program = "test -s tests/fixtures/selfhost_corpus_parity/reads-a-file-of-the-checkout.sx && echo read a file of the checkout"
+    out = Path(args[args.index("-o") + 1])
+    out.write_text("#!/bin/sh\n" + program + "\n")
+    out.chmod(0o755)
+    leave(0)
+
+raise ValueError(f"unhandled compiler command: {args}")

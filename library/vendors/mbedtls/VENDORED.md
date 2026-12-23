@@ -105,10 +105,9 @@ both directions, the session frees its record buffers.
 - **`--self-contained` Linux cross-targets compile + link + run** — `sx build
   --target aarch64-linux --self-contained bench/tls-probe.sx` produces a static
   aarch64 ELF that prints `3.6.6` under Apple `container` (musl, exit 0); same
-  for `--target x86_64-linux`. The embedded clang is pointed at the bundled-zig
-  libc include dirs for the target (see `src/target.zig` `linuxLibcIncludeDirs`
-  + `src/c_import.zig`). That wiring is general — sqlite/stb cross-compile the
-  same way.
+  for `--target x86_64-linux`. The driver selects the libc headers for the target with
+  `zigLibcFor` in [cli.sx](../../../compiler/driver/cli.sx). This link requires
+  a separate Zig installation.
 
 ## Updating
 

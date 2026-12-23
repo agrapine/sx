@@ -1,9 +1,92 @@
-// XML helpers. `escape` replaces XML special characters with entity
-// references — used when emitting Info.plist / AndroidManifest content
-// from sx values that may contain user-supplied text.
+// =====================================================================
+// xml.sx — XML 1.0 reader + writer, pure sx.
+//
+// Two ways into a document:
+//
+//   * The TREE: `xml.parse(src)` builds the root `xml.Element`, with its
+//     attributes and its children, elements and texts, in document order.
+//   * EVENTS: `Parser.next` hands out one start tag, end tag or text at a
+//     time and builds no tree.
+//
+// And two ways out: `xml.stringify(e)` gives a whole document, and
+// `xml.Writer` writes one tag at a time into any `Writer`:
+//
+//     sb := StringBuilder.init();
+//     w := xml.Writer.init(sb, "    ");   // indented by four spaces
+//     w.declaration();
+//     try w.start("note");
+//     try w.attribute("to", "Tom & Jerry");
+//     try w.leaf("body", "1 < 2");
+//     w.end();
+//     text := sb.finish();
+//
+// The reader checks well-formedness and does not validate. It reads UTF-8
+// alone. It skips comments, processing instructions and the document type,
+// and expands the five predefined entities and character references: a
+// reference to an entity that the document type declares is `BadReference`.
+// A name keeps its namespace prefix as written.
+// =====================================================================
+
 xml :: scope {
     @import "modules/std/core.sx";
+    @import "modules/std/list.sx";
     @import "modules/std/writer.sx";
+    @import "modules/std/mem.sx";
+    @import "modules/std/encoding.sx";
+    private core :: @import "modules/std/core.sx";
+
+    // The writer's failures: a name XML does not allow, and text with a
+    // character XML has no form for, such as U+0000.
+    Error :: error { BadName; BadChar }
+
+    // ── Tree ─────────────────────────────────────────────────────────────
+
+    Attribute :: struct {
+        name: string;
+        value: string;
+    }
+
+    Node :: enum {
+        element: Element;
+        text: string;
+    }
+
+    Element :: struct {
+        name: string;
+        attributes: List(Attribute) = .{};
+        children: List(Node) = .{};
+
+        attribute :: (self: *Element, name: string) -> ?string {
+            for a in self.attributes.items { if a.name == name { return a.value; } }
+            null
+        }
+
+        // The first child element named `name`.
+        child :: (self: *Element, name: string) -> ?Element {
+            for n in self.children.items {
+                match n {
+                    case .element: |e| { if e.name == name { return e; } }
+                    case .text: {}
+                }
+            }
+            null
+        }
+
+        // The texts that are its own children, joined, owned, from
+        // context.allocator.
+        text :: (self: *Element) -> string {
+            sb := StringBuilder.init();
+            for n in self.children.items {
+                match n {
+                    case .text: |s| sb.write(s);
+                    case .element: {}
+                }
+            }
+            sb.finish()
+        }
+    }
+
+    // ── Writer ───────────────────────────────────────────────────────────
 
     // The entity reference for `c`; null when `c` has none.
     private entityOf :: (c: u8) -> ?string {
@@ -32,5 +115,653 @@ xml :: scope {
         }
         sb.write(s[run..]);
         sb.finish()
+    }
+
+    // An element the writer has started and not ended.
+    private Open :: struct {
+        name: string;
+        elements: bool = false;
+        texts: bool = false;
+    }
+
+    // One XML document, emitted into a caller's `core.Writer`. With `indent`,
+    // each element goes on a line of its own, `indent` deeper than its
+    // parent, except inside an element that holds text. A name is borrowed
+    // until its element ends.
+    Writer :: struct {
+        out: core.Writer;
+        indent: ?string = null;
+        private open: List(Open) = .{};
+        // Whether the last start tag still takes attributes.
+        private inTag: bool = false;
+
+        init :: (out: core.Writer, indent: ?string = null) -> Writer => .{ out = out, indent = indent };
+
+        deinit :: (self: *Writer) { self.open.deinit(); }
+
+        declaration :: (self: *Writer) {
+            self.out.write("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+        }
+
+        // `<!DOCTYPE said>`, as it is.
+        documentType :: (self: *Writer, said: string) {
+            self.out.write("<!DOCTYPE ");
+            self.out.write(said);
+            self.out.write(">\n");
+        }
+
+        start :: (self: *Writer, name: string) -> !Error {
+            if nameEnd(name, 0) != name.len or name.len == 0 { raise .BadName; }
+            self.closeTag();
+            if self.open.len > 0 {
+                last := self.open.len - 1;
+                self.open.items[last].elements = true;
+                if !self.open.items[last].texts { self.line(self.open.len); }
+            }
+            self.out.write("<");
+            self.out.write(name);
+            self.open.append(Open{ name = name });
+            self.inTag = true;
+            return;
+        }
+
+        // An attribute of the element just started.
+        attribute :: (self: *Writer, name: string, value: string) -> !Error {
+            if nameEnd(name, 0) != name.len or name.len == 0 { raise .BadName; }
+            self.out.write(" ");
+            self.out.write(name);
+            self.out.write("=\"");
+            try self.escaped(value, true);
+            self.out.write("\"");
+            return;
+        }
+
+        text :: (self: *Writer, s: string) -> !Error {
+            self.closeTag();
+            if self.open.len > 0 { self.open.items[self.open.len - 1].texts = true; }
+            try self.escaped(s, false);
+            return;
+        }
+
+        // Ends the element started last; the root's ends the document.
+        end :: (self: *Writer) {
+            self.open.len -= 1;
+            ended := self.open.items.ptr[self.open.len];
+            if self.inTag {
+                self.out.write("/>");
+                self.inTag = false;
+            } else {
+                if ended.elements and !ended.texts { self.line(self.open.len); }
+                self.out.write("</");
+                self.out.write(ended.name);
+                self.out.write(">");
+            }
+            if self.open.len == 0 {
+                self.out.write("\n");
+                self.out.flush();
+            }
+        }
+
+        // An element that holds the text `s` alone.
+        leaf :: (self: *Writer, name: string, s: string) -> !Error {
+            try self.start(name);
+            try self.text(s);
+            self.end();
+            return;
+        }
+
+        element :: (self: *Writer, e: Element) -> !Error {
+            try self.start(e.name);
+            for a in e.attributes.items { try self.attribute(a.name, a.value); }
+            for n in e.children.items {
+                match n {
+                    case .element: |c| try self.element(c);
+                    case .text:    |s| try self.text(s);
+                }
+            }
+            self.end();
+            return;
+        }
+
+        closeTag :: (self: *Writer) {
+            if self.inTag { self.out.write(">"); }
+            self.inTag = false;
+        }
+
+        line :: (self: *Writer, depth: i64) {
+            step := self.indent ?? { return; };
+            self.out.write("\n");
+            for i in 0..depth { self.out.write(step); }
+        }
+
+        // `s` escaped so that the reader gives it back: a carriage return,
+        // and in an attribute's `quoted` value a tab and a line feed, as
+        // character references, since the reader normalizes the bare ones.
+        escaped :: (self: *Writer, s: string, quoted: bool) -> !Error {
+            if !validText(s) { raise .BadChar; }
+            run := 0;
+            for ch, i in s, 0.. {
+                ref : ?string = null;
+                if ch == '&' { ref = "&amp;"; }
+                else if ch == '<' { ref = "&lt;"; }
+                else if ch == '>' { ref = "&gt;"; }
+                else if ch == '\r' { ref = "&#13;"; }
+                else if quoted and ch == '"' { ref = "&quot;"; }
+                else if quoted and ch == '\n' { ref = "&#10;"; }
+                else if quoted and ch == '\t' { ref = "&#9;"; }
+                if r := ref {
+                    self.out.write(s[run..i]);
+                    self.out.write(r);
+                    run = i + 1;
+                }
+            }
+            self.out.write(s[run..]);
+            return;
+        }
+    }
+
+    // `e` as an XML document, with its declaration, owned, from
+    // context.allocator. `indent` lays it out as `Writer` does.
+    stringify :: (e: Element, indent: ?string = null) -> (string, !Error) {
+        sb := StringBuilder.init();
+        w := Writer.init(sb, indent);
+        defer w.deinit();
+        w.declaration();
+        w.element(e) catch |err| {
+            mem.free(sb.alloc, sb.finish());
+            raise err;
+        };
+        return sb.finish();
+    }
+
+    // ── Reader ───────────────────────────────────────────────────────────
+    //
+    // Every malformed input raises, and the parser's `pos` marks where the
+    // failure was detected.
+    //
+    // OWNERSHIP / LIFETIME: a name, and a text or an attribute value with
+    // nothing to decode, is a SLICE of `src`, valid only while `src` lives.
+    // Everything else is owned by the parser's allocator, the
+    // `context.allocator` current at the call; free it all by dropping that
+    // allocator, such as an Arena.
+
+    ParseError :: error {
+        UnexpectedToken;
+        UnexpectedEnd;
+        BadName;
+        BadChar;
+        BadReference;
+        MismatchedTag;
+        DuplicateAttribute;
+        UnsupportedEncoding;
+        TrailingGarbage;
+    }
+
+    Tag :: struct {
+        name: string;
+        attributes: List(Attribute);
+    }
+
+    // `<a/>` is a start and an end, and texts next to each other are one,
+    // CDATA sections and texts a comment parts included. `done` follows the
+    // root's end.
+    Event :: enum {
+        start: Tag;
+        end: string;
+        text: string;
+        done;
+    }
+
+    Parser :: struct {
+        src: string;
+        pos: i64 = 0;
+        alloc: Allocator = context.allocator;
+        private open: List(string) = .{};
+        private begun: bool = false;
+        private rooted: bool = false;
+        // The last start tag closed itself, and its end is the next event.
+        private ending: bool = false;
+
+        deinit :: (self: *Parser) { self.open.deinit(); }
+
+        next :: (self: *Parser) -> (Event, !ParseError) {
+            if !self.begun { try self.prolog(); }
+            if self.ending {
+                self.ending = false;
+                self.open.len -= 1;
+                return .end(self.open.items.ptr[self.open.len]);
+            }
+            if self.open.len == 0 {
+                try self.misc();
+                if self.pos >= self.src.len {
+                    if !self.rooted { raise .UnexpectedEnd; }
+                    return .done;
+                }
+                if self.rooted { raise .TrailingGarbage; }
+                if self.src[self.pos] != '<' { raise .UnexpectedToken; }
+                self.rooted = true;
+                return .start(try self.startTag());
+            }
+            if s := try self.content() { return .text(s); }
+            if self.at("</") { return .end(try self.endTag()); }
+            return .start(try self.startTag());
+        }
+
+        // The next event that is not a text of whitespace alone; any other
+        // text raises.
+        nextTag :: (self: *Parser) -> (Event, !ParseError) {
+            e := try self.next();
+            match e {
+                case .text: |s| {
+                    for ch in s { if !isSpace(ch) { raise .UnexpectedToken; } }
+                    return try self.next();
+                }
+                else: {}
+            }
+            return e;
+        }
+
+        // The element `tag` starts, past its end.
+        element :: (self: *Parser, tag: Tag) -> (Element, !ParseError) {
+            e := Element{ name = tag.name, attributes = tag.attributes, children = .{ allocator = self.alloc } };
+            while true {
+                match try self.next() {
+                    case .start: |t| e.children.append(.element(try self.element(t)));
+                    case .text:  |s| e.children.append(.text(s));
+                    case .end:       return e;
+                    case .done:      return e;
+                }
+            }
+            return e;
+        }
+
+        at :: (self: *Parser, lit: string) -> bool => startsAt(self.src, self.pos, lit);
+
+        skipSpace :: (self: *Parser) -> bool {
+            from := self.pos;
+            while self.pos < self.src.len and isSpace(self.src[self.pos]) { self.pos += 1; }
+            self.pos > from
+        }
+
+        // Past the next `lit`.
+        skipPast :: (self: *Parser, lit: string) -> !ParseError {
+            while self.pos < self.src.len {
+                if self.at(lit) { self.pos += lit.len; return; }
+                self.pos += 1;
+            }
+            raise .UnexpectedEnd;
+        }
+
+        take :: (self: *Parser, ch: u8) -> !ParseError {
+            if self.pos >= self.src.len { raise .UnexpectedEnd; }
+            if self.src[self.pos] != ch { raise .UnexpectedToken; }
+            self.pos += 1;
+            return;
+        }
+
+        name :: (self: *Parser) -> (string, !ParseError) {
+            if self.pos >= self.src.len { raise .UnexpectedEnd; }
+            end := nameEnd(self.src, self.pos);
+            if end == self.pos { raise .BadName; }
+            n := self.src[self.pos..end];
+            self.pos = end;
+            return n;
+        }
+
+        // The byte-order mark, the XML declaration, and the document type
+        // among what may surround it.
+        prolog :: (self: *Parser) -> !ParseError {
+            self.begun = true;
+            self.open.allocator = self.alloc;
+            if !encoding.validUtf8(self.src) { raise .UnsupportedEncoding; }
+            if self.at("\xef\xbb\xbf") { self.pos += 3; }
+            if self.at("<?xml") and self.pos + 5 < self.src.len and isSpace(self.src[self.pos + 5]) {
+                self.pos += 5;
+                try self.xmlDeclaration();
+            }
+            try self.misc();
+            if self.at("<!DOCTYPE") {
+                self.pos += 9;
+                try self.documentType();
+                try self.misc();
+            }
+            return;
+        }
+
+        xmlDeclaration :: (self: *Parser) -> !ParseError {
+            said := try self.attributes();
+            if !self.at("?>") { raise .UnexpectedToken; }
+            self.pos += 2;
+            if said.len == 0 or said.items[0].name != "version" { raise .UnexpectedToken; }
+            for a, i in said.items, 0.. {
+                if a.name == "encoding" and i == 1 {
+                    if !namesUtf8(a.value) { raise .UnsupportedEncoding; }
+                } else if a.name == "standalone" and i > 0 and i == said.len - 1 {
+                    if a.value != "yes" and a.value != "no" { raise .UnexpectedToken; }
+                } else if i > 0 {
+                    raise .UnexpectedToken;
+                }
+            }
+            return;
+        }
+
+        // Past the rest of `<!DOCTYPE …>`, its internal subset included. A
+        // bracket inside a literal, a comment or an instruction ends nothing.
+        documentType :: (self: *Parser) -> !ParseError {
+            depth := 0;
+            while self.pos < self.src.len {
+                ch := self.src[self.pos];
+                if self.at("<!--") { try self.comment(); continue; }
+                if self.at("<?") { try self.instruction(); continue; }
+                self.pos += 1;
+                if ch == '"' { try self.skipPast("\""); }
+                else if ch == '\'' { try self.skipPast("'"); }
+                else if ch == '[' or ch == '<' { depth += 1; }
+                else if ch == ']' { depth -= 1; }
+                else if ch == '>' {
+                    if depth == 0 { return; }
+                    depth -= 1;
+                }
+            }
+            raise .UnexpectedEnd;
+        }
+
+        // Past the whitespace, comments and instructions outside the root.
+        misc :: (self: *Parser) -> !ParseError {
+            while true {
+                self.skipSpace();
+                if self.at("<!--") { try self.comment(); }
+                else if self.at("<?") { try self.instruction(); }
+                else { return; }
+            }
+            return;
+        }
+
+        comment :: (self: *Parser) -> !ParseError {
+            self.pos += 4;
+            from := self.pos;
+            try self.skipPast("--");
+            if !validText(self.src[from..self.pos]) { raise .BadChar; }
+            try self.take('>');
+            return;
+        }
+
+        instruction :: (self: *Parser) -> !ParseError {
+            self.pos += 2;
+            target := try self.name();
+            if target.len == 3 and (target[0] | 32) == 'x' and (target[1] | 32) == 'm' and (target[2] | 32) == 'l' { raise .UnexpectedToken; }
+            if !self.at("?>") and !self.skipSpace() { raise .UnexpectedToken; }
+            from := self.pos;
+            try self.skipPast("?>");
+            if !validText(self.src[from..self.pos]) { raise .BadChar; }
+            return;
+        }
+
+        startTag :: (self: *Parser) -> (Tag, !ParseError) {
+            try self.take('<');
+            tag := Tag{ name = try self.name(), attributes = try self.attributes() };
+            if self.at("/>") {
+                self.pos += 2;
+                self.ending = true;
+            } else {
+                try self.take('>');
+            }
+            self.open.append(tag.name);
+            return tag;
+        }
+
+        endTag :: (self: *Parser) -> (string, !ParseError) {
+            self.pos += 2;
+            at := self.pos;
+            n := try self.name();
+            if self.open.items[self.open.len - 1] != n {
+                self.pos = at;
+                raise .MismatchedTag;
+            }
+            self.skipSpace();
+            try self.take('>');
+            self.open.len -= 1;
+            return n;
+        }
+
+        // The attributes at `pos`, each after whitespace, and past the
+        // whitespace behind the last.
+        attributes :: (self: *Parser) -> (List(Attribute), !ParseError) {
+            out : List(Attribute) = .{ allocator = self.alloc };
+            while self.skipSpace() {
+                if self.pos >= self.src.len { raise .UnexpectedEnd; }
+                ch := self.src[self.pos];
+                if ch == '>' or ch == '/' or ch == '?' { break; }
+                at := self.pos;
+                n := try self.name();
+                for a in out.items {
+                    if a.name == n {
+                        self.pos = at;
+                        raise .DuplicateAttribute;
+                    }
+                }
+                self.skipSpace();
+                try self.take('=');
+                self.skipSpace();
+                out.append(Attribute{ name = n, value = try self.attributeValue() });
+            }
+            return out;
+        }
+
+        attributeValue :: (self: *Parser) -> (string, !ParseError) {
+            if self.pos >= self.src.len { raise .UnexpectedEnd; }
+            quote := self.src[self.pos];
+            if quote != '"' and quote != '\'' { raise .UnexpectedToken; }
+            self.pos += 1;
+            from := self.pos;
+            plain := true;
+            while true {
+                if self.pos >= self.src.len { raise .UnexpectedEnd; }
+                ch := self.src[self.pos];
+                if ch == quote { break; }
+                if ch == '<' { raise .UnexpectedToken; }
+                if ch == '&' or ch == '\t' or ch == '\n' or ch == '\r' { plain = false; }
+                self.pos += 1;
+            }
+            raw := self.src[from..self.pos];
+            if !validText(raw) { raise .BadChar; }
+            if !plain {
+                sb := StringBuilder.init(self.alloc);
+                try self.decode(*sb, from, self.pos, true);
+                raw = sb.finish();
+            }
+            self.pos += 1;
+            return raw;
+        }
+
+        // The text up to the next tag, or null when a tag comes at once. A
+        // text that is one run with nothing to decode is borrowed.
+        content :: (self: *Parser) -> (?string, !ParseError) {
+            whole : ?string = null;
+            sb := StringBuilder.init(self.alloc);
+            while true {
+                if self.pos >= self.src.len { raise .UnexpectedEnd; }
+                if self.at("<!--") { try self.comment(); continue; }
+                if self.at("<?") { try self.instruction(); continue; }
+                cdata := self.at("<![CDATA[");
+                if self.src[self.pos] == '<' and !cdata { break; }
+                from := self.pos;
+                end := from;
+                plain := true;
+                if cdata {
+                    from += 9;
+                    self.pos = from;
+                    try self.skipPast("]]>");
+                    end = self.pos - 3;
+                    for ch in self.src[from..end] { if ch == '\r' { plain = false; } }
+                } else {
+                    while self.pos < self.src.len and self.src[self.pos] != '<' {
+                        ch := self.src[self.pos];
+                        if ch == '&' or ch == '\r' { plain = false; }
+                        if ch == ']' and self.at("]]>") { raise .UnexpectedToken; }
+                        self.pos += 1;
+                    }
+                    end = self.pos;
+                }
+                raw := self.src[from..end];
+                if !validText(raw) { raise .BadChar; }
+                if raw.len == 0 { continue; }
+                if plain and whole == null and sb.bytes.len == 0 { whole = raw; continue; }
+                if w := whole { sb.write(w); }
+                whole = null;
+                if cdata { lineFeeds(*sb, raw); } else { try self.decode(*sb, from, end, false); }
+            }
+            if whole != null { return whole; }
+            if sb.bytes.len == 0 { return null; }
+            return sb.finish();
+        }
+
+        // `src` from `from` to `end` into `sb`, with its references expanded
+        // and its line ends as line feeds; in an attribute's `quoted` value
+        // each whitespace character becomes a space.
+        decode :: (self: *Parser, sb: *StringBuilder, from: i64, end: i64, quoted: bool) -> !ParseError {
+            run := from;
+            i := from;
+            while i < end {
+                ch := self.src[i];
+                if ch != '&' {
+                    i += 1;
+                    space := ch == '\r' or (quoted and (ch == '\n' or ch == '\t'));
+                    if !space { continue; }
+                    sb.write(self.src[run..i - 1]);
+                    if ch == '\r' and i < end and self.src[i] == '\n' { i += 1; }
+                    sb.write(if quoted then " " else "\n");
+                    run = i;
+                    continue;
+                }
+                sb.write(self.src[run..i]);
+                semi := i + 1;
+                while semi < end and self.src[semi] != ';' { semi += 1; }
+                if semi == end or !expand(sb, self.src[i + 1..semi]) {
+                    self.pos = i;
+                    raise .BadReference;
+                }
+                i = semi + 1;
+                run = i;
+            }
+            sb.write(self.src[run..end]);
+            return;
+        }
+    }
+
+    // The root element of the document `src`.
+    parse :: (src: string) -> (Element, !ParseError) {
+        p := Parser{ src = src };
+        defer p.deinit();
+        root : ?Element = null;
+        match try p.next() {
+            case .start: |t| { root = try p.element(t); }
+            else: raise .UnexpectedToken;
+        }
+        try p.next();
+        return root ?? { raise .UnexpectedEnd; };
+    }
+
+    // ── Characters ───────────────────────────────────────────────────────
+
+    isSpace :: (ch: u8) -> bool => ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r';
+
+    private startsAt :: (s: string, at: i64, lit: string) -> bool => at + lit.len <= s.len and s[at..at + lit.len] == lit;
+
+    private namesUtf8 :: (name: string) -> bool => sameName(name, "utf-8") or sameName(name, "us-ascii");
+
+    // Whether `name` is the lowercase `lower` in any case.
+    private sameName :: (name: string, lower: string) -> bool {
+        if name.len != lower.len { return false; }
+        for ch, i in name, 0.. {
+            low := if 'A' <= ch <= 'Z' then ch + 32 else ch;
+            if low != lower[i] { return false; }
+        }
+        true
+    }
+
+    // Writes what the reference `&name;` names; false when it names nothing.
+    private expand :: (sb: *StringBuilder, name: string) -> bool {
+        if name == "amp" { sb.write("&"); return true; }
+        if name == "lt" { sb.write("<"); return true; }
+        if name == "gt" { sb.write(">"); return true; }
+        if name == "quot" { sb.write("\""); return true; }
+        if name == "apos" { sb.write("'"); return true; }
+        if name.len < 2 or name[0] != '#' { return false; }
+        hex := name[1] == 'x';
+        digits := if hex then name[2..] else name[1..];
+        if digits.len == 0 { return false; }
+        cp : i64 = 0;
+        for ch in digits {
+            d := encoding.hexValue(ch) ?? { return false; };
+            if !hex and d > 9 { return false; }
+            cp = cp * (if hex then 16 else 10) + d;
+            if cp > 0x10FFFF { return false; }
+        }
+        if !isChar(cp) { return false; }
+        buf : [4]u8 = ---;
+        sb.write(encoding.encodeUtf8(cp, buf[..]) ?? { return false; });
+        true
+    }
+
+    private isChar :: (cp: i64) -> bool {
+        if cp < 0x20 { return cp == 0x9 or cp == 0xA or cp == 0xD; }
+        cp <= 0xD7FF or (0xE000 <= cp <= 0xFFFD) or (0x10000 <= cp <= 0x10FFFF)
+    }
+
+    // Whether each character of `s` is one XML allows.
+    private validText :: (s: string) -> bool {
+        i := 0;
+        while i < s.len {
+            ch := s[i];
+            if ch < 0x80 {
+                if !isChar(ch) { return false; }
+                i += 1;
+                continue;
+            }
+            n : i64 = encoding.utf8SeqLen(ch) ?? { return false; };
+            if i + n > s.len { return false; }
+            cp := encoding.decodeUtf8(s[i..i + n]) ?? { return false; };
+            if !isChar(cp) { return false; }
+            i += n;
+        }
+        true
+    }
+
+    // The offset past the name at `at` in `s`; `at` when none starts there.
+    private nameEnd :: (s: string, at: i64) -> i64 {
+        i := at;
+        while i < s.len {
+            n : i64 = encoding.utf8SeqLen(s[i]) ?? { return i; };
+            if i + n > s.len { return i; }
+            cp := encoding.decodeUtf8(s[i..i + n]) ?? { return i; };
+            if !startsName(cp) and (i == at or !continuesName(cp)) { return i; }
+            i += n;
+        }
+        i
+    }
+
+    // NameStartChar and the rest of NameChar, XML 1.0 (fifth edition) §2.3.
+    private startsName :: (cp: i64) -> bool {
+        if cp < 0x80 { return ('a' <= cp <= 'z') or ('A' <= cp <= 'Z') or cp == '_' or cp == ':'; }
+        if cp < 0x2000 { return cp >= 0xC0 and cp != 0xD7 and cp != 0xF7 and !(0x300 <= cp <= 0x36F) and cp != 0x37E; }
+        (0x200C <= cp <= 0x200D) or (0x2070 <= cp <= 0x218F) or (0x2C00 <= cp <= 0x2FEF) or (0x3001 <= cp <= 0xD7FF) or
+            (0xF900 <= cp <= 0xFDCF) or (0xFDF0 <= cp <= 0xFFFD) or (0x10000 <= cp <= 0xEFFFF)
+    }
+
+    private continuesName :: (cp: i64) -> bool {
+        ('0' <= cp <= '9') or cp == '-' or cp == '.' or cp == 0xB7 or (0x300 <= cp <= 0x36F) or (0x203F <= cp <= 0x2040)
+    }
+
+    // `s` into `sb` with its line ends as line feeds.
+    private lineFeeds :: (sb: *StringBuilder, s: string) {
+        run := 0;
+        for ch, i in s, 0.. {
+            if ch != '\r' { continue; }
+            sb.write(s[run..i]);
+            if i + 1 == s.len or s[i + 1] != '\n' { sb.write("\n"); }
+            run = i + 1;
+        }
+        sb.write(s[run..]);
     }
 }

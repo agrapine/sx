@@ -156,7 +156,71 @@ sema_control :: scope {
         err_reported;
     }
 
-    private inspectRaisedMember :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, inner: ast.NodeId, dstErrTy: u32) -> RaisedTagInfo {
+    emitAmbiguousErrMember :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, setTy: u32, ename: string) {
+        tt := *ctx.irMod.types;
+        tags := tt.meta.items[setTy].errorTags;
+        buf := List(u8).withCapacity(64);
+        defer buf.deinit();
+        cnt : i64 = 0;
+        i : i64 = 0;
+        while i < tags.len {
+            et := tt.errorTags.items[tags.items[i]];
+            if slice.equal(et.name, ename) {
+                if cnt > 0 { ir_types.appendStr(*buf, ", "); }
+                if et.owner != 0 and (et.owner as i64) < tt.errorOwners.len {
+                    onmSid := tt.errorOwners.items[et.owner].name;
+                    if onmSid != 0 {
+                        onm := tt.getString(onmSid);
+                        if onm.len > 0 {
+                            ir_types.appendStr(*buf, onm);
+                            buf.append('.');
+                        }
+                    }
+                }
+                ir_types.appendStr(*buf, et.name);
+                cnt += 1;
+            }
+            i += 1;
+        }
+        ctx.setErrWithHelpAt(
+            modId,
+            nid,
+            concat("'", concat(ename, concat("' names more than one member: ", buf.items))),
+            "write the set that declares the one you mean",
+        );
+    }
+
+    private emitMemberNotInChannel :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, chanTy: u32, prefix: string, leaf: string) {
+        tt := *ctx.irMod.types;
+        msg := concat("the error channel '", concat(tt.formatTypeName(chanTy), concat("' does not carry '", concat(prefix, concat(".", concat(leaf, "' — this arm can never match"))))));
+        tags := tt.meta.items[chanTy].errorTags;
+        if tags.len == 0 {
+            ctx.setErrAt(modId, nid, msg);
+            return;
+        }
+        buf := List(u8).withCapacity(64);
+        defer buf.deinit();
+        i : i64 = 0;
+        while i < tags.len {
+            if i > 0 { ir_types.appendStr(*buf, ", "); }
+            et := tt.errorTags.items[tags.items[i]];
+            if et.owner != 0 and (et.owner as i64) < tt.errorOwners.len {
+                onmSid := tt.errorOwners.items[et.owner].name;
+                if onmSid != 0 {
+                    onm := tt.getString(onmSid);
+                    if onm.len > 0 {
+                        ir_types.appendStr(*buf, onm);
+                        buf.append('.');
+                    }
+                }
+            }
+            ir_types.appendStr(*buf, et.name);
+            i += 1;
+        }
+        ctx.setErrWithHelpAt(modId, nid, msg, concat("it carries: ", buf.items));
+    }
+
+    private inspectRaisedMember :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, inner: ast.NodeId, dstErrTy: u32, raiseNid: ast.NodeId) -> RaisedTagInfo {
         tree := ctx.treeOf(modId);
         tt := *ctx.irMod.types;
         head := inner;
@@ -172,13 +236,13 @@ sema_control :: scope {
         match tree.nodes.items[head].data {
             case .enum_literal: |ename| {
                 if isOpenErrorChannel(tt, dstErrTy) or ctx.fnState.writesInferredChannel or currentBoundary(ctx) != null {
-                    ctx.setErrAt(modId, inner, concat("'.", concat(ename, concat("' needs an error channel in hand, and the enclosing '!' is inferred; qualify the member ('Set.", concat(ename, "')")))));
+                    ctx.setErrAt(modId, raiseNid, concat("`.", concat(ename, concat("` needs an error channel in hand, and the enclosing `!` is inferred — qualify the member (`Set.", concat(ename, "`)")))));
                     return .err_reported;
                 }
                 match lookupErrorTagUnique(ctx, dstErrTy, ename) {
                     case .one: |tid| return .single(tid);
                     case .ambiguous: {
-                        ctx.setErrAt(modId, inner, concat("ambiguous error member '", concat(ename, concat("' in '", concat(tt.formatTypeName(dstErrTy), "': qualify it with its error set")))));
+                        emitAmbiguousErrMember(ctx, modId, inner, dstErrTy, ename);
                         return .err_reported;
                     }
                     case .none: return .dynamic;
@@ -187,13 +251,20 @@ sema_control :: scope {
             case .field_access: |faIdx| {
                 fa := tree.fieldAccesses.items[faIdx];
                 if isLegacyErrorIdent(tree, fa.object) {
-                    ctx.setErrAt(modId, inner, "use '.Member' or 'Set.Member' instead of 'error.Member'");
+                    ctx.setErrWithHelpAt(modId, inner, concat("`error.", concat(fa.field, "` is not a value — an error member belongs to the set that declares it")), concat("write `Set.", concat(fa.field, concat("`, or `.", concat(fa.field, "` where the channel is already in hand")))));
                     return .err_reported;
                 }
                 if objTy := sema_types.resolveConcreteType(ctx, modId, scopeId, fa.object, *ctx.fnState.subst) {
                     if tt.kindOf(objTy) == .error_ty {
                         match lookupErrorTagUnique(ctx, objTy, fa.field) {
-                            case .one: |tid| return .single(tid);
+                            case .one: |tid| {
+                                if head == inner and tt.errorTags.items[tid].payloadTy != ir_types.TYPE_VOID {
+                                    pt := tt.errorTags.items[tid].payloadTy;
+                                    ctx.setErrWithHelpAt(modId, raiseNid, concat("'", concat(fa.field, concat("' carries a payload of type '", concat(sema_types.diagnosticTypeName(ctx, pt), "', and this names it bare")))), concat("construct it — '.", concat(fa.field, "{ … }'")));
+                                    return .err_reported;
+                                }
+                                return .single(tid);
+                            }
                             case .ambiguous: {
                                 ctx.setErrAt(modId, inner, concat("ambiguous error member '", concat(fa.field, concat("' in '", concat(tt.formatTypeName(objTy), "'")))));
                                 return .err_reported;
@@ -234,10 +305,22 @@ sema_control :: scope {
     lowerNullCoalesce :: (ctx: *sema_ctx.SemaCtx, idx: u32, expectedTy: ?u32, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
         tree := ctx.treeOf(modId);
         nc := tree.nullCoalesces.items[idx];
-        lv := sema_expr.lowerExprForOpt(ctx, nc.lhs, null) ?? return null;
+        savedEp := ctx.fnState.errorPathNode;
+        savedPo := ctx.fnState.errorPathPureOnly;
+        ctx.fnState.errorPathNode = nc.lhs;
+        ctx.fnState.errorPathPureOnly = false;
+        lvOpt := sema_expr.lowerExprForOpt(ctx, nc.lhs, null);
+        ctx.fnState.errorPathNode = savedEp;
+        ctx.fnState.errorPathPureOnly = savedPo;
+        lv := lvOpt ?? return null;
         if lv.diverged or ctx.builder.isDead() { return lv; }
+        if lv.ty == sir.TYPE_UNRESOLVED { return null; }
         if ctx.irMod.types.kindOf(lv.ty) != .optional {
-            ctx.setErrAt(modId, nc.lhs, "'??' requires an optional left operand");
+            if ctx.irMod.types.kindOf(lv.ty) == .failable {
+                ctx.setErrAt(modId, nc.lhs, sema_stmt.FAILABLE_MARKER_MSG);
+                ctx.keepErr();
+            }
+            ctx.setErrAt(modId, nc.lhs, concat("left operand of '??' must be an optional, but has type '", concat(ctx.irMod.types.formatTypeName(lv.ty), "'")));
             return null;
         }
         chTy := ctx.irMod.types.types.items[lv.ty].elemTy;
@@ -269,11 +352,27 @@ sema_control :: scope {
         }
         rv := rvOpt;
         if !ctx.builder.isDead() and !rv.diverged and rv.ty != ir_types.TYPE_NORETURN {
+            tt := *ctx.irMod.types;
+            if tt.kindOf(chTy) == .struct_ty and tt.types.items[chTy].isAnon and !sema_types.sameType(tt, rv.ty, chTy) and !sema_types.canImplicitConvert(tt, rv.ty, chTy) {
+                ctx.setErrAt(modId, nc.rhs, concat("'??' default has type '", concat(sema_types.diagnosticTypeName(ctx, rv.ty), concat("', but the optional's payload is '", concat(sema_types.diagnosticTypeName(ctx, chTy), "'")))));
+                replaceProvenPresent(ctx, *beforePres);
+                replaceStringList(*ctx.fnState.provenNoErr, *beforeNoErr);
+                return null;
+            }
             c := sema_coerce.coerceVal(ctx, rv, chTy, modId, nc.rhs) ?? {
+                if !ctx.hasErr() {
+                    ctx.setErrAt(modId, nc.rhs, concat("'??' default has type '", concat(sema_types.diagnosticTypeName(ctx, rv.ty), concat("', but the optional's payload is '", concat(sema_types.diagnosticTypeName(ctx, chTy), "'")))));
+                }
                 replaceProvenPresent(ctx, *beforePres);
                 replaceStringList(*ctx.fnState.provenNoErr, *beforeNoErr);
                 return null;
             };
+            if c.failedCoerce {
+                ctx.setErrAt(modId, nc.rhs, concat("'??' default has type '", concat(sema_types.diagnosticTypeName(ctx, rv.ty), concat("', but the optional's payload is '", concat(sema_types.diagnosticTypeName(ctx, chTy), "'")))));
+                replaceProvenPresent(ctx, *beforePres);
+                replaceStringList(*ctx.fnState.provenNoErr, *beforeNoErr);
+                return null;
+            }
             nArgs : [1]u32 = .[ c.ref ];
             ctx.builder.br(mergeBlk, nArgs[0..1]);
             restoreProvenPresent(ctx, *beforePres);
@@ -315,7 +414,7 @@ sema_control :: scope {
         hasFailSite := false;
         analyzeTryBoundary(ctx, modId, ctx.fnState.scopeId, blockNid, *tags, *isDyn, *hasFailSite);
         if !hasFailSite or (!isDyn and tags.len == 0) {
-            ctx.setErrAt(modId, tryNid, "'try' on a block needs a body that can fail; this one has no 'try' or 'raise'");
+            ctx.setErrAt(modId, tryNid, "`try` on a block needs a body that can fail; this one has no `try` or `raise`");
             return null;
         }
 
@@ -467,9 +566,13 @@ sema_control :: scope {
         tree := ctx.treeOf(modId);
         inBoundary := currentBoundary(ctx) != null;
         if !inBoundary and !isFailableRetTy(tt, ctx.fnState.retTy) {
-            ctx.setErrAt(modId, nid, "'try' is only valid inside a failable function");
+            ctx.setErrAt(modId, nid, "`try` is only valid inside a failable function (a return type with `!` or `!Named`)");
             return null;
         }
+        savedEp := ctx.fnState.errorPathNode;
+        savedPo := ctx.fnState.errorPathPureOnly;
+        ctx.fnState.errorPathNode = inner;
+        ctx.fnState.errorPathPureOnly = false;
         fvOpt : ?sema_ctx.ExprVal = null;
         match tree.nodes.items[inner].data {
             case .block: |bIdx| {
@@ -479,11 +582,13 @@ sema_control :: scope {
                 fvOpt = sema_expr.lowerExpr(ctx, inner, null);
             }
         }
+        ctx.fnState.errorPathNode = savedEp;
+        ctx.fnState.errorPathPureOnly = savedPo;
         fv := fvOpt ?? return null;
         if fv.diverged or ctx.builder.isDead() { return fv; }
         fk := tt.kindOf(fv.ty);
         if fk != .failable and fk != .error_ty {
-            ctx.setErrAt(modId, nid, concat("'try' requires a failable expression; operand has type '", concat(tt.formatTypeName(fv.ty), "'")));
+            ctx.setErrAt(modId, nid, concat("`try` requires a failable expression; operand has type '", concat(tt.formatTypeName(fv.ty), "'")));
             return null;
         }
         valTy : u32 = ir_types.TYPE_VOID;
@@ -526,6 +631,7 @@ sema_control :: scope {
                         callerErrTags := tt.meta.items[callerErrTy].errorTags;
                         if cShape := closureCallShapeKey(ctx, modId, inner) {
                             handledNamedClosure = true;
+                            anyMissing := false;
                             ki : i64 = 0;
                             while ki < ctx.inferredErrShapeKeys.len {
                                 if slice.equal(ctx.inferredErrShapeKeys.items[ki], cShape) {
@@ -537,14 +643,16 @@ sema_control :: scope {
                                         ti += 1;
                                     }
                                     if !okTag {
-                                        ctx.setErrAt(modId, nid, concat("error member from closure call is not in caller's error set '", concat(tt.formatTypeName(callerErrTy), "'")));
-                                        return null;
+                                        ctx.setErrAt(modId, nid, concat("error member '", concat(tt.errorTags.items[rtag].name, concat("' is not in caller's error set '", concat(tt.formatTypeName(callerErrTy), "'")))));
+                                        ctx.keepErr();
+                                        anyMissing = true;
                                     }
                                 }
                                 ki += 1;
                             }
+                            if anyMissing { return null; }
                         } else {
-                            ctx.setErrAt(modId, nid, concat("cannot forward a bare-'!' result through the named error set '", concat(tt.formatTypeName(callerErrTy), "': the source channel has no static member set")));
+                            ctx.setErrAt(modId, nid, concat("cannot forward a bare-`!` result through the named error set '", concat(tt.formatTypeName(callerErrTy), "' — the source channel has no static member set")));
                             return null;
                         }
                     }
@@ -603,6 +711,10 @@ sema_control :: scope {
             }
             else: {}
         }
+        savedEp := ctx.fnState.errorPathNode;
+        savedPo := ctx.fnState.errorPathPureOnly;
+        ctx.fnState.errorPathNode = opNode;
+        ctx.fnState.errorPathPureOnly = false;
         fvOpt : ?sema_ctx.ExprVal = null;
         if isBoundary {
             tailExp : ?u32 = null;
@@ -615,11 +727,13 @@ sema_control :: scope {
         } else {
             fvOpt = sema_expr.lowerExpr(ctx, opNode, null);
         }
+        ctx.fnState.errorPathNode = savedEp;
+        ctx.fnState.errorPathPureOnly = savedPo;
         fv := fvOpt ?? return null;
         if fv.diverged or ctx.builder.isDead() { return fv; }
         fk := tt.kindOf(fv.ty);
         if fk != .failable and fk != .error_ty {
-            ctx.setErrAt(modId, ce.operand, "'catch' requires a failable expression");
+            ctx.setErrAt(modId, nid, concat("`catch` requires a failable expression; operand has type '", concat(tt.formatTypeName(fv.ty), "'")));
             return null;
         }
         valTy : u32 = ir_types.TYPE_VOID;
@@ -668,7 +782,7 @@ sema_control :: scope {
         ctx.pushScope();
         bindShadow : ?ShadowProof = null;
         if bn := ce.binding {
-            if !sema_types.checkBindingName(ctx, modId, nid, bn, ce.binding_is_raw) {
+            if !sema_types.checkBindingNameAt(ctx, modId, ce.binding_span ?? ctx.treeOf(modId).nodes.items[nid].span, bn, ce.binding_is_raw) {
                 ctx.popScope();
                 return null;
             }
@@ -784,7 +898,11 @@ sema_control :: scope {
                     }
                 }
                 if !isOpenErrorChannel(tt, dstErrTy) and !isErrorTagInSet(tt, dstErrTy, kt) {
-                    ctx.setErrAt(modId, nid, concat("error member is not in target error set '", concat(tt.formatTypeName(dstErrTy), "'")));
+                    tagRec := tt.errorTags.items[kt];
+                    memberName := if tagRec.owner != 0 and (tagRec.owner as i64) < tt.errorOwners.len
+                        then concat(tt.getString(tt.errorOwners.items[tagRec.owner].name), concat(".", tagRec.name))
+                        else tagRec.name;
+                    ctx.setErrAt(modId, nid, concat("error member '", concat(memberName, concat("' is not in caller's error set '", concat(tt.formatTypeName(dstErrTy), "'")))));
                     return null;
                 }
                 if sema_types.sameType(tt, errVal.ty, dstErrTy) {
@@ -793,6 +911,7 @@ sema_control :: scope {
                 return ctx.builder.conv(.bitcast, errVal.ref, errVal.ty, dstErrTy);
             }
             etags := tt.meta.items[errVal.ty].errorTags;
+            hadMissing := false;
             ti : i64 = 0;
             while ti < etags.len {
                 rtag := etags.items[ti];
@@ -803,11 +922,17 @@ sema_control :: scope {
                     }
                 }
                 if !isOpenErrorChannel(tt, dstErrTy) and !isErrorTagInSet(tt, dstErrTy, rtag) {
-                    ctx.setErrAt(modId, nid, concat("error member is not in target error set '", concat(tt.formatTypeName(dstErrTy), "'")));
-                    return null;
+                    ctx.setErrAt(modId, nid, concat("error member '", concat(tt.errorTags.items[rtag].name, concat("' is not in caller's error set '", concat(tt.formatTypeName(dstErrTy), "'")))));
+                    if ctx.keepingBody() {
+                        ctx.keepErr();
+                        hadMissing = true;
+                    } else {
+                        return null;
+                    }
                 }
                 ti += 1;
             }
+            if hadMissing { return null; }
             if sema_types.sameType(tt, errVal.ty, dstErrTy) {
                 return errVal.ref;
             }
@@ -853,11 +978,23 @@ sema_control :: scope {
         }
         errTy := tt.types.items[retTy].auxTy;
         coercedErrRef := coerceErrorForChannel(ctx, errVal, errTy, knownTag, false, modId, nid) ?? return;
-        retRef := packFailableFromSuccess(ctx, retTy, null, coercedErrRef);
         sema_stmt.runDefersDownTo(ctx, 0);
-        if !ctx.hasErr() and !ctx.builder.isDead() {
-            ctx.builder.ret(retRef);
+        if ctx.hasErr() or ctx.builder.isDead() { return; }
+
+        // A separate result at each error exit reserves the full success
+        // value on the stack for every try in an unoptimized function.
+        args : [1]u32 = .[ coercedErrRef ];
+        if exit := ctx.fnState.errorReturnBlock {
+            ctx.builder.br(exit, args[0..1]);
+            return;
         }
+        params : [1]u32 = .[ errTy ];
+        exit := ctx.builder.appendBlock(ctx.nextBlockName("error_return"), params[0..1]);
+        ctx.fnState.errorReturnBlock = exit;
+        ctx.builder.br(exit, args[0..1]);
+        ctx.builder.switchToBlock(exit);
+        err := ctx.builder.blockParam(errTy, exit, 0);
+        ctx.builder.ret(packFailableFromSuccess(ctx, retTy, null, err));
     }
 
     lowerRaiseExpr :: (ctx: *sema_ctx.SemaCtx, inner: ast.NodeId, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
@@ -870,11 +1007,15 @@ sema_control :: scope {
         } else if ct := retErrChannelTy(tt, ctx.fnState.retTy) {
             errTy = ct;
         } else {
-            ctx.setErrAt(modId, nid, "'raise' inside a non-failable function");
+            if ctx.fnState.isLambda {
+                ctx.setErrAt(modId, nid, "lambda body raises; declare its return type explicitly with `-> (T, !)` or `-> (T, !Named)`");
+            } else {
+                ctx.setErrAt(modId, nid, "`raise` is only valid inside a failable function (a return type with `!` or `!Named`)");
+            }
             return null;
         }
         knownTag : ?u32 = null;
-        match inspectRaisedMember(ctx, modId, ctx.fnState.scopeId, inner, errTy) {
+        match inspectRaisedMember(ctx, modId, ctx.fnState.scopeId, inner, errTy, nid) {
             case .err_reported: return null;
             case .single: |tid| { knownTag = tid; }
             case .dynamic: {}
@@ -885,7 +1026,7 @@ sema_control :: scope {
             recordOpenTagsToShapeKey(ctx, modId, ev, inner);
             if !recordExprErrCallees(ctx, ctx.fnState.fid, ev) {
                 if !isOpenErrorChannel(tt, errTy) {
-                    ctx.setErrAt(modId, nid, concat("cannot forward a bare-'!' result through the named error set '", concat(tt.formatTypeName(errTy), "': the source channel has no static member set")));
+                    ctx.setErrAt(modId, nid, concat("cannot forward a bare-`!` result through the named error set '", concat(tt.formatTypeName(errTy), "' — the source channel has no static member set")));
                     return null;
                 }
                 ctx.funcs.items[ctx.fnState.fid].hasDynamicErr = true;
@@ -923,12 +1064,38 @@ sema_control :: scope {
         curSrc : sema_ctx.RetCallableSource = if isLambdaNode then .lambda_lit else .fn_ptr;
         if prevSrc := ctx.fnState.retCallableSrc {
             if prevSrc != curSrc or (isLambdaEnv and ctx.fnState.retCallableNode != valNode) {
-                ctx.setErrAt(modId, nid, "return-position callable binder cannot return two different callable types");
+                binderN := ctx.fnState.returnBinderNode ?? nid;
+                binderName := "F";
+                match tree.nodes.items[binderN].data {
+                    case .type_expr: |ti| { binderName = tree.typeExprs.items[ti].name; }
+                    else: {}
+                }
+                firstTy := ctx.fnState.retCallableTy ?? valTy;
+                firstName := sema_types.diagnosticTypeName(ctx, firstTy);
+                secondName := sema_types.diagnosticTypeName(ctx, valTy);
+                if prevSrc == .lambda_lit and tt.kindOf(firstTy) == .function {
+                    firstName = concat("Closure", firstName);
+                }
+                if curSrc == .lambda_lit and tt.kindOf(valTy) == .function {
+                    secondName = concat("Closure", secondName);
+                }
+                if prevSrc == .fn_ptr and curSrc == .lambda_lit {
+                    tmp := firstName;
+                    firstName = secondName;
+                    secondName = tmp;
+                }
+                ctx.setErrWithHelpAt(
+                    modId,
+                    binderN,
+                    concat("'$", concat(binderName, concat("' is the callable this body hands back, and this body hands back two: '", concat(firstName, concat("' and '", concat(secondName, "'")))))),
+                    "one literal on two paths is one type; two literals are two types — erase both with 'mem.closure(...)' to hand back one",
+                );
                 return false;
             }
         } else {
             ctx.fnState.retCallableSrc = curSrc;
             ctx.fnState.retCallableNode = valNode;
+            ctx.fnState.retCallableTy = valTy;
         }
         return true;
     }
@@ -1000,13 +1167,33 @@ sema_control :: scope {
         return false;
     }
 
+    funcInferredChannel :: (ctx: *sema_ctx.SemaCtx, fid: u32) -> ?u32 {
+        fi := ctx.funcs.items[fid];
+        ftree := ctx.treeOf(fi.modId);
+        match ftree.nodes.items[fi.nodeId].data {
+            case .fn_decl: |fIdx| {
+                fd := ftree.fnDecls.items[fIdx];
+                return inferredDeclChannel(ctx, fi.modId, fi.scopeId, fi.nodeId, fd.body, *fi.subst);
+            }
+            else: return null;
+        }
+    }
+
     private recordForwardedErrChannel :: (ctx: *sema_ctx.SemaCtx, ev: sema_ctx.ExprVal, srcErrTy: u32, dstErrTy: u32, modId: u32, vn: ast.NodeId) -> bool {
         tt := *ctx.irMod.types;
         if isOpenErrorChannel(tt, srcErrTy) {
             recordOpenTagsToShapeKey(ctx, modId, ev, vn);
+            if !isOpenErrorChannel(tt, dstErrTy) {
+                if cfid := ev.calleeFid {
+                    if funcInferredChannel(ctx, cfid) == null {
+                        ctx.setErrAt(modId, vn, concat("cannot forward a bare-`!` result through the named error set '", concat(tt.formatTypeName(dstErrTy), "' — the source channel has no static member set")));
+                        return false;
+                    }
+                }
+            }
             if !recordExprErrCallees(ctx, ctx.fnState.fid, ev) {
                 if !isOpenErrorChannel(tt, dstErrTy) {
-                    ctx.setErrAt(modId, vn, concat("cannot forward a bare-'!' result through the named error set '", concat(tt.formatTypeName(dstErrTy), "': the source channel has no static member set")));
+                    ctx.setErrAt(modId, vn, concat("cannot forward a bare-`!` result through the named error set '", concat(tt.formatTypeName(dstErrTy), "' — the source channel has no static member set")));
                     return false;
                 }
                 ctx.funcs.items[ctx.fnState.fid].hasDynamicErr = true;
@@ -1061,7 +1248,7 @@ sema_control :: scope {
             if errTy := retErrChannelTy(tt, f.retTy) {
                 if !isOpenErrorChannel(tt, errTy) {
                     if f.hasDynamicErr {
-                        ctx.setErrAt(f.modId, f.nodeId, concat("cannot forward a bare-'!' result through the named error set '", concat(tt.formatTypeName(errTy), "': the source channel has no static member set")));
+                        ctx.setErrAt(f.modId, f.nodeId, concat("cannot forward a bare-`!` result through the named error set '", concat(tt.formatTypeName(errTy), "' — the source channel has no static member set")));
                         return;
                     }
                     ti : i64 = 0;
@@ -1097,7 +1284,12 @@ sema_control :: scope {
         srcSlots := if srcValTr.kind == .void then 0 else if srcValTr.kind == .struct_ty and srcValTr.isAnon then srcValTr.fields.len else 1;
         dstSlots := if dstValTr.kind == .void then 0 else if dstValTr.kind == .struct_ty and dstValTr.isAnon then dstValTr.fields.len else 1;
         if srcSlots != dstSlots {
-            ctx.setErrAt(modId, vn, "cannot forward failable result: value slot counts do not match");
+            msg := List(u8).withCapacity(96);
+            ir_types.appendStr(*msg, "cannot forward this failable result: it carries ");
+            ir_types.appendI64(*msg, srcSlots);
+            ir_types.appendStr(*msg, if srcSlots == 1 then " value slot, but the function returns " else " value slots, but the function returns ");
+            ir_types.appendI64(*msg, dstSlots);
+            ctx.setErrAt(modId, vn, msg.items);
             return null;
         }
 
@@ -1296,8 +1488,19 @@ sema_control :: scope {
         tt := *ctx.irMod.types;
         retTy := ctx.fnState.retTy;
         if vn := valOpt {
+            if pnm := sema_stmt.barePackIdentName(ctx, modId, vn) {
+                sema_stmt.diagPackAsValue(ctx, modId, vn, pnm, .return_value);
+                return null;
+            }
             if ctx.fnState.retTyPending {
-                ev := sema_expr.lowerExpr(ctx, vn, null) ?? return null;
+                savedEp := ctx.fnState.errorPathNode;
+                savedPo := ctx.fnState.errorPathPureOnly;
+                ctx.fnState.errorPathNode = vn;
+                ctx.fnState.errorPathPureOnly = false;
+                evOpt := sema_expr.lowerExpr(ctx, vn, null);
+                ctx.fnState.errorPathNode = savedEp;
+                ctx.fnState.errorPathPureOnly = savedPo;
+                ev := evOpt ?? return null;
                 if ev.diverged or ctx.builder.isDead() or ev.ty == ir_types.TYPE_NORETURN {
                     if !ctx.builder.isDead() { ctx.builder.emitUnreachable(); }
                     return sema_ctx.ExprVal{ ty = ir_types.TYPE_NORETURN, diverged = true };
@@ -1305,6 +1508,13 @@ sema_control :: scope {
                 if sema_build_block.rejectReturn(ctx, modId, vn, ev.ty) { return null; }
                 if !checkGenericRetCallable(ctx, modId, nid, vn, ev.ty) { return null; }
                 if ctx.fnState.retTyPending {
+                    if ev.ty == sir.TYPE_UNRESOLVED or sema_types.typeCarriesUnresolved(ctx, ev.ty) {
+                        if ctx.keptErrs.len > 0 or ctx.fnState.keptStmtErrs > 0 {
+                            _ = settlePendingReturn(ctx, ev.ty);
+                        }
+                        if !ctx.builder.isDead() { ctx.builder.emitUnreachable(); }
+                        return sema_ctx.ExprVal{ ty = ir_types.TYPE_NORETURN, diverged = true };
+                    }
                     if sema_decl.refuseUntypedReturn(ctx, modId, vn) { return null; }
                     if !settlePendingReturn(ctx, ev.ty) { return null; }
                 }
@@ -1362,7 +1572,7 @@ sema_control :: scope {
                             }
                             errNode := tree.tupleElements.items[tl.elements.start + (nVals as u32)].value;
                             knownTag : ?u32 = null;
-                            match inspectRaisedMember(ctx, modId, ctx.fnState.scopeId, errNode, errTy) {
+                            match inspectRaisedMember(ctx, modId, ctx.fnState.scopeId, errNode, errTy, errNode) {
                                 case .err_reported: return null;
                                 case .single: |tid| { knownTag = tid; }
                                 case .dynamic: {}
@@ -1373,7 +1583,7 @@ sema_control :: scope {
                                 recordOpenTagsToShapeKey(ctx, modId, evErr, errNode);
                                 if !recordExprErrCallees(ctx, ctx.fnState.fid, evErr) {
                                     if !isOpenErrorChannel(tt, errTy) {
-                                        ctx.setErrAt(modId, errNode, concat("cannot forward a bare-'!' result through the named error set '", concat(tt.formatTypeName(errTy), "': the source channel has no static member set")));
+                                        ctx.setErrAt(modId, errNode, concat("cannot forward a bare-`!` result through the named error set '", concat(tt.formatTypeName(errTy), "' — the source channel has no static member set")));
                                         return null;
                                     }
                                     ctx.funcs.items[ctx.fnState.fid].hasDynamicErr = true;
@@ -1394,7 +1604,16 @@ sema_control :: scope {
             }
             valExp : ?u32 = if tt.kindOf(retTy) == .failable then (if tt.types.items[retTy].elemTy == ir_types.TYPE_VOID then tt.types.items[retTy].auxTy else tt.types.items[retTy].elemTy) else retTy;
             if returnIsValueType(ctx) and sema_expr.isAnonSpreadLiteral(ctx.treeOf(modId), vn) { valExp = null; }
-            ev := sema_expr.lowerExpr(ctx, vn, valExp) ?? return null;
+            savedEp := ctx.fnState.errorPathNode;
+            savedPo := ctx.fnState.errorPathPureOnly;
+            if isFailableRetTy(tt, retTy) {
+                ctx.fnState.errorPathNode = vn;
+                ctx.fnState.errorPathPureOnly = false;
+            }
+            evOpt := sema_expr.lowerExpr(ctx, vn, valExp);
+            ctx.fnState.errorPathNode = savedEp;
+            ctx.fnState.errorPathPureOnly = savedPo;
+            ev := evOpt ?? return null;
             if ev.diverged or ctx.builder.isDead() { return sema_ctx.ExprVal{ ty = ir_types.TYPE_NORETURN, diverged = true }; }
             if sema_build_block.rejectReturn(ctx, modId, vn, ev.ty) { return null; }
             if !checkGenericRetCallable(ctx, modId, nid, vn, ev.ty) { return null; }
@@ -1428,7 +1647,35 @@ sema_control :: scope {
             } else if tt.kindOf(retTy) == .error_ty and ev.ty == ir_types.TYPE_VOID {
                 retRef = ctx.builder.constNull(retTy);
             } else {
-                c := sema_coerce.coerceVal(ctx, ev, retTy, modId, vn) ?? return null;
+                retValTy := if tt.kindOf(retTy) == .failable then tt.types.items[retTy].elemTy else retTy;
+                retTr := tt.types.items[retValTy];
+                if retTr.kind == .struct_ty and retTr.isAnon and retTr.fields.len >= 2 {
+                    evTr := tt.types.items[ev.ty];
+                    evIsProduct := evTr.kind == .struct_ty and evTr.isAnon and evTr.fields.len >= 2;
+                    if !evIsProduct and evTr.kind != .failable {
+                        isTupleLit := false;
+                        match ctx.treeOf(modId).nodes.items[vn].data {
+                            case .tuple_literal: |_| { isTupleLit = true; }
+                            else: {}
+                        }
+                        if !isTupleLit {
+                            buf := List(u8).withCapacity(80);
+                            ir_types.appendStr(*buf, "this function returns ");
+                            ir_types.appendU32(*buf, retTr.fields.len as u32);
+                            ir_types.appendStr(*buf, " values — return them as `return a, b`, not a single value");
+                            ctx.setErrAt(modId, vn, buf.items);
+                            return null;
+                        }
+                    }
+                }
+                retErrNid := vn;
+                effRet := if tt.kindOf(retTy) == .optional then tt.types.items[retTy].elemTy else retTy;
+                if (tt.kindOf(effRet) == .struct_ty and tt.types.items[effRet].isInterface and ev.addrRef == null and tt.kindOf(ev.ty) != .pointer) or
+                    (tt.kindOf(retTy) == .enum_ty and tt.isInt(ev.ty))
+                {
+                    retErrNid = nid;
+                }
+                c := sema_coerce.coerceValAt(ctx, ev, retTy, modId, retErrNid, .ret) ?? return null;
                 retRef = c.ref;
             }
             sema_stmt.runDefersDownTo(ctx, 0);
@@ -1456,7 +1703,7 @@ sema_control :: scope {
             } else if retTy == ir_types.TYPE_VOID {
                 ctx.builder.retVoid();
             } else {
-                ctx.setErrAt(modId, nid, concat("return requires a value of type ", tt.formatTypeName(retTy)));
+                ctx.setErrAt(modId, nid, concat("function returns '", concat(tt.formatTypeName(retTy), "' but this `return` carries no value — return a value of that type")));
                 return null;
             }
         }
@@ -2314,7 +2561,7 @@ sema_control :: scope {
         if lv := savedGuardLocal {
             lv.guardedByErr = savedGuardErr;
         }
-        materializeOpenErrorLocals(ctx, tree, sn, prevLocalsLen, modId);
+        materializeOpenErrorLocals(ctx, ctx.treeOf(modId), sn, prevLocalsLen, modId);
     }
 
     private isTailControlNode :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
@@ -2407,6 +2654,14 @@ sema_control :: scope {
     }
 
     lowerForwardTailNode :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, nid: ast.NodeId, expectedTy: ?u32, modId: u32) -> ?sema_ctx.ExprVal {
+        savedEp := ctx.fnState.errorPathNode;
+        savedPo := ctx.fnState.errorPathPureOnly;
+        ctx.fnState.errorPathNode = nid;
+        ctx.fnState.errorPathPureOnly = false;
+        defer {
+            ctx.fnState.errorPathNode = savedEp;
+            ctx.fnState.errorPathPureOnly = savedPo;
+        }
         if !isTailControlNode(tree, nid) { return sema_expr.lowerExpr(ctx, nid, expectedTy); }
         savedTail := inForwardTail;
         savedTailFid := forwardTailFnFid;
@@ -2470,22 +2725,41 @@ sema_control :: scope {
             }
             return sema_ctx.ExprVal{ ref = 0, ty = ir_types.TYPE_VOID };
         }
+        poisonMark := ctx.fnState.poisoned.len;
+        defer { ctx.fnState.poisoned.len = poisonMark; }
         si : u32 = 0;
         while si + 1 < n {
+            tree = ctx.treeOf(modId);
             sn := tree.nodeIds.items[bk.stmts.start + si];
             recordDeclShadows(ctx, tree, sn, localsMark, *shadows);
+            mark := markStmt(ctx);
             lowerBlockStmt(ctx, tree, sn, modId);
-            if ctx.hasErr() or ctx.builder.isDead() { break; }
+            tree = ctx.treeOf(modId);
+            if ctx.hasErr() {
+                if !keepStmtErr(ctx, tree, sn, modId, mark) { break; }
+            } else if ctx.keptErrs.len > mark.keptErrs and ctx.fnState.locals.len == mark.locals {
+                poisonFailedDecl(ctx, tree, sn, modId);
+            }
+            if ctx.builder.isDead() { break; }
             si += 1;
         }
         res := sema_ctx.ExprVal{ ref = 0, ty = ir_types.TYPE_VOID };
         if !ctx.hasErr() and !ctx.builder.isDead() {
+            tree = ctx.treeOf(modId);
             lastNode := tree.nodeIds.items[bk.stmts.start + n - 1];
             recordDeclShadows(ctx, tree, lastNode, localsMark, *shadows);
             if isErrTail and bk.produces_value and !isDeclOrVoidStmt(tree, lastNode) {
                 _ = lowerErrorOnlyTailNode(ctx, tree, lastNode, modId);
             } else {
                 wantsValue := bk.produces_value and !isDeclOrVoidStmt(tree, lastNode);
+                if wantsValue and isFnBody {
+                    match tree.nodes.items[lastNode].data {
+                        case .if_expr: |ieIdx| {
+                            if tree.ifExprs.items[ieIdx].else_branch == null { wantsValue = false; }
+                        }
+                        else: {}
+                    }
+                }
                 if et := expectedTy {
                     if et == ir_types.TYPE_VOID { wantsValue = false; }
                 }
@@ -2493,9 +2767,12 @@ sema_control :: scope {
                     wantsValue = false;
                 }
                 if wantsValue {
+                    mark := markStmt(ctx);
                     resOpt := if isFwdTail then lowerForwardTailNode(ctx, tree, lastNode, expectedTy, modId) else sema_expr.lowerExpr(ctx, lastNode, expectedTy);
                     if r := resOpt {
                         res = r;
+                    } else if ctx.hasErr() and keepStmtErr(ctx, tree, lastNode, modId, mark) {
+                        res = sema_ctx.ExprVal{ ty = ir_types.TYPE_NORETURN, diverged = true };
                     } else {
                         inErrorOnlyTail = savedErrTail;
                         errorOnlyTailFnFid = savedErrTailFid;
@@ -2505,7 +2782,9 @@ sema_control :: scope {
                         return null;
                     }
                 } else {
+                    mark := markStmt(ctx);
                     lowerBlockStmt(ctx, tree, lastNode, modId);
+                    if ctx.hasErr() { _ = keepStmtErr(ctx, tree, lastNode, modId, mark); }
                 }
             }
         }
@@ -2525,6 +2804,116 @@ sema_control :: scope {
             return sema_ctx.ExprVal{ ref = ctx.builder.constNull(ctx.fnState.retTy), ty = ctx.fnState.retTy };
         }
         return res;
+    }
+
+    // The lengths of the stacks of the function before a statement of a block.
+    private StmtMark :: struct {
+        locals: i64;
+        scopes: i64;
+        defers: i64;
+        loops: i64;
+        buildScopes: i64;
+        jniEnvs: i64;
+        keptErrs: i64;
+    }
+
+    private markStmt :: (ctx: *sema_ctx.SemaCtx) -> StmtMark {
+        fs := *ctx.fnState;
+        return StmtMark{
+            locals = fs.locals.len,
+            scopes = fs.scopeMarks.len,
+            defers = fs.defers.len,
+            loops = fs.loops.len,
+            buildScopes = fs.buildScopes.len,
+            jniEnvs = fs.jniEnvStack.len,
+            keptErrs = ctx.keptErrs.len,
+        };
+    }
+
+    // Keeps the error of the failed statement `sn` of the body the keeping drain lowers, and
+    // gives the next statement the stacks the statement started with. A declaration that
+    // failed binds its name with its written type, or poisons it when it has none. False when
+    // lowering stops at the error.
+    private keepStmtErr :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, sn: ast.NodeId, modId: u32, mark: StmtMark) -> bool {
+        kf := ctx.keepGoingFid ?? return false;
+        if kf != ctx.fnState.fid or !ctx.fnState.active { return false; }
+        if ctx.fnState.poisonHit {
+            ctx.errMsg = null;
+            ctx.fnState.poisonHit = false;
+        } else {
+            ctx.keepErr();
+        }
+        ctx.fnState.keptStmtErrs += 1;
+        fs := *ctx.fnState;
+        preservedLocal : ?sema_ctx.LocalVar = null;
+        if fs.locals.len > mark.locals {
+            declNm : ?string = null;
+            match tree.nodes.items[sn].data {
+                case .var_decl: |i| { declNm = tree.varDecls.items[i].name; }
+                case .const_decl: |i| { declNm = tree.constDecls.items[i].name; }
+                else: {}
+            }
+            if dnm := declNm {
+                li := mark.locals;
+                while li < fs.locals.len {
+                    lv := fs.locals.items[li];
+                    if slice.equal(lv.name, dnm) and lv.ty != null {
+                        preservedLocal = lv;
+                        break;
+                    }
+                    li += 1;
+                }
+            }
+        }
+        fs.locals.len = mark.locals;
+        fs.scopeMarks.len = mark.scopes;
+        fs.defers.len = mark.defers;
+        fs.loops.len = mark.loops;
+        fs.buildScopes.len = mark.buildScopes;
+        fs.jniEnvStack.len = mark.jniEnvs;
+        fs.targetSlot = null;
+        fs.literalStorage = null;
+        if ctx.builder.isDead() {
+            noTys : [0]u32 = .[];
+            ctx.builder.switchToBlock(ctx.builder.appendBlock("recover", noTys[0..0]));
+        }
+        if pl := preservedLocal {
+            ctx.addLocal(pl);
+            return true;
+        }
+        poisonFailedDecl(ctx, tree, sn, modId);
+        return true;
+    }
+
+    private poisonFailedDecl :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, sn: ast.NodeId, modId: u32) {
+        name : ?string = null;
+        typeNode : ?ast.NodeId = null;
+        match tree.nodes.items[sn].data {
+            case .var_decl: |i| {
+                name = tree.varDecls.items[i].name;
+                typeNode = tree.varDecls.items[i].type_annotation;
+            }
+            case .const_decl: |i| {
+                name = tree.constDecls.items[i].name;
+                typeNode = tree.constDecls.items[i].type_annotation;
+            }
+            else: {}
+        }
+        nm := name ?? return;
+        if slice.equal(nm, "_") { return; }
+        if ta := typeNode {
+            match sema_types.resolveTypeExpr(ctx, modId, ctx.fnState.scopeId, ta, *ctx.fnState.subst) {
+                case .ok: |tid| {
+                    if !ctx.hasErr() and tid != ir_types.TYPE_VOID {
+                        ctx.addLocal(sema_ctx.LocalVar{ name = nm, ty = tid, ptrRef = ctx.builder.alloca(tid) });
+                        return;
+                    }
+                }
+                else: {}
+            }
+            ctx.errMsg = null;
+        }
+        ctx.fnState.poisoned.append(nm);
     }
 
     CondProof :: struct {
@@ -3959,11 +4348,15 @@ sema_control :: scope {
         scopeId := ctx.fnState.scopeId;
         tree := ctx.treeOf(modId);
         ie := tree.ifExprs.items[idx];
+        if bn := ie.binding_name {
+            _ = sema_types.checkBindingNameAt(ctx, modId, ie.binding_span ?? tree.nodes.items[nid].span, bn, ie.binding_is_raw);
+            ctx.keepErr();
+        }
 
         if ie.else_branch == null {
             if et := expectedTy {
                 if et != ir_types.TYPE_VOID and et != ir_types.TYPE_NORETURN {
-                    ctx.setErrAt(modId, ie.condition, "an 'if' used as a value must have an 'else' branch");
+                    ctx.setErrAt(modId, ie.condition, "an `if` used as a value must have an `else` branch");
                     return null;
                 }
             }
@@ -4088,7 +4481,7 @@ sema_control :: scope {
                 return ov;
             }
             if tt.kindOf(ov.ty) != .optional {
-                ctx.setErrAt(modId, ie.condition, "if-binding requires an optional expression");
+                ctx.setErrAt(modId, ie.condition, concat("operand of an optional binding must be an optional, but has type '", concat(tt.formatTypeName(ov.ty), "'")));
                 inErrorOnlyTail = savedErrTail;
                 errorOnlyTailFnFid = savedErrTailFid;
                 return null;
@@ -4106,7 +4499,7 @@ sema_control :: scope {
                 errorOnlyTailFnFid = savedErrTailFid;
                 return cv;
             }
-            condRef = sema_coerce.toBool(ctx, cv) ?? {
+            condRef = sema_coerce.toBool(ctx, cv, sema_ctx.SourceSite{ modId = modId, nid = ie.condition }) ?? {
                 inErrorOnlyTail = savedErrTail;
                 errorOnlyTailFnFid = savedErrTailFid;
                 return null;
@@ -4258,7 +4651,32 @@ sema_control :: scope {
         replaceStringList(*ctx.fnState.provenNoErr, *beforeNoErr);
         replaceProvenPresent(ctx, *beforePres);
         ctx.popScope();
-        tv := tvOpt ?? return null;
+        tv := tvOpt ?? {
+            if ctx.keepingBody() and hasElse {
+                if ctx.fnState.poisonHit {
+                    ctx.errMsg = null;
+                    ctx.fnState.poisonHit = false;
+                } else {
+                    ctx.keepErr();
+                }
+                ctx.builder.switchToBlock(elseBlk);
+                ctx.pushScope();
+                pi = 0;
+                while pi < condProof.noErrsOnFalse.len {
+                    appendUniqueString(*ctx.fnState.provenNoErr, condProof.noErrsOnFalse.items[pi]);
+                    pi += 1;
+                }
+                pi = 0;
+                while pi < condProof.presentOnFalse.len { ctx.fnState.provenPresent.append(condProof.presentOnFalse.items[pi]); pi += 1; }
+                if eb := ie.else_branch {
+                    _ = sema_expr.lowerExpr(ctx, eb, if wantsVal then valTyOpt else ir_types.TYPE_VOID);
+                }
+                ctx.popScope();
+                replaceStringList(*ctx.fnState.provenNoErr, *beforeNoErr);
+                replaceProvenPresent(ctx, *beforePres);
+            }
+            return null;
+        };
         thenAlive := !ctx.builder.isDead() and !tv.diverged and tv.ty != ir_types.TYPE_NORETURN;
         thenDeferJoinBlk : ?u32 = null;
         if thenAlive {
@@ -4280,7 +4698,7 @@ sema_control :: scope {
                         mTys : [1]u32 = .[ vt ];
                         mb := ctx.builder.appendBlock(ctx.nextBlockName("if_merge"), mTys[0..1]);
                         mergeBlkOpt = mb;
-                        c := sema_coerce.coerceVal(ctx, tv, vt, modId, ie.then_branch) ?? return null;
+                        c := sema_coerce.coerceVal(ctx, tv, vt, modId, nid) ?? return null;
                         mArgs : [1]u32 = .[ c.ref ];
                         ctx.builder.br(mb, mArgs[0..1]);
                     } else {
@@ -4366,7 +4784,7 @@ sema_control :: scope {
                 mb := mergeBlkOpt?!;
                 if wantsVal {
                     if vt := valTyOpt {
-                        c := sema_coerce.coerceVal(ctx, ev, vt, modId, eb) ?? return null;
+                        c := sema_coerce.coerceVal(ctx, ev, vt, modId, nid) ?? return null;
                         mArgs : [1]u32 = .[ c.ref ];
                         ctx.builder.br(mb, mArgs[0..1]);
                     } else {
@@ -4404,7 +4822,7 @@ sema_control :: scope {
             ctx.builder.switchToBlock(jb);
             if wantsVal {
                 if vt := valTyOpt {
-                    c := sema_coerce.coerceVal(ctx, tv, vt, modId, ie.then_branch) ?? return null;
+                    c := sema_coerce.coerceVal(ctx, tv, vt, modId, nid) ?? return null;
                     mArgs : [1]u32 = .[ c.ref ];
                     ctx.builder.br(mb, mArgs[0..1]);
                 } else {
@@ -6985,7 +7403,7 @@ sema_control :: scope {
                     case .one: |tid| return tid;
                     case .ambiguous: {
                         if emitErr {
-                            ctx.setErrAt(modId, pat, concat("ambiguous error member '", concat(ename, concat("' in '", concat(tt.formatTypeName(subjTy), "': qualify it with its error set")))));
+                            emitAmbiguousErrMember(ctx, modId, pat, subjTy, ename);
                         }
                         return null;
                     }
@@ -7006,7 +7424,7 @@ sema_control :: scope {
                             }
                         }
                         if emitErr {
-                            ctx.setErrAt(modId, pat, concat("error set '", concat(tt.formatTypeName(subjTy), concat("' has no member '", concat(ename, "'")))));
+                            emitMemberNotInChannel(ctx, modId, pat, subjTy, "", ename);
                         }
                         return null;
                     }
@@ -7018,13 +7436,13 @@ sema_control :: scope {
                     case .one: |tid| return tid;
                     case .ambiguous: {
                         if emitErr {
-                            ctx.setErrAt(modId, pat, concat("ambiguous error member '", concat(ename, concat("' in '", concat(tt.formatTypeName(subjTy), "': qualify it with its error set")))));
+                            emitAmbiguousErrMember(ctx, modId, pat, subjTy, ename);
                         }
                         return null;
                     }
                     case .none: {
                         if emitErr {
-                            ctx.setErrAt(modId, pat, concat("error set '", concat(tt.formatTypeName(subjTy), concat("' has no member '", concat(ename, "'")))));
+                            emitMemberNotInChannel(ctx, modId, pat, subjTy, "", ename);
                         }
                         return null;
                     }
@@ -7034,16 +7452,31 @@ sema_control :: scope {
                 fa := tree.fieldAccesses.items[faIdx];
                 if isLegacyErrorIdent(tree, fa.object) {
                     if emitErr {
-                        ctx.setErrAt(modId, pat, "error match pattern cannot use 'error.Member'; use '.Member' or 'Set.Member'");
+                        ctx.setErrWithHelpAt(modId, pat, concat("`error.", concat(fa.field, "` is not a value — an error member belongs to the set that declares it")), concat("write `Set.", concat(fa.field, concat("`, or `.", concat(fa.field, "` where the channel is already in hand")))));
                     }
                     return null;
                 }
+                prefixSpell := sema_types.extractDotPath(tree, fa.object) ?? "";
                 objTy := sema_types.resolveConcreteType(ctx, modId, scopeId, fa.object, *ctx.fnState.subst) ?? {
-                    if emitErr { ctx.setErrAt(modId, pat, "error match pattern qualifier must name an error set"); }
+                    if emitErr {
+                        ctx.setErrWithHelpAt(
+                            modId,
+                            pat,
+                            concat("'", concat(prefixSpell, "' names no error set")),
+                            concat("a qualified arm names the set that declares the member — write `Set.", concat(fa.field, concat("`, or `.", concat(fa.field, "` where the channel already carries it")))),
+                        );
+                    }
                     return null;
                 };
                 if tt.kindOf(objTy) != .error_ty {
-                    if emitErr { ctx.setErrAt(modId, pat, "error match pattern qualifier must name an error set"); }
+                    if emitErr {
+                        ctx.setErrWithHelpAt(
+                            modId,
+                            pat,
+                            concat("'", concat(prefixSpell, "' names no error set")),
+                            concat("a qualified arm names the set that declares the member — write `Set.", concat(fa.field, concat("`, or `.", concat(fa.field, "` where the channel already carries it")))),
+                        );
+                    }
                     return null;
                 }
                 tid : u32 = 0;
@@ -7051,18 +7484,20 @@ sema_control :: scope {
                     case .one: |t| { tid = t; }
                     case .ambiguous: {
                         if emitErr {
-                            ctx.setErrAt(modId, pat, concat("ambiguous error member '", concat(fa.field, concat("' in '", concat(tt.formatTypeName(objTy), "'")))));
+                            emitAmbiguousErrMember(ctx, modId, pat, objTy, fa.field);
                         }
                         return null;
                     }
                     case .none: {
-                        if emitErr { ctx.setErrAt(modId, pat, concat("unknown error member: ", fa.field)); }
+                        if emitErr {
+                            ctx.setErrAt(modId, pat, concat("error set '", concat(prefixSpell, concat("' has no member '", concat(fa.field, "'")))));
+                        }
                         return null;
                     }
                 }
                 if !isOpenErrorChannel(tt, subjTy) and !isErrorTagInSet(tt, subjTy, tid) {
                     if emitErr {
-                        ctx.setErrAt(modId, pat, concat("error member '", concat(fa.field, concat("' is not in matched error set '", concat(tt.formatTypeName(subjTy), "'")))));
+                        emitMemberNotInChannel(ctx, modId, pat, subjTy, prefixSpell, fa.field);
                     }
                     return null;
                 }
@@ -7485,9 +7920,16 @@ sema_control :: scope {
         while ai < arms.len {
             arm := tree.matchArms.items[arms.start + ai];
             if pat := arm.pattern {
-                if validate and hasBoundInTypePattern(tree, pat) {
-                    ctx.setErrAt(modId, pat, "a binder in a type pattern takes no bound");
-                    return pick;
+                if validate {
+                    if badNid := boundInTypePatternNode(tree, pat) {
+                        bName := "";
+                        match tree.nodes.items[badNid].data {
+                            case .type_expr: |idx| { bName = tree.typeExprs.items[idx].name; }
+                            else: {}
+                        }
+                        ctx.setErrAt(modId, badNid, concat("a binder in a type pattern takes no bound: '$", concat(bName, "' captures what the subject holds at its place")));
+                        return pick;
+                    }
                 }
                 if pick.chosen == null {
                     trial := List(TypePatternBinding){};
@@ -7556,20 +7998,21 @@ sema_control :: scope {
     // of its bound: an `else:` arm, an arm that selects for the type a
     // concrete alternative names, or an arm whose pattern covers the shape of
     // an alternative that holds a binder.
-    private binderMatchCoversAlternatives :: (ctx: *sema_ctx.SemaCtx, modId: u32, subject: string, arms: ast.SliceRange) -> bool {
+    private uncoveredBinderAlternatives :: (ctx: *sema_ctx.SemaCtx, modId: u32, subject: string, arms: ast.SliceRange) -> List(ast.NodeId) {
+        missing := List(ast.NodeId){};
         tree := ctx.treeOf(modId);
         ai : u32 = 0;
         while ai < arms.len {
-            if tree.matchArms.items[arms.start + ai].pattern == null { return true; }
+            if tree.matchArms.items[arms.start + ai].pattern == null { return missing; }
             ai += 1;
         }
-        rt := ctx.fnState.returnBinderNode ?? return true;
+        rt := ctx.fnState.returnBinderNode ?? return missing;
         fnMod := ctx.fnState.modId;
         fnTree := ctx.treeOf(fnMod);
         bounds := ast.SliceRange{};
         match fnTree.nodes.items[rt].data {
             case .type_expr: |tIdx| { bounds = fnTree.typeExprs.items[tIdx].type_bounds; }
-            else: return true;
+            else: return missing;
         }
         bi : u32 = 0;
         while bi < bounds.len {
@@ -7601,12 +8044,18 @@ sema_control :: scope {
                                 case .ok: |t| { altTy = t; }
                                 else: {}
                             }
-                            at := altTy ?? return true;
-                            pick := selectInlineMatchArm(ctx, modId, ctx.fnState.scopeId, arms, .type_v(at), false);
-                            if ctx.hasErr() { return true; }
-                            covered = pick.chosen != null;
+                            if at := altTy {
+                                pick := selectInlineMatchArm(ctx, modId, ctx.fnState.scopeId, arms, .type_v(at), false);
+                                if ctx.hasErr() {
+                                    missing.clear();
+                                    return missing;
+                                }
+                                covered = pick.chosen != null;
+                            } else {
+                                covered = true;
+                            }
                         }
-                        if !covered { return false; }
+                        if !covered { missing.append(alt); }
                         li += 1;
                     }
                 }
@@ -7614,7 +8063,7 @@ sema_control :: scope {
             }
             bi += 1;
         }
-        return true;
+        return missing;
     }
 
     // Each `$` binder the type expression `nid` writes.
@@ -7935,11 +8384,23 @@ sema_control :: scope {
         isFwdTail := takeForwardTail(ctx);
 
         isBinderMatch := !me.is_comptime and namesReturnBinder(ctx, tree, me.subject);
-        if isBinderMatch and !isInlineMatchVoidPos(expectedTy) and !binderMatchCoversAlternatives(ctx, modId, spanText(ctx, modId, me.subject), me.arms) {
-            ctx.setErrAt(modId, me.subject, concat("non-exhaustive match on '", concat(spanText(ctx, modId, me.subject), "'")));
-            inErrorOnlyTail = savedErrTail;
-            errorOnlyTailFnFid = savedErrTailFid;
-            return null;
+        if isBinderMatch and !isInlineMatchVoidPos(expectedTy) {
+            missingAlts := uncoveredBinderAlternatives(ctx, modId, spanText(ctx, modId, me.subject), me.arms);
+            defer missingAlts.deinit();
+            if missingAlts.len > 0 {
+                ctx.setErrAt(modId, me.subject, concat("non-exhaustive match on '", concat(spanText(ctx, modId, me.subject), "'")));
+                fnMod := ctx.fnState.modId;
+                mi : i64 = 0;
+                while mi < missingAlts.len {
+                    altN := missingAlts.items[mi];
+                    ctx.appendNoteAt(fnMod, altN, concat("missing alternative: ", spanText(ctx, fnMod, altN)));
+                    mi += 1;
+                }
+                ctx.appendPlainHelp("add an arm for each missing alternative, or add an 'else:' arm");
+                inErrorOnlyTail = savedErrTail;
+                errorOnlyTailFnFid = savedErrTailFid;
+                return null;
+            }
         }
         if me.is_comptime or isBinderMatch {
             hvSubj := imports.evalHostExpr(ctx.graph, tree, me.subject, ctx.graph.target);
@@ -8026,7 +8487,20 @@ sema_control :: scope {
                 } else if eb := pick.elseBody {
                     res = lowerSelectedInlineArm(ctx, tree, eb, expectedTy, modId, isErrTail, isFwdTail);
                 } else if !isInlineMatchVoidPos(expectedTy) {
-                    ctx.setErrAt(modId, nid, "non-exhaustive inline match: no arm matches and there is no 'else:' arm");
+                    match subj {
+                        case .type_v: |tid| {
+                            subjSpell := match tree.nodes.items[me.subject].data {
+                                case .identifier: |idIdx| tree.identifiers.items[idIdx].name;
+                                else: ctx.irMod.types.formatTypeName(tid);
+                            };
+                            ctx.setErrAt(modId, me.subject, concat("non-exhaustive match on '", concat(subjSpell, "'")));
+                            ctx.appendPlainNote(concat("missing alternative: ", sema_types.diagnosticTypeName(ctx, tid)));
+                            ctx.appendPlainHelp("add an arm for each missing alternative, or add an 'else:' arm");
+                        }
+                        else: {
+                            ctx.setErrAt(modId, nid, "non-exhaustive inline match: no arm matches and there is no 'else:' arm");
+                        }
+                    }
                 } else {
                     res = sema_ctx.ExprVal{ ref = 0, ty = ir_types.TYPE_VOID };
                 }
@@ -8057,13 +8531,13 @@ sema_control :: scope {
         sk := tt.kindOf(subjVal.ty);
 
         if sk == .union_ty {
-            ctx.setErrAt(modId, me.subject, concat("cannot match on untagged union '", concat(tt.formatTypeName(subjVal.ty), "'")));
+            ctx.setErrAt(modId, me.subject, concat("cannot match on union '", concat(tt.formatTypeName(subjVal.ty), "' — it has no discriminant; use an enum with payloads instead")));
             return null;
         }
         if sk == .pointer {
             elTy := tt.types.items[subjVal.ty].elemTy;
             if tt.kindOf(elTy) == .union_ty {
-                ctx.setErrAt(modId, me.subject, concat("cannot match on untagged union '", concat(tt.formatTypeName(elTy), "'")));
+                ctx.setErrAt(modId, me.subject, concat("cannot match on union '", concat(tt.formatTypeName(elTy), "' — it has no discriminant; use an enum with payloads instead")));
                 return null;
             }
         }
@@ -8084,10 +8558,10 @@ sema_control :: scope {
 
         isAnySwitch := sk == .any_ty;
         isTypeMatch := isAnySwitch or sk == .type_value;
-        isStringMatch := sk == .slice and tt.types.items[subjVal.ty].elemTy == ir_types.TYPE_U8;
+        isStringMatch := false;
 
-        if !isTypeMatch and !isStringMatch and sk != .enum_ty and sk != .error_ty and sk != .optional and sk != .bool and !tt.isInt(subjVal.ty) {
-            ctx.setErrAt(modId, me.subject, concat("unsupported runtime match subject type: ", tt.formatTypeName(subjVal.ty)));
+        if !isTypeMatch and sk != .enum_ty and sk != .error_ty and sk != .optional and sk != .bool and !tt.isInt(subjVal.ty) {
+            ctx.setErrAt(modId, me.subject, concat("cannot match on '", concat(sema_types.diagnosticTypeName(ctx, subjVal.ty), "' — match subjects must be enums, error sets, optionals, integers, bools, or Type values")));
             return null;
         }
 
@@ -8100,6 +8574,7 @@ sema_control :: scope {
             acc : u32 = ir_types.TYPE_NORETURN;
             accUntyped := sema_coerce.UntypedKind.none;
             anyVoid := false;
+            firstVoidArm : ?ast.NodeId = null;
             anyNull := false;
             ai : u32 = 0;
             while ai < me.arms.len {
@@ -8117,7 +8592,10 @@ sema_control :: scope {
                 replaceProvenPresent(ctx, *savedPres);
                 savedPres.deinit();
                 if at := atOpt {
-                    if at == ir_types.TYPE_VOID { anyVoid = true; }
+                    if at == ir_types.TYPE_VOID {
+                        anyVoid = true;
+                        if firstVoidArm == null { firstVoidArm = arm.body; }
+                    }
                     else if at != ir_types.TYPE_NORETURN {
                         au := untypedBranchKind(ctx, modId, scopeId, arm.body);
                         if acc == ir_types.TYPE_NORETURN {
@@ -8132,6 +8610,10 @@ sema_control :: scope {
                 }
                 if ctx.hasErr() { return null; }
                 ai += 1;
+            }
+            if anyVoid and acc != ir_types.TYPE_NORETURN and acc != ir_types.TYPE_VOID {
+                ctx.setErrAt(modId, firstVoidArm ?? nid, "this `match` arm is used as a value but yields no value — every arm of a value `match` must produce a value");
+                return null;
             }
             if anyNull {
                 if anyVoid {
@@ -8194,7 +8676,12 @@ sema_control :: scope {
         }
         if sst := subjectOpenSetTy {
             if defBlk == null {
-                ctx.setErrAt(modId, me.subject, concat("a match over open set '", concat(tt.formatTypeName(sst), "' requires an 'else:' arm — a set is open, so members declared elsewhere may not be named here")));
+                ctx.setErrWithInstantiationAndHelpAt(
+                    modId,
+                    me.subject,
+                    concat("a switch over '", concat(sema_types.diagnosticTypeName(ctx, sst), "' needs an 'else:' arm: the set is open, so a member beyond these arms may reach it")),
+                    "name the members this code handles and let 'else:' answer for the rest — a set's members are declared anywhere in the program",
+                );
                 return null;
             }
         }
@@ -8253,6 +8740,7 @@ sema_control :: scope {
             defer claimedTags.deinit();
             claimedCats := List(sir.TypeCategory){};
             defer claimedCats.deinit();
+            anyArmErr := false;
             ai = 0;
             while ai < me.arms.len {
                 arm := tree.matchArms.items[me.arms.start + ai];
@@ -8287,7 +8775,16 @@ sema_control :: scope {
                     }
                     if !isCatArm {
                         if !isTypePatternNode(tree, pat) {
-                            ctx.setErrAt(modId, pat, "a type match arm names a type or a category — value patterns do not apply here");
+                            msg := if isAnySwitch
+                                then "a type switch arm names a type or a category — value patterns don't apply to an `any` subject"
+                                else "a type-category match arm names a type or a category — value patterns don't apply to a 'Type' subject";
+                            ctx.setErrAt(modId, pat, msg);
+                            if ctx.keepingBody() {
+                                ctx.keepErr();
+                                anyArmErr = true;
+                                ai += 1;
+                                continue;
+                            }
                             return null;
                         }
                         cty := sema_types.resolveConcreteType(ctx, modId, scopeId, pat, *ctx.fnState.subst) ?? {
@@ -8297,14 +8794,32 @@ sema_control :: scope {
                         if sst := subjectOpenSetTy {
                             if sema_open_set.isOpenSet(ctx, cty) {
                                 sema_open_set.refuseSetArm(ctx, sst, cty, modId, pat);
+                                if ctx.keepingBody() {
+                                    ctx.keepErr();
+                                    anyArmErr = true;
+                                    ai += 1;
+                                    continue;
+                                }
                                 return null;
                             }
                             if !sema_open_set.declaresMembership(ctx, cty, sst) {
                                 sema_open_set.refuseNonMemberTarget(ctx, sst, cty, modId, pat);
+                                if ctx.keepingBody() {
+                                    ctx.keepErr();
+                                    anyArmErr = true;
+                                    ai += 1;
+                                    continue;
+                                }
                                 return null;
                             }
                         } else if isAnySwitch and sema_open_set.isOpenSet(ctx, cty) {
                             sema_open_set.refuseSetFromAny(ctx, cty, modId, pat);
+                            if ctx.keepingBody() {
+                                ctx.keepErr();
+                                anyArmErr = true;
+                                ai += 1;
+                                continue;
+                            }
                             return null;
                         }
                         armConcrete.items[ai] = cty;
@@ -8341,6 +8856,7 @@ sema_control :: scope {
                 }
                 ai += 1;
             }
+            if anyArmErr { return null; }
             numCases = cases.len;
             discRef := if isAnySwitch then ctx.builder.structGet(ir_types.TYPE_TYPE_VALUE, subjVal.ref, 1, ir_types.TYPE_ANY) else subjVal.ref;
             emitCategorySwitchBr(ctx, discRef, fallbackBlk, cases.items, categoryCases.items);
@@ -8354,6 +8870,9 @@ sema_control :: scope {
             } else if sk == .optional {
                 discRef = ctx.builder.optionalHasValue(subjVal.ref);
             }
+            casePats := List(ast.NodeId).withCapacity(me.arms.len as i64);
+            defer casePats.deinit();
+            anyArmErr := false;
             ai = 0;
             while ai < me.arms.len {
                 arm := tree.matchArms.items[me.arms.start + ai];
@@ -8368,27 +8887,45 @@ sema_control :: scope {
                             armErrTags.items[ai] = tid;
                             cvOpt = tid;
                         } else {
-                            return null;
+                            ctx.keepErr();
+                            anyArmErr = true;
+                            ai += 1;
+                            continue;
                         }
                     } else {
                         cvOpt = resolveMatchCaseValue(ctx, modId, scopeId, subjVal.ty, pat);
                     }
                     cv := cvOpt ?? {
-                        if !ctx.hasErr() { ctx.setErrAt(modId, pat, "invalid match pattern value"); }
-                        return null;
+                        if !ctx.hasErr() {
+                            tyName := sema_types.diagnosticTypeName(ctx, subjVal.ty);
+                            ctx.setErrAt(modId, pat, concat("this match arm does not name a value of type '", concat(tyName, "'")));
+                        }
+                        ctx.keepErr();
+                        anyArmErr = true;
+                        ai += 1;
+                        continue;
                     };
                     ci : i64 = 0;
+                    dupFound := false;
                     while ci < cases.len {
                         if cases.items[ci].value == cv {
                             ctx.setErrAt(modId, pat, "duplicate match arm: an earlier arm already matches this value");
-                            return null;
+                            ctx.appendNoteAt(modId, casePats.items[ci], "first matched here");
+                            ctx.keepErr();
+                            anyArmErr = true;
+                            dupFound = true;
+                            break;
                         }
                         ci += 1;
                     }
-                    cases.append(sir.SwitchCase{ value = cv, target = armBlks.items[ai] });
+                    if !dupFound {
+                        cases.append(sir.SwitchCase{ value = cv, target = armBlks.items[ai] });
+                        casePats.append(pat);
+                    }
                 }
                 ai += 1;
             }
+            if anyArmErr { return null; }
             numCases = cases.len;
             ctx.builder.switchBr(discRef, fallbackBlk, noArgs[0..0], cases.items);
         }
@@ -8409,7 +8946,34 @@ sema_control :: scope {
             }
         }
         if wantsVal and !isExhaustive {
-            ctx.setErrAt(modId, nid, concat("this match must give a value, but its arms do not cover every value of '", concat(tt.formatTypeName(subjVal.ty), "'")));
+            if sk == .enum_ty {
+                vars := tt.types.items[subjVal.ty].variants;
+                mbuf := List(u8).withCapacity(64);
+                defer mbuf.deinit();
+                mcnt : i64 = 0;
+                vi : i64 = 0;
+                while vi < vars.len {
+                    vr := vars.items[vi];
+                    covered := false;
+                    ci : i64 = 0;
+                    while ci < cases.len {
+                        if cases.items[ci].value == vr.tagValue { covered = true; break; }
+                        ci += 1;
+                    }
+                    if !covered {
+                        if mcnt > 0 { ir_types.appendStr(*mbuf, ", "); }
+                        mbuf.append('.');
+                        ir_types.appendStr(*mbuf, tt.getString(vr.name));
+                        mcnt += 1;
+                    }
+                    vi += 1;
+                }
+                ctx.setErrAt(modId, me.subject, concat("this `match` must give a value, but no arm covers ", concat(mbuf.items, concat(" of '", concat(tt.formatTypeName(subjVal.ty), "'")))));
+                ctx.appendPlainHelp("add an arm for each value that is not covered, or add an 'else:' arm");
+            } else {
+                ctx.setErrAt(modId, me.subject, concat("this `match` must give a value, but its arms do not cover each value of '", concat(tt.formatTypeName(subjVal.ty), "'")));
+                ctx.appendPlainHelp("add an 'else:' arm");
+            }
             return null;
         }
 
@@ -8460,7 +9024,7 @@ sema_control :: scope {
             ctx.pushScope();
             capShadow : ?ShadowProof = null;
             if cap := arm.capture {
-                if !sema_types.checkBindingName(ctx, modId, nid, cap, arm.capture_is_raw) {
+                if !sema_types.checkBindingNameAt(ctx, modId, arm.capture_span ?? ctx.treeOf(modId).nodes.items[nid].span, cap, arm.capture_is_raw) {
                     ctx.popScope();
                     return null;
                 }
@@ -8484,7 +9048,8 @@ sema_control :: scope {
                         };
                         pty := tt.types.items[subjVal.ty].variants.items[vIdx].payload;
                         if pty == ir_types.TYPE_VOID {
-                            ctx.setErrAt(modId, pat, "enum variant carries no payload to bind");
+                            vName := tt.getString(tt.types.items[subjVal.ty].variants.items[vIdx].name);
+                            ctx.setErrAt(modId, pat, concat("'", concat(vName, "' carries no payload to bind")));
                             ctx.popScope();
                             return null;
                         }
@@ -8585,7 +9150,8 @@ sema_control :: scope {
                 anyAlive = true;
                 if rs := resSlot {
                     vt := valTyOpt?!;
-                    c := sema_coerce.coerceVal(ctx, av, vt, modId, arm.body) ?? return null;
+                    armSite := if expectedTy == null then sema_coerce.CoerceSite.match_arm else sema_coerce.CoerceSite.ordinary;
+                    c := sema_coerce.coerceValAt(ctx, av, vt, modId, arm.body, armSite) ?? return null;
                     ctx.builder.store(rs, c.ref, vt);
                 }
                 ctx.builder.br(mergeBlk, noArgs[0..0]);
@@ -8671,76 +9237,76 @@ sema_control :: scope {
         return false;
     }
 
-    private hasBoundInTypePattern :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
+    private boundInTypePatternNode :: (tree: *ast.Ast, nid: ast.NodeId) -> ?ast.NodeId {
         match tree.nodes.items[nid].data {
-            case .type_expr: |idx| return tree.typeExprs.items[idx].type_bounds.len > 0;
-            case .slice_type_expr: |idx| return hasBoundInTypePattern(tree, tree.sliceTypeExprs.items[idx].element_type);
-            case .pointer_type_expr: |inner| return hasBoundInTypePattern(tree, inner);
-            case .optional_type_expr: |inner| return hasBoundInTypePattern(tree, inner);
-            case .many_pointer_type_expr: |idx| return hasBoundInTypePattern(tree, tree.manyPointerTypeExprs.items[idx].element_type);
-            case .array_type_expr: |idx| return hasBoundInTypePattern(tree, tree.arrayTypeExprs.items[idx].element_type);
+            case .type_expr: |idx| return if tree.typeExprs.items[idx].type_bounds.len > 0 then nid else null;
+            case .slice_type_expr: |idx| return boundInTypePatternNode(tree, tree.sliceTypeExprs.items[idx].element_type);
+            case .pointer_type_expr: |inner| return boundInTypePatternNode(tree, inner);
+            case .optional_type_expr: |inner| return boundInTypePatternNode(tree, inner);
+            case .many_pointer_type_expr: |idx| return boundInTypePatternNode(tree, tree.manyPointerTypeExprs.items[idx].element_type);
+            case .array_type_expr: |idx| return boundInTypePatternNode(tree, tree.arrayTypeExprs.items[idx].element_type);
             case .unary_op: |idx| {
                 uo := tree.unaryOps.items[idx];
-                if uo.op == .address_of { return hasBoundInTypePattern(tree, uo.operand); }
-                return false;
+                if uo.op == .address_of { return boundInTypePatternNode(tree, uo.operand); }
+                return null;
             }
             case .parameterized_type_expr: |idx| {
                 pt := tree.paramTypeExprs.items[idx];
                 i : u32 = 0;
                 while i < pt.args.len {
-                    if hasBoundInTypePattern(tree, tree.nodeIds.items[pt.args.start + i]) { return true; }
+                    if b := boundInTypePatternNode(tree, tree.nodeIds.items[pt.args.start + i]) { return b; }
                     i += 1;
                 }
-                return false;
+                return null;
             }
             case .call: |idx| {
                 ca := tree.calls.items[idx];
                 i : u32 = 0;
                 while i < ca.args.len {
-                    if hasBoundInTypePattern(tree, tree.nodeIds.items[ca.args.start + i]) { return true; }
+                    if b := boundInTypePatternNode(tree, tree.nodeIds.items[ca.args.start + i]) { return b; }
                     i += 1;
                 }
-                return false;
+                return null;
             }
             case .tuple_type_expr: |idx| {
                 tte := tree.tupleTypeExprs.items[idx];
                 i : u32 = 0;
                 while i < tte.field_types.len {
-                    if hasBoundInTypePattern(tree, tree.nodeIds.items[tte.field_types.start + i]) { return true; }
+                    if b := boundInTypePatternNode(tree, tree.nodeIds.items[tte.field_types.start + i]) { return b; }
                     i += 1;
                 }
-                return false;
+                return null;
             }
             case .return_type_expr: |idx| {
                 rte := tree.returnTypeExprs.items[idx];
                 i : u32 = 0;
                 while i < rte.field_types.len {
-                    if hasBoundInTypePattern(tree, tree.nodeIds.items[rte.field_types.start + i]) { return true; }
+                    if b := boundInTypePatternNode(tree, tree.nodeIds.items[rte.field_types.start + i]) { return b; }
                     i += 1;
                 }
-                return false;
+                return null;
             }
             case .function_type_expr: |idx| {
                 ft := tree.fnTypeExprs.items[idx];
                 i : u32 = 0;
                 while i < ft.param_types.len {
-                    if hasBoundInTypePattern(tree, tree.nodeIds.items[ft.param_types.start + i]) { return true; }
+                    if b := boundInTypePatternNode(tree, tree.nodeIds.items[ft.param_types.start + i]) { return b; }
                     i += 1;
                 }
-                if rt := ft.return_type { return hasBoundInTypePattern(tree, rt); }
-                return false;
+                if rt := ft.return_type { return boundInTypePatternNode(tree, rt); }
+                return null;
             }
             case .closure_type_expr: |idx| {
                 ct := tree.closureTypeExprs.items[idx];
                 i : u32 = 0;
                 while i < ct.param_types.len {
-                    if hasBoundInTypePattern(tree, tree.nodeIds.items[ct.param_types.start + i]) { return true; }
+                    if b := boundInTypePatternNode(tree, tree.nodeIds.items[ct.param_types.start + i]) { return b; }
                     i += 1;
                 }
-                if rt := ct.return_type { return hasBoundInTypePattern(tree, rt); }
-                return false;
+                if rt := ct.return_type { return boundInTypePatternNode(tree, rt); }
+                return null;
             }
-            else: return false;
+            else: return null;
         }
     }
 
@@ -8748,7 +9314,14 @@ sema_control :: scope {
         tree := ctx.treeOf(modId);
         nd := tree.nodes.items[pat].data;
         match nd {
-            case .enum_literal: |vname| return sema_types.findEnumVariant(*ctx.irMod.types, enumTy, vname);
+            case .enum_literal: |vname| {
+                id := sema_types.findEnumVariant(*ctx.irMod.types, enumTy, vname);
+                if id == null and emitErr {
+                    tyName := sema_types.diagnosticTypeName(ctx, enumTy);
+                    ctx.setErrAt(modId, pat, concat("no variant '", concat(vname, concat("' on type '", concat(tyName, "'")))));
+                }
+                return id;
+            }
             case .field_access: |faIdx| {
                 fa := tree.fieldAccesses.items[faIdx];
                 prefTy := sema_types.resolveConcreteType(ctx, modId, ctx.fnState.scopeId, fa.object, *ctx.fnState.subst) ?? {
@@ -8759,7 +9332,14 @@ sema_control :: scope {
                 };
                 if !sema_types.sameType(*ctx.irMod.types, prefTy, enumTy) {
                     if emitErr {
-                        ctx.setErrAt(modId, pat, concat("'", concat(ctx.irMod.types.formatTypeName(prefTy), concat("' does not match subject enum '", concat(ctx.irMod.types.formatTypeName(enumTy), "'")))));
+                        prefName := ctx.irMod.types.formatTypeName(prefTy);
+                        enumName := ctx.irMod.types.formatTypeName(enumTy);
+                        ctx.setErrWithHelpAt(
+                            modId,
+                            pat,
+                            concat("'", concat(prefName, concat("' is not '", concat(enumName, "' — a qualified arm names a variant of the subject's own type")))),
+                            concat("write `.", concat(fa.field, concat("` to name a variant of '", concat(enumName, "'")))),
+                        );
                     }
                     return null;
                 }
@@ -8784,10 +9364,12 @@ sema_control :: scope {
                 case .enum_literal: |ename| {
                     if slice.equal(ename, "some") { return 1; }
                     if slice.equal(ename, "none") { return 0; }
+                    ctx.setErrAt(modId, pat, concat("no variant '", concat(ename, concat("' on type '", concat(sema_types.diagnosticTypeName(ctx, subjTy), "'")))));
+                    return null;
                 }
                 else: {}
             }
-            ctx.setErrAt(modId, pat, "optional match pattern must be '.some' or '.none'");
+            ctx.setErrAt(modId, pat, concat("this match arm does not name a value of type '", concat(sema_types.diagnosticTypeName(ctx, subjTy), "'")));
             return null;
         }
         if sk == .error_ty {

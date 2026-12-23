@@ -11,7 +11,7 @@
 
 set -u
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-SX="${SX_BIN:-${SX:-$ROOT_DIR/zig-out/bin/sx}}"
+SX="${SX_BIN:-${SX:-$ROOT_DIR/bin/sx}}"
 TMP="$ROOT_DIR/.sx-tmp"
 SRC="$TMP/dbg_smoke.sx"
 BIN="$TMP/dbg_smoke"

@@ -22,7 +22,7 @@ OUT=.sx-tmp/bench-compress
 mkdir -p "$OUT"
 python3 bench/compress/payloads.py "$OUT/payloads"
 cc -O3 -march=native -o "$OUT/ref" bench/compress/ref.c -ldeflate -lbrotlienc -lbrotlidec
-./zig-out/bin/sx build --opt 3 --cpu native -o "$OUT/sx" bench/compress/sx.sx
+SX_STDLIB_PATH="$PWD/library" "${SX_BIN:-bin/sx}" build --opt 3 --cpu native -o "$OUT/sx" bench/compress/sx.sx
 NAMES="json-ha-25 json-ha-40 json-ha-50 json-1k json-4k json-12k json-32k json-128k html css js binary"
 # Interleaved rounds per payload; each side keeps its best round.
 : > "$OUT/ref.txt"

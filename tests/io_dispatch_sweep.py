@@ -10,7 +10,7 @@
 # skipped: `io.Dispatch` has no such option or field. An example that the
 # corpus only compiles is skipped.
 #
-# Usage, from the root of the repository, after `zig build`:
+# Usage, from the root of the repository, after building SX:
 #   python3 tests/io_dispatch_sweep.py [categories] [name filter]
 # The categories default to `concurrency,http`. Exits 1 where an output
 # differs, except for the differences of `KNOWN`.
@@ -25,7 +25,7 @@ KNOWN = {
 }
 
 repo = os.getcwd()
-sx = os.path.join(repo, 'zig-out', 'bin', 'sx')
+sx = os.environ.get('SX_BIN') or os.path.join(repo, 'bin', 'sx')
 cats = (sys.argv[1] if len(sys.argv) > 1 else 'concurrency,http').split(',')
 only = sys.argv[2] if len(sys.argv) > 2 else None
 work = tempfile.mkdtemp(prefix='io-dispatch-sweep-')

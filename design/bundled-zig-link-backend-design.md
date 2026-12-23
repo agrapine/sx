@@ -14,7 +14,7 @@
 | `--target windows-gnu` | PE32+ | `zig cc -target x86_64-windows-gnu` |
 | `--target macos` | Mach-O | `zig cc -target <arch>-macos`, no `-static` |
 
-- **Scope = macOS + Linux + Windows** (`TargetConfig.zigBackendInScope`).
+- **Scope = macOS + Linux + Windows** (`zigBackendInScope`).
   iOS/Android/wasm keep their specialized toolchains.
 - **Auto-activation needs a *bundled* zig** — a real distribution, or a pinned
   `$SX_ZIG`. A `PATH`-only zig engages **only** under `--self-contained`, so
@@ -29,10 +29,8 @@
   which zig's `-target` parser rejects, so the *linker* triple alone is the
   vendor-less `<arch>-macos`. One OS-specific line, not a table.
 
-Files: `src/zig_backend.zig` (discovery), `src/target.zig`
-(`selectZigLinker` / `emitZigLinkArgv` / `zigTargetTriple` / dispatch in
-`link`), `src/ir/emit_llvm.zig` (triple normalization), `src/main.zig`
-(`--self-contained` / `--no-self-contained` + shorthands).
+The driver in `compiler/driver/cli.sx` selects the linker and builds its
+argument list. `compiler/backend/llvm/target.sx` resolves the target.
 
 ---
 
@@ -61,15 +59,10 @@ all of that along; sx carries no linker internals of its own.
 - `system_cc` — shell `cc`, host libc.
 - `bundled_zig` — shell `<zig> cc -target <triple> [-static] …`.
 
-Selection is automatic (§3.5): a discovered bundled zig with no explicit
-`--linker` selects `bundled_zig`; otherwise `system_cc`. The backend plugs
-into the Unix link branch of `src/target.zig` — it contributes the leading
-`zig cc` tokens and the `-target`/`-static` flags, and the rest of the argv
-assembly is shared, because `zig cc` is clang-compatible.
-
-When `bundled_zig` is active, the triple handed to LLVM in
-`src/ir/emit_llvm.zig` is aligned to the link target (`x86_64-linux`) so the
-emitted object links cleanly against the selected musl CRT.
+In automatic mode the driver selects `bundled_zig` when it finds a bundled
+Zig and the user has omitted `--linker`. The Unix link path in
+`compiler/driver/cli.sx` adds `zig cc`, the target and the static link flag
+where required. Both backends share the rest of the arguments.
 
 ---
 
@@ -77,14 +70,14 @@ emitted object links cleanly against the selected musl CRT.
 
 ### 3.1 zig discovery — resolution order
 
-`discoverZig()` (`src/zig_backend.zig`) returns the first hit:
+`discoverZig()` in `compiler/driver/cli.sx` checks these paths in order.
 
 1. `$SX_ZIG` — explicit override.
 2. `<exe_dir>/../libexec/zig/zig` — **install layout** (§4).
 3. `<exe_dir>/../../zig-bundle/zig` — **dev vendored layout** (§4).
 4. `zig` on `PATH` — **dev fallback**, active only under `--self-contained`.
 
-`<exe_dir>` is resolved exactly as `src/imports.zig` resolves the stdlib.
+`<exe_dir>` is the directory of the SX executable.
 If none resolve, behavior depends on activation (§3.5): auto-mode silently
 falls back to `system_cc`; `--self-contained` errors.
 
@@ -152,14 +145,11 @@ portable static output is the entire point.
   before the explicit-linker check, so the `--linker` command is not used.
 - `sx run` / `sx ir` / `sx asm` never link → backend not consulted.
 
-### 3.6 Emit-triple alignment
+### 3.6 Link target
 
-`src/ir/emit_llvm.zig` (`LLVMSetTarget`) uses the host default triple when
-`--target` is unspecified (on Linux, `x86_64-unknown-linux-gnu`). When
-`bundled_zig` is active, the module triple is set to match the link target
-(`x86_64-linux`) so codegen and the musl CRT agree. Pure codegen objects are
-ABI-compatible across gnu/musl; aligning the triple removes the edge-case risk
-(TLS model, stack protector).
+`zigTargetTriple` in `compiler/driver/cli.sx` selects the target for
+`zig cc`. On Linux a self-contained link without an explicit target uses
+musl for the host architecture.
 
 ---
 

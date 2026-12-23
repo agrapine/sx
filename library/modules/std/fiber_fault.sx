@@ -1,0 +1,145 @@
+// A stack fault needs a separate stack on the thread that runs the fiber.
+stackFault :: scope {
+    @import "modules/std/core.sx";
+    @import "modules/std/c.sx";
+    @import "modules/std/atomic.sx";
+    @import "modules/std/threaded.sx";
+    fib :: @import "modules/std/fiber.sx";
+
+    enabled :: @host.safety and (@host.os == .macos or @host.os == .linux);
+
+    inline if @host.os == .macos {
+        Alt :: struct { sp: *void = null; size: usize = 0; flags: i32 = 0; }
+        Info :: struct { signo: i32; err: i32; code: i32; pid: i32; uid: u32; status: i32; addr: usize; }
+        DISABLE :: 4;
+        BUS :: 10;
+        // SA_SIGINFO | SA_ONSTACK | SA_RESETHAND
+        FLAGS : i32 : 0x40 | 1 | 4;
+    } else {
+        Alt :: struct { sp: *void = null; flags: i32 = 0; size: usize = 0; }
+        Info :: struct { signo: i32; err: i32; code: i32; addr: usize; }
+        DISABLE :: 2;
+        BUS :: 7;
+        FLAGS : i32 : 4 | 0x08000000 | i32.min;
+    }
+    SEGV :: 11;
+    sigaltstack :: (stack: *Alt, old: *Alt) -> i32 @extern(c.libc);
+
+    // Registration and removal run on the carrier stack. The handler
+    // must never wait for a thread that the fault interrupted.
+    busy : atomic.Atomic(u32) = .{ value = 0 };
+    head : *Watch = null;
+
+    // A GCD thread can outlive every scheduler that sent it a block.
+    users : i64 = 0;
+
+    retain :: () {
+        while busy.swap(1, .acquire) != 0 {}
+        if users == 0 {
+            setHandler(BUS, true);
+            setHandler(SEGV, true);
+        }
+        users += 1;
+        busy.store(0, .release);
+    }
+
+    release :: () {
+        while busy.swap(1, .acquire) != 0 {}
+        users -= 1;
+        if users == 0 {
+            setHandler(BUS, false);
+            setHandler(SEGV, false);
+        }
+        busy.store(0, .release);
+    }
+
+    Watch :: struct {
+        next: *Watch = null;
+        thread: usize = 0;
+        guard: atomic.Atomic(usize) = .{ value = 0 };
+        bytes: i64 = 0;
+        alt: *void = null;
+        allocator: Allocator = ---;
+
+        start :: (self: *Watch, bytes: i64) {
+            old: Alt = .{};
+            if sigaltstack(null, *old) != 0 { return; }
+            if (old.flags & DISABLE) != 0 {
+                size :: 128 * 1024;
+                block := self.allocator.allocBytes(size, 16);
+                if block == null { return; }
+                stack: Alt = .{ sp = block, size = size };
+                if sigaltstack(*stack, null) != 0 {
+                    self.allocator.deallocBytes(block);
+                    return;
+                }
+                self.alt = block;
+            }
+            self.thread = c.pthread_self();
+            self.bytes = bytes;
+            while busy.swap(1, .acquire) != 0 {}
+            self.next = head;
+            head = self;
+            busy.store(0, .release);
+        }
+
+        stop :: (self: *Watch) {
+            while busy.swap(1, .acquire) != 0 {}
+            link := *head;
+            while link.* != null and link.* != self { link = *link.*.next; }
+            if link.* == self {
+                link.* = self.next;
+            }
+            busy.store(0, .release);
+            if self.alt != null {
+                current: Alt = .{};
+                if sigaltstack(null, *current) != 0 { return; }
+                if current.sp == self.alt {
+                    // Darwin checks the stack size even when disabling it.
+                    current.flags = DISABLE;
+                    if sigaltstack(*current, null) != 0 { return; }
+                }
+                self.allocator.deallocBytes(self.alt);
+            }
+        }
+    }
+
+    setHandler :: (sig: i32, install: bool) {
+        prior: threaded.SigAction = .{};
+        if threaded.sigaction(sig, null, *prior) != 0 { return; }
+        ours := @reinterpret(usize, fault);
+        act: threaded.SigAction = .{};
+        if install {
+            if prior.handler != 0 { return; }
+            act.handler = ours;
+            act.flags = FLAGS;
+        } else {
+            if prior.handler != ours { return; }
+        }
+        threaded.sigaction(sig, *act, null);
+    }
+
+    fault :: (sig: i32, info: *Info, ctx: *void) @abi(.c) {
+        if info.code > 0 and busy.compareExchange(0, 1, .acquire, .relaxed) == null {
+            bytes : ?i64 = null;
+            w := head;
+            while w != null {
+                base := w.guard.load(.acquire);
+                if w.thread == c.pthread_self() and base != 0 and info.addr >= base and info.addr - base < fib.fiber.GUARD {
+                    bytes = w.bytes;
+                    break;
+                }
+                w = w.next;
+            }
+            busy.store(0, .release);
+            if n := bytes {
+                out := FdWriter.init(.stderr);
+                out.write("io: fiber stack overflow (stackBytes = ");
+                writeInt(out, n);
+                out.write("). Increase stackBytes before setup().\n");
+            }
+        }
+        // The kernel restored the default action before calling us.
+        c.pthread_kill(c.pthread_self(), sig);
+    }
+}

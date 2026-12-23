@@ -556,7 +556,13 @@ sema_closure :: scope {
             return;
         }
         if sema_control.isPureFailableRetTy(tt, rty) {
+            savedEp := ctx.fnState.errorPathNode;
+            savedPo := ctx.fnState.errorPathPureOnly;
+            ctx.fnState.errorPathNode = bodyNid;
+            ctx.fnState.errorPathPureOnly = false;
             _ = sema_control.lowerPureFailableBody(ctx, modId, bodyNid);
+            ctx.fnState.errorPathNode = savedEp;
+            ctx.fnState.errorPathPureOnly = savedPo;
             if !ctx.hasErr() and !ctx.builder.isDead() {
                 errChannel := sema_control.retErrChannelTy(tt, rty)?!;
                 okRef := sema_control.packFailableFromSuccess(ctx, rty, null, ctx.builder.constNull(errChannel));
@@ -570,9 +576,27 @@ sema_closure :: scope {
             if !ctx.hasErr() and !ctx.builder.isDead() and !bv.diverged {
                 if sema_build_block.rejectReturn(ctx, modId, bodyNid, bv.ty) { return; }
                 retRefOpt : ?u32 = null;
-                if tt.kindOf(rty) == .failable and tt.kindOf(bv.ty) == .failable {
+                if bv.ty == ir_types.TYPE_VOID and rty != ir_types.TYPE_VOID and !sema_control.isPureFailableRetTy(tt, rty) {
+                    tailN := bodyNid;
+                    tree := ctx.treeOf(modId);
+                    match tree.nodes.items[bodyNid].data {
+                        case .block: |bIdx| {
+                            bk := tree.blocks.items[bIdx];
+                            if bk.stmts.len > 0 { tailN = tree.nodeIds.items[bk.stmts.start + bk.stmts.len - 1]; }
+                        }
+                        else: {}
+                    }
+                    tailIsRet := false;
+                    match tree.nodes.items[tailN].data {
+                        case .return_expr: |_| { tailIsRet = true; }
+                        else: {}
+                    }
+                    if !ctx.keptOtherError and !tailIsRet {
+                        ctx.setErrAt(modId, tailN, concat("function returns '", concat(sema_types.diagnosticTypeName(ctx, rty), "' but its body produces no value — end it with a trailing expression or an explicit `return`")));
+                    }
+                } else if tt.kindOf(rty) == .failable and tt.kindOf(bv.ty) == .failable {
                     retRefOpt = sema_control.forwardFailableReturn(ctx, bv, rty, modId, bodyNid);
-                } else if c := sema_coerce.coerceVal(ctx, bv, rty, modId, bodyNid) {
+                } else if c := sema_coerce.coerceValAt(ctx, bv, rty, modId, bodyNid, .ret) {
                     retRefOpt = c.ref;
                 }
                 if r := retRefOpt {
@@ -886,6 +910,10 @@ sema_closure :: scope {
         pi : u32 = 0;
         while pi < la.params.len {
             p := tree.params.items[la.params.start + pi];
+            if binder := findUnboundGenericBinder(tree, p.type_expr, *ctx.fnState.subst, true) {
+                ctx.setErrAt(modId, p.type_expr, concat("lambda parameter '", concat(p.name, concat("' cannot be generic; a lambda is a value, so give '$", concat(binder, "' a concrete type")))));
+                return null;
+            }
             ptyOpt : ?u32 = null;
             match sema_types.resolveTypeExpr(ctx, modId, scopeId, p.type_expr, subst) {
                 case .ok: |tid| { ptyOpt = tid; }
@@ -956,6 +984,7 @@ sema_closure :: scope {
         envName := concat("__lambda_env_", sema_ctx.SemaCtx.u32Key(seq));
         envTy := ctx.irMod.types.createNominalStruct(envName, false);
         ctx.irMod.types.setStructFields(envTy, envFields.items);
+        ctx.setDiagTypeName(envTy, ctx.nextLiteralDiagName("__env", modId, la.body));
 
         hasCtx := ctx.irMod.hasImplicitCtx;
         pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
@@ -979,6 +1008,7 @@ sema_closure :: scope {
         ctx.funcs.items[fid].nodeId = nid;
         ctx.funcs.items[fid].sourceModId = modId;
         ctx.funcs.items[fid].sourceName = fnName;
+        ctx.funcs.items[fid].diagName = ctx.nextLiteralDiagName("__lambda", modId, la.body);
         lamSp := ctx.treeOf(modId).nodes.items[nid].span;
         ctx.funcs.items[fid].declSpanStart = lamSp.start;
         irParams.deinit();
@@ -1010,6 +1040,8 @@ sema_closure :: scope {
             errShapeKey = clShapeKey,
             retTyPending = retPending,
             pendingRetEmptyChannel = pendingEmptyChannel,
+            isLambda = true,
+            enclosingLocals = sema_ctx.SemaCtx.collectEnclosingLocalsFrom(*savedFn),
         };
         _ = ctx.builder.enterFunction(fid);
         if lamSp.start != 0 or lamSp.len != 0 {
@@ -1041,7 +1073,10 @@ sema_closure :: scope {
         ctx.popScope();
         ctx.fnState = savedFn;
         ctx.builder.restoreCursor(savedCur);
-        if ctx.hasErr() { return null; }
+        if ctx.hasErr() {
+            if retPending { return null; }
+            ctx.keepErr();
+        }
 
         clTy := ctx.irMod.types.closureType(pTys.items, rty);
         sIdx := ctx.structInfos.len as u32;
@@ -1095,34 +1130,145 @@ sema_closure :: scope {
         return null;
     }
 
-    private bodyHasUntypedNullReturn :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
+    private findUnboundGenericBinder :: (tree: *ast.Ast, nid: ast.NodeId, subst: *sema_ctx.TypeSubst, isParamRoot: bool = false) -> ?string {
         match tree.nodes.items[nid].data {
-            case .null_literal: return true;
+            case .type_expr: |idx| {
+                te := tree.typeExprs.items[idx];
+                if isParamRoot {
+                    if target := sema_init_plan.boundTargetNode(tree, nid) {
+                        return findUnboundGenericBinder(tree, target, subst, false);
+                    }
+                    if iface := sema_build_block.boundIfaceNode(tree, nid) {
+                        return findUnboundGenericBinder(tree, iface, subst, false);
+                    }
+                }
+                if te.is_generic and subst.find(te.name) == null {
+                    return te.name;
+                }
+                bi : u32 = 0;
+                while bi < te.type_bounds.len {
+                    if b := findUnboundGenericBinder(tree, tree.nodeIds.items[te.type_bounds.start + bi], subst, false) { return b; }
+                    bi += 1;
+                }
+                return null;
+            }
+            case .pointer_type_expr: |inner| return findUnboundGenericBinder(tree, inner, subst, false);
+            case .optional_type_expr: |inner| return findUnboundGenericBinder(tree, inner, subst, false);
+            case .slice_type_expr: |idx| return findUnboundGenericBinder(tree, tree.sliceTypeExprs.items[idx].element_type, subst, false);
+            case .many_pointer_type_expr: |idx| return findUnboundGenericBinder(tree, tree.manyPointerTypeExprs.items[idx].element_type, subst, false);
+            case .array_type_expr: |idx| return findUnboundGenericBinder(tree, tree.arrayTypeExprs.items[idx].element_type, subst, false);
+            case .spread_expr: |inner| return findUnboundGenericBinder(tree, inner, subst, false);
+            case .parameterized_type_expr: |idx| {
+                pt := tree.paramTypeExprs.items[idx];
+                ai : u32 = 0;
+                while ai < pt.args.len {
+                    if b := findUnboundGenericBinder(tree, tree.nodeIds.items[pt.args.start + ai], subst, false) { return b; }
+                    ai += 1;
+                }
+                return null;
+            }
+            case .tuple_type_expr: |idx| {
+                tt := tree.tupleTypeExprs.items[idx];
+                ti : u32 = 0;
+                while ti < tt.field_types.len {
+                    if b := findUnboundGenericBinder(tree, tree.nodeIds.items[tt.field_types.start + ti], subst, false) { return b; }
+                    ti += 1;
+                }
+                return null;
+            }
+            case .return_type_expr: |idx| {
+                rt := tree.returnTypeExprs.items[idx];
+                ti : u32 = 0;
+                while ti < rt.field_types.len {
+                    if b := findUnboundGenericBinder(tree, tree.nodeIds.items[rt.field_types.start + ti], subst, false) { return b; }
+                    ti += 1;
+                }
+                return null;
+            }
+            case .function_type_expr: |idx| {
+                ft := tree.fnTypeExprs.items[idx];
+                pi : u32 = 0;
+                while pi < ft.param_types.len {
+                    if b := findUnboundGenericBinder(tree, tree.nodeIds.items[ft.param_types.start + pi], subst, false) { return b; }
+                    pi += 1;
+                }
+                if rt := ft.return_type { return findUnboundGenericBinder(tree, rt, subst, false); }
+                return null;
+            }
+            case .closure_type_expr: |idx| {
+                ct := tree.closureTypeExprs.items[idx];
+                if pn := ct.pack_name {
+                    if ct.pack_sigil and subst.find(pn) == null { return pn; }
+                }
+                pi : u32 = 0;
+                while pi < ct.param_types.len {
+                    if b := findUnboundGenericBinder(tree, tree.nodeIds.items[ct.param_types.start + pi], subst, false) { return b; }
+                    pi += 1;
+                }
+                if rt := ct.return_type { return findUnboundGenericBinder(tree, rt, subst, false); }
+                return null;
+            }
+            case .struct_decl: |idx| {
+                sd := tree.structDecls.items[idx];
+                fi : u32 = 0;
+                while fi < sd.field_types.len {
+                    if b := findUnboundGenericBinder(tree, tree.nodeIds.items[sd.field_types.start + fi], subst, false) { return b; }
+                    fi += 1;
+                }
+                return null;
+            }
+            case .union_decl: |idx| {
+                ud := tree.unionDecls.items[idx];
+                fi : u32 = 0;
+                while fi < ud.field_types.len {
+                    if b := findUnboundGenericBinder(tree, tree.nodeIds.items[ud.field_types.start + fi], subst, false) { return b; }
+                    fi += 1;
+                }
+                return null;
+            }
+            case .enum_decl: |idx| {
+                ed := tree.enumDecls.items[idx];
+                vi : u32 = 0;
+                while vi < ed.variant_types.len {
+                    if pN := tree.optNodeIds.items[ed.variant_types.start + vi] {
+                        if b := findUnboundGenericBinder(tree, pN, subst, false) { return b; }
+                    }
+                    vi += 1;
+                }
+                return null;
+            }
+            else: return null;
+        }
+    }
+
+    private bodyUntypedNullReturnNode :: (tree: *ast.Ast, nid: ast.NodeId) -> ?ast.NodeId {
+        match tree.nodes.items[nid].data {
+            case .null_literal: return nid;
             case .return_expr: |vOpt| {
                 if v := vOpt {
                     match tree.nodes.items[v].data {
-                        case .null_literal: return true;
-                        else: return false;
+                        case .null_literal: return v;
+                        else: return null;
                     }
                 }
-                return false;
+                return null;
             }
             case .block: |bIdx| {
                 bk := tree.blocks.items[bIdx];
                 si : u32 = 0;
                 while si < bk.stmts.len {
-                    if bodyHasUntypedNullReturn(tree, tree.nodeIds.items[bk.stmts.start + si]) { return true; }
+                    if found := bodyUntypedNullReturnNode(tree, tree.nodeIds.items[bk.stmts.start + si]) { return found; }
                     si += 1;
                 }
-                return false;
+                return null;
             }
             case .if_expr: |iIdx| {
                 ie := tree.ifExprs.items[iIdx];
-                if bodyHasUntypedNullReturn(tree, ie.then_branch) { return true; }
-                if eb := ie.else_branch { return bodyHasUntypedNullReturn(tree, eb); }
-                return false;
+                if found := bodyUntypedNullReturnNode(tree, ie.then_branch) { return found; }
+                if eb := ie.else_branch { return bodyUntypedNullReturnNode(tree, eb); }
+                return null;
             }
-            else: return false;
+            else: return null;
         }
     }
 
@@ -1136,6 +1282,15 @@ sema_closure :: scope {
         la := tree.lambdas.items[idx];
 
         if sema_init_plan.hasFormationParam(tree, la) {
+            fpi : u32 = 0;
+            while fpi < la.params.len {
+                fp := tree.params.items[la.params.start + fpi];
+                if binder := findUnboundGenericBinder(tree, fp.type_expr, *ctx.fnState.subst, true) {
+                    ctx.setErrAt(modId, fp.type_expr, concat("lambda parameter '", concat(fp.name, concat("' cannot be generic; a lambda is a value, so give '$", concat(binder, "' a concrete type")))));
+                    return null;
+                }
+                fpi += 1;
+            }
             return sema_init_plan.lowerFormationLambda(ctx, idx, modId, nid);
         }
 
@@ -1207,6 +1362,10 @@ sema_closure :: scope {
         pi : u32 = 0;
         while pi < la.params.len {
             p := tree.params.items[la.params.start + pi];
+            if binder := findUnboundGenericBinder(tree, p.type_expr, *ctx.fnState.subst, true) {
+                ctx.setErrAt(modId, p.type_expr, concat("lambda parameter '", concat(p.name, concat("' cannot be generic; a lambda is a value, so give '$", concat(binder, "' a concrete type")))));
+                return null;
+            }
             ptyOpt : ?u32 = null;
             match sema_types.resolveTypeExpr(ctx, modId, scopeId, p.type_expr, *ctx.fnState.subst) {
                 case .ok: |tid| { ptyOpt = tid; }
@@ -1230,7 +1389,7 @@ sema_closure :: scope {
                 return null;
             };
             if p.is_variadic and ctx.irMod.types.kindOf(pty) != .slice {
-                ctx.setErrAt(modId, p.type_expr, concat("variadic parameter requires a slice type, got ", ctx.irMod.types.formatTypeName(pty)));
+                ctx.setErrAt(modId, p.type_expr, "a variadic's type must be a slice");
                 return null;
             }
             pTys.append(pty);
@@ -1241,6 +1400,7 @@ sema_closure :: scope {
         envName := concat("__lambda_env_", sema_ctx.SemaCtx.u32Key(seq));
         envTy := ctx.irMod.types.createNominalStruct(envName, false);
         ctx.irMod.types.setStructFields(envTy, envFields.items);
+        ctx.setDiagTypeName(envTy, ctx.nextLiteralDiagName("__env", modId, la.body));
 
         rty : u32 = ir_types.TYPE_VOID;
         // No return type is written and none is typed before the body lowers: the body's first value settles it.
@@ -1248,6 +1408,10 @@ sema_closure :: scope {
         pendingEmptyChannel := false;
         handsBackTail := false;
         if rt := la.return_type {
+            if binder := findUnboundGenericBinder(tree, rt, *ctx.fnState.subst) {
+                ctx.setErrAt(modId, rt, concat("lambda return type cannot be generic; a lambda is a value, so give '$", concat(binder, "' a concrete type")));
+                return null;
+            }
             rty = sema_types.resolveReturnConcreteType(ctx, modId, scopeId, rt, *ctx.fnState.subst) ?? {
                 if !ctx.hasErr() { ctx.setErrAt(modId, rt, "unresolved lambda return type"); }
                 return null;
@@ -1291,19 +1455,21 @@ sema_closure :: scope {
                     rty = inferred;
                 } else if handsBackTail {
                     if inferred2 := inferTailExprWithParams(ctx, modId, scopeId, la.body, *ctx.fnState.subst, *allNames, *allTys, *vis) {
-                        if (inferred2 == ir_types.TYPE_NORETURN or inferred2 == ir_types.TYPE_VOID) and bodyHasUntypedNullReturn(tree, la.body) {
-                            ctx.setErrAt(modId, nid, "cannot infer the return type of this lambda from an untyped value");
-                            return null;
+                        if inferred2 == ir_types.TYPE_NORETURN or inferred2 == ir_types.TYPE_VOID {
+                            if nullNid := bodyUntypedNullReturnNode(tree, la.body) {
+                                ctx.setErrAt(modId, nullNid, "cannot infer the return type of this lambda from this value; annotate the return type");
+                                return null;
+                            }
                         }
                         rty = inferred2;
-                    } else if bodyHasUntypedNullReturn(tree, la.body) {
-                        ctx.setErrAt(modId, nid, "cannot infer the return type of this lambda from an untyped value");
+                    } else if nullNid := bodyUntypedNullReturnNode(tree, la.body) {
+                        ctx.setErrAt(modId, nullNid, "cannot infer the return type of this lambda from this value; annotate the return type");
                         return null;
                     } else {
                         retPending = true;
                     }
-                } else if bodyHasUntypedNullReturn(tree, la.body) {
-                    ctx.setErrAt(modId, nid, "cannot infer the return type of this lambda from an untyped value");
+                } else if nullNid := bodyUntypedNullReturnNode(tree, la.body) {
+                    ctx.setErrAt(modId, nullNid, "cannot infer the return type of this lambda from this value; annotate the return type");
                     return null;
                 } else {
                     retPending = true;
@@ -1344,6 +1510,7 @@ sema_closure :: scope {
         ctx.funcs.items[fid].nodeId = nid;
         ctx.funcs.items[fid].sourceModId = modId;
         ctx.funcs.items[fid].sourceName = fnName;
+        ctx.funcs.items[fid].diagName = ctx.nextLiteralDiagName("__lambda", modId, la.body);
         lamSp := ctx.treeOf(modId).nodes.items[nid].span;
         ctx.funcs.items[fid].declSpanStart = lamSp.start;
         irParams.deinit();
@@ -1375,6 +1542,8 @@ sema_closure :: scope {
             errShapeKey = clShapeKey,
             retTyPending = retPending,
             pendingRetEmptyChannel = pendingEmptyChannel,
+            isLambda = true,
+            enclosingLocals = sema_ctx.SemaCtx.collectEnclosingLocalsFrom(*savedFn),
         };
         _ = ctx.builder.enterFunction(fid);
         if lamSp.start != 0 or lamSp.len != 0 {
@@ -1407,7 +1576,10 @@ sema_closure :: scope {
         ctx.popScope();
         ctx.fnState = savedFn;
         ctx.builder.restoreCursor(savedCur);
-        if ctx.hasErr() { return null; }
+        if ctx.hasErr() {
+            if retPending { return null; }
+            ctx.keepErr();
+        }
 
         tt := *ctx.irMod.types;
         if expCall := unwrapExpectedCallable(tt, expectedTy) {
@@ -2407,6 +2579,18 @@ sema_closure :: scope {
     }
 
     lowerIndirectCallable :: (ctx: *sema_ctx.SemaCtx, callee: sema_ctx.ExprVal, argsRange: ast.SliceRange, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
+        if callee.ty == sir.TYPE_UNRESOLVED {
+            tree := ctx.treeOf(modId);
+            ai : u32 = 0;
+            while ai < argsRange.len {
+                _ = sema_expr.lowerExpr(ctx, tree.nodeIds.items[argsRange.start + ai], null);
+                if ctx.hasErr() {
+                    if ctx.keepingBody() { ctx.keepErr(); } else { return null; }
+                }
+                ai += 1;
+            }
+            return null;
+        }
         tt := *ctx.irMod.types;
         ck := tt.kindOf(callee.ty);
         baseTy := if ck == .pointer then tt.types.items[callee.ty].elemTy else callee.ty;
@@ -2479,6 +2663,11 @@ sema_closure :: scope {
             aNode := tree.nodeIds.items[argsRange.start + ai];
             expanded := false;
             match tree.nodes.items[aNode].data {
+                case .named_arg: |_| {
+                    cnm := indirectCalleeName(tree, nid) ?? calleeKind;
+                    ctx.setErrAt(modId, ctx.calleeNode(modId, nid), concat("cannot use named arguments here — '", concat(cnm, "' has no known parameter names (closure and function-pointer values, builtins, and interface methods bind positionally)")));
+                    return false;
+                }
                 case .spread_expr: |inner| {
                     pNm : ?string = null;
                     match tree.nodes.items[inner].data {
@@ -2520,7 +2709,12 @@ sema_closure :: scope {
                             }
                             expanded = true;
                         } else {
-                            ctx.setErrAt(modId, aNode, "spread in callable invocation expects a tuple or pack");
+                            ctx.setErrWithHelpAt(
+                                modId,
+                                aNode,
+                                concat("cannot spread this value into a ", concat(calleeKind, " — a runtime slice/array has no statically-known length to expand into positional arguments")),
+                                "spread a tuple (or a comptime pack) instead, or pass the elements individually",
+                            );
                             return false;
                         }
                     }
@@ -2550,13 +2744,13 @@ sema_closure :: scope {
         }
         wrongArity := if isCVariadic then vals.len < paramTys.len else vals.len != paramTys.len;
         if wrongArity {
-            ctx.setErrAt(modId, nid, formatIndirectArityErr(calleeKind, indirectCalleeName(tree, nid), paramTys.len, vals.len, isCVariadic));
+            ctx.setErrAt(modId, ctx.calleeNode(modId, nid), formatIndirectArityErr(calleeKind, indirectCalleeName(tree, nid), paramTys.len, vals.len, isCVariadic));
             return false;
         }
         vi : i64 = 0;
         while vi < vals.len {
             if vi < paramTys.len {
-                c := sema_coerce.coerceVal(ctx, vals.items[vi], paramTys[vi], modId, argNodes.items[vi]) ?? return false;
+                c := sema_coerce.coerceVal(ctx, vals.items[vi], paramTys[vi], modId, nid) ?? return false;
                 outArgs.append(c.ref);
             } else {
                 ref := sema_call.promoteCVariadicTailArg(ctx, vals.items[vi], vi + 1, modId, nid) ?? return false;
@@ -2657,7 +2851,12 @@ sema_closure :: scope {
             return sema_ctx.ExprVal{ ref = r, ty = retTy };
         }
 
-        ctx.setErrAt(modId, nid, concat("expression is not callable: ", tt.formatTypeName(callee.ty)));
+        tree := ctx.treeOf(modId);
+        calleeNode := match tree.nodes.items[nid].data {
+            case .call: |idx| tree.calls.items[idx].callee;
+            else: nid;
+        };
+        ctx.setErrAt(modId, calleeNode, concat("expression is not callable: ", tt.formatTypeName(callee.ty)));
         return null;
     }
 }

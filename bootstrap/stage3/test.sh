@@ -8,7 +8,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 S3="$ROOT/bootstrap/stage3"
-SX_BIN="${SX_BIN:-${SX:-$ROOT/.sx-tmp/bin/sx}}"
+SX_BIN="${SX_BIN:-${SX:-$ROOT/bin/sx}}"
 ARM64_VM="${STAGE3_ARM64_VM:-${STAGE2_ARM64_VM:-${STAGE1_ARM64_VM:-${STAGE0_ARM64_VM:-sx-bench-mac}}}}"
 X86_VM="${STAGE3_X86_VM:-${STAGE2_X86_VM:-${STAGE1_X86_VM:-${STAGE0_X86_VM:-sx-x86}}}}"
 

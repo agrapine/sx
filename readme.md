@@ -3,6 +3,8 @@
 A programming language with compile-time execution, generics, closures,
 interfaces, and an LLVM backend — compiled to native code.
 
+[Install SX from source](#building-sx) · [Run a program](#usage) · [Language specification](specs.md)
+
 ## At a Glance
 
 ```sx
@@ -31,8 +33,6 @@ main :: () {
 - Colorblind async (cooperative fibers, no function coloring)
 - Targets: macOS (ARM64, x86_64), Linux (x86_64, ARM64), Windows (x86_64), WebAssembly
 
-The language contract is [specs.md](specs.md).
-
 ## Usage
 
 ```sh
@@ -53,30 +53,89 @@ sx lsp                   # start language server
 
 ## Building SX
 
-On Linux x86_64 and ARM64, start with the source bootstrap. Install
-`file`, Clang 22 and LLVM 22. Set `CLANG` if the executable is not named
-`clang-22`. Run these commands from the repository root.
+The compiler lives at **`bin/sx`** and finds the standard library in
+`library/` beside `bin/`. Keep both directories together. Start in a
+terminal with Git and choose one build below.
 
 ```sh
-bash scripts/build-selfhost.sh --output .sx-tmp/bin/sx
-export SX_STDLIB_PATH="$PWD/library"
-.sx-tmp/bin/sx --version
+git clone https://git.swipelab.com/sx/sx.git
+cd sx
 ```
 
-For macOS, or a faster Linux build, use a verified SX compiler for your
-host. Set `SX_SEED` to its path and `SX_SEED_SHA256` to the digest from the
-verification run. Install the Xcode command line tools on macOS.
+### Linux from source
+
+On x86_64 or ARM64, install Bash, `file`, a C development toolchain,
+Clang 22 and LLVM 22. The bootstrap starts from the source in
+[`bootstrap/`](bootstrap/) and compares two successive compiler builds.
 
 ```sh
-bash scripts/build-selfhost.sh --output .sx-tmp/bin/sx \
+bash scripts/build-selfhost.sh
+```
+
+### macOS from source
+
+Install the Xcode command line tools, LLVM 22 and Docker. Run Docker with
+Linux containers for your Mac's CPU. The container builds SX from source
+and emits LLVM IR for macOS. Clang on your Mac builds the native compiler.
+
+```sh
+export PATH="$(brew --prefix llvm@22)/bin:$PATH"
+docker build -f .forgejo/toolchain/Dockerfile -t sx-local .
+mkdir -p bin .sx-tmp
+docker run --rm -v "$PWD":/src -w /src sx-local sx emit-ll \
+    --target "$(uname -m)-apple-darwin" compiler/driver/main.sx -o .sx-tmp/driver.ll
+clang -O2 .sx-tmp/driver.ll library/vendors/sx_trace_runtime/sx_trace.c -o bin/sx
+```
+
+The first line assumes Homebrew. For another LLVM installation, put its
+`bin` directory first on `PATH`. You can close Docker after the build.
+
+### Rebuild with an existing SX compiler
+
+On macOS or Linux, a verified SX compiler for your host can build the next
+compiler directly. Set `SX_SEED` to its absolute path and `SX_SEED_SHA256`
+to the digest from its verification run. The script checks the digest
+before it runs the seed. Use `--output FILE` to select a path other than
+`bin/sx`.
+
+```sh
+bash scripts/build-selfhost.sh \
     --seed "$SX_SEED" --sha256 "$SX_SEED_SHA256"
 ```
 
+### Install and verify
+
+From the repository root, put the new compiler first on `PATH` and check
+that it can find the library. The example prints `Hello`.
+
+```sh
+export PATH="$PWD/bin:$PATH"
+command -v sx
+sx --version
+sx run examples/basic/0011-basic-stdout.sx
+```
+
+For future shells, add the same export to your shell profile with the
+absolute checkout path in place of `$PWD`. Remove any earlier
+`SX_STDLIB_PATH` setting that points to another checkout.
+
+### Check a compiler change
+
+Standalone test scripts use `bin/sx` unless you set `SX_BIN`.
 `bash tests/run_all.sh --fast` builds SX and checks the compiler, tools and
 library. It uses the two seed variables if set. Use `--quick` to include
-the example snapshots. Set `SX_CORPUS_REPORT` to keep the JSON results.
-`--reference` runs the frozen compiler checks separately. The host
-build, toolchain image and release packages use Clang and LLVM 22.
+the example snapshots. Some examples request `--self-contained` and need
+an external Zig linker. Put `zig` on `PATH` for those checks. Setting
+`SX_ZIG` also selects Zig for ordinary host links. Set `SX_CORPUS_REPORT`
+to keep the JSON results.
+
+To inspect output for a new or changed example, use a new directory.
+Review the files before you copy any of them to the example's `expected/`
+directory. A preview gives no pass or fail verdict.
+
+```sh
+python3 tests/selfhost_corpus_parity.py --filter 0011-basic-stdout --preview .sx-tmp/preview
+```
 
 ## Standard library guides
 
@@ -447,6 +506,8 @@ printAny(pkt);   // walk with @field / anyElement — no copies
 
 **Notifications and pushes** — on a `Platform`. `notify(.{ id, title, body, delay })` shows a notification now or `delay` seconds from now, whether the app runs then or not, and a later one with the same id takes its place; `cancelNotification(id)` takes it away. The first notification asks the user to let the app notify, and the ones that come meanwhile wait for the answer. iOS and macOS post through UserNotifications, which also shows a notification while the app is in front, from the app's bundle on macOS; Android posts under the app's channel, named by `AndroidPlatform.notificationChannelName`, and asks from API 33, its Activity handing `onRequestPermissionsResult` to `sxAndroidPermissionsAnswered`; a browser uses the Notification API while the page is open. Linux and Windows show none. `registerForPush()` asks the push service for the token it addresses the install by, which arrives as `PlatformEvent.pushToken` (`pushTokenFailed` on a failure): APNs on iOS, with `@BuildOptions.pushNotifications`, whose `aps-environment` entitlement a device build's profile must grant; on Android the service `AndroidPlatform.pushRegistrar` names, such as `vendors/fcm`, which gets the FCM token from Google Play services with no Firebase SDK in the APK and shows a push's notification whether the app runs or not. SDL's hosts have no push service. The UIKit host sends `PlatformEvent.notificationTapped` when the user taps a notification, also when the tap starts the app. Its data is each key of the push's payload beside `aps` that holds a string, in the order of the keys.
 
+**XML and property lists** — `xml.parse(src)` reads a UTF-8 XML 1.0 document into a tree of `xml.Element`s, `xml.Parser.next` hands out one tag or text at a time, and `xml.stringify(e)` and `xml.Writer` write one, indented when asked. The reader checks well-formedness, skips comments, processing instructions and the document type, and refuses an entity the document type declares. `@import "modules/std/plist.sx"` reads and writes Apple property lists in the XML format as `json` does JSON: `plist.parse(src)` gives a `plist.Value`, `plist.parse(T, src)` a `T`, and `plist.stringify(v)` the document. `plist.Date` is a `<date>` and `plist.Data` a `<data>`. A binary property list raises `ParseError.Binary`.
+
 **Push delivery** — `@import "modules/std/pushes.sx"`. A server sends to the tokens its installs hand it: `pushes.Apns` over HTTP/2 under a provider token its `.p8` key signs, `pushes.Fcm` through FCM's HTTP v1 API under the OAuth token its service account buys. `send(token, .{ title, body, badge, id, data })` sends the alert, the icon's count, and key/value data for the app. A push with no title and no body shows no alert. It raises `Unregistered` for a token that reaches no install, `Credentials`, `Unavailable`, or `Rejected` with the status and the service's reason. Under them, `modules/std/jwt.sx` signs ES256 and RS256 tokens, and `http.H2Conn` (`modules/std/http/h2.sx`) carries HTTP/2 requests over TLS that agreed on `h2` through ALPN, which `tls.Client.init(trust, .{ alpn = .["h2"] })` offers.
 
 **Metal and GLES on UIKit** — A `UIKitPlatform` app draws with Metal: it gives the platform's `glLayer` to `MetalGPU.init`. An app that draws with OpenGL ES imports `modules/platform/uikit_gles.sx` and sets `UIKitPlatform.gles` to an `EaglGles` before `init`. Only that module refers to EAGL and GL and links the OpenGLES framework, so an app that draws with Metal links no OpenGLES.
@@ -804,7 +865,8 @@ sx build app.sx --target linux-musl     # Linux x86_64 (musl, static)
 sx build app.sx --target macos-arm      # macOS ARM64
 sx build app.sx --target windows        # Windows x86_64 (MSVC)
 sx build app.sx --target windows-gnu    # Windows x86_64 (MinGW)
-sx build app.sx --target wasm           # WebAssembly
+sx build app.sx --target wasm           # Emscripten
+sx build app.sx --target wasm32-none -o app.wasm  # Freestanding WebAssembly
 
 sx build app.sx --target linux-musl --self-contained
 sx build app.sx --self-contained
@@ -812,6 +874,30 @@ sx build app.sx --no-self-contained
 ```
 
 `--self-contained` requires a separate Zig installation for the linker, startup files and libc. Set `SX_ZIG` to the executable or put `zig` on `PATH`. The default Linux target for this option uses static musl.
+
+### Freestanding browser apps
+
+`wasm32-none` selects `wasm32-unknown-unknown` with `@host.arch == .wasm32` and `@host.os == .none`. Use the self-hosted SX driver, Clang 22 and `wasm-ld`. A module exports its memory and its main function when present. The browser host calls main after it loads the asset bundle. Emscripten and WASI keep their own targets.
+
+For a static site, use the [browser packager](library/modules/platform/browser/build.mjs) with Node 22.12 or later. Set `SX_STDLIB_PATH` to the compiler's library directory. Run the following module from the app directory. The packager checks imports at link time and writes the final list to `site/imports.json`.
+
+```js
+import {pathToFileURL} from "node:url";
+const {build} = await import(pathToFileURL(process.env.SX_STDLIB_PATH + "/modules/platform/browser/build.mjs"));
+build({sx: process.env.SX || "sx", main: "main.sx", out: "site", assets: "assets", exclude: ["assets/source"]});
+```
+
+Serve `site` over HTTP. Allocate the [BrowserPlatform](library/modules/platform/browser.sx) for the lifetime of the app. Set its `onShutdown` callback before calling `runFrameLoop`. The loop returns immediately and invokes the frame closure on animation frames. Use WebGL 2 with ES shaders. The browser runs on one thread.
+
+Import [browser_audio.sx](library/modules/platform/browser_audio.sx) for Web Audio output. Call `BrowserAudio.openMixer(mixer, blockFrames)` to drive a `mixer.Mixer` at `mixer.rate` Hz (default `blockFrames` is 1024), or call `BrowserAudio.open(rate, blockFrames, fill)` with a `BrowserAudioFill` callback. Only one browser audio output can be open at a time. Call `pause`, `resume`, and `close` to control playback. Keep the mixer or closure environment alive until `close` returns, and call `mixer.pump()` in the frame loop to refill stream slots.
+
+`browser_audio.sx` declares `sx_audio_open`, `sx_audio_pause`, `sx_audio_resume`, and `sx_audio_close`, and exports `sx_audio_render(delaySeconds: f64) -> ?[*]f32`. The host starts Web Audio on the first user gesture, suspends playback while paused or hidden, and closes the context on shutdown. For each scheduled block of `blockFrames` frames, the host passes `delaySeconds`, the delay until the first frame reaches the speakers. `BrowserAudio` adds that delay to `time.monoNs()` to compute `playTimeNs` for `mixIntoF32` and `fill`, so the mixer needs no `setOutputLatency`.
+
+`sx_audio_render` writes `blockFrames * 2` interleaved stereo `f32` samples (left then right) into the module's block buffer. It returns a pointer to that buffer, or null when audio is closed. The host reads the pointer as an unsigned 32-bit offset in current Wasm memory and copies the samples immediately into an `AudioBuffer`. `BrowserAudio` owns the buffer, reuses it on the next render call, and frees it in `close`.
+
+`assets.read` returns an owned copy. Import `modules/std/web.sx` to call `web.localStorage.get(key, byteLimit)` and `web.localStorage.set(key, text, byteLimit)`. The limit counts UTF-8 bytes. Free a returned string with the context allocator. If storage is unavailable or the value exceeds the limit, reads return null and writes return false.
+
+Run `node tests/browser/runtime.mjs` and `node tests/browser/platform.mjs` with `SX` set to the compiler. The platform check uses Playwright and its Chromium installation. Set `CHROMIUM` to select an installed Chromium executable.
 
 ## License
 

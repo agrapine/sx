@@ -1,0 +1,273 @@
+@import "modules/std.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/input.sx";
+@import "modules/platform/api.sx";
+@import "modules/platform/types.sx";
+
+private sx_browser_init :: (title: [*]u8, length: usize) -> bool @extern();
+private sx_browser_size :: (width: *f32, height: *f32, pixelW: *i32, pixelH: *i32) @extern();
+private sx_browser_start :: () @extern();
+private sx_browser_dispose :: () @extern();
+private sx_browser_motion :: () -> bool @extern();
+private sx_browser_keyboard :: (show: bool, secure: bool, number: bool, email: bool) @extern();
+private sx_browser_keyboard_height :: () -> f32 @extern();
+private sx_browser_copy :: (dst: [*]u8) @extern();
+private sx_browser_badge :: (count: i32) @extern();
+browserTouch :: () -> bool @extern("sx_browser_touch");
+browserOpenUrl :: (url: [*:0]u8) @extern("sx_browser_open_url");
+
+gBrowserPlat : *BrowserPlatform = null;
+
+BrowserPlatform :: struct {
+    width: f32 = 0;
+    height: f32 = 0;
+    pixelW: i32 = 0;
+    pixelH: i32 = 0;
+    previous: ?i64 = null;
+    current: List(PlatformEvent) = .{};
+    pending: List(PlatformEvent) = .{};
+    frameClosure: Closure() = ---;
+    onShutdown: ?Closure() = null;
+    frameContext: Context = context;
+    running: bool = false;
+    keyboardVisible: bool = false;
+    frameRate: ?FrameRateRange = null;
+
+    measure :: (self: *BrowserPlatform) {
+        sx_browser_size(*self.width, *self.height, *self.pixelW, *self.pixelH);
+    }
+
+    clearBatch :: (self: *BrowserPlatform) {
+        for ev in self.current.items {
+            match ev {
+                case .input: |input| {
+                    match input {
+                        case .text: |t| { self.current.allocator.free(t.text); }
+                        case .composition: |c| { self.current.allocator.free(c.marked); }
+                        else: {}
+                    }
+                }
+                case .pushTokenFailed: |reason| { self.current.allocator.free(reason); }
+                else: {}
+            }
+        }
+        self.current.len = 0;
+    }
+}
+
+impl Platform for BrowserPlatform {
+    init :: (self: *BrowserPlatform, title: string, w: i32, h: i32) -> bool {
+        if !sx_browser_init(title.ptr, title.len as usize) { return false; }
+        self.measure();
+        gBrowserPlat = self;
+        true
+    }
+
+    runFrameLoop :: (self: *BrowserPlatform, frameFn: Closure()) {
+        self.frameClosure = frameFn;
+        self.frameContext = context;
+        self.running = true;
+        sx_browser_start();
+    }
+
+    pollEvents :: (self: *BrowserPlatform) -> []PlatformEvent {
+        self.clearBatch();
+        self.current, self.pending = self.pending, self.current;
+        oldW := self.width;
+        oldH := self.height;
+        oldPW := self.pixelW;
+        oldPH := self.pixelH;
+        self.measure();
+        if self.width != oldW or self.height != oldH or self.pixelW != oldPW or self.pixelH != oldPH {
+            self.current.append(.windowResize(.{ width = self.width, height = self.height }));
+        }
+        self.current.items
+    }
+
+    beginFrame :: (self: *BrowserPlatform) -> FrameContext {
+        now := time.monoNs();
+        dt : f32 = if prev := self.previous { (now - prev) as f32 / 1_000_000_000.0 } else { 0.0 };
+        self.previous = now;
+        FrameContext{
+            viewportW = self.width, viewportH = self.height,
+            pixelW = self.pixelW, pixelH = self.pixelH,
+            dpiScale = self.pixelW as f32 / self.width,
+            deltaTime = dt,
+        }
+    }
+
+    endFrame :: (self: *BrowserPlatform) {}
+
+    setFrameRate :: (self: *BrowserPlatform, range: ?FrameRateRange) {
+        self.frameRate = normalizeFrameRate(range);
+    }
+
+    safeInsets :: (self: *BrowserPlatform) -> EdgeInsets => EdgeInsets.zero();
+
+    keyboard :: (self: *BrowserPlatform) -> KeyboardState {
+        .{ visible = self.keyboardVisible, height = sx_browser_keyboard_height() }
+    }
+
+    showKeyboard :: (self: *BrowserPlatform, traits: TextInputTraits) {
+        self.keyboardVisible = true;
+        sx_browser_keyboard(true, traits.secure, traits.keyboardType == .number, traits.keyboardType == .email);
+    }
+
+    hideKeyboard :: (self: *BrowserPlatform) {
+        self.keyboardVisible = false;
+        sx_browser_keyboard(false, false, false, false);
+    }
+
+    share :: (self: *BrowserPlatform, items: []ShareItem, anchor: Frame) {}
+    setBadge :: (self: *BrowserPlatform, count: i64) { sx_browser_badge(count as i32); }
+    notify :: (self: *BrowserPlatform, note: Notification) {}
+    cancelNotification :: (self: *BrowserPlatform, id: string) {}
+    registerForPush :: (self: *BrowserPlatform) {
+        self.pending.append(.pushTokenFailed(self.pending.allocator.clone("browser push service unavailable")));
+    }
+
+    scheduleBackgroundFetch :: (self: *BrowserPlatform, interval: f64) {}
+    reduceMotion :: (self: *BrowserPlatform) -> bool => sx_browser_motion();
+    stop :: (self: *BrowserPlatform) { self.running = false; }
+
+    shutdown :: (self: *BrowserPlatform) {
+        sx_browser_dispose();
+        self.running = false;
+        self.clearBatch();
+        self.current, self.pending = self.pending, self.current;
+        self.clearBatch();
+        self.current.deinit();
+        self.pending.deinit();
+    }
+}
+
+sx_browser_frame :: () -> bool @export() {
+    plat := gBrowserPlat;
+    if plat.running {
+        push plat.frameContext {
+            frame := plat.frameClosure;
+            frame();
+        }
+    }
+    plat.running
+}
+
+sx_browser_shutdown :: () @export() {
+    plat := gBrowserPlat;
+    push plat.frameContext {
+        if close := plat.onShutdown { close(); }
+        else { plat.shutdown(); }
+    }
+    gBrowserPlat = null;
+}
+
+sx_browser_visibility :: (visible: bool) @export() {
+    plat := gBrowserPlat;
+    plat.previous = null;
+    if visible { plat.pending.append(.foreground); }
+    else { plat.pending.append(.background); }
+}
+
+private browserHeader :: (ms: f64, modifiers: u32) -> InputHeader {
+    .{
+        timeNs = (ms * 1000000.0) as i64,
+        modifiers = .{
+            shift = modifiers & 1 != 0,
+            control = modifiers & 2 != 0,
+            alt = modifiers & 4 != 0,
+            meta = modifiers & 8 != 0,
+        },
+    }
+}
+
+sx_browser_pointer :: (ms: f64, modifiers: u32, id: u32, touch: bool, pen: bool, button: i32,
+                       x: f32, y: f32, dx: f32, dy: f32, down: bool, up: bool, cancel: bool,
+                       leave: bool, hover: bool) @export() {
+    p := PointerEvent{
+        header = browserHeader(ms, modifiers),
+        pointer = .{ value = id },
+        position = .{ x = x, y = y },
+        delta = .{ x = dx, y = dy },
+    };
+    if touch { p.kind = .touch; }
+    if pen { p.kind = .pen; }
+    if !touch and (down or up) {
+        match button {
+            case 0: p.button = .primary;
+            case 1: p.button = .middle;
+            case 2: p.button = .secondary;
+            else: {}
+        }
+    }
+    event : InputEvent = .pointerMove(p);
+    if down { event = .pointerDown(p); }
+    else if up { event = .pointerUp(p); }
+    else if cancel { event = .pointerCancel(p); }
+    else if leave { event = .pointerLeave(p.header); }
+    else if hover { event = .pointerHover(p); }
+    gBrowserPlat.pending.append(.input(event));
+}
+
+sx_browser_wheel :: (ms: f64, modifiers: u32, x: f32, y: f32, dx: f32, dy: f32, precise: bool) @export() {
+    gBrowserPlat.pending.append(.input(.scroll(.{
+        header = browserHeader(ms, modifiers),
+        position = .{ x = x, y = y },
+        delta = .{ x = dx, y = dy },
+        precise = precise,
+    })));
+}
+
+private browserLogical :: (key: string, mods: InputModifiers) -> LogicalKey {
+    if key == "Escape" { return .escape; }
+    if key == "Enter" { return .enter; }
+    if key == " " { return .space; }
+    if key == "Tab" { return .tab; }
+    if key == "Backspace" { return .backspace; }
+    if key == "Delete" { return .delete; }
+    if key == "ArrowLeft" { return .left; }
+    if key == "ArrowRight" { return .right; }
+    if key == "ArrowUp" { return .up; }
+    if key == "ArrowDown" { return .down; }
+    if mods.control or mods.meta {
+        if key == "a" { return .selectAll; }
+        if key == "c" { return .copy; }
+        if key == "x" { return .cut; }
+        if key == "v" { return .paste; }
+        if key == "z" { return if mods.shift then .redo else .undo; }
+        if key == "y" { return .redo; }
+    }
+    .unknown
+}
+
+private browserString :: (length: usize) -> string {
+    data := gBrowserPlat.pending.allocator.alloc(u8, length as i64);
+    sx_browser_copy(data.ptr);
+    data
+}
+
+sx_browser_key :: (ms: f64, modifiers: u32, code: u32, length: usize, down: bool, repeat: bool) @export() {
+    key := browserString(length);
+    defer gBrowserPlat.pending.allocator.free(key);
+    header := browserHeader(ms, modifiers);
+    event := KeyEvent{
+        header = header,
+        physical = .{ code = code },
+        logical = browserLogical(key, header.modifiers),
+        repeat = repeat,
+    };
+    if down { gBrowserPlat.pending.append(.input(.keyDown(event))); }
+    else { gBrowserPlat.pending.append(.input(.keyUp(event))); }
+}
+
+sx_browser_text :: (ms: f64, length: usize, composing: bool, backward: bool, forward: bool) @export() {
+    header := browserHeader(ms, 0);
+    plat := gBrowserPlat;
+    if backward { plat.pending.append(.input(.deleteBackward(header))); return; }
+    if forward { plat.pending.append(.input(.deleteForward(header))); return; }
+    text := browserString(length);
+    if composing {
+        plat.pending.append(.input(.composition(.{ header = header, marked = text, selectionStart = text.len, selectionEnd = text.len })));
+    } else {
+        plat.pending.append(.input(.text(.{ header = header, text = text })));
+    }
+}

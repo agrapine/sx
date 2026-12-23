@@ -39,6 +39,7 @@
 dispatch :: scope {
     @import "modules/std/core.sx";
     @import "modules/std/atomic.sx";
+    @import "modules/std/fiber_fault.sx";
     @import "modules/std/mem.sx";
     @import "modules/std/c.sx";
     @import "modules/std/trace.sx";
@@ -183,6 +184,9 @@ dispatch :: scope {
         // A serial queue: the fibers run one at a time, in the order they
         // become ready.
         serial: bool = false;
+        // Bytes per fiber, excluding the guard. Set before setup.
+        stackBytes: i64 = fib.fiber.STACK;
+        stackAllocation: i64 = 0;
         // How late a timer of the instance can fire, so that GCD can group
         // the wakes of the system.
         leewayNs: i64 = 0;
@@ -210,6 +214,8 @@ dispatch :: scope {
         // Makes the calling code the first fiber of the instance, which
         // returns from `setup` as a block of the queue.
         setup :: (self: *Dispatch) -> !IoErr.Failed {
+            if !fib.fiber.validStack(self.stackBytes, 1) { raise .Failed; }
+            self.stackAllocation = self.stackBytes + 2 * fib.fiber.GUARD;
             if self.leewayNs < 0 { raise .Failed; }
             attr : *void = null;
             if !self.serial { attr = (*_dispatch_queue_attr_concurrent) as *void; }
@@ -240,6 +246,7 @@ dispatch :: scope {
             self.homeRing = .{};
             self.outerRing = trace.swap(*first.ring);
             self.first = first;
+            inline if stackFault.enabled { stackFault.retain(); }
             self.live.store(1, .release);
             setCurrent(first);
             first.pending = .yield;
@@ -276,6 +283,7 @@ dispatch :: scope {
                 park.waitThread(*self.watches.value, n, null);
             }
             dispatch_barrier_sync_f(self.queue, null, keepNothing);
+            inline if stackFault.enabled { stackFault.release(); }
             dispatch_release(self.queue);
             dispatch_release(self.exitSem);
             l := self.all;
@@ -1244,6 +1252,34 @@ dispatch :: scope {
     // 0: no key. 1: a thread makes the key. 2: the key exists.
     keyState : atomic.Atomic(u32) = .{ value = 0 };
     fiberKey : c.PthreadKey = 0;
+    watchKey : ?c.PthreadKey = null;
+
+    // GCD reuses the thread across queues. Its alternate stack belongs to
+    // the thread and cannot borrow an allocator from a Dispatch instance.
+    dropThreadWatch :: (p: *void) @abi(.c) {
+        w := p as *stackFault.Watch;
+        w.stop();
+        mem.kAllocator.deallocBytes(p);
+    }
+
+    threadWatch :: (f: *Fiber) -> *stackFault.Watch {
+        if f.stackBlock == null { return null; }
+        key := watchKey ?? { return null; };
+        w := c.pthread_getspecific(key) as *stackFault.Watch;
+        if w == null {
+            w = mem.create(mem.kAllocator, stackFault.Watch);
+            if w == null { return null; }
+            w.* = .{ allocator = mem.kAllocator };
+            if c.pthread_setspecific(key, w) != 0 {
+                mem.kAllocator.deallocBytes(w);
+                return null;
+            }
+            w.start(f.d.stackAllocation - 2 * fib.fiber.GUARD);
+        }
+        w.bytes = f.d.stackAllocation - 2 * fib.fiber.GUARD;
+        w.guard.store(f.top as usize - w.bytes as usize - fib.fiber.GUARD, .release);
+        return w;
+    }
 
     keepNothing :: (p: *void) @abi(.c) {}
 
@@ -1256,6 +1292,10 @@ dispatch :: scope {
         if keyState.compareExchange(0, 1, .acquire, .acquire) == null {
             if c.pthread_key_create(*fiberKey, keepNothing) != 0 {
                 @panic("io.Dispatch: the process has no free pthread key for the fiber of a thread");
+            }
+            inline if stackFault.enabled {
+                k: c.PthreadKey = 0;
+                if c.pthread_key_create(*k, dropThreadWatch) == 0 { watchKey = k; }
             }
             keyState.store(2, .release);
         }
@@ -1398,9 +1438,12 @@ dispatch :: scope {
             f.carrier = *cr;
             f.state.store(stateWord(seqOf(f.state.load(.relaxed)), RUNNING), .relaxed);
             setCurrent(f);
+            watch: *stackFault.Watch = null;
+            inline if stackFault.enabled { watch = threadWatch(f); }
             outer := trace.swap(*f.ring);
             fib.fiber.swapContext(*cr, *f.ctx);
             trace.swap(outer);
+            inline if stackFault.enabled { if watch != null { watch.guard.store(0, .release); } }
             setCurrent(null);
             again = settle(f);
         }
@@ -1575,15 +1618,20 @@ dispatch :: scope {
             return null;
         }
         // A guard page at the low end of the stack faults on an overflow.
-        f.stackBlock = d.allocator.allocBytes(fib.fiber.GUARD * 2 + fib.fiber.STACK, 16);
+        f.stackBlock = d.allocator.allocBytes(d.stackAllocation, 16);
         if f.stackBlock == null {
             d.allocator.deallocBytes(l as *void);
             d.allocator.deallocBytes(f.block);
             return null;
         }
         guard := mem.alignUp(@reinterpret(usize, f.stackBlock), fib.fiber.GUARD as usize);
-        c.mprotect(@reinterpret(*void, guard), fib.fiber.GUARD, fib.fiber.PROT_NONE);
-        f.top = (guard + fib.fiber.GUARD as usize + fib.fiber.STACK as usize) as u64;
+        if c.mprotect(@reinterpret(*void, guard), fib.fiber.GUARD, fib.fiber.PROT_NONE) != 0 {
+            d.allocator.deallocBytes(f.stackBlock);
+            d.allocator.deallocBytes(l as *void);
+            d.allocator.deallocBytes(f.block);
+            return null;
+        }
+        f.top = (guard + (d.stackAllocation - fib.fiber.GUARD) as usize) as u64;
         l.* = .{ fiber = f };
         d.freeLock.lock();
         l.next = d.all;

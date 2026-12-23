@@ -1,0 +1,102 @@
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/audio/mixer.sx";
+
+private sx_audio_open :: (sampleRate: i32, blockFrames: i32) -> bool @extern();
+private sx_audio_pause :: () @extern();
+private sx_audio_resume :: () @extern();
+private sx_audio_close :: () @extern();
+
+// Fills `samples` (`blockFrames * 2` interleaved stereo f32 samples) for the
+// block whose first frame reaches the speakers at monotonic `playTimeNs`.
+BrowserAudioFill :: Closure([]f32, u64);
+
+private gBrowserAudio : ?*BrowserAudio = null;
+
+BrowserAudio :: struct {
+    rate: i32;
+    blockFrames: i32;
+    // Owned by this output until `close` and reused across `sx_audio_render` calls.
+    buffer: []f32;
+    mixer: ?*mixer.Mixer = null;
+    fill: ?BrowserAudioFill = null;
+    renderContext: Context = context;
+    alloc: Allocator;
+
+    // Drives Web Audio from `m` at `m.rate` Hz. The caller keeps `m` alive
+    // until `close` and calls `m.pump()` to refill stream slots.
+    openMixer :: (m: *mixer.Mixer, blockFrames: i32 = 1024) -> ?*BrowserAudio {
+        openBrowserAudio(m.rate, blockFrames, m, null)
+    }
+
+    // Drives Web Audio from `fill`. The caller keeps any closure env alive
+    // until `close`.
+    open :: (rate: i32, blockFrames: i32, fill: BrowserAudioFill) -> ?*BrowserAudio {
+        openBrowserAudio(rate, blockFrames, null, fill)
+    }
+
+    pause :: (self: *BrowserAudio) {
+        if gBrowserAudio != self { return; }
+        sx_audio_pause();
+    }
+
+    resume :: (self: *BrowserAudio) {
+        if gBrowserAudio != self { return; }
+        sx_audio_resume();
+    }
+
+    close :: (self: *BrowserAudio) {
+        if gBrowserAudio == self {
+            gBrowserAudio = null;
+            sx_audio_close();
+        }
+        mem.free(self.alloc, self.buffer);
+        mem.free(self.alloc, self);
+    }
+}
+
+private openBrowserAudio :: (rate: i32, blockFrames: i32, m: ?*mixer.Mixer, fill: ?BrowserAudioFill) -> ?*BrowserAudio {
+    if gBrowserAudio != null { return null; }
+    if rate < 8000 or rate > 384000 or blockFrames < 1 { return null; }
+    alloc := context.allocator;
+    sampleCount := (blockFrames as i64) * 2;
+    buf := mem.alloc(alloc, f32, sampleCount);
+    if buf.ptr == null { return null; }
+    for i in 0..sampleCount { buf[i] = 0.0; }
+    out := mem.make(alloc, BrowserAudio{
+        rate = rate,
+        blockFrames = blockFrames,
+        buffer = buf,
+        mixer = m,
+        fill = fill,
+        renderContext = context,
+        alloc = alloc,
+    });
+    gBrowserAudio = out;
+    if !sx_audio_open(rate, blockFrames) {
+        gBrowserAudio = null;
+        mem.free(alloc, buf);
+        mem.free(alloc, out);
+        return null;
+    }
+    out
+}
+
+// Host entrypoint called by `browser/audio.js`. `delaySeconds` is the time
+// until the first frame of the block reaches the speakers. The returned
+// pointer stays valid until the next render call or `close`.
+sx_audio_render :: (delaySeconds: f64) -> ?[*]f32 @export() {
+    out := gBrowserAudio ?? return null;
+    now := time.monoNs() as u64;
+    delayNs : u64 = if delaySeconds > 0.0 then (delaySeconds * 1_000_000_000.0) as u64 else 0;
+    playAtNs := now + delayNs;
+    push out.renderContext {
+        if m := out.mixer {
+            m.mixIntoF32(out.buffer, out.blockFrames as i64, 2, playAtNs);
+        } else if f := out.fill {
+            for i in 0..out.buffer.len { out.buffer[i] = 0.0; }
+            f(out.buffer, playAtNs);
+        }
+    }
+    out.buffer.ptr
+}
