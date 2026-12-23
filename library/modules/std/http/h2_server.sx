@@ -322,6 +322,13 @@ private H2Ring :: struct {
     }
 }
 
+// A read buffer that its connection left while handlers held slices of it.
+// The last of its `holds` streams that lets go frees it.
+private H2HeldIn :: struct {
+    buf: List(u8);
+    holds: i64 = 0;
+}
+
 // One stream of an H2ServerConn: a request and its response. A field is
 // the connection's or the handler's, as its comment says, or atomic. The
 // connection writes the request fields before the handler starts. The
@@ -350,6 +357,8 @@ H2ServerStream :: struct {
     // the stream no more bytes.
     complete: bool = false;
     directInListed: bool = false;
+    // Tier 1: the handler holds a slice of `conn.inbuf` that `peek` gave.
+    peeked: bool = false;
     // Tier 1: a slice of `conn.inbuf` handed to a `local` handler with no
     // copy, until `consume` or `spillDirectIn` clears it.
     directIn: []u8 = .[];
@@ -367,6 +376,9 @@ H2ServerStream :: struct {
     fiber: ?*evm.evented.Fiber = null;
     window: H2Window = .{};
     directInNext: ?*H2ServerStream = null;
+    // Tier 1: the buffer of the slice that `peek` gave, once the connection
+    // left that buffer.
+    heldIn: ?*H2HeldIn = null;
     // The handler waits on it for bytes or for room.
     word: u32 = 0;
     // The next stream of `conn.done`.
@@ -498,8 +510,8 @@ H2ServerConn :: struct {
     // thread of the connection.
     localFlushNext: ?*H2ServerConn = null;
     localFlushQueued: bool = false;
-    // Tier 1: streams that may hold a `directIn` slice of `inbuf`, and how
-    // many currently hold non-empty bytes.
+    // Tier 1: streams that may use `inbuf`, and how many have `directIn`
+    // bytes or are `peeked`.
     directInHead: ?*H2ServerStream = null;
     directInPending: i64 = 0;
     // Tier 1: the stream that holds a `directReserved` span at `out.len`.
@@ -739,9 +751,12 @@ H2ServerConn :: struct {
     }
 
     // Moves any unconsumed `directIn` slices into each stream's `inRing`
-    // before `inbuf` is compacted, grown, or freed.
+    // before `inbuf` is compacted, grown, or freed. Where a stream is
+    // `peeked`, `inbuf` goes to the streams that are, and the bytes that no
+    // frame took move to a fresh one.
     spillDirectIn :: (self: *H2ServerConn) {
         dead := self.dead.load(.relaxed);
+        held : ?*H2HeldIn = null;
         while s := self.directInHead {
             self.directInHead = s.directInNext;
             s.directInNext = null;
@@ -750,17 +765,34 @@ H2ServerConn :: struct {
                 if !dead and !s.canceled.load(.relaxed) { s.inRing.put(s.directIn); }
                 s.directIn = .[];
             }
+            if s.peeked {
+                s.peeked = false;
+                if held == null {
+                    made := mem.create(self.a, H2HeldIn);
+                    made.* = .{ buf = self.inbuf };
+                    held = made;
+                }
+                h := held?!;
+                h.holds += 1;
+                s.heldIn = h;
+            }
         }
         self.directInPending = 0;
+        if held == null { return; }
+        fresh : List(u8) = .{ allocator = self.a };
+        h2Put(*fresh, self.inbuf.items[self.inAt..]);
+        self.inbuf = fresh;
+        self.inAt = 0;
     }
 
-    // Removes `s` from `directInHead` and drops its `directIn` slice.
+    // Drops the `directIn` slice of `s`, and removes `s` from `directInHead`
+    // where its handler holds no slice of `inbuf`.
     dropDirectIn :: (self: *H2ServerConn, s: *H2ServerStream) {
         if s.directIn.len > 0 {
-            self.directInPending -= 1;
             s.directIn = .[];
+            if !s.peeked { self.directInPending -= 1; }
         }
-        if !s.directInListed { return; }
+        if !s.directInListed or s.peeked { return; }
         s.directInListed = false;
         at := *self.directInHead;
         while cur := at.* {
@@ -869,6 +901,7 @@ H2ServerConn :: struct {
     // worker of the connection.
     offReactorDone :: (self: *H2ServerConn, s: *H2ServerStream) {
         s.dropDirectReserve();
+        s.dropPeeked();
         if s.directInListed { self.dropDirectIn(s); } else { s.directIn = .[]; }
         s.fiber = null;
         s.local = false;
@@ -1464,7 +1497,7 @@ H2ServerConn :: struct {
                     if s.directIn.len > 0 {
                         s.inRing.put(s.directIn);
                         s.directIn = .[];
-                        self.directInPending -= 1;
+                        if !s.peeked { self.directInPending -= 1; }
                     }
                     s.inRing.put(bytes);
                 }
@@ -1646,6 +1679,8 @@ H2ServerConn :: struct {
         s.directIn = .[];
         s.directInNext = null;
         s.directInListed = false;
+        s.peeked = false;
+        s.heldIn = null;
         s.directReserved = null;
         s.directAt = 0;
         s.group = .{};
@@ -2314,6 +2349,7 @@ impl BodyStream for H2ServerStream {
     peek :: (self: *H2ServerStream) -> ([]u8, bool, !BodyErr) {
         try self.check();
         if self.directIn.len > 0 {
+            self.peeked = true;
             ended := self.recvEnded.load(.relaxed);
             if ended { ended = self.recvEnded.load(.acquire); }
             if self.took != 0 and self.took + self.windowUnacked.load(.relaxed) >= H2S_WINDOW / 2 { self.ask(); }
@@ -2340,10 +2376,12 @@ impl BodyStream for H2ServerStream {
         if n <= 0 { return; }
         if self.directIn.len > 0 {
             self.directIn = self.directIn[n..];
+            self.peeked = false;
             if self.directIn.len == 0 { self.conn.directInPending -= 1; }
             self.took += n;
             return;
         }
+        self.dropPeeked();
         if self.inAt == self.inbox.len {
             self.inRing.take(n);
             self.took += n;
@@ -2366,6 +2404,7 @@ impl BodyStream for H2ServerStream {
     // The bytes of `inbox` count for the window while the handler waits.
     waitData :: (self: *H2ServerStream) -> !BodyErr {
         try self.check();
+        self.dropPeeked();
         if self.directIn.len > 0 {
             if self.inAt == self.inbox.len {
                 self.inbox.items.len = 0;
@@ -2613,6 +2652,22 @@ private wakeRecv :: ufcs (self: *H2ServerStream) {
     if self.waitRecv.load(.seqCst) != 0 {
         self.waitRecv.store(0, .relaxed);
         self.bump();
+    }
+}
+
+// The handler: lets go of the slice of `conn.inbuf` that `peek` gave.
+private dropPeeked :: ufcs (self: *H2ServerStream) {
+    if self.peeked {
+        self.peeked = false;
+        if self.directIn.len == 0 { self.conn.directInPending -= 1; }
+    }
+    if h := self.heldIn {
+        self.heldIn = null;
+        h.holds -= 1;
+        if h.holds == 0 {
+            h.buf.deinit();
+            self.conn.a.deallocBytes(h);
+        }
     }
 }
 
