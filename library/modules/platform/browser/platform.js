@@ -158,17 +158,14 @@ export function platform(host) {
         sx_browser_size(width, height, pixelW, pixelH) {
             const rect = canvas.getBoundingClientRect();
             const w = Math.max(1, rect.width), h = Math.max(1, rect.height);
-            // A windowed canvas truncates fractional backing pixels. The GL
-            // viewport and the full-screen surface snap to the nearest pixel.
-            const snap = document.fullscreenElement ? Math.round : Math.floor;
-            const pw = Math.max(1, snap(w * devicePixelRatio)), ph = Math.max(1, snap(h * devicePixelRatio));
+            const pw = Math.max(1, Math.round(w * devicePixelRatio)), ph = Math.max(1, Math.round(h * devicePixelRatio));
             if (canvas.width !== pw) canvas.width = pw;
             if (canvas.height !== ph) canvas.height = ph;
             const data = new DataView(host.memory.buffer);
             data.setFloat32(width >>> 0, w, true);
             data.setFloat32(height >>> 0, h, true);
-            data.setInt32(pixelW >>> 0, Math.max(1, Math.round(w * devicePixelRatio)), true);
-            data.setInt32(pixelH >>> 0, Math.max(1, Math.round(h * devicePixelRatio)), true);
+            data.setInt32(pixelW >>> 0, pw, true);
+            data.setInt32(pixelH >>> 0, ph, true);
         },
         sx_browser_copy(ptr) {
             new Uint8Array(host.memory.buffer, ptr >>> 0, transfer.length).set(transfer);

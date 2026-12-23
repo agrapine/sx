@@ -12,11 +12,16 @@ const sx = process.argv[2] ?? process.env.SX ?? "sx";
 const main = fileURLToPath(new URL("platform.sx", import.meta.url));
 const highmem = fileURLToPath(new URL("highmem.sx", import.meta.url));
 const audioClient = fileURLToPath(new URL("audio.sx", import.meta.url));
+const golden = new URL("expected/fractional-canvas.png", import.meta.url);
 const work = mkdtempSync(join(tmpdir(), "sx-browser-check-"));
 const out = join(work, "site");
 const highOut = join(work, "highmem");
 const audioOut = join(work, "audio");
 const assets = join(work, "assets");
+
+function launch(...args) {
+    return chromium.launch({executablePath: process.env.CHROMIUM, args: ["--enable-unsafe-swiftshader", ...args]});
+}
 
 async function check(browser) {
     const page = await browser.newPage({
@@ -99,6 +104,60 @@ async function check(browser) {
     await expect("bye 893");
     assert.deepEqual(errors, []);
     await page.close();
+}
+
+async function checkFractionalSize() {
+    // Emulated density snaps the canvas to whole CSS pixels.
+    const browser = await launch("--force-device-scale-factor=1.5");
+    const page = await browser.newPage({viewport: null});
+    const output = [];
+    page.on("console", event => output.push(event.text()));
+    await page.route("http://sx.test/**", route => {
+        const name = new URL(route.request().url()).pathname;
+        if (name === "/") {
+            return route.fulfill({contentType: "text/html", body: `
+                <style>body {margin:0} canvas {width:100.4px; height:50.4px; display:block; outline:none}</style>
+                <canvas></canvas>
+                <script type="module">
+                    import {start} from "./host.js";
+                    await start(document.querySelector("canvas"));
+                    requestAnimationFrame(() => requestAnimationFrame(() => { window.painted = true; }));
+                </script>`});
+        }
+        return route.fulfill({path: join(out, name)});
+    });
+    await page.goto("http://sx.test/");
+    await page.waitForFunction(() => window.painted, {timeout: 5000});
+    const shot = await page.screenshot({clip: {x: 0, y: 0, width: 104, height: 54}});
+    const size = await page.evaluate(() => {
+        const {width, height} = document.querySelector("canvas");
+        return [width, height];
+    });
+    const paint = output.find(line => line.startsWith("paint "));
+    const changed = await page.evaluate(async images => {
+        const [a, b] = await Promise.all(images.map(async base64 => {
+            const image = new Image();
+            image.src = "data:image/png;base64," + base64;
+            await image.decode();
+            const canvas = new OffscreenCanvas(image.width, image.height);
+            const context = canvas.getContext("2d");
+            context.drawImage(image, 0, 0);
+            return context.getImageData(0, 0, image.width, image.height);
+        }));
+        if (a.width !== b.width || a.height !== b.height) return "size";
+        let count = 0;
+        for (let i = 0; i < a.data.length; i += 4) {
+            if ([0, 1, 2, 3].some(c => a.data[i + c] !== b.data[i + c])) count++;
+        }
+        return count;
+    }, [shot.toString("base64"), readFileSync(golden).toString("base64")]);
+    if (changed !== 0) {
+        const actual = join(tmpdir(), "fractional-canvas.actual.png");
+        writeFileSync(actual, shot);
+        assert.fail(JSON.stringify({changed, actual, canvas: size, paint}));
+    }
+    assert.deepEqual(paint.split(" ").slice(1, 3).map(Number), size);
+    await browser.close();
 }
 
 async function checkHighMemory(browser) {
@@ -272,9 +331,10 @@ try {
     build({sx, main, out, assets, exclude: ["assets/source"]});
     build({sx, main: highmem, out: highOut, assets, exclude: ["assets/source"]});
     build({sx, main: audioClient, out: audioOut, assets, exclude: ["assets/source"]});
-    const browser = await chromium.launch({executablePath: process.env.CHROMIUM, args: ["--enable-unsafe-swiftshader"]});
+    const browser = await launch();
     try {
         await check(browser);
+        await checkFractionalSize();
         await checkHighMemory(browser);
         await checkAudio(browser);
         console.log("Chromium", browser.version(), "passed the SX browser platform checks");
