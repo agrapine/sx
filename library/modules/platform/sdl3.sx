@@ -1,12 +1,14 @@
-@import "modules/std.sx";
+@import "modules/std/c.sx";
+@import "modules/std/core.sx";
+@import "modules/std/list.sx";
 @import "modules/std/mem.sx";
-@import "modules/build.sx";
 @import "modules/ffi/opengl.sx";
 @import "modules/ffi/sdl3.sx";
 @import "modules/ui/types.sx";
 @import "modules/ui/input.sx";
 @import "modules/platform/types.sx";
 @import "modules/platform/api.sx";
+@import "modules/platform/sdl_files.sx";
 
 inline match @host.os {
     case .macos: @import "modules/platform/sdl_macos.sx";
@@ -16,6 +18,10 @@ inline match @host.os {
         SdlNotifier :: struct {}
     }
 }
+
+private free :: mem.free;
+private clone :: mem.clone;
+private cloneZ :: mem.cloneZ;
 
 // SDL's hosts have no push service to register with.
 SDL_NO_PUSH_SERVICE :: "the SDL host has no push service";
@@ -99,6 +105,10 @@ SdlPlatform :: struct {
     notifier: SdlNotifier = .{};
     pinch: SdlPinch = .{};
     lifecycle: SdlLifecycle = .{};
+    drag: SdlDrag = .{};
+    // The type of the SDL events that bring what the user picked or dropped
+    // back to the poll. Null until the first.
+    handoverType: ?u32 = null;
 
     // While locked the pointer is hidden and held in the window, and its
     // motion keeps arriving as each pointer event's delta. False when SDL
@@ -122,6 +132,57 @@ SdlPlatform :: struct {
     windowButtons :: (self: *SdlPlatform) -> ?Frame {
         inline if @host.os == .macos { return sdlMacWindowButtons(self.window); }
         null
+    }
+
+    // The next handover of files to the app, which the poll takes.
+    handover :: (self: *SdlPlatform) -> *SdlHandover {
+        type := self.handoverType ?? SDL_RegisterEvents(1);
+        self.handoverType = type;
+        SdlHandover.make(type)
+    }
+
+    // The handover that `sdl` brings back.
+    handedOver :: (self: *SdlPlatform, sdl: *SDL_Event) -> ?*SdlHandover {
+        type := self.handoverType ?? return null;
+        user := sdl as *void as *SDL_UserEvent;
+        if user.type != type { return null; }
+        user.data1?! as *SdlHandover
+    }
+
+    // A drag over the window joins the batch as it moves and as it leaves, and
+    // a drop once its files are copied. SDL ends both with a `dropComplete`.
+    // An event of no window is no drag.
+    takeDrag :: (self: *SdlPlatform, sdl: *SDL_Event) {
+        drag := *self.drag;
+        match sdl {
+            case .dropPosition: |d| {
+                if d.windowId == 0 { return; }
+                drag.at = .{ x = d.x, y = d.y };
+                drag.over = true;
+                appendDropOver(*self.events, drag.at);
+            }
+            case .dropFile: |d| {
+                if d.windowId == 0 { return; }
+                if drag.dropping == null { drag.dropping = self.handover(); }
+                drag.dropping?!.addFile(d.data?![0..]);
+            }
+            case .dropText: |d| {
+                if d.windowId == 0 { return; }
+                if drag.dropping == null { drag.dropping = self.handover(); }
+                drag.dropping?!.addLine(d.data?![0..]);
+            }
+            case .dropComplete: |d| {
+                if d.windowId == 0 { return; }
+                if dropped := drag.dropping {
+                    dropped.droppedAt = drag.at;
+                    dropped.send();
+                } else if drag.over {
+                    self.events.append(.dropExit);
+                }
+                drag.dropping = null;
+                drag.over = false;
+            }
+        }
     }
 
     // The edit a key-down makes while text input is on joins the batch after
@@ -286,7 +347,8 @@ translateSdlEvent :: (sdl: *SDL_Event) -> ?PlatformEvent {
         // A URL macOS asks the app to open is a drop on no window, as a file
         // Finder opens with the app is, whose text is an absolute path.
         case .dropFile: |data| {
-            if data.windowId == 0 and data.data[0] != '/' { return .openUrl(data.data[0..]); }
+            text := data.data ?? return null;
+            if data.windowId == 0 and text[0] != '/' { return .openUrl(text[0..]); }
             return null;
         }
         case .keyDown: |data| {
@@ -532,7 +594,7 @@ impl Platform for SdlPlatform {
     }
 
     pollEvents :: (self: *SdlPlatform) -> []PlatformEvent {
-        sdlFreePayloads(self.events.items);
+        for e in self.events.items { freePlatformEvent(e); }
         self.events.len = 0;
         for e in self.raised.items { self.events.append(e); }
         self.raised.len = 0;
@@ -555,6 +617,12 @@ impl Platform for SdlPlatform {
                     }
                 }
             }
+            if handover := self.handedOver(*sdlEvent) {
+                self.events.append(handover.platformEvent());
+                handover.free();
+                continue;
+            }
+            self.takeDrag(*sdlEvent);
             if pe := translateSdlEvent(*sdlEvent) {
                 // SDL frees an event's text at the next poll; the batch keeps
                 // its own until the poll after this one.
@@ -668,6 +736,11 @@ impl Platform for SdlPlatform {
         inline if @host.os == .macos { sdlMacShare(self.window, items, anchor); }
     }
 
+    // SDL's file dialog: on Linux the desktop portal's, or Zenity's.
+    pickFiles :: (self: *SdlPlatform, types: []string, multiple: bool) {
+        sdlShowPicker(self.window, self.handover(), types, multiple);
+    }
+
     // macOS: the Dock tile's badge. No other host SDL runs on badges an app.
     setBadge :: (self: *SdlPlatform, count: i64) {
         inline if @host.os == .macos { sdlMacSetBadge(count); }
@@ -711,6 +784,14 @@ impl Platform for SdlPlatform {
     }
 
     shutdown :: (self: *SdlPlatform) {
+        if type := self.handoverType {
+            event : SDL_Event = .none;
+            while SDL_PeepEvents(*event, 1, .get, type, type) > 0 { self.handedOver(*event)?!.discard(); }
+        }
+        if dropping := self.drag.dropping {
+            dropping.free();
+            self.drag.dropping = null;
+        }
         inline match @host.os {
             case .wasm: {}
             else: {
@@ -724,29 +805,10 @@ impl Platform for SdlPlatform {
                 SDL_Quit();
             }
         }
-        sdlFreePayloads(self.events.items);
+        for e in self.events.items { freePlatformEvent(e); }
         self.events.deinit();
-        sdlFreePayloads(self.raised.items);
+        for e in self.raised.items { freePlatformEvent(e); }
         self.raised.deinit();
-    }
-}
-
-// Frees the text that the SDL host's events own: each is a copy that
-// context.allocator gave.
-sdlFreePayloads :: (events: []PlatformEvent) {
-    for e in events {
-        match e {
-            case .openUrl: |url| { context.allocator.free(url); }
-            case .pushTokenFailed: |reason| { context.allocator.free(reason); }
-            case .input: |input| {
-                match input {
-                    case .text: |t| { context.allocator.free(t.text); }
-                    case .composition: |cp| { context.allocator.free(cp.marked); }
-                    else: {}
-                }
-            }
-            else: {}
-        }
     }
 }
 

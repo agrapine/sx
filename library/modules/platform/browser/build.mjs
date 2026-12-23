@@ -39,6 +39,8 @@ export function build({sx, main, out, assets, exclude = []}) {
         const flags = ["-z stack-size=4194304", "--allow-undefined-file=" + list,
             "--export=sx_browser_frame", "--export=sx_browser_pointer", "--export=sx_browser_key",
             "--export=sx_browser_wheel", "--export=sx_browser_text", "--export=sx_browser_visibility",
+            "--export=sx_browser_drag", "--export=sx_browser_file", "--export=sx_browser_drop_text",
+            "--export=sx_browser_picked", "--export=sx_browser_dropped",
             "--export=sx_browser_shutdown", "--export-if-defined=sx_audio_render"];
         execFileSync(sx, ["build", main, "--target", "wasm32-none", "--opt", "2",
             ...flags.flatMap(flag => ["--lflags", flag]), "-o", wasm],

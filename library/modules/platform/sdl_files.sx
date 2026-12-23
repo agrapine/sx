@@ -1,0 +1,277 @@
+// The files the SDL host hands the app: what the user picks in SDL's file
+// dialog, and what a drag from another app drops on the window.
+@import "modules/std/core.sx";
+@import "modules/std/ascii.sx";
+@import "modules/std/encoding.sx";
+@import "modules/std/fmt.sx";
+@import "modules/std/fs.sx";
+@import "modules/std/list.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/mime.sx";
+@import "modules/std/random.sx";
+@import "modules/std/writer.sx";
+@import "modules/ffi/sdl3.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/input.sx";
+@import "modules/platform/types.sx";
+inline if @host.os != .windows {
+    @import "modules/std/process.sx";
+}
+
+private free :: mem.free;
+private clone :: mem.clone;
+private cloneZ :: mem.cloneZ;
+
+// What the user picked or dropped, on its way to the app. A thread copies its
+// files, and SDL's queue brings it back to the poll. It holds no pointer to
+// the platform, which can shut down first. Each thread that has it uses it
+// alone, and its memory is `mem.kAllocator`'s, which all of them can use.
+SdlHandover :: struct {
+    // The type of the SDL event that brings it back.
+    event: u32;
+    // Where a drop landed, in the window's points; null for a pick.
+    droppedAt: ?Point = null;
+    // The path of a file is the user's own file until the thread copied it.
+    items: List(DropItem);
+    // The filter of the file dialog, whose name and pattern are one text.
+    filter: ?SDL_DialogFileFilter = null;
+
+    make :: (event: u32) -> *SdlHandover {
+        push .{ allocator = mem.kAllocator } {
+            return mem.make(context.allocator, SdlHandover{ event = event, items = .{} });
+        }
+    }
+
+    free :: (self: *SdlHandover) {
+        push .{ allocator = mem.kAllocator } {
+            for item in self.items.items { freeDropItem(item); }
+            self.items.deinit();
+            if f := self.filter { context.allocator.free(f.pattern[0..]); }
+            context.allocator.free(self);
+        }
+    }
+
+    // Deletes the copies too, which no app got.
+    discard :: (self: *SdlHandover) {
+        for item in self.items.items {
+            match item {
+                case .file: |f| { sdlDeleteCopy(f.path); }
+                else: {}
+            }
+        }
+        self.free();
+    }
+
+    addFile :: (self: *SdlHandover, path: string) {
+        push .{ allocator = mem.kAllocator } {
+            name := fs.basename(path);
+            self.items.append(.file(.{
+                path = context.allocator.clone(path),
+                name = context.allocator.clone(name),
+                type = context.allocator.clone(mime.ofName(name)),
+            }));
+        }
+    }
+
+    // SDL gives a text line by line: the lines of a drop are one text.
+    addLine :: (self: *SdlHandover, line: string) {
+        push .{ allocator = mem.kAllocator } {
+            if self.items.len > 0 {
+                last : *DropItem = *self.items.items[self.items.len - 1];
+                match last.* {
+                    case .text: |lines| {
+                        last.* = .text(format("{}\n{}", lines, line));
+                        context.allocator.free(lines);
+                        return;
+                    }
+                    else: {}
+                }
+            }
+            self.items.append(.text(context.allocator.clone(line)));
+        }
+    }
+
+    // Copies the files on a thread, or on this one where SDL starts none, and
+    // hands the copies to the poll.
+    send :: (self: *SdlHandover) {
+        thread := SDL_CreateThreadRuntime(sdlCopyFiles, "sx-items", self, null, null) ?? {
+            _ = sdlCopyFiles(self);
+            return;
+        };
+        SDL_DetachThread(thread);
+    }
+
+    // A file that does not copy, such as a folder, is left out.
+    copyFiles :: (self: *SdlHandover) {
+        n := 0;
+        for item in self.items.items {
+            kept := item;
+            match item {
+                case .file: |f| {
+                    path := sdlCopyFile(f.path, f.name) ?? {
+                        freeDropItem(item);
+                        continue;
+                    };
+                    context.allocator.free(f.path);
+                    kept = .file(.{ ..f, path = path });
+                }
+                else: {}
+            }
+            self.items.items[n] = kept;
+            n += 1;
+        }
+        self.items.len = n;
+    }
+
+    // What the app reads, in memory of context.allocator.
+    platformEvent :: (self: *SdlHandover) -> PlatformEvent {
+        if at := self.droppedAt {
+            items := mem.alloc(context.allocator, DropItem, self.items.len);
+            for item, i in self.items.items, 0.. {
+                items[i] = match item {
+                    case .text: |t| .text(context.allocator.clone(t));
+                    case .url: |u| .url(context.allocator.clone(u));
+                    case .file: |f| .file(sdlCloneFile(f));
+                };
+            }
+            return .drop(.{ at = at, items = items });
+        }
+        files := mem.alloc(context.allocator, FileItem, self.items.len);
+        n := 0;
+        for item in self.items.items {
+            match item {
+                case .file: |f| {
+                    files[n] = sdlCloneFile(f);
+                    n += 1;
+                }
+                else: {}
+            }
+        }
+        .picked(files[0..n])
+    }
+}
+
+private sdlCloneFile :: (f: FileItem) -> FileItem {
+    FileItem{
+        path = context.allocator.clone(f.path),
+        name = context.allocator.clone(f.name),
+        type = context.allocator.clone(f.type),
+    }
+}
+
+// The thread of a handover.
+sdlCopyFiles :: (data: *void) -> i32 @abi(.c) {
+    handover := data as *SdlHandover;
+    handover.copyFiles();
+    event : SDL_Event = .none;
+    (*event as *void as *SDL_UserEvent).* = .{ type = handover.event, timestamp = 0, windowId = 0, code = 0, data1 = handover, data2 = null };
+    if !SDL_PushEvent(*event) { handover.discard(); }
+    0
+}
+
+// The path of a copy of the file at `path`, under the name `name` in a new
+// directory that only the user can open, in the directory for temporary files.
+private sdlCopyFile :: (path: string, name: string) -> ?string {
+    salt : [16]u8 = ---;
+    random.fill(salt[..]);
+    tag : [32]u8 = ---;
+    for b, i in salt, 0.. {
+        tag[2 * i] = encoding.hexDigit(b >> 4);
+        tag[2 * i + 1] = encoding.hexDigit(b & 15);
+    }
+    temp := sdlTempDir() ?? return null;
+    defer context.allocator.free(temp);
+    dir := format("{}/sx-items-{}", temp, tag[..]);
+    defer context.allocator.free(dir);
+    inline if @host.os == .windows {
+        fs.createDir(dir) catch { return null; };
+    } else {
+        fs.cwd().createDir(dir, 0o700) catch { return null; };
+    }
+    to := format("{}/{}", dir, name);
+    fs.copyFile(path, to) catch {
+        sdlDeleteCopy(to);
+        context.allocator.free(to);
+        return null;
+    };
+    to
+}
+
+// Deletes the copy at `path` with the directory made for it.
+private sdlDeleteCopy :: (path: string) {
+    fs.deleteFile(path) catch {};
+    fs.deleteDir(fs.dirname(path)) catch {};
+}
+
+private sdlTempDir :: () -> ?string {
+    inline if @host.os == .windows {
+        temp := SDL_getenv("TEMP") ?? return null;
+        return context.allocator.clone(temp[0..]);
+    } else {
+        return process.tempDir();
+    }
+}
+
+// Shows SDL's file dialog over `window`. What the user picks goes to the app
+// in `handover`.
+sdlShowPicker :: (window: *void, handover: *SdlHandover, types: []string, multiple: bool) {
+    push .{ allocator = mem.kAllocator } {
+        if pattern := sdlFilterPattern(types) { handover.filter = .{ name = pattern, pattern = pattern }; }
+    }
+    filter : ?*SDL_DialogFileFilter = null;
+    if handover.filter != null { filter = *handover.filter?!; }
+    SDL_ShowOpenFileDialog(sdlPicked, handover, window, filter, if filter != null then 1 else 0, null, multiple);
+}
+
+// SDL's callback, on any thread. Zenity names the cancelled pick of no file
+// as an empty path.
+sdlPicked :: (data: *void, files: ?[*]?[*:0]u8, filter: i32) @abi(.c) {
+    handover := data as *SdlHandover;
+    if paths := files {
+        i := 0;
+        while path := paths[i] {
+            if path[0] != 0 { handover.addFile(path[0..]); }
+            i += 1;
+        }
+    }
+    handover.send();
+}
+
+// The extensions of the files of `types`, with `;` between them; null for
+// every file, as where no extension of a type is known. The file dialogs of
+// Linux tell the case of an extension.
+sdlFilterPattern :: (types: []string) -> ?[:0]u8 {
+    if types.len == 0 { return null; }
+    for t in types {
+        known := false;
+        for e in mime.EXTENSIONS { known = known or mime.within(e.type, t); }
+        if !known or t == "*/*" { return null; }
+    }
+    list := StringBuilder.init();
+    for e in mime.EXTENSIONS {
+        named := false;
+        for t in types { named = named or mime.within(e.type, t); }
+        if !named { continue; }
+        if list.bytes.len > 0 { list.write(";"); }
+        list.write(e.name);
+        inline if @host.os == .linux {
+            upper := ascii.toUpper(e.name);
+            list.write(";");
+            list.write(upper);
+            context.allocator.free(upper);
+        }
+    }
+    text := list.finish();
+    defer context.allocator.free(text);
+    context.allocator.cloneZ(text)
+}
+
+// A drag from another app over the window.
+SdlDrag :: struct {
+    // Where it moved last. The files of a drop have no point of their own in a
+    // browser, where SDL gives them after the drag ended.
+    at: Point = .{ x = 0.0, y = 0.0 };
+    over: bool = false;
+    // What it dropped so far.
+    dropping: ?*SdlHandover = null;
+}

@@ -39,6 +39,7 @@ async function check(browser) {
             return route.fulfill({contentType: "text/html", body: `
                 <style>body,canvas {margin:0; width:100vw; height:100vh; display:block}</style>
                 <canvas></canvas>
+                <div style="position:fixed; top:0; right:0; width:10px; height:10px"></div>
                 <script type="module">
                     import {start} from "./host.js";
                     const canvas = document.querySelector("canvas");
@@ -85,6 +86,48 @@ async function check(browser) {
     await expect(`move ${right} 73.0 0.0`);
     await expect(`cancel ${left}`);
     await expect(`cancel ${right}`);
+
+    const pick = async () => {
+        const [chooser] = await Promise.all([page.waitForEvent("filechooser"), page.keyboard.press("Tab")]);
+        return chooser;
+    };
+    const chooser = await pick();
+    assert.ok(chooser.isMultiple());
+    assert.equal(await chooser.element().getAttribute("accept"), "image/*,text/plain");
+    await chooser.setFiles([
+        {name: "café.txt", mimeType: "text/plain", buffer: Buffer.from("Meeting at nine")},
+        {name: "empty.unheard-of", mimeType: "", buffer: Buffer.alloc(0)},
+    ]);
+    await expect("picked 2");
+    await expect(`file café.txt text/plain 15 "Meeting at nine" moved true deleted true`);
+    await expect(`file empty.unheard-of application/octet-stream 0 "" moved true deleted true`);
+    const any = await pick();
+    assert.ok(!any.isMultiple());
+    assert.equal(await any.element().getAttribute("accept"), "");
+    await any.element().dispatchEvent("cancel");
+    await expect("picked 0");
+    assert.equal(await page.locator("input[type=file]").count(), 0);
+
+    const drag = (type, x, y, data) => cdp.send("Input.dispatchDragEvent", {
+        type, x, y, data: {items: [], dragOperationsMask: 1, ...data},
+    });
+    const files = {files: [join(assets, "text"), assets]};
+    await drag("dragEnter", 40, 60, files);
+    await drag("dragOver", 40, 60, files);
+    await expect("drop over 40.0 60.0");
+    await drag("dragOver", 695, 5, files);
+    await expect("drop exit");
+    await drag("dragEnter", 140, 160, files);
+    await drag("dragOver", 140, 160, files);
+    await drag("drop", 140, 160, files);
+    await expect(`file text application/octet-stream 6 "bundle" moved true deleted true`);
+    await expect("dropped 1 at 140.0 160.0");
+    const text = {items: [{mimeType: "text/plain", data: "Ship it"}]};
+    await drag("dragEnter", 20, 30, text);
+    await drag("dragOver", 20, 30, text);
+    await drag("drop", 20, 30, text);
+    await expect("dropped text Ship it");
+    await expect("dropped 1 at 20.0 30.0");
 
     await page.keyboard.press("Control+Shift+KeyZ");
     await expect("key .redo");
