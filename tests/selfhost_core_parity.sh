@@ -365,7 +365,7 @@ check_reject() {
     REJECT_COUNT=$((REJECT_COUNT + 1))
 }
 
-check_reject "undef_ident"      "$NEG/undef_ident.sx"      "undefined identifier"
+check_reject "undef_ident"      "$NEG/undef_ident.sx"      ":3:12: error: unresolved 'doesNotExist' (in $NEG/undef_ident.sx fn main)"
 check_reject "type_mismatch"    "$NEG/type_mismatch.sx"    ":3:15: error: cannot initialize 'x' of type 'i32' with a value of type 'string'"
 check_reject "wrong_arity_few"  "$NEG/wrong_arity_few.sx"  "missing required argument"
 check_reject "wrong_arity_many" "$NEG/wrong_arity_many.sx" "too many arguments"
@@ -889,18 +889,18 @@ main :: () { r := pair(3); if r == null { print("null\n"); } }
 EOF
 
 check_reject "reserved_name"       "examples/types/0125-types-type-named-var-rejected.sx"            "reserved type name"
-check_reject "unknown_gen_field"   "examples/types/0171-types-undeclared-type-in-generic-struct-field.sx" "unknown field type"
+check_reject "unknown_gen_field"   "examples/types/0171-types-undeclared-type-in-generic-struct-field.sx" ":12:10: error: unknown type 'MissingType'"
 check_reject "enum_variant_assign" "examples/types/0185-types-payload-enum-member-assign-rejected.sx" "cannot assign directly to enum variant payload"
-check_reject "char_out_of_range"   "examples/types/0220-types-char-out-of-range.sx"                  "char literal does not fit"
-check_reject "unhandled_failable"  "examples/types/2764-types-checked-cast-unhandled-error.sx"       "unhandled failable"
-check_reject "variadic_non_slice"  "examples/diagnostics/named-variadic-refuses-a-non-slice-type.sx" "variadic parameter requires a slice type"
-check_reject "struct_const_cycle"  "examples/diagnostics/struct-constant-defined-by-itself-is-refused.sx" "constant cycle"
-check_reject "mod_const_cycle"     "examples/diagnostics/2747-diagnostics-module-constant-value-cycle.sx" "constant cycle"
+check_reject "char_out_of_range"   "examples/types/0220-types-char-out-of-range.sx"                  "char literal '🦀' (value 129408) does not fit in u8 (range 0..255)"
+check_reject "unhandled_failable"  "examples/types/2764-types-checked-cast-unhandled-error.sx"       ":5:10: error: a failable expression needs an error-path marker: \`try\`, \`catch\`, a destructure binding, or a forwarded call"
+check_reject "variadic_non_slice"  "examples/diagnostics/named-variadic-refuses-a-non-slice-type.sx" ":3:13: error: a variadic's type must be a slice"
+check_reject "struct_const_cycle"  "examples/diagnostics/struct-constant-defined-by-itself-is-refused.sx" "constant 'S.K' depends on itself"
+check_reject "mod_const_cycle"     "examples/diagnostics/2747-diagnostics-module-constant-value-cycle.sx" "constant 'Plain' depends on itself"
 check_reject "receiver_alias_cycle" "examples/diagnostics/alias-cycle-through-a-method-receiver-is-refused.sx" "alias cycle"
-check_reject "mod_struct_cycle"    "examples/diagnostics/module-and-struct-constant-cycle-is-refused.sx" "error:"
+check_reject "mod_struct_cycle"    "examples/diagnostics/module-and-struct-constant-cycle-is-refused.sx" "constant 'M' depends on itself"
 check_reject "dup_top_decl"        "examples/modules/2788-modules-scope-duplicate.sx"                "duplicate top-level declaration"
 check_reject "ambig_member"        "examples/modules/2787-modules-scope-member-ambiguity.sx"         "ambiguous"
-check_reject "caller_i64_no_import" "$NEG/caller_i64_no_import.sx"                                   "type mismatch"
+check_reject "caller_i64_no_import" "$NEG/caller_i64_no_import.sx"                                   ":2:28: error: cannot coerce a value of type '@SourceSite' to 'i64': no implicit conversion applies"
 check_reject "c_int_shadow_ambig"  "$NEG/c_int_shadow/main.sx"                                       "ambiguous"
 check_reject "dir_file_ambiguous"  "examples/diagnostics/1158-diagnostics-import-dir-file-ambiguous.sx" "ambiguous import"
 check_reject "multi_return_name_invalid" "examples/types/0214-types-multi-return-name-invalid.sx" "does not name any return slot"
@@ -941,15 +941,15 @@ check_reject "host_inline_if_bad_variant" "examples/diagnostics/host-inline-if-u
 check_reject "host_arm_other_name" "examples/diagnostics/host-arm-qualified-by-another-name.sx" "this arm names no variant of 'target.OperatingSystem'"
 check_reject "host_arm_other_name_std" "examples/diagnostics/host-arm-qualified-by-another-name-with-std-imported.sx" "this arm names no variant of 'target.OperatingSystem'"
 check_reject "cross_file_private_scope_member" "examples/diagnostics/cross-file-private-scope-member.sx" ":5:19: error: namespace 'x' has no member 'q'"
-check_reject "alias_before_spread" "examples/diagnostics/alias-before-spread-does-not-resolve.sx" "undefined function: F"
-check_reject "qualified_alias_before_spread" "$NEG/qualified_alias_before_spread.sx" "undefined function: N"
+check_reject "alias_before_spread" "examples/diagnostics/alias-before-spread-does-not-resolve.sx" ":11:19: error: unresolved 'F' (in examples/diagnostics/alias-before-spread-does-not-resolve.sx fn main)"
+check_reject "qualified_alias_before_spread" "$NEG/qualified_alias_before_spread.sx" ":10:19: error: unresolved 'N' (in $NEG/qualified_alias_before_spread.sx fn main)"
 check_reject "alias_ordered_spread" "$NEG/alias_ordered_spread.sx" "spread target is not a scope or namespace"
 check_reject "at_comptime_not_value" "examples/diagnostics/the-comptime-scope-and-its-fs-scope-are-not-values.sx" "cannot use declaration as value: @comptime"
 check_reject "init_bound_unformed" "examples/diagnostics/2034-diagnostics-init-bound-unformed.sx" "'i64' does not satisfy the bound '@Init(Button)' on '\$T'"
 check_reject "init_from_protocol_refused" "examples/fluent/2107-fluent-init-from-protocol-refused.sx" "'Boxed' cannot form an initializer for 'Round': a handle names its conformer, not the conformer"
 check_reject "init_target_binder_unpinnable" "examples/fluent/init-target-binder-is-the-callees-own.sx" "cannot infer generic type parameter 'U' for 'store' from this call's arguments"
 check_reject "init_formation_mismatch" "$NEG/init_formation_mismatch.sx" "'Plain' cannot form an initializer for 'Box': no conversion applies"
-check_reject "init_formation_nested_anon_mismatch" "$NEG/init_formation_nested_anon_mismatch.sx" "type mismatch: expected 'i64', got 'string'"
+check_reject "init_formation_nested_anon_mismatch" "$NEG/init_formation_nested_anon_mismatch.sx" "cannot coerce a value of type 'string' to 'i64': no implicit conversion applies"
 check_reject "field_default_no_type" "examples/types/a-field-whose-default-has-no-type-asks-for-its-type.sx" "field 'next' has no type: its default has none of its own"
 check_reject "field_default_mutual_cycle" "examples/types/name-value-fields-that-read-each-other-have-no-type.sx" "field 'peer' has no type: its default has none of its own"
 check_reject "field_default_sizeof_deferred" "examples/types/a-size-folded-before-a-name-value-field-has-its-type-is-refused.sx" "the layout of 'Container' is not final here: its field 'allocator' has no type yet"
@@ -960,12 +960,12 @@ check_reject "field_default_sizeof_before_global" "$NEG/field_default_sizeof_bef
 check_reject "pack_elem_field_read" "$NEG/pack_elem_field_read.sx" "'v' is not part of 'Show' — a pack element exposes only the methods of that constraint or interface"
 check_reject "pack_capture_field_read" "$NEG/pack_capture_field_read.sx" "'v' is not part of 'Show' — a pack element exposes only the methods of that constraint or interface"
 check_reject "pack_elem_field_assign" "$NEG/pack_elem_field_assign.sx" "pack 'xs' has no runtime value — a pack is comptime-only and can't be used as a value here"
-check_reject "defer_reassigned_proof" "$NEG/defer_reassigned_proof.sx" "type mismatch: expected 'string', got '?string'"
+check_reject "defer_reassigned_proof" "$NEG/defer_reassigned_proof.sx" ":6:11: error: cannot use a value of type '?string' where 'string' is expected: an optional does not implicitly unwrap"
 check_reject "nested_opt_variant_brace" "$NEG/nested_opt_variant_brace.sx" "this expression does not take a block"
 check_reject "static_ctx_cycle" "examples/diagnostics/static-initializer-context-read-refusals.sx" "depends on itself"
 check_reject "global_default_union_addr" "examples/diagnostics/a-union-that-may-hold-an-address-stays-at-compile-time.sx" "a 'Slot' value cannot leave compile time: its member 'target' may hold an address"
 check_reject "global_default_cycle" "examples/diagnostics/global-defaults-that-read-each-other-are-a-cycle.sx" "whose own initializer is still running"
-check_reject "buildblock_call_ends_proof" "examples/optionals/a-build-block-that-passes-a-binding-to-a-call-ends-its-proof.sx" ":23:5: error: cannot use an optional value as an operand without unwrapping it"
+check_reject "buildblock_call_ends_proof" "examples/optionals/a-build-block-that-passes-a-binding-to-a-call-ends-its-proof.sx" ":23:5: error: cannot use a value of type '?i64' as an operand: an optional does not implicitly unwrap"
 check_reject "defaultless_deep" "$NEG/defaultless_deep.sx" "'S0' has no default value: an enum's default is the value its 'impl Default' sets"
 check_reject "defaultless_openset" "$NEG/defaultless_openset.sx" "'Event' has no default value: a set value always carries a member"
 check_reject "defaultless_cursor_bound" "$NEG/defaultless_cursor_bound.sx" "'@VaList' has no default value: it has no value form"
@@ -979,7 +979,7 @@ check_reject "capture_range_idx" "$NEG/capture_range_idx.sx" 'cannot assign to i
 check_reject "capture_ptr_field_autoderef" "$NEG/capture_ptr_field_autoderef.sx" 'cannot assign through immutable capture '\''h'\'' — it is a by-value copy of the element; capture by reference with '\''*h'\'' to write into the container, or copy it into a `:=` local to mutate'
 check_reject "capture_addr_member" "$NEG/capture_addr_member.sx" 'cannot take the address through immutable capture '\''e'\'' — it is a by-value copy of the element; capture by reference with '\''*e'\'' to write into the container, or copy it into a `:=` local to mutate'
 check_reject "capture_autoref_member" "$NEG/capture_autoref_member.sx" 'cannot take the address through immutable capture '\''e'\'' — it is a by-value copy of the element; capture by reference with '\''*e'\'' to write into the container, or copy it into a `:=` local to mutate'
-check_reject "capture_autoref_scalar" "$NEG/capture_autoref_scalar.sx" "type mismatch: expected '*i64', got 'i64'"
+check_reject "capture_autoref_scalar" "$NEG/capture_autoref_scalar.sx" "cannot coerce a value of type 'i64' to '*i64': no implicit conversion applies"
 check_reject "capture_pack_member" "$NEG/capture_pack_member.sx" 'cannot assign through immutable capture '\''x'\'' — a pack-element alias is read-only; copy it into a `:=` local to mutate'
 check_reject "capture_pack_compound" "$NEG/capture_pack_compound.sx" 'cannot assign through immutable capture '\''x'\'' — a pack-element alias is read-only; copy it into a `:=` local to mutate'
 check_reject "capture_pack_addr" "$NEG/capture_pack_addr.sx" 'cannot take the address through immutable capture '\''x'\'' — a pack-element alias is read-only; copy it into a `:=` local to mutate'

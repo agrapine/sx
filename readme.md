@@ -506,6 +506,8 @@ printAny(pkt);   // walk with @field / anyElement — no copies
 
 **Notifications and pushes** — on a `Platform`. `notify(.{ id, title, body, delay })` shows a notification now or `delay` seconds from now, whether the app runs then or not, and a later one with the same id takes its place; `cancelNotification(id)` takes it away. The first notification asks the user to let the app notify, and the ones that come meanwhile wait for the answer. iOS and macOS post through UserNotifications, which also shows a notification while the app is in front, from the app's bundle on macOS; Android posts under the app's channel, named by `AndroidPlatform.notificationChannelName`, and asks from API 33, its Activity handing `onRequestPermissionsResult` to `sxAndroidPermissionsAnswered`; a browser uses the Notification API while the page is open. Linux and Windows show none. `registerForPush()` asks the push service for the token it addresses the install by, which arrives as `PlatformEvent.pushToken` (`pushTokenFailed` on a failure): APNs on iOS, with `@BuildOptions.pushNotifications`, whose `aps-environment` entitlement a device build's profile must grant; on Android the service `AndroidPlatform.pushRegistrar` names, such as `vendors/fcm`, which gets the FCM token from Google Play services with no Firebase SDK in the APK and shows a push's notification whether the app runs or not. SDL's hosts have no push service. The UIKit host sends `PlatformEvent.notificationTapped` when the user taps a notification, also when the tap starts the app. Its data is each key of the push's payload beside `aps` that holds a string, in the order of the keys.
 
+**XML and property lists** — `xml.parse(src)` reads a UTF-8 XML 1.0 document into a tree of `xml.Element`s, `xml.Parser.next` hands out one tag or text at a time, and `xml.stringify(e)` and `xml.Writer` write one, indented when asked. The reader checks well-formedness, skips comments, processing instructions and the document type, and refuses an entity the document type declares. `@import "modules/std/plist.sx"` reads and writes Apple property lists in the XML format as `json` does JSON: `plist.parse(src)` gives a `plist.Value`, `plist.parse(T, src)` a `T`, and `plist.stringify(v)` the document. `plist.Date` is a `<date>` and `plist.Data` a `<data>`. A binary property list raises `ParseError.Binary`.
+
 **Push delivery** — `@import "modules/std/pushes.sx"`. A server sends to the tokens its installs hand it: `pushes.Apns` over HTTP/2 under a provider token its `.p8` key signs, `pushes.Fcm` through FCM's HTTP v1 API under the OAuth token its service account buys. `send(token, .{ title, body, badge, id, data })` sends the alert, the icon's count, and key/value data for the app. A push with no title and no body shows no alert. It raises `Unregistered` for a token that reaches no install, `Credentials`, `Unavailable`, or `Rejected` with the status and the service's reason. Under them, `modules/std/jwt.sx` signs ES256 and RS256 tokens, and `http.H2Conn` (`modules/std/http/h2.sx`) carries HTTP/2 requests over TLS that agreed on `h2` through ALPN, which `tls.Client.init(trust, .{ alpn = .["h2"] })` offers.
 
 **Metal and GLES on UIKit** — A `UIKitPlatform` app draws with Metal: it gives the platform's `glLayer` to `MetalGPU.init`. An app that draws with OpenGL ES imports `modules/platform/uikit_gles.sx` and sets `UIKitPlatform.gles` to an `EaglGles` before `init`. Only that module refers to EAGL and GL and links the OpenGLES framework, so an app that draws with Metal links no OpenGLES.
@@ -863,7 +865,8 @@ sx build app.sx --target linux-musl     # Linux x86_64 (musl, static)
 sx build app.sx --target macos-arm      # macOS ARM64
 sx build app.sx --target windows        # Windows x86_64 (MSVC)
 sx build app.sx --target windows-gnu    # Windows x86_64 (MinGW)
-sx build app.sx --target wasm           # WebAssembly
+sx build app.sx --target wasm           # Emscripten
+sx build app.sx --target wasm32-none -o app.wasm  # Freestanding WebAssembly
 
 sx build app.sx --target linux-musl --self-contained
 sx build app.sx --self-contained
@@ -871,6 +874,30 @@ sx build app.sx --no-self-contained
 ```
 
 `--self-contained` requires a separate Zig installation for the linker, startup files and libc. Set `SX_ZIG` to the executable or put `zig` on `PATH`. The default Linux target for this option uses static musl.
+
+### Freestanding browser apps
+
+`wasm32-none` selects `wasm32-unknown-unknown` with `@host.arch == .wasm32` and `@host.os == .none`. Use the self-hosted SX driver, Clang 22 and `wasm-ld`. A module exports its memory and its main function when present. The browser host calls main after it loads the asset bundle. Emscripten and WASI keep their own targets.
+
+For a static site, use the [browser packager](library/modules/platform/browser/build.mjs) with Node 22.12 or later. Set `SX_STDLIB_PATH` to the compiler's library directory. Run the following module from the app directory. The packager checks imports at link time and writes the final list to `site/imports.json`.
+
+```js
+import {pathToFileURL} from "node:url";
+const {build} = await import(pathToFileURL(process.env.SX_STDLIB_PATH + "/modules/platform/browser/build.mjs"));
+build({sx: process.env.SX || "sx", main: "main.sx", out: "site", assets: "assets", exclude: ["assets/source"]});
+```
+
+Serve `site` over HTTP. Allocate the [BrowserPlatform](library/modules/platform/browser.sx) for the lifetime of the app. Set its `onShutdown` callback before calling `runFrameLoop`. The loop returns immediately and invokes the frame closure on animation frames. Use WebGL 2 with ES shaders. The browser runs on one thread.
+
+Import [browser_audio.sx](library/modules/platform/browser_audio.sx) for Web Audio output. Call `BrowserAudio.openMixer(mixer, blockFrames)` to drive a `mixer.Mixer` at `mixer.rate` Hz (default `blockFrames` is 1024), or call `BrowserAudio.open(rate, blockFrames, fill)` with a `BrowserAudioFill` callback. Only one browser audio output can be open at a time. Call `pause`, `resume`, and `close` to control playback. Keep the mixer or closure environment alive until `close` returns, and call `mixer.pump()` in the frame loop to refill stream slots.
+
+`browser_audio.sx` declares `sx_audio_open`, `sx_audio_pause`, `sx_audio_resume`, and `sx_audio_close`, and exports `sx_audio_render(delaySeconds: f64) -> ?[*]f32`. The host starts Web Audio on the first user gesture, suspends playback while paused or hidden, and closes the context on shutdown. For each scheduled block of `blockFrames` frames, the host passes `delaySeconds`, the delay until the first frame reaches the speakers. `BrowserAudio` adds that delay to `time.monoNs()` to compute `playTimeNs` for `mixIntoF32` and `fill`, so the mixer needs no `setOutputLatency`.
+
+`sx_audio_render` writes `blockFrames * 2` interleaved stereo `f32` samples (left then right) into the module's block buffer. It returns a pointer to that buffer, or null when audio is closed. The host reads the pointer as an unsigned 32-bit offset in current Wasm memory and copies the samples immediately into an `AudioBuffer`. `BrowserAudio` owns the buffer, reuses it on the next render call, and frees it in `close`.
+
+`assets.read` returns an owned copy. Import `modules/std/web.sx` to call `web.localStorage.get(key, byteLimit)` and `web.localStorage.set(key, text, byteLimit)`. The limit counts UTF-8 bytes. Free a returned string with the context allocator. If storage is unavailable or the value exceeds the limit, reads return null and writes return false.
+
+Run `node tests/browser/runtime.mjs` and `node tests/browser/platform.mjs` with `SX` set to the compiler. The platform check uses Playwright and its Chromium installation. Set `CHROMIUM` to select an installed Chromium executable.
 
 ## License
 

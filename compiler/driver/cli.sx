@@ -359,8 +359,8 @@ driver_cli :: scope {
     }
 
     private failCompilation :: (msg: string) -> noreturn {
-        if !slice.startsWith(msg, "error: ") or !slice.endsWith(msg, "\n") { fail(msg); }
         writeStderr(msg);
+        if !slice.endsWith(msg, "\n") { writeStderr("\n"); }
         process.exit(1);
     }
 
@@ -653,7 +653,12 @@ driver_cli :: scope {
         res := llvm_emit.compileWithDebug(decoded, tgt, dbg);
         return match res {
             case .ir: |s| s;
-            case .err: |msg| fail(msg);
+            case .err: |msg| {
+                if slice.startsWith(msg, "error: ") {
+                    failCompilation(msg);
+                }
+                fail(msg);
+            }
         };
     }
 
@@ -928,12 +933,9 @@ driver_cli :: scope {
         return tgt.os == .macos or tgt.os == .linux or tgt.os == .windows;
     }
 
-    // The `zig` of the link: on a `.none`, `.sox` or `.uefi` target the
-    // `zig` whose linker links the image, and on another target the `zig`
-    // that links a self-contained build. Null leaves the link to the linker of
-    // the target.
+    // Freestanding ELF and UEFI images can use the LLD bundled with Zig.
     private selectZigLinker :: (linkOpts: *LinkOpts, tgt: *llvm_target.TargetInfo, exePath: ?string) -> ?string {
-        if llvm_target.isFreestanding(tgt) {
+        if llvm_target.isFreestanding(tgt) and !llvm_target.isBareWasm(tgt) {
             if linkOpts.linker != null { return null; }
             found := discoverZig(exePath) ?? return null;
             return found.path;
@@ -1124,10 +1126,14 @@ driver_cli :: scope {
             return "comptime link: no object files given";
         }
         bareMetal := tgt.os == .none or tgt.os == .sox;
+        bareWasm := llvm_target.isBareWasm(tgt);
         uefi := tgt.os == .uefi;
         msvcLink := uefi or (!bareMetal and setup.zigPath == null and tgt.os == .windows);
         if setup.linkerScript != null and !bareMetal {
             return "error: --linker-script applies to a .none or .sox target alone";
+        }
+        if setup.linkerScript != null and bareWasm {
+            return "error: wasm-ld does not support --linker-script";
         }
         if setup.entry != null and !bareMetal and !msvcLink {
             return "error: --entry applies to a .none, .sox or .uefi target, and to a Windows link through link.exe or lld-link";
@@ -1148,6 +1154,8 @@ driver_cli :: scope {
         if bareMetal or uefi {
             if l := setup.linker {
                 cargs.append(cimport.resolveTool(l));
+            } else if bareWasm {
+                cargs.append(cimport.resolveTool("wasm-ld"));
             } else if z := setup.zigPath {
                 cargs.append(z);
                 cargs.append(if uefi then "lld-link" else "ld.lld");
@@ -1173,13 +1181,21 @@ driver_cli :: scope {
                 appendLinkArgs(*cargs, *ownedArgs, "/libpath:", libPaths, "");
                 appendLinkArgs(*cargs, *ownedArgs, "", libraries, ".lib");
             } else {
-                cargs.append("-static");
-                cargs.append("--nostdlib");
-                cargs.append("-z");
-                cargs.append("max-page-size=4096");
-                if ls := setup.linkerScript {
-                    cargs.append("-T");
-                    cargs.append(ls);
+                if bareWasm {
+                    if setup.entry == null { cargs.append("--no-entry"); }
+                    // A signature mismatch otherwise produces a trapping stub.
+                    cargs.append("--fatal-warnings");
+                    cargs.append("--export-memory");
+                    cargs.append("--export-if-defined=main");
+                } else {
+                    cargs.append("-static");
+                    cargs.append("--nostdlib");
+                    cargs.append("-z");
+                    cargs.append("max-page-size=4096");
+                    if ls := setup.linkerScript {
+                        cargs.append("-T");
+                        cargs.append(ls);
+                    }
                 }
                 if e := setup.entry {
                     cargs.append("-e");
@@ -1814,17 +1830,29 @@ driver_cli :: scope {
         return out;
     }
 
-    private resolveStdlibFile :: (graph: *imports.ProgramGraph, relPath: string) -> ?string {
+    private findStdlibFile :: (paths: []string, cwd: ?string, relPath: string) -> ?string {
         si : i64 = 0;
-        while si < graph.stdlibPaths.len {
-            joined := imports.joinPath(graph.stdlibPaths.items[si], relPath);
-            cand := imports.canonicalizePath(joined, graph.cwd);
+        while si < paths.len {
+            joined := imports.joinPath(paths[si], relPath);
+            cand := imports.canonicalizePath(joined, cwd);
             mem.free(context.allocator, joined);
             if imports.isRegularFile(cand) { return cand; }
             mem.free(context.allocator, cand);
             si += 1;
         }
         return null;
+    }
+
+    private resolveStdlibFile :: (graph: *imports.ProgramGraph, relPath: string) -> ?string {
+        return findStdlibFile(graph.stdlibPaths.items, graph.cwd, relPath);
+    }
+
+    private browserRuntime :: (exePath: ?string) -> string {
+        cwd := imports.getCwd();
+        defer { if dir := cwd { mem.free(context.allocator, dir); } }
+        paths := imports.discoverStdlibPaths(exePath, cwd);
+        defer paths.deinit();
+        return findStdlibFile(paths.items, cwd, "vendors/sx_browser/runtime.c") ?? fail("cannot locate vendors/sx_browser/runtime.c in the stdlib");
     }
 
     private appendRuntimeShimUnit :: (
@@ -1835,8 +1863,12 @@ driver_cli :: scope {
     ) {
         resolved := resolveStdlibFile(graph, relPath) ?? fail(concat("cannot locate runtime C shim in stdlib: ", relPath));
         outOwnedPaths.append(resolved);
+        appendRuntimeSource(resolved, outUnits);
+    }
+
+    private appendRuntimeSource :: (path: string, outUnits: *List(cimport.CImportUnit)) {
         srcs := List(string).withCapacity(1);
-        srcs.append(resolved);
+        srcs.append(path);
         outUnits.append(cimport.CImportUnit{ sources = srcs });
     }
 
@@ -1952,7 +1984,10 @@ driver_cli :: scope {
     ) {
         li : i64 = 0;
         while li < baseLibraries.len {
-            appendUniqueString(outLibraries, baseLibraries[li]);
+            // The freestanding runtime supplies the C functions used by std.
+            if !llvm_target.isBareWasm(tgt) or !slice.equal(baseLibraries[li], "c") {
+                appendUniqueString(outLibraries, baseLibraries[li]);
+            }
             li += 1;
         }
         if tgt.os == .macos or tgt.os == .ios {
@@ -2088,7 +2123,7 @@ driver_cli :: scope {
         compiledC := cimport.CompiledObjects{};
         match cRes {
             case .ok: |objs| { compiledC = objs; }
-            case .err: |msg| { fail(msg); }
+            case .err: |msg| failCompilation(msg);
         }
         defer cimport.cleanupCompiledObjects(*compiledC);
 
@@ -2111,6 +2146,9 @@ driver_cli :: scope {
         dbg := buildDebugContext(graph, low, optFlag);
         defer dbg.deinit();
         if errMsg := compileLlToObj(decoded, tgt, *dbg, explicitTarget, optFlag, objPath, false, tmpSeq) {
+            if slice.startsWith(errMsg, "error: ") {
+                failCompilation(errMsg);
+            }
             fail(errMsg);
         }
         if t := timer { t.record("codegen"); }
@@ -4690,6 +4728,13 @@ driver_cli :: scope {
         tgt.codeModel = codeModel;
         tgt.relocModel = relocModel;
         tgt.sysroot = linkOpts.sysroot;
+        wasmRuntime : ?string = null;
+        if llvm_target.isBareWasm(*tgt) {
+            runtime := browserRuntime(exePath);
+            wasmRuntime = runtime;
+            if tgt.sysroot == null { tgt.sysroot = imports.dirName(runtime); }
+        }
+        defer { if path := wasmRuntime { mem.free(context.allocator, path); } }
         if !llvm_target.takesCodeModel(tgt.os, tgt.arch, codeModel, relocModel) {
             if llvm_target.takesCodeModel(tgt.os, tgt.arch, codeModel, .static) {
                 fail(concat("error: --code-model ", concat(llvm_target.codeModelName(codeModel), concat(" on the target '", concat(tgt.triple, "' takes --reloc-model static")))));
@@ -4855,6 +4900,9 @@ driver_cli :: scope {
                     if tgt.isEmscripten {
                         d = concat(base, ".html");
                         mem.free(context.allocator, base);
+                    } else if llvm_target.isBareWasm(*tgt) {
+                        d = concat(base, ".wasm");
+                        mem.free(context.allocator, base);
                     } else if tgt.os == .uefi {
                         d = concat(base, ".efi");
                         mem.free(context.allocator, base);
@@ -4894,6 +4942,7 @@ driver_cli :: scope {
             allUnits := List(cimport.CImportUnit).withCapacity(graph.cImportUnits.len + 3);
             ownedShimPaths := List(string).withCapacity(3);
             buildCompileUnits(*graph, *decoded, tgt.os, *allUnits, *ownedShimPaths);
+            if path := wasmRuntime { appendRuntimeSource(path, *allUnits); }
             cRes := cimport.compileSourcesForLink(allUnits.items, *tgt, rawTarget != null, graph.target.zigLibc, linkOpts.linker, optFlag, useCache, tmpSeq);
             freeShimCompileUnits(graph.cImportUnits.len, *allUnits, *ownedShimPaths);
             timer.record("c-import");
@@ -4901,7 +4950,7 @@ driver_cli :: scope {
             compiledC := cimport.CompiledObjects{};
             match cRes {
                 case .ok: |objs| { compiledC = objs; }
-                case .err: |msg| { fail(msg); }
+                case .err: |msg| failCompilation(msg);
             }
 
             keepObjPath : ?string = if emitObj then concat(dstPath, ".o") else null;

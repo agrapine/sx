@@ -1,6 +1,7 @@
 @import "modules/std.sx";
 @import "modules/build.sx";
 @import "modules/std/process.sx";
+@import "modules/std/plist.sx";
 
 // =====================================================================
 // platform.bundle — sx-side Apple `.app` bundler.
@@ -120,9 +121,9 @@ bundleMain :: (opts: *@BuildOptions) -> bool {
 
     // Write Info.plist. Per-target shape — iOS needs UIDeviceFamily +
     // UIApplicationSceneManifest + the SDK it is built against, macOS doesn't.
-    plist := if isMac then macosInfoPlist(opts, exeName, bid) else iosInfoPlist(opts, exeName, bid, iosSdk(opts) ?? { return false; });
+    info := if isMac then macosInfoPlist(opts, exeName, bid) else iosInfoPlist(opts, exeName, bid, iosSdk(opts) ?? { return false; });
     plistPath := concat(plistDir, "/Info.plist");
-    fs.writeFile(plistPath, plist) catch {
+    fs.writeFile(plistPath, info) catch {
         print("error: bundle: write Info.plist failed\n");
         return false;
     };
@@ -186,25 +187,24 @@ bundleMain :: (opts: *@BuildOptions) -> bool {
     identity := opts.codesignIdentity;
     if identity.len == 0 { identity = "-"; }
     entPath := "";
+    granted : ?plist.Dict = null;
     if opts.isIosDevice() {
-        if profile.len > 0 {
-            if e := extractEntitlements(profile, bid) {
-                entPath = e;
-                if opts.linkDomains.len > 0 and !claimLinkDomains(entPath, opts.linkDomains.items) { return false; }
-                if opts.pushNotifications and !profileGrantsPushes(entPath) { return false; }
-            } else {
-                print("error: bundle: failed to extract entitlements from provisioning profile\n");
-                return false;
-            }
-        }
+        contents := readProfile(profile) ?? { return false; };
+        entitlements := profileEntitlements(contents, bid) ?? { return false; };
+        if opts.linkDomains.len > 0 and !claimLinkDomains(*entitlements, opts.linkDomains.items) { return false; }
+        if opts.pushNotifications and !grantsPushes(entitlements) { return false; }
+        entPath = writeEntitlements(entitlements) ?? { return false; };
+        granted = contents;
     }
 
     if !codesign(bundle, identity, entPath) {
         return false;
     }
-    if opts.isIosDevice() and !profileAcceptsBundleCertificate(profile, bundle) {
-        print("error: provisioning profile does not include the certificate selected by --codesign-identity; regenerate the profile for the current signing certificate\n");
-        return false;
+    if contents := granted {
+        if !profileAcceptsBundleCertificate(contents, bundle) {
+            print("error: provisioning profile does not include the certificate selected by --codesign-identity; regenerate the profile for the current signing certificate\n");
+            return false;
+        }
     }
 
     print("bundled: {}\n", bundle);
@@ -443,8 +443,7 @@ orientationsKey :: (key: string, orientations: IosOrientations) -> string {
 // The Info.plist keys for what the app claims: the URL schemes it opens, on
 // iOS the background fetch it runs, whose task identifier is the bundle
 // identifier with `BACKGROUND_FETCH_TASK_SUFFIX`, the reasons it gives for
-// the microphone and for speech recognition, and on macOS the `.icns` of its
-// icon. An iOS bundle's icon keys are the ones `actool` reports (`iosIcon`).
+// the microphone and for speech recognition, and its icon.
 infoPlistClaims :: (opts: *@BuildOptions, bundleId: string) -> string {
     keys := "";
     if reason := opts.microphoneUsage {
@@ -459,6 +458,7 @@ infoPlistClaims :: (opts: *@BuildOptions, bundleId: string) -> string {
     <string>{}</string>
 PLIST, APPLE_ICON_NAME));
     }
+    if opts.icon != null and opts.isIos() { keys = concat(keys, iosIconKeys(opts.iosDeviceFamilies)); }
     if opts.urlSchemes.len > 0 {
         keys = concat(keys, format(@string PLIST
     <key>CFBundleURLTypes</key>
@@ -491,6 +491,31 @@ PLIST);
 PLIST, xml.escape(bundleId), BACKGROUND_FETCH_TASK_SUFFIX));
     }
     keys
+}
+
+// The Info.plist keys of the icon `iosIcon` compiles: its loose files, and the
+// catalog's set for each family the app runs on.
+iosIconKeys :: (families: IosDeviceFamilies) -> string {
+    keys := iconsKey("CFBundleIcons", .["AppIcon60x60"], runsOnIphone(families));
+    if runsOnIpad(families) { keys = concat(keys, iconsKey("CFBundleIcons~ipad", .["AppIcon60x60", "AppIcon76x76"], true)); }
+    keys
+}
+
+// The Info.plist `key` that lists the loose icon `files`, and with `named` the
+// catalog's set.
+iconsKey :: (key: string, files: []string, named: bool) -> string {
+    keys := format(@string PLIST
+    <key>{}</key>
+    <dict>
+        <key>CFBundlePrimaryIcon</key>
+        <dict>
+            <key>CFBundleIconFiles</key>
+            <array>
+PLIST, key);
+    for file in files { keys = concat(keys, format("                <string>{}</string>\n", file)); }
+    keys = concat(keys, "            </array>\n");
+    if named { keys = concat(keys, format("            <key>CFBundleIconName</key>\n            <string>{}</string>\n", APPLE_ICON_NAME)); }
+    concat(keys, "        </dict>\n    </dict>\n")
 }
 
 // The name of the app's icon in an Apple bundle: the asset catalog's icon set
@@ -833,9 +858,8 @@ JSON;
 // The iOS icon: `icon` as the `AppIcon` set of an asset catalog, which
 // `actool` compiles for the devices of the app's families into the bundle as
 // `Assets.car` and the loose `AppIcon60x60@2x.png` and
-// `AppIcon76x76@2x~ipad.png`. The `CFBundleIcons` it reports for them, which
-// names the loose files and the set, goes into the bundle's Info.plist, and
-// with it the iPad's `CFBundleIcons~ipad` when the app runs on the iPad.
+// `AppIcon76x76@2x~ipad.png`, which `iosIconKeys` names. actool compiles an
+// app icon only with a partial Info.plist to report to.
 iosIcon :: (opts: *@BuildOptions, icon: string, stage: string, bundle: string) -> bool {
     catalog := pathJoin(stage, "Assets.xcassets");
     iconSet := pathJoin(catalog, concat(APPLE_ICON_NAME, ".appiconset"));
@@ -859,9 +883,7 @@ iosIcon :: (opts: *@BuildOptions, icon: string, stage: string, bundle: string) -
     if runsOnIphone(families) { devices = concat(devices, " --target-device iphone"); }
     if runsOnIpad(families) { devices = concat(devices, " --target-device ipad"); }
     compile := format("xcrun actool \"{}\" --compile \"{}\" --platform {} --minimum-deployment-target {}{} --app-icon {} --output-partial-info-plist \"{}\" 2>&1", catalog, bundle, platform, IOS_MIN_OS, devices, APPLE_ICON_NAME, reported);
-    if !runTool(compile, "actool") { return false; }
-    if !insertReportedIcons("CFBundleIcons", reported, bundle) { return false; }
-    !runsOnIpad(families) or insertReportedIcons("CFBundleIcons~ipad", reported, bundle)
+    runTool(compile, "actool")
 }
 
 // Whether the image at `png` has an alpha channel.
@@ -871,13 +893,6 @@ iconHasAlpha :: (png: string) -> bool {
         return false;
     };
     r.exitCode == 0
-}
-
-// Put the `key` that `actool` reported in the plist `reported` into the
-// bundle's Info.plist.
-insertReportedIcons :: (key: string, reported: string, bundle: string) -> bool {
-    insert := format("plutil -insert {} -json \"$(plutil -extract {} json -o - \"{}\")\" \"{}/Info.plist\" 2>&1", key, key, reported, bundle);
-    runTool(insert, "plutil")
 }
 
 // Read a `.mobileprovision` and write it to
@@ -967,198 +982,117 @@ embedFramework :: (opts: *@BuildOptions, name: string, destDir: string) -> bool 
 // A bundle can satisfy `codesign --verify` yet still be rejected by an iPhone
 // when the embedded profile was issued for a different development
 // certificate. Compare the leaf certificate codesign actually embedded against
-// every DeveloperCertificates entry in the decoded profile and fail locally
-// with an actionable diagnostic instead of deferring to installd's opaque
-// 0xe8008015 error.
-profileAcceptsBundleCertificate :: (profile: string, bundle: string) -> bool {
+// every DeveloperCertificates entry in the profile and fail locally with an
+// actionable diagnostic instead of deferring to installd's opaque 0xe8008015
+// error.
+profileAcceptsBundleCertificate :: (profile: plist.Dict, bundle: string) -> bool {
     tmp := ".sx-tmp/profile-cert-check";
-    cmd := concat("rm -rf \"", tmp);
-    cmd = concat(cmd, "\"; mkdir -p \"");
-    cmd = concat(cmd, tmp);
-    cmd = concat(cmd, "\" || exit 1; codesign -d --extract-certificates=\"");
-    cmd = concat(cmd, tmp);
-    cmd = concat(cmd, "/leaf\" \"");
-    cmd = concat(cmd, bundle);
-    cmd = concat(cmd, "\" >/dev/null 2>&1 || exit 1; security cms -D -i \"");
-    cmd = concat(cmd, profile);
-    cmd = concat(cmd, "\" -o \"");
-    cmd = concat(cmd, tmp);
-    cmd = concat(cmd, "/profile.plist\" >/dev/null 2>&1 || exit 1; leaf=$(shasum -a 256 \"");
-    cmd = concat(cmd, tmp);
-    cmd = concat(cmd, "/leaf0\" | cut -d ' ' -f 1); count=$(plutil -extract DeveloperCertificates xml1 -o - \"");
-    cmd = concat(cmd, tmp);
-    cmd = concat(cmd, "/profile.plist\" | grep -c '<data>'); i=0; ok=1; while [ $i -lt $count ]; do cert=$(plutil -extract DeveloperCertificates.$i raw -o - \"");
-    cmd = concat(cmd, tmp);
-    cmd = concat(cmd, "/profile.plist\" | base64 -D | shasum -a 256 | cut -d ' ' -f 1); if [ \"$leaf\" = \"$cert\" ]; then ok=0; break; fi; i=$((i + 1)); done; rm -rf \"");
-    cmd = concat(cmd, tmp);
-    cmd = concat(cmd, "\"; exit $ok");
-    r := process.run(cmd) catch |e| {
-        print("error: the certificate check could not run: {}\n", e);
+    clean := format("rm -rf \"{}\" 2>&1", tmp);
+    if !runTool(clean, "rm") { return false; }
+    fs.createDirAll(tmp) catch {
+        print("error: bundle: cannot create dir {}\n", tmp);
         return false;
     };
-    r.exitCode == 0
+    if !runTool(format("codesign -d --extract-certificates=\"{}/leaf\" \"{}\" 2>&1", tmp, bundle), "codesign") { return false; }
+    leaf := fs.readFile(pathJoin(tmp, "leaf0")) catch {
+        print("error: bundle: {} carries no signing certificate\n", bundle);
+        return false;
+    };
+    if !runTool(clean, "rm") { return false; }
+    namesCertificate(profile, leaf)
 }
 
-// Extract entitlements XML from a `.mobileprovision` and resolve the
-// `application-identifier` wildcard (`<TEAM>.*`) to the concrete
-// bundle ID. Required for iOS device installs — without this
-// substitution the device installer rejects the app with
-// `MIInstallerErrorDomain error 13` / `0xe8008015`.
-// Writes the resolved entitlements to `.sx-tmp/entitlements.plist`
-// and returns that path on success.
-extractEntitlements :: (profile: string, bundleId: string) -> ?string {
+// Whether the profile's DeveloperCertificates hold the DER certificate `leaf`.
+namesCertificate :: (profile: plist.Dict, leaf: string) -> bool {
+    certificates := profile.array("DeveloperCertificates") ?? { return false; };
+    for v in certificates.items {
+        match v {
+            case .data: |d| { if d.bytes == leaf { return true; } }
+            else: {}
+        }
+    }
+    false
+}
+
+// The property list a `.mobileprovision` signs.
+readProfile :: (profile: string) -> ?plist.Dict {
     fs.createDirAll(".sx-tmp") catch {};
-
-    profilePlist := ".sx-tmp/profile.plist";
-    entPath := ".sx-tmp/entitlements.plist";
-
-    // 1. security cms -D -i <profile> -o profile.plist
-    cmd1 := concat("security cms -D -i \"", profile);
-    cmd1 = concat(cmd1, "\" -o \"");
-    cmd1 = concat(cmd1, profilePlist);
-    cmd1 = concat(cmd1, "\" 2>&1");
-    decoded := process.run(cmd1) catch |e| {
-        print("error: security cms could not run: {}\n", e);
+    decoded := ".sx-tmp/profile.plist";
+    if !runTool(format("security cms -D -i \"{}\" -o \"{}\" 2>&1", profile, decoded), "security cms") { return null; }
+    src := fs.readFile(decoded) catch {
+        print("error: bundle: cannot read {}\n", decoded);
         return null;
     };
-    if decoded.exitCode != 0 {
-        print("error: failed to decode provisioning profile:\n");
-        print("{}", decoded.stdout);
-        return null;
-    }
-
-    // 2. plutil -extract Entitlements xml1 -o entitlements.plist profile.plist
-    cmd2 := concat("plutil -extract Entitlements xml1 -o \"", entPath);
-    cmd2 = concat(cmd2, "\" \"");
-    cmd2 = concat(cmd2, profilePlist);
-    cmd2 = concat(cmd2, "\" 2>&1");
-    extracted := process.run(cmd2) catch |e| {
-        print("error: plutil extract could not run: {}\n", e);
+    return plist.parse(plist.Dict, src) catch |e| {
+        print("error: the provisioning profile {} is no property list: {}\n", profile, e);
         return null;
     };
-    if extracted.exitCode != 0 {
-        print("error: failed to extract entitlements:\n");
-        print("{}", extracted.stdout);
-        return null;
-    }
+}
 
-    // 3. Read the team identifier from
-    //    `ApplicationIdentifierPrefix.0`. Using
-    //    `com.apple.developer.team-identifier` would confuse plutil —
-    //    dots in plutil paths are interpreted as path separators.
-    cmd3 := concat("plutil -extract ApplicationIdentifierPrefix.0 raw -o - \"", profilePlist);
-    cmd3 = concat(cmd3, "\"");
-    prefix := process.run(cmd3) catch |e| {
-        print("error: plutil ApplicationIdentifierPrefix could not run: {}\n", e);
+// The entitlements `profile` grants, with its `application-identifier`
+// wildcard (`<TEAM>.*`) resolved to the bundle ID: the device installer
+// rejects an app signed with the wildcard with `MIInstallerErrorDomain error
+// 13` / `0xe8008015`. An explicit App ID of another app is refused here, where
+// codesign would pass and installd reject the bundle.
+profileEntitlements :: (profile: plist.Dict, bundleId: string) -> ?plist.Dict {
+    entitlements := profile.dict("Entitlements") ?? {
+        print("error: provisioning profile has no Entitlements\n");
         return null;
     };
-    if prefix.exitCode != 0 {
-        print("error: profile missing ApplicationIdentifierPrefix:\n");
-        print("{}", prefix.stdout);
-        return null;
-    }
-    team := prefix.stdout;
-    while team.len > 0 {
-        last := team[team.len - 1];
-        if last == '\n' { team = team[0 .. team.len - 1]; }
-        else if last == '\r' { team = team[0 .. team.len - 1]; }
-        else if last == ' ' { team = team[0 .. team.len - 1]; }
-        else if last == '\t' { team = team[0 .. team.len - 1]; }
-        else { break; }
+    team := "";
+    if prefixes := profile.array("ApplicationIdentifierPrefix") {
+        if prefixes.len > 0 { match prefixes.items[0] { case .str: |s| { team = s; } else: {} } }
     }
     if team.len == 0 {
-        print("error: provisioning profile has empty ApplicationIdentifierPrefix\n");
+        print("error: provisioning profile has no ApplicationIdentifierPrefix\n");
         return null;
     }
-
-    // 4. Ensure the profile's application identifier is either this exact app
-    //    or a wildcard for the team. Rewriting an unrelated explicit App ID
-    //    would make codesign pass locally but installd reject the bundle.
-    resolvedAppId := concat(team, ".");
-    resolvedAppId = concat(resolvedAppId, bundleId);
-    wildcardAppId := concat(team, ".*");
-    cmdProfileId := concat("plutil -extract Entitlements.application-identifier raw -o - \"", profilePlist);
-    cmdProfileId = concat(cmdProfileId, "\"");
-    appIdRun := process.run(cmdProfileId) catch |e| {
-        print("error: plutil application-identifier could not run: {}\n", e);
+    granted := entitlements.string("application-identifier") ?? {
+        print("error: provisioning profile has no application-identifier\n");
         return null;
     };
-    if appIdRun.exitCode != 0 {
-        print("error: profile missing application-identifier\n");
+    resolved := concat(team, ".", bundleId);
+    if granted != resolved and granted != concat(team, ".*") {
+        print("error: provisioning profile application-identifier '{}' does not allow bundle id '{}'\n", granted, bundleId);
         return null;
     }
-    profileAppId := appIdRun.stdout;
-    while profileAppId.len > 0 {
-        last := profileAppId[profileAppId.len - 1];
-        if last == '\n' { profileAppId = profileAppId[0 .. profileAppId.len - 1]; }
-        else if last == '\r' { profileAppId = profileAppId[0 .. profileAppId.len - 1]; }
-        else if last == ' ' { profileAppId = profileAppId[0 .. profileAppId.len - 1]; }
-        else if last == '\t' { profileAppId = profileAppId[0 .. profileAppId.len - 1]; }
-        else { break; }
-    }
-    if profileAppId != wildcardAppId and profileAppId != resolvedAppId {
-        print("error: provisioning profile application-identifier '{}' does not allow bundle id '{}'\n", profileAppId, bundleId);
-        return null;
-    }
-
-    // 5. Resolve a wildcard to the concrete application identifier. Replacing
-    //    an already-exact value with itself is harmless.
-    cmd4 := concat("plutil -replace application-identifier -string \"", resolvedAppId);
-    cmd4 = concat(cmd4, "\" \"");
-    cmd4 = concat(cmd4, entPath);
-    cmd4 = concat(cmd4, "\" 2>&1");
-    replaced := process.run(cmd4) catch |e| {
-        print("error: plutil replace could not run: {}\n", e);
-        return null;
-    };
-    if replaced.exitCode != 0 {
-        print("error: failed to resolve application-identifier:\n");
-        print("{}", replaced.stdout);
-        return null;
-    }
-
-    entPath
+    entitlements.set("application-identifier", .str(resolved));
+    entitlements
 }
 
-// The associated-domains entitlement at `entPath` claims each domain's https
-// links, `applinks:<domain>`, in place of the profile's wildcard; a profile
-// without the capability fails the build here rather than the install.
-// PlistBuddy edits the key: plutil reads the dots in its name as a key path.
-claimLinkDomains :: (entPath: string, domains: []string) -> bool {
-    key := ":com.apple.developer.associated-domains";
-    deleted := process.run(format("/usr/libexec/PlistBuddy -c \"Delete {}\" \"{}\" 2>&1", key, entPath)) catch |e| {
-        print("error: PlistBuddy could not run: {}\n", e);
-        return false;
+// Writes the entitlements codesign signs with, and answers their path.
+writeEntitlements :: (entitlements: plist.Dict) -> ?string {
+    path := ".sx-tmp/entitlements.plist";
+    text := plist.stringify(entitlements) catch |e| {
+        print("error: bundle: the entitlements have no property list form: {}\n", e);
+        return null;
     };
-    if deleted.exitCode != 0 {
+    fs.writeFile(path, text) catch {
+        print("error: bundle: cannot write {}\n", path);
+        return null;
+    };
+    path
+}
+
+// Claims each domain's https links, `applinks:<domain>`, in place of the
+// profile's associated-domains wildcard; a profile without the capability
+// fails the build here rather than the install.
+claimLinkDomains :: (entitlements: *plist.Dict, domains: []string) -> bool {
+    key := "com.apple.developer.associated-domains";
+    if entitlements.get(key) == null {
         print("error: the provisioning profile does not grant associated domains; enable the capability on the app id to claim link domains\n");
         return false;
     }
-    cmd := format("/usr/libexec/PlistBuddy -c \"Add {} array\"", key);
-    for domain, i in domains, 0.. {
-        cmd = concat(cmd, format(" -c \"Add {}:{} string applinks:{}\"", key, i, domain));
-    }
-    cmd = concat(cmd, format(" \"{}\" 2>&1", entPath));
-    added := process.run(cmd) catch |e| {
-        print("error: PlistBuddy could not run: {}\n", e);
-        return false;
-    };
-    if added.exitCode != 0 {
-        print("error: failed to claim the link domains in the entitlements:\n");
-        print("{}", added.stdout);
-        return false;
-    }
+    claims : List(plist.Value) = .{};
+    for domain in domains { claims.append(.str(concat("applinks:", domain))); }
+    entitlements.set(key, .array(claims));
     true
 }
 
 // The aps-environment entitlement, which a device build's profile grants
 // when its app id has the Push Notifications capability.
-profileGrantsPushes :: (entPath: string) -> bool {
-    r := process.run(format("plutil -extract aps-environment raw -o - \"{}\" 2>&1", entPath)) catch |e| {
-        print("error: plutil could not run: {}\n", e);
-        return false;
-    };
-    if r.exitCode == 0 { return true; }
+grantsPushes :: (entitlements: plist.Dict) -> bool {
+    if entitlements.get("aps-environment") != null { return true; }
     print("error: the provisioning profile does not grant push notifications; enable the Push Notifications capability on the app id to register for pushes\n");
     false
 }

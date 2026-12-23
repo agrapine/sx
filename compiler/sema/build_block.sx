@@ -357,12 +357,10 @@ sema_build_block :: scope {
         }
 
         fnTree := ctx.treeOf(fnModId);
-        bName := "?";
         match fnTree.nodes.items[ifaceNid].data {
-            case .type_expr: |tIdx| { bName = fnTree.typeExprs.items[tIdx].name; }
-            else: {}
+            case .type_expr: |idx| ctx.reportUnboundType(callModId, callNid, fd.name, fnTree.typeExprs.items[idx].name);
+            else: sema_types.reportUnresolvedType(ctx, fnModId, fnScopeId, ifaceNid, sub, "cannot resolve the parameter type");
         }
-        ctx.setErrAt(callModId, callNid, concat("cannot infer generic type parameter '", concat(bName, concat("' for '", concat(fd.name, "' from this call's arguments")))));
         return null;
     }
 
@@ -376,7 +374,12 @@ sema_build_block :: scope {
                 }
             }
             if ctx.hasErr() { return null; }
-            ctx.setErrAt(argModId, argNid, concat("a '@BuildBlock(", concat(tt.formatTypeName(ifaceTy), ")' parameter takes a build block — pass it as a trailing block")));
+            ctx.setErrWithHelpAt(
+                argModId,
+                argNid,
+                concat("a '@BuildBlock(", concat(tt.formatTypeName(ifaceTy), ")' parameter takes a build block — pass it as a trailing block")),
+                "write the call with a trailing `{ … }`, or pass on a block this call already received",
+            );
             return null;
         }
 
@@ -449,32 +452,8 @@ sema_build_block :: scope {
         return sema_ctx.ExprVal{ ref = val, ty = blockTy };
     }
 
-    private valuelessConstraintIn :: (ctx: *sema_ctx.SemaCtx, ty: u32) -> ?u32 {
-        tt := *ctx.irMod.types;
-        k := tt.kindOf(ty);
-        if k == .pointer or k == .many_pointer or k == .optional or k == .slice or k == .array {
-            return valuelessConstraintIn(ctx, tt.types.items[ty].elemTy);
-        }
-        if k == .struct_ty and tt.types.items[ty].isInterface {
-            pi := ctx.interfaceInfoFor(ty) ?? return null;
-            tree := ctx.treeOf(pi.modId);
-            match tree.nodes.items[pi.nodeId].data {
-                case .interface_decl: |idx| {
-                    if tree.interfaceDecls.items[idx].kind == .constraint_kind {
-                        return ty;
-                    }
-                }
-                else: {}
-            }
-        }
-        return null;
-    }
-
     refuseValuelessConstraint :: (ctx: *sema_ctx.SemaCtx, ty: u32, modId: u32, nid: ast.NodeId, what: string) -> bool {
-        offender := valuelessConstraintIn(ctx, ty) ?? return false;
-        name := ctx.irMod.types.formatTypeName(offender);
-        ctx.setErrAt(modId, nid, concat("cannot ", concat(what, concat(" '", concat(name, concat("' — a constraint has no runtime values; use the concrete type, or a generic bound ('$T/", concat(name, "') where polymorphism is needed")))))));
-        return true;
+        return sema_types.refuseValuelessConstraint(ctx, ty, modId, nid, what);
     }
 
     sinkAccepts :: (ctx: *sema_ctx.SemaCtx, sinkTy: u32, ifaceTy: u32) -> bool {
@@ -573,13 +552,17 @@ sema_build_block :: scope {
         sinkVal := sema_expr.lowerExpr(ctx, sinkArgNid, null) ?? return null;
         if sinkVal.diverged or ctx.builder.isDead() { return sinkVal; }
         if tt.kindOf(sinkVal.ty) != .pointer {
-            ctx.setErrAt(modId, sinkArgNid, concat("'run' needs a pointer to the sink, but this is '", concat(tt.formatTypeName(sinkVal.ty), "'")));
+            sName := sema_types.diagnosticTypeName(ctx, sinkVal.ty);
+            ctx.setErrWithHelpAt(modId, sinkArgNid, concat("'run' needs a pointer to the sink, but this is '", concat(sName, "'")), "take its address with `*` so the sink records into your storage");
             return null;
         }
         pointee := tt.types.items[sinkVal.ty].elemTy;
         ifaceTy := ctx.buildBlocks.sites.items[siteId].ifaceTy;
         if !sinkAccepts(ctx, pointee, ifaceTy) {
-            ctx.setErrAt(modId, sinkArgNid, concat("'", concat(tt.formatTypeName(pointee), concat("' cannot receive this block: it does not implement '@BuildSink(", concat(tt.formatTypeName(ifaceTy), ")'")))));
+            pName := sema_types.diagnosticTypeName(ctx, pointee);
+            iName := sema_types.diagnosticTypeName(ctx, ifaceTy);
+            help := concat("declare `expression :: (self: *", concat(pName, concat(", value: $I/@Init($V/", concat(iName, concat("))` on it, or write an 'impl @BuildSink(", concat(iName, concat(") for ", concat(pName, "'"))))))));
+            ctx.setErrWithHelpAt(modId, sinkArgNid, concat("'", concat(pName, concat("' cannot receive this block: it does not implement '@BuildSink(", concat(iName, ")'")))), help);
             return null;
         }
         if target := fixedInitTarget(ctx, pointee, ifaceTy) {
@@ -1015,19 +998,34 @@ sema_build_block :: scope {
 
     rejectBinding :: (ctx: *sema_ctx.SemaCtx, modId: u32, valNid: ast.NodeId, name: string, ty: u32) -> bool {
         if ctx.irMod.types.buildSiteOf(ty) == null { return false; }
-        ctx.setErrAt(modId, valNid, concat("'", concat(name, concat("' cannot bind a '", concat(ctx.irMod.types.formatTypeName(ty), "' — a build block is valid only within the call that received it")))));
+        ctx.setErrWithHelpAt(
+            modId,
+            valNid,
+            concat("'", concat(name, concat("' cannot bind a '", concat(ctx.irMod.types.formatTypeName(ty), "' — a build block is valid only within the call that received it")))),
+            "call '.run(*sink)' here, or pass it to another '@BuildBlock' parameter",
+        );
         return true;
     }
 
     rejectCapture :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, name: string, ty: u32) -> bool {
         if ctx.irMod.types.buildSiteOf(ty) == null { return false; }
-        ctx.setErrAt(modId, nid, concat("'", concat(name, concat("' is a '", concat(ctx.irMod.types.formatTypeName(ty), "' and cannot be captured by a closure")))));
+        ctx.setErrWithHelpAt(
+            modId,
+            nid,
+            concat("'", concat(name, concat("' is a '", concat(ctx.irMod.types.formatTypeName(ty), "' and cannot be captured by a closure")))),
+            "replay it where it was received ('.run(*sink)'), or collect what you need into storage the closure can reach",
+        );
         return true;
     }
 
     rejectReturn :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, ty: u32) -> bool {
         if ctx.irMod.types.buildSiteOf(ty) == null { return false; }
-        ctx.setErrAt(modId, nid, concat("a '", concat(ctx.irMod.types.formatTypeName(ty), "' cannot be returned — it is valid only within the call that received it")));
+        ctx.setErrWithHelpAt(
+            modId,
+            nid,
+            concat("a '", concat(ctx.irMod.types.formatTypeName(ty), "' cannot be returned — it is valid only within the call that received it")),
+            "run it here and return what the sink collected",
+        );
         return true;
     }
 }
