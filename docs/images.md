@@ -77,7 +77,7 @@ the aspect of the image.
 image over the frame:
 
 - A pinch scales the image about its midpoint.
-- The wheel scales the image about the centre of the frame.
+- A scroll scales the image about the centre of the frame.
 - A drag moves the image.
 - A double tap zooms to twice the scale at the tap, or back to no zoom.
 
