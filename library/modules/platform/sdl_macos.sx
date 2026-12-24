@@ -1,18 +1,21 @@
 // The macOS side of the SDL host: AppKit's share picker over the NSWindow SDL
 // made, that window's title bar, the Dock tile's badge, notifications, and the
-// reduced-motion setting.
+// reduced-motion setting, and the scroll events as AppKit gives them, of which
+// SDL keeps no phase, no momentum and no lift.
 @import "modules/std.sx";
 @import "modules/std/math.sx";
 @import "modules/ffi/objc.sx";
 @import "modules/ffi/objc_block.sx";
 @import "modules/ffi/quartzcore.sx";
+@import "modules/ffi/appkit.sx";
 @import "modules/ffi/sdl3.sx";
 @import "modules/ui/types.sx";
 @import "modules/platform/types.sx";
 @import "modules/platform/apple_share.sx";
 @import "modules/platform/apple_notify.sx";
+@import "modules/platform/macos_scroll.sx";
+@import "modules/ui/scroll.sx";
 
-@framework "AppKit";
 @framework "CoreFoundation";
 
 NSApplication :: @ObjcClass("NSApplication", extends = NSObject) @extern() {
@@ -39,12 +42,6 @@ NSWindow :: @ObjcClass("NSWindow", extends = NSObject) @extern() {
     // Nil where the window's style has no such button.
     standardWindowButton :: (self: *Self, button: u64) -> ?*NSView;
     setMovable   :: (self: *Self, movable: BOOL);
-}
-
-NSView :: @ObjcClass("NSView", extends = NSObject) @extern() {
-    bounds    :: (self: *Self) -> CGRect;
-    isFlipped :: (self: *Self) -> BOOL;
-    convertRect_toView :: (self: *Self, rect: CGRect, view: *NSView) -> CGRect;
 }
 
 // NSWindowStyleMask.
@@ -140,6 +137,75 @@ sdlMacSetBadge :: (count: i64) {
     label := intToString(count);
     defer context.allocator.free(label);
     tile.setBadgeLabel(nsstring(label));
+}
+
+// The scroll events of the window SDL made, which reach the app from here and
+// not from SDL. The inputs wait in `waiting` for the SDL events that keep
+// their place among the others.
+SdlMacScroll :: struct {
+    monitor: ?*void = null;
+    handler: ?*Block = null;
+    // The type of the SDL events that stand for the inputs in `waiting`. Null
+    // until `start`.
+    event: ?u32 = null;
+    waiting: List(ScrollInput) = .{};
+    // Whether the gesture in progress began on the content.
+    taking: bool = false;
+
+    start :: (self: *SdlMacScroll, window: *void) {
+        self.event = SDL_RegisterEvents(1);
+        handler := blockCreate(|event: *void|_{ self, window } -> ?*void {
+            e := event as *NSEvent;
+            nsWindow := sdlMacWindow(window);
+            from := e.window() ?? return event;
+            if from == nsWindow as *void and self.keep(e, nsWindow.contentView()) { return null; }
+            event
+        });
+        self.handler = handler;
+        self.monitor = NSEvent.addLocalMonitorForEventsMatchingMask_handler(NS_EVENT_MASK_SCROLL_WHEEL, handler);
+    }
+
+    // The first input `sdl` stands for; null where it is no such event.
+    take :: (self: *SdlMacScroll, sdl: *SDL_Event) -> ?ScrollInput {
+        type := self.event ?? return null;
+        if (sdl as *void as *SDL_UserEvent).type != type or self.waiting.len == 0 { return null; }
+        self.waiting.remove(0)
+    }
+
+    // Keeps the scroll `event` of the window with the content `content`, and
+    // answers whether it did. A gesture belongs to where it began, so one that
+    // began on a view over the content, such as a web view, is that view's
+    // to the end of its momentum.
+    keep :: (self: *SdlMacScroll, event: *NSEvent, content: *NSView) -> bool {
+        e := macScrollInput(event, content);
+        if e.phase == .touched or e.phase == .began or e.phase == .step or e.phase == .moved {
+            self.taking = sdlMacShowsContent(event, content);
+        }
+        type := self.event ?? return false;
+        if !self.taking { return false; }
+        self.waiting.append(e);
+        sdl : SDL_Event = .none;
+        (*sdl as *void as *SDL_UserEvent).* = .{ type = type, timestamp = 0, windowId = 0, code = 0, data1 = null, data2 = null };
+        if !SDL_PushEvent(*sdl) { _ = self.waiting.pop(); }
+        true
+    }
+
+    stop :: (self: *SdlMacScroll) {
+        if m := self.monitor { NSEvent.removeMonitor(m); }
+        if h := self.handler { blockRelease(h); }
+        self.monitor = null;
+        self.handler = null;
+        self.waiting.deinit();
+    }
+}
+
+// Whether the content itself is on top where `event` is. SDL's Metal view over
+// it takes no hit.
+private sdlMacShowsContent :: (event: *NSEvent, content: *NSView) -> bool {
+    at := event.locationInWindow();
+    if around := content.superview() { at = around.convertPoint_fromView(at, null); }
+    top := content.hitTest(at) ?? return false;
+    top == content
 }
 
 sdlMacReduceMotion :: () -> bool => NSWorkspace.sharedWorkspace().accessibilityDisplayShouldReduceMotion() != 0;
