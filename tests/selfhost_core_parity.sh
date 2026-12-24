@@ -1,7 +1,8 @@
 #!/bin/bash
 # Usage: bash tests/selfhost_core_parity.sh
 # On a host that is not Linux, SX_ARM64_VM names the Linux ARM64 Lima VM that runs
-# the programs. The VM mounts the checkout at its physical path: a program runs in it.
+# the programs. The VM mounts the checkout at its physical path, and the corpus programs
+# run in a writable copy of it inside the VM.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

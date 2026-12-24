@@ -146,6 +146,8 @@ if command in ("build", "build-native"):
         program = "kill -ABRT $$"
     elif fixture == "reads-a-file-of-the-checkout":
         program = "test -s tests/fixtures/selfhost_corpus_parity/reads-a-file-of-the-checkout.sx && echo read a file of the checkout"
+    elif fixture == "writes-a-file-in-its-working-directory":
+        program = "printf written > sx-sweep-written && echo wrote a file"
     out = Path(args[args.index("-o") + 1])
     out.write_text("#!/bin/sh\n" + program + "\n")
     out.chmod(0o755)
