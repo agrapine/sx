@@ -45,7 +45,7 @@ MANIFEST_SCHEMA = {
     "BuildConfig": {
         "aot", "target", "cpu", "opt", "bundle", "apk", "host_os", "host_arch",
         "compile_only", "absent_symbols", "expect_symbols", "self_contained",
-        "soft_open_file_limit", "serial", "ir_expect", "ir_forbid",
+        "soft_open_file_limit", "serial", "ir_expect", "ir_forbid", "no_cross_build",
     },
     "BundleCheck": {"app", "expect", "executable_holds", "holds"},
     "FileHolds": {"file", "bytes"},
@@ -1308,8 +1308,11 @@ def linux_target(value):
     return triple_os(triple) == "linux" and "android" not in triple
 
 
-def sweep_exclusion(category, cfg, cpu):
-    """Why the expected files of an example do not hold what a Linux program of `cpu` observes, or None."""
+def sweep_exclusion(category, cfg, cpu, cross):
+    """Why the expected files of an example do not hold what a Linux program of `cpu` observes, or None. `cross` tells
+    that the host that builds the program is not Linux."""
+    if cross and cfg.get("no_cross_build"):
+        return "no_cross_build: its @run calls the kernel of the host with constants of the target"
     want_os = cfg.get("host_os") or category_host_os(category)
     if want_os is not None and want_os != "linux":
         return f"{want_os}-host only"
@@ -1348,7 +1351,7 @@ def sweep_classify(tools, category, name, src, exp_dir):
     r = tools.run([tools.sx_boot, "build-native", "--arch", tools.arch, src, "-o", elf] + flags, tools.native_timeout)
     if r.returncode < 0 or r.returncode >= 128 or "unexpected type kind" in r.stderr or COMPILER_PANIC.search(r.stderr):
         return outcome("crash", r.stderr.strip()[:200], r.returncode)
-    why = sweep_exclusion(category, cfg, tools.cpu())
+    why = sweep_exclusion(category, cfg, tools.cpu(), cross=tools.host_os != "linux")
     if why is not None:
         return outcome("skip", why)
     triple = expand_target(cfg["target"]) if cfg.get("target") is not None else f"{tools.cpu()}-linux-gnu"
@@ -1627,6 +1630,11 @@ def self_test(args):
           and manifest_error({"unknown": True}) == "unknown directive 'unknown'"
           and manifest_error({"bundle": {"holds": [{"bad": ""}]}}) == "unknown field 'bundle.holds.bad'",
           "manifest validation covers top-level and nested fields")
+    host_run = {"no_cross_build": True}
+    check(manifest_error(host_run) is None
+          and "no_cross_build" in (sweep_exclusion("comptime", host_run, "aarch64", cross=True) or "")
+          and sweep_exclusion("comptime", host_run, "aarch64", cross=False) is None,
+          "a no_cross_build example is excluded, with that reason, only from a sweep that cross-builds")
     check(normalize_std("at 0xdeadbeef and @0x1f") == "at 0xADDR and @0xADDR", "an address becomes 0xADDR")
     check(normalize_std("1080x2400 0x1f") == "1080x2400 0x1f", "a number next to an x and a short hex value stay")
     check(same_target("aarch64-unknown-linux-android21", expand_target("android"))
