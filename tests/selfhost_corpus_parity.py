@@ -13,6 +13,7 @@ Exit status 0 requires a match on every eligible example in the selection.
 """
 
 import argparse
+import atexit
 import base64
 import concurrent.futures
 import dataclasses
@@ -36,7 +37,7 @@ from typing import NamedTuple, Optional
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SANDBOX = ".sx-tmp"
-# Checkout entries a compiler mirror does not link: each mirror owns its own.
+# Checkout entries that a compiler mirror does not link and a sweep does not copy.
 MIRROR_PRIVATE = {".git", ".sx-cache", SANDBOX}
 
 # The `.build` directives this tool applies, including nested fields.
@@ -1186,6 +1187,16 @@ with tempfile.TemporaryDirectory() as td:
 """)
 
 
+# `python3 -c COPY_CHECKOUT <directory> <entry>...` copies the working directory
+# into the directory, without the named entries of its root.
+COPY_CHECKOUT = """
+import os, shutil, sys
+root, left_out = os.getcwd(), set(sys.argv[2:])
+shutil.copytree(root, sys.argv[1], symlinks=True, dirs_exist_ok=True,
+                ignore=lambda path, names: left_out.intersection(names) if path == root else ())
+"""
+
+
 def run_text(run):
     """The end of the ProgramRun `run`: timeout, signal N, or the exit code."""
     if run.rc is None:
@@ -1208,6 +1219,7 @@ class SweepTools:
     run_timeout: float = 15.0  # seconds for one program of sx-boot
     llvm_run_timeout: float = 15.0  # seconds for one program of the SX seed
     retry_timeout: float = 120.0  # seconds for each program of both compilers when one ran past its first limit
+    copy: Optional[str] = field(default=None, init=False)  # the copy of the checkout that the programs run in
 
     def cpu(self):
         return "aarch64" if self.arch == "arm64" else "x86_64"
@@ -1215,24 +1227,41 @@ class SweepTools:
     def run(self, argv, timeout=180):
         return subprocess.run(argv, cwd=self.cwd, env=self.env, capture_output=True, text=True, timeout=timeout)
 
+    def on_linux(self, argv, workdir, data=None):
+        """The stdout of `argv`, run in `workdir` on Linux: here on a Linux host, else in the VM."""
+        if self.host_os == "linux":
+            proc = subprocess.run(argv, cwd=workdir, input=data, capture_output=True)
+            where = workdir
+        else:
+            proc = subprocess.run(["limactl", "shell", "--workdir", workdir, self.vm, "--"] + argv, input=data, capture_output=True)
+            where = f"{workdir} of the VM {self.vm}, which must mount the checkout at its physical path"
+        if proc.returncode != 0:
+            raise RuntimeError(f"{argv[0]} exited {proc.returncode} in {where}: {proc.stderr.decode('utf-8', 'replace').strip()}")
+        return proc.stdout
+
+    def checkout_copy(self):
+        """The path of a writable copy of the checkout on Linux. The first call makes it, and the end of this process
+        removes it."""
+        if self.copy is None:
+            made = self.on_linux(["python3", "-c", "import tempfile; print(tempfile.mkdtemp(prefix='sx-sweep.'))"], "/")
+            copy = made.decode().strip()
+            atexit.register(self.on_linux, ["rm", "-rf", copy], "/")
+            self.on_linux(["python3", "-c", COPY_CHECKOUT, copy, *MIRROR_PRIVATE], self.cwd or os.getcwd())
+            self.copy = copy
+        return self.copy
+
     def run_programs(self, programs, timeout=None):
-        """The ProgramRun of each program of `programs` ({key: path}), on Linux: here on a Linux host, else in the VM.
-        The programs run one after the other in the checkout, where an example finds the files that it reads:
-        the VM mounts the checkout at its physical path."""
+        """The ProgramRun of each program of `programs` ({key: path}), on Linux. The programs run one after the other
+        in the copy of the checkout, where an example finds the files that it reads and can write."""
         sfx = "." + self.arch
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w:gz") as tf:
             for key, path in programs.items():
                 tf.add(path, arcname=key + sfx)
-        workdir = self.cwd or os.getcwd()
-        runner = ["python3", "-c", SWEEP_RUNNER, self.arch, str(timeout or self.run_timeout)]
-        cmd = runner if self.host_os == "linux" else ["limactl", "shell", "--workdir", workdir, self.vm, "--"] + runner
-        proc = subprocess.run(cmd, cwd=workdir, input=buf.getvalue(), capture_output=True)
-        if proc.returncode != 0:
-            where = workdir if self.host_os == "linux" else f"{workdir} of the VM {self.vm}, which must mount the checkout at that path"
-            raise RuntimeError(f"the program runner exited {proc.returncode} in {where}: {proc.stderr.decode('utf-8', 'replace').strip()}")
+        out = self.on_linux(["python3", "-c", SWEEP_RUNNER, self.arch, str(timeout or self.run_timeout)],
+                            self.checkout_copy(), buf.getvalue())
         return {key: ProgramRun(rc, base64.b64decode(out), seconds, sig, base64.b64decode(err))
-                for key, (rc, out, seconds, sig, err) in json.loads(proc.stdout).items()}
+                for key, (rc, out, seconds, sig, err) in json.loads(out).items()}
 
 
 @dataclass
@@ -2009,7 +2038,15 @@ def self_test(args):
         built = here.run([fault, "build", os.path.relpath(os.path.join(FIXTURES, reader + ".sx"), ROOT), "-o", reader_exe])
         ran = here.run_programs({reader: reader_exe})
         check(built.returncode == 0 and (ran[reader].rc, ran[reader].out) == (0, b"read a file of the checkout\n"),
-              "the sweep runs each program in the checkout, where it reads a file by its path from the checkout root")
+              "the sweep runs each program where it reads a file by its path from the checkout root")
+
+        writer = "writes-a-file-in-its-working-directory"
+        writer_exe = os.path.join(tools.elf_dir, f"{writer}.{tools.arch}")
+        built = here.run([fault, "build", os.path.relpath(os.path.join(FIXTURES, writer + ".sx"), ROOT), "-o", writer_exe])
+        wrote = here.run_programs({writer: writer_exe})[writer]
+        check(built.returncode == 0 and (wrote.rc, wrote.out) == (0, b"wrote a file\n")
+              and not os.path.exists(os.path.join(mirror, "sx-sweep-written")),
+              "a program of the sweep writes a file in its working directory, and the checkout does not get it")
 
         shutil.copy(reader_exe, slow_exe)
         v = sweep_verdict(patient, slow, ran[reader])
