@@ -1803,6 +1803,41 @@ sema_ffi :: scope {
         return true;
     }
 
+    private ObjcSend :: struct {
+        sel: string = "";
+        retTy: u32 = 0;
+        args: List(u32) = .{};
+    }
+
+    // Lowers the arguments of a send of `found` to an object or a class of `clsIdx`, whose
+    // `Self` is that class. Null with an error, or with the diverged argument in `divergedOut`.
+    private lowerObjcSend :: (
+        ctx: *sema_ctx.SemaCtx,
+        clsIdx: u32,
+        found: FoundRuntimeMethod,
+        argsRange: ast.SliceRange,
+        modId: u32,
+        nid: ast.NodeId,
+        callNid: ast.NodeId,
+        divergedOut: *?sema_ctx.ExprVal,
+    ) -> ?ObjcSend {
+        clsName := ctx.ffi.classes.items[clsIdx].name;
+        derived := deriveObjcSelector(found.method, argsRange.len);
+        if !checkObjcSelectorArity(ctx, clsName, found.method.name, derived, argsRange.len as i64, found.method.is_static, modId, nid) {
+            return null;
+        }
+        retTy := resolveRuntimeMethodReturnType(ctx, clsIdx, found.entry.modId, found.entry.scopeId, found.method) ?? {
+            if !ctx.hasErr() { ctx.setErrAt(modId, nid, concat("unresolved return type on '", concat(clsName, concat(".", concat(found.method.name, "'"))))); }
+            return null;
+        };
+        send := ObjcSend{ sel = derived.sel, retTy = retTy, args = List(u32).withCapacity(argsRange.len as i64) };
+        if !lowerRuntimeArgs(ctx, clsIdx, found.entry, found.method, argsRange, modId, callNid, false, *send.args, divergedOut) {
+            send.args.deinit();
+            return null;
+        }
+        return send;
+    }
+
     lowerRuntimeMethodCall :: (
         ctx: *sema_ctx.SemaCtx,
         clsIdx: u32,
@@ -1822,23 +1857,12 @@ sema_ffi :: scope {
         owner : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[found.ownerClsIdx];
 
         if cls.runtime == .objc_class or cls.runtime == .objc_protocol {
-            derived := deriveObjcSelector(found.method, argsRange.len);
-            if !checkObjcSelectorArity(ctx, cls.name, found.method.name, derived, argsRange.len as i64, false, modId, nid) {
-                return null;
-            }
-            retTy := resolveRuntimeMethodReturnType(ctx, clsIdx, found.entry.modId, found.entry.scopeId, found.method) ?? {
-                if !ctx.hasErr() { ctx.setErrAt(modId, nid, concat("unresolved return type on '", concat(cls.name, concat(".", concat(methodName, "'"))))); }
-                return null;
-            };
-            argRefs := List(u32).withCapacity(argsRange.len as i64);
-            defer argRefs.deinit();
             divOpt : ?sema_ctx.ExprVal = null;
-            if !lowerRuntimeArgs(ctx, clsIdx, found.entry, found.method, argsRange, modId, callNid, false, *argRefs, *divOpt) {
-                return divOpt;
-            }
-            selRef := loadObjcSelectorSlot(ctx, derived.sel);
-            res := ctx.builder.objcMsgSend(retTy, recvVal.ref, selRef, argRefs.items);
-            return sema_ctx.ExprVal{ ref = res, ty = retTy };
+            send := lowerObjcSend(ctx, clsIdx, found, argsRange, modId, nid, callNid, *divOpt) ?? return divOpt;
+            defer send.args.deinit();
+            selRef := loadObjcSelectorSlot(ctx, send.sel);
+            res := ctx.builder.objcMsgSend(send.retTy, recvVal.ref, selRef, send.args.items);
+            return sema_ctx.ExprVal{ ref = res, ty = send.retTy };
         }
 
         if cls.runtime != .jni_class and cls.runtime != .jni_interface {
@@ -1922,30 +1946,19 @@ sema_ffi :: scope {
         cls : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[clsIdx];
 
         if cls.runtime == .objc_class or cls.runtime == .objc_protocol {
-            derived := deriveObjcSelector(found.method, argsRange.len);
-            if !checkObjcSelectorArity(ctx, cls.name, found.method.name, derived, argsRange.len as i64, true, modId, nid) {
-                return null;
-            }
-            retTy := resolveRuntimeMethodReturnType(ctx, clsIdx, found.entry.modId, found.entry.scopeId, found.method) ?? {
-                if !ctx.hasErr() { ctx.setErrAt(modId, nid, concat("unresolved return type on '", concat(cls.name, concat(".", concat(found.method.name, "'"))))); }
-                return null;
-            };
-            argRefs := List(u32).withCapacity(argsRange.len as i64);
-            defer argRefs.deinit();
             divOpt : ?sema_ctx.ExprVal = null;
-            if !lowerRuntimeArgs(ctx, clsIdx, found.entry, found.method, argsRange, modId, callNid, false, *argRefs, *divOpt) {
-                return divOpt;
-            }
+            send := lowerObjcSend(ctx, clsIdx, found, argsRange, modId, nid, callNid, *divOpt) ?? return divOpt;
+            defer send.args.deinit();
             vptrTy := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
             clsSlotGid := internObjcClassObject(ctx, cls.runtimePath);
             clsSlotPtr := ctx.builder.globalAddr(ctx.irMod.types.pointerTo(vptrTy), clsSlotGid);
             clsObj := ctx.builder.load(vptrTy, clsSlotPtr);
             if !cls.isExtern and cls.runtime == .objc_class and argsRange.len == 0 and slice.equal(found.method.name, "alloc") {
-                return sema_objc_class.lowerDefinedAllocCall(ctx, clsIdx, clsObj, retTy, modId, nid);
+                return sema_objc_class.lowerDefinedAllocCall(ctx, clsIdx, clsObj, send.retTy, modId, nid);
             }
-            selRef := loadObjcSelectorSlot(ctx, derived.sel);
-            res := ctx.builder.objcMsgSend(retTy, clsObj, selRef, argRefs.items);
-            return sema_ctx.ExprVal{ ref = res, ty = retTy };
+            selRef := loadObjcSelectorSlot(ctx, send.sel);
+            res := ctx.builder.objcMsgSend(send.retTy, clsObj, selRef, send.args.items);
+            return sema_ctx.ExprVal{ ref = res, ty = send.retTy };
         }
 
         if cls.runtime != .jni_class and cls.runtime != .jni_interface {
@@ -2025,35 +2038,33 @@ sema_ffi :: scope {
         return sema_ctx.ExprVal{ ref = res, ty = retTy };
     }
 
-    private findSuperMethod :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32, methodName: string) -> ?FoundRuntimeMethod {
-        if mIdx := ctx.fnState.currentRuntimeMethodIdx {
-            mMod := ctx.fnState.currentRuntimeMethodMod;
-            em := ctx.treeOf(mMod).runtimeMethods.items[mIdx];
-            if slice.equal(em.name, methodName) {
-                return FoundRuntimeMethod{
-                    ownerClsIdx = clsIdx,
-                    entry = sema_ctx.RuntimeMethodEntry{ modId = mMod, scopeId = ctx.fnState.scopeId, methodIdx = mIdx },
-                    method = em,
-                };
-            }
+    private methodOfFrame :: (ctx: *sema_ctx.SemaCtx, frame: sema_ctx.RuntimeMethodFrame) -> ast.RuntimeMethodDecl {
+        return ctx.treeOf(frame.entry.modId).runtimeMethods.items[frame.entry.methodIdx];
+    }
+
+    // The declaration that types `super.methodName(…)` in the method that `frame` names. A base
+    // need not declare a method that the class overrides: the override then types the call.
+    private findSuperMethod :: (ctx: *sema_ctx.SemaCtx, frame: sema_ctx.RuntimeMethodFrame, methodName: string) -> ?FoundRuntimeMethod {
+        own := methodOfFrame(ctx, frame);
+        ownDecl : ?FoundRuntimeMethod = null;
+        if slice.equal(own.name, methodName) {
+            ownDecl = FoundRuntimeMethod{ ownerClsIdx = frame.clsIdx, entry = frame.entry, method = own };
         }
-        cls : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[clsIdx];
-        pIdx := cls.superClass ?? return null;
-        parent : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[pIdx];
-        mi : i64 = 0;
-        while mi < parent.methods.len {
-            pe := parent.methods.items[mi];
-            pmd := ctx.treeOf(pe.modId).runtimeMethods.items[pe.methodIdx];
-            if slice.equal(pmd.name, methodName) {
-                return FoundRuntimeMethod{
-                    ownerClsIdx = pIdx,
-                    entry = pe,
-                    method = pmd,
-                };
-            }
-            mi += 1;
+        cls : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[frame.clsIdx];
+        superIdx := cls.superClass ?? return ownDecl;
+        // A Java override can name the types of its descriptor, and the base then does not have them.
+        if cls.runtime == .jni_class and ownDecl != null { return ownDecl; }
+        inherited := if own.is_static then findRuntimeClassMethod(ctx, superIdx, methodName) else findRuntimeMethodInChain(ctx, superIdx, methodName);
+        if found := inherited {
+            if found.method.is_static == own.is_static { return found; }
         }
-        return null;
+        return ownDecl;
+    }
+
+    inferSuperCallType :: (ctx: *sema_ctx.SemaCtx, methodName: string) -> ?u32 {
+        frame := ctx.fnState.runtimeMethod ?? return null;
+        found := findSuperMethod(ctx, frame, methodName) ?? return null;
+        return resolveRuntimeMethodReturnType(ctx, frame.clsIdx, found.entry.modId, found.entry.scopeId, found.method);
     }
 
     lowerSuperCall :: (
@@ -2063,19 +2074,59 @@ sema_ffi :: scope {
         modId: u32,
         nid: ast.NodeId,
     ) -> ?sema_ctx.ExprVal {
-        clsIdx := ctx.fnState.currentRuntimeClass ?? {
-            ctx.setErrAt(modId, nid, "'super' is only valid inside a `@JniClass` method body");
+        frame := ctx.fnState.runtimeMethod ?? {
+            ctx.setErrAt(modId, nid, "'super' is only valid in the body of a method of an `@ObjcClass` or a `@JniClass`");
             return null;
         };
-        cls : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[clsIdx];
+        if ctx.ffi.classes.items[frame.clsIdx].runtime == .objc_class {
+            return lowerObjcSuperCall(ctx, frame, methodName, argsRange, modId, nid);
+        }
+        return lowerJniSuperCall(ctx, frame, methodName, argsRange, modId, nid);
+    }
+
+    private lowerObjcSuperCall :: (
+        ctx: *sema_ctx.SemaCtx,
+        frame: sema_ctx.RuntimeMethodFrame,
+        methodName: string,
+        argsRange: ast.SliceRange,
+        modId: u32,
+        nid: ast.NodeId,
+    ) -> ?sema_ctx.ExprVal {
+        cls : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[frame.clsIdx];
+        superIdx := cls.superClass ?? {
+            ctx.setErrAt(modId, nid, concat("'", concat(cls.name, "' has no base class for `super` to name: add `extends = …`")));
+            return null;
+        };
+        found := findSuperMethod(ctx, frame, methodName) ?? {
+            kind := if methodOfFrame(ctx, frame).is_static then "class method" else "instance method";
+            ctx.setErrAt(modId, nid, concat("no ", concat(kind, concat(" '", concat(methodName, concat("' for `super` on '", concat(ctx.ffi.classes.items[superIdx].name, "' (or any `extends =` ancestor)")))))));
+            return null;
+        };
+        divOpt : ?sema_ctx.ExprVal = null;
+        send := lowerObjcSend(ctx, frame.clsIdx, found, argsRange, modId, nid, nid, *divOpt) ?? return divOpt;
+        defer send.args.deinit();
+        res := sema_objc_class.emitSuperSend(ctx, frame, methodOfFrame(ctx, frame).is_static, send.retTy, send.sel, send.args.items);
+        return sema_ctx.ExprVal{ ref = res, ty = send.retTy };
+    }
+
+    private lowerJniSuperCall :: (
+        ctx: *sema_ctx.SemaCtx,
+        frame: sema_ctx.RuntimeMethodFrame,
+        methodName: string,
+        argsRange: ast.SliceRange,
+        modId: u32,
+        nid: ast.NodeId,
+    ) -> ?sema_ctx.ExprVal {
+        cls : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[frame.clsIdx];
         parentPath := if cls.isMain then "android/app/Activity" else "java/lang/Object";
         if pIdx := cls.superClass { parentPath = ctx.ffi.classes.items[pIdx].runtimePath; }
-        declaring := findSuperMethod(ctx, clsIdx, methodName) ?? {
+        declaring := findSuperMethod(ctx, frame, methodName) ?? {
             ctx.setErrAt(modId, nid, concat("no method '", concat(methodName, concat("' found for `super.", concat(methodName, "(...)` — declare the parent class via `@JniClass(…) @extern()` to make cross-method super calls available")))));
             return null;
         };
+        selfPath := if declaring.ownerClsIdx == frame.clsIdx then parentPath else ctx.ffi.classes.items[declaring.ownerClsIdx].runtimePath;
         descStr := "";
-        match deriveJniMethodDescriptor(ctx, declaring.entry.modId, declaring.entry.scopeId, parentPath, declaring.method, false) {
+        match deriveJniMethodDescriptor(ctx, declaring.entry.modId, declaring.entry.scopeId, selfPath, declaring.method, false) {
             case .ok: |d| { descStr = d; }
             case .err: |e| {
                 ctx.setErrAt(modId, nid, concat("super-call descriptor derivation failed for '", concat(parentPath, concat(".", concat(methodName, concat("': ", e))))));
@@ -2086,17 +2137,7 @@ sema_ffi :: scope {
             ctx.setErrAt(modId, nid, concat("`super.", concat(methodName, "(...)` requires context.jni")));
             return null;
         };
-        selfLv := ctx.lookupLocal("self") ?? {
-            ctx.setErrAt(modId, nid, "'super' requires an enclosing instance method receiver");
-            return null;
-        };
-        selfRef : u32 = 0;
-        if p := selfLv.ptrRef {
-            selfRef = ctx.builder.load(selfLv.ty?!, p);
-        } else {
-            selfRef = selfLv.valRef?!;
-        }
-        retTy := resolveRuntimeMethodReturnType(ctx, declaring.ownerClsIdx, declaring.entry.modId, declaring.entry.scopeId, declaring.method) ?? {
+        retTy := resolveRuntimeMethodReturnType(ctx, frame.clsIdx, declaring.entry.modId, declaring.entry.scopeId, declaring.method) ?? {
             if !ctx.hasErr() { ctx.setErrAt(modId, nid, concat("unresolved return type on `super.", concat(methodName, "`"))); }
             return null;
         };
@@ -2109,7 +2150,7 @@ sema_ffi :: scope {
         nameRef := ctx.builder.constString(ir_types.TYPE_STRING, methodName);
         sigRef := ctx.builder.constString(ir_types.TYPE_STRING, descStr);
         cpSid := ctx.irMod.types.internString(parentPath);
-        res := ctx.builder.jniMsgSend(retTy, envRef, nameRef, sigRef, argRefs.items, .nonvirtual, selfRef, cpSid, null);
+        res := ctx.builder.jniMsgSend(retTy, envRef, nameRef, sigRef, argRefs.items, .nonvirtual, frame.receiver, cpSid, null);
         return sema_ctx.ExprVal{ ref = res, ty = retTy };
     }
 
@@ -2252,9 +2293,7 @@ sema_ffi :: scope {
             retTy = retTy,
             hasImplicitCtx = false,
             subst = sema_ctx.TypeSubst{ selfType = cls.tid },
-            currentRuntimeClass = clsIdx,
-            currentRuntimeMethodMod = entry.modId,
-            currentRuntimeMethodIdx = entry.methodIdx,
+            runtimeMethod = sema_ctx.RuntimeMethodFrame{ clsIdx = clsIdx, entry = entry, receiver = 1 },
             declPath = sema_site.buildDeclPath(ctx, entry.modId, entry.scopeId, concat(cls.name, concat(".", md.name))),
             declNodeId = bodyNode,
         };

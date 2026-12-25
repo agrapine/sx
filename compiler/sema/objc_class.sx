@@ -556,6 +556,38 @@ sema_objc_class :: scope {
         return tid;
     }
 
+    // The address of an `objc_super` that names `receiver` and `cls`.
+    private emitObjcSuper :: (ctx: *sema_ctx.SemaCtx, receiver: u32, cls: u32) -> u32 {
+        pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
+        pPVoid := ctx.irMod.types.pointerTo(pVoid);
+        superTy := ensureObjcSuperStructType(ctx);
+        superPtr := ctx.builder.alloca(superTy);
+        ctx.builder.store(ctx.builder.structGep(pPVoid, superPtr, 0, superTy), receiver, pVoid);
+        ctx.builder.store(ctx.builder.structGep(pPVoid, superPtr, 1, superTy), cls, pVoid);
+        return superPtr;
+    }
+
+    private emitDefinedClassLoad :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32) -> u32 {
+        pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
+        slot := ctx.ffi.classes.items[clsIdx].classSlotGid?!;
+        return ctx.builder.load(pVoid, ctx.builder.globalAddr(ctx.irMod.types.pointerTo(pVoid), slot));
+    }
+
+    // Sends `sel` from the method that `frame` names to the method of its base class.
+    emitSuperSend :: (ctx: *sema_ctx.SemaCtx, frame: sema_ctx.RuntimeMethodFrame, isClassMethod: bool, retTy: u32, sel: string, args: []u32) -> u32 {
+        pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
+        cls := emitDefinedClassLoad(ctx, frame.clsIdx);
+        if isClassMethod {
+            // The class methods of a class are the methods of its metaclass.
+            p1 : [1]u32 = .[ pVoid ];
+            getClassFid := ensureCRuntimeDecl(ctx, "object_getClass", p1[0..1], pVoid);
+            clsArgs : [1]u32 = .[ cls ];
+            cls = ctx.builder.call(pVoid, getClassFid, clsArgs[0..1]);
+        }
+        superPtr := emitObjcSuper(ctx, frame.receiver, cls);
+        return ctx.builder.objcMsgSendSuper(retTy, superPtr, sema_ffi.loadObjcSelectorSlot(ctx, sel), args);
+    }
+
     emitGetStatePtr :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32, objRef: u32) -> ?u32 {
         pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
         ivarGid := ctx.ffi.classes.items[clsIdx].stateIvarGid ?? return null;
@@ -632,12 +664,7 @@ sema_objc_class :: scope {
         ogcArgs : [1]u32 = .[ parentCls ];
         parentMeta := ctx.builder.call(pVoid, objGetClassFid, ogcArgs[0..1]);
 
-        superTy := ensureObjcSuperStructType(ctx);
-        superAlloca := ctx.builder.alloca(superTy);
-        recvGep := ctx.builder.structGep(pPVoid, superAlloca, 0, superTy);
-        ctx.builder.store(recvGep, clsRef, pVoid);
-        sclsGep := ctx.builder.structGep(pPVoid, superAlloca, 1, superTy);
-        ctx.builder.store(sclsGep, parentMeta, pVoid);
+        superPtr := emitObjcSuper(ctx, clsRef, parentMeta);
 
         selRegFid := ensureCRuntimeDecl(ctx, "sel_registerName", p1[0..1], pVoid);
         selStr := ctx.builder.constString(pVoid, "alloc");
@@ -645,7 +672,7 @@ sema_objc_class :: scope {
         selAlloc := ctx.builder.call(pVoid, selRegFid, selArgs[0..1]);
 
         sendSuperFid := ensureCRuntimeDecl(ctx, "objc_msgSendSuper", p2[0..2], pVoid);
-        sendArgs : [2]u32 = .[ superAlloca, selAlloc ];
+        sendArgs : [2]u32 = .[ superPtr, selAlloc ];
         instance := ctx.builder.call(pVoid, sendSuperFid, sendArgs[0..2]);
 
         stateTy := ensureStateStructType(ctx, clsIdx) ?? return null;
@@ -788,30 +815,9 @@ sema_objc_class :: scope {
     }
 
     private emitSuperDealloc :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32, selfRef: u32) {
-        pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
-        pPVoid := ctx.irMod.types.pointerTo(pVoid);
-        superTy := ensureObjcSuperStructType(ctx);
-        superAlloca := ctx.builder.alloca(superTy);
-
-        recvGep := ctx.builder.structGep(pPVoid, superAlloca, 0, superTy);
-        ctx.builder.store(recvGep, selfRef, pVoid);
-
-        clsSlotGid := ctx.ffi.classes.items[clsIdx].classSlotGid ?? return;
-        clsAddr := ctx.builder.globalAddr(pPVoid, clsSlotGid);
-        clsVal := ctx.builder.load(pVoid, clsAddr);
-        clsGep := ctx.builder.structGep(pPVoid, superAlloca, 1, superTy);
-        ctx.builder.store(clsGep, clsVal, pVoid);
-
-        p1 : [1]u32 = .[ pVoid ];
-        p2 : [2]u32 = .[ pVoid, pVoid ];
-        selRegFid := ensureCRuntimeDecl(ctx, "sel_registerName", p1[0..1], pVoid);
-        selStr := ctx.builder.constString(pVoid, "dealloc");
-        selArgs : [1]u32 = .[ selStr ];
-        selDealloc := ctx.builder.call(pVoid, selRegFid, selArgs[0..1]);
-
-        sendSuper2Fid := ensureCRuntimeDecl(ctx, "objc_msgSendSuper2", p2[0..2], ir_types.TYPE_VOID);
-        sendArgs : [2]u32 = .[ superAlloca, selDealloc ];
-        _ = ctx.builder.call(ir_types.TYPE_VOID, sendSuper2Fid, sendArgs[0..2]);
+        superPtr := emitObjcSuper(ctx, selfRef, emitDefinedClassLoad(ctx, clsIdx));
+        noArgs : [0]u32 = .[];
+        _ = ctx.builder.objcMsgSendSuper(ir_types.TYPE_VOID, superPtr, sema_ffi.loadObjcSelectorSlot(ctx, "dealloc"), noArgs[0..0]);
     }
 
     private emitDeallocImp :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32) -> ?u32 {
@@ -978,6 +984,12 @@ sema_objc_class :: scope {
                 ty = ctx.irMod.types.pointerTo(ctxTy),
             });
         }
+        receiver := bodyParams.len as u32;
+        // The body of a class method takes the class that got the message, which `super` sends to.
+        if md.is_static {
+            bodyParams.append(sir.ParamRec{ name = ctx.irMod.types.internString("__cls"), ty = pVoid });
+        }
+        firstDeclared := bodyParams.len;
 
         paramTys := List(u32).withCapacity(md.params.len as i64);
         defer paramTys.deinit();
@@ -1027,9 +1039,7 @@ sema_objc_class :: scope {
             hasImplicitCtx = hasCtx,
             ctxPtrRef = if hasCtx then 0 as u32 else null,
             subst = sema_ctx.TypeSubst{ selfType = clsTid },
-            currentRuntimeClass = clsIdx,
-            currentRuntimeMethodMod = entry.modId,
-            currentRuntimeMethodIdx = entry.methodIdx,
+            runtimeMethod = sema_ctx.RuntimeMethodFrame{ clsIdx = clsIdx, entry = entry, receiver = receiver },
             declPath = sema_site.buildDeclPath(ctx, entry.modId, entry.scopeId, bodyNameBuf.items),
             declNodeId = bodyNode,
         };
@@ -1039,8 +1049,7 @@ sema_objc_class :: scope {
         ctx.builder.switchToBlock(entryBlk);
         ctx.pushScope();
 
-        paramStart : i64 = if hasCtx then 1 else 0;
-        bi := paramStart;
+        bi := firstDeclared;
         while bi < bodyParams.len {
             p := bodyParams.items[bi];
             slot := ctx.builder.alloca(p.ty);
@@ -1137,11 +1146,8 @@ sema_objc_class :: scope {
             };
             callArgs.append(ctxSlot);
         }
-        if !md.is_static {
-            selfTy := paramTys.items[0];
-            recvArg := if selfTy == pVoid then 0 as u32 else ctx.builder.conv(.bitcast, 0, pVoid, selfTy);
-            callArgs.append(recvArg);
-        }
+        selfTy := if md.is_static then pVoid else paramTys.items[0];
+        callArgs.append(if selfTy == pVoid then 0 as u32 else ctx.builder.conv(.bitcast, 0, pVoid, selfTy));
         ip : u32 = 2;
         while (ip as i64) < impParams.len {
             callArgs.append(ip);
