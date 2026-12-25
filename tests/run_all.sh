@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# --fast checks the host compiler. --quick also checks the corpus.
-# The default adds device and debugger checks.
+# --fast checks the host compiler. --quick also checks the examples that the
+# change can reach, which are all of them when it touches the compiler.
+# The default checks every example, and adds device and debugger checks.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -66,10 +67,18 @@ check "test CLI" bash tests/sx_test_cli.sh
 check "library" "$SX_BIN" test --no-cache library
 
 if [[ $mode == --quick || $mode == --all ]]; then
-    check "editor examples" python3 tests/selfhost_lsp.py Corpus
+    check "example choice" python3 tests/example_reach.py --self-test
+    part=()
+    if [[ $mode == --quick ]]; then
+        python3 tests/example_reach.py --list "$work/examples"
+        [[ ! -e "$work/examples" ]] || part=(--list "$work/examples")
+    fi
+    if (( ${#part[@]} == 0 )); then
+        check "editor examples" python3 tests/selfhost_lsp.py Corpus
+    fi
     report=${SX_CORPUS_REPORT:-$work/corpus.json}
     check "example snapshots" python3 tests/selfhost_corpus_parity.py \
-        --candidate "$SX_BIN" --report "$report" --jobs "${SX_JOBS:-8}"
+        --candidate "$SX_BIN" --report "$report" --jobs "${SX_JOBS:-8}" ${part[@]+"${part[@]}"}
 fi
 
 if [[ $mode == --all ]]; then

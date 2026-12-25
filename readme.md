@@ -124,7 +124,10 @@ absolute checkout path in place of `$PWD`. Remove any earlier
 Standalone test scripts use `bin/sx` unless you set `SX_BIN`.
 `bash tests/run_all.sh --fast` builds SX and checks the compiler, tools and
 library. It uses the two seed variables if set. Use `--quick` to include
-the example snapshots. Some examples request `--self-contained` and need
+the snapshots of the examples that your change since `origin/master` can
+reach. Those are all examples when the change reaches the compiler, or when
+a changed file has no rule in `tests/example_reach.py`. Use `--all` to check
+every example. Some examples request `--self-contained` and need
 an external Zig linker. Put `zig` on `PATH` for those checks. Setting
 `SX_ZIG` also selects Zig for ordinary host links. Set `SX_CORPUS_REPORT`
 to keep the JSON results.
