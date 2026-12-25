@@ -1,0 +1,162 @@
+// iOS-only: a UIKitPlatform app raises the keyboard, turns to landscape and
+// back with the keyboard up, hides it, turns to landscape, and raises it
+// there. An app that starts in landscape takes the last step alone.
+//
+// The app reads its bottom safe inset in each frame. A step ends once the
+// inset is what UIKit's own keyboard view covers of the app's view, or the
+// safe area with the keyboard down. Through the step, the inset lies between
+// the inset before the step and the inset after it. UIKit brings the keys to
+// their height from a little under or over it as it turns them, so a turn
+// with the keyboard up may pass either inset by TURN_SLACK of it. The app
+// prints each step and exits 0 when all of them pass.
+//
+// tests/ios_keyboard.sh runs the app on an iPhone simulator.
+
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/process.sx";
+@import "modules/ffi/objc.sx";
+@import "modules/ffi/objc_block.sx";
+@import "modules/ffi/quartzcore.sx";
+@import "modules/build.sx";
+@import "modules/std/math.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/fluent.sx";
+@import "modules/ui/input.sx";
+@import "modules/platform/api.sx";
+@import "modules/platform/types.sx";
+@import "modules/platform/uikit.sx";
+@import "modules/platform/uikit_app.sx";
+
+@framework "UIKit";
+@framework "QuartzCore";
+
+// A step is over once this many frames in a row have the inset it ends at,
+// and fails after this many seconds.
+SETTLED_FRAMES :: 10;
+STEP_SECONDS :: 10.0;
+TURN_SLACK :: 0.125;
+
+Act :: enum { raise; hide; toLandscape; toPortrait; }
+
+STEPS : [6]Act : .[.raise, .toLandscape, .toPortrait, .hide, .toLandscape, .raise];
+
+gPlat : *UIKitPlatform = null;
+gSession : *TextInputSession = null;
+// The step the app is in, null until its first frame, and the insets of the
+// step's frames.
+gStep : ?i64 = null;
+gInsets : List(f32) = .{};
+gBefore : f32 = 0.0;
+gStarted : f64 = 0.0;
+gKeyboardUp : bool = false;
+gFailed : bool = false;
+
+fail :: (why: string) {
+    print("{}\n", why);
+    gFailed = true;
+}
+
+finish :: () {
+    print("{}\n", if gFailed then "keyboard: failed" else "keyboard: ok");
+    c.exit(if gFailed then 1 else 0);
+}
+
+turn :: (mask: u64) {
+    prefs := UIWindowSceneGeometryPreferencesIOS.alloc().initWithInterfaceOrientations(mask);
+    refused := blockCreate(|failure: *void|_{} { fail((failure as *NSError).localizedDescription().UTF8String()[0..]); });
+    gPlat.window?!.windowScene().requestGeometryUpdateWithPreferences_errorHandler(prefs, refused);
+    blockRelease(refused);
+    prefs.release();
+}
+
+start :: (step: i64, before: f32) {
+    gStep = step;
+    gInsets.len = 0;
+    gBefore = before;
+    gStarted = CACurrentMediaTime();
+    match STEPS[step] {
+        case .raise: { gKeyboardUp = true; gPlat.focusSession(gSession); gPlat.showKeyboard(.{}); }
+        case .hide: { gKeyboardUp = false; gPlat.hideKeyboard(); }
+        case .toLandscape: turn(UI_ORIENTATION_MASK_LANDSCAPE);
+        case .toPortrait: turn(UI_ORIENTATION_MASK_PORTRAIT);
+    }
+}
+
+// Whether the window has the shape the step gives it.
+turned :: (act: Act, fc: FrameContext) -> bool {
+    match act {
+        case .toLandscape: fc.viewportW > fc.viewportH;
+        case .toPortrait: fc.viewportW < fc.viewportH;
+        else: true;
+    }
+}
+
+// The inset the step ends at, null while UIKit shows no keyboard that is to
+// be up.
+goal :: () -> ?f32 {
+    if !gKeyboardUp { return gPlat.safeBottom; }
+    keys := gPlat.keyboardView() ?? return null;
+    covered := (gPlat.glView?!.bounds().size.height - keys.layer().frame().origin.y) as f32;
+    if covered > gPlat.safeBottom then covered else null
+}
+
+judge :: (act: Act, after: f32) {
+    print("{}: inset {} to {} in {} frames\n", act, gBefore, after, gInsets.len);
+    low := math.min(gBefore, after);
+    high := math.max(gBefore, after);
+    if gKeyboardUp and act != .raise {
+        low = low * (1.0 - TURN_SLACK);
+        high = high * (1.0 + TURN_SLACK);
+    }
+    for inset, i in gInsets.items, 0.. {
+        if inset < low or inset > high {
+            print("frame {}: the inset {} is not between {} and {}\n", i, inset, low, high);
+            gFailed = true;
+        }
+    }
+}
+
+frame :: () {
+    if gPlat.inBackground { return; }
+    fc := gPlat.beginFrame();
+    defer gPlat.endFrame();
+    if fc.pixelW <= 0 { return; }
+    gPlat.sampleKeyboard();
+    inset := gPlat.safeInsets().bottom;
+
+    step := gStep ?? {
+        start(if fc.viewportW > fc.viewportH then STEPS.len - 1 else 0, inset);
+        return;
+    };
+    act := STEPS[step];
+    gInsets.append(inset);
+    if end := goal() {
+        settled : i64 = 0;
+        if turned(act, fc) and gPlat.sizeTransitions.len == 0 {
+            while settled < gInsets.len and gInsets.items[gInsets.len - 1 - settled] == end { settled += 1; }
+        }
+        if settled >= SETTLED_FRAMES {
+            judge(act, end);
+            if step + 1 == STEPS.len { finish(); }
+            start(step + 1, end);
+            return;
+        }
+    }
+    if CACurrentMediaTime() - gStarted > STEP_SECONDS {
+        print("{}: inset {} of {} by {}, keyboard {}\n", act, inset, fc.viewportW, fc.viewportH, goal());
+        fail("the step does not end");
+        finish();
+    }
+}
+
+main :: () -> i32 {
+    inline if @host.os != .ios { return 0; }
+
+    gPlat = mem.make(context.allocator, UIKitPlatform{});
+    if !gPlat.init("Sx Keyboard", 0, 0) { return 1; }
+    queue := mem.make(context.allocator, fluent.InputQueue.init());
+    gSession = mem.make(context.allocator, fluent.TextInputSession.init(queue));
+    uikitAppRun(gPlat, frame);
+    0
+}
