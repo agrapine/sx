@@ -6,9 +6,11 @@
 - Files: `c/kb/kb_text_shape.h` (the full upstream single-header,
   ~30k lines), `c/kb_text_shape_impl.c` (defines
   `KB_TEXT_SHAPE_IMPLEMENTATION`, includes it, and exports
-  `kbts_sx_BidirectionalClass`, `kbts_sx_UnicodeFlags` and
-  `kbts_sx_MirrorCodepoint` over the header's static Unicode tables for
-  modules/ui/bidi.sx), and
+  `kbts_sx_BidirectionalClass`, `kbts_sx_UnicodeFlags`,
+  `kbts_sx_MirrorCodepoint` and `kbts_sx_JoiningType` over the header's
+  static Unicode tables, and `kbts_sx_MarkGraphemes` over its
+  segmentation, for modules/ui/bidi.sx, modules/ui/grapheme.sx and
+  modules/ui/paragraph.sx), and
   `c/kbts_api.h` — a hand-curated MINIMAL declaration header carrying
   only the bound surface, so decl synthesis never parses the full
   upstream header.
@@ -24,15 +26,19 @@ and glyphs are opaque pointers on the sx side
 `examples/1627-vendor-kbts-shape-context.sx` pins context + font
 creation in the sx suite).
 
-`c/kb/kb_text_shape.h` differs from upstream in one place:
+`c/kb/kb_text_shape.h` differs from upstream in two places.
 `kbts_LoadFont` reads a table of a font that lies before the font's
 table directory. The fonts of a collection after the first share
 tables with the first, as in the CJK collections of Android, and
 upstream reads none of those tables.
 `examples/ui/a-font-of-a-collection-sets-text-in-the-tables-it-shares-with-the-font-before-it.sx`
-pins it.
+pins it. `kbts_GraphemeBreakTransition` keeps an emoji sequence of three
+or more emoji in one grapheme cluster, and follows UAX #29 after a
+conjunct linker: upstream breaks such a sequence after its second emoji,
+drops what follows a linker, and takes a linker with no consonant before
+it for one with a consonant. modules/ui/text.test.sx pins it.
 
 To upgrade: replace `c/kb/kb_text_shape.h` with a newer upstream copy,
-keep the change above where upstream has none of its own,
+keep the changes above where upstream has none of its own,
 extend `c/kbts_api.h` if the bound surface grows, update this file,
 and rebuild (the object cache keys on source bytes).
