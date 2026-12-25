@@ -900,13 +900,8 @@ On an `AndroidPlatform`, the file picker is `ACTION_OPEN_DOCUMENT`, and `pickPho
 **Dictation** — on a `Platform`, on iOS, Android and macOS. `dictate(session)` dictates what the user says into the `TextInputSession` of a text field or an editor, through the system speech recognition and the microphone:
 
 ```sx
-<<<<<<< HEAD
-button("Dictate", mem.closure(|| { platform.dictate(draft) catch { note.say("This host does not dictate."); }; }));
-button("Stop", mem.closure(|| { platform.stopDictation(); }));
-=======
-ui.button("Dictate", || { plat.dictate(draft); });
-ui.button("Stop", || { plat.stopDictation(); });
->>>>>>> 801eda2ba (Give each view one box that dots set)
+ui.button("Dictate", || { platform.dictate(draft) catch { note.say("This host does not dictate."); }; });
+ui.button("Stop", || { platform.stopDictation(); });
 ```
 
 The first dictation asks the user to let the app recognize speech and hear the microphone, with the reasons the build gives in `@BuildOptions.speechRecognitionUsage` and `microphoneUsage`, which the Info.plist states. An app that asks without them is stopped. While the microphone hears, each transcription shows as the session's marked run, and the final one is committed at the caret. A space separates the dictated text from the text on each side where neither has one. `stopDictation()` stops the microphone, and the last words land when the recognizer gives its final text. `cancelDictation()` ends the dictation at once and keeps the text that shows. A keyboard edit of the session ends the dictation first, with what it heard, and the microphone stops as `stopDictation()` stops it when the system shows none of the app: as the UIKit scene enters the background, or as the Android Activity stops. Each dictation ends with one `PlatformEvent.dictationEnded`: `.done`, `.denied`, `.unavailable` where the user's language has no recognizer now or the device has no microphone, or `.failed` with the reason of the system. The session stays until then.
