@@ -12,8 +12,15 @@
 inline if @host.os == .macos {
     @import "modules/platform/sdl_macos.sx";
     @import "modules/ffi/objc.sx";
+    @import "modules/ffi/objc_block.sx";
+    @import "modules/ffi/avfaudio.sx";
     @import "modules/ffi/quartzcore.sx";
     @import "modules/ffi/appkit.sx";
+    @import "modules/platform/apple_dictation.sx";
+    @import "modules/platform/apple_speech.sx";
+    @import "modules/platform/macos_voiceover.sx";
+    @import "modules/ui/regions.sx";
+    @import "modules/ui/web.sx";
 }
 
 @test("browser notification scripts encode text as JSON strings and manage timers") {
@@ -41,9 +48,9 @@ inline if @host.os == .macos {
 }
 
 @test("SDL host queues pushTokenFailed and skips notifications outside an app bundle") {
-    plat := SdlPlatform{};
     tracker := mem.TrackingAllocator.init();
     push .{ allocator = tracker } {
+        plat := SdlPlatform{};
         plat.notify(.{ id = "match-42", title = "Your move", body = "Ana played e4" });
         plat.cancelNotification("match-42");
         plat.registerForPush();
@@ -403,6 +410,11 @@ fakeSdl :: scope {
     fakeFrequency :: () -> u64 @export("SDL_GetPerformanceFrequency") { 1 }
     fakeSwap :: (window: *void) -> bool @export("SDL_GL_SwapWindow") { true }
     fakeTextInputActive :: (window: *void) -> bool @export("SDL_TextInputActive") { false }
+    fakeCreateProperties :: () -> u32 @export("SDL_CreateProperties") { 1 }
+    fakeDestroyProperties :: (props: u32) @export("SDL_DestroyProperties") {}
+    fakeSetNumber :: (props: u32, name: [*:0]u8, value: i64) -> bool @export("SDL_SetNumberProperty") { true }
+    fakeSetBoolean :: (props: u32, name: [*:0]u8, value: bool) -> bool @export("SDL_SetBooleanProperty") { true }
+    fakeStartTextInput :: (window: *void, props: u32) -> bool @export("SDL_StartTextInputWithProperties") { true }
     fakeMouseState :: (x: ?*f32, y: ?*f32) -> u32 @export("SDL_GetMouseState") { 0 }
     gTheme : SDL_SystemTheme = .unknown;
     fakeSystemTheme :: () -> SDL_SystemTheme @export("SDL_GetSystemTheme") { gTheme }
@@ -413,7 +425,12 @@ fakeSdl :: scope {
     }
     fakeSetHitTest :: (window: *void, hit: ?*void, data: ?*void) -> bool @export("SDL_SetWindowHitTest") { true }
     fakeWindowProperties :: (window: *void) -> u32 @export("SDL_GetWindowProperties") { 0 }
-    fakePointerProperty :: (props: u32, name: [*:0]u8, fallback: ?*void) -> ?*void @export("SDL_GetPointerProperty") { fallback }
+    // The window of the system's that SDL's is.
+    gSystemWindow : ?*void = null;
+    fakePointerProperty :: (props: u32, name: [*:0]u8, fallback: ?*void) -> ?*void @export("SDL_GetPointerProperty") {
+        if window := gSystemWindow { return window; }
+        fallback
+    }
 
     platform :: () -> SdlPlatform {
         gWindow = START;
@@ -801,6 +818,16 @@ inline if @host.os == .macos {
     }
 }
 
+@test("SDL picks photos in the file dialog, which lists the extensions of the image types") {
+    plat := fakeSdl.platform();
+    (*plat as Platform).pickPhotos(true);
+    dialog := fakeSdl.gPicker?! as *SdlHandover;
+    defer dialog.free();
+    images := sdlFilterPattern(.["image/*"])?!;
+    defer context.allocator.free(images);
+    try test.expectEqual(dialog.filter?!.pattern[0..], images);
+}
+
 inline if @host.os == .macos {
     // A content view with a web view over its right half, and the scroll
     // events that CoreGraphics makes over each. No device takes part.
@@ -901,5 +928,318 @@ inline if @host.os == .macos {
         sdlMacScrollTest.report(*plat, *out, content, "a gesture begins on the web view", 500.0, -7, sdlMacScrollTest.BEGAN, 0);
         sdlMacScrollTest.report(*plat, *out, content, "its momentum goes on over the content", -500.0, -5, 0, sdlMacScrollTest.MOMENTUM_CHANGED);
         try out.expect("expected/sdl_macos_scroll_over_a_web_view.txt");
+    }
+}
+
+inline if @host.os == .macos {
+    // Views that take the keyboard in a window of 400 by 300 points that never
+    // shows, with the content on the right and a web view over the left half.
+    sdlMacKeyboardTest :: scope {
+        Window :: @ObjcClass("NSWindow", extends = NSWindow) @extern() {
+            initWithContentRect_styleMask_backing_defer :: (self: *Self, rect: CGRect, style: u64, backing: u64, later: BOOL) -> *Window;
+        }
+
+        rect :: (w: f64, h: f64) -> CGRect => .{ origin = .{ x = 0.0, y = 0.0 }, size = .{ width = w, height = h } };
+
+        SxKeysPage :: @ObjcClass("SxKeysPage", extends = NSView) @export() {
+            acceptsFirstResponder :: (self: *Self) -> BOOL { 1 }
+        }
+
+        Range :: struct { location: u64; length: u64; }
+
+        // The view that SDL takes text through while the user types text.
+        SxKeysText :: @ObjcClass("SxKeysText", extends = NSView) @export() {
+            acceptsFirstResponder :: (self: *Self) -> BOOL { 1 }
+            insertText_replacementRange :: (self: *Self, text: *void, range: Range) {}
+        }
+
+        Page :: struct { view: *NSView; }
+
+        impl WebPage for Page {
+            webState :: (self: *Page) -> WebState => .{};
+            loadHtml :: (self: *Page, html: string) {}
+            loadUrl :: (self: *Page, source: string) -> bool => false;
+            post :: (self: *Page, message: string) {}
+            received :: (self: *Page) -> []string => .[];
+            takeSnapshot :: (self: *Page) {}
+            snapshot :: (self: *Page) -> ?*Bitmap => null;
+            hostView :: (self: *Page) -> ?*void => self.view;
+            close :: (self: *Page) { self.view.removeFromSuperview(); }
+        }
+
+        // SDL reports a key, and says what of it reaches the app and what has
+        // the keyboard.
+        types :: (g: *test.Golden, plat: *SdlPlatform, says: string) {
+            fakeSdl.gQueued = .keyDown(SDL_KeyData{ timestamp = 1, windowId = 1, key = .escape });
+            read := false;
+            for e in plat.pollEvents() {
+                match e {
+                    case .input: |input| {
+                        match input {
+                            case .keyDown: |_| { read = true; }
+                            else: {}
+                        }
+                    }
+                    else: {}
+                }
+            }
+            name := class_getName(object_getClass(sdlMacWindow(plat.window).firstResponder())) as [*:0]u8;
+            g.print("{}: a key {} the app, and {} has the keyboard\n", says, if read then "reaches" else "does not reach", name[0..]);
+        }
+    }
+
+    @test("an SDL window on macOS gives VoiceOver what a frame says, and the next batch what VoiceOver presses") {
+        pool := objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+        NSApplication.sharedApplication();
+        window := sdlMacKeyboardTest.Window.alloc().initWithContentRect_styleMask_backing_defer(sdlMacKeyboardTest.rect(400.0, 300.0), 0, 2, 1);
+        fakeSdl.gSystemWindow = window;
+        plat := fakeSdl.platform();
+        defer {
+            fakeSdl.gSystemWindow = null;
+            plat.macContent.deinit();
+            plat.events.deinit();
+            plat.raised.deinit();
+            window.release();
+        }
+        platform : Platform = *plat;
+        spoken : [1]SpokenRegion = .[.{ frame = Frame.make(0.0, 0.0, 100.0, 20.0), what = .button("Add one"), hit = 7 }];
+        try platform.publishSpoken(.{ spoken = spoken[..] });
+
+        elements := window.contentView().accessibilityChildren()?!;
+        try test.expectEqual(elements.count(), 1);
+        try test.expect((elements.objectAtIndex(0) as *SxMacSpokenElement).accessibilityPerformPress() != 0);
+        pressed : ?u64 = null;
+        for e in plat.pollEvents() {
+            match e {
+                case .input: |input| {
+                    match input {
+                        case .activate: |a| { pressed = a.element; }
+                        else: {}
+                    }
+                }
+                else: {}
+            }
+        }
+        try test.expect(pressed == 7);
+    }
+
+    @test("a web view over the content of an SDL window on macOS keeps the keys it has, until the user presses the content or the web view goes") {
+        g := test.Golden.init();
+        defer g.deinit();
+        fakeSdl.gOut = *g;
+        pool := objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+        NSApplication.sharedApplication();
+        window := sdlMacKeyboardTest.Window.alloc().initWithContentRect_styleMask_backing_defer(sdlMacKeyboardTest.rect(400.0, 300.0), 0, 2, 1);
+        text := sdlMacKeyboardTest.SxKeysText.alloc().initWithFrame(sdlMacKeyboardTest.rect(0.0, 0.0));
+        window.contentView().addSubview(text);
+        fakeSdl.gSystemWindow = window;
+        plat := fakeSdl.platform();
+        platform : Platform = *plat;
+        page := sdlMacKeyboardTest.Page{ view = sdlMacKeyboardTest.SxKeysPage.alloc().initWithFrame(sdlMacKeyboardTest.rect(1.0, 1.0)) };
+        defer {
+            fakeSdl.gSystemWindow = null;
+            plat.macContent.deinit();
+            plat.events.deinit();
+            page.view.release();
+            text.release();
+            window.release();
+        }
+        half := Frame.make(0.0, 0.0, 200.0, 300.0);
+        regions : [1]WebRegion = .[.{ page = *page, frame = half, size = half.size, clip = half }];
+
+        try platform.placeWebPages(regions[..]);
+        sdlMacKeyboardTest.types(*g, *plat, "a frame places the page");
+        window.makeFirstResponder(page.view);
+        sdlMacKeyboardTest.types(*g, *plat, "the user presses the page");
+        fakeSdl.gQueued = .mouseButtonDown(SDL_MouseButtonData{ timestamp = 1, windowId = 1, x = 300.0, y = 100.0 });
+        _ = plat.pollEvents();
+        sdlMacKeyboardTest.types(*g, *plat, "the user presses the content");
+        window.makeFirstResponder(page.view);
+        platform.showKeyboard(.{});
+        sdlMacKeyboardTest.types(*g, *plat, "the app shows its keyboard for a field");
+        window.makeFirstResponder(page.view);
+        try platform.placeWebPages(.[]);
+        sdlMacKeyboardTest.types(*g, *plat, "a frame hides the page that has the keyboard");
+        try platform.placeWebPages(regions[..]);
+        window.makeFirstResponder(page.view);
+        text.removeFromSuperview();
+        fakeSdl.gQueued = .mouseButtonDown(SDL_MouseButtonData{ timestamp = 1, windowId = 1, x = 300.0, y = 100.0 });
+        _ = plat.pollEvents();
+        sdlMacKeyboardTest.types(*g, *plat, "the user presses the content while no field takes text");
+        try g.expect("expected/sdl_macos_web_keyboard.txt");
+    }
+}
+
+inline if @host.os == .macos {
+    // The system's leave to recognize speech and to hear the microphone, its
+    // recognizer and its audio engine, for an app in a bundle. The first ask
+    // for each leave waits for the answer of the user.
+    sdlMacSpeech :: scope {
+        gBundled := false;
+        fakeBundleIdentifier :: (bundle: *void) -> ?*void @export("CFBundleGetIdentifier") {
+            if gBundled then nsstring("co.example.notes") as *void else null
+        }
+
+        CFRunLoopRunInMode :: (mode: *void, seconds: f64, returnAfterSourceHandled: u8) -> i32 @extern();
+        kCFRunLoopDefaultMode : *void @extern();
+
+        gOut : *test.Golden = null;
+        gRecognizes : i64 = SF_SPEECH_NOT_DETERMINED;
+        gHears : i64 = AV_CAPTURE_NOT_DETERMINED;
+        gAsk : ?*Block = null;
+        gResults : ?*Block = null;
+
+        // The parts of the system in one, and a result and its transcription.
+        SxSpeechSystem :: @ObjcClass("SxSpeechSystem", extends = NSObject) @export() {
+            text: ?*void;
+            final: BOOL;
+
+            authorizationStatus :: (self: *Self) -> i64 { gRecognizes }
+            requestAuthorization :: (self: *Self, handler: *void) {
+                gOut.line("  the system asks to let the app recognize speech");
+                gAsk = _Block_copy(handler) as *Block;
+            }
+            authorizationStatusForMediaType :: (self: *Self, media: *void) -> i64 { gHears }
+            requestAccessForMediaType_completionHandler :: (self: *Self, media: *void, handler: *void) {
+                gOut.line("  the system asks to let the app hear the microphone");
+                gAsk = _Block_copy(handler) as *Block;
+            }
+
+            isAvailable :: (self: *Self) -> BOOL { 1 }
+            supportsOnDeviceRecognition :: (self: *Self) -> BOOL { 1 }
+            recognitionTaskWithRequest_resultHandler :: (self: *Self, request: *void, handler: *void) -> *void {
+                if h := gResults { _Block_release(h); }
+                gResults = _Block_copy(handler) as *Block;
+                self
+            }
+            cancel :: (self: *Self) { gOut.line("  the recognizer cancels"); }
+
+            inputNode :: (self: *Self) -> *void { self }
+            outputFormatForBus :: (self: *Self, bus: u64) -> *void { self }
+            sampleRate :: (self: *Self) -> f64 { 48000.0 }
+            channelCount :: (self: *Self) -> u32 { 1 }
+            installTapOnBus_bufferSize_format_block :: (self: *Self, bus: u64, frames: u32, format: *void, block: *void) {}
+            removeTapOnBus :: (self: *Self, bus: u64) {}
+            prepare :: (self: *Self) {}
+            startAndReturnError :: (self: *Self, failure: ?*void) -> BOOL {
+                gOut.line("  the microphone hears");
+                1
+            }
+            stop :: (self: *Self) { gOut.line("  the microphone stops"); }
+
+            bestTranscription :: (self: *Self) -> *void { self }
+            formattedString :: (self: *Self) -> ?*void { self.text }
+            isFinal :: (self: *Self) -> BOOL { self.final }
+        }
+
+        // The answer of the user, which the host takes on the main queue.
+        answers :: (code: i64) {
+            ask := gAsk?!;
+            gAsk = null;
+            answer := ask.invoke as (*Block, i64) -> void @abi(.c);
+            answer(ask, code);
+            _Block_release(ask);
+            for 0..5 { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, 0); }
+        }
+
+        hears :: (system: *SxSpeechSystem, text: string, final: bool) {
+            system.text = nsstring(text);
+            system.final = (if final then 1 else 0) as BOOL;
+            results := gResults?!;
+            reach := results.invoke as (*Block, ?*void, ?*void) -> void @abi(.c);
+            reach(results, system, null);
+        }
+
+        show :: (plat: *SdlPlatform, field: *TextInputSession) {
+            batch := plat.pollEvents();
+            gOut.print("  the field reads \"{}[{}]\", and the batch holds", field.committedText(), field.markedText());
+            for e in batch {
+                match e {
+                    case .dictationEnded: |how| { gOut.print(" .dictationEnded({})", how); }
+                    case .input: |input| {
+                        match input {
+                            case .text: |t| { gOut.print(" .text(\"{}\")", t.text); }
+                            else: {}
+                        }
+                    }
+                    else: {}
+                }
+            }
+            gOut.write("\n");
+        }
+    }
+
+    @test("an SDL app on macOS dictates into its field from a handler of a frame, until the final text or what the user types") {
+        g := test.Golden.init();
+        defer g.deinit();
+        fakeSdl.gOut = *g;
+        sdlMacSpeech.gOut = *g;
+        sdlMacSpeech.gBundled = true;
+        defer { sdlMacSpeech.gBundled = false; }
+        pool := objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+        system := sdlMacSpeech.SxSpeechSystem.alloc().init();
+        plat := fakeSdl.platform();
+        plat.macContent.speech.authority = system as *void as *SpeechAuthority;
+        plat.macContent.speech.recognizer = (system as *NSObject).retain() as *SFSpeechRecognizer;
+        plat.macContent.speech.audioEngine = (system as *NSObject).retain() as *AVAudioEngine;
+        plat.macContent.speech.microphone = system as *void as *MicrophoneAuthority;
+        platform : Platform = *plat;
+        queue := InputQueue.init();
+        field := TextInputSession.init(*queue);
+        field.fieldFrame = Frame.make(20.0, 40.0, 300.0, 30.0);
+        platform.focusSession(*field);
+        // What a handler of a frame allocates goes with the frame, and the
+        // dictation does not.
+        frame := mem.TrackingAllocator.init();
+
+        g.line("the user taps the microphone for the first time:");
+        push .{ allocator = frame } { try platform.dictate(*field); }
+        try test.expectEqual(frame.leakCount(), 0);
+        sdlMacSpeech.answers(SF_SPEECH_AUTHORIZED);
+        sdlMacSpeech.answers(1);
+        sdlMacSpeech.gRecognizes = SF_SPEECH_AUTHORIZED;
+        sdlMacSpeech.gHears = AV_CAPTURE_AUTHORIZED;
+        try test.expect(platform.dictates(*field) == true);
+        sdlMacSpeech.hears(system, "Buy", false);
+        sdlMacSpeech.show(*plat, *field);
+        sdlMacSpeech.hears(system, "Buy milk", true);
+        sdlMacSpeech.show(*plat, *field);
+
+        g.line("the user types while a dictation goes:");
+        try platform.dictate(*field);
+        sdlMacSpeech.hears(system, "and bread", false);
+        fakeSdl.gQueued = .textInput(.{ timestamp = 1, windowId = 1, text = "!" });
+        sdlMacSpeech.show(*plat, *field);
+        sdlMacSpeech.show(*plat, *field);
+
+        g.line("the user does not let the app hear the microphone:");
+        sdlMacSpeech.gHears = 2;
+        try platform.dictate(*field);
+        sdlMacSpeech.show(*plat, *field);
+
+        plat.shutdown();
+        field.deinit();
+        queue.deinit();
+        system.release();
+        try g.expect("expected/sdl_macos_dictation.txt");
+    }
+}
+
+inline if @host.os == .macos {
+    @test("a web page that a handler of an SDL frame on macOS opens outlives the frame") {
+        pool := objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+        plat := fakeSdl.platform();
+        platform : Platform = *plat;
+        frame := mem.TrackingAllocator.init();
+        push .{ allocator = frame } {
+            page := try platform.openWebPage(.{ width = 100.0, height = 50.0 }, "");
+            defer page.close();
+            try test.expect(page.hostView() != null);
+            try test.expectEqual(frame.leakCount(), 0);
+        }
     }
 }
