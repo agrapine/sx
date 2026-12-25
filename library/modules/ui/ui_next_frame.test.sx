@@ -1,0 +1,277 @@
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/test.sx";
+@import "modules/ui.sx";
+
+uiNextFrameTest :: scope {
+    MS :: 1_000_000;
+
+    arena : mem.Arena = ---;
+    reports : ui.InputQueue = ---;
+    note : ui.TextInputSession = ---;
+    toasts : ui.ToastQueue = ---;
+    pages : ui.Nav(i64) = ---;
+    place : ui.ScrollPosition = ---;
+    camera : ui.Camera = ---;
+    clip : Clip = .{};
+    on : bool = false;
+    busy : bool = false;
+    open : bool = false;
+    asked : ?i64 = null;
+
+    // A player whose picture never comes, for the bar that shows its time.
+    Clip :: struct { state: ui.MediaState = .{ phase = .ready, duration = 60.0 }; began: i64 = 0; }
+
+    impl ui.MediaPlayer for Clip {
+        mediaState :: (self: *Clip) -> ui.MediaState {
+            s := self.state;
+            if s.playing { s.time = (context.uiFrameNs - self.began) as f64 / 1_000_000_000.0; }
+            s
+        }
+        play     :: (self: *Clip) { self.began = context.uiFrameNs; self.state.playing = true; }
+        pause    :: (self: *Clip) { self.state.playing = false; }
+        seek     :: (self: *Clip, seconds: f64) {}
+        setMuted :: (self: *Clip, muted: bool) {}
+        videoFrame :: (self: *Clip) -> ?*ui.Bitmap => null;
+    }
+
+    Stage :: struct {
+        root: *ui.UiRoot;
+        loop: *ui.FrameLoop;
+        clock: i64 = 1_000 * MS;
+        // The frames since `open`.
+        frames: i64 = 0;
+
+        open :: (page: () -> ui.View) -> *Stage {
+            arena = mem.Arena.init(65536);
+            push .{ allocator = arena } {
+                reports = ui.InputQueue.init();
+                note = ui.TextInputSession.init(*reports);
+                toasts = ui.ToastQueue.init(context.allocator);
+                pages = ui.Nav(i64).init(1);
+                place = .{};
+                camera = .{};
+                clip = .{};
+                on = false;
+                busy = false;
+                open = false;
+                asked = null;
+                root := context.allocator.make(ui.UiRoot.init(ui.Size{ width = 300.0, height = 300.0 }, context.allocator));
+                s := context.allocator.make(Stage{ root = root, loop = context.allocator.make(ui.FrameLoop.init(root, page)) });
+                s.frame(0);
+                return s;
+            }
+        }
+
+        close :: (self: *Stage) { arena.deinit(); }
+
+        frame :: (self: *Stage, later: i64) {
+            self.clock += later;
+            self.frames += 1;
+            self.loop.frame(self.clock);
+        }
+
+        send :: (self: *Stage, e: ui.InputEvent) {
+            self.root.queue.push(e);
+            self.frame(16 * MS);
+        }
+
+        pointer :: (self: *Stage, x: f32, y: f32, kind: ui.PointerKind = .touch) -> ui.PointerEvent =>
+            .{ header = .{ timeNs = self.clock }, pointer = .{ value = if kind == .touch then 2 else 1 }, kind = kind, button = .primary, position = .{ x = x, y = y } };
+
+        tap :: (self: *Stage, x: f32, y: f32) {
+            p := self.pointer(x, y);
+            self.root.queue.push(.pointerDown(p));
+            self.send(.pointerUp(p));
+        }
+
+        // The middle of the text `words`.
+        at :: (self: *Stage, words: string) -> ui.Point {
+            p : ?ui.Point = null;
+            for n in self.root.snapshot.scene.nodes { if n.type == .text and n.text == words { p = .{ x = n.frame.midX(), y = n.frame.midY() }; } }
+            p?!
+        }
+
+        // What shows, but for what no one sees.
+        picture :: (self: *Stage) -> string {
+            sb := StringBuilder.init(arena);
+            for n in self.root.snapshot.scene.nodes {
+                test.printTo(sb, "{} {} {} {} {} {} {} {}\n", n.type, n.frame, n.text, n.fill, n.stroke, n.strokeWidth, n.opacity, n.scaling);
+            }
+            sb.finish()
+        }
+
+        // Runs the frames that the page asks for, until it asks for none, and tests
+        // that it shows nothing new in between. Answers how many it ran.
+        settle :: (self: *Stage) -> (i64, !test.TestError) {
+            from := self.frames;
+            while true {
+                match self.root.nextFrame() {
+                    case .now: self.frame(16 * MS);
+                    case .at: |ns| {
+                        shows := self.picture();
+                        self.frame(ns - self.clock - 1);
+                        try test.expectEqual(self.picture(), shows);
+                        // A frame in between does not forget what comes.
+                        try test.expect(self.root.nextFrame() == .at(ns));
+                        self.frame(1);
+                    }
+                    case .never: {
+                        shows := self.picture();
+                        self.frame(10_000 * MS);
+                        try test.expectEqual(self.picture(), shows);
+                        try test.expect(self.root.nextFrame() == .never);
+                        return self.frames - from - 1;
+                    }
+                }
+                if self.frames - from > 2000 { try test.fail("the page never rests"); }
+            }
+            0
+        }
+    }
+}
+
+@test("a page at rest asks for no frame, and one that the user or the app changed for those that it needs") {
+    s := uiNextFrameTest.Stage.open(|| -> ui.View {
+        ui.vstack(4) {
+            ui.toggle(*uiNextFrameTest.on, "Alerts");
+            ui.button("Save", || {}).tooltip("Saves the page");
+            ui.text("Row").contextMenu() { ui.menuItem("Copy"); };
+            ui.textField(*uiNextFrameTest.note);
+            ui.mediaControls(uiNextFrameTest.clip);
+        }.dialog(*uiNextFrameTest.open) { ui.button("Done", || {}); }.toasts(*uiNextFrameTest.toasts)
+    });
+    defer s.close();
+    try test.expect((try s.settle()) <= 1);
+
+    s.tap(20.0, 20.0);
+    try test.expect(uiNextFrameTest.on);
+    try test.expect((try s.settle()) > 5);
+
+    // A pointer that comes to rest on the button, and its tooltip.
+    save := s.at("Save");
+    s.send(.pointerHover(s.pointer(save.x, save.y, .mouse)));
+    try test.expect((try s.settle()) <= 4);
+    try test.expectEqual(s.root.overlays.shown.len, 1);
+    s.send(.pointerLeave(.{ timeNs = s.clock }));
+    _ = try s.settle();
+
+    uiNextFrameTest.toasts.post("Saved");
+    s.frame(16 * uiNextFrameTest.MS);
+    try test.expectEqual(s.root.overlays.shown.len, 1);
+    try test.expect((try s.settle()) <= 3);
+    try test.expectEqual(s.root.overlays.shown.len, 0);
+
+    // A touch that holds on the row opens its menu.
+    row := s.at("Row");
+    s.send(.pointerDown(s.pointer(row.x, row.y)));
+    _ = try s.settle();
+    try test.expectEqual(s.root.overlays.shown.len, 1);
+    s.send(.pointerUp(s.pointer(row.x, row.y)));
+    s.send(.keyDown(.{ logical = .escape }));
+    _ = try s.settle();
+
+    // The focus that an overlay takes and gives back shows.
+    uiNextFrameTest.open = true;
+    s.send(.keyDown(.{ logical = .tab }));
+    _ = try s.settle();
+    s.send(.keyDown(.{ logical = .escape }));
+    _ = try s.settle();
+}
+
+@test("a spinner asks for its next step alone, and the bar of a player for the times that it counts") {
+    s := uiNextFrameTest.Stage.open(|| -> ui.View {
+        ui.vstack(4) {
+            if uiNextFrameTest.busy { ui.spinner("Loading"); }
+            ui.mediaControls(uiNextFrameTest.clip);
+        }
+    });
+    defer s.close();
+    uiNextFrameTest.busy = true;
+    s.frame(0);
+    from := s.frames;
+    start := s.clock;
+    while s.clock - start < 1_000 * uiNextFrameTest.MS {
+        match s.root.nextFrame() {
+            case .at: |ns| { shows := s.picture(); s.frame(ns - s.clock - 1); try test.expectEqual(s.picture(), shows); s.frame(1); }
+            else: try test.fail("a spinner turns by itself");
+        }
+    }
+    try test.expectEqual((s.frames - from) / 2, 8);
+
+    uiNextFrameTest.busy = false;
+    uiNextFrameTest.clip.state.playing = true;
+    uiNextFrameTest.clip.began = s.clock;
+    s.frame(0);
+    match s.root.nextFrame() {
+        case .at: |ns| { try test.expect(ns - s.clock > 50 * uiNextFrameTest.MS and ns - s.clock <= 1_000 * uiNextFrameTest.MS); }
+        else: try test.fail("the time of a player counts by itself");
+    }
+}
+
+@test("a page that slides in, a list that coasts and a map that zooms rest once they stand") {
+    s := uiNextFrameTest.Stage.open(|| -> ui.View {
+        ui.router(*uiNextFrameTest.pages, |page: i64| -> ui.View {
+            if page == 2 { return ui.draw(|g| { g.through(*uiNextFrameTest.camera); g.text("map", .{ x = 20.0, y = 20.0 }, 12); }).moves(*uiNextFrameTest.camera); }
+            ui.scroll(y = *uiNextFrameTest.place) { for i in 0..40 { ui.text(format("row {}", i)).size(height = 40); } }
+        })
+    });
+    defer s.close();
+    try test.expect((try s.settle()) <= 2);
+    s.send(.pointerDown(s.pointer(100.0, 250.0)));
+    for i in 1..6 { s.send(.pointerMove(s.pointer(100.0, 250.0 - i as f32 * 20.0))); }
+    s.send(.pointerUp(s.pointer(100.0, 150.0)));
+    try test.expect((try s.settle()) > 10);
+
+    uiNextFrameTest.pages.push(2);
+    s.frame(16 * uiNextFrameTest.MS);
+    try test.expect((try s.settle()) > 10);
+    s.send(.scroll(.{ position = .{ x = 100.0, y = 100.0 }, phase = .step, delta = .{ x = 0.0, y = 3.0 } }));
+    try test.expect((try s.settle()) <= 2);
+}
+
+@test("a build, a render and a handler ask for a frame at a time, and the first of them counts") {
+    s := uiNextFrameTest.Stage.open(|| -> ui.View {
+        if t := uiNextFrameTest.asked { ui.frameAt(t + 5); ui.frameAt(t); ui.frameAt(t + 9); }
+        ui.button("Later", || { uiNextFrameTest.asked = context.uiFrameNs + 1_000 * uiNextFrameTest.MS; })
+    });
+    defer s.close();
+    _ = try s.settle();
+    s.tap(20.0, 20.0);
+    try test.expect(s.root.nextFrame() == .at(uiNextFrameTest.asked?!));
+    s.root.queue.push(.pointerLeave(.{ timeNs = s.clock }));
+    try test.expect(s.root.nextFrame() == .now);
+}
+
+// The rows of the page move under a mouse that stands still.
+@test("a row that comes under a pointer at rest lights up, and one with a tooltip shows it") {
+    lit := uiNextFrameTest.Stage.open(|| -> ui.View {
+        ui.vstack() {
+            if uiNextFrameTest.busy { ui.text("new").size(height = 40); }
+            for i in 0..3 {
+                id := ui.id("row", i);
+                ui.text(format("row {}", i)).size(height = 40).wide().fill(if ui.isHovered(id) then ui.COLOR_BLUE else ui.COLOR_GRAY).onTap(|| {}, id = id);
+            }
+        }
+    });
+    lit.send(.pointerHover(lit.pointer(20.0, 60.0, .mouse)));
+    _ = try lit.settle();
+    uiNextFrameTest.busy = true;
+    lit.frame(16 * uiNextFrameTest.MS);
+    try test.expect((try lit.settle()) >= 1);
+    lit.close();
+
+    tips := uiNextFrameTest.Stage.open(|| -> ui.View {
+        ui.vstack() {
+            if uiNextFrameTest.busy { ui.text("new").size(height = 40); }
+            ui.text("row").size(height = 40).wide().tooltip("A row");
+        }
+    });
+    defer tips.close();
+    tips.send(.pointerHover(tips.pointer(20.0, 60.0, .mouse)));
+    _ = try tips.settle();
+    uiNextFrameTest.busy = true;
+    tips.frame(16 * uiNextFrameTest.MS);
+    _ = try tips.settle();
+    try test.expectEqual(tips.root.overlays.shown.len, 1);
+}
