@@ -1,3 +1,4 @@
+@import "modules/std/atomic.sx";
 @import "modules/std/c.sx";
 @import "modules/std/core.sx";
 @import "modules/std/list.sx";
@@ -146,6 +147,10 @@ SdlPlatform :: struct {
     signals: ?SdlSignals = null;
     // Whether the app ever rested.
     rests: bool = false;
+    // How often the app was woken, from any thread, and the count as the last frame
+    // `within` began.
+    wakes: atomic.Atomic(u64) = .{ value = 0 };
+    seenWakes: u64 = 0;
     // The session of the focused field, and the box the IME's candidates last
     // went beside; null with no field.
     session: ?*TextInputSession = null;
@@ -315,9 +320,20 @@ SdlPlatform :: struct {
     frameWithin :: (self: *SdlPlatform) {
         if !self.hasFrameClosure or self.inFrame { return; }
         self.within = true;
+        self.seenWakes = self.wakes.load(.acquire);
         fn := self.frameClosure;
         fn();
         self.within = false;
+        // The rest that this loop runs in began before the frame, and does not know
+        // when the next one is due.
+        self.endWait();
+    }
+
+    // Ends SDL's wait for an event, from any thread.
+    endWait :: (self: *SdlPlatform) {
+        event : SDL_Event = .none;
+        (*event as *void as *SDL_UserEvent).* = .{ type = self.wakeType ?? return, timestamp = 0, windowId = 0, code = 0, data1 = null, data2 = null };
+        SDL_PushEvent(*event);
     }
 
     // The edit a key-down makes while text input is on joins the batch after
@@ -970,7 +986,11 @@ impl Platform for SdlPlatform {
             if r := normalizeFrameRate(self.frameRate) { due = math.max(d, self.frameStart + (1_000_000_000.0 / r.preferred) as i64); }
         }
         if self.lifecycle.unseen() { due = null; }
-        inline if @host.os == .macos { self.macRest.ring(if d := due { d - now } else { null }); }
+        inline if @host.os == .macos {
+            self.macRest.ring(if d := due { d - now } else { null });
+            // A wake that came while the frame ran set the alarm before this did.
+            if self.within and self.wakes.load(.acquire) != self.seenWakes { self.macRest.ring(0); }
+        }
         if self.within or !self.running or self.raised.len > 0 { return; }
         inline if @host.os != .wasm {
             if d := due {
@@ -982,9 +1002,8 @@ impl Platform for SdlPlatform {
     }
 
     wake :: (self: *SdlPlatform) {
-        event : SDL_Event = .none;
-        (*event as *void as *SDL_UserEvent).* = .{ type = self.wakeType ?? return, timestamp = 0, windowId = 0, code = 0, data1 = null, data2 = null };
-        SDL_PushEvent(*event);
+        _ = self.wakes.fetchAdd(1, .acqRel);
+        self.endWait();
         inline if @host.os == .macos { self.macRest.ring(0); }
     }
 
