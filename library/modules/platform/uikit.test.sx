@@ -1,4 +1,5 @@
 @import "modules/std.sx";
+@import "modules/std/math.sx";
 @import "modules/std/mem.sx";
 @import "modules/std/test.sx";
 inline if @host.os == .macos {
@@ -442,6 +443,10 @@ inline if @host.os == .macos {
             plat.keyboardWillMove(CGRect{ origin = .{ x = 0.0, y = 508.0 }, size = .{ width = 390.0, height = 336.0 } }, 0.5, 7);
         }
 
+        keyboardGoes :: (plat: *UIKitPlatform) {
+            plat.keyboardWillMove(CGRect{ origin = .{ x = 0.0, y = 844.0 }, size = .{ width = 390.0, height = 336.0 } }, 0.5, 7);
+        }
+
         showRates :: (g: *test.Golden, link: *SxStandInLink) {
             g.print("  the display link runs at range {}: {} to {} frames a second, at {}\n", link.ranges, link.minimum as i64, link.maximum as i64, link.preferred as i64);
         }
@@ -492,12 +497,23 @@ inline if @host.os == .macos {
             superview :: (self: *Self) -> *void { self.container }
         }
 
-        // The keys' layer at the frame `at`, and its presentation layer,
-        // `live`, or the layer itself where that is null.
+        // The keys' layer at the frame `at`, its presentation layer, `live`,
+        // or the layer itself where that is null, whether it faded out, and
+        // its animations, null for none.
         SxStandInKeyboardLayer :: @ObjcClass("SxStandInKeyboardLayer", extends = NSObject) @export() {
             y: f64;
             at: CGRect;
             live: *void;
+            faded: bool;
+            moves: ?*NSMutableDictionary;
+
+            opacity :: (self: *Self) -> f32 { if self.faded then 0.0 else 1.0 }
+
+            animationKeys :: (self: *Self) -> ?*void {
+                moves := self.moves ?? return null;
+                moves.allKeys()
+            }
+            animationForKey :: (self: *Self, key: *void) -> *void { self.moves?!.objectForKey(key) }
 
             presentationLayer :: (self: *Self) -> *void { if self.live == null { return self; } self.live }
             frame :: (self: *Self) -> CGRect { self.at }
@@ -506,6 +522,14 @@ inline if @host.os == .macos {
                 self.y = bounds.origin.y;
                 gLifeOut.print("  the keyboard's layer takes the bounds origin y {}\n", self.y);
             }
+        }
+
+        // An animation of the keys' position, which starts at `begin`, or 0
+        // before the transaction that adds it commits.
+        SxStandInKeyboardMove :: @ObjcClass("SxStandInKeyboardMove", extends = NSObject) @export() {
+            begin: f64;
+
+            beginTime :: (self: *Self) -> f64 { self.begin }
         }
 
         SxStandInNote :: @ObjcClass("SxStandInNote", extends = NSObject) @export() {
@@ -520,8 +544,10 @@ inline if @host.os == .macos {
             host
         }
 
-        // The keys at the bottom of the view, upright and in landscape.
+        // The keys at the bottom of the view, upright, under the view, and in
+        // landscape.
         KEYS_UPRIGHT : CGRect : .{ origin = .{ x = 0.0, y = 508.0 }, size = .{ width = 390.0, height = 336.0 } };
+        KEYS_HIDDEN : CGRect : .{ origin = .{ x = 0.0, y = 844.0 }, size = .{ width = 390.0, height = 336.0 } };
         KEYS_TURNED : CGRect : .{ origin = .{ x = 0.0, y = 181.0 }, size = .{ width = 844.0, height = 209.0 } };
 
         keyboardLayer :: (at: CGRect) -> *SxStandInKeyboardLayer {
@@ -529,6 +555,29 @@ inline if @host.os == .macos {
             layer.at = at;
             layer
         }
+
+        // Adds the animation of a move under the key UIKit gives it.
+        addMove :: (keys: *SxStandInKeyboardLayer, key: string, begin: f64) -> *SxStandInKeyboardMove {
+            move := SxStandInKeyboardMove.alloc().init();
+            move.begin = begin;
+            moves := keys.moves ?? NSMutableDictionary.dictionary();
+            moves.setObject_forKey(move, nsstring(key));
+            keys.moves = moves;
+            move
+        }
+
+        keysOf :: (window: *UISxStandInRemoteKeyboardWindow) -> *SxStandInKeyboardLayer =>
+            ((window.held as *UISxStandInInputSetContainerView).held as *UISxStandInInputSetHostView).held;
+
+        // The inset of the frame that shows at `at`.
+        insetAt :: (plat: *UIKitPlatform, at: f64) -> f32 {
+            plat.lastTargetTs = at;
+            plat.sampleKeyboard();
+            plat.safeInsets().bottom
+        }
+
+        // What the keyboard, 336 points high, covers `t` seconds into a rise.
+        risen :: (t: f64) -> f32 => 336.0 * kbSpringAt(t) as f32;
 
         keyboardWindow :: () -> *UISxStandInRemoteKeyboardWindow {
             container := UISxStandInInputSetContainerView.alloc().init();
@@ -1185,7 +1234,7 @@ inline if @host.os == .macos {
             g.line("Core Animation displays the layer");
             plat.metalLayerDisplay();
             g.line("the keyboard moves");
-            uikitTest.keyboardRises(*plat);
+            uikitTest.keyboardGoes(*plat);
 
             animation.release();
             try g.expect("expected/uikit_metal_scene_activity.txt");
@@ -1338,6 +1387,183 @@ inline if @host.os == .macos {
             keys.live = uikitTest.keyboardLayer(uikitTest.KEYS_TURNED);
             plat.sampleKeyboard();
             try test.expectEqual(plat.safeInsets().bottom, 209.0);
+        }
+    }
+}
+
+@test("UIKit host moves the inset with the keyboard from the time Core Animation starts it, not from the time UIKit tells of the move") {
+    inline if @host.os != .macos {
+        try test.skip("UIKit ObjC stand-in tests run on macOS");
+    } else {
+        arena := mem.Arena.init(64 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            window := uikitTest.keyboardWindow();
+            keys := uikitTest.keysOf(window);
+            keys.at = uikitTest.KEYS_HIDDEN;
+            plat : UIKitPlatform = .{
+                glView = uikitTest.sceneView() as *void as *UIView,
+                kbWindow = window as *void as *UIWindow,
+                safeBottom = 34.0,
+            };
+            told := CACurrentMediaTime();
+            try test.expectEqual(uikitTest.insetAt(*plat, told), 34.0);
+            keys.live = uikitTest.keyboardLayer(uikitTest.KEYS_HIDDEN);
+            keys.at = uikitTest.KEYS_UPRIGHT;
+            uikitTest.keyboardRises(*plat);
+            move := uikitTest.addMove(keys, "position", 0.0);
+            try test.expectEqual(uikitTest.insetAt(*plat, told), 34.0);
+
+            begin := told + 0.25;
+            move.begin = begin;
+            try test.expectEqual(uikitTest.insetAt(*plat, begin), 34.0);
+            for ms in .[16, 50, 120, 250, 400] {
+                t := ms as f64 / 1000.0;
+                up := kbSpringAt(t) as f32;
+                try test.expectApproxEqual(uikitTest.insetAt(*plat, begin + t), 34.0 + (336.0 - 34.0) * up, 0.01);
+            }
+            try test.expectEqual(uikitTest.insetAt(*plat, begin + 0.5), 336.0);
+        }
+    }
+}
+
+@test("UIKit host turns the inset with a keyboard that goes while it still rises, from the time Core Animation starts the second move") {
+    inline if @host.os != .macos {
+        try test.skip("UIKit ObjC stand-in tests run on macOS");
+    } else {
+        arena := mem.Arena.init(64 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            window := uikitTest.keyboardWindow();
+            keys := uikitTest.keysOf(window);
+            keys.live = uikitTest.keyboardLayer(uikitTest.KEYS_HIDDEN);
+            plat : UIKitPlatform = .{
+                glView = uikitTest.sceneView() as *void as *UIView,
+                kbWindow = window as *void as *UIWindow,
+            };
+            uikitTest.keyboardRises(*plat);
+            rise := CACurrentMediaTime();
+            uikitTest.addMove(keys, "position", rise);
+            try test.expectApproxEqual(uikitTest.insetAt(*plat, rise + 0.06), uikitTest.risen(0.06), 0.01);
+
+            // UIKit adds the second move over the first, which still runs.
+            keys.at = uikitTest.KEYS_HIDDEN;
+            uikitTest.keyboardGoes(*plat);
+            go := rise + 0.1;
+            try test.expectApproxEqual(uikitTest.insetAt(*plat, go), uikitTest.risen(0.1), 0.01);
+            uikitTest.addMove(keys, "position-2", go);
+            for ms in .[0, 30, 90, 200] {
+                t := ms as f64 / 1000.0;
+                both := uikitTest.risen(0.1 + t) - uikitTest.risen(t);
+                try test.expectApproxEqual(uikitTest.insetAt(*plat, go + t), both, 0.02);
+            }
+            try test.expectEqual(uikitTest.insetAt(*plat, go + 0.5), 0.0);
+        }
+    }
+}
+
+@test("UIKit host gives the inset of a keyboard that fades in and out in its place as it starts to fade") {
+    inline if @host.os != .macos {
+        try test.skip("UIKit ObjC stand-in tests run on macOS");
+    } else {
+        arena := mem.Arena.init(64 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            window := uikitTest.keyboardWindow();
+            keys := uikitTest.keysOf(window);
+            plat : UIKitPlatform = .{ glView = uikitTest.sceneView() as *void as *UIView };
+            now := CACurrentMediaTime();
+            try test.expectEqual(uikitTest.insetAt(*plat, now), 0.0);
+            plat.kbWindow = window as *void as *UIWindow;
+            uikitTest.keyboardRises(*plat);
+            uikitTest.addMove(keys, "opacity", now);
+            for i in 0..30 {
+                try test.expectEqual(uikitTest.insetAt(*plat, now + i as f64 / 60.0), 336.0);
+            }
+
+            // UIKit gives an empty end, and leaves the layer in its place.
+            plat.keyboardWillMove(CGRect{ origin = .{ x = 0.0, y = 0.0 }, size = .{ width = 0.0, height = 0.0 } }, 0.5, 7);
+            keys.faded = true;
+            for i in 0..60 {
+                try test.expectEqual(uikitTest.insetAt(*plat, now + 1.0 + i as f64 / 60.0), 0.0);
+            }
+        }
+    }
+}
+
+@test("UIKit host waits a few frames only for the animation of a move, and then follows the keyboard wherever it shows") {
+    inline if @host.os != .macos {
+        try test.skip("UIKit ObjC stand-in tests run on macOS");
+    } else {
+        arena := mem.Arena.init(64 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            g := test.Golden.init();
+            defer g.deinit();
+            uikitTest.gLifeOut = *g;
+            defer { uikitTest.gLifeOut = null; }
+            link := uikitTest.SxStandInLink.alloc().init();
+            window := uikitTest.keyboardWindow();
+            keys := uikitTest.keysOf(window);
+            keys.live = uikitTest.keyboardLayer(uikitTest.KEYS_HIDDEN);
+            plat : UIKitPlatform = .{
+                glView = uikitTest.sceneView() as *void as *UIView,
+                kbWindow = window as *void as *UIWindow,
+                displayLink = link as *void as *CADisplayLink,
+                maxFps = 120.0,
+            };
+            plat.setFrameRate(.{ min = 30.0, max = 30.0, preferred = 30.0 });
+            uikitTest.keyboardRises(*plat);
+            rise := CACurrentMediaTime();
+            uikitTest.addMove(keys, "position", rise);
+            _ = uikitTest.insetAt(*plat, rise + 0.05);
+
+            // No animation of the second move comes.
+            keys.at = uikitTest.KEYS_HIDDEN;
+            uikitTest.keyboardGoes(*plat);
+            frames := 0;
+            while link.maximum == 120.0 {
+                frames += 1;
+                _ = uikitTest.insetAt(*plat, rise + 0.05 + frames as f64 / 120.0);
+            }
+            try test.expect(frames < 12);
+            keys.live = uikitTest.keyboardLayer(CGRect{ origin = .{ x = 0.0, y = 700.0 }, size = .{ width = 390.0, height = 336.0 } });
+            try test.expectEqual(uikitTest.insetAt(*plat, rise + 0.2), 144.0);
+        }
+    }
+}
+
+@test("UIKit host keeps the inset at the finger that takes a keyboard while it rises") {
+    inline if @host.os != .macos {
+        try test.skip("UIKit ObjC stand-in tests run on macOS");
+    } else {
+        arena := mem.Arena.init(64 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            g := test.Golden.init();
+            defer g.deinit();
+            uikitTest.gLifeOut = *g;
+            defer { uikitTest.gLifeOut = null; }
+            window := uikitTest.keyboardWindow();
+            keys := uikitTest.keysOf(window);
+            keys.live = uikitTest.keyboardLayer(uikitTest.KEYS_HIDDEN);
+            plat : UIKitPlatform = .{
+                glView = uikitTest.sceneView() as *void as *UIView,
+                kbWindow = window as *void as *UIWindow,
+            };
+            uikitTest.keyboardRises(*plat);
+            begin := CACurrentMediaTime();
+            uikitTest.addMove(keys, "position", begin);
+            try test.expectApproxEqual(uikitTest.insetAt(*plat, begin + 0.05), uikitTest.risen(0.05), 0.01);
+
+            // The finger is over the keyboard, which rises up to it.
+            plat.kb.grab();
+            for ms in .[80, 150, 300] {
+                t := ms as f64 / 1000.0;
+                _ = uikitTest.insetAt(*plat, begin + t);
+                plat.kb.track(644.0, 844.0);
+                try test.expectApproxEqual(uikitTest.insetAt(*plat, begin + t), math.min(uikitTest.risen(t), 200.0), 0.01);
+            }
         }
     }
 }
@@ -1514,6 +1740,7 @@ inline if @host.os == .macos {
             plat.kb.letGo(0.0);
             _ = plat.kb.advance(1.0);
             uikitTest.keyboardRises(*plat);
+            uikitTest.addMove(uikitTest.keysOf(next), "position", CACurrentMediaTime());
             g.line("Core Animation displays the layer");
             plat.metalLayerDisplay();
 
@@ -1855,9 +2082,11 @@ inline if @host.os == .macos {
             g := test.Golden.init();
             defer g.deinit();
             link := uikitTest.SxStandInLink.alloc().init();
+            window := uikitTest.keyboardWindow();
             plat : UIKitPlatform = .{
                 glView = uikitTest.sceneView() as *void as *UIView,
                 displayLink = link as *void as *CADisplayLink,
+                kbWindow = window as *void as *UIWindow,
                 bounds = .{ width = 390.0, height = 844.0 },
                 maxFps = 120.0,
                 active = true,
@@ -1880,8 +2109,9 @@ inline if @host.os == .macos {
             uikitTest.keyboardRises(*plat);
             uikitTest.showRates(*g, link);
             g.line("a frame draws after the keyboard's spring ends");
-            plat.lastTargetTs = plat.kbSpring.start + 1.0;
-            plat.sampleKeyboard();
+            begin := CACurrentMediaTime();
+            uikitTest.addMove(uikitTest.keysOf(window), "position", begin);
+            _ = uikitTest.insetAt(*plat, begin + 1.0);
             uikitTest.showRates(*g, link);
 
             g.line("the view turns to landscape");

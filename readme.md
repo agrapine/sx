@@ -543,7 +543,7 @@ main :: () -> i32 { ui.basicMain() }
 
 **Text size** — `textScale()` on a `Platform` answers the size the user asked the system to show text at, as a factor of the system's default. iOS answers for Dynamic Type, with the factor that UIKit scales an app's own fonts by, and Android for the font size of the configuration, which the Activity takes itself when it changes. An app multiplies its font sizes by it each frame.
 
-**The keyboard** — `safeInsets().bottom` on a `Platform` covers the keyboard, and follows it as it moves. The UIKit host samples the keyboard as the GPU takes the frame's drawable, so an app that lays out after `gpu.beginFrame` keeps its content on the keys. The Android host reads the insets that the view reports.
+**The keyboard** — `safeInsets().bottom` on a `Platform` covers the keyboard, and follows it as it moves. The UIKit host samples the keyboard as the GPU takes the frame's drawable, so an app that lays out after `gpu.beginFrame` keeps its content on the keys. The keyboard starts to move later than UIKit tells of the move, and the host moves with it from the time Core Animation starts it. `tests/ios_keyboard.sh` checks each frame of a chat on an iOS simulator while fingers touch it. The Android host reads the insets that the view reports.
 
 **Keys and shortcuts** — the iOS and Android hosts edit the session of the focused field themselves. `askShortcuts(takes)` on a `Platform` lets them ask before the edit whether a shortcut takes the key, so that the key types nothing. `ui.Host` calls it, and an app that has its own root does so once: `platform.askShortcuts(mem.closure(|e: ui.KeyEvent|_{ root } -> bool { root.focus.takes(e) }))`.
 
