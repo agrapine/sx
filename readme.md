@@ -754,7 +754,7 @@ A view has one box, and each dot sets one thing of it, so the last setting wins 
 | `.fill(paint, corner = 12, border = line, shadow = s)` | all the box is painted with: the paint, the corner, the border and its `borderWidth`, the shadows and the `backdropBlur` |
 | `.clip()`, `.mask(paint)`, `.scalingText()` | how what it holds shows |
 | `.opacity(0.5)` | how much of the box and what it holds shows |
-| `.says(.heading("Work"))` | what assistive technology hears for it |
+| `.says("Work", heading = 1)` | what assistive technology hears for it |
 | `.onTap(act)`, `.onPress(act)`, `.onDrag(act)`, `.onPinch(act)` | what a pointer on it does |
 
 The padding lies inside the fill, and the whole box takes the pointer. What a box holds has all the room inside the padding; in a box of a set height, what is shorter than it stands in its middle. What is taller or wider than a box of a set size starts at the top left corner of its room and runs on past the box. Nothing is cut without `.clip()` or `.mask()`. A view of an app's own takes the dots once a builder gives it back as a `ui.View`, or by `impl ui.Dots for Mine {}`.
@@ -958,7 +958,7 @@ Water is cut by the clips and the opacity around it.
 
 ```sx
 ui.text(title, 20, 600, lines = 1);                 // ends in "…"
-ui.text("Work", style = HEADING).says(.heading("Work"));
+ui.text("Work", style = HEADING).says(heading = 1);
 ui.text(why, 13, color = look.muted, align = .center).wide();
 ```
 
@@ -1156,12 +1156,12 @@ A mouse hovers the top hit region where its latest event put it, pressed or not,
 **What a UI view says** — a component says what it is to assistive technology with its `says`, a `ui.Spoken`: `.silent` (it takes taps and is no element), `.text`, `.heading`, `.button`, `.image`, `.toggle`, `.choice`, `.value`, `.field`, or `.by(closure)`, worked out only while something reads the screen. A text says itself, and each control its label. A box takes another with `.says`, with `.saysBy` where a function works it out, and as a button by the `says` of `.onTap`:
 
 ```sx
-ui.text("Work", 27, 600).says(.heading("Work"));
+ui.text("Work", 27, 600).says(heading = 1);
 back_icon().onTap(go_back, says = "Back");
 stock_row(stock).onTap(open).saysBy(||_{ stock } -> ui.Spoken {
     .button(format("{}, {}", stock.symbol, stock.price))
 });
-lamp(*settings.light).says(.toggle(.{ label = "Light", on = settings.light }));
+lamp(*settings.light).says("Light");
 ```
 
 A box that says something, or takes taps, says it for all in it that only reads: a row is one button, and not a button and three texts. What acts in it stays an element of its own. A box that takes no taps and says what a control is, as the last one does, names the control it holds. A view with a `render` of its own declares what it says with `rc.say(frame, what, hit)`, beside the region it declares.
