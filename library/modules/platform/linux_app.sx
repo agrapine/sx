@@ -79,13 +79,16 @@ linuxApp :: scope {
         handedOver;
         // The app that runs does not answer.
         unanswered;
-        // The system gives no socket, or another user holds the address.
+        // The system gives no socket, or the holder of the address is not an
+        // app of this user that the start can reach.
         alone;
     }
 
     private WAITING_STARTS :: 16;
     private ANSWER_MS :: 10000;
     private MESSAGE_MS :: 1000;
+    private CLAIM_TRIES :: 100;
+    private CLAIM_WAIT_US :: 10000;
     private SO_PEERCRED :i32: 17;
 
     // The socket on which the app that runs hears the later starts of its user.
@@ -96,12 +99,18 @@ linuxApp :: scope {
     Instance :: struct {
         private fd: i32;
 
-        claim :: (id: string, token: ?string, links: []string) -> Claim {
+        // The address of the app `id` of this user; null where the id is too long.
+        addressOf :: (id: string) -> ?socket.Addr {
             name := format("\0sx-app/{}/{}", geteuid(), id);
             defer mem.free(context.allocator, name);
-            address, fits := socket.addrUnix(name);
-            if !fits { return .alone; }
-            while true {
+            addr, fits := socket.addrUnix(name);
+            if !fits { return null; }
+            addr
+        }
+
+        claim :: (id: string, token: ?string, links: []string) -> Claim {
+            address := Instance.addressOf(id) ?? return .alone;
+            for 0..CLAIM_TRIES {
                 fd := socket.socket(socket.AF_UNIX, socket.SOCK_STREAM, 0);
                 if fd < 0 { return .alone; }
                 socket.setCloexec(fd);
@@ -113,13 +122,18 @@ linuxApp :: scope {
                 inUse := socket.errno() == posix.EADDRINUSE;
                 defer c.close(fd);
                 if !inUse { return .alone; }
-                // The app can end between the two calls. The next turn takes
-                // its address.
-                if socket.connectTo(fd, *address) != 0 { continue; }
-                if !sameUser(fd) { return .alone; }
+                // Also limits the connect, which waits while the queue of the
+                // holder is full.
                 socket.setIoTimeout(fd, ANSWER_MS);
+                if socket.connectTo(fd, *address) != 0 {
+                    // The holder ended after the bind, or does not listen yet.
+                    if socket.errno() != posix.ECONNREFUSED { return .alone; }
+                    c.usleep(CLAIM_WAIT_US);
+                    continue;
+                }
+                if !sameUser(fd) { return .alone; }
                 handOver(fd, token, links) catch |e| {
-                    if e == .Closed { continue; }
+                    if e == .Closed { c.usleep(CLAIM_WAIT_US); continue; }
                     return .unanswered;
                 };
                 return .handedOver;
