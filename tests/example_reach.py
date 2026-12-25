@@ -10,10 +10,11 @@ When the change can reach a part of the examples only, FILE gets the path of
 each of them, one on a line. Else every example must run and FILE is not written.
 
 A file uses each file and folder that it names: in an import, a C import, a C
-include, or any other string. A name counts for all three places where the
-compiler looks: next to the file, in the checkout and in the library. It counts
-under each condition and when no such file exists, so that a deleted file and a
-file that hides another one reach the same examples.
+include, or any other string. A comment of an SX source names nothing. A name
+counts for all three places where the compiler looks: next to the file, in the
+checkout and in the library. It counts under each condition and when no such
+file exists, so that a deleted file and a file that hides another one reach the
+same examples.
 """
 
 import argparse
@@ -35,6 +36,14 @@ WATCHED = SOURCES + ("bootstrap", "scripts", "tests")
 DEVICE_CHECKS = ("tests/android_", "tests/browser/", "tests/ios_")
 SNAPSHOTS = (".exit", ".stdout", ".stderr", ".ir", ".build")
 IMPORT = re.compile(r'@import\s*"([^"\n]*)"')
+# The strings of an SX source, which can hold a `//`, and its comments.
+STRING_OR_COMMENT = re.compile(r"""
+    @string\b [ \t]* (?P<end>\w+) [^\n]* \n .*? ^(?P=end)\b
+  | \\\\ [^\n]*
+  | " (?: \\. | [^"\\] )* "
+  | ' (?: \\. | [^'\\] )* '
+  | (?P<comment> // [^\n]* )
+""", re.VERBOSE | re.MULTILINE | re.DOTALL)
 ESCAPE = re.compile(r"\\.?")
 PATH_LIKE = re.compile(r"[\w@.+/-]+")
 
@@ -74,11 +83,16 @@ def package(path):
     return "/".join(parts[:3]) if parts[:2] == ["library", "vendors"] and len(parts) > 3 else None
 
 
+def without_comments(text):
+    """The SX source `text` without its comments."""
+    return STRING_OR_COMMENT.sub(lambda found: "" if found["comment"] else found[0], text)
+
+
 def strings(text):
     """What can be a path in `text`: a string of one word, and each word with a slash of any other string."""
     found = set()
     for line in text.split("\n"):
-        # A quote inside a string or a comment moves the strings by one piece, so every piece counts.
+        # A quote inside a string, or in a comment of a C source, moves the strings by one piece, so every piece counts.
         pieces = line.split('"')[1:]
         if line.lstrip().startswith("\\\\"):
             pieces.append(line)
@@ -111,6 +125,8 @@ class Tree:
             if b"\0" in data:
                 continue
             text = data.decode("utf-8", "surrogateescape")
+            if path.endswith(".sx"):
+                text = without_comments(text)
             imports = set(IMPORT.findall(text))
             for name in imports:
                 for place in places(path, name):
@@ -279,6 +295,18 @@ class Choice(unittest.TestCase):
 
     def test_a_module_that_the_compiler_only_writes_the_name_of_is_no_part_of_it(self):
         self.assertEqual(self.after("library/modules/std/rpc.sx"), [])
+
+    def test_a_comment_names_no_file_and_a_string_can_hold_two_slashes(self):
+        self.write({
+            "examples/ui/quoted.sx": '// The app has `@import "modules/ui/view.sx"`.\n@import "modules/std/slice.sx";\n',
+            "examples/ui/slashes.sx": 'url :: "http://sx"; view :: @import "modules/ui/view.sx";\n',
+            "examples/ui/lines.sx": 'text :: \\\\it\'s // a "\n;\n@import "modules/ui/view.sx"; // it\'s\n',
+            "examples/ui/raw.sx": 'text :: @string END\n// "\nEND;\nquote :: \'"\'; @import "modules/ui/view.sx";\n',
+        })
+        self.commit()
+        tree = Tree(self.root)
+        self.assertEqual(choose(["library/modules/ui/view.sx"], tree)[0],
+                         [f"examples/ui/{name}.sx" for name in ("all", "lines", "raw", "slashes", "view")])
 
     def test_docs_reach_no_example(self):
         self.assertEqual(self.after("docs/ui.md"), [])
