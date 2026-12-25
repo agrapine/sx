@@ -51,7 +51,8 @@ TextStyle :: struct {
     // letters of a cursive script, such as Arabic, joined.
     tracking: f32 = 0.0;
     font: Font = .{};
-    color: Paint = COLOR_BLACK;
+    // Null takes the text color of the palette the text is built with.
+    color: ?Paint = null;
     background: ?Paint = null;
     underline: bool = false;
     strikethrough: bool = false;
@@ -78,7 +79,7 @@ RichText :: struct {
     bytes: List(u8) = .{};
     runs: List(TextRun) = .{};
 
-    append :: (self: *RichText, text: string, style: TextStyle, link: ?string = null) {
+    append :: (self: *RichText, text: string, style: TextStyle = .{}, link: ?string = null) {
         for b in text { self.bytes.append(b); }
         self.runs.append(TextRun{ end = self.bytes.len, style = style, link = link });
     }
@@ -167,14 +168,28 @@ ParaLine :: struct {
     rtl: bool;
 }
 
+// How a paragraph lays its lines out.
+TextFlow :: struct {
+    direction: TextDirection = .auto;
+    // The most lines. Text that takes more is cut at a grapheme cluster, and an
+    // ellipsis ends its last line.
+    lines: ?i64 = null;
+    // Where the lines stand that are shorter than the widest.
+    align: HAlignment = .leading;
+}
+
 Paragraph :: struct {
     text: string = "";
+    // What shows of a text that is cut, with its ellipsis. The ellipsis is a
+    // cluster of all the bytes that do not show.
+    cut: ?string = null;
     glyphs: List(PositionedGlyph) = .{};
     runs: List(GlyphRun) = .{};
     lines: List(ParaLine) = .{};
     size: Size = .{ width = 0.0, height = 0.0 };
 
     deinit :: (self: *Paragraph) {
+        if c := self.cut { context.allocator.free(c); }
         self.glyphs.deinit();
         self.runs.deinit();
         self.lines.deinit();
@@ -336,16 +351,16 @@ private layoutRunOf :: (end: i64, style: TextStyle) -> LayoutRun => LayoutRun{
 };
 
 // Text in one font, at one size, line height and letter spacing.
-layoutParagraph :: (text: string, fontSize: f32, maxWidth: ?f32, font: Font = .{}, lineHeight: ?f32 = null, tracking: f32 = 0.0) -> Paragraph {
+layoutParagraph :: (text: string, fontSize: f32, maxWidth: ?f32, font: Font = .{}, lineHeight: ?f32 = null, tracking: f32 = 0.0, flow: TextFlow = .{}) -> Paragraph {
     spans : [1]LayoutRun = .[layoutRunOf(text.len, .{ size = fontSize, font = font, lineHeight = lineHeight, tracking = tracking })];
-    layoutIn(text, spans[..], maxWidth, .auto)
+    layoutIn(text, spans[..], maxWidth, flow)
 }
 
 // Text in `runs`, which cover it: each starts where the one before it ends,
 // and the last ends at the text's end.
-layoutRich :: (text: string, runs: []TextRun, maxWidth: ?f32, direction: TextDirection = .auto) -> Paragraph {
+layoutRich :: (text: string, runs: []TextRun, maxWidth: ?f32, flow: TextFlow = .{}) -> Paragraph {
     spans := layoutRunsOf(text, runs);
-    para := layoutIn(text, spans.items, maxWidth, direction);
+    para := layoutIn(text, spans.items, maxWidth, flow);
     spans.deinit();
     para
 }
@@ -374,7 +389,111 @@ private LogicalGlyph :: struct {
     run: i64;
 }
 
-private layoutIn :: (text: string, spans: []LayoutRun, maxWidth: ?f32, direction: TextDirection) -> Paragraph {
+private layoutIn :: (text: string, spans: []LayoutRun, maxWidth: ?f32, flow: TextFlow) -> Paragraph {
+    para := layoutLines(text, spans, maxWidth, flow.direction);
+    if n := flow.lines { if para.lines.len > n { cutTo(*para, spans, maxWidth, n); } }
+    for line in para.lines { para.size.width = math.max(para.size.width, line.width); }
+    if para.lines.len > 0 {
+        last := para.lines.items[para.lines.len - 1];
+        para.size.height = last.top + last.height;
+    }
+    for *line in para.lines {
+        free := para.size.width - line.width;
+        shift := match flow.align {
+            case .leading: if line.rtl then free else 0.0;
+            case .center: free * 0.5;
+            case .trailing: if line.rtl then 0.0 else free;
+        } - line.x;
+        if shift == 0.0 { continue; }
+        line.x += shift;
+        for *g in para.glyphs.items[line.firstGlyph..line.firstGlyph + line.glyphCount] { g.x += shift; }
+        for *r in para.runs.items[line.firstRun..line.firstRun + line.runCount] { r.x += shift; }
+    }
+    para
+}
+
+private ELLIPSIS :: "…";
+
+// Leaves the first `n` lines of `para`, and ends the last of them in an
+// ellipsis after as much of the text as has room before it. What shows of that
+// line is shaped anew, so that a letter that joined the one cut off has its
+// final form.
+private cutTo :: (para: *Paragraph, spans: []LayoutRun, maxWidth: ?f32, n: i64) {
+    text := para.text;
+    line := para.lines.items[n - 1];
+    start := line.byteStart;
+    end := start;
+    while end < text.len and text[end] != '\n' { end += 1; }
+    direction : TextDirection = if line.rtl then .rtl else .ltr;
+
+    ends := graphemeStarts(text[start..end]);
+    ends.append(end - start);
+    fits := ends.len - 1;
+    if w := maxWidth {
+        whole := piece(text, spans, start, end, "", direction);
+        dots := piece(text, spans, start, start, ELLIPSIS, direction);
+        room := w - dots.lines.items[0].width;
+        dots.deinit();
+        while fits > 0 and widthBefore(*whole, ends.items[fits]) > room + WRAP_SLACK { fits -= 1; }
+        whole.deinit();
+    }
+    tail : Paragraph = ---;
+    cut := start;
+    while true {
+        cut = start + ends.items[fits];
+        while cut > start and text[cut - 1] == ' ' { cut -= 1; }
+        tail = piece(text, spans, start, cut, ELLIPSIS, direction);
+        if fits == 0 or tail.lines.items[0].width <= (maxWidth ?? f32.inf) + WRAP_SLACK { break; }
+        tail.deinit();
+        fits -= 1;
+    }
+    ends.deinit();
+
+    para.glyphs.len = line.firstGlyph;
+    para.runs.len = line.firstRun;
+    para.lines.len = n - 1;
+    first := spanAt(spans, start);
+    for g in tail.glyphs {
+        dots := g.byteOffset >= cut - start;
+        para.glyphs.append(PositionedGlyph{ ..g,
+            byteOffset = if dots then cut else g.byteOffset + start,
+            byteEnd = if dots then text.len else g.byteEnd + start,
+            y = g.y + line.top });
+    }
+    for r in tail.runs {
+        para.runs.append(GlyphRun{ ..r, firstGlyph = r.firstGlyph + line.firstGlyph, run = r.run + first, line = n - 1, baseline = r.baseline + line.top });
+    }
+    last := tail.lines.items[0];
+    para.lines.append(ParaLine{ ..last, firstGlyph = line.firstGlyph, firstRun = line.firstRun, byteStart = start, caretEnd = text.len,
+        top = line.top, baseline = last.baseline + line.top });
+    tail.deinit();
+    para.cut = concat(text[0..cut], ELLIPSIS);
+}
+
+// Bytes `start` to `end` of `text` with `after` in the style of the last of
+// them, on one line.
+private piece :: (text: string, spans: []LayoutRun, start: i64, end: i64, after: string, direction: TextDirection) -> Paragraph {
+    all := concat(text[start..end], after);
+    cut := List(LayoutRun){};
+    for i in spanAt(spans, start)..spanAt(spans, math.max(end - 1, start)) + 1 {
+        cut.append(LayoutRun{ ..spans[i], end = math.min(spans[i].end, end) - start });
+    }
+    cut.items[cut.len - 1].end = all.len;
+    para := layoutLines(all, cut.items, null, direction);
+    cut.deinit();
+    context.allocator.free(all);
+    para
+}
+
+// How wide the clusters of a paragraph of one line are that start before `at`.
+private widthBefore :: (para: *Paragraph, at: i64) -> f32 {
+    w : f32 = 0.0;
+    for g in para.glyphs { if g.byteOffset < at { w += g.advance; } }
+    w
+}
+
+// The lines of a text with their glyphs, each line from its left edge.
+private layoutLines :: (text: string, spans: []LayoutRun, maxWidth: ?f32, direction: TextDirection) -> Paragraph {
     para := Paragraph{ text = text };
     stream := List(LogicalGlyph){};
     shaped := List(ShapedGlyph){};
@@ -397,21 +516,6 @@ private layoutIn :: (text: string, spans: []LayoutRun, maxWidth: ?f32, direction
     }
     shaped.deinit();
     stream.deinit();
-    for line in para.lines {
-        if line.width > para.size.width { para.size.width = line.width; }
-    }
-    if para.lines.len > 0 {
-        last := para.lines.items[para.lines.len - 1];
-        para.size.height = last.top + last.height;
-    }
-    // A right-to-left line's ink ends at the right of the widest line.
-    for *line in para.lines {
-        if !line.rtl { continue; }
-        shift := para.size.width - line.width - line.x;
-        line.x += shift;
-        for *g in para.glyphs.items[line.firstGlyph..line.firstGlyph + line.glyphCount] { g.x += shift; }
-        for *r in para.runs.items[line.firstRun..line.firstRun + line.runCount] { r.x += shift; }
-    }
     para
 }
 
@@ -582,10 +686,13 @@ private breakSegment :: (para: *Paragraph, stream: []LogicalGlyph, text: string,
         soft := end < stream.len;
         if soft {
             if o := opportunity {
-                if o > lineStart {
-                    end = o;
-                    lineInk = inkAtOpportunity;
-                }
+                end = o;
+                lineInk = inkAtOpportunity;
+            } else {
+                end = letterEnd(stream, text[segStart..segEnd], segStart, lineStart, end);
+                lineInk = 0.0;
+                for g in stream[lineStart..end] { lineInk += g.advance; }
+                soft = end < stream.len;
             }
         }
         caretEnd := if soft then stream[end - 1].byteOffset else segEnd;
@@ -595,6 +702,23 @@ private breakSegment :: (para: *Paragraph, stream: []LogicalGlyph, text: string,
     order.deinit();
     levels.deinit();
     top
+}
+
+// Where a line of the glyphs from `from` ends that has no room for a whole word:
+// at `end`, or before the letter that `end` lies in, but after the first one.
+private letterEnd :: (stream: []LogicalGlyph, segment: string, segStart: i64, from: i64, end: i64) -> i64 {
+    starts := graphemeStarts(segment);
+    k := 0;
+    fits : ?i64 = null;
+    i := from + 1;
+    while i < stream.len and (i <= end or fits == null) {
+        at := stream[i].byteOffset - segStart;
+        while k < starts.len and starts.items[k] < at { k += 1; }
+        if k < starts.len and starts.items[k] == at and stream[i - 1].byteOffset - segStart != at { fits = i; }
+        i += 1;
+    }
+    starts.deinit();
+    fits ?? stream.len
 }
 
 // Rule L1: what ends the line, and what stands before a separator, takes
@@ -721,7 +845,7 @@ measureText :: (text: string, fontSize: f32, font: Font = .{}, lineHeight: ?f32 
 private PARAGRAPH_CACHE_BYTES :: 4 * 1024 * 1024;
 
 // `hash` folds the text's bytes, each run's end, face, quantized size,
-// features, line height and letter spacing, and the direction; an unbounded
+// features, line height and letter spacing, and the flow; an unbounded
 // layout is keyed at an infinite width.
 private ParaKey :: struct {
     hash: u64;
@@ -732,7 +856,7 @@ private ParaEntry :: struct {
     key: ParaKey;
     text: string;
     spans: List(LayoutRun);
-    direction: TextDirection;
+    flow: TextFlow;
     para: Paragraph;
     bytes: i64;
     frame: i64;
@@ -743,7 +867,7 @@ private FNV_PRIME :u64: 0x100000001b3;
 
 private mix :: (h: u64, v: u64) -> u64 => (h ^ v) * FNV_PRIME;
 
-private keyHash :: (text: string, spans: []LayoutRun, direction: TextDirection) -> u64 {
+private keyHash :: (text: string, spans: []LayoutRun, flow: TextFlow) -> u64 {
     h := hash.fnv1a(text);
     for s in spans {
         h = mix(h, s.end as u64);
@@ -753,7 +877,7 @@ private keyHash :: (text: string, spans: []LayoutRun, direction: TextDirection) 
         if height := s.lineHeight { h = mix(h, @reinterpret(u32, height)); }
         h = mix(h, @reinterpret(u32, s.tracking));
     }
-    mix(h, direction as u64)
+    mix(h, ((flow.lines ?? 0) as u64 << 8) | (flow.direction as u64 << 4) | flow.align as u64)
 }
 
 private faceKey :: (face: ?*Face) -> u64 {
@@ -796,23 +920,23 @@ ParagraphCache :: struct {
         self.frame += 1;
     }
 
-    get :: (self: *ParagraphCache, text: string, fontSize: f32, maxWidth: ?f32, font: Font = .{}, lineHeight: ?f32 = null, tracking: f32 = 0.0) -> *Paragraph {
+    get :: (self: *ParagraphCache, text: string, fontSize: f32, maxWidth: ?f32, font: Font = .{}, lineHeight: ?f32 = null, tracking: f32 = 0.0, flow: TextFlow = .{}) -> *Paragraph {
         spans : [1]LayoutRun = .[layoutRunOf(text.len, .{ size = fontSize, font = font, lineHeight = lineHeight, tracking = tracking })];
-        self.lookup(text, spans[..], maxWidth, .auto)
+        self.lookup(text, spans[..], maxWidth, flow)
     }
 
-    getRich :: (self: *ParagraphCache, text: string, runs: []TextRun, maxWidth: ?f32, direction: TextDirection = .auto) -> *Paragraph {
+    getRich :: (self: *ParagraphCache, text: string, runs: []TextRun, maxWidth: ?f32, flow: TextFlow = .{}) -> *Paragraph {
         spans := layoutRunsOf(text, runs);
-        para := self.lookup(text, spans.items, maxWidth, direction);
+        para := self.lookup(text, spans.items, maxWidth, flow);
         spans.deinit();
         para
     }
 
-    lookup :: (self: *ParagraphCache, text: string, spans: []LayoutRun, maxWidth: ?f32, direction: TextDirection) -> *Paragraph {
-        key := ParaKey{ hash = keyHash(text, spans, direction), width = maxWidth ?? f32.inf };
+    lookup :: (self: *ParagraphCache, text: string, spans: []LayoutRun, maxWidth: ?f32, flow: TextFlow) -> *Paragraph {
+        key := ParaKey{ hash = keyHash(text, spans, flow), width = maxWidth ?? f32.inf };
         self.tick += 1;
         if e := self.index.get(key) {
-            if sameBytes(e.text, text) and sameSpans(e.spans.items, spans) and e.direction == direction {
+            if sameBytes(e.text, text) and sameSpans(e.spans.items, spans) and e.flow == flow {
                 self.hits += 1;
                 e.frame = self.frame;
                 e.touched = self.tick;
@@ -826,9 +950,9 @@ ParagraphCache :: struct {
         e.text = self.gpa.clone(text);
         e.spans = List(LayoutRun){ allocator = self.gpa };
         for s in spans { e.spans.append(s); }
-        e.direction = direction;
+        e.flow = flow;
         push .{ allocator = self.gpa } {
-            e.para = layoutIn(e.text, e.spans.items, maxWidth, direction);
+            e.para = layoutIn(e.text, e.spans.items, maxWidth, flow);
         }
         e.bytes = text.len + e.para.glyphs.len * @sizeOf(PositionedGlyph) + e.para.runs.len * @sizeOf(GlyphRun) + e.para.lines.len * @sizeOf(ParaLine);
         e.frame = self.frame;
@@ -864,7 +988,7 @@ ParagraphCache :: struct {
     }
 
     release :: (self: *ParagraphCache, e: *ParaEntry) {
-        e.para.deinit();
+        push .{ allocator = self.gpa } { e.para.deinit(); }
         e.spans.deinit();
         self.gpa.free(e.text);
         self.gpa.free(e);
@@ -891,20 +1015,20 @@ private sameBytes :: (a: string, b: string) -> bool {
 // the ambient allocator.
 @context.extend paragraphs: ?*ParagraphCache = null;
 
-paragraphFor :: (text: string, fontSize: f32, maxWidth: ?f32, font: Font = .{}, lineHeight: ?f32 = null, tracking: f32 = 0.0) -> *Paragraph {
+paragraphFor :: (text: string, fontSize: f32, maxWidth: ?f32, font: Font = .{}, lineHeight: ?f32 = null, tracking: f32 = 0.0, flow: TextFlow = .{}) -> *Paragraph {
     if cache := context.paragraphs {
-        return cache.get(text, fontSize, maxWidth, font, lineHeight, tracking);
+        return cache.get(text, fontSize, maxWidth, font, lineHeight, tracking, flow);
     }
     p := context.allocator.create(Paragraph);
-    p.* = layoutParagraph(text, fontSize, maxWidth, font, lineHeight, tracking);
+    p.* = layoutParagraph(text, fontSize, maxWidth, font, lineHeight, tracking, flow);
     p
 }
 
-richParagraphFor :: (text: string, runs: []TextRun, maxWidth: ?f32, direction: TextDirection = .auto) -> *Paragraph {
+richParagraphFor :: (text: string, runs: []TextRun, maxWidth: ?f32, flow: TextFlow = .{}) -> *Paragraph {
     if cache := context.paragraphs {
-        return cache.getRich(text, runs, maxWidth, direction);
+        return cache.getRich(text, runs, maxWidth, flow);
     }
     p := context.allocator.create(Paragraph);
-    p.* = layoutRich(text, runs, maxWidth, direction);
+    p.* = layoutRich(text, runs, maxWidth, flow);
     p
 }

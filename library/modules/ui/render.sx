@@ -611,7 +611,7 @@ SelectableText :: struct {
     space: RenderSpace = .{};
     text: string;
     runs: []TextRun;
-    direction: TextDirection;
+    flow: TextFlow;
 }
 
 // What a selection area hands the texts it holds while they render: its id,
@@ -644,6 +644,7 @@ private acts :: (what: Spoken) -> bool {
         case .link: |_| true;
         case .toggle: |_| true;
         case .choice: |_| true;
+        case .value: |_| true;
         case .field: |_| true;
         else: false;
     }
@@ -670,10 +671,14 @@ private spokenLabel :: (what: Spoken) -> string {
         case .image: |t| t;
         case .toggle: |t| t.label;
         case .choice: |c| c.label;
+        case .value: |v| if v.value.len == 0 then v.label else format("{} {}", v.label, v.value);
         case .field: |t| t;
         case .by: |_| "";
     }
 }
+
+// How wide the ring of a control that has the focus is, around the control.
+private FOCUS_RING :: 2.0;
 
 // How deep clips nest, a mask counting as the clip to its box.
 CLIP_STACK :: 16;
@@ -930,12 +935,12 @@ RenderContext :: struct {
     // Declares `text`, which `para` lays out over `frame`, to the selection
     // area it is drawn in, and tints the part of it the area's selection
     // holds behind its glyphs. Outside a selection area it does nothing.
-    selectable :: (self: *RenderContext, frame: Frame, para: *Paragraph, text: string, runs: []TextRun, direction: TextDirection) {
+    selectable :: (self: *RenderContext, frame: Frame, para: *Paragraph, text: string, runs: []TextRun, flow: TextFlow) {
         sel := self.selection ?? return;
         k := sel.count;
         sel.count += 1;
         if self.selectables != null {
-            self.selectables.append(.{ area = sel.area, frame = frame, space = self.space, text = text, runs = runs, direction = direction });
+            self.selectables.append(.{ area = sel.area, frame = frame, space = self.space, text = text, runs = runs, flow = flow });
         }
         ends := sel.ends ?? return;
         if ends.anchor.text == k {
@@ -972,13 +977,6 @@ RenderContext :: struct {
         if r := self.spokenRegion(frame, what, hit) { self.spokens.append(r); }
     }
 
-    // The view over `frame` draws `text` and does not say it: a button around
-    // it is named by it.
-    quiet :: (self: *RenderContext, frame: Frame, text: string) {
-        if self.spokens == null { return; }
-        if f := self.bounded(frame) { self.spokens.append(.{ frame = f, what = .text(text), quiet = true }); }
-    }
-
     spokenRegion :: (self: *RenderContext, frame: Frame, what: Spoken, hit: ?u64) -> ?SpokenRegion {
         f := self.bounded(frame) ?? return null;
         said := what;
@@ -995,13 +993,13 @@ RenderContext :: struct {
     // button of the text it says, or of what they read where it says nothing
     // of its own. Any other view with nothing to say leaves them. One that acts
     // through none and says what a control is speaks for the one control it
-    // holds.
-    sayFor :: (self: *RenderContext, from: RegionCounts, frame: Frame, what: ?*Spoken, hit: ?u64) {
-        if self.spokens == null or (what == null and hit == null) { return; }
+    // holds. `off` is of a button that is off, which acts through none.
+    sayFor :: (self: *RenderContext, from: RegionCounts, frame: Frame, what: ?*Spoken, hit: ?u64, off: bool = false) {
+        if self.spokens == null or (what == null and hit == null and !off) { return; }
         own : ?SpokenRegion = null;
         if w := what { own = self.spokenRegion(frame, w.*, hit); }
         if r := own {
-            if hit != null {
+            if hit != null or off {
                 r.what = asButton(r.what);
             } else if acts(r.what) {
                 r.hit = self.onlyControl(from.hits);
@@ -1016,6 +1014,7 @@ RenderContext :: struct {
                 kept.append(r);
                 continue;
             }
+            if own != null { continue; }
             label := spokenLabel(r.what);
             if label.len == 0 { continue; }
             if read.bytes.len > 0 { read.write(", "); }
@@ -1028,6 +1027,42 @@ RenderContext :: struct {
             self.say(frame, .button(read.finish()), hit);
         }
         for r in kept { self.spokens.append(r); }
+    }
+
+    // What is drawn until `hearAgain` with what this answers is off: it takes no
+    // input, and says so.
+    hearNone :: (self: *RenderContext) -> *RenderContext {
+        was := context.allocator.make(self.*);
+        self.hits = null;
+        self.focuses = null;
+        self.keys = null;
+        self.pans = null;
+        self.pinches = null;
+        self.contexts = null;
+        self.drags = null;
+        self.drops = null;
+        self.selects = null;
+        was
+    }
+
+    hearAgain :: (self: *RenderContext, was: *RenderContext, from: RegionCounts) {
+        self.hits = was.hits;
+        self.focuses = was.focuses;
+        self.keys = was.keys;
+        self.pans = was.pans;
+        self.pinches = was.pinches;
+        self.contexts = was.contexts;
+        self.drags = was.drags;
+        self.drops = was.drops;
+        self.selects = was.selects;
+        if self.spokens != null {
+            for *r in self.spokens.items[from.spokens..self.spokens.len] { r.enabled = false; }
+        }
+    }
+
+    // The ring around a control over `frame` that has the focus.
+    addFocusRing :: (self: *RenderContext, frame: Frame, color: Color, radius: f32) {
+        self.addStrokedRect(frame.expand(FOCUS_RING), COLOR_TRANSPARENT, color, FOCUS_RING, radius + FOCUS_RING);
     }
 
     // The one hit region that takes taps of those declared since `from`; null
@@ -1147,7 +1182,8 @@ RenderContext :: struct {
     // backgrounds, then the glyphs, then the underlines and strikethroughs.
     // Italic text set in a face that is not italic leans by `SYNTHETIC_SLANT`.
     // The box a gradient runs across is `frame`.
-    addRichText :: (self: *RenderContext, frame: Frame, para: *Paragraph, runs: []TextRun) {
+    // A run whose style has no color draws in `color`.
+    addRichText :: (self: *RenderContext, frame: Frame, para: *Paragraph, runs: []TextRun, color: Paint) {
         for r in para.runs {
             if bg := runs[r.run].style.background {
                 self.addRect(Frame.make(frame.origin.x + r.x, frame.origin.y + r.baseline - r.metrics.ascent, r.width, r.metrics.height), bg);
@@ -1163,7 +1199,7 @@ RenderContext :: struct {
             if style.font.italic {
                 if face := r.face { if !face.italic { slant = SYNTHETIC_SLANT; } }
             }
-            self.addGlyphs(frame, para, para.runs.items[i..j], self.paintOver(style.color, frame), slant);
+            self.addGlyphs(frame, para, para.runs.items[i..j], self.paintOver(style.color ?? color, frame), slant);
             i = j;
         }
         for r in para.runs {
@@ -1172,10 +1208,10 @@ RenderContext :: struct {
             x := frame.origin.x + r.x;
             baseline := frame.origin.y + r.baseline;
             if style.underline {
-                self.addRect(Frame.make(x, baseline - m.underline.position, r.width, m.underline.thickness), style.color);
+                self.addRect(Frame.make(x, baseline - m.underline.position, r.width, m.underline.thickness), style.color ?? color);
             }
             if style.strikethrough {
-                self.addRect(Frame.make(x, baseline - m.strikethrough.position, r.width, m.strikethrough.thickness), style.color);
+                self.addRect(Frame.make(x, baseline - m.strikethrough.position, r.width, m.strikethrough.thickness), style.color ?? color);
             }
         }
     }
@@ -1189,7 +1225,7 @@ RenderContext :: struct {
             type = .text,
             frame = self.space.frame(frame),
             stretch = self.space.scale,
-            text = para.text,
+            text = para.cut ?? para.text,
             glyphs = para.glyphs.items[first..last.firstGlyph + last.glyphCount],
             face = rs[0].face,
             fontSize = rs[0].size,
