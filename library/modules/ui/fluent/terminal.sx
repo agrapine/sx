@@ -13,8 +13,11 @@
 @import "modules/ui/fluent/focus.sx";
 @import "modules/ui/fluent/environment.sx";
 @import "modules/ui/fluent/state.sx";
+@import "modules/ui/fluent/loop.sx";
+@import "modules/ui/fluent/input.sx";
+@import "modules/ui/scroll.sx";
 
-// The lines a wheel unit scrolls the scrollback.
+// The lines a step of a discrete wheel scrolls the scrollback.
 private WHEEL_LINES :f32: 3.0;
 
 // The cells of a terminal in a monospace face, a cell as wide as an M and as
@@ -25,9 +28,8 @@ private WHEEL_LINES :f32: 3.0;
 //
 // The view shows the rows its frame holds, at least 1, by the columns it
 // holds, at least 2: when that size is not the terminal's, layout resizes
-// the terminal and hands the new size to `onResize`. The wheel and a drag
-// scroll the scrollback above the screen, a drag by whole lines as it
-// follows the pointer.
+// the terminal and hands the new size to `onResize`. Scroll input moves the
+// scrollback above the screen by whole lines, and a drag's fling carries on.
 //
 // A tap points the focus at the view. Typed text goes to the program, a
 // line break as Enter, and so do Escape, Tab, the arrow keys, Backspace and
@@ -36,9 +38,9 @@ private WHEEL_LINES :f32: 3.0;
 // without Control sends the clipboard's text as a paste.
 TerminalView :: @OpenVariant(View) {
     terminal: *term.Terminal;
-    // How far the drag in progress moved past its last whole line, in
-    // points, kept across builds.
-    dragRest: *f32;
+    // How far the view stands past its last whole line, and how it moves,
+    // kept across builds.
+    motion: *ScrollMotion;
     id: ElementId = .{};
     fontSize: f32 = context.fluentFontSize;
     family: ?string = context.fluentFontFamily;
@@ -65,12 +67,18 @@ TerminalView :: @OpenVariant(View) {
         if cols < 2 { cols = 2; }
         if rows < 1 { rows = 1; }
         t := self.terminal;
-        if rows == t.rows and cols == t.cols { return; }
-        t.resize(rows, cols);
-        if onResize := self.onResize {
-            onResize(term.Winsize{ rows = rows as u16, cols = cols as u16,
-                xpixel = (cols as f32 * cell.width) as u16, ypixel = (rows as f32 * cell.height) as u16 });
+        if rows != t.rows or cols != t.cols {
+            t.resize(rows, cols);
+            if onResize := self.onResize {
+                onResize(term.Winsize{ rows = rows as u16, cols = cols as u16,
+                    xpixel = (cols as f32 * cell.width) as u16, ypixel = (rows as f32 * cell.height) as u16 });
+            }
         }
+        m := self.motion;
+        if context.fluentInput != null and !context.fluentInput.scrolledLast(self.id.value) { m.stop(); }
+        m.wheelStep = WHEEL_LINES * cell.height;
+        ends := LineEnds{ terminal = t, line = cell.height };
+        m.move(context.fluentFrameNs, *ends, bounds.size.height, context.fluentReduceMotion);
     }
 
     render :: (self: *TerminalView, rc: *RenderContext, frame: Frame) {
@@ -88,23 +96,9 @@ TerminalView :: @OpenVariant(View) {
             mem.closure(||_{ t } { t.key(.backspace) }),
             mem.closure(||_{ t } { t.key(.delete) }),
             takesTab = true);
-        rc.scrollRegion(self.id.value, frame, mem.closure(|g: *ScrollGesture|_{ t, h = cell.height, rest = self.dragRest } {
-            match g.phase {
-                case .wheel: {
-                    n := (g.delta.y * WHEEL_LINES) as i64;
-                    if n == 0 { n = if g.delta.y > 0.0 then 1 else if g.delta.y < 0.0 then -1 else 0; }
-                    t.scrollView(n);
-                }
-                case .page: t.scrollView((g.delta.y / h) as i64);
-                case .dragStart: {
-                    rest.* = 0.0;
-                    dragView(t, rest, g.delta.y, h);
-                }
-                case .dragMove: dragView(t, rest, g.delta.y, h);
-                case .dragEnd: dragView(t, rest, g.delta.y, h);
-                case .cancel: rest.* = 0.0;
-            }
-        }));
+        m := self.motion;
+        rc.scrollRegion(self.id.value, frame, .vertical, mem.closure(|e: *ScrollInput|_{ m } { m.handle(e.*) }));
+        if m.needsFrame() { rc.requestFrame(); }
         rc.pushClip(frame);
         for r in 0 .. t.rows {
             self.drawLine(rc, t.shown(r), frame.origin.x, frame.origin.y + r as f32 * cell.height, cell);
@@ -130,18 +124,41 @@ TerminalView :: @OpenVariant(View) {
 
 // The one way a terminal becomes a view. The id is minted at THIS call site.
 terminalView :: (terminal: *term.Terminal, onResize: ?Closure(term.Winsize) = null, fontSize: f32 = context.fluentFontSize, family: ?string = context.fluentFontFamily, site: SiteId = siteOf(@caller)) -> TerminalView {
-    rest := useState(f32, 0.0, site).ptr;
-    TerminalView{ terminal = terminal, dragRest = rest, id = elementId(site), fontSize = fontSize, family = family, onResize = onResize }
+    motion := useState(ScrollMotion, .{ edge = .clamp }, site).ptr;
+    TerminalView{ terminal = terminal, motion = motion, id = elementId(site), fontSize = fontSize, family = family, onResize = onResize }
 }
 
-// Moves the view of t by a drag of dy points down the screen, toward older
-// lines: by the whole lines of h points that dy and rest make, with what is
-// left over in rest.
-private dragView :: (t: *term.Terminal, rest: *f32, dy: f32, h: f32) {
-    rest.* += dy;
-    n := (rest.* / h) as i64;
-    t.scrollView(n);
-    rest.* -= n as f32 * h;
+// The ends of a terminal's scrollback, for a position measured from the line
+// the terminal's view stands at, toward newer lines. `line` is a line's
+// height.
+private LineEnds :: struct {
+    terminal: *term.Terminal;
+    line: f32;
+}
+
+impl ScrollEnds for LineEnds {
+    // The whole lines of the offset move the terminal's view.
+    bound :: (self: *LineEnds, motion: *ScrollMotion) -> f32 {
+        t := self.terminal;
+        was := t.scrolledBack;
+        t.scrollView(-((motion.offset / self.line) as i64));
+        motion.offset -= (was - t.scrolledBack) as f32 * self.line;
+        excess := motion.offset;
+        if (excess > 0.0 and t.scrolledBack == 0) or (excess < 0.0 and t.scrolledBack == t.historyCount()) {
+            motion.offset = 0.0;
+            return excess;
+        }
+        0.0
+    }
+
+    meet :: (self: *LineEnds, motion: *ScrollMotion, forward: bool, reach: f32) -> ?f32 {
+        t := self.terminal;
+        lines := if forward then t.scrolledBack else t.scrolledBack - t.historyCount();
+        end := lines as f32 * self.line;
+        away := if forward then end - motion.offset else motion.offset - end;
+        if away > reach { return null; }
+        end
+    }
 }
 
 // How a cell's style draws: its colours resolved, inverse and dim applied.

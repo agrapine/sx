@@ -1,36 +1,50 @@
-// The fluent library's scroll motion: one position along one axis between
-// two ends, which a finger moves, a fling carries on, and an edge gives at.
+// One scroll position along one axis: a finger or a wheel moves it, a fling
+// carries it on, and an edge gives at its ends.
 //
-// The owner of the position says where its ends are, in a `ScrollEnds`: a
-// list finds them by measuring its rows, and a view that knows both hands a
-// `ScrollSpan`. Each frame the owner calls `move`, which spends the finger's
-// travel and carries the position on to the frame clock's reading.
+// A `ScrollMotion` lives as long as its region. The app hands it the input of
+// its own event loop and calls `advance` once a frame with its own clock and
+// the lengths of the viewport and the content:
+//
+//     scroll.handle(event);
+//     s := scroll.advance(nowNs, .{ viewport = 600.0, content = 2400.0 });
+//
+// The app draws the first frame after an input, and the next one while
+// `s.needsFrame`. The times of the input and `nowNs` are readings of one
+// monotonic clock, in nanoseconds. Lengths are in points. A positive travel
+// goes toward the end of the content.
 //
 // A drag leaves a velocity behind it, and each frame carries the offset on by
-// it, decaying it millisecond by millisecond on the frame clock until it
-// falls under the floor or the position meets an end.
+// it, decaying it millisecond by millisecond until it falls under the floor or
+// the position meets an end. Where the system sends the momentum itself, its
+// samples are all the travel there is, and the lift leaves no velocity.
 //
-// Past an end the position is pulled by `overscroll`, which its edge shows.
-// The finger's travel past an end goes into the pull; once no finger holds
-// the position, the edge's spring brings the pull back. A fling that meets an
-// end hands its velocity to that spring, and so does a release past an end,
-// unless it heads for the content and carries further than the pull: that
-// release spends the pull and flings the content on. Wherever the pull goes
-// back to 0, the content takes its velocity on at the content's speed, and
-// the finger's travel leaves the content's speed over it. Under reduced
-// motion every edge clamps.
-@import "modules/std.sx";
-@import "modules/ui/render.sx";
-@import "modules/ui/fluent/loop.sx";
+// Past an end the position is pulled by `overscroll`, which its edge shows
+// and which `offset` never holds. The finger's travel past an end goes into
+// the pull; once no finger holds the position, the edge's spring brings the
+// pull back. A fling that meets an end hands its velocity to that spring, and
+// so does a release past an end, unless it heads for the content and carries
+// further than the pull: that release spends the pull and flings the content
+// on. Wherever the pull goes back to 0, the content takes its velocity on at
+// the content's speed, and the finger's travel leaves the content's speed
+// over it. Under reduced motion every edge clamps.
+//
+// An owner that finds its ends by measuring what leads to them says where
+// they are in a `ScrollEnds` and calls `move` in place of `advance`.
+@import "modules/std/core.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/input.sx";
 
 // What a fling keeps of its velocity per millisecond.
-private FLING_DECAY :: 0.998;
+private DECAY_NORMAL :: 0.998;
+private DECAY_SHORT :: 0.9975;
 // Points per second under which a fling or a spring has come to rest.
 private FLING_FLOOR :: 20.0;
 // A release this long after the last move flings nothing.
 private FLING_HOLD_NS :: 100_000_000;
 // A frame this late advances the motion as if it were this late.
 private FLING_STEP_CAP_NS :: 250_000_000;
+// Points of travel per step of a discrete wheel.
+WHEEL_STEP :f32: 40.0;
 // Points of pull under which a spring has come to rest.
 private SPRING_REST :: 0.5;
 // UIScrollView's rubber band: a pull `x` past an end of a viewport `d` long
@@ -51,10 +65,15 @@ private STRETCH_FLING_SPEND :: 4.0;
 
 private exp :: (x: f64) -> f64 @extern();
 
+ScrollAxis :: enum {
+    vertical;
+    horizontal;
+}
+
 // How the ends of a scroll answer a pull past them.
-ListEdge :: enum {
-    // The content stops at an end.
-    clamp;
+ScrollEdge :: enum {
+    // The edge of the platform the build targets.
+    native;
     // The content follows a pull past an end against a rubber band and
     // springs back: iOS's bounce, and macOS's elastic scrolling, where a
     // wheel's travel gives too.
@@ -62,13 +81,107 @@ ListEdge :: enum {
     // The content stretches away from the end pulled and settles back:
     // Android's stretch.
     stretch;
+    // The content stops at an end.
+    clamp;
 }
 
-// The edge of the platform the build targets.
-nativeListEdge :: () -> ListEdge {
+// The edge that `native` stands for, and every other edge itself.
+private resolved :: (edge: ScrollEdge) -> ScrollEdge {
+    if edge != .native { return edge; }
     inline if @host.os == .ios or @host.os == .macos { return .rubberBand; }
     inline if @host.os == .android { return .stretch; }
     .clamp
+}
+
+// How fast a fling loses its velocity. The momentum a system sends has its
+// own.
+ScrollDeceleration :: enum {
+    // The platform's, which is `normal` on each.
+    native;
+    // UIScrollView's normal rate: 0.998 of the velocity stays per millisecond.
+    normal;
+    // A shorter coast: 0.9975 stays.
+    short;
+    // The part of the velocity that stays per millisecond, from 0 to 1.
+    custom: f64;
+}
+
+private retention :: (deceleration: ScrollDeceleration) -> f64 {
+    match deceleration {
+        case .native: DECAY_NORMAL;
+        case .normal: DECAY_NORMAL;
+        case .short: DECAY_SHORT;
+        case .custom: |kept| kept;
+    }
+}
+
+// Where an input stands in its gesture.
+ScrollPhase :: enum {
+    // A wheel that clicks turned: `delta` is in steps.
+    step;
+    // Precise travel from a host that knows no phases.
+    moved;
+    // A finger or a pointer came down and has not scrolled yet.
+    touched;
+    // A gesture holds the content from here to its end or its cancel.
+    began;
+    changed;
+    ended;
+    cancelled;
+    // Travel the system adds after a lift, up to `momentumEnded`.
+    momentum;
+    momentumEnded;
+    // Assistive technology turned a page.
+    page;
+}
+
+// Who carries the content on after a lift.
+ScrollMomentum :: enum {
+    // The motion flings with the velocity of the gesture.
+    motion;
+    // The system sends the travel, as `momentum` inputs.
+    system;
+}
+
+// One scroll input of a host. `delta` is how far the content moves on screen
+// since the last input, in the direction the user's settings give, and in
+// points for every phase but `step`. `momentum` counts on an `ended`.
+ScrollInput :: struct {
+    header: InputHeader = .{};
+    pointer: PointerId = .{ value = 0 };
+    position: Point = .{ x = 0.0, y = 0.0 };
+    phase: ScrollPhase = .step;
+    delta: Point = .{ x = 0.0, y = 0.0 };
+    momentum: ScrollMomentum = .motion;
+}
+
+// The lengths along the axis at a frame, and the system's Reduce Motion
+// setting.
+ScrollBounds :: struct {
+    viewport: f32;
+    content: f32;
+    reduceMotion: bool = false;
+}
+
+// A stretch of the content along the axis.
+ScrollRange :: struct {
+    start: f32 = 0.0;
+    end: f32 = 0.0;
+}
+
+// What one frame shows. `offset` is within the content and holds nothing of a
+// pull, so it is what an app saves. `transform` takes a point of the content,
+// from the content's start, to the viewport, from the viewport's top left.
+ScrollFrame :: struct {
+    offset: f32 = 0.0;
+    transform: Affine = .{};
+    visible: ScrollRange = .{};
+    // The position moves on its own: the host draws another frame.
+    needsFrame: bool = false;
+
+    // The point of the content that shows at the point `p` of the viewport.
+    contentPoint :: (self: ScrollFrame, p: Point) -> Point =>
+        .{ x = (p.x - self.transform.tx) / self.transform.a, y = (p.y - self.transform.ty) / self.transform.d };
 }
 
 // How an edge's pull moves once no finger holds the position: the natural
@@ -89,18 +202,29 @@ private EdgeMotion :: struct {
     spend: f32;
 }
 
-private edgeMotion :: (edge: ListEdge) -> EdgeMotion {
+private edgeMotion :: (edge: ScrollEdge) -> EdgeMotion {
     if edge == .stretch {
         return EdgeMotion{ omega = STRETCH_OMEGA, damping = STRETCH_DAMPING, absorb = STRETCH_ABSORB, release = STRETCH_ABSORB, spend = STRETCH_FLING_SPEND };
     }
     EdgeMotion{ omega = RUBBER_BAND_OMEGA, damping = 1.0, absorb = 1.0 / RUBBER_BAND, release = 1.0, spend = 1.0 }
 }
 
-// How far a fling at `v` points per second carries before it falls under
-// the floor.
-private flingTravel :: (v: f32) -> f32 {
+// How far a fling at `v` points per second that keeps `kept` of its velocity
+// per millisecond carries before it falls under the floor.
+private flingTravel :: (v: f32, kept: f64) -> f32 {
     speed := if v < 0.0 then -v else v;
-    (speed - FLING_FLOOR) * 0.001 / (1.0 - FLING_DECAY)
+    (speed - FLING_FLOOR) * 0.001 / (1.0 - kept) as f32
+}
+
+// What moves the position while no finger holds it.
+private ScrollCarrier :: enum {
+    // Its own velocity.
+    motion;
+    // The momentum the system sends.
+    system;
+    // Nothing but an edge's spring: the system's momentum ended or met an
+    // end, and the rest of it moves nothing.
+    spent;
 }
 
 // Where the owner of a scroll position has its ends. Toward the end is the
@@ -157,20 +281,32 @@ EdgePull :: struct {
     shift: f32 = 0.0;
 
     place :: (self: EdgePull, at: f32) -> f32 => self.pivot + (at - self.pivot) * self.scale + self.shift;
+
+    // What shows at `at`: `place` undone.
+    back :: (self: EdgePull, at: f32) -> f32 => self.pivot + (at - self.shift - self.pivot) / self.scale;
 }
 
 ScrollMotion :: struct {
-    // The position along the axis, in points from wherever the owner
-    // measures it.
+    axis: ScrollAxis = .vertical;
+    edge: ScrollEdge = .native;
+    deceleration: ScrollDeceleration = .native;
+    // Points per step of a discrete wheel.
+    wheelStep: f32 = WHEEL_STEP;
+    // The position along the axis, in points from the content's start, or
+    // from wherever an owner that calls `move` measures it.
     offset: f32 = 0.0;
-    edge: ListEdge = nativeListEdge();
-    // The viewport's length along the axis at the last move.
+    // The viewport's length along the axis at the last frame.
     extent: f32 = 0.0;
     // How far the position is pulled past an end, in the finger's points:
     // negative before the start, positive past the end.
     overscroll: f32 = 0.0;
-    // The finger's travel since the last move, which an end gives to.
+    // The finger's travel since the last frame, which an end gives to.
     travel: f32 = 0.0;
+    // The travel of the system's momentum since the last frame, and the
+    // velocity of its latest sample.
+    coast: f32 = 0.0;
+    coastVelocity: f32 = 0.0;
+    carrier: ScrollCarrier = .motion;
     // A finger holds the position, so only the finger moves it.
     held: bool = false;
     // Past an end, the edge's spring holds the pull, rather than a fling
@@ -182,8 +318,36 @@ ScrollMotion :: struct {
     velocity: f32 = 0.0;
     lastMoveNs: i64 = 0;
     lastFrameNs: ?i64 = null;
-    // The translation along x the pan in progress last handed on.
-    panned: f32 = 0.0;
+
+    // Takes one input of a host, along the axis.
+    handle :: (self: *ScrollMotion, event: ScrollInput) {
+        d := if self.axis == .vertical then -event.delta.y else -event.delta.x;
+        timeNs := event.header.timeNs;
+        match event.phase {
+            case .step: self.nudge(d * self.wheelStep, timeNs);
+            case .moved: self.nudge(d, timeNs);
+            case .page: self.nudge(d, timeNs);
+            case .touched: {
+                self.carrier = .motion;
+                if !self.springing { self.velocity = 0.0; }
+            }
+            case .began: self.press(d, timeNs);
+            case .changed: self.drag(d, timeNs);
+            case .ended: {
+                self.release(d, timeNs);
+                if event.momentum == .system {
+                    self.velocity = 0.0;
+                    self.carrier = .system;
+                }
+            }
+            case .cancelled: self.cancel(timeNs);
+            case .momentum: self.carry(d, timeNs);
+            case .momentumEnded: {
+                if d != 0.0 { self.carry(d, timeNs); }
+                if self.carrier == .system { self.carrier = .spent; }
+            }
+        }
+    }
 
     // A finger comes down and moves `d` toward the end: it holds the
     // position from here to its release, and stops any fling.
@@ -192,6 +356,7 @@ ScrollMotion :: struct {
         self.held = true;
         self.springing = false;
         self.velocity = 0.0;
+        self.carrier = .motion;
         self.lastMoveNs = timeNs;
     }
 
@@ -210,53 +375,102 @@ ScrollMotion :: struct {
         self.travel += d;
         self.held = false;
         if timeNs > self.lastMoveNs + FLING_HOLD_NS { self.velocity = 0.0; }
+        self.lastMoveNs = timeNs;
+        self.lastFrameNs = timeNs;
     }
 
-    cancel :: (self: *ScrollMotion) {
+    // The gesture ends with no lift, and nothing flings.
+    cancel :: (self: *ScrollMotion, timeNs: i64) {
         self.held = false;
         self.velocity = 0.0;
+        self.carrier = .motion;
+        self.lastFrameNs = timeNs;
     }
 
-    // A wheel moves the position `d` toward the end and stops any fling. An
-    // end gives to a wheel only on a rubber band.
-    wheel :: (self: *ScrollMotion, d: f32) {
-        if self.edge == .rubberBand { self.travel += d; } else { self.offset += d; }
+    // The region went away: the position rests at its offset, with nothing
+    // left of the gesture.
+    stop :: (self: *ScrollMotion) {
+        self.held = false;
+        self.springing = false;
+        self.travel = 0.0;
+        self.coast = 0.0;
         self.velocity = 0.0;
+        self.overscroll = 0.0;
+        self.carrier = .motion;
     }
 
-    // A pan region's gesture, along x: the content follows the finger, so a
-    // pan to the left moves the position toward the end.
-    pan :: (self: *ScrollMotion, g: *PanGesture) {
-        if g.phase == .began { self.panned = 0.0; }
-        d := self.panned - g.translation.x;
-        self.panned = g.translation.x;
-        match g.phase {
-            case .began: self.press(d, g.timeNs);
-            case .changed: self.drag(d, g.timeNs);
-            case .ended: self.release(d, g.timeNs);
-            case .cancelled: self.cancel();
+    // Travel no finger holds moves the position `d` toward the end and stops
+    // any fling. An end gives to it only on a rubber band.
+    nudge :: (self: *ScrollMotion, d: f32, timeNs: i64) {
+        if !self.needsFrame() { self.lastFrameNs = timeNs; }
+        if resolved(self.edge) == .rubberBand { self.travel += d; } else { self.offset += d; }
+        self.velocity = 0.0;
+        self.carrier = .motion;
+    }
+
+    // A sample of the system's momentum. One that follows no lift the system
+    // carries moves nothing.
+    carry :: (self: *ScrollMotion, d: f32, timeNs: i64) {
+        if self.carrier != .system { return; }
+        self.coast += d;
+        if timeNs > self.lastMoveNs {
+            self.coastVelocity = d / ((timeNs - self.lastMoveNs) as f32 / 1_000_000_000.0);
+        }
+        self.lastMoveNs = timeNs;
+    }
+
+    // The position moves on its own, by a fling or by a pull's spring.
+    needsFrame :: (self: *ScrollMotion) -> bool => !self.held and (self.velocity != 0.0 or self.overscroll != 0.0);
+
+    // One frame of content whose lengths the caller knows, at the reading
+    // `nowNs` of its clock.
+    advance :: (self: *ScrollMotion, nowNs: i64, bounds: ScrollBounds) -> ScrollFrame {
+        if bounds.viewport <= 0.0 or bounds.content <= 0.0 {
+            self.stop();
+            self.offset = 0.0;
+            self.extent = 0.0;
+            return .{};
+        }
+        span := ScrollSpan{ end = bounds.content - bounds.viewport };
+        // An end the content drew back past the position pulls nothing.
+        _ = span.bound(self);
+        self.move(nowNs, *span, bounds.viewport, bounds.reduceMotion);
+        self.shown(bounds.content)
+    }
+
+    // What the position shows of content `content` long.
+    shown :: (self: *ScrollMotion, content: f32) -> ScrollFrame {
+        pull := self.pull();
+        at := pull.place(-self.offset);
+        ScrollFrame{
+            offset = self.offset,
+            transform = if self.axis == .vertical then .{ d = pull.scale, ty = at } else .{ a = pull.scale, tx = at },
+            visible = .{
+                start = within(pull.back(0.0) + self.offset, content),
+                end = within(pull.back(self.extent) + self.offset, content),
+            },
+            needsFrame = self.needsFrame(),
         }
     }
 
-    // A finger holds the position, or the position moves on its own: by
-    // travel the next move spends, by a fling or by a pull's spring.
-    moving :: (self: *ScrollMotion) -> bool => self.held or self.travel != 0.0 or self.velocity != 0.0 or self.overscroll != 0.0;
-
-    // One frame: the finger's travel since the last move spends the pull
-    // before it moves the content, and an end gives to the travel it carries
-    // past it; then the position carries on to the frame clock's reading.
-    // `extent` is the viewport's length along the axis.
-    move :: (self: *ScrollMotion, ends: *$E/ScrollEnds, extent: f32) {
+    // One frame between the ends that `ends` gives: the finger's travel since
+    // the last frame spends the pull before it moves the content, and an end
+    // gives to the travel it carries past it; then the position carries on to
+    // the reading `nowNs` of the clock. `extent` is the viewport's length
+    // along the axis.
+    move :: (self: *ScrollMotion, nowNs: i64, ends: *$E/ScrollEnds, extent: f32, reduceMotion: bool = false) {
         self.extent = extent;
-        edge := if context.fluentReduceMotion then ListEdge.clamp else self.edge;
+        own := resolved(self.edge);
+        edge := if reduceMotion then ScrollEdge.clamp else own;
         if edge == .clamp and self.overscroll != 0.0 {
             // A spring's velocity goes with the pull; a finger's, a
             // release's or a fling's spending the pull passes to the content
             // as it would on crossing the end.
             if self.springing { self.velocity = 0.0; }
-            unpull(self, edgeMotion(self.edge));
+            unpull(self, edgeMotion(own));
         }
 
+        if self.coast != 0.0 { coasted(self, ends, edge); }
         if self.travel != 0.0 {
             d := self.travel;
             self.travel = 0.0;
@@ -280,7 +494,6 @@ ScrollMotion :: struct {
             if pulled != 0.0 { travelled(self, pulled, moved, edgeMotion(edge)); }
         }
 
-        nowNs := context.fluentFrameNs;
         end : ?f32 = null;
         if !self.held and self.velocity != 0.0 and (self.overscroll == 0.0 or !self.springing) {
             if step := clockStep(self, nowNs) {
@@ -288,7 +501,7 @@ ScrollMotion :: struct {
                 end = ends.meet(self, self.velocity > 0.0, speed * step as f32 / 1_000_000_000.0);
             }
         }
-        advance(self, nowNs, end, edge);
+        run(self, nowNs, end, edge);
         ends.bound(self);
     }
 
@@ -298,8 +511,9 @@ ScrollMotion :: struct {
     pull :: (self: *ScrollMotion) -> EdgePull {
         p := EdgePull{ pivot = if self.overscroll > 0.0 then self.extent else 0.0 };
         if self.overscroll != 0.0 {
-            shown := pullShown(self, self.edge);
-            if self.edge == .stretch {
+            edge := resolved(self.edge);
+            shown := pullShown(self, edge);
+            if edge == .stretch {
                 p.scale = 1.0 + shown;
             } else {
                 p.shift = if self.overscroll > 0.0 then -shown else shown;
@@ -309,10 +523,38 @@ ScrollMotion :: struct {
     }
 }
 
+// The point of content `content` long nearest to `at`.
+private within :: (at: f32, content: f32) -> f32 => if at < 0.0 then 0.0 else if at > content then content else at;
+
+// The travel the system's momentum added since the last frame. It spends a
+// pull it heads back over and moves the content on. Where it meets an end,
+// its velocity goes to that end's spring and the momentum is spent, and so is
+// a momentum that heads into a pull, which takes none of it.
+private coasted :: (m: *ScrollMotion, ends: *$E/ScrollEnds, edge: ScrollEdge) {
+    d := m.coast;
+    m.coast = 0.0;
+    if m.overscroll != 0.0 {
+        if d * m.overscroll > 0.0 {
+            m.carrier = .spent;
+            return;
+        }
+        d = give(m, d, edge);
+        if d == 0.0 { return; }
+        m.velocity = 0.0;
+    }
+    m.offset += d;
+    excess := ends.bound(m);
+    if excess * d <= 0.0 or m.held { return; }
+    m.carrier = .spent;
+    if edge == .clamp { return; }
+    m.velocity = m.coastVelocity;
+    m.lastFrameNs = m.lastMoveNs;
+}
+
 // The finger's travel `d` at an end: what runs past the end goes into the
 // pull, and what is left once the pull is spent moves the content. A clamp
 // takes no pull, and a stretch none past one viewport.
-private give :: (m: *ScrollMotion, d: f32, edge: ListEdge) -> f32 {
+private give :: (m: *ScrollMotion, d: f32, edge: ScrollEdge) -> f32 {
     if edge == .clamp { return 0.0; }
     x := m.overscroll + d;
     if m.overscroll != 0.0 and x * m.overscroll <= 0.0 {
@@ -330,9 +572,10 @@ private give :: (m: *ScrollMotion, d: f32, edge: ListEdge) -> f32 {
 
 // The pull goes back to 0, and its velocity passes to the content at the
 // content's speed: a spring's gives back by `absorb`, and any other, which a
-// spring takes on by `release`, by `release / absorb`.
+// spring takes on by `release`, by `release / absorb`. Where the system sends
+// the momentum, the content takes none.
 private unpull :: (m: *ScrollMotion, motion: EdgeMotion) {
-    m.velocity *= if m.springing then 1.0 / motion.absorb else motion.release / motion.absorb;
+    m.velocity *= if m.carrier != .motion then 0.0 else if m.springing then 1.0 / motion.absorb else motion.release / motion.absorb;
     m.overscroll = 0.0;
     m.springing = false;
 }
@@ -350,43 +593,46 @@ private travelled :: (m: *ScrollMotion, pulled: f32, moved: f32, motion: EdgeMot
 
 // What the pull shows, unsigned: the points a rubber band moves the content
 // by, the fraction a stretch lengthens it by.
-private pullShown :: (m: *ScrollMotion, edge: ListEdge) -> f32 {
+private pullShown :: (m: *ScrollMotion, edge: ScrollEdge) -> f32 {
     a := if m.overscroll < 0.0 then -m.overscroll else m.overscroll;
     if edge == .rubberBand { return (1.0 - 1.0 / (a * RUBBER_BAND / m.extent + 1.0)) * m.extent; }
     p := a / m.extent;
     STRETCH_INTENSITY * p + STRETCH_INTENSITY * (1.0 - exp((0.0 - p * STRETCH_EXP_SCALE) as f64) as f32)
 }
 
-// The frame clock's step from the last advance to `nowNs`, capped; none before
-// the first frame.
+// The clock's step from the last frame to `nowNs`, capped; none before the
+// first frame. A frame can begin before the input it shows.
 private clockStep :: (m: *ScrollMotion, nowNs: i64) -> ?i64 {
     if last := m.lastFrameNs {
         s := nowNs - last;
+        if s < 0 { return 0; }
         if s > FLING_STEP_CAP_NS { s = FLING_STEP_CAP_NS; }
         return s;
     }
     null
 }
 
-// Carries the position on to the frame clock's reading, a millisecond at a
+// Carries the position on to the clock's reading `nowNs`, a millisecond at a
 // time. Within bounds a fling decays; `end` is the offset at which it meets an
 // end, when it meets one by then, and that end takes the fling into its
 // spring. Past an end a fling that heads for the content and carries further
 // than the pull spends the pull before it moves the content; any other
 // velocity there goes to the spring, which pulls the position back, and a
 // position the spring throws back within bounds flings on from the next frame.
-private advance :: (m: *ScrollMotion, nowNs: i64, end: ?f32, edge: ListEdge) {
-    step := clockStep(m, nowNs);
+private run :: (m: *ScrollMotion, nowNs: i64, end: ?f32, edge: ScrollEdge) {
     ms : i64 = 0;
-    m.lastFrameNs = nowNs;
-    if s := step {
+    if s := clockStep(m, nowNs) {
         ms = s / 1_000_000;
         // What the step holds short of a whole millisecond waits for the
-        // next frame.
-        m.lastFrameNs = nowNs - s % 1_000_000;
+        // next frame, and a frame no later than the last one leaves the clock.
+        if s > 0 { m.lastFrameNs = nowNs - s % 1_000_000; }
+    } else {
+        m.lastFrameNs = nowNs;
     }
     if m.held { return; }
     motion := edgeMotion(edge);
+    kept := retention(m.deceleration);
+    decay := kept as f32;
     while ms > 0 {
         ms -= 1;
         if m.overscroll == 0.0 {
@@ -406,18 +652,18 @@ private advance :: (m: *ScrollMotion, nowNs: i64, end: ?f32, edge: ListEdge) {
                 }
             }
             m.offset = to;
-            m.velocity *= FLING_DECAY;
+            m.velocity *= decay;
             continue;
         }
         pulled := if m.overscroll < 0.0 then -m.overscroll else m.overscroll;
-        if !m.springing and m.velocity * m.overscroll < 0.0 and flingTravel(m.velocity) > pulled {
+        if !m.springing and m.velocity * m.overscroll < 0.0 and flingTravel(m.velocity, kept) > pulled {
             x := m.overscroll + m.velocity * 0.001 * motion.spend;
             if x * m.overscroll <= 0.0 {
                 unpull(m, motion);
             } else {
                 m.overscroll = x;
             }
-            m.velocity *= FLING_DECAY;
+            m.velocity *= decay;
             continue;
         }
         if !m.springing {
@@ -442,7 +688,7 @@ private advance :: (m: *ScrollMotion, nowNs: i64, end: ?f32, edge: ListEdge) {
 }
 
 // One millisecond of the edge's spring on the pull.
-private springStep :: (m: *ScrollMotion, edge: ListEdge, motion: EdgeMotion) {
+private springStep :: (m: *ScrollMotion, edge: ScrollEdge, motion: EdgeMotion) {
     accel := 0.0 - motion.omega * motion.omega * m.overscroll - 2.0 * motion.damping * motion.omega * m.velocity;
     m.velocity += accel * 0.001;
     m.overscroll += m.velocity * 0.001;

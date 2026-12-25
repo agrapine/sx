@@ -82,10 +82,10 @@ export function platform(host) {
     function wheel(e) {
         e.preventDefault();
         const rect = canvas.getBoundingClientRect();
-        const scale = e.deltaMode === WheelEvent.DOM_DELTA_PAGE ? rect.height : 1;
+        const page = e.deltaMode === WheelEvent.DOM_DELTA_PAGE ? {x: rect.width, y: rect.height} : {x: 1, y: 1};
         host.exports.sx_browser_wheel(e.timeStamp, modifiers(e),
             e.clientX - rect.left, e.clientY - rect.top,
-            -e.deltaX * scale, -e.deltaY * scale, e.deltaMode === WheelEvent.DOM_DELTA_PIXEL);
+            -e.deltaX * page.x, -e.deltaY * page.y, e.deltaMode !== WheelEvent.DOM_DELTA_LINE);
     }
 
     // Hands the app the bytes of `files`, each at a path of its own. A file that

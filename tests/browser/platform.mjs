@@ -73,6 +73,15 @@ async function check(browser) {
     await expect(`move ${mouse} 80.0 100.0`);
     await expect(`up ${mouse}`);
 
+    const turn = (deltaMode, deltaX, deltaY) => page.evaluate(init =>
+        document.querySelector("canvas").dispatchEvent(new WheelEvent("wheel", {...init, cancelable: true})), {deltaMode, deltaX, deltaY});
+    await turn(0, 3, 12.5);
+    await expect("scroll .moved -3.0 -12.5");
+    await turn(1, 2, 1);
+    await expect("scroll .step -2.0 -1.0");
+    await turn(2, 1, -1);
+    await expect("scroll .moved -700.0 950.0");
+
     const cdp = await page.context().newCDPSession(page);
     const touch = (type, touchPoints) => cdp.send("Input.dispatchTouchEvent", {type, touchPoints});
     await touch("touchStart", [{x: 12, y: 184, id: 1}, {x: 212, y: 184, id: 2}]);
