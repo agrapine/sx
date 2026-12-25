@@ -21,23 +21,6 @@ if [ -n "${SX_SEED:-}" ] || [ -n "${SX_SEED_SHA256:-}" ]; then
 fi
 bash scripts/build-selfhost.sh "${args[@]}"
 
-if [[ $(uname -s) == Darwin ]]; then
-    websocket=library/modules/std/http/websocket
-    stress() {
-        local name=$1 runs=$2 jobs=$3 start=$SECONDS
-        mkdir "$work/$name.logs"
-        export bin="$work/$name" logs="$work/$name.logs"
-        seq "$runs" | xargs -P "$jobs" -I{} bash -c \
-            '"$bin" > "$logs/{}" 2>&1 && rm "$logs/{}" || true'
-        echo "STRESS $name: $(ls "$logs" | wc -l) of $runs runs failed, $jobs at a time, $((SECONDS - start)) s"
-        cat "$logs"/* 2>/dev/null | grep -aE 'FAIL|CRASH|assertion|unhandled|expected:|actual:' |
-            sed 's/  [0-9.]*m*s.*$//' | sort | uniq -c | sort -rn | head -40
-    }
-    sysctl net.inet.ip.portrange.first net.inet.ip.portrange.last net.inet.tcp.msl
-    "$SX_BIN" test --no-run --no-cache -o "$work/head" "$websocket.test.sx"
-    stress head 1500 8
-fi
-
 failed=()
 check() {
     local name=$1
