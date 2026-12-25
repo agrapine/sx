@@ -13,19 +13,27 @@
 // shows by rules L1 and L2.
 //
 // A line is as tall as the tallest run on it, and its runs share the
-// baseline that the largest ascent sets. A line of a right-to-left segment
-// is aligned to the right of the widest line.
+// baseline that the largest ascent sets. A run with a line height of its own
+// takes that height, with its glyphs centred in it. A line of a right-to-left
+// segment is aligned to the right of the widest line.
+//
+// The letter spacing of a run is part of the advance of its glyphs, so lines
+// break, carets draw and points hit with it.
 //
 // Offsets are UTF-8 bytes. A caret byte draws on the FIRST line whose
 // `caretEnd` it does not exceed: a caret at a soft-wrap boundary is the next
 // line's start. Where two runs of opposite direction meet, a caret draws at
 // the edge of the glyph that starts at its byte.
 @import "modules/std.sx";
+@import "modules/std/math.sx";
 @import "modules/std/mem.sx";
+@import "modules/std/unicode.sx";
 @import "modules/ui/types.sx";
 @import "modules/ui/glyph_cache.sx";
 @import "modules/ui/font.sx";
 @import "modules/ui/bidi.sx";
+@import "modules/ui/grapheme.sx";
+@import "vendors/kb_text_shape/kb_text_shape.sx";
 
 // What a run of a paragraph's text is set in and drawn with. `color` draws
 // the run's glyphs and its underline and strikethrough; `background` fills
@@ -33,11 +41,28 @@
 // baseline and is as tall as its face's line height at its size.
 TextStyle :: struct {
     size: f32 = 16.0;
+    // The distance from one baseline to the next, and the height of a line, in
+    // points: 1.5 times the size is `1.5 * size`. The glyphs are centred in it
+    // from their face's ascent to its descent. Null takes the face's.
+    lineHeight: ?f32 = null;
+    // The letter spacing, in em of the text's face: the space after each
+    // grapheme cluster, on the left of one that runs right to left, and less
+    // space where negative. It sets no optional ligature, and leaves the
+    // letters of a cursive script, such as Arabic, joined.
+    tracking: f32 = 0.0;
     font: Font = .{};
     color: Paint = COLOR_BLACK;
     background: ?Paint = null;
     underline: bool = false;
     strikethrough: bool = false;
+
+    // The style `k` times as large: its size and its line height.
+    scaled :: (self: TextStyle, k: f32) -> TextStyle {
+        s := self;
+        s.size = self.size * k;
+        if height := self.lineHeight { s.lineHeight = height * k; }
+        s
+    }
 }
 
 // A run of a paragraph's text: from the end of the run before it to byte
@@ -66,9 +91,11 @@ RichText :: struct {
     }
 }
 
-// One glyph placed in paragraph space: `y` is its baseline. The cluster it
-// draws holds bytes `byteOffset` to `byteEnd`, and `rtl` is whether the
-// cluster runs right to left.
+// One glyph placed in paragraph space: `x` is its pen and `y` its baseline.
+// The glyphs of a line take its width one after the other, each from `x` to
+// `x + advance`, and a glyph draws `dx` right of its pen. The cluster it draws
+// holds bytes `byteOffset` to `byteEnd`, and `rtl` is whether the cluster runs
+// right to left.
 PositionedGlyph :: struct {
     glyphIndex: u16;
     // The face the glyph is an index of: its run's, or the face a code point
@@ -77,9 +104,32 @@ PositionedGlyph :: struct {
     byteOffset: i64;
     byteEnd: i64;
     x: f32;
+    dx: f32 = 0.0;
     y: f32;
     advance: f32;
     rtl: bool;
+}
+
+// The glyphs next to each other on a line that draw one cluster: the
+// cluster's bytes, and the width it takes from `x`.
+private ClusterBox :: struct {
+    byteOffset: i64;
+    byteEnd: i64;
+    x: f32;
+    width: f32;
+    rtl: bool;
+}
+
+// The cluster that glyph `k` of `glyphs`, a line's, draws.
+private clusterBox :: (glyphs: []PositionedGlyph, k: i64) -> ClusterBox {
+    first := k;
+    while first > 0 and glyphs[first - 1].byteOffset == glyphs[k].byteOffset { first -= 1; }
+    box := ClusterBox{ byteOffset = glyphs[k].byteOffset, byteEnd = glyphs[k].byteEnd, x = glyphs[first].x, width = 0.0, rtl = glyphs[k].rtl };
+    while first < glyphs.len and glyphs[first].byteOffset == box.byteOffset {
+        box.width += glyphs[first].advance;
+        first += 1;
+    }
+    box
 }
 
 // Glyphs of one line, next to each other as they show, that one run sets:
@@ -153,15 +203,15 @@ Paragraph :: struct {
         Frame.make(run.x, line.top, run.width, line.height)
     }
 
-    // The glyph of `line` that the caret at `byte` draws by: the one whose
-    // cluster holds the byte, else the one whose cluster ends at it.
-    caretGlyph :: (self: *Paragraph, line: ParaLine, byte: i64) -> ?PositionedGlyph {
+    // The cluster of `line` that the caret at `byte` draws by: the one that
+    // holds the byte, else the one that ends at it.
+    caretCluster :: (self: *Paragraph, line: ParaLine, byte: i64) -> ?ClusterBox {
         glyphs := self.glyphs.items[line.firstGlyph..line.firstGlyph + line.glyphCount];
-        for g in glyphs {
-            if g.byteOffset <= byte and byte < g.byteEnd { return g; }
+        for g, k in glyphs, 0.. {
+            if g.byteOffset <= byte and byte < g.byteEnd { return clusterBox(glyphs, k); }
         }
-        for g in glyphs {
-            if g.byteEnd == byte { return g; }
+        for g, k in glyphs, 0.. {
+            if g.byteEnd == byte { return clusterBox(glyphs, k); }
         }
         null
     }
@@ -171,12 +221,12 @@ Paragraph :: struct {
     caretRect :: (self: *Paragraph, byte: i64) -> Frame {
         line := self.lines.items[self.lineOf(byte)];
         x := if line.rtl then line.x + line.width else line.x;
-        if g := self.caretGlyph(line, byte) {
-            if byte < g.byteEnd {
-                share := (byte - g.byteOffset) as f32 / (g.byteEnd - g.byteOffset) as f32 * g.advance;
-                x = if g.rtl then g.x + g.advance - share else g.x + share;
+        if c := self.caretCluster(line, byte) {
+            if byte < c.byteEnd {
+                share := (byte - c.byteOffset) as f32 / (c.byteEnd - c.byteOffset) as f32 * c.width;
+                x = if c.rtl then c.x + c.width - share else c.x + share;
             } else {
-                x = if g.rtl then g.x else g.x + g.advance;
+                x = if c.rtl then c.x else c.x + c.width;
             }
         }
         Frame.make(x, line.top, 0.0, line.height)
@@ -186,8 +236,8 @@ Paragraph :: struct {
     // left. Where no cluster lies there, the line's direction.
     rtlBeside :: (self: *Paragraph, byte: i64) -> bool {
         line := self.lines.items[self.lineOf(byte)];
-        g := self.caretGlyph(line, byte) ?? return line.rtl;
-        g.rtl
+        c := self.caretCluster(line, byte) ?? return line.rtl;
+        c.rtl
     }
 
     // The caret byte nearest to a paragraph-space point: the line at its `y`
@@ -196,20 +246,20 @@ Paragraph :: struct {
     indexAt :: (self: *Paragraph, point: Point) -> i64 {
         line := self.lines.items[self.rowAt(point.y)];
         if line.glyphCount == 0 { return line.byteStart; }
-        g := self.glyphAt(line, point.x);
-        left := point.x < g.x + g.advance * 0.5;
-        byte := if left == g.rtl then g.byteEnd else g.byteOffset;
+        c := self.clusterUnder(line, point.x);
+        left := point.x < c.x + c.width * 0.5;
+        byte := if left == c.rtl then c.byteEnd else c.byteOffset;
         if byte > line.caretEnd { byte = line.caretEnd; }
         byte
     }
 
     // The first byte of the cluster under a paragraph-space point: the line
-    // at its `y` (clamped), then the glyph its `x` falls in, the line's last
-    // glyph past them all.
+    // at its `y` (clamped), then the cluster its `x` falls in, the line's last
+    // one past them all.
     clusterAt :: (self: *Paragraph, point: Point) -> i64 {
         line := self.lines.items[self.rowAt(point.y)];
         if line.glyphCount == 0 { return line.byteStart; }
-        self.glyphAt(line, point.x).byteOffset
+        self.clusterUnder(line, point.x).byteOffset
     }
 
     // The boxes the clusters of bytes `lo` to `hi` take, in paragraph space:
@@ -243,14 +293,14 @@ Paragraph :: struct {
         row
     }
 
-    // The glyph of `line`, which sets one or more, that `x` falls in; its
-    // last glyph past them all.
-    glyphAt :: (self: *Paragraph, line: ParaLine, x: f32) -> PositionedGlyph {
+    // The cluster of `line`, which sets one or more, that `x` falls in; its
+    // last cluster past them all.
+    clusterUnder :: (self: *Paragraph, line: ParaLine, x: f32) -> ClusterBox {
         glyphs := self.glyphs.items[line.firstGlyph..line.firstGlyph + line.glyphCount];
-        for g in glyphs {
-            if x < g.x + g.advance { return g; }
+        for g, k in glyphs, 0.. {
+            if x < g.x + g.advance { return clusterBox(glyphs, k); }
         }
-        glyphs[glyphs.len - 1]
+        clusterBox(glyphs, glyphs.len - 1)
     }
 }
 
@@ -260,11 +310,34 @@ private LayoutRun :: struct {
     face: ?*Face;
     size: f32;
     features: FontFeatures;
+    lineHeight: ?f32;
+    tracking: f32;
+
+    // How far the run, whose face has the metrics `m` at its size, reaches
+    // above the baseline of its line, and how tall it is.
+    above :: (self: LayoutRun, m: LineMetrics) -> f32 {
+        height := self.lineHeight ?? return m.ascent;
+        // From its face's ascent to its descent, text is as tall as its size.
+        (height - self.size) * 0.5 + m.ascent
+    }
+
+    height :: (self: LayoutRun, m: LineMetrics) -> f32 => self.lineHeight ?? m.height;
+
+    // The space after each grapheme cluster, in points.
+    spacing :: (self: LayoutRun) -> f32 {
+        face := self.face ?? return self.tracking * self.size;
+        self.tracking * face.emForSize(self.size)
+    }
 }
 
-// Text in one font, at one size.
-layoutParagraph :: (text: string, fontSize: f32, maxWidth: ?f32, font: Font = .{}) -> Paragraph {
-    spans : [1]LayoutRun = .[LayoutRun{ end = text.len, face = faceOf(font), size = fontSize, features = font.features }];
+private layoutRunOf :: (end: i64, style: TextStyle) -> LayoutRun => LayoutRun{
+    end = end, face = faceOf(style.font), size = style.size, features = style.font.features,
+    lineHeight = style.lineHeight, tracking = style.tracking,
+};
+
+// Text in one font, at one size, line height and letter spacing.
+layoutParagraph :: (text: string, fontSize: f32, maxWidth: ?f32, font: Font = .{}, lineHeight: ?f32 = null, tracking: f32 = 0.0) -> Paragraph {
+    spans : [1]LayoutRun = .[layoutRunOf(text.len, .{ size = fontSize, font = font, lineHeight = lineHeight, tracking = tracking })];
     layoutIn(text, spans[..], maxWidth, .auto)
 }
 
@@ -280,20 +353,20 @@ layoutRich :: (text: string, runs: []TextRun, maxWidth: ?f32, direction: TextDir
 private layoutRunsOf :: (text: string, runs: []TextRun) -> List(LayoutRun) {
     process.assert(runs.len > 0 and runs[runs.len - 1].end == text.len, "the runs of a paragraph end at its text's end");
     spans := List(LayoutRun){};
-    for r in runs {
-        spans.append(LayoutRun{ end = r.end, face = faceOf(r.style.font), size = r.style.size, features = r.style.font.features });
-    }
+    for r in runs { spans.append(layoutRunOf(r.end, r.style)); }
     spans
 }
 
 // A glyph of a segment in the order of the text: a right-to-left piece's
 // glyphs are reversed from the order they show. `dx` is its offset from its
-// pen.
+// pen. `startsGrapheme` tells the first glyph of a cluster that starts where a
+// grapheme cluster does.
 private LogicalGlyph :: struct {
     glyphIndex: u16;
     face: ?*Face;
     byteOffset: i64;
     byteEnd: i64;
+    startsGrapheme: bool;
     dx: f32;
     dy: f32;
     advance: f32;
@@ -360,13 +433,13 @@ private shapeSegment :: (text: string, segStart: i64, segEnd: i64, spans: []Layo
         while end < segEnd and end < spans[run].end and bidi.levels.items[end - segStart] == level { end += 1; }
         rtl := level & 1 == 1;
         shaped.len = 0;
-        shapeRun(text[at..end], spans[run].face, spans[run].size, spans[run].features, rtl, shaped);
+        shapeRun(text[at..end], spans[run].face, spans[run].size, spans[run].features, rtl, shaped, ligatures = spans[run].tracking == 0.0);
         first := stream.len;
         pen : f32 = 0.0;
         for g in shaped.items {
             stream.append(LogicalGlyph{
                 glyphIndex = g.glyphIndex, face = g.face, byteOffset = at + g.byteOffset, byteEnd = 0,
-                dx = g.x - pen, dy = g.y, advance = g.advance, level = level, run = run,
+                startsGrapheme = false, dx = g.x - pen, dy = g.y, advance = g.advance, level = level, run = run,
             });
             pen += g.advance;
         }
@@ -388,12 +461,63 @@ private shapeSegment :: (text: string, segStart: i64, segEnd: i64, spans: []Layo
     i := stream.len - 1;
     while i >= 0 {
         g : *LogicalGlyph = *stream.items[i];
-        if g.byteOffset != clusterStart {
+        if g.byteOffset < clusterStart {
             clusterEnd = clusterStart;
             clusterStart = g.byteOffset;
         }
+        // A glyph the shaper moved before those of earlier bytes, such as the
+        // vowel sign I of Devanagari, is of their cluster.
+        g.byteOffset = clusterStart;
         g.byteEnd = clusterEnd;
         i -= 1;
+    }
+    segment := text[segStart..segEnd];
+    starts := graphemeStarts(segment);
+    k : i64 = 0;
+    for *g, n in stream.items, 0.. {
+        if n > 0 and stream.items[n - 1].byteOffset == g.byteOffset { continue; }
+        at = g.byteOffset - segStart;
+        while k < starts.len and starts.items[k] < at { k += 1; }
+        g.startsGrapheme = k < starts.len and starts.items[k] == at;
+    }
+    for s in spans {
+        if s.tracking != 0.0 {
+            spaceClusters(segment, segStart, starts.items, spans, stream.items);
+            break;
+        }
+    }
+    starts.deinit();
+}
+
+private KBTS_DEFAULT_IGNORABLE :: 2;
+
+// Whether letter spacing follows the grapheme cluster that starts with `cp`:
+// not a letter of a cursive script, whose joins it would open, and not a
+// character that shows nothing.
+private takesSpacing :: (cp: u32) -> bool {
+    kb_text_shape.kbts_sx_IsCursiveLetter(cp) == 0
+        and kb_text_shape.kbts_sx_UnicodeFlags(cp) & KBTS_DEFAULT_IGNORABLE == 0
+}
+
+// Adds the letter spacing of each run after the grapheme clusters it sets.
+// `glyphs` are those of `segment`, which starts at byte `segStart`, in the
+// order of the text, and `starts` are the bytes its grapheme clusters start
+// at, from the segment's start. The space goes on the side of the cluster where
+// the text goes on: the glyph it is added to draws past it in a right-to-left
+// cluster.
+private spaceClusters :: (segment: string, segStart: i64, starts: []i64, spans: []LayoutRun, glyphs: []LogicalGlyph) {
+    // How many grapheme clusters start before the end of the glyph's cluster.
+    begun : i64 = 0;
+    for *g, i in glyphs, 0.. {
+        if i + 1 < glyphs.len and glyphs[i + 1].byteOffset == g.byteOffset { continue; }
+        end := g.byteEnd - segStart;
+        while begun < starts.len and starts[begun] < end { begun += 1; }
+        next := if begun < starts.len then starts[begun] else segment.len;
+        if next != end { continue; }
+        if !takesSpacing(unicode.utf8.decodeLossy(segment[starts[begun - 1]..]).cp) { continue; }
+        space := spans[g.run].spacing();
+        g.advance += space;
+        if g.level & 1 == 1 { g.dx += space; }
     }
 }
 
@@ -402,22 +526,23 @@ private shapeSegment :: (text: string, segStart: i64, segEnd: i64, spans: []Layo
 private emptyLine :: (para: *Paragraph, at: i64, caretEnd: i64, spans: []LayoutRun, rtl: bool, top: f32) -> f32 {
     span := spans[spanAt(spans, at)];
     m := lineMetricsIn(span.face, span.size);
+    height := span.height(m);
     para.lines.append(ParaLine{
         firstGlyph = para.glyphs.len, glyphCount = 0,
         firstRun = para.runs.len, runCount = 0,
         byteStart = at, caretEnd = caretEnd,
-        x = 0.0, width = 0.0, top = top, height = m.height, baseline = top + m.ascent, rtl = rtl,
+        x = 0.0, width = 0.0, top = top, height = height, baseline = top + span.above(m), rtl = rtl,
     });
-    top + m.height
+    top + height
 }
 
 // A width that went through f32 frame arithmetic, a box's padding added and
 // taken off again, can be a step short of the line it was measured from.
 private WRAP_SLACK :f32: 1.0 / 64.0;
 
-// Breaks one segment's glyphs, in the order of the text, into lines, and
-// places each line's glyphs in the order they show. Answers the top of the
-// line after the segment's last.
+// Breaks one segment's glyphs, in the order of the text, into lines, between
+// grapheme clusters only, and places each line's glyphs in the order they
+// show. Answers the top of the line after the segment's last.
 private breakSegment :: (para: *Paragraph, stream: []LogicalGlyph, text: string, segStart: i64, segEnd: i64, spans: []LayoutRun, bidi: *BidiLevels, maxWidth: ?f32, segTop: f32) -> f32 {
     rtl := bidi.paragraph & 1 == 1;
     if stream.len == 0 { return emptyLine(para, segStart, segEnd, spans, rtl, segTop); }
@@ -432,18 +557,24 @@ private breakSegment :: (para: *Paragraph, stream: []LogicalGlyph, text: string,
         opportunity : ?i64 = null;
         inkAtOpportunity : f32 = 0.0;
         while i < stream.len {
-            g := stream[i];
-            space := text[g.byteOffset] == ' ';
-            if !space and i > lineStart and g.byteOffset != stream[i - 1].byteOffset {
-                if w := maxWidth { if width + g.advance > w + WRAP_SLACK { break; } }
+            next := i + 1;
+            after := width + stream[i].advance;
+            while next < stream.len and !stream[next].startsGrapheme {
+                after += stream[next].advance;
+                next += 1;
             }
-            width += g.advance;
-            i += 1;
-            if space {
+            startsSpace := text[stream[i].byteOffset] == ' ';
+            // A space that carries a mark shows.
+            shows := !startsSpace or next > i + 1;
+            if shows and i > lineStart {
+                if w := maxWidth { if after > w + WRAP_SLACK { break; } }
+            }
+            width = after;
+            i = next;
+            if shows { ink = width; }
+            if startsSpace {
                 opportunity = i;
                 inkAtOpportunity = ink;
-            } else {
-                ink = width;
             }
         }
         end := i;
@@ -555,16 +686,18 @@ private placeLine :: (para: *Paragraph, glyphs: []LogicalGlyph, caretEnd: i64, s
         r.width += g.advance;
         para.glyphs.append(PositionedGlyph{
             glyphIndex = g.glyphIndex, face = g.face, byteOffset = g.byteOffset, byteEnd = g.byteEnd,
-            x = pen + g.dx, y = g.dy, advance = g.advance, rtl = g.level & 1 == 1,
+            x = pen, dx = g.dx, y = g.dy, advance = g.advance, rtl = g.level & 1 == 1,
         });
         pen += g.advance;
     }
 
-    ascent : f32 = 0.0;
-    descent : f32 = 0.0;
+    ascent := f32.min;
+    descent := f32.min;
     for r in para.runs.items[firstRun..] {
-        if r.metrics.ascent > ascent { ascent = r.metrics.ascent; }
-        if r.metrics.height - r.metrics.ascent > descent { descent = r.metrics.height - r.metrics.ascent; }
+        span := spans[r.run];
+        above := span.above(r.metrics);
+        ascent = math.max(ascent, above);
+        descent = math.max(descent, span.height(r.metrics) - above);
     }
     baseline := top + ascent;
     for *r in para.runs.items[firstRun..] { r.baseline = baseline; }
@@ -581,15 +714,15 @@ private placeLine :: (para: *Paragraph, glyphs: []LogicalGlyph, caretEnd: i64, s
 }
 
 // The size a run takes on one line.
-measureText :: (text: string, fontSize: f32, font: Font = .{}) -> Size {
-    paragraphFor(text, fontSize, null, font).size
+measureText :: (text: string, fontSize: f32, font: Font = .{}, lineHeight: ?f32 = null, tracking: f32 = 0.0) -> Size {
+    paragraphFor(text, fontSize, null, font, lineHeight, tracking).size
 }
 
 private PARAGRAPH_CACHE_BYTES :: 4 * 1024 * 1024;
 
-// `hash` folds the text's bytes, each run's end, face, quantized size and
-// features, and the direction; an unbounded layout is keyed at an infinite
-// width.
+// `hash` folds the text's bytes, each run's end, face, quantized size,
+// features, line height and letter spacing, and the direction; an unbounded
+// layout is keyed at an infinite width.
 private ParaKey :: struct {
     hash: u64;
     width: f32;
@@ -617,6 +750,8 @@ private keyHash :: (text: string, spans: []LayoutRun, direction: TextDirection) 
         h = mix(h, faceKey(s.face));
         h = mix(h, quantizeSize(s.size) as u64);
         h = mix(h, s.features as u64);
+        if height := s.lineHeight { h = mix(h, @reinterpret(u32, height)); }
+        h = mix(h, @reinterpret(u32, s.tracking));
     }
     mix(h, direction as u64)
 }
@@ -632,6 +767,7 @@ private sameSpans :: (a: []LayoutRun, b: []LayoutRun) -> bool {
     while i < a.len {
         if a[i].end != b[i].end or a[i].face != b[i].face or a[i].features != b[i].features { return false; }
         if quantizeSize(a[i].size) != quantizeSize(b[i].size) { return false; }
+        if a[i].lineHeight != b[i].lineHeight or a[i].tracking != b[i].tracking { return false; }
         i += 1;
     }
     true
@@ -660,8 +796,8 @@ ParagraphCache :: struct {
         self.frame += 1;
     }
 
-    get :: (self: *ParagraphCache, text: string, fontSize: f32, maxWidth: ?f32, font: Font = .{}) -> *Paragraph {
-        spans : [1]LayoutRun = .[LayoutRun{ end = text.len, face = faceOf(font), size = fontSize, features = font.features }];
+    get :: (self: *ParagraphCache, text: string, fontSize: f32, maxWidth: ?f32, font: Font = .{}, lineHeight: ?f32 = null, tracking: f32 = 0.0) -> *Paragraph {
+        spans : [1]LayoutRun = .[layoutRunOf(text.len, .{ size = fontSize, font = font, lineHeight = lineHeight, tracking = tracking })];
         self.lookup(text, spans[..], maxWidth, .auto)
     }
 
@@ -755,12 +891,12 @@ private sameBytes :: (a: string, b: string) -> bool {
 // the ambient allocator.
 @context.extend paragraphs: ?*ParagraphCache = null;
 
-paragraphFor :: (text: string, fontSize: f32, maxWidth: ?f32, font: Font = .{}) -> *Paragraph {
+paragraphFor :: (text: string, fontSize: f32, maxWidth: ?f32, font: Font = .{}, lineHeight: ?f32 = null, tracking: f32 = 0.0) -> *Paragraph {
     if cache := context.paragraphs {
-        return cache.get(text, fontSize, maxWidth, font);
+        return cache.get(text, fontSize, maxWidth, font, lineHeight, tracking);
     }
     p := context.allocator.create(Paragraph);
-    p.* = layoutParagraph(text, fontSize, maxWidth, font);
+    p.* = layoutParagraph(text, fontSize, maxWidth, font, lineHeight, tracking);
     p
 }
 
