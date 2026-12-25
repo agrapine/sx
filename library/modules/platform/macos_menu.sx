@@ -26,6 +26,8 @@ NSMenu :: @ObjcClass("NSMenu", extends = NSObject) @extern() {
     itemAtIndex   :: (self: *Self, index: i64) -> *NSMenuItem;
     insertItem_atIndex :: (self: *Self, item: *NSMenuItem, index: i64);
     removeItemAtIndex  :: (self: *Self, index: i64);
+    indexOfItem   :: (self: *Self, item: *NSMenuItem) -> i64;
+    removeItem    :: (self: *Self, item: *NSMenuItem);
     // Whether an item took the key down `event`.
     performKeyEquivalent :: (self: *Self, event: *NSEvent) -> BOOL;
     performActionForItemAtIndex :: (self: *Self, index: i64);
@@ -167,12 +169,21 @@ private macModifiers :: (s: Shortcut) -> u64 {
     mask
 }
 
-// A menu of the bar as it is, by a digest of what it was made from, and how many of
-// its items are the app's. AppKit puts others after them, such as the windows.
+// A menu of the bar as it is, by a digest of what it was made from, and its items
+// that are the app's. AppKit puts others after them and between them, such as the
+// windows, and a hidden one for each other shortcut of an action.
 private MacMenu :: struct {
     digest: u64;
     role: ?BarRole;
-    count: i64;
+    items: List(MacItem);
+}
+
+// An item of the app as it is, by a digest of the row that it was made from, and the
+// items in the menu that it opens.
+private MacItem :: struct {
+    item: *NSMenuItem;
+    digest: ?u64 = null;
+    inside: List(MacItem);
 }
 
 MacMenuBar :: struct {
@@ -204,6 +215,7 @@ MacMenuBar :: struct {
         NSNotificationCenter.defaultCenter().removeObserver(self.bar);
         self.bar.release();
         gpa.free(self.name);
+        for *m in self.menus { drop(*m.items, 0); }
         self.menus.deinit();
     }
 
@@ -219,6 +231,7 @@ MacMenuBar :: struct {
             at += 1;
         }
         while self.menus.len > at {
+            drop(*self.menus.items[self.menus.len - 1].items, 0);
             _ = self.menus.pop();
             self.bar.removeItemAtIndex(self.menus.len);
         }
@@ -234,13 +247,13 @@ MacMenuBar :: struct {
             top.setSubmenu(newMenu(m.title));
             self.bar.insertItem_atIndex(top, at);
             top.release();
-            self.menus.append(.{ digest = ~d, role = m.role, count = 0 });
+            self.menus.append(.{ digest = ~d, role = m.role, items = .{ allocator = self.menus.allocator } });
         }
         was: *MacMenu = *self.menus.items[at];
         if was.digest == d and was.role == m.role { return; }
         if was.role != m.role {
             self.bar.itemAtIndex(at).setSubmenu(newMenu(m.title));
-            was.count = 0;
+            drop(*was.items, 0);
         }
         title := nsstring(if m.role == .app then self.name else m.title);
         self.bar.itemAtIndex(at).setTitle(title);
@@ -250,10 +263,10 @@ MacMenuBar :: struct {
         scratch := mem.Arena.init(1024);
         defer scratch.deinit();
         push .{ allocator = scratch } {
-            rows := if m.role == .app then self.appRows(m.rows) else m.rows;
-            self.fill(inside, rows, was.count);
-            was.* = .{ digest = d, role = m.role, count = rows.len };
+            self.fill(inside, if m.role == .app then self.appRows(m.rows) else m.rows, *was.items);
         }
+        was.digest = d;
+        was.role = m.role;
     }
 
     // The menu of the app: what it adds stands between About and Hide.
@@ -276,39 +289,38 @@ MacMenuBar :: struct {
     named :: (self: *MacMenuBar, item: StandardItem) -> BarRow =>
         .standard(.{ item = item, title = format("{} {}", standardTitle(item), self.name), enabled = true });
 
-    // Makes the first `had` items of `menu` those of `rows`, in place where they
-    // are of one kind.
-    fill :: (self: *MacMenuBar, menu: *NSMenu, rows: []BarRow, had: i64) {
-        left := had;
+    // Makes `items`, those of the app in `menu`, the ones of `rows`, in place where
+    // they are of one kind.
+    fill :: (self: *MacMenuBar, menu: *NSMenu, rows: []BarRow, items: *List(MacItem)) {
         for r, i in rows, 0.. {
             divider := match r { case .divider: true; else: false; };
-            if i == left or (menu.itemAtIndex(i).isSeparatorItem() != 0) != divider {
-                if divider {
-                    menu.insertItem_atIndex(NSMenuItem.separatorItem(), i);
-                } else {
-                    fresh := NSMenuItem.alloc().init() as *NSMenuItem;
-                    menu.insertItem_atIndex(fresh, i);
-                    fresh.release();
-                }
-                left += 1;
+            if i == items.len or (items.items[i].item.isSeparatorItem() != 0) != divider {
+                at := if i == 0 then 0 else menu.indexOfItem(items.items[i - 1].item) + 1;
+                item := if divider then NSMenuItem.separatorItem() else NSMenuItem.alloc().init().autorelease() as *NSMenuItem;
+                menu.insertItem_atIndex(item, at);
+                items.insert(i, .{ item = item, inside = .{ allocator = self.menus.allocator } });
             }
-            if !divider { self.set(menu.itemAtIndex(i), r); }
+            h := source_site.Hasher{};
+            writeRow(*h, r);
+            slot: *MacItem = *items.items[i];
+            if was := slot.digest { if was == h.state { continue; } }
+            slot.digest = h.state;
+            self.set(slot, r);
         }
-        while left > rows.len {
-            left -= 1;
-            menu.removeItemAtIndex(left);
-        }
+        for left in items.items[rows.len..items.len] { menu.removeItem(left.item); }
+        drop(items, rows.len);
     }
 
-    set :: (self: *MacMenuBar, item: *NSMenuItem, r: BarRow) {
+    set :: (self: *MacMenuBar, slot: *MacItem, r: BarRow) {
+        item := slot.item;
         match r {
             case .item: |i| {
-                self.plain(item, i.title, i.key, i.enabled);
+                self.plain(slot, i.title, i.key, i.enabled);
                 self.acts(item, "chooseItem:", i.id as i64);
                 item.setState(if i.checked ?? false then 1 else 0);
             }
             case .standard: |s| {
-                self.plain(item, s.title, standardKey(s.item), s.enabled);
+                self.plain(slot, s.title, standardKey(s.item), s.enabled);
                 item.setTarget(null);
                 item.setAction(macAction(s.item));
                 for e, tag in EDITS, 0.. { if e == s.item { self.acts(item, "chooseEdit:", tag); } }
@@ -318,12 +330,12 @@ MacMenuBar :: struct {
                 inside := item.submenu() ?? newMenu(m.title);
                 // The item gets the action of AppKit that opens the menu.
                 if item.submenu() == null {
-                    self.plain(item, m.title, null, true);
+                    self.plain(slot, m.title, null, true);
                     item.setSubmenu(inside);
                 }
                 item.setTitle(title);
                 inside.setTitle(title);
-                self.fill(inside, m.rows, inside.numberOfItems());
+                self.fill(inside, m.rows, *slot.inside);
             }
             case .divider: {}
         }
@@ -335,8 +347,10 @@ MacMenuBar :: struct {
         item.setTag(tag);
     }
 
-    plain :: (self: *MacMenuBar, item: *NSMenuItem, title: string, key: ?Shortcut, enabled: bool) {
+    plain :: (self: *MacMenuBar, slot: *MacItem, title: string, key: ?Shortcut, enabled: bool) {
+        item := slot.item;
         item.setSubmenu(null);
+        drop(*slot.inside, 0);
         item.setTitle(nsstring(title));
         item.setEnabled(if enabled then 1 else 0);
         item.setState(0);
@@ -355,6 +369,13 @@ private newMenu :: (title: string) -> *NSMenu {
     m.autorelease()
 }
 
+// Lets go of what is known of `items` from the one at `from` on.
+private drop :: (items: *List(MacItem), from: i64) {
+    for *i in items.items[from..items.len] { drop(*i.inside, 0); }
+    items.len = from;
+    if from == 0 { items.deinit(); }
+}
+
 private digest :: (m: BarMenu) -> u64 {
     h := source_site.Hasher{};
     write(*h, m);
@@ -364,26 +385,28 @@ private digest :: (m: BarMenu) -> u64 {
 private write :: (h: *source_site.Hasher, m: BarMenu) {
     h.writeString(m.title);
     h.writeU64Le(m.rows.len as u64);
-    for r in m.rows {
-        match r {
-            case .item: |i| {
-                h.writeString(i.title);
-                h.writeU64Le(i.id);
-                checked : u64 = if on := i.checked { if on then 2 else 1 } else { 0 };
-                h.writeU64Le(checked << 1 | (if i.enabled then 1 else 0));
-                if k := i.key {
-                    m := k.modifiers();
-                    code : u64 = match k.key { case .char: |c| c as u64; else: 256; };
-                    held : u64 = (if m.shift then 1 else 0) | (if m.control then 2 else 0) | (if m.alt then 4 else 0) | (if m.meta then 8 else 0);
-                    h.writeU64Le(code << 16 | (@tag(k.key) as u64) << 8 | held);
-                }
+    for r in m.rows { writeRow(h, r); }
+}
+
+private writeRow :: (h: *source_site.Hasher, r: BarRow) {
+    match r {
+        case .item: |i| {
+            h.writeString(i.title);
+            h.writeU64Le(i.id);
+            checked : u64 = if on := i.checked { if on then 2 else 1 } else { 0 };
+            h.writeU64Le(checked << 1 | (if i.enabled then 1 else 0));
+            if k := i.key {
+                m := k.modifiers();
+                code : u64 = match k.key { case .char: |c| c as u64; else: 256; };
+                held : u64 = (if m.shift then 1 else 0) | (if m.control then 2 else 0) | (if m.alt then 4 else 0) | (if m.meta then 8 else 0);
+                h.writeU64Le(code << 16 | (@tag(k.key) as u64) << 8 | held);
             }
-            case .standard: |s| {
-                h.writeString(s.title);
-                h.writeU64Le((@tag(s.item) as u64) << 1 | (if s.enabled then 1 else 0));
-            }
-            case .menu: |inner| write(h, inner);
-            case .divider: h.writeByte(1);
         }
+        case .standard: |s| {
+            h.writeString(s.title);
+            h.writeU64Le((@tag(s.item) as u64) << 1 | (if s.enabled then 1 else 0));
+        }
+        case .menu: |inner| write(h, inner);
+        case .divider: h.writeByte(1);
     }
 }
