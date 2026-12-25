@@ -754,6 +754,9 @@ ANDROID_ALLOW_WHILE_IDLE_API :i32: 23;
 // the night mode that is on. The other two are undefined (0) and no (0x10).
 ANDROID_UI_MODE_NIGHT_MASK :i32: 0x30;
 ANDROID_UI_MODE_NIGHT_YES  :i32: 0x20;
+// android.util.DisplayMetrics.DENSITY_DEFAULT: the densityDpi at which a dp is
+// a pixel.
+ANDROID_DENSITY_DEFAULT : f32 : 160.0;
 // android.view.View.
 ANDROID_SYSTEM_UI_FLAG_LAYOUT_STABLE          :i32: 0x100;
 ANDROID_SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION :i32: 0x200;
@@ -1075,6 +1078,9 @@ AndroidPlatform :: struct {
     // When 0, the platform reports viewport = pixel (1:1 logical/physical),
     // i.e. `dpiScale = 1.0`. Read under `uiMutex` once the platform runs.
     logicalW: f32 = 0.0;
+    // Set by consumer code BEFORE the first Activity attaches: a point is one
+    // dp of the display the Activity shows on, whatever `logicalW` is.
+    followsDensity: bool = false;
 
     // Panel refresh rate in Hz, used to pace runFrameLoop. Consumers
     // should set it from Display.getRefreshRate() in their Activity's
@@ -1146,8 +1152,8 @@ AndroidPlatform :: struct {
     eglSurface: ?*void = null;
 
     // The viewport, under `uiMutex`, which `viewport` reads whole: the
-    // window's size in pixels and the scale derived from it (pixelW /
-    // logicalW when logicalW > 0, else 1.0). The UI thread changes it as it
+    // window's size in pixels and the scale `sxAndroidScale` gives it. The UI
+    // thread changes it as it
     // attaches a window and as the surface changes. A frame takes the size
     // of the EGL surface it draws into, whose buffers follow a change of the
     // surface a frame or more later.
@@ -1261,6 +1267,9 @@ AndroidPlatform :: struct {
     keyboardPx:      i32 = 0;
     motionReduced:   bool = false;
     systemAppearance: ?Appearance = null;
+    // The factor the user scales text by; null until a view attaches.
+    fontScale:       ?f32 = null;
+    density:         f32 = 1.0;
     touchExploring:  bool = false;
     // The text toolbar the render thread wants shown, and the serial of the
     // latest toolbar that ended on the UI thread, null until a toolbar ends.
@@ -1344,22 +1353,15 @@ AndroidPlatform :: struct {
     // that each player reports to, which `androidAppAttach` sets.
     mediaListener: ?*void = null;
 
+    // What publishes the frames to TalkBack; null where the app runs no shell.
+    reader: ?SpokenReader = null;
+
     // The name the system's settings give the app's notification channel.
     notificationChannelName: string = "Notifications";
 
     // The runtime path of the app's JobService class, which runs its
     // background fetch: `co/example/app/SxFetch`. Unset, the app has none.
     backgroundFetchService: ?string = null;
-
-    // Whether touch exploration is on, which TalkBack turns on, as the UI
-    // thread last heard while the app's `TalkBackNodes` follow it. The app
-    // hands it to its root as `speaking` each frame.
-    speaking :: (self: *AndroidPlatform) -> bool {
-        c.pthread_mutex_lock(*self.uiMutex);
-        on := self.touchExploring;
-        c.pthread_mutex_unlock(*self.uiMutex);
-        on
-    }
 
     viewport :: (self: *AndroidPlatform) -> AndroidViewport {
         c.pthread_mutex_lock(*self.uiMutex);
@@ -1368,84 +1370,6 @@ AndroidPlatform :: struct {
         v
     }
 
-    // Lays the WebView of each page of `regions` over the surface, in the
-    // order of the regions: the WebView takes the size of its page, scaled
-    // on each axis to the frame of its region, in a view that clips it to
-    // the clip of its region. A WebView of no region hides. A frame calls it
-    // on the render thread after its commit, with what the frame committed,
-    // and the UI thread lays the views out at its next wake.
-    placeWebPages :: (self: *AndroidPlatform, regions: []WebRegion) {
-        places : List(AndroidWebPlace) = .{};
-        for r in regions {
-            places.append(.{ page = (r.page as? *AndroidWebPage)?!, frame = r.frame, size = r.size, clip = r.clip, opacity = r.opacity, interactive = r.interactive });
-        }
-        c.pthread_mutex_lock(*self.webMutex);
-        if last := self.webPlaces {
-            held := last;
-            held.deinit();
-        }
-        self.webPlaces = places;
-        c.pthread_mutex_unlock(*self.webMutex);
-        sxAndroidWakeUi(self);
-    }
-
-    // Shows the photo picker at the UI thread's next wake: from API 33 the
-    // system's, which needs no leave to read the photos, and below it an app
-    // that gets content of an image type. The photos the user picks arrive as
-    // `picked`, as `pickFiles` gives files.
-    pickPhotos :: (self: *AndroidPlatform, multiple: bool) {
-        sxAndroidPostPick(self, .{ picker = .photos, multiple = multiple });
-    }
-
-    // Dictates what the user says into `session`, the session of a text
-    // field or an editor, which stays until the dictation ends. A dictation
-    // that goes ends first, and a run the keyboard marked is committed. From
-    // API 23 the user is asked to let the app record audio where they did
-    // not let it yet, and the app's Activity hands its
-    // `onRequestPermissionsResult` to `sxAndroidPermissionsAnswered`. While
-    // the microphone hears, each partial result of the system's speech
-    // recognizer shows as the session's marked run, and the final one is
-    // committed at the caret once the user stops speaking. `dictationEnded`
-    // says how the dictation ended. A dictation before a text input attaches
-    // ends `.unavailable`.
-    dictate :: (self: *AndroidPlatform, session: *TextInputSession) {
-        self.cancelDictation();
-        if session.isComposing() {
-            session.commitMarked();
-            if self.session == session { sxAndroidPostRestart(self); }
-        }
-        self.dictations += 1;
-        d := self.imeQueue.gpa.create(AndroidDictation);
-        d.* = .{ session = session, serial = self.dictations };
-        self.dictation = d;
-        if self.wakeFd == null {
-            sxAndroidEndDictation(self, .unavailable);
-            return;
-        }
-        sxAndroidAskDictation(self, .start(d.serial));
-    }
-
-    // The microphone stops, and the dictation ends once the recognizer gave
-    // the final text of what it heard. A dictation that asks for leave ends
-    // at once.
-    stopDictation :: (self: *AndroidPlatform) {
-        d := self.dictation ?? return;
-        sxAndroidAskDictation(self, .stop(d.serial));
-    }
-
-    // The dictation ends at once, and the text it gave the session stays.
-    cancelDictation :: (self: *AndroidPlatform) {
-        d := self.dictation ?? return;
-        serial := d.serial;
-        sxAndroidEndDictation(self, .done);
-        sxAndroidAskDictation(self, .cancel(serial));
-    }
-
-    // Whether a dictation gives text to `session`.
-    dictates :: (self: *AndroidPlatform, session: *TextInputSession) -> bool {
-        d := self.dictation ?? return false;
-        d.session == session
-    }
 }
 
 // The window's size in pixels and its scale, as one surface change left them.
@@ -1911,31 +1835,38 @@ sxAndroidEglReleaseWindow :: (plat: *AndroidPlatform) {
 }
 
 // Render thread: the viewport of a frame. Its size is the EGL surface's,
-// where EGL answers it, and its scale is derived from that width as
-// `sxAndroidRecomputeScale` derives it.
+// where EGL answers it, and its scale follows from that width.
 sxAndroidFrameViewport :: (plat: *AndroidPlatform) -> AndroidViewport {
     c.pthread_mutex_lock(*plat.uiMutex);
     v := AndroidViewport{ pixelW = plat.pixelW, pixelH = plat.pixelH, dpiScale = plat.dpiScale };
     logicalW := plat.logicalW;
+    density := sxAndroidFollowedDensity(plat);
     c.pthread_mutex_unlock(*plat.uiMutex);
     if surface := plat.eglSurface {
         w : i32 = 0;
         h : i32 = 0;
         if eglQuerySurface(plat.eglDisplay, surface, EGL_WIDTH, *w) != EGL_FALSE and eglQuerySurface(plat.eglDisplay, surface, EGL_HEIGHT, *h) != EGL_FALSE {
-            v = AndroidViewport{ pixelW = w, pixelH = h, dpiScale = sxAndroidScale(logicalW, w) };
+            v = AndroidViewport{ pixelW = w, pixelH = h, dpiScale = sxAndroidScale(logicalW, density, w) };
         }
     }
     v
 }
 
-// Under `uiMutex`: recompute `dpiScale` from `pixelW / logicalW`.
+// Under `uiMutex`.
 sxAndroidRecomputeScale :: (plat: *AndroidPlatform) {
-    plat.dpiScale = sxAndroidScale(plat.logicalW, plat.pixelW);
+    plat.dpiScale = sxAndroidScale(plat.logicalW, sxAndroidFollowedDensity(plat), plat.pixelW);
 }
 
-// The scale of a window `pixelW` pixels wide: pixelW / logicalW, and 1.0
-// when the consumer set no logicalW (1:1 logical/physical mode).
-sxAndroidScale :: (logicalW: f32, pixelW: i32) -> f32 {
+// Under `uiMutex`: the density the scale follows; null where the app asked
+// for none.
+private sxAndroidFollowedDensity :: (plat: *AndroidPlatform) -> ?f32 =>
+    if plat.followsDensity then plat.density else null;
+
+// The scale of a window `pixelW` pixels wide: the density it follows, else
+// pixelW / logicalW, and 1.0 when the consumer set no logicalW (1:1
+// logical/physical mode).
+sxAndroidScale :: (logicalW: f32, density: ?f32, pixelW: i32) -> f32 {
+    if d := density { return d; }
     if logicalW > 0.0 and pixelW > 0 then pixelW / logicalW else 1.0
 }
 
@@ -2353,16 +2284,22 @@ sxAndroidReadMotion :: (plat: *AndroidPlatform, ctx: *JContext) {
     c.pthread_mutex_unlock(*plat.uiMutex);
 }
 
-// UI thread: the appearance of a configuration, dark where its night mode is
-// on and light where it is off or undefined. Read from the Activity's
-// configuration when the view attaches, and from each configuration the view
-// hears of: the Activity takes a change of `uiMode` itself (`configChanges`),
-// so Android does not make it again.
-sxAndroidReadAppearance :: (plat: *AndroidPlatform, config: *JConfiguration) {
+// UI thread: what the host reads of a configuration. Its appearance is dark
+// where its night mode is on and light where it is off or undefined, and its
+// density is the pixels of one dp. Read from the Activity's configuration when
+// the view attaches, and from each configuration the view hears of: the
+// Activity takes a change of `uiMode`, `fontScale` or `density` itself
+// (`configChanges`), so Android does not make it again.
+sxAndroidReadConfiguration :: (plat: *AndroidPlatform, config: *JConfiguration) {
     night := jniIntField(context.jni, config, "uiMode") & ANDROID_UI_MODE_NIGHT_MASK;
     appearance : Appearance = if night == ANDROID_UI_MODE_NIGHT_YES then .dark else .light;
+    fontScale := jniFloatField(context.jni, config, "fontScale");
+    densityDpi := jniIntField(context.jni, config, "densityDpi");
     c.pthread_mutex_lock(*plat.uiMutex);
     plat.systemAppearance = appearance;
+    plat.fontScale = fontScale;
+    plat.density = densityDpi / ANDROID_DENSITY_DEFAULT;
+    sxAndroidRecomputeScale(plat);
     c.pthread_mutex_unlock(*plat.uiMutex);
 }
 
@@ -2417,7 +2354,7 @@ sxAndroidApplyTyping :: (plat: *AndroidPlatform, out: *List(PlatformEvent)) {
                 plat.menuOpen = null;
                 if e := down.edit {
                     if session := plat.session {
-                        if plat.dictates(session) {
+                        if sxAndroidDictates(plat, session) {
                             sxAndroidYieldDictation(plat);
                             yielded = true;
                         }
@@ -2452,6 +2389,11 @@ sxAndroidApplyTyping :: (plat: *AndroidPlatform, out: *List(PlatformEvent)) {
     if yielded { sxAndroidWakeUi(plat); }
 }
 
+sxAndroidDictates :: (plat: *AndroidPlatform, session: *TextInputSession) -> bool {
+    d := plat.dictation ?? return false;
+    d.session == session
+}
+
 // Render thread, under `uiMutex`: the edit applied to the published session,
 // and its text freed. The run a dictation marked stays its own until the
 // dictation ends, and an edit that types into its session ends it first.
@@ -2459,7 +2401,7 @@ sxAndroidApplyTyping :: (plat: *AndroidPlatform, out: *List(PlatformEvent)) {
 sxAndroidApplyEdit :: (plat: *AndroidPlatform, e: ImeEdit) -> bool {
     yielded := false;
     if session := plat.session {
-        dictated := plat.dictates(session);
+        dictated := sxAndroidDictates(plat, session);
         match e {
             case .finishComposing: {
                 if !dictated { imeApply(session, e); }
@@ -4310,6 +4252,85 @@ impl Platform for AndroidPlatform {
         sxAndroidPostKeyboard(self, .hide);
     }
 
+    // Points the IME's edits at the focused field's session, once a frame.
+    // The outgoing session lets its marked run go, unless a dictation gives
+    // it text, its text toolbar closes,
+    // and the IME starts over on the new one. The field autofill serves
+    // follows the focus and the field's box, and the text toolbar the caret
+    // and the selection.
+    focusSession :: (self: *AndroidPlatform, session: ?*TextInputSession) {
+        if session != self.session {
+            if outgoing := self.session {
+                if outgoing.isComposing() and !sxAndroidDictates(self, outgoing) { outgoing.abandon(); }
+            }
+            self.session = session;
+            self.focusSerial += 1;
+            self.menuOpen = null;
+            sxAndroidPostRestart(self);
+        }
+        sxAndroidPostAutofill(self, sxAndroidAutofillField(self, session));
+        sxAndroidFollowTextMenu(self, session);
+    }
+
+    // Takes the selection of text that is not editable that the root offers,
+    // which the app hands on after each frame. While the offer asks for the
+    // copy menu and no field has the focus, the text toolbar shows over the
+    // selection and its handles: Copy, and Select all while some of the text
+    // is not selected. Each reaches the root as its key. The toolbar closes
+    // as the offer stops asking, which it does while a finger moves the
+    // selection. One that Copy or Back closed opens again once the offer
+    // stops asking and asks again.
+    offerSelection :: (self: *AndroidPlatform, offer: ?SelectionOffer) -> !PlatformErr.Unsupported {
+        sxAndroidFollowOffer(self, offer);
+    }
+
+    // Dictates what the user says into `session`, the session of a text
+    // field or an editor, which stays until the dictation ends. A dictation
+    // that goes ends first, and a run the keyboard marked is committed. From
+    // API 23 the user is asked to let the app record audio where they did
+    // not let it yet, and the app's Activity hands its
+    // `onRequestPermissionsResult` to `sxAndroidPermissionsAnswered`. While
+    // the microphone hears, each partial result of the system's speech
+    // recognizer shows as the session's marked run, and the final one is
+    // committed at the caret once the user stops speaking. `dictationEnded`
+    // says how the dictation ended. A dictation before a text input attaches
+    // ends `.unavailable`.
+    dictate :: (self: *AndroidPlatform, session: *TextInputSession) -> !PlatformErr.Unsupported {
+        self.cancelDictation();
+        if session.isComposing() {
+            session.commitMarked();
+            if self.session == session { sxAndroidPostRestart(self); }
+        }
+        self.dictations += 1;
+        d := self.imeQueue.gpa.create(AndroidDictation);
+        d.* = .{ session = session, serial = self.dictations };
+        self.dictation = d;
+        if self.wakeFd == null {
+            sxAndroidEndDictation(self, .unavailable);
+            return;
+        }
+        sxAndroidAskDictation(self, .start(d.serial));
+    }
+
+    // The microphone stops, and the dictation ends once the recognizer gave
+    // the final text of what it heard. A dictation that asks for leave ends
+    // at once.
+    stopDictation :: (self: *AndroidPlatform) {
+        d := self.dictation ?? return;
+        sxAndroidAskDictation(self, .stop(d.serial));
+    }
+
+    // The dictation ends at once, and the text it gave the session stays.
+    cancelDictation :: (self: *AndroidPlatform) {
+        d := self.dictation ?? return;
+        serial := d.serial;
+        sxAndroidEndDictation(self, .done);
+        sxAndroidAskDictation(self, .cancel(serial));
+    }
+
+    // Whether a dictation gives text to `session`.
+    dictates :: (self: *AndroidPlatform, session: *TextInputSession) -> ?bool => sxAndroidDictates(self, session);
+
     // The ACTION_SEND chooser, a sheet that points at nothing.
     share :: (self: *AndroidPlatform, items: []ShareItem, anchor: Frame) {
         sxAndroidPostShare(self, items);
@@ -4324,6 +4345,14 @@ impl Platform for AndroidPlatform {
         copies := mem.alloc(gpa, string, types.len);
         for t, i in types, 0.. { copies[i] = gpa.clone(t); }
         sxAndroidPostPick(self, .{ picker = .files(copies), multiple = multiple });
+    }
+
+    // Shows the photo picker at the UI thread's next wake: from API 33 the
+    // system's, which needs no leave to read the photos, and below it an app
+    // that gets content of an image type. The photos the user picks arrive as
+    // `picked`, as `pickFiles` gives files.
+    pickPhotos :: (self: *AndroidPlatform, multiple: bool) {
+        sxAndroidPostPick(self, .{ picker = .photos, multiple = multiple });
     }
 
     // Launchers badge the icon from the app's notifications: Android has no
@@ -4360,6 +4389,56 @@ impl Platform for AndroidPlatform {
         reduced
     }
 
+    // The font scale of the last configuration the UI thread read. From API 34
+    // the system grows a large text by less than its scale.
+    textScale :: (self: *AndroidPlatform) -> ?f32 {
+        c.pthread_mutex_lock(*self.uiMutex);
+        scale := self.fontScale;
+        c.pthread_mutex_unlock(*self.uiMutex);
+        scale
+    }
+
+    // Whether touch exploration is on, which TalkBack turns on, as the UI
+    // thread last heard. Null where no `reader` follows it.
+    speaking :: (self: *AndroidPlatform) -> ?bool {
+        if self.reader == null { return null; }
+        c.pthread_mutex_lock(*self.uiMutex);
+        on := self.touchExploring;
+        c.pthread_mutex_unlock(*self.uiMutex);
+        on
+    }
+
+    // Through `reader`, which `androidAppAttach` sets.
+    publishSpoken :: (self: *AndroidPlatform, screen: SpokenScreen) -> !PlatformErr.Unsupported {
+        reader := self.reader ?? raise .Unsupported;
+        reader.publish(screen);
+    }
+
+    openWebPage :: (self: *AndroidPlatform, size: Size, script: string) -> (WebPage, !PlatformErr.Unsupported) {
+        AndroidWebPage.open(self, size, script) as WebPage
+    }
+
+    // Lays the WebView of each page of `regions` over the surface, in the
+    // order of the regions: the WebView takes the size of its page, scaled
+    // on each axis to the frame of its region, in a view that clips it to
+    // the clip of its region. A WebView of no region hides. A frame calls it
+    // on the render thread after its commit, with what the frame committed,
+    // and the UI thread lays the views out at its next wake.
+    placeWebPages :: (self: *AndroidPlatform, regions: []WebRegion) -> !PlatformErr.Unsupported {
+        places : List(AndroidWebPlace) = .{};
+        for r in regions {
+            places.append(.{ page = (r.page as? *AndroidWebPage)?!, frame = r.frame, size = r.size, clip = r.clip, opacity = r.opacity, interactive = r.interactive });
+        }
+        c.pthread_mutex_lock(*self.webMutex);
+        if last := self.webPlaces {
+            held := last;
+            held.deinit();
+        }
+        self.webPlaces = places;
+        c.pthread_mutex_unlock(*self.webMutex);
+        sxAndroidWakeUi(self);
+    }
+
     // From any thread; a render thread that waits for a window ends.
     stop :: (self: *AndroidPlatform) {
         c.pthread_mutex_lock(*self.surfaceMutex);
@@ -4383,37 +4462,6 @@ impl Platform for AndroidPlatform {
         c.pthread_mutex_unlock(*self.surfaceMutex);
     }
 
-    // Points the IME's edits at the focused field's session, once a frame.
-    // The outgoing session lets its marked run go, unless a dictation gives
-    // it text, its text toolbar closes,
-    // and the IME starts over on the new one. The field autofill serves
-    // follows the focus and the field's box, and the text toolbar the caret
-    // and the selection.
-    focusSession :: (self: *AndroidPlatform, session: ?*TextInputSession) {
-        if session != self.session {
-            if outgoing := self.session {
-                if outgoing.isComposing() and !self.dictates(outgoing) { outgoing.abandon(); }
-            }
-            self.session = session;
-            self.focusSerial += 1;
-            self.menuOpen = null;
-            sxAndroidPostRestart(self);
-        }
-        sxAndroidPostAutofill(self, sxAndroidAutofillField(self, session));
-        sxAndroidFollowTextMenu(self, session);
-    }
-
-    // Takes the selection of text that is not editable that the root offers,
-    // which the app hands on after each frame. While the offer asks for the
-    // copy menu and no field has the focus, the text toolbar shows over the
-    // selection and its handles: Copy, and Select all while some of the text
-    // is not selected. Each reaches the root as its key. The toolbar closes
-    // as the offer stops asking, which it does while a finger moves the
-    // selection. One that Copy or Back closed opens again once the offer
-    // stops asking and asks again.
-    offerSelection :: (self: *AndroidPlatform, offer: ?SelectionOffer) {
-        sxAndroidFollowOffer(self, offer);
-    }
 }
 
 // ── Web pages ───────────────────────────────────────────────────────────
@@ -4549,12 +4597,6 @@ AndroidWebPage :: struct {
         page
     }
 
-    // Asks the UI thread to stop the page, take its WebView out of the
-    // layer and free it with what it holds. The page is not used after.
-    close :: (self: *AndroidWebPage) {
-        self.ask(.close);
-    }
-
     ask :: (self: *AndroidWebPage, a: AndroidWebAsk) {
         c.pthread_mutex_lock(*self.plat.webMutex);
         self.asks.append(a);
@@ -4647,6 +4689,12 @@ impl WebPage for AndroidWebPage {
         v := self.view;
         c.pthread_mutex_unlock(*self.plat.webMutex);
         v
+    }
+
+    // Asks the UI thread to stop the page, take its WebView out of the
+    // layer and free it with what it holds. The page is not used after.
+    close :: (self: *AndroidWebPage) {
+        self.ask(.close);
     }
 }
 

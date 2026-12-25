@@ -1,0 +1,318 @@
+// Dictation through the Speech framework and the microphone, which the UIKit
+// host and the SDL host on macOS share.
+@import "modules/std.sx";
+@import "modules/ffi/objc.sx";
+@import "modules/ffi/objc_block.sx";
+@import "modules/ffi/dispatch.sx";
+@import "modules/ffi/avfaudio.sx";
+@import "modules/ui/input.sx";
+@import "modules/platform/types.sx";
+@import "modules/platform/apple_speech.sx";
+
+inline if @host.os == .macos {
+    @framework "AVFoundation";
+
+    private AVCaptureDevice :: @ObjcClass("AVCaptureDevice", extends = NSObject) @extern() {
+        // One of AV_CAPTURE_*.
+        authorizationStatusForMediaType :: (media: *NSString) -> i64;
+        // The handler runs on a queue of the system's with the answer, a BOOL.
+        requestAccessForMediaType_completionHandler :: (media: *NSString, handler: *Block);
+    }
+
+    private AVMediaTypeAudio : *NSString @extern();
+
+    // AVAuthorizationStatus.
+    private AV_CAPTURE_NOT_DETERMINED :: 0;
+    private AV_CAPTURE_AUTHORIZED     :: 3;
+}
+
+// What a dictation tells its host, on the main queue.
+AppleDictationHost :: interface {
+    // `text` shows as the marked run of `session`, or, for null, the run is
+    // committed.
+    speak :: (self: *Self, session: *TextInputSession, text: ?string);
+    // The reason of a failure is from the allocator `begin` was called under.
+    dictationEnded :: (self: *Self, how: DictationEnd);
+}
+
+AppleDictation :: struct {
+    // The dictation that goes; null while none does. `begun` counts them, and
+    // a late answer of the system's names the one it is for.
+    current: ?*AppleDictationRun = null;
+    begun: u64 = 0;
+    // What a dictation goes through, each the system's, which the first
+    // dictation takes: the class SFSpeechRecognizer, which answers for the
+    // user's leave to recognize speech; the recognizer of the user's language,
+    // null while it has none; and the audio engine that hears the microphone.
+    authority: ?*SpeechAuthority = null;
+    recognizer: ?*SFSpeechRecognizer = null;
+    audioEngine: ?*AVAudioEngine = null;
+    // The audio session of an iOS app, which answers for the leave to hear the
+    // microphone. Null on macOS, which has none.
+    audioSession: ?*AVAudioSession = null;
+
+    // Dictates into `session`, which stays until the dictation ends, for
+    // `host`. A dictation that goes ends first, and a run the keyboard marked
+    // is committed. The user is asked to let the app recognize speech and hear
+    // the microphone where they were not asked. While the microphone hears,
+    // each transcription the recognizer makes shows as the session's marked
+    // run, and the final one is committed at the caret.
+    begin :: (self: *AppleDictation, host: AppleDictationHost, session: *TextInputSession) {
+        self.cancel();
+        if session.isComposing() { host.speak(session, null); }
+        self.begun += 1;
+        d := context.allocator.create(AppleDictationRun);
+        d.* = .{ host = host, gpa = context.allocator, session = session, serial = self.begun };
+        self.current = d;
+        self.takeSpeech();
+        if self.recognizer == null {
+            self.end(.unavailable);
+            return;
+        }
+        authority := self.authority?!;
+        status := authority.authorizationStatus();
+        if status != SF_SPEECH_NOT_DETERMINED {
+            self.speechAnswered(d.serial, status);
+            return;
+        }
+        me := self;
+        serial := d.serial;
+        answer := blockCreate(|answered: i64|_{ me, serial } {
+            back := blockCreate(||_{ me, serial, answered } { me.speechAnswered(serial, answered); });
+            dispatch_async(*_dispatch_main_q, back);
+            blockRelease(back);
+        });
+        authority.requestAuthorization(answer);
+        blockRelease(answer);
+    }
+
+    // The microphone stops, and the dictation ends once the recognizer gave
+    // the final text of what it heard. A dictation that asks for leave ends
+    // at once.
+    stop :: (self: *AppleDictation) {
+        d := self.current ?? return;
+        match d.phase {
+            case .asking: { self.end(.done); }
+            case .hearing: {
+                self.stopHearing();
+                d.request?!.endAudio();
+                d.phase = .finishing;
+            }
+            case .finishing: {}
+        }
+    }
+
+    // The dictation ends at once, and the text it gave the session stays.
+    // The task is cancelled after the end, so a result that its cancel
+    // hands back reaches no dictation.
+    cancel :: (self: *AppleDictation) {
+        d := self.current ?? return;
+        task := d.task;
+        d.task = null;
+        self.end(.done);
+        if t := task {
+            t.cancel();
+            t.release();
+        }
+    }
+
+    // Whether a dictation gives text to `session`.
+    gives :: (self: *AppleDictation, session: *TextInputSession) -> bool {
+        d := self.current ?? return false;
+        d.session == session
+    }
+
+    // The system's speech recognition and microphone, for each that it does
+    // not hold. A language with no recognizer leaves it null.
+    takeSpeech :: (self: *AppleDictation) {
+        if self.authority == null { self.authority = objc_getClass("SFSpeechRecognizer".ptr) as *SpeechAuthority; }
+        if self.recognizer == null { self.recognizer = SFSpeechRecognizer.alloc().init(); }
+        if self.audioEngine == null { self.audioEngine = AVAudioEngine.alloc().init(); }
+    }
+
+    // Whether the dictation `serial` goes and asks for the user's leave.
+    asks :: (self: *AppleDictation, serial: u64) -> bool {
+        d := self.current ?? return false;
+        d.serial == serial and d.phase == .asking
+    }
+
+    // On the main queue: the user's leave to recognize speech, one of
+    // SF_SPEECH_*, for the dictation `serial`. The leave to hear the
+    // microphone follows.
+    speechAnswered :: (self: *AppleDictation, serial: u64, status: i64) {
+        if !self.asks(serial) { return; }
+        if status != SF_SPEECH_AUTHORIZED {
+            self.end(.denied);
+            return;
+        }
+        me := self;
+        answer := blockCreate(|granted: BOOL|_{ me, serial } {
+            back := blockCreate(||_{ me, serial, granted } { me.microphoneAnswered(serial, granted != 0); });
+            dispatch_async(*_dispatch_main_q, back);
+            blockRelease(back);
+        });
+        defer blockRelease(answer);
+        if audio := self.audioSession {
+            microphone := audio.recordPermission();
+            if microphone == AV_RECORD_UNDETERMINED {
+                audio.requestRecordPermission(answer);
+            } else {
+                self.microphoneAnswered(serial, microphone == AV_RECORD_GRANTED);
+            }
+            return;
+        }
+        inline if @host.os == .macos {
+            microphone := AVCaptureDevice.authorizationStatusForMediaType(AVMediaTypeAudio);
+            if microphone == AV_CAPTURE_NOT_DETERMINED {
+                AVCaptureDevice.requestAccessForMediaType_completionHandler(AVMediaTypeAudio, answer);
+            } else {
+                self.microphoneAnswered(serial, microphone == AV_CAPTURE_AUTHORIZED);
+            }
+        }
+    }
+
+    // On the main queue: the user's leave to hear the microphone, for the
+    // dictation `serial`.
+    microphoneAnswered :: (self: *AppleDictation, serial: u64, granted: bool) {
+        if !self.asks(serial) { return; }
+        if !granted {
+            self.end(.denied);
+            return;
+        }
+        self.hear();
+    }
+
+    // The audio session records, and the microphone feeds the recognizer,
+    // which reports to `heard`. The recognizer recognizes on the device where
+    // it can, and punctuates from iOS 16 and macOS 13.
+    hear :: (self: *AppleDictation) {
+        d := self.current?!;
+        recognizer := self.recognizer?!;
+        if recognizer.isAvailable() == 0 {
+            self.end(.unavailable);
+            return;
+        }
+        failure : ?*NSError = null;
+        if audio := self.audioSession {
+            d.category = audio.category().retain();
+            d.mode = audio.mode().retain();
+            d.options = audio.categoryOptions();
+            audio.setCategory_mode_options_error(AVAudioSessionCategoryRecord, AVAudioSessionModeMeasurement, AV_SESSION_DUCK_OTHERS, null);
+            if audio.setActive_withOptions_error(1, 0, *failure) == 0 {
+                self.end(d.failedFor(failure?!));
+                return;
+            }
+        }
+        request := SFSpeechAudioBufferRecognitionRequest.alloc().init();
+        d.request = request;
+        request.setShouldReportPartialResults(1);
+        if recognizer.supportsOnDeviceRecognition() != 0 { request.setRequiresOnDeviceRecognition(1); }
+        if request.respondsToSelector(sel_registerName("setAddsPunctuation:".ptr)) != 0 { request.setAddsPunctuation(1); }
+        engine := self.audioEngine?!;
+        input := engine.inputNode();
+        tap := blockCreate(|buffer: *void, when: *void|_{ request } { request.appendAudioPCMBuffer(buffer); });
+        input.installTapOnBus_bufferSize_format_block(0, DICTATION_TAP_FRAMES, input.outputFormatForBus(0), tap);
+        blockRelease(tap);
+        engine.prepare();
+        if engine.startAndReturnError(*failure) == 0 {
+            input.removeTapOnBus(0);
+            self.end(d.failedFor(failure?!));
+            return;
+        }
+        d.phase = .hearing;
+        me := self;
+        serial := d.serial;
+        handler := blockCreate(|result: ?*void, failed: ?*void|_{ me, serial } {
+            heard : ?*SFSpeechRecognitionResult = null;
+            if r := result { heard = r as *SFSpeechRecognitionResult; }
+            failure : ?*NSError = null;
+            if f := failed { failure = f as *NSError; }
+            me.heard(serial, heard, failure);
+        });
+        d.task = recognizer.recognitionTaskWithRequest_resultHandler(request, handler).retain();
+        blockRelease(handler);
+    }
+
+    // On the main queue, from the recognizer: a transcription of what the
+    // dictation `serial` heard, which can be the final one, or the failure
+    // that ends the dictation.
+    heard :: (self: *AppleDictation, serial: u64, result: ?*SFSpeechRecognitionResult, failure: ?*NSError) {
+        d := self.current ?? return;
+        if d.serial != serial { return; }
+        if r := result {
+            d.host.speak(d.session, r.bestTranscription().formattedString().UTF8String()[0..]);
+            d.spoke = true;
+            if r.isFinal() != 0 {
+                self.end(.done);
+                return;
+            }
+        }
+        if f := failure { self.end(d.failedFor(f)); }
+    }
+
+    stopHearing :: (self: *AppleDictation) {
+        engine := self.audioEngine?!;
+        engine.stop();
+        engine.inputNode().removeTapOnBus(0);
+    }
+
+    // The dictation ends `how`: the microphone stops, the audio session
+    // takes back what it was, the run the dictation marked is committed,
+    // and the host hears of it.
+    end :: (self: *AppleDictation, how: DictationEnd) {
+        d := self.current?!;
+        self.current = null;
+        if d.phase == .hearing { self.stopHearing(); }
+        if category := d.category {
+            audio := self.audioSession?!;
+            mode := d.mode?!;
+            audio.setCategory_mode_options_error(category, mode, d.options, null);
+            failure : ?*NSError = null;
+            audio.setActive_withOptions_error(0, AV_SESSION_NOTIFY_OTHERS, *failure);
+            category.release();
+            mode.release();
+        }
+        host := d.host;
+        if d.spoke and d.session.isComposing() { host.speak(d.session, null); }
+        if o := d.request { o.release(); }
+        if o := d.task { o.release(); }
+        d.gpa.free(d);
+        host.dictationEnded(how);
+    }
+}
+
+// A dictation that `AppleDictation.begin` started.
+private AppleDictationRun :: struct {
+    host: AppleDictationHost;
+    gpa: Allocator;
+    // The session it gives text to.
+    session: *TextInputSession;
+    serial: u64;
+    phase: AppleDictationPhase = .asking;
+    // Whether it marked a run in the session, which its end commits.
+    spoke: bool = false;
+    // The request the microphone feeds and the recognizer's task, each with
+    // a reference of its own; null until it hears.
+    request: ?*SFSpeechAudioBufferRecognitionRequest = null;
+    task: ?*SFSpeechRecognitionTask = null;
+    // The category, mode and options of the audio session before the
+    // dictation set it to record, which its end gives back; null until then.
+    category: ?*NSString = null;
+    mode: ?*NSString = null;
+    options: u64 = 0;
+
+    failedFor :: (self: *AppleDictationRun, failure: *NSError) -> DictationEnd =>
+        .failed(self.gpa.clone(failure.localizedDescription().UTF8String()[0..]));
+}
+
+private AppleDictationPhase :: enum {
+    // The user is asked for leave.
+    asking;
+    // The microphone feeds the recognizer.
+    hearing;
+    // The microphone stopped, and the recognizer gives its final text.
+    finishing;
+}
+
+// The frames of each buffer the microphone hands the recognizer.
+private DICTATION_TAP_FRAMES :u32: 1024;

@@ -15,17 +15,20 @@
 @import "modules/std/slice.sx";
 @import "modules/ffi/objc.sx";
 @import "modules/ffi/objc_block.sx";
+@import "modules/ffi/dispatch.sx";
 @import "modules/ffi/quartzcore.sx";
 @import "modules/ffi/avfaudio.sx";
 @import "modules/build.sx";
 @import "modules/ui/types.sx";
 @import "modules/ui/input.sx";
+@import "modules/ui/render.sx";
 @import "modules/ui/web.sx";
 @import "modules/platform/types.sx";
 @import "modules/platform/api.sx";
 @import "modules/platform/apple_share.sx";
 @import "modules/platform/apple_notify.sx";
-@import "modules/platform/apple_speech.sx";
+@import "modules/platform/apple_dictation.sx";
+@import "modules/platform/apple_web.sx";
 
 @framework "BackgroundTasks";
 @framework "PhotosUI";
@@ -146,6 +149,16 @@ UIScreen :: @ObjcClass("UIScreen", extends = NSObject) @extern() {
     nativeScale :: (self: *Self) -> f64;
     maximumFramesPerSecond :: (self: *Self) -> i64;
 }
+
+// Scales a length of the system's default text size to the size the user
+// asked for.
+UIFontMetrics :: @ObjcClass("UIFontMetrics", extends = NSObject) @extern() {
+    defaultMetrics      :: () -> *UIFontMetrics;
+    scaledValueForValue :: (self: *Self, value: f64) -> f64;
+}
+
+// UIKit rounds a scaled length to a pixel: a long one keeps the factor.
+UIKIT_TEXT_PROBE : f64 : 1000.0;
 
 // UIResponder is the root for keyboard / touch / focus dispatch.
 // Most UIKit classes inherit from it; sx-defined classes that
@@ -654,19 +667,7 @@ UIKitPlatform :: struct {
     // Whether a drag from another app is over the view.
     dragOver: bool = false;
 
-    // The dictation that goes; null while none does. `dictations` counts
-    // them, so an answer or a result of one that ended reaches none.
-    dictation: ?*UikitDictation = null;
-    dictations: u64 = 0;
-    // What a dictation goes through, each the system's, which the first
-    // dictation takes: the class SFSpeechRecognizer, which answers for the
-    // user's leave to recognize speech; the recognizer of the user's
-    // language, null while it has none; the audio session, which answers for
-    // the leave to hear the microphone; and the audio engine that hears it.
-    speechAuthority: ?*SpeechAuthority = null;
-    recognizer: ?*SFSpeechRecognizer = null;
-    audioSession: ?*AVAudioSession = null;
-    audioEngine: ?*AVAudioEngine = null;
+    speech: AppleDictation = .{};
 
     // The pasteboard the clipboard reads and writes: the general one, which
     // `init` takes.
@@ -681,8 +682,10 @@ UIKitPlatform :: struct {
     selection: ?SelectionOffer = null;
     selectionMenu: bool = false;
 
-    // Whether VoiceOver runs, as UIKit last said.
+    // Whether VoiceOver runs, as UIKit last said, and what publishes the
+    // frames to it. Null where the app runs no shell.
     voiceOver: bool = false;
+    reader: ?SpokenReader = null;
 
     // The web views that `placeWebPages` laid over the view, and whether a
     // web view showed over the view, or hid, as the last frame placed them.
@@ -724,14 +727,18 @@ UIKitPlatform :: struct {
 // The layer a Metal app's frames draw into. It gives a drawable only while
 // the scene of its platform is active, so `MetalGPU.beginFrame` begins no
 // frame and commits no GPU work in a frame that runs while the scene is
-// not active, as the frame that reads `.background` does.
+// not active, as the frame that reads `.background` does. The keyboard is
+// sampled as the drawable comes, so the sample and the present share a
+// CATransaction.
 SxMetalLayer :: @ObjcClass("SxMetalLayer", extends = CAMetalLayer) @export() {
     plat: *UIKitPlatform;
 
     nextDrawable :: (self: *Self) -> *void {
         if !self.plat.active { return null; }
         sup := ObjcSuper{ receiver = self, superClass = objc_getClass("CAMetalLayer".ptr) };
-        objc_msgSendSuper(*sup, sel_registerName("nextDrawable".ptr))
+        drawable := objc_msgSendSuper(*sup, sel_registerName("nextDrawable".ptr));
+        if drawable != null { self.plat.sampleKeyboard(); }
+        drawable
     }
 }
 
@@ -900,7 +907,9 @@ impl Platform for UIKitPlatform {
 
     beginFrame :: (self: *UIKitPlatform) -> FrameContext {
         resized := self.followView();
-        if self.gles == null and self.active { self.presentWithTransaction(resized); }
+        if self.active {
+            if self.gles == null { self.presentWithTransaction(resized); } else { self.sampleKeyboard(); }
+        }
         FrameContext{
             viewportW = self.viewportW,
             viewportH = self.viewportH,
@@ -961,6 +970,47 @@ impl Platform for UIKitPlatform {
         self.pendingResponder = .hide;
     }
 
+    // Points the text IMPs at the focused field's session. The outgoing
+    // session lets its marked run go, and UIKit hears that the document it
+    // reads changed.
+    focusSession :: (self: *UIKitPlatform, session: ?*TextInputSession) {
+        if session == self.session { return; }
+        self.notifyTextWillChange();
+        if outgoing := self.session {
+            if outgoing.isComposing() and !self.speech.gives(outgoing) { outgoing.abandon(); }
+        }
+        self.session = session;
+        self.notifyTextDidChange();
+    }
+
+    // Takes the selection the root offers, which the app hands on after each
+    // frame: the edit menu shows over it while the offer asks for the menu,
+    // and goes when the offer stops asking for it.
+    offerSelection :: (self: *UIKitPlatform, offer: ?SelectionOffer) -> !PlatformErr.Unsupported {
+        self.selection = offer;
+        menu : ?Frame = null;
+        if o := offer { if o.menu { menu = o.frame; } }
+        if at := menu {
+            if !self.selectionMenu { self.showEditMenu(at); }
+            self.selectionMenu = true;
+        } else if self.selectionMenu {
+            self.selectionMenu = false;
+            self.hideEditMenu();
+        }
+    }
+
+    // `AppleDictation.begin` with the app's audio session.
+    dictate :: (self: *UIKitPlatform, session: *TextInputSession) -> !PlatformErr.Unsupported {
+        if self.speech.audioSession == null { self.speech.audioSession = AVAudioSession.sharedInstance(); }
+        push .{ allocator = self.imeQueue.gpa } { self.speech.begin(self, session); }
+    }
+
+    stopDictation :: (self: *UIKitPlatform) { self.speech.stop(); }
+
+    cancelDictation :: (self: *UIKitPlatform) { self.speech.cancel(); }
+
+    dictates :: (self: *UIKitPlatform, session: *TextInputSession) -> ?bool => self.speech.gives(session);
+
     // A UIActivityViewController over the root view controller, presented
     // at the next tick for the reason the responder flips wait for it.
     share :: (self: *UIKitPlatform, items: []ShareItem, anchor: Frame) {
@@ -981,6 +1031,20 @@ impl Platform for UIKitPlatform {
         picker := UIDocumentPickerViewController.alloc().initForOpeningContentTypes_asCopy(list, 1);
         list.release();
         picker.setAllowsMultipleSelection(if multiple then 1 else 0);
+        if vc := self.rootVc { picker.setDelegate(vc); }
+        self.park(picker);
+    }
+
+    // Shows the photo picker over the root view controller at the next tick.
+    // The photos the user picks arrive as `picked`, each a copy of the photo
+    // in the first image type it loads as, JPEG for a HEIC photo.
+    pickPhotos :: (self: *UIKitPlatform, multiple: bool) {
+        config := PHPickerConfiguration.alloc().init();
+        config.setSelectionLimit(if multiple then 0 else 1);
+        config.setFilter(PHPickerFilter.imagesFilter());
+        config.setPreferredAssetRepresentationMode(PH_PICKER_REPRESENTATION_COMPATIBLE);
+        picker := PHPickerViewController.alloc().initWithConfiguration(config);
+        config.release();
         if vc := self.rootVc { picker.setDelegate(vc); }
         self.park(picker);
     }
@@ -1028,10 +1092,21 @@ impl Platform for UIKitPlatform {
 
     reduceMotion :: (self: *UIKitPlatform) -> bool => UIAccessibilityIsReduceMotionEnabled() != 0;
 
-    stop :: (self: *UIKitPlatform) { }
+    // Dynamic Type.
+    textScale :: (self: *UIKitPlatform) -> ?f32 =>
+        (UIFontMetrics.defaultMetrics().scaledValueForValue(UIKIT_TEXT_PROBE) / UIKIT_TEXT_PROBE) as f32;
 
-    shutdown :: (self: *UIKitPlatform) {
-        self.disconnectScene();
+    // Whether VoiceOver runs.
+    speaking :: (self: *UIKitPlatform) -> ?bool => self.voiceOver;
+
+    // Through `reader`, which `uikitAppRun` sets.
+    publishSpoken :: (self: *UIKitPlatform, screen: SpokenScreen) -> !PlatformErr.Unsupported {
+        reader := self.reader ?? raise .Unsupported;
+        reader.publish(screen);
+    }
+
+    openWebPage :: (self: *UIKitPlatform, size: Size, script: string) -> (WebPage, !PlatformErr.Unsupported) {
+        AppleWebPage.open(size, script) as WebPage
     }
 
     // Lays the web view of each page of `regions` over the view, in the
@@ -1040,7 +1115,7 @@ impl Platform for UIKitPlatform {
     // the clip of its region. A web view of no region hides, and the clip
     // view of a page that was closed goes. A frame calls it after its
     // commit, with what the frame committed.
-    placeWebPages :: (self: *UIKitPlatform, regions: []WebRegion) {
+    placeWebPages :: (self: *UIKitPlatform, regions: []WebRegion) -> !PlatformErr.Unsupported {
         host := self.glView ?? return;
         for *slot in self.webSlots { slot.seen = false; }
         for r in regions {
@@ -1075,6 +1150,12 @@ impl Platform for UIKitPlatform {
             slot.shown = slot.seen;
             k += 1;
         }
+    }
+
+    stop :: (self: *UIKitPlatform) { }
+
+    shutdown :: (self: *UIKitPlatform) {
+        self.disconnectScene();
     }
 
     // The slot of `web`, made with a clip view over `host` for a web view
@@ -1224,10 +1305,8 @@ impl Platform for UIKitPlatform {
 
     // The keyboard's overlap of the view for the frame about to draw. The
     // presentation layer is where the keyboard IS mid-animation; the model
-    // frame is already parked at the end of it. Called after the drawable
-    // is acquired so the sample and the present share this CATransaction.
-    // The keyboard's view is read fresh — UIKit builds one and tears it
-    // down with the keyboard.
+    // frame is already parked at the end of it. The keyboard's view is read
+    // fresh: UIKit builds one and tears it down with the keyboard.
     sampleKeyboard :: (self: *UIKitPlatform) {
         view : *UIView = ---;
         if v := self.glView { view = v; } else { return; }
@@ -1862,7 +1941,7 @@ impl Platform for UIKitPlatform {
     // A keyboard edit of the session a dictation gives text to ends the
     // dictation first, with the text it gave.
     yieldDictation :: (self: *UIKitPlatform, session: *TextInputSession) {
-        if self.dictates(session) { self.cancelDictation(); }
+        if self.speech.gives(session) { self.speech.cancel(); }
     }
 
     // `selectedRange` indexes the marked NSString in UTF-16 code units;
@@ -1910,19 +1989,6 @@ impl Platform for UIKitPlatform {
         if d := self.inputDelegate {
             if view := self.glView { d.textDidChange(view); }
         }
-    }
-
-    // Points the text IMPs at the focused field's session. The outgoing
-    // session lets its marked run go, and UIKit hears that the document it
-    // reads changed.
-    focusSession :: (self: *UIKitPlatform, session: ?*TextInputSession) {
-        if session == self.session { return; }
-        self.notifyTextWillChange();
-        if outgoing := self.session {
-            if outgoing.isComposing() and !self.dictates(outgoing) { outgoing.abandon(); }
-        }
-        self.session = session;
-        self.notifyTextDidChange();
     }
 
     keyboardType :: (self: *UIKitPlatform) -> i64 {
@@ -1984,22 +2050,6 @@ impl Platform for UIKitPlatform {
             case .copy: true;
             case .selectAll: !offer.whole;
             else: false
-        }
-    }
-
-    // Takes the selection the root offers, which the app hands on after each
-    // frame: the edit menu shows over it while the offer asks for the menu,
-    // and goes when the offer stops asking for it.
-    offerSelection :: (self: *UIKitPlatform, offer: ?SelectionOffer) {
-        self.selection = offer;
-        menu : ?Frame = null;
-        if o := offer { if o.menu { menu = o.frame; } }
-        if at := menu {
-            if !self.selectionMenu { self.showEditMenu(at); }
-            self.selectionMenu = true;
-        } else if self.selectionMenu {
-            self.selectionMenu = false;
-            self.hideEditMenu();
         }
     }
 
@@ -2102,9 +2152,6 @@ impl Platform for UIKitPlatform {
     }
 
     // ── Accessibility ──────────────────────────────────────────────────
-
-    // Whether VoiceOver runs, which the app hands its root as `speaking`.
-    speaking :: (self: *UIKitPlatform) -> bool => self.voiceOver;
 
     // Reads whether VoiceOver runs: as the scene connects, and each time
     // UIKit says that VoiceOver started or stopped, which the shell's view
@@ -2347,20 +2394,6 @@ impl Platform for UIKitPlatform {
 
     // ── Pickers and drops ──────────────────────────────────────────────
 
-    // Shows the photo picker over the root view controller at the next tick.
-    // The photos the user picks arrive as `picked`, each a copy of the photo
-    // in the first image type it loads as, JPEG for a HEIC photo.
-    pickPhotos :: (self: *UIKitPlatform, multiple: bool) {
-        config := PHPickerConfiguration.alloc().init();
-        config.setSelectionLimit(if multiple then 0 else 1);
-        config.setFilter(PHPickerFilter.imagesFilter());
-        config.setPreferredAssetRepresentationMode(PH_PICKER_REPRESENTATION_COMPATIBLE);
-        picker := PHPickerViewController.alloc().initWithConfiguration(config);
-        config.release();
-        if vc := self.rootVc { picker.setDelegate(vc); }
-        self.park(picker);
-    }
-
     // `picker`, with the reference it holds, waits for the next tick in
     // place of a picker that waits.
     park :: (self: *UIKitPlatform, picker: *UIViewController) {
@@ -2447,241 +2480,6 @@ impl Platform for UIKitPlatform {
         load.settle();
     }
 
-    // ── Dictation ──────────────────────────────────────────────────────
-
-    // Dictates what the user says into `session`, the session of a text
-    // field or an editor, which stays until the dictation ends. A dictation
-    // that goes ends first, and a run the keyboard marked is committed. The
-    // user is asked to let the app recognize speech and hear the microphone
-    // where they were not asked. While the microphone hears, each
-    // transcription the recognizer makes shows as the session's marked run,
-    // and the final one is committed at the caret. `dictationEnded` says how
-    // the dictation ended.
-    dictate :: (self: *UIKitPlatform, session: *TextInputSession) {
-        self.cancelDictation();
-        if session.isComposing() { self.speak(session, null); }
-        self.dictations += 1;
-        d := self.imeQueue.gpa.create(UikitDictation);
-        d.* = .{ session = session, serial = self.dictations };
-        self.dictation = d;
-        self.takeSpeech();
-        if self.recognizer == null {
-            self.endDictation(.unavailable);
-            return;
-        }
-        authority := self.speechAuthority?!;
-        status := authority.authorizationStatus();
-        if status != SF_SPEECH_NOT_DETERMINED {
-            self.speechAnswered(d.serial, status);
-            return;
-        }
-        plat := self;
-        serial := d.serial;
-        answer := blockCreate(|answered: i64|_{ plat, serial } {
-            back := blockCreate(||_{ plat, serial, answered } { plat.speechAnswered(serial, answered); });
-            dispatch_async(*_dispatch_main_q, back);
-            blockRelease(back);
-        });
-        authority.requestAuthorization(answer);
-        blockRelease(answer);
-    }
-
-    // The microphone stops, and the dictation ends once the recognizer gave
-    // the final text of what it heard. A dictation that asks for leave ends
-    // at once.
-    stopDictation :: (self: *UIKitPlatform) {
-        d := self.dictation ?? return;
-        match d.phase {
-            case .asking: { self.endDictation(.done); }
-            case .hearing: {
-                self.stopHearing();
-                d.request?!.endAudio();
-                d.phase = .finishing;
-            }
-            case .finishing: {}
-        }
-    }
-
-    // The dictation ends at once, and the text it gave the session stays.
-    // The task is cancelled after the end, so a result that its cancel
-    // hands back reaches no dictation.
-    cancelDictation :: (self: *UIKitPlatform) {
-        d := self.dictation ?? return;
-        task := d.task;
-        d.task = null;
-        self.endDictation(.done);
-        if t := task {
-            t.cancel();
-            t.release();
-        }
-    }
-
-    // Whether a dictation gives text to `session`.
-    dictates :: (self: *UIKitPlatform, session: *TextInputSession) -> bool {
-        d := self.dictation ?? return false;
-        d.session == session
-    }
-
-    // The system's speech recognition and audio, for each that the platform
-    // does not hold. A language with no recognizer leaves it null.
-    takeSpeech :: (self: *UIKitPlatform) {
-        if self.speechAuthority == null { self.speechAuthority = objc_getClass("SFSpeechRecognizer".ptr) as *SpeechAuthority; }
-        if self.recognizer == null { self.recognizer = SFSpeechRecognizer.alloc().init(); }
-        if self.audioSession == null { self.audioSession = AVAudioSession.sharedInstance(); }
-        if self.audioEngine == null { self.audioEngine = AVAudioEngine.alloc().init(); }
-    }
-
-    // Whether the dictation `serial` goes and asks for the user's leave.
-    dictationAsks :: (self: *UIKitPlatform, serial: u64) -> bool {
-        d := self.dictation ?? return false;
-        d.serial == serial and d.phase == .asking
-    }
-
-    // On the main queue: the user's leave to recognize speech, one of
-    // SF_SPEECH_*, for the dictation `serial`. The leave to hear the
-    // microphone follows.
-    speechAnswered :: (self: *UIKitPlatform, serial: u64, status: i64) {
-        if !self.dictationAsks(serial) { return; }
-        if status != SF_SPEECH_AUTHORIZED {
-            self.endDictation(.denied);
-            return;
-        }
-        audio := self.audioSession?!;
-        microphone := audio.recordPermission();
-        if microphone != AV_RECORD_UNDETERMINED {
-            self.microphoneAnswered(serial, microphone == AV_RECORD_GRANTED);
-            return;
-        }
-        plat := self;
-        answer := blockCreate(|granted: BOOL|_{ plat, serial } {
-            back := blockCreate(||_{ plat, serial, granted } { plat.microphoneAnswered(serial, granted != 0); });
-            dispatch_async(*_dispatch_main_q, back);
-            blockRelease(back);
-        });
-        audio.requestRecordPermission(answer);
-        blockRelease(answer);
-    }
-
-    // On the main queue: the user's leave to hear the microphone, for the
-    // dictation `serial`.
-    microphoneAnswered :: (self: *UIKitPlatform, serial: u64, granted: bool) {
-        if !self.dictationAsks(serial) { return; }
-        if !granted {
-            self.endDictation(.denied);
-            return;
-        }
-        self.hear();
-    }
-
-    // The audio session records, and the microphone feeds the recognizer,
-    // which reports to `dictationHeard`. The recognizer recognizes on the
-    // device where it can, and punctuates from iOS 16.
-    hear :: (self: *UIKitPlatform) {
-        d := self.dictation?!;
-        recognizer := self.recognizer?!;
-        if recognizer.isAvailable() == 0 {
-            self.endDictation(.unavailable);
-            return;
-        }
-        audio := self.audioSession?!;
-        d.category = audio.category().retain();
-        d.mode = audio.mode().retain();
-        d.options = audio.categoryOptions();
-        audio.setCategory_mode_options_error(AVAudioSessionCategoryRecord, AVAudioSessionModeMeasurement, AV_SESSION_DUCK_OTHERS, null);
-        failure : ?*NSError = null;
-        if audio.setActive_withOptions_error(1, 0, *failure) == 0 {
-            self.endDictation(self.failedFor(failure?!));
-            return;
-        }
-        request := SFSpeechAudioBufferRecognitionRequest.alloc().init();
-        d.request = request;
-        request.setShouldReportPartialResults(1);
-        if recognizer.supportsOnDeviceRecognition() != 0 { request.setRequiresOnDeviceRecognition(1); }
-        if request.respondsToSelector(sel_registerName("setAddsPunctuation:".ptr)) != 0 { request.setAddsPunctuation(1); }
-        engine := self.audioEngine?!;
-        input := engine.inputNode();
-        tap := blockCreate(|buffer: *void, when: *void|_{ request } { request.appendAudioPCMBuffer(buffer); });
-        input.installTapOnBus_bufferSize_format_block(0, DICTATION_TAP_FRAMES, input.outputFormatForBus(0), tap);
-        blockRelease(tap);
-        engine.prepare();
-        if engine.startAndReturnError(*failure) == 0 {
-            input.removeTapOnBus(0);
-            self.endDictation(self.failedFor(failure?!));
-            return;
-        }
-        d.phase = .hearing;
-        plat := self;
-        serial := d.serial;
-        handler := blockCreate(|result: ?*void, failed: ?*void|_{ plat, serial } {
-            heard : ?*SFSpeechRecognitionResult = null;
-            if r := result { heard = r as *SFSpeechRecognitionResult; }
-            failure : ?*NSError = null;
-            if f := failed { failure = f as *NSError; }
-            plat.dictationHeard(serial, heard, failure);
-        });
-        d.task = recognizer.recognitionTaskWithRequest_resultHandler(request, handler).retain();
-        blockRelease(handler);
-    }
-
-    // On the main queue, from the recognizer: a transcription of what the
-    // dictation `serial` heard, which can be the final one, or the failure
-    // that ends the dictation.
-    dictationHeard :: (self: *UIKitPlatform, serial: u64, result: ?*SFSpeechRecognitionResult, failure: ?*NSError) {
-        d := self.dictation ?? return;
-        if d.serial != serial { return; }
-        if r := result {
-            self.speak(d.session, r.bestTranscription().formattedString().UTF8String()[0..]);
-            d.spoke = true;
-            if r.isFinal() != 0 {
-                self.endDictation(.done);
-                return;
-            }
-        }
-        if f := failure { self.endDictation(self.failedFor(f)); }
-    }
-
-    // `text` shows as the marked run of `session`, or, for null, the run is
-    // committed. UIKit hears of the change where the session is the one it
-    // edits.
-    speak :: (self: *UIKitPlatform, session: *TextInputSession, text: ?string) {
-        focused := self.session == session;
-        if focused { self.notifyTextWillChange(); }
-        if t := text { session.markSpoken(t); } else { session.commitMarked(); }
-        if focused { self.notifyTextDidChange(); }
-    }
-
-    stopHearing :: (self: *UIKitPlatform) {
-        engine := self.audioEngine?!;
-        engine.stop();
-        engine.inputNode().removeTapOnBus(0);
-    }
-
-    failedFor :: (self: *UIKitPlatform, failure: *NSError) -> DictationEnd =>
-        .failed(self.imeQueue.gpa.clone(failure.localizedDescription().UTF8String()[0..]));
-
-    // The dictation ends `how`: the microphone stops, the audio session
-    // takes back what it was, the run the dictation marked is committed,
-    // and `dictationEnded` goes out in the next batch.
-    endDictation :: (self: *UIKitPlatform, how: DictationEnd) {
-        d := self.dictation?!;
-        self.dictation = null;
-        if d.phase == .hearing { self.stopHearing(); }
-        if category := d.category {
-            audio := self.audioSession?!;
-            mode := d.mode?!;
-            audio.setCategory_mode_options_error(category, mode, d.options, null);
-            failure : ?*NSError = null;
-            audio.setActive_withOptions_error(0, AV_SESSION_NOTIFY_OTHERS, *failure);
-            category.release();
-            mode.release();
-        }
-        if d.spoke and d.session.isComposing() { self.speak(d.session, null); }
-        if o := d.request { o.release(); }
-        if o := d.task { o.release(); }
-        self.imeQueue.gpa.free(d);
-        self.events.append(.dictationEnded(how));
-    }
-
     // ── Background fetch ───────────────────────────────────────────────
 
     // Called by the shell as the app finishes launching, the last moment
@@ -2717,37 +2515,6 @@ impl Platform for UIKitPlatform {
         }
     }
 }
-
-// A dictation the UIKit host's `dictate` started.
-UikitDictation :: struct {
-    // The session it gives text to.
-    session: *TextInputSession;
-    serial: u64;
-    phase: UikitDictationPhase = .asking;
-    // Whether it marked a run in the session, which its end commits.
-    spoke: bool = false;
-    // The request the microphone feeds and the recognizer's task, each with
-    // a reference of its own; null until it hears.
-    request: ?*SFSpeechAudioBufferRecognitionRequest = null;
-    task: ?*SFSpeechRecognitionTask = null;
-    // The category, mode and options of the audio session before the
-    // dictation set it to record, which its end gives back; null until then.
-    category: ?*NSString = null;
-    mode: ?*NSString = null;
-    options: u64 = 0;
-}
-
-UikitDictationPhase :: enum {
-    // The user is asked for leave.
-    asking;
-    // The microphone feeds the recognizer.
-    hearing;
-    // The microphone stopped, and the recognizer gives its final text.
-    finishing;
-}
-
-// The frames of each buffer the microphone hands the recognizer.
-DICTATION_TAP_FRAMES :u32: 1024;
 
 // What a load of item providers is for.
 UikitLoadFor :: enum {
@@ -3199,4 +2966,18 @@ uikitSubviewWithSuffix :: (view: *UIView, suffix: string) -> ?*UIView {
         if uikitClassNameHasSuffix(sub, suffix) { return sub as *UIView; }
     }
     null
+}
+
+impl AppleDictationHost for UIKitPlatform {
+    // UIKit hears of the change where the session is the one it edits.
+    speak :: (self: *UIKitPlatform, session: *TextInputSession, text: ?string) {
+        focused := self.session == session;
+        if focused { self.notifyTextWillChange(); }
+        if t := text { session.markSpoken(t); } else { session.commitMarked(); }
+        if focused { self.notifyTextDidChange(); }
+    }
+
+    dictationEnded :: (self: *UIKitPlatform, how: DictationEnd) {
+        self.events.append(.dictationEnded(how));
+    }
 }
