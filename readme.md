@@ -1013,7 +1013,7 @@ ui.router(*app.nav, page, |g: *ui.Pen, p: *ui.Place(Route)| {
 })
 ```
 
-What else moves a page, such as the Back gesture of Android, calls `nav.grab(at, travel, ns)`, `nav.drag(at, ns)`, and `nav.commit(ns)` or `nav.cancel()`.
+What else moves a page, such as the Back gesture of Android, calls `nav.grab(at, travel, ns)`, `nav.drag(at, ns)`, and `nav.commit(ns)` or `nav.cancel()`. `tests/ios_pages.sh` and `tests/android_pages.sh` check each frame of such swipes on a simulator and an emulator.
 
 **UI pinch** — `.onPinch` on a box follows a pinch. A view that draws itself declares a pinch region in its `render` as it declares a pan region, and its closure gets a `ui.PinchGesture`: the `phase` (`.began`, `.changed`, `.ended`, `.cancelled`), the `scale`, which is the fingers' distance over their distance where the pinch began, and the `midpoint`, halfway between them, with `step` and `by`, how much the two changed since the gesture before:
 
