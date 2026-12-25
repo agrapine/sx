@@ -109,7 +109,7 @@ shows with the next frame that something else asks for.
 `f.frame` counts them, `f.input` is the time of the first input that the frame
 handled, and `f.at` is when it showed, null for a frame that never did. So `f.at -
 f.input` is how long the user waited. It is null where the system does not tell: only
-Metal does.
+Metal does, on a Mac and on a device of iOS.
 
 ## macOS
 
