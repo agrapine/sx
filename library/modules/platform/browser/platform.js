@@ -17,9 +17,9 @@ export function platform(host) {
     const {canvas} = host;
     let input, live, listeners, request, sizes, transfer, visible;
     let handed = 0, over = false;
-    // The timer of the next frame, how long after this one it is due, and whether
-    // a frame runs now.
-    let timer, due = 0, drawing = false;
+    // The timer of the next frame, how long after this one it is due, whether a
+    // frame runs now, and whether something happened since it began.
+    let timer, due = 0, drawing = false, woken = false;
     // The character that the layout gives each key without a modifier, by the
     // key's code, where the browser tells it.
     let layout;
@@ -207,9 +207,11 @@ export function platform(host) {
     function frame() {
         request = undefined;
         due = 0;
+        woken = false;
         drawing = true;
         const runs = host.exports.sx_browser_frame();
         drawing = false;
+        if (woken) due = 0;
         if (runs) schedule();
         else shutdown();
     }
@@ -225,6 +227,7 @@ export function platform(host) {
 
     // Something happened that a frame reads.
     function wake() {
+        woken = true;
         due = 0;
         if (!drawing) schedule();
     }
