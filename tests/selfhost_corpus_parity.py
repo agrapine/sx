@@ -1135,7 +1135,7 @@ def compare(args, examples_dir, filters, candidate, report=None, progress=True, 
                 "examples_dir": os.path.relpath(examples_dir, ROOT),
                 "filters": filters,
                 "listed": None if listed is None else sorted(listed),
-                "verdict": "fail" if not clean else "subset agrees" if filters or listed is not None else "clean",
+                "verdict": "fail" if not clean else "subset agrees" if filters else "clean",
             })
         return clean, results
     finally:
@@ -1661,7 +1661,7 @@ def self_test(args):
     fault = os.path.join(FIXTURES, "fault_compiler.py")
     examples_dir = os.path.join(FIXTURES, "examples")
 
-    def run_with(mode, *filters, timeout=None, host_os=None, listed=None):
+    def run_with(mode, *filters, timeout=None, host_os=None, listed=None, report=None):
         env_before = os.environ.get("SX_FAULT")
         os.environ["SX_FAULT"] = mode
         opts = argparse.Namespace(**vars(args))
@@ -1669,7 +1669,7 @@ def self_test(args):
             opts.timeout = timeout
         try:
             buf = io.StringIO()
-            clean, results = compare(opts, examples_dir, filters, fault, progress=False, out=buf, host=HostTools(host_os), listed=listed)
+            clean, results = compare(opts, examples_dir, filters, fault, report, progress=False, out=buf, host=HostTools(host_os), listed=listed)
             return clean, {os.path.basename(r.rel)[: -len(".sx")]: r for r in results}, buf.getvalue()
         finally:
             if env_before is None:
@@ -1763,6 +1763,14 @@ def self_test(args):
     check(not clean and "verdict: FAIL" in text, "a difference in a listed example fails the verdict")
     clean, res, _ = run_with("none", listed=set())
     check(clean and not res, "an empty list runs no example and is clean")
+    with tempfile.TemporaryDirectory() as scratch:
+        report = os.path.join(scratch, "report.json")
+        one = basic + "prints-a-greeting.sx"
+        for mode, verdict in (("none", "clean"), ("wrong-output", "fail")):
+            run_with(mode, listed={one}, report=report)
+            with open(report) as f:
+                doc = json.load(f)
+            check(doc["verdict"] == verdict and doc["listed"] == [one], f"the report of a list gives the verdict {verdict} and the list")
     try:
         run_with("none", listed={basic + "no-such-example.sx"})
         check(False, "a list that names no example is refused")
