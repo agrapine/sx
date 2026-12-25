@@ -947,8 +947,8 @@ check_reject "qualified_alias_before_spread" "$NEG/qualified_alias_before_spread
 check_reject "alias_ordered_spread" "$NEG/alias_ordered_spread.sx" "spread target is not a scope or namespace"
 check_reject "at_comptime_not_value" "examples/diagnostics/the-comptime-scope-and-its-fs-scope-are-not-values.sx" ":4:14: error: a scope is not a value"
 check_reject "init_bound_unformed" "examples/diagnostics/2034-diagnostics-init-bound-unformed.sx" "'i64' does not satisfy the bound '@Init(Button)' on '\$T'"
-check_reject "init_from_protocol_refused" "examples/fluent/2107-fluent-init-from-protocol-refused.sx" "'Boxed' cannot form an initializer for 'Round': a handle names its conformer, not the conformer"
-check_reject "init_target_binder_unpinnable" "examples/fluent/init-target-binder-is-the-callees-own.sx" "cannot infer generic type parameter 'U' for 'store' from this call's arguments"
+check_reject "init_from_protocol_refused" "examples/buildblock/2107-init-from-protocol-refused.sx" "'Boxed' cannot form an initializer for 'Round': a handle names its conformer, not the conformer"
+check_reject "init_target_binder_unpinnable" "examples/buildblock/init-target-binder-is-the-callees-own.sx" "cannot infer generic type parameter 'U' for 'store' from this call's arguments"
 check_reject "init_formation_mismatch" "$NEG/init_formation_mismatch.sx" "'Plain' cannot form an initializer for 'Box': no conversion applies"
 check_reject "init_formation_nested_anon_mismatch" "$NEG/init_formation_nested_anon_mismatch.sx" "cannot coerce a value of type 'string' to 'i64': no implicit conversion applies"
 check_reject "field_default_no_type" "examples/types/a-field-whose-default-has-no-type-asks-for-its-type.sx" "field 'next' has no type: its default has none of its own"
@@ -2177,17 +2177,17 @@ cases = extra_cases + [
     "examples/closures/a-pure-failable-lambda-returns-its-match-tail-error.sx",
     "examples/closures/formation-lambda-provenance.sx",
     "examples/closures/initializer-lambda-identity.sx",
-    "examples/fluent/2020-fluent-init-store-into-slot.sx",
-    "examples/fluent/2021-fluent-init-lvalue-snapshot.sx",
-    "examples/fluent/2022-fluent-init-side-effect-order.sx",
-    "examples/fluent/2034-fluent-init-multi-write.sx",
-    "examples/fluent/2040-fluent-init-form-or-conform.sx",
-    "examples/fluent/2041-fluent-init-site.sx",
-    "examples/fluent/2105-fluent-init-ufcs-arity.sx",
-    "examples/fluent/init-argument-instantiating-a-generic-binds-an-instance-method.sx",
-    "examples/fluent/init-before-a-comptime-pack-forms-its-argument.sx",
-    "examples/fluent/init-site-in-an-unannotated-function.sx",
-    "examples/fluent/init-target-reads-call-and-instance-binders.sx",
+    "examples/buildblock/2020-init-store-into-slot.sx",
+    "examples/buildblock/2021-init-lvalue-snapshot.sx",
+    "examples/buildblock/2022-init-side-effect-order.sx",
+    "examples/buildblock/2034-init-multi-write.sx",
+    "examples/buildblock/2040-init-form-or-conform.sx",
+    "examples/buildblock/2041-init-site.sx",
+    "examples/buildblock/2105-init-ufcs-arity.sx",
+    "examples/buildblock/init-argument-instantiating-a-generic-binds-an-instance-method.sx",
+    "examples/buildblock/init-before-a-comptime-pack-forms-its-argument.sx",
+    "examples/buildblock/init-site-in-an-unannotated-function.sx",
+    "examples/buildblock/init-target-reads-call-and-instance-binders.sx",
     "examples/optionals/2259-optionals-terminated-slice-field-layout.sx",
     "examples/optionals/2697-optionals-an-optional-slice-is-the-size-of-the-slice.sx",
     "examples/optionals/optional-to-optional-conversion-copies-payload.sx",
