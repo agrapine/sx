@@ -6960,7 +6960,7 @@ where specified) with a hit wins:
 `geo.x` uses only steps 1–2 of `geo`. Inside a scope block, scope members
 take precedence over an enclosing `inline for` variable of the same name.
 UFCS dot-calls use bare lookup; a qualified call uses a self-trailing block,
-such as `m.{ self.* = ui.withOpacity(self.*, 0.5); }`.
+such as `n.{ self.* = math.max(self.*, 0); }`.
 
 The following name rules apply to every identifier:
 

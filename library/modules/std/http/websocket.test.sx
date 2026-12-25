@@ -2,6 +2,7 @@
 @import "modules/std/http.sx";
 @import "modules/std/http/websocket.sx";
 @import "modules/std/atomic.sx";
+@import "modules/std/sysio.sx";
 @import "modules/std/test.sx";
 tls :: @import "modules/std/http/tls.sx";
 limits :: @import "testdata/nofile.sx";
@@ -38,6 +39,31 @@ Backend :: enum { evented; threaded; kqueue; uring; epoll; }
 
 backend : Backend = .evented;
 
+// 1 once the `io.Uring` of `entryOn` is set up.
+serving : u32 = 0;
+
+inline if @host.os == .linux {
+    // The rings of all processes of the user share one RLIMIT_MEMLOCK, so the
+    // kernel can refuse a ring until another process closes one.
+    setupUring :: (ev: *io.Uring) {
+        end := time.monoNs() + 20_000_000_000;
+        while true {
+            refused := false;
+            ev.setup() catch { refused = true; };
+            if !refused { return; }
+            if time.monoNs() >= end { @panic("no setup of io.Uring"); }
+            c.usleep(2000);
+        }
+    }
+}
+
+// Closes `fd` with a reset, which leaves no TIME_WAIT on either side.
+resetClose :: (fd: i32) {
+    lg : [2]i32 = .[1, 0];
+    socket.setsockopt(fd, socket.SOL_SOCKET, socket.SO_LINGER, *lg[0], 8);
+    c.close(fd);
+}
+
 // Runs the server under the `Io` of `backend`: a worker loop of a fiber
 // core, or a task for each connection under `io.Threaded`.
 entryOn :: (arg: *void) -> *void @abi(.c) {
@@ -58,7 +84,8 @@ entryOn :: (arg: *void) -> *void @abi(.c) {
     inline if @host.os == .linux {
         if backend == .uring {
             ev : io.Uring = .{ threadLimit = 0 };
-            ev.setup() catch { @panic("no setup of io.Uring"); };
+            setupUring(*ev);
+            @atomicStore(u32, *serving, 1, .release);
             push .{ io = *ev } { srv.run(); }
             ev.deinit();
             return null;
@@ -132,7 +159,7 @@ wsClientBounds :: scope {
 
         url := format("ws://127.0.0.1:{}/ws", srv.cfg.port);
         defer mem.free(context.allocator, url);
-        ws := try websocket.connect(url, "", .{ connectTimeoutMs = 2000, ioTimeoutMs = 3000 });
+        ws := try websocket.connect(url, "", .{ ioTimeoutMs = 3000 });
         _, re := ws.recv(2000);
         ws.close(1000) catch {};
         try test.expect(re == .TooLarge, "recv raises TooLarge");
@@ -198,14 +225,19 @@ wsNeverOpens :: scope {
         fd
     }
 
-    resetClose :: (fd: i32) {
-        lg : [2]i32 = .[1, 0];
-        inline if @host.os == .linux {
-            socket.setsockopt(fd, socket.SOL_SOCKET, 13, *lg[0], 8);
-        } else {
-            socket.setsockopt(fd, socket.SOL_SOCKET, 0x80, *lg[0], 8);
+    getpeername :: (fd: i32, addr: *socket.SockAddr, addrlen: *u32) -> i32 @extern(c.libc);
+
+    // The descriptor in this process of the server's end of the client `fd`.
+    serverEnd :: (fd: i32) -> ?i32 {
+        own : socket.SockAddr = ---;
+        n : u32 = @sizeOf(socket.SockAddr) as u32;
+        if socket.getsockname(fd, *own, *n) != 0 { return null; }
+        for i in 3..1024 {
+            peer : socket.SockAddr = ---;
+            n = @sizeOf(socket.SockAddr) as u32;
+            if getpeername(i as i32, *peer, *n) == 0 and peer.sinPort == own.sinPort { return i as i32; }
         }
-        c.close(fd);
+        return null;
     }
 
     @test("websocket upgrade that never opens ends in one onClose(1006)") {
@@ -213,16 +245,23 @@ wsNeverOpens :: scope {
         router := http.Router.init(0);
         defer router.deinit();
         router.get("/ws", hWs);
-        srv := try serverInit(.{ port = 0 }, *router);
+        // A backlog past the size of the direct table of an io_uring worker:
+        // the server's end is a descriptor of the process, for `serverEnd`.
+        srv := try serverInit(.{ port = 0, backlog = i32.max }, *router);
         t := try thread.Thread.spawn(srvEntry, *srv);
         defer {
+            @atomicStore(i64, *seen.go, 1, .release);
             srv.stop();
             t.join();
             serverClose(*srv);
         }
         fd := dialUpgrade(srv.cfg.port);
         try test.expect(fd >= 0, "dialUpgrade");
+        end := serverEnd(fd) ?? { c.close(fd); return test.expect(false, "the server's end"); };
         resetClose(fd);
+        waited := 0;
+        while !sysio.readyNow(end as i64, .read) and waited < 5000 { c.usleep(1000); waited += 1; }
+        try test.expect(waited < 5000, "the reset arrives");
         @atomicStore(i64, *seen.go, 1, .release);
         awaitCount(*seen.closed, 1);
 
@@ -415,13 +454,14 @@ wsSendToGonePeer :: scope {
 
         st.gate.lock();
         h := st.held?!;
-        tries := 0;
+        // The server takes frames until a write meets the reset of the peer.
+        end := time.monoNs() + 5_000_000_000;
         sawClosed := false;
-        while !sawClosed and tries < 100 {
+        while !sawClosed and time.monoNs() < end {
             h.sendText(payload) catch |e| {
                 if e == .Closed { sawClosed = true; }
             };
-            tries += 1;
+            if !sawClosed { c.usleep(1000); }
         }
         st.release.set();
         while st.held != null { st.wake.wait(*st.gate); }
@@ -759,6 +799,49 @@ wsPingTimeout :: scope {
         return fd;
     }
 
+    Stay :: enum {
+        stayed;
+        ended;
+        // The client read so slowly that the server can rightly end the
+        // connection.
+        late;
+    }
+
+    // Holds a client open past several pings, then gets an echo and closes.
+    answering :: (url: string) -> Stay {
+        @atomicStore(i64, *clientCode, 0, .release);
+        last := time.monoNs();
+        slowest := 0;
+        ws := websocket.connect(url, "", .{ ioTimeoutMs = 3000 }) catch { return .ended; };
+        end := last + 5 * INTERVAL * 1000000;
+        open := true;
+        while open and last < end {
+            m, re := ws.recv(10);
+            if !re { m.deinit(); }
+            open = re == .Timeout;
+            now := time.monoNs();
+            if now - last > slowest { slowest = now - last; }
+            last = now;
+        }
+        echoed := false;
+        if open {
+            ws.sendText("still here") catch {};
+            m, re := ws.recv(3000);
+            if !re {
+                echoed = m.text == "still here";
+                m.deinit();
+            }
+        }
+        ws.close(1000) catch {};
+        closing := time.monoNs() - last;
+        if closing > slowest { slowest = closing; }
+        waited := 0;
+        while @atomicLoad(i64, *clientCode, .acquire) == 0 and waited < 1500 { c.usleep(2000); waited += 1; }
+        if echoed and @atomicLoad(i64, *clientCode, .acquire) == 1000 { return .stayed; }
+        // A ping can arrive just after one read and get its pong in the next.
+        return if slowest >= INTERVAL * 1000000 / 2 then .late else .ended;
+    }
+
     @test("unanswered server ping closes silent peer as 1006 while answering client stays open") {
         @atomicStore(i64, *silentCode, 0, .release);
         @atomicStore(i64, *clientCode, 0, .release);
@@ -779,25 +862,17 @@ wsPingTimeout :: scope {
         defer c.close(silent);
         url := format("ws://127.0.0.1:{}/talk", srv.cfg.port);
         defer mem.free(context.allocator, url);
-        ws := try websocket.connect(url, "", .{ connectTimeoutMs = 2000, ioTimeoutMs = 3000 });
 
-        _, re := ws.recv(5 * INTERVAL);
-        try test.expect(re == .Timeout, "recv times out when nothing sent");
+        stay := answering(url);
+        tries := 1;
+        while stay == .late and tries < 20 { stay = answering(url); tries += 1; }
+        try test.expect(stay == .stayed, "the client that answers pings stays open");
         waitedSilent := 0;
         while @atomicLoad(i64, *silentCode, .acquire) == 0 and waitedSilent < 1000 {
             c.usleep(2000);
             waitedSilent += 1;
         }
         try test.expectEqual(@atomicLoad(i64, *silentCode, .acquire), 1006);
-
-        try ws.sendText("still here");
-        m := try ws.recv(3000);
-        defer m.deinit();
-        try test.expectEqual(m.text, "still here");
-        ws.close(1000) catch {};
-        waited := 0;
-        while @atomicLoad(i64, *clientCode, .acquire) == 0 and waited < 1500 { c.usleep(2000); waited += 1; }
-        try test.expectEqual(@atomicLoad(i64, *clientCode, .acquire), 1000);
     }
 }
 
@@ -819,6 +894,7 @@ wsUpgradeModes :: scope {
         defer router.deinit();
         router.get("/ws", hWs);
         srv := try serverInit(cfg, *router);
+        @atomicStore(u32, *serving, 0, .release);
         t := try thread.Thread.spawn(entryOn, *srv);
         defer {
             srv.stop();
@@ -826,9 +902,10 @@ wsUpgradeModes :: scope {
             serverClose(*srv);
             backend = .evented;
         }
+        while backend == .uring and @atomicLoad(u32, *serving, .acquire) == 0 { c.usleep(1000); }
         url := format("ws://127.0.0.1:{}/ws", srv.cfg.port);
         defer mem.free(context.allocator, url);
-        ws := try websocket.connect(url, "", .{ connectTimeoutMs = 2000, ioTimeoutMs = 3000 });
+        ws := try websocket.connect(url, "", .{ ioTimeoutMs = 3000 });
         try ws.sendText("over the switch");
         m := try ws.recv(3000);
         try test.expectEqual(m.text, "over the switch");
@@ -952,7 +1029,7 @@ wsUpgradedRoute :: scope {
             t.join();
             serverClose(*srv);
         }
-        opts : http.ClientOpts = .{ connectTimeoutMs = 2000, ioTimeoutMs = 3000 };
+        opts : http.ClientOpts = .{ ioTimeoutMs = 3000 };
         tracker := mem.TrackingAllocator.init();
         push .{ allocator = tracker } {
             url := format("ws://127.0.0.1:{}/ws", srv.cfg.port);
@@ -1045,7 +1122,7 @@ wsClientZeroWait :: scope {
         }
         url := format("ws://127.0.0.1:{}/ws", srv.cfg.port);
         defer mem.free(context.allocator, url);
-        ws := try websocket.connect(url, "", .{ connectTimeoutMs = 2000, ioTimeoutMs = 3000 });
+        ws := try websocket.connect(url, "", .{ ioTimeoutMs = 3000 });
         pusher := try thread.Thread.spawn(late, null);
         defer pusher.join();
 
@@ -1105,8 +1182,7 @@ wsWssLoopback :: scope {
             serverClose(*srv);
         }
 
-        opts : http.ClientOpts = .{ connectTimeoutMs = 2000, ioTimeoutMs = 3000,
-                                    tls = tcc, tlsHost = "client-transport.test" };
+        opts : http.ClientOpts = .{ ioTimeoutMs = 3000, tls = tcc, tlsHost = "client-transport.test" };
         tracker := mem.TrackingAllocator.init();
         push .{ allocator = tracker } {
             url := format("wss://127.0.0.1:{}/ws", srv.cfg.port);
@@ -1306,7 +1382,7 @@ wsWarmUpgrade :: scope {
         }
         url := format("ws://127.0.0.1:{}/ws", srv.cfg.port);
         defer mem.free(context.allocator, url);
-        opts : http.ClientOpts = .{ connectTimeoutMs = 2000, ioTimeoutMs = 3000 };
+        opts : http.ClientOpts = .{ ioTimeoutMs = 3000 };
         // Two connections at once: the measured one finds a slot that a
         // connection used and that finished its close.
         a := try websocket.connect(url, "", opts);
@@ -1534,7 +1610,7 @@ wsResidentWaits :: scope {
         try serve(.{ port = 0 }, |srv: *http.Server| -> ! {
             url := format("ws://127.0.0.1:{}/open", srv.cfg.port);
             defer mem.free(context.allocator, url);
-            ws := try websocket.connect(url, "", .{ connectTimeoutMs = 2000, ioTimeoutMs = 3000 });
+            ws := try websocket.connect(url, "", .{ ioTimeoutMs = 3000 });
             h := awaitHeld(active?!);
             piece := mem.alloc(context.allocator, u8, 60000);
             defer mem.free(context.allocator, piece);
@@ -1565,7 +1641,7 @@ wsResidentWaits :: scope {
             defer st.release.set();
             url := format("ws://127.0.0.1:{}/openwait", srv.cfg.port);
             defer mem.free(context.allocator, url);
-            ws := try websocket.connect(url, "", .{ connectTimeoutMs = 2000, ioTimeoutMs = 3000 });
+            ws := try websocket.connect(url, "", .{ ioTimeoutMs = 3000 });
             h := awaitHeld(st);
             try h.sendText("ext");
             try expectMessage(*ws, "ext");
@@ -1599,7 +1675,7 @@ wsResidentWaits :: scope {
         defer st.release.set();
         url := format("wss://127.0.0.1:{}/textwait", srv.cfg.port);
         defer mem.free(context.allocator, url);
-        opts : http.ClientOpts = .{ connectTimeoutMs = 2000, ioTimeoutMs = 3000, tls = tcc, tlsHost = "client-transport.test" };
+        opts : http.ClientOpts = .{ ioTimeoutMs = 3000, tls = tcc, tlsHost = "client-transport.test" };
         ws := try websocket.connect(url, "", opts);
         try ws.sendText("wait");
         h := awaitHeld(*st);
@@ -1675,21 +1751,23 @@ wsResidentWaits :: scope {
 }
 
 wsTlsReadWantsRoom :: scope {
-    // A TLS session in the clear. While `hold` is 1, a read waits for the
-    // socket to take bytes, and `wants` counts these reads.
+    // TLS sessions in the clear. While `hold` is 1, a read of the first
+    // session waits for the socket to take bytes, and `wants` counts these
+    // reads.
     hold : u32 = 0;
     wants : u32 = 0;
 
     Session :: struct {
         fd: i32;
         a: Allocator;
+        first: bool;
     }
 
     impl http.TlsConn for Session {
         handshake :: (self: *Session) -> http.TlsStep { http.TlsStep.Done }
 
         read :: (self: *Session, buf: [*]u8, cap: i64) -> (i64, http.TlsStep) {
-            if @atomicLoad(u32, *hold, .acquire) == 1 {
+            if self.first and @atomicLoad(u32, *hold, .acquire) == 1 {
                 _ = @atomicFetchAdd(u32, *wants, 1, .acqRel);
                 return 0, http.TlsStep.WantWrite;
             }
@@ -1731,12 +1809,14 @@ wsTlsReadWantsRoom :: scope {
 
     Acceptor :: struct {
         a: Allocator;
+        accepted: bool = false;
     }
 
     impl http.TlsAcceptor for Acceptor {
         accept :: (self: *Acceptor, fd: i32) -> ?http.TlsConn {
             s := mem.create(self.a, Session);
-            s.* = .{ fd = fd, a = self.a };
+            s.* = .{ fd = fd, a = self.a, first = !self.accepted };
+            self.accepted = true;
             return s;
         }
     }
@@ -1777,6 +1857,8 @@ wsTlsReadWantsRoom :: scope {
         waited := 0;
         while held.load(.acquire) == null and waited < 1000 { c.usleep(2000); waited += 1; }
         h := held.load(.acquire) ?? { return test.expect(false, "onOpen"); };
+        other := wsFraming.open(srv.cfg.port) ?? { return test.expect(false, "upgrade of the other connection"); };
+        defer c.close(other);
 
         @atomicStore(u32, *hold, 1, .release);
         wsFraming.send(fd, true, 1, "in", true);
@@ -1784,11 +1866,16 @@ wsTlsReadWantsRoom :: scope {
         while @atomicLoad(u32, *wants, .acquire) == 0 and waited < 1000 { c.usleep(2000); waited += 1; }
         try test.expect(@atomicLoad(u32, *wants, .acquire) > 0, "the read waits for room");
         try h.sendText("ext");
-        // The loop takes the kick, and the frame waits behind the read.
-        c.usleep(50000);
+        body : [64]u8 = ---;
+        // The first echo can come from the turn of the loop that has yet to
+        // take the kick. After the second, the frame waits behind the read.
+        for _ in 0..2 {
+            wsFraming.send(other, true, 1, "turn", true);
+            turn := wsFraming.recvFrame(other, body[..]) ?? { return test.expect(false, "a turn of the loop"); };
+            try test.expectEqual(turn.text, "turn");
+        }
         @atomicStore(u32, *hold, 0, .release);
 
-        body : [64]u8 = ---;
         f1 := wsFraming.recvFrame(fd, body[..]) ?? { return test.expect(false, "the frame of the other thread"); };
         try test.expectEqual(f1.text, "ext");
         f2 := wsFraming.recvFrame(fd, body[..]) ?? { return test.expect(false, "the echo of the frame that the read took"); };
@@ -1845,7 +1932,7 @@ wsManyWaiting :: scope {
         defer {
             i := 0;
             while i < n {
-                c.close(fds[i]);
+                resetClose(fds[i]);
                 i += 1;
             }
         }
