@@ -450,6 +450,8 @@ JDisplay :: @JniClass("android/view/Display") @extern() {
     getRefreshRate :: (self: *Self) -> f32;
 }
 ActivityClass :: @JniClass("android/app/Activity", extends = JContext) @extern() {
+    // From API 33.
+    getOnBackInvokedDispatcher :: (self: *Self) -> *JOnBackInvokedDispatcher;
     setContentView :: (self: *Self, v: *JView);
     // Lays `v` over the content view.
     addContentView :: (self: *Self, v: *JView, params: *JViewGroupLayoutParams);
@@ -613,6 +615,17 @@ JMenuItem :: @JniClass("android/view/MenuItem") @extern() {
     setVisible      :: (self: *Self, visible: bool) -> *JMenuItem;
     setShowAsAction :: (self: *Self, action: i32);
 }
+// Where the system asks who takes Back, from API 33. The callback with the steps of
+// the gesture is from API 34.
+JOnBackInvokedDispatcher :: @JniClass("android/window/OnBackInvokedDispatcher") @extern() {
+    registerOnBackInvokedCallback   :: (self: *Self, priority: i32, callback: *JOnBackInvokedCallback);
+    unregisterOnBackInvokedCallback :: (self: *Self, callback: *JOnBackInvokedCallback);
+}
+JOnBackInvokedCallback :: @JniClass("android/window/OnBackInvokedCallback") @extern() { }
+JOnBackAnimationCallback :: @JniClass("android/window/OnBackAnimationCallback") @extern() { }
+JBackEvent :: @JniClass("android/window/BackEvent") @extern() {
+    getProgress :: (self: *Self) -> f32;
+}
 SparseArray :: @JniClass("android/util/SparseArray") @extern() {
     size    :: (self: *Self) -> i32;
     keyAt   :: (self: *Self, index: i32) -> i32;
@@ -713,8 +726,15 @@ ANDROID_META_CTRL_ON         :i32: 0x1000;
 ANDROID_META_META_ON         :i32: 0x10000;
 ANDROID_META_NUM_LOCK_ON     :i32: 0x200000;
 ANDROID_KEYCODE_BACK         :i32: 4;
+// KeyEvent.FLAG_CANCELED: the press of a key that comes up means nothing.
+ANDROID_KEY_FLAG_CANCELED    :i32: 0x20;
 // KeyEvent.FLAG_SOFT_KEYBOARD: a key of a keyboard on the screen.
 ANDROID_KEY_FLAG_SOFT        :i32: 0x2;
+// android.window.OnBackInvokedDispatcher, from API 33, and OnBackAnimationCallback,
+// from API 34.
+ANDROID_BACK_API              :i32: 33;
+ANDROID_BACK_GESTURE_API      :i32: 34;
+ANDROID_BACK_PRIORITY_DEFAULT :i32: 0;
 // android.view.ActionMode's floating toolbar and android.view.MenuItem, from
 // API 23.
 ANDROID_TEXT_MENU_API             :i32: 23;
@@ -993,6 +1013,13 @@ TouchEvent :: struct {
 AndroidContact :: struct {
     pointer: i32;
     at: Point;
+}
+
+// What a Back goes to.
+AndroidBackTo :: enum {
+    keyboard;
+    toolbar;
+    app;
 }
 
 // A soft-keyboard request the render thread posts for the UI thread: up,
@@ -1325,6 +1352,14 @@ AndroidPlatform :: struct {
     menuMode:     ?*void = null;
     menuShown:    ?AndroidTextMenu = null;
 
+    // The UI thread's own: a global reference to the shell's callback for Back, null
+    // below API 33, whether the Activity's dispatcher holds it, what the gesture of
+    // Back that goes on goes to, and whether the Back key went down for the app.
+    backCallback: ?*void = null;
+    backHeld:     bool = false;
+    backTo:       ?AndroidBackTo = null;
+    backDown:     bool = false;
+
     // What crosses between the UI thread and the render thread, under
     // `uiMutex`: the edits and keys of the IME, autofill and the keyboard,
     // whose text and storage come from `gpa` on both threads; the text as the
@@ -1349,6 +1384,8 @@ AndroidPlatform :: struct {
     cornerPx:        i32 = 0;
     keyboardPx:      i32 = 0;
     motionReduced:   bool = false;
+    // What `takeBack` said last.
+    backWanted:      bool = false;
     systemAppearance: ?Appearance = null;
     // The factor the user scales text by; null until a view attaches.
     fontScale:       ?f32 = null;
@@ -3135,6 +3172,7 @@ sxAndroidUiWake :: (fd: i32, events: i32, data: *void) -> i32 @abi(.c) {
                 if p := pick { sxAndroidShowPicker(plat, ctx, p); }
                 for ask in asks.items { sxAndroidServeDictation(plat, ctx, ask); }
                 sxAndroidServeTextMenu(plat, view, menu);
+                sxAndroidServeBack(plat);
                 sxAndroidServeWebPages(plat, view);
                 sxAndroidServeMedia(plat, view);
             }
@@ -3485,6 +3523,109 @@ sxAndroidTextMenuBack :: (plat: *AndroidPlatform, keyCode: i32, event: *JKeyEven
     mode := plat.menuMode ?? return false;
     if event.getAction() == ANDROID_KEY_ACTION_UP { (mode as *ActionMode).finish(); }
     true
+}
+
+// ── Back ────────────────────────────────────────────────────────────────
+//
+// From API 33 the system asks the Activity's dispatcher as a Back begins: with a
+// callback there Back is the app's, and with none it leaves the app, which the
+// gesture shows. So the callback is there while the app takes Back or the text
+// toolbar shows. Below API 33 Back is a key that the view gets before the Activity
+// does.
+//
+// An input method that shows has a callback of its own in the same dispatcher, and
+// the last one registered is asked. Where that is the app's, as the app began to
+// take Back under the keyboard, the host closes the keyboard itself.
+
+// UI thread, as a view attaches: the dispatcher of its Activity is one of its own.
+sxAndroidAttachBack :: (plat: *AndroidPlatform) {
+    sxAndroidBackCancelled(plat);
+    plat.backHeld = false;
+    sxAndroidServeBack(plat);
+}
+
+// UI thread: the Activity's dispatcher holds the shell's callback while there is
+// something to go back from. A gesture that goes on as that ends does too.
+sxAndroidServeBack :: (plat: *AndroidPlatform) {
+    callback := (plat.backCallback ?? return) as *JOnBackInvokedCallback;
+    t := plat.textInput ?? return;
+    takes := sxAndroidTakesBack(plat) or plat.menuMode != null;
+    if takes == plat.backHeld { return; }
+    sxAndroidBackCancelled(plat);
+    plat.backHeld = takes;
+    dispatcher := ((t.view as *JView).getContext() as *void as *ActivityClass).getOnBackInvokedDispatcher();
+    if takes {
+        dispatcher.registerOnBackInvokedCallback(ANDROID_BACK_PRIORITY_DEFAULT, callback);
+    } else {
+        dispatcher.unregisterOnBackInvokedCallback(callback);
+    }
+}
+
+sxAndroidTakesBack :: (plat: *AndroidPlatform) -> bool {
+    c.pthread_mutex_lock(*plat.uiMutex);
+    takes := plat.backWanted;
+    c.pthread_mutex_unlock(*plat.uiMutex);
+    takes
+}
+
+// The three below are the shell's callback, on the UI thread. Android can still call
+// one that it let go of, and then the Back is not the app's.
+
+// The gesture is this far, from 0 to 1. Android tells of a press of the button at 0
+// too, which is no gesture.
+sxAndroidBackMoved :: (plat: *AndroidPlatform, progress: f32) {
+    if plat.backTo == null {
+        if progress <= 0.0 or !plat.backHeld { return; }
+        plat.backTo = sxAndroidBackGoesTo(plat);
+    }
+    if plat.backTo == .app { sxAndroidHandBack(plat, .moved(math.clamp(progress, 0.0, 1.0))); }
+}
+
+// The user goes back.
+sxAndroidBackDone :: (plat: *AndroidPlatform) {
+    if !plat.backHeld { return; }
+    to := plat.backTo ?? sxAndroidBackGoesTo(plat);
+    plat.backTo = null;
+    match to {
+        case .app: sxAndroidHandBack(plat, .done);
+        case .toolbar: if mode := plat.menuMode { (mode as *ActionMode).finish(); }
+        case .keyboard: {
+            t := plat.textInput ?? return;
+            (t.inputMethods as *InputMethodManager).hideSoftInputFromWindow((t.view as *JView).getWindowToken(), 0);
+        }
+    }
+}
+
+// The user took the gesture back.
+sxAndroidBackCancelled :: (plat: *AndroidPlatform) {
+    if plat.backTo == .app { sxAndroidHandBack(plat, .cancelled); }
+    plat.backTo = null;
+}
+
+// UI thread, from a view that gets a key: while the app takes Back, its key goes no
+// further, and goes back as it comes up.
+sxAndroidBackKey :: (plat: *AndroidPlatform, event: *JKeyEvent) -> bool {
+    if event.getKeyCode() != ANDROID_KEYCODE_BACK { return false; }
+    if event.getAction() == ANDROID_KEY_ACTION_DOWN {
+        if event.getRepeatCount() == 0 { plat.backDown = sxAndroidTakesBack(plat); }
+        return plat.backDown;
+    }
+    if !plat.backDown { return false; }
+    plat.backDown = false;
+    if event.getFlags() & ANDROID_KEY_FLAG_CANCELED == 0 { sxAndroidHandBack(plat, .done); }
+    true
+}
+
+private sxAndroidBackGoesTo :: (plat: *AndroidPlatform) -> AndroidBackTo {
+    c.pthread_mutex_lock(*plat.uiMutex);
+    up := plat.keyboardPx > 0;
+    c.pthread_mutex_unlock(*plat.uiMutex);
+    if up { return .keyboard; }
+    if plat.menuMode != null then .toolbar else .app
+}
+
+private sxAndroidHandBack :: (plat: *AndroidPlatform, step: BackStep) {
+    sxAndroidHand(plat, .input(.back(.{ header = .{ timeNs = time.monoNs() }, step = step })));
 }
 
 // ── Pickers and drops ───────────────────────────────────────────────────
@@ -4733,6 +4874,15 @@ impl Platform for AndroidPlatform {
 
     // The app gets each key before the edit that it makes.
     askShortcuts :: (self: *AndroidPlatform, takes: Closure(KeyEvent) -> bool) {}
+
+    // The UI thread hears of a change at its next wake.
+    takeBack :: (self: *AndroidPlatform, takes: bool) -> !PlatformErr.Unsupported {
+        c.pthread_mutex_lock(*self.uiMutex);
+        changed := self.backWanted != takes;
+        self.backWanted = takes;
+        c.pthread_mutex_unlock(*self.uiMutex);
+        if changed { sxAndroidWakeUi(self); }
+    }
 
     // Points the IME's edits at the text of the focused field, once a frame. On
     // another text the IME starts over, and the text toolbar closes. The IME

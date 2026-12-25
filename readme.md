@@ -542,6 +542,7 @@ case .notificationTapped: |data| { for d in data { if d.key == "page" { open(d.v
 | `pickPhotos` | photo picker | photo picker | file dialog | file dialog | file picker |
 | `dictate`, `dictates` | yes | yes | in a bundle | no | no |
 | `focusText`, `askShortcuts` | yes | yes | yes | yes | yes |
+| `takeBack` | no | yes | no | no | no |
 | `offerSelection` | yes | yes | no | no | no |
 | `speaking`, `publishSpoken` | VoiceOver | TalkBack | VoiceOver | no | no |
 | `textScale` | Dynamic Type | font size | no | no | no |
@@ -553,6 +554,29 @@ case .notificationTapped: |data| { for d in data { if d.key == "page" { open(d.v
 **The keyboard** — `safeInsets().bottom` on a `Platform` covers the keyboard, and follows it as it moves. The UIKit host samples the keyboard as the GPU takes the frame's drawable, so an app that lays out after `gpu.beginFrame` keeps its content on the keys. The keyboard starts to move later than UIKit tells of the move, and the host moves with it from the time Core Animation starts it. In a window that floats on an iPad it covers what the keyboard covers of the window. `tests/ios_keyboard.sh` checks each frame of a chat on an iOS simulator while fingers touch it, and `tests/ios_keyboard_window.sh` one in a window on an iPad. The Android host reads the insets that the view reports.
 
 **Keys and shortcuts** — on iOS and in a browser the system types a key into the text itself. `askShortcuts(takes)` on a `Platform` lets the host ask first whether a shortcut takes the key, so that the key types nothing. `ui.Host` calls it, and an app that has its own root does so once: `platform.askShortcuts(mem.closure(|e: ui.KeyEvent|_{ root } -> bool { root.focus.takes(e) }))`.
+
+**Back** — on Android the user goes back by a button, or by a gesture from an edge of the screen. `ui.Host` does it by what shows: Back closes the keyboard, then the overlay on top, then moves the page of a `ui.router`. The page follows the gesture, and comes home when the user takes it back. A view that has something else to go back from says so with a dot, and the innermost one comes first:
+
+```sx
+board().onBack(stop_editing, on = app.editing)
+```
+
+With nothing to go back from, Back leaves the app, and Android shows the launcher under the app during the gesture. It has to know before the gesture, so an app with a loop of its own tells it after each frame, `platform.takeBack(root.takesBack()) catch {};`, and pushes the input `.back` into its root as any other. An app without a root says itself whether it takes Back, and reads the steps:
+
+```sx
+platform.takeBack(!at_home) catch {};
+// in a later batch
+case .input: |input| match input {
+    case .back: |b| match b.step {
+        case .moved: |far| peel(far, b.header.timeNs);   // from 0 to 1
+        case .done: go_back();
+        case .cancelled: peel_back();
+    }
+    else: {}
+}
+```
+
+A view that draws itself takes the steps by `rc.backRegion(id, handler)`, as it takes a pan by `rc.panRegion`. The button, and every Back before API 34, is `.done` alone. A Back that closes the keyboard sends nothing. No other system has a Back: there `takeBack` raises `Unsupported`, and no `.back` arrives. `tests/android_back.sh` goes back in an app on an emulator, by the gesture and by the button.
 
 **Metal and GLES on UIKit** — A `UIKitPlatform` app draws with Metal: it gives the platform's `glLayer` to `MetalGPU.init`. An app that draws with OpenGL ES imports `modules/platform/uikit_gles.sx` and sets `UIKitPlatform.gles` to an `EaglGles` before `init`. Only that module refers to EAGL and GL and links the OpenGLES framework, so an app that draws with Metal links no OpenGLES.
 
@@ -1042,7 +1066,7 @@ g.page(p);
 
 While the pages move, the router draws the name once, over both, and each letter of it goes straight from its place on the one page to its place on the other. The clips and the opacity around it, and the mask of the name itself, go over from those of the one page to those of the other. Where a third page that shows the name moves over the two, the name goes from its place there toward where it is between them. Where the look also moves a page for another one, as the list that trails a page which leaves, the name goes to where that page shows it now. For this the router first calls the look with a `g` that draws nothing, so a look can be called more than once for a page in a frame. `g.travelled(key)` is how far it is from its place on the page that is drawn, so a page moved by it goes with the name. `g.travelling(key)` is where a box is on the way, and a page without that box counts as the box itself, so a card opens into its page. `g.screenCorner` is the radius of the corners of the screen. A name that the pages do not show alike, such as one that is cut short, stays on them. `g.travels(key)` tells whether the view is on its way at all: it is not where one of the pages has it scrolled out of sight, or where the mask of a box around it hides a part of it, as at the faded edge of a list, and with Reduce Motion nothing travels. A look can call `ui.slide(g, p)` then.
 
-What else moves a page, such as the Back gesture of Android, calls `nav.grab(at, travel, ns)`, `nav.drag(at, ns)`, and `nav.commit(ns)` or `nav.cancel()`. `tests/ios_pages.sh` and `tests/android_pages.sh` check each frame of such swipes on a simulator and an emulator.
+The Back of Android moves the page too, with no code of the app. What else moves a page, such as a view of the app's own, calls `nav.grab(at, travel, ns)`, `nav.drag(at, ns)`, and `nav.commit(ns)` or `nav.cancel()`. `tests/ios_pages.sh` and `tests/android_pages.sh` check each frame of such swipes on a simulator and an emulator.
 
 **UI pinch** — `.onPinch` on a box follows a pinch. A view that draws itself declares a pinch region in its `render` as it declares a pan region, and its closure gets a `ui.PinchGesture`: the `phase` (`.began`, `.changed`, `.ended`, `.cancelled`), the `scale`, which is the fingers' distance over their distance where the pinch began, and the `midpoint`, halfway between them, with `step` and `by`, how much the two changed since the gesture before:
 
@@ -1072,7 +1096,7 @@ page().toasts(*app.toasts)
 
 A dialog, a sheet and a popover show while the flag is set, and closing one clears it. A dialog is 320 points wide where `width` says nothing. All but a tooltip and toasts are as tall as their content, never taller than the screen, and scroll content that is. A `.menu()` opens by a tap, Return, Space and Down, also on a finished button, and a `.contextMenu()` by a secondary click or a long press, at the pointer. SX draws both on every system. A menu item runs its action and closes the menu; the shortcut it shows runs it while the menu is open.
 
-An overlay that takes input takes it from all that is under it, which a screen reader does not read either, and Tab stays in it. It takes the focus as it opens. As it closes, the control that opened it has the focus again, or the field that the user types in. Escape closes the overlay on top, unless a field composes a word, and `root.overlays.closeTop()` does the same for the Back of a system. The overlays of a page of a `ui.router` wait while another page covers it.
+An overlay that takes input takes it from all that is under it, which a screen reader does not read either, and Tab stays in it. It takes the focus as it opens. As it closes, the control that opened it has the focus again, or the field that the user types in. Escape closes the overlay on top, unless a field composes a word, and so does the Back of Android. The overlays of a page of a `ui.router` wait while another page covers it.
 
 `uiOverlayLook` of the context has the look of dialogs, sheets, menus and popovers: their `surface`, `border`, `corner`, `shadow` and `backdropBlur`, and the `shade` over what is under a dialog or a sheet. Without a `surface` they have that of the palette, and without a `corner` that of their kind:
 
