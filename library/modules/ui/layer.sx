@@ -7,7 +7,8 @@
 //
 // Order: the overlays that take input stack in the order they were
 // presented, the latest on top; two presented in one build stack in the
-// order they were declared. Tooltips, toasts and the copy of a view a drag
+// order they were declared. Those of a page that another page covers wait, and
+// come back in their order. Tooltips, toasts and the copy of a view a drag
 // carries take no input and draw over all of them, in the order they were
 // declared. The copy a drag carries declares no region.
 //
@@ -19,7 +20,9 @@
 //
 // Focus: the top overlay, in the commit it is presented in, takes the focus
 // to its first focus region, or to nothing where it declares none, and keeps
-// what was focused before it. When it goes, what it kept is focused again.
+// the control that opened it: the one a pointer used, else what was focused. A
+// field that the user types in stays focused under a pointer, so it is kept. When
+// the overlay goes, what it kept is focused.
 // One that goes from under another hands what it kept to the one above it.
 // One that comes to the top as the one over it goes takes the focus to its
 // first focus region where what is focused again is not one of its own.
@@ -43,12 +46,13 @@
 @import "modules/ui/environment.sx";
 @import "modules/ui/draft.sx";
 
+// How long a pointer rests on a view before its tooltip shows.
+TOOLTIP_DELAY_NS :: 500_000_000;
+
 // The least gap between an overlay and the edges of the safe area.
 private OVERLAY_MARGIN :: 16.0;
 // The gap between an anchored overlay and its anchor.
 private ANCHOR_GAP :: 6.0;
-// The width a dialog takes where the safe area is wider.
-private DIALOG_WIDTH :: 320.0;
 // The least width of a menu.
 private MENU_MIN_WIDTH :: 180.0;
 // The room a sheet leaves over it at the top of the safe area.
@@ -58,9 +62,6 @@ private TOAST_GAP :: 24.0;
 
 // The opacity of the copy of a view a drag carries.
 private LIFT_ALPHA :: 0.8;
-
-// What dims the tree under a dialog or a sheet.
-private SCRIM :: Color{ r = 0, g = 0, b = 0, a = 102 };
 
 // The domain separates the id of the region outside an overlay from the ids
 // the overlay's own sites mint.
@@ -78,17 +79,11 @@ OverlayKind :: enum {
     lift;
 }
 
-private takesInput :: (kind: OverlayKind) -> bool => kind != .tooltip and kind != .toast and kind != .lift;
-
-private dims :: (kind: OverlayKind) -> bool => kind == .dialog or kind == .sheet;
-
-private dismissesOutside :: (kind: OverlayKind) -> bool => takesInput(kind) and kind != .dialog;
-
 // Where an overlay goes in the viewport. An anchor is named by the id of the
 // view that declared it.
 OverlayPlacement :: enum {
-    // Centred in the safe area.
-    center;
+    // Centred in the safe area, this wide where there is room.
+    center: f32;
     // Along the bottom edge, the full width.
     bottom;
     // Under the anchor, centred on it; over it where the room under it is
@@ -119,12 +114,23 @@ Overlay :: struct {
     // What Escape and a tap outside it do. An overlay that takes input names
     // one.
     dismiss: ?Closure() = null;
+    // What lies over all that is under it.
+    shade: ?Paint = null;
     // How far a drag has moved it down from its place.
     offset: f32 = 0.0;
     // Where the commit placed it; null where its anchor declared no frame.
     frame: ?Frame = null;
-    // Its presentation's place in the stack, which the commit gives it.
-    order: u64 = 0;
+    // The place in the stack of one that takes the input of all under it. The
+    // others take none and lie over those.
+    place: ?*StackPlace = null;
+}
+
+// Where an overlay that takes input stands among the others, and what has the
+// focus once it closes. It is state of the view that has the overlay, so one that
+// waits under a page comes back to its place.
+StackPlace :: struct {
+    order: ?u64 = null;
+    focusAfter: ?u64 = null;
 }
 
 // An overlay that takes input, kept from the commit it was presented in
@@ -132,31 +138,111 @@ Overlay :: struct {
 private Presented :: struct {
     id: u64;
     order: u64;
-    focusBefore: ?u64 = null;
+    focusAfter: ?u64;
     // Whether the commit in progress presented it.
     fresh: bool = true;
 }
+
+// A menu that the user opened, and where it goes.
+private Opened :: struct {
+    id: u64;
+    placement: OverlayPlacement;
+    // Whether the build in progress reached its view.
+    claimed: bool = true;
+}
+
+// A pointer that rests on the view `owner`, which has a tooltip.
+private Rest :: struct {
+    owner: u64;
+    since: i64;
+    // Whether the pointer went down since, so that no tooltip shows until it
+    // leaves.
+    spent: bool = false;
+    claimed: bool = true;
+}
+
+// Set around the build and the layout of a page that another page covers, or
+// that is on its way out. Its overlays wait until it is back.
+@context.extend uiPageCovered: bool = false;
 
 OverlayLayer :: struct {
     // What the last build declared: after its commit, the overlays that
     // take input in their order, then the others.
     shown: List(Overlay) = .{};
     presented: List(Presented);
+    opened: List(Opened);
+    rests: List(Rest);
+    // The anchors under the pointer that hovers, in the frame that shows.
+    hovered: List(u64);
     nextOrder: u64 = 0;
     // What Escape dismisses in the committed frame.
     escape: ?Closure() = null;
     // The top overlay that takes input in the committed frame.
     top: ?u64 = null;
 
-    init :: (gpa: Allocator) -> OverlayLayer => .{ presented = .{ allocator = gpa } };
+    init :: (gpa: Allocator) -> OverlayLayer => .{
+        presented = .{ allocator = gpa }, opened = .{ allocator = gpa },
+        rests = .{ allocator = gpa }, hovered = .{ allocator = gpa },
+    };
 
     // The list of a build is the frame's memory, as the tree is.
     beginBuild :: (self: *OverlayLayer) {
         self.shown = .{};
+        for *o in self.opened { o.claimed = false; }
+        for *r in self.rests { r.claimed = false; }
+        self.hovered.len = 0;
+        if context.uiInput != null { context.uiInput.anchorsUnder(*self.hovered); }
     }
 
     present :: (self: *OverlayLayer, o: Overlay) {
+        if context.uiPageCovered { return; }
         changeOutside(||_{ self, o } { self.shown.append(o); });
+    }
+
+    // Opens the menu `id`, which its view shows at `placement` from the next build
+    // on.
+    open :: (self: *OverlayLayer, id: u64, placement: OverlayPlacement) {
+        self.close(id);
+        self.opened.append(.{ id = id, placement = placement });
+    }
+
+    close :: (self: *OverlayLayer, id: u64) {
+        for o, i in self.opened, 0.. {
+            if o.id == id {
+                self.opened.swapRemove(i);
+                return;
+            }
+        }
+    }
+
+    // Where the menu `id` goes, while it is open. One that no build reaches
+    // closes.
+    placementOf :: (self: *OverlayLayer, id: u64) -> ?OverlayPlacement {
+        for *o in self.opened {
+            if o.id == id {
+                changeOutside(||_{ o } { o.claimed = true; });
+                return o.placement;
+            }
+        }
+        null
+    }
+
+    // Whether the pointer has rested on the anchor `owner` long enough for its
+    // tooltip, with nothing pressed since it came.
+    rested :: (self: *OverlayLayer, owner: u64) -> bool {
+        over := false;
+        for id in self.hovered { if id == owner { over = true; } }
+        if !over { return false; }
+        input := context.uiInput;
+        now := context.uiFrameNs;
+        for *r in self.rests {
+            if r.owner != owner { continue; }
+            r.claimed = true;
+            if input.sequences.len > 0 { r.spent = true; }
+            return !r.spent and now - r.since >= TOOLTIP_DELAY_NS;
+        }
+        self.rests.append(.{ owner = owner, since = now, spent = input.sequences.len > 0 });
+        false
     }
 
     // Draws the declared overlays over the tree the snapshot holds, and moves
@@ -173,15 +259,15 @@ OverlayLayer :: struct {
         push .{ allocator = snap.fills } {
             rc := snap.renderContext();
             while self.shown.len > 0 {
-                batch := self.arrange(self.shown);
+                batch := self.arrange(self.shown, focus);
                 self.shown = .{};
                 for *o in batch {
                     f := place(o, whole, area, snap) ?? continue;
                     o.frame = f;
-                    if takesInput(o.kind) {
+                    if o.place != null {
                         snap.cut();
-                        if dims(o.kind) { rc.addRect(whole, SCRIM); }
-                        if dismissesOutside(o.kind) {
+                        if s := o.shade { rc.addRect(whole, s); }
+                        if o.kind != .dialog {
                             outside := outsideId(o.id);
                             rc.hitRegion(outside, whole, null, o.dismiss);
                             rc.say(whole, .button("Dismiss"), outside);
@@ -205,39 +291,49 @@ OverlayLayer :: struct {
             }
         }
         self.shown = committed;
+        i := 0;
+        while i < self.opened.len { if self.opened.items[i].claimed { i += 1; } else { self.opened.swapRemove(i); } }
+        i = 0;
+        while i < self.rests.len { if self.rests.items[i].claimed { i += 1; } else { self.rests.swapRemove(i); } }
         self.refocus(focus, snap, top);
     }
 
     // `declared` with each overlay that takes input given its place in the
     // stack: those in their order, then the others as they were declared.
-    arrange :: (self: *OverlayLayer, declared: List(Overlay)) -> List(Overlay) {
+    arrange :: (self: *OverlayLayer, declared: List(Overlay), focus: *FocusRouter) -> List(Overlay) {
         ordered : List(Overlay) = .{};
         for o in declared {
-            if !takesInput(o.kind) then continue;
-            placed := o;
-            placed.order = self.orderOf(o.id);
+            place := o.place ?? continue;
+            order := self.orderOf(o.id, place, focus);
             at := ordered.len;
-            while at > 0 and ordered.items[at - 1].order > placed.order { at -= 1; }
-            ordered.insert(at, placed);
+            while at > 0 and ordered.items[at - 1].place?!.order?! > order { at -= 1; }
+            ordered.insert(at, o);
         }
         for o in declared {
-            if !takesInput(o.kind) { ordered.append(o); }
+            if o.place == null { ordered.append(o); }
         }
         ordered
     }
 
-    // The order of the presentation of `id`; one the commit before did not
-    // declare is presented now, over every other.
-    orderOf :: (self: *OverlayLayer, id: u64) -> u64 {
+    // The order of the presentation of `id`, whose place is `place`. One the
+    // commit before did not declare is presented now, over every other, where it
+    // has no place yet.
+    orderOf :: (self: *OverlayLayer, id: u64, place: *StackPlace, focus: *FocusRouter) -> u64 {
         for *p in self.presented {
             if p.id == id {
                 p.fresh = false;
                 return p.order;
             }
         }
-        order := self.nextOrder;
-        self.nextOrder += 1;
-        self.presented.append(.{ id = id, order = order });
+        if place.order == null {
+            place.order = self.nextOrder;
+            place.focusAfter = if focus.used != null then focus.used else focus.focused;
+            self.nextOrder += 1;
+        }
+        order := place.order?!;
+        at := self.presented.len;
+        while at > 0 and self.presented.items[at - 1].order > order { at -= 1; }
+        self.presented.insert(at, .{ id = id, order = order, focusAfter = place.focusAfter });
         order
     }
 
@@ -257,7 +353,6 @@ OverlayLayer :: struct {
     refocus :: (self: *OverlayLayer, focus: *FocusRouter, snap: *CommittedUiSnapshot, top: ?u64) {
         for *p in self.presented {
             if !p.fresh then continue;
-            p.focusBefore = focus.focused;
             if t := top {
                 if t == p.id { focus.focused = firstFocus(snap); }
             }
@@ -267,13 +362,17 @@ OverlayLayer :: struct {
             p := self.presented.items[i];
             if !self.declared(p.id) {
                 if i == self.presented.len - 1 {
-                    focus.focused = p.focusBefore;
+                    focus.focused = p.focusAfter;
                 } else {
-                    self.presented.items[i + 1].focusBefore = p.focusBefore;
+                    self.presented.items[i + 1].focusAfter = p.focusAfter;
                 }
                 _ = self.presented.remove(i);
             }
             i -= 1;
+        }
+        for o in self.shown {
+            place := o.place ?? continue;
+            for p in self.presented { if p.id == o.id { place.focusAfter = p.focusAfter; } }
         }
         if t := top {
             came := true;
@@ -283,24 +382,26 @@ OverlayLayer :: struct {
         self.top = top;
     }
 
-    // Escape dismisses the top overlay that takes input, and goes no further.
+    // Closes the overlay on top that takes input. False where none shows.
+    closeTop :: (self: *OverlayLayer) -> bool {
+        d := self.escape ?? return false;
+        d();
+        true
+    }
+
+    // Escape closes the top overlay, and goes no further.
     dispatch :: (self: *OverlayLayer, ev: *InputEvent) -> bool {
         match ev.* {
-            case .keyDown: |k| {
-                if k.logical == .escape {
-                    if d := self.escape {
-                        d();
-                        return true;
-                    }
-                }
-            }
-            else: {}
+            case .keyDown: |k| k.logical == .escape and self.closeTop();
+            else: false;
         }
-        false
     }
 
     deinit :: (self: *OverlayLayer) {
-        self.presented.deinit()
+        self.presented.deinit();
+        self.opened.deinit();
+        self.rests.deinit();
+        self.hovered.deinit()
     }
 }
 
@@ -351,10 +452,11 @@ private place :: (o: *Overlay, whole: Frame, area: Frame, snap: *CommittedUiSnap
     top := area.origin.y + OVERLAY_MARGIN;
     bottom := area.maxY() - OVERLAY_MARGIN;
     room := hi - lo;
+    tallest := bottom - top;
     match o.placement {
-        case .center: {
-            w := math.min(room, DIALOG_WIDTH);
-            h := math.min(o.content.fit(ProposedSize{ width = w, height = null }).height, bottom - top);
+        case .center: |width| {
+            w := math.min(room, width);
+            h := math.min(o.content.fit(ProposedSize{ width = w, height = null }).height, tallest);
             return Frame.make(area.midX() - w * 0.5, area.midY() - h * 0.5, w, h);
         }
         case .bottom: {
@@ -365,13 +467,14 @@ private place :: (o: *Overlay, whole: Frame, area: Frame, snap: *CommittedUiSnap
         case .below: |id| {
             a := anchorFrame(snap, id) ?? return null;
             s := fitWithin(*o.content, room);
-            return Frame.make(within(a.midX() - s.width * 0.5, s.width, lo, hi), underOrOver(a, s.height, top, bottom), s.width, s.height);
+            h := math.min(s.height, tallest);
+            return Frame.make(within(a.midX() - s.width * 0.5, s.width, lo, hi), underOrOver(a, h, top, bottom), s.width, h);
         }
         case .belowLeading: |id| {
             a := anchorFrame(snap, id) ?? return null;
             s := fitWithin(*o.content, room);
             w := math.min(math.max(s.width, MENU_MIN_WIDTH), room);
-            h := o.content.fit(ProposedSize{ width = w, height = null }).height;
+            h := math.min(o.content.fit(ProposedSize{ width = w, height = null }).height, tallest);
             return Frame.make(within(a.origin.x, w, lo, hi), underOrOver(a, h, top, bottom), w, h);
         }
         case .above: |id| {
@@ -384,7 +487,7 @@ private place :: (o: *Overlay, whole: Frame, area: Frame, snap: *CommittedUiSnap
         case .at: |p| {
             s := fitWithin(*o.content, room);
             w := math.min(math.max(s.width, MENU_MIN_WIDTH), room);
-            h := o.content.fit(ProposedSize{ width = w, height = null }).height;
+            h := math.min(o.content.fit(ProposedSize{ width = w, height = null }).height, tallest);
             x := if p.x + w > hi then p.x - w else p.x;
             y := if p.y + h > bottom then p.y - h else p.y;
             return Frame.make(within(x, w, lo, hi), within(y, h, top, bottom), w, h);
@@ -398,10 +501,10 @@ private place :: (o: *Overlay, whole: Frame, area: Frame, snap: *CommittedUiSnap
 }
 
 // The top of an overlay `h` tall under the anchor, or over it where the
-// room under it is short and the room over it is not.
+// room under it is short. Where both are, it lies over the anchor.
 private underOrOver :: (a: Frame, h: f32, top: f32, bottom: f32) -> f32 {
     under := a.maxY() + ANCHOR_GAP;
     over := a.origin.y - ANCHOR_GAP - h;
-    if under + h > bottom and over >= top then return over;
-    under
+    if under + h <= bottom { return under; }
+    if over >= top then over else within(under, h, top, bottom)
 }

@@ -716,7 +716,7 @@ A view has one box, and each dot sets one thing of it, so the last setting wins 
 
 The padding lies inside the fill, and the whole box takes the pointer. What a box holds has all the room inside the padding; in a box of a set height, what is shorter than it stands in its middle. What is taller or wider than a box of a set size starts at the top left corner of its room and runs on past the box. Nothing is cut without `.clip()` or `.mask()`. A view of an app's own takes the dots once a builder gives it back as a `ui.View`, or by `impl ui.Dots for Mine {}`.
 
-**UI taps, presses, drags and pinches** — a box with `.onTap` is a button. A tap anywhere on it runs the handler, and so do Return and Space while it has the focus, which Tab gives it and which a ring shows. It says `says`, or else the texts in it. On a finished button `.onTap` takes the place of the button's own handler, and the button keeps its look, its focus and its name:
+**UI taps, presses, drags and pinches** — a box with `.onTap` is a button. A tap anywhere on it runs the handler, and so do Return and Space while it has the focus, which Tab gives it. A ring shows the focus while the user works by keyboard, and goes at a press of the pointer. It says `says`, or else the texts in it. On a finished button `.onTap` takes the place of the button's own handler, and the button keeps its look, its focus and its name:
 
 ```sx
 save_button().onTap(|| { save_as(); });
@@ -950,12 +950,38 @@ rc.pinchRegion(id.value, frame, mem.closure(|g: *ui.PinchGesture|_{ chart } {
 
 A finger that goes down in a pinch region while another finger lies in it makes the region's pinch with that finger. The first finger can already pan the region or drag a list that holds it: the pan ends `.cancelled` and the list's drag is cancelled, so the list stops. A lift of either finger ends the pinch, and a cancel cancels it; the finger left down does nothing more. With one finger down, a pinch region changes nothing. Outside a pinch, a region serves one finger at a time: a finger that goes down takes no button, list or pan region where another finger holds one under it, so two fingers on one button tap it once. A trackpad's pinch arrives as `InputEvent.pinch`, with its scale since it began, and reaches the pinch region under the pointer. The UIKit host hands UI each touch as a pointer of its own. An Android Activity hands each `MotionEvent` to `sxAndroidPushMotionEvent(plat, event)`, which takes every pointer the event names with its id. The SDL host hands on the trackpad's pinch at the pointer.
 
-**UI drag and drop** — `ui.draggable(view, items)` makes a view a drag source that carries `ui.DropItem`s (`.text`, `.url`, `.file`), and `ui.dropTarget(view, onDrop)` makes a view a drop target, whose closure gets a `ui.Drop`: the point where it lands and the items:
+**UI overlays** — a dialog, a sheet, a menu, a popover, a tooltip and toasts are dots of the view they belong to, and a block builds what they show:
+
+```sx
+page().sheet(*app.editing) { form(); ui.button("Done", close); }
+page().dialog(*app.searching, width = 560) { switcher(); }
+label().menu() {
+    ui.menuItem("New", new_file, key = ui.command('n'), icon = *PLUS);
+    ui.divider();
+    ui.menuItem("Grid", flip_grid, checked = app.grid);
+}
+task_row(t).contextMenu() { ui.menuItem("Delete", ||_{ id = t.id } { remove(id); }, key = ui.command('d')); }
+info().popover(*app.info) { ui.text("Saved a minute ago"); }
+icon_button().tooltip("Search");
+page().toasts(*app.toasts)
+```
+
+A dialog, a sheet and a popover show while the flag is set, and closing one clears it. A dialog is 320 points wide where `width` says nothing. Each overlay is as tall as its content, never taller than the screen, and scrolls content that is. A `.menu()` opens by a tap, Return, Space and Down, also on a finished button, and a `.contextMenu()` by a secondary click or a long press, at the pointer. SX draws both on every system. A menu item runs its action and closes the menu; the shortcut it shows runs it while the menu is open.
+
+An overlay that takes input takes it from all that is under it, which a screen reader does not read either, and Tab stays in it. It takes the focus as it opens. As it closes, the control that opened it has the focus again, or the field that the user types in. Escape closes the overlay on top, unless a field composes a word, and `root.overlays.closeTop()` does the same for the Back of a system. The overlays of a page of a `ui.navStack` wait while another page covers it.
+
+`uiOverlayLook` of the context has the look of the overlays: the `surface`, `border`, `corner`, `shadow` and `backdropBlur` of each, and the `shade` over what is under a dialog or a sheet. What it leaves null is of the palette:
+
+```sx
+push .{ uiOverlayLook = .{ surface = PAPER, shade = DIM, corner = 18.0 } } { page().dialog(*app.asking) { … } }
+```
+
+**UI drag and drop** — `.draggable(items)` makes a view a drag source that carries `ui.DropItem`s (`.text`, `.url`, `.file`), and `.onDrop(act)` makes a view a drop target, whose closure gets a `ui.Drop`: the point where it lands and the items:
 
 ```sx
 target := ui.elementId();
 fill := if ui.isDropTargeted(target) then ui.palette().accent else ui.palette().surface;
-ui.dropTarget(ui.text("Done").fill(fill), |d| { board.move(d.items); }, id = target);
+ui.text("Done").fill(fill).onDrop(|d| { board.move(d.items); }, id = target);
 ```
 
 A mouse drags a draggable view once it leaves the slop, before a list or a pan region takes the pointer. A touch or a pen lifts it once it holds still for `ui.LONG_PRESS_NS`, where no context menu opens, and a touch that moves first scrolls the list as before. While a pointer carries the view, a copy of it follows the pointer over the tree, `ui.isDragged(id)` holds for the source, and `ui.isDropTargeted(id)` for the top drop target under the pointer. The release hands the target the items the source declares in the frame of the release. A release on no target, or a cancel, drops nothing. A drag from another app reaches the same targets through the root: the app hands `PlatformEvent.dropOver`, `dropExit` and `drop` to `root.dropOver(at)`, `root.dropExit()` and `root.drop(d)`.
