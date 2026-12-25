@@ -596,7 +596,7 @@ The app draws the first frame after an input, and the next one while `needsFrame
 
 A `ScrollInput` carries the travel of the content on screen in its `delta`, in the direction the user's settings give, and its place in the gesture in its `phase`. Only a `.step`, a wheel that clicks, counts in steps. An `.ended` with `momentum = .system` starts no coast: the `.momentum` inputs that the system sends move the content. A `.touched` is a contact that has not scrolled yet: it holds the content still up to the `.began` or the `.cancelled` that follows. An app that taps its rows reads `scroll.moving()` before it hands on a `.touched`: where that is true, the contact stops the content, and its lift taps no row. An app that recognizes its own gesture calls `press`, `drag`, `release` and `cancel` in place of `handle`, with a positive travel toward the end of the content. A native macOS app gets its inputs from `macScrollInput(event, view)` of `modules/platform/macos_scroll.sx`, which reads an `NSEvent`.
 
-An app that finds its ends by measuring its rows, as `ui.lazyList` does, answers where they are in a `ScrollEnds` and calls `move` in place of `advance`.
+An app that finds its ends by measuring its rows, as `ui.lazyList` does, answers where they are in a `ScrollEnds` and calls `move` in place of `advance`. A finger that drags the keyboard down moves the list's edge too: the rows of the list still move as far as the finger. A keyboard that rises carries the rows, so the newest message of a reversed list stays in sight.
 
 **UI scroll areas** — a view that draws its own rows keeps a `ui.ScrollMotion` and scrolls them with `rc.scrollArea`:
 
