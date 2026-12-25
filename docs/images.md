@@ -65,10 +65,10 @@ image that was drawn longest ago goes first. An image drawn in one of the last
 three frames stays, and an image that is still decoding stays.
 `cache.settle()` waits until each decode that the cache started is done.
 
-`ui.imageView(cache, key, data, fit, label)` draws the image fitted into
+`ui.image(cache, key, data, fit, says)` draws the image fitted into
 its frame: `.fit` shows all of the image, `.fill` covers the frame. Until the
 decode is done, and when it fails, the view draws a placeholder in the
-palette's `surface`. The view says `label` to assistive technology as an
+palette's `surface`. The view gives `says` to assistive technology as an
 image. With a proposal on one axis only, the view takes the other axis from
 the aspect of the image.
 
