@@ -26,7 +26,7 @@ if ! command -v xcrun >/dev/null 2>&1; then
     echo "skip: no xcrun on this host"
     exit 0
 fi
-RUNTIME=$(xcrun simctl list runtimes available 2>/dev/null | grep -o 'com\.apple\.CoreSimulator\.SimRuntime\.iOS-[0-9-]*' | tail -1)
+RUNTIME=$(xcrun simctl list runtimes available 2>/dev/null | grep -oE 'com\.apple\.CoreSimulator\.SimRuntime\.iOS-[0-9-]+$' | tail -1)
 if [[ -z "$RUNTIME" ]]; then
     echo "skip: no iOS simulator runtime on this host"
     exit 0
@@ -108,12 +108,12 @@ voiceover NO
 wait "$APP"
 APP=""
 own "$WORK/on.log"
-own "$WORK/on.log" | grep -q '^voiceover: ok' || STATUS=1
+grep -q '^voiceover: ok' "$WORK/on.log" || STATUS=1
 
 echo "== VoiceOver off"
 SIMCTL_CHILD_SX_CHECK=frames xcrun simctl launch --console-pty --terminate-running-process \
     "$UDID" "$BUNDLE_ID" >"$WORK/off.log" 2>&1
 own "$WORK/off.log" | tail -2
-own "$WORK/off.log" | grep -q '^frames: ok' || STATUS=1
+grep -q '^frames: ok' "$WORK/off.log" || STATUS=1
 
 exit $STATUS

@@ -26,7 +26,7 @@ if ! command -v xcrun >/dev/null 2>&1; then
     echo "skip: no xcrun on this host"
     exit 0
 fi
-RUNTIME=$(xcrun simctl list runtimes available 2>/dev/null | grep -oE 'com\.apple\.CoreSimulator\.SimRuntime\.iOS-[0-9]+(-[0-9]+)*' | tail -1)
+RUNTIME=$(xcrun simctl list runtimes available 2>/dev/null | grep -oE 'com\.apple\.CoreSimulator\.SimRuntime\.iOS-[0-9-]+$' | tail -1)
 if [[ -z "$RUNTIME" ]]; then
     echo "skip: no iOS simulator runtime on this host"
     exit 0
@@ -69,7 +69,7 @@ xcrun simctl install "$UDID" "$WORK/SxWeb.app" || exit 1
 OUT=$(SIMCTL_CHILD_SX_WEB_CHECK=1 xcrun simctl launch --console-pty --terminate-running-process "$UDID" "$BUNDLE_ID" 2>&1)
 printf '%s\n' "$OUT" | grep -v '^\(20[0-9-]* [0-9:.]* \|co\.swipelab\.\)'
 STATUS=0
-printf '%s\n' "$OUT" | grep -q '^web pages: ok' || STATUS=1
+grep -q '^web pages: ok' <<<"$OUT" || STATUS=1
 
 if [[ -n "$SHOT" ]]; then
     xcrun simctl launch --terminate-running-process "$UDID" "$BUNDLE_ID" >/dev/null || exit 1
