@@ -23,7 +23,6 @@ bash scripts/build-selfhost.sh "${args[@]}"
 
 if [[ $(uname -s) == Darwin ]]; then
     websocket=library/modules/std/http/websocket
-    trap 'rm -rf "$work" "${websocket}_base.test.sx"' EXIT
     stress() {
         local name=$1 runs=$2 jobs=$3 start=$SECONDS
         mkdir "$work/$name.logs"
@@ -36,10 +35,7 @@ if [[ $(uname -s) == Darwin ]]; then
     }
     sysctl net.inet.ip.portrange.first net.inet.ip.portrange.last net.inet.tcp.msl
     "$SX_BIN" test --no-run --no-cache -o "$work/head" "$websocket.test.sx"
-    stress head 600 8
-    git show 88c985a68^:"$websocket.test.sx" > "${websocket}_base.test.sx"
-    "$SX_BIN" test --no-run --no-cache -o "$work/base" "${websocket}_base.test.sx"
-    stress base 120 5
+    stress head 1500 8
 fi
 
 failed=()
