@@ -7,17 +7,24 @@
 @import "modules/ffi/sdl3.sx";
 @import "modules/ui/types.sx";
 @import "modules/ui/input.sx";
+@import "modules/ui/regions.sx";
+@import "modules/ui/web.sx";
 @import "modules/platform/types.sx";
 @import "modules/platform/api.sx";
 @import "modules/platform/sdl_files.sx";
 
 inline match @host.os {
-    case .macos: @import "modules/platform/sdl_macos.sx";
+    case .macos: {
+        @import "modules/platform/apple_dictation.sx";
+        @import "modules/platform/apple_web.sx";
+        @import "modules/platform/sdl_macos.sx";
+    }
     case .wasm: @import "modules/platform/sdl_web.sx";
     else: {
         // Linux and Windows: the SDL host shows no notification.
         SdlNotifier :: struct {}
         SdlMacScroll :: struct {}
+        SdlMacContent :: struct {}
     }
 }
 
@@ -61,12 +68,11 @@ SdlGpuMode :: enum {
     metal;
 }
 
-SdlTitleBar :: enum {
-    system;
-    // macOS: the content fills the window, under a title bar that draws its
-    // buttons alone, and the active window moves by `dragRegion` alone. Any
-    // other host keeps the system's.
-    transparent;
+// Where the user types: the boxes of the focused field and of its caret, in
+// the window's points.
+SdlTextArea :: struct {
+    field: Frame;
+    caret: Frame;
 }
 
 SdlPlatform :: struct {
@@ -74,7 +80,7 @@ SdlPlatform :: struct {
     glCtx: *void = null;
     metalView: *void = null;
     gpuMode: SdlGpuMode = .opengl;
-    titleBar: SdlTitleBar = .system;
+    titleBar: TitleBar = .system;
     // Whether a point of the content, in the window's points from its
     // top-left corner, moves the window when dragged. The pointer over such a
     // point is the window's: the content receives a pointer leave. A Windows
@@ -102,13 +108,21 @@ SdlPlatform :: struct {
 
     events: List(PlatformEvent) = .{};
     // Events the app's own calls raised since the last poll, which the next
-    // batch carries; their text is context.allocator's, as a link's is.
+    // batch carries. Their text is the list's allocator's: the app can call
+    // under an allocator that ends with the frame.
     raised: List(PlatformEvent) = .{};
     notifier: SdlNotifier = .{};
     pinch: SdlPinch = .{};
     lifecycle: SdlLifecycle = .{};
     drag: SdlDrag = .{};
     macScroll: SdlMacScroll = .{};
+    macContent: SdlMacContent = .{};
+    // The session of the focused field, and the box the IME's candidates last
+    // went beside; null with no field.
+    session: ?*TextInputSession = null;
+    textArea: ?SdlTextArea = null;
+    // The appearance the host last reported.
+    appearance: ?Appearance = null;
     // The type of the SDL events that bring what the user picked or dropped
     // back to the poll. Null until the first.
     handoverType: ?u32 = null;
@@ -188,10 +202,33 @@ SdlPlatform :: struct {
         }
     }
 
+    // An appearance other than the last goes out in the batch. A system that
+    // names none sends none.
+    readAppearance :: (self: *SdlPlatform, events: *List(PlatformEvent)) {
+        appearance : Appearance = match SDL_GetSystemTheme() {
+            case .light: .light;
+            case .dark: .dark;
+            case .unknown: return;
+        };
+        if self.appearance == appearance { return; }
+        self.appearance = appearance;
+        events.append(.appearance(appearance));
+    }
+
+    // The user types into the session a dictation gives text to, which ends
+    // the dictation first, with the text it gave.
+    yieldDictation :: (self: *SdlPlatform) {
+        inline if @host.os == .macos {
+            session := self.session ?? return;
+            if self.macContent.speech.gives(session) { self.macContent.speech.cancel(); }
+        }
+    }
+
     // The edit a key-down makes while text input is on joins the batch after
     // the key, its text the batch's own.
     typeKey :: (self: *SdlPlatform, key: SDL_KeyData) {
         if edit := sdlKeyEdit(key.key) {
+            self.yieldDictation();
             header : InputHeader = .{ timeNs = key.timestamp as i64 };
             match edit {
                 case .deleteBackward: { self.events.append(.input(.deleteBackward(header))); }
@@ -280,6 +317,17 @@ sdlKeyEdit :: (k: SDL_Keycode) -> ?SdlKeyEdit {
         case .kpEnter:   return .lineBreak;
     }
     null
+}
+
+// Whether the user typed `e`.
+sdlTypes :: (e: *SDL_Event) -> bool {
+    match e.* {
+        case .keyDown: |_| true;
+        case .keyUp: |_| true;
+        case .textInput: |_| true;
+        case .textEditing: |_| true;
+        else: false;
+    }
 }
 
 // The byte offset of a position SDL gives inside a marked run, which it
@@ -576,6 +624,7 @@ impl Platform for SdlPlatform {
             glViewport(0, 0, self.pixelW, self.pixelH);
         }
 
+        self.readAppearance(*self.raised);
         gSdlPlat = self;
         self.lastPerf = SDL_GetPerformanceCounter();
         true
@@ -595,7 +644,7 @@ impl Platform for SdlPlatform {
             case .wasm: { c.emscripten_set_main_loop(*sdlWasmTick, 0, 1); }
             else: {
                 while self.running {
-                    frameFn();
+                    inline if @host.os == .macos { sdlMacFrame(frameFn); } else { frameFn(); }
                 }
             }
         }
@@ -616,6 +665,7 @@ impl Platform for SdlPlatform {
             match sdlEvent {
                 case .quit: { self.running = false; }
                 case .windowResized: { self.takeWindowSize(); }
+                case .systemThemeChanged: { self.readAppearance(*self.events); }
             }
             inline if @host.os == .macos {
                 if self.titleBar == .transparent {
@@ -641,6 +691,14 @@ impl Platform for SdlPlatform {
                     continue;
                 }
             }
+            inline if @host.os == .macos {
+                match sdlEvent {
+                    // A press on a web view is no event of SDL's.
+                    case .mouseButtonDown: { self.macContent.takeKeyboard(self.window); }
+                    else: {}
+                }
+                if sdlTypes(*sdlEvent) and self.macContent.webHasKeyboard(self.window) { continue; }
+            }
             self.takeDrag(*sdlEvent);
             if pe := translateSdlEvent(*sdlEvent) {
                 // SDL frees an event's text at the next poll; the batch keeps
@@ -650,9 +708,11 @@ impl Platform for SdlPlatform {
                     case .input: |input| {
                         match input {
                             case .text: |t| {
+                                self.yieldDictation();
                                 self.events.append(.input(.text(.{ header = t.header, text = context.allocator.clone(t.text) })));
                             }
                             case .composition: |cp| {
+                                self.yieldDictation();
                                 self.events.append(.input(.composition(.{ ..cp, marked = context.allocator.clone(cp.marked) })));
                             }
                             else: { self.events.append(pe); }
@@ -743,10 +803,61 @@ impl Platform for SdlPlatform {
         SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_CAPITALIZATION_NUMBER, sdlCapitalization(traits.capitalization()) as i64);
         SDL_SetBooleanProperty(props, SDL_PROP_TEXTINPUT_AUTOCORRECT_BOOLEAN, traits.corrects());
         SDL_StartTextInputWithProperties(self.window, props);
+        inline if @host.os == .macos { self.macContent.takeKeyboard(self.window); }
     }
 
     hideKeyboard :: (self: *SdlPlatform) {
         SDL_StopTextInput(self.window);
+    }
+
+    // The IME shows its candidates beside the caret of the field.
+    focusSession :: (self: *SdlPlatform, session: ?*TextInputSession) {
+        if session != self.session {
+            if outgoing := self.session {
+                if outgoing.isComposing() and !(self.dictates(outgoing) ?? false) { outgoing.abandon(); }
+            }
+            self.session = session;
+            self.textArea = null;
+        }
+        s := session ?? return;
+        area := SdlTextArea{ field = s.fieldFrame, caret = s.caretFrame };
+        if self.textArea == area { return; }
+        self.textArea = area;
+        rect := SDL_Rect{
+            x = area.field.origin.x as i32, y = area.caret.origin.y as i32,
+            w = area.field.size.width as i32, h = area.caret.size.height as i32,
+        };
+        SDL_SetTextInputArea(self.window, *rect, (area.caret.origin.x - area.field.origin.x) as i32);
+    }
+
+    offerSelection :: (self: *SdlPlatform, offer: ?SelectionOffer) -> !PlatformErr.Unsupported { raise .Unsupported; }
+
+    // macOS: the Speech framework, from the app's bundle, which states why the
+    // app asks. A dictation outside a bundle ends `.unavailable`.
+    dictate :: (self: *SdlPlatform, session: *TextInputSession) -> !PlatformErr.Unsupported {
+        inline if @host.os == .macos {
+            self.cancelDictation();
+            if sdlMacBundled() {
+                push .{ allocator = self.raised.allocator } { self.macContent.speech.begin(self, session); }
+            } else {
+                self.raised.append(.dictationEnded(.unavailable));
+            }
+            return;
+        }
+        raise .Unsupported;
+    }
+
+    stopDictation :: (self: *SdlPlatform) {
+        inline if @host.os == .macos { self.macContent.speech.stop(); }
+    }
+
+    cancelDictation :: (self: *SdlPlatform) {
+        inline if @host.os == .macos { self.macContent.speech.cancel(); }
+    }
+
+    dictates :: (self: *SdlPlatform, session: *TextInputSession) -> ?bool {
+        inline if @host.os == .macos { return self.macContent.speech.gives(session); }
+        null
     }
 
     // macOS: AppKit's share picker. No other host SDL runs on has a share
@@ -758,6 +869,10 @@ impl Platform for SdlPlatform {
     // SDL's file dialog: on Linux the desktop portal's, or Zenity's.
     pickFiles :: (self: *SdlPlatform, types: []string, multiple: bool) {
         sdlShowPicker(self.window, self.handover(), types, multiple);
+    }
+
+    pickPhotos :: (self: *SdlPlatform, multiple: bool) {
+        self.pickFiles(.["image/*"], multiple);
     }
 
     // macOS: the Dock tile's badge. No other host SDL runs on badges an app.
@@ -784,7 +899,7 @@ impl Platform for SdlPlatform {
     }
 
     registerForPush :: (self: *SdlPlatform) {
-        self.raised.append(.pushTokenFailed(context.allocator.clone(SDL_NO_PUSH_SERVICE)));
+        self.raised.append(.pushTokenFailed(self.raised.allocator.clone(SDL_NO_PUSH_SERVICE)));
     }
 
     // The system wakes no desktop app to fetch: an app fetches while it runs.
@@ -798,12 +913,48 @@ impl Platform for SdlPlatform {
         false
     }
 
+    // No system SDL runs on tells a desktop app a text size.
+    textScale :: (self: *SdlPlatform) -> ?f32 => null;
+
+    // macOS: whether VoiceOver runs. No other screen reader is reached.
+    speaking :: (self: *SdlPlatform) -> ?bool {
+        inline if @host.os == .macos { return sdlMacSpeaking(); }
+        null
+    }
+
+    publishSpoken :: (self: *SdlPlatform, screen: SpokenScreen) -> !PlatformErr.Unsupported {
+        inline if @host.os == .macos {
+            self.macContent.publish(self.window, *self.raised, screen);
+            return;
+        }
+        raise .Unsupported;
+    }
+
+    // macOS: a WKWebView.
+    openWebPage :: (self: *SdlPlatform, size: Size, script: string) -> (WebPage, !PlatformErr.Unsupported) {
+        inline if @host.os == .macos {
+            push .{ allocator = self.raised.allocator } { return AppleWebPage.open(size, script) as WebPage; }
+        }
+        raise .Unsupported;
+    }
+
+    placeWebPages :: (self: *SdlPlatform, regions: []WebRegion) -> !PlatformErr.Unsupported {
+        inline if @host.os == .macos {
+            self.macContent.place(self.window, regions);
+            return;
+        }
+        raise .Unsupported;
+    }
+
     stop :: (self: *SdlPlatform) {
         self.running = false;
     }
 
     shutdown :: (self: *SdlPlatform) {
-        inline if @host.os == .macos { self.macScroll.stop(); }
+        inline if @host.os == .macos {
+            self.macScroll.stop();
+            self.macContent.deinit();
+        }
         if type := self.handoverType {
             event : SDL_Event = .none;
             while SDL_PeepEvents(*event, 1, .get, type, type) > 0 { self.handedOver(*event)?!.discard(); }
@@ -829,6 +980,18 @@ impl Platform for SdlPlatform {
         self.events.deinit();
         for e in self.raised.items { freePlatformEvent(e); }
         self.raised.deinit();
+    }
+}
+
+inline if @host.os == .macos {
+    impl AppleDictationHost for SdlPlatform {
+        speak :: (self: *SdlPlatform, session: *TextInputSession, text: ?string) {
+            if t := text { session.markSpoken(t); } else { session.commitMarked(); }
+        }
+
+        dictationEnded :: (self: *SdlPlatform, how: DictationEnd) {
+            self.raised.append(.dictationEnded(how));
+        }
     }
 }
 

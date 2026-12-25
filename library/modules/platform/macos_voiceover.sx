@@ -1,0 +1,315 @@
+// VoiceOver for an app on macOS: what the views of a UI frame say,
+// published as the accessibility elements of a window's content view, with the
+// web views that show over it after them.
+//
+// The elements take VoiceOver's press and page scrolls to the next frame as
+// `InputEvent.activate` and `InputEvent.page`.
+@import "modules/std.sx";
+@import "modules/ffi/objc.sx";
+@import "modules/ffi/quartzcore.sx";
+@import "modules/ffi/appkit.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/input.sx";
+@import "modules/ui/render.sx";
+@import "modules/ui/spoken.sx";
+@import "modules/platform/api.sx";
+@import "modules/platform/types.sx";
+@import "modules/platform/macos_web.sx";
+
+NSAccessibilityPostNotification :: (element: *void, notification: *NSString) @extern();
+NSAccessibilityLayoutChangedNotification : *NSString @extern();
+NSAccessibilityValueChangedNotification  : *NSString @extern();
+
+// The views themselves, each one that a screen reader does not read replaced by
+// those under it that it reads.
+NSAccessibilityUnignoredChildren :: (children: *NSArray) -> *NSArray @extern();
+
+NSAccessibilityPressAction : *NSString @extern();
+
+NSAccessibilityStaticTextRole  : *NSString @extern();
+NSAccessibilityButtonRole      : *NSString @extern();
+NSAccessibilityLinkRole        : *NSString @extern();
+NSAccessibilityImageRole       : *NSString @extern();
+NSAccessibilityCheckBoxRole    : *NSString @extern();
+NSAccessibilityRadioButtonRole : *NSString @extern();
+NSAccessibilityTextFieldRole   : *NSString @extern();
+NSAccessibilitySwitchSubrole   : *NSString @extern();
+NSAccessibilitySecureTextFieldSubrole : *NSString @extern();
+// The role of a heading, which AppKit names from macOS 26.
+MAC_HEADING_ROLE :: "AXHeading";
+// The actions of an element in a scroll region. AppKit names neither.
+MAC_SCROLL_UP   :: "AXScrollUpByPage";
+MAC_SCROLL_DOWN :: "AXScrollDownByPage";
+
+NSAccessibilityElement :: @ObjcClass("NSAccessibilityElement", extends = NSObject) @extern() {
+    accessibilityLabel         :: (self: *Self) -> ?*NSString;
+    accessibilityRole          :: (self: *Self) -> ?*NSString;
+    accessibilitySubrole       :: (self: *Self) -> ?*NSString;
+    // An NSString, or an NSNumber for a switch or a choice.
+    accessibilityValue         :: (self: *Self) -> ?*NSObject;
+    setAccessibilityParent     :: (self: *Self, parent: *void);
+    setAccessibilityElement    :: (self: *Self, on: BOOL);
+    setAccessibilityRole       :: (self: *Self, role: *NSString);
+    setAccessibilitySubrole    :: (self: *Self, subrole: ?*NSString);
+    setAccessibilityLabel      :: (self: *Self, label: ?*NSString);
+    setAccessibilityValue      :: (self: *Self, value: ?*void);
+    // In screen coordinates, worked out from the frame in the parent.
+    accessibilityFrame         :: (self: *Self) -> CGRect;
+    // From the bottom-left corner of the parent.
+    setAccessibilityFrameInParentSpace :: (self: *Self, frame: CGRect);
+}
+
+// An element VoiceOver reads, and the publication it belongs to.
+SxMacSpokenElement :: @ObjcClass("SxMacSpokenElement", extends = NSAccessibilityElement) @export() {
+    voice: *MacVoiceOver;
+
+    accessibilityPerformPress :: (self: *Self) -> BOOL {
+        if self.voice.press(self) then 1 else 0
+    }
+
+    accessibilityActionNames :: (self: *Self) -> *void { self.voice.actions(self) }
+
+    accessibilityPerformAction :: (self: *Self, action: *void) {
+        self.voice.perform(self, (action as *NSString).UTF8String()[0..]);
+    }
+}
+
+// A region a publication is handed: what VoiceOver reads of it, and the top
+// scroll region under its center.
+private MacSaid :: struct {
+    frame: Frame;
+    hit: ?u64;
+    kind: SpokenKind;
+    label: string;
+    value: ?string = null;
+    on: bool = false;
+    secure: bool = false;
+    page: ?Frame = null;
+}
+
+// An element published, in strings the publication owns.
+private MacSpoken :: struct {
+    element: *SxMacSpokenElement;
+    hit: ?u64;
+    kind: SpokenKind;
+    label: string;
+    value: ?string;
+    on: bool;
+    secure: bool;
+    page: ?Frame;
+    frame: Frame;
+}
+
+MacVoiceOver :: struct {
+    content: *NSView;
+    web: *MacWebViews;
+    // Where the inputs go, which the next batch carries.
+    events: *List(PlatformEvent);
+    // The elements published, in reading order, and the list the next
+    // publication fills.
+    elements: List(MacSpoken) = .{};
+    next: List(MacSpoken) = .{};
+    // What each region of a publication says, the element of the last one each
+    // one is, and which of those elements it keeps.
+    said: List(MacSaid) = .{};
+    kept: List(?i64) = .{};
+    taken: List(bool) = .{};
+
+    init :: (content: *NSView, web: *MacWebViews, events: *List(PlatformEvent)) -> MacVoiceOver => .{ content = content, web = web, events = events };
+
+    // Takes the elements off the content.
+    deinit :: (self: *MacVoiceOver) {
+        self.content.setAccessibilityChildren(null);
+        for e in self.elements { self.drop(e); }
+        self.elements.deinit();
+        self.next.deinit();
+        self.said.deinit();
+        self.kept.deinit();
+        self.taken.deinit();
+    }
+
+    // Gives the content the elements and the web views that show. AppKit finds
+    // no view under the content by itself from the first call on.
+    arrange :: (self: *MacVoiceOver) {
+        clips := NSMutableArray.alloc().initWithCapacity(self.web.order.len as u64);
+        for clip in self.web.order { clips.addObject(clip); }
+        pages := NSAccessibilityUnignoredChildren(clips);
+        clips.release();
+        children := NSMutableArray.alloc().initWithCapacity(self.elements.len as u64 + pages.count());
+        for e in self.elements { children.addObject(e.element); }
+        for k in 0..pages.count() as i64 { children.addObject(pages.objectAtIndex(k as u64)); }
+        self.content.setAccessibilityChildren(children);
+        children.release();
+        NSAccessibilityPostNotification(self.content, NSAccessibilityLayoutChangedNotification);
+    }
+
+    // Tells the element what changed; the answer is whether what VoiceOver
+    // reads of it did.
+    retell :: (self: *MacVoiceOver, e: *MacSpoken, s: *MacSaid) -> bool {
+        e.page = s.page;
+        e.frame = s.frame;
+        self.lay(e);
+        if e.label == s.label and e.value == s.value and e.kind == s.kind and e.on == s.on and e.secure == s.secure { return false; }
+        a := self.elements.allocator;
+        a.free(e.label);
+        if v := e.value { a.free(v); }
+        e.label = a.clone(s.label);
+        e.value = null;
+        if v := s.value { e.value = a.clone(v); }
+        e.kind = s.kind;
+        e.on = s.on;
+        e.secure = s.secure;
+        dress(e);
+        true
+    }
+
+    // The parent counts from its bottom edge, which moves with its height.
+    lay :: (self: *MacVoiceOver, e: *MacSpoken) {
+        (e.element as *NSAccessibilityElement).setAccessibilityFrameInParentSpace(CGRect{
+            origin = .{ x = e.frame.origin.x as f64, y = self.content.bounds().size.height - e.frame.maxY() as f64 },
+            size = .{ width = e.frame.size.width as f64, height = e.frame.size.height as f64 },
+        });
+    }
+
+    make :: (self: *MacVoiceOver, s: *MacSaid) -> MacSpoken {
+        a := self.elements.allocator;
+        element := SxMacSpokenElement.alloc().init();
+        element.voice = self;
+        (element as *NSAccessibilityElement).setAccessibilityElement(1);
+        (element as *NSAccessibilityElement).setAccessibilityParent(self.content);
+        e := MacSpoken{ element = element, hit = s.hit, kind = s.kind, label = a.clone(s.label), value = null,
+            on = s.on, secure = s.secure, page = s.page, frame = s.frame };
+        if v := s.value { e.value = a.clone(v); }
+        dress(*e);
+        self.lay(*e);
+        e
+    }
+
+    drop :: (self: *MacVoiceOver, e: MacSpoken) {
+        a := self.elements.allocator;
+        e.element.release();
+        a.free(e.label);
+        if v := e.value { a.free(v); }
+    }
+
+    of :: (self: *MacVoiceOver, element: *void) -> ?*MacSpoken {
+        for *e in self.elements {
+            if e.element as *void == element { return e; }
+        }
+        null
+    }
+
+    // VoiceOver presses the element. One that acts runs its hit region's
+    // handler in the next frame, and the answer is whether it acts.
+    press :: (self: *MacVoiceOver, element: *void) -> bool {
+        e := self.of(element) ?? return false;
+        hit := e.hit ?? return false;
+        self.events.append(.input(.activate(.{ header = .{ timeNs = time.monoNs() }, element = hit })));
+        true
+    }
+
+    actions :: (self: *MacVoiceOver, element: *void) -> *NSArray {
+        names := NSMutableArray.alloc().initWithCapacity(3).autorelease() as *NSMutableArray;
+        if e := self.of(element) {
+            if e.hit != null { names.addObject(NSAccessibilityPressAction); }
+            if e.page != null {
+                names.addObject(nsstring(MAC_SCROLL_UP));
+                names.addObject(nsstring(MAC_SCROLL_DOWN));
+            }
+        }
+        names
+    }
+
+    // A page moves the top scroll region under the element's center in the
+    // next frame.
+    perform :: (self: *MacVoiceOver, element: *void, action: string) {
+        e := self.of(element) ?? return;
+        if action != MAC_SCROLL_UP and action != MAC_SCROLL_DOWN {
+            self.press(element);
+            return;
+        }
+        region := e.page ?? return;
+        height := region.size.height;
+        center := Point{ x = e.frame.midX(), y = e.frame.midY() };
+        delta := Point{ x = 0.0, y = if action == MAC_SCROLL_UP then height else -height };
+        self.events.append(.input(.page(.{ header = .{ timeNs = time.monoNs() }, position = center, delta = delta })));
+    }
+}
+
+impl SpokenReader for MacVoiceOver {
+    // Publishes what the views of the frame that committed say, in their
+    // order, each over its frame. An element keeps its identity from one
+    // publication to the next as `spokenKeeps` says.
+    publish :: (self: *MacVoiceOver, screen: SpokenScreen) {
+        if screen.spoken.len == 0 and self.elements.len == 0 { return; }
+        self.said.len = 0;
+        for r in screen.spoken {
+            read := spokenRead(screen, r) ?? continue;
+            self.said.append(.{
+                frame = r.frame, hit = r.hit, kind = read.kind, label = read.label, value = read.text, on = read.on, secure = read.secure,
+                page = spokenScrollUnder(screen, Point{ x = r.frame.midX(), y = r.frame.midY() }),
+            });
+        }
+        spokenKeeps(self.elements.items, self.said.items, *self.kept, *self.taken);
+
+        self.next.len = 0;
+        moved := self.said.len != self.elements.len;
+        for *s, k in self.said, 0.. {
+            if at := self.kept.items[k] {
+                if at != k { moved = true; }
+                e := self.elements.items[at];
+                if self.retell(*e, s) { NSAccessibilityPostNotification(e.element, NSAccessibilityValueChangedNotification); }
+                self.next.append(e);
+            } else {
+                moved = true;
+                self.next.append(self.make(s));
+            }
+        }
+        for e, i in self.elements, 0.. {
+            if !self.taken.items[i] { self.drop(e); }
+        }
+        self.elements, self.next = self.next, self.elements;
+
+        if moved { self.arrange(); }
+    }
+}
+
+// Gives the element what VoiceOver reads of it. VoiceOver reads a text by its
+// value.
+private dress :: (e: *MacSpoken) {
+    element := e.element as *NSAccessibilityElement;
+    element.setAccessibilityRole(macRole(e.kind));
+    subrole : ?*NSString = null;
+    label : ?*NSString = nsstring(e.label);
+    value : ?*void = null;
+    if v := e.value { value = nsstring(v); }
+    match e.kind {
+        case .text: {
+            value = nsstring(e.label);
+            label = null;
+        }
+        case .toggle: {
+            value = NSNumber.numberWithBool(if e.on then 1 else 0);
+            subrole = NSAccessibilitySwitchSubrole;
+        }
+        case .choice: { value = NSNumber.numberWithBool(if e.on then 1 else 0); }
+        case .field: { if e.secure { subrole = NSAccessibilitySecureTextFieldSubrole; } }
+        else: {}
+    }
+    element.setAccessibilitySubrole(subrole);
+    element.setAccessibilityLabel(label);
+    element.setAccessibilityValue(value);
+}
+
+private macRole :: (kind: SpokenKind) -> *NSString {
+    match kind {
+        case .text:    NSAccessibilityStaticTextRole;
+        case .heading: nsstring(MAC_HEADING_ROLE);
+        case .button:  NSAccessibilityButtonRole;
+        case .link:    NSAccessibilityLinkRole;
+        case .image:   NSAccessibilityImageRole;
+        case .toggle:  NSAccessibilityCheckBoxRole;
+        case .choice:  NSAccessibilityRadioButtonRole;
+        case .field:   NSAccessibilityTextFieldRole;
+    }
+}
