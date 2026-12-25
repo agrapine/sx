@@ -133,8 +133,8 @@ page, the clip in force, and the opacity. An overlay that takes input drops
 the regions under it, because the web view lies over all that the scene
 draws.
 
-The app hands the regions of each frame to the platform after the frame
-commits:
+`ui.Host` hands the regions of each frame to the platform. An app that runs a
+`Platform` itself does so after the frame commits:
 
 ```sx
 loop.frame(time.monoNs());
