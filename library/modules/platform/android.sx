@@ -725,6 +725,9 @@ ANDROID_SHOW_AS_ACTION_ALWAYS     :i32: 2;
 // text toolbar, and how far it may move meanwhile, in points.
 ANDROID_LONG_PRESS_NS :: 500_000_000;
 ANDROID_LONG_PRESS_SLOP :: 8.0;
+// How long after a key the text of the IME can answer it. A finger needs longer
+// from the keyboard to the return key on the screen.
+ANDROID_KEY_ANSWER_NS :: 300_000_000;
 // android.view.WindowManager.LayoutParams. The cutout modes are from API 28,
 // ALWAYS from API 30.
 ANDROID_SOFT_INPUT_STATE_ALWAYS_HIDDEN :i32: 0x03;
@@ -1335,6 +1338,8 @@ AndroidPlatform :: struct {
     typing:          List(AndroidTyping) = .{};
     keyboardFlip:    ?KeyboardFlip = null;
     mirror:          ?*ImeMirror = null;
+    // The UI thread's own: the Return of a hardware keyboard that the IME has.
+    heldReturn:      ?KeyEvent = null;
     imeNews:         ImeNews = .none;
     autofillWanted:  ?AndroidAutofillField = null;
     insetTopPx:      i32 = 0;
@@ -2256,9 +2261,14 @@ sxAndroidQueueImeEdit :: (plat: *AndroidPlatform, made: ImeEdit) {
         case .commit: |t| { if t == "\n" { plat.gpa.free(t); edit = .lineBreak; } }
         else: {}
     }
+    held : ?KeyEvent = null;
+    if edit == .lineBreak {
+        if key := plat.heldReturn { if time.monoNs() - key.header.timeNs < ANDROID_KEY_ANSWER_NS { held = key; } }
+        plat.heldReturn = null;
+    }
     c.pthread_mutex_lock(*plat.uiMutex);
     if m := plat.mirror { m.take(edit); }
-    plat.typing.append(.edit(edit));
+    if key := held { plat.typing.append(.keyDown(.{ key = key, edit = edit })); } else { plat.typing.append(.edit(edit)); }
     c.pthread_mutex_unlock(*plat.uiMutex);
     sxAndroidStir(plat);
     sxAndroidTellIme(plat);
@@ -2383,10 +2393,10 @@ sxAndroidImeText :: (plat: *AndroidPlatform, text: *CharSequence) -> string {
 // UI thread: a key the view or the IME's input connection hands on, down or
 // up. A key the platform gives a meaning reaches the batch, and behind its down
 // the edit it makes: a key that types a character commits it, Enter breaks the
-// line, and DEL and forward DEL delete. The Enter of a screen keyboard is no key,
-// but its line break alone. False for a key that stays the system's: Escape, which Android
-// makes Back, a volume key, a chord of Meta, a chord of Ctrl with a key of no
-// character.
+// line, and DEL and forward DEL delete. A tap on a screen keyboard that edits is
+// no key, but its edit alone. False for a key that stays the system's: Escape,
+// which Android makes Back, a volume key, a chord of Meta, a chord of Ctrl with
+// Space or Tab.
 sxAndroidQueueKey :: (plat: *AndroidPlatform, event: *JKeyEvent) -> bool {
     action := event.getAction();
     if action != ANDROID_KEY_ACTION_DOWN and action != ANDROID_KEY_ACTION_UP { return false; }
@@ -2399,25 +2409,9 @@ sxAndroidQueueKey :: (plat: *AndroidPlatform, event: *JKeyEvent) -> bool {
         if ch > 0 { typed = ch; }
     }
     if logical == .unknown and typed == null { return false; }
-    if logical == .enter and event.getFlags() & ANDROID_KEY_FLAG_SOFT != 0 {
-        if action == ANDROID_KEY_ACTION_DOWN { sxAndroidQueueImeEdit(plat, .lineBreak); }
-        return true;
-    }
-
-    key := KeyEvent{
-        header = .{
-            timeNs = event.getEventTime() * 1000000,
-            modifiers = .{
-                shift = meta & ANDROID_META_SHIFT_ON != 0,
-                control = meta & ANDROID_META_CTRL_ON != 0,
-                alt = meta & ANDROID_META_ALT_ON != 0,
-                meta = meta & ANDROID_META_META_ON != 0,
-            },
-        },
-        physical = .{ code = event.getScanCode() as u32 },
-        logical = logical,
-        repeat = event.getRepeatCount() > 0,
-    };
+    edits := logical == .backspace or logical == .delete or logical == .enter or typed != null;
+    onScreen := edits and event.getFlags() & ANDROID_KEY_FLAG_SOFT != 0;
+    if onScreen and action != ANDROID_KEY_ACTION_DOWN { return true; }
     edit : ?ImeEdit = null;
     if action == ANDROID_KEY_ACTION_DOWN {
         if logical == .backspace {
@@ -2431,6 +2425,13 @@ sxAndroidQueueKey :: (plat: *AndroidPlatform, event: *JKeyEvent) -> bool {
             if text := encoding.encodeUtf8(ch, buf[..]) { edit = .commit(plat.gpa.clone(text)); }
         }
     }
+    if onScreen {
+        if e := edit { sxAndroidQueueImeEdit(plat, e); }
+        return true;
+    }
+
+    key := sxAndroidKeyEvent(event, logical, meta);
+    if action == ANDROID_KEY_ACTION_DOWN { plat.heldReturn = null; }
     c.pthread_mutex_lock(*plat.uiMutex);
     if action == ANDROID_KEY_ACTION_DOWN {
         if e := edit { if m := plat.mirror { m.take(e); } }
@@ -2441,6 +2442,43 @@ sxAndroidQueueKey :: (plat: *AndroidPlatform, event: *JKeyEvent) -> bool {
     c.pthread_mutex_unlock(*plat.uiMutex);
     sxAndroidStir(plat);
     true
+}
+
+private sxAndroidKeyEvent :: (event: *JKeyEvent, logical: LogicalKey, meta: i32) -> KeyEvent => .{
+    header = .{
+        timeNs = event.getEventTime() * 1000000,
+        modifiers = .{
+            shift = meta & ANDROID_META_SHIFT_ON != 0,
+            control = meta & ANDROID_META_CTRL_ON != 0,
+            alt = meta & ANDROID_META_ALT_ON != 0,
+            meta = meta & ANDROID_META_META_ON != 0,
+        },
+    },
+    physical = .{ code = event.getScanCode() as u32 },
+    logical = logical,
+    repeat = event.getRepeatCount() > 0,
+};
+
+// UI thread, from the view's onKeyPreIme: a key of a hardware keyboard before the
+// IME has it. The app gets a chord of Ctrl, as Gboard undoes on its own, but while
+// the user composes a word the chord of a character alone. Whether it did.
+//
+// Return goes to the IME. One that ends a word of Korean with it takes the key
+// and answers with a line break, which is that Return then.
+sxAndroidKeyBeforeIme :: (plat: *AndroidPlatform, event: *JKeyEvent) -> bool {
+    meta := event.getMetaState();
+    logical := sxAndroidLogicalKey(event, event.getKeyCode(), meta);
+    if logical == .unknown or event.getFlags() & ANDROID_KEY_FLAG_SOFT != 0 { return false; }
+    key := sxAndroidKeyEvent(event, logical, meta);
+    if key.header.modifiers.control {
+        c.pthread_mutex_lock(*plat.uiMutex);
+        composing := if m := plat.mirror { m.copy.isComposing() } else { false };
+        c.pthread_mutex_unlock(*plat.uiMutex);
+        if composing and key.chordChar() == null { return false; }
+        return sxAndroidQueueKey(plat, event);
+    }
+    if event.getAction() == ANDROID_KEY_ACTION_DOWN { plat.heldReturn = if logical == .enter then key else null; }
+    false
 }
 
 // The meaning of the key of `event` under its meta state. A key held with
@@ -2455,7 +2493,8 @@ sxAndroidLogicalKey :: (event: *JKeyEvent, code: i32, meta: i32) -> LogicalKey {
         if code == ANDROID_KEYCODE_V { return .paste; }
         if code == ANDROID_KEYCODE_Z { return if meta & ANDROID_META_SHIFT_ON != 0 then .redo else .undo; }
         if code == ANDROID_KEYCODE_Y and meta & ANDROID_META_SHIFT_ON == 0 { return .redo; }
-        return sxAndroidCharKey(event, code, meta);
+        // The system's own chords.
+        if code == ANDROID_KEYCODE_SPACE or code == ANDROID_KEYCODE_TAB { return .unknown; }
     }
     if code == ANDROID_KEYCODE_ENTER or code == ANDROID_KEYCODE_NUMPAD_ENTER { return .enter; }
     if code == ANDROID_KEYCODE_SPACE { return .space; }
@@ -2473,6 +2512,7 @@ sxAndroidLogicalKey :: (event: *JKeyEvent, code: i32, meta: i32) -> LogicalKey {
     if code == ANDROID_KEYCODE_CUT { return .cut; }
     if code == ANDROID_KEYCODE_COPY { return .copy; }
     if code == ANDROID_KEYCODE_PASTE { return .paste; }
+    if meta & ANDROID_META_CTRL_ON != 0 { return sxAndroidCharKey(event, code, meta); }
     if event.getFlags() & ANDROID_KEY_FLAG_SOFT != 0 { return .unknown; }
     if meta & ANDROID_META_ALT_ON != 0 {
         typed := event.getUnicodeChar();
