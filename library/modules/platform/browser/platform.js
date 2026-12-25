@@ -230,6 +230,10 @@ export function platform(host) {
             canvas.addEventListener(type, pointer, {signal});
         }
         canvas.addEventListener("lostpointercapture", e => pointer(e, "pointercancel"), {signal});
+        // A press takes the focus from the editor while the user types into it.
+        canvas.addEventListener("mousedown", e => {
+            if (document.activeElement === input) e.preventDefault();
+        }, {signal});
         canvas.addEventListener("wheel", wheel, {signal, passive: false});
         canvas.addEventListener("dragover", drag, {signal});
         canvas.addEventListener("dragleave", dragLeave, {signal});

@@ -180,6 +180,9 @@ async function check(browser) {
     await page.keyboard.press("KeyV");
     await expect("key .char(118)");
     assert.equal(output.filter(line => line === "text v").length, 1);
+    await page.mouse.click(43, 77);
+    await page.keyboard.insertText("tea");
+    await expect("text tea");
 
     const transition = (type, persisted) => page.evaluate(([type, persisted]) => {
         window.dispatchEvent(new PageTransitionEvent(type, {persisted}));
