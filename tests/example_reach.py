@@ -115,7 +115,11 @@ class Tree:
             for name in imports:
                 for place in places(path, name):
                     self.imported[place].add(path)
-            for name in strings(text) - imports:
+            names = strings(text) - imports
+            if path.startswith("library/") and not path.endswith(".test.sx"):
+                # A module uses another one by an import alone. The name of one in a string is text that it writes.
+                names = {name for name in names if not name.endswith(".sx")}
+            for name in names:
                 for place in places(path, name):
                     # A top-level folder in a compiler source is a search path or a word, not a file that it uses.
                     if "/" in place or not path.startswith("compiler/"):
@@ -186,7 +190,8 @@ def write_choice(root, base, output):
 FIXTURE = {
     "compiler/driver/main.sx": '@import "modules/std/slice.sx";\nshim :: "vendors/shim/shim.c";\n',
     "library/modules/std/slice.sx": '@import "modules/std/mem.sx";\n',
-    "library/modules/std/mem.sx": "",
+    "library/modules/std/mem.sx": 'line :: "@import \\"modules/std/rpc.sx\\";";\n',
+    "library/modules/std/rpc.sx": "",
     "library/modules/std/mem.test.sx": '@import "modules/std/mem.sx";\n',
     "library/modules/ui.sx": '@import "modules/ui/view.sx";\n@import "modules/ui/text.sx";\n',
     "library/modules/ui/view.sx": "",
@@ -271,6 +276,9 @@ class Choice(unittest.TestCase):
         for path in ("compiler/driver/main.sx", "library/modules/std/mem.sx", "library/vendors/shim/shim.c"):
             self.assertEqual(self.after(path), EVERY, path)
             self.assertIn(path, self.reason)
+
+    def test_a_module_that_the_compiler_only_writes_the_name_of_is_no_part_of_it(self):
+        self.assertEqual(self.after("library/modules/std/rpc.sx"), [])
 
     def test_docs_reach_no_example(self):
         self.assertEqual(self.after("docs/ui.md"), [])
