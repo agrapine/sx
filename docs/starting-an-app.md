@@ -243,6 +243,46 @@ the linker a folder that holds `libSDL3.so` of that Linux with `--lflags -L…`.
 
 On Windows the standard library does not have all that the host needs yet.
 
+### A package for Linux
+
+With `--bundle` the build also writes a package, a folder that holds the app and
+the shared libraries it needs:
+
+```sx
+configure :: () {
+    opts := @buildOptions();
+    opts.icon = "icon.svg";
+    opts.addUrlScheme("counter");
+    opts.addAssetDir("assets", "assets");
+}
+@run configure();
+```
+
+```sh
+sx build main_desktop.sx -o counter --bundle counter-linux --bundle-id com.example.counter
+./counter-linux/install
+gio open counter://open/42
+~/.local/lib/com.example.counter/uninstall
+```
+
+`install` puts the app in `~/.local/lib/<bundle id>` and its icon and desktop
+entry in `~/.local/share`, for the user that runs it. It also replaces an older
+version. The links need the tool `update-desktop-database` of the package
+`desktop-file-utils`.
+
+- The icon is a square SVG, or a square PNG, best of 512 by 512 pixels.
+- glibc, the libraries of the display server and those of the GPU driver stay
+  the system's. The build looks for the others in the folders of
+  `--lflags -L…`, then in those of the system.
+- The app starts in the folder of its assets.
+- A packaged app runs one time for each user. A link, or another start, goes to
+  the app that runs: it hears `.openUrl`, and its window comes to the front. The
+  second process ends in `ui.Host.make`, so do work that must run one time after
+  that call.
+
+An app outside a package also hears `.openUrl` for each link on its command
+line, and each start opens a window.
+
 ## In a browser
 
 The browser asks for each frame, so there is no loop. What the app owns here is
