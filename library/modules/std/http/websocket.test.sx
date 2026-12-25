@@ -2,6 +2,7 @@
 @import "modules/std/http.sx";
 @import "modules/std/http/websocket.sx";
 @import "modules/std/atomic.sx";
+@import "modules/std/sysio.sx";
 @import "modules/std/test.sx";
 tls :: @import "modules/std/http/tls.sx";
 limits :: @import "testdata/nofile.sx";
@@ -38,6 +39,31 @@ Backend :: enum { evented; threaded; kqueue; uring; epoll; }
 
 backend : Backend = .evented;
 
+// 1 once the `io.Uring` of `entryOn` is set up.
+serving : u32 = 0;
+
+inline if @host.os == .linux {
+    // The rings of all processes of the user share one RLIMIT_MEMLOCK, so the
+    // kernel can refuse a ring until another process closes one.
+    setupUring :: (ev: *io.Uring) {
+        end := time.monoNs() + 20_000_000_000;
+        while true {
+            refused := false;
+            ev.setup() catch { refused = true; };
+            if !refused { return; }
+            if time.monoNs() >= end { @panic("no setup of io.Uring"); }
+            c.usleep(2000);
+        }
+    }
+}
+
+// Closes `fd` with a reset, which leaves no TIME_WAIT on either side.
+resetClose :: (fd: i32) {
+    lg : [2]i32 = .[1, 0];
+    socket.setsockopt(fd, socket.SOL_SOCKET, socket.SO_LINGER, *lg[0], 8);
+    c.close(fd);
+}
+
 // Runs the server under the `Io` of `backend`: a worker loop of a fiber
 // core, or a task for each connection under `io.Threaded`.
 entryOn :: (arg: *void) -> *void @abi(.c) {
@@ -58,7 +84,8 @@ entryOn :: (arg: *void) -> *void @abi(.c) {
     inline if @host.os == .linux {
         if backend == .uring {
             ev : io.Uring = .{ threadLimit = 0 };
-            ev.setup() catch { @panic("no setup of io.Uring"); };
+            setupUring(*ev);
+            @atomicStore(u32, *serving, 1, .release);
             push .{ io = *ev } { srv.run(); }
             ev.deinit();
             return null;
@@ -198,14 +225,19 @@ wsNeverOpens :: scope {
         fd
     }
 
-    resetClose :: (fd: i32) {
-        lg : [2]i32 = .[1, 0];
-        inline if @host.os == .linux {
-            socket.setsockopt(fd, socket.SOL_SOCKET, 13, *lg[0], 8);
-        } else {
-            socket.setsockopt(fd, socket.SOL_SOCKET, 0x80, *lg[0], 8);
+    getpeername :: (fd: i32, addr: *socket.SockAddr, addrlen: *u32) -> i32 @extern(c.libc);
+
+    // The descriptor in this process of the server's end of the client `fd`.
+    serverEnd :: (fd: i32) -> ?i32 {
+        own : socket.SockAddr = ---;
+        n : u32 = @sizeOf(socket.SockAddr) as u32;
+        if socket.getsockname(fd, *own, *n) != 0 { return null; }
+        for i in 3..1024 {
+            peer : socket.SockAddr = ---;
+            n = @sizeOf(socket.SockAddr) as u32;
+            if getpeername(i as i32, *peer, *n) == 0 and peer.sinPort == own.sinPort { return i as i32; }
         }
-        c.close(fd);
+        return null;
     }
 
     @test("websocket upgrade that never opens ends in one onClose(1006)") {
@@ -213,16 +245,23 @@ wsNeverOpens :: scope {
         router := http.Router.init(0);
         defer router.deinit();
         router.get("/ws", hWs);
-        srv := try serverInit(.{ port = 0 }, *router);
+        // A backlog past the size of the direct table of an io_uring worker:
+        // the server's end is a descriptor of the process, for `serverEnd`.
+        srv := try serverInit(.{ port = 0, backlog = i32.max }, *router);
         t := try thread.Thread.spawn(srvEntry, *srv);
         defer {
+            @atomicStore(i64, *seen.go, 1, .release);
             srv.stop();
             t.join();
             serverClose(*srv);
         }
         fd := dialUpgrade(srv.cfg.port);
         try test.expect(fd >= 0, "dialUpgrade");
+        end := serverEnd(fd) ?? { c.close(fd); return test.expect(false, "the server's end"); };
         resetClose(fd);
+        waited := 0;
+        while !sysio.readyNow(end as i64, .read) and waited < 5000 { c.usleep(1000); waited += 1; }
+        try test.expect(waited < 5000, "the reset arrives");
         @atomicStore(i64, *seen.go, 1, .release);
         awaitCount(*seen.closed, 1);
 
@@ -819,6 +858,7 @@ wsUpgradeModes :: scope {
         defer router.deinit();
         router.get("/ws", hWs);
         srv := try serverInit(cfg, *router);
+        @atomicStore(u32, *serving, 0, .release);
         t := try thread.Thread.spawn(entryOn, *srv);
         defer {
             srv.stop();
@@ -826,6 +866,7 @@ wsUpgradeModes :: scope {
             serverClose(*srv);
             backend = .evented;
         }
+        while backend == .uring and @atomicLoad(u32, *serving, .acquire) == 0 { c.usleep(1000); }
         url := format("ws://127.0.0.1:{}/ws", srv.cfg.port);
         defer mem.free(context.allocator, url);
         ws := try websocket.connect(url, "", .{ connectTimeoutMs = 2000, ioTimeoutMs = 3000 });
@@ -1845,7 +1886,7 @@ wsManyWaiting :: scope {
         defer {
             i := 0;
             while i < n {
-                c.close(fds[i]);
+                resetClose(fds[i]);
                 i += 1;
             }
         }
