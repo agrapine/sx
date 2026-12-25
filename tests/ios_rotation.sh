@@ -26,7 +26,7 @@ if ! command -v xcrun >/dev/null 2>&1; then
     echo "skip: no xcrun on this host"
     exit 0
 fi
-RUNTIME=$(xcrun simctl list runtimes available 2>/dev/null | grep -o 'com\.apple\.CoreSimulator\.SimRuntime\.iOS-[0-9-]*' | tail -1)
+RUNTIME=$(xcrun simctl list runtimes available 2>/dev/null | grep -oE 'com\.apple\.CoreSimulator\.SimRuntime\.iOS-[0-9-]+$' | tail -1)
 if [[ -z "$RUNTIME" ]]; then
     echo "skip: no iOS simulator runtime on this host"
     exit 0
@@ -92,7 +92,7 @@ for gpu in metal gles; do
     wait "$RECORDER"
     RECORDER=""
     printf '%s\n' "$OUT" | grep -v '^\(20[0-9-]* [0-9:.]* \|co\.swipelab\.\)'
-    printf '%s\n' "$OUT" | grep -q '^rotation: ok' || STATUS=1
+    grep -q '^rotation: ok' <<<"$OUT" || STATUS=1
 
     # Half the recording's size measures the square to a fraction of a point.
     W=$(ffprobe -v error -select_streams v:0 -show_entries stream=width -of csv=p=0 "$VIDEO")
