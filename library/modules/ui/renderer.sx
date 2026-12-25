@@ -275,19 +275,26 @@ private GRADIENT_PAINT :f32: 2.0;
 // fragment-constant slot 1: a vector of how many they are, the pixels a unit
 // of the scene is across, and the frame's pixel where the fragment
 // coordinates of the target drawn into start; then two vectors a clip, the
-// centre and half size of its box and then its radius. The fragment stages
-// declare the table at this size.
+// centre and half size of its box and then the length and the curve of its
+// corners (`clipSDF`). The fragment stages declare the table at this size.
 private CLIP_TABLE_FLOATS :i64: (1 + CLIP_STACK * 2) * 4;
 private CLIP_TABLE_BYTES :i64: CLIP_TABLE_FLOATS * 4;
 
-// A clip in force. What is drawn shows inside `frame` with its corners
-// rounded by `radius`; `box` is what `frame` and the box of every clip
-// around it share.
+// A clip in force. What is drawn shows inside `frame` with its corners rounded
+// by `radius`, which are `extent` long and of the curve `power`: 0 for a circle.
+// `box` is what `frame` and the box of every clip around it share.
 private Clip :: struct {
     box: Frame;
     frame: Frame;
     radius: f32;
+    extent: f32;
+    power: f32;
 }
+
+// How long a corner of the curve x^n + y^n = 1 is that comes as near to the
+// corner of its box as a circle of radius 1: the curve starts further out and
+// turns more softly.
+private cornerExtent :: (n: f32) -> f32 => 0.29289322 / (1.0 - math.pow(0.5, 1.0 / n));
 
 // A vertex buffer of the GPU backend and the bytes it holds.
 private VertexBuffer :: struct {
@@ -1372,7 +1379,7 @@ UIRenderer :: struct {
                 }
                 case .clipPush: {
                     self.flush();
-                    self.pushClip(node.frame, node.cornerRadius);
+                    self.pushClip(node.frame, node.cornerRadius, node.soft);
                     self.applyClips();
                 }
                 case .clipPop: {
@@ -1395,14 +1402,16 @@ UIRenderer :: struct {
     }
 
     // Takes the next place of `clips` for a clip to `frame`, its corners
-    // rounded by `radius`.
-    pushClip :: (self: *UIRenderer, frame: Frame, radius: f32) {
+    // rounded by `radius`, as softly as `soft` says.
+    pushClip :: (self: *UIRenderer, frame: Frame, radius: f32, soft: f32 = 0.0) {
         box := if self.clipCount > 0 then frame.intersection(self.clips[self.clipCount - 1].box) else frame;
-        self.clips[self.clipCount] = .{
-            box = box,
-            frame = frame,
-            radius = math.min(radius, math.min(frame.size.width, frame.size.height) * 0.5),
-        };
+        most := math.min(frame.size.width, frame.size.height) * 0.5;
+        clip := Clip{ box = box, frame = frame, radius = math.min(radius, most), extent = math.min(radius, most), power = 0.0 };
+        if soft > 0.0 {
+            clip.power = 2.0 + soft;
+            clip.extent = math.min(radius * cornerExtent(clip.power), most);
+        }
+        self.clips[self.clipCount] = clip;
         if self.clips[self.clipCount].radius > 0.0 { self.clipsChanged = true; }
         self.clipCount += 1;
     }
@@ -1621,7 +1630,8 @@ UIRenderer :: struct {
                 t[at + 1] = clip.frame.midY();
                 t[at + 2] = clip.frame.size.width * 0.5;
                 t[at + 3] = clip.frame.size.height * 0.5;
-                t[at + 4] = clip.radius;
+                t[at + 4] = clip.extent;
+                t[at + 5] = clip.power;
                 rounded += 1;
             }
         }
@@ -2609,6 +2619,15 @@ highp float roundedBoxSDF(highp vec2 center, highp vec2 half_size, highp float r
     return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
 }
 
+// As roundedBoxSDF for a clip, whose corner is corner.x long. It is a circle
+// where corner.y is 0, else the curve x^n + y^n = 1 for n = corner.y.
+highp float clipSDF(highp vec2 center, highp vec2 half_size, highp vec2 corner) {
+    if (corner.y == 0.0) { return roundedBoxSDF(center, half_size, corner.x); }
+    highp vec2 q = abs(center) - half_size + vec2(corner.x);
+    highp vec2 m = pow(max(q, vec2(0.0)) / corner.x, vec2(corner.y));
+    return corner.x * (pow(m.x + m.y, 1.0 / corner.y) - 1.0) + min(max(q.x, q.y), 0.0);
+}
+
 // The width of a pixel across the edge of the box that roundedBoxSDF reads
 // at `center`, in pixels: 1 where the edge runs straight, up to sqrt(2)
 // where a rounded corner turns it diagonal.
@@ -2620,13 +2639,13 @@ highp float pixelSpan(highp vec2 center, highp vec2 half_size, highp float radiu
 
 // How much of the pixel at vPos the clips in force leave. They are uClip.x
 // many: clip i is the box of centre and half size uClips[2i], its corners
-// rounded by uClips[2i + 1].x. A unit of vPos is uClip.y pixels across.
+// those of uClips[2i + 1].xy. A unit of vPos is uClip.y pixels across.
 float clipCover() {
     float cover = 1.0;
     int n = int(uClip.x + 0.5);
     for (int i = 0; i < n; i++) {
         highp vec4 box = uClips[i * 2];
-        highp float dist = roundedBoxSDF(vPos - box.xy, box.zw, uClips[i * 2 + 1].x);
+        highp float dist = clipSDF(vPos - box.xy, box.zw, uClips[i * 2 + 1].xy);
         cover = min(cover, clamp(0.5 - dist * uClip.y, 0.0, 1.0));
     }
     return cover;
@@ -2713,6 +2732,15 @@ highp float roundedBoxSDF(highp vec2 center, highp vec2 half_size, highp float r
     return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
 }
 
+// As roundedBoxSDF for a clip, whose corner is corner.x long. It is a circle
+// where corner.y is 0, else the curve x^n + y^n = 1 for n = corner.y.
+highp float clipSDF(highp vec2 center, highp vec2 half_size, highp vec2 corner) {
+    if (corner.y == 0.0) { return roundedBoxSDF(center, half_size, corner.x); }
+    highp vec2 q = abs(center) - half_size + vec2(corner.x);
+    highp vec2 m = pow(max(q, vec2(0.0)) / corner.x, vec2(corner.y));
+    return corner.x * (pow(m.x + m.y, 1.0 / corner.y) - 1.0) + min(max(q.x, q.y), 0.0);
+}
+
 // The width of a pixel across the edge of the box that roundedBoxSDF reads
 // at `center`, in pixels: 1 where the edge runs straight, up to sqrt(2)
 // where a rounded corner turns it diagonal.
@@ -2729,7 +2757,7 @@ float clipCover() {
     int n = int(uClip.x + 0.5);
     for (int i = 0; i < n; i++) {
         highp vec4 box = uClips[i * 2];
-        highp float dist = roundedBoxSDF(vPos - box.xy, box.zw, uClips[i * 2 + 1].x);
+        highp float dist = clipSDF(vPos - box.xy, box.zw, uClips[i * 2 + 1].xy);
         cover = min(cover, clamp(0.5 - dist * uClip.y, 0.0, 1.0));
     }
     return cover;
@@ -2825,6 +2853,15 @@ highp float roundedBoxSDF(highp vec2 center, highp vec2 half_size, highp float r
     return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
 }
 
+// As roundedBoxSDF for a clip, whose corner is corner.x long. It is a circle
+// where corner.y is 0, else the curve x^n + y^n = 1 for n = corner.y.
+highp float clipSDF(highp vec2 center, highp vec2 half_size, highp vec2 corner) {
+    if (corner.y == 0.0) { return roundedBoxSDF(center, half_size, corner.x); }
+    highp vec2 q = abs(center) - half_size + vec2(corner.x);
+    highp vec2 m = pow(max(q, vec2(0.0)) / corner.x, vec2(corner.y));
+    return corner.x * (pow(m.x + m.y, 1.0 / corner.y) - 1.0) + min(max(q.x, q.y), 0.0);
+}
+
 // The width of a pixel across the edge of the box that roundedBoxSDF reads
 // at `center`, in pixels: 1 where the edge runs straight, up to sqrt(2)
 // where a rounded corner turns it diagonal.
@@ -2842,7 +2879,7 @@ float clipCover() {
     int n = int(uClip.x + 0.5);
     for (int i = 0; i < n; i++) {
         highp vec4 box = uClips[i * 2];
-        highp float dist = roundedBoxSDF(vPos - box.xy, box.zw, uClips[i * 2 + 1].x);
+        highp float dist = clipSDF(vPos - box.xy, box.zw, uClips[i * 2 + 1].xy);
         cover = min(cover, clamp(0.5 - dist * uClip.y, 0.0, 1.0));
     }
     return cover;
@@ -2935,6 +2972,15 @@ highp float roundedBoxSDF(highp vec2 center, highp vec2 half_size, highp float r
     return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
 }
 
+// As roundedBoxSDF for a clip, whose corner is corner.x long. It is a circle
+// where corner.y is 0, else the curve x^n + y^n = 1 for n = corner.y.
+highp float clipSDF(highp vec2 center, highp vec2 half_size, highp vec2 corner) {
+    if (corner.y == 0.0) { return roundedBoxSDF(center, half_size, corner.x); }
+    highp vec2 q = abs(center) - half_size + vec2(corner.x);
+    highp vec2 m = pow(max(q, vec2(0.0)) / corner.x, vec2(corner.y));
+    return corner.x * (pow(m.x + m.y, 1.0 / corner.y) - 1.0) + min(max(q.x, q.y), 0.0);
+}
+
 // How much of the pixel at vPos the clips in force leave, as the core
 // stage reads them.
 float clipCover() {
@@ -2942,7 +2988,7 @@ float clipCover() {
     int n = int(uClip.x + 0.5);
     for (int i = 0; i < n; i++) {
         highp vec4 box = uClips[i * 2];
-        highp float dist = roundedBoxSDF(vPos - box.xy, box.zw, uClips[i * 2 + 1].x);
+        highp float dist = clipSDF(vPos - box.xy, box.zw, uClips[i * 2 + 1].xy);
         cover = min(cover, clamp(0.5 - dist * uClip.y, 0.0, 1.0));
     }
     return cover;
@@ -3075,6 +3121,15 @@ static float roundedBoxSDF(float2 center, float2 half_size, float radius) {
     return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
 }
 
+// As roundedBoxSDF for a clip, whose corner is corner.x long. It is a circle
+// where corner.y is 0, else the curve x^n + y^n = 1 for n = corner.y.
+static float clipSDF(float2 center, float2 half_size, float2 corner) {
+    if (corner.y == 0.0) { return roundedBoxSDF(center, half_size, corner.x); }
+    float2 q = abs(center) - half_size + float2(corner.x);
+    float2 m = pow(max(q, float2(0.0)) / corner.x, float2(corner.y));
+    return corner.x * (pow(m.x + m.y, 1.0 / corner.y) - 1.0) + min(max(q.x, q.y), 0.0);
+}
+
 // The width of a pixel across the edge of the box that roundedBoxSDF reads
 // at `center`, in pixels: 1 where the edge runs straight, up to sqrt(2)
 // where a rounded corner turns it diagonal.
@@ -3086,14 +3141,14 @@ static float pixelSpan(float2 center, float2 half_size, float radius) {
 
 // How much of the pixel at the scene point `p` the clips in force leave.
 // They are head.x many: clip i is the box of centre and half size
-// clips[2i], its corners rounded by clips[2i + 1].x. A unit of `p` is head.y
+// clips[2i], its corners those of clips[2i + 1].xy. A unit of `p` is head.y
 // pixels across.
 static half clipCover(float2 p, constant ClipTable& table) {
     float cover = 1.0;
     int n = int(table.head.x + 0.5);
     for (int i = 0; i < n; i++) {
         float4 box = table.clips[i * 2];
-        float dist = roundedBoxSDF(p - box.xy, box.zw, table.clips[i * 2 + 1].x);
+        float dist = clipSDF(p - box.xy, box.zw, table.clips[i * 2 + 1].xy);
         cover = min(cover, clamp(0.5 - dist * table.head.y, 0.0, 1.0));
     }
     return half(cover);
@@ -3214,6 +3269,15 @@ static float roundedBoxSDF(float2 center, float2 half_size, float radius) {
     return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
 }
 
+// As roundedBoxSDF for a clip, whose corner is corner.x long. It is a circle
+// where corner.y is 0, else the curve x^n + y^n = 1 for n = corner.y.
+static float clipSDF(float2 center, float2 half_size, float2 corner) {
+    if (corner.y == 0.0) { return roundedBoxSDF(center, half_size, corner.x); }
+    float2 q = abs(center) - half_size + float2(corner.x);
+    float2 m = pow(max(q, float2(0.0)) / corner.x, float2(corner.y));
+    return corner.x * (pow(m.x + m.y, 1.0 / corner.y) - 1.0) + min(max(q.x, q.y), 0.0);
+}
+
 // The width of a pixel across the edge of the box that roundedBoxSDF reads
 // at `center`, in pixels: 1 where the edge runs straight, up to sqrt(2)
 // where a rounded corner turns it diagonal.
@@ -3230,7 +3294,7 @@ static half clipCover(float2 p, constant ClipTable& table) {
     int n = int(table.head.x + 0.5);
     for (int i = 0; i < n; i++) {
         float4 box = table.clips[i * 2];
-        float dist = roundedBoxSDF(p - box.xy, box.zw, table.clips[i * 2 + 1].x);
+        float dist = clipSDF(p - box.xy, box.zw, table.clips[i * 2 + 1].xy);
         cover = min(cover, clamp(0.5 - dist * table.head.y, 0.0, 1.0));
     }
     return half(cover);
@@ -3348,6 +3412,15 @@ static float roundedBoxSDF(float2 center, float2 half_size, float radius) {
     return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
 }
 
+// As roundedBoxSDF for a clip, whose corner is corner.x long. It is a circle
+// where corner.y is 0, else the curve x^n + y^n = 1 for n = corner.y.
+static float clipSDF(float2 center, float2 half_size, float2 corner) {
+    if (corner.y == 0.0) { return roundedBoxSDF(center, half_size, corner.x); }
+    float2 q = abs(center) - half_size + float2(corner.x);
+    float2 m = pow(max(q, float2(0.0)) / corner.x, float2(corner.y));
+    return corner.x * (pow(m.x + m.y, 1.0 / corner.y) - 1.0) + min(max(q.x, q.y), 0.0);
+}
+
 // The width of a pixel across the edge of the box that roundedBoxSDF reads
 // at `center`, in pixels: 1 where the edge runs straight, up to sqrt(2)
 // where a rounded corner turns it diagonal.
@@ -3365,7 +3438,7 @@ static half clipCover(float2 p, constant ClipTable& table) {
     int n = int(table.head.x + 0.5);
     for (int i = 0; i < n; i++) {
         float4 box = table.clips[i * 2];
-        float dist = roundedBoxSDF(p - box.xy, box.zw, table.clips[i * 2 + 1].x);
+        float dist = clipSDF(p - box.xy, box.zw, table.clips[i * 2 + 1].xy);
         cover = min(cover, clamp(0.5 - dist * table.head.y, 0.0, 1.0));
     }
     return half(cover);
@@ -3469,6 +3542,15 @@ static float roundedBoxSDF(float2 center, float2 half_size, float radius) {
     return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
 }
 
+// As roundedBoxSDF for a clip, whose corner is corner.x long. It is a circle
+// where corner.y is 0, else the curve x^n + y^n = 1 for n = corner.y.
+static float clipSDF(float2 center, float2 half_size, float2 corner) {
+    if (corner.y == 0.0) { return roundedBoxSDF(center, half_size, corner.x); }
+    float2 q = abs(center) - half_size + float2(corner.x);
+    float2 m = pow(max(q, float2(0.0)) / corner.x, float2(corner.y));
+    return corner.x * (pow(m.x + m.y, 1.0 / corner.y) - 1.0) + min(max(q.x, q.y), 0.0);
+}
+
 // How much of the pixel at the scene point `p` the clips in force leave, as
 // the core stage reads them.
 static half clipCover(float2 p, constant ClipTable& table) {
@@ -3476,7 +3558,7 @@ static half clipCover(float2 p, constant ClipTable& table) {
     int n = int(table.head.x + 0.5);
     for (int i = 0; i < n; i++) {
         float4 box = table.clips[i * 2];
-        float dist = roundedBoxSDF(p - box.xy, box.zw, table.clips[i * 2 + 1].x);
+        float dist = clipSDF(p - box.xy, box.zw, table.clips[i * 2 + 1].xy);
         cover = min(cover, clamp(0.5 - dist * table.head.y, 0.0, 1.0));
     }
     return half(cover);
@@ -3583,6 +3665,15 @@ highp float roundedBoxSDF(highp vec2 center, highp vec2 half_size, highp float r
     return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
 }
 
+// As roundedBoxSDF for a clip, whose corner is corner.x long. It is a circle
+// where corner.y is 0, else the curve x^n + y^n = 1 for n = corner.y.
+highp float clipSDF(highp vec2 center, highp vec2 half_size, highp vec2 corner) {
+    if (corner.y == 0.0) { return roundedBoxSDF(center, half_size, corner.x); }
+    highp vec2 q = abs(center) - half_size + vec2(corner.x);
+    highp vec2 m = pow(max(q, vec2(0.0)) / corner.x, vec2(corner.y));
+    return corner.x * (pow(m.x + m.y, 1.0 / corner.y) - 1.0) + min(max(q.x, q.y), 0.0);
+}
+
 // How much of this pixel the clips in force leave, as the UI fragment stage
 // reads them. The target's rows run up from the frame's pixel uClip.zw.
 highp float clipCover() {
@@ -3591,7 +3682,7 @@ highp float clipCover() {
     int n = int(uClip.x + 0.5);
     for (int i = 0; i < n; i++) {
         highp vec4 box = uClips[i * 2];
-        highp float dist = roundedBoxSDF(p - box.xy, box.zw, uClips[i * 2 + 1].x);
+        highp float dist = clipSDF(p - box.xy, box.zw, uClips[i * 2 + 1].xy);
         cover = min(cover, clamp(0.5 - dist * uClip.y, 0.0, 1.0));
     }
     return cover;
@@ -3642,6 +3733,15 @@ static float roundedBoxSDF(float2 center, float2 half_size, float radius) {
     return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
 }
 
+// As roundedBoxSDF for a clip, whose corner is corner.x long. It is a circle
+// where corner.y is 0, else the curve x^n + y^n = 1 for n = corner.y.
+static float clipSDF(float2 center, float2 half_size, float2 corner) {
+    if (corner.y == 0.0) { return roundedBoxSDF(center, half_size, corner.x); }
+    float2 q = abs(center) - half_size + float2(corner.x);
+    float2 m = pow(max(q, float2(0.0)) / corner.x, float2(corner.y));
+    return corner.x * (pow(m.x + m.y, 1.0 / corner.y) - 1.0) + min(max(q.x, q.y), 0.0);
+}
+
 // How much of the pixel `pixel` of the target the clips in force leave, as
 // the UI fragment stage reads them. The target's rows run down from the
 // frame's pixel head.zw.
@@ -3651,7 +3751,7 @@ static float clipCover(float2 pixel, constant ClipTable& table) {
     int n = int(table.head.x + 0.5);
     for (int i = 0; i < n; i++) {
         float4 box = table.clips[i * 2];
-        float dist = roundedBoxSDF(p - box.xy, box.zw, table.clips[i * 2 + 1].x);
+        float dist = clipSDF(p - box.xy, box.zw, table.clips[i * 2 + 1].xy);
         cover = min(cover, clamp(0.5 - dist * table.head.y, 0.0, 1.0));
     }
     return cover;
@@ -3780,6 +3880,15 @@ highp float roundedBoxSDF(highp vec2 center, highp vec2 half_size, highp float r
     return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
 }
 
+// As roundedBoxSDF for a clip, whose corner is corner.x long. It is a circle
+// where corner.y is 0, else the curve x^n + y^n = 1 for n = corner.y.
+highp float clipSDF(highp vec2 center, highp vec2 half_size, highp vec2 corner) {
+    if (corner.y == 0.0) { return roundedBoxSDF(center, half_size, corner.x); }
+    highp vec2 q = abs(center) - half_size + vec2(corner.x);
+    highp vec2 m = pow(max(q, vec2(0.0)) / corner.x, vec2(corner.y));
+    return corner.x * (pow(m.x + m.y, 1.0 / corner.y) - 1.0) + min(max(q.x, q.y), 0.0);
+}
+
 // How much of this pixel the clips in force leave, as the UI fragment stage
 // reads them. The target's rows run up from the frame's pixel uClip.zw.
 highp float clipCover() {
@@ -3788,7 +3897,7 @@ highp float clipCover() {
     int n = int(uClip.x + 0.5);
     for (int i = 0; i < n; i++) {
         highp vec4 box = uClips[i * 2];
-        highp float dist = roundedBoxSDF(p - box.xy, box.zw, uClips[i * 2 + 1].x);
+        highp float dist = clipSDF(p - box.xy, box.zw, uClips[i * 2 + 1].xy);
         cover = min(cover, clamp(0.5 - dist * uClip.y, 0.0, 1.0));
     }
     return cover;
@@ -3854,6 +3963,15 @@ static float roundedBoxSDF(float2 center, float2 half_size, float radius) {
     return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
 }
 
+// As roundedBoxSDF for a clip, whose corner is corner.x long. It is a circle
+// where corner.y is 0, else the curve x^n + y^n = 1 for n = corner.y.
+static float clipSDF(float2 center, float2 half_size, float2 corner) {
+    if (corner.y == 0.0) { return roundedBoxSDF(center, half_size, corner.x); }
+    float2 q = abs(center) - half_size + float2(corner.x);
+    float2 m = pow(max(q, float2(0.0)) / corner.x, float2(corner.y));
+    return corner.x * (pow(m.x + m.y, 1.0 / corner.y) - 1.0) + min(max(q.x, q.y), 0.0);
+}
+
 // How much of the pixel `pixel` of the target the clips in force leave, as
 // the UI fragment stage reads them. The target's rows run down from the
 // frame's pixel head.zw.
@@ -3863,7 +3981,7 @@ static float clipCover(float2 pixel, constant ClipTable& table) {
     int n = int(table.head.x + 0.5);
     for (int i = 0; i < n; i++) {
         float4 box = table.clips[i * 2];
-        float dist = roundedBoxSDF(p - box.xy, box.zw, table.clips[i * 2 + 1].x);
+        float dist = clipSDF(p - box.xy, box.zw, table.clips[i * 2 + 1].xy);
         cover = min(cover, clamp(0.5 - dist * table.head.y, 0.0, 1.0));
     }
     return cover;
