@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Make the fonts and the settings schema of this directory.
+
+    pip install fonttools==4.69.1
+    python3 examples/ui/fonts/desktop/make.py
+
+glib-compile-schemas comes with GLib.
+"""
+import os
+import struct
+import subprocess
+import zlib
+
+from fontTools.fontBuilder import FontBuilder
+from fontTools.pens.ttGlyphPen import TTGlyphPen
+from fontTools.ttLib import newTable
+from fontTools.ttLib.tables.BitmapGlyphMetrics import SmallGlyphMetrics
+from fontTools.ttLib.tables.C_B_D_T_ import cbdt_bitmap_format_17
+from fontTools.ttLib.tables.E_B_L_C_ import BitmapSizeTable, Strike, eblc_index_sub_table_1
+from fontTools.ttLib.tables.TupleVariation import TupleVariation
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+EM = 1000
+
+
+def box(width):
+    pen = TTGlyphPen(None)
+    if width:
+        pen.moveTo((100, 0))
+        pen.lineTo((100, 700))
+        pen.lineTo((100 + width, 700))
+        pen.lineTo((100 + width, 0))
+        pen.closePath()
+    return pen.glyph()
+
+
+def builder(family, style, weight, codepoints, width, advance, mono=False):
+    names = [".notdef"] + ["u%04X" % cp for cp in codepoints]
+    b = FontBuilder(EM, isTTF=True)
+    b.setupHead(unitsPerEm=EM, created=0, modified=0, macStyle=int(weight >= 700))
+    b.setupGlyphOrder(names)
+    b.setupCharacterMap(dict(zip(codepoints, names[1:])))
+    b.setupGlyf({n: box(0 if n == "u0020" else width) for n in names})
+    b.setupHorizontalMetrics({n: (advance, 0 if n == "u0020" else 100) for n in names})
+    b.setupHorizontalHeader(ascent=800, descent=-200)
+    b.setupNameTable({"familyName": family, "styleName": style, "psName": (family + "-" + style).replace(" ", "")})
+    b.setupOS2(usWeightClass=weight, sTypoAscender=800, sTypoDescender=-200, fsSelection=0x20 if weight >= 700 else 0x40)
+    b.setupPost(isFixedPitch=int(mono))
+    return b
+
+
+def save(b, file):
+    b.font.recalcTimestamp = False
+    b.save(os.path.join(HERE, file))
+
+
+def png(side, rgba):
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    rows = b"".join(b"\0" + bytes(rgba) * side for _ in range(side))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+LATIN = [ord(c) for c in " Aacdkost"]
+
+# A font of colour layers: the glyph cache draws none of its glyphs.
+layers = builder("SX Layers", "Regular", 400, LATIN, 400, 600)
+layers.setupCOLR({"u0041": [("u0061", 0)]})
+layers.setupCPAL([[(1.0, 0.0, 0.0, 1.0)]])
+save(layers, "layers.ttf")
+
+# A monospace font of the weights 400 to 700 with no named instance: at 700
+# its boxes are 200 units wider.
+ranged = builder("SX Ranged Mono", "Regular", 400, LATIN, 200, 600, mono=True)
+ranged.setupFvar([("wght", 400, 400, 700, "Weight")], [])
+wider = [(0, 0), (0, 0), (200, 0), (200, 0), (0, 0), (0, 0), (0, 0), (0, 0)]
+ranged.setupGvar({"u%04X" % cp: [TupleVariation({"wght": (0.0, 1.0, 1.0)}, wider)] for cp in LATIN if cp != 0x20})
+save(ranged, "ranged-mono.ttf")
+
+# A fallback of two weights, which holds U+4E2D, and U+1F600 as an outline.
+for style, weight, advance in (("Regular", 400, 1000), ("Bold", 700, 1100)):
+    save(builder("SX Fallback", style, weight, [0x4E2D, 0x1F600], 800, advance), "fallback-%d.ttf" % weight)
+
+# An emoji font of colour bitmaps.
+emoji = builder("SX Emoji", "Regular", 400, [0x2764, 0x1F600], 0, 1000)
+font = emoji.font
+names = font.getGlyphOrder()[1:]
+del font["glyf"], font["loca"]
+strike = Strike()
+size = strike.bitmapSizeTable = BitmapSizeTable()
+size.colorRef = 0
+for line in ("hori", "vert"):
+    metrics = type("SbitLineMetrics", (), {})()
+    for field in ("ascender", "descender", "widthMax", "caretSlopeNumerator", "caretSlopeDenominator", "caretOffset",
+                  "minOriginSB", "minAdvanceSB", "maxBeforeBL", "minAfterBL", "pad1", "pad2"):
+        setattr(metrics, field, 0)
+    metrics.ascender, metrics.descender, metrics.widthMax = 13, -3, 16
+    setattr(size, line, metrics)
+size.startGlyphIndex, size.endGlyphIndex = 1, len(names)
+size.ppemX = size.ppemY = 16
+size.bitDepth, size.flags = 32, 1
+table = eblc_index_sub_table_1(None, None)
+table.indexFormat, table.imageFormat, table.imageDataOffset = 1, 17, 4
+table.firstGlyphIndex, table.lastGlyphIndex = 1, len(names)
+table.names = names
+strike.indexSubTables = [table]
+bitmaps = {}
+for name, colour in zip(names, ((220, 20, 60, 255), (255, 200, 0, 255))):
+    glyph = cbdt_bitmap_format_17(None, None)
+    glyph.metrics = SmallGlyphMetrics()
+    glyph.metrics.height = glyph.metrics.width = glyph.metrics.Advance = 16
+    glyph.metrics.BearingX, glyph.metrics.BearingY = 0, 13
+    glyph.imageData = png(16, colour)
+    bitmaps[name] = glyph
+font["CBLC"], font["CBDT"] = newTable("CBLC"), newTable("CBDT")
+font["CBLC"].version = font["CBDT"].version = 3.0
+font["CBLC"].strikes, font["CBDT"].strikeData = [strike], [bitmaps]
+save(emoji, "emoji.ttf")
+
+subprocess.run(["glib-compile-schemas", "--strict", HERE], check=True)
