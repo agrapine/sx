@@ -1,0 +1,96 @@
+// The Linux side of the SDL host under X11: which type of a drag SDL reads.
+//
+// SDL reads a drag as the first type it knows in the order the source lists
+// them, up to 3.4 at least. A file manager of GTK 4 lists the paths of its
+// files as plain text before `text/uri-list`, so its files would drop as text.
+@import "modules/std/core.sx";
+@import "modules/std/c.sx";
+@import "modules/ffi/sdl3.sx";
+
+// Xlib's XClientMessageEvent of format 32.
+XClientMessage :: struct {
+    type: i32;
+    serial: u64;
+    sendEvent: i32;
+    display: *void;
+    window: u64;
+    messageType: u64;
+    format: i32;
+    data: [5]i64;
+}
+
+private X_CLIENT_MESSAGE :: 33;
+private XA_ATOM :: 4;
+
+// The calls of libX11 that read what a drag offers. SDL loads the library
+// itself, so an app that has a window under X11 has it.
+XlibCalls :: struct {
+    internAtom: (display: *void, name: [*:0]u8, onlyIfExists: i32) -> u64 @abi(.c);
+    getWindowProperty: (display: *void, window: u64, property: u64, offset: i64, length: i64, delete: i32, type: u64, actualType: *u64, actualFormat: *i32, count: *u64, bytesAfter: *u64, value: *?[*]u64) -> i32 @abi(.c);
+    free: (memory: *void) -> i32 @abi(.c);
+
+    load :: () -> ?XlibCalls {
+        lib := c.dlopen("libX11.so.6", c.RTLD_NOW) ?? return null;
+        XlibCalls{
+            internAtom = (c.dlsym(lib, "XInternAtom") ?? return null) as (*void, [*:0]u8, i32) -> u64 @abi(.c),
+            getWindowProperty = (c.dlsym(lib, "XGetWindowProperty") ?? return null) as (*void, u64, u64, i64, i64, i32, u64, *u64, *i32, *u64, *u64, *?[*]u64) -> i32 @abi(.c),
+            free = (c.dlsym(lib, "XFree") ?? return null) as (*void) -> i32 @abi(.c),
+        }
+    }
+}
+
+SdlXdnd :: struct {
+    x: XlibCalls;
+    enter: u64;
+    typeList: u64;
+    uriList: u64;
+
+    init :: (x: XlibCalls, display: *void) -> SdlXdnd {
+        SdlXdnd{
+            x = x,
+            enter = x.internAtom(display, "XdndEnter", 0),
+            typeList = x.internAtom(display, "XdndTypeList", 0),
+            uriList = x.internAtom(display, "text/uri-list", 0),
+        }
+    }
+
+    // Of a drag that offers files, SDL sees the files alone.
+    take :: (self: *SdlXdnd, event: *XClientMessage) {
+        if event.type != X_CLIENT_MESSAGE or event.messageType != self.enter { return; }
+        if !self.offersFiles(event) { return; }
+        event.data[1] = event.data[1] & ~1;
+        event.data[2] = self.uriList as i64;
+        event.data[3] = 0;
+        event.data[4] = 0;
+    }
+
+    // A source of more than three types says so in the low bit of `data[1]`
+    // and lists them in a property of its window.
+    offersFiles :: (self: *SdlXdnd, event: *XClientMessage) -> bool {
+        if event.data[1] & 1 == 0 {
+            for i in 2..5 { if event.data[i] == self.uriList as i64 { return true; } }
+            return false;
+        }
+        type : u64 = 0;
+        format : i32 = 0;
+        count : u64 = 0;
+        after : u64 = 0;
+        value : ?[*]u64 = null;
+        self.x.getWindowProperty(event.display, event.data[0] as u64, self.typeList, 0, 1024, 0, XA_ATOM, *type, *format, *count, *after, *value);
+        types := value ?? return false;
+        defer self.x.free(types as *void);
+        for i in 0..count as i64 { if types[i] == self.uriList { return true; } }
+        false
+    }
+}
+
+// Null where SDL shows the window through another system than X11.
+sdlXdnd :: (window: *void) -> ?SdlXdnd {
+    display := SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_X11_DISPLAY_POINTER, null) ?? return null;
+    SdlXdnd.init(XlibCalls.load() ?? return null, display)
+}
+
+sdlX11Hook :: (userdata: *void, event: *XClientMessage) -> bool @abi(.c) {
+    (userdata as *SdlXdnd).take(event);
+    true
+}
