@@ -32,8 +32,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ("library", "examples", "compiler")
 # Folders where an untracked file is a part of the change.
 WATCHED = SOURCES + ("bootstrap", "scripts", "tests")
-# Checks on a phone or in a browser, which no example run uses.
-DEVICE_CHECKS = ("tests/android_", "tests/browser/", "tests/ios_")
+# Checks on a phone, in a browser or on a compositor, which no example run uses.
+DEVICE_CHECKS = ("tests/android_", "tests/browser/", "tests/ios_", "tests/linux_web_pages.sh")
 SNAPSHOTS = (".exit", ".stdout", ".stderr", ".ir", ".build")
 IMPORT = re.compile(r'@import\s*"([^"\n]*)"')
 # The strings of an SX source, which can hold a `//`, and its comments.
