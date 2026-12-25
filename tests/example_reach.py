@@ -33,7 +33,7 @@ SOURCES = ("library", "examples", "compiler")
 # Folders where an untracked file is a part of the change.
 WATCHED = SOURCES + ("bootstrap", "scripts", "tests")
 # Benchmarks, and checks on a phone or in a browser, which no example run uses.
-APART = ("tests/android_", "tests/bench_", "tests/browser/", "tests/ios_", "tests/pages_")
+APART = ("tests/android_", "tests/bench_", "tests/browser/", "tests/ios_")
 SNAPSHOTS = (".exit", ".stdout", ".stderr", ".ir", ".build")
 IMPORT = re.compile(r'@import\s*"([^"\n]*)"')
 # The strings of an SX source, which can hold a `//`, and its comments.
@@ -312,7 +312,7 @@ class Choice(unittest.TestCase):
         self.assertEqual(self.after("docs/ui.md"), [])
 
     def test_a_benchmark_or_a_check_on_a_device_reaches_no_example(self):
-        self.assertEqual(self.after("tests/bench_ui.sx", "tests/ios_keyboard.sh", "tests/browser/platform.mjs", "tests/pages_app.sx"), [])
+        self.assertEqual(self.after("tests/bench_ui.sx", "tests/ios_keyboard.sh", "tests/browser/platform.mjs"), [])
 
     def test_a_file_without_a_rule_reaches_every_example(self):
         for path in ("tests/run_all.sh", "new.txt", "library/modules/ui/table.bin", "library/vendors/new/new.h",
