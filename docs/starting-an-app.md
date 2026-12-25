@@ -101,6 +101,9 @@ if self.moves(context.uiFrameNs) { ui.frameNow(); }     // the next refresh of t
 ui.frameAt(self.shownNs + 3_000_000_000);               // then, and not before
 ```
 
+So does a build that changes a state which it has shown already, such as one that
+`ui.sized` sets for a heading over it.
+
 An app that changes something elsewhere, on another thread or as an answer comes,
 uses `ui.post`, or changes it and calls `host.wake()`. Without one of them the change
 shows with the next frame that something else asks for.
