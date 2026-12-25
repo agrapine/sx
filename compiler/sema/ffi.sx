@@ -722,15 +722,10 @@ sema_ffi :: scope {
     ) {
         idxs := List(u32){};
         defer idxs.deinit();
-        seen := ir_types.StrMap{};
-        defer seen.deinit();
         ci : i64 = 0;
         while ci < ctx.ffi.classes.len {
             cls : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[ci];
-            if !cls.isExtern and cls.runtime == .jni_class and seen.get(cls.runtimePath) == null {
-                seen.put(cls.runtimePath, 1);
-                idxs.append(ci as u32);
-            }
+            if !cls.isExtern and cls.runtime == .jni_class { idxs.append(ci as u32); }
             ci += 1;
         }
         si : i64 = 1;
@@ -930,6 +925,28 @@ sema_ffi :: scope {
         return runtimeClassOfType(ctx, tid);
     }
 
+    private runtimeNameKey :: (rcd: ast.RuntimeClassDecl) -> string {
+        return concat(runtimeKindTagName(rcd.runtime), concat(" ", rcd.runtime_path));
+    }
+
+    private declNameSpan :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, name: string) -> token.Span {
+        sp := ctx.treeOf(modId).nodes.items[nid].span;
+        sp.len = name.len as u32;
+        return sp;
+    }
+
+    // The class that `rcd` cannot stand beside: one of the two defines the runtime class that both
+    // name. An extern declaration under another sx name stands beside the definition.
+    private clashingClass :: (ctx: *sema_ctx.SemaCtx, rcd: ast.RuntimeClassDecl) -> ?u32 {
+        if defined := ctx.ffi.definedByRuntimeName.get(runtimeNameKey(rcd)) {
+            if !rcd.is_extern or slice.equal(ctx.ffi.classes.items[defined].name, rcd.name) { return defined; }
+        }
+        if rcd.is_extern { return null; }
+        viewed := ctx.ffi.externByName.get(rcd.name) ?? return null;
+        ex : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[viewed];
+        return if ex.runtime == rcd.runtime and slice.equal(ex.runtimePath, rcd.runtime_path) then viewed else null;
+    }
+
     // Makes the class record of the declaration at `nid`, or adds the declaration to the record of
     // the extern class that it views. The record takes its base when the declaration is linked.
     private enterRuntimeClass :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId) -> ?u32 {
@@ -937,22 +954,22 @@ sema_ffi :: scope {
         tree := ctx.treeOf(modId);
         rcd := runtimeDeclAt(ctx, modId, nid) ?? return null;
 
-        if existingClsIdx := ctx.ffi.classByName.get(rcd.name) {
+        if clash := clashingClass(ctx, rcd) {
+            ex : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[clash];
+            ctx.setErrWithNoteAtSpans(
+                modId, declNameSpan(ctx, modId, nid, rcd.name),
+                concat("duplicate declaration of the runtime class \"", concat(rcd.runtime_path, "\": a class that the program defines has one declaration")),
+                ex.modId, declNameSpan(ctx, ex.modId, ex.nodeId, ex.name),
+                concat("'", concat(ex.name, "' declares it here")),
+            );
+            return null;
+        }
+
+        externIdx := if rcd.is_extern then ctx.ffi.externByName.get(rcd.name) else null;
+        if existingClsIdx := externIdx {
             ex : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[existingClsIdx];
             srcA := ctx.graph.modules.items[ex.modId].path;
             srcB := ctx.graph.modules.items[modId].path;
-            if !ex.isExtern or !rcd.is_extern {
-                msg := List(u8).withCapacity(128);
-                ir_types.appendStr(*msg, "error: duplicate runtime-class declaration '");
-                ir_types.appendStr(*msg, rcd.name);
-                ir_types.appendStr(*msg, "': an sx-defined (export) class allows exactly one declaration — declared in ");
-                ir_types.appendStr(*msg, srcA);
-                ir_types.appendStr(*msg, " and ");
-                ir_types.appendStr(*msg, srcB);
-                msg.append('\n');
-                ctx.setErr(msg.items);
-                return null;
-            }
             if ex.runtime != rcd.runtime or !slice.equal(ex.runtimePath, rcd.runtime_path) {
                 msg := List(u8).withCapacity(160);
                 ir_types.appendStr(*msg, "error: extern runtime-class name '");
@@ -1076,7 +1093,11 @@ sema_ffi :: scope {
         }
         cIdx := ctx.ffi.classes.len as u32;
         ctx.ffi.classes.append(info);
-        ctx.ffi.classByName.put(rcd.name, cIdx);
+        if rcd.is_extern {
+            ctx.ffi.externByName.put(rcd.name, cIdx);
+        } else {
+            ctx.ffi.definedByRuntimeName.put(runtimeNameKey(rcd), cIdx);
+        }
         ctx.ffi.classByType.put(sema_ctx.SemaCtx.u32Key(tid), cIdx);
         ctx.declToType.put(dKey, tid);
 
@@ -2147,8 +2168,6 @@ sema_ffi :: scope {
     // ── JNI native method stub synthesis ──────────────────────────────────
 
     synthesizeJniClassStubs :: (ctx: *sema_ctx.SemaCtx) {
-        seen := ir_types.StrMap{};
-        defer seen.deinit();
         ci : i64 = 0;
         while ci < ctx.ffi.classes.len {
             cls : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[ci];
@@ -2156,11 +2175,6 @@ sema_ffi :: scope {
                 ci += 1;
                 continue;
             }
-            if seen.get(cls.runtimePath) != null {
-                ci += 1;
-                continue;
-            }
-            seen.put(cls.runtimePath, 1);
 
             mi : i64 = 0;
             while mi < cls.methods.len {
