@@ -4,8 +4,13 @@
 @import "modules/platform/android.sx";
 @import "modules/platform/android_secure_store.sx";
 @import "modules/platform/testdata/android_stubs.sx";
-inline if @host.os == .macos {
+inline if @host.os == .macos or @host.os == .linux {
     @import "modules/platform/secure_store.sx";
+}
+inline if @host.os == .linux {
+    @import "modules/platform/linux_secure_store.sx";
+
+    setenv :: (name: [*:0]u8, value: [*:0]u8, overwrite: i32) -> i32 @extern();
 }
 
 inline if @host.os == .macos {
@@ -139,6 +144,149 @@ inline if @host.os == .macos {
                     else: { gOut.print("put {}: {}\n", name, e); }
                 }
             };
+        }
+    }
+}
+
+inline if @host.os == .linux {
+    // A Secret Service of two keyrings and the user who answers its prompts.
+    secretServiceTest :: scope {
+        ERROR_DOMAIN :u32: 7;
+        OTHER_DOMAIN :u32: 8;
+        IS_LOCKED :i32: 2;
+
+        Item :: struct { keyring: string; name: string; secret: string; asksToDelete: bool = false; }
+        Table :: struct { app: string = ""; name: string = ""; }
+
+        gOut : *test.Golden = null;
+        gItems : List(*Item) = .{};
+        gApp : string = "";
+        gLocked : string = "";
+        gHasDefault : bool = true;
+        gAgrees : bool = true;
+        gRuns : bool = true;
+        gFails : bool = false;
+        // The objects the store holds a reference to.
+        gHeld : i64 = 0;
+
+        hold :: (value: $T) -> *void { gHeld += 1; mem.make(context.allocator, value) as *void }
+        text :: (s: [*:0]u8) -> string { context.allocator.clone(s[0..]) }
+        fail :: (failure: *?*GError, domain: u32, code: i32) {
+            failure.* = hold(GError{ domain = domain, code = code, message = "" }) as *GError;
+        }
+        prompt :: (what: string) -> bool {
+            gOut.print("  the user {} to {}\n", if gAgrees then "agrees" else "refuses", what);
+            gAgrees
+        }
+        locked :: (item: *Item, failure: *?*GError) -> bool {
+            if item.keyring != gLocked { return false; }
+            fail(failure, ERROR_DOMAIN, IS_LOCKED);
+            true
+        }
+
+        errorDomain :: () -> u32 @abi(.c) { ERROR_DOMAIN }
+        serviceType :: () -> usize @abi(.c) { 1 }
+        open :: (type: usize, busName: ?[*:0]u8, flags: i32, cancellable: ?*void, failure: *?*GError) -> ?*void @abi(.c) {
+            if !gRuns { fail(failure, OTHER_DOMAIN, 2); return null; }
+            hold(true)
+        }
+        search :: (service: *void, schema: ?*void, attributes: *void, flags: i32, cancellable: ?*void, failure: *?*GError) -> ?*GList @abi(.c) {
+            wanted := attributes as *Table;
+            if wanted.app != gApp { gOut.print("  ! app {}\n", wanted.app); }
+            if gFails { fail(failure, OTHER_DOMAIN, 9); return null; }
+            head : ?*GList = null;
+            for item in gItems {
+                if item.name != wanted.name { continue; }
+                if flags == 0 and head != null { break; }
+                gHeld += 1;
+                head = mem.make(context.allocator, GList{ data = item as *void, next = head, prev = null });
+            }
+            head
+        }
+        unlock :: (service: *void, items: *GList, cancellable: ?*void, unlocked: ?*?*GList, failure: *?*GError) -> i32 @abi(.c) {
+            if !prompt(format("unlock {}", gLocked)) { return 0; }
+            gLocked = "";
+            1
+        }
+        store :: (service: *void, schema: ?*void, attributes: *void, keyring: [*:0]u8, label: [*:0]u8, value: *void, cancellable: ?*void, failure: *?*GError) -> i32 @abi(.c) {
+            if !gHasDefault {
+                gHasDefault = prompt("make the default keyring");
+                if !gHasDefault { fail(failure, OTHER_DOMAIN, 19); return 0; }
+            }
+            name := (attributes as *Table).name;
+            gOut.print("  store {} in {}\n", name, text(keyring));
+            gItems.append(mem.make(context.allocator, Item{ keyring = text(keyring), name = name, secret = (value as *string).* }));
+            1
+        }
+        keyring :: (service: *void, alias: [*:0]u8, flags: i32, cancellable: ?*void, failure: *?*GError) -> ?*void @abi(.c) {
+            if gHasDefault then hold(true) else null
+        }
+        isLocked :: (item: *void) -> i32 @abi(.c) { if (item as *Item).keyring == gLocked then 1 else 0 }
+        loadSecret :: (item: *void, cancellable: ?*void, failure: *?*GError) -> i32 @abi(.c) {
+            if locked(item as *Item, failure) then 0 else 1
+        }
+        getSecret :: (item: *void) -> *void @abi(.c) { hold((item as *Item).secret) }
+        setSecret :: (item: *void, value: *void, cancellable: ?*void, failure: *?*GError) -> i32 @abi(.c) {
+            held := item as *Item;
+            if locked(held, failure) { return 0; }
+            gOut.print("  replace {} in {}\n", held.name, held.keyring);
+            held.secret = (value as *string).*;
+            1
+        }
+        delete :: (item: *void, cancellable: ?*void, failure: *?*GError) -> i32 @abi(.c) {
+            held := item as *Item;
+            if locked(held, failure) { return 0; }
+            // libsecret answers success for a refused prompt.
+            if held.asksToDelete and !prompt("delete the item") { return 1; }
+            gOut.print("  delete {} in {}\n", held.name, held.keyring);
+            for other, i in gItems, 0.. { if other == held { gItems.remove(i); break; } }
+            1
+        }
+        newValue :: (bytes: [*]u8, len: i64, contentType: [*:0]u8) -> *void @abi(.c) {
+            hold(context.allocator.clone(bytes[0..len]) as string)
+        }
+        valueBytes :: (value: *void, len: *u64) -> [*]u8 @abi(.c) {
+            secret := (value as *string).*;
+            len.* = secret.len as u64;
+            secret.ptr
+        }
+        drop :: (object: *void) -> void @abi(.c) { gHeld -= 1; }
+        freeList :: (list: *GList, destroy: (object: *void) -> void @abi(.c)) -> void @abi(.c) {
+            at : ?*GList = list;
+            while link := at { destroy(link.data); at = link.next; }
+        }
+        freeError :: (failure: *GError) -> void @abi(.c) { gHeld -= 1; }
+        newTable :: (hash: *void, equal: *void) -> *void @abi(.c) { hold(Table{}) }
+        insert :: (table: *void, key: [*:0]u8, value: [*:0]u8) -> i32 @abi(.c) {
+            into := table as *Table;
+            if text(key) == "application" { into.app = text(value); }
+            if text(key) == "name" { into.name = text(value); }
+            1
+        }
+
+        lib :: () -> Libsecret {
+            Libsecret{
+                errorDomain = errorDomain, serviceType = serviceType, open = open, search = search,
+                unlock = unlock, store = store, keyring = keyring, isLocked = isLocked,
+                loadSecret = loadSecret, getSecret = getSecret, setSecret = setSecret, delete = delete,
+                newValue = newValue, valueBytes = valueBytes, unrefValue = drop, unref = drop,
+                freeList = freeList, freeError = freeError, newTable = newTable, insert = insert,
+                unrefTable = drop, hashString = *gHeld, equalStrings = *gHeld,
+            }
+        }
+
+        put :: (name: string, value: string) {
+            store := lib();
+            store.put(name, value) catch |e| { gOut.print("put {}: {}\n", name, e); };
+        }
+        show :: (name: string) {
+            store := lib();
+            v := store.get(name) catch |e| { gOut.print("{}: {}\n", name, e); return; };
+            if s := v { gOut.print("{}: \"{}\"\n", name, s); } else { gOut.print("{}: null\n", name); }
+        }
+        remove :: (name: string) {
+            store := lib();
+            store.remove(name) catch |e| { gOut.print("delete {}: {}\n", name, e); };
         }
     }
 }
@@ -422,6 +570,86 @@ androidSecureStoreTest :: scope {
 
             try g.expect("expected/keychain_secure_store.txt");
         }
+    }
+}
+
+@test("Linux secureStore keeps items in the Secret Service and lets the user answer its prompts") {
+    inline if @host.os != .linux {
+        try test.skip("Secret Service tests run on Linux");
+    } else {
+        arena := mem.Arena.init(256 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            g := test.Golden.init();
+            defer g.deinit();
+            secretServiceTest.gOut = *g;
+            defer { secretServiceTest.gOut = null; secretServiceTest.gItems = .{}; }
+            secretServiceTest.gApp = try fs.readLink("/proc/self/exe");
+
+            g.line("a name that holds nothing:");
+            secretServiceTest.show("session");
+            g.line("the user refuses to make a first keyring:");
+            secretServiceTest.gHasDefault = false;
+            secretServiceTest.gAgrees = false;
+            secretServiceTest.put("session", "token-1");
+            g.line("the user makes it:");
+            secretServiceTest.gAgrees = true;
+            secretServiceTest.put("session", "token-1");
+            secretServiceTest.show("session");
+            g.line("a put replaces the item in the keyring that holds it:");
+            secretServiceTest.gItems.append(mem.make(context.allocator, secretServiceTest.Item{ keyring = "work", name = "key", secret = "old" }));
+            secretServiceTest.put("key", "new");
+            secretServiceTest.show("key");
+            g.line("an empty secret is present:");
+            secretServiceTest.put("empty", "");
+            secretServiceTest.show("empty");
+            g.line("the user refuses to unlock the keyring:");
+            secretServiceTest.gLocked = "default";
+            secretServiceTest.gAgrees = false;
+            secretServiceTest.show("session");
+            secretServiceTest.put("session", "token-2");
+            secretServiceTest.remove("session");
+            g.line("the user unlocks it:");
+            secretServiceTest.gAgrees = true;
+            secretServiceTest.show("session");
+            g.line("a delete removes the item, and a second finds nothing:");
+            secretServiceTest.remove("session");
+            secretServiceTest.show("session");
+            secretServiceTest.remove("session");
+            g.line("the user refuses the delete that the service asks about:");
+            secretServiceTest.gItems.append(mem.make(context.allocator, secretServiceTest.Item{ keyring = "default", name = "asks", secret = "kept", asksToDelete = true }));
+            secretServiceTest.gAgrees = false;
+            secretServiceTest.remove("asks");
+            g.line("a service that fails:");
+            secretServiceTest.gFails = true;
+            secretServiceTest.show("empty");
+            secretServiceTest.gFails = false;
+            g.line("a session with no service:");
+            secretServiceTest.gRuns = false;
+            secretServiceTest.put("session", "token-3");
+            g.print("every object is released: {}\n", secretServiceTest.gHeld == 0);
+
+            try g.expect("expected/linux_secure_store.txt");
+        }
+    }
+}
+
+@test("Linux secureStore raises Unavailable in a session with no bus") {
+    inline if @host.os != .linux {
+        try test.skip("Secret Service tests run on Linux");
+    } else {
+        setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent", 1);
+        raised := false;
+        secureStore.put("session", "token") catch |e| { raised = e == .Unavailable; };
+        try test.expect(raised);
+    }
+}
+
+@test("Linux secureStore keeps the identity of an app whose file an update replaces") {
+    inline if @host.os != .linux {
+        try test.skip("Secret Service tests run on Linux");
+    } else {
+        try test.expect(installedPath("/usr/bin/app (deleted)") == "/usr/bin/app");
     }
 }
 
