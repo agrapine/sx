@@ -718,6 +718,8 @@ UIKitPlatform :: struct {
 
     kb: KeyboardOverlap = .{};
     kbSpring: KeyboardSpring = .{};
+    // The move that UIKit told of, until Core Animation has started it.
+    kbMove: ?KeyboardMove = null;
     // The keyboard's own window while it is visible. It is private and
     // outside the app's window list, and UIKit posts its visibility as it
     // posts every window's.
@@ -826,13 +828,10 @@ UikitWebSlot :: struct {
     shown: bool = false;
 }
 
-// The keyboard's show/hide spring, armed by the will-change-frame
-// notification and evaluated at each frame's target timestamp, so the
-// overlap is where the keyboard will be when the drawable reaches the
-// glass, not where its presentation layer was a frame earlier. `start`
-// is the arm time — the notification is when UIKit starts the
-// keyboard's own animation, so both springs share a clock origin. A
-// retarget re-arms from the current position and velocity.
+// The keyboard's show/hide spring, evaluated at the time each frame shows
+// (`frameTime`), so the overlap is where the keyboard is then, not where its
+// presentation layer was a frame earlier. `start` is when Core Animation
+// started the keyboard's own spring, so both share a clock origin.
 KeyboardSpring :: struct {
     active: bool = false;
     start: f64 = 0.0;
@@ -844,6 +843,9 @@ KeyboardSpring :: struct {
     // spring's from and to, interpolated by the spring's own progress.
     insetFrom: f32 = 0.0;
     insetTo: f32 = 0.0;
+
+    // The spring of a keyboard at rest.
+    rest :: (overlap: f32, inset: f32) -> KeyboardSpring => .{ from = overlap, to = overlap, insetFrom = inset, insetTo = inset };
 
     // Overlap `t` seconds into the spring:
     // x(t) = to + (A + Bt)·e^(−ωt), A = from−to, B = v0 + ωA.
@@ -858,7 +860,62 @@ KeyboardSpring :: struct {
         b := self.v0 as f64 + KB_SPRING_OMEGA * a;
         ((b - KB_SPRING_OMEGA * (a + b * t)) * exp(0.0 - KB_SPRING_OMEGA * t)) as f32
     }
+
+    // The inset at the overlap `x`. It rides the spring's own progress between
+    // its endpoints: the panel and the keys share one curve, so the safe-area
+    // gap fades as 1 - p(t).
+    insetAt :: (self: *KeyboardSpring, x: f32) -> f32 {
+        span := self.to - self.from;
+        q : f32 = 1.0;
+        if span > 0.5 or span < -0.5 { q = (x - self.from) / span; }
+        self.insetFrom + (self.insetTo - self.insetFrom) * q
+    }
 }
+
+// A move of the keyboard that UIKit told of at `told`, to the overlap `to`.
+// Core Animation starts it as the transaction commits, which comes later, and
+// much later the first time the keyboard shows. Until then the keyboard rests
+// or goes on with the move before, which `before` is the spring of.
+KeyboardMove :: struct {
+    before: KeyboardSpring;
+    to: f32;
+    insetTo: f32;
+    duration: f64;
+    told: f64;
+    // The frames that found no animation of the move.
+    missed: i64 = 0;
+
+    // The spring of the move from `start`, with the place and the speed that
+    // the keyboard has then.
+    from :: (self: *KeyboardMove, start: f64) -> KeyboardSpring {
+        t := math.max(start - self.before.start, 0.0);
+        x := self.before.at(t);
+        .{
+            active = true,
+            start = start,
+            duration = self.duration,
+            from = x,
+            to = self.to,
+            v0 = self.before.velocityAt(t),
+            insetFrom = self.before.insetAt(x),
+            insetTo = self.insetTo,
+        }
+    }
+
+    // The spring of a keyboard that fades from `start`: at its end throughout.
+    fade :: (self: *KeyboardMove, start: f64) -> KeyboardSpring {
+        spring := KeyboardSpring.rest(self.to, self.insetTo);
+        spring.active = true;
+        spring.start = start;
+        spring.duration = self.duration;
+        spring
+    }
+}
+
+// The frames a move of the keyboard waits for its animation. UIKit adds it in
+// the turn of the run loop that tells of the move, so the first frame after
+// finds it.
+private KB_MOVE_FRAMES :: 8;
 
 // A resize UIKit animates, as Core Animation runs it on the view: the
 // view's bounds take their new value at once, and an additive animation
@@ -933,7 +990,7 @@ impl Platform for UIKitPlatform {
         self.layerSize = null;
         self.renderbuffer = null;
         self.kb = .{};
-        self.kbSpring = .{};
+        self.dropKeyboardMove();
         self.pendingResponder = .none;
         self.savedTitle = title.ptr;
         self.events = .{};
@@ -1013,7 +1070,7 @@ impl Platform for UIKitPlatform {
         if self.kbDue { self.sampleKeyboard(); }
         bottom := self.safeBottom;
         if self.kb.height > bottom { bottom = self.kb.height; }
-        if self.kbSpring.active { bottom = self.kbInset; }
+        if self.kbSpring.active and self.kb.grip == .free { bottom = self.kbInset; }
         EdgeInsets{
             top = self.safeTop,
             left = self.safeLeft,
@@ -1303,7 +1360,7 @@ impl Platform for UIKitPlatform {
 
     // A Metal layer presents a frame in the CATransaction that commits the
     // frame's layer tree only while that tree changes with the frame: the
-    // GL layer takes a new size, a size transition or the keyboard's spring
+    // GL layer takes a new size, a size transition or a move of the keyboard
     // runs, a pan holds or settles the keyboard or the keyboard's layer
     // moves back, or a web view showed or hid in the last frame. Otherwise
     // the frame's command buffer presents it, and the main thread does not
@@ -1311,7 +1368,7 @@ impl Platform for UIKitPlatform {
     presentWithTransaction :: (self: *UIKitPlatform, resized: bool) {
         glLayer := self.glLayer ?? return;
         layer := glLayer as *void as *CAMetalLayer;
-        want := resized or self.sizeTransitions.len > 0 or self.kbSpring.active
+        want := resized or self.sizeTransitions.len > 0 or self.keyboardMoves()
             or self.kb.grip != .free or self.kbLayerOffset != -(self.kb.offset as f64)
             or self.webShown;
         if (layer.presentsWithTransaction() != 0) == want { return; }
@@ -1319,11 +1376,11 @@ impl Platform for UIKitPlatform {
     }
 
     // The rates the display link is to run at: the screen's maximum while
-    // the keyboard's spring runs, while a pan holds or settles the keyboard,
+    // a move of the keyboard runs, while a pan holds or settles the keyboard,
     // while a size transition runs, and while the app asks for no rates.
     wantedFrameRate :: (self: *UIKitPlatform) -> CAFrameRateRange {
         top := CAFrameRateRange{ minimum = self.maxFps, maximum = self.maxFps, preferred = self.maxFps };
-        if self.kbSpring.active or self.kb.grip != .free or self.sizeTransitions.len > 0 { return top; }
+        if self.keyboardMoves() or self.kb.grip != .free or self.sizeTransitions.len > 0 { return top; }
         r := self.frameRate ?? return top;
         CAFrameRateRange{ minimum = r.min, maximum = r.max, preferred = r.preferred }
     }
@@ -1401,25 +1458,14 @@ impl Platform for UIKitPlatform {
         viewBounds := view.bounds();
         viewH : f32 = viewBounds.size.height as f32;
 
-        // The spring is evaluated at the frame's target timestamp, one
-        // vsync ahead of the presentation layer.
+        self.followKeyboardMove();
         springTop : ?f32 = null;
         if self.kbSpring.active {
-            t := self.lastTargetTs - self.kbSpring.start;
-            if t < 0.0 { t = 0.0; }
-            if t >= self.kbSpring.duration {
-                self.kbSpring.active = false;
-            } else {
-                x := self.kbSpring.at(t);
-                springTop = viewH - x;
-                // The inset rides the spring's own progress between its
-                // endpoints — the panel and the keys share one curve, so
-                // the safe-area gap fades as 1 - p(t).
-                q : f32 = 1.0;
-                span := self.kbSpring.to - self.kbSpring.from;
-                if span > 0.5 or span < -0.5 { q = (x - self.kbSpring.from) / span; }
-                self.kbInset = self.kbSpring.insetFrom + (self.kbSpring.insetTo - self.kbSpring.insetFrom) * q;
-            }
+            t := math.max(self.frameTime() - self.kbSpring.start, 0.0);
+            x := self.kbSpring.to;
+            if t >= self.kbSpring.duration { self.kbSpring.active = false; } else { x = self.kbSpring.at(t); }
+            springTop = viewH - x;
+            self.kbInset = self.kbSpring.insetAt(x);
         }
 
         // Spring frames skip the remote-keyboard view-tree walk; it
@@ -1445,6 +1491,8 @@ impl Platform for UIKitPlatform {
                         inView := view.convertRect_fromCoordinateSpace(onScreen, UIScreen.mainScreen().coordinateSpace());
                         top = inView.origin.y as f32;
                     }
+                    // One that fades out does so in its place.
+                    if layer.opacity() == 0.0 { top = viewH; }
                 }
             } else {
                 self.kbLayerOffset = 0.0;
@@ -1483,19 +1531,14 @@ impl Platform for UIKitPlatform {
         self.keyboardWillMove((endObj as *NSValue).CGRectValue(), dur, curve);
     }
 
-    // The keyboard moves to `frame`, in the screen's coordinates, over
-    // `dur` seconds on the animation curve `curve`: arms the spring from the
-    // current overlap toward `frame`. Curve 7 is the keyboard spring; any
-    // other curve, or a zero duration, leaves presentation sampling in
-    // charge.
+    // The keyboard is to move to `frame`, in the screen's coordinates, over
+    // `dur` seconds on the animation curve `curve`. Curve 7 is the keyboard
+    // spring, which `followKeyboardMove` starts; any other curve, or a zero
+    // duration, leaves presentation sampling in charge. UIKit tells of the
+    // same place more than once.
     keyboardWillMove :: (self: *UIKitPlatform, frame: CGRect, dur: f64, curve: i64) {
         view : *UIView = ---;
         if v := self.glView { view = v; } else { return; }
-        if curve != 7 or dur <= 0.001 {
-            self.kbSpring.active = false;
-            self.syncFrameRate();
-            return;
-        }
 
         end := frame;
         // The keyboard view's model frame is already parked at the end of
@@ -1513,48 +1556,95 @@ impl Platform for UIKitPlatform {
         viewH : f32 = bounds.size.height as f32;
         inView := view.convertRect_fromView(end, null);
         overlap : f32 = viewH - inView.origin.y as f32;
+        // The frame of a keyboard that is to fade out is empty, at the origin.
+        if end.size.height == 0.0 { overlap = 0.0; }
         if overlap < 0.0 { overlap = 0.0; }
         if overlap > viewH { overlap = viewH; }
 
-        from : f32 = self.kb.height + self.kb.offset;
-        v0 : f32 = 0.0;
-        insetFrom : f32 = self.safeBottom;
-        if self.kb.height > insetFrom { insetFrom = self.kb.height; }
-        if self.kbSpring.active {
-            t := CACurrentMediaTime() - self.kbSpring.start;
-            if t < 0.0 { t = 0.0; }
-            from = self.kbSpring.at(t);
-            v0 = self.kbSpring.velocityAt(t);
-            insetFrom = self.kbInset;
+        before := self.kbSpring;
+        if move := self.kbMove {
+            if move.to == overlap { return; }
+            before = move.before;
+        } else if before.active and before.to == overlap {
+            return;
         }
-        insetTo : f32 = overlap;
-        if insetTo < self.safeBottom { insetTo = self.safeBottom; }
-
-        // A small hop of a shown keyboard is the QuickType bar toggling:
-        // the field pins to the end height while the bar animates.
-        hop := overlap - from;
-        if hop < 0.0 { hop = 0.0 - hop; }
-        if !self.kbSpring.active and self.kb.height > 0.5 and hop <= 44.1 {
-            from = overlap;
-            v0 = 0.0;
+        if curve != 7 or dur <= 0.001 {
+            self.dropKeyboardMove();
+            self.syncFrameRate();
+            return;
         }
 
-        self.kbSpring = .{
-            active = true,
-            start = CACurrentMediaTime(),
-            duration = dur,
-            from = from,
-            to = overlap,
-            v0 = v0,
-            insetFrom = insetFrom,
-            insetTo = insetTo,
-        };
-        self.kbInset = insetFrom;
+        insetTo := math.max(overlap, self.safeBottom);
+        if !before.active {
+            at := self.kb.height + self.kb.offset;
+            before = KeyboardSpring.rest(at, math.max(self.kb.height, self.safeBottom));
+            // A small hop of a shown keyboard is the QuickType bar toggling:
+            // the field pins to the end height while the bar animates.
+            if self.kb.height > 0.5 and math.abs(overlap - at) <= 44.1 { before = KeyboardSpring.rest(overlap, insetTo); }
+        }
+        self.kbMove = .{ before = before, to = overlap, insetTo = insetTo, duration = dur, told = CACurrentMediaTime() };
         self.syncFrameRate();
 
         // A display this commit paints the first spring frame without
         // waiting for the next tick; a scene that is not active draws none.
         if self.gles == null and self.active { view.layer().setNeedsDisplay(); }
+    }
+
+    // Starts the spring of the move that UIKit told of with the keyboard's
+    // own. An animation that this frame's transaction commits starts about now.
+    // A keyboard that fades does so at the end of the move: iOS 26 gives its
+    // layer an animation of the position too, which moves nothing.
+    // Presentation sampling follows a keyboard whose layer has no animation of
+    // the move.
+    followKeyboardMove :: (self: *UIKitPlatform) {
+        move := self.kbMove ?? return;
+        found := self.keyboardAnimation("opacity", move.told);
+        fades := found != null;
+        if !fades { found = self.keyboardAnimation("position", move.told); }
+        if animation := found {
+            begin := animation.beginTime();
+            start := if begin == 0.0 then CACurrentMediaTime() else begin;
+            self.kbSpring = if fades then move.fade(start) else move.from(start);
+            if begin != 0.0 { self.kbMove = null; }
+            return;
+        }
+        move.missed += 1;
+        self.kbMove = move;
+        if move.missed == KB_MOVE_FRAMES { self.dropKeyboardMove(); }
+    }
+
+    // Presentation sampling follows the keyboard from here on.
+    dropKeyboardMove :: (self: *UIKitPlatform) {
+        self.kbMove = null;
+        self.kbSpring = .{};
+    }
+
+    // Whether the keyboard moves on its own, or is about to.
+    keyboardMoves :: (self: *UIKitPlatform) -> bool => self.kbMove != null or self.kbSpring.active;
+
+    // The animation of the `property` of the keyboard's layer that Core
+    // Animation started after `told`, or is to start. UIKit adds one for each
+    // move, over those that still run, under a key that begins with the
+    // property's name.
+    keyboardAnimation :: (self: *UIKitPlatform, property: string, told: f64) -> ?*CAAnimation {
+        kbView := self.keyboardView() ?? return null;
+        layer := kbView.layer();
+        keys := layer.animationKeys() ?? return null;
+        for i in 0..keys.count() {
+            key := keys.objectAtIndex(i as u64) as *NSString;
+            if !slice.startsWith(key.UTF8String()[0..], property) { continue; }
+            animation := layer.animationForKey(key) ?? continue;
+            begin := animation.beginTime();
+            if begin == 0.0 or begin >= told { return animation; }
+        }
+        null
+    }
+
+    // When what the frame commits shows, in media time. A device shows it at
+    // the display link's target. The simulator composites a commit as it comes.
+    frameTime :: (self: *UIKitPlatform) -> f64 {
+        inline if @host.isSimulator { return CACurrentMediaTime(); }
+        self.lastTargetTs
     }
 
     // UIWindowDidBecomeVisible: holds the window when it is the keyboard's.
@@ -1567,13 +1657,15 @@ impl Platform for UIKitPlatform {
         self.kbLayerOffset = 0.0;
     }
 
-    // UIWindowDidBecomeHidden: lets the keyboard's window go as it hides.
+    // UIWindowDidBecomeHidden: lets the keyboard's window go as it hides. iOS 26
+    // hides it as the keyboard starts to close, and the keys go with it.
     windowDidBecomeHidden :: (self: *UIKitPlatform, note: *NSNotification) {
         if kw := self.kbWindow {
             if note.object() == kw as *void {
                 kw.release();
                 self.kbWindow = null;
                 self.kbLayerOffset = 0.0;
+                self.dropKeyboardMove();
             }
         }
     }
@@ -2462,7 +2554,7 @@ impl Platform for UIKitPlatform {
     }
 
     // The scene entered the background. No touch, no dictation, no size
-    // transition and no keyboard spring continue across the background.
+    // transition and no move of the keyboard continue across the background.
     // Where the app is not in the background, as after a launch that did
     // not make the scene active, `.background` goes out here, in a frame
     // that runs now: the system can suspend the app once this returns.
@@ -2470,7 +2562,7 @@ impl Platform for UIKitPlatform {
         self.cancelAllTouches();
         self.stopDictation();
         self.dropSizeTransitions();
-        self.kbSpring = .{};
+        self.dropKeyboardMove();
         if self.inBackground { return; }
         self.inBackground = true;
         self.events.append(.background);
@@ -2499,7 +2591,7 @@ impl Platform for UIKitPlatform {
             self.appliedFrameRate = null;
         }
         self.dropSizeTransitions();
-        self.kbSpring = .{};
+        self.dropKeyboardMove();
         for slot in self.webSlots {
             slot.clip.removeFromSuperview();
             slot.clip.release();
