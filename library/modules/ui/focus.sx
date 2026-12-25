@@ -5,20 +5,33 @@
 // keep. The router holds one id, resolves it against the LATEST committed
 // snapshot, and hands that region the keys.
 //
-// Tab is the router's own key: it steps that order — backward under shift —
-// and reaches no region. From nothing it enters at the first region, so a root
-// nobody has pointed at can be walked into from the keyboard alone. A focused
-// region that takes Tab hears it as a key instead, and the keyboard alone does
-// not move the focus out of it.
+// A key goes from one to the next until one takes it:
 //
-// A request names an element rather than a position, so a build may focus the
-// element it is about to declare; the commit that follows is what validates it.
-// An element the committed build stopped declaring is no longer focused.
+// 1. the shortcuts of the focused view's own box;
+// 2. the focused view's own keys. One that text goes to takes each key that
+//    types, so typing never runs a shortcut of the page;
+// 3. the shortcuts of the boxes around it, from the inside out;
+// 4. the shortcuts of the other boxes, but not of those whose view takes the
+//    focus itself. Of two in each other the inner one is first. Two that stand
+//    side by side both leave the key: it does not say which is meant.
+//
+// A key that a shortcut takes types nothing.
+//
+// Tab that none took steps the traversal order, backward under shift. From
+// nothing it enters at the first region, so a root nobody has pointed at can
+// be walked into from the keyboard alone.
+//
+// A request names an element or a session rather than a position, so a build
+// may focus the view it is about to declare; the commit that follows is what
+// validates it. One that this commit does not declare leaves the focus where
+// it is. An element the committed build stopped declaring is no longer
+// focused.
 @import "modules/std.sx";
 @import "modules/ui/types.sx";
 @import "modules/ui/render.sx";
 @import "modules/ui/input.sx";
 @import "modules/ui/view.sx";
+@import "modules/ui/box.sx";
 @import "modules/ui/identity.sx";
 @import "modules/ui/frame.sx";
 
@@ -26,13 +39,13 @@
 Focusable :: @OpenVariant(View) {
     child: *View;
     id: ElementId = .{};
-    onKey: ?Closure(*KeyEvent) = null;
+    // Whether it took the key.
+    onKey: ?Closure(*KeyEvent) -> bool = null;
     onText: ?Closure(string) = null;
     onComposition: ?Closure(*CompositionEvent) = null;
     onDeleteBackward: ?Closure() = null;
     onDeleteForward: ?Closure() = null;
     keyboard: ?TextInputTraits = null;
-    takesTab: bool = false;
 
     fit :: (self: *Focusable, proposal: ProposedSize) -> Size {
         self.child.fit(proposal)
@@ -44,17 +57,24 @@ Focusable :: @OpenVariant(View) {
 
     render :: (self: *Focusable, rc: *RenderContext, frame: Frame) {
         rc.focusRegion(self.id.value, frame, self.onKey, self.onText, self.keyboard,
-            self.onComposition, self.onDeleteBackward, self.onDeleteForward, takesTab = self.takesTab);
+            self.onComposition, self.onDeleteBackward, self.onDeleteForward);
         self.child.render(rc, frame)
     }
 }
 
-// The one way a view takes the focus for keys and text of its own. The id is
-// minted at THIS call site.
-focusable :: (v: View, onKey: ?Closure(*KeyEvent) = null, onText: ?Closure(string) = null, keyboard: ?TextInputTraits = null, onComposition: ?Closure(*CompositionEvent) = null, onDeleteBackward: ?Closure() = null, onDeleteForward: ?Closure() = null, takesTab: bool = false, site: SiteId = siteOf(@caller)) -> View {
-    Focusable{ child = context.allocator.make(v), id = elementId(site), onKey = onKey, onText = onText,
+// The one way a view takes the focus for keys and text of its own. `onKey`
+// answers whether it took the key. The id is minted at THIS call site.
+focusable :: (v: View, onKey: ?Closure(*KeyEvent) -> bool = null, onText: ?Closure(string) = null, keyboard: ?TextInputTraits = null, onComposition: ?Closure(*CompositionEvent) = null, onDeleteBackward: ?Closure() = null, onDeleteForward: ?Closure() = null, site: SiteId = siteOf(@caller)) -> View {
+    id := elementId(site);
+    controlBox(Focusable{ child = context.allocator.make(v), id = id, onKey = onKey, onText = onText,
         onComposition = onComposition, onDeleteBackward = onDeleteBackward, onDeleteForward = onDeleteForward,
-        keyboard = keyboard, takesTab = takesTab }
+        keyboard = keyboard }, id.value)
+}
+
+// What a request for the focus names.
+private FocusTarget :: enum {
+    id: u64;
+    session: *TextInputSession;
 }
 
 // One id and the frame it resolves against: this router owns no allocation, so
@@ -63,6 +83,12 @@ FocusRouter :: struct {
     // The surface every resolution runs against; null until a frame commits.
     snap: *CommittedUiSnapshot = null;
     focused: ?u64 = null;
+    // The request that the committed frame does not declare. The next one does,
+    // or it goes.
+    wanted: ?FocusTarget = null;
+    // Whether a shortcut took the latest key, so that the text or the deletion
+    // the host makes of it goes nowhere.
+    taken: bool = false;
 
     init :: () -> FocusRouter => .{};
 
@@ -70,6 +96,13 @@ FocusRouter :: struct {
     // element that frame no longer declares.
     observe :: (self: *FocusRouter, snap: *CommittedUiSnapshot) {
         self.snap = snap;
+        if w := self.wanted {
+            self.wanted = null;
+            if at := self.declared(w) {
+                self.focused = snap.focusList.items[at].id;
+                snap.needsFrame = true;
+            }
+        }
         if id := self.focused {
             if self.indexOf(id) < 0 {
                 self.focused = null;
@@ -77,12 +110,31 @@ FocusRouter :: struct {
         }
     }
 
-    requestFocus :: (self: *FocusRouter, id: ElementId) {
-        self.focused = id.value;
+    requestFocus :: (self: *FocusRouter, id: ElementId) { self.request(.id(id.value)); }
+
+    // The field or the editor of `session`.
+    requestSession :: (self: *FocusRouter, session: *TextInputSession) { self.request(.session(session)); }
+
+    request :: (self: *FocusRouter, target: FocusTarget) {
+        self.wanted = null;
+        if at := self.declared(target) { self.focused = self.snap.focusList.items[at].id; } else { self.wanted = target; }
     }
 
     clearFocus :: (self: *FocusRouter) {
         self.focused = null;
+        self.wanted = null;
+    }
+
+    declared :: (self: *FocusRouter, target: FocusTarget) -> ?i64 {
+        if self.snap == null then return null;
+        for r, i in self.snap.focusList, 0.. {
+            found := match target {
+                case .id: |id| r.id == id;
+                case .session: |s| if own := r.session { own == s } else { false };
+            };
+            if found then return i;
+        }
+        null
     }
 
     indexOf :: (self: *FocusRouter, id: u64) -> i64 {
@@ -121,14 +173,6 @@ FocusRouter :: struct {
         null
     }
 
-    // Whether the focused region takes Tab.
-    takesTab :: (self: *FocusRouter) -> bool {
-        if r := self.current() {
-            return r.takesTab;
-        }
-        false
-    }
-
     focusNext :: (self: *FocusRouter) {
         self.step(1)
     }
@@ -156,25 +200,76 @@ FocusRouter :: struct {
         self.focused = self.snap.focusList.items[next].id;
     }
 
-    // Tab steps the traversal and stops there — it is consumed whether or not
-    // anything is focused, unless the focused region takes Tab. Every other
-    // key DOWN is what the focused region hears; an up is not a focus event.
-    // Text, composition and the delete intents ride their own channels, never
+    // Whether one took the key `k`, in the order that the head of this file
+    // gives.
+    press :: (self: *FocusRouter, k: KeyEvent) -> bool {
+        if self.snap == null then return false;
+        at : ?i64 = null;
+        own : ?u64 = null;
+        if r := self.current() {
+            own = r.id;
+            at = self.indexOf(r.id);
+            for b in self.snap.keyList {
+                if b.own == own { if a := b.find(k) { return self.run(a, k); } }
+            }
+            if h := r.onKey {
+                e := k;
+                if h(*e) then return true;
+            }
+            if r.typesFrom(k) then return true;
+        }
+        for b in self.snap.keyList {
+            if b.holds(at) and (own == null or b.own != own) { if a := b.find(k) { return self.run(a, k); } }
+        }
+        first : ?i64 = null;
+        found : ?*KeyAct = null;
+        for b, i in self.snap.keyList, 0.. {
+            if b.own != null or b.holds(at) then continue;
+            a := b.find(k) ?? continue;
+            if f := first {
+                if b.keysFrom > f then return false;
+            } else {
+                first = i;
+                found = a;
+            }
+        }
+        if a := found { return self.run(a, k); }
+        if k.logical != .tab then return false;
+        self.step(if k.header.modifiers.shift then -1 else 1);
+        true
+    }
+
+    run :: (self: *FocusRouter, a: *KeyAct, k: KeyEvent) -> bool {
+        self.taken = true;
+        if !k.repeat or a.repeats { a.act(); }
+        true
+    }
+
+    // Whether the key that the text or the deletion `ev` comes from is taken.
+    // One key makes one of them.
+    isTaken :: (self: *FocusRouter, ev: *InputEvent) -> bool {
+        match ev.* {
+            case .text: |_| {}
+            case .deleteBackward: |_| {}
+            case .deleteForward: |_| {}
+            else: return false;
+        }
+        was := self.taken;
+        self.taken = false;
+        was
+    }
+
+    // Whether a key DOWN was taken. An up is not a focus event. Text,
+    // composition and the delete intents ride their own channels, never
     // synthesized from keys.
-    dispatch :: (self: *FocusRouter, ev: *InputEvent) {
+    dispatch :: (self: *FocusRouter, ev: *InputEvent) -> bool {
+        if self.isTaken(ev) then return true;
         match ev.* {
             case .keyDown: |k| {
-                if k.logical == .tab and !self.takesTab() {
-                    self.step(if k.header.modifiers.shift then -1 else 1);
-                    return;
-                }
-                if r := self.current() {
-                    if h := r.onKey {
-                        e := k;
-                        h(*e)
-                    }
-                }
+                self.taken = false;
+                return self.press(k);
             }
+            case .keyUp: |_| { self.taken = false; }
             case .text: |t| {
                 if r := self.current() {
                     if h := r.onText {
@@ -206,6 +301,7 @@ FocusRouter :: struct {
             }
             else: {}
         }
+        false
     }
 }
 
@@ -219,4 +315,17 @@ isFocused :: (id: ElementId) -> bool {
         return f == id.value;
     }
     false
+}
+
+// Gives the focus to a view by its id, such as `ui.id("node", n)`, or to a
+// field or an editor by its session. Where neither the frame that shows nor the
+// next one has the view, nothing changes.
+focus :: (target: $T) {
+    inline if T == ElementId {
+        context.uiFocus.requestFocus(target);
+    } else if T == *TextInputSession {
+        context.uiFocus.requestSession(target);
+    } else {
+        @error("ui.focus takes the id of a view or the session of a field");
+    }
 }

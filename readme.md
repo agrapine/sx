@@ -728,6 +728,44 @@ The place in the source where a box gets its first handler names it, with how ma
 
 `.onPress` runs as the pointer goes down. The box is no button: it takes no focus and says nothing. It keeps the pointer from what lies under it, so a drag, a pinch or a turn of the wheel on a window moves nothing behind the window; the boxes around it still get them. A view in a box that takes the pointer itself comes first: a button in a row that takes taps, or in a window that takes presses, gets its own tap, and the box around it gets none.
 
+**UI shortcuts and focus** — `.onKey` gives a box a shortcut, and each one adds to those it has:
+
+```sx
+page()
+    .onKey(ui.command('k'), open_search)
+    .onKey(ui.command('k', shift = true), open_projects)
+    .onKey(ui.key(.char('?')), show_help);
+ui.textField(*find).onKey(ui.key(.down), next, repeats = true).onKey(ui.key(.enter), run);
+```
+
+`ui.command` is Command on a Mac and Control on the other systems, `ui.control` is Control on each, and `ui.key` is a key by its name or a sign by itself. `ui.key(.char('?'))` is the key that gives `?`, or Shift and `/`, as a US keyboard has it. A held key runs its handler once, and again for each repeat with `repeats = true`.
+
+A key goes from one to the next until one takes it: the shortcuts of the field or the button with the focus, the keys of the field itself, the boxes around it from the inside out, and then the other boxes of the page, wherever the focus is. A box with `.onTap` and a field have their shortcuts only while they have the focus. Where two boxes side by side have the same one, neither runs. While a field has the focus, a key that types goes to the field, so `j` can be a shortcut of the page and a letter in its search field. A key that a shortcut takes types nothing. Escape closes the top overlay where no view in it takes the key, and Tab moves the focus where none does.
+
+A `ui.Shortcut` is a value to keep and to compare, and JSON holds it as a text: `"cmd+shift+k"`, `"ctrl+pageup"`, `"cmd+,"`. An app keeps the ones its user can change in a struct of its own, and `.onKey` takes an optional, so null is a command without a shortcut:
+
+```sx
+Keys :: struct {
+    search: ?ui.Shortcut = ui.command('k');
+    newTask: ?ui.Shortcut = null;
+}
+keys := json.parse(Keys, text) catch |e| { match e { case .Refused: |why| show(why); else: {} } Keys{} };
+page().onKey(keys.search, open_search);
+ui.shortcutField(*keys.newTask);
+```
+
+A text that is no shortcut is `json.ParseError.Refused` with the reason: `"cmd+shft+k": 'shft' is no modifier; cmd, ctrl, alt, shift and meta are`. `cmd` in a text is what `ui.command` is, `shortcut.text()` writes the text, and `shortcut.label()` is how a menu shows it: `⇧⌘K`, or `Ctrl+Shift+K` elsewhere. `ui.shortcutField` records what its user presses while it has the focus. Backspace leaves no shortcut, and Escape and Tab leave the field.
+
+`ui.focus` gives the focus to a field by its session, or to a view by an id that the app names. A handler can open a view and focus it at once; where the next frame does not show the view, the focus stays where it is:
+
+```sx
+ui.focus(*find);
+card(n).onTap(open, id = ui.id("node", n.id));
+ui.focus(ui.id("node", n.id));
+```
+
+A view of its own that takes keys is `ui.focusable(v, onKey = …)`, whose handler answers whether it took the key.
+
 **UI room** — a build runs before the layout, so it does not know how much room a view gets. `ui.sized(build)` makes a view that takes whatever room there is, and runs its function for the size it gets:
 
 ```sx
