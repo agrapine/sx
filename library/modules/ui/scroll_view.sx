@@ -1,0 +1,347 @@
+// The UI library's scroll.
+//
+//     ui.scroll(*page, hold = .end) {
+//         ui.text("Work", 27, 600);
+//         ui.scroll(x = *shelf) { cards(); };
+//         ui.list(tasks, |t| t.id) { |t| task_row(t) };
+//     }
+//
+// A scroll moves what it holds along the axes that it names, each by a
+// `ScrollPosition` that the app keeps. It takes the room there is along those
+// axes, and along another one it is as long as what it holds. Views in a scroll
+// that names `y` stand under each other, and in one that names `x` alone beside
+// each other. They have the room that is left over where they need less than
+// there is, so a `ui.spacer()` before them moves them to the end.
+//
+// An input goes to the innermost scroll that moves along its way. Two axes in
+// one scroll move together. Along an axis where everything shows a scroll takes
+// no input, and leaves it to the one around it. A scroll clips nothing: that is
+// what `.clip()` does.
+//
+// A position is a row and a distance from it, not a number of points from the
+// start, so rows that come before it move nothing that shows. It is measured
+// from the edge of the scroll that `hold` names, which therefore takes the
+// content along when it moves, as the bottom one does over a keyboard; a finger
+// still moves the content exactly as far as it moves itself. While the content
+// lies at that edge it stays there, whatever comes: with `hold = .end` a chat
+// shows the message that arrives while its user is at the end, and stands still
+// under one who reads further up. Without rows a position is a distance from
+// the start.
+//
+// Two scrolls with one position move together, over the range of the longer
+// one.
+//
+// A field that gets the focus comes into sight, clear of what the system draws
+// over the viewport, a keyboard too, and stays there while the keyboard comes
+// or the field grows. Tab goes to what is out of sight too.
+//
+// The lists in a scroll build the rows that show. How long the others are is
+// supposed, and a scroll lays its content out again until each row that shows
+// is as long as it was supposed to be, so the first frame is right.
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/std/mem.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/render.sx";
+@import "modules/ui/input.sx";
+@import "modules/ui/scroll.sx";
+@import "modules/ui/view.sx";
+@import "modules/ui/sink.sx";
+@import "modules/ui/identity.sx";
+@import "modules/ui/state.sx";
+@import "modules/ui/containers.sx";
+@import "modules/ui/environment.sx";
+@import "modules/ui/focus.sx";
+@import "modules/ui/layout.sx";
+
+private pass :: @import "modules/ui/scroll_pass.sx";
+private ScrollPass :: pass.ScrollPass;
+private AxisSeen :: pass.AxisSeen;
+private Scrolling :: pass.Scrolling;
+private Window :: pass.Window;
+
+ScrollPosition :: pass.ScrollPosition;
+ScrollHold :: pass.ScrollHold;
+
+// What a scroll keeps at the place it is written.
+private ScrollSite :: struct {
+    y: AxisSeen = .{};
+    x: AxisSeen = .{};
+}
+
+// A size that a scroll answered in this frame.
+private Asked :: struct {
+    offer: ProposedSize;
+    size: Size;
+}
+
+// A scroll in one frame, which each copy of its view shares.
+private ScrollFrameState :: struct {
+    id: u64;
+    y: ?*ScrollPass = null;
+    x: ?*ScrollPass = null;
+    // The two of them that there are.
+    passes: List(*ScrollPass) = .{};
+    lengths: Lengths = .{};
+    scrolling: Scrolling = .{};
+    asked: List(Asked) = .{};
+    begun: bool = false;
+    bounds: Frame = Frame.zero();
+    // Where the content is laid out.
+    laid: Frame = Frame.zero();
+
+    begin :: (self: *ScrollFrameState) {
+        self.scrolling.within = context.uiScrolling;
+        if self.begun { return; }
+        self.begun = true;
+        self.scrolling.y = self.y;
+        self.scrolling.x = self.x;
+        if p := self.y { self.passes.append(p); }
+        if p := self.x { self.passes.append(p); }
+        for p in self.passes { p.begin(self.id); }
+    }
+
+    // Runs `work` for the content of the scroll.
+    inside :: (self: *ScrollFrameState, work: $F/() -> $R) -> R {
+        push .{ uiLengths = *self.lengths, uiScrolling = *self.scrolling, uiInRow = false } { return work(); }
+    }
+}
+
+Scroller :: @OpenVariant(View) {
+    content: *View;
+    frame: *ScrollFrameState;
+
+    // How long the content is. A list in it builds rows for that only where
+    // nothing bounds the scroll, and then no more than fill the viewport.
+    own :: (self: *Scroller, offer: ProposedSize) -> Size {
+        l := self.frame;
+        l.scrolling.reach = f32.inf;
+        if l.y != null { l.scrolling.reach = if offer.height == null then context.uiViewport.height else 0.0; }
+        if o := l.scrolling.within { l.scrolling.reach = math.min(l.scrolling.reach, o.reach); }
+        content := self.content;
+        inner := ProposedSize{ width = if l.x == null then offer.width else null, height = if l.y == null then offer.height else null };
+        l.inside(||_{ content, inner } -> Size { content.fit(inner) })
+    }
+
+    sizeFor :: (self: *Scroller, offer: ProposedSize) -> Size {
+        l := self.frame;
+        if l.y != null and l.x != null {
+            if w := offer.width { if h := offer.height { return .{ width = w, height = h }; } }
+        }
+        own := self.own(offer);
+        Size{
+            width = if l.x == null then own.width else offer.width ?? own.width,
+            height = if l.y == null then own.height else offer.height ?? own.height,
+        }
+    }
+
+    fit :: (self: *Scroller, proposal: ProposedSize) -> Size {
+        l := self.frame;
+        l.begin();
+        for a in l.asked { if a.offer == proposal { return a.size; } }
+        size := self.sizeFor(proposal);
+        l.asked.append(.{ offer = proposal, size = size });
+        size
+    }
+
+    layout :: (self: *Scroller, bounds: Frame) {
+        l := self.frame;
+        l.begin();
+        l.bounds = bounds;
+        free := context.uiFreeArea ?? bounds;
+        if p := l.y { p.lie(bounds.origin.y, bounds.maxY(), self.outer(.vertical), free.origin.y, free.maxY()); }
+        if p := l.x { p.lie(bounds.origin.x, bounds.maxX(), self.outer(.horizontal), free.origin.x, free.maxX()); }
+        self.settle();
+    }
+
+    // Where the content of the scroll around this one starts in the layout.
+    outer :: (self: *Scroller, axis: ScrollAxis) -> f64 {
+        o := self.frame.scrolling.within ?? return 0.0;
+        p := o.along(axis) ?? return 0.0;
+        p.from - p.start
+    }
+
+    // Lays the content out until each length in it is what the pass before took
+    // it for, and the scroll is where the content was laid out for.
+    settle :: (self: *Scroller) {
+        l := self.frame;
+        content := self.content;
+        room := ProposedSize.fixed(l.bounds.size.width, l.bounds.size.height);
+        while true {
+            at := l.lengths.at;
+            own := self.own(room);
+            l.laid = l.bounds;
+            if p := l.y {
+                p.content = own.height;
+                p.take(p.place());
+                l.laid.origin.y = (p.from - p.start) as f32;
+                l.laid.size.height = math.max(own.height, p.room);
+            }
+            if p := l.x {
+                p.content = own.width;
+                p.take(p.place());
+                l.laid.origin.x = (p.from - p.start) as f32;
+                l.laid.size.width = math.max(own.width, p.room);
+            }
+            self.show();
+            l.inside(||_{ content, l } { content.layout(l.laid); });
+            if l.lengths.at != at { continue; }
+            strays := false;
+            for p in l.passes { if p.strays(p.place()) { strays = true; } }
+            if !strays { break; }
+        }
+        for p in l.passes { p.share(); }
+        // What is around the scroll measures again only where its own size is
+        // another one.
+        changed := false;
+        for *a in l.asked {
+            size := self.sizeFor(a.offer);
+            if size != a.size { a.size = size; changed = true; }
+        }
+        if changed { if o := context.uiLengths { o.change(); } }
+    }
+
+    // What of the layout shows in the scroll and in those around it.
+    show :: (self: *Scroller) {
+        l := self.frame;
+        w := if o := l.scrolling.within { o.window } else { Window{} };
+        if p := l.y {
+            w.top = math.max(w.top, p.from);
+            w.bottom = math.min(w.bottom, p.from + p.room);
+        }
+        if p := l.x {
+            w.left = math.max(w.left, p.from);
+            w.right = math.min(w.right, p.from + p.room);
+        }
+        l.scrolling.window = w;
+    }
+
+    render :: (self: *Scroller, rc: *RenderContext, frame: Frame) {
+        l := self.frame;
+        content := self.content;
+        l.scrolling.within = context.uiScrolling;
+        if rc.unseen {
+            l.inside(||_{ content, l, rc } { content.render(rc, l.laid); });
+            return;
+        }
+        outdated := false;
+        for p in l.passes { if p.outdated() { outdated = true; } }
+        if outdated { self.settle(); }
+
+        from := rc.regionCounts();
+        self.declare(rc);
+        to := rc.regionCounts();
+        // What a clip around the scroll leaves nothing of takes no focus.
+        focuses := rc.focuses;
+        if rc.focusFrame(l.bounds) == null { rc.focuses = null; }
+        space := rc.space;
+        clips := rc.scrolledFrom;
+        box := rc.focusBox;
+        rc.space = self.pulled().within(space);
+        rc.scrolledFrom = rc.clipCount;
+        rc.focusBox = null;
+        for p in l.passes {
+            p.best = null;
+            p.focusRow = null;
+            p.base = rc.row.depth;
+        }
+        l.inside(||_{ content, l, rc } { content.render(rc, l.laid); });
+        for p in l.passes { p.finish(); }
+        if !self.look(rc, from.focuses, space) { rc.focusBox = box; }
+        rc.focuses = focuses;
+        rc.scrolledFrom = clips;
+        rc.space = space;
+        rc.endRegions(from, to);
+    }
+
+    // Where the content shows that the ends pull.
+    pulled :: (self: *Scroller) -> RenderSpace {
+        l := self.frame;
+        s := RenderSpace{};
+        if p := l.y {
+            pull := p.position.motion.pull();
+            s.scale.y = pull.scale;
+            s.origin.y = (p.from + pull.pivot) * (1.0 - pull.scale) + pull.shift;
+        }
+        if p := l.x {
+            pull := p.position.motion.pull();
+            s.scale.x = pull.scale;
+            s.origin.x = (p.from + pull.pivot) * (1.0 - pull.scale) + pull.shift;
+        }
+        s
+    }
+
+    // The scroll takes the input along each axis that the content moves on.
+    declare :: (self: *Scroller, rc: *RenderContext) {
+        l := self.frame;
+        y : ?*ScrollPosition = null;
+        x : ?*ScrollPosition = null;
+        if p := l.y { p.show(); if p.moves() { y = p.position; } }
+        if p := l.x { p.show(); if p.moves() { x = p.position; } }
+        act := mem.closure(|e: *ScrollInput|_{ y, x } {
+            if p := y { p.motion.handle(e.*); }
+            if p := x { p.motion.handle(e.*); }
+        });
+        if down := y {
+            if down.motion.needsFrame() { rc.requestFrame(); }
+            if across := x {
+                if across.motion.needsFrame() { rc.requestFrame(); }
+                rc.scrollRegion(l.id, l.bounds, null, *down.motion, act, down.shows, *across.motion, across.shows);
+            } else {
+                rc.scrollRegion(l.id, l.bounds, .vertical, *down.motion, act, down.shows);
+            }
+        } else if across := x {
+            if across.motion.needsFrame() { rc.requestFrame(); }
+            rc.scrollRegion(l.id, l.bounds, .horizontal, *across.motion, act, across.shows);
+        }
+    }
+
+    // Finds what has the focus in the content, among the focus regions from
+    // `from` on. The scroll around this one, whose coordinates are `space`,
+    // brings it into sight where it shows in this one. Whether it is here.
+    look :: (self: *Scroller, rc: *RenderContext, from: i64, space: RenderSpace) -> bool {
+        l := self.frame;
+        found : ?*FocusRegion = null;
+        if rc.focuses != null and context.uiFocus != null {
+            if id := context.uiFocus.focused {
+                for i in from..rc.focuses.len { if rc.focuses.items[i].id == id { found = *rc.focuses.items[i]; } }
+            }
+        }
+        r := found ?? {
+            for p in l.passes { p.seen.focus = null; }
+            return false;
+        };
+        box := rc.focusBox ?? r.frame;
+        // Of a field that is larger than the room, the caret has to show.
+        if s := r.session {
+            if (l.y != null and box.size.height > l.bounds.size.height) or (l.x != null and box.size.width > l.bounds.size.width) { box = s.caretFrame; }
+        }
+        f := rc.space.frameBack(box);
+        moves := false;
+        if p := l.y { moves = p.look(r.id, r.row, f.origin.y, f.maxY()); }
+        if p := l.x { moves = p.look(r.id, r.row, f.origin.x, f.maxX()) or moves; }
+        if moves { rc.requestFrame(); }
+        shown := space.frame(l.bounds);
+        w := math.min(box.size.width, shown.size.width);
+        h := math.min(box.size.height, shown.size.height);
+        if l.x != null { box = Frame.make(math.clamp(box.origin.x, shown.origin.x, shown.maxX() - w), box.origin.y, w, box.size.height); }
+        if l.y != null { box = Frame.make(box.origin.x, math.clamp(box.origin.y, shown.origin.y, shown.maxY() - h), box.size.width, h); }
+        rc.focusBox = box;
+        true
+    }
+}
+
+// Moves what `content` holds down by `y` and across by `x`. `hold` is the edge
+// that the position is measured from: that of `y`, and of `x` in a scroll
+// without `y`.
+scroll :: (y: ?*ScrollPosition = null, x: ?*ScrollPosition = null, hold: ScrollHold = .start, spacing: f32 = 0.0, site: SiteId = siteOf(@caller), content: $B/@BuildBlock(View)) -> View {
+    f := context.allocator.make(ScrollFrameState{ id = elementId(site).value });
+    seen := useState(ScrollSite, .{}, site).ptr;
+    if p := y { f.y = context.allocator.make(ScrollPass{ position = p, seen = *seen.y, axis = .vertical, hold = hold }); }
+    if p := x { f.x = context.allocator.make(ScrollPass{ position = p, seen = *seen.x, axis = .horizontal, hold = if y == null then hold else .start }); }
+    sink := Sink{};
+    content.run(*sink);
+    stack : View = VStack{ children = sink.children, spacing = spacing };
+    if y == null and x != null { stack = HStack{ children = sink.children, spacing = spacing, alignment = .top }; }
+    Scroller{ content = context.allocator.make(stack), frame = f }
+}

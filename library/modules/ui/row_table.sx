@@ -1,0 +1,188 @@
+// How long the rows of a list are, and where each starts.
+//
+// A list keeps it from frame to frame. A row that was built once has the
+// length that it had then, and one that was not is supposed to be as long as
+// the others are on average.
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+
+// What a row is supposed to be long before a list knows any.
+private FIRST_GUESS :: 44.0;
+// The average moves the rows that are not known once it is this far off.
+private GUESS_SLOP :: 0.5;
+
+RowTable :: struct {
+    keys: List(u64);
+    lens: List(?f32);
+    // How wide a row is on its own, where a list was asked for that.
+    widths: List(f32);
+    // Where each row starts from the first one's start, and where the last one
+    // ends. They hold for the lengths as of `settle`.
+    tops: List(f64);
+    guess: f32 = FIRST_GUESS;
+    spacing: f32 = 0.0;
+    // Of the rows that are known.
+    sum: f64 = 0.0;
+    known: i64 = 0;
+    stale: bool = true;
+    // Where the list started in its scroll at the last layout.
+    at: f64 = 0.0;
+
+    init :: (gpa: Allocator) -> RowTable =>
+        .{ keys = .{ allocator = gpa }, lens = .{ allocator = gpa }, widths = .{ allocator = gpa }, tops = .{ allocator = gpa } };
+
+    deinit :: (self: *RowTable) {
+        self.keys.deinit();
+        self.lens.deinit();
+        self.widths.deinit();
+        self.tops.deinit();
+    }
+
+    count :: (self: *RowTable) -> i64 @get => self.keys.len;
+
+    // How long all rows are.
+    whole :: (self: *RowTable) -> f64 => self.tops.items[self.keys.len];
+
+    long :: (self: *RowTable, i: i64) -> f32 => self.lens.items[i] ?? self.guess;
+
+    // The width of the widest row that is known.
+    widest :: (self: *RowTable) -> f32 {
+        w : f32 = 0.0;
+        for x in self.widths { w = math.max(w, x); }
+        w
+    }
+
+    find :: (self: *RowTable, key: u64) -> ?i64 {
+        for k, i in self.keys, 0.. { if k == key { return i; } }
+        null
+    }
+
+    // The row that lies at `y`, with the gap after it: the first one for a
+    // place before them all, and the last one for one after them. There is one.
+    rowAt :: (self: *RowTable, y: f64) -> i64 {
+        lo := 0;
+        hi := self.keys.len - 1;
+        while lo < hi {
+            mid := (lo + hi + 1) / 2;
+            if self.tops.items[mid] <= y { lo = mid; } else { hi = mid - 1; }
+        }
+        lo
+    }
+
+    // Row `i` came to the length `long`. Whether that is news.
+    note :: (self: *RowTable, i: i64, long: f32) -> bool {
+        if was := self.lens.items[i] {
+            if was == long { return false; }
+            self.sum -= was;
+        } else {
+            self.known += 1;
+        }
+        self.sum += long;
+        self.lens.items[i] = long;
+        self.stale = true;
+        true
+    }
+
+    // Takes the `count` rows of this frame, of which the first `same` are those of
+    // the last one. Each row that was there keeps its length. The answer is what
+    // the rows were before, where they changed.
+    sync :: (self: *RowTable, count: i64, same: i64, keyOf: Closure(i64) -> u64, spacing: f32) -> ?RowChange {
+        if spacing != self.spacing { self.spacing = spacing; self.stale = true; }
+        change : ?RowChange = null;
+        if same < count or count != self.keys.len { change = self.take(count, keyOf, same); }
+        if self.known > 0 {
+            guess := (self.sum / self.known) as f32;
+            if math.abs(guess - self.guess) > GUESS_SLOP { self.guess = guess; self.stale = true; }
+        }
+        self.settle();
+        change
+    }
+
+    take :: (self: *RowTable, count: i64, keyOf: Closure(i64) -> u64, same: i64) -> ?RowChange {
+        self.stale = true;
+        was := self.keys.len;
+        if was == 0 {
+            self.keys.ensureCapacity(count);
+            self.lens.ensureCapacity(count);
+            self.widths.ensureCapacity(count);
+            for i in 0..count {
+                self.keys.append(keyOf(i));
+                self.lens.append(null);
+                self.widths.append(0.0);
+            }
+            return null;
+        }
+        change := RowChange{ rows = self, keys = context.allocator.clone(self.keys.items), tops = context.allocator.clone(self.tops.items) };
+        lens := context.allocator.clone(self.lens.items);
+        widths := context.allocator.clone(self.widths.items);
+        // How many rows up to the end are those of the last frame, and where the
+        // rows between the two stretches were.
+        tail := 0;
+        while tail < math.min(count, was) - same and keyOf(count - 1 - tail) == change.keys[was - 1 - tail] { tail += 1; }
+        between := HashMap(u64, i64){};
+        defer between.deinit();
+        for i in same..was - tail { between.put(change.keys[i], i); }
+        self.keys.len = same;
+        self.lens.len = same;
+        self.widths.len = same;
+        for i in same..count {
+            key := keyOf(i);
+            from := if i >= count - tail then i - count + was else between.get(key);
+            self.keys.append(key);
+            self.lens.append(if at := from { lens[at] } else { null });
+            self.widths.append(if at := from { widths[at] } else { 0.0 });
+        }
+        self.sum = 0.0;
+        self.known = 0;
+        for long in self.lens { if x := long { self.sum += x; self.known += 1; } }
+        change
+    }
+
+    // Places the rows by the lengths that are known now.
+    settle :: (self: *RowTable) {
+        if !self.stale { return; }
+        self.stale = false;
+        n := self.keys.len;
+        self.tops.ensureCapacity(n + 1);
+        self.tops.len = n + 1;
+        y : f64 = 0.0;
+        for i in 0..n {
+            self.tops.items[i] = y;
+            y += self.long(i);
+            if i + 1 < n { y += self.spacing; }
+        }
+        self.tops.items[n] = y;
+    }
+}
+
+// The rows that a list had before its rows changed to those of `rows`.
+RowChange :: struct {
+    rows: *RowTable;
+    keys: []u64;
+    tops: []f64;
+    // The rows of now, filled where one is looked for that went.
+    now: HashMap(u64, i64) = .{};
+
+    // For a row that went: the nearest one after it that is still there, else
+    // the nearest one before it, and how far after it that one lay. A `row` of
+    // null is of a list that has none of its rows left.
+    heir :: (self: *RowChange, key: u64) -> ?RowHeir {
+        if self.rows.find(key) != null { return null; }
+        at : ?i64 = null;
+        for k, i in self.keys, 0.. { if k == key { at = i; } }
+        i := at ?? return null;
+        if self.now.len == 0 { for k, n in self.rows.keys, 0.. { self.now.put(k, n); } }
+        j := i + 1;
+        while j < self.keys.len { if self.now.contains(self.keys[j]) { return self.heirAt(i, j); } j += 1; }
+        j = i - 1;
+        while j >= 0 { if self.now.contains(self.keys[j]) { return self.heirAt(i, j); } j -= 1; }
+        RowHeir{ row = null, moved = -self.tops[i] }
+    }
+
+    heirAt :: (self: *RowChange, i: i64, j: i64) -> RowHeir => .{ row = self.keys[j], moved = self.tops[j] - self.tops[i] };
+}
+
+RowHeir :: struct {
+    row: ?u64;
+    moved: f64;
+}

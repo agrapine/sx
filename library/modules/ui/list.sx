@@ -1,337 +1,438 @@
-// The UI library's virtualized list.
+// The UI library's list.
 //
-// `lazyList(state, count, key, build)` is the VIEW of a `ListState` the app
-// owns, the way a field is the view of a session. Rows are built where the
-// list learns its viewport — in `layout` — and only the rows that intersect
-// it, on the frame arena, each under its item's key so its ids and state
-// follow the item. The list keeps the context it was built under and lays out
-// under it, so a row is built in the environment of its list.
+//     ui.list(tasks, |t| t.id, spacing = 8) { |t| task_row(t) }
 //
-// The position is an anchor: the index of one row and the pixels from that
-// row's start edge to the viewport's start edge. Scrolling moves the offset;
-// layout normalizes it back into the anchor row — forward past rows the
-// viewport has left, backward into rows it has entered — and clamps at both
-// ends, so the position always reads within bounds. Content space runs from
-// item 0; a reversed list lays it from the bottom edge up, so item 0 at
-// offset 0 is the newest message at the bottom and a prepend leaves a
-// scrolled-up reader where they were.
+// A list is rows under each other, each as wide as the list, and nothing more:
+// what moves it is the `ui.scroll` around it, with whatever else that holds.
+// Outside of a scroll that moves down it builds every row, and in one it builds
+// the rows that show, wherever it is in the scroll and however many scrolls and
+// other lists are between the two.
 //
-// A row in the window is measured every frame, so its cached height is
-// current; a row outside it is estimated from the cache, else from
-// `estimatedRowHeight`.
+// `key` names each row by a number or a text that no other row of the list has.
+// The ids and the state in a row, the position of a scroll and the ends of a
+// selection go by the key, so they stay with the row wherever it moves. A row
+// is built in the context and under the key of the place that the list is
+// written at. As with any view its state goes with it, once it does not show;
+// but the row that holds what has the focus stays built out of sight.
 //
-// The offset moves by the list's `ScrollMotion`: a drag, a fling and the
-// pull past an end are its, and the list says where its ends are by
-// measuring the rows that lead to them.
-//
-// The rows are laid from the list's start edge, the bottom one of a reversed
-// list, so they go with it as it moves, as the bottom edge does over a
-// keyboard. A finger moves them as far as it moves itself, whether the edge
-// goes with it or not. An edge that draws back carries no row of a list that a
-// finger holds or that coasts, up to the point where the first row meets it.
-// One that presses in carries them all, so the first row stays in sight.
+// Tab goes on to the rows that are not built: the list builds them one after
+// another from the side that Tab comes from until one takes the focus. After
+// `SEEK_ROWS` that take none it passes over the others. A selection runs on
+// through rows that are not built, and a copy of it builds them.
 @import "modules/std.sx";
+@import "modules/std/math.sx";
 @import "modules/std/mem.sx";
+@import "modules/std/source_site.sx";
 @import "modules/ui/types.sx";
 @import "modules/ui/render.sx";
 @import "modules/ui/view.sx";
 @import "modules/ui/identity.sx";
-@import "modules/ui/loop.sx";
-@import "modules/ui/pointer.sx";
-@import "modules/ui/scroll.sx";
+@import "modules/ui/state.sx";
+@import "modules/ui/focus.sx";
+@import "modules/ui/selection.sx";
+@import "modules/ui/layout.sx";
+@import "modules/ui/late.sx";
+@import "modules/ui/row_table.sx";
+@import "modules/ui/scroll_pass.sx";
 
-private ESTIMATED_ROW_HEIGHT :: 44.0;
-// The last row that ends this close to the end of the viewport shows its edge.
-private EDGE_SLOP :: 0.5;
+// What the memory for a row that is built for its text alone starts with.
+private ROW_BYTES :: 8192;
 
-ListState :: struct {
-    anchor: i64 = 0;
-    reversed: bool = false;
-    estimatedRowHeight: f32 = ESTIMATED_ROW_HEIGHT;
-    // The offset from the anchor row, and how it moves.
-    motion: ScrollMotion = .{};
-    // Where the start edge stood at the last layout, along the list's axis,
-    // which goes up the screen in a reversed list.
-    edge: ?f32 = null;
-    // Measured heights by item key, at `heightsWidth`.
-    heights: HashMap(u64, f32) = .{};
-    heightsWidth: f32 = 0.0;
-    // The window the last layout built: `first`..`last` inclusive, and how
-    // many rows that layout built.
-    first: i64 = 0;
-    last: i64 = -1;
-    built: i64 = 0;
-    // How many rows the list had at the last layout.
-    laid: i64 = 0;
-
-    init :: (gpa: Allocator, reversed: bool = false) -> ListState => .{ heights = .{ allocator = gpa }, reversed = reversed };
-
-    deinit :: (self: *ListState) {
-        self.heights.deinit()
-    }
-
-    // Moves the content along the list's axis: a positive amount brings
-    // later rows in. An end stops it.
-    scrollBy :: (self: *ListState, dy: f32) {
-        self.motion.offset += dy;
-    }
-
-    // Down the screen is toward earlier rows, but in a reversed list toward
-    // later ones.
-    handle :: (self: *ListState, event: ScrollInput) {
-        e := event;
-        if self.reversed { e.delta = e.delta.scale(-1.0); }
-        self.motion.handle(e);
-    }
-
-    // The index space changed: rows inserted at or before the anchor push it
-    // along, so the same item stays anchored — unless the reader sits at the
-    // very start, who stays at the start and sees what arrived there.
-    inserted :: (self: *ListState, at: i64, n: i64) {
-        if self.anchor == 0 and self.motion.offset == 0.0 { return; }
-        if at <= self.anchor { self.anchor += n; }
-    }
-
-    // Rows removed before the anchor pull it back; removing the anchor row
-    // itself anchors what took its index.
-    removed :: (self: *ListState, at: i64, n: i64) {
-        if at + n <= self.anchor {
-            self.anchor -= n;
-        } else if at <= self.anchor {
-            self.anchor = at;
-            self.motion.offset = 0.0;
-        }
-    }
-
-    cachedHeight :: (self: *ListState, key: u64) -> f32 {
-        self.heights.get(key) ?? self.estimatedRowHeight
-    }
-}
-
+// A row that this frame built.
 private Row :: struct {
     index: i64;
-    view: View;
-    height: f32;
-    frame: Frame;
+    late: *Late;
+    lengths: Lengths = .{};
+    // How large it is at each width that it was asked for.
+    sizes: List(RowSize) = .{};
+    // Where it was laid out, as of `laidAt`.
+    frame: ?Frame = null;
+    laidAt: i64 = 0;
+    // Whether it shows in this frame. One that does not is there for the focus.
+    shows: bool = false;
+
+    inside :: (self: *Row, work: $F/() -> $R) -> R {
+        push .{ uiLengths = *self.lengths, uiInRow = true } { return work(); }
+    }
 }
 
-LazyList :: @OpenVariant(View) {
-    state: *ListState;
+// The size of a row in a list `width` wide, and the lengths that held as it was
+// measured.
+private RowSize :: struct {
+    width: ?f32;
+    size: Size;
+    at: i64;
+}
+
+// A list in one frame, which each copy of its view shares.
+private RowsInFrame :: struct {
+    id: u64;
     count: i64;
-    key: Closure(i64) -> u64;
+    keyOf: Closure(i64) -> u64;
+    // How many rows from the first one on have these keys.
+    alike: Closure([]u64) -> i64;
     build: Closure(i64) -> View;
-    id: ElementId = .{};
+    spacing: f32;
     env: *Context;
-    // The rows this frame built, in index order; those with a frame are the
-    // window.
-    rows: List(Row) = .{};
-    shows: ScrollShows = .{};
+    table: *RowTable;
+    // In the order of the list.
+    rows: List(*Row) = .{};
+    synced: bool = false;
+    // Whether the list was asked how wide it is on its own.
+    free: bool = false;
+    // Where the first row starts in the layout, and the left edge and the width
+    // of all.
+    first: f64 = 0.0;
+    left: f32 = 0.0;
+    width: f32 = 0.0;
+    // The row that holds what has the focus.
+    kept: ?i64 = null;
+}
 
-    // A list fills what it is offered.
-    fit :: (self: *LazyList, proposal: ProposedSize) -> Size {
-        Size{ width = proposal.width ?? 0.0, height = proposal.height ?? 0.0 }
+RowList :: @OpenVariant(View) {
+    frame: *RowsInFrame;
+
+    // Where nothing bounds the list, the rows as far as the scroll around it
+    // looks answer for themselves, and the others with the length that the list
+    // takes them for.
+    fit :: (self: *RowList, proposal: ProposedSize) -> Size {
+        l := self.frame;
+        self.sync();
+        width := proposal.bounded().width;
+        if width == null { l.free = true; }
+        reach := if s := context.uiScrolling { s.reach } else { f32.inf };
+        // In a row, where the list is shows only in the layout.
+        if !context.uiInRow { if s := context.uiScrolling { if p := s.along(.vertical) { p.report(l.id, l.table, l.table.at); } } }
+        if reach == 0.0 { return Size{ width = proposal.width ?? l.table.widest(), height = l.table.whole() as f32 }; }
+        wide : f32 = 0.0;
+        y : f64 = 0.0;
+        for i in 0..l.count {
+            if y >= reach { y += l.table.whole() - l.table.tops.items[i]; break; }
+            s := self.sizeOf(self.row(i), width);
+            wide = math.max(wide, s.width);
+            y += s.height;
+            if i + 1 < l.count { y += l.spacing; }
+        }
+        Size{ width = proposal.width ?? wide, height = y as f32 }
     }
 
-    // Builds row `i` under its key and measures it at the list's width; a row
-    // already built this frame is answered from `rows`.
-    measure :: (self: *LazyList, i: i64, width: f32) -> f32 {
-        for r in self.rows {
-            if r.index == i { return r.height; }
-        }
-        k := self.key(i);
-        prev := context.uiIdentity.enterKey(k);
-        v := self.build(i);
-        context.uiIdentity.leaveKey(prev);
-        h := v.fit(ProposedSize{ width = width, height = null }).height;
-        self.state.heights.put(k, h);
-        self.state.built += 1;
-        // Rows arrive in index order from every walk that builds them.
-        at := self.rows.len;
-        while at > 0 and self.rows.items[at - 1].index > i { at -= 1; }
-        self.rows.insert(at, Row{ index = i, view = v, height = h, frame = Frame.zero() });
-        h
+    // Takes the rows of the frame, once. A mark, the ends of the selection and
+    // what has the focus go to the row nearest to theirs where that is gone.
+    sync :: (self: *RowList) {
+        l := self.frame;
+        if l.synced { return; }
+        l.synced = true;
+        alike := l.alike;
+        change := l.table.sync(l.count, alike(l.table.keys.items), l.keyOf, l.spacing) ?? return;
+        if s := context.uiScrolling { if p := s.along(.vertical) { p.rekey(l.id, *change); } }
+        if context.uiSelection != null { context.uiSelection.rekey(l.id, *change); }
     }
 
-    // The height of a row the window does not reach.
-    estimate :: (self: *LazyList, i: i64) -> f32 {
-        for r in self.rows {
-            if r.index == i { return r.height; }
+    // The row at `i`, built at the first call of a frame.
+    row :: (self: *RowList, i: i64) -> *Row {
+        l := self.frame;
+        lo := 0;
+        hi := l.rows.len;
+        while lo < hi {
+            mid := (lo + hi) / 2;
+            if l.rows.items[mid].index < i { lo = mid + 1; } else { hi = mid; }
         }
-        self.state.cachedHeight(self.key(i))
+        if lo < l.rows.len { if l.rows.items[lo].index == i { return l.rows.items[lo]; } }
+        r := self.make(i);
+        r.lengths.within = context.uiLengths;
+        l.rows.insert(lo, r);
+        r
     }
 
-    layout :: (self: *LazyList, bounds: Frame) {
-        push self.env.* { self.arrange(bounds); }
+    // Builds the row at `i`. While the list draws, a length in a row that it
+    // builds then is no news to what is around the list.
+    make :: (self: *RowList, i: i64) -> *Row {
+        l := self.frame;
+        hasher := source_site.Hasher{ state = l.id };
+        hasher.writeU64Le(l.table.keys.items[i]);
+        build := l.build;
+        context.allocator.make(Row{ index = i, late = Late.build(l.env, hasher.state, ||_{ build, i } -> View { build(i) }) })
     }
 
-    arrange :: (self: *LazyList, bounds: Frame) {
-        st := self.state;
-        m := *st.motion;
-        w := bounds.size.width;
-        h := bounds.size.height;
-        self.rows.len = 0;
-        st.built = 0;
-        if w != st.heightsWidth {
-            st.heights.clear();
-            st.heightsWidth = w;
+    sizeOf :: (self: *RowList, r: *Row, width: ?f32) -> Size {
+        for *s in r.sizes {
+            if s.width != width { continue; }
+            if s.at != r.lengths.at { s.size = self.ask(r, width); s.at = r.lengths.at; }
+            return s.size;
         }
-        if context.uiInput != null and !context.uiInput.scrolledLast(self.id.value) { m.stop(); }
-        shrunk := self.count < st.laid;
-        st.laid = self.count;
-        edge := if st.reversed then -bounds.maxY() else bounds.origin.y;
-        carried := if was := st.edge { was - edge } else { 0.0 };
-        st.edge = edge;
-        self.shows = .{ start = true, end = true };
-        if self.count == 0 {
-            st.anchor = 0;
-            m.stop();
-            m.offset = 0.0;
-            st.first = 0;
-            st.last = -1;
-            return;
-        }
-        if st.anchor >= self.count {
-            st.anchor = self.count - 1;
-            m.offset = 0.0;
-        }
-        if st.anchor < 0 { st.anchor = 0; }
-        carried -= m.spend(carried);
-        stays := carried > 0.0 and (m.held or m.moving());
-        if stays { m.offset -= carried; }
-        // An end that the rows that went, or the edge, drew back past the
-        // position pulls nothing.
-        if shrunk or stays { _ = self.normalize(w, h); }
-        ends := ListEnds{ list = self, w = w, h = h };
-        m.move(context.uiFrameNs, *ends, h, context.uiReduceMotion);
+        size := self.ask(r, width);
+        r.sizes.append(.{ width = width, size = size, at = r.lengths.at });
+        size
+    }
 
-        // The rows the viewport reaches within bounds, framed where the pull
-        // shows them.
-        pull := m.pull();
-        y := -m.offset;
-        i := st.anchor;
-        st.first = st.anchor;
-        st.last = st.anchor - 1;
-        while y < h and i < self.count {
-            rh := self.measure(i, w);
-            at := pull.place(y);
-            tall := rh * pull.scale;
-            top := if st.reversed then bounds.maxY() - (at + tall) else bounds.origin.y + at;
-            for *r in self.rows {
-                if r.index == i {
-                    r.frame = Frame.make(bounds.origin.x, top, w, tall);
-                    r.view.layout(r.frame);
+    ask :: (self: *RowList, r: *Row, width: ?f32) -> Size {
+        late := r.late;
+        r.inside(||_{ late, width } -> Size { late.fit(ProposedSize{ width = width, height = null }) })
+    }
+
+    // Whether the row is another size in this layout than the list took it for.
+    measure :: (self: *RowList, r: *Row) -> bool {
+        l := self.frame;
+        news := false;
+        if l.free {
+            own := self.sizeOf(r, null).width;
+            news = l.table.widths.items[r.index] != own;
+            l.table.widths.items[r.index] = own;
+        }
+        l.table.note(r.index, self.sizeOf(r, l.width).height) or news
+    }
+
+    layout :: (self: *RowList, bounds: Frame) {
+        l := self.frame;
+        self.sync();
+        l.left = bounds.origin.x;
+        l.width = bounds.size.width;
+        l.first = bounds.origin.y;
+        w := Window{};
+        fromEnd := false;
+        if s := context.uiScrolling {
+            w = s.window;
+            if p := s.along(.vertical) {
+                l.table.at = p.placeOf(bounds.origin.y, l.table.at);
+                p.report(l.id, l.table, l.table.at);
+                if y := p.firstRow(l.id, l.table) { l.first = y; }
+                fromEnd = p.hold == .end;
+            }
+        }
+        for r in l.rows { r.shows = false; }
+        seen := l.count > 0 and bounds.origin.x < w.right and bounds.maxX() > w.left
+            and l.first < w.bottom and l.first + l.table.whole() > w.top;
+        news := false;
+        if seen { news = if fromEnd then self.buildUp(w) else self.buildDown(w); }
+        l.kept = self.focused();
+        if i := l.kept { news = self.measure(self.row(i)) or news; }
+        if news {
+            l.table.settle();
+            // The list told what is around it other lengths, so the scroll lays
+            // its content out again. Where nothing bounds it, it told these.
+            if w.bottom < f32.inf {
+                if n := context.uiLengths { n.change(); }
+                return;
+            }
+        }
+        for r in l.rows {
+            f := self.frameOf(r);
+            r.shows = seen and f.maxY() > w.top and f.origin.y < w.bottom;
+            if r.shows or l.kept == r.index { self.place(r, f); }
+        }
+    }
+
+    // Builds the rows from the one at the top of the window on down to its
+    // bottom. Whether one is another length than the list took it for.
+    buildDown :: (self: *RowList, w: Window) -> bool {
+        l := self.frame;
+        i := l.table.rowAt(w.top - l.first);
+        y := l.first + l.table.tops.items[i];
+        news := false;
+        while i < l.count and y < w.bottom {
+            news = self.measure(self.row(i)) or news;
+            y += l.table.long(i) + l.spacing;
+            i += 1;
+        }
+        news
+    }
+
+    // The same from the one at the bottom of the window on up to its top.
+    buildUp :: (self: *RowList, w: Window) -> bool {
+        l := self.frame;
+        i := l.table.rowAt(w.bottom - l.first);
+        y := l.first + l.table.tops.items[i] + l.table.long(i);
+        news := false;
+        while i >= 0 and y > w.top {
+            news = self.measure(self.row(i)) or news;
+            y -= l.table.long(i) + l.spacing;
+            i -= 1;
+        }
+        news
+    }
+
+    frameOf :: (self: *RowList, r: *Row) -> Frame {
+        l := self.frame;
+        Frame.make(l.left, (l.first + l.table.tops.items[r.index]) as f32, l.width, l.table.long(r.index))
+    }
+
+    place :: (self: *RowList, r: *Row, f: Frame) {
+        if r.frame == f and r.laidAt == r.lengths.at { return; }
+        r.frame = f;
+        r.laidAt = r.lengths.at;
+        late := r.late;
+        r.inside(||_{ late, f } { late.layout(f); });
+    }
+
+    // The index of the row that holds what has the focus.
+    focused :: (self: *RowList) -> ?i64 {
+        if context.uiFocus == null { return null; }
+        key := context.uiFocus.row.keyIn(self.frame.id) ?? return null;
+        self.frame.table.find(key)
+    }
+
+    render :: (self: *RowList, rc: *RenderContext, frame: Frame) {
+        l := self.frame;
+        around := rc.row;
+        pass : ?*ScrollPass = null;
+        if !rc.unseen { if s := context.uiScrolling { pass = s.along(.vertical); } }
+        // Where the first row starts in the content of the scroll, and whether
+        // no other row of it is around the list.
+        top : f64 = 0.0;
+        outermost := false;
+        if p := pass {
+            top = l.table.at;
+            outermost = around.depth == p.base;
+            p.offer(l.id, around, l.table, top);
+        }
+        place := if sel := rc.selection { sel.place } else { 0 };
+        // The first row whose focus regions, and whose texts, are still to come.
+        next := 0;
+        text := 0;
+        for r in l.rows {
+            if !r.shows and l.kept != r.index { continue; }
+            self.gap(rc, next, r.index - 1);
+            next = r.index + 1;
+            r.late.show();
+            starts := top + l.table.tops.items[r.index];
+            if !r.shows {
+                if outermost { pass?!.focusRow = starts; }
+                self.renderUnseen(rc, r, null);
+                continue;
+            }
+            self.passTexts(rc, text, r.index - 1);
+            text = r.index + 1;
+            if outermost { pass?!.outermost = starts; }
+            from := if rc.focuses != null then rc.focuses.len else 0;
+            if sel := rc.selection { sel.place = 0; }
+            rc.row = around.into(.{ list = l.id, key = l.table.keys.items[r.index] });
+            late := r.late;
+            f := r.frame?!;
+            r.inside(||_{ late, rc, f } { late.render(rc, f); });
+            rc.row = around;
+            if outermost and rc.focuses != null and context.uiFocus != null {
+                if id := context.uiFocus.focused {
+                    for i in from..rc.focuses.len { if rc.focuses.items[i].id == id { pass?!.focusRow = starts; } }
                 }
             }
-            st.last = i;
-            y += rh;
-            i += 1;
         }
-        first := st.anchor == 0 and m.offset <= 0.0;
-        last := i == self.count and y <= h + EDGE_SLOP;
-        self.shows = if st.reversed then .{ start = last, end = first } else .{ start = first, end = last };
+        self.gap(rc, next, l.count - 1);
+        self.passTexts(rc, text, l.count - 1);
+        if sel := rc.selection { sel.place = place; }
     }
 
-    // Brings the offset into the anchor row and the position within bounds:
-    // forward, rows the viewport has left are estimated; backward, a row the
-    // viewport has entered is measured; and content shorter than the
-    // viewport past the anchor pulls the window back so the last row ends at
-    // the viewport's end. Answers how far past an end the position stood,
-    // negative before the first row.
-    normalize :: (self: *LazyList, w: f32, h: f32) -> f32 {
-        st := self.state;
-        while st.anchor + 1 < self.count and st.motion.offset >= self.estimate(st.anchor) {
-            st.motion.offset -= self.estimate(st.anchor);
-            st.anchor += 1;
-        }
-        excess := self.pullBack();
-        y := -st.motion.offset;
-        i := st.anchor;
-        while y < h and i < self.count {
-            y += self.measure(i, w);
-            i += 1;
-        }
-        if y < h {
-            st.motion.offset -= h - y;
-            excess += h - y + self.pullBack();
-        }
-        excess
+    // Declares what in the row takes the focus. `seek` is that of a Tab which
+    // looks for it there.
+    renderUnseen :: (self: *RowList, rc: *RenderContext, r: *Row, seek: ?*FocusSeek) {
+        l := self.frame;
+        u := rc.unseenHere();
+        u.row = rc.row.into(.{ list = l.id, key = l.table.keys.items[r.index] });
+        u.seek = seek;
+        late := r.late;
+        f := r.frame?!;
+        r.inside(||_{ late, u = *u, f } { late.render(u, f); });
     }
 
-    // A negative offset steps the anchor back into the row above, whose
-    // height is measured; the first row clamps at zero, and answers by how
-    // much.
-    pullBack :: (self: *LazyList) -> f32 {
-        st := self.state;
-        while st.motion.offset < 0.0 {
-            if st.anchor == 0 {
-                excess := st.motion.offset;
-                st.motion.offset = 0.0;
-                return excess;
-            }
-            st.anchor -= 1;
-            st.motion.offset += self.measure(st.anchor, st.heightsWidth);
-        }
-        0.0
-    }
-
-    // The offset from the anchor row at which the content travelling toward
-    // later rows, or back toward earlier ones, meets the end; none when that
-    // end lies further than `reach`. The rows on the way are built, as the
-    // travel brings them in.
-    end :: (self: *LazyList, forward: bool, reach: f32, w: f32, h: f32) -> ?f32 {
-        st := self.state;
-        if forward {
-            last := -h;
-            i := st.anchor;
-            while i < self.count {
-                last += self.measure(i, w);
-                if last - st.motion.offset > reach { return null; }
-                i += 1;
-            }
-            return if last > st.motion.offset then last else st.motion.offset;
-        }
-        first : f32 = 0.0;
-        i := st.anchor;
-        while i > 0 {
-            if st.motion.offset - first > reach { return null; }
-            i -= 1;
-            first -= self.measure(i, w);
-        }
-        if st.motion.offset - first > reach { return null; }
-        first
-    }
-
-    // The scroll region is declared before the rows, so a row's own regions
-    // win the points they cover; the rows draw under the list's clip.
-    render :: (self: *LazyList, rc: *RenderContext, frame: Frame) {
-        st := self.state;
-        rc.scrollRegion(self.id.value, frame, .vertical, *st.motion, mem.closure(|e: *ScrollInput|_{ st } { st.handle(e.*) }), self.shows);
-        if st.motion.needsFrame() { rc.requestFrame(); }
-        rc.pushClip(frame);
-        for *r in self.rows {
-            if r.index >= st.first and r.index <= st.last {
-                r.view.render(rc, r.frame);
+    // The rows from `first` to `last` are not built. Where a Tab goes on into
+    // them they are built from its side, up to the first one that takes the
+    // focus.
+    gap :: (self: *RowList, rc: *RenderContext, first: i64, last: i64) {
+        if first > last or rc.focuses == null or rc.gaps == null { return; }
+        l := self.frame;
+        seek := rc.seek;
+        if seek == null and context.uiFocus != null { seek = context.uiFocus.seekIn(l.id, first, last); }
+        if s := seek {
+            i := if s.back then last else first;
+            while i >= first and i <= last and s.left > 0 {
+                s.left -= 1;
+                at := rc.focuses.len;
+                gaps := rc.gaps.len;
+                r := self.make(i);
+                _ = self.measure(r);
+                self.place(r, self.frameOf(r));
+                self.renderUnseen(rc, r, s);
+                if rc.focuses.len > at {
+                    r.late.show();
+                    if i > first { rc.gaps.insert(gaps, .{ at = at, list = l.id, first = first, last = i - 1 }); }
+                    if i < last { rc.gaps.append(.{ at = rc.focuses.len, list = l.id, first = i + 1, last = last }); }
+                    return;
+                }
+                rc.gaps.len = gaps;
+                i += if s.back then -1 else 1;
             }
         }
-        rc.popClip();
+        rc.gaps.append(.{ at = rc.focuses.len, list = l.id, first = first, last = last });
+    }
+
+    // The texts of the rows from `first` to `last` do not draw. The selection
+    // passes them, and a copy of it reads the ones that it holds.
+    passTexts :: (self: *RowList, rc: *RenderContext, first: i64, last: i64) {
+        sel := rc.selection ?? return;
+        ends := sel.ends ?? return;
+        if first > last { return; }
+        a := self.endIn(ends.anchor, first, last);
+        b := self.endIn(ends.focus, first, last);
+        if sel.taking == null or (!sel.open and a == null and b == null) {
+            sel.pass(a, b);
+            return;
+        }
+        i := if sel.open then first else math.min(a ?? last, b ?? last);
+        to := last;
+        if a != null and b != null { to = math.max(a, b); } else if sel.open { to = a ?? b ?? last; }
+        while i <= to { self.read(rc, sel, i); i += 1; }
+    }
+
+    // The row of the end `end`, where it is one from `first` to `last`.
+    endIn :: (self: *RowList, end: SelectionPoint, first: i64, last: i64) -> ?i64 {
+        match end {
+            case .at: |p| {
+                key := p.row.keyIn(self.frame.id) ?? return null;
+                i := self.frame.table.find(key) ?? return null;
+                return if i >= first and i <= last then i else null;
+            }
+            else: return null;
+        }
+    }
+
+    // Builds the row at `i` for the texts in it.
+    read :: (self: *RowList, rc: *RenderContext, sel: *SelectionScope, i: i64) {
+        l := self.frame;
+        memory := mem.LocalArena.init(ROW_BYTES, context.uiState.gpa);
+        defer memory.deinit();
+        push .{ allocator = memory } {
+            r := self.make(i);
+            _ = self.measure(r);
+            self.place(r, self.frameOf(r));
+            u := rc.unseenHere();
+            u.focuses = null;
+            u.keys = null;
+            u.gaps = null;
+            u.selection = sel;
+            u.row = rc.row.into(.{ list = l.id, key = l.table.keys.items[i] });
+            sel.place = 0;
+            late := r.late;
+            f := r.frame?!;
+            r.inside(||_{ late, u = *u, f } { late.render(u, f); });
+        }
     }
 }
 
-// The ends of a list's offset, found by measuring the rows that lead to
-// them at the list's width `w` in a viewport `h` long.
-private ListEnds :: struct {
-    list: *LazyList;
-    w: f32;
-    h: f32;
-}
-
-impl ScrollEnds for ListEnds {
-    bound :: (self: *ListEnds, motion: *ScrollMotion) -> f32 => self.list.normalize(self.w, self.h);
-
-    meet :: (self: *ListEnds, motion: *ScrollMotion, forward: bool, reach: f32) -> ?f32 => self.list.end(forward, reach, self.w, self.h);
-}
-
-// The one way a state becomes a list. The id is minted at THIS call site.
-lazyList :: (state: *ListState, count: i64, key: $K/(i64) -> u64, build: $F/(i64) -> View, site: SiteId = siteOf(@caller)) -> View {
-    LazyList{ state = state, count = count, key = mem.closure(key), build = mem.closure(build), id = elementId(site), env = context.allocator.make(context) }
+// The rows that `build` makes of `rows`, with `spacing` between them. `key`
+// gives the number or the text that names a row.
+list :: (rows: []$T, key: $G/(T) -> $K, spacing: f32 = 0.0, site: SiteId = siteOf(@caller), build: $F/(T) -> View) -> View {
+    RowList{ frame = context.allocator.make(RowsInFrame{
+        id = elementId(site).value,
+        count = rows.len,
+        keyOf = mem.closure(|i: i64|_{ rows, key } -> u64 { rowKey(key(rows[i])) }),
+        alike = mem.closure(|keys: []u64|_{ rows, key } -> i64 {
+            n := 0;
+            most := math.min(keys.len, rows.len);
+            while n < most and rowKey(key(rows[n])) == keys[n] { n += 1; }
+            n
+        }),
+        build = mem.closure(|i: i64|_{ rows, build } -> View { build(rows[i]) }),
+        spacing = spacing,
+        env = context.allocator.make(context),
+        table = useOwned(RowTable, |gpa: Allocator| RowTable.init(gpa), site),
+    }) }
 }

@@ -536,31 +536,50 @@ RegionCounts :: struct {
     drops: i64 = 0;
 }
 
-// Where an end of a selection lies: the text, by its place among the texts
-// of its selection area in the order they were declared, and the byte of
-// that text.
-SelectionPoint :: struct {
-    text: i64 = 0;
-    byte: i64 = 0;
+// A byte of a text of a selection area. The text is named by its place among
+// the texts that its row declares, or that the area declares outside of lists,
+// so it is the same text wherever the row lies and whether or not it is built.
+TextPoint :: struct {
+    row: RowPath = .{};
+    text: i64;
+    byte: i64;
+}
 
-    before :: (self: SelectionPoint, other: SelectionPoint) -> bool =>
-        self.text < other.text or (self.text == other.text and self.byte < other.byte);
+// Where an end of a selection lies.
+SelectionPoint :: enum {
+    // Before all that the area holds, and after it.
+    first;
+    last;
+    at: TextPoint;
+}
 
-    same :: (self: SelectionPoint, other: SelectionPoint) -> bool =>
-        self.text == other.text and self.byte == other.byte;
+samePlace :: (a: SelectionPoint, b: SelectionPoint) -> bool {
+    match a {
+        case .first: b == .first;
+        case .last: b == .last;
+        case .at: |p| match b {
+            case .at: |q| p.text == q.text and p.byte == q.byte and p.row.same(q.row);
+            else: false;
+        };
+    }
+}
+
+// The byte of the text at `place` of `row`, `len` long, where `p` lies in that
+// text.
+private byteIn :: (p: SelectionPoint, row: RowPath, place: i64, len: i64) -> ?i64 {
+    match p {
+        case .at: |t| if t.text == place and t.row.same(row) then math.min(t.byte, len) else null;
+        else: null;
+    }
 }
 
 // The two ends of a selection: the `anchor` stays where it began, and the
 // `focus` follows what moves it. Either can come first in the text.
 SelectionEnds :: struct {
-    anchor: SelectionPoint = .{};
-    focus: SelectionPoint = .{};
+    anchor: SelectionPoint;
+    focus: SelectionPoint;
 
-    start :: (self: SelectionEnds) -> SelectionPoint => if self.focus.before(self.anchor) then self.focus else self.anchor;
-
-    end :: (self: SelectionEnds) -> SelectionPoint => if self.focus.before(self.anchor) then self.anchor else self.focus;
-
-    empty :: (self: SelectionEnds) -> bool => self.anchor.same(self.focus);
+    empty :: (self: SelectionEnds) -> bool => samePlace(self.anchor, self.focus);
 }
 
 SelectPhase :: enum {
@@ -602,11 +621,13 @@ SelectRegion :: struct {
 }
 
 // A text a selection runs through, declared by the text view that draws it
-// in a selection area, in reading order. Laid out from `runs` in
-// `direction` at the width of `frame`, it is the paragraph the view draws.
-// The frame is in the coordinates `space`.
+// in a selection area, in reading order, at its `place` among the texts of its
+// row. Laid out from `runs` in `flow` at the width of `frame`, it is the
+// paragraph the view draws. The frame is in the coordinates `space`.
 SelectableText :: struct {
     area: u64;
+    row: RowPath = .{};
+    place: i64;
     frame: Frame;
     space: RenderSpace = .{};
     text: string;
@@ -614,21 +635,130 @@ SelectableText :: struct {
     flow: TextFlow;
 }
 
+// The caret of an end of a selection, in the root's points, and whether the
+// cluster it draws by runs right to left.
+EndCaret :: struct {
+    frame: Frame;
+    rtl: bool;
+}
+
+// The bytes from `lo` to `hi` of a text that are selected, and where the ends
+// lie in it.
+SelectedPart :: struct {
+    lo: i64 = 0;
+    hi: i64 = 0;
+    anchor: ?i64 = null;
+    focus: ?i64 = null;
+    // Whether the selection reaches the text.
+    reached: bool = false;
+}
+
 // What a selection area hands the texts it holds while they render: its id,
-// its selection, if it holds one, and the tint of the selected text. The
-// texts count themselves and write back where the selection's ends draw,
-// whether the cluster each end's caret draws by runs right to left, and the
-// box that holds the tint where it shows, in the root's points.
+// its selection, if it holds one, and the tint of the selected text. The texts
+// come in reading order, and each says where it stands to the ends; a list says
+// it for the rows that it did not build. They write back where the ends draw
+// and the box that holds the tint where it shows, in the root's points.
 SelectionScope :: struct {
     area: u64;
     ends: ?SelectionEnds = null;
     tint: Paint;
-    count: i64 = 0;
-    anchorCaret: ?Frame = null;
-    focusCaret: ?Frame = null;
-    anchorRtl: bool = false;
-    focusRtl: bool = false;
+    // The place of the next text among those of the row in force.
+    place: i64 = 0;
+    // Whether one of the ends came, and the other not yet.
+    open: bool = false;
+    anchorMet: bool = false;
+    focusMet: bool = false;
+    focusFirst: bool = false;
+    // Whether all of the area so far is selected.
+    whole: bool = true;
+    // Where the selected text goes, joined by line breaks, and how many texts
+    // of it went there.
+    taking: ?*StringBuilder = null;
+    taken: i64 = 0;
+    anchorCaret: ?EndCaret = null;
+    focusCaret: ?EndCaret = null;
+    // The start of the first text and the end of the last one, where nothing
+    // that is not built comes before the one or after the other.
+    firstCaret: ?EndCaret = null;
+    lastCaret: ?EndCaret = null;
+    began: bool = false;
     bounds: ?Frame = null;
+
+    of :: (area: u64, tint: Paint, ends: ?SelectionEnds) -> SelectionScope {
+        s := SelectionScope{ area = area, ends = ends, tint = tint };
+        if e := ends {
+            if e.anchor == .first { s.meet(false); }
+            if e.focus == .first { s.meet(true); }
+        }
+        s
+    }
+
+    // The reading came to an end of the selection.
+    meet :: (self: *SelectionScope, focus: bool) {
+        if !self.anchorMet and !self.focusMet { self.focusFirst = focus; }
+        if focus { self.focusMet = true; } else { self.anchorMet = true; }
+        self.open = self.anchorMet != self.focusMet;
+    }
+
+    // The reading comes to the text at `place` of `row`, `len` long.
+    read :: (self: *SelectionScope, row: RowPath, place: i64, len: i64) -> SelectedPart {
+        ends := self.ends ?? return .{};
+        was := self.open;
+        p := SelectedPart{ anchor = byteIn(ends.anchor, row, place, len), focus = byteIn(ends.focus, row, place, len) };
+        p.reached = was or p.anchor != null or p.focus != null;
+        if a := p.anchor {
+            if f := p.focus {
+                self.meet(f < a);
+                self.meet(f >= a);
+                p.lo = math.min(a, f);
+                p.hi = math.max(a, f);
+            } else {
+                self.meet(false);
+                if was { p.hi = a; } else { p.lo = a; p.hi = len; }
+            }
+        } else if f := p.focus {
+            self.meet(true);
+            if was { p.hi = f; } else { p.lo = f; p.hi = len; }
+        } else if was {
+            p.hi = len;
+        }
+        if p.lo > 0 or p.hi < len { self.whole = false; }
+        p
+    }
+
+    // The reading passes rows that are not built. The ends lie in the ones at
+    // `anchor` and `focus` of them.
+    pass :: (self: *SelectionScope, anchor: ?i64, focus: ?i64) {
+        self.began = true;
+        self.lastCaret = null;
+        if anchor != null or focus != null or !self.open { self.whole = false; }
+        if a := anchor {
+            if f := focus {
+                self.meet(f < a);
+                self.meet(f >= a);
+            } else {
+                self.meet(false);
+            }
+        } else if focus != null {
+            self.meet(true);
+        }
+    }
+
+    // The area ends.
+    finish :: (self: *SelectionScope) {
+        e := self.ends ?? return;
+        if e.anchor == .first { self.anchorCaret = self.firstCaret; }
+        if e.focus == .first { self.focusCaret = self.firstCaret; }
+        if e.anchor == .last { self.meet(false); self.anchorCaret = self.lastCaret; }
+        if e.focus == .last { self.meet(true); self.focusCaret = self.lastCaret; }
+    }
+
+    take :: (self: *SelectionScope, text: string) {
+        out := self.taking ?? return;
+        if self.taken > 0 { out.write("\n"); }
+        out.write(text);
+        self.taken += 1;
+    }
 }
 
 // The frame of a view an overlay is placed against.
@@ -739,6 +869,20 @@ RenderContext :: struct {
     webs: *List(WebRegion) = null;
     // The selection area the texts drawn now are in.
     selection: ?*SelectionScope = null;
+    // The rows that what draws now is in.
+    row: RowPath = .{};
+    // Rows that are not built, among the focus regions.
+    gaps: *List(FocusGap) = null;
+    // How many clips were in force where the innermost scroll began, null
+    // outside of one, and for each clip pushed since the box that those leave.
+    scrolledFrom: ?i64 = null;
+    insides: [CLIP_STACK]Frame = @default;
+    // Nothing that draws now shows.
+    unseen: bool = false;
+    // The Tab that looks for what takes the focus in what draws now.
+    seek: ?*FocusSeek = null;
+    // Where what has the focus shows in the scrolls that hold it, in the scene.
+    focusBox: ?Frame = null;
     // The texts drawn now change size from frame to frame, as while an
     // animation scales them: their nodes are `scaling`.
     scalingText: bool = false;
@@ -762,6 +906,33 @@ RenderContext :: struct {
         f := placed.intersection(self.clips[self.clipCount - 1]);
         if f.size.width <= 0.0 or f.size.height <= 0.0 { return null; }
         f
+    }
+
+    // `frame` in the scene, for what takes the focus. A clip bounds it as it
+    // bounds a region, but for one that a scroll can bring it out of.
+    focusFrame :: (self: *RenderContext, frame: Frame) -> ?Frame {
+        from := self.scrolledFrom ?? return self.bounded(frame);
+        placed := self.space.frame(frame);
+        if self.clipCount == from { return placed; }
+        f := placed.intersection(self.insides[self.clipCount - 1]);
+        if f.size.width <= 0.0 or f.size.height <= 0.0 { return null; }
+        f
+    }
+
+    // A context for what does not show: it draws nothing, and declares nothing
+    // but what takes the focus and its shortcuts.
+    unseenHere :: (self: *RenderContext) -> RenderContext {
+        rc := RenderContext.init(context.allocator.make(RenderTree{}));
+        rc.focuses = self.focuses;
+        rc.keys = self.keys;
+        rc.gaps = self.gaps;
+        rc.frameNs = self.frameNs;
+        rc.reduceMotion = self.reduceMotion;
+        rc.space = self.space;
+        rc.row = self.row;
+        rc.scrolledFrom = 0;
+        rc.unseen = true;
+        rc
     }
 
     hitRegion :: (self: *RenderContext, id: u64, frame: Frame, policy: ?Closure(Point) -> HitPolicy = null, onTap: ?Closure() = null, onPress: ?Closure() = null) {
@@ -804,10 +975,10 @@ RenderContext :: struct {
 
     focusRegion :: (self: *RenderContext, id: u64, frame: Frame, onKey: ?Closure(*KeyEvent) -> bool = null, onText: ?Closure(string) = null, keyboard: ?TextInputTraits = null, onComposition: ?Closure(*CompositionEvent) = null, onDeleteBackward: ?Closure() = null, onDeleteForward: ?Closure() = null, session: ?*TextInputSession = null, breaksLines: bool = false) {
         if self.focuses == null { return; }
-        if f := self.bounded(frame) {
+        if f := self.focusFrame(frame) {
             self.focuses.append(.{ id = id, frame = f, onKey = onKey, onText = onText,
                 onComposition = onComposition, onDeleteBackward = onDeleteBackward,
-                onDeleteForward = onDeleteForward, keyboard = keyboard, session = session, breaksLines = breaksLines });
+                onDeleteForward = onDeleteForward, keyboard = keyboard, session = session, breaksLines = breaksLines, row = self.row });
         }
     }
 
@@ -821,13 +992,14 @@ RenderContext :: struct {
     // `motion` is the motion that `onScroll` hands its input to, and none for
     // a region whose content never moves on its own. A press that stops it
     // does nothing to the content, which is what is declared up to the end of
-    // the next clip. `shows` tells which edges of the content are in sight.
-    scrollRegion :: (self: *RenderContext, id: u64, frame: Frame, axis: ?ScrollAxis, motion: ?*ScrollMotion, onScroll: ?Closure(*ScrollInput) = null, shows: ScrollShows = .{}) {
+    // the next clip. `shows` tells which edges of the content are in sight. A
+    // region of both axes has a second motion, `across`.
+    scrollRegion :: (self: *RenderContext, id: u64, frame: Frame, axis: ?ScrollAxis, motion: ?*ScrollMotion, onScroll: ?Closure(*ScrollInput) = null, shows: ScrollShows = .{}, across: ?*ScrollMotion = null, showsAcross: ScrollShows = .{}) {
         if self.scrolls == null { return; }
         if f := self.bounded(frame) {
             self.scrolls.append(.{
-                id = id, frame = f, space = self.space, axis = axis, motion = motion, onScroll = onScroll, clips = self.clipCount,
-                shows = shows,
+                id = id, frame = f, space = self.space, axis = axis, motion = motion, across = across, onScroll = onScroll, clips = self.clipCount,
+                shows = shows, showsAcross = showsAcross,
                 pansBefore = if self.pans != null then self.pans.len else 0,
                 hitsWithin = if motion == null then self.hitCount() else null,
             });
@@ -940,27 +1112,21 @@ RenderContext :: struct {
     // holds behind its glyphs. Outside a selection area it does nothing.
     selectable :: (self: *RenderContext, frame: Frame, para: *Paragraph, text: string, runs: []TextRun, flow: TextFlow) {
         sel := self.selection ?? return;
-        k := sel.count;
-        sel.count += 1;
+        place := sel.place;
+        sel.place += 1;
         if self.selectables != null {
-            self.selectables.append(.{ area = sel.area, frame = frame, space = self.space, text = text, runs = runs, flow = flow });
+            self.selectables.append(.{ area = sel.area, row = self.row, place = place, frame = frame, space = self.space, text = text, runs = runs, flow = flow });
         }
-        ends := sel.ends ?? return;
-        if ends.anchor.text == k {
-            sel.anchorCaret = self.space.frame(caretIn(frame, para, ends.anchor.byte));
-            sel.anchorRtl = para.rtlBeside(math.min(ends.anchor.byte, para.text.len));
-        }
-        if ends.focus.text == k {
-            sel.focusCaret = self.space.frame(caretIn(frame, para, ends.focus.byte));
-            sel.focusRtl = para.rtlBeside(math.min(ends.focus.byte, para.text.len));
-        }
-        start := ends.start();
-        end := ends.end();
-        if k < start.text or k > end.text { return; }
-        lo := if k == start.text then math.min(start.byte, text.len) else 0;
-        hi := if k == end.text then math.min(end.byte, text.len) else text.len;
-        if lo >= hi { return; }
-        boxes := para.spanBoxes(lo, hi);
+        if sel.ends == null { return; }
+        if !sel.began { sel.firstCaret = self.endCaret(frame, para, 0); }
+        sel.began = true;
+        sel.lastCaret = self.endCaret(frame, para, text.len);
+        part := sel.read(self.row, place, text.len);
+        if part.reached { sel.take(text[part.lo..part.hi]); }
+        if byte := part.anchor { sel.anchorCaret = self.endCaret(frame, para, byte); }
+        if byte := part.focus { sel.focusCaret = self.endCaret(frame, para, byte); }
+        if self.unseen or part.lo >= part.hi { return; }
+        boxes := para.spanBoxes(part.lo, part.hi);
         for b in boxes {
             box := Frame.make(frame.origin.x + b.origin.x, frame.origin.y + b.origin.y, b.size.width, b.size.height);
             self.addRect(box, sel.tint);
@@ -972,6 +1138,9 @@ RenderContext :: struct {
         }
         boxes.deinit();
     }
+
+    endCaret :: (self: *RenderContext, frame: Frame, para: *Paragraph, byte: i64) -> EndCaret =>
+        .{ frame = self.space.frame(caretIn(frame, para, byte)), rtl = para.rtlBeside(math.min(byte, para.text.len)) };
 
     // What the view over `frame` says, and the id of the hit region it acts
     // through. A `by` runs here, so only while the spoken list is filled.
@@ -1505,6 +1674,9 @@ RenderContext :: struct {
     cutTo :: (self: *RenderContext, frame: Frame) {
         process.assert(self.clipCount < CLIP_STACK, "clips nest deeper than CLIP_STACK");
         self.clips[self.clipCount] = if self.clipCount > 0 then frame.intersection(self.clips[self.clipCount - 1]) else frame;
+        if from := self.scrolledFrom {
+            self.insides[self.clipCount] = if self.clipCount > from then frame.intersection(self.insides[self.clipCount - 1]) else frame;
+        }
         self.clipCount += 1;
     }
 

@@ -1,0 +1,581 @@
+// Where a scroll is along an axis, from frame to frame and in the passes of one
+// frame.
+//
+// A `ScrollPosition` keeps a mark, the start of a row or an end of the content,
+// and how far the held edge of the scroll lies past it. A frame can lay its
+// content out more than once, as rows that it builds turn out another length than
+// they were supposed to have. Each pass places the scroll by what is known by
+// then: the lists in it say where the mark is, and the motion that the frame
+// began with moves on from there. Once the frame drew, the row nearest to the held
+// edge is the mark of the next one.
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/render.sx";
+@import "modules/ui/scroll.sx";
+@import "modules/ui/identity.sx";
+@import "modules/ui/environment.sx";
+@import "modules/ui/layout.sx";
+@import "modules/ui/loop.sx";
+@import "modules/ui/pointer.sx";
+@import "modules/ui/row_table.sx";
+
+// An edge of the content that lies this close to that of the scroll shows.
+private EDGE_SLOP :: 0.5;
+// Within this, two places are the same.
+private PLACE_SLOP :: 0.05;
+
+// Which edge of a scroll its position is measured from.
+ScrollHold :: enum {
+    // The top or the left one.
+    start;
+    // The bottom or the right one.
+    end;
+}
+
+// What a position is measured from.
+private ScrollMark :: enum {
+    // The start and the end of the content.
+    start;
+    end;
+    // The start of a row.
+    row: RowMark;
+    // The end of the last row of a list.
+    after: RowMark;
+}
+
+// A place in the list `list`: that of its row that `path` ends with, or its end,
+// where `path` is the rows around the list. The row of `path` at `base` is the
+// outermost one in the scroll, and the place lies `into` it.
+private RowMark :: struct {
+    list: u64;
+    path: RowPath;
+    base: i64;
+    into: f64 = 0.0;
+}
+
+// A mark that a frame found, `at` in the content.
+private MarkAt :: struct {
+    mark: ScrollMark;
+    at: f64;
+}
+
+// The mark of the next frame, which lies `back` before the one of this frame.
+private MarkMove :: struct {
+    mark: ScrollMark;
+    back: f64;
+}
+
+// A stretch of the content.
+private Stretch :: struct {
+    lo: f64;
+    hi: f64;
+}
+
+// What a scroll is to bring into sight in the next frame.
+private ScrollWant :: enum {
+    start;
+    end;
+    // The row of this key.
+    row: u64;
+    band: Band;
+}
+
+// A stretch of the content from `lo` to `hi`, or of a row.
+private Band :: struct {
+    row: ?RowName = null;
+    lo: f64;
+    hi: f64;
+}
+
+// Where a scroll is along one axis. The app keeps it, and one that starts out
+// as `.{}` is at the edge that its scroll holds.
+ScrollPosition :: struct {
+    // How it moves. `edge`, `deceleration` and `wheelStep` are the app's to set.
+    // `offset` is how far the held edge of the scroll lies past the mark.
+    motion: ScrollMotion = .{};
+    // Which ends of the content showed in the last frame.
+    shows: ScrollShows = .{ start = true, end = true };
+    // How much of the content lay before what the last frame showed, and how much
+    // after it. Rows that were never built count with a length that is supposed.
+    at: f64 = 0.0;
+    after: f64 = 0.0;
+
+    private mark: ?ScrollMark = null;
+    // The edge that the offset is measured from.
+    private hold: ?ScrollHold = null;
+    private want: ?ScrollWant = null;
+    // The frame it was last laid out in, by the scroll `mover`.
+    private turn: ?i64 = null;
+    private mover: ?u64 = null;
+    // The motion and the place before that frame moved it.
+    private was: ScrollMotion = .{};
+    private wasAt: f64 = 0.0;
+    // Where the last frame left the offset, and whether the app moved it since.
+    private left: f32 = 0.0;
+    private sent: bool = false;
+    private next: ?MarkMove = null;
+    // The longest range of the other scrolls that share it, in the last frame
+    // and so far in this one.
+    private others: f64 = 0.0;
+    private othersNow: f64 = 0.0;
+    // How far past the end of the content a field was brought clear of what
+    // covers the scroll.
+    private over: f64 = 0.0;
+
+    // Brings the row of `key`, a number or a text, into sight in the next frame,
+    // clear of what the system draws over the scroll. A row that shows in full
+    // moves nothing, and neither does a key that no list has then.
+    reveal :: (self: *ScrollPosition, key: $K) { self.want = .row(rowKey(key)); }
+
+    toStart :: (self: *ScrollPosition) { self.want = .start; }
+
+    toEnd :: (self: *ScrollPosition) { self.want = .end; }
+
+    // Moves the content on by `d` points toward its end. An end stops it.
+    scrollBy :: (self: *ScrollPosition, d: f32) { self.motion.offset += d; }
+}
+
+// The key of a row, of the number or the text that the app gives.
+rowKey :: (key: $K) -> u64 {
+    inline if K == string { return id("row", key).value; } else { return key as u64; }
+}
+
+// What of a layout shows: the stretch along each axis, in the coordinates of
+// the layout.
+Window :: struct {
+    left: f32 = -f32.inf;
+    right: f32 = f32.inf;
+    top: f32 = -f32.inf;
+    bottom: f32 = f32.inf;
+}
+
+// A scroll around what lays out.
+Scrolling :: struct {
+    within: ?*Scrolling = null;
+    y: ?*ScrollPass = null;
+    x: ?*ScrollPass = null;
+    window: Window = .{};
+    // How far down a list builds its rows to tell how long it is. The others it
+    // supposes.
+    reach: f32 = f32.inf;
+
+    // The innermost scroll that moves along `axis`, from this one outward.
+    along :: (self: *Scrolling, axis: ScrollAxis) -> ?*ScrollPass {
+        it : ?*Scrolling = self;
+        while s := it {
+            if p := if axis == .vertical then s.y else s.x { return p; }
+            it = s.within;
+        }
+        null
+    }
+}
+
+@context.extend uiScrolling: ?*Scrolling = null;
+
+// Where a scroll was laid out along an axis, and what had the focus in it.
+AxisSeen :: struct {
+    // The edges, from the start of the content that the scroll is in, and what
+    // the system covered at each.
+    edges: ?Stretch = null;
+    near: f32 = 0.0;
+    far: f32 = 0.0;
+    focus: ?FocusSeen = null;
+}
+
+private FocusSeen :: struct {
+    id: u64;
+    band: Band;
+    inSight: bool;
+}
+
+// Where a pass puts the scroll in its content.
+private Placed :: struct {
+    start: f64;
+    motion: ScrollMotion;
+}
+
+// One axis of a scroll in the frame that lays out. A place in the content is
+// `from + place - start` in the layout.
+ScrollPass :: struct {
+    position: *ScrollPosition;
+    seen: *AxisSeen;
+    axis: ScrollAxis;
+    hold: ScrollHold;
+    // Another scroll with the position was laid out before this one, and moves
+    // it.
+    follows: bool = false;
+    from: f32 = 0.0;
+    // How long the scroll is, and how much of that the system covers at its
+    // start and at its end.
+    room: f32 = 0.0;
+    near: f32 = 0.0;
+    far: f32 = 0.0;
+    content: f32 = 0.0;
+    // Where the edges lie in the content that the scroll is in.
+    edges: Stretch = .{ lo = 0.0, hi = 0.0 };
+    start: f64 = 0.0;
+    // Where the lists found the mark, and what is to come into sight.
+    mark: ?f64 = null;
+    sought: ?Stretch = null;
+    // The list that has the row of the mark, in a scroll that follows another.
+    like: ?u64 = null;
+    // Of a mark in a list that is in a row: where that row, the outermost one in
+    // the scroll, starts, and how far into it the list found the mark.
+    markRow: f64 = 0.0;
+    into: ?f64 = null;
+    // While the content draws: how many rows are around the scroll, where the
+    // outermost row in it that draws starts, and where that of what has the
+    // focus does; and the best mark for the next frame so far.
+    base: i64 = 0;
+    outermost: f64 = 0.0;
+    focusRow: ?f64 = null;
+    best: ?MarkAt = null;
+
+    // The held edge, from the start of the scroll.
+    held :: (self: *ScrollPass) -> f64 => if self.hold == .end then self.room else 0.0;
+
+    // How far the scroll goes.
+    range :: (self: *ScrollPass) -> f64 => math.max(math.max((self.content - self.room) as f64, self.position.others), 0.0);
+
+    // How far it can stand in this frame: where a field was brought clear of
+    // what covers it, further than it goes.
+    limit :: (self: *ScrollPass) -> f64 => self.range() + math.min(self.position.over, self.far as f64);
+
+    // The first pass of a frame that has the position takes it into the frame.
+    begin :: (self: *ScrollPass, scroll: u64) {
+        p := self.position;
+        turn := context.uiTurn;
+        p.motion.axis = self.axis;
+        if p.turn == turn {
+            self.follows = p.mover != scroll;
+            return;
+        }
+        // A motion that no region of the last frame moved has input that it never
+        // saw the end of.
+        if context.uiInput != null and !context.uiInput.movedLast(*p.motion) { p.motion.stop(); }
+        p.turn = turn;
+        p.mover = scroll;
+        p.sent = p.motion.offset != p.left or p.want != null;
+        if n := p.next {
+            p.mark = n.mark;
+            p.motion.offset += n.back as f32;
+            p.next = null;
+        }
+        // A scroll that is held at the other edge now stays where it is.
+        if was := p.hold {
+            if was != self.hold { p.motion.offset += if self.hold == .end then p.motion.extent else -p.motion.extent; }
+        }
+        p.hold = self.hold;
+        p.was = p.motion;
+        p.wasAt = p.at;
+        p.others = p.othersNow;
+        p.othersNow = 0.0;
+    }
+
+    // The scroll lies from `lo` to `hi` in the layout, where the content that it
+    // is in starts at `origin`. The system leaves it free from `near` to `far`.
+    lie :: (self: *ScrollPass, lo: f32, hi: f32, origin: f64, near: f32, far: f32) {
+        self.from = lo;
+        self.room = hi - lo;
+        self.near = math.clamp(near - lo, 0.0, self.room);
+        self.far = math.clamp(hi - far, 0.0, self.room);
+        self.edges = .{ lo = lo - origin, hi = hi - origin };
+        p := self.position;
+        if self.follows or p.want != null or self.busy() { return; }
+        // What has the focus stays in sight as the room for it changes.
+        f := self.seen.focus ?? return;
+        if f.inSight and self.resized() { p.want = .band(f.band); }
+    }
+
+    // The room of the scroll is not that of the last frame.
+    resized :: (self: *ScrollPass) -> bool {
+        s := self.seen.edges ?? return false;
+        s.hi - s.lo != self.edges.hi - self.edges.lo or self.near != self.seen.near or self.far != self.seen.far
+    }
+
+    // A finger, a coast or the app moves the position in this frame.
+    busy :: (self: *ScrollPass) -> bool {
+        m := *self.position.was;
+        self.position.sent or m.held or m.moving() or m.travel != 0.0 or m.coast != 0.0
+    }
+
+    // Where the mark is in the content.
+    markAt :: (self: *ScrollPass) -> f64 {
+        p := self.position;
+        match p.mark ?? if self.hold == .end then .end else .start {
+            case .start: 0.0;
+            case .end: self.range() + self.room;
+            // Where no list has it any more, the content stands still.
+            else: self.mark ?? (p.wasAt + (if self.hold == .end then p.was.extent else 0.0) - p.was.offset);
+        }
+    }
+
+    // The ends of the motion's offset, which the mark at `at` counts from.
+    span :: (self: *ScrollPass, at: f64) -> ScrollSpan =>
+        .{ start = (self.held() - at) as f32, end = (self.limit() + self.held() - at) as f32 };
+
+    // Where the scroll is in its content, as far as the lengths are known now.
+    // It moves the motion that the frame began with, so each pass of a frame
+    // answers for the whole frame.
+    place :: (self: *ScrollPass) -> Placed {
+        p := self.position;
+        e := self.held();
+        if self.follows {
+            return .{ start = if at := self.mark { at + p.motion.offset - e } else { p.at }, motion = p.motion };
+        }
+        at := self.markAt();
+        span := self.span(at);
+        m := p.was;
+        self.carry(*m, *span);
+        m.move(context.uiFrameNs, *span, self.room, context.uiReduceMotion);
+        start := at + m.offset - e;
+        if to := self.wanted(start) {
+            if math.abs(to - start) > PLACE_SLOP {
+                held := m.held;
+                m.stop();
+                m.held = held;
+                m.offset = (to + e - at) as f32;
+                start = to;
+            }
+        }
+        .{ start = start, motion = m }
+    }
+
+    // The content goes with the held edge, and with an end that is drawn past
+    // the position, which pulls nothing. The finger moves the content as far as
+    // it moves itself: what the edges moved it by already is taken from its
+    // travel. An edge that draws back from content that a finger or a coast has
+    // leaves the content where it is.
+    carry :: (self: *ScrollPass, m: *ScrollMotion, span: *ScrollSpan) {
+        excess := span.bound(m);
+        was := self.seen.edges ?? return;
+        lo := (self.edges.lo - was.lo) as f32;
+        hi := (self.edges.hi - was.hi) as f32;
+        if lo == 0.0 and hi == 0.0 { return; }
+        held := if self.hold == .end then hi else lo;
+        most := math.max(math.abs(lo), math.abs(hi));
+        went := math.clamp(held + excess, -most, most);
+        left := went + m.spend(-went);
+        back := if self.hold == .end then held > 0.0 else held < 0.0;
+        if back and left != 0.0 and (m.held or m.moving()) {
+            m.offset += left;
+            _ = span.bound(m);
+        }
+    }
+
+    // Where the scroll goes from `start` to show what is wanted; null while it
+    // is not found.
+    wanted :: (self: *ScrollPass, start: f64) -> ?f64 {
+        w := self.position.want ?? return null;
+        b := match w {
+            case .start: return 0.0;
+            case .end: return self.range();
+            case .row: |_| self.sought ?? return null;
+            case .band: |band| if band.row == null then Stretch{ lo = band.lo, hi = band.hi } else (self.sought ?? return null);
+        };
+        to := math.max(start, b.hi - (self.room - self.far));
+        to = math.min(to, b.lo - self.near);
+        math.clamp(to, 0.0, self.range() + self.far)
+    }
+
+    // The scroll is laid out at `t`.
+    take :: (self: *ScrollPass, t: Placed) {
+        self.start = t.start;
+        if self.follows { return; }
+        self.position.motion = t.motion;
+        self.position.at = t.start;
+    }
+
+    // Whether `t` is another place than the one the scroll was laid out at, by
+    // more than what the lengths of a long content are off themselves.
+    strays :: (self: *ScrollPass, t: Placed) -> bool => math.abs(t.start - self.start) > PLACE_SLOP + self.start * 0.000001;
+
+    // Where in the content a view starts that is at `y` in the layout, and was at
+    // `was`. A place far into the content is only as exact as an f32 of that
+    // size, so one that differs by no more is the same: else a scroll at rest
+    // would creep.
+    placeOf :: (self: *ScrollPass, y: f32, was: f64) -> f64 {
+        at := y - (self.from - self.start);
+        if math.abs(at - was) <= 0.0001 + self.start * 0.0000005 then was else at
+    }
+
+    // The list `list` in the scroll starts at `at` in the content. It says so
+    // whenever it knows, and finds the mark and what is wanted in its rows.
+    report :: (self: *ScrollPass, list: u64, rows: *RowTable, at: f64) {
+        p := self.position;
+        if m := p.mark {
+            match m {
+                case .row: |r| {
+                    if r.list == list {
+                        if i := rows.find(r.path.rows[r.path.depth - 1].key) { self.found(r, r.path.depth - 1, at + rows.tops.items[i]); }
+                    } else if !self.around(r, list, rows, at) and self.follows and (self.like == null or self.like == list) {
+                        // The rows of the other scroll have keys that a list of
+                        // this one can have too.
+                        if i := rows.find(r.path.rows[r.path.depth - 1].key) { self.like = list; self.mark = at + rows.tops.items[i]; }
+                    }
+                }
+                case .after: |r| {
+                    if r.list == list { self.found(r, r.path.depth, at + rows.whole()); } else { _ = self.around(r, list, rows, at); }
+                }
+                else: {}
+            }
+        }
+        if w := p.want {
+            match w {
+                case .row: |key| if i := rows.find(key) { self.sought = .{ lo = at + rows.tops.items[i], hi = at + rows.tops.items[i] + rows.long(i) }; }
+                case .band: |b| if r := b.row {
+                    if r.list == list { if i := rows.find(r.key) { top := at + rows.tops.items[i]; self.sought = .{ lo = top + b.lo, hi = top + b.hi }; } }
+                }
+                else: {}
+            }
+        }
+    }
+
+    // The list of the mark `r`, which `rows` rows are around, found it at `at`.
+    found :: (self: *ScrollPass, r: RowMark, rows: i64, at: f64) {
+        self.mark = at;
+        if rows > r.base { self.into = at - self.markRow; }
+    }
+
+    // Whether `list` has the outermost row around the mark `r`. The mark lies as
+    // far into the row as its own list found it, else as in the last frame.
+    around :: (self: *ScrollPass, r: RowMark, list: u64, rows: *RowTable, at: f64) -> bool {
+        if r.base >= r.path.depth or r.path.rows[r.base].list != list { return false; }
+        i := rows.find(r.path.rows[r.base].key) ?? return false;
+        self.markRow = at + rows.tops.items[i];
+        self.mark = self.markRow + (self.into ?? r.into);
+        true
+    }
+
+    // The rows of `list` changed. Where the one of the mark went, the mark is
+    // the row that is nearest to it now, and nothing that shows moves.
+    rekey :: (self: *ScrollPass, list: u64, change: *RowChange) {
+        p := self.position;
+        if self.follows { return; }
+        r := match p.mark ?? return {
+            case .row: |r| r;
+            case .after: |r| r;
+            else: return;
+        };
+        level : ?i64 = null;
+        for i in 0..r.path.depth { if r.path.rows[i].list == list { level = i; } }
+        l := level ?? return;
+        h := change.heir(r.path.rows[l].key) ?? return;
+        // From the start of the row that went to the mark.
+        into := if r.list == list and l == r.path.depth - 1 then 0.0 else r.into;
+        p.was.offset += (into - h.moved) as f32;
+        around := r.path;
+        around.depth = l;
+        if key := h.row {
+            p.mark = .row(.{ list = list, path = around.into(.{ list = list, key = key }), base = r.base, into = r.into + h.moved - into });
+        } else {
+            p.mark = .after(.{ list = list, path = around, base = r.base, into = r.into + h.moved - into });
+        }
+        self.mark = null;
+        self.into = null;
+    }
+
+    // Where the first row of `list` starts in the layout, exactly, where the
+    // mark is one of its rows: the sum of the lengths before it is as rough as
+    // it is long.
+    firstRow :: (self: *ScrollPass, list: u64, rows: *RowTable) -> ?f64 {
+        if self.follows { return null; }
+        m := self.position.mark ?? return null;
+        match m {
+            case .row: |r| {
+                if r.list != list { return null; }
+                i := rows.find(r.path.rows[r.path.depth - 1].key) ?? return null;
+                self.from + self.held() - self.position.motion.offset - rows.tops.items[i]
+            }
+            else: null;
+        }
+    }
+
+    // The list `list` with `rows`, in the rows `around`, draws from `at` in the
+    // content on. The mark of the next frame is the last start of a row or end
+    // of a list that is not past the held edge. The end of a list whose last row
+    // shows gives way to that row, so that a row which comes after it moves
+    // nothing.
+    offer :: (self: *ScrollPass, list: u64, around: RowPath, rows: *RowTable, at: f64) {
+        edge := self.start + self.held() + PLACE_SLOP;
+        if self.follows or rows.count == 0 or at > edge { return; }
+        end := at + rows.whole();
+        i := rows.rowAt(edge - at);
+        passed := end <= edge and end <= self.start + EDGE_SLOP;
+        place := if passed then end else at + rows.tops.items[i];
+        if b := self.best { if b.at > place { return; } }
+        into := if around.depth == self.base then 0.0 else place - self.outermost;
+        m := RowMark{ list = list, path = if passed then around else around.into(.{ list = list, key = rows.keys.items[i] }), base = self.base, into = into };
+        self.best = .{ mark = if passed then .after(m) else .row(m), at = place };
+    }
+
+    // Tells the scroll that moves the position how far this one goes.
+    share :: (self: *ScrollPass) {
+        if self.follows { self.position.othersNow = math.max(self.position.othersNow, (self.content - self.room) as f64); }
+    }
+
+    // Whether another scroll with the position changed where this one is, after
+    // it was laid out.
+    outdated :: (self: *ScrollPass) -> bool {
+        p := self.position;
+        if self.follows { return self.strays(self.place()); }
+        if p.others == p.othersNow { return false; }
+        p.others = p.othersNow;
+        self.strays(self.place())
+    }
+
+    // Notes what of the content shows.
+    show :: (self: *ScrollPass) {
+        if self.follows { return; }
+        self.position.after = math.max(self.range() - self.start, 0.0);
+        self.position.shows = .{ start = self.start <= EDGE_SLOP, end = self.start >= self.range() - EDGE_SLOP };
+    }
+
+    // Whether the content moves along the axis, or a finger still has it.
+    moves :: (self: *ScrollPass) -> bool {
+        m := *self.position.motion;
+        self.limit() > PLACE_SLOP or m.held or m.overscroll != 0.0 or m.moving()
+    }
+
+    // The scroll drew: what the next frame begins with.
+    finish :: (self: *ScrollPass) {
+        s := self.seen;
+        s.edges = self.edges;
+        s.near = self.near;
+        s.far = self.far;
+        if self.follows { return; }
+        p := self.position;
+        p.want = null;
+        p.left = p.motion.offset;
+        p.over = math.max(self.start - self.range(), 0.0);
+        next := self.best ?? MarkAt{ mark = .start, at = 0.0 };
+        if self.hold == .end and p.shows.end { next = .{ mark = .end, at = self.range() + self.room }; }
+        if self.hold == .start and p.shows.start { next = .{ mark = .start, at = 0.0 }; }
+        p.next = .{ mark = next.mark, back = self.markAt() - next.at };
+    }
+
+    // What has the focus lies from `lo` to `hi` in the layout, in the rows
+    // `path`. It comes into sight as it gets the focus, and stays there where the
+    // room for it or what is around it changes and where it grows, until the
+    // user or the app moves the scroll on. Whether the next frame brings it back.
+    look :: (self: *ScrollPass, id: u64, path: RowPath, lo: f32, hi: f32) -> bool {
+        a := self.start + (lo - self.from) as f64;
+        b := self.start + (hi - self.from) as f64;
+        top := self.start + self.near;
+        bottom := self.start + self.room - self.far;
+        // What is longer than the room shows where it fills it.
+        shows := (a >= top - EDGE_SLOP and b <= bottom + EDGE_SLOP) or (a <= top + EDGE_SLOP and b >= bottom - EDGE_SLOP);
+        row : ?RowName = null;
+        band := Band{ lo = a, hi = b };
+        if start := self.focusRow { band = .{ row = path.rows[self.base], lo = a - start, hi = b - start }; }
+        was := self.seen.focus;
+        self.seen.focus = .{ id = id, band = band, inSight = shows };
+        if shows { return false; }
+        if w := was {
+            if w.id == id and (!w.inSight or self.busy()) { return false; }
+        }
+        if self.position.want == null { self.position.want = .band(band); }
+        true
+    }
+}
