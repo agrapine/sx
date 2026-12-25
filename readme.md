@@ -711,6 +711,14 @@ The place in the source where a box gets its first handler names it, with how ma
 
 `.onPress` runs as the pointer goes down. The box is no button: it takes no focus and says nothing. It keeps the pointer from what lies under it, so a drag, a pinch or a turn of the wheel on a window moves nothing behind the window; the boxes around it still get them. A view in a box that takes the pointer itself comes first: a button in a row that takes taps, or in a window that takes presses, gets its own tap, and the box around it gets none.
 
+**UI room** — a build runs before the layout, so it does not know how much room a view gets. `ui.sized(build)` makes a view that takes whatever room there is, and runs its function for the size it gets:
+
+```sx
+ui.sized(|room| if room.width < 600.0 then phone() else desktop())
+```
+
+The function runs as the view is laid out, once a frame, in the context and under the key of the place it is written at, as a lazy list builds its rows. State in it lasts as state does: a `ui.useState` that both layouts reach keeps its value, and one that only the other layout reaches is gone. Along an axis where nothing bounds the view, as the height in a list or in a dialog, the room is `f32.inf`, and the view is as long as what the function builds. A row that settles on another width than it asked about first runs the function for both, and only the build that shows claims state and presents overlays.
+
 **UI scaling text** — text whose size changes from frame to frame, as in a popup an animation scales, misses the glyph cache in each frame and rasterizes its glyphs again. A box with `.scalingText()` draws the text it holds from the glyph bitmaps of the nearest of 16 size steps to an octave, each bitmap scaled to the text's size, so the frames of the animation find their bitmaps cached. A bitmap is scaled by about 3% at most, so the box turns it on only while the size changes:
 
 ```sx
