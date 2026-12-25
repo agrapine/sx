@@ -255,10 +255,13 @@ UIWindowScene :: @ObjcClass("UIWindowScene", extends = UIResponder) @extern() {
     // The scene turns to an orientation of the preferences' mask, as a
     // rotation of the device turns it.
     requestGeometryUpdateWithPreferences_errorHandler :: (self: *Self, preferences: *UIWindowSceneGeometryPreferencesIOS, handler: ?*Block);
-    // The UIInterfaceOrientation the scene shows its interface in: portrait
-    // 1, portrait upside down 2, landscape right 3, landscape left 4.
+    // The UIInterfaceOrientation the scene shows its interface in: unknown 0,
+    // portrait 1, portrait upside down 2, landscape right 3, landscape left 4.
     interfaceOrientation :: (self: *Self) -> i64;
 }
+
+UI_ORIENTATION_UNKNOWN         :: 0;
+UI_ORIENTATION_LANDSCAPE_RIGHT :: 3;
 
 // The UIInterfaceOrientationMask of the portrait orientation, and of both
 // landscape orientations.
@@ -785,6 +788,12 @@ UIKitPlatform :: struct {
     // outside the app's window list, and UIKit posts its visibility as it
     // posts every window's.
     kbWindow: ?*UIWindow = null;
+    kbTurn: ?KeyboardTurn = null;
+    // Whether the keyboard is on the screen. It covers nothing of a window that
+    // floats over it.
+    kbShows: bool = false;
+    // The last answer of `hiddenOverlap`, for a keyboard whose window went first.
+    kbHidden: f32 = 0.0;
     kbInset: f32 = 0.0;
     // The y of the bounds origin of the keyboard's layer as the last frame
     // left it: the pan's offset, up. It is 0 while the keyboard's window
@@ -897,7 +906,8 @@ UikitWebSlot :: struct {
 // The keyboard's show/hide spring, evaluated at the time each frame shows
 // (`frameTime`), so the overlap is where the keyboard is then, not where its
 // presentation layer was a frame earlier. `start` is when Core Animation
-// started the keyboard's own spring, so both share a clock origin.
+// started the keyboard's own spring, so both share a clock origin. An overlap is
+// negative where the keyboard is under the view.
 KeyboardSpring :: struct {
     active: bool = false;
     start: f64 = 0.0;
@@ -929,11 +939,13 @@ KeyboardSpring :: struct {
 
     // The inset at the overlap `x`. It rides the spring's own progress between
     // its endpoints: the panel and the keys share one curve, so the safe-area
-    // gap fades as 1 - p(t).
+    // gap fades as 1 - p(t). While the keyboard is under the view, the inset
+    // waits for it.
     insetAt :: (self: *KeyboardSpring, x: f32) -> f32 {
-        span := self.to - self.from;
+        from := math.max(self.from, 0.0);
+        span := math.max(self.to, 0.0) - from;
         q : f32 = 1.0;
-        if span > 0.5 or span < -0.5 { q = (x - self.from) / span; }
+        if span > 0.5 or span < -0.5 { q = (math.max(x, 0.0) - from) / span; }
         self.insetFrom + (self.insetTo - self.insetFrom) * q
     }
 }
@@ -948,8 +960,9 @@ KeyboardMove :: struct {
     insetTo: f32;
     duration: f64;
     told: f64;
-    // The frames that found no animation of the move.
+    // The frames that found no animation of the move, and whether one found it.
     missed: i64 = 0;
+    found: bool = false;
 
     // The spring of the move from `start`, with the place and the speed that
     // the keyboard has then.
@@ -976,6 +989,19 @@ KeyboardMove :: struct {
         spring.duration = self.duration;
         spring
     }
+}
+
+// A turn of the phone with the keyboard up. UIKit takes the keyboard to its
+// layout after the turn, `to` wide, as the turn goes. The host first saw it
+// `width` wide, and it covered `covered` of the view then.
+KeyboardTurn :: struct {
+    to: f64;
+    width: f64;
+    covered: f32;
+
+    // What a keyboard covers that is `width` wide now and is to cover `end`.
+    coveredAt :: (self: *KeyboardTurn, width: f64, end: f32) -> f32 =>
+        math.lerp(self.covered, end, math.clamp((width - self.width) / (self.to - self.width), 0.0, 1.0) as f32);
 }
 
 // The frames a move of the keyboard waits for its animation. UIKit adds it in
@@ -1167,7 +1193,7 @@ impl Platform for UIKitPlatform {
     keyboard :: (self: *UIKitPlatform) -> KeyboardState {
         if self.kbDue { self.sampleKeyboard(); }
         KeyboardState{
-            visible = self.kb.visible(),
+            visible = self.kb.grip != .free or self.kbShows,
             height = self.kb.height,
         }
     }
@@ -1634,6 +1660,7 @@ impl Platform for UIKitPlatform {
             if t >= self.kbSpring.duration { self.kbSpring.active = false; } else { x = self.kbSpring.at(t); }
             springTop = viewH - x;
             self.kbInset = self.kbSpring.insetAt(x);
+            self.kbShows = x > self.hiddenOverlap(viewH) + 0.5;
         }
 
         // Spring frames skip the remote-keyboard view-tree walk; it
@@ -1648,25 +1675,19 @@ impl Platform for UIKitPlatform {
                 if springTop == null {
                     top = null;
                     live := layer.presentationLayer();
-                    // In the first frame of a turn the presentation layer holds
-                    // the old layout, and the view's bounds are the new ones.
-                    if live != null and live.frame().size.width == layer.frame().size.width {
-                        // The keyboard's window covers the screen, and the app's
-                        // may not. iOS 27 gives a view of the keyboard's window
-                        // no place outside it, so its place there is the one on
-                        // the screen.
-                        onScreen := kbView.superview().convertRect_toView(live.frame(), null);
-                        inView := view.convertRect_fromCoordinateSpace(onScreen, UIScreen.mainScreen().coordinateSpace());
-                        top = inView.origin.y as f32;
+                    if live != null and self.keyboardWindowTurned() {
+                        top = self.keyboardTop(kbView, live.frame(), layer.frame(), viewH);
                     }
                     // One that fades out does so in its place.
-                    if layer.opacity() == 0.0 { top = viewH; }
+                    if layer.opacity() == 0.0 { self.kbShows = false; }
                 }
             } else {
                 self.kbLayerOffset = 0.0;
+                if springTop == null { self.kbShows = false; }
             }
         }
         if st := springTop { top = st; }
+        if !self.kbShows { top = viewH; }
         self.kb.sample(top, viewH);
 
         // The pan's offset is the keyboard's own displacement, so the keys
@@ -1681,6 +1702,50 @@ impl Platform for UIKitPlatform {
         }
         self.syncFrameRate();
     }
+
+    // Whether the keyboard's window lies as the app's scene does. As the phone
+    // turns, the window of the app turns first, and the keyboard's some frames
+    // later. Until then the keyboard has places of the layout before only.
+    keyboardWindowTurned :: (self: *UIKitPlatform) -> bool {
+        app := self.window ?? return true;
+        size := (self.kbWindow ?? return true).bounds().size;
+        orientation := app.windowScene().interfaceOrientation();
+        if orientation == UI_ORIENTATION_UNKNOWN { return true; }
+        (orientation >= UI_ORIENTATION_LANDSCAPE_RIGHT) == (size.width > size.height)
+    }
+
+    // The top of the keyboard in the view, `viewH` high. The keyboard's view
+    // shows at `live`, on its way to `to`.
+    keyboardTop :: (self: *UIKitPlatform, kbView: *UIView, live: CGRect, to: CGRect, viewH: f32) -> f32 {
+        if live.size.width == to.size.width {
+            self.kbTurn = null;
+            top := self.topOnScreen(kbView.superview().convertRect_toView(live, null));
+            self.kbShows = viewH - top > self.hiddenOverlap(viewH) + 0.5;
+            return top;
+        }
+        turn := self.kbTurn ?? KeyboardTurn{ to = to.size.width, width = live.size.width, covered = self.kb.height + self.kb.offset };
+        if turn.to != to.size.width { turn = .{ to = to.size.width, width = live.size.width, covered = self.kb.height + self.kb.offset }; }
+        self.kbTurn = turn;
+        end := math.clamp(viewH - self.topOnScreen(kbView.superview().convertRect_toView(to, null)), 0.0, viewH);
+        viewH - turn.coveredAt(live.size.width, end)
+    }
+
+    // The overlap of a keyboard that is just under the screen: negative in a window
+    // that ends over the bottom of the screen, and positive in one that goes on
+    // under it.
+    hiddenOverlap :: (self: *UIKitPlatform, viewH: f32) -> f32 {
+        if window := self.kbWindow {
+            self.kbHidden = viewH - self.topOnScreen(.{ origin = .{ x = 0.0, y = window.bounds().size.height }, size = .{ width = 1.0, height = 1.0 } });
+        }
+        self.kbHidden
+    }
+
+    // The top in the view of what lies at `frame` on the screen. The keyboard's
+    // window covers the screen, and the app's may not. iOS 27 gives a view of
+    // the keyboard's window no place outside it, so its place there is the one on
+    // the screen.
+    topOnScreen :: (self: *UIKitPlatform, frame: CGRect) -> f32 =>
+        self.glView?!.convertRect_fromCoordinateSpace(frame, UIScreen.mainScreen().coordinateSpace()).origin.y as f32;
 
     // UIKeyboardWillChangeFrame: the keyboard's end frame, and the duration
     // and the curve of its animation.
@@ -1720,14 +1785,11 @@ impl Platform for UIKitPlatform {
             if dw < 0.5 and dh < 0.5 and dx < 0.5 { end.origin.y = kf.origin.y; }
         }
 
-        bounds := view.bounds();
-        viewH : f32 = bounds.size.height as f32;
-        inView := view.convertRect_fromView(end, null);
-        overlap : f32 = viewH - inView.origin.y as f32;
+        viewH := view.bounds().size.height as f32;
+        hidden := self.hiddenOverlap(viewH);
+        overlap := math.min(viewH - self.topOnScreen(end), viewH);
         // The frame of a keyboard that is to fade out is empty, at the origin.
-        if end.size.height == 0.0 { overlap = 0.0; }
-        if overlap < 0.0 { overlap = 0.0; }
-        if overlap > viewH { overlap = viewH; }
+        if end.size.height == 0.0 { overlap = hidden; }
 
         before := self.kbSpring;
         if move := self.kbMove {
@@ -1742,9 +1804,9 @@ impl Platform for UIKitPlatform {
             return;
         }
 
-        insetTo := math.max(overlap, self.safeBottom);
+        insetTo := if overlap > hidden + 0.5 then math.max(overlap, self.safeBottom) else self.safeBottom;
         if !before.active {
-            at := self.kb.height + self.kb.offset;
+            at := if self.kbShows then self.kb.height + self.kb.offset else hidden;
             before = KeyboardSpring.rest(at, math.max(self.kb.height, self.safeBottom));
             // A small hop of a shown keyboard is the QuickType bar toggling:
             // the field pins to the end height while the bar animates.
@@ -1773,7 +1835,13 @@ impl Platform for UIKitPlatform {
             begin := animation.beginTime();
             start := if begin == 0.0 then CACurrentMediaTime() else begin;
             self.kbSpring = if fades then move.fade(start) else move.from(start);
-            if begin != 0.0 { self.kbMove = null; }
+            move.found = true;
+            self.kbMove = if begin == 0.0 then move else null;
+            return;
+        }
+        // An iPad can take the view of the keys away as the keyboard starts to go.
+        if move.found {
+            self.kbMove = null;
             return;
         }
         move.missed += 1;
