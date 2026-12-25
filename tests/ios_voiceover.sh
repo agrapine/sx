@@ -5,7 +5,8 @@
 # order, activates a button and a switch, types into a field and turns a page
 # of a list each way. The script then turns VoiceOver off, and the app checks
 # that its elements go. With VoiceOver off from the start, the app checks
-# that its first frames say and publish nothing.
+# that its first frames say and publish nothing. An announcement of the app is
+# said to its end by VoiceOver itself, which the simulator runs without a sound.
 #
 # Usage:
 #   export SX_BIN=/path/to/sx
@@ -48,6 +49,10 @@ cleanup() {
     elif [[ -n "$UDID" ]]; then
         xcrun simctl spawn "$UDID" defaults delete com.apple.Accessibility VoiceOverTouchEnabled >/dev/null 2>&1
         xcrun simctl spawn "$UDID" defaults delete com.apple.Accessibility ApplicationAccessibilityEnabled >/dev/null 2>&1
+        for key in VoiceOverTouchVolume VoiceOverSoundVolume VoiceOverTouchUserHasReadNoHomeButtonGestureDescription VoiceOverTouchUsageConfirmed; do
+            xcrun simctl spawn "$UDID" defaults delete com.apple.Accessibility $key >/dev/null 2>&1
+        done
+        xcrun simctl spawn "$UDID" launchctl stop com.apple.VoiceOverTouch >/dev/null 2>&1
         xcrun simctl spawn "$UDID" notifyutil -p com.apple.accessibility.cache.vot >/dev/null 2>&1
         xcrun simctl spawn "$UDID" notifyutil -p com.apple.accessibility.cache.app.ax >/dev/null 2>&1
     fi
@@ -75,6 +80,17 @@ fi
 
 xcrun simctl install "$UDID" "$WORK/SxVoiceOver.app" || exit 1
 
+# Runs VoiceOver itself, which says to the app what it said to its end. It runs at the
+# volume 0, so this Mac is silent, and as for a user who has read how to go home, so
+# its first dialog does not cover the app.
+start_voiceover() {
+    xcrun simctl spawn "$UDID" launchctl start com.apple.VoiceOverTouch
+    for _ in $(seq 100); do
+        xcrun simctl spawn "$UDID" launchctl list | grep -q '^[0-9].*com\.apple\.VoiceOverTouch$' && return
+        sleep 0.1
+    done
+}
+
 # Sets VoiceOver on or off, as the Settings app does, and tells the
 # simulator's processes.
 voiceover() {
@@ -95,7 +111,14 @@ own() {
 STATUS=0
 
 echo "== VoiceOver on"
+for key in VoiceOverTouchVolume VoiceOverSoundVolume; do
+    xcrun simctl spawn "$UDID" defaults write com.apple.Accessibility $key -float 0
+done
+for key in VoiceOverTouchUserHasReadNoHomeButtonGestureDescription VoiceOverTouchUsageConfirmed; do
+    xcrun simctl spawn "$UDID" defaults write com.apple.Accessibility $key -bool YES
+done
 voiceover YES
+start_voiceover
 SIMCTL_CHILD_SX_CHECK=voiceover xcrun simctl launch --console-pty --terminate-running-process \
     "$UDID" "$BUNDLE_ID" >"$WORK/on.log" 2>&1 &
 APP=$!
