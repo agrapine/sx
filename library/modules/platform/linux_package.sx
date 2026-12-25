@@ -45,6 +45,9 @@ linuxBundleMain :: (opts: *@BuildOptions, binary: string, bundle: string, id: st
             return false;
         };
     }
+    // The first file, so that the next build can replace a package that this
+    // one does not complete.
+    if !linuxWrite(pathJoin(bundle, "app-id"), concat(id, "\n"), 0o644) { return false; }
     if !linuxCopyProgram(binary, pathJoin(bundle, "bin", exe)) { return false; }
     if !linuxCopyLibraries(opts, binary, pathJoin(bundle, "lib")) { return false; }
     if icon := opts.icon {
@@ -55,7 +58,6 @@ linuxBundleMain :: (opts: *@BuildOptions, binary: string, bundle: string, id: st
     }
     entry := linuxDesktopEntry(exe, id, opts.icon != null, opts.urlSchemes.items);
     if !linuxWrite(pathJoin(applications, concat(id, ".desktop")), entry, 0o644) { return false; }
-    if !linuxWrite(pathJoin(bundle, "app-id"), concat(id, "\n"), 0o644) { return false; }
     if !linuxWrite(pathJoin(bundle, "install"), linuxInstallScript(exe, id), 0o755) { return false; }
     if !linuxWrite(pathJoin(bundle, "uninstall"), linuxUninstallScript(id), 0o755) { return false; }
     print("bundled: {}\n", bundle);
@@ -90,8 +92,9 @@ private linuxCopy :: (from: string, to: string, mode: u32) -> bool {
 }
 
 // Copies the binary with its DT_RUNPATH as a DT_RPATH. The loader reads the
-// first for the libraries of the binary alone, and the second for the ones that
-// those need too. Not each linker takes a flag that selects it.
+// first for the libraries of the binary alone, and the second also for the ones
+// that those need, where the library that needs one has no DT_RUNPATH of its
+// own. Not each linker takes a flag that selects it.
 private linuxCopyProgram :: (from: string, to: string) -> bool {
     data := fs.readFile(from) catch {
         print("error: bundle: cannot read {}\n", from);
@@ -101,7 +104,24 @@ private linuxCopyProgram :: (from: string, to: string) -> bool {
         print("error: bundle: {} is no 64-bit ELF file\n", from);
         return false;
     };
-    if at := elf.runpath { data = concat(data[0..at], "\x0f\0\0\0\0\0\0\0", data[at + 8..]); }
+    for at in elf.searchPaths.items { data = concat(data[0..at], "\x0f\0\0\0\0\0\0\0", data[at + 8..]); }
+    linuxWrite(to, data, 0o755)
+}
+
+// Writes the library to `to` with no DT_RPATH or DT_RUNPATH of its own, which
+// the loader would follow out of the package.
+private linuxCopyLibrary :: (library: FoundLibrary, to: string) -> bool {
+    data := library.data;
+    places := library.elf.searchPaths.items;
+    i := places.len;
+    while i > 0 {
+        i -= 1;
+        at := places[i];
+        end := at;
+        while little(data, end, 8) != DT_NULL { end += DYNAMIC_ENTRY_SIZE; }
+        // The entries after it, with the one that ends them, move into its place.
+        data = concat(data[0..at], data[at + DYNAMIC_ENTRY_SIZE..end + DYNAMIC_ENTRY_SIZE], data[end..]);
+    }
     linuxWrite(to, data, 0o755)
 }
 
@@ -314,7 +334,7 @@ linuxCopyLibraries :: (opts: *@BuildOptions, binary: string, dir: string) -> boo
             print("error: bundle: cannot create {}\n", dir);
             return false;
         };
-        if !linuxCopy(library.path, pathJoin(dir, name), 0o755) { return false; }
+        if !linuxCopyLibrary(library, pathJoin(dir, name)) { return false; }
         for other in library.elf.needed.items {
             if isSystemLibrary(other) or slice.contains(names.items, other) { continue; }
             names.append(other);
@@ -349,8 +369,8 @@ private linuxLibraryFolders :: (opts: *@BuildOptions) -> List(string) {
 private Elf :: struct {
     machine: i64;
     needed: List(string);
-    // The place in the file of the DT_RUNPATH entry.
-    runpath: ?i64 = null;
+    // The places in the file of the DT_RPATH and DT_RUNPATH entries.
+    searchPaths: List(i64);
 }
 
 private ELF_HEADER_SIZE :: 64;
@@ -360,14 +380,16 @@ private PT_DYNAMIC :: 2;
 private DT_NULL :: 0;
 private DT_NEEDED :: 1;
 private DT_STRTAB :: 5;
+private DT_RPATH :: 0x0f;
 private DT_RUNPATH :: 0x1d;
+private DYNAMIC_ENTRY_SIZE :: 16;
 
 private readElf :: (path: string) -> ?Elf => parseElf(fs.readFile(path) catch return null);
 
 // Null for a file of another kind, such as a script of the linker.
 private parseElf :: (data: string) -> ?Elf {
     if data.len < ELF_HEADER_SIZE or data[0..6] != "\x7fELF\x02\x01" { return null; }
-    elf := Elf{ machine = little(data, 18, 2), needed = .{} };
+    elf := Elf{ machine = little(data, 18, 2), needed = .{}, searchPaths = .{} };
     headers := little(data, 32, 8);
     count := little(data, 56, 2);
     if headers + count * PROGRAM_HEADER_SIZE > data.len { return null; }
@@ -382,19 +404,20 @@ private parseElf :: (data: string) -> ?Elf {
     at := first;
     while little(data, at, 8) != DT_NULL {
         if little(data, at, 8) == DT_STRTAB { names = fileOffset(data, headers, count, little(data, at + 8, 8)); }
-        at += 16;
+        at += DYNAMIC_ENTRY_SIZE;
     }
     strings := names ?? return null;
     at = first;
     while little(data, at, 8) != DT_NULL {
-        if little(data, at, 8) == DT_RUNPATH { elf.runpath = at; }
-        if little(data, at, 8) == DT_NEEDED {
+        tag := little(data, at, 8);
+        if tag == DT_RPATH or tag == DT_RUNPATH { elf.searchPaths.append(at); }
+        if tag == DT_NEEDED {
             start := strings + little(data, at + 8, 8);
             end := start;
             while data[end] != 0 { end += 1; }
             elf.needed.append(data[start..end]);
         }
-        at += 16;
+        at += DYNAMIC_ENTRY_SIZE;
     }
     elf
 }
@@ -420,15 +443,16 @@ private little :: (data: string, at: i64, size: i64) -> i64 {
     value
 }
 
-private FoundLibrary :: struct { path: string; elf: Elf; }
+private FoundLibrary :: struct { data: string; elf: Elf; }
 
 // The library `name` for `machine`, in the first of `folders` that has one.
 private findLibrary :: (name: string, folders: []string, machine: i64) -> ?FoundLibrary {
     for folder in folders {
         path := pathJoin(folder, name);
         if !(fs.exists(path) catch false) { continue; }
-        elf := readElf(path) ?? continue;
-        if elf.machine == machine { return FoundLibrary{ path = path, elf = elf }; }
+        data := fs.readFile(path) catch continue;
+        elf := parseElf(data) ?? continue;
+        if elf.machine == machine { return FoundLibrary{ data = data, elf = elf }; }
     }
     null
 }

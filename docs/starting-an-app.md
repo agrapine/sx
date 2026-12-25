@@ -271,9 +271,10 @@ version. The links need the tool `update-desktop-database` of the package
 `desktop-file-utils`.
 
 - The icon is a square SVG, or a square PNG, best of 512 by 512 pixels.
-- glibc, the libraries of the display server and those of the GPU driver stay
-  the system's. The build looks for the others in the folders of
-  `--lflags -L…`, then in those of the system.
+- glibc, the C and C++ runtimes of the compiler (`libgcc_s` and `libstdc++`),
+  the libraries of the display server and those of the GPU driver stay the
+  system's. The build looks for the others in the folders of `--lflags -L…`,
+  then in those of the system.
 - The app starts in the folder of its assets.
 - A packaged app runs one time for each user. A link, or another start, goes to
   the app that runs: it hears `.openUrl`, and its window comes to the front. The
