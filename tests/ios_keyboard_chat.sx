@@ -1,0 +1,290 @@
+// iOS-only: a chat of a reversed list and a composer over the keyboard, which
+// checks each of its frames while tests/ios_keyboard.sh touches it.
+//
+// A stretch of frames in which the keyboard moves or a finger is down is a
+// step. The page keeps to the keyboard in a step where the composer ends in
+// each frame no further from the keyboard than the keyboard moves in a frame:
+// between where Core Animation shows it a frame before and a frame after. The
+// chat keeps to the finger where its messages moved as far as the finger did,
+// once it drags. A finger that rests on the messages for RAISE_SECONDS while
+// the keyboard is down raises it. A keyboard that rises covers no more of the
+// newest message than the composer did. The app prints what it found in each
+// step, and exits once it had the steps of SX_STEPS. With SX_FRAMES set it
+// prints each frame too.
+//
+// The app is busy for BUSY_SECONDS as UIKit tells of each move of the
+// keyboard, so the keyboard starts that much later, as it does the first time
+// it shows on a slow device.
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/process.sx";
+@import "modules/ffi/objc.sx";
+@import "modules/ffi/quartzcore.sx";
+@import "modules/platform/types.sx";
+@import "modules/platform/uikit.sx";
+@import "modules/ui.sx";
+
+@framework "UIKit";
+@framework "QuartzCore";
+
+// High enough that 56 points from the bottom is in the composer with a home
+// indicator under it and without.
+COMPOSER_HEIGHT :: 64.0;
+RAISE_SECONDS :: 0.3;
+BUSY_SECONDS :: 0.08;
+// A step is over once nothing moved for this many frames.
+QUIET_FRAMES :: 24;
+// How far, in points, a place may lie from where it belongs.
+SLACK :: 0.75;
+
+// Where a finger came down, and where it is.
+Finger :: struct { down: f32; y: f32; }
+
+// One frame: when it drew and when it is due, where the finger is, null for
+// none, where the keyboard's top was as the frame drew, null before
+// Core Animation shows it, where the composer and the newest message end, and
+// whether a finger carries the keyboard.
+Shot :: struct {
+    now: f64;
+    due: f64;
+    finger: ?Finger;
+    keys: ?f32;
+    composer: f32;
+    newest: f32;
+    carried: bool;
+}
+
+Rest :: struct { y: f32; since: f64; }
+
+Chat :: struct {
+    rows: ui.ListState;
+    draft: *ui.TextInputSession;
+    texts: List(string) = .{};
+    busy: bool = false;
+    finger: ?Finger = null;
+    // Where the finger came down, and when, up to its first move or its lift.
+    rested: ?Rest = null;
+    shots: List(Shot) = .{};
+    moving: bool = false;
+    quiet: i64 = 0;
+    steps: i64 = 0;
+    failed: bool = false;
+
+    hear :: (self: *Chat, e: ui.PlatformEvent) {
+        match e {
+            case .input: |input| match input {
+                case .pointerDown: |p| {
+                    self.finger = .{ down = p.position.y, y = p.position.y };
+                    self.rested = .{ y = p.position.y, since = CACurrentMediaTime() };
+                }
+                case .pointerMove: |p| {
+                    if f := self.finger { self.finger = .{ down = f.down, y = p.position.y }; }
+                    if r := self.rested { if r.y != p.position.y { self.rested = null; } }
+                }
+                case .pointerUp: |_| { self.finger = null; self.rested = null; }
+                case .pointerCancel: |_| { self.finger = null; self.rested = null; }
+                else: {}
+            }
+            else: {}
+        }
+    }
+
+    // How far the newest message is past the composer, down the screen.
+    past :: (self: *Chat) -> f32 {
+        sum := self.rows.motion.offset;
+        for i in 0..self.rows.anchor { sum += self.rows.cachedHeight(i as u64); }
+        sum
+    }
+}
+
+@context.extend chat: *Chat = null;
+
+gPlat : *UIKitPlatform = null;
+
+BusyObserver :: @ObjcClass("BusyObserver", extends = NSObject) @export() {
+    keyboardMoves :: (self: *Self, note: *void) @ObjcMethod(selector = "keyboardMoves:") {
+        end := CACurrentMediaTime() + BUSY_SECONDS;
+        while CACurrentMediaTime() < end {}
+    }
+}
+
+// The host observes the keyboard since the scene connected, so it hears of a
+// move before the app does.
+beBusy :: () {
+    NSNotificationCenter.defaultCenter().addObserver_selector_name_object(
+        BusyObserver.alloc().init(), sel_registerName("keyboardMoves:".ptr), UIKeyboardWillChangeFrameNotification, null);
+}
+
+// Where the keyboard's top is on the screen, as Core Animation shows it now.
+// One that fades out does so in its place, and is gone.
+keysTop :: () -> ?f32 {
+    view := gPlat.keyboardView() ?? return null;
+    if view.layer().opacity() == 0.0 { return null; }
+    live := view.layer().presentationLayer();
+    if live == null { return null; }
+    (live.frame().origin.y - live.bounds().origin.y) as f32
+}
+
+start :: () -> *ui.Host @export("ui_start") {
+    chat := context.allocator.create(Chat);
+    host := ui.Host.make(.{ title = "Chat" }, |host: *ui.Host|_{ chat } {
+        push .{ chat = chat, uiFontSize = 17.0 } {
+            for e in host.events() { chat.hear(e); }
+            host.show(page);
+            if host.root.viewport.height > 0.0 {
+                if !chat.busy {
+                    chat.busy = true;
+                    beBusy();
+                    print("reduce motion: {}\n", gPlat.reduceMotion());
+                }
+                watch(host);
+            }
+        }
+    });
+    gPlat = (host.platform as? *UIKitPlatform)?!;
+    chat.* = .{
+        rows = ui.ListState.init(context.allocator, reversed = true),
+        draft = context.allocator.make(ui.TextInputSession.init(*host.edits)),
+    };
+    for i in 0..200 {
+        chat.texts.append(match i % 4 {
+            case 0: "ok";
+            case 1: "see you at the usual place around seven";
+            case 2: "the build is green again after the change landed, and the picture on this Mac agrees with the one of the reference";
+            else: "sounds good";
+        });
+    }
+    host
+}
+
+page :: () -> ui.View {
+    safe := context.uiSafeInsets;
+    ui.vstack(0.0) {
+        ui.lazyList(*context.chat.rows, context.chat.texts.len,
+            |i: i64| -> u64 { i as u64 },
+            |i: i64| -> ui.View {
+                ui.Label{ text = context.chat.texts.items[i] }.pad(x = 12, y = 8)
+                    .fill(if i == 0 then ui.Color.rgb(255, 255, 0) else ui.palette().surface, corner = 12).pad(x = 12, y = 3)
+            });
+        ui.textField(context.chat.draft).pad(x = 12.0).size(height = COMPOSER_HEIGHT).fill(ui.Color.rgb(255, 0, 255));
+    }.pad(top = safe.top, bottom = safe.bottom).fill(ui.Color.rgb(0, 0, 0))
+}
+
+watch :: (host: *ui.Host) {
+    chat := context.chat;
+    height := host.root.viewport.height;
+    now := CACurrentMediaTime();
+    // Return leaves the composer.
+    if chat.draft.committedText().len > 0 {
+        chat.draft.select(0, chat.draft.committedText().len);
+        chat.draft.deleteBackward();
+        host.root.focus.clearFocus();
+    }
+    if r := chat.rested {
+        if now - r.since > RAISE_SECONDS and !gPlat.kb.visible() and chat.rows.motion.held {
+            host.root.focus.requestFocus(.{ value = host.root.snapshot.focusList.items[0].id });
+        }
+    }
+
+    composer := height - host.root.safeInsets.bottom;
+    shot := Shot{
+        now = now, due = gPlat.lastTargetTs, finger = chat.finger, keys = keysTop(),
+        composer = composer, newest = composer - COMPOSER_HEIGHT + chat.past(), carried = gPlat.kb.grip != .free,
+    };
+    moves := chat.finger != null or gPlat.kb.grip != .free or gPlat.kbMove != null or gPlat.kbSpring.active;
+    if chat.shots.len > 0 {
+        last := chat.shots.items[chat.shots.len - 1];
+        moves = moves or last.composer != composer or last.newest != shot.newest;
+    }
+    if moves {
+        chat.quiet = 0;
+        chat.moving = true;
+    } else {
+        chat.quiet += 1;
+        if chat.moving and chat.quiet > QUIET_FRAMES {
+            judge(chat, height);
+            chat.moving = false;
+        }
+        // The frame before a step belongs to it.
+        if !chat.moving { chat.shots.len = 0; }
+    }
+    chat.shots.append(shot);
+}
+
+// Where the composer ends over a keyboard whose top is at `keys`. A finger
+// that carries it takes it along down to the safe area; else the gap of the
+// safe area opens and closes over the whole way of the keyboard.
+composerOver :: (keys: f32, carried: bool, height: f32, up: f32) -> f32 {
+    safe := gPlat.safeBottom;
+    covered := math.max(height - keys, 0.0);
+    if carried { return height - math.max(covered, safe); }
+    height - safe - (up - safe) * covered / up
+}
+
+judge :: (chat: *Chat, height: f32) {
+    shots := chat.shots.items[0..chat.shots.len];
+    up : f32 = 0.0;
+    for s in shots { if k := s.keys { up = math.max(up, height - k); } }
+    apart : f32 = 0.0;
+    apartAt := 0;
+    for s, i in shots, 0.. {
+        if up == 0.0 { break; }
+        low := height;
+        high : f32 = 0.0;
+        for n in math.max(i - 1, 0)..math.min(i + 2, shots.len) {
+            at := composerOver(shots[n].keys ?? height, shots[n].carried, height, up);
+            low = math.min(low, at);
+            high = math.max(high, at);
+        }
+        off := math.max(low - s.composer, s.composer - high);
+        if off > apart { apart = off; apartAt = i; }
+    }
+
+    // The messages follow the finger from where it came down, a frame or more
+    // after it starts to move. A frame that the app draws late can hold both
+    // the contact and the first move.
+    strayed : f32 = 0.0;
+    travelled : f32 = 0.0;
+    still := shots[0];
+    drags := false;
+    for s in shots {
+        f := s.finger ?? { still = s; drags = false; continue; };
+        if !drags {
+            if f.y == f.down { still = s; continue; }
+            if s.newest == still.newest { continue; }
+            drags = true;
+        }
+        travelled = math.max(travelled, math.abs(f.y - f.down));
+        strayed = math.max(strayed, math.abs((s.newest - still.newest) - (f.y - f.down)));
+    }
+
+    last := shots[shots.len - 1];
+    before := shots[0];
+    rose := last.composer < before.composer - 1.0;
+    covered := (last.newest - last.composer) - (before.newest - before.composer);
+    fail := apart > SLACK or strayed > SLACK or (rose and travelled == 0.0 and covered > SLACK);
+    chat.steps += 1;
+    print("step {}: composer {} to {} in {} frames, {} apart from the keyboard (frame {}); messages {} off a finger that moved {}; {} more of the newest covered: {}\n",
+        chat.steps, before.composer, last.composer, shots.len, apart, apartAt, strayed, travelled, covered, if fail then "FAILED" else "ok");
+    if process.env("SX_FRAMES") != null {
+        for s, i in shots, 0.. {
+            print("F {} now {} due {} finger {} keys {} composer {} newest {} carried {}\n", i,
+                ((s.now - before.now) * 1000.0) as f32, ((s.due - before.now) * 1000.0) as f32, s.finger, s.keys, s.composer, s.newest, s.carried);
+        }
+    }
+    if fail { chat.failed = true; }
+    if text := process.env("SX_STEPS") {
+        want := 0;
+        for ch in text { want = want * 10 + (ch - '0') as i64; }
+        if chat.steps == want {
+            print("{}\n", if chat.failed then "chat: failed" else "chat: ok");
+            c.exit(if chat.failed then 1 else 0);
+        }
+    }
+}
+
+main :: () -> i32 {
+    inline if @host.os == .ios { return ui.uikitMain(ui.AppDelegate); }
+    0
+}
