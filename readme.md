@@ -691,7 +691,7 @@ A view has one box, and each dot sets one thing of it, so the last setting wins 
 
 The padding lies inside the fill, and the whole box takes the pointer. What a box holds has all the room inside the padding; in a box of a set height, what is shorter than it stands in its middle. What is taller or wider than a box of a set size starts at the top left corner of its room and runs on past the box. Nothing is cut without `.clip()` or `.mask()`. A view of an app's own takes the dots once a builder gives it back as a `ui.View`, or by `impl ui.Dots for Mine {}`.
 
-**UI taps, presses, drags and pinches** — a box with `.onTap` is a button. A tap anywhere on it runs the handler, and so do Return and Space while it has the focus, which Tab gives it and which a ring shows. It says `says`, or else the texts in it. On a finished button `.onTap` takes the place of the button's own handler, and the button keeps its look, its focus and its name:
+**UI taps, presses, drags and pinches** — a box with `.onTap` is a button. A tap anywhere on it runs the handler, and so do Return and Space while it has the focus, which Tab gives it and which a ring shows. It says `says`, or else the texts in it, those of a plain `ui.Label` too. On a finished button `.onTap` takes the place of the button's own handler, and the button keeps its look, its focus and its name:
 
 ```sx
 save_button().onTap(|| { save_as(); });
