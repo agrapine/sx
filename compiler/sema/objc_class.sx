@@ -43,25 +43,15 @@ sema_objc_class :: scope {
     // ── Hierarchy and pure Obj-C metadata helpers ─────────────────────────
 
     definedSuperclassIdx :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32) -> ?u32 {
-        cls : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[clsIdx];
-        ext := cls.extendsAlias ?? return null;
-        pIdx := sema_ffi.lookupParentClassIdx(ctx, cls.extendsScopeId, ext) ?? return null;
-        if pIdx == clsIdx { return null; }
+        pIdx := ctx.ffi.classes.items[clsIdx].superClass ?? return null;
         parent : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[pIdx];
         if parent.isExtern or parent.runtime != .objc_class { return null; }
         return pIdx;
     }
 
     resolveObjcParentName :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32) -> string {
-        cls : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[clsIdx];
-        if ext := cls.extendsAlias {
-            if pIdx := sema_ffi.lookupParentClassIdx(ctx, cls.extendsScopeId, ext) {
-                parent : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[pIdx];
-                return if parent.isExtern then parent.runtimePath else parent.name;
-            }
-            return ext;
-        }
-        return "NSObject";
+        pIdx := ctx.ffi.classes.items[clsIdx].superClass ?? return "NSObject";
+        return ctx.ffi.classes.items[pIdx].runtimePath;
     }
 
     private appendObjcEncoding :: (
@@ -322,6 +312,17 @@ sema_objc_class :: scope {
         return false;
     }
 
+    // ── Symbols of a class ────────────────────────────────────────────────
+
+    // Two classes can share an sx name. Their runtime names differ.
+    private classSymbol :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32, suffix: string) -> string {
+        return concat("__", concat(ctx.ffi.classes.items[clsIdx].runtimePath, suffix));
+    }
+
+    private memberImpSymbol :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32, member: string) -> string {
+        return classSymbol(ctx, clsIdx, concat("_", concat(member, "_imp")));
+    }
+
     // ── Hidden state struct layout and field lookup ───────────────────────
 
     private appendStateFields :: (ctx: *sema_ctx.SemaCtx, fields: *List(sir.FieldRec), targetClsIdx: u32) -> bool {
@@ -349,14 +350,7 @@ sema_objc_class :: scope {
         if existing := ctx.ffi.classes.items[clsIdx].stateStructTy {
             return existing;
         }
-        clsName := ctx.ffi.classes.items[clsIdx].name;
-        nameBuf := List(u8).withCapacity(clsName.len + 7);
-        defer nameBuf.deinit();
-        ir_types.appendStr(*nameBuf, "__");
-        ir_types.appendStr(*nameBuf, clsName);
-        ir_types.appendStr(*nameBuf, "State");
-
-        stateTy := ctx.irMod.types.createNominalStruct(nameBuf.items, false);
+        stateTy := ctx.irMod.types.createNominalStruct(classSymbol(ctx, clsIdx, "State"), false);
         ctx.ffi.classes.items[clsIdx].stateStructTy = stateTy;
 
         fields := List(sir.FieldRec).withCapacity(8);
@@ -482,17 +476,11 @@ sema_objc_class :: scope {
 
     registerDefinedClassStubs :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32) {
         ctx.irMod.usesObjc = true;
-        clsName := ctx.ffi.classes.items[clsIdx].name;
         pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
 
         if ctx.ffi.classes.items[clsIdx].stateIvarGid == null {
-            ivarBuf := List(u8).withCapacity(clsName.len + 13);
-            defer ivarBuf.deinit();
-            ir_types.appendStr(*ivarBuf, "__");
-            ir_types.appendStr(*ivarBuf, clsName);
-            ir_types.appendStr(*ivarBuf, "_state_ivar");
             ivarGid := ctx.irMod.addGlobal(sir.GlobalRec{
-                name = ctx.irMod.types.internString(ivarBuf.items),
+                name = ctx.irMod.types.internString(classSymbol(ctx, clsIdx, "_state_ivar")),
                 ty = pVoid,
                 isExtern = false,
                 isConst = false,
@@ -502,13 +490,8 @@ sema_objc_class :: scope {
         }
 
         if ctx.ffi.classes.items[clsIdx].classSlotGid == null {
-            clsBuf := List(u8).withCapacity(clsName.len + 8);
-            defer clsBuf.deinit();
-            ir_types.appendStr(*clsBuf, "__");
-            ir_types.appendStr(*clsBuf, clsName);
-            ir_types.appendStr(*clsBuf, "_class");
             clsSlotGid := ctx.irMod.addGlobal(sir.GlobalRec{
-                name = ctx.irMod.types.internString(clsBuf.items),
+                name = ctx.irMod.types.internString(classSymbol(ctx, clsIdx, "_class")),
                 ty = pVoid,
                 isExtern = false,
                 isConst = false,
@@ -571,6 +554,38 @@ sema_objc_class :: scope {
         ctx.irMod.types.setStructFields(tid, fs[0..2]);
         ctx.ffi.objcSuperStructTy = tid;
         return tid;
+    }
+
+    // The address of an `objc_super` that names `receiver` and `cls`.
+    private emitObjcSuper :: (ctx: *sema_ctx.SemaCtx, receiver: u32, cls: u32) -> u32 {
+        pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
+        pPVoid := ctx.irMod.types.pointerTo(pVoid);
+        superTy := ensureObjcSuperStructType(ctx);
+        superPtr := ctx.builder.alloca(superTy);
+        ctx.builder.store(ctx.builder.structGep(pPVoid, superPtr, 0, superTy), receiver, pVoid);
+        ctx.builder.store(ctx.builder.structGep(pPVoid, superPtr, 1, superTy), cls, pVoid);
+        return superPtr;
+    }
+
+    private emitDefinedClassLoad :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32) -> u32 {
+        pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
+        slot := ctx.ffi.classes.items[clsIdx].classSlotGid?!;
+        return ctx.builder.load(pVoid, ctx.builder.globalAddr(ctx.irMod.types.pointerTo(pVoid), slot));
+    }
+
+    // Sends `sel` from the method that `frame` names to the method of its base class.
+    emitSuperSend :: (ctx: *sema_ctx.SemaCtx, frame: sema_ctx.RuntimeMethodFrame, isClassMethod: bool, retTy: u32, sel: string, args: []u32) -> u32 {
+        pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
+        cls := emitDefinedClassLoad(ctx, frame.clsIdx);
+        if isClassMethod {
+            // The class methods of a class are the methods of its metaclass.
+            p1 : [1]u32 = .[ pVoid ];
+            getClassFid := ensureCRuntimeDecl(ctx, "object_getClass", p1[0..1], pVoid);
+            clsArgs : [1]u32 = .[ cls ];
+            cls = ctx.builder.call(pVoid, getClassFid, clsArgs[0..1]);
+        }
+        superPtr := emitObjcSuper(ctx, frame.receiver, cls);
+        return ctx.builder.objcMsgSendSuper(retTy, superPtr, sema_ffi.loadObjcSelectorSlot(ctx, sel), args);
     }
 
     emitGetStatePtr :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32, objRef: u32) -> ?u32 {
@@ -649,12 +664,7 @@ sema_objc_class :: scope {
         ogcArgs : [1]u32 = .[ parentCls ];
         parentMeta := ctx.builder.call(pVoid, objGetClassFid, ogcArgs[0..1]);
 
-        superTy := ensureObjcSuperStructType(ctx);
-        superAlloca := ctx.builder.alloca(superTy);
-        recvGep := ctx.builder.structGep(pPVoid, superAlloca, 0, superTy);
-        ctx.builder.store(recvGep, clsRef, pVoid);
-        sclsGep := ctx.builder.structGep(pPVoid, superAlloca, 1, superTy);
-        ctx.builder.store(sclsGep, parentMeta, pVoid);
+        superPtr := emitObjcSuper(ctx, clsRef, parentMeta);
 
         selRegFid := ensureCRuntimeDecl(ctx, "sel_registerName", p1[0..1], pVoid);
         selStr := ctx.builder.constString(pVoid, "alloc");
@@ -662,7 +672,7 @@ sema_objc_class :: scope {
         selAlloc := ctx.builder.call(pVoid, selRegFid, selArgs[0..1]);
 
         sendSuperFid := ensureCRuntimeDecl(ctx, "objc_msgSendSuper", p2[0..2], pVoid);
-        sendArgs : [2]u32 = .[ superAlloca, selAlloc ];
+        sendArgs : [2]u32 = .[ superPtr, selAlloc ];
         instance := ctx.builder.call(pVoid, sendSuperFid, sendArgs[0..2]);
 
         stateTy := ensureStateStructType(ctx, clsIdx) ?? return null;
@@ -758,18 +768,14 @@ sema_objc_class :: scope {
         clsScopeId := ctx.ffi.classes.items[clsIdx].scopeId;
         pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
 
-        impBuf := List(u8).withCapacity(clsName.len + 12);
-        defer impBuf.deinit();
-        ir_types.appendStr(*impBuf, "__");
-        ir_types.appendStr(*impBuf, clsName);
-        ir_types.appendStr(*impBuf, "_alloc_imp");
+        impName := classSymbol(ctx, clsIdx, "_alloc_imp");
 
         params : [2]sir.ParamRec = .[
             sir.ParamRec{ name = ctx.irMod.types.internString("cls"), ty = pVoid },
             sir.ParamRec{ name = ctx.irMod.types.internString("_cmd"), ty = pVoid },
         ];
-        impFid := ctx.irMod.declareFunc(impBuf.items, params[0..2], pVoid, false, .c_cc, .external);
-        ctx.syncFuncInfo(impFid, impBuf.items, params[0..2], pVoid, false, false, false);
+        impFid := ctx.irMod.declareFunc(impName, params[0..2], pVoid, false, .c_cc, .external);
+        ctx.syncFuncInfo(impFid, impName, params[0..2], pVoid, false, false, false);
         ctx.funcs.items[impFid].bodyLowered = true;
 
         savedFn := ctx.fnState;
@@ -809,30 +815,9 @@ sema_objc_class :: scope {
     }
 
     private emitSuperDealloc :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32, selfRef: u32) {
-        pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
-        pPVoid := ctx.irMod.types.pointerTo(pVoid);
-        superTy := ensureObjcSuperStructType(ctx);
-        superAlloca := ctx.builder.alloca(superTy);
-
-        recvGep := ctx.builder.structGep(pPVoid, superAlloca, 0, superTy);
-        ctx.builder.store(recvGep, selfRef, pVoid);
-
-        clsSlotGid := ctx.ffi.classes.items[clsIdx].classSlotGid ?? return;
-        clsAddr := ctx.builder.globalAddr(pPVoid, clsSlotGid);
-        clsVal := ctx.builder.load(pVoid, clsAddr);
-        clsGep := ctx.builder.structGep(pPVoid, superAlloca, 1, superTy);
-        ctx.builder.store(clsGep, clsVal, pVoid);
-
-        p1 : [1]u32 = .[ pVoid ];
-        p2 : [2]u32 = .[ pVoid, pVoid ];
-        selRegFid := ensureCRuntimeDecl(ctx, "sel_registerName", p1[0..1], pVoid);
-        selStr := ctx.builder.constString(pVoid, "dealloc");
-        selArgs : [1]u32 = .[ selStr ];
-        selDealloc := ctx.builder.call(pVoid, selRegFid, selArgs[0..1]);
-
-        sendSuper2Fid := ensureCRuntimeDecl(ctx, "objc_msgSendSuper2", p2[0..2], ir_types.TYPE_VOID);
-        sendArgs : [2]u32 = .[ superAlloca, selDealloc ];
-        _ = ctx.builder.call(ir_types.TYPE_VOID, sendSuper2Fid, sendArgs[0..2]);
+        superPtr := emitObjcSuper(ctx, selfRef, emitDefinedClassLoad(ctx, clsIdx));
+        noArgs : [0]u32 = .[];
+        _ = ctx.builder.objcMsgSendSuper(ir_types.TYPE_VOID, superPtr, sema_ffi.loadObjcSelectorSlot(ctx, "dealloc"), noArgs[0..0]);
     }
 
     private emitDeallocImp :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32) -> ?u32 {
@@ -842,18 +827,14 @@ sema_objc_class :: scope {
         pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
         pPVoid := ctx.irMod.types.pointerTo(pVoid);
 
-        impBuf := List(u8).withCapacity(clsName.len + 14);
-        defer impBuf.deinit();
-        ir_types.appendStr(*impBuf, "__");
-        ir_types.appendStr(*impBuf, clsName);
-        ir_types.appendStr(*impBuf, "_dealloc_imp");
+        impName := classSymbol(ctx, clsIdx, "_dealloc_imp");
 
         params : [2]sir.ParamRec = .[
             sir.ParamRec{ name = ctx.irMod.types.internString("self"), ty = pVoid },
             sir.ParamRec{ name = ctx.irMod.types.internString("_cmd"), ty = pVoid },
         ];
-        impFid := ctx.irMod.declareFunc(impBuf.items, params[0..2], ir_types.TYPE_VOID, false, .c_cc, .external);
-        ctx.syncFuncInfo(impFid, impBuf.items, params[0..2], ir_types.TYPE_VOID, false, false, false);
+        impFid := ctx.irMod.declareFunc(impName, params[0..2], ir_types.TYPE_VOID, false, .c_cc, .external);
+        ctx.syncFuncInfo(impFid, impName, params[0..2], ir_types.TYPE_VOID, false, false, false);
         ctx.funcs.items[impFid].bodyLowered = true;
 
         savedFn := ctx.fnState;
@@ -987,8 +968,7 @@ sema_objc_class :: scope {
         methodsOut: *List(sir.ObjcMethodRec),
     ) -> bool {
         bodyNode := md.body ?? return true;
-        cls := ctx.ffi.classes.items[clsIdx];
-        if ctx.failedDecls.get(sema_ctx.SemaCtx.declKey(cls.modId, cls.nodeId)) != null { return true; }
+        if sema_ffi.declarationFailed(ctx, clsIdx) { return true; }
         tree := ctx.treeOf(entry.modId);
         clsName := ctx.ffi.classes.items[clsIdx].name;
         clsTid := ctx.ffi.classes.items[clsIdx].tid;
@@ -1004,6 +984,12 @@ sema_objc_class :: scope {
                 ty = ctx.irMod.types.pointerTo(ctxTy),
             });
         }
+        receiver := bodyParams.len as u32;
+        // The body of a class method takes the class that got the message, which `super` sends to.
+        if md.is_static {
+            bodyParams.append(sir.ParamRec{ name = ctx.irMod.types.internString("__cls"), ty = pVoid });
+        }
+        firstDeclared := bodyParams.len;
 
         paramTys := List(u32).withCapacity(md.params.len as i64);
         defer paramTys.deinit();
@@ -1053,9 +1039,7 @@ sema_objc_class :: scope {
             hasImplicitCtx = hasCtx,
             ctxPtrRef = if hasCtx then 0 as u32 else null,
             subst = sema_ctx.TypeSubst{ selfType = clsTid },
-            currentRuntimeClass = clsIdx,
-            currentRuntimeMethodMod = entry.modId,
-            currentRuntimeMethodIdx = entry.methodIdx,
+            runtimeMethod = sema_ctx.RuntimeMethodFrame{ clsIdx = clsIdx, entry = entry, receiver = receiver },
             declPath = sema_site.buildDeclPath(ctx, entry.modId, entry.scopeId, bodyNameBuf.items),
             declNodeId = bodyNode,
         };
@@ -1065,8 +1049,7 @@ sema_objc_class :: scope {
         ctx.builder.switchToBlock(entryBlk);
         ctx.pushScope();
 
-        paramStart : i64 = if hasCtx then 1 else 0;
-        bi := paramStart;
+        bi := firstDeclared;
         while bi < bodyParams.len {
             p := bodyParams.items[bi];
             slot := ctx.builder.alloca(p.ty);
@@ -1133,16 +1116,10 @@ sema_objc_class :: scope {
         encoding := objcTypeEncodingFromSignature(ctx, retTy, userParamTys.items, entry.modId, bodyNode) ?? return false;
         derived := sema_ffi.deriveObjcSelector(md, userParamTys.len);
 
-        impNameBuf := List(u8).withCapacity(clsName.len + md.name.len + 8);
-        defer impNameBuf.deinit();
-        ir_types.appendStr(*impNameBuf, "__");
-        ir_types.appendStr(*impNameBuf, clsName);
-        impNameBuf.append('_');
-        ir_types.appendStr(*impNameBuf, md.name);
-        ir_types.appendStr(*impNameBuf, "_imp");
+        impName := memberImpSymbol(ctx, clsIdx, md.name);
 
-        impFid := ctx.irMod.declareFunc(impNameBuf.items, impParams.items, retTy, false, .c_cc, .external);
-        ctx.syncFuncInfo(impFid, impNameBuf.items, impParams.items, retTy, false, false, false);
+        impFid := ctx.irMod.declareFunc(impName, impParams.items, retTy, false, .c_cc, .external);
+        ctx.syncFuncInfo(impFid, impName, impParams.items, retTy, false, false, false);
         ctx.funcs.items[impFid].bodyLowered = true;
 
         savedImpFn := ctx.fnState;
@@ -1169,11 +1146,8 @@ sema_objc_class :: scope {
             };
             callArgs.append(ctxSlot);
         }
-        if !md.is_static {
-            selfTy := paramTys.items[0];
-            recvArg := if selfTy == pVoid then 0 as u32 else ctx.builder.conv(.bitcast, 0, pVoid, selfTy);
-            callArgs.append(recvArg);
-        }
+        selfTy := if md.is_static then pVoid else paramTys.items[0];
+        callArgs.append(if selfTy == pVoid then 0 as u32 else ctx.builder.conv(.bitcast, 0, pVoid, selfTy));
         ip : u32 = 2;
         while (ip as i64) < impParams.len {
             callArgs.append(ip);
@@ -1212,23 +1186,15 @@ sema_objc_class :: scope {
         fieldTy: u32,
         kind: ObjcPropertyKind,
     ) -> ?u32 {
-        clsName := ctx.ffi.classes.items[clsIdx].name;
         pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
-
-        impBuf := List(u8).withCapacity(clsName.len + field.name.len + 8);
-        defer impBuf.deinit();
-        ir_types.appendStr(*impBuf, "__");
-        ir_types.appendStr(*impBuf, clsName);
-        impBuf.append('_');
-        ir_types.appendStr(*impBuf, field.name);
-        ir_types.appendStr(*impBuf, "_imp");
+        impName := memberImpSymbol(ctx, clsIdx, field.name);
 
         params : [2]sir.ParamRec = .[
             sir.ParamRec{ name = ctx.irMod.types.internString("self"), ty = pVoid },
             sir.ParamRec{ name = ctx.irMod.types.internString("_cmd"), ty = pVoid },
         ];
-        impFid := ctx.irMod.declareFunc(impBuf.items, params[0..2], fieldTy, false, .c_cc, .external);
-        ctx.syncFuncInfo(impFid, impBuf.items, params[0..2], fieldTy, false, false, false);
+        impFid := ctx.irMod.declareFunc(impName, params[0..2], fieldTy, false, .c_cc, .external);
+        ctx.syncFuncInfo(impFid, impName, params[0..2], fieldTy, false, false, false);
         ctx.funcs.items[impFid].bodyLowered = true;
 
         savedFn := ctx.fnState;
@@ -1288,24 +1254,16 @@ sema_objc_class :: scope {
         fieldTy: u32,
         kind: ObjcPropertyKind,
     ) -> ?u32 {
-        clsName := ctx.ffi.classes.items[clsIdx].name;
         pVoid := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
-
-        impBuf := List(u8).withCapacity(clsName.len + setterBase.len + 8);
-        defer impBuf.deinit();
-        ir_types.appendStr(*impBuf, "__");
-        ir_types.appendStr(*impBuf, clsName);
-        impBuf.append('_');
-        ir_types.appendStr(*impBuf, setterBase);
-        ir_types.appendStr(*impBuf, "_imp");
+        impName := memberImpSymbol(ctx, clsIdx, setterBase);
 
         params : [3]sir.ParamRec = .[
             sir.ParamRec{ name = ctx.irMod.types.internString("self"), ty = pVoid },
             sir.ParamRec{ name = ctx.irMod.types.internString("_cmd"), ty = pVoid },
             sir.ParamRec{ name = ctx.irMod.types.internString("val"), ty = fieldTy },
         ];
-        impFid := ctx.irMod.declareFunc(impBuf.items, params[0..3], ir_types.TYPE_VOID, false, .c_cc, .external);
-        ctx.syncFuncInfo(impFid, impBuf.items, params[0..3], ir_types.TYPE_VOID, false, false, false);
+        impFid := ctx.irMod.declareFunc(impName, params[0..3], ir_types.TYPE_VOID, false, .c_cc, .external);
+        ctx.syncFuncInfo(impFid, impName, params[0..3], ir_types.TYPE_VOID, false, false, false);
         ctx.funcs.items[impFid].bodyLowered = true;
 
         savedFn := ctx.fnState;
@@ -1502,15 +1460,15 @@ sema_objc_class :: scope {
 
             cls : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[clsIdx];
             parentName := resolveObjcParentName(ctx, clsIdx);
-            conformances := List(u32).withCapacity(cls.implementsAliases.len);
+            conformances := List(u32).withCapacity(cls.interfaces.len);
             ii : i64 = 0;
-            while ii < cls.implementsAliases.len {
-                conformances.append(ctx.irMod.types.internString(cls.implementsAliases.items[ii]));
+            while ii < cls.interfaces.len {
+                conformances.append(ctx.irMod.types.internString(sema_ffi.interfaceRuntimeName(ctx, cls.interfaces.items[ii])));
                 ii += 1;
             }
 
             ctx.irMod.objcDefinedClasses.append(sir.ObjcDefinedClassRec{
-                name = ctx.irMod.types.internString(cls.name),
+                name = ctx.irMod.types.internString(cls.runtimePath),
                 superName = ctx.irMod.types.internString(parentName),
                 classSlot = cls.classSlotGid?!,
                 stateIvarSlot = cls.stateIvarGid?!,

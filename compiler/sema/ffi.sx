@@ -143,22 +143,9 @@ sema_ffi :: scope {
         return k == .pointer or k == .many_pointer;
     }
 
-    private lookupRuntimeClassPath :: (ctx: *sema_ctx.SemaCtx, scopeId: u32, name: string) -> ?string {
-        if d := sema_types.resolveDeclName(ctx, scopeId, name, false) {
-            if fd := sema_types.followDeclAlias(ctx, d) {
-                if fd.kind == .runtime_class_d {
-                    if tid := ctx.declToType.get(sema_ctx.SemaCtx.declKey(fd.modId, fd.nodeId)) {
-                        if ci := runtimeClassOfType(ctx, tid) {
-                            return ctx.ffi.classes.items[ci].runtimePath;
-                        }
-                    }
-                }
-            }
-        }
-        if ci := ctx.ffi.classByName.get(name) {
-            return ctx.ffi.classes.items[ci].runtimePath;
-        }
-        return null;
+    private runtimePathOfType :: (ctx: *sema_ctx.SemaCtx, tid: u32) -> ?string {
+        ci := runtimeClassOfType(ctx, tid) ?? return null;
+        return ctx.ffi.classes.items[ci].runtimePath;
     }
 
     private writeJniType :: (ctx: *sema_ctx.SemaCtx, buf: *List(u8), modId: u32, scopeId: u32, enclosingPath: string, typeNode: ?ast.NodeId) -> ?string {
@@ -208,10 +195,10 @@ sema_ffi :: scope {
                     targetPath = enclosingPath;
                 } else if !targetIsRaw and slice.equal(targetName, "void") {
                     targetPath = "java/lang/Object";
-                } else if p := lookupRuntimeClassPath(ctx, scopeId, targetName) {
-                    targetPath = p;
                 } else {
-                    return "UnknownClassAlias";
+                    noSubst := sema_ctx.TypeSubst{};
+                    tid := sema_types.resolveConcreteType(ctx, modId, scopeId, inner, *noSubst) ?? return "UnknownClassAlias";
+                    targetPath = runtimePathOfType(ctx, tid) ?? return "UnknownClassAlias";
                 }
                 buf.append('L');
                 ir_types.appendStr(buf, targetPath);
@@ -483,19 +470,22 @@ sema_ffi :: scope {
         }
     }
 
+    interfaceRuntimeName :: (ctx: *sema_ctx.SemaCtx, iface: sema_ctx.RuntimeInterface) -> string {
+        ci := iface.clsIdx ?? return iface.name;
+        return ctx.ffi.classes.items[ci].runtimePath;
+    }
+
     private javaSuperclass :: (ctx: *sema_ctx.SemaCtx, cls: *sema_ctx.RuntimeClassInfo) -> string {
-        if alias := cls.extendsAlias {
-            if path := lookupRuntimeClassPath(ctx, cls.extendsScopeId, alias) {
-                buf := List(u8).withCapacity(path.len);
-                appendDotted(*buf, path);
-                return buf.items;
-            }
-            return alias;
+        if superIdx := cls.superClass {
+            path := ctx.ffi.classes.items[superIdx].runtimePath;
+            buf := List(u8).withCapacity(path.len);
+            appendDotted(*buf, path);
+            return buf.items;
         }
         return if cls.isMain then "android.app.Activity" else "java.lang.Object";
     }
 
-    private emitJavaType :: (ctx: *sema_ctx.SemaCtx, buf: *List(u8), modId: u32, scopeId: u32, typeNode: ast.NodeId) -> bool {
+    private emitJavaType :: (ctx: *sema_ctx.SemaCtx, buf: *List(u8), clsIdx: u32, modId: u32, scopeId: u32, typeNode: ast.NodeId) -> bool {
         tree := ctx.treeOf(modId);
         match tree.nodes.items[typeNode].data {
             case .type_expr: |teIdx| {
@@ -514,9 +504,11 @@ sema_ffi :: scope {
                     ir_types.appendStr(buf, "Object");
                     return true;
                 }
-                if path := lookupRuntimeClassPath(ctx, scopeId, targetName) {
-                    appendDotted(buf, path);
-                    return true;
+                if tid := resolveRuntimeClassMemberType(ctx, clsIdx, modId, scopeId, inner) {
+                    if path := runtimePathOfType(ctx, tid) {
+                        appendDotted(buf, path);
+                        return true;
+                    }
                 }
                 appendDotted(buf, targetName);
                 return true;
@@ -525,7 +517,7 @@ sema_ffi :: scope {
         }
     }
 
-    private emitJavaParamList :: (ctx: *sema_ctx.SemaCtx, buf: *List(u8), entry: sema_ctx.RuntimeMethodEntry, md: ast.RuntimeMethodDecl, sigOpt: ?*JniJavaSig) -> bool {
+    private emitJavaParamList :: (ctx: *sema_ctx.SemaCtx, buf: *List(u8), clsIdx: u32, entry: sema_ctx.RuntimeMethodEntry, md: ast.RuntimeMethodDecl, sigOpt: ?*JniJavaSig) -> bool {
         tree := ctx.treeOf(entry.modId);
         start : u32 = if md.is_static then 0 else 1;
         pi := start;
@@ -536,7 +528,7 @@ sema_ffi :: scope {
                 ir_types.appendStr(buf, sig.params.items[idx]);
             } else {
                 pNode := tree.nodeIds.items[md.params.start + pi];
-                if !emitJavaType(ctx, buf, entry.modId, entry.scopeId, pNode) { return false; }
+                if !emitJavaType(ctx, buf, clsIdx, entry.modId, entry.scopeId, pNode) { return false; }
             }
             buf.append(' ');
             ir_types.appendStr(buf, tree.strings.items[md.param_names.start + pi]);
@@ -558,19 +550,20 @@ sema_ffi :: scope {
         }
     }
 
-    private emitJavaReturnType :: (ctx: *sema_ctx.SemaCtx, buf: *List(u8), entry: sema_ctx.RuntimeMethodEntry, md: ast.RuntimeMethodDecl, sigOpt: ?*JniJavaSig) -> bool {
+    private emitJavaReturnType :: (ctx: *sema_ctx.SemaCtx, buf: *List(u8), clsIdx: u32, entry: sema_ctx.RuntimeMethodEntry, md: ast.RuntimeMethodDecl, sigOpt: ?*JniJavaSig) -> bool {
         if sig := sigOpt {
             ir_types.appendStr(buf, sig.ret);
             return true;
         }
         if rt := md.return_type {
-            return emitJavaType(ctx, buf, entry.modId, entry.scopeId, rt);
+            return emitJavaType(ctx, buf, clsIdx, entry.modId, entry.scopeId, rt);
         }
         ir_types.appendStr(buf, "void");
         return true;
     }
 
-    private emitJavaSource :: (ctx: *sema_ctx.SemaCtx, cls: *sema_ctx.RuntimeClassInfo, libName: ?string) -> string {
+    private emitJavaSource :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32, libName: ?string) -> string {
+        cls : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[clsIdx];
         buf := List(u8).withCapacity(512);
         lastSlash : ?i64 = null;
         si : i64 = 0;
@@ -591,19 +584,14 @@ sema_ffi :: scope {
         }
         ir_types.appendStr(*buf, "public class ");
         ir_types.appendStr(*buf, clsSimple);
-        if cls.isMain or cls.extendsAlias != null {
+        if cls.isMain or cls.superClass != null {
             ir_types.appendStr(*buf, " extends ");
             ir_types.appendStr(*buf, javaSuperclass(ctx, cls));
         }
         ii : i64 = 0;
-        while ii < cls.implementsAliases.len {
+        while ii < cls.interfaces.len {
             ir_types.appendStr(*buf, if ii == 0 then " implements " else ", ");
-            alias := cls.implementsAliases.items[ii];
-            if path := lookupRuntimeClassPath(ctx, cls.scopeId, alias) {
-                appendDotted(*buf, path);
-            } else {
-                ir_types.appendStr(*buf, alias);
-            }
+            appendDotted(*buf, interfaceRuntimeName(ctx, cls.interfaces.items[ii]));
             ii += 1;
         }
         ir_types.appendStr(*buf, " {\n");
@@ -617,7 +605,7 @@ sema_ffi :: scope {
             fe := cls.fields.items[fi];
             fd := ctx.treeOf(fe.modId).runtimeFields.items[fe.fieldIdx];
             ir_types.appendStr(*buf, "    private ");
-            _ = emitJavaType(ctx, *buf, fe.modId, fe.scopeId, fd.field_type);
+            _ = emitJavaType(ctx, *buf, clsIdx, fe.modId, fe.scopeId, fd.field_type);
             buf.append(' ');
             ir_types.appendStr(*buf, fd.name);
             ir_types.appendStr(*buf, ";\n");
@@ -632,7 +620,7 @@ sema_ffi :: scope {
                 ir_types.appendStr(*buf, "    public ");
                 ir_types.appendStr(*buf, clsSimple);
                 buf.append('(');
-                _ = emitJavaParamList(ctx, *buf, me, md, null);
+                _ = emitJavaParamList(ctx, *buf, clsIdx, me, md, null);
                 ir_types.appendStr(*buf, ") {\n        super(");
                 emitJavaArgList(mtree, *buf, md);
                 ir_types.appendStr(*buf, ");\n    }\n");
@@ -662,11 +650,11 @@ sema_ffi :: scope {
                     else: {}
                 }
                 sigPtr : ?*JniJavaSig = if hasSig then *sigVal else null;
-                _ = emitJavaReturnType(ctx, *buf, me, md, sigPtr);
+                _ = emitJavaReturnType(ctx, *buf, clsIdx, me, md, sigPtr);
                 buf.append(' ');
                 ir_types.appendStr(*buf, md.name);
                 buf.append('(');
-                _ = emitJavaParamList(ctx, *buf, me, md, sigPtr);
+                _ = emitJavaParamList(ctx, *buf, clsIdx, me, md, sigPtr);
                 ir_types.appendStr(*buf, ") {\n        ");
                 if givesResult(mtree, md.return_type) { ir_types.appendStr(*buf, "return "); }
                 ir_types.appendStr(*buf, "sx_");
@@ -695,11 +683,11 @@ sema_ffi :: scope {
                 }
                 sigPtr : ?*JniJavaSig = if hasSig then *sigVal else null;
                 ir_types.appendStr(*buf, "    private native ");
-                _ = emitJavaReturnType(ctx, *buf, me, md, sigPtr);
+                _ = emitJavaReturnType(ctx, *buf, clsIdx, me, md, sigPtr);
                 ir_types.appendStr(*buf, " sx_");
                 ir_types.appendStr(*buf, md.name);
                 buf.append('(');
-                _ = emitJavaParamList(ctx, *buf, me, md, sigPtr);
+                _ = emitJavaParamList(ctx, *buf, clsIdx, me, md, sigPtr);
                 ir_types.appendStr(*buf, ");\n");
                 if hasSig { sigVal.params.deinit(); }
             }
@@ -734,15 +722,10 @@ sema_ffi :: scope {
     ) {
         idxs := List(u32){};
         defer idxs.deinit();
-        seen := ir_types.StrMap{};
-        defer seen.deinit();
         ci : i64 = 0;
         while ci < ctx.ffi.classes.len {
             cls : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[ci];
-            if !cls.isExtern and cls.runtime == .jni_class and seen.get(cls.runtimePath) == null {
-                seen.put(cls.runtimePath, 1);
-                idxs.append(ci as u32);
-            }
+            if !cls.isExtern and cls.runtime == .jni_class { idxs.append(ci as u32); }
             ci += 1;
         }
         si : i64 = 1;
@@ -762,7 +745,7 @@ sema_ffi :: scope {
         while ii < idxs.len {
             cls : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[idxs.items[ii]];
             outPaths.append(cls.runtimePath);
-            outSources.append(emitJavaSource(ctx, cls, libName));
+            outSources.append(emitJavaSource(ctx, idxs.items[ii], libName));
             outSupers.append(javaSuperclass(ctx, cls));
             if cls.isMain {
                 outMains.append(cls.runtimePath);
@@ -773,90 +756,220 @@ sema_ffi :: scope {
 
     // ── Runtime class registration and hierarchy queries ──────────────────
 
-    private extendsAliasInDecl :: (tree: *ast.Ast, rcd: ast.RuntimeClassDecl) -> ?string {
-        mi : u32 = 0;
-        while mi < rcd.members.len {
-            match tree.runtimeMembers.items[rcd.members.start + mi] {
-                case .extends_alias: |ea| return ea;
-                else: {}
-            }
-            mi += 1;
+    private runtimeDeclAt :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId) -> ?ast.RuntimeClassDecl {
+        tree := ctx.treeOf(modId);
+        match tree.nodes.items[nid].data {
+            case .runtime_class_decl: |idx| return tree.runtimeDecls.items[idx];
+            else: return null;
         }
+    }
+
+    private isInterfaceKind :: (rk: ast.RuntimeKind) -> bool {
+        return rk == .jni_interface or rk == .objc_protocol or rk == .swift_protocol;
+    }
+
+    private canExtend :: (rk: ast.RuntimeKind, baseKind: ast.RuntimeKind) -> bool {
+        return runtimeFamily(rk) == runtimeFamily(baseKind) and (isInterfaceKind(rk) or !isInterfaceKind(baseKind));
+    }
+
+    private runtimeDirective :: (rk: ast.RuntimeKind) -> string {
+        match rk {
+            case .jni_class: return "@JniClass";
+            case .jni_interface: return "@JniInterface";
+            case .objc_class: return "@ObjcClass";
+            case .objc_protocol: return "@ObjcProtocol";
+            case .swift_class: return "@SwiftClass";
+            case .swift_struct: return "@SwiftStruct";
+            case .swift_protocol: return "@SwiftProtocol";
+        }
+    }
+
+    // The declaration of the class that `extends =` of the declaration at `nid` names.
+    private baseClassDecl :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, runtime: ast.RuntimeKind, base: ast.RuntimeBase, inBody: bool) -> ?symbols.DeclEntry {
+        d := sema_types.resolveDeclName(ctx, scopeId, base.name, inBody, sema_types.AmbiguitySite{ modId = modId, nid = nid, form = .type_ref }) ?? {
+            if ctx.hasErr() { return null; }
+            ctx.setErrAtSpan(modId, base.span, sema_types.missingMemberMsg(ctx, modId, scopeId, base.name) ?? concat("unknown base class '", concat(base.name, "'")));
+            return null;
+        };
+        fd := sema_types.followDeclAlias(ctx, d) ?? return null;
+        if named := runtimeDeclAt(ctx, fd.modId, fd.nodeId) {
+            if canExtend(runtime, named.runtime) { return fd; }
+        }
+        ctx.setErrAtSpan(modId, base.span, concat("'", concat(base.name, concat("' is not a class that `", concat(runtimeDirective(runtime), "` declares")))));
         return null;
     }
 
-    private checkExtendsClosesCycle :: (
-        ctx: *sema_ctx.SemaCtx,
-        key: string,
-        startParent: ?string,
-        modId: u32,
-        nid: ast.NodeId,
-        extendsSpan: ?token.Span,
-    ) -> bool {
-        walk := startParent ?? return false;
+    // Records `superIdx` as the base that the declaration at `nid` gives to the class `clsIdx`.
+    private setSuperClass :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32, superIdx: u32, modId: u32, nid: ast.NodeId, base: ast.RuntimeBase) -> bool {
+        cls : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[clsIdx];
+        if prior := cls.superClass {
+            if prior == superIdx { return true; }
+            msg := List(u8).withCapacity(160);
+            ir_types.appendStr(*msg, "extern runtime-class '");
+            ir_types.appendStr(*msg, cls.name);
+            ir_types.appendStr(*msg, "': extends = disagrees — '");
+            ir_types.appendStr(*msg, ctx.ffi.classes.items[prior].name);
+            ir_types.appendStr(*msg, "' (in ");
+            ir_types.appendStr(*msg, ctx.graph.modules.items[cls.modId].path);
+            ir_types.appendStr(*msg, ") vs '");
+            ir_types.appendStr(*msg, base.name);
+            ir_types.appendStr(*msg, "' (in ");
+            ir_types.appendStr(*msg, ctx.graph.modules.items[modId].path);
+            ir_types.appendStr(*msg, ")");
+            ctx.setErrAt(modId, nid, msg.items);
+            return false;
+        }
         chain := List(u8).withCapacity(64);
-        ir_types.appendStr(*chain, key);
-        steps : i64 = 0;
-        limit := ctx.ffi.classes.len + 2;
-        while steps < limit {
+        ir_types.appendStr(*chain, "cyclic `extends =` chain: ");
+        ir_types.appendStr(*chain, cls.name);
+        walk := superIdx;
+        while true {
             ir_types.appendStr(*chain, " extends ");
-            ir_types.appendStr(*chain, walk);
-            if slice.equal(walk, key) {
-                msg := concat("cyclic `extends =` chain: ", chain.items);
-                if sp := extendsSpan {
-                    ctx.setErrAtSpan(modId, sp, msg);
-                } else {
-                    ctx.setErrAt(modId, nid, msg);
-                }
-                return true;
+            ir_types.appendStr(*chain, ctx.ffi.classes.items[walk].name);
+            if walk == clsIdx {
+                ctx.setErrAtSpan(modId, base.span, chain.items);
+                return false;
             }
-            pIdx := ctx.ffi.classByName.get(walk) ?? {
-                chain.deinit();
-                return false;
-            };
-            walk = ctx.ffi.classes.items[pIdx].extendsAlias ?? {
-                chain.deinit();
-                return false;
-            };
-            steps += 1;
+            walk = ctx.ffi.classes.items[walk].superClass ?? break;
         }
         chain.deinit();
-        return false;
+        cls.superClass = superIdx;
+        return true;
     }
 
-    registerRuntimeClassDecl :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId) -> ?u32 {
-        dKey := sema_ctx.SemaCtx.declKey(modId, nid);
-        if existingTid := ctx.declToType.get(dKey) {
-            return existingTid;
+    // Gives the class `clsIdx` the base that the declaration at `nid` names, and links that base.
+    private linkBase :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32, modId: u32, scopeId: u32, nid: ast.NodeId, runtime: ast.RuntimeKind, base: ast.RuntimeBase, inBody: bool) -> bool {
+        d := baseClassDecl(ctx, modId, scopeId, nid, runtime, base, inBody) ?? return false;
+        entered := enteredClass(ctx, d.modId, d.nodeId);
+        superIdx := entered ?? enterRuntimeClass(ctx, d.modId, d.scopeId, d.nodeId) ?? return false;
+        // The link of the base looks for a cycle through this class, so the class takes its base first.
+        if !setSuperClass(ctx, clsIdx, superIdx, modId, nid, base) { return false; }
+        return entered != null or linkRuntimeClass(ctx, superIdx, d.modId, d.scopeId, d.nodeId, false);
+    }
+
+    private linkRuntimeClass :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32, modId: u32, scopeId: u32, nid: ast.NodeId, inBody: bool) -> bool {
+        rcd := runtimeDeclAt(ctx, modId, nid) ?? return false;
+        if base := rcd.base {
+            if !linkBase(ctx, clsIdx, modId, scopeId, nid, rcd.runtime, base, inBody) {
+                ctx.failedDecls.put(classDeclKey(ctx, clsIdx), 1);
+                return false;
+            }
         }
         tree := ctx.treeOf(modId);
-        declIdx : u32 = 0;
-        match tree.nodes.items[nid].data {
-            case .runtime_class_decl: |idx| { declIdx = idx; }
-            else: return null;
-        }
-        rcd := tree.runtimeDecls.items[declIdx];
-
-        if existingClsIdx := ctx.ffi.classByName.get(rcd.name) {
-            ex : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[existingClsIdx];
-            if ex.modId == modId and ex.nodeId == nid {
-                ctx.declToType.put(dKey, ex.tid);
-                return ex.tid;
+        mi : u32 = 0;
+        while mi < rcd.members.len {
+            match tree.runtimeMembers.items[rcd.members.start + mi] {
+                case .implements_alias: |name| addInterface(ctx, clsIdx, modId, scopeId, nid, name, inBody);
+                else: {}
             }
+            if ctx.hasErr() { return false; }
+            mi += 1;
+        }
+        return true;
+    }
+
+    private classDeclKey :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32) -> string {
+        cls : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[clsIdx];
+        return sema_ctx.SemaCtx.declKey(cls.modId, cls.nodeId);
+    }
+
+    // Whether the declaration of `clsIdx` or of an ancestor has an error.
+    declarationFailed :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32) -> bool {
+        at := clsIdx;
+        while ctx.failedDecls.get(classDeclKey(ctx, at)) == null {
+            at = ctx.ffi.classes.items[at].superClass ?? return false;
+        }
+        return true;
+    }
+
+    // A failed declaration can hide the class that declares `methodName`. The statement that calls
+    // the method then fails with no error of its own.
+    failsWithItsClass :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32, methodName: string, modId: u32, nid: ast.NodeId) -> bool {
+        if !declarationFailed(ctx, clsIdx) { return false; }
+        ctx.fnState.poisonHit = true;
+        ctx.setErrAt(modId, nid, concat("no method '", concat(methodName, "' on a class whose declaration has an error")));
+        return true;
+    }
+
+    private addInterface :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32, modId: u32, scopeId: u32, nid: ast.NodeId, name: string, inBody: bool) {
+        ii : i64 = 0;
+        while ii < ctx.ffi.classes.items[clsIdx].interfaces.len {
+            if slice.equal(ctx.ffi.classes.items[clsIdx].interfaces.items[ii].name, name) { return; }
+            ii += 1;
+        }
+        iface := sema_ctx.RuntimeInterface{ name = name };
+        if d := sema_types.resolveDeclName(ctx, scopeId, name, inBody, sema_types.AmbiguitySite{ modId = modId, nid = nid, form = .type_ref }) {
+            if fd := sema_types.followDeclAlias(ctx, d) {
+                if named := runtimeDeclAt(ctx, fd.modId, fd.nodeId) {
+                    if runtimeFamily(named.runtime) == runtimeFamily(ctx.ffi.classes.items[clsIdx].runtime) {
+                        tid := registerRuntimeClassDecl(ctx, fd.modId, fd.scopeId, fd.nodeId, false) ?? return;
+                        iface.clsIdx = runtimeClassOfType(ctx, tid);
+                    }
+                }
+            }
+        }
+        ctx.ffi.classes.items[clsIdx].interfaces.append(iface);
+    }
+
+    // Registers the runtime class at `nid`, with the classes that it extends and implements.
+    // `inBody` is true for a declaration in the function body that the compiler lowers.
+    registerRuntimeClassDecl :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, inBody: bool) -> ?u32 {
+        if tid := ctx.declToType.get(sema_ctx.SemaCtx.declKey(modId, nid)) { return tid; }
+        clsIdx := enterRuntimeClass(ctx, modId, scopeId, nid) ?? return null;
+        if !linkRuntimeClass(ctx, clsIdx, modId, scopeId, nid, inBody) { return null; }
+        return ctx.ffi.classes.items[clsIdx].tid;
+    }
+
+    private enteredClass :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId) -> ?u32 {
+        tid := ctx.declToType.get(sema_ctx.SemaCtx.declKey(modId, nid)) ?? return null;
+        return runtimeClassOfType(ctx, tid);
+    }
+
+    private runtimeNameKey :: (rcd: ast.RuntimeClassDecl) -> string {
+        return concat(runtimeKindTagName(rcd.runtime), concat(" ", rcd.runtime_path));
+    }
+
+    private declNameSpan :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, name: string) -> token.Span {
+        sp := ctx.treeOf(modId).nodes.items[nid].span;
+        sp.len = name.len as u32;
+        return sp;
+    }
+
+    // The class that `rcd` cannot stand beside: one of the two defines the runtime class that both
+    // name. An extern declaration under another sx name stands beside the definition.
+    private clashingClass :: (ctx: *sema_ctx.SemaCtx, rcd: ast.RuntimeClassDecl) -> ?u32 {
+        if defined := ctx.ffi.definedByRuntimeName.get(runtimeNameKey(rcd)) {
+            if !rcd.is_extern or slice.equal(ctx.ffi.classes.items[defined].name, rcd.name) { return defined; }
+        }
+        if rcd.is_extern { return null; }
+        viewed := ctx.ffi.externByName.get(rcd.name) ?? return null;
+        ex : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[viewed];
+        return if ex.runtime == rcd.runtime and slice.equal(ex.runtimePath, rcd.runtime_path) then viewed else null;
+    }
+
+    // Makes the class record of the declaration at `nid`, or adds the declaration to the record of
+    // the extern class that it views. The record takes its base when the declaration is linked.
+    private enterRuntimeClass :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId) -> ?u32 {
+        dKey := sema_ctx.SemaCtx.declKey(modId, nid);
+        tree := ctx.treeOf(modId);
+        rcd := runtimeDeclAt(ctx, modId, nid) ?? return null;
+
+        if clash := clashingClass(ctx, rcd) {
+            ex : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[clash];
+            ctx.setErrWithNoteAtSpans(
+                modId, declNameSpan(ctx, modId, nid, rcd.name),
+                concat("duplicate declaration of the runtime class \"", concat(rcd.runtime_path, "\": a class that the program defines has one declaration")),
+                ex.modId, declNameSpan(ctx, ex.modId, ex.nodeId, ex.name),
+                concat("'", concat(ex.name, "' declares it here")),
+            );
+            return null;
+        }
+
+        externIdx := if rcd.is_extern then ctx.ffi.externByName.get(rcd.name) else null;
+        if existingClsIdx := externIdx {
+            ex : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[existingClsIdx];
             srcA := ctx.graph.modules.items[ex.modId].path;
             srcB := ctx.graph.modules.items[modId].path;
-            if !ex.isExtern or !rcd.is_extern {
-                msg := List(u8).withCapacity(128);
-                ir_types.appendStr(*msg, "error: duplicate runtime-class declaration '");
-                ir_types.appendStr(*msg, rcd.name);
-                ir_types.appendStr(*msg, "': an sx-defined (export) class allows exactly one declaration — declared in ");
-                ir_types.appendStr(*msg, srcA);
-                ir_types.appendStr(*msg, " and ");
-                ir_types.appendStr(*msg, srcB);
-                msg.append('\n');
-                ctx.setErr(msg.items);
-                return null;
-            }
             if ex.runtime != rcd.runtime or !slice.equal(ex.runtimePath, rcd.runtime_path) {
                 msg := List(u8).withCapacity(160);
                 ir_types.appendStr(*msg, "error: extern runtime-class name '");
@@ -944,52 +1057,12 @@ sema_ffi :: scope {
                         }
                         ex.fields.append(sema_ctx.RuntimeFieldEntry{ modId = modId, scopeId = scopeId, fieldIdx = fIdx });
                     }
-                    case .extends_alias: |parent| {
-                        if ep := ex.extendsAlias {
-                            if !slice.equal(ep, parent) {
-                                msg := List(u8).withCapacity(160);
-                                ir_types.appendStr(*msg, "extern runtime-class '");
-                                ir_types.appendStr(*msg, rcd.name);
-                                ir_types.appendStr(*msg, "': extends = disagrees — '");
-                                ir_types.appendStr(*msg, ep);
-                                ir_types.appendStr(*msg, "' (in ");
-                                ir_types.appendStr(*msg, srcA);
-                                ir_types.appendStr(*msg, ") vs '");
-                                ir_types.appendStr(*msg, parent);
-                                ir_types.appendStr(*msg, "' (in ");
-                                ir_types.appendStr(*msg, srcB);
-                                ir_types.appendStr(*msg, ")");
-                                ctx.setErrAt(modId, nid, msg.items);
-                                return null;
-                            }
-                        } else {
-                            if checkExtendsClosesCycle(ctx, rcd.name, parent, modId, nid, rcd.extends_span) { return null; }
-                            ex.extendsAlias = parent;
-                            ex.extendsScopeId = scopeId;
-                        }
-                    }
-                    case .implements_alias: |iface| {
-                        dup := false;
-                        ii : i64 = 0;
-                        while ii < ex.implementsAliases.len {
-                            if slice.equal(ex.implementsAliases.items[ii], iface) {
-                                dup = true;
-                                break;
-                            }
-                            ii += 1;
-                        }
-                        if !dup { ex.implementsAliases.append(iface); }
-                    }
+                    case .implements_alias: |_| {}
                 }
                 mi += 1;
             }
             ctx.declToType.put(dKey, ex.tid);
-            return ex.tid;
-        }
-
-        extAlias := extendsAliasInDecl(tree, rcd);
-        if checkExtendsClosesCycle(ctx, rcd.name, extAlias, modId, nid, rcd.extends_span) {
-            return null;
+            return existingClsIdx;
         }
 
         tid := ctx.irMod.types.createNominalStruct(rcd.name, false);
@@ -1003,8 +1076,6 @@ sema_ffi :: scope {
             modId = modId,
             scopeId = scopeId,
             nodeId = nid,
-            extendsAlias = extAlias,
-            extendsScopeId = scopeId,
         };
         mi : u32 = 0;
         while mi < rcd.members.len {
@@ -1016,16 +1087,17 @@ sema_ffi :: scope {
                 case .field: |fIdx| {
                     info.fields.append(sema_ctx.RuntimeFieldEntry{ modId = modId, scopeId = scopeId, fieldIdx = fIdx });
                 }
-                case .implements_alias: |iface| {
-                    info.implementsAliases.append(iface);
-                }
-                else: {}
+                case .implements_alias: |_| {}
             }
             mi += 1;
         }
         cIdx := ctx.ffi.classes.len as u32;
         ctx.ffi.classes.append(info);
-        ctx.ffi.classByName.put(rcd.name, cIdx);
+        if rcd.is_extern {
+            ctx.ffi.externByName.put(rcd.name, cIdx);
+        } else {
+            ctx.ffi.definedByRuntimeName.put(runtimeNameKey(rcd), cIdx);
+        }
         ctx.ffi.classByType.put(sema_ctx.SemaCtx.u32Key(tid), cIdx);
         ctx.declToType.put(dKey, tid);
 
@@ -1035,13 +1107,11 @@ sema_ffi :: scope {
         if !rcd.is_extern and rcd.runtime == .objc_class {
             sema_objc_class.registerDefinedClassStubs(ctx, cIdx);
         }
-        return tid;
+        return cIdx;
     }
 
     ensureRuntimeClassType :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId) -> ?u32 {
-        dKey := sema_ctx.SemaCtx.declKey(modId, nid);
-        if tid := ctx.declToType.get(dKey) { return tid; }
-        return registerRuntimeClassDecl(ctx, modId, scopeId, nid);
+        return registerRuntimeClassDecl(ctx, modId, scopeId, nid, false);
     }
 
     private NsRuntimeClassRec :: struct {
@@ -1140,7 +1210,7 @@ sema_ffi :: scope {
                 nid := ctx.syms.scopes.items[sci].collectedStmts.items[si];
                 match tree.nodes.items[nid].data {
                     case .runtime_class_decl: {
-                        _ = registerRuntimeClassDecl(ctx, modId, scopeId, nid);
+                        _ = registerRuntimeClassDecl(ctx, modId, scopeId, nid, false);
                         ctx.keepErr();
                     }
                     else: {}
@@ -1185,19 +1255,6 @@ sema_ffi :: scope {
         return rk == .objc_class or rk == .objc_protocol;
     }
 
-    lookupParentClassIdx :: (ctx: *sema_ctx.SemaCtx, scopeId: u32, alias: string) -> ?u32 {
-        if d := sema_types.resolveDeclName(ctx, scopeId, alias, false) {
-            if fd := sema_types.followDeclAlias(ctx, d) {
-                if fd.kind == .runtime_class_d {
-                    if tid := ctx.declToType.get(sema_ctx.SemaCtx.declKey(fd.modId, fd.nodeId)) {
-                        if ci := runtimeClassOfType(ctx, tid) { return ci; }
-                    }
-                }
-            }
-        }
-        return ctx.ffi.classByName.get(alias);
-    }
-
     isRuntimeAncestor :: (ctx: *sema_ctx.SemaCtx, srcTy: u32, dstTy: u32) -> bool {
         startIdx := runtimeClassOfType(ctx, srcTy) ?? return false;
         targetIdx := runtimeClassOfType(ctx, dstTy) ?? return false;
@@ -1220,26 +1277,20 @@ sema_ffi :: scope {
         while pending.len > 0 {
             curIdx := pending.pop() ?? break;
             cur : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[curIdx];
-            if ext := cur.extendsAlias {
-                if nxt := lookupParentClassIdx(ctx, cur.extendsScopeId, ext) {
-                    if runtimeFamily(ctx.ffi.classes.items[nxt].runtime) == fam {
-                        if nxt == targetIdx { return true; }
-                        if !visited.items[nxt] {
-                            visited.items[nxt] = true;
-                            pending.append(nxt);
-                        }
-                    }
+            if nxt := cur.superClass {
+                if nxt == targetIdx { return true; }
+                if !visited.items[nxt] {
+                    visited.items[nxt] = true;
+                    pending.append(nxt);
                 }
             }
             ii : i64 = 0;
-            while ii < cur.implementsAliases.len {
-                if nxt := lookupParentClassIdx(ctx, cur.scopeId, cur.implementsAliases.items[ii]) {
-                    if runtimeFamily(ctx.ffi.classes.items[nxt].runtime) == fam {
-                        if nxt == targetIdx { return true; }
-                        if !visited.items[nxt] {
-                            visited.items[nxt] = true;
-                            pending.append(nxt);
-                        }
+            while ii < cur.interfaces.len {
+                if nxt := cur.interfaces.items[ii].clsIdx {
+                    if nxt == targetIdx { return true; }
+                    if !visited.items[nxt] {
+                        visited.items[nxt] = true;
+                        pending.append(nxt);
                     }
                 }
                 ii += 1;
@@ -1267,8 +1318,7 @@ sema_ffi :: scope {
                 }
                 mi += 1;
             }
-            ext := cur.extendsAlias ?? return null;
-            curIdx = lookupParentClassIdx(ctx, cur.extendsScopeId, ext) ?? return null;
+            curIdx = cur.superClass ?? return null;
             steps += 1;
         }
         return null;
@@ -1296,8 +1346,7 @@ sema_ffi :: scope {
             }
             // Only Obj-C class methods inherit through `extends =`.
             if rootRuntime != .objc_class { return null; }
-            ext := cur.extendsAlias ?? return null;
-            curIdx = lookupParentClassIdx(ctx, cur.extendsScopeId, ext) ?? return null;
+            curIdx = cur.superClass ?? return null;
             steps += 1;
         }
         return null;
@@ -1325,8 +1374,7 @@ sema_ffi :: scope {
                 }
                 fi += 1;
             }
-            ext := cur.extendsAlias ?? return null;
-            curIdx = lookupParentClassIdx(ctx, cur.extendsScopeId, ext) ?? return null;
+            curIdx = cur.superClass ?? return null;
             steps += 1;
         }
         return null;
@@ -1755,6 +1803,41 @@ sema_ffi :: scope {
         return true;
     }
 
+    private ObjcSend :: struct {
+        sel: string = "";
+        retTy: u32 = 0;
+        args: List(u32) = .{};
+    }
+
+    // Lowers the arguments of a send of `found` to an object or a class of `clsIdx`, whose
+    // `Self` is that class. Null with an error, or with the diverged argument in `divergedOut`.
+    private lowerObjcSend :: (
+        ctx: *sema_ctx.SemaCtx,
+        clsIdx: u32,
+        found: FoundRuntimeMethod,
+        argsRange: ast.SliceRange,
+        modId: u32,
+        nid: ast.NodeId,
+        callNid: ast.NodeId,
+        divergedOut: *?sema_ctx.ExprVal,
+    ) -> ?ObjcSend {
+        clsName := ctx.ffi.classes.items[clsIdx].name;
+        derived := deriveObjcSelector(found.method, argsRange.len);
+        if !checkObjcSelectorArity(ctx, clsName, found.method.name, derived, argsRange.len as i64, found.method.is_static, modId, nid) {
+            return null;
+        }
+        retTy := resolveRuntimeMethodReturnType(ctx, clsIdx, found.entry.modId, found.entry.scopeId, found.method) ?? {
+            if !ctx.hasErr() { ctx.setErrAt(modId, nid, concat("unresolved return type on '", concat(clsName, concat(".", concat(found.method.name, "'"))))); }
+            return null;
+        };
+        send := ObjcSend{ sel = derived.sel, retTy = retTy, args = List(u32).withCapacity(argsRange.len as i64) };
+        if !lowerRuntimeArgs(ctx, clsIdx, found.entry, found.method, argsRange, modId, callNid, false, *send.args, divergedOut) {
+            send.args.deinit();
+            return null;
+        }
+        return send;
+    }
+
     lowerRuntimeMethodCall :: (
         ctx: *sema_ctx.SemaCtx,
         clsIdx: u32,
@@ -1767,29 +1850,19 @@ sema_ffi :: scope {
     ) -> ?sema_ctx.ExprVal {
         cls : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[clsIdx];
         found := findRuntimeMethodInChain(ctx, clsIdx, methodName) ?? {
+            if failsWithItsClass(ctx, clsIdx, methodName, modId, nid) { return null; }
             ctx.setErrAt(modId, nid, concat("no method '", concat(methodName, concat("' on runtime class '", concat(cls.name, "' (or any `extends =` ancestor)")))));
             return null;
         };
         owner : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[found.ownerClsIdx];
 
         if cls.runtime == .objc_class or cls.runtime == .objc_protocol {
-            derived := deriveObjcSelector(found.method, argsRange.len);
-            if !checkObjcSelectorArity(ctx, cls.name, found.method.name, derived, argsRange.len as i64, false, modId, nid) {
-                return null;
-            }
-            retTy := resolveRuntimeMethodReturnType(ctx, clsIdx, found.entry.modId, found.entry.scopeId, found.method) ?? {
-                if !ctx.hasErr() { ctx.setErrAt(modId, nid, concat("unresolved return type on '", concat(cls.name, concat(".", concat(methodName, "'"))))); }
-                return null;
-            };
-            argRefs := List(u32).withCapacity(argsRange.len as i64);
-            defer argRefs.deinit();
             divOpt : ?sema_ctx.ExprVal = null;
-            if !lowerRuntimeArgs(ctx, clsIdx, found.entry, found.method, argsRange, modId, callNid, false, *argRefs, *divOpt) {
-                return divOpt;
-            }
-            selRef := loadObjcSelectorSlot(ctx, derived.sel);
-            res := ctx.builder.objcMsgSend(retTy, recvVal.ref, selRef, argRefs.items);
-            return sema_ctx.ExprVal{ ref = res, ty = retTy };
+            send := lowerObjcSend(ctx, clsIdx, found, argsRange, modId, nid, callNid, *divOpt) ?? return divOpt;
+            defer send.args.deinit();
+            selRef := loadObjcSelectorSlot(ctx, send.sel);
+            res := ctx.builder.objcMsgSend(send.retTy, recvVal.ref, selRef, send.args.items);
+            return sema_ctx.ExprVal{ ref = res, ty = send.retTy };
         }
 
         if cls.runtime != .jni_class and cls.runtime != .jni_interface {
@@ -1873,30 +1946,19 @@ sema_ffi :: scope {
         cls : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[clsIdx];
 
         if cls.runtime == .objc_class or cls.runtime == .objc_protocol {
-            derived := deriveObjcSelector(found.method, argsRange.len);
-            if !checkObjcSelectorArity(ctx, cls.name, found.method.name, derived, argsRange.len as i64, true, modId, nid) {
-                return null;
-            }
-            retTy := resolveRuntimeMethodReturnType(ctx, clsIdx, found.entry.modId, found.entry.scopeId, found.method) ?? {
-                if !ctx.hasErr() { ctx.setErrAt(modId, nid, concat("unresolved return type on '", concat(cls.name, concat(".", concat(found.method.name, "'"))))); }
-                return null;
-            };
-            argRefs := List(u32).withCapacity(argsRange.len as i64);
-            defer argRefs.deinit();
             divOpt : ?sema_ctx.ExprVal = null;
-            if !lowerRuntimeArgs(ctx, clsIdx, found.entry, found.method, argsRange, modId, callNid, false, *argRefs, *divOpt) {
-                return divOpt;
-            }
+            send := lowerObjcSend(ctx, clsIdx, found, argsRange, modId, nid, callNid, *divOpt) ?? return divOpt;
+            defer send.args.deinit();
             vptrTy := ctx.irMod.types.pointerTo(ir_types.TYPE_VOID);
             clsSlotGid := internObjcClassObject(ctx, cls.runtimePath);
             clsSlotPtr := ctx.builder.globalAddr(ctx.irMod.types.pointerTo(vptrTy), clsSlotGid);
             clsObj := ctx.builder.load(vptrTy, clsSlotPtr);
             if !cls.isExtern and cls.runtime == .objc_class and argsRange.len == 0 and slice.equal(found.method.name, "alloc") {
-                return sema_objc_class.lowerDefinedAllocCall(ctx, clsIdx, clsObj, retTy, modId, nid);
+                return sema_objc_class.lowerDefinedAllocCall(ctx, clsIdx, clsObj, send.retTy, modId, nid);
             }
-            selRef := loadObjcSelectorSlot(ctx, derived.sel);
-            res := ctx.builder.objcMsgSend(retTy, clsObj, selRef, argRefs.items);
-            return sema_ctx.ExprVal{ ref = res, ty = retTy };
+            selRef := loadObjcSelectorSlot(ctx, send.sel);
+            res := ctx.builder.objcMsgSend(send.retTy, clsObj, selRef, send.args.items);
+            return sema_ctx.ExprVal{ ref = res, ty = send.retTy };
         }
 
         if cls.runtime != .jni_class and cls.runtime != .jni_interface {
@@ -1976,36 +2038,33 @@ sema_ffi :: scope {
         return sema_ctx.ExprVal{ ref = res, ty = retTy };
     }
 
-    private findSuperMethod :: (ctx: *sema_ctx.SemaCtx, clsIdx: u32, methodName: string) -> ?FoundRuntimeMethod {
-        if mIdx := ctx.fnState.currentRuntimeMethodIdx {
-            mMod := ctx.fnState.currentRuntimeMethodMod;
-            em := ctx.treeOf(mMod).runtimeMethods.items[mIdx];
-            if slice.equal(em.name, methodName) {
-                return FoundRuntimeMethod{
-                    ownerClsIdx = clsIdx,
-                    entry = sema_ctx.RuntimeMethodEntry{ modId = mMod, scopeId = ctx.fnState.scopeId, methodIdx = mIdx },
-                    method = em,
-                };
-            }
+    private methodOfFrame :: (ctx: *sema_ctx.SemaCtx, frame: sema_ctx.RuntimeMethodFrame) -> ast.RuntimeMethodDecl {
+        return ctx.treeOf(frame.entry.modId).runtimeMethods.items[frame.entry.methodIdx];
+    }
+
+    // The declaration that types `super.methodName(…)` in the method that `frame` names. A base
+    // need not declare a method that the class overrides: the override then types the call.
+    private findSuperMethod :: (ctx: *sema_ctx.SemaCtx, frame: sema_ctx.RuntimeMethodFrame, methodName: string) -> ?FoundRuntimeMethod {
+        own := methodOfFrame(ctx, frame);
+        ownDecl : ?FoundRuntimeMethod = null;
+        if slice.equal(own.name, methodName) {
+            ownDecl = FoundRuntimeMethod{ ownerClsIdx = frame.clsIdx, entry = frame.entry, method = own };
         }
-        cls : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[clsIdx];
-        ext := cls.extendsAlias ?? return null;
-        pIdx := lookupParentClassIdx(ctx, cls.extendsScopeId, ext) ?? return null;
-        parent : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[pIdx];
-        mi : i64 = 0;
-        while mi < parent.methods.len {
-            pe := parent.methods.items[mi];
-            pmd := ctx.treeOf(pe.modId).runtimeMethods.items[pe.methodIdx];
-            if slice.equal(pmd.name, methodName) {
-                return FoundRuntimeMethod{
-                    ownerClsIdx = pIdx,
-                    entry = pe,
-                    method = pmd,
-                };
-            }
-            mi += 1;
+        cls : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[frame.clsIdx];
+        superIdx := cls.superClass ?? return ownDecl;
+        // A Java override can name the types of its descriptor, and the base then does not have them.
+        if cls.runtime == .jni_class and ownDecl != null { return ownDecl; }
+        inherited := if own.is_static then findRuntimeClassMethod(ctx, superIdx, methodName) else findRuntimeMethodInChain(ctx, superIdx, methodName);
+        if found := inherited {
+            if found.method.is_static == own.is_static { return found; }
         }
-        return null;
+        return ownDecl;
+    }
+
+    inferSuperCallType :: (ctx: *sema_ctx.SemaCtx, methodName: string) -> ?u32 {
+        frame := ctx.fnState.runtimeMethod ?? return null;
+        found := findSuperMethod(ctx, frame, methodName) ?? return null;
+        return resolveRuntimeMethodReturnType(ctx, frame.clsIdx, found.entry.modId, found.entry.scopeId, found.method);
     }
 
     lowerSuperCall :: (
@@ -2015,25 +2074,66 @@ sema_ffi :: scope {
         modId: u32,
         nid: ast.NodeId,
     ) -> ?sema_ctx.ExprVal {
-        clsIdx := ctx.fnState.currentRuntimeClass ?? {
-            ctx.setErrAt(modId, nid, "'super' is only valid inside a `@JniClass` method body");
+        frame := ctx.fnState.runtimeMethod ?? {
+            ctx.setErrAt(modId, nid, "'super' is only valid in the body of a method of an `@ObjcClass` or a `@JniClass`");
             return null;
         };
-        cls : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[clsIdx];
-        parentPath := if cls.isMain then "android/app/Activity" else "java/lang/Object";
-        if ext := cls.extendsAlias {
-            if pIdx := lookupParentClassIdx(ctx, cls.extendsScopeId, ext) {
-                parentPath = ctx.ffi.classes.items[pIdx].runtimePath;
-            } else {
-                parentPath = ext;
-            }
+        if ctx.ffi.classes.items[frame.clsIdx].runtime == .objc_class {
+            return lowerObjcSuperCall(ctx, frame, methodName, argsRange, modId, nid);
         }
-        declaring := findSuperMethod(ctx, clsIdx, methodName) ?? {
+        return lowerJniSuperCall(ctx, frame, methodName, argsRange, modId, nid);
+    }
+
+    private lowerObjcSuperCall :: (
+        ctx: *sema_ctx.SemaCtx,
+        frame: sema_ctx.RuntimeMethodFrame,
+        methodName: string,
+        argsRange: ast.SliceRange,
+        modId: u32,
+        nid: ast.NodeId,
+    ) -> ?sema_ctx.ExprVal {
+        cls : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[frame.clsIdx];
+        superIdx := cls.superClass ?? {
+            ctx.setErrAt(modId, nid, concat("'", concat(cls.name, "' has no base class for `super` to name: add `extends = …`")));
+            return null;
+        };
+        found := findSuperMethod(ctx, frame, methodName) ?? {
+            kind := if methodOfFrame(ctx, frame).is_static then "class method" else "instance method";
+            ctx.setErrAt(modId, nid, concat("no ", concat(kind, concat(" '", concat(methodName, concat("' for `super` on '", concat(ctx.ffi.classes.items[superIdx].name, "' (or any `extends =` ancestor)")))))));
+            return null;
+        };
+        divOpt : ?sema_ctx.ExprVal = null;
+        send := lowerObjcSend(ctx, frame.clsIdx, found, argsRange, modId, nid, nid, *divOpt) ?? return divOpt;
+        defer send.args.deinit();
+        isStatic := methodOfFrame(ctx, frame).is_static;
+        // The `+alloc` of an exported class makes storage for the fields of that class only, so
+        // the class that got the message must run its own.
+        if isStatic and slice.equal(send.sel, "alloc") {
+            made := ctx.builder.objcMsgSend(send.retTy, frame.receiver, loadObjcSelectorSlot(ctx, send.sel), send.args.items);
+            return sema_ctx.ExprVal{ ref = made, ty = send.retTy };
+        }
+        res := sema_objc_class.emitSuperSend(ctx, frame, isStatic, send.retTy, send.sel, send.args.items);
+        return sema_ctx.ExprVal{ ref = res, ty = send.retTy };
+    }
+
+    private lowerJniSuperCall :: (
+        ctx: *sema_ctx.SemaCtx,
+        frame: sema_ctx.RuntimeMethodFrame,
+        methodName: string,
+        argsRange: ast.SliceRange,
+        modId: u32,
+        nid: ast.NodeId,
+    ) -> ?sema_ctx.ExprVal {
+        cls : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[frame.clsIdx];
+        parentPath := if cls.isMain then "android/app/Activity" else "java/lang/Object";
+        if pIdx := cls.superClass { parentPath = ctx.ffi.classes.items[pIdx].runtimePath; }
+        declaring := findSuperMethod(ctx, frame, methodName) ?? {
             ctx.setErrAt(modId, nid, concat("no method '", concat(methodName, concat("' found for `super.", concat(methodName, "(...)` — declare the parent class via `@JniClass(…) @extern()` to make cross-method super calls available")))));
             return null;
         };
+        selfPath := if declaring.ownerClsIdx == frame.clsIdx then parentPath else ctx.ffi.classes.items[declaring.ownerClsIdx].runtimePath;
         descStr := "";
-        match deriveJniMethodDescriptor(ctx, declaring.entry.modId, declaring.entry.scopeId, parentPath, declaring.method, false) {
+        match deriveJniMethodDescriptor(ctx, declaring.entry.modId, declaring.entry.scopeId, selfPath, declaring.method, false) {
             case .ok: |d| { descStr = d; }
             case .err: |e| {
                 ctx.setErrAt(modId, nid, concat("super-call descriptor derivation failed for '", concat(parentPath, concat(".", concat(methodName, concat("': ", e))))));
@@ -2044,17 +2144,7 @@ sema_ffi :: scope {
             ctx.setErrAt(modId, nid, concat("`super.", concat(methodName, "(...)` requires context.jni")));
             return null;
         };
-        selfLv := ctx.lookupLocal("self") ?? {
-            ctx.setErrAt(modId, nid, "'super' requires an enclosing instance method receiver");
-            return null;
-        };
-        selfRef : u32 = 0;
-        if p := selfLv.ptrRef {
-            selfRef = ctx.builder.load(selfLv.ty?!, p);
-        } else {
-            selfRef = selfLv.valRef?!;
-        }
-        retTy := resolveRuntimeMethodReturnType(ctx, declaring.ownerClsIdx, declaring.entry.modId, declaring.entry.scopeId, declaring.method) ?? {
+        retTy := resolveRuntimeMethodReturnType(ctx, frame.clsIdx, declaring.entry.modId, declaring.entry.scopeId, declaring.method) ?? {
             if !ctx.hasErr() { ctx.setErrAt(modId, nid, concat("unresolved return type on `super.", concat(methodName, "`"))); }
             return null;
         };
@@ -2067,7 +2157,7 @@ sema_ffi :: scope {
         nameRef := ctx.builder.constString(ir_types.TYPE_STRING, methodName);
         sigRef := ctx.builder.constString(ir_types.TYPE_STRING, descStr);
         cpSid := ctx.irMod.types.internString(parentPath);
-        res := ctx.builder.jniMsgSend(retTy, envRef, nameRef, sigRef, argRefs.items, .nonvirtual, selfRef, cpSid, null);
+        res := ctx.builder.jniMsgSend(retTy, envRef, nameRef, sigRef, argRefs.items, .nonvirtual, frame.receiver, cpSid, null);
         return sema_ctx.ExprVal{ ref = res, ty = retTy };
     }
 
@@ -2126,20 +2216,13 @@ sema_ffi :: scope {
     // ── JNI native method stub synthesis ──────────────────────────────────
 
     synthesizeJniClassStubs :: (ctx: *sema_ctx.SemaCtx) {
-        seen := ir_types.StrMap{};
-        defer seen.deinit();
         ci : i64 = 0;
         while ci < ctx.ffi.classes.len {
             cls : *sema_ctx.RuntimeClassInfo = *ctx.ffi.classes.items[ci];
-            if cls.isExtern or cls.runtime != .jni_class {
+            if cls.isExtern or cls.runtime != .jni_class or declarationFailed(ctx, ci as u32) {
                 ci += 1;
                 continue;
             }
-            if seen.get(cls.runtimePath) != null {
-                ci += 1;
-                continue;
-            }
-            seen.put(cls.runtimePath, 1);
 
             mi : i64 = 0;
             while mi < cls.methods.len {
@@ -2217,9 +2300,7 @@ sema_ffi :: scope {
             retTy = retTy,
             hasImplicitCtx = false,
             subst = sema_ctx.TypeSubst{ selfType = cls.tid },
-            currentRuntimeClass = clsIdx,
-            currentRuntimeMethodMod = entry.modId,
-            currentRuntimeMethodIdx = entry.methodIdx,
+            runtimeMethod = sema_ctx.RuntimeMethodFrame{ clsIdx = clsIdx, entry = entry, receiver = 1 },
             declPath = sema_site.buildDeclPath(ctx, entry.modId, entry.scopeId, concat(cls.name, concat(".", md.name))),
             declNodeId = bodyNode,
         };
