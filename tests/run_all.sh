@@ -21,6 +21,33 @@ if [ -n "${SX_SEED:-}" ] || [ -n "${SX_SEED_SHA256:-}" ]; then
 fi
 bash scripts/build-selfhost.sh "${args[@]}"
 
+if [[ $(uname -s) == Darwin ]]; then
+    websocket=library/modules/std/http/websocket
+    trap 'rm -rf "$work" "${websocket}_base.test.sx"' EXIT
+    git show f45ecc4f9:"$websocket.test.sx" > "${websocket}_base.test.sx"
+    "$SX_BIN" test --no-run --no-cache -o "$work/base" "${websocket}_base.test.sx" &
+    base=$!
+    "$SX_BIN" test --no-run --no-cache -o "$work/head" "$websocket.test.sx"
+    wait "$base"
+    # stress NAME BINARY RUNS SECONDS [COMMAND...]: 8 at a time, and no new run after SECONDS.
+    stress() {
+        local name=$1 runs=$3 start=$SECONDS
+        export bin="$work/$2" logs="$work/$name.logs" stop=$(($(date +%s) + $4))
+        shift 4
+        export under="$*"
+        mkdir "$logs" "$logs.ran"
+        seq "$runs" | xargs -P 8 -I{} bash -c \
+            '[ "$(date +%s)" -lt "$stop" ] || exit 0; : > "$logs.ran/{}"; s=$(date +%T); $under "$bin" > "$logs/{}" 2>&1 && rm "$logs/{}" || echo "RUN {} from $s to $(date +%T)" >> "$logs/{}"'
+        echo "STRESS $name: $(ls "$logs" | wc -l) of $(ls "$logs.ran" | wc -l) runs failed, $((SECONDS - start)) s, $(uptime)"
+        { cat "$logs"/* 2>/dev/null || true; } | { grep -aE 'FAIL|CRASH|TIMEOUT|assertion|unhandled|expected:|actual:|^RUN' || true; } > "$work/lines"
+        head -60 "$work/lines"
+        { grep FAIL "$work/lines" || true; } | awk '{print $3}' | sort | uniq -c
+    }
+    stress head head 1500 240
+    stress base-background base 1500 70 taskpolicy -c background
+    stress head-background head 1500 70 taskpolicy -c background
+fi
+
 failed=()
 check() {
     local name=$1
