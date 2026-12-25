@@ -4460,13 +4460,13 @@ shape a sink may spell follows from what `P` can carry:
   and the sink keeps what it wrote.
 - `$I/@Init($V/P)` — the **open** target — where `P` cannot carry the value: an
   interface handle's referent lives outside it, so the sink is told the member `V`
-  the block reached and decides where that lives (`modules/fluent.sx` funds it from
+  the block reached and decides where that lives (`modules/std/build_block.sx` funds it from
   `context.allocator`, which is why its elements outlive the call). A
   **constraint** has no runtime values at all, so no `*P` exists for a write to
   fill — the fixed shape names a target that cannot exist and is refused, naming
   that fact.
 
-`modules/fluent.sx` ships `Sink($T)` with a blanket impl covering both. Its
+`modules/std/build_block.sx` ships `Sink($T)` with a blanket impl covering both. Its
 interface arm splits on whether the published value already IS the slot type:
 
 ```sx
@@ -6952,7 +6952,7 @@ where specified) with a hit wins:
 `geo.x` uses only steps 1–2 of `geo`. Inside a scope block, scope members
 take precedence over an enclosing `inline for` variable of the same name.
 UFCS dot-calls use bare lookup; a qualified call uses a self-trailing block,
-such as `m.{ self.* = fluent.withOpacity(self.*, 0.5); }`.
+such as `m.{ self.* = ui.withOpacity(self.*, 0.5); }`.
 
 The following name rules apply to every identifier:
 
@@ -7212,7 +7212,7 @@ Part-files declare their surface at top level. Single-file helpers are
 `private`; shared helpers live in a plain-imported `http/wire.sx`. The
 facade has no part-file namespaces such as `http.tls`; direct part-file
 imports are legal. `std.sx` does not contain `http`: programs import
-`modules/std/http.sx` explicitly. `ui/fluent.sx` uses this scope-facade shape.
+`modules/std/http.sx` explicitly. `modules/ui.sx` uses this scope-facade shape.
 
 ---
 
