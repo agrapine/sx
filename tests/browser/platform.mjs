@@ -44,6 +44,7 @@ async function check(browser) {
                     import {start} from "./host.js";
                     const canvas = document.querySelector("canvas");
                     window.contacts = [];
+                    navigator.keyboard = {getLayoutMap: async () => new Map([["BracketRight", "+"]])};
                     canvas.addEventListener("pointerdown", e => contacts.push(e.pointerId));
                     window.app = await start(canvas);
                 </script>`});
@@ -140,10 +141,45 @@ async function check(browser) {
 
     await page.keyboard.press("Control+Shift+KeyZ");
     await expect("key .redo");
+    // The key of a character prints the character's code.
+    await page.keyboard.press("Control+KeyK");
+    await expect("key .char(107)");
+    await page.keyboard.press("Meta+Shift+Digit1");
+    await expect("key .char(49)");
+    await page.keyboard.press("Control+Comma");
+    await expect("key .char(44)");
+    await page.keyboard.press("Control+Shift+BracketLeft");
+    await expect("key .char(91)");
+    // The layout gives this key "+" without Shift.
+    await page.keyboard.press("Control+Shift+BracketRight");
+    await expect("key .char(43)");
+    await page.keyboard.press("Shift+Slash");
+    await expect("key .char(47)");
+    const release = init => page.evaluate(init => document.querySelector("canvas").dispatchEvent(
+        new KeyboardEvent("keyup", {...init, bubbles: true})), init);
+    // An input method composes with two keys, Option gives one another sign,
+    // and one is of a keyboard on the screen.
+    await release({key: "q", code: "KeyQ", isComposing: true});
+    await release({key: "w", code: "KeyW", keyCode: 229});
+    await release({key: "@", code: "KeyL", altKey: true});
+    await release({key: "x", code: ""});
+    // A Cyrillic layout gives the key of N no Latin letter.
+    await release({key: "т", code: "KeyN"});
+    await expect("key .char(110)");
+    for (const char of ["q", "w", "@", "l", "x"]) {
+        assert.ok(!output.includes(`key .char(${char.charCodeAt(0)})`));
+    }
+    for (const [key, name] of [["Home", "home"], ["End", "end"], ["PageUp", "pageUp"], ["PageDown", "pageDown"]]) {
+        await page.keyboard.press(key);
+        await expect(`key .${name}`);
+    }
     await page.keyboard.press("Enter");
     await expect("key .enter");
     await page.keyboard.insertText("café");
     await expect("text café");
+    await page.keyboard.press("KeyV");
+    await expect("key .char(118)");
+    assert.equal(output.filter(line => line === "text v").length, 1);
 
     const transition = (type, persisted) => page.evaluate(([type, persisted]) => {
         window.dispatchEvent(new PageTransitionEvent(type, {persisted}));

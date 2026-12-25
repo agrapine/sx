@@ -9,6 +9,7 @@
 // symbol named.
 
 @import "modules/std.sx";
+@import "modules/std/ascii.sx";
 @import "modules/std/atomic.sx";
 @import "modules/std/math.sx";
 @import "modules/std/mime.sx";
@@ -189,6 +190,8 @@ UIView :: @ObjcClass("UIView", extends = UIResponder) @extern() {
     subviews              :: (self: *Self) -> *NSArray;
     superview             :: (self: *Self) -> *UIView;
     isFirstResponder      :: (self: *Self) -> BOOL;
+    // A view is its own descendant.
+    isDescendantOfView    :: (self: *Self, view: *UIView) -> BOOL;
     addGestureRecognizer  :: (self: *Self, recognizer: *void);
     addInteraction        :: (self: *Self, interaction: *void);
     // `view` is in the window of this view, or null for that window.
@@ -472,6 +475,8 @@ UITextInputStringTokenizer :: @ObjcClass("UITextInputStringTokenizer", extends =
 UITextInputDelegate :: @ObjcProtocol("UITextInputDelegate") @extern() {
     textWillChange :: (self: *Self, textInput: *void);
     textDidChange  :: (self: *Self, textInput: *void);
+    selectionWillChange :: (self: *Self, textInput: *void);
+    selectionDidChange  :: (self: *Self, textInput: *void);
 }
 
 // The UITextInputTraits values the view answers with. UIKeyboardType is
@@ -530,11 +535,62 @@ UIMenuController :: @ObjcClass("UIMenuController", extends = NSObject) @extern()
 
 UIKeyCommand :: @ObjcClass("UIKeyCommand", extends = NSObject) @extern() {
     keyCommandWithInput_modifierFlags_action :: (input: *NSString, flags: i64, action: *void) -> *UIKeyCommand;
+    // Whether the command comes before the use the text system and the focus
+    // system have for the key.
+    setWantsPriorityOverSystemBehavior :: (self: *Self, wants: BOOL);
 }
 
-// UIKeyModifierShift and UIKeyModifierCommand: the ⇧ key and the ⌘ key.
+UIKeyInputUpArrow    : *NSString @extern();
+UIKeyInputDownArrow  : *NSString @extern();
+UIKeyInputLeftArrow  : *NSString @extern();
+UIKeyInputRightArrow : *NSString @extern();
+UIKeyInputHome       : *NSString @extern();
+UIKeyInputEnd        : *NSString @extern();
+UIKeyInputPageUp     : *NSString @extern();
+UIKeyInputPageDown   : *NSString @extern();
+
+// UIKeyModifierShift, UIKeyModifierControl, UIKeyModifierAlternate and
+// UIKeyModifierCommand: the ⇧, the ⌃, the ⌥ and the ⌘ key.
 UI_KEY_MODIFIER_SHIFT :: 0x20000;
+UI_KEY_MODIFIER_CONTROL :: 0x40000;
+UI_KEY_MODIFIER_ALTERNATE :: 0x80000;
 UI_KEY_MODIFIER_COMMAND :: 0x100000;
+
+UIPress :: @ObjcClass("UIPress", extends = NSObject) @extern() {
+    // Nil for a press of no key, such as a button of a remote.
+    key :: (self: *Self) -> ?*UIKey;
+    // What UIKit gave the press to first: the first responder, where there
+    // is one.
+    responder :: (self: *Self) -> ?*NSObject;
+}
+
+UIKey :: @ObjcClass("UIKey", extends = NSObject) @extern() {
+    // The USB HID usage of the key.
+    keyCode       :: (self: *Self) -> i64;
+    modifierFlags :: (self: *Self) -> i64;
+    // What the key types without a modifier, ⇧ too.
+    charactersIgnoringModifiers :: (self: *Self) -> *NSString;
+}
+
+UI_KEY_CODE_A         :: 0x04;
+UI_KEY_CODE_Z         :: 0x1D;
+UI_KEY_CODE_1         :: 0x1E;
+UI_KEY_CODE_9         :: 0x26;
+UI_KEY_CODE_0         :: 0x27;
+UI_KEY_CODE_RETURN    :: 0x28;
+UI_KEY_CODE_ESCAPE    :: 0x29;
+UI_KEY_CODE_BACKSPACE :: 0x2A;
+UI_KEY_CODE_TAB       :: 0x2B;
+UI_KEY_CODE_SPACE     :: 0x2C;
+UI_KEY_CODE_HOME      :: 0x4A;
+UI_KEY_CODE_PAGE_UP   :: 0x4B;
+UI_KEY_CODE_DELETE    :: 0x4C;
+UI_KEY_CODE_END       :: 0x4D;
+UI_KEY_CODE_PAGE_DOWN :: 0x4E;
+UI_KEY_CODE_RIGHT     :: 0x4F;
+UI_KEY_CODE_LEFT      :: 0x50;
+UI_KEY_CODE_DOWN      :: 0x51;
+UI_KEY_CODE_UP        :: 0x52;
 
 // ── Accessibility ───────────────────────────────────────
 
@@ -628,6 +684,11 @@ UIKitPlatform :: struct {
     // that begins is pointer `nextPointer`.
     touches: List(UikitTouch) = .{};
     nextPointer: u64 = 0;
+    // The keys whose downs were sent and whose ups were not yet.
+    keysDown: List(UikitKeyDown) = .{};
+    // Whether a key moves the caret of the focused field in this frame, which
+    // the input delegate does not know.
+    caretMoves: bool = false;
     // `pollEvents` composes the batch out of `events` and `imeQueue`.
     // `session` is borrowed from whoever owns the focused field, and the
     // frame republishes it — the text IMPs edit through it alone.
@@ -679,8 +740,10 @@ UIKitPlatform :: struct {
     // The view's edit menu from iOS 16. Without it, UIMenuController shows
     // the menu.
     editMenu: ?*UIEditMenuInteraction = null;
-    // The view's key commands, made at UIKit's first query.
+    // The view's key commands, made at UIKit's first query: the edits alone,
+    // and with the keys of the app.
     editKeys: ?*NSArray = null;
+    appKeys: ?*NSArray = null;
     // The selection of text that is not editable that the app's root
     // offers, and whether the edit menu shows over it.
     selection: ?SelectionOffer = null;
@@ -981,7 +1044,12 @@ impl Platform for UIKitPlatform {
     // session lets its marked run go, and UIKit hears that the document it
     // reads changed.
     focusSession :: (self: *UIKitPlatform, session: ?*TextInputSession) {
-        if session == self.session { return; }
+        if session == self.session {
+            if self.caretMoves { self.notifyCaretMoved(); }
+            self.caretMoves = false;
+            return;
+        }
+        self.caretMoves = false;
         self.notifyTextWillChange();
         if outgoing := self.session {
             if outgoing.isComposing() and !self.speech.gives(outgoing) { outgoing.abandon(); }
@@ -1927,6 +1995,109 @@ impl Platform for UIKitPlatform {
         self.touches.clear();
     }
 
+    // ── The keys of a hardware keyboard ────────────────────────────────
+    // UIKit hands the view each press with the NSSet<UIPress *> of the keys
+    // that changed, whether or not the view is first responder, and acts on
+    // the press after it: it types a character, breaks a line, deletes and
+    // runs a key command. The app gets each key as a key event before.
+    //
+    // The keys of `uikitRepeats` are key commands of the view, which UIKit
+    // repeats while the key is held, as it does no press, and which its text
+    // system does not get: at a plain arrow the focused field moves its caret,
+    // and at Tab the focus moves, as on a Mac. An arrow with a modifier in a
+    // focused field selects or moves by words and lines, and stays UIKit's.
+    // So does every key but the chord of a character while a mark is live.
+
+    pushKeysDown :: (self: *UIKitPlatform, presses: *void) {
+        all := (presses as *NSSet).allObjects();
+        for i in 0..all.count() {
+            press := all.objectAtIndex(i as u64) as *UIPress;
+            key := press.key() ?? continue;
+            if self.inPageOf(press) { continue; }
+            event := uikitKeyEvent(key);
+            if event.logical == .unknown or self.textSystemTakes(key, event) { continue; }
+            self.keysDown.append(.{ event = event });
+            self.events.append(.input(.keyDown(event)));
+            self.noteCaret(event);
+        }
+    }
+
+    // A key goes up as the logical key it went down as: the user can let the
+    // modifiers of a chord go first.
+    pushKeysUp :: (self: *UIKitPlatform, presses: *void) {
+        all := (presses as *NSSet).allObjects();
+        for i in 0..all.count() {
+            key := (all.objectAtIndex(i as u64) as *UIPress).key() ?? continue;
+            event := uikitKeyEvent(key);
+            for down, at in self.keysDown, 0.. {
+                if down.event.physical.code == event.physical.code {
+                    self.events.append(.input(.keyUp(.{ ..event, logical = down.event.logical })));
+                    self.keysDown.swapRemove(at);
+                    break;
+                }
+            }
+        }
+    }
+
+    // The key command of the last key down that has one: at first for the
+    // press itself, which sent the key, then for each repeat.
+    keyCommanded :: (self: *UIKitPlatform) {
+        i := self.keysDown.len;
+        while i > 0 {
+            i -= 1;
+            down : *UikitKeyDown = *self.keysDown.items[i];
+            if !uikitRepeats(down.event) { continue; }
+            if down.commanded {
+                self.events.append(.input(.keyDown(.{ ..down.event, repeat = true,
+                    header = .{ ..down.event.header, timeNs = time.monoNs() } })));
+                self.noteCaret(down.event);
+            }
+            down.commanded = true;
+            return;
+        }
+    }
+
+    noteCaret :: (self: *UIKitPlatform, event: KeyEvent) {
+        if self.session != null and uikitIsArrow(event.logical) { self.caretMoves = true; }
+    }
+
+    // Whether `press` is of a web page over the view, which hands on the keys
+    // the user types in it.
+    inPageOf :: (self: *UIKitPlatform, press: *UIPress) -> bool {
+        view := self.glView ?? return false;
+        first := press.responder() ?? return false;
+        // A view controller or a window is no view.
+        if first == view or first.respondsToSelector(sel_registerName("isDescendantOfView:".ptr)) == 0 { return false; }
+        (first as *UIView).isDescendantOfView(view) != 0
+    }
+
+    // Whether the press of `key` is UIKit's text system's alone.
+    textSystemTakes :: (self: *UIKitPlatform, key: *UIKey, event: KeyEvent) -> bool {
+        if edit := uikitEditOfKey(key) { if self.canEdit(edit) { return true; } }
+        session := self.session ?? return false;
+        if session.isComposing() { return event.logical != .char or event.chordChar() == null; }
+        uikitIsArrow(event.logical) and !uikitRepeats(event)
+    }
+
+    // The last key down begins a mark of an input method.
+    composeLastKey :: (self: *UIKitPlatform) {
+        i := self.events.len;
+        while i > 0 {
+            i -= 1;
+            event : *PlatformEvent = *self.events.items[i];
+            match event.* {
+                case .input: |input| match input {
+                    case .keyDown: |k| {
+                        event.* = .input(.keyDown(k.composed()));
+                        return;
+                    }
+                    else: {}
+                }
+                else: {}
+            }
+        }
+    }
+
     hasText :: (self: *UIKitPlatform) -> bool {
         if session := self.session {
             return session.committedText().len > 0 or session.isComposing();
@@ -1963,6 +2134,7 @@ impl Platform for UIKitPlatform {
             if t := text { run = t.UTF8String()[0..]; }
             selStart := utf16OffsetToBytes(run, selectedRange.location as i64);
             selEnd := utf16OffsetToBytes(run, (selectedRange.location + selectedRange.length) as i64);
+            if run.len > 0 and !session.isComposing() { self.composeLastKey(); }
             session.setMarked(run, selStart, selEnd);
         }
     }
@@ -1999,6 +2171,13 @@ impl Platform for UIKitPlatform {
         if d := self.inputDelegate {
             if view := self.glView { d.textDidChange(view); }
         }
+    }
+
+    notifyCaretMoved :: (self: *UIKitPlatform) {
+        d := self.inputDelegate ?? return;
+        view := self.glView ?? return;
+        d.selectionWillChange(view);
+        d.selectionDidChange(view);
     }
 
     keyboardType :: (self: *UIKitPlatform) -> i64 {
@@ -2147,8 +2326,22 @@ impl Platform for UIKitPlatform {
         UIMenuController.sharedMenuController().hideMenu();
     }
 
-    // The chord of each edit sends the edit. Made at the first query and
-    // kept: UIKit asks for the commands at each key press.
+    // The key commands of the view now. UIKit asks for them at each key
+    // press, so each list is made once and kept. A web page over the view
+    // keeps its arrows: its keys look for a command in the view too.
+    keyCommands :: (self: *UIKitPlatform) -> *NSArray {
+        edits := self.editKeyCommands();
+        if self.webSlots.len > 0 {
+            view := self.glView ?? return edits;
+            if view.isFirstResponder() == 0 { return edits; }
+        }
+        if session := self.session { if session.isComposing() { return edits; } }
+        made := self.appKeys ?? uikitKeyCommands(edits);
+        self.appKeys = made;
+        made
+    }
+
+    // The chord of each edit sends the edit.
     editKeyCommands :: (self: *UIKitPlatform) -> *NSArray {
         if made := self.editKeys { return made; }
         list := NSMutableArray.alloc().initWithCapacity(UIKIT_EDITS.len as u64);
@@ -2832,6 +3025,115 @@ uikitEditKeyOf :: (edit: UikitEdit) -> LogicalKey {
         case .selectAll: .selectAll;
         case .undo: .undo;
         case .redo: .redo;
+    }
+}
+
+// The edit whose key command is the chord of `key`.
+uikitEditOfKey :: (key: *UIKey) -> ?UikitEdit {
+    char := uikitKeyChar(key) ?? return null;
+    held := key.modifierFlags() & (UI_KEY_MODIFIER_SHIFT | UI_KEY_MODIFIER_CONTROL | UI_KEY_MODIFIER_ALTERNATE | UI_KEY_MODIFIER_COMMAND);
+    for edit in UIKIT_EDITS {
+        if uikitEditKey(edit)[0] == char and uikitEditModifiers(edit) == held { return edit; }
+    }
+    null
+}
+
+uikitChorded :: (key: *UIKey) -> bool =>
+    key.modifierFlags() & (UI_KEY_MODIFIER_COMMAND | UI_KEY_MODIFIER_CONTROL) != 0;
+
+// The character of `key`, as `LogicalKey.char` gives it. Under ⌥ alone a key
+// types another sign.
+uikitKeyChar :: (key: *UIKey) -> ?u8 {
+    if !uikitChorded(key) and key.modifierFlags() & UI_KEY_MODIFIER_ALTERNATE != 0 { return null; }
+    typed := key.charactersIgnoringModifiers().UTF8String()[0..];
+    code := key.keyCode();
+    if code == UI_KEY_CODE_0 { return '0'; }
+    if UI_KEY_CODE_1 <= code <= UI_KEY_CODE_9 { return (code - UI_KEY_CODE_1) as u8 + '1'; }
+    if typed.len == 1 { return if '!' <= typed[0] <= '~' then ascii.toLowerByte(typed[0]) else null; }
+    if UI_KEY_CODE_A <= code <= UI_KEY_CODE_Z { return (code - UI_KEY_CODE_A) as u8 + 'a'; }
+    null
+}
+
+// A key that is down, and whether its key command ran.
+UikitKeyDown :: struct {
+    event: KeyEvent;
+    commanded: bool = false;
+}
+
+uikitIsArrow :: (k: LogicalKey) -> bool => k == .left or k == .right or k == .up or k == .down;
+
+// Whether a key command sends the key, and so repeats it: a plain arrow, Tab
+// with Shift or without, and plain Home, End, Page Up and Page Down.
+uikitRepeats :: (event: KeyEvent) -> bool {
+    m := event.header.modifiers;
+    if m.control or m.alt or m.meta { return false; }
+    match event.logical {
+        case .tab: true;
+        case .home: !m.shift;
+        case .end: !m.shift;
+        case .pageUp: !m.shift;
+        case .pageDown: !m.shift;
+        else: uikitIsArrow(event.logical) and !m.shift;
+    }
+}
+
+// `edits` and the keys of `uikitRepeats`.
+private uikitKeyCommands :: (edits: *NSArray) -> *NSArray {
+    list := NSMutableArray.alloc().initWithCapacity(edits.count() + 10);
+    for i in 0..edits.count() { list.addObject(edits.objectAtIndex(i as u64)); }
+    tab := nsstring("\t");
+    list.addObject(uikitKeyCommand(tab, UI_KEY_MODIFIER_SHIFT));
+    for input in .[tab, UIKeyInputUpArrow, UIKeyInputDownArrow, UIKeyInputLeftArrow, UIKeyInputRightArrow,
+                   UIKeyInputHome, UIKeyInputEnd, UIKeyInputPageUp, UIKeyInputPageDown] {
+        list.addObject(uikitKeyCommand(input, 0));
+    }
+    list
+}
+
+private uikitKeyCommand :: (input: *NSString, flags: i64) -> *UIKeyCommand {
+    command := UIKeyCommand.keyCommandWithInput_modifierFlags_action(input, flags, sel_registerName("sxKeyCommand:".ptr));
+    command.setWantsPriorityOverSystemBehavior(1);
+    command
+}
+
+// The key event of `key`, `.unknown` for a key that an app reads none of.
+uikitKeyEvent :: (key: *UIKey) -> KeyEvent {
+    flags := key.modifierFlags();
+    code := key.keyCode();
+    logical : LogicalKey = match code {
+        case UI_KEY_CODE_RETURN: .enter;
+        case UI_KEY_CODE_ESCAPE: .escape;
+        case UI_KEY_CODE_BACKSPACE: .backspace;
+        case UI_KEY_CODE_TAB: .tab;
+        case UI_KEY_CODE_SPACE: .space;
+        case UI_KEY_CODE_DELETE: .delete;
+        case UI_KEY_CODE_LEFT: .left;
+        case UI_KEY_CODE_RIGHT: .right;
+        case UI_KEY_CODE_UP: .up;
+        case UI_KEY_CODE_DOWN: .down;
+        case UI_KEY_CODE_HOME: .home;
+        case UI_KEY_CODE_END: .end;
+        case UI_KEY_CODE_PAGE_UP: .pageUp;
+        case UI_KEY_CODE_PAGE_DOWN: .pageDown;
+        else: .unknown;
+    };
+    if edit := uikitEditOfKey(key) {
+        logical = uikitEditKeyOf(edit);
+    } else if char := uikitKeyChar(key) {
+        logical = .char(char);
+    }
+    KeyEvent{
+        header = .{
+            timeNs = time.monoNs(),
+            modifiers = .{
+                shift = flags & UI_KEY_MODIFIER_SHIFT != 0,
+                control = flags & UI_KEY_MODIFIER_CONTROL != 0,
+                alt = flags & UI_KEY_MODIFIER_ALTERNATE != 0,
+                meta = flags & UI_KEY_MODIFIER_COMMAND != 0,
+            },
+        },
+        physical = .{ code = code as u32 },
+        logical = logical,
     }
 }
 
