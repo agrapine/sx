@@ -629,6 +629,13 @@ ui.Label{ text = "184.25", features = .tnum };
 ui.measureText("184.25", 16.0, .{ features = .tnum });
 ```
 
+**UI line height and letter spacing** — a `ui.Label` and a `ui.TextStyle` take a `lineHeight` and a `tracking`, as CSS line-height and letter-spacing. `lineHeight`, in points, is the distance from one baseline to the next and the height of a line, with the glyphs centred in it; null takes the face's. `tracking`, in em of the face, is the space after each grapheme cluster: a letter with its marks, or an emoji sequence, takes one. The text measures, wraps, hits and selects with it. Text with a letter spacing sets no optional ligature, and the letters of a cursive script, such as Arabic, stay joined. `measureText`, `paragraphFor` and `layoutParagraph` take both by name:
+
+```sx
+ui.Label{ text = "Body text that wraps onto a second line", fontSize = 13.0, lineHeight = 18.0, tracking = -0.005 };
+ui.measureText("BUY", 11.0, tracking = 0.12);
+```
+
 **UI scaling text** — text whose size changes from frame to frame, as in a popup an animation scales, misses the glyph cache in each frame and rasterizes its glyphs again. A `ui.Mod` with `scalingText = true` draws the text it holds from the glyph bitmaps of the nearest of 16 size steps to an octave, each bitmap scaled to the text's size, so the frames of the animation find their bitmaps cached. A bitmap is scaled by about 3% at most, so the box turns it on only while the size changes:
 
 ```sx
@@ -637,7 +644,7 @@ ui.place(popup, ui.Mod{ scalingText = grow.isAnimating() });
 
 Code that draws on a render context sets `rc.scalingText` while it adds such text.
 
-**UI rich text** — a `ui.RichText` builds a paragraph a run at a time, each run in its own `ui.TextStyle`: a `size`, a `ui.Font` (a family, a weight, `italic`, `monospace` and features), a `color`, a `background`, `underline` and `strikethrough`, and the target of a link. A face is italic or monospace as its font file says. Italic text picks an italic face of its family before a nearer weight, and leans where the family has none; monospace text takes the family of the first monospace face loaded where its own has none. `ui.richLabel` wraps the runs to the width it is proposed and makes each piece of a link on a line a hit region: a tap hands the link's target to its handler, and the link says itself as a link. A line is as tall as its tallest run, and its runs share a baseline.
+**UI rich text** — a `ui.RichText` builds a paragraph a run at a time, each run in its own `ui.TextStyle`: a `size`, a `lineHeight`, a `tracking`, a `ui.Font` (a family, a weight, `italic`, `monospace` and features), a `color`, a `background`, `underline` and `strikethrough`, and the target of a link. A face is italic or monospace as its font file says. Italic text picks an italic face of its family before a nearer weight, and leans where the family has none; monospace text takes the family of the first monospace face loaded where its own has none. `ui.richLabel` wraps the runs to the width it is proposed and makes each piece of a link on a line a hit region: a tap hands the link's target to its handler, and the link says itself as a link. A line is as tall as its tallest run, and its runs share a baseline.
 
 ```sx
 rich := ui.RichText{};
