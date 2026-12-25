@@ -3,7 +3,8 @@
 
 Usage:
   python3 tests/selfhost_corpus_parity.py [--candidate SX]
-      [--examples DIR] [--jobs N] [--timeout SECONDS] [--filter PATTERN]...
+      [--examples DIR] [--jobs N] [--timeout SECONDS]
+      [--list FILE | --filter PATTERN...]
       [--report FILE | --preview DIR] [--keep-scratch]
   python3 tests/selfhost_corpus_parity.py --self-test
 
@@ -258,8 +259,8 @@ def pattern_matches(pattern, rel):
     return pattern in rel
 
 
-def discover(examples_dir, filters):
-    """Every `<cat>/<name>.sx` directly in a category directory, in sorted order."""
+def discover(examples_dir, filters, listed=None):
+    """Every selected `<cat>/<name>.sx` directly in a category directory, in sorted order."""
     items = []
     for category in sorted(os.listdir(examples_dir)):
         cat_dir = os.path.join(examples_dir, category)
@@ -272,6 +273,8 @@ def discover(examples_dir, filters):
                 continue
             rel = os.path.relpath(src, ROOT)
             if filters and not any(pattern_matches(p, rel) for p in filters):
+                continue
+            if listed is not None and rel not in listed:
                 continue
             name = entry[: -len(".sx")]
             ex = Example(category, name, rel, exp_dir)
@@ -287,6 +290,9 @@ def discover(examples_dir, filters):
             ex.err_raw = read_text(os.path.join(exp_dir, name + ".stderr"))
             ex.has_ir = os.path.exists(os.path.join(exp_dir, name + ".ir"))
             items.append(ex)
+    unknown = sorted(set(listed or ()) - {ex.rel for ex in items})
+    if unknown:
+        raise SystemExit(f"selfhost_corpus_parity: the list names no example: {', '.join(unknown)}")
     return items
 
 
@@ -989,7 +995,7 @@ def run_corpus(examples, cand, jobs, host, progress=True):
     return results
 
 
-def summarize(results, filtered, host, out=sys.stdout):
+def summarize(results, filtered, host, out=sys.stdout, listed=False):
     """Print the report. Returns True for a clean verdict."""
     by_status = {}
     for r in results:
@@ -1049,8 +1055,10 @@ def summarize(results, filtered, host, out=sys.stdout):
     if label_counts:
         p("  sx-boot failure labels: " + ", ".join(f"{k}={label_counts[k]}" for k in sorted(label_counts)))
     p("  sx-boot phases: " + ", ".join(f"{k}={phases[k]}" for k in sorted(phases)))
-    clean = not fails and not corpus_errors and (len(passed) > 0)
-    if filtered:
+    clean = not fails and not corpus_errors and (listed or len(passed) > 0)
+    if listed:
+        p(f"verdict: {'clean' if clean else 'FAIL'} over the {len(results)} listed examples")
+    elif filtered:
         p(f"verdict: {'subset agrees' if clean else 'FAIL'} (a filtered run gives no corpus verdict)")
     else:
         p(f"verdict: {'clean' if clean else 'FAIL'}")
@@ -1104,14 +1112,14 @@ def preview_snapshots(examples, cand, host, output):
             print(path)
 
 
-def compare(args, examples_dir, filters, candidate, report=None, progress=True, out=sys.stdout, host=None):
+def compare(args, examples_dir, filters, candidate, report=None, progress=True, out=sys.stdout, host=None, listed=None):
     """Run the comparison. Returns (clean, results)."""
     # Keep compiler diagnostics relative to the checkout by using canonical paths.
     scratch = os.path.realpath(tempfile.mkdtemp(prefix="sx-corpus-parity."))
     try:
         mirror = os.path.join(scratch, "candidate")
         cand = Side(make_mirror(mirror, candidate), mirror, args.timeout)
-        examples = discover(examples_dir, filters)
+        examples = discover(examples_dir, filters, listed)
         host = host or HostTools()
         if args.preview:
             preview_snapshots(examples, cand, host, args.preview)
@@ -1119,14 +1127,15 @@ def compare(args, examples_dir, filters, candidate, report=None, progress=True, 
         if progress:
             print(f"selfhost_corpus_parity: {len(examples)} examples, {args.jobs} jobs", file=sys.stderr, flush=True)
         results = run_corpus(examples, cand, args.jobs, host, progress)
-        clean = summarize(results, bool(filters), host, out)
+        clean = summarize(results, bool(filters), host, out, listed is not None)
         if report:
             write_report(report, results, {
                 "host": f"{host.os}-{host.arch}",
                 "candidate": candidate,
                 "examples_dir": os.path.relpath(examples_dir, ROOT),
                 "filters": filters,
-                "verdict": ("clean" if clean else "fail") if not filters else ("subset agrees" if clean else "fail"),
+                "listed": None if listed is None else sorted(listed),
+                "verdict": "fail" if not clean else "subset agrees" if filters or listed is not None else "clean",
             })
         return clean, results
     finally:
@@ -1652,7 +1661,7 @@ def self_test(args):
     fault = os.path.join(FIXTURES, "fault_compiler.py")
     examples_dir = os.path.join(FIXTURES, "examples")
 
-    def run_with(mode, *filters, timeout=None, host_os=None):
+    def run_with(mode, *filters, timeout=None, host_os=None, listed=None):
         env_before = os.environ.get("SX_FAULT")
         os.environ["SX_FAULT"] = mode
         opts = argparse.Namespace(**vars(args))
@@ -1660,7 +1669,7 @@ def self_test(args):
             opts.timeout = timeout
         try:
             buf = io.StringIO()
-            clean, results = compare(opts, examples_dir, filters, fault, progress=False, out=buf, host=HostTools(host_os))
+            clean, results = compare(opts, examples_dir, filters, fault, progress=False, out=buf, host=HostTools(host_os), listed=listed)
             return clean, {os.path.basename(r.rel)[: -len(".sx")]: r for r in results}, buf.getvalue()
         finally:
             if env_before is None:
@@ -1745,6 +1754,20 @@ def self_test(args):
     check(not clean and labels(res["builds-an-executable"]) == ["missing-artifact"]
           and "does not start" in res["builds-an-executable"].labels[0][1],
           "a build that writes a file that does not start as a program is a missing artifact")
+
+    basic = "tests/fixtures/selfhost_corpus_parity/examples/basic/"
+    clean, res, text = run_with("none", listed={basic + "prints-a-greeting.sx"})
+    check(clean and list(res) == ["prints-a-greeting"] and "verdict: clean over the 1 listed examples" in text,
+          "a list runs its examples and no other")
+    clean, _, text = run_with("wrong-output", listed={basic + "prints-a-greeting.sx"})
+    check(not clean and "verdict: FAIL" in text, "a difference in a listed example fails the verdict")
+    clean, res, _ = run_with("none", listed=set())
+    check(clean and not res, "an empty list runs no example and is clean")
+    try:
+        run_with("none", listed={basic + "no-such-example.sx"})
+        check(False, "a list that names no example is refused")
+    except SystemExit as refused:
+        check("no-such-example.sx" in str(refused), "a list that names no example is refused")
 
     scratch = os.path.realpath(tempfile.mkdtemp(prefix="sx-corpus-parity-start."))
     try:
@@ -2088,6 +2111,7 @@ def main():
     ap.add_argument("--timeout", type=float, default=180.0, help="seconds per compile and per program run")
     ap.add_argument("--filter", action="append", default=[],
                     help="a glob or substring of the repo-relative example path (repeatable): the run gives no corpus verdict")
+    ap.add_argument("--list", metavar="FILE", help="check only the examples whose repo-relative paths FILE gives, one on a line")
     ap.add_argument("--report", help="write the result of each example to this JSON file")
     ap.add_argument("--preview", metavar="DIR", help="write filtered snapshots to a new directory without a verdict")
     ap.add_argument("--keep-scratch", action="store_true")
@@ -2096,6 +2120,8 @@ def main():
 
     if args.preview is not None and (not args.preview or not args.filter or args.report or args.self_test):
         ap.error("--preview needs a new directory and --filter, and excludes --report and --self-test")
+    if args.list is not None and (args.filter or args.self_test):
+        ap.error("--list excludes --filter and --self-test")
     if args.preview and os.path.lexists(args.preview):
         ap.error("--preview needs a directory that does not exist")
     if args.self_test:
@@ -2106,7 +2132,11 @@ def main():
     examples_dir = os.path.abspath(args.examples)
     if os.path.relpath(examples_dir, ROOT).startswith(".."):
         raise SystemExit("selfhost_corpus_parity: --examples must be inside the checkout")
-    clean, _ = compare(args, examples_dir, args.filter, candidate, args.report)
+    listed = None
+    if args.list is not None:
+        with open(args.list) as f:
+            listed = set(f.read().splitlines())
+    clean, _ = compare(args, examples_dir, args.filter, candidate, args.report, listed=listed)
     return 0 if clean else 1
 
 
