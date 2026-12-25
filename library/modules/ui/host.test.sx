@@ -1,0 +1,405 @@
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/test.sx";
+@import "modules/std/thread.sx";
+@import "modules/ui.sx";
+
+inline if @host.os == .macos {
+    @import "modules/ffi/objc.sx";
+    @import "modules/gpu/api.sx";
+    @import "modules/gpu/metal.sx";
+    @import "modules/gpu/types.sx";
+    @import "modules/ui/glyph_cache.sx";
+}
+
+inline if @host.os == .macos {
+    hostTest :: scope {
+        App :: struct {
+            heard: List(string) = .{};
+            links: List(string) = .{};
+            built: List(string) = .{};
+            page: () -> ui.View = first;
+            name: *ui.TextInputSession = null;
+            note: *ui.TextInputSession = null;
+
+            hear :: (self: *App, e: ui.PlatformEvent) {
+                match e {
+                    case .background: { self.heard.append("background"); }
+                    case .openUrl: |url| { self.links.append(self.links.allocator.clone(url)); }
+                    case .appearance: |_| { self.heard.append("appearance"); }
+                    else: { self.heard.append("other"); }
+                }
+            }
+
+            deinit :: (self: *App) {
+                for link in self.links { self.links.allocator.free(link); }
+                self.links.deinit();
+                self.heard.deinit();
+                self.built.deinit();
+            }
+        }
+
+        @context.extend app: *App = null;
+
+        first  :: () -> ui.View { context.app.built.append("first"); ui.Label{ text = "First" } }
+        second :: () -> ui.View { context.app.built.append("second"); ui.Label{ text = "Second" } }
+
+        fields :: () -> ui.View {
+            ui.vstack() {
+                ui.textField(context.app.name, 17.0);
+                ui.textField(context.app.note, 17.0);
+            }
+        }
+
+        // A drop target that says in the app's list what the app took.
+        shelf :: () -> ui.View {
+            ui.dropTarget(ui.Rect{}, mem.closure(|d: *ui.Drop| { context.app.heard.append("drop"); }))
+        }
+
+        // A system whose surface comes and goes, and whose events the test
+        // hands over.
+        System :: struct {
+            plat: Plat = .{};
+            metal: MetalGPU = .{};
+            surface: bool = false;
+            fails: ?ui.HostErr = null;
+            presented: i64 = 0;
+            redraw: ?Closure() = null;
+            closed: bool = false;
+        }
+
+        impl ui.HostSystem for System {
+            open :: (self: *System, options: ui.HostOptions) -> !ui.HostErr {
+                if e := self.fails { if e != .NoFont { raise e; } }
+                if !self.metal.initOffscreen(64, 64) { raise .NoGpu; }
+            }
+            platform  :: (self: *System) -> ui.Platform => self.plat as ui.Platform;
+            gpu       :: (self: *System) -> ?GPU => self.metal as GPU;
+            clipboard :: (self: *System) -> ?ui.Clipboard => null;
+            addFaces  :: (self: *System, glyphs: *GlyphCache) -> bool => self.fails == null and glyphs.addSystemFaces();
+            drawOnResize :: (self: *System, draw: Closure()) { self.redraw = draw; self.plat.redraw = draw; }
+            begin   :: (self: *System, fc: ui.FrameContext, clear: ClearColor) -> bool => self.surface and self.metal.beginFrame(clear);
+            present :: (self: *System) { self.metal.endFrame(0.0); self.presented += 1; }
+            running :: (self: *System) -> bool => true;
+            wait :: (self: *System, drew: bool) {}
+            wake :: (self: *System) {}
+            windowButtons :: (self: *System) -> ?ui.Frame => null;
+            close :: (self: *System) { self.metal.shutdown(); self.plat.shutdown(); self.closed = true; }
+        }
+
+        Plat :: struct {
+            events: List(ui.PlatformEvent) = .{};
+            batch: List(ui.PlatformEvent) = .{};
+            redraw: ?Closure() = null;
+            // Whether the window takes a new size while the host polls.
+            resizes: bool = false;
+            // Whether the keyboard is up, as the host is told.
+            typing: bool = false;
+            // How many frames after `hideKeyboard` the host is told that the
+            // keyboard closed.
+            closesLate: i64 = 0;
+            // The frames left until it is told so.
+            closing: ?i64 = null;
+            // Whether `showKeyboard` keeps a keyboard up that is closing.
+            // Otherwise it comes up again once it closed.
+            showCancels: bool = false;
+            wanted: bool = false;
+        }
+
+        impl ui.Platform for Plat {
+            init :: (self: *Plat, title: string, w: i32, h: i32) -> bool => true;
+            runFrameLoop :: (self: *Plat, frameFn: Closure()) {}
+            pollEvents :: (self: *Plat) -> []ui.PlatformEvent {
+                self.batch.len = 0;
+                for e in self.events.items { self.batch.append(e); }
+                self.events.len = 0;
+                if self.resizes { if draw := self.redraw { draw(); } }
+                self.batch.items
+            }
+            beginFrame :: (self: *Plat) -> ui.FrameContext =>
+                .{ viewportW = 64.0, viewportH = 64.0, pixelW = 64, pixelH = 64, dpiScale = 1.0, deltaTime = 0.016, targetPresentTime = 0.0 };
+            endFrame :: (self: *Plat) {
+                if left := self.closing {
+                    self.closing = if left > 1 then left - 1 else null;
+                    if left <= 1 { self.typing = false; }
+                } else if self.wanted {
+                    self.typing = true;
+                    self.wanted = false;
+                }
+            }
+            setFrameRate :: (self: *Plat, range: ?ui.FrameRateRange) {}
+            safeInsets :: (self: *Plat) -> ui.EdgeInsets => .{};
+            keyboard :: (self: *Plat) -> ui.KeyboardState => .{ visible = self.typing, height = 0.0 };
+            showKeyboard :: (self: *Plat, traits: ui.TextInputTraits) {
+                if self.showCancels { self.closing = null; }
+                if self.closing == null { self.typing = true; } else { self.wanted = true; }
+            }
+            hideKeyboard :: (self: *Plat) {
+                if self.closesLate == 0 { self.typing = false; } else { self.closing = self.closesLate; }
+            }
+            focusSession :: (self: *Plat, session: ?*ui.TextInputSession) {}
+            offerSelection :: (self: *Plat, offer: ?ui.SelectionOffer) -> !ui.PlatformErr.Unsupported { raise .Unsupported; }
+            dictate :: (self: *Plat, session: *ui.TextInputSession) -> !ui.PlatformErr.Unsupported { raise .Unsupported; }
+            stopDictation :: (self: *Plat) {}
+            cancelDictation :: (self: *Plat) {}
+            dictates :: (self: *Plat, session: *ui.TextInputSession) -> ?bool => null;
+            share :: (self: *Plat, items: []ui.ShareItem, anchor: ui.Frame) {}
+            pickFiles :: (self: *Plat, types: []string, multiple: bool) {}
+            pickPhotos :: (self: *Plat, multiple: bool) {}
+            setBadge :: (self: *Plat, count: i64) {}
+            notify :: (self: *Plat, note: ui.Notification) {}
+            cancelNotification :: (self: *Plat, id: string) {}
+            registerForPush :: (self: *Plat) {}
+            scheduleBackgroundFetch :: (self: *Plat, interval: f64) {}
+            reduceMotion :: (self: *Plat) -> bool => false;
+            textScale :: (self: *Plat) -> ?f32 => null;
+            speaking :: (self: *Plat) -> ?bool => null;
+            publishSpoken :: (self: *Plat, screen: ui.SpokenScreen) -> !ui.PlatformErr.Unsupported { raise .Unsupported; }
+            openWebPage :: (self: *Plat, size: ui.Size, script: string) -> (ui.WebPage, !ui.PlatformErr.Unsupported) { raise .Unsupported; }
+            placeWebPages :: (self: *Plat, regions: []ui.WebRegion) -> !ui.PlatformErr.Unsupported { raise .Unsupported; }
+            stop :: (self: *Plat) {}
+            shutdown :: (self: *Plat) {
+                self.events.deinit();
+                self.batch.deinit();
+            }
+        }
+
+        gHidden : i64 = 0;
+        gOpened : i64 = 0;
+
+        // The delegate that SDL sets, and the one of an app over it.
+        SxStandInSdlDelegate :: @ObjcClass("SxStandInSdlDelegate", extends = NSObject) @export() {
+            applicationDidHide :: (self: *Self, note: ?*NSObject) { gHidden += 100; }
+            application_openFile :: (self: *Self, app: ?*NSObject, file: *NSString) -> BOOL { gOpened += 1; 1 }
+        }
+        SxTestAppDelegate :: @ObjcClass("SxTestAppDelegate", extends = ui.MacAppDelegate) @export() {
+            applicationDidHide :: (self: *Self, note: ?*NSObject) { gHidden += 1; }
+        }
+
+        postTwo :: (arg: *void) -> *void @abi(.c) {
+            ui.post(|| { context.app.heard.append("two"); });
+            null
+        }
+
+        start :: (system: *System, app: *App) -> (*ui.Host, !ui.HostErr) {
+            ui.Host.over(system as ui.HostSystem, .{ title = "Test" }, |host: *ui.Host|_{ app } {
+                push .{ app = app } {
+                    for e in host.events() { app.hear(e); }
+                    host.show(app.page);
+                }
+            })
+        }
+    }
+
+    @test("an app hears that it goes to the background while there is nothing to draw on") {
+        system := hostTest.System{ surface = true };
+        app := hostTest.App{};
+        defer app.deinit();
+        host := try hostTest.start(*system, *app);
+        defer host.close();
+        host.frame();
+        try test.expectEqual(app.built.len, 1);
+
+        system.surface = false;
+        system.plat.events.append(.background);
+        host.frame();
+        try test.expectEqual(app.heard.len, 1);
+        try test.expectEqual(app.heard.items[0], "background");
+        try test.expectEqual(app.built.len, 1);
+        try test.expectEqual(system.presented, 1);
+    }
+
+    @test("an app hears the link that it starts with before there is anything to draw on") {
+        system := hostTest.System{};
+        app := hostTest.App{};
+        defer app.deinit();
+        host := try hostTest.start(*system, *app);
+        defer host.close();
+        system.plat.events.append(.openUrl("counter://open/42"));
+        host.frame();
+        system.surface = true;
+        host.frame();
+        try test.expectEqual(app.links.len, 1);
+        try test.expectEqual(app.links.items[0], "counter://open/42");
+        try test.expectEqual(app.built.len, 1);
+    }
+
+    @test("each frame shows the page that the app gives it") {
+        system := hostTest.System{ surface = true };
+        app := hostTest.App{};
+        defer app.deinit();
+        host := try hostTest.start(*system, *app);
+        defer host.close();
+        host.frame();
+        app.page = hostTest.second;
+        host.frame();
+        try test.expectEqual(app.built.items[0], "first");
+        try test.expectEqual(app.built.items[1], "second");
+    }
+
+    @test("posted work runs in the next frame, in order, with the app in its context") {
+        system := hostTest.System{};
+        app := hostTest.App{};
+        defer app.deinit();
+        host := try hostTest.start(*system, *app);
+        defer host.close();
+        ui.post(|| {
+            context.app.heard.append("one");
+            ui.post(|| { context.app.heard.append("three"); });
+        });
+        worker := try thread.Thread.spawn(hostTest.postTwo, null);
+        worker.join();
+        try test.expectEqual(app.heard.len, 0);
+        host.frame();
+        try test.expectEqual(app.heard.len, 2);
+        host.frame();
+        host.frame();
+        try test.expectEqual(app.heard.len, 3);
+        for said, i in .["one", "two", "three"], 0.. { try test.expectEqual(app.heard.items[i], said); }
+    }
+
+    @test("a drop runs its handler with the app in its context") {
+        system := hostTest.System{ surface = true };
+        app := hostTest.App{ page = hostTest.shelf };
+        defer app.deinit();
+        host := try hostTest.start(*system, *app);
+        defer host.close();
+        host.frame();
+        system.plat.events.append(.drop(.{ at = .{ x = 10.0, y = 10.0 }, items = .[] }));
+        host.frame();
+        try test.expectEqual(app.heard.items[app.heard.len - 1], "drop");
+    }
+
+    @test("a field loses the focus when the user closes the keyboard, and not when the app does") {
+        system := hostTest.System{ surface = true };
+        app := hostTest.App{ page = hostTest.fields };
+        defer app.deinit();
+        host := try hostTest.start(*system, *app);
+        defer host.close();
+        name := ui.TextInputSession.init(*host.edits);
+        defer name.deinit();
+        note := ui.TextInputSession.init(*host.edits);
+        defer note.deinit();
+        app.name = *name;
+        app.note = *note;
+        host.frame();
+        host.root.focus.focusNext();
+        host.frame();
+        host.frame();
+
+        host.root.focus.clearFocus();
+        host.frame();
+        try test.expect(!system.plat.typing);
+        host.root.focus.focusNext();
+        host.frame();
+        try test.expect(host.root.focus.session() == *name);
+        try test.expect(system.plat.typing);
+
+        host.frame();
+        system.plat.typing = false;
+        host.frame();
+        try test.expect(host.root.focus.session() == null);
+    }
+
+    @test("a field keeps the focus when the system tells late that the keyboard before it closed") {
+        system := hostTest.System{ surface = true };
+        system.plat.closesLate = 3;
+        app := hostTest.App{ page = hostTest.fields };
+        defer app.deinit();
+        host := try hostTest.start(*system, *app);
+        defer host.close();
+        name := ui.TextInputSession.init(*host.edits);
+        defer name.deinit();
+        note := ui.TextInputSession.init(*host.edits);
+        defer note.deinit();
+        app.name = *name;
+        app.note = *note;
+        host.frame();
+        host.root.focus.focusNext();
+        host.frame();
+        host.frame();
+
+        host.root.focus.clearFocus();
+        host.frame();
+        host.root.focus.focusNext();
+        closed := false;
+        for _ in 0..5 {
+            host.frame();
+            closed = closed or !system.plat.typing;
+        }
+        try test.expect(closed);
+        try test.expect(system.plat.typing);
+        try test.expect(host.root.focus.session() == *name);
+    }
+
+    @test("a field loses the focus when the user closes a keyboard that the app closed and asked for again before it went") {
+        system := hostTest.System{ surface = true };
+        system.plat.closesLate = 3;
+        system.plat.showCancels = true;
+        app := hostTest.App{ page = hostTest.fields };
+        defer app.deinit();
+        host := try hostTest.start(*system, *app);
+        defer host.close();
+        name := ui.TextInputSession.init(*host.edits);
+        defer name.deinit();
+        note := ui.TextInputSession.init(*host.edits);
+        defer note.deinit();
+        app.name = *name;
+        app.note = *note;
+        host.frame();
+        host.root.focus.focusNext();
+        host.frame();
+        host.frame();
+
+        host.root.focus.clearFocus();
+        host.frame();
+        host.root.focus.focusNext();
+        for _ in 0..5 {
+            host.frame();
+            try test.expect(system.plat.typing);
+        }
+        try test.expect(host.root.focus.session() == *name);
+
+        system.plat.typing = false;
+        // Two seconds, by the clock of the platform.
+        for _ in 0..125 { host.frame(); }
+        try test.expect(host.root.focus.session() == null);
+    }
+
+    @test("a window that takes a new size while the host reads the events draws, and the app hears each event once") {
+        system := hostTest.System{ surface = true };
+        app := hostTest.App{};
+        defer app.deinit();
+        host := try hostTest.start(*system, *app);
+        defer host.close();
+        system.plat.resizes = true;
+        system.plat.events.append(.background);
+        host.frame();
+        try test.expectEqual(system.presented, 2);
+        try test.expectEqual(app.heard.len, 1);
+    }
+
+    @test("a start with no window, no GPU or no font gives its error and closes the system") {
+        for fails in .[ui.HostErr.NoWindow, ui.HostErr.NoGpu, ui.HostErr.NoFont] {
+            system := hostTest.System{ fails = fails };
+            app := hostTest.App{};
+            host, err := hostTest.start(*system, *app);
+            try test.expect(err == fails);
+            try test.expect(system.closed);
+        }
+    }
+
+    @test("the delegate of a Mac app takes its own messages, and SDL's takes the others") {
+        sdl := hostTest.SxStandInSdlDelegate.alloc().init();
+        mine := hostTest.SxTestAppDelegate.alloc().init();
+        mine.sdl = sdl;
+        @ObjcCall(void, mine, "applicationDidHide:", null);
+        try test.expectEqual(hostTest.gHidden, 1);
+        try test.expect(mine.respondsToSelector(sel_registerName("application:openFile:".ptr)) != 0);
+        try test.expect(@ObjcCall(BOOL, mine, "application:openFile:", null, nsstring("note.txt")) != 0);
+        try test.expectEqual(hostTest.gOpened, 1);
+        try test.expect(mine.respondsToSelector(sel_registerName("applicationWillTerminate:".ptr)) == 0);
+        mine.release();
+        sdl.release();
+    }
+}

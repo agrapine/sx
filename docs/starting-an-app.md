@@ -1,0 +1,313 @@
+# Starting an app
+
+An app has two parts:
+
+- `app.sx`, which every system shares: the state of the app, its pages and one
+  function, `start`.
+- A small main file for each system, with classes of the app's own where the
+  system has them.
+
+## The shared part
+
+```sx
+// app.sx
+@import "modules/std.sx";
+@import "modules/ui.sx";
+
+App :: struct {
+    count: i64 = 0;
+    note: string = "";
+
+    // What the system tells the app.
+    hear :: (self: *App, e: ui.PlatformEvent) {
+        match e {
+            case .openUrl: |url| { self.note = context.allocator.clone(url); }
+            case .background: { self.note = "It went to the background."; }
+            else: {}
+        }
+    }
+}
+
+// The pages and their handlers read the app from here.
+@context.extend app: *App = null;
+
+start :: () -> *ui.Host @export("ui_start") {
+    app := context.allocator.make(App{});
+    ui.Host.make(.{ title = "Counter", size = .{ width = 420, height = 720 } }, |host: *ui.Host|_{ app } {
+        push .{ app = app, uiFontSize = 17.0 } {
+            for e in host.events() { app.hear(e); }
+            host.show(page);
+        }
+    })
+}
+
+page :: () -> ui.View {
+    safe := context.uiSafeInsets;
+    ui.vstack(12.0) {
+        ui.Label{ text = format("Pressed {} times", context.app.count), fontSize = 28.0 };
+        ui.button("Press", || { context.app.count += 1; });
+        ui.Label{ text = context.app.note };
+        ui.Spacer{};
+    }.pad(24, top = safe.top + 24).fill(ui.palette().background)
+}
+```
+
+`ui.Host.make` opens the window, the GPU and the keyboard, loads the fonts of
+the system, and takes the function of the app. The host calls that function in
+each frame, and whenever there are events, also while there is nothing to draw
+on. So an app always hears that it goes to the background.
+
+`host.show(page)` hands the page what the user did, then builds the page and
+draws it. It takes a page each time, so the app can show another one in the
+next frame. The page, its handlers and the work of `ui.post` run inside
+`host.show`: put all that they need inside the `push`.
+
+A start that fails stops the program with its error on standard error.
+
+`ui.HostOptions` holds the title, and for the window of a desktop its size, its
+title bar and the region that drags it. Without a size the window takes three
+quarters of the display. On iOS it also holds the background fetch.
+
+`host.platform` has the features of the system: the file picker, dictation, the
+share sheet, notifications. `host.glyphs.addFace(path, family)` adds a font of
+the app's own. A text session reports its edits to the host:
+`ui.TextInputSession.init(*host.edits)`.
+
+### Reaching the app from elsewhere
+
+`context.app` is null in a method that the system calls, and on another thread.
+From there, `ui.post` is the way to the app:
+
+```sx
+ui.post(|| { context.app.count += 1; });
+```
+
+The work runs in the next frame, inside `host.show`. It can come from any thread
+and before the host is there.
+
+## macOS
+
+The app runs its own loop. A delegate is optional.
+
+```sx
+// main_mac.sx
+@import "modules/std.sx";
+@import "modules/ffi/objc.sx";
+@import "modules/ui.sx";
+@import "app.sx";
+
+AppDelegate :: @ObjcClass("AppDelegate", extends = ui.MacAppDelegate) @export() {
+    applicationDidUnhide :: (self: *Self, note: *NSObject) {
+        ui.post(|| { context.app.note = "It is back."; });
+    }
+}
+
+main :: () -> i32 {
+    host := start();
+    ui.appkitDelegate(AppDelegate);
+    while host.open() {
+        host.frame();
+        host.wait();
+    }
+    host.close();
+    0
+}
+```
+
+```sh
+sx build main_mac.sx -o counter
+./counter
+```
+
+The host draws with Metal in a window of SDL 3, which the linker finds where
+Homebrew puts it. The window draws while the user resizes it.
+
+Quitting does not come through the delegate. The app hears `.quit`, and
+`host.open()` is false from then on.
+
+## iOS
+
+The classes of the app extend `ui.AppDelegate` and `ui.SceneDelegate`. Add any
+method of `UIApplicationDelegate` or `UIWindowSceneDelegate`, and call `super`
+where the class overrides one that the library has.
+
+```sx
+// main_ios.sx
+@import "modules/std.sx";
+@import "modules/ffi/objc.sx";
+@import "modules/platform/uikit.sx";
+@import "modules/ui.sx";
+@import "app.sx";
+
+AppDelegate :: @ObjcClass("AppDelegate", extends = ui.AppDelegate) @export() {
+    application_didFinishLaunchingWithOptions :: (self: *Self, app: *UIApplication, options: ?*NSDictionary) -> BOOL {
+        launched := super.application_didFinishLaunchingWithOptions(app, options);
+        ui.post(|| { context.app.note = "It launched."; });
+        launched
+    }
+}
+
+SceneDelegate :: @ObjcClass("SceneDelegate", extends = ui.SceneDelegate) @export() {
+    sceneDidBecomeActive :: (self: *Self, scene: *UIWindowScene) {
+        super.sceneDidBecomeActive(scene);
+        // your own work
+    }
+}
+
+main :: () -> i32 { ui.uikitMain(AppDelegate, scene = SceneDelegate) }
+```
+
+```sh
+sx build --target ios-sim main_ios.sx -o counter-ios --bundle Counter.app --bundle-id com.example.counter
+codesign --force --sign - --timestamp=none Counter.app
+xcrun simctl install booted Counter.app
+xcrun simctl launch booted com.example.counter
+```
+
+iOS tells the application delegate of the launch and of pushes. It tells the
+scene delegate that the app becomes active, goes to the background and opens a
+link. The build writes the name of the scene class into the Info.plist, so the
+class has one name in SX and in Objective-C. Leave `scene =` out for the class
+of the library.
+
+## Android
+
+The class of the app extends `ui.Activity`, which is in a module of its own. It
+gives the host the window, the touches, the links, the picked files, the answers
+to permissions and the moves to the background, and it opens the secure store,
+the locale and the assets. A point is one dp of the display.
+
+```sx
+// main_android.sx
+@import "modules/std.sx";
+@import "modules/platform/android.sx";
+@import "modules/ui.sx";
+@import "modules/ui/activity.sx";
+@import "app.sx";
+
+MainActivity :: @JniClass("com/example/counter/MainActivity", extends = ui.Activity, main = true) @export() {
+    onResume :: (self: *Self) {
+        super.onResume();
+        ui.post(|| { context.app.note = "It resumed."; });
+    }
+}
+
+main :: () -> i32 { 0 }
+```
+
+```sh
+export JAVA_HOME=… ANDROID_HOME=… ANDROID_NDK_HOME=…
+sx build --target android main_android.sx -o libcounter.so --apk counter.apk --bundle-id com.example.counter
+adb install -r counter.apk
+adb shell am start -n com.example.counter/com.example.counter.MainActivity
+```
+
+Android starts the Activity itself, so `main` does nothing. It calls the
+Activity on its UI thread, and the app runs on a thread of its own: post what
+the Activity has for the app.
+
+An app sets what only Android has on `gAndroidPlat` of
+`modules/platform/android_app.sx`, after `super.onCreate`: the JobService of its
+background fetch, and its push service.
+
+## Linux and Windows
+
+These systems have no class for an app. The main file is the loop, and one file
+serves both.
+
+```sx
+// main_desktop.sx
+@import "modules/std.sx";
+@import "modules/ui.sx";
+@import "app.sx";
+
+main :: () -> i32 {
+    host := start();
+    while host.open() {
+        host.frame();
+        host.wait();
+    }
+    host.close();
+    0
+}
+```
+
+```sh
+sx build main_desktop.sx -o counter
+./counter
+```
+
+The host draws with OpenGL in a window of SDL 3. From a Mac, build for Linux
+with `SX_ZIG=$(command -v zig) sx build --target aarch64-linux-gnu`, and give
+the linker a folder that holds `libSDL3.so` of that Linux with `--lflags -L…`.
+
+On Windows the standard library does not have all that the host needs yet.
+
+## In a browser
+
+The browser asks for each frame, so there is no loop. What the app owns here is
+the page around its canvas.
+
+```sx
+// main_web.sx
+@import "modules/std.sx";
+@import "modules/ui.sx";
+@import "app.sx";
+
+main :: () -> i32 { ui.browserMain() }
+```
+
+```html
+<!-- index.html -->
+<!doctype html>
+<meta charset="utf-8">
+<nav>My own page</nav>
+<canvas tabindex="0" style="width: 420px; height: 720px"></canvas>
+<script type="module">
+  import {start} from "./host.js";
+  await start(document.querySelector("canvas"));
+</script>
+```
+
+```js
+// build.mjs
+import {copyFileSync} from "node:fs";
+import {pathToFileURL} from "node:url";
+const {build} = await import(pathToFileURL(process.env.SX_STDLIB_PATH + "/modules/platform/browser/build.mjs"));
+build({sx: "sx", main: "main_web.sx", out: "site", assets: "assets"});
+copyFileSync("index.html", "site/index.html");
+```
+
+```sh
+node build.mjs
+python3 -m http.server --directory site
+```
+
+`SX_STDLIB_PATH` is the `library` folder of SX. A browser gives an app no font,
+so the host loads `assets/font.ttf` of the app. The terminal view is not a part
+of a browser build.
+
+## Without classes of your own
+
+```sx
+// main.sx
+@import "modules/ui.sx";
+@import "modules/ui/basic_app.sx";
+@import "app.sx";
+
+main :: () -> i32 { ui.basicMain() }
+```
+
+`basic_app.sx` has a ready-made delegate, Activity and loop, so one main file
+serves every system. On Android the Activity is
+`co.swipelab.sx.SxBasicActivity`. The line with `main` is needed because SX
+takes `main` only from the file that it builds.
+
+## Examples
+
+`examples/platform/chat` is a chat, with a main file for each system beside it:
+`a-chat-with-its-own-app-delegate-runs-on-macos.sx`,
+`a-chat-with-its-own-app-and-scene-delegates-runs-on-ios.sx`,
+`a-chat-with-its-own-activity-runs-on-android.sx`,
+`a-chat-runs-its-own-loop-on-linux.sx` and
+`a-chat-in-a-page-of-its-own-runs-in-a-browser.sx`.

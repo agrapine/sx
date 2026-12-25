@@ -1,7 +1,6 @@
 #!/bin/bash
 # An app on an iPhone simulator turns to landscape, once drawing with Metal
-# and once with GLES
-# (examples/platform/a-uikit-rotation-resizes-the-content-with-the-window.sx).
+# and once with GLES (tests/ios_rotation_app.sx).
 # The app checks that each frame of the turn draws at a size between the
 # old size and the new one, with its safe insets at the same point of the
 # turn as its size. The simulator's screen is recorded through each
@@ -20,7 +19,7 @@ set -uo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR" || exit 1
 
-EXAMPLE=examples/platform/a-uikit-rotation-resizes-the-content-with-the-window.sx
+EXAMPLE=tests/ios_rotation_app.sx
 BUNDLE_ID=co.swipelab.sxrotation
 
 if ! command -v xcrun >/dev/null 2>&1; then
