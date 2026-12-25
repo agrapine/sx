@@ -535,7 +535,7 @@ main :: () -> i32 { ui.basicMain() }
 |---|---|---|---|---|---|
 | `pickPhotos` | photo picker | photo picker | file dialog | file dialog | file picker |
 | `dictate`, `dictates` | yes | yes | in a bundle | no | no |
-| `focusSession` | yes | yes | yes | yes | yes |
+| `focusSession`, `askShortcuts` | yes | yes | yes | yes | yes |
 | `offerSelection` | yes | yes | no | no | no |
 | `speaking`, `publishSpoken` | VoiceOver | TalkBack | VoiceOver | no | no |
 | `textScale` | Dynamic Type | font size | no | no | no |
@@ -544,6 +544,8 @@ main :: () -> i32 { ui.basicMain() }
 **Text size** — `textScale()` on a `Platform` answers the size the user asked the system to show text at, as a factor of the system's default. iOS answers for Dynamic Type, with the factor that UIKit scales an app's own fonts by, and Android for the font size of the configuration, which the Activity takes itself when it changes. An app multiplies its font sizes by it each frame.
 
 **The keyboard** — `safeInsets().bottom` on a `Platform` covers the keyboard, and follows it as it moves. The UIKit host samples the keyboard as the GPU takes the frame's drawable, so an app that lays out after `gpu.beginFrame` keeps its content on the keys. The Android host reads the insets that the view reports.
+
+**Keys and shortcuts** — the iOS and Android hosts edit the session of the focused field themselves. `askShortcuts(takes)` on a `Platform` lets them ask before the edit whether a shortcut takes the key, so that the key types nothing. `ui.Host` calls it, and an app that has its own root does so once: `platform.askShortcuts(mem.closure(|e: ui.KeyEvent|_{ root } -> bool { root.focus.takes(e) }))`.
 
 **Metal and GLES on UIKit** — A `UIKitPlatform` app draws with Metal: it gives the platform's `glLayer` to `MetalGPU.init`. An app that draws with OpenGL ES imports `modules/platform/uikit_gles.sx` and sets `UIKitPlatform.gles` to an `EaglGles` before `init`. Only that module refers to EAGL and GL and links the OpenGLES framework, so an app that draws with Metal links no OpenGLES.
 
