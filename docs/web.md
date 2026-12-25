@@ -22,6 +22,7 @@ a page through:
 | `snapshot()` | the `Bitmap` of the latest snapshot, null until the first is done |
 | `webState()` | the phase, `.blank`, `.loading`, `.ready` or `.failed`, and whether a snapshot is not done |
 | `hostView()` | the host's view that shows the page, null until the host made it |
+| `close()` | gives the page and its web view back |
 
 The phase is the phase of the latest load that the app asked for. A load
 that fails, and a page whose process stops, give `.failed`.
@@ -44,9 +45,21 @@ window.addEventListener('message', (e) => sx.postMessage('heard ' + e.data));
 - Each web view keeps its cookies, its storage and its cache in a store of
   its own, in memory. No other web view and no data of the app reach it.
 
+## Opening a page
+
+`openWebPage(size, script)` of a `Platform` opens a page on iOS, Android and
+macOS. A host with no web view raises `PlatformErr.Unsupported`:
+
+```sx
+board := try platform.openWebPage(.{ width = 390.0, height = 844.0 }, script);
+defer board.close();
+board.loadHtml(html);
+```
+
 ## WebKit
 
-`platform/apple_web.sx` implements `WebPage` with WKWebView:
+`platform/apple_web.sx` implements `WebPage` with WKWebView. A program with no
+`Platform`, such as a pixel test, opens one itself:
 
 ```sx
 @import "modules/platform/apple_web.sx";
@@ -97,14 +110,6 @@ free the page, and the app does not use the page after.
 - A page lays out at its size in pixels of the surface: `size` times the
   scale of the platform.
 
-`AndroidPlatform.placeWebPages(regions)` lays the WebView of each region over
-the surface, after the frame commits:
-
-```sx
-gLoop.frame();
-gPlat.placeWebPages(gRoot.snapshot.webList.items);
-```
-
 `androidAppAttach` gives the platform the client, the visual state callback,
 the bridge and the slot of each WebView, which
 `modules/platform/android_app.sx` declares.
@@ -128,20 +133,22 @@ page, the clip in force, and the opacity. An overlay that takes input drops
 the regions under it, because the web view lies over all that the scene
 draws.
 
-On UIKit, the app hands the regions of each frame to the platform after the
-frame commits:
+The app hands the regions of each frame to the platform after the frame
+commits:
 
 ```sx
-gLoop.frame(time.monoNs());
-gPlat.placeWebPages(gRoot.snapshot.webList.items);
+loop.frame(time.monoNs());
+try platform.placeWebPages(root.snapshot.webList.items);
 ```
 
-`placeWebPages` lays the WKWebView of each region over the Metal layer, in
-the order of the regions. On Android it lays each WebView, in a slot that
-clips it, over the surface in the same way, and a slot of a region that is
-not `interactive` passes each touch to the views under it. The web view takes the size of its page and scales
+`placeWebPages` lays the web view of each region over what the GPU draws, in
+the order of the regions. The web view takes the size of its page and scales
 to the frame, in a view that clips it to the clip of the region. A web view
 of no region hides.
+
+On macOS a web view that the user presses takes the keyboard. The app gets no
+key and no text until the user presses the content, the app shows its
+keyboard for a field, or the web view hides or closes.
 
 ## Snapshots
 
