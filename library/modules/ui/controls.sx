@@ -31,6 +31,10 @@
 @import "modules/ui/state.sx";
 @import "modules/ui/focus.sx";
 @import "modules/ui/wire.sx";
+@import "modules/ui/document.sx";
+@import "modules/ui/handlers.sx";
+@import "modules/ui/typing.sx";
+@import "modules/ui/user_text.sx";
 @import "modules/ui/text.sx";
 @import "modules/ui/environment.sx";
 @import "modules/ui/loop.sx";
@@ -295,7 +299,7 @@ private Slider :: @OpenVariant(View) {
             if g.phase == .began { grab.* = value.*; }
             value.* = stepped(grab.* + g.translation.x / travel * (hi - lo), lo, hi, step);
         }));
-        rc.focusRegion(id.value, frame, mem.closure(|e: *KeyEvent|_{ value, lo, hi, step } -> bool {
+        rc.focusRegion(id.value, frame, .{ onKey = mem.closure(|e: *KeyEvent|_{ value, lo, hi, step } -> bool {
             by := step ?? ((hi - lo) * SLIDER_KEY_STEP);
             match e.logical {
                 case .left: value.* = stepped(value.* - by, lo, hi, step);
@@ -309,7 +313,7 @@ private Slider :: @OpenVariant(View) {
                 else: return false;
             }
             true
-        }));
+        }) });
         share := shareOf(value.*, lo, hi);
         if rc.speaks() {
             rc.say(frame, .{ label = self.label, role = .slider, value = percent(share), change = mem.closure(|by: i64|_{ value, lo, hi, step } {
@@ -424,27 +428,21 @@ drawSpinner :: (rc: *RenderContext, frame: Frame, color: Color, nowNs: i64) {
 spinner :: (label: string, size: f32 = SPINNER_SIZE, color: Color = palette().mutedText) -> View =>
     ActivitySpinner{ label = label, side = size, color = color };
 
-// The view of a `TextInputSession` that holds a code: a cell for each scalar
-// the session's limit holds, each showing the scalar typed into it, committed
-// or marked. While the field has the focus, the cell the next scalar goes in
-// is outlined in the accent.
-//
-// A tap points the focus at the field, and its handlers forward to the
-// session's ops as a text field's do; a paste types the clipboard's text,
-// which the session holds to its limit. It asks for its keyboard, a number pad
-// unless it names another, and for the one-time code the platform reads from
-// a message. The caret the host reads is the cell the next scalar goes in,
-// or the last one once they are all typed.
-CodeField :: @OpenVariant(View) {
-    session: *TextInputSession;
-    id: ElementId = .{};
-    cells: i64 = 0;
-    focused: bool = false;
-    keyboardType: KeyboardType = .number;
-    fontSize: f32 = context.uiFontSize;
-    family: ?string = context.uiFontFamily;
-    weight: i64 = context.uiFontWeight;
-    features: FontFeatures = context.uiFontFeatures;
+// The view of a code: a cell for each character that it can hold, with the ones
+// typed so far. While it has the focus, the cell that the next one goes in is
+// outlined. The caret that the host reads is that cell, or the last one once they
+// are all typed.
+private CodeField :: @OpenVariant(View) {
+    text: *TextDocument;
+    id: ElementId;
+    label: string;
+    cells: i64;
+    focused: bool;
+    traits: TextInputTraits;
+    onSubmit: ?Closure();
+    onChange: ?Closure();
+    fontSize: f32;
+    font: Font;
     color: Color = palette().text;
     cellColor: Color = palette().track;
     activeColor: Color = palette().accent;
@@ -462,37 +460,38 @@ CodeField :: @OpenVariant(View) {
     layout :: (self: *CodeField, bounds: Frame) {}
 
     render :: (self: *CodeField, rc: *RenderContext, frame: Frame) {
-        doc := self.session;
+        doc := self.text;
         id := self.id;
-        rc.hitRegion(id.value, frame, null, mem.closure(||_{ id } {
-            context.uiFocus.requestFocus(id)
-        }));
-        rc.focusRegion(id.value, frame,
-            mem.closure(|e: *KeyEvent|_{ doc } -> bool {
-                if doc.isComposing() { return true; }
-                if e.logical != .paste { return false; }
-                pasteInto(doc);
-                true
+        rc.hitRegion(id.value, frame, null, mem.closure(||_{ id } { context.uiFocus.requestFocus(id); }));
+        act := self.onSubmit;
+        rc.focusRegion(id.value, frame, .{
+            onKey = mem.closure(|e: *KeyEvent|_{ doc, act } -> bool {
+                match e.logical {
+                    case .paste: { pasteInto(doc); return true; }
+                    case .enter: {
+                        run := act ?? return false;
+                        context.uiFocus.taken = true;
+                        if !e.repeat { run(); }
+                        return true;
+                    }
+                    else: return false;
+                }
             }),
-            mem.closure(|s: string|_{ doc } { doc.insert(s) }),
-            TextInputTraits{ keyboardType = self.keyboardType, contentType = .oneTimeCode },
-            mem.closure(|e: *CompositionEvent|_{ doc } {
-                doc.setMarked(e.marked, e.selectionStart, e.selectionEnd)
+            onText = mem.closure(|s: string|_{ doc } {
+                if s != "\n" { doc.type(s); } else if context.uiFocus.struck == null { context.uiFocus.pressReturn(); }
             }),
-            mem.closure(||_{ doc } { doc.deleteBackward() }),
-            mem.closure(||_{ doc } { doc.deleteForward() }),
-            doc);
+            keyboard = self.traits, text = doc, onChange = self.onChange,
+        });
         doc.fieldFrame = rc.space.frame(frame);
 
-        typed := concat(doc.committedText(), doc.markedText());
+        typed := doc.text();
         count := 0;
         for b in typed {
             if b & 0xC0 != 0x80 { count += 1; }
         }
-        if rc.speaks() { rc.say(frame, .{ role = .field, value = format("{} of {} characters", count, self.cells) }, id.value); }
+        if rc.speaks() { rc.say(frame, .{ label = self.label, role = .field, value = format("{} of {} characters", count, self.cells) }, id.value); }
         w := self.cellWidth();
         h := frame.size.height;
-        font := Font{ family = self.family, weight = self.weight, features = self.features };
         at := 0;
         for i in 0..self.cells {
             cell := Frame.make(frame.origin.x + (w + self.gap()) * i as f32, frame.origin.y, w, h);
@@ -506,20 +505,27 @@ CodeField :: @OpenVariant(View) {
                 end := at + 1;
                 while end < typed.len and typed[end] & 0xC0 == 0x80 { end += 1; }
                 glyph := typed[at..end];
-                size := measureText(glyph, self.fontSize, font);
+                size := measureText(glyph, self.fontSize, self.font);
                 rc.addText(Frame.make(cell.origin.x + alignH(.center, size.width, w), cell.origin.y + alignV(.center, size.height, h),
-                    size.width, size.height), glyph, self.fontSize, self.color, font);
+                    size.width, size.height), glyph, self.fontSize, self.color, self.font);
                 at = end;
             }
         }
     }
 }
 
-// The one way a session becomes a code field. Its session's limit is the
-// number of cells. The id is minted at THIS call site.
-codeField :: (session: *TextInputSession, keyboardType: KeyboardType = .number, fontSize: f32 = context.uiFontSize, family: ?string = context.uiFontFamily, weight: i64 = context.uiFontWeight, features: FontFeatures = context.uiFontFeatures, site: SiteId = siteOf(@caller)) -> View {
-    process.assert(session.limit != null, "codeField over a session with no limit — init the session with the code's length");
-    id := elementId(site);
-    controlBox(CodeField{ session = session, id = id, cells = session.limit?!, focused = isFocused(id),
-        keyboardType = keyboardType, fontSize = fontSize * context.uiTextScale, family = family, weight = weight, features = features }, id.value)
+private Act :: Closure();
+
+// A code that the user types or pastes, as one that a message brought: `length`
+// characters, each in a cell. It offers the code that the platform reads from a
+// message. Its keyboard is a number pad unless it names another. The rest is as
+// in `textField`.
+codeField :: (text: *Text, length: i64, label: string = "Code", onSubmit: $S = Absent{}, onChange: $C = Absent{}, returns: ?ReturnKey = null, keyboardType: KeyboardType = .number, fontSize: f32 = context.uiFontSize, family: ?string = context.uiFontFamily, weight: i64 = context.uiFontWeight, features: FontFeatures = context.uiFontFeatures, id: ?ElementId = null, site: SiteId = siteOf(@caller)) -> View {
+    own := id ?? elementId(site);
+    doc := text.document();
+    doc.follow(.{ lines = false, limit = length });
+    controlBox(CodeField{ text = doc, id = own, label = label, cells = length, focused = isFocused(own),
+        traits = TextInputTraits{ keyboardType = keyboardType, contentType = .oneTimeCode, returns = returns },
+        onSubmit = given(Act, onSubmit), onChange = given(Act, onChange),
+        fontSize = fontSize * context.uiTextScale, font = Font{ family = family, weight = weight, features = features } }, own.value)
 }

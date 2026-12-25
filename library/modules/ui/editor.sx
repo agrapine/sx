@@ -1,31 +1,25 @@
-// The UI library's multi-line text editor.
+// The views of a `Text` that the user edits: a field of one line, and an editor
+// of lines.
 //
-// `textEditor(session)` is the view of a `TextInputSession` that holds lines,
-// as a field is the view of one that holds a line: the session is the
-// document, and its history is what undo and redo walk. The editor wraps the
-// text to its width and is as tall as its lines, no fewer than `minLines` and
-// no more than `maxLines` of them, unless what holds it proposes a height.
-// Lines taller than the editor scroll under its clip: a wheel and a drag move
-// them, and an edit or a move of the caret scrolls the caret into view.
+// One view draws both. An editor wraps the text to its width and is as tall as
+// its lines, no fewer than `minLines` and no more than `maxLines`, unless what
+// holds it proposes a height. A field has one line, and stands in the middle of
+// a taller frame. Text that is longer than the view scrolls in it: the lines up
+// and down, the one line of a field to the sides. A wheel and a drag move it, and
+// an edit or a move of the caret brings the caret into sight.
 //
-// The marked run of an IME shows at the caret under a rule, and the caret in
-// it. Out of a mark the caret shows while the editor holds the focus and
-// nothing is selected, and a selection is tinted behind its text. A
-// placeholder shows while the document is empty.
+// The caret shows while the view has the focus and nothing is selected. A
+// composed word has a rule under it, twice as thick under the part that the
+// input method has selected.
 //
-// A mouse press puts the caret at the pointer, and its drag selects from
-// there; under shift the press moves the end of the selection that moved
-// last. Two and three clicks select the word and the paragraph. A touch tap
-// puts the caret at the touch, and a touch that holds selects the word. A
-// press, a tap and a hold take the focus and commit a live mark.
+// A press of the mouse puts the caret at the pointer, and a drag selects from
+// there; Shift moves the end that moved last. Two clicks select a word, and
+// three the line up to its breaks. A tap of a finger puts the caret there, and a
+// finger that holds selects the word. Each takes the focus.
 //
-// The keys of a host with a keyboard move the caret: left and right by a
-// scalar, up and down by a line at the x the caret keeps, and to the start
-// above the first line and the end below the last. Under shift they move the
-// end of the selection that moved last. Copy and cut hand the selection to
-// the environment's clipboard, and paste types what it holds. While a mark is
-// live the keys are the IME's. Typed text and the delete intents go to the
-// session's ops.
+// Return runs `onSubmit`. In an editor with one, Shift and Return break the
+// line, and so does the return key of a screen keyboard, unless `returns` gives
+// that key a name.
 @import "modules/std.sx";
 @import "modules/std/mem.sx";
 @import "modules/std/math.sx";
@@ -41,360 +35,581 @@
 @import "modules/ui/identity.sx";
 @import "modules/ui/state.sx";
 @import "modules/ui/focus.sx";
-@import "modules/ui/wire.sx";
 @import "modules/ui/environment.sx";
 @import "modules/ui/loop.sx";
 @import "modules/ui/scroll.sx";
-@import "modules/ui/components.sx";
 @import "modules/ui/selection.sx";
+@import "modules/ui/document.sx";
+@import "modules/ui/grapheme.sx";
+@import "modules/ui/handlers.sx";
+@import "modules/ui/text_lines.sx";
+@import "modules/ui/typing.sx";
+@import "modules/ui/user_text.sx";
+@import "modules/ui/words.sx";
 
-// The x the caret keeps as it moves up and down, and the byte it moved to.
+private CARET_WIDTH :: 2.0;
+private MARK_RULE :: 1.0;
+private BULLET :: "•";
+
+// The x that the caret keeps as it moves up and down, and the byte it moved to.
 private CaretGoal :: struct {
     x: f32;
     byte: i64;
 }
 
-// The selection, the length and the mark of the document an editor scrolled
-// its caret into view for.
+// What the caret was last brought into sight for.
 private CaretSeen :: struct {
-    anchor: i64;
-    caret: i64;
-    len: i64;
-    marked: i64;
-    markedSel: i64;
-
-    of :: (doc: *TextInputSession) -> CaretSeen => CaretSeen{
-        anchor = doc.anchor,
-        caret = doc.caret,
-        len = doc.committed.len,
-        marked = doc.marked.len,
-        markedSel = doc.markedSelStart,
-    };
-
-    same :: (self: CaretSeen, other: CaretSeen) -> bool =>
-        self.anchor == other.anchor and self.caret == other.caret and self.len == other.len
-            and self.marked == other.marked and self.markedSel == other.markedSel;
+    stamp: TextStamp;
+    extent: f32;
+    focused: bool;
 }
 
-// What an editor keeps between builds: how far its text is scrolled, the end
-// of the selection that stays while the other moves, the caret's x, and the
-// document its caret was last scrolled into view for.
+private LinesHeld :: struct {
+    lines: TextLines;
+    face: ?*Face;
+    // The frame that used them last.
+    turn: i64;
+}
+
+// What a view keeps from frame to frame.
 private EditorState :: struct {
+    doc: ?*TextDocument = null;
     motion: ScrollMotion = .{};
-    pivot: ?i64 = null;
+    // The lines at each width that the last frames measured.
+    held: List(*LinesHeld);
     goal: ?CaretGoal = null;
     seen: ?CaretSeen = null;
-}
+    // Whether a finger selected, so that the ends of the selection have handles
+    // until the user takes to the keys.
+    touched: bool = false;
+    // Where the handle was that a finger drags: the middle of its caret.
+    grab: Point = .{ x = 0.0, y = 0.0 };
 
-// The committed text with the marked run at the caret.
-private shownText :: (doc: *TextInputSession) -> string {
-    if !doc.isComposing() { return doc.committedText(); }
-    committed := doc.committedText();
-    out := List(u8){};
-    for b in committed[..doc.caret] { out.append(b); }
-    for b in doc.markedText() { out.append(b); }
-    for b in committed[doc.caret..] { out.append(b); }
-    out.items
-}
-
-// The end of the selection that stays: the pivot while it is an end of the
-// selection, the anchor otherwise.
-private pivotOf :: (doc: *TextInputSession, st: *EditorState) -> i64 {
-    if p := st.pivot {
-        if p == doc.anchor or p == doc.caret { return p; }
+    deinit :: (self: *EditorState) {
+        self.show(null);
+        self.held.deinit();
     }
-    doc.anchor
+
+    // The view shows `doc` from now on, from its start.
+    show :: (self: *EditorState, doc: ?*TextDocument) {
+        if self.doc == doc { return; }
+        if d := doc { d.hold(); }
+        if d := self.doc { d.letGo(); }
+        for h in self.held { self.drop(h); }
+        self.held.clear();
+        self.doc = doc;
+        self.motion.stop();
+        self.motion.offset = 0.0;
+        self.goal = null;
+        self.seen = null;
+    }
+
+    drop :: (self: *EditorState, h: *LinesHeld) {
+        h.lines.deinit();
+        self.held.allocator.free(h);
+    }
+
+    // The lines in `setting`, which no frame may have asked for yet.
+    linesIn :: (self: *EditorState, setting: TextSetting) -> *TextLines {
+        face := faceOf(setting.font);
+        for h in self.held {
+            s := h.lines.setting;
+            if s.width == setting.width and s.size == setting.size and s.font.features == setting.font.features and h.face == face {
+                h.turn = context.uiTurn;
+                // The name of a font lasts as long as the frame that gives it.
+                h.lines.setting.font = setting.font;
+                return *h.lines;
+            }
+        }
+        gpa := self.held.allocator;
+        h := gpa.make(LinesHeld{ lines = TextLines.make(gpa, setting), face = face, turn = context.uiTurn });
+        self.held.append(h);
+        *h.lines
+    }
+
+    // Lets the lines go that neither this frame nor the last one used.
+    sweep :: (self: *EditorState) {
+        i := 0;
+        while i < self.held.len {
+            h := self.held.items[i];
+            if h.turn + 1 >= context.uiTurn { i += 1; continue; }
+            self.drop(h);
+            self.held.swapRemove(i);
+        }
+    }
 }
 
-// The end of the selection that moves.
-private activeOf :: (doc: *TextInputSession, st: *EditorState) -> i64 =>
-    if pivotOf(doc, st) == doc.anchor then doc.caret else doc.anchor;
-
-// The byte of the shown text the caret draws at: in the mark while one is
-// live.
-private caretByte :: (doc: *TextInputSession, st: *EditorState) -> i64 =>
-    if doc.isComposing() then doc.caret + doc.markedSelStart else activeOf(doc, st);
-
-// The editor as its handlers reach it: the frame it drew in, and what it
-// draws its text with.
-private EditorText :: struct {
-    doc: *TextInputSession;
+// The view in one frame, which its copies and its handlers share.
+private Editing :: struct {
+    doc: *TextDocument;
     st: *EditorState;
     id: ElementId;
-    frame: Frame;
-    fontSize: f32;
+    focused: bool;
+    // One line, as a field has.
+    single: bool;
+    minLines: i64;
+    maxLines: ?i64;
+    label: string;
+    hint: string;
+    size: f32;
     font: Font;
+    color: Color;
+    traits: TextInputTraits;
+    onSubmit: ?Closure();
+    onChange: ?Closure();
+    // Where it drew itself, and in it the text from its first line on, moved by
+    // the scroll and by the pull of an end.
+    frame: Frame = Frame.zero();
+    pulled: RenderSpace = .{};
+    origin: Point = .{ x = 0.0, y = 0.0 };
+    // `pulled` in the scene, and what an answer between two frames works with.
+    scene: RenderSpace = .{};
+    paragraphs: ?*ParagraphCache = null;
+    turn: i64 = 0;
 
-    paragraph :: (self: EditorText) -> *Paragraph =>
-        paragraphFor(shownText(self.doc), self.fontSize, self.frame.size.width, self.font);
+    // --- The text as it shows ---
 
-    // A point in the root's points, in the space of the paragraph.
-    local :: (self: EditorText, p: Point) -> Point =>
-        Point{ x = p.x - self.frame.origin.x, y = p.y - self.frame.origin.y + self.st.motion.offset };
+    // A bullet for each character of a secret, so that it reaches no scene and
+    // no paragraph cache.
+    shown :: (self: *Editing) -> string {
+        if !self.traits.secure { return self.doc.text(); }
+        n := scalars(self.doc.text());
+        out := context.allocator.alloc(u8, n * BULLET.len);
+        for i in 0..n { @memcpy(*out[i * BULLET.len], BULLET.ptr, BULLET.len); }
+        out
+    }
 
-    // The caret at `at`; with `extend`, the end of the selection that moves.
-    moveTo :: (self: EditorText, at: i64, extend: bool) {
-        if !extend {
-            self.doc.select(at, at);
-            self.st.pivot = null;
+    // The byte of the text as it shows for the byte `at`, and back.
+    toShown :: (self: *Editing, at: i64) -> i64 => if self.traits.secure then scalars(self.doc.text()[..at]) * BULLET.len else at;
+
+    fromShown :: (self: *Editing, at: i64) -> i64 {
+        if !self.traits.secure { return at; }
+        text := self.doc.text();
+        i := 0;
+        for 0..at / BULLET.len {
+            i += 1;
+            while i < text.len and text[i] & 0xC0 == 0x80 { i += 1; }
+        }
+        i
+    }
+
+    linesAt :: (self: *Editing, width: ?f32) -> *TextLines {
+        lines := self.st.linesIn(.{ width = if self.single then null else width, size = self.size, font = self.font });
+        lines.follow(self.doc, self.shown());
+        lines
+    }
+
+    lines :: (self: *Editing) -> *TextLines => self.linesAt(self.frame.size.width);
+
+    lineHeight :: (self: *Editing) -> f32 => measureText("", self.size, self.font).height;
+
+    hintAt :: (self: *Editing, width: ?f32) -> ?*Paragraph {
+        if self.doc.text().len > 0 or self.hint.len == 0 { return null; }
+        paragraphFor(self.hint, self.size, width, self.font, flow = .{ lines = if self.single then 1 else null })
+    }
+
+    // --- The caret ---
+
+    // The box of the caret, from the text's origin.
+    caretRect :: (self: *Editing, lines: *TextLines) -> Frame {
+        at := lines.caretRect(self.toShown(self.doc.caret), self.frame.size.width);
+        Frame.make(at.origin.x, at.origin.y, CARET_WIDTH, at.size.height)
+    }
+
+    moveTo :: (self: *Editing, at: i64, extend: bool) {
+        self.doc.select(if extend then self.doc.anchor else at, at);
+    }
+
+    // Where the caret goes from byte `at` by `reach`. A secret is one word.
+    target :: (self: *Editing, forward: bool, reach: Reach) -> i64 {
+        text := self.doc.text();
+        at := self.doc.caret;
+        match reach {
+            case .character: if forward then clusterAfter(text, at) else clusterBefore(text, at);
+            case .word: {
+                if self.traits.secure { return if forward then text.len else 0; }
+                if forward then wordAfter(text, at) else wordBefore(text, at)
+            }
+            case .line: {
+                line := self.lines().lineAt(self.toShown(at)).span;
+                self.fromShown(if forward then line.hi else line.lo)
+            }
+            case .text: if forward then text.len else 0;
+        }
+    }
+
+    // Left and Right. In a line that runs right to left, Left goes on.
+    step :: (self: *Editing, right: bool, reach: Reach, extend: bool) {
+        doc := self.doc;
+        forward := right != self.lines().lineAt(self.toShown(doc.caret)).rtl;
+        if !extend and doc.hasSelection() and reach == .character {
+            self.moveTo(if forward then doc.hi() else doc.lo(), false);
             return;
         }
-        p := pivotOf(self.doc, self.st);
-        self.doc.select(math.min(p, at), math.max(p, at));
-        self.st.pivot = p;
+        self.moveTo(self.target(forward, reach), extend);
     }
 
-    // The caret a line up or down, at the x it keeps.
-    moveLine :: (self: EditorText, down: bool, extend: bool) {
-        para := self.paragraph();
-        from := activeOf(self.doc, self.st);
-        x := para.caretRect(from).origin.x;
-        if g := self.st.goal {
-            if g.byte == from { x = g.x; }
-        }
-        row := para.lineOf(from) + (if down then 1 else -1);
-        at : i64 = 0;
-        if row >= para.lines.len {
-            at = self.doc.committed.len;
-        } else if row >= 0 {
-            line := para.lines.items[row];
-            at = para.indexAt(Point{ x = x, y = line.top + line.height * 0.5 });
-        }
-        self.moveTo(at, extend);
-        self.st.goal = CaretGoal{ x = x, byte = at };
+    // Up and Down, at the x that the caret keeps.
+    stepLine :: (self: *Editing, down: bool, reach: Reach, extend: bool) {
+        ends := self.target(down, .text);
+        if self.single or reach == .text { self.moveTo(ends, extend); return; }
+        lines := self.lines();
+        from := self.doc.caret;
+        w := self.frame.size.width;
+        x := lines.caretRect(from, w).origin.x;
+        if g := self.st.goal { if g.byte == from { x = g.x; } }
+        self.moveTo(lines.beside(from, down, x, w) ?? ends, extend);
+        self.st.goal = CaretGoal{ x = x, byte = self.doc.caret };
     }
 
-    // The line the caret is on.
-    line :: (self: EditorText) -> ParaLine {
-        para := self.paragraph();
-        para.lines.items[para.lineOf(activeOf(self.doc, self.st))]
+    // Deletes up to where the caret would go; at the end of a line, the break.
+    erase :: (self: *Editing, forward: bool, reach: Reach) {
+        doc := self.doc;
+        if doc.hasSelection() { removeSelected(doc); return; }
+        to := self.target(forward, reach);
+        if to == doc.caret { to = self.target(forward, .character); }
+        doc.remove(.{ lo = math.min(to, doc.caret), hi = math.max(to, doc.caret) });
     }
 
-    // Selects the word, or with `paragraph` the paragraph, under a point in
-    // the root's points.
-    selectUnit :: (self: EditorText, p: Point, paragraph: bool) {
-        text := self.doc.committedText();
+    // --- The pointer ---
+
+    // A point of the view in the text.
+    inText :: (self: *Editing, p: Point) -> Point => self.pulled.back(p).sub(self.origin);
+
+    indexAt :: (self: *Editing, p: Point) -> i64 => self.fromShown(self.lines().indexAt(self.inText(p), self.frame.size.width));
+
+    selectUnit :: (self: *Editing, p: Point, paragraph: bool) {
+        text := self.doc.text();
         if text.len == 0 { return; }
-        unit := textUnitAt(text, self.paragraph().clusterAt(self.local(p)), paragraph);
+        if self.traits.secure { self.doc.select(0, text.len); return; }
+        unit := textUnitAt(text, self.lines().clusterAt(self.inText(p), self.frame.size.width), paragraph);
         self.doc.select(unit.lo, unit.hi);
-        self.st.pivot = unit.lo;
     }
 
-    // A pointer takes the editor: the focus comes to it, and a live mark is
-    // committed.
-    take :: (self: EditorText) {
-        if context.uiFocus != null { context.uiFocus.requestFocus(self.id); }
-        self.doc.commitMarked();
-    }
-
-    pointer :: (self: EditorText, g: *SelectGesture) {
+    pointer :: (self: *Editing, g: *SelectGesture) {
+        if g.phase == .press or g.phase == .hold or g.phase == .tap {
+            self.doc.settle();
+            context.uiFocus.requestFocus(self.id);
+        }
+        if g.phase != .drag { self.st.touched = g.phase == .hold or (self.st.touched and g.phase == .release); }
         match g.phase {
             case .press: {
-                self.take();
-                if g.clicks >= 2 {
-                    self.selectUnit(g.at, g.clicks >= 3);
-                } else {
-                    self.moveTo(self.paragraph().indexAt(self.local(g.at)), g.extend);
-                }
+                if g.clicks >= 2 { self.selectUnit(g.at, g.clicks >= 3); } else { self.moveTo(self.indexAt(g.at), g.extend); }
             }
-            case .hold: {
-                self.take();
-                self.selectUnit(g.at, false);
-            }
-            case .tap: {
-                self.take();
-                self.moveTo(self.paragraph().indexAt(self.local(g.at)), false);
-            }
-            case .drag: self.moveTo(self.paragraph().indexAt(self.local(g.at)), true);
+            case .hold: self.selectUnit(g.at, false);
+            case .tap: self.moveTo(self.indexAt(g.at), false);
+            case .drag: self.moveTo(self.indexAt(g.at), true);
             else: {}
         }
     }
 
-    // Whether it took the key. The composition takes each.
-    key :: (self: EditorText, e: *KeyEvent) -> bool {
+    // A finger drags the handle of one end of the selection, and never past the
+    // other end.
+    dragHandle :: (self: *Editing, end: bool, at: Point, g: *PanGesture) {
+        if g.phase == .began { self.st.grab = at; }
+        if g.phase == .cancelled { return; }
         doc := self.doc;
-        if doc.isComposing() { return true; }
+        lo := doc.lo();
+        hi := doc.hi();
+        to := self.indexAt(self.st.grab.add(g.translation));
+        if end { if to > lo { doc.select(lo, to); } } else if to < hi { doc.select(hi, to); }
+    }
+
+    // --- The keys ---
+
+    key :: (self: *Editing, e: *KeyEvent) -> bool {
+        doc := self.doc;
         shift := e.header.modifiers.shift;
+        reach := reachOf(e.*);
         match e.logical {
-            case .left: {
-                if shift {
-                    self.moveTo(doc.scalarBefore(activeOf(doc, self.st)), true);
-                } else {
-                    doc.stepBackward();
-                    self.st.pivot = null;
-                }
+            case .left: self.step(false, reach, shift);
+            case .right: self.step(true, reach, shift);
+            case .up: self.stepLine(false, reach, shift);
+            case .down: self.stepLine(true, reach, shift);
+            case .home: self.moveTo(self.target(false, if reach == .text then .text else .line), shift);
+            case .end: self.moveTo(self.target(true, if reach == .text then .text else .line), shift);
+            // The deletion of a character comes after the key.
+            case .backspace: {
+                if reach == .character { return false; }
+                self.erase(false, reach);
+                context.uiFocus.taken = true;
             }
-            case .right: {
-                if shift {
-                    self.moveTo(doc.scalarAfter(activeOf(doc, self.st)), true);
-                } else {
-                    doc.stepForward();
-                    self.st.pivot = null;
-                }
+            case .delete: {
+                if reach == .character { return false; }
+                self.erase(true, reach);
+                context.uiFocus.taken = true;
             }
-            case .up: self.moveLine(false, shift);
-            case .down: self.moveLine(true, shift);
-            case .home: self.moveTo(self.line().byteStart, shift);
-            case .end: self.moveTo(self.line().caretEnd, shift);
-            case .selectAll: {
-                doc.select(0, doc.committed.len);
-                self.st.pivot = null;
-            }
-            case .copy: { _ = copySelection(doc); }
-            case .cut: {
-                if copySelection(doc) { doc.deleteBackward(); }
-            }
+            case .selectAll: doc.select(0, doc.text().len);
+            case .copy: { if !self.traits.secure { _ = copySelection(doc); } }
+            case .cut: { if !self.traits.secure and copySelection(doc) { removeSelected(doc); } }
             case .paste: pasteInto(doc);
             case .undo: doc.undo();
             case .redo: doc.redo();
+            case .enter: return self.enter(e);
             else: return false;
         }
         true
     }
 
+    // Return. The line break that it does not take comes after it, as text.
+    enter :: (self: *Editing, e: *KeyEvent) -> bool {
+        if e.isChord() { return false; }
+        act := self.onSubmit ?? return false;
+        if e.header.modifiers.shift and !self.single { return false; }
+        context.uiFocus.taken = true;
+        if !e.repeat { act(); }
+        true
+    }
+
+    // What the user types. A line break that no key gave comes from the return
+    // key of a screen keyboard, which is Return where it does more than break the
+    // line.
+    type :: (self: *Editing, s: string) {
+        if s != "\n" { self.doc.type(s); return; }
+        router := context.uiFocus;
+        if router.struck == null and (self.single or self.traits.returns != null) {
+            router.pressReturn();
+            return;
+        }
+        if !self.single { self.doc.type(s); }
+    }
+}
+
+impl TextShape for Editing {
+    caretAt :: (self: *Editing, at: i64) -> Frame {
+        between(self, ||_{ self, at } -> Frame {
+            box := self.lines().caretRect(self.toShown(at), self.frame.size.width);
+            self.scene.frame(Frame.make(self.origin.x + box.origin.x, self.origin.y + box.origin.y, CARET_WIDTH, box.size.height))
+        })
+    }
+
+    byteAt :: (self: *Editing, p: Point) -> i64 {
+        between(self, ||_{ self, p } -> i64 {
+            self.fromShown(self.lines().indexAt(self.scene.back(p).sub(self.origin), self.frame.size.width))
+        })
+    }
+}
+
+// Runs `work` as in the frame of `ed`, with memory that goes after it.
+private between :: (ed: *Editing, work: $F/() -> $R) -> R {
+    scratch := mem.Arena.init(4096);
+    defer scratch.deinit();
+    push .{ allocator = scratch, paragraphs = ed.paragraphs, uiTurn = ed.turn } { return work(); }
+}
+
+private scalars :: (s: string) -> i64 {
+    n := 0;
+    for b in s { if b & 0xC0 != 0x80 { n += 1; } }
+    n
 }
 
 TextEditor :: @OpenVariant(View) {
-    session: *TextInputSession;
-    state: *EditorState;
-    id: ElementId = .{};
-    focused: bool = false;
-    placeholder: string = "";
-    // What assistive technology reads the editor as.
-    label: string = "";
-    minLines: i64 = 1;
-    maxLines: ?i64 = null;
-    fontSize: f32 = context.uiFontSize;
-    family: ?string = context.uiFontFamily;
-    weight: i64 = context.uiFontWeight;
-    features: FontFeatures = context.uiFontFeatures;
-    color: Color = palette().text;
-    placeholderColor: Color = palette().mutedText;
+    ed: *Editing;
     selectionColor: Color = palette().accent.withAlpha(SELECTION_ALPHA);
-    keyboardType: KeyboardType = .text;
-    capitals: ?TextCapitals = null;
-    correction: ?bool = null;
+    hintColor: Color = palette().mutedText;
+    handleColor: Color = palette().accent;
 
-    font :: (self: *TextEditor) -> Font => Font{ family = self.family, weight = self.weight, features = self.features };
-
-    paragraphAt :: (self: *TextEditor, width: ?f32) -> *Paragraph =>
-        paragraphFor(shownText(self.session), self.fontSize, width, self.font());
-
-    // A placeholder that shows is as tall as its own lines.
     fit :: (self: *TextEditor, proposal: ProposedSize) -> Size {
-        para := self.paragraphAt(proposal.width);
-        if self.session.committed.len == 0 and !self.session.isComposing() and self.placeholder.len > 0 {
-            para = paragraphFor(self.placeholder, self.fontSize, proposal.width, self.font());
-        }
-        line := para.lines.items[0].height;
-        h := math.max(para.size.height, line * self.minLines as f32);
-        if most := self.maxLines { h = math.min(h, line * most as f32); }
+        ed := self.ed;
+        room := proposal.bounded();
+        lines := ed.linesAt(room.width);
+        hint : Size = if h := ed.hintAt(room.width) { h.size } else { Size.zero() };
+        line := ed.lineHeight();
+        h := if ed.single then line else math.max(math.max(lines.height(), hint.height), line * ed.minLines as f32);
+        if most := ed.maxLines { h = math.min(h, line * most as f32); }
         Size{
-            width = proposal.width ?? (para.size.width + CARET_WIDTH),
-            height = proposal.bounded().height ?? h,
+            width = proposal.width ?? (math.max(lines.widest(), hint.width) + CARET_WIDTH),
+            height = room.height ?? h,
         }
     }
 
-    // The scroll moves once a frame here, and then takes the caret into view
-    // where the document changed since it last did.
+    // The scroll moves once a frame here, and then brings the caret into sight
+    // where something changed since it last did.
     layout :: (self: *TextEditor, bounds: Frame) {
-        doc := self.session;
-        st := self.state;
-        para := self.paragraphAt(bounds.size.width);
-        h := bounds.size.height;
-        span := ScrollSpan{ end = para.size.height - h };
+        ed := self.ed;
+        st := ed.st;
+        ed.frame = bounds;
+        st.sweep();
+        lines := ed.lines();
+        extent := if ed.single then bounds.size.width else bounds.size.height;
         m := *st.motion;
-        if context.uiInput != null and !context.uiInput.scrolledLast(self.id.value) { m.stop(); }
-        // An end the text that went drew back past the position pulls nothing.
+        m.axis = if ed.single then .horizontal else .vertical;
+        if context.uiInput != null and !context.uiInput.scrolledLast(ed.id.value) { m.stop(); }
+        span := ScrollSpan{ end = self.length(lines) - extent };
+        // An end that came back past the position pulls nothing.
         _ = span.bound(m);
-        m.move(context.uiFrameNs, *span, h, context.uiReduceMotion);
-        seen := CaretSeen.of(doc);
-        if was := st.seen {
-            if was.same(seen) { return; }
-        }
+        m.move(context.uiFrameNs, *span, extent, context.uiReduceMotion);
+
+        was := st.seen;
+        seen := CaretSeen{ stamp = ed.doc.stamp, extent = extent, focused = ed.focused };
+        if was == seen { return; }
         st.seen = seen;
-        caret := para.caretRect(caretByte(doc, st));
-        if caret.origin.y < m.offset {
-            m.offset = caret.origin.y;
-        } else if caret.maxY() > m.offset + h {
-            m.offset = caret.maxY() - h;
-        } else {
+        if !ed.focused and !ed.doc.isComposing() {
+            // A field that lost the focus shows its start.
+            if w := was { if w.focused and ed.single { m.stop(); m.offset = 0.0; } }
             return;
         }
+        caret := ed.caretRect(lines);
+        lo := if ed.single then caret.origin.x else caret.origin.y;
+        hi := if ed.single then caret.maxX() else caret.maxY();
+        if lo < m.offset { m.offset = lo; } else if hi > m.offset + extent { m.offset = hi - extent; } else { return; }
         m.stop();
         _ = span.bound(m);
     }
 
-    // The regions are declared before the text draws under the clip. The
-    // scroll region is declared only while the lines are taller than the
-    // editor, so a drag on one that does not scroll moves what holds it.
-    render :: (self: *TextEditor, rc: *RenderContext, frame: Frame) {
-        doc := self.session;
-        st := self.state;
-        ed := EditorText{ doc = doc, st = st, id = self.id, frame = frame, fontSize = self.fontSize, font = self.font() };
-        para := self.paragraphAt(frame.size.width);
-        rc.hitRegion(self.id.value, frame, null, mem.closure(||_{ id = self.id } {
-            context.uiFocus.requestFocus(id)
-        }));
-        rc.selectRegion(self.id.value, frame, mem.closure(|g: *SelectGesture|_{ ed } { ed.pointer(g) }));
-        if para.size.height > frame.size.height {
-            rc.scrollRegion(self.id.value, frame, .vertical, *st.motion, mem.closure(|e: *ScrollInput|_{ st } { st.motion.handle(e.*) }),
-                .{ start = st.motion.offset <= 0.0, end = st.motion.offset >= para.size.height - frame.size.height });
-            if st.motion.needsFrame() { frameNow(); }
-        }
-        rc.focusRegion(self.id.value, frame,
-            mem.closure(|e: *KeyEvent|_{ ed } -> bool { ed.key(e) }),
-            mem.closure(|s: string|_{ doc } { doc.insert(s) }),
-            TextInputTraits{ keyboardType = self.keyboardType, capitals = self.capitals, correction = self.correction },
-            mem.closure(|e: *CompositionEvent|_{ doc } {
-                doc.setMarked(e.marked, e.selectionStart, e.selectionEnd)
-            }),
-            mem.closure(||_{ doc } { doc.deleteBackward() }),
-            mem.closure(||_{ doc } { doc.deleteForward() }),
-            doc, breaksLines = true);
-        rc.say(frame, .{ label = self.label, role = .field }, self.id.value);
+    // How long the text is along the axis that it scrolls on.
+    length :: (self: *TextEditor, lines: *TextLines) -> f32 => if self.ed.single then lines.widest() + CARET_WIDTH else lines.height();
 
-        text := Frame.make(frame.origin.x, frame.origin.y + st.motion.pull().place(-st.motion.offset), frame.size.width, para.size.height);
-        rc.pushClip(frame);
-        if doc.hasSelection() and !doc.isComposing() {
-            boxes := para.spanBoxes(doc.anchor, doc.caret);
-            for b in boxes { rc.addRect(placed(text, b), self.selectionColor); }
-            boxes.deinit();
+    render :: (self: *TextEditor, rc: *RenderContext, frame: Frame) {
+        ed := self.ed;
+        doc := ed.doc;
+        m := *ed.st.motion;
+        ed.frame = frame;
+        lines := ed.lines();
+        self.place(frame);
+        over := self.length(lines) - (if ed.single then frame.size.width else frame.size.height);
+        self.declare(rc, frame, over);
+
+        if over > 0.0 { rc.pushClip(frame); }
+        outer := rc.space;
+        rc.space = ed.pulled.within(outer);
+        ed.scene = rc.space;
+        ed.paragraphs = context.paragraphs;
+        ed.turn = context.uiTurn;
+        doc.shape = ed as TextShape;
+        w := frame.size.width;
+        all := Frame.make(ed.origin.x, ed.origin.y, w, lines.height());
+        from := if ed.single then 0 else lines.blockUnder(m.offset);
+        to := if ed.single then 1 else lines.blockUnder(m.offset + frame.size.height) + 1;
+        if doc.hasSelection() { self.boxes(rc, all, lines, .{ lo = doc.lo(), hi = doc.hi() }, from, to, null, self.selectionColor); }
+        if h := ed.hintAt(w) { rc.addParagraph(Frame.make(all.origin.x, all.origin.y, w, h.size.height), h, self.hintColor); }
+        for k in from..to { rc.addParagraph(placed(all, lines.frameOf(k, w)), lines.paragraph(k), ed.color); }
+        chosen := false;
+        if word := doc.mark {
+            self.boxes(rc, all, lines, word, from, to, MARK_RULE, ed.color);
+            chosen = doc.lo() < doc.hi();
+            if chosen { self.boxes(rc, all, lines, .{ lo = doc.lo(), hi = doc.hi() }, from, to, MARK_RULE * 2.0, ed.color); }
         }
-        if doc.committed.len == 0 and !doc.isComposing() and self.placeholder.len > 0 {
-            hint := paragraphFor(self.placeholder, self.fontSize, frame.size.width, self.font());
-            rc.addParagraph(Frame.make(text.origin.x, text.origin.y, frame.size.width, hint.size.height), hint, self.placeholderColor);
-        }
-        rc.addParagraph(text, para, self.color);
-        if doc.isComposing() {
-            boxes := para.spanBoxes(doc.caret, doc.caret + doc.marked.len);
-            for b in boxes {
-                box := placed(text, b);
-                rc.addRect(Frame.make(box.origin.x, box.maxY() - PREEDIT_RULE_HEIGHT, box.size.width, PREEDIT_RULE_HEIGHT), self.color);
-            }
-            boxes.deinit();
-        }
-        at := placed(text, para.caretRect(caretByte(doc, st)));
-        caret := Frame.make(at.origin.x, at.origin.y, CARET_WIDTH, at.size.height);
-        if doc.isComposing() or (self.focused and !doc.hasSelection()) { rc.addRect(caret, self.color); }
-        rc.popClip();
-        doc.fieldFrame = rc.space.frame(frame);
+        caret := placed(all, ed.caretRect(lines));
+        if ed.focused and !doc.hasSelection() and !chosen { rc.addRect(caret, ed.color); }
         doc.caretFrame = rc.space.frame(caret);
+        rc.space = outer;
+        if over > 0.0 { rc.popClip(); }
+        if ed.focused and doc.hasSelection() and ed.st.touched and !focusShows() {
+            for end in .[false, true] {
+                at := lines.caretRect(ed.toShown(if end then doc.hi() else doc.lo()), w);
+                self.handle(rc, frame, ed.pulled.frame(placed(all, at)), end);
+            }
+        }
+        doc.fieldFrame = outer.frame(frame);
+    }
+
+    // The handle of an end of the selection, at its caret, where that shows in
+    // `frame`.
+    handle :: (self: *TextEditor, rc: *RenderContext, frame: Frame, caret: Frame, end: bool) {
+        ed := self.ed;
+        at := Point{ x = caret.origin.x, y = caret.midY() };
+        if at.y < frame.origin.y or at.y > frame.maxY() or at.x < frame.origin.x or at.x > frame.maxX() { return; }
+        h := drawHandle(rc, nativeHandleShape(), caret, !end, false, self.handleColor);
+        id := handleId(ed.id.value, end);
+        rc.hitRegion(id, h.reach);
+        rc.panRegion(id, h.reach, .any, mem.closure(|g: *PanGesture|_{ ed, end, at } { ed.dragHandle(end, at, g); }));
+    }
+
+    // Where the text stands in `frame`.
+    place :: (self: *TextEditor, frame: Frame) {
+        ed := self.ed;
+        m := *ed.st.motion;
+        pull := m.pull();
+        ed.pulled = .{};
+        if ed.single {
+            ed.origin = Point{ x = frame.origin.x - m.offset, y = frame.origin.y + (frame.size.height - ed.lineHeight()) * 0.5 };
+            ed.pulled.scale.x = pull.scale;
+            ed.pulled.origin.x = (frame.origin.x + pull.pivot) * (1.0 - pull.scale) + pull.shift;
+        } else {
+            ed.origin = Point{ x = frame.origin.x, y = frame.origin.y - m.offset };
+            ed.pulled.scale.y = pull.scale;
+            ed.pulled.origin.y = (frame.origin.y + pull.pivot) * (1.0 - pull.scale) + pull.shift;
+        }
+    }
+
+    // The boxes of the bytes `span`, or with `rule` a line so thick under them.
+    boxes :: (self: *TextEditor, rc: *RenderContext, all: Frame, lines: *TextLines, span: TextSpan, from: i64, to: i64, rule: ?f32, color: Color) {
+        ed := self.ed;
+        shown := TextSpan{ lo = ed.toShown(span.lo), hi = ed.toShown(span.hi) };
+        list := lines.spanBoxes(shown, from, to, all.size.width);
+        for b in list {
+            box := placed(all, b);
+            if thick := rule { box = Frame.make(box.origin.x, box.maxY() - thick, box.size.width, thick); }
+            rc.addRect(box, color);
+        }
+        list.deinit();
+    }
+
+    // The scroll region is there only while the text is longer than the view, by
+    // `over`, so that a drag on a view which does not scroll moves what holds it.
+    declare :: (self: *TextEditor, rc: *RenderContext, frame: Frame, over: f32) {
+        ed := self.ed;
+        id := ed.id;
+        m := *ed.st.motion;
+        rc.hitRegion(id.value, frame, null, mem.closure(||_{ id } { context.uiFocus.requestFocus(id); }));
+        rc.selectRegion(id.value, frame, mem.closure(|g: *SelectGesture|_{ ed } { ed.pointer(g); }));
+        if over > 0.0 {
+            rc.scrollRegion(id.value, frame, m.axis, m, mem.closure(|e: *ScrollInput|_{ m } { m.handle(e.*); }),
+                .{ start = m.offset <= 0.0, end = m.offset >= over });
+            if m.needsFrame() { frameNow(); }
+        }
+        rc.focusRegion(id.value, frame, .{
+            onKey = mem.closure(|e: *KeyEvent|_{ ed } -> bool { ed.key(e) }),
+            onText = mem.closure(|s: string|_{ ed } { ed.type(s); }),
+            keyboard = ed.traits, text = ed.doc, breaksLines = !ed.single, onChange = ed.onChange,
+        });
+        rc.say(frame, .{ label = if ed.label.len > 0 then ed.label else ed.hint, role = .field }, id.value);
     }
 }
 
-// A box of a paragraph laid out at `text`, in the root's points.
-private placed :: (text: Frame, box: Frame) -> Frame =>
-    Frame.make(text.origin.x + box.origin.x, text.origin.y + box.origin.y, box.size.width, box.size.height);
-
-// The one way a session becomes an editor. The id and what the editor keeps
-// between builds are this call site's.
-textEditor :: (session: *TextInputSession, placeholder: string = "", minLines: i64 = 1, maxLines: ?i64 = null, label: string = "", fontSize: f32 = context.uiFontSize, color: Color = palette().text, keyboardType: KeyboardType = .text, capitals: ?TextCapitals = null, correction: ?bool = null, family: ?string = context.uiFontFamily, weight: i64 = context.uiFontWeight, features: FontFeatures = context.uiFontFeatures, site: SiteId = siteOf(@caller)) -> View {
-    id := elementId(site);
-    controlBox(TextEditor{
-        session = session, state = useState(EditorState, .{}, site).ptr, id = id, focused = isFocused(id),
-        placeholder = placeholder, label = label, minLines = minLines, maxLines = maxLines,
-        fontSize = fontSize * context.uiTextScale, family = family, weight = weight, features = features, color = color,
-        keyboardType = keyboardType, capitals = capitals, correction = correction,
-    }, id.value)
+private editing :: (text: *Text, ed: Editing, site: SiteId) -> View {
+    own := context.allocator.make(ed);
+    own.st = useOwned(EditorState, |gpa: Allocator| -> EditorState { EditorState{ held = .{ allocator = gpa } } }, site);
+    own.st.show(own.doc);
+    own.doc.follow(.{ lines = !own.single });
+    own.focused = isFocused(own.id);
+    own.size *= context.uiTextScale;
+    controlBox(TextEditor{ ed = own }, own.id.value)
 }
+
+// One line of text that the user edits. Assistive technology reads it as
+// `label`, and `hint` shows while it is empty.
+//
+// Return runs `onSubmit`, and `onChange` runs after the user changed the text,
+// not after the app did. `returns` names the return key of a screen keyboard,
+// which does what Return does. A `secure` field shows a bullet for each
+// character, and gives the clipboard nothing. `keyboardType`, `contentType`,
+// `capitals` and `correction` say what the keyboard offers. The id is this call
+// site's, unless the call gives one, and `ui.focus(*name)` gives it the focus.
+textField :: (text: *Text, label: string = "", hint: string = "", onSubmit: $S = Absent{}, onChange: $C = Absent{}, returns: ?ReturnKey = null, secure: bool = false, contentType: ?TextContentType = null, keyboardType: KeyboardType = .text, capitals: ?TextCapitals = null, correction: ?bool = null, fontSize: f32 = context.uiFontSize, color: Color = palette().text, family: ?string = context.uiFontFamily, weight: i64 = context.uiFontWeight, features: FontFeatures = context.uiFontFeatures, id: ?ElementId = null, site: SiteId = siteOf(@caller)) -> View {
+    editing(text, Editing{
+        doc = text.document(), st = ---, id = id ?? elementId(site), focused = false,
+        single = true, minLines = 1, maxLines = 1, label = label, hint = hint,
+        size = fontSize, font = Font{ family = family, weight = weight, features = features }, color = color,
+        traits = TextInputTraits{ keyboardType = keyboardType, secure = secure, contentType = contentType, capitals = capitals, correction = correction, returns = returns },
+        onSubmit = given(Act, onSubmit), onChange = given(Act, onChange),
+    }, site)
+}
+
+// Lines of text that the user edits, as tall as they are: no fewer than
+// `minLines` and no more than `maxLines`. The rest is as in `textField`, but for
+// Return: it breaks the line where there is no `onSubmit`, and with Shift where
+// there is one. The return key of a screen keyboard breaks the line unless
+// `returns` names it.
+textEditor :: (text: *Text, label: string = "", hint: string = "", minLines: i64 = 1, maxLines: ?i64 = null, onSubmit: $S = Absent{}, onChange: $C = Absent{}, returns: ?ReturnKey = null, keyboardType: KeyboardType = .text, capitals: ?TextCapitals = null, correction: ?bool = null, fontSize: f32 = context.uiFontSize, color: Color = palette().text, family: ?string = context.uiFontFamily, weight: i64 = context.uiFontWeight, features: FontFeatures = context.uiFontFeatures, id: ?ElementId = null, site: SiteId = siteOf(@caller)) -> View {
+    editing(text, Editing{
+        doc = text.document(), st = ---, id = id ?? elementId(site), focused = false,
+        single = false, minLines = minLines, maxLines = maxLines, label = label, hint = hint,
+        size = fontSize, font = Font{ family = family, weight = weight, features = features }, color = color,
+        traits = TextInputTraits{ lines = true, keyboardType = keyboardType, capitals = capitals, correction = correction, returns = returns },
+        onSubmit = given(Act, onSubmit), onChange = given(Act, onChange),
+    }, site)
+}
+
+private Act :: Closure();

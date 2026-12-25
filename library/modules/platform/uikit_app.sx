@@ -9,6 +9,7 @@
 // class registered here); an app with its own delegate classes imports
 // only the host.
 @import "modules/std.sx";
+@import "modules/std/math.sx";
 @import "modules/ffi/objc.sx";
 @import "modules/ffi/objc_block.sx";
 @import "modules/ffi/quartzcore.sx";
@@ -17,6 +18,8 @@
 @import "modules/platform/uikit_voiceover.sx";
 @import "modules/platform/apple_notify.sx";
 @import "modules/ui/types.sx";
+@import "modules/ui/document.sx";
+@import "modules/ui/grapheme.sx";
 @import "modules/ui/input.sx";
 
 // The objc-callback → platform bridge. UIKit invokes the exported
@@ -185,16 +188,15 @@ SxViewController :: @ObjcClass("SxViewController", extends = UIViewController, i
 }
 
 // ── The text-input document ────────────────────────────────────────────────
-// UIKit reaches the field's text through UITextInput, and the session the
-// platform publishes IS that text. Every offset UIKit carries is a UTF-8
-// byte offset into the committed run with the marked run spliced at the
-// caret, so a query answers with the bytes the field renders.
+// UIKit reaches the text of the focused field through UITextInput. Every offset
+// that UIKit carries is a byte of that text.
 
 // UITextStorageDirection is {forward 0, backward 1}, UITextLayoutDirection
 // {right 2, left 3, up 4, down 5}; both cross the same slot.
 SX_TEXT_BACKWARD :: 1;
 SX_TEXT_LEFT     :: 3;
 SX_TEXT_UP       :: 4;
+SX_TEXT_DOWN     :: 5;
 
 // The pair UIKit carries offsets in and hands back untouched. `-start` and
 // `-end` are what UITextRange leaves abstract.
@@ -248,55 +250,27 @@ sxHiOf :: (range: *void) -> i64 {
     (range as *SxTextRange).sxHi()
 }
 
-sxSession :: () -> ?*TextInputSession {
+sxText :: () -> ?*TextDocument {
     if gUikitPlat == null { return null; }
-    gUikitPlat.session
-}
-
-// The spliced document, in storage from the session's allocator that the
-// caller frees.
-sxDocument :: (doc: *TextInputSession) -> string {
-    committed := doc.committedText();
-    marked := doc.markedText();
-    at := doc.caret;
-    s := doc.a.alloc(u8, committed.len + marked.len);
-    if at > 0 { @memcpy(s.ptr, committed.ptr, at); }
-    if marked.len > 0 { @memcpy(*s[at], marked.ptr, marked.len); }
-    tail := committed.len - at;
-    if tail > 0 { @memcpy(*s[at + marked.len], *committed[at], tail); }
-    s
+    gUikitPlat.text
 }
 
 sxClamp :: (v: i64, lo: i64, hi: i64) -> i64 {
     if v < lo then lo else if v > hi then hi else v
 }
 
-// The selection: the IME's inside the marked run while one is live, the
-// document's otherwise.
-sxSelStart :: (doc: *TextInputSession) -> i64 =>
-    if doc.isComposing() then doc.caret + doc.markedSelStart else doc.anchor;
-sxSelEnd   :: (doc: *TextInputSession) -> i64 => doc.caret + doc.markedSelEnd;
-
-// Inside a live mark the selection is the IME's own, carried by
-// setMarkedText:selectedRange:; a range set then leaves the document alone.
-sxSelect :: (lo: i64, hi: i64) {
-    if doc := sxSession() {
-        if !doc.isComposing() { doc.select(lo, hi); }
-    }
-}
-
 sxIsBackward :: (direction: i64) -> bool =>
     direction == SX_TEXT_BACKWARD or direction == SX_TEXT_LEFT or direction == SX_TEXT_UP;
 
-// `units` is UTF-16 code units — the unit UIKit counts positions in.
-// Outside the document there is no position, which is how UIKit reads nil.
-sxStep :: (doc: *TextInputSession, at: i64, units: i64) -> ?*UITextPosition {
-    s := sxDocument(doc);
-    defer doc.a.free(s);
-    target := bytesToUtf16Offset(s, at) + units;
-    if target < 0 { return null; }
-    if target > bytesToUtf16Offset(s, s.len) { return null; }
-    sxPosition(utf16OffsetToBytes(s, target))
+// The position `units` UTF-16 code units on, the unit UIKit counts positions
+// in. Outside the text there is no position, which is how UIKit reads nil.
+sxStep :: (d: *TextDocument, at: i64, units: i64) -> ?*UITextPosition => sxPosition(utf16Step(d.text(), at, units) ?? return null);
+
+// The position `lines` lines down, up where negative, from byte `at`.
+sxStepLines :: (d: *TextDocument, at: i64, lines: i64) -> ?*UITextPosition {
+    shape := d.shape ?? return null;
+    caret := shape.caretAt(at);
+    sxPosition(shape.byteAt(Point{ x = caret.origin.x, y = caret.midY() + lines as f32 * caret.size.height }))
 }
 
 private sxForwardPresses :: (view: *void, selector: string, presses: *NSSet, event: ?*void) {
@@ -384,8 +358,8 @@ SxView :: @ObjcClass("SxView", extends = UIView, implements = .[UITextInput, UID
         gUikitPlat.pushTouchCancel(self, touches);
     }
 
-    // UIView's own handling of a press follows: it hands the key to the key
-    // commands and to the text system.
+    // UIView's own handling of a press follows, but for a key that a shortcut
+    // takes: it hands the key to the key commands and to the text system.
 
     pressesBegan_withEvent :: (self: *Self, presses: *void, event: ?*void) {
         rest := if gUikitPlat != null then gUikitPlat.pushKeysDown(presses) else presses as *NSSet;
@@ -551,41 +525,40 @@ SxView :: @ObjcClass("SxView", extends = UIView, implements = .[UITextInput, UID
         gUikitPlat.correctionTrait()
     }
 
+    returnKeyType :: (self: *Self) -> i64 {
+        if gUikitPlat == null { return UI_RETURN_KEY_DEFAULT; }
+        gUikitPlat.returnKeyType()
+    }
+
     // ── UITextInput ────────────────────────────────────────────────────
-    // A projection of the published session: the queries read it, the
-    // mutations call its ops.
 
     textInRange :: (self: *Self, range: *void) -> ?*NSString {
-        if doc := sxSession() {
-            s := sxDocument(doc);
-            defer doc.a.free(s);
-            lo := sxClamp(sxLoOf(range), 0, s.len);
-            hi := sxClamp(sxHiOf(range), lo, s.len);
-            return nsstring(s[lo..hi]);
-        }
-        null
+        d := sxText() ?? return null;
+        lo := sxClamp(sxLoOf(range), 0, d.text().len);
+        hi := sxClamp(sxHiOf(range), lo, d.text().len);
+        nsstring(d.text()[lo..hi])
     }
 
     replaceRange_withText :: (self: *Self, range: *void, text: *NSString) {
         if gUikitPlat == null { return; }
-        sxSelect(sxLoOf(range), sxHiOf(range));
+        gUikitPlat.selectText(sxLoOf(range), sxHiOf(range));
         gUikitPlat.insertText(text);
     }
 
     selectedTextRange :: (self: *Self) -> ?*UITextRange {
-        if doc := sxSession() { return sxRange(sxSelStart(doc), sxSelEnd(doc)); }
-        null
+        d := sxText() ?? return null;
+        sxRange(d.lo(), d.hi())
     }
 
     setSelectedTextRange :: (self: *Self, range: *void) {
-        sxSelect(sxLoOf(range), sxHiOf(range));
+        if gUikitPlat == null { return; }
+        gUikitPlat.selectText(sxLoOf(range), sxHiOf(range));
     }
 
     markedTextRange :: (self: *Self) -> ?*UITextRange {
-        if doc := sxSession() {
-            if doc.isComposing() { return sxRange(doc.caret, doc.caret + doc.markedText().len); }
-        }
-        null
+        d := sxText() ?? return null;
+        word := d.mark ?? return null;
+        sxRange(word.lo, word.hi)
     }
 
     markedTextStyle :: (self: *Self) -> ?*NSDictionary { null }
@@ -605,7 +578,7 @@ SxView :: @ObjcClass("SxView", extends = UIView, implements = .[UITextInput, UID
     beginningOfDocument :: (self: *Self) -> ?*UITextPosition { sxPosition(0) }
 
     endOfDocument :: (self: *Self) -> ?*UITextPosition {
-        if doc := sxSession() { return sxPosition(doc.committedText().len + doc.markedText().len); }
+        if d := sxText() { return sxPosition(d.text().len); }
         sxPosition(0)
     }
 
@@ -616,16 +589,15 @@ SxView :: @ObjcClass("SxView", extends = UIView, implements = .[UITextInput, UID
     }
 
     positionFromPosition_offset :: (self: *Self, position: *void, offset: i64) -> ?*UITextPosition {
-        if doc := sxSession() { return sxStep(doc, sxOffsetOf(position), offset); }
-        null
+        d := sxText() ?? return null;
+        sxStep(d, sxOffsetOf(position), offset)
     }
 
     positionFromPosition_inDirection_offset :: (self: *Self, position: *void, direction: i64, offset: i64) -> ?*UITextPosition {
-        if doc := sxSession() {
-            step := if sxIsBackward(direction) then -offset else offset;
-            return sxStep(doc, sxOffsetOf(position), step);
-        }
-        null
+        d := sxText() ?? return null;
+        step := if sxIsBackward(direction) then -offset else offset;
+        if direction == SX_TEXT_UP or direction == SX_TEXT_DOWN { return sxStepLines(d, sxOffsetOf(position), step); }
+        sxStep(d, sxOffsetOf(position), step)
     }
 
     comparePosition_toPosition :: (self: *Self, position: *void, other: *void) -> i64 {
@@ -635,12 +607,12 @@ SxView :: @ObjcClass("SxView", extends = UIView, implements = .[UITextInput, UID
     }
 
     offsetFromPosition_toPosition :: (self: *Self, fromPosition: *void, toPosition: *void) -> i64 {
-        if doc := sxSession() {
-            s := sxDocument(doc);
-            defer doc.a.free(s);
-            return bytesToUtf16Offset(s, sxOffsetOf(toPosition)) - bytesToUtf16Offset(s, sxOffsetOf(fromPosition));
-        }
-        0
+        d := sxText() ?? return 0;
+        from := sxOffsetOf(fromPosition);
+        to := sxOffsetOf(toPosition);
+        lo := math.min(from, to);
+        units := bytesToUtf16Offset(d.text()[lo..math.max(from, to)], d.text().len);
+        if from <= to then units else -units
     }
 
     inputDelegate :: (self: *Self) -> ?*UITextInputDelegate {
@@ -663,52 +635,56 @@ SxView :: @ObjcClass("SxView", extends = UIView, implements = .[UITextInput, UID
     }
 
     characterRangeByExtendingPosition_inDirection :: (self: *Self, position: *void, direction: i64) -> ?*UITextRange {
-        if doc := sxSession() {
-            at := sxOffsetOf(position);
-            s := sxDocument(doc);
-            defer doc.a.free(s);
-            units := bytesToUtf16Offset(s, at);
-            if sxIsBackward(direction) {
-                return sxRange(utf16OffsetToBytes(s, if units > 0 then units - 1 else 0), at);
-            }
-            return sxRange(at, utf16OffsetToBytes(s, units + 1));
-        }
-        null
+        d := sxText() ?? return null;
+        at := sxOffsetOf(position);
+        if sxIsBackward(direction) then sxRange(clusterBefore(d.text(), at), at) else sxRange(at, clusterAfter(d.text(), at))
     }
 
     baseWritingDirectionForPosition_inDirection :: (self: *Self, position: *void, direction: i64) -> i64 { 0 }
 
     setBaseWritingDirection_forRange :: (self: *Self, writingDirection: i64, range: *void) { }
 
-    // Both frames are the field's own, in the view's points.
+    // In the view's points, as the caret. The candidates of an input method stand
+    // beside the first one of the composed word.
     firstRectForRange :: (self: *Self, range: *void) -> CGRect {
-        if doc := sxSession() { return uikitRect(doc.fieldFrame); }
-        uikitRect(Frame.zero())
+        d := sxText() ?? return uikitRect(Frame.zero());
+        shape := d.shape ?? return uikitRect(d.fieldFrame);
+        first := shape.caretAt(sxLoOf(range));
+        last := shape.caretAt(sxHiOf(range));
+        end := if last.origin.y == first.origin.y then last.maxX() else d.fieldFrame.maxX();
+        uikitRect(Frame.make(first.origin.x, first.origin.y, end - first.origin.x, first.size.height))
     }
 
     caretRectForPosition :: (self: *Self, position: *void) -> CGRect {
-        if doc := sxSession() { return uikitRect(doc.caretFrame); }
-        uikitRect(Frame.zero())
+        d := sxText() ?? return uikitRect(Frame.zero());
+        shape := d.shape ?? return uikitRect(d.caretFrame);
+        uikitRect(shape.caretAt(sxOffsetOf(position)))
     }
 
     selectionRectsForRange :: (self: *Self, range: *void) -> ?*NSArray { NSArray.array() }
 
     closestPositionToPoint :: (self: *Self, point: CGPoint) -> ?*UITextPosition {
-        if doc := sxSession() { return sxPosition(sxSelEnd(doc)); }
-        null
+        d := sxText() ?? return null;
+        sxPosition(sxByteAt(d, point))
     }
 
     closestPositionToPoint_withinRange :: (self: *Self, point: CGPoint, range: *void) -> ?*UITextPosition {
-        sxPosition(sxHiOf(range))
+        d := sxText() ?? return null;
+        sxPosition(sxClamp(sxByteAt(d, point), sxLoOf(range), sxHiOf(range)))
     }
 
     characterRangeAtPoint :: (self: *Self, point: CGPoint) -> ?*UITextRange {
-        if doc := sxSession() {
-            at := sxSelEnd(doc);
-            return sxRange(at, at);
-        }
-        null
+        d := sxText() ?? return null;
+        at := sxByteAt(d, point);
+        sxRange(at, clusterAfter(d.text(), at))
     }
+}
+
+// The byte of the caret nearest to `point`. The keyboard moves the caret by it
+// as a finger slides on its space bar.
+private sxByteAt :: (d: *TextDocument, point: CGPoint) -> i64 {
+    shape := d.shape ?? return d.caret;
+    shape.byteAt(Point{ x = point.x as f32, y = point.y as f32 })
 }
 
 SxMetalView :: @ObjcClass("SxMetalView", extends = SxView) @export() {

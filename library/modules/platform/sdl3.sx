@@ -8,6 +8,7 @@
 @import "modules/ffi/opengl.sx";
 @import "modules/ffi/sdl3.sx";
 @import "modules/ui/types.sx";
+@import "modules/ui/document.sx";
 @import "modules/ui/input.sx";
 @import "modules/ui/menus.sx";
 @import "modules/ui/next_frame.sx";
@@ -33,6 +34,7 @@ inline match @host.os {
         SdlNotifier :: linuxNotify.Notifier;
         SdlMacScroll :: struct {}
         SdlMacContent :: struct {}
+        SdlMacTyping :: struct {}
         SdlMacMenu :: struct {}
         SdlMacRest :: struct {}
         sdlNextRefresh :: (window: *void) -> ?f64 => null;
@@ -42,6 +44,7 @@ inline match @host.os {
         SdlNotifier :: struct {}
         SdlMacScroll :: struct {}
         SdlMacContent :: struct {}
+        SdlMacTyping :: struct {}
         SdlMacMenu :: struct {}
         SdlMacRest :: struct {}
         sdlNextRefresh :: (window: *void) -> ?f64 => null;
@@ -174,6 +177,7 @@ SdlPlatform :: struct {
     webPages: SdlWebPages = .{};
     // Null outside a window under X11.
     xdnd: ?SdlXdnd = null;
+    macTyping: SdlMacTyping = .{};
     macMenu: SdlMacMenu = .{};
     macRest: SdlMacRest = .{};
     // When the latest frame began, on the clock of the frames.
@@ -190,12 +194,15 @@ SdlPlatform :: struct {
     // `within` began.
     wakes: atomic.Atomic(u64) = .{ value = 0 };
     seenWakes: u64 = 0;
-    // The session of the focused field, and the box the IME's candidates last
-    // went beside; null with no field.
-    session: ?*TextInputSession = null;
+    // The text of the focused field, which the host holds, and the box the
+    // IME's candidates last went beside; null with no field.
+    text: ?*TextDocument = null;
     textArea: ?SdlTextArea = null;
     // Whether the IME composes a run.
     composing: bool = false;
+    // A key that went to the IME of a Mac, until the IME leaves it or the next
+    // key comes.
+    heldKey: ?SDL_KeyData = null;
     // The appearance the host last reported.
     appearance: ?Appearance = null;
     desktop: SdlDesktop = .unread;
@@ -414,12 +421,38 @@ SdlPlatform :: struct {
         self.composing = marked.len > 0;
     }
 
-    // The user types into the session a dictation gives text to, which ends
-    // the dictation first, with the text it gave.
+    // The key `k`, which `sdl` is, as the app gets it. While the IME of a Mac
+    // composes a run it has each key first, and the app gets one that it leaves
+    // once that is known.
+    keyFor :: (self: *SdlPlatform, k: KeyEvent, sdl: *SDL_Event) -> KeyEvent {
+        self.heldKey = null;
+        if !self.composing { return k; }
+        inline if @host.os == .macos {
+            if k.chordChar() != null { return k; }
+            match sdl.* { case .keyDown: |data| { self.heldKey = data; } }
+            return .{ ..k, logical = .unknown };
+        }
+        k.composed()
+    }
+
+    // The app ended the word that the IME composes: the IME gives it up.
+    dropRun :: (self: *SdlPlatform) {
+        if !self.composing { return; }
+        self.composing = false;
+        self.heldKey = null;
+        inline if @host.os == .macos {
+            self.macContent.dropWord(self.window);
+        } else {
+            SDL_ClearComposition(self.window);
+        }
+    }
+
+    // The user types into the text a dictation gives words to, which ends the
+    // dictation first, with the words it gave.
     yieldDictation :: (self: *SdlPlatform) {
         inline if @host.os == .macos {
-            session := self.session ?? return;
-            if self.macContent.speech.gives(session) { self.macContent.speech.cancel(); }
+            text := self.text ?? return;
+            if self.macContent.speech.gives(text) { self.macContent.speech.cancel(); }
         }
     }
 
@@ -558,7 +591,7 @@ SdlPlatform :: struct {
     // The edit a key-down makes while text input is on joins the batch after
     // the key, its text the batch's own.
     typeKey :: (self: *SdlPlatform, key: SDL_KeyData) {
-        if edit := sdlKeyEdit(sdlKeypadKey(key.key, key.mod)) {
+        if edit := sdlKeyEdit(key) {
             self.yieldDictation();
             header : InputHeader = .{ timeNs = key.timestamp as i64 };
             match edit {
@@ -695,11 +728,13 @@ SdlKeyEdit :: enum {
     lineBreak;
 }
 
-sdlKeyEdit :: (k: SDL_Keycode) -> ?SdlKeyEdit {
-    match k {
+// Return with Control or Command is a chord and no line break.
+sdlKeyEdit :: (k: SDL_KeyData) -> ?SdlKeyEdit {
+    chord := SDL_Keymod.lctrl | SDL_Keymod.rctrl | SDL_Keymod.lgui | SDL_Keymod.rgui;
+    match sdlKeypadKey(k.key, k.mod) {
         case .backspace: return .deleteBackward;
         case .deleteKey: return .deleteForward;
-        case .returnKey: return .lineBreak;
+        case .returnKey: return if k.mod & chord == 0 then .lineBreak else null;
     }
     null
 }
@@ -1019,7 +1054,10 @@ impl Platform for SdlPlatform {
             if self.titleBar == .transparent { sdlMacLayContentUnderTitleBar(self.window); }
         }
         inline if @host.os != .windows { SDL_SetWindowHitTest(self.window, *sdlHitTest, self); }
-        inline if @host.os == .macos { self.macScroll.start(self.window); }
+        inline if @host.os == .macos {
+            self.macScroll.start(self.window);
+            self.macTyping.start();
+        }
         inline if @host.os == .linux {
             self.xdnd = sdlXdnd(self.window);
             if self.xdnd != null { SDL_SetX11EventHook(*sdlX11Hook, self); }
@@ -1119,6 +1157,15 @@ impl Platform for SdlPlatform {
                     continue;
                 }
                 if self.macMenu.lets(*sdlEvent) { continue; }
+                if self.macTyping.left(*sdlEvent) {
+                    if key := self.heldKey {
+                        self.heldKey = null;
+                        left : SDL_Event = .keyDown(key);
+                        self.events.append(translateSdlEvent(*left)?!);
+                        self.typeKey(key);
+                    }
+                    continue;
+                }
             }
             inline if @host.os == .macos {
                 match sdlEvent {
@@ -1131,7 +1178,7 @@ impl Platform for SdlPlatform {
             inline if @host.os == .linux {
                 took := self.webPages.take(*sdlEvent);
                 if self.composing and self.webPages.types() {
-                    if s := self.session { s.abandon(); }
+                    if d := self.text { d.settle(); }
                     self.composing = false;
                 }
                 match took {
@@ -1151,7 +1198,7 @@ impl Platform for SdlPlatform {
                     case .openUrl: |url| { self.events.append(.openUrl(context.allocator.clone(url))); }
                     case .input: |input| {
                         match input {
-                            case .keyDown: |k| { self.events.append(.input(.keyDown(if self.composing then k.composed() else k))); }
+                            case .keyDown: |k| { self.events.append(.input(.keyDown(self.keyFor(k, *sdlEvent)))); }
                             case .keyUp: |k| { self.events.append(.input(.keyUp(if self.composing then k.composed() else k))); }
                             case .text: |t| {
                                 self.composing = false;
@@ -1171,7 +1218,7 @@ impl Platform for SdlPlatform {
             }
             match sdlEvent {
                 case .keyDown: |data| {
-                    if SDL_TextInputActive(self.window) { self.typeKey(data); }
+                    if self.heldKey == null and SDL_TextInputActive(self.window) { self.typeKey(data); }
                 }
             }
             // A pinch stands where the pointer is.
@@ -1304,21 +1351,22 @@ impl Platform for SdlPlatform {
     askShortcuts :: (self: *SdlPlatform, takes: Closure(KeyEvent) -> bool) {}
 
     // The IME shows its candidates beside the caret of the field.
-    focusSession :: (self: *SdlPlatform, session: ?*TextInputSession) {
-        if session != self.session {
-            if outgoing := self.session {
-                if outgoing.isComposing() and !(self.dictates(outgoing) ?? false) { outgoing.abandon(); }
-            }
-            self.session = session;
+    focusText :: (self: *SdlPlatform, text: ?*TextDocument) {
+        if text != self.text {
+            if d := text { d.hold(); }
+            if d := self.text { d.letGo(); }
+            self.text = text;
             self.textArea = null;
+            self.dropRun();
         }
-        s := session ?? return;
+        d := text ?? return;
+        if !d.isComposing() { self.dropRun(); }
         // The caret is the page's while a page has the keyboard.
         if self.pageTypes() {
             self.textArea = null;
             return;
         }
-        area := SdlTextArea{ field = s.fieldFrame, caret = s.caretFrame };
+        area := SdlTextArea{ field = d.fieldFrame, caret = d.caretFrame };
         if self.textArea == area { return; }
         self.textArea = area;
         rect := SDL_Rect{
@@ -1332,11 +1380,11 @@ impl Platform for SdlPlatform {
 
     // macOS: the Speech framework, from the app's bundle, which states why the
     // app asks. A dictation outside a bundle ends `.unavailable`.
-    dictate :: (self: *SdlPlatform, session: *TextInputSession) -> !PlatformErr.Unsupported {
+    dictate :: (self: *SdlPlatform, text: *TextDocument) -> !PlatformErr.Unsupported {
         inline if @host.os == .macos {
             self.cancelDictation();
             if sdlMacBundled() {
-                push .{ allocator = self.raised.allocator } { self.macContent.speech.begin(self, session); }
+                push .{ allocator = self.raised.allocator } { self.macContent.speech.begin(self, text); }
             } else {
                 self.raised.append(.dictationEnded(.unavailable));
             }
@@ -1353,8 +1401,8 @@ impl Platform for SdlPlatform {
         inline if @host.os == .macos { self.macContent.speech.cancel(); }
     }
 
-    dictates :: (self: *SdlPlatform, session: *TextInputSession) -> ?bool {
-        inline if @host.os == .macos { return self.macContent.speech.gives(session); }
+    dictates :: (self: *SdlPlatform, text: *TextDocument) -> ?bool {
+        inline if @host.os == .macos { return self.macContent.speech.gives(text); }
         null
     }
 
@@ -1546,6 +1594,8 @@ impl Platform for SdlPlatform {
                 SDL_Quit();
             }
         }
+        if d := self.text { d.letGo(); }
+        self.text = null;
         for e in self.events.items { freePlatformEvent(e); }
         self.events.deinit();
         for e in self.raised.items { freePlatformEvent(e); }
@@ -1555,8 +1605,8 @@ impl Platform for SdlPlatform {
 
 inline if @host.os == .macos {
     impl AppleDictationHost for SdlPlatform {
-        speak :: (self: *SdlPlatform, session: *TextInputSession, text: ?string) {
-            if t := text { session.markSpoken(t); } else { session.commitMarked(); }
+        speak :: (self: *SdlPlatform, text: *TextDocument, words: ?string) {
+            if w := words { text.speak(w); } else { text.settle(); }
             self.wake();
         }
 
