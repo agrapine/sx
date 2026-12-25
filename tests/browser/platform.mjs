@@ -44,6 +44,7 @@ async function check(browser) {
                     import {start} from "./host.js";
                     const canvas = document.querySelector("canvas");
                     window.contacts = [];
+                    Object.defineProperty(navigator, "userAgentData", {value: {platform: "Linux"}});
                     navigator.keyboard = {getLayoutMap: async () => new Map([["BracketRight", "+"]])};
                     canvas.addEventListener("pointerdown", e => contacts.push(e.pointerId));
                     window.app = await start(canvas);
@@ -195,6 +196,45 @@ async function check(browser) {
     await expect("bye 893");
     assert.deepEqual(errors, []);
     await page.close();
+}
+
+// The key of a command is Command on a Mac and Control on the other systems:
+// for the editing chords, and for a shortcut and what a menu shows for it.
+async function checkCommandKey(browser) {
+    for (const [system, held, other, label] of [["macOS", "Meta", "Control", "⌘K"], ["Windows", "Control", "Meta", "Ctrl+K"]]) {
+        const page = await browser.newPage({viewport: {width: 320, height: 240}});
+        const output = [];
+        page.on("console", event => output.push(event.text()));
+        await page.addInitScript(system => {
+            Object.defineProperty(navigator, "userAgentData", {value: {platform: system}});
+        }, system);
+        await page.route("http://sx.test/**", route => {
+            const name = new URL(route.request().url()).pathname;
+            if (name === "/") {
+                return route.fulfill({contentType: "text/html", body: `
+                    <canvas></canvas>
+                    <script type="module">
+                        import {start} from "./host.js";
+                        await start(document.querySelector("canvas"));
+                    </script>`});
+            }
+            return route.fulfill({path: join(out, name)});
+        });
+        const pressed = async (key, line) => {
+            const from = output.length;
+            await page.keyboard.press(key);
+            await page.waitForFunction(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true)))));
+            // The modifier goes up as a key of no meaning.
+            assert.deepEqual(output.slice(from).filter(l => l !== "key .unknown"), line, `${system} ${key}`);
+        };
+        await page.goto("http://sx.test/");
+        await page.waitForEvent("console", {predicate: e => e.text().startsWith("paint "), timeout: 5000});
+        await pressed(`${held}+KeyA`, ["key .selectAll"]);
+        await pressed(`${other}+KeyA`, ["key .char(97)"]);
+        await pressed(`${held}+KeyK`, ["key .char(107)", `shortcut ${label}`]);
+        await pressed(`${other}+KeyK`, ["key .char(107)"]);
+        await page.close();
+    }
 }
 
 async function checkFractionalSize() {
@@ -425,6 +465,7 @@ try {
     const browser = await launch();
     try {
         await check(browser);
+        await checkCommandKey(browser);
         await checkFractionalSize();
         await checkHighMemory(browser);
         await checkAudio(browser);

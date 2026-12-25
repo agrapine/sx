@@ -754,7 +754,7 @@ page().onKey(keys.search, open_search);
 ui.shortcutField(*keys.newTask);
 ```
 
-A text that is no shortcut is `json.ParseError.Refused` with the reason: `"cmd+shft+k": 'shft' is no modifier; cmd, ctrl, alt, shift and meta are`. `cmd` in a text is what `ui.command` is, `shortcut.text()` writes the text, and `shortcut.label()` is how a menu shows it: `⇧⌘K`, or `Ctrl+Shift+K` elsewhere. `ui.shortcutField` records what its user presses while it has the focus. Backspace leaves no shortcut, and Escape and Tab leave the field.
+A text that is no shortcut is `json.ParseError.Refused` with the reason: `"cmd+shft+k": 'shft' is no modifier; cmd, ctrl, alt and shift are`. `cmd` in a text is what `ui.command` is, so one text serves each system. `shortcut.text()` writes the text, `shortcut.label()` is how a menu shows it, `⇧⌘K` on a Mac and `Ctrl+Shift+K` elsewhere, and `a.same(b)` tells whether two are one press on this system. A browser on a Mac is a Mac. `ui.shortcutField` records what its user presses while it has the focus. Backspace leaves no shortcut, and Escape and Tab leave the field.
 
 `ui.focus` gives the focus to a field by its session, or to a view by an id that the app names. A handler can open a view and focus it at once; where the next frame does not show the view, the focus stays where it is:
 
