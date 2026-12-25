@@ -546,6 +546,7 @@ case .notificationTapped: |data| { for d in data { if d.key == "page" { open(d.v
 | `speaking`, `publishSpoken` | VoiceOver | TalkBack | VoiceOver | no | no |
 | `textScale` | Dynamic Type | font size | no | no | no |
 | `openWebPage`, `placeWebPages` | WKWebView | WebView | WKWebView | no | no |
+| `showMenuBar` | no | no | yes | no | no |
 
 **Text size** — `textScale()` on a `Platform` answers the size the user asked the system to show text at, as a factor of the system's default. iOS answers for Dynamic Type, with the factor that UIKit scales an app's own fonts by, and Android for the font size of the configuration, which the Activity takes itself when it changes. `ui.Host` reads it for each frame, and `ui.text`, the buttons and the fields grow by it. An app with a loop of its own hands it to `ui.UiRoot.textScale`: `root.textScale = platform.textScale() ?? 1.0`.
 
@@ -784,7 +785,7 @@ ui.textField(*find).onKey(ui.key(.down), next, repeats = true).onKey(ui.key(.ent
 
 `ui.command` is Command on a Mac and Control on the other systems, `ui.control` is Control on each, and `ui.key` is a key by its name or a sign by itself. `ui.key(.char('?'))` is the key that gives `?`, or Shift and `/`, as a US keyboard has it. A held key runs its handler once, and again for each repeat with `repeats = true`.
 
-A key goes from one to the next until one takes it: the shortcuts of the field or the button with the focus, the keys of the field itself, the boxes around it from the inside out, and then the other boxes of the page, wherever the focus is. A box with `.onTap` and a field have their shortcuts only while they have the focus. Where two boxes side by side have the same one, neither runs, and the key goes on to a box around both. While a field has the focus, a key that types goes to the field, so `j` can be a shortcut of the page and a letter in its search field. A key that a shortcut takes types nothing. Escape closes the top overlay where no view in it takes the key, and Tab moves the focus where none does.
+A key goes from one to the next until one takes it: the menu bar for a chord with Command, the shortcuts of the field or the button with the focus, the keys of the field itself, the menu bar for any other key, the boxes around it from the inside out, and then the other boxes of the page, wherever the focus is. A box with `.onTap` and a field have their shortcuts only while they have the focus. Where two boxes side by side have the same one, neither runs, and the key goes on to a box around both. While a field has the focus, a key that types goes to the field, so `j` can be a shortcut of the page and a letter in its search field. A key that a shortcut takes types nothing. Escape closes the top overlay where no view in it takes the key, and Tab moves the focus where none does.
 
 A `ui.Shortcut` is a value to keep and to compare, and JSON holds it as a text: `"cmd+shift+k"`, `"ctrl+pageup"`, `"cmd+,"`. An app keeps the ones its user can change in a struct of its own, and `.onKey` takes an optional, so null is a command without a shortcut:
 
@@ -1030,6 +1031,26 @@ ui.draw(|g| {
 Coordinates start at the top left corner of the view, and `g.size` is its size. `g.fill` and `g.stroke` draw a `ui.Path`, `g.text` a line of text, and `g.view` places a view in a frame: its taps, its keys, its focus and its spoken name work where it shows. `g.translate`, `g.scale` and `g.rotate` change the coordinates of what is drawn after. Under a turn a text and a view stand upright. The function runs in the context and under the key of the place where it is written, so state in it lasts as state there does.
 
 `g.through(camera)` shows what is drawn after as a `ui.Camera` sees it: from its `origin`, `zoom` times as large. Text, strokes, views, their corners and their shadows scale, and the border of a box keeps its width. `camera.zoomAt(point, to)` keeps what shows at the point in its place, between `camera.least` and `camera.most`; `camera.move(by)` moves the drawing, and `camera.under(point)` is the point of the drawing that shows there. With `.moves(*camera)` the user moves it: a drag and a trackpad move it, a pinch and the wheel zoom it at the pointer. A view in the drawing that answers a drag or a scroll takes it first.
+
+**UI menu bar** — a page builds the menu bar of a Mac app with its views, in each frame, so its items are named, on and checked as the app is:
+
+```sx
+ui.menuBar() {
+    ui.appMenu() { ui.menuItem("Settings…", open_settings, key = ui.command(',')); };
+    ui.menu("File") {
+        ui.menuItem("New canvas", new_canvas, key = ui.command('n'));
+        ui.menu("Open recent") { for c in recent { ui.menuItem(c.name, ||_{ c } { open(c); }); } };
+        ui.divider();
+        ui.standardItem(.close);
+    };
+    ui.standardMenu(.edit);
+    ui.standardMenu(.window);
+}
+```
+
+The first menu is that of the app, with About, Hide and Quit, and `ui.appMenu` adds to it. `ui.standardItem` is an item that the system runs: Undo, Redo, Cut, Copy, Paste and Select All go to the field that has the focus, or to the web page that has the keyboard, and Quit ends the loop of the app as `.quit` does. An item runs once for a click, for its shortcut and for VoiceOver. The bar has a chord with Command before the page, which does not get it as a key too; an item that is off leaves it to the page. A shortcut without Command comes after the control that has the focus. An icon of an item shows only in a menu that SX draws.
+
+A Mac alone shows the bar. On the other systems `Platform.showMenuBar` raises `Unsupported`, nothing shows, and the items run by their shortcuts. An app with a loop of its own hands `root.snapshot.menuBar` to `Platform.showMenuBar` after each frame; `ui.Host` does it.
 
 **UI drag and drop** — `.draggable(items)` makes a view a drag source that carries `ui.DropItem`s (`.text`, `.url`, `.file`), and `.onDrop(act)` makes a view a drop target, whose closure gets a `ui.Drop`: the point where it lands and the items:
 
