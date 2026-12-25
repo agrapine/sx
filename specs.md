@@ -7198,7 +7198,9 @@ key no field names is skipped without allocating, or raises `UnknownField`
 under `.{ unknownFields = .fail }`. A well-formed document that does not fit
 `T` raises `TypeMismatch` (a fraction or an exponent read into an integer among
 them), `NumberOutOfRange`, `LengthMismatch` (an array of other than `[N]U`'s
-length) or `UnknownVariant`. Slices, lists and `[:0]u8` strings come from the
+length) or `UnknownVariant`. A `FromJson` type that does not take a value says
+why with `Refused`, whose payload is the reason, in the parser's allocator.
+Slices, lists and `[:0]u8` strings come from the
 parser's allocator, the `context.allocator` current at the call, as does the
 string `json.stringify` returns; an unescaped `string` is a view into `src`.
 `json.parse(src)` is `json.parse(json.Value, src)`.
