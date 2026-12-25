@@ -70,8 +70,7 @@ quarters of the display. On iOS it also holds the background fetch.
 
 `host.platform` has the features of the system: the file picker, dictation, the
 share sheet, notifications. `host.glyphs.addFace(path, family)` adds a font of
-the app's own. A text session reports its edits to the host:
-`ui.TextInputSession.init(*host.edits)`.
+the app's own.
 
 ### Reaching the app from elsewhere
 

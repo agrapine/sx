@@ -15,6 +15,9 @@
 #                                     the word, to the file that SX_TOUCHES_LOG names;
 #                                     it has 30 seconds for them
 #   key <name>                        a tap on a key of the keyboard: `key Return`
+#   press <key> [<modifier>]...       a key of a hardware keyboard, by its name or
+#                                     its character: `press left option shift`
+#   type <text>                       the keys of a hardware keyboard for a text
 #   wait <ms>
 #
 # It builds a UI test bundle in the runner of Xcode, which needs no project.
