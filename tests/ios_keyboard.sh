@@ -77,8 +77,8 @@ cp -R "$WORK/upright.app" "$WORK/landscape.app"
     "$WORK/landscape.app/Info.plist" || exit 1
 
 if [[ -z "$UDID" ]]; then
-    # An iPhone the runtime takes.
-    for type in $(xcrun simctl list devicetypes | grep -o 'com\.apple\.CoreSimulator\.SimDeviceType\.iPhone-[A-Za-z0-9-]*' | sort -r); do
+    # The newest iPhone that the runtime takes, which has a home indicator.
+    for type in $(xcrun simctl list devicetypes | grep -o 'com\.apple\.CoreSimulator\.SimDeviceType\.iPhone-[A-Za-z0-9-]*'); do
         UDID=$(xcrun simctl create sx-keyboard "$type" "$RUNTIME" 2>/dev/null) && break
     done
     if [[ -z "$UDID" ]]; then
@@ -106,8 +106,8 @@ done
 codesign --force --sign - --timestamp=none "$WORK/chat.app" >/dev/null 2>&1 || exit 1
 xcrun simctl install "$UDID" "$WORK/chat.app" || exit 1
 
-# The composer lies over the home indicator, 56 points from the bottom, and
-# the messages up to 110 points.
+# The composer is 56 points from the bottom, with a home indicator or without.
+# iOS holds back a touch that is nearer to the edge.
 chat() {
     echo "== chat, $1"
     motion "$2" "$3"
