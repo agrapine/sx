@@ -118,7 +118,7 @@ if ((CL + CT + CR + CB == 0)); then
     exit 1
 fi
 device logcat -c
-device shell am start -n "$PACKAGE/$PACKAGE.SxApp" >/dev/null
+device shell am start -n "$PACKAGE/co.swipelab.sx.SxBasicActivity" >/dev/null
 # The app's frames settle once two logged in a row agree.
 LINE=""
 for _ in $(seq 150); do

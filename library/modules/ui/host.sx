@@ -1,0 +1,384 @@
+// The start of an app on the system it is built for, and its frames.
+//
+//     start :: () -> *ui.Host @export("ui_start") {
+//         app := context.allocator.make(App{});
+//         ui.Host.make(.{ title = "Counter" }, |host: *ui.Host|_{ app } {
+//             push .{ app = app } {
+//                 for e in host.events() { app.hear(e); }
+//                 host.show(page);
+//             }
+//         })
+//     }
+//
+// A `Host` opens the window and what draws into it, loads the fonts of the
+// system and calls the function of the app for each frame. The function puts
+// the app in its context, and the rest of the app runs inside `Host.show`
+// under that context: the page builds, its handlers run, and so does the work
+// that `post` left. A program has one host and one window.
+//
+// Each system starts an app its own way, so each has a `main` of its own. A
+// desktop app runs the frames itself, `while host.open() { host.frame();
+// host.wait(); }`. The other systems call `ui_start` once they have a place
+// for the app: `uikitMain` on iOS, `Activity` of `modules/ui/activity.sx` on
+// Android, and `browserMain` in a browser.
+@import "modules/std.sx";
+@import "modules/std/atomic.sx";
+@import "modules/std/mem.sx";
+@import "modules/gpu/api.sx";
+@import "modules/gpu/types.sx";
+@import "modules/ui/environment.sx";
+@import "modules/ui/font.sx";
+@import "modules/ui/glyph_cache.sx";
+@import "modules/ui/input.sx";
+@import "modules/ui/loop.sx";
+@import "modules/ui/renderer.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/view.sx";
+
+inline if @host.os == .macos { @import "modules/ffi/objc.sx"; }
+
+private api   :: @import "modules/platform/api.sx";
+private types :: @import "modules/platform/types.sx";
+
+inline match @host.os {
+    case .ios:     ..@import "modules/ui/host_ios.sx";
+    case .android: ..@import "modules/ui/host_android.sx";
+    case .macos:   ..@import "modules/ui/host_sdl.sx";
+    case .linux:   ..@import "modules/ui/host_sdl.sx";
+    case .windows: ..@import "modules/ui/host_sdl.sx";
+    case .none:    ..@import "modules/ui/host_browser.sx";
+    else: {
+        hostSystem :: () -> HostSystem { @error("ui.Host: this target has no host"); }
+    }
+}
+
+// The names of the platform that an app hears and asks with.
+Platform          :: api.Platform;
+PlatformErr       :: types.PlatformErr;
+PlatformEvent     :: types.PlatformEvent;
+NotificationDatum :: types.NotificationDatum;
+Notification      :: types.Notification;
+DictationEnd      :: types.DictationEnd;
+ShareItem         :: types.ShareItem;
+BackgroundFetch   :: types.BackgroundFetch;
+FrameContext      :: types.FrameContext;
+FrameRateRange    :: types.FrameRateRange;
+KeyboardState     :: types.KeyboardState;
+TitleBar          :: types.TitleBar;
+
+HostErr :: error {
+    // The system gave no window.
+    NoWindow;
+    // The system gave nothing to draw with.
+    NoGpu;
+    // The system has no font that the host knows. A browser has none: the app
+    // brings `assets/font.ttf`.
+    NoFont;
+}
+
+// What a host starts with. On iOS, on Android and in a browser the window is
+// the system's, and of these the title and the fetch count.
+HostOptions :: struct {
+    title: string = "";
+    // In points; null takes three quarters of the display.
+    size: ?Size = null;
+    titleBar: TitleBar = .system;
+    // Whether a point of the content, in the window's points, moves the window
+    // when dragged.
+    dragRegion: ?Closure(Point) -> bool = null;
+    // iOS: the app's background fetch, which the build declares through
+    // `@BuildOptions.backgroundFetch`. On Android the system starts the app's
+    // JobService, which `AndroidPlatform.backgroundFetchService` names.
+    backgroundFetch: ?BackgroundFetch = null;
+}
+
+// What a host needs of its system beside the `Platform`: the window, and what
+// draws into it.
+HostSystem :: interface {
+    open :: (self: *Self, options: HostOptions) -> !HostErr;
+    platform  :: (self: *Self) -> Platform;
+    // Null where the frames draw through OpenGL's own calls.
+    gpu       :: (self: *Self) -> ?GPU;
+    clipboard :: (self: *Self) -> ?Clipboard;
+    // Loads the fonts of the system. False without one.
+    addFaces  :: (self: *Self, glyphs: *GlyphCache) -> bool;
+    // Where the system calls for a frame out of turn, as a Mac does while the
+    // user resizes the window, it calls `draw`.
+    drawOnResize :: (self: *Self, draw: Closure());
+
+    // Opens a frame at the size of `fc`, cleared to `clear`. False while there
+    // is nothing to draw on.
+    begin   :: (self: *Self, fc: FrameContext, clear: ClearColor) -> bool;
+    present :: (self: *Self);
+
+    running :: (self: *Self) -> bool;
+    // `Host.wait` and `Host.wake`.
+    wait :: (self: *Self, drew: bool);
+    wake :: (self: *Self);
+    windowButtons :: (self: *Self) -> ?Frame;
+
+    // Gives the window and its own memory back, also where `open` failed.
+    close :: (self: *Self);
+}
+
+Host :: struct {
+    platform: Platform;
+    root: UiRoot;
+    // The fonts of the system. The app adds its own through `addFace`.
+    glyphs: GlyphCache = .{};
+    // Where the text sessions of the app report the edits they took:
+    // `TextInputSession.init(*host.edits)`. It empties before each frame.
+    edits: InputQueue;
+
+    private system: HostSystem;
+    private gpu: ?GPU;
+    private renderer: UIRenderer = .{};
+    private app: Closure(*Host);
+    private redraw: Closure();
+    private gpa: Allocator;
+    // What the platform told since the last frame, while the app hears it.
+    private batch: []PlatformEvent = .[];
+    // Whether the frame has something to draw on.
+    private drawing: bool = false;
+    // Whether the root holds a page to draw.
+    private shown: bool = false;
+    // The keyboard the host last asked for, and whether it came up.
+    private keyboard: ?TextInputTraits = null;
+    private keyboardSeen: bool = false;
+
+    // Starts the app on the system it runs on. `app` runs in each frame, and
+    // whenever there are events, also while there is nothing to draw on. A
+    // start that fails stops the program with its error.
+    make :: (options: HostOptions, app: $F/(*Host) -> void) -> *Host {
+        Host.over(hostSystem(), options, app) catch |e| {
+            @panic(format("the app did not start: {}", e));
+        }
+    }
+
+    // `make` on `system`, which the host closes, also where the start fails.
+    over :: (system: HostSystem, options: HostOptions, app: $F/(*Host) -> void) -> (*Host, !HostErr) {
+        system.open(options) catch |e| {
+            system.close();
+            raise e;
+        };
+        gpa := context.allocator;
+        host := gpa.make(Host{
+            platform = system.platform(),
+            root = UiRoot.init(Size{ width = 0.0, height = 0.0 }, gpa),
+            edits = InputQueue.init(gpa),
+            system = system,
+            gpu = system.gpu(),
+            app = mem.closure(app),
+            redraw = ---,
+            gpa = gpa,
+        });
+        host.redraw = mem.closure(||_{ host } { draw(host); });
+        host.root.clipboard = system.clipboard();
+        host.renderer.gpu = host.gpu;
+        host.renderer.init();
+        host.glyphs.gpu = host.gpu;
+        host.glyphs.init();
+        if !system.addFaces(*host.glyphs) {
+            host.close();
+            raise .NoFont;
+        }
+        setGlobalFont(*host.glyphs);
+        system.drawOnResize(host.redraw);
+        host
+    }
+
+    // What happened since the last frame, in order. The events and their text
+    // hold until the frame ends. The host itself takes the input, the
+    // appearance and the drops.
+    events :: (self: *Host) -> []PlatformEvent => self.batch;
+
+    // Hands the page what the user did on the last one and shows the page
+    // that `page` builds. With nothing to draw on, the page does not build.
+    show :: (self: *Host, page: $F/() -> View) {
+        for e in self.batch {
+            match e {
+                case .dropOver: |at| { self.root.dropOver(at); }
+                case .dropExit: { self.root.dropExit(); }
+                case .drop: |d| { self.root.drop(d); }
+                else: {}
+            }
+        }
+        gPosts.run();
+        if !self.drawing { return; }
+        self.edits.clear();
+        build := ||_{ page } -> View { page() };
+        loop := FrameLoop.init(*self.root, *build, self.gpa);
+        loop.frame();
+        self.shown = true;
+    }
+
+    // Runs one frame: reads the events, lets the app hear them, and draws.
+    frame :: (self: *Host) {
+        inline if @host.os == .macos {
+            // The loop of an app runs in no autorelease pool.
+            pool := objc_autoreleasePoolPush();
+            readAndDraw(self);
+            objc_autoreleasePoolPop(pool);
+        } else {
+            readAndDraw(self);
+        }
+    }
+
+    // Whether the app runs on: until the user quits it, or it stops itself.
+    open :: (self: *Host) -> bool => self.system.running();
+
+    // Waits until the next frame is due. The frames follow the display, and
+    // presenting one waits for it. While there is nothing to draw on, an event
+    // or `wake` ends the wait.
+    wait :: (self: *Host) { self.system.wait(self.drawing); }
+
+    // Ends a `wait`, from any thread.
+    wake :: (self: *Host) { self.system.wake(); }
+
+    // Ends the loop of a desktop app and the page of a browser app after this
+    // frame. An app on iOS or on Android does not stop itself.
+    stop :: (self: *Host) { self.platform.stop(); }
+
+    // The frame the buttons of a transparent title bar cover, in the window's
+    // points; null where the content lies under none.
+    windowButtons :: (self: *Host) -> ?Frame => self.system.windowButtons();
+
+    // Gives the window and what the host holds back.
+    close :: (self: *Host) {
+        gpa := self.gpa;
+        if gFont == *self.glyphs { setGlobalFont(null); }
+        self.glyphs.deinit();
+        self.renderer.deinit();
+        self.root.deinit();
+        self.edits.deinit();
+        self.system.close();
+        gpa.free(self.app);
+        gpa.free(self.redraw);
+        gpa.free(self);
+    }
+}
+
+private readAndDraw :: (host: *Host) {
+    host.batch = host.platform.pollEvents();
+    for e in host.batch {
+        match e {
+            case .input: |input| { host.root.queue.push(input); }
+            case .appearance: |appearance| { host.root.appearance = appearance; }
+            else: {}
+        }
+    }
+    draw(host);
+}
+
+private draw :: (host: *Host) {
+    fc := host.platform.beginFrame();
+    defer host.platform.endFrame();
+    host.glyphs.setDpiScale(fc.dpiScale);
+    host.renderer.dpiScale = fc.dpiScale;
+    back := Theme{}.of(host.root.appearance).background;
+    host.drawing = host.system.begin(fc, ClearColor{ r = back.rf(), g = back.gf(), b = back.bf(), a = 1.0 });
+    if host.drawing {
+        host.root.viewport = Size{ width = fc.viewportW, height = fc.viewportH };
+        host.root.safeInsets = host.platform.safeInsets();
+        host.root.reduceMotion = host.platform.reduceMotion();
+        host.root.speaking = host.platform.speaking() ?? false;
+    }
+    if host.drawing or host.batch.len > 0 or gPosts.waiting() {
+        app := host.app;
+        app(host);
+        host.batch = .[];
+    }
+    if !host.drawing { return; }
+    if host.shown {
+        followFocus(host);
+        publish(host);
+        host.renderer.begin(fc.viewportW, fc.viewportH, host.glyphs.textureId());
+        host.renderer.process(*host.root.snapshot.scene);
+        host.glyphs.uploadAtlasToGpu();
+        host.renderer.flush();
+    }
+    host.system.present();
+}
+
+// The keyboard follows the focus, and the focus goes with a keyboard that
+// the user closed. The session goes to the platform after a dismissal,
+// which lets the run go that the session still marks.
+private followFocus :: (host: *Host) {
+    if host.keyboard == null {
+        // A keyboard that the host closed is no dismissal.
+        host.keyboardSeen = false;
+    } else if host.platform.keyboard().visible {
+        host.keyboardSeen = true;
+    } else if host.keyboardSeen {
+        host.keyboardSeen = false;
+        host.keyboard = null;
+        host.root.focus.clearFocus();
+    }
+    want := host.root.focus.keyboard();
+    if want != host.keyboard {
+        if traits := want { host.platform.showKeyboard(traits); } else { host.platform.hideKeyboard(); }
+        host.keyboard = want;
+    }
+    host.platform.focusSession(host.root.focus.session());
+}
+
+// What the page gives the system beside its pixels. A platform raises for
+// each that it does not have.
+private publish :: (host: *Host) {
+    host.platform.offerSelection(host.root.selection.offer()) catch {};
+    host.platform.publishSpoken(host.root.snapshot.spokenScreen()) catch {};
+    host.platform.placeWebPages(host.root.snapshot.webList.items) catch {};
+}
+
+// Runs `work` in the next frame, inside `Host.show`, where the app is in the
+// context. It is the way to the app from another thread and from a method that
+// the system calls, which have no app in theirs. `work` can come before the
+// host is there.
+post :: (work: $F/() -> void) { gPosts.add(work); }
+
+private Post :: struct {
+    work: Closure();
+    next: ?*Post;
+}
+
+// The work of `post`, the last first: any thread adds one, and the frame takes
+// all of them.
+private Posts :: struct {
+    last: atomic.Atomic(?*Post) = .{ value = null };
+    // Each thread has an ambient allocator of its own, and that of a frame
+    // ends with the frame.
+    gpa: Allocator = context.allocator;
+
+    add :: (self: *Posts, work: $F/() -> void) {
+        post := self.gpa.make(Post{ work = mem.closure(work, self.gpa), next = self.last.load(.relaxed) });
+        while true {
+            now := self.last.compareExchangeWeak(post.next, post, .release, .relaxed) ?? return;
+            post.next = now;
+        }
+    }
+
+    waiting :: (self: *Posts) -> bool => self.last.load(.relaxed) != null;
+
+    // Work that this work posts waits for the next frame.
+    run :: (self: *Posts) {
+        first : ?*Post = null;
+        taken := self.last.swap(null, .acquire);
+        while post := taken {
+            taken = post.next;
+            post.next = first;
+            first = post;
+        }
+        while post := first {
+            first = post.next;
+            work := post.work;
+            work();
+            self.gpa.free(post.work);
+            self.gpa.free(post);
+        }
+    }
+}
+
+private gPosts : Posts = .{};
+
+// The app's own start, which its `@export("ui_start")` defines.
+ui_start :: () -> *Host @extern();
