@@ -979,7 +979,41 @@ A button, a toggle and a checkbox show their label, and a slider, a progress bar
 
 `ui.announce("Saved")` has a screen reader say a text that no view shows. An app with a loop of its own hands `root.announced` to `Platform.announce` and calls `root.clearAnnounced()`; `ui.Host` does it.
 
-A slider declares a `.horizontal` pan region, and a nav stack's back strip a `.right` one: a pointer that leaves the slop goes to the top pan region under its down point whose `PanDirection` it moved in, more along that way than across it, so a drag down a slider in a list scrolls the list. A code field's session is made with its length, `ui.TextInputSession.init(*queue, 6)`: a session with a `limit` keeps the leading scalars an insert has room for, whether the text comes through the queue or from the platform's own text input. The field asks for a number pad (`KeyboardType.number`) and for the code a message brought (`TextContentType.oneTimeCode`). A text field asks for the letters its keyboard capitalizes and for whether it corrects apart from the keyboard's layout: `ui.textField(*ticker, capitals = .all, correction = false)` is the letter keyboard with every letter a capital and nothing corrected. A field that sets neither is capitalized by sentence and corrected when it holds prose, and neither when it is secure, an email, a number, a username, a password or a one-time code.
+A slider declares a `.horizontal` pan region, and the left edge of a page a `.right` one: a pointer that leaves the slop goes to the top pan region under its down point whose `PanDirection` it moved in, more along that way than across it, so a drag down a slider in a list scrolls the list. A code field's session is made with its length, `ui.TextInputSession.init(*queue, 6)`: a session with a `limit` keeps the leading scalars an insert has room for, whether the text comes through the queue or from the platform's own text input. The field asks for a number pad (`KeyboardType.number`) and for the code a message brought (`TextContentType.oneTimeCode`). A text field asks for the letters its keyboard capitalizes and for whether it corrects apart from the keyboard's layout: `ui.textField(*ticker, capitals = .all, correction = false)` is the letter keyboard with every letter a capital and nothing corrected. A field that sets neither is capitalized by sentence and corrected when it holds prose, and neither when it is secure, an email, a number, a username, a password or a one-time code.
+
+**UI pages** — an app owns its history of pages, a `ui.Nav` of its own route type, and `ui.router` shows it. The page on top is built, and while pages move, each page that shows:
+
+```sx
+Route :: enum { list; stock: string; }
+
+app.nav = ui.Nav(Route).init(.list);
+app.nav.push(.stock("AAPL"));                        // app.nav.pop() goes back
+
+ui.router(*app.nav, |to: Route| -> ui.View {
+    match to { case .list: list(); case .stock: |s| stock(s); }
+})
+```
+
+A page keeps its state, each `ui.useState` in it, for as long as it is in the history: under other pages, and while the app shows something else. A finger that starts at the left edge takes the page back with it, one point for each point, and so do two fingers on the trackpad of a Mac, where the user has that turned on. Let go past 34 % of the way, or at 520 points a second, the page goes on at the speed of the finger, and otherwise it comes home. A finger can take a page that still moves. A page that has something of its own at its left edge says where a swipe starts, and the numbers are the app's to set:
+
+```sx
+ui.swipeFrom(|at: ui.Point| at.x < board.left);      // in the build of the page
+app.nav.swipe.commit = 0.5;
+app.nav.onStep = |s: ui.NavStep| { if s == .popped { save(); } };
+```
+
+`onStep` tells of a page that a finger takes (`.began`), that would go if it were let go now (`.ready`), that is out of the history (`.popped`), that left the screen (`.gone`), and that came home (`.kept`). `ready` taps the finger too, as `ui.haptic(.soft, 0.35)` does.
+
+The pages slide, and with Reduce Motion they fade in their place. A router given a look draws each page by it. `p.away` is 0 for a page in its place and 1 for one that is gone, `p.covered` is how much of it the page over it covers, and `p.above` is the route of that page. A look that moves the page below does it by `p.trails`, which is `p.covered` until a finger takes that page:
+
+```sx
+ui.router(*app.nav, page, |g: *ui.Pen, p: *ui.Place(Route)| {
+    g.fade(1.0 - p.away);
+    g.page(p, x = 40.0 * p.away);
+})
+```
+
+What else moves a page, such as the Back gesture of Android, calls `nav.grab(at, travel, ns)`, `nav.drag(at, ns)`, and `nav.commit(ns)` or `nav.cancel()`.
 
 **UI pinch** — `.onPinch` on a box follows a pinch. A view that draws itself declares a pinch region in its `render` as it declares a pan region, and its closure gets a `ui.PinchGesture`: the `phase` (`.began`, `.changed`, `.ended`, `.cancelled`), the `scale`, which is the fingers' distance over their distance where the pinch began, and the `midpoint`, halfway between them, with `step` and `by`, how much the two changed since the gesture before:
 
@@ -1009,7 +1043,7 @@ page().toasts(*app.toasts)
 
 A dialog, a sheet and a popover show while the flag is set, and closing one clears it. A dialog is 320 points wide where `width` says nothing. All but a tooltip and toasts are as tall as their content, never taller than the screen, and scroll content that is. A `.menu()` opens by a tap, Return, Space and Down, also on a finished button, and a `.contextMenu()` by a secondary click or a long press, at the pointer. SX draws both on every system. A menu item runs its action and closes the menu; the shortcut it shows runs it while the menu is open.
 
-An overlay that takes input takes it from all that is under it, which a screen reader does not read either, and Tab stays in it. It takes the focus as it opens. As it closes, the control that opened it has the focus again, or the field that the user types in. Escape closes the overlay on top, unless a field composes a word, and `root.overlays.closeTop()` does the same for the Back of a system. The overlays of a page of a `ui.navStack` wait while another page covers it.
+An overlay that takes input takes it from all that is under it, which a screen reader does not read either, and Tab stays in it. It takes the focus as it opens. As it closes, the control that opened it has the focus again, or the field that the user types in. Escape closes the overlay on top, unless a field composes a word, and `root.overlays.closeTop()` does the same for the Back of a system. The overlays of a page of a `ui.router` wait while another page covers it.
 
 `uiOverlayLook` of the context has the look of dialogs, sheets, menus and popovers: their `surface`, `border`, `corner`, `shadow` and `backdropBlur`, and the `shade` over what is under a dialog or a sheet. Without a `surface` they have that of the palette, and without a `corner` that of their kind:
 
