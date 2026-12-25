@@ -1,0 +1,158 @@
+// The desktop's side of `Host`: an SDL window, which draws with Metal on macOS
+// and with OpenGL on Linux and Windows. The build of an app that opens one
+// links SDL.
+@import "modules/std.sx";
+@import "modules/build.sx";
+@import "modules/ffi/opengl.sx";
+@import "modules/ffi/sdl3.sx";
+@import "modules/gpu/api.sx";
+@import "modules/gpu/types.sx";
+@import "modules/platform/api.sx";
+@import "modules/platform/sdl3.sx";
+@import "modules/platform/types.sx";
+@import "modules/ui/glyph_cache.sx";
+@import "modules/ui/host.sx";
+@import "modules/ui/input.sx";
+@import "modules/ui/types.sx";
+
+inline if @host.os == .macos {
+    @import "modules/ffi/objc.sx";
+    @import "modules/gpu/metal.sx";
+    @import "modules/platform/sdl_macos.sx";
+
+    // What a window draws with.
+    private SdlCanvas :: struct {
+        metal: MetalGPU = .{};
+
+        open :: (self: *SdlCanvas, plat: *SdlPlatform) -> bool =>
+            self.metal.init(SDL_Metal_GetLayer(plat.metalView), plat.pixelW, plat.pixelH);
+
+        gpu :: (self: *SdlCanvas) -> ?GPU => self.metal as GPU;
+
+        addFaces :: (self: *SdlCanvas, glyphs: *GlyphCache) -> bool => glyphs.addSystemFaces();
+
+        begin :: (self: *SdlCanvas, fc: FrameContext, clear: ClearColor) -> bool {
+            if fc.pixelW != self.metal.pixelW or fc.pixelH != self.metal.pixelH { self.metal.resize(fc.pixelW, fc.pixelH); }
+            self.metal.beginFrame(clear)
+        }
+
+        present :: (self: *SdlCanvas) { self.metal.endFrame(0.0); }
+
+        close :: (self: *SdlCanvas) { self.metal.shutdown(); }
+    }
+
+    // The application delegate that an app extends on macOS, over the one SDL
+    // sets: a message that the class of the app does not take goes to SDL's.
+    // Quitting does not come here. It closes the host.
+    MacAppDelegate :: @ObjcClass("SxMacAppDelegate", extends = NSObject) @export() {
+        sdl: ?*NSObject;
+
+        respondsToSelector :: (self: *Self, selector: *void) -> BOOL {
+            if super.respondsToSelector(selector) != 0 { return 1; }
+            sdl := self.sdl ?? return 0;
+            sdl.respondsToSelector(selector)
+        }
+
+        forwardingTargetForSelector :: (self: *Self, selector: *void) -> ?*NSObject { self.sdl }
+    }
+
+    // Makes `$delegate`, which extends `MacAppDelegate`, the delegate of the
+    // application. Call it once the host is there.
+    appkitDelegate :: ($delegate: Type) {
+        app := NSApplication.sharedApplication();
+        made := delegate.alloc().init();
+        made.sdl = app.delegate();
+        app.setDelegate(made);
+    }
+} else {
+    // The fonts of the system: of Windows, of Arch, of Fedora and of Debian.
+    private FONT_FILES : []string : .[
+        "C:/Windows/Fonts/segoeui.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ];
+
+    private SdlCanvas :: struct {
+        open :: (self: *SdlCanvas, plat: *SdlPlatform) -> bool => plat.glCtx != null;
+
+        gpu :: (self: *SdlCanvas) -> ?GPU => null;
+
+        addFaces :: (self: *SdlCanvas, glyphs: *GlyphCache) -> bool {
+            for file in FONT_FILES { if glyphs.addFace(file, SYSTEM_UI) { return true; } }
+            false
+        }
+
+        begin :: (self: *SdlCanvas, fc: FrameContext, clear: ClearColor) -> bool {
+            if fc.pixelW <= 0 or fc.pixelH <= 0 { return false; }
+            glViewport(0, 0, fc.pixelW, fc.pixelH);
+            glClearColor(clear.r, clear.g, clear.b, clear.a);
+            glClear(GL_COLOR_BUFFER_BIT);
+            true
+        }
+
+        present :: (self: *SdlCanvas) {}
+
+        close :: (self: *SdlCanvas) {}
+    }
+}
+
+// How long `wait` sleeps at most while the window shows nothing, in ms.
+private IDLE_WAIT_MS :: 16;
+
+hostSystem :: () -> HostSystem => context.allocator.make(SdlSystem{ gpa = context.allocator }) as HostSystem;
+
+private linkSdl :: () {
+    @buildOptions().addLinkFlag(if @host.os == .windows then "SDL3.lib" else "-lSDL3");
+}
+
+private SdlSystem :: struct {
+    plat: SdlPlatform = .{};
+    canvas: SdlCanvas = .{};
+    // The type of the SDL event that ends a `wait`.
+    wakeType: u32 = 0;
+    gpa: Allocator;
+}
+
+impl HostSystem for SdlSystem {
+    open :: (self: *SdlSystem, options: HostOptions) -> !HostErr {
+        @run linkSdl();
+        inline if @host.os == .macos { self.plat.gpuMode = .metal; }
+        self.plat.titleBar = options.titleBar;
+        self.plat.dragRegion = options.dragRegion;
+        size := options.size ?? Size{ width = 0.0, height = 0.0 };
+        if !self.plat.init(options.title, size.width as i32, size.height as i32) { raise .NoWindow; }
+        if !self.canvas.open(*self.plat) { raise .NoGpu; }
+        self.wakeType = SDL_RegisterEvents(1);
+    }
+
+    platform  :: (self: *SdlSystem) -> Platform => self.plat as Platform;
+    gpu       :: (self: *SdlSystem) -> ?GPU => self.canvas.gpu();
+    clipboard :: (self: *SdlSystem) -> ?Clipboard => self.plat as Clipboard;
+    addFaces  :: (self: *SdlSystem, glyphs: *GlyphCache) -> bool => self.canvas.addFaces(glyphs);
+
+    drawOnResize :: (self: *SdlSystem, draw: Closure()) { self.plat.drawOnResize(draw); }
+
+    begin   :: (self: *SdlSystem, fc: FrameContext, clear: ClearColor) -> bool => self.canvas.begin(fc, clear);
+    present :: (self: *SdlSystem) { self.canvas.present(); }
+
+    running :: (self: *SdlSystem) -> bool => self.plat.running;
+
+    wait :: (self: *SdlSystem, drew: bool) {
+        if !drew { SDL_WaitEventTimeout(null, IDLE_WAIT_MS); }
+    }
+
+    wake :: (self: *SdlSystem) {
+        event : SDL_Event = .none;
+        (*event as *void as *SDL_UserEvent).* = .{ type = self.wakeType, timestamp = 0, windowId = 0, code = 0, data1 = null, data2 = null };
+        SDL_PushEvent(*event);
+    }
+
+    windowButtons :: (self: *SdlSystem) -> ?Frame => self.plat.windowButtons();
+
+    close :: (self: *SdlSystem) {
+        self.canvas.close();
+        self.plat.shutdown();
+        self.gpa.free(self);
+    }
+}
