@@ -594,7 +594,7 @@ What the view draws and declares up to `area.end()` is in the coordinates of the
 
 ```sx
 push .{ uiAppearance = .dark } {
-    ui.Button{ label = "Play" };
+    ui.button("Play", play);
 }
 ```
 
@@ -663,10 +663,52 @@ ui.Label{ text = "Body text that wraps onto a second line", fontSize = 13.0, lin
 ui.measureText("BUY", 11.0, tracking = 0.12);
 ```
 
-**UI scaling text** — text whose size changes from frame to frame, as in a popup an animation scales, misses the glyph cache in each frame and rasterizes its glyphs again. A `ui.Mod` with `scalingText = true` draws the text it holds from the glyph bitmaps of the nearest of 16 size steps to an octave, each bitmap scaled to the text's size, so the frames of the animation find their bitmaps cached. A bitmap is scaled by about 3% at most, so the box turns it on only while the size changes:
+**UI boxes** — the dots on a view set its box: its size, what it paints and what it answers. Every builder of the library gives a `ui.View`, and every `ui.View` has them:
 
 ```sx
-ui.place(popup, ui.Mod{ scalingText = grow.isAnimating() });
+task_row :: (t: Task) -> ui.View =>
+    ui.hstack(12) {
+        status_icon(t);
+        ui.Label{ text = t.title }.wide();
+        ui.button("Pin", ||_{ id = t.id } { pin(id); });
+    }.pad(x = 12, y = 8).fill(paper, corner = 12, border = line)
+        .onTap(||_{ id = t.id } { open(id); }, says = t.title);
+```
+
+A view has one box, and each dot sets one thing of it, so the last setting wins and their order says nothing. `.box()` starts a new box around the view: `ui.button("Save", save).pad(16)` is a button with more room in it, and `ui.button("Save", save).box().pad(16)` one with room around it. A box holds its view by a pointer, so boxes nest as deep as a program needs.
+
+| Dot | What it sets |
+|---|---|
+| `.pad(8)`, `.pad(x = 12, top = 4)` | the room between the edges of the box and what it holds; a side it does not name keeps what it has |
+| `.size(width = 200, height = 40)` | the size of the whole box, its padding within; an axis it does not name keeps what it has |
+| `.wide()`, `.tall()` | as wide or as tall as there is room, which it shares with the others in its row or column that are |
+| `.maxWidth(520)` | the most the box is wide |
+| `.fill(paint, corner = 12, border = line, shadow = s)` | all the box is painted with: the paint, the corner, the border and its `borderWidth`, the shadows and the `backdropBlur` |
+| `.clip()`, `.mask(paint)`, `.scalingText()` | how what it holds shows |
+| `.opacity(0.5)` | how much of the box and what it holds shows |
+| `.says(.heading("Work"))` | what assistive technology hears for it |
+| `.onTap(act)`, `.onPress(act)`, `.onDrag(act)`, `.onPinch(act)` | what a pointer on it does |
+
+The padding lies inside the fill, and the whole box takes the pointer. What a box holds has all the room inside the padding; in a box of a set height, what is shorter than it stands in its middle. Nothing is cut without `.clip()` or `.mask()`. A view of an app's own takes the dots once a builder gives it back as a `ui.View`, or by `impl ui.Dots for Mine {}`.
+
+**UI taps, presses, drags and pinches** — a box with `.onTap` is a button. A tap anywhere on it runs the handler, and so do Return and Space while it has the focus, which Tab gives it and which a ring shows. It says `says`, or else the texts in it. On a finished button `.onTap` takes the place of the button's own handler, and the button keeps its look, its focus and its name:
+
+```sx
+save_button().onTap(|| { save_as(); });
+
+title_bar.onDrag(|d|_{ id } { move_window(id, d.by); });
+map.onPinch(|p| { camera.zoomAt(p.at, camera.zoom * p.scale); });
+window(w).onPress(||_{ id = w.id } { bring_to_front(id); });
+```
+
+`.onDrag` follows a pointer from the time it leaves its place, or leaves it one way with `way = .horizontal`. It gets a `ui.Drag`: the `phase` (`.began`, `.changed`, `.ended`, `.cancelled`), `by`, how far the pointer went since the step before, its `speed` in points a second, and `at`, where it is. `.onPinch` gets a `ui.Pinch`: `scale`, how many times further apart the fingers are than at the step before, `at`, halfway between them, and `by`, how far that point went. Each step is a change, so a handler keeps nothing between them. Lengths are in the points of the box, and `at` starts at its top left corner.
+
+`.onPress` runs as the pointer goes down. The box is no button: it takes no focus and says nothing. It keeps the pointer from what lies under it, so a drag, a pinch or a turn of the wheel on a window moves nothing behind the window; the boxes around it still get them. A view in a box that takes the pointer itself comes first: a button in a row that takes taps, or in a window that takes presses, gets its own tap, and the box around it gets none.
+
+**UI scaling text** — text whose size changes from frame to frame, as in a popup an animation scales, misses the glyph cache in each frame and rasterizes its glyphs again. A box with `.scalingText()` draws the text it holds from the glyph bitmaps of the nearest of 16 size steps to an octave, each bitmap scaled to the text's size, so the frames of the animation find their bitmaps cached. A bitmap is scaled by about 3% at most, so the box turns it on only while the size changes:
+
+```sx
+popup.scalingText(grow.isAnimating());
 ```
 
 Code that draws on a render context sets `rc.scalingText` while it adds such text.
@@ -747,39 +789,32 @@ renderer.draw(*scene, camera, w, h);
 if hit := scene.pick(camera, touch.x, touch.y, w, h, 6.0) { select(hit.kind, hit.index); }
 ```
 
-**UI shadows** — a box casts a `ui.Shadow`: an `offset`, a `blur` radius, a `spread` and a `color`, each read as CSS reads them in `box-shadow`. A box's `shadow` falls around it and does not show through it; its `insetShadow` falls inside its edge, over its fill and inside its border. A `ui.Mod`, a `Rect` and a `Button` take both, and a `Mod` casts them whether or not it has a background:
+**UI shadows** — a box casts a `ui.Shadow`: an `offset`, a `blur` radius, a `spread` and a `color`, each read as CSS reads them in `box-shadow`. A box's `shadow` falls around it and does not show through it; its `insetShadow` falls inside its edge, over its fill and inside its border. `.fill` takes both, and the box casts them with or without a paint:
 
 ```sx
-ui.place(tabs, ui.Mod{
-    bg = SURFACE,
-    corner = 22.0,
-    shadow = ui.Shadow{ offset = .{ x = 0.0, y = 12.0 }, blur = 30.0, color = ui.Color.rgba(0, 0, 0, 153) },
-});
+tabs.fill(SURFACE, corner = 22,
+    shadow = ui.Shadow{ offset = .{ x = 0.0, y = 12.0 }, blur = 30.0, color = ui.Color.rgba(0, 0, 0, 153) });
 ```
 
 Code that draws on a render context casts them with `rc.addShadow(frame, radius, shadow)` and `rc.addInsetShadow(frame, radius, shadow)`.
 
-**UI backdrop blur** — a box blurs what the frame has drawn under it. Its `backdropBlur` is the deviation of a Gaussian, the length CSS reads in `backdrop-filter: blur()`. The blur fills the box inside its corners, under the box's shadow and fill, so a translucent `bg` tints the blurred content and what the box holds draws sharp over it. A `ui.Mod`, a `Rect` and a `Button` take it:
+**UI backdrop blur** — a box blurs what the frame has drawn under it. Its `backdropBlur` is the deviation of a Gaussian, the length CSS reads in `backdrop-filter: blur()`. The blur fills the box inside its corners, under the box's shadow and fill, so a translucent paint tints the blurred content and what the box holds draws sharp over it:
 
 ```sx
-ui.place(tabs, ui.Mod{
-    bg = ui.Color.rgba(24, 24, 28, 189),
-    corner = 22.0,
-    backdropBlur = 18.0,
-});
+tabs.fill(ui.Color.rgba(24, 24, 28, 189), corner = 22, backdropBlur = 18);
 ```
 
 Code that draws on a render context blurs with `rc.addBackdropBlur(frame, radius, blur)`.
 
-**UI clips** — a `ui.Mod` with `clip = true` shows what it holds inside its box only, the box's corners rounded by its `corner`:
+**UI clips** — a box with `.clip()` shows what it holds inside itself only, its corners rounded by the `corner` of its fill:
 
 ```sx
-ui.place(photo, ui.Mod{ corner = 22.0, clip = true });
+photo.fill(corner = 22).clip();
 ```
 
 Code that draws on a render context clips with `rc.pushClip(frame, radius)`, which cuts what is drawn until its `rc.popClip()`. A clip inside another cuts to both. A region for a tap, focus, scroll or pan declared inside a clip is bounded by the clip's `frame`, corners included.
 
-**UI masks** — a `ui.Mod` with a `mask` shows what it holds through the alpha of that paint laid over its box, as CSS's `mask-image` does: whole where the paint is opaque, gone where it is clear. The paint is a `Paint` as a fill takes, so a gradient from opaque to clear fades the content out along an edge, and a colour's alpha is one opacity for all of it. The box's own `bg`, border and shadows are not masked. Rows that fade out over the last fifth of their box:
+**UI masks** — a box with a `.mask(paint)` shows what it holds through the alpha of that paint laid over the box, as CSS's `mask-image` does: whole where the paint is opaque, gone where it is clear. The paint is a `Paint` as a fill takes, so a gradient from opaque to clear fades the content out along an edge, and a colour's alpha is one opacity for all of it. The fill of the box itself, its border and its shadows are not masked. Rows that fade out over the last fifth of their box:
 
 ```sx
 FADE :: ui.LinearGradient{
@@ -790,7 +825,7 @@ FADE :: ui.LinearGradient{
         .{ at = 1.0, color = .{ r = 0, g = 0, b = 0, a = 0 } },
     ],
 };
-ui.place(rows, ui.Mod{ mask = FADE });
+rows.mask(FADE);
 ```
 
 Code that draws on a render context masks with `rc.pushMask(box, paint)`, which masks what is drawn until its `rc.popMask()`. What is drawn shows as one picture: where two things overlap, the one under shows no more than it would with no mask. A mask is also the clip to its `box`, for what is drawn and for the regions declared inside it.
@@ -819,7 +854,7 @@ ui.codeField(*code);                     // a cell per scalar the session's limi
 
 A slider declares a `.horizontal` pan region, and a nav stack's back strip a `.right` one: a pointer that leaves the slop goes to the top pan region under its down point whose `PanDirection` it moved in, more along that way than across it, so a drag down a slider in a list scrolls the list. A code field's session is made with its length, `ui.TextInputSession.init(*queue, 6)`: a session with a `limit` keeps the leading scalars an insert has room for, whether the text comes through the queue or from the platform's own text input. The field asks for a number pad (`KeyboardType.number`) and for the code a message brought (`TextContentType.oneTimeCode`). A text field asks for the letters its keyboard capitalizes and for whether it corrects apart from the keyboard's layout: `ui.textField(*ticker, capitals = .all, correction = false)` is the letter keyboard with every letter a capital and nothing corrected. A field that sets neither is capitalized by sentence and corrected when it holds prose, and neither when it is secure, an email, a number, a username, a password or a one-time code.
 
-**UI pinch** — a view declares a pinch region in its `render` as it declares a pan region, and its closure gets a `ui.PinchGesture`: the `phase` (`.began`, `.changed`, `.ended`, `.cancelled`), the `scale`, which is the fingers' distance over their distance where the pinch began, and the `midpoint`, halfway between them:
+**UI pinch** — `.onPinch` on a box follows a pinch. A view that draws itself declares a pinch region in its `render` as it declares a pan region, and its closure gets a `ui.PinchGesture`: the `phase` (`.began`, `.changed`, `.ended`, `.cancelled`), the `scale`, which is the fingers' distance over their distance where the pinch began, and the `midpoint`, halfway between them, with `step` and `by`, how much the two changed since the gesture before:
 
 ```sx
 rc.pinchRegion(id.value, frame, mem.closure(|g: *ui.PinchGesture|_{ chart } {
@@ -834,7 +869,7 @@ A finger that goes down in a pinch region while another finger lies in it makes 
 ```sx
 target := ui.elementId();
 fill := if ui.isDropTargeted(target) then ui.palette().accent else ui.palette().surface;
-ui.dropTarget(ui.place(ui.Label{ text = "Done" }, ui.Mod{ bg = fill }),
+ui.dropTarget(ui.Label{ text = "Done" }.fill(fill),
     mem.closure(|d: *ui.Drop| { board.move(d.items) }), id = target);
 ```
 
@@ -865,8 +900,13 @@ On an `AndroidPlatform`, the file picker is `ACTION_OPEN_DOCUMENT`, and `pickPho
 **Dictation** — on a `Platform`, on iOS, Android and macOS. `dictate(session)` dictates what the user says into the `TextInputSession` of a text field or an editor, through the system speech recognition and the microphone:
 
 ```sx
+<<<<<<< HEAD
 button("Dictate", mem.closure(|| { platform.dictate(draft) catch { note.say("This host does not dictate."); }; }));
 button("Stop", mem.closure(|| { platform.stopDictation(); }));
+=======
+ui.button("Dictate", || { plat.dictate(draft); });
+ui.button("Stop", || { plat.stopDictation(); });
+>>>>>>> 801eda2ba (Give each view one box that dots set)
 ```
 
 The first dictation asks the user to let the app recognize speech and hear the microphone, with the reasons the build gives in `@BuildOptions.speechRecognitionUsage` and `microphoneUsage`, which the Info.plist states. An app that asks without them is stopped. While the microphone hears, each transcription shows as the session's marked run, and the final one is committed at the caret. A space separates the dictated text from the text on each side where neither has one. `stopDictation()` stops the microphone, and the last words land when the recognizer gives its final text. `cancelDictation()` ends the dictation at once and keeps the text that shows. A keyboard edit of the session ends the dictation first, with what it heard, and the microphone stops as `stopDictation()` stops it when the system shows none of the app: as the UIKit scene enters the background, or as the Android Activity stops. Each dictation ends with one `PlatformEvent.dictationEnded`: `.done`, `.denied`, `.unavailable` where the user's language has no recognizer now or the device has no microphone, or `.failed` with the reason of the system. The session stays until then.
@@ -890,19 +930,23 @@ id := ui.elementId();
 fill := if ui.isPressed(id) then ui.Color.rgba(255, 255, 255, 40)
     else if ui.isHovered(id) then ui.Color.rgba(255, 255, 255, 20)
     else ui.COLOR_TRANSPARENT;
-ui.Tappable(ui.Rect){ child = ui.Rect{ fill = fill, height = 28.0 }, id = id, onTap = open };
+row(name).fill(fill).onTap(open, id = id);
 ```
 
 A mouse hovers the top hit region where its latest event put it, pressed or not, so a button inside a row takes the hover from the row, and a release leaves the hover where the button came up; a touch hovers nothing. The region is found again in each frame that commits, so rows that scroll under a mouse at rest light in turn. The SDL platform reports motion with no button down as `.pointerHover` and the mouse leaving the window as `.pointerLeave`, after which nothing is hovered, and an app pushes both to its root's queue with a batch's other `.input` events.
 
-**What a UI view says** — a component says what it is to assistive technology with its `says`, a `ui.Spoken`: `.silent` (it takes taps and is no element), `.text`, `.heading`, `.button`, `.image`, `.toggle`, `.choice`, `.field`, or `.by(closure)`, a label worked out only while something reads the screen. `ui.tappable` takes it, and a component declares it in its own `render` with `rc.say(frame, what, hit)`, beside the region it declares:
+**What a UI view says** — a component says what it is to assistive technology with its `says`, a `ui.Spoken`: `.silent` (it takes taps and is no element), `.text`, `.heading`, `.button`, `.image`, `.toggle`, `.choice`, `.field`, or `.by(closure)`, a label worked out only while something reads the screen. A box takes it with `.says`, and as a button by the `says` of `.onTap`:
 
 ```sx
-ui.tappable(backIcon, onBack, says = .button("Back"));
-ui.tappable(stockRow, open, says = .by(mem.closure(||_{ stock } -> ui.Spoken {
+ui.Label{ text = "Work", fontSize = 27.0 }.says(.heading("Work"));
+back_icon().onTap(go_back, says = "Back");
+stock_row(stock).onTap(open).says(.by(mem.closure(||_{ stock } -> ui.Spoken {
     .button(format("{}, {}", stock.symbol, stock.price))
 })));
+ui.toggle(*settings.sound).says(.toggle(.{ label = "Sound", on = settings.sound }));
 ```
+
+A box that says something, or takes taps, says it for all in it that only reads: a row is one button, and not a button and three texts. What acts in it stays an element of its own. A box that takes no taps and says what a control is, as the last one does, names the control it holds. A view with a `render` of its own declares what it says with `rc.say(frame, what, hit)`, beside the region it declares.
 
 While `ui.UiRoot.speaking` is set, which the app hands on as it does `reduceMotion`, the committed snapshot's `spokenList` holds a `SpokenRegion { frame, what, hit }` per declaration, in declaration order and bounded by the clip; with it unset the list is empty and `say` does nothing. An element that acts carries its hit region's id in `hit`, and `snapshot.activate(id)` runs the tap handler the committed snapshot holds for that id. `snapshot.unsaid()` lists the hit regions with a tap handler whose id no spoken region carries. A host hands assistive technology's requests to the root's queue: `InputEvent.activate` runs the tap handler of the hit region it names, and `InputEvent.page` reaches the scroll region under its position as a `ScrollInput` of the phase `.page`, which moves the content by its `delta`, in points. `snapshot.spokenScreen()` is what a host publishes: the spoken, focus and scroll regions of the frame. The platform modules that speak read it through `modules/ui/spoken.sx`. `spokenRead(screen, r)` answers what a host reads of the region `r`: its kind, its label, a switch's state or whether a choice is chosen, and for a field whether it is secure and the text of its session. A secure field and an empty field read no text. `spokenScrollUnder(screen, p)` answers the top scroll region under `p`, which a page from there moves. `spokenKeeps` tells which element of the last publication each region of a new one is. A region that acts is the element of its hit region. A region that only reads is the element of the same kind and label, else the element at its own place in the list when that element only reads and is of its kind.
 

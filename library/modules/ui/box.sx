@@ -1,0 +1,425 @@
+// The box of a view: its size, what it paints, and what it answers.
+//
+// Each dot sets one thing of the box of a view and gives the view back:
+//
+//     card().pad(8).fill(paper, corner = 12, border = line).onTap(||_{ id } { open(id); }, says = title)
+//
+// A view has one box. A dot on a view that has none makes it, and every dot
+// after it sets the same box, in any order: the last setting wins. `.box()`
+// makes a new box around a view, so that `ui.button("Save", save).box().pad(8)`
+// puts room around a button, where `.pad(8)` alone sets the button's own
+// padding.
+//
+// From the outside in, a box is its size, its fill, its padding and what it
+// holds. The padding lies inside the fill, the size holds the padding, and the
+// whole box takes the pointer. What a box holds can draw past it: only a box
+// with `.clip()` or `.mask()` cuts.
+//
+// The dots are the default bodies of `Dots`. Every `View` has them. A view of
+// an app's own has them once it is a `View`, which a builder makes it, or by
+// `impl ui.Dots for Mine {}`.
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/math.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/render.sx";
+@import "modules/ui/input.sx";
+@import "modules/ui/view.sx";
+@import "modules/ui/identity.sx";
+@import "modules/ui/focus.sx";
+@import "modules/ui/wire.sx";
+@import "modules/ui/environment.sx";
+
+// The ring of a box that has the focus: how wide it is, around the box.
+private FOCUS_RING :: 2.0;
+
+// A step of a drag on a box. `by` is how far the pointer went since the step
+// before, so that a handler moves what it drags by it and keeps nothing, and
+// the first step holds the travel that made it a drag. `speed` is in points a
+// second, and a release after a rest has none. `at` is where the pointer is.
+// All are in the points of the box, and `at` starts at its top left corner.
+Drag :: struct {
+    phase: PanPhase;
+    by: Point = .{ x = 0.0, y = 0.0 };
+    speed: Point = .{ x = 0.0, y = 0.0 };
+    at: Point = .{ x = 0.0, y = 0.0 };
+}
+
+// A step of a pinch on a box. `scale` is how many times further apart the
+// fingers are than at the step before, so that a handler multiplies its zoom
+// by it and keeps nothing. `at` lies halfway between them, or where the
+// pointer stands for a trackpad's pinch, and `by` is how far it went since the
+// step before. They are in the points of the box, and `at` starts at its top
+// left corner.
+Pinch :: struct {
+    phase: PinchPhase;
+    scale: f32 = 1.0;
+    at: Point = .{ x = 0.0, y = 0.0 };
+    by: Point = .{ x = 0.0, y = 0.0 };
+}
+
+// How long a box is along one axis.
+private Extent :: enum {
+    // As long as what it holds with its padding.
+    own;
+    // This long, its padding within it.
+    fixed: f32;
+    // As long as there is room, and no shorter than what it holds.
+    whole;
+}
+
+// What a box is offered along an axis, of the room `room` for it.
+private offered :: (extent: Extent, room: ?f32) -> ?f32 {
+    match extent {
+        case .fixed: |x| x;
+        else: room;
+    }
+}
+
+// How long a box is, offered `room`, where what it holds comes to `own`.
+private taken :: (extent: Extent, room: ?f32, own: f32) -> f32 {
+    match extent {
+        case .own: own;
+        case .fixed: |x| x;
+        case .whole: math.max(room ?? own, own);
+    }
+}
+
+// What a box paints around, under and over what it holds.
+private Look :: struct {
+    paint: ?Paint = null;
+    corner: f32 = 0.0;
+    border: ?Stroke = null;
+    shadow: ?Shadow = null;
+    insetShadow: ?Shadow = null;
+    backdropBlur: f32 = 0.0;
+    opacity: f32 = 1.0;
+    clip: bool = false;
+    mask: ?Paint = null;
+    scalingText: bool = false;
+}
+
+// What a box answers, all through the one id.
+private Answers :: struct {
+    id: ElementId;
+    onTap: ?Closure() = null;
+    ring: Color = palette().accent;
+    onPress: ?Closure() = null;
+    onDrag: ?Closure(Drag) = null;
+    dragWay: PanDirection = .any;
+    onPinch: ?Closure(Pinch) = null;
+
+    // The regions of the box `box`.
+    declare :: (self: *Answers, rc: *RenderContext, box: Frame) {
+        id := self.id.value;
+        origin := box.origin;
+        if self.onTap != null or self.onPress != null { rc.hitRegion(id, box, null, self.onTap, self.onPress); }
+        if act := self.onDrag {
+            rc.panRegion(id, box, self.dragWay, mem.closure(|g: *PanGesture|_{ act, origin } {
+                act(Drag{ phase = g.phase, by = g.by, speed = g.velocity, at = g.at.sub(origin) });
+            }));
+        }
+        if act := self.onPinch {
+            rc.pinchRegion(id, box, mem.closure(|g: *PinchGesture|_{ act, origin } {
+                act(Pinch{ phase = g.phase, scale = g.step, at = g.midpoint.sub(origin), by = g.by });
+            }));
+        }
+        if act := self.onTap {
+            rc.focusRegion(id, box, mem.closure(|e: *KeyEvent|_{ act } {
+                if !e.repeat and (e.logical == .enter or e.logical == .space) { act(); }
+            }));
+        }
+    }
+}
+
+// Where a box and what it holds are.
+private BoxFrames :: struct {
+    box: Frame;
+    held: Frame;
+}
+
+// A copy of a box is a box of its own: a dot changes no part that another copy
+// holds, but makes the part again.
+Box :: @OpenVariant(View) {
+    child: *View;
+    padding: EdgeInsets = .{};
+    width: Extent = .own;
+    height: Extent = .own;
+    most: ?f32 = null;
+    look: ?*Look = null;
+    answers: ?*Answers = null;
+    spoken: ?*Spoken = null;
+
+    // The offer to what it holds, of a box this long; no end stays no end.
+    inner :: (self: *Box, width: ?f32, height: ?f32) -> ProposedSize {
+        p := ProposedSize.flexible();
+        if w := width { p.width = math.max(w - self.padding.horizontal(), 0.0); }
+        if h := height { p.height = math.max(h - self.padding.vertical(), 0.0); }
+        p
+    }
+
+    capped :: (self: *Box, width: f32) -> f32 {
+        if m := self.most { return math.min(width, m); }
+        width
+    }
+
+    fit :: (self: *Box, proposal: ProposedSize) -> Size {
+        width := offered(self.width, proposal.width);
+        height := offered(self.height, proposal.height);
+        if w := width { width = self.capped(w); }
+        held := self.child.fit(self.inner(width, height));
+        if m := self.most {
+            if width == null and held.width + self.padding.horizontal() > m {
+                width = m;
+                held = self.child.fit(self.inner(width, height));
+            }
+        }
+        Size{
+            width = self.capped(taken(self.width, width, held.width + self.padding.horizontal())),
+            height = taken(self.height, height, held.height + self.padding.vertical()),
+        }
+    }
+
+    // A box stands in the middle of a frame it does not fill. What it holds
+    // has all the room inside the padding, but that what is shorter than a
+    // box of a set height stands in the middle of it.
+    frames :: (self: *Box, bounds: Frame) -> BoxFrames {
+        w := self.capped(offered(self.width, bounds.size.width) ?? bounds.size.width);
+        h := offered(self.height, bounds.size.height) ?? bounds.size.height;
+        box := Frame.make(bounds.midX() - w * 0.5, bounds.midY() - h * 0.5, w, h);
+        held := Frame.make(
+            box.origin.x + self.padding.left,
+            box.origin.y + self.padding.top,
+            math.max(w - self.padding.horizontal(), 0.0),
+            math.max(h - self.padding.vertical(), 0.0),
+        );
+        match self.height {
+            case .fixed: |_| {
+                own := self.child.fit(ProposedSize.fixed(held.size.width, held.size.height)).height;
+                if own < held.size.height { held = Frame.make(held.origin.x, held.midY() - own * 0.5, held.size.width, own); }
+            }
+            else: {}
+        }
+        BoxFrames{ box = box, held = held }
+    }
+
+    layout :: (self: *Box, bounds: Frame) {
+        self.child.layout(self.frames(bounds).held);
+    }
+
+    render :: (self: *Box, rc: *RenderContext, frame: Frame) {
+        f := self.frames(frame);
+        look := if l := self.look { l.* } else { Look{} };
+        opacity := rc.opacity;
+        if look.opacity < 1.0 { rc.pushOpacity(look.opacity); }
+        paintBox(rc, f.box, look.paint, look.corner, look.border, look.shadow, look.insetShadow, look.backdropBlur);
+
+        // The regions of the box are declared before what it holds draws, so
+        // the regions in it win the points they cover.
+        from := rc.regionCounts();
+        if a := self.answers { a.declare(rc, f.box); }
+        to := rc.regionCounts();
+
+        if look.clip { rc.pushClip(f.box, look.corner); }
+        if m := look.mask { rc.pushMask(f.box, m); }
+        scaling := rc.scalingText;
+        if look.scalingText { rc.scalingText = true; }
+        self.child.render(rc, f.held);
+        rc.scalingText = scaling;
+        if look.mask != null { rc.popMask(); }
+        if look.clip { rc.popClip(); }
+
+        rc.endRegions(from, to);
+        tapped : ?u64 = null;
+        if a := self.answers {
+            if a.onTap != null {
+                tapped = a.id.value;
+                if isFocused(a.id) {
+                    rc.addStrokedRect(f.box.expand(FOCUS_RING), COLOR_TRANSPARENT, a.ring, FOCUS_RING, look.corner + FOCUS_RING);
+                }
+            }
+        }
+        rc.sayFor(to, f.box, self.spoken, tapped);
+        if look.opacity < 1.0 { rc.popOpacity(opacity); }
+    }
+}
+
+// The box of `v`, or a new one around it where it has none.
+private boxOf :: (v: View) -> Box {
+    if b := v as? Box { return b; }
+    Box{ child = context.allocator.make(v) }
+}
+
+// The dots change a copy of a box, and a part behind a pointer is another
+// copy's too until it is made again.
+private newLook :: (b: *Box) -> *Look {
+    look := context.allocator.make(Look{});
+    if was := b.look { look.* = was.*; }
+    b.look = look;
+    look
+}
+
+// The first dot that answers a pointer names the id: `id`, or one of the site
+// it is written at. A later one keeps it, so that what a finished button drew
+// by its id still holds, unless it brings an `id` of its own.
+private newAnswers :: (b: *Box, id: ?ElementId, site: SiteId) -> *Answers {
+    answers := if was := b.answers {
+        context.allocator.make(was.*)
+    } else {
+        context.allocator.make(Answers{ id = id ?? elementId(site) })
+    };
+    if i := id { answers.id = i; }
+    b.answers = answers;
+    answers
+}
+
+Dots :: constraint {
+    // Room between the edges of the box and what it holds. A side it does not
+    // name keeps what it has. `all` is every side, `x` the left and the right
+    // and `y` the top and the bottom, and a side named by itself wins.
+    pad :: (self: Self, all: ?f32 = null, x: ?f32 = null, y: ?f32 = null, top: ?f32 = null, left: ?f32 = null, bottom: ?f32 = null, right: ?f32 = null) -> View {
+        b := boxOf(self);
+        p := b.padding;
+        b.padding = EdgeInsets{
+            top = top ?? y ?? all ?? p.top,
+            left = left ?? x ?? all ?? p.left,
+            bottom = bottom ?? y ?? all ?? p.bottom,
+            right = right ?? x ?? all ?? p.right,
+        };
+        b
+    }
+
+    // The size of the whole box, its padding within. An axis it does not name
+    // keeps what it has. What is shorter than the set height stands in its
+    // middle.
+    size :: (self: Self, width: ?f32 = null, height: ?f32 = null) -> View {
+        b := boxOf(self);
+        if w := width { b.width = .fixed(w); }
+        if h := height { b.height = .fixed(h); }
+        b
+    }
+
+    // The box is no wider than `most`.
+    maxWidth :: (self: Self, most: f32) -> View {
+        b := boxOf(self);
+        b.most = most;
+        b
+    }
+
+    // The box is as wide as there is room, and shares a row with the others
+    // that are.
+    wide :: (self: Self) -> View {
+        b := boxOf(self);
+        b.width = .whole;
+        b
+    }
+
+    // The box is as tall as there is room, and shares a column with the others
+    // that are.
+    tall :: (self: Self) -> View {
+        b := boxOf(self);
+        b.height = .whole;
+        b
+    }
+
+    // What the box is painted with, all of it at once: `paint` in its corners,
+    // a border on its edge, the shadow it casts and the one inside it, and how
+    // much it blurs what is under it.
+    fill :: (self: Self, paint: ?Paint = null, corner: f32 = 0.0, border: ?Paint = null, borderWidth: f32 = 1.0, shadow: ?Shadow = null, insetShadow: ?Shadow = null, backdropBlur: f32 = 0.0) -> View {
+        b := boxOf(self);
+        look := newLook(*b);
+        look.paint = paint;
+        look.corner = corner;
+        look.border = null;
+        if c := border { look.border = Stroke{ color = c, width = borderWidth }; }
+        look.shadow = shadow;
+        look.insetShadow = insetShadow;
+        look.backdropBlur = backdropBlur;
+        b
+    }
+
+    // What the box holds shows inside the box and its corners only.
+    clip :: (self: Self, on: bool = true) -> View {
+        b := boxOf(self);
+        newLook(*b).clip = on;
+        b
+    }
+
+    // The box and all it holds draw at `alpha`, from 0 to 1.
+    opacity :: (self: Self, alpha: f32) -> View {
+        b := boxOf(self);
+        newLook(*b).opacity = alpha;
+        b
+    }
+
+    // What the box holds shows through the alpha of `paint` laid over the box,
+    // and inside the box only.
+    mask :: (self: Self, paint: ?Paint) -> View {
+        b := boxOf(self);
+        newLook(*b).mask = paint;
+        b
+    }
+
+    // The text in the box changes size from frame to frame, as while an
+    // animation scales it: it draws as `RenderContext.scalingText` draws.
+    scalingText :: (self: Self, on: bool = true) -> View {
+        b := boxOf(self);
+        newLook(*b).scalingText = on;
+        b
+    }
+
+    // What assistive technology hears for the box, and for all in it that only
+    // reads. A button, a link, a toggle, a choice or a field on a box that takes
+    // no taps is the one control in it. With null the box has nothing of its
+    // own to say.
+    says :: (self: Self, what: ?Spoken) -> View {
+        b := boxOf(self);
+        b.spoken = null;
+        if w := what { b.spoken = context.allocator.make(w); }
+        b
+    }
+
+    // The box is a button: a tap anywhere on it runs `act`, and so do Return
+    // and Space while it has the focus. It says `says`, else what it said
+    // before, else the texts it holds. On a finished button `act` takes the
+    // place of the button's own.
+    onTap :: (self: Self, act: $F/() -> void, says: ?string = null, id: ?ElementId = null, site: SiteId = siteOf(@caller)) -> View {
+        b := boxOf(self);
+        newAnswers(*b, id, site).onTap = mem.closure(act);
+        if s := says { b.spoken = context.allocator.make(Spoken.button(s)); }
+        b
+    }
+
+    // `act` runs as a pointer goes down on the box, but not on a view in it
+    // that takes the pointer itself. The box is no button, and a pointer on it
+    // reaches nothing that lies under it but the boxes around it.
+    onPress :: (self: Self, act: $F/() -> void, id: ?ElementId = null, site: SiteId = siteOf(@caller)) -> View {
+        b := boxOf(self);
+        newAnswers(*b, id, site).onPress = mem.closure(act);
+        b
+    }
+
+    // `act` follows a pointer that goes down on the box and leaves its place,
+    // or leaves it `way`.
+    onDrag :: (self: Self, act: $F/(Drag) -> void, way: PanDirection = .any, id: ?ElementId = null, site: SiteId = siteOf(@caller)) -> View {
+        b := boxOf(self);
+        a := newAnswers(*b, id, site);
+        a.onDrag = mem.closure(act);
+        a.dragWay = way;
+        b
+    }
+
+    // `act` follows two fingers on the box, or a trackpad's pinch over it.
+    onPinch :: (self: Self, act: $F/(Pinch) -> void, id: ?ElementId = null, site: SiteId = siteOf(@caller)) -> View {
+        b := boxOf(self);
+        newAnswers(*b, id, site).onPinch = mem.closure(act);
+        b
+    }
+
+    // A new box around the view, for the dots that follow.
+    box :: (self: Self) -> View {
+        Box{ child = context.allocator.make(self as View) }
+    }
+}
+
+impl Dots for View {}
