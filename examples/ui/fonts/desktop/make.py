@@ -64,19 +64,27 @@ def png(side, rgba):
 
 LATIN = [ord(c) for c in " Aacdkost"]
 
-# A font of colour layers: the glyph cache draws none of its glyphs.
-layers = builder("SX Layers", "Regular", 400, LATIN, 400, 600)
+# A font of colour layers: the glyph cache draws none of its glyphs. It holds
+# each code point of SX Ranged Mono, SX Fallback and SX Emoji.
+layers = builder("SX Layers", "Regular", 400, LATIN + [0x2764, 0x4E2D, 0x1F600], 400, 600)
 layers.setupCOLR({"u0041": [("u0061", 0)]})
 layers.setupCPAL([[(1.0, 0.0, 0.0, 1.0)]])
 save(layers, "layers.ttf")
 
-# A monospace font of the weights 400 to 700 with no named instance: at 700
-# its boxes are 200 units wider.
-ranged = builder("SX Ranged Mono", "Regular", 400, LATIN, 200, 600, mono=True)
-ranged.setupFvar([("wght", 400, 400, 700, "Weight")], [])
-wider = [(0, 0), (0, 0), (200, 0), (200, 0), (0, 0), (0, 0), (0, 0), (0, 0)]
-ranged.setupGvar({"u%04X" % cp: [TupleVariation({"wght": (0.0, 1.0, 1.0)}, wider)] for cp in LATIN if cp != 0x20})
-save(ranged, "ranged-mono.ttf")
+
+def ranged(family, codepoints, low, high, mono=False):
+    """A font of the weights `low` to `high` with no named instance: at `high` its boxes are 200 units wider."""
+    b = builder(family, "Regular", 400, codepoints, 200, 600, mono=mono)
+    b.setupFvar([("wght", low, 400, high, "Weight")], [])
+    wider = [(0, 0), (0, 0), (200, 0), (200, 0), (0, 0), (0, 0), (0, 0), (0, 0)]
+    b.setupGvar({"u%04X" % cp: [TupleVariation({"wght": (0.0, 1.0, 1.0)}, wider)] for cp in codepoints if cp != 0x20})
+    return b
+
+
+save(ranged("SX Ranged Mono", LATIN, 400, 700, mono=True), "ranged-mono.ttf")
+
+# A fallback that has no bold weight, which holds U+6587.
+save(ranged("SX Ranged Fallback", [0x6587], 300, 500), "ranged-fallback.ttf")
 
 # A fallback of two weights, which holds U+4E2D, and U+1F600 as an outline.
 for style, weight, advance in (("Regular", 400, 1000), ("Bold", 700, 1100)):

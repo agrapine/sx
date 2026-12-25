@@ -110,6 +110,7 @@ linuxFonts :: scope {
     private FC_WEIGHT :: "weight";
     private FC_SLANT :: "slant";
     private FC_COLOR :: "color";
+    private FC_CHARSET :: "charset";
     private FC_EMBOLDEN :: "embolden";
     private FC_FONT_VARIATIONS :: "fontvariations";
     private FC_VARIABLE :: "variable";
@@ -142,6 +143,11 @@ linuxFonts :: scope {
         sort: (config: ?*void, pattern: *void, trim: i32, coverage: ?*void, result: *i32) -> ?*FcFontSet @abi(.c);
         prepare: (config: ?*void, pattern: *void, font: *void) -> ?*void @abi(.c);
         destroySet: (set: *FcFontSet) -> void @abi(.c);
+        getCharSet: (pattern: *void, object: [*:0]u8, n: i32, value: **void) -> i32 @abi(.c);
+        createCharSet: () -> *void @abi(.c);
+        destroyCharSet: (charset: *void) -> void @abi(.c);
+        isSubset: (charset: *void, of: *void) -> i32 @abi(.c);
+        merge: (into: *void, charset: *void, changed: ?*i32) -> i32 @abi(.c);
         weightFromOpenType: (weight: f64) -> f64 @abi(.c);
         weightToOpenType: (weight: f64) -> f64 @abi(.c);
     }
@@ -173,6 +179,11 @@ linuxFonts :: scope {
             sort = (c.dlsym(lib, "FcFontSort") ?? return null) as (?*void, *void, i32, ?*void, *i32) -> ?*FcFontSet @abi(.c),
             prepare = (c.dlsym(lib, "FcFontRenderPrepare") ?? return null) as (?*void, *void, *void) -> ?*void @abi(.c),
             destroySet = (c.dlsym(lib, "FcFontSetDestroy") ?? return null) as (*FcFontSet) -> void @abi(.c),
+            getCharSet = (c.dlsym(lib, "FcPatternGetCharSet") ?? return null) as (*void, [*:0]u8, i32, **void) -> i32 @abi(.c),
+            createCharSet = (c.dlsym(lib, "FcCharSetCreate") ?? return null) as () -> *void @abi(.c),
+            destroyCharSet = (c.dlsym(lib, "FcCharSetDestroy") ?? return null) as (*void) -> void @abi(.c),
+            isSubset = (c.dlsym(lib, "FcCharSetIsSubset") ?? return null) as (*void, *void) -> i32 @abi(.c),
+            merge = (c.dlsym(lib, "FcCharSetMerge") ?? return null) as (*void, *void, ?*i32) -> i32 @abi(.c),
             weightFromOpenType = (c.dlsym(lib, "FcWeightFromOpenTypeDouble") ?? return null) as (f64) -> f64 @abi(.c),
             weightToOpenType = (c.dlsym(lib, "FcWeightToOpenTypeDouble") ?? return null) as (f64) -> f64 @abi(.c),
         };
@@ -245,8 +256,8 @@ linuxFonts :: scope {
         // The fonts that text of `weight` and `italic` in the interface
         // font, or in the monospace font, falls back to, the preferred one
         // first: those of colour glyphs as the family `emoji` orders them,
-        // then the others. A font that adds no code point to the ones before
-        // it is left out.
+        // then the others. A font that the cache does not draw, or that adds
+        // no code point to the ones of its kind before it, is left out.
         fallbacks :: (self: *Desktop, monospace: bool, weight: i64, italic: bool) -> List(Found) {
             into := List(Found){};
             self.sorted(GENERIC_EMOJI, weight, italic, true, *into);
@@ -258,13 +269,26 @@ linuxFonts :: scope {
             pattern := self.pattern(families, weight, italic);
             defer self.fc.destroyPattern(pattern);
             result : i32 = 0;
-            set := self.fc.sort(null, pattern, 1, null, *result) ?? return;
+            // The trim of fontconfig would leave out a font for one that the
+            // loop passes over.
+            set := self.fc.sort(null, pattern, 0, null, *result) ?? return;
             defer self.fc.destroySet(set);
+            covered := self.fc.createCharSet();
+            defer self.fc.destroyCharSet(covered);
+            files := AndroidSystem{};
             for i in 0..set.count {
                 font := set.fonts[i];
                 if self.flag(font, FC_COLOR) != color { continue; }
+                charset : *void = ---;
+                if self.fc.getCharSet(font, FC_CHARSET, 0, *charset) != FC_RESULT_MATCH { continue; }
+                // Before the read of the file: a host can have thousands.
+                if self.fc.isSubset(charset, covered) != 0 { continue; }
+                if !self.drawn(*files, font) { continue; }
                 prepared := self.fc.prepare(null, pattern, font) ?? continue;
-                if source := self.source(prepared, font) { into.append(Found{ source = source, color = color }); }
+                if source := self.source(prepared, font) {
+                    into.append(Found{ source = source, color = color });
+                    self.fc.merge(covered, charset, null);
+                }
                 self.fc.destroyPattern(prepared);
             }
         }
@@ -275,21 +299,26 @@ linuxFonts :: scope {
             pattern := self.pattern(families, 400, false);
             defer self.fc.destroyPattern(pattern);
             result : i32 = 0;
-            set := self.fc.sort(null, pattern, 1, null, *result) ?? return null;
+            set := self.fc.sort(null, pattern, 0, null, *result) ?? return null;
             defer self.fc.destroySet(set);
             files := AndroidSystem{};
             for i in 0..set.count {
-                path : [*:0]u8 = ---;
-                index : i32 = 0;
                 family : [*:0]u8 = ---;
-                if self.fc.getString(set.fonts[i], FC_FILE, 0, *path) != FC_RESULT_MATCH { continue; }
                 if self.fc.getString(set.fonts[i], FC_FAMILY, 0, *family) != FC_RESULT_MATCH { continue; }
-                self.fc.getInteger(set.fonts[i], FC_INDEX, 0, *index);
-                tables := readFontTables(*files, path[0..], index & 0xFFFF) ?? continue;
-                defer context.allocator.free(tables.records);
-                if tables.drawn() { return mem.clone(context.allocator, family[0..]); }
+                if self.drawn(*files, set.fonts[i]) { return mem.clone(context.allocator, family[0..]); }
             }
             null
+        }
+
+        // The cache draws the glyphs of `font`.
+        drawn :: (self: *Desktop, files: *AndroidSystem, font: *void) -> bool {
+            path : [*:0]u8 = ---;
+            index : i32 = 0;
+            if self.fc.getString(font, FC_FILE, 0, *path) != FC_RESULT_MATCH { return false; }
+            self.fc.getInteger(font, FC_INDEX, 0, *index);
+            tables := readFontTables(files, path[0..], index & 0xFFFF) ?? return false;
+            defer context.allocator.free(tables.records);
+            tables.drawn()
         }
 
         // The pattern of a font of `families`, a list with commas between
@@ -324,21 +353,18 @@ linuxFonts :: scope {
 
         // The font `prepared` gives for a pattern. Its style is read from
         // `font`, the one it was prepared from, where the configuration
-        // slants or emboldens it.
+        // slants or emboldens it. An emboldened variable font has a range
+        // there, and its weight is the one of its instance.
         source :: (self: *Desktop, prepared: *void, font: *void) -> ?FontSource {
             path : [*:0]u8 = ---;
             index : i32 = 0;
-            weight : f64 = 0.0;
             slant : i32 = 0;
             if self.fc.getString(prepared, FC_FILE, 0, *path) != FC_RESULT_MATCH { return null; }
             self.fc.getInteger(prepared, FC_INDEX, 0, *index);
-            styled := if self.flag(prepared, FC_EMBOLDEN) then font else prepared;
-            if self.fc.getDouble(styled, FC_WEIGHT, 0, *weight) != FC_RESULT_MATCH { return null; }
             self.fc.getInteger(font, FC_SLANT, 0, *slant);
             source := FontSource{
                 file = self.keep(path[0..]),
                 index = index & 0xFFFF,
-                weight = (self.fc.weightToOpenType(weight) + 0.5) as i64,
                 italic = slant != FC_SLANT_ROMAN,
             };
             // The upper half counts the named instances from 1, and is 0
@@ -349,7 +375,19 @@ linuxFonts :: scope {
             if self.fc.getString(prepared, FC_FONT_VARIATIONS, 0, *variations) == FC_RESULT_MATCH {
                 self.readVariations(variations[0..], *source.axes);
             }
-            source
+            styled := if self.flag(prepared, FC_EMBOLDEN) then font else prepared;
+            weight : f64 = 0.0;
+            if self.fc.getDouble(styled, FC_WEIGHT, 0, *weight) == FC_RESULT_MATCH {
+                source.weight = (self.fc.weightToOpenType(weight) + 0.5) as i64;
+                return source;
+            }
+            for axis in source.axes {
+                if axis.tag != "wght" { continue; }
+                source.weight = (axis.value + 0.5) as i64;
+                return source;
+            }
+            source.axes.deinit();
+            null
         }
 
         // Appends the axis values of `variations`, such as "wght=450,wdth=100",
