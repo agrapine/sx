@@ -11,7 +11,9 @@
 @import "modules/ui/web.sx";
 @import "modules/platform/types.sx";
 @import "modules/platform/api.sx";
+@import "modules/platform/linux_settings.sx";
 @import "modules/platform/sdl_files.sx";
+@import "modules/platform/sdl_x11.sx";
 
 inline match @host.os {
     case .macos: {
@@ -32,7 +34,7 @@ private free :: mem.free;
 private clone :: mem.clone;
 private cloneZ :: mem.cloneZ;
 
-// SDL's hosts have no push service to register with.
+// The push service of SDL's hosts is APNs, on macOS alone.
 SDL_NO_PUSH_SERVICE :: "the SDL host has no push service";
 
 gSdlPlat : *SdlPlatform = null;
@@ -117,6 +119,8 @@ SdlPlatform :: struct {
     drag: SdlDrag = .{};
     macScroll: SdlMacScroll = .{};
     macContent: SdlMacContent = .{};
+    // Null outside a window under X11.
+    xdnd: ?SdlXdnd = null;
     // The session of the focused field, and the box the IME's candidates last
     // went beside; null with no field.
     session: ?*TextInputSession = null;
@@ -125,6 +129,7 @@ SdlPlatform :: struct {
     composing: bool = false;
     // The appearance the host last reported.
     appearance: ?Appearance = null;
+    desktop: SdlDesktop = .unread;
     // The type of the SDL events that bring what the user picked or dropped
     // back to the poll. Null until the first.
     handoverType: ?u32 = null;
@@ -204,13 +209,33 @@ SdlPlatform :: struct {
         }
     }
 
+    // The settings of a Linux desktop; null where the host has none.
+    desktopSettings :: (self: *SdlPlatform) -> ?*linuxSettings.DesktopSettings {
+        if self.desktop == .unread {
+            self.desktop = .none;
+            if opened := linuxSettings.DesktopSettings.open() { self.desktop = .open(opened); }
+        }
+        if self.desktop == .none { return null; }
+        *self.desktop.open
+    }
+
+    // The appearance the settings of a Linux desktop give. A desktop with no
+    // preference shows light.
+    desktopAppearance :: (self: *SdlPlatform) -> ?Appearance {
+        inline if @host.os != .linux { return null; }
+        settings := self.desktopSettings() ?? return null;
+        scheme := settings.text("color-scheme") ?? return null;
+        defer context.allocator.free(scheme);
+        if scheme == "prefer-dark" then .dark else .light
+    }
+
     // An appearance other than the last goes out in the batch. A system that
     // names none sends none.
     readAppearance :: (self: *SdlPlatform, events: *List(PlatformEvent)) {
         appearance : Appearance = match SDL_GetSystemTheme() {
             case .light: .light;
             case .dark: .dark;
-            case .unknown: return;
+            case .unknown: self.desktopAppearance() ?? return;
         };
         if self.appearance == appearance { return; }
         self.appearance = appearance;
@@ -605,6 +630,13 @@ SdlLifecycle :: struct {
     }
 }
 
+// The settings of the desktop, which the first read opens.
+SdlDesktop :: enum {
+    unread;
+    none;
+    open: linuxSettings.DesktopSettings;
+}
+
 sdlPointerButton :: (data: SDL_MouseButtonData) -> PointerEvent {
     btn : PointerButton = match data.button {
         case 1: .primary;
@@ -628,7 +660,10 @@ impl Platform for SdlPlatform {
         self.deltaTime = 0.008;
         self.dpiScale = 1.0;
         // SDL turns the momentum of a trackpad off for its app without this.
-        inline if @host.os == .macos { SDL_SetHint("SDL_MAC_SCROLL_MOMENTUM", "1"); }
+        inline if @host.os == .macos {
+            SDL_SetHint("SDL_MAC_SCROLL_MOMENTUM", "1");
+            sdlMacTakeTaps(*self.notifier, *self.raised);
+        }
         SDL_Init(SDL_INIT_VIDEO);
         // Find bundled assets when launched as a `.app` (CWD=/ under Finder).
         sdlChdirToBundle();
@@ -690,6 +725,10 @@ impl Platform for SdlPlatform {
         }
         inline if @host.os != .windows { SDL_SetWindowHitTest(self.window, *sdlHitTest, self); }
         inline if @host.os == .macos { self.macScroll.start(self.window); }
+        inline if @host.os == .linux {
+            self.xdnd = sdlXdnd(self.window);
+            if self.xdnd != null { SDL_SetX11EventHook(*sdlX11Hook, self); }
+        }
 
         if self.gpuMode == .opengl {
             self.glCtx = SDL_GL_CreateContext(self.window);
@@ -733,6 +772,11 @@ impl Platform for SdlPlatform {
         self.events.len = 0;
         for e in self.raised.items { self.events.append(e); }
         self.raised.len = 0;
+        inline if @host.os == .wasm {
+            push .{ allocator = self.events.allocator } {
+                while tapped := sdlWebTapped() { self.events.append(.notificationTapped(tapped)); }
+            }
+        }
         // SDL counts its times from its own start, and the frames from the
         // `.awake` clock's. Windows has no `time` clock, so SDL's is the app's.
         epoch : u64 = 0;
@@ -818,6 +862,8 @@ impl Platform for SdlPlatform {
             }
             if move := self.lifecycle.take(*sdlEvent) { self.events.append(move); }
         }
+        // SDL gives no event for a change of the desktop's settings alone.
+        inline if @host.os == .linux { self.readAppearance(*self.events); }
 
         result : []PlatformEvent = ---;
         result.ptr = self.events.items.ptr;
@@ -987,7 +1033,12 @@ impl Platform for SdlPlatform {
         }
     }
 
+    // macOS: APNs, for the app's bundle.
     registerForPush :: (self: *SdlPlatform) {
+        inline if @host.os == .macos {
+            sdlMacRegisterForPush(*self.notifier, *self.raised);
+            return;
+        }
         self.raised.append(.pushTokenFailed(self.raised.allocator.clone(SDL_NO_PUSH_SERVICE)));
     }
 
@@ -995,10 +1046,14 @@ impl Platform for SdlPlatform {
     scheduleBackgroundFetch :: (self: *SdlPlatform, interval: f64) { }
 
     // macOS: Reduce motion in the accessibility settings; a browser: its
-    // prefers-reduced-motion. No other host SDL runs on is read.
+    // prefers-reduced-motion; Linux: the animations of the desktop turned off.
+    // No other host SDL runs on is read.
     reduceMotion :: (self: *SdlPlatform) -> bool {
         inline if @host.os == .macos { return sdlMacReduceMotion(); }
         inline if @host.os == .wasm { return c.emscripten_run_script_int("matchMedia('(prefers-reduced-motion: reduce)').matches ? 1 : 0") != 0; }
+        inline if @host.os == .linux {
+            if settings := self.desktopSettings() { return !(settings.flag("enable-animations") ?? true); }
+        }
         false
     }
 
@@ -1041,6 +1096,7 @@ impl Platform for SdlPlatform {
 
     shutdown :: (self: *SdlPlatform) {
         inline if @host.os == .macos {
+            sdlMacStopNotifications(*self.notifier);
             self.macScroll.stop();
             self.macContent.deinit();
         }
@@ -1051,6 +1107,11 @@ impl Platform for SdlPlatform {
         if dropping := self.drag.dropping {
             dropping.free();
             self.drag.dropping = null;
+        }
+        inline if @host.os == .linux {
+            if self.desktop == .open { self.desktop.open.deinit(); }
+            self.desktop = .unread;
+            if self.xdnd != null { SDL_SetX11EventHook(null, null); }
         }
         inline match @host.os {
             case .wasm: {}
@@ -1115,6 +1176,24 @@ sdlEventWatch :: (userdata: *void, event: *SDL_Event) -> bool @abi(.c) {
                 fn();
             }
         }
+    }
+    true
+}
+
+// The watch of the X events of an `SdlPlatform`, before SDL reads each.
+sdlX11Hook :: (userdata: *void, event: *XEvent) -> bool @abi(.c) {
+    plat := userdata as *SdlPlatform;
+    xdnd := *plat.xdnd?!;
+    match event.type {
+        case X_CLIENT_MESSAGE: { xdnd.offerFiles(*event.clientMessage); }
+        case X_SELECTION_NOTIFY: {
+            if links := xdnd.takeLinks(*event.selection) {
+                defer context.allocator.free(links);
+                if plat.drag.dropping == null { plat.drag.dropping = plat.handover(); }
+                plat.drag.dropping?!.addLine(links);
+            }
+        }
+        else: {}
     }
     true
 }
