@@ -541,7 +541,7 @@ main :: () -> i32 { ui.basicMain() }
 | `textScale` | Dynamic Type | font size | no | no | no |
 | `openWebPage`, `placeWebPages` | WKWebView | WebView | WKWebView | no | no |
 
-**Text size** — `textScale()` on a `Platform` answers the size the user asked the system to show text at, as a factor of the system's default. iOS answers for Dynamic Type, with the factor that UIKit scales an app's own fonts by, and Android for the font size of the configuration, which the Activity takes itself when it changes. An app multiplies its font sizes by it each frame.
+**Text size** — `textScale()` on a `Platform` answers the size the user asked the system to show text at, as a factor of the system's default. iOS answers for Dynamic Type, with the factor that UIKit scales an app's own fonts by, and Android for the font size of the configuration, which the Activity takes itself when it changes. `ui.Host` reads it for each frame, and `ui.text`, the buttons and the fields grow by it. An app with a loop of its own hands it to `ui.UiRoot.textScale`: `root.textScale = platform.textScale() ?? 1.0`.
 
 **The keyboard** — `safeInsets().bottom` on a `Platform` covers the keyboard, and follows it as it moves. The UIKit host samples the keyboard as the GPU takes the frame's drawable, so an app that lays out after `gpu.beginFrame` keeps its content on the keys. The keyboard starts to move later than UIKit tells of the move, and the host moves with it from the time Core Animation starts it. `tests/ios_keyboard.sh` checks each frame of a chat on an iOS simulator while fingers touch it. The Android host reads the insets that the view reports.
 
