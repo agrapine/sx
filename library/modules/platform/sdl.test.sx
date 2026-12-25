@@ -9,6 +9,7 @@
 @import "modules/platform/sdl_web.sx";
 @import "modules/platform/sdl3.sx";
 @import "modules/platform/sdl_files.sx";
+@import "modules/platform/sdl_x11.sx";
 @import "modules/ui.sx";
 inline if @host.os == .macos {
     @import "modules/platform/sdl_macos.sx";
@@ -19,6 +20,7 @@ inline if @host.os == .macos {
     @import "modules/ffi/appkit.sx";
     @import "modules/platform/apple_dictation.sx";
     @import "modules/platform/apple_speech.sx";
+    @import "modules/platform/apple_notify.sx";
     @import "modules/platform/macos_voiceover.sx";
     @import "modules/ui/regions.sx";
     @import "modules/ui/web.sx";
@@ -27,12 +29,118 @@ inline if @host.os == .macos {
 @test("browser notification scripts encode text as JSON strings and manage timers") {
     g := test.Golden.init();
     defer g.deinit();
-    nScript := sdlWebNotifyScript(.{ id = "match-42", title = "Your \"move\"", body = "Ana played\n</script>", delay = 1.5 });
+    nScript := sdlWebNotifyScript(.{ id = "match-42", title = "Your \"move\"", body = "Ana played\n</script>", delay = 1.5,
+        data = .[.{ key = "page", value = "/match/\"42\"" }, .{ key = "account", value = "ana" }] });
     defer mem.free(context.allocator, nScript);
     cScript := sdlWebCancelScript("match-42");
     defer mem.free(context.allocator, cScript);
     g.print("{}\n{}", nScript, cScript);
     try g.expect("expected/sdl_web_notify.js");
+}
+
+inline if @host.os == .macos {
+    tapTest :: scope {
+        // The response to a tap and its notification, which have no public
+        // constructor, around the real request.
+        SxStandInTapped :: @ObjcClass("SxStandInTapped", extends = NSObject) @export() {
+            held: *UNNotificationRequest;
+
+            notification :: (self: *Self) -> *void { self }
+            request :: (self: *Self) -> *void { self.held }
+        }
+
+        SxStandInDelegate :: @ObjcClass("SxStandInDelegate", extends = NSObject) @export() {}
+
+        Answer :: (*void, *void, ?*void, *void) -> void @abi(.c);
+
+        answer :: (delegate: *NSObject, selector: string, value: *void) {
+            send := @reinterpret(Answer, objc_msgSend);
+            send(delegate, sel_registerName(selector.ptr), null, value);
+        }
+
+        PushBytes :: @ObjcClass("NSData", extends = NSObject) @extern() {
+            dataWithBytes_length :: (bytes: [*]u8, length: u64) -> *void;
+        }
+
+        PushError :: @ObjcClass("NSError", extends = NSObject) @extern() {
+            errorWithDomain_code_userInfo :: (domain: *NSString, code: i64, info: *NSDictionary) -> *void;
+        }
+    }
+}
+
+@test("a tap on a notification of the macOS host gives back its data, in the order of the keys") {
+    inline if @host.os != .macos {
+        try test.skip("UserNotifications runs on macOS");
+    } else {
+        tracker := mem.TrackingAllocator.init();
+        push .{ allocator = tracker } {
+            notifier : AppleNotifier = .{};
+            notifier.notify(.{ id = "match-42", title = "Your move", body = "Ana played e4",
+                data = .[.{ key = "page", value = "/match/42" }, .{ key = "account", value = "ana" }] });
+            raised : List(PlatformEvent) = .{};
+            presenter := SxSdlNotificationPresenter.alloc().init();
+            presenter.events = *raised;
+            response := tapTest.SxStandInTapped.alloc().init();
+            response.held = notifier.waiting.items[0];
+            handled := false;
+            done := blockCreate(||_{ handled = *handled } { handled.* = true; });
+            presenter.userNotificationCenter_didReceiveNotificationResponse_withCompletionHandler(null, response, done);
+            blockRelease(done);
+            try test.expect(handled);
+            try test.expectEqual(raised.len, 1);
+            match raised.items[0] {
+                case .notificationTapped: |data| {
+                    try test.expectEqual(data.len, 2);
+                    try test.expectEqual(data[0].key, "account");
+                    try test.expectEqual(data[0].value, "ana");
+                    try test.expectEqual(data[1].value, "/match/42");
+                }
+                else: { try test.fail("expected a tap"); }
+            }
+            freePlatformEvent(raised.items[0]);
+            raised.deinit();
+            notifier.waiting.deinit();
+            presenter.release();
+            response.release();
+        }
+        try test.expectEqual(tracker.leakCount(), 0);
+    }
+}
+
+@test("the application's delegate hands the macOS host what APNs answers") {
+    inline if @host.os != .macos {
+        try test.skip("APNs answers an NSApplication on macOS");
+    } else {
+        tracker := mem.TrackingAllocator.init();
+        push .{ allocator = tracker } {
+            raised : List(PlatformEvent) = .{};
+            delegate := tapTest.SxStandInDelegate.alloc().init() as *NSObject;
+            sdlMacTakePushAnswers(object_getClass(delegate), *raised);
+            bytes : [3]u8 = .[0x0A, 0xFF, 0x42];
+            tapTest.answer(delegate, "application:didRegisterForRemoteNotificationsWithDeviceToken:", tapTest.PushBytes.dataWithBytes_length(*bytes[0], 3));
+            info := NSDictionary.dictionaryWithObject_forKey(nsstring("no aps-environment"), nsstring("NSLocalizedDescription"));
+            tapTest.answer(delegate, "application:didFailToRegisterForRemoteNotificationsWithError:", tapTest.PushError.errorWithDomain_code_userInfo(nsstring("test"), 1, info));
+            try test.expectEqual(raised.len, 2);
+            token := match raised.items[0] { case .pushToken: |t| t; else: "" };
+            reason := match raised.items[1] { case .pushTokenFailed: |r| r; else: "" };
+            try test.expectEqual(token, "0aff42");
+            try test.expectEqual(reason, "no aps-environment");
+            for e in raised.items { freePlatformEvent(e); }
+            raised.deinit();
+            plat := SdlPlatform{};
+            sdlMacStopNotifications(*plat.notifier);
+            delegate.release();
+        }
+        try test.expectEqual(tracker.leakCount(), 0);
+    }
+}
+
+@test("a page hands back the data of a clicked notification in the order of its keys") {
+    data := sdlWebTappedData("[{\"key\":\"page\",\"value\":\"/match/\\\"42\\\"\"},{\"key\":\"account\",\"value\":\"ana\"}]");
+    defer freeNotificationData(data);
+    try test.expectEqual(data.len, 2);
+    try test.expectEqual(data[0].key, "account");
+    try test.expectEqual(data[1].value, "/match/\"42\"");
 }
 
 @test("macOS dock badge leaves zero allocations behind") {
@@ -51,7 +159,7 @@ inline if @host.os == .macos {
 @test("SDL host queues pushTokenFailed and skips notifications outside an app bundle") {
     tracker := mem.TrackingAllocator.init();
     push .{ allocator = tracker } {
-        plat := SdlPlatform{};
+        plat := SdlPlatform{ desktop = .none };
         plat.notify(.{ id = "match-42", title = "Your move", body = "Ana played e4" });
         plat.cancelNotification("match-42");
         plat.registerForPush();
@@ -60,7 +168,7 @@ inline if @host.os == .macos {
         match plat.raised.items[0] {
             case .pushTokenFailed: |reason| {
                 gotReason = reason;
-                try test.expectEqual(gotReason, "the SDL host has no push service");
+                try test.expectEqual(gotReason, if @host.os == .macos then "the app runs outside its bundle" else "the SDL host has no push service");
                 context.allocator.free(reason);
             }
             else: { try test.fail("expected pushTokenFailed"); }
@@ -552,6 +660,7 @@ fakeSdl :: scope {
         true
     }
     fakeSetHitTest :: (window: *void, hit: ?*void, data: ?*void) -> bool @export("SDL_SetWindowHitTest") { true }
+    fakeSetX11EventHook :: (hook: ?*void, userdata: ?*void) @export("SDL_SetX11EventHook") {}
     fakeWindowProperties :: (window: *void) -> u32 @export("SDL_GetWindowProperties") { 0 }
     // The window of the system's that SDL's is.
     gSystemWindow : ?*void = null;
@@ -569,6 +678,7 @@ fakeSdl :: scope {
             pixelW = START.pixelW,
             pixelH = START.pixelH,
             dpiScale = 2.0,
+            desktop = .none,
         }
     }
 
@@ -714,13 +824,13 @@ expectKeys :: (plat: *SdlPlatform, batch: []SDL_Event, expected: string) -> ! {
     fakeSdl.gOut = *g;
 
     g.line("an app that asks for 800 by 600 points:");
-    sized := SdlPlatform{ gpuMode = .metal };
+    sized := SdlPlatform{ gpuMode = .metal, desktop = .none };
     try test.expect(sized.init("Sized", 800, 600));
     fc1 := sized.beginFrame();
     g.print("  a frame begins at {} by {} points over {} by {} pixels at scale {}\n", fc1.viewportW, fc1.viewportH, fc1.pixelW, fc1.pixelH, fc1.dpiScale);
 
     g.line("an app that asks for 800 by 0 points:");
-    unsized := SdlPlatform{ gpuMode = .metal };
+    unsized := SdlPlatform{ gpuMode = .metal, desktop = .none };
     try test.expect(unsized.init("Unsized", 800, 0));
     fc2 := unsized.beginFrame();
     g.print("  a frame begins at {} by {} points over {} by {} pixels at scale {}\n", fc2.viewportW, fc2.viewportH, fc2.pixelW, fc2.pixelH, fc2.dpiScale);
@@ -759,7 +869,7 @@ tellEvents :: (says: string, batch: []PlatformEvent) {
     for e in batch {
         match e {
             case .openUrl: |url| { out.print(" a link to {}", url); }
-            case .pushTokenFailed: |reason| { out.print(" a push failure, \"{}\"", reason); }
+            case .pushTokenFailed: |reason| { out.write(if reason.len > 0 then " a push failure" else " no reason"); }
             case .input: |ie| {
                 match ie {
                     case .text: |t| { out.print(" the text \"{}\"", t.text); }
@@ -835,7 +945,7 @@ tellEvents :: (says: string, batch: []PlatformEvent) {
 
     for theme in .[SDL_SystemTheme.dark, .unknown] {
         fakeSdl.gTheme = theme;
-        plat := SdlPlatform{ gpuMode = .metal };
+        plat := SdlPlatform{ gpuMode = .metal, desktop = .none };
         try test.expect(plat.init("Appearance", 400, 300));
         g.print("the system starts {}:\n", theme);
         tellAppearance(*g, "the first batch", plat.pollEvents());
@@ -1086,7 +1196,7 @@ inline if @host.os == .macos {
         defer hints.deinit();
         fakeSdl.gOut = *out;
         fakeSdl.gHints = *hints;
-        plat := SdlPlatform{ gpuMode = .metal };
+        plat := SdlPlatform{ gpuMode = .metal, desktop = .none };
         try test.expect(plat.init("Momentum", 800, 600));
         try hints.expect("expected/sdl_macos_hints.txt");
     }
@@ -1484,4 +1594,123 @@ inline if @host.os == .macos {
             try test.expectEqual(frame.leakCount(), 0);
         }
     }
+}
+
+// An X server with one drag, whose source lists `gTypes`.
+fakeX11 :: scope {
+    PATH_AS_TEXT :: 10;
+    ENTER :: 11;
+    TYPE_LIST :: 12;
+    URI_LIST :: 13;
+    PNG :: 14;
+    DROP_SELECTION :: 16;
+    DROPPED :: 17;
+
+    gTypes : []u64 = .[];
+    // The `text/uri-list` of the drag, once the source gave it.
+    gUris := "";
+    gHeld := 0;
+
+    internAtom :: (display: *void, name: [*:0]u8, onlyIfExists: i32) -> u64 @abi(.c) {
+        asked : string = name[0..];
+        if asked == "XdndEnter" { return ENTER; }
+        if asked == "XdndTypeList" { return TYPE_LIST; }
+        if asked == "text/uri-list" { return URI_LIST; }
+        if asked == "XdndSelection" { return DROP_SELECTION; }
+        0
+    }
+
+    getWindowProperty :: (display: *void, window: u64, property: u64, offset: i64, length: i64, delete: i32, type: u64, actualType: *u64, actualFormat: *i32, count: *u64, bytesAfter: *u64, value: *?[*]u64) -> i32 @abi(.c) {
+        if window == 8 and property == DROPPED {
+            gHeld += 1;
+            actualFormat.* = 8;
+            count.* = gUris.len as u64;
+            value.* = gUris.ptr as *void as [*]u64;
+            return 0;
+        }
+        if window != 7 or property != TYPE_LIST { return 1; }
+        gHeld += 1;
+        count.* = gTypes.len as u64;
+        value.* = gTypes.ptr;
+        0
+    }
+
+    changeProperty :: (display: *void, window: u64, property: u64, type: u64, format: i32, mode: i32, data: [*]u8, count: i32) -> i32 @abi(.c) {
+        gUris = context.allocator.clone(data[0..count]);
+        1
+    }
+
+    free :: (memory: *void) -> i32 @abi(.c) {
+        gHeld -= 1;
+        1
+    }
+
+    xdnd :: (display: *void) -> SdlXdnd =>
+        SdlXdnd.init(.{ internAtom = internAtom, getWindowProperty = getWindowProperty, changeProperty = changeProperty, free = free }, display);
+
+    // What the app gets of a drop whose source gives `uris`, before SDL reads
+    // what the hook left in `gUris`.
+    drops :: (uris: string) -> []DropItem {
+        display := 0;
+        plat := fakeSdl.platform();
+        plat.xdnd = xdnd(*display);
+        gUris = uris;
+        event := XEvent{ selection = .{ type = 31, serial = 0, sendEvent = 1, display = *display, requestor = 8, selection = DROP_SELECTION, target = URI_LIST, property = DROPPED, time = 0 } };
+        _ = sdlX11Hook(*plat, *event);
+        dropped := plat.drag.dropping ?? return .[];
+        dropped.items.items[..dropped.items.len]
+    }
+
+    // The types SDL reads off the drag, where a set low bit of the first
+    // sends it to the list.
+    enters :: (data: [5]i64) -> [4]i64 {
+        display := 0;
+        drag := xdnd(*display);
+        event := XClientMessage{ type = 33, serial = 0, sendEvent = 1, display = *display, window = 8, messageType = ENTER, format = 32, data = data };
+        drag.offerFiles(*event);
+        .[event.data[1], event.data[2], event.data[3], event.data[4]]
+    }
+}
+
+@test("under X11 a drag that lists the paths of its files as text first is a drag of files to SDL") {
+    version := 5 << 24;
+    fakeX11.gTypes = .[fakeX11.PATH_AS_TEXT, fakeX11.PNG, 15, fakeX11.URI_LIST];
+    listed := fakeX11.enters(.[7, version | 1, fakeX11.PATH_AS_TEXT, fakeX11.PNG, 15]);
+    try test.expectEqual(listed[0], version);
+    try test.expectEqual(listed[1], fakeX11.URI_LIST);
+    try test.expectEqual(listed[2], 0);
+
+    named := fakeX11.enters(.[7, version, fakeX11.PATH_AS_TEXT, fakeX11.URI_LIST, 0]);
+    try test.expectEqual(named[1], fakeX11.URI_LIST);
+    try test.expectEqual(named[2], 0);
+
+    fakeX11.gTypes = .[fakeX11.PATH_AS_TEXT, fakeX11.PNG, 15, 16];
+    text := fakeX11.enters(.[7, version | 1, fakeX11.PATH_AS_TEXT, fakeX11.PNG, 15]);
+    try test.expectEqual(text[0], version | 1);
+    try test.expectEqual(text[1], fakeX11.PATH_AS_TEXT);
+    try test.expectEqual(fakeX11.gHeld, 0);
+}
+
+@test("under X11 a drag of a web link that offers its text first drops the address as a text") {
+    version := 5 << 24;
+    offered := fakeX11.enters(.[7, version, fakeX11.PATH_AS_TEXT, fakeX11.URI_LIST, 0]);
+    try test.expectEqual(offered[1], fakeX11.URI_LIST);
+    items := fakeX11.drops("https://example.com/page\r\n");
+    try test.expectEqual(items.len, 1);
+    match items[0] {
+        case .text: |t| { try test.expectEqual(t, "https://example.com/page"); }
+        else: { try test.expect(false); }
+    }
+    try test.expectEqual(fakeX11.gUris, "");
+    try test.expectEqual(fakeX11.gHeld, 0);
+}
+
+@test("under X11 SDL reads the files of this host in a drop, and the app gets the other addresses as one text") {
+    items := fakeX11.drops("# a comment\r\nfile:///tmp/a.txt\r\nmailto:a@example.com\r\nfile://localhost/tmp/b.txt\r\nfile://elsewhere.invalid/c.txt\r\n");
+    try test.expectEqual(items.len, 1);
+    match items[0] {
+        case .text: |t| { try test.expectEqual(t, "mailto:a@example.com\nfile://elsewhere.invalid/c.txt"); }
+        else: { try test.expect(false); }
+    }
+    try test.expectEqual(fakeX11.gUris, "file:///tmp/a.txt\r\nfile://localhost/tmp/b.txt\r\n");
 }

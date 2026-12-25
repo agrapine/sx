@@ -50,8 +50,10 @@ seam.
    may send. A notification push carries `gcm.notification.title`,
    `gcm.notification.body` and `gcm.notification.tag`; the receiver shows it
    under the platform's channel, tagged with its tag or else its
-   `google.message_id`, and answers `RESULT_OK`. A data-only push shows
-   nothing.
+   `google.message_id`, and answers `RESULT_OK`. Its tap gives the app
+   `.notificationTapped` with the message's `data`: the extras that hold a
+   string and are not FCM's own (`google.…`, `gcm.…`, `from`, `message_type`,
+   `collapse_key`). A data-only push shows nothing.
 
 The client half of steps 1 and 2 is Firebase's open-source
 `firebase-messaging` (`GmsRpc`) and `firebase-installations`

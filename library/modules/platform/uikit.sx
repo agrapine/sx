@@ -79,11 +79,6 @@ UIKeyboardAnimationCurveUserInfoKey    : *NSString @extern();
 UIWindowDidBecomeVisibleNotification   : *NSString @extern();
 UIWindowDidBecomeHiddenNotification    : *NSString @extern();
 
-NSMutableDictionary :: @ObjcClass("NSMutableDictionary", extends = NSDictionary) @extern() {
-    dictionary         :: () -> *NSMutableDictionary;
-    setObject_forKey   :: (self: *Self, obj: *void, key: *void);
-}
-
 NSNull :: @ObjcClass("NSNull", extends = NSObject) @extern() {
     // The one NSNull.
     init  :: (self: *Self) -> *NSNull;
@@ -906,6 +901,15 @@ KeyboardMove :: struct {
             insetTo = self.insetTo,
         }
     }
+
+    // The spring of a keyboard that fades from `start`: at its end throughout.
+    fade :: (self: *KeyboardMove, start: f64) -> KeyboardSpring {
+        spring := KeyboardSpring.rest(self.to, self.insetTo);
+        spring.active = true;
+        spring.start = start;
+        spring.duration = self.duration;
+        spring
+    }
 }
 
 // The frames a move of the keyboard waits for its animation. UIKit adds it in
@@ -1593,13 +1597,19 @@ impl Platform for UIKitPlatform {
 
     // Starts the spring of the move that UIKit told of with the keyboard's
     // own. An animation that this frame's transaction commits starts about now.
+    // A keyboard that fades does so at the end of the move: iOS 26 gives its
+    // layer an animation of the position too, which moves nothing.
     // Presentation sampling follows a keyboard whose layer has no animation of
-    // the move, as one that fades has none.
+    // the move.
     followKeyboardMove :: (self: *UIKitPlatform) {
         move := self.kbMove ?? return;
-        if animation := self.keyboardAnimation(move.told) {
+        found := self.keyboardAnimation("opacity", move.told);
+        fades := found != null;
+        if !fades { found = self.keyboardAnimation("position", move.told); }
+        if animation := found {
             begin := animation.beginTime();
-            self.kbSpring = move.from(if begin == 0.0 then CACurrentMediaTime() else begin);
+            start := if begin == 0.0 then CACurrentMediaTime() else begin;
+            self.kbSpring = if fades then move.fade(start) else move.from(start);
             if begin != 0.0 { self.kbMove = null; }
             return;
         }
@@ -1617,16 +1627,17 @@ impl Platform for UIKitPlatform {
     // Whether the keyboard moves on its own, or is about to.
     keyboardMoves :: (self: *UIKitPlatform) -> bool => self.kbMove != null or self.kbSpring.active;
 
-    // The animation of the keyboard's position that Core Animation started
-    // after `told`, or is to start. UIKit adds one for each move, over those
-    // that still run, under a key that begins with the property's name.
-    keyboardAnimation :: (self: *UIKitPlatform, told: f64) -> ?*CAAnimation {
+    // The animation of the `property` of the keyboard's layer that Core
+    // Animation started after `told`, or is to start. UIKit adds one for each
+    // move, over those that still run, under a key that begins with the
+    // property's name.
+    keyboardAnimation :: (self: *UIKitPlatform, property: string, told: f64) -> ?*CAAnimation {
         kbView := self.keyboardView() ?? return null;
         layer := kbView.layer();
         keys := layer.animationKeys() ?? return null;
         for i in 0..keys.count() {
             key := keys.objectAtIndex(i as u64) as *NSString;
-            if !slice.startsWith(key.UTF8String()[0..], "position") { continue; }
+            if !slice.startsWith(key.UTF8String()[0..], property) { continue; }
             animation := layer.animationForKey(key) ?? continue;
             begin := animation.beginTime();
             if begin == 0.0 or begin >= told { return animation; }
@@ -1651,13 +1662,15 @@ impl Platform for UIKitPlatform {
         self.kbLayerOffset = 0.0;
     }
 
-    // UIWindowDidBecomeHidden: lets the keyboard's window go as it hides.
+    // UIWindowDidBecomeHidden: lets the keyboard's window go as it hides. iOS 26
+    // hides it as the keyboard starts to close, and the keys go with it.
     windowDidBecomeHidden :: (self: *UIKitPlatform, note: *NSNotification) {
         if kw := self.kbWindow {
             if note.object() == kw as *void {
                 kw.release();
                 self.kbWindow = null;
                 self.kbLayerOffset = 0.0;
+                self.dropKeyboardMove();
             }
         }
     }
@@ -2682,14 +2695,7 @@ impl Platform for UIKitPlatform {
     // From the shell's app delegate: the device token APNs gave the app, in
     // hex, for the next batch.
     queuePushToken :: (self: *UIKitPlatform, token: *NSData) {
-        bytes := token.bytes();
-        n := token.length() as i64;
-        hex := mem.alloc(self.imeQueue.gpa, u8, 2 * n);
-        for i in 0..n {
-            hex[2 * i] = encoding.hexDigit(bytes[i] >> 4);
-            hex[2 * i + 1] = encoding.hexDigit(bytes[i] & 0xF);
-        }
-        self.events.append(.pushToken(hex));
+        push .{ allocator = self.imeQueue.gpa } { self.events.append(.pushToken(applePushToken(token))); }
     }
 
     queuePushTokenFailure :: (self: *UIKitPlatform, failure: *NSError) {
@@ -2700,22 +2706,7 @@ impl Platform for UIKitPlatform {
     // From the shell's notification delegate: the user tapped a notification.
     // Its custom data goes out as a `notificationTapped` in the next batch.
     queueNotificationTap :: (self: *UIKitPlatform, response: *UNNotificationResponse) {
-        gpa := self.imeQueue.gpa;
-        info := response.notification().request().content().userInfo();
-        keys := info.allKeys().sortedArrayUsingSelector(sel_registerName("compare:".ptr));
-        data := mem.alloc(gpa, NotificationDatum, keys.count() as i64);
-        n := 0;
-        for i in 0..data.len {
-            key := keys.objectAtIndex(i as u64) as *NSString;
-            value := info.objectForKey(key);
-            if key.isEqual(nsstring("aps")) != 0 or (value as *NSObject).isKindOfClass(NSString.class()) == 0 { continue; }
-            data[n] = .{
-                key = gpa.clone(key.UTF8String()[0..]),
-                value = gpa.clone((value as *NSString).UTF8String()[0..]),
-            };
-            n += 1;
-        }
-        self.events.append(.notificationTapped(data[0..n]));
+        push .{ allocator = self.imeQueue.gpa } { self.events.append(.notificationTapped(appleTappedData(response))); }
     }
 
     // ── Pickers and drops ──────────────────────────────────────────────

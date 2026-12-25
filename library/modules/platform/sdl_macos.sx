@@ -27,9 +27,11 @@
 NSApplication :: @ObjcClass("NSApplication", extends = NSObject) @extern() {
     sharedApplication :: () -> *NSApplication;
     dockTile          :: (self: *Self) -> *NSDockTile;
+    // SDL's, once SDL runs. APNs answers it.
     delegate          :: (self: *Self) -> ?*NSObject;
     // The application holds its delegate weakly.
     setDelegate       :: (self: *Self, delegate: ?*NSObject);
+    registerForRemoteNotifications :: (self: *Self);
 }
 
 NSDockTile :: @ObjcClass("NSDockTile", extends = NSObject) @extern() {
@@ -297,21 +299,36 @@ sdlMacSpeaking :: () -> bool => NSWorkspace.sharedWorkspace().isVoiceOverEnabled
 
 sdlMacReduceMotion :: () -> bool => NSWorkspace.sharedWorkspace().accessibilityDisplayShouldReduceMotion() != 0;
 
-// The app's notifications, and the center's delegate once the first one set
-// it, which the center holds weakly.
+// The app's notifications, and the center's delegate, which the center holds
+// weakly.
 SdlNotifier :: struct {
     apple: AppleNotifier = .{};
-    presenter: ?*NSObject = null;
+    presenter: ?*SxSdlNotificationPresenter = null;
+}
+
+// Before SDL ends the app's launch, by which the center needs its delegate to
+// hand it the tap that starts the app. The taps go to `events`, and none
+// reaches an app run outside its bundle.
+sdlMacTakeTaps :: (n: *SdlNotifier, events: *List(PlatformEvent)) {
+    if !sdlMacBundled() { return; }
+    presenter := SxSdlNotificationPresenter.alloc().init();
+    presenter.events = events;
+    n.presenter = presenter;
+    UNUserNotificationCenter.currentNotificationCenter().setDelegate(presenter);
+}
+
+// The events the taps and APNs's answers go to end with the platform.
+sdlMacStopNotifications :: (n: *SdlNotifier) {
+    gSdlPushAnswers = null;
+    presenter := n.presenter ?? return;
+    UNUserNotificationCenter.currentNotificationCenter().setDelegate(null);
+    presenter.release();
+    n.presenter = null;
 }
 
 // An app run outside its bundle notifies nobody.
 sdlMacNotify :: (n: *SdlNotifier, note: Notification) {
     if !sdlMacBundled() { return; }
-    if n.presenter == null {
-        presenter := SxSdlNotificationPresenter.alloc().init() as *NSObject;
-        n.presenter = presenter;
-        UNUserNotificationCenter.currentNotificationCenter().setDelegate(presenter);
-    }
     n.apple.ask(sdlMacNotificationsAnswered, n);
     n.apple.notify(note);
 }
@@ -325,6 +342,47 @@ sdlMacNotificationsAnswered :: (data: *void) @abi(.c) {
     (data as *SdlNotifier).apple.answered();
 }
 
+// APNs names an app by its bundle.
+SDL_NO_PUSH_OUTSIDE_A_BUNDLE :: "the app runs outside its bundle";
+
+// Where APNs's answers go, from the first registration to the platform's end.
+private gSdlPushAnswers : ?*List(PlatformEvent) = null;
+
+sdlMacRegisterForPush :: (n: *SdlNotifier, events: *List(PlatformEvent)) {
+    if !sdlMacBundled() {
+        events.append(.pushTokenFailed(events.allocator.clone(SDL_NO_PUSH_OUTSIDE_A_BUNDLE)));
+        return;
+    }
+    n.apple.ask(sdlMacNotificationsAnswered, n);
+    app := NSApplication.sharedApplication();
+    sdlMacTakePushAnswers(object_getClass(app.delegate()?!), events);
+    app.registerForRemoteNotifications();
+}
+
+// APNs answers through the application's delegate, which is SDL's: its class
+// `delegate` takes the methods for the answers, unless the app set a delegate
+// that has them. The answers go to `events`.
+sdlMacTakePushAnswers :: (delegate: *void, events: *List(PlatformEvent)) {
+    gSdlPushAnswers = events;
+    types := "v@:@@";
+    class_addMethod(delegate, sel_registerName("application:didRegisterForRemoteNotificationsWithDeviceToken:".ptr),
+        @reinterpret(*void, sdlMacPushToken), types.ptr);
+    class_addMethod(delegate, sel_registerName("application:didFailToRegisterForRemoteNotificationsWithError:".ptr),
+        @reinterpret(*void, sdlMacPushFailed), types.ptr);
+}
+
+private sdlMacPushToken :: (self: *void, cmd: *void, app: *void, token: *NSData) @abi(.c) {
+    if events := gSdlPushAnswers {
+        push .{ allocator = events.allocator } { events.append(.pushToken(applePushToken(token))); }
+    }
+}
+
+private sdlMacPushFailed :: (self: *void, cmd: *void, app: *void, failure: *NSError) @abi(.c) {
+    if events := gSdlPushAnswers {
+        events.append(.pushTokenFailed(events.allocator.clone(failure.localizedDescription().UTF8String()[0..])));
+    }
+}
+
 private CFBundleGetMainBundle :: () -> *void @extern();
 private CFBundleGetIdentifier :: (bundle: *void) -> ?*void @extern();
 
@@ -333,9 +391,19 @@ private CFBundleGetIdentifier :: (bundle: *void) -> ?*void @extern();
 sdlMacBundled :: () -> bool => CFBundleGetIdentifier(CFBundleGetMainBundle()) != null;
 
 // The notification center's delegate: a notification that arrives while the
-// app is in front shows as it does when the app is not.
+// app is in front shows as it does when the app is not, and a tap on one goes
+// to `events`.
 SxSdlNotificationPresenter :: @ObjcClass("SxSdlNotificationPresenter", extends = NSObject, implements = .[UNUserNotificationCenterDelegate]) @export() {
+    events: *List(PlatformEvent);
+
     userNotificationCenter_willPresentNotification_withCompletionHandler :: (self: *Self, center: *void, notification: *void, handler: *void) {
         applePresentInFront(handler as *Block);
+    }
+
+    userNotificationCenter_didReceiveNotificationResponse_withCompletionHandler :: (self: *Self, center: *void, response: *void, handler: *void) {
+        push .{ allocator = self.events.allocator } {
+            self.events.append(.notificationTapped(appleTappedData(response as *UNNotificationResponse)));
+        }
+        appleResponseHandled(handler as *Block);
     }
 }
