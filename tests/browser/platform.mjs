@@ -278,6 +278,14 @@ async function checkRest(browser) {
     const due = page.waitForEvent("console", {predicate: e => e.text().endsWith("at the time"), timeout: 5000});
     await page.keyboard.press("KeyT");
     await due;
+    // A drag from another app brings no pointer event with it.
+    const over = page.waitForEvent("console", {predicate: e => e.text() === "drop over 20.0 30.0", timeout: 5000});
+    await page.evaluate(() => {
+        const dataTransfer = new DataTransfer();
+        dataTransfer.items.add("words", "text/plain");
+        document.querySelector("canvas").dispatchEvent(new DragEvent("dragover", {clientX: 20, clientY: 30, dataTransfer}));
+    });
+    await over;
     const resized = await frames();
     await page.setViewportSize({width: 300, height: 200});
     await page.waitForEvent("console", {predicate: e => e.text().startsWith("paint 300 200"), timeout: 5000});
