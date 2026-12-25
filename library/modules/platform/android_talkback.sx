@@ -1,12 +1,11 @@
 // TalkBack for an app on the Android host: what the views of a UI frame
-// say, published as the virtual accessibility nodes of the host's view. An
-// app that speaks imports this module; importing the host alone does not drag
-// its Java classes in.
+// say, published as the virtual accessibility nodes of the host's view. The
+// app shell gives the host its `TalkBackNodes`; importing the host alone does
+// not drag the Java classes in.
 //
-// Each Activity's `onCreate` attaches the view to the app's `TalkBackNodes`,
-// which follow touch exploration into the host's `speaking()`. Each frame,
-// the app hands its root `speaking()` and, once the frame commits, hands the
-// snapshot's `spokenScreen()` to `publish` on the render thread. TalkBack
+// `androidAppAttach` attaches each Activity's view to the nodes, which follow
+// touch exploration into the host's `speaking()`, and the render thread
+// publishes through the host's `publishSpoken`. TalkBack
 // asks for the nodes, explores them by touch and acts on them on the UI
 // thread. An activation or a page it asks for reaches the batch that the
 // next publication hands on, as `InputEvent.activate` and `InputEvent.page`,
@@ -16,6 +15,7 @@
 @import "modules/ui/input.sx";
 @import "modules/ui/render.sx";
 @import "modules/ui/spoken.sx";
+@import "modules/platform/api.sx";
 @import "modules/platform/types.sx";
 @import "modules/platform/jni.sx";
 @import "modules/platform/jni_env.sx";
@@ -288,11 +288,10 @@ TalkBackNodes :: struct {
 
     init :: (plat: *AndroidPlatform) -> TalkBackNodes => .{ plat = plat };
 
-    // UI thread: the view answers TalkBack with the nodes. Call from each
-    // Activity's `onCreate` with the view `androidAppAttach` built; a view
-    // attached in place of the last takes over its nodes. The first attach
-    // reads whether touch exploration is on into the platform, and hands it
-    // each change from then on.
+    // UI thread: the view answers TalkBack with the nodes. A view attached in
+    // place of the last takes over its nodes. The first attach reads whether
+    // touch exploration is on into the platform, and hands it each change from
+    // then on.
     attach :: (self: *TalkBackNodes, env: *void, view: *JView) {
         gTalkBackNodes = self;
         push .{ jni = env } {
@@ -363,73 +362,6 @@ TalkBackNodes :: struct {
         self.asked.deinit();
         self.tell.deinit();
         self.telling.deinit();
-    }
-
-    // Render thread: publishes what the views of the frame that committed say
-    // as the nodes, in their order, each over its box. A node keeps its id
-    // from one publication to the next as `spokenKeeps` says. The UI thread's
-    // asks go to the next batch, and the UI thread hears when a node comes,
-    // goes, moves or changes what it says, and when an activation or a page
-    // handed on landed.
-    publish :: (self: *TalkBackNodes, screen: SpokenScreen) {
-        if screen.spoken.len == 0 and self.nodes.len == 0 and self.handed.len == 0 { return; }
-        scale := self.plat.viewport().dpiScale;
-        self.said.len = 0;
-        for r in screen.spoken {
-            n := talkBackNode(r, screen, scale) ?? continue;
-            self.said.append(n);
-        }
-        spokenKeeps(self.nodes.items, self.said.items, *self.kept, *self.taken);
-
-        layout := self.said.len != self.nodes.len;
-        self.retold.len = 0;
-        for k in 0..self.said.len {
-            n: *TalkBackNode = *self.said.items[k];
-            if at := self.kept.items[k] {
-                e: *TalkBackNode = *self.nodes.items[at];
-                if at != k or e.box != n.box or e.page != n.page { layout = true; }
-                if talkBackRetells(e, n) { self.retold.append(e.id); }
-            } else {
-                layout = true;
-            }
-        }
-        retold := self.retold.len > 0;
-        if layout or retold { self.fill(); }
-
-        told := layout or retold or self.handed.len > 0;
-        c.pthread_mutex_lock(*self.mutex);
-        if layout or retold {
-            filled := self.next;
-            self.next = self.nodes;
-            self.nodes = filled;
-            self.tell.layout = self.tell.layout or layout;
-            for id in self.retold.items { self.tell.retold.append(id); }
-        }
-        for h in self.handed.items {
-            if h.paged {
-                self.tell.scrolled.append(if self.has(h.node) then h.node else TALKBACK_HOST_VIEW_ID);
-            } else if self.has(h.node) {
-                self.tell.clicked.append(h.node);
-            }
-        }
-        self.handed.len = 0;
-        for ask in self.asked.items {
-            self.plat.events.append(.input(ask.event));
-            paged := match ask.event {
-                case .page: |_| true;
-                else: false;
-            };
-            self.handed.append(.{ node = ask.node, paged = paged });
-        }
-        self.asked.len = 0;
-        c.pthread_mutex_unlock(*self.mutex);
-
-        a := self.nodes.allocator;
-        for s in self.dropped.items { a.free(s); }
-        self.dropped.len = 0;
-        if told {
-            if fd := self.wakeFd { sxAndroidEventfdWrite(fd, 1); }
-        }
     }
 
     // Render thread: fills `next` with the nodes of the regions said, a node
@@ -706,6 +638,75 @@ TalkBackNodes :: struct {
         for id in t.retold.items { self.send(id, TALKBACK_TYPE_WINDOW_CONTENT_CHANGED, TALKBACK_CONTENT_CHANGE_TYPE_UNDEFINED); }
         for id in t.clicked.items { self.send(id, TALKBACK_TYPE_VIEW_CLICKED, null); }
         for id in t.scrolled.items { self.send(id, TALKBACK_TYPE_VIEW_SCROLLED, null); }
+    }
+}
+
+impl SpokenReader for TalkBackNodes {
+    // Render thread: publishes what the views of the frame that committed say
+    // as the nodes, in their order, each over its box. A node keeps its id
+    // from one publication to the next as `spokenKeeps` says. The UI thread's
+    // asks go to the next batch, and the UI thread hears when a node comes,
+    // goes, moves or changes what it says, and when an activation or a page
+    // handed on landed.
+    publish :: (self: *TalkBackNodes, screen: SpokenScreen) {
+        if screen.spoken.len == 0 and self.nodes.len == 0 and self.handed.len == 0 { return; }
+        scale := self.plat.viewport().dpiScale;
+        self.said.len = 0;
+        for r in screen.spoken {
+            n := talkBackNode(r, screen, scale) ?? continue;
+            self.said.append(n);
+        }
+        spokenKeeps(self.nodes.items, self.said.items, *self.kept, *self.taken);
+
+        layout := self.said.len != self.nodes.len;
+        self.retold.len = 0;
+        for k in 0..self.said.len {
+            n: *TalkBackNode = *self.said.items[k];
+            if at := self.kept.items[k] {
+                e: *TalkBackNode = *self.nodes.items[at];
+                if at != k or e.box != n.box or e.page != n.page { layout = true; }
+                if talkBackRetells(e, n) { self.retold.append(e.id); }
+            } else {
+                layout = true;
+            }
+        }
+        retold := self.retold.len > 0;
+        if layout or retold { self.fill(); }
+
+        told := layout or retold or self.handed.len > 0;
+        c.pthread_mutex_lock(*self.mutex);
+        if layout or retold {
+            filled := self.next;
+            self.next = self.nodes;
+            self.nodes = filled;
+            self.tell.layout = self.tell.layout or layout;
+            for id in self.retold.items { self.tell.retold.append(id); }
+        }
+        for h in self.handed.items {
+            if h.paged {
+                self.tell.scrolled.append(if self.has(h.node) then h.node else TALKBACK_HOST_VIEW_ID);
+            } else if self.has(h.node) {
+                self.tell.clicked.append(h.node);
+            }
+        }
+        self.handed.len = 0;
+        for ask in self.asked.items {
+            self.plat.events.append(.input(ask.event));
+            paged := match ask.event {
+                case .page: |_| true;
+                else: false;
+            };
+            self.handed.append(.{ node = ask.node, paged = paged });
+        }
+        self.asked.len = 0;
+        c.pthread_mutex_unlock(*self.mutex);
+
+        a := self.nodes.allocator;
+        for s in self.dropped.items { a.free(s); }
+        self.dropped.len = 0;
+        if told {
+            if fd := self.wakeFd { sxAndroidEventfdWrite(fd, 1); }
+        }
     }
 }
 

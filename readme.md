@@ -513,6 +513,22 @@ printAny(pkt);   // walk with @field / anyElement — no copies
 
 **Push delivery** — `@import "modules/std/pushes.sx"`. A server sends to the tokens its installs hand it: `pushes.Apns` over HTTP/2 under a provider token its `.p8` key signs, `pushes.Fcm` through FCM's HTTP v1 API under the OAuth token its service account buys. `send(token, .{ title, body, badge, id, data })` sends the alert, the icon's count, and key/value data for the app. A push with no title and no body shows no alert. It raises `Unregistered` for a token that reaches no install, `Credentials`, `Unavailable`, or `Rejected` with the status and the service's reason. Under them, `modules/std/jwt.sx` signs ES256 and RS256 tokens, and `http.H2Conn` (`modules/std/http/h2.sx`) carries HTTP/2 requests over TLS that agreed on `h2` through ALPN, which `tls.Client.init(trust, .{ alpn = .["h2"] })` offers.
 
+**Features a host does not have** — a call of a `Platform` that its host cannot serve raises `PlatformErr.Unsupported`, and a question it cannot answer gives null:
+
+| | iOS | Android | macOS | Linux, Windows | browser |
+|---|---|---|---|---|---|
+| `pickPhotos` | photo picker | photo picker | file dialog | file dialog | file picker |
+| `dictate`, `dictates` | yes | yes | in a bundle | no | no |
+| `focusSession` | yes | yes | yes | yes | yes |
+| `offerSelection` | yes | yes | no | no | no |
+| `speaking`, `publishSpoken` | VoiceOver | TalkBack | VoiceOver | no | no |
+| `textScale` | Dynamic Type | font size | no | no | no |
+| `openWebPage`, `placeWebPages` | WKWebView | WebView | WKWebView | no | no |
+
+**Text size** — `textScale()` on a `Platform` answers the size the user asked the system to show text at, as a factor of the system's default. iOS answers for Dynamic Type, with the factor that UIKit scales an app's own fonts by, and Android for the font size of the configuration, which the Activity takes itself when it changes. An app multiplies its font sizes by it each frame.
+
+**The keyboard** — `safeInsets().bottom` on a `Platform` covers the keyboard, and follows it as it moves. The UIKit host samples the keyboard as the GPU takes the frame's drawable, so an app that lays out after `gpu.beginFrame` keeps its content on the keys. The Android host reads the insets that the view reports.
+
 **Metal and GLES on UIKit** — A `UIKitPlatform` app draws with Metal: it gives the platform's `glLayer` to `MetalGPU.init`. An app that draws with OpenGL ES imports `modules/platform/uikit_gles.sx` and sets `UIKitPlatform.gles` to an `EaglGles` before `init`. Only that module refers to EAGL and GL and links the OpenGLES framework, so an app that draws with Metal links no OpenGLES.
 
 **Size and rotation** — `beginFrame()` on a `Platform` hands the frame's viewport, in points, and its pixel size. An app lays the frame out at the viewport and gives a changed pixel size to its GPU's `resize`. The UIKit host takes the view's bounds at each layout of the view. While UIKit rotates or resizes the window, each frame gets the size and the safe insets that the view has at the frame's target timestamp, on the clock, the duration and the curve of UIKit's animation, so the content turns and resizes with the window. The host draws into a layer of its own over the view. The layer takes each frame's pixel size in the transaction that presents the frame, shows the last frame at its own size when a frame presents nothing, and Core Animation moves its center with the view's: no composite shows a frame stretched or off the window's center. With GLES the host sizes the renderbuffer itself. `tests/ios_rotation.sh` turns an app on an iOS simulator with Metal and with GLES, checks the size of each frame of the turn, and records the screen to check each composite. The Android host draws to the screen's edges, under the system bars and, from API 28, under the display cutout, and its safe insets clear both. `tests/android_cutout.sh` checks a screenshot of an app on an emulator that shows a cutout.
@@ -521,13 +537,21 @@ printAny(pkt);   // walk with @field / anyElement — no copies
 
 **Reduced motion** — `reduceMotion()` on a `Platform` answers whether the user asked for less motion: Reduce Motion on iOS and macOS, Remove animations on Android (read when the view attaches and each time its window gains focus), `prefers-reduced-motion` in a browser. An app hands it to `ui.UiRoot.reduceMotion` each frame, as it does the viewport.
 
-**Appearance** — `PlatformEvent.appearance` carries the appearance that the system shows, `.light` or `.dark`. The UIKit host reads the style of its view's traits as the scene connects and each time UIKit says that the traits changed. The first reading and each other style arrive in the next batch, and an unspecified style is light, as UIKit draws it. The Android host reads the night mode of the configuration (`uiMode & UI_MODE_NIGHT_MASK`) as `androidAppAttach` attaches the view, and of each configuration the view hears of in `onConfigurationChanged`: the Activity takes a change of `uiMode` itself, so Android does not make it again. A batch holds the appearance when it differs from the one the last batch sent, and a night mode left undefined is light. The SDL host reports none. An app hands the appearance to `ui.UiRoot.appearance`, and until it does, views draw dark.
+**Appearance** — `PlatformEvent.appearance` carries the appearance that the system shows, `.light` or `.dark`. The UIKit host reads the style of its view's traits as the scene connects and each time UIKit says that the traits changed. The first reading and each other style arrive in the next batch, and an unspecified style is light, as UIKit draws it. The Android host reads the night mode of the configuration (`uiMode & UI_MODE_NIGHT_MASK`) as `androidAppAttach` attaches the view, and of each configuration the view hears of in `onConfigurationChanged`: the Activity takes a change of `uiMode` itself, so Android does not make it again. A batch holds the appearance when it differs from the one the last batch sent, and a night mode left undefined is light. The SDL host reads the system's theme as it starts and each time SDL says that it changed, and reports none where the system names none. The browser host reports none. An app hands the appearance to `ui.UiRoot.appearance`, and until it does, views draw dark.
 
 **Background and foreground** — `PlatformEvent.background` says that the app is no longer the one the user works in: the system shows something over it, or shows none of it. `PlatformEvent.foreground` says that the app is again the one the user works in. Thus an app can stop its audio, its sensors and its connections while Control Center, a system alert or a dialog is over it. On iOS and Android the host's frame loop pauses from `.background` to `.foreground`, and the system can suspend an app that it shows none of at any time. The UIKit host sends `.background` as the scene resigns active: as the screen locks, as Control Center, Notification Center, Siri, the app switcher or a system alert comes over the app, and before the scene enters the background. It sends the event in a frame that it runs at once. Where the app is not in the background as the scene enters the background, as after a launch that did not make the scene active, the host sends `.background` there, in a frame that it runs at once, because the system can suspend the app as soon as the move returns. The UIKit host sends `.foreground` in the next batch when the scene becomes active again. A scene that enters the foreground and does not become active, as when the app switcher shows the app, sends nothing. The scene also enters the foreground and becomes active at launch, which sends nothing. `UIKitPlatform.inBackground` is true from `.background` to `.foreground`. The UIKit host draws only while the scene is active, from `sceneDidBecomeActive:` to `sceneWillResignActive:`. While the scene is not active, the display link is paused, and the only frame that runs is the one that reads `.background`. That frame can use no GPU: the host's Metal layer gives no drawable while the scene is not active, so `MetalGPU.beginFrame` answers false, and no GLES context is current. `UIKitPlatform.active` is true while the scene is active. An app with its own scene delegate forwards `sceneDidBecomeActive:`, `sceneWillResignActive:`, `sceneDidEnterBackground:`, `sceneWillEnterForeground:` and `sceneDidDisconnect:` to `becomeActive`, `resignActive`, `enterBackground`, `enterForeground` and `disconnectScene`, as `modules/platform/uikit_app.sx` does. An Android Activity calls `sxAndroidPause` from its `onPause`, `sxAndroidResume` from its `onResume`, `sxAndroidStop` from its `onStop` and `sxAndroidStart` from its `onStart`. When the render thread sees the pause, it runs one frame that reads `.background`: into its window, or without a window where the window went first. No EGL context is current in a frame without a window, so `Gles3Gpu.beginFrame` answers false. Then no frame runs until the resume, except one frame for each `surfaceRedrawNeeded`, because Android can show the window under a dialog. The frame that reads `.background` answers no `surfaceRedrawNeeded`, so an app can draw nothing in it. From the stop to the start, the render thread holds no window. The first frame into a window after the resume reads `.foreground`, and its `deltaTime` is one refresh of the panel, not the time of the pause. The resume of a launch sends nothing. A pause and a resume that come before the render thread sees the pause also send nothing. Android lets the app run on after `onPause`, so the frame that reads `.background` runs on the render thread after the pause returns. The SDL host's app is in the background while SDL reports the app in the background, as on iOS and Android, or the window minimized or hidden. The poll that takes the first of these reports sends `.background`, and the poll that takes the end of the last one sends `.foreground`. Thus one move that SDL reports for the app and for its window sends one event, and the window that shows at launch sends none.
 
-**VoiceOver** — `speaking()` on a `UIKitPlatform` answers whether VoiceOver runs, read as the scene connects and each time UIKit says that VoiceOver started or stopped. An app that speaks imports `modules/platform/uikit_voiceover.sx`, hands `speaking()` to `ui.UiRoot.speaking` each frame, and after the frame hands `root.snapshot.spokenScreen()` to the `publish` of its `VoiceOverElements`. That makes what the views said into the view's accessibility elements, in their order, each over its frame: a text, a heading, a button, an image, a switch with its state, a choice with whether it is chosen, and a field that reads the text of its session, a secure field none of it. An element VoiceOver activates runs its hit region's handler in the next frame, so a field takes the focus. A page VoiceOver turns from an element reaches the top scroll region under the element. An element keeps its identity from one publication to the next as `spokenKeeps` says, so VoiceOver's cursor stays on it. VoiceOver hears when an element comes, goes or moves in the list, when the element under its cursor changes what it says, and what a page it turned shows first. An app that does not import the module carries none of it. `tests/ios_voiceover.sh` checks an app on an iOS simulator with VoiceOver on and off.
+**Screen readers** — `speaking()` on a `Platform` answers whether a screen reader runs: VoiceOver on iOS and macOS, and touch exploration, which TalkBack turns on, on Android. The app hands it to `ui.UiRoot.speaking` each frame, and after the frame hands what the views said back:
 
-**TalkBack** — an app that speaks imports `modules/platform/android_talkback.sx` and calls `attach(context.jni, view)` on its `TalkBackNodes` from each Activity's `onCreate` with the view `androidAppAttach` built. From the first attach, `speaking()` on the `AndroidPlatform` answers whether touch exploration is on, which TalkBack turns on, and follows each change Android reports. The app hands `speaking()` to `ui.UiRoot.speaking` each frame, and after the frame hands `root.snapshot.spokenScreen()` to `publish` on the render thread. That makes what the views said into virtual accessibility nodes of the view, in their order, each over its box on screen: a text, a heading, a button, an image, a switch with its state, a choice that is selected or not, and an edit text that reads the text of its session, a secure one none of it. A node TalkBack clicks runs its hit region's handler, so a field takes the focus, and a scroll action on a node reaches the top scroll region under it; each reaches the batch that the next publication hands on. A touch TalkBack explores puts its cursor on the node under it. A node keeps its id from one publication to the next as `spokenKeeps` says, and TalkBack hears when a node comes, goes, moves or changes what it says, and when a click or a scroll landed. Its `deinit`, on the UI thread once the render thread publishes no more, takes the nodes off the view and stops following touch exploration. An app that does not import the module carries none of it. `tests/android_talkback.sh` checks an app on an emulator with TalkBack on and off, through an instrumentation of the app.
+```sx
+root.speaking = platform.speaking() ?? false;
+loop.frame(time.monoNs());
+platform.publishSpoken(root.snapshot.spokenScreen()) catch {};
+```
+
+The host makes what the views said into the elements the reader reads, in their order, each over its frame: a text, a heading, a button, an image, a switch with its state, a choice with whether it is chosen, and a field that reads the text of its session, a secure field none of it. An element the reader activates runs its hit region's handler in the next frame, so a field takes the focus. A page the reader turns from an element reaches the top scroll region under the element. An element keeps its identity from one publication to the next as `spokenKeeps` says, so the reader's cursor stays on it, and the reader hears when an element comes, goes, moves in the list or changes what it says.
+
+On iOS the elements are the `VoiceOverElements` of `modules/platform/uikit_voiceover.sx`, which `uikitAppRun` makes, and an app with its own scene delegate gives them to `UIKitPlatform.reader`. `tests/ios_voiceover.sh` checks an app on an iOS simulator with VoiceOver on and off. On Android they are the virtual nodes of the `TalkBackNodes` of `modules/platform/android_talkback.sx`, which `androidAppAttach` makes. Each action reaches the batch that the next publication hands on, and a touch TalkBack explores puts its cursor on the node under it. `tests/android_talkback.sh` checks an app on an emulator with TalkBack on and off, through an instrumentation of the app. On macOS they are accessibility elements of the window's content view, and the web pages that show come after them.
 
 **Scroll motion** — `@import "modules/ui/scroll.sx"` gives any app inertial scrolling and elastic edges. The app keeps its own input loop, frame clock and drawing, and one `ScrollMotion` for each region and axis:
 
@@ -570,7 +594,7 @@ What the view draws and declares up to `area.end()` is in the coordinates of the
 
 ```sx
 push .{ uiAppearance = .dark } {
-    ui.Button{ label = "Play" };
+    ui.button("Play", play);
 }
 ```
 
@@ -592,7 +616,7 @@ root.clipboard = (*plat) as ui.Clipboard;
 
 **Video and audio** — `AppleMediaPlayer.open(source)` of `modules/platform/apple_media.sx` plays a file or an `http` or `https` URL through AVFoundation on iOS and macOS, and is a `ui.MediaPlayer`. On Android, `AndroidMediaPlayer.open(plat, source)` of `modules/platform/android.sx` plays a file, an asset of the APK or an `http` or `https` URL through `android.media.MediaPlayer`. `ui.videoPlayer`, `ui.videoView` and `ui.audioPlayer` show a player in the layout, with the controls of an HTML media element. [docs/media.md](docs/media.md) describes the player and the views.
 
-**Web pages** — `AppleWebPage.open(size, script)` of `modules/platform/apple_web.sx` is a WKWebView on iOS and macOS, and is a `ui.WebPage`: it loads HTML from a string or from a URL, injects `script` before the scripts of each page, sends messages to the page and takes the messages that the page sends, and gives a snapshot of its pixels. `ui.webView(page, pageSize)` places a page in the layout, scaled to its frame. On UIKit, `gPlat.placeWebPages(gRoot.snapshot.webList.items)` after each frame lays each WKWebView over the frame. On Android, `AndroidWebPage.open(plat, size, script)` of `modules/platform/android.sx` is an `android.webkit.WebView` with no file access and no content access, and `AndroidPlatform.placeWebPages` lays each WebView over the surface. [docs/web.md](docs/web.md) describes the page, the view and the snapshots.
+**Web pages** — `openWebPage(size, script)` on a `Platform` opens a `ui.WebPage`: it loads HTML from a string or from a URL, injects `script` before the scripts of each page, sends messages to the page and takes the messages that the page sends, and gives a snapshot of its pixels. It is a WKWebView on iOS and macOS, and on Android an `android.webkit.WebView` with no file access and no content access. `ui.webView(page, pageSize)` places a page in the layout, scaled to its frame, and `platform.placeWebPages(root.snapshot.webList.items)` after each frame lays each web view over the frame. [docs/web.md](docs/web.md) describes the page, the view and the snapshots.
 
 **A window with no title bar on SDL** — `SdlPlatform{ titleBar = .transparent }` lays a macOS window's content under a title bar that draws its buttons alone; any other host keeps the system's title bar. `windowButtons()` gives the frame those buttons cover, in the window's points from its top-left corner, for a toolbar to keep clear of, and null where the content lies under none: below the system's title bar, in full screen, on another host. `dragRegion` answers whether a point of the content moves the window when dragged. The pointer over such a point is the window's, so the content receives a `.pointerLeave`; a gesture that began on the content keeps the pointer until its button is up. A Windows window has no drag region: SDL's hit test there takes the system's title bar, its buttons and the resize borders for content, so the platform sets none. Under the transparent title bar the active window moves by its drag region alone, so the content takes a press anywhere else in the title bar's strip.
 
@@ -625,6 +649,8 @@ ui.Label{ text = "Price 184.25", family = UI_MONOSPACE };
 
 On Android, `addSystemFaces()` loads the fonts that the device's `/system/etc/fonts.xml` names: the family `sans-serif` as `SYSTEM_UI` and `monospace` as `UI_MONOSPACE`, at the weights, styles and axis values that fonts.xml gives. The variable Roboto of Android 14 thus draws at the weights 100 to 900, upright and italic. `addAndroidFaces(system)` loads the same faces from an `AndroidSystem`: the files of the device, or those of an `AndroidImage`, the system image of an emulator. The families that fonts.xml gives no name are the fallback chain. A code point that a face of a font file holds no glyph for is set in the first family that holds one, in its font nearest to the face's weight and italic. A code point before a variation selector 16 tries the emoji families first, and one before a variation selector 15 tries the other families first. The cache draws the fonts of outlines and of colour bitmaps (CBDT). It passes over a font of colour layers (COLR), such as the `NotoColorEmoji.ttf` of Android 14, and sets emoji in the CBDT `NotoColorEmojiLegacy.ttf`. `addFace` takes the index of a font of a collection, such as Noto CJK's `.ttc`. The GLES3 offscreen target sets its text in the fonts of the API 34 system image of the Android SDK, as a device of that image sets it.
 
+On Linux, `addSystemFaces()` loads the fonts of the desktop: the interface font as `SYSTEM_UI` and the monospace font as `UI_MONOSPACE`, upright and italic at the weights 100 to 900 that the fonts have. Their names are `font-name` and `monospace-font-name` of the GNOME interface settings, or the generic families `system-ui`, `sans-serif` and `monospace` of fontconfig on a host without these settings. `addDesktopFaces(interface, monospace)` loads the families that its two arguments name, each a list with commas between its names. Fontconfig finds the files, and its order for the weight and italic of a face is the fallback chain of the face. A code point that the face holds no glyph for is set in the first font of the chain that holds one. An emoji is set in a font of colour glyphs. The cache passes over a font of colour layers (COLR) without colour bitmaps, and a font of CFF2 outlines. The program opens fontconfig, GIO and Pango at run time, so a build does not link them. `addSystemFaces()` is false on a host without fontconfig.
+
 Text names the OpenType features it is shaped with the same way, as a component's `features` and a `ui.Font`'s: a set of `FontFeatures`, each member an OpenType tag. `tnum` sets every digit to one advance, so a column of numbers lines up and a price keeps its width as its digits change:
 
 ```sx
@@ -632,15 +658,66 @@ ui.Label{ text = "184.25", features = .tnum };
 ui.measureText("184.25", 16.0, .{ features = .tnum });
 ```
 
-**UI scaling text** — text whose size changes from frame to frame, as in a popup an animation scales, misses the glyph cache in each frame and rasterizes its glyphs again. A `ui.Mod` with `scalingText = true` draws the text it holds from the glyph bitmaps of the nearest of 16 size steps to an octave, each bitmap scaled to the text's size, so the frames of the animation find their bitmaps cached. A bitmap is scaled by about 3% at most, so the box turns it on only while the size changes:
+**UI line height and letter spacing** — a `ui.Label` and a `ui.TextStyle` take a `lineHeight` and a `tracking`, as CSS line-height and letter-spacing. `lineHeight`, in points, is the distance from one baseline to the next and the height of a line, with the glyphs centred in it; null takes the face's. `tracking`, in em of the face, is the space after each grapheme cluster: a letter with its marks, or an emoji sequence, takes one. The text measures, wraps, hits and selects with it. Text with a letter spacing sets no optional ligature, and the letters of a cursive script, such as Arabic, stay joined. `measureText`, `paragraphFor` and `layoutParagraph` take both by name:
 
 ```sx
-ui.place(popup, ui.Mod{ scalingText = grow.isAnimating() });
+ui.Label{ text = "Body text that wraps onto a second line", fontSize = 13.0, lineHeight = 18.0, tracking = -0.005 };
+ui.measureText("BUY", 11.0, tracking = 0.12);
+```
+
+**UI boxes** — the dots on a view set its box: its size, what it paints and what it answers. Every builder of the library gives a `ui.View`, and every `ui.View` has them:
+
+```sx
+task_row :: (t: Task) -> ui.View =>
+    ui.hstack(12) {
+        status_icon(t);
+        ui.Label{ text = t.title }.wide();
+        ui.button("Pin", ||_{ id = t.id } { pin(id); });
+    }.pad(x = 12, y = 8).fill(paper, corner = 12, border = line)
+        .onTap(||_{ id = t.id } { open(id); }, says = t.title);
+```
+
+A view has one box, and each dot sets one thing of it, so the last setting wins and their order says nothing. `.box()` starts a new box around the view: `ui.button("Save", save).pad(16)` is a button with more room in it, and `ui.button("Save", save).box().pad(16)` one with room around it. A box holds its view by a pointer, so boxes nest as deep as a program needs.
+
+| Dot | What it sets |
+|---|---|
+| `.pad(8)`, `.pad(x = 12, top = 4)` | the room between the edges of the box and what it holds; a side it does not name keeps what it has |
+| `.size(width = 200, height = 40)` | the size of the whole box, its padding within; an axis it does not name keeps what it has |
+| `.wide()`, `.tall()` | as wide or as tall as there is room, which it shares with the others in its row or column that are |
+| `.maxWidth(520)` | the most the box is wide |
+| `.fill(paint, corner = 12, border = line, shadow = s)` | all the box is painted with: the paint, the corner, the border and its `borderWidth`, the shadows and the `backdropBlur` |
+| `.clip()`, `.mask(paint)`, `.scalingText()` | how what it holds shows |
+| `.opacity(0.5)` | how much of the box and what it holds shows |
+| `.says(.heading("Work"))` | what assistive technology hears for it |
+| `.onTap(act)`, `.onPress(act)`, `.onDrag(act)`, `.onPinch(act)` | what a pointer on it does |
+
+The padding lies inside the fill, and the whole box takes the pointer. What a box holds has all the room inside the padding; in a box of a set height, what is shorter than it stands in its middle. What is taller or wider than a box of a set size starts at the top left corner of its room and runs on past the box. Nothing is cut without `.clip()` or `.mask()`. A view of an app's own takes the dots once a builder gives it back as a `ui.View`, or by `impl ui.Dots for Mine {}`.
+
+**UI taps, presses, drags and pinches** — a box with `.onTap` is a button. A tap anywhere on it runs the handler, and so do Return and Space while it has the focus, which Tab gives it and which a ring shows. It says `says`, or else the texts in it, those of a plain `ui.Label` too. On a finished button `.onTap` takes the place of the button's own handler, and the button keeps its look, its focus and its name:
+
+```sx
+save_button().onTap(|| { save_as(); });
+
+title_bar.onDrag(|d|_{ id } { move_window(id, d.by); });
+map.onPinch(|p| { camera.zoomAt(p.at, camera.zoom * p.scale); });
+window(w).onPress(||_{ id = w.id } { bring_to_front(id); });
+```
+
+`.onDrag` follows a pointer from the time it leaves its place, or leaves it one way with `way = .horizontal`. It gets a `ui.Drag`: the `phase` (`.began`, `.changed`, `.ended`, `.cancelled`), `by`, how far the pointer went since the step before, its `speed` in points a second, and `at`, where it is. `.onPinch` gets a `ui.Pinch`: `scale`, how many times further apart the fingers are than at the step before, `at`, halfway between them, and `by`, how far that point went. Each step is a change, so a handler keeps nothing between them. Lengths are in the points of the box, and `at` starts at its top left corner. A list, an editor or another view that scrolls in the box keeps a drag along its own direction, so a window is dragged by its bar while the list in it scrolls. A `ui.sheet` still closes by a pull down once the list in it shows its top.
+
+The place in the source where a box gets its first handler names it, with how many boxes before it came from there; where that can change while a pointer is down, as in a loop or a helper, `ui.keyed(w.id) { … }` around it, `id =` or a helper's own `site = site` names it instead. A drag or a pinch whose box is gone from the next frame ends with `.cancelled`.
+
+`.onPress` runs as the pointer goes down. The box is no button: it takes no focus and says nothing. It keeps the pointer from what lies under it, so a drag, a pinch or a turn of the wheel on a window moves nothing behind the window; the boxes around it still get them. A view in a box that takes the pointer itself comes first: a button in a row that takes taps, or in a window that takes presses, gets its own tap, and the box around it gets none.
+
+**UI scaling text** — text whose size changes from frame to frame, as in a popup an animation scales, misses the glyph cache in each frame and rasterizes its glyphs again. A box with `.scalingText()` draws the text it holds from the glyph bitmaps of the nearest of 16 size steps to an octave, each bitmap scaled to the text's size, so the frames of the animation find their bitmaps cached. A bitmap is scaled by about 3% at most, so the box turns it on only while the size changes:
+
+```sx
+popup.scalingText(grow.isAnimating());
 ```
 
 Code that draws on a render context sets `rc.scalingText` while it adds such text.
 
-**UI rich text** — a `ui.RichText` builds a paragraph a run at a time, each run in its own `ui.TextStyle`: a `size`, a `ui.Font` (a family, a weight, `italic`, `monospace` and features), a `color`, a `background`, `underline` and `strikethrough`, and the target of a link. A face is italic or monospace as its font file says. Italic text picks an italic face of its family before a nearer weight, and leans where the family has none; monospace text takes the family of the first monospace face loaded where its own has none. `ui.richLabel` wraps the runs to the width it is proposed and makes each piece of a link on a line a hit region: a tap hands the link's target to its handler, and the link says itself as a link. A line is as tall as its tallest run, and its runs share a baseline.
+**UI rich text** — a `ui.RichText` builds a paragraph a run at a time, each run in its own `ui.TextStyle`: a `size`, a `lineHeight`, a `tracking`, a `ui.Font` (a family, a weight, `italic`, `monospace` and features), a `color`, a `background`, `underline` and `strikethrough`, and the target of a link. A face is italic or monospace as its font file says. Italic text picks an italic face of its family before a nearer weight, and leans where the family has none; monospace text takes the family of the first monospace face loaded where its own has none. `ui.richLabel` wraps the runs to the width it is proposed and makes each piece of a link on a line a hit region: a tap hands the link's target to its handler, and the link says itself as a link. A line is as tall as its tallest run, and its runs share a baseline.
 
 ```sx
 rich := ui.RichText{};
@@ -716,39 +793,32 @@ renderer.draw(*scene, camera, w, h);
 if hit := scene.pick(camera, touch.x, touch.y, w, h, 6.0) { select(hit.kind, hit.index); }
 ```
 
-**UI shadows** — a box casts a `ui.Shadow`: an `offset`, a `blur` radius, a `spread` and a `color`, each read as CSS reads them in `box-shadow`. A box's `shadow` falls around it and does not show through it; its `insetShadow` falls inside its edge, over its fill and inside its border. A `ui.Mod`, a `Rect` and a `Button` take both, and a `Mod` casts them whether or not it has a background:
+**UI shadows** — a box casts a `ui.Shadow`: an `offset`, a `blur` radius, a `spread` and a `color`, each read as CSS reads them in `box-shadow`. A box's `shadow` falls around it and does not show through it; its `insetShadow` falls inside its edge, over its fill and inside its border. `.fill` takes both, and the box casts them with or without a paint:
 
 ```sx
-ui.place(tabs, ui.Mod{
-    bg = SURFACE,
-    corner = 22.0,
-    shadow = ui.Shadow{ offset = .{ x = 0.0, y = 12.0 }, blur = 30.0, color = ui.Color.rgba(0, 0, 0, 153) },
-});
+tabs.fill(SURFACE, corner = 22,
+    shadow = ui.Shadow{ offset = .{ x = 0.0, y = 12.0 }, blur = 30.0, color = ui.Color.rgba(0, 0, 0, 153) });
 ```
 
 Code that draws on a render context casts them with `rc.addShadow(frame, radius, shadow)` and `rc.addInsetShadow(frame, radius, shadow)`.
 
-**UI backdrop blur** — a box blurs what the frame has drawn under it. Its `backdropBlur` is the deviation of a Gaussian, the length CSS reads in `backdrop-filter: blur()`. The blur fills the box inside its corners, under the box's shadow and fill, so a translucent `bg` tints the blurred content and what the box holds draws sharp over it. A `ui.Mod`, a `Rect` and a `Button` take it:
+**UI backdrop blur** — a box blurs what the frame has drawn under it. Its `backdropBlur` is the deviation of a Gaussian, the length CSS reads in `backdrop-filter: blur()`. The blur fills the box inside its corners, under the box's shadow and fill, so a translucent paint tints the blurred content and what the box holds draws sharp over it:
 
 ```sx
-ui.place(tabs, ui.Mod{
-    bg = ui.Color.rgba(24, 24, 28, 189),
-    corner = 22.0,
-    backdropBlur = 18.0,
-});
+tabs.fill(ui.Color.rgba(24, 24, 28, 189), corner = 22, backdropBlur = 18);
 ```
 
 Code that draws on a render context blurs with `rc.addBackdropBlur(frame, radius, blur)`.
 
-**UI clips** — a `ui.Mod` with `clip = true` shows what it holds inside its box only, the box's corners rounded by its `corner`:
+**UI clips** — a box with `.clip()` shows what it holds inside itself only, its corners rounded by the `corner` of its fill:
 
 ```sx
-ui.place(photo, ui.Mod{ corner = 22.0, clip = true });
+photo.fill(corner = 22).clip();
 ```
 
 Code that draws on a render context clips with `rc.pushClip(frame, radius)`, which cuts what is drawn until its `rc.popClip()`. A clip inside another cuts to both. A region for a tap, focus, scroll or pan declared inside a clip is bounded by the clip's `frame`, corners included.
 
-**UI masks** — a `ui.Mod` with a `mask` shows what it holds through the alpha of that paint laid over its box, as CSS's `mask-image` does: whole where the paint is opaque, gone where it is clear. The paint is a `Paint` as a fill takes, so a gradient from opaque to clear fades the content out along an edge, and a colour's alpha is one opacity for all of it. The box's own `bg`, border and shadows are not masked. Rows that fade out over the last fifth of their box:
+**UI masks** — a box with a `.mask(paint)` shows what it holds through the alpha of that paint laid over the box, as CSS's `mask-image` does: whole where the paint is opaque, gone where it is clear. The paint is a `Paint` as a fill takes, so a gradient from opaque to clear fades the content out along an edge, and a colour's alpha is one opacity for all of it. The fill of the box itself, its border and its shadows are not masked. Rows that fade out over the last fifth of their box:
 
 ```sx
 FADE :: ui.LinearGradient{
@@ -759,7 +829,7 @@ FADE :: ui.LinearGradient{
         .{ at = 1.0, color = .{ r = 0, g = 0, b = 0, a = 0 } },
     ],
 };
-ui.place(rows, ui.Mod{ mask = FADE });
+rows.mask(FADE);
 ```
 
 Code that draws on a render context masks with `rc.pushMask(box, paint)`, which masks what is drawn until its `rc.popMask()`. What is drawn shows as one picture: where two things overlap, the one under shows no more than it would with no mask. A mask is also the clip to its `box`, for what is drawn and for the regions declared inside it.
@@ -788,7 +858,7 @@ ui.codeField(*code);                     // a cell per scalar the session's limi
 
 A slider declares a `.horizontal` pan region, and a nav stack's back strip a `.right` one: a pointer that leaves the slop goes to the top pan region under its down point whose `PanDirection` it moved in, more along that way than across it, so a drag down a slider in a list scrolls the list. A code field's session is made with its length, `ui.TextInputSession.init(*queue, 6)`: a session with a `limit` keeps the leading scalars an insert has room for, whether the text comes through the queue or from the platform's own text input. The field asks for a number pad (`KeyboardType.number`) and for the code a message brought (`TextContentType.oneTimeCode`). A text field asks for the letters its keyboard capitalizes and for whether it corrects apart from the keyboard's layout: `ui.textField(*ticker, capitals = .all, correction = false)` is the letter keyboard with every letter a capital and nothing corrected. A field that sets neither is capitalized by sentence and corrected when it holds prose, and neither when it is secure, an email, a number, a username, a password or a one-time code.
 
-**UI pinch** — a view declares a pinch region in its `render` as it declares a pan region, and its closure gets a `ui.PinchGesture`: the `phase` (`.began`, `.changed`, `.ended`, `.cancelled`), the `scale`, which is the fingers' distance over their distance where the pinch began, and the `midpoint`, halfway between them:
+**UI pinch** — `.onPinch` on a box follows a pinch. A view that draws itself declares a pinch region in its `render` as it declares a pan region, and its closure gets a `ui.PinchGesture`: the `phase` (`.began`, `.changed`, `.ended`, `.cancelled`), the `scale`, which is the fingers' distance over their distance where the pinch began, and the `midpoint`, halfway between them, with `step` and `by`, how much the two changed since the gesture before:
 
 ```sx
 rc.pinchRegion(id.value, frame, mem.closure(|g: *ui.PinchGesture|_{ chart } {
@@ -803,7 +873,7 @@ A finger that goes down in a pinch region while another finger lies in it makes 
 ```sx
 target := ui.elementId();
 fill := if ui.isDropTargeted(target) then ui.palette().accent else ui.palette().surface;
-ui.dropTarget(ui.place(ui.Label{ text = "Done" }, ui.Mod{ bg = fill }),
+ui.dropTarget(ui.Label{ text = "Done" }.fill(fill),
     mem.closure(|d: *ui.Drop| { board.move(d.items) }), id = target);
 ```
 
@@ -827,18 +897,18 @@ for e in plat.pollEvents() {
 
 An `SdlPlatform` shows SDL's file dialog, which on Linux is the desktop portal's or Zenity's. The dialog lists files by the extensions that `mime.EXTENSIONS` (`modules/std/mime.sx`) has for the types, and every file where it has none for one of them. A thread copies each file into a new directory of the temporary directory. A folder is left out. A dropped text is one `text`, and SDL gives a dropped link as a text.
 
-On a `UIKitPlatform`, `pickPhotos(multiple)` shows the photo picker, which needs no leave to read the library and gives each photo in its first image type, JPEG for a HEIC photo, as `picked` too. The view takes a drop from another app on iPad: a link or a text as itself, and anything else as a copy of its file in the temporary directory.
+`pickPhotos(multiple)` on a `Platform` shows the system's photo picker, and the photos arrive as `picked` too. The SDL and browser hosts show the file picker for `image/*`. The photo picker of a `UIKitPlatform` needs no leave to read the library and gives each photo in its first image type, JPEG for a HEIC photo. The view takes a drop from another app on iPad: a link or a text as itself, and anything else as a copy of its file in the temporary directory.
 
 On an `AndroidPlatform`, the file picker is `ACTION_OPEN_DOCUMENT`, and `pickPhotos(multiple)` shows the photo picker: the system's from API 33, which needs no leave to read the photos, and below it an app that gets content of an image type. The app's Activity hands `onActivityResult` to `sxAndroidActivityResult`. A thread of the host reads each `content://` URI the picker gives through the `ContentResolver` and copies its bytes into a directory of its own under the app's cache directory, with the name and the MIME type the provider gives. The view takes a drag from another app, such as a file from Files, in split screen and in a free-form window: a content URI as a copy of its file, any other URI as `url` and a text as `text`. From API 24 the drop gets the permissions to read the URIs of the other app, which go once the files are copied.
 
-**Dictation** — on a `UIKitPlatform` and an `AndroidPlatform`. `dictate(session)` dictates what the user says into the `TextInputSession` of a text field or an editor, through the system speech recognition and the microphone:
+**Dictation** — on a `Platform`, on iOS, Android and macOS. `dictate(session)` dictates what the user says into the `TextInputSession` of a text field or an editor, through the system speech recognition and the microphone:
 
 ```sx
-button("Dictate", mem.closure(|| { plat.dictate(draft); }));
-button("Stop", mem.closure(|| { plat.stopDictation(); }));
+ui.button("Dictate", || { platform.dictate(draft) catch { note.say("This host does not dictate."); }; });
+ui.button("Stop", || { platform.stopDictation(); });
 ```
 
-The first dictation asks the user to let the app recognize speech and hear the microphone, with the reasons the build gives in `@BuildOptions.speechRecognitionUsage` and `microphoneUsage`, which the Info.plist states. An app that asks without them is stopped. While the microphone hears, each transcription shows as the session's marked run, and the final one is committed at the caret. A space separates the dictated text from the text on each side where neither has one. `stopDictation()` stops the microphone, and the last words land when the recognizer gives its final text. `cancelDictation()` ends the dictation at once and keeps the text that shows. A keyboard edit of the session ends the dictation first, with what it heard, and the microphone stops as `stopDictation()` stops it when the system shows none of the app: as the UIKit scene enters the background, or as the Android Activity stops. Each dictation ends with one `PlatformEvent.dictationEnded`: `.done`, `.denied`, `.unavailable` where the user's language has no recognizer now, or `.failed` with the reason of the system. The session stays until then.
+The first dictation asks the user to let the app recognize speech and hear the microphone, with the reasons the build gives in `@BuildOptions.speechRecognitionUsage` and `microphoneUsage`, which the Info.plist states. An app that asks without them is stopped. While the microphone hears, each transcription shows as the session's marked run, and the final one is committed at the caret. A space separates the dictated text from the text on each side where neither has one. `stopDictation()` stops the microphone, and the last words land when the recognizer gives its final text. `cancelDictation()` ends the dictation at once and keeps the text that shows. A keyboard edit of the session ends the dictation first, with what it heard, and the microphone stops as `stopDictation()` stops it when the system shows none of the app: as the UIKit scene enters the background, or as the Android Activity stops. Each dictation ends with one `PlatformEvent.dictationEnded`: `.done`, `.denied`, `.unavailable` where the user's language has no recognizer now or the device has no microphone, or `.failed` with the reason of the system. The session stays until then.
 
 On an `AndroidPlatform` the dictation goes through `android.speech.SpeechRecognizer`, in free form with partial results, and the recognizer gives its final text once the user stops speaking. From API 23 the first dictation asks the user to let the app record audio, and the app's Activity hands `onRequestPermissionsResult` to `sxAndroidPermissionsAnswered`:
 
@@ -848,7 +918,9 @@ onRequestPermissionsResult :: (self: *Self, requestCode: i32, permissions: *JObj
 }
 ```
 
-With a reason in `microphoneUsage` the manifest claims `android.permission.RECORD_AUDIO`, and with one in `speechRecognitionUsage` it queries the `android.speech.RecognitionService` intent, without which an app does not see the recognizer from API 30. A device with no recognition service ends the dictation `.unavailable`. A recognizer that heard no speech, or none it matched, ends it `.done`. A stop of the Activity stops the microphone as `stopDictation()` does. The SDL hosts do not dictate.
+With a reason in `microphoneUsage` the manifest claims `android.permission.RECORD_AUDIO`, and with one in `speechRecognitionUsage` it queries the `android.speech.RecognitionService` intent, without which an app does not see the recognizer from API 30. A device with no recognition service ends the dictation `.unavailable`. A recognizer that heard no speech, or none it matched, ends it `.done`. A stop of the Activity stops the microphone as `stopDictation()` does.
+
+On macOS an `SdlPlatform` dictates from the app's bundle, whose Info.plist states the reasons, and a dictation outside a bundle ends `.unavailable`. What the user types into the session ends the dictation first. Linux, Windows and a browser raise `PlatformErr.Unsupported`.
 
 **UI hover** — a build reads `ui.isHovered(id)` beside `ui.isPressed(id)`, under the id an element declares its hit region with, and styles the element by the pointer over it:
 
@@ -857,19 +929,23 @@ id := ui.elementId();
 fill := if ui.isPressed(id) then ui.Color.rgba(255, 255, 255, 40)
     else if ui.isHovered(id) then ui.Color.rgba(255, 255, 255, 20)
     else ui.COLOR_TRANSPARENT;
-ui.Tappable(ui.Rect){ child = ui.Rect{ fill = fill, height = 28.0 }, id = id, onTap = open };
+row(name).fill(fill).onTap(open, id = id);
 ```
 
 A mouse hovers the top hit region where its latest event put it, pressed or not, so a button inside a row takes the hover from the row, and a release leaves the hover where the button came up; a touch hovers nothing. The region is found again in each frame that commits, so rows that scroll under a mouse at rest light in turn. The SDL platform reports motion with no button down as `.pointerHover` and the mouse leaving the window as `.pointerLeave`, after which nothing is hovered, and an app pushes both to its root's queue with a batch's other `.input` events.
 
-**What a UI view says** — a component says what it is to assistive technology with its `says`, a `ui.Spoken`: `.silent` (it takes taps and is no element), `.text`, `.heading`, `.button`, `.image`, `.toggle`, `.choice`, `.field`, or `.by(closure)`, a label worked out only while something reads the screen. `ui.tappable` takes it, and a component declares it in its own `render` with `rc.say(frame, what, hit)`, beside the region it declares:
+**What a UI view says** — a component says what it is to assistive technology with its `says`, a `ui.Spoken`: `.silent` (it takes taps and is no element), `.text`, `.heading`, `.button`, `.image`, `.toggle`, `.choice`, `.field`, or `.by(closure)`, a label worked out only while something reads the screen. A box takes it with `.says`, and as a button by the `says` of `.onTap`:
 
 ```sx
-ui.tappable(backIcon, onBack, says = .button("Back"));
-ui.tappable(stockRow, open, says = .by(mem.closure(||_{ stock } -> ui.Spoken {
+ui.Label{ text = "Work", fontSize = 27.0 }.says(.heading("Work"));
+back_icon().onTap(go_back, says = "Back");
+stock_row(stock).onTap(open).says(.by(mem.closure(||_{ stock } -> ui.Spoken {
     .button(format("{}, {}", stock.symbol, stock.price))
 })));
+ui.toggle(*settings.sound).says(.toggle(.{ label = "Sound", on = settings.sound }));
 ```
+
+A box that says something, or takes taps, says it for all in it that only reads: a row is one button, and not a button and three texts. What acts in it stays an element of its own. A box that takes no taps and says what a control is, as the last one does, names the control it holds. A view with a `render` of its own declares what it says with `rc.say(frame, what, hit)`, beside the region it declares.
 
 While `ui.UiRoot.speaking` is set, which the app hands on as it does `reduceMotion`, the committed snapshot's `spokenList` holds a `SpokenRegion { frame, what, hit }` per declaration, in declaration order and bounded by the clip; with it unset the list is empty and `say` does nothing. An element that acts carries its hit region's id in `hit`, and `snapshot.activate(id)` runs the tap handler the committed snapshot holds for that id. `snapshot.unsaid()` lists the hit regions with a tap handler whose id no spoken region carries. A host hands assistive technology's requests to the root's queue: `InputEvent.activate` runs the tap handler of the hit region it names, and `InputEvent.page` reaches the scroll region under its position as a `ScrollInput` of the phase `.page`, which moves the content by its `delta`, in points. `snapshot.spokenScreen()` is what a host publishes: the spoken, focus and scroll regions of the frame. The platform modules that speak read it through `modules/ui/spoken.sx`. `spokenRead(screen, r)` answers what a host reads of the region `r`: its kind, its label, a switch's state or whether a choice is chosen, and for a field whether it is secure and the text of its session. A secure field and an empty field read no text. `spokenScrollUnder(screen, p)` answers the top scroll region under `p`, which a page from there moves. `spokenKeeps` tells which element of the last publication each region of a new one is. A region that acts is the element of its hit region. A region that only reads is the element of the same kind and label, else the element at its own place in the list when that element only reads and is of its kind.
 

@@ -10,47 +10,8 @@
 @import "modules/ui/bidi.sx";
 @import "modules/ui/path.sx";
 @import "modules/ui/tessellator.sx";
+..@import "modules/ui/regions.sx";
 @import "modules/ui/web.sx";
-
-// Where the coordinates in force lie in the scene: they are scaled along each
-// axis, then moved.
-RenderSpace :: struct {
-    scale: Point = .{ x = 1.0, y = 1.0 };
-    origin: Point = .{ x = 0.0, y = 0.0 };
-
-    // A point of these coordinates in the scene, and `back` a point of the
-    // scene in these.
-    point :: (self: RenderSpace, p: Point) -> Point =>
-        .{ x = p.x * self.scale.x + self.origin.x, y = p.y * self.scale.y + self.origin.y };
-
-    back :: (self: RenderSpace, p: Point) -> Point =>
-        .{ x = (p.x - self.origin.x) / self.scale.x, y = (p.y - self.origin.y) / self.scale.y };
-
-    frame :: (self: RenderSpace, f: Frame) -> Frame {
-        o := self.point(f.origin);
-        Frame.make(o.x, o.y, f.size.width * self.scale.x, f.size.height * self.scale.y)
-    }
-
-    frameBack :: (self: RenderSpace, f: Frame) -> Frame {
-        o := self.back(f.origin);
-        Frame.make(o.x, o.y, f.size.width / self.scale.x, f.size.height / self.scale.y)
-    }
-
-    // A movement across the scene in these coordinates.
-    travelBack :: (self: RenderSpace, d: Point) -> Point => .{ x = d.x / self.scale.x, y = d.y / self.scale.y };
-
-    // These coordinates, where the scene they lie in lies in `outer`.
-    within :: (self: RenderSpace, outer: RenderSpace) -> RenderSpace => .{
-        scale = .{ x = self.scale.x * outer.scale.x, y = self.scale.y * outer.scale.y },
-        origin = outer.point(self.origin),
-    };
-
-    toScene :: (self: RenderSpace) -> Affine =>
-        .{ a = self.scale.x, d = self.scale.y, tx = self.origin.x, ty = self.origin.y };
-
-    fromScene :: (self: RenderSpace) -> Affine =>
-        .{ a = 1.0 / self.scale.x, d = 1.0 / self.scale.y, tx = -self.origin.x / self.scale.x, ty = -self.origin.y / self.scale.y };
-}
 
 RenderNodeType :: enum {
     rect;
@@ -264,21 +225,6 @@ RenderNode :: struct {
     depth: i64;
 }
 
-// Pixels a view draws: RGBA, 8 bits a channel and straight alpha, rows
-// top-down and tightly packed. The renderer keeps one texture for each
-// `id`, so two bitmaps of one id hold the same pixels. `nextBitmapId` gives
-// an id that no other bitmap of the process holds.
-Bitmap :: struct {
-    id: u64;
-    width: i64;
-    height: i64;
-    pixels: string;
-}
-
-private gBitmapIds : u64 = 0;
-
-nextBitmapId :: () -> u64 => @atomicFetchAdd(u64, *gBitmapIds, 1, .acqRel) + 1;
-
 // A texture laid over a quad: its corners in order around it, and the
 // point of the texture each corner shows.
 TexturedQuad :: struct {
@@ -445,27 +391,6 @@ HitPolicy :: enum {
                   // the region below in paint order
 }
 
-// A focus declaration: focusable elements declare beside their hit regions;
-// DECLARATION order is the tab-traversal order — no
-// registry. The handlers fire at delivery from the CURRENT
-// committed snapshot, re-supplied each frame like hit-region
-// closures. What the platform shell polls to drive the soft keyboard is
-// the keyboard a region asks for, null for one that takes keys alone, and
-// the session its text input edits directly.
-FocusRegion :: struct {
-    id: u64;
-    frame: Frame;
-    onKey: ?Closure(*KeyEvent) = null;
-    onText: ?Closure(string) = null;
-    onComposition: ?Closure(*CompositionEvent) = null;
-    onDeleteBackward: ?Closure() = null;
-    onDeleteForward: ?Closure() = null;
-    keyboard: ?TextInputTraits = null;
-    session: ?*TextInputSession = null;
-    // Tab and Shift+Tab go to onKey and do not move the focus.
-    takesTab: bool = false;
-}
-
 // An interactive region declared during render: paint order = emission order,
 // so the last containing region whose policy does not fail the point is the
 // top hit. The id is the raw ElementId hash — render.sx sits below compose.sx.
@@ -480,25 +405,17 @@ HitRegion :: struct {
     // committed snapshot's handler at recognition — fire-time resolution,
     // never a retained callback.
     onTap: ?Closure() = null;
+    // Runs as a pointer goes down on the region, which keeps the pointer from
+    // the regions that lie under it.
+    onPress: ?Closure() = null;
 }
 
-// A scrollable region declared during render, paint-ordered like hit regions:
-// of the ones that contain a point, a gesture there reaches the last one it
-// moves along the `axis` of. One with no axis takes every direction. `motion`
-// is what `onScroll` moves, for a region whose content moves on its own.
-ScrollRegion :: struct {
-    id: u64;
-    frame: Frame;
-    space: RenderSpace = .{};
-    axis: ?ScrollAxis = null;
-    motion: ?*ScrollMotion = null;
-    onScroll: ?Closure(*ScrollInput) = null;
-    // How many clips were in force where it was declared.
-    clips: i64 = 0;
-    // How many hit regions were declared by the end of its content: the ones
-    // after it lie over the content. Null while no clip ended the content.
-    hitsWithin: ?i64 = null;
-}
+// The regions other than hit regions reach a pointer whatever hit region is on
+// top, but for one with an `onPress` that lies over them. `hitsWithin` is how
+// many hit regions were declared by the end of the view the region is of: the
+// ones after them lie over it or beside it. A region ends where it is declared,
+// unless its view holds others and says by `RenderContext.endRegions` where
+// they end.
 
 // The way a pointer leaves the slop for a pan region to take it: more along
 // that way than across it.
@@ -522,12 +439,15 @@ PanPhase :: enum {
     cancelled;
 }
 
-// What the router hands a pan region. `translation` runs from the down
-// point to the pointer. `velocity` is in points per second over the latest
+// What the router hands a pan region. `at` is where the pointer is,
+// `translation` runs from the down point to it, and `by` from where it was at
+// the gesture before. `velocity` is in points per second over the latest
 // move, and a release taken after the pointer rested carries none.
 PanGesture :: struct {
     phase: PanPhase;
+    at: Point = .{ x = 0.0, y = 0.0 };
     translation: Point = .{ x = 0.0, y = 0.0 };
+    by: Point = .{ x = 0.0, y = 0.0 };
     velocity: Point = .{ x = 0.0, y = 0.0 };
     timeNs: i64 = 0;
 }
@@ -541,16 +461,23 @@ PanRegion :: struct {
     space: RenderSpace = .{};
     direction: PanDirection;
     onPan: ?Closure(*PanGesture) = null;
+    // Whether it takes a drag from a scroll region in it that shows the edge
+    // the drag pulls away from, as a sheet takes a pull on a list at its top.
+    pastEdges: bool = false;
+    hitsWithin: i64;
 }
 
 // What the router hands a pinch region. `scale` is the distance between the
 // two fingers over their distance where the pinch began, and `midpoint` lies
 // halfway between them. A host's own pinch, a trackpad's, brings its scale,
-// and its midpoint is where the pointer stands.
+// and its midpoint is where the pointer stands. `step` is the scale over that
+// of the gesture before, and `by` how far the midpoint moved since.
 PinchGesture :: struct {
     phase: PinchPhase;
     scale: f32 = 1.0;
+    step: f32 = 1.0;
     midpoint: Point = .{ x = 0.0, y = 0.0 };
+    by: Point = .{ x = 0.0, y = 0.0 };
     timeNs: i64 = 0;
 }
 
@@ -562,6 +489,7 @@ PinchRegion :: struct {
     frame: Frame;
     space: RenderSpace = .{};
     onPinch: ?Closure(*PinchGesture) = null;
+    hitsWithin: i64;
 }
 
 // A region a secondary click or a long press opens a context menu over,
@@ -571,6 +499,7 @@ ContextRegion :: struct {
     id: u64;
     frame: Frame;
     onContext: Closure(Point);
+    hitsWithin: i64;
 }
 
 // A view a pointer drags inside the app, paint-ordered like the other
@@ -579,6 +508,7 @@ DragRegion :: struct {
     id: u64;
     frame: Frame;
     items: []DropItem;
+    hitsWithin: i64;
 }
 
 // A view a drag drops on, paint-ordered like the other regions: the top one
@@ -588,6 +518,20 @@ DropRegion :: struct {
     frame: Frame;
     space: RenderSpace = .{};
     onDrop: Closure(*Drop);
+    hitsWithin: i64;
+}
+
+// How many regions of each kind a frame declared by now, and how many elements
+// speak.
+RegionCounts :: struct {
+    hits: i64 = 0;
+    spokens: i64 = 0;
+    scrolls: i64 = 0;
+    pans: i64 = 0;
+    pinches: i64 = 0;
+    contexts: i64 = 0;
+    drags: i64 = 0;
+    drops: i64 = 0;
 }
 
 // Where an end of a selection lies: the text, by its place among the texts
@@ -691,47 +635,42 @@ AnchorRegion :: struct {
     frame: Frame;
 }
 
-SpokenToggle :: struct {
-    label: string = "";
-    on: bool = false;
+// Whether it says what a control is, which is used and not only read.
+private acts :: (what: Spoken) -> bool {
+    match what {
+        case .button: |_| true;
+        case .link: |_| true;
+        case .toggle: |_| true;
+        case .choice: |_| true;
+        case .field: |_| true;
+        else: false;
+    }
 }
 
-SpokenChoice :: struct {
-    label: string = "";
-    chosen: bool = false;
+// What a view that takes taps says, where it was given what only reads.
+private asButton :: (what: Spoken) -> Spoken {
+    match what {
+        case .text: |t| .button(t);
+        case .heading: |t| .button(t);
+        case .image: |t| .button(t);
+        else: what;
+    }
 }
 
-// What a view says to assistive technology. A `silent` view takes taps and is
-// no element. `by` is what the view says, worked out only while something
-// reads the screen.
-Spoken :: enum {
-    silent;
-    text: string;
-    heading: string;
-    button: string;
-    link: string;
-    image: string;
-    toggle: SpokenToggle;
-    choice: SpokenChoice;
-    field: string;
-    by: Closure() -> Spoken;
-}
-
-// What the view over `frame` says, declaration-ordered, and the id of the hit
-// region it acts through; a view that only reads acts through none.
-SpokenRegion :: struct {
-    frame: Frame;
-    what: Spoken;
-    hit: ?u64 = null;
-}
-
-// What a committed frame says, for a host to publish to assistive technology:
-// the spoken regions in declaration order, the focus regions whose sessions
-// the fields read, and the scroll regions a page moves, in paint order.
-SpokenScreen :: struct {
-    spoken: []SpokenRegion = .[];
-    focuses: []FocusRegion = .[];
-    scrolls: []ScrollRegion = .[];
+// The text of what a view says; none of one that says nothing.
+private spokenLabel :: (what: Spoken) -> string {
+    match what {
+        case .silent: "";
+        case .text: |t| t;
+        case .heading: |t| t;
+        case .button: |t| t;
+        case .link: |t| t;
+        case .image: |t| t;
+        case .toggle: |t| t.label;
+        case .choice: |c| c.label;
+        case .field: |t| t;
+        case .by: |_| "";
+    }
 }
 
 // How deep clips nest, a mask counting as the clip to its box.
@@ -813,11 +752,40 @@ RenderContext :: struct {
         f
     }
 
-    hitRegion :: (self: *RenderContext, id: u64, frame: Frame, policy: ?Closure(Point) -> HitPolicy = null, onTap: ?Closure() = null) {
+    hitRegion :: (self: *RenderContext, id: u64, frame: Frame, policy: ?Closure(Point) -> HitPolicy = null, onTap: ?Closure() = null, onPress: ?Closure() = null) {
         if self.hits == null { return; }
         if f := self.bounded(frame) {
-            self.hits.append(.{ id = id, frame = f, space = self.space, policy = policy, onTap = onTap });
+            self.hits.append(.{ id = id, frame = f, space = self.space, policy = policy, onTap = onTap, onPress = onPress });
         }
+    }
+
+    hitCount :: (self: *RenderContext) -> i64 {
+        if self.hits == null { return 0; }
+        self.hits.len
+    }
+
+    regionCounts :: (self: *RenderContext) -> RegionCounts {
+        c := RegionCounts{ hits = self.hitCount() };
+        if self.spokens != null { c.spokens = self.spokens.len; }
+        if self.scrolls != null { c.scrolls = self.scrolls.len; }
+        if self.pans != null { c.pans = self.pans.len; }
+        if self.pinches != null { c.pinches = self.pinches.len; }
+        if self.contexts != null { c.contexts = self.contexts.len; }
+        if self.drags != null { c.drags = self.drags.len; }
+        if self.drops != null { c.drops = self.drops.len; }
+        c
+    }
+
+    // The view that declared the regions counted from `from` to `to`, before
+    // what it holds drew, ends here.
+    endRegions :: (self: *RenderContext, from: RegionCounts, to: RegionCounts) {
+        end := self.hitCount();
+        for i in from.scrolls..to.scrolls { self.scrolls.items[i].hitsWithin = end; }
+        for i in from.pans..to.pans { self.pans.items[i].hitsWithin = end; }
+        for i in from.pinches..to.pinches { self.pinches.items[i].hitsWithin = end; }
+        for i in from.contexts..to.contexts { self.contexts.items[i].hitsWithin = end; }
+        for i in from.drags..to.drags { self.drags.items[i].hitsWithin = end; }
+        for i in from.drops..to.drops { self.drops.items[i].hitsWithin = end; }
     }
 
     focusRegion :: (self: *RenderContext, id: u64, frame: Frame, onKey: ?Closure(*KeyEvent) = null, onText: ?Closure(string) = null, keyboard: ?TextInputTraits = null, onComposition: ?Closure(*CompositionEvent) = null, onDeleteBackward: ?Closure() = null, onDeleteForward: ?Closure() = null, session: ?*TextInputSession = null, takesTab: bool = false) {
@@ -833,11 +801,16 @@ RenderContext :: struct {
     // `motion` is the motion that `onScroll` hands its input to, and none for
     // a region whose content never moves on its own. A press that stops it
     // does nothing to the content, which is what is declared up to the end of
-    // the next clip.
-    scrollRegion :: (self: *RenderContext, id: u64, frame: Frame, axis: ?ScrollAxis, motion: ?*ScrollMotion, onScroll: ?Closure(*ScrollInput) = null) {
+    // the next clip. `shows` tells which edges of the content are in sight.
+    scrollRegion :: (self: *RenderContext, id: u64, frame: Frame, axis: ?ScrollAxis, motion: ?*ScrollMotion, onScroll: ?Closure(*ScrollInput) = null, shows: ScrollShows = .{}) {
         if self.scrolls == null { return; }
         if f := self.bounded(frame) {
-            self.scrolls.append(.{ id = id, frame = f, space = self.space, axis = axis, motion = motion, onScroll = onScroll, clips = self.clipCount });
+            self.scrolls.append(.{
+                id = id, frame = f, space = self.space, axis = axis, motion = motion, onScroll = onScroll, clips = self.clipCount,
+                shows = shows,
+                pansBefore = if self.pans != null then self.pans.len else 0,
+                hitsWithin = if motion == null then self.hitCount() else null,
+            });
         }
     }
 
@@ -854,7 +827,8 @@ RenderContext :: struct {
         s := motion.advance(self.frameNs, .{ viewport = viewport, content = content, reduceMotion = self.reduceMotion });
         if s.needsFrame { self.requestFrame(); }
         if content > viewport {
-            self.scrollRegion(id, frame, motion.axis, motion, mem.closure(|e: *ScrollInput|_{ motion } { motion.handle(e.*); }));
+            self.scrollRegion(id, frame, motion.axis, motion, mem.closure(|e: *ScrollInput|_{ motion } { motion.handle(e.*); }),
+                .{ start = s.offset <= 0.0, end = s.offset >= content - viewport });
         }
         self.pushClip(frame);
         outer := self.space;
@@ -879,38 +853,38 @@ RenderContext :: struct {
         if self.wants != null { self.wants.* = true; }
     }
 
-    panRegion :: (self: *RenderContext, id: u64, frame: Frame, direction: PanDirection, onPan: ?Closure(*PanGesture) = null) {
+    panRegion :: (self: *RenderContext, id: u64, frame: Frame, direction: PanDirection, onPan: ?Closure(*PanGesture) = null, pastEdges: bool = false) {
         if self.pans == null { return; }
         if f := self.bounded(frame) {
-            self.pans.append(.{ id = id, frame = f, space = self.space, direction = direction, onPan = onPan });
+            self.pans.append(.{ id = id, frame = f, space = self.space, direction = direction, onPan = onPan, pastEdges = pastEdges, hitsWithin = self.hitCount() });
         }
     }
 
     pinchRegion :: (self: *RenderContext, id: u64, frame: Frame, onPinch: ?Closure(*PinchGesture) = null) {
         if self.pinches == null { return; }
         if f := self.bounded(frame) {
-            self.pinches.append(.{ id = id, frame = f, space = self.space, onPinch = onPinch });
+            self.pinches.append(.{ id = id, frame = f, space = self.space, onPinch = onPinch, hitsWithin = self.hitCount() });
         }
     }
 
     contextRegion :: (self: *RenderContext, id: u64, frame: Frame, onContext: Closure(Point)) {
         if self.contexts == null { return; }
         if f := self.bounded(frame) {
-            self.contexts.append(.{ id = id, frame = f, onContext = onContext });
+            self.contexts.append(.{ id = id, frame = f, onContext = onContext, hitsWithin = self.hitCount() });
         }
     }
 
     dragRegion :: (self: *RenderContext, id: u64, frame: Frame, items: []DropItem) {
         if self.drags == null { return; }
         if f := self.bounded(frame) {
-            self.drags.append(.{ id = id, frame = f, items = items });
+            self.drags.append(.{ id = id, frame = f, items = items, hitsWithin = self.hitCount() });
         }
     }
 
     dropRegion :: (self: *RenderContext, id: u64, frame: Frame, onDrop: Closure(*Drop)) {
         if self.drops == null { return; }
         if f := self.bounded(frame) {
-            self.drops.append(.{ id = id, frame = f, space = self.space, onDrop = onDrop });
+            self.drops.append(.{ id = id, frame = f, space = self.space, onDrop = onDrop, hitsWithin = self.hitCount() });
         }
     }
 
@@ -983,14 +957,78 @@ RenderContext :: struct {
     // through. A `by` runs here, so only while the spoken list is filled.
     say :: (self: *RenderContext, frame: Frame, what: Spoken, hit: ?u64 = null) {
         if self.spokens == null { return; }
-        if f := self.bounded(frame) {
-            said := what;
-            match what {
-                case .by: |make| { said = make(); }
-                else: {}
-            }
-            self.spokens.append(.{ frame = f, what = said, hit = hit });
+        if r := self.spokenRegion(frame, what, hit) { self.spokens.append(r); }
+    }
+
+    // The view over `frame` draws `text` and does not say it: a button around
+    // it is named by it.
+    quiet :: (self: *RenderContext, frame: Frame, text: string) {
+        if self.spokens == null { return; }
+        if f := self.bounded(frame) { self.spokens.append(.{ frame = f, what = .text(text), quiet = true }); }
+    }
+
+    spokenRegion :: (self: *RenderContext, frame: Frame, what: Spoken, hit: ?u64) -> ?SpokenRegion {
+        f := self.bounded(frame) ?? return null;
+        said := what;
+        match what {
+            case .by: |make| { said = make(); }
+            else: {}
         }
+        SpokenRegion{ frame = f, what = said, hit = hit }
+    }
+
+    // What the view over `frame` says for all it holds, which was declared
+    // since `from`. It takes the place of the elements in it that only read,
+    // and comes before the ones that act. A view that acts through `hit` is a
+    // button of the text it says, or of what they read where it says nothing
+    // of its own. Any other view with nothing to say leaves them. One that acts
+    // through none and says what a control is speaks for the one control it
+    // holds.
+    sayFor :: (self: *RenderContext, from: RegionCounts, frame: Frame, what: ?*Spoken, hit: ?u64) {
+        if self.spokens == null or (what == null and hit == null) { return; }
+        own : ?SpokenRegion = null;
+        if w := what { own = self.spokenRegion(frame, w.*, hit); }
+        if r := own {
+            if hit != null {
+                r.what = asButton(r.what);
+            } else if acts(r.what) {
+                r.hit = self.onlyControl(from.hits);
+            }
+            own = r;
+        }
+        read := StringBuilder.init(context.allocator);
+        kept : List(SpokenRegion) = .{};
+        for r in self.spokens.items[from.spokens..self.spokens.len] {
+            if h := r.hit {
+                if o := own { if o.hit == h { continue; } }
+                kept.append(r);
+                continue;
+            }
+            label := spokenLabel(r.what);
+            if label.len == 0 { continue; }
+            if read.bytes.len > 0 { read.write(", "); }
+            read.write(label);
+        }
+        self.spokens.len = from.spokens;
+        if r := own {
+            self.spokens.append(r);
+        } else if what == null and read.bytes.len > 0 {
+            self.say(frame, .button(read.finish()), hit);
+        }
+        for r in kept { self.spokens.append(r); }
+    }
+
+    // The one hit region that takes taps of those declared since `from`; null
+    // where there is none, or more than one.
+    onlyControl :: (self: *RenderContext, from: i64) -> ?u64 {
+        if self.hits == null { return null; }
+        one : ?u64 = null;
+        for r in self.hits.items[from..self.hits.len] {
+            if r.onTap == null { continue; }
+            if o := one { if o != r.id { return null; } }
+            one = r.id;
+        }
+        one
     }
 
     addRect :: (self: *RenderContext, frame: Frame, fill: Paint) {
@@ -1486,4 +1524,18 @@ RenderContext :: struct {
 private caretIn :: (frame: Frame, para: *Paragraph, byte: i64) -> Frame {
     c := para.caretRect(math.min(byte, para.text.len));
     Frame.make(frame.origin.x + c.origin.x, frame.origin.y + c.origin.y, c.size.width, c.size.height)
+}
+
+// Draws the snapshot of each page of `regions` over all that `tree` holds,
+// in the order of the regions, as a host lays its web views over the frame.
+// A page with no snapshot draws nothing.
+composeWebPages :: (tree: *RenderTree, regions: []WebRegion) {
+    for r in regions {
+        picture := r.page.snapshot() ?? continue;
+        tree.add(.{ type = .clipPush, frame = r.clip });
+        if r.opacity < 1.0 { tree.add(.{ type = .opacityPush, opacity = r.opacity }); }
+        tree.add(.{ type = .image, frame = r.frame, bitmap = picture, uvMin = Point.zero(), uvMax = .{ x = 1.0, y = 1.0 }, opacity = r.opacity });
+        if r.opacity < 1.0 { tree.add(.{ type = .opacityPop }); }
+        tree.add(.{ type = .clipPop });
+    }
 }
