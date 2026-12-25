@@ -950,7 +950,7 @@ rc.pinchRegion(id.value, frame, mem.closure(|g: *ui.PinchGesture|_{ chart } {
 
 A finger that goes down in a pinch region while another finger lies in it makes the region's pinch with that finger. The first finger can already pan the region or drag a list that holds it: the pan ends `.cancelled` and the list's drag is cancelled, so the list stops. A lift of either finger ends the pinch, and a cancel cancels it; the finger left down does nothing more. With one finger down, a pinch region changes nothing. Outside a pinch, a region serves one finger at a time: a finger that goes down takes no button, list or pan region where another finger holds one under it, so two fingers on one button tap it once. A trackpad's pinch arrives as `InputEvent.pinch`, with its scale since it began, and reaches the pinch region under the pointer. The UIKit host hands UI each touch as a pointer of its own. An Android Activity hands each `MotionEvent` to `sxAndroidPushMotionEvent(plat, event)`, which takes every pointer the event names with its id. The SDL host hands on the trackpad's pinch at the pointer.
 
-**UI overlays** — a dialog, a sheet, a menu, a popover, a tooltip and toasts are dots of the view they belong to, and a block builds what they show:
+**UI overlays** — a dialog, a sheet, a menu, a popover, a tooltip and toasts are dots of the view they belong to. A block builds what a dialog, a sheet, a menu or a popover shows:
 
 ```sx
 page().sheet(*app.editing) { form(); ui.button("Done", close); }
@@ -966,11 +966,11 @@ icon_button().tooltip("Search");
 page().toasts(*app.toasts)
 ```
 
-A dialog, a sheet and a popover show while the flag is set, and closing one clears it. A dialog is 320 points wide where `width` says nothing. Each overlay is as tall as its content, never taller than the screen, and scrolls content that is. A `.menu()` opens by a tap, Return, Space and Down, also on a finished button, and a `.contextMenu()` by a secondary click or a long press, at the pointer. SX draws both on every system. A menu item runs its action and closes the menu; the shortcut it shows runs it while the menu is open.
+A dialog, a sheet and a popover show while the flag is set, and closing one clears it. A dialog is 320 points wide where `width` says nothing. All but a tooltip and toasts are as tall as their content, never taller than the screen, and scroll content that is. A `.menu()` opens by a tap, Return, Space and Down, also on a finished button, and a `.contextMenu()` by a secondary click or a long press, at the pointer. SX draws both on every system. A menu item runs its action and closes the menu; the shortcut it shows runs it while the menu is open.
 
 An overlay that takes input takes it from all that is under it, which a screen reader does not read either, and Tab stays in it. It takes the focus as it opens. As it closes, the control that opened it has the focus again, or the field that the user types in. Escape closes the overlay on top, unless a field composes a word, and `root.overlays.closeTop()` does the same for the Back of a system. The overlays of a page of a `ui.navStack` wait while another page covers it.
 
-`uiOverlayLook` of the context has the look of the overlays: the `surface`, `border`, `corner`, `shadow` and `backdropBlur` of each, and the `shade` over what is under a dialog or a sheet. What it leaves null is of the palette:
+`uiOverlayLook` of the context has the look of dialogs, sheets, menus and popovers: their `surface`, `border`, `corner`, `shadow` and `backdropBlur`, and the `shade` over what is under a dialog or a sheet. Without a `surface` they have that of the palette, and without a `corner` that of their kind:
 
 ```sx
 push .{ uiOverlayLook = .{ surface = PAPER, shade = DIM, corner = 18.0 } } { page().dialog(*app.asking) { … } }
