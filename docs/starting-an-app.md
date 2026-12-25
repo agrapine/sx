@@ -85,6 +85,32 @@ ui.post(|| { context.app.count += 1; });
 The work runs in the next frame, inside `host.show`. It can come from any thread
 and before the host is there.
 
+### Rest
+
+An app draws a frame when something happens or when something it shows asks for
+one, and rests in between: `host.wait()` sleeps on a desktop, the display link of
+iOS is paused, the render thread of Android waits, and a browser is asked for no
+frame. A resting app takes no CPU time.
+
+What the toolkit moves asks for its frames itself: a scroll that coasts, a page that
+slides, a spinner, a tooltip that waits, a video. A view of your own asks while it
+draws or builds:
+
+```sx
+if self.moves(context.uiFrameNs) { ui.frameNow(); }     // the next refresh of the display
+ui.frameAt(self.shownNs + 3_000_000_000);               // then, and not before
+```
+
+An app that changes something elsewhere, on another thread or as an answer comes,
+uses `ui.post`, or changes it and calls `host.wake()`. Without one of them the change
+shows with the next frame that something else asks for.
+
+`host.shownFrames()` tells when the display showed the frames since the last call:
+`f.frame` counts them, `f.input` is the time of the first input that the frame
+handled, and `f.at` is when it showed, null for a frame that never did. So `f.at -
+f.input` is how long the user waited. It is null where the system does not tell: only
+Metal does.
+
 ## macOS
 
 The app runs its own loop. A delegate is optional.
