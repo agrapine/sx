@@ -1,6 +1,6 @@
 # Video and audio
 
-`ui/fluent` plays video and audio through a player that the host gives. On
+`ui` plays video and audio through a player that the host gives. On
 iOS and macOS, the player is AVFoundation's, and on Android it is
 `android.media.MediaPlayer`. A video view draws the picture
 of a player in the frame that the layout gives it, and a bar of controls
@@ -199,10 +199,10 @@ out := try audio.openOutput(48000, 2, *fill);
 
 | View | What it shows |
 |---|---|
-| `fluent.videoView(player, fit, label)` | the picture, fitted into the frame by `.fit` or `.fill` |
-| `fluent.mediaControls(player)` | the bar of controls, 44 points high and as wide as the layout offers |
-| `fluent.videoPlayer(player, fit, label)` | the picture, with the controls on a dark bar over its bottom edge |
-| `fluent.audioPlayer(player)` | the controls on a surface with round ends |
+| `ui.videoView(player, fit, label)` | the picture, fitted into the frame by `.fit` or `.fill` |
+| `ui.mediaControls(player)` | the bar of controls, 44 points high and as wide as the layout offers |
+| `ui.videoPlayer(player, fit, label)` | the picture, with the controls on a dark bar over its bottom edge |
+| `ui.audioPlayer(player)` | the controls on a surface with round ends |
 
 Until the first picture, a video view draws a placeholder in the palette's
 `surface`. With a proposal on one axis only, the view takes the other axis

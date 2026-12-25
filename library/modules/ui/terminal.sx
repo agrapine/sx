@@ -1,0 +1,301 @@
+// The UI view of a `term.Terminal`.
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/render.sx";
+@import "modules/ui/font.sx";
+@import "modules/ui/glyph_cache.sx";
+@import "modules/ui/paragraph.sx";
+@import "modules/ui/input.sx";
+@import "modules/ui/ansi.sx";
+@import "modules/ui/view.sx";
+@import "modules/ui/identity.sx";
+@import "modules/ui/focus.sx";
+@import "modules/ui/environment.sx";
+@import "modules/ui/state.sx";
+@import "modules/ui/loop.sx";
+@import "modules/ui/pointer.sx";
+@import "modules/ui/scroll.sx";
+
+// The lines a step of a discrete wheel scrolls the scrollback.
+private WHEEL_LINES :f32: 3.0;
+
+// The cells of a terminal in a monospace face, a cell as wide as an M and as
+// tall as a line, under the ANSI colours of `colors`. A wide character takes
+// two cells. Text with no colour of its own is in `foreground`, on the
+// colours' background. The caret is a block where the view has the focus and
+// a frame elsewhere.
+//
+// The view shows the rows its frame holds, at least 1, by the columns it
+// holds, at least 2: when that size is not the terminal's, layout resizes
+// the terminal and hands the new size to `onResize`. Scroll input moves the
+// scrollback above the screen by whole lines, and a drag's fling carries on.
+//
+// A tap points the focus at the view. Typed text goes to the program, a
+// line break as Enter, and so do Escape, Tab, the arrow keys, Backspace and
+// Delete. Tab does not move the focus out of the view. An editing chord
+// under Control is the control character of its letter, and a paste chord
+// without Control sends the clipboard's text as a paste.
+TerminalView :: @OpenVariant(View) {
+    terminal: *term.Terminal;
+    // How far the view stands past its last whole line, and how it moves,
+    // kept across builds.
+    motion: *ScrollMotion;
+    id: ElementId = .{};
+    fontSize: f32 = context.uiFontSize;
+    family: ?string = context.uiFontFamily;
+    colors: ansi.Colors = ansi.colorsFor(context.uiAppearance);
+    foreground: Color = palette().text;
+    onResize: ?Closure(term.Winsize) = null;
+
+    font :: (self: *TerminalView) -> Font => Font{ family = self.family, monospace = true };
+
+    cell :: (self: *TerminalView) -> Size => measureText("M", self.fontSize, self.font());
+
+    fit :: (self: *TerminalView, proposal: ProposedSize) -> Size {
+        cell := self.cell();
+        Size{
+            width = proposal.width ?? (cell.width * self.terminal.cols as f32),
+            height = proposal.height ?? (cell.height * self.terminal.rows as f32),
+        }
+    }
+
+    layout :: (self: *TerminalView, bounds: Frame) {
+        cell := self.cell();
+        cols := (bounds.size.width / cell.width) as i64;
+        rows := (bounds.size.height / cell.height) as i64;
+        if cols < 2 { cols = 2; }
+        if rows < 1 { rows = 1; }
+        t := self.terminal;
+        if rows != t.rows or cols != t.cols {
+            t.resize(rows, cols);
+            if onResize := self.onResize {
+                onResize(term.Winsize{ rows = rows as u16, cols = cols as u16,
+                    xpixel = (cols as f32 * cell.width) as u16, ypixel = (rows as f32 * cell.height) as u16 });
+            }
+        }
+        m := self.motion;
+        if context.uiInput != null and !context.uiInput.scrolledLast(self.id.value) { m.stop(); }
+        m.wheelStep = WHEEL_LINES * cell.height;
+        ends := LineEnds{ terminal = t, line = cell.height };
+        m.move(context.uiFrameNs, *ends, bounds.size.height, context.uiReduceMotion);
+    }
+
+    render :: (self: *TerminalView, rc: *RenderContext, frame: Frame) {
+        t := self.terminal;
+        cell := self.cell();
+        rc.addRect(frame, self.colors.background);
+        rc.hitRegion(self.id.value, frame, null, mem.closure(||_{ id = self.id } {
+            context.uiFocus.requestFocus(id)
+        }));
+        rc.focusRegion(self.id.value, frame,
+            mem.closure(|e: *KeyEvent|_{ t } { sendKey(t, e) }),
+            mem.closure(|s: string|_{ t } { t.typeText(s) }),
+            TextInputTraits{ capitals = .none, correction = false },
+            null,
+            mem.closure(||_{ t } { t.key(.backspace) }),
+            mem.closure(||_{ t } { t.key(.delete) }),
+            takesTab = true);
+        m := self.motion;
+        rc.scrollRegion(self.id.value, frame, .vertical, m, mem.closure(|e: *ScrollInput|_{ m } { m.handle(e.*) }));
+        if m.needsFrame() { rc.requestFrame(); }
+        rc.pushClip(frame);
+        for r in 0 .. t.rows {
+            self.drawLine(rc, t.shown(r), frame.origin.x, frame.origin.y + r as f32 * cell.height, cell);
+        }
+        row := t.caret.row + t.scrolledBack;
+        if t.modes.caretShown and row < t.rows {
+            box := Frame.make(frame.origin.x + t.caret.col as f32 * cell.width, frame.origin.y + row as f32 * cell.height, cell.width, cell.height);
+            under := t.line(t.caret.row).cells[t.caret.col];
+            look := self.look(under.style);
+            if under.width == .wide { box.size.width *= 2.0; }
+            if isFocused(self.id) {
+                rc.addRect(box, look.fg);
+                if under.cp != ' ' and under.width != .spacer {
+                    self.drawText(rc, box, under.cp, look.bg ?? self.colors.background, look);
+                }
+            } else {
+                rc.addStrokedRect(box, COLOR_TRANSPARENT, look.fg, 1.0, 0.0);
+            }
+        }
+        rc.popClip();
+    }
+}
+
+// The one way a terminal becomes a view. The id is minted at THIS call site.
+terminalView :: (terminal: *term.Terminal, onResize: ?Closure(term.Winsize) = null, fontSize: f32 = context.uiFontSize, family: ?string = context.uiFontFamily, site: SiteId = siteOf(@caller)) -> TerminalView {
+    motion := useState(ScrollMotion, .{ edge = .clamp }, site).ptr;
+    TerminalView{ terminal = terminal, motion = motion, id = elementId(site), fontSize = fontSize, family = family, onResize = onResize }
+}
+
+// The ends of a terminal's scrollback, for a position measured from the line
+// the terminal's view stands at, toward newer lines. `line` is a line's
+// height.
+private LineEnds :: struct {
+    terminal: *term.Terminal;
+    line: f32;
+}
+
+impl ScrollEnds for LineEnds {
+    // The whole lines of the offset move the terminal's view.
+    bound :: (self: *LineEnds, motion: *ScrollMotion) -> f32 {
+        t := self.terminal;
+        was := t.scrolledBack;
+        t.scrollView(-((motion.offset / self.line) as i64));
+        motion.offset -= (was - t.scrolledBack) as f32 * self.line;
+        excess := motion.offset;
+        if (excess > 0.0 and t.scrolledBack == 0) or (excess < 0.0 and t.scrolledBack == t.historyCount()) {
+            motion.offset = 0.0;
+            return excess;
+        }
+        0.0
+    }
+
+    meet :: (self: *LineEnds, motion: *ScrollMotion, forward: bool, reach: f32) -> ?f32 {
+        t := self.terminal;
+        lines := if forward then t.scrolledBack else t.scrolledBack - t.historyCount();
+        end := lines as f32 * self.line;
+        away := if forward then end - motion.offset else motion.offset - end;
+        if away > reach { return null; }
+        end
+    }
+}
+
+// How a cell's style draws: its colours resolved, inverse and dim applied.
+private Look :: struct {
+    fg: Color;
+    bg: ?Color;
+    font: Font;
+    underline: bool;
+    strike: bool;
+}
+
+private color :: ufcs (v: *TerminalView, c: term.Color) -> Color {
+    match c {
+        case .index: |n| ansi.indexed(v.colors, n as i64) ?? v.foreground;
+        case .rgb: |rgb| Color{ r = rgb.r, g = rgb.g, b = rgb.b, a = 255 };
+        else: v.colors.named[@tag(c)];
+    }
+}
+
+private look :: ufcs (v: *TerminalView, s: term.Style) -> Look {
+    fg := v.foreground;
+    if c := s.fg { fg = v.color(c); }
+    bg : ?Color = null;
+    if c := s.bg { bg = v.color(c); }
+    if s.inverse {
+        front := bg ?? v.colors.background;
+        bg = fg;
+        fg = front;
+    }
+    if s.dim { fg = fg.withAlpha((fg.a as i64 * 3 / 5) as u8); }
+    if s.hidden { fg = COLOR_TRANSPARENT; }
+    font := v.font();
+    if s.bold { font.weight = WEIGHT_BOLD; }
+    font.italic = s.italic;
+    Look{ fg = fg, bg = bg, font = font, underline = s.underline, strike = s.strike }
+}
+
+private sameBackground :: (a: ?Color, b: ?Color) -> bool {
+    if x := a {
+        if y := b { return x.r == y.r and x.g == y.g and x.b == y.b and x.a == y.a; }
+        return false;
+    }
+    b == null
+}
+
+// Draws code point cp in box.
+private drawText :: ufcs (v: *TerminalView, rc: *RenderContext, box: Frame, cp: u32, fill: Color, l: Look) {
+    buf := context.allocator.alloc(u8, 4);
+    if text := encoding.encodeUtf8(cp as i64, buf) { rc.addText(box, text, v.fontSize, fill, l.font); }
+}
+
+// Draws the cells of line l from x on its row at y: the backgrounds, then
+// the text. A run of ASCII cells of one style is one text; every other
+// character is a text of its own, so each stays in its cells whatever the
+// face's advances.
+private drawLine :: ufcs (v: *TerminalView, rc: *RenderContext, l: *term.Line, x: f32, y: f32, cell: Size) {
+    cells := l.cells;
+    n := if cells.len < v.terminal.cols then cells.len else v.terminal.cols;
+    c := 0;
+    while c < n {
+        bg := v.look(cells[c].style).bg;
+        e := c + 1;
+        while e < n and (cells[e].style == cells[e - 1].style or sameBackground(v.look(cells[e].style).bg, bg)) { e += 1; }
+        if b := bg { rc.addRect(Frame.make(x + c as f32 * cell.width, y, (e - c) as f32 * cell.width, cell.height), b); }
+        c = e;
+    }
+    c = 0;
+    while c < n {
+        first := cells[c];
+        lk := v.look(first.style);
+        if first.width == .spacer or (first.cp == ' ' and !lk.underline and !lk.strike) {
+            c += 1;
+            continue;
+        }
+        box := Frame.make(x + c as f32 * cell.width, y, cell.width, cell.height);
+        if first.cp >= 0x80 {
+            if first.width == .wide { box.size.width *= 2.0; }
+            v.drawText(rc, box, first.cp, lk.fg, lk);
+            v.decorate(rc, box, lk);
+            c += if first.width == .wide then 2 else 1;
+            continue;
+        }
+        e := c + 1;
+        while e < n and cells[e].cp < 0x80 and cells[e].width == .narrow and cells[e].style == first.style { e += 1; }
+        end := e;
+        if !lk.underline and !lk.strike {
+            while cells[end - 1].cp == ' ' { end -= 1; }
+        }
+        text := context.allocator.alloc(u8, end - c);
+        for k in c .. end { text[k - c] = cells[k].cp as u8; }
+        box.size.width = (end - c) as f32 * cell.width;
+        rc.addText(box, text, v.fontSize, lk.fg, lk.font);
+        v.decorate(rc, box, lk);
+        c = e;
+    }
+}
+
+// The underline and strikethrough of look l across box.
+private decorate :: ufcs (v: *TerminalView, rc: *RenderContext, box: Frame, l: Look) {
+    if !l.underline and !l.strike { return; }
+    m := lineMetrics(v.fontSize, l.font);
+    baseline := box.origin.y + m.ascent;
+    if l.underline {
+        rc.addRect(Frame.make(box.origin.x, baseline - m.underline.position, box.size.width, m.underline.thickness), l.fg);
+    }
+    if l.strike {
+        rc.addRect(Frame.make(box.origin.x, baseline - m.strikethrough.position, box.size.width, m.strikethrough.thickness), l.fg);
+    }
+}
+
+// The bytes key e sends to the program of t.
+private sendKey :: (t: *term.Terminal, e: *KeyEvent) {
+    m := e.header.modifiers;
+    chord := m.control and !m.meta;
+    match e.logical {
+        case .escape: t.key(.escape);
+        case .tab: t.key(if m.shift then .backTab else .tab);
+        case .up: t.key(.up);
+        case .down: t.key(.down);
+        case .left: t.key(.left);
+        case .right: t.key(.right);
+        case .space: { if m.control { t.key(.ctrl(' ')); } }
+        case .selectAll: { if chord { t.key(.ctrl('a')); } }
+        case .copy: { if chord { t.key(.ctrl('c')); } }
+        case .cut: { if chord { t.key(.ctrl('x')); } }
+        case .undo: { if chord { t.key(.ctrl('z')); } }
+        case .redo: { if chord { t.key(.ctrl(if m.shift then 'z' else 'y')); } }
+        case .paste: {
+            if chord {
+                t.key(.ctrl('v'));
+            } else if clipboard := context.uiClipboard {
+                if text := clipboard.clipboardText() {
+                    t.key(.paste(text));
+                    context.allocator.free(text);
+                }
+            }
+        }
+        else: {}
+    }
+}

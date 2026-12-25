@@ -1,6 +1,6 @@
 #!/bin/bash
 # An app on an Android emulator whose views say what they are
-# (examples/platform/talkback-reads-activates-and-scrolls-what-a-fluent-android-app-says.sx)
+# (examples/platform/talkback-reads-activates-and-scrolls-what-an-android-app-says.sx)
 # is checked by its own instrumentation with TalkBack running: the
 # instrumentation dumps the window as UI Automator does, which lists each node
 # by its text, in order, and through accessibility actions activates a button
@@ -26,7 +26,7 @@ set -uo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR" || exit 1
 
-EXAMPLE=examples/platform/talkback-reads-activates-and-scrolls-what-a-fluent-android-app-says.sx
+EXAMPLE=examples/platform/talkback-reads-activates-and-scrolls-what-an-android-app-says.sx
 PACKAGE=co.swipelab.sxtalkback
 IMAGE="system-images;android-34;google_apis;arm64-v8a"
 

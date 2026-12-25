@@ -1,7 +1,7 @@
 # Images
 
 The library decodes PNG, JPEG, WebP and GIF files in SX, with no C library.
-`ui/fluent` shows a decoded image in a view, through a cache that decodes on
+`ui` shows a decoded image in a view, through a cache that decodes on
 threads of its own, and zooms it in a viewer. `ui` reads the SVG icons that a
 web page draws inline and draws them on a canvas.
 
@@ -51,7 +51,7 @@ pixels within a budget of bytes. Its workers keep its address, so set it up
 where it stays until `deinit`:
 
 ```sx
-cache := mem.make(context.allocator, fluent.ImageCache{});
+cache := mem.make(context.allocator, ui.ImageCache{});
 try cache.setup(64 << 20, 2);   // 64 MiB of pixels, two threads
 ```
 
@@ -65,14 +65,14 @@ image that was drawn longest ago goes first. An image drawn in one of the last
 three frames stays, and an image that is still decoding stays.
 `cache.settle()` waits until each decode that the cache started is done.
 
-`fluent.imageView(cache, key, data, fit, label)` draws the image fitted into
+`ui.imageView(cache, key, data, fit, label)` draws the image fitted into
 its frame: `.fit` shows all of the image, `.fill` covers the frame. Until the
 decode is done, and when it fails, the view draws a placeholder in the
 palette's `surface`. The view says `label` to assistive technology as an
 image. With a proposal on one axis only, the view takes the other axis from
 the aspect of the image.
 
-`fluent.zoomImage(cache, key, data, label)` is an image viewer. Its
+`ui.zoomImage(cache, key, data, label)` is an image viewer. Its
 `ImageZoom` state keeps the scale between `least` and `most`, and keeps the
 image over the frame:
 
@@ -107,5 +107,5 @@ Path data takes every command, arcs included.
 
 An `SvgIcon` keeps the allocator of the parse, and `icon.deinit()` frees the
 icon through it. `icon.draw(dc, frame, color)` draws the view box fitted into
-`frame` and centred in it. `currentColor` is `color`. `fluent.icon(svg, size,
+`frame` and centred in it. `currentColor` is `color`. `ui.icon(svg, size,
 color, label)` is a view that draws an icon `size` points square.
