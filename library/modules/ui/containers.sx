@@ -6,17 +6,18 @@
 // it happen is the container's own parameter, `content: $B/@BuildBlock(View)`, so
 // interception is a property of the signature rather than of the call.
 //
-// Layout is stateless: measuring, laying out and rendering walk the children the
-// same way, so a child gets the same frame in every pass without a stack holding
-// one.
+// A stack remembers its last answers, so that measuring, laying out and
+// rendering give a child the same frame and nested stacks ask each child a few
+// times rather than once for every stack around it.
 @import "modules/std.sx";
+@import "modules/std/math.sx";
 @import "modules/ui/types.sx";
 @import "modules/ui/render.sx";
 @import "modules/ui/view.sx";
 @import "modules/ui/sink.sx";
 
 // A leaf with no surface: it holds a minimum along its stack's MAIN axis and
-// takes the slack that stack has left to give. The stack is what spends
+// takes an equal part of what that stack has left to give. The stack is what spends
 // `minLength`, so the spacer itself measures to nothing on either axis.
 Spacer :: @OpenVariant(View) {
     minLength: f32 = 0.0;
@@ -30,87 +31,246 @@ Spacer :: @OpenVariant(View) {
     render :: (self: *Spacer, rc: *RenderContext, frame: Frame) {}
 }
 
-// What a stack's children come to on their own: the widest cross extent, the
-// summed main extent including the gaps, and how many spacers stand ready for
-// slack.
-private StackMetrics :: struct {
-    cross: f32 = 0.0;
+// The main and cross extents of one child.
+private Slot :: struct {
+    main: f32;
+    cross: f32;
+}
+
+// How a stack divides its main axis among its children, what it was offered
+// and what the children come to.
+private Division :: struct {
+    offered: ?f32 = null;
+    across: ?f32 = null;
+    slots: List(Slot) = .{};
     main: f32 = 0.0;
-    spacers: i64 = 0;
+    cross: f32 = 0.0;
 }
 
-// A column proposes its own width and leaves height free; a row does the
-// opposite. A spacer's minimum lands on the main axis alone, so it never widens
-// a column or heightens a row, and each one counts toward the slack share.
-private measureColumn :: (children: *List(View), width: ?f32, spacing: f32) -> StackMetrics {
-    m := StackMetrics{};
-    for *c in children {
+// What a stack answered in this frame, each offer once, and where it last put
+// its children. A stack is asked the same by every stack around it, and again
+// when it draws.
+private Answers :: struct {
+    given: List(Division) = .{};
+    placed: ?Division = null;
+}
+
+// Within this, two lengths are the same.
+private LENGTH_SLOP :: 0.05;
+
+private near :: (a: f32, b: f32) -> bool => a == b or math.abs(a - b) <= LENGTH_SLOP;
+
+private measured :: (child: *View, vertical: bool, main: ?f32, cross: ?f32) -> Slot {
+    if vertical {
+        s := child.fit(ProposedSize{ width = cross, height = main });
+        return Slot{ main = s.height, cross = s.width };
+    }
+    s := child.fit(ProposedSize{ width = main, height = cross });
+    Slot{ main = s.width, cross = s.height }
+}
+
+// What `child` takes of an offer of `main`. One that answers with more is
+// offered its answer, which is the length that it has to give to what it holds.
+private taking :: (child: *View, vertical: bool, main: f32, cross: ?f32) -> Slot {
+    s := measured(child, vertical, main, cross);
+    if s.main > main + LENGTH_SLOP { return measured(child, vertical, s.main, cross); }
+    s
+}
+
+// The longest any child of `open` may be for all of them to come to `room`:
+// those under it keep their length, and the longer ones are equal.
+private fairLimit :: (slots: List(Slot), open: List(i64), room: f32) -> f32 {
+    limit : f32 = 0.0;
+    while true {
+        kept : f32 = 0.0;
+        over : i64 = 0;
+        for i in open {
+            if slots.items[i].main <= limit { kept += slots.items[i].main; } else { over += 1; }
+        }
+        if over == 0 { return limit; }
+        next := math.max(room - kept, 0.0) / over;
+        if next <= limit { return limit; }
+        limit = next;
+    }
+    limit
+}
+
+// Narrows the widest of `owners` until all of them come to `room`. One that
+// answers with more than it is offered keeps its answer, and the others are
+// offered what that leaves. Answers what they come to.
+private squeeze :: (children: *List(View), slots: *List(Slot), owners: List(i64), room: f32, cross: ?f32) -> f32 {
+    before := List(Slot).withCapacity(slots.len);
+    for s in slots { before.append(s); }
+    open := owners;
+    refused : f32 = 0.0;
+    while true {
+        limit := fairLimit(before, open, room - refused);
+        yielding := List(i64){};
+        for i in open {
+            if before.items[i].main > limit {
+                s := taking(*children.items[i], false, limit, cross);
+                slots.items[i] = s;
+                if s.main > limit + LENGTH_SLOP { refused += s.main; continue; }
+            }
+            yielding.append(i);
+        }
+        if yielding.len == open.len { break; }
+        open = yielding;
+    }
+    sum : f32 = 0.0;
+    for i in owners { sum += slots.items[i].main; }
+    sum
+}
+
+// Gives each of `takers` an equal part of `room`, a spacer on top of its
+// minimum. One that needs more than that has what it needs, and the others
+// share the rest. Answers what the takers come to without those minimums.
+private share :: (children: *List(View), slots: *List(Slot), takers: List(i64), vertical: bool, room: f32, cross: ?f32) -> f32 {
+    open := takers;
+    needed : f32 = 0.0;
+    while open.len > 0 {
+        part := math.max(room - needed, 0.0) / open.len;
+        even := List(i64){};
+        for i in open {
+            s := Slot{ main = part, cross = 0.0 };
+            if sp := children.items[i] as? Spacer {
+                s.main += sp.minLength;
+            } else {
+                taken := taking(*children.items[i], vertical, part, cross);
+                if taken.main > part + LENGTH_SLOP {
+                    slots.items[i] = taken;
+                    needed += taken.main;
+                    continue;
+                }
+                s.cross = taken.cross;
+            }
+            slots.items[i] = s;
+            even.append(i);
+        }
+        if even.len == open.len { return needed + part * open.len; }
+        open = even;
+    }
+    needed
+}
+
+// With no main length a stack is as long as its children are on their own.
+// With one, a child that would take a length without end is a taker, and so is
+// a spacer; the others keep their own length, and the takers share what is
+// left. A row in which that does not fit narrows the others to what the takers
+// leave them, since what loses width can gain height. A column runs past its
+// end.
+private divide :: (children: *List(View), vertical: bool, main: ?f32, cross: ?f32, spacing: f32) -> Division {
+    d := Division{ offered = main, across = cross };
+    d.slots.ensureCapacity(children.len);
+    owners := List(i64){};
+    takers := List(i64){};
+    held : f32 = if children.len > 1 then spacing * (children.len - 1) else 0.0;
+    own : f32 = 0.0;
+    for *c, i in children, 0.. {
         if sp := c.* as? Spacer {
-            m.main += sp.minLength;
-            m.spacers += 1;
+            held += sp.minLength;
+            takers.append(i);
+            d.slots.append(Slot{ main = sp.minLength, cross = 0.0 });
             continue;
         }
-        s := c.fit(ProposedSize{ width = width, height = null });
-        if s.width > m.cross { m.cross = s.width; }
-        m.main += s.height;
+        s := measured(c, vertical, if main == null then null else f32.inf, cross);
+        if s.main == f32.inf { takers.append(i); } else { owners.append(i); own += s.main; }
+        d.slots.append(s);
     }
-    if children.len > 1 { m.main += spacing * (children.len - 1); }
-    m
-}
 
-private measureRow :: (children: *List(View), height: ?f32, spacing: f32) -> StackMetrics {
-    m := StackMetrics{};
-    for *c in children {
-        if sp := c.* as? Spacer {
-            m.main += sp.minLength;
-            m.spacers += 1;
-            continue;
+    d.main = held + own;
+    if main == f32.inf {
+        if takers.len > 0 { d.main = f32.inf; }
+    } else if length := main {
+        room := length - held;
+        taken := share(children, *d.slots, takers, vertical, room - own, cross);
+        d.main += taken;
+        if !vertical and d.main > length + LENGTH_SLOP {
+            own = squeeze(children, *d.slots, owners, room - taken, cross);
+            taken = share(children, *d.slots, takers, vertical, room - own, cross);
+            // The whole of `length` is what divides the same way again.
+            d.main = math.max(held + own + taken, length);
         }
-        s := c.fit(ProposedSize{ width = null, height = height });
-        if s.height > m.cross { m.cross = s.height; }
-        m.main += s.width;
     }
-    if children.len > 1 { m.main += spacing * (children.len - 1); }
-    m
+    for s in d.slots { d.cross = math.max(d.cross, s.cross); }
+    d
 }
 
-// Slack goes to the spacers in equal parts, and a stack with none to give hands
-// out nothing.
-private spacerShare :: (slack: f32, spacers: i64) -> f32 {
-    if spacers == 0 or slack <= 0.0 { return 0.0; }
-    slack / spacers
+private answered :: (to: *?*Answers, children: *List(View), vertical: bool, main: ?f32, cross: ?f32, spacing: f32) -> Division {
+    if to.* == null { to.* = context.allocator.make(Answers{}); }
+    a := to.*?!;
+    for d in a.given {
+        if d.offered == main and d.across == cross and d.slots.len == children.len { return d; }
+    }
+    d := divide(children, vertical, main, cross, spacing);
+    // How long a child of a column is depends on the width it is offered. A
+    // column that is offered none offers them the width that they come to.
+    if vertical and cross == null {
+        d = divide(children, vertical, main, d.cross, spacing);
+        d.across = cross;
+    }
+    a.given.append(d);
+    d
+}
+
+// The slots of a stack put into `main` by `cross`. Where that is what it
+// answered, it keeps the lengths it answered with. The children of a row are
+// asked how much of its height they take.
+private placedIn :: (to: *?*Answers, children: *List(View), vertical: bool, main: f32, cross: f32, spacing: f32) -> List(Slot) {
+    if to.* == null { to.* = context.allocator.make(Answers{}); }
+    a := to.*?!;
+    if d := a.placed { if d.offered == main and d.across == cross and d.slots.len == children.len { return d.slots; } }
+    found : ?Division = null;
+    for d in a.given {
+        if near(d.main, main) and near(d.cross, cross) and d.slots.len == children.len { found = d; }
+    }
+    d := found ?? answered(to, children, vertical, main, cross, spacing);
+    slots := d.slots;
+    if !vertical and d.across != cross {
+        slots = List(Slot).withCapacity(children.len);
+        for *c, i in children, 0.. {
+            s := d.slots.items[i];
+            if c.* as? Spacer == null {
+                taken := measured(c, vertical, s.main, cross).cross;
+                if taken <= cross + LENGTH_SLOP { s.cross = taken; }
+            }
+            slots.append(s);
+        }
+    }
+    a.placed = Division{ offered = main, across = cross, slots = slots, main = main, cross = cross };
+    slots
 }
 
 VStack :: @OpenVariant(View) {
     children: List(View) = .{};
     spacing: f32 = 0.0;
     alignment: HAlignment = .leading;
+    answers: ?*Answers = null;
 
     fit :: (self: *VStack, proposal: ProposedSize) -> Size {
-        m := measureColumn(*self.children, proposal.width, self.spacing);
-        Size{ width = m.cross, height = m.main }
+        d := answered(*self.answers, *self.children, true, proposal.height, proposal.width, self.spacing);
+        Size{ width = d.cross, height = d.main }
+    }
+
+    frames :: (self: *VStack, bounds: Frame) -> List(Frame) {
+        out : List(Frame) = .{};
+        out.ensureCapacity(self.children.len);
+        y := bounds.origin.y;
+        for s in placedIn(*self.answers, *self.children, true, bounds.size.height, bounds.size.width, self.spacing) {
+            out.append(Frame.make(bounds.origin.x + alignH(self.alignment, s.cross, bounds.size.width), y, s.cross, s.main));
+            y += s.main + self.spacing;
+        }
+        out
     }
 
     layout :: (self: *VStack, bounds: Frame) {
-        m := measureColumn(*self.children, bounds.size.width, self.spacing);
-        extra := spacerShare(bounds.size.height - m.main, m.spacers);
-        y := bounds.origin.y;
-        for *c in self.children {
-            f := columnFrame(c, bounds, self.alignment, y, extra);
-            c.layout(f);
-            y += f.size.height + self.spacing;
-        }
+        frames := self.frames(bounds);
+        for *c, i in self.children, 0.. { c.layout(frames.items[i]); }
     }
 
     render :: (self: *VStack, rc: *RenderContext, frame: Frame) {
-        m := measureColumn(*self.children, frame.size.width, self.spacing);
-        extra := spacerShare(frame.size.height - m.main, m.spacers);
-        y := frame.origin.y;
-        for *c in self.children {
-            f := columnFrame(c, frame, self.alignment, y, extra);
-            c.render(rc, f);
-            y += f.size.height + self.spacing;
-        }
+        frames := self.frames(frame);
+        for *c, i in self.children, 0.. { c.render(rc, frames.items[i]); }
     }
 }
 
@@ -118,32 +278,32 @@ HStack :: @OpenVariant(View) {
     children: List(View) = .{};
     spacing: f32 = 0.0;
     alignment: VAlignment = .center;
+    answers: ?*Answers = null;
 
     fit :: (self: *HStack, proposal: ProposedSize) -> Size {
-        m := measureRow(*self.children, proposal.height, self.spacing);
-        Size{ width = m.main, height = m.cross }
+        d := answered(*self.answers, *self.children, false, proposal.width, proposal.height, self.spacing);
+        Size{ width = d.main, height = d.cross }
+    }
+
+    frames :: (self: *HStack, bounds: Frame) -> List(Frame) {
+        out : List(Frame) = .{};
+        out.ensureCapacity(self.children.len);
+        x := bounds.origin.x;
+        for s in placedIn(*self.answers, *self.children, false, bounds.size.width, bounds.size.height, self.spacing) {
+            out.append(Frame.make(x, bounds.origin.y + alignV(self.alignment, s.cross, bounds.size.height), s.main, s.cross));
+            x += s.main + self.spacing;
+        }
+        out
     }
 
     layout :: (self: *HStack, bounds: Frame) {
-        m := measureRow(*self.children, bounds.size.height, self.spacing);
-        extra := spacerShare(bounds.size.width - m.main, m.spacers);
-        x := bounds.origin.x;
-        for *c in self.children {
-            f := rowFrame(c, bounds, self.alignment, x, extra);
-            c.layout(f);
-            x += f.size.width + self.spacing;
-        }
+        frames := self.frames(bounds);
+        for *c, i in self.children, 0.. { c.layout(frames.items[i]); }
     }
 
     render :: (self: *HStack, rc: *RenderContext, frame: Frame) {
-        m := measureRow(*self.children, frame.size.height, self.spacing);
-        extra := spacerShare(frame.size.width - m.main, m.spacers);
-        x := frame.origin.x;
-        for *c in self.children {
-            f := rowFrame(c, frame, self.alignment, x, extra);
-            c.render(rc, f);
-            x += f.size.width + self.spacing;
-        }
+        frames := self.frames(frame);
+        for *c, i in self.children, 0.. { c.render(rc, frames.items[i]); }
     }
 }
 
@@ -169,24 +329,6 @@ ZStack :: @OpenVariant(View) {
     render :: (self: *ZStack, rc: *RenderContext, frame: Frame) {
         for *c in self.children { c.render(rc, stackedFrame(c, frame, self.alignment)); }
     }
-}
-
-// Where one child sits, asked the same way by every pass. A spacer's frame is
-// its main-axis length plus its share of the slack, and nothing across.
-private columnFrame :: (child: *View, bounds: Frame, alignment: HAlignment, y: f32, extra: f32) -> Frame {
-    if sp := child.* as? Spacer {
-        return Frame.make(bounds.origin.x, y, 0.0, sp.minLength + extra);
-    }
-    s := child.fit(ProposedSize{ width = bounds.size.width, height = null });
-    Frame.make(bounds.origin.x + alignH(alignment, s.width, bounds.size.width), y, s.width, s.height)
-}
-
-private rowFrame :: (child: *View, bounds: Frame, alignment: VAlignment, x: f32, extra: f32) -> Frame {
-    if sp := child.* as? Spacer {
-        return Frame.make(x, bounds.origin.y, sp.minLength + extra, 0.0);
-    }
-    s := child.fit(ProposedSize{ width = null, height = bounds.size.height });
-    Frame.make(x, bounds.origin.y + alignV(alignment, s.height, bounds.size.height), s.width, s.height)
 }
 
 private stackedFrame :: (child: *View, bounds: Frame, alignment: Alignment) -> Frame {
