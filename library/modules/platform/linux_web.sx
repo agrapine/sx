@@ -8,6 +8,7 @@
 // WebKit runs the scripts of a page in processes of its own. Each page has its
 // own, which end once the page closes.
 @import "modules/std.sx";
+@import "modules/std/c.sx";
 @import "modules/std/fs.sx";
 @import "modules/std/json.sx";
 @import "modules/std/mem.sx";
@@ -153,7 +154,7 @@ LinuxWebPage :: struct {
     // Whether the page hides, as no region of the last frame shows it.
     hidden: bool = false;
     // The run an IME composes, and its caret, in scalars.
-    marked: string = "";
+    marked: string;
     markedCaret: i64 = 0;
     // Whether an IME took the key that the page receives now.
     imeKey: bool = false;
@@ -202,6 +203,7 @@ LinuxWebPage :: struct {
             outbox = .{},
             inbox = .{},
             taken = .{},
+            marked = context.allocator.clone(""),
             alloc = context.allocator,
         });
         link.page = page;
@@ -962,20 +964,65 @@ private gKit : WebKitGtk = ---;
 // The GType of the input method context of a page.
 private gInputType : u64 = 0;
 
+// WebKit makes the text that the user selects the primary selection, and
+// clears it in the page where another takes the selection. A Wayland compositor
+// takes the selection back at once, as SDL's window has the keyboard and not
+// GTK's.
+private onGdkEvent :: (event: *GdkEvent, data: ?*void) @abi(.c) {
+    if event.type == GDK_SELECTION_CLEAR and event.selection.selection == GDK_SELECTION_PRIMARY { return; }
+    gKit.gtk_main_do_event(event);
+}
+
 private webKit :: () -> ?*WebKitGtk {
     if gKitState == .unread {
         gKitState = .none;
         if calls := WebKitGtk.load() {
             gKit = calls;
-            // GTK would take the locale of the program from the user's.
-            gKit.gtk_disable_setlocale();
+            // GTK would take the locale of the program from the user's. The
+            // decorations of a window of SDL's can have started it before.
+            if gKit.gdk_display_get_default() == null { gKit.gtk_disable_setlocale(); }
             if gKit.gtk_init_check(null, null) != 0 {
                 gInputType = registerInputType(*gKit);
+                if gKit.g_type_check_instance_is_a(gKit.gdk_display_get_default()?!, gKit.gdk_wayland_display_get_type()) != 0 {
+                    gKit.gdk_event_handler_set(onGdkEvent, null, null);
+                }
                 gKitState = .open;
             }
         }
     }
     if gKitState == .open then *gKit else null
+}
+
+// The GL context of the app. WebKit makes one of its own current in the thread
+// it starts in, and SDL does not see that.
+private GlContext :: struct {
+    current: () -> ?*void @abi(.c);
+    display: () -> ?*void @abi(.c);
+    makeCurrent: (display: *void, draw: ?*void, read: ?*void, glContext: ?*void) -> u32 @abi(.c);
+    // The context of EGL that the app draws with: null where it draws with
+    // another.
+    drawing: ?*void;
+
+    // Null on a host without EGL, where WebKit has no context.
+    read :: () -> ?GlContext {
+        egl := c.dlopen("libEGL.so.1", c.RTLD_NOW) ?? return null;
+        current := (c.dlsym(egl, "eglGetCurrentContext") ?? return null) as () -> ?*void @abi(.c);
+        GlContext{
+            current = current,
+            display = (c.dlsym(egl, "eglGetCurrentDisplay") ?? return null) as () -> ?*void @abi(.c),
+            makeCurrent = (c.dlsym(egl, "eglMakeCurrent") ?? return null) as (*void, ?*void, ?*void, ?*void) -> u32 @abi(.c),
+            drawing = current(),
+        }
+    }
+
+    // Makes the context `glContext` of SDL's `window` current again.
+    restore :: (self: *GlContext, window: *void, glContext: *void) {
+        if self.current() == self.drawing { return; }
+        if display := self.display() { self.makeCurrent(display, null, null, null); }
+        // SDL makes no context current that it holds for the current one.
+        SDL_GL_MakeCurrent(window, null);
+        SDL_GL_MakeCurrent(window, glContext);
+    }
 }
 
 // Where the last frame shows a page. `covers` count from `firstCover`.
@@ -1002,6 +1049,9 @@ LinuxWebTake :: enum {
 LinuxWebPages :: struct {
     // SDL's window.
     window: *void = null;
+    // SDL's GL context: null where the app draws with none.
+    glCtx: ?*void = null;
+    private gl: ?GlContext = null;
     // The keyboard that a field of the app asked for last.
     appKeyboard: ?TextInputTraits = null;
     private pages: List(*LinuxWebPage) = .{};
@@ -1018,9 +1068,22 @@ LinuxWebPages :: struct {
     // The press of a key that types: SDL gives its text just after it.
     private heldKey: ?SDL_KeyData = null;
 
+    // Opens a page of `size` points: null where the host has no WebKitGTK or
+    // no display for GTK.
+    open :: (self: *LinuxWebPages, size: Size, scale: f32, script: string) -> ?*LinuxWebPage {
+        if self.gl == null { self.gl = GlContext.read(); }
+        defer self.keepGl();
+        LinuxWebPage.open(self, size, scale, script)
+    }
+
+    keepGl :: (self: *LinuxWebPages) {
+        if self.gl == null { return; }
+        if glContext := self.glCtx { self.gl?!.restore(self.window, glContext); }
+    }
+
     seat :: (self: *LinuxWebPages) -> *void {
         kit := webKit()?!;
-        kit.gdk_display_get_default_seat(kit.gdk_display_get_default())
+        kit.gdk_display_get_default_seat(kit.gdk_display_get_default()?!)
     }
 
     pointer :: (self: *LinuxWebPages) -> ?*void => webKit()?!.gdk_seat_get_pointer(self.seat());
@@ -1032,6 +1095,7 @@ LinuxWebPages :: struct {
         if gKitState != .open { return; }
         for _ in 0..PUMP_STEPS { if gKit.g_main_context_iteration(null, 0) == 0 { break; } }
         for page in self.pages { page.takePixels(); }
+        self.keepGl();
     }
 
     // Shows the pages of `regions` at `scale` pixels a point and hides the

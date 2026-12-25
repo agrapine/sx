@@ -1,0 +1,416 @@
+// A Linux app that shows three web pages in its layout, each a web view of
+// WebKitGTK. A board of 200 by 400 points shows at half its size on each axis,
+// a page takes the pointer, the wheel and the keys, with a button of the app
+// over its corner, and a file reads the files of its own folder. The dialog of
+// the app draws over the pages.
+//
+// With SX_WEB_CHECK set, the app gives itself the events of a user, checks the
+// pixels of its window, what the pages hear, and that the processes of a page
+// end with it. It prints `web pages: ok` when all holds
+// (tests/linux_web_pages.sh).
+//
+// Run:
+//   sx build examples/platform/an-app-on-linux-shows-web-pages-under-its-overlays.sx -o /tmp/pages
+//   /tmp/pages
+@import "modules/std.sx";
+@import "modules/std/c.sx";
+@import "modules/std/fs.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/process.sx";
+@import "modules/std/slice.sx";
+@import "modules/ui.sx";
+@import "modules/ui/glyph_cache.sx";
+@import "modules/ui/host.sx";
+@import "modules/ui/basic_app.sx";
+@import "modules/ffi/opengl.sx";
+@import "modules/ffi/sdl3.sx";
+@import "modules/gpu/api.sx";
+@import "modules/gpu/types.sx";
+
+BOARD_HTML :: "<!doctype html><body style='margin:0'><div style='height:200px;background:#e03020'></div><div style='height:200px;background:#2050e0'></div><script>sx.postMessage('board ' + window.injected + ' ' + innerWidth + ' by ' + innerHeight);</script>";
+
+FORM_HTML :: @string HTML
+<!doctype html>
+<style>body{margin:0;height:3000px;font:16px sans-serif}*{box-sizing:border-box}
+button,input,a{position:absolute;left:10px;width:180px;height:30px}</style>
+<button style="top:10px" onclick="say('click')">Press</button>
+<input style="top:50px">
+<a style="top:90px" href="https://example.com/">A link to drag</a>
+<script>
+const say = (what) => sx.postMessage(what);
+const field = document.querySelector('input');
+field.oninput = () => say('field ' + field.value);
+field.addEventListener('compositionstart', () => say('composes'));
+addEventListener('keydown', (e) => { if (e.key.length > 1) say('key ' + e.key + ' ' + e.code); });
+addEventListener('paste', (e) => say('paste ' + e.clipboardData.getData('text/plain')));
+addEventListener('scroll', () => say('scrolled'), { once: true });
+addEventListener('dragstart', () => say('drag'));
+addEventListener('mouseleave', () => say('left'));
+document.addEventListener('mouseleave', () => say('left'));
+addEventListener('blur', () => say('blur'));
+let store = 'no storage';
+try { localStorage.length; store = 'a storage'; } catch (e) {}
+say('form with ' + store + ' at ' + location.href);
+</script>
+HTML;
+
+FILE_HTML :: @string HTML
+<!doctype html>
+<script>
+const load = (source) => new Promise((done) => {
+  const image = new Image();
+  image.onload = () => done('loads');
+  image.onerror = () => done('is refused');
+  image.src = source;
+});
+(async () => {
+  sx.postMessage('a file of the folder ' + await load('dot.svg'));
+  sx.postMessage('a file outside ' + await load('../dot.svg'));
+  sx.postMessage('an escaped file outside ' + await load('./..%2Fdot.svg'));
+})();
+</script>
+HTML;
+
+DOT_SVG :: "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'/>";
+
+// Answers each message of the app.
+INJECTED :: "window.injected = 'injected'; window.addEventListener('message', (e) => sx.postMessage('heard ' + e.data));";
+
+FOLDER :: ".sx-tmp/linux web (pages)";
+
+BOARD :: ui.Size{ width = 200.0, height = 400.0 };
+
+App :: struct {
+    host: *ui.Host;
+    board, form, file: ui.WebPage;
+    asks: bool = false;
+    presses: i64 = 0;
+    note: *ui.TextInputSession;
+    check: ?*Check = null;
+}
+
+@context.extend app: *App = null;
+
+page :: () -> ui.View {
+    app := context.app;
+    v : ui.View = ui.vstack(12.0, .leading) {
+        ui.hstack(12.0) {
+            ui.webView(app.board, BOARD).size(width = 100, height = 200);
+            ui.zstack(ui.ALIGN_TOP_TRAILING) {
+                ui.webView(app.form).size(width = 300, height = 200);
+                ui.button("Over", || { context.app.presses += 1; });
+            };
+        };
+        ui.webView(app.file).size(width = 300, height = 40);
+        ui.textField(app.note);
+    };
+    ui.dialog(v.pad(16).fill(ui.palette().background), *app.asks) {
+        ui.Label{ text = "A dialog over the pages" };
+        ui.button("Close", || { context.app.asks = false; });
+    }
+}
+
+// ── The self-check ──────────────────────────────────────────────────────────
+
+// The host's system, which reads the pixels of a frame before the window shows
+// it.
+Watched :: struct {
+    system: ui.HostSystem;
+    check: ?*Check = null;
+}
+
+impl ui.HostSystem for Watched {
+    open :: (self: *Watched, options: ui.HostOptions) -> !ui.HostErr { try self.system.open(options); }
+    platform :: (self: *Watched) -> ui.Platform => self.system.platform();
+    gpu :: (self: *Watched) -> ?GPU => self.system.gpu();
+    clipboard :: (self: *Watched) -> ?ui.Clipboard => self.system.clipboard();
+    addFaces :: (self: *Watched, glyphs: *GlyphCache) -> bool => self.system.addFaces(glyphs);
+    drawOnResize :: (self: *Watched, draw: Closure()) { self.system.drawOnResize(draw); }
+    begin :: (self: *Watched, fc: ui.FrameContext, clear: ClearColor) -> bool => self.system.begin(fc, clear);
+    present :: (self: *Watched) {
+        if c := self.check { c.look(); }
+        self.system.present();
+    }
+    running :: (self: *Watched) -> bool => self.system.running();
+    wait :: (self: *Watched, drew: bool) { self.system.wait(drew); }
+    wake :: (self: *Watched) { self.system.wake(); }
+    windowButtons :: (self: *Watched) -> ?ui.Frame => self.system.windowButtons();
+    close :: (self: *Watched) { self.system.close(); }
+}
+
+Check :: struct {
+    app: *App;
+    step: i64 = 0;
+    // When the step began, in ns, and what of it is done.
+    began: u64 = 0;
+    done: i64 = 0;
+    heard: List(string);
+    // The pixels at the middle of the top and the bottom half of the board.
+    top: string = "";
+    bottom: string = "";
+    // What of the pointer and the keys reached the app since the step began.
+    appPresses: i64 = 0;
+    appKeys: i64 = 0;
+    appLeaves: i64 = 0;
+
+    look :: (self: *Check) {
+        pages := self.app.host.root.snapshot.webList.items;
+        if pages.len == 0 { return; }
+        r := pages[0];
+        self.top = pixel(.{ x = r.frame.midX(), y = r.frame.origin.y + 50.0 });
+        self.bottom = pixel(.{ x = r.frame.midX(), y = r.frame.origin.y + 150.0 });
+    }
+
+    hears :: (self: *Check, text: string) -> bool {
+        for m in self.heard { if m == text { return true; } }
+        false
+    }
+}
+
+pixel :: (at: ui.Point) -> string {
+    w : i32 = 0;
+    h : i32 = 0;
+    pw : i32 = 0;
+    ph : i32 = 0;
+    window := SDL_GL_GetCurrentWindow();
+    SDL_GetWindowSize(window, *w, *h);
+    SDL_GetWindowSizeInPixels(window, *pw, *ph);
+    scale := pw as f32 / w as f32;
+    p : [4]u8 = ---;
+    glReadPixels((at.x * scale) as i32, ph - 1 - (at.y * scale) as i32, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, *p[0]);
+    format("{} {} {}", p[0], p[1], p[2])
+}
+
+SDL_GL_GetCurrentWindow :: () -> *void @extern();
+
+now :: () -> u64 => SDL_GetTicksNS();
+
+move :: (at: ui.Point, state: u32 = 0) {
+    e : SDL_Event = .mouseMotion(.{ timestamp = now(), windowId = 1, which = 0, state = state, x = at.x, y = at.y, xrel = 0.0, yrel = 0.0 });
+    SDL_PushEvent(*e);
+}
+
+press :: (at: ui.Point, down: bool) {
+    data := SDL_MouseButtonData{ timestamp = now(), windowId = 1, which = 0, button = 1, down = if down then 1 else 0, clicks = 1, x = at.x, y = at.y };
+    e : SDL_Event = if down then .mouseButtonDown(data) else .mouseButtonUp(data);
+    SDL_PushEvent(*e);
+}
+
+click :: (at: ui.Point) {
+    move(at);
+    press(at, true);
+    press(at, false);
+}
+
+key :: (k: SDL_Keycode, scancode: u32, mod: SDL_Keymod = @default, text: ?[*:0]u8 = null) {
+    data := SDL_KeyData{ timestamp = now(), windowId = 1, which = 0, scancode = scancode, key = k, mod = mod, raw = 0, down = 1, repeat = 0 };
+    e : SDL_Event = .keyDown(data);
+    SDL_PushEvent(*e);
+    if t := text {
+        typed : SDL_Event = .textInput(.{ timestamp = now(), windowId = 1, text = t });
+        SDL_PushEvent(*typed);
+    }
+    data.down = 0;
+    e = .keyUp(data);
+    SDL_PushEvent(*e);
+}
+
+compose :: (marked: [*:0]u8) {
+    e : SDL_Event = .textEditing(.{ timestamp = now(), windowId = 1, text = marked, start = -1, length = -1 });
+    SDL_PushEvent(*e);
+}
+
+// How many processes WebKit runs for this program.
+webProcesses :: () -> i64 {
+    list := fs.readFile(format("/proc/self/task/{}/children", getpid())) catch { return 0; };
+    count := 0;
+    pids := slice.split(list, " ");
+    while pid := pids.next() {
+        if pid.len == 0 { continue; }
+        name := fs.readFile(format("/proc/{}/comm", pid)) catch { continue; };
+        if slice.startsWith(name, "WebKit") { count += 1; }
+    }
+    count
+}
+
+getpid :: () -> i32 @extern(libc);
+
+expect :: (what: string, holds: bool) {
+    print("{}: {}\n", what, if holds then "ok" else "failed");
+    if !holds { process.exit(1); }
+}
+
+// The longest that a step takes.
+LIMIT_MS :: 5000;
+
+elapsed :: (c: *Check) -> i64 => ((now() - c.began) / 1000000) as i64;
+
+// A step ends once `holds`; the next one begins on a later frame.
+STEPS :: .["the pages load", "the board shows at half its size", "a press reaches the page and not the app", "text reaches the field of the page",
+    "an input method composes in the page", "a copy goes to the clipboard of the app", "a paste comes from it", "the wheel scrolls the page",
+    "a link does not drag", "a button of the app over the page takes its press", "the dialog draws over the pages and takes the pointer and the keys",
+    "a snapshot holds the pixels of the page", "a page that closes ends its processes", "the last page ends the last process"];
+
+formPoint :: (x: f32, y: f32) -> ui.Point {
+    f := (context.app.host.root.snapshot.webList.items)[1].frame;
+    .{ x = f.origin.x + x, y = f.origin.y + y }
+}
+
+begin :: (c: *Check) {
+    app := context.app;
+    c.heard.len = 0;
+    c.appPresses = 0;
+    c.appKeys = 0;
+    c.appLeaves = 0;
+    match c.step {
+        case 2: { move(.{ x = 5.0, y = 5.0 }); click(formPoint(50.0, 25.0)); }
+        case 3: click(formPoint(50.0, 65.0));
+        case 4: { compose("に"); compose("日本"); compose(""); key(.space, 44, text = "日本"); }
+        case 5: { key(.a, 4, .lctrl); key(.c, 6, .lctrl); }
+        case 6: { SDL_SetClipboardText("of the app"); key(.v, 25, .lctrl); }
+        case 7: {
+            at := formPoint(50.0, 150.0);
+            e : SDL_Event = .mouseWheel(.{ timestamp = now(), windowId = 1, which = 0, x = 0.0, y = -1.0, direction = 0, mouseX = at.x, mouseY = at.y });
+            SDL_PushEvent(*e);
+        }
+        case 8: {
+            app.form.loadHtml(FORM_HTML);
+        }
+        case 9: {
+            f := (app.host.root.snapshot.webList.items)[1].frame;
+            click(.{ x = f.maxX() - 12.0, y = f.origin.y + 10.0 });
+        }
+        case 10: { click(formPoint(50.0, 65.0)); app.asks = true; }
+        case 11: { app.asks = false; app.board.takeSnapshot(); }
+        case 12: { app.board.close(); app.board = app.file; }
+        case 13: { app.form.close(); app.file.close(); }
+    }
+}
+
+holds :: (c: *Check) -> bool {
+    app := context.app;
+    match c.step {
+        case 0: {
+            for p in .[app.board, app.form, app.file] { if p.webState().phase != .ready { return false; } }
+            return c.hears("board injected 200 by 400") and c.hears("form with no storage at about:blank") and c.hears("heard early")
+                and c.hears("a file of the folder loads") and c.hears("a file outside is refused") and c.hears("an escaped file outside is refused");
+        }
+        case 1: return c.top == "224 48 32" and c.bottom == "32 80 224";
+        case 2: return c.hears("click") and c.appPresses == 0 and c.appLeaves == 1;
+        case 3: {
+            // The field takes the focus once WebKit took the press.
+            if elapsed(c) < 200 { return false; }
+            if c.done == 0 {
+                c.done = 1;
+                key(.h, 11, text = "h");
+                key(.i, 12, .lshift, "I");
+                key(.x, 27, text = "x");
+                key(.backspace, 42);
+            }
+            return c.hears("field h") and c.hears("field hIx") and c.hears("key Backspace Backspace") and c.hears("field hI") and c.appKeys == 0;
+        }
+        case 4: return c.hears("composes") and c.hears("field hI日本");
+        case 5: {
+            held := SDL_GetClipboardText();
+            defer SDL_free(held as *void);
+            return held[0..] == "hI日本";
+        }
+        case 6: return c.hears("paste of the app") and c.hears("field of the app");
+        case 7: return c.hears("scrolled");
+        case 8: {
+            if app.form.webState().phase != .ready { return false; }
+            // WebKit takes the pointer moves one at a time.
+            if elapsed(c) < 300 + c.done * 20 { return false; }
+            match c.done {
+                case 0: { move(formPoint(20.0, 100.0)); press(formPoint(20.0, 100.0), true); }
+                case 20: { press(formPoint(115.0, 100.0), false); click(formPoint(50.0, 25.0)); }
+                else: { if c.done < 20 { move(formPoint(20.0 + c.done as f32 * 5.0, 100.0), 1); } }
+            }
+            c.done += 1;
+            return c.hears("drag") and c.hears("click");
+        }
+        case 9: return app.presses == 1 and !c.hears("click");
+        case 10: {
+            if elapsed(c) < 300 { return false; }
+            if c.done == 0 {
+                c.done = 1;
+                click(formPoint(5.0, 150.0));
+                key(.escape, 41);
+                return false;
+            }
+            return c.top != "224 48 32" and c.hears("blur") and !c.hears("key Escape Escape") and c.appPresses == 1 and c.appKeys == 1;
+        }
+        case 11: {
+            b := app.board.snapshot() ?? return false;
+            at := (b.height / 4 * b.width + b.width / 2) * 4;
+            return b.width * 2 == b.height and b.pixels[at] == 224 and b.pixels[at + 1] == 48 and b.pixels[at + 2] == 32;
+        }
+        case 12: return webProcesses() == 4;
+        else: return webProcesses() == 0;
+    }
+}
+
+run :: (c: *Check) {
+    app := context.app;
+    for e in app.host.events() {
+        match e {
+            case .input: |input| match input {
+                case .pointerDown: |_| { c.appPresses += 1; }
+                case .pointerLeave: |_| { c.appLeaves += 1; }
+                case .keyDown: |_| { c.appKeys += 1; }
+                else: {}
+            }
+            else: {}
+        }
+    }
+    if c.step < 13 {
+        for p in .[app.board, app.form, app.file] { for m in p.received() { c.heard.append(context.allocator.clone(m)); } }
+    }
+    if !holds(c) {
+        if elapsed(c) < LIMIT_MS { return; }
+        for p in .[app.board, app.form, app.file] { print("  a page is {}\n", p.webState().phase); }
+        for m in c.heard { print("  heard: {}\n", m); }
+        print("  the board shows {} over {}; the app heard {} presses, {} keys and {} leaves; {} processes\n", c.top, c.bottom, c.appPresses, c.appKeys, c.appLeaves, webProcesses());
+        expect(STEPS[c.step], false);
+    }
+    expect(STEPS[c.step], true);
+    c.step += 1;
+    c.began = now();
+    c.done = 0;
+    if c.step == STEPS.len {
+        print("web pages: ok\n");
+        process.exit(0);
+    }
+    begin(c);
+}
+
+// ── The start ───────────────────────────────────────────────────────────────
+
+start :: () -> *ui.Host @export("ui_start") {
+    app := context.allocator.create(App);
+    watched := context.allocator.make(Watched{ system = hostSystem() });
+    host := ui.Host.over(watched, .{ title = "Pages", size = .{ width = 500.0, height = 500.0 } }, |host: *ui.Host|_{ app } {
+        push .{ app = app, uiFontSize = 15.0 } {
+            if app.check == null or app.check?!.step < 13 { host.show(page); }
+            if c := app.check { run(c); }
+        }
+    }) catch |e| { @panic(format("the app did not start: {}", e)); };
+    open :: (host: *ui.Host) -> ui.WebPage => host.platform.openWebPage(BOARD, INJECTED) catch { @panic("this system has no web view"); };
+    app.* = .{ host = host, board = open(host), form = open(host), file = open(host), note = context.allocator.make(ui.TextInputSession.init(*host.edits)) };
+    fs.createDirAll(format("{}/in", FOLDER)) catch {};
+    fs.writeFile(format("{}/dot.svg", FOLDER), DOT_SVG) catch {};
+    fs.writeFile(format("{}/in/dot.svg", FOLDER), DOT_SVG) catch {};
+    fs.writeFile(format("{}/in/page.html", FOLDER), FILE_HTML) catch {};
+    app.board.post("early");
+    app.board.loadHtml("<p>A page that the next load replaces");
+    app.board.loadHtml(BOARD_HTML);
+    app.form.loadHtml(FORM_HTML);
+    app.file.loadUrl(format("{}/in/page.html", FOLDER));
+    if process.env("SX_WEB_CHECK") != null {
+        app.check = context.allocator.make(Check{ app = app, heard = .{}, began = now() });
+        watched.check = app.check;
+    }
+    host
+}
+
+main :: () -> i32 { ui.basicMain() }
