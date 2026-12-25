@@ -75,6 +75,7 @@ fi
 if [[ $mode == --all ]]; then
     check "debug stepping" bash tests/debug_stepping_smoke.sh
     check "iOS rotation" bash tests/ios_rotation.sh
+    check "iOS keyboard" bash tests/ios_keyboard.sh
     check "iOS VoiceOver" bash tests/ios_voiceover.sh
     check "iOS web pages" bash tests/ios_web_pages.sh
     check "Android TalkBack" bash tests/android_talkback.sh
