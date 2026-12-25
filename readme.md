@@ -994,7 +994,7 @@ ui.router(*app.nav, |to: Route| -> ui.View {
 })
 ```
 
-A page keeps its state, each `ui.useState` in it, for as long as it is in the history: under other pages, and while the app shows something else. A finger that starts at the left edge takes the page back with it, one point for each point, and so do two fingers on the trackpad of a Mac, where the user has that turned on. Let go past 34 % of the way, or at 520 points a second, the page goes on at the speed of the finger, and otherwise it comes home. A finger can take a page that still moves. A page that has something of its own at its left edge says where a swipe starts, and the numbers are the app's to set:
+A page keeps its state, each `ui.useState` in it, for as long as it is in the history: under other pages, and while the app shows something else. As the user goes back to it, the control that had the focus before has it again, unless it is a text field, which would bring up the keyboard. A finger that starts at the left edge takes the page back with it, one point for each point, and so do two fingers on the trackpad of a Mac, where the user has that turned on. Let go past 34 % of the way, or at 520 points a second, the page goes on at the speed of the finger, and otherwise it comes home. A finger can take a page that still moves. A page that has something of its own at its left edge says where a swipe starts, and the numbers are the app's to set:
 
 ```sx
 ui.swipeFrom(|at: ui.Point| at.x < board.left);      // in the build of the page
