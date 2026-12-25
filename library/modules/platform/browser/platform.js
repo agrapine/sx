@@ -7,10 +7,19 @@ function modifiers(e) {
     return +e.shiftKey | e.ctrlKey << 1 | e.altKey << 2 | e.metaKey << 3;
 }
 
+// The signs of the US layout, by the code of their keys.
+const SIGNS = {
+    Backquote: "`", Minus: "-", Equal: "=", BracketLeft: "[", BracketRight: "]", Backslash: "\\",
+    Semicolon: ";", Quote: "'", Comma: ",", Period: ".", Slash: "/",
+};
+
 export function platform(host) {
     const {canvas} = host;
     let input, listeners, request, transfer, visible;
     let handed = 0, over = false;
+    // The character that the layout gives each key without a modifier, by the
+    // key's code, where the browser tells it.
+    let layout;
     const contacts = new Map();
     const keys = new Map();
 
@@ -23,18 +32,46 @@ export function platform(host) {
         }
     }
 
+    // The character of a key without Shift. A digit's key is its digit in each
+    // layout, and a letter's key is the US layout's letter where the layout
+    // gives one of another script.
+    function keyChar(e) {
+        const typed = e.key.toLowerCase();
+        if (/^[a-z0-9]$/.test(typed)) return typed;
+        const [, place, digit] = /^(?:Key([A-Z])|Digit([0-9]))$/.exec(e.code) ?? [];
+        if (digit) return digit;
+        const letter = place?.toLowerCase();
+        const plain = e.shiftKey || e.altKey
+            ? layout?.get(e.code) ?? SIGNS[e.code] ?? (e.altKey && letter || typed) : typed;
+        return letter && !/^[\p{ASCII}\p{Script=Latin}]$/u.test(plain) ? letter : plain;
+    }
+
+    // The name of a key, or its character. Empty for a key that stands for no
+    // character of its own.
+    function keyName(e) {
+        const named = e.key.length > 1 && e.key !== "Dead";
+        if (named || e.key === " ") return e.key;
+        if (e.getModifierState("AltGraph")) return "";
+        const char = keyChar(e);
+        if (e.ctrlKey || e.metaKey) return char;
+        // An input method takes a key of the code 229. A soft keyboard's key
+        // has no place on a board.
+        const typed = e.keyCode !== 229 && e.code && e.key !== "Dead";
+        return typed && (!e.altKey || char === e.key.toLowerCase()) ? char : "";
+    }
+
     function key(e) {
         if (e.target !== input && e.target !== canvas && e.target !== document.body) return;
         const down = e.type === "keydown";
         if (down) host.onGesture?.();
         if (e.isComposing) return;
-        if (e.target !== input && ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", " ", "Tab"].includes(e.key)) {
+        // Firefox opens its quick find at "/" and "'".
+        if (e.target !== input && ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", " ", "Tab", "/", "'"].includes(e.key)) {
             e.preventDefault();
         }
         // Physical keys keep their identity when Shift or the keyboard layout changes.
         if (!keys.has(e.code)) keys.set(e.code, keys.size + 1);
-        const name = e.key.length === 1 ? e.key.toLowerCase() : e.key;
-        send(encode.encode(name), length => host.exports.sx_browser_key(
+        send(encode.encode(keyName(e)), length => host.exports.sx_browser_key(
             e.timeStamp, modifiers(e), keys.get(e.code), length, down, e.repeat,
         ));
     }
@@ -186,6 +223,7 @@ export function platform(host) {
         input.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none;font-size:16px";
         input.tabIndex = -1;
         document.body.append(input);
+        navigator.keyboard?.getLayoutMap().then(map => { layout = map; }, () => {});
         listeners = new AbortController();
         const {signal} = listeners;
         for (const type of ["pointerdown", "pointermove", "pointerup", "pointercancel", "pointerleave"]) {
