@@ -13,8 +13,14 @@
 @import "modules/platform/types.sx";
 @import "modules/platform/apple_share.sx";
 @import "modules/platform/apple_notify.sx";
+@import "modules/platform/apple_dictation.sx";
+@import "modules/platform/apple_web.sx";
 @import "modules/platform/macos_scroll.sx";
+@import "modules/platform/macos_voiceover.sx";
+@import "modules/platform/macos_web.sx";
+@import "modules/ui/regions.sx";
 @import "modules/ui/scroll.sx";
+@import "modules/ui/web.sx";
 
 @framework "CoreFoundation";
 
@@ -31,6 +37,7 @@ NSDockTile :: @ObjcClass("NSDockTile", extends = NSObject) @extern() {
 NSWorkspace :: @ObjcClass("NSWorkspace", extends = NSObject) @extern() {
     sharedWorkspace :: () -> *NSWorkspace;
     accessibilityDisplayShouldReduceMotion :: (self: *Self) -> BOOL;
+    isVoiceOverEnabled :: (self: *Self) -> BOOL;
 }
 
 NSWindow :: @ObjcClass("NSWindow", extends = NSObject) @extern() {
@@ -42,6 +49,9 @@ NSWindow :: @ObjcClass("NSWindow", extends = NSObject) @extern() {
     // Nil where the window's style has no such button.
     standardWindowButton :: (self: *Self, button: u64) -> ?*NSView;
     setMovable   :: (self: *Self, movable: BOOL);
+    // What has the keyboard: a view, or the window itself while none has it.
+    firstResponder     :: (self: *Self) -> *NSObject;
+    makeFirstResponder :: (self: *Self, responder: *NSObject) -> BOOL;
 }
 
 // NSWindowStyleMask.
@@ -208,6 +218,72 @@ private sdlMacShowsContent :: (event: *NSEvent, content: *NSView) -> bool {
     top == content
 }
 
+// What the content of a window has beside SDL's: the elements VoiceOver reads,
+// from the first frame that publishes, the web views over it, and dictation.
+// It stays where it is from then on, as `voice` points to `web`.
+SdlMacContent :: struct {
+    voice: ?*MacVoiceOver = null;
+    web: MacWebViews = .{};
+    speech: AppleDictation = .{};
+
+    // The elements send their inputs to `events`.
+    publish :: (self: *SdlMacContent, window: *void, events: *List(PlatformEvent), screen: SpokenScreen) {
+        voice := self.voice ?? mem.make(events.allocator, MacVoiceOver.init(sdlMacWindow(window).contentView(), *self.web, events));
+        self.voice = voice;
+        voice.publish(screen);
+    }
+
+    // A web view that hides or closes with the keyboard leaves it to the
+    // window.
+    place :: (self: *SdlMacContent, window: *void, regions: []WebRegion) {
+        nsWindow := sdlMacWindow(window);
+        if self.web.place(nsWindow.contentView(), regions) {
+            if voice := self.voice { voice.arrange(); }
+        }
+        if nsWindow.firstResponder() == nsWindow { self.takeKeyboard(window); }
+    }
+
+    // Whether a web view has the keyboard, as the one that the user pressed
+    // does. SDL reports the keys that the web view takes too.
+    webHasKeyboard :: (self: *SdlMacContent, window: *void) -> bool {
+        if self.web.slots.len == 0 { return false; }
+        first := sdlMacWindow(window).firstResponder();
+        first.isKindOfClass(NSView.class()) != 0 and self.web.holds(first as *NSView)
+    }
+
+    // The keyboard goes back to the app from a web view: to the view that SDL
+    // takes text through while the user types text, and else to the window.
+    takeKeyboard :: (self: *SdlMacContent, window: *void) {
+        nsWindow := sdlMacWindow(window);
+        keys : *NSObject = nsWindow;
+        views := nsWindow.contentView().subviews();
+        for k in 0..views.count() as i64 {
+            view := views.objectAtIndex(k as u64) as *NSView;
+            if view.respondsToSelector(sel_registerName("insertText:replacementRange:".ptr)) != 0 { keys = view; }
+        }
+        if nsWindow.firstResponder() != keys { nsWindow.makeFirstResponder(keys); }
+    }
+
+    deinit :: (self: *SdlMacContent) {
+        self.speech.deinit();
+        if voice := self.voice {
+            voice.deinit();
+            voice.events.allocator.free(voice);
+        }
+        self.web.deinit();
+        self.* = .{};
+    }
+}
+
+// SDL's loop runs in no autorelease pool, so a frame brings its own.
+sdlMacFrame :: (frame: Closure()) {
+    pool := objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    frame();
+}
+
+sdlMacSpeaking :: () -> bool => NSWorkspace.sharedWorkspace().isVoiceOverEnabled() != 0;
+
 sdlMacReduceMotion :: () -> bool => NSWorkspace.sharedWorkspace().accessibilityDisplayShouldReduceMotion() != 0;
 
 // The app's notifications, and the center's delegate once the first one set
@@ -217,8 +293,7 @@ SdlNotifier :: struct {
     presenter: ?*NSObject = null;
 }
 
-// UserNotifications refuses a process without a bundle identifier, so an app
-// run outside its bundle notifies nobody.
+// An app run outside its bundle notifies nobody.
 sdlMacNotify :: (n: *SdlNotifier, note: Notification) {
     if !sdlMacBundled() { return; }
     if n.presenter == null {
@@ -242,7 +317,9 @@ sdlMacNotificationsAnswered :: (data: *void) @abi(.c) {
 private CFBundleGetMainBundle :: () -> *void @extern();
 private CFBundleGetIdentifier :: (bundle: *void) -> ?*void @extern();
 
-private sdlMacBundled :: () -> bool => CFBundleGetIdentifier(CFBundleGetMainBundle()) != null;
+// The system ends a process that asks for the microphone with no bundle to
+// state why, and UserNotifications refuses one.
+sdlMacBundled :: () -> bool => CFBundleGetIdentifier(CFBundleGetMainBundle()) != null;
 
 // The notification center's delegate: a notification that arrives while the
 // app is in front shows as it does when the app is not.

@@ -2657,6 +2657,14 @@ SxFoo     :: @ObjcClass("SxFoo")    @export() { counter: i32; bump :: (self: *Se
   an ancestor on its `extends =` chain declares. `Sub.alloc()` sends `alloc`
   to the class `Sub`, and `Self` in the signature of `alloc` is `Sub`. A
   `@JniClass` takes only the instance methods of its ancestors.
+- `extends =` names a class of the same runtime, also by a dotted path through a
+  module prefix: `extends = ui.AppDelegate`. Any other name is a compile error.
+- The runtime name identifies an `@export` class: classes with one sx name in two
+  scopes are two classes, and two classes with one runtime name are a compile
+  error.
+- In a method of an `@export` class, `super.method(args)` calls the method of the
+  class that `extends =` names, also where the class overrides it. A class with
+  no `extends =` has no `super`, a compile error.
 - The Java class of a `@JniClass` that the program defines gives each method with a body
   `@Override`. A method with `@JniMethod(annotation = "pkg.Name")` after its
   return type carries `@pkg.Name` in its place and is a method of its own:
@@ -6141,7 +6149,7 @@ its terminator.
 - **Declaration**: `name :: value;` / `name := value;`
 - **Assignment**: `name = value;` / `name += value;` (and other compound assignments). Also supports field targets: `obj.field = value;`. A compound assignment `x op= v` converts `v` to `x`'s type as `x = v` does, a scalar `v` to a vector `x`'s lane type, then applies `op`: with `x : i64`, `x += 2.0` adds `2` and `x += 2.5` is refused.
 - **Multi-target assignment**: `a, b = b, a;` — all RHS values are evaluated before any stores, enabling swaps without temporaries. Target count must equal value count. Only plain `=` is supported (no compound operators). Each target must be a valid lvalue (variable, field, index, dereference).
-- **Expression statement**: `expr;` — evaluates the expression (last in a block = return value). A value that goes nowhere has no target: the type the enclosing block hands back types nothing in it.
+- **Expression statement**: `expr;` — evaluates the expression (last in a block = return value). A value that goes nowhere has no target: the type the enclosing block hands back types nothing in it. In a function or a closure that returns an open set `S`, `?S` or `(S, !E)`, an expression statement of type `S` or of a member of `S` is a compile error: only the last expression is returned, so the value is lost. `_ = expr;` drops it. A statement of a [build block](#buildblockp) and `try expr;` are not such a statement.
 - **Jump**: a jump ([§Jumps](#jumps)) as an expression statement. `return expr;` returns from the enclosing function with the given value, and `return;` returns void. `break;` exits a match arm or a loop. `continue;` skips to the next iteration of a loop. `raise expr;` fails the enclosing failable body ([§12](#raise)).
 - **Defer**: `defer expr;` — defers execution of `expr` until the enclosing block exits (LIFO order)
 - **Push**: `push expr { body }` — scoped context override (see below)
@@ -7469,6 +7477,7 @@ binary because no runtime root reaches it.
 | `bundlePath: string`, `bundleId: string` | `@run` or CLI | `.app` / `.apk` output; iOS `CFBundleIdentifier` / Android package |
 | `appVersion: ?string`, `buildNumber: ?string` | `@run` or CLI | the app's version and build number: `CFBundleShortVersionString` and `CFBundleVersion` on macOS and iOS (`0.1` and `1` when null), `android:versionName` and `android:versionCode` (`1.0` and `1` in a synthesized manifest), which a supplied manifest's own give way to, where the build number is an integer |
 | `usesNonExemptEncryption: ?bool` | `@run` or CLI | `ITSAppUsesNonExemptEncryption` in a macOS and an iOS `Info.plist`, which App Store Connect otherwise asks of each build it takes; `null` writes no key |
+| `automaticGraphicsSwitching: ?bool`, `applicationCategory: ?string`, `copyright: ?string` | `@run` | macOS `Info.plist`: `NSSupportsAutomaticGraphicsSwitching`, `LSApplicationCategoryType` (`public.app-category.developer-tools`) and `NSHumanReadableCopyright`; `null` writes no key |
 | `icon: ?string` | `@run` | the app's icon: a square image `sips` reads (a PNG, an SVG), which the bundler scales to what the target takes, on a host that has `sips`; `null` bundles none |
 | `codesignIdentity: string`, `provisioningProfile: string` | `@run` or CLI | Apple signing identity (`-` = ad-hoc); iOS device `.mobileprovision` |
 | `targetTriple: string` | compiler | canonicalized target triple |
@@ -7583,7 +7592,7 @@ the Apple path. Per target:
 | Step | macOS | iOS sim | iOS device |
 |------|-------|---------|------------|
 | Stage `<bundle>` (rm-rf + mkdir + copy binary + set exe bit) | ✓ | ✓ | ✓ |
-| Write `Info.plist` | minimal `CFBundle*` | + `MinimumOSVersion` 15.0, the deployment target the binary and the C objects are built for + `LSRequiresIPhoneOS` + `UILaunchScreen` + `UIApplicationSceneManifest` + what the bundle is built with, which App Store Connect validates: `CFBundleSupportedPlatforms` (`iPhoneSimulator`), `DTPlatformName` (`iphonesimulator`), `DTPlatformVersion`, `DTPlatformBuild`, `DTSDKName`, `DTSDKBuild` (`xcrun --sdk <sdk> --show-sdk-version` / `--show-sdk-build-version`), `DTXcode` (the `xcodebuild -version` in four digits, `26.0.1` as `2601`), `DTXcodeBuild`, `DTCompiler`, `BuildMachineOSBuild` (`sw_vers -buildVersion`) | + same with `iPhoneOS` / `iphoneos`, and `UIRequiredDeviceCapabilities` `arm64` |
+| Write `Info.plist` | minimal `CFBundle*` + `LSMinimumSystemVersion`, the version the executable is linked for + `NSHighResolutionCapable` + `NSPrincipalClass` `NSApplication` | + `MinimumOSVersion` 15.0, the deployment target the binary and the C objects are built for + `LSRequiresIPhoneOS` + `UILaunchScreen` + `UIApplicationSceneManifest` + what the bundle is built with, which App Store Connect validates: `CFBundleSupportedPlatforms` (`iPhoneSimulator`), `DTPlatformName` (`iphonesimulator`), `DTPlatformVersion`, `DTPlatformBuild`, `DTSDKName`, `DTSDKBuild` (`xcrun --sdk <sdk> --show-sdk-version` / `--show-sdk-build-version`), `DTXcode` (the `xcodebuild -version` in four digits, `26.0.1` as `2601`), `DTXcodeBuild`, `DTCompiler`, `BuildMachineOSBuild` (`sw_vers -buildVersion`) | + same with `iPhoneOS` / `iphoneos`, and `UIRequiredDeviceCapabilities` `arm64` |
 | List `iosDeviceFamilies` in `Info.plist` | — | `UIDeviceFamily` holds 1 for the iPhone and 2 for the iPad; with the iPhone, `UISupportedInterfaceOrientations` holds the `iphoneOrientations` the app states; with the iPad, `UISupportedInterfaceOrientations~ipad` holds the four orientations, which iPadOS requires, with the launch screen, of an app it resizes in Split View | same |
 | Claim the app's links and fetch in `Info.plist` | `CFBundleURLTypes` for `urlSchemes` | + `UIBackgroundModes` `fetch` and `BGTaskSchedulerPermittedIdentifiers` for `backgroundFetch` | same |
 | Bundle `icon`, staged in `<bundle>.icon` | the ten sizes of an iconset (`sips`), packed by `iconutil` into `Contents/Resources/AppIcon.icns`, which `CFBundleIconFile` names | the `AppIcon` set of an asset catalog holding the icon at 1024 pixels, compiled by `xcrun actool` for the devices of `iosDeviceFamilies` into `Assets.car` and the loose `AppIcon60x60@2x.png` and `AppIcon76x76@2x~ipad.png`; the `CFBundleIcons` `actool` reports (the loose files and `CFBundleIconName`) goes into `Info.plist`, and with the iPad its `CFBundleIcons~ipad` | same, with a warning when the scaled icon has an alpha channel, which App Store Connect refuses |
