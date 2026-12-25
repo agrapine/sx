@@ -15,8 +15,11 @@ const SIGNS = {
 
 export function platform(host) {
     const {canvas} = host;
-    let input, live, listeners, request, transfer, visible;
+    let input, live, listeners, request, sizes, transfer, visible;
     let handed = 0, over = false;
+    // The timer of the next frame, how long after this one it is due, and whether
+    // a frame runs now.
+    let timer, due = 0, drawing = false;
     // The character that the layout gives each key without a modifier, by the
     // key's code, where the browser tells it.
     let layout;
@@ -186,7 +189,9 @@ export function platform(host) {
 
     function dispose() {
         cancelAnimationFrame(request);
+        clearTimeout(timer);
         listeners?.abort();
+        sizes?.disconnect();
         input?.remove();
         live?.remove();
         contacts.clear();
@@ -200,22 +205,39 @@ export function platform(host) {
     }
 
     function frame() {
-        if (!host.exports.sx_browser_frame()) {
-            shutdown();
-            return;
-        }
-        if (visible) request = requestAnimationFrame(frame);
+        request = undefined;
+        due = 0;
+        drawing = true;
+        const runs = host.exports.sx_browser_frame();
+        drawing = false;
+        if (runs) schedule();
+        else shutdown();
+    }
+
+    // Asks the browser for the frame that is due.
+    function schedule() {
+        clearTimeout(timer);
+        // A hidden document can receive no further animation frames.
+        if (!visible || request !== undefined || due === Infinity) return;
+        if (due > 0) timer = setTimeout(wake, Math.min(due, 0x7fffffff));
+        else request = requestAnimationFrame(frame);
+    }
+
+    // Something happened that a frame reads.
+    function wake() {
+        due = 0;
+        if (!drawing) schedule();
     }
 
     function visibility(show) {
         if (show === visible) return;
         visible = show;
         cancelAnimationFrame(request);
+        request = undefined;
         if (!show) releaseAll();
         host.exports.sx_browser_visibility(show);
         host.onVisibility?.(show);
-        // A hidden document can receive no further animation frames.
-        if (show) request = requestAnimationFrame(frame);
+        if (show) wake();
         else frame();
     }
 
@@ -252,9 +274,23 @@ export function platform(host) {
         document.addEventListener("visibilitychange", () => visibility(!document.hidden), {signal});
         window.addEventListener("pagehide", e => e.persisted ? visibility(false) : shutdown(), {signal});
         window.addEventListener("pageshow", () => visibility(!document.hidden), {signal});
+        // What a frame reads of the page beside the events: the size of the canvas
+        // and its density, the room that a keyboard takes, and Reduce Motion.
+        sizes = new ResizeObserver(wake);
+        sizes.observe(canvas);
+        window.addEventListener("resize", wake, {signal});
+        window.visualViewport?.addEventListener("resize", wake, {signal});
+        matchMedia("(prefers-reduced-motion: reduce)").addEventListener("change", wake, {signal});
+        const density = () => {
+            matchMedia(`(resolution: ${devicePixelRatio}dppx)`).addEventListener("change", () => {
+                density();
+                wake();
+            }, {signal, once: true});
+        };
+        density();
         visible = true;
         if (document.hidden) visibility(false);
-        else request = requestAnimationFrame(frame);
+        else wake();
     }
 
     return {
@@ -304,6 +340,8 @@ export function platform(host) {
             const promise = count > 0 ? navigator.setAppBadge?.(count) : navigator.clearAppBadge?.();
             promise?.catch(() => {});
         },
+        sx_browser_rest(ms) { due = ms; },
+        sx_browser_wake: wake,
         // A screen reader says what comes into a live region.
         sx_browser_announce(ptr, len) {
             live.textContent = "";

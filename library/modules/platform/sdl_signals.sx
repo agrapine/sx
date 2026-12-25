@@ -1,0 +1,97 @@
+// The signals that ask a program to end, on macOS and Linux. SDL makes a wish to quit of
+// them, but reads it only as it looks for events, which an app that rests does not do.
+@import "modules/std/core.sx";
+@import "modules/std/c.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/thread.sx";
+@import "modules/std/threaded.sx";
+
+private SIGINT  :i32: 2;
+private SIGTERM :i32: 15;
+
+
+private Handler :: (sig: i32) -> void @abi(.c);
+
+// What a signal handler reaches: the end of the pipe to write to, and SDL's handlers.
+private gTell : ?c.Fd = null;
+private gInterrupt : usize = 0;
+private gTerminate : usize = 0;
+
+// A handler may only write; the thread that reads wakes the app.
+SdlSignals :: struct {
+    ends: [2]c.Fd;
+    reader: thread.Thread;
+    // What the thread runs.
+    wake: *Closure();
+    gpa: Allocator;
+
+    // Call it once SDL is up. Null where the system gives no pipe or no thread.
+    start :: (wake: $F/() -> void, gpa: Allocator) -> ?SdlSignals {
+        ends : [2]c.Fd = .[0, 0];
+        if c.pipe(*ends) != 0 { return null; }
+        act := mem.make(gpa, mem.closure(wake, gpa));
+        box := mem.make(gpa, Reader{ fd = ends[0], wake = act, gpa = gpa });
+        reader := thread.Thread.spawn(listen, box) catch {
+            _ = c.close(ends[0]);
+            _ = c.close(ends[1]);
+            mem.free(gpa, act.*);
+            mem.free(gpa, act);
+            mem.free(gpa, box);
+            return null;
+        };
+        gTell = ends[1];
+        gInterrupt = chain(SIGINT);
+        gTerminate = chain(SIGTERM);
+        .{ ends = ends, reader = reader, wake = act, gpa = gpa }
+    }
+
+    stop :: (self: *SdlSignals) {
+        if gInterrupt != 0 { put(SIGINT, gInterrupt); }
+        if gTerminate != 0 { put(SIGTERM, gTerminate); }
+        // The thread ends at the end of the pipe.
+        _ = c.close(self.ends[1]);
+        self.reader.join();
+        _ = c.close(self.ends[0]);
+        mem.free(self.gpa, self.wake.*);
+        mem.free(self.gpa, self.wake);
+    }
+}
+
+private Reader :: struct {
+    fd: c.Fd;
+    wake: *Closure();
+    gpa: Allocator;
+}
+
+private listen :: (arg: *void) -> *void @abi(.c) {
+    r := arg as *Reader;
+    byte : [1]u8 = .[0];
+    while c.read(r.fd, *byte[0], 1) == 1 {
+        act := r.wake.*;
+        act();
+    }
+    mem.free(r.gpa, r);
+    null
+}
+
+// Puts `caught` over the handler of SDL, and answers it. A signal that SDL left to
+// the system, which answers 0, ends the program at once.
+private chain :: (sig: i32) -> usize {
+    prior : threaded.SigAction = .{};
+    threaded.sigaction(sig, null, *prior);
+    if prior.handler == 0 { return 0; }
+    put(sig, @reinterpret(usize, caught));
+    prior.handler
+}
+
+private put :: (sig: i32, handler: usize) {
+    act : threaded.SigAction = .{ handler = handler };
+    threaded.sigaction(sig, *act, null);
+}
+
+private caught :: (sig: i32) @abi(.c) {
+    sdl := @reinterpret(*void, if sig == SIGINT then gInterrupt else gTerminate) as Handler;
+    sdl(sig);
+    byte : [1]u8 = .[1];
+    if end := gTell { _ = c.write(end, *byte[0], 1); }
+}

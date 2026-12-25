@@ -31,6 +31,7 @@
 @import "modules/ui/font.sx";
 @import "modules/ui/glyph_cache.sx";
 @import "modules/ui/input.sx";
+@import "modules/ui/next_frame.sx";
 @import "modules/ui/loop.sx";
 @import "modules/ui/renderer.sx";
 @import "modules/ui/types.sx";
@@ -40,6 +41,7 @@ inline if @host.os == .macos { @import "modules/ffi/objc.sx"; }
 
 private api   :: @import "modules/platform/api.sx";
 private types :: @import "modules/platform/types.sx";
+private log   :: @import "modules/gpu/frame_log.sx";
 
 inline match @host.os {
     case .ios:     ..@import "modules/ui/host_ios.sx";
@@ -52,6 +54,9 @@ inline match @host.os {
         hostSystem :: () -> HostSystem { @error("ui.Host: this target has no host"); }
     }
 }
+
+ShownFrame :: log.ShownFrame;
+FrameLog   :: log.FrameLog;
 
 // The names of the platform that an app hears and asks with.
 Platform          :: api.Platform;
@@ -66,6 +71,10 @@ FrameContext      :: types.FrameContext;
 FrameRateRange    :: types.FrameRateRange;
 KeyboardState     :: types.KeyboardState;
 TitleBar          :: types.TitleBar;
+
+// How long the host waits before it asks again for something to draw on, where the
+// app has something new to show.
+private REDRAW_NS :: 250_000_000;
 
 HostErr :: error {
     // The system gave no window.
@@ -107,15 +116,15 @@ HostSystem :: interface {
     // user resizes the window, it calls `draw`.
     drawOnResize :: (self: *Self, draw: Closure());
 
+    // Has `log` hear when the system shows each frame. False where it does not tell.
+    tellShown :: (self: *Self, log: *FrameLog) -> bool;
+
     // Opens a frame at the size of `fc`, cleared to `clear`. False while there
     // is nothing to draw on.
     begin   :: (self: *Self, fc: FrameContext, clear: ClearColor) -> bool;
     present :: (self: *Self);
 
     running :: (self: *Self) -> bool;
-    // `Host.wait` and `Host.wake`.
-    wait :: (self: *Self, drew: bool);
-    wake :: (self: *Self);
     windowButtons :: (self: *Self) -> ?Frame;
 
     // Gives the window and its own memory back, also where `open` failed.
@@ -137,6 +146,7 @@ Host :: struct {
     private app: Closure(*Host);
     private redraw: Closure();
     private takes: Closure(KeyEvent) -> bool;
+    private woken: Closure();
     private gpa: Allocator;
     // What the platform told since the last frame, while the app hears it.
     private batch: []PlatformEvent = .[];
@@ -144,6 +154,11 @@ Host :: struct {
     private drawing: bool = false;
     // Whether the root holds a page to draw.
     private shown: bool = false;
+    // The frames since the start, and when they were shown, once the app asks.
+    private frames: i64 = 0;
+    private log: ?*FrameLog = null;
+    // When the first input that no frame handled yet happened.
+    private input: ?i64 = null;
     // The keyboard the host last asked for, and whether the system told that
     // one is up.
     private keyboard: ?TextInputTraits = null;
@@ -177,11 +192,17 @@ Host :: struct {
             app = mem.closure(app),
             redraw = ---,
             takes = ---,
+            woken = ---,
             gpa = gpa,
         });
-        host.redraw = mem.closure(||_{ host } { draw(host); });
+        host.redraw = mem.closure(||_{ host } {
+            draw(host);
+            host.wait();
+        });
         host.takes = mem.closure(|e: KeyEvent|_{ host } -> bool { host.root.focus.takes(e) });
         host.platform.askShortcuts(host.takes);
+        host.woken = mem.closure(||_{ host } { host.wake(); });
+        wakeHostBy(*host.woken);
         host.root.clipboard = system.clipboard();
         host.renderer.gpu = host.gpu;
         host.renderer.init();
@@ -236,13 +257,43 @@ Host :: struct {
     // Whether the app runs on: until the user quits it, or it stops itself.
     open :: (self: *Host) -> bool => self.system.running();
 
-    // Waits until the next frame is due. The frames follow the display, and
-    // presenting one waits for it. While there is nothing to draw on, an event
-    // or `wake` ends the wait.
-    wait :: (self: *Host) { self.system.wait(self.drawing); }
+    // Rests until the next frame is due: until something happens, until the time
+    // that what shows asked for (`ui.frameAt`), or until `wake`. While something
+    // moves, that is the next refresh of the display. An app that reads something of
+    // its own in each frame has to wake the host once there is something to read.
+    wait :: (self: *Host) { self.platform.rest(self.nextFrame()); }
 
-    // Ends a `wait`, from any thread.
-    wake :: (self: *Host) { self.system.wake(); }
+    // Ends a `wait`, from any thread, so that a frame runs. `ui.post` does it too.
+    wake :: (self: *Host) { self.platform.wake(); }
+
+    // When the app has something new to show.
+    nextFrame :: (self: *Host) -> NextFrame {
+        if gPosts.waiting() { return .now; }
+        // The frames count the time in which a keyboard that goes is no dismissal.
+        if self.keyboard != null and self.keyboardSeen and self.keyboardSettles > 0.0 { return .now; }
+        next := self.root.nextFrame();
+        if self.drawing or next == .never { return next; }
+        // The system gave nothing to draw on, and tells once it does, but for a
+        // drawable that came too late.
+        .at(time.monoNs() + REDRAW_NS)
+    }
+
+    // When the display showed the frames that this did not answer before, the oldest
+    // first: those since the first call, as soon as the system tells. Null where it
+    // does not: only Metal does.
+    shownFrames :: (self: *Host) -> ?[]ShownFrame {
+        log := self.log ?? {
+            made := FrameLog.make(self.gpa) catch { return null; };
+            if !self.system.tellShown(made) {
+                made.release();
+                return null;
+            }
+            made.drawn = .{ frame = self.frames };
+            self.log = made;
+            made
+        };
+        log.take()
+    }
 
     // Ends the loop of a desktop app and the page of a browser app after this
     // frame. An app on iOS or on Android does not stop itself.
@@ -255,15 +306,18 @@ Host :: struct {
     // Gives the window and what the host holds back.
     close :: (self: *Host) {
         gpa := self.gpa;
+        wakeHostBy(null);
         if gFont == *self.glyphs { setGlobalFont(null); }
         self.glyphs.deinit();
         self.renderer.deinit();
         self.root.deinit();
         self.edits.deinit();
         self.system.close();
+        if log := self.log { log.release(); }
         gpa.free(self.app);
         gpa.free(self.redraw);
         gpa.free(self.takes);
+        gpa.free(self.woken);
         gpa.free(self);
     }
 }
@@ -276,7 +330,11 @@ private readAndDraw :: (host: *Host) {
     host.batch = host.platform.pollEvents();
     for e in host.batch {
         match e {
-            case .input: |input| { host.root.queue.push(input); }
+            case .input: |input| {
+                host.root.queue.push(input);
+                at := inputTimeNs(input);
+                host.input = math.min(host.input ?? at, at);
+            }
             case .appearance: |appearance| { host.root.appearance = appearance; }
             else: {}
         }
@@ -291,6 +349,12 @@ private draw :: (host: *Host) {
     host.renderer.dpiScale = fc.dpiScale;
     back := Theme{}.of(host.root.appearance).background;
     host.drawing = host.system.begin(fc, ClearColor{ r = back.rf(), g = back.gf(), b = back.bf(), a = 1.0 });
+    host.frames += 1;
+    if log := host.log {
+        log.drawn = .{ frame = host.frames, input = host.input };
+        if !host.drawing { log.add(log.drawn); }
+    }
+    host.input = null;
     if host.drawing {
         host.root.viewport = Size{ width = fc.viewportW, height = fc.viewportH };
         host.root.safeInsets = host.platform.safeInsets();
@@ -372,7 +436,10 @@ private publish :: (host: *Host) {
 // context. It is the way to the app from another thread and from a method that
 // the system calls, which have no app in theirs. `work` can come before the
 // host is there.
-post :: (work: $F/() -> void) { gPosts.add(work); }
+post :: (work: $F/() -> void) {
+    gPosts.add(work);
+    wakeHost();
+}
 
 private Post :: struct {
     work: Closure();

@@ -1,6 +1,7 @@
 @import "modules/std/c.sx";
 @import "modules/std/core.sx";
 @import "modules/std/list.sx";
+@import "modules/std/math.sx";
 @import "modules/std/mem.sx";
 @import "modules/std/time.sx";
 @import "modules/ffi/opengl.sx";
@@ -8,6 +9,7 @@
 @import "modules/ui/types.sx";
 @import "modules/ui/input.sx";
 @import "modules/ui/menus.sx";
+@import "modules/ui/next_frame.sx";
 @import "modules/ui/regions.sx";
 @import "modules/ui/web.sx";
 @import "modules/platform/types.sx";
@@ -29,7 +31,15 @@ inline match @host.os {
         SdlMacScroll :: struct {}
         SdlMacContent :: struct {}
         SdlMacMenu :: struct {}
+        SdlMacRest :: struct {}
+        sdlNextRefresh :: (window: *void) -> f64 => 0.0;
     }
+}
+
+inline if @host.os == .macos or @host.os == .linux {
+    @import "modules/platform/sdl_signals.sx";
+} else {
+    SdlSignals :: struct {}
 }
 
 private free :: mem.free;
@@ -125,6 +135,17 @@ SdlPlatform :: struct {
     // Null outside a window under X11.
     xdnd: ?SdlXdnd = null;
     macMenu: SdlMacMenu = .{};
+    macRest: SdlMacRest = .{};
+    // When the latest frame began, on the clock of the frames.
+    frameStart: i64 = 0;
+    // Whether the frame runs inside a loop of the system's, which holds that of
+    // the app: while the user resizes the window or holds a menu open.
+    within: bool = false;
+    // The type of the SDL event that ends a rest.
+    wakeType: ?u32 = null;
+    signals: ?SdlSignals = null;
+    // Whether the app ever rested.
+    rests: bool = false;
     // The session of the focused field, and the box the IME's candidates last
     // went beside; null with no field.
     session: ?*TextInputSession = null;
@@ -281,6 +302,22 @@ SdlPlatform :: struct {
             case .wasm: {}
             else: { SDL_AddEventWatch(*sdlEventWatch, self); }
         }
+    }
+
+    // What ends a rest beside the events, from the first rest on.
+    startRest :: (self: *SdlPlatform) {
+        self.rests = true;
+        inline if @host.os == .macos or @host.os == .linux { self.signals = SdlSignals.start(||_{ self } { self.wake(); }, self.events.allocator); }
+        inline if @host.os == .macos { self.macRest.start(||_{ self } { self.frameWithin(); }, ||_{ self } { if self.raised.len > 0 { self.wake(); } }, ||_{ self } { self.wake(); }, self.events.allocator); }
+    }
+
+    // A frame while a loop of the system's holds that of the app.
+    frameWithin :: (self: *SdlPlatform) {
+        if !self.hasFrameClosure or self.inFrame { return; }
+        self.within = true;
+        fn := self.frameClosure;
+        fn();
+        self.within = false;
     }
 
     // The edit a key-down makes while text input is on joins the batch after
@@ -610,8 +647,13 @@ SdlLifecycle :: struct {
     appInBackground: bool = false;
     minimized: bool = false;
     hidden: bool = false;
+    // Whether other windows cover this one, or its display sleeps.
+    covered: bool = false;
 
     inBackground :: (self: *SdlLifecycle) -> bool => self.appInBackground or self.minimized or self.hidden;
+
+    // Whether nothing of the app shows, so that no frame is due by itself.
+    unseen :: (self: *SdlLifecycle) -> bool => self.covered or self.inBackground();
 
     // `.background` for the event that takes the app out of view,
     // `.foreground` for the one that brings it back; none for any other.
@@ -627,6 +669,8 @@ SdlLifecycle :: struct {
             case .windowRestored: { self.minimized = false; }
             case .windowHidden: { self.hidden = true; }
             case .windowShown: { self.hidden = false; }
+            case .windowOccluded: { self.covered = true; }
+            case .windowExposed: { self.covered = false; }
         }
         if self.inBackground() == was { return null; }
         if was { return .foreground; }
@@ -669,6 +713,7 @@ impl Platform for SdlPlatform {
             sdlMacTakeTaps(*self.notifier, *self.raised);
         }
         SDL_Init(SDL_INIT_VIDEO);
+        self.wakeType = SDL_RegisterEvents(1);
         // Find bundled assets when launched as a `.app` (CWD=/ under Finder).
         sdlChdirToBundle();
 
@@ -889,6 +934,7 @@ impl Platform for SdlPlatform {
             self.deltaTime = diff / fr;
         }
         self.lastPerf = current;
+        self.frameStart = sdlClock();
         self.inFrame = true;
 
         inline match @host.os {
@@ -908,7 +954,38 @@ impl Platform for SdlPlatform {
             pixelH = self.pixelH,
             dpiScale = self.dpiScale,
             deltaTime = self.deltaTime,
+            targetPresentTime = sdlNextRefresh(self.window),
         }
+    }
+
+    rest :: (self: *SdlPlatform, until: NextFrame) {
+        if !self.rests { self.startRest(); }
+        now := sdlClock();
+        due : ?i64 = match until {
+            case .never: null;
+            case .now: now;
+            case .at: |ns| ns;
+        };
+        if d := due {
+            if r := normalizeFrameRate(self.frameRate) { due = math.max(d, self.frameStart + (1_000_000_000.0 / r.preferred) as i64); }
+        }
+        if self.lifecycle.unseen() { due = null; }
+        inline if @host.os == .macos { self.macRest.ring(if d := due { d - now } else { null }); }
+        if self.within or !self.running or self.raised.len > 0 { return; }
+        inline if @host.os != .wasm {
+            if d := due {
+                if d > now { SDL_WaitEventTimeout(null, math.min((d - now + 999_999) / 1_000_000, 1_000_000_000) as i32); }
+            } else {
+                SDL_WaitEvent(null);
+            }
+        }
+    }
+
+    wake :: (self: *SdlPlatform) {
+        event : SDL_Event = .none;
+        (*event as *void as *SDL_UserEvent).* = .{ type = self.wakeType ?? return, timestamp = 0, windowId = 0, code = 0, data1 = null, data2 = null };
+        SDL_PushEvent(*event);
+        inline if @host.os == .macos { self.macRest.ring(0); }
     }
 
     endFrame :: (self: *SdlPlatform) {
@@ -1133,7 +1210,9 @@ impl Platform for SdlPlatform {
             self.macScroll.stop();
             self.macContent.deinit();
             self.macMenu.deinit();
+            self.macRest.stop();
         }
+        inline if @host.os == .macos or @host.os == .linux { if s := self.signals { s.stop(); } }
         if type := self.handoverType {
             event : SDL_Event = .none;
             while SDL_PeepEvents(*event, 1, .get, type, type) > 0 { self.handedOver(*event)?!.discard(); }
@@ -1171,6 +1250,7 @@ inline if @host.os == .macos {
     impl AppleDictationHost for SdlPlatform {
         speak :: (self: *SdlPlatform, session: *TextInputSession, text: ?string) {
             if t := text { session.markSpoken(t); } else { session.commitMarked(); }
+            self.wake();
         }
 
         dictationEnded :: (self: *SdlPlatform, how: DictationEnd) {
@@ -1205,10 +1285,7 @@ sdlEventWatch :: (userdata: *void, event: *SDL_Event) -> bool @abi(.c) {
     match event.* {
         case .windowResized: {
             plat.takeWindowSize();
-            if plat.hasFrameClosure and !plat.inFrame {
-                fn := plat.frameClosure;
-                fn();
-            }
+            plat.frameWithin();
         }
     }
     true
@@ -1230,6 +1307,11 @@ sdlX11Hook :: (userdata: *void, event: *XEvent) -> bool @abi(.c) {
         else: {}
     }
     true
+}
+
+// The clock of the frames. Windows has no `time` clock, so SDL's is the app's.
+private sdlClock :: () -> i64 {
+    inline if @host.os == .windows { SDL_GetTicksNS() as i64 } else { time.monoNs() }
 }
 
 sdlWasmTick :: () @abi(.c) {

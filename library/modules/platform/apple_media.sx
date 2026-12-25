@@ -19,6 +19,7 @@
 @import "modules/ffi/quartzcore.sx";
 @import "modules/ffi/avfaudio.sx";
 @import "modules/ui/types.sx";
+@import "modules/ui/next_frame.sx";
 @import "modules/ui/render.sx";
 @import "modules/ui/media.sx";
 
@@ -147,6 +148,21 @@ inline if @host.os == .ios {
     }
 }
 
+// For how many frames a player that stands looks for the picture that a load, a pause
+// or a seek leads to. AVFoundation has it a few frames later, or has no new one.
+private AWAITED_FRAMES :: 30;
+
+// Wakes the host once the player loaded, failed, waits for data or plays on. KVO tells
+// it on the main thread.
+SxMediaWatch :: @ObjcClass("SxMediaWatch", extends = NSObject) @export() {
+    player: *AppleMediaPlayer;
+
+    observeValueForKeyPath_ofObject_change_context :: (self: *Self, path: *void, object: *void, change: *void, info: ?*void) {
+        self.player.awaited = AWAITED_FRAMES;
+        wakeHost();
+    }
+}
+
 AppleMediaPlayer :: struct {
     player: *AVPlayer;
     item: *AVPlayerItem;
@@ -160,6 +176,9 @@ AppleMediaPlayer :: struct {
     // not done.
     seeks: i64 = 0;
     seekTarget: ?f64 = null;
+    // How many more frames look for a picture.
+    awaited: i64 = AWAITED_FRAMES;
+    watch: *SxMediaWatch;
     alloc: Allocator;
 
     // Null for a source that is no URL.
@@ -173,12 +192,20 @@ AppleMediaPlayer :: struct {
         output := AVPlayerItemVideoOutput.alloc().initWithPixelBufferAttributes(NSDictionary.dictionaryWithObject_forKey(format, kCVPixelBufferPixelFormatTypeKey));
         item.addOutput(output);
         player := AVPlayer.playerWithPlayerItem(item).retain();
-        mem.make(context.allocator, AppleMediaPlayer{ player = player, item = item, output = output, alloc = context.allocator })
+        watch := SxMediaWatch.alloc().init() as *SxMediaWatch;
+        made := mem.make(context.allocator, AppleMediaPlayer{ player = player, item = item, output = output, watch = watch, alloc = context.allocator });
+        watch.player = made;
+        item.addObserver_forKeyPath_options_context(watch, nsstring("status"), 0, null);
+        player.addObserver_forKeyPath_options_context(watch, nsstring("timeControlStatus"), 0, null);
+        made
     }
 
     // Stops the player and frees it with its picture.
     close :: (self: *AppleMediaPlayer) {
         self.player.pause();
+        self.item.removeObserver_forKeyPath(self.watch, nsstring("status"));
+        self.player.removeObserver_forKeyPath(self.watch, nsstring("timeControlStatus"));
+        self.watch.release();
         self.item.cancelPendingSeeks();
         self.item.removeOutput(self.output);
         self.output.release();
@@ -194,6 +221,8 @@ AppleMediaPlayer :: struct {
     seekDone :: (self: *AppleMediaPlayer) {
         self.seeks -= 1;
         if self.seeks == 0 { self.seekTarget = null; }
+        self.awaited = AWAITED_FRAMES;
+        wakeHost();
     }
 
     // Copies the pixels of `buffer` into the picture, upright, which takes a
@@ -314,7 +343,11 @@ impl MediaPlayer for AppleMediaPlayer {
             if buffer := self.output.copyPixelBufferForItemTime_itemTimeForDisplay(at, null) {
                 self.take(buffer);
                 CVBufferRelease(buffer);
+                self.awaited = 0;
             }
+        } else if self.awaited > 0 and self.item.status() == AV_ITEM_READY {
+            self.awaited -= 1;
+            frameNow();
         }
         self.frame
     }
