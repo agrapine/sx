@@ -12,6 +12,7 @@ import subprocess
 import zlib
 
 from fontTools.fontBuilder import FontBuilder
+from fontTools.pens.t2CharStringPen import T2CharStringPen
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib import newTable
 from fontTools.ttLib.tables.BitmapGlyphMetrics import SmallGlyphMetrics
@@ -23,15 +24,25 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 EM = 1000
 
 
-def box(width):
-    pen = TTGlyphPen(None)
+def draw(pen, width):
     if width:
         pen.moveTo((100, 0))
         pen.lineTo((100, 700))
         pen.lineTo((100 + width, 700))
         pen.lineTo((100 + width, 0))
         pen.closePath()
+
+
+def box(width):
+    pen = TTGlyphPen(None)
+    draw(pen, width)
     return pen.glyph()
+
+
+def charstring(width):
+    pen = T2CharStringPen(None, None, CFF2=True)
+    draw(pen, width)
+    return pen.getCharString()
 
 
 def builder(family, style, weight, codepoints, width, advance, mono=False):
@@ -89,6 +100,17 @@ save(ranged("SX Ranged Fallback", [0x6587], 300, 500), "ranged-fallback.ttf")
 # A fallback of two weights, which holds U+4E2D, and U+1F600 as an outline.
 for style, weight, advance in (("Regular", 400, 1000), ("Bold", 700, 1100)):
     save(builder("SX Fallback", style, weight, [0x4E2D, 0x1F600], 800, advance), "fallback-%d.ttf" % weight)
+
+# A family of a regular font and of a variable font of CFF2 outlines: the glyph
+# cache draws the first one only.
+save(builder("SX Mixed", "Regular", 400, LATIN, 400, 600), "mixed-400.ttf")
+mixed = builder("SX Mixed", "Regular", 400, LATIN, 400, 600)
+del mixed.font["glyf"], mixed.font["loca"]
+mixed.font.sfntVersion, mixed.isTTF = "OTTO", False
+mixed.setupFvar([("wght", 100, 400, 900, "Weight")], [])
+mixed.setupCFF2({n: charstring(0 if n == "u0020" else 400) for n in mixed.font.getGlyphOrder()})
+mixed.setupMaxp()
+save(mixed, "mixed-cff2.otf")
 
 # An emoji font of colour bitmaps.
 emoji = builder("SX Emoji", "Regular", 400, [0x2764, 0x1F600], 0, 1000)
