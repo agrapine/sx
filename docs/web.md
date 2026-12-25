@@ -1,6 +1,6 @@
 # Web pages
 
-`ui/fluent` shows a web page in a web view that the host gives. On iOS and
+`ui` shows a web page in a web view that the host gives. On iOS and
 macOS, the web view is WebKit's WKWebView. On Android, it is
 `android.webkit.WebView`. The layout places each page as it
 places a view, and one screen can show several pages. A page lays out at a
@@ -53,7 +53,7 @@ window.addEventListener('message', (e) => sx.postMessage('heard ' + e.data));
 
 board := AppleWebPage.open(.{ width = 390.0, height = 844.0 }, script);
 defer board.close();
-(board as fluent.WebPage).loadUrl("assets/board.html");
+(board as ui.WebPage).loadUrl("assets/board.html");
 ```
 
 `open(size, script)` makes a web view of `size` points. WebKit runs `script`
@@ -72,7 +72,7 @@ between frames. A program with no app loop runs it with
 
 ```sx
 board := AndroidWebPage.open(gPlat, .{ width = 300.0, height = 200.0 }, script);
-(board as fluent.WebPage).loadHtml(html);
+(board as ui.WebPage).loadHtml(html);
 ```
 
 The app calls a page on the render thread. The WebView belongs to the UI
@@ -113,7 +113,7 @@ into the window of the new Activity at its next wake.
 
 ## The view
 
-`fluent.webView(page, pageSize, interactive)` places `page` in the frame that
+`ui.webView(page, pageSize, interactive)` places `page` in the frame that
 the layout gives it. With a `pageSize`, the page lays out at that size and
 shows scaled on each axis to fill the frame. With no `pageSize`, the page
 lays out at the size of the frame. With a proposal on one axis only, the view
@@ -146,7 +146,7 @@ of no region hides.
 ## Snapshots
 
 A render into an offscreen Metal target holds no pixels of a web view.
-`fluent.composeWebPages(*scene, regions)` draws the snapshot of each page
+`ui.composeWebPages(*scene, regions)` draws the snapshot of each page
 into the scene over all that it holds, at the frame and in the clip of its
 region, so the render shows what the screen shows. A page with no snapshot
 draws nothing. A pixel golden takes the snapshots, composes them and
@@ -155,7 +155,7 @@ renders:
 ```sx
 board.takeSnapshot();
 // ...the run loop runs until `webState().snapshotting` is false...
-fluent.composeWebPages(*gRoot.snapshot.scene, gRoot.snapshot.webList.items);
+ui.composeWebPages(*gRoot.snapshot.scene, gRoot.snapshot.webList.items);
 surface.render(*gRoot.snapshot.scene);
 ```
 
@@ -165,7 +165,7 @@ to the WebView. When a draw shows the state the page has at the ask, the UI
 thread draws the WebView at the size of its page into a bitmap.
 `snapshot()` gives the RGBA pixels of the bitmap on the render thread.
 
-`examples/ui/web-pages-load-message-scale-and-snapshot-in-a-fluent-layout.sx`
+`examples/ui/web-pages-load-message-scale-and-snapshot-in-a-ui-layout.sx`
 runs the pages, the messages, the layout and the golden on macOS.
 `examples/platform/an-android-app-shows-two-web-pages-side-by-side-at-half-scale.sx`
 shows two WebViews at half scale on Android, sends a message each way, and

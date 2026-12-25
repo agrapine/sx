@@ -1,6 +1,6 @@
 #!/bin/bash
 # An app on an iPhone simulator whose views say what they are
-# (examples/platform/voiceover-reads-activates-and-scrolls-what-a-fluent-uikit-app-says.sx)
+# (examples/platform/voiceover-reads-activates-and-scrolls-what-a-uikit-app-says.sx)
 # checks itself with VoiceOver on: it finds each element by its label, in
 # order, activates a button and a switch, types into a field and turns a page
 # of a list each way. The script then turns VoiceOver off, and the app checks
@@ -19,7 +19,7 @@ set -uo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR" || exit 1
 
-EXAMPLE=examples/platform/voiceover-reads-activates-and-scrolls-what-a-fluent-uikit-app-says.sx
+EXAMPLE=examples/platform/voiceover-reads-activates-and-scrolls-what-a-uikit-app-says.sx
 BUNDLE_ID=co.swipelab.sxvoiceover
 
 if ! command -v xcrun >/dev/null 2>&1; then
