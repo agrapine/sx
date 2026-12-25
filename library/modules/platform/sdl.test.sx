@@ -1495,8 +1495,12 @@ fakeX11 :: scope {
     TYPE_LIST :: 12;
     URI_LIST :: 13;
     PNG :: 14;
+    DROP_SELECTION :: 16;
+    DROPPED :: 17;
 
     gTypes : []u64 = .[];
+    // The `text/uri-list` of the drag, once the source gave it.
+    gUris := "";
     gHeld := 0;
 
     internAtom :: (display: *void, name: [*:0]u8, onlyIfExists: i32) -> u64 @abi(.c) {
@@ -1504,10 +1508,18 @@ fakeX11 :: scope {
         if asked == "XdndEnter" { return ENTER; }
         if asked == "XdndTypeList" { return TYPE_LIST; }
         if asked == "text/uri-list" { return URI_LIST; }
+        if asked == "XdndSelection" { return DROP_SELECTION; }
         0
     }
 
     getWindowProperty :: (display: *void, window: u64, property: u64, offset: i64, length: i64, delete: i32, type: u64, actualType: *u64, actualFormat: *i32, count: *u64, bytesAfter: *u64, value: *?[*]u64) -> i32 @abi(.c) {
+        if window == 8 and property == DROPPED {
+            gHeld += 1;
+            actualFormat.* = 8;
+            count.* = gUris.len as u64;
+            value.* = gUris.ptr as *void as [*]u64;
+            return 0;
+        }
         if window != 7 or property != TYPE_LIST { return 1; }
         gHeld += 1;
         count.* = gTypes.len as u64;
@@ -1515,18 +1527,39 @@ fakeX11 :: scope {
         0
     }
 
+    changeProperty :: (display: *void, window: u64, property: u64, type: u64, format: i32, mode: i32, data: [*]u8, count: i32) -> i32 @abi(.c) {
+        gUris = context.allocator.clone(data[0..count]);
+        1
+    }
+
     free :: (memory: *void) -> i32 @abi(.c) {
         gHeld -= 1;
         1
+    }
+
+    xdnd :: (display: *void) -> SdlXdnd =>
+        SdlXdnd.init(.{ internAtom = internAtom, getWindowProperty = getWindowProperty, changeProperty = changeProperty, free = free }, display);
+
+    // What the app gets of a drop whose source gives `uris`, before SDL reads
+    // what the hook left in `gUris`.
+    drops :: (uris: string) -> []DropItem {
+        display := 0;
+        plat := fakeSdl.platform();
+        plat.xdnd = xdnd(*display);
+        gUris = uris;
+        event := XEvent{ selection = .{ type = 31, serial = 0, sendEvent = 1, display = *display, requestor = 8, selection = DROP_SELECTION, target = URI_LIST, property = DROPPED, time = 0 } };
+        _ = sdlX11Hook(*plat, *event);
+        dropped := plat.drag.dropping ?? return .[];
+        dropped.items.items[..dropped.items.len]
     }
 
     // The types SDL reads off the drag, where a set low bit of the first
     // sends it to the list.
     enters :: (data: [5]i64) -> [4]i64 {
         display := 0;
-        xdnd := SdlXdnd.init(.{ internAtom = internAtom, getWindowProperty = getWindowProperty, free = free }, *display);
+        drag := xdnd(*display);
         event := XClientMessage{ type = 33, serial = 0, sendEvent = 1, display = *display, window = 8, messageType = ENTER, format = 32, data = data };
-        xdnd.take(*event);
+        drag.offerFiles(*event);
         .[event.data[1], event.data[2], event.data[3], event.data[4]]
     }
 }
@@ -1548,4 +1581,28 @@ fakeX11 :: scope {
     try test.expectEqual(text[0], version | 1);
     try test.expectEqual(text[1], fakeX11.PATH_AS_TEXT);
     try test.expectEqual(fakeX11.gHeld, 0);
+}
+
+@test("under X11 a drag of a web link that offers its text first drops the address as a text") {
+    version := 5 << 24;
+    offered := fakeX11.enters(.[7, version, fakeX11.PATH_AS_TEXT, fakeX11.URI_LIST, 0]);
+    try test.expectEqual(offered[1], fakeX11.URI_LIST);
+    items := fakeX11.drops("https://example.com/page\r\n");
+    try test.expectEqual(items.len, 1);
+    match items[0] {
+        case .text: |t| { try test.expectEqual(t, "https://example.com/page"); }
+        else: { try test.expect(false); }
+    }
+    try test.expectEqual(fakeX11.gUris, "");
+    try test.expectEqual(fakeX11.gHeld, 0);
+}
+
+@test("under X11 SDL reads the files of this host in a drop, and the app gets the other addresses as one text") {
+    items := fakeX11.drops("# a comment\r\nfile:///tmp/a.txt\r\nmailto:a@example.com\r\nfile://localhost/tmp/b.txt\r\nfile://elsewhere.invalid/c.txt\r\n");
+    try test.expectEqual(items.len, 1);
+    match items[0] {
+        case .text: |t| { try test.expectEqual(t, "mailto:a@example.com\nfile://elsewhere.invalid/c.txt"); }
+        else: { try test.expect(false); }
+    }
+    try test.expectEqual(fakeX11.gUris, "file:///tmp/a.txt\r\nfile://localhost/tmp/b.txt\r\n");
 }

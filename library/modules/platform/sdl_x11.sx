@@ -1,11 +1,19 @@
-// The Linux side of the SDL host under X11: which type of a drag SDL reads.
+// The Linux side of the SDL host under X11: which type of a drag SDL reads, and
+// the addresses in a drop that SDL does not give the app.
 //
 // SDL reads a drag as the first type it knows in the order the source lists
 // them, up to 3.4 at least. A file manager of GTK 4 lists the paths of its
 // files as plain text before `text/uri-list`, so its files would drop as text.
+// A `text/uri-list` can hold web links too, which SDL drops.
 @import "modules/std/core.sx";
+@import "modules/std/ascii.sx";
 @import "modules/std/c.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/slice.sx";
+@import "modules/std/writer.sx";
 @import "modules/ffi/sdl3.sx";
+
+private free :: mem.free;
 
 // Xlib's XClientMessageEvent of format 32.
 XClientMessage :: struct {
@@ -19,14 +27,40 @@ XClientMessage :: struct {
     data: [5]i64;
 }
 
-private X_CLIENT_MESSAGE :: 33;
-private XA_ATOM :: 4;
+// Xlib's XSelectionEvent.
+XSelection :: struct {
+    type: i32;
+    serial: u64;
+    sendEvent: i32;
+    display: *void;
+    requestor: u64;
+    selection: u64;
+    target: u64;
+    property: u64;
+    time: u64;
+}
 
-// The calls of libX11 that read what a drag offers. SDL loads the library
-// itself, so an app that has a window under X11 has it.
+// Xlib's XEvent, of which `type` names the member.
+XEvent :: union {
+    type: i32;
+    clientMessage: XClientMessage;
+    selection: XSelection;
+}
+
+X_SELECTION_NOTIFY :i32: 31;
+X_CLIENT_MESSAGE :i32: 33;
+private XA_ATOM :: 4;
+private ANY_PROPERTY_TYPE :: 0;
+private PROP_MODE_REPLACE :: 0;
+
+private gethostname :: (name: [*]u8, len: usize) -> i32 @extern(libc);
+
+// The calls of libX11 that read and change what a drag offers. SDL loads the
+// library itself, so an app that has a window under X11 has it.
 XlibCalls :: struct {
     internAtom: (display: *void, name: [*:0]u8, onlyIfExists: i32) -> u64 @abi(.c);
     getWindowProperty: (display: *void, window: u64, property: u64, offset: i64, length: i64, delete: i32, type: u64, actualType: *u64, actualFormat: *i32, count: *u64, bytesAfter: *u64, value: *?[*]u64) -> i32 @abi(.c);
+    changeProperty: (display: *void, window: u64, property: u64, type: u64, format: i32, mode: i32, data: [*]u8, count: i32) -> i32 @abi(.c);
     free: (memory: *void) -> i32 @abi(.c);
 
     load :: () -> ?XlibCalls {
@@ -34,6 +68,7 @@ XlibCalls :: struct {
         XlibCalls{
             internAtom = (c.dlsym(lib, "XInternAtom") ?? return null) as (*void, [*:0]u8, i32) -> u64 @abi(.c),
             getWindowProperty = (c.dlsym(lib, "XGetWindowProperty") ?? return null) as (*void, u64, u64, i64, i64, i32, u64, *u64, *i32, *u64, *u64, *?[*]u64) -> i32 @abi(.c),
+            changeProperty = (c.dlsym(lib, "XChangeProperty") ?? return null) as (*void, u64, u64, u64, i32, i32, [*]u8, i32) -> i32 @abi(.c),
             free = (c.dlsym(lib, "XFree") ?? return null) as (*void) -> i32 @abi(.c),
         }
     }
@@ -44,6 +79,7 @@ SdlXdnd :: struct {
     enter: u64;
     typeList: u64;
     uriList: u64;
+    selection: u64;
 
     init :: (x: XlibCalls, display: *void) -> SdlXdnd {
         SdlXdnd{
@@ -51,13 +87,14 @@ SdlXdnd :: struct {
             enter = x.internAtom(display, "XdndEnter", 0),
             typeList = x.internAtom(display, "XdndTypeList", 0),
             uriList = x.internAtom(display, "text/uri-list", 0),
+            selection = x.internAtom(display, "XdndSelection", 0),
         }
     }
 
-    // Of a drag that offers files, SDL sees the files alone.
-    take :: (self: *SdlXdnd, event: *XClientMessage) {
-        if event.type != X_CLIENT_MESSAGE or event.messageType != self.enter { return; }
-        if !self.offersFiles(event) { return; }
+    // Of a drag that offers `text/uri-list`, SDL sees that type alone.
+    offerFiles :: (self: *SdlXdnd, event: *XClientMessage) {
+        if event.messageType != self.enter { return; }
+        if !self.offersUris(event) { return; }
         event.data[1] = event.data[1] & ~1;
         event.data[2] = self.uriList as i64;
         event.data[3] = 0;
@@ -66,7 +103,7 @@ SdlXdnd :: struct {
 
     // A source of more than three types says so in the low bit of `data[1]`
     // and lists them in a property of its window.
-    offersFiles :: (self: *SdlXdnd, event: *XClientMessage) -> bool {
+    offersUris :: (self: *SdlXdnd, event: *XClientMessage) -> bool {
         if event.data[1] & 1 == 0 {
             for i in 2..5 { if event.data[i] == self.uriList as i64 { return true; } }
             return false;
@@ -82,15 +119,63 @@ SdlXdnd :: struct {
         for i in 0..count as i64 { if types[i] == self.uriList { return true; } }
         false
     }
+
+    // The addresses of a drop that are no file of this host, a line each, in
+    // memory of context.allocator; null where it has none. The property that
+    // SDL reads next keeps the files alone: SDL drops an address with `:/` in
+    // it, and takes another, such as a `mailto:`, for a path.
+    takeLinks :: (self: *SdlXdnd, event: *XSelection) -> ?string {
+        if event.selection != self.selection or event.target != self.uriList or event.property == 0 { return null; }
+        type : u64 = 0;
+        format : i32 = 0;
+        count : u64 = 0;
+        after : u64 = 0;
+        value : ?[*]u64 = null;
+        self.x.getWindowProperty(event.display, event.requestor, event.property, 0, 0x1FFFFFFF, 0, ANY_PROPERTY_TYPE, *type, *format, *count, *after, *value);
+        held := value ?? return null;
+        defer self.x.free(held as *void);
+        if format != 8 { return null; }
+        links := StringBuilder.init();
+        files := StringBuilder.init();
+        others := false;
+        lines := ascii.lines((held as *void as [*]u8)[0..count as i64]);
+        while line := lines.next() {
+            if isLocalFile(line) {
+                files.write(line);
+                files.write("\r\n");
+                continue;
+            }
+            others = true;
+            if line.len == 0 or line[0] == '#' { continue; }
+            if links.bytes.len > 0 { links.write("\n"); }
+            links.write(line);
+        }
+        kept := files.finish();
+        defer context.allocator.free(kept);
+        if others {
+            self.x.changeProperty(event.display, event.requestor, event.property, type, 8, PROP_MODE_REPLACE, kept.ptr, kept.len as i32);
+        }
+        if links.bytes.len == 0 { return null; }
+        links.finish()
+    }
+}
+
+// Whether SDL opens `uri` as a file: one that names no host, `localhost` or
+// this host.
+private isLocalFile :: (uri: string) -> bool {
+    if !slice.startsWith(uri, "file:/") { return false; }
+    if !slice.startsWith(uri, "file://") { return true; }
+    rest := uri[7..];
+    host := rest[..slice.indexOf(rest, '/') ?? return false];
+    if host.len == 0 or ascii.equalIgnoreCase(host, "localhost") { return true; }
+    name : [256]u8 = ---;
+    if gethostname(*name[0], 255) != 0 { return false; }
+    name[255] = 0;
+    ascii.equalIgnoreCase(host, (*name[0] as [*:0]u8)[0..])
 }
 
 // Null where SDL shows the window through another system than X11.
 sdlXdnd :: (window: *void) -> ?SdlXdnd {
     display := SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_X11_DISPLAY_POINTER, null) ?? return null;
     SdlXdnd.init(XlibCalls.load() ?? return null, display)
-}
-
-sdlX11Hook :: (userdata: *void, event: *XClientMessage) -> bool @abi(.c) {
-    (userdata as *SdlXdnd).take(event);
-    true
 }
