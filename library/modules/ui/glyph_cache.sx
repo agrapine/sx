@@ -1,6 +1,7 @@
 @import "modules/std.sx";
 @import "modules/std/mem.sx";
 @import "modules/std/math.sx";
+@import "modules/std/unicode.sx";
 @import "modules/ffi/opengl.sx";
 @import "modules/gpu/types.sx";
 @import "modules/gpu/api.sx";
@@ -10,6 +11,7 @@
 @import "modules/ui/types.sx";
 @import "modules/ui/opentype.sx";
 @import "modules/ui/android_fonts.sx";
+@import "modules/ui/linux_fonts.sx";
 
 inline if @host.os == .macos or @host.os == .ios {
     @import "modules/ui/coretext.sx";
@@ -492,7 +494,7 @@ FallbackFamily :: struct {
 // A font of the fallback chain, and its face once the cache set a code point
 // in it.
 FallbackFont :: struct {
-    font: AndroidFont;
+    source: FontSource;
     // The cache read the font's `cmap`, the first time it asked the font
     // for a code point.
     cmapRead: bool = false;
@@ -502,8 +504,40 @@ FallbackFont :: struct {
     face: ?*Face = null;
 }
 
-// The bytes of a font file of the Android system.
-AndroidFile :: struct {
+// The fallback chain of text of one style on a Linux desktop. Each of its
+// families is one font.
+StyleChain :: struct {
+    monospace: bool;
+    weight: i64;
+    italic: bool;
+    families: List(FallbackFamily) = .{};
+}
+
+private releaseFamilies :: (families: *List(FallbackFamily)) {
+    for *family in families.items {
+        for *f in family.fonts.items {
+            f.source.axes.deinit();
+            if cmap := f.cmap { families.allocator.free(cmap); }
+        }
+        family.fonts.deinit();
+    }
+    families.deinit();
+}
+
+// The path of the font file `file`, from context.allocator: a file of the
+// Android fonts by its name, any other by its absolute path.
+private fontPath :: (file: string) -> string {
+    if file.len > 0 and file[0] == '/' { return mem.clone(context.allocator, file); }
+    pathJoin(ANDROID_FONTS_DIR, file)
+}
+
+// `a` and `b` are one font of one style.
+private sameSource :: (a: *FontSource, b: *FontSource) -> bool {
+    a.file == b.file and a.index == b.index and a.instance == b.instance and a.weight == b.weight and a.italic == b.italic
+}
+
+// The bytes of a font file of the system.
+FontFile :: struct {
     file: string;
     data: string;
 }
@@ -723,17 +757,24 @@ GlyphCache :: struct {
     // The faces loaded, in the order they were.
     faces: List(*Face);
     // The faces of the fonts CoreText set text of a system face in other
-    // than that face's, and those of the Android fallback chain, in the order
-    // the cache first set text in them.
+    // than that face's, and those of the fallback chains, in the order the
+    // cache first set text in them.
     fallbacks: List(*Face);
 
-    // The Android system whose fonts `addAndroidFaces` loaded, its fallback
-    // chain, and the font files read from it.
-    android: AndroidSystem = .{};
+    // The system the font files are read from, and the files read: the
+    // Android system whose fonts `addAndroidFaces` loaded, else the host.
+    files: AndroidSystem = .{};
+    fontFiles: List(FontFile) = .{};
+    // The fallback chain of the Android system.
     chain: List(FallbackFamily) = .{};
-    androidFiles: List(AndroidFile) = .{};
 
-    // The atlas of glyph coverage, one byte a pixel.
+    // The Linux desktop whose fonts `addDesktopFaces` loaded, and the
+    // fallback chains of the styles that set text the face did not hold.
+    desktop: ?*linuxFonts.Desktop = null;
+    styleChains: List(StyleChain) = .{};
+
+    // The atlas of glyph coverage, one byte a pixel. It opens with the first
+    // frame or the first glyph.
     glyphs: Atlas = .{ format = .r8 };
     // The atlas of colour glyphs, RGBA with straight alpha. It opens with the
     // first colour glyph.
@@ -768,13 +809,14 @@ GlyphCache :: struct {
     retired: List(u32) = .{};
 
     // The fonts.xml text of the Android system, which the names of the
-    // fonts of `chain` and `androidFiles` are slices of.
+    // fonts of `chain` and `fontFiles` are slices of.
     fontsXml: ?string = null;
 
     // What `faceFor` picked last.
     lastPick: ?FacePick = null;
 
-    // Opens the glyph atlas with no face in it; `addFace` loads each one.
+    // Opens the cache with no face in it; `addFace` loads each one. It makes
+    // no texture, so faces load and shape text before a GL context is there.
     init :: (self: *GlyphCache) {
         // The cache may be uninitialized (`= ---`) apart from a GPU dispatch
         // set before `init`.
@@ -783,7 +825,6 @@ GlyphCache :: struct {
         self.dpiScale = 1.0;
         self.invDpi = 1.0;
         self.hashSlots = self.emptySlots(256);
-        self.openAtlas(*self.glyphs);
     }
 
     // Releases what the cache holds: its faces with their fonts, shapers
@@ -798,16 +839,15 @@ GlyphCache :: struct {
         }
         self.faces.deinit();
         self.fallbacks.deinit();
-        for *family in self.chain.items {
-            for *f in family.fonts.items {
-                f.font.axes.deinit();
-                if cmap := f.cmap { a.free(cmap); }
-            }
-            family.fonts.deinit();
+        releaseFamilies(*self.chain);
+        for *chain in self.styleChains.items { releaseFamilies(*chain.families); }
+        self.styleChains.deinit();
+        for file in self.fontFiles { a.free(file.data); }
+        self.fontFiles.deinit();
+        if desktop := self.desktop {
+            desktop.deinit();
+            a.free(desktop);
         }
-        self.chain.deinit();
-        for file in self.androidFiles { a.free(file.data); }
-        self.androidFiles.deinit();
         if xml := self.fontsXml { a.free(xml); }
         self.closeAtlas(*self.glyphs);
         self.closeAtlas(*self.colors);
@@ -859,11 +899,14 @@ GlyphCache :: struct {
 
     // The texture a glyph samples: the colour atlas's for a colour glyph.
     textureOf :: (self: *GlyphCache, color: bool) -> u32 {
-        if color then self.colors.textureId else self.glyphs.textureId
+        if color then self.colors.textureId else self.textureId()
     }
 
     // The glyph atlas's texture, which a frame's renderer begins on.
-    textureId :: (self: *GlyphCache) -> u32 { self.glyphs.textureId }
+    textureId :: (self: *GlyphCache) -> u32 {
+        if !self.glyphs.isOpen() { self.openAtlas(*self.glyphs); }
+        self.glyphs.textureId
+    }
 
     // Allocates the atlas's pixels, zeroed, and makes its texture. In
     // GPU-protocol mode the texture is created empty and the first upload
@@ -1000,10 +1043,10 @@ GlyphCache :: struct {
     // loads the font the first time it sets one in it. False where the
     // system has no fonts.xml, or it names no `sans-serif` font that loads.
     addAndroidFaces :: (self: *GlyphCache, system: AndroidSystem) -> bool {
-        self.android = system;
+        self.files = system;
         xml := "";
         push .{ allocator = self.parentAllocator } {
-            xml = self.android.read(ANDROID_FONTS_XML) ?? return false;
+            xml = self.files.read(ANDROID_FONTS_XML) ?? return false;
         }
         self.fontsXml = xml;
         families := List(AndroidFamily){};
@@ -1013,10 +1056,7 @@ GlyphCache :: struct {
                 if cssName := androidCssName(name) {
                     for font in family.fonts {
                         if font.fallbackFor != null { continue; }
-                        data := self.androidFile(font.file) ?? continue;
-                        face := self.fileFace(data, font.index, cssName, font.weight, font.axes.items);
-                        face.italic = font.italic;
-                        self.faces.append(face);
+                        self.faces.append(self.sourceFace(font.source, cssName) ?? continue);
                     }
                 }
                 family.deinit();
@@ -1026,9 +1066,9 @@ GlyphCache :: struct {
             chain := FallbackFamily{ emoji = family.lang == "und-Zsye" };
             for *font in family.fonts.items {
                 if font.fallbackFor == null {
-                    chain.fonts.append(FallbackFont{ font = font.* });
+                    chain.fonts.append(FallbackFont{ source = font.source });
                 } else {
-                    font.axes.deinit();
+                    font.source.axes.deinit();
                 }
             }
             family.fonts.deinit();
@@ -1038,29 +1078,82 @@ GlyphCache :: struct {
         self.faceFor(SYSTEM_UI, WEIGHT_REGULAR) != null
     }
 
-    // The bytes of the font file `file` of the Android system's fonts, read
-    // once for every face of it.
-    androidFile :: (self: *GlyphCache, file: string) -> ?string {
-        for loaded in self.androidFiles {
+    // Loads the fonts of a Linux desktop: those of its interface font as
+    // `SYSTEM_UI` and those of its monospace font as `UI_MONOSPACE`, upright
+    // and italic at the weights 100 to 900 the fonts have. `interface` and
+    // `monospace` name their families, each a list with commas between its
+    // names, and fontconfig finds the files. A code point that a face holds
+    // no glyph for is set in the first font that holds one in the order
+    // fontconfig gives for the face's weight and italic. An emoji is set in
+    // a font of colour glyphs: a code point before a variation selector 16,
+    // or one of the property `Emoji_Presentation` before no selector. False
+    // on a host without fontconfig, or without a font the cache draws.
+    addDesktopFaces :: (self: *GlyphCache, interface: string, monospace: string) -> bool {
+        push .{ allocator = self.parentAllocator } {
+            opened := linuxFonts.Desktop.open(interface, monospace) ?? return false;
+            desktop := self.parentAllocator.make(opened);
+            for mono in .[false, true] {
+                sources := desktop.faces(mono);
+                for *source in sources.items {
+                    if face := self.sourceFace(source.*, if mono then UI_MONOSPACE else SYSTEM_UI) {
+                        if mono { face.monospace = true; }
+                        self.faces.append(face);
+                    }
+                    source.axes.deinit();
+                }
+                sources.deinit();
+            }
+            self.desktop = desktop;
+        }
+        self.faceFor(SYSTEM_UI, WEIGHT_REGULAR) != null
+    }
+
+    // The bytes of the font file `file` of the system, read once for every
+    // face of it.
+    fontFile :: (self: *GlyphCache, file: string) -> ?string {
+        for loaded in self.fontFiles {
             if loaded.file == file { return loaded.data; }
         }
         data := "";
         push .{ allocator = self.parentAllocator } {
-            path := pathJoin(ANDROID_FONTS_DIR, file);
+            path := fontPath(file);
             defer self.parentAllocator.free(path);
-            data = self.android.read(path) ?? return null;
+            data = self.files.read(path) ?? return null;
         }
-        self.androidFiles.append(AndroidFile{ file = file, data = data });
+        self.fontFiles.append(FontFile{ file = file, data = data });
         data
     }
 
+    // A face of the font `source` under `family`; null where its file does
+    // not load.
+    sourceFace :: (self: *GlyphCache, source: FontSource, family: string) -> ?*Face {
+        data := self.fontFile(source.file) ?? return null;
+        axes := source.axes;
+        if instance := source.instance {
+            start := stb_truetype.stbtt_GetFontOffsetForIndex(data.ptr, source.index as i32) as i64;
+            axes = namedInstanceAxes(data, start, instance);
+        }
+        face := self.fileFace(data, source.index, family, source.weight, axes.items);
+        if source.instance != null { axes.deinit(); }
+        face.italic = source.italic;
+        face
+    }
+
     // The face of the chain's font `f`, loaded the first time; null where
-    // its file does not load.
+    // its file does not load. The chains of two styles that hold one font
+    // share its face.
     chainFace :: (self: *GlyphCache, f: *FallbackFont) -> ?*Face {
         if face := f.face { return face; }
-        data := self.androidFile(f.font.file) ?? return null;
-        face := self.fileFace(data, f.font.index, "", f.font.weight, f.font.axes.items);
-        face.italic = f.font.italic;
+        for *chain in self.styleChains.items {
+            for *family in chain.families.items {
+                for *other in family.fonts.items {
+                    if other.face == null or !sameSource(*other.source, *f.source) { continue; }
+                    f.face = other.face;
+                    return f.face;
+                }
+            }
+        }
+        face := self.sourceFace(f.source, "") ?? return null;
         self.fallbacks.append(face);
         f.face = face;
         face
@@ -1071,16 +1164,12 @@ GlyphCache :: struct {
         if !f.cmapRead {
             f.cmapRead = true;
             push .{ allocator = self.parentAllocator } {
-                path := pathJoin(ANDROID_FONTS_DIR, f.font.file);
+                path := fontPath(f.source.file);
                 defer self.parentAllocator.free(path);
-                if tables := readFontTables(*self.android, path, f.font.index) {
+                if tables := readFontTables(*self.files, path, f.source.index) {
                     defer self.parentAllocator.free(tables.records);
-                    // A font of colour layers paints its glyphs in `COLR`,
-                    // and its outlines draw none of them.
-                    outlines := tables.find("glyf") != null or tables.find("CFF ") != null;
-                    drawn := (outlines and tables.find("COLR") == null) or tables.find("CBDT") != null;
                     if span := tables.find("cmap") {
-                        if drawn { f.cmap = self.android.readRange(path, span.offset, span.len); }
+                        if tables.drawn() { f.cmap = self.files.readRange(path, span.offset, span.len); }
                     }
                 }
             }
@@ -1089,31 +1178,68 @@ GlyphCache :: struct {
         cmapGlyph(cmap, cp) != null
     }
 
+    // The fallback chain of text in `face` on the desktop, made the first
+    // time text of its style asks for one.
+    styleChain :: (self: *GlyphCache, desktop: *linuxFonts.Desktop, face: *Face) -> *List(FallbackFamily) {
+        for *chain in self.styleChains.items {
+            if chain.monospace == face.monospace and chain.weight == face.weight and chain.italic == face.italic {
+                return *chain.families;
+            }
+        }
+        push .{ allocator = self.parentAllocator } {
+            chain := StyleChain{ monospace = face.monospace, weight = face.weight, italic = face.italic };
+            found := desktop.fallbacks(face.monospace, face.weight, face.italic);
+            for font in found {
+                family := FallbackFamily{ emoji = font.color };
+                family.fonts.append(FallbackFont{ source = font.source });
+                chain.families.append(family);
+            }
+            found.deinit();
+            self.styleChains.append(chain);
+        }
+        *self.styleChains.items[self.styleChains.len - 1].families
+    }
+
+    // The face text in `face` sets `cp` in on the desktop: a font of colour
+    // glyphs for an emoji, else `face` where it holds `cp`, else a font of
+    // the fallback chain.
+    desktopFace :: (self: *GlyphCache, desktop: *linuxFonts.Desktop, face: *Face, cp: i64, presentation: Presentation) -> *Face {
+        emoji := presentation == .emoji or (presentation == .default and unicode.isEmojiPresentation(cp as u32));
+        held := fileHolds(face, cp);
+        if held and (face.color or !emoji) { return face; }
+        chain := self.styleChain(desktop, face);
+        if emoji {
+            if found := self.chainSearch(chain, face, cp, .emoji) { return found; }
+        }
+        if held { return face; }
+        self.chainSearch(chain, face, cp, .text) ?? self.chainSearch(chain, face, cp, .emoji) ?? face
+    }
+
     // The face of the chain that `face` sets `cp` in: of the first family
     // that holds `cp`, the font nearest the weight and italic of `face`.
     // An emoji `presentation` tries the emoji families first, and a text one
     // the other families first.
     chainFallback :: (self: *GlyphCache, face: *Face, cp: i64, presentation: Presentation) -> ?*Face {
         if presentation == .emoji {
-            if found := self.chainSearch(face, cp, .emoji) { return found; }
+            if found := self.chainSearch(*self.chain, face, cp, .emoji) { return found; }
         }
         if presentation == .text {
-            if found := self.chainSearch(face, cp, .text) { return found; }
+            if found := self.chainSearch(*self.chain, face, cp, .text) { return found; }
         }
-        self.chainSearch(face, cp, .all)
+        self.chainSearch(*self.chain, face, cp, .all)
     }
 
-    chainSearch :: (self: *GlyphCache, face: *Face, cp: i64, families: ChainFamilies) -> ?*Face {
-        for *family in self.chain.items {
+    chainSearch :: (self: *GlyphCache, chain: *List(FallbackFamily), face: *Face, cp: i64, families: ChainFamilies) -> ?*Face {
+        for *family in chain.items {
             if families == .emoji and !family.emoji { continue; }
             if families == .text and family.emoji { continue; }
             best : ?*FallbackFont = null;
             for *f in family.fonts.items {
                 if !self.chainHolds(f, cp) { continue; }
                 if b := best {
-                    if (f.font.italic == face.italic) == (b.font.italic == face.italic) {
-                        if weightDistance(face.weight, f.font.weight) >= weightDistance(face.weight, b.font.weight) { continue; }
-                    } else if b.font.italic == face.italic { continue; }
+                    if (f.source.italic == face.italic) == (b.source.italic == face.italic) {
+                        if weightDistance(face.weight, f.source.weight) >= weightDistance(face.weight, b.source.weight) { continue; }
+                    } else if b.source.italic == face.italic { continue; }
                 }
                 best = f;
             }
@@ -1132,7 +1258,8 @@ GlyphCache :: struct {
     // the weights 100 to 900: CoreText finds each, and shapes and draws its
     // text. False when CoreText gives no system font, and the cache holds no
     // face for it. On Android, the fonts of the device's fonts.xml, as
-    // `addAndroidFaces` loads them.
+    // `addAndroidFaces` loads them. On Linux, the interface font and the
+    // monospace font of the desktop, as `addDesktopFaces` loads them.
     addSystemFaces :: (self: *GlyphCache) -> bool {
         inline if @host.os == .android {
             return self.addAndroidFaces(AndroidSystem{});
@@ -1148,6 +1275,10 @@ GlyphCache :: struct {
                 }
             }
             return true;
+        } else if @host.os == .linux {
+            fonts := linuxFonts.desktopFonts();
+            defer fonts.deinit();
+            return self.addDesktopFaces(fonts.interface, fonts.monospace);
         } else {
             @error("addSystemFaces: the system fonts of this host are not loaded");
         }
@@ -1361,7 +1492,6 @@ GlyphCache :: struct {
                 });
             };
             atlas := if face.color then *self.colors else *self.glyphs;
-            if !atlas.isOpen() { self.openAtlas(atlas); }
             pack := self.pack(atlas, box.width, box.height);
             bpp := atlas.bytesPerPixel();
             rowBytes : i64 = atlas.width * bpp;
@@ -1400,7 +1530,6 @@ GlyphCache :: struct {
         outW : i32 = math.max((w * scale + 0.5) as i32, 1);
         outH : i32 = math.max((h * scale + 0.5) as i32, 1);
         atlas := *self.colors;
-        if !atlas.isOpen() { self.openAtlas(atlas); }
         pack := self.pack(atlas, outW, outH);
         rowBytes : i64 = atlas.width * 4;
         y : i64 = 0;
@@ -1525,9 +1654,10 @@ GlyphCache :: struct {
         }
     }
 
-    // Packs `w` by `h` pixels into `atlas`, which doubles while they do not
-    // fit.
+    // Packs `w` by `h` pixels into `atlas`, which opens where it is not open
+    // and doubles while they do not fit.
     pack :: (self: *GlyphCache, atlas: *Atlas, w: i32, h: i32) -> PackResult {
+        if !atlas.isOpen() { self.openAtlas(atlas); }
         if at := tryPack(atlas, w, h) { return at; }
         self.grow(atlas);
         self.pack(atlas, w, h)
@@ -1718,7 +1848,9 @@ GlyphCache :: struct {
             } else {
                 f := face;
                 presentation := presentationBefore(text, next);
-                if self.chain.len > 0 {
+                if desktop := self.desktop {
+                    f = self.desktopFace(desktop, face, at.cp, presentation);
+                } else if self.chain.len > 0 {
                     if (presentation == .emoji and !face.color) or !fileHolds(face, at.cp) {
                         f = self.chainFallback(face, at.cp, presentation) ?? face;
                     }
