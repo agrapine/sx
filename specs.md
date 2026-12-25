@@ -2657,6 +2657,14 @@ SxFoo     :: @ObjcClass("SxFoo")    @export() { counter: i32; bump :: (self: *Se
   an ancestor on its `extends =` chain declares. `Sub.alloc()` sends `alloc`
   to the class `Sub`, and `Self` in the signature of `alloc` is `Sub`. A
   `@JniClass` takes only the instance methods of its ancestors.
+- `extends =` names a class of the same runtime, also by a dotted path through a
+  module prefix: `extends = ui.AppDelegate`. Any other name is a compile error.
+- The runtime name identifies an `@export` class: classes with one sx name in two
+  scopes are two classes, and two classes with one runtime name are a compile
+  error.
+- In a method of an `@export` class, `super.method(args)` calls the method of the
+  class that `extends =` names, also where the class overrides it. A class with
+  no `extends =` has no `super`, a compile error.
 - The Java class of a `@JniClass` that the program defines gives each method with a body
   `@Override`. A method with `@JniMethod(annotation = "pkg.Name")` after its
   return type carries `@pkg.Name` in its place and is a method of its own:
