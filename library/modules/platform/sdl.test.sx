@@ -9,6 +9,7 @@
 @import "modules/platform/sdl_web.sx";
 @import "modules/platform/sdl3.sx";
 @import "modules/platform/sdl_files.sx";
+@import "modules/platform/sdl_x11.sx";
 @import "modules/ui.sx";
 inline if @host.os == .macos {
     @import "modules/platform/sdl_macos.sx";
@@ -51,7 +52,7 @@ inline if @host.os == .macos {
 @test("SDL host queues pushTokenFailed and skips notifications outside an app bundle") {
     tracker := mem.TrackingAllocator.init();
     push .{ allocator = tracker } {
-        plat := SdlPlatform{};
+        plat := SdlPlatform{ desktop = .none };
         plat.notify(.{ id = "match-42", title = "Your move", body = "Ana played e4" });
         plat.cancelNotification("match-42");
         plat.registerForPush();
@@ -552,6 +553,7 @@ fakeSdl :: scope {
         true
     }
     fakeSetHitTest :: (window: *void, hit: ?*void, data: ?*void) -> bool @export("SDL_SetWindowHitTest") { true }
+    fakeSetX11EventHook :: (hook: ?*void, userdata: ?*void) @export("SDL_SetX11EventHook") {}
     fakeWindowProperties :: (window: *void) -> u32 @export("SDL_GetWindowProperties") { 0 }
     // The window of the system's that SDL's is.
     gSystemWindow : ?*void = null;
@@ -569,6 +571,7 @@ fakeSdl :: scope {
             pixelW = START.pixelW,
             pixelH = START.pixelH,
             dpiScale = 2.0,
+            desktop = .none,
         }
     }
 
@@ -714,13 +717,13 @@ expectKeys :: (plat: *SdlPlatform, batch: []SDL_Event, expected: string) -> ! {
     fakeSdl.gOut = *g;
 
     g.line("an app that asks for 800 by 600 points:");
-    sized := SdlPlatform{ gpuMode = .metal };
+    sized := SdlPlatform{ gpuMode = .metal, desktop = .none };
     try test.expect(sized.init("Sized", 800, 600));
     fc1 := sized.beginFrame();
     g.print("  a frame begins at {} by {} points over {} by {} pixels at scale {}\n", fc1.viewportW, fc1.viewportH, fc1.pixelW, fc1.pixelH, fc1.dpiScale);
 
     g.line("an app that asks for 800 by 0 points:");
-    unsized := SdlPlatform{ gpuMode = .metal };
+    unsized := SdlPlatform{ gpuMode = .metal, desktop = .none };
     try test.expect(unsized.init("Unsized", 800, 0));
     fc2 := unsized.beginFrame();
     g.print("  a frame begins at {} by {} points over {} by {} pixels at scale {}\n", fc2.viewportW, fc2.viewportH, fc2.pixelW, fc2.pixelH, fc2.dpiScale);
@@ -835,7 +838,7 @@ tellEvents :: (says: string, batch: []PlatformEvent) {
 
     for theme in .[SDL_SystemTheme.dark, .unknown] {
         fakeSdl.gTheme = theme;
-        plat := SdlPlatform{ gpuMode = .metal };
+        plat := SdlPlatform{ gpuMode = .metal, desktop = .none };
         try test.expect(plat.init("Appearance", 400, 300));
         g.print("the system starts {}:\n", theme);
         tellAppearance(*g, "the first batch", plat.pollEvents());
@@ -1086,7 +1089,7 @@ inline if @host.os == .macos {
         defer hints.deinit();
         fakeSdl.gOut = *out;
         fakeSdl.gHints = *hints;
-        plat := SdlPlatform{ gpuMode = .metal };
+        plat := SdlPlatform{ gpuMode = .metal, desktop = .none };
         try test.expect(plat.init("Momentum", 800, 600));
         try hints.expect("expected/sdl_macos_hints.txt");
     }
@@ -1484,4 +1487,123 @@ inline if @host.os == .macos {
             try test.expectEqual(frame.leakCount(), 0);
         }
     }
+}
+
+// An X server with one drag, whose source lists `gTypes`.
+fakeX11 :: scope {
+    PATH_AS_TEXT :: 10;
+    ENTER :: 11;
+    TYPE_LIST :: 12;
+    URI_LIST :: 13;
+    PNG :: 14;
+    DROP_SELECTION :: 16;
+    DROPPED :: 17;
+
+    gTypes : []u64 = .[];
+    // The `text/uri-list` of the drag, once the source gave it.
+    gUris := "";
+    gHeld := 0;
+
+    internAtom :: (display: *void, name: [*:0]u8, onlyIfExists: i32) -> u64 @abi(.c) {
+        asked : string = name[0..];
+        if asked == "XdndEnter" { return ENTER; }
+        if asked == "XdndTypeList" { return TYPE_LIST; }
+        if asked == "text/uri-list" { return URI_LIST; }
+        if asked == "XdndSelection" { return DROP_SELECTION; }
+        0
+    }
+
+    getWindowProperty :: (display: *void, window: u64, property: u64, offset: i64, length: i64, delete: i32, type: u64, actualType: *u64, actualFormat: *i32, count: *u64, bytesAfter: *u64, value: *?[*]u64) -> i32 @abi(.c) {
+        if window == 8 and property == DROPPED {
+            gHeld += 1;
+            actualFormat.* = 8;
+            count.* = gUris.len as u64;
+            value.* = gUris.ptr as *void as [*]u64;
+            return 0;
+        }
+        if window != 7 or property != TYPE_LIST { return 1; }
+        gHeld += 1;
+        count.* = gTypes.len as u64;
+        value.* = gTypes.ptr;
+        0
+    }
+
+    changeProperty :: (display: *void, window: u64, property: u64, type: u64, format: i32, mode: i32, data: [*]u8, count: i32) -> i32 @abi(.c) {
+        gUris = context.allocator.clone(data[0..count]);
+        1
+    }
+
+    free :: (memory: *void) -> i32 @abi(.c) {
+        gHeld -= 1;
+        1
+    }
+
+    xdnd :: (display: *void) -> SdlXdnd =>
+        SdlXdnd.init(.{ internAtom = internAtom, getWindowProperty = getWindowProperty, changeProperty = changeProperty, free = free }, display);
+
+    // What the app gets of a drop whose source gives `uris`, before SDL reads
+    // what the hook left in `gUris`.
+    drops :: (uris: string) -> []DropItem {
+        display := 0;
+        plat := fakeSdl.platform();
+        plat.xdnd = xdnd(*display);
+        gUris = uris;
+        event := XEvent{ selection = .{ type = 31, serial = 0, sendEvent = 1, display = *display, requestor = 8, selection = DROP_SELECTION, target = URI_LIST, property = DROPPED, time = 0 } };
+        _ = sdlX11Hook(*plat, *event);
+        dropped := plat.drag.dropping ?? return .[];
+        dropped.items.items[..dropped.items.len]
+    }
+
+    // The types SDL reads off the drag, where a set low bit of the first
+    // sends it to the list.
+    enters :: (data: [5]i64) -> [4]i64 {
+        display := 0;
+        drag := xdnd(*display);
+        event := XClientMessage{ type = 33, serial = 0, sendEvent = 1, display = *display, window = 8, messageType = ENTER, format = 32, data = data };
+        drag.offerFiles(*event);
+        .[event.data[1], event.data[2], event.data[3], event.data[4]]
+    }
+}
+
+@test("under X11 a drag that lists the paths of its files as text first is a drag of files to SDL") {
+    version := 5 << 24;
+    fakeX11.gTypes = .[fakeX11.PATH_AS_TEXT, fakeX11.PNG, 15, fakeX11.URI_LIST];
+    listed := fakeX11.enters(.[7, version | 1, fakeX11.PATH_AS_TEXT, fakeX11.PNG, 15]);
+    try test.expectEqual(listed[0], version);
+    try test.expectEqual(listed[1], fakeX11.URI_LIST);
+    try test.expectEqual(listed[2], 0);
+
+    named := fakeX11.enters(.[7, version, fakeX11.PATH_AS_TEXT, fakeX11.URI_LIST, 0]);
+    try test.expectEqual(named[1], fakeX11.URI_LIST);
+    try test.expectEqual(named[2], 0);
+
+    fakeX11.gTypes = .[fakeX11.PATH_AS_TEXT, fakeX11.PNG, 15, 16];
+    text := fakeX11.enters(.[7, version | 1, fakeX11.PATH_AS_TEXT, fakeX11.PNG, 15]);
+    try test.expectEqual(text[0], version | 1);
+    try test.expectEqual(text[1], fakeX11.PATH_AS_TEXT);
+    try test.expectEqual(fakeX11.gHeld, 0);
+}
+
+@test("under X11 a drag of a web link that offers its text first drops the address as a text") {
+    version := 5 << 24;
+    offered := fakeX11.enters(.[7, version, fakeX11.PATH_AS_TEXT, fakeX11.URI_LIST, 0]);
+    try test.expectEqual(offered[1], fakeX11.URI_LIST);
+    items := fakeX11.drops("https://example.com/page\r\n");
+    try test.expectEqual(items.len, 1);
+    match items[0] {
+        case .text: |t| { try test.expectEqual(t, "https://example.com/page"); }
+        else: { try test.expect(false); }
+    }
+    try test.expectEqual(fakeX11.gUris, "");
+    try test.expectEqual(fakeX11.gHeld, 0);
+}
+
+@test("under X11 SDL reads the files of this host in a drop, and the app gets the other addresses as one text") {
+    items := fakeX11.drops("# a comment\r\nfile:///tmp/a.txt\r\nmailto:a@example.com\r\nfile://localhost/tmp/b.txt\r\nfile://elsewhere.invalid/c.txt\r\n");
+    try test.expectEqual(items.len, 1);
+    match items[0] {
+        case .text: |t| { try test.expectEqual(t, "mailto:a@example.com\nfile://elsewhere.invalid/c.txt"); }
+        else: { try test.expect(false); }
+    }
+    try test.expectEqual(fakeX11.gUris, "file:///tmp/a.txt\r\nfile://localhost/tmp/b.txt\r\n");
 }
