@@ -16,16 +16,24 @@
 // Claimed by none, it drags a scroll region under its down point: the top one
 // along whose axis it moved more than across it, else the top one along whose
 // axis it left the slop. The tap is cancelled, and the region receives the
-// movement until the up. The down itself touches every scroll region under
-// it, which stops their coasts.
+// movement until the up.
+//
+// A contact, a pointer's or that of fingers which rest on a trackpad, holds
+// every scroll region under its down point until it lifts, or until it turns
+// into a drag, a pan, a pinch or what a long press opens. A region coasts and
+// springs back only while no gesture drags it and no contact rests on it. A
+// pointer whose down stops the content under it can still drag or pan that
+// content: it taps nothing in it, and a long press there opens, selects and
+// lifts nothing. A hit region that lies over the content is tapped.
 //
 // A turn of a wheel reaches the scroll region it moves along under its
 // position, and so does a page assistive technology turns. A scroll gesture
 // of the host, a trackpad's, belongs from its first travel to the region it
 // moves along under its position there, up to the end of the momentum the
-// system sends after it. Where the region goes, the rest of the gesture
-// reaches none. An element assistive technology activates runs the tap
-// handler the CURRENT snapshot carries for its hit region.
+// system sends after it, or to the start of the next such gesture. Where the
+// region goes, the rest of the gesture reaches none. An element assistive
+// technology activates runs the tap handler the CURRENT snapshot carries for
+// its hit region.
 //
 // A pointer that goes down in a pinch region no two pointers pinch yet makes
 // the region's pinch with another pointer that lies in it and pinches
@@ -141,7 +149,8 @@ tappable :: (v: $V/View, onTap: ?Closure() = null, policy: ?Closure(Point) -> Hi
 }
 
 // A component wrapped in its own scroll region, declared before the child
-// draws like a tap region is. One with no `axis` takes every direction.
+// draws like a tap region is. One with no `axis` takes every direction. A view
+// whose content coasts declares its region itself, with its motion.
 Scrollable :: @OpenVariant(View) ($V: Type) {
     child: V;
     id: ElementId = .{};
@@ -157,7 +166,7 @@ Scrollable :: @OpenVariant(View) ($V: Type) {
     }
 
     render :: (self: *Scrollable(V), rc: *RenderContext, frame: Frame) {
-        rc.scrollRegion(self.id.value, frame, self.axis, self.onScroll);
+        rc.scrollRegion(self.id.value, frame, self.axis, null, self.onScroll);
         self.child.render(rc, frame)
     }
 }
@@ -166,10 +175,12 @@ scrollable :: (v: $V/View, onScroll: ?Closure(*ScrollInput) = null, axis: ?Scrol
     Scrollable(V){ child = v, id = elementId(site), axis = axis, onScroll = onScroll }
 }
 
-// Which region owns a point, and what it allows there.
+// Which region owns a point, what it allows there, and its place in the paint
+// order of the hit regions.
 HitTarget :: struct {
     id: u64 = 0;
     policy: HitPolicy = .tap;
+    at: i64 = 0;
 }
 
 // One live pointer: the hit region it may tap and the scroll region it drags,
@@ -183,7 +194,8 @@ HitTarget :: struct {
 // `selecting` once the pointer presses or holds it, `selectMoved` once that
 // drag left the slop. `source` is the drag region under its down point while
 // the pointer may still lift it, by a long press while `liftable`, and
-// `carry` the drag region it lifted.
+// `carry` the drag region it lifted. `stopped` says that its down stopped
+// content that moved on its own.
 private PointerSequence :: struct {
     pointer: PointerId = .{ value = 0 };
     element: ?u64 = null;
@@ -199,6 +211,7 @@ private PointerSequence :: struct {
     source: ?u64 = null;
     liftable: bool = false;
     carry: ?u64 = null;
+    stopped: bool = false;
     downNs: i64 = 0;
     down: Point = .{ x = 0.0, y = 0.0 };
     at: Point = .{ x = 0.0, y = 0.0 };
@@ -218,6 +231,13 @@ private PointerSequence :: struct {
         self.last = p;
         self.lastNs = timeNs;
     }
+}
+
+// A contact that rests on the scroll region `region`: a pointer's, or with no
+// `pointer` that of the host's own scroll gesture.
+private ScrollContact :: struct {
+    pointer: ?PointerId;
+    region: u64;
 }
 
 // A scroll gesture the host recognizes itself: the region its first travel
@@ -294,6 +314,7 @@ Router :: struct {
     snap: *CommittedUiSnapshot = null;
     sequences: List(PointerSequence) = .{};
     pinches: List(Pinch) = .{};
+    contacts: List(ScrollContact) = .{};
     // Where the pointer that hovers is, and the region under it in the
     // committed frame.
     hover: ?Point = null;
@@ -306,7 +327,8 @@ Router :: struct {
     outside: ?Point = null;
     clicks: ?ClickRun = null;
 
-    init :: (gpa: Allocator) -> Router => .{ sequences = .{ allocator = gpa }, pinches = .{ allocator = gpa } };
+    init :: (gpa: Allocator) -> Router =>
+        .{ sequences = .{ allocator = gpa }, pinches = .{ allocator = gpa }, contacts = .{ allocator = gpa } };
 
     // Point the router at the frame that just committed. A sequence lets go of
     // a region that frame no longer declares, and is cancelled once it holds
@@ -352,6 +374,14 @@ Router :: struct {
                 i += 1;
             } else {
                 self.pinches.swapRemove(i)
+            }
+        }
+        i = 0;
+        while i < self.contacts.len {
+            if Router.declaresScroll(snap, self.contacts.items[i].region) {
+                i += 1;
+            } else {
+                self.contacts.swapRemove(i)
             }
         }
         if hs := self.hostScroll {
@@ -416,7 +446,7 @@ Router :: struct {
                     allowed = pf(r.space.back(p));
                 }
                 if allowed != .fail {
-                    return HitTarget{ id = r.id, policy = allowed };
+                    return HitTarget{ id = r.id, policy = allowed, at = i };
                 }
             }
             i -= 1;
@@ -471,6 +501,31 @@ Router :: struct {
             if sc := s.scroller { if sc == id and s.dragging then return true }
         }
         false
+    }
+
+    // Whether a contact rests on the scroll region `id`.
+    contacted :: (self: *Router, id: u64) -> bool {
+        for c in self.contacts { if c.region == id then return true }
+        false
+    }
+
+    // Whether content at `p` moves on its own, where `hit` is the place of the
+    // top hit region there: one declared after the content lies over it.
+    movesAt :: (self: *Router, p: Point, hit: ?i64) -> bool {
+        for r in self.snap.scrollList {
+            m := r.motion ?? continue;
+            if !r.frame.contains(p) or !m.moving() then continue;
+            at := hit ?? return true;
+            end := r.hitsWithin ?? return true;
+            if at < end then return true
+        }
+        false
+    }
+
+    // Whether the down of `pointer` stopped content that moved on its own.
+    stopped :: (self: *Router, pointer: PointerId) -> bool {
+        i := self.find(pointer) ?? return false;
+        self.sequences.items[i].stopped
     }
 
     // The top context region at a point.
@@ -559,6 +614,7 @@ Router :: struct {
             self.select(s.selector?!, .cancel, s.at, s.pointer, 1, false, timeNs);
             s.selecting = false;
         }
+        self.endContact(s.pointer, s.at, timeNs);
         s.carry = s.source;
         s.source = null;
         s.liftable = false;
@@ -658,6 +714,7 @@ Router :: struct {
             if s.contextable {
                 s.contextable = false;
                 if r := self.contextAt(s.down) {
+                    self.endContact(s.pointer, s.at, nowNs);
                     s.element = null;
                     s.inside = false;
                     s.scroller = null;
@@ -674,6 +731,7 @@ Router :: struct {
                 continue;
             }
             if s.holdable {
+                self.endContact(s.pointer, s.at, nowNs);
                 s.holdable = false;
                 s.element = null;
                 s.inside = false;
@@ -755,6 +813,7 @@ Router :: struct {
     beginPinch :: (self: *Router, pair: PinchPair, p: PointerEvent) {
         o := self.sequences.items[pair.first];
         self.sequences.swapRemove(pair.first);
+        self.endContact(o.pointer, o.at, p.header.timeNs);
         if pn := o.pan {
             self.pan(pn, .cancelled, o.last.sub(o.down), Point.zero(), p.header.timeNs)
         }
@@ -847,14 +906,15 @@ Router :: struct {
         null
     }
 
-    // Lets go of what `pointer` was doing: its sequence goes, and a pinch it
-    // was one of the pointers of is cancelled.
-    drop :: (self: *Router, pointer: PointerId, timeNs: i64) {
-        if i := self.find(pointer) {
+    // Lets go of what the pointer of `p` was doing: its sequence and its
+    // contact go, and a pinch it was one of the pointers of is cancelled.
+    drop :: (self: *Router, p: PointerEvent) {
+        if i := self.find(p.pointer) {
             self.sequences.swapRemove(i)
         }
-        if pf := self.findPinch(pointer) {
-            self.endPinch(pf.pinch, .cancelled, timeNs)
+        self.endContact(p.pointer, p.position, p.header.timeNs);
+        if pf := self.findPinch(p.pointer) {
+            self.endPinch(pf.pinch, .cancelled, p.header.timeNs)
         }
     }
 
@@ -879,15 +939,46 @@ Router :: struct {
 
     // The pointer of `s` lets go of the scroll region it drags.
     letGo :: (self: *Router, s: PointerSequence, timeNs: i64) {
-        self.scroll(s.scroller?!, .{ header = .{ timeNs = timeNs }, pointer = s.pointer, position = s.at, phase = .cancelled });
+        id := s.scroller?!;
+        self.scroll(id, .{ header = .{ timeNs = timeNs }, pointer = s.pointer, position = s.at, phase = .cancelled });
+        self.hold(id, .{ timeNs = timeNs }, s.at);
     }
 
-    // Every scroll region under `position` hears of a contact there.
-    touch :: (self: *Router, header: InputHeader, pointer: PointerId, position: Point) {
-        for r in self.snap.scrollList {
-            if r.frame.contains(position) {
-                self.scroll(r.id, .{ header = header, pointer = pointer, position = position, phase = .touched });
+    // A contact that rests on the scroll region `id`, which no gesture drags,
+    // holds it.
+    hold :: (self: *Router, id: u64, header: InputHeader, at: Point) {
+        for c in self.contacts {
+            if c.region == id {
+                self.scroll(id, .{ header = header, pointer = c.pointer ?? .{ value = 0 }, position = at, phase = .touched });
+                return;
             }
+        }
+    }
+
+    // A contact comes to rest on every scroll region under `at`. The ones
+    // nothing holds yet hear of it.
+    touch :: (self: *Router, header: InputHeader, pointer: ?PointerId, at: Point) {
+        for r in self.snap.scrollList {
+            if !r.frame.contains(at) then continue;
+            free := !self.scrollHeld(r.id) and !self.contacted(r.id);
+            self.contacts.append(.{ pointer = pointer, region = r.id });
+            if free { self.hold(r.id, header, at); }
+        }
+    }
+
+    // The contact of `pointer` lifts from every scroll region it rests on, or
+    // turned into another gesture. The regions nothing else holds hear of it.
+    endContact :: (self: *Router, pointer: ?PointerId, at: Point, timeNs: i64) {
+        i := 0;
+        while i < self.contacts.len {
+            c := self.contacts.items[i];
+            if c.pointer != pointer {
+                i += 1;
+                continue;
+            }
+            _ = self.contacts.remove(i);
+            if self.scrollHeld(c.region) or self.contacted(c.region) then continue;
+            self.scroll(c.region, .{ header = .{ timeNs = timeNs }, pointer = c.pointer ?? .{ value = 0 }, position = at, phase = .cancelled });
         }
     }
 
@@ -898,11 +989,21 @@ Router :: struct {
             if id := self.scrollClaim(s.position, s.delta, 0.0) { self.scroll(id, s); }
             return;
         }
-        if s.phase == .touched or s.phase == .began { self.touch(s.header, s.pointer, s.position); }
-        if s.phase == .touched { self.hostScroll = null; return; }
-        if s.phase == .began { self.hostScroll = HostScroll{}; }
-        g := self.hostScroll ?? return;
+        lifted := if hs := self.hostScroll { hs.lifted } else { false };
+        // Momentum that follows no lift is of a gesture that another one
+        // replaced, or whose region went.
+        if !lifted and (s.phase == .momentum or s.phase == .momentumEnded) then return;
+        starts := s.phase == .touched or s.phase == .began;
         ends := s.phase == .cancelled or s.phase == .momentumEnded;
+        if starts or ends or s.phase == .ended { self.endContact(null, s.position, s.header.timeNs); }
+        if starts {
+            if hs := self.hostScroll {
+                if o := hs.owner { if hs.lifted { self.scroll(o, .{ header = s.header, position = s.position, phase = .momentumEnded }); } }
+            }
+            self.hostScroll = if s.phase == .began then HostScroll{} else null;
+            self.touch(s.header, null, s.position);
+        }
+        g := self.hostScroll ?? return;
         next := s;
         if !g.named {
             if s.delta.x == 0.0 and s.delta.y == 0.0 {
@@ -912,6 +1013,7 @@ Router :: struct {
             g.named = true;
             if id := self.scrollClaim(s.position, s.delta, 0.0) { if !self.scrollHeld(id) { g.owner = id; } }
             self.hostScroll = g;
+            if g.owner != null { self.endContact(null, s.position, s.header.timeNs); }
             first := s;
             first.phase = .began;
             if id := g.owner { self.scroll(id, first); }
@@ -920,7 +1022,10 @@ Router :: struct {
         }
         if s.phase == .ended { g.lifted = true; self.hostScroll = g; }
         if ends { self.hostScroll = null; }
-        if id := g.owner { self.scroll(id, next); }
+        if id := g.owner {
+            self.scroll(id, next);
+            if ends or s.phase == .ended { self.hold(id, s.header, s.position); }
+        }
     }
 
     // Hands a pan to the pan region the CURRENT snapshot carries for `id`.
@@ -990,15 +1095,18 @@ Router :: struct {
             case .pointerDown: |p| {
                 if p.button == .secondary {
                     if r := self.contextAt(p.position) {
-                        self.drop(p.pointer, p.header.timeNs);
+                        self.drop(p);
                         r.onContext(p.position);
                         return;
                     }
                 }
                 element : ?u64 = null;
+                hit : ?i64 = null;
                 if t := self.hitTop(p.position) {
+                    hit = t.at;
                     if t.policy == .tap { element = t.id; }
                 }
+                stopped := self.movesAt(p.position, hit);
                 scroller := self.scrollTop(p.position);
                 pannable := self.pannableAt(p.position);
                 pinchable := self.pinchTop(p.position) != null;
@@ -1012,14 +1120,21 @@ Router :: struct {
                     }
                 }
                 if p.kind == .mouse and source != null { selector = null; }
+                if stopped {
+                    element = null;
+                    contextable = false;
+                    selector = null;
+                    source = null;
+                }
                 if element == null and scroller == null and !pannable and !pinchable and !contextable and selector == null and source == null then return;
-                self.drop(p.pointer, p.header.timeNs);
+                self.drop(p);
                 if pinchable {
                     if pair := self.pinchPair(p.position) {
                         self.beginPinch(pair, p);
                         return;
                     }
                 }
+                self.touch(p.header, p.pointer, p.position);
                 if self.held(element, scroller, p.position) {
                     if !pinchable then return;
                     element = null;
@@ -1029,7 +1144,6 @@ Router :: struct {
                     selector = null;
                     source = null;
                 }
-                self.touch(p.header, p.pointer, p.position);
                 pressing := p.kind == .mouse and selector != null;
                 if pressing {
                     scroller = null;
@@ -1047,6 +1161,7 @@ Router :: struct {
                     selecting = pressing,
                     source = source,
                     liftable = p.kind != .mouse and source != null,
+                    stopped = stopped,
                     downNs = p.header.timeNs,
                     down = p.position,
                     at = p.position,
@@ -1108,6 +1223,7 @@ Router :: struct {
                 if s.pannable and p.position.distance(s.down) > DRAG_SLOP {
                     s.pannable = false;
                     if pn := self.panClaim(s.down, p.position.sub(s.down)) {
+                        self.endContact(p.pointer, p.position, p.header.timeNs);
                         s.pan = pn;
                         s.inside = false;
                         s.scroller = null;
@@ -1122,6 +1238,7 @@ Router :: struct {
                         if !self.scrollHeld(sc) {
                             s.scroller = sc;
                             s.dragging = true;
+                            self.endContact(p.pointer, p.position, p.header.timeNs);
                             s.last = p.position;
                             self.dragScroll(sc, p, .began, p.position.sub(s.down));
                             return;
@@ -1136,6 +1253,7 @@ Router :: struct {
                 }
             }
             case .pointerUp: |p| {
+                self.endContact(p.pointer, p.position, p.header.timeNs);
                 if pf := self.findPinch(p.pointer) {
                     self.pinches.items[pf.pinch].at[pf.finger] = p.position;
                     self.endPinch(pf.pinch, .ended, p.header.timeNs);
@@ -1149,7 +1267,9 @@ Router :: struct {
                     return;
                 }
                 if s.dragging {
-                    self.dragScroll(s.scroller?!, p, .ended, p.position.sub(s.last));
+                    id := s.scroller?!;
+                    self.dragScroll(id, p, .ended, p.position.sub(s.last));
+                    self.hold(id, p.header, p.position);
                     return;
                 }
                 if pn := s.pan {
@@ -1169,6 +1289,7 @@ Router :: struct {
                 }
             }
             case .pointerCancel: |p| {
+                self.endContact(p.pointer, p.position, p.header.timeNs);
                 if pf := self.findPinch(p.pointer) {
                     self.endPinch(pf.pinch, .cancelled, p.header.timeNs);
                     return;
@@ -1192,6 +1313,7 @@ Router :: struct {
 
     deinit :: (self: *Router) {
         self.sequences.deinit();
+        self.contacts.deinit();
         self.pinches.deinit()
     }
 }
