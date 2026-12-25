@@ -75,6 +75,7 @@ NSNotification :: @ObjcClass("NSNotification", extends = NSObject) @extern() {
 NSNotificationCenter :: @ObjcClass("NSNotificationCenter", extends = NSObject) @extern() {
     defaultCenter :: () -> *NSNotificationCenter;
     addObserver_selector_name_object :: (self: *Self, observer: *void, sel: *void, name: *NSString, obj: *void);
+    postNotificationName_object :: (self: *Self, name: *NSString, obj: *void);
     removeObserver :: (self: *Self, observer: *void);
 }
 
@@ -529,6 +530,8 @@ UITextInputStringTokenizer :: @ObjcClass("UITextInputStringTokenizer", extends =
     initWithTextInput :: (self: *Self, textInput: *void) -> *UITextInputStringTokenizer;
 }
 
+NSUndoManager :: @ObjcClass("NSUndoManager", extends = NSObject) @extern() { }
+
 UITextInputDelegate :: @ObjcProtocol("UITextInputDelegate") @extern() {
     textWillChange :: (self: *Self, textInput: *void);
     textDidChange  :: (self: *Self, textInput: *void);
@@ -698,6 +701,15 @@ PendingResponder :: enum {
 // starts with less left before the next refresh is for the one after it.
 private FRAME_SHARE :: 0.25;
 
+// What UIKit knows of a text: its stamp and the ends of its selection.
+TextTold :: struct {
+    stamp: TextStamp = .{};
+    anchor: i64 = 0;
+    caret: i64 = 0;
+
+    of :: (d: *TextDocument) -> TextTold => .{ stamp = d.stamp, anchor = d.anchor, caret = d.caret };
+}
+
 UIKitPlatform :: struct {
     window: ?*UIWindow = null;
     rootVc: ?*UIViewController = null;
@@ -785,11 +797,13 @@ UIKitPlatform :: struct {
     // The text of the focused field, which the host holds and the text IMPs
     // edit, and what UIKit knows of it.
     text: ?*TextDocument = null;
-    told: TextStamp = .{};
+    told: TextTold = .{};
     // UIKit's text-input delegate, set through -setInputDelegate:, and
     // the tokenizer it reads back. Neither is the document's.
     inputDelegate: ?*UITextInputDelegate = null;
     tokenizer: ?*UITextInputStringTokenizer = null;
+    // The view's undo manager, which the app's shell makes.
+    undoer: ?*NSUndoManager = null;
     // What the view's UITextInputTraits getters answer: the traits the
     // keyboard was last shown for.
     traits: TextInputTraits = .{};
@@ -1113,6 +1127,7 @@ impl Platform for UIKitPlatform {
         self.text = null;
         self.inputDelegate = null;
         self.tokenizer = null;
+        self.undoer = null;
         self.traits = .{};
         self.pasteboard = UIPasteboard.generalPasteboard();
 
@@ -1249,23 +1264,24 @@ impl Platform for UIKitPlatform {
     // the app changed in it, and starts over on another text.
     focusText :: (self: *UIKitPlatform, text: ?*TextDocument) {
         if text != self.text {
+            self.notifyTextWillChange();
             if d := text { d.hold(); }
             if d := self.text { d.letGo(); }
             self.text = text;
             self.heldKey = null;
-            self.notifyTextWillChange();
             self.notifyTextDidChange();
         } else if d := text {
             now := d.stamp;
-            if now == self.told { return; }
-            if now.edits == self.told.edits and now.marks == self.told.marks {
-                self.notifyCaretMoved();
+            was := self.told.stamp;
+            if now == was { return; }
+            if now.edits == was.edits and now.marks == was.marks {
+                self.notifyCaretMoved(d);
             } else {
                 self.notifyTextWillChange();
                 self.notifyTextDidChange();
             }
         }
-        if d := text { self.told = d.stamp; }
+        if d := text { self.told = .of(d); }
     }
 
     // Takes the selection the root offers, which the app hands on after each
@@ -2564,9 +2580,9 @@ impl Platform for UIKitPlatform {
     // then knows of.
     typeInto :: (self: *UIKitPlatform, d: *TextDocument, edit: $F/() -> void) {
         self.yieldDictation(d);
-        known := d.stamp == self.told;
+        known := d.stamp == self.told.stamp;
         edit();
-        if known { self.told = d.stamp; }
+        if known { self.told = .of(d); }
     }
 
     // What the keyboard types goes into the text at once, as UIKit reads the
@@ -2627,9 +2643,9 @@ impl Platform for UIKitPlatform {
     commitMarked :: (self: *UIKitPlatform) {
         d := self.text ?? return;
         if self.speech.gives(d) { return; }
-        known := d.stamp == self.told;
+        known := d.stamp == self.told.stamp;
         d.settle();
-        if known { self.told = d.stamp; }
+        if known { self.told = .of(d); }
     }
 
     // The keyboard moves the caret, as a finger on its space bar does. In a
@@ -2638,9 +2654,9 @@ impl Platform for UIKitPlatform {
         d := self.text ?? return;
         // A selection that is there already leaves the run of typing open.
         if d.isComposing() or (d.lo() == lo and d.hi() == hi) { return; }
-        known := d.stamp == self.told;
+        known := d.stamp == self.told.stamp;
         d.select(lo, hi);
-        if known { self.told = d.stamp; }
+        if known { self.told = .of(d); }
     }
 
     // Minted over the view on first read and kept: UIKit reads
@@ -2669,11 +2685,26 @@ impl Platform for UIKitPlatform {
         }
     }
 
-    notifyCaretMoved :: (self: *UIKitPlatform) {
-        d := self.inputDelegate ?? return;
+    // The keyboard puts its correction of the latest word in as it hears that
+    // the selection will change, so the text has the selection that UIKit knows
+    // until then. The frame that shows has the text without the correction.
+    notifyCaretMoved :: (self: *UIKitPlatform, d: *TextDocument) {
+        delegate := self.inputDelegate ?? return;
         view := self.glView ?? return;
-        d.selectionWillChange(view);
-        d.selectionDidChange(view);
+        ends : [2]i64 = .[d.anchor, d.caret];
+        edits := d.stamp.edits;
+        size := d.text().len;
+        d.select(self.told.anchor, self.told.caret);
+        delegate.selectionWillChange(view);
+        if c := if d.stamp.edits > edits then d.change(edits + 1) else null {
+            word := c.at + c.removed;
+            for *end in ends {
+                if end.* > c.at { end.* = (if end.* > word then end.* else word) + d.text().len - size; }
+            }
+            self.wake();
+        }
+        d.select(ends[0], ends[1]);
+        delegate.selectionDidChange(view);
     }
 
     keyboardType :: (self: *UIKitPlatform) -> i64 {
@@ -2776,6 +2807,15 @@ impl Platform for UIKitPlatform {
         if edit == .selectAll { self.selectionMenu = false; }
     }
 
+    // An undo or a redo that UIKit asks its undo manager for. UIKit does so for
+    // ⌘Z too, whose undo is the field's, as the app hears of the key first.
+    undoStep :: (self: *UIKitPlatform, edit: UikitEdit) {
+        for down in self.keysDown {
+            if down.event.logical == .undo or down.event.logical == .redo { return; }
+        }
+        self.edit(edit);
+    }
+
     editText :: (self: *UIKitPlatform, d: *TextDocument, edit: UikitEdit) {
         if edit == .cut or edit == .copy { self.setClipboardText(d.selected()); }
         if edit == .copy { return; }
@@ -2794,7 +2834,7 @@ impl Platform for UIKitPlatform {
             else: {}
         }
         self.notifyTextDidChange();
-        self.told = d.stamp;
+        self.told = .of(d);
         if edit == .selectAll { self.showEditMenu(d.fieldFrame); }
     }
 
@@ -2970,6 +3010,10 @@ impl Platform for UIKitPlatform {
         if tok := self.tokenizer {
             tok.release();
             self.tokenizer = null;
+        }
+        if undoer := self.undoer {
+            undoer.release();
+            self.undoer = null;
         }
         if kw := self.kbWindow {
             kw.release();
@@ -3807,7 +3851,7 @@ impl AppleDictationHost for UIKitPlatform {
         if w := words { text.speak(w); } else { text.settle(); }
         if focused {
             self.notifyTextDidChange();
-            self.told = text.stamp;
+            self.told = .of(text);
         }
         self.stir();
     }
