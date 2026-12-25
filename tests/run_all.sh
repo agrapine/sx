@@ -87,6 +87,7 @@ if [[ $mode == --all ]]; then
     check "iOS keyboard" bash tests/ios_keyboard.sh
     check "iOS VoiceOver" bash tests/ios_voiceover.sh
     check "iOS web pages" bash tests/ios_web_pages.sh
+    check "Linux web pages" bash tests/linux_web_pages.sh
     check "Android TalkBack" bash tests/android_talkback.sh
     check "Android cutout" bash tests/android_cutout.sh
 fi

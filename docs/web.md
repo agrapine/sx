@@ -2,7 +2,7 @@
 
 `ui` shows a web page in a web view that the host gives. On iOS and
 macOS, the web view is WebKit's WKWebView. On Android, it is
-`android.webkit.WebView`. The layout places each page as it
+`android.webkit.WebView`. On Linux, it is WebKitGTK. The layout places each page as it
 places a view, and one screen can show several pages. A page lays out at a
 size of its own and shows scaled to the frame that the layout gives it, as a
 design canvas scales each board.
@@ -21,7 +21,7 @@ a page through:
 | `takeSnapshot()` | asks for the pixels of the page as the web view shows them |
 | `snapshot()` | the `Bitmap` of the latest snapshot, null until the first is done |
 | `webState()` | the phase, `.blank`, `.loading`, `.ready` or `.failed`, and whether a snapshot is not done |
-| `hostView()` | the host's view that shows the page, null until the host made it |
+| `surface()` | what shows the page: `.view`, the host's view, null until the host made it, or `.picture`, the pixels that the scene draws, null until the page drew the first |
 | `close()` | gives the page and its web view back |
 
 The phase is the phase of the latest load that the app asked for. A load
@@ -47,8 +47,8 @@ window.addEventListener('message', (e) => sx.postMessage('heard ' + e.data));
 
 ## Opening a page
 
-`openWebPage(size, script)` of a `Platform` opens a page on iOS, Android and
-macOS. A host with no web view raises `PlatformErr.Unsupported`:
+`openWebPage(size, script)` of a `Platform` opens a page on iOS, Android,
+macOS and Linux. A host with no web view raises `PlatformErr.Unsupported`:
 
 ```sx
 board := try platform.openWebPage(.{ width = 390.0, height = 844.0 }, script);
@@ -90,7 +90,7 @@ board := AndroidWebPage.open(gPlat, .{ width = 300.0, height = 200.0 }, script);
 
 The app calls a page on the render thread. The WebView belongs to the UI
 thread: the UI thread makes it, and runs each load, message, snapshot and
-close that the render thread asks for, at its next wake. `hostView()` is
+close that the render thread asks for, at its next wake. `surface()` holds
 null until the UI thread made the WebView. `close()` asks the UI thread to
 free the page, and the app does not use the page after.
 
@@ -116,6 +116,33 @@ the bridge and the slot of each WebView, which
 After Android makes the Activity again, the UI thread moves the WebViews
 into the window of the new Activity at its next wake.
 
+## Linux
+
+`platform/linux_web.sx` implements `WebPage` with WebKitGTK 4.1, which an
+`SdlPlatform` loads as it opens the first page. A host with no
+`libwebkit2gtk-4.1.so.0`, or with no display that GTK can open, raises
+`PlatformErr.Unsupported`.
+
+WebKit draws each page in memory, and the scene of the app draws the pixels.
+So a page has the order of its view: what the layout draws after it, and each
+overlay, shows over it. The pointer and the wheel reach a page where no hit
+region of the app covers it.
+
+- The platform pumps WebKit as it polls the events of a frame. The pixels
+  that a page drew show in the next frame.
+- A page draws without the GPU, at the scale of the window. Its
+  `devicePixelRatio` is 1.
+- A press in a page gives it the keyboard, with the input method of the
+  desktop. The app gets no key and no text until the user presses outside the
+  page, the app shows its keyboard for a field, or the page hides or closes.
+- What the user copies in a page goes to the clipboard of the desktop, and a
+  paste comes from it, as plain text.
+- A page opens no window of its own: no list of a `<select>`, no context
+  menu, no dialog, no file chooser and no download. An HTML drag does not
+  start.
+- `close()` ends the web process of the page. The last page ends the network
+  process too.
+
 ## The view
 
 `ui.webView(page, pageSize, interactive)` places `page` in the frame that
@@ -127,11 +154,12 @@ takes `pageSize`, or the size of an HTML iframe, 300 by 150 points. A page
 that is not `interactive` takes no pointer: the pointer reaches the views
 under it.
 
-The view draws nothing into the scene. It declares a `WebRegion` into
-`webList` of the committed snapshot: the page, the frame, the size of the
-page, the clip in force, and the opacity. An overlay that takes input drops
-the regions under it, because the web view lies over all that the scene
-draws.
+The view declares a `WebRegion` into `webList` of the committed snapshot: the
+page, the frame, the size of the page, the clip in force, and the opacity. It
+draws the pixels of a page with a `.picture` into the scene, and nothing of a
+page with a `.view`. An overlay that takes input drops the regions of the
+pages with a `.view`, because the web view lies over all that the scene
+draws. A page with a `.picture` stays under the overlay, and takes no input.
 
 `ui.Host` hands the regions of each frame to the platform. An app that runs a
 `Platform` itself does so after the frame commits:
@@ -141,10 +169,11 @@ loop.frame(time.monoNs());
 try platform.placeWebPages(root.snapshot.webList.items);
 ```
 
-`placeWebPages` lays the web view of each region over what the GPU draws, in
-the order of the regions. The web view takes the size of its page and scales
+Where the host has a view for a page, `placeWebPages` lays the web view of
+each region over what the GPU draws, in the order of the regions. The web view takes the size of its page and scales
 to the frame, in a view that clips it to the clip of the region. A web view
-of no region hides.
+of no region hides. On Linux, `placeWebPages` gives each page its size and
+its input.
 
 On macOS a web view that the user presses takes the keyboard. The app gets no
 key and no text until the user presses the content, the app shows its
@@ -156,7 +185,8 @@ A render into an offscreen Metal target holds no pixels of a web view.
 `ui.composeWebPages(*scene, regions)` draws the snapshot of each page
 into the scene over all that it holds, at the frame and in the clip of its
 region, so the render shows what the screen shows. A page with no snapshot
-draws nothing. A pixel golden takes the snapshots, composes them and
+draws nothing, and neither does a page with a `.picture`, which the scene
+holds. A pixel golden takes the snapshots, composes them and
 renders:
 
 ```sx
@@ -183,3 +213,7 @@ GLES3 offscreen render, which a pixel golden holds.
 `tests/ios_web_pages.sh` runs
 `examples/platform/a-uikit-app-shows-web-pages-in-its-layout.sx` on an iPhone
 simulator.
+`examples/platform/an-app-on-linux-shows-web-pages-under-its-overlays.sx`
+shows three pages on Linux, with a button and a dialog over them.
+`tests/linux_web_pages.sh` runs its check of the pixels, the input, the
+clipboard and the processes on a compositor with no screen.

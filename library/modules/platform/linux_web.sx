@@ -32,35 +32,24 @@ private BRIDGE_SCRIPT :: "(() => { const handler = window.webkit.messageHandlers
 private HOST_WORLD :: "sxhost";
 
 // A drag that a page begins needs a window that the compositor shows: GTK
-// ends the program without one. The clipboard of a Wayland desktop is the
-// window's that has the keyboard, which is SDL's, so what the page copies goes
-// to the host, and the host answers a paste.
+// ends the program without one.
+//
+// The clipboard is SDL's, see `giveClipboard`: the host answers the keys that
+// paste, once the page had them.
 private HOST_SCRIPT :: @string JS
 (() => {
-const post = (message) => window.webkit.messageHandlers.sxhost.postMessage(message);
 window.addEventListener('dragstart', (e) => e.preventDefault(), true);
 window.addEventListener('paste', (e) => {
   if (!e.isTrusted) return;
   e.preventDefault();
   e.stopImmediatePropagation();
-  post('paste');
 }, true);
-const copied = (e) => {
-  if (e.defaultPrevented) return e.clipboardData.getData('text/plain');
-  const field = document.activeElement;
-  if (field && typeof field.value === 'string' && field.type !== 'password' && field.selectionStart !== null) {
-    return field.value.substring(field.selectionStart, field.selectionEnd);
-  }
-  return getSelection().toString();
-};
-for (const type of ['copy', 'cut']) window.addEventListener(type, (e) => {
-  const text = copied(e);
-  if (text) post('copy ' + text);
-});
+const pastes = (e) => e.ctrlKey ? !e.shiftKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === 'v' : e.shiftKey && e.key === 'Insert';
+window.addEventListener('keydown', (e) => {
+  if (e.isTrusted && pastes(e)) setTimeout(() => { if (!e.defaultPrevented) window.webkit.messageHandlers.sxhost.postMessage('paste'); });
+}, true);
 })();
 JS;
-
-private COPY_MESSAGE :: "copy ";
 
 // Pastes the JSON string between the two into what has the focus: the page
 // hears a `paste` event first, which it can prevent.
@@ -76,8 +65,9 @@ private INPUT_PAGE_KEY :: "sx-page";
 // The most steps of the main loop of GLib between two frames.
 private PUMP_STEPS :: 256;
 
-// The turn of a frame after which nothing draws the picture of a closed page.
-private PICTURE_FRAMES :: 2;
+// The frames after which no scene draws the picture of a closed page: a bitmap
+// of a scene lives until the frame after next commits.
+private PICTURE_FRAMES :: 3;
 
 // ── A page ──────────────────────────────────────────────────────────────────
 
@@ -209,7 +199,7 @@ LinuxWebPage :: struct {
         link.page = page;
         kit.g_object_set_data(input, INPUT_PAGE_KEY, page);
         page.connect(content, "script-message-received::sx", *onMessage);
-        page.connect(content, "script-message-received::sxhost", *onHostMessage);
+        page.connect(content, "script-message-received::sxhost", *onPaste);
         page.connect(web, "download-started", *onDownload);
         page.connect(view, "load-changed", *onLoadChanged);
         page.connect(view, "load-failed", *onLoadFailed);
@@ -224,6 +214,10 @@ LinuxWebPage :: struct {
         page.connect(view, "enter-fullscreen", *refuse);
         page.connect(view, "script-dialog", *refuse);
         page.connect(window, "damage-event", *onDamage);
+        // GTK would ask an X server where the pointer is in the window, which
+        // the server does not have, and the program would end.
+        page.connect(window, "focus-in-event", *refuse);
+        page.connect(window, "focus-out-event", *refuse);
         page.resize();
         kit.gtk_widget_show(view);
         kit.gtk_widget_show(window);
@@ -466,13 +460,7 @@ LinuxWebPage :: struct {
         context.allocator.clone(held[0..])
     }
 
-    hostMessage :: (self: *LinuxWebPage, message: string) {
-        if slice.startsWith(message, COPY_MESSAGE) {
-            text := context.allocator.cloneZ(message[COPY_MESSAGE.len..]);
-            SDL_SetClipboardText(text);
-            context.allocator.free(text);
-            return;
-        }
+    paste :: (self: *LinuxWebPage) {
         held := SDL_GetClipboardText();
         defer SDL_free(held as *void);
         text : string = held[0..];
@@ -546,13 +534,16 @@ LinuxWebPage :: struct {
         self.send(event, self.host.keyboard());
     }
 
-    // The window of the page has the keyboard, or lost it.
+    // The page has the keyboard, or lost it: WebKit follows the focus of the
+    // window and that of the view.
     focus :: (self: *LinuxWebPage, has: bool) {
-        event := self.kit.gdk_event_new(GDK_FOCUS_CHANGE);
-        event.focus.window = self.kit.g_object_ref(self.kit.gtk_widget_get_window(self.window)?!);
-        event.focus.in = if has then 1 else 0;
-        self.kit.gtk_widget_event(self.window, event);
-        self.kit.gdk_event_free(event);
+        for widget in .[self.window, self.view] {
+            event := self.kit.gdk_event_new(GDK_FOCUS_CHANGE);
+            event.focus.window = self.kit.g_object_ref(self.kit.gtk_widget_get_window(widget)?!);
+            event.focus.in = if has then 1 else 0;
+            if widget == self.window { self.kit.gtk_widget_event(widget, event); } else { self.kit.gtk_widget_send_focus_change(widget, event); }
+            self.kit.gdk_event_free(event);
+        }
     }
 
     // An IME composes `marked`, or ends its run with an empty one.
@@ -648,7 +639,7 @@ private namedKeyval :: (k: SDL_Keycode, m: SDL_Keymod) -> ?u32 {
         case .backspace: return 0xFF08;
         case .tab:       return if m & (SDL_Keymod.lshift | SDL_Keymod.rshift) != 0 then 0xFE20 else 0xFF09;
         case .deleteKey: return 0xFFFF;
-        case .insert:    return 0xFF63;
+        case .insert:    return GDK_KEY_INSERT;
         case .home:      return 0xFF50;
         case .end:       return 0xFF57;
         case .pageup:    return 0xFF55;
@@ -675,6 +666,8 @@ private namedKeyval :: (k: SDL_Keycode, m: SDL_Keymod) -> ?u32 {
     }
     null
 }
+
+private GDK_KEY_INSERT :u32: 0xFF63;
 
 // GDK's void symbol, for a key that GDK names nothing.
 private GDK_KEY_VOID :u32: 0xFFFFFF;
@@ -825,11 +818,8 @@ private onMessage :: (content: *void, result: *void, data: *void) @abi(.c) {
     push .{ allocator = page.alloc } { page.inbox.append(page.textOf(result)); }
 }
 
-private onHostMessage :: (content: *void, result: *void, data: *void) @abi(.c) {
-    page := data as *LinuxWebPage;
-    text := page.textOf(result);
-    page.hostMessage(text);
-    context.allocator.free(text);
+private onPaste :: (content: *void, result: *void, data: *void) @abi(.c) {
+    (data as *LinuxWebPage).paste();
 }
 
 private onDownload :: (web: *void, download: *void, data: *void) @abi(.c) {
@@ -964,13 +954,26 @@ private gKit : WebKitGtk = ---;
 // The GType of the input method context of a page.
 private gInputType : u64 = 0;
 
-// WebKit makes the text that the user selects the primary selection, and
-// clears it in the page where another takes the selection. A Wayland compositor
-// takes the selection back at once, as SDL's window has the keyboard and not
-// GTK's.
+// A Wayland compositor takes a selection back from GTK at once, as SDL's window
+// has the keyboard and not GTK's. WebKit would then clear what the user selected
+// in the page, and `giveClipboard` would not find what the page copied.
 private onGdkEvent :: (event: *GdkEvent, data: ?*void) @abi(.c) {
-    if event.type == GDK_SELECTION_CLEAR and event.selection.selection == GDK_SELECTION_PRIMARY { return; }
+    if event.type == GDK_SELECTION_CLEAR { return; }
     gKit.gtk_main_do_event(event);
+}
+
+// Gives SDL the text that a page put on the clipboard of GTK. GTK can not give
+// it to another program under Wayland, and under X11 SDL would wait for the
+// answer of GTK, which runs in the same thread.
+private giveClipboard :: (kit: *WebKitGtk) {
+    owner := kit.gdk_selection_owner_get(GDK_SELECTION_CLIPBOARD) ?? return;
+    if kit.gdk_window_get_window_type(owner) == GDK_WINDOW_FOREIGN { return; }
+    clipboard := kit.gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+    held := kit.gtk_clipboard_wait_for_text(clipboard);
+    kit.gtk_clipboard_clear(clipboard);
+    text := held ?? return;
+    SDL_SetClipboardText(text);
+    kit.g_free(text as *void);
 }
 
 private webKit :: () -> ?*WebKitGtk {
@@ -983,6 +986,11 @@ private webKit :: () -> ?*WebKitGtk {
             if gKit.gdk_display_get_default() == null { gKit.gtk_disable_setlocale(); }
             if gKit.gtk_init_check(null, null) != 0 {
                 gInputType = registerInputType(*gKit);
+                // WebKit takes the keys of its editing commands from those of
+                // GtkTextView, and `HOST_SCRIPT` has the keys that paste.
+                keys := gKit.gtk_binding_set_by_class(gKit.g_type_class_ref(gKit.gtk_text_view_get_type()));
+                gKit.gtk_binding_entry_skip(keys, 'v', GDK_CONTROL_MASK);
+                gKit.gtk_binding_entry_skip(keys, GDK_KEY_INSERT, GDK_SHIFT_MASK);
                 if gKit.g_type_check_instance_is_a(gKit.gdk_display_get_default()?!, gKit.gdk_wayland_display_get_type()) != 0 {
                     gKit.gdk_event_handler_set(onGdkEvent, null, null);
                 }
@@ -1094,6 +1102,7 @@ LinuxWebPages :: struct {
     pump :: (self: *LinuxWebPages) {
         if gKitState != .open { return; }
         for _ in 0..PUMP_STEPS { if gKit.g_main_context_iteration(null, 0) == 0 { break; } }
+        giveClipboard(*gKit);
         for page in self.pages { page.takePixels(); }
         self.keepGl();
     }
@@ -1108,6 +1117,8 @@ LinuxWebPages :: struct {
         self.covers.len = 0;
         for r in regions {
             page := (r.page as? *LinuxWebPage)?!;
+            // The app can close a page after the frame declared it.
+            if !self.holds(page) { continue; }
             page.place(r.size, scale);
             self.places.append(.{ page = page, region = r, firstCover = self.covers.len });
             for f in r.covers { self.covers.append(f); }
@@ -1116,6 +1127,11 @@ LinuxWebPages :: struct {
         shown.deinit();
         if page := self.pressed { if !self.takesPointer(page) { self.letGo(); } }
         if page := self.typing { if !self.takesPointer(page) { self.yieldKeyboard(); } }
+    }
+
+    holds :: (self: *LinuxWebPages, page: *LinuxWebPage) -> bool {
+        for p in self.pages { if p == page { return true; } }
+        false
     }
 
     placeOf :: (self: *LinuxWebPages, page: *LinuxWebPage) -> ?*WebPlace {
