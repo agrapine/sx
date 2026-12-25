@@ -535,7 +535,7 @@ main :: () -> i32 { ui.basicMain() }
 |---|---|---|---|---|---|
 | `pickPhotos` | photo picker | photo picker | file dialog | file dialog | file picker |
 | `dictate`, `dictates` | yes | yes | in a bundle | no | no |
-| `focusSession` | yes | yes | yes | yes | yes |
+| `focusSession`, `askShortcuts` | yes | yes | yes | yes | yes |
 | `offerSelection` | yes | yes | no | no | no |
 | `speaking`, `publishSpoken` | VoiceOver | TalkBack | VoiceOver | no | no |
 | `textScale` | Dynamic Type | font size | no | no | no |
@@ -544,6 +544,8 @@ main :: () -> i32 { ui.basicMain() }
 **Text size** — `textScale()` on a `Platform` answers the size the user asked the system to show text at, as a factor of the system's default. iOS answers for Dynamic Type, with the factor that UIKit scales an app's own fonts by, and Android for the font size of the configuration, which the Activity takes itself when it changes. An app multiplies its font sizes by it each frame.
 
 **The keyboard** — `safeInsets().bottom` on a `Platform` covers the keyboard, and follows it as it moves. The UIKit host samples the keyboard as the GPU takes the frame's drawable, so an app that lays out after `gpu.beginFrame` keeps its content on the keys. The Android host reads the insets that the view reports.
+
+**Keys and shortcuts** — the iOS and Android hosts edit the session of the focused field themselves. `askShortcuts(takes)` on a `Platform` lets them ask before the edit whether a shortcut takes the key, so that the key types nothing. `ui.Host` calls it, and an app that has its own root does so once: `platform.askShortcuts(mem.closure(|e: ui.KeyEvent|_{ root } -> bool { root.focus.takes(e) }))`.
 
 **Metal and GLES on UIKit** — A `UIKitPlatform` app draws with Metal: it gives the platform's `glLayer` to `MetalGPU.init`. An app that draws with OpenGL ES imports `modules/platform/uikit_gles.sx` and sets `UIKitPlatform.gles` to an `EaglGles` before `init`. Only that module refers to EAGL and GL and links the OpenGLES framework, so an app that draws with Metal links no OpenGLES.
 
@@ -727,6 +729,44 @@ window(w).onPress(||_{ id = w.id } { bring_to_front(id); });
 The place in the source where a box gets its first handler names it, with how many boxes before it came from there; where that can change while a pointer is down, as in a loop or a helper, `ui.keyed(w.id) { … }` around it, `id =` or a helper's own `site = site` names it instead. A drag or a pinch whose box is gone from the next frame ends with `.cancelled`.
 
 `.onPress` runs as the pointer goes down. The box is no button: it takes no focus and says nothing. It keeps the pointer from what lies under it, so a drag, a pinch or a turn of the wheel on a window moves nothing behind the window; the boxes around it still get them. A view in a box that takes the pointer itself comes first: a button in a row that takes taps, or in a window that takes presses, gets its own tap, and the box around it gets none.
+
+**UI shortcuts and focus** — `.onKey` gives a box a shortcut, and each one adds to those it has:
+
+```sx
+page()
+    .onKey(ui.command('k'), open_search)
+    .onKey(ui.command('k', shift = true), open_projects)
+    .onKey(ui.key(.char('?')), show_help);
+ui.textField(*find).onKey(ui.key(.down), next, repeats = true).onKey(ui.key(.enter), run);
+```
+
+`ui.command` is Command on a Mac and Control on the other systems, `ui.control` is Control on each, and `ui.key` is a key by its name or a sign by itself. `ui.key(.char('?'))` is the key that gives `?`, or Shift and `/`, as a US keyboard has it. A held key runs its handler once, and again for each repeat with `repeats = true`.
+
+A key goes from one to the next until one takes it: the shortcuts of the field or the button with the focus, the keys of the field itself, the boxes around it from the inside out, and then the other boxes of the page, wherever the focus is. A box with `.onTap` and a field have their shortcuts only while they have the focus. Where two boxes side by side have the same one, neither runs, and the key goes on to a box around both. While a field has the focus, a key that types goes to the field, so `j` can be a shortcut of the page and a letter in its search field. A key that a shortcut takes types nothing. Escape closes the top overlay where no view in it takes the key, and Tab moves the focus where none does.
+
+A `ui.Shortcut` is a value to keep and to compare, and JSON holds it as a text: `"cmd+shift+k"`, `"ctrl+pageup"`, `"cmd+,"`. An app keeps the ones its user can change in a struct of its own, and `.onKey` takes an optional, so null is a command without a shortcut:
+
+```sx
+Keys :: struct {
+    search: ?ui.Shortcut = ui.command('k');
+    newTask: ?ui.Shortcut = null;
+}
+keys := json.parse(Keys, text) catch |e| { match e { case .Refused: |why| show(why); else: {} } Keys{} };
+page().onKey(keys.search, open_search);
+ui.shortcutField(*keys.newTask);
+```
+
+A text that is no shortcut is `json.ParseError.Refused` with the reason: `"cmd+shft+k": 'shft' is no modifier; cmd, ctrl, alt and shift are`. `cmd` in a text is what `ui.command` is, so one text serves each system. `shortcut.text()` writes the text, `shortcut.label()` is how a menu shows it, `⇧⌘K` on a Mac and `Ctrl+Shift+K` elsewhere, and `a.same(b)` tells whether two are one press on this system. A browser on a Mac is a Mac. `ui.shortcutField` records what its user presses while it has the focus. Backspace leaves no shortcut, and Escape and Tab leave the field.
+
+`ui.focus` gives the focus to a field by its session, or to a view by an id that the app names. A handler can open a view and focus it at once; where the next frame does not show the view, the focus stays where it is:
+
+```sx
+ui.focus(*find);
+card(n).onTap(open, id = ui.id("node", n.id));
+ui.focus(ui.id("node", n.id));
+```
+
+A view of its own that takes keys is `ui.focusable(v, onKey = …)`, whose handler answers whether it took the key.
 
 **UI room** — a build runs before the layout, so it does not know how much room a view gets. `ui.sized(build)` makes a view that takes whatever room there is, and runs its function for the size it gets:
 

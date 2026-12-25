@@ -292,6 +292,8 @@ export function platform(host) {
         sx_browser_keyboard_height: () => document.activeElement === input && window.visualViewport
             ? Math.max(0, innerHeight - visualViewport.height - visualViewport.offsetTop) : 0,
         sx_browser_motion: () => matchMedia("(prefers-reduced-motion: reduce)").matches,
+        // Whether the system is Apple's, where the key of a command is Command.
+        sx_browser_apple: () => /^(mac|iphone|ipad|ios)/i.test(navigator.userAgentData?.platform || navigator.platform),
         sx_browser_touch: () => matchMedia("(any-pointer: coarse)").matches || navigator.maxTouchPoints > 0,
         sx_browser_badge(count) {
             const promise = count > 0 ? navigator.setAppBadge?.(count) : navigator.clearAppBadge?.();
