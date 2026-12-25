@@ -7,8 +7,8 @@
   ~30k lines), `c/kb_text_shape_impl.c` (defines
   `KB_TEXT_SHAPE_IMPLEMENTATION`, includes it, and exports
   `kbts_sx_BidirectionalClass`, `kbts_sx_UnicodeFlags`,
-  `kbts_sx_MirrorCodepoint` and `kbts_sx_JoiningType` over the header's
-  static Unicode tables, and `kbts_sx_MarkGraphemes` over its
+  `kbts_sx_MirrorCodepoint` and `kbts_sx_IsCursiveLetter` over the
+  header's static Unicode tables, and `kbts_sx_MarkGraphemes` over its
   segmentation, for modules/ui/bidi.sx, modules/ui/grapheme.sx and
   modules/ui/paragraph.sx), and
   `c/kbts_api.h` — a hand-curated MINIMAL declaration header carrying

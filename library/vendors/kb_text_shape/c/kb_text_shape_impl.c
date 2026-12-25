@@ -15,9 +15,64 @@ int kbts_sx_BidirectionalClass(unsigned int Codepoint) { return kbts__GetUnicode
 int kbts_sx_UnicodeFlags(unsigned int Codepoint) { return kbts__GetUnicodeFlags(Codepoint); }
 unsigned int kbts_sx_MirrorCodepoint(unsigned int Codepoint) { return kbts__GetUnicodeMirrorCodepoint(Codepoint); }
 
-// How a codepoint joins its neighbours in a cursive script, a
-// kbts_unicode_joining_type, for modules/ui/paragraph.sx.
-int kbts_sx_JoiningType(unsigned int Codepoint) { return kbts__GetUnicodeJoiningType(Codepoint); }
+static int kbts_sx_IsCursiveScript(kbts_u32 Script)
+{
+  switch(Script)
+  {
+  case KBTS_SCRIPT_ADLAM:
+  case KBTS_SCRIPT_ARABIC:
+  case KBTS_SCRIPT_CHORASMIAN:
+  case KBTS_SCRIPT_HANIFI_ROHINGYA:
+  case KBTS_SCRIPT_MANDAIC:
+  case KBTS_SCRIPT_MANICHAEAN:
+  case KBTS_SCRIPT_MONGOLIAN:
+  case KBTS_SCRIPT_NKO:
+  case KBTS_SCRIPT_OLD_UYGHUR:
+  case KBTS_SCRIPT_PHAGS_PA:
+  case KBTS_SCRIPT_PSALTER_PAHLAVI:
+  case KBTS_SCRIPT_SOGDIAN:
+  case KBTS_SCRIPT_SYRIAC:
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+// Whether a codepoint is a letter of a cursive script, for
+// modules/ui/paragraph.sx. Some letters, such as the Arabic hamza, join no
+// neighbour.
+int kbts_sx_IsCursiveLetter(unsigned int Codepoint)
+{
+  // KBTS_UNICODE_FLAG_PART_OF_WORD is not set on the letters of Adlam.
+  kbts_u8 JoiningType = kbts__GetUnicodeJoiningType(Codepoint);
+  if(JoiningType != KBTS_UNICODE_JOINING_TYPE_NONE && JoiningType != KBTS_UNICODE_JOINING_TYPE_TRANSPARENT)
+  {
+    return 1;
+  }
+
+  kbts_u8 LetterFlags = KBTS_UNICODE_FLAG_PART_OF_WORD | KBTS_UNICODE_FLAG_DECIMAL_DIGIT | KBTS_UNICODE_FLAG_NON_SPACING_MARK;
+  if((kbts__GetUnicodeFlags(Codepoint) & LetterFlags) != KBTS_UNICODE_FLAG_PART_OF_WORD)
+  {
+    return 0;
+  }
+
+  // The offset of a codepoint of one script is the script.
+  kbts_u16 Extension = kbts__GetUnicodeScriptExtension(Codepoint);
+  kbts_un Count = kbts__ScriptExtensionCount(Extension);
+  kbts_un Offset = kbts__ScriptExtensionOffset(Extension);
+  if(Count < 2)
+  {
+    return kbts_sx_IsCursiveScript((kbts_u32)Offset);
+  }
+  for(kbts_un At = 0; At < Count; ++At)
+  {
+    if(kbts_sx_IsCursiveScript(kbts__ScriptExtensions[Offset + At]))
+    {
+      return 1;
+    }
+  }
+  return 0;
+}
 
 // Sets Starts[I] to 1 where a grapheme cluster starts at Codepoints[I], for
 // modules/ui/grapheme.sx. Both arrays hold Count items.

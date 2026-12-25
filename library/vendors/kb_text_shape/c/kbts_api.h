@@ -18,5 +18,5 @@ int kbts_GlyphIteratorNext(void *It, void **Glyph);
 int kbts_sx_BidirectionalClass(unsigned int Codepoint);
 int kbts_sx_UnicodeFlags(unsigned int Codepoint);
 unsigned int kbts_sx_MirrorCodepoint(unsigned int Codepoint);
-int kbts_sx_JoiningType(unsigned int Codepoint);
+int kbts_sx_IsCursiveLetter(unsigned int Codepoint);
 void kbts_sx_MarkGraphemes(const unsigned int *Codepoints, int Count, unsigned char *Starts);
