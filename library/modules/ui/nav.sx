@@ -43,6 +43,10 @@
 @import "modules/ui/layer.sx";
 @import "modules/ui/environment.sx";
 @import "modules/ui/loop.sx";
+@import "modules/ui/scroll_pass.sx";
+@import "modules/ui/travel.sx";
+@import "modules/ui/text.sx";
+@import "modules/ui/image.sx";
 
 // How a swipe back feels.
 Swipe :: struct {
@@ -566,6 +570,15 @@ Pen :: struct {
     // Where the corner of the router lies in the layout, which the pages are laid
     // out in too.
     private corner: Point = .{ x = 0.0, y = 0.0 };
+    // The radius of the corners of the screen, where the router fills it: 0 where
+    // they are square, or not known.
+    screenCorner: f32 = 0.0;
+    private soft: f32 = 0.0;
+    // How far away the page is that is drawn, which page of the router it is, and
+    // what travels to it.
+    private away: f32 = 0.0;
+    private index: i64 = 0;
+    private book: ?*Travels = null;
     private clips: i64 = 0;
     private opacities: List(f32) = .{};
     // Whether the page takes touches, and whether it is the one on top.
@@ -578,9 +591,12 @@ Pen :: struct {
 
     shadow :: (self: *Pen, f: Frame, corner: f32, s: Shadow) { self.rc.addShadow(f, corner, s); }
 
-    // What is drawn after shows inside `f` only.
+    // What is drawn after shows inside `f` only. The corners go over from those of
+    // the screen, which an iPhone has softer than a circle, to circles as the page
+    // goes. A clip that is the screen cuts nothing.
     clip :: (self: *Pen, f: Frame, corner: f32 = 0.0) {
-        self.rc.pushClip(f, corner);
+        if f == self.bounds() and corner == self.screenCorner { return; }
+        self.rc.pushClip(f, corner, self.soft * (1.0 - self.away));
         self.clips += 1;
     }
 
@@ -593,6 +609,37 @@ Pen :: struct {
     // What is drawn after lies `scale` times as large from `at`.
     through :: (self: *Pen, at: Point, scale: f32) {
         self.rc.space = RenderSpace{ scale = .{ x = scale, y = scale }, origin = at }.within(self.rc.space);
+    }
+
+    // What is drawn after lies `by` further.
+    move :: (self: *Pen, by: Point) { self.rc.space = RenderSpace{ origin = by }.within(self.rc.space); }
+
+    // Whether the view `key` is on its way between the page that is drawn and
+    // another. It is not where its row does not show, and with less motion.
+    travels :: (self: *Pen, key: $K) -> bool {
+        t := self.book ?? return false;
+        k := rowKey(key);
+        for w in t.ways { if w.over.key == k and (w.over.page == self.index or w.under.page == self.index) { return true; } }
+        false
+    }
+
+    // How far the view that travels as `key` is now from its place on the page
+    // that is drawn: a page moved by it goes with the view. Nothing for a page that
+    // is not on its way.
+    travelled :: (self: *Pen, key: $K) -> Point {
+        w := self.way(rowKey(key)) ?? return Point.zero();
+        w.under.held.origin.sub(w.over.held.origin).scale(self.away)
+    }
+
+    // Where the box that travels as `key` is now, between its place on the page
+    // below and its place on the page that is drawn. A page without it counts as
+    // the box itself, so that a card opens into its page.
+    travelling :: (self: *Pen, key: $K) -> Frame {
+        t := self.book ?? return self.bounds();
+        k := rowKey(key);
+        over := if s := t.stopOn(self.index, k) { s.box } else { self.bounds() };
+        under := if s := t.stopOn(self.index - 1, k) { s.box } else { self.bounds() };
+        over.lerp(under, self.away)
     }
 
     // The page itself, `x` points to the right of its place.
@@ -614,6 +661,11 @@ Pen :: struct {
         if rc.webs != null and !self.hears { for i in webs..rc.webs.len { rc.webs.items[i].interactive = false; } }
         rc.space = outer;
     }
+}
+
+private way :: ufcs (self: *Pen, key: u64) -> ?TravelWay {
+    t := self.book ?? return null;
+    t.wayTo(self.index, key)
 }
 
 private finish :: ufcs (self: *Pen, space: RenderSpace) {
@@ -666,16 +718,19 @@ NavView :: @OpenVariant(View) ($R: Type) {
     look: Closure(*Pen, *Place(R));
     safeLeft: f32 = 0.0;
     reduceMotion: bool = false;
+    travels: ?*Travels = null;
 
     fit :: (self: *NavView(R), proposal: ProposedSize) -> Size =>
         Size{ width = proposal.width ?? 0.0, height = proposal.height ?? 0.0 };
 
     layout :: (self: *NavView(R), bounds: Frame) {
-        for *p in self.places {
-            push .{ uiPageCovered = p.of != self.nav.last() or context.uiPageCovered } {
+        for *p, i in self.places, 0.. {
+            if t := self.travels { t.page = i; t.corner = bounds.origin; }
+            push .{ uiPageCovered = p.of != self.nav.last() or context.uiPageCovered, uiTravels = travelsIn(self.travels) } {
                 p.page.layout(bounds);
             }
         }
+        if t := self.travels { t.ways.len = 0; t.pair(canTravel); }
     }
 
     render :: (self: *NavView(R), rc: *RenderContext, frame: Frame) {
@@ -684,17 +739,33 @@ NavView :: @OpenVariant(View) ($R: Type) {
         moves := self.places.len > 1;
         if moves { rc.pushClip(Frame.make(0.0, 0.0, frame.size.width, frame.size.height)); }
         inner := rc.space;
-        for *p in self.places {
+        screen := context.uiScreenCorner;
+        whole := Frame.make(0.0, 0.0, context.uiViewport.width, context.uiViewport.height);
+        if inner.frame(Frame.make(0.0, 0.0, frame.size.width, frame.size.height)) != whole { screen = .{}; }
+        for *p, i in self.places, 0.. {
+            if t := self.travels { t.page = i; }
             g := Pen{ rc = rc, size = frame.size, reduceMotion = self.reduceMotion, corner = frame.origin,
-                hears = self.nav.hears(p.of), live = p.of == self.nav.last() };
-            self.look(*g, p);
+                screenCorner = screen.radius, soft = screen.soft, away = p.away, index = i, book = self.travels, hears = self.nav.hears(p.of), live = p.of == self.nav.last() };
+            push .{ uiTravels = travelsIn(self.travels) } { self.look(*g, p); }
             g.finish(inner);
+            if t := self.travels { for w in t.ways { if w.drawn and w.over.page == i { drawWay(rc, w, p.away); } } }
             if f := p.shown { self.regions(rc, p, inner.frameBack(f), frame.size.width, g.hears); }
         }
         if moves { rc.popClip(); }
         if self.nav.runs() { frameNow(); }
         rc.space = outer;
     }
+}
+
+// What travels in the pages of a router: with `own`, for pages that move, that is
+// its own. In pages at rest it is that of the router around it.
+private travelsIn :: (own: ?*Travels) -> ?*Travels => if own != null then own else context.uiTravels;
+
+private canTravel :: (under: *TravelStop, over: *TravelStop) -> bool => textsAlike(over, under) or imagesAlike(over, under);
+
+// Draws what travels between two pages, the upper one `away`.
+private drawWay :: (rc: *RenderContext, w: TravelWay, away: f32) {
+    if textsAlike(w.over, w.under) { drawTextBetween(rc, w.over, w.under, away); } else { drawImageBetween(rc, w.over, w.under, away); }
 }
 
 // What takes a touch on the page `p`, which shows over `f`: nothing under it
@@ -745,8 +816,10 @@ router :: (nav: *Nav($R), page: $F/(R) -> View, look: $L = Slides{}) -> View {
     for i in first..nav.pages.len { shown.append(nav.pages.items[i]); }
     for p in nav.leaving { shown.append(p); }
     top := nav.last();
+    // With less motion nothing travels.
+    if shown.len > 1 and !view.reduceMotion { view.travels = context.allocator.make(Travels{}); }
     for p in shown {
-        view.places.append(built(p, page, p == top));
+        push .{ uiTravels = travelsIn(view.travels) } { view.places.append(built(p, page, p == top)); }
         view.places.items[view.places.len - 1].trails = p.taken ?? 0.0;
     }
     for i in 1..shown.len {
