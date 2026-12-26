@@ -555,6 +555,8 @@ Place :: struct ($R: Type) {
     private says: *PageSays;
     // Where the look drew it, in the scene.
     private shown: ?Frame = null;
+    // For a pen that only `measures`: the coordinates the look drew it in.
+    private space: RenderSpace = .{};
 }
 
 // What draws a page, in the coordinates of the router, whose corner is at 0, 0.
@@ -577,6 +579,10 @@ Pen :: struct {
     private away: f32 = 0.0;
     private index: i64 = 0;
     private book: ?*Travels = null;
+    // Whether the look is only asked where it draws the page.
+    private measures: bool = false;
+    // Whether what travels to the page counts as in its place there.
+    private settled: bool = false;
     private clips: i64 = 0;
     private opacities: List(f32) = .{};
     // Whether the page takes touches, and whether it is the one on top.
@@ -627,12 +633,16 @@ Pen :: struct {
     // is not on its way.
     travelled :: (self: *Pen, key: $K) -> Point {
         t := self.book ?? return Point.zero();
+        if self.settled { return Point.zero(); }
         stop := t.stopOn(self.index, rowKey(key)) ?? return Point.zero();
         place := |s: *TravelStop| -> Point { (textPlace(s) ?? s.held).origin };
-        w := t.wayFrom(stop);
+        w := stop.way ?? return Point.zero();
         by := Point.zero();
         for s, i in w.stops, 0.. { by = by.add(place(s).sub(place(stop)).scale(w.shares.items[i])); }
-        by
+        // The look adds what it moves the page by for other pages itself.
+        now := w.space();
+        own := w.route.spaceOf(self.index)?!;
+        Point{ x = by.x * now.scale.x, y = by.y * now.scale.y }.add(now.point(place(stop)).sub(own.point(place(stop))))
     }
 
     // Where the box that travels as `key` is now, between where it is on the page
@@ -641,9 +651,11 @@ Pen :: struct {
     travelling :: (self: *Pen, key: $K) -> Frame {
         t := self.book ?? return self.bounds();
         k := rowKey(key);
+        if self.settled { return if s := t.stopOn(self.index, k) { s.box } else { self.bounds() }; }
         at := self.bounds();
+        route := t.pages.items[self.index].route ?? return at;
         for i in 0..self.index + 1 {
-            own := if s := t.stopOn(i, k) { s.box } else { self.bounds() };
+            own := route.spaceOf(i)?!.frame(if s := t.stopOn(i, k) { s.box } else { self.bounds() });
             at = own.lerp(at, t.pages.items[i].away);
         }
         at
@@ -653,6 +665,10 @@ Pen :: struct {
     page :: (self: *Pen, p: *Place($R), x: f32 = 0.0) {
         rc := self.rc;
         outer := rc.space;
+        if self.measures {
+            p.space = RenderSpace{ origin = .{ x = x, y = 0.0 } }.within(outer);
+            return;
+        }
         rc.space = RenderSpace{ origin = .{ x = x - self.corner.x, y = -self.corner.y } }.within(outer);
         f := self.bounds().moved(self.corner);
         p.shown = rc.bounded(f);
@@ -747,13 +763,16 @@ NavView :: @OpenVariant(View) ($R: Type) {
         own := Frame.make(0.0, 0.0, frame.size.width, frame.size.height);
         fills := inner.frame(own) == whole;
         if !fills { screen = .{}; }
+        pen := Pen{ rc = rc, size = frame.size, reduceMotion = self.reduceMotion, corner = frame.origin,
+            screenCorner = screen.radius, soft = screen.soft, screen = if fills then whole else null, book = self.travels };
+        if t := self.travels { self.findWays(t, pen); }
         for *p, i in self.places, 0.. {
             if t := self.travels { t.page = i; }
-            g := Pen{ rc = rc, size = frame.size, reduceMotion = self.reduceMotion, corner = frame.origin,
-                screenCorner = screen.radius, soft = screen.soft, screen = if fills then whole else null, away = p.away, index = i, book = self.travels, hears = self.nav.hears(p.of), live = p.of == self.nav.last() };
+            g := self.penOn(pen, i);
+            g.away = p.away;
             push .{ uiTravels = travelsIn(self.travels) } { self.look(*g, p); }
             g.finish(inner);
-            if t := self.travels { for s in t.stops { if s.page == i and t.leads(s) { drawWay(rc, t.wayFrom(s), own); } } }
+            if t := self.travels { for s in t.stops { if s.page == i and t.leads(s) { drawWay(rc, s.way?!, own); } } }
             if f := p.shown { self.regions(rc, p, inner.frameBack(f), frame.size.width, g.hears); }
         }
         if moves { rc.popClip(); }
@@ -762,23 +781,95 @@ NavView :: @OpenVariant(View) ($R: Type) {
     }
 }
 
+// `pen` for the page `i`.
+private penOn :: ufcs (self: *NavView($R), pen: Pen, i: i64) -> Pen {
+    p : *Place(R) = *self.places.items[i];
+    g := pen;
+    g.index = i;
+    g.hears = self.nav.hears(p.of);
+    g.live = p.of == self.nav.last();
+    g
+}
+
+// Finds where all that travels is now. A look can move a page by what travels to
+// it, so the lower pages come first.
+private findWays :: ufcs (self: *NavView($R), t: *Travels, pen: Pen) {
+    t.routes.len = 0;
+    if t.stops.len == 0 { return; }
+    space := |r: *TravelRoute, i: i64|_{ self, pen } -> RenderSpace { self.spaceOn(r, i, pen) };
+    for i in 0..self.places.len {
+        down := List(i64){};
+        for k in 0..i + 1 { down.append(i - k); }
+        t.pages.items[i].route = t.routeOver(down, space);
+        for s in t.stops {
+            if s.page != i { continue; }
+            s.way = null;
+            if t.linkUnder(s) == null { continue; }
+            w := t.wayFrom(s);
+            w.route = t.routeOver(w.route.pages, space).*;
+            s.way = context.allocator.make(w);
+        }
+    }
+}
+
+// Where the look draws the page `i` of `route` if the pages of the route over it
+// are gone and it is itself in its place. The lowest page of the route is as far
+// away as it is.
+private spaceOn :: ufcs (self: *NavView($R), route: *TravelRoute, i: i64, pen: Pen) -> RenderSpace {
+    p := self.places.items[i];
+    own : f32 = 0.0;
+    others : f32 = 0.0;
+    for k in i + 1..self.places.len {
+        covers := 1.0 - self.places.items[k].away;
+        if route.has(k) { own = math.max(own, covers); } else { others = math.max(others, covers); }
+    }
+    p.covered = others;
+    // A page that a finger took can trail more than the pages over it cover. The
+    // route gives that over to the page as its own pages leave.
+    p.trails = math.min(p.trails, math.max(others, p.trails - own));
+    lowest := i == route.pages.items[route.pages.len - 1];
+    if !lowest { p.away = 0.0; }
+    rc := RenderContext.init(context.allocator.make(RenderTree{}));
+    rc.frameNs = pen.rc.frameNs;
+    rc.reduceMotion = pen.rc.reduceMotion;
+    rc.unseen = true;
+    g := self.penOn(pen, i);
+    g.rc = *rc;
+    g.screen = null;
+    g.away = p.away;
+    g.measures = true;
+    // What travels to a page in its place is there. What travels to the lowest page
+    // is known, unless the route starts there.
+    g.settled = !lowest or route.pages.len == 1;
+    self.look(*g, *p);
+    g.finish(.{});
+    p.space
+}
+
 // What travels in the pages of a router: with `own`, for pages that move, that is
 // its own. In pages at rest it is that of the router around it.
 private travelsIn :: (own: ?*Travels) -> ?*Travels => if own != null then own else context.uiTravels;
 
 private canTravel :: (under: *TravelStop, over: *TravelStop) -> bool => textsAlike(over, under) or imagesAlike(over, under);
 
-// Draws what is on the way `w` between the pages of a router that fills `whole`. The
+// Draws what is on the way `w` between the pages of a router that fills `router`. The
 // clips around it, its own mask and how much of it shows go over from page to page
 // too.
-private drawWay :: (rc: *RenderContext, w: TravelWay, whole: Frame) {
+private drawWay :: (rc: *RenderContext, w: *TravelWay, router: Frame) {
+    at := w.space();
+    // Nothing shows of a page that the look draws at no size.
+    if at.zoom() == 0.0 { return; }
+    whole := at.frameBack(router);
+    space := rc.space;
+    rc.space = at.within(space);
     outer := rc.opacity;
     rc.pushOpacity(blend(w.shares.items, |i: i64|_{ w } -> f32 { w.stops.items[i].opacity }));
     // An image shows inside its own frame anyway, and all others are not cut there.
-    ends := pushCuts(rc, *w, whole, |s: *TravelStop|_{ whole } -> Frame { if isImage(s) then s.held else whole });
-    if textPlace(w.stops.items[0]) != null { drawTextBetween(rc, *w); } else { drawImageBetween(rc, *w); }
+    ends := pushCuts(rc, w, whole, |s: *TravelStop|_{ whole } -> Frame { if isImage(s) then s.held else whole });
+    if textPlace(w.stops.items[0]) != null { drawTextBetween(rc, w); } else { drawImageBetween(rc, w); }
     popCuts(rc, *ends);
     rc.popOpacity(outer);
+    rc.space = space;
 }
 
 // What takes a touch on the page `p`, which shows over `f`: nothing under it
@@ -814,8 +905,9 @@ private lookOf :: ($R: Type, look: $L) -> Closure(*Pen, *Place(R)) {
 
 // The pages of `nav`, each as `page` builds it for its route. While they move,
 // `look` draws each page that shows, the lowest first: it gets a `*Pen` and a
-// `*Place(R)`, and draws the page by `Pen.page`. The router fills what it is
-// offered.
+// `*Place(R)`, and draws the page by `Pen.page`. Where something travels, the
+// router first asks `look` where it draws the pages, with a pen that shows nothing.
+// The router fills what it is offered.
 router :: (nav: *Nav($R), page: $F/(R) -> View, look: $L = Slides{}) -> View {
     // What was built before this read where the pages were.
     if nav.runs() { frameNow(); }
