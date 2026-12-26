@@ -1,0 +1,1533 @@
+// WebKitGTK's web view as a `WebPage`, in the SDL host on Linux.
+//
+// Each page is a web view in an offscreen GTK window, which no compositor
+// shows. The page gives the scene its pixels, so the views of the app draw over
+// it. `LinuxWebPages` holds the pages of a window: it gives them the input over
+// the regions of the last frame, and runs the main loop of GLib as a frame begins
+// and while the app rests.
+//
+// WebKit runs the scripts of a page in processes of its own. Each page has its
+// own, which end once the page closes.
+@import "modules/std.sx";
+@import "modules/std/c.sx";
+@import "modules/std/fs.sx";
+@import "modules/std/json.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/process.sx";
+@import "modules/std/slice.sx";
+@import "modules/std/unicode.sx";
+@import "modules/ffi/sdl3.sx";
+@import "modules/ffi/webkitgtk.sx";
+@import "modules/platform/linux_rest.sx";
+@import "modules/platform/sdl3.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/input.sx";
+@import "modules/ui/regions.sx";
+@import "modules/ui/web.sx";
+
+// Defines `window.sx.postMessage`, which sends a string as it is and another
+// value as its JSON text.
+private BRIDGE_SCRIPT :: "(() => { const handler = window.webkit.messageHandlers.sx; const postMessage = (message) => handler.postMessage(typeof message === 'string' ? message : JSON.stringify(message)); Object.defineProperty(window, 'sx', { value: Object.freeze({ postMessage }) }); })();";
+
+// The world of the host's own scripts, which the scripts of the page do not
+// reach.
+private HOST_WORLD :: "sxhost";
+
+// A drag that a page begins needs a window that the compositor shows: GTK
+// ends the program without one.
+//
+// The clipboard is SDL's, see `giveClipboard`: the host answers the keys that
+// paste, once the page had them.
+private HOST_SCRIPT :: @string JS
+(() => {
+window.addEventListener('dragstart', (e) => e.preventDefault(), true);
+window.addEventListener('paste', (e) => {
+  if (!e.isTrusted) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+}, true);
+const pastes = (e) => e.ctrlKey ? !e.shiftKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === 'v' : e.shiftKey && e.key === 'Insert';
+window.addEventListener('keydown', (e) => {
+  if (e.isTrusted && pastes(e)) setTimeout(() => { if (!e.defaultPrevented) window.webkit.messageHandlers.sxhost.postMessage('paste'); });
+}, true);
+})();
+JS;
+
+// Pastes the JSON string between the two into what has the focus: the page
+// hears a `paste` event first, which it can prevent.
+private PASTE_BEFORE :: "((text) => { const data = new DataTransfer(); data.setData('text/plain', text); let at = document.activeElement || document.body; while (at.shadowRoot && at.shadowRoot.activeElement) at = at.shadowRoot.activeElement; if (at.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true, composed: true }))) document.execCommand('insertText', false, text); })(";
+private PASTE_AFTER :: ");";
+
+// The signals of a match by the data they were connected with.
+private G_SIGNAL_MATCH_DATA :: 16;
+
+// The key of a web view's input method context that holds its page.
+private INPUT_PAGE_KEY :: "sx-page";
+
+// The most steps of the main loop of GLib that `pump` runs.
+private PUMP_STEPS :: 256;
+
+// The commits after which no scene draws the picture of a closed page: a bitmap
+// of a scene lives until the frame after next commits.
+private PICTURE_COMMITS :: 3;
+
+// ── A page ──────────────────────────────────────────────────────────────────
+
+private WebLoad :: enum {
+    html: string;
+    // A URL, and the URL of the folder whose files alone a file page reads.
+    url: struct { source: string; folder: ?string; };
+}
+
+// Where the load that WebKit works on is.
+private LoadStep :: enum {
+    idle;
+    // The filter of a file page compiles.
+    filtering: WebLoad;
+    // WebKit has the load and did not begin it.
+    asked;
+    started;
+}
+
+// What an answer of WebKit's finds its page through: a page can close before
+// the answer comes. WebKit gives no answer for a web view that is destroyed
+// before its process runs, and then the network process of the view stays. So
+// the link has the objects of the page, and frees them after the last answer.
+private PageLink :: struct {
+    page: ?*LinuxWebPage;
+    kit: *WebKitGtk;
+    // The offscreen GtkWindow, and the WebKitWebView in it.
+    window: *void;
+    view: *void;
+    // The WebKitWebContext, which has the processes of the page.
+    web: *void;
+    // The WebKitUserContentManager.
+    content: *void;
+    // The WebKitInputMethodContext.
+    input: *void;
+    // Whether the web process runs, which its first load tells.
+    runs: bool = false;
+    holds: i64 = 1;
+    alloc: Allocator;
+
+    // Ends the web process of a closed page. WebKit answers what the process
+    // did not, also for a page that hangs.
+    stop :: (self: *PageLink) {
+        if self.runs { self.kit.webkit_web_view_terminate_web_process(self.view); }
+    }
+
+    hold :: (self: *PageLink) -> *PageLink {
+        self.holds += 1;
+        self
+    }
+
+    drop :: (self: *PageLink) {
+        self.holds -= 1;
+        if self.holds > 0 { return; }
+        kit := self.kit;
+        kit.g_signal_handlers_disconnect_matched(self.view, G_SIGNAL_MATCH_DATA, 0, 0, null, null, self);
+        kit.gtk_widget_destroy(self.window);
+        kit.g_object_unref(self.input);
+        kit.g_object_unref(self.content);
+        kit.g_object_unref(self.web);
+        mem.free(self.alloc, self);
+    }
+}
+
+LinuxWebPage :: struct {
+    host: *LinuxWebPages;
+    kit: *WebKitGtk;
+    link: *PageLink;
+    // The offscreen GtkWindow, and the WebKitWebView in it.
+    window: *void;
+    view: *void;
+    // The WebKitUserContentManager.
+    content: *void;
+    size: Size;
+    // Device pixels a point.
+    scale: f32;
+    phase: WebPhase = .blank;
+    step: LoadStep = .idle;
+    // Whether the load at `step` failed.
+    failed: bool = false;
+    // The load the app asked for last, until WebKit is done with the one
+    // before it.
+    waiting: ?WebLoad = null;
+    // What the app posted while no page was ready, oldest first.
+    outbox: List(string);
+    // What the page sent that the app did not take, oldest first, and what
+    // the last `received` gave.
+    inbox: List(string);
+    taken: List(string);
+    // The pixels the page shows, and those of the latest snapshot.
+    shown: ?*Bitmap = null;
+    picture: ?*Bitmap = null;
+    snapshots: i64 = 0;
+    // Whether the page drew since `shown` took its pixels.
+    drew: bool = false;
+    // Whether the page hides, as no region of the last frame shows it.
+    hidden: bool = false;
+    // The run an IME composes, and its caret, in scalars.
+    marked: string;
+    markedCaret: i64 = 0;
+    // Whether an IME took the key that the page receives now.
+    imeKey: bool = false;
+    alloc: Allocator;
+
+    // Null where the host has no WebKitGTK or no display for GTK.
+    open :: (host: *LinuxWebPages, size: Size, scale: f32, script: string) -> ?*LinuxWebPage {
+        kit := webKit() ?? return null;
+        manager := kit.webkit_website_data_manager_new_ephemeral();
+        web := kit.webkit_web_context_new_with_website_data_manager(manager);
+        kit.g_object_unref(manager);
+        kit.webkit_web_context_set_cache_model(web, WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER);
+
+        content := kit.webkit_user_content_manager_new();
+        kit.webkit_user_content_manager_register_script_message_handler(content, "sx");
+        kit.webkit_user_content_manager_register_script_message_handler_in_world(content, HOST_WORLD, HOST_WORLD);
+        hostScript := kit.webkit_user_script_new_for_world(HOST_SCRIPT, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, HOST_WORLD, null, null);
+        kit.webkit_user_content_manager_add_script(content, hostScript);
+        kit.webkit_user_script_unref(hostScript);
+        addScript(kit, content, BRIDGE_SCRIPT);
+        addScript(kit, content, script);
+
+        contextKey : [*:0]u8 = "web-context";
+        contentKey : [*:0]u8 = "user-content-manager";
+        end : ?*void = null;
+        view := kit.g_object_new(kit.webkit_web_view_get_type(), contextKey, web, contentKey, content, end);
+        // An offscreen window has no GL context.
+        kit.webkit_settings_set_hardware_acceleration_policy(kit.webkit_web_view_get_settings(view), WEBKIT_HARDWARE_ACCELERATION_POLICY_NEVER);
+        input := kit.g_object_new(gInputType, null);
+        kit.webkit_web_view_set_input_method_context(view, input);
+        window := kit.gtk_offscreen_window_new();
+        kit.gtk_container_add(window, view);
+
+        link := mem.make(context.allocator, PageLink{ page = null, kit = kit, window = window, view = view, web = web, content = content, input = input, alloc = context.allocator });
+        page := mem.make(context.allocator, LinuxWebPage{
+            host = host,
+            kit = kit,
+            link = link,
+            window = window,
+            view = view,
+            content = content,
+            size = size,
+            scale = scale,
+            outbox = .{},
+            inbox = .{},
+            taken = .{},
+            marked = context.allocator.clone(""),
+            alloc = context.allocator,
+        });
+        link.page = page;
+        kit.g_object_set_data(input, INPUT_PAGE_KEY, page);
+        page.connect(content, "script-message-received::sx", *onMessage);
+        page.connect(content, "script-message-received::sxhost", *onPaste);
+        page.connect(web, "download-started", *onDownload);
+        page.connect(view, "load-changed", *onLoadChanged);
+        kit.g_signal_connect_data(view, "load-changed", *onProcessRuns, link, null, 0);
+        page.connect(view, "load-failed", *onLoadFailed);
+        page.connect(view, "web-process-terminated", *onProcessGone);
+        page.connect(view, "authenticate", *onAuthenticate);
+        page.connect(view, "run-file-chooser", *onFileChooser);
+        page.connect(view, "run-color-chooser", *onColorChooser);
+        // What would show in a window of GTK's own.
+        page.connect(view, "context-menu", *refuse);
+        page.connect(view, "show-option-menu", *refuse);
+        page.connect(view, "print", *refuse);
+        page.connect(view, "enter-fullscreen", *refuse);
+        page.connect(view, "script-dialog", *refuse);
+        page.connect(window, "damage-event", *onDamage);
+        // GTK would ask an X server where the pointer is in the window, which
+        // the server does not have, and the program would end.
+        page.connect(window, "focus-in-event", *refuse);
+        page.connect(window, "focus-out-event", *refuse);
+        page.resize();
+        kit.gtk_widget_show(view);
+        kit.gtk_widget_show(window);
+        kit.gtk_widget_grab_focus(view);
+        page.follow();
+        host.pages.append(page);
+        page
+    }
+
+    connect :: (self: *LinuxWebPage, object: *void, signal: [:0]u8, handler: *void) {
+        self.kit.g_signal_connect_data(object, signal, handler, self, null, 0);
+    }
+
+    // The points of the web view: a GTK window has a scale of its own.
+    zoom :: (self: *LinuxWebPage) -> f32 =>
+        self.scale / self.kit.gtk_widget_get_scale_factor(self.window) as f32;
+
+    resize :: (self: *LinuxWebPage) {
+        zoom := self.zoom();
+        self.kit.webkit_web_view_set_zoom_level(self.view, zoom as f64);
+        self.kit.gtk_widget_set_size_request(self.view, points(self.size.width * zoom), points(self.size.height * zoom));
+    }
+
+    // Lays the page out at `size` points of `scale` pixels, and has it draw
+    // while the app shows.
+    place :: (self: *LinuxWebPage, size: Size, scale: f32) {
+        self.hidden = false;
+        self.follow();
+        if self.size.width == size.width and self.size.height == size.height and self.scale == scale { return; }
+        self.size = size;
+        self.scale = scale;
+        self.resize();
+    }
+
+    // Stops the page from drawing. It keeps the pixels it shows.
+    hide :: (self: *LinuxWebPage) {
+        self.hidden = true;
+        self.follow();
+    }
+
+    // Has the page draw only where the user can see it.
+    follow :: (self: *LinuxWebPage) {
+        if self.hidden or self.host.unseen { self.kit.gtk_widget_hide(self.window); } else { self.kit.gtk_widget_show(self.window); }
+    }
+
+    // Takes the pixels of the window where the page drew. Whether the page shows
+    // something new.
+    takePixels :: (self: *LinuxWebPage) -> bool {
+        if !self.drew { return false; }
+        self.drew = false;
+        surface := self.kit.gtk_offscreen_window_get_surface(self.window) ?? return false;
+        factor := self.kit.gtk_widget_get_scale_factor(self.window);
+        w := self.kit.gtk_widget_get_allocated_width(self.window) * factor;
+        h := self.kit.gtk_widget_get_allocated_height(self.window) * factor;
+        b := self.shown ?? self.newPicture();
+        self.shown = b;
+        if !self.copy(b, surface, w, h, factor) { return false; }
+        b.id = nextBitmapId();
+        true
+    }
+
+    newPicture :: (self: *LinuxWebPage) -> *Bitmap =>
+        mem.make(self.alloc, Bitmap{ id = 0, width = 0, height = 0, pixels = mem.alloc(self.alloc, u8, 0) });
+
+    // Puts the pixels of `surface`, `w` by `h`, in `b`. Whether `b` changes.
+    copy :: (self: *LinuxWebPage, b: *Bitmap, surface: *void, w: i64, h: i64, factor: i32) -> bool {
+        bytes := w * h * 4;
+        resized := b.width != w or b.height != h;
+        if b.pixels.len != bytes {
+            mem.free(self.alloc, b.pixels);
+            b.pixels = mem.alloc(self.alloc, u8, bytes);
+        }
+        b.width = w;
+        b.height = h;
+        kit := self.kit;
+        canvas := self.host.canvasOf(w * h);
+        target := kit.cairo_image_surface_create_for_data(canvas.ptr as *void as [*]u8, CAIRO_FORMAT_RGB24, w as i32, h as i32, (w * 4) as i32);
+        kit.cairo_surface_set_device_scale(target, factor as f64, factor as f64);
+        cr := kit.cairo_create(target);
+        kit.cairo_set_source_surface(cr, surface, 0.0, 0.0);
+        kit.cairo_paint(cr);
+        kit.cairo_destroy(cr);
+        kit.cairo_surface_flush(target);
+        kit.cairo_surface_destroy(target);
+        opaqueRgba(canvas, b.pixels) or resized
+    }
+
+    // ── Loads. WebKit gives a load no name, so one is at work at a time, and
+    // the reports between its start and its end are its own.
+
+    ask :: (self: *LinuxWebPage, load: WebLoad) {
+        if l := self.waiting { self.freeLoad(l); }
+        self.waiting = load;
+        self.phase = .loading;
+        if self.step == .started { self.kit.webkit_web_view_stop_loading(self.view); }
+        self.advance();
+    }
+
+    // Begins the load that waits, once no other is at work.
+    advance :: (self: *LinuxWebPage) {
+        if self.step != .idle { return; }
+        load := self.waiting ?? return;
+        self.waiting = null;
+        self.failed = false;
+        self.kit.webkit_user_content_manager_remove_all_filters(self.content);
+        match load {
+            case .html: |_| self.begin(load);
+            case .url: |u| {
+                if folder := u.folder { self.filter(load, folder); } else { self.begin(load); }
+            }
+        }
+    }
+
+    begin :: (self: *LinuxWebPage, load: WebLoad) {
+        self.step = .asked;
+        match load {
+            case .html: |html| {
+                text := context.allocator.cloneZ(html);
+                self.kit.webkit_web_view_load_html(self.view, text, null);
+                context.allocator.free(text);
+            }
+            case .url: |u| {
+                text := context.allocator.cloneZ(u.source);
+                self.kit.webkit_web_view_load_uri(self.view, text);
+                context.allocator.free(text);
+            }
+        }
+        self.freeLoad(load);
+    }
+
+    // Compiles the filter that keeps `load` from the files outside `folder`.
+    // WebKit compiles a filter into a file, which goes once the filter is
+    // loaded.
+    filter :: (self: *LinuxWebPage, load: WebLoad, folder: string) {
+        kit := self.kit;
+        dir := kit.g_dir_make_tmp("sx-web-XXXXXX", null) ?? {
+            self.freeLoad(load);
+            self.settle(.failed);
+            return;
+        };
+        self.step = .filtering(load);
+        rules := linuxWebFileRules(folder);
+        defer context.allocator.free(rules);
+        source := kit.g_bytes_new(rules.ptr, rules.len as u64);
+        store := kit.webkit_user_content_filter_store_new(dir);
+        job := mem.make(self.alloc, FilterJob{ link = self.link.hold(), dir = dir, alloc = self.alloc });
+        kit.webkit_user_content_filter_store_save(store, "files", source, null, onFilter, job);
+        kit.g_object_unref(store);
+        kit.g_bytes_unref(source);
+    }
+
+    // Takes the compiled filter, or null where WebKit made none.
+    filtered :: (self: *LinuxWebPage, filter: ?*void) {
+        load := match self.step {
+            case .filtering: |l| l;
+            else: return;
+        };
+        self.step = .idle;
+        if self.waiting != null {
+            self.freeLoad(load);
+            self.advance();
+            return;
+        }
+        f := filter ?? {
+            self.freeLoad(load);
+            self.settle(.failed);
+            return;
+        };
+        self.kit.webkit_user_content_manager_add_filter(self.content, f);
+        self.begin(load);
+    }
+
+    loadChanged :: (self: *LinuxWebPage, event: i32) {
+        match event {
+            case WEBKIT_LOAD_STARTED: {
+                if self.step != .asked { return; }
+                self.step = .started;
+                self.failed = false;
+                if self.waiting != null { self.kit.webkit_web_view_stop_loading(self.view); }
+            }
+            case WEBKIT_LOAD_FINISHED: {
+                if self.step == .started or (self.step == .asked and self.failed) {
+                    self.settle(if self.failed then .failed else .ready);
+                }
+            }
+        }
+    }
+
+    loadFailed :: (self: *LinuxWebPage, code: i32) {
+        // A load that ends a navigation of the page's own cancels that one.
+        if self.step == .asked and code == WEBKIT_NETWORK_ERROR_CANCELLED { return; }
+        self.failed = true;
+    }
+
+    processGone :: (self: *LinuxWebPage) {
+        match self.step {
+            case .filtering: |_| {}
+            else: self.settle(.failed);
+        }
+    }
+
+    // The load at work ended.
+    settle :: (self: *LinuxWebPage, phase: WebPhase) {
+        self.step = .idle;
+        if self.waiting != null {
+            self.advance();
+            return;
+        }
+        self.phase = phase;
+        self.host.told = true;
+        if phase != .ready { return; }
+        for m in self.outbox {
+            self.deliver(m);
+            mem.free(self.alloc, m);
+        }
+        self.outbox.len = 0;
+    }
+
+    freeLoad :: (self: *LinuxWebPage, load: WebLoad) {
+        match load {
+            case .html: |html| mem.free(self.alloc, html);
+            case .url: |u| {
+                mem.free(self.alloc, u.source);
+                if f := u.folder { mem.free(self.alloc, f); }
+            }
+        }
+    }
+
+    // ── Scripts and messages
+
+    // Dispatches `message` to the page as a `message` event.
+    deliver :: (self: *LinuxWebPage, message: string) {
+        self.run("window.dispatchEvent(new MessageEvent('message', { data: ", message, " }));", null);
+    }
+
+    // Runs `before`, the JSON string of `text`, and `after` as one script.
+    run :: (self: *LinuxWebPage, before: string, text: string, after: string, world: ?[*:0]u8) {
+        script := StringBuilder.init();
+        script.write(before);
+        w := json.Writer.init(script);
+        w.str(text);
+        script.write(after);
+        source := script.finish();
+        self.kit.webkit_web_view_evaluate_javascript(self.view, source.ptr, source.len, world, null, null, null, null);
+        context.allocator.free(source);
+    }
+
+    // The text of a WebKitJavascriptResult, from context.allocator.
+    textOf :: (self: *LinuxWebPage, result: *void) -> string {
+        held := self.kit.jsc_value_to_string(self.kit.webkit_javascript_result_get_js_value(result));
+        defer self.kit.g_free(held as *void);
+        context.allocator.clone(held[0..])
+    }
+
+    paste :: (self: *LinuxWebPage) {
+        held := SDL_GetClipboardText();
+        defer SDL_free(held as *void);
+        text : string = held[0..];
+        if text.len > 0 { self.run(PASTE_BEFORE, text, PASTE_AFTER, HOST_WORLD); }
+    }
+
+    // ── Input. Positions are in points of the page.
+
+    // Sends the web view the event `event`, which it takes ownership of.
+    send :: (self: *LinuxWebPage, event: *GdkEvent, device: ?*void) {
+        self.kit.gdk_event_set_device(event, device);
+        self.kit.gtk_widget_event(self.view, event);
+        self.kit.gdk_event_free(event);
+    }
+
+    viewWindow :: (self: *LinuxWebPage) -> *void =>
+        self.kit.g_object_ref(self.kit.gtk_widget_get_window(self.view)?!);
+
+    pointerMoved :: (self: *LinuxWebPage, at: Point, state: u32, time: u32) {
+        event := self.kit.gdk_event_new(GDK_MOTION_NOTIFY);
+        event.motion.window = self.viewWindow();
+        event.motion.time = time;
+        event.motion.x = (at.x * self.zoom()) as f64;
+        event.motion.y = (at.y * self.zoom()) as f64;
+        event.motion.state = state;
+        self.send(event, self.host.pointer());
+    }
+
+    pointerCrossed :: (self: *LinuxWebPage, enters: bool, at: Point, state: u32, time: u32) {
+        event := self.kit.gdk_event_new(if enters then GDK_ENTER_NOTIFY else GDK_LEAVE_NOTIFY);
+        event.crossing.window = self.viewWindow();
+        event.crossing.time = time;
+        event.crossing.x = (at.x * self.zoom()) as f64;
+        event.crossing.y = (at.y * self.zoom()) as f64;
+        event.crossing.state = state;
+        self.send(event, self.host.pointer());
+    }
+
+    pointerPressed :: (self: *LinuxWebPage, down: bool, button: u32, at: Point, state: u32, time: u32) {
+        event := self.kit.gdk_event_new(if down then GDK_BUTTON_PRESS else GDK_BUTTON_RELEASE);
+        event.button.window = self.viewWindow();
+        event.button.time = time;
+        event.button.x = (at.x * self.zoom()) as f64;
+        event.button.y = (at.y * self.zoom()) as f64;
+        event.button.state = state;
+        event.button.button = button;
+        self.send(event, self.host.pointer());
+    }
+
+    // SDL counts a step away from the user up, and GDK counts it down.
+    wheelTurned :: (self: *LinuxWebPage, at: Point, steps: Point, state: u32, time: u32) {
+        event := self.kit.gdk_event_new(GDK_SCROLL);
+        event.scroll.window = self.viewWindow();
+        event.scroll.time = time;
+        event.scroll.x = (at.x * self.zoom()) as f64;
+        event.scroll.y = (at.y * self.zoom()) as f64;
+        event.scroll.state = state;
+        event.scroll.direction = GDK_SCROLL_SMOOTH;
+        event.scroll.deltaX = steps.x as f64;
+        event.scroll.deltaY = -steps.y as f64;
+        self.send(event, self.host.pointer());
+    }
+
+    keyTurned :: (self: *LinuxWebPage, key: SDL_KeyData, keyval: u32) {
+        event := self.kit.gdk_event_new(if key.down != 0 then GDK_KEY_PRESS else GDK_KEY_RELEASE);
+        event.key.window = self.viewWindow();
+        event.key.time = milliseconds(key.timestamp);
+        event.key.state = gdkModifiers(key.mod);
+        event.key.keyval = keyval;
+        event.key.hardwareKeycode = xKeycode(key.scancode);
+        self.send(event, self.host.keyboard());
+    }
+
+    // The page has the keyboard, or lost it: WebKit follows the focus of the
+    // window and that of the view.
+    focus :: (self: *LinuxWebPage, has: bool) {
+        for widget in .[self.window, self.view] {
+            event := self.kit.gdk_event_new(GDK_FOCUS_CHANGE);
+            event.focus.window = self.kit.g_object_ref(self.kit.gtk_widget_get_window(widget)?!);
+            event.focus.in = if has then 1 else 0;
+            if widget == self.window { self.kit.gtk_widget_event(widget, event); } else { self.kit.gtk_widget_send_focus_change(widget, event); }
+            self.kit.gdk_event_free(event);
+        }
+    }
+
+    // An IME composes `marked`, or ends its run with an empty one.
+    compose :: (self: *LinuxWebPage, marked: string, caret: i64) {
+        was := self.marked.len > 0;
+        mem.free(self.alloc, self.marked);
+        self.marked = mem.clone(self.alloc, marked);
+        self.markedCaret = caret;
+        if !was and marked.len > 0 { self.kit.g_signal_emit_by_name(self.link.input, "preedit-started"); }
+        if was or marked.len > 0 { self.kit.g_signal_emit_by_name(self.link.input, "preedit-changed"); }
+        if was and marked.len == 0 { self.kit.g_signal_emit_by_name(self.link.input, "preedit-finished"); }
+    }
+
+    // Puts `text` in the field of the page that has the focus.
+    commit :: (self: *LinuxWebPage, text: string) {
+        self.compose("", 0);
+        z := context.allocator.cloneZ(text);
+        self.kit.g_signal_emit_by_name(self.link.input, "committed", z.ptr);
+        context.allocator.free(z);
+    }
+
+    snapshotDone :: (self: *LinuxWebPage, surface: ?*void) {
+        self.snapshots -= 1;
+        self.host.told = true;
+        s := surface ?? return;
+        w := self.kit.cairo_image_surface_get_width(s);
+        h := self.kit.cairo_image_surface_get_height(s);
+        if w <= 0 or h <= 0 { return; }
+        b := self.picture ?? self.newPicture();
+        self.picture = b;
+        self.copy(b, s, w, h, 1);
+        b.id = nextBitmapId();
+    }
+}
+
+private FilterJob :: struct {
+    link: *PageLink;
+    // GLib's.
+    dir: [*:0]u8;
+    alloc: Allocator;
+}
+
+private points :: (length: f32) -> i32 => if length < 1.0 then 1 else (length + 0.5) as i32;
+
+private milliseconds :: (ns: u64) -> u32 => (ns / 1000000) as u32;
+
+private freeAll :: (list: *List(string)) {
+    for m in list.* { list.allocator.free(m); }
+    list.deinit();
+}
+
+private addScript :: (kit: *WebKitGtk, content: *void, source: string) {
+    text := context.allocator.cloneZ(source);
+    defer context.allocator.free(text);
+    script := kit.webkit_user_script_new(text, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, null, null);
+    kit.webkit_user_content_manager_add_script(content, script);
+    kit.webkit_user_script_unref(script);
+}
+
+// Writes cairo's pixels, 0xXXRRGGBB in a word, to `pixels` as opaque RGBA.
+// Whether one of `pixels` changes.
+private opaqueRgba :: (canvas: []u32, pixels: string) -> bool {
+    words := (pixels.ptr as *void as [*]u32)[0..canvas.len];
+    changes : u32 = 0;
+    for *p, v in words, canvas {
+        next := 0xFF000000 | (v & 0xFF) << 16 | v & 0xFF00 | (v >> 16) & 0xFF;
+        changes |= p.* ^ next;
+        p.* = next;
+    }
+    changes != 0
+}
+
+// The content rules that let a page load, of all files, those under `folder`
+// alone, the URL of a folder that ends in `/`. An escaped `/` could name a
+// file outside.
+linuxWebFileRules :: (folder: string) -> string {
+    pattern := StringBuilder.init();
+    pattern.write("^");
+    for i in 0..folder.len {
+        if slice.indexOf("\\.*+?()[]{}^$|", folder[i]) != null { pattern.write("\\"); }
+        pattern.write(folder[i..i + 1]);
+    }
+    text := pattern.finish();
+    defer context.allocator.free(text);
+    rules := StringBuilder.init();
+    rules.write("[{\"trigger\":{\"url-filter\":\"^file:\"},\"action\":{\"type\":\"block\"}},{\"trigger\":{\"url-filter\":");
+    w := json.Writer.init(rules);
+    w.str(text);
+    rules.write(",\"url-filter-is-case-sensitive\":true},\"action\":{\"type\":\"ignore-previous-rules\"}},{\"trigger\":{\"url-filter\":\"^file:.*%2f\"},\"action\":{\"type\":\"block\"}}]");
+    rules.finish()
+}
+
+// The keyval of GDK for the key `k` that types no text of its own; null for a
+// key of a character.
+private namedKeyval :: (k: SDL_Keycode, m: SDL_Keymod) -> ?u32 {
+    code := @tag(k);
+    if @tag(SDL_Keycode.f1) <= code <= @tag(SDL_Keycode.f12) { return 0xFFBE + code - @tag(SDL_Keycode.f1); }
+    if @tag(SDL_Keycode.f13) <= code <= @tag(SDL_Keycode.f24) { return 0xFFCA + code - @tag(SDL_Keycode.f13); }
+    match k {
+        case .returnKey: return 0xFF0D;
+        case .escape:    return 0xFF1B;
+        case .backspace: return 0xFF08;
+        case .tab:       return if m & (SDL_Keymod.lshift | SDL_Keymod.rshift) != 0 then 0xFE20 else 0xFF09;
+        case .deleteKey: return 0xFFFF;
+        case .insert:    return GDK_KEY_INSERT;
+        case .home:      return 0xFF50;
+        case .end:       return 0xFF57;
+        case .pageup:    return 0xFF55;
+        case .pagedown:  return 0xFF56;
+        case .left:      return 0xFF51;
+        case .up:        return 0xFF52;
+        case .right:     return 0xFF53;
+        case .down:      return 0xFF54;
+        case .capslock:    return 0xFFE5;
+        case .numlock:     return 0xFF7F;
+        case .scrolllock:  return 0xFF14;
+        case .printscreen: return 0xFF61;
+        case .pause:       return 0xFF13;
+        case .application: return 0xFF67;
+        case .lshift:    return 0xFFE1;
+        case .rshift:    return 0xFFE2;
+        case .lctrl:     return 0xFFE3;
+        case .rctrl:     return 0xFFE4;
+        case .lalt:      return 0xFFE9;
+        case .ralt:      return 0xFFEA;
+        case .lgui:      return 0xFFEB;
+        case .rgui:      return 0xFFEC;
+        case .mode:      return 0xFE03;
+    }
+    null
+}
+
+private GDK_KEY_INSERT :u32: 0xFF63;
+
+// GDK's void symbol, for a key that GDK names nothing.
+private GDK_KEY_VOID :u32: 0xFFFFFF;
+
+// SDL marks the codes of keys that are no character with one of these bits.
+private SDL_NO_CHARACTER :u32: 0x60000000;
+
+// The bits of a GDK event's `state` for the modifiers of SDL.
+private gdkModifiers :: (m: SDL_Keymod) -> u32 {
+    state : u32 = 0;
+    if m & (SDL_Keymod.lshift | SDL_Keymod.rshift) != 0 { state |= GDK_SHIFT_MASK; }
+    if m & SDL_Keymod.caps != 0 { state |= GDK_LOCK_MASK; }
+    if m & (SDL_Keymod.lctrl | SDL_Keymod.rctrl) != 0 { state |= GDK_CONTROL_MASK; }
+    if m & (SDL_Keymod.lalt | SDL_Keymod.ralt) != 0 { state |= GDK_MOD1_MASK; }
+    if m & SDL_Keymod.num != 0 { state |= GDK_MOD2_MASK; }
+    if m & (SDL_Keymod.lgui | SDL_Keymod.rgui) != 0 { state |= GDK_SUPER_MASK; }
+    state
+}
+
+// The evdev code of each scancode of SDL below 128, which are the usages of a
+// USB keyboard; 0 where evdev has none.
+private EVDEV :: [128]u8.[
+    0, 0, 0, 0, 30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38,
+    50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44, 2, 3,
+    4, 5, 6, 7, 8, 9, 10, 11, 28, 1, 14, 15, 57, 12, 13, 26,
+    27, 43, 43, 39, 40, 41, 51, 52, 53, 58, 59, 60, 61, 62, 63, 64,
+    65, 66, 67, 68, 87, 88, 99, 70, 119, 110, 102, 104, 111, 107, 109, 106,
+    105, 108, 103, 69, 98, 55, 74, 78, 96, 79, 80, 81, 75, 76, 77, 71,
+    72, 73, 82, 83, 86, 127, 116, 117, 183, 184, 185, 186, 187, 188, 189, 190,
+    191, 192, 193, 194, 134, 138, 130, 132, 128, 129, 131, 137, 133, 135, 136, 113,
+];
+
+// Those of the modifiers, from the left Ctrl, which is 224.
+private EVDEV_MODIFIERS :: [8]u8.[29, 42, 56, 125, 97, 54, 100, 126];
+private FIRST_MODIFIER :: 224;
+
+// The keycode of X, 8 past that of evdev, which GDK has on Wayland too.
+private xKeycode :: (scancode: u32) -> u16 {
+    if scancode < EVDEV.len { return EVDEV[scancode] as u16 + 8; }
+    if FIRST_MODIFIER <= scancode < FIRST_MODIFIER + EVDEV_MODIFIERS.len { return EVDEV_MODIFIERS[scancode - FIRST_MODIFIER] as u16 + 8; }
+    8
+}
+
+impl WebPage for LinuxWebPage {
+    webState :: (self: *LinuxWebPage) -> WebState => .{ phase = self.phase, snapshotting = self.snapshots > 0 };
+
+    loadHtml :: (self: *LinuxWebPage, html: string) { self.ask(.html(mem.clone(self.alloc, html))); }
+
+    loadUrl :: (self: *LinuxWebPage, source: string) -> bool {
+        kit := self.kit;
+        z := context.allocator.cloneZ(source);
+        defer context.allocator.free(z);
+        if slice.startsWith(source, "http://") or slice.startsWith(source, "https://") {
+            if kit.g_uri_is_valid(z, 0, null) == 0 { return false; }
+            self.ask(.url(.{ source = mem.clone(self.alloc, source), folder = null }));
+            return true;
+        }
+        file : *void = ---;
+        tail := "";
+        if slice.startsWith(source, "file://") {
+            if kit.g_uri_is_valid(z, 0, null) == 0 { return false; }
+            end := 0;
+            while end < source.len and source[end] != '?' and source[end] != '#' { end += 1; }
+            tail = source[end..];
+            path := context.allocator.cloneZ(source[..end]);
+            file = kit.g_file_new_for_uri(path);
+            context.allocator.free(path);
+        } else {
+            file = kit.g_file_new_for_path(z);
+        }
+        defer kit.g_object_unref(file);
+        parent := kit.g_file_get_parent(file) ?? return false;
+        defer kit.g_object_unref(parent);
+        url := kit.g_file_get_uri(file);
+        defer kit.g_free(url as *void);
+        folder := kit.g_file_get_uri(parent);
+        defer kit.g_free(folder as *void);
+        folderUrl : string = folder[0..];
+        slash := if slice.endsWith(folderUrl, "/") then "" else "/";
+        self.ask(.url(.{ source = self.join(url[0..], tail), folder = self.join(folderUrl, slash) }));
+        true
+    }
+
+    // Two strings as one, from the page's allocator.
+    join :: (self: *LinuxWebPage, a: string, b: string) -> string {
+        push .{ allocator = self.alloc } { return format("{}{}", a, b); }
+    }
+
+    post :: (self: *LinuxWebPage, message: string) {
+        if self.phase == .ready {
+            self.deliver(message);
+            return;
+        }
+        self.outbox.append(self.alloc.clone(message));
+    }
+
+    received :: (self: *LinuxWebPage) -> []string {
+        for m in self.taken { mem.free(self.alloc, m); }
+        self.taken.len = 0;
+        held := self.taken;
+        self.taken = self.inbox;
+        self.inbox = held;
+        self.taken.items
+    }
+
+    takeSnapshot :: (self: *LinuxWebPage) {
+        self.snapshots += 1;
+        self.kit.webkit_web_view_get_snapshot(self.view, WEBKIT_SNAPSHOT_REGION_VISIBLE, 0, null, onSnapshot, self.link.hold());
+    }
+
+    snapshot :: (self: *LinuxWebPage) -> ?*Bitmap => self.picture;
+
+    surface :: (self: *LinuxWebPage) -> WebSurface => .picture(self.shown);
+
+    // Stops the page and frees it with what it holds. Its processes end.
+    close :: (self: *LinuxWebPage) {
+        kit := self.kit;
+        self.host.forget(self);
+        self.link.page = null;
+        for object in .[self.view, self.window, self.content, self.link.web] {
+            kit.g_signal_handlers_disconnect_matched(object, G_SIGNAL_MATCH_DATA, 0, 0, null, null, self);
+        }
+        kit.g_object_set_data(self.link.input, INPUT_PAGE_KEY, null);
+        self.link.stop();
+        self.link.drop();
+        match self.step {
+            case .filtering: |l| self.freeLoad(l);
+            else: {}
+        }
+        if l := self.waiting { self.freeLoad(l); }
+        freeAll(*self.outbox);
+        freeAll(*self.inbox);
+        freeAll(*self.taken);
+        mem.free(self.alloc, self.marked);
+        if b := self.shown { self.host.leaving.append(.{ picture = b, alloc = self.alloc }); }
+        if b := self.picture { self.host.leaving.append(.{ picture = b, alloc = self.alloc }); }
+        mem.free(self.alloc, self);
+    }
+}
+
+// ── What WebKit and GTK call ────────────────────────────────────────────────
+
+private onMessage :: (content: *void, result: *void, data: *void) @abi(.c) {
+    page := data as *LinuxWebPage;
+    push .{ allocator = page.alloc } { page.inbox.append(page.textOf(result)); }
+    page.host.told = true;
+}
+
+private onPaste :: (content: *void, result: *void, data: *void) @abi(.c) {
+    (data as *LinuxWebPage).paste();
+}
+
+private onDownload :: (web: *void, download: *void, data: *void) @abi(.c) {
+    (data as *LinuxWebPage).kit.webkit_download_cancel(download);
+}
+
+private onLoadChanged :: (view: *void, event: i32, data: *void) @abi(.c) { (data as *LinuxWebPage).loadChanged(event); }
+
+// The page can be closed.
+private onProcessRuns :: (view: *void, event: i32, data: *void) @abi(.c) {
+    link := data as *PageLink;
+    link.runs = true;
+    if link.page == null { link.stop(); }
+}
+
+// The answer keeps WebKit from a page of its own for the failure.
+private onLoadFailed :: (view: *void, event: i32, uri: ?[*:0]u8, failure: *GError, data: *void) -> i32 @abi(.c) {
+    (data as *LinuxWebPage).loadFailed(failure.code);
+    1
+}
+
+private onProcessGone :: (view: *void, reason: i32, data: *void) @abi(.c) {
+    page := data as *LinuxWebPage;
+    page.link.runs = false;
+    page.processGone();
+}
+
+private onAuthenticate :: (view: *void, request: *void, data: *void) -> i32 @abi(.c) {
+    (data as *LinuxWebPage).kit.webkit_authentication_request_cancel(request);
+    1
+}
+
+private onFileChooser :: (view: *void, request: *void, data: *void) -> i32 @abi(.c) {
+    (data as *LinuxWebPage).kit.webkit_file_chooser_request_cancel(request);
+    1
+}
+
+private onColorChooser :: (view: *void, request: *void, data: *void) -> i32 @abi(.c) {
+    (data as *LinuxWebPage).kit.webkit_color_chooser_request_cancel(request);
+    1
+}
+
+// The answer of a signal of the web view that the page handles itself.
+private refuse :: () -> i32 @abi(.c) { 1 }
+
+private onDamage :: (window: *void, event: *void, data: *void) -> i32 @abi(.c) {
+    (data as *LinuxWebPage).drew = true;
+    0
+}
+
+private onSnapshot :: (view: *void, result: *void, data: *void) @abi(.c) {
+    link := data as *PageLink;
+    failure : ?*GError = null;
+    surface := link.kit.webkit_web_view_get_snapshot_finish(view, result, *failure);
+    if e := failure { link.kit.g_error_free(e); }
+    if page := link.page { page.snapshotDone(surface); }
+    if s := surface { link.kit.cairo_surface_destroy(s); }
+    link.drop();
+}
+
+private onFilter :: (store: *void, result: *void, data: *void) @abi(.c) {
+    job := data as *FilterJob;
+    kit := job.link.kit;
+    failure : ?*GError = null;
+    filter := kit.webkit_user_content_filter_store_save_finish(store, result, *failure);
+    if e := failure { kit.g_error_free(e); }
+    dir : string = job.dir[0..];
+    removeDir(dir) catch {};
+    kit.g_free(job.dir as *void);
+    if page := job.link.page { page.filtered(filter); }
+    if f := filter { kit.webkit_user_content_filter_unref(f); }
+    job.link.drop();
+    mem.free(job.alloc, job);
+}
+
+// Removes the directory at `dir`, which holds files alone.
+private removeDir :: (dir: string) -> ! {
+    names := try fs.listDir(dir);
+    defer {
+        for name in names { context.allocator.free(name); }
+        context.allocator.free(names);
+    }
+    for name in names {
+        path := format("{}/{}", dir, name);
+        defer context.allocator.free(path);
+        try fs.deleteFile(path);
+    }
+    try fs.deleteDir(dir);
+}
+
+// ── The input method of a page, which SDL's is ──────────────────────────────
+
+private registerInputType :: (kit: *WebKitGtk) -> u64 {
+    parent := kit.webkit_input_method_context_get_type();
+    query : GTypeQuery = .{ type = 0, name = null, classSize = 0, instanceSize = 0 };
+    kit.g_type_query(parent, *query);
+    kit.g_type_register_static_simple(parent, "SxWebInput", query.classSize, *inputClassInit, query.instanceSize, null, 0)
+}
+
+private inputClassInit :: (class: *WebKitInputMethodContextClass, data: ?*void) @abi(.c) {
+    class.getPreedit = *inputPreedit;
+    class.filterKeyEvent = *inputFilterKey;
+    class.notifyCursorArea = *inputCursorArea;
+}
+
+private inputPage :: (input: *void) -> ?*LinuxWebPage {
+    page := gKit.g_object_get_data(input, INPUT_PAGE_KEY) ?? return null;
+    page as *LinuxWebPage
+}
+
+private inputPreedit :: (input: *void, text: ?*[*:0]u8, underlines: ?*?*void, caret: ?*u32) @abi(.c) {
+    marked := "";
+    at := 0;
+    if page := inputPage(input) {
+        marked = page.marked;
+        at = page.markedCaret;
+    }
+    if t := text { t.* = gKit.g_strndup(marked.ptr, marked.len as u64); }
+    if u := underlines { u.* = if marked.len > 0 then gKit.g_list_append(null, gKit.webkit_input_method_underline_new(0, unicode.utf8.count(marked) as u32)) else null; }
+    if p := caret { p.* = at as u32; }
+}
+
+private inputFilterKey :: (input: *void, event: *void) -> i32 @abi(.c) {
+    page := inputPage(input) ?? return 0;
+    if page.imeKey then 1 else 0
+}
+
+private inputCursorArea :: (input: *void, x: i32, y: i32, w: i32, h: i32) @abi(.c) {
+    if page := inputPage(input) { page.host.caretMoved(page, x, y, w, h); }
+}
+
+// ── The pages of a window ───────────────────────────────────────────────────
+
+// WebKitGTK, which the first page loads. GTK starts once in a program.
+private WebKitState :: enum {
+    unread;
+    none;
+    open;
+}
+
+private gKitState : WebKitState = .unread;
+private gKit : WebKitGtk = ---;
+// The GType of the input method context of a page.
+private gInputType : u64 = 0;
+
+// A Wayland compositor takes a selection back from GTK at once, as SDL's window
+// has the keyboard and not GTK's. WebKit would then clear what the user selected
+// in the page. GTK still holds what the page copied, and reads it for an owner
+// alone.
+private onGdkEvent :: (event: *GdkEvent, data: ?*void) @abi(.c) {
+    if event.type == GDK_SELECTION_CLEAR {
+        if event.selection.selection == GDK_SELECTION_CLIPBOARD and gKit.gdk_selection_owner_get(GDK_SELECTION_CLIPBOARD) == null {
+            gKit.gdk_selection_owner_set(event.selection.window, GDK_SELECTION_CLIPBOARD, event.selection.time, 0);
+            giveClipboard(*gKit);
+            gKit.gdk_selection_owner_set(null, GDK_SELECTION_CLIPBOARD, event.selection.time, 0);
+        }
+        return;
+    }
+    gKit.gtk_main_do_event(event);
+}
+
+// Gives SDL the text that a page put on the clipboard of GTK. GTK can not give
+// it to another program under Wayland, and under X11 SDL would wait for the
+// answer of GTK, which runs in the same thread.
+private giveClipboard :: (kit: *WebKitGtk) {
+    owner := kit.gdk_selection_owner_get(GDK_SELECTION_CLIPBOARD) ?? return;
+    if kit.gdk_window_get_window_type(owner) == GDK_WINDOW_FOREIGN { return; }
+    clipboard := kit.gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+    held := kit.gtk_clipboard_wait_for_text(clipboard);
+    kit.gtk_clipboard_clear(clipboard);
+    text := held ?? return;
+    SDL_SetClipboardText(text);
+    kit.g_free(text as *void);
+}
+
+private webKit :: () -> ?*WebKitGtk {
+    if gKitState == .unread {
+        gKitState = .none;
+        if calls := WebKitGtk.load() {
+            gKit = calls;
+            // GTK would take the locale of the program from the user's. The
+            // decorations of a window of SDL's can have started it before.
+            if gKit.gdk_display_get_default() == null { gKit.gtk_disable_setlocale(); }
+            if gKit.gtk_init_check(null, null) != 0 {
+                gInputType = registerInputType(*gKit);
+                // WebKit takes the keys of its editing commands from those of
+                // GtkTextView, and `HOST_SCRIPT` has the keys that paste.
+                keys := gKit.gtk_binding_set_by_class(gKit.g_type_class_ref(gKit.gtk_text_view_get_type()));
+                gKit.gtk_binding_entry_skip(keys, 'v', GDK_CONTROL_MASK);
+                gKit.gtk_binding_entry_skip(keys, GDK_KEY_INSERT, GDK_SHIFT_MASK);
+                if gKit.g_type_check_instance_is_a(gKit.gdk_display_get_default()?!, gKit.gdk_wayland_display_get_type()) != 0 {
+                    gKit.gdk_event_handler_set(onGdkEvent, null, null);
+                }
+                gKitState = .open;
+            }
+        }
+    }
+    if gKitState == .open then *gKit else null
+}
+
+// The GL context of the app. WebKit makes one of its own current in the thread
+// it starts in, and SDL does not see that.
+private GlContext :: struct {
+    current: () -> ?*void @abi(.c);
+    display: () -> ?*void @abi(.c);
+    makeCurrent: (display: *void, draw: ?*void, read: ?*void, glContext: ?*void) -> u32 @abi(.c);
+    // The context of EGL that the app draws with: null where it draws with
+    // another.
+    drawing: ?*void;
+
+    // Null on a host without EGL, where WebKit has no context.
+    read :: () -> ?GlContext {
+        egl := c.dlopen("libEGL.so.1", c.RTLD_NOW) ?? return null;
+        current := (c.dlsym(egl, "eglGetCurrentContext") ?? return null) as () -> ?*void @abi(.c);
+        GlContext{
+            current = current,
+            display = (c.dlsym(egl, "eglGetCurrentDisplay") ?? return null) as () -> ?*void @abi(.c),
+            makeCurrent = (c.dlsym(egl, "eglMakeCurrent") ?? return null) as (*void, ?*void, ?*void, ?*void) -> u32 @abi(.c),
+            drawing = current(),
+        }
+    }
+
+    // Makes the context `glContext` of SDL's `window` current again.
+    restore :: (self: *GlContext, window: *void, glContext: *void) {
+        if self.current() == self.drawing { return; }
+        if display := self.display() { self.makeCurrent(display, null, null, null); }
+        // SDL makes no context current that it holds for the current one.
+        SDL_GL_MakeCurrent(window, null);
+        SDL_GL_MakeCurrent(window, glContext);
+    }
+}
+
+// Where the last frame shows a page. `covers` count from `firstCover`.
+private WebPlace :: struct {
+    page: *LinuxWebPage;
+    region: WebRegion;
+    firstCover: i64;
+}
+
+private LeavingPicture :: struct {
+    picture: *Bitmap;
+    alloc: Allocator;
+    commits: i64 = PICTURE_COMMITS;
+}
+
+// Who takes an event of SDL.
+LinuxWebTake :: enum {
+    app;
+    page;
+    // A page does, and the pointer left the views of the app for it.
+    pageEntered;
+}
+
+LinuxWebPages :: struct {
+    // SDL's window.
+    window: *void = null;
+    // SDL's GL context: null where the app draws with none.
+    glCtx: ?*void = null;
+    private gl: ?GlContext = null;
+    // The keyboard that a field of the app asked for last.
+    appKeyboard: ?TextInputTraits = null;
+    private pages: List(*LinuxWebPage) = .{};
+    private places: List(WebPlace) = .{};
+    private covers: List(Frame) = .{};
+    private leaving: List(LeavingPicture) = .{};
+    // The main loop of GLib, which WebKit runs on: null until the first page opens.
+    private loop: ?linuxRest.Loop = null;
+    // Whether a page told something that no frame read yet: a message, the end of a
+    // load or of a snapshot.
+    private told: bool = false;
+    // Whether a page that the last frame shows has a picture that no frame drew yet.
+    redraws: bool = false;
+    // Whether nothing of the app shows, so that no page draws.
+    unseen: bool = false;
+    // Where cairo draws a picture before a page takes it.
+    private canvas: List(u32) = .{};
+    // The page under the pointer, the page whose press holds the pointer, and
+    // the page that has the keyboard.
+    private hovered: ?*LinuxWebPage = null;
+    private pressed: ?*LinuxWebPage = null;
+    private typing: ?*LinuxWebPage = null;
+    // The buttons that are down. The app holds the pointer while one is and no
+    // page does.
+    private buttons: HeldButtons = .{};
+    // The press of a key that types: SDL gives its text just after it.
+    private heldKey: ?SDL_KeyData = null;
+
+    // Opens a page of `size` points: null where the host has no WebKitGTK or
+    // no display for GTK.
+    open :: (self: *LinuxWebPages, size: Size, scale: f32, script: string) -> ?*LinuxWebPage {
+        if self.gl == null { self.gl = GlContext.read(); }
+        defer self.keepGl();
+        page := LinuxWebPage.open(self, size, scale, script) ?? return null;
+        if self.loop == null { self.loop = linuxRest.Loop.openMain(); }
+        page
+    }
+
+    keepGl :: (self: *LinuxWebPages) {
+        if self.gl == null { return; }
+        if glContext := self.glCtx { self.gl?!.restore(self.window, glContext); }
+    }
+
+    seat :: (self: *LinuxWebPages) -> *void {
+        kit := webKit()?!;
+        kit.gdk_display_get_default_seat(kit.gdk_display_get_default()?!)
+    }
+
+    pointer :: (self: *LinuxWebPages) -> ?*void => webKit()?!.gdk_seat_get_pointer(self.seat());
+    keyboard :: (self: *LinuxWebPages) -> ?*void => webKit()?!.gdk_seat_get_keyboard(self.seat());
+
+    // Runs what WebKit has for the pages, and takes the pixels of the pages that
+    // drew.
+    pump :: (self: *LinuxWebPages) {
+        if self.loop == null { return; }
+        self.loop?!.turnUpTo(PUMP_STEPS);
+        giveClipboard(*gKit);
+        for page in self.pages { if page.takePixels() and self.placeOf(page) != null { self.redraws = true; } }
+        self.keepGl();
+    }
+
+    // Pumps for a frame, which reads what the pages told and draws their pictures.
+    pumpForFrame :: (self: *LinuxWebPages) {
+        self.pump();
+        self.told = false;
+        self.redraws = false;
+    }
+
+    // Has `watch` hear the pages while the app rests. `hear` takes what they have.
+    listen :: (self: *LinuxWebPages, watch: *linuxRest.Watch) {
+        if self.loop == null { return; }
+        self.loop?!.listen(watch);
+        if self.told { watch.has(); }
+    }
+
+    // Pumps while the app rests. Whether a page told the app something.
+    hear :: (self: *LinuxWebPages) -> bool {
+        self.pump();
+        self.told
+    }
+
+    // `count` pixels, which hold until the next call.
+    canvasOf :: (self: *LinuxWebPages, count: i64) -> []u32 {
+        self.canvas.len = 0;
+        self.canvas.growTo(count, @SourceSite{});
+        self.canvas.len = count;
+        self.canvas.items
+    }
+
+    // Shows the pages of `regions` at `scale` pixels a point and hides the
+    // others that a frame showed. Input goes to the pages by these regions until
+    // the next call. A call follows each commit, and no other frame.
+    place :: (self: *LinuxWebPages, regions: []WebRegion, scale: f32) {
+        self.dropPictures();
+        shown := self.places;
+        self.places = .{ allocator = self.pages.allocator };
+        self.covers.len = 0;
+        for r in regions {
+            page := (r.page as? *LinuxWebPage)?!;
+            // The app can close a page after the frame declared it.
+            if !self.holds(page) { continue; }
+            page.place(r.size, scale);
+            self.places.append(.{ page = page, region = r, firstCover = self.covers.len });
+            for f in r.covers { self.covers.append(f); }
+        }
+        for s in shown { if self.placeOf(s.page) == null { s.page.hide(); } }
+        shown.deinit();
+        if page := self.pressed { if !self.takesPointer(page) { self.pressed = null; } }
+        if page := self.typing { if !self.takesPointer(page) { self.yieldKeyboard(); } }
+    }
+
+    // Takes whether nothing of the app shows. A frame that commits nothing calls no
+    // `place`, so the pages draw again from here.
+    see :: (self: *LinuxWebPages, unseen: bool) {
+        if self.unseen == unseen { return; }
+        self.unseen = unseen;
+        for page in self.pages { page.follow(); }
+    }
+
+    holds :: (self: *LinuxWebPages, page: *LinuxWebPage) -> bool {
+        for p in self.pages { if p == page { return true; } }
+        false
+    }
+
+    placeOf :: (self: *LinuxWebPages, page: *LinuxWebPage) -> ?*WebPlace {
+        for *p in self.places { if p.page == page { return p; } }
+        null
+    }
+
+    takesPointer :: (self: *LinuxWebPages, page: *LinuxWebPage) -> bool {
+        for p in self.places { if p.page == page and p.region.interactive { return true; } }
+        false
+    }
+
+    // The top page at `at` that takes the pointer, with nothing of the app over
+    // it there.
+    pageAt :: (self: *LinuxWebPages, at: Point) -> ?*LinuxWebPage {
+        i := self.places.len;
+        while i > 0 {
+            i -= 1;
+            p : *WebPlace = *self.places.items[i];
+            if !p.region.interactive or !p.region.clip.contains(at) { continue; }
+            for f in self.covers.items[p.firstCover..p.firstCover + p.region.covers.len] { if f.contains(at) { return null; } }
+            return p.page;
+        }
+        null
+    }
+
+    // The page that an event at `at` is for: the one that holds the pointer, or
+    // the one there while nothing holds it.
+    under :: (self: *LinuxWebPages, at: Point) -> ?*LinuxWebPage {
+        if page := self.pressed { return page; }
+        if self.buttons.any() { return null; }
+        self.pageAt(at)
+    }
+
+    // The point of the window `at` in the points of `page`.
+    inPage :: (self: *LinuxWebPages, page: *LinuxWebPage, at: Point) -> Point {
+        p := self.placeOf(page) ?? return Point.zero();
+        .{ x = (at.x - p.region.frame.origin.x) / p.region.scaleX(), y = (at.y - p.region.frame.origin.y) / p.region.scaleY() }
+    }
+
+    state :: (self: *LinuxWebPages) -> u32 => gdkModifiers(SDL_GetModState()) | self.buttons.gdkState();
+
+    // Moves the pointer to `page`, or off every page.
+    hover :: (self: *LinuxWebPages, page: ?*LinuxWebPage, at: Point, time: u32) {
+        if self.hovered == page { return; }
+        if old := self.hovered { old.pointerCrossed(false, self.inPage(old, at), self.state(), time); }
+        self.hovered = page;
+        if new := page { new.pointerCrossed(true, self.inPage(new, at), self.state(), time); }
+    }
+
+    // Gives a page the events over it, and the keys while it has the keyboard.
+    take :: (self: *LinuxWebPages, sdl: *SDL_Event) -> LinuxWebTake {
+        // GDK gives a press and a release the state from before them.
+        defer self.trackButtons(sdl);
+        if self.pages.len == 0 { return .app; }
+        if key := self.heldKey {
+            match sdl {
+                case .textInput: |_| {}
+                else: self.releaseHeldKey(key);
+            }
+        }
+        match sdl {
+            case .mouseMotion: |m| {
+                if self.pressed == null and self.buttons.any() or SDL_GetWindowRelativeMouseMode(self.window) { return .app; }
+                at := Point{ x = m.x, y = m.y };
+                entered := self.hovered == null;
+                time := milliseconds(m.timestamp);
+                self.hover(self.under(at), at, time);
+                page := self.hovered ?? return .app;
+                page.pointerMoved(self.inPage(page, at), self.state(), time);
+                return if entered then .pageEntered else .page;
+            }
+            case .mouseButtonDown: |b| {
+                at := Point{ x = b.x, y = b.y };
+                page := self.under(at) ?? {
+                    self.yieldKeyboard();
+                    return .app;
+                };
+                time := milliseconds(b.timestamp);
+                entered := self.hovered == null;
+                self.hover(page, at, time);
+                self.takeKeyboard(page);
+                page.pointerPressed(true, b.button as u32, self.inPage(page, at), self.state(), time);
+                self.pressed = page;
+                return if entered then .pageEntered else .page;
+            }
+            case .mouseButtonUp: |b| {
+                page := self.pressed ?? return .app;
+                at := Point{ x = b.x, y = b.y };
+                page.pointerPressed(false, b.button as u32, self.inPage(page, at), self.state(), milliseconds(b.timestamp));
+                return .page;
+            }
+            case .mouseWheel: |w| {
+                at := Point{ x = w.mouseX, y = w.mouseY };
+                page := self.under(at) ?? return .app;
+                page.wheelTurned(self.inPage(page, at), .{ x = w.x, y = w.y }, self.state(), milliseconds(w.timestamp));
+                return .page;
+            }
+            case .windowMouseLeave: |d| { if self.pressed == null { self.hover(null, Point.zero(), milliseconds(d.timestamp)); } }
+            case .windowFocusLost: |_| { if page := self.typing { page.focus(false); } }
+            case .windowFocusGained: |_| { if page := self.typing { page.focus(true); } }
+            case .keyDown: |k| {
+                page := self.typing ?? return .app;
+                self.keyDown(page, k);
+                return .page;
+            }
+            case .keyUp: |k| {
+                page := self.typing ?? return .app;
+                page.keyTurned(k, keyval(webKit()?!, k));
+                return .page;
+            }
+            case .textInput: |t| {
+                page := self.typing ?? return .app;
+                self.typed(page, t.text[0..]);
+                return .page;
+            }
+            case .textEditing: |t| {
+                page := self.typing ?? return .app;
+                marked : string = t.text[0..];
+                page.compose(marked, if t.start < 0 then unicode.utf8.count(marked) else t.start);
+                return .page;
+            }
+        }
+        .app
+    }
+
+    trackButtons :: (self: *LinuxWebPages, sdl: *SDL_Event) {
+        match sdl {
+            case .mouseButtonDown: |b| { self.buttons.press(b.button); }
+            case .mouseButtonUp: |b| {
+                self.buttons.release(b.button);
+                if !self.buttons.any() { self.pressed = null; }
+            }
+        }
+    }
+
+    // A key that types waits for its text.
+    keyDown :: (self: *LinuxWebPages, page: *LinuxWebPage, k: SDL_KeyData) {
+        chord := SDL_Keymod.lctrl | SDL_Keymod.rctrl | SDL_Keymod.lalt | SDL_Keymod.lgui | SDL_Keymod.rgui;
+        types := namedKeyval(sdlKeypadKey(k.key, k.mod), k.mod) == null and k.mod & chord == 0;
+        if types and SDL_TextInputActive(self.window) {
+            self.heldKey = k;
+            return;
+        }
+        page.keyTurned(k, keyval(webKit()?!, k));
+    }
+
+    // The key at hand gives no text: an IME took it, or it is the first of two
+    // that make a character.
+    releaseHeldKey :: (self: *LinuxWebPages, key: SDL_KeyData) {
+        self.heldKey = null;
+        page := self.typing ?? return;
+        page.imeKey = true;
+        page.keyTurned(key, keyval(webKit()?!, key));
+        page.imeKey = false;
+    }
+
+    // One character is that of the key at hand, and WebKit types it. An IME
+    // gives any other text.
+    typed :: (self: *LinuxWebPages, page: *LinuxWebPage, text: string) {
+        if key := self.heldKey {
+            first := unicode.utf8.codePoints(text);
+            scalar := first.next();
+            if scalar != null and first.next() == null and page.marked.len == 0 {
+                self.heldKey = null;
+                page.keyTurned(key, webKit()?!.gdk_unicode_to_keyval(scalar));
+                return;
+            }
+            self.releaseHeldKey(key);
+        }
+        page.commit(text);
+    }
+
+    // The batch of events ended.
+    settle :: (self: *LinuxWebPages) { if key := self.heldKey { self.releaseHeldKey(key); } }
+
+    // Whether a page has the keyboard.
+    types :: (self: *LinuxWebPages) -> bool => self.typing != null;
+
+    takeKeyboard :: (self: *LinuxWebPages, page: *LinuxWebPage) {
+        if self.typing == page { return; }
+        if old := self.typing { old.focus(false); }
+        self.typing = page;
+        // What the IME composed for the app ends.
+        SDL_StopTextInput(self.window);
+        SDL_StartTextInput(self.window);
+        page.focus(true);
+    }
+
+    // Takes the keyboard from the page that has it.
+    yieldKeyboard :: (self: *LinuxWebPages) {
+        page := self.typing ?? return;
+        self.settle();
+        self.typing = null;
+        page.compose("", 0);
+        page.focus(false);
+        self.typeForApp();
+    }
+
+    typeForApp :: (self: *LinuxWebPages) {
+        if traits := self.appKeyboard { sdlStartTextInput(self.window, traits); } else { SDL_StopTextInput(self.window); }
+    }
+
+    // The IME shows its candidates beside the caret of the page, which is in
+    // the points of the web view.
+    caretMoved :: (self: *LinuxWebPages, page: *LinuxWebPage, x: i32, y: i32, w: i32, h: i32) {
+        if self.typing != page { return; }
+        p := self.placeOf(page) ?? return;
+        zoom := page.zoom();
+        sx := p.region.scaleX() / zoom;
+        sy := p.region.scaleY() / zoom;
+        rect := SDL_Rect{
+            x = (p.region.frame.origin.x + x as f32 * sx) as i32, y = (p.region.frame.origin.y + y as f32 * sy) as i32,
+            w = points(w as f32 * sx), h = points(h as f32 * sy),
+        };
+        SDL_SetTextInputArea(self.window, *rect, 0);
+    }
+
+    forget :: (self: *LinuxWebPages, page: *LinuxWebPage) {
+        if self.typing == page {
+            self.heldKey = null;
+            self.typing = null;
+            self.typeForApp();
+        }
+        if self.hovered == page { self.hovered = null; }
+        if self.pressed == page { self.pressed = null; }
+        i := 0;
+        while i < self.places.len { if self.places.items[i].page == page { self.places.remove(i); } else { i += 1; } }
+        for i in 0..self.pages.len { if self.pages.items[i] == page { self.pages.swapRemove(i); break; } }
+    }
+
+    // Frees the pictures that no scene holds.
+    dropPictures :: (self: *LinuxWebPages) {
+        i := 0;
+        while i < self.leaving.len {
+            l : *LeavingPicture = *self.leaving.items[i];
+            l.commits -= 1;
+            if l.commits > 0 { i += 1; continue; }
+            freePicture(l);
+            self.leaving.swapRemove(i);
+        }
+    }
+
+    // Closes the pages that the app left open.
+    deinit :: (self: *LinuxWebPages) {
+        while self.pages.len > 0 { (self.pages.items[self.pages.len - 1] as WebPage).close(); }
+        for *l in self.leaving { freePicture(l); }
+        self.leaving.deinit();
+        self.pages.deinit();
+        self.places.deinit();
+        self.covers.deinit();
+        self.canvas.deinit();
+        if self.loop != null { self.loop?!.close(); }
+        self.loop = null;
+    }
+}
+
+private freePicture :: (l: *LeavingPicture) {
+    mem.free(l.alloc, l.picture.pixels);
+    mem.free(l.alloc, l.picture);
+}
+
+// A set of the buttons of SDL, a bit for each.
+private HeldButtons :: struct {
+    words: [4]u64 = .[0, 0, 0, 0];
+
+    press :: (self: *HeldButtons, button: u8) { self.words[button >> 6] |= (1 as u64) << (button & 63); }
+    release :: (self: *HeldButtons, button: u8) { self.words[button >> 6] &= ~((1 as u64) << (button & 63)); }
+
+    any :: (self: *HeldButtons) -> bool {
+        for w in self.words { if w != 0 { return true; } }
+        false
+    }
+
+    // The bits of a GDK event's `state`, which has one for each of the buttons
+    // 1 to 5.
+    gdkState :: (self: *HeldButtons) -> u32 => ((self.words[0] >> 1 & 0x1F) as u32) * GDK_BUTTON1_MASK;
+}
+
+// The keyval of GDK for the key `k` under its modifiers.
+private keyval :: (kit: *WebKitGtk, k: SDL_KeyData) -> u32 {
+    key := sdlKeypadKey(k.key, k.mod);
+    if named := namedKeyval(key, k.mod) { return named; }
+    code := @tag(key);
+    if code == 0 or code & SDL_NO_CHARACTER != 0 { return GDK_KEY_VOID; }
+    shift := k.mod & (SDL_Keymod.lshift | SDL_Keymod.rshift) != 0;
+    kit.gdk_unicode_to_keyval(if shift and 'a' <= code <= 'z' then code - 32 else code)
+}
