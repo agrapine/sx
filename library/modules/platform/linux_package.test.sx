@@ -1,0 +1,216 @@
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/process.sx";
+@import "modules/std/slice.sx";
+@import "modules/std/test.sx";
+@import "modules/build.sx";
+@import "modules/platform/bundle.sx";
+@import "modules/platform/linux_package.sx";
+
+linuxPackageTest :: scope {
+    ICONS_DIR :: "library/modules/platform/testdata/icons";
+    ASSETS_DIR :: "library/modules/platform/testdata/assets";
+    X86_64 :: 62;
+    AARCH64 :: 183;
+
+    private put :: (file: []u8, at: i64, size: i64, value: i64) {
+        rest := value;
+        for i in 0..size { file[at + i] = (rest % 256) as u8; rest = rest / 256; }
+    }
+
+    DYNAMIC :: 64 + 2 * 56;
+    DT_NEEDED :: 1;
+    DT_STRTAB :: 5;
+    DT_RPATH :: 0x0f;
+    DT_RUNPATH :: 0x1d;
+
+    // An ELF file for `machine` that needs the libraries `needed`, with a
+    // DT_RPATH and a DT_RUNPATH before their entries. It is loaded at an
+    // address that is not its place in the file.
+    elf :: (machine: i64, needed: []string) -> string {
+        BASE :: 0x400000;
+        file := mem.alloc(context.allocator, u8, 1024);
+        for *byte in file { byte.* = 0; }
+        @memcpy(file.ptr, "\x7fELF\x02\x01".ptr, 6);
+        put(file, 18, 2, machine);
+        put(file, 32, 8, 64);
+        put(file, 56, 2, 2);
+        put(file, 64, 4, 1);
+        put(file, 64 + 16, 8, BASE);
+        put(file, 64 + 32, 8, 1024);
+        put(file, 120, 4, 2);
+        put(file, 120 + 8, 8, DYNAMIC);
+        names := DYNAMIC + 16 * (needed.len + 4);
+        put(file, DYNAMIC, 8, DT_STRTAB);
+        put(file, DYNAMIC + 8, 8, BASE + names);
+        put(file, DYNAMIC + 16, 8, DT_RPATH);
+        put(file, DYNAMIC + 32, 8, DT_RUNPATH);
+        at := names + 1;
+        for name, i in needed, 0.. {
+            put(file, DYNAMIC + 16 * (i + 3), 8, DT_NEEDED);
+            put(file, DYNAMIC + 16 * (i + 3) + 8, 8, at - names);
+            @memcpy(*file[at], name.ptr, name.len);
+            at += name.len + 1;
+        }
+        file
+    }
+
+    // The tags of the dynamic entries of `file`, up to the one that ends them.
+    tags :: (file: string) -> string {
+        text := "";
+        at := DYNAMIC;
+        while file[at] != 0 {
+            text = concat(text, format("{} ", file[at]));
+            at += 16;
+        }
+        text
+    }
+
+    options :: () -> @BuildOptions {
+        opts : @BuildOptions = @default;
+        opts.targetTriple = "x86_64-unknown-linux-gnu";
+        opts
+    }
+
+    // The files under `dir`, a path on each line.
+    files :: (dir: string) -> string {
+        r := process.run(concat("cd ", shellQuote(dir), " && find . -type f | LC_ALL=C sort")) catch { return "no files\n"; };
+        r.stdout
+    }
+}
+
+@test("a desktop entry quotes the name of the program and claims each scheme in lower case") {
+    arena := mem.Arena.init(64 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        schemes : []string = .["SxProbe", "sx-login"];
+        try test.expectGolden(linuxDesktopEntry("a \"b\" $c\\d 5%", "co.example.probe", true, schemes), "expected/linux_desktop_entry.desktop");
+    }
+}
+
+@test("a Linux package holds the libraries that its binary and they need, for the machine of the binary") {
+    tmp := try test.tmpDir();
+    defer tmp.deinit();
+    arena := mem.Arena.init(256 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        other := pathJoin(tmp.path, "arm");
+        own := pathJoin(tmp.path, "x86");
+        try fs.createDirAll(other);
+        try fs.createDirAll(own);
+        binary := pathJoin(tmp.path, "probe");
+        try fs.writeFile(binary, linuxPackageTest.elf(linuxPackageTest.X86_64, .["libc.so.6", "libsxa.so.1"]));
+        try fs.writeFile(pathJoin(other, "libsxa.so.1"), linuxPackageTest.elf(linuxPackageTest.AARCH64, .[]));
+        try fs.writeFile(pathJoin(own, "libsxa.so.1"), linuxPackageTest.elf(linuxPackageTest.X86_64, .["libsxb.so", "libGL.so.1"]));
+        try fs.writeFile(pathJoin(own, "libsxb.so"), linuxPackageTest.elf(linuxPackageTest.X86_64, .["libsxa.so.1"]));
+        opts := linuxPackageTest.options();
+        opts.targetLibraryPaths.append(other);
+        opts.targetLibraryPaths.append(own);
+        bundle := pathJoin(tmp.path, "package");
+        try test.expect(linuxBundleMain(*opts, binary, bundle, "co.example.probe"));
+        try test.expectEqual(linuxPackageTest.files(pathJoin(bundle, "lib")), "./libsxa.so.1\n./libsxb.so\n");
+        // The binary alone says where to look for libraries, in a DT_RPATH.
+        library := try fs.readFile(pathJoin(bundle, "lib/libsxa.so.1"));
+        try test.expectEqual(linuxPackageTest.tags(library), "5 1 1 ");
+        program := try fs.readFile(pathJoin(bundle, "bin/probe"));
+        try test.expectEqual(linuxPackageTest.tags(program), "5 15 15 1 1 ");
+    }
+}
+
+@test("a Linux package takes the place of one that was built in part") {
+    tmp := try test.tmpDir();
+    defer tmp.deinit();
+    arena := mem.Arena.init(256 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        binary := pathJoin(tmp.path, "probe");
+        try fs.writeFile(binary, linuxPackageTest.elf(linuxPackageTest.X86_64, .["libsxa.so.1"]));
+        opts := linuxPackageTest.options();
+        bundle := pathJoin(tmp.path, "package");
+        try test.expect(!linuxBundleMain(*opts, binary, bundle, "co.example.probe"));
+        try fs.writeFile(pathJoin(tmp.path, "libsxa.so.1"), linuxPackageTest.elf(linuxPackageTest.X86_64, .[]));
+        opts.targetLibraryPaths.append(tmp.path);
+        try test.expect(linuxBundleMain(*opts, binary, bundle, "co.example.probe"));
+        try test.expectEqual(linuxPackageTest.files(pathJoin(bundle, "lib")), "./libsxa.so.1\n");
+    }
+}
+
+@test("a Linux package refuses a library that no folder holds, a folder that is no package and an id that names no file") {
+    tmp := try test.tmpDir();
+    defer tmp.deinit();
+    arena := mem.Arena.init(256 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        opts := linuxPackageTest.options();
+        binary := pathJoin(tmp.path, "probe");
+        try fs.writeFile(binary, linuxPackageTest.elf(linuxPackageTest.X86_64, .["libsxmissing.so"]));
+        try test.expect(!linuxBundleMain(*opts, binary, pathJoin(tmp.path, "package"), "co.example.probe"));
+        folder := pathJoin(tmp.path, "folder");
+        try fs.createDirAll(folder);
+        try fs.writeFile(pathJoin(folder, "notes.txt"), "keep");
+        try test.expect(!linuxBundleMain(*opts, binary, folder, "co.example.probe"));
+        try test.expectEqual(linuxPackageTest.files(folder), "./notes.txt\n");
+        try test.expect(!linuxBundleMain(*opts, binary, pathJoin(tmp.path, "package"), "../probe"));
+    }
+}
+
+@test("an icon of a Linux package goes to the folder of its size in the theme") {
+    tmp := try test.tmpDir();
+    defer tmp.deinit();
+    arena := mem.Arena.init(256 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        header := "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR";
+        large := pathJoin(tmp.path, "large.png");
+        try fs.writeFile(large, concat(header, "\x00\x00\x04\x00\x00\x00\x04\x00"));
+        wide := pathJoin(tmp.path, "wide.png");
+        try fs.writeFile(wide, concat(header, "\x00\x00\x00\x40\x00\x00\x00\x20"));
+        theme := pathJoin(tmp.path, "theme");
+        try test.expect(linuxIcon(large, "large", theme));
+        try test.expect(linuxIcon(pathJoin(linuxPackageTest.ICONS_DIR, "icon.svg"), "drawn", theme));
+        try test.expect(!linuxIcon(wide, "wide", theme));
+        try test.expect(!linuxIcon(pathJoin(linuxPackageTest.ICONS_DIR, "wide.svg"), "wide", theme));
+        try test.expectEqual(linuxPackageTest.files(theme), "./512x512/apps/large.png\n./scalable/apps/drawn.svg\n");
+    }
+}
+
+@test("install and uninstall put a Linux package in the home of the user and take it away") {
+    tmp := try test.tmpDir();
+    defer tmp.deinit();
+    arena := mem.Arena.init(1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        g := test.Golden.init();
+        binary := pathJoin(tmp.path, "probe");
+        try fs.writeFile(binary, linuxPackageTest.elf(linuxPackageTest.X86_64, .[]));
+        opts := linuxPackageTest.options();
+        opts.icon = pathJoin(linuxPackageTest.ICONS_DIR, "icon.svg");
+        opts.addAssetDir(linuxPackageTest.ASSETS_DIR, "assets");
+        opts.addUrlScheme("sxprobe");
+        bundle := pathJoin(tmp.path, "package");
+        try test.expect(linuxBundleMain(*opts, binary, bundle, "co.example.probe"));
+
+        // A stand-in for the tool of the desktop, which says where it ran.
+        tools := pathJoin(tmp.path, "tools");
+        try fs.createDirAll(tools);
+        tool := pathJoin(tools, "update-desktop-database");
+        try fs.writeFile(tool, "#!/bin/sh\ntouch \"$1/updated\"\n");
+        try fs.setMode(tool, 0o755);
+        home := pathJoin(tmp.path, "a \"b\" $c 5%");
+        try fs.createDirAll(home);
+        run :: (home: string, tools: string, script: string) -> ?i32 {
+            r := process.run(format("env -u XDG_DATA_HOME HOME={} PATH={}:$PATH {}", shellQuote(home), shellQuote(tools), shellQuote(script))) catch { return null; };
+            r.exitCode
+        }
+        try test.expectEqual(run(home, tools, pathJoin(bundle, "install")), 0);
+        try test.expectEqual(run(home, tools, pathJoin(bundle, "install")), 0);
+        g.line("installed:");
+        g.write(linuxPackageTest.files(home));
+        entry := try fs.readFile(pathJoin(home, ".local/share/applications/co.example.probe.desktop"));
+        g.write(slice.replace(entry, tmp.path, "TMP"));
+        try test.expectEqual(run(home, tools, pathJoin(home, ".local/lib/co.example.probe/uninstall")), 0);
+        g.line("uninstalled:");
+        g.write(linuxPackageTest.files(home));
+        try g.expect("expected/linux_install.txt");
+    }
+}

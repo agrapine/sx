@@ -55,6 +55,9 @@ cache := mem.make(context.allocator, ui.ImageCache{});
 try cache.setup(64 << 20, 2);   // 64 MiB of pixels, two threads
 ```
 
+In a build or a handler `setup` takes the memory of the root, not that of the
+frame.
+
 `cache.load(key, data)` gives the `ImageEntry` of `key`. The first time the
 cache sees a key, it copies `data` and decodes it on one of its threads.
 `load` does not decode on the thread that calls it: while the queue of the
