@@ -24,8 +24,12 @@
 @import "modules/ui/types.sx";
 @import "modules/ui/render.sx";
 @import "modules/ui/input.sx";
+@import "modules/ui/scroll.sx";
+@import "modules/ui/camera.sx";
+@import "modules/ui/draw.sx";
 @import "modules/ui/shortcut.sx";
 @import "modules/ui/view.sx";
+@import "modules/ui/layout.sx";
 @import "modules/ui/identity.sx";
 @import "modules/ui/focus.sx";
 @import "modules/ui/wire.sx";
@@ -36,6 +40,8 @@
 
 // How much of a view that is off shows.
 private OFF_OPACITY :: 0.4;
+// What a step of a wheel multiplies the zoom of a camera by, as a power of e.
+private WHEEL_ZOOM :: 0.1;
 
 // A step of a drag on a box. `by` is how far the pointer went since the step
 // before, so that a handler moves what it drags by it and keeps nothing, and
@@ -120,15 +126,32 @@ private Answers :: struct {
     // What the overlays of the box call it. It stands where a later dot names
     // another id.
     anchor: ?ElementId = null;
+    camera: ?*Camera = null;
 
-    // The regions of the box `box`.
-    declare :: (self: *Answers, rc: *RenderContext, box: Frame) {
+    // The regions of a box. An act of the box for a drag or a pinch comes
+    // before what they do to the camera.
+    declare :: (self: *Answers, rc: *RenderContext, f: BoxFrames) {
         id := self.id.value;
+        box := f.box;
         origin := box.origin;
         if self.onTap != null or self.onPress != null { rc.hitRegion(id, box, null, self.onTap, self.onPress); }
         if act := self.onContext { rc.contextRegion(id, box, act); }
         if items := self.items { rc.dragRegion(id, box, items); }
         if act := self.onDrop { rc.dropRegion(id, box, act); }
+        if camera := self.camera {
+            corner := f.held.origin;
+            rc.scrollRegion(id, box, null, null, mem.closure(|e: *ScrollInput|_{ camera, corner } {
+                if e.phase == .step {
+                    camera.zoomAt(e.position.sub(corner), camera.zoom * math.exp(e.delta.y * WHEEL_ZOOM));
+                } else {
+                    camera.move(e.delta);
+                }
+            }));
+            rc.pinchRegion(id, box, mem.closure(|g: *PinchGesture|_{ camera, corner } {
+                camera.move(g.by);
+                camera.zoomAt(g.midpoint.sub(corner), camera.zoom * g.step);
+            }));
+        }
         if act := self.onDrag {
             rc.panRegion(id, box, self.dragWay, mem.closure(|g: *PanGesture|_{ act, origin } {
                 act(Drag{ phase = g.phase, by = g.by, speed = g.velocity, at = g.at.sub(origin) });
@@ -170,8 +193,10 @@ Box :: @OpenVariant(View) {
     keys: ?*KeyAct = null;
     spoken: ?*Spoken = null;
     off: bool = false;
-    // The frame it was last laid out in, and where that put it.
+    // The frame it was last laid out in, the lengths that held then, and where
+    // that put it.
     laidIn: ?Frame = null;
+    laidAt: i64 = 0;
     laid: BoxFrames = @default;
 
     // The offer to what it holds, of a box this long; no end stays no end.
@@ -211,7 +236,7 @@ Box :: @OpenVariant(View) {
     // more, and where it is wider than a box of a set width it runs on past the
     // right edge.
     frames :: (self: *Box, bounds: Frame) -> BoxFrames {
-        if b := self.laidIn { if b == bounds { return self.laid; } }
+        if b := self.laidIn { if b == bounds and self.laidAt == lengthsAt() { return self.laid; } }
         w := self.capped(offered(self.width, bounds.size.width) ?? bounds.size.width);
         h := offered(self.height, bounds.size.height) ?? bounds.size.height;
         box := Frame.make(
@@ -238,6 +263,7 @@ Box :: @OpenVariant(View) {
             }
         }
         self.laidIn = bounds;
+        self.laidAt = lengthsAt();
         self.laid = BoxFrames{ box = box, held = held };
         self.laid
     }
@@ -269,7 +295,7 @@ Box :: @OpenVariant(View) {
                 rc.hitRegion(a.id.value, f.box, mem.closure(|p: Point| -> HitPolicy { .hold }));
                 heard = rc.hearNone();
             } else {
-                a.declare(rc, f.box);
+                a.declare(rc, f);
             }
         }
         to := rc.regionCounts();
@@ -300,18 +326,34 @@ Box :: @OpenVariant(View) {
             if last := self.keys { rc.keyRegion(last, from, if tapped != null then tapped else self.control); }
         }
         if shows < 1.0 { rc.popOpacity(opacity); }
-        if a := self.answers { if a.items != null { self.lift(a.id); } }
+        if a := self.answers { if a.items != null { self.lift(a.id, rc.space.scale); } }
     }
 
     // While a pointer carries the box, a copy of it that takes no input goes
-    // with the pointer.
-    lift :: (self: *Box, id: ElementId) {
+    // with the pointer, `scale` times as large as the box is laid out.
+    lift :: (self: *Box, id: ElementId, scale: Point) {
         if context.uiInput == null or context.uiOverlays == null { return; }
         at := context.uiInput.lifted(id.value) ?? return;
         copy := self.*;
         copy.answers = null;
         copy.laidIn = null;
-        context.uiOverlays.present(.{ id = overlayId(id, .lift), kind = .lift, placement = .over(at), content = copy });
+        context.uiOverlays.present(.{ id = overlayId(id, .lift), kind = .lift, placement = .over(at), content = Lifted{ child = context.allocator.make(copy as View), scale = scale } });
+    }
+}
+
+// The copy of a box that a pointer carries, drawn `scale` times as large.
+private Lifted :: @OpenVariant(View) {
+    child: *View;
+    scale: Point;
+
+    fit :: (self: *Lifted, proposal: ProposedSize) -> Size => self.child.fit(proposal);
+
+    layout :: (self: *Lifted, bounds: Frame) {}
+
+    render :: (self: *Lifted, rc: *RenderContext, frame: Frame) {
+        g := DrawContext.init(rc, frame);
+        g.scale(self.scale.x, self.scale.y);
+        g.view(self.child.*, Frame.make(0.0, 0.0, frame.size.width / self.scale.x, frame.size.height / self.scale.y));
     }
 }
 
@@ -622,6 +664,15 @@ Dots :: constraint {
     onDrop :: (self: Self, act: $F/(*Drop) -> void, id: ?ElementId = null, site: SiteId = siteOf(@caller)) -> View {
         b := boxOf(self);
         newAnswers(*b, id, site).onDrop = mem.closure(act);
+        b
+    }
+
+    // The user moves `camera` on the box: a drag and a trackpad move it, a pinch
+    // and a turn of the wheel zoom it at the pointer. What the box holds draws
+    // through it.
+    moves :: (self: Self, camera: *Camera, id: ?ElementId = null, site: SiteId = siteOf(@caller)) -> View {
+        b := boxOf(self);
+        newAnswers(*b, id, site).camera = camera;
         b
     }
 

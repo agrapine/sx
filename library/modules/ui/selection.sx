@@ -27,9 +27,16 @@
 // joined by a line break, `.selectAll` selects every text of its area, and
 // `.escape` clears it.
 //
-// An end names its text by its place in the area, so a selection holds
-// while the area declares its texts in the same order. One that has no text
-// left to name is cleared.
+// An end names its text by the row of a list that the text is in and by its
+// place there, or by its place in the area outside of lists. So a selection
+// holds while the area declares those texts in the same order, and a row keeps
+// its end wherever it moves and while it is not built. Where the row goes, the
+// one nearest to it takes the end. A selection of every text holds what comes
+// to the area too. One that has no text left to name is cleared.
+//
+// A selection can run through rows that are not built. `text` answers for the
+// texts that the committed frame drew, and `read`, which a copy goes by, hands
+// on all of them: the lists build the others for it.
 @import "modules/std.sx";
 @import "modules/std/mem.sx";
 @import "modules/std/math.sx";
@@ -45,6 +52,7 @@
 @import "modules/ui/focus.sx";
 @import "modules/ui/environment.sx";
 @import "modules/ui/wire.sx";
+@import "modules/ui/row_table.sx";
 @import "modules/ui/components.sx";
 
 private HANDLE_BAR :: 2.0;
@@ -108,6 +116,30 @@ TextSelection :: struct {
     focusHandle: ?Frame = null;
     handleBox: ?Frame = null;
 
+    // Who asked for the selected text, each in a closure of the memory of the
+    // list, and the text once the area drew and met both ends, which is the
+    // memory of the frame.
+    readers: List(Closure(string));
+    given: ?string = null;
+    // Whether the frame drew the area of the selection, whether it met each of
+    // the ends, whether the focus is the first of them in the text, and whether
+    // all of the area is selected.
+    drawn: bool = false;
+    anchorMet: bool = false;
+    focusMet: bool = false;
+    // Where an end that the frame did not meet goes in its row.
+    anchorNear: ?TextPoint = null;
+    focusNear: ?TextPoint = null;
+    focusFirst: bool = false;
+    whole: bool = false;
+
+    init :: (gpa: Allocator) -> TextSelection => .{ readers = .{ allocator = gpa } };
+
+    deinit :: (self: *TextSelection) {
+        for act in self.readers { self.readers.allocator.free(act); }
+        self.readers.deinit();
+    }
+
     // What the frame about to render writes again.
     beginProject :: (self: *TextSelection) {
         self.anchorCaret = null;
@@ -116,20 +148,64 @@ TextSelection :: struct {
         self.anchorHandle = null;
         self.focusHandle = null;
         self.handleBox = null;
+        self.given = null;
+        self.drawn = false;
+        self.anchorMet = false;
+        self.focusMet = false;
+        self.whole = false;
     }
 
-    // Points the selection at the frame that just committed, and holds each
-    // end inside the texts that frame declares.
+    // Points the selection at the frame that just committed, holds each end
+    // inside the texts that frame declares, and hands on the selected text. A
+    // frame that did not meet both ends has no such text: the next one, which
+    // it asks for, meets them where they went.
     observe :: (self: *TextSelection, snap: *CommittedUiSnapshot) {
         self.snap = snap;
+        self.settle();
+        if self.readers.len == 0 { return; }
+        text := "";
+        if self.held != null {
+            text = self.given ?? {
+                snap.needsFrame = true;
+                return;
+            };
+        }
+        readers := self.readers;
+        self.readers = .{ allocator = readers.allocator };
+        for act in readers {
+            if text.len > 0 { act(text); }
+            readers.allocator.free(act);
+        }
+        readers.deinit();
+    }
+
+    // Moves each end that the frame did not meet, and clears the selection where
+    // one has no text to go to.
+    settle :: (self: *TextSelection) {
         held := self.held ?? return;
-        count := self.countOf(held.area);
-        if count == 0 {
+        if !self.drawn {
             self.clear();
             return;
         }
-        held.ends.anchor = self.within(held.area, count, held.ends.anchor);
-        held.ends.focus = self.within(held.area, count, held.ends.focus);
+        if !self.anchorMet { held.ends.anchor = self.within(held.area, held.ends.anchor, self.anchorNear) ?? { self.clear(); return; }; }
+        if !self.focusMet { held.ends.focus = self.within(held.area, held.ends.focus, self.focusNear) ?? { self.clear(); return; }; }
+        held.ends.anchor = keptEnd(held.ends.anchor);
+        held.ends.focus = keptEnd(held.ends.focus);
+        self.held = held;
+    }
+
+    // The keys of the rows of `list` that the ends are in.
+    keysIn :: (self: *TextSelection, list: u64) -> [2]?u64 {
+        held := self.held ?? return .[null, null];
+        .[keyOfEnd(held.ends.anchor, list), keyOfEnd(held.ends.focus, list)]
+    }
+
+    // The rows of `list` changed: an end in a row that went goes to the start of
+    // the row that is nearest to it now.
+    rekey :: (self: *TextSelection, list: u64, change: *RowChange) {
+        held := self.held ?? return;
+        held.ends.anchor = endAfter(held.ends.anchor, list, change);
+        held.ends.focus = endAfter(held.ends.focus, list, change);
         self.held = held;
     }
 
@@ -145,25 +221,27 @@ TextSelection :: struct {
         held.ends.empty()
     }
 
-    // The selected text, the texts joined by a line break, in
-    // `context.allocator`'s memory.
+    // Hands `act` the selected text, the texts joined by a line break, once this
+    // frame drew, or the next one where the text of an end goes in this one. The
+    // text is the memory of the frame that drew it. With nothing selected then,
+    // `act` does not run. An `act` that is a `Closure` must last until then.
+    read :: (self: *TextSelection, act: $F/(string) -> void) {
+        self.readers.append(mem.closure(|text: string|_{ act } { act(text); }, self.readers.allocator));
+    }
+
+    // The selected text of the texts that the committed frame drew, joined by a
+    // line break, in `context.allocator`'s memory.
     text :: (self: *TextSelection) -> string {
         held := self.held ?? return "";
-        start := held.ends.start();
-        end := held.ends.end();
-        out := List(u8){};
-        k : i64 = 0;
-        for t in self.snap.selectableList {
+        out := StringBuilder.init(context.allocator);
+        texts := SelectionScope.of(held.area, COLOR_TRANSPARENT, held.ends);
+        texts.taking = *out;
+        for *t in self.snap.selectableList {
             if t.area != held.area { continue; }
-            if k >= start.text and k <= end.text {
-                if k > start.text { out.append('\n'); }
-                lo := if k == start.text then math.min(start.byte, t.text.len) else 0;
-                hi := if k == end.text then math.min(end.byte, t.text.len) else t.text.len;
-                for b in t.text[lo..hi] { out.append(b); }
-            }
-            k += 1;
+            part := texts.read(t.row, t.place, t.text.len);
+            if part.reached { texts.take(t.text[part.lo..part.hi]); }
         }
-        out.items
+        out.finish()
     }
 
     // What a host's copy menu serves: null while nothing is selected.
@@ -174,78 +252,49 @@ TextSelection :: struct {
             frame = self.bounds,
             handles = self.handleBox,
             menu = held.touched and !self.moving and self.bounds != null,
-            whole = self.whole(held),
+            whole = self.whole,
         }
-    }
-
-    whole :: (self: *TextSelection, held: HeldSelection) -> bool {
-        count := self.countOf(held.area);
-        last := self.textOf(held.area, count - 1) ?? return false;
-        start := held.ends.start();
-        end := held.ends.end();
-        start.text == 0 and start.byte == 0 and end.text == count - 1 and end.byte >= last.text.len
     }
 
     selectAll :: (self: *TextSelection, area: u64, touched: bool) {
-        count := self.countOf(area);
-        last := self.textOf(area, count - 1) ?? return;
-        self.held = HeldSelection{
-            area = area,
-            ends = .{ anchor = .{ text = 0, byte = 0 }, focus = .{ text = count - 1, byte = last.text.len } },
-            touched = touched,
+        self.held = HeldSelection{ area = area, ends = .{ anchor = .first, focus = .last }, touched = touched };
+    }
+
+    // Where the end `p` goes, which the committed frame did not meet: to `near`,
+    // the text of its row that is nearest before the one it names. Outside of
+    // lists the last text of the area takes it where none is before it. Null where
+    // its row has no such text.
+    within :: (self: *TextSelection, area: u64, p: SelectionPoint, near: ?TextPoint) -> ?SelectionPoint {
+        at := match p {
+            case .at: |t| t;
+            else: return p;
         };
-    }
-
-    // How many texts the area `area` declares in the committed frame.
-    countOf :: (self: *TextSelection, area: u64) -> i64 {
-        if self.snap == null then return 0;
-        n : i64 = 0;
-        for t in self.snap.selectableList {
-            if t.area == area { n += 1; }
-        }
-        n
-    }
-
-    // The text at place `k` of the area `area` in the committed frame.
-    textOf :: (self: *TextSelection, area: u64, k: i64) -> ?*SelectableText {
-        if self.snap == null or k < 0 then return null;
-        n : i64 = 0;
-        for *t in self.snap.selectableList {
-            if t.area != area { continue; }
-            if n == k { return t; }
-            n += 1;
-        }
-        null
-    }
-
-    within :: (self: *TextSelection, area: u64, count: i64, p: SelectionPoint) -> SelectionPoint {
-        k := math.min(math.max(p.text, 0), count - 1);
-        t := self.textOf(area, k)?!;
-        SelectionPoint{ text = k, byte = math.min(math.max(p.byte, 0), t.text.len) }
+        if n := near { return .at(n); }
+        if at.row.depth > 0 { return null; }
+        last : ?*SelectableText = null;
+        for *t in self.snap.selectableList { if t.area == area { last = t; } }
+        t := last ?? return null;
+        .at(pointOf(t, t.text.len))
     }
 
     // The caret byte nearest to `p`, in root points, among the texts of the
     // area: in the text whose frame holds `p`, else in the first text in
     // reading order that `p` is not below, at its start where `p` is above
     // it; past them all, the end of the last.
-    pointAt :: (self: *TextSelection, area: u64, p: Point) -> ?SelectionPoint {
+    pointAt :: (self: *TextSelection, area: u64, p: Point) -> ?TextPoint {
         if self.snap == null then return null;
-        k : i64 = 0;
         for *t in self.snap.selectableList {
             if t.area != area { continue; }
             q := t.space.back(p);
-            if t.frame.contains(q) { return SelectionPoint{ text = k, byte = layoutOf(t).indexAt(q.sub(t.origin)) }; }
-            k += 1;
+            if t.frame.contains(q) { return pointOf(t, layoutOf(t).indexAt(q.sub(t.origin))); }
         }
-        k = 0;
-        last : ?SelectionPoint = null;
+        last : ?TextPoint = null;
         for *t in self.snap.selectableList {
             if t.area != area { continue; }
             q := t.space.back(p);
-            if q.y < t.frame.origin.y { return SelectionPoint{ text = k, byte = 0 }; }
-            if q.y <= t.frame.maxY() { return SelectionPoint{ text = k, byte = layoutOf(t).indexAt(q.sub(t.origin)) }; }
-            last = SelectionPoint{ text = k, byte = t.text.len };
-            k += 1;
+            if q.y < t.frame.origin.y { return pointOf(t, 0); }
+            if q.y <= t.frame.maxY() { return pointOf(t, layoutOf(t).indexAt(q.sub(t.origin))); }
+            last = pointOf(t, t.text.len);
         }
         last
     }
@@ -254,13 +303,15 @@ TextSelection :: struct {
     // `p`; with `paragraph`, of the line-break-delimited paragraph under it.
     around :: (self: *TextSelection, area: u64, p: Point, paragraph: bool) -> ?SelectionEnds {
         at := self.pointAt(area, p) ?? return null;
-        t := self.textOf(area, at.text)?!;
-        text := t.text;
-        q := t.space.back(p);
-        if t.frame.contains(q) { at.byte = layoutOf(t).clusterAt(q.sub(t.origin)); }
-        if text.len == 0 { return SelectionEnds{ anchor = at, focus = at }; }
-        unit := textUnitAt(text, at.byte, paragraph);
-        SelectionEnds{ anchor = .{ text = at.text, byte = unit.lo }, focus = .{ text = at.text, byte = unit.hi } }
+        for *t in self.snap.selectableList {
+            if t.area != area or t.place != at.text or !t.row.same(at.row) { continue; }
+            q := t.space.back(p);
+            if t.frame.contains(q) { at.byte = layoutOf(t).clusterAt(q.sub(t.origin)); }
+            if t.text.len == 0 { break; }
+            unit := textUnitAt(t.text, at.byte, paragraph);
+            return SelectionEnds{ anchor = .at(pointOf(t, unit.lo)), focus = .at(pointOf(t, unit.hi)) };
+        }
+        SelectionEnds{ anchor = .at(at), focus = .at(at) }
     }
 
     // What the area `area` hands on from its select region, in root points.
@@ -269,7 +320,7 @@ TextSelection :: struct {
             case .press: {
                 self.take(g.pointer);
                 at := self.pointAt(area, g.at) ?? return;
-                ends := SelectionEnds{ anchor = at, focus = at };
+                ends := SelectionEnds{ anchor = .at(at), focus = .at(at) };
                 if g.clicks >= 2 {
                     ends = self.around(area, g.at, g.clicks >= 3) ?? return;
                 } else if g.extend {
@@ -285,7 +336,8 @@ TextSelection :: struct {
             case .drag: {
                 held := self.held ?? return;
                 if held.area != area { return; }
-                held.ends.focus = self.pointAt(area, g.at) ?? return;
+                at := self.pointAt(area, g.at) ?? return;
+                held.ends.focus = .at(at);
                 self.held = held;
             }
             case .tap: {}
@@ -319,12 +371,13 @@ TextSelection :: struct {
         if g.phase == .cancelled { return; }
         held := self.held ?? return;
         if held.area != area { return; }
-        at := self.pointAt(area, self.grab.add(g.translation)) ?? return;
+        point := self.pointAt(area, self.grab.add(g.translation)) ?? return;
+        at : SelectionPoint = .at(point);
         if focusEnd {
-            if at.same(held.ends.anchor) { return; }
+            if samePlace(at, held.ends.anchor) { return; }
             held.ends.focus = at;
         } else {
-            if at.same(held.ends.focus) { return; }
+            if samePlace(at, held.ends.focus) { return; }
             held.ends.anchor = at;
         }
         self.held = held;
@@ -374,7 +427,9 @@ TextSelection :: struct {
                 match k.logical {
                     case .copy: {
                         if held.ends.empty() { return false; }
-                        if clipboard := context.uiClipboard { clipboard.setClipboardText(self.text()); }
+                        self.read(|text: string| {
+                            if clipboard := context.uiClipboard { clipboard.setClipboardText(text); }
+                        });
                         return true;
                     }
                     case .selectAll: {
@@ -393,6 +448,35 @@ TextSelection :: struct {
         }
         false
     }
+}
+
+private pointOf :: (t: *SelectableText, byte: i64) -> TextPoint => .{ row = t.row, text = t.place, byte = byte };
+
+private keyOfEnd :: (p: SelectionPoint, list: u64) -> ?u64 {
+    match p {
+        case .at: |t| t.row.keyIn(list);
+        else: null;
+    }
+}
+
+// The end `p`, its rows in the memory of this frame.
+private keptEnd :: (p: SelectionPoint) -> SelectionPoint {
+    match p {
+        case .at: |t| .at(.{ row = t.row.kept(), text = t.text, byte = t.byte });
+        else: p;
+    }
+}
+
+// The end `p` after the rows of `list` changed.
+private endAfter :: (p: SelectionPoint, list: u64, change: *RowChange) -> SelectionPoint {
+    at := match p {
+        case .at: |t| t;
+        else: return p;
+    };
+    r := at.row.rowOf(list) ?? return p;
+    h := change.heir(r.name.key) ?? return p;
+    key := h.row ?? return p;
+    .at(.{ row = RowPath{ innermost = r.around }.into(.{ list = list, key = key }), text = 0, byte = 0 })
 }
 
 // A byte of a word: a letter or a digit of ASCII, an underscore, or a byte
@@ -467,21 +551,33 @@ Selectable :: @OpenVariant(View) {
             placed.at = space.point(g.at);
             sel.select(area, *placed)
         }));
-        texts := SelectionScope{ area = area, tint = self.tint };
-        if held := sel.held { if held.area == area { texts.ends = held.ends; } }
+        held : ?HeldSelection = null;
+        if h := sel.held { if h.area == area { held = h; } }
+        ends : ?SelectionEnds = null;
+        if h := held { ends = h.ends; }
+        texts := SelectionScope.of(area, self.tint, ends);
+        taken := StringBuilder.init(context.allocator);
+        if held != null and sel.readers.len > 0 { texts.taking = *taken; }
         outer := rc.selection;
         rc.selection = *texts;
         self.child.render(rc, frame);
         rc.selection = outer;
-        held := sel.held ?? return;
-        if held.area != area { return; }
-        sel.anchorCaret = texts.anchorCaret;
-        sel.focusCaret = texts.focusCaret;
+        h := held ?? return;
+        texts.finish();
+        if texts.taking != null and texts.anchorMet and texts.focusMet { sel.given = taken.finish(); }
+        sel.drawn = true;
+        sel.anchorMet = texts.anchorMet;
+        sel.focusMet = texts.focusMet;
+        sel.anchorNear = texts.anchorNear;
+        sel.focusNear = texts.focusNear;
+        sel.focusFirst = texts.focusFirst;
+        sel.whole = texts.whole and texts.anchorMet and texts.focusMet;
+        if c := texts.anchorCaret { sel.anchorCaret = c.frame; }
+        if c := texts.focusCaret { sel.focusCaret = c.frame; }
         sel.bounds = texts.bounds;
-        if !held.touched or held.ends.empty() { return; }
-        focusFirst := held.ends.focus.before(held.ends.anchor);
-        if c := texts.anchorCaret { sel.anchorHandle = self.handle(rc, sel, area, false, space.frameBack(c), !focusFirst, texts.anchorRtl); }
-        if c := texts.focusCaret { sel.focusHandle = self.handle(rc, sel, area, true, space.frameBack(c), focusFirst, texts.focusRtl); }
+        if !h.touched or h.ends.empty() { return; }
+        if c := texts.anchorCaret { sel.anchorHandle = self.handle(rc, sel, area, false, space.frameBack(c.frame), !texts.focusFirst, c.rtl); }
+        if c := texts.focusCaret { sel.focusHandle = self.handle(rc, sel, area, true, space.frameBack(c.frame), texts.focusFirst, c.rtl); }
     }
 
     // Draws the handle of an end at its caret `caret` and declares its

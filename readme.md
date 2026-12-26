@@ -546,6 +546,7 @@ case .notificationTapped: |data| { for d in data { if d.key == "page" { open(d.v
 | `speaking`, `publishSpoken` | VoiceOver | TalkBack | VoiceOver | no | no |
 | `textScale` | Dynamic Type | font size | no | no | no |
 | `openWebPage`, `placeWebPages` | WKWebView | WebView | WKWebView | WebKitGTK on Linux | no |
+| `showMenuBar` | no | no | yes | no | no |
 
 **Text size** — `textScale()` on a `Platform` answers the size the user asked the system to show text at, as a factor of the system's default. iOS answers for Dynamic Type, with the factor that UIKit scales an app's own fonts by, and Android for the font size of the configuration, which the Activity takes itself when it changes. `ui.Host` reads it for each frame, and `ui.text`, the buttons and the fields grow by it. An app with a loop of its own hands it to `ui.UiRoot.textScale`: `root.textScale = platform.textScale() ?? 1.0`.
 
@@ -602,7 +603,41 @@ The app draws the first frame after an input, and the next one while `needsFrame
 
 A `ScrollInput` carries the travel of the content on screen in its `delta`, in the direction the user's settings give, and its place in the gesture in its `phase`. Only a `.step`, a wheel that clicks, counts in steps. An `.ended` with `momentum = .system` starts no coast: the `.momentum` inputs that the system sends move the content. A `.touched` is a contact that has not scrolled yet: it holds the content still up to the `.began` or the `.cancelled` that follows. An app that taps its rows reads `scroll.moving()` before it hands on a `.touched`: where that is true, the contact stops the content, and its lift taps no row. An app that recognizes its own gesture calls `press`, `drag`, `release` and `cancel` in place of `handle`, with a positive travel toward the end of the content. A native macOS app gets its inputs from `macScrollInput(event, view)` of `modules/platform/macos_scroll.sx`, which reads an `NSEvent`.
 
-An app that finds its ends by measuring its rows, as `ui.lazyList` does, answers where they are in a `ScrollEnds` and calls `move` in place of `advance`. A finger that drags the keyboard down moves the list's edge too: the rows of the list still move as far as the finger. A keyboard that rises carries the rows, so the newest message of a reversed list stays in sight.
+An app that finds its ends by measuring what leads to them answers where they are in a `ScrollEnds` and calls `move` in place of `advance`.
+
+**UI scrolls and lists** — `ui.scroll` moves what it holds, and `ui.list` is rows, nothing more. The app keeps a `ui.ScrollPosition` for each scroll and axis, a plain value that starts as `.{}`:
+
+```sx
+ui.scroll(*app.page) {
+    ui.text("Work", 28, 600);
+    ui.scroll(x = *app.shelf, spacing = 10) { cards(); };
+    ui.list(app.tasks.items, |t| t.id) { |t| task_row(t) };
+    ui.text("That is all.");
+}
+```
+
+A scroll takes the room there is along the axes that it names, and across them it is as long as what it holds. Views in a scroll of `y` stand under each other, and in one of `x` alone beside each other. Where they need less room than there is they have the rest, so a `ui.spacer()` before them puts them at the end. `ui.scroll(*y, *x)` moves both ways at once. An axis that a scroll does not name, and one along which all of it shows, goes to the scroll around it: a drag across the shelf moves the shelf, and one down from there moves the page. A scroll clips nothing, so what it holds draws over the views beside it unless the box has `.clip()`.
+
+`ui.list(rows, key, spacing) { |row| … }` builds the rows that show, wherever it is in a scroll. The key is a number or a text that no other row has. The state in a row goes with its key, and ends once the row does not show. The length of a row that was never built is supposed, and turns out as the row comes into sight; what shows does not move by it. A list outside of a scroll builds each row. The list reads `rows` until the frame is drawn, so they are those that the app keeps or in the memory of the frame, and not an array of the function that builds the page.
+
+The position is a row and a distance from it, not a number of points, so rows that come or go before the ones that show move nothing. At the edge that `hold` names, the start or the end, a scroll stays at that edge whatever comes. A chat holds the end:
+
+```sx
+ui.scroll(*chat.scroll, hold = .end) {
+    ui.spacer();
+    ui.list(chat.messages.items, |m| m.id) { |m| bubble(m) };
+    if chat.writing { ui.text("Ada writes …"); }
+}.clip()
+```
+
+It shows the message that arrives while its user is at the end, and the line under it too, and stands still while the user reads further up. The held edge takes the content along, so a keyboard that rises carries the messages. A finger that drags the keyboard down moves them as far as it moves itself.
+
+- `pos.reveal(key)` brings the row of a key into sight, and `pos.toStart()`, `pos.toEnd()` and `pos.scrollBy(points)` go where they say, all in the next frame.
+- `pos.shows.start` and `pos.shows.end` say whether an end of the content shows. `pos.at` and `pos.after` are how much lies before and after what shows, in points.
+- `pos.motion` is the `ScrollMotion`, whose `edge`, `deceleration` and `wheelStep` an app sets.
+- Two scrolls with one position move together, over the range of the longer one: a ruler over a map, or a column of names beside a table.
+
+What gets the focus comes into sight, clear of the keyboard, and stays there while the keyboard rises, while it grows and while rows come before it. The user can scroll it away; it keeps the focus. Tab goes on into rows that are not built: the list builds them one by one up to the next that takes the focus. After 100 that take none, Tab goes on behind the list.
 
 **UI scroll areas** — a view that draws its own rows keeps a `ui.ScrollMotion` and scrolls them with `rc.scrollArea`:
 
@@ -612,9 +647,9 @@ defer area.end();
 self.drawRows(rc, area.visible);
 ```
 
-What the view draws and declares up to `area.end()` is in the coordinates of the content. The area clips it, moves it, takes the scroll input over `frame`, and hands each region its points in those coordinates. Content that fits `frame` takes no scroll input. An input scrolls the top area under it along whose axis it moves, so a shelf that scrolls across works in a page that scrolls down. A trackpad's gesture stays with that area to the end of its momentum. One gesture holds an area at a time: a second finger that moves along a held area scrolls nothing. A finger that lands on an area, or fingers that rest on a trackpad over it, hold it still until they lift, and the press that stops an area does not tap what is in it. A view that moves its content itself declares `rc.scrollRegion` with its motion, and then draws the content in a clip. `root.needsFrame()` says whether a scroll in the last frame still moves, for an app that draws on demand. A `ui.ListState`, a `ui.textEditor` and a `ui.terminalView` move by the same `ScrollMotion`.
+What the view draws and declares up to `area.end()` is in the coordinates of the content. The area clips it, moves it, takes the scroll input over `frame`, and hands each region its points in those coordinates. Content that fits `frame` takes no scroll input. An input scrolls the top area under it along whose axis it moves, so a shelf that scrolls across works in a page that scrolls down. A trackpad's gesture stays with that area to the end of its momentum. One gesture holds an area at a time: a second finger that moves along a held area scrolls nothing. A finger that lands on an area, or fingers that rest on a trackpad over it, hold it still until they lift, and the press that stops an area does not tap what is in it. A view that moves its content itself declares `rc.scrollRegion` with its motion, and then draws the content in a clip. `root.needsFrame()` says whether a scroll in the last frame still moves, for an app that draws on demand. A `ui.scroll`, a `ui.textEditor` and a `ui.terminalView` move by the same `ScrollMotion`.
 
-**UI environment** — what a UI view is built in is a set of context fields: `uiTheme`, a `ui.Theme` of a `light` and a `dark` `ui.Palette` of color roles (`background`, `surface`, `text`, `mutedText`, `accent`, `onAccent`, and `track`, a control's unfilled part), `ui.PALETTE_LIGHT` and `ui.PALETTE_DARK` by default; `uiAppearance`, which picks the palette that `ui.palette()` gives a view to draw with; `uiFontFamily`, `uiFontWeight`, `uiFontFeatures` and `uiFontSize`, the family, weight, OpenType features and size text is set in where a component names none; `uiLocale`, a BCP 47 tag; `uiSafeInsets`, the edges of the viewport the system draws over; `uiReduceMotion`; and `uiClipboard`, the clipboard a copy puts its text on and a paste reads. A component reads them where it is built, so a subtree takes values of its own by being built under a `push`, and a lazy list builds its rows under the context it was built under:
+**UI environment** — what a UI view is built in is a set of context fields: `uiTheme`, a `ui.Theme` of a `light` and a `dark` `ui.Palette` of color roles (`background`, `surface`, `text`, `mutedText`, `accent`, `onAccent`, and `track`, a control's unfilled part), `ui.PALETTE_LIGHT` and `ui.PALETTE_DARK` by default; `uiAppearance`, which picks the palette that `ui.palette()` gives a view to draw with; `uiFontFamily`, `uiFontWeight`, `uiFontFeatures` and `uiFontSize`, the family, weight, OpenType features and size text is set in where a component names none; `uiLocale`, a BCP 47 tag; `uiSafeInsets`, the edges of the viewport the system draws over; `uiReduceMotion`; and `uiClipboard`, the clipboard a copy puts its text on and a paste reads. A component reads them where it is built, so a subtree takes values of its own by being built under a `push`, and a list builds its rows under the context it was written in:
 
 ```sx
 push .{ uiAppearance = .dark } {
@@ -750,7 +785,7 @@ ui.textField(*find).onKey(ui.key(.down), next, repeats = true).onKey(ui.key(.ent
 
 `ui.command` is Command on a Mac and Control on the other systems, `ui.control` is Control on each, and `ui.key` is a key by its name or a sign by itself. `ui.key(.char('?'))` is the key that gives `?`, or Shift and `/`, as a US keyboard has it. A held key runs its handler once, and again for each repeat with `repeats = true`.
 
-A key goes from one to the next until one takes it: the shortcuts of the field or the button with the focus, the keys of the field itself, the boxes around it from the inside out, and then the other boxes of the page, wherever the focus is. A box with `.onTap` and a field have their shortcuts only while they have the focus. Where two boxes side by side have the same one, neither runs, and the key goes on to a box around both. While a field has the focus, a key that types goes to the field, so `j` can be a shortcut of the page and a letter in its search field. A key that a shortcut takes types nothing. Escape closes the top overlay where no view in it takes the key, and Tab moves the focus where none does.
+A key goes from one to the next until one takes it: the menu bar for a chord with Command, the shortcuts of the field or the button with the focus, the keys of the field itself, the menu bar for any other key, the boxes around it from the inside out, and then the other boxes of the page, wherever the focus is. A box with `.onTap` and a field have their shortcuts only while they have the focus. Where two boxes side by side have the same one, neither runs, and the key goes on to a box around both. While a field has the focus, a key that types goes to the field, so `j` can be a shortcut of the page and a letter in its search field. A key that a shortcut takes types nothing. Escape closes the top overlay where no view in it takes the key, and Tab moves the focus where none does.
 
 A `ui.Shortcut` is a value to keep and to compare, and JSON holds it as a text: `"cmd+shift+k"`, `"ctrl+pageup"`, `"cmd+,"`. An app keeps the ones its user can change in a struct of its own, and `.onKey` takes an optional, so null is a command without a shortcut:
 
@@ -782,7 +817,7 @@ A view of its own that takes keys is `ui.focusable(v, onKey = …)`, whose handl
 ui.sized(|room| if room.width < 600.0 then phone() else desktop())
 ```
 
-The function runs as the view is laid out, once a frame, in the context and under the key of the place it is written at, as a lazy list builds its rows. State in it lasts as state does: a `ui.useState` that both layouts reach keeps its value, and one that only the other layout reaches is gone. Along an axis where nothing bounds the view, as the height in a list or in a dialog, the room is `f32.inf`, and the view is as long as what the function builds. A row that settles on another width than it asked about first runs the function for both, and only the build that shows claims state and presents overlays.
+The function runs as the view is laid out, once a frame, in the context and under the key of the place it is written at, as a list builds its rows. State in it lasts as state does: a `ui.useState` that both layouts reach keeps its value, and one that only the other layout reaches is gone. Along an axis where nothing bounds the view, as the height in a scroll or in a dialog, the room is `f32.inf`, and the view is as long as what the function builds. A row that settles on another width than it asked about first runs the function for both, and only the build that shows claims state and presents overlays.
 
 **UI scaling text** — text whose size changes from frame to frame, as in a popup an animation scales, misses the glyph cache in each frame and rasterizes its glyphs again. A box with `.scalingText()` draws the text it holds from the glyph bitmaps of the nearest of 16 size steps to an octave, each bitmap scaled to the text's size, so the frames of the animation find their bitmaps cached. A bitmap is scaled by about 3% at most, so the box turns it on only while the size changes:
 
@@ -825,7 +860,7 @@ ui.selectable(ui.vstack(8.0) {
 });
 ```
 
-A mouse press puts both ends at the pointer, and a drag takes the focus end with it. A press under shift moves the focus end alone, and a second and a third click select the word and the paragraph under the pointer. A touch that holds still on a word for `ui.LONG_PRESS_NS` selects it, where no context region opens, and once it leaves the slop its moves take the focus end with them. A touch selection shows two handles in the look of the platform the build targets, `ui.nativeHandleShape()`, or in the `ui.HandleShape` that `ui.selectable(view, handles = .drop)` names. `.knob` is UIKit's look: a bar at each end with a knob over the start and under the end. `.drop` is Android's look: a drop under the line at each end, its square corner at the end and its round body away from the selected text, in either direction of the text. A drag on a handle moves its end. A press on a link, a button or another region declared over the area selects nothing. A tap that does not begin on a handle clears the selection, after its own handler ran. With nothing focused, `.copy` puts the selected text on `uiClipboard`, the texts joined by a line break, `.selectAll` selects all the texts of the area, and Escape clears the selection. `root.selection.offer()` is what a host's copy menu serves: a `SelectionOffer` with the frame of the selected text that shows, the frame of its handles, whether the menu shows now, and whether all the text is selected.
+A mouse press puts both ends at the pointer, and a drag takes the focus end with it. A press under shift moves the focus end alone, and a second and a third click select the word and the paragraph under the pointer. A touch that holds still on a word for `ui.LONG_PRESS_NS` selects it, where no context region opens, and once it leaves the slop its moves take the focus end with them. A touch selection shows two handles in the look of the platform the build targets, `ui.nativeHandleShape()`, or in the `ui.HandleShape` that `ui.selectable(view, handles = .drop)` names. `.knob` is UIKit's look: a bar at each end with a knob over the start and under the end. `.drop` is Android's look: a drop under the line at each end, its square corner at the end and its round body away from the selected text, in either direction of the text. A drag on a handle moves its end. A press on a link, a button or another region declared over the area selects nothing. A tap that does not begin on a handle clears the selection, after its own handler ran. With nothing focused, `.copy` puts the selected text on `uiClipboard`, the texts joined by a line break, `.selectAll` selects all the texts of the area, and Escape clears the selection. An end of a selection in a `ui.list` goes by the key of its row, so it stays with the row, also while that is not built. A copy has the text of every row between the ends, and `root.selection.read(|text| …)` hands an app that text once the frame drew. `root.selection.offer()` is what a host's copy menu serves: a `SelectionOffer` with the frame of the selected text that shows, the frame of its handles, whether the menu shows now, and whether all the text is selected.
 
 **UI text editor** — `ui.textEditor(*session)` is the view of a `TextInputSession` that holds lines. It wraps the text to its width and is as tall as its lines, between `minLines` and `maxLines` of them; lines taller than the editor scroll under its clip, and an edit or a move of the caret scrolls the caret into view. A placeholder shows while the session is empty.
 
@@ -888,7 +923,7 @@ Code that draws on a render context blurs with `rc.addBackdropBlur(frame, radius
 photo.fill(corner = 22).clip();
 ```
 
-Code that draws on a render context clips with `rc.pushClip(frame, radius)`, which cuts what is drawn until its `rc.popClip()`. A clip inside another cuts to both. A region for a tap, focus, scroll or pan declared inside a clip is bounded by the clip's `frame`, corners included.
+Code that draws on a render context clips with `rc.pushClip(frame, radius)`, which cuts what is drawn until its `rc.popClip()`. A clip inside another cuts to both. A region for a tap, focus, scroll or pan declared inside a clip is bounded by the clip's `frame`, corners included. What takes the focus in a `ui.scroll` is reached by Tab out of sight too.
 
 **UI masks** — a box with a `.mask(paint)` shows what it holds through the alpha of that paint laid over the box, as CSS's `mask-image` does: whole where the paint is opaque, gone where it is clear. The paint is a `Paint` as a fill takes, so a gradient from opaque to clear fades the content out along an edge, and a colour's alpha is one opacity for all of it. The fill of the box itself, its border and its shadows are not masked. Rows that fade out over the last fifth of their box:
 
@@ -981,6 +1016,41 @@ An overlay that takes input takes it from all that is under it, which a screen r
 ```sx
 push .{ uiOverlayLook = .{ surface = PAPER, shade = DIM, corner = 18.0 } } { page().dialog(*app.asking) { … } }
 ```
+
+**UI drawing** — `ui.draw(act)` is a view that a function draws by hand, each frame. It takes the room it is offered, or the size its box sets:
+
+```sx
+ui.draw(|g| {
+    g.through(*map.camera);
+    g.stroke(*edge, line, .{ width = 1.3 });
+    g.text("Parser", .{ x = 20, y = 8 }, 12, 600);
+    for n in map.nodes { g.view(node(n), n.frame); }
+}).moves(*map.camera).clip()
+```
+
+Coordinates start at the top left corner of the view, and `g.size` is its size. `g.fill` and `g.stroke` draw a `ui.Path`, `g.text` a line of text, and `g.view` places a view in a frame: its taps, its keys, its focus and its spoken name work where it shows. `g.translate`, `g.scale` and `g.rotate` change the coordinates of what is drawn after. Under a turn a text and a view stand upright. The function runs in the context and under the key of the place where it is written, so state in it lasts as state there does.
+
+`g.through(camera)` shows what is drawn after as a `ui.Camera` sees it: from its `origin`, `zoom` times as large. Text, strokes, views, their corners and their shadows scale, and the border of a box keeps its width. `camera.zoomAt(point, to)` keeps what shows at the point in its place, between `camera.least` and `camera.most`; `camera.move(by)` moves the drawing, and `camera.under(point)` is the point of the drawing that shows there. With `.moves(*camera)` the user moves it: a drag and a trackpad move it, a pinch and the wheel zoom it at the pointer. A view in the drawing that answers a drag or a scroll takes it first.
+
+**UI menu bar** — a page builds the menu bar of a Mac app with its views, in each frame, so its items are named, on and checked as the app is:
+
+```sx
+ui.menuBar() {
+    ui.appMenu() { ui.menuItem("Settings…", open_settings, key = ui.command(',')); };
+    ui.menu("File") {
+        ui.menuItem("New canvas", new_canvas, key = ui.command('n'));
+        ui.menu("Open recent") { for c in recent { ui.menuItem(c.name, ||_{ c } { open(c); }); } };
+        ui.divider();
+        ui.standardItem(.close);
+    };
+    ui.standardMenu(.edit);
+    ui.standardMenu(.window);
+}
+```
+
+The first menu is that of the app, with About, Hide and Quit, and `ui.appMenu` adds to it. `ui.standardItem` is an item that the system runs: Undo, Redo, Cut, Copy, Paste and Select All go to the field that has the focus, or to the web page that has the keyboard, and Quit ends the loop of the app as `.quit` does. An item runs once for a click, for its shortcut and for VoiceOver. The bar has a chord with Command before the page, which does not get it as a key too; an item that is off leaves it to the page. A shortcut without Command comes after the control that has the focus. An icon of an item shows only in a menu that SX draws.
+
+A Mac alone shows the bar. On the other systems `Platform.showMenuBar` raises `Unsupported`, nothing shows, and the items run by their shortcuts. An app with a loop of its own hands `root.snapshot.menuBar` to `Platform.showMenuBar` after each frame; `ui.Host` does it.
 
 **UI drag and drop** — `.draggable(items)` makes a view a drag source that carries `ui.DropItem`s (`.text`, `.url`, `.file`), and `.onDrop(act)` makes a view a drop target, whose closure gets a `ui.Drop`: the point where it lands and the items:
 
