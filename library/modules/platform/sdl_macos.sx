@@ -83,29 +83,6 @@ NSWorkspace :: @ObjcClass("NSWorkspace", extends = NSObject) @extern() {
     notificationCenter :: (self: *Self) -> *NSNotificationCenter;
 }
 
-NSScreen :: @ObjcClass("NSScreen", extends = NSObject) @extern() {
-    // In seconds; of a display with a variable rate the shortest.
-    minimumRefreshInterval :: (self: *Self) -> f64;
-    // When the display last showed something new, in seconds since the system started.
-    lastDisplayUpdateTimestamp :: (self: *Self) -> f64;
-}
-
-NSWindow :: @ObjcClass("NSWindow", extends = NSObject) @extern() {
-    contentView  :: (self: *Self) -> *NSView;
-    // Nil while no display shows the window.
-    screen       :: (self: *Self) -> ?*NSScreen;
-    styleMask    :: (self: *Self) -> u64;
-    setStyleMask :: (self: *Self, mask: u64);
-    setTitlebarAppearsTransparent :: (self: *Self, transparent: BOOL);
-    setTitleVisibility   :: (self: *Self, visibility: i64);
-    // Nil where the window's style has no such button.
-    standardWindowButton :: (self: *Self, button: u64) -> ?*NSView;
-    setMovable   :: (self: *Self, movable: BOOL);
-    // What has the keyboard: a view, or the window itself while none has it.
-    firstResponder     :: (self: *Self) -> *NSObject;
-    makeFirstResponder :: (self: *Self, responder: *NSObject) -> BOOL;
-}
-
 // NSWindowStyleMask.
 NS_WINDOW_STYLE_FULL_SIZE_CONTENT_VIEW :u64: 1 << 15;
 
@@ -301,6 +278,29 @@ private sdlMacShowsContent :: (event: *NSEvent, content: *NSView) -> bool {
     top == content
 }
 
+// The content that names the element with the keyboard to VoiceOver, from the first
+// frame that publishes to the platform's end.
+private gSdlMacContent : ?*SdlMacContent = null;
+
+// The class that `object` was made of. While something observes the object, its class
+// is one that stands in front of that.
+private sdlMacOwnClass :: (object: *void) -> *void {
+    ask := @reinterpret((*void, *void) -> *void @abi(.c), objc_msgSend);
+    ask(object, sel_registerName("class".ptr))
+}
+
+// VoiceOver asks the window for the element that has the keyboard, and AppKit knows
+// none but views. A web view with the keyboard answers for itself.
+private sdlMacFocusedElement :: (self: *void, cmd: *void) -> *void @abi(.c) {
+    if content := gSdlMacContent {
+        if voice := content.voice {
+            if e := voice.withFocus() { return e; }
+        }
+    }
+    sup := ObjcSuper{ receiver = self, superClass = class_getSuperclass(sdlMacOwnClass(self)) };
+    objc_msgSendSuper(*sup, cmd)
+}
+
 // What the content of a window has beside SDL's: the elements VoiceOver reads,
 // from the first frame that publishes, the web views over it, and dictation.
 // It stays where it is from then on, as `voice` points to `web`.
@@ -319,8 +319,12 @@ SdlMacContent :: struct {
     }
 
     reader :: (self: *SdlMacContent, window: *void, events: *List(PlatformEvent)) -> *MacVoiceOver {
-        voice := self.voice ?? mem.make(events.allocator, MacVoiceOver.init(sdlMacWindow(window).contentView(), *self.web, events));
+        if voice := self.voice { return voice; }
+        voice := mem.make(events.allocator, MacVoiceOver.init(sdlMacWindow(window).contentView(), *self.web, events));
         self.voice = voice;
+        gSdlMacContent = self;
+        class_addMethod(sdlMacOwnClass(sdlMacWindow(window)), sel_registerName("accessibilityFocusedUIElement".ptr),
+            @reinterpret(*void, sdlMacFocusedElement), "@@:".ptr);
         voice
     }
 
@@ -334,42 +338,22 @@ SdlMacContent :: struct {
         if nsWindow.firstResponder() == nsWindow { self.takeKeyboard(window); }
     }
 
-    // Whether a web view has the keyboard, as the one that the user pressed
-    // does. SDL reports the keys that the web view takes too.
-    webHasKeyboard :: (self: *SdlMacContent, window: *void) -> bool {
-        if self.web.slots.len == 0 { return false; }
-        first := sdlMacWindow(window).firstResponder();
-        first.isKindOfClass(NSView.class()) != 0 and self.web.holds(first as *NSView)
-    }
+    // SDL reports the keys that a web view takes too.
+    webHasKeyboard :: (self: *SdlMacContent, window: *void) -> bool =>
+        self.web.slots.len > 0 and self.web.hasKeyboard(sdlMacWindow(window).contentView());
 
-    // The keyboard goes back to the app from a web view: to the view that SDL
-    // takes text through while the user types text, and else to the window.
-    takeKeyboard :: (self: *SdlMacContent, window: *void) {
-        nsWindow := sdlMacWindow(window);
-        keys : *NSObject = nsWindow;
-        if view := self.typingView(window) { keys = view; }
-        if nsWindow.firstResponder() != keys { nsWindow.makeFirstResponder(keys); }
-    }
-
-    // The view that SDL takes text through while the user types.
-    typingView :: (self: *SdlMacContent, window: *void) -> ?*NSView {
-        views := sdlMacWindow(window).contentView().subviews();
-        for k in 0..views.count() as i64 {
-            view := views.objectAtIndex(k as u64) as *NSView;
-            if view.respondsToSelector(sel_registerName("insertText:replacementRange:".ptr)) != 0 { return view; }
-        }
-        null
-    }
+    takeKeyboard :: (self: *SdlMacContent, window: *void) { self.web.yieldKeyboard(sdlMacWindow(window).contentView()); }
 
     // The input method gives up the word that it composes.
     dropWord :: (self: *SdlMacContent, window: *void) {
-        found := self.typingView(window) ?? return;
+        found := macTypingView(sdlMacWindow(window).contentView()) ?? return;
         view := found as *void as *NSTextInputClient;
         if input := view.inputContext() { input.discardMarkedText(); }
         view.unmarkText();
     }
 
     deinit :: (self: *SdlMacContent) {
+        gSdlMacContent = null;
         self.speech.deinit();
         if voice := self.voice {
             voice.deinit();
