@@ -3,7 +3,7 @@
 # (tests/typing_app.sx): with Gboard on the screen, whose suggestions and swiped
 # words change the text, and whose return key breaks the line; and with a
 # hardware keyboard, whose Return sends. Gboard can type a letter in the other
-# case.
+# case, and some versions compose each word, which the page logs in braces.
 #
 # Usage:
 #   export SX_BIN=/path/to/sx
@@ -145,7 +145,7 @@ keys CTRL_LEFT Y
 keys ENTER
 keys X
 
-device logcat -d -v raw -s sxtyping | tr -d '\r' >"$WORK/lines"
+device logcat -d -v raw -s sxtyping | tr -d '\r{}' >"$WORK/lines"
 WANT='| | T|
 | | Te|
 | | Teh|
