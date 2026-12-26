@@ -1009,6 +1009,13 @@ TouchEvent :: struct {
     y: f32;
 }
 
+// What the UI thread hands the render thread of the touches, in the order it
+// came: what a pointer did, or that their view went, and when.
+AndroidTouch :: enum {
+    pointer: TouchEvent;
+    viewGone: i64;
+}
+
 // A pointer that is down, and where it was last drained, in points.
 AndroidContact :: struct {
     pointer: i32;
@@ -1277,11 +1284,11 @@ AndroidPlatform :: struct {
 
     events: List(PlatformEvent) = .{};
 
-    // Touch queue: the UI thread appends through sxAndroidPushMotionEvent,
-    // and the render thread drains it through sxAndroidDrainTouches. The
-    // canonical libc mutex storage is oversized for bionic's
-    // pthread_mutex_t, and a zeroed one is PTHREAD_MUTEX_INITIALIZER.
-    touches:              List(TouchEvent) = .{};
+    // Touch queue: the UI thread appends through sxAndroidPushMotionEvent and
+    // sxAndroidEndTouches, and the render thread drains it through
+    // sxAndroidDrainTouches. The canonical libc mutex storage is oversized for
+    // bionic's pthread_mutex_t, and a zeroed one is PTHREAD_MUTEX_INITIALIZER.
+    touches:              List(AndroidTouch) = .{};
     touchMutex:           c.MutexBuf = .{};
     // The render thread's own: the pointers that are down, from which a
     // move's delta is measured.
@@ -2016,13 +2023,22 @@ sxAndroidPushMotionEvent :: (plat: *AndroidPlatform, e: *MotionEvent) {
     c.pthread_mutex_lock(*plat.touchMutex);
     if phase == .down or phase == .up {
         i := e.getActionIndex();
-        plat.touches.append(.{ phase = phase, pointer = e.getPointerId(i), timeNs = timeNs, x = e.getX(i), y = e.getY(i) });
+        plat.touches.append(.pointer(.{ phase = phase, pointer = e.getPointerId(i), timeNs = timeNs, x = e.getX(i), y = e.getY(i) }));
     } else {
         for n in 0..e.getPointerCount() {
             i := n as i32;
-            plat.touches.append(.{ phase = phase, pointer = e.getPointerId(i), timeNs = timeNs, x = e.getX(i), y = e.getY(i) });
+            plat.touches.append(.pointer(.{ phase = phase, pointer = e.getPointerId(i), timeNs = timeNs, x = e.getX(i), y = e.getY(i) }));
         }
     }
+    c.pthread_mutex_unlock(*plat.touchMutex);
+    sxAndroidStir(plat);
+}
+
+// UI thread: the view of the touches went. Android sends it neither the lift
+// nor the cancel of a touch that is down.
+private sxAndroidEndTouches :: (plat: *AndroidPlatform) {
+    c.pthread_mutex_lock(*plat.touchMutex);
+    plat.touches.append(.viewGone(time.monoNs()));
     c.pthread_mutex_unlock(*plat.touchMutex);
     sxAndroidStir(plat);
 }
@@ -2037,8 +2053,9 @@ sxAndroidTouchPhase :: (action: i32) -> ?AndroidTouchPhase {
     null
 }
 
-// Render thread: each queued pointer becomes a pointer event. Coords come
-// in as physical pixels; divide by dpiScale so hit testing matches the
+// Render thread: each queued pointer becomes a pointer event, and each one
+// that is down as the view goes is cancelled where it was. Coords come in as
+// physical pixels; divide by dpiScale so hit testing matches the
 // logical-coord frames. A touch closes the text toolbar as it goes down, and
 // one that holds still and lifts is a long press.
 sxAndroidDrainTouches :: (plat: *AndroidPlatform, out: *List(PlatformEvent)) {
@@ -2046,35 +2063,13 @@ sxAndroidDrainTouches :: (plat: *AndroidPlatform, out: *List(PlatformEvent)) {
     inv : f32 = if scale > 0.0 then 1.0 / scale else 1.0;
     c.pthread_mutex_lock(*plat.touchMutex);
     now := time.monoNs();
-    for t in plat.touches {
-        pos := Point{ x = t.x * inv, y = t.y * inv };
-        pe := PointerEvent{
-            header = .{ timeNs = t.timeNs },
-            pointer = .{ value = t.pointer as u64 },
-            kind = .touch,
-            position = pos,
-        };
-        contact := sxAndroidContact(plat, t.pointer);
-        sxAndroidFollowPress(plat, t.phase, t.pointer, pos, t.timeNs);
-        match t.phase {
-            case .down: {
-                if at := contact { plat.contacts.items[at].at = pos; } else { plat.contacts.append(.{ pointer = t.pointer, at = pos }); }
-                out.append(.input(.pointerDown(pe)));
-            }
-            case .move: {
-                if at := contact {
-                    pe.delta = pos.sub(plat.contacts.items[at].at);
-                    plat.contacts.items[at].at = pos;
-                }
-                out.append(.input(.pointerMove(pe)));
-            }
-            case .up: {
-                if at := contact { plat.contacts.swapRemove(at); }
-                out.append(.input(.pointerUp(pe)));
-            }
-            case .cancel: {
-                if at := contact { plat.contacts.swapRemove(at); }
-                out.append(.input(.pointerCancel(pe)));
+    for touch in plat.touches {
+        match touch {
+            case .pointer: |t| sxAndroidTakeTouch(plat, t, Point{ x = t.x * inv, y = t.y * inv }, out);
+            case .viewGone: |timeNs| {
+                for held in plat.contacts { out.append(.input(.pointerCancel(sxAndroidPointer(held.pointer, held.at, timeNs)))); }
+                plat.contacts.len = 0;
+                plat.press = null;
             }
         }
     }
@@ -2082,6 +2077,43 @@ sxAndroidDrainTouches :: (plat: *AndroidPlatform, out: *List(PlatformEvent)) {
     c.pthread_mutex_unlock(*plat.touchMutex);
     if p := plat.press {
         if !p.held and now - p.downNs >= ANDROID_LONG_PRESS_NS { plat.press = AndroidPress{ pointer = p.pointer, at = p.at, downNs = p.downNs, held = true }; }
+    }
+}
+
+private sxAndroidPointer :: (pointer: i32, at: Point, timeNs: i64) -> PointerEvent {
+    PointerEvent{
+        header = .{ timeNs = timeNs },
+        pointer = .{ value = pointer as u64 },
+        kind = .touch,
+        position = at,
+    }
+}
+
+// Render thread: what one pointer did at `pos`, in points.
+private sxAndroidTakeTouch :: (plat: *AndroidPlatform, t: TouchEvent, pos: Point, out: *List(PlatformEvent)) {
+    pe := sxAndroidPointer(t.pointer, pos, t.timeNs);
+    contact := sxAndroidContact(plat, t.pointer);
+    sxAndroidFollowPress(plat, t.phase, t.pointer, pos, t.timeNs);
+    match t.phase {
+        case .down: {
+            if at := contact { plat.contacts.items[at].at = pos; } else { plat.contacts.append(.{ pointer = t.pointer, at = pos }); }
+            out.append(.input(.pointerDown(pe)));
+        }
+        case .move: {
+            if at := contact {
+                pe.delta = pos.sub(plat.contacts.items[at].at);
+                plat.contacts.items[at].at = pos;
+            }
+            out.append(.input(.pointerMove(pe)));
+        }
+        case .up: {
+            if at := contact { plat.contacts.swapRemove(at); }
+            out.append(.input(.pointerUp(pe)));
+        }
+        case .cancel: {
+            if at := contact { plat.contacts.swapRemove(at); }
+            out.append(.input(.pointerCancel(pe)));
+        }
     }
 }
 
@@ -2135,16 +2167,16 @@ sxAndroidContact :: (plat: *AndroidPlatform, pointer: i32) -> ?i64 {
 // The first call, before the render thread starts, makes the eventfd the
 // render thread wakes the looper through; a later one, from an Activity
 // Android made again, attaches its view in place of the last, whose
-// references go, as does the field autofill was told the last one entered.
-// The view takes the window's first focus, so the keyboard stays down until
-// a field asks for it. Out of touch mode Android lays its default focus
-// highlight over a focused view, in the window above the surface, so from
-// API 26 the view draws none. The decor stops fitting the window and the
-// window resizes for the IME, so the surface keeps its size and the system
-// bars and the keyboard reach the view as insets. From API 26 the view is
-// important for autofill, which reaches the fields it draws as virtual
-// children. The first call also takes the system clipboard from the
-// application context, which outlives each Activity.
+// references go, as does the field autofill was told the last one entered,
+// and whose touches end. The view takes the window's first focus, so the
+// keyboard stays down until a field asks for it. Out of touch mode Android
+// lays its default focus highlight over a focused view, in the window above
+// the surface, so from API 26 the view draws none. The decor stops fitting
+// the window and the window resizes for the IME, so the surface keeps its
+// size and the system bars and the keyboard reach the view as insets. From
+// API 26 the view is important for autofill, which reaches the fields it
+// draws as virtual children. The first call also takes the system clipboard
+// from the application context, which outlives each Activity.
 sxAndroidAttachTextInput :: (plat: *AndroidPlatform, env: *void, activity: *ActivityClass, view: *JView) {
     push .{ jni = env } {
         sdk := jniStaticIntField(env, "android/os/Build$VERSION", "SDK_INT");
@@ -2167,6 +2199,7 @@ sxAndroidAttachTextInput :: (plat: *AndroidPlatform, env: *void, activity: *Acti
             jniDeleteGlobalRef(env, last.inputMethods);
             if manager := last.autofill { jniDeleteGlobalRef(env, manager); }
             plat.autofillEntered = null;
+            sxAndroidEndTouches(plat);
         }
         if plat.clipboard == null {
             app := activity.getApplicationContext();
