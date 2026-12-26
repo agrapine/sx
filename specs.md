@@ -7379,6 +7379,9 @@ The `--target` flag accepts shorthand aliases for common targets:
 
 Full triples are also accepted and passed through as-is.
 
+The architecture of a Windows triple is `x86_64` or `aarch64`. A 32-bit triple
+is an unsupported target, on Windows as on Linux.
+
 A `*-none` target is a bare-metal EL1 kernel (`@host.os == .none`). A `*-sox`
 target is an EL0 program on sox (`@host.os == .sox`). The two have the same
 LLVM triple, and neither has the error-trace runtime. Neither runs a CPU probe:
@@ -7518,26 +7521,27 @@ extern call at compile time goes through the host-FFI dispatch in
 [src/ir/host_ffi.zig](src/ir/host_ffi.zig) (a `dlsym(RTLD_DEFAULT)` +
 arity-switched cdecl trampoline).
 
-[library/modules/std/fs.sx](library/modules/std/fs.sx) (POSIX backend):
+[library/modules/std/fs.sx](library/modules/std/fs.sx) works on POSIX systems
+and on 64-bit Windows. A path is UTF-8 on each of them:
 
 | Function | Purpose |
 |----------|---------|
-| `fs.openFile(path, mode) -> ?fs.File` | open a handle |
-| `fs.readFile(path) -> ?string` | one-shot slurp |
-| `fs.writeFile(path, data) -> bool` | create / truncate / write |
-| `fs.appendFile(path, data) -> bool` | append |
-| `fs.copyFile(src, dst) -> bool` | byte copy (streamed through 64 KB buffer) |
-| `fs.deleteFile(path) -> bool` | `unlink` |
-| `fs.deleteDir(path) -> bool` | `rmdir` (empty only) |
-| `fs.createDir(path) -> bool` / `fs.createDirAll(path) -> bool` | `mkdir` / `mkdir -p` |
-| `fs.move(old, new) -> bool` | `rename` |
-| `fs.setMode(path, mode) -> bool` | `chmod` |
-| `fs.exists(path) -> bool` | `access(F_OK)` |
+| `fs.openFile(path, mode) -> (fs.File, !OpErr)` | open a handle |
+| `fs.readFile(path) -> (string, !OpErr)` | the whole content |
+| `fs.writeFile(path, data) -> !OpErr` | create / truncate / write |
+| `fs.appendFile(path, data) -> !OpErr` | append |
+| `fs.copyFile(src, dst) -> !OpErr` | the bytes of `src` in `dst`, which it creates or truncates |
+| `fs.deleteFile(path) -> !OpErr` | remove a file |
+| `fs.deleteDir(path) -> !OpErr` | remove an empty directory |
+| `fs.createDir(path) -> !OpErr` / `fs.createDirAll(path) -> !OpErr` | one directory / each missing directory of the path |
+| `fs.move(old, new) -> !OpErr` | rename |
+| `fs.setMode(path, mode) -> !OpErr` | the permission bits. Windows keeps one of them: a mode with no write bit is a read-only file |
+| `fs.exists(path) -> (bool, !OpErr.Canceled)` | false where the path names nothing |
 | `fs.basename(p) -> string` / `fs.dirname(p) -> string` | text-only path split |
-| `fs.realPath(path) -> ?string` | `realpath`: absolute, with `.`, `..` and symlinks resolved (null if it does not resolve) |
-| `fs.listDir(path) -> ?[]string` | `readdir`: the names of a directory's entries without `.` and `..` (null if it cannot be listed) |
-| `fs.symlink(target, path) -> !fs.LinkErr` | `symlink`: a link at `path` holding `target` as given |
-| `fs.readLink(path) -> (string, !fs.LinkErr)` | `readlink`: the target a link holds, as stored |
+| `fs.realPath(path) -> (string, !OpErr)` | absolute, with `.`, `..` and symlinks resolved |
+| `fs.listDir(path) -> ([]string, !OpErr)` | the names of a directory's entries without `.` and `..` |
+| `fs.symlink(target, path) -> !OpErr` | a link at `path` holding `target` as given |
+| `fs.readLink(path) -> (string, !OpErr)` | the target a link holds, as stored |
 
 `fs.File` is a small value-typed handle: `handle: ?i64`, null when the file
 is closed, with methods `isOpen / open / close / read / write / seekTo`. `open`
@@ -7546,17 +7550,18 @@ gives the handle of an open file and raises `InvalidArgument` for a closed one.
 `fs.cwd()` is `Dir{}`, and its `close` closes nothing. The directory slots of
 `Io` take the `?i64` of a `Dir`, and the POSIX code gives AT_FDCWD for null.
 
-[library/modules/std/process.sx](library/modules/std/process.sx) (POSIX backend):
+[library/modules/std/process.sx](library/modules/std/process.sx):
 
 | Function | Purpose |
 |----------|---------|
-| `process.run(cmd: string) -> ?process.ProcessResult` | `popen` shell command, capture stdout + exit |
-| `process.env(name: string) -> ?string` | `getenv` (null if unset) |
-| `process.findExecutable(name) -> ?string` | `command -v <name>` via shell |
+| `process.run(cmd: string) -> (process.ProcessResult, !ProcErr)` | runs `cmd` in `/bin/sh`, or in `cmd.exe` on Windows, and captures stdout + exit |
+| `process.env(name: string) -> ?string` | the value of the variable, null if unset. On Windows it is UTF-8 |
+| `process.findExecutable(name) -> (string, !OpErr)` | the first directory of `PATH` that holds `name`. Windows adds `.exe` to a name with no extension |
 
-Every path, command and name is a `string`. A returned `string`
-(`fs.readFile`, `stdout`) is the caller's to free, as are the slice
-`fs.listDir` returns and each name in it; nothing else is.
+Every path, command and name is a `string`. A returned `string` is the
+caller's to free, but the ones of `fs.basename` and `fs.dirname`, which borrow
+from the path. The slice `fs.listDir` returns and each name in it are the
+caller's too.
 
 `process.ProcessResult` is `{ exitCode: i32, stdout: string }`. The post-link
 bundler invokes `codesign`, `plutil`, `security`, `aapt2`, `javac`,
