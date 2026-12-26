@@ -104,7 +104,8 @@ a `symbol` included. An inner `svg` and a `symbol` have the place, the size, the
 - `fill` and `stroke`: a hex colour, `rgb()`, a basic colour name, `none`, `currentColor` or
   the `url(#…)` of a `linearGradient` or a `radialGradient`
 - `color`, which `currentColor` takes
-- `clip-path`: the `url(#…)` of a `clipPath`, and `clip-rule` in it
+- `clip-path`: the `url(#…)` of a `clipPath`, on any element but an `svg` or a `symbol`,
+  and `clip-rule` in it
 - `display`, `visibility` and `overflow`
 - `fill-opacity`, `stroke-opacity` and `opacity`
 - `fill-rule`
@@ -115,7 +116,9 @@ Path data takes every command, arcs included.
 
 `icon.leftOut` names the first thing that the text has and the paths do not show,
 such as `a mask`. It is null for an icon that they show whole. A property that is
-not read and that can change the image counts, as does a value that is not read.
+not read and that can change the image counts, as does a value that is not read
+and markup that is not XML. [The icon of a Windows package](starting-an-app.md#a-package-for-windows)
+has the whole list.
 
 An `SvgIcon` keeps the allocator of the parse, and `icon.deinit()` frees the
 icon through it. `icon.draw(dc, frame, color)` draws the view box fitted into

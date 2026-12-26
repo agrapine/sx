@@ -395,16 +395,34 @@ the app.
     `parseSvg` does not read and that can change the image, such as `background` or
     `border-radius`
   - a value that `parseSvg` does not read, such as `hsl()`, `calc()`, a length in
-    `em` or an XML entity
+    `em`, an opacity with a unit or a `preserveAspectRatio` of only `xMin`
+  - a negative size or a negative `stroke-miterlimit`
+  - markup that is not XML, an XML entity that stands for more than a character, a
+    DOCTYPE with an `ATTLIST`, a prefix on the names of the elements, or an `href`
+    with a prefix other than `xlink`
   - `systemLanguage` or `requiredExtensions`
   - an opacity below 1 on what has more than one fill or stroke
-  - a gradient that repeats, has a focus or mixes in linear colours
-  - a clip path in the units of what it clips, of a CSS shape or of the outer `svg`
-  - a gradient or a clip path that is in a hidden element
+  - a gradient that repeats, has a focus, mixes in linear colours or has a
+    `gradientTransform` that makes it flat
+  - a gradient with a colour beside it, as in `url(#a) red`, that paints nothing
+  - a gradient in the units of the box of a path that ends in a move or has a part
+    of no length
+  - a clip path in the units of what it clips, of a CSS shape, of the outer `svg`,
+    of an inner `svg` or of a `symbol`
+  - a gradient or a clip path that is in a hidden element, or in one that is not a
+    group, a `defs` or another container
+  - a clip path with a length in percent or a `use`, in a `symbol` or an inner
+    `svg`
+  - a gradient with a length in percent of the view, which a `symbol` or an inner
+    `svg` holds or uses
+  - a stroke with a length in percent around a `symbol` or an inner `svg`
   - a stroke under an uneven scale, or edges that are not smooth
-  - an outer `svg` that a transform moves, or whose `width` and `height` have
-    another shape than its `viewBox`. One that a transform turns, flips or scales
-    does so about its centre.
+  - a dash of no length with round or square ends, or dashes with a `pathLength`
+  - a `refX` or a `refY` on a `symbol`, a `use` of an `svg` that has a `transform`,
+    or references more than 8 deep
+  - an outer `svg` that is hidden or has no area, that a transform moves, or whose
+    `width` and `height` have another shape than its `viewBox`. One that a
+    transform turns, flips or scales does so about its centre.
 - `counter.exe` has the icon, the version and a manifest, which gives the app the
   pixels of each display. It opens no console.
 - The version starts with up to three numbers, no higher than 255.255.65535. The

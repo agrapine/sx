@@ -117,8 +117,13 @@ private SvgRamp :: @OpenVariant(Paint) {
 private Source :: enum {
     current;
     color: Color;
-    // The id of a gradient.
-    gradient: string;
+    gradient: GradientSource;
+}
+
+private GradientSource :: struct {
+    id: string;
+    // Whether a colour stands beside it, for where the gradient paints nothing.
+    otherwise: bool = false;
 }
 
 // What a shape takes from the elements around it.
@@ -146,6 +151,11 @@ private Inherited :: struct {
     clipping: bool = false;
     // What a length in percent is a part of.
     view: Size = Size.zero();
+    // Whether that is the view of a `symbol` or of an inner `svg`.
+    inner: bool = false;
+    // Whether the stroke has a length in percent, which goes by the view of the
+    // shape and not by that of the element that gives it.
+    strokeByView: bool = false;
 }
 
 // An element whose end tag has not come. Its shapes start at `from`.
@@ -154,6 +164,48 @@ private Open :: struct {
     from: i64;
     // Whether it has an opacity of its own.
     faded: bool;
+}
+
+// The box of a shape before its transforms, which a gradient can run across.
+private Box :: struct {
+    frame: Frame = Frame.zero();
+    // Whether the browsers agree on it. They do not on what a contour of one
+    // point adds.
+    sure: bool = true;
+
+    hasArea :: (self: *Box) -> bool => self.frame.size.width > 0.0 and self.frame.size.height > 0.0;
+}
+
+// Whether `p` has a contour whose points are all at one place.
+private hasPointContour :: (p: *Path) -> bool {
+    at := 0;
+    start := Point{ x = 0.0, y = 0.0 };
+    // Whether the contour has a segment, and whether it leaves its start.
+    drawn := false;
+    leaves := false;
+    for verb in p.verbs.items {
+        if verb == .move {
+            if drawn and !leaves { return true; }
+            start = p.points.items[at];
+            drawn = false;
+            leaves = false;
+            at += 1;
+            continue;
+        }
+        drawn = true;
+        n := match verb { case .line: 1; case .quad: 2; case .cubic: 3; else: 0; };
+        for q in p.points.items[at..at + n] { leaves = leaves or q.x != start.x or q.y != start.y; }
+        at += n;
+    }
+    drawn and !leaves
+}
+
+// What a `clipPath` or a gradient takes from the elements around it.
+private Around :: struct {
+    rule: FillRule = .nonZero;
+    hidden: bool = false;
+    // Whether it is in a `symbol` or in an inner `svg`.
+    inner: bool = false;
 }
 
 // The icon `text` holds; null where it holds no `svg` element.
@@ -213,7 +265,10 @@ private Reader :: struct {
                 if !tag.closed { stack.append(.{ here = base, from = shapes.len, faded = false }); }
                 continue;
             }
-            if root { self.takeSize(attrs); }
+            if root {
+                self.takeSize(attrs);
+                if isHidden(attrs) { self.leaveOut("an outer svg that is hidden"); }
+            }
             foreign := !root and (attr(attrs, "xmlns") ?? SVG_NAMESPACE) != SVG_NAMESPACE;
             parent := if stack.len > 0 then stack.items[stack.len - 1].here else base;
             // A `clipPath` takes shapes alone, and no group of them.
@@ -225,7 +280,8 @@ private Reader :: struct {
             }
             if root { parent.view = self.viewBox.size; }
             self.check(attrs, root);
-            open := Open{ here = self.inherit(parent, attrs, root), from = shapes.len, faded = false };
+            moved := if tag.name == "use" then Affine.translation(numAttr(attrs, "x", parent.view.width), numAttr(attrs, "y", parent.view.height)) else Affine{};
+            open := Open{ here = self.inherit(parent, attrs, root, moved = moved), from = shapes.len, faded = false };
             open.faded = open.here.opacity < parent.opacity;
             if tag.name == "svg" {
                 if !root { open.here = self.viewport(attrs, "", open.here); }
@@ -270,9 +326,12 @@ private Reader :: struct {
         h := length(attr(use, "height") ?? "", view.height) ?? (length(attr(attrs, "height") ?? "", view.height) ?? view.height);
         inner := here;
         inner.view = .{ width = w, height = h };
+        inner.inner = true;
+        if here.strokeByView { self.leaveOut("a stroke in percent around another view"); }
+        if !sameWord(property(attrs, "clip-path") ?? "none", "none") { self.leaveOut("a clip path of a symbol or an inner svg"); }
         if attr(attrs, "refX") != null or attr(attrs, "refY") != null { self.leaveOut("a symbol with a reference point"); }
-        overflow := self.choice(property(attrs, "overflow") ?? "hidden", .["hidden", "scroll", "visible", "auto"]) ?? 0;
-        if overflow < 2 {
+        overflow := self.choice(property(attrs, "overflow") ?? "hidden", .["hidden", "scroll", "auto", "visible"]) ?? 0;
+        if overflow < 3 {
             edge := Path.init();
             if w > 0.0 and h > 0.0 { rectPath(*edge, here.transform, x, y, w, h); }
             clip := SvgClip{ within = here.clip };
@@ -285,15 +344,15 @@ private Reader :: struct {
             inner.view = box.size;
             sx := w / box.size.width;
             sy := h / box.size.height;
-            fit := attr(attrs, "preserveAspectRatio") ?? "";
-            has :: (s: string, part: string) -> bool => indexFrom(s, 0, part) != null;
-            if !has(fit, "none") {
-                sx = if has(fit, "slice") then math.max(sx, sy) else math.min(sx, sy);
+            fit := fitOf(attr(attrs, "preserveAspectRatio") ?? "xMidYMid") ?? {
+                self.leaveOut("a preserveAspectRatio that is not read");
+                Fit{}
+            };
+            if !fit.stretched {
+                sx = if fit.slice then math.max(sx, sy) else math.min(sx, sy);
                 sy = sx;
             }
-            alongX : f32 = if has(fit, "xMin") then 0.0 else if has(fit, "xMax") then 1.0 else 0.5;
-            alongY : f32 = if has(fit, "YMin") then 0.0 else if has(fit, "YMax") then 1.0 else 0.5;
-            toHere = Affine{ a = sx, d = sy, tx = (w - box.size.width * sx) * alongX - box.origin.x * sx, ty = (h - box.size.height * sy) * alongY - box.origin.y * sy }.then(toHere);
+            toHere = Affine{ a = sx, d = sy, tx = (w - box.size.width * sx) * fit.x - box.origin.x * sx, ty = (h - box.size.height * sy) * fit.y - box.origin.y * sy }.then(toHere);
         }
         inner.transform = toHere.then(here.transform);
         inner
@@ -334,6 +393,7 @@ private Reader :: struct {
         whole :: (value: string) -> ?f32 => if indexFrom(value, 0, "%") != null then null else length(value, 0.0);
         w := whole(attr(attrs, "width") ?? "");
         h := whole(attr(attrs, "height") ?? "");
+        if (w ?? 1.0) <= 0.0 or (h ?? 1.0) <= 0.0 { self.leaveOut("an outer svg with no area"); }
         vb := Frame.make(0.0, 0.0, w ?? 0.0, h ?? 0.0);
         if own := self.viewBoxOf(attrs) {
             vb = own;
@@ -357,8 +417,12 @@ private Reader :: struct {
     appendShape :: (self: *Reader, name: string, attrs: string, here: Inherited, shapes: *List(SvgShape)) {
         self.checkLengths(attrs);
         p := Path.init();
+        box := Box{};
         if name == "path" {
             if !pathData(attr(attrs, "d") ?? "", .{}, *p) { self.leaveOut("path data that is not read"); }
+            pointless := hasPointContour(*p);
+            box.sure = !pointless and (p.verbs.len == 0 or p.verbs.items[p.verbs.len - 1] != .move);
+            if pointless and here.dash.len > 0 and here.cap != .butt { self.leaveOut("a dash of no length"); }
             p.reset();
         }
         if points := attr(attrs, "points") {
@@ -377,8 +441,8 @@ private Reader :: struct {
         flat := Path.init();
         defer flat.deinit();
         shapePath(name, attrs, here.view, .{}, *flat);
-        box := flat.bounds() ?? Frame.zero();
-        hasArea := name != "line" and box.size.width > 0.0 and box.size.height > 0.0;
+        box.frame = flat.bounds() ?? Frame.zero();
+        hasArea := name != "line" and box.hasArea();
         if here.stroke != null and here.width > 0.0 and !here.transform.isEven() { self.leaveOut("a stroke under an uneven scale"); }
         if here.cap != .butt { for k in 0..here.dash.len / 2 { if here.dash[k * 2] == 0.0 { self.leaveOut("a dash of no length"); } } }
         if here.dash.len > 0 and attr(attrs, "pathLength") != null { self.leaveOut("a pathLength"); }
@@ -408,7 +472,8 @@ private Reader :: struct {
         });
     }
 
-    // The shapes of the element that a `use` with `attrs` refers to.
+    // The shapes of the element that a `use` with `attrs` refers to, which inherit
+    // `here`.
     follow :: (self: *Reader, attrs: string, here: Inherited, shapes: *List(SvgShape)) {
         self.checkLengths(attrs);
         start := self.referenced(attrs) ?? return;
@@ -418,19 +483,22 @@ private Reader :: struct {
         }
         self.references += 1;
         defer { self.references -= 1; }
-        base := here;
-        base.transform = Affine.translation(numAttr(attrs, "x", here.view.width), numAttr(attrs, "y", here.view.height)).then(here.transform);
         tag := tagAt(self.text, start);
         end := elementEnd(self.text, start);
+        // In a `clipPath`, a `use` can name a shape alone.
+        if here.clipping and !oneOf(tag.name, SHAPES) {
+            if tag.name == "text" { self.leaveOut("text"); }
+            return;
+        }
         if tag.name != "symbol" and tag.name != "svg" {
-            self.read(start, end, base, shapes);
+            self.read(start, end, here, shapes);
             return;
         }
         if tag.closed or isHidden(tag.attrs) { return; }
         self.check(tag.attrs, false);
         if tag.name == "svg" and attr(tag.attrs, "transform") != null { self.leaveOut("a use of an svg with a transform"); }
-        open := Open{ here = self.inherit(base, tag.attrs, false), from = shapes.len, faded = false };
-        open.faded = open.here.opacity < base.opacity;
+        open := Open{ here = self.inherit(here, tag.attrs, false), from = shapes.len, faded = false };
+        open.faded = open.here.opacity < here.opacity;
         self.read(tag.end + 1, end, self.viewport(tag.attrs, attrs, open.here), shapes);
         self.close(open, shapes);
     }
@@ -465,20 +533,41 @@ private Reader :: struct {
         null
     }
 
-    // Leaves out what changes the shapes from anywhere in the text.
+    // Leaves out what changes the shapes from anywhere in the text, and text that
+    // is no XML, of which a browser shows nothing.
     survey :: (self: *Reader) {
-        if indexFrom(self.text, 0, "<?xml-stylesheet") != null { self.leaveOut("a style sheet"); }
-        from : i64 = 0;
-        while at := self.nextTag(from) {
-            tag := tagAt(self.text, at);
+        text := self.text;
+        if indexFrom(text, 0, "<?xml-stylesheet") != null { self.leaveOut("a style sheet"); }
+        names : List(string) = .{};
+        defer names.deinit();
+        at : i64 = 0;
+        while at < text.len {
+            if text[at] == '&' and !isPlainEntity(text[at..]) { self.leaveOut("an XML entity"); }
+            if text[at] != '<' { at += 1; continue; }
+            if past := pastNoElement(text, at) {
+                passed := text[at..math.min(past, text.len)];
+                if startsWith(passed, 0, "<!DOCTYPE") and (indexFrom(passed, 0, "<!ATTLIST") != null or indexFrom(passed, 0, "%") != null) { self.leaveOut("a document type that adds attributes"); }
+                at = past;
+                continue;
+            }
+            tag := tagAt(text, at);
+            if startsWith(text, at, "</") {
+                if trim(text[at + 2..tag.end]) != (names.pop() ?? "") { self.leaveOut(NO_XML); }
+                at = tag.end + 1;
+                continue;
+            }
+            at = tag.end + 1;
+            if !tag.closed { names.append(tag.name); }
+            if tag.end >= text.len or !isXml(tag.attrs) { self.leaveOut(NO_XML); }
+            if indexFrom(attr(tag.attrs, "id") ?? "", 0, "&") != null { self.leaveOut("an XML entity"); }
             if tag.name == "style" and !tag.closed { self.leaveOut("a style sheet"); }
             if sameWord(property(tag.attrs, "color-interpolation") ?? "", "linearRGB") { self.leaveOut("a gradient in linear colours"); }
             if oneOf(tag.name, ANIMATIONS) { self.leaveOut("an animation"); }
             if colon := indexFrom(tag.name, 0, ":") {
                 if self.isSvgPrefix(tag.name[0..colon]) { self.leaveOut("a prefix on the names of its elements"); }
             }
-            from = tag.end + 1;
         }
+        if names.len > 0 { self.leaveOut(NO_XML); }
     }
 
     // Whether a declaration `xmlns:prefix` names the namespace of SVG.
@@ -496,21 +585,12 @@ private Reader :: struct {
         false
     }
 
-    // Leaves out a clip path or a gradient at `place` in what does not show.
-    checkShown :: (self: *Reader, place: i64) {
-        from : i64 = 0;
-        while at := self.nextTag(from) {
-            if at > place { return; }
-            tag := tagAt(self.text, at);
-            if isHidden(tag.attrs) and elementEnd(self.text, at) > place { self.leaveOut("a clip path or a gradient that is hidden"); }
-            from = tag.end + 1;
-        }
-    }
-
-    // The `clip-rule` that the element at `place` inherits.
-    clipRuleAt :: (self: *Reader, place: i64) -> FillRule {
-        stack : List(FillRule) = .{};
+    // What the element at `place` takes from those around it. Leaves out one that
+    // is in what does not show.
+    around :: (self: *Reader, place: i64) -> Around {
+        stack : List(Around) = .{};
         defer stack.deinit();
+        top :: (stack: *List(Around)) -> Around => if stack.len > 0 then stack.items[stack.len - 1] else .{};
         at : i64 = 0;
         while at < place {
             if self.text[at] != '<' { at += 1; continue; }
@@ -523,10 +603,16 @@ private Reader :: struct {
             tag := tagAt(self.text, at);
             at = tag.end + 1;
             if tag.closed { continue; }
-            rule : FillRule = if stack.len > 0 then stack.items[stack.len - 1] else .nonZero;
-            stack.append(ruleOf(property(tag.attrs, "clip-rule") ?? "") ?? rule);
+            here := top(*stack);
+            here.rule = ruleOf(property(tag.attrs, "clip-rule") ?? "") ?? here.rule;
+            here.hidden = here.hidden or !oneOf(tag.name, HOLDERS) or isHidden(tag.attrs) or isConditional(tag.attrs)
+                or oneOf(property(tag.attrs, "visibility") ?? "", .["hidden", "collapse"]);
+            here.inner = here.inner or tag.name == "symbol" or (tag.name == "svg" and stack.len > 0);
+            stack.append(here);
         }
-        if stack.len > 0 then stack.items[stack.len - 1] else .nonZero
+        here := top(*stack);
+        if here.hidden or isHidden(tagAt(self.text, place).attrs) { self.leaveOut("a clip path or a gradient that is hidden"); }
+        here
     }
 
     // The clip of an element that names the `clipPath` `id` and inherits `here`,
@@ -535,18 +621,21 @@ private Reader :: struct {
         start := self.elementOf(id) ?? return within;
         tag := tagAt(self.text, start);
         if tag.name != "clipPath" { return within; }
-        self.checkShown(start);
+        around := self.around(start);
+        content := self.text[start..elementEnd(self.text, start)];
+        // The browsers do not agree on the view of a `clipPath` in a `symbol`.
+        if around.inner and (indexFrom(content, 0, "%") != null or indexFrom(content, 0, "<use") != null) { self.leaveOut("a clip path in the units of a symbol or an inner svg"); }
         if self.references == MAX_REFERENCES {
             self.leaveOut("references more than 8 deep");
             return within;
         }
         self.references += 1;
         defer { self.references -= 1; }
-        if attr(tag.attrs, "clipPathUnits") == "objectBoundingBox" { self.leaveOut("a clip path in the units of what it clips"); }
+        if (attr(tag.attrs, "clipPathUnits") ?? "userSpaceOnUse") != "userSpaceOnUse" { self.leaveOut("a clip path in the units of what it clips"); }
         self.check(tag.attrs, false);
         clip := SvgClip{ within = within };
         if !tag.closed {
-            base := self.inherit(.{ transform = here.transform, view = here.view, clipping = true, clipRule = self.clipRuleAt(start) }, tag.attrs, false);
+            base := self.inherit(.{ transform = here.transform, view = self.viewBox.size, clipping = true, clipRule = around.rule }, tag.attrs, false);
             self.read(tag.end + 1, elementEnd(self.text, start), base, *clip.shapes);
             forget(base);
         }
@@ -556,7 +645,7 @@ private Reader :: struct {
 
     // What `source` paints a shape with, whose box is `box` before its
     // transform. `opacity` goes into the stops of a ramp.
-    paint :: (self: *Reader, source: ?Source, opacity: f32, box: Frame, here: Inherited) -> ?SvgPaint {
+    paint :: (self: *Reader, source: ?Source, opacity: f32, box: Box, here: Inherited) -> ?SvgPaint {
         s := source ?? return null;
         match s {
             case .current: {
@@ -564,17 +653,21 @@ private Reader :: struct {
                 .current
             }
             case .color: |c| .color(c);
-            case .gradient: |id| self.gradient(id, opacity, box, here);
+            case .gradient: |named| {
+                painted := self.gradient(named.id, opacity, box, here);
+                if painted == null and named.otherwise { self.leaveOut("a colour in place of a gradient"); }
+                painted
+            }
         }
     }
 
     // Null where `id` names no gradient, and for one that runs across a box of
     // no area.
-    gradient :: (self: *Reader, id: string, opacity: f32, box: Frame, here: Inherited) -> ?SvgPaint {
+    gradient :: (self: *Reader, id: string, opacity: f32, box: Box, here: Inherited) -> ?SvgPaint {
         start := self.elementOf(id) ?? return null;
         tag := tagAt(self.text, start);
         if tag.name == "pattern" { self.leaveOut("a pattern"); }
-        self.checkShown(start);
+        around := self.around(start);
         radial := tag.name == "radialGradient";
         if !radial and tag.name != "linearGradient" { return null; }
         // The gradients that it takes what it lacks from, itself first.
@@ -593,8 +686,13 @@ private Reader :: struct {
             self.checkLengths(named.attrs);
             from = self.referenced(named.attrs);
         }
-        user := self.gradientAttr(chain.items, "gradientUnits") == "userSpaceOnUse";
-        if !user and (box.size.width <= 0.0 or box.size.height <= 0.0) { return null; }
+        units := self.gradientAttr(chain.items, "gradientUnits") ?? "objectBoundingBox";
+        user := units == "userSpaceOnUse";
+        if !user and units != "objectBoundingBox" { self.leaveOut("gradientUnits that are not read"); }
+        // The browsers do not agree on the view that the percents are of.
+        if user and (here.inner or around.inner) and self.isRelative(chain.items, radial) { self.leaveOut("a gradient in the units of a symbol or an inner svg"); }
+        if !user and !box.sure { self.leaveOut("a gradient across a path that has a part of no length"); }
+        if !user and !box.hasArea() { return null; }
         stops : List(GradientStop) = .{};
         for place in chain.items {
             self.readStops(place, opacity, *stops);
@@ -605,7 +703,8 @@ private Reader :: struct {
         whole := if user then here.view else Size{ width = 1.0, height = 1.0 };
         across := diagonal(whole);
         toShape := self.transform(self.gradientAttr(chain.items, "gradientTransform") ?? "");
-        if !user { toShape = toShape.then(.{ a = box.size.width, d = box.size.height, tx = box.origin.x, ty = box.origin.y }); }
+        if !user { toShape = toShape.then(.{ a = box.frame.size.width, d = box.frame.size.height, tx = box.frame.origin.x, ty = box.frame.origin.y }); }
+        if toShape.inverse() == null { self.leaveOut("a gradient that its transform makes flat"); }
         space : ?Affine = null;
         back := toShape.then(here.transform).inverse() ?? {
             stops.deinit();
@@ -640,11 +739,18 @@ private Reader :: struct {
         null
     }
 
-    gradientLength :: (self: *Reader, chain: []i64, name: string, whole: f32) -> ?f32 {
-        value := self.gradientAttr(chain, name) ?? return null;
-        self.checkUnit(value);
-        length(value, whole)
+    // Whether the size of the view changes where the gradient lies.
+    isRelative :: (self: *Reader, chain: []i64, radial: bool) -> bool {
+        given : []string = if radial then .["cx", "cy", "r"] else .["x2"];
+        for name in given { if self.gradientAttr(chain, name) == null { return true; } }
+        for name in .["x1", "y1", "x2", "y2", "cx", "cy", "r"] {
+            if indexFrom(self.gradientAttr(chain, name) ?? "", 0, "%") != null { return true; }
+        }
+        false
     }
+
+    gradientLength :: (self: *Reader, chain: []i64, name: string, whole: f32) -> ?f32 =>
+        self.numeric(self.gradientAttr(chain, name) ?? return null, whole, 0.0);
 
     readStops :: (self: *Reader, place: i64, opacity: f32, stops: *List(GradientStop)) {
         end := elementEnd(self.text, place);
@@ -655,19 +761,14 @@ private Reader :: struct {
             tag := tagAt(self.text, next);
             at = elementEnd(self.text, next);
             if tag.name != "stop" { continue; }
-            offset := trim(attr(tag.attrs, "offset") ?? "0");
-            self.numeric(offset, 1.0, 0.0);
-            if n := numberAt(offset, 0) {
-                if n.len < offset.len and offset[n.len..] != "%" { self.leaveOut(OTHER_NUMBER); }
-            }
             self.check(tag.attrs, false);
             color := COLOR_BLACK_SVG;
             if named := property(tag.attrs, "stop-color") {
                 if c := colorOf(named) { color = c; } else { self.leaveOut(OTHER_COLOR); }
             }
-            alpha := self.numeric(property(tag.attrs, "stop-opacity") ?? "1", 1.0, 1.0);
-            last = math.max(last, math.min(length(attr(tag.attrs, "offset") ?? "", 1.0) ?? 0.0, 1.0));
-            stops.append(.{ at = last, color = shade(color, math.min(math.max(alpha, 0.0), 1.0) * opacity) });
+            alpha := self.share(property(tag.attrs, "stop-opacity") ?? "1");
+            last = math.max(last, self.share(attr(tag.attrs, "offset") ?? "0"));
+            stops.append(.{ at = last, color = shade(color, alpha * opacity) });
         }
     }
 
@@ -680,16 +781,34 @@ private Reader :: struct {
         }
     }
 
+    // A number without a unit, or a part of 1 in percent, from 0 to 1.
+    share :: (self: *Reader, value: string) -> f32 {
+        n := self.plain(value, percent = true) ?? return 1.0;
+        math.min(math.max(n, 0.0), 1.0)
+    }
+
+    // A number without a unit.
+    plain :: (self: *Reader, value: string, percent: bool = false) -> ?f32 {
+        text := trim(value);
+        if n := numberAt(text, 0) {
+            if n.len == text.len { return n.value; }
+            if percent and text[n.len..] == "%" { return n.value / 100.0; }
+        }
+        self.leaveOut(OTHER_NUMBER);
+        null
+    }
+
     // Leaves out what no reader of a property or an attribute sees.
     check :: (self: *Reader, attrs: string, root: bool) {
         at : i64 = 0;
         while a := attributeAt(attrs, at) {
             at = a.end;
-            if a.name == "systemLanguage" or a.name == "requiredExtensions" { self.leaveOut("a condition"); }
+            if a.name != "xlink:href" and a.name.len > 5 and a.name[a.name.len - 5..] == ":href" { self.leaveOut("a reference with another prefix than xlink"); }
             if isAside(a.name) { continue; }
             if indexFrom(a.value, 0, "&") != null { self.leaveOut("an XML entity"); }
             if indexFrom(a.value, 0, "/*") != null and a.name != "style" and a.name != "href" { self.leaveOut(OTHER_CSS); }
         }
+        if isConditional(attrs) { self.leaveOut("a condition"); }
         style := attr(attrs, "style") ?? return;
         at = 0;
         while at < style.len {
@@ -736,7 +855,10 @@ private Reader :: struct {
     // The id that `url(#id)` names.
     urlId :: (self: *Reader, value: string) -> ?string {
         if value.len < 4 or !sameWord(value[0..4], "url(") { return null; }
-        close := indexFrom(value, 4, ")") ?? value.len;
+        close := indexFrom(value, 4, ")") ?? {
+            self.leaveOut(OTHER_CSS);
+            return null;
+        };
         name := trim(value[4..close]);
         if name.len > 1 and (name[0] == '"' or name[0] == '\'') and name[name.len - 1] == name[0] { name = name[1..name.len - 1]; }
         if !startsWith(name, 0, "#") or indexFrom(name, 0, "%") != null {
@@ -756,10 +878,12 @@ private Reader :: struct {
         if sameWord(value, "currentColor") { return .current; }
         if id := self.urlId(value) {
             // What follows the reference is for one that names no paint.
-            close := indexFrom(value, 0, ")") ?? return .gradient(id);
-            rest := trim(value[close + 1..]);
-            if rest.len > 0 and !self.isPaint(id) { return self.sourceOf(rest, parent); }
-            return .gradient(id);
+            rest := afterUrl(value);
+            if rest == "" { return .gradient(.{ id = id }); }
+            if startsWith(rest, 0, "url") { self.leaveOut(OTHER_COLOR); }
+            other := self.sourceOf(rest, parent);
+            if !self.isPaint(id) { return other; }
+            return .gradient(.{ id = id, otherwise = other != null });
         }
         if c := colorOf(value) { return .color(c); }
         self.leaveOut(OTHER_COLOR);
@@ -769,7 +893,8 @@ private Reader :: struct {
     // The presentation attributes and `style` declarations of an element over
     // what it inherits. A dash list a parent holds is copied, so each entry of
     // the stack owns its own.
-    inherit :: (self: *Reader, parent: Inherited, attrs: string, root: bool) -> Inherited {
+    // `moved` is what the element does to its content before its own transform.
+    inherit :: (self: *Reader, parent: Inherited, attrs: string, root: bool, moved: Affine = .{}) -> Inherited {
         s := parent;
         for other in NOT_READ {
             if value := property(attrs, other[0]) { if !sameWord(value, other[1]) { self.leaveOut(other[2]); } }
@@ -779,6 +904,8 @@ private Reader :: struct {
             for k in 0..parent.dash.len { s.dash[k] = parent.dash[k]; }
         }
         if t := attr(attrs, "transform") { s.transform = if root then self.outerTransform(attrs, t) else self.transform(t).then(parent.transform); }
+        s.transform = moved.then(s.transform);
+        if sameWord(property(attrs, "overflow") ?? "", "clip") { self.leaveOut("a CSS value that is not read"); }
         if sameWord(property(attrs, "display") ?? "", "contents") { self.leaveOut("a CSS value that is not read"); }
         if rendering := property(attrs, "shape-rendering") {
             if !oneOf(rendering, .["auto", "geometricPrecision", "inherit"]) { self.leaveOut("edges that are not smooth"); }
@@ -787,6 +914,7 @@ private Reader :: struct {
         for name in PROPERTIES {
             value := property(attrs, name) ?? continue;
             if name != "opacity" and (sameWord(value, "inherit") or sameWord(value, "unset")) { continue; }
+            if oneOf(name, .["stroke-width", "stroke-dasharray", "stroke-dashoffset"]) and indexFrom(value, 0, "%") != null { s.strokeByView = true; }
             if name == "fill" { s.fill = self.sourceOf(value, parent.fill); }
             else if name == "stroke" { s.stroke = self.sourceOf(value, parent.stroke); }
             else if name == "color" {
@@ -794,9 +922,9 @@ private Reader :: struct {
                 if c := colorOf(value) { s.color = c; } else { self.leaveOut(OTHER_COLOR); }
             }
             else if name == "visibility" { s.visible = (self.choice(value, .["visible", "hidden", "collapse"]) ?? 0) == 0; }
-            else if name == "fill-opacity" { s.fillOpacity = math.min(math.max(self.numeric(value, 1.0, 1.0), 0.0), 1.0); }
-            else if name == "stroke-opacity" { s.strokeOpacity = math.min(math.max(self.numeric(value, 1.0, 1.0), 0.0), 1.0); }
-            else if name == "opacity" { s.opacity = parent.opacity * math.min(math.max(self.numeric(value, 1.0, 1.0), 0.0), 1.0); }
+            else if name == "fill-opacity" { s.fillOpacity = self.share(value); }
+            else if name == "stroke-opacity" { s.strokeOpacity = self.share(value); }
+            else if name == "opacity" { s.opacity = parent.opacity * self.share(value); }
             else if name == "fill-rule" { s.rule = self.rule(value, s.rule); }
             else if name == "clip-rule" { s.clipRule = self.rule(value, s.clipRule); }
             else if name == "stroke-width" { s.width = self.extent(value, across, s.width); }
@@ -808,7 +936,10 @@ private Reader :: struct {
                 joins : []LineJoin = .[.miter, .round, .bevel];
                 s.join = joins[self.choice(value, .["miter", "round", "bevel"]) ?? 0];
              }
-            else if name == "stroke-miterlimit" { s.miterLimit = self.numeric(value, 1.0, s.miterLimit); }
+            else if name == "stroke-miterlimit" {
+                s.miterLimit = self.plain(value) ?? s.miterLimit;
+                if s.miterLimit < 0.0 { self.leaveOut("a negative size"); }
+            }
             else if name == "stroke-dashoffset" { s.dashOffset = self.numeric(value, across, 0.0); }
             else if name == "stroke-dasharray" {
                 if s.dash.len > 0 { context.allocator.deallocBytes(s.dash.ptr); }
@@ -838,8 +969,10 @@ private Reader :: struct {
             }
         }
         if named := property(attrs, "clip-path") {
-            if id := self.urlId(named) { s.clip = self.clipOf(id, s, parent.clip); }
-            else if !sameWord(named, "none") { self.leaveOut("a clip path of a CSS shape"); }
+            if id := self.urlId(named) {
+                if afterUrl(named) != "" { self.leaveOut("a clip path of a CSS shape"); }
+                s.clip = self.clipOf(id, s, parent.clip);
+            } else if !sameWord(named, "none") { self.leaveOut("a clip path of a CSS shape"); }
             if root and !sameWord(named, "none") { self.leaveOut("a clip path of the whole icon"); }
         }
         if root and attr(attrs, "transform") != null {
@@ -938,6 +1071,8 @@ private NOT_DRAWN : [][2]string : .[
 
 private isHidden :: (attrs: string) -> bool => sameWord(property(attrs, "display") ?? "", "none");
 
+private isConditional :: (attrs: string) -> bool => attr(attrs, "systemLanguage") != null or attr(attrs, "requiredExtensions") != null;
+
 private sameWord :: (a: string, b: string) -> bool => ascii.equalIgnoreCase(a, b);
 
 private oneOf :: (name: string, words: []string) -> bool {
@@ -953,9 +1088,18 @@ private ANIMATIONS : []string : .["animate", "animateTransform", "animateMotion"
 
 private DRAWN : []string : .["svg", "g", "a", "use", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon"];
 
+private SHAPES : []string : .["path", "rect", "circle", "ellipse", "line", "polyline", "polygon"];
+
+// The elements in which a clip path or a gradient can be.
+private HOLDERS : []string : .["svg", "g", "a", "defs", "symbol", "clipPath", "mask", "pattern", "marker", "linearGradient", "radialGradient"];
+
+private NO_XML :: "markup that is no XML";
 private OTHER_COLOR :: "a colour that is not #…, rgb() or one of the 16 basic names";
 private OTHER_NUMBER :: "a CSS value that is no number";
 private OTHER_CSS :: "CSS that is not read";
+
+// What follows the `url(…)` that `value` starts with.
+private afterUrl :: (value: string) -> string => trim(value[(indexFrom(value, 0, ")") ?? return "") + 1..]);
 
 private ruleOf :: (value: string) -> ?FillRule {
     if sameWord(value, "evenodd") { return .evenOdd; }
@@ -1113,12 +1257,21 @@ private shapePath :: (name: string, attrs: string, view: Size, t: Affine, p: *Pa
     } else {
         return false;
     }
+    dropMove(p);
     p.verbs.len > 0
 }
 
 private moveT :: (p: *Path, t: Affine, x: f32, y: f32) {
+    dropMove(p);
     q := t.apply(.{ x = x, y = y });
     p.moveTo(q.x, q.y);
+}
+
+// Takes away a move that no line followed, which has no part in the path.
+private dropMove :: (p: *Path) {
+    if p.verbs.len == 0 or p.verbs.items[p.verbs.len - 1] != .move { return; }
+    p.verbs.len -= 1;
+    p.points.len -= 1;
 }
 
 private lineT :: (p: *Path, t: Affine, x: f32, y: f32) {
@@ -1142,7 +1295,10 @@ private cubicT :: (p: *Path, t: Affine, x1: f32, y1: f32, x2: f32, y2: f32, x: f
 // The elliptical arc from (x0, y0) to (x, y) as SVG draws it (SVG 1.1
 // appendix F.6), in cubics of a quarter turn at most.
 private arcT :: (p: *Path, t: Affine, x0: f32, y0: f32, rxIn: f32, ryIn: f32, angle: f32, large: bool, sweep: bool, x: f32, y: f32) {
-    if x0 == x and y0 == y { return; }
+    if x0 == x and y0 == y {
+        lineT(p, t, x, y);
+        return;
+    }
     rx := math.abs(rxIn);
     ry := math.abs(ryIn);
     if rx == 0.0 or ry == 0.0 {
@@ -1183,7 +1339,7 @@ private arcT :: (p: *Path, t: Affine, x0: f32, y0: f32, rxIn: f32, ryIn: f32, an
     step := delta / n as f32;
     k := 4.0 / 3.0 * math.tan(step * 0.25);
     a := start;
-    for 0..n {
+    for i in 0..n {
         b := a + step;
         ca := math.cos(a);
         sa := math.sin(a);
@@ -1194,10 +1350,11 @@ private arcT :: (p: *Path, t: Affine, x0: f32, y0: f32, rxIn: f32, ryIn: f32, an
         e1y := sa + k * ca;
         e2x := cb + k * sb;
         e2y := sb - k * cb;
+        ends := i == n - 1;
         cubicT(p, t,
             cx + rx * e1x * cs - ry * e1y * sn, cy + rx * e1x * sn + ry * e1y * cs,
             cx + rx * e2x * cs - ry * e2y * sn, cy + rx * e2x * sn + ry * e2y * cs,
-            cx + rx * cb * cs - ry * sb * sn, cy + rx * cb * sn + ry * sb * cs);
+            if ends then x else cx + rx * cb * cs - ry * sb * sn, if ends then y else cy + rx * cb * sn + ry * sb * cs);
         a = b;
     }
 }
@@ -1428,6 +1585,32 @@ private unitScale :: (unit: string, whole: f32) -> ?f32 {
     null
 }
 
+// How a view box lies in a view of another shape: stretched, or whole or slicing
+// over it, with the room that is left before it by the shares `x` and `y`.
+private Fit :: struct {
+    stretched: bool = false;
+    slice: bool = false;
+    x: f32 = 0.5;
+    y: f32 = 0.5;
+}
+
+private fitOf :: (value: string) -> ?Fit {
+    if value == "none" { return Fit{ stretched = true }; }
+    if value.len < 8 { return null; }
+    along :: (name: string) -> ?f32 {
+        if name == "Min" { return 0.0; }
+        if name == "Mid" { return 0.5; }
+        if name == "Max" { return 1.0; }
+        null
+    }
+    if value[0] != 'x' or value[4] != 'Y' { return null; }
+    x := along(value[1..4]) ?? return null;
+    y := along(value[5..8]) ?? return null;
+    rest := value[8..];
+    if rest != "" and rest != " meet" and rest != " slice" { return null; }
+    Fit{ slice = rest == " slice", x = x, y = y }
+}
+
 // What a length along neither axis is a part of.
 private diagonal :: (view: Size) -> f32 => math.sqrt((view.width * view.width + view.height * view.height) * 0.5);
 
@@ -1532,6 +1715,36 @@ private attributeAt :: (attrs: string, at: i64) -> ?Attribute {
         return Attribute{ name = name, value = attrs[from..i], end = i };
     }
     null
+}
+
+// Whether `attrs`, the text of a start tag after its name, is a list of
+// attributes with quoted values, white space before each and no name twice.
+private isXml :: (attrs: string) -> bool {
+    end := if attrs.len > 0 and attrs[attrs.len - 1] == '/' then attrs.len - 1 else attrs.len;
+    names : List(string) = .{};
+    defer names.deinit();
+    at : i64 = 0;
+    while trim(attrs[at..end]) != "" {
+        equals := indexFrom(attrs, at, "=") ?? return false;
+        name := trim(attrs[at..equals]);
+        if trim(attrs[at..at + 1]) != "" or name == "" { return false; }
+        for c in name { if c <= ' ' or c == '"' or c == '\'' { return false; } }
+        for other in names.items { if other == name { return false; } }
+        names.append(name);
+        at = equals + 1;
+        while at < end and attrs[at] <= ' ' { at += 1; }
+        if at >= end or (attrs[at] != '"' and attrs[at] != '\'') { return false; }
+        close := indexFrom(attrs, at + 1, attrs[at..at + 1]) ?? return false;
+        if indexFrom(attrs[at..close], 0, "<") != null { return false; }
+        at = close + 1;
+    }
+    true
+}
+
+// Whether `text` starts with a reference to a character.
+private isPlainEntity :: (text: string) -> bool {
+    end := indexFrom(text[0..math.min(text.len, 12)], 0, ";") ?? return false;
+    text[1] == '#' or oneOf(text[1..end], .["amp", "lt", "gt", "quot", "apos"])
 }
 
 // The value of the attribute `name` in a start tag's text.
@@ -1647,8 +1860,35 @@ private pastNoElement :: (s: string, at: i64) -> ?i64 {
     if startsWith(s, at, "<!--") { return (indexFrom(s, at + 4, "-->") ?? return s.len) + 3; }
     if startsWith(s, at, "<![CDATA[") { return (indexFrom(s, at, "]]>") ?? return s.len) + 3; }
     if startsWith(s, at, "<?") { return (indexFrom(s, at, "?>") ?? return s.len) + 2; }
-    if startsWith(s, at, "<!") { return tagEnd(s, at) + 1; }
+    if startsWith(s, at, "<!DOCTYPE") { return pastDocumentType(s, at); }
     null
+}
+
+// Where what follows the document type at `at` starts. The declarations between
+// its brackets are a part of it.
+private pastDocumentType :: (s: string, at: i64) -> i64 {
+    i := at + 2;
+    depth := 0;
+    quote : ?u8 = null;
+    while i < s.len {
+        c := s[i];
+        if open := quote {
+            if c == open { quote = null; }
+        } else if startsWith(s, i, "<!--") or startsWith(s, i, "<?") {
+            i = pastNoElement(s, i) ?? s.len;
+            continue;
+        } else if c == '"' or c == '\'' {
+            quote = c;
+        } else if c == '[' {
+            depth += 1;
+        } else if c == ']' {
+            depth -= 1;
+        } else if c == '>' and depth <= 0 {
+            return i + 1;
+        }
+        i += 1;
+    }
+    s.len
 }
 
 private Tag :: struct {
