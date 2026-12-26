@@ -787,11 +787,19 @@ UIKitPlatform :: struct {
     // Whether `events` holds a key that the app hears of before what the
     // keyboard types after it: the text goes the same way then.
     keyWaits: bool = false;
-    // Whether the keyboard has just taken out a line break with what is behind it. It
-    // types over a syllable of Korean with the character in front of that.
-    tookBreak: bool = false;
+    // The keyboard has just taken out `tookOut`, which was selected, and types over it.
+    // Of a syllable of Korean it takes out the character in front too, and types that
+    // again first.
+    typesOver: bool = false;
+    tookOut: List(u8) = .{};
     // A key that went to the input method alone, which composes a word.
     heldKey: ?KeyEvent = null;
+    // The letters that went down for UIKit's text system and are not typed yet, and for
+    // how many frames none was.
+    letters: List(KeyEvent) = .{};
+    quiet: i64 = 0;
+    // The keys since one of the app's went down behind such a letter, in order.
+    behind: List(UikitBehind) = .{};
     // What `askShortcuts` gave.
     shortcutTakes: ?Closure(KeyEvent) -> bool = null;
     // `pollEvents` composes the batch out of `events`, with the memory of `gpa`.
@@ -1166,8 +1174,8 @@ impl Platform for UIKitPlatform {
     }
 
     pollEvents :: (self: *UIKitPlatform) -> []PlatformEvent {
+        self.countLetters();
         self.keyWaits = false;
-        self.tookBreak = false;
         self.readWakes = self.wakes.load(.acquire);
         composeEventBatch(*self.batch, *self.events, self.gpa)
     }
@@ -1596,7 +1604,8 @@ impl Platform for UIKitPlatform {
     // Whether something of the host's moves, or waits for the next tick.
     moves :: (self: *UIKitPlatform) -> bool =>
         self.keyboardMoves() or self.kb.grip != .free or self.sizeTransitions.len > 0 or
-        self.pendingResponder != .none or self.pendingShare != null or self.pendingPicker != null;
+        self.pendingResponder != .none or self.pendingShare != null or self.pendingPicker != null or
+        self.letters.len > 0 or self.behind.len > 0;
 
     stampOfText :: (self: *UIKitPlatform) -> ?TextStamp {
         d := self.text ?? return null;
@@ -2453,16 +2462,28 @@ impl Platform for UIKitPlatform {
     // UIKit does not get the press of a key that a shortcut takes, but where a
     // key command repeats it.
 
+    // UIKit types a letter some time after its press, and after a slow frame that can be
+    // behind the press of the next key. The app takes a key such as Return from the
+    // press, so the key waits for the letters in front of it, and all that comes behind
+    // it waits too. UIKit may type nothing for one of them: after two frames without a
+    // letter the key goes on.
+
     // The presses that are left for UIKit.
     pushKeysDown :: (self: *UIKitPlatform, presses: *void) -> *NSSet {
         rest := presses as *NSSet;
         all := rest.allObjects();
         self.heldKey = null;
+        self.typesOver = false;
         for i in 0..all.count() {
             press := all.objectAtIndex(i as u64) as *UIPress;
             key := press.key() ?? continue;
             event := uikitKeyEvent(key);
-            if event.logical == .unknown or self.inPageOf(press) { continue; }
+            if self.inPageOf(press) { continue; }
+            types := self.typesKey(key, event);
+            if event.logical == .unknown {
+                if types { self.takeLetter(event); }
+                continue;
+            }
             has := self.shortcutHas(event);
             if !has and self.textSystemTakes(key, event) {
                 self.heldKey = event;
@@ -2471,9 +2492,106 @@ impl Platform for UIKitPlatform {
             taken := has and (event.logical == .enter or !uikitCommands(event));
             if taken { rest = uikitWithout(rest, press); }
             self.keysDown.append(.{ event = event, taken = taken });
-            self.sendKey(event, taken);
+            if types and !taken { self.takeLetter(event); } else { self.takeKey(event, taken); }
         }
         rest
+    }
+
+    // Whether UIKit's text system types something for `key`, or deletes. An input
+    // method that composes a word has the keys itself.
+    typesKey :: (self: *UIKitPlatform, key: *UIKey, event: KeyEvent) -> bool {
+        if uikitChorded(key) or (self.text == null and !self.typesOn()) { return false; }
+        if d := self.text { if d.isComposing() { return false; } }
+        if event.logical == .backspace { return !event.header.modifiers.alt; }
+        if event.logical == .space { return true; }
+        // The keys without a character have the name of one, as "UIKeyInputF1".
+        typed := key.charactersIgnoringModifiers().UTF8String()[0..];
+        (typed.len == 1 and typed[0] > ' ') or (typed.len > 1 and typed[0] >= 0x80)
+    }
+
+    // The key `event` in its turn: at once, or behind the letters before it.
+    takeKey :: (self: *UIKitPlatform, event: KeyEvent, taken: bool) {
+        if self.behind.len == 0 and self.letters.len == 0 {
+            self.sendKey(event, taken);
+        } else {
+            self.behind.append(.key(.{ event = event, taken = taken }));
+        }
+    }
+
+    // UIKit's text system types something for the key `event`, or deletes.
+    takeLetter :: (self: *UIKitPlatform, event: KeyEvent) {
+        if self.behind.len == 0 { self.sendLetter(event); } else { self.behind.append(.letter(event)); }
+    }
+
+    takeUp :: (self: *UIKitPlatform, event: KeyEvent) {
+        if self.behind.len == 0 { self.events.append(.input(.keyUp(event))); } else { self.behind.append(.up(event)); }
+    }
+
+    sendLetter :: (self: *UIKitPlatform, event: KeyEvent) {
+        // One without a name is no key of the app.
+        if event.logical != .unknown { self.sendKey(event, false); }
+        if self.letters.len == 0 { self.quiet = 0; }
+        self.letters.append(event);
+    }
+
+    // Sends the keys that waited, up to one that has a letter in front of it still.
+    catchUp :: (self: *UIKitPlatform) {
+        while self.behind.len > 0 {
+            match self.behind.items[0] {
+                case .letter: |event| self.sendLetter(event);
+                case .up: |event| self.events.append(.input(.keyUp(event)));
+                case .key: |key| {
+                    if self.letters.len > 0 { return; }
+                    d := self.text;
+                    // An input method that began its word before this Return would have
+                    // taken it.
+                    if d != null and d.isComposing() and key.event.logical == .enter and !key.event.isChord() {
+                        d.settle();
+                    } else {
+                        self.sendKey(key.event, key.taken);
+                    }
+                }
+            }
+            _ = self.behind.remove(0);
+        }
+    }
+
+    // A frame takes what came. A letter that UIKit does not type holds nothing longer
+    // than two frames.
+    countLetters :: (self: *UIKitPlatform) {
+        self.typesOver = false;
+        if self.letters.len > 0 {
+            self.quiet += 1;
+            if self.quiet > 2 { self.letters.clear(); }
+        }
+        self.catchUp();
+    }
+
+    // UIKit's text system begins to type for a letter. Where none waits for it, the
+    // letter went down behind the keys that waited.
+    beginLetter :: (self: *UIKitPlatform) {
+        if self.letters.len == 0 { self.catchUp(); }
+    }
+
+    // UIKit's text system typed `s`, for the first letter, or for the one that has the
+    // name `s`: it typed nothing for those before that.
+    typedLetter :: (self: *UIKitPlatform, s: string) {
+        self.beginLetter();
+        while uikitLetterNamed(self.letters.items, s) == null and self.namedBehind(s) {
+            self.letters.clear();
+            self.catchUp();
+        }
+        self.dropLetters((uikitLetterNamed(self.letters.items, s) ?? 0) + 1);
+    }
+
+    namedBehind :: (self: *UIKitPlatform, s: string) -> bool {
+        for one in self.behind { match one { case .letter: |event| { if uikitIsNamed(event, s) { return true; } } else: {} } }
+        false
+    }
+
+    dropLetters :: (self: *UIKitPlatform, n: i64) {
+        for _ in 0..math.min(n, self.letters.len) { _ = self.letters.remove(0); }
+        self.quiet = 0;
     }
 
     shortcutHas :: (self: *UIKitPlatform, event: KeyEvent) -> bool {
@@ -2511,7 +2629,7 @@ impl Platform for UIKitPlatform {
             event := uikitKeyEvent(key);
             for down, at in self.keysDown, 0.. {
                 if down.event.physical.code == event.physical.code {
-                    self.events.append(.input(.keyUp(.{ ..event, logical = down.event.logical })));
+                    self.takeUp(.{ ..event, logical = down.event.logical });
                     if down.taken { rest = uikitWithout(rest, press); }
                     _ = self.keysDown.remove(at);
                     break;
@@ -2530,7 +2648,7 @@ impl Platform for UIKitPlatform {
             down : *UikitKeyDown = *self.keysDown.items[i];
             if !uikitCommands(down.event) { continue; }
             if down.commanded {
-                self.sendKey(.{ ..down.event, repeat = true, header = .{ ..down.event.header, timeNs = time.monoNs() } }, false);
+                self.takeKey(.{ ..down.event, repeat = true, header = .{ ..down.event.header, timeNs = time.monoNs() } }, false);
             }
             down.commanded = true;
             return;
@@ -2591,9 +2709,32 @@ impl Platform for UIKitPlatform {
     // heard of yet, and text for a view that has no document.
     insertText :: (self: *UIKitPlatform, text: *NSString) {
         s := text.UTF8String()[0..];
+        held := self.heldKey;
+        // The sign of a dead key and the Return behind it can come in one text.
+        if held != null and held.logical == .enter and s.len > 1 and s[s.len - 1] == '\r' {
+            self.typeText(s[..s.len - 1]);
+            self.typeText("\n");
+        } else {
+            self.typeText(s);
+        }
+    }
+
+    typeText :: (self: *UIKitPlatform, s: string) {
+        again := self.typesOver and s.len < self.tookOut.len and slice.startsWith(self.tookOut.items, s);
+        if again {
+            self.tookOut.clear();
+        } else {
+            // The letter that types over something was counted as that went.
+            if s != "\n" and !self.typesOver { self.typedLetter(s); }
+            self.typesOver = false;
+        }
+        self.putText(s, again);
+    }
+
+    // Puts `s` into the text, or among the keys that the app has not heard of yet;
+    // `again` for a character that the keyboard took out and types again.
+    putText :: (self: *UIKitPlatform, s: string, again: bool) {
         header := InputHeader{ timeNs = time.monoNs() };
-        again := self.tookBreak;
-        self.tookBreak = false;
         if s == "\n" and !again {
             // The input method ended the word, and left Return.
             if k := self.heldKey { if k.logical == .enter { self.events.append(.input(.keyDown(k))); } }
@@ -2608,10 +2749,23 @@ impl Platform for UIKitPlatform {
         self.events.append(.input(.text(.{ header = header, text = self.gpa.clone(s) })));
     }
 
+    // The keyboard corrects a word. The letter that made it do so comes after that.
+    replaceText :: (self: *UIKitPlatform, lo: i64, hi: i64, text: *NSString) {
+        self.selectText(lo, hi);
+        self.putText(text.UTF8String()[0..], false);
+    }
+
     deleteBackward :: (self: *UIKitPlatform) {
+        if !self.typesOver { self.beginLetter(); }
+        letter := self.letters.len > 0 and self.letters.items[0].logical != .backspace;
+        // The keyboard can take out one character after the other for one letter.
+        goesOn := self.typesOver and (letter or self.letters.len == 0);
+        if !goesOn { self.dropLetters(1); }
+        self.tookOut.clear();
+        if d := self.text { for b in d.selected() { self.tookOut.append(b); } }
+        self.typesOver = goesOn or letter or self.tookOut.len > 0;
         if !self.keyWaits {
             if d := self.text {
-                self.tookBreak = d.hasSelection() and d.selected()[0] == '\n';
                 self.typeInto(d, ||_{ d } { backspace(d); });
                 return;
             }
@@ -2630,6 +2784,7 @@ impl Platform for UIKitPlatform {
     setMarkedText :: (self: *UIKitPlatform, text: ?*NSString, selectedRange: _NSRange) {
         word := "";
         if t := text { word = t.UTF8String()[0..]; }
+        if word.len > 0 { self.typedLetter(word); }
         lo := utf16OffsetToBytes(word, selectedRange.location as i64);
         hi := utf16OffsetToBytes(word, (selectedRange.location + selectedRange.length) as i64);
         if !self.keyWaits {
@@ -2657,6 +2812,8 @@ impl Platform for UIKitPlatform {
     selectText :: (self: *UIKitPlatform, lo: i64, hi: i64) {
         d := self.text ?? return;
         // A selection that is there already leaves the run of typing open.
+        self.typesOver = false;
+        self.beginLetter();
         if d.isComposing() or (d.lo() == lo and d.hi() == hi) { return; }
         known := d.stamp == self.told.stamp;
         d.select(lo, hi);
@@ -3575,6 +3732,27 @@ uikitKeyChar :: (key: *UIKey) -> ?u8 {
     if typed.len == 1 { return if '!' <= typed[0] <= '~' then ascii.toLowerByte(typed[0]) else null; }
     if UI_KEY_CODE_A <= code <= UI_KEY_CODE_Z { return (code - UI_KEY_CODE_A) as u8 + 'a'; }
     null
+}
+
+// Whether UIKit types `s` for the letter `event` by its name, a capital too.
+private uikitIsNamed :: (event: KeyEvent, s: string) -> bool {
+    match event.logical {
+        case .char: |c| s.len == 1 and ascii.toLowerByte(s[0]) == c;
+        case .space: s == " ";
+        else: false;
+    }
+}
+
+private uikitLetterNamed :: (letters: []KeyEvent, s: string) -> ?i64 {
+    for event, i in letters, 0.. { if uikitIsNamed(event, s) { return i; } }
+    null
+}
+
+// A key that waits for the letters before it, or a letter behind such a key.
+UikitBehind :: enum {
+    letter: KeyEvent;
+    key: UikitKeyDown;
+    up: KeyEvent;
 }
 
 // A key that is down, and whether its key command ran.
