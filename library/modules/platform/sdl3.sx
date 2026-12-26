@@ -30,6 +30,7 @@ inline match @host.os {
     case .linux: {
         @import "modules/platform/linux_web.sx";
         @import "modules/platform/linux_notify.sx";
+        @import "modules/platform/linux_atspi.sx";
         SdlNotifier :: linuxNotify.Notifier;
         SdlMacScroll :: struct {}
         SdlMacContent :: struct {}
@@ -61,6 +62,7 @@ inline if @host.os == .linux {
     @import "modules/platform/linux_app.sx";
     @import "modules/platform/linux_rest.sx";
     SdlInstance :: linuxApp.Instance;
+    SdlAtspi :: linuxAtspi.Publisher;
     SdlLinuxRest :: struct {
         // Where the settings of the desktop tell their changes.
         loop: enum { unopened; none; open: linuxRest.Loop; } = .unopened;
@@ -69,9 +71,13 @@ inline if @host.os == .linux {
         // The type of the SDL event with which `watch` ends a wait.
         told: u32 = 0;
         portal: ?*linuxSettings.StylePortal = null;
+        // The loop of GTK, which draws the title bar of a window under Wayland. The
+        // bar is on the accessibility bus too, and answers there in this loop alone.
+        gtk: ?linuxRest.Loop = null;
     }
 } else {
     SdlInstance :: struct {}
+    SdlAtspi :: struct {}
     SdlLinuxRest :: struct {}
 }
 
@@ -206,6 +212,8 @@ SdlPlatform :: struct {
     picking: i64 = 0;
     // Where a packaged app on Linux hears its later starts.
     instance: ?SdlInstance = null;
+    // What assistive technology reads of the window on Linux.
+    atspi: ?*SdlAtspi = null;
     // The type of the SDL events that bring what the user picked or dropped
     // back to the poll. Null until the first.
     handoverType: ?u32 = null;
@@ -316,6 +324,17 @@ SdlPlatform :: struct {
             context.io.processSetCurrentPath(package.resources) catch {};
         }
         for link in links.items { self.raised.append(.openUrl(self.raised.allocator.clone(link))); }
+    }
+
+    // Puts the window `title` on the accessibility bus of a Linux desktop.
+    startAtspi :: (self: *SdlPlatform, title: string) {
+        self.atspi = linuxAtspi.Publisher.open(title, self, *self.raised, self.raised.allocator);
+        if self.atspi != null { self.linuxRest.gtk = linuxRest.Loop.openMain(); }
+    }
+
+    // Runs what waits in the loop of GTK. Where there are web pages, they do.
+    turnGtk :: (self: *SdlPlatform) {
+        if self.linuxRest.gtk != null and !self.webPages.turnsMain() { self.linuxRest.gtk?!.turnUpTo(GTK_STEPS); }
     }
 
     // The links of the later starts of a packaged app join `events`, and the
@@ -468,6 +487,8 @@ SdlPlatform :: struct {
         if self.instance != null { self.instance?!.listen(watch); }
         self.notifier.listen(watch);
         if self.linuxRest.loop == .open { self.linuxRest.loop.open.listen(watch); }
+        if a := self.atspi { a.loop.listen(watch); }
+        if self.linuxRest.gtk != null and !self.webPages.turnsMain() { self.linuxRest.gtk?!.listen(watch); }
         self.webPages.listen(watch);
         watch.arm()
     }
@@ -480,6 +501,11 @@ SdlPlatform :: struct {
         if self.linuxRest.loop == .open { self.linuxRest.loop.open.turn(); }
         self.readAppearance(*self.raised);
         told := self.webPages.hear();
+        self.turnGtk();
+        if a := self.atspi {
+            a.turn();
+            told = a.takeWake() or told;
+        }
         was := self.motionReduced;
         told or self.raised.len > 0 or was != null and self.reduceMotion() != was
     }
@@ -1043,6 +1069,7 @@ impl Platform for SdlPlatform {
             glViewport(0, 0, self.pixelW, self.pixelH);
         }
 
+        inline if @host.os == .linux { self.startAtspi(title); }
         self.readAppearance(*self.raised);
         gSdlPlat = self;
         self.lastPerf = SDL_GetPerformanceCounter();
@@ -1068,6 +1095,12 @@ impl Platform for SdlPlatform {
         inline if @host.os == .linux {
             self.takeNotifications();
             if self.linuxRest.loop == .open { self.linuxRest.loop.open.turn(); }
+            self.turnGtk();
+            if a := self.atspi {
+                a.turn();
+                // This frame is the one it asks for.
+                a.takeWake();
+            }
         }
         for e in self.raised.items { self.events.append(e); }
         self.raised.len = 0;
@@ -1129,6 +1162,13 @@ impl Platform for SdlPlatform {
                 if sdlTypes(*sdlEvent) and self.macContent.webHasKeyboard(self.window) { continue; }
             }
             inline if @host.os == .linux {
+                if a := self.atspi {
+                    match sdlEvent {
+                        case .windowFocusGained: a.activate(true);
+                        case .windowFocusLost: a.activate(false);
+                        else: {}
+                    }
+                }
                 took := self.webPages.take(*sdlEvent);
                 if self.composing and self.webPages.types() {
                     if s := self.session { s.abandon(); }
@@ -1262,6 +1302,8 @@ impl Platform for SdlPlatform {
 
     endFrame :: (self: *SdlPlatform) {
         self.inFrame = false;
+        // A frame that published nothing has nothing more to tell.
+        inline if @host.os == .linux { if a := self.atspi { a.release(); } }
         if self.running {
             if self.gpuMode == .opengl {
                 SDL_GL_SwapWindow(self.window);
@@ -1440,9 +1482,11 @@ impl Platform for SdlPlatform {
     // No system SDL runs on tells a desktop app a text size.
     textScale :: (self: *SdlPlatform) -> ?f32 => null;
 
-    // macOS: whether VoiceOver runs. No other screen reader is reached.
+    // macOS: whether VoiceOver runs. Linux: whether an assistive technology is on or
+    // reads the window. No other screen reader is reached.
     speaking :: (self: *SdlPlatform) -> ?bool {
         inline if @host.os == .macos { return sdlMacSpeaking(); }
+        inline if @host.os == .linux { return (self.atspi ?? return null).speaking(); }
         null
     }
 
@@ -1451,12 +1495,29 @@ impl Platform for SdlPlatform {
             self.macContent.publish(self.window, *self.raised, screen);
             return;
         }
+        inline if @host.os == .linux {
+            a := self.atspi ?? { raise .Unsupported; };
+            if a.speaking() == null { raise .Unsupported; }
+            x : i32 = 0;
+            y : i32 = 0;
+            // Wayland tells no place, and SDL gives 0 for it.
+            SDL_GetWindowPosition(self.window, *x, *y);
+            a.window = Frame.make(x as f32, y as f32, self.width as f32, self.height as f32);
+            a.publish(screen);
+            return;
+        }
         raise .Unsupported;
     }
 
     announce :: (self: *SdlPlatform, text: string) -> !PlatformErr.Unsupported {
         inline if @host.os == .macos {
             self.macContent.announce(self.window, *self.raised, text);
+            return;
+        }
+        inline if @host.os == .linux {
+            a := self.atspi ?? { raise .Unsupported; };
+            if a.speaking() == null { raise .Unsupported; }
+            a.announce(text);
             return;
         }
         raise .Unsupported;
@@ -1522,6 +1583,9 @@ impl Platform for SdlPlatform {
         }
         inline if @host.os == .linux {
             self.webPages.deinit();
+            if a := self.atspi { a.close(); }
+            self.atspi = null;
+            if self.linuxRest.gtk != null { self.linuxRest.gtk?!.close(); }
             if watch := self.linuxRest.watch { watch.stop(); }
             self.notifier.close();
             if portal := self.linuxRest.portal { portal.close(self.events.allocator); }
@@ -1622,6 +1686,9 @@ private sdlWait :: (ns: ?i64) -> bool {
     n := ns ?? return SDL_WaitEvent(null);
     SDL_WaitEventTimeout(null, math.min(math.max((n + 999_999) / 1_000_000, 0), 1_000_000_000) as i32)
 }
+
+// The most steps that the loop of GTK runs in a frame.
+private GTK_STEPS :: 256;
 
 // How often SDL looks for the answer of an open file dialog.
 private DIALOG_NS :: 100_000_000;
