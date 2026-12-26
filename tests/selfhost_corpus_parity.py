@@ -61,7 +61,8 @@ MANIFEST_SCHEMA = {
 LLVM_AS_EXCLUSION = "LLVM module verification: no llvm-as of LLVM 22 on this host"
 WINDOWS_IR_EXCLUSION = "IR snapshot: std of a Windows host lowers to other IR"
 # The exit code of a program that calls `abort`: 128 + SIGABRT in a POSIX
-# shell, and the one that the UCRT gives.
+# shell, and the one that the UCRT gives. Such a program writes its reason to
+# stderr first. One that writes nothing there returns 134 from `main`.
 POSIX_ABORT = 134
 WINDOWS_ABORT = 3
 NATIVE_RESTRICTION = "the native backend of sx-boot rejects the source, and the LLVM backend of sx-boot agrees with the expected files"
@@ -849,7 +850,7 @@ def expected_of(ex, plan):
     exp_out = trim_nl(normalize_std(ex.out_raw or ""))
     exp_err = trim_nl(normalize_std(ex.err_raw or ""))
     want_exit = 0 if plan.no_exec and exp_err == "" else exp_exit
-    if plan.windows and want_exit == POSIX_ABORT:
+    if plan.windows and want_exit == POSIX_ABORT and exp_err:
         want_exit = WINDOWS_ABORT
     return want_exit, exp_out, exp_err
 
@@ -1709,9 +1710,11 @@ def self_test(args):
     check([host_os_matches("posix", HostTools(name)) for name in ("linux", "macos", "win64")] == [True, True, False]
           and sweep_exclusion("std", {"host_os": "posix"}, "x86_64", cross=True) is None,
           "a posix example runs on Linux and macOS")
-    aborts = Example("std", "aborts", "", "", exit_raw="134", err_raw="")
-    check([expected_of(aborts, make_plan(aborts, HostTools(name)))[0] for name in ("linux", "win64")] == [134, 3],
-          "a program that aborts exits 134 on Linux and 3 on Windows")
+    aborts = Example("std", "aborts", "", "", exit_raw="134", err_raw="panic: reason")
+    returns = Example("std", "returns", "", "", exit_raw="134", err_raw="\n")
+    check([expected_of(ex, make_plan(ex, HostTools(name)))[0] for ex in (aborts, returns) for name in ("linux", "win64")]
+          == [134, 3, 134, 134],
+          "a program that aborts exits 134 on Linux and 3 on Windows, and one that returns 134 exits 134 on both")
     check(manifest_error({"target": "linux", "expect_symbols": ["main"]}) is None
           and manifest_error({"unknown": True}) == "unknown directive 'unknown'"
           and manifest_error({"bundle": {"holds": [{"bad": ""}]}}) == "unknown field 'bundle.holds.bad'",
