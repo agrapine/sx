@@ -96,6 +96,23 @@ main :: () { print("{}\n", lib.repro_scale(21)); }
         self.invoke(SX, "build", "--target", "win64-gnu", "--self-contained", "hello.sx")
         self.assertEqual((self.root / "hello.exe").read_bytes()[:2], b"MZ")
 
+    def test_a_windows_build_names_the_c_sources_that_define_one_symbol(self):
+        for name, symbol in (("a.c", "clash"), ("b.c", "a_long_name_of_a_symbol"), ("c.c", "clash"), ("d.c", "a_long_name_of_a_symbol")):
+            (self.root / name).write_text(f"int {symbol}(void) {{ return 1; }}\n")
+        for first, second, symbol in (("a.c", "c.c", "clash"), ("b.c", "d.c", "a_long_name_of_a_symbol")):
+            (self.root / "main.sx").write_text(
+                f'@import c {{ @source "{first}"; @source "{second}"; }};\nmain :: () {{}}\n')
+            error = self.invoke(SX, "build", "--target", "win64-gnu", "--self-contained", "main.sx", status=1).stderr.decode()
+            self.assertIn(f"C symbol '{symbol}' is defined by multiple '@import c' sources: '{first}' and '{second}'", error)
+
+    def test_an_msvc_link_names_no_library_for_libc(self):
+        (self.root / "hello.sx").write_text('@import "modules/std.sx";\nmain :: () { print("hello\\n"); }\n')
+        self.env.pop("SX_ZIG", None)
+        # Clang prints the command of the linker and does not run it.
+        link = self.invoke(SX, "build", "--target", "win64", "hello.sx", "--lflags", "-###").stderr.decode()
+        self.assertIn('"kernel32.lib"', link)
+        self.assertNotIn('"c.lib"', link)
+
     def test_two_builds_of_a_program_for_windows_are_equal(self):
         (self.root / "hello.sx").write_text("main :: () {}\n")
         build = (SX, "build", "--target", "win64-gnu", "--self-contained", "hello.sx", "-o", "hello.exe")
