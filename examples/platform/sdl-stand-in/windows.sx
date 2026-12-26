@@ -1,0 +1,141 @@
+// The rest of a stand-in for SDL on Windows: its window is one of Win32, on a
+// display whose scale the example sets. As SDL does, it counts pixels.
+@import "modules/std.sx";
+@import "modules/ffi/sdl3.sx";
+@import "modules/platform/sdl_windows.sx";
+@import "queue.sx";
+
+display :: scope {
+    private user32 :: @library "user32";
+
+    private WindowClass :: struct {
+        size: u32;
+        style: u32 = 0;
+        proc: (window: *void, message: u32, w: usize, l: ?*void) -> isize @abi(.c);
+        extra: [2]i32 = .[0, 0];
+        instance: ?*void = null;
+        icons: [4]?*void = .[null, null, null, null];
+        name: [*]u16;
+        small: ?*void = null;
+    }
+    private Size :: struct { w: i32; h: i32; }
+
+    private RegisterClassExW :: (class: *WindowClass) -> u16 @extern(user32);
+    private CreateWindowExW :: (ex: u32, class: [*]u16, title: ?[*]u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: ?*void, menu: ?*void, instance: ?*void, data: ?*void) -> *void @extern(user32);
+    private DestroyWindow :: (window: *void) -> i32 @extern(user32);
+    private DefWindowProcW :: (window: *void, message: u32, w: usize, l: ?*void) -> isize @extern(user32);
+    private SendMessageW :: (window: *void, message: u32, w: usize, l: ?*void) -> isize @extern(user32);
+    private GetClientRect :: (window: *void, rect: *SdlWindowsRect) -> i32 @extern(user32);
+    private GetWindowRect :: (window: *void, rect: *SdlWindowsRect) -> i32 @extern(user32);
+    private AdjustWindowRectExForDpi :: (rect: *SdlWindowsRect, style: u32, menu: i32, ex: u32, dpi: u32) -> i32 @extern(user32);
+
+    private WS_OVERLAPPEDWINDOW :u32: 0x00CF0000;
+    private WM_SIZE :u32: 0x0005;
+    private WM_NCCALCSIZE :u32: 0x0083;
+    private NAME : [3]u16 : .['s' as u16, 'x' as u16, 0];
+
+    // The dots per inch of the display that the window is on.
+    dpi : u32 = 96;
+    private dpiOf :: (window: *void) -> u32 @export("GetDpiForWindow") { dpi }
+
+    // Whether the user lets Windows animate.
+    animates := true;
+    private parameters :: (action: u32, size: u32, value: *void, flags: u32) -> i32 @export("SystemParametersInfoW") {
+        (value as *i32).* = if animates then 1 else 0;
+        1
+    }
+
+    // What the borders and the title bar add around the content at `at` dots per
+    // inch.
+    private frameAt :: (at: u32) -> SdlWindowsRect {
+        frame : SdlWindowsRect = .{ left = 0, top = 0, right = 0, bottom = 0 };
+        AdjustWindowRectExForDpi(*frame, WS_OVERLAPPEDWINDOW, 0, 0, at);
+        frame
+    }
+
+    private onMessage :: (window: *void, message: u32, w: usize, l: ?*void) -> isize @abi(.c) {
+        if message == WM_SIZE {
+            r : SdlWindowsRect = ---;
+            GetClientRect(window, *r);
+            standIn.size = .{ x = 0, y = 0, w = r.right, h = r.bottom };
+            resized : SDL_Event = .windowResized(.{ timestamp = 0, windowId = 1, data1 = r.right, data2 = r.bottom });
+            if filter := watch { filter(watched, *resized); }
+            SDL_PushEvent(*resized);
+        }
+        if message == WM_NCCALCSIZE {
+            content := l?! as *SdlWindowsRect;
+            frame := frameAt(dpi);
+            content.left -= frame.left;
+            content.top -= frame.top;
+            content.right -= frame.right;
+            content.bottom -= frame.bottom;
+            return 0;
+        }
+        if message == WM_GETDPISCALEDSIZE {
+            // SDL keeps the pixels of the content.
+            frame := frameAt(w as u32);
+            (l?! as *Size).* = .{ w = standIn.size.w + frame.right - frame.left, h = standIn.size.h + frame.bottom - frame.top };
+            return 1;
+        }
+        DefWindowProcW(window, message, w, l)
+    }
+
+    // The user drags the window to a display of `to` dots per inch. Windows asks
+    // for the size there, and scales the whole window if it gets no answer.
+    drag :: (to: u32) {
+        window := standIn.systemWindow?!;
+        r : SdlWindowsRect = ---;
+        GetWindowRect(window, *r);
+        size := Size{ w = r.right - r.left, h = r.bottom - r.top };
+        if SendMessageW(window, WM_GETDPISCALEDSIZE, to as usize, *size) == 0 {
+            size = .{ w = size.w * to as i32 / dpi as i32, h = size.h * to as i32 / dpi as i32 };
+        }
+        dpi = to;
+        r = .{ left = 50, top = 60, right = 50 + size.w, bottom = 60 + size.h };
+        SendMessageW(window, WM_DPICHANGED, to as usize << 16 | to as usize, *r);
+    }
+
+    // Windows tells its windows that a setting changed.
+    tellSettings :: () { SendMessageW(standIn.systemWindow?!, WM_SETTINGCHANGE, 0, null); }
+
+    private Watch :: (data: ?*void, event: *SDL_Event) -> bool @abi(.c);
+    private watch : ?Watch = null;
+    private watched : ?*void = null;
+    private addWatch :: (filter: *void, data: *void) -> bool @export("SDL_AddEventWatch") {
+        watch = filter as Watch;
+        watched = data;
+        true
+    }
+    private removeWatch :: (filter: *void, data: *void) @export("SDL_RemoveEventWatch") { watch = null; }
+
+    private contentScale :: (id: u32) -> f32 @export("SDL_GetDisplayContentScale") { dpi as f32 / 96.0 }
+    private createWindow :: (title: [*:0]u8, w: i32, h: i32, flags: u64) -> *void @export("SDL_CreateWindow") {
+        class := WindowClass{ size = @sizeOf(WindowClass) as u32, proc = onMessage, name = *NAME[0] };
+        RegisterClassExW(*class);
+        frame := frameAt(dpi);
+        window := CreateWindowExW(0, *NAME[0], null, WS_OVERLAPPEDWINDOW, 0, 0, w + frame.right - frame.left, h + frame.bottom - frame.top, null, null, null, null);
+        standIn.systemWindow = window;
+        standIn.size = .{ x = 0, y = 0, w = w, h = h };
+        window
+    }
+    private destroyWindow :: (window: *void) @export("SDL_DestroyWindow") {
+        DestroyWindow(window);
+        standIn.systemWindow = null;
+    }
+
+    private init :: (flags: u32) -> bool @export("SDL_Init") { true }
+    private quit :: () @export("SDL_Quit") {}
+    private basePath :: () -> [*:0]u8 @export("SDL_GetBasePath") { "" }
+    private primary :: () -> u32 @export("SDL_GetPrimaryDisplay") { 1 }
+    private bounds :: (id: u32, rect: *SDL_Rect) -> bool @export("SDL_GetDisplayUsableBounds") { false }
+    private counter :: () -> u64 @export("SDL_GetPerformanceCounter") { 0 }
+    private frequency :: () -> u64 @export("SDL_GetPerformanceFrequency") { 1 }
+    private glAttribute :: (attribute: i32, value: i32) -> bool @export("SDL_GL_SetAttribute") { true }
+    private glContext :: (window: *void) -> *void @export("SDL_GL_CreateContext") { null }
+    private glInterval :: (interval: i32) -> bool @export("SDL_GL_SetSwapInterval") { true }
+    private glAddress :: (name: [*:0]u8) -> *void @export("SDL_GL_GetProcAddress") { null }
+    private glDestroy :: (glContext: *void) -> bool @export("SDL_GL_DestroyContext") { true }
+    private glSwap :: (window: *void) -> bool @export("SDL_GL_SwapWindow") { true }
+    private metalView :: (window: *void) -> *void @export("SDL_Metal_CreateView") { window }
+    private destroyView :: (view: *void) @export("SDL_Metal_DestroyView") {}
+}
