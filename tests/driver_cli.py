@@ -6,6 +6,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -89,6 +90,20 @@ main :: () { print("{}\n", lib.repro_scale(21)); }
                 job.result()
         for name, value in programs.items():
             self.invoke(self.root / name, status=value)
+
+    def test_a_program_for_windows_gets_the_suffix_exe(self):
+        (self.root / "hello.sx").write_text("main :: () {}\n")
+        self.invoke(SX, "build", "--target", "win64-gnu", "--self-contained", "hello.sx")
+        self.assertEqual((self.root / "hello.exe").read_bytes()[:2], b"MZ")
+
+    def test_two_builds_of_a_program_for_windows_are_equal(self):
+        (self.root / "hello.sx").write_text("main :: () {}\n")
+        build = (SX, "build", "--target", "win64-gnu", "--self-contained", "hello.sx", "-o", "hello.exe")
+        self.invoke(*build)
+        first = (self.root / "hello.exe").read_bytes()
+        time.sleep(1.1)  # The header of a program holds the time in seconds.
+        self.invoke(*build)
+        self.assertEqual((self.root / "hello.exe").read_bytes(), first)
 
     def test_sox_compile_only_writes_a_relocatable_object(self):
         (self.root / "app.sx").write_text('start :: () -> i64 @abi(.c) @export("_start") { return 7; }\n')
