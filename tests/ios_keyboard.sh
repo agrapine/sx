@@ -114,20 +114,21 @@ chat() {
     SIMCTL_CHILD_SX_STEPS=6 xcrun simctl launch --console-pty --terminate-running-process \
         "$UDID" "$CHAT_ID" >"$WORK/chat.log" 2>&1 &
     APP=$!
-    "$ROOT_DIR/tests/ios_touches.sh" "$UDID" "$CHAT_ID" "
-        wait 1000
+    # A touch waits until the app is through with the step before.
+    SX_TOUCHES_LOG="$WORK/chat.log" "$ROOT_DIR/tests/ios_touches.sh" "$UDID" "$CHAT_ID" "
+        until 1 reduce
         touch 150 -56
-        wait 1200
+        until 1 step
         key Return
-        wait 1200
+        until 2 step
         touch 150 250 150 250 900
-        wait 1200
+        until 3 step
         touch 150 250 150 -200 700 150 -200 100 150 -270 250 150 -270 250
-        wait 1200
+        until 4 step
         touch 150 250 150 -150 200
-        wait 6000
+        until 5 step
         touch 150 -56
-        wait 1200" || STATUS=1
+        until 6 step" || STATUS=1
     kill -0 "$APP" 2>/dev/null && sleep 2
     kill "$APP" 2>/dev/null
     wait "$APP" 2>/dev/null

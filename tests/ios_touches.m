@@ -73,6 +73,16 @@ static XCPointerEventPath *finger(NSArray<NSNumber *> *path, NSTimeInterval star
         [words removeObjectAtIndex:0];
         if ([what isEqualToString:@"wait"]) {
             [NSThread sleepForTimeInterval:words[0].doubleValue / 1000.0];
+        } else if ([what isEqualToString:@"until"]) {
+            // For 30 seconds.
+            NSInteger found = 0;
+            for (int i = 0; i < 300 && found < words[0].integerValue; i++) {
+                [NSThread sleepForTimeInterval:0.1];
+                found = 0;
+                NSString *log = [NSString stringWithContentsOfFile:env[@"SX_TOUCHES_LOG"] encoding:NSUTF8StringEncoding error:nil];
+                for (NSString *said in [log componentsSeparatedByString:@"\n"]) found += [said hasPrefix:words[1]];
+            }
+            XCTAssertTrue(found >= words[0].integerValue, @"the app does not say: %@", line);
         } else if ([what isEqualToString:@"key"]) {
             CGRect key = app.keyboards.buttons[words[0]].frame;
             NSArray<NSNumber *> *path = @[@(CGRectGetMidX(key)), @(CGRectGetMidY(key)), @(CGRectGetMidX(key)), @(CGRectGetMidY(key)), @60];

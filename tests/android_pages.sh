@@ -138,6 +138,11 @@ play() {
     device shell am force-stop "$PACKAGE"
     device logcat -c
     device shell am start -W -n "$PACKAGE/co.swipelab.sx.SxBasicActivity" >/dev/null
+    # The app logs its width with the first frame.
+    for _ in $(seq 150); do
+        device logcat -d -v raw -s sxpages | grep -q '^W ' && break
+        sleep 0.2
+    done
     device shell monkey -p "$PACKAGE" -f /data/local/tmp/sxpages 1 >"$WORK/monkey" 2>&1 || { tail -5 "$WORK/monkey"; STATUS=1; }
     device logcat -d -v raw -s sxpages | tr -d '\r' | grep '^[WTSFKR] ' >"$WORK/lines"
     [[ -n "${SX_PAGES_LOG:-}" ]] && cp "$WORK/lines" "$SX_PAGES_LOG.${1// /-}"
@@ -168,11 +173,11 @@ play "a finger right after another" "
     wait 150
     touch 380 500 330 500 80 60 500 300
     wait 1500
-    touch 10 500 170 500 200
+    touch 10 500 200 500 220
     wait 50
-    touch 10 500 170 500 200
+    touch 10 500 200 500 220
     wait 5000
-    touch 10 500 170 500 200
+    touch 10 500 200 500 220
     wait 60
     touch 40 600
     wait 1500" " gone kept gone gone gone" "R Task 1"
