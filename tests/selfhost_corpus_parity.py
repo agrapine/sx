@@ -20,7 +20,6 @@ import argparse
 import atexit
 import base64
 import concurrent.futures
-import contextlib
 import dataclasses
 import fnmatch
 import inspect
@@ -461,15 +460,21 @@ def kill_tree(p):
 
 
 def run_proc(argv, cwd, env, timeout):
-    p = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=not ON_WINDOWS)
-    try:
-        out, err = p.communicate(timeout=timeout)
-        timed_out = False
-    except subprocess.TimeoutExpired:
-        kill_tree(p)
-        out, err = p.communicate()
-        timed_out = True
+    # A pipe ends only when each process that inherits it ends, and Wine leaves
+    # processes that do not end, such as the desktop of a window.
+    with tempfile.TemporaryFile() as out_file, tempfile.TemporaryFile() as err_file:
+        p = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                             stdout=out_file, stderr=err_file, start_new_session=not ON_WINDOWS)
+        try:
+            p.wait(timeout=timeout)
+            timed_out = False
+        except subprocess.TimeoutExpired:
+            kill_tree(p)
+            p.wait()
+            timed_out = True
+        out_file.seek(0)
+        err_file.seek(0)
+        out, err = out_file.read(), err_file.read()
     rc = p.returncode
     sig = None
     if rc < 0:
@@ -1172,16 +1177,6 @@ def preview_snapshots(examples, cand, host, output):
             print(path)
 
 
-@contextlib.contextmanager
-def wine_services():
-    """Hold the services of Wine: the first program starts them, and they inherit its output pipes."""
-    shell = subprocess.Popen(["wine", "cmd"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    try:
-        yield
-    finally:
-        shell.communicate()
-
-
 def compare(args, examples_dir, filters, candidate, report=None, progress=True, out=sys.stdout, host=None, listed=None):
     """Run the comparison. Returns (clean, results)."""
     # Keep compiler diagnostics relative to the checkout by using canonical paths.
@@ -1197,8 +1192,7 @@ def compare(args, examples_dir, filters, candidate, report=None, progress=True, 
             return True, []
         if progress:
             print(f"selfhost_corpus_parity: {len(examples)} examples, {args.jobs} jobs", file=sys.stderr, flush=True)
-        with wine_services() if args.wine else contextlib.nullcontext():
-            results = run_corpus(examples, cand, args.jobs, host, progress)
+        results = run_corpus(examples, cand, args.jobs, host, progress)
         clean = summarize(results, bool(filters), host, out, listed is not None)
         if report:
             write_report(report, results, {
@@ -1716,6 +1710,14 @@ def self_test(args):
     check([expected_of(ex, make_plan(ex, HostTools(name)))[0] for ex in (aborts, returns) for name in ("linux", "win64")]
           == [134, WINDOWS_ABORT, 134, 134],
           "a program that aborts exits 134 on Linux and WINDOWS_ABORT on Windows, and one that returns 134 exits 134 on both")
+    leaves_child = ("import subprocess, sys\n"
+                    "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'], start_new_session=True)\n"
+                    "print(child.pid)\n")
+    proc = run_proc([sys.executable, "-c", leaves_child], ROOT, dict(os.environ), 10)
+    check(not proc.timeout and proc.exit == 0 and proc.stdout.strip().isdigit(),
+          "a program ends with its own process, though a child in another session holds its output")
+    if not proc.timeout:
+        os.kill(int(proc.stdout), signal.SIGTERM)
     check(manifest_error({"target": "linux", "expect_symbols": ["main"]}) is None
           and manifest_error({"unknown": True}) == "unknown directive 'unknown'"
           and manifest_error({"bundle": {"holds": [{"bad": ""}]}}) == "unknown field 'bundle.holds.bad'",
