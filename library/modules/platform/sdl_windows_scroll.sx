@@ -1,0 +1,236 @@
+// The scrolls of a precision touchpad in a window of SDL's on Windows, which
+// SDL gives as the steps of a wheel. A view of DirectManipulation takes the
+// fingers in their place. It shows nothing: the travel of its content is the
+// scroll.
+@import "modules/std/atomic.sx";
+@import "modules/std/core.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/time.sx";
+@import "modules/ffi/directmanipulation.sx";
+@import "modules/ffi/sdl3.sx";
+@import "modules/platform/sdl_scroll.sx";
+@import "modules/platform/sdl_windows.sx";
+@import "modules/platform/windows_scroll.sx";
+@import "modules/ui/types.sx";
+
+private user32 :: @library "user32";
+private GetPointerType :: (pointer: u32, type: *i32) -> i32 @extern(user32);
+
+DM_POINTERHITTEST :u32: 0x0250;
+private PT_TOUCHPAD :i32: 5;
+// The side of the view in pixels.
+private SIDE :: 1000;
+// How often the view moves its content while the app rests.
+private UPDATE_NS :: 4_000_000;
+
+private dm :: directManipulation;
+
+// The touchpads over the content of one window. DirectManipulation holds
+// references to it, and the last one frees it.
+SdlWindowsTouchpad :: struct {
+    private handler: dm.ViewportEventHandler;
+    private interactions: InteractionHandler;
+    private refs: atomic.Atomic(u32) = .{ value = 1 };
+    private gpa: Allocator;
+    private window: *void;
+    // Null once closed.
+    private inputs: ?*SdlScrolls;
+    private manager: *dm.Manager;
+    private updates: *dm.UpdateManager;
+    private viewport: *dm.Viewport;
+    private cookie: ?u32 = null;
+    private gesture: windowsScroll.Gesture = .{};
+    private interacts: bool = false;
+    private updated: i64 = 0;
+
+    // The inputs go to `inputs`. Null where the system has no
+    // DirectManipulation.
+    open :: (window: *void, inputs: *SdlScrolls) -> ?*SdlWindowsTouchpad {
+        handle := sdlWindowsHandle(window) ?? return null;
+        if dm.CoInitializeEx(null, dm.COINIT_APARTMENTTHREADED) < 0 { return null; }
+        self := SdlWindowsTouchpad.make(window, handle, inputs) ?? {
+            dm.CoUninitialize();
+            return null;
+        };
+        if self.listen(handle) { return self; }
+        self.close();
+        null
+    }
+
+    make :: (window: *void, handle: *void, inputs: *SdlScrolls) -> ?*SdlWindowsTouchpad {
+        class := dm.CLSID_MANAGER;
+        iid := dm.IID_MANAGER;
+        out : *void = null;
+        if dm.CoCreateInstance(*class, null, dm.CLSCTX_INPROC_SERVER, *iid, *out) < 0 { return null; }
+        manager := out as *dm.Manager;
+        iid = dm.IID_UPDATE_MANAGER;
+        if manager.calls.getUpdateManager(manager, *iid, *out) < 0 {
+            dm.release(manager);
+            return null;
+        }
+        updates := out as *dm.UpdateManager;
+        iid = dm.IID_VIEWPORT;
+        if manager.calls.createViewport(manager, null, handle, *iid, *out) < 0 {
+            dm.release(updates);
+            dm.release(manager);
+            return null;
+        }
+        self := mem.make(context.allocator, SdlWindowsTouchpad{
+            handler = .{ calls = *HANDLER_CALLS },
+            interactions = .{ base = .{ calls = *INTERACTION_CALLS }, touchpad = null },
+            gpa = context.allocator,
+            window = window,
+            inputs = inputs,
+            manager = manager,
+            updates = updates,
+            viewport = out as *dm.Viewport,
+        });
+        self.interactions.touchpad = self;
+        self
+    }
+
+    listen :: (self: *SdlWindowsTouchpad, handle: *void) -> bool {
+        v := self.viewport;
+        configuration := dm.INTERACTION | dm.TRANSLATION_X | dm.TRANSLATION_Y | dm.TRANSLATION_INERTIA | dm.RAILS_X | dm.RAILS_Y;
+        if v.calls.activateConfiguration(v, configuration) < 0 { return false; }
+        if v.calls.setViewportOptions(v, dm.MANUAL_UPDATE) < 0 { return false; }
+        cookie : u32 = 0;
+        if v.calls.addEventHandler(v, handle, *self.handler, *cookie) < 0 { return false; }
+        self.cookie = cookie;
+        rect := dm.Rect{ left = 0, top = 0, right = SIDE, bottom = SIDE };
+        if v.calls.setViewportRect(v, *rect) < 0 { return false; }
+        if self.manager.calls.activate(self.manager, handle) < 0 { return false; }
+        if v.calls.enable(v) < 0 { return false; }
+        self.update();
+        true
+    }
+
+    // Hands the view the contact that a `DM_POINTERHITTEST` with `w` tells of.
+    // The touches of a screen stay SDL's.
+    take :: (self: *SdlWindowsTouchpad, w: usize) {
+        pointer := (w & 0xFFFF) as u32;
+        type : i32 = 0;
+        if GetPointerType(pointer, *type) == 0 or type != PT_TOUCHPAD { return; }
+        if self.viewport.calls.setContact(self.viewport, pointer) < 0 { return; }
+        // A touch stops the coast before the view tells of it.
+        if self.gesture.coasts() { self.push(self.gesture.touch()); }
+    }
+
+    // Moves the content of the view on to now.
+    update :: (self: *SdlWindowsTouchpad) {
+        self.updated = time.monoNs();
+        self.updates.calls.update(self.updates, null);
+    }
+
+    // When the next update is due. Null while no finger and no momentum moves
+    // the content.
+    due :: (self: *SdlWindowsTouchpad) -> ?i64 =>
+        if self.interacts or self.gesture.active() then self.updated + UPDATE_NS else null;
+
+    close :: (self: *SdlWindowsTouchpad) {
+        self.inputs = null;
+        v := self.viewport;
+        v.calls.stop(v);
+        v.calls.disable(v);
+        if cookie := self.cookie { v.calls.removeEventHandler(v, cookie); }
+        v.calls.abandon(v);
+        if handle := sdlWindowsHandle(self.window) { self.manager.calls.deactivate(self.manager, handle); }
+        dm.release(v);
+        dm.release(self.updates);
+        dm.release(self.manager);
+        self.drop();
+        dm.CoUninitialize();
+    }
+
+    push :: (self: *SdlWindowsTouchpad, step: ?windowsScroll.Step) {
+        s := step ?? return;
+        inputs := self.inputs ?? return;
+        scale := sdlWindowsScale(self.window);
+        at := Point.zero();
+        SDL_GetMouseState(*at.x, *at.y);
+        inputs.push(.{
+            header = .{ timeNs = time.monoNs() },
+            position = .{ x = at.x / scale, y = at.y / scale },
+            phase = s.phase,
+            delta = .{ x = s.delta.x / scale, y = s.delta.y / scale },
+            momentum = .system,
+        });
+    }
+
+    hold :: (self: *SdlWindowsTouchpad) -> u32 => self.refs.fetchAdd(1, .acqRel) + 1;
+
+    drop :: (self: *SdlWindowsTouchpad) -> u32 {
+        left := self.refs.fetchSub(1, .acqRel) - 1;
+        if left == 0 { mem.free(self.gpa, self); }
+        left
+    }
+
+    query :: (self: *SdlWindowsTouchpad, iid: *dm.Guid, out: **void) -> i32 {
+        if iid.* == dm.IID_INTERACTION_EVENT_HANDLER {
+            out.* = *self.interactions;
+        } else if iid.* == dm.IID_VIEWPORT_EVENT_HANDLER or iid.* == dm.IID_UNKNOWN {
+            out.* = self;
+        } else {
+            out.* = null;
+            return dm.E_NOINTERFACE;
+        }
+        self.hold();
+        dm.S_OK
+    }
+}
+
+private InteractionHandler :: struct {
+    base: dm.InteractionEventHandler;
+    touchpad: *SdlWindowsTouchpad;
+}
+
+private HANDLER_CALLS := dm.ViewportEventHandlerCalls{
+    queryInterface = handlerQuery, addRef = handlerAddRef, release = handlerRelease,
+    statusChanged = statusChanged, viewportUpdated = viewportUpdated, contentUpdated = contentUpdated,
+};
+private INTERACTION_CALLS := dm.InteractionEventHandlerCalls{
+    queryInterface = interactionQuery, addRef = interactionAddRef, release = interactionRelease, interacted = interacted,
+};
+
+private handlerQuery :: (self: *dm.ViewportEventHandler, iid: *dm.Guid, out: **void) -> i32 @abi(.c) {
+    (self as *void as *SdlWindowsTouchpad).query(iid, out)
+}
+private handlerAddRef :: (self: *dm.ViewportEventHandler) -> u32 @abi(.c) { (self as *void as *SdlWindowsTouchpad).hold() }
+private handlerRelease :: (self: *dm.ViewportEventHandler) -> u32 @abi(.c) { (self as *void as *SdlWindowsTouchpad).drop() }
+
+private statusChanged :: (self: *dm.ViewportEventHandler, viewport: *dm.Viewport, current: i32, previous: i32) -> i32 @abi(.c) {
+    touchpad := self as *void as *SdlWindowsTouchpad;
+    touchpad.push(touchpad.gesture.turn(current as windowsScroll.Status));
+    // An f32 far from 0 holds no part of a pixel, so the content starts again at 0.
+    if !touchpad.gesture.active() and touchpad.gesture.moved() {
+        if viewport.calls.zoomToRect(viewport, 0.0, 0.0, SIDE as f32, SIDE as f32, 0) >= 0 { touchpad.gesture.rewind(); }
+    }
+    dm.S_OK
+}
+private viewportUpdated :: (self: *dm.ViewportEventHandler, viewport: *dm.Viewport) -> i32 @abi(.c) { dm.S_OK }
+private contentUpdated :: (self: *dm.ViewportEventHandler, viewport: *dm.Viewport, content: *dm.Content) -> i32 @abi(.c) {
+    touchpad := self as *void as *SdlWindowsTouchpad;
+    matrix : [6]f32 = @default;
+    if content.calls.getContentTransform(content, *matrix[0], matrix.len as u32) < 0 { return dm.S_OK; }
+    touchpad.push(touchpad.gesture.move(.{ x = matrix[4], y = matrix[5] }));
+    dm.S_OK
+}
+
+private interactionQuery :: (self: *dm.InteractionEventHandler, iid: *dm.Guid, out: **void) -> i32 @abi(.c) {
+    (self as *void as *InteractionHandler).touchpad.query(iid, out)
+}
+private interactionAddRef :: (self: *dm.InteractionEventHandler) -> u32 @abi(.c) { (self as *void as *InteractionHandler).touchpad.hold() }
+private interactionRelease :: (self: *dm.InteractionEventHandler) -> u32 @abi(.c) { (self as *void as *InteractionHandler).touchpad.drop() }
+
+private interacted :: (self: *dm.InteractionEventHandler, viewport: *dm.Viewport, interaction: i32) -> i32 @abi(.c) {
+    touchpad := (self as *void as *InteractionHandler).touchpad;
+    if interaction == dm.INTERACTION_BEGIN {
+        touchpad.interacts = true;
+        touchpad.push(touchpad.gesture.touch());
+    }
+    if interaction == dm.INTERACTION_END {
+        touchpad.interacts = false;
+        touchpad.push(touchpad.gesture.leave());
+    }
+    dm.S_OK
+}
