@@ -1,0 +1,214 @@
+// A precision touchpad under the window of the stand-in for SDL on Windows. It
+// scrolls through a stand-in for DirectManipulation where the app hands it the
+// contact, and turns the wheel of SDL elsewhere, as Windows does.
+@import "modules/std.sx";
+@import "modules/ffi/directmanipulation.sx";
+@import "modules/ffi/sdl3.sx";
+@import "modules/platform/windows_scroll.sx";
+@import "queue.sx";
+
+touchpad :: scope {
+    private dm :: directManipulation;
+    private user32 :: @library "user32";
+    private SendMessageW :: (window: *void, message: u32, w: usize, l: ?*void) -> isize @extern(user32);
+
+    private DM_POINTERHITTEST :u32: 0x0250;
+    private FINGERS :u32: 7;
+    private SCREEN :u32: 9;
+    private PT_TOUCH :i32: 2;
+    private PT_TOUCHPAD :i32: 5;
+
+    private managerCalls : dm.ManagerCalls = ---;
+    private updateCalls : dm.UpdateManagerCalls = ---;
+    private viewportCalls : dm.ViewportCalls = ---;
+    private contentCalls : dm.ContentCalls = ---;
+    private manager := dm.Manager{ calls = *managerCalls };
+    private updates := dm.UpdateManager{ calls = *updateCalls };
+    private viewport := dm.Viewport{ calls = *viewportCalls };
+    private content := dm.Content{ calls = *contentCalls };
+
+    // How many references the app holds to the objects of the system.
+    held := 0;
+    private handler : ?*dm.ViewportEventHandler = null;
+    private interactions : ?*dm.InteractionEventHandler = null;
+    private touched := false;
+    private interacting := false;
+    // The latest status in `changes`, and the one that the app knows.
+    private next : windowsScroll.Status = .building;
+    private status : windowsScroll.Status = .building;
+    private x : f32 = 0.0;
+    private y : f32 = 0.0;
+    private shownX : f32 = 0.0;
+    private shownY : f32 = 0.0;
+
+    private Change :: enum {
+        status: windowsScroll.Status;
+        travel: struct { x: f32; y: f32; };
+        end;
+    }
+    // What the next update of the app gets.
+    private changes : List(Change) = .{ allocator = mem.kAllocator };
+
+    private create :: (class: *dm.Guid, outer: ?*void, where: u32, iid: *dm.Guid, out: **void) -> i32 @export("CoCreateInstance") {
+        unknown := dm.UnknownCalls{ queryInterface = query, addRef = addRef, release = release };
+        managerCalls.unknown = unknown;
+        managerCalls.activate = managerWindow;
+        managerCalls.deactivate = managerWindow;
+        managerCalls.getUpdateManager = getUpdates;
+        managerCalls.createViewport = createViewport;
+        updateCalls.unknown = unknown;
+        updateCalls.update = update;
+        viewportCalls.unknown = unknown;
+        viewportCalls.enable = enable;
+        viewportCalls.disable = viewportDone;
+        viewportCalls.setContact = setContact;
+        viewportCalls.setViewportRect = setRect;
+        viewportCalls.zoomToRect = zoom;
+        viewportCalls.setViewportOptions = viewportNumber;
+        viewportCalls.activateConfiguration = viewportNumber;
+        viewportCalls.addEventHandler = addHandler;
+        viewportCalls.removeEventHandler = removeHandler;
+        viewportCalls.stop = viewportDone;
+        viewportCalls.abandon = viewportDone;
+        contentCalls.unknown = unknown;
+        contentCalls.getContentTransform = transform;
+        give(*manager, out)
+    }
+
+    private give :: (object: *void, out: **void) -> i32 {
+        held += 1;
+        out.* = object;
+        dm.S_OK
+    }
+    private query :: (self: *dm.Unknown, iid: *dm.Guid, out: **void) -> i32 @abi(.c) { dm.E_NOINTERFACE }
+    private addRef :: (self: *dm.Unknown) -> u32 @abi(.c) {
+        held += 1;
+        held as u32
+    }
+    private release :: (self: *dm.Unknown) -> u32 @abi(.c) {
+        held -= 1;
+        held as u32
+    }
+    private managerWindow :: (self: *dm.Manager, window: *void) -> i32 @abi(.c) { dm.S_OK }
+    private getUpdates :: (self: *dm.Manager, iid: *dm.Guid, out: **void) -> i32 @abi(.c) { give(*updates, out) }
+    private createViewport :: (self: *dm.Manager, frames: ?*void, window: *void, iid: *dm.Guid, out: **void) -> i32 @abi(.c) { give(*viewport, out) }
+
+    private viewportDone :: (self: *dm.Viewport) -> i32 @abi(.c) { dm.S_OK }
+    private viewportNumber :: (self: *dm.Viewport, number: u32) -> i32 @abi(.c) { dm.S_OK }
+    private setRect :: (self: *dm.Viewport, rect: *dm.Rect) -> i32 @abi(.c) { dm.S_OK }
+    private enable :: (self: *dm.Viewport) -> i32 @abi(.c) {
+        turn(.enabled);
+        turn(.ready);
+        dm.S_OK
+    }
+    private turn :: (to: windowsScroll.Status) {
+        if next == to { return; }
+        next = to;
+        changes.append(.status(to));
+    }
+    private addHandler :: (self: *dm.Viewport, window: *void, to: *dm.ViewportEventHandler, cookie: *u32) -> i32 @abi(.c) {
+        iid := dm.IID_INTERACTION_EVENT_HANDLER;
+        out : *void = null;
+        if to.calls.queryInterface(to, *iid, *out) >= 0 { interactions = out as *dm.InteractionEventHandler; }
+        to.calls.addRef(to);
+        handler = to;
+        cookie.* = 1;
+        dm.S_OK
+    }
+    private removeHandler :: (self: *dm.Viewport, cookie: u32) -> i32 @abi(.c) {
+        if h := handler { h.calls.release(h); }
+        if i := interactions { i.calls.release(i); }
+        handler = null;
+        interactions = null;
+        dm.S_OK
+    }
+    private setContact :: (self: *dm.Viewport, pointer: u32) -> i32 @abi(.c) {
+        touched = true;
+        if next == .inertia { turn(.running); }
+        if !interacting { if i := interactions { i.calls.interacted(i, *viewport, dm.INTERACTION_BEGIN); } }
+        interacting = true;
+        dm.S_OK
+    }
+    // The view shows its content where the content began.
+    private zoom :: (self: *dm.Viewport, left: f32, top: f32, right: f32, bottom: f32, animate: i32) -> i32 @abi(.c) {
+        x = -left;
+        y = -top;
+        dm.S_OK
+    }
+    private transform :: (self: *dm.Content, matrix: *f32, count: u32) -> i32 @abi(.c) {
+        m := matrix as [*]f32;
+        for i in 0..count as i64 { m[i] = 0.0; }
+        m[0] = 1.0;
+        m[3] = 1.0;
+        m[4] = x;
+        m[5] = y;
+        dm.S_OK
+    }
+
+    private update :: (self: *dm.UpdateManager, frames: ?*void) -> i32 @abi(.c) {
+        while changes.len > 0 {
+            h := handler ?? return dm.S_OK;
+            match changes.remove(0) {
+                case .status: |to| {
+                    was := status;
+                    status = to;
+                    h.calls.statusChanged(h, *viewport, to as i32, was as i32);
+                }
+                case .travel: |by| {
+                    x += by.x;
+                    y += by.y;
+                }
+                case .end: {
+                    interacting = false;
+                    if i := interactions { i.calls.interacted(i, *viewport, dm.INTERACTION_END); }
+                }
+            }
+            if x != shownX or y != shownY {
+                shownX = x;
+                shownY = y;
+                h.calls.contentUpdated(h, *viewport, *content);
+            }
+        }
+        dm.S_OK
+    }
+
+    private pointerType :: (pointer: u32, type: *i32) -> i32 @export("GetPointerType") {
+        type.* = if pointer == FINGERS then PT_TOUCHPAD else PT_TOUCH;
+        1
+    }
+
+    // Two fingers come on the pad.
+    touch :: () {
+        touched = false;
+        SendMessageW(standIn.systemWindow?!, DM_POINTERHITTEST, FINGERS as usize, null);
+    }
+
+    // A finger comes on the screen. Whether the app gives it to the touchpad's view.
+    touchScreen :: () -> bool {
+        touched = false;
+        SendMessageW(standIn.systemWindow?!, DM_POINTERHITTEST, SCREEN as usize, null);
+        touched
+    }
+
+    // The content moves right by `dx` pixels and down by `dy`: under the fingers, or
+    // as it coasts.
+    travel :: (dx: f32, dy: f32) {
+        if !touched {
+            wheel : SDL_Event = .mouseWheel(.{ timestamp = 0, windowId = 1, which = 0, x = -dx / 120.0, y = dy / 120.0, direction = 0, mouseX = 0.0, mouseY = 0.0 });
+            SDL_PushEvent(*wheel);
+            return;
+        }
+        if next == .ready { turn(.running); }
+        changes.append(.travel(.{ x = dx, y = dy }));
+    }
+
+    // The content comes to rest, with no finger on the pad.
+    lift :: () {
+        if !touched { return; }
+        turn(.ready);
+        changes.append(.end);
+    }
+
+    // The fingers lift off a content that moves.
+    flick :: () { if touched { turn(.inertia); } }
+}
