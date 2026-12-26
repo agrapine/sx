@@ -66,10 +66,24 @@ fi
 
 xcrun simctl install "$UDID" "$WORK/SxWeb.app" || exit 1
 
+# Sets VoiceOver on or off, as the Settings app does, and tells the
+# simulator's processes.
+voiceover() {
+    xcrun simctl spawn "$UDID" defaults write com.apple.Accessibility VoiceOverTouchEnabled -bool "$1"
+    xcrun simctl spawn "$UDID" notifyutil -p com.apple.accessibility.cache.vot >/dev/null
+}
+
 OUT=$(SIMCTL_CHILD_SX_WEB_CHECK=1 xcrun simctl launch --console-pty --terminate-running-process "$UDID" "$BUNDLE_ID" 2>&1)
 printf '%s\n' "$OUT" | grep -v '^\(20[0-9-]* [0-9:.]* \|co\.swipelab\.\)'
 STATUS=0
 grep -q '^web pages: ok' <<<"$OUT" || STATUS=1
+
+echo "== VoiceOver on"
+voiceover YES
+OUT=$(SIMCTL_CHILD_SX_WEB_CHECK=1 xcrun simctl launch --console-pty --terminate-running-process "$UDID" "$BUNDLE_ID" 2>&1)
+voiceover NO
+grep '^VoiceOver reads\|^web pages' <<<"$OUT"
+grep -q '^VoiceOver reads' <<<"$OUT" && grep -q '^web pages: ok' <<<"$OUT" || STATUS=1
 
 if [[ -n "$SHOT" ]]; then
     xcrun simctl launch --terminate-running-process "$UDID" "$BUNDLE_ID" >/dev/null || exit 1

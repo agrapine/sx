@@ -31,6 +31,7 @@ UIAccessibilityTraitSelected   : u64 @extern();
 UIAccessibilityTraitStaticText : u64 @extern();
 UIAccessibilityTraitHeader     : u64 @extern();
 UIAccessibilityTraitNotEnabled : u64 @extern();
+UIAccessibilityTraitAdjustable : u64 @extern();
 // The traits UIKit's own switch and text fields carry. The switch's is
 // UIAccessibilityTraitToggleButton, a symbol only from iOS 17; no public
 // symbol names a field's.
@@ -72,6 +73,10 @@ SxSpokenElement :: @ObjcClass("SxSpokenElement", extends = UIAccessibilityElemen
         if self.voice.activate(self) then 1 else 0
     }
 
+    accessibilityIncrement :: (self: *Self) { self.voice.change(self, 1); }
+
+    accessibilityDecrement :: (self: *Self) { self.voice.change(self, -1); }
+
     accessibilityScroll :: (self: *Self, direction: i64) -> BOOL {
         if self.voice.scroll(self, direction) then 1 else 0
     }
@@ -83,9 +88,11 @@ SxSpokenElement :: @ObjcClass("SxSpokenElement", extends = UIAccessibilityElemen
 SaidRegion :: struct {
     frame: Frame;
     hit: ?u64;
-    kind: SpokenKind;
+    role: Role;
     label: string = "";
     value: ?string = null;
+    on: ?bool = null;
+    taps: bool = false;
     traits: u64 = 0;
     page: ?Frame = null;
 }
@@ -96,9 +103,11 @@ SaidRegion :: struct {
 SpokenElement :: struct {
     element: *UIAccessibilityElement;
     hit: ?u64;
-    kind: SpokenKind;
+    role: Role;
     label: string;
     value: ?string;
+    on: ?bool;
+    taps: bool;
     traits: u64;
     frame: Frame;
     page: ?Frame;
@@ -116,6 +125,9 @@ VoiceOverElements :: struct {
     said: List(SaidRegion) = .{};
     kept: List(?i64) = .{};
     taken: List(bool) = .{};
+    // The views of the system among the elements, and those of the next publication.
+    natives: List(SpokenNative) = .{};
+    nextNatives: List(SpokenNative) = .{};
     // The scroll region VoiceOver turned a page of, until the next
     // publication says where the page landed.
     paged: ?Frame = null;
@@ -126,7 +138,7 @@ VoiceOverElements :: struct {
     // element, and an element hands its activation and its page turns to this
     // publication.
     deinit :: (self: *VoiceOverElements) {
-        if self.elements.len > 0 {
+        if self.elements.len + self.natives.len > 0 {
             if view := self.plat.glView {
                 view.setAccessibilityElements(null);
                 UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, null);
@@ -137,6 +149,8 @@ VoiceOverElements :: struct {
         self.next.deinit();
         self.said.deinit();
         self.kept.deinit();
+        self.natives.deinit();
+        self.nextNatives.deinit();
         self.taken.deinit()
     }
 
@@ -145,17 +159,14 @@ VoiceOverElements :: struct {
     retell :: (self: *VoiceOverElements, e: *SpokenElement, s: *SaidRegion) -> bool {
         a := self.elements.allocator;
         told := false;
-        if e.label != s.label {
+        if e.label != s.label or e.value != s.value or e.on != s.on {
             a.free(e.label);
-            e.label = a.clone(s.label);
-            e.element.setAccessibilityLabel(nsstring(e.label));
-            told = true;
-        }
-        if e.value != s.value {
             if v := e.value { a.free(v); }
+            e.label = a.clone(s.label);
             e.value = null;
             if v := s.value { e.value = a.clone(v); }
-            e.element.setAccessibilityValue(uikitValue(e.value));
+            e.on = s.on;
+            uikitWords(e);
             told = true;
         }
         if e.traits != s.traits {
@@ -167,7 +178,8 @@ VoiceOverElements :: struct {
             e.frame = s.frame;
             e.element.setAccessibilityFrameInContainerSpace(uikitRect(s.frame));
         }
-        e.kind = s.kind;
+        e.role = s.role;
+        e.taps = s.taps;
         e.page = s.page;
         told
     }
@@ -178,11 +190,10 @@ VoiceOverElements :: struct {
         made := SxSpokenElement.alloc();
         made.voice = self;
         element := made.initWithAccessibilityContainer(view);
-        e := SpokenElement{ element = element, hit = s.hit, kind = s.kind, label = a.clone(s.label), value = null,
-            traits = s.traits, frame = s.frame, page = s.page };
+        e := SpokenElement{ element = element, hit = s.hit, role = s.role, label = a.clone(s.label), value = null,
+            on = s.on, taps = s.taps, traits = s.traits, frame = s.frame, page = s.page };
         if v := s.value { e.value = a.clone(v); }
-        element.setAccessibilityLabel(nsstring(e.label));
-        element.setAccessibilityValue(uikitValue(e.value));
+        uikitWords(*e);
         element.setAccessibilityTraits(e.traits);
         element.setAccessibilityFrameInContainerSpace(uikitRect(e.frame));
         e
@@ -211,15 +222,21 @@ VoiceOverElements :: struct {
         null
     }
 
-    // VoiceOver activates the element `element`. One that acts runs its hit
-    // region's handler in the next frame, and the answer is whether it acts.
+    // VoiceOver activates the element `element`. One that takes a tap runs its hit
+    // region's handler in the next frame, and the answer is whether it takes one.
     activate :: (self: *VoiceOverElements, element: *void) -> bool {
         at := self.at(element) ?? return false;
         hit := self.elements.items[at].hit ?? return false;
-        // A slider acts, but not by a tap.
-        if self.elements.items[at].kind == .value { return false; }
+        if !self.elements.items[at].taps { return false; }
         self.plat.events.append(.input(.activate(.{ header = .{ timeNs = time.monoNs() }, element = hit })));
         true
+    }
+
+    // VoiceOver moves the value of the element `element` by a step.
+    change :: (self: *VoiceOverElements, element: *void, by: i64) {
+        at := self.at(element) ?? return;
+        hit := self.elements.items[at].hit ?? return;
+        self.plat.events.append(.input(.change(.{ header = .{ timeNs = time.monoNs() }, element = hit, by = by })));
     }
 
     // VoiceOver turns a page toward `direction` from the element `element`.
@@ -249,10 +266,12 @@ impl SpokenReader for VoiceOverElements {
     // when the element under its cursor changes what it says, and what a page
     // it turned shows first.
     publish :: (self: *VoiceOverElements, screen: SpokenScreen) {
-        if screen.spoken.len == 0 and self.elements.len == 0 { return; }
+        if screen.spoken.len + self.elements.len + self.natives.len == 0 { return; }
         view := self.plat.glView ?? return;
         self.said.len = 0;
+        self.nextNatives.len = 0;
         for r in screen.spoken {
+            if v := r.native { self.nextNatives.append(.{ at = self.said.len, view = v }); }
             s := uikitSaid(r, screen) ?? continue;
             self.said.append(s);
         }
@@ -260,7 +279,7 @@ impl SpokenReader for VoiceOverElements {
 
         next: *List(SpokenElement) = *self.next;
         next.len = 0;
-        moved := self.said.len != self.elements.len;
+        moved := self.said.len != self.elements.len or !spokenNativesStay(self.natives.items, self.nextNatives.items);
         // The element under VoiceOver's cursor, asked for once an element
         // tells something new.
         cursor : ?*void = null;
@@ -292,10 +311,13 @@ impl SpokenReader for VoiceOverElements {
         filled := next.*;
         self.next = self.elements;
         self.elements = filled;
+        placed := self.nextNatives;
+        self.nextNatives = self.natives;
+        self.natives = placed;
 
         if moved {
-            array := NSMutableArray.alloc().initWithCapacity(self.elements.len as u64);
-            for e in self.elements.items { array.addObject(e.element); }
+            array := NSMutableArray.alloc().initWithCapacity((self.elements.len + self.natives.len) as u64);
+            spokenInOrder(self.elements.items, self.natives.items, |view: *void|_{ array } { array.addObject(view); });
             view.setAccessibilityElements(array);
             array.release();
         }
@@ -315,24 +337,21 @@ impl SpokenReader for VoiceOverElements {
 uikitSaid :: (r: SpokenRegion, screen: SpokenScreen) -> ?SaidRegion {
     read := spokenRead(screen, r) ?? return null;
     f := r.frame;
-    s := SaidRegion{ frame = f, hit = r.hit, kind = read.kind, label = read.label, value = read.text,
+    s := SaidRegion{ frame = f, hit = r.hit, role = read.role, label = read.label, value = read.value, on = read.on, taps = read.taps,
         page = spokenScrollUnder(screen, Point{ x = f.midX(), y = f.midY() }) };
-    match read.kind {
-        case .text: { s.traits = UIAccessibilityTraitStaticText; }
-        case .heading: { s.traits = UIAccessibilityTraitStaticText | UIAccessibilityTraitHeader; }
-        case .button: { s.traits = UIAccessibilityTraitButton; }
-        case .link: { s.traits = UIAccessibilityTraitLink; }
-        case .image: { s.traits = UIAccessibilityTraitImage; }
-        case .toggle: {
-            s.value = if read.on then "1" else "0";
-            s.traits = UIAccessibilityTraitButton | UI_ACCESSIBILITY_TRAIT_TOGGLE;
-        }
-        case .choice: { s.traits = UIAccessibilityTraitButton | (if read.on then UIAccessibilityTraitSelected else 0); }
-        case .value: {}
-        case .field: {
-            s.traits = UI_ACCESSIBILITY_TRAIT_TEXT_ENTRY | (if read.secure then UI_ACCESSIBILITY_TRAIT_SECURE_TEXT else 0);
-        }
-    }
+    s.traits = match read.role {
+        case .text: UIAccessibilityTraitStaticText;
+        case .button: UIAccessibilityTraitButton;
+        case .link: UIAccessibilityTraitLink;
+        case .image: UIAccessibilityTraitImage;
+        case .toggle: UIAccessibilityTraitButton | UI_ACCESSIBILITY_TRAIT_TOGGLE;
+        case .field: UI_ACCESSIBILITY_TRAIT_TEXT_ENTRY | (if read.secure then UI_ACCESSIBILITY_TRAIT_SECURE_TEXT else 0);
+        case .slider: 0;
+        case .progress: 0;
+    };
+    if read.changes { s.traits |= UIAccessibilityTraitAdjustable; }
+    if read.heading != null { s.traits |= UIAccessibilityTraitHeader; }
+    if read.chosen ?? false { s.traits |= UIAccessibilityTraitSelected; }
     if !read.enabled { s.traits |= UIAccessibilityTraitNotEnabled; }
     s
 }
@@ -349,7 +368,20 @@ uikitPage :: (region: Frame, direction: i64) -> ?Point {
     null
 }
 
-uikitValue :: (value: ?string) -> ?*NSString {
-    if v := value { return nsstring(v); }
-    null
+// The label and the value of `e`. The state of a switch is its value to VoiceOver, so
+// a value of its own is read with its label.
+private uikitWords :: (e: *SpokenElement) {
+    label := nsstring(e.label);
+    value : ?*NSString = null;
+    if v := e.value { value = nsstring(v); }
+    if on := e.on {
+        if v := e.value {
+            both := spokenBoth(e.label, v);
+            label = nsstring(both);
+            context.allocator.free(both);
+        }
+        value = nsstring(if on then "1" else "0");
+    }
+    e.element.setAccessibilityLabel(label);
+    e.element.setAccessibilityValue(value);
 }
