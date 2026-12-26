@@ -576,7 +576,7 @@ loop.frame(time.monoNs());
 platform.publishSpoken(root.snapshot.spokenScreen()) catch {};
 ```
 
-The host makes what the views said into the elements the reader reads, in their order, each over its frame: a text, a heading, a button, an image, a switch with its state, a choice with whether it is chosen, and a field that reads the text of its session, a secure field none of it. An element the reader activates runs its hit region's handler in the next frame, so a field takes the focus. A page the reader turns from an element reaches the top scroll region under the element. An element keeps its identity from one publication to the next as `spokenKeeps` says, so the reader's cursor stays on it, and the reader hears when an element comes, goes, moves in the list or changes what it says.
+The host makes what the views said into the elements the reader reads, in their order, each over its frame: its role, its label, its value, whether it is on, chosen, a heading or off, and a field with the text of its session, a secure field none of it. An element the reader activates runs its hit region's handler in the next frame, so a field takes the focus. A step up or down moves a value that the user can change, as that of a slider. A page the reader turns from an element reaches the top scroll region under the element. An element keeps its identity from one publication to the next as `spokenKeeps` says, so the reader's cursor stays on it, and the reader hears when an element comes, goes, moves in the list or changes what it says.
 
 On iOS the elements are the `VoiceOverElements` of `modules/platform/uikit_voiceover.sx`, which `uikitAppRun` makes, and an app with its own scene delegate gives them to `UIKitPlatform.reader`. `tests/ios_voiceover.sh` checks an app on an iOS simulator with VoiceOver on and off. On Android they are the virtual nodes of the `TalkBackNodes` of `modules/platform/android_talkback.sx`, which `androidAppAttach` makes. Each action reaches the batch that the next publication hands on, and a touch TalkBack explores puts its cursor on the node under it. `tests/android_talkback.sh` checks an app on an emulator with TalkBack on and off, through an instrumentation of the app. On macOS they are accessibility elements of the window's content view, and the web pages that show come after them.
 
@@ -754,7 +754,7 @@ A view has one box, and each dot sets one thing of it, so the last setting wins 
 | `.fill(paint, corner = 12, border = line, shadow = s)` | all the box is painted with: the paint, the corner, the border and its `borderWidth`, the shadows and the `backdropBlur` |
 | `.clip()`, `.mask(paint)`, `.scalingText()` | how what it holds shows |
 | `.opacity(0.5)` | how much of the box and what it holds shows |
-| `.says(.heading("Work"))` | what assistive technology hears for it |
+| `.says("Work", heading = 1)` | what assistive technology hears for it |
 | `.onTap(act)`, `.onPress(act)`, `.onDrag(act)`, `.onPinch(act)` | what a pointer on it does |
 
 The padding lies inside the fill, and the whole box takes the pointer. What a box holds has all the room inside the padding; in a box of a set height, what is shorter than it stands in its middle. What is taller or wider than a box of a set size starts at the top left corner of its room and runs on past the box. Nothing is cut without `.clip()` or `.mask()`. A view of an app's own takes the dots once a builder gives it back as a `ui.View`, or by `impl ui.Dots for Mine {}`.
@@ -958,7 +958,7 @@ Water is cut by the clips and the opacity around it.
 
 ```sx
 ui.text(title, 20, 600, lines = 1);                 // ends in "…"
-ui.text("Work", style = HEADING).says(.heading("Work"));
+ui.text("Work", style = HEADING).says(heading = 1);
 ui.text(why, 13, color = look.muted, align = .center).wide();
 ```
 
@@ -1166,20 +1166,28 @@ row(name).fill(fill).onTap(open, id = id);
 
 A mouse hovers the top hit region where its latest event put it, pressed or not, so a button inside a row takes the hover from the row, and a release leaves the hover where the button came up; a touch hovers nothing. The region is found again in each frame that commits, so rows that scroll under a mouse at rest light in turn. The SDL platform reports motion with no button down as `.pointerHover` and the mouse leaving the window as `.pointerLeave`, after which nothing is hovered, and an app pushes both to its root's queue with a batch's other `.input` events.
 
-**What a UI view says** — a component says what it is to assistive technology with its `says`, a `ui.Spoken`: `.silent` (it takes taps and is no element), `.text`, `.heading`, `.button`, `.image`, `.toggle`, `.choice`, `.value`, `.field`, or `.by(closure)`, worked out only while something reads the screen. A text says itself, and each control its label. A box takes another with `.says`, with `.saysBy` where a function works it out, and as a button by the `says` of `.onTap`:
+**What a UI view says** — a view says to assistive technology what it is, its label and its state, in facts that hold together: a button can be chosen and disabled too. A text says itself, and each control its label and its state. `.says` sets the facts that it names, and the view keeps the others:
 
 ```sx
-ui.text("Work", 27, 600).says(.heading("Work"));
-back_icon().onTap(go_back, says = "Back");
+ui.toggle(*settings.night, "Alerts").says("Night alerts")     // another label; it still says whether it is on
+ui.text("Work", 27, 600).says(heading = 1)
+tab.onTap(pick).says(chosen = i == at)                        // a button, chosen or not
+map.says("The way home", .image)
+disk.says("Disk", value = "40%", change = |by: i64| { resize(by); })    // the user moves the value by a step
+back_icon().onTap(go_back, says = "Back")
+dots.silent()                                                 // no element
 stock_row(stock).onTap(open).saysBy(||_{ stock } -> ui.Spoken {
-    .button(format("{}, {}", stock.symbol, stock.price))
+    .{ label = format("{}, {}", stock.symbol, stock.price) }
 });
-lamp(*settings.light).says(.toggle(.{ label = "Light", on = settings.light }));
 ```
 
-A box that says something, or takes taps, says it for all in it that only reads: a row is one button, and not a button and three texts. What acts in it stays an element of its own. A box that takes no taps and says what a control is, as the last one does, names the control it holds. A view with a `render` of its own declares what it says with `rc.say(frame, what, hit)`, beside the region it declares.
+`saysBy` runs only while something reads the screen. The last call that names a fact wins, and a label or a value after `silent()` is heard. The roles are `text`, `button`, `link`, `image`, `toggle`, `field`, `slider` and `progress`. A field says the text of its session, a secure field none of it, and a code field how many characters it has. `ui.draw(paint, says = "Sales in May")` makes a drawing an image of that name, and a view in it that acts says its own. On iOS a web page is read in its place among the other views, and on macOS after them.
 
-While `ui.UiRoot.speaking` is set, which the app hands on as it does `reduceMotion`, the committed snapshot's `spokenList` holds a `SpokenRegion { frame, what, hit, enabled }` per declaration, in declaration order and bounded by the clip; with it unset the list is empty and `say` does nothing. An element that acts carries its hit region's id in `hit`, and `snapshot.activate(id)` runs the tap handler the committed snapshot holds for that id. `snapshot.unsaid()` lists the hit regions with a tap handler whose id no spoken region carries. A host hands assistive technology's requests to the root's queue: `InputEvent.activate` runs the tap handler of the hit region it names, and `InputEvent.page` reaches the scroll region under its position as a `ScrollInput` of the phase `.page`, which moves the content by its `delta`, in points. `snapshot.spokenScreen()` is what a host publishes: the spoken, focus and scroll regions of the frame. The platform modules that speak read it through `modules/ui/spoken.sx`. `spokenRead(screen, r)` answers what a host reads of the region `r`: its kind, its label, a switch's state or whether a choice is chosen, whether the user can act on it now, the value of a slider or a progress bar, and for a field whether it is secure and the text of its session. A secure field and an empty field read no text. `spokenScrollUnder(screen, p)` answers the top scroll region under `p`, which a page from there moves. `spokenKeeps` tells which element of the last publication each region of a new one is. A region that acts is the element of its hit region. A region that only reads is the element of the same kind and label, else the element at its own place in the list when that element only reads and is of its kind.
+A text and a control that are both direct children of one `ui.hstack` and have exactly the same words are read once, as the control, over both, where the text says no other fact: `ui.hstack { ui.text("Alerts").wide(); ui.toggle(*on, says = "Alerts"); }`.
+
+A box that says something, or takes taps, says it for all in it that only reads: a row is one button, and not a button and three texts. What acts in it stays an element of its own. A box that takes no taps names the one control it holds, where it holds nothing else that is read. The one text, picture or bar in a box keeps each fact that the box leaves out: `ui.progress(0.25, "Upload").says("Files")` still says 25%. Of more of them the box has the words, and whether one is chosen or a heading. A view with a `render` of its own declares what it says with `rc.say(frame, .{ label = "Zoom", role = .button }, hit)`, beside the region it declares, and with `taps = false` where that region has no tap handler, as that of a slider; `rc.speaks()` answers whether something reads the screen.
+
+While `ui.UiRoot.speaking` is set, which the app hands on as it does `reduceMotion`, the committed snapshot's `spokenList` holds a `SpokenRegion { frame, what, hit, taps, enabled }` per declaration, in declaration order and bounded by the clip; with it unset the list is empty and `say` does nothing. An element that acts carries its hit region's id in `hit`, and `snapshot.activate(id)` runs the tap handler the committed snapshot holds for that id. `snapshot.unsaid()` lists the hit regions with a tap handler whose id no spoken region carries. A host hands assistive technology's requests to the root's queue: `InputEvent.activate` runs the tap handler of the hit region it names, `InputEvent.change` moves the value of the element that acts through the region it names by a step, and `InputEvent.page` reaches the scroll region under its position as a `ScrollInput` of the phase `.page`, which moves the content by its `delta`, in points. `snapshot.spokenScreen()` is what a host publishes: the spoken, focus and scroll regions of the frame. The platform modules that speak read it through `modules/ui/spoken.sx`. `spokenRead(screen, r)` answers what a host reads of the region `r`: its role, its label, its value and whether the user can move it, a switch's state, whether a choice is chosen, the level of a heading, whether the user can act on it now and whether a tap runs something, and for a field whether it is secure and the text of its session. A secure field and an empty field read no text. `spokenScrollUnder(screen, p)` answers the top scroll region under `p`, which a page from there moves. `spokenKeeps` tells which element of the last publication each region of a new one is. A region that acts is the element of its hit region. A region that only reads is the element of the same role and label, else the element at its own place in the list when that element only reads and is of its role.
 
 **Volatile** — `@volatileLoad(T, addr)` / `@volatileStore(T, addr, v)` from `core.sx`. Not atomic.
 

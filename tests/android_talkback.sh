@@ -134,9 +134,9 @@ tr -d '\r' <"$WORK/check.log" | sed -n '/^INSTRUMENTATION_RESULT: found=/,/^INST
 grep -q '^INSTRUMENTATION_RESULT: talkback=ok' "$WORK/check.log" || STATUS=1
 
 # The dump lists the nodes by their text, in order.
-WANT="Settings|Count 0|Add one|Alerts|Name|Password|Row 1|Row 2"
+WANT="Settings|Count 0|Add one|Alerts|Name|Password|Volume, 40%|Upload, 25%|Week|Month|Year|0 of 4 characters|Row 1|Row 2"
 GOT=$(grep '^INSTRUMENTATION_RESULT: dump=' "$WORK/check.log" | grep -o ' text="[^"]*"' \
-    | sed 's/ text="\(.*\)"/\1/' | grep -v '^$' | head -8 | paste -sd '|' -)
+    | sed 's/ text="\(.*\)"/\1/' | grep -v '^$' | head -14 | paste -sd '|' -)
 echo "dump lists: $GOT"
 [[ "$GOT" == "$WANT" ]] || { echo "the dump does not list $WANT"; STATUS=1; }
 
