@@ -12,7 +12,9 @@
 // A pointer that moves past `DRAG_SLOP` from its down point is claimed by the
 // top pan region under its down point whose direction it moved in, more along
 // that way than across it: it becomes a pan, the tap is cancelled, the scroll
-// region lets go, and the pan region receives the movement until the up.
+// region lets go, and the pan region receives the movement until the up. A pan
+// region can say where in it a pointer may go down for that, and how straight it
+// has to move.
 // A scroll region declared over the pan region that takes the drag along its
 // axis comes first: a list in a view that is dragged scrolls. Claimed by no pan
 // region, a pointer drags a scroll region under its down point: the top one
@@ -33,9 +35,12 @@
 // of the host, a trackpad's, belongs from its first travel to the region it
 // moves along under its position there, up to the end of the momentum the
 // system sends after it, or to the start of the next such gesture. Where the
-// region goes, the rest of the gesture reaches none. An element assistive
-// technology activates runs the tap handler the CURRENT snapshot carries for
-// its hit region.
+// region goes, the rest of the gesture reaches none. A gesture that turns
+// pages, as the user can ask of a Mac, pans the top pan region under it that
+// takes scroll gestures, where its first travel is in the region's direction and
+// scrolls nothing there that has more to show that way; its momentum moves
+// nothing. An element assistive technology activates runs the tap handler the
+// CURRENT snapshot carries for its hit region.
 //
 // A pointer that goes down in a pinch region no two pointers pinch yet makes
 // the region's pinch with another pointer that lies in it and pinches
@@ -220,11 +225,21 @@ private ScrollContact :: struct {
 // A scroll gesture the host recognizes itself: the region its first travel
 // named, null where another gesture held that region or once it is gone. The
 // gesture holds the region until it is `lifted`, and then its momentum moves
-// it.
+// it. In place of a scroll region it can have a pan region.
 private HostScroll :: struct {
     named: bool = false;
     owner: ?u64 = null;
     lifted: bool = false;
+    pan: ?HostPan = null;
+}
+
+// A pan by a scroll gesture of the host: where the pointer stands, how far the
+// gesture moved, and the time of its last travel.
+private HostPan :: struct {
+    region: PanRegion;
+    from: Point;
+    moved: Point;
+    timeNs: i64;
 }
 
 // Two pointers that pinch a region: where each of them is, and how far apart
@@ -269,15 +284,15 @@ private PinchFinger :: struct {
 }
 
 // Whether a pointer that moved `d` from its down point moved `direction`,
-// more along it than across it.
-private panClaims :: (direction: PanDirection, d: Point) -> bool {
+// more than `straight` times as far along it as across it.
+private panClaims :: (direction: PanDirection, straight: f32, d: Point) -> bool {
     dx := if d.x < 0.0 then 0.0 - d.x else d.x;
     dy := if d.y < 0.0 then 0.0 - d.y else d.y;
     match direction {
-        case .right: d.x > dy;
-        case .left: 0.0 - d.x > dy;
-        case .horizontal: dx > dy;
-        case .down: d.y > dx;
+        case .right: d.x > dy * straight;
+        case .left: 0.0 - d.x > dy * straight;
+        case .horizontal: dx > dy * straight;
+        case .down: d.y > dx * straight;
         case .any: true;
     }
 }
@@ -309,6 +324,14 @@ private reached :: (frame: Frame, within: ?i64, p: Point, cover: ?i64) -> bool {
     top := cover ?? return true;
     end := within ?? return true;
     top < end
+}
+
+// Whether a pointer that goes down at `p`, where `cover` is as for `reached`,
+// may pan `r`.
+private mayPan :: (r: *PanRegion, p: Point, cover: ?i64) -> bool {
+    if !reached(r.frame, r.hitsWithin, p, cover) then return false;
+    starts := r.starts ?? return true;
+    starts(r.space.back(p))
 }
 
 Router :: struct {
@@ -404,6 +427,16 @@ Router :: struct {
         }
         if hs := self.hostScroll {
             if o := hs.owner { if !Router.declaresScroll(snap, o) { self.hostScroll = HostScroll{ named = true }; } }
+            if hp := hs.pan {
+                if now := Router.panRegion(snap, hp.region.id) {
+                    hp.region = now;
+                    self.hostScroll = HostScroll{ named = true, pan = hp };
+                } else {
+                    self.hostPans(hp, .cancelled, Point.zero(), hp.timeNs);
+                    self.hostScroll = HostScroll{ named = true };
+                    snap.needsFrame = true;
+                }
+            }
         }
         if hp := self.hostPinch {
             if now := Router.pinchRegion(snap, hp.region.id) {
@@ -758,7 +791,8 @@ Router :: struct {
                 }
                 j = self.snap.panList.len - 1;
                 while j >= r.pansBefore {
-                    if self.snap.panList.items[j].frame.contains(p) then return null;
+                    over: *PanRegion = *self.snap.panList.items[j];
+                    if over.starts == null and over.frame.contains(p) then return null;
                     j -= 1;
                 }
                 return r.id;
@@ -825,8 +859,8 @@ Router :: struct {
     pannableAt :: (self: *Router, p: Point) -> bool {
         if self.snap == null then return false;
         cover := self.coverAt(p);
-        for r in self.snap.panList {
-            if reached(r.frame, r.hitsWithin, p, cover) then return true
+        for *r in self.snap.panList {
+            if mayPan(r, p, cover) then return true
         }
         false
     }
@@ -840,8 +874,8 @@ Router :: struct {
         }
         p := at ?? return;
         cover := self.coverAt(p);
-        for r in self.snap.panList {
-            if reached(r.frame, r.hitsWithin, p, cover) { self.reaches.append(.{ pointer = pointer, region = r.id }); }
+        for *r in self.snap.panList {
+            if mayPan(r, p, cover) { self.reaches.append(.{ pointer = pointer, region = r.id }); }
         }
     }
 
@@ -864,7 +898,7 @@ Router :: struct {
         i := self.snap.panList.len - 1;
         while i >= 0 {
             r: *PanRegion = *self.snap.panList.items[i];
-            if self.reachedBy(pointer, r.id) and panClaims(r.direction, d) {
+            if self.reachedBy(pointer, r.id) and panClaims(r.direction, r.straight, d) {
                 if self.scrollsOver(pointer, i, r.pastEdges, d) then return null;
                 return r.*;
             }
@@ -980,8 +1014,8 @@ Router :: struct {
             if sc := scroller { if ss := s.scroller { if ss == sc then return true } }
         }
         cover := self.coverAt(p);
-        for r in self.snap.panList {
-            if reached(r.frame, r.hitsWithin, p, cover) {
+        for *r in self.snap.panList {
+            if mayPan(r, p, cover) {
                 for s in self.sequences {
                     if pn := s.pan { if pn.id == r.id then return true }
                     if s.pannable and self.reachedBy(s.pointer, r.id) then return true
@@ -1142,6 +1176,7 @@ Router :: struct {
         if starts {
             if hs := self.hostScroll {
                 if o := hs.owner { if hs.lifted { self.scroll(o, .{ header = s.header, position = s.position, phase = .momentumEnded }); } }
+                if hp := hs.pan { self.hostPans(hp, .cancelled, Point.zero(), s.header.timeNs); }
             }
             self.hostScroll = if s.phase == .began then HostScroll{} else null;
             self.touch(s.header, null, s.position);
@@ -1154,6 +1189,13 @@ Router :: struct {
                 return;
             }
             g.named = true;
+            if r := self.pageClaim(s) {
+                self.endContact(null, s.position, s.header.timeNs);
+                hp := HostPan{ region = r, from = s.position, moved = Point.zero(), timeNs = s.header.timeNs };
+                g.pan = self.hostPans(hp, .began, s.delta, s.header.timeNs);
+                self.hostScroll = g;
+                return;
+            }
             if id := self.scrollClaim(s.position, s.delta, 0.0) { if !self.scrollHeld(id) { g.owner = id; } }
             self.hostScroll = g;
             if g.owner != null { self.endContact(null, s.position, s.header.timeNs); }
@@ -1163,12 +1205,52 @@ Router :: struct {
             if s.phase == .began or s.phase == .changed { return; }
             next.delta = Point.zero();
         }
+        if hp := g.pan {
+            // The momentum after the lift is the page's own.
+            phase : PanPhase = if s.phase == .ended then .ended else if ends then .cancelled else .changed;
+            g.pan = self.hostPans(hp, phase, s.delta, s.header.timeNs);
+            self.hostScroll = if phase == .changed then g else null;
+            return;
+        }
         if s.phase == .ended { g.lifted = true; self.hostScroll = g; }
         if ends { self.hostScroll = null; }
         if id := g.owner {
             self.scroll(id, next);
             if ends or s.phase == .ended { self.hold(id, s.header, s.position); }
         }
+    }
+
+    // The top pan region under the scroll gesture `s` of the host that its first
+    // travel pans.
+    pageClaim :: (self: *Router, s: ScrollInput) -> ?PanRegion {
+        if !s.turnsPages then return null;
+        cover := self.coverAt(s.position);
+        i := self.snap.panList.len - 1;
+        while i >= 0 {
+            r: *PanRegion = *self.snap.panList.items[i];
+            if r.scrolls and reached(r.frame, r.hitsWithin, s.position, cover) and panClaims(r.direction, r.straight, s.delta) {
+                for sc in self.snap.scrollList {
+                    if !scrollClaims(sc.axis, s.delta, null) or !self.rests(null, sc.id) then continue;
+                    // One without an axis scrolls up and down here.
+                    if sc.axis != .horizontal then continue;
+                    if !(if s.delta.x > 0.0 then sc.shows.start else sc.shows.end) then return null;
+                }
+                return r.*;
+            }
+            i -= 1;
+        }
+        null
+    }
+
+    // Hands the travel `delta` of a scroll gesture of the host to the pan
+    // region it pans, and answers the pan with it.
+    hostPans :: (self: *Router, p: HostPan, phase: PanPhase, delta: Point, timeNs: i64) -> HostPan {
+        was := p.from.add(p.moved);
+        now := p;
+        now.moved = p.moved.add(delta);
+        now.timeNs = timeNs;
+        self.pan(p.region, phase, p.from, was, p.from.add(now.moved), Point.zero(), timeNs);
+        now
     }
 
     // Hands a pan to the pan region `r`. Its pointer went down at `down`, was at

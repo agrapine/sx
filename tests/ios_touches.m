@@ -30,12 +30,12 @@ static CGPoint place(NSNumber *x, NSNumber *y, CGSize screen) {
                        y.doubleValue + (y.doubleValue < 0.0 ? screen.height : 0.0));
 }
 
-// A finger goes down at the first point and through each further one in its
-// time. `path` is x y, then x y ms for each point.
-- (void)touch:(NSArray<NSNumber *> *)path on:(CGSize)screen {
+// A finger goes down at the first point, `start` seconds from now, and through
+// each further one in its time. `path` is x y, then x y ms for each point.
+static XCPointerEventPath *finger(NSArray<NSNumber *> *path, NSTimeInterval start, CGSize screen) {
     CGPoint at = place(path[0], path[1], screen);
-    XCPointerEventPath *finger = [[XCPointerEventPath alloc] initForTouchAtPoint:at offset:0.0];
-    NSTimeInterval now = 0.0;
+    XCPointerEventPath *finger = [[XCPointerEventPath alloc] initForTouchAtPoint:at offset:start];
+    NSTimeInterval now = start;
     for (NSUInteger i = 2; i + 2 < path.count; i += 3) {
         CGPoint to = place(path[i], path[i + 1], screen);
         NSTimeInterval time = path[i + 2].doubleValue / 1000.0;
@@ -47,9 +47,14 @@ static CGPoint place(NSNumber *x, NSNumber *y, CGSize screen) {
         at = to;
         [finger moveToPoint:at atOffset:now];
     }
-    [finger liftUpAtOffset:now + STEP];
+    [finger liftUpAtOffset:now + 0.001];
+    return finger;
+}
+
+// Fingers whose paths are played together.
+- (void)touch:(NSArray<XCPointerEventPath *> *)fingers {
     XCSynthesizedEventRecord *record = [[XCSynthesizedEventRecord alloc] initWithName:@"touches" interfaceOrientation:1];
-    [record addPointerEventPath:finger];
+    for (XCPointerEventPath *finger in fingers) [record addPointerEventPath:finger];
     NSError *error = nil;
     XCTAssertTrue([record synthesizeWithError:&error], @"%@", error);
 }
@@ -70,11 +75,21 @@ static CGPoint place(NSNumber *x, NSNumber *y, CGSize screen) {
             [NSThread sleepForTimeInterval:words[0].doubleValue / 1000.0];
         } else if ([what isEqualToString:@"key"]) {
             CGRect key = app.keyboards.buttons[words[0]].frame;
-            [self touch:@[@(CGRectGetMidX(key)), @(CGRectGetMidY(key)), @(CGRectGetMidX(key)), @(CGRectGetMidY(key)), @60] on:screen];
+            NSArray<NSNumber *> *path = @[@(CGRectGetMidX(key)), @(CGRectGetMidY(key)), @(CGRectGetMidX(key)), @(CGRectGetMidY(key)), @60];
+            [self touch:@[finger(path, 0.0, screen)]];
         } else if ([what isEqualToString:@"touch"]) {
-            NSMutableArray<NSNumber *> *path = [NSMutableArray array];
-            for (NSString *word in words) [path addObject:@(word.doubleValue)];
-            [self touch:path on:screen];
+            NSMutableArray<XCPointerEventPath *> *fingers = [NSMutableArray array];
+            for (NSString *one in [[words componentsJoinedByString:@" "] componentsSeparatedByString:@"+"]) {
+                NSMutableArray<NSNumber *> *path = [NSMutableArray array];
+                for (NSString *word in [one componentsSeparatedByString:@" "]) if (word.length > 0) [path addObject:@(word.doubleValue)];
+                NSTimeInterval start = 0.0;
+                if (fingers.count > 0) {
+                    start = path[0].doubleValue / 1000.0;
+                    [path removeObjectAtIndex:0];
+                }
+                [fingers addObject:finger(path, start, screen)];
+            }
+            [self touch:fingers];
         } else {
             XCTFail(@"no such line: %@", line);
         }
