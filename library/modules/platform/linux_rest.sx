@@ -24,6 +24,7 @@ linuxRest :: scope {
 
     private GlibCalls :: struct {
         new: () -> *void @abi(.c);
+        main: () -> *void @abi(.c);
         acquire: (loop: *void) -> i32 @abi(.c);
         release: (loop: *void) -> void @abi(.c);
         enter: (loop: *void) -> void @abi(.c);
@@ -32,12 +33,14 @@ linuxRest :: scope {
         prepare: (loop: *void, priority: *i32) -> i32 @abi(.c);
         // GPollFD has the layout of `sysio.PollFd`.
         query: (loop: *void, priority: i32, timeoutMs: *i32, fds: ?[*]sysio.PollFd, count: i32) -> i32 @abi(.c);
+        ref: (loop: *void) -> *void @abi(.c);
         unref: (loop: *void) -> void @abi(.c);
 
         load :: () -> ?GlibCalls {
             glib := c.dlopen("libglib-2.0.so.0", c.RTLD_NOW) ?? return null;
             GlibCalls{
                 new = (c.dlsym(glib, "g_main_context_new") ?? return null) as () -> *void @abi(.c),
+                main = (c.dlsym(glib, "g_main_context_default") ?? return null) as () -> *void @abi(.c),
                 acquire = (c.dlsym(glib, "g_main_context_acquire") ?? return null) as (*void) -> i32 @abi(.c),
                 release = (c.dlsym(glib, "g_main_context_release") ?? return null) as (*void) -> void @abi(.c),
                 enter = (c.dlsym(glib, "g_main_context_push_thread_default") ?? return null) as (*void) -> void @abi(.c),
@@ -45,6 +48,7 @@ linuxRest :: scope {
                 iterate = (c.dlsym(glib, "g_main_context_iteration") ?? return null) as (*void, i32) -> i32 @abi(.c),
                 prepare = (c.dlsym(glib, "g_main_context_prepare") ?? return null) as (*void, *i32) -> i32 @abi(.c),
                 query = (c.dlsym(glib, "g_main_context_query") ?? return null) as (*void, i32, *i32, ?[*]sysio.PollFd, i32) -> i32 @abi(.c),
+                ref = (c.dlsym(glib, "g_main_context_ref") ?? return null) as (*void) -> *void @abi(.c),
                 unref = (c.dlsym(glib, "g_main_context_unref") ?? return null) as (*void) -> void @abi(.c),
             }
         }
@@ -58,7 +62,16 @@ linuxRest :: scope {
         // Null on a host without GLib.
         open :: () -> ?Loop {
             glib := GlibCalls.load() ?? return null;
-            loop := glib.new();
+            Loop.own(glib, glib.new())
+        }
+
+        // The main context that libraries use by default, as GTK and WebKit do.
+        openMain :: () -> ?Loop {
+            glib := GlibCalls.load() ?? return null;
+            Loop.own(glib, glib.ref(glib.main()))
+        }
+
+        own :: (glib: GlibCalls, loop: *void) -> Loop {
             // Another thread that adds work to a loop tells its descriptors only
             // while a thread owns the loop.
             glib.acquire(loop);
@@ -72,13 +85,19 @@ linuxRest :: scope {
         // Runs the work that waits.
         turn :: (self: *Loop) { while self.glib.iterate(self.loop, 0) != 0 {} }
 
+        // Runs the work that waits, in `steps` steps at most: some work always adds
+        // more.
+        turnUpTo :: (self: *Loop, steps: i64) {
+            for _ in 0..steps { if self.glib.iterate(self.loop, 0) == 0 { return; } }
+        }
+
         // Runs the next work, once it is there.
         turnOnce :: (self: *Loop) { self.glib.iterate(self.loop, 1); }
 
         // Has `watch` hear the work that comes to this loop.
         listen :: (self: *Loop, watch: *Watch) {
             priority : i32 = 0;
-            if self.glib.prepare(self.loop, *priority) != 0 { watch.ready = true; }
+            if self.glib.prepare(self.loop, *priority) != 0 { watch.has(); }
             timeoutMs : i32 = -1;
             first := watch.wanted.len;
             count := self.glib.query(self.loop, priority, *timeoutMs, null, 0) as i64;
@@ -146,6 +165,9 @@ linuxRest :: scope {
         // Tells the app once `fd` has something to read.
         hear :: (self: *Watch, fd: i32) { self.wanted.append(.{ fd = fd, events = sysio.POLLIN }); }
 
+        // A source has something already.
+        has :: (self: *Watch) { self.ready = true; }
+
         // Tells the app at `ns` of the clock `bootNs`.
         ringAt :: (self: *Watch, ns: i64) { self.due = math.min(self.due ?? ns, ns); }
 
@@ -160,15 +182,14 @@ linuxRest :: scope {
                 self.rings = self.due != null;
             }
             if self.rings { self.hear(self.timer); }
+            // The thread waits anew also for the same descriptors: another file can
+            // have the number of one that closed.
             self.lock.lock();
-            changed := self.told or !same(self.wanted.items, self.watched.items);
-            if changed {
-                self.told = false;
-                self.watched.len = 0;
-                for w in self.wanted.items { self.watched.append(w); }
-            }
+            self.told = false;
+            self.watched.len = 0;
+            for w in self.wanted.items { self.watched.append(w); }
             self.lock.unlock();
-            if changed { self.poke(); }
+            self.poke();
             false
         }
 
@@ -197,12 +218,6 @@ linuxRest :: scope {
             mem.free(self.gpa, self.tell);
             mem.free(self.gpa, self);
         }
-    }
-
-    private same :: (a: []sysio.PollFd, b: []sysio.PollFd) -> bool {
-        if a.len != b.len { return false; }
-        for x, i in a, 0.. { if x.fd != b[i].fd or x.events != b[i].events { return false; } }
-        true
     }
 
     private watch :: (arg: *void) -> *void @abi(.c) {

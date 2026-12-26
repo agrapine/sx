@@ -28,6 +28,7 @@ inline match @host.os {
     }
     case .wasm: @import "modules/platform/sdl_web.sx";
     case .linux: {
+        @import "modules/platform/linux_web.sx";
         @import "modules/platform/linux_notify.sx";
         SdlNotifier :: linuxNotify.Notifier;
         SdlMacScroll :: struct {}
@@ -114,6 +115,12 @@ SdlGpuMode :: enum {
     metal;
 }
 
+inline if @host.os == .linux {
+    SdlWebPages :: LinuxWebPages;
+} else {
+    SdlWebPages :: struct {}
+}
+
 // Where the user types: the boxes of the focused field and of its caret, in
 // the window's points.
 SdlTextArea :: struct {
@@ -164,6 +171,7 @@ SdlPlatform :: struct {
     macScroll: SdlMacScroll = .{};
     hapticPace: HapticPace = .{};
     macContent: SdlMacContent = .{};
+    webPages: SdlWebPages = .{};
     // Null outside a window under X11.
     xdnd: ?SdlXdnd = null;
     macMenu: SdlMacMenu = .{};
@@ -427,6 +435,12 @@ SdlPlatform :: struct {
         }
     }
 
+    // Whether a page has the keyboard, and with it the text input of SDL.
+    pageTypes :: (self: *SdlPlatform) -> bool {
+        inline if @host.os == .linux { return self.webPages.types(); }
+        false
+    }
+
     // What ends a rest beside the events, from the first rest on.
     startRest :: (self: *SdlPlatform) {
         self.rests = true;
@@ -454,6 +468,7 @@ SdlPlatform :: struct {
         if self.instance != null { self.instance?!.listen(watch); }
         self.notifier.listen(watch);
         if self.linuxRest.loop == .open { self.linuxRest.loop.open.listen(watch); }
+        self.webPages.listen(watch);
         watch.arm()
     }
 
@@ -464,14 +479,26 @@ SdlPlatform :: struct {
         self.takeStarts(*self.raised);
         if self.linuxRest.loop == .open { self.linuxRest.loop.open.turn(); }
         self.readAppearance(*self.raised);
+        told := self.webPages.hear();
         was := self.motionReduced;
-        self.raised.len > 0 or was != null and self.reduceMotion() != was
+        told or self.raised.len > 0 or was != null and self.reduceMotion() != was
     }
 
-    // Sleeps until SDL has an event, until `due`, or until a source has something
+    // The time of a frame that is due at `ns`, at the rates that the app asked for.
+    paced :: (self: *SdlPlatform, ns: i64) -> i64 {
+        r := normalizeFrameRate(self.frameRate) ?? return ns;
+        math.max(ns, self.frameStart + (1_000_000_000.0 / r.preferred) as i64)
+    }
+
+    // Sleeps until SDL has an event, until `until`, or until a source has something
     // that the app has to run a frame for.
-    sleepOnLinux :: (self: *SdlPlatform, due: ?i64) {
+    sleepOnLinux :: (self: *SdlPlatform, until: ?i64) {
+        due := until;
         while true {
+            if self.webPages.redraws and !self.lifecycle.unseen() {
+                next := self.paced(sdlClock());
+                due = math.min(due ?? next, next);
+            }
             wait : ?i64 = null;
             if d := due {
                 left := d - sdlClock();
@@ -699,6 +726,15 @@ sdlMarkedOffsetToBytes :: (marked: string, offset: i64) -> i64 {
         scalars += 1;
     }
     i
+}
+
+sdlStartTextInput :: (window: *void, traits: TextInputTraits) {
+    props := SDL_CreateProperties();
+    defer SDL_DestroyProperties(props);
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_TYPE_NUMBER, sdlTextInputType(traits) as i64);
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_CAPITALIZATION_NUMBER, sdlCapitalization(traits.capitalization()) as i64);
+    SDL_SetBooleanProperty(props, SDL_PROP_TEXTINPUT_AUTOCORRECT_BOOLEAN, traits.corrects());
+    SDL_StartTextInputWithProperties(window, props);
 }
 
 sdlTextInputType :: (traits: TextInputTraits) -> SDL_TextInputType {
@@ -1092,6 +1128,21 @@ impl Platform for SdlPlatform {
                 }
                 if sdlTypes(*sdlEvent) and self.macContent.webHasKeyboard(self.window) { continue; }
             }
+            inline if @host.os == .linux {
+                took := self.webPages.take(*sdlEvent);
+                if self.composing and self.webPages.types() {
+                    if s := self.session { s.abandon(); }
+                    self.composing = false;
+                }
+                match took {
+                    case .app: {}
+                    case .page: continue;
+                    case .pageEntered: {
+                        self.events.append(.input(.pointerLeave(.{ timeNs = (*sdlEvent as *void as *SDL_UserEvent).timestamp as i64 })));
+                        continue;
+                    }
+                }
+            }
             self.takeDrag(*sdlEvent);
             if pe := translateSdlEvent(*sdlEvent) {
                 // SDL frees an event's text at the next poll; the batch keeps
@@ -1131,8 +1182,11 @@ impl Platform for SdlPlatform {
             }
             if move := self.lifecycle.take(*sdlEvent) { self.events.append(move); }
         }
-        // SDL gives no event for a change of the desktop's settings alone.
         inline if @host.os == .linux {
+            self.webPages.settle();
+            self.webPages.see(self.lifecycle.unseen());
+            self.webPages.pumpForFrame();
+            // SDL gives no event for a change of the desktop's settings alone.
             self.readAppearance(*self.events);
             self.takeStarts(*self.events);
         }
@@ -1184,9 +1238,7 @@ impl Platform for SdlPlatform {
             case .now: now;
             case .at: |ns| ns;
         };
-        if d := due {
-            if r := normalizeFrameRate(self.frameRate) { due = math.max(d, self.frameStart + (1_000_000_000.0 / r.preferred) as i64); }
-        }
+        if d := due { due = self.paced(d); }
         if self.lifecycle.unseen() { due = null; }
         inline if @host.os == .macos {
             self.macRest.ring(if d := due { d - now } else { null });
@@ -1233,17 +1285,17 @@ impl Platform for SdlPlatform {
     // and composition; on a host with a screen keyboard, that is the one the
     // traits ask for.
     showKeyboard :: (self: *SdlPlatform, traits: TextInputTraits) {
-        props := SDL_CreateProperties();
-        defer SDL_DestroyProperties(props);
-        SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_TYPE_NUMBER, sdlTextInputType(traits) as i64);
-        SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_CAPITALIZATION_NUMBER, sdlCapitalization(traits.capitalization()) as i64);
-        SDL_SetBooleanProperty(props, SDL_PROP_TEXTINPUT_AUTOCORRECT_BOOLEAN, traits.corrects());
-        SDL_StartTextInputWithProperties(self.window, props);
+        inline if @host.os == .linux {
+            self.webPages.yieldKeyboard();
+            self.webPages.appKeyboard = traits;
+        }
+        sdlStartTextInput(self.window, traits);
         inline if @host.os == .macos { self.macContent.takeKeyboard(self.window); }
     }
 
     hideKeyboard :: (self: *SdlPlatform) {
-        SDL_StopTextInput(self.window);
+        inline if @host.os == .linux { self.webPages.appKeyboard = null; }
+        if !self.pageTypes() { SDL_StopTextInput(self.window); }
         self.composing = false;
     }
 
@@ -1261,6 +1313,11 @@ impl Platform for SdlPlatform {
             self.textArea = null;
         }
         s := session ?? return;
+        // The caret is the page's while a page has the keyboard.
+        if self.pageTypes() {
+            self.textArea = null;
+            return;
+        }
         area := SdlTextArea{ field = s.fieldFrame, caret = s.caretFrame };
         if self.textArea == area { return; }
         self.textArea = area;
@@ -1403,10 +1460,19 @@ impl Platform for SdlPlatform {
         raise .Unsupported;
     }
 
-    // macOS: a WKWebView.
+    // macOS: a WKWebView. Linux: a web view of WebKitGTK, on a host that has
+    // the library.
     openWebPage :: (self: *SdlPlatform, size: Size, script: string) -> (WebPage, !PlatformErr.Unsupported) {
         inline if @host.os == .macos {
             push .{ allocator = self.raised.allocator } { return AppleWebPage.open(size, script) as WebPage; }
+        }
+        inline if @host.os == .linux {
+            self.webPages.window = self.window;
+            if self.gpuMode == .opengl { self.webPages.glCtx = self.glCtx; }
+            push .{ allocator = self.raised.allocator } {
+                page := self.webPages.open(size, self.dpiScale, script) ?? { raise .Unsupported; };
+                return page as WebPage;
+            }
         }
         raise .Unsupported;
     }
@@ -1422,6 +1488,10 @@ impl Platform for SdlPlatform {
     placeWebPages :: (self: *SdlPlatform, regions: []WebRegion) -> !PlatformErr.Unsupported {
         inline if @host.os == .macos {
             self.macContent.place(self.window, regions);
+            return;
+        }
+        inline if @host.os == .linux {
+            self.webPages.place(regions, self.dpiScale);
             return;
         }
         raise .Unsupported;
@@ -1449,6 +1519,7 @@ impl Platform for SdlPlatform {
             self.drag.dropping = null;
         }
         inline if @host.os == .linux {
+            self.webPages.deinit();
             if watch := self.linuxRest.watch { watch.stop(); }
             self.notifier.close();
             if portal := self.linuxRest.portal { portal.close(self.events.allocator); }
