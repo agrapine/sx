@@ -33,8 +33,7 @@ process :: scope {
             code, out := try processComptimeRun(cmd);
             return ProcessResult{ exitCode = code, stdout = out };
         }
-        argv : [3]string = if @host.os == .windows then .[ "cmd.exe", "/C", cmd ] else .[ "/bin/sh", "-c", cmd ];
-        child := try context.io.processSpawn(.{ argv = argv[0 .. 3], stdout = .pipe });
+        child := try spawnShell(cmd);
         stdout := child.stdout?!;
         sb := StringBuilder.init();
         buf : [4096]u8 = ---;
@@ -63,6 +62,21 @@ process :: scope {
         return ProcessResult{ exitCode = statusOf(t), stdout = out };
     }
 
+    // The shell that runs `cmd`, with a pipe for its stdout.
+    private spawnShell :: (cmd: string) -> (ChildProcess, !ProcErr) {
+        inline if @host.os == .windows {
+            // With /S, cmd.exe removes the first and the last quote after /C,
+            // and takes the text between them as it is.
+            quoted := concat("\"", cmd, "\"");
+            defer mem.free(context.allocator, quoted);
+            argv : [4]string = .[ "cmd.exe", "/S", "/C", quoted ];
+            return try context.io.processSpawn(.{ argv = argv[0 ..], verbatim = true, stdout = .pipe });
+        } else {
+            argv : [3]string = .[ "/bin/sh", "-c", cmd ];
+            return try context.io.processSpawn(.{ argv = argv[0 ..], stdout = .pipe });
+        }
+    }
+
     // The exit code of `t`; a signal death uses the shell convention, 128 +
     // signal.
     statusOf :: (t: ChildTerm) -> i32 {
@@ -85,8 +99,11 @@ process :: scope {
 
     // The value of the variable `name`, owned, from context.allocator: a copy
     // of getenv's buffer, which setenv can invalidate. Null when it is unset.
+    // On Windows it is UTF-8.
     env :: (name: string) -> ?string {
         inline if @host.os == .none and @host.arch == .wasm32 { return null; }
+        // The getenv of Windows gives the bytes of the ANSI code page.
+        inline if @host.os == .windows { if !@comptime.active { return sysio.environmentVariable(name); } }
         z := mem.cloneZ(context.allocator, name);
         defer mem.free(context.allocator, z);
         p := getenv(z);
@@ -226,6 +243,8 @@ process :: scope {
         env:    ?[]string = null;
         inheritEnv: bool = true;
         // The child leads a new process group whose id is its pid, for Child.killGroup.
+        // On Windows the group is a job object, which holds the groups that its members
+        // start too.
         newGroup: bool = false;
         // The child leads a new session, and so a new process group, whose controlling terminal
         // is a new pseudo-terminal of this size. Its slave is each of the child's descriptors
@@ -249,6 +268,8 @@ process :: scope {
         status: ?i32 = null;
         // Spawned with SpawnOpts.newGroup or SpawnOpts.terminal.
         leadsGroup: bool = false;
+        // ChildProcess.job.
+        job: ?i32 = null;
 
         // Writes `line` to the stdin pipe of the child, and gives the count
         // of bytes written.
@@ -300,18 +321,19 @@ process :: scope {
         // exceeds 1, so -pid never means kill(0) or kill(-1).
         killGroup :: (self: *Child, sig: i32) -> !KillErr {
             if !self.leadsGroup { raise .NoGroup; }
-            pid := self.pid ?? { raise .NoGroup; };
-            // Darwin's kill(-pid) fails on a group whose only member is the zombie leader.
-            if !sysio.killProcess(-pid, sig) and !sysio.killProcess(pid, sig) { raise .Signal; }
+            if self.pid == null { raise .NoGroup; }
+            cp := processOf(self);
+            if !sysio.killGroup(*cp, sig) { raise .Signal; }
         }
 
         // Sends SIGTERM to the child and reaps it, and gives its status.
         terminate :: (self: *Child) -> ?i32 {
             if self.pid == null { return self.status; }
-            cp := ChildProcess{ pid = self.pid };
+            cp := processOf(self);
             context.io.childKill(*cp);
             if t := cp.term { self.status = statusOf(t); }
             self.pid = null;
+            self.job = null;
             return self.status;
         }
 
@@ -319,10 +341,11 @@ process :: scope {
         // answers from the stored status, because the kernel reuses pids.
         wait :: (self: *Child) -> (i32, !ProcErr) {
             if self.pid == null { return self.status ?? { raise .NoChild; }; }
-            cp := ChildProcess{ pid = self.pid };
+            cp := processOf(self);
             t := try context.io.childWait(*cp);
             self.status = statusOf(t);
             self.pid = null;
+            self.job = null;
             return self.status?!;
         }
 
@@ -330,7 +353,7 @@ process :: scope {
         // It does not wait.
         tryWait :: (self: *Child) -> (?i32, !ProcErr) {
             if self.pid == null { return self.status ?? { raise .NoChild; }; }
-            cp := ChildProcess{ pid = self.pid };
+            cp := processOf(self);
             t := sysio.reap(context.io, *cp, WNOHANG) catch |e| {
                 self.pid = cp.pid;
                 raise e;
@@ -338,8 +361,13 @@ process :: scope {
             done := t ?? { return null; };
             self.status = statusOf(done);
             self.pid = null;
+            self.job = null;
             return self.status;
         }
+    }
+
+    private processOf :: (child: *Child) -> ChildProcess {
+        return ChildProcess{ pid = child.pid, leadsGroup = child.leadsGroup, job = child.job };
     }
 
     readFd :: (fd: i32, buf: []u8) -> (i64, !OpErr) {
@@ -371,7 +399,7 @@ process :: scope {
                 else: raise .Pipe;
             }
         };
-        return Child{ pid = made.pid, stdin = made.stdin, stdout = made.stdout, stderr = made.stderr, terminal = made.terminal, leadsGroup = made.leadsGroup };
+        return Child{ pid = made.pid, stdin = made.stdin, stdout = made.stdout, stderr = made.stderr, terminal = made.terminal, leadsGroup = made.leadsGroup, job = made.job };
     }
 
     stdIoOf :: (s: Stdio) -> StdIo {

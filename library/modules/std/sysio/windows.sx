@@ -63,6 +63,9 @@ private UpdateProcThreadAttribute :: (list: *void, flags: u32, attribute: usize,
 private DeleteProcThreadAttributeList :: (list: *void) @extern(kernel32);
 private GetExitCodeProcess :: (process: Handle, code: *u32) -> i32 @extern(kernel32);
 private TerminateProcess  :: (process: Handle, code: u32) -> i32 @extern(kernel32);
+private CreateJobObjectW  :: (security: *void, name: *void) -> Handle @extern(kernel32);
+private TerminateJobObject :: (job: Handle, code: u32) -> i32 @extern(kernel32);
+private GetEnvironmentVariableW :: (name: [*]u16, out: [*]u16, size: u32) -> u32 @extern(kernel32);
 private GetEnvironmentStringsW  :: () -> [*]u16 @extern(kernel32);
 private FreeEnvironmentStringsW :: (all: [*]u16) -> i32 @extern(kernel32);
 
@@ -1519,6 +1522,16 @@ private CREATE_NEW_PROCESS_GROUP     :u32: 0x200;
 private CREATE_UNICODE_ENVIRONMENT   :u32: 0x400;
 private EXTENDED_STARTUPINFO_PRESENT :u32: 0x80000;
 private PROC_THREAD_ATTRIBUTE_HANDLE_LIST :usize: 0x20002;
+private PROC_THREAD_ATTRIBUTE_JOB_LIST    :usize: 0x2000d;
+
+private joined :: (argv: []string) -> string {
+    out := List(u8).withCapacity(64);
+    for i in 0..argv.len {
+        if i > 0 { out.append(' '); }
+        for b in argv[i] { out.append(b); }
+    }
+    return out.items;
+}
 
 // The command line that the C runtime and CommandLineToArgvW split into
 // `argv`: a `\` is itself, except in a run before a `"`.
@@ -1600,6 +1613,27 @@ private environmentOf :: (vars: []string, inherit: bool) -> ([]u16, !OpErr) {
     return out.items;
 }
 
+// The value of the variable `name` in UTF-8, owned, from `context.allocator`.
+// Null where the variable is unset.
+environmentVariable :: (name: string) -> ?string {
+    wide := wideOf(name) catch { return null; };
+    defer mem.free(context.allocator, wide);
+    while true {
+        // The size counts the 0 past the value.
+        room := GetEnvironmentVariableW(wide.ptr, null, 0);
+        if room == 0 { return null; }
+        value := mem.alloc(context.allocator, u16, room as i64);
+        defer mem.free(context.allocator, value);
+        n := GetEnvironmentVariableW(wide.ptr, value.ptr, room);
+        // Another thread changed the variable between the two calls.
+        if n >= room or (n == 0 and room > 1) { continue; }
+        out := mem.alloc(context.allocator, u8, utf8Len(value.ptr, n as i64));
+        _ = narrowInto(value.ptr, n as i64, out) catch 0;
+        return out;
+    }
+    return null;
+}
+
 private inheritable :: (h: Handle) -> ?Handle {
     if !isValid(h) { return null; }
     self := GetCurrentProcess();
@@ -1665,7 +1699,7 @@ processSpawn :: (io: $I, opts: SpawnOptions) -> (ChildProcess, !ProcErr) {
         fsWindowsCloseHandle(own);
     }
 
-    line := commandLine(opts.argv);
+    line := if opts.verbatim then joined(opts.argv) else commandLine(opts.argv);
     defer mem.free(context.allocator, line);
     wide := wideOf(line) catch { raise ProcErr.Exec{posix.EINVAL}; };
     defer mem.free(context.allocator, wide);
@@ -1684,13 +1718,20 @@ processSpawn :: (io: $I, opts: SpawnOptions) -> (ChildProcess, !ProcErr) {
         given[n] = child[s];
         n += 1;
     }
+    job : Handle = null;
+    if opts.newGroup {
+        job = CreateJobObjectW(null, null);
+        if job == null { raise .Fork; }
+    }
+    defer { if !handedOff and job != null { fsWindowsCloseHandle(job); } }
     size : usize = 0;
-    InitializeProcThreadAttributeList(null, 1, 0, *size);
+    InitializeProcThreadAttributeList(null, 2, 0, *size);
     list := context.allocator.allocBytes(size as i64, 16);
     defer context.allocator.deallocBytes(list);
-    if InitializeProcThreadAttributeList(list, 1, 0, *size) == 0 { raise .Fork; }
+    if InitializeProcThreadAttributeList(list, 2, 0, *size) == 0 { raise .Fork; }
     defer DeleteProcThreadAttributeList(list);
     if n > 0 and UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, *given[0], (n * @sizeOf(Handle)) as usize, null, null) == 0 { raise .Fork; }
+    if job != null and UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, *job, @sizeOf(Handle) as usize, null, null) == 0 { raise .Fork; }
     startup.attributes = list;
 
     flags := CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
@@ -1703,17 +1744,17 @@ processSpawn :: (io: $I, opts: SpawnOptions) -> (ChildProcess, !ProcErr) {
     }
     fsWindowsCloseHandle(info.thread);
     handedOff = true;
-    return ChildProcess{ pid = bitsOf(info.process) as i32, stdin = parentEnd(parent[0]), stdout = parentEnd(parent[1]), stderr = parentEnd(parent[2]), leadsGroup = opts.newGroup };
+    return ChildProcess{ pid = bitsOf(info.process) as i32, stdin = parentEnd(parent[0]), stdout = parentEnd(parent[1]), stderr = parentEnd(parent[2]), leadsGroup = opts.newGroup, job = parentEnd(job) };
 }
 
+// The bits of a handle that the caller keeps.
 private parentEnd :: (h: Handle) -> ?i32 {
     if h == null { return null; }
     return bitsOf(h) as i32;
 }
 
 // Ends the process whose handle is `pid` with the status that a shell gives to
-// the death by the signal `sig`. A `sig` of 0 only tests the handle. A group
-// has no handle: `-pid` is refused.
+// the death by the signal `sig`. A `sig` of 0 only tests the handle.
 killProcess :: (pid: i32, sig: i32) -> bool {
     if pid <= 0 { return false; }
     h := osHandle(pid as i64);
@@ -1724,7 +1765,15 @@ killProcess :: (pid: i32, sig: i32) -> bool {
     return TerminateProcess(h, (128 + sig) as u32) != 0;
 }
 
-// Waits for the child, and closes its handle. `options` is 0 to wait, or
+// As `killProcess`, for each process of the job that `child` leads.
+killGroup :: (child: *ChildProcess, sig: i32) -> bool {
+    job := child.job ?? { return false; };
+    h := osHandle(job as i64);
+    if sig == 0 { return isOpen(job as i64); }
+    return TerminateJobObject(h, (128 + sig) as u32) != 0;
+}
+
+// Waits for the child, and closes its handles. `options` is 0 to wait, or
 // WNOHANG. Null where WNOHANG found it running.
 reap :: (io: $I, child: *ChildProcess, options: i32) -> (?ChildTerm, !ProcErr) {
     if t := child.term { return t; }
@@ -1742,6 +1791,8 @@ reap :: (io: $I, child: *ChildProcess, options: i32) -> (?ChildTerm, !ProcErr) {
     code : u32 = 0;
     GetExitCodeProcess(h, *code);
     fsWindowsCloseHandle(h);
+    if job := child.job { fsWindowsCloseHandle(osHandle(job as i64)); }
+    child.job = null;
     t : ChildTerm = .exited(code as i32);
     child.term = t;
     child.pid = null;
