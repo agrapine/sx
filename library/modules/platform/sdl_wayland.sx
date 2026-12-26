@@ -1,0 +1,123 @@
+// The Wayland side of the SDL host: raising its window with the token that a
+// launcher gave to another process.
+//
+// SDL, up to 3.4 at least, uses such a token for a window that it shows for the
+// first time alone. `SDL_RaiseWindow` asks for a token of its own, which a
+// desktop refuses to an app that the user does not work in.
+@import "modules/std/core.sx";
+@import "modules/std/c.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/slice.sx";
+@import "modules/ffi/sdl3.sx";
+
+// libwayland's wl_message and wl_interface.
+private WlMessage :: struct {
+    name: [*:0]u8;
+    signature: [*:0]u8;
+    types: ?*void;
+}
+private WlInterface :: struct {
+    name: [*:0]u8;
+    version: i32;
+    methodCount: i32;
+    methods: ?*void;
+    eventCount: i32;
+    events: ?*void;
+}
+
+private WlRegistryListener :: struct {
+    global: (data: *void, registry: *void, name: u32, interface: [*:0]u8, version: u32) -> void @abi(.c);
+    globalRemove: (data: *void, registry: *void, name: u32) -> void @abi(.c);
+}
+
+// The requests that the module sends, by their numbers in their interfaces.
+private WL_DISPLAY_GET_REGISTRY :u32: 1;
+private WL_REGISTRY_BIND :u32: 0;
+private XDG_ACTIVATION_DESTROY :u32: 0;
+private XDG_ACTIVATION_ACTIVATE :u32: 2;
+
+// The calls of libwayland-client. SDL loads the library itself, so an app that
+// has a window under Wayland has it. A `wl_argument` is a union of 8 bytes.
+private WaylandCalls :: struct {
+    registryInterface: *void;
+    createQueue: (display: *void) -> ?*void @abi(.c);
+    destroyQueue: (queue: *void) -> void @abi(.c);
+    roundtripQueue: (display: *void, queue: *void) -> i32 @abi(.c);
+    flush: (display: *void) -> i32 @abi(.c);
+    createWrapper: (proxy: *void) -> ?*void @abi(.c);
+    destroyWrapper: (wrapper: *void) -> void @abi(.c);
+    setQueue: (proxy: *void, queue: *void) -> void @abi(.c);
+    construct: (proxy: *void, request: u32, args: *?*void, interface: *void, version: u32) -> ?*void @abi(.c);
+    marshal: (proxy: *void, request: u32, args: *?*void) -> void @abi(.c);
+    listen: (proxy: *void, listener: *void, data: *void) -> i32 @abi(.c);
+    destroy: (proxy: *void) -> void @abi(.c);
+
+    load :: () -> ?WaylandCalls {
+        lib := c.dlopen("libwayland-client.so.0", c.RTLD_NOW) ?? return null;
+        WaylandCalls{
+            registryInterface = c.dlsym(lib, "wl_registry_interface") ?? return null,
+            createQueue = (c.dlsym(lib, "wl_display_create_queue") ?? return null) as (*void) -> ?*void @abi(.c),
+            destroyQueue = (c.dlsym(lib, "wl_event_queue_destroy") ?? return null) as (*void) -> void @abi(.c),
+            roundtripQueue = (c.dlsym(lib, "wl_display_roundtrip_queue") ?? return null) as (*void, *void) -> i32 @abi(.c),
+            flush = (c.dlsym(lib, "wl_display_flush") ?? return null) as (*void) -> i32 @abi(.c),
+            createWrapper = (c.dlsym(lib, "wl_proxy_create_wrapper") ?? return null) as (*void) -> ?*void @abi(.c),
+            destroyWrapper = (c.dlsym(lib, "wl_proxy_wrapper_destroy") ?? return null) as (*void) -> void @abi(.c),
+            setQueue = (c.dlsym(lib, "wl_proxy_set_queue") ?? return null) as (*void, *void) -> void @abi(.c),
+            construct = (c.dlsym(lib, "wl_proxy_marshal_array_constructor_versioned") ?? return null) as (*void, u32, *?*void, *void, u32) -> ?*void @abi(.c),
+            marshal = (c.dlsym(lib, "wl_proxy_marshal_array") ?? return null) as (*void, u32, *?*void) -> void @abi(.c),
+            listen = (c.dlsym(lib, "wl_proxy_add_listener") ?? return null) as (*void, *void, *void) -> i32 @abi(.c),
+            destroy = (c.dlsym(lib, "wl_proxy_destroy") ?? return null) as (*void) -> void @abi(.c),
+        }
+    }
+}
+
+private ACTIVATION_NAME :: "xdg_activation_v1";
+
+private hearGlobal :: (data: *void, registry: *void, name: u32, interface: [*:0]u8, version: u32) @abi(.c) {
+    if interface[0..] == ACTIVATION_NAME { (data as *?u32).* = name; }
+}
+private hearGlobalRemove :: (data: *void, registry: *void, name: u32) @abi(.c) {}
+
+// Raises `window` with `token`. False where SDL shows the window through
+// another system than Wayland, and on a desktop without xdg-activation.
+sdlWaylandActivate :: (window: *void, token: string) -> bool {
+    props := SDL_GetWindowProperties(window);
+    display := SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, null) ?? return false;
+    surface := SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, null) ?? return false;
+    wl := WaylandCalls.load() ?? return false;
+
+    // A queue of its own keeps the answers away from SDL's.
+    queue := wl.createQueue(display) ?? return false;
+    defer wl.destroyQueue(queue);
+    wrapper := wl.createWrapper(display) ?? return false;
+    defer wl.destroyWrapper(wrapper);
+    wl.setQueue(wrapper, queue);
+    args : [4]?*void = .[null, null, null, null];
+    registry := wl.construct(wrapper, WL_DISPLAY_GET_REGISTRY, *args[0], wl.registryInterface, 1) ?? return false;
+    defer wl.destroy(registry);
+    listener := WlRegistryListener{ global = hearGlobal, globalRemove = hearGlobalRemove };
+    found : ?u32 = null;
+    wl.listen(registry, *listener, *found);
+    if wl.roundtripQueue(display, queue) < 0 { return false; }
+    name := found ?? return false;
+
+    // The arguments of `activate` name no interface that libwayland has to
+    // know: it reads these for the objects that a message makes.
+    types : [2]?*void = .[null, null];
+    methods : [3]WlMessage = .[
+        .{ name = "destroy", signature = "", types = *types[0] },
+        .{ name = "get_activation_token", signature = "n", types = *types[0] },
+        .{ name = "activate", signature = "so", types = *types[0] },
+    ];
+    activationInterface := WlInterface{ name = ACTIVATION_NAME, version = 1, methodCount = methods.len as i32, methods = *methods[0], eventCount = 0, events = null };
+    bindArgs : [4]?*void = .[@reinterpret(?*void, name as u64), @reinterpret(?*void, activationInterface.name), @reinterpret(?*void, 1 as u64), null];
+    activation := wl.construct(registry, WL_REGISTRY_BIND, *bindArgs[0], *activationInterface, 1) ?? return false;
+    defer wl.destroy(activation);
+    tokenZ := mem.cloneZ(context.allocator, token);
+    defer mem.free(context.allocator, tokenZ);
+    activateArgs : [2]?*void = .[@reinterpret(?*void, tokenZ.ptr), surface];
+    wl.marshal(activation, XDG_ACTIVATION_ACTIVATE, *activateArgs[0]);
+    wl.marshal(activation, XDG_ACTIVATION_DESTROY, *args[0]);
+    wl.flush(display);
+    true
+}
