@@ -2,6 +2,7 @@
 @import "modules/std/mem.sx";
 @import "modules/std/math.sx";
 @import "modules/std/unicode.sx";
+@import "modules/std/map.sx";
 @import "modules/ffi/opengl.sx";
 @import "modules/gpu/types.sx";
 @import "modules/gpu/api.sx";
@@ -15,6 +16,13 @@
 
 inline if @host.os == .macos or @host.os == .ios {
     @import "modules/ui/coretext.sx";
+}
+@import "modules/ui/system_fonts.sx";
+inline if @host.os == .win64 {
+    @import "modules/ui/windows_fonts.sx";
+    private WindowsSystem :: windowsFonts.System;
+} else {
+    private WindowsSystem :: struct {}
 }
 
 // Cached glyph data with UV coordinates into the atlas texture
@@ -248,6 +256,94 @@ private outlineVertices :: (outline: *GlyphOutline, into: *List(StbttVertex)) {
     }
 }
 
+// The pixels from `x0`, `y0` up to `x1`, `y1`, down from the baseline.
+private PixelBox :: struct {
+    x0: i32 = 0;
+    y0: i32 = 0;
+    x1: i32 = 0;
+    y1: i32 = 0;
+
+    width :: (self: PixelBox) -> i32 => self.x1 - self.x0;
+    height :: (self: PixelBox) -> i32 => self.y1 - self.y0;
+    isEmpty :: (self: PixelBox) -> bool => self.x1 <= self.x0 or self.y1 <= self.y0;
+
+    // The box that holds both `self` and `other`.
+    around :: (self: PixelBox, other: PixelBox) -> PixelBox => .{
+        x0 = math.min(self.x0, other.x0),
+        y0 = math.min(self.y0, other.y0),
+        x1 = math.max(self.x1, other.x1),
+        y1 = math.max(self.y1, other.y1),
+    };
+}
+
+// The outline of a glyph of a face as stb_truetype draws it at `scale`: at the
+// face's instance, or as the file has it.
+private OutlineDrawing :: struct {
+    face: *Face;
+    glyph: u16;
+    scale: f32;
+    box: PixelBox = .{};
+    // The outline at the face's instance; null for a face of none.
+    vertices: ?List(StbttVertex) = null;
+
+    of :: (face: *Face, glyph: u16, scale: f32) -> OutlineDrawing {
+        drawing := OutlineDrawing{ face = face, glyph = glyph, scale = scale };
+        instance := face.instance ?? {
+            stb_truetype.stbtt_GetGlyphBitmapBox(face.fontInfo, glyph, scale, scale, *drawing.box.x0, *drawing.box.y0, *drawing.box.x1, *drawing.box.y1);
+            return drawing;
+        };
+        outline := GlyphOutline{};
+        defer outline.deinit();
+        instance.outline(glyph, *outline);
+        vertices := List(StbttVertex){};
+        if outline.points.len > 0 {
+            first := outline.points.items[0];
+            xMin := first.x;
+            yMin := first.y;
+            xMax := first.x;
+            yMax := first.y;
+            for p in outline.points.items {
+                xMin = math.min(xMin, p.x);
+                yMin = math.min(yMin, p.y);
+                xMax = math.max(xMax, p.x);
+                yMax = math.max(yMax, p.y);
+            }
+            drawing.box = .{
+                x0 = math.floor(xMin * scale) as i32,
+                y0 = math.floor(-yMax * scale) as i32,
+                x1 = math.ceil(xMax * scale) as i32,
+                y1 = math.ceil(-yMin * scale) as i32,
+            };
+            outlineVertices(*outline, *vertices);
+        }
+        drawing.vertices = vertices;
+        drawing
+    }
+
+    deinit :: (self: *OutlineDrawing) {
+        if vertices := self.vertices { vertices.deinit(); }
+    }
+
+    // Draws the coverage of the box, not empty, from `pixels` on, in rows
+    // `stride` bytes apart.
+    draw :: (self: *OutlineDrawing, pixels: [*]u8, stride: i32) {
+        w := self.box.width();
+        h := self.box.height();
+        vertices := self.vertices ?? {
+            stb_truetype.stbtt_MakeGlyphBitmap(self.face.fontInfo, pixels, w, h, stride, self.scale, self.scale, self.glyph);
+            return;
+        };
+        bitmap := StbttBitmap{ w = w, h = h, stride = stride, pixels = pixels };
+        stb_truetype.stbtt_Rasterize(*bitmap, STBTT_FLATNESS, vertices.items.ptr, vertices.len as i32, self.scale, self.scale, 0.0, 0.0, self.box.x0, self.box.y0, 1, null);
+    }
+}
+
+// The outline of a layer of a glyph, and its colour.
+private LayerDrawing :: struct {
+    rgba: [4]u8;
+    outline: OutlineDrawing;
+}
+
 GLYPH_ATLAS_W :i32: 1024;
 GLYPH_ATLAS_H :i32: 1024;
 // The most pixels an atlas takes, in bytes, for glyphs that an earlier frame drew.
@@ -344,6 +440,9 @@ Face :: struct {
     // The `CBLC` and `CBDT` tables of a face whose glyphs are colour
     // bitmaps; null for a face of outlines.
     bitmaps: ?ColorBitmaps = null;
+    // The layers of colour of the glyphs that have them, of its version 0
+    // `COLR`; null for a face of none.
+    layers: ?ColorLayers = null;
     // The instance of a variable font the face draws and sets its glyphs
     // at; null for a face of the font's default.
     instance: ?FontInstance = null;
@@ -351,7 +450,8 @@ Face :: struct {
     // The CTFontRef CoreText shapes and draws a system face in; null for a
     // face of a font file.
     system: ?*void = null;
-    // Its glyphs are colour images.
+    // Its glyphs are colour images, but those of a face of `layers` that have
+    // no layer.
     color: bool = false;
 
     // Vertical metrics in font units; `getAscent` and `getLineHeight` scale
@@ -409,6 +509,15 @@ Face :: struct {
 private fileHolds :: (face: *Face, cp: i64) -> bool {
     if b := face.bitmaps { return cmapGlyph(b.cmap, cp) != null; }
     stb_truetype.stbtt_FindGlyphIndex(face.fontInfo, cp as i32) != 0
+}
+
+// The cache draws the glyph of `cp` in the font file of `face`. The glyphs of a
+// font of the paints of a version 1 `COLR` alone may have outlines too.
+private fileDraws :: (face: *Face, cp: i64) -> bool {
+    start := stb_truetype.stbtt_GetFontOffsetForIndex(face.fontData.ptr, face.fontIndex as i32) as i64;
+    tables := loadedFontTables(face.fontData, start) ?? return false;
+    if tables.drawn() { return true; }
+    tables.outlines() and stb_truetype.stbtt_IsGlyphEmpty(face.fontInfo, stb_truetype.stbtt_FindGlyphIndex(face.fontInfo, cp as i32)) == 0
 }
 
 // The fontSize the glyphs of `face` take in text of `fontSize` set in
@@ -517,6 +626,11 @@ StyleChain :: struct {
     families: List(FallbackFamily) = .{};
 }
 
+// The key of the code point `cp` in text of one style.
+private systemPickKey :: (cp: i64, weight: i64, italic: bool, emoji: bool) -> u64 {
+    cp as u64 | (weight as u64 << 32) | (if italic then 1 << 48 else 0) | (if emoji then 1 << 49 else 0)
+}
+
 private releaseFamilies :: (families: *List(FallbackFamily)) {
     for *family in families.items {
         for *f in family.fonts.items {
@@ -528,10 +642,19 @@ private releaseFamilies :: (families: *List(FallbackFamily)) {
     families.deinit();
 }
 
+// `path` starts at a root, or on Windows at a drive.
+private isAbsolute :: (path: string) -> bool {
+    inline if @host.os == .win64 {
+        if path.len > 1 and path[1] == ':' { return true; }
+        if path.len > 0 and path[0] == '\\' { return true; }
+    }
+    path.len > 0 and path[0] == '/'
+}
+
 // The path of the font file `file`, from context.allocator: a file of the
 // Android fonts by its name, any other by its absolute path.
 private fontPath :: (file: string) -> string {
-    if file.len > 0 and file[0] == '/' { return mem.clone(context.allocator, file); }
+    if isAbsolute(file) { return mem.clone(context.allocator, file); }
     pathJoin(ANDROID_FONTS_DIR, file)
 }
 
@@ -779,6 +902,15 @@ GlyphCache :: struct {
     desktop: ?*linuxFonts.Desktop = null;
     styleChains: List(StyleChain) = .{};
 
+    // The Windows system whose fonts `addWindowsFaces` loaded.
+    windows: ?*WindowsSystem = null;
+    // The fonts that `addFontsOf` loaded from, the ones it fell back to, and
+    // the face of each code point asked of it, null where it has no font for
+    // it that the cache draws it in.
+    systemFonts: ?SystemFonts = null;
+    systemFallbacks: List(FallbackFont) = .{};
+    systemPicks: HashMap(u64, ?*Face) = .{};
+
     // The atlas of glyph coverage, one byte a pixel. It opens with the first
     // frame or the first glyph.
     glyphs: Atlas = .{ format = .r8 };
@@ -853,6 +985,17 @@ GlyphCache :: struct {
         if desktop := self.desktop {
             desktop.deinit();
             a.free(desktop);
+        }
+        if self.systemFonts != null {
+            for *f in self.systemFallbacks.items { f.source.axes.deinit(); }
+            self.systemFallbacks.deinit();
+            self.systemPicks.deinit();
+        }
+        inline if @host.os == .win64 {
+            if windows := self.windows {
+                windows.deinit();
+                a.free(windows);
+            }
         }
         if xml := self.fontsXml { a.free(xml); }
         self.closeAtlas(*self.glyphs);
@@ -958,7 +1101,7 @@ GlyphCache :: struct {
     addFace :: (self: *GlyphCache, path: string, family: string, weight: i64 = WEIGHT_REGULAR, axes: []FontAxis = .[], index: i64 = 0) -> bool {
         loaded : ?string = null;
         push .{ allocator = self.parentAllocator } {
-            if path.len > 0 and path[0] == '/' {
+            if isAbsolute(path) {
                 bytes, err := fs.readFile(path);
                 if !err { loaded = bytes; }
             } else {
@@ -1017,6 +1160,12 @@ GlyphCache :: struct {
                 }
             }
         }
+        if face.bitmaps == null {
+            if layers := colorLayers(fontData, start) {
+                face.layers = layers;
+                face.color = true;
+            }
+        }
         face
     }
 
@@ -1042,9 +1191,9 @@ GlyphCache :: struct {
     // a code point before a variation selector 16, tries the emoji families
     // (`und-Zsye`) first, and one before a variation selector 15 tries the
     // other families first. Of the fonts of the chain, the cache draws those
-    // of outlines and of colour bitmaps (CBDT), the emoji font that fonts.xml
-    // marks `ignore` included, and passes over a font of colour layers
-    // (COLR), whose outlines draw none of its glyphs. It reads a
+    // of outlines, of colour bitmaps (CBDT) and of the layers of a version 0
+    // `COLR`, the emoji font that fonts.xml marks `ignore` included, and passes
+    // over a font of the paints of a version 1 `COLR` alone. It reads a
     // font's `cmap` the first time it asks the font for a code point, and
     // loads the font the first time it sets one in it. False where the
     // system has no fonts.xml, or it names no `sans-serif` font that loads.
@@ -1221,6 +1370,97 @@ GlyphCache :: struct {
         self.chainSearch(chain, face, cp, .text) ?? self.chainSearch(chain, face, cp, .emoji) ?? face
     }
 
+    // Loads the fonts of Windows: the font that the settings name for message
+    // boxes as `SYSTEM_UI`, or else Segoe UI, and Consolas as `UI_MONOSPACE`,
+    // or else another monospace font of the system, at the weights and styles
+    // the fonts have. DirectWrite finds the files. A code point that a face
+    // holds no glyph for is set in the font that DirectWrite falls back to for
+    // the face's weight and italic and the user's locale. An emoji is set in
+    // Segoe UI Emoji, as `addDesktopFaces` says which code points are. False
+    // where the system has no interface font the cache draws.
+    addWindowsFaces :: (self: *GlyphCache) -> bool {
+        inline if @host.os == .win64 {
+            push .{ allocator = self.parentAllocator } {
+                opened := windowsFonts.System.open() ?? return false;
+                windows := self.parentAllocator.make(opened);
+                self.windows = windows;
+                return self.addFontsOf(windows);
+            }
+        } else {
+            @error("addWindowsFaces: DirectWrite is on Windows alone");
+        }
+    }
+
+    // Loads the interface font of `system` as `SYSTEM_UI` and its monospace
+    // font as `UI_MONOSPACE`, and sets each code point that a face holds no
+    // glyph for in the font that `system` names. The cache borrows `system`
+    // until `deinit`. False where no interface font loads.
+    addFontsOf :: (self: *GlyphCache, system: SystemFonts) -> bool {
+        interface := false;
+        push .{ allocator = self.parentAllocator } {
+            self.systemFonts = system;
+            self.systemFallbacks = .{};
+            self.systemPicks = .{};
+            for mono in .[false, true] {
+                sources := system.faces(mono);
+                for *source in sources.items {
+                    if face := self.sourceFace(source.*, if mono then UI_MONOSPACE else SYSTEM_UI) {
+                        if mono { face.monospace = true; } else { interface = true; }
+                        self.faces.append(face);
+                    }
+                    source.axes.deinit();
+                }
+                sources.deinit();
+            }
+        }
+        interface
+    }
+
+    // The face text in `face` sets `cp` in where `system` names the fonts: the
+    // emoji font for an emoji, else `face` where it holds `cp`, else the font
+    // that the system falls back to.
+    systemFontFace :: (self: *GlyphCache, system: SystemFonts, face: *Face, cp: i64, presentation: Presentation) -> *Face {
+        emoji := presentation == .emoji or (presentation == .default and unicode.isEmojiPresentation(cp as u32));
+        held := fileHolds(face, cp);
+        if held and (face.color or !emoji) { return face; }
+        found := self.systemFontFallback(system, face, cp, emoji) ?? return face;
+        if held and !found.color { return face; }
+        found
+    }
+
+    // The face `system` falls back to for `cp`: an emoji tries the emoji font
+    // first, and any other code point tries it last.
+    systemFontFallback :: (self: *GlyphCache, system: SystemFonts, face: *Face, cp: i64, emoji: bool) -> ?*Face {
+        key := systemPickKey(cp, face.weight, face.italic, emoji);
+        if pick := self.systemPicks.get(key) { return pick; }
+        pick : ?*Face = null;
+        push .{ allocator = self.parentAllocator } {
+            if emoji { pick = self.fallbackFace(system.emojiFont(cp as u32), cp); }
+            if pick == null { pick = self.fallbackFace(system.fallbackFont(cp as u32, face.weight, face.italic), cp); }
+            if pick == null and !emoji { pick = self.fallbackFace(system.emojiFont(cp as u32), cp); }
+            self.systemPicks.put(key, pick);
+        }
+        pick
+    }
+
+    // The face of the font `named` that a system falls back to for `cp`,
+    // loaded the first time; null where its file does not load, or the cache
+    // does not draw `cp` in it. It takes the axes of `named`.
+    fallbackFace :: (self: *GlyphCache, named: ?FontSource, cp: i64) -> ?*Face {
+        source := named ?? return null;
+        for *f in self.systemFallbacks.items {
+            if !sameSource(*f.source, *source) { continue; }
+            source.axes.deinit();
+            face := f.face ?? return null;
+            return if fileDraws(face, cp) then face else null;
+        }
+        font := FallbackFont{ source = source, face = self.sourceFace(source, "") };
+        self.systemFallbacks.append(font);
+        face := font.face ?? return null;
+        self.fallbacks.append(face);
+        if fileDraws(face, cp) then face else null
+    }
+
     // The face of the chain that `face` sets `cp` in: of the first family
     // that holds `cp`, the font nearest the weight and italic of `face`.
     // An emoji `presentation` tries the emoji families first, and a text one
@@ -1265,7 +1505,8 @@ GlyphCache :: struct {
     // text. False when CoreText gives no system font, and the cache holds no
     // face for it. On Android, the fonts of the device's fonts.xml, as
     // `addAndroidFaces` loads them. On Linux, the interface font and the
-    // monospace font of the desktop, as `addDesktopFaces` loads them.
+    // monospace font of the desktop, as `addDesktopFaces` loads them. On
+    // Windows, the fonts that `addWindowsFaces` loads.
     addSystemFaces :: (self: *GlyphCache) -> bool {
         inline if @host.os == .android {
             return self.addAndroidFaces(AndroidSystem{});
@@ -1285,6 +1526,8 @@ GlyphCache :: struct {
             fonts := linuxFonts.desktopFonts();
             defer fonts.deinit();
             return self.addDesktopFaces(fonts.interface, fonts.monospace);
+        } else if @host.os == .win64 {
+            return self.addWindowsFaces();
         } else {
             @error("addSystemFaces: the system fonts of this host are not loaded");
         }
@@ -1431,51 +1674,13 @@ GlyphCache :: struct {
             return self.rasterizeBitmap(face, b, glyphIndex, dequantizeSize(sizeQ), key);
         }
 
-        if instance := face.instance {
-            return self.rasterizeInstance(face, instance, glyphIndex, dequantizeSize(sizeQ), key);
+        if layers := face.layers {
+            if of := layers.ofGlyph(glyphIndex) {
+                return self.rasterizeLayers(face, layers, of, dequantizeSize(sizeQ), key);
+            }
         }
 
-        // Cache miss — rasterize
-        actualSize := dequantizeSize(sizeQ);
-        scale := face.scaleForSize(actualSize);
-
-        // Get glyph bounding box
-        x0 : i32 = 0;
-        y0 : i32 = 0;
-        x1 : i32 = 0;
-        y1 : i32 = 0;
-        stb_truetype.stbtt_GetGlyphBitmapBox(face.fontInfo, glyphIndex, scale, scale, *x0, *y0, *x1, *y1);
-
-        glyphW: i32 = if x1 > x0 then x1 - x0 else 0;
-        glyphH: i32 = if y1 > y0 then y1 - y0 else 0;
-
-        // Zero-size glyph (e.g. space)
-        if glyphW == 0 or glyphH == 0 {
-            return self.addEntry(GlyphEntry{
-                key = key,
-                glyph = CachedGlyph{
-                    uvX = 0.0, uvY = 0.0, uvW = 0.0, uvH = 0.0,
-                    width = 0.0, height = 0.0,
-                    offsetX = x0, offsetY = y0,
-                }
-            });
-        }
-
-        pack := self.pack(*self.glyphs, glyphW, glyphH);
-        destOffset : i64 = pack.y * self.glyphs.width + pack.x;
-        stb_truetype.stbtt_MakeGlyphBitmap(
-            face.fontInfo,
-            *self.glyphs.bitmap[destOffset],
-            glyphW, glyphH,
-            self.glyphs.width,
-            scale, scale,
-            glyphIndex
-        );
-        self.glyphs.touch(pack.y, glyphH);
-        self.addEntry(GlyphEntry{
-            key = key,
-            glyph = self.placed(*self.glyphs, pack, glyphW, glyphH, x0, y0, false),
-        })
+        self.rasterizeOutline(face, glyphIndex, dequantizeSize(sizeQ), key)
     }
 
     // A glyph of a system face drawn by CoreText at the em of `fontSize`
@@ -1584,62 +1789,91 @@ GlyphCache :: struct {
         })
     }
 
-    // A glyph of a face of a variable font: its outline at the face's
-    // instance, drawn by stb_truetype as it draws an outline of the file.
-    rasterizeInstance :: (self: *GlyphCache, face: *Face, instance: FontInstance, glyphIndex: u16, fontSize: f32, key: u64) -> *CachedGlyph {
-        outline := GlyphOutline{};
-        instance.outline(glyphIndex, *outline);
+    // A glyph of layers of colour: the outline of each glyph `of` its layers
+    // over the ones before it, in the first palette of the font. A layer in the
+    // colour of the text is black, because the colour atlas holds the pixels
+    // for text of every colour.
+    rasterizeLayers :: (self: *GlyphCache, face: *Face, layers: ColorLayers, of: LayerSpan, fontSize: f32, key: u64) -> *CachedGlyph {
         scale := face.scaleForSize(fontSize);
-        x0 : i32 = 0;
-        y0 : i32 = 0;
-        x1 : i32 = 0;
-        y1 : i32 = 0;
-        if outline.points.len > 0 {
-            first := outline.points.items[0];
-            xMin := first.x;
-            yMin := first.y;
-            xMax := first.x;
-            yMax := first.y;
-            for p in outline.points.items {
-                xMin = math.min(xMin, p.x);
-                yMin = math.min(yMin, p.y);
-                xMax = math.max(xMax, p.x);
-                yMax = math.max(yMax, p.y);
-            }
-            x0 = math.floor(xMin * scale) as i32;
-            y0 = math.floor(-yMax * scale) as i32;
-            x1 = math.ceil(xMax * scale) as i32;
-            y1 = math.ceil(-yMin * scale) as i32;
+        drawings := List(LayerDrawing){};
+        defer {
+            for *d in drawings.items { d.outline.deinit(); }
+            drawings.deinit();
         }
-        w := x1 - x0;
-        h := y1 - y0;
-        if w <= 0 or h <= 0 {
-            outline.deinit();
+        box := PixelBox{};
+        for i in of.first..of.first + of.count {
+            layer := layers.at(i) ?? continue;
+            outline := OutlineDrawing.of(face, layer.glyph, scale);
+            if outline.box.isEmpty() {
+                outline.deinit();
+                continue;
+            }
+            box = if drawings.len == 0 then outline.box else box.around(outline.box);
+            drawings.append(LayerDrawing{ rgba = layer.rgba, outline = outline });
+        }
+        if box.isEmpty() {
             return self.addEntry(GlyphEntry{
                 key = key,
                 glyph = CachedGlyph{
                     uvX = 0.0, uvY = 0.0, uvW = 0.0, uvH = 0.0,
                     width = 0.0, height = 0.0,
-                    offsetX = x0, offsetY = y0,
+                    offsetX = 0.0, offsetY = 0.0,
+                    color = true,
                 }
             });
         }
-        vertices := List(StbttVertex){};
-        outlineVertices(*outline, *vertices);
-        pack := self.pack(*self.glyphs, w, h);
-        bitmap := StbttBitmap{
-            w = w,
-            h = h,
-            stride = self.glyphs.width,
-            pixels = *self.glyphs.bitmap[pack.y * self.glyphs.width + pack.x],
-        };
-        stb_truetype.stbtt_Rasterize(*bitmap, STBTT_FLATNESS, vertices.items.ptr, vertices.len as i32, scale, scale, 0.0, 0.0, x0, y0, 1, null);
-        vertices.deinit();
-        outline.deinit();
-        self.glyphs.touch(pack.y, h);
+        w := box.width();
+        h := box.height();
+        atlas := *self.colors;
+        pack := self.pack(atlas, w, h);
+        coverage := self.parentAllocator.alloc(u8, w as i64 * h);
+        defer self.parentAllocator.free(coverage);
+        for *d in drawings.items {
+            @memset(coverage.ptr, 0, coverage.len);
+            corner : i64 = (d.outline.box.y0 - box.y0) as i64 * w + (d.outline.box.x0 - box.x0);
+            d.outline.draw(*coverage[corner], w);
+            for y in 0..h as i64 {
+                for x in 0..w as i64 {
+                    alpha := coverage[y * w + x] as i64 * d.rgba[3] / 255;
+                    if alpha == 0 { continue; }
+                    p := *atlas.bitmap[((pack.y + y) * atlas.width + pack.x + x) * 4] as [*]u8;
+                    // The share of the pixel that shows what is under the layer.
+                    under := p[3] as i64 * (255 - alpha) / 255;
+                    for c in 0..3 {
+                        p[c] = ((d.rgba[c] as i64 * alpha + p[c] as i64 * under) / (alpha + under)) as u8;
+                    }
+                    p[3] = (alpha + under) as u8;
+                }
+            }
+        }
+        atlas.touch(pack.y, h);
         self.addEntry(GlyphEntry{
             key = key,
-            glyph = self.placed(*self.glyphs, pack, w, h, x0, y0, false),
+            glyph = self.placed(atlas, pack, w, h, box.x0, box.y0, true),
+        })
+    }
+
+    // A glyph of one outline, as coverage.
+    rasterizeOutline :: (self: *GlyphCache, face: *Face, glyphIndex: u16, fontSize: f32, key: u64) -> *CachedGlyph {
+        outline := OutlineDrawing.of(face, glyphIndex, face.scaleForSize(fontSize));
+        defer outline.deinit();
+        box := outline.box;
+        if box.isEmpty() {
+            return self.addEntry(GlyphEntry{
+                key = key,
+                glyph = CachedGlyph{
+                    uvX = 0.0, uvY = 0.0, uvW = 0.0, uvH = 0.0,
+                    width = 0.0, height = 0.0,
+                    offsetX = box.x0, offsetY = box.y0,
+                }
+            });
+        }
+        pack := self.pack(*self.glyphs, box.width(), box.height());
+        outline.draw(*self.glyphs.bitmap[pack.y * self.glyphs.width + pack.x], self.glyphs.width);
+        self.glyphs.touch(pack.y, box.height());
+        self.addEntry(GlyphEntry{
+            key = key,
+            glyph = self.placed(*self.glyphs, pack, box.width(), box.height(), box.x0, box.y0, false),
         })
     }
 
@@ -1890,6 +2124,8 @@ GlyphCache :: struct {
                 presentation := presentationBefore(text, next);
                 if desktop := self.desktop {
                     f = self.desktopFace(desktop, face, at.cp, presentation);
+                } else if system := self.systemFonts {
+                    f = self.systemFontFace(system, face, at.cp, presentation);
                 } else if self.chain.len > 0 {
                     if (presentation == .emoji and !face.color) or !fileHolds(face, at.cp) {
                         f = self.chainFallback(face, at.cp, presentation) ?? face;
